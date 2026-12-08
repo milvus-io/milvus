@@ -13,7 +13,9 @@
 #include "index/Index.h"
 #include "index/IndexFactory.h"
 #include "index/Meta.h"
+#include "index/ScalarIndex.h"
 #include "index/Utils.h"
+#include "index/VectorIndex.h"
 #include "log/Log.h"
 #include "nlohmann/json.hpp"
 #include "segcore/CacheMetricAttribution.h"
@@ -63,7 +65,9 @@ SealedIndexTranslator::SealedIndexTranslator(
                         load_index_info->dim,
                         load_index_info->index_files,
                         load_index_info->warmup_policy,
-                        load_index_info->load_resource_request}),
+                        load_index_info->load_resource_request,
+                        load_index_info->no_raw_data_mode,
+                        load_index_info->no_raw_data_ttl}),
       meta_(
           load_index_info->enable_mmap
               ? milvus::cachinglayer::StorageType::DISK
@@ -228,6 +232,31 @@ SealedIndexTranslator::get_cells(milvus::OpContext* ctx,
     } else {
         LOG_DEBUG("load index with configs: {}", config.dump());
         index->Load(ctx_, config);
+    }
+
+    if (index_load_info_.no_raw_data_mode &&
+        IsVectorDataType(index_info_.field_type)) {
+        auto* vector = dynamic_cast<milvus::index::VectorIndex*>(index.get());
+        if (!vector || vector->GetIndexType() != index_info_.index_type) {
+            ThrowInfo(DataFormatBroken,
+                      "persisted ANN reader type mismatch for field {}",
+                      index_load_info_.field_id);
+        }
+        if (vector->Count() <= 0 || vector->GetValidCount() <= 0) {
+            ThrowInfo(
+                DataFormatBroken,
+                "persisted ANN index has no effective vectors for field {}",
+                index_load_info_.field_id);
+        }
+    } else if (index_load_info_.no_raw_data_ttl) {
+        auto* scalar =
+            dynamic_cast<milvus::index::ScalarIndex<int64_t>*>(index.get());
+        if (!scalar ||
+            scalar->GetIndexType() != milvus::index::ScalarIndexType::STLSORT) {
+            ThrowInfo(DataFormatBroken,
+                      "persisted TTL scalar index type mismatch for field {}",
+                      index_load_info_.field_id);
+        }
     }
 
     std::vector<std::pair<cid_t, std::unique_ptr<milvus::index::IndexBase>>>

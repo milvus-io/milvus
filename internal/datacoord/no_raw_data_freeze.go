@@ -1,0 +1,237 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package datacoord
+
+import (
+	"context"
+
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
+)
+
+// AcquireNoRawDataFreezeFence drains background producers before checking readiness.
+// The caller holds the collection broadcast lock and releases the fence after the WAL ack.
+func (s *Server) AcquireNoRawDataFreezeFence(ctx context.Context, collectionID int64) (func(), error) {
+	if err := merr.CheckHealthy(s.GetStateCode()); err != nil {
+		return nil, err
+	}
+	if s.meta == nil || s.indexMeta == nil || s.statsTaskMeta == nil || s.externalCollectionRefreshManager == nil {
+		return nil, merr.WrapErrServiceNotReadyMsg("collection %d no-raw-data freeze metadata is unavailable", collectionID)
+	}
+	release := s.meta.FreezeGate.AcquireFreezeFence(collectionID)
+	if err := s.validateNoRawDataFreeze(ctx, collectionID); err != nil {
+		release()
+		return nil, err
+	}
+	return release, nil
+}
+
+func (s *Server) validateNoRawDataFreeze(ctx context.Context, collectionID int64) error {
+	collection := s.meta.GetCollection(collectionID)
+	if (collection == nil || collection.Schema == nil) && s.handler != nil {
+		var err error
+		collection, err = s.handler.GetCollection(ctx, collectionID)
+		if err != nil {
+			return merr.Wrapf(err, "failed to load collection %d schema for freezing", collectionID)
+		}
+	}
+	if collection == nil || collection.Schema == nil {
+		return merr.WrapErrServiceNotReadyMsg("collection %d schema is unavailable for freezing", collectionID)
+	}
+	if !typeutil.IsExternalCollectionNoRawDataMode(collection.Schema) {
+		return merr.WrapErrParameterInvalidMsg("collection %d does not have no-raw-data mode enabled", collectionID)
+	}
+	if job := s.externalCollectionRefreshManager.GetActiveJobByCollectionID(collectionID); job != nil {
+		return merr.WrapErrServiceNotReadyMsg("collection %d refresh job %d is still active; wait for refresh to finish before freezing", collectionID, job.GetJobId())
+	}
+	if pendingJobID, pending := s.externalCollectionRefreshManager.HasPendingSchemaPublish(
+		collectionID,
+		collection.Schema.GetExternalSource(),
+		collection.Schema.GetExternalSpec(),
+	); pending {
+		return merr.WrapErrServiceNotReadyMsg(
+			"collection %d refresh job %d external schema update is still pending; wait before freezing",
+			collectionID, pendingJobID,
+		)
+	}
+	for _, group := range s.meta.GetSegmentChangeGroupsByCollection(ctx, collectionID) {
+		if group.State == model.SegmentChangeStateStaged || group.State == model.SegmentChangeStateReady {
+			return merr.WrapErrServiceNotReadyMsg("collection %d segment change group %d is not published yet", collectionID, group.GroupID)
+		}
+	}
+
+	segments := s.meta.GetSegmentsOfCollection(ctx, collectionID)
+	nonempty := make([]*meta.SegmentInfo, 0, len(segments))
+	for _, seg := range segments {
+		if seg == nil || !meta.IsFlushed(seg) || seg.GetLevel() == datapb.SegmentLevel_L0 || seg.GetIsInvisible() {
+			continue
+		}
+		if seg.GetNumOfRows() <= 0 {
+			return merr.WrapErrDataIntegrityMsg("no-raw-data collection %d segment %d has non-positive row count %d", collectionID, seg.GetID(), seg.GetNumOfRows())
+		}
+		nonempty = append(nonempty, seg)
+	}
+	if len(nonempty) == 0 {
+		return merr.WrapErrParameterInvalidMsg("no-raw-data collection %d has zero rows; refresh non-empty data before freezing", collectionID)
+	}
+
+	indexes := s.indexMeta.GetIndexesForCollection(collectionID, "")
+	activeIndexes := make([]*model.Index, 0, len(indexes))
+	byField := make(map[int64][]*model.Index, len(indexes))
+	for _, def := range indexes {
+		if def == nil || def.IsDeleted {
+			continue
+		}
+		activeIndexes = append(activeIndexes, def)
+		byField[def.FieldID] = append(byField[def.FieldID], def)
+	}
+
+	// Every vector field must have an admitted ANN index definition.
+	required := indexparamcheck.ResolveNoRawDataRequiredArtifacts(collection.Schema)
+	requiredANN := make(map[int64]bool)
+	for _, field := range required.ANNFields {
+		defs := byField[field.GetFieldID()]
+		if len(defs) == 0 {
+			return merr.WrapErrParameterInvalidMsg("no-raw-data collection %d vector field %q requires an ANN index before freezing", collectionID, field.GetName())
+		}
+		for _, def := range defs {
+			if err := indexparamcheck.ValidateNoRawDataIndexDefinition(collection.Schema, field, def.IndexParams, def.TypeParams); err != nil {
+				return merr.Wrapf(err, "collection %d field %q index %d", collectionID, field.GetName(), def.IndexID)
+			}
+			requiredANN[def.IndexID] = true
+		}
+	}
+
+	// Entity TTL (`ttl_field`) requires a visible STL_SORT scalar index so
+	// QueryNode evaluates `ttl_field IS NULL OR ttl_field > now` purely from
+	// persisted index artifacts without reading deleted external Parquet files.
+	requiredTTLScalar := make(map[int64]bool)
+	if required.HasTTLField {
+		if required.TTLField.GetDataType() != schemapb.DataType_Timestamptz {
+			return merr.WrapErrParameterInvalidMsg(
+				"no-raw-data collection %d ttl_field %q must reference a TIMESTAMPTZ field",
+				collectionID, required.TTLFieldName,
+			)
+		}
+		for _, def := range byField[required.TTLFieldID] {
+			if indexparamcheck.IsEligibleNoRawDataTTLIndex(def.IndexParams, def.TypeParams) {
+				requiredTTLScalar[def.IndexID] = true
+			}
+		}
+		if len(requiredTTLScalar) == 0 {
+			return merr.WrapErrParameterInvalidMsg(
+				"no-raw-data collection %d ttl_field %q requires a visible STL_SORT scalar index before freezing",
+				collectionID, required.TTLFieldName,
+			)
+		}
+	}
+
+	// Every active index (required vector ANN indexes, required ttl_field
+	// scalar indexes, and any other user-created scalar indexes), every
+	// enable_match text index, and enabled JSON key stats must finish on every
+	// live segment so workers never need to read deleted source Parquet files
+	// after freeze.
+	jsonStatsEnabled := meta.IsJSONKeyStatsEnabledForCollection(collection.Schema)
+	for _, seg := range nonempty {
+		segmentID := seg.GetID()
+		builds := s.indexMeta.GetSegmentIndexes(collectionID, segmentID)
+		for _, def := range activeIndexes {
+			build := builds[def.IndexID]
+			if build == nil || build.BuildID <= 0 || build.CollectionID != collectionID ||
+				build.PartitionID != seg.GetPartitionID() || build.SegmentID != segmentID {
+				return merr.WrapErrServiceNotReadyMsg("collection %d segment %d index %d (%s) is not built yet",
+					collectionID, segmentID, def.IndexID, def.IndexName)
+			}
+			switch build.IndexState {
+			case commonpb.IndexState_Failed:
+				return merr.WrapErrIndexBuildFailedMsg("collection %d segment %d index %d (%s) build %d failed: %s",
+					collectionID, segmentID, def.IndexID, def.IndexName, build.BuildID, build.FailReason)
+			case commonpb.IndexState_Finished:
+			default:
+				return merr.WrapErrServiceNotReadyMsg("collection %d segment %d index %d (%s) is still building (state=%s)",
+					collectionID, segmentID, def.IndexID, def.IndexName, build.IndexState.String())
+			}
+
+			switch {
+			case requiredANN[def.IndexID]:
+				if !indexparamcheck.IsNoRawDataANNIndexType(build.IndexType) {
+					return merr.WrapErrIndexNotSupported(build.IndexType, "unsupported actual no-raw-data ANN build type")
+				}
+			case requiredTTLScalar[def.IndexID]:
+				if !indexparamcheck.IsNoRawDataTTLScalarIndexType(build.IndexType) {
+					return merr.WrapErrIndexNotSupported(build.IndexType, "unsupported actual no-raw-data TTL scalar build type")
+				}
+			default:
+				continue
+			}
+			if len(build.IndexFileKeys) == 0 {
+				return merr.WrapErrDataIntegrityMsg("collection %d segment %d index %d (%s) build %d finished without index artifacts",
+					collectionID, segmentID, def.IndexID, def.IndexName, build.BuildID)
+			}
+		}
+
+		if err := s.checkStatsSubJobForFreeze(collectionID, segmentID, indexpb.StatsSubJob_TextIndexJob, len(required.TextMatchFieldIDs) > 0); err != nil {
+			return err
+		}
+		for _, field := range required.TextMatchFields {
+			textStats := seg.GetTextStatsLogs()[field.GetFieldID()]
+			if textStats == nil || len(textStats.GetFiles()) == 0 {
+				return merr.WrapErrServiceNotReadyMsg(
+					"collection %d segment %d text index for field %q is not built yet",
+					collectionID, segmentID, field.GetName(),
+				)
+			}
+		}
+
+		requireJSONStats := jsonStatsEnabled && len(required.JSONFieldIDs) > 0 && meta.CanBuildExternalJSONKeyIndex(seg)
+		if err := s.checkStatsSubJobForFreeze(collectionID, segmentID, indexpb.StatsSubJob_JsonKeyIndexJob, requireJSONStats); err != nil {
+			return err
+		}
+		if requireJSONStats && meta.NeedDoJSONKeyIndex(seg, required.JSONFieldIDs, true) {
+			return merr.WrapErrServiceNotReadyMsg(
+				"collection %d segment %d json key stats are not built yet; wait before freezing",
+				collectionID, segmentID,
+			)
+		}
+	}
+
+	return nil
+}
+
+func (s *Server) checkStatsSubJobForFreeze(collectionID, segmentID int64, subJob indexpb.StatsSubJob, required bool) error {
+	state := s.statsTaskMeta.GetStatsTaskStateBySegmentID(segmentID, subJob)
+	if state == indexpb.JobState_JobStateNone || state == indexpb.JobState_JobStateFinished {
+		return nil
+	}
+	t := s.statsTaskMeta.GetStatsTaskBySegmentID(segmentID, subJob)
+	switch t.GetState() {
+	case indexpb.JobState_JobStateInit, indexpb.JobState_JobStateInProgress, indexpb.JobState_JobStateRetry:
+		return merr.WrapErrServiceNotReadyMsg("collection %d segment %d %s task %d is still active (state=%s)", collectionID, segmentID, subJob, t.GetTaskID(), t.GetState())
+	case indexpb.JobState_JobStateFailed:
+		if required {
+			return merr.WrapErrIndexBuildFailedMsg("collection %d segment %d %s task %d failed: %s", collectionID, segmentID, subJob, t.GetTaskID(), t.GetFailReason())
+		}
+	}
+	return nil
+}

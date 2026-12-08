@@ -17,6 +17,7 @@
 package datacoord
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"math"
@@ -2478,6 +2479,10 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 		mlog.Warn(context.TODO(), "CreateSnapshot: collection not found after lock")
 		return merr.Status(merr.WrapErrCollectionNotFound(req.GetCollectionId())), nil
 	}
+	if typeutil.IsExternalCollectionNoRawDataMode(coll.Schema) {
+		recordDuration = false
+		return merr.Status(merr.WrapErrParameterInvalidMsg("snapshot is not supported for no-raw-data collections")), nil
+	}
 
 	// Double-check after acquiring lock — another goroutine may have created it.
 	// Same error-handling discipline as the pre-lock check above: only treat
@@ -2526,6 +2531,9 @@ func (s *Server) BatchUpdateManifest(ctx context.Context, req *datapb.BatchUpdat
 		mlog.Warn(context.TODO(), "BatchUpdateManifest failed to describe collection", mlog.Err(err))
 		return merr.Status(err), nil
 	}
+	if err := typeutil.ValidateNoRawDataNotFrozen(coll.GetSchema(), "batch update manifest"); err != nil {
+		return merr.Status(err), nil
+	}
 	dbName := coll.GetDbName()
 	collectionName := coll.GetCollectionName()
 	broadcaster, err := broadcast.StartBroadcastWithResourceKeys(ctx,
@@ -2538,8 +2546,26 @@ func (s *Server) BatchUpdateManifest(ctx context.Context, req *datapb.BatchUpdat
 	}
 	defer broadcaster.Close()
 
+	// Only no-raw-data collections can freeze. The mode is immutable.
+	if typeutil.IsExternalCollectionNoRawDataMode(coll.GetSchema()) {
+		schema, err := s.getSchema(ctx, req.GetCollectionId())
+		if err != nil {
+			return merr.Status(err), nil
+		}
+		if err := typeutil.ValidateNoRawDataNotFrozen(schema, "batch update manifest"); err != nil {
+			return merr.Status(err), nil
+		}
+	}
+
 	items := make([]*messagespb.BatchUpdateManifestItem, 0, len(req.GetItems()))
 	for _, item := range req.GetItems() {
+		seg := s.meta.GetSegment(ctx, item.GetSegmentId())
+		if seg == nil {
+			return merr.Status(merr.WrapErrSegmentNotFound(item.GetSegmentId())), nil
+		}
+		if seg.GetCollectionID() != req.GetCollectionId() {
+			return merr.Status(merr.WrapErrParameterInvalidMsg("segment %d does not belong to collection %d", item.GetSegmentId(), req.GetCollectionId())), nil
+		}
 		items = append(items, &messagespb.BatchUpdateManifestItem{
 			SegmentId:       item.GetSegmentId(),
 			ManifestVersion: item.GetManifestVersion(),
@@ -3126,15 +3152,30 @@ func (s *Server) RefreshExternalCollection(ctx context.Context, req *datapb.Refr
 		}, nil
 	}
 
+	collection, err := s.handler.GetCollection(ctx, req.GetCollectionId())
+	if err != nil {
+		return &datapb.RefreshExternalCollectionResponse{Status: merr.Status(err)}, nil
+	}
+	if typeutil.IsExternalCollectionNoRawDataMode(collection.Schema) {
+		if err := typeutil.ValidateNoRawDataNotFrozen(collection.Schema, "refresh external collection"); err != nil {
+			return &datapb.RefreshExternalCollectionResponse{Status: merr.Status(err)}, nil
+		}
+		source := cmp.Or(req.GetExternalSource(), collection.Schema.GetExternalSource())
+		spec := cmp.Or(req.GetExternalSpec(), collection.Schema.GetExternalSpec())
+		if err := typeutil.ValidateNoRawDataExternalSourceAndSpec(source, spec); err != nil {
+			return &datapb.RefreshExternalCollectionResponse{Status: merr.Status(err)}, nil
+		}
+	}
+
 	// Pre-allocate JobID for idempotency (ensures same JobID even if retry after failure)
 	allocatedJobID, err := s.allocator.AllocID(ctx)
 	if err != nil {
-		mlog.Warn(context.TODO(), "failed to allocate job ID", mlog.Err(err))
+		mlog.Warn(ctx, "failed to allocate job ID", mlog.Err(err))
 		return &datapb.RefreshExternalCollectionResponse{
 			Status: merr.Status(err),
 		}, nil
 	}
-	mlog.Info(context.TODO(), "pre-allocated job ID for refresh", mlog.Int64("jobID", allocatedJobID))
+	mlog.Info(ctx, "pre-allocated job ID for refresh", mlog.Int64("jobID", allocatedJobID))
 
 	// Build and broadcast the message
 	msg := message.NewRefreshExternalCollectionMessageBuilderV2().

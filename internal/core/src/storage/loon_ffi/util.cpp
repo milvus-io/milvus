@@ -27,6 +27,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -42,13 +43,16 @@
 #include "simdjson.h"
 #include "common/EasyAssert.h"
 #include "common/ExternalSpecKey.h"
+#include "common/CGoCatch.h"
 #include "log/Log.h"
 #include "common/type_c.h"
 #include "milvus-storage/common/extend_status.h"
 #include "milvus-storage/ffi_c.h"
+#include "milvus-storage/ffi_internal/bridge.h"
 #include "milvus-storage/ffi_internal/ffi_error_code.h"
 #include "milvus-storage/ffi_internal/result.h"
 #include "milvus-storage/filesystem/fs.h"
+#include "milvus-storage/manifest.h"
 #include "milvus-storage/properties.h"
 #include "milvus-storage/transaction/transaction.h"
 #include "nlohmann/json_fwd.hpp"
@@ -63,6 +67,35 @@ namespace {
 std::mutex broker_policy_mutex;
 std::optional<std::unordered_set<std::string>> broker_allowed_endpoints;
 }  // namespace
+
+extern "C" CStatus
+DeserializeExternalExploreManifest(const uint8_t* data,
+                                   uint64_t size,
+                                   LoonManifest** out_manifest) {
+    try {
+        AssertInfo(out_manifest != nullptr, "missing explore manifest output");
+        *out_manifest = nullptr;
+        AssertInfo(data != nullptr, "null explore manifest input");
+        if (size == 0) {
+            ThrowInfo(milvus::DataFormatBroken, "empty explore manifest input");
+        }
+        std::istringstream input(
+            std::string(reinterpret_cast<const char*>(data), size));
+        auto manifest = std::make_shared<milvus_storage::api::Manifest>();
+        auto status = manifest->deserialize(input);
+        if (!status.ok()) {
+            ThrowInfo(milvus::DataFormatBroken,
+                      "invalid persisted explore manifest: {}",
+                      status.ToString());
+        }
+        status = milvus_storage::manifest_export(manifest, out_manifest);
+        if (!status.ok()) {
+            throw milvus_storage::ToSegcoreError(status);
+        }
+        return milvus::SuccessCStatus();
+    }
+    CGO_CATCH_AND_RETURN_CSTATUS
+}
 
 std::optional<int64_t>
 TryParseCanonicalFieldID(std::string_view value) {

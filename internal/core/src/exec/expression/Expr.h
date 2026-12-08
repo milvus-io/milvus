@@ -17,10 +17,12 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <exception>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -418,11 +420,12 @@ class Expr : public std::enable_shared_from_this<Expr> {
         }
     }
 
+    static void
+    WaitForPrefetches(const std::vector<std::shared_ptr<Expr>>& exprs);
+
     virtual void
     WaitPrefetch() {
-        for (const auto& input : inputs_) {
-            input->WaitPrefetch();
-        }
+        WaitForPrefetches(inputs_);
     }
 
     // Bind the request-scoped sealed read snapshot to this expression.
@@ -543,17 +546,18 @@ class SegmentExpr : public Expr {
         if (pinned_index_initialized_) {
             return;
         }
-        pinned_index_initialized_ = true;
         auto schema = segment_->get_schema_snapshot();
         auto& field_meta = (*schema)[field_id_];
-        pinned_index_ = PinIndex(op_ctx_,
-                                 segment_,
-                                 field_meta,
-                                 nested_path_,
-                                 value_type_,
-                                 allow_any_json_cast_type_,
-                                 is_json_contains_);
+        auto pinned = PinIndex(op_ctx_,
+                               segment_,
+                               field_meta,
+                               nested_path_,
+                               value_type_,
+                               allow_any_json_cast_type_,
+                               is_json_contains_);
+        pinned_index_ = std::move(pinned);
         num_index_chunk_ = pinned_index_.size();
+        pinned_index_initialized_ = true;
     }
 
     virtual bool
@@ -602,6 +606,13 @@ class SegmentExpr : public Expr {
                          : segment_->GetStructElementOffsets(field_id);
     }
 
+    void
+    ThrowIfNoRawDataMissingColumn(FieldId field_id) const {
+        if (segment_->type() == SegmentType::Sealed) {
+            segcore::ThrowIfNoRawDataExternalField(*segment_, field_id);
+        }
+    }
+
     // Pinned sealed chunk data view. When a request-scoped snapshot is bound,
     // read the column from the frozen published state (same generation as the
     // chunk boundaries above); otherwise fall back to the segment.
@@ -610,6 +621,9 @@ class SegmentExpr : public Expr {
     GetChunkData(FieldId field_id, int64_t chunk_id) const {
         if (snapshot_) {
             auto* column = snapshot_->GetColumn(field_id);
+            if (!column) {
+                ThrowIfNoRawDataMissingColumn(field_id);
+            }
             AssertInfo(column != nullptr,
                        "field {} must exist when getting chunk data",
                        field_id.get());
@@ -632,6 +646,9 @@ class SegmentExpr : public Expr {
                      std::nullopt) const {
         if (snapshot_) {
             auto* column = snapshot_->GetColumn(field_id);
+            if (!column) {
+                ThrowIfNoRawDataMissingColumn(field_id);
+            }
             AssertInfo(column != nullptr,
                        "field {} must exist when getting chunk view",
                        field_id.get());
@@ -671,6 +688,9 @@ class SegmentExpr : public Expr {
                            const FixedVector<int32_t>& offsets) const {
         if (snapshot_) {
             auto* column = snapshot_->GetColumn(field_id);
+            if (!column) {
+                ThrowIfNoRawDataMissingColumn(field_id);
+            }
             AssertInfo(column != nullptr,
                        "field {} must exist when getting chunk views by "
                        "offsets",
@@ -754,6 +774,9 @@ class SegmentExpr : public Expr {
         }
         if (snapshot_) {
             auto* column = snapshot_->GetColumn(field_id);
+            if (!column) {
+                ThrowIfNoRawDataMissingColumn(field_id);
+            }
             AssertInfo(column != nullptr,
                        "field {} column must exist when validity is requested",
                        field_id.get());
@@ -778,6 +801,9 @@ class SegmentExpr : public Expr {
         }
         if (snapshot_) {
             auto* column = snapshot_->GetColumn(field_id);
+            if (!column) {
+                ThrowIfNoRawDataMissingColumn(field_id);
+            }
             AssertInfo(column != nullptr,
                        "field {} column must exist when validity is requested",
                        field_id.get());
@@ -801,6 +827,11 @@ class SegmentExpr : public Expr {
 
     void
     MoveCursorForData() {
+        if (!has_field_data_at_init_) {
+            current_data_global_pos_ +=
+                std::min(batch_size_, active_count_ - current_data_global_pos_);
+            return;
+        }
         int64_t processed_size = 0;
         for (size_t i = current_data_chunk_; i < num_data_chunk_; i++) {
             auto data_pos =
@@ -970,7 +1001,8 @@ class SegmentExpr : public Expr {
     int64_t
     GetNextBatchSize() {
         EnsureExecPathDetermined();
-        if (exec_path_ == ExprExecPath::JsonStats) {
+        if (exec_path_ == ExprExecPath::JsonStats ||
+            (!UseIndexCursor() && !has_field_data_at_init_)) {
             const auto remaining = active_count_ - current_data_global_pos_;
             return remaining <= 0 ? 0 : std::min(batch_size_, remaining);
         }
@@ -2600,6 +2632,10 @@ class SegmentExpr : public Expr {
         AssertInfo(segment_->type() == SegmentType::Sealed,
                    "ProcessDataChunkForRange requires sealed segment");
 
+        if (!has_field_data_at_init_) {
+            ThrowIfNoRawDataMissingColumn(field_id_);
+        }
+
         int64_t processed_size = 0;
         int64_t remaining = size;
 
@@ -3265,13 +3301,78 @@ class SegmentExpr : public Expr {
         return exec_path_ == ExprExecPath::ScalarIndex;
     }
 
+    bool
+    SupportOffsetInput() override {
+        if (segment_->type() == SegmentType::Sealed &&
+            !has_field_data_at_init_) {
+            if (segcore::IsNoRawDataExternalField(*segment_, field_id_)) {
+                try {
+                    EnsureExecPathDetermined();
+                } catch (const SegcoreError& e) {
+                    if (e.get_error_code() == ErrorCode::Unsupported) {
+                        return false;
+                    }
+                    throw;
+                }
+                if (exec_path_ == ExprExecPath::ScalarIndex) {
+                    if (field_type_ == DataType::JSON ||
+                        field_type_ == DataType::ARRAY) {
+                        return false;
+                    }
+                    return !pinned_index_.empty() &&
+                           pinned_index_[0].get()->HasRawData();
+                }
+                if (exec_path_ == ExprExecPath::JsonStats ||
+                    exec_path_ == ExprExecPath::TextIndex ||
+                    CanUseNgramIndex()) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    // Single source of truth for whether a 3.0 SegmentExpr will read raw
+    // column chunks. NGRAM keeps exec_path_ == RawData on 3.0 because
+    // HasCompatibleScalarIndex() excludes it, while ExecNgramMatch() handles
+    // it without raw data unless Phase 2 needs verification.
+    bool
+    NeedsRawColumnData() const {
+        return exec_path_ == ExprExecPath::RawData && !CanUseNgramIndex();
+    }
+
+    virtual bool
+    UsesRawDataForNoRawDataCheck() const {
+        return NeedsRawColumnData();
+    }
+
     void
     EnsureExecPathDetermined() const {
-        std::call_once(determine_exec_path_once_, [this]() {
-            auto self = const_cast<SegmentExpr*>(this);
-            self->DetermineExecPath();
-            self->FallbackToJsonStatsIfEligible();
-        });
+        if (!exec_path_ready_.load(std::memory_order_acquire)) {
+            std::call_once(determine_exec_path_once_, [this]() {
+                // Publish a terminal failure as well as a successful path.
+                // Letting an exception escape can leave pthread_once active on
+                // this runtime, so cleanup's second call would wait forever
+                // after prefetch fails, and probes like SupportOffsetInput or
+                // RawExprCacheAdapter::EnsureLookup must observe the original
+                // error rather than downgrading a transient failure.
+                try {
+                    auto self = const_cast<SegmentExpr*>(this);
+                    self->DetermineExecPath();
+                    self->FallbackToJsonStatsIfEligible();
+                    if (!self->has_field_data_at_init_ &&
+                        self->UsesRawDataForNoRawDataCheck()) {
+                        self->ThrowIfNoRawDataMissingColumn(self->field_id_);
+                    }
+                } catch (...) {
+                    determine_exec_path_error_ = std::current_exception();
+                }
+                exec_path_ready_.store(true, std::memory_order_release);
+            });
+        }
+        if (determine_exec_path_error_) {
+            std::rethrow_exception(determine_exec_path_error_);
+        }
     }
 
     // Determine the execution path for this expression.
@@ -3407,7 +3508,7 @@ class SegmentExpr : public Expr {
             return;
         }
         EnsureExecPathDetermined();
-        if (exec_path_ == ExprExecPath::RawData) {
+        if (NeedsRawColumnData() && has_field_data_at_init_) {
             if (ShouldPrefetchRawDataEagerly()) {
                 PrefetchRawData();
                 prefetched_ = true;
@@ -3556,6 +3657,8 @@ class SegmentExpr : public Expr {
     // prefetch pool. Direct callers that do not prefetch determine it lazily.
     ExprExecPath exec_path_{ExprExecPath::RawData};
     mutable std::once_flag determine_exec_path_once_;
+    mutable std::atomic<bool> exec_path_ready_{false};
+    mutable std::exception_ptr determine_exec_path_error_;
     // Flag set by SetExecuteAllAtOnce() to enable move-based fast paths,
     // avoiding bitmap copies in ProcessIndexChunks/SliceCachedResult.
     bool execute_all_at_once_{false};
@@ -3732,9 +3835,7 @@ class ExprSet {
 
     void
     WaitPrefetch() {
-        for (const auto& expr : exprs_) {
-            expr->WaitPrefetch();
-        }
+        Expr::WaitForPrefetches(exprs_);
     }
 
  private:

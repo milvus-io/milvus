@@ -64,7 +64,7 @@ type ExternalCollectionRefreshMeta struct {
 	// jobID -> Job
 	jobs *typeutil.ConcurrentMap[int64, *datapb.ExternalCollectionRefreshJob]
 	// collectionID -> (jobID -> Job)
-	collectionJobs *typeutil.ConcurrentMap[UniqueID, *typeutil.ConcurrentMap[int64, *datapb.ExternalCollectionRefreshJob]]
+	collectionJobs *typeutil.ConcurrentMap[UniqueID, *collectionRefreshJobs]
 
 	// ============ Task Indexes ============
 	// taskID -> Task
@@ -94,7 +94,7 @@ func NewExternalCollectionRefreshMeta(
 		jobLock:        lock.NewKeyLock[UniqueID](),
 		taskLock:       lock.NewKeyLock[int64](),
 		jobs:           typeutil.NewConcurrentMap[int64, *datapb.ExternalCollectionRefreshJob](),
-		collectionJobs: typeutil.NewConcurrentMap[UniqueID, *typeutil.ConcurrentMap[int64, *datapb.ExternalCollectionRefreshJob]](),
+		collectionJobs: typeutil.NewConcurrentMap[UniqueID, *collectionRefreshJobs](),
 		tasks:          typeutil.NewConcurrentMap[int64, *datapb.ExternalCollectionRefreshTask](),
 		jobTasks:       typeutil.NewConcurrentMap[int64, *typeutil.ConcurrentMap[int64, *datapb.ExternalCollectionRefreshTask]](),
 	}
@@ -139,21 +139,89 @@ func (m *ExternalCollectionRefreshMeta) ReloadFromKV() error {
 	return nil
 }
 
-func (m *ExternalCollectionRefreshMeta) addToCollectionJobs(job *datapb.ExternalCollectionRefreshJob) {
-	jobMap, _ := m.collectionJobs.GetOrInsert(
-		job.GetCollectionId(),
-		typeutil.NewConcurrentMap[int64, *datapb.ExternalCollectionRefreshJob](),
-	)
-	jobMap.Insert(job.GetJobId(), job)
+// ==================== Internal Helper Methods ====================
+
+// Each collection's job lock guards the job map and its applied-job index.
+type collectionRefreshJobs struct {
+	jobs         map[int64]*datapb.ExternalCollectionRefreshJob
+	latest       *datapb.ExternalCollectionRefreshJob
+	appliedCount int
 }
 
-func (m *ExternalCollectionRefreshMeta) removeFromCollectionJobs(collectionID int64, jobID int64) {
-	if jobMap, ok := m.collectionJobs.Get(collectionID); ok {
-		jobMap.Remove(jobID)
-		if jobMap.Len() == 0 {
-			m.collectionJobs.Remove(collectionID)
+func refreshJobApplied(job *datapb.ExternalCollectionRefreshJob) bool {
+	return job.GetState() == indexpb.JobState_JobStateFinished || job.GetIndexWaitStartedTime() > 0
+}
+
+func (m *ExternalCollectionRefreshMeta) addToCollectionJobs(job *datapb.ExternalCollectionRefreshJob) {
+	group, ok := m.collectionJobs.Get(job.GetCollectionId())
+	if !ok {
+		group = &collectionRefreshJobs{jobs: make(map[int64]*datapb.ExternalCollectionRefreshJob)}
+		m.collectionJobs.Insert(job.GetCollectionId(), group)
+	}
+	id := job.GetJobId()
+	old := group.jobs[id]
+	group.jobs[id] = job
+	if refreshJobApplied(job) {
+		if !refreshJobApplied(old) {
+			group.appliedCount++
+		}
+		if group.latest == nil || id >= group.latest.GetJobId() {
+			group.latest = job
+		}
+	} else if refreshJobApplied(old) {
+		group.removeApplied(old)
+	}
+}
+
+func (g *collectionRefreshJobs) removeApplied(job *datapb.ExternalCollectionRefreshJob) {
+	g.appliedCount--
+	if g.latest.GetJobId() != job.GetJobId() {
+		return
+	}
+	g.latest = nil
+	if g.appliedCount > 0 {
+		for _, candidate := range g.jobs {
+			if refreshJobApplied(candidate) && (g.latest == nil || candidate.GetJobId() > g.latest.GetJobId()) {
+				g.latest = candidate
+			}
 		}
 	}
+}
+
+func (m *ExternalCollectionRefreshMeta) removeFromCollectionJobs(collectionID, jobID int64) {
+	group, _ := m.collectionJobs.Get(collectionID)
+	job := group.jobs[jobID]
+	delete(group.jobs, jobID)
+	if refreshJobApplied(job) {
+		group.removeApplied(job)
+	}
+	if len(group.jobs) == 0 {
+		m.collectionJobs.Remove(collectionID)
+	}
+}
+
+// latestApplied returns the immutable catalog snapshot and the number of applied
+// jobs still retained for this collection. Mutations install a new snapshot.
+func (m *ExternalCollectionRefreshMeta) latestApplied(collectionID int64) (*datapb.ExternalCollectionRefreshJob, int) {
+	if m == nil {
+		return nil, 0
+	}
+	m.jobLock.RLock(collectionID)
+	defer m.jobLock.RUnlock(collectionID)
+	group, ok := m.collectionJobs.Get(collectionID)
+	if !ok {
+		return nil, 0
+	}
+	return group.latest, group.appliedCount
+}
+
+// GetLatestAppliedJob returns an independent snapshot, ordered by job ID across restarts.
+func (m *ExternalCollectionRefreshMeta) GetLatestAppliedJob(collectionID int64) *datapb.ExternalCollectionRefreshJob {
+	job, _ := m.latestApplied(collectionID)
+	if job == nil {
+		return nil
+	}
+	return proto.Clone(job).(*datapb.ExternalCollectionRefreshJob)
 }
 
 func (m *ExternalCollectionRefreshMeta) addToJobTasks(task *datapb.ExternalCollectionRefreshTask) {
@@ -204,8 +272,9 @@ func (m *ExternalCollectionRefreshMeta) AddJob(job *datapb.ExternalCollectionRef
 		return err
 	}
 
-	m.jobs.Insert(job.GetJobId(), job)
-	m.addToCollectionJobs(job)
+	stored := proto.Clone(job).(*datapb.ExternalCollectionRefreshJob)
+	m.jobs.Insert(stored.GetJobId(), stored)
+	m.addToCollectionJobs(stored)
 
 	mlog.Info(m.ctx, "add refresh job success",
 		mlog.Int64("jobID", job.GetJobId()),
@@ -234,15 +303,14 @@ func (m *ExternalCollectionRefreshMeta) GetActiveJobByCollectionID(collectionID 
 	}
 
 	var newestJob *datapb.ExternalCollectionRefreshJob
-	jobMap.Range(func(_ int64, job *datapb.ExternalCollectionRefreshJob) bool {
+	for _, job := range jobMap.jobs {
 		switch job.GetState() {
 		case indexpb.JobState_JobStateInit, indexpb.JobState_JobStateRetry, indexpb.JobState_JobStateInProgress:
 			if newestJob == nil || job.GetStartTime() > newestJob.GetStartTime() {
 				newestJob = job
 			}
 		}
-		return true
-	})
+	}
 	if newestJob != nil {
 		return proto.Clone(newestJob).(*datapb.ExternalCollectionRefreshJob)
 	}
@@ -260,20 +328,22 @@ func (m *ExternalCollectionRefreshMeta) ListJobsByCollectionID(collectionID int6
 	}
 
 	jobs := make([]*datapb.ExternalCollectionRefreshJob, 0)
-	jobMap.Range(func(_ int64, job *datapb.ExternalCollectionRefreshJob) bool {
+	for _, job := range jobMap.jobs {
 		jobs = append(jobs, proto.Clone(job).(*datapb.ExternalCollectionRefreshJob))
-		return true
-	})
+	}
 
-	// Sort by StartTime descending (most recent first)
+	// Sort by StartTime descending, breaking ties by JobId descending (most recent first)
 	sort.Slice(jobs, func(i, j int) bool {
-		return jobs[i].GetStartTime() > jobs[j].GetStartTime()
+		if jobs[i].GetStartTime() != jobs[j].GetStartTime() {
+			return jobs[i].GetStartTime() > jobs[j].GetStartTime()
+		}
+		return jobs[i].GetJobId() > jobs[j].GetJobId()
 	})
 
 	return jobs
 }
 
-// ListAllJobs returns all jobs, sorted by start_time descending.
+// ListAllJobs returns all jobs, sorted by start_time descending, breaking ties by JobId descending.
 func (m *ExternalCollectionRefreshMeta) ListAllJobs() []*datapb.ExternalCollectionRefreshJob {
 	jobs := make([]*datapb.ExternalCollectionRefreshJob, 0, m.jobs.Len())
 	m.jobs.Range(func(_ int64, job *datapb.ExternalCollectionRefreshJob) bool {
@@ -282,7 +352,10 @@ func (m *ExternalCollectionRefreshMeta) ListAllJobs() []*datapb.ExternalCollecti
 	})
 
 	sort.Slice(jobs, func(i, j int) bool {
-		return jobs[i].GetStartTime() > jobs[j].GetStartTime()
+		if jobs[i].GetStartTime() != jobs[j].GetStartTime() {
+			return jobs[i].GetStartTime() > jobs[j].GetStartTime()
+		}
+		return jobs[i].GetJobId() > jobs[j].GetJobId()
 	})
 
 	return jobs

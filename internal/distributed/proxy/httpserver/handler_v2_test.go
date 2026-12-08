@@ -8153,3 +8153,164 @@ func TestConditionalUpsertAllSkippedResponse(t *testing.T) {
 	assert.Equal(t, []interface{}{}, data["upsertIds"])
 	assert.Equal(t, []interface{}{}, data["succIndex"])
 }
+
+type noRawDataProjectionRESTProxy struct{ types.ProxyComponent }
+
+func TestNoRawDataRESTDefaultOutputFieldProvenance(t *testing.T) {
+	quota := paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key
+	paramtable.Get().Save(quota, "false")
+	defer paramtable.Get().Reset(quota)
+	schema := generateCollectionSchema(schemapb.DataType_Int64, false, true)
+	desc := mockey.Mock((*noRawDataProjectionRESTProxy).DescribeCollection).
+		Return(&milvuspb.DescribeCollectionResponse{Status: merr.Success(), Schema: schema}, nil).Build()
+	defer desc.UnPatch()
+
+	mockProxy := &noRawDataProjectionRESTProxy{}
+	var v1Handler http.Handler = initHTTPServer(mockProxy, false)
+	v2Handler := initHTTPServerV2(mockProxy, false)
+
+	for _, route := range []struct {
+		path, input string
+		v2          bool
+	}{
+		{path: versional(VectorQueryPath), input: `"filter":"book_id > 0"`},
+		{path: versional(VectorGetPath), input: `"id":1`},
+		{path: versionalV2(EntityCategory, QueryAction), input: `"filter":"book_id > 0"`, v2: true},
+		{path: versionalV2(EntityCategory, GetAction), input: `"id":1`, v2: true},
+	} {
+		t.Run(route.path, func(t *testing.T) {
+			handler := v1Handler
+			if route.v2 {
+				handler = v2Handler
+			}
+			for _, projection := range []struct {
+				name, body string
+				defaulted  bool
+				wantFields []string
+			}{
+				{name: "omitted", defaulted: true, wantFields: []string{"*"}},
+				{name: "explicit wildcard", body: `,"outputFields":["*"]`, wantFields: []string{"*"}},
+				{name: "uppercase explicit wildcard", body: `,"OutputFields":["*"]`, wantFields: []string{"*"}},
+				{name: "explicit locator", body: `,"outputFields":["__source_location__"]`, wantFields: []string{common.SourceLocationFieldName}},
+				{name: "explicit empty", body: `,"outputFields":[]`},
+				{name: "explicit null", body: `,"outputFields":null`},
+			} {
+				t.Run(projection.name, func(t *testing.T) {
+					var queryRequest *milvuspb.QueryRequest
+					var defaulted bool
+					query := mockey.Mock((*noRawDataProjectionRESTProxy).Query).To(
+						func(_ *noRawDataProjectionRESTProxy, ctx context.Context, req *milvuspb.QueryRequest) (*milvuspb.QueryResults, error) {
+							queryRequest = req
+							defaulted = requestutil.HasRESTDefaultOutputFields(ctx)
+							return &milvuspb.QueryResults{Status: merr.Success()}, nil
+						}).Build()
+					defer query.UnPatch()
+
+					body := `{"collectionName":"` + DefaultCollectionName + `",` + route.input + projection.body + `}`
+					req := httptest.NewRequest(http.MethodPost, route.path, strings.NewReader(body))
+					req.Header.Set("Content-Type", "application/json")
+					w := httptest.NewRecorder()
+					handler.ServeHTTP(w, req)
+					require.NotNil(t, queryRequest, w.Body.String())
+					require.ElementsMatch(t, projection.wantFields, queryRequest.GetOutputFields())
+					require.Equal(t, projection.defaulted, defaulted)
+				})
+			}
+		})
+	}
+}
+
+func TestNoRawDataRESTV2CreateIndexesWithoutLoading(t *testing.T) {
+	quota := paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key
+	paramtable.Get().Save(quota, "false")
+	defer paramtable.Get().Reset(quota)
+
+	proxy := &externalCollectionRESTProxy{}
+	index := mockey.Mock((*externalCollectionRESTProxy).CreateIndex).To(func(p *externalCollectionRESTProxy, _ context.Context, req *milvuspb.CreateIndexRequest) (*commonpb.Status, error) {
+		require.NotNil(t, p.createReq)
+		p.createIndexReqs = append(p.createIndexReqs, req)
+		return &commonpb.Status{Reason: "index hint"}, nil
+	}).Build()
+	defer index.UnPatch()
+	load := mockey.Mock((*mockProxyComponent).LoadCollection).Return(merr.Success(), nil).Build()
+	defer load.UnPatch()
+
+	body := `{
+		"collectionName":"ext",
+		"properties":{"external.no_raw_data_mode":"true"},
+		"schema":{"externalSource":"s3://bucket/data","externalSpec":"{\"format\":\"parquet\"}","fields":[
+			{"fieldName":"vec","externalField":"embedding","dataType":"FloatVector","elementTypeParams":{"dim":4}}
+		]},
+		"indexParams":[{"fieldName":"vec","indexName":"ann","indexType":"HNSW","metricType":"L2","params":{"M":16,"efConstruction":64}}]
+	}`
+	req := httptest.NewRequest(http.MethodPost, versionalV2(CollectionCategory, CreateAction), strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	initHTTPServerV2(proxy, false).ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Equal(t, "ext", proxy.createReq.GetCollectionName())
+	require.Len(t, proxy.createIndexReqs, 1)
+	require.Equal(t, "ann", proxy.createIndexReqs[0].GetIndexName())
+	require.Zero(t, load.Times())
+	var response ReturnErrMsg
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
+	require.Zero(t, response.Code)
+	require.Equal(t, `field "vec", index "ann": index hint`, response.Message)
+}
+
+func TestNoRawDataRESTV2CreateCollectionForwardsProperty(t *testing.T) {
+	quota := paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key
+	paramtable.Get().Save(quota, "false")
+	defer paramtable.Get().Reset(quota)
+
+	handler := initHTTPServerV2(&noRawDataProjectionRESTProxy{}, false)
+
+	for _, tc := range []struct {
+		name    string
+		body    string
+		wantErr bool
+	}{
+		{
+			name: "via properties",
+			body: `{"collectionName":"ext_no_raw","schema":{"fields":[{"fieldName":"vec","dataType":"FloatVector","elementTypeParams":{"dim":"4"},"externalField":"vec"}],"externalSource":"s3://bucket/prefix","externalSpec":"{\"format\":\"parquet\"}"},"properties":{"external.no_raw_data_mode":"true"}}`,
+		},
+		{
+			name: "via params",
+			body: `{"collectionName":"ext_no_raw","schema":{"fields":[{"fieldName":"vec","dataType":"FloatVector","elementTypeParams":{"dim":"4"},"externalField":"vec"}],"externalSource":"s3://bucket/prefix","externalSpec":"{\"format\":\"parquet\"}"},"params":{"external.no_raw_data_mode":true}}`,
+		},
+		{
+			name:    "case variant in properties forwarded for rejection",
+			body:    `{"collectionName":"ext_no_raw","schema":{"fields":[{"fieldName":"vec","dataType":"FloatVector","elementTypeParams":{"dim":"4"},"externalField":"vec"}],"externalSource":"s3://bucket/prefix","externalSpec":"{\"format\":\"parquet\"}"},"properties":{"External.no_raw_data_mode":"true"}}`,
+			wantErr: true,
+		},
+		{
+			name:    "case variant in params forwarded for rejection",
+			body:    `{"collectionName":"ext_no_raw","schema":{"fields":[{"fieldName":"vec","dataType":"FloatVector","elementTypeParams":{"dim":"4"},"externalField":"vec"}],"externalSource":"s3://bucket/prefix","externalSpec":"{\"format\":\"parquet\"}"},"params":{"EXTERNAL.NO_RAW_DATA_MODE":true}}`,
+			wantErr: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var captured *milvuspb.CreateCollectionRequest
+			patch := mockey.Mock((*noRawDataProjectionRESTProxy).CreateCollection).To(
+				func(_ *noRawDataProjectionRESTProxy, _ context.Context, req *milvuspb.CreateCollectionRequest) (*commonpb.Status, error) {
+					captured = req
+					return merr.Success(), nil
+				}).Build()
+			defer patch.UnPatch()
+
+			req := httptest.NewRequest(http.MethodPost, versionalV2(CollectionCategory, CreateAction), strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, req)
+
+			require.NotNil(t, captured, w.Body.String())
+			mode, err := common.GetExternalCollectionNoRawDataMode(captured.GetProperties())
+			if tc.wantErr {
+				require.ErrorIs(t, err, merr.ErrParameterInvalid)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, "true", mode)
+		})
+	}
+}

@@ -30,11 +30,13 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
+	"github.com/milvus-io/milvus/internal/metastore/model"
 	imocks "github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/mocks/streamingcoord/server/mock_balancer"
 	"github.com/milvus-io/milvus/internal/mocks/streamingcoord/server/mock_broadcaster"
 	mockrootcoord "github.com/milvus-io/milvus/internal/rootcoord/mocks"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/balance"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/proxypb"
@@ -1148,4 +1150,253 @@ func assertDynamicSchema(t *testing.T, ctx context.Context, core *Core, dbName s
 	}
 	require.True(t, coll.Fields[len(coll.Fields)-1].IsDynamic)
 	require.Equal(t, coll.Fields[len(coll.Fields)-1].DataType, schemapb.DataType_JSON)
+}
+
+func TestNoRawDataRootCoordRejectsModeAlter(t *testing.T) {
+	lock := mockey.Mock((*Core).startBroadcastWithAliasOrCollectionLock).
+		Return(nil, merr.WrapErrServiceInternalMsg("unexpected collection lock")).Build()
+	defer lock.UnPatch()
+	for _, tc := range []struct {
+		name   string
+		props  []*commonpb.KeyValuePair
+		delete []string
+	}{
+		{"set false", []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataModeKey, Value: "false"}}, nil},
+		{"delete", nil, []string{common.ExternalCollectionNoRawDataModeKey}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := (&Core{}).broadcastAlterCollectionForAlterCollection(context.Background(), &milvuspb.AlterCollectionRequest{
+				CollectionName: "test", Properties: tc.props, DeleteKeys: tc.delete,
+			})
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			require.ErrorContains(t, err, common.ExternalCollectionNoRawDataModeKey)
+		})
+	}
+}
+
+func TestNoRawDataRootCoordPropertyPublication(t *testing.T) {
+	coll := &model.Collection{
+		CollectionID: 1, Name: "test", DBName: "default", SchemaVersion: 7,
+		VirtualChannelNames: []string{"p_1v0"}, ExternalSource: "s3://bucket/data/",
+		ExternalSpec: `{"format":"parquet"}`,
+		Properties:   []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"}},
+		Fields: []*model.Field{
+			{FieldID: 100, Name: "ttl", DataType: schemapb.DataType_Timestamptz, ExternalField: "ttl", Nullable: true},
+			{
+				FieldID: 101, Name: common.SourceLocationFieldName, DataType: schemapb.DataType_VarChar,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "8192"}},
+			},
+		},
+	}
+	api := &createAdmissionBroadcaster{}
+	lock := mockey.Mock((*Core).startBroadcastWithAliasOrCollectionLock).Return(api, nil).Build()
+	defer lock.UnPatch()
+	collLock := mockey.Mock((*Core).startBroadcastWithCollectionLock).Return(api, nil).Build()
+	defer collLock.UnPatch()
+	closeAPI := mockey.Mock((*createAdmissionBroadcaster).Close).Return().Build()
+	defer closeAPI.UnPatch()
+	getColl := mockey.Mock((*noRawDataScanMeta).GetCollectionByName).Return(coll, nil).Build()
+	defer getColl.UnPatch()
+	expire := mockey.Mock((*Core).getCacheExpireForCollection).Return(nil, nil).Build()
+	defer expire.UnPatch()
+
+	var sent *schemapb.CollectionSchema
+	mockBroadcast := mockey.Mock((*createAdmissionBroadcaster).Broadcast).To(func(_ *createAdmissionBroadcaster, _ context.Context, msg message.BroadcastMutableMessage) (*types.BroadcastAppendResult, error) {
+		alter := message.MustAsMutableAlterCollectionMessageV2(msg)
+		updated := coll.Clone()
+		updated.ApplyUpdates(alter.Header(), alter.MustBody())
+		sent = updated.ToCollectionSchemaPB()
+		return &types.BroadcastAppendResult{}, nil
+	}).Build()
+	defer mockBroadcast.UnPatch()
+
+	core := &Core{meta: &noRawDataScanMeta{}}
+	for _, tc := range []struct {
+		name, key, value, wantErr string
+	}{
+		{"ttl field", common.CollectionTTLFieldKey, "ttl", ""},
+		{"non parquet source", common.CollectionExternalSpec, `{"format":"lance-table"}`, "Parquet"},
+		{"parquet source update", common.CollectionExternalSource, "s3://bucket/next/", ""},
+		{"unrelated schema refresh", common.CollectionTTLConfigKey, "60", ""},
+		{"enable dynamic field", common.EnableDynamicSchemaKey, "true", "dynamic fields"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sent = nil
+			err := core.broadcastAlterCollectionForAlterCollection(t.Context(), &milvuspb.AlterCollectionRequest{
+				DbName: coll.DBName, CollectionName: coll.Name,
+				Properties: []*commonpb.KeyValuePair{{Key: tc.key, Value: tc.value}},
+			})
+			if tc.wantErr != "" {
+				require.ErrorIs(t, err, merr.ErrParameterInvalid)
+				require.ErrorContains(t, err, tc.wantErr)
+				require.Nil(t, sent)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, sent)
+			require.NoError(t, typeutil.ValidateNoRawDataCollectionSchema(sent))
+			require.True(t, proto.Equal(model.MarshalFieldModel(coll.Fields[1]), sent.Fields[1]))
+			if tc.key == common.CollectionExternalSource {
+				require.Equal(t, tc.value, sent.GetExternalSource())
+			} else {
+				require.Equal(t, tc.value, common.CloneKeyValuePairs(sent.GetProperties()).ToMap()[tc.key])
+			}
+		})
+	}
+}
+
+type noRawDataFreezeValidatorMixCoord struct {
+	*imocks.MixCoord
+	err    error
+	calls  int
+	fenced bool
+}
+
+func (m *noRawDataFreezeValidatorMixCoord) AcquireNoRawDataFreezeFence(context.Context, int64) (func(), error) {
+	m.calls++
+	if m.err != nil {
+		return nil, m.err
+	}
+	m.fenced = true
+	return func() { m.fenced = false }, nil
+}
+
+func TestNoRawDataRootCoordFreezeTransition(t *testing.T) {
+	coll := &model.Collection{
+		CollectionID: 1, Name: "test", DBName: "default", SchemaVersion: 7,
+		VirtualChannelNames: []string{"p_1v0"}, ExternalSource: "s3://bucket/data/",
+		ExternalSpec: `{"format":"parquet"}`,
+		Properties:   []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"}},
+		Fields: []*model.Field{
+			{FieldID: 100, Name: "vec", DataType: schemapb.DataType_FloatVector, ExternalField: "vec", Nullable: true},
+			{
+				FieldID: 101, Name: common.SourceLocationFieldName, DataType: schemapb.DataType_VarChar,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "8192"}},
+			},
+		},
+	}
+	api := &createAdmissionBroadcaster{}
+	lock := mockey.Mock((*Core).startBroadcastWithAliasOrCollectionLock).Return(api, nil).Build()
+	defer lock.UnPatch()
+	collLock := mockey.Mock((*Core).startBroadcastWithCollectionLock).Return(api, nil).Build()
+	defer collLock.UnPatch()
+	closeAPI := mockey.Mock((*createAdmissionBroadcaster).Close).Return().Build()
+	defer closeAPI.UnPatch()
+	getColl := mockey.Mock((*noRawDataScanMeta).GetCollectionByName).Return(coll, nil).Build()
+	defer getColl.UnPatch()
+	expire := mockey.Mock((*Core).getCacheExpireForCollection).Return(nil, nil).Build()
+	defer expire.UnPatch()
+
+	validator := &noRawDataFreezeValidatorMixCoord{}
+	var broadcastErr error
+	var cancelRequest context.CancelFunc
+	var sent *schemapb.CollectionSchema
+	mockBroadcast := mockey.Mock((*createAdmissionBroadcaster).Broadcast).To(func(_ *createAdmissionBroadcaster, ctx context.Context, msg message.BroadcastMutableMessage) (*types.BroadcastAppendResult, error) {
+		require.True(t, validator.fenced)
+		if cancelRequest != nil {
+			cancelRequest()
+			require.NoError(t, ctx.Err())
+		}
+		if broadcastErr != nil {
+			return nil, broadcastErr
+		}
+		alter := message.MustAsMutableAlterCollectionMessageV2(msg)
+		updated := coll.Clone()
+		updated.ApplyUpdates(alter.Header(), alter.MustBody())
+		sent = updated.ToCollectionSchemaPB()
+		return &types.BroadcastAppendResult{}, nil
+	}).Build()
+	defer mockBroadcast.UnPatch()
+
+	core := &Core{meta: &noRawDataScanMeta{}, mixCoord: validator}
+
+	// 1. Freeze blocked when validator reports index/data not ready.
+	validator.err = merr.WrapErrServiceNotReadyMsg("index still building")
+	err := core.broadcastAlterCollectionForAlterCollection(t.Context(), &milvuspb.AlterCollectionRequest{
+		DbName: coll.DBName, CollectionName: coll.Name,
+		Properties: []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataFrozenKey, Value: "true"}},
+	})
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+	require.Nil(t, sent)
+	require.Equal(t, 1, validator.calls)
+
+	// 2. Freeze succeeds and persists external.no_raw_data_frozen=true when ready.
+	validator.err = nil
+	reqCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cancelRequest = cancel
+	err = core.broadcastAlterCollectionForAlterCollection(reqCtx, &milvuspb.AlterCollectionRequest{
+		DbName: coll.DBName, CollectionName: coll.Name,
+		Properties: []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataFrozenKey, Value: "true"}},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, sent)
+	require.True(t, typeutil.IsExternalCollectionNoRawDataFrozen(sent))
+	require.Equal(t, 2, validator.calls)
+
+	require.False(t, validator.fenced)
+	broadcastErr = merr.ErrServiceUnavailable
+	err = core.broadcastAlterCollectionForAlterCollection(t.Context(), &milvuspb.AlterCollectionRequest{
+		DbName: coll.DBName, CollectionName: coll.Name, Properties: []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataFrozenKey, Value: "true"}},
+	})
+	require.ErrorIs(t, err, broadcastErr)
+	require.False(t, validator.fenced)
+
+	// 3. Once frozen, re-freezing alone is an idempotent no-op without calling validator again,
+	// while any other property or dynamic-field alteration is rejected.
+	coll.Properties = append(coll.Properties, &commonpb.KeyValuePair{Key: common.ExternalCollectionNoRawDataFrozenKey, Value: "true"})
+	sent = nil
+	err = core.broadcastAlterCollectionForAlterCollection(t.Context(), &milvuspb.AlterCollectionRequest{
+		DbName: coll.DBName, CollectionName: coll.Name,
+		Properties: []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataFrozenKey, Value: "true"}},
+	})
+	require.ErrorIs(t, err, errIgnoredAlterCollection)
+	require.Nil(t, sent)
+	require.Equal(t, 3, validator.calls)
+
+	err = core.broadcastAlterCollectionForAlterCollection(t.Context(), &milvuspb.AlterCollectionRequest{
+		DbName: coll.DBName, CollectionName: coll.Name,
+		Properties: []*commonpb.KeyValuePair{{Key: common.CollectionDescription, Value: "nope"}},
+	})
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.ErrorContains(t, err, "read-only")
+
+	err = core.broadcastAlterCollectionForAlterCollection(t.Context(), &milvuspb.AlterCollectionRequest{
+		DbName: coll.DBName, CollectionName: coll.Name,
+		Properties: []*commonpb.KeyValuePair{{Key: common.EnableDynamicSchemaKey, Value: "false"}},
+	})
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.ErrorContains(t, err, "read-only")
+
+	// 4. Truncate, CreatePartition, DropPartition, and RenameCollection are also rejected on frozen collections.
+	err = core.broadcastTruncateCollection(t.Context(), &milvuspb.TruncateCollectionRequest{
+		DbName: coll.DBName, CollectionName: coll.Name,
+	})
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.ErrorContains(t, err, "read-only")
+
+	_, err = core.broadcastCreatePartition(t.Context(), &milvuspb.CreatePartitionRequest{
+		DbName: coll.DBName, CollectionName: coll.Name, PartitionName: "p2",
+	})
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.ErrorContains(t, err, "read-only")
+
+	err = core.broadcastDropPartition(t.Context(), &milvuspb.DropPartitionRequest{
+		DbName: coll.DBName, CollectionName: coll.Name, PartitionName: "p2",
+	})
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.ErrorContains(t, err, "read-only")
+
+	bcastRks := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).Return(api, nil).Build()
+	defer bcastRks.UnPatch()
+	checkRenamable := mockey.Mock((*noRawDataScanMeta).CheckIfCollectionRenamable).Return(nil).Build()
+	defer checkRenamable.UnPatch()
+	getDB := mockey.Mock((*noRawDataScanMeta).GetDatabaseByName).Return(&model.Database{ID: 1, Name: coll.DBName}, nil).Build()
+	defer getDB.UnPatch()
+
+	err = core.broadcastAlterCollectionForRenameCollection(t.Context(), &milvuspb.RenameCollectionRequest{
+		DbName: coll.DBName, OldName: coll.Name, NewDBName: coll.DBName, NewName: "renamed_coll",
+	})
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.ErrorContains(t, err, "read-only")
 }

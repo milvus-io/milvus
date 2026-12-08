@@ -28,6 +28,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/commonpbutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 type BatchUpdateManifestTask struct {
@@ -111,6 +112,14 @@ func (bt *BatchUpdateManifestTask) PreExecute(ctx context.Context) error {
 		return err
 	}
 	bt.collectionID = collectionID
+
+	schema, err := bt.GetMetaCache().GetCollectionSchema(ctx, req.GetDbName(), req.GetCollectionName())
+	if err != nil {
+		return err
+	}
+	if err := typeutil.ValidateNoRawDataNotFrozen(schema.CollectionSchema, "batch update manifest"); err != nil {
+		return err
+	}
 
 	return nil
 }

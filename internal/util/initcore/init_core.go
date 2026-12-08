@@ -700,6 +700,10 @@ func externalVectorPartialNullAsRowNullEnabled() bool {
 	return bool(C.GetExternalVectorPartialNullAsRowNull())
 }
 
+func setSegcoreMaxOutputSize(bytes int64) {
+	C.SegcoreSetMaxOutputSize(C.int64_t(bytes))
+}
+
 var coreParamCallbackInitOnce sync.Once
 
 func SetupCoreConfigChangelCallback() {
@@ -710,6 +714,12 @@ func SetupCoreConfigChangelCallback() {
 				return err
 			}
 			UpdateIndexSliceSize(size)
+			return nil
+		})
+
+		maxOutputSize := &paramtable.Get().QuotaConfig.MaxOutputSize
+		maxOutputSize.RegisterCallback(func(context.Context, string, string, string) error {
+			setSegcoreMaxOutputSize(maxOutputSize.GetAsInt64())
 			return nil
 		})
 

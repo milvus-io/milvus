@@ -39,6 +39,9 @@ func (s *Server) broadcastAlterLoadConfigCollectionV2ForLoadPartitions(ctx conte
 	if err != nil {
 		return err
 	}
+	if err := typeutil.ValidateNoRawDataFrozenForLoad(coll.Schema); err != nil {
+		return err
+	}
 
 	replicaNumber, resourceGroups, scopedResourceGroups, userSpecifiedReplicaMode, err := s.getLoadReplicaConfigForRequest(
 		ctx,

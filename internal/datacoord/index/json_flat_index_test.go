@@ -352,7 +352,7 @@ func TestJSONFlatClassificationVisibility(t *testing.T) {
 				handler := meta.NewNMockHandler(t)
 				handler.EXPECT().GetCollection(mock.Anything, int64(1)).Return(&meta.CollectionInfo{ID: 1, Schema: schema}, nil).Once()
 				segment := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{ID: 100, CollectionID: 1}}
-				_, buildable := (&IndexInspector{indexMeta: im, Handler: handler}).CanCreateIndexForSegment(context.Background(), segment, definition)
+				_, buildable := (&IndexInspector{meta: &meta.Meta{}, indexMeta: im, Handler: handler}).CanCreateIndexForSegment(context.Background(), segment, definition)
 				assert.Equal(t, visible && !logical, buildable)
 				physical := !candidate || (visible && !logical)
 				assert.Equal(t, physical, len(im.GetPhysicalIndexesForCollection(1)) == 1)
@@ -393,7 +393,7 @@ func TestJSONFlatFilterInIndexedSegments(t *testing.T) {
 			assert.Equal(t, !withScalar, len(FilterInIndexedSegments(context.Background(), handler, im, false, segment)) == 1)
 			if !withScalar {
 				// No allocator or scheduler: any new placeholder/build is a failure.
-				inspector := &IndexInspector{indexMeta: im, Handler: handler}
+				inspector := &IndexInspector{meta: &meta.Meta{}, indexMeta: im, Handler: handler}
 				require.NoError(t, inspector.createIndexesForSegment(context.Background(), segment))
 				assert.Empty(t, im.GetAllSegmentIndexes(segment.ID))
 				continue
@@ -475,7 +475,7 @@ func TestJSONFlatInspectorDeduplicatesAcrossSchemaVisibility(t *testing.T) {
 			alloc.EXPECT().AllocID(mock.Anything).Return(int64(1001), nil).Maybe()
 			catalog.EXPECT().CreateSegmentIndex(mock.Anything, mock.Anything).Return(nil).Maybe()
 			scheduler.EXPECT().Enqueue(mock.Anything).Return().Maybe()
-			inspector := NewIndexInspector(context.Background(), nil, nil, im, scheduler, alloc, handler, nil, NewIndexEngineVersionManager())
+			inspector := NewIndexInspector(context.Background(), nil, &meta.Meta{}, im, scheduler, alloc, handler, nil, NewIndexEngineVersionManager())
 			segment := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{ID: 100, CollectionID: 1, State: commonpb.SegmentState_Flushed, IsSorted: true}}
 			require.True(t, im.IsUnIndexedSegment(1, 100))
 			require.NoError(t, inspector.createIndexesForSegment(context.Background(), segment))

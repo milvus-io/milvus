@@ -2739,6 +2739,9 @@ func GetPrimaryFieldSchema(schema *schemapb.CollectionSchema) (*schemapb.FieldSc
 // flipped — the caller receives an error but the schema pointer it owns is
 // already partially mutated.
 func NormalizeAndValidateExternalCollectionSchema(schema *schemapb.CollectionSchema) error {
+	if err := ValidateNoRawDataCollectionSchema(schema); err != nil {
+		return err
+	}
 	// External source and spec form an atomic tuple. They must be both
 	// empty (deferred to a later refresh) or both non-empty (ready to
 	// load). One-without-the-other leaves the collection in a half-
@@ -2781,7 +2784,7 @@ func NormalizeAndValidateExternalCollectionSchema(schema *schemapb.CollectionSch
 	// field leaves the input schema untouched.
 	externalFieldOwners := make(map[string][]*schemapb.FieldSchema)
 	for _, field := range GetAllFieldSchemas(schema) {
-		if IsExternalSystemOrVirtualField(field.GetName()) {
+		if IsExternalSystemOrVirtualField(field.GetName()) || IsSourceLocationField(schema, field) {
 			continue
 		}
 
@@ -2847,7 +2850,7 @@ func NormalizeAndValidateExternalCollectionSchema(schema *schemapb.CollectionSch
 	// Force nullable for external user fields: Parquet columns can contain
 	// nulls, and non-nullable fields would silently produce incorrect results.
 	for _, field := range GetAllFieldSchemas(schema) {
-		if IsExternalSystemOrVirtualField(field.GetName()) {
+		if IsExternalSystemOrVirtualField(field.GetName()) || IsSourceLocationField(schema, field) {
 			continue
 		}
 		// Function output fields are computed internally.
@@ -2987,6 +2990,9 @@ func hasFunctionOutput(schema *schemapb.CollectionSchema) bool {
 // source field types, duplicate external_field owners, and mappings that
 // collide with generated output columns.
 func ValidateExternalCollectionResolvedSchema(schema *schemapb.CollectionSchema) error {
+	if err := ValidateNoRawDataCollectionSchema(schema); err != nil {
+		return err
+	}
 	if !IsExternalCollection(schema) {
 		return nil
 	}
@@ -2997,9 +3003,16 @@ func ValidateExternalCollectionResolvedSchema(schema *schemapb.CollectionSchema)
 		return merr.WrapErrParameterInvalidMsg("milvus-table external collection %s does not support function output fields", schema.GetName())
 	}
 	generatedColumns := externalGeneratedColumnOwners(schema)
+	noRawData := IsExternalCollectionNoRawDataMode(schema)
 	externalFieldOwners := make(map[string][]*schemapb.FieldSchema)
 	for _, field := range GetAllFieldSchemas(schema) {
 		if IsExternalSystemOrVirtualField(field.GetName()) {
+			continue
+		}
+		if IsSourceLocationField(schema, field) {
+			if field.GetFieldID() < common.StartOfUserFieldID {
+				return merr.WrapErrParameterInvalidMsg("%s builtin must have an allocated field ID", common.SourceLocationFieldName)
+			}
 			continue
 		}
 		if isExternalGeneratedField(schema, field) {
@@ -3013,6 +3026,9 @@ func ValidateExternalCollectionResolvedSchema(schema *schemapb.CollectionSchema)
 		}
 		ext := field.GetExternalField()
 		if ext == "" {
+			if noRawData {
+				return merr.WrapErrParameterInvalidMsg("field %q in no-raw-data mode requires external_field mapping", field.GetName())
+			}
 			continue
 		}
 		outputField, ok := generatedColumns[ext]
@@ -3269,7 +3285,7 @@ func (r *StorageColumnResolver) SourceDataColumnName(field *schemapb.FieldSchema
 	if IsFunctionOutputField(schema, field) {
 		return "", false
 	}
-	if IsExternalSystemOrVirtualField(field.GetName()) {
+	if IsExternalSystemOrVirtualField(field.GetName()) || IsSourceLocationField(schema, field) {
 		return "", false
 	}
 	if r != nil && r.isMilvusTable {
@@ -3301,7 +3317,7 @@ func (r *StorageColumnResolver) SourceDataColumnNames() []string {
 			if !slices.Contains(columns, columnName) {
 				columns = append(columns, columnName)
 			}
-		} else if !r.hasSource && !r.isMilvusTable && !IsFunctionOutputField(r.schema, field) && !IsExternalSystemOrVirtualField(field.GetName()) {
+		} else if !r.hasSource && !r.isMilvusTable && !IsFunctionOutputField(r.schema, field) && !IsExternalSystemOrVirtualField(field.GetName()) && !IsSourceLocationField(r.schema, field) {
 			// Preserve the historical helper behavior for non-external schemas:
 			// callers that use this on ordinary schemas get field names.
 			columns = append(columns, field.GetName())
@@ -3332,6 +3348,9 @@ func (r *StorageColumnResolver) IsSourceDataField(field *schemapb.FieldSchema) b
 // is not stored as a source column.
 func (r *StorageColumnResolver) ManifestStoredColumnName(field *schemapb.FieldSchema) (string, bool) {
 	if field == nil {
+		return "", false
+	}
+	if r != nil && IsSourceLocationField(r.schema, field) {
 		return "", false
 	}
 	if r != nil && r.isMilvusTable {

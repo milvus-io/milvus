@@ -44,6 +44,13 @@ PhyColumnExpr::Eval(EvalCtx& context, VectorPtr& result) {
 
     auto input = context.get_offset_input();
     SetHasOffsetInput(input != nullptr);
+    if (!use_index_data_ &&
+        segment_chunk_reader_.segment_->type() == SegmentType::Sealed &&
+        !segment_chunk_reader_.segment_->HasFieldData(
+            expr_->GetColumn().field_id_)) {
+        segcore::ThrowIfNoRawDataExternalField(*segment_chunk_reader_.segment_,
+                                               expr_->GetColumn().field_id_);
+    }
     switch (this->expr_->type()) {
         case DataType::BOOL:
             result = DoEval<bool>(input);

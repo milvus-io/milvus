@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <functional>
 #include <future>
+#include <limits>
 #include <memory>
 #include <new>
 #include <thread>
@@ -573,6 +574,44 @@ TEST_P(RetrieveOutputFieldsPKTest, RetrieveByOffsetsUsesParallelFieldReads) {
     });
 }
 
+TEST_F(RetrieveOutputFieldsTest, OrderedArrowPreflightRejectsSizeOverflow) {
+    const auto large = schema->AddDebugField("large", DataType::VARCHAR);
+    segment->set_field_avg_size(large, 1, std::numeric_limits<int64_t>::max());
+    segment->before_fetch = [](FieldId, milvus::OpContext*) {
+        ADD_FAILURE() << "unexpected output read after overflowing the budget";
+    };
+    const int32_t indices[] = {0, 0, 0};
+    CSegmentInterface c_segment = segment.get();
+
+    for (const auto& fields :
+         {std::vector<FieldId>{large, pk}, std::vector<FieldId>{large}}) {
+        plan->field_ids_ = fields;
+        ArrowSchema out_schema{};
+        ArrowArray out_array{};
+        auto status = FillRetrieveFieldsOrdered(&c_segment,
+                                                1,
+                                                plan.get(),
+                                                indices,
+                                                offsets.data(),
+                                                offsets.size(),
+                                                &out_schema,
+                                                &out_array,
+                                                nullptr);
+        EXPECT_EQ(status.error_code, InvalidParameter);
+        auto cleanup = folly::makeGuard([&] {
+            if (out_array.release) {
+                out_array.release(&out_array);
+            }
+            if (out_schema.release) {
+                out_schema.release(&out_schema);
+            }
+            if (status.error_code != Success) {
+                free(const_cast<char*>(status.error_msg));
+            }
+        });
+    }
+}
+
 TEST_F(RetrieveOutputFieldsTest, OrderedArrowOutputUsesBothPoolsWithOneWorker) {
     AssertCompletesInChild([&] {
         auto* search = milvus::futures::getSearchCPUExecutor();
@@ -944,6 +983,61 @@ TEST_F(RetrieveOutputFieldsTest, DynamicProjectionAndMissingFields) {
               proto::schema::DataType::Int64);
     EXPECT_EQ(results->fields_data(3).scalars().array_data().element_type(),
               proto::schema::DataType::VarChar);
+}
+
+TEST_F(RetrieveOutputFieldsTest, OrderedArrowHandlesMissingEvolvedFields) {
+    auto local_schema = std::make_shared<Schema>();
+    auto local_pk = local_schema->AddDebugField("pk", pk_type);
+    local_schema->set_primary_field_id(local_pk);
+    auto existing = local_schema->AddDebugField("existing", DataType::INT64);
+    auto local_segment = CreateGrowingSegment(local_schema, nullptr);
+    const std::vector<int64_t> local_offsets{2, 0, 1};
+    auto data = DataGen(local_schema, 3);
+    auto reserved = local_segment->PreInsert(3);
+    auto insert_record = *data.raw_;
+    local_segment->Insert(reserved,
+                          3,
+                          data.row_ids_.data(),
+                          data.timestamps_.data(),
+                          &insert_record);
+
+    auto evolved = std::make_shared<Schema>(*local_schema);
+    DefaultValueType default_value;
+    default_value.set_long_data(42);
+    auto added = evolved->AddDebugFieldWithDefaultValue(
+        "added", DataType::INT64, default_value);
+    auto missing_varchar =
+        evolved->AddDebugField("missing_varchar", DataType::VARCHAR, true);
+    query::RetrievePlan local_plan(evolved);
+    local_plan.field_ids_ = {local_pk, existing, added, missing_varchar};
+
+    CSegmentInterface c_segment = local_segment.get();
+    int32_t indices[] = {0, 0, 0};
+    ArrowSchema out_schema{};
+    ArrowArray out_array{};
+    auto cleanup = folly::makeGuard([&] {
+        if (out_array.release != nullptr) {
+            out_array.release(&out_array);
+        }
+        if (out_schema.release != nullptr) {
+            out_schema.release(&out_schema);
+        }
+    });
+    auto status = FillRetrieveFieldsOrdered(&c_segment,
+                                            1,
+                                            &local_plan,
+                                            indices,
+                                            local_offsets.data(),
+                                            local_offsets.size(),
+                                            &out_schema,
+                                            &out_array,
+                                            nullptr);
+    ASSERT_EQ(status.error_code, ErrorCode::Success)
+        << (status.error_msg != nullptr ? status.error_msg : "");
+    ASSERT_NE(out_schema.release, nullptr);
+    ASSERT_NE(out_array.release, nullptr);
+    EXPECT_EQ(out_array.length, static_cast<int64_t>(local_offsets.size()));
+    EXPECT_EQ(out_array.n_children, 4);
 }
 
 TEST_P(RetrieveOutputFieldsPKTest,

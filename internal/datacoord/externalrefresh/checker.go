@@ -84,7 +84,8 @@ type externalCollectionRefreshChecker struct {
 	// GC so the manager can release any per-job bookkeeping (the publish and
 	// cleanup dedup entries). Keeps those maps bounded across DataCoord
 	// lifetime.
-	onJobGC func(jobID int64)
+	onJobGC  func(jobID int64)
+	canGCJob func(*datapb.ExternalCollectionRefreshJob) bool
 	// onInitJobPending is fired for jobs still in Init state with no tasks
 	// yet. This is the retry hook for the two-phase submission scheme: the
 	// WAL ack callback persists the Job record in Init state and kicks off
@@ -198,10 +199,7 @@ func (c *externalCollectionRefreshChecker) processJob(job *datapb.ExternalCollec
 		c.TryTimeoutJob(latestJob)
 	}
 
-	// Fire the finished callback. ensureJobFinishedNotified is a no-op
-	// when the job isn't in Finished state, and the manager-side callback
-	// short-circuits when source/spec already match (so re-firing across
-	// cycles before GC is harmless).
+	// Retry schema publication for applied jobs, including failed index waits.
 	c.ensureJobFinishedNotified(latestJob)
 
 	// Check GC for terminal states (Finished/Failed)
@@ -618,10 +616,8 @@ func (c *externalCollectionRefreshChecker) AggregateJobState(job *datapb.Externa
 	}
 }
 
-// ensureJobFinishedNotified calls onJobFinished for a finished job. The checker
-// is the single processing path, so this fires once per job per cycle; the
-// callback itself is idempotent (the manager short-circuits when source/spec
-// already match), so re-firing on a later tick before GC is harmless.
+// ensureJobFinishedNotified retries the idempotent publication callback once
+// per checker pass after the job's segments have been applied.
 func (c *externalCollectionRefreshChecker) ensureJobFinishedNotified(job *datapb.ExternalCollectionRefreshJob) {
 	if c.onJobFinished == nil {
 		return
@@ -647,8 +643,7 @@ func (c *externalCollectionRefreshChecker) ensureJobFinishedNotified(job *datapb
 	// schema must describe them - Failed only says the wait did not finish in
 	// budget. That is why the Failed path may not claim the publish dedup key;
 	// see handleJobFailed.
-	if latestJob.GetState() != indexpb.JobState_JobStateFinished &&
-		latestJob.GetIndexWaitStartedTime() == 0 {
+	if !refreshJobApplied(latestJob) {
 		return
 	}
 	c.onJobFinished(c.ctx, latestJob)
@@ -797,7 +792,7 @@ func (c *externalCollectionRefreshChecker) CheckGC(job *datapb.ExternalCollectio
 	endTime := time.UnixMilli(job.GetEndTime())
 	age := time.Since(endTime)
 
-	if age > retention {
+	if age > retention && (c.canGCJob == nil || c.canGCJob(job)) {
 		mlog.Info(c.ctx, "external collection job has reached GC retention",
 			mlog.FieldJobID(job.GetJobId()),
 			mlog.FieldCollectionID(job.GetCollectionId()),

@@ -42,6 +42,7 @@ package external
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -288,9 +289,10 @@ func (t *RefreshExternalCollectionTask) fetchFragmentsFromExternalSource(ctx con
 		t.req.GetFileIndexEnd(),
 		manifestPath,
 		packed.ExternalFetchOptions{
-			CollectionID: t.req.GetCollectionID(),
-			ExternalSpec: t.req.GetExternalSpec(),
-			RowLimit:     t.req.GetTargetRowsPerSegment(),
+			CollectionID:  t.req.GetCollectionID(),
+			ExternalSpec:  t.req.GetExternalSpec(),
+			NoRawDataMode: typeutil.IsExternalCollectionNoRawDataMode(t.req.GetSchema()),
+			RowLimit:      t.req.GetTargetRowsPerSegment(),
 		},
 	)
 	if err != nil {
@@ -368,6 +370,22 @@ func (t *RefreshExternalCollectionTask) organizeSegments(
 	t.keptSegmentIDs = nil
 	t.updatedSegments = nil
 	t.validatedStructFiles = nil
+
+	if typeutil.IsExternalCollectionNoRawDataMode(t.req.GetSchema()) {
+		isEmpty := func(f packed.Fragment) bool { return f.RowCount == 0 }
+		if firstEmpty := slices.IndexFunc(newFragments, isEmpty); firstEmpty >= 0 {
+			filtered := make([]packed.Fragment, firstEmpty, len(newFragments)-1)
+			copy(filtered, newFragments[:firstEmpty])
+			for _, f := range newFragments[firstEmpty+1:] {
+				if !isEmpty(f) {
+					filtered = append(filtered, f)
+				}
+			}
+			taskLog.Info(ctx, "Skipped zero-row fragments for no-raw-data collection",
+				mlog.Int("skippedZeroRowFragments", len(newFragments)-len(filtered)))
+			newFragments = filtered
+		}
+	}
 
 	// Build new fragment map using composite key (FilePath + StartRow + EndRow)
 	// This is necessary because a single file can be split into multiple fragments
@@ -1566,11 +1584,15 @@ func (t *RefreshExternalCollectionTask) createManifestWithFunctions(
 // It uses DefaultShortColumnGroupID (0) to match StorageV3 convention, so that
 // downstream code (row count calculation, index association, memory estimation)
 // treats external segments the same as normal packed segments.
-// ChildFields must list all field IDs so that QueryNode can resolve field schemas.
+// ChildFields lists the fields associated with the synthetic group. The source
+// location is derived from the manifest and does not occupy a group column.
 func buildFakeBinlogs(logID, numRows, memorySize int64, schema *schemapb.CollectionSchema, format string) []*datapb.FieldBinlog {
 	var childFields []int64
 	if schema != nil {
 		for _, field := range typeutil.GetAllFieldSchemas(schema) {
+			if typeutil.IsSourceLocationField(schema, field) {
+				continue
+			}
 			childFields = append(childFields, field.GetFieldID())
 		}
 	}
