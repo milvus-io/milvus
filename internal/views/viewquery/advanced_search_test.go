@@ -160,6 +160,7 @@ func TestAssembleAdvancedSearchResults(t *testing.T) {
 			ResultData:         firstData,
 			ChannelsMvcc:       map[string]uint64{"channel-1": 10},
 			CostAggregation:    &internalpb.CostAggregation{ResponseTime: 5, TotalRelatedDataSize: 100},
+			FeatureBits:        1 << 2,
 			ScannedRemoteBytes: 20,
 			ScannedTotalBytes:  30,
 		},
@@ -172,6 +173,7 @@ func TestAssembleAdvancedSearchResults(t *testing.T) {
 			CostAggregation:    &internalpb.CostAggregation{ResponseTime: 8, ServiceTime: 7, TotalRelatedDataSize: 200},
 			IsTopkReduce:       true,
 			IsRecallEvaluation: true,
+			FeatureBits:        1 << 5,
 			ScannedRemoteBytes: 40,
 			ScannedTotalBytes:  50,
 		},
@@ -181,6 +183,7 @@ func TestAssembleAdvancedSearchResults(t *testing.T) {
 	assert.True(t, merr.Ok(result.GetStatus()))
 	assert.True(t, result.GetIsTopkReduce())
 	assert.True(t, result.GetIsRecallEvaluation())
+	assert.Equal(t, uint64((1<<2)|(1<<5)), result.GetFeatureBits())
 	assert.Equal(t, map[string]uint64{"channel-1": 10, "channel-2": 11}, result.GetChannelsMvcc())
 	assert.Equal(t, int64(60), result.GetScannedRemoteBytes())
 	assert.Equal(t, int64(80), result.GetScannedTotalBytes())
