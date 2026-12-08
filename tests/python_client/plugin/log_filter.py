@@ -22,15 +22,13 @@ from copy import copy
 from datetime import datetime
 
 import pytest
-from milvus_pytest_redaction import REDACTED_TOKEN, credential_pattern, redact_report
 
 
 class LogBuffer:
     """Captures logs per test in memory"""
 
-    def __init__(self, test_nodeid, pattern=None):
+    def __init__(self, test_nodeid):
         self.test_nodeid = test_nodeid
-        self.credential_pattern = pattern
         self.records = []  # List of LogRecord objects
         self.start_time = None
         self.end_time = None
@@ -55,10 +53,7 @@ class LogBuffer:
         formatted_logs = []
         for record in self.records:
             try:
-                message = formatter.format(record)
-                if self.credential_pattern:
-                    message = self.credential_pattern.sub(REDACTED_TOKEN, message)
-                formatted_logs.append(message)
+                formatted_logs.append(formatter.format(record))
             except Exception:
                 pass  # Skip records that can't be formatted
         return "\n".join(formatted_logs) if formatted_logs else "(No logs captured)"
@@ -71,19 +66,17 @@ class LogBuffer:
         """Get explicitly retained audit logs for a passed test"""
         return self._structure_logs(record for record in self.records if getattr(record, "persist_on_pass", False))
 
-    def _structure_logs(self, records):
+    @staticmethod
+    def _structure_logs(records):
         structured = {"debug": [], "info": [], "warning": [], "error": [], "critical": []}
 
         for record in records:
             try:
                 level = record.levelname.lower()
                 if level in structured:
-                    message = record.getMessage()
-                    if self.credential_pattern:
-                        message = self.credential_pattern.sub(REDACTED_TOKEN, message)
                     structured[level].append(
                         {
-                            "message": message,
+                            "message": record.getMessage(),
                             "timestamp": datetime.fromtimestamp(record.created).isoformat(),
                             "location": f"{record.filename}:{record.lineno}",
                             "logger": record.name,
@@ -138,7 +131,7 @@ class ConditionalLogHandler(logging.Handler):
 
     def start_test(self, item):
         """Create new buffer for this test"""
-        buffer = LogBuffer(item.nodeid, credential_pattern(item.config))
+        buffer = LogBuffer(item.nodeid)
         buffer.start_time = datetime.now()
         self.buffers[item.nodeid] = buffer
         self.current_test_buffer = buffer
@@ -890,15 +883,14 @@ def pytest_runtest_setup(item):
     yield
 
 
-@pytest.hookimpl(hookwrapper=True, trylast=True)
+@pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_makereport(item, call):
     """Hook after each test phase (setup, call, teardown)"""
     outcome = yield
     report = outcome.get_result()
-    redact_report(report, credential_pattern(item.config))
 
     integrity_case = item.get_closest_marker("compaction_data_integrity_serial") is not None
-    if integrity_case or report.when == "call" or (report.when == "setup" and report.failed):
+    if integrity_case or report.when == "call":
         global _conditional_handler
         if _conditional_handler:
             try:

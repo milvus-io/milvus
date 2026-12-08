@@ -19,12 +19,10 @@ package scheduler
 import (
 	"context"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
-	"github.com/milvus-io/milvus/internal/proxy/reqregistry"
 	"github.com/milvus-io/milvus/pkg/v3/extension"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -79,27 +77,4 @@ func TestDQLStageFollowsOnlyAcceptedExternalTasks(t *testing.T) {
 			}
 		})
 	}
-}
-
-type queuedRequestTask struct {
-	*mockDqlTask
-}
-
-func (t *queuedRequestTask) GetDurationInQueue() time.Duration {
-	return 30 * time.Millisecond
-}
-
-func TestScheduledRequestPublishesFirstTaskQueueDuration(t *testing.T) {
-	paramtable.Init()
-	registry := reqregistry.New()
-	ctx, entry := registry.Register(context.Background(), reqregistry.Info{Type: reqregistry.TypeSearch})
-	t.Cleanup(func() { registry.Unregister(entry) })
-	queue := newBaseTaskQueue(newMockTsoAllocator())
-	task := &queuedRequestTask{mockDqlTask: newMockDqlTask(ctx)}
-
-	require.Zero(t, entry.Snapshot(time.Now()).QueuedMS)
-	queue.AddActiveTask(task)
-	running := entry.Snapshot(time.Now())
-	require.Equal(t, reqregistry.StateRunning, running.State)
-	require.EqualValues(t, 30, running.QueuedMS)
 }

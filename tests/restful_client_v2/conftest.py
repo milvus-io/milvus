@@ -1,6 +1,5 @@
 import pytest
 import yaml
-from milvus_pytest_redaction import credential_pattern, redact_report
 
 
 def pytest_addoption(parser):
@@ -40,20 +39,12 @@ def pytest_addoption(parser):
     )
 
 
-@pytest.hookimpl(hookwrapper=True, trylast=True)
-def pytest_runtest_makereport(item, call):
-    """Redact configured Milvus credentials before REST reports are exported."""
-    outcome = yield
-    report = outcome.get_result()
-    redact_report(report, credential_pattern(item.config))
-
-
-@pytest.fixture(scope="module")
+@pytest.fixture(scope="class")
 def endpoint(request):
     return request.config.getoption("--endpoint")
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture(scope="class")
 def token(request):
     return request.config.getoption("--token")
 

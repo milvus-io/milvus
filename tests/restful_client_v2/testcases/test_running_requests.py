@@ -18,7 +18,13 @@ TOPK = 10
 
 
 @pytest.fixture(scope="module")
-def rest(endpoint, token):
+def running_requests_connection(request):
+    return request.config.getoption("--endpoint"), request.config.getoption("--token")
+
+
+@pytest.fixture(scope="module")
+def rest(running_requests_connection):
+    endpoint, token = running_requests_connection
     headers = {"Authorization": f"Bearer {token}"} if token else {}
 
     def post(path, payload, timeout=10, *, allow_int64=False):
@@ -416,7 +422,7 @@ def test_rest_cancel_unknown_id_boundaries(rest, single_proxy_id):
 
 @pytest.mark.tags(CaseLabel.L1)
 @pytest.mark.xdist_group("test_running_requests_workload")
-def test_rest_exact_running_id_and_task_id_wire_types(rest, rest_search_workload, endpoint, token):
+def test_rest_exact_running_id_and_task_id_wire_types(rest, rest_search_workload, running_requests_connection):
     filters, node_id, vectors, _ = rest_search_workload
     expr = "id >= 0"
     reason = f"rest-id-{uuid4().hex}\n第二行取消原因"
@@ -463,6 +469,7 @@ def test_rest_exact_running_id_and_task_id_wire_types(rest, rest_search_workload
         assert {int(value) for value in snapshot["taskIds"]} <= set(numeric[0]["taskIds"])
 
         assert any(int(value) > 2**53 for value in snapshot["taskIds"]), snapshot
+        endpoint, token = running_requests_connection
         sdk = MilvusClient(uri=endpoint, token=token, dedicated=True)
         try:
             sdk_result = sdk.list_running_requests(collection_name=filters["collectionName"], timeout=10)
