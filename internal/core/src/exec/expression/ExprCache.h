@@ -105,8 +105,10 @@ class FrequencyTracker {
     }
 
     static constexpr size_t kNumSlots = 256 * 1024;  // 256K slots = 256 KiB
-    static constexpr uint64_t kDecayInterval =
-        10000;  // decay every 10K records
+    // Keep first observations long enough for per-snapshot keys to be revisited
+    // across many sealed segments (e.g. 40 predicates over 500 segments).
+    // TODO: Make the admission aging window configurable for different workloads.
+    static constexpr uint64_t kDecayInterval = 100000;
 
     std::atomic<uint8_t> counters_[kNumSlots]{};
     std::atomic<uint64_t> total_records_{0};
