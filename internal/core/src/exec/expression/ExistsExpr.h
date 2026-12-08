@@ -115,7 +115,7 @@ class PhyExistsFilterExpr : public SegmentExpr {
 
  private:
     std::shared_ptr<const milvus::expr::ExistsExpr> expr_;
-    PinWrapper<index::BsonInvertedIndex*> bson_index_{nullptr};
+    std::optional<tantivy::TantivyIndexView> bson_index_;
 };
 }  //namespace exec
 }  // namespace milvus

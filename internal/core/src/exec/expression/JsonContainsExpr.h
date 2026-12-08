@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include <optional>
+
 #include <algorithm>
 
 #include <fmt/core.h>
@@ -643,7 +645,7 @@ class PhyJsonContainsFilterExpr : public SegmentExpr {
     std::shared_ptr<MultiElement> arg_set_;
     std::shared_ptr<void>
         arg_cached_set_;  // For caching std::set<T> or std::vector<T>
-    PinWrapper<index::BsonInvertedIndex*> bson_index_{nullptr};
+    std::optional<tantivy::TantivyIndexView> bson_index_;
 };
 }  //namespace exec
 }  // namespace milvus

@@ -130,6 +130,14 @@ struct TantivyToken {
   int64_t position_length;
 };
 
+/// Borrowed bytes and position of the current token. Valid until the next
+/// advance or stream destruction; the caller must not free the bytes.
+struct TantivyTokenView {
+  const char *token;
+  uintptr_t token_len;
+  uintptr_t position;
+};
+
 extern "C" {
 
 void free_rust_array(RustArray array);
@@ -539,6 +547,9 @@ bool tantivy_token_stream_advance(void *token_stream);
 const char *tantivy_token_stream_get_token(void *token_stream);
 
 TantivyToken tantivy_token_stream_get_detailed_token(void *token_stream);
+
+/// Requires a successful advance on a live stream. No allocation or escaping.
+TantivyTokenView tantivy_token_stream_get_token_view(void *token_stream);
 
 RustResult tantivy_create_analyzer(const char *analyzer_params, const char *extra_info);
 

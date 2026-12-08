@@ -1138,7 +1138,7 @@ class PhyUnaryRangeFilterExpr : public SegmentExpr {
     std::shared_ptr<const milvus::expr::UnaryRangeFilterExpr> expr_;
     bool arg_inited_{false};
     SingleElement value_arg_;
-    PinWrapper<index::BsonInvertedIndex*> bson_index_{nullptr};
+    std::optional<tantivy::TantivyIndexView> bson_index_;
     bool enable_sub_expr_cache_write_{true};
 
     // Cached regex objects — constructed once per segment, reused across batches.

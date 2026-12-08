@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include <optional>
+
 #include <functional>
 #include <mutex>
 #include <typeinfo>
@@ -192,7 +194,7 @@ class PhyTermFilterExpr : public SegmentExpr {
     bool arg_inited_{false};
     std::shared_ptr<MultiElement> arg_set_;
     SingleElement arg_val_;
-    PinWrapper<index::BsonInvertedIndex*> bson_index_{nullptr};
+    std::optional<tantivy::TantivyIndexView> bson_index_;
 
     // Type-safe cached FilterChunk dispatch (avoids per-call dynamic_cast).
     // Set once during arg_inited_; empty when arg_set_ is not SimdBatch.

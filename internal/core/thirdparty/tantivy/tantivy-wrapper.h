@@ -17,6 +17,13 @@
 #include "rust-array.h"
 #include "rust-hashmap.h"
 #include "index/Utils.h"
+#include "tantivy-index-view.h"
+#include "cachinglayer/Manager.h"
+#include "folly/coro/Task.h"
+
+namespace milvus::index {
+struct LoaderTestAccess;
+}
 
 namespace milvus::tantivy {
 using Map = std::map<std::string, std::string>;
@@ -53,8 +60,20 @@ guess_data_type() {
               typeid(T).name());
 }
 
-// TODO: should split this into IndexWriter & IndexReader.
-struct TantivyIndexWrapper {
+// One loaded reader and its existing cache accounting, independent of its loader.
+struct TantivyReaderResource {
+    TantivyIndexView view;
+    cachinglayer::ResourceUsage usage;
+
+    cachinglayer::ResourceUsage
+    CellByteSize() const {
+        return usage;
+    }
+};
+
+// Query methods remain inherited while callers migrate to CreateView().
+struct TantivyIndexWrapper : public TantivyIndexView {
+    friend struct milvus::index::LoaderTestAccess;
     using IndexWriter = void*;
     using IndexReader = void*;
 
@@ -62,13 +81,23 @@ struct TantivyIndexWrapper {
 
     TantivyIndexWrapper() = default;
 
+    explicit TantivyIndexWrapper(
+        std::unique_ptr<cachinglayer::Translator<TantivyReaderResource>> loader,
+        milvus::OpContext* context = nullptr)
+        : cache_(cachinglayer::Manager::GetInstance().CreateCacheSlot(
+              std::move(loader), context)) {
+    }
+
     TantivyIndexWrapper(TantivyIndexWrapper&& other) noexcept {
         writer_ = other.writer_;
-        reader_ = other.reader_;
+        reader_ = std::move(other.reader_);
+        cache_ = std::move(other.cache_);
         finished_ = other.finished_;
-        path_ = other.path_;
+        path_ = std::move(other.path_);
         other.writer_ = nullptr;
         other.reader_ = nullptr;
+        load_in_mmap_ = other.load_in_mmap_;
+        analyzer_extra_info_ = std::move(other.analyzer_extra_info_);
         other.finished_ = false;
         other.path_ = "";
     }
@@ -78,9 +107,12 @@ struct TantivyIndexWrapper {
         if (this != &other) {
             free();
             writer_ = other.writer_;
-            reader_ = other.reader_;
-            path_ = other.path_;
+            reader_ = std::move(other.reader_);
+            cache_ = std::move(other.cache_);
+            path_ = std::move(other.path_);
             finished_ = other.finished_;
+            load_in_mmap_ = other.load_in_mmap_;
+            analyzer_extra_info_ = std::move(other.analyzer_extra_info_);
             other.writer_ = nullptr;
             other.reader_ = nullptr;
             other.finished_ = false;
@@ -123,16 +155,22 @@ struct TantivyIndexWrapper {
         writer_ = res.result_->value.ptr._0;
     }
 
-    // load index. create index reader.
+    // Load a reader; mmap views retain backing_owner until the last view dies.
+    // Without an owner the caller must retain the backing files itself.
     explicit TantivyIndexWrapper(const char* path,
                                  bool load_in_mmap,
-                                 SetBitsetFn set_bitset)
+                                 SetBitsetFn set_bitset,
+                                 std::shared_ptr<const void> backing_owner = {})
         : path_(path), load_in_mmap_(load_in_mmap) {
         assert(tantivy_index_exist(path));
+        auto reader = std::make_shared<ReaderState>();
+        if (load_in_mmap)
+            reader->backing_owner = std::move(backing_owner);
         auto res = RustResultWrapper(
             tantivy_load_index(path, load_in_mmap_, set_bitset));
         AssertTantivyOk(res, "failed to load index: {}", res.result_->error);
-        reader_ = res.result_->value.ptr._0;
+        reader->handle = res.result_->value.ptr._0;
+        reader_ = std::move(reader);
     }
 
     // create index writer for text type with tokenizer.
@@ -213,21 +251,28 @@ struct TantivyIndexWrapper {
 
     // create reader.
     void
-    create_reader(SetBitsetFn set_bitset) {
+    create_reader(SetBitsetFn set_bitset,
+                  std::shared_ptr<const void> backing_owner = {}) {
+        auto reader = std::make_shared<ReaderState>();
+        reader->backing_owner = std::move(backing_owner);
+        if (!reader->backing_owner && reader_)
+            reader->backing_owner = reader_->backing_owner;
         if (writer_ != nullptr) {
             auto res = RustResultWrapper(
                 tantivy_create_reader_from_writer(writer_, set_bitset));
             AssertTantivyOk(res,
                             "failed to create reader from writer: {}",
                             res.result_->error);
-            reader_ = res.result_->value.ptr._0;
+            reader->handle = res.result_->value.ptr._0;
+            reader_ = std::move(reader);
         } else if (!path_.empty()) {
             assert(tantivy_index_exist(path_.c_str()));
             auto res = RustResultWrapper(
                 tantivy_load_index(path_.c_str(), load_in_mmap_, set_bitset));
             AssertTantivyOk(
                 res, "failed to load index: {}", res.result_->error);
-            reader_ = res.result_->value.ptr._0;
+            reader->handle = res.result_->value.ptr._0;
+            reader_ = std::move(reader);
         }
     }
 
@@ -244,15 +289,58 @@ struct TantivyIndexWrapper {
         // Allocate before exporting the Rust reader so a C++ allocation
         // failure cannot leak the returned binding.
         auto snapshot = std::make_shared<TantivyIndexWrapper>();
+        snapshot->reader_ = std::make_shared<ReaderState>();
         auto res = RustResultWrapper(
             tantivy_create_snapshot_reader_from_writer(writer_, set_bitset));
         AssertTantivyOk(res,
                         "failed to create snapshot reader from writer: {}",
                         res.result_->error);
-        snapshot->reader_ = res.result_->value.ptr._0;
-        AssertInfo(snapshot->reader_ != nullptr,
+        snapshot->reader_->handle = res.result_->value.ptr._0;
+        AssertInfo(snapshot->ReaderHandle() != nullptr,
                    "snapshot reader creation returned a null reader");
         return snapshot;
+    }
+
+    // No I/O: cached Views pin on first query. Context must outlive the View;
+    // operations on one View must be serialized.
+    TantivyIndexView
+    CreateView(milvus::OpContext* context = nullptr) const {
+        if (cache_) {
+            return TantivyIndexView([cache = cache_, context] {
+                if (const auto* cell = cache->TryBorrowCell(0)) {
+                    AssertInfo(cell->view.reader_ != nullptr,
+                               "cached Tantivy reader is not initialized");
+                    return std::shared_ptr<ReaderState>(
+                        cache, cell->view.reader_.get());
+                }
+                auto pin =
+                    cachinglayer::SemiInlineGet(cache->PinCells(context, {0}));
+                auto* reader = pin->get_ith_cell(0)->view.reader_.get();
+                AssertInfo(reader != nullptr,
+                           "cached Tantivy reader is not initialized");
+                return std::shared_ptr<ReaderState>(std::move(pin), reader);
+            });
+        }
+        AssertInfo(ReaderHandle() != nullptr,
+                   "Tantivy view requires an initialized reader");
+        return TantivyIndexView(reader_);
+    }
+
+    // Retains the resource before suspension; context is borrowed until completion.
+    folly::coro::Task<TantivyIndexView>
+    PinViewAsync(milvus::OpContext* context = nullptr) const {
+        if (!cache_) {
+            AssertInfo(ReaderHandle() != nullptr,
+                       "Tantivy view requires an initialized reader");
+        }
+        return PinView(cache_, reader_, context);
+    }
+
+    void
+    CancelWarmup() const {
+        if (cache_) {
+            cache_->CancelWarmup();
+        }
     }
 
     ~TantivyIndexWrapper() {
@@ -269,7 +357,7 @@ struct TantivyIndexWrapper {
                        const char* analyzer_params) {
         if (reader_ != nullptr) {
             auto res = RustResultWrapper(
-                tantivy_register_tokenizer(reader_,
+                tantivy_register_tokenizer(ReaderHandle(),
                                            tokenizer_name,
                                            analyzer_params,
                                            analyzer_extra_info_.c_str()));
@@ -678,438 +766,12 @@ struct TantivyIndexWrapper {
     inline void
     reload() {
         if (reader_ != nullptr) {
-            auto res = RustResultWrapper(tantivy_reload_index(reader_));
+            auto res = RustResultWrapper(tantivy_reload_index(ReaderHandle()));
             AssertTantivyOk(
                 res, "failed to reload index: {}", res.result_->error);
         }
     }
 
-    inline uint32_t
-    count() {
-        auto res = RustResultWrapper(tantivy_index_count(reader_));
-        AssertTantivyOk(res, "failed to get count: {}", res.result_->error);
-        return res.result_->value.u32._0;
-    }
-
-    inline uint64_t
-    index_size_bytes() {
-        auto res = RustResultWrapper(tantivy_index_size_bytes(reader_));
-        AssertTantivyOk(
-            res, "failed to get index size bytes: {}", res.result_->error);
-        return res.result_->value.u64._0;
-    }
-
- public:
-    template <typename T>
-    void
-    terms_query(const T* terms, uintptr_t len, void* bitset) {
-        auto array = [&]() {
-            if constexpr (std::is_same_v<T, bool>) {
-                return tantivy_terms_query_bool(reader_, terms, len, bitset);
-            }
-
-            if constexpr (std::is_integral_v<T>) {
-                if constexpr (sizeof(T) == sizeof(int64_t)) {
-                    return tantivy_terms_query_i64(
-                        reader_,
-                        reinterpret_cast<const int64_t*>(terms),
-                        len,
-                        bitset);
-                } else {
-                    // smaller integer should be converted first
-                    std::vector<int64_t> buf(len);
-                    buf.reserve(len);
-                    for (uintptr_t i = 0; i < len; ++i) {
-                        buf[i] = static_cast<int64_t>(terms[i]);
-                    }
-                    return tantivy_terms_query_i64(
-                        reader_, buf.data(), len, bitset);
-                }
-            }
-
-            if constexpr (std::is_floating_point_v<T>) {
-                if constexpr (sizeof(T) == sizeof(double)) {
-                    return tantivy_terms_query_f64(
-                        reader_,
-                        reinterpret_cast<const double*>(terms),
-                        len,
-                        bitset);
-                } else {
-                    std::vector<double> buf(len);
-                    buf.reserve(len);
-                    for (uintptr_t i = 0; i < len; ++i) {
-                        buf[i] = static_cast<double>(terms[i]);
-                    }
-                    return tantivy_terms_query_f64(
-                        reader_, buf.data(), len, bitset);
-                }
-            }
-
-            if constexpr (std::is_same_v<T, std::string>) {
-                std::vector<const char*> views(len);
-                std::vector<size_t> lengths(len);
-                for (uintptr_t i = 0; i < len; i++) {
-                    views[i] = terms[i].data();
-                    lengths[i] = terms[i].size();
-                }
-                return tantivy_terms_query_keyword_with_len(
-                    reader_, views.data(), lengths.data(), len, bitset);
-            }
-
-            // fmt::format returns a std::string; throwing it means catch
-            // (std::exception&) cannot see it, only catch (...). Throw a typed
-            // SegcoreError instead.
-            ThrowInfo(milvus::ErrorCode::Unsupported,
-                      "InvertedIndex.terms_query: unsupported data type: {}",
-                      typeid(T).name());
-        }();
-
-        auto res = RustResultWrapper(array);
-        AssertTantivyOk(
-            res, "TantivyIndexWrapper.terms_query: {}", res.result_->error);
-        AssertInfo(res.result_->value.tag == Value::Tag::None,
-                   "TantivyIndexWrapper.terms_query: invalid result type");
-    }
-
-    RustArrayI64Wrapper
-    term_query_i64(std::string term) {
-        auto array = [&]() {
-            return tantivy_term_query_keyword_i64_with_len(
-                reader_, term.data(), term.size());
-        }();
-
-        auto res = RustResultWrapper(array);
-        AssertTantivyOk(
-            res, "TantivyIndexWrapper.term_query_i64: {}", res.result_->error);
-        AssertInfo(res.result_->value.tag == Value::Tag::RustArrayI64,
-                   "TantivyIndexWrapper.term_query_i64: invalid result type");
-        return RustArrayI64Wrapper(
-            std::move(res.result_->value.rust_array_i64._0));
-    }
-
-    template <typename T>
-    void
-    lower_bound_range_query(T lower_bound, bool inclusive, void* bitset) {
-        auto array = [&]() {
-            if constexpr (std::is_same_v<T, bool>) {
-                return tantivy_lower_bound_range_query_bool(
-                    reader_, static_cast<bool>(lower_bound), inclusive, bitset);
-            }
-
-            if constexpr (std::is_integral_v<T>) {
-                return tantivy_lower_bound_range_query_i64(
-                    reader_,
-                    static_cast<int64_t>(lower_bound),
-                    inclusive,
-                    bitset);
-            }
-
-            if constexpr (std::is_floating_point_v<T>) {
-                return tantivy_lower_bound_range_query_f64(
-                    reader_,
-                    static_cast<double>(lower_bound),
-                    inclusive,
-                    bitset);
-            }
-
-            if constexpr (std::is_same_v<T, std::string>) {
-                return tantivy_lower_bound_range_query_keyword_with_len(
-                    reader_,
-                    lower_bound.data(),
-                    lower_bound.size(),
-                    inclusive,
-                    bitset);
-            }
-
-            // fmt::format returns a std::string; throwing it means catch
-            // (std::exception&) cannot see it, only catch (...). Throw a typed
-            // SegcoreError instead.
-            ThrowInfo(
-                milvus::ErrorCode::Unsupported,
-                "InvertedIndex.lower_bound_range_query: unsupported data type: "
-                "{}",
-                typeid(T).name());
-        }();
-        auto res = RustResultWrapper(array);
-        AssertTantivyOk(res,
-                        "TantivyIndexWrapper.lower_bound_range_query: {}",
-                        res.result_->error);
-        AssertInfo(
-            res.result_->value.tag == Value::Tag::None,
-            "TantivyIndexWrapper.lower_bound_range_query: invalid result "
-            "type");
-    }
-
-    template <typename T>
-    void
-    upper_bound_range_query(T upper_bound, bool inclusive, void* bitset) {
-        auto array = [&]() {
-            if constexpr (std::is_same_v<T, bool>) {
-                return tantivy_upper_bound_range_query_bool(
-                    reader_, static_cast<bool>(upper_bound), inclusive, bitset);
-            }
-
-            if constexpr (std::is_integral_v<T>) {
-                return tantivy_upper_bound_range_query_i64(
-                    reader_,
-                    static_cast<int64_t>(upper_bound),
-                    inclusive,
-                    bitset);
-            }
-
-            if constexpr (std::is_floating_point_v<T>) {
-                return tantivy_upper_bound_range_query_f64(
-                    reader_,
-                    static_cast<double>(upper_bound),
-                    inclusive,
-                    bitset);
-            }
-
-            if constexpr (std::is_same_v<T, std::string>) {
-                return tantivy_upper_bound_range_query_keyword_with_len(
-                    reader_,
-                    upper_bound.data(),
-                    upper_bound.size(),
-                    inclusive,
-                    bitset);
-            }
-
-            // fmt::format returns a std::string; throwing it means catch
-            // (std::exception&) cannot see it, only catch (...). Throw a typed
-            // SegcoreError instead.
-            ThrowInfo(
-                milvus::ErrorCode::Unsupported,
-                "InvertedIndex.upper_bound_range_query: unsupported data type: "
-                "{}",
-                typeid(T).name());
-        }();
-        auto res = RustResultWrapper(array);
-        AssertTantivyOk(res,
-                        "TantivyIndexWrapper.upper_bound_range_query: {}",
-                        res.result_->error);
-        AssertInfo(
-            res.result_->value.tag == Value::Tag::None,
-            "TantivyIndexWrapper.upper_bound_range_query: invalid result "
-            "type");
-    }
-
-    template <typename T>
-    void
-    range_query(T lower_bound,
-                T upper_bound,
-                bool lb_inclusive,
-                bool ub_inclusive,
-                void* bitset) {
-        auto array = [&]() {
-            if constexpr (std::is_same_v<T, bool>) {
-                return tantivy_range_query_bool(reader_,
-                                                static_cast<bool>(lower_bound),
-                                                static_cast<bool>(upper_bound),
-                                                lb_inclusive,
-                                                ub_inclusive,
-                                                bitset);
-            }
-
-            if constexpr (std::is_integral_v<T>) {
-                return tantivy_range_query_i64(
-                    reader_,
-                    static_cast<int64_t>(lower_bound),
-                    static_cast<int64_t>(upper_bound),
-                    lb_inclusive,
-                    ub_inclusive,
-                    bitset);
-            }
-
-            if constexpr (std::is_floating_point_v<T>) {
-                return tantivy_range_query_f64(reader_,
-                                               static_cast<double>(lower_bound),
-                                               static_cast<double>(upper_bound),
-                                               lb_inclusive,
-                                               ub_inclusive,
-                                               bitset);
-            }
-
-            if constexpr (std::is_same_v<T, std::string>) {
-                return tantivy_range_query_keyword_with_len(reader_,
-                                                            lower_bound.data(),
-                                                            lower_bound.size(),
-                                                            upper_bound.data(),
-                                                            upper_bound.size(),
-                                                            lb_inclusive,
-                                                            ub_inclusive,
-                                                            bitset);
-            }
-
-            // fmt::format returns a std::string; throwing it means catch
-            // (std::exception&) cannot see it, only catch (...). Throw a typed
-            // SegcoreError instead.
-            ThrowInfo(milvus::ErrorCode::Unsupported,
-                      "InvertedIndex.range_query: unsupported data type: {}",
-                      typeid(T).name());
-        }();
-        auto res = RustResultWrapper(array);
-        AssertTantivyOk(
-            res, "TantivyIndexWrapper.range_query: {}", res.result_->error);
-        AssertInfo(res.result_->value.tag == Value::Tag::None,
-                   "TantivyIndexWrapper.range_query: invalid result type");
-    }
-
-    void
-    prefix_query(const std::string& prefix, void* bitset) {
-        auto array = tantivy_prefix_query_keyword(
-            reader_,
-            reinterpret_cast<const uint8_t*>(prefix.data()),
-            prefix.size(),
-            bitset);
-        auto res = RustResultWrapper(array);
-        AssertTantivyOk(
-            res, "TantivyIndexWrapper.prefix_query: {}", res.result_->error);
-        AssertInfo(res.result_->value.tag == Value::Tag::None,
-                   "TantivyIndexWrapper.prefix_query: invalid result type");
-    }
-
-    void
-    regex_query(const std::string& pattern, void* bitset) {
-        auto array = tantivy_regex_query(
-            reader_,
-            reinterpret_cast<const uint8_t*>(pattern.data()),
-            pattern.size(),
-            bitset);
-        auto res = RustResultWrapper(array);
-        AssertTantivyOk(
-            res, "TantivyIndexWrapper.regex_query: {}", res.result_->error);
-        AssertInfo(res.result_->value.tag == Value::Tag::None,
-                   "TantivyIndexWrapper.regex_query: invalid result type");
-    }
-
-    void
-    regex_match_query(void* matcher_ctx,
-                      bool (*matcher)(void*, const uint8_t*, uintptr_t),
-                      void* bitset) {
-        auto array =
-            tantivy_regex_match_query(reader_, matcher_ctx, matcher, bitset);
-        auto res = RustResultWrapper(array);
-        AssertTantivyOk(res,
-                        "TantivyIndexWrapper.regex_match_query: {}",
-                        res.result_->error);
-        AssertInfo(
-            res.result_->value.tag == Value::Tag::None,
-            "TantivyIndexWrapper.regex_match_query: invalid result type");
-    }
-
-    void
-    match_query(const std::string& query,
-                uintptr_t min_should_match,
-                void* bitset) {
-        auto array = tantivy_match_query(
-            reader_, query.c_str(), min_should_match, bitset);
-        auto res = RustResultWrapper(array);
-        AssertTantivyOk(
-            res, "TantivyIndexWrapper.match_query: {}", res.result_->error);
-        AssertInfo(res.result_->value.tag == Value::Tag::None,
-                   "TantivyIndexWrapper.match_query: invalid result type");
-    }
-
-    void
-    phrase_match_query(const std::string& query, uint32_t slop, void* bitset) {
-        auto array =
-            tantivy_phrase_match_query(reader_, query.c_str(), slop, bitset);
-        auto res = RustResultWrapper(array);
-        AssertTantivyOk(res,
-                        "TantivyIndexWrapper.phrase_match_query: {}",
-                        res.result_->error);
-        AssertInfo(
-            res.result_->value.tag == Value::Tag::None,
-            "TantivyIndexWrapper.phrase_match_query: invalid result type");
-    }
-
-    void
-    fuzzy_match_query(const std::string& query,
-                      uint32_t max_edit_distance,
-                      void* bitset) {
-        auto array = tantivy_fuzzy_match_query(
-            reader_, query.c_str(), max_edit_distance, bitset);
-        auto res = RustResultWrapper(array);
-        AssertTantivyOk(res,
-                        "TantivyIndexWrapper.fuzzy_match_query: {}",
-                        res.result_->error);
-        AssertInfo(
-            res.result_->value.tag == Value::Tag::None,
-            "TantivyIndexWrapper.fuzzy_match_query: invalid result type");
-    }
-
-    void
-    ngram_match_query(const std::string& literal,
-                      uintptr_t min_gram,
-                      uintptr_t max_gram,
-                      void* bitset) {
-        auto array = tantivy_ngram_match_query(reader_,
-                                               literal.data(),
-                                               literal.size(),
-                                               min_gram,
-                                               max_gram,
-                                               bitset);
-        auto res = RustResultWrapper(array);
-        AssertTantivyOk(res,
-                        "TantivyIndexWrapper.ngram_match_query: {}",
-                        res.result_->error);
-        AssertInfo(
-            res.result_->value.tag == Value::Tag::None,
-            "TantivyIndexWrapper.ngram_match_query: invalid result type");
-    }
-
-    // Tokenize literals into ngram terms and return them sorted by doc_freq (ascending).
-    // For Match type queries like `%xxx%yyy%`, literals = ["xxx", "yyy"].
-    // For InnerMatch type queries like `%xxx%`, literals = ["xxx"].
-    std::vector<std::string>
-    ngram_tokenize(const std::vector<std::string>& literals,
-                   uintptr_t min_gram,
-                   uintptr_t max_gram) {
-        std::vector<const char*> c_literals;
-        std::vector<uintptr_t> c_literal_lens;
-        c_literals.reserve(literals.size());
-        c_literal_lens.reserve(literals.size());
-        for (const auto& lit : literals) {
-            c_literals.push_back(lit.data());
-            c_literal_lens.push_back(lit.size());
-        }
-
-        auto array = tantivy_ngram_tokenize(reader_,
-                                            c_literals.data(),
-                                            c_literal_lens.data(),
-                                            c_literals.size(),
-                                            min_gram,
-                                            max_gram);
-        auto res = RustResultWrapper(array);
-        AssertTantivyOk(
-            res, "TantivyIndexWrapper.ngram_tokenize: {}", res.result_->error);
-        AssertInfo(res.result_->value.tag == Value::Tag::RustStringArray,
-                   "TantivyIndexWrapper.ngram_tokenize: invalid result type");
-
-        // Convert RustStringArray (byte strings with explicit lengths, not
-        // NUL-terminated) to std::vector<std::string>
-        auto& rust_array = res.result_->value.rust_string_array._0;
-        std::vector<std::string> result;
-        result.reserve(rust_array.len);
-        for (size_t i = 0; i < rust_array.len; i++) {
-            result.emplace_back(rust_array.array[i], rust_array.lens[i]);
-        }
-        return result;
-    }
-
-    // Get the posting list for a single ngram term.
-    void
-    ngram_term_posting_list(const std::string& term, void* bitset) {
-        auto array = tantivy_ngram_term_posting_list(
-            reader_, term.data(), term.size(), bitset);
-        auto res = RustResultWrapper(array);
-        AssertTantivyOk(res,
-                        "TantivyIndexWrapper.ngram_term_posting_list: {}",
-                        res.result_->error);
-        AssertInfo(
-            res.result_->value.tag == Value::Tag::None,
-            "TantivyIndexWrapper.ngram_term_posting_list: invalid result type");
-    }
 
  public:
     inline IndexWriter
@@ -1119,7 +781,7 @@ struct TantivyIndexWrapper {
 
     inline IndexReader
     get_reader() {
-        return reader_;
+        return ReaderHandle();
     }
 
     void
@@ -1129,22 +791,40 @@ struct TantivyIndexWrapper {
             writer_ = nullptr;
         }
 
-        if (reader_ != nullptr) {
-            tantivy_free_index_reader(reader_);
-            reader_ = nullptr;
-        }
+        reader_.reset();
+        cache_.reset();
     }
 
  private:
+    static folly::coro::Task<TantivyIndexView>
+    PinView(
+        std::shared_ptr<cachinglayer::CacheSlot<TantivyReaderResource>> cache,
+        std::shared_ptr<ReaderState> reader,
+        milvus::OpContext* context) {
+        if (cache) {
+            if (const auto* cell = cache->TryBorrowCell(0)) {
+                reader = std::shared_ptr<ReaderState>(cache,
+                                                      cell->view.reader_.get());
+            } else {
+                auto pin = co_await cache->PinCells(context, {0});
+                auto* state = pin->get_ith_cell(0)->view.reader_.get();
+                reader = std::shared_ptr<ReaderState>(std::move(pin), state);
+            }
+        }
+        AssertInfo(reader != nullptr,
+                   "cached Tantivy reader is not initialized");
+        co_return TantivyIndexView(std::move(reader));
+    }
+
     void
     check_search() {
         // TODO
     }
 
  private:
+    std::shared_ptr<cachinglayer::CacheSlot<TantivyReaderResource>> cache_;
     bool finished_ = false;
     IndexWriter writer_ = nullptr;
-    IndexReader reader_ = nullptr;
     std::string path_;
     bool load_in_mmap_ = true;
     std::string analyzer_extra_info_ = "";

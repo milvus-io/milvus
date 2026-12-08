@@ -1525,7 +1525,7 @@ TEST_P(JsonKeyStatsTest, TestBasicOperations) {
 TEST_P(JsonKeyStatsTest, TestExecuteForSharedData) {
     std::string path = "/int_shared";
     int count = 0;
-    PinWrapper<BsonInvertedIndex*> bson_index{nullptr};
+    std::optional<tantivy::TantivyIndexView> bson_index;
     index_->ExecuteForSharedData(
         nullptr,
         bson_index,
@@ -1550,7 +1550,7 @@ TEST_P(JsonKeyStatsTest, TestExecutorForGettingValid) {
         EXPECT_EQ(processed_size, size_);
     }
     std::cout << "can not skip shared" << std::endl;
-    PinWrapper<BsonInvertedIndex*> bson_index{nullptr};
+    std::optional<tantivy::TantivyIndexView> bson_index;
     index_->ExecuteForSharedData(
         nullptr,
         bson_index,
@@ -1756,7 +1756,7 @@ class JsonKeyStatsUploadLoadTest : public ::testing::Test {
     VerifyPathInShared(const std::string& path) {
         TargetBitmap bitset(data_.size());
         TargetBitmapView bitset_view(bitset);
-        PinWrapper<BsonInvertedIndex*> bson_index{nullptr};
+        std::optional<tantivy::TantivyIndexView> bson_index;
         load_index_->ExecuteForSharedData(
             nullptr,
             bson_index,
@@ -2286,8 +2286,11 @@ TEST_P(BsonAsyncLoadTest, PreservesPostingsAcrossCancellationAndReload) {
     auto second =
         folly::coro::blockingWait(translator.get_cells_async(nullptr, {0}));
     first.clear();
+    auto view = second.front().second->view;
+    second.clear();
     std::vector<std::pair<uint32_t, uint32_t>> hits;
-    second.front().second->TermQuery(
+    index::BsonInvertedIndex::TermQuery(
+        view,
         "/a",
         [&](const uint32_t* rows, const uint32_t* offsets, int64_t count) {
             for (int64_t i = 0; i < count; ++i)
@@ -2724,7 +2727,7 @@ TEST_F(JsonKeyStatsUploadLoadTest, TestEmptyJsonRowIdNotSkipped) {
     // Verify via ExecuteForSharedData: the ONLY row that should
     // have "/rare" is row kRareRowIndex (the last row).
     TargetBitmap exists_bitset(kTotalRows);
-    PinWrapper<BsonInvertedIndex*> bson_index{nullptr};
+    std::optional<tantivy::TantivyIndexView> bson_index;
     load_index_->ExecuteForSharedData(
         nullptr,
         bson_index,
@@ -3143,7 +3146,7 @@ TEST_F(JsonKeyStatsUploadLoadTest, TestLackBinlogRowsMultipleSharedKeys) {
     // Verify the first kLackRows rows have no data via ExecuteForSharedData
     // (they are empty/null rows from lack_binlog_rows)
     TargetBitmap always_exists(kTotalRows);
-    PinWrapper<BsonInvertedIndex*> bson_index{nullptr};
+    std::optional<tantivy::TantivyIndexView> bson_index;
     load_index_->ExecuteForSharedData(
         nullptr,
         bson_index,

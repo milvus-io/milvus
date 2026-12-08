@@ -64,6 +64,10 @@ BsonInvertedIndex::~BsonInvertedIndex() {
     if (wrapper_) {
         wrapper_->free();
     }
+    if (is_load_) {
+        // Loaded readers retain the manager until their last View is released.
+        return;
+    }
     auto local_chunk_manager =
         milvus::storage::LocalChunkManagerSingleton::GetInstance()
             .GetChunkManager();
@@ -152,7 +156,8 @@ BsonInvertedIndex::LoadIndex(storage::FileSource& source,
             wrapper_ = std::make_shared<milvus::tantivy::TantivyIndexWrapper>(
                 path_.c_str(),
                 options.enable_mmap,
-                milvus::index::SetBitsetUnused);
+                milvus::index::SetBitsetUnused,
+                disk_file_manager_);
             if (!options.enable_mmap) {
                 disk_file_manager_->RemoveJsonStatsSharedIndexFiles();
             }
@@ -215,8 +220,18 @@ BsonInvertedIndex::TermQuery(
                              const int64_t array_len)>& visitor) {
     AssertInfo(wrapper_ != nullptr,
                "bson inverted index wrapper is not initialized");
+    auto view = CreateView();
+    TermQuery(view, path, visitor);
+}
+
+void
+BsonInvertedIndex::TermQuery(
+    milvus::tantivy::TantivyIndexView& view,
+    const std::string& path,
+    const std::function<void(const uint32_t*, const uint32_t*, int64_t)>&
+        visitor) {
     auto start = std::chrono::steady_clock::now();
-    auto array = wrapper_->term_query_i64(path);
+    auto array = view.term_query_i64(path);
     auto end = std::chrono::steady_clock::now();
     LOG_TRACE("term query time:{}",
               std::chrono::duration_cast<std::chrono::microseconds>(end - start)

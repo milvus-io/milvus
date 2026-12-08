@@ -15,6 +15,8 @@
 // limitations under the License.
 
 #include <gtest/gtest.h>
+#include "folly/coro/Baton.h"
+#include "folly/executors/ManualExecutor.h"
 
 #include <array>
 #include <algorithm>
@@ -22,6 +24,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -34,6 +37,8 @@
 #include "common/Consts.h"
 #include "common/Utils.h"
 #include "index/contracts/growing/IGrowingIndex.h"
+#include "index/Meta.h"
+#include "storage/artifact/LocalDirectory.h"
 #include "index/contracts/query/INullReader.h"
 #include "index/contracts/query/ISpatialReader.h"
 #include "index/contracts/query/ITextMatchReader.h"
@@ -42,6 +47,7 @@
 #include "index/growing/KnowhereGrowingVectorIndex.h"
 #include "index/growing/RTreeGrowingSpatialIndex.h"
 #include "index/growing/TantivyGrowingTextIndex.h"
+#include "index/SingleCellIndexStorageTranslator.h"
 #include "index/scalar/text/TextIndexReader.h"
 #include "knowhere/comp/index_param.h"
 #include "knowhere/version.h"
@@ -339,6 +345,257 @@ TEST(GrowingIndexContractTest, TextElementCountIsIndependentOfRowCoverage) {
     EXPECT_EQ(next.Reader().CoordDomain(), Domain::Element);
     EXPECT_TRUE(next.Reader().Caps().nested);
     EXPECT_EQ(pin.CoveredRowEnd(), 2);
+}
+
+TEST(GrowingIndexContractTest, TantivyViewRetainsPublishedReaderAfterOwnerRelease) {
+    auto writer = std::make_unique<tantivy::TantivyIndexWrapper>(
+        "view-lifetime", true, "", TANTIVY_INDEX_LATEST_VERSION,
+        "milvus_tokenizer", R"({"tokenizer":"standard"})");
+    EXPECT_THROW(writer->CreateView(), SegcoreError);
+    const std::string first = "alpha";
+    writer->add_data(&first, 1, 0);
+    writer->commit();
+    auto snapshot = writer->create_snapshot_reader(SetBitsetGrowing);
+    auto old_view = snapshot->CreateView();
+    snapshot->free();
+    snapshot.reset();
+
+    const std::string second = "beta";
+    writer->add_data(&second, 1, 1);
+    writer->commit();
+    auto latest = writer->create_snapshot_reader(SetBitsetGrowing);
+    auto new_view = latest->CreateView();
+    latest.reset();
+    writer.reset();
+
+    EXPECT_EQ(old_view.count(), 1);
+    EXPECT_EQ(new_view.count(), 2);
+    TargetBitmap old_result(1);
+    old_view.match_query("alpha", 1, &old_result);
+    EXPECT_TRUE(old_result[0]);
+    TargetBitmap new_result(2);
+    new_view.match_query("beta", 1, &new_result);
+    EXPECT_FALSE(new_result[0]);
+    EXPECT_TRUE(new_result[1]);
+}
+
+TEST(GrowingIndexContractTest, TextReaderRetainsViewAfterWrapperRelease) {
+    auto writer = std::make_unique<tantivy::TantivyIndexWrapper>(
+        "text-reader-view",
+        true,
+        "",
+        TANTIVY_INDEX_LATEST_VERSION,
+        "milvus_tokenizer",
+        R"({"tokenizer":"standard"})");
+    const std::string value = "alpha beta";
+    writer->add_data(&value, 1, 0);
+    writer->commit();
+    auto snapshot = writer->create_snapshot_reader(SetBitsetGrowing);
+    TextIndexReader reader(nullptr,
+                           snapshot,
+                           std::make_shared<const std::vector<size_t>>(),
+                           1,
+                           DataType::VARCHAR,
+                           false,
+                           0);
+    reader.Prefetch();
+    snapshot->free();
+    snapshot.reset();
+    writer.reset();
+
+    EXPECT_EQ(reader.Count(), 1);
+    EXPECT_TRUE(reader.MatchQuery("alpha", 1)[0]);
+    EXPECT_TRUE(reader.PhraseMatchQuery("alpha beta", 0)[0]);
+    EXPECT_TRUE(reader.FuzzyMatchQuery("alphx", 1)[0]);
+    EXPECT_TRUE(reader.IsNotNull()[0]);
+    EXPECT_FALSE(reader.IsNull()[0]);
+}
+
+TEST(TantivyViewLifetimeTest, LoadedViewRetainsOnlyRequiredBackingFiles) {
+    for (const bool mmap : {false, true}) {
+        auto directory = storage::LocalDirectory::CreateOwned(
+            "/tmp", "tantivy-view-XXXXXX", "Tantivy view test");
+        const auto path = directory->Path();
+        std::weak_ptr<storage::LocalDirectory> lifetime = directory;
+        {
+            tantivy::TantivyIndexWrapper writer(
+                "view-files", false, path.c_str(), TANTIVY_INDEX_LATEST_VERSION,
+                "milvus_tokenizer", R"({"tokenizer":"standard"})");
+            const std::string value = "alpha";
+            writer.add_data(&value, 1, 0);
+            writer.finish();
+        }
+        {
+            auto index = std::make_unique<tantivy::TantivyIndexWrapper>(
+                path.c_str(), mmap, SetBitsetSealed, directory);
+            directory.reset();
+            if (mmap)
+                index->create_reader(SetBitsetSealed);
+            auto view = index->CreateView();
+            index.reset();
+            EXPECT_EQ(lifetime.expired(), !mmap);
+            EXPECT_EQ(std::filesystem::exists(path), mmap);
+            TargetBitmap result(1);
+            view.match_query("alpha", 1, &result);
+            EXPECT_TRUE(result[0]);
+        }
+        EXPECT_TRUE(lifetime.expired());
+        EXPECT_FALSE(std::filesystem::exists(path));
+    }
+}
+
+TEST(TantivyViewLifetimeTest, AsyncPinSuspendsRetriesAndOutlivesWrapper) {
+    for (const bool cancel : {false, true}) {
+        using Resource = tantivy::TantivyReaderResource;
+        folly::ManualExecutor executor;
+        folly::coro::Baton gate;
+        folly::CancellationSource cancellation;
+        OpContext context(cancellation.getToken());
+        auto writer = std::make_shared<tantivy::TantivyIndexWrapper>(
+            "async-view",
+            true,
+            "",
+            TANTIVY_INDEX_LATEST_VERSION,
+            "milvus_tokenizer",
+            R"({"tokenizer":"standard"})");
+        const std::string value = "alpha";
+        writer->add_data(&value, 1, 0);
+        writer->commit();
+        writer->create_reader(SetBitsetGrowing);
+        int loads = 0;
+        auto load =
+            [&, owner = writer](
+                OpContext* ctx) -> folly::coro::Task<std::unique_ptr<Resource>> {
+            ++loads;
+            co_await gate;
+            if (loads == 1) {
+                if (ctx->cancellation_token.isCancellationRequested())
+                    ThrowInfo(FollyCancel, "injected cancelled reader load");
+                throw std::runtime_error("injected reader load failure");
+            }
+            co_return std::make_unique<Resource>(
+                owner->CreateView(), cachinglayer::ResourceUsage{1024, 0});
+        };
+        IndexCacheConfig config{
+            "tantivy-async-view-test",
+            cachinglayer::Meta{cachinglayer::StorageType::MEMORY,
+                               cachinglayer::CellIdMappingMode::IDENTICAL,
+                               cachinglayer::CellDataType::OTHER,
+                               CacheWarmupPolicy::CacheWarmupPolicy_Disable,
+                               true},
+            {1024, 0},
+            {},
+            4096};
+        auto index = std::make_unique<tantivy::TantivyIndexWrapper>(
+            std::make_unique<SingleCellIndexStorageTranslator<Resource>>(
+                config, false, std::move(load)));
+        auto pending = index->PinViewAsync(&context).semi().via(&executor);
+        executor.drain();
+        EXPECT_EQ(loads, 1);
+        EXPECT_FALSE(pending.isReady());
+        bool other_work = false;
+        executor.add([&] { other_work = true; });
+        executor.drain();
+        EXPECT_TRUE(other_work);
+        if (cancel) {
+            cancellation.requestCancellation();
+            executor.drain();
+            EXPECT_FALSE(pending.isReady());
+        }
+        gate.post();
+        if (cancel) {
+            try {
+                (void)std::move(pending).getVia(&executor);
+                FAIL() << "cancelled reader load succeeded";
+            } catch (const SegcoreError& error) {
+                EXPECT_EQ(error.get_error_code(), FollyCancel);
+            }
+        } else {
+            EXPECT_THROW(std::move(pending).getVia(&executor),
+                         std::runtime_error);
+        }
+        context.cancellation_token = {};
+
+        // The lazy task must capture resources before its wrapper is released.
+        auto retry = index->PinViewAsync(&context);
+        auto direct = writer->PinViewAsync();
+        index.reset();
+        writer.reset();
+        auto view = std::move(retry).semi().via(&executor).getVia(&executor);
+        auto direct_view =
+            std::move(direct).semi().via(&executor).getVia(&executor);
+        EXPECT_EQ(loads, 2);
+        EXPECT_EQ(view.count(), 1);
+        EXPECT_EQ(direct_view.count(), 1);
+        TargetBitmap result(1);
+        view.match_query("alpha", 1, &result);
+        EXPECT_TRUE(result[0]);
+    }
+}
+
+TEST(TantivyViewLifetimeTest, CachedViewDefersLoadingRetriesAndRetainsReader) {
+    for (bool evictable : {false, true}) {
+        using Resource = tantivy::TantivyReaderResource;
+        auto writer = std::make_shared<tantivy::TantivyIndexWrapper>(
+            "cached-view",
+            true,
+            "",
+            TANTIVY_INDEX_LATEST_VERSION,
+            "milvus_tokenizer",
+            R"({"tokenizer":"standard"})");
+        const std::string value = "alpha";
+        writer->add_data(&value, 1, 0);
+        writer->commit();
+        auto lifetime = std::make_shared<int>(0);
+        std::weak_ptr<int> weak_lifetime = lifetime;
+        writer->create_reader(SetBitsetGrowing, lifetime);
+        lifetime.reset();
+        int loads = 0;
+        auto cache_lifetime = std::make_shared<int>(0);
+        std::weak_ptr<int> weak_cache = cache_lifetime;
+        auto load =
+            [&, snapshot = writer, owner = std::move(cache_lifetime)](
+                OpContext*) -> folly::coro::Task<std::unique_ptr<Resource>> {
+            if (++loads == 1) {
+                throw std::runtime_error("injected reader load failure");
+            }
+            co_return std::make_unique<Resource>(
+                snapshot->CreateView(), cachinglayer::ResourceUsage{1024, 0});
+        };
+        IndexCacheConfig config{
+            "tantivy-lazy-view-test",
+            cachinglayer::Meta{cachinglayer::StorageType::MEMORY,
+                               cachinglayer::CellIdMappingMode::IDENTICAL,
+                               cachinglayer::CellDataType::OTHER,
+                               CacheWarmupPolicy::CacheWarmupPolicy_Disable,
+                               evictable},
+            {1024, 0},
+            {},
+            4096};
+        auto index = std::make_unique<tantivy::TantivyIndexWrapper>(
+            std::make_unique<SingleCellIndexStorageTranslator<Resource>>(
+                config, false, std::move(load)));
+        {
+            auto view = index->CreateView();
+            EXPECT_EQ(loads, 0);
+            EXPECT_ANY_THROW(view.count());
+            EXPECT_EQ(loads, 1);
+            EXPECT_EQ(view.count(), 1);
+            EXPECT_EQ(loads, 2);
+            auto second_view = index->CreateView();
+            EXPECT_EQ(second_view.count(), 1);
+            index.reset();
+            writer.reset();
+            EXPECT_FALSE(weak_lifetime.expired());
+            EXPECT_FALSE(weak_cache.expired());
+            TargetBitmap result(1);
+            view.match_query("alpha", 1, &result);
+            EXPECT_TRUE(result[0]);
+            EXPECT_EQ(loads, 2);
+        }
+        EXPECT_TRUE(weak_lifetime.expired());
+        EXPECT_TRUE(weak_cache.expired());
+    }
 }
 
 TEST(GrowingIndexContractTest, AppendOwnsInputAndFlushPublishesCompletePrefix) {

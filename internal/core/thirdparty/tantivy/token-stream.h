@@ -44,6 +44,12 @@ struct TokenStream {
         return tantivy_token_stream_get_detailed_token(ptr_);
     }
 
+    // Borrow exact bytes until advance/destruction; do not free the token.
+    TantivyTokenView
+    get_token_view() {
+        return tantivy_token_stream_get_token_view(ptr_);
+    }
+
     // Note: the returned token must be freed by calling `free_rust_string`.
     const char*
     get_token_no_copy() {

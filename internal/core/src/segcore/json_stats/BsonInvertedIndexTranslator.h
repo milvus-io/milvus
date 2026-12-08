@@ -36,11 +36,11 @@ struct BsonInvertedIndexLoadInfo {
     std::string shard;
 };
 
-// Translator for BsonInvertedIndex in json stats. It loads a single-cell
-// BsonInvertedIndex instance for json stats shared field and exposes it to the cache
-// layer with a stable key and resource usage.
-class BsonInvertedIndexTranslator : public milvus::cachinglayer::Translator<
-                                        milvus::index::BsonInvertedIndex> {
+// Loads the shared-key Tantivy reader as one cache cell. BSON decoding stays
+// in the caller; the cell retains its files and resource accounting.
+class BsonInvertedIndexTranslator
+    : public milvus::cachinglayer::Translator<
+          milvus::tantivy::TantivyReaderResource> {
     using CellResults = std::vector<
         std::pair<cachinglayer::cid_t, std::unique_ptr<value_type>>>;
 
@@ -69,8 +69,9 @@ class BsonInvertedIndexTranslator : public milvus::cachinglayer::Translator<
     const std::string&
     key() const override;
 
-    std::vector<std::pair<milvus::cachinglayer::cid_t,
-                          std::unique_ptr<milvus::index::BsonInvertedIndex>>>
+    std::vector<
+        std::pair<milvus::cachinglayer::cid_t,
+                  std::unique_ptr<milvus::tantivy::TantivyReaderResource>>>
     get_cells(milvus::OpContext* ctx,
               const std::vector<milvus::cachinglayer::cid_t>& cids) override;
 

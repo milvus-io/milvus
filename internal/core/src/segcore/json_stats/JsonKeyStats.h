@@ -198,32 +198,29 @@ class JsonKeyStats {
                           int64_t segment_rows,
                           milvus::OpContext* ctx = nullptr) const;
 
-    cachinglayer::PinWrapper<BsonInvertedIndex*>
-    GetBsonIndex(milvus::OpContext* op_ctx) const {
-        if (bson_index_cache_slot_ == nullptr) {
-            return cachinglayer::PinWrapper<BsonInvertedIndex*>(nullptr);
+    std::optional<milvus::tantivy::TantivyIndexView>
+    CreateBsonView(milvus::OpContext* op_ctx) const {
+        if (!bson_reader_) {
+            return std::nullopt;
         }
-        auto ca = cachinglayer::SemiInlineGet(
-            bson_index_cache_slot_->PinCells(op_ctx, {0}));
-        auto index = ca->get_cell_of(0);
-        return cachinglayer::PinWrapper<BsonInvertedIndex*>(std::move(ca),
-                                                            index);
+        return bson_reader_->CreateView(op_ctx);
     }
 
     void
     ExecuteForSharedData(
         milvus::OpContext* op_ctx,
-        cachinglayer::PinWrapper<BsonInvertedIndex*>& bson_index_cache,
+        std::optional<milvus::tantivy::TantivyIndexView>& bson_index_cache,
         const std::string& path,
         std::function<void(BsonView bson, uint32_t row_id, uint32_t offset)>
             func) {
-        if (bson_index_cache.get() == nullptr) {
-            bson_index_cache = GetBsonIndex(op_ctx);
+        if (!bson_index_cache) {
+            bson_index_cache = CreateBsonView(op_ctx);
         }
-        if (bson_index_cache.get() == nullptr || shared_column_ == nullptr) {
+        if (!bson_index_cache || shared_column_ == nullptr) {
             return;
         }
-        bson_index_cache.get()->TermQuery(
+        BsonInvertedIndex::TermQuery(
+            *bson_index_cache,
             path,
             [this, &func, op_ctx](const uint32_t* row_id_array,
                                   const uint32_t* offset_array,
@@ -777,9 +774,8 @@ class JsonKeyStats {
     std::shared_ptr<JsonStatsParquetWriter> parquet_writer_;
     std::shared_ptr<BsonInvertedIndex> bson_inverted_index_;
     std::string shard_;
-    // cache slot for bson inverted index when using translator
-    std::shared_ptr<milvus::cachinglayer::CacheSlot<BsonInvertedIndex>>
-        bson_index_cache_slot_;
+    // Shared-key reader; its wrapper owns cache loading and query pins.
+    std::shared_ptr<milvus::tantivy::TantivyIndexWrapper> bson_reader_;
 
     milvus::proto::common::LoadPriority load_priority_;
     // some meta cache for searching

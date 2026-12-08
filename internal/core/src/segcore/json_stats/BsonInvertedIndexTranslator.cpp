@@ -160,7 +160,7 @@ BsonInvertedIndexTranslator::key() const {
 }
 
 std::vector<std::pair<milvus::cachinglayer::cid_t,
-                      std::unique_ptr<milvus::index::BsonInvertedIndex>>>
+                      std::unique_ptr<milvus::tantivy::TantivyReaderResource>>>
 BsonInvertedIndexTranslator::get_cells(
     milvus::OpContext* ctx,
     const std::vector<milvus::cachinglayer::cid_t>& cids) {
@@ -251,10 +251,14 @@ BsonInvertedIndexTranslator::get_cells_async(
              load_info_.field_id,
              load_info_.segment_id);
 
-    std::vector<std::pair<milvus::cachinglayer::cid_t,
-                          std::unique_ptr<milvus::index::BsonInvertedIndex>>>
+    std::vector<
+        std::pair<milvus::cachinglayer::cid_t,
+                  std::unique_ptr<milvus::tantivy::TantivyReaderResource>>>
         result;
-    result.emplace_back(std::make_pair(0, std::move(index)));
+    result.emplace_back(
+        0,
+        std::make_unique<milvus::tantivy::TantivyReaderResource>(
+            index->CreateView(), index->CellByteSize()));
     co_return result;
 }
 

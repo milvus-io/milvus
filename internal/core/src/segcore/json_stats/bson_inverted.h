@@ -81,6 +81,19 @@ class BsonInvertedIndex {
                                        const uint32_t* offset_array,
                                        const int64_t array_len)>& visitor);
 
+    // A query snapshot owns its mmap files independently of this loading object.
+    milvus::tantivy::TantivyIndexView
+    CreateView() const {
+        return wrapper_->CreateView();
+    }
+
+    static void
+    TermQuery(
+        milvus::tantivy::TantivyIndexView& view,
+        const std::string& path,
+        const std::function<void(const uint32_t*, const uint32_t*, int64_t)>&
+            visitor);
+
     cachinglayer::ResourceUsage
     CellByteSize() const {
         return load_in_mmap_ ? cachinglayer::ResourceUsage(

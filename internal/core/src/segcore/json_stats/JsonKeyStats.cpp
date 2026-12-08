@@ -196,9 +196,9 @@ PrefetchStatsColumn(OpContext* ctx,
 
 void
 JsonKeyStats::PrefetchBsonIndex(OpContext* ctx) const {
-    if (bson_index_cache_slot_ && !PrefetchCanceled(ctx)) {
+    if (bson_reader_ && !PrefetchCanceled(ctx)) {
         // Posting lists select the shared BSON rows during evaluation.
-        GetBsonIndex(ctx);
+        CreateBsonView(ctx);
     }
 }
 
@@ -623,7 +623,7 @@ JsonKeyStats::JsonKeyStats(const storage::FileManagerContext& ctx,
 
 JsonKeyStats::~JsonKeyStats() {
     bson_inverted_index_.reset();
-    bson_index_cache_slot_.reset();
+    bson_reader_.reset();
     // Destructors are implicitly noexcept: the throwing remove_all overload
     // would let a filesystem_error during index teardown std::terminate the
     // process, out of reach of the CGo catch machinery. Best-effort cleanup.
@@ -2434,13 +2434,12 @@ JsonKeyStats::LoadSharedKeyIndex(
     load_info.load_priority = load_priority_;
     load_info.warmup_policy = warmup_policy;
     load_info.shard = shard_;
-    std::unique_ptr<cachinglayer::Translator<index::BsonInvertedIndex>>
+    std::unique_ptr<cachinglayer::Translator<tantivy::TantivyReaderResource>>
         translator = std::make_unique<segcore::BsonInvertedIndexTranslator>(
             load_info, file_manager_context_, ctx);
 
-    bson_index_cache_slot_ =
-        cachinglayer::Manager::GetInstance().CreateCacheSlot(
-            std::move(translator));
+    bson_reader_ =
+        std::make_shared<tantivy::TantivyIndexWrapper>(std::move(translator));
 
     LOG_INFO(
         "loaded bson inverted index using translator for field:{} of "

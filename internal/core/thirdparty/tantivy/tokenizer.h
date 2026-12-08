@@ -46,24 +46,27 @@ struct Tokenizer {
     std::unique_ptr<TokenStream>
     CreateTokenStream(std::string&& text) {
         auto shared_text = std::make_shared<std::string>(std::move(text));
-        auto token_stream =
-            tantivy_create_token_stream(ptr_, shared_text->c_str());
-        return std::make_unique<TokenStream>(token_stream, shared_text);
+        // Free the Rust stream before its borrowed text if C++ allocation fails.
+        std::unique_ptr<void, decltype(&tantivy_free_token_stream)> token_stream(
+            tantivy_create_token_stream(ptr_, shared_text->c_str()),
+            tantivy_free_token_stream);
+        auto result =
+            std::make_unique<TokenStream>(token_stream.get(), shared_text);
+        token_stream.release();
+        return result;
     }
 
     std::unique_ptr<Tokenizer>
     Clone() {
-        auto newptr = tantivy_clone_analyzer(ptr_);
-        return std::make_unique<milvus::tantivy::Tokenizer>(newptr);
+        auto result = std::make_unique<Tokenizer>(nullptr);
+        result->ptr_ = tantivy_clone_analyzer(ptr_);
+        return result;
     }
 
     // CreateTokenStreamCopyText will copy the text and then create token stream based on the text.
     std::unique_ptr<TokenStream>
     CreateTokenStreamCopyText(const std::string& text) {
-        auto shared_text = std::make_shared<std::string>(text);
-        auto token_stream =
-            tantivy_create_token_stream(ptr_, shared_text->c_str());
-        return std::make_unique<TokenStream>(token_stream, shared_text);
+        return CreateTokenStream(std::string(text));
     }
 
  private:

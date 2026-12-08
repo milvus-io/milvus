@@ -397,7 +397,7 @@ class PhyBinaryRangeFilterExpr : public SegmentExpr {
     SingleElement lower_arg_;
     SingleElement upper_arg_;
     bool arg_inited_{false};
-    PinWrapper<index::BsonInvertedIndex*> bson_index_{nullptr};
+    std::optional<tantivy::TantivyIndexView> bson_index_;
 };
 }  //namespace exec
 }  // namespace milvus
