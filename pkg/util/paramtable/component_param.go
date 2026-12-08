@@ -2804,7 +2804,7 @@ func positiveProxyLimitFormatter(defaultValue string) func(string) string {
 
 func (p *proxyConfig) init(base *BaseTable) {
 	p.EnableReduceStream = ParamItem{
-		Key:          "proxy.enableReduceStream",
+		Key:          "proxy.reduceStream.enabled",
 		Version:      "3.0.8",
 		DefaultValue: "true",
 		Doc:          "Enable streaming reduction for eligible Query, Search, and Hybrid Search requests.",
@@ -2812,7 +2812,7 @@ func (p *proxyConfig) init(base *BaseTable) {
 	}
 	p.EnableReduceStream.Init(base.mgr)
 	p.ReduceStreamChunkBytes = ParamItem{
-		Key:          "proxy.reduceStreamChunkBytes",
+		Key:          "proxy.reduceStream.chunkBytes",
 		Version:      "3.0.8",
 		DefaultValue: "262144",
 		Formatter:    positiveProxyLimitFormatter("262144"),

@@ -845,7 +845,7 @@ func TestSearchLateWorkerMismatchAfterSegmentMove(t *testing.T) {
 
 	sd := &shardDelegator{vchannelName: "channel", distribution: dist, workerManager: manager}
 	req := &querypb.SearchRequest{Req: &internalpb.SearchRequest{}}
-	_, err = sd.executeSearchSubTasks(context.Background(), req, sealed, growing, rows, nil)
+	_, err = sd.executeSearchSubTasks(context.Background(), req, sealed, growing, rows, 0, nil)
 	require.Error(t, err)
 	moved := dist.sealedSegments[movedSegment]
 	assert.Equal(t, newWorker, moved.NodeID)
@@ -3009,7 +3009,7 @@ func TestDelegatorSearchBM25InvalidMetricType(t *testing.T) {
 		latestRequiredMVCCTimeTick: atomic.NewUint64(0),
 	}
 
-	_, err := sd.search(context.Background(), searchReq, []SnapshotItem{}, []SegmentEntry{}, map[int64]int64{}, nil)
+	_, err := sd.search(context.Background(), searchReq, []SnapshotItem{}, []SegmentEntry{}, map[int64]int64{}, 0, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "must use BM25 metric type when searching against BM25 Function output field")
 }

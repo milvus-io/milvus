@@ -950,10 +950,10 @@ func (node *QueryNode) SearchSegments(ctx context.Context, req *querypb.SearchRe
 
 // Search performs replica search tasks.
 func (node *QueryNode) Search(ctx context.Context, req *querypb.SearchRequest) (*internalpb.SearchResults, error) {
-	return node.searchRequest(ctx, req, nil)
+	return node.searchRequest(ctx, req, 0, nil)
 }
 
-func (node *QueryNode) searchRequest(ctx context.Context, req *querypb.SearchRequest, send func(*internalpb.SearchResults) error) (*internalpb.SearchResults, error) {
+func (node *QueryNode) searchRequest(ctx context.Context, req *querypb.SearchRequest, chunkBytes int32, send func(*internalpb.SearchResults) error) (*internalpb.SearchResults, error) {
 	log := mlog.With(
 		mlog.Int64("collectionID", req.GetReq().GetCollectionID()),
 		mlog.Strings("channels", req.GetDmlChannels()),
@@ -994,12 +994,11 @@ func (node *QueryNode) searchRequest(ctx context.Context, req *querypb.SearchReq
 
 	ch := req.GetDmlChannels()[0]
 	channelReq := &querypb.SearchRequest{
-		Req:              req.Req,
-		DmlChannels:      []string{ch},
-		SegmentIDs:       req.SegmentIDs,
-		Scope:            req.Scope,
-		TotalChannelNum:  req.TotalChannelNum,
-		StreamChunkBytes: req.GetStreamChunkBytes(),
+		Req:             req.Req,
+		DmlChannels:     []string{ch},
+		SegmentIDs:      req.SegmentIDs,
+		Scope:           req.Scope,
+		TotalChannelNum: req.TotalChannelNum,
 	}
 	if send != nil {
 		sendChunk := send
@@ -1010,7 +1009,7 @@ func (node *QueryNode) searchRequest(ctx context.Context, req *querypb.SearchReq
 			return sendChunk(chunk)
 		}
 	}
-	ret, err := node.searchChannel(ctx, channelReq, ch, send)
+	ret, err := node.searchChannel(ctx, channelReq, ch, chunkBytes, send)
 	if err != nil {
 		resp.Status = merr.Status(err)
 		return resp, nil
@@ -1053,12 +1052,8 @@ func (node *QueryNode) searchStream(stream querypb.QueryNode_SearchStreamServer,
 		if paramtable.Get().QueryNodeCfg.PartialResultRequiredDataRatio.GetAsFloat() < 1 {
 			return status.Error(codes.Unimplemented, "partial-result Search requires Batch")
 		}
-		// An older Proxy sets only the outer transport threshold. Keep its
-		// buffered Hybrid response (including metadata on the first Chunk).
-		streamHybrid := req.GetStreamChunkBytes() > 0 && searchreducestream.CanStreamHybrid(req.GetReq())
-		req.StreamChunkBytes = request.GetChunkBytes()
-		if !req.GetReq().GetIsAdvanced() || streamHybrid {
-			result, err = node.searchRequest(stream.Context(), req, stream.Send)
+		if !req.GetReq().GetIsAdvanced() || searchreducestream.CanStreamHybrid(req.GetReq()) {
+			result, err = node.searchRequest(stream.Context(), req, request.GetChunkBytes(), stream.Send)
 			if err == nil && result == nil {
 				return nil
 			}
@@ -1175,10 +1170,10 @@ func (node *QueryNode) QuerySegments(ctx context.Context, req *querypb.QueryRequ
 
 // Query performs replica query tasks.
 func (node *QueryNode) Query(ctx context.Context, req *querypb.QueryRequest) (*internalpb.RetrieveResults, error) {
-	return node.queryRequest(ctx, req, nil)
+	return node.queryRequest(ctx, req, 0, nil)
 }
 
-func (node *QueryNode) queryRequest(ctx context.Context, req *querypb.QueryRequest, send func(*internalpb.RetrieveResults) error) (*internalpb.RetrieveResults, error) {
+func (node *QueryNode) queryRequest(ctx context.Context, req *querypb.QueryRequest, chunkBytes int32, send func(*internalpb.RetrieveResults) error) (*internalpb.RetrieveResults, error) {
 	log := mlog.With(
 		mlog.Int64("collectionID", req.GetReq().GetCollectionID()),
 		mlog.Strings("shards", req.GetDmlChannels()),
@@ -1224,7 +1219,7 @@ func (node *QueryNode) queryRequest(ctx context.Context, req *querypb.QueryReque
 		req.GetDmlChannels()[0],
 		req.GetSegmentIDs(),
 	))
-	res, err := node.queryChannel(ctx, req, req.GetDmlChannels()[0], send)
+	res, err := node.queryChannel(ctx, req, req.GetDmlChannels()[0], chunkBytes, send)
 	if err != nil {
 		return &internalpb.RetrieveResults{
 			Status: merr.Status(err),
@@ -1247,9 +1242,8 @@ func (node *QueryNode) QueryReduceStream(stream querypb.QueryNode_QueryReduceStr
 	if request.GetWorker() {
 		result, err = node.QuerySegments(stream.Context(), req)
 	} else {
-		req.StreamChunkBytes = request.GetChunkBytes()
 		if queryutil.CanMergeQueryStream(req.GetReq()) {
-			result, err = node.queryRequest(stream.Context(), req, stream.Send)
+			result, err = node.queryRequest(stream.Context(), req, request.GetChunkBytes(), stream.Send)
 			if err == nil && result == nil {
 				return nil
 			}

@@ -84,8 +84,7 @@ func testDelegatorSearchReduceStreamBatchParity(t *testing.T, grouped bool) {
 
 	ctx := context.Background()
 	req := &querypb.SearchRequest{
-		Req:              &internalpb.SearchRequest{Nq: 1, Topk: 3, MetricType: "IP"},
-		StreamChunkBytes: 1,
+		Req: &internalpb.SearchRequest{Nq: 1, Topk: 3, MetricType: "IP"},
 	}
 	makeResult := func(ids []int64, scores []float32, responseTime int64) *internalpb.SearchResults {
 		return &internalpb.SearchResults{
@@ -130,7 +129,7 @@ func testDelegatorSearchReduceStreamBatchParity(t *testing.T, grouped bool) {
 		tasks[i] = subTask[*querypb.SearchRequest]{worker: worker, targetID: int64(i), req: req}
 	}
 	var merged *internalpb.SearchResults
-	_, err := (&shardDelegator{collection: &segments.Collection{}}).reduceSearchStreams(ctx, req, tasks, func(chunk *internalpb.SearchResults) error {
+	_, err := (&shardDelegator{collection: &segments.Collection{}}).reduceSearchStreams(ctx, req, 1, tasks, func(chunk *internalpb.SearchResults) error {
 		require.Len(t, chunk.GetResultData().GetScores(), 1)
 		if merged == nil {
 			merged = chunk
@@ -165,7 +164,7 @@ func TestDelegatorSearchReduceStreamCancelsBlockedWorker(t *testing.T) {
 	defer schemaPatch.UnPatch()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	req := &querypb.SearchRequest{Req: &internalpb.SearchRequest{}, StreamChunkBytes: 1}
+	req := &querypb.SearchRequest{Req: &internalpb.SearchRequest{}}
 	started := make(chan struct{})
 	a, b := cluster.NewMockWorker(t), cluster.NewMockWorker(t)
 	a.EXPECT().SearchSegmentsStream(mock.Anything, req, int32(1)).RunAndReturn(func(context.Context, *querypb.SearchRequest, int32) (searchreducestream.ReduceStream, error) {
@@ -177,7 +176,7 @@ func TestDelegatorSearchReduceStreamCancelsBlockedWorker(t *testing.T) {
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}).Once()
-	_, err := (&shardDelegator{collection: &segments.Collection{}}).reduceSearchStreams(ctx, req, []subTask[*querypb.SearchRequest]{
+	_, err := (&shardDelegator{collection: &segments.Collection{}}).reduceSearchStreams(ctx, req, 1, []subTask[*querypb.SearchRequest]{
 		{req: req, targetID: 1, worker: a}, {req: req, targetID: 2, worker: b},
 	}, nil)
 	require.ErrorIs(t, err, merr.ErrCollectionNotLoaded)
@@ -223,9 +222,7 @@ func (s *pinnedStreamServer) SearchStream(stream querypb.QueryNode_SearchStreamS
 	if err != nil {
 		return err
 	}
-	req := open.GetRequest()
-	req.StreamChunkBytes = open.GetChunkBytes()
-	return s.delegator.SearchReduceStream(stream.Context(), req, stream.Send)
+	return s.delegator.SearchReduceStream(stream.Context(), open.GetRequest(), open.GetChunkBytes(), stream.Send)
 }
 
 func (s *pinnedStreamServer) QueryReduceStream(stream querypb.QueryNode_QueryReduceStreamServer) error {
@@ -234,9 +231,7 @@ func (s *pinnedStreamServer) QueryReduceStream(stream querypb.QueryNode_QueryRed
 	if err != nil {
 		return err
 	}
-	req := open.GetRequest()
-	req.StreamChunkBytes = open.GetChunkBytes()
-	return s.delegator.QueryReduceStream(stream.Context(), req, stream.Send)
+	return s.delegator.QueryReduceStream(stream.Context(), open.GetRequest(), open.GetChunkBytes(), stream.Send)
 }
 
 // The next worker read never returns data. A whole-result leader would time
@@ -393,28 +388,26 @@ func TestDelegatorStreamLateWorkerMismatchAfterSegmentMove(t *testing.T) {
 				var err error
 				if op == "search" {
 					taskReq := &querypb.SearchRequest{
-						Req:              &internalpb.SearchRequest{Base: commonpbutil.NewMsgBase(commonpbutil.WithTargetID(oldWorker))},
-						Scope:            scope,
-						SegmentIDs:       []int64{movedSegment, unmovedSegment},
-						StreamChunkBytes: 1,
+						Req:        &internalpb.SearchRequest{Base: commonpbutil.NewMsgBase(commonpbutil.WithTargetID(oldWorker))},
+						Scope:      scope,
+						SegmentIDs: []int64{movedSegment, unmovedSegment},
 					}
 					worker.EXPECT().SearchSegmentsStream(mock.Anything, taskReq, int32(1)).
 						Run(func(context.Context, *querypb.SearchRequest, int32) { moveSegment() }).
 						Return(nil, mismatch).Once()
-					_, err = sd.reduceSearchStreams(context.Background(), taskReq, []subTask[*querypb.SearchRequest]{
+					_, err = sd.reduceSearchStreams(context.Background(), taskReq, 1, []subTask[*querypb.SearchRequest]{
 						{req: taskReq, targetID: oldWorker, worker: worker},
 					}, nil)
 				} else {
 					taskReq := &querypb.QueryRequest{
-						Req:              &internalpb.RetrieveRequest{Base: commonpbutil.NewMsgBase(commonpbutil.WithTargetID(oldWorker))},
-						Scope:            scope,
-						SegmentIDs:       []int64{movedSegment, unmovedSegment},
-						StreamChunkBytes: 1,
+						Req:        &internalpb.RetrieveRequest{Base: commonpbutil.NewMsgBase(commonpbutil.WithTargetID(oldWorker))},
+						Scope:      scope,
+						SegmentIDs: []int64{movedSegment, unmovedSegment},
 					}
 					worker.EXPECT().QuerySegmentsReduceStream(mock.Anything, taskReq, int32(1)).
 						Run(func(context.Context, *querypb.QueryRequest, int32) { moveSegment() }).
 						Return(nil, mismatch).Once()
-					_, err = sd.reduceQueryStreams(context.Background(), taskReq, []subTask[*querypb.QueryRequest]{
+					_, err = sd.reduceQueryStreams(context.Background(), taskReq, 1, []subTask[*querypb.QueryRequest]{
 						{req: taskReq, targetID: oldWorker, worker: worker},
 					}, nil)
 				}
@@ -449,11 +442,10 @@ func TestDelegatorStreamUnavailableSegmentError(t *testing.T) {
 	} {
 		t.Run("search_"+tc.name, func(t *testing.T) {
 			req := &querypb.SearchRequest{
-				Req:              &internalpb.SearchRequest{},
-				SegmentIDs:       []int64{101, 102},
-				StreamChunkBytes: 1,
+				Req:        &internalpb.SearchRequest{},
+				SegmentIDs: []int64{101, 102},
 			}
-			_, err := sd.reduceSearchStreams(context.Background(), req, []subTask[*querypb.SearchRequest]{
+			_, err := sd.reduceSearchStreams(context.Background(), req, 1, []subTask[*querypb.SearchRequest]{
 				{req: req, targetID: tc.targetID},
 			}, nil)
 			require.ErrorIs(t, err, tc.wantErr)
@@ -461,11 +453,10 @@ func TestDelegatorStreamUnavailableSegmentError(t *testing.T) {
 		})
 		t.Run("query_"+tc.name, func(t *testing.T) {
 			req := &querypb.QueryRequest{
-				Req:              &internalpb.RetrieveRequest{},
-				SegmentIDs:       []int64{101, 102},
-				StreamChunkBytes: 1,
+				Req:        &internalpb.RetrieveRequest{},
+				SegmentIDs: []int64{101, 102},
 			}
-			_, err := sd.reduceQueryStreams(context.Background(), req, []subTask[*querypb.QueryRequest]{
+			_, err := sd.reduceQueryStreams(context.Background(), req, 1, []subTask[*querypb.QueryRequest]{
 				{req: req, targetID: tc.targetID},
 			}, nil)
 			require.ErrorIs(t, err, tc.wantErr)

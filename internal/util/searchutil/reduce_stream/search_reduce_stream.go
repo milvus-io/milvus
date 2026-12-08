@@ -78,7 +78,7 @@ func (b *orderedChildBuffer) accept(data *schemapb.SearchResultData) {
 		}
 		b.groupSlots = make([][]int, len(b.groupFields))
 		for i, field := range b.groupFields {
-			b.groupSlots[i] = typeutil.CompactScalarDataIndices(field)
+			b.groupSlots[i] = compactScalarDataIndices(field)
 		}
 	}
 }
@@ -615,7 +615,55 @@ func (b *orderedChildBuffer) precedes(other *orderedChildBuffer) bool {
 	if score != otherScore {
 		return score > otherScore
 	}
-	return typeutil.CompareSearchResultTieKey(b.data, b.row, other.data, other.row)
+	return compareSearchResultTieKey(b.data, b.row, other.data, other.row)
+}
+
+func compactScalarDataIndices(field *schemapb.FieldData) []int {
+	valid := typeutil.GetFieldDataValidData(field)
+	if len(valid) == 0 {
+		return nil
+	}
+	var dataLen int
+	switch field.GetType() {
+	case schemapb.DataType_Bool:
+		dataLen = len(field.GetScalars().GetBoolData().GetData())
+	case schemapb.DataType_Int8, schemapb.DataType_Int16, schemapb.DataType_Int32:
+		dataLen = len(field.GetScalars().GetIntData().GetData())
+	case schemapb.DataType_Int64:
+		dataLen = len(field.GetScalars().GetLongData().GetData())
+	case schemapb.DataType_Float:
+		dataLen = len(field.GetScalars().GetFloatData().GetData())
+	case schemapb.DataType_Double:
+		dataLen = len(field.GetScalars().GetDoubleData().GetData())
+	case schemapb.DataType_Timestamptz:
+		dataLen = len(field.GetScalars().GetTimestamptzData().GetData())
+	case schemapb.DataType_VarChar, schemapb.DataType_Text:
+		dataLen = len(field.GetScalars().GetStringData().GetData())
+	default:
+		return nil
+	}
+	if dataLen == len(valid) {
+		return nil
+	}
+	slots, _ := typeutil.BuildNullableVectorDataIndices(valid)
+	return slots
+}
+
+func compareSearchResultTieKey(dataA *schemapb.SearchResultData, idxA int64, dataB *schemapb.SearchResultData, idxB int64) bool {
+	pkA := typeutil.GetPK(dataA.GetIds(), idxA)
+	pkB := typeutil.GetPK(dataB.GetIds(), idxB)
+	if typeutil.ComparePK(pkA, pkB) {
+		return true
+	}
+	if typeutil.ComparePK(pkB, pkA) {
+		return false
+	}
+	elemsA := dataA.GetElementIndices().GetData()
+	elemsB := dataB.GetElementIndices().GetData()
+	if idxA >= 0 && int(idxA) < len(elemsA) && idxB >= 0 && int(idxB) < len(elemsB) {
+		return elemsA[idxA] < elemsB[idxB]
+	}
+	return false
 }
 
 func mergeSearchMetadata(out, chunk *internalpb.SearchResults) {

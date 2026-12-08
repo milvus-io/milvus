@@ -64,7 +64,7 @@ func TestReduceStreamBothHops(t *testing.T) {
 	s.WithMilvusConfig("trace.otlp.endpoint", listener.Addr().String())
 	s.WithMilvusConfig("trace.otlp.method", "grpc")
 	s.WithMilvusConfig("trace.otlp.secure", "false")
-	s.WithMilvusConfig("proxy.reduceStreamChunkBytes", "1")
+	s.WithMilvusConfig("proxy.reduceStream.chunkBytes", "1")
 	s.WithMilvusConfig("indexCoord.segment.minSegmentNumRowsToEnableIndex", "1")
 	s.WithMilvusConfig("queryNode.partialResultRequiredDataRatio", "1")
 	s.WithMilvusConfig("queryCoord.autoBalance", "false")
@@ -130,11 +130,11 @@ func (s *reduceStreamSuite) TestQueryAndSearch() {
 	kv := func(key, value string) *commonpb.KeyValuePair { return &commonpb.KeyValuePair{Key: key, Value: value} }
 	expr := integration.Int64Field + " > 0"
 	compare := func(query bool, read func(context.Context) proto.Message) {
-		restore := c.MustModifyMilvusConfig(map[string]string{"proxy.enableReduceStream": "false"})
+		restore := c.MustModifyMilvusConfig(map[string]string{"proxy.reduceStream.enabled": "false"})
 		defer restore()
 		batchCtx, batchID := s.tracedContext(ctx)
 		batch := read(batchCtx)
-		c.MustModifyMilvusConfig(map[string]string{"proxy.enableReduceStream": "true"})
+		c.MustModifyMilvusConfig(map[string]string{"proxy.reduceStream.enabled": "true"})
 		streamCtx, streamID := s.tracedContext(ctx)
 		stream := read(streamCtx)
 		if query {

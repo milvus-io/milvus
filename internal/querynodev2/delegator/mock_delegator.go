@@ -903,16 +903,16 @@ func (_c *MockShardDelegator_Query_Call) RunAndReturn(run func(context.Context, 
 }
 
 // QueryReduceStream provides a mock function with given fields: ctx, req, send
-func (_m *MockShardDelegator) QueryReduceStream(ctx context.Context, req *querypb.QueryRequest, send func(*internalpb.RetrieveResults) error) error {
-	ret := _m.Called(ctx, req, send)
+func (_m *MockShardDelegator) QueryReduceStream(ctx context.Context, req *querypb.QueryRequest, chunkBytes int32, send func(*internalpb.RetrieveResults) error) error {
+	ret := _m.Called(ctx, req, chunkBytes, send)
 
 	if len(ret) == 0 {
 		panic("no return value specified for QueryReduceStream")
 	}
 
 	var r0 error
-	if rf, ok := ret.Get(0).(func(context.Context, *querypb.QueryRequest, func(*internalpb.RetrieveResults) error) error); ok {
-		r0 = rf(ctx, req, send)
+	if rf, ok := ret.Get(0).(func(context.Context, *querypb.QueryRequest, int32, func(*internalpb.RetrieveResults) error) error); ok {
+		r0 = rf(ctx, req, chunkBytes, send)
 	} else {
 		r0 = ret.Error(0)
 	}
@@ -928,14 +928,15 @@ type MockShardDelegator_QueryReduceStream_Call struct {
 // QueryReduceStream is a helper method to define mock.On call
 //   - ctx context.Context
 //   - req *querypb.QueryRequest
+//   - chunkBytes int32
 //   - send func(*internalpb.RetrieveResults) error
-func (_e *MockShardDelegator_Expecter) QueryReduceStream(ctx interface{}, req interface{}, send interface{}) *MockShardDelegator_QueryReduceStream_Call {
-	return &MockShardDelegator_QueryReduceStream_Call{Call: _e.mock.On("QueryReduceStream", ctx, req, send)}
+func (_e *MockShardDelegator_Expecter) QueryReduceStream(ctx interface{}, req interface{}, chunkBytes interface{}, send interface{}) *MockShardDelegator_QueryReduceStream_Call {
+	return &MockShardDelegator_QueryReduceStream_Call{Call: _e.mock.On("QueryReduceStream", ctx, req, chunkBytes, send)}
 }
 
-func (_c *MockShardDelegator_QueryReduceStream_Call) Run(run func(ctx context.Context, req *querypb.QueryRequest, send func(*internalpb.RetrieveResults) error)) *MockShardDelegator_QueryReduceStream_Call {
+func (_c *MockShardDelegator_QueryReduceStream_Call) Run(run func(ctx context.Context, req *querypb.QueryRequest, chunkBytes int32, send func(*internalpb.RetrieveResults) error)) *MockShardDelegator_QueryReduceStream_Call {
 	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(context.Context), args[1].(*querypb.QueryRequest), args[2].(func(*internalpb.RetrieveResults) error))
+		run(args[0].(context.Context), args[1].(*querypb.QueryRequest), args[2].(int32), args[3].(func(*internalpb.RetrieveResults) error))
 	})
 	return _c
 }
@@ -945,7 +946,7 @@ func (_c *MockShardDelegator_QueryReduceStream_Call) Return(_a0 error) *MockShar
 	return _c
 }
 
-func (_c *MockShardDelegator_QueryReduceStream_Call) RunAndReturn(run func(context.Context, *querypb.QueryRequest, func(*internalpb.RetrieveResults) error) error) *MockShardDelegator_QueryReduceStream_Call {
+func (_c *MockShardDelegator_QueryReduceStream_Call) RunAndReturn(run func(context.Context, *querypb.QueryRequest, int32, func(*internalpb.RetrieveResults) error) error) *MockShardDelegator_QueryReduceStream_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -1165,16 +1166,16 @@ func (_c *MockShardDelegator_Search_Call) RunAndReturn(run func(context.Context,
 }
 
 // SearchReduceStream provides a mock function with given fields: ctx, req, send
-func (_m *MockShardDelegator) SearchReduceStream(ctx context.Context, req *querypb.SearchRequest, send func(*internalpb.SearchResults) error) error {
-	ret := _m.Called(ctx, req, send)
+func (_m *MockShardDelegator) SearchReduceStream(ctx context.Context, req *querypb.SearchRequest, chunkBytes int32, send func(*internalpb.SearchResults) error) error {
+	ret := _m.Called(ctx, req, chunkBytes, send)
 
 	if len(ret) == 0 {
 		panic("no return value specified for SearchReduceStream")
 	}
 
 	var r0 error
-	if rf, ok := ret.Get(0).(func(context.Context, *querypb.SearchRequest, func(*internalpb.SearchResults) error) error); ok {
-		r0 = rf(ctx, req, send)
+	if rf, ok := ret.Get(0).(func(context.Context, *querypb.SearchRequest, int32, func(*internalpb.SearchResults) error) error); ok {
+		r0 = rf(ctx, req, chunkBytes, send)
 	} else {
 		r0 = ret.Error(0)
 	}
@@ -1190,14 +1191,15 @@ type MockShardDelegator_SearchReduceStream_Call struct {
 // SearchReduceStream is a helper method to define mock.On call
 //   - ctx context.Context
 //   - req *querypb.SearchRequest
+//   - chunkBytes int32
 //   - send func(*internalpb.SearchResults) error
-func (_e *MockShardDelegator_Expecter) SearchReduceStream(ctx interface{}, req interface{}, send interface{}) *MockShardDelegator_SearchReduceStream_Call {
-	return &MockShardDelegator_SearchReduceStream_Call{Call: _e.mock.On("SearchReduceStream", ctx, req, send)}
+func (_e *MockShardDelegator_Expecter) SearchReduceStream(ctx interface{}, req interface{}, chunkBytes interface{}, send interface{}) *MockShardDelegator_SearchReduceStream_Call {
+	return &MockShardDelegator_SearchReduceStream_Call{Call: _e.mock.On("SearchReduceStream", ctx, req, chunkBytes, send)}
 }
 
-func (_c *MockShardDelegator_SearchReduceStream_Call) Run(run func(ctx context.Context, req *querypb.SearchRequest, send func(*internalpb.SearchResults) error)) *MockShardDelegator_SearchReduceStream_Call {
+func (_c *MockShardDelegator_SearchReduceStream_Call) Run(run func(ctx context.Context, req *querypb.SearchRequest, chunkBytes int32, send func(*internalpb.SearchResults) error)) *MockShardDelegator_SearchReduceStream_Call {
 	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(context.Context), args[1].(*querypb.SearchRequest), args[2].(func(*internalpb.SearchResults) error))
+		run(args[0].(context.Context), args[1].(*querypb.SearchRequest), args[2].(int32), args[3].(func(*internalpb.SearchResults) error))
 	})
 	return _c
 }
@@ -1207,7 +1209,7 @@ func (_c *MockShardDelegator_SearchReduceStream_Call) Return(_a0 error) *MockSha
 	return _c
 }
 
-func (_c *MockShardDelegator_SearchReduceStream_Call) RunAndReturn(run func(context.Context, *querypb.SearchRequest, func(*internalpb.SearchResults) error) error) *MockShardDelegator_SearchReduceStream_Call {
+func (_c *MockShardDelegator_SearchReduceStream_Call) RunAndReturn(run func(context.Context, *querypb.SearchRequest, int32, func(*internalpb.SearchResults) error) error) *MockShardDelegator_SearchReduceStream_Call {
 	_c.Call.Return(run)
 	return _c
 }

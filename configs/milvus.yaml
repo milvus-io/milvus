@@ -420,8 +420,9 @@ rootCoord:
 
 # Related configuration of proxy, used to validate client requests and reduce the returned results.
 proxy:
-  enableReduceStream: true # Enable streaming reduction for eligible Query, Search, and Hybrid Search requests.
-  reduceStreamChunkBytes: 262144 # Target reducible-payload bytes per Chunk.
+  reduceStream:
+    enabled: true # Enable streaming reduction for eligible Query, Search, and Hybrid Search requests.
+    chunkBytes: 262144 # Target reducible-payload bytes per Chunk.
   exprParseCache:
     enabled: true # Enable caching expression parse trees and parsing errors. These settings apply to all components using the expression parser, not only Proxy; each process maintains its own cache. Captured on first expression parse; initialize paramtable with the intended configuration before parsing. Restart required; disabling the cache does not reject expressions.
     maxEntries: 1024 # Maximum number of cached expression parse trees and parsing errors per process. Non-positive or invalid values use 1024. Entries retain the existing 10-minute TTL. Captured on first expression parse; initialize paramtable with the intended configuration before parsing. Restart required.
