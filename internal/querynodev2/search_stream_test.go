@@ -41,15 +41,16 @@ import (
 
 func TestReduceStreamRPC(t *testing.T) {
 	node := &QueryNode{}
-	patch := mockey.Mock((*QueryNode).searchRequest).To(func(_ *QueryNode, _ context.Context, req *querypb.SearchRequest, send func(*internalpb.SearchResults) error) (*internalpb.SearchResults, error) {
+	patch := mockey.Mock((*QueryNode).searchRequest).To(func(_ *QueryNode, _ context.Context, req *querypb.SearchRequest, chunkBytes int32, send func(*internalpb.SearchResults) error) (*internalpb.SearchResults, error) {
 		assert.Equal(t, []string{"a"}, req.GetDmlChannels())
 		assert.EqualValues(t, 1, req.GetTotalChannelNum())
 		if req.GetReq().GetIsAdvanced() {
-			// This request came from an older Proxy. It cannot interpret an
-			// indexed EOF or a metadata-only trailer.
+			// A non-streamable Hybrid request falls back to buffered node.Search.
+			assert.Zero(t, chunkBytes)
 			assert.Nil(t, send)
 			return &internalpb.SearchResults{IsAdvanced: true, ScannedTotalBytes: 7, SubResults: []*internalpb.SubSearchResults{{NumQueries: 1, TopK: 2}}}, nil
 		}
+		assert.EqualValues(t, 1, chunkBytes)
 		if req.GetReq().GetCollectionID() == 42 {
 			return &internalpb.SearchResults{Status: merr.Status(merr.WrapErrCollectionNotLoaded(42))}, nil
 		}
@@ -112,7 +113,7 @@ func TestReduceStreamRPC(t *testing.T) {
 	legacy, err := client.SearchStream(ctx)
 	require.NoError(t, err)
 	require.NoError(t, legacy.Send(&querypb.SearchStreamRequest{ChunkBytes: 1, Request: &querypb.SearchRequest{
-		DmlChannels: []string{"a"}, TotalChannelNum: 1, Req: &internalpb.SearchRequest{IsAdvanced: true, SubReqs: []*internalpb.SubSearchRequest{{Nq: 1, Topk: 2}}},
+		DmlChannels: []string{"a"}, TotalChannelNum: 1, Req: &internalpb.SearchRequest{IsAdvanced: true},
 	}}))
 	require.NoError(t, legacy.CloseSend())
 	first, err := legacy.Recv()
@@ -167,8 +168,8 @@ func TestReduceStreamRPC(t *testing.T) {
 			Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{10, 20}}},
 		}},
 	}}
-	queryPatch := mockey.Mock((*QueryNode).queryRequest).To(func(_ *QueryNode, _ context.Context, req *querypb.QueryRequest, send func(*internalpb.RetrieveResults) error) (*internalpb.RetrieveResults, error) {
-		assert.EqualValues(t, 1, req.GetStreamChunkBytes())
+	queryPatch := mockey.Mock((*QueryNode).queryRequest).To(func(_ *QueryNode, _ context.Context, req *querypb.QueryRequest, chunkBytes int32, send func(*internalpb.RetrieveResults) error) (*internalpb.RetrieveResults, error) {
+		assert.EqualValues(t, 1, chunkBytes)
 		return queryResult, nil
 	}).Build()
 	defer queryPatch.UnPatch()

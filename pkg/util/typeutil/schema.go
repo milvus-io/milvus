@@ -3804,7 +3804,7 @@ func GetPK(data *schemapb.IDs, idx int64) interface{} {
 }
 
 func GetDataIterator(field *schemapb.FieldData) func(int) any {
-	if validData := GetFieldDataValidData(field); len(validData) > 0 {
+	if validData := GetFieldDataValidData(field); validData != nil {
 		if IsCompactNullableVectorFieldData(field) {
 			idxs, _ := BuildNullableVectorDataIndices(validData)
 			return func(idx int) any {
@@ -3814,8 +3814,8 @@ func GetDataIterator(field *schemapb.FieldData) func(int) any {
 				return getData(field, idxs[idx])
 			}
 		}
-		idxs := CompactScalarDataIndices(field)
-		if idxs == nil {
+		dataLen := getScalarDataLen(field)
+		if dataLen == len(validData) {
 			// Full-size format: data array has the same length as ValidData,
 			// values at invalid positions are zero-filled. Use direct indexing.
 			return func(idx int) any {
@@ -3826,6 +3826,16 @@ func GetDataIterator(field *schemapb.FieldData) func(int) any {
 			}
 		}
 
+		idxs := make([]int, len(validData))
+		cnt := 0
+		for i, valid := range validData {
+			if valid {
+				idxs[i] = cnt
+				cnt++
+			} else {
+				idxs[i] = -1
+			}
+		}
 		return func(idx int) any {
 			if idxs[idx] == -1 {
 				return nil
@@ -3836,17 +3846,6 @@ func GetDataIterator(field *schemapb.FieldData) func(int) any {
 	return func(idx int) any {
 		return getData(field, idx)
 	}
-}
-
-// CompactScalarDataIndices maps logical group rows to compact payload slots.
-// A dense field needs no table; a NULL in a compact field maps to -1.
-func CompactScalarDataIndices(field *schemapb.FieldData) []int {
-	valid := GetFieldDataValidData(field)
-	if len(valid) == 0 || getScalarDataLen(field) == len(valid) {
-		return nil
-	}
-	slots, _ := BuildNullableVectorDataIndices(valid)
-	return slots
 }
 
 // getScalarDataLen returns the length of the scalar data array in a FieldData.
@@ -3963,25 +3962,6 @@ func ComparePK(pkA, pkB interface{}) bool {
 		return v < pkB.(int64)
 	case string:
 		return v < pkB.(string)
-	}
-	return false
-}
-
-// CompareSearchResultTieKey returns true if entry idxA of dataA orders before
-// entry idxB of dataB by (PK, ElementIndex) when scores are equal.
-func CompareSearchResultTieKey(dataA *schemapb.SearchResultData, idxA int64, dataB *schemapb.SearchResultData, idxB int64) bool {
-	pkA := GetPK(dataA.GetIds(), idxA)
-	pkB := GetPK(dataB.GetIds(), idxB)
-	if ComparePK(pkA, pkB) {
-		return true
-	}
-	if ComparePK(pkB, pkA) {
-		return false
-	}
-	elemsA := dataA.GetElementIndices().GetData()
-	elemsB := dataB.GetElementIndices().GetData()
-	if idxA >= 0 && int(idxA) < len(elemsA) && idxB >= 0 && int(idxB) < len(elemsB) {
-		return elemsA[idxA] < elemsB[idxB]
 	}
 	return false
 }

@@ -213,11 +213,6 @@ func consumeSearchResultStream(ctx context.Context, reducer *searchreducestream.
 
 func (t *SearchTask) openSearchStream(ctx context.Context, qn types.QueryNodeClient, nodeID int64, channel string, chunkBytes int32) (*grpcSearchStream, error) {
 	req := t.shardSearchRequest(nodeID, channel)
-	// Opt in to per-index end markers. Older leaders ignore the inner
-	// threshold and return the legacy format; the reader accepts either.
-	if searchreducestream.CanStreamHybrid(req.GetReq()) {
-		req.StreamChunkBytes = chunkBytes
-	}
 	ctx = retry.WithMaxAttemptsContext(ctx, 1)
 	rpcCtx, cancel := context.WithCancel(ctx)
 	rpc, err := qn.SearchStream(rpcCtx)
@@ -237,7 +232,6 @@ func (t *SearchTask) openSearchStream(ctx context.Context, qn types.QueryNodeCli
 		// During a rolling upgrade, an older leader can serve its unary result.
 		cancel()
 		rpc = nil
-		req.StreamChunkBytes = 0 // Unary fallback must dispatch as Batch.
 		first, err = qn.Search(ctx, req)
 	}
 	if err != nil {

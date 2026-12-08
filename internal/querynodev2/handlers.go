@@ -28,7 +28,6 @@ import (
 	"github.com/milvus-io/milvus/internal/querynodev2/delegator"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/querynodev2/tasks"
-	"github.com/milvus-io/milvus/internal/util/queryutil"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/util/segmentutil"
 	"github.com/milvus-io/milvus/internal/util/streamrpc"
@@ -160,7 +159,7 @@ func (node *QueryNode) reopenSegments(ctx context.Context, req *querypb.LoadSegm
 	return merr.Success()
 }
 
-func (node *QueryNode) queryChannel(ctx context.Context, req *querypb.QueryRequest, channel string, send func(*internalpb.RetrieveResults) error) (*internalpb.RetrieveResults, error) {
+func (node *QueryNode) queryChannel(ctx context.Context, req *querypb.QueryRequest, channel string, chunkBytes int32, send func(*internalpb.RetrieveResults) error) (*internalpb.RetrieveResults, error) {
 	queryLabel := req.GetReq().GetQueryLabel()
 	if queryLabel == "" {
 		queryLabel = metrics.QueryLabel
@@ -209,7 +208,7 @@ func (node *QueryNode) queryChannel(ctx context.Context, req *querypb.QueryReque
 		metrics.QueryNodeSQCount.WithLabelValues(fmt.Sprint(node.GetNodeID()), queryLabel, metrics.SuccessLabel, metrics.Leader, fmt.Sprint(req.GetReq().GetCollectionID())).Inc()
 	}
 	if send != nil {
-		err = sd.QueryReduceStream(queryCtx, req, send)
+		err = sd.QueryReduceStream(queryCtx, req, chunkBytes, send)
 		if err == nil {
 			recordSuccess()
 		}
@@ -238,16 +237,9 @@ func (node *QueryNode) queryChannel(ctx context.Context, req *querypb.QueryReque
 		node.manager.Collection.Unref(req.GetReq().GetCollectionID(), 1)
 	}()
 
-	var resp *internalpb.RetrieveResults
-	if req.GetStreamChunkBytes() > 0 && queryutil.CanMergeQueryStream(req.GetReq()) &&
-		len(results) == 1 && len(results[0].GetFieldsData()) != 0 {
-		// The delegator has already reduced the worker streams.
-		resp = results[0]
-	} else {
-		resp, err = segments.RunDelegatorQueryPipeline(ctx, req, collection.Schema(), results)
-		if err != nil {
-			return nil, err
-		}
+	resp, err := segments.RunDelegatorQueryPipeline(ctx, req, collection.Schema(), results)
+	if err != nil {
+		return nil, err
 	}
 	// The delegator fixed this snapshot before querying any segments. Reading
 	// tSafe again here could report a newer snapshot than the returned data.
@@ -383,7 +375,7 @@ func (node *QueryNode) queryStreamSegments(ctx context.Context, req *querypb.Que
 	return nil
 }
 
-func (node *QueryNode) searchChannel(ctx context.Context, req *querypb.SearchRequest, channel string, send func(*internalpb.SearchResults) error) (*internalpb.SearchResults, error) {
+func (node *QueryNode) searchChannel(ctx context.Context, req *querypb.SearchRequest, channel string, chunkBytes int32, send func(*internalpb.SearchResults) error) (*internalpb.SearchResults, error) {
 	log := mlog.With(
 		mlog.Int64("msgID", req.GetReq().GetBase().GetMsgID()),
 		mlog.FieldCollectionID(req.Req.GetCollectionID()),
@@ -430,7 +422,7 @@ func (node *QueryNode) searchChannel(ctx context.Context, req *querypb.SearchReq
 		metrics.QueryNodeSearchTopK.WithLabelValues(nodeIDStr).Observe(float64(req.Req.GetTopk()))
 	}
 	if send != nil {
-		err = sd.SearchReduceStream(ctx, req, send)
+		err = sd.SearchReduceStream(ctx, req, chunkBytes, send)
 		if err == nil {
 			recordSuccess()
 		}

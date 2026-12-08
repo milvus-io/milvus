@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"io"
 	"testing"
-	"unsafe"
 
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -134,12 +133,12 @@ func TestGroupedSearchRetainedKeyQuota(t *testing.T) {
 	single.GroupByFieldValue = getFieldData("group", 101, schemapb.DataType_Int64, []int64{10, 20}, 1)
 	composite := genSearchResultData(1, 1, ids, []float32{-1, -2})
 	composite.Topks[0] = 2
+	composite.FieldsData = []*schemapb.FieldData{getFieldData("value", 100, schemapb.DataType_Int64, ids, 1)}
 	number, err := typeutil.NewFieldDataBuilder(schemapb.DataType_Int8, false, 2)
 	require.NoError(t, err)
 	key := number.Add(nil).Add(nil).Build()
 	key.FieldId = 101
 	composite.GroupByFieldValues = []*schemapb.FieldData{key, getFieldData("name", 102, schemapb.DataType_VarChar, []string{"x", "x"}, 1)}
-	compositeBytes := int64(2 * (4 + unsafe.Sizeof("")))
 
 	for _, tc := range []struct {
 		name          string
@@ -149,10 +148,10 @@ func TestGroupedSearchRetainedKeyQuota(t *testing.T) {
 		aggregation   bool
 		wantIDs       []int64
 	}{
-		{"single", single, &planpb.QueryInfo{GroupByFieldId: 101, GroupSize: 1}, 0, 32, false, ids},
-		{"skip first group", single, &planpb.QueryInfo{GroupByFieldId: 101, GroupSize: 1}, 1, 16, false, ids[1:]},
-		{"composite", composite, &planpb.QueryInfo{GroupByFieldIds: []int64{101, 102}, GroupSize: 2}, 0, compositeBytes, false, ids},
-		{"aggregation", composite, &planpb.QueryInfo{GroupByFieldIds: []int64{101, 102}, GroupSize: 2}, 0, compositeBytes, true, ids},
+		{"single", single, &planpb.QueryInfo{GroupByFieldId: 101, GroupSize: 1}, 0, 16, false, ids},
+		{"skip first group", single, &planpb.QueryInfo{GroupByFieldId: 101, GroupSize: 1}, 1, 8, false, ids[1:]},
+		{"composite", composite, &planpb.QueryInfo{GroupByFieldIds: []int64{101, 102}, GroupSize: 2}, 0, 16, false, ids},
+		{"aggregation", composite, &planpb.QueryInfo{GroupByFieldIds: []int64{101, 102}, GroupSize: 2}, 0, 16, true, ids},
 	} {
 		for _, path := range []string{"Batch", "ReduceStream"} {
 			for _, cap := range []int64{tc.bytes, tc.bytes - 1} {
@@ -288,7 +287,7 @@ func TestHybridSearchStreamReportsCostFromLeaderSummary(t *testing.T) {
 		return &testLeaderSearchStream{ctx: ctx, chunks: []*internalpb.SearchResults{
 			{IsAdvanced: true, SubResults: []*internalpb.SubSearchResults{{StreamEnd: proto.Bool(true)}}}, {IsAdvanced: true, CostAggregation: cost},
 		}, send: func(open *querypb.SearchStreamRequest) {
-			require.Equal(t, open.ChunkBytes, open.Request.StreamChunkBytes)
+			require.EqualValues(t, 1, open.GetChunkBytes())
 		}}, nil
 	}).Once()
 	lb.EXPECT().UpdateCostMetrics(int64(1), cost).Once()
@@ -415,7 +414,7 @@ func TestHybridGroupReduceStreamBatchParity(t *testing.T) {
 			},
 		}
 		rpc := &testLeaderSearchStream{send: func(open *querypb.SearchStreamRequest) {
-			require.EqualValues(t, 1, open.GetRequest().GetStreamChunkBytes())
+			require.EqualValues(t, 1, open.GetChunkBytes())
 		}}
 		require.NoError(t, searchreducestream.SplitHybridSearchResult(proto.CloneOf(batch[i]), 1, func(chunk *internalpb.SearchResults) error {
 			if i == 0 {

@@ -37,12 +37,12 @@ import (
 )
 
 // SearchReduceStream sends ordinary ANN Chunks inside the normal shard read.
-func (sd *shardDelegator) SearchReduceStream(ctx context.Context, req *querypb.SearchRequest, send func(*internalpb.SearchResults) error) error {
-	results, err := sd.searchWithSnapshot(ctx, req, send)
-	return sendRemainingSearchResults(ctx, req, results, err, send)
+func (sd *shardDelegator) SearchReduceStream(ctx context.Context, req *querypb.SearchRequest, chunkBytes int32, send func(*internalpb.SearchResults) error) error {
+	results, err := sd.searchWithSnapshot(ctx, req, chunkBytes, send)
+	return sendRemainingSearchResults(ctx, req, chunkBytes, results, err, send)
 }
 
-func sendRemainingSearchResults(ctx context.Context, req *querypb.SearchRequest, results []*internalpb.SearchResults, err error, send func(*internalpb.SearchResults) error) error {
+func sendRemainingSearchResults(ctx context.Context, req *querypb.SearchRequest, chunkBytes int32, results []*internalpb.SearchResults, err error, send func(*internalpb.SearchResults) error) error {
 	if err != nil || results == nil {
 		return err
 	}
@@ -53,13 +53,13 @@ func sendRemainingSearchResults(ctx context.Context, req *querypb.SearchRequest,
 	if err != nil {
 		return err
 	}
-	return searchreducestream.SplitSearchResult(result, req.GetReq().GetNq(), req.GetReq().GetTopk(), int(req.GetStreamChunkBytes()), send)
+	return searchreducestream.SplitSearchResult(result, req.GetReq().GetNq(), req.GetReq().GetTopk(), int(chunkBytes), send)
 }
 
 // streamHybridSubSearch runs under the caller's vchannel pin. Each invocation
 // owns its worker streams, not the shared leader RPC. End only this ReqIndex,
 // even for an empty result; other sub-searches can still be reading workers.
-func (sd *shardDelegator) streamHybridSubSearch(ctx context.Context, index int, req *querypb.SearchRequest, sealed []SnapshotItem, growing []SegmentEntry, rowCounts map[int64]int64, send func(*internalpb.SearchResults) error) (*internalpb.SearchResults, error) {
+func (sd *shardDelegator) streamHybridSubSearch(ctx context.Context, index int, req *querypb.SearchRequest, sealed []SnapshotItem, growing []SegmentEntry, rowCounts map[int64]int64, chunkBytes int32, send func(*internalpb.SearchResults) error) (*internalpb.SearchResults, error) {
 	var summary *internalpb.SearchResults
 	write := func(chunk *internalpb.SearchResults) error {
 		if err := merr.Error(chunk.GetStatus()); err != nil {
@@ -79,8 +79,8 @@ func (sd *shardDelegator) streamHybridSubSearch(ctx context.Context, index int, 
 			MetricType: chunk.GetMetricType(), ResultData: chunk.GetResultData(), SlicedBlob: chunk.GetSlicedBlob(),
 		}}})
 	}
-	results, err := sd.search(ctx, req, sealed, growing, rowCounts, write)
-	if err = sendRemainingSearchResults(ctx, req, results, err, write); err != nil {
+	results, err := sd.search(ctx, req, sealed, growing, rowCounts, chunkBytes, write)
+	if err = sendRemainingSearchResults(ctx, req, chunkBytes, results, err, write); err != nil {
 		return nil, err
 	}
 	return summary, send(&internalpb.SearchResults{Status: merr.Success(), IsAdvanced: true, SubResults: []*internalpb.SubSearchResults{{
@@ -88,7 +88,7 @@ func (sd *shardDelegator) streamHybridSubSearch(ctx context.Context, index int, 
 	}}})
 }
 
-func (sd *shardDelegator) reduceSearchStreams(ctx context.Context, req *querypb.SearchRequest, tasks []subTask[*querypb.SearchRequest], send func(*internalpb.SearchResults) error) (_ []*internalpb.SearchResults, err error) {
+func (sd *shardDelegator) reduceSearchStreams(ctx context.Context, req *querypb.SearchRequest, streamChunkBytes int32, tasks []subTask[*querypb.SearchRequest], send func(*internalpb.SearchResults) error) (_ []*internalpb.SearchResults, err error) {
 	pk, err := typeutil.GetPrimaryFieldSchema(sd.collection.Schema())
 	if err != nil {
 		return nil, err
@@ -113,7 +113,7 @@ func (sd *shardDelegator) reduceSearchStreams(ctx context.Context, req *querypb.
 				cancel(err)
 				return err
 			}
-			stream, err := task.worker.SearchSegmentsStream(workerReadContext(ctx), task.req, req.GetStreamChunkBytes())
+			stream, err := task.worker.SearchSegmentsStream(workerReadContext(ctx), task.req, streamChunkBytes)
 			if err != nil {
 				if grpcclient.IsServerIDMismatchErr(err) && task.req.GetScope() == querypb.DataScope_Historical {
 					sd.distribution.MarkOfflineSegments(task.req.GetReq().GetBase().GetTargetID(), task.req.GetSegmentIDs())
@@ -139,7 +139,7 @@ func (sd *shardDelegator) reduceSearchStreams(ctx context.Context, req *querypb.
 		return searchreducestream.DrainSearchStreams(ctx, streams)
 	}
 	// Buffered callers (including Hybrid sub-searches) still consume a single result.
-	chunkBytes := int(req.GetStreamChunkBytes())
+	chunkBytes := int(streamChunkBytes)
 	if send == nil {
 		chunkBytes = math.MaxInt
 	}

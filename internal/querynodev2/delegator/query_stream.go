@@ -35,15 +35,15 @@ import (
 )
 
 // QueryReduceStream sends ordered row Chunks while queryWithSnapshot owns the pin.
-func (sd *shardDelegator) QueryReduceStream(ctx context.Context, req *querypb.QueryRequest, send func(*internalpb.RetrieveResults) error) error {
-	if req.GetStreamChunkBytes() <= 0 || !queryutil.CanMergeQueryStream(req.GetReq()) {
+func (sd *shardDelegator) QueryReduceStream(ctx context.Context, req *querypb.QueryRequest, chunkBytes int32, send func(*internalpb.RetrieveResults) error) error {
+	if chunkBytes <= 0 || !queryutil.CanMergeQueryStream(req.GetReq()) {
 		return merr.WrapErrServiceInternalMsg("Query stream requires a supported request and positive Chunk size")
 	}
-	_, err := sd.queryWithSnapshot(ctx, req, send)
+	_, err := sd.queryWithSnapshot(ctx, req, chunkBytes, send)
 	return err
 }
 
-func (sd *shardDelegator) reduceQueryStreams(ctx context.Context, req *querypb.QueryRequest, tasks []subTask[*querypb.QueryRequest], send func(*internalpb.RetrieveResults) error) (_ []*internalpb.RetrieveResults, err error) {
+func (sd *shardDelegator) reduceQueryStreams(ctx context.Context, req *querypb.QueryRequest, streamChunkBytes int32, tasks []subTask[*querypb.QueryRequest], send func(*internalpb.RetrieveResults) error) (_ []*internalpb.RetrieveResults, err error) {
 	// Unlike errgroup.WithContext, this context survives successful setup.
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
@@ -63,7 +63,7 @@ func (sd *shardDelegator) reduceQueryStreams(ctx context.Context, req *querypb.Q
 				cancel(err)
 				return err
 			}
-			stream, err := task.worker.QuerySegmentsReduceStream(workerReadContext(ctx), task.req, req.GetStreamChunkBytes())
+			stream, err := task.worker.QuerySegmentsReduceStream(workerReadContext(ctx), task.req, streamChunkBytes)
 			if err != nil {
 				if grpcclient.IsServerIDMismatchErr(err) && task.req.GetScope() == querypb.DataScope_Historical {
 					sd.distribution.MarkOfflineSegments(task.req.GetReq().GetBase().GetTargetID(), task.req.GetSegmentIDs())
@@ -87,7 +87,7 @@ func (sd *shardDelegator) reduceQueryStreams(ctx context.Context, req *querypb.Q
 		return queryutil.DrainRetrieveStreams(ctx, streams)
 	}
 	// The unary caller still consumes a single result.
-	chunkBytes := int(req.GetStreamChunkBytes())
+	chunkBytes := int(streamChunkBytes)
 	if send == nil {
 		chunkBytes = math.MaxInt
 	}
