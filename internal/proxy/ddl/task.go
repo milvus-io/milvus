@@ -741,7 +741,7 @@ func validateAddStructFieldRequest(schema *schemapb.CollectionSchema, structFiel
 	if err := validateFieldName(structFieldSchema.GetName()); err != nil {
 		return err
 	}
-	if funcutil.SliceContain([]string{common.RowIDFieldName, common.TimeStampFieldName, common.MetaFieldName, common.NamespaceFieldName, common.VirtualPKFieldName}, structFieldSchema.GetName()) {
+	if funcutil.SliceContain([]string{common.RowIDFieldName, common.TimeStampFieldName, common.MetaFieldName, common.VirtualPKFieldName}, structFieldSchema.GetName()) {
 		return merr.WrapErrParameterInvalidMsg("not support to add system field, field name = %s", structFieldSchema.GetName())
 	}
 	if typeutil.NewStorageColumnResolver(schema).IsMilvusTable() {
@@ -784,7 +784,7 @@ func validateAddStructSubFieldProperties(structFieldSchema *schemapb.StructArray
 		if err := schemautil.RejectInternalFieldTypeParams(subField); err != nil {
 			return err
 		}
-		if funcutil.SliceContain([]string{common.RowIDFieldName, common.TimeStampFieldName, common.MetaFieldName, common.NamespaceFieldName, common.VirtualPKFieldName}, subField.GetName()) {
+		if funcutil.SliceContain([]string{common.RowIDFieldName, common.TimeStampFieldName, common.MetaFieldName, common.VirtualPKFieldName}, subField.GetName()) {
 			return merr.WrapErrParameterInvalidMsg("not support to add system field, field name = %s", subField.GetName())
 		}
 		if subField.GetIsPrimaryKey() {
@@ -910,7 +910,7 @@ func validateAddFieldRequest(schema *schemapb.CollectionSchema, newFieldSchema *
 	if newFieldSchema.GetDataType() == schemapb.DataType_Text && newFieldSchema.GetDefaultValue() != nil {
 		return merr.WrapErrParameterInvalidMsg("default value is not supported when adding TEXT field, field name = %s", newFieldSchema.GetName())
 	}
-	if funcutil.SliceContain([]string{common.RowIDFieldName, common.TimeStampFieldName, common.MetaFieldName, common.NamespaceFieldName, common.VirtualPKFieldName}, newFieldSchema.GetName()) {
+	if funcutil.SliceContain([]string{common.RowIDFieldName, common.TimeStampFieldName, common.MetaFieldName, common.VirtualPKFieldName}, newFieldSchema.GetName()) {
 		return merr.WrapErrParameterInvalidMsg("not support to add system field, field name = %s", newFieldSchema.GetName())
 	}
 	if newFieldSchema.GetIsPrimaryKey() {
@@ -1306,7 +1306,7 @@ func validateDropField(schema *schemapb.CollectionSchema, fieldName string) erro
 	}
 
 	// Check: cannot drop system fields
-	if funcutil.SliceContain([]string{common.RowIDFieldName, common.TimeStampFieldName, common.MetaFieldName, common.NamespaceFieldName}, fieldName) {
+	if funcutil.SliceContain([]string{common.RowIDFieldName, common.TimeStampFieldName, common.MetaFieldName}, fieldName) {
 		return merr.WrapErrParameterInvalidMsg("cannot drop system field: %s", fieldName)
 	}
 

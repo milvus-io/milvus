@@ -3237,12 +3237,12 @@ func copySearchRequestForAttempt(request *milvuspb.SearchRequest) *milvuspb.Sear
 }
 
 func (node *Proxy) preflightSearchByPK(ctx context.Context, request *milvuspb.SearchRequest) (*searchByPKPreflight, error) {
-	if err := common.CheckNamespaceUnsupported(request.Namespace); err != nil {
-		return nil, err
-	}
 	ids := request.GetIds()
 	if ids == nil || typeutil.GetSizeOfIDs(ids) == 0 {
 		return nil, nil
+	}
+	if err := common.CheckNamespaceUnsupported(request.Namespace); err != nil {
+		return nil, err
 	}
 	if len(request.GetSubReqs()) > 0 {
 		return nil, merr.WrapErrParameterInvalidMsg("search by IDs is not supported for hybrid search")

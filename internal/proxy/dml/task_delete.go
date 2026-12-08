@@ -121,9 +121,6 @@ func (dt *DeleteTask) GetChannels() []pChan {
 }
 
 func (dt *DeleteTask) PreExecute(ctx context.Context) error {
-	if err := common.CheckNamespaceUnsupported(dt.req.Namespace); err != nil {
-		return err
-	}
 	return nil
 }
 

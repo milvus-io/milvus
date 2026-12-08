@@ -189,9 +189,6 @@ func TestPrepareSchemaRejectsInvalidPreservedSchema(t *testing.T) {
 		{"namespace enabled rejected", func(s *schemapb.CollectionSchema) {
 			s.EnableNamespace = true
 		}, nil, "enable_namespace is not supported"},
-		{"namespace field rejected as system field", func(s *schemapb.CollectionSchema) {
-			s.Fields = append(s.Fields, &schemapb.FieldSchema{FieldID: 111, Name: NamespaceFieldName, DataType: schemapb.DataType_VarChar})
-		}, nil, "schema contains system field"},
 		{"function id missing", func(s *schemapb.CollectionSchema) { s.Functions[0].Id = 0 }, nil, "function embed has ID 0"},
 		{"duplicate function id", func(s *schemapb.CollectionSchema) {
 			s.Functions = append(s.Functions, &schemapb.FunctionSchema{

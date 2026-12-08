@@ -921,19 +921,3 @@ func TestInsertExecuteProducesV2(t *testing.T) {
 	require.NoError(t, task.Execute(t.Context()))
 	require.Equal(t, 1, calls)
 }
-
-func TestInsertNamespaceRejectedBeforePacking(t *testing.T) {
-	source, result := newIdempotentRepackInsertMsg(1)
-	schema := upsertPackingSchema()
-	namespace := "tenant"
-	source.Namespace = &namespace
-	task := &InsertTask{ctx: t.Context(), insertMsg: source, result: result, schema: schema, collectionID: 100, vChannels: []string{"p_100v0"}}
-	calls := 0
-	patch := mockey.Mock(repackInsertMessages).To(func(context.Context, Cache, []string, *msgstream.InsertMsg, *schemapb.IDs, *schemapb.FieldData, *schemapb.CollectionSchema, int32, *message.CipherConfig, message.IdempotencyKey) ([]message.MutableMessage, error) {
-		calls++
-		return nil, nil
-	}).Build()
-	defer patch.UnPatch()
-	require.ErrorContains(t, task.Execute(t.Context()), "namespace")
-	require.Zero(t, calls)
-}

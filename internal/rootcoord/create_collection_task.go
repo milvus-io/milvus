@@ -253,13 +253,12 @@ func (t *createCollectionTask) validateSchema(ctx context.Context, schema *schem
 		}
 	}
 
-	if hasSystemFields(schema, []string{RowIDFieldName, TimeStampFieldName, MetaFieldName, NamespaceFieldName}) {
+	if hasSystemFields(schema, []string{RowIDFieldName, TimeStampFieldName, MetaFieldName}) {
 		mlog.Error(ctx, "schema contains system field",
 			mlog.String("RowIDFieldName", RowIDFieldName),
 			mlog.String("TimeStampFieldName", TimeStampFieldName),
-			mlog.String("MetaFieldName", MetaFieldName),
-			mlog.String("NamespaceFieldName", NamespaceFieldName))
-		msg := fmt.Sprintf("schema contains system field: %s, %s, %s, %s", RowIDFieldName, TimeStampFieldName, MetaFieldName, NamespaceFieldName)
+			mlog.String("MetaFieldName", MetaFieldName))
+		msg := fmt.Sprintf("schema contains system field: %s, %s, %s", RowIDFieldName, TimeStampFieldName, MetaFieldName)
 		return merr.WrapErrParameterInvalid("schema don't contains system field", "contains", msg)
 	}
 

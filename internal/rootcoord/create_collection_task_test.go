@@ -1464,7 +1464,6 @@ func Test_createCollectionTask_prepareSchema(t *testing.T) {
 			RowIDFieldName:     true,
 			TimeStampFieldName: true,
 			MetaFieldName:      true,
-			NamespaceFieldName: true,
 		}
 
 		actualUserFields := make(map[string]int64)
