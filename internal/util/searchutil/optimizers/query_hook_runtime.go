@@ -19,18 +19,25 @@ type iterativeHookHolder struct {
 
 var activeIterativeHook atomic.Pointer[iterativeHookHolder]
 
-// ActiveIterativeFilterHook returns the active iterative policy hook (either
-// initialized via InitQueryHook or compiled into pkg/extension).
+// ActiveIterativeFilterHook returns the active iterative policy hook initialized
+// via InitQueryHook when AutoIndex is enabled.
 func ActiveIterativeFilterHook() extension.IterativeFilterQueryHook {
+	if !paramtable.Get().AutoIndexConfig.Enable.GetAsBool() {
+		return nil
+	}
 	if h := activeIterativeHook.Load(); h != nil && h.hook != nil {
 		return h.hook
 	}
-	if compiled := extension.InstalledQueryHook(); compiled != nil {
-		if iterHook, ok := compiled.(extension.IterativeFilterQueryHook); ok {
-			return iterHook
-		}
-	}
 	return nil
+}
+
+// SetActiveIterativeFilterHookForTest overrides the active iterative policy hook in tests.
+func SetActiveIterativeFilterHookForTest(hook extension.IterativeFilterQueryHook) {
+	if hook == nil {
+		activeIterativeHook.Store(nil)
+		return
+	}
+	activeIterativeHook.Store(&iterativeHookHolder{hook: hook})
 }
 
 // LoadQueryHook shares the same plugin/compiled-hook policy between the legacy
@@ -51,9 +58,11 @@ func LoadQueryHook() (QueryHook, error) {
 
 func InitQueryHook(hook QueryHook) error {
 	if err := hook.Init(paramtable.Get().AutoIndexConfig.AutoIndexSearchConfig.GetValue()); err != nil {
+		activeIterativeHook.Store(nil)
 		return merr.Wrap(err, "fail to init configs for the hook")
 	}
 	if err := hook.InitTuningConfig(paramtable.Get().AutoIndexConfig.AutoIndexTuningConfig.GetValue()); err != nil {
+		activeIterativeHook.Store(nil)
 		return merr.Wrap(err, "fail to init tuning configs for the hook")
 	}
 	if iterHook, ok := hook.(extension.IterativeFilterQueryHook); ok {

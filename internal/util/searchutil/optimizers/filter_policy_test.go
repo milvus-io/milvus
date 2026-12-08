@@ -167,4 +167,63 @@ func TestResolveSearchFilterStrategyAndTwoStageInteraction(t *testing.T) {
 		assert.True(t, skipTwoStage)
 		assert.Nil(t, hook.observedInput)
 	})
+
+	t.Run("explicit JSON inner-iterative survives OptimizeSearchParams and suppresses global refine", func(t *testing.T) {
+		oldRefine := pt.AutoIndexConfig.GlobalRefineEnable.GetValue()
+		t.Cleanup(func() { _ = pt.Save(pt.AutoIndexConfig.GlobalRefineEnable.Key, oldRefine) })
+		require.NoError(t, pt.Save(pt.AutoIndexConfig.GlobalRefineEnable.Key, "true"))
+
+		hook := &fakePolicyQueryHook{allowAutoIterative: false}
+		req := makeSearchReqWithPlan(t, &planpb.VectorANNS{
+			VectorType: planpb.VectorType_FloatVector,
+			FieldId:    101,
+			Predicates: pred,
+			QueryInfo:  &planpb.QueryInfo{Topk: 100, GroupByFieldId: -1, SearchParams: `{"level":1,"hints":"inner-iterative","__auto_iterative_filter":true}`},
+		})
+		skipTwoStage, err := ResolveSearchFilterStrategy(context.Background(), req, hook, "HNSW")
+		require.NoError(t, err)
+		assert.True(t, skipTwoStage)
+
+		optimized, err := OptimizeSearchParams(context.Background(), req, hook, 4, false, func(int64) int64 { return 768 }, "HNSW")
+		require.NoError(t, err)
+		assert.NotContains(t, hook.lastRunParams, common.SearchTopkRatioKey)
+		assert.NotContains(t, hook.lastRunParams, common.RefineTopkRatioKey)
+
+		var outPlan planpb.PlanNode
+		require.NoError(t, proto.Unmarshal(optimized.GetReq().GetSerializedExprPlan(), &outPlan))
+		assert.Equal(t, "inner-iterative", outPlan.GetVectorAnns().GetQueryInfo().GetHints())
+		assert.NotContains(t, outPlan.GetVectorAnns().GetQueryInfo().GetSearchParams(), common.AutoIterativeFilterKey)
+	})
+
+	t.Run("ResolveSearchFilterStrategy strips spoofed keys on hybrid SubReqs and gated ActiveIterativeFilterHook", func(t *testing.T) {
+		subReq := makeSearchReqWithPlan(t, &planpb.VectorANNS{
+			VectorType: planpb.VectorType_FloatVector,
+			FieldId:    101,
+			Predicates: pred,
+			QueryInfo:  &planpb.QueryInfo{Topk: 50, GroupByFieldId: -1, SearchParams: `{"ef":128,"__auto_iterative_filter":true,"__auto_iterative_sample_rows":999}`},
+		})
+		hybrid := &querypb.SearchRequest{
+			Req: &internalpb.SearchRequest{
+				IsAdvanced: true,
+				SubReqs: []*internalpb.SubSearchRequest{
+					{SerializedExprPlan: subReq.GetReq().GetSerializedExprPlan()},
+				},
+			},
+		}
+		skip, err := ResolveSearchFilterStrategy(context.Background(), hybrid, nil, "HNSW")
+		require.NoError(t, err)
+		assert.False(t, skip)
+		var sanitized planpb.PlanNode
+		require.NoError(t, proto.Unmarshal(hybrid.GetReq().GetSubReqs()[0].GetSerializedExprPlan(), &sanitized))
+		assert.NotContains(t, sanitized.GetVectorAnns().GetQueryInfo().GetSearchParams(), "__auto_iterative_")
+
+		SetActiveIterativeFilterHookForTest(nil)
+		t.Cleanup(func() { SetActiveIterativeFilterHookForTest(nil) })
+		assert.Nil(t, ActiveIterativeFilterHook())
+		hook := &fakePolicyQueryHook{allowAutoIterative: true}
+		require.NoError(t, InitQueryHook(hook))
+		assert.Equal(t, extension.IterativeFilterQueryHook(hook), ActiveIterativeFilterHook())
+		require.NoError(t, pt.Save(pt.AutoIndexConfig.Enable.Key, "false"))
+		assert.Nil(t, ActiveIterativeFilterHook())
+	})
 }

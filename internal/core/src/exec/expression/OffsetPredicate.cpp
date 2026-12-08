@@ -1,12 +1,24 @@
-// Licensed under the Apache License, Version 2.0.
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 #include "exec/expression/OffsetPredicate.h"
 
 #include <algorithm>
-#include <atomic>
-#include <functional>
 #include <limits>
-#include <random>
-#include <string>
+#include <numeric>
 #include <vector>
 
 #include "exec/expression/Expr.h"
@@ -25,29 +37,24 @@ BindOffsetInputRecursive(Expr* expr) {
 }
 
 bool
-CollectSegmentSources(Expr* expr,
-                      std::vector<const SegmentExpr*>& out_sources) {
+CanSampleSegmentSources(Expr* expr) {
     if (expr == nullptr) {
         return false;
     }
     if (const auto* seg_expr = dynamic_cast<const SegmentExpr*>(expr);
         seg_expr != nullptr) {
-        if (!seg_expr->HasChunkedFieldDataForSampling()) {
-            return false;
-        }
-        out_sources.push_back(seg_expr);
-        return true;
+        return seg_expr->HasChunkedFieldDataForSampling();
     }
-    auto& children = expr->GetInputsRef();
+    const auto& children = expr->GetInputsRef();
     if (children.empty()) {
         return false;
     }
     for (const auto& child : children) {
-        if (!CollectSegmentSources(child.get(), out_sources)) {
+        if (!CanSampleSegmentSources(child.get())) {
             return false;
         }
     }
-    return !out_sources.empty();
+    return true;
 }
 }  // namespace
 using EvalStatus = knowhere::CandidateEvalStatus;
@@ -154,10 +161,12 @@ OffsetPredicate::OffsetPredicate(expr::TypedExprPtr predicate,
 }
 
 std::optional<double>
-OffsetPredicate::SampleFilterRatio(int32_t requested_rows) const {
+OffsetPredicate::SampleFilterRatio(int32_t requested_rows,
+                                   Expr* compiled_seq_expr) const {
     if (requested_rows <= 0 || query_ == nullptr) {
         return std::nullopt;
     }
+    checkCancellation(query_);
     const auto active = query_->get_active_count();
     const auto* segment = query_->get_segment();
     if (segment == nullptr || active <= 0 ||
@@ -165,56 +174,33 @@ OffsetPredicate::SampleFilterRatio(int32_t requested_rows) const {
         return std::nullopt;
     }
 
-    auto check_query = query_->MakeOffsetContext();
-    auto check_root =
-        CompileExpression(predicate_, check_query.get(), {}, false);
-    std::vector<const SegmentExpr*> sources;
-    if (check_root == nullptr ||
-        !CollectSegmentSources(check_root.get(), sources)) {
-        return std::nullopt;
-    }
-    Worker worker(*this);
-    const auto num_chunks = sources.front()->NumSamplingChunks(active);
-    if (num_chunks <= 0) {
-        return std::nullopt;
-    }
-
-    static std::atomic<uint64_t> sample_nonce{1};
-    const uint64_t nonce =
-        sample_nonce.fetch_add(1, std::memory_order_relaxed) *
-        0x9e3779b97f4a7c15ULL;
-    const uint64_t seed =
-        static_cast<uint64_t>(segment->get_segment_id()) ^
-        query_->get_query_timestamp() ^
-        static_cast<uint64_t>(std::hash<std::string>{}(query_->query_id())) ^
-        nonce;
-    std::mt19937_64 random(seed);
-    const auto chunk =
-        std::uniform_int_distribution<int64_t>(0, num_chunks - 1)(random);
-    const auto [first, rows] =
-        sources.front()->GetSamplingChunkSpan(chunk, active);
-    if (first < 0 || rows <= 0) {
-        return std::nullopt;
-    }
-    for (size_t i = 1; i < sources.size(); ++i) {
-        if (!sources[i]->SpanFitsSingleChunk(first, rows)) {
+    if (compiled_seq_expr != nullptr) {
+        if (!CanSampleSegmentSources(compiled_seq_expr)) {
+            return std::nullopt;
+        }
+    } else {
+        auto check_query = query_->MakeOffsetContext();
+        auto check_root =
+            CompileExpression(predicate_, check_query.get(), {}, false);
+        if (check_root == nullptr ||
+            !CanSampleSegmentSources(check_root.get())) {
             return std::nullopt;
         }
     }
 
-    const auto count =
-        std::min<int64_t>(static_cast<int64_t>(requested_rows), rows);
-    worker.offsets.clear();
-    worker.offsets.reserve(static_cast<size_t>(count));
-    std::uniform_int_distribution<int64_t> choose(0, rows - 1);
-    while (static_cast<int64_t>(worker.offsets.size()) < count) {
-        const auto offset = static_cast<int32_t>(first + choose(random));
-        if (std::find(worker.offsets.begin(), worker.offsets.end(), offset) ==
-            worker.offsets.end()) {
-            worker.offsets.push_back(offset);
+    Worker worker(*this);
+    constexpr int64_t kMaxSampleRows = 4096;
+    const auto count = std::min<int64_t>(
+        std::clamp<int64_t>(requested_rows, 1, kMaxSampleRows), active);
+    worker.offsets.resize(static_cast<size_t>(count));
+    if (count == active) {
+        std::iota(worker.offsets.begin(), worker.offsets.end(), int32_t{0});
+    } else {
+        for (int64_t i = 0; i < count; ++i) {
+            worker.offsets[static_cast<size_t>(i)] = static_cast<int32_t>(
+                (i * active + active / (2 * count)) / count);
         }
     }
-    std::sort(worker.offsets.begin(), worker.offsets.end());
 
     EvalCtx eval(&worker.ctx, &worker.offsets);
     VectorPtr result;

@@ -1,0 +1,390 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include <folly/CancellationToken.h>
+#include <gtest/gtest.h>
+
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "common/Consts.h"
+#include "common/OpContext.h"
+#include "common/Schema.h"
+#include "common/Types.h"
+#include "common/protobuf_utils.h"
+#include "exec/Driver.h"
+#include "exec/QueryContext.h"
+#include "exec/expression/OffsetPredicate.h"
+#include "index/Families.h"
+#include "index/vector/KnowhereEngine.h"
+#include "index/vector/VectorIndexReader.h"
+#include "knowhere/comp/index_param.h"
+#include "pb/plan.pb.h"
+#include "pb/segcore.pb.h"
+#include "query/Plan.h"
+#include "query/PlanNode.h"
+#include "query/PlanProto.h"
+#include "segcore/SegmentSealed.h"
+#include "segcore/segcore_init_c.h"
+#include "test_utils/DataGen.h"
+#include "test_utils/cachinglayer_test_utils.h"
+#include "test_utils/index_test_utils.h"
+#include "test_utils/storage_test_utils.h"
+
+namespace {
+
+using namespace milvus;
+using namespace milvus::exec;
+using namespace milvus::query;
+using namespace milvus::segcore;
+
+void
+SetStringField(GeneratedData& ds,
+               FieldId fid,
+               const std::vector<std::string>& vals,
+               const std::vector<bool>* valid = nullptr) {
+    for (int i = 0; i < ds.raw_->fields_data_size(); ++i) {
+        auto* fd = ds.raw_->mutable_fields_data(i);
+        if (fd->field_id() != fid.get()) {
+            continue;
+        }
+        auto* out =
+            fd->mutable_scalars()->mutable_string_data()->mutable_data();
+        out->Clear();
+        for (const auto& s : vals) {
+            out->Add(std::string(s));
+        }
+        if (valid != nullptr) {
+            auto* vd = fd->mutable_scalars()->mutable_valid_data();
+            vd->Clear();
+            for (bool v : *valid) {
+                vd->Add(v);
+            }
+        }
+        return;
+    }
+}
+
+expr::TypedExprPtr
+ParseFilterExpr(const SchemaPtr& schema, const std::string& expr_str) {
+    ScopedSchemaHandle handle(*schema);
+    auto bytes = handle.ParseSearch(expr_str, "vec", 10, "L2", R"({"ef":32})");
+    proto::plan::PlanNode node;
+    AssertInfo(node.ParseFromArray(bytes.data(), bytes.size()),
+               "failed to parse PlanNode proto");
+    return ProtoParser(schema).ParseExprs(node.vector_anns().predicates());
+}
+
+}  // namespace
+
+TEST(OffsetPredicateTest, BatchEvalParityWithNullsMaskDuplicatesAndCancel) {
+    auto schema = std::make_shared<Schema>();
+    schema->AddDebugField("vec", DataType::VECTOR_FLOAT, 16, "L2");
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    auto tag =
+        schema->AddDebugField("tag", DataType::VARCHAR, /*nullable=*/true);
+    schema->set_primary_field_id(pk);
+
+    constexpr int64_t kRows = 32;
+    auto raw = DataGen(schema, kRows);
+    std::vector<std::string> vals(kRows);
+    std::vector<bool> valid(kRows, true);
+    for (int64_t i = 0; i < kRows; ++i) {
+        valid[i] = (i % 4 != 3);
+        vals[i] = (i % 2 == 0) ? "pre_match_suf" : "pre_miss_suf";
+    }
+    SetStringField(raw, tag, vals, &valid);
+    auto seg = CreateSealedWithFieldDataLoaded(schema, raw);
+    QueryContext qctx(DEAFULT_QUERY_ID, seg.get(), kRows, MAX_TIMESTAMP);
+    OffsetPredicate pred(ParseFilterExpr(schema, "tag like '%match%'"), &qctx);
+
+    const auto& view = pred.view();
+    ASSERT_EQ(view.row_count, static_cast<size_t>(kRows));
+    void* worker = nullptr;
+    ASSERT_EQ(view.create_worker(view.context, &worker),
+              knowhere::CandidateEvalStatus::Success);
+    struct Guard {
+        const knowhere::CandidateEvaluatorView& v;
+        void* w;
+        ~Guard() {
+            v.destroy_worker(w);
+        }
+    } guard{view, worker};
+
+    const std::vector<int32_t> ids = {28, 3, 2, 28, 7, 0, 1, 999};
+    const uint64_t active = 0b01111111ULL;  // lane 7 inactive => 999 ignored
+    uint64_t accepted = ~uint64_t{0};
+    ASSERT_EQ(
+        view.eval_batch(worker, ids.data(), ids.size(), &active, &accepted),
+        knowhere::CandidateEvalStatus::Success);
+    for (size_t i = 0; i < ids.size(); ++i) {
+        const bool expected =
+            ((active >> i) & 1ULL) && valid[ids[i]] && (ids[i] % 2 == 0);
+        EXPECT_EQ(((accepted >> i) & 1ULL) != 0, expected);
+    }
+
+    const int32_t bad_id = static_cast<int32_t>(kRows);
+    EXPECT_EQ(view.eval_batch(worker, &bad_id, 1, nullptr, &accepted),
+              knowhere::CandidateEvalStatus::InvalidArgument);
+
+    folly::CancellationSource cancel_src;
+    OpContext op_ctx(cancel_src.getToken());
+    QueryContext cancel_qctx(DEAFULT_QUERY_ID, seg.get(), kRows, MAX_TIMESTAMP);
+    cancel_qctx.set_op_context(&op_ctx);
+    OffsetPredicate cancel_pred(ParseFilterExpr(schema, "tag like '%match%'"),
+                                &cancel_qctx);
+    void* cw = nullptr;
+    ASSERT_EQ(cancel_pred.view().create_worker(cancel_pred.view().context, &cw),
+              knowhere::CandidateEvalStatus::Success);
+    cancel_src.requestCancellation();
+    const int32_t zero_id = 0;
+    EXPECT_EQ(
+        cancel_pred.view().eval_batch(cw, &zero_id, 1, nullptr, &accepted),
+        knowhere::CandidateEvalStatus::Failed);
+    cancel_pred.view().destroy_worker(cw);
+    EXPECT_ANY_THROW(cancel_pred.RethrowIfFailed());
+    EXPECT_ANY_THROW(cancel_pred.SampleFilterRatio(8));
+}
+
+TEST(OffsetPredicateTest, SamplingBoundsAndScalarOrJsonIndexGate) {
+    auto schema = std::make_shared<Schema>();
+    schema->AddDebugField("vec", DataType::VECTOR_FLOAT, 16, "L2");
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    auto str_fid = schema->AddDebugField("text", DataType::VARCHAR);
+    auto json_fid = schema->AddDebugField("meta", DataType::JSON);
+    schema->set_primary_field_id(pk);
+
+    // 1. Multi-chunk equal-stride sampling + requested_rows >= active
+    constexpr int64_t kChunkRows = 64;
+    auto chunk0 = DataGen(schema, kChunkRows, 100);
+    auto chunk1 = DataGen(schema, kChunkRows, 101);
+    SetStringField(
+        chunk0, str_fid, std::vector<std::string>(kChunkRows, "xx_hit_yy"));
+    SetStringField(
+        chunk1, str_fid, std::vector<std::string>(kChunkRows, "xx_miss_yy"));
+    auto seg = CreateTwoChunkSealed(schema, chunk0, chunk1);
+    QueryContext qctx(
+        DEAFULT_QUERY_ID, seg.get(), 2 * kChunkRows, MAX_TIMESTAMP);
+    OffsetPredicate multi_pred(ParseFilterExpr(schema, "text like '%hit%'"),
+                               &qctx);
+    ASSERT_EQ(multi_pred.SampleFilterRatio(32), 0.5);
+    ASSERT_EQ(multi_pred.SampleFilterRatio(1000), 0.5);  // count >= active
+
+    // 2. STL_SORT rejects accelerated Equal/PrefixMatch, admits linear-scan InnerMatch;
+    //    JSON path index (HasJsonIndex=true, HasIndex=false) is also rejected.
+    auto idx_seg = CreateSealedSegment(schema);
+    auto raw = DataGen(schema, kChunkRows, 7);
+    std::vector<std::string> str_vals(kChunkRows);
+    for (int64_t i = 0; i < kChunkRows; ++i) {
+        str_vals[i] = (i % 4 == 0) ? "xx_hit_yy" : "xx_miss_yy";
+    }
+    SetStringField(raw, str_fid, str_vals);
+
+    auto sort_idx = milvus::BuildTestScalarIndex<std::string>(
+        index::families::kSort, kChunkRows, str_vals.data());
+    LoadIndexInfo sort_info{};
+    sort_info.field_id = str_fid.get();
+    sort_info.field_type = DataType::VARCHAR;
+    sort_info.index_params =
+        GenIndexParams(sort_idx.get(), index::families::kSort);
+    SetTestIndexMetadata(sort_info, *sort_idx, index::families::kSort);
+    sort_info.index = CreateTestIndex("str_sort", std::move(sort_idx));
+    idx_seg->LoadIndex(sort_info);
+
+    auto json_idx = milvus::BuildTestScalarIndex<std::string>(
+        index::families::kInverted, kChunkRows, str_vals.data());
+    LoadIndexInfo json_info{};
+    json_info.field_id = json_fid.get();
+    json_info.field_type = DataType::JSON;
+    json_info.index_id = 2001;
+    json_info.index_params = {
+        {index::INDEX_TYPE, index::INVERTED_INDEX_TYPE},
+        {JSON_PATH, "/tag"},
+        {JSON_CAST_TYPE, "VARCHAR"},
+    };
+    SetTestIndexMetadata(json_info, *json_idx, index::families::kInverted);
+    json_info.index = CreateTestIndex("json_inv", std::move(json_idx));
+    idx_seg->LoadIndex(json_info);
+    LoadGeneratedDataIntoSegment(raw, idx_seg.get());
+    ASSERT_FALSE(idx_seg->HasIndex(json_fid));
+    ASSERT_TRUE(idx_seg->HasJsonIndex(json_fid));
+
+    QueryContext idx_qctx(
+        DEAFULT_QUERY_ID, idx_seg.get(), kChunkRows, MAX_TIMESTAMP);
+    EXPECT_FALSE(OffsetPredicate(ParseFilterExpr(schema, "text == 'xx_hit_yy'"),
+                                 &idx_qctx)
+                     .SampleFilterRatio(24)
+                     .has_value());
+    EXPECT_FALSE(OffsetPredicate(ParseFilterExpr(schema, "text like 'xx_hit%'"),
+                                 &idx_qctx)
+                     .SampleFilterRatio(24)
+                     .has_value());
+    EXPECT_DOUBLE_EQ(
+        *OffsetPredicate(ParseFilterExpr(schema, "text like '%hit%'"),
+                         &idx_qctx)
+             .SampleFilterRatio(kChunkRows),
+        0.75);
+    EXPECT_FALSE(
+        OffsetPredicate(ParseFilterExpr(schema, "meta['tag'] == 'xx_hit_yy'"),
+                        &idx_qctx)
+            .SampleFilterRatio(24)
+            .has_value());
+}
+
+TEST(OffsetPredicateTest, EndToEndSearchParityMvccPrefetchAndWidthGuards) {
+    SegcoreRegisterIterativeDecisionHook([](double r) -> double {
+        return (r >= 0.0 && r <= 0.90) ? std::min(4.0, 1.0 / (1.0 - r)) : 0.0;
+    });
+    struct HookGuard {
+        ~HookGuard() {
+            SegcoreRegisterIterativeDecisionHook(nullptr);
+        }
+    } hook_guard;
+
+    constexpr int kDim = 64;
+    constexpr int64_t kRows = 256;
+    constexpr int64_t kTopK = 10;
+    auto schema = std::make_shared<Schema>();
+    auto vec_fid =
+        schema->AddDebugField("vec", DataType::VECTOR_FLOAT, kDim, "L2");
+    auto pk_fid = schema->AddDebugField("pk", DataType::INT64);
+    auto str_fid = schema->AddDebugField("text", DataType::VARCHAR);
+    schema->set_primary_field_id(pk_fid);
+
+    auto raw = DataGen(schema, kRows, 42);
+    std::vector<std::string> texts(kRows);
+    for (int64_t i = 0; i < kRows; ++i) {
+        texts[i] = (i % 2 == 0) ? "alpha_keep_omega" : "beta_drop_omega";
+    }
+    SetStringField(raw, str_fid, texts);
+
+    ScopedSchemaHandle handle(*schema);
+    auto make_plan = [&](const std::string& params,
+                         const std::string& hints = "") {
+        auto bytes = handle.ParseSearch(
+            "text like '%keep%'", "vec", kTopK, "L2", params, -1, hints);
+        return CreateSearchPlanByExpr(schema, bytes.data(), bytes.size());
+    };
+
+    // Sample rows clamp to 4096 and reserved keys stripped in PlanProto
+    {
+        auto bytes = handle.ParseSearch(
+            "text like '%keep%'",
+            "vec",
+            kTopK,
+            "L2",
+            R"({"ef":64,"__auto_iterative_filter":true,"__auto_iterative_sample_rows":999999})");
+        proto::plan::PlanNode node;
+        ASSERT_TRUE(node.ParseFromArray(bytes.data(), bytes.size()));
+        const auto info =
+            ProtoParser(schema).PlanNodeFromProto(node)->search_info_;
+        EXPECT_EQ(info.auto_iterative_sample_rows, 4096);
+        EXPECT_FALSE(info.search_params_.contains("__auto_iterative_filter"));
+        EXPECT_FALSE(
+            info.search_params_.contains("__auto_iterative_sample_rows"));
+    }
+
+    auto ph_raw = CreatePlaceholderGroup(1, kDim, 1024);
+    auto unindexed_seg = CreateSealedWithFieldDataLoaded(schema, raw);
+    auto explicit_plan = make_plan(R"({"ef":64})", "inner-iterative");
+    auto ph =
+        ParsePlaceholderGroup(explicit_plan.get(), ph_raw.SerializeAsString());
+    EXPECT_ANY_THROW(
+        unindexed_seg->Search(explicit_plan.get(), ph.get(), MAX_TIMESTAMP));
+
+    auto segment = CreateSealedWithFieldDataLoaded(schema, raw);
+    auto vec_col = raw.get_col<float>(vec_fid);
+    index::KnowhereEngine engine(
+        DataType::VECTOR_FLOAT,
+        DataType::NONE,
+        knowhere::IndexEnum::INDEX_HNSW,
+        knowhere::metric::L2,
+        knowhere::Version::GetMaximumVersion().VersionNumber(),
+        /*use_knowhere_build_pool=*/false);
+    ASSERT_EQ(engine.native_index.Build(
+                  knowhere::GenDataSet(kRows, kDim, vec_col.data()),
+                  {{knowhere::meta::METRIC_TYPE, knowhere::metric::L2},
+                   {knowhere::meta::DIM, kDim},
+                   {knowhere::indexparam::M, 16},
+                   {knowhere::indexparam::EFCONSTRUCTION, 64}},
+                  false),
+              knowhere::Status::success);
+    engine.SetDim(kDim);
+    BuiltTestIndex built_vec(
+        std::make_shared<index::VectorIndex>(std::move(engine)));
+    LoadIndexInfo vec_info{};
+    vec_info.field_id = vec_fid.get();
+    vec_info.field_type = DataType::VECTOR_FLOAT;
+    SetTestIndexMetadata(vec_info, *built_vec, index::families::kVectorMem);
+    vec_info.index_params["index_type"] = knowhere::IndexEnum::INDEX_HNSW;
+    vec_info.index_params["metric_type"] = knowhere::metric::L2;
+    vec_info.index = CreateTestIndex("vec_hnsw", std::move(built_vec));
+    segment->LoadIndex(vec_info);
+
+    // Delete 2 matching rows via MVCC to verify deleted-row parity
+    auto pks = raw.get_col<int64_t>(pk_fid);
+    IdArray del_ids;
+    del_ids.mutable_int_id()->add_data(pks[0]);
+    del_ids.mutable_int_id()->add_data(pks[2]);
+    std::vector<Timestamp> del_ts = {10, 10};
+    ASSERT_TRUE(segment->Delete(2, &del_ids, del_ts.data()).ok());
+
+    const bool prev_pf =
+        ENABLE_DRIVER_PREFETCH.exchange(true, std::memory_order_acq_rel);
+    struct PfGuard {
+        bool p;
+        ~PfGuard() {
+            ENABLE_DRIVER_PREFETCH.store(p, std::memory_order_release);
+        }
+    } pf_guard{prev_pf};
+
+    auto pre_plan = make_plan(R"({"ef":128})");
+    auto pre_res = segment->Search(pre_plan.get(), ph.get(), MAX_TIMESTAMP);
+    ASSERT_EQ(pre_res->seg_offsets_.size(), static_cast<size_t>(kTopK));
+
+    // Omitted `ef`, for_tuning guard, prefetch fallback (hook=0), extreme 1e12 & NaN multipliers
+    for (
+        const char* sp : {
+            R"({"__auto_iterative_filter":true,"__auto_iterative_sample_rows":32})",
+            R"({"ef":128,"for_tuning":true,"__auto_iterative_filter":true,"__auto_iterative_sample_rows":32})",
+        }) {
+        auto p = make_plan(sp);
+        auto res = segment->Search(p.get(), ph.get(), MAX_TIMESTAMP);
+        EXPECT_EQ(res->seg_offsets_, pre_res->seg_offsets_);
+        for (auto off : res->seg_offsets_) {
+            EXPECT_NE(off, 0);
+            EXPECT_NE(off, 2);
+            EXPECT_EQ(off % 2, 0);
+        }
+    }
+
+    for (CIterativeFilterDecisionFn fn : {
+             +[](double) { return 0.0; },
+             +[](double) { return 1e12; },
+             +[](double) { return std::numeric_limits<double>::quiet_NaN(); },
+         }) {
+        SegcoreRegisterIterativeDecisionHook(fn);
+        auto p = make_plan(
+            R"({"ef":128,"__auto_iterative_filter":true,"__auto_iterative_sample_rows":32})");
+        EXPECT_EQ(
+            segment->Search(p.get(), ph.get(), MAX_TIMESTAMP)->seg_offsets_,
+            pre_res->seg_offsets_);
+    }
+}
