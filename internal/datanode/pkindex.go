@@ -20,6 +20,8 @@ import (
 	"context"
 	"time"
 
+	"github.com/cockroachdb/errors"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	pkcompaction "github.com/milvus-io/milvus/internal/datanode/pkindex/compaction"
 	"github.com/milvus-io/milvus/internal/pkindex"
@@ -47,7 +49,7 @@ func initializePKIndexStore(ctx context.Context, timeout time.Duration, create f
 		// The callback may have started without calling cancel yet.
 		cancel(context.DeadlineExceeded)
 	}
-	if cause := context.Cause(ctx); cause != nil {
+	if cause := context.Cause(ctx); cause != nil && (err == nil || errors.IsAny(err, context.Canceled, context.DeadlineExceeded)) {
 		err = cause
 	}
 	if err != nil {

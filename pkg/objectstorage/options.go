@@ -154,9 +154,3 @@ func GcpCredentialJSON(gcpCredentialJSON string) Option {
 		c.GcpCredentialJSON = gcpCredentialJSON
 	}
 }
-
-func IgnoreAzureConnectionString(ignore bool) Option {
-	return func(c *Config) {
-		c.IgnoreAzureConnectionString = ignore
-	}
-}

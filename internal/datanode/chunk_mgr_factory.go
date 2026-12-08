@@ -41,7 +41,7 @@ func NewChunkMgrFactory() *chunkMgrFactory {
 }
 
 func (m *chunkMgrFactory) NewChunkManager(ctx context.Context, config *indexpb.StorageConfig) (storage.ChunkManager, error) {
-	opts := []objectstorage.Option{
+	chunkManagerFactory := storage.NewChunkManagerFactory(config.GetStorageType(),
 		objectstorage.RootPath(config.GetRootPath()),
 		objectstorage.Address(config.GetAddress()),
 		objectstorage.AccessKeyID(config.GetAccessKeyID()),
@@ -58,11 +58,7 @@ func (m *chunkMgrFactory) NewChunkManager(ctx context.Context, config *indexpb.S
 		objectstorage.CreateBucket(true),
 		objectstorage.GcpCredentialJSON(config.GetGcpCredentialJSON()),
 		objectstorage.SslTLSMinVersion(config.GetSslTlsMinVersion()),
-	}
-	if config.GetAccessKeyID() != "" || config.GetSecretAccessKey() != "" {
-		opts = append(opts, objectstorage.IgnoreAzureConnectionString(true))
-	}
-	chunkManagerFactory := storage.NewChunkManagerFactory(config.GetStorageType(), opts...)
+	)
 	return chunkManagerFactory.NewPersistentStorageChunkManager(ctx)
 }
 

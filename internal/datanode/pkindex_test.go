@@ -548,3 +548,20 @@ func TestPKIndexCompactionQuerySlotUsesPerTaskSlot(t *testing.T) {
 	require.NoError(t, err)
 	require.ErrorIs(t, merr.Error(status), merr.ErrServiceInternal)
 }
+
+func TestPKIndexStorePreservesPermanentErrorWhenTimeoutFires(t *testing.T) {
+	ctx := context.Background()
+	timeout := 20 * time.Millisecond
+	create := func(ctx context.Context) (storage.ChunkManager, error) {
+		<-ctx.Done()
+		// Mimic retry.Do returning the preserved lastErr (AccessDenied) after the
+		// 60s initialization timer cancels ctx.
+		return nil, minio.ErrorResponse{Code: "AccessDenied", Message: "access denied"}
+	}
+	store, err := initializePKIndexStore(ctx, timeout, create)
+	require.Nil(t, store)
+	require.Error(t, err)
+	require.True(t, errors.Is(err, merr.ErrIoPermissionDenied), "expected permanent permission error, got %v", err)
+	require.False(t, errors.Is(err, pkindex.ErrUnavailable), "permanent error must not be overwritten with DeadlineExceeded/ErrUnavailable")
+	require.NotErrorIs(t, err, context.DeadlineExceeded)
+}

@@ -78,6 +78,8 @@ func MarkRemote(err error, format string, args ...any) error {
 	for _, target := range []error{
 		merr.ErrIoPermissionDenied, merr.ErrIoBucketNotFound,
 		merr.ErrIoInvalidCredentials, merr.ErrIoEntityTooLarge,
+		merr.ErrIoInvalidArgument, merr.ErrIoInvalidRange,
+		merr.ErrParameterInvalid, merr.ErrParameterMissing,
 	} {
 		if errors.Is(err, target) {
 			return err
