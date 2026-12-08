@@ -231,7 +231,9 @@ func (t *Search) marshalReducedResult(
 }
 
 func (t *Search) executeFastReduce(req *segcore.SearchRequest, results []*segments.SearchResult, metricType string, tr *timerecord.TimeRecorder, relatedDataSize int64) error {
+	fastReduceTimer := taskFastReduce.Begin()
 	reduced, err := segcore.ReduceSearchResultsFast(t.ctx, req.Plan(), req.PlaceholderGroup(), results, t.originNqs, t.originTopks)
+	fastReduceTimer.End(err)
 	if err != nil {
 		return err
 	}
@@ -382,6 +384,7 @@ func emptyDF() *chain.DataFrame {
 }
 
 var (
+	taskFastReduce           = stage.New("queryNode", "search_task", "fast_reduce")
 	reducesourceMappingStage = stage.New("queryNode", "reduce", "source_mapping")
 	reduceheapStage          = stage.New("queryNode", "reduce", "heap_merge")
 	reducemarshalStage       = stage.New("queryNode", "reduce", "marshal_reduce")
