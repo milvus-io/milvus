@@ -29,6 +29,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storagecommon"
+	"github.com/milvus-io/milvus/internal/util/schemautil"
 )
 
 func TestLoadManifestColumnUncompressedSizes(t *testing.T) {
@@ -134,6 +135,68 @@ func TestLoadManifestColumnUncompressedSizesMixedWriters(t *testing.T) {
 		}}},
 	}
 	require.Equal(t, map[int64]uint64{101: 0, 104: 18}, manifest.FieldUncompressedSizes(collection, 3))
+}
+
+func TestLoadManifestColumnUncompressedSizesForSchemaEvolution(t *testing.T) {
+	child := &schemapb.FieldSchema{
+		FieldID: 106, Name: "items[added]", DataType: schemapb.DataType_Array,
+		ElementType: schemapb.DataType_Int64, ElementNullable: true,
+	}
+	schemautil.MarkAddedStructSubField(child)
+	collection := &schemapb.CollectionSchema{
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{FieldID: 101, Name: "nullable", DataType: schemapb.DataType_Int64, Nullable: true},
+			{FieldID: 102, Name: "defaulted", DataType: schemapb.DataType_Int64, DefaultValue: &schemapb.ValueField{
+				Data: &schemapb.ValueField_LongData{LongData: 7},
+			}},
+			{FieldID: 103, Name: "required", DataType: schemapb.DataType_Int64},
+			{FieldID: 104, Name: "derived", DataType: schemapb.DataType_SparseFloatVector, IsFunctionOutput: true},
+			{FieldID: 107, Name: "stored_nullable", DataType: schemapb.DataType_Int64, Nullable: true},
+		},
+		StructArrayFields: []*schemapb.StructArrayFieldSchema{{FieldID: 109, Name: "items", Fields: []*schemapb.FieldSchema{
+			{FieldID: 105, Name: "items[original]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64},
+			child,
+		}}},
+	}
+	for _, tc := range []struct {
+		name  string
+		stats string
+		want  map[int64]uint64
+	}{
+		{
+			name:  "complete",
+			stats: `{"100":24,"105":18,"107":25,"108":12}`,
+			want:  map[int64]uint64{100: 24, 101: 0, 102: 0, 105: 18, 106: 0, 107: 25},
+		},
+		{
+			name:  "stored nullable missing stats",
+			stats: `{"100":24,"105":18,"108":12}`,
+			want:  map[int64]uint64{100: 24, 105: 18},
+		},
+		{
+			name:  "dropped column missing stats",
+			stats: `{"100":24,"105":18,"107":25}`,
+			want:  map[int64]uint64{100: 24, 105: 18, 107: 25},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := manifestTestStorageConfig(t)
+			pointer, err := CommitManifestUpdates(MarshalManifestPath(filepath.Join(cfg.RootPath, "segment"), ManifestEarliest), cfg, &ManifestUpdates{
+				ColumnGroups: []ColumnGroupEntry{{
+					Columns: []string{"100", "105", "107", "108"}, Format: "parquet",
+					Files: []ColumnGroupFileEntry{{
+						Path: "data", EndIndex: 3, Properties: map[string]string{columnUncompressedSizesProperty: tc.stats},
+					}},
+				}},
+			})
+			require.NoError(t, err)
+			manifest, err := OpenLoadManifest(t.Context(), pointer, cfg)
+			require.NoError(t, err)
+			defer manifest.Close()
+			require.Equal(t, tc.want, manifest.FieldUncompressedSizes(collection, 3))
+		})
+	}
 }
 
 func TestSplitFileToFragmentsDropsWholeFileSizes(t *testing.T) {

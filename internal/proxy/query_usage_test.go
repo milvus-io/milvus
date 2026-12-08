@@ -27,6 +27,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
@@ -210,6 +211,63 @@ func TestHybridSearchReportsOneUsageValue(t *testing.T) {
 		require.False(t, merr.Ok(response.GetStatus()))
 		require.Len(t, reporter.reports, 1)
 	})
+}
+
+func TestSearchUsageCanceledDuringResponseSizing(t *testing.T) {
+	paramtable.Init()
+	for _, op := range []string{hookutil.OpTypeSearch, hookutil.OpTypeHybridSearch} {
+		for _, canceler := range []string{"client", "operator"} {
+			t.Run(op+"/"+canceler, func(t *testing.T) {
+				mockey.PatchConvey("cancellation during response sizing emits no usage", t, func() {
+					node := &Proxy{requests: newTestRequests(), viewQueryClient: struct{ queryclient.Client }{}}
+					reporter := &queryUsageReporter{value: 7}
+					oldReporter := extension.RequestUsageReporter()
+					extension.SetRequestUsageReporter(reporter)
+					t.Cleanup(func() { extension.SetRequestUsageReporter(oldReporter) })
+
+					ctx, cancel := context.WithCancel(t.Context())
+					defer cancel()
+					db := t.Name()
+					counter := metrics.ProxyReportValue.WithLabelValues(paramtable.GetStringNodeID(), op, db, GetCurUserFromContextOrDefault(ctx))
+					before := testutil.ToFloat64(counter)
+
+					result := &milvuspb.SearchResults{
+						Status:  merr.Success(),
+						Results: &schemapb.SearchResultData{Scores: []float32{1, 2}},
+					}
+					mockey.Mock((*Proxy).search).Return(result, false, false, false, nil).Build()
+					mockey.Mock((*Proxy).hybridSearch).Return(result, false, false, nil).Build()
+					var operatorCanceled bool
+					mockey.Mock(storage.LogicalSearchResultBytes).To(func(*schemapb.SearchResultData, *schemapb.CollectionSchema) (uint64, error) {
+						if canceler == "operator" {
+							canceled, _ := node.cancelRequests(ctx, []string{testReqID(1)}, "", "root", "late cancel")
+							operatorCanceled = len(canceled) == 1
+						} else {
+							cancel()
+						}
+						return 8, nil
+					}).Build()
+
+					var response *milvuspb.SearchResults
+					var err error
+					if op == hookutil.OpTypeSearch {
+						response, err = node.Search(ctx, &milvuspb.SearchRequest{DbName: db, CollectionName: "collection"})
+					} else {
+						response, err = node.HybridSearch(ctx, &milvuspb.HybridSearchRequest{DbName: db, CollectionName: "collection"})
+					}
+					require.NoError(t, err)
+					require.Empty(t, reporter.reports)
+					require.Equal(t, before, testutil.ToFloat64(counter))
+					if canceler == "operator" {
+						require.True(t, operatorCanceled)
+						require.ErrorIs(t, merr.Error(response.GetStatus()), merr.ErrRequestCanceled)
+					} else {
+						require.Equal(t, merr.CanceledCode, response.GetStatus().GetCode())
+					}
+				})
+			})
+		}
+	}
 }
 
 func TestMutationsReportReadUsageOnSharedMetric(t *testing.T) {
