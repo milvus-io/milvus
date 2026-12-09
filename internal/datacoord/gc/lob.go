@@ -18,6 +18,7 @@ package gc
 
 import (
 	"context"
+	"maps"
 	"path"
 	"strings"
 	"sync"
@@ -216,7 +217,7 @@ func (lobCtx *lobGCContext) collectUsedLOBFiles(ctx context.Context) (typeutil.S
 				continue
 			}
 		}
-		if err := lobCtx.collectLOBFilesFromSegment(ctx, io, segment, usedFiles); err != nil {
+		if err := lobCtx.collectLOBFilesFromManifest(ctx, io, segment.GetManifestPath(), usedFiles); err != nil {
 			return nil, err
 		}
 	}
@@ -224,22 +225,21 @@ func (lobCtx *lobGCContext) collectUsedLOBFiles(ctx context.Context) (typeutil.S
 	return usedFiles, nil
 }
 
-// collectLOBFilesFromSegment extracts LOB file paths from a segment's manifest
+// collectLOBFilesFromManifest extracts LOB file paths from a segment's manifest
 // and adds them to the usedFiles set.
 // Returns error if the manifest cannot be read, so the caller can abort GC
 // and avoid deleting files that may still be referenced.
-func (lobCtx *lobGCContext) collectLOBFilesFromSegment(ctx context.Context, io *packed.ManifestIOContext, segment *meta.SegmentInfo, usedFiles typeutil.Set[string]) error {
+func (lobCtx *lobGCContext) collectLOBFilesFromManifest(ctx context.Context, io *packed.ManifestIOContext, manifestPath string, usedFiles typeutil.Set[string]) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	manifestPath := segment.GetManifestPath()
 	if manifestPath == "" {
 		return nil
 	}
 
 	lobFiles, err := lobCtx.cache.Get(ctx, io, manifestPath, lobCtx.storageConfig)
 	if err != nil {
-		return merr.WrapErrServiceInternalErr(err, "failed to get LOB files from manifest for segment %d (path=%s)", segment.GetID(), manifestPath)
+		return merr.Wrapf(err, "read LOB files from manifest %s", manifestPath)
 	}
 
 	for _, lobFile := range lobFiles {
@@ -271,7 +271,7 @@ func (lobCtx *lobGCContext) scanOrphanLOBFiles(ctx context.Context, usedFiles ty
 			return false
 		}
 
-		if !isLOBFile(info.FilePath) {
+		if !isLOBFile(strings.TrimPrefix(info.FilePath, lobBasePath+"/")) {
 			return true
 		}
 
@@ -302,6 +302,36 @@ func (lobCtx *lobGCContext) scanOrphanLOBFiles(ctx context.Context, usedFiles ty
 	return orphanFiles
 }
 
+// A snapshot can retain an older manifest revision than the live segment.
+type snapshotLOBReferences struct {
+	snapshots map[int64]string
+	files     typeutil.Set[string]
+}
+
+func (lobCtx *lobGCContext) snapshotLOBReferences(ctx context.Context, io *packed.ManifestIOContext, collectionID int64) (*snapshotLOBReferences, error) {
+	refs := &snapshotLOBReferences{files: typeutil.NewSet[string]()}
+	sm := lobCtx.gc.Option.SnapshotMeta
+	if sm == nil {
+		return refs, nil
+	}
+	refs.snapshots = maps.Collect(sm.CollectionSnapshots(collectionID))
+	for id, name := range refs.snapshots {
+		data, err := sm.ReadSnapshotDataByID(ctx, collectionID, name, true, id)
+		if err != nil {
+			return nil, err
+		}
+		for _, seg := range data.Segments {
+			if seg.GetStorageVersion() < storage.StorageV3 {
+				continue
+			}
+			if err := lobCtx.collectLOBFilesFromManifest(ctx, io, seg.GetManifestPath(), refs.files); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return refs, nil
+}
+
 // removeOrphanLOBFiles deletes orphan LOB files from storage
 func (lobCtx *lobGCContext) removeOrphanLOBFiles(ctx context.Context, orphanFiles []*storage.ChunkObjectInfo) {
 	logger := mlog.With(mlog.Int("orphanCount", len(orphanFiles)))
@@ -311,9 +341,41 @@ func (lobCtx *lobGCContext) removeOrphanLOBFiles(ctx context.Context, orphanFile
 	failed := atomic.NewInt32(0)
 
 	futures := make([]*conc.Future[struct{}], 0, len(orphanFiles))
+	io := packed.NewManifestIOContext(1)
+	defer io.Close()
+	byCollection := make(map[int64]*snapshotLOBReferences)
 	for _, file := range orphanFiles {
 		filePath := file.FilePath
+		collectionID, _, _ := lobCtx.gc.resourceFileIdentity(filePath)
+		if collectionID < 0 {
+			continue
+		}
+		refs, scanned := byCollection[collectionID]
+		if !scanned {
+			var err error
+			refs, err = lobCtx.snapshotLOBReferences(ctx, io, collectionID)
+			if err != nil {
+				logger.Warn(ctx, "defer LOB GC for collection with unreadable snapshot", mlog.Int64("collectionID", collectionID), mlog.Err(err))
+			}
+			byCollection[collectionID] = refs
+		}
+		if refs == nil || refs.files.Contain(extractLOBRelativePath(filePath)) {
+			continue
+		}
 		future := lobCtx.gc.Option.RemoveObjectPool.Submit(func() (struct{}, error) {
+			ctx, release, ok := lobCtx.gc.beginResourceGC(ctx, collectionID)
+			if !ok {
+				return struct{}{}, nil
+			}
+			defer release()
+			// AckAll may have published a snapshot since the manifest scan.
+			if sm := lobCtx.gc.Option.SnapshotMeta; sm != nil {
+				for id := range sm.CollectionSnapshots(collectionID) {
+					if _, scanned := refs.snapshots[id]; !scanned {
+						return struct{}{}, nil
+					}
+				}
+			}
 			if err := lobCtx.gc.Option.Cli.Remove(ctx, filePath); err != nil {
 				mlog.Warn(ctx, "failed to remove orphan LOB file",
 					mlog.String("filePath", filePath),
@@ -348,8 +410,9 @@ func isLOBFile(filePath string) bool {
 // extractLOBRelativePath extracts the relative path for LOB file comparison
 // This handles the case where LOB file paths in manifest might be stored differently
 func extractLOBRelativePath(fullPath string) string {
-	if idx := strings.Index(fullPath, "lobs/"); idx >= 0 {
-		return fullPath[idx:]
+	// The storage root itself may contain a directory named lobs.
+	if idx := strings.LastIndex(fullPath, "/lobs/"); idx >= 0 {
+		return fullPath[idx+1:]
 	}
 	return fullPath
 }
