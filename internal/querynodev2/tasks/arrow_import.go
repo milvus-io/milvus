@@ -74,7 +74,12 @@ func dataFrameFromArrowRecordBatch(rec arrow.Record, chunkSizes []int64) (*chain
 
 		var offset int64
 		for i, size := range chunkSizes {
-			chunks[i] = array.NewSlice(fullChunk, offset, offset+size)
+			if len(chunkSizes) == 1 {
+				fullChunk.Retain()
+				chunks[i] = fullChunk
+			} else {
+				chunks[i] = array.NewSlice(fullChunk, offset, offset+size)
+			}
 			if chunks[i].NullN() > 0 {
 				nullable = true
 			}

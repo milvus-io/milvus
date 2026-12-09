@@ -71,7 +71,7 @@ ReduceHelper::Initialize() {
 }
 
 void
-ReduceHelper::PreReduce() {
+ReduceHelper::PreReduce(bool fill_primary_key) {
     tracer::AutoSpan span =
         trace_ctx_ != nullptr
             ? tracer::AutoSpan("ReduceHelper::PreReduce", trace_ctx_, true)
@@ -91,7 +91,9 @@ ReduceHelper::PreReduce() {
         TruncateToRefineTopk();
         RefineDistances();
     }
-    FillPrimaryKey();
+    if (fill_primary_key) {
+        FillPrimaryKey();
+    }
 }
 
 bool
@@ -333,7 +335,7 @@ ReduceHelper::TruncateSearchResultForOneNQ(int64_t qi, int64_t topk) {
 
         bool
         operator<(const Cursor& rhs) const {
-            if (std::fabs(distance_ - rhs.distance_) >= EPSILON) {
+            if (distance_ != rhs.distance_) {
                 return distance_ < rhs.distance_;
             }
             return segment_index_ > rhs.segment_index_;

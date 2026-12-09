@@ -156,7 +156,7 @@ func (t *SearchTask) PreExecute() error {
 	return nil
 }
 
-func (t *SearchTask) Execute() error {
+func (t *SearchTask) Execute() (retErr error) {
 	if t.scheduleSpan != nil {
 		t.scheduleSpan.End()
 	}
@@ -295,7 +295,22 @@ func (t *SearchTask) Execute() error {
 	// side effect of resetting tr.last and would steal part of the span if we
 	// measured the reduce metric off tr.
 	reduceTR := timerecord.NewTimeRecorder("reduce")
+	defer func() {
+		if retErr == nil {
+			t.attributeStorageCost(results)
 
+			// Measure the full reduction, including materialization and encoding.
+			metrics.QueryNodeReduceLatency.WithLabelValues(
+				fmt.Sprint(t.GetNodeID()),
+				metrics.SearchLabel,
+				metrics.ReduceSegments,
+				metrics.BatchReduce).
+				Observe(float64(reduceTR.RecordSpan().Microseconds()) / 1000.0)
+		}
+	}()
+	if preparedChains.l0 == nil && preparedChains.l1 == nil && !searchReq.Plan().HasGroupBy() {
+		return t.executeFastReduce(searchReq, results, metricType, tr, relatedDataSize)
+	}
 	// Mutates results in place; must run before Arrow export.
 	allSearchCount, err := segcore.PrepareSearchResultsForExport(
 		t.ctx,
@@ -409,17 +424,7 @@ func (t *SearchTask) Execute() error {
 			}
 		}
 	}
-	t.attributeStorageCost(results)
 
-	// Reduce metric covers the full Go-reduce pipeline (Arrow export +
-	// heap merge + Late Materialization + proto marshal), aligned with the
-	// legacy C++ reduce-and-fill boundary so A/B comparisons are meaningful.
-	metrics.QueryNodeReduceLatency.WithLabelValues(
-		fmt.Sprint(t.GetNodeID()),
-		metrics.SearchLabel,
-		metrics.ReduceSegments,
-		metrics.BatchReduce).
-		Observe(float64(reduceTR.RecordSpan().Microseconds()) / 1000.0)
 	return nil
 }
 

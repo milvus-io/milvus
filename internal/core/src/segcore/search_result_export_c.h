@@ -111,6 +111,42 @@ PrepareSearchResultsForExport(CTraceContext c_trace,
                               int64_t* all_search_count,
                               void* cancellation_source);
 
+#define MILVUS_FAST_REDUCE_NONFINITE "$score contains non-finite value"
+
+// Caller supplies a zero-initialized result and releases it with FreeFastReduceResult.
+typedef struct {
+    int64_t all_search_count;
+    bool is_string_pk;
+    bool element_level;
+    bool has_target_entries;
+    int64_t total_nq;
+    int64_t total_rows;
+    int64_t* topks;
+    float* scores;
+    int64_t* int64_ids;
+    int64_t* str_id_offsets;
+    char* str_id_data;
+    int64_t str_id_data_len;
+    int64_t* element_indices;
+    int32_t* seg_indices;
+    int64_t* seg_offsets;
+} CFastReduceResult;
+
+CStatus
+ReduceSearchResultsFast(CTraceContext trace,
+                        CSearchPlan plan,
+                        CPlaceholderGroup placeholder_group,
+                        CSearchResult* results,
+                        int64_t num_segments,
+                        int64_t* slice_nqs,
+                        int64_t num_slices,
+                        int64_t* slice_topks,
+                        CFastReduceResult* out,
+                        void* cancellation_source);
+
+void
+FreeFastReduceResult(CFastReduceResult* out);
+
 // Read post-search metadata from a SearchResult in a single CGO call.
 // All four outputs are populated unconditionally:
 //   - has_group_by: true when the plan enabled group-by and the
