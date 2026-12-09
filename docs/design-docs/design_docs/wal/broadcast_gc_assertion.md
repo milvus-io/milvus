@@ -65,6 +65,14 @@ build pins before removing objects. Legacy snapshot creation and AckAll still
 wait for locally admitted index deletions to drain. The task-owned Broadcaster
 guard covers shard revision selection at AckOnce until publication.
 
+Partition-level LOB files can be shared by multiple segment revisions. For a
+collection with deletion candidates, LOB GC reads the manifest revisions in
+its published snapshots before taking a Guard. Under the collection Guard,
+each deletion checks for any SnapshotID published since that scan and defers
+to the next sweep if it finds one. An unreadable snapshot defers deletion for
+its collection. Import V3 job staging directories contain job-owned temporary
+objects. Their cleanup uses job liveness and the newest object modification time.
+
 ## Recovery and replication boundary
 
 AckAll publishes durable Snapshot metadata and its in-memory references before
@@ -74,3 +82,18 @@ still relies on WAL barriers and live DataView/checkpoint rules. Capture must
 sample metadata only after its Task Guard is ready. Strict guarantees require
 participating nodes to support this locking, barrier and AckOnce protocol;
 older GC binaries do not participate merely because the wire field is reused.
+
+## DataView pins and Snapshot GC
+
+A task's collection reservation protects source files while its DataView refs
+retain the exact per-shard versions, including parents retired after AckOnce.
+DataCoord reconciles its LoadableProjection before pinning. AckOnce verifies
+the selected bases against the same metadata read that freezes active L0 IDs.
+A failed capture releases the tentative pin. A successfully prepared checkpoint
+retains it across uncertain catalog writes.
+
+Pure V3 shards have no private capture objects. Legacy file descriptions for
+unversioned bases remain protected until formal Snapshot publication. MixCoord
+re-pins all retained versions before starting version GC. The task releases
+the references at durable TOMBSTONE, after durable Snapshot references take
+ownership. See [Snapshot cut and shard capture](snapshot.md).

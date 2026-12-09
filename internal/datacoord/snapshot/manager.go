@@ -47,6 +47,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -460,14 +461,14 @@ func (sm *Manager) CreateSnapshotWithID(
 	positions []*msgpb.MsgPosition,
 	snapshotID int64,
 ) (int64, error) {
-	return sm.createSnapshotWithID(ctx, collectionID, name, description, compactionProtectionSeconds, positions, snapshotID, nil)
+	return sm.createSnapshotWithID(ctx, collectionID, name, description, compactionProtectionSeconds, positions, snapshotID, nil, nil)
 }
 
-func (sm *Manager) CreateSnapshotFromCaptures(ctx context.Context, collectionID int64, name, description string, protectionSeconds int64, positions []*msgpb.MsgPosition, snapshotID int64, captures map[string]*datapb.SnapshotShardCapture) (int64, error) {
-	return sm.createSnapshotWithID(ctx, collectionID, name, description, protectionSeconds, positions, snapshotID, captures)
+func (sm *Manager) CreateSnapshotFromCaptures(ctx context.Context, collectionID int64, name, description string, protectionSeconds int64, positions []*msgpb.MsgPosition, snapshotID int64, captures map[string]*datapb.SnapshotShardCapture, versions map[string]*viewpb.DataVersion) (int64, error) {
+	return sm.createSnapshotWithID(ctx, collectionID, name, description, protectionSeconds, positions, snapshotID, captures, versions)
 }
 
-func (sm *Manager) createSnapshotWithID(ctx context.Context, collectionID int64, name, description string, compactionProtectionSeconds int64, positions []*msgpb.MsgPosition, snapshotID int64, captures map[string]*datapb.SnapshotShardCapture) (int64, error) {
+func (sm *Manager) createSnapshotWithID(ctx context.Context, collectionID int64, name, description string, compactionProtectionSeconds int64, positions []*msgpb.MsgPosition, snapshotID int64, captures map[string]*datapb.SnapshotShardCapture, versions map[string]*viewpb.DataVersion) (int64, error) {
 	// Lock to prevent TOCTOU race on snapshot name uniqueness check
 	sm.createSnapshotLocks.Lock(collectionID)
 	defer sm.createSnapshotLocks.Unlock(collectionID)
@@ -483,7 +484,7 @@ func (sm *Manager) createSnapshotWithID(ctx context.Context, collectionID int64,
 	if existing, err := sm.snapshotMeta.GetSnapshot(ctx, collectionID, name); err == nil {
 		if snapshotID != 0 {
 			if existing.GetId() == snapshotID {
-				if captures != nil {
+				if hasCaptureObjects(captures) {
 					return snapshotID, sm.snapshotMeta.releaseCaptures(ctx, snapshotID)
 				}
 				return snapshotID, nil
@@ -538,7 +539,7 @@ func (sm *Manager) createSnapshotWithID(ctx context.Context, collectionID int64,
 	var snapshotData *snapshotstorage.SnapshotData
 	var err error
 	if captures != nil {
-		snapshotData, err = sm.snapshotMeta.assembleCaptures(ctx, collectionID, snapshotID, positions, captures)
+		snapshotData, err = sm.assembleCaptures(ctx, collectionID, snapshotID, positions, captures, versions)
 		if err == nil {
 			err = sm.handler.(shardSnapshotGenerator).PopulateSnapshotMetadata(ctx, snapshotData)
 		}
@@ -567,7 +568,7 @@ func (sm *Manager) createSnapshotWithID(ctx context.Context, collectionID int64,
 	}
 
 	mlog.Info(context.TODO(), "snapshot created successfully", mlog.Int64("snapshotID", snapshotID))
-	if captures != nil {
+	if hasCaptureObjects(captures) {
 		return snapshotID, sm.snapshotMeta.releaseCaptures(ctx, snapshotID)
 	}
 	return snapshotID, nil

@@ -53,3 +53,28 @@ func (s *Server) missingDataViewError(ctx context.Context, collectionID int64) e
 	}
 	return merr.WrapErrServiceNotReadyMsg("collection %d DataView is not published", collectionID)
 }
+
+// PinLatest reconciles pending compactions under the collection DataView lock.
+func (s *Server) PinLatest(ctx context.Context, collectionID int64) (*viewpb.DataVersion, func(), error) {
+	ref, err := s.refreshImportDataView(ctx, collectionID)
+	if err != nil {
+		return nil, nil, err
+	}
+	return ref.Version(), ref.Deref, nil
+}
+
+// PinExact restores the reference before GC starts. A confirmed drop has no remaining data.
+func (s *Server) PinExact(ctx context.Context, collectionID int64, version *viewpb.DataVersion) (func(), error) {
+	ref, err := s.dataViewManager.Get(ctx, collectionID, version)
+	if err != nil {
+		return nil, err
+	}
+	if ref != nil {
+		return ref.Deref, nil
+	}
+	dropped, err := s.collectionDropped(ctx, collectionID)
+	if err != nil || dropped {
+		return nil, err
+	}
+	return nil, merr.WrapErrDataIntegrityMsg("collection %d missing anchored DataView %v", collectionID, version)
+}

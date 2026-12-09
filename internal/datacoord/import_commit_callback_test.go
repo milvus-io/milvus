@@ -18,6 +18,7 @@ package datacoord
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/bytedance/mockey"
@@ -607,11 +608,23 @@ func TestImportCommitCallbackRejectsTimestampBeforeRows(t *testing.T) {
 	err := server.ddl.CommitImportV2AckCallback(context.Background(), result)
 	require.ErrorIs(t, err, merr.ErrImportSysFailed)
 	require.Zero(t, checks, "the demand check starts only after the import publishes")
-	require.Equal(t, internalpb.ImportJobState_Committing, server.importMeta.GetJob(context.Background(), 1).GetState())
-	for _, id := range []int64{10, 11, 20} {
-		segment := server.meta.GetSegment(context.Background(), id)
+	job := server.importMeta.GetJob(t.Context(), 1)
+	require.Equal(t, internalpb.ImportJobState_Committing, job.GetState())
+	require.NotContains(t, job.GetCommittedVchannels(), "v1")
+	for _, id := range []int64{10, 11} {
+		segment := server.meta.GetSegment(t.Context(), id)
 		require.True(t, segment.GetIsImporting())
 		require.Zero(t, segment.GetCommitTimestamp())
+	}
+	// AckAll reconciles independently committed shards in map order. The valid
+	// shard may already be durable when the invalid shard rejects its cut.
+	valid := server.meta.GetSegment(t.Context(), 20)
+	if slices.Contains(job.GetCommittedVchannels(), "v2") {
+		require.False(t, valid.GetIsImporting())
+		require.Equal(t, result.Results["v2"].TimeTick, valid.GetCommitTimestamp())
+	} else {
+		require.True(t, valid.GetIsImporting())
+		require.Zero(t, valid.GetCommitTimestamp())
 	}
 }
 

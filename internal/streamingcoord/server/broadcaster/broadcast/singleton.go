@@ -108,3 +108,12 @@ func TryAcquireResourceKeys(ctx context.Context, keys ...message.ResourceKey) (b
 	}
 	return singleton.Get().TryAcquireResourceKeys(ctx, keys...)
 }
+
+// AttachDataViewAnchor restores broadcast references before DataCoord starts GC.
+func AttachDataViewAnchor(ctx context.Context, anchor broadcaster.DataViewAnchor) error {
+	b, err := GetWithContext(ctx)
+	if err != nil {
+		return err
+	}
+	return b.AttachDataViewAnchor(ctx, anchor)
+}

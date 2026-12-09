@@ -19,3 +19,7 @@ func (m *MockBroadcaster) AcquireResourceKeys(context.Context, ...message.Resour
 func (m *MockBroadcaster) TryAcquireResourceKeys(context.Context, ...message.ResourceKey) (broadcaster.Guard, error) {
 	return nil, merr.ErrServiceNotReady
 }
+
+func (*MockBroadcaster) AttachDataViewAnchor(context.Context, broadcaster.DataViewAnchor) error {
+	return merr.ErrServiceUnimplemented
+}

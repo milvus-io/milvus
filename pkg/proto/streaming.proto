@@ -119,6 +119,7 @@ message AckedCheckpoint {
     uint64 time_tick = 3; // the time tick of the message that has been acked.
     // Local AckOnce result, committed atomically with this checkpoint.
     google.protobuf.Any ack_once_meta = 4;
+    view.DataVersion ack_data_version = 5; // Local pinned version, committed with the ACK.
 }
 
 //
