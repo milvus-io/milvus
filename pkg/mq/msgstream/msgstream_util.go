@@ -17,6 +17,7 @@
 package msgstream
 
 import (
+	"context"
 	"fmt"
 	"strconv"
 
@@ -26,10 +27,17 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	pcommon "github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mq/common"
+	rmqserver "github.com/milvus-io/milvus/pkg/v3/mq/mqimpl/rocksmq/server"
 	kafkamqwrapper "github.com/milvus-io/milvus/pkg/v3/mq/msgstream/mqwrapper/kafka"
 	pulsarmqwrapper "github.com/milvus-io/milvus/pkg/v3/mq/msgstream/mqwrapper/pulsar"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
+
+// RocksmqHealthCheck probes the process-local RocksMQ instance and its
+// configured storage path without opening a second database handle.
+func RocksmqHealthCheck(ctx context.Context, clusterStatus *pcommon.MQClusterStatus) {
+	clusterStatus.ClusterStatus = rmqserver.HealthCheck(ctx, paramtable.Get().RocksmqCfg.Path.GetValue())
+}
 
 // PulsarHealthCheck Perform a health check by retrieving cluster metadata
 func PulsarHealthCheck(clusterStatus *pcommon.MQClusterStatus) {

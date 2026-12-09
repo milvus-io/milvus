@@ -193,6 +193,12 @@ func (kv *RocksdbKV) HasPrefix(ctx context.Context, prefix string) (bool, error)
 	if kv.DB == nil {
 		return false, merr.WrapErrServiceInternalMsg("rocksdb instance is nil when check if has prefix %s", prefix)
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 
 	option := gorocksdb.NewDefaultReadOptions()
 	defer option.Destroy()
@@ -200,6 +206,12 @@ func (kv *RocksdbKV) HasPrefix(ctx context.Context, prefix string) (bool, error)
 	defer iter.Close()
 
 	iter.Seek([]byte(prefix))
+	if err := iter.Err(); err != nil {
+		return false, err
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	return iter.Valid(), nil
 }
 

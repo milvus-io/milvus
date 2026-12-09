@@ -13,6 +13,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/mq/msgstream"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
+	wpimpl "github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/wp"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -115,29 +116,37 @@ func (f *DefaultFactory) initMQ(standalone bool, params *paramtable.ComponentPar
 
 // Select valid mq if mq type is default.
 func mustSelectMQType(standalone bool, mqType string, enable mqEnable) string {
+	selected, err := selectMQType(standalone, mqType, enable)
+	if err != nil {
+		panic(err)
+	}
+	return selected
+}
+
+func selectMQType(standalone bool, mqType string, enable mqEnable) (string, error) {
 	if mqType != mqTypeDefault {
 		if err := validateMQType(standalone, mqType); err != nil {
-			panic(err)
+			return "", err
 		}
-		return mqType
+		return mqType, nil
 	}
 
 	if standalone {
 		if enable.Rocksmq {
-			return mqTypeRocksmq
+			return mqTypeRocksmq, nil
 		}
 	}
 	if enable.Pulsar {
-		return mqTypePulsar
+		return mqTypePulsar, nil
 	}
 	if enable.Kafka {
-		return mqTypeKafka
+		return mqTypeKafka, nil
 	}
 	if enable.Woodpecker {
-		return mqTypeWoodpecker
+		return mqTypeWoodpecker, nil
 	}
 
-	panic(errors.Errorf("no available mq config found, %s, enable: %+v", mqType, enable))
+	return "", errors.Errorf("no available mq config found, %s, enable: %+v", mqType, enable)
 }
 
 // Validate mq type.
@@ -169,27 +178,37 @@ type Factory interface {
 	NewPersistentStorageChunkManager(ctx context.Context) (storage.ChunkManager, error)
 }
 
-func HealthCheck(mqType string) *common.MQClusterStatus {
+func HealthCheck(ctx context.Context, mqType string) *common.MQClusterStatus {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	clusterStatus := &common.MQClusterStatus{MqType: mqType}
 	if mqType == mqTypeDefault {
 		// "default" is a placeholder meaning "auto-select by enabled MQs"; resolve
-		// it to the concrete type before probing. The same resolution already
-		// succeeded at factory init, so it cannot panic here on a running node.
+		// it to the concrete type before probing. Health reporting must remain a
+		// status response even if the configuration is incomplete.
 		params := paramtable.Get()
-		mqType = mustSelectMQType(paramtable.GetRole() == typeutil.StandaloneRole, mqType,
+		selected, err := selectMQType(paramtable.GetRole() == typeutil.StandaloneRole, mqType,
 			mqEnable{params.RocksmqEnable(), params.PulsarEnable(), params.KafkaEnable(), params.WoodpeckerEnable()})
+		if err != nil {
+			clusterStatus.Reason = err.Error()
+			return clusterStatus
+		}
+		mqType = selected
 	}
-	clusterStatus := &common.MQClusterStatus{MqType: mqType}
+	clusterStatus.MqType = mqType
 	switch mqType {
 	case mqTypeRocksmq:
-		// TODO: implement health checker for rocks mq
-		clusterStatus.Health = true
+		msgstream.RocksmqHealthCheck(ctx, clusterStatus)
 	case mqTypePulsar:
 		msgstream.PulsarHealthCheck(clusterStatus)
 	case mqTypeKafka:
 		msgstream.KafkaHealthCheck(clusterStatus)
 	case mqTypeWoodpecker:
-		// TODO: implement health checker for woodpecker
-		clusterStatus.Health = true
+		wpimpl.HealthCheck(ctx, clusterStatus)
+	default:
+		clusterStatus.Reason = "unsupported message queue type"
 	}
 	return clusterStatus
 }

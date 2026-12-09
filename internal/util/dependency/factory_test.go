@@ -1,6 +1,7 @@
 package dependency
 
 import (
+	"context"
 	"testing"
 
 	"github.com/bytedance/mockey"
@@ -8,6 +9,7 @@ import (
 
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mq/msgstream"
+	wpimpl "github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/wp"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -82,37 +84,90 @@ func TestHealthCheck(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			// Probe implementations have their own tests; factory routing must not
-			// depend on whether a broker happens to be healthy on this host.
-			if tc.mqType == mqTypePulsar || tc.mqType == mqTypeKafka {
-				probe := msgstream.PulsarHealthCheck
-				if tc.mqType == mqTypeKafka {
-					probe = msgstream.KafkaHealthCheck
-				}
-				patched := mockey.Mock(probe).To(func(status *common.MQClusterStatus) {
+			// depend on whether a dependency happens to be healthy on this host.
+			if tc.mqType == mqTypeRocksmq {
+				patched := mockey.Mock(msgstream.RocksmqHealthCheck).To(func(_ context.Context, status *common.MQClusterStatus) {
+					assert.Equal(t, tc.mqType, status.MqType)
+					status.Health = tc.health
+				}).Build()
+				t.Cleanup(func() { patched.UnPatch() })
+				defer func() { assert.Equal(t, 1, patched.Times()) }()
+			} else if tc.mqType == mqTypePulsar {
+				patched := mockey.Mock(msgstream.PulsarHealthCheck).To(func(status *common.MQClusterStatus) {
+					assert.Equal(t, tc.mqType, status.MqType)
+					status.Health = tc.health
+				}).Build()
+				t.Cleanup(func() { patched.UnPatch() })
+				defer func() { assert.Equal(t, 1, patched.Times()) }()
+			} else if tc.mqType == mqTypeKafka {
+				patched := mockey.Mock(msgstream.KafkaHealthCheck).To(func(status *common.MQClusterStatus) {
+					assert.Equal(t, tc.mqType, status.MqType)
+					status.Health = tc.health
+				}).Build()
+				t.Cleanup(func() { patched.UnPatch() })
+				defer func() { assert.Equal(t, 1, patched.Times()) }()
+			} else if tc.mqType == mqTypeWoodpecker {
+				patched := mockey.Mock(wpimpl.HealthCheck).To(func(_ context.Context, status *common.MQClusterStatus) {
 					assert.Equal(t, tc.mqType, status.MqType)
 					status.Health = tc.health
 				}).Build()
 				t.Cleanup(func() { patched.UnPatch() })
 				defer func() { assert.Equal(t, 1, patched.Times()) }()
 			}
-			status := HealthCheck(tc.mqType)
+			status := HealthCheck(context.Background(), tc.mqType)
 			assert.Equal(t, tc.mqType, status.MqType)
 			assert.Equal(t, tc.health, status.Health)
+			if tc.mqType == "invalidType" {
+				assert.NotEmpty(t, status.Reason)
+			}
 		})
 	}
+}
+
+func TestHealthCheckDefaultConfigurationFailureDoesNotPanic(t *testing.T) {
+	params := paramtable.Get()
+	oldRocksmq := params.RocksmqCfg.Path.SwapTempValue("")
+	oldPulsar := params.PulsarCfg.Address.SwapTempValue("")
+	oldKafka := params.KafkaCfg.Address.SwapTempValue("")
+	oldWoodpecker := params.WoodpeckerCfg.MetaPrefix.SwapTempValue("")
+	t.Cleanup(func() {
+		params.RocksmqCfg.Path.SwapTempValue(oldRocksmq)
+		params.PulsarCfg.Address.SwapTempValue(oldPulsar)
+		params.KafkaCfg.Address.SwapTempValue(oldKafka)
+		params.WoodpeckerCfg.MetaPrefix.SwapTempValue(oldWoodpecker)
+	})
+
+	status := HealthCheck(context.Background(), mqTypeDefault)
+	assert.False(t, status.Health)
+	assert.NotEmpty(t, status.Reason)
 }
 
 func TestHealthCheckResolvesDefaultMQType(t *testing.T) {
 	paramtable.Init()
 
-	status := HealthCheck(mqTypeDefault)
+	params := paramtable.Get()
+	expected := mustSelectMQType(paramtable.GetRole() == typeutil.StandaloneRole, mqTypeDefault,
+		mqEnable{params.RocksmqEnable(), params.PulsarEnable(), params.KafkaEnable(), params.WoodpeckerEnable()})
+	switch expected {
+	case mqTypeRocksmq:
+		patch := mockey.Mock(msgstream.RocksmqHealthCheck).To(func(context.Context, *common.MQClusterStatus) {}).Build()
+		t.Cleanup(patch.UnPatch)
+	case mqTypePulsar:
+		patch := mockey.Mock(msgstream.PulsarHealthCheck).To(func(*common.MQClusterStatus) {}).Build()
+		t.Cleanup(patch.UnPatch)
+	case mqTypeKafka:
+		patch := mockey.Mock(msgstream.KafkaHealthCheck).To(func(*common.MQClusterStatus) {}).Build()
+		t.Cleanup(patch.UnPatch)
+	case mqTypeWoodpecker:
+		patch := mockey.Mock(wpimpl.HealthCheck).To(func(context.Context, *common.MQClusterStatus) {}).Build()
+		t.Cleanup(patch.UnPatch)
+	}
+
+	status := HealthCheck(context.Background(), mqTypeDefault)
 
 	// "default" is a placeholder, not a real MQ type: it must be resolved to the
 	// actually-enabled MQ before probing, otherwise the status reports an unknown
 	// type with health=false forever (issue #51497).
 	assert.NotEqual(t, mqTypeDefault, status.MqType)
-	params := paramtable.Get()
-	expected := mustSelectMQType(paramtable.GetRole() == typeutil.StandaloneRole, mqTypeDefault,
-		mqEnable{params.RocksmqEnable(), params.PulsarEnable(), params.KafkaEnable(), params.WoodpeckerEnable()})
 	assert.Equal(t, expected, status.MqType)
 }
