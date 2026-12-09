@@ -2,7 +2,9 @@ package snapshot
 
 import (
 	"context"
+	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/bytedance/mockey"
@@ -19,6 +21,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -48,13 +51,13 @@ func captureFixture(t *testing.T) (*Manager, *datapb.SnapshotShardCapture) {
 
 func TestSnapshotCapturePersistedRecipeNeverRescans(t *testing.T) {
 	m, capture := captureFixture(t)
-	finished, err := m.CaptureSnapshotShard(t.Context(), capture)
+	finished, err := m.CaptureSnapshotShard(t.Context(), capture, nil)
 	require.NoError(t, err)
 	require.NotEmpty(t, finished.GetMetadataPath())
 	require.Empty(t, capture.GetMetadataPath())
 	m.handler.(*captureTestHandler).data.Segments[0].SegmentId = 999
 	captures := map[string]*datapb.SnapshotShardCapture{"v1": finished}
-	data, err := m.snapshotMeta.assembleCaptures(t.Context(), 1, 42, []*msgpb.MsgPosition{capture.LocalCut}, captures)
+	data, err := m.assembleCaptures(t.Context(), 1, 42, []*msgpb.MsgPosition{capture.LocalCut}, captures, nil)
 	require.NoError(t, err)
 	require.EqualValues(t, 10, data.Segments[0].GetSegmentId())
 	published := (*datapb.SnapshotInfo)(nil)
@@ -75,13 +78,13 @@ func TestSnapshotCapturePersistedRecipeNeverRescans(t *testing.T) {
 		return nil
 	}).Build()
 	defer save.UnPatch()
-	_, err = m.CreateSnapshotFromCaptures(t.Context(), 1, "snapshot", "description", 60, []*msgpb.MsgPosition{capture.LocalCut}, 42, captures)
+	_, err = m.CreateSnapshotFromCaptures(t.Context(), 1, "snapshot", "description", 60, []*msgpb.MsgPosition{capture.LocalCut}, 42, captures, nil)
 	require.ErrorIs(t, err, merr.ErrServiceUnavailable)
 	fail = false
-	_, err = m.CreateSnapshotFromCaptures(t.Context(), 1, "snapshot", "description", 60, []*msgpb.MsgPosition{capture.LocalCut}, 42, captures)
+	_, err = m.CreateSnapshotFromCaptures(t.Context(), 1, "snapshot", "description", 60, []*msgpb.MsgPosition{capture.LocalCut}, 42, captures, nil)
 	require.NoError(t, err)
 	// Descriptors are now gone; committed-ID replay must finish without rereading them.
-	_, err = m.CreateSnapshotFromCaptures(t.Context(), 1, "snapshot", "description", 60, []*msgpb.MsgPosition{capture.LocalCut}, 42, captures)
+	_, err = m.CreateSnapshotFromCaptures(t.Context(), 1, "snapshot", "description", 60, []*msgpb.MsgPosition{capture.LocalCut}, 42, captures, nil)
 	require.NoError(t, err)
 }
 
@@ -89,14 +92,14 @@ func TestSnapshotCaptureValidationAndFailures(t *testing.T) {
 	m, capture := captureFixture(t)
 	failure := merr.ErrServiceUnavailable
 	generate := mockey.Mock((*captureTestHandler).GenSnapshotShard).Return(nil, failure).Build()
-	_, err := m.CaptureSnapshotShard(t.Context(), capture)
+	_, err := m.CaptureSnapshotShard(t.Context(), capture, nil)
 	require.ErrorIs(t, err, failure)
 	generate.UnPatch()
 	write := mockey.Mock((*snapshotstorage.SnapshotWriter).SaveToRootWithSize).Return("", int64(0), failure).Build()
-	_, err = m.CaptureSnapshotShard(t.Context(), capture)
+	_, err = m.CaptureSnapshotShard(t.Context(), capture, nil)
 	require.ErrorIs(t, err, failure)
 	write.UnPatch()
-	finished, err := m.CaptureSnapshotShard(t.Context(), capture)
+	finished, err := m.CaptureSnapshotShard(t.Context(), capture, nil)
 	require.NoError(t, err)
 	positions := []*msgpb.MsgPosition{capture.LocalCut}
 	captures := map[string]*datapb.SnapshotShardCapture{"v1": finished}
@@ -106,14 +109,14 @@ func TestSnapshotCaptureValidationAndFailures(t *testing.T) {
 	}{
 		{positions, nil}, {nil, captures}, {append(positions, capture.LocalCut), captures}, {positions, map[string]*datapb.SnapshotShardCapture{"v1": capture}},
 	} {
-		_, err = m.snapshotMeta.assembleCaptures(t.Context(), 1, 42, tc.positions, tc.captures)
+		_, err = m.assembleCaptures(t.Context(), 1, 42, tc.positions, tc.captures, nil)
 		require.ErrorIs(t, err, merr.ErrDataIntegrity)
 	}
-	_, err = m.snapshotMeta.assembleCaptures(t.Context(), 2, 42, positions, captures)
+	_, err = m.assembleCaptures(t.Context(), 2, 42, positions, captures, nil)
 	require.ErrorIs(t, err, merr.ErrDataIntegrity)
 	missing := proto.Clone(finished).(*datapb.SnapshotShardCapture)
 	missing.MetadataPath += "missing"
-	_, err = m.snapshotMeta.assembleCaptures(t.Context(), 1, 42, positions, map[string]*datapb.SnapshotShardCapture{"v1": missing})
+	_, err = m.assembleCaptures(t.Context(), 1, 42, positions, map[string]*datapb.SnapshotShardCapture{"v1": missing}, nil)
 	require.Error(t, err)
 	second := proto.Clone(capture).(*datapb.SnapshotShardCapture)
 	second.Vchannel = "v2"
@@ -136,10 +139,10 @@ func TestSnapshotCaptureValidationAndFailures(t *testing.T) {
 	shardData.SegmentIDs = []int64{11}
 	shardData.IndexFilesFromManifest = true
 	shardData.BuildIDs = []int64{55, 56}
-	frozen, err := m.CaptureSnapshotShard(t.Context(), second)
+	frozen, err := m.CaptureSnapshotShard(t.Context(), second, nil)
 	require.NoError(t, err)
 	captures["v2"] = frozen
-	merged, err := m.snapshotMeta.assembleCaptures(t.Context(), 1, 42, append(positions, second.LocalCut), captures)
+	merged, err := m.assembleCaptures(t.Context(), 1, 42, append(positions, second.LocalCut), captures, nil)
 	require.NoError(t, err)
 	require.True(t, merged.IndexFilesFromManifest)
 	require.ElementsMatch(t, []int64{55, 56}, merged.BuildIDs)
@@ -177,26 +180,90 @@ func TestSnapshotCaptureValidationAndFailures(t *testing.T) {
 	}
 	require.ElementsMatch(t, []int64{55, 56}, builds)
 	m.handler.(*captureTestHandler).data.Collection.Schema.Name = "changed"
-	frozen, err = m.CaptureSnapshotShard(t.Context(), second)
+	frozen, err = m.CaptureSnapshotShard(t.Context(), second, nil)
 	require.NoError(t, err)
 	captures["v2"] = frozen
-	_, err = m.snapshotMeta.assembleCaptures(t.Context(), 1, 42, append(positions, second.LocalCut), captures)
+	_, err = m.assembleCaptures(t.Context(), 1, 42, append(positions, second.LocalCut), captures, nil)
 	require.NoError(t, err, "shard descriptors do not determine the final collection recipe")
 	require.NoError(t, m.snapshotMeta.releaseCaptures(t.Context(), 42))
 	m.snapshotMeta.SnapshotID2Info.Insert(42, &datapb.SnapshotInfo{Id: 42, CollectionId: 1, State: datapb.SnapshotState_SnapshotStateCommitted, ChannelSeekPositions: positions})
-	_, err = m.CaptureSnapshotShard(t.Context(), capture)
+	_, err = m.CaptureSnapshotShard(t.Context(), capture, nil)
 	require.NoError(t, err)
 	changed := proto.Clone(capture).(*datapb.SnapshotShardCapture)
 	changed.CollectionId = 2
-	_, err = m.CaptureSnapshotShard(t.Context(), changed)
+	_, err = m.CaptureSnapshotShard(t.Context(), changed, nil)
 	require.ErrorIs(t, err, merr.ErrDataIntegrity)
 	changed.CollectionId = 1
 	changed.LocalCut.Timestamp++
-	_, err = m.CaptureSnapshotShard(t.Context(), changed)
+	_, err = m.CaptureSnapshotShard(t.Context(), changed, nil)
 	require.ErrorIs(t, err, merr.ErrDataIntegrity)
 	m.snapshotMeta.SnapshotID2Info.Remove(42)
 	patch := mockey.Mock((*meta.CollectionInfo).IsCreated).Return(false).Build()
 	defer patch.UnPatch()
-	_, err = m.CaptureSnapshotShard(t.Context(), capture)
+	_, err = m.CaptureSnapshotShard(t.Context(), capture, nil)
 	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+}
+
+type anchoredCaptureHandler struct {
+	*captureTestHandler
+	unversioned bool
+	seen        map[string]*viewpb.DataVersion
+}
+
+func (h *anchoredCaptureHandler) CaptureDataViewShard(_ context.Context, c *datapb.SnapshotShardCapture, v *viewpb.DataVersion) (*snapshotstorage.SnapshotData, error) {
+	c.L0SegmentIds = []int64{9}
+	h.seen[c.Vchannel] = proto.CloneOf(v)
+	if h.unversioned {
+		return h.data, nil
+	}
+	return nil, nil
+}
+
+func (h *anchoredCaptureHandler) ReadDataViewShard(_ context.Context, c *datapb.SnapshotShardCapture, v *viewpb.DataVersion, data *snapshotstorage.SnapshotData) error {
+	if !proto.Equal(h.seen[c.Vchannel], v) {
+		return merr.ErrDataIntegrity
+	}
+	data.Segments = append(data.Segments, &datapb.SegmentDescription{SegmentId: 9, SegmentLevel: datapb.SegmentLevel_L0})
+	data.SegmentIDs = append(data.SegmentIDs, 9)
+	return nil
+}
+
+func TestSnapshotAnchorObjectLifetime(t *testing.T) {
+	for label, legacy := range map[string]bool{"pure V3": false, "mixed": true} {
+		t.Run(label, func(t *testing.T) {
+			m, c := captureFixture(t)
+			h := &anchoredCaptureHandler{captureTestHandler: m.handler.(*captureTestHandler), unversioned: legacy, seen: make(map[string]*viewpb.DataVersion)}
+			m.handler = h
+			v := &viewpb.DataVersion{CompactVersion: 7}
+			frozen, err := m.CaptureSnapshotShard(t.Context(), c, v)
+			require.NoError(t, err)
+			require.Equal(t, []int64{9}, frozen.L0SegmentIds)
+			require.Equal(t, legacy, frozen.MetadataPath != "")
+			metaRoot := m.snapshotMeta.captureRoot(42)
+			_, err = os.Stat(metaRoot)
+			if legacy {
+				require.NoError(t, err)
+			} else {
+				require.True(t, os.IsNotExist(err))
+			}
+			captures := map[string]*datapb.SnapshotShardCapture{"v1": frozen}
+			versions := map[string]*viewpb.DataVersion{"v1": v}
+			get := mockey.Mock((*SnapshotMeta).GetSnapshot).Return(nil, merr.ErrSnapshotNotFound).Build()
+			save := mockey.Mock((*SnapshotMeta).SaveSnapshot).To(func(_ *SnapshotMeta, _ context.Context, d *snapshotstorage.SnapshotData) error {
+				require.Contains(t, d.SegmentIDs, int64(9))
+				require.Equal(t, legacy, slices.Contains(d.SegmentIDs, int64(10)))
+				require.NotNil(t, d.Collection.GetSchema())
+				return nil
+			}).Build()
+			id, err := m.CreateSnapshotFromCaptures(t.Context(), 1, "test", "", 0, []*msgpb.MsgPosition{c.LocalCut}, 42, captures, versions)
+			get.UnPatch()
+			save.UnPatch()
+			require.NoError(t, err)
+			require.EqualValues(t, 42, id)
+			if legacy {
+				_, err = os.Stat(frozen.MetadataPath)
+				require.True(t, os.IsNotExist(err))
+			}
+		})
+	}
 }
