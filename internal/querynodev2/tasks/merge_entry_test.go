@@ -111,3 +111,79 @@ func TestMergeHeapScoreOrder(t *testing.T) {
 		}
 	}
 }
+
+func TestMergeHeapElementIndexTieBreak(t *testing.T) {
+	low := float32(0.042794593)
+	high := math.Nextafter32(low, float32(math.Inf(1)))
+
+	for _, stringPK := range []bool{false, true} {
+		for _, reverseInputs := range []bool{false, true} {
+			t.Run(fmt.Sprintf("stringPK=%v/reverse=%v", stringPK, reverseInputs), func(t *testing.T) {
+				pool := memory.NewCheckedAllocator(memory.NewGoAllocator())
+				t.Cleanup(func() { pool.AssertSize(t, 0) })
+
+				segIDs := [][]int64{{5, 5, 5}, {5, 5}}
+				segScores := [][]float32{{high, low, low}, {low, low}}
+				segElems := [][]int32{{4, 1, 3}, {0, 2}}
+
+				entries := make([]*mergeEntry, len(segIDs))
+				for i := range segIDs {
+					entry := &mergeEntry{}
+					scores := array.NewFloat32Builder(pool)
+					scores.AppendValues(segScores[i], nil)
+					entry.scoreArr = scores.NewFloat32Array()
+					scores.Release()
+					t.Cleanup(entry.scoreArr.Release)
+
+					elems := array.NewInt32Builder(pool)
+					elems.AppendValues(segElems[i], nil)
+					entry.elementIdx = elems.NewInt32Array()
+					elems.Release()
+					t.Cleanup(entry.elementIdx.Release)
+
+					if stringPK {
+						builder := array.NewStringBuilder(pool)
+						for _, id := range segIDs[i] {
+							builder.Append(fmt.Sprintf("%05d", id))
+						}
+						entry.idString = builder.NewStringArray()
+						builder.Release()
+						t.Cleanup(entry.idString.Release)
+					} else {
+						builder := array.NewInt64Builder(pool)
+						builder.AppendValues(segIDs[i], nil)
+						entry.idInt64 = builder.NewInt64Array()
+						builder.Release()
+						t.Cleanup(entry.idInt64.Release)
+					}
+					idx := i
+					if reverseInputs {
+						idx = len(entries) - 1 - i
+					}
+					entries[idx] = entry
+				}
+
+				var h heap.Interface = (*mergeHeapInt64Pk)(&entries)
+				if stringPK {
+					h = (*mergeHeapStringPk)(&entries)
+				}
+				heap.Init(h)
+
+				var gotScores []float32
+				var gotElems []int32
+				for h.Len() > 0 {
+					entry := entries[0]
+					gotScores = append(gotScores, entry.scoreVal())
+					gotElems = append(gotElems, entry.elementIndexVal())
+					if stringPK {
+						h.(*mergeHeapStringPk).advanceRoot()
+					} else {
+						h.(*mergeHeapInt64Pk).advanceRoot()
+					}
+				}
+				require.Equal(t, []float32{high, low, low, low, low}, gotScores)
+				require.Equal(t, []int32{4, 0, 1, 2, 3}, gotElems)
+			})
+		}
+	}
+}

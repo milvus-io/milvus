@@ -18,6 +18,7 @@ package dql
 
 import (
 	"context"
+	"math"
 	"testing"
 
 	"github.com/google/uuid"
@@ -415,6 +416,61 @@ func TestSearchIteratorV2CursorRoundTrip(t *testing.T) {
 			{Key: SearchIterBatchSizeKey, Value: "3"},
 		}, 0, true, 0, &topK, false)
 		assert.Error(t, err)
+	})
+
+	t.Run("malformed cursor payloads fail fast", func(t *testing.T) {
+		elemZero := int32(0)
+		cases := []struct {
+			name   string
+			cursor string
+		}{
+			{
+				name:   "NaN bound",
+				cursor: encodeSearchIterCursor(float32(math.NaN()), schemapb.DataType_Int64, true, int64ToBigEndianBytes(7), nil),
+			},
+			{
+				name:   "element index without pk",
+				cursor: encodeSearchIterCursor(1.0, schemapb.DataType_Int64, false, nil, &elemZero),
+			},
+			{
+				name:   "unsupported pk type",
+				cursor: encodeSearchIterCursor(1.0, schemapb.DataType_Float, true, int64ToBigEndianBytes(7), nil),
+			},
+			{
+				name:   "truncated int64 pk",
+				cursor: encodeSearchIterCursor(1.0, schemapb.DataType_Int64, true, []byte{1, 2, 3, 4}, nil),
+			},
+			{
+				name:   "oversized int64 pk",
+				cursor: encodeSearchIterCursor(1.0, schemapb.DataType_Int64, true, make([]byte, 9), nil),
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var topK int64
+				_, err := parseSearchIteratorV2Info([]*commonpb.KeyValuePair{
+					{Key: SearchIterV2Key, Value: "true"},
+					{Key: SearchIterIdKey, Value: iterID},
+					{Key: SearchIterCursorKey, Value: tc.cursor},
+					{Key: SearchIterBatchSizeKey, Value: "3"},
+				}, 0, true, 0, &topK, false)
+				assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+			})
+		}
+
+		// Empty String PK remains valid.
+		strCursor := encodeSearchIterCursor(0.25, schemapb.DataType_String, true, []byte{}, nil)
+		var topK int64
+		info, err := parseSearchIteratorV2Info([]*commonpb.KeyValuePair{
+			{Key: SearchIterV2Key, Value: "true"},
+			{Key: SearchIterIdKey, Value: iterID},
+			{Key: SearchIterCursorKey, Value: strCursor},
+			{Key: SearchIterBatchSizeKey, Value: "3"},
+		}, 0, true, 0, &topK, false)
+		require.NoError(t, err)
+		assert.NotNil(t, info.LastPrimaryKey)
+		assert.Empty(t, info.GetLastPrimaryKey())
+		assert.Equal(t, int32(schemapb.DataType_String), info.GetPrimaryKeyType())
 	})
 
 	t.Run("CompareSearchResultTieKey orders by pk then element index", func(t *testing.T) {

@@ -473,8 +473,14 @@ func decodeSearchIterCursor(cursor string) (bound float32, pkType schemapb.DataT
 		return 0, 0, false, nil, nil, false
 	}
 	bound = math.Float32frombits(binary.LittleEndian.Uint32(raw[:4]))
+	if math.IsNaN(float64(bound)) {
+		return 0, 0, false, nil, nil, false
+	}
 	flags := raw[4]
 	if flags&^(cursorFlagHasPK|cursorFlagHasElemIdx) != 0 {
+		return 0, 0, false, nil, nil, false
+	}
+	if flags&cursorFlagHasElemIdx != 0 && flags&cursorFlagHasPK == 0 {
 		return 0, 0, false, nil, nil, false
 	}
 	pkType = schemapb.DataType(raw[5])
@@ -490,6 +496,16 @@ func decodeSearchIterCursor(cursor string) (bound float32, pkType schemapb.DataT
 	if flags&cursorFlagHasPK != 0 {
 		hasPK = true
 		pkBytes = raw[pos:]
+		switch pkType {
+		case schemapb.DataType_Int64:
+			if len(pkBytes) != 8 {
+				return 0, 0, false, nil, nil, false
+			}
+		case schemapb.DataType_VarChar, schemapb.DataType_String:
+			// Empty string primary keys are valid.
+		default:
+			return 0, 0, false, nil, nil, false
+		}
 	} else if pos != len(raw) {
 		return 0, 0, false, nil, nil, false
 	}
