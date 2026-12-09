@@ -321,9 +321,16 @@ func prepareAlterSchemaAddField(coll *model.Collection, plan *schemautil.AlterSc
 	}
 
 	fieldSchema := plan.Field
+	if err := schemautil.RejectInternalFieldTypeParams(fieldSchema); err != nil {
+		return err
+	}
+	if err := schemautil.ValidateVarCharArrayTextMatch(fieldSchema); err != nil {
+		return err
+	}
 	if err := checkFieldSchema([]*schemapb.FieldSchema{fieldSchema}); err != nil {
 		return merr.Wrap(err, "failed to check field schema")
 	}
+	schemautil.MarkStructSubFieldTextMatch(fieldSchema)
 	if fieldSchema.GetDataType() == schemapb.DataType_Timestamptz {
 		timezone, exist := funcutil.TryGetAttrByKeyFromRepeatedKV(common.TimezoneKey, coll.Properties)
 		if !exist {
