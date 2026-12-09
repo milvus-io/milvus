@@ -83,8 +83,7 @@ using namespace milvus::segcore;
 
 namespace {
 
-// ScopedSegcoreConfigRestore does not cover asyncGrowingBuild, so tests that
-// pin the flag restore it themselves.
+// Explicitly overrides asyncGrowingBuild for the lifetime of a test scope.
 class ScopedAsyncGrowingBuild {
  public:
     ScopedAsyncGrowingBuild(SegcoreConfig& config, bool value)
@@ -2566,6 +2565,10 @@ TEST(GrowingIndexAsyncBuildTest, CatchupFailureDisablesIndexAfterFirstBuild) {
     EXPECT_EQ(catchup_calls.load(), 1);
     EXPECT_FALSE(
         segment_impl->get_indexing_record().SyncDataWithIndex(fixture.vec));
+    EXPECT_EQ(IndexedRowCount(segment_impl, fixture.vec), -1);
+    EXPECT_FALSE(segment_impl->get_indexing_record()
+                     .get_vec_field_indexing(fixture.vec)
+                     .has_raw_data());
 
     // kDisabled has no back edge: later inserts neither re-build nor publish.
     for (int i = 0; i < 2; i++) {
@@ -2633,7 +2636,7 @@ TEST(GrowingIndexAsyncBuildTest, CatchupDeadlineFallsBackToRawSearch) {
                           /*timeout_ms=*/120000));
     EXPECT_FALSE(
         segment_impl->get_indexing_record().SyncDataWithIndex(fixture.vec));
-    EXPECT_EQ(IndexedRowCount(segment_impl, fixture.vec), 0);
+    EXPECT_EQ(IndexedRowCount(segment_impl, fixture.vec), -1);
     EXPECT_DOUBLE_EQ(
         milvus::monitor::internal_core_growing_index_build_failures.Value(),
         build_failures_before)
@@ -4249,6 +4252,22 @@ TEST(GrowingIndexAsyncBuildTest,
         EXPECT_EQ(vec_idx.get_async_pending_upto_for_test(),
                   watermark_at_publish);
         EXPECT_EQ(IndexedRowCount(impl, fixture.vec), 26500);
+
+        // AppendSegmentIndexSparse path (FieldData load)
+        constexpr int64_t load_rows = 500;
+        auto load_batch = DataGen(fixture.schema, load_rows, 45);
+        auto sparse_proto = load_batch.get_col(fixture.vec);
+        auto sparse_field_data = CreateFieldDataFromDataArray(
+            load_rows, sparse_proto.get(), (*fixture.schema)[fixture.vec]);
+        auto load_offset = segment->PreInsert(load_rows);
+        impl->load_field_data_common(fixture.vec,
+                                     load_offset,
+                                     {sparse_field_data},
+                                     fixture.pk,
+                                     load_rows);
+        EXPECT_EQ(vec_idx.get_async_pending_upto_for_test(),
+                  watermark_at_publish);
+        EXPECT_EQ(IndexedRowCount(impl, fixture.vec), 27000);
     }
 
     // 3. kDisabled: post-failure appends also skip catch-up watermark updates.
@@ -4287,6 +4306,155 @@ TEST(GrowingIndexAsyncBuildTest,
         InsertAsyncBatch(segment.get(), fixture.schema, 2000, 66);
         EXPECT_EQ(vec_idx.get_async_pending_upto_for_test(),
                   watermark_at_disable);
+        EXPECT_EQ(IndexedRowCount(impl, fixture.vec), -1);
         EXPECT_EQ(segment->get_row_count(), 27000);
     }
+}
+
+// Regression for growing recovery after AddCollectionField adds a nullable
+// vector field: Load() backfills [0, N) null rows via FillAbsentFields ->
+// fill_empty_field before WAL replay resumes Insert at offset N. The backfill
+// must advance raw_ready_ across [0, N) so subsequent inserts do not stay
+// permanently stuck behind a [0, N) watermark hole in kNotBuilt.
+TEST(GrowingIndexAsyncBuildTest,
+     BackfilledNullableVectorBuildsAsynchronouslyAfterLoad) {
+    auto& config = SegcoreConfig::default_config();
+    ScopedSegcoreConfigRestore config_restore(config);
+    ScopedAsyncGrowingBuild async_build(config, true);
+    ApplyAsyncBuildConfig(config);
+
+    auto fixture =
+        MakeAsyncBuildFixture(DataType::VECTOR_FLOAT,
+                              knowhere::IndexEnum::INDEX_FAISS_IVFFLAT,
+                              knowhere::metric::L2,
+                              /*nullable=*/true,
+                              /*max_index_row_count=*/100000);
+
+    constexpr int64_t backfilled_rows = 256;
+    auto historical = DataGen(fixture.schema, backfilled_rows, 7);
+    auto segment = CreateGrowingWithFieldDataLoaded(fixture.schema,
+                                                    fixture.meta,
+                                                    config,
+                                                    historical,
+                                                    /*with_mmap=*/false,
+                                                    {fixture.vec.get()});
+    auto* impl = dynamic_cast<SegmentGrowingImpl*>(segment.get());
+    ASSERT_NE(impl, nullptr);
+
+    impl->FillAbsentFields();
+
+    const auto& vec_idx =
+        impl->get_indexing_record().get_vec_field_indexing(fixture.vec);
+    EXPECT_EQ(vec_idx.get_growing_index_state(),
+              VectorFieldIndexing::GrowingIndexState::kNotBuilt);
+    EXPECT_EQ(vec_idx.get_async_pending_upto_for_test(), backfilled_rows);
+
+    // DataGen marks 50% of rows valid; 3 * 8000 = 24000 logical rows produce
+    // 12000 valid vectors, crossing build_threshold (10000) starting at offset
+    // `backfilled_rows`.
+    constexpr int64_t per_batch = 8000;
+    constexpr int64_t n_batch = 3;
+    for (int64_t i = 0; i < n_batch; ++i) {
+        InsertAsyncBatch(segment.get(), fixture.schema, per_batch, 91 + i);
+    }
+
+    ASSERT_TRUE(WaitSynced(impl, fixture.vec, /*timeout_ms=*/60000));
+    EXPECT_TRUE(impl->get_indexing_record().SyncDataWithIndex(fixture.vec));
+    EXPECT_EQ(IndexedRowCount(impl, fixture.vec), n_batch * (per_batch / 2));
+
+    auto pinned = vec_idx.get_segment_indexing();
+    auto* vec_index = dynamic_cast<index::VectorIndex*>(pinned.get());
+    ASSERT_NE(vec_index, nullptr);
+    EXPECT_EQ(vec_index->GetLogicalCount(),
+              backfilled_rows + n_batch * per_batch);
+
+    // Post-sync batch and read verification across both the backfilled prefix
+    // and the indexed tail.
+    InsertAsyncBatch(segment.get(), fixture.schema, per_batch, 99);
+    EXPECT_EQ(IndexedRowCount(impl, fixture.vec),
+              (n_batch + 1) * (per_batch / 2));
+    EXPECT_EQ(vec_index->GetLogicalCount(),
+              backfilled_rows + (n_batch + 1) * per_batch);
+
+    const int64_t null_offsets[] = {0, backfilled_rows - 1};
+    auto backfilled =
+        impl->bulk_subscript(nullptr, fixture.vec, null_offsets, 2);
+    const auto& backfilled_valid = GetFieldDataRowValidData(*backfilled);
+    ASSERT_EQ(backfilled_valid.size(), 2);
+    EXPECT_FALSE(backfilled_valid[0]);
+    EXPECT_FALSE(backfilled_valid[1]);
+
+    auto plan = milvus::query::CreateSearchPlanByExpr(
+        fixture.schema, fixture.plan_str.data(), fixture.plan_str.size());
+    auto ph_group =
+        MakeAsyncPlaceholders(DataType::VECTOR_FLOAT, plan.get(), 3);
+    auto sr = segment->Search(plan.get(), ph_group.get(), 1000000);
+    EXPECT_EQ(sr->total_nq_, 3);
+    EXPECT_EQ(sr->seg_offsets_.size(), 3 * 5);
+}
+
+// An unclosed PreInsert reservation hole below a higher completed batch must
+// back off between repeated finalize deferrals instead of tight-spinning on
+// append_mutex_ until the catch-up deadline expires.
+TEST(GrowingIndexAsyncBuildTest, UnclosedReservationHoleBacksOffUntilDeadline) {
+    auto& config = SegcoreConfig::default_config();
+    ScopedSegcoreConfigRestore config_restore(config);
+    ScopedAsyncGrowingBuild async_build(config, true);
+    ScopedAsyncGrowingCatchupPolicy catchup_policy(
+        config, /*finalize_budget_ms=*/20, /*catchup_deadline_ms=*/80);
+    ApplyAsyncBuildConfig(config);
+
+    std::atomic<bool> build_done{false};
+    std::atomic<bool> release_after_build{false};
+    std::atomic<int> finalize_attempts{0};
+    ScopedBuildHook hook([&](VectorFieldIndexing::GrowingBuildPhase phase) {
+        if (phase == VectorFieldIndexing::GrowingBuildPhase::kAfterBuild) {
+            build_done.store(true);
+            while (!release_after_build.load()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            return;
+        }
+        if (phase == VectorFieldIndexing::GrowingBuildPhase::kBeforeFinalize) {
+            finalize_attempts.fetch_add(1);
+        }
+    });
+
+    auto fixture =
+        MakeAsyncBuildFixture(DataType::VECTOR_FLOAT,
+                              knowhere::IndexEnum::INDEX_FAISS_IVFFLAT,
+                              knowhere::metric::L2,
+                              /*nullable=*/false);
+    auto segment = CreateGrowingSegment(fixture.schema, fixture.meta);
+    ScopedFlagOnExit release_on_exit(release_after_build);
+    auto* impl = dynamic_cast<SegmentGrowingImpl*>(segment.get());
+    ASSERT_NE(impl, nullptr);
+
+    InsertAsyncBatch(
+        segment.get(), fixture.schema, kAsyncBuildThreshold, /*seed=*/42);
+    ASSERT_TRUE(WaitFlag(build_done, /*timeout_ms=*/60000));
+
+    // Leave low_offset permanently uncommitted (simulating an Insert throwing
+    // after PreInsert) while a higher offset completes.
+    constexpr int64_t batch_rows = 1000;
+    auto low_offset = segment->PreInsert(batch_rows);
+    auto high_offset = segment->PreInsert(batch_rows);
+    ASSERT_EQ(low_offset + batch_rows, high_offset);
+    auto high_data = DataGen(fixture.schema, batch_rows, /*seed=*/100000);
+    segment->Insert(high_offset,
+                    batch_rows,
+                    high_data.row_ids_.data(),
+                    high_data.timestamps_.data(),
+                    high_data.raw_);
+
+    release_after_build.store(true);
+    ASSERT_TRUE(WaitState(impl,
+                          fixture.vec,
+                          VectorFieldIndexing::GrowingIndexState::kDisabled,
+                          /*timeout_ms=*/30000));
+    EXPECT_EQ(IndexedRowCount(impl, fixture.vec), -1);
+    // With a 1ms sleep on repeated_hole_spin across an 80ms deadline, finalize
+    // checks stay O(tens) instead of tens of thousands of tight yield spins.
+    EXPECT_GE(finalize_attempts.load(), 2);
+    EXPECT_LT(finalize_attempts.load(), 1000);
 }

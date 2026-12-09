@@ -467,6 +467,7 @@ VectorFieldIndexing::GetDataFromIndex(const int64_t* seg_offsets,
                                       int64_t count,
                                       int64_t element_size,
                                       void* output) {
+    AssertInfo(index_ != nullptr, "vector index is unavailable");
     auto ids_ds = std::make_shared<knowhere::DataSet>();
     ids_ds->SetRows(count);
     ids_ds->SetDim(1);
@@ -1062,28 +1063,18 @@ VectorFieldIndexing::BuildAsync(const VectorBase* field_raw_data,
                 reason);
             return;
         }
-        // Prepare a fresh empty shell before taking append_mutex_ so swapping
-        // out the half-built index neither stalls concurrent inserts nor
-        // leaves readers/tests observing kDisabled before index_ and metrics
-        // reach their terminal post-failure state.
-        std::unique_ptr<index::VectorIndex> replacement;
-        bool replacement_ready = false;
-        try {
-            replacement = make_empty_index(get_data_type(), field_raw_data);
-            replacement_ready = true;
-        } catch (...) {
-        }
-
+        // Unconditionally release the half-built index under append_mutex_ and
+        // destroy it outside the lock so failure teardown never depends on a
+        // fresh heap allocation (e.g. under OOM) and never leaves readers
+        // observing kDisabled before index_ and metrics reach terminal state.
         std::unique_ptr<index::VectorIndex> retired;
         {
             std::lock_guard<std::mutex> lock(append_mutex_);
             built_.store(false);
             sync_with_index_.store(false);
             index_cur_.store(0);
-            if (replacement_ready) {
-                retired = std::move(index_);
-                index_ = std::move(replacement);
-            }
+            index_unavailable_.store(true, std::memory_order_release);
+            retired = std::move(index_);
             try {
                 if (kind == FailureKind::kDeadline) {
                     milvus::monitor::
@@ -1107,12 +1098,6 @@ VectorFieldIndexing::BuildAsync(const VectorBase* field_raw_data,
                     "index for this field, falling back to brute-force scan "
                     "permanently: {}",
                     reason);
-            }
-            if (!replacement_ready) {
-                LOG_WARN(
-                    "failed to release the half-built growing index after a "
-                    "build failure; the index is disabled and its memory is "
-                    "held until the segment is dropped");
             }
         } catch (...) {
         }
@@ -1334,11 +1319,22 @@ VectorFieldIndexing::CatchUp(const VectorBase* field_raw_data) {
                     lock_wait_ms,
                     ElapsedMs(catchup_start));
             }
-            if (ElapsedMs(catchup_start) >= async_catchup_deadline_ms_) {
+            const double elapsed_ms = ElapsedMs(catchup_start);
+            if (elapsed_ms >= async_catchup_deadline_ms_) {
                 throw_deadline(logical_gap, frozen_gap, frozen_estimate_ms);
             }
             if (has_disjoint_tail && logical_gap == 0) {
-                std::this_thread::yield();
+                if (repeated_hole_spin) {
+                    const auto remaining_us = std::max<int64_t>(
+                        1,
+                        static_cast<int64_t>(
+                            (async_catchup_deadline_ms_ - elapsed_ms) *
+                            1000.0));
+                    std::this_thread::sleep_for(std::chrono::microseconds(
+                        std::min<int64_t>(1000, remaining_us)));
+                } else {
+                    std::this_thread::yield();
+                }
             }
             continue;
         }
@@ -1542,7 +1538,8 @@ VectorFieldIndexing::sync_data_with_index() const {
 
 bool
 VectorFieldIndexing::has_raw_data() const {
-    return !index_unavailable_.load() &&
+    return !index_unavailable_.load(std::memory_order_acquire) &&
+           index_ != nullptr &&
            config_->GetIndexType() !=
                knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR &&
            index_->HasRawData();

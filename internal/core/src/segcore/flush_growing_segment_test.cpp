@@ -42,9 +42,8 @@ using namespace milvus::segcore;
 
 namespace {
 
-// ScopedSegcoreConfigRestore does not cover asyncGrowingBuild. Cases that
-// require the interim index to have taken over raw data by the time Insert
-// returns pin the synchronous build path with this guard.
+// Cases that require the interim index to have taken over raw data by the time
+// Insert returns pin the synchronous build path explicitly with this guard.
 class ScopedSyncGrowingBuild {
  public:
     explicit ScopedSyncGrowingBuild(SegcoreConfig& config)

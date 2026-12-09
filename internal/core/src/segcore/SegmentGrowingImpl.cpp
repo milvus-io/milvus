@@ -3921,6 +3921,11 @@ SegmentGrowingImpl::fill_empty_field(const FieldMeta& field_meta) {
             filled, missing, data.get(), field_meta);
     }
     column->set_data_raw(filled, missing, data.get(), field_meta);
+    if (segcore_config_.get_enable_interim_segment_index() &&
+        field_meta.is_vector()) {
+        indexing_record_.AppendingIndex(
+            filled, missing, field_id, data.get(), insert_record_, field_meta);
+    }
 
     // Backfilled GEOMETRY rows must reach the cache too. Once ANY cache entry
     // exists for a field, the filter path takes the cache branch exclusively
