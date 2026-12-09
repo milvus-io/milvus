@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "common/Array.h"
+#include "exec/expression/UpdatedFieldBatch.h"
 #include "common/StructElementOffsets.h"
 #include "common/FeatureBits.h"
 #include "common/FieldDataInterface.h"
@@ -572,6 +573,11 @@ class Expr : public std::enable_shared_from_this<Expr> {
     virtual double
     PrefetchWaitMicros() const;
 
+    // The compiler binds the same query timestamp to every leaf before prefetch.
+    virtual void
+    SetQueryTimestamp(Timestamp timestamp) {
+    }
+
     // Bind the request-scoped sealed read snapshot to this expression.
     // Called right after construction by the expression compiler; the pointer
     // is borrowed from the owning QueryContext and stays valid for the whole
@@ -647,6 +653,117 @@ class SegmentExpr : public Expr {
     }
 
     virtual ~SegmentExpr();
+
+    void
+    SetQueryTimestamp(Timestamp timestamp) override {
+        const auto& records = segment_->GetUpdatesRecord();
+        if (records.Stats(field_id_).entries) {
+            skip_view_ = {};
+            update_reader_.emplace(segcore::UpdateReadBinding{
+                records, field_id_, timestamp, field_type_, is_nullable_});
+        }
+    }
+
+    bool
+    HasUpdates() const {
+        return update_reader_.has_value();
+    }
+
+    bool
+    IsCacheable() const override {
+        return !HasUpdates() && Expr::IsCacheable();
+    }
+
+    // Keep native index selection and wrap its results with TS-vector correction.
+    // Arithmetic has no value-oriented predicate to issue to the scalar
+    // index. An index-only field still has its native batch value reader.
+    void
+    SelectUpdatedValuePath() {
+        if (!has_field_data_at_init_)
+            updated_base_lookup_.emplace(
+                segment_, op_ctx_, field_id_, field_type_, active_count_);
+        exec_path_ = ExprExecPath::RawData;
+    }
+
+    template <typename T, typename FUNC, typename... Args>
+    int64_t
+    EvaluateUpdatedValueBatch(FUNC& eval,
+                              OffsetVector* input,
+                              TargetBitmapView res,
+                              TargetBitmapView valid,
+                              const TargetBitmapView* mask,
+                              const Args&... args) {
+        if constexpr (std::is_integral_v<T> || std::is_same_v<T, std::string> ||
+                      std::is_same_v<T, std::string_view>) {
+            if (updated_base_lookup_ && updated_base_lookup_->HasReader()) {
+                using Source =
+                    std::conditional_t<std::is_same_v<T, std::string>,
+                                       std::string_view,
+                                       T>;
+                const auto count = input ? input->size() : GetNextBatchSize();
+                const auto start = current_data_global_pos_;
+                FixedVector<T> data(count);
+                FixedVector<bool> validity(count, true);
+                std::vector<std::string> strings;
+                if constexpr (std::is_same_v<T, std::string_view>)
+                    strings.resize(count);
+                std::vector<int64_t> rows;
+                std::vector<size_t> positions;
+                for (size_t i = 0; i < count; ++i) {
+                    if (mask && !mask->empty() && !(*mask)[i])
+                        continue;
+                    rows.push_back(input ? (*input)[i] : start + i);
+                    positions.push_back(i);
+                }
+                const auto* base = updated_base_lookup_->Reader<Source>();
+                AssertInfo(base && updated_base_lookup_->Covers(rows.data(),
+                                                                rows.size()),
+                           "index-only expression has no covered value reader");
+                if (!rows.empty())
+                    base->Gather(
+                        rows.data(),
+                        rows.size(),
+                        [&](int64_t j, const Source* value, bool live) {
+                            const auto i = positions[j];
+                            validity[i] = live;
+                            if (live) {
+                                if constexpr (std::is_same_v<
+                                                  T,
+                                                  std::string_view>) {
+                                    strings[i] = *value;
+                                    data[i] = strings[i];
+                                } else
+                                    data[i] = *value;
+                            }
+                        });
+                auto patches = update_reader_->Patches(
+                    start, count, input ? input->data() : nullptr, mask);
+                for (const auto& [i, value] : patches) {
+                    validity[i] =
+                        !std::holds_alternative<std::monostate>(value);
+                    if (validity[i])
+                        data[i] = UpdateScalar<T>(value);
+                }
+                eval.template operator()<FilterType::random>(
+                    data.data(),
+                    ValidityView::FromExpanded(validity.data()),
+                    nullptr,
+                    count,
+                    res,
+                    valid,
+                    args...);
+                if (!input)
+                    AdvanceDataCursor(count);
+                return count;
+            }
+        }
+        return -1;
+    }
+
+    virtual void
+    DetermineUpdateExecPath() {
+        DetermineExecPath();
+    }
 
     void
     InitSegmentExpr() {
@@ -972,7 +1089,8 @@ class SegmentExpr : public Expr {
 
     ExprCacheHelper::CachedBitmaps
     LookupCachedIndexBitmaps() const {
-        if (!ExprResCacheManager::IsEnabled() || !HasExprCacheIdentity()) {
+        if (!IsCacheable() || !ExprResCacheManager::IsEnabled() ||
+            !HasExprCacheIdentity()) {
             return {};
         }
         ExprCacheHelper::CachedBitmaps cached;
@@ -1015,7 +1133,8 @@ class SegmentExpr : public Expr {
     // Call after full bitset computation completes.
     void
     CachePut(int64_t eval_duration_us) {
-        if (!ExprResCacheManager::IsEnabled() || !HasExprCacheIdentity()) {
+        if (!IsCacheable() || !ExprResCacheManager::IsEnabled() ||
+            !HasExprCacheIdentity()) {
             return;
         }
         if (!cached_index_chunk_res_ || !cached_index_chunk_valid_res_) {
@@ -1049,13 +1168,31 @@ class SegmentExpr : public Expr {
     // The IsNotNull() virtual rebuilds a segment-sized bitmap on every
     // call (allocation + fill + AND); per-batch callers must reuse one
     // copy. The all-valid flag short-circuits per-row bitmap reads.
+    TargetBitmap
+    ReadIndexValidity() {
+        auto valid = (!HasUpdates() || is_nullable_)
+                         ? null_reader_->IsNotNull()
+                         : TargetBitmap(selected_reader_->Count(), true);
+        if (HasUpdates() && is_nullable_ && field_type_ == DataType::ARRAY) {
+            update_reader_->records.VisitUpdates(
+                field_id_,
+                update_reader_->timestamp,
+                [&](int64_t row, const segcore::UpdateValue& value) {
+                    if (static_cast<size_t>(row) < valid.size())
+                        valid[row] =
+                            !std::holds_alternative<std::monostate>(value);
+                });
+        }
+        return valid;
+    }
+
     const TargetBitmap&
     GetCachedIndexValidBitmap() {
         AssertInfo(null_reader_ != nullptr,
                    "selected index does not expose null predicates");
         if (!cached_index_valid_res_) {
             cached_index_valid_res_ =
-                std::make_shared<TargetBitmap>(null_reader_->IsNotNull());
+                std::make_shared<TargetBitmap>(ReadIndexValidity());
             cached_index_all_valid_ = cached_index_valid_res_->all();
         }
         return *cached_index_valid_res_;
@@ -1331,6 +1468,41 @@ class SegmentExpr : public Expr {
             evaluate_batch, input, res, valid_res, &candidate_mask, values...);
     }
 
+    // Patches and outputs share batch-position coordinates, regardless of
+    // how the caller maps those positions to physical rows.
+    template <typename T, typename BatchEvaluator, typename... ValTypes>
+    static bool
+    EvaluateIndexLookupPatch(
+        BatchEvaluator& evaluate_batch,
+        const std::vector<segcore::UpdatesRecord::Patch>& patches,
+        size_t& next_patch,
+        size_t position,
+        TargetBitmapView res,
+        TargetBitmapView valid_res,
+        const ValTypes&... values) {
+        if constexpr (CanOverlay<T> && (std::is_integral_v<T> ||
+                                        std::is_same_v<T, std::string> ||
+                                        std::is_same_v<T, std::string_view>)) {
+            if (next_patch < patches.size() &&
+                patches[next_patch].position == position) {
+                const auto& value = patches[next_patch++].value;
+                const bool live =
+                    !std::holds_alternative<std::monostate>(value);
+                const T data = live ? UpdateScalar<T>(value) : T{};
+                evaluate_batch.template operator()<FilterType::random>(
+                    &data,
+                    ValidityView::FromExpanded(&live),
+                    nullptr,
+                    1,
+                    res + position,
+                    valid_res + position,
+                    values...);
+                return true;
+            }
+        }
+        return false;
+    }
+
     template <typename T, typename BatchEvaluator, typename... ValTypes>
     int64_t
     ProcessIndexLookupByOffsetsImpl(BatchEvaluator evaluate_batch,
@@ -1351,6 +1523,11 @@ class SegmentExpr : public Expr {
                    candidate_mask == nullptr ? 0 : candidate_mask->size(),
                    batch_size);
 
+        auto patches = HasUpdates()
+                           ? update_reader_->Patches(
+                                 0, batch_size, input->data(), candidate_mask)
+                           : std::vector<segcore::UpdatesRecord::Patch>{};
+        size_t next_patch = 0;
         // A scalar index is one logical index chunk for the whole segment,
         // while SkipIndex statistics remain partitioned by the original data
         // chunks. Once raw field data is dropped, this path cannot recover an
@@ -1372,6 +1549,15 @@ class SegmentExpr : public Expr {
                 continue;
             }
             auto offset = (*input)[i];
+            if (EvaluateIndexLookupPatch<T>(evaluate_batch,
+                                            patches,
+                                            next_patch,
+                                            i,
+                                            res,
+                                            valid_res,
+                                            values...)) {
+                continue;
+            }
             auto raw = value_reader->Lookup(offset);
             if (!raw.has_value()) {
                 res[i] = valid_res[i] = false;
@@ -1424,6 +1610,16 @@ class SegmentExpr : public Expr {
                                  TargetBitmapView valid_res,
                                  const TargetBitmapView& candidate_mask,
                                  const ValTypes&... values) {
+        if (updated_base_lookup_) {
+            auto count = EvaluateUpdatedValueBatch<T>(evaluate_batch,
+                                                      input,
+                                                      res,
+                                                      valid_res,
+                                                      &candidate_mask,
+                                                      values...);
+            if (count >= 0)
+                return count;
+        }
         if constexpr (!std::is_same_v<T, VectorArrayView> &&
                       !std::is_same_v<T, ArrayValueView>) {
             if (UseIndexCursor() && !has_data_rows_at_init_) {
@@ -1501,7 +1697,7 @@ class SegmentExpr : public Expr {
             }
             return input->size();
         }
-        EnsureDataTakeResources(skip_func);
+        EnsureDataTakeResources(HasUpdates() ? SkipPredicate{} : skip_func);
         AssertInfo(data_take_column_ != nullptr,
                    "field {} has no data column for Take",
                    field_id_.get());
@@ -1526,6 +1722,31 @@ class SegmentExpr : public Expr {
                    "take returned {} rows for input {}",
                    take->Size(),
                    input_view.size);
+        if constexpr (CanOverlay<T>) {
+            if (HasUpdates()) {
+                auto patches = update_reader_->Patches(
+                    0, input->size(), input->data(), candidate_mask);
+                if (!patches.empty()) {
+                    auto owned = take->GetOwn();
+                    UpdatedFieldBatch<T> overlay(
+                        owned.values.template data_as<T>(),
+                        owned.validity,
+                        owned.size,
+                        patches,
+                        segment_->get_field_meta(field_id_),
+                        candidate_mask);
+                    func.template operator()<FilterType::random>(
+                        overlay.Data(),
+                        overlay.Validity(),
+                        nullptr,
+                        owned.size,
+                        res,
+                        valid_res,
+                        values...);
+                    return owned.size;
+                }
+            }
+        }
         const auto take_is_owned = take->IsOwned();
 
         if (take_is_owned && data_take_filter_ == nullptr &&
@@ -1889,6 +2110,15 @@ class SegmentExpr : public Expr {
                          TargetBitmapView res,
                          TargetBitmapView valid_res,
                          const ValTypes&... values) {
+        if (updated_base_lookup_ ||
+            (HasUpdates() && !update_candidates_.empty()))
+            return ProcessDataByOffsetsWithMask<T>(func,
+                                                   skip_func,
+                                                   input,
+                                                   res,
+                                                   valid_res,
+                                                   update_candidates_,
+                                                   values...);
         // index reverse lookup (only for ScalarIndex path)
         if constexpr (!std::is_same_v<T, VectorArrayView> &&
                       !std::is_same_v<T, ArrayValueView>) {
@@ -2174,6 +2404,14 @@ class SegmentExpr : public Expr {
                TargetBitmapView valid_res,
                const TargetBitmapView* candidate_mask,
                const ValTypes&... values) {
+        if constexpr (!NeedSegmentOffsets) {
+            if (updated_base_lookup_) {
+                auto count = EvaluateUpdatedValueBatch<T>(
+                    func, nullptr, res, valid_res, candidate_mask, values...);
+                if (count >= 0)
+                    return count;
+            }
+        }
         if constexpr (!milvus::HasTargetType<T>) {
             ThrowInfo(UnexpectedError,
                       "field {} does not support the requested Scan",
@@ -2202,7 +2440,8 @@ class SegmentExpr : public Expr {
         if (real_batch_size == 0) {
             return 0;
         }
-        auto* cursor = EnsureDataScanCursor<T>(skip_func);
+        auto* cursor =
+            EnsureDataScanCursor<T>(HasUpdates() ? SkipPredicate{} : skip_func);
         AssertInfo(cursor != nullptr,
                    "field {} does not support the requested Scan",
                    field_id_.get());
@@ -2289,6 +2528,32 @@ class SegmentExpr : public Expr {
                            "data scan batch [{}, {}) has no values",
                            batch.row_id_start,
                            batch.row_id_start + batch.size);
+                if constexpr (CanOverlay<T>) {
+                    if (HasUpdates()) {
+                        auto patches = update_reader_->Patches(
+                            batch.row_id_start,
+                            batch.size,
+                            nullptr,
+                            candidate_mask,
+                            batch.row_id_start - window_start);
+                        if (!patches.empty()) {
+                            UpdatedFieldBatch<T> overlay(
+                                batch.values.data_as<T>(),
+                                batch.validity,
+                                batch.size,
+                                patches,
+                                segment_->get_field_meta(field_id_),
+                                candidate_mask,
+                                batch.row_id_start - window_start);
+                            evaluate_batch(overlay.Data(),
+                                           overlay.Validity(),
+                                           batch.row_id_start,
+                                           batch.size);
+                            offset += batch.size;
+                            continue;
+                        }
+                    }
+                }
                 evaluate_batch(batch.values.data_as<T>(),
                                batch.validity,
                                batch.row_id_start,
@@ -2312,7 +2577,12 @@ class SegmentExpr : public Expr {
                       TargetBitmapView valid_res,
                       const ValTypes&... values) {
         return ScanWindow<T, NeedSegmentOffsets>(
-            func, skip_func, res, valid_res, nullptr, values...);
+            func,
+            skip_func,
+            res,
+            valid_res,
+            HasUpdates() ? &update_candidates_ : nullptr,
+            values...);
     }
 
     template <typename T,
@@ -2380,9 +2650,28 @@ class SegmentExpr : public Expr {
                 "Incomplete range scan for field {} at offset {}",
                 field_id_.get(),
                 segment_offset + processed_size);
-            func(batch.values.template data_as<T>(),
-                 batch.size,
-                 res + processed_size);
+            const T* values = batch.values.template data_as<T>();
+            std::optional<UpdatedFieldBatch<T>> overlay;
+            if constexpr (std::is_same_v<T, std::string_view>) {
+                if (HasUpdates()) {
+                    auto patches = update_reader_->Patches(batch.row_id_start,
+                                                           batch.size,
+                                                           nullptr,
+                                                           &res,
+                                                           processed_size);
+                    if (!patches.empty()) {
+                        overlay.emplace(values,
+                                        batch.validity,
+                                        batch.size,
+                                        patches,
+                                        segment_->get_field_meta(field_id_),
+                                        &res,
+                                        processed_size);
+                        values = overlay->Data();
+                    }
+                }
+            }
+            func(values, batch.size, res + processed_size);
             processed_size += batch.size;
         }
         return processed_size;
@@ -2392,7 +2681,7 @@ class SegmentExpr : public Expr {
     template <typename T, typename FUNC, typename... ValTypes>
     VectorPtr
     ProcessIndexChunks(FUNC func, const ValTypes&... values) {
-        return ProcessIndexChunksImpl<T>(func, false, values...);
+        return ProcessIndexChunksImpl<T>(func, false, {}, values...);
     }
 
     // ProcessIndexChunks with func_returns_row_level flag
@@ -2400,8 +2689,11 @@ class SegmentExpr : public Expr {
     //   (used when func already handles element-to-row conversion internally)
     template <typename T, typename FUNC, typename... ValTypes>
     VectorPtr
-    ProcessIndexChunksWithRowLevel(FUNC func, const ValTypes&... values) {
-        return ProcessIndexChunksImpl<T>(func, true, values...);
+    ProcessIndexChunksWithRowLevel(
+        FUNC func,
+        const std::function<bool(const Array&)>& eval_array,
+        const ValTypes&... values) {
+        return ProcessIndexChunksImpl<T>(func, true, eval_array, values...);
     }
 
     TargetBitmap
@@ -2457,6 +2749,7 @@ class SegmentExpr : public Expr {
     VectorPtr
     ProcessIndexChunksImpl(FUNC func,
                            bool func_returns_row_level,
+                           const std::function<bool(const Array&)>& eval_array,
                            const ValTypes&... values) {
         AssertInfo(num_index_chunk_ == 1,
                    "scalar index should have exactly 1 chunk, got {}",
@@ -2476,13 +2769,12 @@ class SegmentExpr : public Expr {
                 op_ctx_ ? &op_ctx_->cancellation_token : nullptr};
 
             auto cached = ExprCacheHelper::GetOrCompute(
-                IsResultCacheAllowed() ? segment_ : nullptr,
+                IsResultCacheAllowed() && !HasUpdates() ? segment_ : nullptr,
                 snapshot_,
                 [this]() { return CacheSignature(); },
                 active_count_,
                 [&]() -> ExprCacheHelper::ComputeResult {
                     TargetBitmap res = func(predicate, values...);
-
                     TargetBitmap valid_res;
                     if (cached_is_nested_index_ && func_returns_row_level) {
                         valid_res = GetFieldRowValidity(active_count_);
@@ -2491,6 +2783,22 @@ class SegmentExpr : public Expr {
                             null_reader_ != nullptr,
                             "selected predicate reader has no null reader");
                         valid_res = null_reader_->IsNotNull();
+                    }
+                    if (HasUpdates() && field_type_ == DataType::ARRAY) {
+                        update_reader_->records.VisitUpdates(
+                            field_id_,
+                            update_reader_->timestamp,
+                            [&](int64_t row,
+                                const segcore::UpdateValue& value) {
+                                if (row >= active_count_)
+                                    return;
+                                const auto* array =
+                                    std::get_if<segcore::UpdateArray>(&value);
+                                valid_res[row] = array != nullptr;
+                                res[row] = array &&
+                                           eval_array(Array(
+                                               **array, is_element_nullable_));
+                            });
                     }
                     return {std::move(res), std::move(valid_res)};
                 },
@@ -2657,11 +2965,30 @@ class SegmentExpr : public Expr {
                 apply_field_valid_data();
             }
         }
+        if (!use_index)
+            PatchValidity(valid_result, 0, input.data());
         return valid_result;
     }
 
     TargetBitmap
     ScanValidity() {
+        const auto start = current_data_global_pos_;
+        auto valid = ScanBaseValidity();
+        PatchValidity(valid, start, nullptr);
+        return valid;
+    }
+
+    void
+    PatchValidity(TargetBitmap& valid, int64_t start, const int32_t* offsets) {
+        if (HasUpdates() && is_nullable_) {
+            for (const auto& [pos, value] : update_reader_->Patches(
+                     start, valid.size(), offsets, &update_candidates_))
+                valid[pos] = !std::holds_alternative<std::monostate>(value);
+        }
+    }
+
+    TargetBitmap
+    ScanBaseValidity() {
         const auto batch_size = GetNextBatchSize();
         TargetBitmap valid_result(batch_size);
         valid_result.set();
@@ -2719,7 +3046,7 @@ class SegmentExpr : public Expr {
             AssertInfo(null_reader_ != nullptr,
                        "selected index does not expose null predicates");
             cached_index_chunk_valid_res_ =
-                std::make_shared<TargetBitmap>(null_reader_->IsNotNull());
+                std::make_shared<TargetBitmap>(ReadIndexValidity());
             cached_index_chunk_id_ = 0;
         }
 
@@ -2868,7 +3195,8 @@ class SegmentExpr : public Expr {
     const index::IScalarValueReader<index_value_t<T>>*
     ValueReader() const {
         return dynamic_cast<const index::IScalarValueReader<index_value_t<T>>*>(
-            selected_reader_);
+            uncorrected_index_reader_ ? uncorrected_index_reader_
+                                      : selected_reader_);
     }
 
     void
@@ -3226,7 +3554,32 @@ class SegmentExpr : public Expr {
                 // so cleanup's second call would wait forever after prefetch fails.
                 try {
                     auto self = const_cast<SegmentExpr*>(this);
-                    self->DetermineExecPath();
+                    if (self->HasUpdates()) {
+                        self->DetermineUpdateExecPath();
+                        if (self->exec_path_ == ExprExecPath::ScalarIndex &&
+                            !self->text_reader_ &&
+                            self->field_type_ != DataType::ARRAY) {
+                            self->uncorrected_index_reader_ =
+                                self->selected_reader_;
+                            self->corrected_index_reader_ =
+                                self->update_reader_->CorrectOriginalIndex(
+                                    self->selected_reader_);
+                            self->selected_reader_ =
+                                self->corrected_index_reader_.get();
+                            self->null_reader_ =
+                                dynamic_cast<const index::INullReader*>(
+                                    self->selected_reader_);
+                            self->pattern_reader_ =
+                                dynamic_cast<const index::IPatternMatchReader*>(
+                                    self->selected_reader_);
+                            if (self->ngram_reader_)
+                                self->ngram_reader_ =
+                                    dynamic_cast<const index::INgramReader*>(
+                                        self->selected_reader_);
+                        }
+                    } else {
+                        self->DetermineExecPath();
+                    }
                     self->FallbackToJsonStatsIfEligible();
                     self->RecordExecPath();
                 } catch (...) {
@@ -3586,6 +3939,11 @@ class SegmentExpr : public Expr {
                selected_element_level_result_;
     }
 
+    std::optional<ValueLookupSource> updated_base_lookup_;
+    TargetBitmapView update_candidates_;
+    std::optional<segcore::UpdateReadBinding> update_reader_;
+    const index::IIndexReaderBase* uncorrected_index_reader_ = nullptr;
+    std::unique_ptr<index::IIndexReaderBase> corrected_index_reader_;
     const segcore::SegmentInternalInterface* segment_;
     // Request-scoped sealed read snapshot, borrowed from the owning
     // QueryContext. Null for growing segments and non-pinned paths.
@@ -3752,6 +4110,12 @@ class SegmentExpr : public Expr {
                    candidate_mask.size(),
                    batch_size);
 
+        auto patches =
+            HasUpdates()
+                ? update_reader_->Patches(
+                      start_offset, batch_size, nullptr, &candidate_mask)
+                : std::vector<segcore::UpdatesRecord::Patch>{};
+        size_t next_patch = 0;
         // A scalar index is one logical index chunk for the whole segment
         // while SkipIndex statistics stay partitioned by the original data
         // chunks, so this path applies no chunk-level skip: see the same note
@@ -3769,6 +4133,15 @@ class SegmentExpr : public Expr {
                 continue;
             }
             const auto offset = start_offset + i;
+            if (EvaluateIndexLookupPatch<T>(evaluate_batch,
+                                            patches,
+                                            next_patch,
+                                            i,
+                                            res,
+                                            valid_res,
+                                            values...)) {
+                continue;
+            }
             auto raw = value_reader->Lookup(offset);
             if (!raw.has_value()) {
                 res[i] = valid_res[i] = false;

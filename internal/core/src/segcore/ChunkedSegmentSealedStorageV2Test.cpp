@@ -1741,6 +1741,7 @@ TEST_P(TestLazyManifest, LazyManifestRetrieveSizeAndValuesAreCorrect) {
     auto status = FillRetrieveFieldsOrdered(&c_segment,
                                             1,
                                             plan.get(),
+                                            MAX_TIMESTAMP,
                                             &segment_index,
                                             &segment_offset,
                                             1,

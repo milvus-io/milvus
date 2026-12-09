@@ -24,6 +24,7 @@
 #include "common/EasyAssert.h"
 #include "common/FastMem.h"
 #include "common/FieldData.h"
+#include "common/Utils.h"
 #include "exec/QueryContext.h"
 #include "exec/expression/Utils.h"
 #include "exec/operator/Operator.h"
@@ -31,6 +32,7 @@
 #include "segcore/InsertRecord.h"
 #include "segcore/SegmentInterface.h"
 #include "segcore/Utils.h"
+#include "segcore/UpdatesRecord.h"
 
 namespace milvus {
 namespace exec {
@@ -202,6 +204,33 @@ PhyProjectNode::GetOutput() {
                                    segment_,
                                    valid_map,
                                    query_context_->get_read_snapshot());
+        // Sort keys and aggregate inputs are materialized directly into this
+        // private typed column, independently of the expression evaluator.
+        for (const auto& [position, value] :
+             segment_->GetUpdatesRecord().Gather(
+                 field_id,
+                 query_context_->get_query_timestamp(),
+                 selected_offsets.data(),
+                 selected_count)) {
+            valid_map[position] =
+                !std::holds_alternative<std::monostate>(value);
+            std::visit(
+                [&](const auto& item) {
+                    using T = std::decay_t<decltype(item)>;
+                    if constexpr (std::is_same_v<T, segcore::UpdateString>) {
+                        static_cast<std::string*>(
+                            field_data->Data())[position] = *item;
+                    } else if constexpr (std::is_same_v<T,
+                                                        segcore::UpdateArray>) {
+                        ThrowInfo(UnexpectedError,
+                                  "unexpected ARRAY in typed sort or aggregate "
+                                  "column");
+                    } else if constexpr (!std::is_same_v<T, std::monostate>) {
+                        static_cast<T*>(field_data->Data())[position] = item;
+                    }
+                },
+                value);
+        }
         auto null_count = selected_count - valid_map.count();
         auto column_vector = std::make_shared<ColumnVector>(
             std::move(field_data), std::move(valid_map), null_count);

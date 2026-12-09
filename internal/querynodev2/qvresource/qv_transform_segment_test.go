@@ -17,6 +17,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
@@ -258,4 +259,48 @@ func TestQueryViewTransformSegment_ReturnsErrorForMalformedDeletePrimaryKeys(t *
 	})
 	require.Error(t, err)
 	assert.Nil(t, segment.deletedPKs)
+}
+
+func TestQueryViewTransformSegment_UpdateProtocolAndScope(t *testing.T) {
+	for _, scope := range []int64{100, common.AllPartitionsID, 101} {
+		segment := &fakeQVSegment{id: 10, partitionID: 100, candidateOK: true, hits: []bool{false, true, false}}
+		wrapped := newQueryViewTransformSegment(segment, "v1", 50)
+		literal := &schemapb.UpdateLiteral{Value: &schemapb.UpdateLiteral_SetNull{SetNull: true}}
+		body := &messagespb.UpdateMessageBody{PrimaryKeys: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 2, 3}}}}, Assignments: []*messagespb.UpdateAssignment{{FieldId: 102, Literal: literal}}}
+		entry := &streamingpb.TransformLogEntry{TimeTick: 99, Entry: &streamingpb.TransformLogEntry_Update{Update: &streamingpb.TransformUpdateEntry{Blocks: []*streamingpb.TransformUpdateBlock{{PartitionId: scope, Update: body}}}}}
+		require.NoError(t, wrapped.ApplyTransform(context.Background(), entry))
+		if scope == 101 {
+			require.Empty(t, segment.updatedBodies)
+			continue
+		}
+		require.Equal(t, []uint64{99}, segment.updatedTS)
+		require.Equal(t, []int64{2}, segment.updatedBodies[0].GetPrimaryKeys().GetIntId().GetData())
+		require.Same(t, literal, segment.updatedBodies[0].GetAssignments()[0].GetLiteral())
+		require.Equal(t, []int64{1, 2, 3}, body.GetPrimaryKeys().GetIntId().GetData())
+	}
+}
+func TestQueryViewTransformSegment_UpdateFailureDoesNotContinue(t *testing.T) {
+	segment := &fakeQVSegment{id: 10, partitionID: 100, err: assert.AnError}
+	wrapped := newQueryViewTransformSegment(segment, "v1", 50)
+	body := &messagespb.UpdateMessageBody{PrimaryKeys: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1}}}}, Assignments: []*messagespb.UpdateAssignment{{FieldId: 102}}}
+	block := &streamingpb.TransformUpdateBlock{PartitionId: 100, Update: body}
+	entry := &streamingpb.TransformLogEntry{TimeTick: 99, Entry: &streamingpb.TransformLogEntry_Update{Update: &streamingpb.TransformUpdateEntry{Blocks: []*streamingpb.TransformUpdateBlock{block, block}}}}
+	require.ErrorIs(t, wrapped.ApplyTransform(context.Background(), entry), assert.AnError)
+	require.Len(t, segment.updatedBodies, 1)
+	body.PrimaryKeys = &schemapb.IDs{}
+	require.NotPanics(t, func() { require.Error(t, wrapped.ApplyTransform(context.Background(), entry)) })
+}
+
+func TestQueryViewTransformSegment_SkipsUpdateWithoutPKCandidates(t *testing.T) {
+	segment := &fakeQVSegment{id: 10, partitionID: 100, candidateOK: true, hits: []bool{false}}
+	wrapped := newQueryViewTransformSegment(segment, "v1", 50)
+	body := &messagespb.UpdateMessageBody{
+		PrimaryKeys: &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: []string{"missing"}}}},
+		Assignments: []*messagespb.UpdateAssignment{{FieldId: 102}},
+	}
+	entry := &streamingpb.TransformLogEntry{TimeTick: 99, Entry: &streamingpb.TransformLogEntry_Update{
+		Update: &streamingpb.TransformUpdateEntry{Blocks: []*streamingpb.TransformUpdateBlock{{PartitionId: 100, Update: body}}},
+	}}
+	require.NoError(t, wrapped.ApplyTransform(context.Background(), entry))
+	require.Empty(t, segment.updatedBodies)
 }
