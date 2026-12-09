@@ -3,10 +3,12 @@ package producer
 import (
 	"context"
 	"io"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/milvus-io/milvus/internal/mocks/streamingnode/client/handler/mock_producer"
 	"github.com/milvus-io/milvus/internal/streamingnode/client/handler"
@@ -106,4 +108,32 @@ func TestTransactionalCASStillResendsSameBody(t *testing.T) {
 	p.EXPECT().Append(mock.Anything, mock.Anything).Return(&types.AppendResult{TimeTick: 123}, nil).Once().NotBefore(first)
 	_, err := casTestProducer(t, p).produceInternal(t.Context(), producerCASUpsert(t).WithTxnContext(message.TxnContext{TxnID: 7}))
 	require.NoError(t, err)
+}
+
+func TestCASAutocommitCancelDoesNotRaceMessageProperties(t *testing.T) {
+	p := mock_producer.NewMockProducer(t)
+	sc := trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID:    trace.TraceID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+		SpanID:     trace.SpanID{1, 2, 3, 4, 5, 6, 7, 8},
+		TraceFlags: trace.FlagsSampled,
+	})
+	tracedCtx := trace.ContextWithRemoteSpanContext(context.Background(), sc)
+
+	var wg sync.WaitGroup
+	p.EXPECT().Append(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, m message.MutableMessage) (*types.AppendResult, error) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 64; i++ {
+				message.OverwriteTraceContext(tracedCtx, m)
+			}
+		}()
+		return nil, context.Canceled
+	}).Once()
+
+	rp := casTestProducer(t, p)
+	_, err := rp.produceInternal(t.Context(), producerCASUpsert(t))
+	wg.Wait()
+	require.True(t, status.IsAppendOutcomeUnknown(err), "%v", err)
+	require.ErrorIs(t, err, context.Canceled)
 }

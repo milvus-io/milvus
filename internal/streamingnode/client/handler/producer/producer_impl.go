@@ -131,10 +131,20 @@ func (p *producerImpl) Append(ctx context.Context, msg message.MutableMessage) (
 	if p.isFenced.Load() {
 		return nil, status.NewChannelFenced(p.assignment.Channel.Name)
 	}
+	// Snapshot properties before handing off to sendLoop so SendProduceMessage
+	// (OverwriteTraceContext + gRPC marshal) never shares or mutates the
+	// caller's map if ctx is canceled after hand-off. Payload bytes are immutable.
+	protoMsg := msg.IntoMessageProto()
+	props := make(map[string]string, len(protoMsg.GetProperties())+1)
+	for k, v := range protoMsg.GetProperties() {
+		props[k] = v
+	}
+	sendMsg := message.NewMutableMessageBeforeAppend(protoMsg.GetPayload(), props)
+
 	respCh := make(chan produceResponse, 1)
 	req := &produceRequest{
 		ctx:    ctx,
-		msg:    msg,
+		msg:    sendMsg,
 		respCh: respCh,
 	}
 

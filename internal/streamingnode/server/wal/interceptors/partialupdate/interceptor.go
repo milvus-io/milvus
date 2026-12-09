@@ -223,15 +223,34 @@ func (i *appendInterceptor) extractCASAutocommit(ctx context.Context, msg messag
 	if msg.MessageType() != message.MessageTypeUpsert {
 		return casWrite{}, status.NewUnrecoverableError("partial update CAS requires a transaction unless carried by Upsert")
 	}
-	pks, scope, encoded, err := extractPKsFromCASInsertWithContext(ctx, msg, i.pkDescriptorGetter)
+	return extractCASUpsert(ctx, msg, i.pkDescriptorGetter)
+}
+
+func extractCASUpsert(ctx context.Context, msg message.BasicMessage, descriptorGetter primaryKeyDescriptorGetter) (casWrite, error) {
+	header, err := message.ReadInsertOrUpsertHeader(msg)
+	if err != nil {
+		return casWrite{}, status.RowWriteDecodeError(ctx, err)
+	}
+	body, err := message.ReadInsertOrUpsertProjection(ctx, msg)
+	if err != nil {
+		return casWrite{}, status.RowWriteDecodeError(ctx, err)
+	}
+	pks, err := extractPKsFromInsertOrUpsertProjection(header, body, descriptorGetter)
 	if err != nil {
 		return casWrite{}, err
 	}
-	proof, err := message.DecodePartialUpdateCASMetadata(encoded)
-	if err != nil {
+	proof := body.GetPartialUpdateCas()
+	if proof == nil {
+		return casWrite{}, status.NewUnrecoverableError("partial update CAS proof is missing")
+	}
+	if err := message.ValidatePartialUpdateCAS(proof); err != nil {
 		return casWrite{}, errors.Join(status.NewUnrecoverableError("partial update CAS proof is malformed"), err)
 	}
-	return casWrite{pks: pks, scope: scope, proof: proof}, nil
+	return casWrite{
+		pks:   pks,
+		scope: casInsertScope{collectionID: header.GetCollectionId(), schemaVersion: header.GetSchemaVersion()},
+		proof: proof,
+	}, nil
 }
 
 func (i *appendInterceptor) appendCASAutocommit(ctx context.Context, msg message.MutableMessage, appendOp interceptors.Append) (message.MessageID, error) {

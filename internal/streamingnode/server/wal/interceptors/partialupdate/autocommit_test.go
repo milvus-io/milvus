@@ -138,13 +138,22 @@ func TestCASAutocommitSerializesBeforeTimeTick(t *testing.T) {
 	default:
 	}
 	// A disjoint write proceeds despite the active CAS and queued waiters.
-	_, err := env.append(newGuardTestDelete(99), nil)
+	disjointAtWAL := make(chan uint64, 1)
+	_, err := env.append(newGuardTestDelete(99), func(_ context.Context, msg message.MutableMessage) (message.MessageID, error) {
+		disjointAtWAL <- msg.TimeTick()
+		return env.nextMessageID(), nil
+	})
 	require.NoError(t, err)
+	disjointTS := receiveCommitValue(t, disjointAtWAL)
+	require.Greater(t, disjointTS, firstTS)
 	once.Do(func() { close(finish) })
 	require.NoError(t, receiveCommitValue(t, firstDone))
 	requirePartialUpdateRetryable(t, receiveCommitValue(t, secondDone))
 	require.NoError(t, receiveCommitValue(t, ordinaryDone))
-	require.Greater(t, receiveCommitValue(t, ordinaryAtWAL), firstTS)
+	// delete(30) must allocate its TimeTick after the first CAS releases its
+	// row lock, so its timestamp must be strictly later than delete(99), which
+	// completed while the lock was still held.
+	require.Greater(t, receiveCommitValue(t, ordinaryAtWAL), disjointTS)
 	require.Empty(t, env.partial.state.txns)
 	requireTestRowLocksAvailable(t, env.partial.state.rowLocks, "v1", 10, 20, 30)
 }

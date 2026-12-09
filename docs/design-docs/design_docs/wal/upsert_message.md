@@ -195,7 +195,7 @@ Deployment first upgrades readers through the prerequisite latest 3.0 release wi
 
 During a mixed 3.0/3.1 rollout, a new Proxy can encounter an old SN that lacks the new append handlers or chunk writer. Such writes may fail, wait or time out until the owner is upgraded or reassigned; reader-only backport support does not guarantee successful mixed-version appends. Existing retries are not a substitute for reader compatibility. No new version probe, config propagation wait, retry policy or format fallback is added.
 
-Single-body local CAS Upsert uses autocommit. Legacy CAS Insert and multi-message groups retain their existing transaction wrapper. Ordinary writes no longer need a transaction solely because of size or partition grouping. Historical and replicated transactions remain readable. No cross-VChannel atomicity is introduced.
+Single-body local CAS Upsert uses autocommit. Multi-message groups retain their existing transaction wrapper, and StreamingNode retains legacy CAS Insert transaction support for 3.0 upgrade compatibility. Ordinary writes no longer need a transaction solely because of size or partition grouping. Historical and replicated transactions remain readable. No cross-VChannel atomicity is introduced.
 
 ## Validation requirements
 

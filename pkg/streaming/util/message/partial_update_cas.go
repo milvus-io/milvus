@@ -1,7 +1,6 @@
 package message
 
 import (
-	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -12,62 +11,20 @@ func (m *messageImpl) setProperty(key, value string) {
 	m.properties.Set(key, value)
 }
 
-// AddPartialUpdateCAS stores CAS metadata in an Insert or Upsert builder before
-// its body is encrypted and marks the resulting message for CAS admission.
+// AddPartialUpdateCAS stores CAS metadata in an Upsert builder before its body
+// is encrypted and marks the resulting message for CAS admission.
 func (b *mutableMesasgeBuilder[H, B]) AddPartialUpdateCAS(meta *messagespb.PartialUpdateCAS) error {
-	encoded, err := encodePartialUpdateCAS(meta)
-	if err != nil {
+	if err := ValidatePartialUpdateCAS(meta); err != nil {
 		return err
 	}
-	switch body := any(b.body).(type) {
-	case *InsertRequest:
-		if body == nil {
-			return merr.WrapErrServiceInternalMsg("partial update CAS requires a body")
-		}
-		setPartialUpdateCASInsertBody(body, encoded)
-	case *UpsertMessageBody:
-		if body == nil {
-			return merr.WrapErrServiceInternalMsg("partial update CAS requires a body")
-		}
-		body.PartialUpdateCas = meta
-	default:
-		return merr.WrapErrServiceInternalMsg("partial update CAS requires an Insert or Upsert builder")
+	body, ok := any(b.body).(*UpsertMessageBody)
+	if !ok {
+		return merr.WrapErrServiceInternalMsg("partial update CAS requires an Upsert builder")
 	}
-	b.properties.Set(messagePartialUpdateCAS, "")
-	return nil
-}
-
-// EncodePartialUpdateCASIntoInsertTemplate validates meta and stores it into
-// the template InsertRequest a body encoder serializes from, so the encoded
-// body carries the same Base.Properties entry AddPartialUpdateCAS writes into
-// a materialized body. The template must be prepared before the encoder plans
-// its sizes; pair it with MarkPartialUpdateCASForBodyEncoder on each builder
-// producing a message from that template.
-func EncodePartialUpdateCASIntoInsertTemplate(meta *messagespb.PartialUpdateCAS, template *InsertRequest) error {
-	encoded, err := encodePartialUpdateCAS(meta)
-	if err != nil {
-		return err
+	if body == nil {
+		return merr.WrapErrServiceInternalMsg("partial update CAS requires a body")
 	}
-	if template == nil {
-		return merr.WrapErrServiceInternalMsg("partial update CAS metadata requires an insert template")
-	}
-	setPartialUpdateCASInsertBody(template, encoded)
-	return nil
-}
-
-// MarkPartialUpdateCASForBodyEncoder marks an insert builder whose
-// encoder-produced body already carries CAS metadata written by
-// EncodePartialUpdateCASIntoInsertTemplate. It is the counterpart of the
-// marking half of AddPartialUpdateCAS when no materialized body is attached to
-// the builder.
-func (b *mutableMesasgeBuilder[H, B]) MarkPartialUpdateCASForBodyEncoder() error {
-	messageType := MustGetMessageTypeWithVersion[H, B]()
-	if messageType.MessageType != MessageTypeInsert && messageType.MessageType != MessageTypeUpsert {
-		return merr.WrapErrServiceInternalMsg("partial update CAS metadata requires an insert message builder")
-	}
-	if isNilBodyEncoder(b.bodyEncoder) {
-		return merr.WrapErrServiceInternalMsg("partial update CAS marker requires a body encoder")
-	}
+	body.PartialUpdateCas = meta
 	b.properties.Set(messagePartialUpdateCAS, "")
 	return nil
 }
@@ -88,46 +45,26 @@ func MarkPartialUpdateCASCommit(msg MutableMessage) error {
 	return nil
 }
 
-func encodePartialUpdateCAS(meta *messagespb.PartialUpdateCAS) (string, error) {
-	if err := validatePartialUpdateCAS(meta); err != nil {
-		return "", err
-	}
-	encoded, err := EncodeProto(meta)
-	if err != nil {
-		return "", merr.WrapErrServiceInternalErr(err, "encode partial update CAS metadata")
-	}
-	return encoded, nil
-}
-
-func setPartialUpdateCASInsertBody(body *InsertRequest, encoded string) {
-	if body.Base == nil {
-		body.Base = &commonpb.MsgBase{}
-	}
-	if body.Base.Properties == nil {
-		body.Base.Properties = make(map[string]string)
-	}
-	body.Base.Properties[messagePartialUpdateCAS] = encoded
-}
-
 // HasPartialUpdateCAS returns true when the message is marked for partial update CAS.
 func HasPartialUpdateCAS(msg BasicMessage) bool {
 	return msg.Properties().Exist(messagePartialUpdateCAS)
 }
 
 // DecodePartialUpdateCASMetadata decodes the serialized CAS metadata stored in
-// the Insert body properties map.
+// legacy Insert V1 body properties (retained for 3.0 upgrade compatibility).
 func DecodePartialUpdateCASMetadata(encoded string) (*messagespb.PartialUpdateCAS, error) {
 	meta := &messagespb.PartialUpdateCAS{}
 	if err := DecodeProto(encoded, meta); err != nil {
 		return nil, merr.WrapErrServiceInternalErr(err, "decode partial update CAS metadata")
 	}
-	if err := validatePartialUpdateCAS(meta); err != nil {
+	if err := ValidatePartialUpdateCAS(meta); err != nil {
 		return nil, err
 	}
 	return meta, nil
 }
 
-func validatePartialUpdateCAS(meta *messagespb.PartialUpdateCAS) error {
+// ValidatePartialUpdateCAS validates the required fields of a partial-update CAS proof.
+func ValidatePartialUpdateCAS(meta *messagespb.PartialUpdateCAS) error {
 	switch {
 	case meta == nil:
 		return merr.WrapErrServiceInternalMsg("partial update CAS metadata is nil")

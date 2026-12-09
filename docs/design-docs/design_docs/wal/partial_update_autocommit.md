@@ -6,8 +6,9 @@ Issue: [#56306](https://github.com/milvus-io/milvus/issues/56306)
 
 A single local Upsert carrying `PartialUpdateCAS` contains its complete insert
 and delete effects. Produce it as one logical WAL append without BeginTxn or
-CommitTxn. Multi-message groups, legacy CAS Insert and messages with an existing
-transaction context retain their transaction protocol. There is no atomicity
+CommitTxn. Multi-message groups and messages with an existing transaction
+context retain their transaction protocol; StreamingNode also retains legacy
+CAS Insert transaction admission for 3.0 upgrade compatibility. There is no atomicity
 across VChannels. This builds on [the Upsert format](upsert_message.md) and
 supersedes the single-Upsert transaction wrapper in the
 [partial-update design](../20260601-partial-update-optimistic-lock-design.md).
@@ -87,8 +88,6 @@ transactions retain their existing prefix recovery and local Flush behavior.
 Deploy StreamingNodes that accept CAS autocommit before enabling producers that
 emit it. An older server rejects a CAS message without transaction context;
 there is no automatic fallback to another write protocol after submission.
-The implementation can be developed on the Upsert PR branch, but its merge
-depends on that format and its producer/consumer support.
 
 ## Verification
 

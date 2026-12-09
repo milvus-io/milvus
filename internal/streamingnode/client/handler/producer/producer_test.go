@@ -252,3 +252,90 @@ func TestProducerAppendOverwritesTraceContextDuringSerialization(t *testing.T) {
 	distSpan.End()
 	producer.Close()
 }
+
+func TestProducerAppendCancelAfterHandoffDoesNotRaceProperties(t *testing.T) {
+	exporter := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(
+		sdktrace.WithSyncer(exporter),
+		sdktrace.WithSampler(sdktrace.AlwaysSample()),
+	)
+	prev := otel.GetTracerProvider()
+	otel.SetTracerProvider(tp)
+	defer otel.SetTracerProvider(prev)
+
+	c := mock_streamingpb.NewMockStreamingNodeHandlerServiceClient(t)
+	cc := mock_streamingpb.NewMockStreamingNodeHandlerService_ProduceClient(t)
+	recvCh := make(chan *streamingpb.ProduceResponse, 10)
+	cc.EXPECT().Recv().RunAndReturn(func() (*streamingpb.ProduceResponse, error) {
+		msg, ok := <-recvCh
+		if !ok {
+			return nil, io.EOF
+		}
+		return msg, nil
+	})
+	sendEntered := make(chan struct{})
+	releaseSend := make(chan struct{})
+	cc.EXPECT().Send(mock.Anything).RunAndReturn(func(pr *streamingpb.ProduceRequest) error {
+		if pr.GetProduce() == nil {
+			return nil
+		}
+		close(sendEntered)
+		<-releaseSend
+		// Simulate gRPC marshaling reading the properties map after caller ctx cancellation.
+		for k, v := range pr.GetProduce().GetMessage().GetProperties() {
+			_ = k + v
+		}
+		return nil
+	})
+	c.EXPECT().Produce(mock.Anything, mock.Anything).Return(cc, nil)
+	cc.EXPECT().CloseSend().RunAndReturn(func() error {
+		recvCh <- &streamingpb.ProduceResponse{Response: &streamingpb.ProduceResponse_Close{}}
+		close(recvCh)
+		return nil
+	})
+
+	opts := &ProducerOptions{
+		Assignment: &types.PChannelInfoAssigned{
+			Channel: types.PChannelInfo{Name: "test", Term: 1},
+			Node:    types.StreamingNodeInfo{ServerID: 1, Address: "localhost"},
+		},
+	}
+	recvCh <- &streamingpb.ProduceResponse{
+		Response: &streamingpb.ProduceResponse_Create{
+			Create: &streamingpb.CreateProducerResponse{},
+		},
+	}
+	p, err := CreateProducer(context.Background(), opts, c)
+	require.NoError(t, err)
+	defer p.Close()
+
+	baseCtx, cancel := context.WithCancel(context.Background())
+	distCtx, distSpan := otel.Tracer("test").Start(baseCtx, message.SpanNameWALDistAppend)
+	defer distSpan.End()
+
+	msg := message.NewUpsertMessageBuilderV2().
+		WithVChannel("test-v").
+		WithHeader(&message.UpsertMessageHeader{CollectionId: 1}).
+		WithBody(&message.UpsertMessageBody{}).
+		MustBuildMutable()
+
+	appendErrCh := make(chan error, 1)
+	go func() {
+		_, err := p.Append(distCtx, msg)
+		appendErrCh <- err
+	}()
+
+	<-sendEntered
+	cancel()
+	require.ErrorIs(t, <-appendErrCh, context.Canceled)
+
+	// Concurrently read and mutate caller's msg properties (as Proxy response
+	// handling or retry does) while sendLoop is still marshaling its own copy.
+	require.Equal(t, "test-v", msg.VChannel())
+	require.Equal(t, message.MessageTypeUpsert, msg.MessageType())
+	otherCtx, otherSpan := otel.Tracer("test").Start(context.Background(), "caller-after-cancel")
+	message.OverwriteTraceContext(otherCtx, msg)
+	otherSpan.End()
+
+	close(releaseSend)
+}

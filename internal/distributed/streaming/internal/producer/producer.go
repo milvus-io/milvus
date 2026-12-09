@@ -135,6 +135,7 @@ func (p *ResumableProducer) produceInternal(ctx context.Context, msg message.Mut
 	// Transactions retry the same message after transport failures. A local
 	// autocommit CAS has no transaction identity to recover its outcome: a
 	// resend could conflict with its own successful first append.
+	localCAS := isLocalCASAutocommit(msg)
 	for {
 		// get producer.
 		producerHandler, err := p.producer.GetProducerAfterAvailable(ctx)
@@ -156,7 +157,7 @@ func (p *ResumableProducer) produceInternal(ctx context.Context, msg message.Mut
 		if err == nil {
 			return produceResult, nil
 		}
-		if isLocalCASAutocommit(msg) && !isDefiniteCASAppendRejection(err) {
+		if localCAS && !isDefiniteCASAppendRejection(err) {
 			return nil, errors.Mark(status.MarkAppendOutcomeUnknown(err), errs.ErrUnrecoverable)
 		}
 		// It's ok to stop retry if the error is canceled or deadline exceed.
