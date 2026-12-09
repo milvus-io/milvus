@@ -3,14 +3,17 @@ package streamingcoord
 import (
 	"context"
 	"path"
+	"slices"
 	"strconv"
 
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 // ReplicaTopologyCatalog holds the desired state at the PChannel key. Session
@@ -19,6 +22,61 @@ type ReplicaTopologyCatalog struct{ kv kv.MetaKv }
 
 func NewReplicaTopologyCatalog(meta kv.MetaKv) *ReplicaTopologyCatalog {
 	return &ReplicaTopologyCatalog{kv: meta}
+}
+
+// MigrateLegacyPChannels converts old assignments before recovery. Empty membership
+// requires a fresh inventory before granting a writer above the last allocated term.
+func (c *ReplicaTopologyCatalog) MigrateLegacyPChannels(ctx context.Context) error {
+	keys, values, err := c.kv.LoadWithPrefix(ctx, PChannelMetaPrefix)
+	if err != nil {
+		return err
+	}
+	type migration struct {
+		name, previous, next string
+	}
+	var pending []migration
+	for i, raw := range values {
+		name := path.Base(keys[i])
+		var topology streamingpb.WALReplicaTopology
+		if proto.Unmarshal([]byte(raw), &topology) == nil && topology.Revision > 0 && topology.Pchannel == name {
+			continue
+		}
+		var legacy streamingpb.PChannelMeta
+		if proto.Unmarshal([]byte(raw), &legacy) != nil || legacy.GetChannel().GetName() != name {
+			return merr.WrapErrDataIntegrityMsg("invalid WAL replica topology at %s", keys[i])
+		}
+		term := legacy.Channel.Term
+		for _, history := range legacy.Histories {
+			term = max(term, history.GetTerm())
+		}
+		if term < 0 {
+			return merr.WrapErrDataIntegrityMsg("negative writer term %d at %s", term, keys[i])
+		}
+		value, err := proto.Marshal(&streamingpb.WALReplicaTopology{Pchannel: name, Revision: 1, WriterTerm: term})
+		if err != nil {
+			return err
+		}
+		pending = append(pending, migration{name: name, previous: raw, next: string(value)})
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+	batchSize := max(1, paramtable.Get().MetaStoreCfg.MaxEtcdTxnNum.GetAsInt()/2)
+	for batch := range slices.Chunk(pending, batchSize) {
+		saves := make(map[string]string, 2*len(batch))
+		guards := make([]predicates.Predicate, 0, len(batch))
+		for _, entry := range batch {
+			key := BuildPChannelInfoPath(entry.name)
+			saves[key] = entry.next
+			saves[TopologyRevisionKey(entry.name)] = "1"
+			guards = append(guards, predicates.ValueEqual(key, entry.previous))
+		}
+		if err := c.kv.MultiSaveAndRemove(ctx, saves, nil, guards...); err != nil {
+			return err
+		}
+	}
+	mlog.Info(ctx, "migrated legacy PChannel assignments to WAL replica topologies", mlog.Int("count", len(pending)))
+	return nil
 }
 
 func (c *ReplicaTopologyCatalog) List(ctx context.Context) (map[string]*streamingpb.WALReplicaTopology, error) {

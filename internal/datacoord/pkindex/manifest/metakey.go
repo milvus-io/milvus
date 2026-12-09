@@ -28,7 +28,7 @@ import (
 //
 // For example: pkindex-meta/manifest/449/by-dev-rootcoord-dml_0_449v0
 //
-// A flush also reads streamingcoord-meta/pchannel/<pchannel> (PChannelMeta)
+// A flush also reads streamingcoord-meta/pchannel/<pchannel> (WALReplicaTopology)
 // to check its term, and does not write it (see pchannel_term.go).
 
 // PointerPrefix is the meta key prefix of all manifest pointers.

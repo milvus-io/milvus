@@ -13,13 +13,14 @@ import (
 
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
 	"github.com/milvus-io/milvus/internal/metastore/kv/streamingcoord"
+	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/etcd"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-func setupTopologyCatalog(t *testing.T) Catalog {
+func setupTopologyKV(t *testing.T) kv.MetaKv {
 	t.Helper()
 	paramtable.Init()
 	client, err := etcd.GetRemoteEtcdClient(paramtable.Get().EtcdCfg.Endpoints.GetAsStrings())
@@ -27,11 +28,41 @@ func setupTopologyCatalog(t *testing.T) Catalog {
 	t.Cleanup(func() { require.NoError(t, client.Close()) })
 	kv := etcdkv.NewEtcdKV(client, path.Join("test-wal-replica", uuid.NewString()))
 	t.Cleanup(func() { require.NoError(t, kv.RemoveWithPrefix(context.Background(), streamingcoord.MetaPrefix)) })
-	return streamingcoord.NewReplicaTopologyCatalog(kv)
+	return kv
+}
+
+func TestRecoverMigratedPChannel(t *testing.T) {
+	ctx := t.Context()
+	store := setupTopologyKV(t)
+	legacy := &streamingpb.PChannelMeta{
+		Channel:   &streamingpb.PChannelInfo{Name: "p", Term: 3},
+		Histories: []*streamingpb.PChannelAssignmentLog{{Term: 8}},
+	}
+	require.NoError(t, streamingcoord.NewCataLog(store).SavePChannels(ctx, []*streamingpb.PChannelMeta{legacy}))
+	catalog := streamingcoord.NewReplicaTopologyCatalog(store)
+	require.NoError(t, catalog.MigrateLegacyPChannels(ctx))
+	c, err := Recover(ctx, catalog, func(context.Context) (uint64, error) { return 1, nil })
+	require.NoError(t, err)
+	nodes := map[int64]*types.StreamingNodeInfoWithResourceGroup{10: {ResourceGroup: "primary"}}
+	writers := map[string]int64{"p": 10}
+	require.NoError(t, c.Plan(ctx, writers, nodes, nodes, nil))
+	request := c.Request(nodes, nil)
+	require.Len(t, request.Topologies, 1)
+	require.True(t, proto.Equal(&streamingpb.WALReplicaTopology{Pchannel: "p", Revision: 1, WriterTerm: 8}, request.Topologies[0]))
+
+	require.NoError(t, c.Plan(ctx, writers, nodes, nodes, map[int64]*streamingpb.SyncWALReplicasResponse{10: {ObservedRevision: 1}}))
+	next, err := catalog.Get(ctx, "p")
+	require.NoError(t, err)
+	require.EqualValues(t, 2, next.Revision)
+	require.EqualValues(t, 9, next.WriterTerm)
+	require.EqualValues(t, 1, next.WriterReplicaId)
+	require.Len(t, next.Members, 1)
+	require.Equal(t, next.WriterReplicaId, next.Members[0].WalReplicaId)
+	require.EqualValues(t, 10, next.Members[0].NodeId)
 }
 
 func TestRecoverTopologyFromEtcd(t *testing.T) {
-	catalog := setupTopologyCatalog(t)
+	catalog := streamingcoord.NewReplicaTopologyCatalog(setupTopologyKV(t))
 	var seq uint64
 	allocate := func(context.Context) (uint64, error) { seq++; return seq, nil }
 	c, err := Recover(t.Context(), catalog, allocate)
@@ -102,7 +133,7 @@ func TestRecoverTopologyFromEtcd(t *testing.T) {
 }
 
 func TestPlanReplicaOutcomes(t *testing.T) {
-	catalog := setupTopologyCatalog(t)
+	catalog := streamingcoord.NewReplicaTopologyCatalog(setupTopologyKV(t))
 	var seq uint64
 	allocate := func(context.Context) (uint64, error) { seq++; return seq, nil }
 	c, err := Recover(t.Context(), catalog, allocate)
@@ -206,7 +237,7 @@ func TestRetrySyncUntilAllReplicasConverge(t *testing.T) {
 }
 
 func TestPlanReopenWaitsForCompleteDrainedInventory(t *testing.T) {
-	catalog := setupTopologyCatalog(t)
+	catalog := streamingcoord.NewReplicaTopologyCatalog(setupTopologyKV(t))
 	var seq uint64
 	allocate := func(context.Context) (uint64, error) { seq++; return seq, nil }
 	nodes := map[int64]*types.StreamingNodeInfoWithResourceGroup{1: {ResourceGroup: "primary"}, 2: {ResourceGroup: "other"}}

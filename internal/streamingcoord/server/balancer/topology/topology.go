@@ -87,7 +87,7 @@ func Next(ctx context.Context, current *streamingpb.WALReplicaTopology, writerNo
 	if err != nil {
 		return nil, err
 	}
-	next.Revision = int64(revision)
+	next.Revision = max(int64(revision), current.Revision+1)
 	return next, nil
 }
 
