@@ -65,7 +65,7 @@ def successful(post, path, payload, timeout=10):
 def single_proxy_id(rest):
     data = successful(rest, "requests/running/list", {"collectionName": f"missing_{uuid4().hex}"})
     nodes = data["nodeResults"]
-    ids = [node["nodeId"] for node in nodes]
+    ids = [answered_node_id(node) for node in nodes]
     assert len(set(ids)) == len(ids), data
     if len(ids) > 1:
         pytest.skip("Requires a single Proxy")
@@ -75,8 +75,11 @@ def single_proxy_id(rest):
 def single_node_id(data):
     nodes = data["nodeResults"]
     assert len(nodes) == 1, data
-    node = nodes[0]
-    assert node["code"] == 0 and node["message"] == "", node
+    return answered_node_id(nodes[0])
+
+
+def answered_node_id(node):
+    assert type(node["code"]) is int and node["code"] == 0 and node["message"] == "", node
     assert node["unimplemented"] is False, node
     assert type(node["nodeId"]) is int and node["nodeId"] > 0, node
     return node["nodeId"]
@@ -87,6 +90,12 @@ def rest_search_workload(rest, request, single_proxy_id):
     collection = f"running_requests_{uuid4().hex}"
     filters = {"collectionName": collection}
     node_id = single_proxy_id
+
+    def cleanup():
+        reply = rest("collections/drop", filters, timeout=60)
+        assert reply["code"] in (0, 100), reply
+
+    request.addfinalizer(cleanup)
     successful(
         rest,
         "collections/create",
@@ -107,7 +116,6 @@ def rest_search_workload(rest, request, single_proxy_id):
         },
         timeout=120,
     )
-    request.addfinalizer(lambda: successful(rest, "collections/drop", filters, timeout=60))
     generator = np.random.default_rng(1113)
     inserted_vectors = np.empty((100_000, 128), dtype=np.float32)
     batch_size = 5000
@@ -213,16 +221,24 @@ def test_rest_search_cancel_lifecycle(rest, rest_search_workload):
         assert row["proxyId"] == node_id and row["dbName"] == "default" and row["cancellable"], row
         canceled = successful(rest, "requests/running/cancel", {"requestIds": [request_id], "reason": reason})
         assert single_node_id(canceled) == node_id
-        assert [item["requestId"] for item in canceled["canceled"]] == [request_id], canceled
+        (snapshot,) = canceled["canceled"]
+        assert snapshot["requestId"] == request_id, canceled
+        assert snapshot["state"] in ("Queued", "Running"), canceled
+        for field in ("traceId", "proxyId", "dbName", "collectionName", "startTimeMs", "type", "expr", "nq", "topk"):
+            assert type(snapshot[field]) is type(row[field]) and snapshot[field] == row[field], (field, snapshot, row)
         assert canceled["notFound"] == canceled["undetermined"] == [], canceled
         outcome = call.result(timeout=95)
         assert outcome["code"] == 3002 and reason in outcome["message"], outcome
     remaining = records()
-    assert all(item["requestId"] != request_id for item in remaining), remaining
+    assert not remaining, remaining
     control = search(vectors[:1])
-    assert control["code"] == 0 and control["topks"] == [TOPK], control
+    assert control["code"] == 0, control
+    topks = control["topks"]
+    assert topks == [TOPK] and type(topks[0]) is int, control
     expected_ids, expected_distances = expected
-    assert [int(hit["id"]) for hit in control["data"]] == expected_ids
+    ids = [hit["id"] for hit in control["data"]]
+    assert all(type(pk) is int or isinstance(pk, str) and re.fullmatch(r"-?[0-9]+", pk) for pk in ids), ids
+    assert [int(pk) for pk in ids] == expected_ids
     assert [hit["distance"] for hit in control["data"]] == pytest.approx(expected_distances, abs=1e-4)
     assert row["nq"] == NQ and row["topk"] == TOPK, row
 
@@ -274,7 +290,8 @@ def test_rest_malformed_cancel_batch_preserves_live_request(rest, rest_search_wo
         assert canceled["notFound"] == canceled["undetermined"] == [], canceled
         outcome = call.result(timeout=95)
         assert outcome["code"] == 3002 and reason in outcome["message"], outcome
-    assert all(row["requestId"] != request_id for row in records())
+    remaining = records()
+    assert not remaining, remaining
 
 
 @pytest.mark.tags(CaseLabel.L1)
@@ -369,7 +386,8 @@ def test_rest_list_live_request_snapshot_and_elapsed_filter(rest, rest_search_wo
         assert result["notFound"] == result["undetermined"] == []
         outcome = call.result(timeout=95)
         assert outcome["code"] == 3002 and reason in outcome["message"], outcome
-    assert all(row["requestId"] != request_id for row in records())
+    remaining = records()
+    assert not remaining, remaining
 
 
 @pytest.mark.tags(CaseLabel.L1)
@@ -459,15 +477,15 @@ def test_rest_exact_running_id_and_task_id_wire_types(rest, rest_search_workload
         deadline = monotonic() + 30
         while monotonic() < deadline:
             rows = records()
-            if rows and rows[0]["taskIds"]:
+            if rows and rows[0]["taskIds"] and rows[0]["state"] == "Running":
                 assert len(rows) == 1, rows
                 snapshot = rows[0]
                 break
             if call.done():
-                pytest.fail(f"Search completed before a task appeared in List: {call.result()}")
+                pytest.fail(f"Search completed before List observed a Running task: {call.result()}")
             sleep(0.02)
         else:
-            pytest.fail("List did not capture an in-flight Search with a task ID")
+            pytest.fail("List did not capture a Running Search with a task ID")
 
         request_id = snapshot["requestId"]
         assert isinstance(request_id, str) and request_id
