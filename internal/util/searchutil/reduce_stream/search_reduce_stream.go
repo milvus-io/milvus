@@ -21,6 +21,7 @@ import (
 	"io"
 	"sync"
 
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
 	commonpb "github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -192,6 +193,78 @@ func decodeChunk(chunk *internalpb.SearchResults, nq, topK int64) (*schemapb.Sea
 	return data, nil
 }
 
+// canForwardSmallSearchBlob checks top-level protobuf framing and dimensions of
+// a small SlicedBlob without unmarshaling it. Every reducible field expands by
+// at most 8x from its wire encoding (packed int64 varint 0 = 1 byte -> 8 bytes),
+// so a blob with len(blob) <= chunkBytes/8 is guaranteed to fit in one Chunk.
+func canForwardSmallSearchBlob(blob []byte, nq, topK int64) (bool, error) {
+	var blobNQ, blobTopK int64
+	var hasScores bool
+	for b := blob; len(b) > 0; {
+		num, typ, n := protowire.ConsumeTag(b)
+		if n < 0 {
+			return false, merr.WrapErrServiceInternalErr(protowire.ParseError(n), "decode Search Chunk")
+		}
+		b = b[n:]
+		switch num {
+		case 1: // SearchResultData.num_queries
+			if typ != protowire.VarintType {
+				return false, nil
+			}
+			v, m := protowire.ConsumeVarint(b)
+			if m < 0 {
+				return false, merr.WrapErrServiceInternalErr(protowire.ParseError(m), "decode Search Chunk")
+			}
+			blobNQ = int64(v)
+			b = b[m:]
+		case 2: // SearchResultData.top_k
+			if typ != protowire.VarintType {
+				return false, nil
+			}
+			v, m := protowire.ConsumeVarint(b)
+			if m < 0 {
+				return false, merr.WrapErrServiceInternalErr(protowire.ParseError(m), "decode Search Chunk")
+			}
+			blobTopK = int64(v)
+			b = b[m:]
+		case 4: // SearchResultData.scores
+			switch typ {
+			case protowire.BytesType:
+				v, m := protowire.ConsumeBytes(b)
+				if m < 0 {
+					return false, merr.WrapErrServiceInternalErr(protowire.ParseError(m), "decode Search Chunk")
+				}
+				if len(v) > 0 {
+					hasScores = true
+				}
+				b = b[m:]
+			case protowire.Fixed32Type:
+				_, m := protowire.ConsumeFixed32(b)
+				if m < 0 {
+					return false, merr.WrapErrServiceInternalErr(protowire.ParseError(m), "decode Search Chunk")
+				}
+				hasScores = true
+				b = b[m:]
+			default:
+				return false, nil
+			}
+		default:
+			m := protowire.ConsumeFieldValue(num, typ, b)
+			if m < 0 {
+				return false, merr.WrapErrServiceInternalErr(protowire.ParseError(m), "decode Search Chunk")
+			}
+			b = b[m:]
+		}
+	}
+	if blobNQ != nq {
+		return false, merr.WrapErrServiceInternalMsg("Search Chunk data nq %d does not match request nq %d", blobNQ, nq)
+	}
+	if blobTopK != topK {
+		return false, merr.WrapErrServiceInternalMsg("Search Chunk data topK %d does not match request topK %d", blobTopK, topK)
+	}
+	return hasScores, nil
+}
+
 // SplitSearchResult emits one complete Search result as query-major Chunks.
 // A nonempty result that needs only one Chunk is forwarded unchanged, not copied.
 func SplitSearchResult(result *internalpb.SearchResults, chunkBytes int, send func(*internalpb.SearchResults) error) error {
@@ -212,6 +285,16 @@ func SplitSearchResult(result *internalpb.SearchResults, chunkBytes int, send fu
 	}
 	if send == nil {
 		return merr.WrapErrServiceInternalMsg("SplitSearchResult requires a send callback")
+	}
+
+	if blob := result.GetSlicedBlob(); result.GetResultData() == nil && len(blob) > 0 && len(blob) <= chunkBytes/8 {
+		forward, err := canForwardSmallSearchBlob(blob, result.GetNumQueries(), result.GetTopK())
+		if err != nil {
+			return err
+		}
+		if forward {
+			return send(result)
+		}
 	}
 
 	buffer := &orderedChildBuffer{}

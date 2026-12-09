@@ -173,6 +173,51 @@ func TestQueryStreamVectorPageGrowth(t *testing.T) {
 	}
 }
 
+func TestQueryStreamReusesSingleChunkWithoutPreallocation(t *testing.T) {
+	field := testFloatVectorFieldData("v", []float32{1, 2, 3, 4}, 2)
+	ids := &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{10, 20}}}}
+	chunk := &internalpb.RetrieveResults{
+		Status:     merr.Success(),
+		Ids:        ids,
+		FieldsData: []*schemapb.FieldData{field},
+	}
+	task := &QueryTask{RetrieveRequest: &internalpb.RetrieveRequest{Limit: 16384}, preAllocFactor: 1}
+	result, err := task.consumeQueryResultStream(&fakeLegacyQueryStream{recv: []fakeLegacyQueryRecv{{chunk: chunk}}})
+	require.NoError(t, err)
+	require.Same(t, ids, result.GetIds())
+	require.Same(t, field, result.GetFieldsData()[0])
+	require.Equal(t, 4, cap(result.GetFieldsData()[0].GetVectors().GetFloatVector().GetData()))
+
+	// Transitioning to a second Chunk must materialize into fresh slices without
+	// mutating the reused first Chunk.
+	second := &internalpb.RetrieveResults{
+		Status:     merr.Success(),
+		Ids:        &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{30}}}},
+		FieldsData: []*schemapb.FieldData{testFloatVectorFieldData("v", []float32{5, 6}, 2)},
+	}
+	task2 := &QueryTask{RetrieveRequest: &internalpb.RetrieveRequest{Limit: 4}, preAllocFactor: 1}
+	merged, err := task2.consumeQueryResultStream(&fakeLegacyQueryStream{recv: []fakeLegacyQueryRecv{{chunk: chunk}, {chunk: second}}})
+	require.NoError(t, err)
+	require.NotSame(t, field, merged.GetFieldsData()[0])
+	require.Equal(t, []int64{10, 20}, ids.GetIntId().GetData())
+	require.Equal(t, []int64{10, 20, 30}, merged.GetIds().GetIntId().GetData())
+	require.Equal(t, []float32{1, 2, 3, 4, 5, 6}, merged.GetFieldsData()[0].GetVectors().GetFloatVector().GetData())
+	require.Equal(t, 8, cap(merged.GetFieldsData()[0].GetVectors().GetFloatVector().GetData()))
+
+	// ORDER BY drain after a single Chunk fills the page still avoids copying Chunk 0.
+	orderByTask := &QueryTask{
+		RetrieveRequest: &internalpb.RetrieveRequest{
+			Limit:         2,
+			OrderByFields: []*planpb.OrderByField{{FieldId: 101, Ascending: true}},
+		},
+		preAllocFactor: 1,
+	}
+	drained, err := orderByTask.consumeQueryResultStream(&fakeLegacyQueryStream{recv: []fakeLegacyQueryRecv{{chunk: chunk}, {chunk: second}}})
+	require.NoError(t, err)
+	require.Same(t, field, drained.GetFieldsData()[0])
+	require.Equal(t, []int64{10, 20}, drained.GetIds().GetIntId().GetData())
+}
+
 func BenchmarkConsumeQueryResultStreamFloatVector(b *testing.B) {
 	for _, factor := range []float64{0, 0.0625, 0.1, 0.5, 1} {
 		b.Run(fmt.Sprintf("factor=%g", factor), func(b *testing.B) {

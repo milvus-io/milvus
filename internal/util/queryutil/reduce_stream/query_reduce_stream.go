@@ -787,11 +787,12 @@ func SplitRetrieveResult(result *internalpb.RetrieveResults, chunkBytes int, sen
 	}
 
 	first := true
-	emit := func(units []queryReduceUnit) error {
-		chunk, err := buildRetrieveChunk(units)
+	emit := func(start, end int) error {
+		chunk, err := queryutil.RangeSliceRetrieveResults(result, start, end)
 		if err != nil {
 			return err
 		}
+		chunk.Status = merr.Success()
 		if first {
 			// Workers materialize the result before splitting it, so HasMoreResult is
 			// already known. Carry it in the first Chunk, including an empty result.
@@ -812,40 +813,38 @@ func SplitRetrieveResult(result *internalpb.RetrieveResults, chunkBytes int, sen
 		return send(chunk)
 	}
 
-	units := make([]queryReduceUnit, 0)
+	start := 0
 	accumulatedBytes := 0
 	buffer := orderedChildBuffer{sizeRow: queryutil.NewOrderedRowSizeCalculator(result.GetFieldsData(), result.GetComputedResults(), nil).RowSize}
 	for row := 0; row < rowCount; row++ {
-		unit := queryReduceUnit{result: result, rowIndex: int64(row)}
-		unitBytes, err := buffer.reducibleByteSize(unit)
+		unitBytes, err := buffer.reducibleByteSize(queryReduceUnit{result: result, rowIndex: int64(row)})
 		if err != nil {
 			return err
 		}
-		if unitBytes > chunkBytes && len(units) > 0 {
-			if err := emit(units); err != nil {
+		if unitBytes > chunkBytes && row > start {
+			if err := emit(start, row); err != nil {
 				return err
 			}
-			units = nil
+			start = row
 			accumulatedBytes = 0
 		}
-		units = append(units, unit)
 		accumulatedBytes += unitBytes
 		if first && row == rowCount-1 && (result.GetIds() == nil || result.GetIds().GetIdField() != nil) {
 			// All Units fit one Chunk under the existing sizing rules. Forward
-			// the original result unchanged instead of copying every row.
+			// the original result unchanged instead of slicing.
 			return send(result)
 		}
 		if accumulatedBytes < chunkBytes {
 			continue
 		}
-		if err := emit(units); err != nil {
+		if err := emit(start, row+1); err != nil {
 			return err
 		}
-		units = nil
+		start = row + 1
 		accumulatedBytes = 0
 	}
-	if len(units) > 0 {
-		return emit(units)
+	if start < rowCount {
+		return emit(start, rowCount)
 	}
 	return nil
 }

@@ -9,6 +9,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/milvus-io/milvus/internal/util/queryutil"
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/views/qviews"
@@ -254,6 +255,11 @@ func (s *Server) QueryOnViewStream(stream viewpb.ViewQueryService_QueryOnViewStr
 		sendErr = stream.Send(&viewpb.QueryOnViewStreamResponse{
 			Payload: &viewpb.QueryOnViewStreamResponse_Chunk{Chunk: chunk},
 		})
+		if sendErr == nil {
+			// gRPC Send marshals synchronously; clear sent pointer-bearing slots
+			// so already-sent strings/JSON/bytes can be reclaimed during backpressure.
+			queryutil.ClearRetrieveResultPayloadPointers(chunk)
+		}
 		return sendErr
 	})
 	if sendErr != nil {

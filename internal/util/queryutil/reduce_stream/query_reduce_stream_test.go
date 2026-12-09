@@ -1169,3 +1169,67 @@ func (s *queryTestStream) closeCount() int {
 	defer s.mu.Unlock()
 	return s.closeCalls
 }
+
+func TestSplitRetrieveResultRangeSlicesAndClearsSentPointers(t *testing.T) {
+	ids := []string{"pk-0", "pk-1", "pk-2"}
+	strs := []string{"alpha", "beta", "gamma"}
+	jsons := [][]byte{[]byte(`{"a":1}`), []byte(`{"b":2}`), []byte(`{"c":3}`)}
+	elems := []*internalpb.ElementIndices{{Indices: []int32{0}}, {Indices: []int32{1}}, {Indices: []int32{2}}}
+	result := &internalpb.RetrieveResults{
+		Status:         merr.Success(),
+		ElementLevel:   true,
+		Ids:            &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: ids}}},
+		ElementIndices: elems,
+		FieldsData: []*schemapb.FieldData{
+			{
+				Type: schemapb.DataType_VarChar, FieldId: 101,
+				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+					Data: &schemapb.ScalarField_StringData{StringData: &schemapb.StringArray{Data: strs}},
+				}},
+			},
+			{
+				Type: schemapb.DataType_JSON, FieldId: 102,
+				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+					Data: &schemapb.ScalarField_JsonData{JsonData: &schemapb.JSONArray{Data: jsons}},
+				}},
+			},
+			{
+				// Nullable all-null field with omitted backing Data slice must not panic.
+				Type: schemapb.DataType_VarChar, FieldId: 103,
+				ValidData: []bool{false, false, false},
+				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+					Data: &schemapb.ScalarField_StringData{StringData: &schemapb.StringArray{}},
+				}},
+			},
+		},
+	}
+
+	var gotIDs, gotStrs []string
+	var gotJSONs [][]byte
+	chunkIndex := 0
+	err := SplitRetrieveResult(result, 1, func(chunk *internalpb.RetrieveResults) error {
+		// Bounded 3-index sub-slice: cap equals len so chunks cannot clobber neighbors.
+		require.Equal(t, len(chunk.GetIds().GetStrId().GetData()), cap(chunk.GetIds().GetStrId().GetData()))
+		gotIDs = append(gotIDs, chunk.GetIds().GetStrId().GetData()...)
+		gotStrs = append(gotStrs, chunk.GetFieldsData()[0].GetScalars().GetStringData().GetData()...)
+		gotJSONs = append(gotJSONs, chunk.GetFieldsData()[1].GetScalars().GetJsonData().GetData()...)
+		queryutil.ClearRetrieveResultPayloadPointers(chunk)
+		// Sent row is cleared in place while later rows remain intact.
+		require.Empty(t, ids[chunkIndex])
+		require.Empty(t, strs[chunkIndex])
+		require.Nil(t, jsons[chunkIndex])
+		require.Nil(t, elems[chunkIndex])
+		if chunkIndex+1 < len(ids) {
+			require.NotEmpty(t, ids[chunkIndex+1])
+			require.NotEmpty(t, strs[chunkIndex+1])
+			require.NotNil(t, jsons[chunkIndex+1])
+		}
+		chunkIndex++
+		return nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, 3, chunkIndex)
+	require.Equal(t, []string{"pk-0", "pk-1", "pk-2"}, gotIDs)
+	require.Equal(t, []string{"alpha", "beta", "gamma"}, gotStrs)
+	require.Equal(t, [][]byte{[]byte(`{"a":1}`), []byte(`{"b":2}`), []byte(`{"c":3}`)}, gotJSONs)
+}

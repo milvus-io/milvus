@@ -18,7 +18,9 @@ package reduce
 
 import (
 	"context"
+	"io"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -139,4 +141,94 @@ func TestChildStreamsClosePreservesMultipleErrors(t *testing.T) {
 	err := streams.Close()
 	require.ErrorIs(t, err, first)
 	require.ErrorIs(t, err, second)
+}
+
+type scriptedChildStream struct {
+	chunks []int
+	next   int
+	recvs  atomic.Int32
+	closed atomic.Int32
+}
+
+func (s *scriptedChildStream) Recv() (int, error) {
+	s.recvs.Add(1)
+	if s.next >= len(s.chunks) {
+		return 0, io.EOF
+	}
+	v := s.chunks[s.next]
+	s.next++
+	return v, nil
+}
+
+func (s *scriptedChildStream) Close() error {
+	s.closed.Add(1)
+	return nil
+}
+
+func (*scriptedChildStream) Interrupt() (int, error) {
+	panic("not implemented")
+}
+
+func TestChildStreamsReusesPullLoopAndRespectsBackpressure(t *testing.T) {
+	for _, mode := range []string{"all", "any"} {
+		t.Run(mode, func(t *testing.T) {
+			c0 := &scriptedChildStream{chunks: []int{1, 2, 3}}
+			c1 := &scriptedChildStream{chunks: []int{10, 20}}
+			streams := NewChildStreams[int]([]ReduceStream[int]{c0, c1})
+			buf := make([][]int, 2)
+			receive := streams.ReceiveUntilReady
+			if mode == "any" {
+				receive = streams.ReceiveAnyReady
+			}
+
+			var collected []int
+			for {
+				err := receive(
+					func(i int) bool { return len(buf[i]) > 0 },
+					func(i int, chunk int) error {
+						buf[i] = append(buf[i], chunk)
+						return nil
+					},
+				)
+				require.NoError(t, err)
+				progressed := false
+				for i := range buf {
+					if len(buf[i]) > 0 {
+						collected = append(collected, buf[i][0])
+						buf[i] = buf[i][1:]
+						progressed = true
+					}
+				}
+				if !progressed {
+					break
+				}
+			}
+			require.ElementsMatch(t, []int{1, 2, 3, 10, 20}, collected)
+			require.Equal(t, int32(4), c0.recvs.Load())
+			require.Equal(t, int32(3), c1.recvs.Load())
+			require.True(t, streams.IsDrained(0))
+			require.True(t, streams.IsDrained(1))
+			require.NoError(t, streams.Close())
+			require.Equal(t, int32(1), c0.closed.Load())
+			require.Equal(t, int32(1), c1.closed.Load())
+		})
+	}
+
+	// Early Close after receiving Chunk 0 must stop the idle pull goroutine cleanly.
+	child := &scriptedChildStream{chunks: []int{1, 2, 3}}
+	streams := NewChildStreams[int]([]ReduceStream[int]{child})
+	got := 0
+	err := streams.ReceiveUntilReady(
+		func(int) bool { return got > 0 },
+		func(_ int, chunk int) error {
+			got = chunk
+			return nil
+		},
+	)
+	require.NoError(t, err)
+	require.Equal(t, 1, got)
+	require.Equal(t, int32(1), child.recvs.Load())
+	require.NoError(t, streams.Close())
+	require.Equal(t, int32(1), child.recvs.Load())
+	require.Equal(t, int32(1), child.closed.Load())
 }

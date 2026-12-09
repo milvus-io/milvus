@@ -899,7 +899,10 @@ func (s *streamTestScheduler) Search(context.Context, SearchSegmentTasks) (*inte
 }
 
 func (s *streamTestScheduler) Query(context.Context, QuerySegmentTasks) (*internalpb.RetrieveResults, error) {
-	return s.queryResult, nil
+	if s.queryResult == nil {
+		return nil, nil
+	}
+	return proto.Clone(s.queryResult).(*internalpb.RetrieveResults), nil
 }
 
 type streamBlockingScheduler struct {
@@ -1036,4 +1039,56 @@ func TestViewStreamPreservesSendErrorAndStopsSplitting(t *testing.T) {
 		require.Equal(t, codes.Internal, status.Code(err))
 		require.Zero(t, stream.sent)
 	})
+}
+
+type directQueryResultScheduler struct {
+	streamTestScheduler
+	owned *internalpb.RetrieveResults
+}
+
+func (s *directQueryResultScheduler) Query(context.Context, QuerySegmentTasks) (*internalpb.RetrieveResults, error) {
+	return s.owned, nil
+}
+
+func TestQueryOnViewStreamClearsSentPayloadPointers(t *testing.T) {
+	ids := []string{"pk-0", "pk-1", "pk-2"}
+	vals := []string{"val-0", "val-1", "val-2"}
+	owned := &internalpb.RetrieveResults{
+		Status: merr.Success(),
+		Ids:    &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: ids}}},
+		FieldsData: []*schemapb.FieldData{{
+			Type: schemapb.DataType_VarChar, FieldId: 101,
+			Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+				Data: &schemapb.ScalarField_StringData{StringData: &schemapb.StringArray{Data: vals}},
+			}},
+		}},
+	}
+	tasks := &streamTestQueryTasks{tasks: []QuerySegmentTask{struct{}{}}}
+	server := NewServer(&streamTestProvider{queryTasks: tasks}, &directQueryResultScheduler{owned: owned})
+	client, cleanup := startSearchStreamTestServer(t, server)
+	defer cleanup()
+
+	stream, err := reduce.NewQueryGRPCReduceStream(t.Context(), client, &viewpb.QueryOnViewRequest{
+		LegacyReq:        &internalpb.RetrieveRequest{CollectionID: 10, Limit: 3},
+		ShardId:          streamTestRequest().GetShardId(),
+		Version:          streamTestRequest().GetVersion(),
+		Mvcc:             streamTestRequest().GetMvcc(),
+		StreamChunkBytes: 1,
+	})
+	require.NoError(t, err)
+	var gotIDs, gotVals []string
+	for {
+		chunk, recvErr := stream.Recv()
+		if errors.Is(recvErr, io.EOF) {
+			break
+		}
+		require.NoError(t, recvErr)
+		gotIDs = append(gotIDs, chunk.GetIds().GetStrId().GetData()...)
+		gotVals = append(gotVals, chunk.GetFieldsData()[0].GetScalars().GetStringData().GetData()...)
+	}
+	require.NoError(t, stream.Close())
+	require.Equal(t, []string{"pk-0", "pk-1", "pk-2"}, gotIDs)
+	require.Equal(t, []string{"val-0", "val-1", "val-2"}, gotVals)
+	require.Equal(t, []string{"", "", ""}, ids)
+	require.Equal(t, []string{"", "", ""}, vals)
 }

@@ -887,10 +887,23 @@ func rangeSliceRetrieveResults(result *internalpb.RetrieveResults, start, end in
 	// Propagate element-level metadata
 	newResult.ElementLevel = result.GetElementLevel()
 	if result.GetElementLevel() && len(result.GetElementIndices()) > 0 {
-		newResult.ElementIndices = result.GetElementIndices()[start:end]
+		newResult.ElementIndices = result.GetElementIndices()[start:end:end]
 	}
 
 	return newResult, nil
+}
+
+// rangeSlice returns a zero-copy bounded sub-slice when data covers [start, end),
+// or a zero-filled slice when nullable all-null storage omitted backing data.
+func rangeSlice[T any](data []T, start, end int) []T {
+	if len(data) >= end {
+		return data[start:end:end]
+	}
+	out := make([]T, end-start)
+	if start < len(data) {
+		copy(out, data[start:])
+	}
+	return out
 }
 
 // rangeSliceIDs extracts a contiguous range [start, end) from IDs.
@@ -902,10 +915,10 @@ func rangeSliceIDs(ids *schemapb.IDs, start, end int) *schemapb.IDs {
 	switch ids.GetIdField().(type) {
 	case *schemapb.IDs_IntId:
 		data := ids.GetIntId().GetData()
-		return &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: data[start:end]}}}
+		return &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: data[start:end:end]}}}
 	case *schemapb.IDs_StrId:
 		data := ids.GetStrId().GetData()
-		return &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: data[start:end]}}}
+		return &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: data[start:end:end]}}}
 	}
 
 	return nil
@@ -937,10 +950,18 @@ func rangeSliceFieldData(fd *schemapb.FieldData, start, end int) (*schemapb.Fiel
 		newFd.Field = &schemapb.FieldData_Vectors{
 			Vectors: vectors,
 		}
+	case *schemapb.FieldData_StructArrays:
+		sa, err := rangeSliceStructArrayField(fd.GetStructArrays(), start, end)
+		if err != nil {
+			return nil, err
+		}
+		newFd.Field = &schemapb.FieldData_StructArrays{
+			StructArrays: sa,
+		}
 	}
 
 	if validData := typeutil.GetFieldDataValidData(fd); len(validData) > 0 {
-		typeutil.SetFieldDataValidData(newFd, validData[start:end])
+		typeutil.SetFieldDataValidData(newFd, validData[start:end:end])
 	}
 
 	return newFd, nil
@@ -968,34 +989,34 @@ func rangeSliceScalarField(sf *schemapb.ScalarField, start, end int) *schemapb.S
 
 	switch sf.GetData().(type) {
 	case *schemapb.ScalarField_BoolData:
-		newSf.Data = &schemapb.ScalarField_BoolData{BoolData: &schemapb.BoolArray{Data: sf.GetBoolData().GetData()[start:end]}}
+		newSf.Data = &schemapb.ScalarField_BoolData{BoolData: &schemapb.BoolArray{Data: rangeSlice(sf.GetBoolData().GetData(), start, end)}}
 	case *schemapb.ScalarField_IntData:
-		newSf.Data = &schemapb.ScalarField_IntData{IntData: &schemapb.IntArray{Data: sf.GetIntData().GetData()[start:end]}}
+		newSf.Data = &schemapb.ScalarField_IntData{IntData: &schemapb.IntArray{Data: rangeSlice(sf.GetIntData().GetData(), start, end)}}
 	case *schemapb.ScalarField_LongData:
-		newSf.Data = &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: sf.GetLongData().GetData()[start:end]}}
+		newSf.Data = &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: rangeSlice(sf.GetLongData().GetData(), start, end)}}
 	case *schemapb.ScalarField_FloatData:
-		newSf.Data = &schemapb.ScalarField_FloatData{FloatData: &schemapb.FloatArray{Data: sf.GetFloatData().GetData()[start:end]}}
+		newSf.Data = &schemapb.ScalarField_FloatData{FloatData: &schemapb.FloatArray{Data: rangeSlice(sf.GetFloatData().GetData(), start, end)}}
 	case *schemapb.ScalarField_DoubleData:
-		newSf.Data = &schemapb.ScalarField_DoubleData{DoubleData: &schemapb.DoubleArray{Data: sf.GetDoubleData().GetData()[start:end]}}
+		newSf.Data = &schemapb.ScalarField_DoubleData{DoubleData: &schemapb.DoubleArray{Data: rangeSlice(sf.GetDoubleData().GetData(), start, end)}}
 	case *schemapb.ScalarField_StringData:
-		newSf.Data = &schemapb.ScalarField_StringData{StringData: &schemapb.StringArray{Data: sf.GetStringData().GetData()[start:end]}}
+		newSf.Data = &schemapb.ScalarField_StringData{StringData: &schemapb.StringArray{Data: rangeSlice(sf.GetStringData().GetData(), start, end)}}
 	case *schemapb.ScalarField_BytesData:
-		newSf.Data = &schemapb.ScalarField_BytesData{BytesData: &schemapb.BytesArray{Data: sf.GetBytesData().GetData()[start:end]}}
+		newSf.Data = &schemapb.ScalarField_BytesData{BytesData: &schemapb.BytesArray{Data: rangeSlice(sf.GetBytesData().GetData(), start, end)}}
 	case *schemapb.ScalarField_JsonData:
-		newSf.Data = &schemapb.ScalarField_JsonData{JsonData: &schemapb.JSONArray{Data: sf.GetJsonData().GetData()[start:end]}}
+		newSf.Data = &schemapb.ScalarField_JsonData{JsonData: &schemapb.JSONArray{Data: rangeSlice(sf.GetJsonData().GetData(), start, end)}}
 	case *schemapb.ScalarField_ArrayData:
 		newSf.Data = &schemapb.ScalarField_ArrayData{ArrayData: &schemapb.ArrayArray{
-			Data:        sf.GetArrayData().GetData()[start:end],
+			Data:        rangeSlice(sf.GetArrayData().GetData(), start, end),
 			ElementType: sf.GetArrayData().GetElementType(),
 		}}
 	case *schemapb.ScalarField_GeometryData:
-		newSf.Data = &schemapb.ScalarField_GeometryData{GeometryData: &schemapb.GeometryArray{Data: sf.GetGeometryData().GetData()[start:end]}}
+		newSf.Data = &schemapb.ScalarField_GeometryData{GeometryData: &schemapb.GeometryArray{Data: rangeSlice(sf.GetGeometryData().GetData(), start, end)}}
 	case *schemapb.ScalarField_GeometryWktData:
-		newSf.Data = &schemapb.ScalarField_GeometryWktData{GeometryWktData: &schemapb.GeometryWktArray{Data: sf.GetGeometryWktData().GetData()[start:end]}}
+		newSf.Data = &schemapb.ScalarField_GeometryWktData{GeometryWktData: &schemapb.GeometryWktArray{Data: rangeSlice(sf.GetGeometryWktData().GetData(), start, end)}}
 	case *schemapb.ScalarField_TimestamptzData:
-		newSf.Data = &schemapb.ScalarField_TimestamptzData{TimestamptzData: &schemapb.TimestamptzArray{Data: sf.GetTimestamptzData().GetData()[start:end]}}
+		newSf.Data = &schemapb.ScalarField_TimestamptzData{TimestamptzData: &schemapb.TimestamptzArray{Data: rangeSlice(sf.GetTimestamptzData().GetData(), start, end)}}
 	case *schemapb.ScalarField_MolData:
-		newSf.Data = &schemapb.ScalarField_MolData{MolData: &schemapb.MolArray{Data: sf.GetMolData().GetData()[start:end]}}
+		newSf.Data = &schemapb.ScalarField_MolData{MolData: &schemapb.MolArray{Data: rangeSlice(sf.GetMolData().GetData(), start, end)}}
 	}
 
 	return newSf
@@ -1027,28 +1048,28 @@ func rangeSliceVectorField(vf *schemapb.VectorField, start, end int, validData [
 	switch vf.GetData().(type) {
 	case *schemapb.VectorField_FloatVector:
 		data := vf.GetFloatVector().GetData()
-		newVf.Data = &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: data[dataStart*dim : dataEnd*dim]}}
+		newVf.Data = &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: data[dataStart*dim : dataEnd*dim : dataEnd*dim]}}
 	case *schemapb.VectorField_BinaryVector:
 		bytesPerRow := dim / 8
 		data := vf.GetBinaryVector()
-		newVf.Data = &schemapb.VectorField_BinaryVector{BinaryVector: data[dataStart*bytesPerRow : dataEnd*bytesPerRow]}
+		newVf.Data = &schemapb.VectorField_BinaryVector{BinaryVector: data[dataStart*bytesPerRow : dataEnd*bytesPerRow : dataEnd*bytesPerRow]}
 	case *schemapb.VectorField_Float16Vector:
 		bytesPerRow := dim * 2
 		data := vf.GetFloat16Vector()
-		newVf.Data = &schemapb.VectorField_Float16Vector{Float16Vector: data[dataStart*bytesPerRow : dataEnd*bytesPerRow]}
+		newVf.Data = &schemapb.VectorField_Float16Vector{Float16Vector: data[dataStart*bytesPerRow : dataEnd*bytesPerRow : dataEnd*bytesPerRow]}
 	case *schemapb.VectorField_Bfloat16Vector:
 		bytesPerRow := dim * 2
 		data := vf.GetBfloat16Vector()
-		newVf.Data = &schemapb.VectorField_Bfloat16Vector{Bfloat16Vector: data[dataStart*bytesPerRow : dataEnd*bytesPerRow]}
+		newVf.Data = &schemapb.VectorField_Bfloat16Vector{Bfloat16Vector: data[dataStart*bytesPerRow : dataEnd*bytesPerRow : dataEnd*bytesPerRow]}
 	case *schemapb.VectorField_Int8Vector:
 		bytesPerRow := dim // 1 byte per element
 		data := vf.GetInt8Vector()
-		newVf.Data = &schemapb.VectorField_Int8Vector{Int8Vector: data[dataStart*bytesPerRow : dataEnd*bytesPerRow]}
+		newVf.Data = &schemapb.VectorField_Int8Vector{Int8Vector: data[dataStart*bytesPerRow : dataEnd*bytesPerRow : dataEnd*bytesPerRow]}
 	case *schemapb.VectorField_SparseFloatVector:
 		contents := vf.GetSparseFloatVector().GetContents()
 		newVf.Data = &schemapb.VectorField_SparseFloatVector{
 			SparseFloatVector: &schemapb.SparseFloatArray{
-				Contents: contents[dataStart:dataEnd],
+				Contents: contents[dataStart:dataEnd:dataEnd],
 				Dim:      vf.GetSparseFloatVector().GetDim(),
 			},
 		}
@@ -1069,7 +1090,7 @@ func rangeSliceVectorField(vf *schemapb.VectorField, start, end int, validData [
 				newData = append(newData, data[i])
 			}
 		} else {
-			newData = data[dataStart:dataEnd]
+			newData = data[dataStart:dataEnd:dataEnd]
 		}
 		newVf.Data = &schemapb.VectorField_VectorArray{
 			VectorArray: &schemapb.VectorArray{

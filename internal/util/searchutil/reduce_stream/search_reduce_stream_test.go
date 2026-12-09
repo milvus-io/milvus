@@ -902,6 +902,65 @@ func TestSplitSearchResultSingleChunkStillValidates(t *testing.T) {
 	}
 }
 
+func TestSplitSearchResultSmallBlobFastPath(t *testing.T) {
+	t.Run("valid_small_blob_forwards_unchanged", func(t *testing.T) {
+		result := newSearchChunk(1, 2, []testHit{{1, .9}, {2, .8}})
+		blob, err := proto.Marshal(result.ResultData)
+		require.NoError(t, err)
+		require.LessOrEqual(t, len(blob), (256*1024)/8)
+		result.ResultData, result.SlicedBlob = nil, blob
+
+		var chunks []*internalpb.SearchResults
+		err = SplitSearchResult(result, 256*1024, func(chunk *internalpb.SearchResults) error {
+			chunks = append(chunks, chunk)
+			return nil
+		})
+		require.NoError(t, err)
+		require.Len(t, chunks, 1)
+		require.Same(t, result, chunks[0])
+		require.Nil(t, chunks[0].ResultData)
+		require.Equal(t, blob, chunks[0].SlicedBlob)
+	})
+
+	t.Run("mismatched_dimensions_rejected", func(t *testing.T) {
+		for _, field := range []string{"nq", "topK"} {
+			result := newSearchChunk(1, 2, []testHit{{1, .9}})
+			if field == "nq" {
+				result.ResultData.NumQueries = 2
+			} else {
+				result.ResultData.TopK = 3
+			}
+			blob, err := proto.Marshal(result.ResultData)
+			require.NoError(t, err)
+			result.ResultData, result.SlicedBlob = nil, blob
+
+			err = SplitSearchResult(result, 256*1024, func(*internalpb.SearchResults) error {
+				t.Fatal("invalid blob must not emit")
+				return nil
+			})
+			require.ErrorIs(t, err, merr.ErrServiceInternal)
+		}
+	})
+
+	t.Run("empty_small_blob_still_normalizes", func(t *testing.T) {
+		result := newSearchChunk(1, 2, nil)
+		blob, err := proto.Marshal(result.ResultData)
+		require.NoError(t, err)
+		result.ResultData, result.SlicedBlob = nil, blob
+
+		var chunks []*internalpb.SearchResults
+		err = SplitSearchResult(result, 256*1024, func(chunk *internalpb.SearchResults) error {
+			chunks = append(chunks, chunk)
+			return nil
+		})
+		require.NoError(t, err)
+		require.Len(t, chunks, 1)
+		require.Nil(t, chunks[0].SlicedBlob)
+		require.NotNil(t, chunks[0].ResultData)
+		require.Empty(t, chunks[0].ResultData.Scores)
+	})
+}
+
 func BenchmarkSplitSearchResultAndMarshal(b *testing.B) {
 	for _, tc := range []struct {
 		name          string
