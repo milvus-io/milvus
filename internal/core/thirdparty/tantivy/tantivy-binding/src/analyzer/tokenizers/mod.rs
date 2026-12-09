@@ -1,5 +1,9 @@
+#[cfg(all(feature = "analyzer-offline", feature = "analyzer-remote-tls"))]
+compile_error!("analyzer-offline and analyzer-remote-tls cannot be enabled together");
+
 mod char_filter_tokenizer;
 mod char_group_tokenizer;
+#[cfg(not(feature = "analyzer-offline"))]
 mod grpc_tokenizer;
 mod icu_tokneizer;
 mod jieba_tokenizer;
@@ -13,6 +17,7 @@ mod tokenizer;
 
 pub use self::char_filter_tokenizer::CharFilterTokenizer;
 pub use self::char_group_tokenizer::CharGroupTokenizer;
+#[cfg(not(feature = "analyzer-offline"))]
 pub use self::grpc_tokenizer::GrpcTokenizer;
 pub use self::icu_tokneizer::IcuTokenizer;
 pub use self::jieba_tokenizer::JiebaTokenizer;
