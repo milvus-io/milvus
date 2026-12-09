@@ -23,6 +23,8 @@ import (
 
 // Client exposes QueryView query client domains.
 type Client interface {
+	// SearchAndMaterialize holds the Search attempt through all projections and final rendering.
+	SearchAndMaterialize(context.Context, LegacySearchRequest, func(*LegacySearchResult) error) error
 	Close()
 	Legacy() LegacyClient
 }
@@ -57,6 +59,8 @@ type LegacySearchRequest struct {
 }
 
 type LegacySearchResult struct {
+	// Hits owns worker pins for an opted-in search. Close after the last projection.
+	Hits    *SearchHitMaterialization
 	Results []*internalpb.SearchResults
 	Stream  searchreducestream.ReduceStream
 	// SubStreams contains one final stream per Hybrid sub-search, in request order.
@@ -127,6 +131,10 @@ func (c *legacyOnlyClient) Legacy() LegacyClient {
 	return c.legacy
 }
 
+func (c *legacyOnlyClient) SearchAndMaterialize(ctx context.Context, req LegacySearchRequest, finish func(*LegacySearchResult) error) error {
+	return c.legacy.SearchAndMaterialize(ctx, req, finish)
+}
+
 type legacyClient struct {
 	shardClient   *shardViewQueryClient
 	shardResolver resolver.ShardResolver
@@ -182,6 +190,31 @@ func (c *legacyClient) MaxRetries() int {
 
 func (c *legacyClient) Search(ctx context.Context, req *LegacySearchRequest) (result *LegacySearchResult, err error) {
 	defer func() { err = ToMilvusError(err) }()
+	return c.search(ctx, req)
+}
+
+func (c *legacyClient) SearchAndMaterialize(ctx context.Context, req LegacySearchRequest, finish func(*LegacySearchResult) error) error {
+	return RunSearchAttempts(ctx, req, c.MaxRetries(), c.openPinnedSearch, finish)
+}
+
+func (c *legacyClient) openPinnedSearch(ctx context.Context, req *LegacySearchRequest) (*LegacySearchResult, error) {
+	session := &SearchHitSession{client: c.shardClient.queryServiceClient, owners: map[string]hitOwner{}}
+	shard := *c.shardClient
+	shard.queryServiceClient = &retainingSearchClient{ViewQueryServiceClient: shard.queryServiceClient, session: session}
+	client := *c
+	client.shardClient = &shard
+	result, err := client.search(ctx, req)
+	if err != nil {
+		if closeErr := session.Close(ctx); closeErr != nil {
+			mlog.Warn(ctx, "failed to release Search hit pins", mlog.Err(closeErr))
+		}
+		return nil, err
+	}
+	result.Hits = NewSearchHitMaterialization(session)
+	return result, nil
+}
+
+func (c *legacyClient) search(ctx context.Context, req *LegacySearchRequest) (*LegacySearchResult, error) {
 	if req.AllowStreaming {
 		c.shardClient.selection.maybeCleanup(time.Now())
 		return c.searchStream(ctx, req, req.ReduceStreamChunkBytes)

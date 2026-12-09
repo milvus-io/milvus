@@ -78,6 +78,10 @@ func (c *viewQueryClientImpl) Legacy() LegacyClient {
 	return c.legacyClient
 }
 
+func (c *viewQueryClientImpl) SearchAndMaterialize(ctx context.Context, req LegacySearchRequest, finish func(*LegacySearchResult) error) error {
+	return c.legacyClient.SearchAndMaterialize(ctx, req, finish)
+}
+
 // Search implements ViewQueryClient.Search.
 func (c *viewQueryClientImpl) Search(ctx context.Context, req *SearchRequest) (result *SearchResult, err error) {
 	defer func() { err = ToMilvusError(err) }()

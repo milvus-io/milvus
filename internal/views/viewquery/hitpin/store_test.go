@@ -63,3 +63,19 @@ func TestAbandonedPinExpires(t *testing.T) {
 	require.Error(t, err)
 	require.EqualValues(t, 1, segment.releases.Load())
 }
+
+func TestPinsIdentifyWALOwnerIncarnation(t *testing.T) {
+	var first, restarted Store
+	defer first.Close()
+	defer restarted.Close()
+	publish := func(owner *Store) []byte {
+		loc := &internalpb.SearchHitLocations{SegmentIds: []int64{7}, SegmentOffsets: []int64{4}}
+		token, err := owner.Publish(t.Context(), Snapshot{}, loc, &testSegment{}, time.Now().Add(time.Hour))
+		require.NoError(t, err)
+		return token
+	}
+	a, b, c := publish(&first), publish(&first), publish(&restarted)
+	require.NotEqual(t, a, b)
+	require.True(t, SameIssuer(a, b))
+	require.False(t, SameIssuer(a, c))
+}
