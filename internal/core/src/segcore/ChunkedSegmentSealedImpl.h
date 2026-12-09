@@ -280,6 +280,9 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     }
 
     void
+    check_search(const query::Plan* plan) const override;
+
+    void
     ValidateSchemaCompatibility(const SchemaPtr& plan_schema) const;
 
     void
@@ -866,9 +869,6 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                 const char* caller_tag,
                 double& elapsed_ms,
                 milvus::OpContext* op_ctx = nullptr) const;
-
-    void
-    check_search(const query::Plan* plan) const override;
 
     int64_t
     get_active_count(Timestamp ts) const override;

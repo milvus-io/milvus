@@ -4881,18 +4881,20 @@ type queryNodeConfig struct {
 	ReadAheadPolicy     ParamItem `refreshable:"false"`
 	ChunkCacheWarmingUp ParamItem `refreshable:"true"`
 
-	MaxUnsolvedQueueSize  ParamItem `refreshable:"true"`
-	MaxQueueWaitRatio     ParamItem `refreshable:"true"`
-	MaxQueueWait          ParamItem `refreshable:"true"`
-	MaxReadConcurrency    ParamItem `refreshable:"true"`
-	MaxGpuReadConcurrency ParamItem `refreshable:"false"`
-	MaxGroupNQ            ParamItem `refreshable:"true"`
-	NQMergeRatio          ParamItem `refreshable:"true"`
-	MaxDeadlineMergeGap   ParamItem `refreshable:"true"`
-	TopKMergeRatio        ParamItem `refreshable:"true"`
-	CPURatio              ParamItem `refreshable:"true"`
-	GracefulStopTimeout   ParamItem `refreshable:"false"`
-	MigrateDataTimeout    ParamItem `refreshable:"false"`
+	MaxUnsolvedQueueSize             ParamItem `refreshable:"true"`
+	MaxQueueWaitRatio                ParamItem `refreshable:"true"`
+	MaxQueueWait                     ParamItem `refreshable:"true"`
+	SearchSegmentIteratorBatchSize   ParamItem `refreshable:"true"`
+	SearchSegmentIteratorScaleFactor ParamItem `refreshable:"true"`
+	MaxReadConcurrency               ParamItem `refreshable:"true"`
+	MaxGpuReadConcurrency            ParamItem `refreshable:"false"`
+	MaxGroupNQ                       ParamItem `refreshable:"true"`
+	NQMergeRatio                     ParamItem `refreshable:"true"`
+	MaxDeadlineMergeGap              ParamItem `refreshable:"true"`
+	TopKMergeRatio                   ParamItem `refreshable:"true"`
+	CPURatio                         ParamItem `refreshable:"true"`
+	GracefulStopTimeout              ParamItem `refreshable:"false"`
+	MigrateDataTimeout               ParamItem `refreshable:"false"`
 
 	EnableResultZeroCopy ParamItem `refreshable:"true"`
 
@@ -6039,6 +6041,24 @@ Without another eligible replica, the refusal reaches the caller. Tasks labeled 
 		Export:       true,
 	}
 	p.MaxQueueWait.Init(base.mgr)
+
+	p.SearchSegmentIteratorBatchSize = ParamItem{
+		Key:          "queryNode.searchSegmentIteratorBatchSize",
+		Version:      "3.0.0",
+		DefaultValue: "0",
+		Doc:          "Per-segment initial pull budget (in hits) for sealed plain ANN search via segmentIterator on SearchOnViewStream. When a query plan reduces topK below the request topK, the reduced plan topK is used as the initial pull budget unless this value is negative (< 0 force-disables segmentIterator). 0 disables segmentIterator when no plan topK reduction applies.",
+		Export:       true,
+	}
+	p.SearchSegmentIteratorBatchSize.Init(base.mgr)
+
+	p.SearchSegmentIteratorScaleFactor = ParamItem{
+		Key:          "queryNode.searchSegmentIteratorScaleFactor",
+		Version:      "3.0.0",
+		DefaultValue: "5.0",
+		Doc:          "Multiplicative topK expansion factor for follow-up progressive vector_search pulls inside SearchSegmentIterator, capped at the full request topK. Values <= 1.0 jump directly to full request topK on the second pull (2-step).",
+		Export:       true,
+	}
+	p.SearchSegmentIteratorScaleFactor.Init(base.mgr)
 
 	p.MaxGroupNQ = ParamItem{
 		Key:          "queryNode.grouping.maxNQ",

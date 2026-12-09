@@ -237,6 +237,125 @@ func TestConsumeSearchResultStreamScoreInfo(t *testing.T) {
 	}
 }
 
+func TestConsumeSearchResultStreamSortsRescuedHits(t *testing.T) {
+	t.Run("L2 rescued hit and cross-chunk equal-score tie re-sorted with fields", func(t *testing.T) {
+		c1 := &internalpb.SearchResults{
+			Status:     merr.Success(),
+			MetricType: metric.L2,
+			ResultData: &schemapb.SearchResultData{
+				NumQueries: 1,
+				TopK:       4,
+				Topks:      []int64{2},
+				Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{
+					IntId: &schemapb.LongArray{Data: []int64{10, 20}},
+				}},
+				Scores: []float32{-0.10, -0.20},
+				FieldsData: []*schemapb.FieldData{
+					{
+						Type:      schemapb.DataType_Int64,
+						FieldName: "tag",
+						FieldId:   101,
+						Field: &schemapb.FieldData_Scalars{
+							Scalars: &schemapb.ScalarField{
+								Data: &schemapb.ScalarField_LongData{
+									LongData: &schemapb.LongArray{Data: []int64{100, 200}},
+								},
+							},
+						},
+					},
+				},
+			},
+		}
+		c2 := &internalpb.SearchResults{
+			Status:     merr.Success(),
+			MetricType: metric.L2,
+			ResultData: &schemapb.SearchResultData{
+				NumQueries: 1,
+				TopK:       4,
+				Topks:      []int64{2},
+				Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{
+					IntId: &schemapb.LongArray{Data: []int64{30, 15}},
+				}},
+				Scores: []float32{-0.15, -0.20},
+				FieldsData: []*schemapb.FieldData{
+					{
+						Type:      schemapb.DataType_Int64,
+						FieldName: "tag",
+						FieldId:   101,
+						Field: &schemapb.FieldData_Scalars{
+							Scalars: &schemapb.ScalarField{
+								Data: &schemapb.ScalarField_LongData{
+									LongData: &schemapb.LongArray{Data: []int64{300, 150}},
+								},
+							},
+						},
+					},
+				},
+			},
+		}
+		stream := &searchTaskReduceStream{chunks: []*internalpb.SearchResults{c1, c2}}
+		request := &internalpb.SearchRequest{Nq: 1, Topk: 4}
+		res, _, err := (&SearchTask{}).consumeSearchResultStream(
+			stream, request, newSearchScoreInfo(metric.L2, false), func(*internalpb.SearchResults) {})
+		require.NoError(t, err)
+		data := res.GetResults()
+		require.Equal(t, []int64{10, 30, 15, 20}, data.GetIds().GetIntId().GetData())
+		require.Equal(t, []float32{0.10, 0.15, 0.20, 0.20}, data.GetScores())
+		require.Equal(t, []int64{100, 300, 150, 200}, data.GetFieldsData()[0].GetScalars().GetLongData().GetData())
+	})
+
+	t.Run("COSINE rescued hit with varchar PKs", func(t *testing.T) {
+		c1 := &internalpb.SearchResults{
+			Status:     merr.Success(),
+			MetricType: metric.COSINE,
+			ResultData: &schemapb.SearchResultData{
+				NumQueries: 1,
+				TopK:       3,
+				Topks:      []int64{2},
+				Ids: &schemapb.IDs{IdField: &schemapb.IDs_StrId{
+					StrId: &schemapb.StringArray{Data: []string{"a", "b"}},
+				}},
+				Scores: []float32{0.95, 0.80},
+			},
+		}
+		c2 := &internalpb.SearchResults{
+			Status:     merr.Success(),
+			MetricType: metric.COSINE,
+			ResultData: &schemapb.SearchResultData{
+				NumQueries: 1,
+				TopK:       3,
+				Topks:      []int64{1},
+				Ids: &schemapb.IDs{IdField: &schemapb.IDs_StrId{
+					StrId: &schemapb.StringArray{Data: []string{"c"}},
+				}},
+				Scores: []float32{0.88},
+			},
+		}
+		stream := &searchTaskReduceStream{chunks: []*internalpb.SearchResults{c1, c2}}
+		request := &internalpb.SearchRequest{Nq: 1, Topk: 3}
+		res, _, err := (&SearchTask{}).consumeSearchResultStream(
+			stream, request, newSearchScoreInfo(metric.COSINE, false), func(*internalpb.SearchResults) {})
+		require.NoError(t, err)
+		data := res.GetResults()
+		require.Equal(t, []string{"a", "c", "b"}, data.GetIds().GetStrId().GetData())
+		require.Equal(t, []float32{0.95, 0.88, 0.80}, data.GetScores())
+	})
+
+	t.Run("already sorted fast path returns input pointer unchanged", func(t *testing.T) {
+		in := &schemapb.SearchResultData{
+			NumQueries: 1,
+			TopK:       3,
+			Topks:      []int64{3},
+			Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{
+				IntId: &schemapb.LongArray{Data: []int64{1, 2, 3}},
+			}},
+			Scores: []float32{0.1, 0.2, 0.2},
+		}
+		out := sortFinalSearchResultIfNeeded(in, true)
+		require.Same(t, in, out)
+	})
+}
+
 func TestSearchTaskFillResultSkipsTopksInsufficientForSearchAggregation(t *testing.T) {
 	aggCtx, err := search_agg.NewContext(1, []search_agg.LevelContext{{OwnFieldIDs: []int64{101}, Size: 1}}, nil, nil)
 	require.NoError(t, err)

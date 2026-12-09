@@ -156,12 +156,105 @@ func (s *Server) SearchOnViewStream(stream viewpb.ViewQueryService_SearchOnViewS
 		return status.Error(codes.InvalidArgument, "SearchOnViewStream supports Plain ANN Search and Search Group By only")
 	}
 
+	chunkBytes := int(request.GetStreamChunkBytes())
+	if streamScheduler, ok := s.scheduler.(SearchStreamScheduler); ok && chunkBytes > 0 {
+		if err := validateSearchRequest(request); err != nil {
+			return err
+		}
+		var retErr error
+		totalTimer := workerQueryTotal.Begin()
+		defer totalTimer.EndError(&retErr)
+		acquireTimer := workerQueryAcquire.Begin()
+		tasks, err := s.provider.AcquireSearchSegmentTasks(
+			stream.Context(),
+			qviews.FromProtoShardID(request.GetShardId()),
+			qviews.FromProtoQueryViewVersion(request.GetVersion()),
+			request.GetMvcc(),
+			legacyRequest,
+			request.GetSegmentSelection(),
+		)
+		acquireTimer.End(err)
+		if err != nil {
+			retErr = err
+			return err
+		}
+		defer tasks.Release()
+
+		if len(tasks.Tasks()) == 0 {
+			retErr = sendSplitSearchChunks(stream, emptySearchResults(legacyRequest), chunkBytes)
+			return retErr
+		}
+		if request.GetExecutionOptions() != nil {
+			tasks = &SearchTasksWithOptions{SearchSegmentTasks: tasks, Options: request.GetExecutionOptions()}
+		}
+
+		rs, usedStream, err := streamScheduler.OpenSearchStream(stream.Context(), tasks, chunkBytes)
+		if err != nil {
+			retErr = err
+			return err
+		}
+		if usedStream {
+			// Registered after defer tasks.Release() so LIFO closes all native
+			// segment iterators before tasks.Release() runs.
+			defer rs.Close()
+			plainANN := legacyRequest.GetGroupByFieldId() <= 0 && len(legacyRequest.GetGroupByFieldIds()) == 0
+			var emittedLastQuery int64
+			for {
+				chunk, err := rs.Recv()
+				if errors.Is(err, io.EOF) {
+					return nil
+				}
+				if err != nil {
+					retErr = err
+					return err
+				}
+				if err := stream.Send(&viewpb.SearchOnViewStreamResponse{
+					Payload: &viewpb.SearchOnViewStreamResponse_Chunk{Chunk: chunk},
+				}); err != nil {
+					retErr = err
+					return err
+				}
+				// OrderedReduceStream yields at the final query's topK boundary
+				// and leaves stopping to the caller (search_reduce_stream.go).
+				if plainANN {
+					nq := chunk.GetNumQueries()
+					if nq <= 0 {
+						nq = legacyRequest.GetNq()
+					}
+					topK := chunk.GetTopK()
+					if topK <= 0 {
+						topK = legacyRequest.GetTopk()
+					}
+					if topks := chunk.GetResultData().GetTopks(); nq > 0 && topK > 0 && len(topks) == int(nq) {
+						emittedLastQuery += topks[nq-1]
+						if emittedLastQuery >= topK {
+							return nil
+						}
+					}
+				}
+			}
+		}
+
+		executeTimer := workerQueryExecute.Begin()
+		result, err := s.scheduler.Search(stream.Context(), tasks)
+		executeTimer.End(err)
+		if err != nil {
+			retErr = err
+			return err
+		}
+		retErr = sendSplitSearchChunks(stream, result, chunkBytes)
+		return retErr
+	}
+
 	response, err := s.SearchOnView(stream.Context(), request)
 	if err != nil {
 		return err
 	}
-	chunkBytes := int(request.GetStreamChunkBytes())
-	chunks, err := searchreducestream.SplitSearchResult(response.GetLegacyResults(), chunkBytes)
+	return sendSplitSearchChunks(stream, response.GetLegacyResults(), chunkBytes)
+}
+
+func sendSplitSearchChunks(stream viewpb.ViewQueryService_SearchOnViewStreamServer, result *internalpb.SearchResults, chunkBytes int) error {
+	chunks, err := searchreducestream.SplitSearchResult(result, chunkBytes)
 	if err != nil {
 		return status.Errorf(codes.Internal, "split SearchOnView result: %v", err)
 	}
