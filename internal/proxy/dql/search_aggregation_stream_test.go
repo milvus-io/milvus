@@ -166,7 +166,11 @@ func TestSearchAggregationStreamingMatchesBatch(t *testing.T) {
 						var children []searchreducestream.ReduceStream
 						for _, node := range workers {
 							batchInputs = append(batchInputs, proto.Clone(node).(*internalpb.SearchResults))
-							chunks, err := searchreducestream.SplitSearchResult(proto.Clone(node).(*internalpb.SearchResults), chunkBytes)
+							var chunks []*internalpb.SearchResults
+							err := searchreducestream.SplitSearchResult(proto.Clone(node).(*internalpb.SearchResults), chunkBytes, func(chunk *internalpb.SearchResults) error {
+								chunks = append(chunks, chunk)
+								return nil
+							})
 							require.NoError(t, err)
 							children = append(children, &searchTaskReduceStream{chunks: chunks})
 						}
