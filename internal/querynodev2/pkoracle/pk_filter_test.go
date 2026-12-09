@@ -26,7 +26,6 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/mocks/util/mock_segcore"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
-	"github.com/milvus-io/milvus/internal/querynodev2/pkoracle"
 	storage "github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
@@ -383,7 +382,7 @@ func TestPKRangeWithPartialBounds(t *testing.T) {
 		lower: pkFilterBound{value: empty, present: true},
 	}
 
-	bfs := pkoracle.NewBloomFilterSet(1, 1, commonpb.SegmentState_Sealed)
+	bfs := NewBloomFilterSet(1, 1, commonpb.SegmentState_Sealed)
 	bfs.AddHistoricalStats(&storage.PkStatistics{MinPK: empty, MaxPK: empty})
 	assert.False(t, pkUnaryRangeMatchesTarget(bfs, planpb.OpType_GreaterThan, empty))
 	assert.True(t, pkUnaryRangeMatchesTarget(bfs, planpb.OpType_GreaterEqual, empty))
