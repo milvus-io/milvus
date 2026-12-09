@@ -474,11 +474,11 @@ func (node *QueryNode) Query(ctx context.Context, req *querypb.QueryRequest) (*i
 }
 
 func (node *QueryNode) QueryStream(req *querypb.QueryRequest, srv querypb.QueryNode_QueryStreamServer) error {
-	return merr.Wrap(merr.ErrServiceUnimplemented, "QueryStream")
+	return srv.Send(&internalpb.RetrieveResults{Status: merr.Status(merr.Wrap(merr.ErrServiceUnimplemented, "QueryStream"))})
 }
 
 func (node *QueryNode) QueryStreamSegments(req *querypb.QueryRequest, srv querypb.QueryNode_QueryStreamSegmentsServer) error {
-	return merr.Wrap(merr.ErrServiceUnimplemented, "QueryStreamSegments")
+	return srv.Send(&internalpb.RetrieveResults{Status: merr.Status(merr.Wrap(merr.ErrServiceUnimplemented, "QueryStreamSegments"))})
 }
 
 func (node *QueryNode) SyncReplicaSegments(ctx context.Context, req *querypb.SyncReplicaSegmentsRequest) (*commonpb.Status, error) {

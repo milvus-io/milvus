@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"google.golang.org/grpc"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
@@ -314,8 +315,18 @@ func TestRetiredQueryNodeRPCs(t *testing.T) {
 		require.NoError(t, err)
 		require.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrServiceUnimplemented)
 	})
-	require.ErrorIs(t, node.QueryStream(nil, nil), merr.ErrServiceUnimplemented)
-	require.ErrorIs(t, node.QueryStreamSegments(nil, nil), merr.ErrServiceUnimplemented)
+	t.Run("QueryStream", func(t *testing.T) {
+		srv := &captureQueryStreamServer{}
+		require.NoError(t, node.QueryStream(nil, srv))
+		require.Len(t, srv.sent, 1)
+		require.ErrorIs(t, merr.Error(srv.sent[0].GetStatus()), merr.ErrServiceUnimplemented)
+	})
+	t.Run("QueryStreamSegments", func(t *testing.T) {
+		srv := &captureQueryStreamServer{}
+		require.NoError(t, node.QueryStreamSegments(nil, srv))
+		require.Len(t, srv.sent, 1)
+		require.ErrorIs(t, merr.Error(srv.sent[0].GetStatus()), merr.ErrServiceUnimplemented)
+	})
 	t.Run("SyncReplicaSegments", func(t *testing.T) {
 		resp, err := node.SyncReplicaSegments(t.Context(), nil)
 		require.NoError(t, err)
@@ -371,4 +382,14 @@ func (suite *ServiceSuite) TestRunAnalyzer() {
 	suite.Require().NoError(merr.CheckRPCCall(resp, err))
 	suite.Require().Len(resp.GetResults(), 1)
 	suite.Require().Len(resp.GetResults()[0].GetTokens(), 2)
+}
+
+type captureQueryStreamServer struct {
+	grpc.ServerStream
+	sent []*internalpb.RetrieveResults
+}
+
+func (s *captureQueryStreamServer) Send(resp *internalpb.RetrieveResults) error {
+	s.sent = append(s.sent, resp)
+	return nil
 }
