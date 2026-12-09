@@ -8,6 +8,8 @@ package viewpb
 
 import (
 	context "context"
+	commonpb "github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	internalpb "github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	grpc "google.golang.org/grpc"
 	codes "google.golang.org/grpc/codes"
 	status "google.golang.org/grpc/status"
@@ -277,6 +279,8 @@ const (
 	ViewQueryService_QueryOnView_FullMethodName        = "/milvus.proto.view.ViewQueryService/QueryOnView"
 	ViewQueryService_QueryOnViewStream_FullMethodName  = "/milvus.proto.view.ViewQueryService/QueryOnViewStream"
 	ViewQueryService_StatisticsOnView_FullMethodName   = "/milvus.proto.view.ViewQueryService/StatisticsOnView"
+	ViewQueryService_ReadSearchHits_FullMethodName     = "/milvus.proto.view.ViewQueryService/ReadSearchHits"
+	ViewQueryService_ReleaseSearchHits_FullMethodName  = "/milvus.proto.view.ViewQueryService/ReleaseSearchHits"
 )
 
 // ViewQueryServiceClient is the client API for ViewQueryService service.
@@ -294,6 +298,10 @@ type ViewQueryServiceClient interface {
 	// QueryOnViewStream executes the same query over a bidirectional stream.
 	QueryOnViewStream(ctx context.Context, opts ...grpc.CallOption) (ViewQueryService_QueryOnViewStreamClient, error)
 	StatisticsOnView(ctx context.Context, in *StatisticsOnViewRequest, opts ...grpc.CallOption) (*StatisticsOnViewResponse, error)
+	// Read projected fields from the physical rows pinned by SearchOnView.
+	ReadSearchHits(ctx context.Context, in *ReadSearchHitsRequest, opts ...grpc.CallOption) (*internalpb.RetrieveResults, error)
+	// Release the Search pin on its issuing worker.
+	ReleaseSearchHits(ctx context.Context, in *ReleaseSearchHitsRequest, opts ...grpc.CallOption) (*commonpb.Status, error)
 }
 
 type viewQueryServiceClient struct {
@@ -393,6 +401,24 @@ func (c *viewQueryServiceClient) StatisticsOnView(ctx context.Context, in *Stati
 	return out, nil
 }
 
+func (c *viewQueryServiceClient) ReadSearchHits(ctx context.Context, in *ReadSearchHitsRequest, opts ...grpc.CallOption) (*internalpb.RetrieveResults, error) {
+	out := new(internalpb.RetrieveResults)
+	err := c.cc.Invoke(ctx, ViewQueryService_ReadSearchHits_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *viewQueryServiceClient) ReleaseSearchHits(ctx context.Context, in *ReleaseSearchHitsRequest, opts ...grpc.CallOption) (*commonpb.Status, error) {
+	out := new(commonpb.Status)
+	err := c.cc.Invoke(ctx, ViewQueryService_ReleaseSearchHits_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ViewQueryServiceServer is the server API for ViewQueryService service.
 // All implementations should embed UnimplementedViewQueryServiceServer
 // for forward compatibility
@@ -408,6 +434,10 @@ type ViewQueryServiceServer interface {
 	// QueryOnViewStream executes the same query over a bidirectional stream.
 	QueryOnViewStream(ViewQueryService_QueryOnViewStreamServer) error
 	StatisticsOnView(context.Context, *StatisticsOnViewRequest) (*StatisticsOnViewResponse, error)
+	// Read projected fields from the physical rows pinned by SearchOnView.
+	ReadSearchHits(context.Context, *ReadSearchHitsRequest) (*internalpb.RetrieveResults, error)
+	// Release the Search pin on its issuing worker.
+	ReleaseSearchHits(context.Context, *ReleaseSearchHitsRequest) (*commonpb.Status, error)
 }
 
 // UnimplementedViewQueryServiceServer should be embedded to have forward compatible implementations.
@@ -428,6 +458,12 @@ func (UnimplementedViewQueryServiceServer) QueryOnViewStream(ViewQueryService_Qu
 }
 func (UnimplementedViewQueryServiceServer) StatisticsOnView(context.Context, *StatisticsOnViewRequest) (*StatisticsOnViewResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method StatisticsOnView not implemented")
+}
+func (UnimplementedViewQueryServiceServer) ReadSearchHits(context.Context, *ReadSearchHitsRequest) (*internalpb.RetrieveResults, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ReadSearchHits not implemented")
+}
+func (UnimplementedViewQueryServiceServer) ReleaseSearchHits(context.Context, *ReleaseSearchHitsRequest) (*commonpb.Status, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ReleaseSearchHits not implemented")
 }
 
 // UnsafeViewQueryServiceServer may be embedded to opt out of forward compatibility for this service.
@@ -547,6 +583,42 @@ func _ViewQueryService_StatisticsOnView_Handler(srv interface{}, ctx context.Con
 	return interceptor(ctx, in, info, handler)
 }
 
+func _ViewQueryService_ReadSearchHits_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ReadSearchHitsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ViewQueryServiceServer).ReadSearchHits(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ViewQueryService_ReadSearchHits_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ViewQueryServiceServer).ReadSearchHits(ctx, req.(*ReadSearchHitsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ViewQueryService_ReleaseSearchHits_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ReleaseSearchHitsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ViewQueryServiceServer).ReleaseSearchHits(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ViewQueryService_ReleaseSearchHits_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ViewQueryServiceServer).ReleaseSearchHits(ctx, req.(*ReleaseSearchHitsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // ViewQueryService_ServiceDesc is the grpc.ServiceDesc for ViewQueryService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -565,6 +637,14 @@ var ViewQueryService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "StatisticsOnView",
 			Handler:    _ViewQueryService_StatisticsOnView_Handler,
+		},
+		{
+			MethodName: "ReadSearchHits",
+			Handler:    _ViewQueryService_ReadSearchHits_Handler,
+		},
+		{
+			MethodName: "ReleaseSearchHits",
+			Handler:    _ViewQueryService_ReleaseSearchHits_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

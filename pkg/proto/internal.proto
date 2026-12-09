@@ -189,6 +189,7 @@ message SubSearchResults {
   int64 req_index = 7;
   // pre-decoded SearchResultData, avoids re-marshal/unmarshal between delegator and proxy
   schema.SearchResultData result_data = 8;
+  SearchHitLocations hit_locations = 9;
 }
 
 message SearchResults {
@@ -226,6 +227,16 @@ message SearchResults {
   // for them (PlanOption.collect_feature_bits).
   uint64 feature_bits = 24;
   QueryReadUsage search_read_usage = 25;
+  SearchHitLocations hit_locations = 26;
+}
+
+// Worker-local locations in the same flattened NQ and hit order as result_data
+// or sliced_blob. Each chunk carries only its own rows. The token binds these
+// coordinates to the read resources of one successful Search execution.
+message SearchHitLocations {
+  bytes pin_token = 1;
+  repeated int64 segment_ids = 2; // $segment_id
+  repeated int64 segment_offsets = 3; // $seg_offset (row, including for element hits)
 }
 
 message CostAggregation {
