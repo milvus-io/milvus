@@ -257,7 +257,10 @@ TEST_F(VectorDiskBuildSessionTest, CancelInFlightBuildCleansStagingAndAllowsRetr
     ASSERT_NO_FATAL_FAILURE(WriteColumnar(prepared, rows));
     prepared.request.source = StorageV2BuildSource{{{DataPath()}}};
 
-    const auto prev_pool_size = knowhere::KnowhereConfig::GetBuildThreadPoolSize();
+    const auto configured_pool_size = knowhere::KnowhereConfig::GetBuildThreadPoolSize();
+    const auto prev_pool_size = configured_pool_size > 0
+                                    ? configured_pool_size
+                                    : std::max<size_t>(2, std::thread::hardware_concurrency());
     knowhere::KnowhereConfig::SetBuildThreadPoolSize(1);
     auto restore_pool = folly::makeGuard([&]() {
         knowhere::KnowhereConfig::SetBuildThreadPoolSize(prev_pool_size);

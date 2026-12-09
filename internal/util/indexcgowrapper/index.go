@@ -115,7 +115,7 @@ func createIndex(ctx context.Context, buildIndexInfo *indexcgopb.BuildIndexInfo,
 func (index *CgoIndex) cancel() {
 	index.mu.Lock()
 	defer index.mu.Unlock()
-	if index.close || index.indexPtr == nil {
+	if index.close || index.closing || index.indexPtr == nil {
 		return
 	}
 	status := C.CancelIndexBuild(index.indexPtr)

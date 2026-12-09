@@ -422,9 +422,14 @@ func (sched *TaskScheduler) runStep(exec *taskExecution, fn func(context.Context
 	if ctx == nil {
 		ctx = exec.task.Ctx()
 	}
-	// Query exec.task.Ctx().Done() explicitly in addition to ctx.Done() so lazy
-	// test contexts (e.g. stagectx) observe stage transitions on Done().
+	// Check all three channels synchronously:
+	// - sched.ctx.Done() closes the async goroutine scheduling window before
+	//   context.AfterFunc(sched.ctx, execCancel) closes exec.ctx;
+	// - exec.task.Ctx().Done() lets lazy test contexts (e.g. stagectx) observe
+	//   stage transitions when Done() is evaluated.
 	select {
+	case <-sched.ctx.Done():
+		return errCancel
 	case <-exec.task.Ctx().Done():
 		return errCancel
 	case <-ctx.Done():
