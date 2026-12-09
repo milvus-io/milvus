@@ -90,3 +90,17 @@ type GrowingSegmentHandle interface {
 	Segment() segcore.CSegment
 	Release()
 }
+
+// GrowingSearchIdentity identifies a physical segment and the read binding that made it visible.
+type GrowingSearchIdentity struct {
+	Segment    segcore.CSegmentInterface
+	Collection *segcore.CCollection
+	Version    qviews.DataVersion
+}
+
+// A batch may outlive its first RPC. Borrow keeps that handle's full read binding alive.
+type BorrowableGrowingSegmentHandle interface {
+	GrowingSegmentHandle
+	SearchIdentity() GrowingSearchIdentity
+	Borrow() func()
+}
