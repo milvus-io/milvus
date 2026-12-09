@@ -565,6 +565,9 @@ func TestTwoStageSearchBypassesFilterStageWhenAutoIterativeHits(t *testing.T) {
 
 	id := qviews.ShardID{VChannel: "p_1v0", ReplicaID: 1}
 	planResponse := twoStageResponse(id)
+	planResponse.ClientOptimizeInfo.SearchOptimization.FieldIndexTypes = map[int64]*viewpb.FieldIndexTypes{
+		103: {IndexTypes: []string{"STL_SORT"}},
+	}
 	planResponse.Plan.Request = &viewpb.QueryPlan_LegacySearchRequest{
 		LegacySearchRequest: &internalpb.SearchRequest{
 			CollectionID:       77,
@@ -584,6 +587,9 @@ func TestTwoStageSearchBypassesFilterStageWhenAutoIterativeHits(t *testing.T) {
 	require.NoError(t, client.prepareTwoStageSearch(t.Context(), planResponse, id, 1, &stage))
 	require.False(t, stage.completed)
 	require.Equal(t, "HNSW", hook.gotInput.IndexType)
+	require.NotNil(t, hook.gotInput.ScalarIndexTypes)
+	require.Equal(t, []string{"STL_SORT"}, hook.gotInput.ScalarIndexTypes(103))
+	require.Nil(t, hook.gotInput.ScalarIndexTypes(999))
 	require.NotNil(t, hook.gotInput.Anns)
 	require.True(t, hook.runCalled)
 

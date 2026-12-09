@@ -368,6 +368,8 @@ class QueryContext : public Context {
 
     std::shared_ptr<OffsetPredicate> offset_predicate;
     double deferred_search_multiplier{0.0};
+    std::string deferred_vector_index_type;
+    bool deferred_vector_refine_enabled{false};
 
     // Exprs own mutable cursors. Each ANN task gets its own context but reads
     // the same leased segment and logical schema as the originating request.

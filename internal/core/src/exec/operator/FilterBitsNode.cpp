@@ -85,10 +85,25 @@ PhyFilterBitsNode::PhyFilterBitsNode(
                filter->output_type(),
                operator_id,
                filter->id(),
-               "PhyFilterBitsNode") {
+               "PhyFilterBitsNode"),
+      filter_node_(filter),
+      filter_expr_(filter->filter()) {
     ExecContext* exec_context = operator_context_->get_exec_context();
     query_context_ = exec_context->get_query_context();
-    filter_expr_ = filter->filter();
+    need_process_rows_ = query_context_->get_active_count();
+    num_processed_rows_ = 0;
+
+    if (!query_context_->get_search_info().inner_iterative_filter) {
+        EnsureSequentialExprSetInitialized();
+    }
+}
+
+void
+PhyFilterBitsNode::EnsureSequentialExprSetInitialized() {
+    if (exprs_ != nullptr || filter_expr_ == nullptr) {
+        return;
+    }
+    ExecContext* exec_context = operator_context_->get_exec_context();
     std::vector<expr::TypedExprPtr> filters;
     filters.emplace_back(filter_expr_);
     // This operator folds UNKNOWN predicate rows into the excluded set
@@ -97,11 +112,9 @@ PhyFilterBitsNode::PhyFilterBitsNode(
     // from their active sets early.
     exprs_ = std::make_unique<ExprSet>(
         filters, exec_context, /*null_rejecting=*/true);
-    need_process_rows_ = query_context_->get_active_count();
-    num_processed_rows_ = 0;
 
     enable_expr_cache_ = query_context_->get_enable_expr_cache();
-    if (enable_expr_cache_) {
+    if (enable_expr_cache_ && filter_node_ != nullptr) {
         const bool cache_setup_completed = RunExprCacheBestEffort([&]() {
             // Only cache the predicate result when EVERY expression in it is
             // cacheable. A bloom_match subtree is non-cacheable (its slim
@@ -115,7 +128,8 @@ PhyFilterBitsNode::PhyFilterBitsNode(
                 }
             }
             if (enable_expr_cache_) {
-                expr_cache_key_ = BuildExprCacheKey(*filter, query_context_);
+                expr_cache_key_ =
+                    BuildExprCacheKey(*filter_node_, query_context_);
             }
         });
         if (!cache_setup_completed) {
@@ -136,6 +150,7 @@ PhyFilterBitsNode::EnsureDeferredFilterAdmitted() {
     const auto* placeholders = query_context_->get_placeholder_group();
     const auto& info = query_context_->get_search_info();
     if (placeholders == nullptr || !info.inner_iterative_filter) {
+        EnsureSequentialExprSetInitialized();
         return;
     }
 
@@ -154,14 +169,17 @@ PhyFilterBitsNode::EnsureDeferredFilterAdmitted() {
         !info.iterative_filter_execution &&
         !info.iterator_v2_info_.has_value() &&
         info.group_by_field_ids_.empty() && !info.materialized_view_involved &&
-        !info.global_refine_enable_ && exprs_ != nullptr &&
-        exprs_->expr(0)->SupportOffsetInput();
+        filter_expr_ != nullptr;
 
     auto commit_deferred = [&](std::shared_ptr<OffsetPredicate> pred,
-                               double multiplier) {
+                               double multiplier,
+                               std::string vec_index_type,
+                               bool vec_refine_enabled) {
         if (multiplier > 0.0) {
             query_context_->deferred_search_multiplier = multiplier;
         }
+        query_context_->deferred_vector_index_type = std::move(vec_index_type);
+        query_context_->deferred_vector_refine_enabled = vec_refine_enabled;
         query_context_->offset_predicate = std::move(pred);
         enable_expr_cache_ = false;
         expr_cache_key_.clear();
@@ -171,21 +189,27 @@ PhyFilterBitsNode::EnsureDeferredFilterAdmitted() {
     };
 
     if (preconditions_ok) {
+        auto pred =
+            std::make_shared<OffsetPredicate>(filter_expr_, query_context_);
+        std::string vec_index_type;
+        bool vec_refine_enabled = false;
         if (is_explicit_hint) {
-            if (query_context_->get_segment()->SupportsFilterStrategy(
+            if (pred->IsAdmissibleForExplicitIterative() &&
+                query_context_->get_segment()->SupportsFilterStrategy(
                     query_context_->get_op_context(),
                     info.field_id_,
-                    knowhere::FilterStrategy::Iterative)) {
-                commit_deferred(std::make_shared<OffsetPredicate>(
-                                    filter_expr_, query_context_),
-                                0.0);
+                    knowhere::FilterStrategy::Iterative,
+                    &vec_index_type,
+                    &vec_refine_enabled)) {
+                commit_deferred(std::move(pred),
+                                0.0,
+                                std::move(vec_index_type),
+                                vec_refine_enabled);
                 return;
             }
         } else {
-            auto pred =
-                std::make_shared<OffsetPredicate>(filter_expr_, query_context_);
-            const auto sampled_ratio = pred->SampleFilterRatio(
-                info.auto_iterative_sample_rows, exprs_->expr(0).get());
+            const auto sampled_ratio =
+                pred->SampleFilterRatio(info.auto_iterative_sample_rows);
             if (sampled_ratio.has_value()) {
                 const double multiplier =
                     SegcoreEvaluateIterativeMultiplier(*sampled_ratio);
@@ -193,19 +217,24 @@ PhyFilterBitsNode::EnsureDeferredFilterAdmitted() {
                     query_context_->get_segment()->SupportsFilterStrategy(
                         query_context_->get_op_context(),
                         info.field_id_,
-                        knowhere::FilterStrategy::Iterative)) {
-                    commit_deferred(std::move(pred), multiplier);
+                        knowhere::FilterStrategy::Iterative,
+                        &vec_index_type,
+                        &vec_refine_enabled)) {
+                    commit_deferred(std::move(pred),
+                                    multiplier,
+                                    std::move(vec_index_type),
+                                    vec_refine_enabled);
                     return;
                 }
             }
         }
     }
 
-    if (is_explicit_hint && need_process_rows_ > 0) {
-        ThrowInfo(ErrorCode::InvalidParameter,
-                  "deferred filtering requires a supported sealed "
-                  "row-level Search");
-    }
+    // Smoothly fall back to normal pre-filtering on segments whose physical
+    // form does not support deferred row-level evaluation (e.g. Growing
+    // segments, unindexed small Sealed segments, pure INVERTED without raw
+    // column chunks, or high sampled filter ratio).
+    EnsureSequentialExprSetInitialized();
 }
 
 void

@@ -669,9 +669,31 @@ class SegmentExpr : public Expr {
     }
 
     bool
-    HasChunkedFieldDataForSampling() const {
+    CanEvaluateByOffsets() const {
         if (segment_ == nullptr || segment_->type() != SegmentType::Sealed ||
-            is_pk_field_ || !has_field_data_at_init_ || num_data_chunk_ <= 0) {
+            IsElementLevelExpression()) {
+            return false;
+        }
+        const auto path = GetExecPath();
+        if (has_field_data_at_init_ && num_data_chunk_ > 0) {
+            return true;
+        }
+        if (path != ExprExecPath::ScalarIndex || num_index_chunk_ != 1 ||
+            selected_element_level_result_) {
+            return false;
+        }
+        if (IsNullOnlyOffsetLookup()) {
+            return true;
+        }
+        return selected_index_entry_.has_value() &&
+               selected_index_entry_->caps.value_lookup &&
+               !selected_index_entry_->caps.nested &&
+               !selected_index_entry_->caps.json_paths;
+    }
+
+    bool
+    IsHeavyScanForIterative() const {
+        if (!CanEvaluateByOffsets() || is_pk_field_) {
             return false;
         }
         const auto path = GetExecPath();
@@ -682,6 +704,11 @@ class SegmentExpr : public Expr {
 
     virtual bool
     IsLinearScanScalarIndexPath() const {
+        return false;
+    }
+
+    virtual bool
+    IsNullOnlyOffsetLookup() const {
         return false;
     }
 

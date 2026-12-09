@@ -845,6 +845,7 @@ ProtoParser::PlanNodeFromProto(const planpb::PlanNode& plan_node_proto) {
         // an IterativeFilterNode for row-by-row post-filtering, which doesn't
         // apply here (TTL uses bitmap pre-filtering via FilterBitsNode).
         plan_node->search_info_.iterative_filter_execution = false;
+        plan_node->search_info_.inner_iterative_filter = false;
 
         // When entity-level TTL is enabled, add an AlwaysTrueExpr so that
         // CompileExpressions injects the TTL bitmap filter at runtime.

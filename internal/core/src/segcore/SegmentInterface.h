@@ -383,7 +383,9 @@ class SegmentInterface {
     virtual bool
     SupportsFilterStrategy(milvus::OpContext* op_ctx,
                            FieldId field_id,
-                           knowhere::FilterStrategy strategy) const {
+                           knowhere::FilterStrategy strategy,
+                           std::string* out_index_type = nullptr,
+                           bool* out_refine_enabled = nullptr) const {
         return strategy == knowhere::FilterStrategy::Pre;
     }
 

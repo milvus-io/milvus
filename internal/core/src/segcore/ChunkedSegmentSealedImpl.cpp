@@ -4336,7 +4336,7 @@ ChunkedSegmentSealedImpl::vector_search(SearchInfo& search_info,
         milvus::tracer::AddEvent(
             "finish_searching_vector_temperate_binlog_index");
     } else if (get_bit(snapshot->index_ready_bitset, field_id)) {
-        if (search_info.global_refine_enable_ &&
+        if (search_info.global_refine_enable_ && bitset.is_bitmap() &&
             IsIndexRefineEnabledLocked(op_context, field_id, runtime)) {
             search_info.topk_ = GetEffectiveSearchTopk(search_info);
         }
@@ -7419,7 +7419,9 @@ bool
 ChunkedSegmentSealedImpl::SupportsFilterStrategy(
     milvus::OpContext* op_ctx,
     FieldId field_id,
-    knowhere::FilterStrategy strategy) const {
+    knowhere::FilterStrategy strategy,
+    std::string* out_index_type,
+    bool* out_refine_enabled) const {
     if (strategy == knowhere::FilterStrategy::Pre) {
         return true;
     }
@@ -7435,7 +7437,16 @@ ChunkedSegmentSealedImpl::SupportsFilterStrategy(
     }
     const auto* reader =
         dynamic_cast<const index::IVectorReader*>(index_reader.get());
-    return reader != nullptr && reader->SupportsFilterStrategy(strategy);
+    if (reader == nullptr || !reader->SupportsFilterStrategy(strategy)) {
+        return false;
+    }
+    if (out_index_type != nullptr) {
+        *out_index_type = reader->KnowhereIndexType();
+    }
+    if (out_refine_enabled != nullptr) {
+        *out_refine_enabled = reader->RefineEnabled();
+    }
+    return true;
 }
 
 DataType

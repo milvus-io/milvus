@@ -39,6 +39,7 @@ func (s *shardViewQueryClient) prepareTwoStageSearch(ctx context.Context, respon
 		&querypb.SearchRequest{Req: req},
 		s.queryHook,
 		info.GetIndexType(),
+		func(fid int64) []string { return info.GetFieldIndexTypes()[fid].GetIndexTypes() },
 	)
 	if err != nil {
 		return err

@@ -389,6 +389,24 @@ func (c *Collection) GetIndexType(fieldID int64) string {
 	return ""
 }
 
+func (c *Collection) GetFieldIndexTypes(fieldID int64) []string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	if c.ccollection == nil || c.ccollection.IndexMeta() == nil {
+		return nil
+	}
+	var out []string
+	for _, indexMeta := range c.ccollection.IndexMeta().GetIndexMetas() {
+		if indexMeta.GetFieldID() == fieldID {
+			if idxType := common.GetIndexType(indexMeta.GetIndexParams()); idxType != "" {
+				out = append(out, idxType)
+			}
+		}
+	}
+	return out
+}
+
 func (c *Collection) NewSearchRequest(req *querypb.SearchRequest, placeholderGroup []byte) (*segcore.SearchRequest, error) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()

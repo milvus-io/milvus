@@ -554,7 +554,7 @@ func (sd *shardDelegator) search(ctx context.Context, req *querypb.SearchRequest
 	)
 
 	indexType := sd.collection.GetIndexType(req.GetReq().GetFieldId())
-	skipTwoStage, err := optimizers.ResolveSearchFilterStrategy(ctx, req, sd.queryHook, indexType)
+	skipTwoStage, err := optimizers.ResolveSearchFilterStrategy(ctx, req, sd.queryHook, indexType, sd.collection.GetFieldIndexTypes)
 	if err != nil {
 		mlog.Warn(ctx, "failed to resolve search filter strategy", mlog.Err(err))
 		return nil, err

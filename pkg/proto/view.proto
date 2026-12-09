@@ -525,10 +525,15 @@ message QueryPlanClientOptimizeInfo {
     SearchOptimizationInfo search_optimization = 2;
 }
 
+message FieldIndexTypes {
+    repeated string index_types = 1;
+}
+
 message SearchOptimizationInfo {
     uint32 sealed_segment_count = 1;
     int64 vector_dim = 2;
     string index_type = 3;
+    map<int64, FieldIndexTypes> field_index_types = 4;
 }
 
 message SearchExecutionOptions {

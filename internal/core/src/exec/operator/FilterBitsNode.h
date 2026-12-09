@@ -94,8 +94,11 @@ class PhyFilterBitsNode : public Operator {
 
  private:
     void
+    EnsureSequentialExprSetInitialized();
+    void
     EnsureDeferredFilterAdmitted();
 
+    std::shared_ptr<const plan::FilterBitsNode> filter_node_;
     expr::TypedExprPtr filter_expr_;
     bool deferred_admission_checked_ = false;
     std::unique_ptr<ExprSet> exprs_;

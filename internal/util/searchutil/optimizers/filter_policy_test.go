@@ -112,7 +112,7 @@ func TestResolveSearchFilterStrategyAndTwoStageInteraction(t *testing.T) {
 		},
 	}
 
-	t.Run("whitelist hit sets auto_iterative, bypasses TwoStage, and survives OptimizeSearchParams", func(t *testing.T) {
+	t.Run("whitelist hit sets auto_iterative, forwards ScalarIndexTypes, bypasses TwoStage, and survives OptimizeSearchParams", func(t *testing.T) {
 		hook := &fakePolicyQueryHook{allowAutoIterative: true}
 		req := makeSearchReqWithPlan(t, &planpb.VectorANNS{
 			VectorType: planpb.VectorType_FloatVector,
@@ -120,11 +120,19 @@ func TestResolveSearchFilterStrategyAndTwoStageInteraction(t *testing.T) {
 			Predicates: pred,
 			QueryInfo:  &planpb.QueryInfo{Topk: 100, GroupByFieldId: -1, SearchParams: `{"level":1}`},
 		})
-		skipTwoStage, err := ResolveSearchFilterStrategy(context.Background(), req, hook, "HNSW")
+		scalarFn := func(fid int64) []string {
+			if fid == 102 {
+				return []string{"STL_SORT"}
+			}
+			return nil
+		}
+		skipTwoStage, err := ResolveSearchFilterStrategy(context.Background(), req, hook, "HNSW", scalarFn)
 		require.NoError(t, err)
 		assert.True(t, skipTwoStage)
 		require.NotNil(t, hook.observedInput)
 		assert.Equal(t, "HNSW", hook.observedInput.IndexType)
+		require.NotNil(t, hook.observedInput.ScalarIndexTypes)
+		assert.Equal(t, []string{"STL_SORT"}, hook.observedInput.ScalarIndexTypes(102))
 		require.NotNil(t, hook.observedInput.Anns)
 
 		optimized, err := OptimizeSearchParams(context.Background(), req, hook, 8, false, func(int64) int64 { return 768 }, "HNSW")
@@ -148,7 +156,7 @@ func TestResolveSearchFilterStrategyAndTwoStageInteraction(t *testing.T) {
 			Predicates: pred,
 			QueryInfo:  &planpb.QueryInfo{Topk: 100, GroupByFieldId: -1, SearchParams: `{"level":1,"__auto_iterative_filter":true}`},
 		})
-		skipTwoStage, err := ResolveSearchFilterStrategy(context.Background(), req, hook, "HNSW")
+		skipTwoStage, err := ResolveSearchFilterStrategy(context.Background(), req, hook, "HNSW", nil)
 		require.NoError(t, err)
 		assert.False(t, skipTwoStage)
 		assert.True(t, ShouldUseTwoStageSearch(req, 8))
@@ -162,13 +170,13 @@ func TestResolveSearchFilterStrategyAndTwoStageInteraction(t *testing.T) {
 			Predicates: pred,
 			QueryInfo:  &planpb.QueryInfo{Topk: 100, GroupByFieldId: -1, Hints: "inner-iterative", SearchParams: `{"level":1}`},
 		})
-		skipTwoStage, err := ResolveSearchFilterStrategy(context.Background(), req, hook, "HNSW")
+		skipTwoStage, err := ResolveSearchFilterStrategy(context.Background(), req, hook, "HNSW", nil)
 		require.NoError(t, err)
 		assert.True(t, skipTwoStage)
 		assert.Nil(t, hook.observedInput)
 	})
 
-	t.Run("explicit JSON inner-iterative survives OptimizeSearchParams and suppresses global refine", func(t *testing.T) {
+	t.Run("explicit JSON inner-iterative survives OptimizeSearchParams and composes with global refine", func(t *testing.T) {
 		oldRefine := pt.AutoIndexConfig.GlobalRefineEnable.GetValue()
 		t.Cleanup(func() { _ = pt.Save(pt.AutoIndexConfig.GlobalRefineEnable.Key, oldRefine) })
 		require.NoError(t, pt.Save(pt.AutoIndexConfig.GlobalRefineEnable.Key, "true"))
@@ -180,14 +188,14 @@ func TestResolveSearchFilterStrategyAndTwoStageInteraction(t *testing.T) {
 			Predicates: pred,
 			QueryInfo:  &planpb.QueryInfo{Topk: 100, GroupByFieldId: -1, SearchParams: `{"level":1,"hints":"inner-iterative","__auto_iterative_filter":true}`},
 		})
-		skipTwoStage, err := ResolveSearchFilterStrategy(context.Background(), req, hook, "HNSW")
+		skipTwoStage, err := ResolveSearchFilterStrategy(context.Background(), req, hook, "HNSW", nil)
 		require.NoError(t, err)
 		assert.True(t, skipTwoStage)
 
 		optimized, err := OptimizeSearchParams(context.Background(), req, hook, 4, false, func(int64) int64 { return 768 }, "HNSW")
 		require.NoError(t, err)
-		assert.NotContains(t, hook.lastRunParams, common.SearchTopkRatioKey)
-		assert.NotContains(t, hook.lastRunParams, common.RefineTopkRatioKey)
+		assert.Contains(t, hook.lastRunParams, common.SearchTopkRatioKey)
+		assert.Contains(t, hook.lastRunParams, common.RefineTopkRatioKey)
 
 		var outPlan planpb.PlanNode
 		require.NoError(t, proto.Unmarshal(optimized.GetReq().GetSerializedExprPlan(), &outPlan))
@@ -210,7 +218,7 @@ func TestResolveSearchFilterStrategyAndTwoStageInteraction(t *testing.T) {
 				},
 			},
 		}
-		skip, err := ResolveSearchFilterStrategy(context.Background(), hybrid, nil, "HNSW")
+		skip, err := ResolveSearchFilterStrategy(context.Background(), hybrid, nil, "HNSW", nil)
 		require.NoError(t, err)
 		assert.False(t, skip)
 		var sanitized planpb.PlanNode

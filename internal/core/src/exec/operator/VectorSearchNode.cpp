@@ -44,6 +44,7 @@
 #include "prometheus/histogram.h"
 #include "query/PlanImpl.h"
 #include "segcore/SegmentInterface.h"
+#include "segcore/Utils.h"
 
 namespace milvus {
 namespace exec {
@@ -200,12 +201,6 @@ PhyVectorSearchNode::GetOutput() {
         search_result.vector_search_filter_owner_ = GetColumnVector(input_);
     }
     const auto& predicate = query_context_->offset_predicate;
-    if (search_info_.inner_iterative_filter &&
-        search_info_.auto_iterative_sample_rows <= 0 && predicate == nullptr &&
-        data_cnt > 0) {
-        ThrowInfo(ErrorCode::InvalidParameter,
-                  "deferred filtering requires an offset predicate");
-    }
     auto op_context = query_context_->get_op_context();
     if (predicate != nullptr) {
         auto& sp = search_info_.search_params_;
@@ -213,14 +208,39 @@ PhyVectorSearchNode::GetOutput() {
                                 sp["for_tuning"].is_boolean() &&
                                 sp["for_tuning"].get<bool>();
         const double mult = query_context_->deferred_search_multiplier;
-        if (std::isfinite(mult) && mult > 1.0 && !for_tuning) {
+        const bool scale_by_mult =
+            std::isfinite(mult) && mult > 1.0 && !for_tuning;
+
+        // When Global Refine is active on a refine-capable index, compute the
+        // target post-filter coarse candidate count R (y * topk) BEFORE
+        // Iterative multiplies the exploration beam width (ef / search_list)
+        // by x, so the two factors stack multiplicatively (beam = x * max(ef0, R)).
+        int64_t effective_topk = search_info_.topk_;
+        if (search_info_.global_refine_enable_ &&
+            query_context_->deferred_vector_refine_enabled) {
+            if (scale_by_mult) {
+                effective_topk = segcore::GetEffectiveSearchTopk(search_info_);
+            } else {
+                effective_topk = std::max<int64_t>(
+                    search_info_.topk_,
+                    static_cast<int64_t>(std::ceil(
+                        search_info_.search_topk_ratio_ * search_info_.topk_)));
+            }
+            search_info_.topk_ = effective_topk;
+        }
+
+        if (scale_by_mult) {
             constexpr int64_t kMaxWidth = 65536;
             auto scale = [&](int64_t base) -> int64_t {
-                const double v = std::ceil(static_cast<double>(base) * mult);
+                const int64_t effective_base =
+                    std::max<int64_t>(base, effective_topk);
+                const double v =
+                    std::ceil(static_cast<double>(effective_base) * mult);
                 return (!std::isfinite(v) ||
                         v >= static_cast<double>(kMaxWidth))
-                           ? std::max<int64_t>(base, kMaxWidth)
-                           : std::max<int64_t>(base, static_cast<int64_t>(v));
+                           ? std::max<int64_t>(effective_base, kMaxWidth)
+                           : std::max<int64_t>(effective_base,
+                                               static_cast<int64_t>(v));
             };
             bool scaled_any = false;
             for (const char* key : {"ef", "search_list", "search_list_size"}) {
@@ -232,25 +252,22 @@ PhyVectorSearchNode::GetOutput() {
                     }
                 }
             }
-            if (!scaled_any && segment_ != nullptr) {
-                for (const auto& reg :
-                     segment_->IndexRegistrations(search_info_.field_id_)) {
-                    const auto reader =
-                        segment_->CreateIndexReader(op_context, reg.key);
-                    if (const auto* vr =
-                            dynamic_cast<const index::IVectorReader*>(
-                                reader.get())) {
-                        const auto base =
-                            std::max<int64_t>(search_info_.topk_, 16);
-                        if (vr->KnowhereIndexType() ==
-                            knowhere::IndexEnum::INDEX_HNSW) {
-                            sp["ef"] = scale(base);
-                        } else if (vr->KnowhereIndexType() ==
-                                   knowhere::IndexEnum::INDEX_DISKANN) {
-                            sp["search_list"] = scale(base);
-                        }
-                        break;
-                    }
+            if (!scaled_any) {
+                const auto base = std::max<int64_t>(effective_topk, 16);
+                const auto& idx_type =
+                    query_context_->deferred_vector_index_type;
+                if (idx_type == knowhere::IndexEnum::INDEX_HNSW) {
+                    sp["ef"] = scale(base);
+                } else if (idx_type == knowhere::IndexEnum::INDEX_DISKANN) {
+                    sp["search_list"] = scale(base);
+                }
+            }
+        } else if (effective_topk > 0) {
+            for (const char* key : {"ef", "search_list", "search_list_size"}) {
+                if (sp.contains(key) && sp[key].is_number_integer() &&
+                    sp[key].get<int64_t>() > 0 &&
+                    sp[key].get<int64_t>() < effective_topk) {
+                    sp[key] = effective_topk;
                 }
             }
         }
