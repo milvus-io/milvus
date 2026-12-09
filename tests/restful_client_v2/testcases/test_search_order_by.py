@@ -310,3 +310,36 @@ class TestSearchOrderBy(TestBase):
         )
         assert rsp["code"] == 1100, rsp
         assert message in rsp["message"], rsp
+
+
+class TestSearchOrderByDynamicProjection(TestBase):
+    @pytest.mark.tags(CaseLabel.L1)
+    def test_explicit_meta_and_dynamic_key(self):
+        name = gen_collection_name()
+        rsp = self.collection_client.collection_create({"collectionName": name, "dimension": 2})
+        assert rsp["code"] == 0, rsp
+        self.wait_collection_load_completed(name)
+        rsp = self.vector_client.vector_insert(
+            {
+                "collectionName": name,
+                "data": [{"id": 1, "vector": [1.0, 0.0], "tag": "sale", "color": "red"}],
+            }
+        )
+        assert rsp["code"] == 0, rsp
+        for outputs, expected in [
+            (["tag"], {"tag": "sale"}),
+            (["$meta", "tag"], {"tag": "sale", "color": "red"}),
+        ]:
+            rsp = self.vector_client.vector_search(
+                {
+                    "collectionName": name,
+                    "data": [[1.0, 0.0]],
+                    "limit": 1,
+                    "consistencyLevel": "Strong",
+                    "orderByFields": ["id"],
+                    "outputFields": outputs,
+                }
+            )
+            assert rsp["code"] == 0, rsp
+            (row,) = rsp["data"]
+            assert {k: v for k, v in row.items() if k not in ("id", "distance")} == expected

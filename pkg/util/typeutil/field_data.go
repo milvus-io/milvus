@@ -353,3 +353,16 @@ func CopyFieldDataMetadata(fields []*schemapb.FieldData) []*schemapb.FieldData {
 	}
 	return result
 }
+
+// PrimaryFieldDataFromIDs projects ordered search IDs as a scalar output column.
+// The column shares the values with IDs but owns its protobuf array header.
+func PrimaryFieldDataFromIDs(field *schemapb.FieldSchema, ids *schemapb.IDs) *schemapb.FieldData {
+	if field.GetDataType() == schemapb.DataType_Int64 {
+		data := genEmptyLongFieldData(field)
+		data.GetScalars().GetLongData().Data = ids.GetIntId().GetData()
+		return data
+	}
+	data := genEmptyVarCharFieldData(field)
+	data.GetScalars().GetStringData().Data = ids.GetStrId().GetData()
+	return data
+}

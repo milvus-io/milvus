@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -175,6 +176,24 @@ type OrderByField struct {
 	NullsFirst      bool   // true for NULLS FIRST, false for NULLS LAST
 	OutputFieldName string // Field name to request in requery (e.g., "age" for dynamic fields, "metadata" for JSON fields)
 	IsDynamicField  bool   // true if this is a dynamic field (uses $meta extraction at QueryNode)
+}
+
+// orderByFieldsCovered checks the actual search projection, including the top-level
+// keys selected from the dynamic JSON column. An empty key list means the whole column.
+func orderByFieldsCovered(fields []OrderByField, plan *planpb.PlanNode) bool {
+	for _, field := range fields {
+		if !slices.Contains(plan.GetOutputFieldIds(), field.FieldID) {
+			return false
+		}
+		if field.IsDynamicField && len(plan.GetDynamicFields()) > 0 {
+			key, _, _ := strings.Cut(strings.TrimPrefix(field.JSONPath, "/"), "/")
+			key = strings.ReplaceAll(strings.ReplaceAll(key, "~1", "/"), "~0", "~")
+			if !slices.Contains(plan.GetDynamicFields(), key) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 type SearchInfo struct {

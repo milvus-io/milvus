@@ -38,6 +38,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/resource"
 	"github.com/milvus-io/milvus/pkg/v3/util/stage"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 type reduceRange struct {
@@ -389,6 +390,12 @@ func (t *Search) marshalReducedResult(
 	// set_top_k(slice_topKs_[slice_index])).
 	searchResultData.TopK = t.originTopks[i]
 	searchResultData.AllSearchCount = allSearchCount
+	if t.pkOnlyOutput != nil {
+		if err := t.ctx.Err(); err != nil {
+			return nil, err
+		}
+		searchResultData.FieldsData = []*schemapb.FieldData{typeutil.PrimaryFieldDataFromIDs(t.pkOnlyOutput, searchResultData.Ids)}
+	}
 	return searchResultData, nil
 }
 
@@ -406,8 +413,10 @@ func (t *Search) materializeAndAssignResult(
 	if err != nil {
 		return err
 	}
-	if err := lateMaterializeOutputFields(t.ctx, results, plan, reduced.Sources, searchResultData); err != nil {
-		return err
+	if t.pkOnlyOutput == nil {
+		if err := lateMaterializeOutputFields(t.ctx, results, plan, reduced.Sources, searchResultData); err != nil {
+			return err
+		}
 	}
 	return t.encodeAndAssignReducedResult(i, searchResultData, metricType, tr, relatedDataSize)
 }

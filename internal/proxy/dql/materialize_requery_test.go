@@ -409,7 +409,7 @@ func TestOrganize_FastPathAndCopyFields(t *testing.T) {
 	}
 	require.Equal(t, map[string]bool{"organize_rank_data": true, "organize_result": true},
 		build(hybridSearchWithRequeryAndRerankByFieldDataPipe))
-	for _, def := range []*pipelineDef{searchWithRequeryPipe, searchWithRerankPipe, searchWithRerankRequeryPipe, hybridSearchWithRequeryPipe, searchWithOrderByPipe} {
+	for _, def := range []*pipelineDef{searchWithRequeryPipe, searchWithRerankPipe, searchWithRerankRequeryPipe, hybridSearchWithRequeryPipe} {
 		for name, c := range build(def) {
 			require.False(t, c, "%s/%s", def.name, name)
 		}

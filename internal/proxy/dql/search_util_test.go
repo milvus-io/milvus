@@ -564,3 +564,25 @@ func TestSearchIteratorV2CursorRoundTrip(t *testing.T) {
 		assert.False(t, typeutil.CompareSearchResultTieKey(a, 1, b, 1)) // (10,0) > (5,3)
 	})
 }
+
+func TestOrderByFieldsCovered(t *testing.T) {
+	schema := newFunctionChainJSONTestSchema().CollectionSchema
+	for _, tc := range []struct {
+		spec     string
+		fieldIDs []int64
+		keys     []string
+		covered  bool
+	}{
+		{"pk,age", []int64{100, 103}, []string{"age"}, true},
+		{"pk,age", []int64{100}, nil, false},
+		{"age", []int64{103}, []string{"name"}, false},
+		{`$meta["a/b~c"]`, []int64{103}, []string{"a/b~c"}, true},
+		{`user["age"]`, []int64{103}, []string{"user"}, true},
+		{"age", []int64{103}, nil, true},
+		{`metadata["price"]`, []int64{102}, nil, true},
+	} {
+		fields, err := parseOrderByFields([]*commonpb.KeyValuePair{{Key: OrderByFieldsKey, Value: tc.spec}}, schema)
+		require.NoError(t, err)
+		require.Equal(t, tc.covered, orderByFieldsCovered(fields, &planpb.PlanNode{OutputFieldIds: tc.fieldIDs, DynamicFields: tc.keys}), tc.spec)
+	}
+}
