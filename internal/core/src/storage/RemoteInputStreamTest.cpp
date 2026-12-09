@@ -278,7 +278,7 @@ TEST(RemoteInputStreamTest, AsyncOpenCachesNativeSizeAndPreservesObjectPaths) {
         ctx.set_stats_base_path("stats/text");
         MemFileManagerImpl manager(ctx);
         auto opened = manager.OpenInputStreamAsync("local/packed.v3", is_index)
-                          .via(ResolveAsyncLoadExecutor(
+                          .via(ResolveLoadExecutor(
                               {}, proto::common::LoadPriority::HIGH));
         EXPECT_TRUE(file->WaitForSizeCall());
         EXPECT_FALSE(opened.isReady());

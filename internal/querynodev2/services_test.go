@@ -27,13 +27,16 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/apache/arrow/go/v17/arrow/ipc"
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/protobuf/proto"
@@ -71,6 +74,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/etcd"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/lifetime"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
@@ -3114,6 +3118,52 @@ func (suite *ServiceSuite) TestSyncDistribution_RejectV25Message() {
 	// (not updated by the v2.5 message)
 	// We verify this indirectly by checking that no segments were marked as excluded
 	suite.Equal(int64(0), shardDelegator.Version())
+}
+
+func TestDeleteBatchWaitsForAllSegments(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// Keep the worker goroutines inside the synctest bubble.
+		pool := conc.NewPool[struct{}](2)
+		defer pool.Release()
+		patch := mockey.Mock(segments.GetDeletePool).IncludeCurrentGoRoutine().Return(pool).Build()
+		defer patch.UnPatch()
+
+		first, second := segments.NewMockSegment(t), segments.NewMockSegment(t)
+		first.EXPECT().ID().Return(101)
+		second.EXPECT().ID().Return(102)
+		first.EXPECT().Delete(mock.Anything, mock.Anything, mock.Anything).Return(merr.ErrIoPermissionDenied).Once()
+		releaseSecond := make(chan struct{})
+		second.EXPECT().Delete(mock.Anything, mock.Anything, mock.Anything).
+			Run(func(context.Context, storage.PrimaryKeys, []uint64) { <-releaseSecond }).
+			Return(merr.ErrIoTooManyRequests).Once()
+
+		manager := segments.NewMockSegmentManager(t)
+		manager.EXPECT().GetBy(mock.Anything, mock.Anything).Return([]segments.Segment{first, second}).Once()
+		node := &QueryNode{
+			lifetime: lifetime.NewLifetime(commonpb.StateCode_Healthy),
+			manager:  &segments.Manager{Segment: manager},
+		}
+		go func() {
+			synctest.Wait() // The first segment has finished, the second is still in Delete.
+			close(releaseSecond)
+		}()
+		resp, err := node.DeleteBatch(t.Context(), &querypb.DeleteBatchRequest{
+			Scope:       querypb.DataScope_Historical,
+			SegmentIds:  []int64{101, 102},
+			PrimaryKeys: storage.ParsePrimaryKeys2IDs([]storage.PrimaryKey{storage.NewInt64PrimaryKey(7)}),
+			Timestamps:  []uint64{1},
+		})
+		<-releaseSecond
+		require.NoError(t, err)
+		require.NoError(t, merr.Error(resp.GetStatus()))
+		require.ElementsMatch(t, []int64{101, 102}, resp.GetFailedIds())
+		require.Len(t, resp.GetFailedStatuses(), len(resp.GetFailedIds()))
+		want := map[int64]error{101: merr.ErrIoPermissionDenied, 102: merr.ErrIoTooManyRequests}
+		for i, id := range resp.GetFailedIds() {
+			require.ErrorIs(t, merr.Error(resp.GetFailedStatuses()[i]), want[id])
+			require.Equal(t, merr.IsRetryableErr(want[id]), resp.GetFailedStatuses()[i].GetRetriable())
+		}
+	})
 }
 
 func (suite *ServiceSuite) TestDelete_Int64() {

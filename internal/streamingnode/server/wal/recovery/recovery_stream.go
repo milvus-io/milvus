@@ -74,7 +74,9 @@ L:
 						return nil, err
 					}
 				}
-				r.observeMessage(ctx, msg)
+				if err := r.observeMessage(ctx, msg); err != nil {
+					return nil, merr.Wrap(err, "failed to dispatch recovery message")
+				}
 			}
 			if message.IsWALSwitch(msg) {
 				start, switchErr := message.WALSwitchStart(msg)

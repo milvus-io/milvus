@@ -1019,7 +1019,11 @@ func isEmptySuccessfulQueryResponse(resp *viewpb.QueryOnViewResponse) bool {
 	}
 	return result.GetAllRetrieveCount() == 0 &&
 		typeutil.GetSizeOfIDs(result.GetIds()) == 0 &&
-		len(result.GetFieldsData()) == 0
+		len(result.GetFieldsData()) == 0 &&
+		len(result.GetComputedResults()) == 0 &&
+		result.GetFeatureBits() == 0 &&
+		result.GetScannedRemoteBytes() == 0 &&
+		result.GetScannedTotalBytes() == 0
 }
 
 // workNodesFromPlan converts proto QueryPlanWorkNode list to domain WorkNode types.

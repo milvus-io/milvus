@@ -122,12 +122,6 @@ func WithLevel(level datapb.SegmentLevel) SegmentFilter {
 	})
 }
 
-func WithNoSyncingTask() SegmentFilter {
-	return SegmentFilterFunc(func(info *SegmentInfo) bool {
-		return info.syncingTasks == 0
-	})
-}
-
 type SegmentAction func(info *SegmentInfo)
 
 func SegmentActions(actions ...SegmentAction) SegmentAction {
@@ -168,12 +162,6 @@ func UpdateState(state commonpb.SegmentState) SegmentAction {
 	}
 }
 
-func UpdateCheckpoint(checkpoint *msgpb.MsgPosition) SegmentAction {
-	return func(info *SegmentInfo) {
-		info.checkpoint = checkpoint
-	}
-}
-
 func UpdateNumOfRows(numOfRows int64) SegmentAction {
 	return func(info *SegmentInfo) {
 		info.flushedRows = numOfRows
@@ -185,12 +173,6 @@ func SetStartPositionIfNil(startPos *msgpb.MsgPosition) SegmentAction {
 		if info.startPosition == nil {
 			info.startPosition = startPos
 		}
-	}
-}
-
-func SetStorageVersion(version int64) SegmentAction {
-	return func(info *SegmentInfo) {
-		info.storageVersion = version
 	}
 }
 

@@ -31,7 +31,6 @@ import (
 	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
 	"github.com/milvus-io/milvus/internal/querycoordv2/params"
 	"github.com/milvus-io/milvus/internal/querycoordv2/session"
-	"github.com/milvus-io/milvus/internal/querycoordv2/utils"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/internal/views/coord/coordview"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
@@ -113,11 +112,11 @@ func (suite *OpsServiceSuite) TestDeprecatedCheckers() {
 		suite.ErrorIs(merr.Error(resp.GetStatus()), merr.ErrServiceUnimplemented)
 		suite.Contains(resp.GetStatus().GetReason(), "deprecated")
 		suite.Empty(resp.GetCheckerInfos())
-		status, err := suite.server.ActivateChecker(ctx, &querypb.ActivateCheckerRequest{CheckerID: int32(utils.BalanceChecker)})
+		status, err := suite.server.ActivateChecker(ctx, &querypb.ActivateCheckerRequest{CheckerID: 1})
 		suite.NoError(err)
 		suite.ErrorIs(merr.Error(status), merr.ErrServiceUnimplemented)
 		suite.Contains(status.GetReason(), "ResumeBalance")
-		status, err = suite.server.DeactivateChecker(ctx, &querypb.DeactivateCheckerRequest{CheckerID: int32(utils.BalanceChecker)})
+		status, err = suite.server.DeactivateChecker(ctx, &querypb.DeactivateCheckerRequest{CheckerID: 1})
 		suite.NoError(err)
 		suite.ErrorIs(merr.Error(status), merr.ErrServiceUnimplemented)
 		suite.Contains(status.GetReason(), "SuspendBalance")

@@ -22,7 +22,7 @@ func TestCommitOutcomeDoesNotBecomeExpired(t *testing.T) {
 			s, err := m.BeginNewTxn(context.Background(), newBeginTxnMessage(0, time.Millisecond))
 			require.NoError(t, err)
 			require.NoError(t, s.AddNewMessage(context.Background(), 0))
-			s.AddNewMessageDoneAndKeepalive(0, message.MessageTypeInsert)
+			s.AddNewMessageDoneAndKeepalive(newTxnBodyMessage(0, message.MessageTypeInsert, 0))
 			require.NoError(t, s.RequestCommitAndWait(context.Background(), 0, 1))
 			if state == message.TxnStateCommitted {
 				s.CommitDone()

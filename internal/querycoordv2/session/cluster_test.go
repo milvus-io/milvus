@@ -116,42 +116,10 @@ func (suite *ClusterTestSuite) createDefaultMockServer() querypb.QueryNodeServer
 	succStatus := merr.Success()
 	svr := mocks.NewMockQueryNodeServer(suite.T())
 	// TODO: register more mock methods
-	svr.EXPECT().LoadSegments(
-		mock.Anything,
-		mock.AnythingOfType("*querypb.LoadSegmentsRequest"),
-	).Maybe().Return(succStatus, nil)
-	svr.EXPECT().WatchDmChannels(
-		mock.Anything,
-		mock.AnythingOfType("*querypb.WatchDmChannelsRequest"),
-	).Maybe().Return(succStatus, nil)
-	svr.EXPECT().UnsubDmChannel(
-		mock.Anything,
-		mock.AnythingOfType("*querypb.UnsubDmChannelRequest"),
-	).Maybe().Return(succStatus, nil)
-	svr.EXPECT().ReleaseSegments(
-		mock.Anything,
-		mock.AnythingOfType("*querypb.ReleaseSegmentsRequest"),
-	).Maybe().Return(succStatus, nil)
-	svr.EXPECT().LoadPartitions(
-		mock.Anything,
-		mock.AnythingOfType("*querypb.LoadPartitionsRequest"),
-	).Maybe().Return(succStatus, nil)
-	svr.EXPECT().ReleasePartitions(
-		mock.Anything,
-		mock.AnythingOfType("*querypb.ReleasePartitionsRequest"),
-	).Maybe().Return(succStatus, nil)
-	svr.EXPECT().GetDataDistribution(
-		mock.Anything,
-		mock.AnythingOfType("*querypb.GetDataDistributionRequest"),
-	).Maybe().Return(&querypb.GetDataDistributionResponse{Status: succStatus}, nil)
 	svr.EXPECT().GetMetrics(
 		mock.Anything,
 		mock.AnythingOfType("*milvuspb.GetMetricsRequest"),
 	).Maybe().Return(&milvuspb.GetMetricsResponse{Status: succStatus}, nil)
-	svr.EXPECT().SyncDistribution(
-		mock.Anything,
-		mock.AnythingOfType("*querypb.SyncDistributionRequest"),
-	).Maybe().Return(succStatus, nil)
 	svr.EXPECT().GetComponentStates(
 		mock.Anything,
 		mock.AnythingOfType("*milvuspb.GetComponentStatesRequest"),
@@ -169,42 +137,10 @@ func (suite *ClusterTestSuite) createFailedMockServer() querypb.QueryNodeServer 
 	}
 	svr := mocks.NewMockQueryNodeServer(suite.T())
 	// TODO: register more mock methods
-	svr.EXPECT().LoadSegments(
-		mock.Anything,
-		mock.AnythingOfType("*querypb.LoadSegmentsRequest"),
-	).Maybe().Return(failStatus, nil)
-	svr.EXPECT().WatchDmChannels(
-		mock.Anything,
-		mock.AnythingOfType("*querypb.WatchDmChannelsRequest"),
-	).Maybe().Return(failStatus, nil)
-	svr.EXPECT().UnsubDmChannel(
-		mock.Anything,
-		mock.AnythingOfType("*querypb.UnsubDmChannelRequest"),
-	).Maybe().Return(failStatus, nil)
-	svr.EXPECT().ReleaseSegments(
-		mock.Anything,
-		mock.AnythingOfType("*querypb.ReleaseSegmentsRequest"),
-	).Maybe().Return(failStatus, nil)
-	svr.EXPECT().LoadPartitions(
-		mock.Anything,
-		mock.AnythingOfType("*querypb.LoadPartitionsRequest"),
-	).Maybe().Return(failStatus, nil)
-	svr.EXPECT().ReleasePartitions(
-		mock.Anything,
-		mock.AnythingOfType("*querypb.ReleasePartitionsRequest"),
-	).Maybe().Return(failStatus, nil)
-	svr.EXPECT().GetDataDistribution(
-		mock.Anything,
-		mock.AnythingOfType("*querypb.GetDataDistributionRequest"),
-	).Maybe().Return(&querypb.GetDataDistributionResponse{Status: failStatus}, nil)
 	svr.EXPECT().GetMetrics(
 		mock.Anything,
 		mock.AnythingOfType("*milvuspb.GetMetricsRequest"),
 	).Maybe().Return(&milvuspb.GetMetricsResponse{Status: failStatus}, nil)
-	svr.EXPECT().SyncDistribution(
-		mock.Anything,
-		mock.AnythingOfType("*querypb.SyncDistributionRequest"),
-	).Maybe().Return(failStatus, nil)
 	svr.EXPECT().GetComponentStates(
 		mock.Anything,
 		mock.AnythingOfType("*milvuspb.GetComponentStatesRequest"),
@@ -213,126 +149,6 @@ func (suite *ClusterTestSuite) createFailedMockServer() querypb.QueryNodeServer 
 		Status: &commonpb.Status{ErrorCode: commonpb.ErrorCode_Success},
 	}, nil)
 	return svr
-}
-
-func (suite *ClusterTestSuite) TestLoadSegments() {
-	ctx := context.TODO()
-	status, err := suite.cluster.LoadSegments(ctx, 0, &querypb.LoadSegmentsRequest{
-		Base:  &commonpb.MsgBase{},
-		Infos: []*querypb.SegmentLoadInfo{{}},
-	})
-
-	suite.NoError(err)
-	merr.Ok(status)
-
-	status, err = suite.cluster.LoadSegments(ctx, 1, &querypb.LoadSegmentsRequest{
-		Base:  &commonpb.MsgBase{},
-		Infos: []*querypb.SegmentLoadInfo{{}},
-	})
-	suite.NoError(err)
-	suite.Equal(commonpb.ErrorCode_UnexpectedError, status.GetErrorCode())
-	suite.Equal("unexpected error", status.GetReason())
-
-	_, err = suite.cluster.LoadSegments(ctx, 3, &querypb.LoadSegmentsRequest{
-		Base:  &commonpb.MsgBase{},
-		Infos: []*querypb.SegmentLoadInfo{{}},
-	})
-	suite.Error(err)
-	suite.IsType(merr.WrapErrNodeNotFound(3), err)
-}
-
-func (suite *ClusterTestSuite) TestWatchDmChannels() {
-	ctx := context.TODO()
-	status, err := suite.cluster.WatchDmChannels(ctx, 0, &querypb.WatchDmChannelsRequest{
-		Base: &commonpb.MsgBase{},
-	})
-	suite.NoError(err)
-	merr.Ok(status)
-
-	status, err = suite.cluster.WatchDmChannels(ctx, 1, &querypb.WatchDmChannelsRequest{
-		Base: &commonpb.MsgBase{},
-	})
-	suite.NoError(err)
-	suite.Equal(commonpb.ErrorCode_UnexpectedError, status.GetErrorCode())
-	suite.Equal("unexpected error", status.GetReason())
-}
-
-func (suite *ClusterTestSuite) TestUnsubDmChannel() {
-	ctx := context.TODO()
-	status, err := suite.cluster.UnsubDmChannel(ctx, 0, &querypb.UnsubDmChannelRequest{
-		Base: &commonpb.MsgBase{},
-	})
-	suite.NoError(err)
-	merr.Ok(status)
-
-	status, err = suite.cluster.UnsubDmChannel(ctx, 1, &querypb.UnsubDmChannelRequest{
-		Base: &commonpb.MsgBase{},
-	})
-	suite.NoError(err)
-	suite.Equal(commonpb.ErrorCode_UnexpectedError, status.GetErrorCode())
-	suite.Equal("unexpected error", status.GetReason())
-}
-
-func (suite *ClusterTestSuite) TestReleaseSegments() {
-	ctx := context.TODO()
-	status, err := suite.cluster.ReleaseSegments(ctx, 0, &querypb.ReleaseSegmentsRequest{
-		Base: &commonpb.MsgBase{},
-	})
-	suite.NoError(err)
-	merr.Ok(status)
-
-	status, err = suite.cluster.ReleaseSegments(ctx, 1, &querypb.ReleaseSegmentsRequest{
-		Base: &commonpb.MsgBase{},
-	})
-	suite.NoError(err)
-	suite.Equal(commonpb.ErrorCode_UnexpectedError, status.GetErrorCode())
-	suite.Equal("unexpected error", status.GetReason())
-}
-
-func (suite *ClusterTestSuite) TestLoadAndReleasePartitions() {
-	ctx := context.TODO()
-	status, err := suite.cluster.LoadPartitions(ctx, 0, &querypb.LoadPartitionsRequest{
-		Base: &commonpb.MsgBase{},
-	})
-	suite.NoError(err)
-	merr.Ok(status)
-
-	status, err = suite.cluster.LoadPartitions(ctx, 1, &querypb.LoadPartitionsRequest{
-		Base: &commonpb.MsgBase{},
-	})
-	suite.NoError(err)
-	suite.Equal(commonpb.ErrorCode_UnexpectedError, status.GetErrorCode())
-	suite.Equal("unexpected error", status.GetReason())
-
-	status, err = suite.cluster.ReleasePartitions(ctx, 0, &querypb.ReleasePartitionsRequest{
-		Base: &commonpb.MsgBase{},
-	})
-	suite.NoError(err)
-	merr.Ok(status)
-
-	status, err = suite.cluster.ReleasePartitions(ctx, 1, &querypb.ReleasePartitionsRequest{
-		Base: &commonpb.MsgBase{},
-	})
-	suite.NoError(err)
-	suite.Equal(commonpb.ErrorCode_UnexpectedError, status.GetErrorCode())
-	suite.Equal("unexpected error", status.GetReason())
-}
-
-func (suite *ClusterTestSuite) TestGetDataDistribution() {
-	ctx := context.TODO()
-	resp, err := suite.cluster.GetDataDistribution(ctx, 0, &querypb.GetDataDistributionRequest{
-		Base: &commonpb.MsgBase{},
-	})
-	suite.NoError(err)
-	suite.Equal(merr.Success(), resp.GetStatus())
-
-	resp, err = suite.cluster.GetDataDistribution(ctx, 1, &querypb.GetDataDistributionRequest{
-		Base: &commonpb.MsgBase{},
-	})
-
-	suite.NoError(err)
-	suite.Equal(commonpb.ErrorCode_UnexpectedError, resp.GetStatus().GetErrorCode())
-	suite.Equal("unexpected error", resp.GetStatus().GetReason())
 }
 
 func (suite *ClusterTestSuite) TestGetMetrics() {
@@ -345,22 +161,6 @@ func (suite *ClusterTestSuite) TestGetMetrics() {
 	suite.NoError(err)
 	suite.Equal(commonpb.ErrorCode_UnexpectedError, resp.GetStatus().GetErrorCode())
 	suite.Equal("unexpected error", resp.GetStatus().GetReason())
-}
-
-func (suite *ClusterTestSuite) TestSyncDistribution() {
-	ctx := context.TODO()
-	status, err := suite.cluster.SyncDistribution(ctx, 0, &querypb.SyncDistributionRequest{
-		Base: &commonpb.MsgBase{},
-	})
-	suite.NoError(err)
-	merr.Ok(status)
-
-	status, err = suite.cluster.SyncDistribution(ctx, 1, &querypb.SyncDistributionRequest{
-		Base: &commonpb.MsgBase{},
-	})
-	suite.NoError(err)
-	suite.Equal(commonpb.ErrorCode_UnexpectedError, status.GetErrorCode())
-	suite.Equal("unexpected error", status.GetReason())
 }
 
 func (suite *ClusterTestSuite) TestGetComponentStates() {

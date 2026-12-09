@@ -136,6 +136,10 @@ func (impl *idempotencyInterceptor) restoreReplicatedTxnBuffers(txnBuffer *utili
 			continue
 		}
 		for _, body := range bodies {
+			if message.IsInsertOrUpsertMessage(body) {
+				impl.txnInsertResultBuffers.RestoreDeferred(body)
+				continue
+			}
 			if body.MessageType() != message.MessageTypeInsert {
 				continue
 			}
@@ -251,7 +255,11 @@ func (impl *idempotencyInterceptor) appendReplicatedMessage(ctx context.Context,
 	// accepted the key, and refusing it here would reject the replicated write.
 	key := idempotencyKeyOf(msg)
 	if key == "" {
-		return append(ctx, msg)
+		id, err := append(ctx, msg)
+		if err == nil && msg.MessageType() == message.MessageTypeCommitTxn {
+			impl.txnInsertResultBuffers.Remove(msg)
+		}
+		return id, err
 	}
 	// Resolve the result before the append: a txn commit reads the buffer its
 	// bodies filled, and the append below does not change it.
@@ -261,9 +269,12 @@ func (impl *idempotencyInterceptor) appendReplicatedMessage(ctx context.Context,
 	isCommit := msg.MessageType() == message.MessageTypeCommitTxn
 	if isCommit {
 		bodyCnt = message.MustAsMutableCommitTxnMessageV2(msg).Header().BodyCnt
-		result = impl.txnInsertResultBuffers.BuildIfComplete(msg, bodyCnt)
+		result, resultErr = impl.txnInsertResultBuffers.BuildIfComplete(ctx, msg, bodyCnt)
 	} else {
-		result, resultErr = getInsertResultFromInsertMessage(msg)
+		result, resultErr = getInsertResultFromInsertMessage(ctx, msg)
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 	// Inserts with client-assigned primary keys can have a nil result.
 	recordable := resultErr == nil && (!isCommit || result != nil)
@@ -293,7 +304,7 @@ func (impl *idempotencyInterceptor) appendReplicatedMessage(ctx context.Context,
 		window.Forget(key)
 		if isCommit {
 			mlog.Warn(ctx, "replicated txn commit appended without a complete buffered insert result",
-				mlog.FieldVChannel(msg.VChannel()), mlog.Uint64("bodyCnt", bodyCnt))
+				mlog.FieldVChannel(msg.VChannel()), mlog.Uint64("bodyCnt", bodyCnt), mlog.Err(resultErr))
 		} else {
 			mlog.Warn(ctx, "replicated insert appended with a malformed idempotency insert result",
 				mlog.FieldVChannel(msg.VChannel()), mlog.Err(resultErr))
@@ -303,7 +314,7 @@ func (impl *idempotencyInterceptor) appendReplicatedMessage(ctx context.Context,
 }
 
 func (impl *idempotencyInterceptor) appendReplicatedTxnBody(ctx context.Context, msg message.MutableMessage, append interceptors.Append) (message.MessageID, error) {
-	insertResult, err := getInsertResultFromInsertMessage(msg)
+	insertResult, err := getInsertResultFromInsertMessage(ctx, msg)
 	if err != nil {
 		id, appendErr := append(ctx, msg)
 		if appendErr == nil {
@@ -337,7 +348,7 @@ func logIdempotencyDuplicateHit(ctx context.Context, vchannel string, key Idempo
 }
 
 func (impl *idempotencyInterceptor) appendSingleMessage(ctx context.Context, msg message.MutableMessage, append interceptors.Append) (message.MessageID, error) {
-	key, hasIdempotencyKey, err := getIdempotencyKey(msg, impl.config)
+	key, hasIdempotencyKey, err := getIdempotencyKey(ctx, msg, impl.config)
 	if err != nil {
 		return nil, err
 	}
@@ -349,16 +360,18 @@ func (impl *idempotencyInterceptor) appendSingleMessage(ctx context.Context, msg
 }
 
 func (impl *idempotencyInterceptor) appendIdempotentMessage(ctx context.Context, msg message.MutableMessage, key IdempotencyKey, append interceptors.Append) (message.MessageID, error) {
+	insertResult, err := getInsertResultFromInsertMessage(ctx, msg)
+	if err != nil {
+		return nil, err
+	}
+	if message.IsInsertOrUpsertMessage(msg) && insertResult == nil {
+		return nil, status.NewInvalidArgument("keyed row write requires a complete request row mapping")
+	}
 	window := impl.cache.acquireWindow(msg.VChannel())
 	defer window.release()
 	begin := window.Begin(key, msg)
 	switch begin.Decision {
 	case BeginDecisionOwner:
-		insertResult, err := getInsertResultFromInsertMessage(msg)
-		if err != nil {
-			window.Fail(begin.Pending, err, msg)
-			return nil, err
-		}
 		failpoint.Inject("beforeIdempotencyAppend", func(value failpoint.Value) {
 			walpoint.Hit(ctx, value, msg, nil, insertResult)
 		})
@@ -405,25 +418,16 @@ func (impl *idempotencyInterceptor) appendIdempotentTxnCommitMessage(ctx context
 	switch begin.Decision {
 	case BeginDecisionOwner:
 		insertResult := impl.txnInsertResultBuffers.Build(msg)
+
 		// The buffered per-body results are consumed by Build above and are no
 		// longer needed whether or not the commit append succeeds. Drop them on
 		// every Owner exit so a failed commit does not leak the txn buffer.
 		defer impl.txnInsertResultBuffers.Remove(msg)
 		if insertResult == nil {
-			// A keyed commit is only synthesized from the insert path, and the
-			// proxy stamps an IdempotentInsertResult onto every insert header when
-			// idempotency is enabled — so a nil Build means the txn buffer expired
-			// early (its MVCC-driven expiry clock can run ahead of the txn
-			// session's timetick-driven one under concurrent non-txn traffic).
-			// Completing with a nil result would permanently persist an entry
-			// whose duplicates return the retry's own unpersisted IDs; fail the
-			// commit with TransactionExpired instead. The classification matters:
-			// this failure is deterministic on a bare commit retry (the buffer is
-			// gone and Fail below reopens the Owner slot), so a recoverable code
-			// would make the streaming producer hot-retry the commit forever.
-			// TransactionExpired is unrecoverable for the resumable producer and
-			// makes produceTxn rebuild the whole transaction — re-appending the
-			// bodies repopulates this buffer, so the rebuilt commit converges.
+			// The producer waits for every body response before Commit. Missing
+			// or incomplete buffered results require a whole-transaction retry.
+			// Do not commit and cache a partial response.
+
 			err := status.NewTransactionExpired("idempotent txn commit lost its buffered insert results; rebuild the transaction")
 			window.Fail(begin.Pending, err, msg)
 			return nil, err
@@ -436,9 +440,11 @@ func (impl *idempotencyInterceptor) appendIdempotentTxnCommitMessage(ctx context
 			window.Fail(begin.Pending, err, msg)
 			return nil, err
 		}
+
 		failpoint.Inject("afterIdempotencyAppend", func(value failpoint.Value) {
 			walpoint.Hit(ctx, value, msg, msgID, insertResult)
 		})
+
 		window.Complete(begin.Pending, commitResultFromAppendContext(ctx, msgID, insertResult), msg)
 		return msgID, nil
 	case BeginDecisionWait:
@@ -534,12 +540,13 @@ func (impl *idempotencyInterceptor) appendTxnBegin(ctx context.Context, msg mess
 }
 
 func (impl *idempotencyInterceptor) appendTxnCommit(ctx context.Context, msg message.MutableMessage, append interceptors.Append) (message.MessageID, error) {
-	key, hasIdempotencyKey, err := getIdempotencyKey(msg, impl.config)
+	key, hasIdempotencyKey, err := getIdempotencyKey(ctx, msg, impl.config)
 	if err != nil {
 		return nil, err
 	}
 	if !hasIdempotencyKey {
-		// Append pass-through messages without idempotency handling.
+		// No keyed response is needed after this transaction resolves.
+		defer impl.txnInsertResultBuffers.Remove(msg)
 		return append(ctx, msg)
 	}
 	return impl.appendIdempotentTxnCommitMessage(ctx, msg, key, append)
@@ -555,7 +562,7 @@ func (impl *idempotencyInterceptor) appendTxnRollback(ctx context.Context, msg m
 }
 
 func (impl *idempotencyInterceptor) appendTxnBody(ctx context.Context, msg message.MutableMessage, append interceptors.Append) (message.MessageID, error) {
-	insertResult, err := getInsertResultFromInsertMessage(msg)
+	insertResult, err := getInsertResultFromInsertMessage(ctx, msg)
 	if err != nil {
 		return nil, err
 	}
@@ -565,7 +572,7 @@ func (impl *idempotencyInterceptor) appendTxnBody(ctx context.Context, msg messa
 // appendTxnBodyWithInsertResult appends a txn body and buffers its insert
 // result for the commit that will record the transaction.
 func (impl *idempotencyInterceptor) appendTxnBodyWithInsertResult(ctx context.Context, msg message.MutableMessage, insertResult *messagespb.IdempotentInsertResult, append interceptors.Append) (message.MessageID, error) {
-	if insertResult == nil {
+	if insertResult == nil && msg.MessageType() != message.MessageTypeInsert && msg.MessageType() != message.MessageTypeUpsert {
 		// Append pass-through txn body without idempotent insert result handoff.
 		return append(ctx, msg)
 	}
@@ -579,6 +586,9 @@ func (impl *idempotencyInterceptor) appendTxnBodyWithInsertResult(ctx context.Co
 		timeTick = extra.TimeTick
 	}
 	impl.txnInsertResultBuffers.Add(msg, insertResult, timeTick)
+	failpoint.Inject("afterTxnBodyAppend", func(value failpoint.Value) {
+		walpoint.Hit(ctx, value, msg, msgID, insertResult)
+	})
 	return msgID, nil
 }
 
@@ -602,7 +612,7 @@ func (impl *idempotencyInterceptor) Close() {
 // other type is ignored rather than silently creating a window entry.
 func idempotencyKeyOf(msg message.MutableMessage) IdempotencyKey {
 	switch msg.MessageType() {
-	case message.MessageTypeInsert, message.MessageTypeCommitTxn:
+	case message.MessageTypeInsert, message.MessageTypeUpsert, message.MessageTypeCommitTxn:
 		return IdempotencyKey(message.IdempotencyKeyOf(msg))
 	default:
 		return ""
@@ -610,10 +620,10 @@ func idempotencyKeyOf(msg message.MutableMessage) IdempotencyKey {
 }
 
 // getIdempotencyKey reads and validates the key of a native write.
-func getIdempotencyKey(msg message.MutableMessage, config WindowConfig) (key IdempotencyKey, hasIdempotencyKey bool, err error) {
+func getIdempotencyKey(ctx context.Context, msg message.MutableMessage, config WindowConfig) (key IdempotencyKey, hasIdempotencyKey bool, err error) {
 	rawKey := idempotencyKeyOf(msg)
 	if rawKey == "" {
-		if err := rejectInsertResultWithoutKey(msg); err != nil {
+		if err := rejectInsertResultWithoutKey(ctx, msg); err != nil {
 			return "", false, err
 		}
 		return "", false, nil
@@ -628,15 +638,12 @@ func getIdempotencyKey(msg message.MutableMessage, config WindowConfig) (key Ide
 // halves of an idempotent insert travel together: an insert carrying a duplicate
 // insert result but no key would be appended outside the window, so its result
 // could never be served and a later retry would duplicate the rows.
-func rejectInsertResultWithoutKey(msg message.MutableMessage) error {
-	if msg.MessageType() != message.MessageTypeInsert {
-		return nil
-	}
-	insertMsg, err := message.AsMutableInsertMessageV1(msg)
+func rejectInsertResultWithoutKey(ctx context.Context, msg message.MutableMessage) error {
+	result, err := getInsertResultFromInsertMessage(ctx, msg)
 	if err != nil {
-		return status.NewInvalidArgument("malformed insert message header")
+		return err
 	}
-	if _, hasInsertResult := message.IdempotentInsertResultFromInsertHeader(insertMsg.Header()); hasInsertResult {
+	if result != nil {
 		return status.NewInvalidArgument("idempotency insert result header requires idempotency key")
 	}
 	return nil
@@ -651,16 +658,33 @@ func isTxnMessage(msg message.MutableMessage) bool {
 	}
 }
 
-func getInsertResultFromInsertMessage(msg message.MutableMessage) (*messagespb.IdempotentInsertResult, error) {
-	if msg.MessageType() != message.MessageTypeInsert {
-		return nil, nil
-	}
-	insertMsg, err := message.AsMutableInsertMessageV1(msg)
-	if err != nil {
-		return nil, status.NewInvalidArgument("malformed insert message header")
-	}
-	result, hasInsertResult := message.IdempotentInsertResultFromInsertHeader(insertMsg.Header())
-	if !hasInsertResult {
+func getInsertResultFromInsertMessage(ctx context.Context, msg message.MutableMessage) (*messagespb.IdempotentInsertResult, error) {
+	var result *messagespb.IdempotentInsertResult
+	switch msg.MessageType() {
+	case message.MessageTypeInsert:
+		switch msg.Version() {
+		case message.VersionOld, message.VersionV1:
+			typed, err := message.AsMutableInsertMessageV1(msg)
+			if err != nil {
+				return nil, status.NewInvalidArgument("malformed insert message header")
+			}
+			result = typed.Header().GetIdempotentResult()
+		case message.VersionV2:
+			typed, err := message.AsMutableInsertMessageV2(msg)
+			if err != nil {
+				return nil, status.NewInvalidArgument("malformed Insert V2 message header")
+			}
+			return getInsertOrUpsertResult(ctx, typed)
+		default:
+			panic("unexpected Insert message version")
+		}
+	case message.MessageTypeUpsert:
+		typed, err := message.AsMutableUpsertMessageV2(msg)
+		if err != nil {
+			return nil, status.NewInvalidArgument("malformed Upsert message header")
+		}
+		return getInsertOrUpsertResult(ctx, typed)
+	default:
 		return nil, nil
 	}
 	if err := message.ValidateIdempotentInsertResult(result); err != nil {
@@ -680,6 +704,8 @@ func commitResultFromAppendContext(ctx context.Context, msgID message.MessageID,
 	}
 	if insertResult != nil {
 		result.IdempotentResult = insertResult
+		// Retain the result for duplicates. Extra on the original append must
+		// remain unset: Proxy uses its presence to identify a duplicate unit.
 	}
 	return result
 }
@@ -719,4 +745,10 @@ func fillDuplicateResult(ctx context.Context, entry *idempotencyview.Record) (me
 		}
 	}
 	return msgID, nil
+}
+
+// getInsertOrUpsertResult preserves decode errors while reconstructing original IDs.
+func getInsertOrUpsertResult(ctx context.Context, msg message.BasicMessage) (*messagespb.IdempotentInsertResult, error) {
+	result, err := message.BuildInsertOrUpsertResult(ctx, msg)
+	return result, status.RowWriteDecodeError(ctx, err)
 }

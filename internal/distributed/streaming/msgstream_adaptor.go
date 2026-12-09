@@ -33,10 +33,6 @@ func (f *delegatorMsgstreamFactory) NewTtMsgStream(ctx context.Context) (msgstre
 	return &delegatorMsgstreamAdaptor{}, nil
 }
 
-func (f *delegatorMsgstreamFactory) NewMsgStreamDisposer(ctx context.Context) func([]string, string) error {
-	panic("should never be called")
-}
-
 // Only for delegator.
 type delegatorMsgstreamAdaptor struct {
 	scanner Scanner

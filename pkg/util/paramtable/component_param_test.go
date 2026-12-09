@@ -1282,13 +1282,6 @@ func TestComponentParam(t *testing.T) {
 		params.Reset(Params.SearchPlaceholderLogRateLimit.Key)
 		assert.Zero(t, Params.SearchPlaceholderLogRateLimit.GetAsFloat())
 
-		assert.Equal(t, "proxy.splitChunk", Params.SplitChunkProxy.Key)
-		assert.True(t, Params.SplitChunkProxy.GetAsBool())
-		params.Save(Params.SplitChunkProxy.Key, "false")
-		assert.False(t, Params.SplitChunkProxy.GetAsBool())
-		params.Reset(Params.SplitChunkProxy.Key)
-		assert.True(t, Params.SplitChunkProxy.GetAsBool())
-
 		t.Logf("TimeTickInterval: %v", &Params.TimeTickInterval)
 
 		t.Logf("healthCheckTimeout: %v", &Params.HealthCheckTimeout)
@@ -1963,12 +1956,6 @@ func TestComponentParam(t *testing.T) {
 	})
 
 	t.Run("test streamingConfig", func(t *testing.T) {
-		assert.Equal(t, "streaming.splitChunkSN", params.StreamingCfg.SplitChunkSN.Key)
-		assert.False(t, params.StreamingCfg.SplitChunkSN.GetAsBool())
-		params.Save(params.StreamingCfg.SplitChunkSN.Key, "true")
-		assert.True(t, params.StreamingCfg.SplitChunkSN.GetAsBool())
-		params.Reset(params.StreamingCfg.SplitChunkSN.Key)
-		assert.False(t, params.StreamingCfg.SplitChunkSN.GetAsBool())
 		assert.Equal(t, false, params.StreamingCfg.WALScannerPauseConsumption.GetAsBool())
 		assert.Equal(t, 1*time.Minute, params.StreamingCfg.WALBalancerTriggerInterval.GetAsDurationByParse())
 		assert.Equal(t, 10*time.Millisecond, params.StreamingCfg.WALBalancerBackoffInitialInterval.GetAsDurationByParse())
@@ -2601,4 +2588,42 @@ func TestSnapshotCopyConcurrency(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAsyncLoadSchedulingWeights(t *testing.T) {
+	pt := &ComponentParam{}
+	pt.Init(NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil)))
+	item := &pt.QueryNodeCfg.LoadSchedulingWeights
+	field, ok := reflect.TypeOf(&pt.QueryNodeCfg).Elem().FieldByName("LoadSchedulingWeights")
+	require.True(t, ok)
+	assert.Equal(t, "true", field.Tag.Get("refreshable"))
+	assert.False(t, item.Export)
+	assert.Equal(t, []string{"32", "8", "1"}, item.GetAsStrings())
+	for _, v := range []string{"0,8,1", "1,-1,1", "1,1", "1,1,1,1", "x,1,1", "2147483648,1,1", "1.5,1,1", ""} {
+		require.NoError(t, pt.Save(item.Key, v))
+		assert.Equal(t, []string{"32", "8", "1"}, item.GetAsStrings(), v)
+	}
+	require.NoError(t, pt.Save(item.Key, " 1, 1, 1 "))
+	assert.Equal(t, []string{"1", "1", "1"}, item.GetAsStrings())
+	require.NoError(t, pt.Remove(item.Key))
+	assert.Equal(t, []string{"32", "8", "1"}, item.GetAsStrings())
+
+	legacyKey := "queryNode.segcore.storageV2.asyncLoadSchedulingWeights"
+	require.NoError(t, pt.Save(legacyKey, "4,2,1"))
+	assert.Equal(t, []string{"4", "2", "1"}, item.GetAsStrings())
+	require.NoError(t, pt.Save(item.Key, "8,4,1"))
+	assert.Equal(t, []string{"8", "4", "1"}, item.GetAsStrings())
+}
+
+func TestLoadSequenceQueueEnabled(t *testing.T) {
+	pt := &ComponentParam{}
+	pt.Init(NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil)))
+	item := &pt.QueryNodeCfg.LoadSequenceQueueEnabled
+	assert.Equal(t, "queryNode.segcore.load.useSequenceQueue", item.Key)
+	assert.False(t, item.Export)
+	assert.True(t, item.GetAsBool())
+	require.NoError(t, pt.Save(item.Key, "false"))
+	assert.False(t, item.GetAsBool())
+	require.NoError(t, pt.Remove(item.Key))
+	assert.True(t, item.GetAsBool())
 }

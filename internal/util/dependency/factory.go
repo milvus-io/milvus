@@ -159,10 +159,6 @@ func (f *DefaultFactory) NewTtMsgStream(ctx context.Context) (msgstream.MsgStrea
 	return f.msgStreamFactory.NewTtMsgStream(ctx)
 }
 
-func (f *DefaultFactory) NewMsgStreamDisposer(ctx context.Context) func([]string, string) error {
-	return f.msgStreamFactory.NewMsgStreamDisposer(ctx)
-}
-
 func (f *DefaultFactory) NewPersistentStorageChunkManager(ctx context.Context) (storage.ChunkManager, error) {
 	return f.chunkManagerFactory.NewPersistentStorageChunkManager(ctx)
 }

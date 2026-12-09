@@ -205,6 +205,8 @@ type Server struct {
 
 	ddl *ddl.Callbacks
 
+	getImportLoadDemandRecorder func(context.Context, int64) func([]int64)
+
 	metricsRequest *metricsinfo.MetricsRequest
 
 	// file resource
@@ -267,6 +269,13 @@ func WithCatalog(catalog metastore.DataCoordCatalog) Option {
 func WithPKIndexService(svc *pkindexservice.Service) Option {
 	return func(svr *Server) {
 		svr.pkindexService = svc
+	}
+}
+
+// WithImportLoadDemandRecorder supplies a recorder for a loaded collection.
+func WithImportLoadDemandRecorder(getRecorder func(context.Context, int64) func([]int64)) Option {
+	return func(svr *Server) {
+		svr.getImportLoadDemandRecorder = getRecorder
 	}
 }
 
@@ -540,7 +549,6 @@ func (s *Server) startDataCoord() {
 	// (snapshot restore pre-registration, V2 import segment allocation).
 	s.importInspector.Reload()
 	s.startServerLoop()
-	s.afterStart()
 	s.UpdateStateCode(commonpb.StateCode_Healthy)
 	// The first prewarm round reads the recovered metadata through a healthy
 	// DataCoord; starting it earlier could skip that round as not ready.
@@ -556,8 +564,6 @@ func (s *Server) GetServerID() int64 {
 	}
 	return paramtable.GetNodeID()
 }
-
-func (s *Server) afterStart() {}
 
 func (s *Server) initCluster() error {
 	if s.nodeManager == nil {
@@ -890,6 +896,26 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 	if !ok {
 		return merr.WrapErrServiceInternalMsg("datacoord catalog does not support DataView persistence")
 	}
+	// List the persisted DataViews while the phases below recover SegmentMeta
+	// and Collections. No DataView key can change before RecoverManager: every
+	// writer goes through the DataViewManager it builds, the DDL callbacks that
+	// reach the manager are registered only after recovery, and external RPCs
+	// wait for the recovery barrier. A failed RecoverManager attempt may have
+	// dropped or written keys, so only the first attempt uses this listing.
+	listCtx, cancelList := context.WithCancel(s.ctx)
+	var (
+		listed      = make(chan struct{})
+		listedErr   error
+		listedViews []*viewpb.DataViewOfCollection
+	)
+	go func() {
+		defer close(listed)
+		listedViews, listedErr = catalog.ListAllDataViews(listCtx)
+	}()
+	defer func() {
+		cancelList()
+		<-listed
+	}()
 	var (
 		recoveredMeta        *meta.Meta
 		recoveredDomainMetas domainMetas
@@ -916,8 +942,6 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 			recoveredMeta.CloseManifestCommitExecutor()
 		}
 	}()
-	// Retry each recovery phase independently: a later metadata error must
-	// not repeat newMeta's successful object-storage manifest scan.
 	var recoveredImports bulkimport.ImportMeta
 	if err := retry.Do(s.ctx, func() error {
 		var err error
@@ -944,7 +968,26 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 		return c.ID, c.VChannelNames
 	})
 	var manager dataview.Manager
+	firstAttempt := true
 	if err := retry.Do(s.ctx, func() error {
+		options := []dataview.Option{
+			dataview.WithRecoveryConcurrency(paramtable.Get().MetaStoreCfg.ReadConcurrency.GetAsInt()),
+			dataview.WithFrontierProjector(func(ctx context.Context, collectionID int64) (map[string]uint64, error) {
+				return transformFrontierBounds(ctx, recoveredMeta, recoveredImports, collectionID)
+			}),
+			dataview.WithPendingTransformProjector(func(ctx context.Context, view *viewpb.DataViewOfCollection) (map[string]uint64, error) {
+				return pendingTransformBounds(ctx, recoveredMeta, recoveredImports, view)
+			}),
+		}
+		if firstAttempt {
+			firstAttempt = false
+			<-listed
+			if listedErr != nil {
+				return listedErr
+			}
+			options = append(options, dataview.WithListedDataViews(listedViews))
+			listedViews = nil
+		}
 		var err error
 		recoveryCtx, cancel := context.WithCancel(s.ctx)
 		recovered := false
@@ -960,12 +1003,7 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 			recoveredMeta.LoadableProjection,
 			collectionIDs,
 			collectionVChannels,
-			dataview.WithFrontierProjector(func(ctx context.Context, collectionID int64) (map[string]uint64, error) {
-				return transformFrontierBounds(ctx, recoveredMeta, recoveredImports, collectionID)
-			}),
-			dataview.WithPendingTransformProjector(func(ctx context.Context, view *viewpb.DataViewOfCollection) (map[string]uint64, error) {
-				return pendingTransformBounds(ctx, recoveredMeta, recoveredImports, view)
-			}),
+			options...,
 		)
 		if err != nil {
 			return err
@@ -1206,25 +1244,6 @@ func (s *Server) startTaskScheduler() {
 	s.segmentChangeInspector.Start()
 	// Note: externalCollectionInspector.Start() is called in startServerLoop as a goroutine
 	s.startCollectMetaMetrics(s.serverLoopCtx)
-}
-
-func (s *Server) getFlushableSegmentsInfo(ctx context.Context, flushableIDs []int64) []*meta.SegmentInfo {
-	res := make([]*meta.SegmentInfo, 0, len(flushableIDs))
-	for _, id := range flushableIDs {
-		sinfo := s.meta.GetHealthySegment(ctx, id)
-		if sinfo == nil {
-			mlog.Error(ctx, "get segment from meta error", mlog.Int64("id", id))
-			continue
-		}
-		res = append(res, sinfo)
-	}
-	return res
-}
-
-func (s *Server) setLastFlushTime(segments []*meta.SegmentInfo) {
-	for _, sinfo := range segments {
-		s.meta.SetLastFlushTime(sinfo.GetID(), time.Now())
-	}
 }
 
 // start a goroutine wto watch services

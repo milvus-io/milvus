@@ -189,6 +189,8 @@ func (impl *timeTickSyncOperator) sendTsMsgToWAL(ctx context.Context,
 			channels = append(channels, channel)
 		}
 		slices.Sort(channels)
+		// All pending scopes share one confirmation. Its properties must fit one
+		// physical record; WAL admission/append panic if that invariant is broken.
 		builder := message.NewMVCCBarrierMessageBuilderV2().
 			WithHeader(&message.MVCCBarrierMessageHeader{Vchannels: channels}).
 			WithBody(&message.MVCCBarrierMessageBody{}).WithAllVChannel()

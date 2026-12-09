@@ -706,7 +706,8 @@ func (s *PreserveFieldIDsSnapshotImportV3Suite) TestNamespaceCollectionPreserves
 
 	target := s.pfiCreatePreservedTarget(ctx, srcName)
 
-	// Verify partitionkey.isolation is present exactly once and namespace write/read works.
+	// Restoring namespace metadata remains supported even though 3.1 rejects namespace writes.
+	// Verify partitionkey.isolation is present exactly once.
 	targetDesc, err := s.Cluster.MilvusClient.DescribeCollection(ctx, &milvuspb.DescribeCollectionRequest{CollectionName: target})
 	s.Require().NoError(merr.CheckRPCCall(targetDesc.GetStatus(), err))
 	isolationCount := 0
@@ -789,17 +790,21 @@ func (s *PreserveFieldIDsSnapshotImportV3Suite) TestNamespaceCollectionPreserves
 			},
 		},
 	})
-	s.Require().NoError(merr.CheckRPCCall(insResp.GetStatus(), err))
+	s.Require().NoError(err)
+	s.Require().ErrorIs(merr.Error(insResp.GetStatus()), merr.ErrParameterInvalid)
+	s.Require().Contains(insResp.GetStatus().GetReason(), "Upsert WAL does not support namespace requests")
 
+	// Namespace reads remain supported; the rejected Insert must not create a row.
 	qResp, err := s.Cluster.MilvusClient.Query(ctx, &milvuspb.QueryRequest{
 		CollectionName:   target,
 		Namespace:        &ns,
 		Expr:             "pk == 42",
-		OutputFields:     []string{"pk", "k"},
+		OutputFields:     []string{"count(*)"},
 		ConsistencyLevel: commonpb.ConsistencyLevel_Strong,
 	})
 	s.Require().NoError(merr.CheckRPCCall(qResp.GetStatus(), err))
-	s.Require().NotEmpty(qResp.GetFieldsData())
+	s.Require().Len(qResp.GetFieldsData(), 1)
+	s.Require().Equal([]int64{0}, qResp.GetFieldsData()[0].GetScalars().GetLongData().GetData())
 }
 
 func TestPreserveFieldIDsSnapshotImportV3(t *testing.T) {

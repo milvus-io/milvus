@@ -19,11 +19,13 @@ package milvusclient
 import (
 	"context"
 	"fmt"
+	"math"
 	"math/rand"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"go.uber.org/atomic"
 
@@ -312,6 +314,293 @@ func (s *MaintenanceSuite) TestFlush() {
 	})
 }
 
+func (s *MaintenanceSuite) TestFlushAll() {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	s.Run("success + await", func() {
+		done := atomic.NewBool(false)
+		s.mock.EXPECT().FlushAll(mock.Anything, mock.Anything).Return(&milvuspb.FlushAllResponse{
+			Status:     merr.Success(),
+			FlushAllTs: 12345,
+		}, nil).Once()
+		s.mock.EXPECT().GetFlushAllState(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, r *milvuspb.GetFlushAllStateRequest) (*milvuspb.GetFlushAllStateResponse, error) {
+			s.EqualValues(12345, r.GetFlushAllTs())
+			return &milvuspb.GetFlushAllStateResponse{
+				Status:  merr.Success(),
+				Flushed: done.Load(),
+			}, nil
+		})
+		defer s.mock.EXPECT().GetFlushAllState(mock.Anything, mock.Anything).Unset()
+
+		task, err := s.client.FlushAll(ctx, NewFlushAllOption())
+		s.NoError(err)
+		s.EqualValues(12345, task.GetFlushAllTs())
+
+		ch := make(chan struct{})
+		go func() {
+			defer close(ch)
+			err := task.Await(ctx)
+			s.NoError(err)
+		}()
+
+		select {
+		case <-ch:
+			s.FailNow("task done before flush-all state set to flushed")
+		case <-time.After(500 * time.Millisecond):
+		}
+
+		done.Store(true)
+		select {
+		case <-ch:
+		case <-time.After(5 * time.Second):
+			s.FailNow("task not done after flush-all state set to flushed")
+		}
+	})
+
+	s.Run("failure", func() {
+		s.mock.EXPECT().FlushAll(mock.Anything, mock.Anything).Return(nil, merr.WrapErrServiceInternal("mocked")).Once()
+
+		_, err := s.client.FlushAll(ctx, NewFlushAllOption())
+		s.Error(err)
+	})
+}
+
+func (s *MaintenanceSuite) TestGetFlushAllState() {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	s.Run("flushed", func() {
+		s.mock.EXPECT().GetFlushAllState(mock.Anything, mock.Anything).Return(&milvuspb.GetFlushAllStateResponse{
+			Status:  merr.Success(),
+			Flushed: true,
+		}, nil).Once()
+
+		flushed, err := s.client.GetFlushAllState(ctx, NewGetFlushAllStateOption(12345))
+		s.NoError(err)
+		s.True(flushed)
+	})
+
+	s.Run("not flushed", func() {
+		s.mock.EXPECT().GetFlushAllState(mock.Anything, mock.Anything).Return(&milvuspb.GetFlushAllStateResponse{
+			Status:  merr.Success(),
+			Flushed: false,
+		}, nil).Once()
+
+		flushed, err := s.client.GetFlushAllState(ctx, NewGetFlushAllStateOption(12345))
+		s.NoError(err)
+		s.False(flushed)
+	})
+
+	s.Run("failure", func() {
+		s.mock.EXPECT().GetFlushAllState(mock.Anything, mock.Anything).Return(nil, merr.WrapErrServiceInternal("mocked")).Once()
+
+		_, err := s.client.GetFlushAllState(ctx, NewGetFlushAllStateOption(12345))
+		s.Error(err)
+	})
+}
+
+func TestParseOptimizeTargetSize(t *testing.T) {
+	// no-unit values are treated as bytes; 2048 B is below 1MB so it errors.
+	mb, norm, err := parseOptimizeTargetSize("2048")
+	require.Error(t, err)
+	require.Empty(t, mb)
+	require.Empty(t, norm)
+
+	mb, norm, err = parseOptimizeTargetSize("512MB")
+	require.NoError(t, err)
+	require.EqualValues(t, 512, mb)
+	require.Equal(t, "512MB", norm)
+
+	mb, norm, err = parseOptimizeTargetSize("1GB")
+	require.NoError(t, err)
+	require.EqualValues(t, 1024, mb)
+	require.Equal(t, "1024MB", norm)
+
+	// empty -> pymilvus default sentinel (1<<63)-1, which drives the server's
+	// force-merge ManualTrigger path rather than the TargetSize==0 branch.
+	mb, norm, err = parseOptimizeTargetSize("")
+	require.NoError(t, err)
+	require.Equal(t, int64(math.MaxInt64), mb)
+	require.Empty(t, norm)
+
+	// absurd sizes that would overflow int64 MB are rejected client-side.
+	_, _, err = parseOptimizeTargetSize("9000000000000TB")
+	require.Error(t, err)
+}
+
+func (s *MaintenanceSuite) TestOptimize() {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	collectionName := fmt.Sprintf("coll_%s", s.randString(6))
+	schema := entity.NewSchema().WithName(collectionName).
+		WithField(entity.NewField().WithName("id").WithDataType(entity.FieldTypeInt64).WithIsPrimaryKey(true)).
+		WithField(entity.NewField().WithName("vector").WithDataType(entity.FieldTypeFloatVector).WithDim(8))
+
+	s.Run("invalid target size", func() {
+		_, err := s.client.Optimize(ctx, NewOptimizeOption(collectionName).WithTargetSize("10x"))
+		s.Error(err)
+	})
+
+	s.Run("success", func() {
+		s.resetMock()
+		s.setupDescribeCollection(collectionName, schema)
+		s.mock.EXPECT().DescribeIndex(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, req *milvuspb.DescribeIndexRequest) (*milvuspb.DescribeIndexResponse, error) {
+			return &milvuspb.DescribeIndexResponse{
+				Status: merr.Success(),
+				IndexDescriptions: []*milvuspb.IndexDescription{
+					{FieldName: "vector", IndexName: "vector_idx", State: commonpb.IndexState_Finished},
+				},
+			}, nil
+		})
+		s.mock.EXPECT().ManualCompaction(mock.Anything, mock.Anything).Return(&milvuspb.ManualCompactionResponse{
+			Status:       merr.Success(),
+			CompactionID: 42,
+		}, nil).Once()
+		s.mock.EXPECT().GetCompactionState(mock.Anything, mock.Anything).Return(&milvuspb.GetCompactionStateResponse{
+			Status: merr.Success(),
+			State:  commonpb.CompactionState_Completed,
+		}, nil).Once()
+		s.mock.EXPECT().GetLoadState(mock.Anything, mock.Anything).Return(&milvuspb.GetLoadStateResponse{
+			Status: merr.Success(),
+			State:  commonpb.LoadState_LoadStateLoaded,
+		}, nil).Once()
+		s.mock.EXPECT().LoadCollection(mock.Anything, mock.Anything).Return(&commonpb.Status{ErrorCode: commonpb.ErrorCode_Success}, nil).Once()
+		s.mock.EXPECT().GetLoadingProgress(mock.Anything, mock.Anything).Return(&milvuspb.GetLoadingProgressResponse{
+			Status:          merr.Success(),
+			RefreshProgress: 100,
+		}, nil).Once()
+
+		task, err := s.client.Optimize(ctx, NewOptimizeOption(collectionName).WithTargetSize("512MB"))
+		s.NoError(err)
+		s.NoError(task.Await(ctx))
+		// Await is idempotent: a second call must not re-run the orchestration
+		// (the ManualCompaction expectation is .Once, so a re-run would panic).
+		s.NoError(task.Await(ctx))
+		s.EqualValues(42, task.GetCompactionID())
+		result := task.Result()
+		s.NotNil(result)
+		s.Equal("success", result.Status)
+		s.EqualValues(42, result.CompactionID)
+		s.Equal("512MB", result.TargetSize)
+		s.Equal([]string{
+			"waiting for indexes",
+			"compacting",
+			"waiting for compaction",
+			"waiting for index rebuild",
+			"refreshing load",
+		}, result.Progress)
+	})
+
+	s.Run("index build failed", func() {
+		s.resetMock()
+		s.setupDescribeCollection(collectionName, schema)
+		s.mock.EXPECT().DescribeIndex(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, req *milvuspb.DescribeIndexRequest) (*milvuspb.DescribeIndexResponse, error) {
+			return &milvuspb.DescribeIndexResponse{
+				Status: merr.Success(),
+				IndexDescriptions: []*milvuspb.IndexDescription{
+					{FieldName: "vector", IndexName: "vector_idx", State: commonpb.IndexState_Failed},
+				},
+			}, nil
+		})
+
+		task, err := s.client.Optimize(ctx, NewOptimizeOption(collectionName))
+		s.NoError(err)
+		s.Error(task.Await(ctx))
+	})
+}
+
+func (s *MaintenanceSuite) TestGetCompactionPlans() {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	s.Run("success", func() {
+		s.resetMock()
+		s.mock.EXPECT().GetCompactionStateWithPlans(mock.Anything, mock.Anything).Return(&milvuspb.GetCompactionPlansResponse{
+			Status: merr.Success(),
+			State:  commonpb.CompactionState_Completed,
+			MergeInfos: []*milvuspb.CompactionMergeInfo{
+				{
+					Sources:      []int64{1, 2},
+					Target:       3,
+					Targets:      []int64{3},
+					PlanId:       10,
+					TriggerId:    20,
+					CollectionId: 100,
+					Channel:      "ch",
+					Type:         commonpb.CompactionType_CompactionTypeMajor,
+					State:        commonpb.CompactionTaskState_CompactionTaskStateCompleted,
+				},
+			},
+		}, nil).Once()
+
+		result, err := s.client.GetCompactionPlans(ctx, NewGetCompactionPlansOption(42))
+		s.NoError(err)
+		s.Require().NotNil(result)
+		s.EqualValues(42, result.CompactionID)
+		s.Equal(entity.CompactionState(commonpb.CompactionState_Completed), result.State)
+		s.Len(result.Plans, 1)
+		s.Equal([]int64{1, 2}, result.Plans[0].Sources)
+		s.EqualValues(3, result.Plans[0].Target)
+		s.EqualValues(10, result.Plans[0].PlanID)
+		s.EqualValues(20, result.Plans[0].TriggerID)
+		s.EqualValues(100, result.Plans[0].CollectionID)
+		s.Equal("ch", result.Plans[0].Channel)
+		s.Equal(entity.CompactionType(commonpb.CompactionType_CompactionTypeMajor), result.Plans[0].Type)
+		s.Equal(entity.CompactionTaskState(commonpb.CompactionTaskState_CompactionTaskStateCompleted), result.Plans[0].State)
+	})
+
+	s.Run("failure", func() {
+		s.resetMock()
+		s.mock.EXPECT().GetCompactionStateWithPlans(mock.Anything, mock.Anything).Return(nil, merr.WrapErrServiceInternal("mocked")).Once()
+
+		_, err := s.client.GetCompactionPlans(ctx, NewGetCompactionPlansOption(42))
+		s.Error(err)
+	})
+}
+
+func (s *MaintenanceSuite) TestListCompactionTasks() {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	s.Run("success", func() {
+		s.resetMock()
+		s.mock.EXPECT().GetCompactionStateWithPlans(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, req *milvuspb.GetCompactionPlansRequest) (*milvuspb.GetCompactionPlansResponse, error) {
+			s.Equal("test_coll", req.GetCollectionName())
+			return &milvuspb.GetCompactionPlansResponse{
+				Status: merr.Success(),
+				State:  commonpb.CompactionState_Executing,
+				MergeInfos: []*milvuspb.CompactionMergeInfo{
+					{
+						Sources:       []int64{5},
+						Target:        6,
+						FailureReason: "no-reason",
+					},
+				},
+			}, nil
+		})
+
+		result, err := s.client.ListCompactionTasks(ctx, NewListCompactionTasksOption("test_coll"))
+		s.NoError(err)
+		s.Require().NotNil(result)
+		s.Equal("test_coll", result.CollectionName)
+		s.Equal(entity.CompactionState(commonpb.CompactionState_Executing), result.State)
+		s.Len(result.Plans, 1)
+		s.Equal([]int64{5}, result.Plans[0].Sources)
+		s.EqualValues(6, result.Plans[0].Target)
+		s.Equal("no-reason", result.Plans[0].FailureReason)
+	})
+
+	s.Run("failure", func() {
+		s.resetMock()
+		s.mock.EXPECT().GetCompactionStateWithPlans(mock.Anything, mock.Anything).Return(nil, merr.WrapErrServiceInternal("mocked")).Once()
+
+		_, err := s.client.ListCompactionTasks(ctx, NewListCompactionTasksOption("test_coll"))
+		s.Error(err)
+	})
+}
+
 func (s *MaintenanceSuite) TestRefreshLoad() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -469,6 +758,38 @@ func (s *MaintenanceSuite) TestGetLoadState() {
 		s.mock.EXPECT().GetLoadState(mock.Anything, mock.Anything).Return(nil, merr.WrapErrServiceInternal("mocked")).Once()
 
 		_, err := s.client.GetLoadState(ctx, NewGetLoadStateOption(collectionName))
+		s.Error(err)
+	})
+}
+
+func (s *MaintenanceSuite) TestListQuerySegments() {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	s.Run("success", func() {
+		s.resetMock()
+		s.mock.EXPECT().GetQuerySegmentInfo(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, req *milvuspb.GetQuerySegmentInfoRequest) (*milvuspb.GetQuerySegmentInfoResponse, error) {
+			s.Equal("coll", req.GetCollectionName())
+			return &milvuspb.GetQuerySegmentInfoResponse{
+				Status: merr.Success(),
+				Infos: []*milvuspb.QuerySegmentInfo{
+					{SegmentID: 1, CollectionID: 100, NumRows: 10, State: commonpb.SegmentState_Sealed},
+					{SegmentID: 2, CollectionID: 100, NumRows: 20},
+				},
+			}, nil
+		})
+		infos, err := s.client.ListQuerySegments(ctx, NewListQuerySegmentsOption("coll"))
+		s.NoError(err)
+		s.Len(infos, 2)
+		s.EqualValues(1, infos[0].SegmentID)
+		s.EqualValues(10, infos[0].NumRows)
+		s.Equal(commonpb.SegmentState_Sealed, infos[0].State)
+	})
+
+	s.Run("failure", func() {
+		s.resetMock()
+		s.mock.EXPECT().GetQuerySegmentInfo(mock.Anything, mock.Anything).Return(nil, merr.WrapErrServiceInternal("mocked")).Once()
+		_, err := s.client.ListQuerySegments(ctx, NewListQuerySegmentsOption("coll"))
 		s.Error(err)
 	})
 }

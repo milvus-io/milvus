@@ -28,7 +28,6 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/proxy/channelmgr"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/function/validator"
@@ -508,15 +507,22 @@ func (t *CreateCollectionTask) PreExecute(ctx context.Context) error {
 	}
 
 	for _, structArrayField := range t.schema.StructArrayFields {
+		for _, field := range structArrayField.GetFields() {
+			if err := schemautil.RejectStructSubFieldOriginParams(field); err != nil {
+				return err
+			}
+			if err := schemautil.ValidateStructSubFieldTextMatchMarker(field); err != nil {
+				return err
+			}
+		}
 		if err := ValidateStructArrayField(structArrayField, t.schema); err != nil {
 			return err
 		}
 	}
-	// A schema with preserved field IDs restores an existing collection, whose
-	// stored sub-fields may carry enable_match or enable_analyzer from an
-	// earlier version; RootCoord skips this check for it too.
+	// Legacy backups restored via preserve_field_ids=true retain only the
+	// marker state present in the schema; marked children were validated above.
 	if !preserveFieldIDs {
-		if err := schemautil.RejectStructSubFieldsTextMatch(t.schema.GetStructArrayFields()); err != nil {
+		if err := schemautil.ValidateStructSubFieldsTextMatch(t.schema.GetStructArrayFields()); err != nil {
 			return err
 		}
 	}
@@ -789,6 +795,9 @@ func validateAddStructFieldRequest(schema *schemapb.CollectionSchema, structFiel
 
 func validateAddStructSubFieldProperties(structFieldSchema *schemapb.StructArrayFieldSchema) error {
 	for _, subField := range structFieldSchema.GetFields() {
+		if err := schemautil.RejectInternalFieldTypeParams(subField); err != nil {
+			return err
+		}
 		if funcutil.SliceContain([]string{common.RowIDFieldName, common.TimeStampFieldName, common.MetaFieldName, common.NamespaceFieldName, common.VirtualPKFieldName}, subField.GetName()) {
 			return merr.WrapErrParameterInvalidMsg("not support to add system field, field name = %s", subField.GetName())
 		}
@@ -812,6 +821,9 @@ func validateAddStructSubFieldProperties(structFieldSchema *schemapb.StructArray
 		}
 		if subField.GetExternalField() != "" {
 			return merr.WrapErrParameterInvalidMsg("add struct field operation does not support external field mapping, field name = %s", subField.GetName())
+		}
+		if err := schemautil.ValidateStructSubFieldTextMatch(subField); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -1481,7 +1493,6 @@ type DropCollectionTask struct {
 	ctx      context.Context
 	mixCoord types.MixCoordClient
 	result   *commonpb.Status
-	chMgr    channelmgr.ChannelsMgr
 }
 
 func (t *DropCollectionTask) TraceCtx() context.Context {
@@ -1559,7 +1570,6 @@ type TruncateCollectionTask struct {
 	ctx      context.Context
 	mixCoord types.MixCoordClient
 	result   *milvuspb.TruncateCollectionResponse
-	chMgr    channelmgr.ChannelsMgr
 }
 
 func (t *TruncateCollectionTask) TraceCtx() context.Context {
@@ -2587,14 +2597,17 @@ func (t *AlterCollectionFieldTask) PreExecute(ctx context.Context) error {
 	}
 
 	t.Properties = updatePropertiesKeys(t.Properties)
+	keys := make([]string, 0, len(t.Properties)+len(t.DeleteKeys))
+	for _, prop := range t.Properties {
+		keys = append(keys, prop.GetKey())
+	}
+	for _, key := range t.DeleteKeys {
+		keys = append(keys, updateKey(key))
+	}
+	if err := schemautil.RejectInternalFieldTypeParamKeys(t.FieldName, keys...); err != nil {
+		return err
+	}
 	if target := schemautil.StructAlterTarget(collSchema.CollectionSchema, t.FieldName); target != "" {
-		keys := make([]string, 0, len(t.Properties)+len(t.DeleteKeys))
-		for _, prop := range t.Properties {
-			keys = append(keys, prop.GetKey())
-		}
-		for _, key := range t.DeleteKeys {
-			keys = append(keys, updateKey(key))
-		}
 		if err := schemautil.ValidateStructFieldAlterKeys(target, t.FieldName, keys); err != nil {
 			return err
 		}
@@ -3223,6 +3236,22 @@ func (t *LoadCollectionTask) GetLoadPriority() commonpb.LoadPriority {
 	return loadPriority
 }
 
+// TODO: remove once LoadCollectionRequest.FieldIndexID is replaced by multi-index LoadConfig.
+// fieldIndexIDByField builds the legacy one-index-per-field map, picking the smallest visible indexID per field.
+func fieldIndexIDByField(infos []*indexpb.IndexInfo) map[int64]int64 {
+	fieldIndexIDs := make(map[int64]int64)
+	for _, index := range infos {
+		if visible, _ := common.IsIndexVisible(index.GetIndexParams()...); !visible {
+			continue
+		}
+		fid := index.GetFieldID()
+		if cur, ok := fieldIndexIDs[fid]; !ok || index.GetIndexID() < cur {
+			fieldIndexIDs[fid] = index.GetIndexID()
+		}
+	}
+	return fieldIndexIDs
+}
+
 func (t *LoadCollectionTask) Execute(ctx context.Context) (err error) {
 	collID, err := t.GetMetaCache().GetCollectionID(ctx, t.GetDbName(), t.CollectionName)
 
@@ -3268,11 +3297,7 @@ func (t *LoadCollectionTask) Execute(ctx context.Context) (err error) {
 		indexResponse = &indexpb.DescribeIndexResponse{}
 	}
 
-	// not support multiple indexes on one field
-	fieldIndexIDs := make(map[int64]int64)
-	for _, index := range indexResponse.IndexInfos {
-		fieldIndexIDs[index.FieldID] = index.IndexID
-	}
+	fieldIndexIDs := fieldIndexIDByField(indexResponse.GetIndexInfos())
 
 	loadFieldsSet := typeutil.NewSet(loadFields...)
 	unindexedVecFields := make([]string, 0)
@@ -3539,11 +3564,7 @@ func (t *LoadPartitionsTask) Execute(ctx context.Context) error {
 		indexResponse = &indexpb.DescribeIndexResponse{}
 	}
 
-	// not support multiple indexes on one field
-	fieldIndexIDs := make(map[int64]int64)
-	for _, index := range indexResponse.IndexInfos {
-		fieldIndexIDs[index.FieldID] = index.IndexID
-	}
+	fieldIndexIDs := fieldIndexIDByField(indexResponse.GetIndexInfos())
 
 	loadFieldsSet := typeutil.NewSet(loadFields...)
 	unindexedVecFields := make([]string, 0)

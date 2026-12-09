@@ -435,6 +435,30 @@ func registerQueryNodeLoadConfig(ctx context.Context, pt *paramtable.ComponentPa
 	return syncConfig()
 }
 
+func updateLoadSchedulingWeights(urgent, high, low int) {
+	C.SetLoadSchedulingWeights(C.int(urgent), C.int(high), C.int(low))
+}
+
+func registerQueryNodeLoadSchedulingWeights(pt *paramtable.ComponentParam, apply func(int, int, int)) {
+	item := &pt.QueryNodeCfg.LoadSchedulingWeights
+	registerConfigWatcherWithCatchUp(func(syncConfig func()) {
+		for _, key := range append([]string{item.Key}, item.FallbackKeys...) {
+			pt.Watch(key, config.NewHandler(key+".querynode", func(evt *config.Event) {
+				if evt.HasUpdated {
+					syncConfig()
+				}
+			}))
+		}
+	}, func() {
+		weights := item.GetAsStrings()
+		// ParamItem validates all three positive int32 values.
+		urgent, _ := strconv.Atoi(weights[0])
+		high, _ := strconv.Atoi(weights[1])
+		low, _ := strconv.Atoi(weights[2])
+		apply(urgent, high, low)
+	})
+}
+
 // registerLoadFieldDataReadWindowConfig keeps the native read-window
 // threshold synchronized with the field-data load configuration.
 func registerLoadFieldDataReadWindowConfig(pt *paramtable.ComponentParam) {

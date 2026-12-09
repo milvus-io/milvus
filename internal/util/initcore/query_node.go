@@ -179,6 +179,12 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 		return err
 	}
 
+	useSequenceQueue := paramtable.Get().QueryNodeCfg.LoadSequenceQueueEnabled.GetAsBool()
+	C.SetLoadSequenceQueueEnabled(C.bool(useSequenceQueue))
+	registerQueryNodeLoadSchedulingWeights(paramtable.Get(), updateLoadSchedulingWeights)
+	mlog.Info(ctx, "Load CPU queue configured (restart required)",
+		mlog.Bool("useSequenceQueue", useSequenceQueue))
+
 	cLoadFieldDataCellTargetSizeBytes := C.int64_t(paramtable.Get().QueryNodeCfg.LoadFieldDataCellTargetSizeBytes.GetAsInt64())
 	C.SetLoadFieldDataCellTargetSizeBytes(cLoadFieldDataCellTargetSizeBytes)
 	if err := registerQueryNodeAsyncLoadThreadPoolConfig(ctx, paramtable.Get(), updateLoadExecutorThreads); err != nil {

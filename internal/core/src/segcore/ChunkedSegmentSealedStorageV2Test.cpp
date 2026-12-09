@@ -3813,6 +3813,80 @@ TEST_P(TestChunkSegmentStorageV2,
     ASSERT_EQ(RowCount() - threshold.int64_val(), final.count());
 }
 
+TEST_P(TestChunkSegmentStorageV2, IndexedBM25SkipsSeparateRawGroup) {
+    auto& config = SegcoreConfig::default_config();
+    auto lazy = config.get_lazy_index_slot_enabled();
+    auto prefer = config.get_prefer_field_data_when_index_has_raw_data();
+    auto restore = folly::makeGuard([&] {
+        config.set_lazy_index_slot_enabled(lazy);
+        config.set_prefer_field_data_when_index_has_raw_data(prefer);
+    });
+    config.set_lazy_index_slot_enabled(true);
+    config.set_prefer_field_data_when_index_has_raw_data(false);
+
+    auto schema_proto = schema_->ToProto();
+    for (auto& field : *schema_proto.mutable_fields()) {
+        if (field.fieldid() == TimestampFieldID.get()) {
+            field.set_name("Timestamp");
+        }
+    }
+    auto* sparse = schema_proto.add_fields();
+    const FieldId id(200);
+    sparse->set_fieldid(id.get());
+    sparse->set_name("sparse");
+    sparse->set_data_type(proto::schema::SparseFloatVector);
+    sparse->set_is_function_output(true);
+    auto* function = schema_proto.add_functions();
+    function->set_type(proto::schema::BM25);
+    function->add_output_field_ids(id.get());
+    auto schema = Schema::ParseFrom(schema_proto);
+    proto::segcore::SegmentLoadInfo target;
+    target.set_segmentid(100);
+    target.set_num_of_rows(RowCount());
+    target.set_storageversion(2);
+    for (const auto& [group_id, info] : load_info_.field_infos) {
+        auto* group = target.add_binlog_paths();
+        group->set_fieldid(group_id);
+        if (group_id == 0) {
+            group->add_child_fields(fields.at("int64").get());
+            group->add_child_fields(fields.at("pk").get());
+            group->add_child_fields(TimestampFieldID.get());
+        } else {
+            group->add_child_fields(group_id);
+        }
+        auto* log = group->add_binlogs();
+        log->set_log_path(info.insert_files.front());
+        log->set_entries_num(RowCount());
+        log->set_memory_size(info.memory_sizes.front());
+    }
+    auto* group = target.add_binlog_paths();
+    group->set_fieldid(id.get());
+    group->add_child_fields(id.get());
+    auto* log = group->add_binlogs();
+    log->set_log_path("/missing-bm25-raw.parquet");
+    log->set_entries_num(RowCount());
+    auto* index = target.add_index_infos();
+    index->set_fieldid(id.get());
+    index->set_indexid(8001);
+    index->add_index_file_paths("/unpinned-sparse-index");
+    for (const auto& [key, value] :
+         std::map<std::string, std::string>{{"index_type", "SPARSE_WAND"},
+                                            {"metric_type", "BM25"},
+                                            {"warmup", "disable"},
+                                            {milvus::LOAD_PRIORITY, "HIGH"}}) {
+        auto* param = index->add_index_params();
+        param->set_key(key);
+        param->set_value(value);
+    }
+
+    auto seg = CreateSegmentByLoadInfo(target, schema, true);
+    auto* sealed = static_cast<ChunkedSegmentSealedImpl*>(seg.get());
+    EXPECT_TRUE(sealed->HasIndex(id));
+    EXPECT_FALSE(sealed->IndexHasRawData(id));
+    EXPECT_FALSE(sealed->HasFieldData(id));
+    EXPECT_TRUE(sealed->HasFieldData(fields.at("pk")));
+}
+
 TEST_P(TestChunkSegmentStorageV2, LoadGroupedBinlogPreservesChildFieldIds) {
     auto segment_load_info = proto::segcore::SegmentLoadInfo();
     segment_load_info.set_segmentid(100);

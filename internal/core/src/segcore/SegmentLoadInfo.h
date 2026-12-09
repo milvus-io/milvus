@@ -1337,15 +1337,27 @@ class SegmentLoadInfo {
         }
     }
 
+    bool
+    IndexSkipsRawFieldData(FieldId field_id,
+                           const SealedFieldLayoutPtr& fields) const {
+        return FieldIndexHasRawData(field_id) ||
+               (field_index_id_cache_.count(field_id) != 0 &&
+                fields->IsBM25FunctionOutput(field_id));
+    }
+
     void
     ComputeDiffIndexes(LoadDiff& diff, SegmentLoadInfo& new_info);
 
     void
-    ComputeDiffBinlogs(LoadDiff& diff, SegmentLoadInfo& new_info);
+    ComputeDiffBinlogs(LoadDiff& diff,
+                       SegmentLoadInfo& new_info,
+                       const SealedFieldLayoutPtr& old_fields,
+                       const SealedFieldLayoutPtr& fields);
 
     void
     ComputeDiffColumnGroups(LoadDiff& diff,
                             SegmentLoadInfo& new_info,
+                            const SealedFieldLayoutPtr& old_fields,
                             const SealedFieldLayoutPtr& fields);
 
     // Plan construction from the target index identities and raw-field actions.

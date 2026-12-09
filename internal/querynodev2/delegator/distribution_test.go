@@ -729,7 +729,7 @@ func (s *DistributionSuite) TestMarkOfflineSegments() {
 			s.dist.leaderViewUpdatedCallback = func(channel string) {
 				notifiedChannels = append(notifiedChannels, channel)
 			}
-			s.dist.MarkOfflineSegments(tc.offlines...)
+			s.dist.MarkOfflineSegments(1, tc.offlines)
 			s.Equal(tc.serviceable, s.dist.Serviceable())
 			if tc.notify {
 				s.Equal([]string{s.dist.channelName}, notifiedChannels)
@@ -1043,7 +1043,7 @@ func TestDistribution_MarkOfflineSegments(t *testing.T) {
 	}
 
 	// Mark segments offline
-	dist.MarkOfflineSegments(1, 2)
+	dist.MarkOfflineSegments(100, []int64{1, 2})
 
 	// Verify the changes
 	assert.True(t, dist.sealedSegments[1].Offline)

@@ -19,16 +19,21 @@ package structsubfield
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"path"
+	"slices"
 	"time"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -101,6 +106,149 @@ func (s *StructSubFieldSuite) TestDoubleHistoryGrowingSealedCompactionRestart() 
 	s.assertBackfilled(ctx, name, 3, "c", 2, true)
 	s.assertBackfilled(ctx, name, 5, "c", 0, true)
 	s.Require().Equal([]bool{true, false}, s.child(ctx, name, 4, "c").GetScalars().GetArrayData().GetData()[0].GetValidData())
+}
+
+func (s *StructSubFieldSuite) TestTextMatchOnAddedVarChar() {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	defer cancel()
+	restore := s.Cluster.MustModifyMilvusConfig(map[string]string{
+		"dataCoord.compaction.enableAutoCompaction":         "false",
+		"dataCoord.compaction.bumpSchemaVersion.enabled":    "false",
+		"indexCoord.segment.minSegmentNumRowsToEnableIndex": "1",
+	})
+	defer restore()
+	name := collectionName("added_text")
+	s.create(ctx, baseSchema(name, true, true, vectorSchema("vec", false), scalarSchema("ints", schemapb.DataType_Int64, true)))
+	s.Require().NoError(s.insert(ctx, name, 1, true, baseChildren()...))
+	s.flush(ctx, name)
+	s.indexAndLoad(ctx, name)
+
+	body := scalarSchema("body", schemapb.DataType_VarChar, true)
+	body.TypeParams = append(body.TypeParams, param(common.MaxLengthKey, "64"), param(common.EnableAnalyzerKey, "true"), param(common.EnableMatchKey, "true"))
+	s.add(ctx, name, body)
+	children := append(baseChildren(), scalarChild("body", stringRow([]string{"new york", "paris"}, true, true), true))
+	s.Require().NoError(s.insert(ctx, name, 2, true, children...))
+	s.Require().NoError(s.insert(ctx, name, 3, true, baseChildren()...))
+
+	check := func(sealed bool) {
+		for _, tc := range []struct {
+			expr string
+			ids  []int64
+		}{
+			{`MATCH_ANY(S, TEXT_MATCH($[body], "york"))`, []int64{2}},
+			{`MATCH_ANY(S, PHRASE_MATCH($[body], "new york"))`, []int64{2}},
+			{`MATCH_ANY(S, NOT TEXT_MATCH($[body], "york"))`, []int64{2}},
+			{`MATCH_ANY(S, $[body] IS NULL)`, []int64{1, 3}},
+			{`MATCH_ANY(S, $[body] IS NOT NULL)`, []int64{2}},
+			{`MATCH_ANY(S, TEXT_MATCH($[body], "york") OR $[ints] == 11)`, []int64{1, 2, 3}},
+		} {
+			req := &milvuspb.QueryRequest{CollectionName: name, Expr: tc.expr, OutputFields: []string{"pk"}}
+			if sealed {
+				req.QueryParams = []*commonpb.KeyValuePair{param("ignore_growing", "true")}
+			}
+			resp, err := s.Cluster.MilvusClient.Query(ctx, req)
+			s.Require().NoError(merr.CheckRPCCall(resp, err), tc.expr)
+			s.Require().Len(resp.GetFieldsData(), 1)
+			s.Require().ElementsMatch(tc.ids, resp.GetFieldsData()[0].GetScalars().GetLongData().GetData(), tc.expr)
+		}
+	}
+	check(false)
+	s.flush(ctx, name)
+	helper, err := typeutil.CreateSchemaHelper(s.describeInternal(ctx, name).GetSchema())
+	s.Require().NoError(err)
+	storedBody, err := helper.GetFieldFromName("S[body]")
+	s.Require().NoError(err)
+	var sealedSegments []*datapb.SegmentInfo
+	waitForPersistentTextIndexes := func(expected ...int64) {
+		s.Require().Eventually(func() bool {
+			info, err := s.Cluster.MilvusClient.GetQuerySegmentInfo(ctx, &milvuspb.GetQuerySegmentInfoRequest{CollectionName: name})
+			if merr.CheckRPCCall(info, err) != nil {
+				return false
+			}
+			loaded := typeutil.NewSet[int64]()
+			for _, seg := range info.GetInfos() {
+				if seg.GetState() == commonpb.SegmentState_Sealed || seg.GetState() == commonpb.SegmentState_Flushed {
+					loaded.Insert(seg.GetSegmentID())
+				}
+			}
+			if loaded.Len() != 2 || !loaded.Contain(expected...) {
+				return false
+			}
+			segments, err := s.Cluster.ShowSegments(name)
+			if err != nil {
+				return false
+			}
+			var indexed []*datapb.SegmentInfo
+			rowCounts := typeutil.NewSet[int64]()
+			for _, seg := range segments {
+				// Only the currently loaded, durably flushed segments count; sort
+				// compaction may leave dropped source segments in the catalog.
+				if !loaded.Contain(seg.GetID()) || seg.GetState() != commonpb.SegmentState_Flushed {
+					continue
+				}
+				stats := seg.GetTextStatsLogs()[storedBody.GetFieldID()]
+				if len(stats.GetFiles()) == 0 {
+					return false
+				}
+				basePath := metautil.BuildTextIndexPrefix(s.Cluster.ChunkManager.RootPath(), stats.GetBuildID(), stats.GetVersion(),
+					seg.GetCollectionID(), seg.GetPartitionID(), seg.GetID(), storedBody.GetFieldID())
+				files := stats.GetFiles()
+				if seg.GetManifestPath() != "" {
+					manifestStats, err := packed.GetManifestStats(seg.GetManifestPath(), packed.CreateStorageConfig())
+					if err != nil {
+						return false
+					}
+					files = manifestStats[fmt.Sprintf("text_index.%d", storedBody.GetFieldID())].Paths
+					basePath = "" // Manifest stat paths are complete object keys.
+				}
+				if len(files) == 0 {
+					return false
+				}
+				for _, file := range files {
+					if file == "" {
+						return false
+					}
+					exists, err := s.Cluster.ChunkManager.Exist(ctx, path.Join(basePath, file))
+					if err != nil || !exists {
+						return false
+					}
+				}
+				indexed = append(indexed, seg)
+				rowCounts.Insert(seg.GetNumOfRows())
+			}
+			// The pre-ALTER segment has one row; the post-ALTER segment has two.
+			if len(indexed) != 2 || !rowCounts.Contain(1, 2) {
+				return false
+			}
+			sealedSegments = indexed
+			return true
+		}, 5*time.Minute, time.Second, "expected persistent text index files on both old and new loaded sealed segments")
+	}
+	waitForPersistentTextIndexes()
+	segmentIDs := make([]int64, 0, len(sealedSegments))
+	for _, seg := range sealedSegments {
+		segmentIDs = append(segmentIDs, seg.GetID())
+		physicalBody := false
+		if seg.GetManifestPath() != "" {
+			fields, err := packed.GetManifestFieldIDs(seg.GetManifestPath(), packed.CreateStorageConfig())
+			s.Require().NoError(err)
+			_, physicalBody = fields[storedBody.GetFieldID()]
+		} else {
+			for _, group := range seg.GetBinlogs() {
+				if len(group.GetBinlogs()) > 0 && (group.GetFieldID() == storedBody.GetFieldID() || slices.Contains(group.GetChildFields(), storedBody.GetFieldID())) {
+					physicalBody = true
+				}
+			}
+		}
+		s.Require().Equal(seg.GetNumOfRows() == 2, physicalBody, "segment %d physical body column", seg.GetID())
+	}
+	s.release(ctx, name)
+	s.load(ctx, name)
+	waitForPersistentTextIndexes(segmentIDs...)
+	check(true)
+	s.assertBackfilled(ctx, name, 1, "body", 2, true)
+	s.assertBackfilled(ctx, name, 3, "body", 2, true)
+	s.Require().Equal([]string{"new york", "paris"}, s.child(ctx, name, 2, "body").GetScalars().GetArrayData().GetData()[0].GetStringData().GetData())
 }
 
 func (s *StructSubFieldSuite) TestAddedVectorAndNestedArrayWithMmap() {
