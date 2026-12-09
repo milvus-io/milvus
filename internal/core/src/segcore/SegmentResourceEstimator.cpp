@@ -312,7 +312,7 @@ EstimateIndexResourcesFromLoadInfo(const proto::cgo::LoadIndexInfo& info) {
     return index::IndexLoadResource(field_type,
                                     element_type,
                                     info.index_engine_version(),
-                                    info.index_file_size(),
+                                    Nonnegative(info.index_file_size()),
                                     params,
                                     info.enable_mmap(),
                                     info.num_rows(),
@@ -871,7 +871,7 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
             groups_by_id.try_emplace(group.fieldid(), &group);
         }
     }
-    // Build the legacy membership index only if a group-ID lookup misses.
+    // Resolve membership when an ID lookup misses or names a different projection.
     std::optional<std::unordered_map<int64_t, std::vector<int>>>
         groups_by_field;
     std::vector<int> matched_groups;
@@ -901,6 +901,18 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
             const auto found = groups_by_id.find(group_id);
             const proto::segcore::FieldBinlog* source =
                 found == groups_by_id.end() ? nullptr : found->second;
+            // Diff keys are manifest positions, whereas descriptor IDs may be
+            // persistent group or field IDs. Numeric equality is insufficient.
+            if (source && !std::all_of(ids.begin(), ids.end(), [&](FieldId id) {
+                    const auto& members = source->child_fields();
+                    return members.empty()
+                               ? source->fieldid() == id.get()
+                               : std::find(members.begin(),
+                                           members.end(),
+                                           id.get()) != members.end();
+                })) {
+                source = nullptr;
+            }
             proto::segcore::FieldBinlog fallback;
             if (!source) {
                 // Legacy metadata can be keyed by field rather than group.
