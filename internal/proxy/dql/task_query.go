@@ -819,6 +819,19 @@ func (t *QueryTask) createPlanArgs(ctx context.Context, visitorArgs *planparserv
 		t.plan.OutputFieldIds = outputFieldIDs
 		t.plan.DynamicFields = t.userDynamicFields
 		t.plan.ProjectionItems = t.outputProjection.planItems(false)
+		// A Query matches by element when element_filter is its top-level
+		// predicate; segcore decides the same way from the same plan.
+		if t.outputProjection.hasElementOffset() {
+			if t.plan.GetQuery().GetPredicates().GetElementFilterExpr() == nil {
+				return merr.WrapErrParameterInvalidMsg("virtual column $element_offset is only available in an element-level query: " +
+					"a query whose filter has element_filter at the top level")
+			}
+			// An iterator resumes from the element indices of the last row,
+			// which a result with $element_offset no longer carries.
+			if t.queryParams.isIterator {
+				return merr.WrapErrParameterInvalidMsg("virtual column $element_offset is not available in a query iterator")
+			}
+		}
 	}
 
 	if err := t.prepareQueryFunctionChains(); err != nil {
@@ -1417,6 +1430,10 @@ func (t *QueryTask) PostExecute(ctx context.Context) error {
 	}
 	if t.result.FieldsData, err = t.outputProjection.completeQueryNodeColumns(t.result.FieldsData, false, -1); err != nil {
 		log.Warn(ctx, "fail to complete virtual columns", mlog.Err(err))
+		return err
+	}
+	if err = t.outputProjection.expandQueryElementRows(t.result, t.schema.CollectionSchema); err != nil {
+		log.Warn(ctx, "fail to expand the rows of an element-level query", mlog.Err(err))
 		return err
 	}
 	t.result.FieldsData = t.outputProjection.apply(t.result.FieldsData)
