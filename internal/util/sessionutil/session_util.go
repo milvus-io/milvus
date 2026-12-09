@@ -912,6 +912,14 @@ func (s *Session) editWALSession(ctx context.Context, stopping bool, update func
 }
 
 func (s *Session) GoingStop() error {
+	if s == nil {
+		return merr.WrapErrServiceInternalMsg("the session hasn't been init")
+	}
+	return s.GoingStopWithContext(s.ctx)
+}
+
+// GoingStopWithContext publishes the stopping state within the caller's deadline.
+func (s *Session) GoingStopWithContext(ctx context.Context) error {
 	if s == nil || s.etcdCli == nil || s.LeaseID == nil {
 		return merr.WrapErrServiceInternalMsg("the session hasn't been init")
 	}
@@ -921,14 +929,14 @@ func (s *Session) GoingStop() error {
 	}
 
 	if s.ServerName == typeutil.StreamingNodeRole {
-		return s.updateWALRegistration(s.ctx, true, func(record *SessionRaw) (bool, error) {
+		return s.updateWALRegistration(ctx, true, func(record *SessionRaw) (bool, error) {
 			changed := !record.Stopping
 			record.Stopping = true
 			return changed, nil
 		})
 	}
 	completeKey := s.getCompleteKey()
-	ctx, cancel := sessionRequestContext(s.ctx)
+	ctx, cancel := sessionRequestContext(ctx)
 	defer cancel()
 	// Publishing Stopping is idempotent, including when a successful Put loses
 	// its response. Bound the entire operation so graceful shutdown cannot

@@ -482,6 +482,36 @@ func TestStoppingWhileWALPublishIsBlocked(t *testing.T) {
 	require.NoError(t, ctx.Err())
 }
 
+func TestSessionGoingStopWithContext(t *testing.T) {
+	paramtable.Init()
+	requestTimeout := &paramtable.Get().EtcdCfg.RequestTimeout
+	old := requestTimeout.SwapTempValue("10000")
+	defer requestTimeout.SwapTempValue(old)
+
+	for _, role := range []string{typeutil.StreamingNodeRole, typeutil.QueryNodeRole} {
+		t.Run(role, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			kv := &lifecycleSessionEtcd{get: func(request context.Context) (*clientv3.GetResponse, error) {
+				cancel() // Graceful stop is canceled while the etcd read is in flight.
+				<-request.Done()
+				return nil, request.Err()
+			}}
+			s, cli := newStoppingSession(t.Context(), kv)
+			defer cli.Close()
+			s.ServerName = role
+			start := time.Now()
+			require.ErrorIs(t, s.GoingStopWithContext(ctx), context.Canceled)
+			require.Less(t, time.Since(start), time.Second)
+			require.NoError(t, s.ctx.Err())
+
+			// A later attempt succeeds if the registration expired in the meantime.
+			kv.get = func(context.Context) (*clientv3.GetResponse, error) { return &clientv3.GetResponse{}, nil }
+			require.NoError(t, s.GoingStopWithContext(t.Context()))
+		})
+	}
+}
+
 func TestSessionGoingStop_RetryTransientWrite(t *testing.T) {
 	paramtable.Init()
 	kv := &stoppingSessionKV{}

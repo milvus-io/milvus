@@ -144,7 +144,7 @@ func (s *Server) stop() {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(s.ctx), paramtable.Get().CommonCfg.GracefulStopTimeout.GetAsDuration(time.Second))
 	defer cancel()
 	mlog.Info(ctx, "requesting WAL replica migration before StreamingNode shutdown", mlog.String("address", s.listener.Address()))
-	err := retry.Do(ctx, s.session.GoingStop, retry.AttemptAlways())
+	err := retry.Do(ctx, func() error { return s.session.GoingStopWithContext(ctx) }, retry.AttemptAlways())
 	if err == nil {
 		err = s.streamingnode.WaitForWALMigration(ctx)
 	}
