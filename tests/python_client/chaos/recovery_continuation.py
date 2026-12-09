@@ -76,7 +76,9 @@ class RecoveryContinuationChecker(Checker):
         name = collection_name or cf.gen_unique_str(COLLECTION_PREFIX)
         if not is_recovery_collection(name) or not name.replace("_", "").isalnum():
             raise ValueError(f"Use an exclusive collection starting with {COLLECTION_PREFIX}")
-        self.journal = RecoveryJournal(Path(DEFAULT_ARTIFACT_DIR) / f"{name}.jsonl")
+        journal_path = Path(DEFAULT_ARTIFACT_DIR) / f"{name}.jsonl"
+        existed_before_init = journal_path.exists()
+        self.journal = RecoveryJournal(journal_path)
         if resume and not self.journal.events("header"):
             self.journal.close()
             raise AssertionError("Cannot resume recovery workload without its original input journal")
@@ -133,7 +135,10 @@ class RecoveryContinuationChecker(Checker):
                 checker_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
             )
         except BaseException:
+            has_header = bool(self.journal.events("header"))
             self.close()
+            if not resume and not existed_before_init and not has_header:
+                journal_path.unlink(missing_ok=True)
             raise
 
     def close(self):
