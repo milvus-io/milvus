@@ -82,7 +82,9 @@ ReduceHelper::PreReduce(bool fill_primary_key) {
     if (SelectRefineCandidates()) {
         RefineDistances();
     }
-    FillPrimaryKey();
+    if (fill_primary_key) {
+        FillPrimaryKey();
+    }
 }
 
 bool
@@ -116,9 +118,7 @@ ReduceHelper::FinishRefineSegment() {
             "refine requires selected candidates for every query");
         RefineDistances();
     }
-    if (fill_primary_key) {
-        FillPrimaryKey();
-    }
+    FillPrimaryKey();
 }
 
 bool
