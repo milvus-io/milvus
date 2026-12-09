@@ -19,6 +19,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"testing"
 
@@ -131,6 +132,131 @@ func (*fakeLegacySearchStream) Interrupt() (*internalpb.SearchResults, error) {
 type fakeLegacyQueryRecv struct {
 	chunk *internalpb.RetrieveResults
 	err   error
+}
+
+func TestStreamResultPreallocation(t *testing.T) {
+	require.EqualValues(t, 0, initialStreamResultRows(16384, 0))
+	require.EqualValues(t, 3, initialStreamResultRows(10, 0.25))
+	require.EqualValues(t, 1639, initialStreamResultRows(16384, 0.1))
+	require.EqualValues(t, 16384, initialStreamResultRows(16384, 1))
+	require.Equal(t, int64(1<<63-1), initialStreamResultRows(1<<63-1, 1))
+
+	field := testFloatVectorFieldData("v", []float32{1, 2}, 2)
+	fields := []*schemapb.FieldData{field}
+	growStreamFloatVectors(fields, fields, 1, 5)
+	require.Equal(t, 4, cap(field.GetVectors().GetFloatVector().Data))
+	growStreamFloatVectors(fields, fields, 4, 5)
+	require.Equal(t, 10, cap(field.GetVectors().GetFloatVector().Data))
+	require.Equal(t, []float32{1, 2}, field.GetVectors().GetFloatVector().Data)
+
+	field.ValidData = []bool{true, false}
+	growStreamFloatVectors(fields, fields, 16, 32)
+	require.Equal(t, 10, cap(field.GetVectors().GetFloatVector().Data))
+}
+
+func TestQueryStreamVectorPageGrowth(t *testing.T) {
+	// A final chunk may cross the limit. Preserve its prefix and the earlier
+	// vectors, and never grow capacity past the requested page.
+	for _, factor := range []float64{0, 0.25, 1} {
+		task := &QueryTask{RetrieveRequest: &internalpb.RetrieveRequest{Limit: 5}, preAllocFactor: factor}
+		stream := &fakeLegacyQueryStream{}
+		for _, values := range [][]float32{{1, 2}, {3, 4, 5, 6}, {7, 8, 9, 10, 11, 12}} {
+			stream.recv = append(stream.recv, fakeLegacyQueryRecv{chunk: &internalpb.RetrieveResults{
+				Status: merr.Success(), FieldsData: []*schemapb.FieldData{testFloatVectorFieldData("v", values, 2)},
+			}})
+		}
+		result, err := task.consumeQueryResultStream(stream)
+		require.NoError(t, err)
+		got := result.GetFieldsData()[0].GetVectors().GetFloatVector().GetData()
+		require.Equal(t, []float32{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, got)
+		require.Equal(t, 10, cap(got))
+	}
+}
+
+func TestQueryStreamReusesSingleChunkWithoutPreallocation(t *testing.T) {
+	field := testFloatVectorFieldData("v", []float32{1, 2, 3, 4}, 2)
+	ids := &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{10, 20}}}}
+	chunk := &internalpb.RetrieveResults{
+		Status:     merr.Success(),
+		Ids:        ids,
+		FieldsData: []*schemapb.FieldData{field},
+	}
+	task := &QueryTask{RetrieveRequest: &internalpb.RetrieveRequest{Limit: 16384}, preAllocFactor: 1}
+	result, err := task.consumeQueryResultStream(&fakeLegacyQueryStream{recv: []fakeLegacyQueryRecv{{chunk: chunk}}})
+	require.NoError(t, err)
+	require.Same(t, ids, result.GetIds())
+	require.Same(t, field, result.GetFieldsData()[0])
+	require.Equal(t, 4, cap(result.GetFieldsData()[0].GetVectors().GetFloatVector().GetData()))
+
+	// Transitioning to a second Chunk must materialize into fresh slices without
+	// mutating the reused first Chunk.
+	second := &internalpb.RetrieveResults{
+		Status:     merr.Success(),
+		Ids:        &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{30}}}},
+		FieldsData: []*schemapb.FieldData{testFloatVectorFieldData("v", []float32{5, 6}, 2)},
+	}
+	task2 := &QueryTask{RetrieveRequest: &internalpb.RetrieveRequest{Limit: 4}, preAllocFactor: 1}
+	merged, err := task2.consumeQueryResultStream(&fakeLegacyQueryStream{recv: []fakeLegacyQueryRecv{{chunk: chunk}, {chunk: second}}})
+	require.NoError(t, err)
+	require.NotSame(t, field, merged.GetFieldsData()[0])
+	require.Equal(t, []int64{10, 20}, ids.GetIntId().GetData())
+	require.Equal(t, []int64{10, 20, 30}, merged.GetIds().GetIntId().GetData())
+	require.Equal(t, []float32{1, 2, 3, 4, 5, 6}, merged.GetFieldsData()[0].GetVectors().GetFloatVector().GetData())
+	require.Equal(t, 8, cap(merged.GetFieldsData()[0].GetVectors().GetFloatVector().GetData()))
+
+	// ORDER BY drain after a single Chunk fills the page still avoids copying Chunk 0.
+	orderByTask := &QueryTask{
+		RetrieveRequest: &internalpb.RetrieveRequest{
+			Limit:         2,
+			OrderByFields: []*planpb.OrderByField{{FieldId: 101, Ascending: true}},
+		},
+		preAllocFactor: 1,
+	}
+	drained, err := orderByTask.consumeQueryResultStream(&fakeLegacyQueryStream{recv: []fakeLegacyQueryRecv{{chunk: chunk}, {chunk: second}}})
+	require.NoError(t, err)
+	require.Same(t, field, drained.GetFieldsData()[0])
+	require.Equal(t, []int64{10, 20}, drained.GetIds().GetIntId().GetData())
+}
+
+func BenchmarkConsumeQueryResultStreamFloatVector(b *testing.B) {
+	for _, factor := range []float64{0, 0.0625, 0.1, 0.5, 1} {
+		b.Run(fmt.Sprintf("factor=%g", factor), func(b *testing.B) {
+			benchmarkQueryResultStreamFloatVector(b, factor)
+		})
+	}
+}
+
+func benchmarkQueryResultStreamFloatVector(b *testing.B, factor float64) {
+	const dim, chunkRows, limit = 1536, 42, 16384
+	for _, rows := range []int{1, 1024, 1025, limit / 2, limit} {
+		b.Run(fmt.Sprintf("rows=%d", rows), func(b *testing.B) {
+			task := &QueryTask{RetrieveRequest: &internalpb.RetrieveRequest{Limit: limit}, preAllocFactor: factor}
+			data := make([]float32, rows*dim)
+			for i := range data {
+				data[i] = float32(i % 8191)
+			}
+			var chunks []fakeLegacyQueryRecv
+			for start := 0; start < rows; start += chunkRows {
+				end := min(rows, start+chunkRows)
+				field := testFloatVectorFieldData("v", data[start*dim:end*dim], dim)
+				chunks = append(chunks, fakeLegacyQueryRecv{chunk: &internalpb.RetrieveResults{
+					Status: merr.Success(), FieldsData: []*schemapb.FieldData{field},
+				}})
+			}
+			var result *internalpb.RetrieveResults
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				var err error
+				result, err = task.consumeQueryResultStream(&fakeLegacyQueryStream{recv: chunks})
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.StopTimer()
+			require.True(b, slices.Equal(data, result.GetFieldsData()[0].GetVectors().GetFloatVector().Data))
+		})
+	}
 }
 
 type fakeLegacyQueryStream struct {
@@ -284,7 +410,11 @@ func TestQueryScanStreamComputedResultsMatchBatch(t *testing.T) {
 								input.ComputedResults[0], input.ComputedResults[1] = input.ComputedResults[1], input.ComputedResults[0]
 							}
 							inputs = append(inputs, proto.Clone(input).(*internalpb.RetrieveResults))
-							chunks, err := queryreducestream.SplitRetrieveResult(input, chunkBytes)
+							var chunks []*internalpb.RetrieveResults
+							err := queryreducestream.SplitRetrieveResult(input, chunkBytes, func(chunk *internalpb.RetrieveResults) error {
+								chunks = append(chunks, chunk)
+								return nil
+							})
 							require.NoError(t, err)
 							worker := &fakeLegacyQueryStream{}
 							for _, chunk := range chunks {
@@ -979,7 +1109,11 @@ func TestQueryTaskGlobalAggregationBatchParity(t *testing.T) {
 									}
 								}
 								batches = append(batches, proto.Clone(batch).(*internalpb.RetrieveResults))
-								chunks, err := queryreducestream.SplitRetrieveResult(batch, chunkBytes)
+								var chunks []*internalpb.RetrieveResults
+								err := queryreducestream.SplitRetrieveResult(batch, chunkBytes, func(chunk *internalpb.RetrieveResults) error {
+									chunks = append(chunks, chunk)
+									return nil
+								})
 								require.NoError(t, err)
 								worker := &fakeLegacyQueryStream{}
 								for _, chunk := range chunks {
@@ -1101,7 +1235,11 @@ func TestQueryTaskGroupedOrderByBatchParity(t *testing.T) {
 								}
 								batch := &internalpb.RetrieveResults{Status: merr.Success(), FieldsData: fields, AllRetrieveCount: n}
 								batches = append(batches, proto.Clone(batch).(*internalpb.RetrieveResults))
-								chunks, err := queryreducestream.SplitRetrieveResult(batch, chunkBytes)
+								var chunks []*internalpb.RetrieveResults
+								err := queryreducestream.SplitRetrieveResult(batch, chunkBytes, func(chunk *internalpb.RetrieveResults) error {
+									chunks = append(chunks, chunk)
+									return nil
+								})
 								require.NoError(t, err)
 								worker := &fakeLegacyQueryStream{}
 								for _, chunk := range chunks {

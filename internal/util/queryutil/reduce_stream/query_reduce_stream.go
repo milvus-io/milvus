@@ -628,7 +628,11 @@ func (s *UnOrderedReduceStream) Recv() (*internalpb.RetrieveResults, error) {
 		}
 		result.Status = merr.Success()
 		s.attachMetadata(result)
-		s.outputChunks, err = SplitRetrieveResult(result, s.chunkBytes)
+		s.outputChunks = nil
+		err = SplitRetrieveResult(result, s.chunkBytes, func(chunk *internalpb.RetrieveResults) error {
+			s.outputChunks = append(s.outputChunks, chunk)
+			return nil
+		})
 		if err != nil {
 			return nil, s.fail(err)
 		}
@@ -756,78 +760,93 @@ func (s *UnOrderedReduceStream) Interrupt() (*internalpb.RetrieveResults, error)
 	return nil, merr.WrapErrServiceUnimplemented(status.Error(codes.Unimplemented, "Query ReduceStream Interrupt is not implemented"))
 }
 
-// SplitRetrieveResult splits one materialized Query result into byte-threshold Chunks.
-func SplitRetrieveResult(result *internalpb.RetrieveResults, chunkBytes int) ([]*internalpb.RetrieveResults, error) {
+// SplitRetrieveResult emits one materialized Query result as byte-threshold Chunks.
+// A result that fits in one Chunk is forwarded unchanged, not copied.
+func SplitRetrieveResult(result *internalpb.RetrieveResults, chunkBytes int, send func(*internalpb.RetrieveResults) error) error {
 	if result == nil {
-		return nil, merr.WrapErrServiceInternalMsg("cannot split a nil Query result")
+		return merr.WrapErrServiceInternalMsg("cannot split a nil Query result")
+	}
+	if !merr.Ok(result.GetStatus()) {
+		return merr.Error(result.GetStatus())
 	}
 	if chunkBytes <= 0 {
-		return nil, merr.WrapErrServiceInternalMsg("Query Chunk bytes must be positive, got %d", chunkBytes)
+		return merr.WrapErrServiceInternalMsg("Query Chunk bytes must be positive, got %d", chunkBytes)
+	}
+	if send == nil {
+		return merr.WrapErrServiceInternalMsg("SplitRetrieveResult requires a send callback")
 	}
 	if _, err := queryutil.PrepareComputedResults([]*internalpb.RetrieveResults{result}); err != nil {
-		return nil, err
+		return err
+	}
+	if err := queryutil.ValidateElementLevelConsistency([]*internalpb.RetrieveResults{result}, nil); err != nil {
+		return err
 	}
 	rowCount := queryutil.GetRowCount(result)
 	if rowCount == 0 {
-		return []*internalpb.RetrieveResults{proto.Clone(result).(*internalpb.RetrieveResults)}, nil
+		return send(result)
 	}
 
-	chunks := make([]*internalpb.RetrieveResults, 0)
-	units := make([]queryReduceUnit, 0)
+	first := true
+	emit := func(start, end int) error {
+		chunk, err := queryutil.RangeSliceRetrieveResults(result, start, end)
+		if err != nil {
+			return err
+		}
+		chunk.Status = merr.Success()
+		if first {
+			// Workers materialize the result before splitting it, so HasMoreResult is
+			// already known. Carry it in the first Chunk, including an empty result.
+			chunk.Base = result.GetBase()
+			chunk.ReqID = result.GetReqID()
+			chunk.SealedSegmentIDsRetrieved = append([]int64(nil), result.GetSealedSegmentIDsRetrieved()...)
+			chunk.ChannelIDsRetrieved = append([]string(nil), result.GetChannelIDsRetrieved()...)
+			chunk.GlobalSealedSegmentIDs = append([]int64(nil), result.GetGlobalSealedSegmentIDs()...)
+			chunk.CostAggregation = result.GetCostAggregation()
+			chunk.AllRetrieveCount = result.GetAllRetrieveCount()
+			chunk.HasMoreResult = result.GetHasMoreResult()
+			chunk.ScannedRemoteBytes = result.GetScannedRemoteBytes()
+			chunk.ScannedTotalBytes = result.GetScannedTotalBytes()
+			chunk.FeatureBits = result.GetFeatureBits()
+			chunk.MvccTimestamp = result.GetMvccTimestamp()
+			first = false
+		}
+		return send(chunk)
+	}
+
+	start := 0
 	accumulatedBytes := 0
 	buffer := orderedChildBuffer{sizeRow: queryutil.NewOrderedRowSizeCalculator(result.GetFieldsData(), result.GetComputedResults(), nil).RowSize}
 	for row := 0; row < rowCount; row++ {
-		unit := queryReduceUnit{result: result, rowIndex: int64(row)}
-		unitBytes, err := buffer.reducibleByteSize(unit)
+		unitBytes, err := buffer.reducibleByteSize(queryReduceUnit{result: result, rowIndex: int64(row)})
 		if err != nil {
-			return nil, err
+			return err
 		}
-		if unitBytes > chunkBytes && len(units) > 0 {
-			chunk, err := buildRetrieveChunk(units)
-			if err != nil {
-				return nil, err
+		if unitBytes > chunkBytes && row > start {
+			if err := emit(start, row); err != nil {
+				return err
 			}
-			chunks = append(chunks, chunk)
-			units = nil
+			start = row
 			accumulatedBytes = 0
 		}
-		units = append(units, unit)
 		accumulatedBytes += unitBytes
+		if first && row == rowCount-1 && (result.GetIds() == nil || result.GetIds().GetIdField() != nil) {
+			// All Units fit one Chunk under the existing sizing rules. Forward
+			// the original result unchanged instead of slicing.
+			return send(result)
+		}
 		if accumulatedBytes < chunkBytes {
 			continue
 		}
-		chunk, err := buildRetrieveChunk(units)
-		if err != nil {
-			return nil, err
+		if err := emit(start, row+1); err != nil {
+			return err
 		}
-		chunks = append(chunks, chunk)
-		units = nil
+		start = row + 1
 		accumulatedBytes = 0
 	}
-	if len(units) > 0 {
-		chunk, err := buildRetrieveChunk(units)
-		if err != nil {
-			return nil, err
-		}
-		chunks = append(chunks, chunk)
+	if start < rowCount {
+		return emit(start, rowCount)
 	}
-
-	// Workers materialize the result before splitting it, so HasMoreResult is
-	// already known. Carry it in the first Chunk, including an empty result.
-	first := chunks[0]
-	first.Base = result.GetBase()
-	first.ReqID = result.GetReqID()
-	first.SealedSegmentIDsRetrieved = append([]int64(nil), result.GetSealedSegmentIDsRetrieved()...)
-	first.ChannelIDsRetrieved = append([]string(nil), result.GetChannelIDsRetrieved()...)
-	first.GlobalSealedSegmentIDs = append([]int64(nil), result.GetGlobalSealedSegmentIDs()...)
-	first.CostAggregation = result.GetCostAggregation()
-	first.AllRetrieveCount = result.GetAllRetrieveCount()
-	first.HasMoreResult = result.GetHasMoreResult()
-	first.ScannedRemoteBytes = result.GetScannedRemoteBytes()
-	first.ScannedTotalBytes = result.GetScannedTotalBytes()
-	first.FeatureBits = result.GetFeatureBits()
-	first.MvccTimestamp = result.GetMvccTimestamp()
-	return chunks, nil
+	return nil
 }
 
 func mergeQueryCost(current, incoming *internalpb.CostAggregation) *internalpb.CostAggregation {

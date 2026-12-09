@@ -2927,10 +2927,11 @@ type proxyConfig struct {
 
 	GracefulStopTimeout ParamItem `refreshable:"true"`
 
-	SlowQuerySpanInSeconds ParamItem `refreshable:"true"`
-	QueryNodePoolingSize   ParamItem `refreshable:"false"`
-	EnableReduceStream     ParamItem `refreshable:"true"`
-	ReduceStreamChunkBytes ParamItem `refreshable:"true"`
+	SlowQuerySpanInSeconds     ParamItem `refreshable:"true"`
+	QueryNodePoolingSize       ParamItem `refreshable:"false"`
+	EnableReduceStream         ParamItem `refreshable:"true"`
+	ReduceStreamChunkBytes     ParamItem `refreshable:"true"`
+	ReduceStreamPreAllocFactor ParamItem `refreshable:"true"`
 
 	HybridSearchRequeryPolicy     ParamItem `refreshable:"true"`
 	SearchPlaceholderLogRateLimit ParamItem `refreshable:"true"`
@@ -3764,17 +3765,19 @@ Disabled if the value is less or equal to 0.`,
 	p.SearchPlaceholderLogMaxBytes.Init(base.mgr)
 
 	p.EnableReduceStream = ParamItem{
-		Key:          "proxy.queryView.enableReduceStream",
+		Key:          "proxy.reduceStream.enabled",
+		FallbackKeys: []string{"proxy.queryView.enableReduceStream"},
 		Version:      "3.1.0",
 		DefaultValue: "true",
-		Doc:          "Refreshable. Route supported new requests through Streaming Reduce. Streaming Search and Query stay on SearchOnViewStream/QueryOnViewStream without latency-weighted selection or hedging; batch requests (enableReduceStream=false) use adaptive replica selection and hedging.",
+		Doc:          "Refreshable. Route supported new requests through Streaming Reduce. Streaming Search and Query stay on SearchOnViewStream/QueryOnViewStream without latency-weighted selection or hedging; batch requests (enabled=false) use adaptive replica selection and hedging.",
 		Export:       true,
 	}
 	p.EnableReduceStream.Init(base.mgr)
 
 	const defaultReduceStreamChunkBytes = "262144"
 	p.ReduceStreamChunkBytes = ParamItem{
-		Key:          "proxy.queryView.reduceStreamChunkBytes",
+		Key:          "proxy.reduceStream.chunkBytes",
+		FallbackKeys: []string{"proxy.queryView.reduceStreamChunkBytes"},
 		Version:      "3.1.0",
 		DefaultValue: defaultReduceStreamChunkBytes,
 		Doc:          "Refreshable. Reducible-payload byte threshold captured once per request. Invalid or non-positive values use the default of 262144 bytes.",
@@ -3788,6 +3791,22 @@ Disabled if the value is less or equal to 0.`,
 		},
 	}
 	p.ReduceStreamChunkBytes.Init(base.mgr)
+
+	p.ReduceStreamPreAllocFactor = ParamItem{
+		Key:          "proxy.reduceStream.preAllocFactor",
+		Version:      "3.1.0",
+		DefaultValue: "1",
+		Doc:          "Fraction of the requested rows to reserve initially, rounded up. Use 0 for no initial reservation or 1 for the full page. Invalid values use 1.",
+		Export:       true,
+		Formatter: func(value string) string {
+			factor, err := strconv.ParseFloat(value, 64)
+			if err != nil || math.IsNaN(factor) || factor < 0 || factor > 1 {
+				return "1"
+			}
+			return value
+		},
+	}
+	p.ReduceStreamPreAllocFactor.Init(base.mgr)
 }
 
 // /////////////////////////////////////////////////////////////////////////////

@@ -26,10 +26,10 @@ routing choice, with no durable metadata, WAL message, or cross-cluster
 replication change.
 
 When either latency-weighted selection or hedging is enabled, batch Search and
-batch Query (`proxy.queryView.enableReduceStream=false`, or unsupported streaming
+batch Query (`proxy.reduceStream.enabled=false`, or unsupported streaming
 cases such as batch reranking) isolate attempt results until commit using unary
 adaptive execution. Supported streaming Search and Query requests
-(`proxy.queryView.enableReduceStream=true`, the default) stay on native
+(`proxy.reduceStream.enabled=true`, the default) stay on native
 `SearchOnViewStream`/`QueryOnViewStream` Streaming Reduce (preserving streaming
 memory bounds, chunked reduction, `maxOutputSize` enforcement, and first-`Recv()`
 overload failover) without latency-weighted selection or hedging; connecting
@@ -258,6 +258,6 @@ their existing bounded retry behavior.
 
 ### Streaming and unary boundaries
 
-With `proxy.queryView.enableReduceStream=true` (the default), supported Search and Query requests stay on native `SearchOnViewStream` / `QueryOnViewStream` Streaming Reduce with round-robin routing and receive-phase overload failover, without latency-weighted selection or hedging. Connecting QueryView streaming paths to `latency_weighted` replica selection and hedging is a separate follow-up. Batch Search and Query (`enableReduceStream=false`, or streaming-ineligible requests) use unary adaptive execution.
+With `proxy.reduceStream.enabled=true` (the default), supported Search and Query requests stay on native `SearchOnViewStream` / `QueryOnViewStream` Streaming Reduce with round-robin routing and receive-phase overload failover, without latency-weighted selection or hedging. Connecting QueryView streaming paths to `latency_weighted` replica selection and hedging is a separate follow-up. Batch Search and Query (`proxy.reduceStream.enabled=false`, or streaming-ineligible requests) use unary adaptive execution.
 
 A request dispatched with only one eligible replica does not arm a hedge timer or subscribe to later replica discovery. A replica published while that request is pending can be used by subsequent retries or requests, but cannot hedge the already-running attempt. Policy cleanup periodically scans all buckets during active traffic (including single-replica and streaming traffic), retains in-flight state, and does not require another request for an idle key to reclaim it.

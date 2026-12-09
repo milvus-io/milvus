@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unsafe"
 
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
@@ -66,6 +67,7 @@ type QueryTask struct {
 	baseTask
 	Condition
 	*internalpb.RetrieveRequest
+	preAllocFactor float64 // Captured once per request, including retries.
 
 	ctx     context.Context
 	result  *milvuspb.QueryResults
@@ -1176,6 +1178,7 @@ func (t *QueryTask) executeByQueryView(ctx context.Context) error {
 	// Refresh applies to new requests, not retries. Retained-plan requery stays on Batch.
 	enableReduceStream := t.queryViewPlans == nil && paramtable.Get().ProxyCfg.EnableReduceStream.GetAsBool()
 	reduceStreamChunkBytes := paramtable.Get().ProxyCfg.ReduceStreamChunkBytes.GetAsInt()
+	t.preAllocFactor = paramtable.Get().ProxyCfg.ReduceStreamPreAllocFactor.GetAsFloat()
 	request := &queryclient.LegacyQueryRequest{
 		Req: t.RetrieveRequest, Plans: t.queryViewPlans, Schema: t.schema.CollectionSchema,
 		BarrierMVCC: t.MvccTimestamp, AllowStreaming: enableReduceStream,
@@ -1411,6 +1414,79 @@ func (t *QueryTask) consumeQueryResultStream(stream queryreducestream.ReduceStre
 	// so cross-vchannel integrity checks also cover rows beyond the client page.
 	drainOrderBy := len(t.GetOrderByFields()) > 0 && len(t.GetGroupByFieldIds()) == 0
 	var collected int64
+	var reusedChunk *internalpb.RetrieveResults
+	appendChunkRows := func(src *internalpb.RetrieveResults, srcRowCount, srcIDCount int, srcComputed map[string]*schemapb.FieldData, trackQuota bool) error {
+		var computedSize interface{ RowSize(int64) int64 }
+		if trackQuota && len(src.GetComputedResults()) > 0 {
+			computedSize = queryutil.NewRowSizeCalculator(&internalpb.RetrieveResults{ComputedResults: src.GetComputedResults()})
+		}
+		indexComputer := typeutil.NewFieldDataIdxComputer(src.GetFieldsData())
+		for row := 0; row < srcRowCount && (!trackQuota || limit <= 0 || collected < limit); row++ {
+			previous := queryutil.GetRowCount(output)
+			for _, column := range output.GetComputedResults() {
+				queryutil.AppendComputedField(column, srcComputed[column.GetFieldName()], int64(row), previous)
+			}
+			fieldIndexes := indexComputer.Compute(int64(row))
+			appended := typeutil.AppendFieldData(output.FieldsData, src.GetFieldsData(), int64(row), fieldIndexes...)
+			if srcIDCount > 0 {
+				typeutil.AppendPKs(output.Ids, typeutil.GetPK(src.GetIds(), int64(row)))
+			}
+			if src.GetElementLevel() {
+				indices := src.GetElementIndices()[row]
+				output.ElementIndices = append(output.ElementIndices, indices)
+				if trackQuota {
+					outputSize += int64(proto.Size(indices))
+					collected += int64(len(indices.GetIndices()))
+				}
+			} else if trackQuota {
+				collected++
+			}
+			if trackQuota {
+				if computedSize != nil {
+					outputSize += computedSize.RowSize(int64(row))
+				}
+				outputSize += appended
+				if outputSize > maxOutputSize {
+					return merr.WrapErrParameterInvalidMsg(
+						"query results exceed the maxOutputSize Limit %d", maxOutputSize)
+				}
+				if limit > 0 && collected >= limit {
+					break
+				}
+			}
+		}
+		return nil
+	}
+	materializeReused := func() error {
+		src := reusedChunk
+		reusedChunk = nil
+		srcRowCount := queryutil.GetRowCount(src)
+		srcIDCount := typeutil.GetSizeOfIDs(src.GetIds())
+		capacity := limit
+		if capacity <= 0 {
+			capacity = int64(srcRowCount)
+		}
+		var srcComputed map[string]*schemapb.FieldData
+		if len(output.GetComputedResults()) > 0 {
+			reusedComputed, err := queryutil.PrepareComputedResults([]*internalpb.RetrieveResults{output})
+			if err != nil {
+				return err
+			}
+			_, sources, err := queryutil.IndexComputedResults([]*internalpb.RetrieveResults{{ComputedResults: reusedComputed}, src})
+			if err != nil {
+				return err
+			}
+			output.ComputedResults = reusedComputed
+			srcComputed = sources[1]
+		}
+		output.Ids = &schemapb.IDs{}
+		output.ElementIndices = nil
+		output.FieldsData = typeutil.PrepareResultFieldData(src.GetFieldsData(), initialStreamResultRows(capacity, t.preAllocFactor))
+		if limit > 0 && !src.GetElementLevel() {
+			growStreamFloatVectors(output.FieldsData, src.GetFieldsData(), min(int64(srcRowCount), limit), limit)
+		}
+		return appendChunkRows(src, srcRowCount, srcIDCount, srcComputed, false)
+	}
 	for drainOrderBy || limit <= 0 || collected < limit {
 		chunk, err := stream.Recv()
 		if errors.Is(err, io.EOF) {
@@ -1438,7 +1514,6 @@ func (t *QueryTask) consumeQueryResultStream(stream queryreducestream.ReduceStre
 		if len(output.GetComputedResults()) == 0 {
 			output.ComputedResults = computed
 		}
-		computedSize := queryutil.NewRowSizeCalculator(&internalpb.RetrieveResults{ComputedResults: chunk.GetComputedResults()})
 		rowCount := queryutil.GetRowCount(chunk)
 		if rowCount == 0 && len(output.GetFieldsData()) == 0 && chunk.GetElementLevel() {
 			output.ElementLevel = true
@@ -1459,46 +1534,66 @@ func (t *QueryTask) consumeQueryResultStream(stream queryreducestream.ReduceStre
 			if (len(output.GetFieldsData()) > 0 || output.GetElementLevel()) && output.GetElementLevel() != chunk.GetElementLevel() {
 				return nil, merr.WrapErrServiceInternalMsg("final Query Chunks have inconsistent element-level flags")
 			}
-			if len(output.GetFieldsData()) == 0 {
-				output.ElementLevel = chunk.GetElementLevel()
-				capacity := limit
-				if capacity <= 0 {
-					capacity = int64(rowCount)
-				}
-				output.FieldsData = typeutil.PrepareResultFieldData(chunk.GetFieldsData(), capacity)
-			}
-			if len(output.GetFieldsData()) != len(chunk.GetFieldsData()) {
-				return nil, merr.WrapErrServiceInternalMsg(
-					"final Query Chunk field count %d does not match %d", len(chunk.GetFieldsData()), len(output.GetFieldsData()))
-			}
-			indexComputer := typeutil.NewFieldDataIdxComputer(chunk.GetFieldsData())
-			// ORDER BY keeps receiving Chunks for duplicate validation after the
-			// requested window is full, but must not append rows from those Chunks.
-			for row := 0; row < rowCount && (limit <= 0 || collected < limit); row++ {
-				previous := queryutil.GetRowCount(output)
-				for _, column := range output.GetComputedResults() {
-					queryutil.AppendComputedField(column, computedSources[1][column.GetFieldName()], int64(row), previous)
-				}
-				outputSize += computedSize.RowSize(int64(row))
-				fieldIndexes := indexComputer.Compute(int64(row))
-				outputSize += typeutil.AppendFieldData(output.FieldsData, chunk.GetFieldsData(), int64(row), fieldIndexes...)
-				if idCount > 0 {
-					typeutil.AppendPKs(output.Ids, typeutil.GetPK(chunk.GetIds(), int64(row)))
-				}
-				if chunk.GetElementLevel() {
-					indices := chunk.GetElementIndices()[row]
-					output.ElementIndices = append(output.ElementIndices, indices)
-					outputSize += int64(proto.Size(indices))
-					collected += int64(len(indices.GetIndices()))
+			firstRows := len(output.GetFieldsData()) == 0
+			adopted := false
+			if firstRows {
+				chunkUnits, chunkSize := queryChunkAppendBytes(chunk, rowCount)
+				if limit <= 0 || chunkUnits <= limit {
+					if outputSize+chunkSize > maxOutputSize {
+						return nil, merr.WrapErrParameterInvalidMsg(
+							"query results exceed the maxOutputSize Limit %d", maxOutputSize)
+					}
+					output.ElementLevel = chunk.GetElementLevel()
+					output.FieldsData = chunk.GetFieldsData()
+					if idCount > 0 {
+						output.Ids = chunk.GetIds()
+					}
+					if len(output.GetComputedResults()) > 0 {
+						reordered := make([]*schemapb.FieldData, len(output.GetComputedResults()))
+						for i, col := range output.GetComputedResults() {
+							reordered[i] = computedSources[1][col.GetFieldName()]
+						}
+						output.ComputedResults = reordered
+					}
+					if chunk.GetElementLevel() {
+						output.ElementIndices = chunk.GetElementIndices()
+					}
+					outputSize += chunkSize
+					collected += chunkUnits
+					reusedChunk = chunk
+					adopted = true
 				} else {
-					collected++
+					output.ElementLevel = chunk.GetElementLevel()
+					capacity := limit
+					if capacity <= 0 {
+						capacity = int64(rowCount)
+					}
+					output.FieldsData = typeutil.PrepareResultFieldData(chunk.GetFieldsData(), initialStreamResultRows(capacity, t.preAllocFactor))
 				}
-				if outputSize > maxOutputSize {
-					return nil, merr.WrapErrParameterInvalidMsg(
-						"query results exceed the maxOutputSize Limit %d", maxOutputSize)
+			}
+			if !adopted {
+				if len(output.GetFieldsData()) != len(chunk.GetFieldsData()) {
+					return nil, merr.WrapErrServiceInternalMsg(
+						"final Query Chunk field count %d does not match %d", len(chunk.GetFieldsData()), len(output.GetFieldsData()))
 				}
-				if limit > 0 && collected >= limit {
-					break
+				// ORDER BY keeps receiving Chunks for duplicate validation after the
+				// requested window is full, but must not append rows from those Chunks.
+				if limit <= 0 || collected < limit {
+					if reusedChunk != nil {
+						if err := materializeReused(); err != nil {
+							return nil, err
+						}
+					}
+					if limit > 0 && !chunk.GetElementLevel() {
+						growStreamFloatVectors(output.FieldsData, chunk.GetFieldsData(), min(int64(rowCount), limit-collected), limit)
+					}
+					var chunkComputed map[string]*schemapb.FieldData
+					if len(computedSources) > 1 {
+						chunkComputed = computedSources[1]
+					}
+					if err := appendChunkRows(chunk, rowCount, idCount, chunkComputed, true); err != nil {
+						return nil, err
+					}
 				}
 			}
 		}
@@ -1527,6 +1622,94 @@ func (t *QueryTask) consumeQueryResultStream(stream queryreducestream.ReduceStre
 		}
 	}
 	return output, nil
+}
+
+// queryChunkAppendBytes matches the units and quota bytes accounted by the
+// row-by-row append path so a single-Chunk Query result can be reused directly.
+func queryChunkAppendBytes(chunk *internalpb.RetrieveResults, rowCount int) (units int64, size int64) {
+	if chunk.GetElementLevel() {
+		for _, indices := range chunk.GetElementIndices() {
+			size += int64(proto.Size(indices))
+			units += int64(len(indices.GetIndices()))
+		}
+	} else {
+		units = int64(rowCount)
+	}
+	if len(chunk.GetComputedResults()) > 0 {
+		computedSize := queryutil.NewRowSizeCalculator(&internalpb.RetrieveResults{ComputedResults: chunk.GetComputedResults()})
+		for row := 0; row < rowCount; row++ {
+			size += computedSize.RowSize(int64(row))
+		}
+	}
+	rows := int64(rowCount)
+	for _, fieldData := range chunk.GetFieldsData() {
+		switch fieldType := fieldData.GetField().(type) {
+		case *schemapb.FieldData_Scalars:
+			switch fieldType.Scalars.GetData().(type) {
+			case *schemapb.ScalarField_BoolData:
+				/* #nosec G103 */
+				size += rows * int64(unsafe.Sizeof(false))
+			case *schemapb.ScalarField_IntData:
+				/* #nosec G103 */
+				size += rows * int64(unsafe.Sizeof(int32(0)))
+			case *schemapb.ScalarField_LongData, *schemapb.ScalarField_TimestamptzData:
+				/* #nosec G103 */
+				size += rows * int64(unsafe.Sizeof(int64(0)))
+			case *schemapb.ScalarField_FloatData:
+				/* #nosec G103 */
+				size += rows * int64(unsafe.Sizeof(float32(0)))
+			case *schemapb.ScalarField_DoubleData:
+				/* #nosec G103 */
+				size += rows * int64(unsafe.Sizeof(float64(0)))
+			case *schemapb.ScalarField_StringData:
+				/* #nosec G103 */
+				size += rows * int64(unsafe.Sizeof(""))
+			case *schemapb.ScalarField_ArrayData:
+				/* #nosec G103 */
+				size += rows * int64(unsafe.Sizeof((*schemapb.ScalarField)(nil)))
+			case *schemapb.ScalarField_JsonData, *schemapb.ScalarField_GeometryData:
+				/* #nosec G103 */
+				size += rows * int64(unsafe.Sizeof([]byte(nil)))
+			}
+		case *schemapb.FieldData_Vectors:
+			valid := typeutil.GetFieldDataValidData(fieldData)
+			validRows := rows
+			if len(valid) > 0 {
+				validRows = 0
+				for i := 0; i < rowCount && i < len(valid); i++ {
+					if valid[i] {
+						validRows++
+					}
+				}
+			}
+			switch srcVector := fieldType.Vectors.GetData().(type) {
+			case *schemapb.VectorField_BinaryVector, *schemapb.VectorField_Float16Vector, *schemapb.VectorField_Bfloat16Vector, *schemapb.VectorField_Int8Vector:
+				/* #nosec G103 */
+				size += validRows * int64(unsafe.Sizeof([]byte(nil)))
+			case *schemapb.VectorField_FloatVector:
+				/* #nosec G103 */
+				size += validRows * int64(unsafe.Sizeof([]float32(nil)))
+			case *schemapb.VectorField_SparseFloatVector:
+				contents := srcVector.SparseFloatVector.GetContents()
+				if typeutil.IsCompactNullableVectorFieldData(fieldData) {
+					for _, row := range contents {
+						if typeutil.SparseFloatRowDim(row) > 0 {
+							size += int64(len(row))
+						}
+					}
+				} else {
+					for i := 0; i < rowCount && i < len(contents); i++ {
+						if len(valid) == 0 || (i < len(valid) && valid[i]) {
+							if typeutil.SparseFloatRowDim(contents[i]) > 0 {
+								size += int64(len(contents[i]))
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return units, size
 }
 
 // IsInternalTask identifies synthesized reads, including search-by-primary-key
