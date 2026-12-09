@@ -1293,9 +1293,9 @@ class TestRunningRequestsIndexes:
 def iterator_page_ids(page, kind, batch_size):
     ids = list(page.ids()) if kind == "Search" else [row["id"] for row in page]
     assert len(ids) == batch_size
-    assert all(
-        isinstance(pk, (int, np.integer)) and not isinstance(pk, bool) and 0 <= pk < ROWS for pk in ids
-    ), "Invalid Int64 primary key in iterator page"
+    assert all(isinstance(pk, (int, np.integer)) and not isinstance(pk, bool) and 0 <= pk < ROWS for pk in ids), (
+        "Invalid Int64 primary key in iterator page"
+    )
     assert len(set(ids)) == batch_size
     return ids
 
@@ -1429,7 +1429,9 @@ class TestRunningRequestsIterators:
                     assert_running_request_owner_answer(canceled, row.proxy_id)
                     (snapshot,) = canceled.canceled
                     assert (snapshot.request_id, snapshot.proxy_id, snapshot.trace_id) == (
-                        row.request_id, row.proxy_id, row.trace_id
+                        row.request_id,
+                        row.proxy_id,
+                        row.trace_id,
                     ), canceled
                     assert snapshot.state in {"Queued", "Running"}, canceled
                     assert canceled.not_found == canceled.undetermined == [], canceled
