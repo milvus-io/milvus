@@ -19,8 +19,10 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/idempotency/spill"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
@@ -190,7 +192,7 @@ func TestReplacedColdResultCannotReturnAfterTTLExtension(t *testing.T) {
 }
 
 func TestDenseRestoredResultFitsHotBudgetAndSurvivesSpill(t *testing.T) {
-	m := newWindowManager(WindowConfig{MaxCount: 1, MaxSize: 256})
+	m := newWindowManager(WindowConfig{MaxCount: 1})
 	var err error
 	m.spill, err = new(spill.Pool).Open(t.TempDir(), types.PChannelInfo{Name: "p"})
 	require.NoError(t, err)
@@ -199,21 +201,22 @@ func TestDenseRestoredResultFitsHotBudgetAndSurvivesSpill(t *testing.T) {
 	ids := make([]int64, 8192)
 	offsets := make([]uint32, len(ids))
 	for i := range ids {
-		ids[i], offsets[i] = int64(50+i), uint32(2+i)
+		ids[i], offsets[i] = 1<<58+int64(i), uint32(2+i)
 	}
 	original := &messagespb.IdempotentInsertResult{
 		Ids:        &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: ids}}},
 		RowOffsets: offsets,
 	}
+	m.config.MaxSize = proto.Size(original) - 1
 	require.NoError(t, prepared.Restore("v", &idempotencyview.Record{IdempotencyKey: "first", SourceTimeTick: 1, InsertResult: original}))
 	w := m.acquireWindow("v")
 	defer w.release()
 	require.False(t, m.spill.MayContain("v"))
-	require.LessOrEqual(t, m.bytes, 256)
+	require.LessOrEqual(t, m.bytes, m.config.MaxSize)
 	hot := w.Begin("first", nil)
 	require.Equal(t, BeginDecisionDuplicate, hot.Decision)
 	require.True(t, proto.Equal(original, hot.Entry.InsertResult))
-	// A caller owning an expanded response cannot change the cached run.
+	// A caller owning an expanded response cannot change the compressed block.
 	hot.Entry.InsertResult.RowOffsets[0]++
 	require.NoError(t, prepared.Restore("v", &idempotencyview.Record{IdempotencyKey: "second", SourceTimeTick: 2}))
 	require.NotContains(t, w.entries, IdempotencyKey("first"))
@@ -222,4 +225,20 @@ func TestDenseRestoredResultFitsHotBudgetAndSurvivesSpill(t *testing.T) {
 	require.Equal(t, BeginDecisionDuplicate, cold.Decision)
 	require.True(t, proto.Equal(original, cold.Entry.InsertResult))
 	require.EqualValues(t, 1, cold.Entry.SourceTimeTick)
+}
+
+func TestCorruptDuplicateDoesNotAdmitAnotherAppend(t *testing.T) {
+	m := newWindowManager(WindowConfig{TTL: time.Minute})
+	var err error
+	m.spill, err = new(spill.Pool).Open(t.TempDir(), types.PChannelInfo{Name: "p"})
+	require.NoError(t, err)
+	defer m.shutdown()
+	w := m.acquireWindow("v")
+	defer w.release()
+	bad := spill.Pack(&idempotencyview.Record{IdempotencyKey: "committed", SourceTimeTick: tsoutil.ComposeTSByTime(time.Now())})
+	bad.Result = &streamingpb.CachedIdempotencyResult_SnappyInsertResult{SnappyInsertResult: []byte{0xff}}
+	require.NoError(t, m.spill.Put("v", bad))
+	require.ErrorIs(t, w.Begin("committed", nil).Err, merr.ErrDataIntegrity)
+	require.ErrorIs(t, w.Begin("new", nil).Err, merr.ErrDataIntegrity)
+	require.Empty(t, w.inflight)
 }

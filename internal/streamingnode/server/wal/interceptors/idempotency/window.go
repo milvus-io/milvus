@@ -110,7 +110,12 @@ func NewWindowFromSnapshot(config WindowConfig, snapshot *idempotencyview.Snapsh
 func (w *Window) Begin(key IdempotencyKey, msg message.MutableMessage) BeginResult {
 	result, duplicate := w.begin(key, msg)
 	if duplicate != nil {
-		result.Entry = duplicate.Expand()
+		result.Entry, result.Err = duplicate.Expand()
+		if result.Err != nil {
+			w.mu.Lock()
+			w.manager.storageFailure(result.Err)
+			w.mu.Unlock()
+		}
 	}
 	return result
 }

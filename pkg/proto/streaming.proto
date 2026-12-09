@@ -1305,9 +1305,9 @@ message HighlightResult {
 message CachedIdempotencyResult {
     common.MessageID id = 1;
     common.MessageID last_confirmed_id = 2;
-    messages.IdempotentInsertResult insert_result = 3; // fields stored literally
-    int64 first_pk = 4;
-    uint32 pk_count = 5; // nonzero replaces insert_result.ids with a +1 run
-    uint32 first_offset = 6;
-    uint32 offset_count = 7; // nonzero replaces insert_result.row_offsets
+    reserved 4 to 7; // Previously used for consecutive ranges in the local cache.
+    oneof result {
+        messages.IdempotentInsertResult insert_result = 3;
+        bytes snappy_insert_result = 8; // Snappy block containing the serialized insert_result.
+    }
 }

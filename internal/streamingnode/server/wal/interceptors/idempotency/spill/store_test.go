@@ -1,12 +1,13 @@
 package spill
 
 import (
-	"math"
+	"encoding/binary"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/cockroachdb/pebble"
+	"github.com/golang/snappy"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 func record(key string, tt uint64) *idempotencyview.Record {
@@ -42,7 +44,9 @@ func TestSpillRoundTripAndIsolation(t *testing.T) {
 	require.Equal(t, r.SourceTimeTick, got.SourceTimeTick)
 	require.True(t, proto.Equal(r.SourceMessageID, got.Id))
 	require.True(t, proto.Equal(r.LastConfirmedMessageID, got.LastConfirmedId))
-	require.True(t, proto.Equal(r.InsertResult, got.Expand().InsertResult))
+	expanded, err := got.Expand()
+	require.NoError(t, err)
+	require.True(t, proto.Equal(r.InsertResult, expanded.InsertResult))
 	got, err = old.Get(vc, key, 10)
 	require.NoError(t, err)
 	require.Nil(t, got)
@@ -125,80 +129,79 @@ func TestCachedResultRoundTrip(t *testing.T) {
 	intIDs := func(values ...int64) *schemapb.IDs {
 		return &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: values}}}
 	}
-	dense := []uint32{7, 8, 9, 10}
-	strings := record("key", 10).InsertResult.Ids
-	unknown := []byte{0x78, 0x01}
-	futureResult := &messagespb.IdempotentInsertResult{Ids: intIDs(5, 6, 7, 8), RowOffsets: dense}
-	futureResult.ProtoReflect().SetUnknown(unknown)
-	futureIDs := intIDs(5, 6, 7, 8)
-	futureIDs.ProtoReflect().SetUnknown(unknown)
-	futureArray := intIDs(5, 6, 7, 8)
-	futureArray.GetIntId().ProtoReflect().SetUnknown(unknown)
-
+	compressible := record("large", 10).InsertResult
+	compressible.ProtoReflect().SetUnknown([]byte{0x78, 0x01})
+	compressible.Ids.GetStrId().ProtoReflect().SetUnknown([]byte{0x78, 0x02})
 	for _, tc := range []struct {
-		name         string
-		result       *messagespb.IdempotentInsertResult
-		pks, offsets uint32
+		name       string
+		result     *messagespb.IdempotentInsertResult
+		compressed bool
 	}{
-		{"no result", nil, 0, 0},
-		{"present empty result", &messagespb.IdempotentInsertResult{}, 0, 0},
-		{"empty integer IDs", &messagespb.IdempotentInsertResult{Ids: intIDs(), RowOffsets: dense}, 0, 4},
-		{"both", &messagespb.IdempotentInsertResult{Ids: intIDs(-2, -1, 0, 1), RowOffsets: dense}, 4, 4},
-		{"only PKs", &messagespb.IdempotentInsertResult{Ids: intIDs(0, 1, 2, 3), RowOffsets: []uint32{2, 0, 2, 9}}, 4, 0},
-		{"offsets with string PKs", &messagespb.IdempotentInsertResult{Ids: strings, RowOffsets: dense}, 0, 4},
-		{"only offsets", &messagespb.IdempotentInsertResult{RowOffsets: dense}, 0, 4},
-		{"different lengths", &messagespb.IdempotentInsertResult{Ids: intIDs(0, 1, 2, 3, 4), RowOffsets: dense}, 5, 4},
-		{"same endpoints but reordered", &messagespb.IdempotentInsertResult{Ids: intIDs(0, 2, 1, 3), RowOffsets: []uint32{0, 2, 2, 3}}, 0, 0},
-		{"wraparound", &messagespb.IdempotentInsertResult{Ids: intIDs(math.MaxInt64-1, math.MaxInt64, math.MinInt64, math.MinInt64+1),
-			RowOffsets: []uint32{math.MaxUint32 - 1, math.MaxUint32, 0, 1}}, 0, 0},
-		{"upper bounds", &messagespb.IdempotentInsertResult{Ids: intIDs(math.MaxInt64-3, math.MaxInt64-2, math.MaxInt64-1, math.MaxInt64),
-			RowOffsets: []uint32{math.MaxUint32 - 3, math.MaxUint32 - 2, math.MaxUint32 - 1, math.MaxUint32}}, 4, 4},
-		{"unknown result fields", futureResult, 0, 0},
-		{"unknown IDs fields", &messagespb.IdempotentInsertResult{Ids: futureIDs, RowOffsets: dense}, 0, 4},
-		{"unknown array fields", &messagespb.IdempotentInsertResult{Ids: futureArray, RowOffsets: dense}, 0, 4},
+		{"absent", nil, false},
+		{"present empty", &messagespb.IdempotentInsertResult{}, false},
+		{"empty integer IDs", &messagespb.IdempotentInsertResult{Ids: intIDs()}, false},
+		{"reordered PKs and offsets", &messagespb.IdempotentInsertResult{Ids: intIDs(7, 3, 7), RowOffsets: []uint32{2, 0, 2}}, false},
+		{"compressible strings and unknown fields", compressible, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			src := record(tc.name, 23)
 			src.InsertResult = tc.result
 			want := proto.Clone(tc.result)
 			cached := Pack(src)
-			require.Equal(t, tc.pks, cached.PkCount)
-			require.Equal(t, tc.offsets, cached.OffsetCount)
-			if tc.pks > 0 {
-				require.Nil(t, cached.InsertResult.GetIds())
-			}
-			if tc.offsets > 0 {
-				require.Empty(t, cached.InsertResult.GetRowOffsets())
-			}
-			require.True(t, proto.Equal(want, cached.Expand().InsertResult))
+			require.Equal(t, tc.compressed, len(cached.GetSnappyInsertResult()) > 0)
+			hot, err := cached.Expand()
+			require.NoError(t, err)
+			require.True(t, proto.Equal(want, hot.InsertResult))
 			require.NoError(t, s.Put("vc", cached))
 			cold, err := s.Get("vc", tc.name, 22)
 			require.NoError(t, err)
-			got := cold.Expand()
+			got, err := cold.Expand()
+			require.NoError(t, err)
 			require.True(t, proto.Equal(want, got.InsertResult))
 			require.True(t, proto.Equal(src.SourceMessageID, got.SourceMessageID))
 			require.True(t, proto.Equal(src.LastConfirmedMessageID, got.LastConfirmedMessageID))
 			require.Equal(t, src.SourceTimeTick, got.SourceTimeTick)
-			require.True(t, proto.Equal(want, src.InsertResult), "Summary and concurrent waiters may still own the source")
+			require.True(t, proto.Equal(want, src.InsertResult))
 		})
 	}
 }
 
-func TestCorruptSpillRangeFailsClosed(t *testing.T) {
+func TestPackKeepsOversizedOrUnserializableResults(t *testing.T) {
+	src := record("k", 10)
+	ids := src.InsertResult.Ids.GetStrId()
+	value := strings.Repeat("p", 1024)
+	ids.Data = make([]string, maxSnappyResultSize/len(value))
+	for i := range ids.Data {
+		ids.Data[i] = value
+	}
+	require.Greater(t, proto.Size(src.InsertResult), maxSnappyResultSize)
+	require.Same(t, src.InsertResult, Pack(src).GetInsertResult())
+
+	ids.Data = []string{string([]byte{0xff})}
+	cached := Pack(src)
+	require.Same(t, src.InsertResult, cached.GetInsertResult())
+	s, err := new(Pool).Open(t.TempDir(), types.PChannelInfo{Name: "p"})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, s.Close()) }()
+	require.Error(t, s.Put("vc", cached))
+	got, err := s.Get("vc", src.IdempotencyKey, 0)
+	require.NoError(t, err)
+	require.Nil(t, got)
+}
+
+func TestCorruptSpillBlockFailsClosed(t *testing.T) {
 	s, err := new(Pool).Open(t.TempDir(), types.PChannelInfo{Name: "p"})
 	require.NoError(t, err)
 	defer func() { require.NoError(t, s.Close()) }()
 	r := Pack(record("k", 10))
-	require.NoError(t, s.Put("v", r))
-	for _, corrupt := range []*streamingpb.CachedIdempotencyResult{
-		{PkCount: maxRunLength + 1}, {OffsetCount: math.MaxUint32},
-		{FirstPk: math.MaxInt64, PkCount: 2}, {FirstOffset: math.MaxUint32, OffsetCount: 2},
-		{FirstPk: 1}, {OffsetCount: 4, InsertResult: r.InsertResult},
+	for _, block := range [][]byte{
+		{}, {0x80}, {10, 0xff}, binary.AppendUvarint(nil, maxSnappyResultSize+1), snappy.Encode(nil, []byte{0xff}),
 	} {
-		wire, err := proto.Marshal(corrupt)
+		r.Result = &streamingpb.CachedIdempotencyResult_SnappyInsertResult{SnappyInsertResult: block}
+		require.NoError(t, s.Put("v", r))
+		got, err := s.Get("v", "k", 0)
 		require.NoError(t, err)
-		require.NoError(t, s.db.Set(s.key(result, "v", "k"), wire, pebble.NoSync))
-		_, err = s.Get("v", "k", 0)
-		require.ErrorContains(t, err, "invalid idempotency spill result range")
+		_, err = got.Expand()
+		require.ErrorIs(t, err, merr.ErrDataIntegrity)
 	}
 }
