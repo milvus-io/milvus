@@ -117,8 +117,7 @@ func (mgr *syncManager) SyncData(ctx context.Context, task Task, callbacks ...fu
 		return nil, merr.WrapErrServiceInternalMsg("sync manager is closed")
 	}
 
-	switch t := task.(type) {
-	case *SyncTask:
+	if t, ok := task.(*SyncTask); ok {
 		t.WithChunkManager(mgr.chunkManager)
 	}
 
@@ -130,8 +129,7 @@ func (mgr *syncManager) SyncDataWithChunkManager(ctx context.Context, task Task,
 		return nil, merr.WrapErrServiceInternalMsg("sync manager is closed")
 	}
 
-	switch t := task.(type) {
-	case *SyncTask:
+	if t, ok := task.(*SyncTask); ok {
 		t.WithChunkManager(chunkManager)
 	}
 

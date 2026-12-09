@@ -35,7 +35,6 @@ import (
 	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
-	"github.com/milvus-io/milvus/pkg/v3/mq/msgstream"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
 	"github.com/milvus-io/milvus/pkg/v3/util/parameterutil"
@@ -60,26 +59,6 @@ func IsSubsetOfProperties(src, target []*commonpb.KeyValuePair) bool {
 		}
 	}
 	return true
-}
-
-// EncodeMsgPositions serialize []*MsgPosition into string
-func EncodeMsgPositions(msgPositions []*msgstream.MsgPosition) (string, error) {
-	if len(msgPositions) == 0 {
-		return "", nil
-	}
-	resByte, err := json.Marshal(msgPositions)
-	if err != nil {
-		return "", err
-	}
-	return string(resByte), nil
-}
-
-// DecodeMsgPositions deserialize string to []*MsgPosition
-func DecodeMsgPositions(str string, msgPositions *[]*msgstream.MsgPosition) error {
-	if str == "" || str == "null" {
-		return nil
-	}
-	return json.Unmarshal([]byte(str), msgPositions)
 }
 
 func Int64TupleSliceToMap(s []common.Int64Tuple) map[int]common.Int64Tuple {

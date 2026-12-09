@@ -18,7 +18,6 @@ package metacache
 
 import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
-	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -122,21 +121,7 @@ func WithLevel(level datapb.SegmentLevel) SegmentFilter {
 	})
 }
 
-func WithNoSyncingTask() SegmentFilter {
-	return SegmentFilterFunc(func(info *SegmentInfo) bool {
-		return info.syncingTasks == 0
-	})
-}
-
 type SegmentAction func(info *SegmentInfo)
-
-func SegmentActions(actions ...SegmentAction) SegmentAction {
-	return func(info *SegmentInfo) {
-		for _, act := range actions {
-			act(info)
-		}
-	}
-}
 
 func UpdateBinlogs(binlogs []*datapb.FieldBinlog) SegmentAction {
 	return func(info *SegmentInfo) {
@@ -168,29 +153,9 @@ func UpdateState(state commonpb.SegmentState) SegmentAction {
 	}
 }
 
-func UpdateCheckpoint(checkpoint *msgpb.MsgPosition) SegmentAction {
-	return func(info *SegmentInfo) {
-		info.checkpoint = checkpoint
-	}
-}
-
 func UpdateNumOfRows(numOfRows int64) SegmentAction {
 	return func(info *SegmentInfo) {
 		info.flushedRows = numOfRows
-	}
-}
-
-func SetStartPositionIfNil(startPos *msgpb.MsgPosition) SegmentAction {
-	return func(info *SegmentInfo) {
-		if info.startPosition == nil {
-			info.startPosition = startPos
-		}
-	}
-}
-
-func SetStorageVersion(version int64) SegmentAction {
-	return func(info *SegmentInfo) {
-		info.storageVersion = version
 	}
 }
 
@@ -228,14 +193,6 @@ func StartSyncing(batchSize int64) SegmentAction {
 		info.syncingRows += batchSize
 		info.bufferRows -= batchSize
 		info.syncingTasks++
-	}
-}
-
-func AbortSyncing(batchSize int64) SegmentAction {
-	return func(info *SegmentInfo) {
-		info.syncingRows -= batchSize
-		info.bufferRows += batchSize
-		info.syncingTasks--
 	}
 }
 

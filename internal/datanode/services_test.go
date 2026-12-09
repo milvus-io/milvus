@@ -212,11 +212,6 @@ func (s *DataNodeServicesSuite) TestNotInUseAPIs() {
 		s.Assert().NoError(err)
 		s.Assert().True(merr.Ok(status))
 	})
-	s.Run("GetTimeTickChannel", func() {
-		_, err := s.node.GetTimeTickChannel(s.ctx, nil)
-		s.Assert().NoError(err)
-	})
-
 	s.Run("GetStatisticsChannel", func() {
 		_, err := s.node.GetStatisticsChannel(s.ctx, nil)
 		s.Assert().NoError(err)
@@ -2240,47 +2235,15 @@ func TestChunkManagerFailureDoesNotLogStorageAccessKey(t *testing.T) {
 		call func() (*commonpb.Status, error)
 	}{
 		{
-			name: "legacy index job",
+			name: "index job",
 			call: func() (*commonpb.Status, error) {
-				return node.CreateJob(ctx, &workerpb.CreateJobRequest{
-					ClusterID:     "cluster",
-					BuildID:       1,
-					StorageConfig: storageConfig,
-				})
-			},
-		},
-		{
-			name: "v2 index job",
-			call: func() (*commonpb.Status, error) {
-				return node.CreateJobV2(ctx, &workerpb.CreateJobV2Request{
-					ClusterID: "cluster",
-					TaskID:    2,
-					JobType:   indexpb.JobType_JobTypeIndexJob,
-					Request: &workerpb.CreateJobV2Request_IndexRequest{
-						IndexRequest: &workerpb.CreateJobRequest{
-							ClusterID:     "cluster",
-							BuildID:       2,
-							StorageConfig: storageConfig,
-						},
-					},
-				})
+				return node.createIndexTask(ctx, &workerpb.CreateJobRequest{ClusterID: "cluster", BuildID: 2, StorageConfig: storageConfig}, taskcommon.Resource{})
 			},
 		},
 		{
 			name: "stats job",
 			call: func() (*commonpb.Status, error) {
-				return node.CreateJobV2(ctx, &workerpb.CreateJobV2Request{
-					ClusterID: "cluster",
-					TaskID:    3,
-					JobType:   indexpb.JobType_JobTypeStatsJob,
-					Request: &workerpb.CreateJobV2Request_StatsRequest{
-						StatsRequest: &workerpb.CreateStatsRequest{
-							ClusterID:     "cluster",
-							TaskID:        3,
-							StorageConfig: storageConfig,
-						},
-					},
-				})
+				return node.createStatsTask(ctx, &workerpb.CreateStatsRequest{ClusterID: "cluster", TaskID: 3, StorageConfig: storageConfig}, taskcommon.Resource{})
 			},
 		},
 		{

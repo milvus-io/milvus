@@ -343,9 +343,8 @@ pulsar:
   # By default, Pulsar can transmit at most 2MB of data in a single message. The StreamingNode WAL layer splits larger payloads into multiple records that fit this limit.
   # Values below 256 KiB are clamped to 256 KiB. The Pulsar broker/proxy limit must be no smaller than this effective value; otherwise Pulsar can still reject records that Milvus considers valid. Invalid or out-of-range values fall back to the default 2 MiB limit.
   maxMessageSize: 2097152
-  # The framing headroom reserved out of the active WAL backend's message-size limit (pulsar.maxMessageSize, kafka.producer.message.max.bytes, or woodpecker.maxMessageSize) for non-property envelope overhead outside the plaintext body. Unit: Byte.
-  # This reserve covers broker message framing, cipher expansion, and chunk markers. The remaining record budget (active limit minus this value) is statically split into a fixed properties budget (up to 256 KiB, halved for primary replicable DML to reserve CDC headroom, doubled for Pulsar batch metadata repetition) and a static chunk payload size.
-  # Must be a 32-bit integer of at least 1024 bytes and leave at least 16384 bytes under the active WAL backend's message-size limit; do not set it close to the active limit because variable-size properties (such as multi-partition DML or flush segment-ID headers) must fit inside that remaining budget. Invalid or out-of-range values fall back to the default reserve size.
+  # Headroom in bytes for WAL properties, chunk markers, and broker metadata under the active WAL backend's message-size limit. The remaining bytes hold a physical chunk of the framed body and header.
+  # The minimum reserve is 8192 bytes. At least 16384 bytes must remain for the chunk payload. Invalid values use the normalized fallback.
   messageReserveSize: 65536
   # Pulsar can be provisioned for specific tenants with appropriate capacity allocated to the tenant.
   # To share a Pulsar instance among multiple Milvus instances, you can change this to an Pulsar tenant rather than the default one for each Milvus instance before you start them. However, if you do not want Pulsar multi-tenancy, you are advised to change msgChannel.chanNamePrefix.cluster to the different value.
@@ -1041,6 +1040,9 @@ dataCoord:
       interval: 60 # Interval in seconds between manifest index backfill scans while work remains. Empty scans stop the timer; new catalog-backed finished index records wake the inspector.
       batchSize: 1000 # Target number of SegmentIndex catalog records migrated per scan. Whole segments are selected, so the last segment may exceed this budget; the pending gauge counts the full backlog.
       concurrency: 16 # Number of segments whose manifest index backfill may run in parallel. Each segment batches its indexes into one commit unless the etcd transaction operation limit requires splitting.
+    multiScalarIndex:
+      enable: auto # Whether one scalar field may carry several indexes. auto: enable once all registered online components reach 3.1.0 and the stability window elapses; false: disable outright; true: force enable and bypass the software-version gate (a QueryNode without multi-scalar load support asserts while loading a segment whose load config carries two indexes on one field).
+      maxNumPerField: 10 # Maximum number of scalar indexes allowed on a single scalar field or on a single JSON path.
   enableGarbageCollection: true # Switch value to control if to enable garbage collection to clear the discarded data in MinIO or S3 service.
   gc:
     interval: 3600 # The interval at which data coord performs garbage collection, unit: second.

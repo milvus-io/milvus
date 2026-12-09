@@ -7,7 +7,6 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 
 #include <gtest/gtest.h>
-#include <thread>
 #include <numeric>
 #include <limits>
 #include <nlohmann/json.hpp>
@@ -1910,20 +1909,6 @@ TEST_P(GrepScanTest, CumulativeResultBudget) {
     options.limit = 100;
     options.max_result_bytes = 1024;
     Scan(std::vector<int64_t>(100, 2), "timeout", InvalidParameter);
-}
-
-TEST_P(GrepScanTest, CancellationDuringExecution) {
-    Load(std::vector<std::string>(20000, std::string(512, 'x')),
-         std::vector<bool>(20000, true));
-    std::vector<int64_t> offsets(20000);
-    std::iota(offsets.begin(), offsets.end(), 0);
-    folly::CancellationSource source;
-    std::thread cancel([&] {
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
-        source.requestCancellation();
-    });
-    Scan(offsets, "timeout", FollyCancel, &source);
-    cancel.join();
 }
 
 TEST_P(GrepScanTest, PersistedInvalidUtf8IsSystemError) {

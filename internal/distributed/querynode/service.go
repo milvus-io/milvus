@@ -143,7 +143,7 @@ func (s *Server) init() error {
 	}
 	s.serverID.Store(s.querynode.GetNodeID())
 
-	// Initialize MixCoord for QueryView metadata loading.
+	// Initialize the client used by QueryView metadata loading.
 	s.initMixCoord()
 
 	return nil

@@ -29,9 +29,6 @@ import (
 // Keep the real config store and waiter; replace persistence and node reports.
 func newHandoffServer(t *testing.T) (*Server, func(string, int64)) {
 	t.Helper()
-	previousCache := meta.GlobalFailedLoadCache
-	meta.GlobalFailedLoadCache = meta.NewFailedLoadCache()
-	t.Cleanup(func() { meta.GlobalFailedLoadCache = previousCache })
 	for _, patch := range []*mockey.Mocker{
 		mockey.Mock(catalogkv.Catalog.GetCollections).Return(nil, nil).Build(),
 		mockey.Mock(catalogkv.Catalog.GetPartitions).Return(nil, nil).Build(),
@@ -149,9 +146,6 @@ func TestQueryViewDataHandoffCancellationAndRelease(t *testing.T) {
 
 func TestCreatePartitionWaitsForQueryViewConfig(t *testing.T) {
 	s, up := newHandoffServer(t)
-	previous := meta.GlobalFailedLoadCache
-	meta.GlobalFailedLoadCache = meta.NewFailedLoadCache()
-	t.Cleanup(func() { meta.GlobalFailedLoadCache = previous })
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	applied := make(chan struct{}, 1)

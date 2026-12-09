@@ -18,6 +18,7 @@ package accesslog
 
 import (
 	"context"
+	"net/http"
 	"os"
 	"path"
 	"strings"
@@ -28,9 +29,8 @@ import (
 	"github.com/minio/minio-go/v7/pkg/credentials"
 
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
-	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
-	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 )
 
 type config struct {
@@ -100,59 +100,42 @@ func NewMinioHandler(ctx context.Context, cfg *paramtable.MinioConfig, rootPath 
 }
 
 func newMinioClient(ctx context.Context, cfg config) (*minio.Client, error) {
-	var creds *credentials.Credentials
-	if cfg.useIAM {
-		creds = credentials.NewIAM(cfg.iamEndpoint)
-	} else {
-		creds = credentials.NewStaticV4(cfg.accessKeyID, cfg.secretAccessKeyID, "")
-	}
-
 	// We must set the cert path by os environment variable "SSL_CERT_FILE",
 	// because the minio.DefaultTransport() need this path to read the file content,
 	// we shouldn't read this file by ourself.
 	if cfg.useSSL && len(cfg.sslCACert) > 0 {
-		err := os.Setenv("SSL_CERT_FILE", cfg.sslCACert)
-		if err != nil {
+		if err := os.Setenv("SSL_CERT_FILE", cfg.sslCACert); err != nil {
 			return nil, err
 		}
 	}
 
-	minioClient, err := minio.New(cfg.address, &minio.Options{
-		Creds:  creds,
-		Secure: cfg.useSSL,
-	})
-	// options nil or invalid formatted endpoint, don't need to retry
-	if err != nil {
-		return nil, err
-	}
-
-	var bucketExists bool
-	// check valid in first query
-	checkBucketFn := func() error {
-		bucketExists, err = minioClient.BucketExists(ctx, cfg.bucketName)
+	return objectstorage.InitMinioClientWithBucketCheck(ctx, objectstorage.MinioBucketCheckOptions{
+		BucketName:    cfg.bucketName,
+		CreateBucket:  cfg.createBucket,
+		UseIAM:        cfg.useIAM,
+		RetryAttempts: CheckBucketRetryAttempts,
+	}, func() (*minio.Client, *http.Transport, error) {
+		var creds *credentials.Credentials
+		if cfg.useIAM {
+			creds = credentials.NewIAM(cfg.iamEndpoint)
+		} else {
+			creds = credentials.NewStaticV4(cfg.accessKeyID, cfg.secretAccessKeyID, "")
+		}
+		tr, err := minio.DefaultTransport(cfg.useSSL)
 		if err != nil {
-			mlog.Warn(context.TODO(), "failed to check blob bucket exist", mlog.String("bucket", cfg.bucketName), mlog.Err(err))
-			return err
+			return nil, nil, err
 		}
-		if !bucketExists {
-			if cfg.createBucket {
-				mlog.Info(context.TODO(), "blob bucket not exist, create bucket.", mlog.String("bucket name", cfg.bucketName))
-				err := minioClient.MakeBucket(ctx, cfg.bucketName, minio.MakeBucketOptions{})
-				if err != nil {
-					mlog.Warn(context.TODO(), "failed to create blob bucket", mlog.String("bucket", cfg.bucketName), mlog.Err(err))
-					return err
-				}
-			} else {
-				return merr.WrapErrParameterInvalidMsg("bucket %s not Existed", cfg.bucketName)
-			}
+		client, err := minio.New(cfg.address, &minio.Options{
+			Creds:     creds,
+			Secure:    cfg.useSSL,
+			Transport: tr,
+		})
+		if err != nil {
+			tr.CloseIdleConnections()
+			return nil, nil, err
 		}
-		return nil
-	}
-	err = retry.Do(ctx, checkBucketFn, retry.Attempts(CheckBucketRetryAttempts))
-	if err != nil {
-		return nil, err
-	}
-	return minioClient, nil
+		return client, tr, nil
+	})
 }
 
 func (c *minioHandler) scheduler() {

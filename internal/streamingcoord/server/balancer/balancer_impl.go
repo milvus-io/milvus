@@ -26,8 +26,6 @@ import (
 )
 
 const (
-	versionChecker260 = "<2.6.0-dev"
-	versionChecker265 = "<2.6.6-dev"
 	versionChecker300 = "<3.0.0-beta"
 )
 
@@ -66,12 +64,11 @@ func RecoverBalancer(
 		primaryRGChangedCh:     make(chan struct{}, 1),
 	}
 	b.SetLogger(logger)
-	ready260Future, err := b.checkIfAllNodeGreaterThan260AndWatch(ctx)
-	if err != nil {
+	if err := manager.MarkStreamingHasEnabled(ctx); err != nil {
 		return nil, err
 	}
 	b.watchPrimaryResourceGroupChanges()
-	go b.execute(ready260Future)
+	go b.execute()
 	return b, nil
 }
 
@@ -189,28 +186,11 @@ func (b *balancerImpl) GetLatestWALLocated(ctx context.Context, pchannel string)
 	return b.channelMetaManager.GetLatestWALLocated(ctx, pchannel)
 }
 
-// WaitUntilWALbasedDDLReady waits until the WAL based DDL is ready.
-func (b *balancerImpl) WaitUntilWALbasedDDLReady(ctx context.Context) error {
-	if b.channelMetaManager.IsStreamingVersionAtLeast(channel.StreamingVersion265) {
-		return nil
-	}
-	if err := b.channelMetaManager.WaitUntilStreamingEnabled(ctx); err != nil {
-		return err
-	}
-	if err := b.blockUntilRoleGreaterThanVersion(ctx, typeutil.StreamingNodeRole, versionChecker265); err != nil {
-		return err
-	}
-	return b.channelMetaManager.MarkStreamingVersion(ctx, channel.StreamingVersion265)
-}
-
 // WaitUntilSchemaDropReady waits until every Proxy can attach schema version
 // to insert messages, so schema-drop DDL cannot race with legacy writes.
 func (b *balancerImpl) WaitUntilSchemaDropReady(ctx context.Context) error {
 	if b.channelMetaManager.IsStreamingVersionAtLeast(channel.StreamingVersion300) {
 		return nil
-	}
-	if err := b.WaitUntilWALbasedDDLReady(ctx); err != nil {
-		return err
 	}
 	if err := b.blockUntilRoleGreaterThanVersion(ctx, typeutil.ProxyRole, versionChecker300); err != nil {
 		return err
@@ -323,7 +303,7 @@ func (b *balancerImpl) Close() {
 }
 
 // execute the balancer.
-func (b *balancerImpl) execute(ready260Future *syncutil.Future[error]) {
+func (b *balancerImpl) execute() {
 	b.Logger().Info(b.backgroundTaskNotifier.Context(), "balancer start to execute")
 	defer func() {
 		b.backgroundTaskNotifier.Finish(struct{}{})
@@ -352,11 +332,6 @@ func (b *balancerImpl) execute(ready260Future *syncutil.Future[error]) {
 		// Wait for next balance trigger.
 		// Maybe trigger by timer or by request.
 		nextTimer, nextBalanceInterval := balanceTimer.NextTimer()
-		var ready260 <-chan struct{}
-		if ready260Future != nil {
-			ready260 = ready260Future.Done()
-		}
-
 		b.Logger().Info(b.backgroundTaskNotifier.Context(), "balance wait", mlog.Duration("nextBalanceInterval", nextBalanceInterval))
 		select {
 		case <-b.backgroundTaskNotifier.Context().Done():
@@ -364,13 +339,6 @@ func (b *balancerImpl) execute(ready260Future *syncutil.Future[error]) {
 		case newReq := <-b.reqCh:
 			newReq.apply(b)
 			b.applyAllRequest()
-		case <-ready260:
-			if err := ready260Future.Get(); err != nil {
-				b.Logger().Warn(b.backgroundTaskNotifier.Context(), "fail to block until all node is greater than 2.6.0", mlog.Err(err))
-				return
-			}
-			b.Logger().Info(b.backgroundTaskNotifier.Context(), "all nodes is greater than 2.6.0, start to open read-write wal")
-			ready260Future = nil
 		case <-nextTimer:
 			// balance triggered by timer.
 		case _, ok := <-nodeChanged:
@@ -413,71 +381,6 @@ func (b *balancerImpl) execute(ready260Future *syncutil.Future[error]) {
 	}
 }
 
-// checkIfAllNodeGreaterThan260AndWatch check if all node is greater than 2.6.0.
-// It will return a future if there's any node with version < 2.6.0,
-// and the future will be set when the all node version is greater than 2.6.0.
-func (b *balancerImpl) checkIfAllNodeGreaterThan260AndWatch(ctx context.Context) (*syncutil.Future[error], error) {
-	f := syncutil.NewFuture[error]()
-	if b.channelMetaManager.IsStreamingEnabledOnce() {
-		// Once the streaming is enabled, we can not check the node version anymore.
-		// because the first channel-assignment is generated after the old node is down.
-		return nil, nil
-	}
-
-	if greaterThan260, err := b.checkIfAllNodeGreaterThan260(ctx); err != nil || greaterThan260 {
-		return nil, err
-	}
-	go func() {
-		err := b.blockUntilAllNodeIsGreaterThan260AtBackground(ctx)
-		f.Set(err)
-	}()
-	return f, nil
-}
-
-// checkIfAllNodeGreaterThan260 check if all node is greater than 2.6.0.
-func (b *balancerImpl) checkIfAllNodeGreaterThan260(ctx context.Context) (bool, error) {
-	expectedRoles := []string{typeutil.ProxyRole, typeutil.DataNodeRole, typeutil.QueryNodeRole}
-	for _, role := range expectedRoles {
-		if greaterThan260, err := b.checkIfRoleGreaterThan260(ctx, role); err != nil || !greaterThan260 {
-			return greaterThan260, err
-		}
-	}
-	b.Logger().Info(ctx, "all nodes is greater than 2.6.0 when checking")
-	return true, b.channelMetaManager.MarkStreamingHasEnabled(ctx)
-}
-
-// checkIfRoleGreaterThan260 check if the role is greater than 2.6.0.
-func (b *balancerImpl) checkIfRoleGreaterThan260(ctx context.Context, role string) (bool, error) {
-	logger := b.Logger().With(mlog.String("role", role))
-	rb := resolver.NewSessionBuilder(resource.Resource().ETCD(),
-		discoverer.OptSDPrefix(sessionutil.GetSessionPrefixByRole(role)),
-		discoverer.OptSDVersionRange(versionChecker260))
-	defer rb.Close()
-
-	r := rb.Resolver()
-	state, err := r.GetLatestState(ctx)
-	if err != nil {
-		logger.Warn(ctx, "fail to get latest state", mlog.Err(err))
-		return false, err
-	}
-	if len(state.Sessions()) > 0 {
-		logger.Info(ctx, "node is not greater than 2.6.0 when checking", mlog.Int("sessionCount", len(state.Sessions())))
-		return false, nil
-	}
-	return true, nil
-}
-
-// blockUntilAllNodeIsGreaterThan260AtBackground block until all node is greater than 2.6.0 at background.
-func (b *balancerImpl) blockUntilAllNodeIsGreaterThan260AtBackground(ctx context.Context) error {
-	expectedRoles := []string{typeutil.ProxyRole, typeutil.DataNodeRole, typeutil.QueryNodeRole}
-	for _, role := range expectedRoles {
-		if err := b.blockUntilRoleGreaterThanVersion(ctx, role, versionChecker260); err != nil {
-			return err
-		}
-	}
-	return b.channelMetaManager.MarkStreamingHasEnabled(ctx)
-}
-
 // blockUntilExpectedInitialStreamingNodeNumReached block until the expected initial streaming node number is reached.
 func (b *balancerImpl) blockUntilExpectedInitialStreamingNodeNumReached(ctx context.Context) error {
 	if b.channelMetaManager.IsStreamingEnabledOnce() {
@@ -517,7 +420,6 @@ func (b *balancerImpl) blockUntilExpectedInitialStreamingNodeNumReached(ctx cont
 func (b *balancerImpl) blockUntilRoleGreaterThanVersion(ctx context.Context, role string, versionChecker string) error {
 	logger := b.Logger().With(mlog.String("role", role))
 	logger.Info(ctx, "start to wait that the nodes is greater than version", mlog.String("version", versionChecker))
-	// Check if there's any proxy or data node with version < 2.6.0.
 	rb := resolver.NewSessionBuilder(resource.Resource().ETCD(),
 		discoverer.OptSDPrefix(sessionutil.GetSessionPrefixByRole(role)),
 		discoverer.OptSDVersionRange(versionChecker))

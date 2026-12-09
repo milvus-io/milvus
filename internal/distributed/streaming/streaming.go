@@ -184,9 +184,6 @@ type WALAccesser interface {
 	// SchemaClient returns schema access backed by streaming discovery.
 	SchemaClient() SchemaClient
 
-	// ForwardService returns the forward service of the wal.
-	ForwardService() ForwardService
-
 	// Replicate returns the replicate service of the wal.
 	Replicate() ReplicateService
 

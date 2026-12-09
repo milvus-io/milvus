@@ -2123,7 +2123,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                        milvus::OpContext* op_ctx,
                        bool is_replace,
                        StagedStateCommitter& committer,
-                       const std::unordered_set<FieldId>& index_raw_fields);
+                       const std::unordered_set<FieldId>& skip_raw_fields);
 
     void
     InitTextLobPaths(const std::string& manifest_path,

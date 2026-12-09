@@ -631,6 +631,10 @@ func (suite *ServiceSuite) TestUnsubDmChannels_Normal() {
 	}
 
 	status, err := suite.node.UnsubDmChannel(ctx, req)
+	suite.Require().NoError(merr.CheckRPCCall(status, err))
+	_, exists := suite.node.delegators.Get(suite.vchannel)
+	suite.False(exists)
+	status, err = suite.node.UnsubDmChannel(ctx, req)
 	suite.NoError(merr.CheckRPCCall(status, err))
 }
 

@@ -228,6 +228,9 @@ func (p *ProduceServer) validateMessage(msg message.MutableMessage) error {
 	if message.IsChunkedPayload(msg) {
 		return status.NewInvalidArgument("message properties must not carry the reserved WAL chunk markers")
 	}
+	if err := message.ValidateMessageFrame(msg); err != nil {
+		return status.NewInvalidArgument("%s", err)
+	}
 	return nil
 }
 

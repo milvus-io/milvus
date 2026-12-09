@@ -16,10 +16,4 @@
 
 package meta
 
-const (
-	RoundRobinBalancerName        = "RoundRobinBalancer"
-	RowCountBasedBalancerName     = "RowCountBasedBalancer"
-	ScoreBasedBalancerName        = "ScoreBasedBalancer"
-	MultiTargetBalancerName       = "MultipleTargetBalancer"
-	ChannelLevelScoreBalancerName = "ChannelLevelScoreBalancer"
-)
+const ChannelLevelScoreBalancerName = "ChannelLevelScoreBalancer"
