@@ -865,7 +865,7 @@ func (m *Manager) prepareReady(ctx context.Context, key qviews.QueryViewKey, onR
 	return m.prepareViewRef(ctx, key, ref, runtime, onReady)
 }
 
-func TestFailedCaptureRetainsRequiredShardVersionUntilRetry(t *testing.T) {
+func TestFailedReplicaCaptureRetainsSealedAssignments(t *testing.T) {
 	scheduler := &capturedNodeScheduler{}
 	dispatcher := NewDispatcher(1)
 	defer dispatcher.Close()
@@ -879,5 +879,34 @@ func TestFailedCaptureRetainsRequiredShardVersionUntilRetry(t *testing.T) {
 	require.True(t, errors.Is(scheduler.task.Execute(t.Context()), nodescheduler.ErrDelay))
 	floor, ok := manager.OldestDataVersion()
 	require.True(t, ok)
-	require.EqualValues(t, 10, floor.StreamingVersion)
+	require.Equal(t, qviews.DataVersion{}, floor)
+}
+
+func TestOldestDataVersionDuringReplicaPreparation(t *testing.T) {
+	var manager *Manager
+	_, ok := manager.OldestDataVersion()
+	require.False(t, ok)
+
+	scheduler := &capturedNodeScheduler{}
+	manager = NewManager(Config{Scheduler: scheduler, CaptureView: func(context.Context, *viewpb.QueryViewMeta, func(walview.VChannelWALView)) error {
+		t.Fatal("retained runtime unexpectedly rebuilt")
+		return nil
+	}})
+	manager.runtime = NewQueryRuntime()
+	defer manager.Close()
+	require.NoError(t, manager.runtime.Initialize(t.Context(), walview.VChannelWALView{}))
+
+	meta, key := testManagerQueryViewMetaAndKey(13)
+	meta.RequiredStreamingVersion = 10
+	manager.AcquireLocked(snview.AcquireResource{Key: key, Meta: meta, OnReady: func() {}}, nil)
+	other, otherKey := testManagerQueryViewMetaAndKey(14)
+	manager.AcquireLocked(snview.AcquireResource{Key: otherKey, Meta: other}, nil)
+	floor, ok := manager.OldestDataVersion()
+	require.True(t, ok)
+	require.Equal(t, qviews.DataVersion{}, floor)
+
+	require.NoError(t, scheduler.task.Execute(t.Context()))
+	floor, ok = manager.OldestDataVersion()
+	require.True(t, ok)
+	require.Equal(t, key.QueryViewVersion.DataVersion, floor)
 }

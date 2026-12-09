@@ -25,9 +25,10 @@ func TestQueryRuntimeAdvanceRejectsNonMonotonicWatermark(t *testing.T) {
 	})
 }
 
-func TestQueryRuntimeCloseRejectsLiveEvents(t *testing.T) {
+func TestClosedQueryRuntimeRejectsInitializationAndLiveEvents(t *testing.T) {
 	runtime := NewQueryRuntime(&recordingModule{})
 	runtime.Close()
+	require.ErrorIs(t, runtime.Initialize(t.Context(), walview.VChannelWALView{}), context.Canceled)
 	require.False(t, runtime.ObserveEvent(context.Background(), walview.VChannelResourceEvent{}))
 }
 
@@ -268,15 +269,11 @@ func TestQueryRuntimeCancelBlockedObserver(t *testing.T) {
 	require.Len(t, runtime.pending, 1)
 }
 
-func TestCanceledInitializationKeepsCapturedWatermark(t *testing.T) {
+func TestCanceledInitializationLeavesRuntimeUnprepared(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	runtime := NewQueryRuntime()
 	defer runtime.Close()
-	covered := qviews.DataVersion{StreamingVersion: 10}
-	view := walview.VChannelWALView{CoveredDataVersion: func() (qviews.DataVersion, bool) { return covered, true }}
-	require.ErrorIs(t, runtime.Initialize(ctx, view), context.Canceled)
-	floor, ok := runtime.CoveredDataVersion()
-	require.True(t, ok)
-	require.Equal(t, covered, floor)
+	require.ErrorIs(t, runtime.Initialize(ctx, walview.VChannelWALView{}), context.Canceled)
+	require.ErrorIs(t, runtime.PrepareQueryViewForVersion(t.Context(), 10), context.Canceled)
 }

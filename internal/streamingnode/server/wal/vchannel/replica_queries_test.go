@@ -816,6 +816,14 @@ func TestPinnedReplicaTailRetainsSegmentTombstone(t *testing.T) {
 	check(tail)
 }
 
+type segmentCleanupObserver func()
+
+func (notify segmentCleanupObserver) NotifyModuleUpdated(name moduleapi.ModuleName) {
+	if name == moduleapi.ModuleNameSegment {
+		notify()
+	}
+}
+
 func TestReplicaSealRetentionDuringCaptureAndRuntimeReuse(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -871,7 +879,16 @@ func TestReplicaSealRetentionDuringCaptureAndRuntimeReuse(t *testing.T) {
 				},
 			})
 			q.active.Insert("v1", &queryChannel{resources: mgr, refs: make(map[qviews.QueryViewKey]*snview.AcquireResource)})
-			writer, err := NewPChannelRecoveryManager(PChannelManagerConfig{PChannel: "p", QueryRetention: q, VChannelMetas: map[string]*streamingpb.VChannelMeta{"v1": vc}, Segments: map[int64]*streamingpb.SegmentAssignmentMeta{100: sealed}})
+			var notifiedVersion atomic.Int64
+			onCleanup := segmentCleanupObserver(func() {
+				floor, _ := q.OldestDataVersion("v1")
+				notifiedVersion.Store(floor.StreamingVersion)
+			})
+			writer, err := NewPChannelRecoveryManager(PChannelManagerConfig{
+				PChannel: "p", QueryRetention: q, Runtime: moduleapi.Runtime{Notifier: onCleanup},
+				VChannelMetas: map[string]*streamingpb.VChannelMeta{"v1": vc},
+				Segments:      map[int64]*streamingpb.SegmentAssignmentMeta{100: sealed},
+			})
 			require.NoError(t, err)
 			defer writer.Close()
 			detach := q.BindWriter(writer)
@@ -899,7 +916,7 @@ func TestReplicaSealRetentionDuringCaptureAndRuntimeReuse(t *testing.T) {
 				t.Helper()
 				floor, ok := q.OldestDataVersion("v1")
 				require.True(t, ok)
-				require.EqualValues(t, 10, floor.StreamingVersion)
+				require.Equal(t, qviews.DataVersion{}, floor)
 				require.Empty(t, writer.ConsumeCleanupSnapshots(cleanup))
 				require.Zero(t, writer.Module("v1").vchannelView.SegmentDataVersionSummary())
 			}
@@ -909,6 +926,7 @@ func TestReplicaSealRetentionDuringCaptureAndRuntimeReuse(t *testing.T) {
 			assertHeld()
 			cancel()
 			expectReplicaAdmission(t, next, true)
+			require.Equal(t, tc.target, notifiedVersion.Load(), "Ready must wake cleanup with the prepared watermark")
 			covered, ok := q.OldestDataVersion("v1")
 			require.True(t, ok)
 			require.Equal(t, tc.target, covered.StreamingVersion)
