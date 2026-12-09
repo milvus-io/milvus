@@ -355,16 +355,7 @@ var (
 			nodeIDLabelName,
 		})
 
-	QueryNodeSearchGroupNQ = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Namespace: milvusNamespace,
-			Subsystem: typeutil.QueryNodeRole,
-			Name:      "search_group_nq",
-			Help:      "the number of queries of each grouped search task",
-			Buckets:   buckets,
-		}, []string{
-			nodeIDLabelName,
-		})
+	QueryNodeSearchGroupNQ = QueryNodeSQScheduler.SearchGroupNQ
 
 	QueryNodeSearchNQ = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
@@ -412,16 +403,7 @@ var (
 			fieldIDLabelName,
 		})
 
-	QueryNodeSearchGroupSize = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Namespace: milvusNamespace,
-			Subsystem: typeutil.QueryNodeRole,
-			Name:      "search_group_size",
-			Help:      "the number of tasks of each grouped search task",
-			Buckets:   buckets,
-		}, []string{
-			nodeIDLabelName,
-		})
+	QueryNodeSearchGroupSize = QueryNodeSQScheduler.SearchGroupSize
 
 	QueryNodeSearchHitSegmentNum = newCollectionHistogramVec(
 		prometheus.HistogramOpts{
@@ -1004,9 +986,8 @@ func RegisterQueryNode(registry *prometheus.Registry) {
 	registry.MustRegister(QueryNodeReadTaskExecuteDuration)
 	registry.MustRegister(QueryNodeReadTaskConcurrency)
 	registry.MustRegister(QueryNodeEstimateCPUUsage)
-	registry.MustRegister(QueryNodeSearchGroupNQ)
+	QueryNodeSQScheduler.register(registry)
 	registry.MustRegister(QueryNodeSearchNQ)
-	registry.MustRegister(QueryNodeSearchGroupSize)
 	registry.MustRegister(QueryNodeEvictedReadReqCount)
 	registry.MustRegister(QueryNodeSearchGroupTopK)
 	registry.MustRegister(QueryNodeSearchTopK)
