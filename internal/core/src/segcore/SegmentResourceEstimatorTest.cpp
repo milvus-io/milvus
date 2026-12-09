@@ -518,6 +518,75 @@ TEST_F(SegmentResourceEstimatorTest,
     }
 }
 
+TEST_F(SegmentResourceEstimatorTest,
+       NumericGroupMatchRequiresAllProjectionFields) {
+    for (const bool field_keyed : {false, true}) {
+        proto::cgo::BatchLoadResourceRequest request;
+        auto* input = AddFieldSegment(request, proto::schema::Int64, 4096);
+        auto* pk = input->mutable_schema()->mutable_fields(0);
+        pk->set_name("pk");
+        pk->set_is_primary_key(true);
+        auto* field = input->mutable_schema()->add_fields();
+        field->set_fieldid(101);
+        field->set_name("other");
+        field->set_data_type(proto::schema::Int64);
+        auto* selected = input->mutable_fields(0);
+        if (!field_keyed) {
+            selected->set_fieldid(7);
+            selected->add_child_fields(100);
+        }
+        auto* collision = input->add_fields();
+        collision->set_fieldid(0);
+        collision->add_binlogs()->set_memory_size(8);
+        if (!field_keyed) {
+            collision->add_child_fields(101);
+        }
+        const auto schema = Schema::ParseFrom(input->schema());
+        const auto layout = std::make_shared<const SealedFieldLayout>(
+            schema, LoadScope::FromLegacySchema(*schema));
+        proto::segcore::SegmentLoadInfo info;
+        SegmentLoadInfo target(info, layout);
+        LoadDiff diff;
+        diff.column_groups_to_load.emplace_back(
+            0, std::vector<FieldId>{FieldId(100)});
+        auto result = EstimateLoadDiffResources(request, target, diff, layout);
+        EXPECT_EQ(result.added_memory_bytes, 4096);
+        EXPECT_EQ(result.resources.max_memory_bytes(), 8192);
+        if (!field_keyed) {
+            // A partial match must not bypass the membership fallback either.
+            diff.column_groups_to_load[0].second.push_back(FieldId(101));
+            result = EstimateLoadDiffResources(request, target, diff, layout);
+            EXPECT_EQ(result.added_memory_bytes, 4104);
+        }
+    }
+}
+
+TEST_F(SegmentResourceEstimatorTest, NegativeIndexSizeRejectedAtCBoundary) {
+    proto::cgo::BatchLoadResourceRequest request;
+    auto* input = AddFieldSegment(request, proto::schema::Int64, 0);
+    auto* index = input->add_indexes();
+    *index->mutable_field() = input->schema().fields(0);
+    index->add_index_files("/must/not/read/index");
+    index->set_index_file_size(-1);
+    index->set_num_rows(10);
+    (*index->mutable_index_params())["index_type"] = "INVERTED";
+    (*index->mutable_index_params())["scalar_index_engine_version"] = "3";
+    const auto serialized = request.SerializeAsString();
+    auto* output = CreateProtoLayout();
+    const auto status = EstimateSegmentResourcesFromSerializedInfo(
+        reinterpret_cast<const uint8_t*>(serialized.data()),
+        serialized.size(),
+        output);
+    EXPECT_NE(status.error_code, 0);
+    if (status.error_msg != nullptr) {
+        EXPECT_NE(std::string(status.error_msg)
+                      .find("negative field resource metadata"),
+                  std::string::npos);
+        free(const_cast<char*>(status.error_msg));
+    }
+    ReleaseProtoLayout(output);
+}
+
 TEST_F(SegmentResourceEstimatorTest, GroupLookupKeepsFirstDescriptor) {
     proto::cgo::BatchLoadResourceRequest request;
     auto* input = AddFieldSegment(request, proto::schema::Int64, 4096);
@@ -525,6 +594,7 @@ TEST_F(SegmentResourceEstimatorTest, GroupLookupKeepsFirstDescriptor) {
     pk->set_name("pk");
     pk->set_is_primary_key(true);
     input->mutable_fields(0)->set_fieldid(7);
+    input->mutable_fields(0)->add_child_fields(100);
     const auto schema = Schema::ParseFrom(input->schema());
     const auto layout = std::make_shared<const SealedFieldLayout>(
         schema, LoadScope::FromLegacySchema(*schema));
@@ -535,6 +605,7 @@ TEST_F(SegmentResourceEstimatorTest, GroupLookupKeepsFirstDescriptor) {
                                             std::vector<FieldId>{FieldId(100)});
     auto* duplicate = input->add_fields();
     duplicate->set_fieldid(7);
+    duplicate->add_child_fields(100);
     duplicate->add_binlogs()->set_memory_size(8192);
     for (const bool mmap : {false, true}) {
         request.set_mmap_scalar_field(mmap);
