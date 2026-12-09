@@ -44,15 +44,62 @@ type SQMeta struct {
 
 // A handle owns the input and intermediate resources of one logical RPC.
 type SQHandle struct {
-	rank       uint64 // assigned on first successful admission under scheduler.mu
-	scheduler  *SQScheduler
-	ctx        context.Context
-	cancel     context.CancelCauseFunc
-	meta       SQMeta
-	mu         sync.Mutex
-	closed     bool
-	releases   []func()
-	stageReady chan struct{} // guarded by scheduler.mu
+	rank      uint64 // assigned on first successful admission under scheduler.mu
+	scheduler *SQScheduler
+	ctx       context.Context
+	cancel    context.CancelCauseFunc
+	meta      SQMeta
+	mu        sync.Mutex
+	closed    bool
+	releases  []func()
+	// Initial admission and dispatch state, guarded by scheduler.mu.
+	stageReady   chan struct{}
+	queueExpires time.Time
+	queueTimer   *time.Timer
+	dispatched   bool
+	initialReqs  []*stageRequest
+}
+
+func (h *SQHandle) startQueueBudget(requests []*stageRequest, now time.Time) {
+	expires := queueDeadline(h.ctx, now)
+	if expires.IsZero() {
+		return
+	}
+	h.initialReqs = requests
+	if !h.hasPendingInitial() {
+		h.initialReqs = nil
+		return
+	}
+	h.queueExpires = expires
+	h.queueTimer = time.AfterFunc(time.Until(expires), func() {
+		select {
+		case h.scheduler.expired <- h:
+		case <-h.scheduler.stop:
+		}
+	})
+}
+
+func (h *SQHandle) hasPendingInitial() bool {
+	for _, r := range h.initialReqs {
+		if r.pending > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *SQHandle) clearQueueBudget() {
+	if h.queueTimer != nil {
+		h.queueTimer.Stop()
+		h.queueTimer = nil
+	}
+	h.queueExpires = time.Time{}
+	h.initialReqs = nil
+}
+
+func (h *SQHandle) markDispatched() {
+	h.dispatched = true
+	h.clearQueueBudget()
 }
 
 func (s *SQScheduler) BeginSQ(ctx context.Context, in SQInput[SQMeta]) (SQOutput[*SQHandle], error) {
@@ -122,6 +169,7 @@ func (h *SQHandle) Close() {
 		releases[i]()
 	}
 	h.scheduler.mu.Lock()
+	h.clearQueueBudget()
 	delete(h.scheduler.handles, h)
 	h.scheduler.observeHandles()
 	h.scheduler.mu.Unlock()

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
@@ -20,6 +21,8 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 type indexedSegment struct {
@@ -147,6 +150,89 @@ func TestSQMergedExportFailsOnlyItsHandle(t *testing.T) {
 	}
 	require.Same(t, failure, results[0].err)
 	require.NoError(t, results[1].err)
+}
+
+func TestSQMergedFollowerQueueBudget(t *testing.T) {
+	setExecutionSlots(t, "1")
+	cfg := &paramtable.Get().QueryNodeCfg
+	temporaryConfig(t, &cfg.MaxQueueWaitRatio, "1")
+	temporaryConfig(t, &cfg.MaxQueueWait, "1h")
+	s := NewSQScheduler(722, metrics.QueryNodeSQScheduler)
+	defer s.Close()
+	gate, entered := make(chan struct{}), make(chan int, 1)
+	unblock := sync.OnceFunc(func() { close(gate) })
+	defer unblock()
+	block := launchRead(s, blockingRead(t.Context(), "query", 1, entered, gate))
+	receive(t, entered)
+
+	started := make(chan []*stageTask, 1)
+	drain := make(chan struct{})
+	release := sync.OnceFunc(func() { close(drain) })
+	defer mockey.Mock(scanMergedSegment).To(func(ctx context.Context, members []*stageTask) ([]error, error) {
+		started <- members
+		select {
+		case <-drain:
+			return nil, nil
+		case <-ctx.Done():
+			return nil, context.Cause(ctx)
+		}
+	}).Build().UnPatch()
+	defer release()
+
+	submit := func(requests ...*stageRequest) (*SQHandle, []*stageRequest) {
+		begin, err := s.BeginSQ(t.Context(), SQInput[SQMeta]{})
+		require.NoError(t, err)
+		h := begin.Payload
+		for _, r := range requests {
+			r.ctx = h.ctx
+		}
+		stages, err := s.submitBatch(h, requests)
+		require.NoError(t, err)
+		return h, stages
+	}
+	primary := indexedSearch(t, 1)
+	owner, primaryStage := submit(primary)
+	defer owner.Close()
+	expired, expiredStages := submit(indexedSearch(t, 1), indexedSearch(t, 1))
+	defer expired.Close()
+	// Force dispatch to discover expiry while visiting a matching candidate.
+	// The delayed timer cannot remove the expired siblings before this visit.
+	s.mu.Lock()
+	expired.queueExpires = time.Now()
+	s.mu.Unlock()
+
+	temporaryConfig(t, &cfg.MaxQueueWait, "300ms")
+	full, partial := indexedSearch(t, 1), indexedSearch(t, 1, 2)
+	fullOwner, fullStage := submit(full)
+	defer fullOwner.Close()
+	partialOwner, partialStage := submit(partial)
+	defer partialOwner.Close()
+	unblock()
+	require.NoError(t, receive(t, block))
+	members := receive(t, started)
+	require.Len(t, members, 3)
+	require.Same(t, primary.entries[0], members[0])
+	require.Same(t, full.entries[0], members[1])
+	require.Same(t, partial.entries[0], members[2])
+	for _, stage := range expiredStages {
+		receive(t, stage.done)
+		require.ErrorIs(t, stage.err, merr.ErrServiceTooManyRequests)
+	}
+
+	receive(t, partialStage[0].done)
+	require.ErrorIs(t, partialStage[0].err, merr.ErrServiceTooManyRequests)
+	s.mu.Lock()
+	dispatched, timer := fullOwner.dispatched, fullOwner.queueTimer
+	live := members[0].running.live
+	s.mu.Unlock()
+	require.False(t, dispatched)
+	require.Nil(t, timer)
+	require.Equal(t, 2, live)
+	release()
+	for _, stage := range []*stageRequest{primaryStage[0], fullStage[0]} {
+		receive(t, stage.done)
+		require.NoError(t, stage.err)
+	}
 }
 
 func TestSQMergeIndexSteadyStateAllocs(t *testing.T) {

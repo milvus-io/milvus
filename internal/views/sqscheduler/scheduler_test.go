@@ -195,14 +195,96 @@ func TestSQSchedulerPartialExpiryAndFirstCause(t *testing.T) {
 	temporaryConfig(t, &cfg.MaxQueueWait, "50ms")
 	s := NewSQScheduler(703, metrics.QueryNodeSQScheduler)
 	defer s.Close()
-	started := make(chan int, 2)
-	r := launchRead(s, blockingRead(t.Context(), "search", 2, started, make(chan struct{})))
-	receive(t, started)
-	require.ErrorIs(t, receive(t, r), merr.ErrServiceTooManyRequests)
+	h, err := s.BeginSQ(t.Context(), SQInput[SQMeta]{})
+	require.NoError(t, err)
+	defer h.Payload.Close()
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	started := make(chan int, 16)
+	wide := blockingRead(h.Payload.ctx, "search", 16, started, release)
+	sibling := blockingRead(h.Payload.ctx, "search", 2, make(chan int, 2), closedGate())
+	stages, err := s.submitBatch(h.Payload, []*stageRequest{wide, sibling})
+	require.NoError(t, err)
+	require.Zero(t, receive(t, started))
+
+	// The later handle expires while the wide primary still owns the slot.
+	queued := blockingRead(t.Context(), "query", 1, make(chan int, 1), closedGate())
+	require.ErrorIs(t, s.enqueue(queued), merr.ErrServiceTooManyRequests)
+	unblock()
+	for _, stage := range stages {
+		receive(t, stage.done)
+		require.NoError(t, stage.err)
+	}
+	require.Len(t, started, 15)
 	cause := viewerror.NewViewInvalidated("replaced pinned view")
 	r2 := newStageRequest(t.Context(), "query", 3)
 	r2.visit = func(context.Context, int) error { return cause }
 	require.Same(t, cause, s.enqueue(r2))
+}
+
+func TestSQSchedulerQueueOutcome(t *testing.T) {
+	setExecutionSlots(t, "1")
+	cfg := &paramtable.Get().QueryNodeCfg
+	temporaryConfig(t, &cfg.MaxQueueWaitRatio, "1")
+	s := NewSQScheduler(721, metrics.QueryNodeSQScheduler)
+	defer s.Close()
+	gate, entered := make(chan struct{}), make(chan int, 1)
+	defer close(gate)
+	block := launchRead(s, blockingRead(t.Context(), "query", 1, entered, gate))
+	receive(t, entered)
+
+	for _, tc := range []struct {
+		outcome string
+		cause   error
+	}{
+		{"budget_exhausted", nil},
+		{"shutdown", viewerror.NewOnShutdownError("worker stopped")},
+		{"canceled", context.Canceled},
+		{"deadline", context.DeadlineExceeded},
+		{"failed", viewerror.NewViewInvalidated("view replaced")},
+	} {
+		t.Run(tc.outcome, func(t *testing.T) {
+			wait := "1h"
+			if tc.cause == nil {
+				wait = "50ms"
+			}
+			temporaryConfig(t, &cfg.MaxQueueWait, wait)
+			count := func() uint64 {
+				var sample dto.Metric
+				hist := s.metrics.TaskQueueWait.WithLabelValues(s.nodeLabel(), "search", tc.outcome)
+				require.NoError(t, hist.(prometheus.Metric).Write(&sample))
+				return sample.GetHistogram().GetSampleCount()
+			}
+			before := count()
+			begin, err := s.BeginSQ(t.Context(), SQInput[SQMeta]{})
+			require.NoError(t, err)
+			h := begin.Payload
+			defer h.Close()
+			// The first stage finishes at admission. The two queued siblings
+			// must both receive the handle's expiry notification and cause.
+			stages, err := s.submitBatch(h, []*stageRequest{
+				newStageRequest(h.ctx, "search", 0),
+				newStageRequest(h.ctx, "search", 1),
+				newStageRequest(h.ctx, "search", 2),
+			})
+			require.NoError(t, err)
+			receive(t, stages[0].done)
+			want := tc.cause
+			if want == nil {
+				want = merr.ErrServiceTooManyRequests
+			} else {
+				h.Fail(want)
+			}
+			for _, stage := range stages[1:] {
+				receive(t, stage.done)
+				require.ErrorIs(t, stage.err, want)
+			}
+			require.Equal(t, before+3, count())
+		})
+	}
+	s.Close()
+	require.True(t, viewerror.AsViewError(receive(t, block)).IsOnShutdown())
 }
 
 func TestSQSchedulerBudgetAndGpuSlots(t *testing.T) {
@@ -362,7 +444,7 @@ func TestStageObservationAndHandleClose(t *testing.T) {
 	gate := make(chan struct{})
 	blocker := launchRead(s, blockingRead(t.Context(), "query", 1, entered, gate))
 	receive(t, entered)
-	f, err := submitWork(newStageRequest(h.ctx, "fetch_fields", 3), s, nil, true, false, func(context.Context, int) error { return nil }, emptyValue, nil)
+	f, err := submitWork(newStageRequest(h.ctx, "fetch_fields", 3), s, h, true, false, func(context.Context, int) error { return nil }, emptyValue, nil)
 	require.NoError(t, err)
 	awaitDepth(t, s, 3)
 	h.Close()
@@ -373,7 +455,10 @@ func TestStageObservationAndHandleClose(t *testing.T) {
 	awaitDepth(t, s, 0)
 	close(gate)
 	require.NoError(t, receive(t, blocker))
-	finished, err := submitWork(newStageRequest(t.Context(), "query_reduce", 2), s, nil, true, false, func(context.Context, int) error { return nil }, func() int { return 17 }, nil)
+	next, err := s.BeginSQ(t.Context(), SQInput[SQMeta]{})
+	require.NoError(t, err)
+	defer next.Payload.Close()
+	finished, err := submitWork(newStageRequest(next.Payload.ctx, "query_reduce", 2), s, next.Payload, true, false, func(context.Context, int) error { return nil }, func() int { return 17 }, nil)
 	require.NoError(t, err)
 	out2, err := finished.Await()
 	require.NoError(t, err)
@@ -382,13 +467,21 @@ func TestStageObservationAndHandleClose(t *testing.T) {
 	again, err := finished.Await()
 	require.NoError(t, err)
 	require.Equal(t, out2, again)
+	next.Payload.Close()
 	s.Close()
 	_, err = s.BeginSQ(t.Context(), SQInput[SQMeta]{})
 	require.True(t, viewerror.AsViewError(err).IsOnShutdown())
 }
 
 func (s *SQScheduler) enqueue(r *stageRequest) error {
-	if _, err := s.submitBatch(nil, []*stageRequest{r}); err != nil {
+	begin, err := s.BeginSQ(r.ctx, SQInput[SQMeta]{})
+	if err != nil {
+		return err
+	}
+	h := begin.Payload
+	defer h.Close()
+	r.ctx = h.ctx
+	if _, err := s.submitBatch(h, []*stageRequest{r}); err != nil {
 		return err
 	}
 	<-r.done

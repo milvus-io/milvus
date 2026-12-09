@@ -4,6 +4,7 @@ import "sort"
 
 type signatureBucket struct {
 	first, last *stageRequest
+	cursor      *stageRequest // next group during visitMatches, advanced on removal
 	collision   *signatureBucket
 }
 
@@ -45,6 +46,9 @@ func (idx nqMergeIndex) add(r *stageRequest) {
 func (idx nqMergeIndex) remove(r *stageRequest) {
 	s := r.search
 	b := s.bucket
+	if b.cursor == r {
+		b.cursor = s.next
+	}
 	if s.prev == nil {
 		b.first = s.next
 	} else {
@@ -75,7 +79,7 @@ func (idx nqMergeIndex) remove(r *stageRequest) {
 	}
 }
 
-// visitMatches can unlink the current candidate through visit. It emits its
+// A visit can expire an entire handle and unlink multiple groups. It emits the
 // local ordinal, which can differ from the primary's after segment pruning.
 func (idx nqMergeIndex) visitMatches(head *stageTask, limit int, visit func(*stageTask) bool) int {
 	s := head.request.search
@@ -88,8 +92,10 @@ func (idx nqMergeIndex) visitMatches(head *stageTask, limit int, visit func(*sta
 	}
 	id := read.Segment.ID()
 	visited := 0
-	for r := s.bucket.first; r != nil && visited < limit; {
-		next := r.search.next
+	bucket := s.bucket
+	defer func() { bucket.cursor = nil }()
+	for r := bucket.first; r != nil && visited < limit; r = bucket.cursor {
+		bucket.cursor = r.search.next
 		if r != head.request {
 			visited++
 			i := findSegment(r.search.reads.Segments, head.index, id)
@@ -97,7 +103,6 @@ func (idx nqMergeIndex) visitMatches(head *stageTask, limit int, visit func(*sta
 				return visited
 			}
 		}
-		r = next
 	}
 	return visited
 }

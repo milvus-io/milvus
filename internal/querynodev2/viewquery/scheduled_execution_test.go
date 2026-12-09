@@ -42,7 +42,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
-	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -211,11 +210,7 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 			require.Zero(t, pins.Load())
 			awaitDepth(t, 0)
 		})
-		t.Run("later timeout wakes first scan before native drain", func(t *testing.T) {
-			ratio := cfg.MaxQueueWaitRatio.SwapTempValue("1")
-			defer cfg.MaxQueueWaitRatio.SwapTempValue(ratio)
-			wait := cfg.MaxQueueWait.SwapTempValue("250ms")
-			defer cfg.MaxQueueWait.SwapTempValue(wait)
+		t.Run("caller deadline wakes hybrid search before native drain", func(t *testing.T) {
 			entered := make(chan int64, 1)
 			release := make(chan struct{})
 			unblock := sync.OnceFunc(func() { close(release) })
@@ -226,15 +221,14 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 				return nil, context.Cause(ctx)
 			}).Build().UnPatch()
 			defer unblock()
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
 			req := makeRequest()
 			done := make(chan error, 1)
 			go func() { _, err := server.SearchOnView(ctx, req); done <- err }()
 			require.EqualValues(t, 1, receive(t, entered))
-			require.ErrorIs(t, receive(t, done), merr.ErrServiceTooManyRequests)
-			require.NoError(t, ctx.Err())
-			require.EqualValues(t, 1, pins.Load())
+			require.ErrorIs(t, receive(t, done), context.DeadlineExceeded)
+			require.Eventually(t, func() bool { return pins.Load() == 1 }, 5*time.Second, time.Millisecond)
 			unblock()
 			require.Eventually(t, func() bool { return pins.Load() == 0 }, 5*time.Second, time.Millisecond)
 		})

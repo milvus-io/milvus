@@ -26,6 +26,7 @@ type SQScheduler struct {
 	handles       map[*SQHandle]struct{}
 	slots         executionSlots
 	canceled      chan *stageRequest
+	expired       chan *SQHandle
 	stop          chan struct{}
 	closed        bool
 	wg            sync.WaitGroup
@@ -36,23 +37,22 @@ type SQScheduler struct {
 // A stageRequest tracks one submitted stage or one subscriber awaiting its result.
 type stageRequest struct {
 	queuePosition
-	ctx               context.Context
-	entries           []*stageTask // in stage input order
-	pending           int
-	continuation      bool
-	maxWait           time.Duration
-	enqueued, expires time.Time
-	active            int
-	done              chan struct{}
-	err               error
-	search            *scheduledSearch
-	visit             func(context.Context, int) error
-	observation       SQObservation
-	release           func()
-	owner             *SQHandle
-	result            *stageRequest
-	stopCancel        func() bool
-	timer             *time.Timer
+	ctx          context.Context
+	entries      []*stageTask // in stage input order
+	pending      int
+	continuation bool
+	maxWait      time.Duration
+	enqueued     time.Time
+	active       int
+	done         chan struct{}
+	err          error
+	search       *scheduledSearch
+	visit        func(context.Context, int) error
+	observation  SQObservation
+	release      func()
+	owner        *SQHandle
+	result       *stageRequest
+	stopCancel   func() bool
 
 	gpu bool
 	op  string
@@ -77,6 +77,7 @@ func newSQScheduler(serverID int64, queue pendingQueue, observers *metrics.SQSch
 		requests: make(map[*stageRequest]struct{}),
 		handles:  make(map[*SQHandle]struct{}),
 		canceled: make(chan *stageRequest),
+		expired:  make(chan *SQHandle),
 		stop:     make(chan struct{}),
 		serverID: serverID,
 		metrics:  observers,
@@ -113,6 +114,10 @@ func (s *SQScheduler) cancelLoop() {
 		select {
 		case <-s.stop:
 			return
+		case h := <-s.expired:
+			s.mu.Lock()
+			s.expireQueueBudget(h, time.Now())
+			s.mu.Unlock()
 		case r := <-s.canceled:
 			s.mu.Lock()
 			s.checkExpired(r, time.Now())
@@ -130,8 +135,25 @@ func (s *SQScheduler) checkExpired(r *stageRequest, now time.Time) {
 		s.abort(r, err)
 	} else if deadline, ok := r.ctx.Deadline(); ok && !now.Before(deadline) {
 		s.abort(r, context.DeadlineExceeded)
-	} else if r.pending > 0 && !r.expires.IsZero() && !now.Before(r.expires) {
-		s.abort(r, exhaustedBudget())
+	} else {
+		s.expireQueueBudget(r.owner, now)
+	}
+}
+
+func (s *SQScheduler) expireQueueBudget(h *SQHandle, now time.Time) {
+	if h.dispatched || h.queueExpires.IsZero() || now.Before(h.queueExpires) || !h.hasPendingInitial() {
+		return
+	}
+	err := context.Cause(h.ctx)
+	if err == nil {
+		if deadline, ok := h.ctx.Deadline(); ok && !now.Before(deadline) {
+			err = context.DeadlineExceeded
+		} else {
+			err = exhaustedBudget()
+		}
+	}
+	for _, r := range h.initialReqs {
+		s.abort(r, err)
 	}
 }
 
@@ -165,8 +187,7 @@ func (s *SQScheduler) submitBatch(h *SQHandle, requests []*stageRequest) ([]*sta
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now()
-	ctx := requests[0].ctx // The batch belongs to one operation with one context.
-	err := context.Cause(ctx)
+	err := context.Cause(h.ctx)
 	if err == nil && s.closed {
 		err = viewerror.NewOnShutdownError("QueryView scheduler is closing")
 	}
@@ -175,37 +196,24 @@ func (s *SQScheduler) submitBatch(h *SQHandle, requests []*stageRequest) ([]*sta
 			r.enqueued = now
 			s.observeExit(r, len(r.entries), queueOutcome(err))
 		}
-		if h != nil {
-			err = h.Fail(err)
-		}
-		return nil, err
+		return nil, h.Fail(err)
 	}
-	var deadline time.Time
-	if !requests[0].continuation {
-		deadline = queueDeadline(ctx, now)
+	firstBatch := h.rank == 0
+	if firstBatch {
+		h.rank = s.sequence + 1
 	}
-	stages := requests
-	if h != nil {
-		stages = make([]*stageRequest, len(requests))
-	}
+	stages := make([]*stageRequest, len(requests))
 	for i, r := range requests {
 		s.sequence++
-		r.sequence = s.sequence
-		if h != nil {
-			if h.rank == 0 {
-				h.rank = r.sequence
-			}
-			r.rank = h.rank
-		} else if r.rank == 0 {
-			r.rank = r.sequence
-		}
-		r.enqueued, r.expires = now, deadline
-		if h != nil {
-			r.owner = h
-			r.result = &stageRequest{done: make(chan struct{})}
-			stages[i] = r.result
-		}
+		r.sequence, r.rank = s.sequence, h.rank
+		r.enqueued = now
+		r.owner = h
+		r.result = &stageRequest{done: make(chan struct{})}
+		stages[i] = r.result
 		s.enqueueLocked(r)
+	}
+	if firstBatch && !requests[0].continuation {
+		h.startQueueBudget(requests, now)
 	}
 	s.observeDepth()
 	s.changed.Signal()
@@ -225,9 +233,6 @@ func (s *SQScheduler) enqueueLocked(r *stageRequest) {
 		}
 	}
 	r.stopCancel = context.AfterFunc(r.ctx, notify)
-	if !r.expires.IsZero() {
-		r.timer = time.AfterFunc(time.Until(r.expires), notify)
-	}
 	if r.pending == 0 {
 		s.finish(r)
 	}
@@ -249,9 +254,6 @@ func (s *SQScheduler) finish(r *stageRequest) {
 	if _, ok := s.requests[r]; ok {
 		delete(s.requests, r)
 		r.stopCancel()
-		if r.timer != nil {
-			r.timer.Stop()
-		}
 		if r.release != nil {
 			r.release()
 		}
@@ -270,8 +272,9 @@ func (s *SQScheduler) failStage(r *stageRequest, err error, outcome string) {
 		return
 	}
 	r.err = err
-	if r.ctx.Err() != nil {
-		outcome = queueOutcome(r.ctx.Err())
+	r.owner.clearQueueBudget()
+	if cause := context.Cause(r.ctx); cause != nil {
+		outcome = queueOutcome(cause)
 	}
 	s.removePending(r, outcome)
 	s.changed.Broadcast()
@@ -332,11 +335,16 @@ func (s *SQScheduler) dispatchLoop() {
 		}
 		ctx, cancel := context.WithCancelCause(context.WithoutCancel(r.ctx))
 		task := &physicalTask{members: members, ctx: ctx, cancel: cancel, live: len(members)}
+		r.owner.markDispatched()
 		for _, entry := range members {
 			s.queue.remove(entry)
 			entry.running = task
 			entry.request.active++
 			entry.request.pending--
+			owner := entry.request.owner
+			if owner.queueTimer != nil && !owner.hasPendingInitial() {
+				owner.clearQueueBudget()
+			}
 			s.observeExit(entry.request, 1, "dispatched")
 		}
 		s.observeDepth()
@@ -405,6 +413,7 @@ func (s *SQScheduler) Close() {
 		close(s.stop)
 		cause := viewerror.NewOnShutdownError("QueryView scheduler is closing")
 		for h := range s.handles {
+			h.clearQueueBudget()
 			h.cancel(cause)
 		}
 		for r := range s.requests {

@@ -8,6 +8,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -49,6 +50,8 @@ func (s *SQScheduler) observeExecution(op string, start time.Time) {
 
 func queueOutcome(err error) string {
 	switch {
+	case viewerror.AsViewError(err).IsOnShutdown():
+		return "shutdown"
 	case errors.Is(err, context.Canceled):
 		return "canceled"
 	case errors.Is(err, context.DeadlineExceeded):
@@ -56,6 +59,6 @@ func queueOutcome(err error) string {
 	case errors.Is(err, merr.ErrServiceTooManyRequests):
 		return "budget_exhausted"
 	default:
-		return "shutdown"
+		return "failed"
 	}
 }
