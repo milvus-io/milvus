@@ -4970,9 +4970,13 @@ func TestGarbageCollector_recycleDataViews(t *testing.T) {
 func TestGarbageCollector_recycleUnusedImportV3Prefixes(t *testing.T) {
 	ctx := context.Background()
 	cli := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	sm := snapshot.CreateTestSnapshotMeta(t)
+	t.Cleanup(sm.LoaderCancel)
+	snapshot.InsertTestSnapshot(sm, &datapb.SnapshotInfo{Id: 100, CollectionId: 1}, nil, nil)
 	gc := NewGarbageCollector(meta.NewEmptyTestMeta(), meta.NewMockHandler(), GcOption{
+		SnapshotMeta:     sm,
 		Cli:              cli,
-		MissingTolerance: 0, // freshly written objects are already past tolerance
+		MissingTolerance: time.Hour,
 		ImportJobAlive: func(_ context.Context, jobID int64) bool {
 			return jobID == 43 // job 43 is still alive; job 42 is an orphan
 		},
@@ -4983,6 +4987,24 @@ func TestGarbageCollector_recycleUnusedImportV3Prefixes(t *testing.T) {
 	require.NoError(t, cli.Write(ctx, orphanPath, []byte("orphan")))
 	require.NoError(t, cli.Write(ctx, livePath, []byte("live")))
 
+	recentPath := path.Join(cli.RootPath(), metautil.BuildImportV3JobPath(44), "plans", "latest.pb")
+	require.NoError(t, cli.Write(ctx, recentPath, []byte("recent")))
+	earlierFragment := path.Join(path.Dir(recentPath), "earlier.pb")
+	require.NoError(t, cli.Write(ctx, earlierFragment, nil))
+	invalidPath := path.Join(cli.RootPath(), metautil.ImportV3RootPath, "invalid", "plan.pb")
+	require.NoError(t, cli.Write(ctx, invalidPath, nil))
+	old := time.Now().Add(-2 * time.Hour)
+	for _, file := range []string{orphanPath, livePath, invalidPath, earlierFragment} {
+		require.NoError(t, os.Chtimes(file, old, old))
+	}
+
+	// An object-store error leaves the orphan eligible for the next sweep.
+	removeFailure := mockey.Mock((*storage.LocalChunkManager).RemoveWithPrefix).Return(context.DeadlineExceeded).Build()
+	defer removeFailure.UnPatch()
+	gc.recycleUnusedImportV3Prefixes(ctx)
+	require.FileExists(t, orphanPath)
+	removeFailure.UnPatch()
+
 	// The orphan prefix is removed while the live job's prefix is kept.
 	gc.recycleUnusedImportV3Prefixes(ctx)
 	exist, err := cli.Exist(ctx, orphanPath)
@@ -4991,6 +5013,10 @@ func TestGarbageCollector_recycleUnusedImportV3Prefixes(t *testing.T) {
 	exist, err = cli.Exist(ctx, livePath)
 	require.NoError(t, err)
 	require.True(t, exist)
+
+	require.FileExists(t, recentPath)
+	require.FileExists(t, earlierFragment)
+	require.FileExists(t, invalidPath)
 
 	// A nil importJobAlive disables the scan entirely.
 	gc.Option.ImportJobAlive = nil

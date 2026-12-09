@@ -5,6 +5,7 @@ import (
 	cryptorand "crypto/rand"
 	"encoding/binary"
 	"fmt"
+	"iter"
 	"slices"
 	"strconv"
 	"sync"
@@ -921,6 +922,21 @@ func (sm *SnapshotMeta) ListSnapshots(ctx context.Context, collectionID int64, p
 	})
 
 	return ret, nil
+}
+
+// CollectionSnapshots iterates published snapshot IDs and names under the collection
+// index read lock. Copy the entries before performing storage I/O.
+func (sm *SnapshotMeta) CollectionSnapshots(collectionID int64) iter.Seq2[int64, string] {
+	return func(yield func(int64, string) bool) {
+		sm.collectionIndexMu.RLock()
+		defer sm.collectionIndexMu.RUnlock()
+		ids, _ := sm.CollectionID2Snapshots.Get(collectionID)
+		for id := range ids {
+			if info, ok := sm.SnapshotID2Info.Get(id); ok && !yield(id, info.GetName()) {
+				return
+			}
+		}
+	}
 }
 
 // GetSnapshot returns basic snapshot metadata by name.

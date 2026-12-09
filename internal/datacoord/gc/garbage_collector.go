@@ -820,7 +820,8 @@ func (gc *GarbageCollector) recycleUnusedImportV3Prefixes(ctx context.Context) {
 			continue
 		}
 		prefix := path.Join(gc.Option.Cli.RootPath(), metautil.BuildImportV3JobPath(jobID)) + "/"
-		if err := gc.removeResourcePrefix(ctx, prefix); err != nil {
+		// Import plans and shuffle fragments belong to the job and are never snapshot references.
+		if err := gc.Option.Cli.RemoveWithPrefix(ctx, prefix); err != nil {
 			mlog.Warn(ctx, "remove orphan import v3 prefix failed",
 				mlog.Int64("jobID", jobID), mlog.Err(err))
 			continue
