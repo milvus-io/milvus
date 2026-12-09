@@ -19,6 +19,7 @@ require (
 	github.com/containerd/cgroups/v3 v3.0.3
 	github.com/dave/jennifer v1.7.1
 	github.com/huaweicloud/huaweicloud-sdk-go-v3 v0.1.174
+	github.com/iskorotkov/avro/v2 v2.33.1
 	github.com/jolestar/go-commons-pool/v2 v2.1.2
 	github.com/json-iterator/go v1.1.13-0.20220915233716-71ac16282d12
 	github.com/klauspost/compress v1.18.7

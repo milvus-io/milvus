@@ -14,11 +14,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package snapshotio
+package format
 
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -33,6 +34,8 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -672,4 +675,88 @@ func TestMarshalSegmentManifestStableIndexOrder(t *testing.T) {
 		require.Equal(t, id, text[i].FieldID)
 		require.Equal(t, id, json[i].FieldID)
 	}
+}
+
+func TestMarshalSnapshotMetadataUsesProtoNames(t *testing.T) {
+	data, err := MarshalSnapshotMetadata(&datapb.SnapshotMetadata{
+		FormatVersion: SnapshotFormatVersion,
+		SnapshotInfo:  &datapb.SnapshotInfo{Id: 1, CollectionId: 100, S3Location: "s3://bucket/root/snapshots/100/metadata/1.json"},
+		Collection:    &datapb.CollectionDescription{},
+		ManifestList:  []string{"root/snapshots/100/manifests/1/10.avro"},
+		SegmentIds:    []int64{10},
+		Layout:        datapb.SnapshotLayout_SnapshotLayoutSelfContained,
+	})
+	require.NoError(t, err)
+	var raw map[string]any
+	require.NoError(t, json.Unmarshal(data, &raw))
+	require.Contains(t, raw, "format_version")
+	require.Contains(t, raw, "snapshot_info")
+	require.Contains(t, raw, "manifest_list")
+	require.Contains(t, raw, "segment_ids")
+	require.NotContains(t, raw, "formatVersion")
+	require.NotContains(t, raw, "snapshotInfo")
+	require.NotContains(t, raw, "manifestList")
+}
+
+func TestRebaseSelfContainedBareS3LocationWithFullURIManifestRefs(t *testing.T) {
+	segment := &datapb.SegmentDescription{
+		SegmentId: 10,
+		Binlogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{
+			{LogPath: "s3://bucket/old-root/files/insert_log/100/1/10/1"},
+		}}},
+	}
+	err := RebaseSelfContainedSnapshotSegments(
+		[]*datapb.SegmentDescription{segment},
+		"old-root",
+		"new-root",
+		"old-root/snapshots/100/metadata/1.json",
+	)
+	require.NoError(t, err)
+	require.Equal(t, "new-root/files/insert_log/100/1/10/1", segment.GetBinlogs()[0].GetBinlogs()[0].GetLogPath())
+}
+
+func TestSnapshotFileRefCollectorJSONStatsClassification(t *testing.T) {
+	c := NewSnapshotFileRefCollector(false)
+	c.AddLegacySegment(&datapb.SegmentDescription{
+		SegmentId: 7,
+		JsonKeyIndexFiles: map[int64]*datapb.JsonKeyStats{
+			1: {Files: []string{"root/json-v1"}, JsonKeyStatsDataFormat: 1},
+			2: {Files: []string{"root/json-v2"}, JsonKeyStatsDataFormat: 2},
+		},
+	})
+	got := map[string]SnapshotFileType{}
+	for _, ref := range c.Refs() {
+		got[ref.NormalizedPath] = ref.Type
+	}
+	require.Equal(t, SnapshotFileTypeJSONKeyIndexFile, got["root/json-v1"])
+	require.Equal(t, SnapshotFileTypeJSONStatsFile, got["root/json-v2"])
+}
+
+func TestFilterJSONFlatIndexFiles(t *testing.T) {
+	schema := &schemapb.CollectionSchema{
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 101, DataType: schemapb.DataType_JSON},
+			{FieldID: 102, DataType: schemapb.DataType_VarChar},
+		},
+	}
+	indexes := []*indexpb.IndexInfo{
+		{IndexID: 1, FieldID: 101, IndexParams: []*commonpb.KeyValuePair{{Key: common.JSONCastTypeKey, Value: "json"}}},
+		{IndexID: 2, FieldID: 102, IndexParams: []*commonpb.KeyValuePair{{Key: common.JSONCastTypeKey, Value: "JSON"}}},
+	}
+	seg := &datapb.SegmentDescription{
+		SegmentId: 10,
+		IndexFiles: []*indexpb.IndexFilePathInfo{
+			{IndexID: 1, FieldID: 101, BuildID: 1001},
+			{IndexID: 3, FieldID: 101, BuildID: 1003, IndexParams: []*commonpb.KeyValuePair{{Key: common.JSONCastTypeKey, Value: "23"}}},
+			{IndexID: 2, FieldID: 102, BuildID: 1002, IndexParams: []*commonpb.KeyValuePair{{Key: common.JSONCastTypeKey, Value: "JSON"}}},
+			{IndexID: 4, FieldID: 101, BuildID: 1004, IndexParams: []*commonpb.KeyValuePair{{Key: common.JSONCastTypeKey, Value: "VARCHAR"}}},
+		},
+	}
+	filtered, remaining, retired := FilterJSONFlatIndexFiles(schema, indexes, []*datapb.SegmentDescription{seg, nil}, []int64{1001, 1002, 1003, 1004})
+	require.Len(t, filtered, 2)
+	require.Nil(t, filtered[1])
+	require.Len(t, seg.GetIndexFiles(), 4, "input segment must not be mutated")
+	require.Len(t, filtered[0].GetIndexFiles(), 2)
+	require.Equal(t, []int64{1002, 1004}, remaining)
+	require.Equal(t, []int64{1001, 1003}, retired)
 }

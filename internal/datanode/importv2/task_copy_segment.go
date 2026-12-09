@@ -29,6 +29,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	objectstore "github.com/milvus-io/milvus/pkg/v3/objectstorage/store"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
@@ -56,7 +57,7 @@ type CopySegmentTask struct {
 	sourceCM            storage.ChunkManager
 	targetCM            storage.ChunkManager
 	sourceStorageConfig *indexpb.StorageConfig
-	copier              storage.CrossBucketCopier
+	targetStore         objectstore.ObjectStore
 	sourceBucket        string
 	targetBucket        string
 	copyPermits         chan struct{}
@@ -73,7 +74,7 @@ func NewCopySegmentTask(
 	sourceCM storage.ChunkManager,
 	targetCM storage.ChunkManager,
 	sourceStorageConfig *indexpb.StorageConfig,
-	copier storage.CrossBucketCopier,
+	targetStore objectstore.ObjectStore,
 	sourceBucket string,
 	targetBucket string,
 	resource taskcommon.Resource,
@@ -132,7 +133,7 @@ func NewCopySegmentTask(
 		sourceCM:            sourceCM,
 		targetCM:            targetCM,
 		sourceStorageConfig: sourceStorageConfig,
-		copier:              copier,
+		targetStore:         targetStore,
 		copyPermits:         copyPermits,
 		sourceBucket:        sourceBucket,
 		targetBucket:        targetBucket,
@@ -229,7 +230,7 @@ func (t *CopySegmentTask) Clone() Task {
 		sourceCM:            t.sourceCM,
 		targetCM:            t.targetCM,
 		sourceStorageConfig: t.sourceStorageConfig,
-		copier:              t.copier,
+		targetStore:         t.targetStore,
 		copyPermits:         t.copyPermits,
 		sourceBucket:        t.sourceBucket,
 		targetBucket:        t.targetBucket,
@@ -344,7 +345,7 @@ func (t *CopySegmentTask) copySegments() error {
 		if err != nil {
 			return err
 		}
-		copied, err := copySegmentFiles(ctx, t.copyPermits, items, t.copier, t.sourceBucket, t.targetBucket, WrapLogFields(t))
+		copied, err := copySegmentFiles(ctx, t.copyPermits, items, t.targetStore, t.sourceBucket, t.targetBucket, WrapLogFields(t))
 		createdFiles[i] = copied // Retain confirmed writes, including cancellation races.
 		if err != nil {
 			return err
