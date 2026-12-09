@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 )
@@ -51,9 +52,9 @@ func TestSanitizeReplicateConfiguration(t *testing.T) {
 
 	sanitized := SanitizeReplicateConfiguration(config)
 
-	// Tokens should be empty
-	assert.Empty(t, sanitized.Clusters[0].ConnectionParam.Token)
-	assert.Empty(t, sanitized.Clusters[1].ConnectionParam.Token)
+	// Stored tokens are replaced by the placeholder
+	assert.Equal(t, RedactedConnectionToken, sanitized.Clusters[0].ConnectionParam.Token)
+	assert.Equal(t, RedactedConnectionToken, sanitized.Clusters[1].ConnectionParam.Token)
 
 	// URIs should be preserved
 	assert.Equal(t, "http://cluster1:19530", sanitized.Clusters[0].ConnectionParam.Uri)
@@ -150,9 +151,9 @@ func TestSanitizeReplicateConfiguration_PreservesClusterIDs(t *testing.T) {
 	assert.Equal(t, []string{"a-ch1", "a-ch2"}, sanitized.Clusters[0].Pchannels)
 	assert.Equal(t, []string{"b-ch1"}, sanitized.Clusters[1].Pchannels)
 
-	// Tokens are cleared
-	assert.Empty(t, sanitized.Clusters[0].ConnectionParam.Token)
-	assert.Empty(t, sanitized.Clusters[1].ConnectionParam.Token)
+	// Tokens are replaced by the placeholder
+	assert.Equal(t, RedactedConnectionToken, sanitized.Clusters[0].ConnectionParam.Token)
+	assert.Equal(t, RedactedConnectionToken, sanitized.Clusters[1].ConnectionParam.Token)
 
 	// Original tokens unchanged
 	assert.Equal(t, "token-a", config.Clusters[0].ConnectionParam.Token)
@@ -181,7 +182,8 @@ func TestFillRedactedConnectionTokens(t *testing.T) {
 		assert.Equal(t, "secret-token-1", filled.Clusters[0].ConnectionParam.Token)
 		assert.Equal(t, "secret-token-2", filled.Clusters[1].ConnectionParam.Token)
 		// The caller's configuration is not modified.
-		assert.Empty(t, incoming.Clusters[0].ConnectionParam.Token)
+		assert.Equal(t, RedactedConnectionToken, incoming.Clusters[0].ConnectionParam.Token)
+		assert.Empty(t, UnresolvedRedactedTokenClusters(filled))
 	})
 
 	t.Run("a token the caller supplied is left alone", func(t *testing.T) {
@@ -192,24 +194,60 @@ func TestFillRedactedConnectionTokens(t *testing.T) {
 		assert.Equal(t, "secret-token-2", filled.Clusters[1].ConnectionParam.Token)
 	})
 
-	t.Run("a cluster that is not in the stored configuration is left alone", func(t *testing.T) {
+	t.Run("an empty token means no token and is not filled", func(t *testing.T) {
+		incoming := SanitizeReplicateConfiguration(current)
+		incoming.Clusters[0].ConnectionParam.Token = ""
+		filled := FillRedactedConnectionTokens(incoming, current)
+		assert.Empty(t, filled.Clusters[0].ConnectionParam.Token)
+		assert.Equal(t, "secret-token-2", filled.Clusters[1].ConnectionParam.Token)
+	})
+
+	t.Run("a redacted token with no stored token behind it stays redacted and is reported", func(t *testing.T) {
 		incoming := &commonpb.ReplicateConfiguration{
 			Clusters: []*commonpb.MilvusCluster{
 				{
+					ClusterId:       "cluster-1",
+					ConnectionParam: &commonpb.ConnectionParam{Uri: "localhost:19530", Token: RedactedConnectionToken},
+				},
+				{
 					ClusterId:       "cluster-3",
-					ConnectionParam: &commonpb.ConnectionParam{Uri: "localhost:19532"},
+					ConnectionParam: &commonpb.ConnectionParam{Uri: "localhost:19532", Token: RedactedConnectionToken},
+				},
+				{
+					ClusterId:       "cluster-4",
+					ConnectionParam: &commonpb.ConnectionParam{Uri: "localhost:19533"},
 				},
 			},
 		}
 		filled := FillRedactedConnectionTokens(incoming, current)
-		assert.Empty(t, filled.Clusters[0].ConnectionParam.Token)
+		assert.Equal(t, "secret-token-1", filled.Clusters[0].ConnectionParam.Token)
+		assert.Equal(t, RedactedConnectionToken, filled.Clusters[1].ConnectionParam.Token)
+		assert.Empty(t, filled.Clusters[2].ConnectionParam.Token)
+		assert.Equal(t, []string{"cluster-3"}, UnresolvedRedactedTokenClusters(filled))
+		// Nothing is stored at all: every placeholder is unresolved.
+		assert.Equal(t, []string{"cluster-1", "cluster-3"}, UnresolvedRedactedTokenClusters(FillRedactedConnectionTokens(incoming, nil)))
+	})
+
+	t.Run("a stored cluster without a token cannot back a redacted token", func(t *testing.T) {
+		noToken := proto.Clone(current).(*commonpb.ReplicateConfiguration)
+		noToken.Clusters[0].ConnectionParam.Token = ""
+		// A read of noToken returns "" for cluster-1, so a placeholder for it
+		// did not come from this cluster.
+		assert.Empty(t, SanitizeReplicateConfiguration(noToken).Clusters[0].ConnectionParam.Token)
+		filled := FillRedactedConnectionTokens(SanitizeReplicateConfiguration(current), noToken)
+		assert.Equal(t, []string{"cluster-1"}, UnresolvedRedactedTokenClusters(filled))
 	})
 
 	t.Run("nil arguments and empty stored tokens are passed through", func(t *testing.T) {
 		assert.Nil(t, FillRedactedConnectionTokens(nil, current))
 		incoming := SanitizeReplicateConfiguration(current)
 		assert.Same(t, incoming, FillRedactedConnectionTokens(incoming, nil))
-		assert.Same(t, incoming, FillRedactedConnectionTokens(incoming, SanitizeReplicateConfiguration(current)))
+		noTokens := proto.Clone(current).(*commonpb.ReplicateConfiguration)
+		for _, cluster := range noTokens.Clusters {
+			cluster.ConnectionParam.Token = ""
+		}
+		assert.Same(t, incoming, FillRedactedConnectionTokens(incoming, noTokens))
+		assert.Nil(t, UnresolvedRedactedTokenClusters(nil))
 	})
 
 	t.Run("a nil connection param is left alone", func(t *testing.T) {

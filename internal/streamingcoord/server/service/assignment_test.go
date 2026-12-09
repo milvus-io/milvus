@@ -29,7 +29,9 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 )
 
@@ -1599,8 +1601,8 @@ func TestUpdateReplicateConfigTokenFillUsesValidationSnapshot(t *testing.T) {
 	}
 	incoming := &commonpb.ReplicateConfiguration{
 		Clusters: []*commonpb.MilvusCluster{
-			tokenFillCluster("by-dev", "http://test:19530", ""),
-			tokenFillCluster("peer", "http://elsewhere:19530", ""),
+			tokenFillCluster("by-dev", "http://test:19530", replicateutil.RedactedConnectionToken),
+			tokenFillCluster("peer", "http://elsewhere:19530", replicateutil.RedactedConnectionToken),
 		},
 		CrossClusterTopology: []*commonpb.CrossClusterTopology{tokenFillEdge("peer")},
 	}
@@ -1622,10 +1624,10 @@ func TestUpdateReplicateConfigTokenFillUsesValidationSnapshot(t *testing.T) {
 	}
 }
 
-func TestUpdateReplicateConfigTokenFillLeavesUnknownClusterEmpty(t *testing.T) {
-	// "peer" is in no stored snapshot, so there is no token to fill: it is a new
-	// cluster, accepted with the empty token the caller sent, while the current
-	// cluster's own redacted token is filled from the snapshot.
+func TestUpdateReplicateConfigNewClusterWithoutToken(t *testing.T) {
+	// "peer" is in no stored snapshot and the caller sends it with an empty
+	// token: a new cluster that has no token. It is accepted as sent, while the
+	// current cluster's redacted token is filled from the snapshot.
 	withoutPeer := &commonpb.ReplicateConfiguration{
 		Clusters: []*commonpb.MilvusCluster{
 			tokenFillCluster("by-dev", "http://test:19530", "by-dev"),
@@ -1633,7 +1635,7 @@ func TestUpdateReplicateConfigTokenFillLeavesUnknownClusterEmpty(t *testing.T) {
 	}
 	incoming := &commonpb.ReplicateConfiguration{
 		Clusters: []*commonpb.MilvusCluster{
-			tokenFillCluster("by-dev", "http://test:19530", ""),
+			tokenFillCluster("by-dev", "http://test:19530", replicateutil.RedactedConnectionToken),
 			tokenFillCluster("peer", "http://peer:19530", ""),
 		},
 		CrossClusterTopology: []*commonpb.CrossClusterTopology{tokenFillEdge("peer")},
@@ -1652,13 +1654,90 @@ func TestUpdateReplicateConfigTokenFillLeavesUnknownClusterEmpty(t *testing.T) {
 	}
 }
 
-func TestUpdateReplicateConfigTokenFillDropsTokenOfClusterRemovedUnderKey(t *testing.T) {
+func TestUpdateReplicateConfigRejectsRedactedTokenOfUnknownCluster(t *testing.T) {
+	// "peer" is in no stored snapshot and the caller sends it with the redacted
+	// placeholder: it asks to keep a token this cluster does not have. Storing
+	// the configuration would leave "peer" without a usable credential, so the
+	// primary rejects it and broadcasts nothing.
+	withoutPeer := &commonpb.ReplicateConfiguration{
+		Clusters: []*commonpb.MilvusCluster{
+			tokenFillCluster("by-dev", "http://test:19530", "by-dev"),
+		},
+	}
+	incoming := &commonpb.ReplicateConfiguration{
+		Clusters: []*commonpb.MilvusCluster{
+			tokenFillCluster("by-dev", "http://test:19530", replicateutil.RedactedConnectionToken),
+			tokenFillCluster("peer", "http://peer:19530", replicateutil.RedactedConnectionToken),
+		},
+		CrossClusterTopology: []*commonpb.CrossClusterTopology{tokenFillEdge("peer")},
+	}
+
+	broadcasted, err := runTokenFillUpdate(t, []*commonpb.ReplicateConfiguration{withoutPeer}, incoming)
+
+	assert.Nil(t, broadcasted)
+	if assert.Error(t, err) {
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.Contains(t, err.Error(), "[peer]")
+		assert.Contains(t, err.Error(), "stores no token")
+	}
+}
+
+func TestUpdateReplicateConfigRejectsRedactedTokensOnClusterWithoutConfiguration(t *testing.T) {
+	// A cluster that has never stored a replicate configuration is a primary.
+	// It receives a configuration read back from another cluster, every stored
+	// token redacted. Nothing can be filled, and the configuration must not be
+	// stored with the placeholder in place of the peers' credentials.
+	incoming := &commonpb.ReplicateConfiguration{
+		Clusters: []*commonpb.MilvusCluster{
+			tokenFillCluster("by-dev", "http://test:19530", "by-dev"),
+			tokenFillCluster("peer", "http://peer:19530", replicateutil.RedactedConnectionToken),
+		},
+		CrossClusterTopology: []*commonpb.CrossClusterTopology{
+			{SourceClusterId: "peer", TargetClusterId: "by-dev"},
+		},
+	}
+
+	broadcasted, err := runTokenFillUpdate(t, []*commonpb.ReplicateConfiguration{nil}, incoming)
+
+	assert.Nil(t, broadcasted)
+	if assert.Error(t, err) {
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.Contains(t, err.Error(), "[peer]")
+	}
+}
+
+func TestUpdateReplicateConfigEmptyTokenIsNotFilled(t *testing.T) {
+	// An empty token is "no token", not "the stored one": sending it for a
+	// cluster that has a stored token is a token change and is rejected.
+	withPeer := &commonpb.ReplicateConfiguration{
+		Clusters: []*commonpb.MilvusCluster{
+			tokenFillCluster("by-dev", "http://test:19530", "by-dev"),
+			tokenFillCluster("peer", "http://peer:19530", "peer-secret"),
+		},
+		CrossClusterTopology: []*commonpb.CrossClusterTopology{tokenFillEdge("peer")},
+	}
+	incoming := &commonpb.ReplicateConfiguration{
+		Clusters: []*commonpb.MilvusCluster{
+			tokenFillCluster("by-dev", "http://test:19530", replicateutil.RedactedConnectionToken),
+			tokenFillCluster("peer", "http://peer:19530", ""),
+		},
+	}
+
+	broadcasted, err := runTokenFillUpdate(t, []*commonpb.ReplicateConfiguration{withPeer}, incoming)
+
+	assert.Nil(t, broadcasted)
+	if assert.Error(t, err) {
+		assert.Contains(t, err.Error(), "cluster 'peer' connection_param.token cannot be changed")
+	}
+}
+
+func TestUpdateReplicateConfigRejectsRedactedTokenOfClusterRemovedUnderKey(t *testing.T) {
 	// The first read still has "peer" at an unchanged uri, so the validation
 	// before the resource key fills "peer-secret" and passes. A concurrent
 	// update then removes "peer", and the validation under the key reads a
-	// snapshot without it. That validation fills from its own snapshot, so the
-	// broadcast carries "peer" as a new cluster with an empty token, not the
-	// token the earlier snapshot held.
+	// snapshot without it. That validation fills from its own snapshot, where
+	// "peer" has no token: the request is rejected, and "peer" is neither
+	// re-added with the token the earlier snapshot held nor with none.
 	withPeer := &commonpb.ReplicateConfiguration{
 		Clusters: []*commonpb.MilvusCluster{
 			tokenFillCluster("by-dev", "http://test:19530", "by-dev"),
@@ -1675,26 +1754,19 @@ func TestUpdateReplicateConfigTokenFillDropsTokenOfClusterRemovedUnderKey(t *tes
 	// so neither validation short-circuits as "same".
 	incoming := &commonpb.ReplicateConfiguration{
 		Clusters: []*commonpb.MilvusCluster{
-			tokenFillCluster("by-dev", "http://test:19530", ""),
-			tokenFillCluster("peer", "http://peer:19530", ""),
-			tokenFillCluster("third", "http://third:19530", ""),
+			tokenFillCluster("by-dev", "http://test:19530", replicateutil.RedactedConnectionToken),
+			tokenFillCluster("peer", "http://peer:19530", replicateutil.RedactedConnectionToken),
+			tokenFillCluster("third", "http://third:19530", "third-secret"),
 		},
 		CrossClusterTopology: []*commonpb.CrossClusterTopology{tokenFillEdge("peer"), tokenFillEdge("third")},
 	}
 
 	broadcasted, err := runTokenFillUpdate(t, []*commonpb.ReplicateConfiguration{withPeer, withoutPeer}, incoming)
 
-	assert.NoError(t, err)
-	if assert.NotNil(t, broadcasted) {
-		token, ok := tokenOf(broadcasted, "by-dev")
-		assert.True(t, ok)
-		assert.Equal(t, "by-dev", token)
-		token, ok = tokenOf(broadcasted, "peer")
-		assert.True(t, ok)
-		assert.Empty(t, token, "token of a cluster the validated snapshot no longer holds")
-		token, ok = tokenOf(broadcasted, "third")
-		assert.True(t, ok)
-		assert.Empty(t, token)
+	assert.Nil(t, broadcasted)
+	if assert.Error(t, err) {
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.Contains(t, err.Error(), "[peer]")
 	}
 }
 
@@ -1793,7 +1865,7 @@ func TestUpdateReplicateConfigFillAndValidateSameSnapshot(t *testing.T) {
 	})
 	incoming := proto.Clone(threeClusters).(*commonpb.ReplicateConfiguration)
 	for _, cluster := range incoming.GetClusters() {
-		cluster.ConnectionParam.Token = ""
+		cluster.ConnectionParam.Token = replicateutil.RedactedConnectionToken
 	}
 
 	b, mb := setupUpdateReplicateConfigTest(t, nil)
@@ -1894,8 +1966,8 @@ func storedTestConfig(topology []*commonpb.CrossClusterTopology) *commonpb.Repli
 func redactedTestConfig(topology []*commonpb.CrossClusterTopology) *commonpb.ReplicateConfiguration {
 	return &commonpb.ReplicateConfiguration{
 		Clusters: []*commonpb.MilvusCluster{
-			{ClusterId: "by-dev", Pchannels: []string{"by-dev-1"}, ConnectionParam: &commonpb.ConnectionParam{Uri: "http://test:19530"}},
-			{ClusterId: "test2", Pchannels: []string{"test2"}, ConnectionParam: &commonpb.ConnectionParam{Uri: "http://test2:19530"}},
+			{ClusterId: "by-dev", Pchannels: []string{"by-dev-1"}, ConnectionParam: &commonpb.ConnectionParam{Uri: "http://test:19530", Token: replicateutil.RedactedConnectionToken}},
+			{ClusterId: "test2", Pchannels: []string{"test2"}, ConnectionParam: &commonpb.ConnectionParam{Uri: "http://test2:19530", Token: replicateutil.RedactedConnectionToken}},
 		},
 		CrossClusterTopology: topology,
 	}

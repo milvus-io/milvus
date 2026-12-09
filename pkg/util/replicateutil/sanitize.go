@@ -22,8 +22,15 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 )
 
+// RedactedConnectionToken is what a read returns in place of a stored
+// connection token. It is distinct from the empty string, which means the
+// cluster has no token, so a configuration that is written back states for
+// each cluster whether its token is "the stored one" or "none".
+const RedactedConnectionToken = "<redacted>"
+
 // SanitizeReplicateConfiguration returns a deep copy of the configuration
-// with sensitive fields (like tokens) cleared.
+// with every stored connection token replaced by RedactedConnectionToken. A
+// cluster without a token keeps the empty string.
 func SanitizeReplicateConfiguration(config *commonpb.ReplicateConfiguration) *commonpb.ReplicateConfiguration {
 	if config == nil {
 		return nil
@@ -32,10 +39,9 @@ func SanitizeReplicateConfiguration(config *commonpb.ReplicateConfiguration) *co
 	// Deep copy to avoid modifying original
 	sanitized := proto.Clone(config).(*commonpb.ReplicateConfiguration)
 
-	// Clear sensitive fields
 	for _, cluster := range sanitized.Clusters {
-		if cluster.ConnectionParam != nil {
-			cluster.ConnectionParam.Token = ""
+		if cluster.ConnectionParam != nil && cluster.ConnectionParam.Token != "" {
+			cluster.ConnectionParam.Token = RedactedConnectionToken
 		}
 	}
 
@@ -43,19 +49,19 @@ func SanitizeReplicateConfiguration(config *commonpb.ReplicateConfiguration) *co
 }
 
 // FillRedactedConnectionTokens returns a copy of incoming in which a cluster
-// with an empty connection token takes the token stored for the same cluster in
-// current.
+// whose connection token is RedactedConnectionToken takes the token stored for
+// the same cluster in current.
 //
-// SanitizeReplicateConfiguration clears connection tokens on every read, so a
-// caller that reads the configuration, edits the topology and writes it back
-// cannot send a token it was never given. The validator requires connection
-// parameters to be unchanged, so without this the read-modify-write round trip
-// is always rejected with "connection_param.token cannot be changed", and
-// simply accepting the empty token would store it and erase the credential CDC
-// uses to reach the peer.
+// A caller that reads the configuration, edits the topology and writes it back
+// was never given the tokens and sends the placeholder it received. The
+// validator requires connection parameters to be unchanged, so without this the
+// read-modify-write round trip is always rejected with
+// "connection_param.token cannot be changed".
 //
-// A non-empty incoming token is left untouched, so an actual attempt to change
-// a token is still rejected by the validator.
+// Any other incoming token is left untouched, the empty string included: an
+// empty token means "no token" and an actual attempt to change a token is still
+// rejected by the validator. A placeholder for which current stores no token
+// is left in place; see UnresolvedRedactedTokenClusters.
 func FillRedactedConnectionTokens(incoming, current *commonpb.ReplicateConfiguration) *commonpb.ReplicateConfiguration {
 	if incoming == nil || current == nil {
 		return incoming
@@ -73,9 +79,7 @@ func FillRedactedConnectionTokens(incoming, current *commonpb.ReplicateConfigura
 
 	filled := proto.Clone(incoming).(*commonpb.ReplicateConfiguration)
 	for _, cluster := range filled.GetClusters() {
-		// A nil ConnectionParam is left alone: its uri is empty too, and that
-		// mismatch is reported on its own.
-		if cluster.GetConnectionParam() == nil || cluster.GetConnectionParam().GetToken() != "" {
+		if cluster.GetConnectionParam().GetToken() != RedactedConnectionToken {
 			continue
 		}
 		if token, ok := stored[cluster.GetClusterId()]; ok {
@@ -83,4 +87,19 @@ func FillRedactedConnectionTokens(incoming, current *commonpb.ReplicateConfigura
 		}
 	}
 	return filled
+}
+
+// UnresolvedRedactedTokenClusters returns the ids of the clusters whose
+// connection token is still RedactedConnectionToken. After
+// FillRedactedConnectionTokens these are the clusters the caller asked to keep
+// the stored token for while no token is stored for them. Such a configuration
+// must not be stored: the placeholder is not a credential.
+func UnresolvedRedactedTokenClusters(config *commonpb.ReplicateConfiguration) []string {
+	var ids []string
+	for _, cluster := range config.GetClusters() {
+		if cluster.GetConnectionParam().GetToken() == RedactedConnectionToken {
+			ids = append(ids, cluster.GetClusterId())
+		}
+	}
+	return ids
 }
