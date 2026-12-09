@@ -14,7 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package storage
+package store
 
 import (
 	"context"
@@ -30,8 +30,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 )
 
-// Match milvus-backup's multipart layout and per-file parallelism. The DataNode
-// permit still covers a whole file, so each active file can issue ten part requests.
+// Multipart limits apply per object; the executor separately bounds active objects.
 const (
 	minioCopyPartSize        = 10 * 1024 * 1024
 	minioCopyMaxParts        = 10000
@@ -42,13 +41,13 @@ const (
 // copyObjectMultipart reuses the caller's Stat and client (credentials, endpoint,
 // transport). Each invocation owns its upload ID; concurrent copies to the same
 // immutable destination never abort or delete another invocation's output.
-func (s *MinioObjectStorage) copyObjectMultipart(ctx context.Context, dst minio.CopyDestOptions, src minio.CopySrcOptions, info minio.ObjectInfo, configuredPartSize int64) error {
+func (s *S3Store) copyObjectMultipart(ctx context.Context, dst minio.CopyDestOptions, src minio.CopySrcOptions, info minio.ObjectInfo) error {
 	if info.Size <= 0 || info.Size > minioCopyMaxObjectSize {
 		return merr.WrapErrDataIntegrityMsg("invalid multipart source size: %d", info.Size)
 	}
-	partSize := max(configuredPartSize, int64(minioCopyPartSize), (info.Size+minioCopyMaxParts-1)/minioCopyMaxParts)
+	partSize := max(s.options.PartSize, (info.Size+minioCopyMaxParts-1)/minioCopyMaxParts)
 	parts := make([]minio.CompletePart, (info.Size+partSize-1)/partSize)
-	core := minio.Core{Client: s.Client}
+	core := minio.Core{Client: s.client}
 	uploadID, err := core.NewMultipartUpload(ctx, dst.Bucket, dst.Object, minio.PutObjectOptions{
 		UserMetadata: info.UserMetadata, UserTags: info.UserTags, ContentType: info.ContentType,
 	})
@@ -83,7 +82,7 @@ func (s *MinioObjectStorage) copyObjectMultipart(ctx context.Context, dst minio.
 		headers["x-amz-copy-source-if-match"] = `"` + strings.Trim(info.ETag, `"`) + `"`
 	}
 	group, partCtx := errgroup.WithContext(ctx)
-	group.SetLimit(minioCopyPartConcurrency)
+	group.SetLimit(s.options.PartConcurrency)
 	for i := range parts {
 		if partCtx.Err() != nil {
 			break
@@ -103,7 +102,7 @@ func (s *MinioObjectStorage) copyObjectMultipart(ctx context.Context, dst minio.
 				}
 				parts[i] = part
 				return nil
-			}, retry.Attempts(10), retry.Sleep(200*time.Millisecond), retry.MaxSleepTime(3*time.Second), retry.RetryErr(retryMultipartCopyError))
+			}, retry.Attempts(uint(s.options.PartRetryAttempts)), retry.Sleep(200*time.Millisecond), retry.MaxSleepTime(3*time.Second), retry.RetryErr(retryMultipartCopyError))
 		})
 	}
 	err = group.Wait()
@@ -127,7 +126,7 @@ func (s *MinioObjectStorage) copyObjectMultipart(ctx context.Context, dst minio.
 	return nil
 }
 
-// Classify raw SDK responses before mapObjectStorageError translates them.
+// Classify raw SDK responses before ToMilvusIoError translates them.
 // Retrying the same upload/part/range replaces that part safely. Permanent 4xx
 // (including a changed source ETag or a lost upload) cannot heal within this upload.
 func retryMultipartCopyError(err error) bool {
