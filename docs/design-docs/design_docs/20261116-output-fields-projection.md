@@ -128,7 +128,9 @@ Non-goals:
   per-sub-request columns.
 - Aliases on dynamic-field keys (see "Names and scopes").
 - Removing or renaming the existing built-in `distance` / `score` key of a
-  Search hit. This step only adds columns.
+  Search hit. A request that does not use the new syntax gets these keys as
+  today. The one change is in REST: a request that names `$score` or
+  `$distance` gets no `distance` key (see "Compatibility").
 - SQL statements, a SQL endpoint, or any statement-level grammar.
 - Aliases and `$distance` in Boost rule filters and in the inputs of rerank
   functions and function chains. The scoring scope in "Names and scopes"
@@ -1279,9 +1281,31 @@ it, but no writer was found in this repository. This design does not use it.
   (`milvus/utils/Search.ts:655`). The C# row form resolves the same collision
   the other way: an output column named `score` is kept and the built-in
   value is not written (`SingleResult.cs:136`).
+- **REST writes no `distance` key when a similarity virtual column is
+  named.** The rules above close the collision for aliases, but one case has
+  no way out: a dynamic-field key named `distance`. A dynamic key cannot be
+  aliased, and REST writes it at the same level as the `distance` key, so its
+  value is always overwritten. The rule is the one used for `offset` in
+  "Element-level requests: element offsets": in a REST Search or hybrid
+  search, when any `output_fields` item is `$score` or `$distance` (with or
+  without an argument, with or without an alias), the response carries no
+  built-in `distance` key. The similarity value is then in the `$` column the
+  user named, and field names, aliases and dynamic keys cannot start with
+  `$`, so nothing collides. To document for users: a request that names only
+  `$distance` has no `distance` key either; the final score needs `$score`
+  in the same request. The change is in the REST gateway. The handler uses
+  the entry the proxy parses `output_fields` items with to find these
+  projection items, and passes `nil` for `scores` when there is one; the key
+  is written only when `scores` is non-nil (`utils.go:4728`). Three call
+  sites: `handler_v1.go:1036`, `handler_v2.go:2491`, `:2691`. `scores` in the
+  gRPC response is unchanged, so SDKs are unaffected. The Node SDK does not
+  need the rule: it writes the built-in `score` first and the output columns
+  after it (`milvus/utils/Search.ts:701`, `:720`, `075cc30`), so a user
+  column of that name replaces the built-in value, and with `$score` named
+  the built-in value is under `$score`; both values are returned.
 - **REST Query rows have no `distance` key.** Both Query handlers pass `nil`
   for `scores` (`handler_v2.go:1668`, `:1745`; `handler_v1.go:557`, `:637`),
-  and the key is written only when `scores` is non-nil (`utils.go:4706`). The
+  and the key is written only when `scores` is non-nil (`utils.go:4728`). The
   restriction on the aliases `distance` and `score` therefore applies to
   Search only.
 
@@ -1333,7 +1357,9 @@ it, but no writer was found in this repository. This design does not use it.
    segcore rejects them in a request that is not element-level; the proxy
    converts `element_indices` into a column in the last result step and
    clears the field; hybrid search that is not same-struct element-level is
-   rejected at the proxy. No SDK or REST change.
+   rejected at the proxy. Element offsets need no SDK or REST change. The
+   same step adds one rule to the REST gateway: no `distance` key when a
+   Search request names `$score` or `$distance`.
 
 Steps 2–9 are independently shippable.
 
@@ -1417,7 +1443,12 @@ HAVING and element-offset cases (steps 8 and 9) have not been run.
   element-level sub-requests, error for any other combination. Errors:
   Search and Query that are not element-level, including with an empty
   result; aggregation; `$element_offset` in Query and `$element_offsets` in
-  Search; a collection without a struct array field.
+  Search; a collection without a struct array field. REST `distance` key:
+  absent when the request names `$score`, `$distance`, `$score(x)` or
+  `$distance(x)`, with and without an alias, and a dynamic key and a stored
+  field named `distance` are returned with their values; present as today
+  when the request names only `$seg_id` or no virtual column; Search, hybrid
+  search and the v1 endpoint; gRPC `scores` unchanged.
 - **HAVING.** Alias of an aggregate; alias of a group key; group key by
   name; written-out aggregate that is and is not in `output_fields` (the
   hidden one is absent from the result); each of the five aggregates,
