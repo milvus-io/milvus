@@ -412,7 +412,7 @@ ReadJsonStatsParquetMetadata(
     if (!status.ok()) {
         throw milvus_storage::ToSegcoreError(status);
     }
-    auto row_groups = reader->get_row_group_infos();
+    const auto row_groups = reader->get_chunk_metadatas();
     if (!row_groups.ok()) {
         throw milvus_storage::ToSegcoreError(row_groups.status());
     }
