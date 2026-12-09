@@ -22,9 +22,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/mocks/util/mock_segcore"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
+	"github.com/milvus-io/milvus/internal/querynodev2/pkoracle"
 	storage "github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
@@ -372,4 +374,22 @@ func TestCheckPKFilterEmptyTermExpr(t *testing.T) {
 	ids, all := CheckPKFilter(emptyTerm, targets)
 	assert.False(t, all)
 	assert.Empty(t, ids)
+}
+
+func TestPKRangeWithPartialBounds(t *testing.T) {
+	empty := storage.NewVarCharPrimaryKey("")
+	alice := storage.NewVarCharPrimaryKey("alice")
+	greaterThanEmpty := &pkFilterBinaryRangeExpr{
+		lower: pkFilterBound{value: empty, present: true},
+	}
+
+	bfs := pkoracle.NewBloomFilterSet(1, 1, commonpb.SegmentState_Sealed)
+	bfs.AddHistoricalStats(&storage.PkStatistics{MinPK: empty, MaxPK: empty})
+	assert.False(t, pkUnaryRangeMatchesTarget(bfs, planpb.OpType_GreaterThan, empty))
+	assert.True(t, pkUnaryRangeMatchesTarget(bfs, planpb.OpType_GreaterEqual, empty))
+	assert.False(t, pkBinaryRangeMatchesTarget(bfs, greaterThanEmpty))
+
+	bfs.AddHistoricalStats(&storage.PkStatistics{MinPK: alice})
+	assert.True(t, pkUnaryRangeMatchesTarget(bfs, planpb.OpType_GreaterThan, empty))
+	assert.True(t, pkBinaryRangeMatchesTarget(bfs, greaterThanEmpty))
 }

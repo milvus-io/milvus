@@ -587,10 +587,12 @@ class Schema {
     }
 
     bool
+    IsBM25FunctionOutput(FieldId field_id) const {
+        return bm25_function_output_fields_.count(field_id) > 0;
+    }
+
+    bool
     ShouldLoadRawField(FieldId field_id) const {
-        if (bm25_function_output_fields_.count(field_id) > 0) {
-            return false;
-        }
         auto it = fields_.find(field_id);
         return it == fields_.end() || it->second.NeedLoad();
     }

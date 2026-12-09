@@ -81,10 +81,6 @@ type Proxy struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	initParams *internalpb.InitParams
-	ip         string
-	port       int
-
 	stateCode atomic.Int32
 
 	address  string
@@ -114,8 +110,6 @@ type Proxy struct {
 	session  *sessionutil.Session
 	shardMgr shardclient.ShardClientMgr
 
-	searchResultCh chan *internalpb.SearchResults
-
 	// Add callback functions at different stages
 	startCallbacks []func()
 	closeCallbacks []func()
@@ -125,9 +119,6 @@ type Proxy struct {
 
 	// resource manager
 	resourceManager resource.Manager
-
-	// materialized view
-	enableMaterializedView bool
 
 	// query view
 	viewQueryClient queryclient.Client
@@ -153,12 +144,10 @@ var (
 func NewProxy(ctx context.Context, factory dependency.Factory) (*Proxy, error) {
 	rand.Seed(time.Now().UnixNano())
 	ctx1, cancel := context.WithCancel(ctx) //nolint:gosec // cancel is stored below and called in Stop
-	n := 1024                               // better to be configurable
 	resourceManager := resource.NewManager(10*time.Second, 20*time.Second, make(map[string]time.Duration))
 	node := &Proxy{
-		ctx:            ctx1,
-		cancel:         cancel,
-		searchResultCh: make(chan *internalpb.SearchResults, n),
+		ctx:    ctx1,
+		cancel: cancel,
 		// shardMgr:        mgr,
 		factory:       factory,
 		simpleLimiter: NewSimpleLimiter(Params.QuotaConfig.AllocWaitInterval.GetAsDuration(time.Millisecond), Params.QuotaConfig.AllocRetryTimes.GetAsUint()),
@@ -378,8 +367,6 @@ func (node *Proxy) Init() error {
 
 	node.shardMgr = shardclient.NewShardClientMgr(node.mixCoord)
 	node.lbPolicy = shardclient.NewLBPolicyImpl(node.shardMgr)
-
-	node.enableMaterializedView = Params.CommonCfg.EnableMaterializedView.GetAsBool()
 
 	// Enable internal rand pool for UUIDv4 generation
 	// This is NOT thread-safe and should only be called before the service starts and

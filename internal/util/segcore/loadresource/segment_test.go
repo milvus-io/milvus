@@ -41,6 +41,74 @@ func TestEstimateTantivyValidityBitmapBytesWordAligned(t *testing.T) {
 	require.EqualValues(t, 24, estimateTantivyValidityBitmapBytes(129))
 }
 
+func TestBM25RawGroupEstimates(t *testing.T) {
+	paramtable.Init()
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 101, Name: "sparse", DataType: schemapb.DataType_SparseFloatVector, IsFunctionOutput: true},
+		{FieldID: 102, Name: "ordinary_sparse", DataType: schemapb.DataType_SparseFloatVector},
+	}, Functions: []*schemapb.FunctionSchema{
+		{Type: schemapb.FunctionType_BM25, OutputFieldIds: []int64{101}},
+	}}
+	const rawBytes = 4096
+	for _, tc := range []struct {
+		name     string
+		metric   string
+		hasFile  bool
+		groupID  int64
+		children []int64
+		prefer   bool
+		wantDisk uint64
+	}{
+		{"no index", "", false, 101, nil, false, rawBytes},
+		{"unbuilt BM25", metric.BM25, false, 101, nil, false, rawBytes},
+		{"indexed BM25", metric.BM25, true, 101, nil, false, 0},
+		{"different group ID", metric.BM25, true, 7, []int64{101}, false, 0},
+		{"mixed group", metric.BM25, true, 101, []int64{101, 100}, false, rawBytes},
+		{"prefer raw", metric.BM25, true, 101, nil, true, rawBytes},
+		{"sparse IP", metric.IP, true, 102, nil, false, rawBytes},
+		{"ordinary sparse with BM25 metric", metric.BM25, true, 102, nil, false, rawBytes},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := &querypb.SegmentLoadInfo{SegmentID: 1, NumOfRows: 10}
+			if tc.metric != "" {
+				fieldID := tc.groupID
+				if len(tc.children) > 0 {
+					fieldID = tc.children[0]
+				}
+				idx := &querypb.FieldIndexInfo{FieldID: fieldID, NumRows: 10, IndexSize: 128, IndexParams: []*commonpb.KeyValuePair{
+					{Key: common.IndexTypeKey, Value: "SPARSE_WAND"},
+					{Key: common.MetricTypeKey, Value: tc.metric},
+				}}
+				if tc.hasFile {
+					idx.IndexFilePaths = []string{"sparse.idx"}
+				}
+				info.IndexInfos = []*querypb.FieldIndexInfo{idx}
+			}
+			estimate := func() (uint64, uint64) {
+				peak, err := EstimateSegmentLoadingResource(context.Background(), schema, info, SegmentLoadingEstimateOptions{
+					MmapVectorField: true, MmapScalarField: true, PreferFieldDataWhenIndexHasRawData: tc.prefer,
+				}, nil)
+				require.NoError(t, err)
+				final, err := EstimateSegmentFinalResource(context.Background(), schema, info, SegmentFinalEstimateOptions{
+					MmapVectorField: true, MmapScalarField: true, PreferFieldDataWhenIndexHasRawData: tc.prefer,
+				}, nil)
+				require.NoError(t, err)
+				return peak.DiskBytes, final.DiskBytes
+			}
+			indexPeak, indexFinal := estimate()
+			info.BinlogPaths = []*datapb.FieldBinlog{{
+				FieldID:     tc.groupID,
+				ChildFields: tc.children,
+				Binlogs:     []*datapb.Binlog{{MemorySize: rawBytes, EntriesNum: 10}},
+			}}
+			peak, final := estimate()
+			require.Equal(t, indexPeak+tc.wantDisk, peak)
+			require.Equal(t, indexFinal+tc.wantDisk, final)
+		})
+	}
+}
+
 func TestEstimateSegmentFinalResourceUsesBinlogStatsAndTieredRatio(t *testing.T) {
 	schema := &schemapb.CollectionSchema{
 		Name: "test_final_estimate",

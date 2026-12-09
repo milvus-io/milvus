@@ -41,7 +41,6 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/hook"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/json"
 	"github.com/milvus-io/milvus/internal/proxy"
 	"github.com/milvus-io/milvus/internal/types"
@@ -811,7 +810,7 @@ func (h *HandlersV2) wrapperProxyWithLimit(ctx context.Context, ginCtx *gin.Cont
 	}
 	mlog.Debug(ctx, "high level restful api, try to do a grpc call")
 	var limitErr error
-	forwardHandler := func(reqCtx context.Context, req any) (any, error) {
+	limitedHandler := func(reqCtx context.Context, req any) (any, error) {
 		if checkLimit {
 			rejection, err := CheckLimiter(reqCtx, req, pxy)
 			if err != nil {
@@ -826,9 +825,9 @@ func (h *HandlersV2) wrapperProxyWithLimit(ctx context.Context, ginCtx *gin.Cont
 				return rejection, nil
 			}
 		}
-		return forwardRESTProxy(reqCtx, req, ginCtx.GetString(ContextToken), fullMethod, handler)
+		return handler(reqCtx, req)
 	}
-	response, err := proxy.HookInterceptor(ContextWithGin(ctx, ginCtx), req, ginCtx.GetString(ContextUsername), fullMethod, forwardHandler)
+	response, err := proxy.HookInterceptor(ContextWithGin(ctx, ginCtx), req, ginCtx.GetString(ContextUsername), fullMethod, limitedHandler)
 	if limitErr != nil && err == nil {
 		HTTPAbortReturn(ginCtx, http.StatusOK, gin.H{
 			HTTPReturnCode:    merr.Code(merr.ErrHTTPRateLimit),
@@ -856,14 +855,6 @@ func (h *HandlersV2) wrapperProxyWithLimit(ctx context.Context, ginCtx *gin.Cont
 		}
 	}
 	return response, err
-}
-
-func forwardRESTProxy(ctx context.Context, req any, token, fullMethod string, handler grpc.UnaryHandler) (any, error) {
-	forward := streaming.ForwardLegacyProxyUnaryServerInterceptor()
-	if token != "" {
-		forward = streaming.ForwardLegacyProxyUnaryServerInterceptor(streaming.OptForwardAuth(token))
-	}
-	return forward(ctx, req, &grpc.UnaryServerInfo{FullMethod: fullMethod}, handler)
 }
 
 func (h *HandlersV2) hasCollection(ctx context.Context, c *gin.Context, anyReq any, dbName string) (interface{}, error) {
@@ -940,18 +931,13 @@ func (h *HandlersV2) getCollectionDetails(ctx context.Context, c *gin.Context, a
 	} else {
 		errMessage += err.Error() + ";"
 	}
-	vectorField := ""
-	for _, field := range coll.Schema.Fields {
-		if typeutil.IsVectorType(field.DataType) {
-			vectorField = field.Name
-			break
-		}
-	}
 	indexDesc := []gin.H{}
+	// DescribeCollection returns every index of the collection. Do not narrow the request
+	// to a field: DescribeIndex now honors field_name, and passing the first vector
+	// field's name would hide scalar indexes and other vector fields.
 	descIndexReq := &milvuspb.DescribeIndexRequest{
 		DbName:         dbName,
 		CollectionName: collectionName,
-		FieldName:      vectorField,
 	}
 	indexResp, err := h.wrapperProxy(ctx, c, descIndexReq, h.checkAuth, true, "/milvus.proto.milvus.MilvusService/DescribeIndex", func(reqCtx context.Context, req any) (any, error) {
 		return h.proxy.DescribeIndex(reqCtx, req.(*milvuspb.DescribeIndexRequest))

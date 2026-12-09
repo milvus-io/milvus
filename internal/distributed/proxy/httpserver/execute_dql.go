@@ -259,7 +259,6 @@ func (h *HandlersV2) executeDQL(ctx context.Context, c *gin.Context, anyReq any,
 		return fail(err)
 	}
 	allowJS, _ := strconv.ParseBool(c.Request.Header.Get(HTTPHeaderAllowInt64))
-	token := c.GetString(ContextToken)
 
 	// Preparers and attempts can outlive the response. Copy the caller before
 	// starting workers and give every authorization hook its own Gin context.
@@ -287,7 +286,7 @@ func (h *HandlersV2) executeDQL(ctx context.Context, c *gin.Context, anyReq any,
 		db, collection := search.GetDbName(), search.GetCollectionName()
 		ctx = ContextWithGin(ctx, caller.Copy())
 		ctx, requestMetrics := proxy.WithRequestMetrics(ctx)
-		result, err := h.executeExecuteDQLItem(ctx, search, username, token)
+		result, err := h.executeExecuteDQLItem(ctx, search, username)
 		requestMetrics.Record("Search", db, collection, result, err)
 		return result, err
 	})
@@ -385,7 +384,7 @@ func (h *HandlersV2) prepareExecuteDQLItem(ctx context.Context, body []byte, fal
 	return req, schema.CollectionSchema, nil
 }
 
-func (h *HandlersV2) executeExecuteDQLItem(ctx context.Context, req *milvuspb.SearchRequest, username, token string) (result *milvuspb.SearchResults, err error) {
+func (h *HandlersV2) executeExecuteDQLItem(ctx context.Context, req *milvuspb.SearchRequest, username string) (result *milvuspb.SearchResults, err error) {
 	const searchMethod = milvuspb.MilvusService_Search_FullMethodName
 	ctx = contextutil.SetToIncomingContext(ctx, util.HeaderDBName, req.GetDbName())
 	// Each attempt owns the consistency, request, and outcome of its Search log.
@@ -420,9 +419,7 @@ func (h *HandlersV2) executeExecuteDQLItem(ctx context.Context, req *milvuspb.Se
 			// allocated by Before, including on attempts that will be retried.
 			return &milvuspb.SearchResults{Status: proxy.ExecuteDQLErrorStatus(err)}, nil
 		}
-		return forwardRESTProxy(reqCtx, req, token, searchMethod, func(ctx context.Context, req any) (any, error) {
-			return h.proxy.Search(ctx, req.(*milvuspb.SearchRequest))
-		})
+		return h.proxy.Search(reqCtx, req.(*milvuspb.SearchRequest))
 	})
 	if err != nil {
 		return nil, err

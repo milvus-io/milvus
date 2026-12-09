@@ -44,7 +44,7 @@ class IndexErrorMessage(ExceptionsMessage):
     CheckBitmapCardinality = "failed to check bitmap cardinality limit, should be larger than 0 and smaller than 1000"
     NotConfigable = "{0} is not a configable index property"
     InvalidOffsetCache = "invalid offset cache index params"
-    OneIndexPerField = "at most one distinct index is allowed per field"
+    DuplicateIndexName = "index name is already used by another index in this collection"
     AlterOnLoadedCollection = "can't alter index on loaded collection, please release the collection first"
 
 

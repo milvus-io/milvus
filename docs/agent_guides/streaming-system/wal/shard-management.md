@@ -35,27 +35,7 @@ There is no separate Upsert flags validator. Ordinary CChannel messages skip
 shard effects; the existing PChannel-level exception remains.
 See [Unified Insert and Upsert WAL format](../../../design-docs/design_docs/wal/upsert_message.md).
 
-## Physical record budget
-
-Before charging segment rows/bytes or delete accounting, the shard handler
-checks the message's final encoded properties against the append attempt's
-static property budget via `CheckProperties` (primary replicable DML uses half
-of `PropertiesBudget` so secondary CDC replay with `_rh` and remapped `_vc`
-fits under the full `PropertiesBudget` at the same record budget). For Insert
-V2/Upsert, `AssignSegments` runs this check in its `beforeCommit` callback
-after choosing segment IDs and overwriting the header, before `AllocRowsBatch`
-or `RecordDelete` mutates accounting. Delete and legacy Insert run the same
-check before recording deletes or assigning segments. A rejected DML reaches
-neither accounting nor downstream CAS tracking.
-
-Flush/schema DDL instead fills the complete local segment list normally, without
-pre-mutation size callbacks. AlterCollection schema changes overwrite source IDs
-even when the local list is empty. Complete headers for AlterCollection,
-SchemaChange, ManualFlush and TruncateCollection must fit one physical record;
-the adaptor panics on a budget violation before entering backend retries. It must
-not return an ordinary size rejection after schema/fence mutations and continue
-serving with state absent from the WAL. Deployment sizing must keep these internal
-headers within the configured budget; panic does not repair persistent oversizing.
+The shard interceptor writes assigned segment IDs into the header after successful batch assignment. Flush and schema operations write the complete local segment list, including an empty list. The WAL adaptor chunks oversized headers together with the body.
 
 ## Seal Policies
 

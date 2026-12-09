@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"net"
 	"testing"
 	"time"
 
@@ -277,29 +276,6 @@ func TestSessionDiscoverer(t *testing.T) {
 		for _, addr := range state.State.Addresses {
 			serverID := attributes.GetServerID(addr.Attributes)
 			assert.NotNil(t, serverID)
-		}
-		return io.EOF
-	})
-	assert.ErrorIs(t, err, io.EOF)
-
-	d = NewSessionDiscoverer(etcdClient, OptSDPrefix(prefix), OptSDVersionRange(">="+targetVersion), OptSDForcePort(12345))
-	err = d.Discover(ctx, func(state VersionedState) error {
-		// balance attributes
-		expectedSessions := make(map[int64]*sessionutil.SessionRaw, len(expected[idx]))
-		for k, v := range expected[idx] {
-			if semver.MustParse(v.Version).GT(semver.MustParse(targetVersion)) {
-				expectedSessions[k] = v
-			}
-		}
-		assert.NotZero(t, len(expectedSessions))
-
-		// resolver attributes
-		for _, addr := range state.State.Addresses {
-			serverID := attributes.GetServerID(addr.Attributes)
-			assert.NotNil(t, serverID)
-			_, port, err := net.SplitHostPort(addr.Addr)
-			assert.NoError(t, err)
-			assert.Equal(t, "12345", port)
 		}
 		return io.EOF
 	})

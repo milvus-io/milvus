@@ -463,25 +463,3 @@ func TestTopologyChangeAbortAfterAppend(t *testing.T) {
 		})
 	}
 }
-
-func TestRecordBudgetCapturedPerLockAttempt(t *testing.T) {
-	interceptor := newTestInterceptor()
-	budget := 0 // An unbounded backend is a real snapshot, not a missing value.
-	captures := 0
-	ctx := interceptors.WithRecordBudget(t.Context(), func() int {
-		require.False(t, interceptor.glock.TryLock(), "capture after excluding AlterWAL")
-		captures++
-		captured := budget
-		return captured
-	})
-	for _, expected := range []int{0, 4096} {
-		_, err := interceptor.DoAppend(ctx, newLockTestInsertMessage(testVChannel), func(attempt context.Context, _ message.MutableMessage) (message.MessageID, error) {
-			require.Equal(t, expected, interceptors.RecordBudget(attempt))
-			budget = 4096
-			require.Equal(t, expected, interceptors.RecordBudget(attempt), "refresh cannot change the admitted attempt")
-			return walimplstest.NewTestMessageID(1), nil
-		})
-		require.NoError(t, err)
-	}
-	require.Equal(t, 2, captures, "redo re-enters the lock with the original parent context")
-}
