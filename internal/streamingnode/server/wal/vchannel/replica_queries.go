@@ -400,16 +400,25 @@ func (q *ReplicaQueries) waitForWALLocked(ctx context.Context, frontier uint64) 
 	return ctx.Err()
 }
 
+type pendingPublication struct {
+	seg  *segment.SegmentView
+	wait <-chan struct{}
+}
+
 // pendingAssignmentsLocked takes a finite cut. A flush that starts later cannot
 // contribute to a DataVersion already allocated by DataCoord.
-func (m *VChannelRecoveryModule) pendingAssignmentsLocked(required int64) []<-chan struct{} {
-	var pending []<-chan struct{}
+func (m *VChannelRecoveryModule) pendingAssignmentsLocked(required int64) ([]pendingPublication, error) {
+	var pending []pendingPublication
 	for _, s := range m.segments {
-		if published := s.PublicationWait(required); published != nil {
-			pending = append(pending, published)
+		wait, err := s.PublicationWait(required)
+		if err != nil {
+			return nil, err
+		}
+		if wait != nil {
+			pending = append(pending, pendingPublication{seg: s, wait: wait})
 		}
 	}
-	return pending
+	return pending, nil
 }
 
 // newAssignmentCheck belongs to one QueryView registration. Both scheduler
@@ -420,7 +429,7 @@ func (q *ReplicaQueries) newAssignmentCheck(meta *viewpb.QueryViewMeta) func(con
 		return nil
 	}
 	var owner context.Context
-	var pending []<-chan struct{}
+	var pending []pendingPublication
 	return func(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -442,12 +451,19 @@ func (q *ReplicaQueries) newAssignmentCheck(meta *viewpb.QueryViewMeta) func(con
 			return nil
 		}
 		if owner != q.writerContext {
+			var err error
+			pending, err = m.pendingAssignmentsLocked(required)
+			if err != nil {
+				return err
+			}
 			owner = q.writerContext
-			pending = m.pendingAssignmentsLocked(required)
 		}
-		for _, published := range pending {
+		for _, p := range pending {
 			select {
-			case <-published:
+			case <-p.wait:
+				if _, err := p.seg.PublicationWait(required); err != nil {
+					return err
+				}
 			default:
 				return nodescheduler.ErrDelay
 			}
@@ -480,15 +496,21 @@ func (q *ReplicaQueries) WaitForAssignments(ctx context.Context, vc string, requ
 		m.mu.Unlock()
 		return nil
 	}
-	pending := m.pendingAssignmentsLocked(required)
+	pending, err := m.pendingAssignmentsLocked(required)
 	m.mu.Unlock()
-	for _, persisted := range pending {
+	if err != nil {
+		return err
+	}
+	for _, p := range pending {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-owner.Done():
 			return owner.Err()
-		case <-persisted:
+		case <-p.wait:
+			if _, err := p.seg.PublicationWait(required); err != nil {
+				return err
+			}
 		}
 	}
 	m.mu.Lock()

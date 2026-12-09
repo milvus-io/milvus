@@ -4,7 +4,6 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/grpc"
 
-	"github.com/milvus-io/milvus/internal/metastore/kv/queryview"
 	"github.com/milvus-io/milvus/internal/metastore/kv/streamingcoord"
 	"github.com/milvus-io/milvus/internal/metastore/kv/streamingnode"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -75,7 +74,6 @@ func (b *ServerBuilder) Build() *Server {
 		resource.OptChunkManager(b.chunkManager),
 		resource.OptMixCoordClient(b.mixc),
 		resource.OptStreamingNodeCatalog(streamingnode.NewCataLog(b.kv)),
-		resource.OptQueryViewCatalog(queryview.NewQueryViewCatalog(b.kv, "coord")),
 	)
 	s := &Server{
 		session:         b.session,

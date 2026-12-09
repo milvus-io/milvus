@@ -615,19 +615,24 @@ func (info *SegmentView) MarkSnapshotPersisted(snapshot *streamingpb.SegmentAssi
 
 // PublicationWait captures a final commit already in flight for this View.
 // A later Flush cannot have published into an already allocated DataView.
-func (s *SegmentView) PublicationWait(required int64) <-chan struct{} {
+func (s *SegmentView) PublicationWait(required int64) (<-chan struct{}, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if (s.closingTimeTick == 0 && !s.finalCommitDone.Load()) || s.meta.GetSealedAtDataVersion().GetStreamingVersion() > required {
-		return nil
+		return nil, nil
 	}
 	if s.finalCommitDone.Load() && !s.dirty && s.pendingDirtySnapshot == nil {
-		return nil
+		return nil, nil
+	}
+	if !s.finalCommitDone.Load() {
+		if err := s.unrecoverableErr(); err != nil {
+			return nil, err
+		}
 	}
 	if s.publicationChanged == nil {
 		s.publicationChanged = make(chan struct{})
 	}
-	return s.publicationChanged
+	return s.publicationChanged, nil
 }
 
 // NotifyDataUpdated reports data changes to the owning module. Must not be

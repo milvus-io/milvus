@@ -33,7 +33,7 @@ On Preparing, the RW starts local preparation. Before publishing the signal it c
 
 The RO can now read assignments directly from the SN catalog on Preparing. On either role, QueryRuntime waits for the local WAL to cover the required position, applies the initial sealed binding, then uses the resource event barrier to confirm that Growing and IDF processed the whole update. Ready on the same view reference includes this confirmation and can be reused on Up. A new RO whose first frame contains Up must still prepare locally. Older views distinguish growing and sealed data using their own DataVersion. Existing Up views continue serving.
 
-The first watch frame comes from signals the writer has published. After its RecoveryBarrier a new writer reconfirms outstanding Preparing targets. A durable Up records that confirmation already completed. Omitting a pending view from the initial frame would tell an RO to retire it, so the subscription can retry until those initial signals are available. Down or Dropped supersedes a pending target and cancels its wait. The writer continues to coordinate Up and Down confirmations. [Publication and recovery](../../../../internal/streamingnode/server/wal/adaptor/replica_views.go)
+A new writer seeds its watch snapshot from the channel's durable Up records. On ViewSync reconnect, it checks the assignment fence for replayed Preparing targets. Permanent segment commit rejection wakes waiters, publishes Down for the failed preparation and reports Unrecoverable to Coord. Down or Dropped supersedes a pending target and cancels its wait. [Publication and recovery](../../../../internal/streamingnode/server/wal/adaptor/replica_views.go)
 
 ## Cold start and promotion
 

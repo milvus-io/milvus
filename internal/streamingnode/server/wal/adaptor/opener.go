@@ -24,7 +24,6 @@ import (
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/options"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
@@ -285,13 +284,6 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 	if err != nil {
 		return nil, merr.Wrap(err, "load streaming node query views")
 	}
-	var desired []*viewpb.QueryViewOfShard
-	if roWAL.replicaPublisher != nil {
-		desired, err = resource.Resource().QueryViewCatalog().ListQueryViews(ctx)
-		if err != nil {
-			return nil, merr.Wrap(err, "recover replica QueryView targets")
-		}
-	}
 	// Recovery may publish this term's manifest before Open returns. Cleanup
 	// discards the writer on failure, so Sync must not reopen the same term.
 	if opt.Channel.WALReplicaID != 0 {
@@ -413,7 +405,7 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 		wal.queryViewHandler = readSide.readViews
 		wal.replicaViews = newWriterViewControl(roWAL.availableCtx, readSide, roWAL.replicaPublisher, persistedViews, catalog)
 		wal.replicaViews.persistence = roWAL.writerPersistence
-		wal.replicaViews.seed(opt.Channel.Name, desired)
+		wal.replicaViews.seed(opt.Channel.Name, persistedViews)
 	}
 	close(liveReady)
 	o.walInstances.Insert(id, wal)

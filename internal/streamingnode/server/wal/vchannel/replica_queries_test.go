@@ -31,6 +31,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
+	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 )
 
 // The first sealed version switches ownership of the rows. A new RO can
@@ -516,17 +517,17 @@ func TestWriterAssignmentFenceCoversOutOfOrderCommits(t *testing.T) {
 	mod.segments = map[int64]*segment.SegmentView{8: a, 10: b}
 	early, later := make(chan struct{}), make(chan struct{})
 	seen := make(chan struct{}, 8)
-	defer mockey.Mock((*segment.SegmentView).PublicationWait).To(func(s *segment.SegmentView, _ int64) <-chan struct{} {
+	defer mockey.Mock((*segment.SegmentView).PublicationWait).To(func(s *segment.SegmentView, _ int64) (<-chan struct{}, error) {
 		ch := early
 		if s == b {
 			ch = later
 		}
 		select {
 		case <-ch:
-			return nil
+			return nil, nil
 		default:
 			seen <- struct{}{}
-			return ch
+			return ch, nil
 		}
 	}).Build().UnPatch()
 	done := make(chan error, 1)
@@ -597,9 +598,9 @@ func TestDemotionCancelsAssignmentFence(t *testing.T) {
 	mod.segments = map[int64]*segment.SegmentView{1: new(segment.SegmentView)}
 	entered := make(chan struct{}, 4)
 	blocked := make(chan struct{})
-	defer mockey.Mock((*segment.SegmentView).PublicationWait).To(func(_ *segment.SegmentView, _ int64) <-chan struct{} {
+	defer mockey.Mock((*segment.SegmentView).PublicationWait).To(func(_ *segment.SegmentView, _ int64) (<-chan struct{}, error) {
 		entered <- struct{}{}
-		return blocked
+		return blocked, nil
 	}).Build().UnPatch()
 	ctx := t.Context()
 	meta := &viewpb.QueryViewMeta{Vchannel: "v1", RequiredStreamingVersion: 8}
@@ -612,6 +613,7 @@ func TestDemotionCancelsAssignmentFence(t *testing.T) {
 	detach()
 	require.ErrorIs(t, <-done, context.Canceled)
 	require.NoError(t, check(ctx)) // Follower preparation can resume.
+	require.NoError(t, q.WaitForAssignments(ctx, "v1", 8))
 	require.Zero(t, mod.confirmedQueryStreamingVersion)
 	next, detachNext := bind()
 	defer detachNext()
@@ -622,6 +624,61 @@ func TestDemotionCancelsAssignmentFence(t *testing.T) {
 	require.ErrorIs(t, check(canceled), context.Canceled)
 	meta.Vchannel = "retired"
 	require.NoError(t, q.newAssignmentCheck(meta)(ctx))
+	require.NoError(t, q.WaitForAssignments(ctx, meta.Vchannel, 8))
+	meta.RequiredStreamingVersion = 0
+	require.Nil(t, q.newAssignmentCheck(meta))
+	require.NoError(t, q.WaitForAssignments(ctx, "v1", 0))
+}
+
+func TestAssignmentFencePermanentFailure(t *testing.T) {
+	for _, order := range []string{"reject before wait", "reject after wait"} {
+		t.Run(order, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			q := NewReplicaQueries(ctx, "p", replica.NewBuffer(10), 10)
+			defer q.Close()
+			m, err := NewPChannelRecoveryManager(PChannelManagerConfig{PChannel: "p", VChannelMetas: map[string]*streamingpb.VChannelMeta{"v1": restoreSchemaTestMeta()}})
+			require.NoError(t, err)
+			defer m.Close()
+			detach := q.BindWriter(m)
+			defer detach()
+			mod := m.Module("v1")
+			mod.segments = map[int64]*segment.SegmentView{1: new(segment.SegmentView)}
+			rejected := retry.Unrecoverable(merr.ErrServiceInternal)
+			wait := make(chan struct{})
+			registered := make(chan struct{}, 2)
+			defer mockey.Mock((*segment.SegmentView).PublicationWait).To(func(*segment.SegmentView, int64) (<-chan struct{}, error) {
+				select {
+				case <-wait:
+					return nil, rejected
+				default:
+					registered <- struct{}{}
+					return wait, nil
+				}
+			}).Build().UnPatch()
+			check := q.newAssignmentCheck(&viewpb.QueryViewMeta{Vchannel: "v1", RequiredStreamingVersion: 8})
+			if order == "reject before wait" {
+				close(wait)
+			}
+			done := make(chan error, 1)
+			go func() { done <- q.WaitForAssignments(ctx, "v1", 8) }()
+			if order == "reject after wait" {
+				require.ErrorIs(t, check(ctx), nodescheduler.ErrDelay)
+				for range 2 {
+					select {
+					case <-registered:
+					case <-ctx.Done():
+						t.Fatal("missing publication waiter")
+					}
+				}
+				close(wait)
+			}
+			require.ErrorIs(t, <-done, rejected)
+			require.ErrorIs(t, check(ctx), rejected)
+			require.ErrorIs(t, check(ctx), rejected, "a second scheduler poll must retain the failure")
+			require.Zero(t, mod.confirmedQueryStreamingVersion)
+		})
+	}
 }
 
 func TestQueryViewYieldsWorkerForSegmentPublication(t *testing.T) {

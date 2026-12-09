@@ -14,7 +14,6 @@ import (
 
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
 	"github.com/milvus-io/milvus/internal/metastore"
-	"github.com/milvus-io/milvus/internal/metastore/kv/queryview"
 	"github.com/milvus-io/milvus/internal/metastore/kv/streamingcoord"
 	"github.com/milvus-io/milvus/internal/metastore/kv/streamingnode"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
@@ -29,6 +28,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 )
 
 func TestWriterViewReplicaPreparation(t *testing.T) {
@@ -189,7 +189,7 @@ func newReplicaPreparationTest(t *testing.T) *replicaPreparationTest {
 	store := etcdkv.NewEtcdKV(client, path.Join(root, t.Name(), uuid.NewString()))
 	t.Cleanup(func() { require.NoError(t, store.RemoveWithPrefix(context.Background(), "")) })
 	catalog := claimTestWriter(t, streamingnode.NewCataLog(store), "p", 8)
-	resource.InitForTest(t, resource.OptStreamingNodeCatalog(catalog), resource.OptQueryViewCatalog(queryview.NewQueryViewCatalog(store, "coord")))
+	resource.InitForTest(t, resource.OptStreamingNodeCatalog(catalog))
 	t.Cleanup(resource.Resource().TimeTickInspector().Close)
 
 	v1 := newQueryShutdownTestView("p_1v0", 10, viewpb.QueryViewState_QueryViewStateUp)
@@ -264,7 +264,6 @@ func (f *replicaPreparationTest) startReader(refresh func(context.Context) error
 func (f *replicaPreparationTest) push(state qviews.QueryViewState) <-chan qviews.QueryViewAtWorkNode {
 	view := proto.CloneOf(f.template)
 	view.Meta.State = viewpb.QueryViewState(state)
-	require.NoError(f.t, resource.Resource().QueryViewCatalog().SaveQueryViews(f.ctx, []*viewpb.QueryViewOfShard{view}))
 	reports := make(chan qviews.QueryViewAtWorkNode, 8)
 	f.control.ApplyViews([]handler.ApplyView{{
 		View: qviews.NewQueryViewAtWorkNodeFromProto(view),
@@ -469,6 +468,10 @@ func TestWriterViewReplayedUpAfterLocalDown(t *testing.T) {
 
 func TestPromotedReaderAppliesCommittedUp(t *testing.T) {
 	f := newReplicaPreparationTest(t)
+	// Model a handoff with only the view under test still durable. The reader
+	// never received the fixture's older Up, which would need its own load.
+	retired := newQueryShutdownTestView("p_1v0", 10, viewpb.QueryViewState_QueryViewStateDown)
+	require.NoError(t, f.catalog.SaveQueryViews(f.ctx, "p", []*viewpb.QueryViewOfShard{retired}))
 	var loads atomic.Int32
 	reader, sub := f.startReader(func(context.Context) error {
 		loads.Add(1)
@@ -495,13 +498,11 @@ func TestPromotedReaderAppliesCommittedUp(t *testing.T) {
 
 	persisted, err := f.catalog.ListQueryViews(f.ctx, "p")
 	require.NoError(t, err)
-	desired, err := resource.Resource().QueryViewCatalog().ListQueryViews(f.ctx)
-	require.NoError(t, err)
 	publisher := replica.NewPublisher(nil)
 	defer publisher.Close()
 	promoted := newWriterViewControl(f.ctx, &roWALAdaptorImpl{readViews: reader.handler, follower: reader}, publisher, persisted, f.catalog)
 	defer promoted.Stop()
-	promoted.seed("p", desired)
+	promoted.seed("p", persisted)
 
 	// The old writer already acknowledged Coord. No command or vote is replayed.
 	require.Eventually(t, func() bool {
@@ -515,117 +516,106 @@ func TestPromotedReaderAppliesCommittedUp(t *testing.T) {
 	require.EqualValues(t, 1, loads.Load())
 }
 
-func TestRecoveredPreparingWaitsBeforeFirstSnapshot(t *testing.T) {
+func TestSeedPublishesDurableUpAndDropsStalePreparing(t *testing.T) {
+	f := newReplicaPreparationTest(t)
+	persisted, err := f.catalog.ListQueryViews(f.ctx, "p")
+	require.NoError(t, err)
+	f.control.seed("p", persisted)
+	sub, snapshot, err := f.control.publisher.Subscribe(2)
+	require.NoError(t, err)
+	defer sub.Close()
+	require.Len(t, snapshot.QueryViews, 1)
+	require.Equal(t, f.v1, viewKey(snapshot.QueryViews[0]))
+	require.Equal(t, viewpb.QueryViewState_QueryViewStateUp, snapshot.QueryViews[0].Meta.State)
+	select {
+	case key := <-f.releases:
+		require.Equal(t, f.key, key)
+	case <-f.ctx.Done():
+		t.Fatal("stale Preparing resources were retained")
+	}
+}
+
+func TestAssignmentFailureReportsUnrecoverable(t *testing.T) {
+	for _, local := range []string{"Preparing", "Ready"} {
+		t.Run(local, func(t *testing.T) {
+			f := newReplicaPreparationTest(t)
+			f.template.Meta.RequiredStreamingVersion = 10
+			if local == "Ready" {
+				f.local.OnReady()
+			}
+			entered, reject := make(chan struct{}), make(chan struct{})
+			defer mockey.Mock((*vchannel.ReplicaQueries).WaitForAssignments).To(func(_ *vchannel.ReplicaQueries, ctx context.Context, _ string, _ int64) error {
+				close(entered)
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-reject:
+					return retry.Unrecoverable(merr.ErrServiceInternal)
+				}
+			}).Build().UnPatch()
+			f.reports = f.push(qviews.QueryViewStatePreparing)
+			select {
+			case <-entered:
+			case <-f.ctx.Done():
+				t.Fatal("assignment waiter did not register")
+			}
+			if local == "Ready" {
+				// The local Ready report has left the queue and coordinate is
+				// blocked on the assignment fence before waiting for RO votes.
+				require.Eventually(t, func() bool {
+					f.control.mu.Lock()
+					defer f.control.mu.Unlock()
+					op := f.control.operations[f.key]
+					return op != nil && len(op.local) == 0
+				}, time.Second, time.Millisecond)
+			}
+			close(reject)
+			f.expectReport(qviews.QueryViewStateUnrecoverable)
+			f.control.wg.Wait()
+			sub, snapshot, err := f.control.publisher.Subscribe(2)
+			require.NoError(t, err)
+			defer sub.Close()
+			require.Len(t, snapshot.QueryViews, 1)
+			require.Equal(t, f.key, viewKey(snapshot.QueryViews[0]))
+			require.Equal(t, viewpb.QueryViewState_QueryViewStateDown, snapshot.QueryViews[0].Meta.State)
+			f.checkDurableViews(f.v1)
+		})
+	}
+}
+
+func TestLivePreparingPublishesAfterAssignments(t *testing.T) {
 	f := newReplicaPreparationTest(t)
 	view := proto.CloneOf(f.template)
-	view.Meta.Version.QueryVersion += 10
+	view.Meta.Version.QueryVersion++
 	view.Meta.RequiredStreamingVersion = 10
-	entered, resume := make(chan struct{}), make(chan struct{})
+	entered, persisted := make(chan struct{}), make(chan struct{})
 	defer mockey.Mock((*vchannel.ReplicaQueries).WaitForAssignments).To(func(_ *vchannel.ReplicaQueries, ctx context.Context, vc string, required int64) error {
 		require.Equal(t, view.Meta.Vchannel, vc)
-		require.EqualValues(t, 10, required)
+		require.Equal(t, view.Meta.RequiredStreamingVersion, required)
 		close(entered)
 		select {
-		case <-resume:
+		case <-persisted:
 			return nil
 		case <-ctx.Done():
 			return ctx.Err()
 		}
 	}).Build().UnPatch()
-	f.control.seed("p", []*viewpb.QueryViewOfShard{view})
-	<-entered
-	_, _, err := f.control.publisher.Subscribe(2)
-	require.ErrorIs(t, err, merr.ErrServiceNotReady)
-	close(resume)
-	var sub *replica.Subscription
-	var state *streamingpb.WALReplicaState
-	require.Eventually(t, func() bool {
-		sub, state, err = f.control.publisher.Subscribe(2)
-		return err == nil
-	}, time.Second, time.Millisecond)
-	defer sub.Close()
-	for _, s := range state.QueryViews {
-		if s.Meta.Version.QueryVersion == view.Meta.Version.QueryVersion {
-			require.Equal(t, viewpb.QueryViewState_QueryViewStatePreparing, s.Meta.State)
-			return
-		}
-	}
-	t.Fatal("certified recovered Preparing missing from first snapshot")
-}
-
-func TestRecoveredPreparingFailureUnblocksReplicaSnapshot(t *testing.T) {
-	f := newReplicaPreparationTest(t)
-	failed := proto.CloneOf(f.template)
-	failed.Meta.RequiredStreamingVersion = 10
-	serving := newQueryShutdownTestView("p_1v0", 10, viewpb.QueryViewState_QueryViewStateUp)
-
-	entered, canceled := make(chan struct{}), make(chan struct{})
-	defer mockey.Mock((*vchannel.ReplicaQueries).WaitForAssignments).To(func(_ *vchannel.ReplicaQueries, ctx context.Context, _ string, _ int64) error {
-		close(entered)
-		<-ctx.Done()
-		close(canceled)
-		return nil // The catalog save can succeed concurrently with cancellation.
-	}).Build().UnPatch()
-	f.control.seed("p", []*viewpb.QueryViewOfShard{failed, serving})
+	f.control.ApplyViews([]handler.ApplyView{{View: qviews.NewQueryViewAtWorkNodeFromProto(view)}})
 	select {
 	case <-entered:
 	case <-f.ctx.Done():
-		t.Fatal("assignment publication did not start")
+		t.Fatal("assignment waiter did not register")
 	}
-	_, _, err := f.control.publisher.Subscribe(2)
-	require.ErrorIs(t, err, merr.ErrServiceNotReady)
-	f.local.OnUnrecoverable()
-	select {
-	case <-canceled:
-	case <-f.ctx.Done():
-		t.Fatal("failed preparation left assignment publication pending")
-	}
-	f.control.wg.Wait() // Include the late successful return from WaitForAssignments.
-
 	sub, snapshot, err := f.control.publisher.Subscribe(2)
 	require.NoError(t, err)
 	defer sub.Close()
-	states := make(map[qviews.QueryViewKey]viewpb.QueryViewState)
-	for _, v := range snapshot.QueryViews {
-		states[viewKey(v)] = v.Meta.State
-	}
-	require.Equal(t, map[qviews.QueryViewKey]viewpb.QueryViewState{
-		f.key: viewpb.QueryViewState_QueryViewStateDown,
-		f.v1:  viewpb.QueryViewState_QueryViewStateUp,
-	}, states)
-	f.checkDurableViews(f.v1)
-
-	// The other view can still collect both votes on this channel.
-	f.key, f.template = f.v1, serving
-	f.template.Meta.Control = &viewpb.QueryViewControl{PreemptServingLease: true}
-	f.reports = f.push(qviews.QueryViewStateDown)
-	sub.Report(&streamingpb.WALQueryViewReport{
-		View:       &viewpb.QueryViewKey{Shard: f.key.ShardID.IntoProto(), Version: f.key.QueryViewVersion.IntoProto()},
-		LocalState: viewpb.QueryViewState_QueryViewStateDown,
-	})
-	f.subscribe(3)(viewpb.QueryViewState_QueryViewStateDown)
-	f.expectReport(qviews.QueryViewStateDown)
-}
-
-func TestRecoveredUpRequiresChannelLocalCommit(t *testing.T) {
-	f := newReplicaPreparationTest(t)
-	committed := newQueryShutdownTestView("p_1v0", 10, viewpb.QueryViewState_QueryViewStateUp)
-	pending := proto.CloneOf(f.template)
-	pending.Meta.State = viewpb.QueryViewState_QueryViewStateUp
-	foreign := newQueryShutdownTestView("other_1v0", 10, viewpb.QueryViewState_QueryViewStateUp)
-	f.control.seed("p", []*viewpb.QueryViewOfShard{pending, foreign, committed})
-
-	sub, snapshot, err := f.control.publisher.Subscribe(2)
+	require.Len(t, snapshot.QueryViews, 1)
+	require.Equal(t, f.key, viewKey(snapshot.QueryViews[0]), "the new preparation is still waiting")
+	close(persisted)
+	change, err := sub.Next(f.ctx)
 	require.NoError(t, err)
-	defer sub.Close()
-	got := make(map[qviews.QueryViewKey]viewpb.QueryViewState)
-	for _, signal := range snapshot.QueryViews {
-		got[viewKey(signal)] = signal.Meta.State
-	}
-	require.Equal(t, map[qviews.QueryViewKey]viewpb.QueryViewState{
-		f.v1:  viewpb.QueryViewState_QueryViewStateUp,
-		f.key: viewpb.QueryViewState_QueryViewStatePreparing,
-	}, got)
+	require.Len(t, change.QueryViews, 1)
+	require.True(t, proto.Equal(view, change.QueryViews[0]))
 }
 
 func TestDownCancelsPendingAssignmentPublication(t *testing.T) {
@@ -640,14 +630,15 @@ func TestDownCancelsPendingAssignmentPublication(t *testing.T) {
 		close(stopped)
 		return ctx.Err()
 	}).Build().UnPatch()
-	f.control.seed("p", []*viewpb.QueryViewOfShard{view})
+	f.control.ApplyViews([]handler.ApplyView{{View: qviews.NewQueryViewAtWorkNodeFromProto(view)}})
 	select {
 	case <-entered:
 	case <-f.ctx.Done():
 		t.Fatal("writer did not start confirming assignments")
 	}
-	view.Meta.State = viewpb.QueryViewState_QueryViewStateDown
-	f.control.ApplyViews([]handler.ApplyView{{View: qviews.NewQueryViewAtWorkNodeFromProto(view)}})
+	down := proto.CloneOf(view)
+	down.Meta.State = viewpb.QueryViewState_QueryViewStateDown
+	f.control.ApplyViews([]handler.ApplyView{{View: qviews.NewQueryViewAtWorkNodeFromProto(down)}})
 	select {
 	case <-stopped:
 	case <-f.ctx.Done():
@@ -706,28 +697,4 @@ func TestRetiredViewCancelsStalePreparingBeforeReaderVotes(t *testing.T) {
 		}
 	}
 	t.Fatal("retired view missing from replica snapshot")
-}
-
-func TestWriterSeedDrainsRecoveredFailedViewUntilCoordDrops(t *testing.T) {
-	f := newReplicaPreparationTest(t)
-	failed := newQueryShutdownTestView("p_1v0", 10, viewpb.QueryViewState_QueryViewStateUnrecoverable)
-	failed.Meta.Control = &viewpb.QueryViewControl{PreemptServingLease: true}
-	f.control.seed("p", []*viewpb.QueryViewOfShard{failed, f.template})
-	sub, snapshot, err := f.control.publisher.Subscribe(2)
-	require.NoError(t, err)
-	defer sub.Close()
-	for _, view := range snapshot.QueryViews {
-		if viewKey(view) == f.v1 {
-			require.Equal(t, viewpb.QueryViewState_QueryViewStateDown, view.Meta.State)
-			_, err = f.views.AcquireUpView(f.ctx, f.v1.ShardID, f.v1.QueryViewVersion)
-			require.Error(t, err)
-			persisted, err := f.catalog.ListQueryViews(f.ctx, "p")
-			require.NoError(t, err)
-			require.Len(t, persisted, 1)
-			require.Equal(t, f.v1, viewKey(persisted[0]))
-			require.Equal(t, viewpb.QueryViewState_QueryViewStateUp, persisted[0].Meta.State)
-			return
-		}
-	}
-	t.Fatal("missing retirement for the recovered Up")
 }

@@ -6,7 +6,6 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 
 	"github.com/milvus-io/milvus/internal/metastore"
-	"github.com/milvus-io/milvus/internal/metastore/kv/queryview"
 	"github.com/milvus-io/milvus/internal/storage"
 	clientmanager "github.com/milvus-io/milvus/internal/streamingnode/client/manager"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/stats"
@@ -52,12 +51,6 @@ func (r *resourceImpl) ReplicaClient() *clientmanager.WALReplicaClient { return 
 func OptReplicaClient(etcd *clientv3.Client) optResourceInit {
 	return func(r *resourceImpl) { r.replicaClient = clientmanager.NewWALReplicaClient(etcd) }
 }
-
-func OptQueryViewCatalog(c queryview.QueryViewCatalog) optResourceInit {
-	return func(r *resourceImpl) { r.queryViewCatalog = c }
-}
-
-func (r *resourceImpl) QueryViewCatalog() queryview.QueryViewCatalog { return r.queryViewCatalog }
 
 // OptStreamingNodeCatalog provides the streaming node catalog to the resource.
 func OptStreamingNodeCatalog(catalog metastore.StreamingNodeCataLog) optResourceInit {
@@ -110,7 +103,6 @@ func Resource() *resourceImpl {
 // All utility on it is concurrent-safe and singleton.
 type resourceImpl struct {
 	replicaClient        *clientmanager.WALReplicaClient
-	queryViewCatalog     queryview.QueryViewCatalog
 	logger               *mlog.Logger
 	timestampAllocator   idalloc.Allocator
 	idAllocator          idalloc.Allocator

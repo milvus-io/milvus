@@ -23,6 +23,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
+	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 )
 
 func TestManagerSharesDefaultBuildersAndLazilyAllocatesRefs(t *testing.T) {
@@ -487,6 +488,7 @@ func TestManagerClassifiesLoadInfoPreparationFailure(t *testing.T) {
 		retryable bool
 	}{
 		{"coord_not_ready", merr.ErrServiceNotReady, true},
+		{"terminal_not_ready", retry.Unrecoverable(merr.ErrServiceNotReady), false},
 		{"collection_not_loaded", merr.WrapErrCollectionNotLoaded(1), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

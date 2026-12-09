@@ -16,45 +16,23 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
-	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 )
 
 func viewKey(v *viewpb.QueryViewOfShard) qviews.QueryViewKey {
 	return qviews.QueryViewKey{ShardID: qviews.NewShardIDFromQVMeta(v.Meta), QueryViewVersion: qviews.FromProtoQueryViewVersion(v.Meta.Version)}
 }
 
-// A promoted reader may still be Ready for a durable Up. Reconcile those views
-// locally and restore pending prepares through the same fence as live commands.
-func (h *writerViewControl) seed(pchannel string, desired []*viewpb.QueryViewOfShard) {
+// Restore this channel's committed views and retire any uncommitted reader
+// preparations. Coord replays outstanding commands when ViewSync reconnects.
+func (h *writerViewControl) seed(pchannel string, durable []*viewpb.QueryViewOfShard) {
 	var commands []handler.ApplyView
-	known := make(map[qviews.QueryViewKey]bool)
-	for _, v := range desired {
-		if funcutil.ToPhysicalChannel(v.Meta.Vchannel) != pchannel {
-			continue
-		}
-		key, state := viewKey(v), v.Meta.State
-		known[key] = true
-		if state == viewpb.QueryViewState_QueryViewStateUnrecoverable {
-			// Coord retains this failed target until it issues Dropped. Stop
-			// serving any recovered Up, but leave its durable marker to that command.
-			local := proto.CloneOf(v)
-			local.Meta.State = viewpb.QueryViewState_QueryViewStateDown
-			h.publisher.PublishView(local, local.Meta.State)
-			h.readSide.readViews.ApplyViews([]handler.ApplyView{{View: qviews.NewQueryViewAtWorkNodeFromProto(local)}})
-			continue
-		}
-		if state == viewpb.QueryViewState_QueryViewStateUp && !h.up[key] {
-			state = viewpb.QueryViewState_QueryViewStatePreparing
-		}
-		if state == viewpb.QueryViewState_QueryViewStatePreparing && v.Meta.RequiredStreamingVersion > 0 {
-			h.publisher.ExpectInitialView(key)
-		}
+	known := make(map[qviews.QueryViewKey]bool, len(durable))
+	for _, v := range durable {
+		known[viewKey(v)] = true
 		local := proto.CloneOf(v)
-		local.Meta.State = state
+		local.Meta.State = viewpb.QueryViewState_QueryViewStateUp
 		commands = append(commands, handler.ApplyView{View: qviews.NewQueryViewAtWorkNodeFromProto(local)})
 	}
-	// The read side can have a durable Up or an old writer's pending
-	// Preparing that disappeared from Coord before this writer opened.
 	f := h.readSide.follower
 	f.mu.Lock()
 	for key, previous := range f.current {
@@ -73,19 +51,29 @@ type viewOperation struct {
 	ctx               context.Context
 	cancel            context.CancelFunc
 	command           handler.ApplyView
+	observeMu         sync.Mutex
 	local             chan qviews.QueryViewAtWorkNode
 	publication       <-chan struct{}
+	publicationErr    error // protected by writerViewControl.mu
 	cancelPublication context.CancelFunc
 }
 
-// snview invokes callbacks serially under the shard lock. Keep the latest
-// local state without waiting for the writer's votes, catalog I/O or mutex.
+// Both the shard and the assignment waiter can report. Replacing the queued
+// result must never block a shard callback on the coordinator.
 func (op *viewOperation) observe(result qviews.QueryViewAtWorkNode) {
+	op.observeMu.Lock()
+	defer op.observeMu.Unlock()
 	select {
 	case <-op.local:
 	default:
 	}
 	op.local <- result
+}
+
+func (op *viewOperation) unrecoverableResult() qviews.QueryViewAtWorkNode {
+	view := op.command.View.IntoProto()
+	view.Meta.State = viewpb.QueryViewState_QueryViewStateUnrecoverable
+	return qviews.NewQueryViewAtWorkNodeFromProto(view)
 }
 
 // writerViewControl coordinates physical replicas on behalf of the logical SN.
@@ -184,15 +172,20 @@ func (h *writerViewControl) ApplyViews(batch []handler.ApplyView) {
 			publicationCtx, cancelPublication := context.WithCancel(ctx) //nolint:gosec // Local retirement cancels this wait early. Operation completion cancels the parent.
 			op.cancelPublication = cancelPublication
 			h.wg.Go(func() {
-				if h.readSide.readQueries.WaitForAssignments(publicationCtx, def.Meta.Vchannel, def.Meta.RequiredStreamingVersion) != nil {
-					return
-				}
+				err := h.readSide.readQueries.WaitForAssignments(publicationCtx, def.Meta.Vchannel, def.Meta.RequiredStreamingVersion)
 				h.mu.Lock()
 				defer h.mu.Unlock()
-				if publicationCtx.Err() == nil {
-					h.publisher.PublishView(def, signal)
-					close(published)
+				if publicationCtx.Err() != nil || errors.Is(err, context.Canceled) {
+					return
 				}
+				if err != nil {
+					op.publicationErr = err
+					h.publishDownLocked(op)
+					op.observe(op.unrecoverableResult())
+				} else {
+					h.publisher.PublishView(def, signal)
+				}
+				close(published)
 			})
 		}
 		h.wg.Go(func() {
@@ -231,6 +224,12 @@ func (h *writerViewControl) coordinate(op *viewOperation, committed, retireUp bo
 				return
 			case <-op.publication:
 			}
+			h.mu.Lock()
+			if op.publicationErr != nil {
+				result = op.unrecoverableResult()
+				state = result.State()
+			}
+			h.mu.Unlock()
 		}
 		switch {
 		case target == qviews.QueryViewStateUp && !appliedUp && (state == qviews.QueryViewStateReady || state == qviews.QueryViewStateUp):
@@ -287,9 +286,13 @@ func (h *writerViewControl) coordinate(op *viewOperation, committed, retireUp bo
 func (h *writerViewControl) publishDown(op *viewOperation) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if op.ctx.Err() != nil {
-		return
+	// An assignment failure already published Down before waking coordinate.
+	if op.ctx.Err() == nil && op.publicationErr == nil {
+		h.publishDownLocked(op)
 	}
+}
+
+func (h *writerViewControl) publishDownLocked(op *viewOperation) {
 	if op.cancelPublication != nil {
 		op.cancelPublication()
 	}

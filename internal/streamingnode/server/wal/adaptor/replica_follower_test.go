@@ -21,7 +21,6 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
 	"github.com/milvus-io/milvus/internal/metastore"
-	"github.com/milvus-io/milvus/internal/metastore/kv/queryview"
 	"github.com/milvus-io/milvus/internal/metastore/kv/streamingcoord"
 	"github.com/milvus-io/milvus/internal/metastore/kv/streamingnode"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -635,7 +634,7 @@ func coldReplicaTestOpener(t *testing.T, wrapStore ...func(kv.MetaKv) kv.MetaKv)
 	}
 	t.Cleanup(func() { require.NoError(t, store.RemoveWithPrefix(context.Background(), "")) })
 	catalog := streamingnode.NewCataLog(store)
-	resource.InitForTest(t, resource.OptStreamingNodeCatalog(catalog), resource.OptQueryViewCatalog(queryview.NewQueryViewCatalog(store, "coord")), resource.OptChunkManager(storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))), resource.OptReplicaClient(client))
+	resource.InitForTest(t, resource.OptStreamingNodeCatalog(catalog), resource.OptChunkManager(storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))), resource.OptReplicaClient(client))
 	t.Cleanup(resource.Resource().ReplicaClient().Close)
 	t.Cleanup(resource.Resource().TimeTickInspector().Close)
 	backend, err := registry.MustGetBuilder(message.WALNameTest).Build()
@@ -650,9 +649,8 @@ func coldReplicaTestOpener(t *testing.T, wrapStore ...func(kv.MetaKv) kv.MetaKv)
 func TestColdReplicaOpenFailures(t *testing.T) {
 	opener, _, _ := coldReplicaTestOpener(t)
 	catalog := resource.Resource().StreamingNodeCatalog()
-	queryCatalog := resource.Resource().QueryViewCatalog()
 	defer mockey.Mock((*openerAdaptorImpl).determineWALName).Return(message.WALNameTest, nil).Build().UnPatch()
-	for _, scenario := range []string{"writer checkpoint read", "reader checkpoint read", "writer term claim", "initial barrier", "initial checkpoint", "RO local views", "RW local views", "RW desired views"} {
+	for _, scenario := range []string{"writer checkpoint read", "reader checkpoint read", "writer term claim", "initial barrier", "initial checkpoint", "RO local views", "RW local views"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := t.Context()
 			channel := types.PChannelInfo{Name: uuid.NewString(), Term: 2, WALReplicaID: 1, AccessMode: types.AccessModeRW}
@@ -669,14 +667,10 @@ func TestColdReplicaOpenFailures(t *testing.T) {
 				hook = mockey.Mock(mockey.GetMethod(catalog, "ClaimRecoveryWriter")).Return(nil, context.DeadlineExceeded).Build()
 			case "initial checkpoint":
 				hook = mockey.Mock(mockey.GetMethod(catalog, "SaveRecoverySnapshot")).Return(context.DeadlineExceeded).Build()
-			case "RO local views", "RW local views", "RW desired views":
+			case "RO local views", "RW local views":
 				cp := (&utility.WALCheckpoint{MessageID: walimplstest.NewTestMessageID(0), Magic: utility.RecoveryMagicRecoveryStorageV2, Term: channel.Term}).IntoProto()
 				require.NoError(t, claimTestWriter(t, catalog, channel.Name, 1).SaveRecoverySnapshot(ctx, channel.Name, &metastore.WALRecoverySnapshot{ConsumeCheckpoint: cp}))
-				if scenario == "RW desired views" {
-					hook = mockey.Mock(mockey.GetMethod(queryCatalog, "ListQueryViews")).Return(nil, context.DeadlineExceeded).Build()
-				} else {
-					hook = mockey.Mock(mockey.GetMethod(catalog, "ListQueryViews")).Return(nil, context.DeadlineExceeded).Build()
-				}
+				hook = mockey.Mock(mockey.GetMethod(catalog, "ListQueryViews")).Return(nil, context.DeadlineExceeded).Build()
 			}
 			defer hook.UnPatch()
 			instance, err := opener.Open(ctx, &wal.OpenOption{Channel: channel})
