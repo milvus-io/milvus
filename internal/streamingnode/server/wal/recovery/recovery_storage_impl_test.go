@@ -1673,7 +1673,12 @@ func TestSummaryKeepsFlushingUntilLimiterRecovery(t *testing.T) {
 	rs.cfg.flushIdleMinBytes = 0
 	limiter := &recordingRecoveryTailRateLimiter{}
 	rs.tailController = newRecoveryTailController(rs.cfg, limiter, rs.metrics)
-	rs.summaryManager = newSummaryManagerWithStagedDelete(t, "test-vchannel", 50)
+	rs.summaryManager = newSummaryManagerWithStagedDelete(t, "cold", 50)
+	rs.ackTracker.Track(newAckTestTimeTickMessage(t, 49, 48)).Release()
+	cold := rs.ackTracker.Track(newRecoveryTestDeleteMessage(t, "cold", 50))
+	hot := newRecoveryTestDeleteMessage(t, "hot", 60)
+	rs.summaryManager.ObserveMessage(context.Background(), hot)
+	rs.ackTracker.Track(hot).Release()
 	rs.tailController.UpdateTrackerFrontiers(8<<30, 0, 100, time.Now())
 	rs.tailController.Publish(3<<30, 0)
 	require.True(t, rs.tailController.ShouldFlush())
@@ -1683,8 +1688,13 @@ func TestSummaryKeepsFlushingUntilLimiterRecovery(t *testing.T) {
 		rs.summaryWG.Wait()
 		rs.closeRecoveryResources()
 	})
-	require.Eventually(t, func() bool { return rs.summaryManager.LastAcked() == 50 }, 3*time.Second, time.Millisecond,
+	require.Never(t, func() bool { return len(rs.summaryManager.Manifest().GetChunks()) > 0 }, 2100*time.Millisecond, 10*time.Millisecond,
+		"tail pressure alone must not seal hot writes while the cold VChannel pins the checkpoint")
+	cold.Release()
+	require.Eventually(t, func() bool { return rs.summaryManager.LastAcked() == 60 }, 3*time.Second, time.Millisecond,
 		"Summary must still seal below 6GB while append admission needs to reach 4GB")
+	require.Len(t, rs.summaryManager.Manifest().GetChunks(), 1)
+	require.Equal(t, uint64(60), rs.consumeDirtySnapshot().Checkpoint.TimeTick)
 	rs.tailController.Publish(4<<30, 0)
 	require.False(t, rs.tailController.ShouldFlush())
 	actions, _ := limiter.snapshot()

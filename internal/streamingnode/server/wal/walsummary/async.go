@@ -14,12 +14,10 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 )
 
-// Run governs persistence and Delete-consumption backlog independently of
-// source-message acknowledgements. Uploaded Deletes remain consumption backlog
-// until materialized. materializationMaxAge only controls Delete consumption;
-// staged records seal on size or WAL tail pressure, never age. Chunk and manifest
-// I/O and retries use the scheduler.
-func (m *Manager) Run(ctx context.Context, materializationMaxAge time.Duration, underPressure func() bool) {
+// Run polls the completed WAL TimeTick that needs Summary persistence under
+// tail pressure. A zero target means no pressure flush is needed this round.
+// materializationMaxAge only controls Delete consumption.
+func (m *Manager) Run(ctx context.Context, materializationMaxAge time.Duration, pressureTarget func() uint64) {
 	interval := time.Second
 	if materializationMaxAge > 0 && materializationMaxAge < interval {
 		interval = materializationMaxAge
@@ -31,26 +29,39 @@ func (m *Manager) Run(ctx context.Context, materializationMaxAge time.Duration, 
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
-			force := underPressure != nil && underPressure()
-			m.flushBacklog(force)
+			if pressureTarget != nil {
+				m.flushBacklog(ctx, pressureTarget())
+			}
 			m.requestMaterializationBacklog(ctx, now, materializationMaxAge)
 		}
 	}
 }
 
-func (m *Manager) flushBacklog(underPressure bool) {
-	if !underPressure {
+func (m *Manager) flushBacklog(ctx context.Context, target uint64) {
+	if target == 0 {
 		return
 	}
 	m.mu.Lock()
-	if m.terminalErr != nil {
+	target = min(target, m.lastObserved)
+	if m.terminalErr != nil || target <= m.lastAcked {
 		m.mu.Unlock()
 		return
 	}
-	target := m.lastObserved
 	m.pressureThrough = max(m.pressureThrough, target)
+	// A queued chunk may already cover the target while its upload or first
+	// manifest publication is pending. Leave newer records in the open batch.
+	var err error
+	if target > m.sealedThrough {
+		_, err = m.sealLocked()
+	}
+	failed := err != nil && m.setTerminalErrorLocked(err)
 	m.mu.Unlock()
-	m.RequestFlushThrough(target)
+	if failed {
+		m.reportTerminalError(ctx, err)
+		return
+	}
+	m.scheduleWrite()
+	m.scheduleManifest()
 }
 
 // InitLastAcked seeds the already published global checkpoint's logical frontier.

@@ -36,11 +36,11 @@ func TestSummaryBacklogRequiresPressureAfterSourceAck(t *testing.T) {
 	require.Zero(t, tracker.Pending())
 	require.Equal(t, uint64(100), tracker.CompletedPoint().TimeTick)
 	require.Less(t, manager.LastAcked(), uint64(100))
-	var pressure atomic.Bool
+	var pressureTarget atomic.Uint64
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		manager.Run(ctx, time.Millisecond, pressure.Load)
+		manager.Run(ctx, time.Millisecond, pressureTarget.Load)
 	}()
 	t.Cleanup(func() {
 		cancel()
@@ -52,7 +52,7 @@ func TestSummaryBacklogRequiresPressureAfterSourceAck(t *testing.T) {
 	})
 	// Even an expired consumption age budget must not seal Summary storage.
 	require.Never(t, func() bool { return manager.LastAcked() == 100 }, 30*time.Millisecond, time.Millisecond)
-	pressure.Store(true)
+	pressureTarget.Store(tracker.CompletedPoint().TimeTick)
 	require.Eventually(t, func() bool {
 		return manager.LastAcked() == 100 && !manager.HasPendingWork()
 	}, 5*time.Second, time.Millisecond)
@@ -68,15 +68,24 @@ func TestSummaryBacklogPressure(t *testing.T) {
 	manager, _ := newTransformTestManagerWithStore(t)
 	ctx := context.Background()
 	manager.ObserveMessage(ctx, newTestDeleteMessage(t, "v1", 100, 10, 1))
-	manager.ObserveMessage(ctx, newTestDeleteMessage(t, "v2", 200, 10, 2))
-	manager.flushBacklog(false)
+	manager.ObserveMessage(ctx, newTestBarrierMessage(t, "v1", 150))
+	manager.flushBacklog(ctx, 0)
 	require.Empty(t, manager.pendingSealed)
-	manager.flushBacklog(true)
+	manager.flushBacklog(ctx, 100)
 	require.Len(t, manager.pendingSealed, 1, "pressure must flush a small batch")
-	manager.flushBacklog(true)
-	require.Len(t, manager.pendingSealed, 1, "an empty backlog creates no duplicate chunk")
+
+	// The first chunk covers the barrier at 150 even though its last record is at 100.
+	manager.ObserveMessage(ctx, newTestDeleteMessage(t, "v2", 200, 10, 2))
+	manager.flushBacklog(ctx, 150)
+	require.Len(t, manager.pendingSealed, 1, "an in-flight chunk already covers the target")
+	require.NoError(t, drainSummary(ctx, manager))
+	require.Equal(t, uint64(150), manager.LastAcked())
+	manager.flushBacklog(ctx, 150)
+	require.Empty(t, manager.pendingSealed, "an acknowledged target must leave newer records staged")
+	manager.flushBacklog(ctx, 200)
 	require.NoError(t, drainSummary(ctx, manager))
 	require.Equal(t, uint64(200), manager.LastAcked())
+	require.Len(t, manager.Manifest().GetChunks(), 2)
 }
 
 func TestAsyncSchedulerPersistsAndRestores(t *testing.T) {
@@ -416,13 +425,13 @@ func TestSummaryPressurePromotesQueuedWritesAndPublication(t *testing.T) {
 	first := m.pendingSealed[0].task
 	require.Empty(t, promoted)
 	require.Empty(t, m.pending)
-	m.flushBacklog(true) // Already sealed backlog still needs promotion.
+	m.flushBacklog(ctx, 100) // Already sealed backlog still needs promotion.
 	require.True(t, promoted[&first.priority])
 	require.NoError(t, first.Execute(ctx))
 	manifest := m.manifestTask
 	require.True(t, promoted[&manifest.priority])
 	clear(promoted)
-	m.flushBacklog(true) // The first manifest still gates the recovery frontier.
+	m.flushBacklog(ctx, 100) // The first manifest still gates the recovery frontier.
 	require.Same(t, manifest, m.manifestTask)
 	require.True(t, promoted[&manifest.priority])
 	require.NoError(t, manifest.Execute(ctx))
@@ -435,12 +444,12 @@ func TestSummaryPressurePromotesQueuedWritesAndPublication(t *testing.T) {
 	require.NoError(t, later.Execute(ctx))
 	require.Empty(t, promoted)
 	publication := m.manifestTask
-	m.flushBacklog(true) // Later publication does not gate this already confirmed frontier.
+	m.flushBacklog(ctx, 200) // Later publication does not gate this already confirmed frontier.
 	require.Same(t, publication, m.manifestTask)
 	require.False(t, promoted[&publication.priority])
 	require.NoError(t, publication.Execute(ctx))
 	require.Equal(t, uint64(200), m.LastAcked())
 	m.terminalErr = context.Canceled
-	m.flushBacklog(true)
+	m.flushBacklog(ctx, 300)
 	require.Same(t, publication, m.manifestTask)
 }
