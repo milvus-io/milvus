@@ -969,7 +969,11 @@ SegmentGrowingImpl::Insert(int64_t reserved_offset,
         // later batches directly. Do not repopulate chunks reclaimed by
         // try_remove_chunks. Scalar indexes do not take over raw-data
         // ownership from ConcurrentVector.
-        {
+        // HasRawData transitions monotonically false -> true once the async
+        // build publishes, so already-owned vector fields can skip acquiring
+        // raw_chunk_mutex_ entirely.
+        if (!(IsVectorDataType(field_meta.get_data_type()) &&
+              indexing_record_.HasRawData(field_id))) {
             auto raw_write = field_meta.is_vector()
                                  ? insert_record_.get_data_base(field_id)
                                        ->LockRawChunkWrite()
@@ -1304,7 +1308,8 @@ SegmentGrowingImpl::load_field_data_common(
     // Keep the load path aligned with Insert: once a vector interim index owns
     // raw data, append the loaded batch to the index without rebuilding raw
     // chunks. Scalar indexes do not take over raw-data ownership.
-    {
+    if (!(IsVectorDataType(field_meta.get_data_type()) &&
+          indexing_record_.HasRawData(field_id))) {
         auto raw_write =
             field_meta.is_vector()
                 ? insert_record_.get_data_base(field_id)->LockRawChunkWrite()

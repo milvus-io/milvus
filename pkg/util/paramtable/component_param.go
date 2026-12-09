@@ -5374,7 +5374,7 @@ This defaults to true, indicating that Milvus creates temporary index for growin
 
 	p.InterimIndexAsyncBuild = ParamItem{
 		Key:          "queryNode.segcore.interimIndex.asyncGrowingBuild",
-		Version:      "2.6.5",
+		Version:      "3.0.8",
 		DefaultValue: "false",
 		Doc: `build the first growing interim index in a background pool instead of on the insert path.
 Hot-updatable; a change only affects growing segments created afterwards.
@@ -5385,7 +5385,7 @@ Set true to enable the asynchronous build; false keeps the legacy synchronous bu
 
 	p.InterimIndexAsyncFinalizeBudgetMs = ParamItem{
 		Key:          "queryNode.segcore.interimIndex.asyncGrowingFinalizeBudgetMs",
-		Version:      "2.6.5",
+		Version:      "3.0.8",
 		DefaultValue: "20",
 		Formatter: func(v string) string {
 			if getAsInt(v) <= 0 {
@@ -5401,7 +5401,7 @@ Hot-updatable; a change only affects growing segments created afterwards.`,
 
 	p.InterimIndexAsyncCatchupDeadlineMs = ParamItem{
 		Key:          "queryNode.segcore.interimIndex.asyncGrowingCatchupDeadlineMs",
-		Version:      "2.6.5",
+		Version:      "3.0.8",
 		DefaultValue: "30000",
 		Formatter: func(v string) string {
 			if getAsInt(v) <= 0 {

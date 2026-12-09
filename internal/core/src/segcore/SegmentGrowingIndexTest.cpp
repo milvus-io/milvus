@@ -2117,9 +2117,6 @@ TEST(GrowingIndexAsyncBuildTest, OutOfOrderInsertsKeepWatermarkMonotonic) {
                               knowhere::IndexEnum::INDEX_FAISS_IVFFLAT,
                               knowhere::metric::L2,
                               /*nullable=*/false);
-    auto segment = CreateGrowingSegment(fixture.schema, fixture.meta);
-    auto* segment_impl = dynamic_cast<SegmentGrowingImpl*>(segment.get());
-    ASSERT_NE(segment_impl, nullptr);
 
     std::promise<void> parked;
     auto parked_future = parked.get_future();
@@ -2132,7 +2129,10 @@ TEST(GrowingIndexAsyncBuildTest, OutOfOrderInsertsKeepWatermarkMonotonic) {
             }
         }
     });
+    auto segment = CreateGrowingSegment(fixture.schema, fixture.meta);
     ScopedFlagOnExit release_on_exit(release);
+    auto* segment_impl = dynamic_cast<SegmentGrowingImpl*>(segment.get());
+    ASSERT_NE(segment_impl, nullptr);
 
     // Cross the threshold in one batch; the background task parks at
     // kBeforeBuild, freezing the segment in kBuilding.
@@ -2193,6 +2193,103 @@ TEST(GrowingIndexAsyncBuildTest, OutOfOrderInsertsKeepWatermarkMonotonic) {
         segment->Search(plan.get(), low_probe_ph.get(), 1000000);
     EXPECT_EQ(low_probe_sr->seg_offsets_[0], low_offset);
     EXPECT_NEAR(low_probe_sr->distances_[0], 0.0f, 1e-5);
+}
+
+TEST(GrowingIndexAsyncBuildTest,
+     OutOfOrderHighBatchWaitsForLowerHoleDuringActiveCatchUp) {
+    auto& config = SegcoreConfig::default_config();
+    ScopedSegcoreConfigRestore config_restore(config);
+    ScopedAsyncGrowingBuild async_build(config, true);
+    ApplyAsyncBuildConfig(config);
+
+    auto fixture =
+        MakeAsyncBuildFixture(DataType::VECTOR_FLOAT,
+                              knowhere::IndexEnum::INDEX_FAISS_IVFFLAT,
+                              knowhere::metric::L2,
+                              /*nullable=*/false);
+
+    using Phase = VectorFieldIndexing::GrowingBuildPhase;
+    using State = VectorFieldIndexing::GrowingIndexState;
+    std::atomic<bool> at_after_build{false};
+    std::atomic<bool> release_after_build{false};
+    std::atomic<int> finalize_checks{0};
+    ScopedBuildHook hook([&](Phase phase) {
+        if (phase == Phase::kAfterBuild) {
+            at_after_build.store(true);
+            while (!release_after_build.load()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+        } else if (phase == Phase::kBeforeFinalize) {
+            finalize_checks.fetch_add(1);
+        }
+    });
+    auto segment = CreateGrowingSegment(fixture.schema, fixture.meta);
+    ScopedFlagOnExit release_on_exit(release_after_build);
+    auto* segment_impl = dynamic_cast<SegmentGrowingImpl*>(segment.get());
+    ASSERT_NE(segment_impl, nullptr);
+
+    constexpr int64_t trigger_rows = kAsyncBuildThreshold + 302;  // 23000
+    InsertAsyncBatch(segment.get(), fixture.schema, trigger_rows, /*seed=*/42);
+    ASSERT_TRUE(WaitFlag(at_after_build, /*timeout_ms=*/60000));
+
+    // Reserve two ranges, then insert ONLY the higher range while CatchUp runs
+    // unparked. CatchUp must NOT copy or publish the unwritten lower hole or
+    // reclaim raw chunks until the lower range completes.
+    constexpr int64_t batch_rows = 2000;
+    auto low_offset = segment->PreInsert(batch_rows);   // [23000, 25000)
+    auto high_offset = segment->PreInsert(batch_rows);  // [25000, 27000)
+    ASSERT_EQ(low_offset + batch_rows, high_offset);
+
+    auto high_data = DataGen(fixture.schema, batch_rows, /*seed=*/100000);
+    auto low_data = DataGen(fixture.schema, batch_rows, /*seed=*/60000);
+    segment->Insert(high_offset,
+                    batch_rows,
+                    high_data.row_ids_.data(),
+                    high_data.timestamps_.data(),
+                    high_data.raw_);
+
+    release_after_build.store(true);
+    ASSERT_TRUE(WaitAtLeast(finalize_checks, 2, /*timeout_ms=*/10000));
+    EXPECT_EQ(segment_impl->get_indexing_record()
+                  .get_vec_field_indexing(fixture.vec)
+                  .get_growing_index_state(),
+              State::kBuilding);
+    EXPECT_FALSE(
+        segment_impl->get_indexing_record().SyncDataWithIndex(fixture.vec));
+    EXPECT_GT(segment_impl->get_insert_record()
+                  .get_data_base(fixture.vec)
+                  ->num_chunk(),
+              0);
+
+    // Closing the lower reservation unblocks contiguous catch-up through 27000.
+    segment->Insert(low_offset,
+                    batch_rows,
+                    low_data.row_ids_.data(),
+                    low_data.timestamps_.data(),
+                    low_data.raw_);
+    ASSERT_TRUE(WaitSynced(segment_impl, fixture.vec, /*timeout_ms=*/60000));
+    EXPECT_EQ(IndexedRowCount(segment_impl, fixture.vec),
+              trigger_rows + 2 * batch_rows);
+
+    auto plan = milvus::query::CreateSearchPlanByExpr(
+        fixture.schema, fixture.plan_str.data(), fixture.plan_str.size());
+    auto low_probe_vectors = low_data.get_col<float>(fixture.vec);
+    auto low_probe_ph =
+        MakeSingleDensePlaceholder(plan.get(), low_probe_vectors.data());
+    auto low_probe_sr =
+        segment->Search(plan.get(), low_probe_ph.get(), 1000000);
+    ASSERT_GE(low_probe_sr->seg_offsets_.size(), 1);
+    EXPECT_EQ(low_probe_sr->seg_offsets_[0], low_offset);
+    EXPECT_NEAR(low_probe_sr->distances_[0], 0.0f, 1e-5);
+
+    auto high_probe_vectors = high_data.get_col<float>(fixture.vec);
+    auto high_probe_ph =
+        MakeSingleDensePlaceholder(plan.get(), high_probe_vectors.data());
+    auto high_probe_sr =
+        segment->Search(plan.get(), high_probe_ph.get(), 1000000);
+    ASSERT_GE(high_probe_sr->seg_offsets_.size(), 1);
+    EXPECT_EQ(high_probe_sr->seg_offsets_[0], high_offset);
+    EXPECT_NEAR(high_probe_sr->distances_[0], 0.0f, 1e-5);
 }
 
 // The dividing assertion against async semantics: with async first build
@@ -2848,8 +2945,10 @@ TEST(GrowingIndexAsyncBuildTest, NullOnlyTailUsesUnlockedLogicalSlices) {
     InsertAsyncBatch(segment.get(), fixture.schema, initial, 17);
     ASSERT_TRUE(WaitFlag(at_finalize, 60000));
 
-    // More logical rows than one 8 MiB dense slice, zero physical rows.
-    constexpr int64_t tail = (8 << 20) / (kAsyncDim * sizeof(float)) + 1;
+    // More logical rows than two 8 MiB dense slices, zero physical rows, so
+    // catch-up must drain two unlocked logical slices before finalizing the
+    // 1-row remainder within budget.
+    constexpr int64_t tail = 2 * ((8 << 20) / (kAsyncDim * sizeof(float))) + 1;
     InsertAsyncBatch(
         segment.get(), fixture.schema, tail, 19, [&](GeneratedData& batch) {
             MakeDenseBatchAllNull(batch, fixture.vec);
@@ -2898,15 +2997,21 @@ TEST(GrowingIndexAsyncBuildTest, NullOnlyFinalizeDeferralHonorsDeadline) {
     auto* impl = dynamic_cast<SegmentGrowingImpl*>(segment.get());
     ASSERT_NE(impl, nullptr);
 
-    // Leave a payload gap so catch-up establishes a rate before finalize.
+    // Leave a payload gap so catch-up establishes a rate before finalize, then
+    // append an over-slice null-only tail so fits_budget forces deferral.
     InsertAsyncBatch(segment.get(), fixture.schema, 50000, 17);
     ASSERT_TRUE(WaitAtLeast(finalize_attempts, 1, 10000));
-    InsertAsyncBatch(
-        segment.get(), fixture.schema, 1, 19, [&](GeneratedData& batch) {
-            MakeDenseBatchAllNull(batch, fixture.vec);
-        });
+    constexpr int64_t over_slice_tail =
+        (8 << 20) / (kAsyncDim * sizeof(float)) + 1;
+    InsertAsyncBatch(segment.get(),
+                     fixture.schema,
+                     over_slice_tail,
+                     19,
+                     [&](GeneratedData& batch) {
+                         MakeDenseBatchAllNull(batch, fixture.vec);
+                     });
     // The catch-up clock started before the first finalize attempt. The
-    // deferral must honor it even though this one null row fits the budget.
+    // deferral must honor it once the deadline has elapsed.
     std::this_thread::sleep_for(std::chrono::milliseconds(deadline_ms));
     release_finalize.store(true);
 
@@ -2915,6 +3020,55 @@ TEST(GrowingIndexAsyncBuildTest, NullOnlyFinalizeDeferralHonorsDeadline) {
     EXPECT_FALSE(impl->get_indexing_record().SyncDataWithIndex(fixture.vec));
     EXPECT_GT(impl->get_insert_record().get_data_base(fixture.vec)->num_chunk(),
               0);
+}
+
+TEST(GrowingIndexAsyncBuildTest,
+     SampledInBudgetNullTailFinalizesWithoutDeferral) {
+    auto& config = SegcoreConfig::default_config();
+    ScopedSegcoreConfigRestore restore(config);
+    ScopedAsyncGrowingBuild async_build(config, true);
+    ScopedAsyncGrowingCatchupPolicy policy(
+        config, /*finalize_budget_ms=*/10000, /*catchup_deadline_ms=*/30000);
+    ApplyAsyncBuildConfig(config);
+
+    using Phase = VectorFieldIndexing::GrowingBuildPhase;
+    std::atomic<int> finalize_attempts{0};
+    std::atomic<bool> release_finalize{false};
+    ScopedBuildHook hook([&](Phase phase) {
+        if (phase == Phase::kBeforeFinalize &&
+            finalize_attempts.fetch_add(1) == 0) {
+            while (!release_finalize.load()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        }
+    });
+
+    auto fixture =
+        MakeAsyncBuildFixture(DataType::VECTOR_FLOAT,
+                              knowhere::IndexEnum::INDEX_FAISS_IVFFLAT,
+                              knowhere::metric::L2,
+                              /*nullable=*/true);
+    auto segment = CreateGrowingSegment(fixture.schema, fixture.meta);
+    ScopedFlagOnExit release_on_exit(release_finalize);
+    auto* impl = dynamic_cast<SegmentGrowingImpl*>(segment.get());
+    ASSERT_NE(impl, nullptr);
+
+    InsertAsyncBatch(segment.get(), fixture.schema, 50000, 17);
+    ASSERT_TRUE(WaitAtLeast(finalize_attempts, 1, 10000));
+    InsertAsyncBatch(
+        segment.get(), fixture.schema, 1, 19, [&](GeneratedData& batch) {
+            MakeDenseBatchAllNull(batch, fixture.vec);
+        });
+    release_finalize.store(true);
+
+    ASSERT_TRUE(WaitSynced(impl, fixture.vec, 10000));
+    EXPECT_EQ(finalize_attempts.load(), 1);
+    auto pin = impl->get_indexing_record()
+                   .get_vec_field_indexing(fixture.vec)
+                   .get_segment_indexing();
+    auto* index = dynamic_cast<milvus::index::VectorIndex*>(pin.get());
+    ASSERT_NE(index, nullptr);
+    EXPECT_EQ(index->GetLogicalCount(), 50001);
 }
 
 TEST(GrowingIndexAsyncBuildTest, NullableLoadWaitsForBuildablePrefix) {
@@ -3699,15 +3853,35 @@ TEST(GrowingIndexAsyncBuildTest,
         knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR;
     ApplyInterimIndexConfigForTest(interim_config, config);
 
-    std::atomic<bool> at_before_build{false};
+    constexpr int64_t total_rows = 25000;
+    const ConcurrentVector<milvus::FloatVector>* mmap_vec_col = nullptr;
+    float expected_first = 0.0f;
+    float expected_last = 0.0f;
+    std::atomic<bool> at_after_build{false};
     std::atomic<bool> release_build{false};
+    std::atomic<bool> mmap_read_matched{false};
     ScopedBuildHook hook([&](VectorFieldIndexing::GrowingBuildPhase phase) {
-        if (phase != VectorFieldIndexing::GrowingBuildPhase::kBeforeBuild) {
+        if (phase != VectorFieldIndexing::GrowingBuildPhase::kAfterBuild) {
             return;
         }
-        at_before_build.store(true);
+        at_after_build.store(true);
         while (!release_build.load()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        // ~SegmentGrowingImpl()'s destructor body has already run and teardown
+        // is blocked joining this worker; reading the mmap-backed vector chunks
+        // here faults under ASan if mmap_descriptor_ was unregistered early.
+        if (mmap_vec_col != nullptr) {
+            auto chunks = mmap_vec_col->acquire_chunks();
+            const auto* first_row = static_cast<const float*>(
+                mmap_vec_col->get_physical_element(chunks, 0));
+            const auto* last_row = static_cast<const float*>(
+                mmap_vec_col->get_physical_element(chunks, total_rows - 1));
+            if (first_row != nullptr && last_row != nullptr &&
+                first_row[0] == expected_first &&
+                last_row[kAsyncDim - 1] == expected_last) {
+                mmap_read_matched.store(true);
+            }
         }
     });
 
@@ -3717,12 +3891,33 @@ TEST(GrowingIndexAsyncBuildTest,
                               knowhere::metric::L2,
                               /*nullable=*/false);
     auto segment = CreateGrowingSegment(fixture.schema, fixture.meta);
-    InsertAsyncBatch(segment.get(), fixture.schema, 25000, 13);
-    ASSERT_TRUE(WaitFlag(at_before_build, /*timeout_ms=*/60000));
-    // MmapManager::GetDiskUsage() was removed upstream (dead-code sweep), so
-    // the mmap-liveness evidence is now behavioral: the destructor must block
-    // below while the build is parked, and once released the build reads the
-    // mmap-backed chunks -- a premature unmap faults under ASAN.
+    ScopedFlagOnExit release_on_exit(release_build);
+    auto* segment_impl = dynamic_cast<SegmentGrowingImpl*>(segment.get());
+    ASSERT_NE(segment_impl, nullptr);
+
+    mmap_vec_col = dynamic_cast<const ConcurrentVector<milvus::FloatVector>*>(
+        segment_impl->get_insert_record().get_data_base(fixture.vec));
+    ASSERT_NE(mmap_vec_col, nullptr);
+    ASSERT_TRUE(mmap_vec_col->is_mmap());
+
+    std::weak_ptr<storage::MmapChunkDescriptor> weak_desc =
+        segment_impl->get_mmap_descriptor();
+    auto mcm = storage::MmapManager::GetInstance().GetMmapChunkManager();
+    ASSERT_NE(mcm, nullptr);
+    {
+        auto pinned = weak_desc.lock();
+        ASSERT_NE(pinned, nullptr);
+        ASSERT_TRUE(mcm->HasRegister(pinned));
+    }
+
+    auto inserted =
+        InsertAsyncBatch(segment.get(), fixture.schema, total_rows, 13);
+    auto inserted_vecs = inserted.get_col<float>(fixture.vec);
+    ASSERT_EQ(inserted_vecs.size(),
+              static_cast<size_t>(total_rows * kAsyncDim));
+    expected_first = inserted_vecs.front();
+    expected_last = inserted_vecs.back();
+    ASSERT_TRUE(WaitFlag(at_after_build, /*timeout_ms=*/60000));
 
     std::atomic<bool> destroy_started{false};
     std::atomic<bool> destroyed{false};
@@ -3735,9 +3930,22 @@ TEST(GrowingIndexAsyncBuildTest,
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
     EXPECT_FALSE(destroyed.load());
 
+    // Verify mmap_descriptor_ remains registered in MmapChunkManager while
+    // teardown is blocked joining the in-flight worker. Drop the temporary
+    // shared_ptr before releasing the worker so teardown owns the last ref.
+    {
+        auto during_join = weak_desc.lock();
+        EXPECT_NE(during_join, nullptr);
+        if (during_join != nullptr) {
+            EXPECT_TRUE(mcm->HasRegister(during_join));
+        }
+    }
+
     release_build.store(true);
     destroyer.join();
     EXPECT_TRUE(destroyed.load());
+    EXPECT_TRUE(mmap_read_matched.load());
+    EXPECT_TRUE(weak_desc.expired());
 }
 
 // Spec §7 G2 step 3b / §4.6, the kQueued half of the destructor handshake

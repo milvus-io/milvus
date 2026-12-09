@@ -88,9 +88,6 @@ SegcoreSetAsyncGrowingIndexCatchupDeadlineMs(const int64_t value);
 void
 SegcoreSetGrowingIndexBuildPoolRatio(const float value);
 
-void
-SegcoreInterminDenseIndexType(const char*);
-
 CStatus
 SegcoreSetDenseVectorInterminIndexRefineQuantType(const char*);
 

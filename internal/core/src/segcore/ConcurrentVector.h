@@ -346,9 +346,13 @@ class VectorBase {
 
     void
     ReclaimRawChunks() {
-        std::unique_lock lock(raw_chunk_mutex_);
-        if (num_chunk() > 0) {
-            clear();
+        ChunkSnapshot retired;
+        {
+            std::unique_lock lock(raw_chunk_mutex_);
+            if (num_chunk() > 0) {
+                retired = acquire_chunks();
+                clear();
+            }
         }
     }
 

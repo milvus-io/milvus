@@ -317,8 +317,19 @@ class VectorFieldIndexing : public FieldIndexing {
     // For tests/diagnostics only; the read path must not branch on this.
     GrowingIndexState
     get_growing_index_state() const {
-        return state_.load();
+        return state_.load(std::memory_order_acquire);
     }
+
+    bool
+    is_async_build_enabled() const {
+        return async_build_enabled_;
+    }
+
+    void
+    AppendSegmentIndexSparseProto(int64_t reserved_offset,
+                                  int64_t size,
+                                  const DataArray* stream_data,
+                                  const VectorBase* field_raw_data);
 
     void
     AppendSegmentIndexDense(int64_t reserved_offset,
@@ -391,6 +402,10 @@ class VectorFieldIndexing : public FieldIndexing {
 
  private:
     VectorBase* const raw_column_;  // InsertRecord outlives the build worker.
+
+    std::unique_ptr<index::VectorIndex>
+    make_empty_index(DataType data_type,
+                     const VectorBase* field_raw_data) const;
 
     void
     recreate_index(DataType data_type, const VectorBase* field_raw_data);
@@ -486,18 +501,21 @@ class VectorFieldIndexing : public FieldIndexing {
                      int64_t upto,
                      int64_t new_data_dim);
 
-    // Advances the raw-data watermark consumed by the catch-up task. Caller
-    // holds append_mutex_. Deliberately a max-store, not a plain store:
-    // catch-up completeness ("the index covers every row whose
-    // AppendingIndex returned") would otherwise rest entirely on the
-    // unenforced invariant that Insert calls into one segment are strictly
-    // ordered (single writer). The legacy AddBatch* offset arithmetic shares
-    // that assumption and is NOT protected here; the max only makes the
-    // async watermark self-healing against reordered inserts instead of
-    // silently dropping rows from the published index.
-    void
-    AdvanceWatermarkLocked(int64_t upto) {
-        pending_upto_.store(std::max(pending_upto_.load(), upto));
+    // Records completed raw range [reserved_offset, reserved_offset + size)
+    // and advances pending_upto_ only to the contiguous completed prefix
+    // [0, raw_ready_.GetAck()). Caller holds append_mutex_.
+    int64_t
+    RecordAsyncRawRangeLocked(int64_t reserved_offset,
+                              int64_t size,
+                              int64_t new_data_dim) {
+        if (size > 0) {
+            raw_ready_.AddSegment(reserved_offset, reserved_offset + size);
+            max_raw_end_ = std::max(max_raw_end_, reserved_offset + size);
+        }
+        max_sparse_dim_ = std::max(max_sparse_dim_, new_data_dim);
+        const int64_t contiguous_end = raw_ready_.GetAck();
+        pending_upto_.store(contiguous_end);
+        return contiguous_end;
     }
 
     // Background task body: first build, then catch up, then publish. Any
@@ -607,10 +625,13 @@ class VectorFieldIndexing : public FieldIndexing {
     const int64_t async_catchup_deadline_ms_;
 
     std::atomic<GrowingIndexState> state_{GrowingIndexState::kNotBuilt};
-    // Monotonic logical raw-data watermark: the largest reserved_offset + size
-    // whose set_data_raw has completed. Written under append_mutex_ by insert,
-    // read lock-free by the background task.
+    // Contiguous logical raw-data watermark: the largest prefix [0, ack) whose
+    // set_data_raw has completed across all earlier reservations. Written under
+    // append_mutex_ by insert, read lock-free by the background task.
     std::atomic<int64_t> pending_upto_{0};
+    AckResponder raw_ready_;
+    int64_t max_raw_end_{0};
+    int64_t max_sparse_dim_{0};
     // Serializes every mutation of index_ plus the state_ read-and-act on the
     // insert side (spec §4.2).
     std::mutex append_mutex_;

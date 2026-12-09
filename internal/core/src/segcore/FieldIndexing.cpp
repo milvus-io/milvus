@@ -26,6 +26,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 #include "segcore/default_fs.h"
@@ -200,42 +201,50 @@ IndexingRecord::AppendingIndex(int64_t reserved_offset,
     auto type = indexing_ptr->get_data_type();
     auto field_raw_data = record.get_data_base(fieldId);
 
+    auto* vec_indexing = dynamic_cast<VectorFieldIndexing*>(indexing_ptr);
+    const bool async_vec =
+        vec_indexing != nullptr && vec_indexing->is_async_build_enabled();
+
     int64_t valid_count = reserved_offset + size;
     if (field_meta.is_nullable() && field_raw_data->is_mapping_storage()) {
         valid_count = field_raw_data->get_valid_count();
     }
+    const bool should_append_vec =
+        async_vec ? (size > 0)
+                  : (valid_count >= indexing_ptr->get_build_threshold());
 
-    if (type == DataType::VECTOR_FLOAT &&
-        valid_count >= indexing_ptr->get_build_threshold()) {
+    if (type == DataType::VECTOR_FLOAT && should_append_vec) {
         indexing_ptr->AppendSegmentIndexDense(
             reserved_offset,
             size,
             field_raw_data,
             stream_data->vectors().float_vector().data().data());
-    } else if (type == DataType::VECTOR_FLOAT16 &&
-               valid_count >= indexing_ptr->get_build_threshold()) {
+    } else if (type == DataType::VECTOR_FLOAT16 && should_append_vec) {
         indexing_ptr->AppendSegmentIndexDense(
             reserved_offset,
             size,
             field_raw_data,
             stream_data->vectors().float16_vector().data());
-    } else if (type == DataType::VECTOR_BFLOAT16 &&
-               valid_count >= indexing_ptr->get_build_threshold()) {
+    } else if (type == DataType::VECTOR_BFLOAT16 && should_append_vec) {
         indexing_ptr->AppendSegmentIndexDense(
             reserved_offset,
             size,
             field_raw_data,
             stream_data->vectors().bfloat16_vector().data());
-    } else if (type == DataType::VECTOR_SPARSE_U32_F32 &&
-               valid_count >= indexing_ptr->get_build_threshold()) {
-        auto data = SparseBytesToRows(
-            stream_data->vectors().sparse_float_vector().contents());
-        indexing_ptr->AppendSegmentIndexSparse(
-            reserved_offset,
-            size,
-            stream_data->vectors().sparse_float_vector().dim(),
-            field_raw_data,
-            data.get());
+    } else if (type == DataType::VECTOR_SPARSE_U32_F32 && should_append_vec) {
+        if (async_vec) {
+            vec_indexing->AppendSegmentIndexSparseProto(
+                reserved_offset, size, stream_data, field_raw_data);
+        } else {
+            auto data = SparseBytesToRows(
+                stream_data->vectors().sparse_float_vector().contents());
+            indexing_ptr->AppendSegmentIndexSparse(
+                reserved_offset,
+                size,
+                stream_data->vectors().sparse_float_vector().dim(),
+                field_raw_data,
+                data.get());
+        }
     } else if (type == DataType::GEOMETRY) {
         // For geometry fields, append data incrementally to RTree index
         indexing_ptr->AppendSegmentIndex(
@@ -262,6 +271,10 @@ IndexingRecord::AppendingIndex(int64_t reserved_offset,
     const void* p = data->Data();
     auto vec_base = record.get_data_base(fieldId);
 
+    auto* vec_indexing = dynamic_cast<VectorFieldIndexing*>(indexing_ptr);
+    const bool async_vec =
+        vec_indexing != nullptr && vec_indexing->is_async_build_enabled();
+
     int64_t valid_count = reserved_offset + size;
     if (field_meta.is_nullable() && vec_base->is_mapping_storage()) {
         // Load can materialize the full column before dispatching its
@@ -269,14 +282,16 @@ IndexingRecord::AppendingIndex(int64_t reserved_offset,
         valid_count = vec_base->get_offset_mapping().ValidCountBelow(
             reserved_offset + size);
     }
+    const bool should_append_vec =
+        async_vec ? (size > 0)
+                  : (valid_count >= indexing_ptr->get_build_threshold());
 
     if ((type == DataType::VECTOR_FLOAT || type == DataType::VECTOR_FLOAT16 ||
          type == DataType::VECTOR_BFLOAT16) &&
-        valid_count >= indexing_ptr->get_build_threshold()) {
+        should_append_vec) {
         indexing_ptr->AppendSegmentIndexDense(
             reserved_offset, size, vec_base, p);
-    } else if (type == DataType::VECTOR_SPARSE_U32_F32 &&
-               valid_count >= indexing_ptr->get_build_threshold()) {
+    } else if (type == DataType::VECTOR_SPARSE_U32_F32 && should_append_vec) {
         indexing_ptr->AppendSegmentIndexSparse(
             reserved_offset,
             size,
@@ -361,12 +376,12 @@ VectorFieldIndexing::~VectorFieldIndexing() {
     build_ctrl_->finished.wait();
 }
 
-void
-VectorFieldIndexing::recreate_index(DataType data_type,
-                                    const VectorBase* field_raw_data) {
+std::unique_ptr<index::VectorIndex>
+VectorFieldIndexing::make_empty_index(DataType data_type,
+                                      const VectorBase* field_raw_data) const {
     const auto index_version = segcore_config_.get_interim_index_version();
     if (IsSparseFloatVectorDataType(data_type)) {
-        index_ = std::make_unique<index::VectorMemIndex<sparse_u32_f32>>(
+        return std::make_unique<index::VectorMemIndex<sparse_u32_f32>>(
             DataType::NONE,
             config_->GetIndexType(),
             config_->GetMetricType(),
@@ -382,7 +397,7 @@ VectorFieldIndexing::recreate_index(DataType data_type,
                                               concurrent_fp32_vec](size_t id) {
             return (const void*)field_raw_data_ptr->get_physical_element(id);
         };
-        index_ = std::make_unique<index::VectorMemIndex<float>>(
+        return std::make_unique<index::VectorMemIndex<float>>(
             DataType::NONE,
             config_->GetIndexType(),
             config_->GetMetricType(),
@@ -399,7 +414,7 @@ VectorFieldIndexing::recreate_index(DataType data_type,
                                               concurrent_fp16_vec](size_t id) {
             return (const void*)field_raw_data_ptr->get_physical_element(id);
         };
-        index_ = std::make_unique<index::VectorMemIndex<float16>>(
+        return std::make_unique<index::VectorMemIndex<float16>>(
             DataType::NONE,
             config_->GetIndexType(),
             config_->GetMetricType(),
@@ -416,13 +431,20 @@ VectorFieldIndexing::recreate_index(DataType data_type,
                                               concurrent_bf16_vec](size_t id) {
             return (const void*)field_raw_data_ptr->get_physical_element(id);
         };
-        index_ = std::make_unique<index::VectorMemIndex<bfloat16>>(
+        return std::make_unique<index::VectorMemIndex<bfloat16>>(
             DataType::NONE,
             config_->GetIndexType(),
             config_->GetMetricType(),
             index_version,
             view_data);
     }
+    return nullptr;
+}
+
+void
+VectorFieldIndexing::recreate_index(DataType data_type,
+                                    const VectorBase* field_raw_data) {
+    index_ = make_empty_index(data_type, field_raw_data);
     built_.store(false);
     sync_with_index_.store(false);
     index_cur_.store(0);
@@ -609,6 +631,10 @@ VectorFieldIndexing::BuildFirstIndexSparse(const VectorBase* field_raw_data,
     std::vector<value_type> staging;
     const void* data_ptr =
         CopySparseRows(field_raw_data, 0, build_threshold, staging);
+    const auto* rows = static_cast<const value_type*>(data_ptr);
+    for (int64_t i = 0; i < build_threshold; ++i) {
+        dim = std::max(dim, rows[i].dim());
+    }
 
     auto dataset = knowhere::GenDataSet(build_threshold, dim, data_ptr);
     dataset->SetIsSparse(true);
@@ -659,6 +685,11 @@ VectorFieldIndexing::AddBatchDense(int64_t reserved_offset,
             sync_with_index_.store(true);
             return;
         }
+        AssertInfo(
+            add_count <= total_count,
+            "growing index cursor ({}) lags behind append batch offset ({})",
+            index_cur_.load(),
+            reserved_offset);
         auto data_ptr = static_cast<const char*>(data_source) +
                         (total_count - add_count) * vec_length;
         auto dataset = knowhere::GenDataSet(add_count, dim, data_ptr);
@@ -720,6 +751,11 @@ VectorFieldIndexing::AddBatchSparse(int64_t reserved_offset,
             sync_with_index_.store(true);
             return;
         }
+        AssertInfo(add_count <= total_count,
+                   "growing sparse index cursor ({}) lags behind append batch "
+                   "offset ({})",
+                   index_cur_.load(),
+                   reserved_offset);
         auto data_ptr = source + (total_count - add_count);
         auto dataset = knowhere::GenDataSet(add_count, dim, data_ptr);
         dataset->SetIsSparse(true);
@@ -760,6 +796,65 @@ VectorFieldIndexing::AddBatchSparse(int64_t reserved_offset,
 }
 
 void
+VectorFieldIndexing::AppendSegmentIndexSparseProto(
+    int64_t reserved_offset,
+    int64_t size,
+    const DataArray* stream_data,
+    const VectorBase* field_raw_data) {
+    AssertInfo(get_data_type() == DataType::VECTOR_SPARSE_U32_F32,
+               "Data type of vector field is not VECTOR_SPARSE_U32_F32");
+    auto field_source =
+        dynamic_cast<const ConcurrentVector<SparseFloatVector>*>(
+            field_raw_data);
+    AssertInfo(field_source,
+               "field_raw_data can't cast to "
+               "ConcurrentVector<SparseFloatVector> type");
+    if (index_unavailable_.load() || size <= 0) {
+        return;
+    }
+    const int64_t new_data_dim =
+        stream_data->vectors().sparse_float_vector().dim();
+    if (!async_build_enabled_) {
+        auto rows = SparseBytesToRows(
+            stream_data->vectors().sparse_float_vector().contents());
+        AppendSegmentIndexSparse(
+            reserved_offset, size, new_data_dim, field_raw_data, rows.get());
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(append_mutex_);
+    const int64_t contiguous_end =
+        RecordAsyncRawRangeLocked(reserved_offset, size, new_data_dim);
+    switch (state_.load(std::memory_order_relaxed)) {
+        case GrowingIndexState::kNotBuilt: {
+            const int64_t valid_ready =
+                field_raw_data->is_mapping_storage()
+                    ? PhysicalTarget(field_raw_data, contiguous_end)
+                    : contiguous_end;
+            if (valid_ready >= get_build_threshold()) {
+                StartBuildLocked(
+                    field_raw_data, contiguous_end, max_sparse_dim_);
+            }
+            break;
+        }
+        case GrowingIndexState::kBuilding:
+            break;
+        case GrowingIndexState::kSynced: {
+            auto rows = SparseBytesToRows(
+                stream_data->vectors().sparse_float_vector().contents());
+            AddBatchSparse(reserved_offset,
+                           size,
+                           new_data_dim,
+                           field_raw_data,
+                           rows.get());
+            break;
+        }
+        case GrowingIndexState::kDisabled:
+            break;
+    }
+}
+
+void
 VectorFieldIndexing::AppendSegmentIndexSparse(int64_t reserved_offset,
                                               int64_t size,
                                               int64_t new_data_dim,
@@ -773,7 +868,7 @@ VectorFieldIndexing::AppendSegmentIndexSparse(int64_t reserved_offset,
     AssertInfo(field_source,
                "field_raw_data can't cast to "
                "ConcurrentVector<SparseFloatVector> type");
-    if (index_unavailable_.load()) {
+    if (index_unavailable_.load() || size <= 0) {
         return;
     }
 
@@ -800,16 +895,21 @@ VectorFieldIndexing::AppendSegmentIndexSparse(int64_t reserved_offset,
     // index -- later kSynced batches would then compute a negative source
     // offset in AddBatchSparse (out-of-bounds read). See spec §4.2.
     std::lock_guard<std::mutex> lock(append_mutex_);
-    switch (state_.load()) {
-        case GrowingIndexState::kNotBuilt:
-            StartBuildLocked(
-                field_raw_data, reserved_offset + size, new_data_dim);
+    const int64_t contiguous_end =
+        RecordAsyncRawRangeLocked(reserved_offset, size, new_data_dim);
+    switch (state_.load(std::memory_order_relaxed)) {
+        case GrowingIndexState::kNotBuilt: {
+            const int64_t valid_ready =
+                field_raw_data->is_mapping_storage()
+                    ? PhysicalTarget(field_raw_data, contiguous_end)
+                    : contiguous_end;
+            if (valid_ready >= get_build_threshold()) {
+                StartBuildLocked(
+                    field_raw_data, contiguous_end, max_sparse_dim_);
+            }
             break;
+        }
         case GrowingIndexState::kBuilding:
-            // pending_upto_ is written after this batch's set_data_raw
-            // completed (SegmentGrowingImpl::Insert step ordering), so it is
-            // an exact raw-data watermark for the catch-up task.
-            AdvanceWatermarkLocked(reserved_offset + size);
             break;
         case GrowingIndexState::kSynced:
             AddBatchSparse(reserved_offset,
@@ -835,7 +935,7 @@ VectorFieldIndexing::AppendSegmentIndexDense(int64_t reserved_offset,
                "VECTOR_FLOAT16,VECTOR_BFLOAT16)");
     AssertInfo(ConcurrentDenseVectorCheck(field_raw_data, get_data_type()),
                "vec_base can't cast to ConcurrentVector type");
-    if (index_unavailable_.load()) {
+    if (index_unavailable_.load() || size <= 0) {
         return;
     }
     if (!async_build_enabled_) {
@@ -857,13 +957,21 @@ VectorFieldIndexing::AppendSegmentIndexDense(int64_t reserved_offset,
     // Async path; see the note in AppendSegmentIndexSparse for why state_ must
     // be read and acted on inside append_mutex_.
     std::lock_guard<std::mutex> lock(append_mutex_);
-    switch (state_.load()) {
-        case GrowingIndexState::kNotBuilt:
-            StartBuildLocked(
-                field_raw_data, reserved_offset + size, /*new_data_dim=*/0);
+    const int64_t contiguous_end =
+        RecordAsyncRawRangeLocked(reserved_offset, size, /*new_data_dim=*/0);
+    switch (state_.load(std::memory_order_relaxed)) {
+        case GrowingIndexState::kNotBuilt: {
+            const int64_t valid_ready =
+                field_raw_data->is_mapping_storage()
+                    ? PhysicalTarget(field_raw_data, contiguous_end)
+                    : contiguous_end;
+            if (valid_ready >= get_build_threshold()) {
+                StartBuildLocked(
+                    field_raw_data, contiguous_end, /*new_data_dim=*/0);
+            }
             break;
+        }
         case GrowingIndexState::kBuilding:
-            AdvanceWatermarkLocked(reserved_offset + size);
             break;
         case GrowingIndexState::kSynced:
             AddBatchDense(reserved_offset, size, field_raw_data, data_source);
@@ -885,14 +993,18 @@ VectorFieldIndexing::StartBuildLocked(const VectorBase* field_raw_data,
             build_ctrl_ == nullptr || build_ctrl_->TryAbandon();
         if (abandoned) {
             build_ctrl_.reset();
-            state_.store(GrowingIndexState::kDisabled);
+            try {
+                milvus::monitor::internal_core_growing_index_submit_failures
+                    .Increment();
+            } catch (...) {
+            }
+            state_.store(GrowingIndexState::kDisabled,
+                         std::memory_order_release);
         }
         // The raw write already succeeded. Keep submission failure local to
         // the optional index even if recording the failure also throws.
         try {
             if (abandoned) {
-                milvus::monitor::internal_core_growing_index_submit_failures
-                    .Increment();
                 LOG_WARN(
                     "failed to submit async growing index build, "
                     "disabling interim index for this field: {}",
@@ -909,9 +1021,9 @@ VectorFieldIndexing::StartBuildLocked(const VectorBase* field_raw_data,
 
     try {
         build_ctrl_ = std::make_shared<BuildTaskCtrl>();
-        AdvanceWatermarkLocked(upto);
+        pending_upto_.store(upto);
         // A worker can start as soon as the task is enqueued.
-        state_.store(GrowingIndexState::kBuilding);
+        state_.store(GrowingIndexState::kBuilding, std::memory_order_release);
         build_task_ = GrowingIndexBuildPool().SubmitOrThrow(
             [this, ctrl = build_ctrl_, field_raw_data, new_data_dim] {
                 BuildTaskCtrl::FinishGuard done{ctrl.get()};
@@ -932,7 +1044,7 @@ VectorFieldIndexing::BuildAsync(const VectorBase* field_raw_data,
                                 int64_t new_data_dim) {
     enum class FailureKind { kBuild, kDeadline };
     auto handle_failure = [&](const char* reason, FailureKind kind) {
-        if (sync_with_index_.load()) {
+        if (sync_with_index_.load(std::memory_order_acquire)) {
             // The index is already published: CatchUp flips sync_with_index_
             // and state_ under append_mutex_, and only post-publish
             // bookkeeping (the metric Observe calls) runs after that.
@@ -946,23 +1058,44 @@ VectorFieldIndexing::BuildAsync(const VectorBase* field_raw_data,
                 reason);
             return;
         }
-        std::lock_guard<std::mutex> lock(append_mutex_);
-        // Terminal state FIRST, and with nothing throwable between the lock
-        // and here: everything below (recreate_index's allocations, the log
-        // sinks) can throw, and a throw that escaped before this point would
-        // strand the field in kBuilding forever -- no kDisabled, no counter,
-        // no terminal log, and every later insert silently no-ops into the
-        // kBuilding branch.
-        built_ = false;
-        index_cur_.store(0);
-        state_.store(GrowingIndexState::kDisabled);
-        if (kind == FailureKind::kDeadline) {
-            milvus::monitor::internal_core_growing_index_deadline_failures
-                .Increment();
-        } else {
-            milvus::monitor::internal_core_growing_index_build_failures
-                .Increment();
+        // Prepare a fresh empty shell before taking append_mutex_ so swapping
+        // out the half-built index neither stalls concurrent inserts nor
+        // leaves readers/tests observing kDisabled before index_ and metrics
+        // reach their terminal post-failure state.
+        std::unique_ptr<index::VectorIndex> replacement;
+        bool replacement_ready = false;
+        try {
+            replacement = make_empty_index(get_data_type(), field_raw_data);
+            replacement_ready = true;
+        } catch (...) {
         }
+
+        std::unique_ptr<index::VectorIndex> retired;
+        {
+            std::lock_guard<std::mutex> lock(append_mutex_);
+            built_.store(false);
+            sync_with_index_.store(false);
+            index_cur_.store(0);
+            if (replacement_ready) {
+                retired = std::move(index_);
+                index_ = std::move(replacement);
+            }
+            try {
+                if (kind == FailureKind::kDeadline) {
+                    milvus::monitor::
+                        internal_core_growing_index_deadline_failures
+                            .Increment();
+                } else {
+                    milvus::monitor::internal_core_growing_index_build_failures
+                        .Increment();
+                }
+            } catch (...) {
+            }
+            state_.store(GrowingIndexState::kDisabled,
+                         std::memory_order_release);
+        }
+
+        retired.reset();
         try {
             if (kind == FailureKind::kBuild) {
                 LOG_WARN(
@@ -971,27 +1104,13 @@ VectorFieldIndexing::BuildAsync(const VectorBase* field_raw_data,
                     "permanently: {}",
                     reason);
             }
-            // Legal here because the index has NOT taken raw-data ownership
-            // yet: sync_with_index_ was never set, so HasRawData() stayed
-            // false and try_remove_chunks never cleared the source chunks
-            // (unlike the post-sync recreate_index documented as a design
-            // defect in AddBatch*). Recreate only to free the half-built
-            // index memory.
-            recreate_index(get_data_type(), field_raw_data);
-        } catch (...) {
-            // Best effort only. The field is already terminally kDisabled and
-            // correctness (brute-force scan over the untouched raw chunks) no
-            // longer depends on anything below; the sole casualty is that the
-            // half-built index's memory stays held until the segment is
-            // dropped. Swallowing beats unwinding out of the pool task and
-            // losing the terminal state.
-            try {
+            if (!replacement_ready) {
                 LOG_WARN(
                     "failed to release the half-built growing index after a "
                     "build failure; the index is disabled and its memory is "
                     "held until the segment is dropped");
-            } catch (...) {
             }
+        } catch (...) {
         }
     };
 
@@ -1165,6 +1284,7 @@ VectorFieldIndexing::CatchUp(const VectorBase* field_raw_data) {
         // task was competing for the lock. Never turn that race into an
         // unbounded locked finalize.
         int64_t pending = pending_upto_.load();
+        const bool has_disjoint_tail = max_raw_end_ > pending;
         int64_t final_target = PhysicalTarget(field_raw_data, pending);
         int64_t frozen_gap =
             final_target - static_cast<int64_t>(index_cur_.load());
@@ -1172,28 +1292,37 @@ VectorFieldIndexing::CatchUp(const VectorBase* field_raw_data) {
         const auto logical_tail = logical_gap - frozen_gap;
         const auto frozen_estimate_ms =
             cost.EstimateMs(logical_gap, frozen_gap);
-        // A null-only tail still allocates and consumes validity bits. Drain
-        // it outside the append lock even when its estimated cost is small.
-        if (logical_gap > 0 &&
-            (frozen_gap == 0 ||
+        // GrowingIndexCatchupCost budgets logical and physical work
+        // separately; unsampled or over-budget null tails defer outside the
+        // lock while small sampled null tails can finalize immediately. Also
+        // wait for any out-of-order reservation hole below max_raw_end_ to
+        // close before publishing kSynced or reclaiming raw chunks.
+        if (has_disjoint_tail ||
+            (logical_gap > 0 &&
              !fits_budget(logical_gap, frozen_estimate_ms))) {
+            const auto max_raw_end = max_raw_end_;
+            lock.unlock();
             LOG_INFO(
                 "async growing index finalize deferred after locking: "
                 "frozen_gap_rows={}, estimated_finalize_ms={}, "
                 "finalize_budget_ms={}, logical_tail_rows={}, "
+                "pending_upto={}, max_raw_end={}, "
                 "consume_rows_per_ms={}, "
                 "lock_wait_ms={}, catchup_elapsed_ms={}, decision=continue",
                 frozen_gap,
                 frozen_estimate_ms,
                 async_finalize_budget_ms_,
                 logical_tail,
+                pending,
+                max_raw_end,
                 consume_rate(),
                 lock_wait_ms,
                 ElapsedMs(catchup_start));
-            lock.unlock();
-            // Even a budget-sized null-only gap requires another round.
             if (ElapsedMs(catchup_start) >= async_catchup_deadline_ms_) {
                 throw_deadline(logical_gap, frozen_gap, frozen_estimate_ms);
+            }
+            if (has_disjoint_tail && logical_gap == 0) {
+                std::this_thread::yield();
             }
             continue;
         }
@@ -1213,8 +1342,8 @@ VectorFieldIndexing::CatchUp(const VectorBase* field_raw_data) {
         // Atomic with the final AddRange under the same lock: readers that
         // observe sync_with_index_==true are guaranteed the index covers
         // every row whose AppendingIndex call has returned.
-        sync_with_index_.store(true);
-        state_.store(GrowingIndexState::kSynced);
+        sync_with_index_.store(true, std::memory_order_release);
+        state_.store(GrowingIndexState::kSynced, std::memory_order_release);
         const bool release_raw = has_raw_data();
         lock.unlock();
         double lock_hold_ms = ElapsedMs(lock_hold_start);

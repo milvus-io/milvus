@@ -291,31 +291,34 @@ func SyncEnableGrowingSourceFlush(ctx context.Context, params *paramtable.Compon
 // SegcoreConfig at segment creation, so a runtime change only affects growing
 // segments created afterwards.
 func SyncAsyncGrowingIndexBuild(ctx context.Context, params *paramtable.ComponentParam) {
-	v := params.QueryNodeCfg.InterimIndexAsyncBuild.GetAsBool()
-	C.SegcoreSetEnableAsyncGrowingIndexBuild(C.bool(v))
-	finalizeBudgetMs := params.QueryNodeCfg.InterimIndexAsyncFinalizeBudgetMs.GetAsInt64()
-	C.SegcoreSetAsyncGrowingIndexFinalizeBudgetMs(C.int64_t(finalizeBudgetMs))
-	catchupDeadlineMs := params.QueryNodeCfg.InterimIndexAsyncCatchupDeadlineMs.GetAsInt64()
-	C.SegcoreSetAsyncGrowingIndexCatchupDeadlineMs(C.int64_t(catchupDeadlineMs))
+	var syncMu sync.Mutex
+	syncConfig := func() {
+		syncMu.Lock()
+		defer syncMu.Unlock()
+		C.SegcoreSetEnableAsyncGrowingIndexBuild(
+			C.bool(params.QueryNodeCfg.InterimIndexAsyncBuild.GetAsBool()))
+		C.SegcoreSetAsyncGrowingIndexFinalizeBudgetMs(
+			C.int64_t(params.QueryNodeCfg.InterimIndexAsyncFinalizeBudgetMs.GetAsInt64()))
+		C.SegcoreSetAsyncGrowingIndexCatchupDeadlineMs(
+			C.int64_t(params.QueryNodeCfg.InterimIndexAsyncCatchupDeadlineMs.GetAsInt64()))
+	}
 	params.Watch(params.QueryNodeCfg.InterimIndexAsyncBuild.Key,
 		config.NewHandler("qn.segcore.asyncGrowingBuild", func(evt *config.Event) {
-			nv := params.QueryNodeCfg.InterimIndexAsyncBuild.GetAsBool()
-			C.SegcoreSetEnableAsyncGrowingIndexBuild(C.bool(nv))
+			syncConfig()
 			mlog.Info(ctx, "asyncGrowingBuild updated, affects growing segments created afterwards",
-				mlog.Bool("value", nv))
+				mlog.Bool("value", params.QueryNodeCfg.InterimIndexAsyncBuild.GetAsBool()))
 		}))
 	params.Watch(params.QueryNodeCfg.InterimIndexAsyncFinalizeBudgetMs.Key,
 		config.NewHandler("qn.segcore.asyncGrowingFinalizeBudgetMs", func(evt *config.Event) {
-			nv := params.QueryNodeCfg.InterimIndexAsyncFinalizeBudgetMs.GetAsInt64()
-			C.SegcoreSetAsyncGrowingIndexFinalizeBudgetMs(C.int64_t(nv))
+			syncConfig()
 			mlog.Info(ctx, "asyncGrowingFinalizeBudgetMs updated, affects growing segments created afterwards",
-				mlog.Int64("value", nv))
+				mlog.Int64("value", params.QueryNodeCfg.InterimIndexAsyncFinalizeBudgetMs.GetAsInt64()))
 		}))
 	params.Watch(params.QueryNodeCfg.InterimIndexAsyncCatchupDeadlineMs.Key,
 		config.NewHandler("qn.segcore.asyncGrowingCatchupDeadlineMs", func(evt *config.Event) {
-			nv := params.QueryNodeCfg.InterimIndexAsyncCatchupDeadlineMs.GetAsInt64()
-			C.SegcoreSetAsyncGrowingIndexCatchupDeadlineMs(C.int64_t(nv))
+			syncConfig()
 			mlog.Info(ctx, "asyncGrowingCatchupDeadlineMs updated, affects growing segments created afterwards",
-				mlog.Int64("value", nv))
+				mlog.Int64("value", params.QueryNodeCfg.InterimIndexAsyncCatchupDeadlineMs.GetAsInt64()))
 		}))
+	syncConfig()
 }
