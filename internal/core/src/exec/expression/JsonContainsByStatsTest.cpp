@@ -3010,9 +3010,13 @@ TEST(JsonStatsExecPathTest, CachedOutputsKeepLeaseWithoutChangingBatches) {
                         outputs.push_back(std::move(column));
                     }
                     if (!whole) {
-                        VectorPtr exhausted;
-                        compiled[0]->Eval(context, exhausted);
-                        EXPECT_EQ(exhausted, nullptr);
+                        // Repeated EOF calls must not produce empty columns
+                        // or touch the retained batch outputs.
+                        for (int attempt = 0; attempt < 2; ++attempt) {
+                            VectorPtr exhausted;
+                            compiled[0]->Eval(context, exhausted);
+                            EXPECT_EQ(exhausted, nullptr);
+                        }
                     }
                 };
                 auto check = [&](const std::vector<ColumnVectorPtr>& outputs,
