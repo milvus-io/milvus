@@ -697,6 +697,128 @@ TEST(
 
 TEST(
     SearchResultExport,
+    ExportSearchResultAsArrowRecordBatchWithInputPlan_TieElementOrderAndCloseScores) {
+    const float low = 0.042794593f;
+    const float high =
+        std::nextafter(low, std::numeric_limits<float>::infinity());
+    ASSERT_GT(high, low);
+
+    for (bool string_pk : {false, true}) {
+        SCOPED_TRACE(string_pk);
+        auto schema = std::make_shared<Schema>();
+        auto pk_fid = schema->AddDebugField(
+            "pk", string_pk ? DataType::VARCHAR : DataType::INT64);
+        schema->set_primary_field_id(pk_fid);
+        Plan plan(schema);
+        plan.plan_node_ = std::make_unique<VectorPlanNode>();
+
+        auto make_pk = [string_pk](int64_t id) -> PkType {
+            if (string_pk) {
+                return std::to_string(id);
+            }
+            return id;
+        };
+
+        // 2 near-epsilon distinct-score hits followed by > 16 tied hits on the
+        // same PK (exceeding libstdc++'s 16-element insertion-sort threshold)
+        // plus a smaller PK at the same tied score. Use 4-digit IDs so int64
+        // and lexicographic string ordering agree (1050 < 1100 < 1200).
+        SearchResult sr;
+        sr.total_nq_ = 1;
+        sr.element_level_ = true;
+        sr.pk_type_ = string_pk ? DataType::VARCHAR : DataType::INT64;
+
+        // Higher close score (larger PK 1200) must remain ahead of `low`.
+        for (int32_t elem : {2, 0}) {
+            sr.distances_.push_back(high);
+            sr.primary_keys_.push_back(make_pk(1200));
+            sr.seg_offsets_.push_back(2000 + elem);
+            sr.element_indices_.push_back(elem);
+        }
+        // 20 tied elements for PK 1100 in descending element_index order.
+        for (int32_t elem = 19; elem >= 0; --elem) {
+            sr.distances_.push_back(low);
+            sr.primary_keys_.push_back(make_pk(1100));
+            sr.seg_offsets_.push_back(1000 + elem);
+            sr.element_indices_.push_back(elem);
+        }
+        // 2 tied elements for smaller PK 1050 at the same score `low`.
+        for (int32_t elem : {3, 1}) {
+            sr.distances_.push_back(low);
+            sr.primary_keys_.push_back(make_pk(1050));
+            sr.seg_offsets_.push_back(500 + elem);
+            sr.element_indices_.push_back(elem);
+        }
+
+        const size_t total_rows = sr.distances_.size();
+        sr.unity_topK_ = static_cast<int64_t>(total_rows);
+        sr.topk_per_nq_prefix_sum_ = {0, total_rows};
+
+        ArrowSchema stream_schema{};
+        ArrowArray stream_array{};
+        int64_t* stream_chunk_sizes = nullptr;
+        int64_t stream_num_chunks = 0;
+        auto status = ExportSearchResultAsArrowRecordBatchWithInputPlan(
+            reinterpret_cast<CSearchResult>(&sr),
+            reinterpret_cast<CSearchPlan>(&plan),
+            nullptr,
+            0,
+            &stream_schema,
+            &stream_array,
+            &stream_chunk_sizes,
+            &stream_num_chunks,
+            nullptr);
+        [[maybe_unused]] auto stream_chunk_sizes_guard =
+            AdoptChunkSizes(stream_chunk_sizes);
+        ASSERT_EQ(status.error_code, 0) << status.error_msg;
+
+        auto batch_result =
+            ImportExportedRecordBatch(&stream_array, &stream_schema);
+        ASSERT_TRUE(batch_result.ok()) << batch_result.status().ToString();
+        auto batch = *batch_result;
+        ASSERT_EQ(batch->num_rows(), static_cast<int64_t>(total_rows));
+        ASSERT_EQ(batch->num_columns(), 4);
+
+        auto scores =
+            std::static_pointer_cast<arrow::FloatArray>(batch->column(1));
+        auto offsets =
+            std::static_pointer_cast<arrow::Int64Array>(batch->column(2));
+        auto elem_indices =
+            std::static_pointer_cast<arrow::Int32Array>(batch->column(3));
+
+        auto check_row = [&](int64_t row,
+                             float exp_score,
+                             int64_t exp_pk,
+                             int32_t exp_elem,
+                             int64_t exp_offset) {
+            EXPECT_EQ(scores->Value(row), exp_score);
+            if (string_pk) {
+                auto ids = std::static_pointer_cast<arrow::StringArray>(
+                    batch->column(0));
+                EXPECT_EQ(ids->GetString(row), std::to_string(exp_pk));
+            } else {
+                auto ids = std::static_pointer_cast<arrow::Int64Array>(
+                    batch->column(0));
+                EXPECT_EQ(ids->Value(row), exp_pk);
+            }
+            EXPECT_EQ(elem_indices->Value(row), exp_elem);
+            EXPECT_EQ(offsets->Value(row), exp_offset);
+        };
+
+        // Exact `high` run: (1200, 0), (1200, 2)
+        check_row(0, high, 1200, 0, 2000);
+        check_row(1, high, 1200, 2, 2002);
+        // Exact `low` run: (1050, 1), (1050, 3), then (1100, 0..19)
+        check_row(2, low, 1050, 1, 501);
+        check_row(3, low, 1050, 3, 503);
+        for (int32_t elem = 0; elem < 20; ++elem) {
+            check_row(4 + elem, low, 1100, elem, 1000 + elem);
+        }
+    }
+}
+
+TEST(
+    SearchResultExport,
     ExportSearchResultAsArrowRecordBatchWithInputPlan_MultiFieldGroupByColumns) {
     auto schema = std::make_shared<Schema>();
     auto pk_fid = schema->AddDebugField("pk", DataType::INT64);
