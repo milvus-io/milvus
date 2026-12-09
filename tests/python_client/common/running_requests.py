@@ -168,7 +168,7 @@ def wait_for_requests(operator, collection, calls, request_type="Search"):
 def post_running_requests_rest(uri, path, *, json, **options):
     endpoint = urlsplit(uri)
     database = endpoint.path.strip("/")
-    if database and "dbName" not in json:
+    if database and not path.startswith("requests/running/") and "dbName" not in json:
         json = {**json, "dbName": database}
     response = requests.post(
         f"{endpoint.scheme}://{endpoint.netloc}/v2/vectordb/{path}", json=json, allow_redirects=False, **options

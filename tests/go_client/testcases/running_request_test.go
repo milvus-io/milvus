@@ -237,7 +237,7 @@ func TestListAndCancelRunningSearch(t *testing.T) {
 	t.Run("mixed-batch", func(t *testing.T) {
 		assertMixedRunningSearchBatch(t, ctx, mc.Client, schema.CollectionName, running.ID, vectors)
 	})
-	checkRunningExpressionBoundaries(t, ctx, mc.Client, schema.CollectionName, running.ProxyID, vectors)
+	checkRunningExpressionBoundaries(t, ctx, mc.Client, schema.CollectionName, vectors)
 	t.Run("cancel-isolates-control", func(t *testing.T) {
 		assertRunningSearchCancelIsolation(t, ctx, mc.Client, schema.CollectionName, vectors, counter)
 	})
@@ -875,10 +875,12 @@ func TestCancelGoExternalSearchAndQuery(t *testing.T) {
 			return virtualID
 		}
 		baselineID := verify()
+		targetBefore := calls.sent.Load()
 		cancelGoDQL(t, ctx, operator.Client, name, "Search", expr, nq, 1, func(ctx context.Context) error {
 			_, err := search(ctx, input)
 			return err
 		})
+		require.EqualValues(t, 1, calls.sent.Load()-targetBefore, "canceled external Search must use its original RPC")
 		before := calls.sent.Load()
 		require.Equal(t, baselineID, verify(), "virtual primary key changed after cancellation")
 		require.EqualValues(t, 1, calls.sent.Load()-before, "external recovery Search must use its original RPC")
@@ -917,10 +919,12 @@ func TestCancelGoExternalSearchAndQuery(t *testing.T) {
 			}
 		}
 		verify()
+		targetBefore := calls.sent.Load()
 		cancelGoDQL(t, ctx, operator.Client, name, "Query", expr, 0, queryLimit, func(ctx context.Context) error {
 			_, err := query(ctx, expr, queryLimit)
 			return err
 		})
+		require.EqualValues(t, 1, calls.sent.Load()-targetBefore, "canceled external Query must use its original RPC")
 		before := calls.sent.Load()
 		verify()
 		require.EqualValues(t, 1, calls.sent.Load()-before, "external recovery Query must use its original RPC")
@@ -1712,7 +1716,7 @@ func (*runningRequestSearchWireCounter) TagConn(ctx context.Context, _ *stats.Co
 
 func (*runningRequestSearchWireCounter) HandleConn(context.Context, stats.ConnStats) {}
 
-func checkRunningExpressionBoundaries(t *testing.T, ctx context.Context, mc *client.Client, collection string, proxyID int64, vectors []entity.Vector) {
+func checkRunningExpressionBoundaries(t *testing.T, ctx context.Context, mc *client.Client, collection string, vectors []entity.Vector) {
 	t.Helper()
 	prefix := common.DefaultInt64FieldName + " >= 0"
 	for _, tc := range []struct {
@@ -1725,19 +1729,19 @@ func checkRunningExpressionBoundaries(t *testing.T, ctx context.Context, mc *cli
 		{"257", fmt.Sprintf("%-257s", prefix), fmt.Sprintf("%-256s", prefix)},
 	} {
 		t.Run("expression-"+tc.name, func(t *testing.T) {
-			checkRunningExpression(t, ctx, mc, collection, proxyID, vectors, tc.expr, tc.expected)
+			checkRunningExpression(t, ctx, mc, collection, vectors, tc.expr, tc.expected)
 		})
 	}
 	for _, offset := range []int{254, 255} {
 		t.Run(fmt.Sprintf("expression-utf8-at-%d", offset), func(t *testing.T) {
 			before := fmt.Sprintf("%-*s", offset-1, prefix+" and ") + `"`
 			expr := before + `你" == "你"`
-			checkRunningExpression(t, ctx, mc, collection, proxyID, vectors, expr, before)
+			checkRunningExpression(t, ctx, mc, collection, vectors, expr, before)
 		})
 	}
 }
 
-func checkRunningExpression(t *testing.T, ctx context.Context, mc *client.Client, collection string, proxyID int64, vectors []entity.Vector, expr, expected string) {
+func checkRunningExpression(t *testing.T, ctx context.Context, mc *client.Client, collection string, vectors []entity.Vector, expr, expected string) {
 	t.Helper()
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
@@ -1749,6 +1753,7 @@ func checkRunningExpression(t *testing.T, ctx context.Context, mc *client.Client
 	}()
 	option := client.NewListRunningRequestsOption().WithCollectionName(collection)
 	var id string
+	var proxyID int64
 	deadline := time.Now().Add(30 * time.Second)
 	listCtx, stopList := context.WithDeadline(ctx, deadline)
 	defer stopList()
@@ -1764,7 +1769,9 @@ func checkRunningExpression(t *testing.T, ctx context.Context, mc *client.Client
 			if row.TraceID == traceID {
 				require.Equal(t, "Search", row.Type)
 				require.Equal(t, expected, row.Expr)
-				require.Equal(t, proxyID, row.ProxyID)
+				require.Positive(t, row.ProxyID)
+				proxyID = row.ProxyID
+				requireRunningRequestOwnerAnswer(t, result.NodeResults, proxyID)
 				id = row.ID
 				break
 			}
@@ -1777,7 +1784,9 @@ func checkRunningExpression(t *testing.T, ctx context.Context, mc *client.Client
 	reason := "expression boundary " + t.Name()
 	canceled, err := mc.CancelRequests(ctx, client.NewCancelRequestsOption(id).WithReason(reason))
 	require.NoError(t, err)
+	requireRunningRequestOwnerAnswer(t, canceled.NodeResults, proxyID)
 	require.Len(t, canceled.Canceled, 1)
+	require.Equal(t, proxyID, canceled.Canceled[0].ProxyID)
 	require.Equal(t, id, canceled.Canceled[0].ID)
 	require.Equal(t, traceID, canceled.Canceled[0].TraceID)
 	require.Equal(t, expected, canceled.Canceled[0].Expr)

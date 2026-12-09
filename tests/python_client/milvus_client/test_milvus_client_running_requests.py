@@ -295,10 +295,12 @@ class TestRunningRequestsLifecycle:
 
             control_timeout = 180
 
+            traces = {expr: uuid4().hex for expr in live_exprs}
+
             def live_search(expr):
                 start.wait(timeout=10)
                 if expr != control_expr:
-                    return search_for_management(app, collection, vectors, expr)
+                    return search_for_management(app, collection, vectors, expr, client_request_id=traces[expr])
                 started = monotonic()
                 try:
                     return search_for_management(app, collection, control_vectors, expr, timeout=control_timeout)
@@ -310,6 +312,7 @@ class TestRunningRequestsLifecycle:
                 live = wait_for_requests(operator, collection, calls)
                 observed_ids = {row.request_id for row in live.values()}
                 assert len(observed_ids) == len(expressions) and completed_id not in observed_ids
+                assert all(live[expr].trace_id == traces[expr] for expr in live_exprs), live
                 targets = {live[expr].request_id: live[expr] for expr in live_exprs}
                 live_ids = targets.keys()
                 assert not any(call.done() for call in calls.values()), "Search completed before batch Cancel"
@@ -753,36 +756,39 @@ class TestRunningRequestsDQL:
                     timeout=90,
                 )
 
-            # Repeating the control vector keeps the workload concurrent while a
-            # single-vector call provides an independent baseline for every hit set.
             if request_type != "Query":
-                baseline = execute(app, control_expr, vectors[:1])[0]
-                assert len(baseline) == TOPK
-                expected_ids = [hit["id"] for hit in baseline]
-                assert len(set(expected_ids)) == TOPK, expected_ids
-                assert all(0 <= pk < 2 * query_limit and pk % 2 == 1 for pk in expected_ids), expected_ids
-                if request_type == "HybridSearch":
-                    fused = {}
-                    for field in fields:
-                        (branch,) = app.search(
-                            collection,
-                            vectors[:1],
-                            anns_field=field,
-                            filter=control_expr,
-                            limit=TOPK,
-                            search_params={"metric_type": "L2"},
-                            timeout=90,
+                control_baselines = []
+                for probe in (vectors[:1], vectors[1:2]):
+                    baseline = execute(app, control_expr, probe)[0]
+                    assert len(baseline) == TOPK
+                    expected_ids = [hit["id"] for hit in baseline]
+                    assert len(set(expected_ids)) == TOPK, expected_ids
+                    assert all(0 <= pk < 2 * query_limit and pk % 2 == 1 for pk in expected_ids), expected_ids
+                    if request_type == "HybridSearch":
+                        fused = {}
+                        for field in fields:
+                            (branch,) = app.search(
+                                collection,
+                                probe,
+                                anns_field=field,
+                                filter=control_expr,
+                                limit=TOPK,
+                                search_params={"metric_type": "L2"},
+                                timeout=90,
+                            )
+                            assert len(branch) == len({hit["id"] for hit in branch}) == TOPK
+                            for rank, hit in enumerate(branch, start=1):
+                                pk = hit["id"]
+                                fused[pk] = fused.get(pk, 0.0) + 1.0 / (60 + rank)
+                        assert [hit["distance"] for hit in baseline] == pytest.approx(
+                            sorted(fused.values(), reverse=True)[:TOPK]
                         )
-                        assert len(branch) == len({hit["id"] for hit in branch}) == TOPK
-                        for rank, hit in enumerate(branch, start=1):
-                            pk = hit["id"]
-                            fused[pk] = fused.get(pk, 0.0) + 1.0 / (60 + rank)
-                    assert [hit["distance"] for hit in baseline] == pytest.approx(
-                        sorted(fused.values(), reverse=True)[:TOPK]
-                    )
-                    for hit in baseline:
-                        assert hit["id"] in fused and hit["distance"] == pytest.approx(fused[hit["id"]]), hit
-                expected_scores = pytest.approx([hit["distance"] for hit in baseline])
+                        for hit in baseline:
+                            assert hit["id"] in fused and hit["distance"] == pytest.approx(fused[hit["id"]]), hit
+                    expected_scores = pytest.approx([hit["distance"] for hit in baseline])
+                    control_baselines.append((expected_ids, expected_scores))
+                assert control_baselines[0][0] != control_baselines[1][0], "Control probes must have different results"
+            control_data = vectors[np.arange(nq) % 2]
             start = Barrier(2)
 
             def invoke(expr, data):
@@ -792,7 +798,7 @@ class TestRunningRequestsDQL:
             with dql_rpc_attempts(app) as attempts, ThreadPoolExecutor(max_workers=2) as pool:
                 calls = {
                     target_expr: pool.submit(invoke, target_expr, vectors[:nq]),
-                    control_expr: pool.submit(invoke, control_expr, np.repeat(vectors[:1], nq, axis=0)),
+                    control_expr: pool.submit(invoke, control_expr, control_data),
                 }
                 live = wait_for_requests(operator, collection, calls, request_type)
                 target, control = live[target_expr], live[control_expr]
@@ -829,7 +835,8 @@ class TestRunningRequestsDQL:
                         assert row["vector"] == expected_vectors[row["id"]], f"Wrong vector for ID {row['id']}"
                 else:
                     assert len(result) == nq
-                    for hits in result:
+                    for slot, hits in enumerate(result):
+                        expected_ids, expected_scores = control_baselines[slot % 2]
                         assert [hit["id"] for hit in hits] == expected_ids
                         assert [hit["distance"] for hit in hits] == expected_scores
 
@@ -1177,7 +1184,7 @@ class TestRunningRequestsIndexes:
                 calls[target_expr].result(timeout=60)
             assert error.value.code == 3002 and reason in error.value.message
             control_hits = calls[control_expr].result(timeout=90)
-            assert attempts[control_expr] == 1, f"Control Search was sent {attempts[control_expr]} times"
+            assert all(attempts[expr] == 1 for expr in calls), dict(attempts)
             assert_ranked_control(
                 control_hits,
                 baseline,
@@ -1682,8 +1689,21 @@ class TestRunningRequestsSnapshots:
                 call.result(timeout=60)
             assert error.value.code == 3002
             assert all(
-                item.request_id != row.request_id for item in management_records(operator, collection_name=collection)
+                item.request_id != row.request_id
+                for item in management_records(operator, owning_proxy_id=row.proxy_id, collection_name=collection)
             )
+
+
+def assert_struct_search_hits(hits, probe, embeddings):
+    ids = [int64_value(hit["id"]) for hit in hits]
+    assert len(ids) == len(set(ids)) == 10, ids
+    assert all(0 <= pk < len(embeddings) and pk % 2 == 0 for pk in ids), ids
+    scores = [hit["distance"] for hit in hits]
+    assert np.isfinite(scores).all() and scores == sorted(scores, reverse=True), scores
+    vectors = embeddings[ids].astype(np.float64)
+    probe = np.asarray(probe, dtype=np.float64)
+    similarity = (vectors @ probe) / (np.linalg.norm(vectors, axis=-1) * np.linalg.norm(probe))
+    assert scores == pytest.approx(similarity.max(axis=1).tolist(), abs=1e-5)
 
 
 class TestRunningRequestsStructArray:
@@ -1707,7 +1727,8 @@ class TestRunningRequestsStructArray:
         expr = "MATCH_ANY(chunks, $[value] == 0)"
         reason = f"struct-cancel-{uuid4().hex}"
         query = EmbeddingList()
-        query.add(np.random.default_rng(14).random(STRUCT_DIM).tolist())
+        probe = np.random.default_rng(14).random(STRUCT_DIM).tolist()
+        query.add(probe)
 
         def invoke(nq):
             if kind == "Search":
@@ -1726,7 +1747,8 @@ class TestRunningRequestsStructArray:
 
         baseline = invoke(1)
         if kind == "Search":
-            assert len(baseline[0]) == 10 and all(hit["id"] % 2 == 0 for hit in baseline[0])
+            (baseline_hits,) = baseline
+            assert_struct_search_hits(baseline_hits, probe, embeddings)
         else:
             assert_struct_query_rows(baseline, list(range(0, STRUCT_ROWS, 2)), embeddings)
 
@@ -1763,11 +1785,14 @@ class TestRunningRequestsStructArray:
                 call.result(timeout=90)
             assert error.value.code == 3002 and reason in error.value.message
         assert all(
-            item.request_id != row.request_id for item in management_records(operator, collection_name=collection)
+            item.request_id != row.request_id
+            for item in management_records(operator, owning_proxy_id=row.proxy_id, collection_name=collection)
         )
 
         actual = invoke(1)
         if kind == "Search":
+            (actual_hits,) = actual
+            assert_struct_search_hits(actual_hits, probe, embeddings)
             assert [hit["id"] for hit in actual[0]] == [hit["id"] for hit in baseline[0]]
             assert [hit["distance"] for hit in actual[0]] == pytest.approx([hit["distance"] for hit in baseline[0]])
         else:
@@ -1809,9 +1834,11 @@ class TestRunningRequestsStructArray:
             assert response.status_code == 200, (kind, response.status_code)
             return response.json()
 
-        def records():
+        def records(*, owning_proxy_id=None):
             result = management_call("rest", uri, token, "list", collection=collection)
             assert result["code"] == 0, result
+            if owning_proxy_id is not None:
+                assert owning_proxy_id in result["nodes"], result
             return result["rows"]
 
         def control_result():
@@ -1819,7 +1846,7 @@ class TestRunningRequestsStructArray:
             assert body["code"] == 0, body
             if kind == "Search":
                 assert body["topks"] == [10] and len(body["data"]) == 10, body
-                assert all(int(hit["id"]) % 2 == 0 for hit in body["data"])
+                assert_struct_search_hits(body["data"], vector, embeddings)
             else:
                 assert_struct_query_rows(body["data"], [0, 2], embeddings)
             return body["data"]
@@ -1833,6 +1860,7 @@ class TestRunningRequestsStructArray:
                 if matches:
                     assert len(matches) == 1, matches
                     request_id = matches[0]["id"]
+                    owner = matches[0]["proxy"]
                     break
                 assert not call.done(), "REST DQL finished before List captured it"
                 sleep(0.02)
@@ -1843,7 +1871,7 @@ class TestRunningRequestsStructArray:
             assert canceled["not_found"] == canceled["undetermined"] == [], canceled
             outcome = call.result(timeout=95)
             assert outcome["code"] == 3002 and reason in outcome["message"], outcome
-        assert all(row["id"] != request_id for row in records())
+        assert all(row["id"] != request_id for row in records(owning_proxy_id=owner))
         actual = control_result()
         if kind == "Search":
             assert [int(hit["id"]) for hit in actual] == [int(hit["id"]) for hit in baseline]

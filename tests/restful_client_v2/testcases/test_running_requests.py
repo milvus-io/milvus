@@ -196,8 +196,8 @@ def test_rest_search_cancel_lifecycle(rest, rest_search_workload):
             timeout=90,
         )
 
-    def records():
-        listed = successful(rest, "requests/running/list", filters)
+    def records(**extra):
+        listed = successful(rest, "requests/running/list", {**filters, **extra})
         assert single_node_id(listed) == node_id
         return listed["requests"]
 
@@ -219,7 +219,23 @@ def test_rest_search_cancel_lifecycle(rest, rest_search_workload):
         assert isinstance(request_id, str) and request_id, row
         assert row["type"] == "Search" and row["collectionName"] == collection, row
         assert row["proxyId"] == node_id and row["dbName"] == "default" and row["cancellable"], row
-        canceled = successful(rest, "requests/running/cancel", {"requestIds": [request_id], "reason": reason})
+        wrong_user = f"nonmatching-{uuid4().hex}"
+        assert not records(user=wrong_user)
+        missed = successful(
+            rest,
+            "requests/running/cancel",
+            {"requestIds": [request_id], "user": wrong_user, "reason": f"wrong-user-{uuid4().hex}"},
+        )
+        assert single_node_id(missed) == node_id
+        assert missed["notFound"] == [request_id] and missed["canceled"] == missed["undetermined"] == [], missed
+        (still_running,) = records(user=row["user"])
+        assert still_running["requestId"] == request_id and still_running["state"] in ("Queued", "Running"), (
+            still_running
+        )
+        assert not call.done(), "Search completed before matching-user Cancel"
+        canceled = successful(
+            rest, "requests/running/cancel", {"requestIds": [request_id], "user": row["user"], "reason": reason}
+        )
         assert single_node_id(canceled) == node_id
         (snapshot,) = canceled["canceled"]
         assert snapshot["requestId"] == request_id, canceled
@@ -237,8 +253,7 @@ def test_rest_search_cancel_lifecycle(rest, rest_search_workload):
     assert topks == [TOPK] and type(topks[0]) is int, control
     expected_ids, expected_distances = expected
     ids = [hit["id"] for hit in control["data"]]
-    assert all(type(pk) is int or isinstance(pk, str) and re.fullmatch(r"-?[0-9]+", pk) for pk in ids), ids
-    assert [int(pk) for pk in ids] == expected_ids
+    assert ids == [str(pk) for pk in expected_ids], ids
     assert [hit["distance"] for hit in control["data"]] == pytest.approx(expected_distances, abs=1e-4)
     assert row["nq"] == NQ and row["topk"] == TOPK, row
 
@@ -381,6 +396,7 @@ def test_rest_list_live_request_snapshot_and_elapsed_filter(rest, rest_search_wo
         assert not call.done(), "Search completed during the snapshot checks"
         reason = "reason-start-" + "取消原因" * 1024 + "-reason-end"
         result = successful(rest, "requests/running/cancel", {"requestIds": [request_id], "reason": reason})
+        assert single_node_id(result) == node_id
         assert [row["requestId"] for row in result["canceled"]] == [request_id], result
         assert result["canceled"][0]["state"] == "Running", result
         assert result["notFound"] == result["undetermined"] == []
@@ -437,6 +453,7 @@ def test_rest_optional_list_and_cancel_fields(rest, rest_search_workload):
                 "user": None,
             },
         )
+        assert single_node_id(canceled) == node_id
         assert [row["requestId"] for row in canceled["canceled"]] == [request_id], canceled
         assert canceled["notFound"] == canceled["undetermined"] == [], canceled
         response = call.result(timeout=95)
