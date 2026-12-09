@@ -512,7 +512,7 @@ TEST(FieldMetaTest, ShouldLoadFieldExternalFieldIgnoredByLoadFields) {
     EXPECT_FALSE(schema->ShouldLoadField(FieldId(101)));
 }
 
-TEST(FieldMetaTest, ShouldLoadFieldReturnsFalseForBM25FunctionOutput) {
+TEST(FieldMetaTest, BM25FunctionOutputFollowsFieldLoadScope) {
     milvus::proto::schema::CollectionSchema schema_proto;
 
     auto* pk_field = schema_proto.add_fields();
@@ -534,10 +534,12 @@ TEST(FieldMetaTest, ShouldLoadFieldReturnsFalseForBM25FunctionOutput) {
 
     auto schema = Schema::ParseFrom(schema_proto);
 
+    EXPECT_TRUE(schema->IsBM25FunctionOutput(FieldId(101)));
+    EXPECT_FALSE(schema->IsBM25FunctionOutput(FieldId(100)));
     EXPECT_TRUE(schema->ShouldLoadField(FieldId(100)));
-    EXPECT_FALSE(schema->ShouldLoadField(FieldId(101)));
+    EXPECT_TRUE(schema->ShouldLoadField(FieldId(101)));
 
-    schema->UpdateLoadFields({101});
+    schema->UpdateLoadFields({100});
     EXPECT_FALSE(schema->ShouldLoadField(FieldId(101)));
 }
 
@@ -563,6 +565,7 @@ TEST(FieldMetaTest, ShouldLoadFieldIgnoresUnmarkedBM25FunctionOutput) {
     auto schema = Schema::ParseFrom(schema_proto);
 
     EXPECT_TRUE(schema->ShouldLoadField(FieldId(101)));
+    EXPECT_FALSE(schema->IsBM25FunctionOutput(FieldId(101)));
     EXPECT_FALSE(schema->is_function_output(FieldId(101)));
 }
 

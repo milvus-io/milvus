@@ -9543,7 +9543,7 @@ ChunkedSegmentSealedImpl::LoadBatchFieldData(
         }
 
         const auto& visible_state = *staged_state;
-        bool index_has_raw_data = true;
+        bool skip_group_raw_data = true;
         bool has_mmap_setting = false;
         bool mmap_enabled = false;
         bool is_vector = false;
@@ -9563,17 +9563,17 @@ ChunkedSegmentSealedImpl::LoadBatchFieldData(
             has_mmap_setting = has_mmap_setting || field_has_setting;
             mmap_enabled = mmap_enabled || field_mmap_enabled;
 
-            if (!SystemProperty::Instance().IsSystem(child_field_id) &&
-                (get_bit_if_present(visible_state.index_ready_bitset,
-                                    child_field_id) ||
-                 get_bit_if_present(visible_state.binlog_index_bitset,
-                                    child_field_id))) {
-                index_has_raw_data =
-                    index_has_raw_data &&
-                    HasIndexRawDataFromState(visible_state, child_field_id);
-            } else {
-                index_has_raw_data = false;
-            }
+            const bool persisted = get_bit_if_present(
+                visible_state.index_ready_bitset, child_field_id);
+            const bool interim = get_bit_if_present(
+                visible_state.binlog_index_bitset, child_field_id);
+            skip_group_raw_data =
+                skip_group_raw_data &&
+                !SystemProperty::Instance().IsSystem(child_field_id) &&
+                ((persisted &&
+                  schema_snapshot->IsBM25FunctionOutput(child_field_id)) ||
+                 ((persisted || interim) &&
+                  HasIndexRawDataFromState(visible_state, child_field_id)));
 
             AccumulateWarmupPolicyForGroup(
                 resolve_field_data_warmup_policy(
@@ -9582,14 +9582,9 @@ ChunkedSegmentSealedImpl::LoadBatchFieldData(
         }
 
         auto group_id = field_binlog.fieldid();
-        // Normally we skip loading field data when the index already carries
-        // raw data, but prefer_field_data_when_index_has_raw_data opts into
-        // keeping both resident so retrieve can read the column directly.
-        if (index_has_raw_data && !prefer_field_data) {
+        if (skip_group_raw_data && !prefer_field_data) {
             LOG_INFO(
-                "Skip loading fielddata for segment {} group {} because "
-                "index "
-                "has raw data",
+                "Indexes allow skipping raw field data for segment {} group {}",
                 id_,
                 group_id);
             continue;

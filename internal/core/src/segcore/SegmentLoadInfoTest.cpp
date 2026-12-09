@@ -9,6 +9,7 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
+#include <folly/ScopeGuard.h>
 #include <gtest/gtest.h>
 #include <stdint.h>
 #include <algorithm>
@@ -38,6 +39,7 @@
 #include "pb/index_cgo_msg.pb.h"
 #include "pb/index_coord.pb.h"
 #include "pb/segcore.pb.h"
+#include "segcore/SegcoreConfig.h"
 #include "segcore/SegmentLoadInfo.h"
 #include "segcore/Types.h"
 
@@ -4096,6 +4098,122 @@ AddScalarIndex(proto::segcore::SegmentLoadInfo& proto,
 }
 
 }  // namespace
+
+TEST_F(SegmentLoadInfoTest, SparseColumnRequiresRawDataUntilBM25IndexExists) {
+    const auto ordinary =
+        schema_->AddDebugField("ordinary_sparse",
+                               DataType::VECTOR_SPARSE_U32_F32,
+                               0,
+                               knowhere::metric::BM25);
+    auto collection = schema_->ToProto();
+    const FieldId sparse(200);
+    auto* output = collection.add_fields();
+    output->set_fieldid(sparse.get());
+    output->set_name("bm25_output");
+    output->set_data_type(proto::schema::SparseFloatVector);
+    output->set_is_function_output(true);
+    auto* function = collection.add_functions();
+    function->set_type(proto::schema::BM25);
+    function->add_output_field_ids(sparse.get());
+    schema_ = Schema::ParseFrom(collection);
+    const auto group = MakeColumnGroups({{{sparse.get()}, {"/cg/sparse"}},
+                                         {{ordinary.get()}, {"/cg/ordinary"}}});
+    auto proto = MakeManifestProto("/manifest/new");
+    auto* index = proto.add_index_infos();
+    index->set_fieldid(sparse.get());
+    index->set_indexid(6001);
+    auto* type = index->add_index_params();
+    type->set_key("index_type");
+    type->set_value("SPARSE_WAND");
+    auto* metric = index->add_index_params();
+    metric->set_key("metric_type");
+    metric->set_value("BM25");
+
+    SegmentLoadInfo empty(MakeManifestProto("/manifest/old"), schema_);
+    empty.SetColumnGroupsForTesting(MakeColumnGroups({}));
+    SegmentLoadInfo unbuilt(proto, schema_);
+    unbuilt.SetColumnGroupsForTesting(group);
+    auto cold = empty.ComputeDiff(unbuilt);
+    EXPECT_TRUE(
+        ColumnGroupFieldPresent(cold.column_groups_to_load, sparse.get()));
+
+    index->add_index_file_paths("/idx/sparse");
+    auto* other = proto.add_index_infos();
+    other->CopyFrom(*index);
+    other->set_fieldid(ordinary.get());
+    other->set_indexid(6002);
+    SegmentLoadInfo indexed(proto, schema_);
+    indexed.SetColumnGroupsForTesting(group);
+    EXPECT_FALSE(indexed.FieldIndexHasRawData(sparse));
+    auto with_index = empty.ComputeDiff(indexed);
+    EXPECT_FALSE(ColumnGroupFieldPresent(with_index.column_groups_to_load,
+                                         sparse.get()));
+    EXPECT_FALSE(ColumnGroupFieldPresent(with_index.column_groups_to_lazyload,
+                                         sparse.get()));
+
+    EXPECT_TRUE(ColumnGroupFieldPresent(with_index.column_groups_to_load,
+                                        ordinary.get()));
+
+    index->clear_index_file_paths();
+    SegmentLoadInfo without_index(proto, schema_);
+    without_index.SetColumnGroupsForTesting(group);
+    indexed.CompactRuntimeInfoForManifest();
+    auto restore = indexed.ComputeDiff(without_index);
+    EXPECT_TRUE(ColumnGroupFieldPresent(restore.column_groups_to_replace,
+                                        sparse.get()));
+
+    proto.clear_manifest_path();
+    proto.set_storageversion(2);
+    auto* binlog = proto.add_binlog_paths();
+    binlog->set_fieldid(7);
+    binlog->add_child_fields(sparse.get());
+    binlog->add_binlogs()->set_log_path("/binlog/sparse");
+    for (bool shared : {false, true}) {
+        if (shared) {
+            binlog->add_child_fields(ordinary.get());
+        }
+        SegmentLoadInfo raw(proto, schema_);
+        auto built_proto = proto;
+        built_proto.mutable_index_infos(0)->add_index_file_paths("/idx/sparse");
+        SegmentLoadInfo built(built_proto, schema_);
+        const auto diff = raw.ComputeDiff(built);
+        EXPECT_EQ(diff.field_data_to_drop.contains(sparse), !shared);
+        EXPECT_FALSE(diff.field_data_to_drop.contains(ordinary));
+    }
+}
+
+TEST_F(SegmentLoadInfoTest,
+       RemovingIndexKeepsPreferredRawColumnInBinlogAndManifest) {
+    auto& config = SegcoreConfig::default_config();
+    const auto prefer = config.get_prefer_field_data_when_index_has_raw_data();
+    auto restore = folly::makeGuard(
+        [&] { config.set_prefer_field_data_when_index_has_raw_data(prefer); });
+    config.set_prefer_field_data_when_index_has_raw_data(true);
+
+    const auto vec = FieldId(101);
+    proto_.mutable_index_infos(0)->mutable_index_params(0)->set_value(
+        knowhere::IndexEnum::INDEX_FAISS_IVFFLAT);
+    for (bool manifest : {true, false}) {
+        if (!manifest) {
+            proto_.clear_manifest_path();
+        }
+        auto next = proto_;
+        next.clear_index_infos();
+        SegmentLoadInfo current(proto_, schema_);
+        SegmentLoadInfo target(next, schema_);
+        ASSERT_TRUE(current.FieldIndexHasRawData(vec));
+        if (manifest) {
+            auto groups = MakeColumnGroups({{{vec.get()}, {"/cg/vector"}}});
+            current.SetColumnGroupsForTesting(groups);
+            target.SetColumnGroupsForTesting(groups);
+        }
+        const auto diff = current.ComputeDiff(target);
+        EXPECT_TRUE(diff.indexes_to_drop.contains(vec));
+        EXPECT_TRUE(diff.binlogs_to_replace.empty());
+        EXPECT_TRUE(diff.column_groups_to_replace.empty());
+        EXPECT_TRUE(diff.column_groups_to_lazyreplace.empty());
+    }
+}
 
 TEST_F(SegmentLoadInfoTest,
        ComputeDiffColumnGroupDoesNotSkipScalarRawDataIndex) {
