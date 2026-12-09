@@ -27,6 +27,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "common/Schema.h"
@@ -244,6 +245,46 @@ TEST_P(NullableSparseDiskBuildTest, BuildAndLoadWithUnknownDimension) {
 INSTANTIATE_TEST_SUITE_P(NullableSegments,
                          NullableSparseDiskBuildTest,
                          ::testing::Bool());
+
+TEST_F(VectorDiskBuildSessionTest, CancelInFlightBuildCleansStagingAndAllowsRetry) {
+    constexpr int64_t rows = 20000;
+    auto prepared = PrepareColumnar(rows);
+    prepared.request.params[index::DISK_ANN_MAX_DEGREE] = 48;
+    prepared.request.params[index::DISK_ANN_SEARCH_LIST_SIZE] = 200;
+    ASSERT_NO_FATAL_FAILURE(WriteColumnar(prepared, rows));
+    prepared.request.source = StorageV2BuildSource{{{DataPath()}}};
+
+    {
+        BuildSession cancelled_session(prepared.request,
+                                       prepared.file_manager_context);
+        cancelled_session.LoadData();
+        ASSERT_TRUE(cancelled_session.TryReserveBuild());
+
+        std::exception_ptr build_err;
+        std::thread worker([&] {
+            try {
+                cancelled_session.Build();
+            } catch (...) {
+                build_err = std::current_exception();
+            }
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        cancelled_session.Cancel();
+        worker.join();
+
+        ASSERT_NE(build_err, nullptr);
+        try {
+            std::rethrow_exception(build_err);
+        } catch (const SegcoreError& err) {
+            EXPECT_EQ(err.get_error_code(), FollyCancel);
+        }
+    }
+
+    // Retry on the exact same prepared request & staging parent must succeed cleanly.
+    prepared.request.params[index::DISK_ANN_SEARCH_LIST_SIZE] = 64;
+    const auto stats = Publish(prepared);
+    EXPECT_FALSE(stats.Files().empty());
+}
 
 }  // namespace
 }  // namespace milvus::indexbuilder::test

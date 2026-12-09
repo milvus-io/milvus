@@ -41,6 +41,9 @@ CStatus
 BuildIndex(CIndex index);
 
 CStatus
+CancelIndexBuild(CIndex index);
+
+CStatus
 DeleteIndex(CIndex index);
 
 CStatus

@@ -11,6 +11,7 @@ import "C"
 import (
 	"context"
 	"runtime"
+	"sync"
 	"unsafe"
 
 	_ "github.com/milvus-io/milvus/internal/util/cgo"
@@ -42,8 +43,10 @@ var (
 )
 
 type CgoIndex struct {
+	mu       sync.Mutex
 	indexPtr C.CIndex
 	close    bool
+	ctx      context.Context
 }
 
 func CreateIndex(ctx context.Context, buildIndexInfo *indexcgopb.BuildIndexInfo) (CodecIndex, error) {
@@ -74,12 +77,7 @@ func createIndex(ctx context.Context, buildIndexInfo *indexcgopb.BuildIndexInfo,
 	var indexPtr C.CIndex
 	data := (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(buildIndexInfoBlob)))
 	size := C.uint64_t(len(buildIndexInfoBlob))
-	var status C.CStatus
-	if build {
-		status = C.CreateIndex(&indexPtr, data, size)
-	} else {
-		status = C.CreateIndexBuilder(&indexPtr, data, size)
-	}
+	status := C.CreateIndexBuilder(&indexPtr, data, size)
 	if err := HandleCStatus(&status, "failed to create index"); err != nil {
 		return nil, err
 	}
@@ -87,10 +85,25 @@ func createIndex(ctx context.Context, buildIndexInfo *indexcgopb.BuildIndexInfo,
 	index := &CgoIndex{
 		indexPtr: indexPtr,
 		close:    false,
+		ctx:      ctx,
+	}
+
+	if build {
+		if err := index.LoadData(); err != nil {
+			_ = index.Delete()
+			return nil, err
+		}
+		if err := index.Build(); err != nil {
+			_ = index.Delete()
+			return nil, err
+		}
 	}
 
 	runtime.SetFinalizer(index, func(index *CgoIndex) {
-		if index != nil && !index.close {
+		index.mu.Lock()
+		closed := index.close
+		index.mu.Unlock()
+		if !closed {
 			mlog.Error(ctx, "there is leakage in index object, please check.")
 		}
 	})
@@ -98,25 +111,58 @@ func createIndex(ctx context.Context, buildIndexInfo *indexcgopb.BuildIndexInfo,
 	return index, nil
 }
 
-func (index *CgoIndex) LoadData() error {
+func (index *CgoIndex) cancel() {
+	index.mu.Lock()
+	defer index.mu.Unlock()
 	if index.close || index.indexPtr == nil {
-		return merr.WrapErrServiceInternalMsg("index builder is closed")
+		return
 	}
-	status := C.LoadIndexData(index.indexPtr)
+	status := C.CancelIndexBuild(index.indexPtr)
+	_ = HandleCStatus(&status, "failed to cancel index build")
+}
+
+func (index *CgoIndex) getPtr() (C.CIndex, error) {
+	index.mu.Lock()
+	defer index.mu.Unlock()
+	if index.close || index.indexPtr == nil {
+		return nil, merr.WrapErrServiceInternalMsg("index builder is closed")
+	}
+	return index.indexPtr, nil
+}
+
+func (index *CgoIndex) LoadData() error {
+	ptr, err := index.getPtr()
+	if err != nil {
+		return err
+	}
+	if index.ctx != nil {
+		stop := context.AfterFunc(index.ctx, index.cancel)
+		defer stop()
+	}
+	status := C.LoadIndexData(ptr)
 	return HandleCStatus(&status, "failed to load index data")
 }
 
 func (index *CgoIndex) TryReserveBuild() (bool, error) {
+	ptr, err := index.getPtr()
+	if err != nil {
+		return false, err
+	}
 	var admitted C.bool
-	status := C.TryReserveIndexBuild(index.indexPtr, &admitted)
+	status := C.TryReserveIndexBuild(ptr, &admitted)
 	return bool(admitted), HandleCStatus(&status, "failed to reserve index build")
 }
 
 func (index *CgoIndex) Build() error {
-	if index.close || index.indexPtr == nil {
-		return merr.WrapErrServiceInternalMsg("index builder is closed")
+	ptr, err := index.getPtr()
+	if err != nil {
+		return err
 	}
-	status := C.BuildIndex(index.indexPtr)
+	if index.ctx != nil {
+		stop := context.AfterFunc(index.ctx, index.cancel)
+		defer stop()
+	}
+	status := C.BuildIndex(ptr)
 	return HandleCStatus(&status, "failed to build index")
 }
 
@@ -162,18 +208,30 @@ func CreateJSONKeyStats(ctx context.Context, buildIndexInfo *indexcgopb.BuildInd
 }
 
 func (index *CgoIndex) Delete() error {
+	index.mu.Lock()
 	if index.close {
+		index.mu.Unlock()
 		return nil
 	}
-	status := C.DeleteIndex(index.indexPtr)
+	ptr := index.indexPtr
+	index.indexPtr = nil
 	index.close = true
+	index.mu.Unlock()
+	if ptr == nil {
+		return nil
+	}
+	status := C.DeleteIndex(ptr)
 	return HandleCStatus(&status, "failed to delete index")
 }
 
 func (index *CgoIndex) UpLoad() (*cgopb.IndexStats, error) {
+	ptr, err := index.getPtr()
+	if err != nil {
+		return nil, err
+	}
 	result := C.CreateProtoLayout()
 	defer C.ReleaseProtoLayout(result)
-	status := C.SerializeIndexAndUpLoad(index.indexPtr, result)
+	status := C.SerializeIndexAndUpLoad(ptr, result)
 	if err := HandleCStatus(&status, "failed to serialize index and upload index"); err != nil {
 		return nil, err
 	}

@@ -387,16 +387,19 @@ func indexAttemptOutcome(err error, state indexpb.JobState) string {
 }
 
 type taskExecution struct {
-	resource    taskcommon.Resource // immutable accepted booking
-	slots       int64
-	admitted    bool // protected by resourceMu
-	active      bool // protected by resourceMu
-	task        Task
-	indexTask   *indexBuildTask
-	buildEndMs  int64
-	buildTimeMs int64
-	stopCancel  func() bool
-	onFinish    func()
+	resource        taskcommon.Resource // immutable accepted booking
+	slots           int64
+	admitted        bool // protected by resourceMu
+	active          bool // protected by resourceMu
+	task            Task
+	indexTask       *indexBuildTask
+	ctx             context.Context
+	cancel          context.CancelFunc
+	stopSchedCancel func() bool
+	buildEndMs      int64
+	buildTimeMs     int64
+	stopCancel      func() bool
+	onFinish        func()
 }
 
 func (sched *TaskScheduler) beginTask(t Task) *taskExecution {
@@ -407,24 +410,34 @@ func (sched *TaskScheduler) beginTask(t Task) *taskExecution {
 	if ibt, ok := t.(*indexBuildTask); ok {
 		exec.indexTask = ibt
 	}
+	execCtx, execCancel := context.WithCancel(t.Ctx())
+	exec.ctx = execCtx
+	exec.cancel = execCancel
+	exec.stopSchedCancel = context.AfterFunc(sched.ctx, execCancel)
 	return exec
 }
 
-func (sched *TaskScheduler) runStep(t Task, fn func(context.Context) error) error {
+func (sched *TaskScheduler) runStep(exec *taskExecution, fn func(context.Context) error) error {
+	ctx := exec.ctx
+	if ctx == nil {
+		ctx = exec.task.Ctx()
+	}
 	select {
 	case <-sched.ctx.Done():
 		return errCancel
-	case <-t.Ctx().Done():
+	case <-exec.task.Ctx().Done():
+		return errCancel
+	case <-ctx.Done():
 		return errCancel
 	default:
-		return fn(t.Ctx())
+		return fn(ctx)
 	}
 }
 
 // executeTask measures construction only; queueing, download and upload are
 // excluded from the cost paired with the build's CPU count.
 func (sched *TaskScheduler) executeTask(exec *taskExecution) error {
-	return sched.runStep(exec.task, func(ctx context.Context) error {
+	return sched.runStep(exec, func(ctx context.Context) error {
 		started := time.Now()
 		if ibt := exec.indexTask; ibt != nil {
 			costCPUNum := taskcost.EstimateIndexBuildCPUNum(ibt.IsVectorIndex())
@@ -453,6 +466,12 @@ func (sched *TaskScheduler) finishTask(exec *taskExecution, err error) {
 	t := exec.task
 	if exec.stopCancel != nil {
 		exec.stopCancel()
+	}
+	if exec.stopSchedCancel != nil {
+		exec.stopSchedCancel()
+	}
+	if exec.cancel != nil {
+		exec.cancel()
 	}
 	_, prepared := t.(PreparedTask)
 	if prepared {
@@ -490,13 +509,13 @@ func (sched *TaskScheduler) processTask(exec *taskExecution) {
 	t := exec.task
 	var err error
 	defer func() { sched.finishTask(exec, err) }()
-	if err = sched.runStep(t, t.PreExecute); err != nil {
+	if err = sched.runStep(exec, t.PreExecute); err != nil {
 		return
 	}
 	if err = sched.executeTask(exec); err != nil {
 		return
 	}
-	err = sched.runStep(t, t.PostExecute)
+	err = sched.runStep(exec, t.PostExecute)
 }
 
 func (sched *TaskScheduler) indexBuildLoop() {
