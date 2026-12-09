@@ -14,6 +14,7 @@ package importv3
 import (
 	"sort"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
 )
 
@@ -192,16 +193,16 @@ func (t *bucketTable) len() int { return len(t.buckets) }
 func (t *bucketTable) memBytes() int64 { return t.bytes }
 
 // add routes one non-empty chunk into its bucket. When the chunk would take the
-// bucket to the fragment target it cuts the accumulated segment first and
-// returns the fragments (in arrival order); the chunk then starts the next
-// segment.
+// bucket to the fragment target, or past the fragment row limit, it cuts the
+// accumulated segment first and returns the fragments (in arrival order); the
+// chunk then starts the next segment.
 func (t *bucketTable) add(key bucketKey, data *storage.InsertData, mem, logical int64) []fragmentInput {
 	b := t.buckets[key]
 	if b == nil {
 		b = &bucket{key: key}
 		t.buckets[key] = b
 	}
-	cut := t.cutIfCrossing(b, logical)
+	cut := t.cutIfCrossing(b, logical, int64(data.GetRowNum()))
 	b.append(data, mem, logical)
 	t.bytes += mem
 	return cut
@@ -213,8 +214,16 @@ func (t *bucketTable) add(key bucketKey, data *storage.InsertData, mem, logical 
 // bucket: the flushed input is then strictly below the target, so packFragments
 // packs it into a single group and no tiny overshoot fragment is cut for the
 // chunk that crossed the threshold; that chunk starts the next segment instead.
-func (t *bucketTable) cutIfCrossing(b *bucket, logical int64) []fragmentInput {
-	if b.logicalBytes <= 0 || b.logicalBytes+logical < t.policy.target {
+//
+// With a row limit (policy.maxRows) the bucket is also cut when this chunk's
+// rows would take it past the limit. The rows are counted, not derived from a
+// row size, so the cut holds at most maxRows rows whatever the row sizes are;
+// only a single chunk with more rows than the limit makes a larger fragment,
+// and the executor splits such a chunk before it is added (splitChunkByRows).
+func (t *bucketTable) cutIfCrossing(b *bucket, logical, rows int64) []fragmentInput {
+	bytesCross := b.logicalBytes > 0 && b.logicalBytes+logical >= t.policy.target
+	rowsCross := t.policy.maxRows > 0 && b.rows > 0 && b.rows+rows > t.policy.maxRows
+	if !bytesCross && !rowsCross {
 		return nil
 	}
 	return t.cut(b)
@@ -312,4 +321,33 @@ func (t *bucketTable) spillBucket(spill *SpillManager, b *bucket) (int64, error)
 	}
 	t.bytes -= freed
 	return freed, nil
+}
+
+// splitChunkByRows returns a routed chunk as consecutive chunks of at most
+// maxRows rows each, in row order. A chunk within the limit, and any chunk
+// when maxRows is not positive, is returned as is, without a copy.
+func splitChunkByRows(schema *schemapb.CollectionSchema, data *storage.InsertData, maxRows int64) ([]*storage.InsertData, error) {
+	rows := data.GetRowNum()
+	if maxRows <= 0 || int64(rows) <= maxRows {
+		return []*storage.InsertData{data}, nil
+	}
+	step := int(maxRows)
+	chunks := make([]*storage.InsertData, 0, (rows+step-1)/step)
+	indices := make([]int, 0, step)
+	for start := 0; start < rows; start += step {
+		end := min(start+step, rows)
+		indices = indices[:0]
+		for i := start; i < end; i++ {
+			indices = append(indices, i)
+		}
+		chunk, err := storage.NewInsertDataBuilder(schema).WithCapacity(end - start).WithFunctionOutputFields().Build()
+		if err != nil {
+			return nil, err
+		}
+		if err := chunk.CopyFrom(data, indices); err != nil {
+			return nil, err
+		}
+		chunks = append(chunks, chunk)
+	}
+	return chunks, nil
 }
