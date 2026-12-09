@@ -25,6 +25,7 @@ import (
 	pkoracle "github.com/milvus-io/milvus/internal/querynodev2/pkoracle"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/segcore"
+	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
@@ -38,6 +39,8 @@ type ResourceUsage struct {
 	DiskSize           uint64
 	MmapFieldCount     int
 	FieldGpuMemorySize []uint64
+	// NativeProfiles are included in MemorySize/DiskSize; admission pools only their shared scratch.
+	NativeProfiles []loadresource.LoadResourceEstimate
 }
 
 // Segment is the interface of a segment implementation.

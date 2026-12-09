@@ -962,7 +962,7 @@ func TestPreparedLoadingResourceProfile(t *testing.T) {
 	overhead := SegmentResourceUsage{MemoryBytes: 100, DiskBytes: 200}
 	for _, tiered := range []bool{false, true} {
 		require.NoError(t, params.Save(key, strconv.FormatBool(tiered)))
-		usage := PreparedLoadingResource(schema, info, added, overhead, 8, 0, 3)
+		usage := PreparedLoadingResource(schema, info, added, overhead, 8, 0, 3, DefaultSegmentLoadingEstimateOptions())
 		expected := uint64(8 + 30 + 2*20)
 		if !tiered {
 			expected += 1100
@@ -991,9 +991,9 @@ func TestPreparedResourcesSplitNativeAndAncillary(t *testing.T) {
 	overhead := SegmentResourceUsage{MemoryBytes: 10, DiskBytes: 20}
 	for _, tiered := range []bool{false, true} {
 		require.NoError(t, params.Save(key, strconv.FormatBool(tiered)))
-		native := PreparedNativeLoadingResource(added, overhead, 8, 40, 3)
+		native := PreparedNativeLoadingResource(added, overhead, 8, 40, 3, DefaultSegmentLoadingEstimateOptions())
 		ancillary := EstimateAncillaryLoadingResource(schema, info)
-		total := PreparedLoadingResource(schema, info, added, overhead, 8, 40, 3)
+		total := PreparedLoadingResource(schema, info, added, overhead, 8, 40, 3, DefaultSegmentLoadingEstimateOptions())
 		require.Equal(t, total.MemoryBytes, native.MemoryBytes+ancillary.MemoryBytes)
 		require.Equal(t, total.DiskBytes, native.DiskBytes+ancillary.DiskBytes)
 		require.EqualValues(t, 70, ancillary.MemoryBytes)

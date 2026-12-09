@@ -44,6 +44,8 @@ type SegmentLoadPlan struct {
 	handle C.CSegmentLoadPlan
 	// HasIndexLoads includes new and replacement indexes, not retained indexes.
 	HasIndexLoads bool
+	// NativeCostsReserved captures whether Loading/NativeLoading include the native profile.
+	NativeCostsReserved bool
 	// NativeAdded and NativeOverhead are unfiltered execution costs. Loading
 	// applies Go ancillary costs and the existing tiered reservation policy.
 	ResourceEstimate loadresource.LoadResourceEstimate
@@ -156,12 +158,13 @@ func prepareSegmentLoadPlan(ctx context.Context, segment CSegment, schema *schem
 		WriterBuffer:       uint64(estimate.profile.writer_buffer),
 	}
 	plan.HasIndexLoads = bool(estimate.has_index_loads)
+	plan.NativeCostsReserved = !options.TieredEvictionEnabled
 	plan.NativeAdded = loadresource.SegmentResourceUsage{MemoryBytes: uint64(estimate.added_memory_bytes), DiskBytes: uint64(estimate.added_disk_bytes)}
 	plan.NativeOverhead = loadresource.SegmentResourceUsage{MemoryBytes: uint64(estimate.overhead_memory_bytes), DiskBytes: uint64(estimate.overhead_disk_bytes)}
 	plan.Loading = loadresource.PreparedLoadingResource(schema, info,
 		plan.NativeAdded, plan.NativeOverhead,
-		uint64(estimate.timestamp_memory_bytes), uint64(estimate.interim_index_bytes), int(estimate.mmap_field_count))
-	plan.NativeLoading = loadresource.PreparedNativeLoadingResource(plan.NativeAdded, plan.NativeOverhead, uint64(estimate.timestamp_memory_bytes), uint64(estimate.interim_index_bytes), int(estimate.mmap_field_count))
+		uint64(estimate.timestamp_memory_bytes), uint64(estimate.interim_index_bytes), int(estimate.mmap_field_count), options)
+	plan.NativeLoading = loadresource.PreparedNativeLoadingResource(plan.NativeAdded, plan.NativeOverhead, uint64(estimate.timestamp_memory_bytes), uint64(estimate.interim_index_bytes), int(estimate.mmap_field_count), options)
 	plan.Loaded = loadresource.SegmentResourceUsage{MemoryBytes: uint64(estimate.loaded_memory_bytes), DiskBytes: uint64(estimate.loaded_disk_bytes)}
 	return plan, nil
 }

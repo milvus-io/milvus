@@ -338,6 +338,9 @@ func (loader *segmentLoader) Load(ctx context.Context,
 				return nil, prepareErr
 			}
 			plans[info.GetSegmentID()] = plan
+			if plan.NativeCostsReserved {
+				usage.NativeProfiles = append(usage.NativeProfiles, plan.ResourceEstimate)
+			}
 			gpu, gpuErr := estimatePlanGPUResources(ctx, schema, info, plan.HasIndexLoads)
 			if gpuErr != nil {
 				return nil, gpuErr
@@ -2227,6 +2230,9 @@ func (loader *segmentLoader) reopenWithPreparedPlan(ctx context.Context, local *
 		return err
 	}
 	usage := &ResourceUsage{MemorySize: plan.Loading.MemoryBytes, DiskSize: plan.Loading.DiskBytes, MmapFieldCount: plan.Loading.MmapFieldCount, FieldGpuMemorySize: gpu}
+	if plan.NativeCostsReserved {
+		usage.NativeProfiles = []loadresource.LoadResourceEstimate{plan.ResourceEstimate}
+	}
 	reservation, err := loader.admitEstimatedLoad(ctx, usage, usage.MemorySize, info)
 	if err != nil {
 		return err
@@ -2246,6 +2252,9 @@ func (loader *segmentLoader) admitNativePlan(ctx context.Context, schema *schema
 		return requestResourceResult{}, err
 	}
 	usage := &ResourceUsage{MemorySize: plan.NativeLoading.MemoryBytes, DiskSize: plan.NativeLoading.DiskBytes, MmapFieldCount: plan.NativeLoading.MmapFieldCount, FieldGpuMemorySize: gpu}
+	if plan.NativeCostsReserved {
+		usage.NativeProfiles = []loadresource.LoadResourceEstimate{plan.ResourceEstimate}
+	}
 	return loader.admitEstimatedLoad(ctx, usage, usage.MemorySize, info)
 }
 

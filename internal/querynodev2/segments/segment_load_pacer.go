@@ -30,6 +30,7 @@ import (
 
 	"github.com/samber/lo"
 
+	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
@@ -43,10 +44,16 @@ import (
 type segmentLoadPacer struct {
 	mu       sync.Mutex
 	reserved LoadResource
+	active   map[*loadAdmission]struct{}
+	// Keep the largest admitted limits until idle, including when their originating task finishes.
+	limits    loadresource.LoadResourceEstimate
+	hasLimits bool
 }
 
 type loadResourceRecord struct {
-	resource      LoadResource // Immutable per-request peak, including temporary overhead.
+	resource      LoadResource // Original independent peak, also used for caching-layer release.
+	fixed         LoadResource // Costs not represented by native profiles (Go extras/legacy loads).
+	profiles      []loadresource.LoadResourceEstimate
 	cacheReserved bool
 }
 
@@ -77,11 +84,63 @@ func addLoadResources(a, b LoadResource) LoadResource {
 	return LoadResource{MemorySize: add(a.MemorySize, b.MemorySize), DiskSize: add(a.DiskSize, b.DiskSize)}
 }
 
-// Release returns exactly the peak captured by this admission.
+// aggregate uses copied profiles only; the native helper performs arithmetic without I/O.
+// The caller holds p.mu. A candidate is not registered until all checks succeed.
+func (p *segmentLoadPacer) aggregate(candidate *loadResourceRecord) LoadResource {
+	profiles := make([]loadresource.LoadResourceEstimate, 0, len(p.active)+2)
+	var fixed LoadResource
+	if p.hasLimits {
+		profiles = append(profiles, p.limits)
+	}
+	add := func(record *loadResourceRecord) {
+		fixed = addLoadResources(fixed, record.fixed)
+		profiles = append(profiles, record.profiles...)
+	}
+	for admission := range p.active {
+		add(&admission.record)
+	}
+	if candidate != nil {
+		add(candidate)
+	}
+	peak := loadresource.AggregateLoadResources(profiles)
+	return addLoadResources(fixed, LoadResource{MemorySize: peak.MemoryBytes, DiskSize: peak.DiskBytes})
+}
+
+// Retiring the task that observed larger runtime limits must not lower the
+// allowance of older tasks still executing in those same global pools.
+func (p *segmentLoadPacer) retainLimits(profile loadresource.LoadResourceEstimate) {
+	limits := &p.limits
+	asyncChunkWorkers := max(limits.ChunkWorkers-min(limits.ChunkWorkers, limits.SyncWorkers),
+		profile.ChunkWorkers-min(profile.ChunkWorkers, profile.SyncWorkers))
+	limits.Workers = max(limits.Workers, profile.Workers)
+	if !p.hasLimits {
+		limits.Budget = profile.Budget
+	} else if limits.Budget == 0 || profile.Budget == 0 {
+		limits.Budget = 0
+	} else {
+		limits.Budget = max(limits.Budget, profile.Budget)
+	}
+	limits.SyncWorkers = max(limits.SyncWorkers, profile.SyncWorkers)
+	limits.AsyncWriterWorkers = max(limits.AsyncWriterWorkers, profile.AsyncWriterWorkers)
+	if math.MaxUint64-limits.SyncWorkers < asyncChunkWorkers {
+		limits.ChunkWorkers = math.MaxUint64
+	} else {
+		limits.ChunkWorkers = limits.SyncWorkers + asyncChunkWorkers
+	}
+	limits.WriterBuffer = max(limits.WriterBuffer, profile.WriterBuffer)
+	p.hasLimits = true
+}
+
+// Release recomputes shared scratch from the remaining immutable records.
 func (p *segmentLoadPacer) release(r *loadAdmission) {
 	p.mu.Lock()
 	record := r.record
-	p.reserved.Sub(record.resource)
+	delete(p.active, r)
+	if len(p.active) == 0 {
+		p.limits = loadresource.LoadResourceEstimate{}
+		p.hasLimits = false
+	}
+	p.reserved = p.aggregate(nil)
 	p.mu.Unlock()
 	if record.cacheReserved {
 		releaseLoadingResource(record.resource)
@@ -102,7 +161,19 @@ func (p *segmentLoadPacer) Admit(ctx context.Context, duf *diskUsageFetcher, loa
 		return requestResourceResult{}, merr.WrapErrSegmentRequestResourceFailed("memory/disk", "load estimate exceeds signed cache resource range")
 	}
 	tieredEvictionEnabled := paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.GetAsBool()
-	record := loadResourceRecord{resource: resource}
+	record := loadResourceRecord{
+		resource: resource, fixed: resource,
+		profiles: append([]loadresource.LoadResourceEstimate(nil), loadingUsage.NativeProfiles...),
+	}
+	var native LoadResource
+	for _, profile := range record.profiles {
+		peak := loadresource.AggregateLoadResources([]loadresource.LoadResourceEstimate{profile})
+		native = addLoadResources(native, LoadResource{MemorySize: peak.MemoryBytes, DiskSize: peak.DiskBytes})
+	}
+	if native.MemorySize > resource.MemorySize || native.DiskSize > resource.DiskSize {
+		return requestResourceResult{}, merr.WrapErrServiceInternalMsg("native profile exceeds loading resource summary")
+	}
+	record.fixed.Sub(native)
 	reservedLoadingResource := false
 	if tieredEvictionEnabled {
 		reservedLoadingResource = tryReserveLoadingResource(resource)
@@ -151,14 +222,21 @@ func (p *segmentLoadPacer) Admit(ctx context.Context, duf *diskUsageFetcher, loa
 			))
 	}
 
-	total := addLoadResources(p.reserved, resource)
-	if err := p.checkLoadingResource(ctx, logger, loadingUsage, maxSegmentSize, totalMemory, physicalMemoryUsage, physicalDiskUsage, tieredEvictionEnabled); err != nil {
+	total := p.aggregate(&record)
+	if err := p.checkLoadingResource(ctx, logger, loadingUsage, maxSegmentSize, totalMemory, physicalMemoryUsage, physicalDiskUsage, tieredEvictionEnabled, total); err != nil {
 		return result, err
 	}
 
 	result.Resource.MemorySize = loadingUsage.MemorySize
 	result.Resource.DiskSize = loadingUsage.DiskSize
 	reservation := &loadAdmission{pacer: p, record: record}
+	if p.active == nil {
+		p.active = make(map[*loadAdmission]struct{})
+	}
+	p.active[reservation] = struct{}{}
+	for _, profile := range record.profiles {
+		p.retainLimits(profile)
+	}
 	p.reserved = total
 	result.admission = reservation
 	mlog.Debug(ctx, "request resource for loading segments (unit in MiB)",
@@ -182,7 +260,9 @@ func (p *segmentLoadPacer) checkLoadingResource(
 	memUsage uint64,
 	localDiskUsage int64,
 	tieredEvictionEnabled bool,
+	total LoadResource,
 ) error {
+	physicalMemoryUsage := memUsage
 	current := addLoadResources(p.reserved, LoadResource{MemorySize: memUsage, DiskSize: uint64(localDiskUsage)})
 	memUsage = current.MemorySize
 	if memUsage == 0 || totalMem == 0 {
@@ -190,7 +270,7 @@ func (p *segmentLoadPacer) checkLoadingResource(
 	}
 
 	diskUsage := current.DiskSize
-	predicted := addLoadResources(current, LoadResource{MemorySize: loadingUsage.MemorySize, DiskSize: loadingUsage.DiskSize})
+	predicted := addLoadResources(LoadResource{MemorySize: physicalMemoryUsage, DiskSize: uint64(localDiskUsage)}, total)
 	predictMemUsage, predictDiskUsage := predicted.MemorySize, predicted.DiskSize
 
 	logger.Debug(ctx, "predict memory and disk usage while loading (in MiB)",
