@@ -112,9 +112,12 @@ PhyExistsFilterExpr::EvalJsonExistsForIndex() {
                 ? &flight_options
                 : nullptr);
         cached_index_chunk_res_ = cached.result;
+        cached_index_chunk_valid_res_ = cached.valid;
     }
-    auto res = MoveOrSliceBitmap(
-        *cached_index_chunk_res_, current_index_chunk_pos_, real_batch_size);
+    auto res = MoveOrSliceBitmap(cached_index_chunk_res_,
+                                 cached_index_chunk_valid_res_,
+                                 current_index_chunk_pos_,
+                                 real_batch_size);
     current_index_chunk_pos_ += real_batch_size;
     return res;
 }
@@ -269,10 +272,13 @@ PhyExistsFilterExpr::EvalJsonExistsForDataSegmentByStats() {
             /*enable_cache_write=*/true,
             !expr_->column_.element_level_ ? &flight_options : nullptr);
         cached_index_chunk_res_ = cached.result;
+        cached_index_chunk_valid_res_ = cached.valid;
     }
 
-    auto res = MoveOrSliceBitmap(
-        *cached_index_chunk_res_, current_data_global_pos_, real_batch_size);
+    auto res = MoveOrSliceBitmap(cached_index_chunk_res_,
+                                 cached_index_chunk_valid_res_,
+                                 current_data_global_pos_,
+                                 real_batch_size);
     MoveCursor();
     return res;
 }

@@ -2020,6 +2020,203 @@ TEST(JsonStatsExecPathTest, TypedArrayIndexWinsOverJsonStatsForContains) {
     EXPECT_EQ(unsafe_phy.Path(), exec::ExprExecPath::JsonStats);
 }
 
+TEST(JsonStatsExecPathTest, CachedOutputsKeepLeaseWithoutChangingBatches) {
+    using namespace exec;
+    auto& manager = ExprResCacheManager::Instance();
+    const auto directory =
+        std::filesystem::temp_directory_path() / NextExecPathCacheKey();
+    auto cleanup = folly::makeGuard([&] {
+        manager.Clear();
+        ExprResCacheManager::SetEnabled(false);
+        std::filesystem::remove_all(directory);
+    });
+    const std::vector<std::string> documents{R"({"n":1,"tags":[1,2]})",
+                                             R"({"n":2,"tags":[2]})",
+                                             R"({"n":3,"tags":[3]})",
+                                             R"({"other":0})",
+                                             R"({"n":null,"tags":null})",
+                                             R"({"n":6,"tags":1})",
+                                             R"({"n":7,"tags":[]})",
+                                             R"({"n":8,"tags":[1]})"};
+    milvus::test::ExprBatchSizeGuard batches(3);
+    constexpr int64_t pair_bytes = 16;
+    for (bool indexed_exists : {false, true}) {
+        SCOPED_TRACE(indexed_exists);
+        auto fixture = MakeExecPathFixture(
+            documents, !indexed_exists, indexed_exists ? 1490 : 1480);
+        if (indexed_exists) {
+            LoadJsonDoublePathIndex(
+                *fixture.segment, fixture.json_fid, fixture.json_field, "/n");
+        }
+        fixture.segment->DropFieldData(fixture.json_fid);
+        const expr::ColumnInfo number(fixture.json_fid, DataType::JSON, {"n"});
+        std::vector<expr::TypedExprPtr> predicates{
+            std::make_shared<expr::ExistsExpr>(number)};
+        if (!indexed_exists) {
+            predicates.push_back(std::make_shared<expr::UnaryRangeFilterExpr>(
+                number,
+                proto::plan::OpType::GreaterThan,
+                Int64Value(2),
+                std::vector<proto::plan::GenericValue>{}));
+            predicates.push_back(std::make_shared<expr::BinaryRangeFilterExpr>(
+                number, Int64Value(2), Int64Value(7), true, false));
+            predicates.push_back(std::make_shared<expr::TermFilterExpr>(
+                number,
+                std::vector<proto::plan::GenericValue>{Int64Value(1),
+                                                       Int64Value(7)},
+                false));
+            for (auto op : {proto::plan::JSONContainsExpr_JSONOp_Contains,
+                            proto::plan::JSONContainsExpr_JSONOp_ContainsAny,
+                            proto::plan::JSONContainsExpr_JSONOp_ContainsAll}) {
+                predicates.push_back(std::make_shared<expr::JsonContainsExpr>(
+                    expr::ColumnInfo(
+                        fixture.json_fid, DataType::JSON, {"tags"}),
+                    op,
+                    true,
+                    std::vector<proto::plan::GenericValue>{Int64Value(1)}));
+            }
+        }
+        for (auto mode : {CacheMode::Memory, CacheMode::Disk}) {
+            SCOPED_TRACE(static_cast<int>(mode));
+            for (size_t p = 0; p < predicates.size(); ++p) {
+                SCOPED_TRACE(p);
+                ExprResCacheManager::SetEnabled(false);
+                manager.Clear();
+                CacheConfig config;
+                config.mode = mode;
+                config.disk_base_path = directory.string();
+                config.mem_min_eval_duration_us =
+                    config.disk_min_eval_duration_us = 0;
+                config.admission_threshold = 1;
+                config.materialization_max_bytes = pair_bytes;
+                ASSERT_TRUE(manager.SetConfig(config));
+                const auto& logical = predicates[p];
+                auto expected = milvus::test::EvalExprInBatches(
+                    logical, fixture.segment.get(), fixture.n);
+                ASSERT_EQ(expected.batch_sizes,
+                          (std::vector<int64_t>{3, 3, 2}));
+                ExprResCacheManager::SetEnabled(true);
+
+                // Keep the actual columns after the evaluator/context dies;
+                // combining them into a new bitmap would hide a lost lease.
+                auto evaluate = [&](bool whole,
+                                    std::vector<ColumnVectorPtr>& outputs) {
+                    QueryContext query(DEAFULT_QUERY_ID,
+                                       fixture.segment.get(),
+                                       fixture.n,
+                                       MAX_TIMESTAMP);
+                    query.set_read_snapshot(
+                        fixture.segment->CaptureReadSnapshot());
+                    ExecContext exec(&query);
+                    auto compiled =
+                        CompileExpressions({logical}, &exec, {}, false);
+                    if (whole)
+                        compiled[0]->SetExecuteAllAtOnce();
+                    EvalCtx context(&exec);
+                    int64_t offset = 0;
+                    while (offset < fixture.n) {
+                        VectorPtr output;
+                        compiled[0]->Eval(context, output);
+                        auto column =
+                            std::dynamic_pointer_cast<ColumnVector>(output);
+                        ASSERT_NE(column, nullptr);
+                        ASSERT_GT(column->size(), 0);
+                        offset += column->size();
+                        ASSERT_LE(offset, fixture.n);
+                        outputs.push_back(std::move(column));
+                    }
+                    if (!whole) {
+                        VectorPtr exhausted;
+                        compiled[0]->Eval(context, exhausted);
+                        EXPECT_EQ(exhausted, nullptr);
+                    }
+                };
+                auto check = [&](const std::vector<ColumnVectorPtr>& outputs,
+                                 const std::vector<int64_t>& sizes) {
+                    ASSERT_EQ(outputs.size(), sizes.size());
+                    TargetBitmapView expected_bits(
+                        expected.result->GetRawData(), fixture.n);
+                    TargetBitmapView expected_valid(
+                        expected.result->GetValidRawData(), fixture.n);
+                    size_t offset = 0;
+                    for (size_t i = 0; i < outputs.size(); ++i) {
+                        ASSERT_EQ(outputs[i]->size(), sizes[i]);
+                        TargetBitmapView bits(outputs[i]->GetRawData(),
+                                              sizes[i]);
+                        TargetBitmapView valid(outputs[i]->GetValidRawData(),
+                                               sizes[i]);
+                        for (int64_t j = 0; j < sizes[i]; ++j, ++offset) {
+                            EXPECT_EQ(bits[j], expected_bits[offset]) << offset;
+                            EXPECT_EQ(valid[j], expected_valid[offset])
+                                << offset;
+                        }
+                    }
+                };
+
+                // Cold evaluation populates the cache. Warm batches retain
+                // copied slices, so the full materialization can be released.
+                for (int attempt = 0; attempt < 2; ++attempt) {
+                    std::vector<ColumnVectorPtr> outputs;
+                    evaluate(false, outputs);
+                    check(outputs, {3, 3, 2});
+                    EXPECT_EQ(manager.GetEntryCount(), 1);
+                    EXPECT_EQ(manager.GetMaterializationBytes(), 0);
+                }
+                std::vector<ColumnVectorPtr> outputs;
+                evaluate(true, outputs);
+                check(outputs, {fixture.n});
+                EXPECT_EQ(manager.GetMaterializationBytes(), pair_bytes);
+                EXPECT_FALSE(
+                    manager.TryAcquireMaterialization(fixture.n).has_value());
+                outputs.clear();
+                EXPECT_EQ(manager.GetMaterializationBytes(), 0);
+                EXPECT_TRUE(
+                    manager.TryAcquireMaterialization(fixture.n).has_value());
+
+                // Exercise the production task boundary too. Disable the
+                // whole-filter cache so the leaf's moved output is returned.
+                RowVectorPtr task_output;
+                {
+                    auto context =
+                        std::make_shared<QueryContext>(DEAFULT_QUERY_ID,
+                                                       fixture.segment.get(),
+                                                       fixture.n,
+                                                       MAX_TIMESTAMP);
+                    context->set_read_snapshot(
+                        fixture.segment->CaptureReadSnapshot());
+                    context->set_enable_expr_cache(false);
+                    context->set_enable_sub_expr_cache_write(true);
+                    plan::PlanFragment fragment(
+                        std::make_shared<plan::FilterBitsNode>(
+                            DEFAULT_PLANNODE_ID, logical));
+                    task_output = query::ExecPlanNodeVisitor::ExecuteTask(
+                        fragment, context);
+                }
+                ASSERT_NE(task_output, nullptr);
+                EXPECT_EQ(manager.GetMaterializationBytes(), pair_bytes);
+                manager.Clear();
+                EXPECT_EQ(manager.GetMaterializationBytes(), pair_bytes);
+                auto column = std::dynamic_pointer_cast<ColumnVector>(
+                    task_output->child(0));
+                ASSERT_NE(column, nullptr);
+                ASSERT_EQ(column->size(), fixture.n);
+                TargetBitmapView filtered(column->GetRawData(), fixture.n);
+                TargetBitmapView expected_bits(expected.result->GetRawData(),
+                                               fixture.n);
+                TargetBitmapView expected_valid(
+                    expected.result->GetValidRawData(), fixture.n);
+                for (int64_t i = 0; i < fixture.n; ++i)
+                    EXPECT_EQ(filtered[i],
+                              !(expected_bits[i] && expected_valid[i]))
+                        << i;
+                column.reset();
+                task_output.reset();
+                EXPECT_EQ(manager.GetMaterializationBytes(), 0);
+            }
+        }
+    }
+}
+
 namespace {
 struct JsonStatsFlightGate {
     std::atomic<int> computes{0};
