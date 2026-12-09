@@ -1994,6 +1994,20 @@ func newLogicalBinaryExpr(leftExpr, rightExpr *ExprWithType, op planpb.BinaryExp
 	}
 }
 
+// andExistingPredicate attaches an outer document predicate without losing
+// conditions already captured by a terminal wrapper, and propagates the
+// combined predicate's template state to that wrapper.
+func andExistingPredicate(leftExpr *ExprWithType, existing *planpb.Expr, wrapperTemplate bool) (*planpb.Expr, bool) {
+	predicate := leftExpr.expr
+	if existing != nil {
+		predicate = newLogicalBinaryExpr(leftExpr, &ExprWithType{
+			expr:     existing,
+			dataType: schemapb.DataType_Bool,
+		}, planpb.BinaryExpr_LogicalAnd).expr
+	}
+	return predicate, wrapperTemplate || predicate.GetIsTemplate()
+}
+
 // VisitLogicalOr apply logical or to two boolean expressions.
 func (v *ParserVisitor) VisitLogicalOr(ctx *parser.LogicalOrContext) interface{} {
 	left := ctx.Expr(0).Accept(v)
@@ -2120,13 +2134,14 @@ func (v *ParserVisitor) VisitLogicalAnd(ctx *parser.LogicalAndContext) interface
 
 	if isRandomSampleExpr(rightExpr) {
 		randomSampleExpr := rightExpr.expr.GetRandomSampleExpr()
-		randomSampleExpr.Predicate = leftExpr.expr
+		predicate, isTemplate := andExistingPredicate(leftExpr, randomSampleExpr.GetPredicate(), rightExpr.expr.GetIsTemplate())
+		randomSampleExpr.Predicate = predicate
 		return &ExprWithType{
 			expr: &planpb.Expr{
 				Expr: &planpb.Expr_RandomSampleExpr{
 					RandomSampleExpr: randomSampleExpr,
 				},
-				IsTemplate: leftExpr.expr.GetIsTemplate() || rightExpr.expr.GetIsTemplate(),
+				IsTemplate: isTemplate,
 			},
 			dataType: schemapb.DataType_Bool,
 		}
@@ -2134,13 +2149,14 @@ func (v *ParserVisitor) VisitLogicalAnd(ctx *parser.LogicalAndContext) interface
 	if isElementFilterExpr(rightExpr) {
 		// Similar to RandomSampleExpr, extract doc-level predicate
 		elementFilterExpr := rightExpr.expr.GetElementFilterExpr()
-		elementFilterExpr.Predicate = leftExpr.expr
+		predicate, isTemplate := andExistingPredicate(leftExpr, elementFilterExpr.GetPredicate(), rightExpr.expr.GetIsTemplate())
+		elementFilterExpr.Predicate = predicate
 		return &ExprWithType{
 			expr: &planpb.Expr{
 				Expr: &planpb.Expr_ElementFilterExpr{
 					ElementFilterExpr: elementFilterExpr,
 				},
-				IsTemplate: leftExpr.expr.GetIsTemplate() || rightExpr.expr.GetIsTemplate(),
+				IsTemplate: isTemplate,
 			},
 			dataType: schemapb.DataType_Bool,
 		}
