@@ -146,6 +146,9 @@ func (c *Client) Close(ctx context.Context) error {
 		c.telemetry.Stop()
 	}
 
+	c.stateMut.Lock()
+	defer c.stateMut.Unlock()
+
 	if c.conn == nil {
 		return nil
 	}
@@ -185,9 +188,11 @@ func (c *Client) connect(ctx context.Context, addr string, options ...grpc.DialO
 		return err
 	}
 
+	c.stateMut.Lock()
 	c.conn = conn
 	c.service = milvuspb.NewMilvusServiceClient(c.conn)
 	c.telemetryService = milvuspb.NewClientTelemetryServiceClient(c.conn)
+	c.stateMut.Unlock()
 
 	if !c.config.DisableConn {
 		err = c.connectInternal(ctx)
@@ -251,15 +256,19 @@ func (c *Client) connectInternal(ctx context.Context) error {
 }
 
 func (c *Client) callService(fn func(milvusService milvuspb.MilvusServiceClient) error) error {
+	c.stateMut.RLock()
 	service := c.service
+	c.stateMut.RUnlock()
 	if service == nil {
 		return merr.WrapErrServiceNotReady("SDK", 0, "not connected")
 	}
 
-	return fn(c.service)
+	return fn(service)
 }
 
 func (c *Client) GetService() milvuspb.MilvusServiceClient {
+	c.stateMut.RLock()
+	defer c.stateMut.RUnlock()
 	return c.service
 }
 
