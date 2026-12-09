@@ -45,7 +45,11 @@ func TestLegacySearchStreamingSettings(t *testing.T) {
 			if request.GetStreamChunkBytes() != request.GetLegacyReq().GetReqID() {
 				return nil, fmt.Errorf("received Chunk bytes %d, expected %d", request.GetStreamChunkBytes(), request.GetLegacyReq().GetReqID())
 			}
-			chunks, err := searchreducestream.SplitSearchResult(proto.Clone(input).(*internalpb.SearchResults), int(request.GetStreamChunkBytes()))
+			var chunks []*internalpb.SearchResults
+			err := searchreducestream.SplitSearchResult(proto.Clone(input).(*internalpb.SearchResults), int(request.GetStreamChunkBytes()), func(chunk *internalpb.SearchResults) error {
+				chunks = append(chunks, chunk)
+				return nil
+			})
 			if err != nil {
 				return nil, err
 			}
@@ -113,7 +117,11 @@ func TestHybridStreamingChunkBytes(t *testing.T) {
 		calls++
 		chunk := newTestSearchChunk(req.GetLegacyReq().GetTopk(), []int64{1, 2}, []float32{.9, .8})
 		chunk.MetricType = req.GetLegacyReq().GetMetricType()
-		chunks, err := searchreducestream.SplitSearchResult(chunk, 1)
+		var chunks []*internalpb.SearchResults
+		err := searchreducestream.SplitSearchResult(chunk, 1, func(part *internalpb.SearchResults) error {
+			chunks = append(chunks, part)
+			return nil
+		})
 		require.NoError(t, err)
 		stream := &fakeSearchStream{ctx: ctx}
 		for _, part := range chunks {
@@ -153,7 +161,11 @@ func TestLegacyQueryStreamingSettings(t *testing.T) {
 			if request.GetStreamChunkBytes() != request.GetLegacyReq().GetBase().GetMsgID() {
 				return nil, fmt.Errorf("received Chunk bytes %d, expected %d", request.GetStreamChunkBytes(), request.GetLegacyReq().GetBase().GetMsgID())
 			}
-			chunks, err := queryreducestream.SplitRetrieveResult(proto.Clone(inputs[request.GetShardId().GetVchannel()]).(*internalpb.RetrieveResults), int(request.GetStreamChunkBytes()))
+			var chunks []*internalpb.RetrieveResults
+			err := queryreducestream.SplitRetrieveResult(proto.Clone(inputs[request.GetShardId().GetVchannel()]).(*internalpb.RetrieveResults), int(request.GetStreamChunkBytes()), func(chunk *internalpb.RetrieveResults) error {
+				chunks = append(chunks, chunk)
+				return nil
+			})
 			if err != nil {
 				return nil, err
 			}

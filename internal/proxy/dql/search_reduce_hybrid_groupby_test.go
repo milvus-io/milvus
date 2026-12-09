@@ -281,7 +281,11 @@ func TestHybridGroupByWithoutRequeryAcrossShards(t *testing.T) {
 						data.GroupByFieldValues[i].FieldName = field.GetFieldName()
 					}
 					chunk := &internalpb.SearchResults{Status: merr.Success(), NumQueries: sub.GetNumQueries(), TopK: sub.GetTopK(), MetricType: sub.GetMetricType(), ResultData: data}
-					chunks, err := searchreducestream.SplitSearchResult(chunk, 1)
+					var chunks []*internalpb.SearchResults
+					err := searchreducestream.SplitSearchResult(chunk, 1, func(part *internalpb.SearchResults) error {
+						chunks = append(chunks, part)
+						return nil
+					})
 					require.NoError(t, err)
 					children = append(children, &searchTaskReduceStream{chunks: chunks})
 				}

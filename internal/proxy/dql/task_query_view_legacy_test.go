@@ -365,7 +365,11 @@ func TestQueryScanStreamComputedResultsMatchBatch(t *testing.T) {
 								input.ComputedResults[0], input.ComputedResults[1] = input.ComputedResults[1], input.ComputedResults[0]
 							}
 							inputs = append(inputs, proto.Clone(input).(*internalpb.RetrieveResults))
-							chunks, err := queryreducestream.SplitRetrieveResult(input, chunkBytes)
+							var chunks []*internalpb.RetrieveResults
+							err := queryreducestream.SplitRetrieveResult(input, chunkBytes, func(chunk *internalpb.RetrieveResults) error {
+								chunks = append(chunks, chunk)
+								return nil
+							})
 							require.NoError(t, err)
 							worker := &fakeLegacyQueryStream{}
 							for _, chunk := range chunks {
@@ -1060,7 +1064,11 @@ func TestQueryTaskGlobalAggregationBatchParity(t *testing.T) {
 									}
 								}
 								batches = append(batches, proto.Clone(batch).(*internalpb.RetrieveResults))
-								chunks, err := queryreducestream.SplitRetrieveResult(batch, chunkBytes)
+								var chunks []*internalpb.RetrieveResults
+								err := queryreducestream.SplitRetrieveResult(batch, chunkBytes, func(chunk *internalpb.RetrieveResults) error {
+									chunks = append(chunks, chunk)
+									return nil
+								})
 								require.NoError(t, err)
 								worker := &fakeLegacyQueryStream{}
 								for _, chunk := range chunks {
@@ -1182,7 +1190,11 @@ func TestQueryTaskGroupedOrderByBatchParity(t *testing.T) {
 								}
 								batch := &internalpb.RetrieveResults{Status: merr.Success(), FieldsData: fields, AllRetrieveCount: n}
 								batches = append(batches, proto.Clone(batch).(*internalpb.RetrieveResults))
-								chunks, err := queryreducestream.SplitRetrieveResult(batch, chunkBytes)
+								var chunks []*internalpb.RetrieveResults
+								err := queryreducestream.SplitRetrieveResult(batch, chunkBytes, func(chunk *internalpb.RetrieveResults) error {
+									chunks = append(chunks, chunk)
+									return nil
+								})
 								require.NoError(t, err)
 								worker := &fakeLegacyQueryStream{}
 								for _, chunk := range chunks {
