@@ -3179,11 +3179,8 @@ class SegmentExpr : public Expr {
         return false;
     }
 
-    template <typename StringPredicate>
     void
-    RecheckLegacyJsonStatsNulls(TargetBitmapView res,
-                                TargetBitmapView valid_res,
-                                StringPredicate matches) {
+    RecheckLegacyJsonStatsValidity(TargetBitmapView valid_res) {
         if (!recheck_legacy_json_stats_nulls_) {
             return;
         }
@@ -3208,29 +3205,27 @@ class SegmentExpr : public Expr {
             ValidityView valid,
             const int32_t* local_offsets,
             int size,
-            TargetBitmapView result,
+            TargetBitmapView /*result*/,
             TargetBitmapView result_valid) {
             for (int i = 0; i < size; ++i) {
                 const auto offset = local_offsets ? local_offsets[i] : i;
                 if (data == nullptr || (valid && !valid[offset])) {
-                    result[i] = result_valid[i] = false;
+                    result_valid[i] = false;
                     continue;
                 }
                 auto value = data[offset].at<std::string_view>(pointer);
                 result_valid[i] = !value.error();
-                result[i] = !value.error() && matches(value.value());
             }
         };
         auto recheck = [&] {
-            TargetBitmap result(offsets.size(), false);
             TargetBitmap validity(offsets.size(), false);
+            // The Take helper accepts aliased views; only validity is repaired.
             ProcessDataByOffsets<milvus::Json>(evaluate,
                                                nullptr,
                                                &offsets,
-                                               TargetBitmapView(result),
+                                               TargetBitmapView(validity),
                                                TargetBitmapView(validity));
             for (size_t i = 0; i < offsets.size(); ++i) {
-                res[offsets[i]] = result[i];
                 valid_res[offsets[i]] = validity[i];
             }
             offsets.clear();

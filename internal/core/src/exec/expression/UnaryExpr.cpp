@@ -1467,10 +1467,7 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJsonByStats() {
         }
 
         if constexpr (std::is_same_v<ExprValueType, std::string>) {
-            RecheckLegacyJsonStatsNulls(
-                res_view, valid_res_view, [&val](std::string_view value) {
-                    return value == val;
-                });
+            RecheckLegacyJsonStatsValidity(valid_res_view);
         }
 
         // for NotEqual: flip the result

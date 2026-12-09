@@ -1724,10 +1724,8 @@ JsonKeyStats::LoadMetaFile(const std::string& remote_path, OpContext* ctx) {
     }
     storage::ThrowIfCancelled(ctx->cancellation_token,
                               "load JSON stats metadata");
-    key_field_map_ = JsonStatsMeta::DeserializeToKeyFieldMap(content);
-    preserves_empty_strings_ = JsonStatsMeta::Deserialize(content)
-                                   .GetInt64(META_KEY_PRESERVES_EMPTY_STRINGS)
-                                   .value_or(0) == 1;
+    key_field_map_ = JsonStatsMeta::DeserializeToKeyFieldMap(
+        content, &preserves_empty_strings_);
 }
 
 BinarySet

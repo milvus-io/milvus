@@ -735,10 +735,7 @@ PhyTermFilterExpr::ExecJsonInVariableByStats() {
                 op_ctx_, bson_index_, pointer, shared_executor);
         }
         if constexpr (std::is_same_v<ValueType, std::string>) {
-            RecheckLegacyJsonStatsNulls(
-                res_view, valid_res_view, [this](std::string_view value) {
-                    return arg_set_->In(value);
-                });
+            RecheckLegacyJsonStatsValidity(valid_res_view);
         }
         cached_index_chunk_id_ = 0;
         CachePut(CacheElapsedUs(cache_compute_start));

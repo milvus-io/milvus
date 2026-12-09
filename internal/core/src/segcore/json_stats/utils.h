@@ -547,7 +547,8 @@ class JsonStatsMeta {
     Deserialize(const std::string& json_str);
 
     static std::unordered_map<std::string, std::set<std::string>>
-    DeserializeToKeyFieldMap(const std::string& json_str);
+    DeserializeToKeyFieldMap(const std::string& json_str,
+                             bool* preserves_empty_strings = nullptr);
 
     size_t
     GetSerializedSize() const {
