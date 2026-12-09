@@ -18,6 +18,7 @@ package reduce
 
 import (
 	"context"
+	"io"
 	"sync"
 	"testing"
 	"time"
@@ -131,4 +132,60 @@ func TestChildStreamsClosePreservesMultipleErrors(t *testing.T) {
 	err := streams.Close()
 	require.ErrorIs(t, err, first)
 	require.ErrorIs(t, err, second)
+}
+
+type bufferedTryRecvStream struct {
+	chunks    []int
+	recvCalls int
+	tryCalls  int
+}
+
+func (s *bufferedTryRecvStream) TryRecv() (int, bool, error) {
+	s.tryCalls++
+	if len(s.chunks) > 0 {
+		v := s.chunks[0]
+		s.chunks = s.chunks[1:]
+		return v, true, nil
+	}
+	return 0, true, io.EOF
+}
+
+func (s *bufferedTryRecvStream) Recv() (int, error) {
+	s.recvCalls++
+	chunk, _, err := s.TryRecv()
+	return chunk, err
+}
+
+func (*bufferedTryRecvStream) Close() error            { return nil }
+func (*bufferedTryRecvStream) Interrupt() (int, error) { return 0, merr.ErrServiceUnimplemented }
+
+func TestChildStreamsTryRecvDrainsBufferedWithoutSpawning(t *testing.T) {
+	a := &bufferedTryRecvStream{chunks: []int{10}}
+	b := &bufferedTryRecvStream{chunks: []int{20}}
+	streams := NewChildStreams[int]([]ReduceStream[int]{a, b})
+	defer streams.Close()
+
+	got := make([]int, 2)
+	has := make([]bool, 2)
+	err := streams.ReceiveUntilReady(
+		func(i int) bool { return has[i] },
+		func(i int, chunk int) error {
+			got[i] = chunk
+			has[i] = true
+			return nil
+		},
+	)
+	require.NoError(t, err)
+	require.Equal(t, []int{10, 20}, got)
+	require.Zero(t, a.recvCalls, "buffered first Chunk should not spawn a Recv goroutine")
+	require.Zero(t, b.recvCalls, "buffered first Chunk should not spawn a Recv goroutine")
+
+	// Draining terminal non-blocking EOF should also avoid spawning Recv goroutines.
+	has[0], has[1] = false, false
+	require.NoError(t, streams.ReceiveUntilReady(
+		func(i int) bool { return has[i] },
+		func(int, int) error { t.Fatal("unexpected Chunk after EOF"); return nil },
+	))
+	require.Zero(t, a.recvCalls)
+	require.Zero(t, b.recvCalls)
 }

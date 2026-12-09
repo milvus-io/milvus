@@ -41,6 +41,12 @@ type childRecvCompletion[T any] struct {
 	err        error
 }
 
+// tryRecvStream is an optional non-blocking receive path for streams that
+// already hold a buffered Chunk (such as setup's first Chunk) or terminal EOF.
+type tryRecvStream[T any] interface {
+	TryRecv() (chunk T, ok bool, err error)
+}
+
 // ChildStreams manages one pending Recv per child stream. Its methods must be
 // called serially by the owning ReduceStream, except Cancel, which may run
 // concurrently to wake a pending receive wait.
@@ -85,9 +91,26 @@ func (s *ChildStreams[T]) ReceiveUntilReady(
 		}
 
 		allReady := true
+		progressed := false
 		for i, stream := range s.streams {
 			if s.drained[i] || hasUnit(i) {
 				continue
+			}
+
+			if !s.receiving[i] {
+				if ready, ok := stream.(tryRecvStream[T]); ok {
+					if chunk, got, err := ready.TryRecv(); got {
+						if errors.Is(err, io.EOF) {
+							s.drained[i] = true
+						} else if err != nil {
+							return merr.Wrapf(err, "child stream %d Recv failed", i)
+						} else if err := acceptChunk(i, chunk); err != nil {
+							return err
+						}
+						progressed = true
+						continue
+					}
+				}
 			}
 
 			allReady = false
@@ -108,6 +131,9 @@ func (s *ChildStreams[T]) ReceiveUntilReady(
 			}(i, stream)
 		}
 
+		if progressed {
+			continue
+		}
 		if allReady {
 			return nil
 		}

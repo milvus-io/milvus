@@ -2269,3 +2269,124 @@ func TestConsumeQueryGroupByRetainsAllGroupsForOrderBy(t *testing.T) {
 		require.Equal(t, []int64{30, 10}, got.GetFieldsData()[0].GetScalars().GetLongData().GetData())
 	})
 }
+
+type multiChunkQueryStream struct {
+	chunks []*internalpb.RetrieveResults
+	index  int
+	closed bool
+}
+
+func (s *multiChunkQueryStream) Recv() (*internalpb.RetrieveResults, error) {
+	if s.index < len(s.chunks) {
+		chunk := s.chunks[s.index]
+		s.index++
+		return chunk, nil
+	}
+	return nil, io.EOF
+}
+
+func (s *multiChunkQueryStream) Close() error { s.closed = true; return nil }
+func (s *multiChunkQueryStream) Interrupt() (*internalpb.RetrieveResults, error) {
+	return nil, merr.ErrServiceUnimplemented
+}
+
+func TestConsumeQueryStreamReusesSingleChunkAndDetachesMultiChunk(t *testing.T) {
+	t.Run("reuses_single_chunk_without_copy", func(t *testing.T) {
+		chunk := &internalpb.RetrieveResults{
+			Status: merr.Success(),
+			Ids:    &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 2}}}},
+			FieldsData: []*schemapb.FieldData{
+				getFieldData("v", 100, schemapb.DataType_Int64, []int64{10, 20}, 1),
+			},
+		}
+		s := &multiChunkQueryStream{chunks: []*internalpb.RetrieveResults{chunk}}
+		got, err := consumeQueryResultStream(t.Context(), s, &internalpb.RetrieveRequest{Limit: 4})
+		require.NoError(t, err)
+		require.Same(t, chunk, got)
+		require.Same(t, chunk.FieldsData[0], got.FieldsData[0])
+		require.True(t, s.closed)
+	})
+
+	t.Run("empty_metadata_chunk_then_reused_data_chunk", func(t *testing.T) {
+		meta := &internalpb.RetrieveResults{Status: merr.Success(), AllRetrieveCount: 9, HasMoreResult: true}
+		data := &internalpb.RetrieveResults{
+			Status: merr.Success(),
+			Ids:    &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{3}}}},
+			FieldsData: []*schemapb.FieldData{
+				getFieldData("v", 100, schemapb.DataType_Int64, []int64{30}, 1),
+			},
+		}
+		s := &multiChunkQueryStream{chunks: []*internalpb.RetrieveResults{meta, data}}
+		got, err := consumeQueryResultStream(t.Context(), s, &internalpb.RetrieveRequest{Limit: 4})
+		require.NoError(t, err)
+		require.Same(t, meta, got)
+		require.Same(t, data.FieldsData[0], got.FieldsData[0])
+		require.EqualValues(t, 9, got.GetAllRetrieveCount())
+		require.True(t, got.GetHasMoreResult())
+	})
+
+	t.Run("detaches_reused_first_chunk_from_shared_backing_slice", func(t *testing.T) {
+		backingIDs := []int64{1, 2, 3, 4}
+		backingVals := []int64{10, 20, 30, 40}
+		chunk0 := &internalpb.RetrieveResults{
+			Status: merr.Success(),
+			Ids:    &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: backingIDs[0:2]}}},
+			FieldsData: []*schemapb.FieldData{{
+				FieldId: 100, Type: schemapb.DataType_Int64,
+				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+					Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: backingVals[0:2]}},
+				}},
+			}},
+		}
+		chunk1 := &internalpb.RetrieveResults{
+			Status: merr.Success(),
+			Ids:    &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: backingIDs[2:4]}}},
+			FieldsData: []*schemapb.FieldData{{
+				FieldId: 100, Type: schemapb.DataType_Int64,
+				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+					Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: backingVals[2:4]}},
+				}},
+			}},
+		}
+		s := &multiChunkQueryStream{chunks: []*internalpb.RetrieveResults{chunk0, chunk1}}
+		got, err := consumeQueryResultStream(t.Context(), s, &internalpb.RetrieveRequest{Limit: 4})
+		require.NoError(t, err)
+		require.Equal(t, []int64{1, 2, 3, 4}, got.GetIds().GetIntId().GetData())
+		require.Equal(t, []int64{10, 20, 30, 40}, got.GetFieldsData()[0].GetScalars().GetLongData().GetData())
+		require.Equal(t, []int64{3, 4}, backingIDs[2:4])
+		require.Equal(t, []int64{30, 40}, backingVals[2:4])
+	})
+
+	t.Run("quota_bytes_matches_append_field_data", func(t *testing.T) {
+		sparseRow := typeutil.CreateSparseFloatRow([]uint32{0, 2}, []float32{1.0, 2.0})
+		chunk := &internalpb.RetrieveResults{
+			Status: merr.Success(),
+			Ids:    &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 2}}}},
+			FieldsData: []*schemapb.FieldData{
+				getFieldData("i64", 100, schemapb.DataType_Int64, []int64{1, 2}, 1),
+				getFieldData("str", 101, schemapb.DataType_VarChar, []string{"hello", "world"}, 1),
+				{
+					FieldId: 102, Type: schemapb.DataType_FloatVector, ValidData: []bool{true, false},
+					Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
+						Dim: 2, ValidData: []bool{true, false},
+						Data: &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: []float32{1, 2}}},
+					}},
+				},
+				{
+					FieldId: 103, Type: schemapb.DataType_SparseFloatVector, ValidData: []bool{false, true},
+					Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
+						ValidData: []bool{false, true},
+						Data:      &schemapb.VectorField_SparseFloatVector{SparseFloatVector: &schemapb.SparseFloatArray{Contents: [][]byte{sparseRow}}},
+					}},
+				},
+			},
+		}
+		dst := &internalpb.RetrieveResults{
+			Ids:        &schemapb.IDs{},
+			FieldsData: typeutil.PrepareResultFieldData(chunk.FieldsData, 2),
+		}
+		_, appendBytes, err := appendQueryChunkRows(dst, chunk, 2, false, typeutil.Unlimited, 0, 0, 1<<30)
+		require.NoError(t, err)
+		require.Equal(t, appendBytes, queryChunkQuotaBytes(chunk, 2))
+	})
+}

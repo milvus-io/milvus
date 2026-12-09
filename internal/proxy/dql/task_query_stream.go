@@ -21,6 +21,7 @@ import (
 	"io"
 	"math"
 	"sync"
+	"unsafe"
 
 	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
@@ -130,6 +131,7 @@ func consumeQueryResultStream(ctx context.Context, stream queryutil.ReduceStream
 	}()
 	var result *internalpb.RetrieveResults
 	var units, outputBytes int64
+	reused := false
 	maxOutputBytes := paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64()
 	positional := len(req.GetGroupByFieldIds()) != 0 || len(req.GetAggregates()) != 0
 	limit := req.GetLimit()
@@ -152,55 +154,208 @@ func consumeQueryResultStream(ctx context.Context, stream queryutil.ReduceStream
 			continue
 		}
 		rows := queryutil.GetRowCount(chunk)
-		ids, columns, elements := chunk.GetIds(), chunk.GetFieldsData(), chunk.GetElementIndices()
-		if result == nil {
-			// Keep the first Chunk's metadata, but charge its rows through the same append path.
-			result = chunk
-			if rows > 0 {
-				result.Ids, result.FieldsData, result.ElementIndices = nil, nil, nil
-			}
-		}
 		if rows == 0 {
+			if result == nil {
+				result = chunk
+			}
 			continue
 		}
-		if len(result.FieldsData) == 0 {
-			result.FieldsData = typeutil.PrepareResultFieldData(columns, 0)
-		}
-		if len(result.FieldsData) != len(columns) {
-			return nil, merr.WrapErrServiceInternalMsg("final Query Chunks have different field counts")
-		}
-		if ids != nil && result.Ids == nil {
-			result.Ids = &schemapb.IDs{}
-		}
-		fields := typeutil.NewFieldDataIdxComputer(columns)
-		for row := 0; row < rows && (limit <= 0 || units < limit); row++ {
-			if ids != nil {
-				typeutil.AppendIDs(result.Ids, ids, row)
+		chunkUnits := int64(rows)
+		if chunk.GetElementLevel() {
+			chunkUnits = 0
+			for _, indices := range chunk.GetElementIndices()[:rows] {
+				chunkUnits += int64(len(indices.GetIndices()))
 			}
-			idx := int64(row)
-			if positional {
-				// Aggregates on the same field can have the same ID but distinct columns.
-				for i := range columns {
-					outputBytes += typeutil.AppendFieldData(result.FieldsData[i:i+1], columns[i:i+1], idx)
-				}
-			} else {
-				outputBytes += typeutil.AppendFieldData(result.FieldsData, columns, idx, fields.Compute(idx)...)
-			}
-			if chunk.GetElementLevel() {
-				indices := elements[row]
-				result.ElementIndices = append(result.ElementIndices, indices)
-				outputBytes += int64(proto.Size(indices))
-				units += int64(len(indices.GetIndices()))
-			} else {
-				units++
-			}
-			if outputBytes > maxOutputBytes {
+		}
+		if units == 0 && (limit <= 0 || chunkUnits <= limit) {
+			chunkBytes := queryChunkQuotaBytes(chunk, rows)
+			if chunkBytes > maxOutputBytes {
 				return nil, merr.WrapErrParameterInvalidMsg("query results exceed the maxOutputSize Limit %d", maxOutputBytes)
 			}
+			if result == nil {
+				result = chunk
+			} else {
+				result.Ids = chunk.GetIds()
+				result.FieldsData = chunk.GetFieldsData()
+				result.ElementLevel = chunk.GetElementLevel()
+				result.ElementIndices = chunk.GetElementIndices()
+			}
+			units, outputBytes, reused = chunkUnits, chunkBytes, true
+			continue
+		}
+		if reused {
+			// A second data-bearing Chunk arrived; detach the reused first Chunk
+			// into freshly owned slices before appending so sub-sliced Chunks
+			// cannot alias across Chunks.
+			firstRows := queryutil.GetRowCount(result)
+			first := &internalpb.RetrieveResults{
+				Ids:            result.Ids,
+				FieldsData:     result.FieldsData,
+				ElementLevel:   result.ElementLevel,
+				ElementIndices: result.ElementIndices,
+			}
+			result.Ids, result.FieldsData, result.ElementIndices = nil, nil, nil
+			capHint := queryResultCapHint(limit, firstRows+rows, chunk.GetElementLevel())
+			result.FieldsData = typeutil.PrepareResultFieldData(first.FieldsData, capHint)
+			if first.Ids != nil {
+				result.Ids = &schemapb.IDs{}
+			}
+			if first.ElementLevel {
+				result.ElementIndices = make([]*internalpb.ElementIndices, 0, firstRows+rows)
+			}
+			if _, _, err := appendQueryChunkRows(result, first, firstRows, positional, typeutil.Unlimited, 0, 0, math.MaxInt64); err != nil {
+				return nil, err
+			}
+			reused = false
+		}
+		src := chunk
+		if result == nil {
+			result = chunk
+			src = &internalpb.RetrieveResults{
+				Ids:            chunk.Ids,
+				FieldsData:     chunk.FieldsData,
+				ElementLevel:   chunk.ElementLevel,
+				ElementIndices: chunk.ElementIndices,
+			}
+			result.Ids, result.FieldsData, result.ElementIndices = nil, nil, nil
+		}
+		if len(result.FieldsData) == 0 {
+			result.ElementLevel = src.ElementLevel
+			result.FieldsData = typeutil.PrepareResultFieldData(src.GetFieldsData(), queryResultCapHint(limit, rows, src.ElementLevel))
+		}
+		if len(result.FieldsData) != len(src.GetFieldsData()) {
+			return nil, merr.WrapErrServiceInternalMsg("final Query Chunks have different field counts")
+		}
+		if src.GetIds() != nil && result.Ids == nil {
+			result.Ids = &schemapb.IDs{}
+		}
+		units, outputBytes, err = appendQueryChunkRows(result, src, rows, positional, limit, units, outputBytes, maxOutputBytes)
+		if err != nil {
+			return nil, err
 		}
 	}
 	if result == nil {
 		return &internalpb.RetrieveResults{Status: merr.Success()}, nil
 	}
 	return result, nil
+}
+
+func queryResultCapHint(limit int64, rows int, elementLevel bool) int64 {
+	capHint := int64(rows)
+	if !elementLevel && limit > 0 && limit < capHint {
+		return limit
+	}
+	return capHint
+}
+
+func appendQueryChunkRows(
+	dst, src *internalpb.RetrieveResults,
+	rows int,
+	positional bool,
+	limit, units, outputBytes, maxOutputBytes int64,
+) (int64, int64, error) {
+	ids, columns, elements := src.GetIds(), src.GetFieldsData(), src.GetElementIndices()
+	fields := typeutil.NewFieldDataIdxComputer(columns)
+	for row := 0; row < rows && (limit <= 0 || units < limit); row++ {
+		if ids != nil {
+			typeutil.AppendIDs(dst.Ids, ids, row)
+		}
+		idx := int64(row)
+		if positional {
+			// Aggregates on the same field can have the same ID but distinct columns.
+			for i := range columns {
+				outputBytes += typeutil.AppendFieldData(dst.FieldsData[i:i+1], columns[i:i+1], idx)
+			}
+		} else {
+			outputBytes += typeutil.AppendFieldData(dst.FieldsData, columns, idx, fields.Compute(idx)...)
+		}
+		if src.GetElementLevel() {
+			indices := elements[row]
+			dst.ElementIndices = append(dst.ElementIndices, indices)
+			outputBytes += int64(proto.Size(indices))
+			units += int64(len(indices.GetIndices()))
+		} else {
+			units++
+		}
+		if outputBytes > maxOutputBytes {
+			return units, outputBytes, merr.WrapErrParameterInvalidMsg("query results exceed the maxOutputSize Limit %d", maxOutputBytes)
+		}
+	}
+	return units, outputBytes, nil
+}
+
+// queryChunkQuotaBytes matches the quota byte accounting of AppendFieldData
+// plus ElementIndices proto sizes without copying Chunk 0 row-by-row.
+func queryChunkQuotaBytes(chunk *internalpb.RetrieveResults, rows int) int64 {
+	var total int64
+	columns := chunk.GetFieldsData()
+	for _, col := range columns {
+		switch field := col.GetField().(type) {
+		case *schemapb.FieldData_Scalars:
+			switch field.Scalars.GetData().(type) {
+			case *schemapb.ScalarField_BoolData:
+				total += int64(rows) * int64(unsafe.Sizeof(bool(false)))
+			case *schemapb.ScalarField_IntData:
+				total += int64(rows) * int64(unsafe.Sizeof(int32(0)))
+			case *schemapb.ScalarField_LongData:
+				total += int64(rows) * int64(unsafe.Sizeof(int64(0)))
+			case *schemapb.ScalarField_FloatData:
+				total += int64(rows) * int64(unsafe.Sizeof(float32(0)))
+			case *schemapb.ScalarField_DoubleData:
+				total += int64(rows) * int64(unsafe.Sizeof(float64(0)))
+			case *schemapb.ScalarField_StringData:
+				total += int64(rows) * int64(unsafe.Sizeof(""))
+			case *schemapb.ScalarField_ArrayData:
+				total += int64(rows) * int64(unsafe.Sizeof((*schemapb.ScalarField)(nil)))
+			case *schemapb.ScalarField_JsonData:
+				total += int64(rows) * int64(unsafe.Sizeof([]byte(nil)))
+			case *schemapb.ScalarField_TimestamptzData:
+				total += int64(rows) * int64(unsafe.Sizeof(int64(0)))
+			case *schemapb.ScalarField_GeometryData:
+				total += int64(rows) * int64(unsafe.Sizeof([]byte(nil)))
+			}
+		case *schemapb.FieldData_Vectors:
+			valid := typeutil.GetFieldDataValidData(col)
+			nonNull := int64(rows)
+			if len(valid) > 0 {
+				nonNull = 0
+				for _, v := range valid[:rows] {
+					if v {
+						nonNull++
+					}
+				}
+			}
+			switch vec := field.Vectors.GetData().(type) {
+			case *schemapb.VectorField_BinaryVector,
+				*schemapb.VectorField_Float16Vector,
+				*schemapb.VectorField_Bfloat16Vector,
+				*schemapb.VectorField_Int8Vector:
+				total += nonNull * int64(unsafe.Sizeof([]byte(nil)))
+			case *schemapb.VectorField_FloatVector:
+				total += nonNull * int64(unsafe.Sizeof([]float32(nil)))
+			case *schemapb.VectorField_SparseFloatVector:
+				contents := vec.SparseFloatVector.GetContents()
+				if len(valid) == 0 || typeutil.IsCompactNullableVectorFieldData(col) {
+					limit := min(int(nonNull), len(contents))
+					for _, row := range contents[:limit] {
+						if typeutil.SparseFloatRowDim(row) > 0 {
+							total += int64(len(row))
+						}
+					}
+				} else {
+					for i := 0; i < rows && i < len(contents); i++ {
+						if valid[i] && typeutil.SparseFloatRowDim(contents[i]) > 0 {
+							total += int64(len(contents[i]))
+						}
+					}
+				}
+			}
+		}
+	}
+	if chunk.GetElementLevel() {
+		for _, indices := range chunk.GetElementIndices()[:rows] {
+			total += int64(proto.Size(indices))
+		}
+	}
+	return total
 }

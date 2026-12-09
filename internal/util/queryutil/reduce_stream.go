@@ -126,6 +126,62 @@ func SplitRetrieveResult(result *internalpb.RetrieveResults, chunkBytes int, sen
 	return nil
 }
 
+// ClearRetrieveResultsPointers zeroes pointer-bearing slice entries in result
+// (such as VarChar, JSON, Bytes, Array, SparseFloat, and ElementIndices).
+// Because SplitRetrieveResult sub-slices the source result in place, calling
+// this after a marshaling gRPC Send lets GC reclaim already-sent payloads while
+// remaining Chunks wait on downstream flow control.
+func ClearRetrieveResultsPointers(result *internalpb.RetrieveResults) {
+	if result == nil {
+		return
+	}
+	if ids := result.GetIds().GetStrId(); ids != nil {
+		clear(ids.GetData())
+	}
+	for _, fd := range result.GetFieldsData() {
+		clearFieldDataPointers(fd)
+	}
+	clear(result.GetElementIndices())
+}
+
+func clearFieldDataPointers(fd *schemapb.FieldData) {
+	if fd == nil {
+		return
+	}
+	switch field := fd.GetField().(type) {
+	case *schemapb.FieldData_Scalars:
+		switch data := field.Scalars.GetData().(type) {
+		case *schemapb.ScalarField_StringData:
+			clear(data.StringData.GetData())
+		case *schemapb.ScalarField_BytesData:
+			clear(data.BytesData.GetData())
+		case *schemapb.ScalarField_JsonData:
+			clear(data.JsonData.GetData())
+		case *schemapb.ScalarField_ArrayData:
+			clear(data.ArrayData.GetData())
+		case *schemapb.ScalarField_GeometryData:
+			clear(data.GeometryData.GetData())
+		case *schemapb.ScalarField_GeometryWktData:
+			clear(data.GeometryWktData.GetData())
+		case *schemapb.ScalarField_MolData:
+			clear(data.MolData.GetData())
+		case *schemapb.ScalarField_MolSmilesData:
+			clear(data.MolSmilesData.GetData())
+		}
+	case *schemapb.FieldData_Vectors:
+		switch data := field.Vectors.GetData().(type) {
+		case *schemapb.VectorField_SparseFloatVector:
+			clear(data.SparseFloatVector.GetContents())
+		case *schemapb.VectorField_VectorArray:
+			clear(data.VectorArray.GetData())
+		}
+	case *schemapb.FieldData_StructArrays:
+		for _, sub := range field.StructArrays.GetFields() {
+			clearFieldDataPointers(sub)
+		}
+	}
+}
+
 // unitSize counts transport payload. Keep rowSize separate: Batch and the shard
 // output quota count field bytes, not the PK and element indices sent on the wire.
 func (c *rowSizeCalculator) unitSize(row int64) (int64, error) {
@@ -200,14 +256,21 @@ func OpenQueryReduceStream(ctx context.Context, client querypb.QueryNodeClient, 
 	return first, &queryRPCStream{rpc: rpc, first: first, cancel: cancel}, nil
 }
 
-func (s *queryRPCStream) Recv() (*internalpb.RetrieveResults, error) {
+func (s *queryRPCStream) TryRecv() (*internalpb.RetrieveResults, bool, error) {
 	if s.first != nil {
 		first := s.first
 		s.first = nil
-		return first, nil
+		return first, true, nil
 	}
 	if s.rpc == nil {
-		return nil, io.EOF
+		return nil, true, io.EOF
+	}
+	return nil, false, nil
+}
+
+func (s *queryRPCStream) Recv() (*internalpb.RetrieveResults, error) {
+	if chunk, ok, err := s.TryRecv(); ok {
+		return chunk, err
 	}
 	return s.rpc.Recv()
 }

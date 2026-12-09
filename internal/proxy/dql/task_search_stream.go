@@ -277,14 +277,21 @@ type grpcSearchStream struct {
 	reportCost func(*internalpb.CostAggregation) // Only set for a live Hybrid leader until its summary arrives.
 }
 
-func (s *grpcSearchStream) Recv() (*internalpb.SearchResults, error) {
+func (s *grpcSearchStream) TryRecv() (*internalpb.SearchResults, bool, error) {
 	if s.first != nil {
 		first := s.first
 		s.first = nil
-		return first, nil
+		return first, true, nil
 	}
 	if s.rpc == nil {
-		return nil, io.EOF
+		return nil, true, io.EOF
+	}
+	return nil, false, nil
+}
+
+func (s *grpcSearchStream) Recv() (*internalpb.SearchResults, error) {
+	if chunk, ok, err := s.TryRecv(); ok {
+		return chunk, err
 	}
 	chunk, err := s.rpc.Recv()
 	if cost := chunk.GetCostAggregation(); err == nil && s.reportCost != nil && cost != nil {

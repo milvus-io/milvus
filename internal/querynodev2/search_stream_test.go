@@ -29,13 +29,16 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/queryutil"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
+	"github.com/milvus-io/milvus/internal/util/wrappers"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/resource"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -199,4 +202,139 @@ func TestReduceStreamRPC(t *testing.T) {
 		require.ErrorIs(t, err, io.EOF)
 		require.NoError(t, stream.Close())
 	}
+}
+
+func TestLocalWorkerReduceStreamDirect(t *testing.T) {
+	node := &QueryNode{}
+	local := NewLocalWorker(node)
+	ctx := context.Background()
+
+	searchData := &schemapb.SearchResultData{
+		NumQueries: 1, TopK: 2, Topks: []int64{2}, Scores: []float32{0.9, 0.5},
+		Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{7, 8}}}},
+	}
+	blob, err := proto.Marshal(searchData)
+	require.NoError(t, err)
+	searchReleased := 0
+	searchPatch := mockey.Mock((*QueryNode).SearchSegments).To(func(_ *QueryNode, _ context.Context, _ *querypb.SearchRequest) (*internalpb.SearchResults, error) {
+		res := &internalpb.SearchResults{Status: merr.Success(), NumQueries: 1, TopK: 2, SlicedBlob: blob, SlicedNumCount: 1}
+		resource.MsgPins.Pin(res, func() { searchReleased++ })
+		return res, nil
+	}).Build()
+	defer searchPatch.UnPatch()
+
+	sStream, err := local.SearchSegmentsStream(ctx, &querypb.SearchRequest{
+		Req: &internalpb.SearchRequest{Nq: 1, Topk: 2}, DmlChannels: []string{"a"},
+	}, 1)
+	require.NoError(t, err)
+	defer sStream.Close()
+	require.Equal(t, 1, searchReleased, "LocalWorker must unmarshal SlicedBlob and release MsgPins immediately")
+
+	chunk, err := sStream.Recv()
+	require.NoError(t, err)
+	require.Empty(t, chunk.GetSlicedBlob())
+	require.Equal(t, []int64{7, 8}, chunk.GetResultData().GetIds().GetIntId().GetData())
+	_, err = sStream.Recv()
+	require.ErrorIs(t, err, io.EOF)
+
+	_, err = local.SearchSegmentsStream(ctx, &querypb.SearchRequest{
+		Req: &internalpb.SearchRequest{Nq: 1, Topk: 2}, DmlChannels: []string{"a"},
+	}, 0)
+	require.Error(t, err)
+
+	qResult := &internalpb.RetrieveResults{
+		Status: merr.Success(),
+		Ids:    &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{10, 20}}}},
+	}
+	qPatch := mockey.Mock((*QueryNode).QuerySegments).To(func(_ *QueryNode, _ context.Context, _ *querypb.QueryRequest) (*internalpb.RetrieveResults, error) {
+		return qResult, nil
+	}).Build()
+	defer qPatch.UnPatch()
+
+	qStream, err := local.QuerySegmentsReduceStream(ctx, &querypb.QueryRequest{
+		Req: &internalpb.RetrieveRequest{}, DmlChannels: []string{"a"},
+	}, 1)
+	require.NoError(t, err)
+	defer qStream.Close()
+	gotQ, err := qStream.Recv()
+	require.NoError(t, err)
+	require.Same(t, qResult, gotQ)
+	_, err = qStream.Recv()
+	require.ErrorIs(t, err, io.EOF)
+}
+
+func TestQueryReduceStreamWorkerClearsOnGRPCNotInMemory(t *testing.T) {
+	newVarCharResult := func() *internalpb.RetrieveResults {
+		return &internalpb.RetrieveResults{
+			Status: merr.Success(),
+			Ids:    &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: []string{"a", "b"}}}},
+			FieldsData: []*schemapb.FieldData{{
+				FieldId: 101, Type: schemapb.DataType_VarChar,
+				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+					Data: &schemapb.ScalarField_StringData{StringData: &schemapb.StringArray{Data: []string{"val-a", "val-b"}}},
+				}},
+			}},
+		}
+	}
+
+	var current *internalpb.RetrieveResults
+	node := &QueryNode{}
+	patch := mockey.Mock((*QueryNode).QuerySegments).To(func(_ *QueryNode, _ context.Context, _ *querypb.QueryRequest) (*internalpb.RetrieveResults, error) {
+		current = newVarCharResult()
+		return current, nil
+	}).Build()
+	defer patch.UnPatch()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	// Real gRPC transport: sent worker sub-slices are cleared after Send marshals them.
+	listener := bufconn.Listen(1 << 16)
+	server := grpc.NewServer()
+	querypb.RegisterQueryNodeServer(server, node)
+	go server.Serve(listener)
+	defer server.Stop()
+
+	conn, err := grpc.NewClient("passthrough:///querynode-clear",
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			return listener.DialContext(ctx)
+		}))
+	require.NoError(t, err)
+	defer conn.Close()
+
+	_, stream, err := queryutil.OpenQueryReduceStream(ctx, querypb.NewQueryNodeClient(conn), &querypb.QueryRequest{
+		Req: &internalpb.RetrieveRequest{}, DmlChannels: []string{"a"},
+	}, 1, true)
+	require.NoError(t, err)
+	var gotVals []string
+	for {
+		chunk, err := stream.Recv()
+		if err == io.EOF {
+			break
+		}
+		require.NoError(t, err)
+		gotVals = append(gotVals, chunk.GetFieldsData()[0].GetScalars().GetStringData().GetData()...)
+	}
+	require.NoError(t, stream.Close())
+	require.Equal(t, []string{"val-a", "val-b"}, gotVals)
+	require.Equal(t, []string{"", ""}, current.GetFieldsData()[0].GetScalars().GetStringData().GetData())
+
+	// In-memory wrapper (Standalone): must NOT clear sent sub-slices because Send delivers raw pointers.
+	_, inMemStream, err := queryutil.OpenQueryReduceStream(ctx, wrappers.WrapQueryNodeServerAsClient(node), &querypb.QueryRequest{
+		Req: &internalpb.RetrieveRequest{}, DmlChannels: []string{"a"},
+	}, 1, true)
+	require.NoError(t, err)
+	var gotInMem []string
+	for {
+		chunk, err := inMemStream.Recv()
+		if err == io.EOF {
+			break
+		}
+		require.NoError(t, err)
+		gotInMem = append(gotInMem, chunk.GetFieldsData()[0].GetScalars().GetStringData().GetData()...)
+	}
+	require.NoError(t, inMemStream.Close())
+	require.Equal(t, []string{"val-a", "val-b"}, gotInMem)
+	require.Equal(t, []string{"val-a", "val-b"}, current.GetFieldsData()[0].GetScalars().GetStringData().GetData())
 }

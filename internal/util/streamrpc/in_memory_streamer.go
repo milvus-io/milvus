@@ -94,6 +94,12 @@ func (s *InMemoryStreamer[Msg]) RecvMsg(m interface{}) error {
 	return merr.WrapErrServiceInternal("shall not be called")
 }
 
+// IsInMemory reports that Send passes message pointers in-process without
+// marshaling, so callers must not mutate or clear sent buffers afterward.
+func (s *InMemoryStreamer[Msg]) IsInMemory() bool {
+	return true
+}
+
 // Header returns the header metadata received from the server if there
 // is any. It blocks if the metadata is not ready to read.
 func (s *InMemoryStreamer[Msg]) Header() (metadata.MD, error) {
