@@ -771,7 +771,11 @@ func legacyCheckpointFromPosition(
 		if position.GetTimestamp() == math.MaxUint64 {
 			return nil, errors.Wrapf(errLegacyVChannelDropped, "active legacy vchannel %s is dropped in DataCoord", vchannel)
 		}
-		return nil, merr.WrapErrDataIntegrityMsg("legacy vchannel %s seek position missing message id", vchannel)
+		// Woodpecker encodes (SegmentId=0, EntryId=0) as empty protobuf bytes;
+		// allow it when the WAL backend is Woodpecker and a valid timestamp is set.
+		if walName != message.WALNameWoodpecker || position.GetTimestamp() == 0 {
+			return nil, merr.WrapErrDataIntegrityMsg("legacy vchannel %s seek position missing message id", vchannel)
+		}
 	}
 
 	if position.GetWALName() != commonpb.WALName_Unknown && message.WALName(position.GetWALName()) != walName {

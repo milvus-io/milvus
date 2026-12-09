@@ -12,6 +12,7 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	wplog "github.com/zilliztech/woodpecker/woodpecker/log"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -34,6 +35,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/rmq"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/wp"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
@@ -1274,7 +1276,16 @@ func TestLegacyCheckpointFromPosition(t *testing.T) {
 	}, message.WALNameRocksmq)
 	require.Error(t, err)
 
+	_, err = legacyCheckpointFromPosition("v1", nil, message.WALNameRocksmq)
+	require.Error(t, err)
+
 	_, err = legacyCheckpointFromPosition("v1", &msgpb.MsgPosition{}, message.WALNameRocksmq)
+	require.Error(t, err)
+
+	_, err = legacyCheckpointFromPosition("v1", &msgpb.MsgPosition{
+		MsgID:     []byte{1, 2, 3},
+		Timestamp: 100,
+	}, message.WALNameUnknown)
 	require.Error(t, err)
 
 	// The DataCoord dropped sentinel (empty MsgID, MaxUint64 timestamp)
@@ -1283,6 +1294,44 @@ func TestLegacyCheckpointFromPosition(t *testing.T) {
 		MsgID:     nil,
 		Timestamp: math.MaxUint64,
 	}, message.WALNameRocksmq)
+	require.True(t, errors.Is(err, errLegacyVChannelDropped))
+
+	// Woodpecker encodes (SegmentId=0, EntryId=0) as empty protobuf bytes;
+	// a valid timestamp decodes to (0,0) regardless of whether WALName is populated on MsgPosition.
+	zeroWPID := wp.NewWpID(&wplog.LogMessageId{SegmentId: 0, EntryId: 0})
+	for _, posWALName := range []commonpb.WALName{commonpb.WALName_WoodPecker, commonpb.WALName_Unknown} {
+		wpCP, err := legacyCheckpointFromPosition("v1", &msgpb.MsgPosition{
+			MsgID:     nil,
+			Timestamp: 200,
+			WALName:   posWALName,
+		}, message.WALNameWoodpecker)
+		require.NoError(t, err)
+		require.NotNil(t, wpCP)
+		assert.True(t, zeroWPID.EQ(wpCP.MessageID))
+		assert.Equal(t, uint64(200), wpCP.TimeTick)
+	}
+
+	// Empty Woodpecker MsgID with zero timestamp or mismatched WALName is still rejected.
+	_, err = legacyCheckpointFromPosition("v1", &msgpb.MsgPosition{
+		MsgID:     nil,
+		Timestamp: 0,
+		WALName:   commonpb.WALName_WoodPecker,
+	}, message.WALNameWoodpecker)
+	require.Error(t, err)
+
+	_, err = legacyCheckpointFromPosition("v1", &msgpb.MsgPosition{
+		MsgID:     nil,
+		Timestamp: 200,
+		WALName:   commonpb.WALName_Kafka,
+	}, message.WALNameWoodpecker)
+	require.Error(t, err)
+
+	// Dropped sentinel on Woodpecker still reports dropped rather than (0,0).
+	_, err = legacyCheckpointFromPosition("v1", &msgpb.MsgPosition{
+		MsgID:     nil,
+		Timestamp: math.MaxUint64,
+		WALName:   commonpb.WALName_WoodPecker,
+	}, message.WALNameWoodpecker)
 	require.True(t, errors.Is(err, errLegacyVChannelDropped))
 }
 

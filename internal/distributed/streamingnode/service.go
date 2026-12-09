@@ -90,7 +90,7 @@ type Server struct {
 
 // NewServer create a new StreamingNode server.
 func NewServer(ctx context.Context, f dependency.Factory) (*Server, error) {
-	ctx1, cancel := context.WithCancel(ctx)
+	ctx1, cancel := context.WithCancel(ctx) //nolint:gosec // cancel is stored in Server and called on Stop()
 	return &Server{
 		stopOnce:       sync.Once{},
 		factory:        f,
