@@ -23,7 +23,6 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
-	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -92,7 +91,7 @@ func StructTextIndexSources(ctx context.Context, schema *schemapb.CollectionSche
 		}
 		return inputs, nil
 	}
-	present, err := textIndexSourceFields(ctx, targets, source, present)
+	present, err := textIndexSourceFields(ctx, schema, targets, source, present)
 	if err != nil {
 		return nil, err
 	}
@@ -128,59 +127,51 @@ func StructTextIndexSources(ctx context.Context, schema *schemapb.CollectionSche
 	return inputs, nil
 }
 
-func textIndexSourceFields(ctx context.Context, targets map[int64]*schemapb.StructArrayFieldSchema, source TextIndexSource, present map[int64]struct{}) (map[int64]struct{}, error) {
+func textIndexSourceFields(ctx context.Context, schema *schemapb.CollectionSchema, targets map[int64]*schemapb.StructArrayFieldSchema, source TextIndexSource, present map[int64]struct{}) (map[int64]struct{}, error) {
 	for _, group := range source.InsertLogs {
 		if len(group.GetBinlogs()) == 0 {
 			return nil, merr.WrapErrDataIntegrityMsg("text-index source group %d contains no physical files", group.GetFieldID())
 		}
 	}
 	if source.StorageVersion != storage.StorageV1 {
-		requiredUniform := make(map[int64]struct{})
-		for _, st := range targets {
-			for _, child := range st.GetFields() {
-				requiredUniform[child.GetFieldID()] = struct{}{}
-			}
-		}
+		groupsToInspect := make([]*datapb.FieldBinlog, 0, len(source.InsertLogs))
 		for _, group := range source.InsertLogs {
 			if len(group.GetChildFields()) > 0 {
 				continue
 			}
-			if err := ctx.Err(); err != nil {
+			resolved := make([]*datapb.Binlog, 0, len(group.GetBinlogs()))
+			for _, binlog := range group.GetBinlogs() {
+				resolved = append(resolved, &datapb.Binlog{
+					LogID:   binlog.GetLogID(),
+					LogPath: getInsertLogPath(binlog, source.StorageConfig, source.CollectionID, source.PartitionID, source.SegmentID, group.GetFieldID()),
+				})
+			}
+			groupsToInspect = append(groupsToInspect, &datapb.FieldBinlog{
+				FieldID: group.GetFieldID(),
+				Binlogs: resolved,
+			})
+		}
+		if len(groupsToInspect) > 0 {
+			requiredUniform := make(map[int64]struct{})
+			for _, st := range targets {
+				for _, child := range st.GetFields() {
+					requiredUniform[child.GetFieldID()] = struct{}{}
+				}
+			}
+			scanned, err := storage.PackedBinlogPresentFields(
+				ctx,
+				groupsToInspect,
+				schema,
+				storage.WithCollectionID(source.CollectionID),
+				storage.WithStorageConfig(source.StorageConfig),
+				storage.WithPluginContext(source.PluginContext),
+				storage.WithUniformFields(requiredUniform),
+			)
+			if err != nil {
 				return nil, err
 			}
-			paths := make([]string, 0, len(group.GetBinlogs()))
-			for _, binlog := range group.GetBinlogs() {
-				paths = append(paths, getInsertLogPath(binlog, source.StorageConfig,
-					source.CollectionID, source.PartitionID, source.SegmentID, group.GetFieldID()))
-			}
-			perFile, err := packed.GetPackedFileFieldIDs(paths, source.StorageConfig, source.PluginContext)
-			if err != nil {
-				return nil, merr.Wrap(err, "inspect struct text-index source packed footers")
-			}
-			if len(perFile) != len(paths) {
-				return nil, merr.WrapErrDataIntegrityMsg("packed text-index source returned %d field inventories for %d files", len(perFile), len(paths))
-			}
-			files := make(map[int64]int)
-			for _, fileFieldIDs := range perFile {
-				if len(fileFieldIDs) == 0 {
-					return nil, merr.WrapErrDataIntegrityMsg("packed text-index source file contains no physical fields")
-				}
-				seen := make(map[int64]struct{}, len(fileFieldIDs))
-				for _, fieldID := range fileFieldIDs {
-					if _, dup := seen[fieldID]; dup {
-						continue
-					}
-					seen[fieldID] = struct{}{}
-					present[fieldID] = struct{}{}
-					files[fieldID]++
-				}
-			}
-			for fieldID, count := range files {
-				if _, ok := requiredUniform[fieldID]; ok && count != len(paths) {
-					return nil, merr.WrapErrDataIntegrityMsg(
-						"struct sub-field %d is stored in %d of %d files of column group %d",
-						fieldID, count, len(paths), group.GetFieldID())
-				}
+			for fieldID := range scanned {
+				present[fieldID] = struct{}{}
 			}
 		}
 	}
