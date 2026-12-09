@@ -457,6 +457,7 @@ func TestSearchTask_PostExecute(t *testing.T) {
 				Ids:        resultIDs,
 				Scores:     scores,
 				NumQueries: 1,
+				Topks:      []int64{int64(rows)},
 			}
 
 			qt := &SearchTask{
@@ -573,6 +574,7 @@ func TestSearchTask_PostExecute(t *testing.T) {
 					Ids:        &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{10, 20}}}},
 					Scores:     rawScores,
 					NumQueries: 1,
+					Topks:      []int64{2},
 				}
 				blob, err := proto.Marshal(resultData)
 				assert.NoError(t, err)

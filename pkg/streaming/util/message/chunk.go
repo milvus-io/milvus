@@ -2,6 +2,7 @@ package message
 
 import (
 	"bytes"
+	"encoding/binary"
 	"strconv"
 
 	"github.com/cockroachdb/errors"
@@ -25,29 +26,62 @@ var ErrCorruptedChunk = errors.New("corrupted WAL payload chunk")
 //
 // If the payload already fits, the returned slice contains msg unchanged.
 func SplitIntoChunks(msg MutableMessage, chunkSize int) []MutableMessage {
-	pb := msg.IntoMessageProto()
-	payload := pb.Payload
-	if chunkSize <= 0 || len(payload) <= chunkSize {
+	if chunkSize <= 0 {
 		return []MutableMessage{msg}
 	}
-
-	total := (len(payload) + chunkSize - 1) / chunkSize
+	original := messageParts(msg)
+	m := original.normalizeLegacyHeader()
+	size := m.wireSize()
+	if size <= chunkSize {
+		if m != original {
+			return []MutableMessage{m}
+		}
+		return []MutableMessage{msg}
+	}
+	total := 1 + (size-1)/chunkSize
 	chunks := make([]MutableMessage, 0, total)
-	for i := 0; i < total; i++ {
-		start := i * chunkSize
-		end := start + chunkSize
-		if end > len(payload) {
-			end = len(payload)
-		}
-		chunkProps := make(map[string]string, len(pb.Properties)+2)
-		for k, v := range pb.Properties {
-			chunkProps[k] = v
-		}
-		chunkProps[messageChunkIndex] = strconv.Itoa(i)
-		chunkProps[messageChunkTotal] = strconv.Itoa(total)
-		chunks = append(chunks, NewMutableMessageBeforeAppend(payload[start:end], chunkProps))
+	m.sharedWire = true
+	for start := 0; start < size; {
+		end := start + min(chunkSize, size-start)
+		props := m.properties.Clone()
+		props.Set(messageChunkIndex, strconv.Itoa(len(chunks)))
+		props.Set(messageChunkTotal, strconv.Itoa(total))
+		chunks = append(chunks, NewMutableMessageBeforeAppend(m.wireSlice(start, end), props))
+		start = end
 	}
 	return chunks
+}
+
+// wireSlice borrows contiguous ranges. A range crossing a boundary copies at
+// most one chunk, even when the header itself spans several physical records.
+func (m *messageImpl) wireSlice(start, end int) []byte {
+	if m.wirePayload != nil {
+		return m.wirePayload[start:end:end]
+	}
+	bodyEnd := len(m.bodyBytes)
+	if end <= bodyEnd {
+		return m.bodyBytes[start:end:end]
+	}
+	headerEnd := bodyEnd + len(m.headerBytes)
+	if start >= bodyEnd && end <= headerEnd {
+		return m.headerBytes[start-bodyEnd : end-bodyEnd : end-bodyEnd]
+	}
+	result := make([]byte, 0, end-start)
+	if start < bodyEnd {
+		result = append(result, m.bodyBytes[start:]...)
+		start = bodyEnd
+	}
+	if start < headerEnd {
+		stop := min(headerEnd, end)
+		result = append(result, m.headerBytes[start-bodyEnd:stop-bodyEnd]...)
+		start = stop
+	}
+	if start < end {
+		var trailer [frameTrailerSize]byte
+		binary.BigEndian.PutUint32(trailer[:], uint32(len(m.headerBytes)))
+		result = append(result, trailer[start-headerEnd:end-headerEnd]...)
+	}
+	return result
 }
 
 // IsChunkedPayload reports whether the message carries either reserved chunk
@@ -145,6 +179,9 @@ type chunkRun struct {
 func (a *ChunkAssembler) Push(msg ImmutableMessage) (ImmutableMessage, bool, error) {
 	idx, total, tt, chunked, err := parseChunkMetadata(msg)
 	if !chunked {
+		if err := ValidateMessageFrame(msg); err != nil {
+			return nil, false, err
+		}
 		if IsTimeTickConfirmBarrier(msg) {
 			a.discardRunsAtOrBefore(msg.TimeTick())
 		}
@@ -193,6 +230,9 @@ func (a *ChunkAssembler) Push(msg ImmutableMessage) (ImmutableMessage, bool, err
 	}
 	assembled := AssembleChunks(chunks)
 	a.deleteRun(tt)
+	if err := ValidateMessageFrame(assembled); err != nil {
+		return nil, true, err
+	}
 	return assembled, true, nil
 }
 

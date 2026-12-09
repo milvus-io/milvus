@@ -26,9 +26,6 @@ import (
 // metadata lookup and state snapshots are mocked, using runtime patches.
 func TestQueryViewLoadProgressPublicAPIs(t *testing.T) {
 	paramtable.Init()
-	previousCache := meta.GlobalFailedLoadCache
-	meta.GlobalFailedLoadCache = meta.NewFailedLoadCache()
-	t.Cleanup(func() { meta.GlobalFailedLoadCache = previousCache })
 	ctx := context.Background()
 	cfg := &loadmgr.LoadConfig{CollectionID: 1, PartitionIDs: []int64{2}, LoadFields: []*viewpb.LoadFieldConfig{{FieldId: 100}}, Replicas: []*loadmgr.ReplicaAssignment{{ReplicaID: 10}}}
 	version := uint64(2)
@@ -168,9 +165,6 @@ func TestQueryViewLoadProgressPublicAPIs(t *testing.T) {
 // request for every collection may take one.
 func TestShowLoadCollectionsSnapshotsOnlyForEveryCollection(t *testing.T) {
 	paramtable.Init()
-	previousCache := meta.GlobalFailedLoadCache
-	meta.GlobalFailedLoadCache = meta.NewFailedLoadCache()
-	t.Cleanup(func() { meta.GlobalFailedLoadCache = previousCache })
 	ctx := context.Background()
 	cfg := &loadmgr.LoadConfig{CollectionID: 1, Replicas: []*loadmgr.ReplicaAssignment{{ReplicaID: 10}}}
 	version := uint64(2)

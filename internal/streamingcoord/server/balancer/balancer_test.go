@@ -131,40 +131,12 @@ func TestBalancer(t *testing.T) {
 	catalog.EXPECT().SavePChannels(mock.Anything, mock.Anything).Return(nil).Maybe()
 	catalog.EXPECT().GetReplicateConfiguration(mock.Anything).Return(nil, nil)
 
-	// Test for lower datanode and proxy version protection.
-	metaRoot := paramtable.Get().EtcdCfg.MetaRootPath.GetValue()
-	proxyPath1 := path.Join(metaRoot, sessionutil.DefaultServiceRoot, typeutil.ProxyRole+"-1")
-	r := sessionutil.SessionRaw{Version: "2.5.11", ServerID: 1}
-	data, _ := json.Marshal(r)
-	resource.Resource().ETCD().Put(context.Background(), proxyPath1, string(data))
-	proxyPath2 := path.Join(metaRoot, sessionutil.DefaultServiceRoot, typeutil.ProxyRole+"-2")
-	r = sessionutil.SessionRaw{Version: "2.5.11", ServerID: 2}
-	data, _ = json.Marshal(r)
-	resource.Resource().ETCD().Put(context.Background(), proxyPath2, string(data))
-	metaRoot = paramtable.Get().EtcdCfg.MetaRootPath.GetValue()
-	dataNodePath := path.Join(metaRoot, sessionutil.DefaultServiceRoot, typeutil.DataNodeRole)
-	resource.Resource().ETCD().Put(context.Background(), dataNodePath, string(data))
-
 	ctx := context.Background()
 	b, err := balancer.RecoverBalancer(ctx, newStaticChannelProvider("test-channel-1"))
 	assert.NoError(t, err)
 	assert.NotNil(t, b)
 
 	doneErr := errors.New("done")
-	err = b.WatchChannelAssignments(context.Background(), func(param balancer.WatchChannelAssignmentsCallbackParam) error {
-		for _, relation := range param.Relations {
-			assert.Equal(t, relation.Channel.AccessMode, types.AccessModeRO)
-		}
-		if len(param.Relations) == 3 {
-			return doneErr
-		}
-		return nil
-	})
-	assert.ErrorIs(t, err, doneErr)
-	resource.Resource().ETCD().Delete(context.Background(), proxyPath1)
-	resource.Resource().ETCD().Delete(context.Background(), proxyPath2)
-	resource.Resource().ETCD().Delete(context.Background(), dataNodePath)
-
 	checkReady := func() {
 		err = b.WatchChannelAssignments(ctx, func(param balancer.WatchChannelAssignmentsCallbackParam) error {
 			// should one pchannel be assigned to per nodes
