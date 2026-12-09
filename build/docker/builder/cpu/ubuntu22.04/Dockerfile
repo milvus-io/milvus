@@ -19,6 +19,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends wget curl ca-ce
     g++ gcc gfortran gdb gdbserver ninja-build git make ccache libssl-dev zlib1g-dev zip unzip \
     clang-format-15 clang-tidy-15 lcov libtool m4 autoconf automake \
     pkg-config uuid-dev libaio-dev && \
+    if [ "$TARGETARCH" = "arm64" ]; then apt-get install -y --no-install-recommends lld; fi && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends tzdata && \
         ln -sf /usr/share/zoneinfo/Etc/UTC /etc/localtime && \
         echo "Etc/UTC" > /etc/timezone && \
@@ -45,7 +46,13 @@ RUN apt-get update && apt-get install -y gcc-12 g++-12 && cd /usr/bin \
     && unlink gcov && ln -s gcov-12 gcov
 
 
-RUN echo "target arch $TARGETARCH"
+# Verify the final GCC can select LLD without changing its default linker.
+RUN if [ "$TARGETARCH" = "arm64" ]; then \
+        ld.lld --version && \
+        echo 'int main() { return 0; }' | g++ -x c++ -fuse-ld=lld -o /tmp/lld-smoke - && \
+        readelf -p .comment /tmp/lld-smoke | grep -F 'Linker: LLD' && \
+        /tmp/lld-smoke && rm /tmp/lld-smoke; \
+    fi
 RUN wget -qO- "https://cmake.org/files/v3.31/cmake-3.31.8-linux-`uname -m`.tar.gz" | tar --strip-components=1 -xz -C /usr/local
 
 # Install Go
