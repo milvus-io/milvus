@@ -3789,7 +3789,8 @@ func TestMilvusTableStructArraySnapshot(t *testing.T) {
 func TestMilvusTableAddedStructFieldSnapshot(t *testing.T) {
 	for _, oldSegment := range []bool{false, true} {
 		t.Run(fmt.Sprintf("pre_add_segment=%t", oldSegment), func(t *testing.T) {
-			ctx := hp.CreateContext(t, 10*time.Minute)
+			const timeout = 10 * time.Minute
+			ctx := hp.CreateContext(t, timeout)
 			mc := hp.CreateDefaultMilvusClient(ctx, t)
 			source, target := common.GenRandomString("added_src", 6), common.GenRandomString("added_ext", 6)
 			children := entity.NewStructSchema().WithField(entity.NewField().WithName("base").WithDataType(entity.FieldTypeInt64))
@@ -3806,6 +3807,17 @@ func TestMilvusTableAddedStructFieldSnapshot(t *testing.T) {
 					WithStructArrayColumn("clips", children, []map[string]any{{"base": []int64{1}}}))
 				require.NoError(t, err)
 				require.NoError(t, flushWithRetry(ctx, mc, source))
+				indexAndLoadCollection(ctx, t, mc, source, "vector")
+
+				// Protect the old segment from schema backfill before adding the field.
+				protectedSnapshot := common.GenRandomString("added_protected", 6)
+				status, err := mc.GetService().CreateSnapshot(ctx, &milvuspb.CreateSnapshotRequest{
+					Name:                        protectedSnapshot,
+					CollectionName:              source,
+					CompactionProtectionSeconds: int64(timeout / time.Second),
+				})
+				require.NoError(t, merr.CheckRPCCall(status, err))
+				defer mc.DropSnapshot(context.Background(), client.NewDropSnapshotOption(protectedSnapshot, source))
 			}
 			require.NoError(t, mc.AddCollectionField(ctx, client.NewAddCollectionFieldOption(source,
 				entity.NewField().WithName("clips[added]").WithDataType(entity.FieldTypeInt64).WithNullable(true))))
@@ -3843,7 +3855,7 @@ func TestMilvusTableAddedStructFieldSnapshot(t *testing.T) {
 					WithStructArrayColumn("clips", children, rows))
 				require.NoError(t, err)
 				require.NoError(t, flushWithRetry(ctx, mc, source))
-				if round == 0 {
+				if round == 0 && !oldSegment {
 					indexAndLoadCollection(ctx, t, mc, source, "vector")
 				}
 				snapshot := common.GenRandomString("added_snapshot", 6)
