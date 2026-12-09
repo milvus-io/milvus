@@ -1401,6 +1401,7 @@ func (t *SearchTask) Execute(ctx context.Context) error {
 		Exec:           t.searchShard,
 		StatsClass:     "search/" + t.ConsistencyLevel.String(),
 		Hedgeable:      true,
+		ReadOnly:       true,
 	}
 	if NamespacePartitionKeyModeEnabled(t.schema.CollectionSchema) && t.request.Namespace != nil {
 		channelNames, err := t.chMgr.GetVChannels(t.CollectionID)

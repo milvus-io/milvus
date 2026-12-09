@@ -96,6 +96,10 @@ type CollectionWorkLoad struct {
 	// than vanishing from the answer. See ChannelWorkload.ResourceGroup.
 	ResourceGroup  string
 	PreferredNodes map[string]int64
+	// ReadOnly tells that the channels only read. Once one channel of a
+	// read-only workload has failed, Execute cancels the others; a workload
+	// that writes keeps every channel running, see Execute.
+	ReadOnly bool
 }
 
 // ForChannel derives the ChannelWorkload for one shard of w, carrying every
@@ -613,14 +617,26 @@ func (lb *LBPolicyImpl) Execute(ctx context.Context, workload CollectionWorkLoad
 		return lb.ExecuteWithRetry(ctx, workload.ForChannel(channelList[0], preferredNodeID(workload, channelList[0])))
 	}
 
-	// Keep dispatched RPCs on the caller context during mixed-version upgrades.
-	// Older QueryNodes share cancellation across merged Search requests.
-	var wg errgroup.Group
+	// A read fails as soon as one channel has failed, so cancel the other
+	// channels then: otherwise they keep their QueryNodes busy with work whose
+	// result is discarded, and the error returns only after the slowest of
+	// them. A canceled attempt is neither retried nor held against its
+	// replica. A workload that writes keeps every channel on the caller's
+	// context: stopping a channel midway would leave its writes partly applied
+	// while the request reports another channel's error.
+	// QueryNodes isolate cancellation inside a merged search group from 3.0.7;
+	// on older ones a cancel also fails the other requests of the group, which
+	// then retry like any failed attempt.
+	wg, gCtx := errgroup.WithContext(ctx)
+	channelCtx := ctx
+	if workload.ReadOnly {
+		channelCtx = gCtx
+	}
 	var unknownOnce sync.Once
 	var unknownErr error
 	for _, channel := range channelList {
 		wg.Go(func() error {
-			err := lb.ExecuteWithRetry(ctx, workload.ForChannel(channel, preferredNodeID(workload, channel)))
+			err := lb.ExecuteWithRetry(channelCtx, workload.ForChannel(channel, preferredNodeID(workload, channel)))
 			if errors.Is(err, merr.ErrServiceWriteOutcomeUnknown) {
 				unknownOnce.Do(func() { unknownErr = err })
 			}
