@@ -237,6 +237,9 @@ message SearchHitLocations {
   bytes pin_token = 1;
   repeated int64 segment_ids = 2; // $segment_id
   repeated int64 segment_offsets = 3; // $seg_offset (row, including for element hits)
+  // A reduced result with multiple worker pins indexes this dictionary by row.
+  repeated bytes pin_tokens = 4;
+  repeated uint32 pin_indices = 5;
 }
 
 message CostAggregation {
