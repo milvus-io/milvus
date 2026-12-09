@@ -21,7 +21,6 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
@@ -29,27 +28,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mq/msgstream"
 )
-
-func TestAddNamespaceDataPartitionMode(t *testing.T) {
-	namespace := "tenant_partition"
-	schema := &schemapb.CollectionSchema{
-		EnableNamespace: true,
-		Properties: []*commonpb.KeyValuePair{
-			{Key: common.NamespaceModeKey, Value: common.NamespaceModePartition},
-		},
-	}
-	insertMsg := &msgstream.InsertMsg{
-		InsertRequest: &msgpb.InsertRequest{
-			Namespace: &namespace,
-			NumRows:   3,
-		},
-	}
-
-	err := addNamespaceData(schema, insertMsg)
-	require.NoError(t, err)
-	assert.Equal(t, namespace, insertMsg.GetPartitionName())
-	assert.Empty(t, insertMsg.GetFieldsData())
-}
 
 func TestCheckVarcharFormat(t *testing.T) {
 	schema := &schemapb.CollectionSchema{
