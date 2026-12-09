@@ -50,6 +50,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	mhttp "github.com/milvus-io/milvus/internal/http"
 	"github.com/milvus-io/milvus/internal/json"
+	"github.com/milvus-io/milvus/internal/parser/planparserv2"
 	"github.com/milvus-io/milvus/internal/proxy"
 	"github.com/milvus-io/milvus/internal/proxy/accesslog"
 	"github.com/milvus-io/milvus/internal/proxy/fieldvalidator"
@@ -4745,6 +4746,24 @@ func buildQueryRespWithEncoding(rowsNum int64, needFields []string, fieldDataLis
 	}
 
 	return queryResp, nil
+}
+
+// builtinDistanceScores returns the scores a Search row writes under the
+// built-in "distance" key, or nil when the request names a similarity virtual
+// column, $score or $distance in any form. The value is then in the column
+// the request named. Writing the built-in key as well would overwrite a
+// dynamic key or a stored field named "distance" in the same row.
+func builtinDistanceScores(outputFields []string, scores []float32) []float32 {
+	for _, field := range outputFields {
+		item, err := planparserv2.ParseSelectItem(field)
+		if err != nil || item.Kind != planparserv2.SelectItemVirtualColumn {
+			continue
+		}
+		if item.VirtualColumn == planparserv2.VirtualColumnScore || item.VirtualColumn == planparserv2.VirtualColumnDistance {
+			return nil
+		}
+	}
+	return scores
 }
 
 // setSearchElementOffsets adds the matched element's offset to every hit of an

@@ -117,10 +117,17 @@ func (v *virtualItem) text() string {
 // step. The other items are computed on the QueryNode and travel in
 // fields_data under their output ID.
 func (v *virtualItem) evaluatedAtProxy(isSearch bool) bool {
-	if v.argKind != planparserv2.VirtualColumnNoArg {
+	if v.argKind != planparserv2.VirtualColumnNoArg || v.isElementOffset() {
 		return true
 	}
 	return isSearch && (v.column == planparserv2.VirtualColumnScore || v.source == fromFinalScores)
+}
+
+// isElementOffset reports whether the item is $element_offset or
+// $element_offsets. The proxy builds both from the element indices of the
+// final result.
+func (v *virtualItem) isElementOffset() bool {
+	return v.column == planparserv2.VirtualColumnElementOffset || v.column == planparserv2.VirtualColumnElementOffsets
 }
 
 // inSearchPlan reports whether the Search plan asks the QueryNode for the
@@ -207,8 +214,11 @@ func (p *outputProjection) adoptRequeryColumns(fields []*schemapb.FieldData) []*
 
 func virtualColumnDataType(column string) schemapb.DataType {
 	switch column {
-	case planparserv2.VirtualColumnSegID, planparserv2.VirtualColumnSegOffset, planparserv2.VirtualColumnRank:
+	case planparserv2.VirtualColumnSegID, planparserv2.VirtualColumnSegOffset, planparserv2.VirtualColumnRank,
+		planparserv2.VirtualColumnElementOffset:
 		return schemapb.DataType_Int64
+	case planparserv2.VirtualColumnElementOffsets:
+		return schemapb.DataType_Array
 	default:
 		return schemapb.DataType_Float
 	}
@@ -287,7 +297,13 @@ func (b *outputBinding) addVirtualColumn(names *outputNameSet, userOutputFieldsM
 // kind of request, independent of the request's other parameters.
 func checkVirtualColumnRequestKind(item planparserv2.SelectItem, isSearch bool) error {
 	if isSearch {
+		if item.VirtualColumn == planparserv2.VirtualColumnElementOffsets {
+			return merr.WrapErrParameterInvalidMsg("virtual column $element_offsets is only available in an element-level query; a search returns one element per hit, use $element_offset")
+		}
 		return nil
+	}
+	if item.VirtualColumn == planparserv2.VirtualColumnElementOffset {
+		return merr.WrapErrParameterInvalidMsg("virtual column $element_offset is only available in an element-level search; a query returns all matched elements of a row, use $element_offsets")
 	}
 	text := canonicalVirtualColumnText(item)
 	if item.VirtualArgKind != planparserv2.VirtualColumnNoArg {
@@ -350,6 +366,96 @@ func (p *outputProjection) appendSearchScoreColumns(result *schemapb.SearchResul
 			}},
 		})
 	}
+}
+
+// hasElementOffset reports whether the request names $element_offset or
+// $element_offsets.
+func (p *outputProjection) hasElementOffset() bool {
+	if p == nil {
+		return false
+	}
+	for _, v := range p.virtualItems {
+		if v.isElementOffset() {
+			return true
+		}
+	}
+	return false
+}
+
+// appendSearchElementOffsets adds the $element_offset columns of an
+// element-level Search: one Int64 per hit, copied from the element indices of
+// the final result. The caller clears the element indices once nothing else
+// reads them, see clearSearchElementIndices.
+func (p *outputProjection) appendSearchElementOffsets(result *schemapb.SearchResultData) error {
+	if !p.hasElementOffset() || result == nil {
+		return nil
+	}
+	offsets := result.GetElementIndices().GetData()
+	if hits := typeutil.GetSizeOfIDs(result.GetIds()); len(offsets) != hits {
+		return merr.WrapErrServiceInternalMsg("virtual column $element_offset: the result has %d element indices for %d hits", len(offsets), hits)
+	}
+	for _, v := range p.virtualItems {
+		if !v.isElementOffset() {
+			continue
+		}
+		result.FieldsData = append(result.FieldsData, &schemapb.FieldData{
+			Type:      schemapb.DataType_Int64,
+			FieldName: v.name,
+			FieldId:   v.id,
+			Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+				Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{
+					Data: append(make([]int64, 0, len(offsets)), offsets...),
+				}},
+			}},
+		})
+	}
+	return nil
+}
+
+// clearSearchElementIndices removes the element indices from a result whose
+// request named $element_offset: the offsets are returned as a column, and
+// clients write no built-in "offset" key without the element indices.
+func (p *outputProjection) clearSearchElementIndices(result *schemapb.SearchResultData) {
+	if p.hasElementOffset() && result != nil {
+		result.ElementIndices = nil
+	}
+}
+
+// moveQueryElementOffsets turns the element indices of an element-level Query
+// into the $element_offsets columns, one Int64 array per row, and removes the
+// element indices from the result, so that clients write no built-in "offset"
+// key and do not expand the rows per element.
+func (p *outputProjection) moveQueryElementOffsets(result *milvuspb.QueryResults) error {
+	if !p.hasElementOffset() || result == nil {
+		return nil
+	}
+	indices := result.GetElementIndices()
+	for _, fd := range result.GetFieldsData() {
+		if rowCount := columnRowCount(fd); rowCount >= 0 && rowCount != len(indices) {
+			return merr.WrapErrServiceInternalMsg("virtual column $element_offsets: the result has %d element index lists for %d rows", len(indices), rowCount)
+		}
+	}
+	for _, v := range p.virtualItems {
+		if !v.isElementOffset() {
+			continue
+		}
+		rows := make([]*schemapb.ScalarField, len(indices))
+		for i, list := range indices {
+			rows[i] = &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{
+				Data: append(make([]int64, 0, len(list.GetIndices().GetData())), list.GetIndices().GetData()...),
+			}}}
+		}
+		result.FieldsData = append(result.FieldsData, &schemapb.FieldData{
+			Type:      schemapb.DataType_Array,
+			FieldName: v.name,
+			FieldId:   v.id,
+			Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+				Data: &schemapb.ScalarField_ArrayData{ArrayData: &schemapb.ArrayArray{Data: rows, ElementType: schemapb.DataType_Int64}},
+			}},
+		})
+	}
+	result.ElementIndices = nil
+	return nil
 }
 
 // sourceOf resolves a name in the output scope: an alias of a stored field
@@ -636,6 +742,10 @@ func virtualColumnImplemented(item planparserv2.SelectItem, isSearch bool) bool 
 		return true
 	case planparserv2.VirtualColumnDistance:
 		return isSearch
+	case planparserv2.VirtualColumnElementOffset:
+		return isSearch
+	case planparserv2.VirtualColumnElementOffsets:
+		return !isSearch
 	}
 	return false
 }
@@ -741,13 +851,19 @@ func columnRowCount(fd *schemapb.FieldData) int {
 		return len(data.BoolData.GetData())
 	case *schemapb.ScalarField_JsonData:
 		return len(data.JsonData.GetData())
+	case *schemapb.ScalarField_ArrayData:
+		return len(data.ArrayData.GetData())
 	}
 	return -1
 }
 
 func emptyVirtualColumn(v *virtualItem) *schemapb.FieldData {
 	fd := &schemapb.FieldData{Type: v.dataType, FieldName: v.name, FieldId: v.id}
-	if v.dataType == schemapb.DataType_Int64 {
+	if v.dataType == schemapb.DataType_Array {
+		fd.Field = &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+			Data: &schemapb.ScalarField_ArrayData{ArrayData: &schemapb.ArrayArray{ElementType: schemapb.DataType_Int64}},
+		}}
+	} else if v.dataType == schemapb.DataType_Int64 {
 		fd.Field = &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
 			Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{}},
 		}}

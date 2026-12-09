@@ -10769,3 +10769,30 @@ func TestTopLevelNullableArrayREST(t *testing.T) {
 		require.Equal(t, []any{nil, "42", nil}, rendered)
 	}
 }
+
+func TestBuiltinDistanceScores(t *testing.T) {
+	scores := []float32{0.5, 0.25}
+	for _, outputFields := range [][]string{
+		nil,
+		{"title"},
+		{"distance", "score"},
+		{"title AS t", "$seg_id", "$seg_offset AS off"},
+		{"$rank(0)"},
+		{"$element_offset"},
+		{"count(*)"},
+		{"not a ( valid item"},
+	} {
+		require.Equal(t, scores, builtinDistanceScores(outputFields, scores), outputFields)
+	}
+	for _, outputFields := range [][]string{
+		{"$score"},
+		{"$distance"},
+		{"title", "$score AS s"},
+		{"$distance AS distance"},
+		{"$score(0)"},
+		{"$distance(dense) AS d"},
+		{" $score "},
+	} {
+		require.Nil(t, builtinDistanceScores(outputFields, scores), outputFields)
+	}
+}

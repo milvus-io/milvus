@@ -23,7 +23,7 @@ expr:
 	| RawStringLiteral										                                                # RawString
 	| (fieldName|Meta)           			      							                                # Identifier
 	| JSONIdentifier                                                                                        # JSONIdentifier
-	| name=(VSCORE | VDISTANCE | VRANK | VSEGID | VSEGOFFSET) ('(' (argField=fieldName | argIndex=IntegerConstant) ')')?  # VirtualColumn
+	| name=(VSCORE | VDISTANCE | VRANK | VSEGID | VSEGOFFSET | VELEMENTOFFSET | VELEMENTOFFSETS) ('(' (argField=fieldName | argIndex=IntegerConstant) ')')?  # VirtualColumn
 	| StructFieldIdentifier                                                                                 # StructField
 	| StructIndexFieldIdentifier                                                                            # StructIndexField
 	| StructSubFieldIdentifier                                                                              # StructSubField
@@ -209,6 +209,8 @@ VDISTANCE: '$distance';
 VRANK: '$rank';
 VSEGID: '$seg_id';
 VSEGOFFSET: '$seg_offset';
+VELEMENTOFFSET: '$element_offset';
+VELEMENTOFFSETS: '$element_offsets';
 
 StringLiteral: EncodingPrefix? ('"' DoubleSCharSequence? '"' | '\'' SingleSCharSequence? '\'');
 RawStringLiteral: [rR] ('"' DoubleRChar* '"' | '\'' SingleRChar* '\'');

@@ -183,6 +183,10 @@ type SearchTask struct {
 	// from the $distance column.
 	hybridSubSearchBoosted []bool
 	hybridElementLevel     bool
+	// searchElementLevel is set for a single-vector Search that matches by
+	// element: a plain vector searched on a vector sub-field of a struct
+	// array. Segcore decides the same way, see ParsePlaceholderGroup.
+	searchElementLevel bool
 	// hybridSubSearches carries each HybridSearch sub-request's function_score
 	// next to the converted sub-search. Nil for tasks not built from a
 	// HybridSearchRequest.
@@ -1419,6 +1423,7 @@ func (t *SearchTask) initSearchRequest(ctx context.Context) error {
 		return err
 	}
 	collectSubSearchUnits(t.schema.CollectionSchema, t.FieldId, placeholderType, t.request.GetNq(), t.unitSink())
+	t.searchElementLevel = classifyHybridSubSearch(t.schema.CollectionSchema, t.FieldId, placeholderType).Kind == hybridSubSearchStructElement
 	if err := validateElementFilterVectorSearch(plan, t.schema.CollectionSchema, t.FieldId, placeholderType); err != nil {
 		return err
 	}
@@ -2360,6 +2365,10 @@ func (t *SearchTask) PostExecute(ctx context.Context) error {
 			return err
 		}
 		t.outputProjection.appendSearchScoreColumns(t.result.Results)
+		if err = t.outputProjection.appendSearchElementOffsets(t.result.Results); err != nil {
+			log.Warn(ctx, "fail to build the element offset column", mlog.Err(err))
+			return err
+		}
 		if err = t.outputProjection.appendSubRequestColumns(t.result.Results, t.getVirtualColumnStash()); err != nil {
 			log.Warn(ctx, "fail to build per-sub-request virtual columns", mlog.Err(err))
 			return err
@@ -2401,6 +2410,9 @@ func (t *SearchTask) PostExecute(ctx context.Context) error {
 	// $score columns and the iterator bound above are taken from the final
 	// score.
 	t.outputProjection.overwriteScoresWithDistance(t.result.Results)
+	// The iterator cursor and the sub-request columns above read the element
+	// indices; nothing after this point does.
+	t.outputProjection.clearSearchElementIndices(t.result.Results)
 
 	fieldsData := t.result.GetResults().GetFieldsData()
 	for i, fieldData := range fieldsData {
@@ -2649,6 +2661,17 @@ func (t *SearchTask) validateVirtualColumns() error {
 		if item.argKind != planparserv2.VirtualColumnNoArg {
 			if !t.GetIsAdvanced() {
 				return merr.WrapErrParameterInvalidMsg("virtual column %s is only available in hybrid search", item.text())
+			}
+			continue
+		}
+		if item.isElementOffset() {
+			if t.GetIsAdvanced() && !t.hybridElementLevel {
+				return merr.WrapErrParameterInvalidMsg("virtual column %s is available in hybrid search only when every sub-request is an element-level search on the same struct array field: "+
+					"other hybrid searches return rows, not elements", item.column)
+			}
+			if !t.GetIsAdvanced() && !t.searchElementLevel {
+				return merr.WrapErrParameterInvalidMsg("virtual column %s is only available in an element-level search: "+
+					"a single vector searched on a vector sub-field of a struct array field", item.column)
 			}
 			continue
 		}

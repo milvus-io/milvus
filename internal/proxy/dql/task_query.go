@@ -780,6 +780,12 @@ func (t *QueryTask) createPlanArgs(ctx context.Context, visitorArgs *planparserv
 		t.plan.OutputFieldIds = outputFieldIDs
 		t.plan.DynamicFields = t.userDynamicFields
 		t.plan.ProjectionItems = t.outputProjection.planItems(false)
+		// A Query matches by element when element_filter is its top-level
+		// predicate; segcore decides the same way from the same plan.
+		if t.outputProjection.hasElementOffset() && t.plan.GetQuery().GetPredicates().GetElementFilterExpr() == nil {
+			return merr.WrapErrParameterInvalidMsg("virtual column $element_offsets is only available in an element-level query: " +
+				"a query whose filter has element_filter at the top level")
+		}
 	}
 
 	if err := t.prepareQueryFunctionChains(); err != nil {
@@ -1351,6 +1357,10 @@ func (t *QueryTask) PostExecute(ctx context.Context) error {
 	t.result.OutputFields = t.userOutputFields
 	if t.result.FieldsData, err = t.outputProjection.completeQueryNodeColumns(t.result.FieldsData, false, -1); err != nil {
 		log.Warn(ctx, "fail to complete virtual columns", mlog.Err(err))
+		return err
+	}
+	if err = t.outputProjection.moveQueryElementOffsets(t.result); err != nil {
+		log.Warn(ctx, "fail to build the element offsets column", mlog.Err(err))
 		return err
 	}
 	t.result.FieldsData = t.outputProjection.apply(t.result.FieldsData)

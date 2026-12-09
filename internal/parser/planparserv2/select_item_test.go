@@ -254,6 +254,10 @@ func TestParseSelectItem_VirtualColumns(t *testing.T) {
 		{"$rank(12)", "$rank(12)", VirtualColumnRank, VirtualColumnArgIndex, "", 12, ""},
 		{"$rank(vec) AS r", "$rank(vec)", VirtualColumnRank, VirtualColumnArgField, "vec", 0, "r"},
 		{"$rank(as)", "$rank(as)", VirtualColumnRank, VirtualColumnArgField, "as", 0, ""},
+		{"$element_offset", "$element_offset", VirtualColumnElementOffset, VirtualColumnNoArg, "", 0, ""},
+		{"$element_offset AS chunk_no", "$element_offset", VirtualColumnElementOffset, VirtualColumnNoArg, "", 0, "chunk_no"},
+		{"$element_offsets", "$element_offsets", VirtualColumnElementOffsets, VirtualColumnNoArg, "", 0, ""},
+		{"$element_offsets AS chunks", "$element_offsets", VirtualColumnElementOffsets, VirtualColumnNoArg, "", 0, "chunks"},
 	} {
 		t.Run(tc.in, func(t *testing.T) {
 			item, err := parseSelectItemUncached(tc.in)
@@ -273,6 +277,8 @@ func TestParseSelectItem_VirtualColumns(t *testing.T) {
 		"$rank AS r":                  "requires a sub-request argument",
 		"$seg_id(a)":                  "does not take an argument",
 		"$seg_offset(0)":              "does not take an argument",
+		"$element_offset(0)":          "does not take an argument",
+		"$element_offsets(structA)":   "does not take an argument",
 		"$score(01)":                  "decimal position",
 		"$score(0x1)":                 "decimal position",
 		"$distance(0b1)":              "decimal position",
