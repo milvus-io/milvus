@@ -2,7 +2,7 @@
 
 - **Created:** 2026-11-16
 - **Author(s):** @czs007
-- **Status:** Draft for discussion. Steps 1–7 of the implementation sequence are implemented in draft PR [#55950](https://github.com/milvus-io/milvus/pull/55950); step 8 (`having`) is not implemented
+- **Status:** Draft for discussion. Steps 1–7 of the implementation sequence are implemented in draft PR [#55950](https://github.com/milvus-io/milvus/pull/55950); steps 8 (`having`) and 9 (element offsets) are not implemented
 - **Component:** Parser / Proxy / QueryNode / SDK
 - **Related Issues:** [#50923](https://github.com/milvus-io/milvus/issues/50923), [#55091](https://github.com/milvus-io/milvus/issues/55091)
 - **Related Design:** [#55119](https://github.com/milvus-io/milvus/pull/55119) (Boost scoring in Query)
@@ -17,7 +17,9 @@ matching, and allow two things that are not possible today:
 1. `<item> AS <alias>` — rename an output column.
 2. Predefined virtual columns as output items: `$score`, `$distance`,
    `$seg_id`, `$seg_offset`, and in hybrid search `$score(x)`,
-   `$distance(x)`, `$rank(x)`.
+   `$distance(x)`, `$rank(x)`. Element-level requests also have
+   `$element_offset` and `$element_offsets`, the offset of the matched
+   element inside its array (see "Element-level requests: element offsets").
 
 Each virtual column in `output_fields` is a projection item. The proxy assigns
 it a request-local ID and records it in the query plan; segcore or the proxy
@@ -55,7 +57,7 @@ same kind of column, not two categories:
 
 | Written as | Examples | Defined by |
 |---|---|---|
-| A predefined name | `$score`, `$distance`, `$seg_id`, `$seg_offset`, `$rank(x)` | The system |
+| A predefined name | `$score`, `$distance`, `$seg_id`, `$seg_offset`, `$rank(x)`, `$element_offset` | The system |
 | An expression | `price * 0.8 AS d`; later `$distance * 2 AS d2` | The user, in the request |
 
 Each element of `output_fields` is a projection item: a field, or a virtual
@@ -107,6 +109,9 @@ In scope:
 - Alias table and the name-resolution scopes.
 - Four virtual columns, in Query and Search, and three per-sub-request
   columns in hybrid search: `$score(x)`, `$distance(x)`, `$rank(x)`.
+- Two virtual columns for element-level requests, `$element_offset` (Search)
+  and `$element_offsets` (Query), which replace the `offset` key that
+  results carry unconditionally today.
 - A projection list in the query plan, request-local IDs for virtual
   columns, and their output from segcore to the client.
 - `having` on Query with aggregation or GROUP BY: grammar entry rule, name
@@ -262,11 +267,23 @@ Rules:
 
 - Aliases defined in `output_fields` are not visible to other `output_fields`
   items.
-- An alias may equal the name of a stored field that is not itself returned
-  under that name. In the output scope the alias shadows the field; in the
-  input scope the name still means the field.
-- Final output column names must be unique. `["a AS x", "b AS x"]` and
-  `["a", "b AS a"]` are errors. A dynamic key written explicitly in
+- An alias may not equal the name of any field of the schema, whether or not
+  that field is returned; the primary key, vector fields and struct fields
+  included. The rule covers aliases of stored fields, aggregates and virtual
+  columns: `["title AS price"]`, `["title AS title"]`,
+  `["count(*) AS price"]` and `["$score AS price"]` are errors. The input
+  scope resolves a name to the stored field while the output scope looks up
+  aliases first, so an alias equal to a field name would make the same name
+  in `filter` and in `post_filter` (or `order_by`) of one request denote two
+  different columns. With the rule, a field name denotes the same column in
+  every clause. Two costs follow: when a field is later added under a name
+  that a request uses as an alias, that request fails and needs another
+  alias; and once expressions exist, `price * 0.8 AS price` must be written
+  with a new name such as `price * 0.8 AS sale_price`. The rule can be
+  relaxed later without affecting any accepted request; tightening it later
+  would break accepted requests.
+- Final output column names must be unique. `["a AS x", "b AS x"]` is an
+  error. A dynamic key written explicitly in
   `output_fields` counts as an output name: with `c` not a schema field,
   `["title AS c", "c"]` is an error. The rule applies to names the request
   chooses, that is, when at least one of the two items is an alias or a
@@ -274,6 +291,13 @@ Rules:
   `title` and the explicit dynamic key `$meta["title"]`. That request is
   accepted today and returns the stored field, and it stays accepted.
 - An alias cannot start with `$`.
+- An alias is spelled like a field name. The grammar accepts only
+  `[A-Za-z_][A-Za-z0-9_]*`; `a.b`, `a[b]`, non-ASCII letters and quotes fail
+  to parse. The length limit and the keywords follow the field-name check of
+  collection creation (`validateFieldName`): at most `proxy.maxNameLength`
+  characters (255 by default), and names that are keywords when lowercased,
+  such as `Like`, `NULL` and `And`, are rejected. Contextual keywords such as
+  `as`, `iso` and `interval` are valid field names and valid aliases.
 - A dynamic-field key cannot take an alias in this step. Both `color AS c`
   and `$meta["color"] AS c` are errors, including the case where the alias
   equals the key. A dynamic key is not a column of its own today: the server
@@ -313,8 +337,27 @@ Rules:
 
   The check is by name, at the proxy, for every protocol. The restriction
   lasts as long as the built-in keys exist. An alias equal to the primary-key
-  name needs no extra rule in Search: the primary key is always returned, so
-  the uniqueness rule rejects it.
+  name needs no extra rule in Search: the primary key is a schema field, so
+  its name cannot be an alias.
+- Element-level results have one more built-in key, `offset`. The REST API
+  and pymilvus return the offset of the matched element inside its array
+  under `offset`, in the same row as the output columns
+  (`internal/distributed/proxy/httpserver/utils.go:4754`, pymilvus
+  `client/search_result.py:118`): REST overwrites an output column of that
+  name, and pymilvus `hit["offset"]` finds the built-in value first. In a
+  collection with a struct array field the alias `offset` is therefore
+  rejected, in Search and in Query. Only such a collection returns
+  element-level results. The rule is decided per collection rather than per
+  request because segcore decides whether a request is element-level from the
+  vector field type, the placeholder type and where `element_filter` appears;
+  repeating that decision in the proxy would risk disagreeing with segcore.
+  In a collection without a struct array field no `offset` key is returned
+  and the alias `offset` is accepted. The `offset` key is unconditional: a
+  request cannot control it. "Element-level requests: element offsets"
+  defines the same value as the virtual columns `$element_offset` /
+  `$element_offsets`; a request that names one gets no `offset` key. The
+  restriction on the alias `offset` is not relaxed by that, because it
+  depends on the collection only.
 - Aliases are case-sensitive, like schema field names.
   `validateOrderByFieldsWithGroupBy` (`internal/proxy/dql/task_query.go:296`)
   lowercases names today and must stop doing so for alias lookup.
@@ -335,24 +378,18 @@ then unable to execute. Filtering on such a value is the job of
 `post_filter`, which runs after the value exists and does see aliases.
 
 **An alias of a stored field could be substituted, but the name becomes
-ambiguous.** For `title AS t`, the proxy could rewrite `filter="t == 'x'"` to
-`title == 'x'`. Three cases then have no single correct reading:
-
-1. *Dynamic keys.* A name in `filter` that is not a schema field is a
-   dynamic-field key today. With `["title AS c"]`, `filter="c > 1"` would mean
-   either the alias (the field `title`) or the dynamic key `c`. Either
-   precedence returns rows the other reading would not, with no error.
-2. *An alias equal to a stored field name.* The rules above allow it, and
-   with expressions (#50923) `price * 0.8 AS price` is a natural request.
-   `filter="price > 100"` must mean the stored price; that holds only if
-   `filter` does not see the alias.
-3. *Adding a field.* If aliases took precedence in `filter`, a field added
-   later under the same name could not be filtered on in that request. If
-   fields took precedence, adding the field would change what an existing
-   request filters on, with no error.
+ambiguous with dynamic keys.** For `title AS t`, the proxy could rewrite
+`filter="t == 'x'"` to `title == 'x'`. A name in `filter` that is not a schema
+field is a dynamic-field key today. With `["title AS c"]`, `filter="c > 1"`
+would mean either the alias (the field `title`) or the dynamic key `c`.
+Either precedence returns rows the other reading would not, with no error.
+Which keys the dynamic field holds is per-row data, so the binder cannot
+reject this clash up front the way it rejects an alias equal to a schema
+field.
 
 With aliases invisible in `filter`, a name there always refers to stored data
-and none of the three cases arises.
+and the case does not arise. An alias equal to a schema field name would be
+ambiguous in the same way; the rules above forbid it.
 
 The restriction costs no expressiveness: every filter can be written with the
 original field name. An alias is only the name of an output column.
@@ -373,7 +410,7 @@ same name.
 | `$score` | Float | Final score of the row: after rerank / Boost when present |
 | `$distance` | Float | Raw distance or similarity returned by vector search, before any rerank |
 | `$seg_id` | Int64 | ID of the segment that held the returned row version |
-| `$seg_offset` | Int64 | Offset of the row inside that segment |
+| `$seg_offset` | Int64 | Offset of the row inside that segment (its row number). Not the element offset of an element-level result, for which see "Element-level requests: element offsets" |
 
 Without a rerank, `$distance` equals `$score`.
 
@@ -612,6 +649,118 @@ column carried by the worker, the same mechanism as single-vector Search.
 These columns get request-local IDs like every other virtual column (see
 "Protocol"). They are evaluated at the proxy and are not sent to QueryNodes.
 
+### Element-level requests: element offsets
+
+A row of a struct array field holds several elements. When a request matches
+by element (an element-level request), the result has to say which element
+of the row matched. That offset is returned today, but not through
+`output_fields`: it travels in the `element_indices` field of the response,
+and REST and pymilvus write it as an `offset` key in the result (see "Names
+and scopes"). This has three problems:
+
+- `offset` is an ordinary name without the `$` prefix, so it collides with a
+  user column named `offset`. REST element-level Search overwrites that
+  column with the element offset (`utils.go:4754`).
+- It is unconditional: a request cannot alias it or leave it out.
+- In an element-level Query one row can match several elements, and clients
+  return different shapes. REST returns one row whose `offset` is the list
+  of offsets (`utils.go:4774`). pymilvus expands the row into one row per
+  matched element, each with one `offset` (pymilvus `3d6d312e`,
+  `client/grpc_handler.py:2447`).
+
+The element offset therefore becomes a virtual column, named in
+`output_fields` and aliasable like the others:
+
+| Name | Type | Used in | Meaning |
+|---|---|---|---|
+| `$element_offset` | Int64 | Element-level Search | Offset of the matched element inside its array, starting at 0 |
+| `$element_offsets` | Array of Int64 | Element-level Query | Offsets of all elements of the row that satisfy the condition |
+
+```python
+# Element-level Search: one hit per element
+client.search("docs", data=[q], anns_field="chunks[embedding]", limit=3,
+              output_fields=["title", "$element_offset AS chunk_no"])
+# -> hit = {"id": 37, "distance": 0.0, "entity": {"title": "t0037", "chunk_no": 2}}
+
+# Element-level Query: one result per row, with all matched offsets
+client.query("docs", filter='element_filter(chunks, $[page] > 10)',
+             output_fields=["title", "$element_offsets"])
+# -> [{"id": 37, "title": "t0037", "$element_offsets": [2, 5]}, ...]
+```
+
+Two notes on the names. The column is not called `$offset`: `offset` is
+already the paging parameter and `$seg_offset` is the row's position in its
+segment. Search and Query use two names because the types differ, one
+integer against an array. With one type per name, typed clients (the Go and
+Java columns) do not have to derive the type from the kind of request. Using
+a name in the other kind of request is an error.
+
+#### Availability
+
+By the rule of "Built-in similarity value" (a virtual column that has no
+value for the request is an error, never 0 or NULL), a request that is not
+element-level fails when it names one of these columns:
+
+| Request | Result |
+|---|---|
+| Element-level Search | `$element_offset` available |
+| Hybrid search where every sub-request is an element-level search on the same struct field | `$element_offset` available. Such a request fuses by (primary key, element offset) (`search_pipeline.go:371`), so each hit is one element |
+| Any other hybrid search | error. The results of element-level sub-requests are collapsed to one row per primary key before the fusion (`collapseElementLevelResult`, `search_pipeline.go:470`), so the final result is row-level and has no element offset |
+| Element-level Query | `$element_offsets` available |
+| Any other Search or Query, including aggregation | error |
+
+Whether a request is element-level is decided by segcore (see "Names and
+scopes" for why). The errors of rows 1, 2 and 4 are therefore raised by
+segcore: it fails a request whose plan carries the projection item when the
+request is not element-level. Segcore already has that decision at execution
+time, as `placeholder.element_level_` for Search
+(`query/ExecPlanNodeVisitor.cpp:515`) and `bitset_is_element_level()` for
+Query (`:350`). The decision exists without any hit, so the error does not
+depend on whether the result is empty. Row 3 is rejected by the proxy before
+execution: every sub-request is element-level for segcore, and only the
+proxy knows that the results will be collapsed to rows (`hybridElementLevel`,
+`task_search.go:929`).
+
+#### Relation to the `offset` key
+
+When a request names one of the two columns, the offsets are returned only
+as a column in `fields_data`, and the `element_indices` field of the
+response is left empty. Clients write the `offset` key from
+`element_indices` and write nothing when it is empty, so:
+
+- The result has no `offset` key, and a user column named `offset` is no
+  longer overwritten.
+- pymilvus Query no longer expands rows per element. One row of data is one
+  result, with its offsets in the `$element_offsets` column.
+- REST and pymilvus need no code change. REST returns early when
+  `element_indices` is empty (`utils.go:4756`).
+
+A request that names neither column gets a byte-identical response, with the
+`offset` key as today.
+
+#### Implementation
+
+The offsets need no new producer; the existing `element_indices` already
+carries them to the proxy:
+
+- **Search.** Segcore exports `element_indices_` as the `$element_indices`
+  column of each per-segment Arrow table (`search_result_export_c.cpp:291`).
+  Every reduce path after that carries it (`search_reduce_util.go:260`,
+  `:384`, `:562`, `:734` in the proxy; `task_search.go:2086` for group-by)
+  up to `SearchResultData.element_indices`, one value per hit.
+- **Query.** Segcore writes the list of offsets of each row into
+  `RetrieveResults.element_indices` (`segcore.proto:64`), which reaches the
+  proxy through `internalpb` (`internal.proto:293`, `query_pipeline.go:208`),
+  one list per row.
+
+Two things are added. One is the availability check in segcore described
+above. The other is in the last step of the proxy's result handling: convert
+the final `element_indices` into a column, put it into `fields_data` under
+the projection item's ID and output name, and clear `element_indices`. The
+column is Int64 in Search and an array with Int64 elements in Query. Because
+this is the last step, requests with a requery, `order_by` or group-by need
+nothing extra: the column arrives the way `element_indices` arrives.
+
 ## HAVING
 
 `filter` removes rows before the aggregation. An aggregation query has no way
@@ -669,10 +818,8 @@ listed in "Why `filter` does not see aliases" all come from the input scope
 resolving unknown names to stored data. The group output scope has no such
 fallback. A name there is an alias, a group key, or an error, so adding a
 field to the collection later cannot change the meaning of an existing
-`having`. An alias equal to the name of a group-by field cannot occur when
-that field is returned under its own name, because output names are unique;
-when the field is returned only under another alias, the alias takes
-precedence, as in the output scope.
+`having`. An alias equal to the name of a group-by field cannot occur: the
+group-by field is a schema field, and its name cannot be an alias.
 
 ### Expression
 
@@ -1120,8 +1267,13 @@ it, but no writer was found in this repository. This design does not use it.
   aliases the collision is closed by the rules in "Names and scopes": the
   aliases `distance` and `score` are allowed only on items whose value equals
   the built-in value after the `scores` replacement, so an overwrite never
-  changes the value; the primary-key name is rejected by output-name
-  uniqueness. The same holds for the two SDK row formats that are flat and
+  changes the value; the primary-key name is a schema field name and cannot
+  be an alias. Element-level results also carry an `offset` key written
+  last; the alias `offset` is rejected in collections with a struct array
+  field. A stored field named `offset` is overwritten by that key today; a
+  request that names `$element_offset` gets no such key (see "Element-level
+  requests: element offsets"), and the column is returned intact. The same
+  holds for the two SDK row formats that are flat and
   write the built-in `score` before the output columns: Java V1
   `getRowRecords` (`SearchResultsWrapper.java:114`) and the Node SDK
   (`milvus/utils/Search.ts:655`). The C# row form resolves the same collision
@@ -1177,15 +1329,20 @@ it, but no writer was found in this repository. This design does not use it.
    scope with hidden aggregates; proxy expression evaluator; `having`
    operator in the aggregation pipelines; no limit below the proxy when
    `having` is present. SDK and REST parameter.
+9. Element offsets: the `$element_offset` and `$element_offsets` tokens;
+   segcore rejects them in a request that is not element-level; the proxy
+   converts `element_indices` into a column in the last result step and
+   clears the field; hybrid search that is not same-struct element-level is
+   rejected at the proxy. No SDK or REST change.
 
-Steps 2–8 are independently shippable.
+Steps 2–9 are independently shippable.
 
 ## Test plan
 
 Steps 1–7 are implemented and were tested on development builds (x86-64 and
 arm64) with unit tests and end-to-end cases written from the list below. Not
 run: a mixed-version cluster and a deployment with several QueryNodes. The
-HAVING cases have not been run.
+HAVING and element-offset cases (steps 8 and 9) have not been run.
 
 - **Aggregates in the grammar.** Every form accepted by the current regex:
   each of the five functions, mixed case, spaces inside and around the
@@ -1196,8 +1353,15 @@ HAVING cases have not been run.
   string literals and JSON keys; each virtual column with and without alias;
   arithmetic in `output_fields` rejected with the dedicated message; filter
   and output item with identical text do not share a cached tree.
-- **Scopes.** Alias not visible in `filter`; alias equal to a non-returned
-  stored field; duplicate output names; alias starting with `$`; alias on a
+- **Scopes.** Alias not visible in `filter`; an alias equal to a schema field
+  name rejected (returned or not, the item's own field, two fields swapping
+  names, the primary key, a vector field, a struct field; aliases of
+  aggregates and virtual columns as well); `order_by` on an alias equal to a
+  field name rejected; an alias longer than 255 characters or equal to a
+  keyword (any casing the field-name check rejects) rejected, contextual
+  keywords accepted; the alias `offset` rejected in Query and element-level
+  Search on a collection with a struct array field and accepted without one;
+  duplicate output names; alias starting with `$`; alias on a
   dynamic key rejected in both the bare and the `$meta[...]` form, with and
   without the alias equal to the key; `color` without an alias unchanged;
   `$meta["color"]` without an alias returns the key `color` in pymilvus, in
@@ -1242,6 +1406,18 @@ HAVING cases have not been run.
   with and without requery; aliases `distance` / `score` rejected on the
   argument forms; single-vector Search with `$distance(anns_field)` and
   `$distance(0)`.
+- **Element offsets.** Search: `$element_offset` equals the `offset` key of
+  the same request without it; with an alias; `nq > 1`; with requery,
+  group-by and iterator; growing and sealed segments; empty result. Query:
+  `$element_offsets` equals the list REST returns without it; pymilvus
+  returns one row per matched row, not expanded per element. With the column
+  named, no `offset` key in the result, and a stored field named `offset`
+  returned together with `$element_offset`, both correct; a request that
+  names neither is byte-identical. Hybrid: available for same-struct
+  element-level sub-requests, error for any other combination. Errors:
+  Search and Query that are not element-level, including with an empty
+  result; aggregation; `$element_offset` in Query and `$element_offsets` in
+  Search; a collection without a struct array field.
 - **HAVING.** Alias of an aggregate; alias of a group key; group key by
   name; written-out aggregate that is and is not in `output_fields` (the
   hidden one is absent from the result); each of the five aggregates,
