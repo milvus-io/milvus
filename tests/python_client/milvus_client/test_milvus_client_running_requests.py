@@ -332,7 +332,9 @@ class TestRunningRequestsLifecycle:
                 for snapshot in canceled.canceled:
                     target = targets[snapshot.request_id]
                     assert (snapshot.expr, snapshot.trace_id, snapshot.proxy_id) == (
-                        target.expr, target.trace_id, target.proxy_id
+                        target.expr,
+                        target.trace_id,
+                        target.proxy_id,
                     ), (snapshot, target)
                     assert snapshot.state in {"Queued", "Running"}, snapshot
                 assert len(canceled.not_found) == 2 and set(canceled.not_found) == {completed_id, missing_id}, canceled
@@ -440,7 +442,9 @@ class TestRunningRequestsAsync:
                     assert_running_request_owner_answer(canceled, owning_proxy_id)
                     (snapshot,) = canceled.canceled
                     assert (snapshot.request_id, snapshot.proxy_id, snapshot.type) == (
-                        request_id, owning_proxy_id, "Search"
+                        request_id,
+                        owning_proxy_id,
+                        "Search",
                     ), canceled
                     assert snapshot.state in {"Queued", "Running"}, canceled
                     assert canceled.not_found == canceled.undetermined == [], canceled
@@ -656,9 +660,9 @@ class TestRunningRequestsDatabaseScope:
                     owners = set(owners_by_db.values())
                     for name, header_db in (("default", None), (db, "default")):
                         scoped = records({"dbName": name}, header_db=header_db, expected_owners=owners)
-                        assert [(row["dbName"], row["traceId"], row["requestId"], row["proxyId"]) for row in scoped] == [
-                            (name, traces[name], ids[name], owners_by_db[name])
-                        ], scoped
+                        assert [
+                            (row["dbName"], row["traceId"], row["requestId"], row["proxyId"]) for row in scoped
+                        ] == [(name, traces[name], ids[name], owners_by_db[name])], scoped
                     assert not any(call.done() for call in calls.values())
 
                     for name, request_id in ids.items():
@@ -666,7 +670,10 @@ class TestRunningRequestsDatabaseScope:
                         assert_running_request_owner_answer(cancel, owners_by_db[name])
                         (snapshot,) = cancel.canceled
                         assert (snapshot.request_id, snapshot.db_name, snapshot.trace_id, snapshot.proxy_id) == (
-                            request_id, name, traces[name], owners_by_db[name]
+                            request_id,
+                            name,
+                            traces[name],
+                            owners_by_db[name],
                         ), cancel
                         assert snapshot.state in {"Queued", "Running"}, cancel
                         assert not cancel.not_found and not cancel.undetermined, cancel
@@ -811,7 +818,11 @@ class TestRunningRequestsDQL:
                 assert_running_request_owner_answer(canceled, target.proxy_id)
                 (snapshot,) = canceled.canceled
                 assert (
-                    snapshot.proxy_id, snapshot.trace_id, snapshot.collection_name, snapshot.type, snapshot.expr
+                    snapshot.proxy_id,
+                    snapshot.trace_id,
+                    snapshot.collection_name,
+                    snapshot.type,
+                    snapshot.expr,
                 ) == (target.proxy_id, target.trace_id, collection, request_type, target_expr), snapshot
                 assert snapshot.state in {"Queued", "Running"}, snapshot
                 assert (snapshot.nq, snapshot.topk) == (target.nq, target.topk), snapshot
@@ -902,23 +913,30 @@ class TestRunningRequestsDuplicateIDs:
         expr = "id >= 0"
         reason = f"duplicate-{uuid4().hex}"
         unknown = f"unknown_{uuid4().hex}"
+
         def cancel(ids, owner):
             if transport == "python":
                 result = operator.cancel_requests(ids, reason=reason, timeout=10)
                 assert_running_request_owner_answer(result, owner)
                 assert all(node.answered and not node.unimplemented for node in result.node_results), result
-                return [
-                    (row.request_id, row.state, row.proxy_id, row.trace_id, row.db_name, row.collection_name)
-                    for row in result.canceled
-                ], result.not_found, result.undetermined
-            result = management_call(
-                "rest", running_requests_endpoint, token, "cancel", ids=ids, reason=reason
-            )
+                return (
+                    [
+                        (row.request_id, row.state, row.proxy_id, row.trace_id, row.db_name, row.collection_name)
+                        for row in result.canceled
+                    ],
+                    result.not_found,
+                    result.undetermined,
+                )
+            result = management_call("rest", running_requests_endpoint, token, "cancel", ids=ids, reason=reason)
             assert result["code"] == 0 and owner in result["nodes"], result
-            return [
-                (row["id"], row["state"], row["proxy"], row["trace"], row["db"], row["collection"])
-                for row in result["rows"]
-            ], result["not_found"], result["undetermined"]
+            return (
+                [
+                    (row["id"], row["state"], row["proxy"], row["trace"], row["db"], row["collection"])
+                    for row in result["rows"]
+                ],
+                result["not_found"],
+                result["undetermined"],
+            )
 
         with search_collection(app, collection) as vectors, ThreadPoolExecutor(max_workers=1) as pool:
             call = pool.submit(search_for_management, app, collection, vectors, expr)
@@ -928,7 +946,11 @@ class TestRunningRequestsDuplicateIDs:
             ((canceled_id, state, proxy_id, trace_id, db_name, collection_name),) = canceled
             assert state in {"Queued", "Running"}, canceled
             assert (canceled_id, proxy_id, trace_id, db_name, collection_name) == (
-                request_id, row.proxy_id, row.trace_id, row.db_name, row.collection_name
+                request_id,
+                row.proxy_id,
+                row.trace_id,
+                row.db_name,
+                row.collection_name,
             ), canceled
             assert not_found == [unknown] and not undetermined, (not_found, undetermined)
             with pytest.raises(MilvusException) as error:
@@ -1046,9 +1068,7 @@ class TestRunningRequestsExternalCollection:
             )
             assert np.allclose(embeddings, expected), "External Query returned incorrect embeddings"
 
-        control_filter = (
-            f"id >= {control_ids.start} and id < {control_ids.stop}" if kind == "Query" else expr
-        )
+        control_filter = f"id >= {control_ids.start} and id < {control_ids.stop}" if kind == "Query" else expr
         baseline = invoke(operator, 1, control_filter)
         if kind == "Search":
             expected_virtual_id = check_search_result(baseline)

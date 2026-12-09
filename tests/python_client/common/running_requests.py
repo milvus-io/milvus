@@ -294,8 +294,10 @@ def management_call(transport, uri, token, action, *, collection="", user="", id
     nodes = data["nodeResults"]
     assert nodes and all(
         {"nodeId", "code", "message", "unimplemented"} <= node.keys()
-        and type(node["nodeId"]) is int and node["nodeId"] > 0
-        and type(node["code"]) is int and node["code"] == 0
+        and type(node["nodeId"]) is int
+        and node["nodeId"] > 0
+        and type(node["code"]) is int
+        and node["code"] == 0
         and node["message"] == ""
         and node["unimplemented"] is False
         for node in nodes
@@ -648,8 +650,10 @@ def prepare_running_request_struct_collection(request, management_clients):
 
 def int64_value(value):
     assert (
-        isinstance(value, (int, np.integer)) and not isinstance(value, bool)
-        or isinstance(value, str) and re.fullmatch(r"-?[0-9]+", value)
+        isinstance(value, (int, np.integer))
+        and not isinstance(value, bool)
+        or isinstance(value, str)
+        and re.fullmatch(r"-?[0-9]+", value)
     ), f"Invalid Int64 value: {value!r}"
     result = int(value)
     assert -(2**63) <= result < 2**63, value
@@ -774,7 +778,9 @@ def assert_ranked_control(actual, baseline, vectors, invoke, control, *, descend
         expected_scores = [hit["distance"] for hit in expected]
         assert len(scores) == len(expected_scores) == TOPK
         assert np.isfinite(scores).all() and np.isfinite(expected_scores).all(), (
-            "Indexed Search returned a non-finite score", scores, expected_scores
+            "Indexed Search returned a non-finite score",
+            scores,
+            expected_scores,
         )
         assert scores == sorted(scores, reverse=descending)
         assert scores == pytest.approx(expected_scores)
