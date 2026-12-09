@@ -25,14 +25,15 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/flushcommon/syncmgr"
-	util2 "github.com/milvus-io/milvus/internal/flushcommon/util"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/etcd"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func TestMain(t *testing.M) {
@@ -96,19 +97,11 @@ func TestDataNode(t *testing.T) {
 		assert.NoError(t, err)
 		resp, err := emptyNode.getSystemInfoMetrics(context.TODO(), req)
 		assert.NoError(t, err)
-		assert.NotEmpty(t, resp)
-	})
-
-	t.Run("Test getSystemInfoMetrics with quotaMetric error", func(t *testing.T) {
-		emptyNode := &DataNode{}
-		emptyNode.SetSession(&sessionutil.Session{SessionRaw: sessionutil.SessionRaw{ServerID: 1}})
-
-		req, err := metricsinfo.ConstructRequestByMetricType(metricsinfo.SystemInfoMetrics)
-		assert.NoError(t, err)
-		util2.DeregisterRateCollector(metricsinfo.InsertConsumeThroughput)
-		resp, err := emptyNode.getSystemInfoMetrics(context.TODO(), req)
-		assert.Error(t, err)
-		assert.Empty(t, resp)
-		util2.RegisterRateCollector(metricsinfo.InsertConsumeThroughput)
+		var info metricsinfo.DataNodeInfos
+		require.NoError(t, metricsinfo.UnmarshalComponentInfos(resp, &info))
+		require.NotNil(t, info.QuotaMetrics)
+		assert.Equal(t, []metricsinfo.RateMetric{{Label: metricsinfo.InsertConsumeThroughput}, {Label: metricsinfo.DeleteConsumeThroughput}}, info.QuotaMetrics.Rms)
+		assert.Equal(t, metricsinfo.FlowGraphMetric{MinFlowGraphTt: typeutil.MaxTimestamp}, info.QuotaMetrics.Fgm)
+		assert.Equal(t, int64(1), info.QuotaMetrics.Effect.NodeID)
 	})
 }

@@ -273,9 +273,7 @@ func testStreamingReplay(t *testing.T) {
 			stream.EXPECT().Chan().Return((<-chan *msgstream.ConsumeMsgPack)(input))
 			stream.EXPECT().GetUnmarshalDispatcher().Return(adaptor.UnmashalerDispatcher)
 			stream.EXPECT().Close().Return()
-			factory := &msgstream.MockMqFactory{NewMsgStreamFunc: func(context.Context) (msgstream.MsgStream, error) {
-				return stream, nil
-			}}
+			factory := streamFactoryFunc(func(context.Context) (msgstream.MsgStream, error) { return stream, nil })
 			dispatcher, err := NewDispatcher(context.Background(), factory, 1, "pchannel_0", nil,
 				common.SubscriptionPositionEarliest, 0, false)
 			require.NoError(t, err)
