@@ -286,6 +286,7 @@ func (h *HandlersV2) executeDQL(ctx context.Context, c *gin.Context, anyReq any,
 	caller := c.Copy()
 	preparers := make([]proxy.ExecuteDQLPrepare, len(req.Requests))
 	schemas := make([]*schemapb.CollectionSchema, len(req.Requests))
+	outputFields := make([][]string, len(req.Requests))
 	for i, item := range req.Requests {
 		var operation map[string]stdjson.RawMessage
 		if err := stdjson.Unmarshal(item, &operation); err != nil {
@@ -298,6 +299,7 @@ func (h *HandlersV2) executeDQL(ctx context.Context, c *gin.Context, anyReq any,
 		preparers[i] = func(ctx context.Context) (*milvuspb.SearchRequest, error) {
 			request, schema, err := h.prepareExecuteDQLItem(ContextWithGin(ctx, caller.Copy()), search, dbName)
 			schemas[i] = schema
+			outputFields[i] = request.GetOutputFields()
 			return request, err
 		}
 	}
@@ -322,7 +324,7 @@ func (h *HandlersV2) executeDQL(ctx context.Context, c *gin.Context, anyReq any,
 		// Publishing a successful result also publishes its preparer's
 		// schema. Failed slots may still have a preparer unwinding.
 		if merr.Ok(result.GetStatus()) && result.GetSearch() != nil {
-			data[i] = renderExecuteDQLSearch(ctx, i, result.GetSearch(), allowJS, schemas[i], vectorEncoding)
+			data[i] = renderExecuteDQLSearch(ctx, i, result.GetSearch(), outputFields[i], allowJS, schemas[i], vectorEncoding)
 		} else {
 			data[i] = renderExecuteDQLItemFailure(result.GetStatus())
 		}
@@ -332,7 +334,7 @@ func (h *HandlersV2) executeDQL(ctx context.Context, c *gin.Context, anyReq any,
 	return merr.Success(), nil
 }
 
-func renderExecuteDQLSearch(ctx context.Context, index int, result *milvuspb.SearchResults, allowJS bool, schema *schemapb.CollectionSchema, encoding floatVectorEncoding) (item gin.H) {
+func renderExecuteDQLSearch(ctx context.Context, index int, result *milvuspb.SearchResults, outputFields []string, allowJS bool, schema *schemapb.CollectionSchema, encoding floatVectorEncoding) (item gin.H) {
 	defer func() {
 		if r := recover(); r != nil {
 			mlog.Error(ctx, "ExecuteDQL Search result formatting panicked", mlog.Int("itemIndex", index),
@@ -340,7 +342,7 @@ func renderExecuteDQLSearch(ctx context.Context, index int, result *milvuspb.Sea
 			item = renderExecuteDQLItemFailure(merr.Status(merr.ErrServiceInternal))
 		}
 	}()
-	search, _ := buildRESTSearchResponse(ctx, result, allowJS, schema, encoding)
+	search, _ := buildRESTSearchResponse(ctx, result, outputFields, allowJS, schema, encoding)
 	if search[HTTPReturnCode] != merr.Code(nil) {
 		return gin.H{HTTPReturnCode: search[HTTPReturnCode], HTTPReturnMessage: search[HTTPReturnMessage]}
 	}

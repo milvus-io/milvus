@@ -53,6 +53,9 @@ const (
 	VirtualColumnRank      = "$rank"
 	VirtualColumnSegID     = "$seg_id"
 	VirtualColumnSegOffset = "$seg_offset"
+	// VirtualColumnElementOffset is the offset of the matched element inside
+	// its array, in an element-level Search or Query.
+	VirtualColumnElementOffset = "$element_offset"
 )
 
 // VirtualColumnArgKind tells which argument form a virtual column carries.
@@ -243,7 +246,7 @@ func fillVirtualColumn(result *SelectItem, ctx *planparserv2.VirtualColumnContex
 		result.VirtualArgIndex = index
 	}
 	switch name {
-	case VirtualColumnSegID, VirtualColumnSegOffset:
+	case VirtualColumnSegID, VirtualColumnSegOffset, VirtualColumnElementOffset:
 		if result.VirtualArgKind != VirtualColumnNoArg {
 			return selectItemSyntaxError(name + " does not take an argument")
 		}
