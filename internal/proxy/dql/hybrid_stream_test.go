@@ -127,7 +127,7 @@ func TestHybridGroupStreamingCandidatesMatchBatch(t *testing.T) {
 							}
 							batch, err := segments.ReduceSearchOnQueryNode(context.Background(), workers, info)
 							require.NoError(t, err)
-							decoded, err := decodeSearchResults(context.Background(), []*internalpb.SearchResults{batch})
+							decoded, err := decodeSearchResults(context.Background(), []*internalpb.SearchResults{batch}, nq)
 							require.NoError(t, err)
 							require.Len(t, decoded, 1)
 							batchShards = append(batchShards, decoded[0])

@@ -88,6 +88,48 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
+func TestCoreInitWithEtcd(t *testing.T) {
+	// This fresh metadata store has no schema broadcasts to recover.
+	pending := mockey.Mock(broadcast.GetPendingSchemaFileResources).Return(nil).Build()
+	defer pending.UnPatch()
+	client := newIsolatedEtcdClient(t)
+	storageType := Params.CommonCfg.StorageType.SwapTempValue("local")
+	defer Params.CommonCfg.StorageType.SwapTempValue(storageType)
+	path := Params.LocalStorageCfg.Path.SwapTempValue(t.TempDir())
+	defer Params.LocalStorageCfg.Path.SwapTempValue(path)
+
+	core, err := NewCore(t.Context())
+	require.NoError(t, err)
+	defer core.cancel()
+	core.SetEtcdClient(client)
+	require.NoError(t, core.Init())
+	require.NotNil(t, core.scheduler)
+	require.NotNil(t, core.storage)
+	_, err = core.CollectionSource()
+	require.NoError(t, err)
+}
+
+func TestCoreInitStopsBeforeScheduling(t *testing.T) {
+	for failure, name := range []string{"ID allocator", "TSO allocator", "metadata"} {
+		t.Run(name, func(t *testing.T) {
+			core, err := NewCore(t.Context())
+			require.NoError(t, err)
+			defer core.cancel()
+			mockey.PatchConvey("propagate startup failure", t, func() {
+				for i, step := range []func(*Core, context.Context) error{(*Core).initIDAllocator, (*Core).initTSOAllocator, (*Core).initMetaTable} {
+					if i == failure {
+						mockey.Mock(step).Return(context.DeadlineExceeded).Build()
+						break
+					}
+					mockey.Mock(step).Return(nil).Build()
+				}
+				require.ErrorIs(t, core.initInternal(), context.DeadlineExceeded)
+				require.Nil(t, core.scheduler)
+			})
+		})
+	}
+}
+
 func TestIsCollectionDropped(t *testing.T) {
 	mockey.PatchConvey("only definitive lifecycle deletion releases publication obligations", t, func() {
 		var collection *model.Collection
@@ -335,7 +377,6 @@ func initStreamingSystemAndCore(t *testing.T) *Core {
 		}
 		return vchannels, nil
 	}).Maybe()
-	b.EXPECT().WaitUntilWALbasedDDLReady(mock.Anything).Return(nil).Maybe()
 	b.EXPECT().WaitUntilSchemaDropReady(mock.Anything).Return(nil).Maybe()
 	b.EXPECT().WatchChannelAssignments(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, callback balancer.WatchChannelAssignmentsCallback) error {
 		<-ctx.Done()
@@ -1038,7 +1079,6 @@ func TestRootCoord_AllocID(t *testing.T) {
 }
 
 func TestRootCoord_UpdateChannelTimeTick(t *testing.T) {
-	useStreamingBootstrap(t)
 	t.Run("not healthy", func(t *testing.T) {
 		ctx := context.Background()
 		c := newTestCore(withAbnormalCode())
@@ -1055,14 +1095,9 @@ func TestRootCoord_UpdateChannelTimeTick(t *testing.T) {
 		assert.NotEqual(t, commonpb.ErrorCode_Success, resp.GetErrorCode())
 	})
 
-	t.Run("invalid msg", func(t *testing.T) {
-		defer cleanTestEnv()
-
-		ticker := newRocksMqTtSynchronizer()
-
+	t.Run("legacy channel payload is ignored", func(t *testing.T) {
 		ctx := context.Background()
-		c := newTestCore(withHealthyCode(),
-			withTtSynchronizer(ticker))
+		c := newTestCore(withHealthyCode())
 
 		// the length of channel names & timestamps mismatch.
 		resp, err := c.UpdateChannelTimeTick(ctx, &internalpb.ChannelTimeTickMsg{
@@ -1073,22 +1108,16 @@ func TestRootCoord_UpdateChannelTimeTick(t *testing.T) {
 			Timestamps:   []uint64{},
 		})
 		assert.NoError(t, err)
-		assert.NotEqual(t, commonpb.ErrorCode_Success, resp.GetErrorCode())
+		assert.Equal(t, commonpb.ErrorCode_Success, resp.GetErrorCode())
 	})
 
 	t.Run("normal case", func(t *testing.T) {
-		defer cleanTestEnv()
-
 		source := int64(20220824)
 		ts := Timestamp(100)
 		defaultTs := Timestamp(101)
 
-		ticker := newRocksMqTtSynchronizer()
-		ticker.addSession(&sessionutil.Session{SessionRaw: sessionutil.SessionRaw{ServerID: source}})
-
 		ctx := context.Background()
-		c := newTestCore(withHealthyCode(),
-			withTtSynchronizer(ticker))
+		c := newTestCore(withHealthyCode())
 
 		resp, err := c.UpdateChannelTimeTick(ctx, &internalpb.ChannelTimeTickMsg{
 			Base: &commonpb.MsgBase{
@@ -1373,68 +1402,6 @@ func TestCore_Rbac(t *testing.T) {
 		assert.NoError(t, err)
 		assert.NotEqual(t, commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode())
 	}
-}
-
-func TestCore_sendMinDdlTsAsTt(t *testing.T) {
-	useStreamingBootstrap(t)
-	ticker := newRocksMqTtSynchronizer()
-	ddlManager := newMockDdlTsLockManager()
-	ddlManager.GetMinDdlTsFunc = func() Timestamp {
-		return 100
-	}
-	sched := newMockScheduler()
-	sched.GetMinDdlTsFunc = func() Timestamp {
-		return 100
-	}
-	c := newTestCore(
-		withTtSynchronizer(ticker),
-		withDdlTsLockManager(ddlManager),
-		withScheduler(sched))
-
-	c.UpdateStateCode(commonpb.StateCode_Healthy)
-
-	c.sendMinDdlTsAsTt() // no session.
-	ticker.addSession(&sessionutil.Session{SessionRaw: sessionutil.SessionRaw{ServerID: TestRootCoordID}})
-	c.sendMinDdlTsAsTt()
-	sched.GetMinDdlTsFunc = func() Timestamp {
-		return typeutil.ZeroTimestamp
-	}
-	c.sendMinDdlTsAsTt() // zero ts
-	sched.GetMinDdlTsFunc = func() Timestamp {
-		return typeutil.MaxTimestamp
-	}
-	ddlManager.GetMinDdlTsFunc = func() Timestamp {
-		return typeutil.MaxTimestamp
-	}
-	c.sendMinDdlTsAsTt()
-}
-
-func TestCore_startTimeTickLoop(t *testing.T) {
-	useStreamingBootstrap(t)
-	ticker := newRocksMqTtSynchronizer()
-	ticker.addSession(&sessionutil.Session{SessionRaw: sessionutil.SessionRaw{ServerID: TestRootCoordID}})
-	ddlManager := newMockDdlTsLockManager()
-	ddlManager.GetMinDdlTsFunc = func() Timestamp {
-		return 100
-	}
-	sched := newMockScheduler()
-	sched.GetMinDdlTsFunc = func() Timestamp {
-		return 100
-	}
-	c := newTestCore(
-		withTtSynchronizer(ticker),
-		withDdlTsLockManager(ddlManager),
-		withScheduler(sched))
-	ctx, cancel := context.WithCancel(context.Background())
-	c.ctx = ctx
-	paramtable.Get().Save(Params.ProxyCfg.TimeTickInterval.Key, "1")
-	c.wg.Add(1)
-	c.UpdateStateCode(commonpb.StateCode_Initializing)
-	go c.startTimeTickLoop()
-
-	time.Sleep(time.Millisecond * 4)
-	cancel()
-	c.wg.Wait()
 }
 
 // make sure the main functions work well when EnableActiveStandby=true

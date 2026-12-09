@@ -28,6 +28,7 @@ import (
 	"github.com/milvus-io/milvus/internal/pkindex/objstore"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/pkindexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
@@ -54,7 +55,7 @@ func initializePKIndexStore(ctx context.Context, timeout time.Duration, create f
 	}
 	if err != nil {
 		cancel(err)
-		return nil, pkindex.MarkRemote(storage.MapObjectStorageError("pkindex storage", err), "create pkindex chunk manager")
+		return nil, pkindex.MarkRemote(objectstorage.ToMilvusIoError("pkindex storage", err), "create pkindex chunk manager")
 	}
 	return objstore.New(cm), nil
 }

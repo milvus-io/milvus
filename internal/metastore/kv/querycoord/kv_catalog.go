@@ -1,21 +1,16 @@
 package querycoord
 
 import (
-	"bytes"
 	"context"
 	"fmt"
-	"io"
 
-	"github.com/klauspost/compress/zstd"
 	"github.com/samber/lo"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/metastore/kv/txn"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
-	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
-	"github.com/milvus-io/milvus/pkg/v3/util/compressor"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -27,8 +22,7 @@ const (
 	ReplicaMetaPrefixV1      = "queryCoord-ReplicaMeta"
 	ResourceGroupPrefix      = "queryCoord-ResourceGroup"
 
-	MetaOpsBatchSize       = 128
-	CollectionTargetPrefix = "queryCoord-Collection-Target"
+	MetaOpsBatchSize = 128
 )
 
 type Catalog struct {
@@ -312,65 +306,6 @@ func (s Catalog) ReleaseReplica(ctx context.Context, collection int64, replicas 
 	return s.cli.MultiRemove(ctx, keys)
 }
 
-func (s Catalog) SaveCollectionTargets(ctx context.Context, targets ...*querypb.CollectionTarget) error {
-	kvs := make(map[string]string)
-	for _, target := range targets {
-		k := encodeCollectionTargetKey(target.GetCollectionID())
-		v, err := proto.Marshal(target)
-		if err != nil {
-			return err
-		}
-
-		// only compress data when size is larger than 1MB
-		compressLevel := zstd.SpeedFastest
-		if len(v) > 1024*1024 {
-			compressLevel = zstd.SpeedBetterCompression
-		}
-		var compressed bytes.Buffer
-		compressor.ZstdCompress(bytes.NewReader(v), io.Writer(&compressed), zstd.WithEncoderLevel(compressLevel))
-		kvs[k] = compressed.String()
-	}
-
-	// to reduce the target size, we do compress before write to etcd
-	err := s.cli.MultiSave(ctx, kvs)
-	if err != nil {
-		return err
-	}
-	return nil
-}
-
-func (s Catalog) RemoveCollectionTarget(ctx context.Context, collectionID int64) error {
-	k := encodeCollectionTargetKey(collectionID)
-	return s.cli.Remove(ctx, k)
-}
-
-func (s Catalog) RemoveCollectionTargets(ctx context.Context) error {
-	return s.cli.RemoveWithPrefix(ctx, CollectionTargetPrefix)
-}
-
-func (s Catalog) GetCollectionTargets(ctx context.Context) (map[int64]*querypb.CollectionTarget, error) {
-	ret := make(map[int64]*querypb.CollectionTarget)
-	applyFn := func(key []byte, value []byte) error {
-		var decompressed bytes.Buffer
-		compressor.ZstdDecompress(bytes.NewReader(value), io.Writer(&decompressed))
-		target := &querypb.CollectionTarget{}
-		if err := proto.Unmarshal(decompressed.Bytes(), target); err != nil {
-			// recover target from meta is a optimize policy, skip when failure happens
-			mlog.Warn(ctx, "failed to unmarshal collection target", mlog.String("key", string(key)), mlog.Err(err))
-			return nil
-		}
-		ret[target.GetCollectionID()] = target
-		return nil
-	}
-
-	err := s.cli.WalkWithPrefix(ctx, CollectionTargetPrefix+"/", s.paginationSize, applyFn)
-	if err != nil {
-		return nil, err
-	}
-
-	return ret, nil
-}
-
 func EncodeCollectionLoadInfoKey(collection int64) string {
 	return fmt.Sprintf("%s/%d", CollectionLoadInfoPrefix, collection)
 }
@@ -393,8 +328,4 @@ func encodeCollectionReplicaPrefix(collection int64) string {
 
 func encodeResourceGroupKey(rgName string) string {
 	return fmt.Sprintf("%s/%s", ResourceGroupPrefix, rgName)
-}
-
-func encodeCollectionTargetKey(collection int64) string {
-	return fmt.Sprintf("%s/%d", CollectionTargetPrefix, collection)
 }

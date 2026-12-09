@@ -26,6 +26,7 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/server/v3/embed"
 	"go.etcd.io/etcd/server/v3/etcdserver/api/v3client"
 	"google.golang.org/protobuf/proto"
@@ -227,8 +228,8 @@ func TestDDLCallbacksAlterCollectionProperties(t *testing.T) {
 	require.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrParameterInvalid)
 }
 
-func TestCollectionAutoReleaseTTIPropertiesDDL(t *testing.T) {
-	// Keep the existing DDL fixture entirely on a private embedded etcd.
+func newIsolatedEtcdClient(t *testing.T) *clientv3.Client {
+	t.Helper()
 	endpoint := func() url.URL {
 		listener, err := net.Listen("tcp", "127.0.0.1:0")
 		require.NoError(t, err)
@@ -254,6 +255,11 @@ func TestCollectionAutoReleaseTTIPropertiesDDL(t *testing.T) {
 	}
 	client := v3client.New(server.Server)
 	t.Cleanup(func() { client.Close() })
+	return client
+}
+
+func TestCollectionAutoReleaseTTIPropertiesDDL(t *testing.T) {
+	client := newIsolatedEtcdClient(t)
 	getEtcd := mockey.Mock(kvfactory.GetEtcdAndPath).Return(client, "isolated-tti").Build()
 	t.Cleanup(func() { getEtcd.UnPatch() })
 	core := initStreamingSystemAndCore(t)
@@ -676,7 +682,6 @@ func TestDDLCallbacksAlterCollectionPropertiesDisableDynamicFieldWaitsForSchemaD
 
 	barrierErr := errors.New("proxy version barrier")
 	b := mock_balancer.NewMockBalancer(t)
-	b.EXPECT().WaitUntilWALbasedDDLReady(mock.Anything).Return(nil).Maybe()
 	b.EXPECT().WaitUntilSchemaDropReady(mock.Anything).Return(barrierErr).Once()
 	b.EXPECT().Close().Return().Maybe()
 	balance.ResetBalancer()

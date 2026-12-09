@@ -127,7 +127,7 @@ func (m *shardManagerImpl) FlushSegment(msg message.ImmutableFlushMessageV2) {
 
 // AssignSegment assigns a segment for a assign segment request.
 func (m *shardManagerImpl) AssignSegment(req *AssignSegmentRequest) (*AssignSegmentResult, error) {
-	results, err := m.AssignSegments([]*AssignSegmentRequest{req}, nil)
+	results, err := m.AssignSegments([]*AssignSegmentRequest{req})
 	if err != nil {
 		return nil, err
 	}
@@ -229,8 +229,8 @@ func (m *shardManagerImpl) AsyncFlushSegment(signal utils.SealSegmentSignal) {
 }
 
 // AssignSegments assigns one receiving-cluster segment per target partition.
-// No rows or bytes are charged until all targets pass admission and beforeCommit.
-func (m *shardManagerImpl) AssignSegments(requests []*AssignSegmentRequest, beforeCommit func([]int64) error) ([]*AssignSegmentResult, error) {
+// No rows or bytes are charged until all targets pass admission.
+func (m *shardManagerImpl) AssignSegments(requests []*AssignSegmentRequest) ([]*AssignSegmentResult, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	selected := make([]*segmentAllocManager, len(requests))
@@ -258,15 +258,6 @@ func (m *shardManagerImpl) AssignSegments(requests []*AssignSegmentRequest, befo
 	}
 	if waiting {
 		return nil, ErrWaitForNewSegment
-	}
-	if beforeCommit != nil {
-		segmentIDs := make([]int64, len(selected))
-		for index, segment := range selected {
-			segmentIDs[index] = segment.GetSegmentID()
-		}
-		if err := beforeCommit(segmentIDs); err != nil {
-			return nil, err
-		}
 	}
 	// A capacity crossing can trigger sealing inside accounting. Hold every
 	// Ack before that notification; failed accounting releases the entire set.

@@ -38,13 +38,13 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/mocks"
 	mockrootcoord "github.com/milvus-io/milvus/internal/rootcoord/mocks"
-	"github.com/milvus-io/milvus/internal/snapshotio"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	snapshotio "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -2390,7 +2390,6 @@ func TestPrepareMilvusTableSnapshotSchemaErrors(t *testing.T) {
 }
 
 func Test_createCollectionTask_Prepare(t *testing.T) {
-	useStreamingBootstrap(t)
 	initStreamingSystemAndCore(t)
 
 	paramtable.Init()
@@ -2524,14 +2523,10 @@ func Test_createCollectionTask_Prepare(t *testing.T) {
 	})
 
 	t.Run("normal case", func(t *testing.T) {
-		defer cleanTestEnv()
-
 		collectionName := funcutil.GenRandomStr()
 		field1 := funcutil.GenRandomStr()
 
-		ticker := newRocksMqTtSynchronizer()
-
-		core := newTestCore(withValidIDAllocator(), withTtSynchronizer(ticker), withMeta(meta))
+		core := newTestCore(withValidIDAllocator(), withMeta(meta))
 
 		schema := &schemapb.CollectionSchema{
 			Name:        collectionName,
@@ -2604,7 +2599,6 @@ func Test_createCollectionTask_Prepare(t *testing.T) {
 }
 
 func TestCreateCollectionTask_Prepare_WithProperty(t *testing.T) {
-	useStreamingBootstrap(t)
 	initStreamingSystemAndCore(t)
 
 	paramtable.Init()
@@ -2618,13 +2612,11 @@ func TestCreateCollectionTask_Prepare_WithProperty(t *testing.T) {
 		meta.EXPECT().GetGeneralCount(mock.Anything).Return(0).Once()
 		meta.EXPECT().DescribeAlias(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return("", errors.New("not found"))
 		meta.EXPECT().GetCollectionByName(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil, errors.New("not found"))
-		defer cleanTestEnv()
 
 		collectionName := funcutil.GenRandomStr()
 		field1 := funcutil.GenRandomStr()
 
-		ticker := newRocksMqTtSynchronizer()
-		core := newTestCore(withValidIDAllocator(), withTtSynchronizer(ticker), withMeta(meta))
+		core := newTestCore(withValidIDAllocator(), withMeta(meta))
 
 		schema := &schemapb.CollectionSchema{
 			Name:        collectionName,
@@ -2666,13 +2658,11 @@ func TestCreateCollectionTask_Prepare_WithProperty(t *testing.T) {
 		}, nil).Twice()
 		meta.EXPECT().GetAvailableCollectionCount(mock.Anything, util.DefaultDBID).Return(2, 2, true).Once()
 		meta.EXPECT().GetGeneralCount(mock.Anything).Return(0).Once()
-		defer cleanTestEnv()
 
 		collectionName := funcutil.GenRandomStr()
 		field1 := funcutil.GenRandomStr()
 
-		ticker := newRocksMqTtSynchronizer()
-		core := newTestCore(withValidIDAllocator(), withTtSynchronizer(ticker), withMeta(meta))
+		core := newTestCore(withValidIDAllocator(), withMeta(meta))
 
 		schema := &schemapb.CollectionSchema{
 			Name: collectionName,
@@ -2712,13 +2702,11 @@ func TestCreateCollectionTask_Prepare_WithProperty(t *testing.T) {
 		meta.EXPECT().GetGeneralCount(mock.Anything).Return(0).Once()
 		meta.EXPECT().DescribeAlias(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return("", errors.New("not found"))
 		meta.EXPECT().GetCollectionByName(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil, errors.New("not found"))
-		defer cleanTestEnv()
 
 		collectionName := funcutil.GenRandomStr()
 		field1 := funcutil.GenRandomStr()
 
-		ticker := newRocksMqTtSynchronizer()
-		core := newTestCore(withValidIDAllocator(), withTtSynchronizer(ticker), withMeta(meta))
+		core := newTestCore(withValidIDAllocator(), withMeta(meta))
 
 		schema := &schemapb.CollectionSchema{
 			Name:            collectionName,
@@ -2756,15 +2744,12 @@ func TestCreateCollectionTask_Prepare_WithProperty(t *testing.T) {
 }
 
 func Test_createCollectionTask_PartitionKey(t *testing.T) {
-	useStreamingBootstrap(t)
 	initStreamingSystemAndCore(t)
 
 	paramtable.Init()
-	defer cleanTestEnv()
 
 	collectionName := funcutil.GenRandomStr()
 	field1 := funcutil.GenRandomStr()
-	ticker := newRocksMqTtSynchronizer()
 
 	meta := mockrootcoord.NewIMetaTable(t)
 	meta.On("GetDatabaseByName",
@@ -2786,7 +2771,7 @@ func Test_createCollectionTask_PartitionKey(t *testing.T) {
 	paramtable.Get().Save(Params.QuotaConfig.MaxCollectionNumPerDB.Key, strconv.Itoa(math.MaxInt64))
 	defer paramtable.Get().Reset(Params.QuotaConfig.MaxCollectionNumPerDB.Key)
 
-	core := newTestCore(withValidIDAllocator(), withTtSynchronizer(ticker), withMeta(meta))
+	core := newTestCore(withValidIDAllocator(), withMeta(meta))
 
 	partitionKeyField := &schemapb.FieldSchema{
 		Name:           field1,

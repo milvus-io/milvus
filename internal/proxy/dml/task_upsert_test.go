@@ -22,6 +22,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"slices"
@@ -1307,8 +1308,13 @@ func TestUpsertDeleteMessageCipher(t *testing.T) {
 				require.Equal(t, int64(20), body.DeleteEffects[0].GetPartitionId())
 				require.Empty(t, body.Rows.Columns, "PK is stored independently")
 				if encrypted {
-					plain := &streamingmessage.UpsertMessageBody{}
-					require.Error(t, proto.Unmarshal(wire.Payload, plain), "encrypted WAL cannot expose either effect")
+					// Read the stored body without invoking the message decryptor.
+					props := maps.Clone(wire.Properties)
+					delete(props, "_ch")
+					cipherBody := streamingmessage.NewMutableMessageBeforeAppend(wire.Payload, props).Payload()
+					plain, err := fixture.Decrypt(cipherBody)
+					require.NoError(t, err)
+					require.Equal(t, restored.Payload(), plain)
 				}
 			}
 			if encrypted {

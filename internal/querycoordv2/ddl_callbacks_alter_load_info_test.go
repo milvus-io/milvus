@@ -196,7 +196,6 @@ func TestAlterLoadConfigV2AckCallbackUpdatesQViewsRuntime(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	meta.GlobalFailedLoadCache = meta.NewFailedLoadCache()
 	s := &Server{qviewsRuntime: runtime}
 
 	require.NoError(t, s.alterLoadConfigV2AckCallback(ctx, buildAlterLoadConfigBroadcastResult(100)))

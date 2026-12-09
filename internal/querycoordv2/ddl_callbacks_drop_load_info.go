@@ -21,7 +21,6 @@ import (
 
 	"github.com/cockroachdb/errors"
 
-	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -74,7 +73,6 @@ func (s *Server) dropLoadConfigV2AckCallback(ctx context.Context, result message
 	if err := s.qviewsRuntime.loadManager.ReleaseCollection(ctx, result.Message.Header()); err != nil {
 		return err
 	}
-	meta.GlobalFailedLoadCache.Remove(result.Message.Header().GetCollectionId())
 	// Broadcast owns the collection lock until this callback completes. Waiting
 	// here also serializes a subsequent load with the old replica's cleanup.
 	collectionID := result.Message.Header().GetCollectionId()

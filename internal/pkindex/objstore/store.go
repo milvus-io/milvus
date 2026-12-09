@@ -30,6 +30,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/pkindex"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -207,7 +208,7 @@ func markRead(err error, format string, args ...any) error {
 // markUnavailable adds context to a failure of the chunk manager or the object
 // storage, preserving permanent error categories.
 func markUnavailable(err error, format string, args ...any) error {
-	return pkindex.MarkRemote(storage.MapObjectStorageError("pkindex object", err), format, args...)
+	return pkindex.MarkRemote(objectstorage.ToMilvusIoError("pkindex object", err), format, args...)
 }
 
 // isNotFound reports whether err says that the object does not exist. The

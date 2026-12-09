@@ -69,7 +69,7 @@ func TestUpsertTxnSummaryRequiresEveryInsertedResult(t *testing.T) {
 
 func TestUpsertSummaryRejectsMalformedMetadataWithoutProgress(t *testing.T) {
 	base := message.NewUpsertMessageBuilderV2().WithVChannel("v1").WithIdempotencyKey("bad-metadata").WithHeader(&message.UpsertMessageHeader{}).WithBody(&message.UpsertMessageBody{}).MustBuildMutable()
-	raw := message.NewMutableMessageBeforeAppend([]byte{0xff}, base.Properties().ToRawMap()).WithTimeTick(100).WithLastConfirmed(rmq.NewRmqID(90)).IntoImmutableMessage(rmq.NewRmqID(100))
+	raw := message.WithTestMessageBody(base, []byte{0xff}).WithTimeTick(100).WithLastConfirmed(rmq.NewRmqID(90)).IntoImmutableMessage(rmq.NewRmqID(100))
 	_, _, _, err := insertResultOf(context.Background(), raw)
 	require.Error(t, err)
 	manager, _ := newTestManagerWithStore(t)

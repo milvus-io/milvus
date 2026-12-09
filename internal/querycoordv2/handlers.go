@@ -20,18 +20,14 @@ import (
 	"context"
 	"sync"
 
-	"github.com/samber/lo"
 	"github.com/tidwall/gjson"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/json"
-	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
 	"github.com/milvus-io/milvus/internal/querycoordv2/session"
-	"github.com/milvus-io/milvus/internal/querycoordv2/utils"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
-	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
@@ -39,33 +35,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/uniquegenerator"
 )
-
-func (s *Server) getCollectionSegmentInfo(ctx context.Context, collection int64) []*querypb.SegmentInfo {
-	segments := s.dist.SegmentDistManager.GetByFilter(meta.WithCollectionID(collection))
-	currentTargetSegmentsMap := s.targetMgr.GetSealedSegmentsByCollection(ctx, collection, meta.CurrentTarget)
-	infos := make(map[int64]*querypb.SegmentInfo)
-	for _, segment := range segments {
-		if _, existCurrentTarget := currentTargetSegmentsMap[segment.GetID()]; !existCurrentTarget {
-			// if one segment exists in distMap but doesn't exist in currentTargetMap
-			// in order to guarantee that get segment request launched by sdk could get
-			// consistent result, for example
-			// sdk insert three segments:A, B, D, then A + B----compact--> C
-			// In this scenario, we promise that clients see either 2 segments(C,D) or 3 segments(A, B, D)
-			// rather than 4 segments(A, B, C, D), in which query nodes are loading C but have completed loading process
-			mlog.Info(context.TODO(), "filtered segment being in the intermediate status",
-				mlog.Int64("segmentID", segment.GetID()))
-			continue
-		}
-		info, ok := infos[segment.GetID()]
-		if !ok {
-			info = &querypb.SegmentInfo{}
-			infos[segment.GetID()] = info
-		}
-		utils.MergeMetaSegmentIntoSegmentInfo(info, segment)
-	}
-
-	return lo.Values(infos)
-}
 
 func getMetrics[T any](ctx context.Context, s *Server, req *milvuspb.GetMetricsRequest) ([]T, error) {
 	var metrics []T
@@ -127,14 +96,7 @@ func (s *Server) getSegmentsJSON(ctx context.Context, req *milvuspb.GetMetricsRe
 	}
 
 	if in == metricsinfo.MetricsRequestParamsInQC {
-		collectionID := metricsinfo.GetCollectionIDFromRequest(jsonReq)
-		filteredSegments := s.dist.SegmentDistManager.GetSegmentDist(collectionID)
-		bs, err := json.Marshal(filteredSegments)
-		if err != nil {
-			mlog.Warn(context.TODO(), "marshal segment value failed", mlog.Int64("collectionID", collectionID), mlog.String("err", err.Error()))
-			return "", nil
-		}
-		return string(bs), nil
+		return "null", nil
 	}
 	return "", merr.WrapErrParameterInvalidMsg("invalid param value in=[%s], it should be qc or qn", in)
 }

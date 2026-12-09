@@ -30,9 +30,8 @@ var errDisposed = errors.New("client is disposed")
 
 // NodeInfo contains node base info
 type NodeInfo struct {
-	NodeID   int64
-	Address  string
-	IsLegacy bool
+	NodeID  int64
+	Address string
 }
 
 // Session contains session info of a node

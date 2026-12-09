@@ -59,11 +59,7 @@ func TestDispatcher(t *testing.T) {
 		ms := msgstream.NewMockMsgStream(t)
 		ms.EXPECT().AsConsumer(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(errors.New("mock error"))
 		ms.EXPECT().Close().Return()
-		factory := &msgstream.MockMqFactory{
-			NewMsgStreamFunc: func(ctx context.Context) (msgstream.MsgStream, error) {
-				return ms, nil
-			},
-		}
+		factory := streamFactoryFunc(func(context.Context) (msgstream.MsgStream, error) { return ms, nil })
 		d, err := NewDispatcher(ctx, factory, time.Now().UnixNano(), "mock_pchannel_0",
 			nil, common.SubscriptionPositionEarliest, 0, false)
 

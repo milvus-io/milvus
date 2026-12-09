@@ -3936,7 +3936,7 @@ func TestSnapshotExportManager_ExecutesAndPublishesDurableResult(t *testing.T) {
 	}}
 	clearSegmentNonInsertFiles(snapshot.Segments[0])
 
-	copier := newSnapshotExporterCopierMock(t, func(copyCtx context.Context, _, src, _, dst string) error {
+	targetStore := newSnapshotExporterStoreMock(t, func(copyCtx context.Context, _, src, _, dst string) error {
 		data, err := sourceCM.Read(copyCtx, src)
 		if err != nil {
 			return err
@@ -3947,7 +3947,7 @@ func TestSnapshotExportManager_ExecutesAndPublishesDurableResult(t *testing.T) {
 		ForeignBucket:        "target-bucket",
 		ForeignCM:            targetCM,
 		ForeignStorageConfig: &indexpb.StorageConfig{},
-		Copier:               copier,
+		TargetStore:          targetStore,
 	}, nil).Build()
 	defer mockResolve.UnPatch()
 	mockRead := mockey.Mock((*Manager).ReadSnapshotData).Return(snapshot, nil).Build()
@@ -4046,7 +4046,7 @@ func TestSnapshotExportManager_ReplaysGenerationAfterWorkerLoss(t *testing.T) {
 	var phase atomic.Int32
 	var firstPhaseCalls atomic.Int32
 	var recoveryCalls atomic.Int32
-	targetStore := newSnapshotExporterCopierMock(t, func(copyCtx context.Context, _, src, _, dst string) error {
+	targetStore := newSnapshotExporterStoreMock(t, func(copyCtx context.Context, _, src, _, dst string) error {
 		if phase.Load() == 0 {
 			if firstPhaseCalls.Add(1) == 1 {
 				data, err := sourceCM.Read(copyCtx, src)
@@ -4074,7 +4074,7 @@ func TestSnapshotExportManager_ReplaysGenerationAfterWorkerLoss(t *testing.T) {
 		ForeignBucket:        "target-bucket",
 		ForeignCM:            targetCM,
 		ForeignStorageConfig: &indexpb.StorageConfig{},
-		Copier:               targetStore,
+		TargetStore:          targetStore,
 	}, nil).Build().UnPatch()
 	defer mockey.Mock((*Manager).ReadSnapshotData).Return(snapshot, nil).Build().UnPatch()
 
@@ -4312,7 +4312,7 @@ func TestSnapshotExportManager_TimeoutStopsLateCopyCheckpoint(t *testing.T) {
 
 	copyStarted := make(chan struct{})
 	releaseCopy := make(chan struct{})
-	copier := newSnapshotExporterCopierMock(t, func(_ context.Context, _, src, _, dst string) error {
+	targetStore := newSnapshotExporterStoreMock(t, func(_ context.Context, _, src, _, dst string) error {
 		if src == sourcePath {
 			close(copyStarted)
 			<-releaseCopy
@@ -4327,7 +4327,7 @@ func TestSnapshotExportManager_TimeoutStopsLateCopyCheckpoint(t *testing.T) {
 		ForeignBucket:        "target-bucket",
 		ForeignCM:            targetCM,
 		ForeignStorageConfig: &indexpb.StorageConfig{},
-		Copier:               copier,
+		TargetStore:          targetStore,
 	}, nil).Build()
 	defer mockResolve.UnPatch()
 	mockRead := mockey.Mock((*Manager).ReadSnapshotData).Return(snapshot, nil).Build()

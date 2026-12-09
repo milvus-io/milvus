@@ -116,7 +116,7 @@ type mixCoordImpl struct {
 
 func NewMixCoordServer(c context.Context, factory dependency.Factory) (*mixCoordImpl, error) {
 	ctx, cancel := context.WithCancel(c) //nolint:gosec // cancel is stored below and called in Stop
-	rootCoordServer, _ := rootcoord.NewCore(ctx, factory)
+	rootCoordServer, _ := rootcoord.NewCore(ctx)
 	queryCoordServer, _ := querycoordv2.NewQueryCoord(c)
 
 	recoveryBarrier := newRecoveryBarrier()
