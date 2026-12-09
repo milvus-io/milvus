@@ -21,6 +21,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/util"
+	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -34,6 +35,19 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
+
+type replicaQueryRetention struct {
+	local     vchannel.QueryRetention
+	publisher *replica.Publisher
+}
+
+func (r replicaQueryRetention) OldestDataVersion(vc string) (qviews.DataVersion, bool) {
+	oldest, ok := r.local.OldestDataVersion(vc)
+	if pending, found := r.publisher.PendingSealVersion(vc); found && (!ok || oldest.GT(pending)) {
+		return pending, true
+	}
+	return oldest, ok
+}
 
 var _ wal.Opener = (*openerAdaptorImpl)(nil)
 
@@ -311,7 +325,7 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 	}
 	var retention vchannel.QueryRetention
 	if readSide != nil {
-		retention = readSide.readQueries
+		retention = replicaQueryRetention{local: readSide.readQueries, publisher: roWAL.replicaPublisher}
 	}
 	opts := []recovery.RecoveryStorageOption{
 		recovery.WithWriterCatalog(catalog),

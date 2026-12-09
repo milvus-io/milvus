@@ -864,3 +864,20 @@ func (m *Manager) prepareReady(ctx context.Context, key qviews.QueryViewKey, onR
 	m.mu.Unlock()
 	return m.prepareViewRef(ctx, key, ref, runtime, onReady)
 }
+
+func TestFailedCaptureRetainsRequiredShardVersionUntilRetry(t *testing.T) {
+	scheduler := &capturedNodeScheduler{}
+	dispatcher := NewDispatcher(1)
+	defer dispatcher.Close()
+	manager := NewManager(Config{Scheduler: scheduler, Dispatcher: dispatcher, CaptureView: func(context.Context, *viewpb.QueryViewMeta, func(walview.VChannelWALView)) error {
+		return io.ErrUnexpectedEOF
+	}})
+	defer manager.Close()
+	meta, key := testManagerQueryViewMetaAndKey(13)
+	meta.RequiredStreamingVersion = 10
+	manager.AcquireLocked(snview.AcquireResource{Key: key, Meta: meta}, nil)
+	require.True(t, errors.Is(scheduler.task.Execute(t.Context()), nodescheduler.ErrDelay))
+	floor, ok := manager.OldestDataVersion()
+	require.True(t, ok)
+	require.EqualValues(t, 10, floor.StreamingVersion)
+}

@@ -55,11 +55,13 @@ type Manager struct {
 	dispatcher       *Dispatcher
 	loadInfoProvider LoadInfoProvider
 
-	refs    map[qviews.QueryViewKey]queryViewRef
-	runtime *QueryRuntime
-	task    *scheduledBuild
-	err     error
-	closed  bool
+	refs             map[qviews.QueryViewKey]queryViewRef
+	runtime          *QueryRuntime
+	buildDataVersion qviews.DataVersion
+	hasBuildVersion  bool
+	task             *scheduledBuild
+	err              error
+	closed           bool
 	// Admission watermark, distinct from the minimum retained reclamation version.
 	latestDataVersion qviews.DataVersion
 }
@@ -302,7 +304,18 @@ func (m *Manager) OldestDataVersion() (qviews.DataVersion, bool) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return minQueryViewDataVersion(m.refs)
+	oldest, ok := minQueryViewDataVersion(m.refs)
+	if !ok {
+		return qviews.DataVersion{}, false
+	}
+	if m.runtime != nil {
+		if covered, found := m.runtime.CoveredDataVersion(); found && oldest.GT(covered) {
+			oldest = covered
+		}
+	} else if m.task != nil && m.hasBuildVersion && oldest.GT(m.buildDataVersion) {
+		oldest = m.buildDataVersion
+	}
+	return oldest, true
 }
 
 func (m *Manager) Close() {
@@ -349,6 +362,7 @@ func (m *Manager) startBuildLocked(meta *viewpb.QueryViewMeta, build ViewBuilder
 			return false
 		}
 		runtime = newQueryRuntime(m.dispatcher, m.newModules()...)
+		runtime.coveredVersion = view.CoveredDataVersion
 		m.runtime = runtime
 	}
 	if m.scheduler == nil {
@@ -377,6 +391,8 @@ func (m *Manager) startBuildLocked(meta *viewpb.QueryViewMeta, build ViewBuilder
 				}
 				view = captured
 				runtime = newQueryRuntime(m.dispatcher, m.newModules()...)
+				runtime.coveredVersion = captured.CoveredDataVersion
+				m.hasBuildVersion = false
 				m.runtime = runtime
 			}
 			m.mu.Lock()
@@ -385,6 +401,12 @@ func (m *Manager) startBuildLocked(meta *viewpb.QueryViewMeta, build ViewBuilder
 				return nil, context.Canceled
 			}
 			target := m.oldestQueryViewLocked()
+			m.buildDataVersion = qviews.FromProtoDataVersion(target.meta.GetVersion().GetDataVersion())
+			required := qviews.DataVersion{StreamingVersion: target.meta.GetRequiredStreamingVersion()}
+			if m.captureView != nil && m.buildDataVersion.GT(required) {
+				m.buildDataVersion = required
+			}
+			m.hasBuildVersion = true
 			m.mu.Unlock()
 			if m.captureView != nil {
 				if target.checkAssignments != nil {
@@ -503,6 +525,7 @@ func (m *Manager) finishBuild(task *scheduledBuild) {
 		return
 	}
 	m.task = nil
+	m.hasBuildVersion = false
 	if err != nil {
 		m.err = err
 		failedRuntime, m.runtime = m.runtime, nil
@@ -672,6 +695,7 @@ func (m *Manager) takeRuntimeLocked() (*QueryRuntime, *scheduledBuild) {
 	runtime, task := m.runtime, m.task
 	m.runtime = nil
 	m.task = nil
+	m.hasBuildVersion = false
 	m.err = nil
 	return runtime, task
 }

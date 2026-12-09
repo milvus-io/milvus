@@ -201,13 +201,17 @@ func (q *ReplicaQueries) Release(req snview.ReleaseResource) {
 	// Serialize unregister/register of the same key. Release schedules cleanup
 	// and the callback outside the manager lock.
 	ch.resources.Release(req)
+	q.notifySegmentCleanupLocked(req.Key.ShardID.VChannel)
+	q.retryAdmissionLocked(ch)
+	q.mu.Unlock()
+}
+
+func (q *ReplicaQueries) notifySegmentCleanupLocked(vc string) {
 	if q.recovery != nil {
-		if module := q.recovery.Module(req.Key.ShardID.VChannel); module != nil {
+		if module := q.recovery.Module(vc); module != nil {
 			module.runtime.Notifier.NotifyModuleUpdated(moduleapi.ModuleNameSegment)
 		}
 	}
-	q.retryAdmissionLocked(ch)
-	q.mu.Unlock()
 }
 
 func (q *ReplicaQueries) Close() {
@@ -320,6 +324,7 @@ func (q *ReplicaQueries) capture(ctx context.Context, meta *viewpb.QueryViewMeta
 	view.TransformLogStream = walsummary.NewQuerySnapshot(store, manifest, tail, q.through)
 	var covered atomic.Int64
 	covered.Store(meta.RequiredStreamingVersion)
+	view.CoveredDataVersion = func() (qviews.DataVersion, bool) { return qviews.DataVersion{StreamingVersion: covered.Load()}, true }
 	view.SyncShardAssignments = func(ctx context.Context, required int64, enqueue func(walview.VChannelResourceEvent) bool) error {
 		return q.syncAssignments(ctx, meta.Vchannel, &covered, required, enqueue)
 	}
@@ -341,6 +346,14 @@ func (q *ReplicaQueries) syncAssignments(ctx context.Context, vc string, covered
 	if err != nil {
 		return err
 	}
+	var advanced bool
+	defer func() {
+		if advanced {
+			q.mu.Lock()
+			q.notifySegmentCleanupLocked(vc)
+			q.mu.Unlock()
+		}
+	}()
 	var frontier uint64
 	for _, s := range assignments {
 		if s.Vchannel == vc && s.SealedAtDataVersion != nil && s.SealedAtDataVersion.StreamingVersion <= required {
@@ -365,6 +378,7 @@ func (q *ReplicaQueries) syncAssignments(ctx context.Context, vc string, covered
 		}
 	}
 	covered.Store(required)
+	advanced = true
 	return nil
 }
 

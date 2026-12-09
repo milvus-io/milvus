@@ -31,6 +31,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/redo"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/shards"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
@@ -695,4 +696,44 @@ func claimTestWriter(t *testing.T, c metastore.StreamingNodeCataLog, ch string, 
 	writer, err := c.ClaimRecoveryWriter(t.Context(), ch, term)
 	require.NoError(t, err)
 	return writer
+}
+
+func TestReplicaRetentionWaitsForRemoteSeals(t *testing.T) {
+	local := vchannel.NewReplicaQueries(t.Context(), "p", replica.NewBuffer(10), 10)
+	defer local.Close()
+	publisher := replica.NewPublisher(nil)
+	r := replicaQueryRetention{local: local, publisher: publisher}
+	_, ok := r.OldestDataVersion("v1")
+	require.False(t, ok)
+	publisher.SetMembers(&streamingpb.WALReplicaTopology{WriterReplicaId: 1, Members: []*streamingpb.WALReplicaPlacement{{WalReplicaId: 1}, {WalReplicaId: 2}}}, true)
+	view := newQueryShutdownTestView("v1", 1, viewpb.QueryViewState_QueryViewStatePreparing)
+	view.Meta.Version.DataVersion.StreamingVersion = 13
+	view.Meta.RequiredStreamingVersion = 13
+	publisher.PublishView(view, view.Meta.State)
+	localFloor := qviews.DataVersion{StreamingVersion: 13}
+	defer mockey.Mock((*vchannel.ReplicaQueries).OldestDataVersion).Return(localFloor, true).Build().UnPatch()
+	floor, ok := r.OldestDataVersion("v1")
+	require.True(t, ok)
+	require.Zero(t, floor)
+	seal := &viewpb.DataVersion{StreamingVersion: 11}
+	writer, err := vchannel.NewPChannelRecoveryManager(vchannel.PChannelManagerConfig{
+		PChannel: "p", QueryRetention: r,
+		VChannelMetas: map[string]*streamingpb.VChannelMeta{"v1": {Vchannel: "v1", State: streamingpb.VChannelState_VCHANNEL_STATE_NORMAL, SegmentDataVersionSummary: seal, CollectionInfo: &streamingpb.CollectionInfoOfVChannel{CollectionId: 1}}},
+		Segments:      map[int64]*streamingpb.SegmentAssignmentMeta{100: {SegmentId: 100, Vchannel: "v1", CollectionId: 1, PartitionId: 10, CheckpointTimeTick: 20, State: streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_TOMBSTONED, SealedAtDataVersion: seal}},
+	})
+	require.NoError(t, err)
+	defer writer.Close()
+	cleanup := moduleapi.CleanupContext{Replicated: true, PhysicalTimeTick: 50, ReplayFloor: 50}
+	require.Empty(t, writer.ConsumeCleanupSnapshots(cleanup), "RO catching up from 10 to 13 still needs the seal at 11")
+	sub, _, err := publisher.Subscribe(2)
+	require.NoError(t, err)
+	key := viewKey(view)
+	sub.Report(&streamingpb.WALQueryViewReport{View: &viewpb.QueryViewKey{Shard: key.ShardID.IntoProto(), Version: key.QueryViewVersion.IntoProto()}, LocalState: viewpb.QueryViewState_QueryViewStateReady})
+	floor, ok = r.OldestDataVersion("v1")
+	require.True(t, ok)
+	require.Equal(t, localFloor, floor)
+	deletes := writer.ConsumeCleanupSnapshots(cleanup)
+	require.Len(t, deletes, 1)
+	require.Equal(t, moduleapi.SnapshotOpDelete, deletes[0].Op())
+	require.EqualValues(t, 100, deletes[0].Key().SegmentID)
 }

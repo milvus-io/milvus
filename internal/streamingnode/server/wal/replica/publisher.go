@@ -182,8 +182,41 @@ func (s *Subscription) Report(report *streamingpb.WALQueryViewReport) {
 	key := qviews.QueryViewKey{ShardID: qviews.FromProtoShardID(report.View.Shard), QueryViewVersion: qviews.FromProtoQueryViewVersion(report.View.Version)}
 	if p.views[key] != nil && s.reports[key] != report.LocalState {
 		s.reports[key] = report.LocalState
+		if sealSyncComplete(report.LocalState) {
+			p.notifyCleanupLocked()
+		}
 		p.notifyReportsLocked()
 	}
+}
+
+func sealSyncComplete(state viewpb.QueryViewState) bool {
+	return state == viewpb.QueryViewState_QueryViewStateReady || state == viewpb.QueryViewState_QueryViewStateUp
+}
+
+// PendingSealVersion protects the entire catch-up range. Reports identify a
+// ready view, but do not carry the previous covered version of a reused runtime.
+func (p *Publisher) PendingSealVersion(vchannel string) (qviews.DataVersion, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.members) == 0 {
+		return qviews.DataVersion{}, false
+	}
+	for key, view := range p.views {
+		meta := view.Meta
+		if key.ShardID.VChannel != vchannel || meta.RequiredStreamingVersion <= 0 ||
+			(meta.State != viewpb.QueryViewState_QueryViewStatePreparing && meta.State != viewpb.QueryViewState_QueryViewStateUp) {
+			continue
+		}
+		if !p.confirmed {
+			return qviews.DataVersion{}, true
+		}
+		for id := range p.members {
+			if sub := p.subscriptions[id]; sub == nil || !sealSyncComplete(sub.reports[key]) {
+				return qviews.DataVersion{}, true
+			}
+		}
+	}
+	return qviews.DataVersion{}, false
 }
 
 func (s *Subscription) ReportFloor(floor uint64) {

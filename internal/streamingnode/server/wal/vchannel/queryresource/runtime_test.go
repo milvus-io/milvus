@@ -267,3 +267,16 @@ func TestQueryRuntimeCancelBlockedObserver(t *testing.T) {
 	}
 	require.Len(t, runtime.pending, 1)
 }
+
+func TestCanceledInitializationKeepsCapturedWatermark(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	runtime := NewQueryRuntime()
+	defer runtime.Close()
+	covered := qviews.DataVersion{StreamingVersion: 10}
+	view := walview.VChannelWALView{CoveredDataVersion: func() (qviews.DataVersion, bool) { return covered, true }}
+	require.ErrorIs(t, runtime.Initialize(ctx, view), context.Canceled)
+	floor, ok := runtime.CoveredDataVersion()
+	require.True(t, ok)
+	require.Equal(t, covered, floor)
+}

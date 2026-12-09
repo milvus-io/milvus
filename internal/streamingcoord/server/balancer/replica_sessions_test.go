@@ -165,6 +165,19 @@ func TestBalanceReplicatedWALSessions(t *testing.T) {
 		catalog := catalogkv.NewCataLog(meta)
 		require.NoError(t, catalog.SaveVersion(t.Context(), &streamingpb.StreamingVersion{Version: channel.StreamingVersion300}))
 		topologies := catalogkv.NewReplicaTopologyCatalog(meta)
+		require.NoError(t, topologies.Save(t.Context(), nil, &streamingpb.WALReplicaTopology{Pchannel: "z-closed", Revision: 1, WriterTerm: 1}))
+		var failSave, failReload atomic.Bool
+		var reloadAttempts atomic.Int64
+		mockey.Mock((*catalogkv.ReplicaTopologyCatalog).Save).When(func(_ *catalogkv.ReplicaTopologyCatalog, _ context.Context, _, next *streamingpb.WALReplicaTopology) bool {
+			return failSave.Load() && next.Pchannel == "r"
+		}).Return(context.DeadlineExceeded).Build()
+		mockey.Mock((*catalogkv.ReplicaTopologyCatalog).List).When(func(_ *catalogkv.ReplicaTopologyCatalog, _ context.Context) bool {
+			if failReload.Load() {
+				reloadAttempts.Add(1)
+				return true
+			}
+			return false
+		}).Return(nil, context.DeadlineExceeded).Build()
 		nodes := &balanceNodes{groups: map[int64]string{1: "primary", 2: "reader"}, allowReports: make(chan struct{}), firstSync: make(chan struct{}), notify: make(chan struct{})}
 		mockey.Mock(idalloc.NewIDAllocator).Return(&balanceIDs{}).Build()
 		mockey.Mock((*manager.WALReplicaClient).Sync).To(func(_ *manager.WALReplicaClient, ctx context.Context, id int64) (streamingpb.StreamingNodeWALReplicaService_SyncWALReplicasClient, error) {
@@ -172,6 +185,11 @@ func TestBalanceReplicatedWALSessions(t *testing.T) {
 		}).Build()
 		resource.InitForTest(resource.OptETCD(client), resource.OptSession(&registeredSession{&balanceTestSession{list: nodes.sessions}}), resource.OptStreamingCatalog(catalog), resource.OptTopologyCatalog(topologies), resource.OptMixCoordClient(syncutil.NewFuture[coretypes.MixCoordClient]()), resource.OptStreamingManagerClient(nodes))
 		provider := newStaticChannelProvider("p")
+		failReload.Store(true)
+		_, err := balancer.RecoverBalancer(t.Context(), provider)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		failReload.Store(false)
+		reloadAttempts.Store(0)
 		b, err := balancer.RecoverBalancer(t.Context(), provider)
 		require.NoError(t, err)
 		defer b.Close()
@@ -209,12 +227,49 @@ func TestBalanceReplicatedWALSessions(t *testing.T) {
 		// The first writer is already advertised. Pass a balance round while its report is held.
 		require.NoError(t, b.Trigger(t.Context()))
 		require.NoError(t, b.Trigger(t.Context()))
-		_, ok := b.GetLatestWALLocated(t.Context(), "p")
-		require.False(t, ok, "an advertisement cannot confirm the writer")
+		assignment, err := b.GetLatestChannelAssignment()
+		require.NoError(t, err)
+		for _, rel := range assignment.Relations {
+			require.NotEqual(t, "p", rel.Channel.Name)
+		}
+		writerID, ok := b.GetLatestWALLocated(t.Context(), "p")
+		require.True(t, ok)
+		require.EqualValues(t, 1, writerID)
+		closedID, ok := b.GetLatestWALLocated(t.Context(), "z-closed")
+		require.False(t, ok)
+		require.Zero(t, closedID)
 		close(nodes.allowReports)
 		first := wait("p", 1)
 		require.Len(t, first.Members, 2)
-		provider.ch <- []string{"q"}
+		// q persists before r fails. Until List recovers, keep p's confirmed
+		// route and authorize q without broadcasting the partial plan.
+		failReload.Store(true)
+		failSave.Store(true)
+		provider.ch <- []string{"q", "r"}
+		require.Eventually(t, func() bool {
+			_ = b.Trigger(t.Context())
+			return reloadAttempts.Load() > 0
+		}, 10*time.Second, 20*time.Millisecond)
+		assignment, err = b.GetLatestChannelAssignment()
+		require.NoError(t, err)
+		var oldRoute bool
+		for _, rel := range assignment.Relations {
+			if rel.Channel.Name == "p" {
+				oldRoute = rel.Node.ServerID == 1 && rel.Channel.Term == first.WriterTerm
+			}
+			require.NotEqual(t, "q", rel.Channel.Name)
+		}
+		require.True(t, oldRoute)
+		id, ok := b.GetLatestWALLocated(t.Context(), "q")
+		require.True(t, ok)
+		require.EqualValues(t, 1, id)
+		failSave.Store(false)
+		failReload.Store(false)
+		require.Equal(t, first.Revision, wait("p", 1).Revision)
+		id, ok = b.GetLatestWALLocated(t.Context(), "p")
+		require.True(t, ok)
+		require.EqualValues(t, 1, id)
+		wait("r", 1)
 		wait("q", 1)
 		// The health probe can fall back while the preferred group's writer
 		// still has a live Session. Keep both WAL replica identities.

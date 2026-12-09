@@ -237,6 +237,14 @@ func (m *PChannelRecoveryManager) Module(vchannel string) *VChannelRecoveryModul
 	return module
 }
 
+// RequestPersistAllThrough drains replayed data before the first migration checkpoint.
+func (m *PChannelRecoveryManager) RequestPersistAllThrough(targetTimeTick uint64) {
+	m.modules.Range(func(_ string, module *VChannelRecoveryModule) bool {
+		module.RequestPersistThrough(targetTimeTick)
+		return true
+	})
+}
+
 // RequestPersistThrough schedules persistence for buffered data of one
 // VChannel through targetTimeTick.
 func (m *PChannelRecoveryManager) RequestPersistThrough(vchannel string, targetTimeTick uint64) {

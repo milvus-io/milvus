@@ -9,9 +9,11 @@ import (
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	sncatalog "github.com/milvus-io/milvus/internal/metastore/kv/streamingnode"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
@@ -21,6 +23,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walsummary"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walview"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -811,4 +814,113 @@ func TestPinnedReplicaTailRetainsSegmentTombstone(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, tail)
 	check(tail)
+}
+
+func TestReplicaSealRetentionDuringCaptureAndRuntimeReuse(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		inFlight bool
+		target   int64
+	}{
+		{"reused runtime", false, 11}, {"in-flight capture", true, 11}, {"skipped versions", false, 13},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			catalog := sncatalog.NewCataLog(nil)
+			cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+			resource.InitForTest(t, resource.OptStreamingNodeCatalog(catalog), resource.OptChunkManager(cm))
+			vc := restoreSchemaTestMeta()
+			growing := &streamingpb.SegmentAssignmentMeta{Vchannel: "v1", CollectionId: 1, PartitionId: 10, SegmentId: 100, CheckpointTimeTick: 30, State: streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_GROWING}
+			sealed := proto.CloneOf(growing)
+			sealed.State = streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_TOMBSTONED
+			sealed.SealedAtDataVersion = &viewpb.DataVersion{StreamingVersion: 11}
+			defer mockey.Mock(mockey.GetMethod(catalog, "ListVChannel")).Return([]*streamingpb.VChannelMeta{vc}, nil).Build().UnPatch()
+			gate, cancel := context.WithCancel(t.Context())
+			var reads atomic.Int64
+			defer mockey.Mock(mockey.GetMethod(catalog, "ListSegmentAssignment")).To(func(ctx context.Context, _ string) ([]*streamingpb.SegmentAssignmentMeta, error) {
+				if reads.Add(1) == 1 {
+					return []*streamingpb.SegmentAssignmentMeta{growing}, nil
+				}
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-gate.Done():
+				}
+				return []*streamingpb.SegmentAssignmentMeta{sealed}, nil
+			}).Build().UnPatch()
+			q := NewReplicaQueries(t.Context(), "p", replica.NewBuffer(30), 30)
+			defer q.Close()
+			defer cancel()
+			captured := make(chan struct{})
+			installGate, installNow := context.WithCancel(t.Context())
+			defer installNow()
+			mgr := queryresource.NewManager(queryresource.Config{
+				Dispatcher: q.dispatch, Scheduler: nodescheduler.Get(),
+				Builders: []queryresource.QueryRuntimeModuleBuilder{nil},
+				CaptureView: func(ctx context.Context, meta *viewpb.QueryViewMeta, install func(walview.VChannelWALView)) error {
+					return q.capture(ctx, meta, func(v walview.VChannelWALView) {
+						close(captured)
+						if tc.inFlight {
+							select {
+							case <-installGate.Done():
+							case <-ctx.Done():
+								return
+							}
+						}
+						install(v)
+					})
+				},
+			})
+			q.active.Insert("v1", &queryChannel{resources: mgr, refs: make(map[qviews.QueryViewKey]*snview.AcquireResource)})
+			writer, err := NewPChannelRecoveryManager(PChannelManagerConfig{PChannel: "p", QueryRetention: q, VChannelMetas: map[string]*streamingpb.VChannelMeta{"v1": vc}, Segments: map[int64]*streamingpb.SegmentAssignmentMeta{100: sealed}})
+			require.NoError(t, err)
+			defer writer.Close()
+			detach := q.BindWriter(writer)
+			defer detach()
+			acquire := func(ver int64) (qviews.QueryViewKey, chan bool) {
+				meta := &viewpb.QueryViewMeta{Vchannel: "v1", CollectionId: 1, ReplicaId: 1, SchemaVersion: 1, RequiredStreamingVersion: ver, Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{StreamingVersion: ver}}}
+				key := qviews.QueryViewKey{ShardID: qviews.NewShardIDFromQVMeta(meta), QueryViewVersion: qviews.FromProtoQueryViewVersion(meta.Version)}
+				result := make(chan bool, 1)
+				q.Acquire(snview.AcquireResource{Key: key, Meta: meta, OnReady: func() { result <- true }, OnUnrecoverable: func() { result <- false }})
+				return key, result
+			}
+			old, ready := acquire(10)
+			select {
+			case <-captured:
+			case <-time.After(5 * time.Second):
+				t.Fatal("capture did not reach install")
+			}
+			if !tc.inFlight {
+				expectReplicaAdmission(t, ready, true)
+			}
+			_, next := acquire(tc.target)
+			q.Release(snview.ReleaseResource{Key: old})
+			cleanup := moduleapi.CleanupContext{PhysicalTimeTick: 50}
+			assertHeld := func() {
+				t.Helper()
+				floor, ok := q.OldestDataVersion("v1")
+				require.True(t, ok)
+				require.EqualValues(t, 10, floor.StreamingVersion)
+				require.Empty(t, writer.ConsumeCleanupSnapshots(cleanup))
+				require.Zero(t, writer.Module("v1").vchannelView.SegmentDataVersionSummary())
+			}
+			assertHeld()
+			installNow()
+			require.Eventually(t, func() bool { return reads.Load() == 2 }, 5*time.Second, time.Millisecond)
+			assertHeld()
+			cancel()
+			expectReplicaAdmission(t, next, true)
+			covered, ok := q.OldestDataVersion("v1")
+			require.True(t, ok)
+			require.Equal(t, tc.target, covered.StreamingVersion)
+			require.Empty(t, writer.ConsumeCleanupSnapshots(cleanup))
+			require.EqualValues(t, 11, writer.Module("v1").vchannelView.SegmentDataVersionSummary().StreamingVersion)
+			for _, snap := range writer.ConsumeDirtySnapshots() {
+				snap.MarkPersisted()
+			}
+			deletes := writer.ConsumeCleanupSnapshots(cleanup)
+			require.Len(t, deletes, 1)
+			require.Equal(t, moduleapi.SnapshotOpDelete, deletes[0].Op())
+			require.EqualValues(t, 100, deletes[0].Key().SegmentID)
+		})
+	}
 }

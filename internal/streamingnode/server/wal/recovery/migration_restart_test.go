@@ -21,7 +21,9 @@ import (
 	catalogkv "github.com/milvus-io/milvus/internal/metastore/kv/streamingnode"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/l0materializer"
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
@@ -272,5 +274,72 @@ func TestLegacyMigrationReplaysRetiredOriginalSegments(t *testing.T) {
 		require.EqualValues(t, 5, id, "only the unfinished allocation should issue a final flush")
 	case <-time.After(5 * time.Second):
 		t.Fatal("unfinished allocation was not flushed after replay")
+	}
+}
+
+func TestMigrationActivationDrainsSmallDelete(t *testing.T) {
+	for _, cancelFlush := range []bool{false, true} {
+		t.Run(map[bool]string{false: "published", true: "canceled"}[cancelFlush], func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			client, _ := kvfactory.GetEtcdAndPath()
+			store := etcdkv.NewEtcdKV(client, "migration-drain-"+uuid.NewString())
+			defer func() { require.NoError(t, store.RemoveWithPrefix(context.Background(), "")) }()
+			root := catalogkv.NewCataLog(store)
+			ch := types.PChannelInfo{Name: "test-pchannel", Term: 1}
+			writer, err := root.ClaimRecoveryWriter(ctx, ch.Name, ch.Term)
+			require.NoError(t, err)
+			seek := &utility.WALCheckpoint{MessageID: rmq.NewRmqID(10), TimeTick: 100, Magic: utility.RecoveryMagicStreamingInitialized, Term: 1}
+			require.NoError(t, writer.SaveRecoverySnapshot(ctx, ch.Name, &metastore.WALRecoverySnapshot{ConsumeCheckpoint: seek.IntoProto(), LegacyReplayAnchor: seek.IntoProto()}))
+			cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+			resource.InitForTest(t, resource.OptStreamingNodeCatalog(root), resource.OptChunkManager(cm))
+			defer resource.Resource().TimeTickInspector().Close()
+			// This is the private inclusive checkpoint installed by legacy conversion.
+			rs := newRecoveryStorage(ch, &utility.WALCheckpoint{MessageID: seek.MessageID, Magic: utility.RecoveryMagicRecoveryStorageV2, Term: 1}, WithWriterCatalog(writer))
+			rs.cfg.ackStallTimeout = time.Hour
+			// The checkpoint worker polls durable Summary progress independently of the ack stall timer.
+			rs.cfg.persistInterval = 20 * time.Millisecond
+			summary, err := rs.newSummaryManager(moduleapi.Runtime{Scheduler: rs.taskScheduler, Notifier: rs})
+			require.NoError(t, err)
+			require.NoError(t, summary.Restore(ctx))
+			require.NoError(t, rs.initRecoveryModules(ctx, map[string]*streamingpb.VChannelMeta{"v1": legacySchemaMigrationVChannel()}, nil, summary))
+			materialized := make(chan uint64, 1)
+			defer mockey.Mock((*l0materializer.SyncMaterializer).Materialize).To(func(_ context.Context, req l0materializer.MaterializeRequest) error {
+				if cancelFlush {
+					cancel()
+					return context.Canceled
+				}
+				materialized <- req.Entries[0].GetTimeTick()
+				return nil
+			}).Build().UnPatch()
+			stream := &blockingRecoveryStream{ch: make(chan message.ImmutableMessage, 2), closed: make(chan struct{})}
+			raw := message.MustAsImmutableDeleteMessageV1(newRecoveryTestDeleteMessage(t, "v1", 901))
+			stream.ch <- message.NewDeleteMessageBuilderV1().WithVChannel("v1").WithHeader(raw.Header()).WithBody(raw.MustBody()).MustBuildMutable().WithTimeTick(901).WithLastConfirmed(seek.MessageID).IntoImmutableMessage(rmq.NewRmqID(11))
+			barrier := message.NewRecoveryBarrierMessageBuilderV2().WithAllVChannel().WithHeader(&message.RecoveryBarrierMessageHeader{}).WithBody(&message.RecoveryBarrierMessageBody{}).MustBuildMutable().WithTimeTick(1000).WithLastConfirmed(rmq.NewRmqID(11)).IntoImmutableMessage(rmq.NewRmqID(12))
+			stream.ch <- barrier
+			opened, _, err := rs.activate(ctx, &recordingRecoveryStreamBuilder{stream: stream}, barrier)
+			if cancelFlush {
+				require.ErrorIs(t, err, context.Canceled)
+				anchor, err := root.GetLegacyReplayAnchor(t.Context(), ch.Name)
+				require.NoError(t, err)
+				require.NotNil(t, anchor)
+				return
+			}
+			require.NoError(t, err)
+			defer opened.Close()
+			select {
+			case tick := <-materialized:
+				require.EqualValues(t, 901, tick)
+			default:
+				t.Fatal("migration returned before registering the replayed delete")
+			}
+			checkpoint, err := root.GetConsumeCheckpoint(ctx, ch.Name)
+			require.NoError(t, err)
+			require.EqualValues(t, utility.RecoveryMagicRecoveryStorageV2, checkpoint.GetRecoveryMagic())
+			require.GreaterOrEqual(t, checkpoint.GetTimeTick(), uint64(901))
+			anchor, err := root.GetLegacyReplayAnchor(ctx, ch.Name)
+			require.NoError(t, err)
+			require.Nil(t, anchor)
+		})
 	}
 }

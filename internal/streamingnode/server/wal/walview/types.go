@@ -26,7 +26,8 @@ type VChannelWALView struct {
 	ResourceEventBarrier  func(context.Context) error
 	// PrepareQueryView checks final commits and publishes sealed notifications.
 	// QueryRuntime calls it under WithResourceEventLock before its ready barrier.
-	PrepareQueryView func() bool
+	PrepareQueryView   func() bool
+	CoveredDataVersion func() (qviews.DataVersion, bool)
 	// SyncShardAssignments enqueues catalog-confirmed first seals after local WAL catch-up.
 	SyncShardAssignments func(context.Context, int64, func(VChannelResourceEvent) bool) error
 

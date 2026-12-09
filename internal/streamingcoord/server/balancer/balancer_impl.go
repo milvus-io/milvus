@@ -3,6 +3,7 @@ package balancer
 import (
 	"context"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -71,6 +72,7 @@ func RecoverBalancer(
 		freezeNodes:            typeutil.NewConcurrentSet[int64](),
 		primaryRGChangedCh:     make(chan struct{}, 1),
 	}
+	b.publishDesiredWriters()
 	b.SetLogger(logger)
 	if err := manager.MarkStreamingHasEnabled(ctx); err != nil {
 		return nil, err
@@ -82,8 +84,9 @@ func RecoverBalancer(
 
 // balancerImpl is a implementation of Balancer.
 type balancerImpl struct {
-	controller *topology.Controller
-	peers      *topology.Peers
+	controller     *topology.Controller
+	desiredWriters atomic.Pointer[map[string]int64]
+	peers          *topology.Peers
 	mlog.Binder
 
 	ctx                    context.Context
@@ -193,7 +196,17 @@ func (b *balancerImpl) ConfirmPrimaryResourceGroupReady(ctx context.Context) err
 
 // GetLatestWALLocated returns the server id of the node that the wal of the vChannel is located.
 func (b *balancerImpl) GetLatestWALLocated(ctx context.Context, pchannel string) (int64, bool) {
-	return b.channelMetaManager.GetLatestWALLocated(ctx, pchannel)
+	if id, ok := b.channelMetaManager.GetLatestWALLocated(ctx, pchannel); ok {
+		return id, true
+	}
+	// DataCoord may receive recovery flushes before the writer finishes opening.
+	id := (*b.desiredWriters.Load())[pchannel]
+	return id, id > 0
+}
+
+func (b *balancerImpl) publishDesiredWriters() {
+	desired := b.controller.DesiredWriters()
+	b.desiredWriters.Store(&desired)
 }
 
 // WaitUntilSchemaDropReady waits until every Proxy can attach schema version
@@ -489,6 +502,10 @@ func (b *balancerImpl) balance(ctx context.Context) (bool, error) {
 }
 
 func (b *balancerImpl) balanceWithTargets(ctx context.Context, requested map[types.ChannelID]types.PChannelInfoAssigned) (bool, error) {
+	if err := b.controller.ReloadIfStale(ctx); err != nil {
+		return false, err
+	}
+	b.publishDesiredWriters()
 	// Registrations determine liveness and placement eligibility. Sync reports confirm writer grants.
 	sessions, _, err := resource.Resource().Session().GetSessions(ctx, typeutil.StreamingNodeRole)
 	if err != nil {
@@ -532,7 +549,9 @@ func (b *balancerImpl) balanceWithTargets(ctx context.Context, requested map[typ
 			}
 			targets[id.Name] = route.Node.ServerID
 		}
-		if err = b.controller.Plan(ctx, targets, eligible, live, reports); err != nil {
+		err = b.controller.Plan(ctx, targets, eligible, live, reports)
+		b.publishDesiredWriters()
+		if err != nil {
 			return false, err
 		}
 	}

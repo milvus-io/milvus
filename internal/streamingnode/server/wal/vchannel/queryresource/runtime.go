@@ -35,10 +35,11 @@ type QueryRuntime struct {
 	latestAdvance qviews.DataVersion
 	hasAdvance    bool
 
-	prepareView func(context.Context, int64) error
-	closed      chan struct{}
-	ctx         context.Context
-	cancel      context.CancelFunc
+	coveredVersion func() (qviews.DataVersion, bool)
+	prepareView    func(context.Context, int64) error
+	closed         chan struct{}
+	ctx            context.Context
+	cancel         context.CancelFunc
 }
 
 type queryRuntimeState int
@@ -81,6 +82,15 @@ func newQueryRuntime(dispatcher *Dispatcher, modules ...QueryRuntimeModule) *Que
 	return runtime
 }
 
+func (r *QueryRuntime) CoveredDataVersion() (qviews.DataVersion, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.coveredVersion == nil {
+		return qviews.DataVersion{}, false
+	}
+	return r.coveredVersion()
+}
+
 func (r *QueryRuntime) Initialize(ctx context.Context, view walview.VChannelWALView) (retErr error) {
 	timer := runtimeInitialize.Begin()
 	defer timer.EndError(&retErr)
@@ -94,6 +104,7 @@ func (r *QueryRuntime) Initialize(ctx context.Context, view walview.VChannelWALV
 		return r.resourceEventBarrier(ctx, view.WithResourceEventLock, nil)
 	}
 	r.mu.Lock()
+	r.coveredVersion = view.CoveredDataVersion
 	r.prepareView = func(ctx context.Context, required int64) error {
 		if view.SyncShardAssignments != nil {
 			if err := view.SyncShardAssignments(ctx, required, func(e walview.VChannelResourceEvent) bool { return r.ObserveEvent(ctx, e) }); err != nil {

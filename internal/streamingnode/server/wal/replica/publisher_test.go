@@ -147,3 +147,46 @@ func TestCleanupFloorIncludesNewAndReconnectedMembers(t *testing.T) {
 	p.Close()
 	check(0, 0)
 }
+
+func TestPendingSealVersionAcrossSkippedVersions(t *testing.T) {
+	p := NewPublisher(nil)
+	key := qviews.QueryViewKey{ShardID: qviews.ShardID{VChannel: "v1"}, QueryViewVersion: qviews.QueryViewVersion{DataVersion: qviews.DataVersion{StreamingVersion: 13}}}
+	view := &viewpb.QueryViewOfShard{Meta: &viewpb.QueryViewMeta{Vchannel: "v1", Version: key.QueryViewVersion.IntoProto(), RequiredStreamingVersion: 13}}
+	report := &streamingpb.WALQueryViewReport{View: &viewpb.QueryViewKey{Shard: key.ShardID.IntoProto(), Version: key.QueryViewVersion.IntoProto()}, LocalState: viewpb.QueryViewState_QueryViewStateReady}
+	p.PublishView(view, viewpb.QueryViewState_QueryViewStatePreparing)
+	topology := &streamingpb.WALReplicaTopology{WriterReplicaId: 1, Members: []*streamingpb.WALReplicaPlacement{{WalReplicaId: 1}, {WalReplicaId: 2}, {WalReplicaId: 3}}}
+	check := func(pending bool) {
+		t.Helper()
+		floor, ok := p.PendingSealVersion("v1")
+		require.Equal(t, pending, ok)
+		if pending {
+			// An RO covering 10 still needs the seal at 11 to prepare target 13.
+			require.True(t, (qviews.DataVersion{StreamingVersion: 11}).GT(floor))
+			require.Zero(t, floor)
+		}
+	}
+	check(false)
+	p.SetMembers(topology, true)
+	<-p.CleanupChanged()
+	check(true)
+	_, ok := p.PendingSealVersion("other")
+	require.False(t, ok)
+	a, _, err := p.Subscribe(2)
+	require.NoError(t, err)
+	a.Report(report)
+	require.Len(t, p.CleanupChanged(), 1)
+	<-p.CleanupChanged()
+	check(true)
+	p.PublishView(view, viewpb.QueryViewState_QueryViewStateUp)
+	b, _, err := p.Subscribe(3)
+	require.NoError(t, err)
+	check(true)
+	report.LocalState = viewpb.QueryViewState_QueryViewStateUp
+	b.Report(report)
+	require.Len(t, p.CleanupChanged(), 1)
+	check(false)
+	p.SetMembers(topology, false)
+	check(true)
+	p.PublishView(view, viewpb.QueryViewState_QueryViewStateDown)
+	check(false)
+}

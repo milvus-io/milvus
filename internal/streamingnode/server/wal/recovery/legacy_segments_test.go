@@ -20,6 +20,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/segment"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walsummary"
+	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
@@ -405,7 +406,15 @@ func TestMigrationHandoffStagesOnlyCommittedFormat(t *testing.T) {
 	}
 	buffer.Observe([]message.ImmutableMessage{tick(100), tick(101)}, 101)
 	defer s.Close()
-	require.NoError(t, s.Prepare(ctx, target, cursor, nil))
+	s.vchannels = map[string]*streamingpb.VChannelMeta{"v1": legacySchemaMigrationVChannel()}
+	reader := &retentionProbe{}
+	require.NoError(t, s.Prepare(ctx, target, cursor, reader))
+	// Promotion installs the publisher-aware retention source after staging.
+	writer := &retentionProbe{}
+	WithQueryRetention(writer)(s.staged)
+	s.staged.vchannelManager.Module("v1").ConsumeCleanupSnapshots(moduleapi.CleanupContext{PhysicalTimeTick: 101})
+	require.Equal(t, []string{"v1"}, writer.seen)
+	require.Empty(t, reader.seen)
 	require.NotNil(t, s.staged)
 	require.True(t, s.staged.taskScheduler.staging.Load())
 	require.EqualValues(t, 101, s.staged.ackTracker.CompletedPoint().TimeTick)
@@ -487,4 +496,11 @@ func TestPrepareWriterSnapshotCatalogFailures(t *testing.T) {
 			}
 		})
 	}
+}
+
+type retentionProbe struct{ seen []string }
+
+func (r *retentionProbe) OldestDataVersion(vc string) (qviews.DataVersion, bool) {
+	r.seen = append(r.seen, vc)
+	return qviews.DataVersion{}, true
 }

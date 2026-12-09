@@ -22,6 +22,7 @@ type Controller struct {
 	catalog    Catalog
 	allocate   func(context.Context) (uint64, error)
 	desired    map[string]*streamingpb.WALReplicaTopology
+	stale      bool
 	retryAfter map[string]time.Time
 	retryTimer <-chan time.Time
 	retryAt    time.Time
@@ -46,6 +47,17 @@ func writerNodeID(t *streamingpb.WALReplicaTopology) int64 {
 		}
 	}
 	return 0
+}
+
+// DesiredWriters returns persisted grants, including writers still opening.
+func (c *Controller) DesiredWriters() map[string]int64 {
+	writers := make(map[string]int64, len(c.desired))
+	for name, t := range c.desired {
+		if id := writerNodeID(t); id != 0 {
+			writers[name] = id
+		}
+	}
+	return writers
 }
 
 // Writers pairs durable placement targets with writers confirmed by their live
@@ -80,14 +92,24 @@ func (c *Controller) RetryTimer() <-chan time.Time {
 	return c.retryTimer
 }
 
+// ReloadIfStale resolves an uncertain write before using placement for a new round.
+func (c *Controller) ReloadIfStale(ctx context.Context) error {
+	if !c.stale {
+		return nil
+	}
+	desired, err := c.catalog.List(ctx)
+	if err != nil {
+		return err
+	}
+	c.desired = desired
+	c.stale = false
+	return nil
+}
+
 // Plan persists changes one PChannel at a time. An uncertain write invalidates the cached catalog.
 func (c *Controller) Plan(ctx context.Context, writers map[string]int64, eligible, live map[int64]*types.StreamingNodeInfoWithResourceGroup, reports map[int64]*streamingpb.SyncWALReplicasResponse) error {
-	if c.desired == nil {
-		desired, err := c.catalog.List(ctx)
-		if err != nil {
-			return err
-		}
-		c.desired = desired
+	if err := c.ReloadIfStale(ctx); err != nil {
+		return err
 	}
 	load := map[int64]int{}
 	for _, t := range c.desired {
@@ -128,7 +150,7 @@ func (c *Controller) Plan(ctx context.Context, writers map[string]int64, eligibl
 			continue
 		}
 		if err := c.catalog.Save(ctx, current, next); err != nil {
-			c.desired = nil
+			c.stale = true
 			return err
 		}
 		if retrying {
@@ -214,7 +236,7 @@ func (c *Controller) observe(live map[int64]*types.StreamingNodeInfoWithResource
 // Request confirms membership once every current registration has accepted this
 // full revision and its inventory has no retiring instance of the PChannel.
 func (c *Controller) Request(live map[int64]*types.StreamingNodeInfoWithResourceGroup, reports map[int64]*streamingpb.SyncWALReplicasResponse) *streamingpb.SyncWALReplicasRequest {
-	if c.desired == nil {
+	if c.stale {
 		return nil
 	}
 	req := &streamingpb.SyncWALReplicasRequest{}

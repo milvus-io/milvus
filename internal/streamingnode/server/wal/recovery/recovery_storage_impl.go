@@ -25,6 +25,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/segment"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walsummary"
 	"github.com/milvus-io/milvus/internal/util/idalloc"
+	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -99,6 +100,14 @@ func (rs *recoveryStorageImpl) activate(ctx context.Context, recoveryStreamBuild
 	rs.startSummaryWorkers()
 	rs.startLiveScanner()
 	if rs.firstCheckpoint != nil {
+		if snapshot != nil && snapshot.RecoveryBarrier != nil && snapshot.RecoveryBarrier.TimeTick() > 0 {
+			through := snapshot.RecoveryBarrier.TimeTick()
+			rs.vchannelManager.RequestPersistAllThrough(through)
+			if rs.summaryManager != nil {
+				rs.summaryManager.RequestFlushThrough(through)
+			}
+			rs.notifyPersist()
+		}
 		select {
 		case err = <-rs.firstCheckpoint:
 		case <-ctx.Done():
@@ -333,6 +342,10 @@ func (r *recoveryStorageImpl) installPChannelControl(control *streamingpb.PChann
 	r.pchannelControl = proto.Clone(control).(*streamingpb.PChannelRecoveryControlMeta)
 }
 
+func (r *recoveryStorageImpl) OldestDataVersion(vc string) (qviews.DataVersion, bool) {
+	return r.queryRetention.OldestDataVersion(vc)
+}
+
 func (r *recoveryStorageImpl) initRecoveryModules(
 	ctx context.Context,
 	vchannels map[string]*streamingpb.VChannelMeta,
@@ -354,7 +367,6 @@ func (r *recoveryStorageImpl) initRecoveryModules(
 	)
 	// The temporary L0 consumer rebuilds retained Delete handles from WAL replay.
 	config := vchannel.PChannelManagerConfig{
-		QueryRetention:   r.queryRetention,
 		PChannel:         r.channel.Name,
 		VChannelMetas:    vchannels,
 		Segments:         segments,
@@ -380,6 +392,10 @@ func (r *recoveryStorageImpl) initRecoveryModules(
 		config.QueryScheduler = r.taskScheduler
 		config.QueryStatsChunkManager = resource.Resource().ChunkManager()
 		config.QueryViewLoadInfoProvider = queryresource.NewFutureLoadInfoProvider(resource.Resource().MixCoordClient())
+	} else {
+		// Staged modules outlive promotion. Resolve retention through the writer
+		// so activation can include its newly created replica publisher.
+		config.QueryRetention = r
 	}
 	manager, err := vchannel.NewPChannelRecoveryManager(config)
 	if err != nil {

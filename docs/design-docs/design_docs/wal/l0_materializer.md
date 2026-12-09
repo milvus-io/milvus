@@ -146,18 +146,15 @@ WAL owner. A mismatch returns `ChannelMisrouted`. No assignment term or new RPC
 field is introduced. This retains the existing limitation for reassignment back
 to the same NodeID.
 
-On `ChannelMisrouted`, the old WALMaterializer terminates, poisons and releases
-its active and queued Delete/Flush handles, and poisons later relevant messages.
-It does not advance the materialized cursor, install completion metadata, or
-acknowledge the failed WAL prefix. Poison is local to that consumer; a new owner
-replays the original messages from the published checkpoint. L1 publication
-uses the same ownership error to enter its existing terminal/poison path.
+On `ChannelMisrouted`, L0 and L1 return `nodescheduler.ErrDelay`. The scheduler
+retries the pending batch with backoff while ownership converges. Demotion
+cancels the writer context. Only a successful registration or confirmed
+lifecycle retirement releases the handles as complete. An unreadable WAL
+payload poisons the affected handles and prevents the checkpoint from passing
+the failed prefix.
 
-Other registration failures retain the fixed batch and return scheduler delay.
-The RecoveryStorage MetaWriter makes one registration attempt per task execution;
-the coordinator client's internal RPC retries are also bounded. The scheduler
-owns subsequent attempts. Only an actual successful registration or confirmed
-lifecycle retirement allows normal handle release.
+The RecoveryStorage MetaWriter makes one registration attempt per task execution.
+The coordinator client's internal RPC retries are also bounded.
 
 Restart restores the materialized cursor and rebuilds remaining Delete/Flush
 handles from the single WAL replay. Unmaterialized Delete messages cannot be
