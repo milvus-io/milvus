@@ -967,8 +967,8 @@ PhyBinaryRangeFilterExpr::ExecRangeVisitorImplForJsonStats(
         return GatherCachedResultByOffsets(
             *cached_index_chunk_res_, *cached_index_chunk_valid_res_, *input);
     }
-    auto res = MoveOrSliceBitmap(*cached_index_chunk_res_,
-                                 *cached_index_chunk_valid_res_,
+    auto res = MoveOrSliceBitmap(cached_index_chunk_res_,
+                                 cached_index_chunk_valid_res_,
                                  current_data_global_pos_,
                                  real_batch_size);
     MoveCursor();
