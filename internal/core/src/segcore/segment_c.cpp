@@ -690,7 +690,7 @@ AsyncSearch(CTraceContext c_trace,
             bool filter_only,
             bool enable_expr_cache) {
     auto segment = static_cast<milvus::segcore::SegmentInterface*>(c_segment);
-    auto plan = static_cast<milvus::query::Plan*>(c_plan);
+    auto plan = static_cast<const milvus::query::Plan*>(c_plan);
     auto phg_ptr = reinterpret_cast<const milvus::query::PlaceholderGroup*>(
         c_placeholder_group);
     auto future = milvus::futures::Future<milvus::SearchResult>::async(
@@ -706,11 +706,8 @@ AsyncSearch(CTraceContext c_trace,
          entity_ttl_physical_time_us,
          filter_only,
          enable_expr_cache](folly::CancellationToken cancel_token) {
-            // save trace context into search_info
-            auto& trace_ctx = plan->plan_node_->search_info_.trace_ctx_;
-            trace_ctx.traceID = c_trace.traceID;
-            trace_ctx.spanID = c_trace.spanID;
-            trace_ctx.traceFlags = c_trace.traceFlags;
+            milvus::tracer::TraceContext trace_ctx{
+                c_trace.traceID, c_trace.spanID, c_trace.traceFlags};
 
             auto span = milvus::tracer::StartSpan("SegCoreSearch", &trace_ctx);
             milvus::tracer::SetRootSpan(span);
@@ -763,7 +760,8 @@ AsyncSearch(CTraceContext c_trace,
                                                 entity_ttl_physical_time_us,
                                                 filter_only,
                                                 enable_expr_cache,
-                                                span);
+                                                span,
+                                                &trace_ctx);
             }
             search_result->read_lease_ = std::move(read_lease);
             if (!filter_only &&

@@ -36,6 +36,8 @@ For VChannel replica discovery from StreamingNode, see
 For node-side Phase 1 planning and Phase 2 execution, see
 [Query Plan Node-Side Design](query/query_plan.md) and
 [Query Execution Node-Side Design](query/query_execution.md).
+The [SQScheduler design](query/sq_scheduler.md) covers Phase 2 RPC admission,
+segment concurrency, queue budgets, Search batching and pinned-read lifetime on both workers.
 
 1. **Phase One**: Proxy generates a Shard-level query plan from StreamingNode using the highest Up QueryView matching the request schema:
    - Includes MVCC
@@ -58,12 +60,11 @@ For node-side Phase 1 planning and Phase 2 execution, see
   wait for Growing/Transform MVCC, and pin segments selected by DataVersion and
   partition scope. The [serving lease](query_view_lease.md) protects the view
   during acquisition; handles retain resources during execution.
-- **Execution dependency:** the new QueryView scheduler and resource path invoke
-  legacy `querynodev2/tasks.SearchTask` / `QueryTask.ExecuteOnSegments` directly
-  inside SN, with `querypb` request and collection/segment adapters. This reuses
-  task execution and reduction, not the old QueryNode scheduler. TODO(#40451):
-  replace these adapters with shared execution accepting plans and pinned
-  segcore handles directly. With `common.interface.zeroCopy` enabled, both SN
+- **Execution dependency:** SN and QN share the QueryView framework and the
+  segment stages in `internal/views/sqscheduler`. The scheduler dispatches
+  ready work to `internal/views/execution` using the segments pinned by each
+  worker. Legacy QueryNode tasks also use this package for execution and reduction.
+  With `common.interface.zeroCopy` enabled, both SN
   adapters and legacy `LocalSegment` objects use Arrow batch field refill.
   `fetchFieldsAsRecord` pins/unpins LocalSegments locally and borrows SN
   CSegments protected by the outer query task handles. These handles remain held
