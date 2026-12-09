@@ -12,12 +12,15 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/growingruntime"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walview"
+	streamingstatus "github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -490,6 +493,8 @@ func TestManagerClassifiesLoadInfoPreparationFailure(t *testing.T) {
 		{"coord_not_ready", merr.ErrServiceNotReady, true},
 		{"terminal_not_ready", retry.Unrecoverable(merr.ErrServiceNotReady), false},
 		{"collection_not_loaded", merr.WrapErrCollectionNotLoaded(1), false},
+		{"rpc_streaming_inner", streamingstatus.ConvertStreamingError("prepare", streamingstatus.NewGRPCStatusFromStreamingError(streamingstatus.NewInner("retry")).Err()), true},
+		{"rpc_without_streaming_detail", streamingstatus.ConvertStreamingError("prepare", status.Error(codes.InvalidArgument, "invalid view")), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			scheduler := &capturedNodeScheduler{}
@@ -526,6 +531,62 @@ func TestManagerClassifiesLoadInfoPreparationFailure(t *testing.T) {
 				require.Nil(t, manager.task)
 				require.Eventually(t, rejected.Load, time.Second, time.Millisecond)
 			}
+		})
+	}
+}
+
+func TestManagerCaptureFailure(t *testing.T) {
+	permanent := merr.Wrap(streamingstatus.NewUnrecoverableError("schema reclaimed"), "capture view")
+	for _, tc := range []struct {
+		name   string
+		reader bool
+		err    error
+		delay  bool
+	}{
+		{"writer reclaimed schema", false, permanent, false},
+		{"writer transient failure", false, streamingstatus.NewInner("temporarily unavailable"), true},
+		{"reader reclaimed schema", true, permanent, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scheduler := &capturedNodeScheduler{}
+			dispatcher := NewDispatcher(1)
+			defer dispatcher.Close()
+			var captured []int64
+			manager := NewManager(Config{
+				Scheduler: scheduler, Dispatcher: dispatcher,
+				Builders:               []QueryRuntimeModuleBuilder{versionedQueryRuntimeModuleBuilder{prepare: func(context.Context, qviews.DataVersion) error { return nil }}},
+				RetryFailedPreparation: func() bool { return tc.reader },
+				CaptureView: func(_ context.Context, meta *viewpb.QueryViewMeta, install func(walview.VChannelWALView)) error {
+					captured = append(captured, meta.GetVersion().GetDataVersion().GetStreamingVersion())
+					if len(captured) == 1 {
+						return tc.err
+					}
+					install(walview.VChannelWALView{})
+					return nil
+				},
+			})
+			defer manager.Close()
+			meta, key := testManagerQueryViewMetaAndKey(1)
+			var rejected atomic.Bool
+			ready := false
+			acquire := snview.AcquireResource{Meta: meta, Key: key, OnReady: func() { ready = true }, OnUnrecoverable: func() { rejected.Store(true) }}
+			manager.AcquireLocked(acquire, nil)
+			err := scheduler.task.Execute(t.Context())
+			require.ErrorIs(t, err, tc.err)
+			require.Equal(t, tc.delay, errors.Is(err, nodescheduler.ErrDelay))
+			require.False(t, ready)
+			if !tc.delay {
+				require.Nil(t, manager.task)
+				require.Eventually(t, rejected.Load, time.Second, time.Millisecond)
+				manager.Release(snview.ReleaseResource{Key: key})
+				acquire.Meta, acquire.Key = testManagerQueryViewMetaAndKey(2)
+				require.True(t, manager.TryAcquireLocked(acquire, nil))
+			}
+			require.NoError(t, scheduler.task.Execute(t.Context()))
+			require.NoError(t, scheduler.task.Execute(t.Context()))
+			require.True(t, ready)
+			require.Equal(t, []int64{1, acquire.Key.QueryViewVersion.DataVersion.StreamingVersion}, captured)
+			require.Equal(t, !tc.delay, rejected.Load())
 		})
 	}
 }
@@ -871,9 +932,13 @@ func TestFailedReplicaCaptureRetainsSealedAssignments(t *testing.T) {
 	scheduler := &capturedNodeScheduler{}
 	dispatcher := NewDispatcher(1)
 	defer dispatcher.Close()
-	manager := NewManager(Config{Scheduler: scheduler, Dispatcher: dispatcher, CaptureView: func(context.Context, *viewpb.QueryViewMeta, func(walview.VChannelWALView)) error {
-		return io.ErrUnexpectedEOF
-	}})
+	manager := NewManager(Config{
+		Scheduler: scheduler, Dispatcher: dispatcher,
+		RetryFailedPreparation: func() bool { return true },
+		CaptureView: func(context.Context, *viewpb.QueryViewMeta, func(walview.VChannelWALView)) error {
+			return io.ErrUnexpectedEOF
+		},
+	})
 	defer manager.Close()
 	meta, key := testManagerQueryViewMetaAndKey(13)
 	meta.RequiredStreamingVersion = 10

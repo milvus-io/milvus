@@ -12,6 +12,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walview"
+	streamingstatus "github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -405,6 +406,9 @@ func (m *Manager) startBuildLocked(meta *viewpb.QueryViewMeta, build ViewBuilder
 					if ctx.Err() != nil {
 						return nil, ctx.Err()
 					}
+					if !m.retriesLocalFailures() && !retryablePreparationError(err) {
+						return nil, err
+					}
 					return nil, errors.Mark(err, nodescheduler.ErrDelay)
 				}
 			} else {
@@ -660,6 +664,16 @@ func (m *Manager) retriesLocalFailures() bool {
 func retryablePreparationError(err error) bool {
 	if !retry.IsRecoverable(err) {
 		return false
+	}
+	var sErr *streamingstatus.StreamingError
+	if errors.As(err, &sErr) {
+		return !sErr.IsUnrecoverable()
+	}
+	var st *streamingstatus.StreamingClientStatus
+	if errors.As(err, &st) {
+		if e := st.TryIntoStreamingError(); e != nil {
+			return !e.IsUnrecoverable()
+		}
 	}
 	if errors.Is(err, nodescheduler.ErrDelay) || merr.IsRetryableErr(err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return true

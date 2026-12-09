@@ -11,6 +11,8 @@ import (
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
@@ -180,7 +182,12 @@ func TestBalanceReplicatedWALSessions(t *testing.T) {
 		}).Return(nil, context.DeadlineExceeded).Build()
 		nodes := &balanceNodes{groups: map[int64]string{1: "primary", 2: "reader"}, allowReports: make(chan struct{}), firstSync: make(chan struct{}), notify: make(chan struct{})}
 		mockey.Mock(idalloc.NewIDAllocator).Return(&balanceIDs{}).Build()
+		var legacyOpens atomic.Int32
 		mockey.Mock((*manager.WALReplicaClient).Sync).To(func(_ *manager.WALReplicaClient, ctx context.Context, id int64) (streamingpb.StreamingNodeWALReplicaService_SyncWALReplicasClient, error) {
+			if id == 4 {
+				legacyOpens.Add(1)
+				return nil, status.Error(codes.Unimplemented, "unknown service")
+			}
 			return &balanceStream{ctx: ctx, id: id, nodes: nodes, report: make(chan *streamingpb.SyncWALReplicasResponse, 1)}, nil
 		}).Build()
 		resource.InitForTest(resource.OptETCD(client), resource.OptSession(&registeredSession{&balanceTestSession{list: nodes.sessions}}), resource.OptStreamingCatalog(catalog), resource.OptTopologyCatalog(topologies), resource.OptMixCoordClient(syncutil.NewFuture[coretypes.MixCoordClient]()), resource.OptStreamingManagerClient(nodes))
@@ -238,7 +245,30 @@ func TestBalanceReplicatedWALSessions(t *testing.T) {
 		closedID, ok := b.GetLatestWALLocated(t.Context(), "z-closed")
 		require.False(t, ok)
 		require.Zero(t, closedID)
+		// Register a legacy peer before the upgraded nodes can confirm the empty topology.
+		nodes.mu.Lock()
+		nodes.groups[4] = "primary"
+		nodes.mu.Unlock()
+		require.Eventually(t, func() bool {
+			_ = b.Trigger(t.Context())
+			return legacyOpens.Load() > 0
+		}, 5*time.Second, 10*time.Millisecond)
 		close(nodes.allowReports)
+		reopened := wait("z-closed", 1)
+		require.EqualValues(t, 2, reopened.WriterTerm)
+		for _, member := range reopened.Members {
+			require.NotEqualValues(t, 4, member.NodeId)
+		}
+		transferCtx, cancelTransfer := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancelTransfer()
+		err = b.TransferChannels(transferCtx, balancer.TransferChannelsRequest{
+			SourceNodeID: 1, TargetNodeID: 4, ChannelName: "z-closed",
+		})
+		require.ErrorContains(t, err, "requested WAL transfer destination left")
+		require.EqualValues(t, 1, legacyOpens.Load())
+		nodes.mu.Lock()
+		delete(nodes.groups, 4)
+		nodes.mu.Unlock()
 		first := wait("p", 1)
 		require.Len(t, first.Members, 2)
 		// q persists before r fails. Until List recovers, keep p's confirmed
