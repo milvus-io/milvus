@@ -32,9 +32,9 @@ type CodecIndex interface {
 // Delete also releases input when a task is canceled before building.
 type PreparedIndex interface {
 	CodecIndex
-	LoadData() error
+	LoadData(ctx context.Context) error
 	TryReserveBuild() (bool, error)
-	Build() error
+	Build(ctx context.Context) error
 }
 
 var (
@@ -44,9 +44,11 @@ var (
 
 type CgoIndex struct {
 	mu       sync.Mutex
+	cond     *sync.Cond
 	indexPtr C.CIndex
+	inFlight int
+	closing  bool
 	close    bool
-	ctx      context.Context
 }
 
 func CreateIndex(ctx context.Context, buildIndexInfo *indexcgopb.BuildIndexInfo) (CodecIndex, error) {
@@ -84,16 +86,15 @@ func createIndex(ctx context.Context, buildIndexInfo *indexcgopb.BuildIndexInfo,
 
 	index := &CgoIndex{
 		indexPtr: indexPtr,
-		close:    false,
-		ctx:      ctx,
 	}
+	index.cond = sync.NewCond(&index.mu)
 
 	if build {
-		if err := index.LoadData(); err != nil {
+		if err := index.LoadData(ctx); err != nil {
 			_ = index.Delete()
 			return nil, err
 		}
-		if err := index.Build(); err != nil {
+		if err := index.Build(ctx); err != nil {
 			_ = index.Delete()
 			return nil, err
 		}
@@ -121,22 +122,33 @@ func (index *CgoIndex) cancel() {
 	_ = HandleCStatus(&status, "failed to cancel index build")
 }
 
-func (index *CgoIndex) getPtr() (C.CIndex, error) {
+func (index *CgoIndex) beginOp() (C.CIndex, error) {
 	index.mu.Lock()
 	defer index.mu.Unlock()
-	if index.close || index.indexPtr == nil {
+	if index.close || index.closing || index.indexPtr == nil {
 		return nil, merr.WrapErrServiceInternalMsg("index builder is closed")
 	}
+	index.inFlight++
 	return index.indexPtr, nil
 }
 
-func (index *CgoIndex) LoadData() error {
-	ptr, err := index.getPtr()
+func (index *CgoIndex) endOp() {
+	index.mu.Lock()
+	index.inFlight--
+	if index.inFlight == 0 && index.cond != nil {
+		index.cond.Broadcast()
+	}
+	index.mu.Unlock()
+}
+
+func (index *CgoIndex) LoadData(ctx context.Context) error {
+	ptr, err := index.beginOp()
 	if err != nil {
 		return err
 	}
-	if index.ctx != nil {
-		stop := context.AfterFunc(index.ctx, index.cancel)
+	defer index.endOp()
+	if ctx != nil {
+		stop := context.AfterFunc(ctx, index.cancel)
 		defer stop()
 	}
 	status := C.LoadIndexData(ptr)
@@ -144,22 +156,24 @@ func (index *CgoIndex) LoadData() error {
 }
 
 func (index *CgoIndex) TryReserveBuild() (bool, error) {
-	ptr, err := index.getPtr()
+	ptr, err := index.beginOp()
 	if err != nil {
 		return false, err
 	}
+	defer index.endOp()
 	var admitted C.bool
 	status := C.TryReserveIndexBuild(ptr, &admitted)
 	return bool(admitted), HandleCStatus(&status, "failed to reserve index build")
 }
 
-func (index *CgoIndex) Build() error {
-	ptr, err := index.getPtr()
+func (index *CgoIndex) Build(ctx context.Context) error {
+	ptr, err := index.beginOp()
 	if err != nil {
 		return err
 	}
-	if index.ctx != nil {
-		stop := context.AfterFunc(index.ctx, index.cancel)
+	defer index.endOp()
+	if ctx != nil {
+		stop := context.AfterFunc(ctx, index.cancel)
 		defer stop()
 	}
 	status := C.BuildIndex(ptr)
@@ -213,6 +227,23 @@ func (index *CgoIndex) Delete() error {
 		index.mu.Unlock()
 		return nil
 	}
+	if !index.closing {
+		index.closing = true
+		if index.indexPtr != nil {
+			status := C.CancelIndexBuild(index.indexPtr)
+			_ = HandleCStatus(&status, "failed to cancel index build")
+		}
+	}
+	for index.inFlight > 0 {
+		if index.cond == nil {
+			index.cond = sync.NewCond(&index.mu)
+		}
+		index.cond.Wait()
+	}
+	if index.close {
+		index.mu.Unlock()
+		return nil
+	}
 	ptr := index.indexPtr
 	index.indexPtr = nil
 	index.close = true
@@ -225,10 +256,11 @@ func (index *CgoIndex) Delete() error {
 }
 
 func (index *CgoIndex) UpLoad() (*cgopb.IndexStats, error) {
-	ptr, err := index.getPtr()
+	ptr, err := index.beginOp()
 	if err != nil {
 		return nil, err
 	}
+	defer index.endOp()
 	result := C.CreateProtoLayout()
 	defer C.ReleaseProtoLayout(result)
 	status := C.SerializeIndexAndUpLoad(ptr, result)

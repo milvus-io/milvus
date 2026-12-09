@@ -30,9 +30,11 @@
 #include <thread>
 #include <vector>
 
+#include <folly/ScopeGuard.h>
 #include "common/Schema.h"
 #include "index/contracts/query/IVectorReader.h"
 #include "indexbuilder/test_utils/SourceBuildTestUtils.h"
+#include "knowhere/comp/knowhere_config.h"
 #include "knowhere/index/index_factory.h"
 #include "knowhere/sparse_utils.h"
 #include "milvus-storage/common/constants.h"
@@ -251,8 +253,15 @@ TEST_F(VectorDiskBuildSessionTest, CancelInFlightBuildCleansStagingAndAllowsRetr
     auto prepared = PrepareColumnar(rows);
     prepared.request.params[index::DISK_ANN_MAX_DEGREE] = 48;
     prepared.request.params[index::DISK_ANN_SEARCH_LIST_SIZE] = 200;
+    prepared.request.params[index::DISK_ANN_BUILD_THREAD_NUM] = 1;
     ASSERT_NO_FATAL_FAILURE(WriteColumnar(prepared, rows));
     prepared.request.source = StorageV2BuildSource{{{DataPath()}}};
+
+    const auto prev_pool_size = knowhere::KnowhereConfig::GetBuildThreadPoolSize();
+    knowhere::KnowhereConfig::SetBuildThreadPoolSize(1);
+    auto restore_pool = folly::makeGuard([&]() {
+        knowhere::KnowhereConfig::SetBuildThreadPoolSize(prev_pool_size);
+    });
 
     {
         BuildSession cancelled_session(prepared.request,
@@ -268,7 +277,7 @@ TEST_F(VectorDiskBuildSessionTest, CancelInFlightBuildCleansStagingAndAllowsRetr
                 build_err = std::current_exception();
             }
         });
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
         cancelled_session.Cancel();
         worker.join();
 
@@ -281,6 +290,8 @@ TEST_F(VectorDiskBuildSessionTest, CancelInFlightBuildCleansStagingAndAllowsRetr
     }
 
     // Retry on the exact same prepared request & staging parent must succeed cleanly.
+    knowhere::KnowhereConfig::SetBuildThreadPoolSize(prev_pool_size);
+    prepared.request.params[index::DISK_ANN_BUILD_THREAD_NUM] = 2;
     prepared.request.params[index::DISK_ANN_SEARCH_LIST_SIZE] = 64;
     const auto stats = Publish(prepared);
     EXPECT_FALSE(stats.Files().empty());

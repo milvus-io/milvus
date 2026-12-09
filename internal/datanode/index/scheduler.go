@@ -422,9 +422,9 @@ func (sched *TaskScheduler) runStep(exec *taskExecution, fn func(context.Context
 	if ctx == nil {
 		ctx = exec.task.Ctx()
 	}
+	// Query exec.task.Ctx().Done() explicitly in addition to ctx.Done() so lazy
+	// test contexts (e.g. stagectx) observe stage transitions on Done().
 	select {
-	case <-sched.ctx.Done():
-		return errCancel
 	case <-exec.task.Ctx().Done():
 		return errCancel
 	case <-ctx.Done():

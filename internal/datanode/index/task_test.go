@@ -18,6 +18,7 @@ package index
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -48,6 +49,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
+	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -71,9 +73,9 @@ type emptyIndex struct {
 	deleted bool
 }
 
-func (*emptyIndex) LoadData() error                { return nil }
+func (*emptyIndex) LoadData(context.Context) error { return nil }
 func (*emptyIndex) TryReserveBuild() (bool, error) { return true, nil }
-func (*emptyIndex) Build() error                   { return nil }
+func (*emptyIndex) Build(context.Context) error    { return nil }
 func (index *emptyIndex) Delete() error {
 	index.deleted = true
 	return nil
@@ -206,7 +208,7 @@ func (suite *IndexBuildTaskSuite) TestBuildReturnsNativeErrorAfterCancellation()
 				defer log.UnPatch()
 			}
 			// A real native call without LoadData reports its invalid state.
-			err = builder.Build()
+			err = builder.Build(ctx)
 			suite.Require().Error(err)
 			suite.ErrorIs(ctx.Err(), context.Canceled)
 			suite.NotErrorIs(err, context.Canceled)
@@ -245,12 +247,12 @@ func (suite *IndexBuildTaskSuite) TestBuildLatencyExcludesAdmissionWait() {
 		return &emptyIndex{}, nil
 	}).Build()
 	defer create.UnPatch()
-	load := mockey.Mock((*emptyIndex).LoadData).To(func(*emptyIndex) error {
+	load := mockey.Mock((*emptyIndex).LoadData).To(func(*emptyIndex, context.Context) error {
 		elapsed.Add(int64(3 * time.Second))
 		return nil
 	}).Build()
 	defer load.UnPatch()
-	build := mockey.Mock((*emptyIndex).Build).To(func(*emptyIndex) error {
+	build := mockey.Mock((*emptyIndex).Build).To(func(*emptyIndex, context.Context) error {
 		elapsed.Add(int64(5 * time.Second))
 		return nil
 	}).Build()
@@ -502,7 +504,11 @@ func (suite *IndexBuildTaskSuite) TestCancelInFlightVamanaDiskIndexBuildAndRetry
 	cm, err := dependency.NewDefaultFactory(true).NewPersistentStorageChunkManager(context.Background())
 	suite.Require().NoError(err)
 
-	makeReq := func(buildID int64, indexVersion int32, rows int, searchList string) *workerpb.CreateJobRequest {
+	defaultPoolSize := uint32(max(1, hardware.GetCPUNum()*paramtable.DefaultKnowhereThreadPoolNumRatioInBuild))
+	defer setKnowhereBuildThreadPoolNum(defaultPoolSize)
+	singleThreadRatio := fmt.Sprintf("%.6f", 1.5/float64(max(1, hardware.GetCPUNum())))
+
+	makeReq := func(buildID int64, indexVersion int32, rows int, searchList string, threadRatio string) *workerpb.CreateJobRequest {
 		return &workerpb.CreateJobRequest{
 			ClusterID:           "cancel-cluster",
 			BuildID:             buildID,
@@ -517,7 +523,7 @@ func (suite *IndexBuildTaskSuite) TestCancelInFlightVamanaDiskIndexBuildAndRetry
 				{Key: "max_degree", Value: "48"},
 				{Key: "search_list_size", Value: searchList},
 				{Key: "pq_code_budget_gb_ratio", Value: "0.125"},
-				{Key: "num_build_thread_ratio", Value: "0.5"},
+				{Key: "num_build_thread_ratio", Value: threadRatio},
 				{Key: "search_cache_budget_gb_ratio", Value: "0.05"},
 			},
 			TypeParams:   []*commonpb.KeyValuePair{{Key: "dim", Value: strconv.Itoa(dim)}},
@@ -553,6 +559,11 @@ func (suite *IndexBuildTaskSuite) TestCancelInFlightVamanaDiskIndexBuildAndRetry
 		{name: "knowhere_diskann_scheduler_close", buildID: 9564873, indexVersion: 0, cancelScheduler: true},
 	} {
 		suite.Run(tc.name, func() {
+			// Pin build pool to 1 thread during the cancelled build so high-core CI machines
+			// cannot complete the 32k-row Vamana build before cancellation arrives.
+			setKnowhereBuildThreadPoolNum(1)
+			defer setKnowhereBuildThreadPoolNum(defaultPoolSize)
+
 			tm := NewTaskManager(context.Background())
 			sched := NewTaskScheduler(context.Background(), func() taskcommon.Resource {
 				return taskcommon.Resource{CPU: 8, Memory: 8 << 30}
@@ -564,16 +575,16 @@ func (suite *IndexBuildTaskSuite) TestCancelInFlightVamanaDiskIndexBuildAndRetry
 			info := &IndexTaskInfo{Cancel: taskCancel, State: commonpb.IndexState_InProgress}
 			suite.Require().Nil(tm.LoadOrStoreIndexTask("cancel-cluster", tc.buildID, info))
 
-			task := NewIndexBuildTask(taskCtx, taskCancel, makeReq(tc.buildID, tc.indexVersion, numRows, "200"), cm, tm, info, nil, taskcommon.Resource{})
+			task := NewIndexBuildTask(taskCtx, taskCancel, makeReq(tc.buildID, tc.indexVersion, numRows, "200", singleThreadRatio), cm, tm, info, nil, taskcommon.Resource{})
 			suite.Require().NoError(sched.TaskQueue.Enqueue(task))
 
 			// Wait until native Build() has started (ExecStartMs is recorded inside executeTask right before Execute).
 			suite.Require().Eventually(func() bool {
 				got := tm.GetIndexTaskInfo("cancel-cluster", tc.buildID)
 				return got != nil && got.ExecStartMs > 0
-			}, 20*time.Second, 20*time.Millisecond)
+			}, 20*time.Second, 10*time.Millisecond)
 			// Give native Vamana graph construction a brief moment to enter worker loops.
-			time.Sleep(150 * time.Millisecond)
+			time.Sleep(25 * time.Millisecond)
 
 			cancelAt := time.Now()
 			if tc.cancelScheduler {
@@ -605,6 +616,7 @@ func (suite *IndexBuildTaskSuite) TestCancelInFlightVamanaDiskIndexBuildAndRetry
 			suite.Empty(matches, "temporary staging directories must be cleaned up")
 
 			// Verify a subsequent retry attempt with the same BuildID succeeds cleanly.
+			setKnowhereBuildThreadPoolNum(defaultPoolSize)
 			tmRetry := NewTaskManager(context.Background())
 			schedRetry := NewTaskScheduler(context.Background(), func() taskcommon.Resource {
 				return taskcommon.Resource{CPU: 8, Memory: 8 << 30}
@@ -619,7 +631,7 @@ func (suite *IndexBuildTaskSuite) TestCancelInFlightVamanaDiskIndexBuildAndRetry
 			defer retryCancel()
 			retryInfo := &IndexTaskInfo{Cancel: retryCancel, State: commonpb.IndexState_InProgress}
 			suite.Require().Nil(tmRetry.LoadOrStoreIndexTask("cancel-cluster", tc.buildID, retryInfo))
-			retryTask := NewIndexBuildTask(retryCtx, retryCancel, makeReq(tc.buildID, tc.indexVersion, numRows, "64"), cm, tmRetry, retryInfo, nil, taskcommon.Resource{})
+			retryTask := NewIndexBuildTask(retryCtx, retryCancel, makeReq(tc.buildID, tc.indexVersion, numRows, "64", "0.5"), cm, tmRetry, retryInfo, nil, taskcommon.Resource{})
 			suite.Require().NoError(schedRetry.TaskQueue.Enqueue(retryTask))
 
 			suite.Require().Eventually(func() bool {
@@ -632,6 +644,37 @@ func (suite *IndexBuildTaskSuite) TestCancelInFlightVamanaDiskIndexBuildAndRetry
 			suite.NotEmpty(gotRetry.FileKeys, "retry build must publish index files")
 		})
 	}
+
+	suite.Run("cgo_index_concurrent_delete_waits_for_inflight_build", func() {
+		setKnowhereBuildThreadPoolNum(1)
+		defer setKnowhereBuildThreadPoolNum(defaultPoolSize)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		req := makeReq(9564879, 11, numRows, "200", singleThreadRatio)
+		task := NewIndexBuildTask(ctx, cancel, req, cm, NewTaskManager(ctx), &IndexTaskInfo{}, nil, taskcommon.Resource{})
+		suite.Require().NoError(task.PreExecute(ctx))
+		suite.Require().NoError(task.LoadData(ctx))
+		admitted, err := task.TryReserveBuild()
+		suite.Require().NoError(err)
+		suite.Require().True(admitted)
+
+		buildFinished := atomic.Bool{}
+		buildErrCh := make(chan error, 1)
+		go func() {
+			err := task.index.Build(ctx)
+			buildFinished.Store(true)
+			buildErrCh <- err
+		}()
+		time.Sleep(25 * time.Millisecond)
+
+		// Delete() without prior ctx cancel must request native cancellation and wait
+		// until the in-flight Build(ctx) CGO call has returned before destroying C++ BuildSession.
+		suite.Require().NoError(task.index.Delete())
+		suite.True(buildFinished.Load(), "Delete() returned before in-flight Build(ctx) finished")
+		suite.Require().Error(<-buildErrCh)
+		suite.Require().Error(task.index.Build(ctx))
+	})
 }
 
 func TestIndexBuildTask(t *testing.T) {

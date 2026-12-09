@@ -632,6 +632,7 @@ BuildSession::Build() {
         materializer_.reset();
         state_ = State::Failed;
         if (error.get_error_code() != DataIsEmpty) {
+            product_.reset();
             throw;
         }
         product_.emplace(BuildProduct::SkippedEmpty());
