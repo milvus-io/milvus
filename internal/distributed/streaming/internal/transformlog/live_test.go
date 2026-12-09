@@ -3,6 +3,7 @@ package transformlog_test
 import (
 	"context"
 	"os"
+	"path"
 	"strconv"
 	"testing"
 	"time"
@@ -11,16 +12,17 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	resumable "github.com/milvus-io/milvus/internal/distributed/streaming/internal/transformlog"
 	remote "github.com/milvus-io/milvus/internal/streamingnode/client/handler/transformlog"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
+	"github.com/milvus-io/milvus/internal/util/sessionutil"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/service/discoverer"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/interceptor"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
-	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // An opt-in live-cluster check. Set the endpoint, namespace and collection input
@@ -45,20 +47,25 @@ func TestLiveTransformRPC(t *testing.T) {
 	require.NoError(t, err)
 	defer etcd.Close()
 	connections := make(chan *grpc.ClientConn, 8)
+	session := sessionutil.NewSessionWithEtcd(ctx, path.Join(root, "meta"), etcd)
 	stream := resumable.NewResumableStream(ctx, pchannel, func(ctx context.Context, channel string) (wal.TransformLogStream, error) {
-		result, err := etcd.Get(ctx, root+"/meta/streamingcoord-meta/pchannel/"+channel)
+		nodes, _, err := session.GetSessions(ctx, typeutil.StreamingNodeRole)
 		if err != nil {
 			return nil, err
 		}
-		require.Len(t, result.Kvs, 1)
-		meta := &streamingpb.PChannelMeta{}
-		require.NoError(t, proto.Unmarshal(result.Kvs[0].Value, meta))
-		conn, err := grpc.NewClient(meta.GetNode().GetAddress(), grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithStreamInterceptor(interceptor.NewServiceStreamClientInterceptor()))
+		writers := make(discoverer.WALWriters)
+		for _, node := range nodes {
+			writers.Observe(&node.SessionRaw)
+		}
+		writer, ok := writers[channel]
+		require.True(t, ok && writer.Session != nil && writer.Session.Address != "", "PChannel %s must have a live WAL writer", channel)
+		assigned := writer.Assignment()
+		conn, err := grpc.NewClient(assigned.Node.Address, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithStreamInterceptor(interceptor.NewServiceStreamClientInterceptor()))
 		if err != nil {
 			return nil, err
 		}
 		t.Cleanup(func() { _ = conn.Close() })
-		physical, err := remote.CreateEventStream(ctx, &remote.EventStreamOptions{Assignment: &types.PChannelInfoAssigned{Channel: types.PChannelInfo{Name: channel, Term: meta.GetChannel().GetTerm()}, Node: types.StreamingNodeInfo{ServerID: meta.GetNode().GetServerId()}}}, streamingpb.NewStreamingNodeHandlerServiceClient(conn))
+		physical, err := remote.CreateEventStream(ctx, &remote.EventStreamOptions{Assignment: &assigned}, streamingpb.NewStreamingNodeHandlerServiceClient(conn))
 		if err != nil {
 			_ = conn.Close()
 			return nil, err
