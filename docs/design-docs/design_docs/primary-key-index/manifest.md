@@ -116,7 +116,7 @@ Rules of the model:
 - The pointer keys come from `PointerKey` in
   `internal/datacoord/pkindex/manifest`.
 - StreamingCoord stores the desired `WALReplicaTopology` at
-  `<metaRoot>/streamingcoord-meta/pchannel/<pchannel>`. Its metastore package
+  `<metaRoot>/streamingcoord-meta/wal-topology/<pchannel>`. Its metastore package
   supplies the assigned writer term and a predicate on the stored value to the
   manifest service. In MixCoord both coordinators use the same meta kv and root.
 - `pk_index` is `common.PKIndexPath`. No other storage prefix starts with it, so

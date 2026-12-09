@@ -166,7 +166,7 @@ func TestCheckPChannelTermPredicate(t *testing.T) {
 	ctx := context.Background()
 	p := NewFakeMetaStore()
 	p.AssignPChannel(pch, 3)
-	key := streamingcoord.BuildPChannelInfoPath(pch)
+	key := streamingcoord.TopologyKey(pch)
 	raw, _, err := p.Load(ctx, key)
 	require.NoError(t, err)
 	// A repeated scalar decodes to its last value. Re-encoding the topology
@@ -203,7 +203,7 @@ func TestPChannelMetaLoadErrors(t *testing.T) {
 	zeroTerm, err := proto.Marshal(&streamingpb.WALReplicaTopology{Pchannel: pch, Revision: 1, WriterReplicaId: 1})
 	require.NoError(t, err)
 	for _, v := range []string{"\xff", "", string(zeroTerm)} {
-		p.Put(streamingcoord.BuildPChannelInfoPath(pch), v)
+		p.Put(streamingcoord.TopologyKey(pch), v)
 		_, err = m.CommitFlush(ctx, flush(3, 10))
 		assert.True(t, errors.Is(err, pkindex.ErrCorrupted), "meta %q", v)
 	}
@@ -313,7 +313,7 @@ func TestCommitCompaction(t *testing.T) {
 
 	// a compaction does not read or check the pchannel meta
 	p.AssignPChannel(pch, 9)
-	p.LoadErr, p.LoadErrKey = errors.New("must not be read"), streamingcoord.BuildPChannelInfoPath(pch)
+	p.LoadErr, p.LoadErrKey = errors.New("must not be read"), streamingcoord.TopologyKey(pch)
 	got, err = m.CommitCompaction(ctx, 1, vch, Compaction{Inputs: []int64{10}, Outputs: []*pkindexpb.SSTRef{{Id: 11}}})
 	require.NoError(t, err)
 	assert.Equal(t, []int64{3, 11}, sstIDs(got))

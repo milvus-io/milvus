@@ -162,7 +162,7 @@ func (p *FakeMetaStore) putTopology(topology *streamingpb.WALReplicaTopology) {
 	if err != nil {
 		panic(err)
 	}
-	p.Put(streamingcoord.BuildPChannelInfoPath(topology.Pchannel), string(b))
+	p.Put(streamingcoord.TopologyKey(topology.Pchannel), string(b))
 }
 
 // AssignPChannel stores a desired topology with one writer.

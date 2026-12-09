@@ -258,7 +258,7 @@ func (c *catalog) CommitReplicaQueryView(ctx context.Context, t *streamingpb.WAL
 	if c.writer == nil || c.writer.value != strconv.FormatInt(t.WriterTerm, 10) {
 		return metastore.ErrRecoveryWriterFenced
 	}
-	return c.saveQueryViews(ctx, t.Pchannel, []*viewpb.QueryViewOfShard{v}, predicates.ValueEqual(streamingcoord.BuildPChannelInfoPath(t.Pchannel), string(topo)))
+	return c.saveQueryViews(ctx, t.Pchannel, []*viewpb.QueryViewOfShard{v}, predicates.ValueEqual(streamingcoord.TopologyKey(t.Pchannel), string(topo)))
 }
 
 func (c *catalog) saveQueryViews(ctx context.Context, pChannelName string, views []*viewpb.QueryViewOfShard, guards ...predicates.Predicate) error {

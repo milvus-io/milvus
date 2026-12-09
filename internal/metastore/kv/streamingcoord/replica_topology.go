@@ -16,8 +16,8 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-// ReplicaTopologyCatalog holds the desired state at the PChannel key. Session
-// routes and acknowledgements never enter this catalog.
+// ReplicaTopologyCatalog stores desired replica sets under wal-topology/ and their
+// revision fences under wal-topology-revision/.
 type ReplicaTopologyCatalog struct{ kv kv.MetaKv }
 
 func NewReplicaTopologyCatalog(meta kv.MetaKv) *ReplicaTopologyCatalog {
@@ -31,19 +31,18 @@ func (c *ReplicaTopologyCatalog) MigrateLegacyPChannels(ctx context.Context) err
 	if err != nil {
 		return err
 	}
+	if len(values) == 0 {
+		return nil
+	}
 	type migration struct {
 		name, previous, next string
 	}
-	var pending []migration
+	pending := make([]migration, 0, len(values))
 	for i, raw := range values {
 		name := path.Base(keys[i])
-		var topology streamingpb.WALReplicaTopology
-		if proto.Unmarshal([]byte(raw), &topology) == nil && topology.Revision > 0 && topology.Pchannel == name {
-			continue
-		}
 		var legacy streamingpb.PChannelMeta
 		if proto.Unmarshal([]byte(raw), &legacy) != nil || legacy.GetChannel().GetName() != name {
-			return merr.WrapErrDataIntegrityMsg("invalid WAL replica topology at %s", keys[i])
+			return merr.WrapErrDataIntegrityMsg("invalid legacy PChannelMeta at %s", keys[i])
 		}
 		term := legacy.Channel.Term
 		for _, history := range legacy.Histories {
@@ -58,20 +57,21 @@ func (c *ReplicaTopologyCatalog) MigrateLegacyPChannels(ctx context.Context) err
 		}
 		pending = append(pending, migration{name: name, previous: raw, next: string(value)})
 	}
-	if len(pending) == 0 {
-		return nil
-	}
-	batchSize := max(1, paramtable.Get().MetaStoreCfg.MaxEtcdTxnNum.GetAsInt()/2)
+	// Each channel needs two puts and one delete in the same transaction.
+	batchSize := max(1, paramtable.Get().MetaStoreCfg.MaxEtcdTxnNum.GetAsInt()/3)
 	for batch := range slices.Chunk(pending, batchSize) {
 		saves := make(map[string]string, 2*len(batch))
-		guards := make([]predicates.Predicate, 0, len(batch))
+		removes := make([]string, 0, len(batch))
+		guards := make([]predicates.Predicate, 0, 2*len(batch))
 		for _, entry := range batch {
-			key := BuildPChannelInfoPath(entry.name)
-			saves[key] = entry.next
+			oldKey := BuildPChannelInfoPath(entry.name)
+			newKey := TopologyKey(entry.name)
+			saves[newKey] = entry.next
 			saves[TopologyRevisionKey(entry.name)] = "1"
-			guards = append(guards, predicates.ValueEqual(key, entry.previous))
+			removes = append(removes, oldKey)
+			guards = append(guards, predicates.ValueEqual(oldKey, entry.previous), predicates.KeyNotExist(newKey))
 		}
-		if err := c.kv.MultiSaveAndRemove(ctx, saves, nil, guards...); err != nil {
+		if err := c.kv.MultiSaveAndRemove(ctx, saves, removes, guards...); err != nil {
 			return err
 		}
 	}
@@ -80,7 +80,7 @@ func (c *ReplicaTopologyCatalog) MigrateLegacyPChannels(ctx context.Context) err
 }
 
 func (c *ReplicaTopologyCatalog) List(ctx context.Context) (map[string]*streamingpb.WALReplicaTopology, error) {
-	keys, values, err := c.kv.LoadWithPrefix(ctx, PChannelMetaPrefix)
+	keys, values, err := c.kv.LoadWithPrefix(ctx, WALTopologyPrefix)
 	if err != nil {
 		return nil, err
 	}
@@ -98,9 +98,13 @@ func (c *ReplicaTopologyCatalog) List(ctx context.Context) (map[string]*streamin
 	return result, nil
 }
 
-// Revision keys live outside the topology scan prefix.
+func TopologyKey(channel string) string {
+	return WALTopologyPrefix + channel
+}
+
+// TopologyRevisionKey is outside the topology scan prefix.
 func TopologyRevisionKey(channel string) string {
-	return MetaPrefix + "pchannel-revision/" + channel
+	return WALTopologyRevisionPrefix + channel
 }
 
 func TopologyRevisionValue(revision int64) string {
@@ -110,7 +114,7 @@ func TopologyRevisionValue(revision int64) string {
 // Save compares the desired state read by the planner. In particular a stale
 // coordinator cannot restore an old membership after a new leader has published.
 func (c *ReplicaTopologyCatalog) Save(ctx context.Context, previous, next *streamingpb.WALReplicaTopology) error {
-	key := BuildPChannelInfoPath(next.Pchannel)
+	key := TopologyKey(next.Pchannel)
 	guard := predicates.KeyNotExist(key)
 	if previous.GetRevision() > 0 {
 		value, err := proto.Marshal(previous)
@@ -129,7 +133,7 @@ func (c *ReplicaTopologyCatalog) Save(ctx context.Context, previous, next *strea
 // Get loads the current writer authorization immediately before executing a
 // handoff operation. A queued RPC cannot authorize a superseded successor.
 func (c *ReplicaTopologyCatalog) Get(ctx context.Context, name string) (*streamingpb.WALReplicaTopology, error) {
-	value, err := c.kv.Load(ctx, BuildPChannelInfoPath(name))
+	value, err := c.kv.Load(ctx, TopologyKey(name))
 	if err != nil {
 		return nil, err
 	}
@@ -146,7 +150,7 @@ func (c *ReplicaTopologyCatalog) Get(ctx context.Context, name string) (*streami
 // LoadAssignedWriterTerm returns the desired writer term and a predicate for the
 // exact stored topology. A missing or closed topology grants no writer term.
 func LoadAssignedWriterTerm(ctx context.Context, name string, load func(context.Context, string) (string, bool, error)) (int64, predicates.Predicate, error) {
-	key := BuildPChannelInfoPath(name)
+	key := TopologyKey(name)
 	raw, found, err := load(ctx, key)
 	if err != nil || !found {
 		return 0, nil, err

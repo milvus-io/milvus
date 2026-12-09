@@ -199,6 +199,7 @@ func TestQueryViewPublicationFencedDuringHandoff(t *testing.T) {
 	topology := &streamingpb.WALReplicaTopology{Pchannel: "p1", WriterTerm: 1, Revision: 1}
 	require.NoError(t, streamingcoord.NewReplicaTopologyCatalog(old.metaKV).Save(ctx, nil, topology))
 	view := &viewpb.QueryViewOfShard{Meta: &viewpb.QueryViewMeta{State: viewpb.QueryViewState_QueryViewStateUp, CollectionId: 1, Vchannel: "p1_1v0", Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{}}}}
+	require.Error(t, old.CommitReplicaQueryView(ctx, &streamingpb.WALReplicaTopology{Pchannel: "\xff"}, view))
 	require.NoError(t, old.CommitReplicaQueryView(ctx, topology, view))
 	next := proto.CloneOf(topology)
 	next.WriterTerm++
