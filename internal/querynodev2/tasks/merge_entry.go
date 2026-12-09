@@ -68,12 +68,16 @@ func (e *mergeEntry) advance() bool {
 	return e.cursor < e.scoreArr.Len()
 }
 
-// greaterInt64Pk: equal scores (within epsilon) → smaller PK is "greater" so it
+// greaterInt64Pk: equal scores (within epsilon) → smaller (PK, element_index) is "greater" so it
 // pops first; otherwise sort by score DESC.
 func (e *mergeEntry) greaterInt64Pk(other *mergeEntry) bool {
 	diff := e.scoreVal() - other.scoreVal()
 	if diff > -epsilon && diff < epsilon {
-		return e.idInt64Val() < other.idInt64Val() // equal score → PK ASC
+		pk, otherPk := e.idInt64Val(), other.idInt64Val()
+		if pk == otherPk && e.elementIdx != nil && other.elementIdx != nil {
+			return e.elementIndexVal() < other.elementIndexVal()
+		}
+		return pk < otherPk // equal score → PK ASC
 	}
 	return diff > 0 // score DESC
 }
@@ -82,7 +86,11 @@ func (e *mergeEntry) greaterInt64Pk(other *mergeEntry) bool {
 func (e *mergeEntry) greaterStringPk(other *mergeEntry) bool {
 	diff := e.scoreVal() - other.scoreVal()
 	if diff > -epsilon && diff < epsilon {
-		return e.idStringVal() < other.idStringVal()
+		pk, otherPk := e.idStringVal(), other.idStringVal()
+		if pk == otherPk && e.elementIdx != nil && other.elementIdx != nil {
+			return e.elementIndexVal() < other.elementIndexVal()
+		}
+		return pk < otherPk
 	}
 	return diff > 0
 }
