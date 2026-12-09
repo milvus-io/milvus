@@ -81,7 +81,7 @@ type rwOptions struct {
 	externalReader    packed.ExternalReaderContext
 	writerFormat      string
 	presentFields     map[FieldID]struct{} // reader: caller-known physically-present field IDs, skips a manifest re-read
-	uniformFields     map[FieldID]struct{} // reader: extra field IDs that must appear in every file of their column group
+	uniformFields     map[FieldID]struct{} // reader: extra field IDs that must appear at the same column position in every file of their column group
 	pkStatsConfig     *PkStatsConfig
 }
 
@@ -232,8 +232,9 @@ func WithPresentFields(present map[FieldID]struct{}) RwOption {
 	}
 }
 
-// WithUniformFields marks extra field IDs that must appear in every file of
-// their column group or in none when scanning packed binlog footers.
+// WithUniformFields marks extra field IDs that must appear at the same column
+// position in every file of their column group (or in none) when scanning
+// packed binlog footers.
 func WithUniformFields(fields map[FieldID]struct{}) RwOption {
 	return func(options *rwOptions) {
 		options.uniformFields = fields
@@ -695,19 +696,30 @@ func packedBinlogPresentFields(ctx context.Context, binlogs []*datapb.FieldBinlo
 				len(perFile), len(paths), fb.GetFieldID())
 		}
 		files := make(map[FieldID]int)
-		for _, fieldIDs := range perFile {
+		positions := make(map[FieldID]int)
+		for fileIdx, fieldIDs := range perFile {
 			if len(fieldIDs) == 0 {
 				return nil, merr.WrapErrDataIntegrityMsg(
-					"packed binlog file in column group %d contains no physical fields", fb.GetFieldID())
+					"packed binlog file %s in column group %d contains no physical fields", paths[fileIdx], fb.GetFieldID())
 			}
 			seen := make(map[FieldID]struct{}, len(fieldIDs))
-			for _, fieldID := range fieldIDs {
+			for colIdx, fieldID := range fieldIDs {
 				if _, dup := seen[fieldID]; dup {
-					continue
+					return nil, merr.WrapErrDataIntegrityMsg(
+						"packed binlog file %s in column group %d contains duplicate field %d",
+						paths[fileIdx], fb.GetFieldID(), fieldID)
 				}
 				seen[fieldID] = struct{}{}
 				present[fieldID] = struct{}{}
 				files[fieldID]++
+				if _, uniform := options.uniformFields[fieldID]; uniform {
+					if prev, ok := positions[fieldID]; ok && prev != colIdx {
+						return nil, merr.WrapErrDataIntegrityMsg(
+							"field %d is at column %d in %s but column %d in an earlier file of column group %d",
+							fieldID, colIdx, paths[fileIdx], prev, fb.GetFieldID())
+					}
+					positions[fieldID] = colIdx
+				}
 			}
 		}
 		for fieldID, count := range files {

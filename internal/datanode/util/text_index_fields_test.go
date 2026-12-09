@@ -198,6 +198,40 @@ func TestStructTextIndexSources(t *testing.T) {
 			require.Nil(t, missing)
 		}
 	})
+	t.Run("packed V2 rejects uniform field whose column position shifts across files", func(t *testing.T) {
+		for _, inventories := range [][][]int64{
+			{{201, 202}, {105, 201, 202}},
+			{{105, 202}, {202}},
+		} {
+			read := mockey.Mock(packed.GetPackedFileFieldIDs).To(func(paths []string, _ *indexpb.StorageConfig, _ *indexcgopb.StoragePluginContext) ([][]int64, error) {
+				require.Equal(t, []string{"first.parquet", "second.parquet"}, paths)
+				return inventories, nil
+			}).Build()
+			missing, err := StructTextIndexSources(ctx, schema, TextIndexSource{
+				StorageVersion: storage.StorageV2,
+				InsertLogs:     []*datapb.FieldBinlog{{FieldID: 0, Binlogs: []*datapb.Binlog{{LogPath: "first.parquet"}, {LogPath: "second.parquet"}}}},
+			})
+			read.UnPatch()
+			require.ErrorIs(t, err, merr.ErrDataIntegrity)
+			require.ErrorContains(t, err, "second.parquet")
+			require.Nil(t, missing)
+		}
+	})
+	t.Run("packed V2 rejects duplicate field ID within one file", func(t *testing.T) {
+		read := mockey.Mock(packed.GetPackedFileFieldIDs).To(func(paths []string, _ *indexpb.StorageConfig, _ *indexcgopb.StoragePluginContext) ([][]int64, error) {
+			require.Equal(t, []string{"first.parquet", "second.parquet"}, paths)
+			return [][]int64{{201, 201}, {201}}, nil
+		}).Build()
+		defer read.UnPatch()
+		missing, err := StructTextIndexSources(ctx, schema, TextIndexSource{
+			StorageVersion: storage.StorageV2,
+			InsertLogs:     []*datapb.FieldBinlog{{FieldID: 0, Binlogs: []*datapb.Binlog{{LogPath: "first.parquet"}, {LogPath: "second.parquet"}}}},
+		})
+		require.ErrorIs(t, err, merr.ErrDataIntegrity)
+		require.ErrorContains(t, err, "first.parquet")
+		require.ErrorContains(t, err, "duplicate field 201")
+		require.Nil(t, missing)
+	})
 	t.Run("no physical inventory is an error", func(t *testing.T) {
 		missing, err := StructTextIndexSources(ctx, schema, TextIndexSource{StorageVersion: storage.StorageV2})
 		require.ErrorIs(t, err, merr.ErrDataIntegrity)
