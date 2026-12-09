@@ -65,9 +65,13 @@ RunExprCacheBestEffort(Fn&& operation) noexcept {
 // Approximate — hash collisions cause shared counters, which is acceptable.
 class FrequencyTracker {
  public:
+    // Allow per-snapshot reuse across many sealed segments before aging.
+    static constexpr uint64_t kDefaultDecayInterval = 100000;
     // Record a cache-key hash and return whether it has reached the threshold.
     bool
-    RecordAndCheck(uint64_t key_hash, uint8_t threshold) {
+    RecordAndCheck(uint64_t key_hash,
+                   uint8_t threshold,
+                   uint64_t decay_interval = kDefaultDecayInterval) {
         if (threshold <= 1) {
             return true;  // no admission control
         }
@@ -78,9 +82,13 @@ class FrequencyTracker {
             counters_[slot].store(254, std::memory_order_relaxed);
         }
 
-        // Periodic decay: every kDecayInterval records, halve all counters.
+        // Invalid direct callers retain the default rather than divide by zero.
+        if (decay_interval == 0) {
+            decay_interval = kDefaultDecayInterval;
+        }
+        // Periodic decay counts admission observations, not cache hits.
         uint64_t count = total_records_.fetch_add(1, std::memory_order_relaxed);
-        if ((count + 1) % kDecayInterval == 0) {
+        if ((count + 1) % decay_interval == 0) {
             Decay();
         }
 
@@ -105,8 +113,6 @@ class FrequencyTracker {
     }
 
     static constexpr size_t kNumSlots = 256 * 1024;  // 256K slots = 256 KiB
-    static constexpr uint64_t kDecayInterval =
-        10000;  // decay every 10K records
 
     std::atomic<uint8_t> counters_[kNumSlots]{};
     std::atomic<uint64_t> total_records_{0};
@@ -119,6 +125,7 @@ enum class CacheMode { Memory, Disk };
 struct CacheConfig {
     CacheMode mode{CacheMode::Disk};
     uint8_t admission_threshold{2};
+    uint64_t admission_decay_interval{FrequencyTracker::kDefaultDecayInterval};
     // Full bitmap pairs materialized by cache hits and raw-expression capture.
     // This heap budget is shared by memory and disk modes.
     size_t materialization_max_bytes{256ULL * 1024 * 1024};
