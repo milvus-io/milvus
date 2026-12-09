@@ -987,6 +987,7 @@ func (t *searchTask) Execute(ctx context.Context) error {
 		Exec:           t.searchShard,
 		StatsClass:     "search/" + t.ConsistencyLevel.String(),
 		Hedgeable:      true,
+		ReadOnly:       true,
 	})
 	if err != nil {
 		log.Warn("search execute failed", zap.Error(err))
