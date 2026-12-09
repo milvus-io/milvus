@@ -1383,6 +1383,189 @@ func TestSnapshotFingerprintIsDeterministicAndContentSensitive(t *testing.T) {
 	require.Equal(t, legacy, current)
 }
 
+func TestSnapshotFingerprintVersionsAndStatsSensitivity(t *testing.T) {
+	withoutStats := createTestSnapshotData()
+	withoutStats.Segments[0].Stats = nil
+
+	withStats := createTestSnapshotData()
+	withStats.Segments[0].Stats = &datapb.Statistics{
+		InsertBinlogSize: 64 * 1024 * 1024,
+		StatsBinlogSize:  4096,
+		TimestampFrom:    100,
+		TimestampTo:      200,
+		NullCounts:       map[int64]int64{101: 5},
+	}
+
+	// Current v2 fingerprints include Stats and detect Stats-only mutations.
+	fpWithoutStats, err := snapshotstorage.SnapshotFingerprint(withoutStats)
+	require.NoError(t, err)
+	fpWithStats, err := snapshotstorage.SnapshotFingerprint(withStats)
+	require.NoError(t, err)
+	assert.False(t, snapshotstorage.IsLegacySnapshotFingerprint(fpWithStats))
+	assert.NotEqual(t, fpWithoutStats, fpWithStats)
+
+	matched, err := snapshotstorage.VerifySnapshotFingerprint(withStats, fpWithStats)
+	require.NoError(t, err)
+	assert.True(t, matched)
+
+	mutatedNulls := createTestSnapshotData()
+	mutatedNulls.Segments[0].Stats = proto.Clone(withStats.Segments[0].Stats).(*datapb.Statistics)
+	mutatedNulls.Segments[0].Stats.NullCounts[101] = 99
+	matched, err = snapshotstorage.VerifySnapshotFingerprint(mutatedNulls, fpWithStats)
+	require.NoError(t, err)
+	assert.False(t, matched, "v2 fingerprint must reject NullCounts mutation")
+
+	mutatedTs := createTestSnapshotData()
+	mutatedTs.Segments[0].Stats = proto.Clone(withStats.Segments[0].Stats).(*datapb.Statistics)
+	mutatedTs.Segments[0].Stats.TimestampFrom = 50
+	matched, err = snapshotstorage.VerifySnapshotFingerprint(mutatedTs, fpWithStats)
+	require.NoError(t, err)
+	assert.False(t, matched, "v2 fingerprint must reject TimestampFrom mutation")
+
+	// Legacy v1 fingerprints exclude Stats so in-flight pre-upgrade jobs still verify.
+	legacyWithoutStats, err := snapshotstorage.LegacySnapshotFingerprint(withoutStats)
+	require.NoError(t, err)
+	assert.True(t, snapshotstorage.IsLegacySnapshotFingerprint(legacyWithoutStats))
+	matched, err = snapshotstorage.VerifySnapshotFingerprint(withStats, legacyWithoutStats)
+	require.NoError(t, err)
+	assert.True(t, matched)
+
+	// Underlying non-Stats changes still fail legacy v1 verification.
+	withStats.Segments[0].NumOfRows++
+	matched, err = snapshotstorage.VerifySnapshotFingerprint(withStats, legacyWithoutStats)
+	require.NoError(t, err)
+	assert.False(t, matched)
+}
+
+func TestClassifyInsertBinlogCoverage(t *testing.T) {
+	schema := &schemapb.CollectionSchema{
+		Name: "struct_array_coverage",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{FieldID: 101, Name: "opt_vec", DataType: schemapb.DataType_FloatVector, Nullable: true},
+		},
+		StructArrayFields: []*schemapb.StructArrayFieldSchema{
+			{
+				FieldID: 200, Name: "docs",
+				Fields: []*schemapb.FieldSchema{
+					{FieldID: 201, Name: "emb", DataType: schemapb.DataType_ArrayOfVector},
+				},
+			},
+			{
+				FieldID: 300, Name: "opt_docs", Nullable: true,
+				Fields: []*schemapb.FieldSchema{
+					{FieldID: 301, Name: "opt_emb", DataType: schemapb.DataType_ArrayOfVector},
+				},
+			},
+			{
+				FieldID: 400, Name: "ext_docs", ExternalField: "ext_docs_col",
+				Fields: []*schemapb.FieldSchema{
+					{FieldID: 401, Name: "ext_emb", DataType: schemapb.DataType_ArrayOfVector},
+				},
+			},
+		},
+	}
+
+	// Opaque group 0 without ChildFields does not prove separate vector/struct groups are present.
+	group0Only := []*datapb.FieldBinlog{{
+		FieldID: 0,
+		Binlogs: []*datapb.Binlog{{LogID: 1, EntriesNum: 1000, MemorySize: 8000}},
+	}}
+	assert.Equal(t, snapshotstorage.InsertBinlogCoverageFullRows, snapshotstorage.ClassifyInsertBinlogCoverage(group0Only, schema, 1000))
+
+	// Nil schema cannot prove column completeness.
+	pkOnly := []*datapb.FieldBinlog{{
+		FieldID: 100,
+		Binlogs: []*datapb.Binlog{{LogID: 1, EntriesNum: 1000, MemorySize: 8000}},
+	}}
+	assert.Equal(t, snapshotstorage.InsertBinlogCoverageFullRows, snapshotstorage.ClassifyInsertBinlogCoverage(pkOnly, nil, 1000))
+
+	// Missing non-nullable StructArray subfield (201) is FullRows, not Complete.
+	assert.Equal(t, snapshotstorage.InsertBinlogCoverageFullRows, snapshotstorage.ClassifyInsertBinlogCoverage(pkOnly, schema, 1000))
+
+	// Covering pk (100) and StructArray subfield (201) across all rows is Complete (nullable 101 optional).
+	complete := []*datapb.FieldBinlog{
+		{FieldID: 0, ChildFields: []int64{100}, Binlogs: []*datapb.Binlog{{LogID: 1, EntriesNum: 1000, MemorySize: 8000}}},
+		{FieldID: 201, Binlogs: []*datapb.Binlog{{LogID: 2, EntriesNum: 1000, MemorySize: 512_000}}},
+	}
+	assert.Equal(t, snapshotstorage.InsertBinlogCoverageComplete, snapshotstorage.ClassifyInsertBinlogCoverage(complete, schema, 1000))
+
+	// Partial row count is CoverageNone.
+	partialRows := []*datapb.FieldBinlog{
+		{FieldID: 100, Binlogs: []*datapb.Binlog{{LogID: 1, EntriesNum: 500, MemorySize: 4000}}},
+		{FieldID: 201, Binlogs: []*datapb.Binlog{{LogID: 2, EntriesNum: 500, MemorySize: 256_000}}},
+	}
+	assert.Equal(t, snapshotstorage.InsertBinlogCoverageNone, snapshotstorage.ClassifyInsertBinlogCoverage(partialRows, schema, 1000))
+
+	// Negative or int64-overflowing EntriesNum must never pass row coverage.
+	negativeEntries := []*datapb.FieldBinlog{
+		{FieldID: 100, Binlogs: []*datapb.Binlog{{LogID: 1, EntriesNum: -10}, {LogID: 2, EntriesNum: 1010}}},
+		{FieldID: 201, Binlogs: []*datapb.Binlog{{LogID: 3, EntriesNum: 1000}}},
+	}
+	assert.Equal(t, snapshotstorage.InsertBinlogCoverageNone, snapshotstorage.ClassifyInsertBinlogCoverage(negativeEntries, schema, 1000))
+
+	overflowEntries := []*datapb.FieldBinlog{
+		{FieldID: 100, Binlogs: []*datapb.Binlog{{LogID: 1, EntriesNum: math.MaxInt64}, {LogID: 2, EntriesNum: 1001}}},
+		{FieldID: 201, Binlogs: []*datapb.Binlog{{LogID: 3, EntriesNum: 1000}}},
+	}
+	assert.Equal(t, snapshotstorage.InsertBinlogCoverageNone, snapshotstorage.ClassifyInsertBinlogCoverage(overflowEntries, schema, 1000))
+
+	// Per-group row filtering: one partial-row group must not erase a full-row nullable vector's NullCounts,
+	// while whole-segment fields stay zeroed under CoverageNone.
+	mixedRowGroups := []*datapb.FieldBinlog{
+		{FieldID: 101, Binlogs: []*datapb.Binlog{{LogID: 1, EntriesNum: 1000, MemorySize: 512_000, FieldNullCounts: map[int64]int64{101: 200}}}},
+		{FieldID: 102, Binlogs: []*datapb.Binlog{{LogID: 2, EntriesNum: 500, MemorySize: 4000, FieldNullCounts: map[int64]int64{102: 10}}}},
+	}
+	derived, cov := snapshotstorage.DeriveSegmentStatsFromBinlogs(mixedRowGroups, nil, nil, nil, schema, 1000)
+	assert.Equal(t, snapshotstorage.InsertBinlogCoverageNone, cov)
+	require.NotNil(t, derived)
+	assert.Zero(t, derived.GetInsertBinlogSize())
+	assert.Zero(t, derived.GetInsertBinlogCount())
+	assert.Nil(t, derived.GetLoadResource())
+	assert.Equal(t, int64(200), derived.GetNullCounts()[101])
+	_, hasPartialField := derived.GetNullCounts()[102]
+	assert.False(t, hasPartialField)
+
+	// MergeMissingSegmentStats caps added non-insert bytes against remaining int64 headroom.
+	dstOverflow := &datapb.Statistics{InsertBinlogSize: math.MaxInt64 - 100}
+	srcOverflow := &datapb.Statistics{StatsBinlogSize: 60, DeltaBinlogSize: 80, DeleteNumRows: 5, DeltaBinlogCount: 1}
+	snapshotstorage.MergeMissingSegmentStats(dstOverflow, srcOverflow)
+	assert.Equal(t, int64(60), dstOverflow.GetStatsBinlogSize())
+	assert.Equal(t, int64(40), dstOverflow.GetDeltaBinlogSize())
+	assert.Equal(t, int64(5), dstOverflow.GetDeleteNumRows())
+	assert.Equal(t, int64(math.MaxInt64), dstOverflow.GetInsertBinlogSize()+dstOverflow.GetStatsBinlogSize()+dstOverflow.GetDeltaBinlogSize())
+
+	// Complete derivation matches storage.BuildStatsFromFieldBinlogs field-for-field.
+	fullInserts := []*datapb.FieldBinlog{
+		{
+			FieldID: 0, ChildFields: []int64{100}, Format: "parquet",
+			Binlogs: []*datapb.Binlog{
+				{LogID: 1, EntriesNum: 600, TimestampFrom: 10, TimestampTo: 20, MemorySize: 4800, FieldNullCounts: map[int64]int64{100: 0}},
+				{LogID: 2, EntriesNum: 400, TimestampFrom: 21, TimestampTo: 40, MemorySize: 3200, FieldNullCounts: map[int64]int64{100: 0}},
+			},
+		},
+		{
+			FieldID: 101, Format: "vortex",
+			Binlogs: []*datapb.Binlog{
+				{LogID: 3, EntriesNum: 1000, TimestampFrom: 10, TimestampTo: 40, MemorySize: 512_000, FieldNullCounts: map[int64]int64{101: 12}},
+			},
+		},
+		{
+			FieldID: 201, Format: "parquet",
+			Binlogs: []*datapb.Binlog{
+				{LogID: 4, EntriesNum: 1000, TimestampFrom: 10, TimestampTo: 40, MemorySize: 256_000, FieldValidElementCounts: map[int64]int64{201: 2500}},
+			},
+		},
+	}
+	fullStats := []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{LogID: 5, MemorySize: 1024}}}}
+	fullBm25 := []*datapb.FieldBinlog{{FieldID: 105, Binlogs: []*datapb.Binlog{{LogID: 6, MemorySize: 2048}}}}
+	fullDeltas := []*datapb.FieldBinlog{{FieldID: 0, Binlogs: []*datapb.Binlog{{LogID: 7, EntriesNum: 9, TimestampFrom: 50, TimestampTo: 60, MemorySize: 512}}}}
+	derivedFull, covFull := snapshotstorage.DeriveSegmentStatsFromBinlogs(fullInserts, fullStats, fullBm25, fullDeltas, schema, 1000)
+	assert.Equal(t, snapshotstorage.InsertBinlogCoverageComplete, covFull)
+	expectedFull := storage.BuildStatsFromFieldBinlogs(fullInserts, fullStats, fullBm25, fullDeltas)
+	assert.True(t, proto.Equal(expectedFull, derivedFull))
+}
+
 func validateSnapshotDataFiles(ctx context.Context, snapshot *snapshotstorage.SnapshotData) error {
 	return snapshotstorage.ValidateExternalSnapshotDataFiles(ctx, "snapshots/100/metadata/1.json", snapshot)
 }
