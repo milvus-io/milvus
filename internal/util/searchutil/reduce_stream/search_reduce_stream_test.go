@@ -990,6 +990,24 @@ func TestSplitSearchResultPreservesQueryBoundaries(t *testing.T) {
 	assertSearchChunk(t, chunks[2], []int64{11}, []float32{0.85}, []int64{0, 1})
 }
 
+func TestSplitSearchResultSlicesHitLocations(t *testing.T) {
+	result := newSearchChunk(2, 2, []testHit{{id: 3, score: 1}, {id: 5, score: 0}}, []testHit{{id: 7, score: 2}})
+	result.HitLocations = &internalpb.SearchHitLocations{
+		PinToken: []byte("attempt"), SegmentIds: []int64{8, 6, 8}, SegmentOffsets: []int64{2, 90, 17},
+	}
+	chunks, err := SplitSearchResult(result, 1)
+	require.NoError(t, err)
+	require.Len(t, chunks, 3)
+	for i, chunk := range chunks {
+		require.Equal(t, result.HitLocations.PinToken, chunk.GetHitLocations().GetPinToken())
+		require.Equal(t, result.HitLocations.SegmentIds[i:i+1], chunk.HitLocations.SegmentIds)
+		require.Equal(t, result.HitLocations.SegmentOffsets[i:i+1], chunk.HitLocations.SegmentOffsets)
+	}
+	result.HitLocations.SegmentOffsets = nil
+	_, err = SplitSearchResult(result, 1)
+	require.Error(t, err)
+}
+
 func TestSplitSearchResultAcceptsUnitThatCrossesThreshold(t *testing.T) {
 	result := newSearchChunk(1, 3, []testHit{
 		{id: 1, score: 0.9},

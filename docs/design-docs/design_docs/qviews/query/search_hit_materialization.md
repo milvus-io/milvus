@@ -39,7 +39,7 @@ offset alongside its existing element index.
 
 The worker transfers ownership for the winning segments only. Explicit release
 closes admission to new reads. Reads already holding a reference finish before
-cleanup. Bound abandoned pins by expiry and drain them on worker shutdown.
+cleanup. Expire abandoned pins at the request deadline, or five minutes after publication when no deadline is available. The QueryView migration lease is independent. Drain pins on worker shutdown.
 Pins and physical offsets are process-local, including on clusters using CDC.
 
 ## Reduction and reads

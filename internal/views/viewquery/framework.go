@@ -10,6 +10,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/shallowcopy"
 	"github.com/milvus-io/milvus/internal/views/execution"
 	"github.com/milvus-io/milvus/internal/views/optimizer"
+	"github.com/milvus-io/milvus/internal/views/qviews"
 	sq "github.com/milvus-io/milvus/internal/views/sqscheduler"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -24,7 +25,8 @@ type coordinator struct {
 }
 
 func NewFramework(provider SegmentHandleProvider, optimizer optimizer.LocalOptimizer, scheduler *sq.SQScheduler) *Framework {
-	return &Framework{execution: &coordinator{provider, optimizer, scheduler}}
+	pins, _ := provider.(HitPinProvider)
+	return &Framework{execution: &coordinator{provider, optimizer, scheduler}, pins: pins}
 }
 
 func (f *coordinator) statistics(ctx context.Context, req *viewpb.StatisticsOnViewRequest) (int64, error) {
@@ -119,6 +121,7 @@ func (f *coordinator) search(ctx context.Context, req *viewpb.SearchOnViewReques
 		scope := readScope(req.ShardId, req.Version, req.Mvcc, search.PartitionIDs)
 		scope.SchemaVersion = &search.SchemaVersion
 		scope.SkipGrowing = search.IgnoreGrowing
+		scope.RetainHitLocations = req.ExecutionOptions.GetRetainHitLocations() && !req.ExecutionOptions.GetFilterOnly()
 		scope.Selection = subSelection(req, i)
 		acquire := workerQueryAcquire.Begin()
 		reads, excluded, err := optimizeAndPin(ctx, f.provider, scope, search, f.optimizer.OptimizeSearch, req.ExecutionOptions.GetFilterOnly())
@@ -143,10 +146,27 @@ func (f *coordinator) search(ctx context.Context, req *viewpb.SearchOnViewReques
 			reads.Release()
 			return nil, err
 		}
+		if scope.RetainHitLocations {
+			prepared.CollectHitLocations()
+		}
 		inputs = append(inputs, sq.SearchSegmentsInput{Reads: reads, Plan: plan, Prepared: prepared})
 		indices = append(indices, i)
 	}
 	var scans []*sq.Future[sq.SearchCandidates]
+	var retained []*sq.PinnedSegments
+	if req.ExecutionOptions.GetRetainHitLocations() && !req.ExecutionOptions.GetFilterOnly() {
+		for _, in := range inputs {
+			retained = append(retained, in.Reads.Retain())
+		}
+		defer func() {
+			for i, reads := range retained {
+				if err != nil && reads.HitStore != nil {
+					reads.HitStore.Release(qviews.FromProtoShardID(req.ShardId), results[indices[i]].GetHitLocations().GetPinToken())
+				}
+				reads.Release()
+			}
+		}()
+	}
 	if len(inputs) > 0 {
 		scans, err = h.SubmitSubSearchSegments(sq.SQInput[[]sq.SearchSegmentsInput]{Payload: inputs})
 		if err != nil {
@@ -162,6 +182,14 @@ func (f *coordinator) search(ctx context.Context, req *viewpb.SearchOnViewReques
 	defer execute.EndError(&err)
 	if err = finishSearches(h, scans, indices, results, input.IsAdvanced); err != nil {
 		return nil, err
+	}
+	for i, reads := range retained {
+		j := indices[i]
+		if results[j].GetHitLocations() != nil {
+			if err := pinSearchHits(ctx, req, requests[j], reads, results[j]); err != nil {
+				return nil, err
+			}
+		}
 	}
 	for i, ids := range pruned {
 		if len(ids) > 0 {

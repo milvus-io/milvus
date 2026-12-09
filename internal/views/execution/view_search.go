@@ -22,15 +22,19 @@ import (
 // PreparedViewSearch owns the native plan and placeholders for one logical search.
 // Physical NQ batches borrow these inputs without mutating their plans or vectors.
 type PreparedViewSearch struct {
-	search          *Search
-	request         *segcore.SearchRequest
-	chains          *preparedQueryNodeFunctionChains
-	memberReadUsage []*internalpb.QueryReadUsage
+	search              *Search
+	request             *segcore.SearchRequest
+	chains              *preparedQueryNodeFunctionChains
+	memberReadUsage     []*internalpb.QueryReadUsage
+	collectHitLocations bool
 }
 
 func PrepareViewSearch(ctx context.Context, collection *segments.Collection, req *querypb.SearchRequest, selected []segments.Segment, nodeID int64) (*PreparedViewSearch, error) {
 	return NewSearch(ctx, collection, req, nodeID).prepareSegmentSearch(selected)
 }
+
+// CollectHitLocations preserves the final winning coordinates of this logical search.
+func (p *PreparedViewSearch) CollectHitLocations() { p.collectHitLocations = true }
 
 func (p *PreparedViewSearch) Release() { p.request.Delete() }
 
@@ -258,6 +262,7 @@ type ViewSearchHits struct {
 	rows            [][]viewHit
 	fields          [][]*schemapb.FieldData
 	segments        []int
+	locations       []*internalpb.SearchHitLocations
 	relatedDataSize int64
 	count           int64
 	l1              *viewL1Inputs
@@ -349,6 +354,22 @@ func (hits *ViewSearchHits) storeOutput(i int, reduced *mergeResult) error {
 		ids[j] = strings.Clone(id)
 	}
 	hits.outputs[i] = out
+	if p.collectHitLocations {
+		segmentIDs := make([]int64, len(hits.parts))
+		for j, part := range hits.parts {
+			segmentIDs[j] = part.segment.ID()
+		}
+		columns, err := searchPlacementColumns(reduced.Sources, segmentIDs, len(out.Scores))
+		if err != nil {
+			return err
+		}
+		if hits.locations == nil {
+			hits.locations = make([]*internalpb.SearchHitLocations, len(hits.outputs))
+		}
+		if len(columns.segmentIDs) > 0 {
+			hits.locations[i] = &internalpb.SearchHitLocations{SegmentIds: columns.segmentIDs, SegmentOffsets: columns.segmentOffsets}
+		}
+	}
 	if p.request.Plan().HasTargetEntries() {
 		row := 0
 		for _, perNQ := range reduced.Sources {
@@ -528,6 +549,34 @@ func (h *ViewSearchHits) Results(ctx context.Context) ([]*internalpb.SearchResul
 	outputs := make([]*internalpb.SearchResults, len(t.originNqs))
 	for i := range outputs {
 		outputs[i] = t.subTaskAt(i).SearchResult()
+		if h.locations != nil {
+			outputs[i].HitLocations = h.locations[i]
+		}
 	}
 	return outputs, nil
+}
+
+// placementColumns contains the worker values of $seg_id and $seg_offset in
+// flattened winner order. Pin metadata and public projection aliases belong to
+// their respective consumers.
+type placementColumns struct {
+	segmentIDs     []int64
+	segmentOffsets []int64
+}
+
+func searchPlacementColumns(sources [][]segmentSource, segmentIDs []int64, rows int) (placementColumns, error) {
+	columns := placementColumns{make([]int64, 0, rows), make([]int64, 0, rows)}
+	for _, chunk := range sources {
+		for _, src := range chunk {
+			if src.InputIdx < 0 || src.InputIdx >= len(segmentIDs) || src.SegOffset < 0 {
+				return placementColumns{}, merr.WrapErrServiceInternalMsg("invalid Search hit source")
+			}
+			columns.segmentIDs = append(columns.segmentIDs, segmentIDs[src.InputIdx])
+			columns.segmentOffsets = append(columns.segmentOffsets, src.SegOffset)
+		}
+	}
+	if len(columns.segmentIDs) != rows {
+		return placementColumns{}, merr.WrapErrServiceInternalMsg("Search hit source count differs from reduced rows")
+	}
+	return columns, nil
 }

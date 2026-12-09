@@ -81,6 +81,9 @@ func (b *orderedChildBuffer) reducibleByteSize(u searchReduceUnit) (int, error) 
 		return 0, err
 	}
 	size := idsSize + 4 + int(b.sizeRow(row)) // Include one float32 score.
+	if u.result.GetHitLocations() != nil {
+		size += 16 // one int64 segment ID and one int64 offset
+	}
 	if indices := data.GetElementIndices(); indices != nil {
 		if row >= int64(len(indices.GetData())) {
 			return 0, merr.WrapErrServiceInternalMsg("Search Unit element index %d is out of range", row)
@@ -117,6 +120,9 @@ func (b *orderedChildBuffer) accept(chunk *internalpb.SearchResults, nq, topK in
 	}
 
 	hitCount := typeutil.GetSizeOfIDs(data.GetIds())
+	if loc := chunk.GetHitLocations(); loc != nil && (len(loc.SegmentIds) != hitCount || len(loc.SegmentOffsets) != hitCount) {
+		return nil, merr.WrapErrServiceInternalMsg("Search hit location count differs from chunk size")
+	}
 	if len(data.GetScores()) != hitCount {
 		return nil, merr.WrapErrServiceInternalMsg("Search Chunk score count %d does not match hit count %d", len(data.GetScores()), hitCount)
 	}
@@ -292,6 +298,16 @@ func SplitSearchResult(result *internalpb.SearchResults, chunkBytes int) ([]*int
 	}
 
 	first := chunks[0]
+	if loc := result.GetHitLocations(); loc != nil {
+		start := 0
+		for _, chunk := range chunks {
+			end := start + len(chunk.GetResultData().GetScores())
+			chunk.HitLocations = &internalpb.SearchHitLocations{
+				PinToken: loc.PinToken, SegmentIds: loc.SegmentIds[start:end], SegmentOffsets: loc.SegmentOffsets[start:end],
+			}
+			start = end
+		}
+	}
 	first.SealedSegmentIDsSearched = append([]int64(nil), result.GetSealedSegmentIDsSearched()...)
 	first.ChannelIDsSearched = append([]string(nil), result.GetChannelIDsSearched()...)
 	first.GlobalSealedSegmentIDs = append([]int64(nil), result.GetGlobalSealedSegmentIDs()...)

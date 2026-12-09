@@ -20,6 +20,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/sqscheduler"
+	"github.com/milvus-io/milvus/internal/views/viewquery/hitpin"
 	"github.com/milvus-io/milvus/internal/views/viewquery/viewquerytest"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -49,10 +50,27 @@ func pinnedGrowingReads(t *testing.T, native *segcore.CCollection, selected []se
 	return sqscheduler.NewPinnedSegments(coll, querypb.DataScope_Streaming, ts, "v1", items, release)
 }
 
+type fixtureHitHandle struct {
+	id       int64
+	released bool
+}
+
+func (h *fixtureHitHandle) ID() int64 { return h.id }
+func (h *fixtureHitHandle) Release()  { h.released = true }
+
 func TestScheduledGrowingSearchAppliesBoostScorers(t *testing.T) {
 	paramtable.Init()
+	lease := &paramtable.Get().QueryViewCfg.LeaseDuration
+	original := lease.GetValue()
+	t.Cleanup(func() { paramtable.Get().Save(lease.Key, original) })
+	require.NoError(t, paramtable.Get().Save(lease.Key, "0s"))
+	initcore.InitTraceConfig(paramtable.Get())
 	initcore.InitExecExpressionFunctionFactory()
-	require.NoError(t, initcore.InitLocalChunkManager(t.TempDir()))
+	storagePath := &paramtable.Get().LocalStorageCfg.Path
+	previousPath := storagePath.GetValue()
+	t.Cleanup(func() { paramtable.Get().Save(storagePath.Key, previousPath) })
+	require.NoError(t, paramtable.Get().Save(storagePath.Key, t.TempDir()))
+	require.NoError(t, initcore.InitLocalChunkManager(storagePath.GetValue()))
 	require.NoError(t, initcore.InitMmapManager(paramtable.Get(), 1))
 	require.NoError(t, initcore.InitTieredStorage(paramtable.Get()))
 	schema := mock_segcore.GenTestCollectionSchema("sn_boost", schemapb.DataType_Int64, false)
@@ -82,12 +100,41 @@ func TestScheduledGrowingSearchAppliesBoostScorers(t *testing.T) {
 	plan.ScoreOption = &planpb.ScoreOption{BoostMode: planpb.BoostMode_BoostModeSum}
 	req.Req.SerializedExprPlan, err = proto.Marshal(plan)
 	require.NoError(t, err)
-	boosted, err := search()
+	var store hitpin.Store
+	defer store.Close()
+	ts := req.Req.MvccTimestamp
+	input := pinnedGrowingReads(t, collection, []segcore.CSegment{segment}, ts, nil, nil)
+	defer input.Release()
+	// The fixture owns the native segment. Track when the hit pin returns its handle.
+	handle := &fixtureHitHandle{id: segment.ID()}
+	reads := sqscheduler.NewSearchHitReadSet(input.Collection, input.Scope, ts, input.VChannel, input.Segments, []*fixtureHitHandle{handle}, &store)
+	boosted, err := viewquerytest.Search(t.Context(), scheduler, reads, req, &viewpb.QueryPlanMVCC{GrowingTimetick: ts})
 	require.NoError(t, err)
 	baseData, boostedData := &schemapb.SearchResultData{}, &schemapb.SearchResultData{}
 	require.NoError(t, proto.Unmarshal(base.GetSlicedBlob(), baseData))
 	require.NoError(t, proto.Unmarshal(boosted.GetSlicedBlob(), boostedData))
 	require.NotEmpty(t, baseData.Scores)
+	require.Nil(t, base.HitLocations)
+	require.NotEmpty(t, boosted.HitLocations.GetPinToken())
+	require.False(t, handle.released)
+	require.Len(t, boosted.HitLocations.SegmentOffsets, len(boostedData.Scores))
+	var pks []int64
+	for _, field := range collection.Schema().GetFields() {
+		if field.IsPrimaryKey {
+			for _, values := range insert.FieldsData {
+				if values.FieldId == field.FieldID {
+					pks = values.GetScalars().GetLongData().GetData()
+				}
+			}
+		}
+	}
+	require.NotEmpty(t, pks)
+	for i, off := range boosted.HitLocations.SegmentOffsets {
+		require.Equal(t, segment.ID(), boosted.HitLocations.SegmentIds[i])
+		require.GreaterOrEqual(t, off, int64(0))
+		require.Less(t, off, int64(len(pks)))
+		require.Equal(t, boostedData.GetIds().GetIntId().Data[i], pks[off])
+	}
 	require.True(t, proto.Equal(baseData.GetIds(), boostedData.GetIds()))
 	require.Len(t, boostedData.Scores, len(baseData.Scores))
 	for i, score := range baseData.Scores {
