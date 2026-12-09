@@ -594,7 +594,10 @@ func TestCopyObjectFilesClassifiesProviderErrors(t *testing.T) {
 			store := snapshotTestStore{copy: func(context.Context, objectstore.CopyRequest) (int64, error) {
 				return 0, tc.cause
 			}}
-			err := CopyObjectFiles(ctx, []FileCopy{item}, "src-bucket", "dst-bucket", store, make(chan struct{}, 1), nil)
+			var progress int64
+			report, err := copyObjectFiles(ctx, []FileCopy{item}, "src-bucket", "dst-bucket", store, make(chan struct{}, 1), func(n int64) {
+				progress += n
+			})
 			require.ErrorIs(t, err, tc.wantErr)
 			require.Equal(t, tc.wantRetryable, merr.IsRetryableErr(err))
 			require.Equal(t, tc.wantNonRetry, merr.IsNonRetryableErr(err))
@@ -603,6 +606,14 @@ func TestCopyObjectFilesClassifiesProviderErrors(t *testing.T) {
 			if tc.wantSameSizeAs != nil {
 				require.Same(t, tc.wantSameSizeAs, gotSizeErr)
 			}
+			require.Zero(t, report.CopiedBytes)
+			require.Zero(t, progress)
+			if tc.wantSizeErr {
+				require.Equal(t, []string{item.DestinationPath}, report.CopiedPaths)
+			} else {
+				require.Empty(t, report.CopiedPaths)
+			}
+			require.ErrorIs(t, CopyObjectFiles(ctx, []FileCopy{item}, "src-bucket", "dst-bucket", store, make(chan struct{}, 1), nil), tc.wantErr)
 		})
 	}
 }

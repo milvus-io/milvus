@@ -65,12 +65,19 @@ Copies retain index definitions, build IDs and index files. Native manifests
 are copied unchanged, and Avro paths are rewritten into the target layout.
 The output uses the upstream V6 snapshot format (Avro OCF with an embedded writer schema).
 
-The native adapter is internal. Consumers need CGO and a compatible
-`milvus-storage.pc`/library; production dependencies do not include Milvus
-`internal/` packages or `libmilvus_core`. Pin the pkg revision and matching native
-library together. Milvus integration fixtures remain under `internal/snapshotio/storage` and
-additionally use Milvus core. Library unit tests have no server-package imports.
-Run both from the repository root with `-tags dynamic,test`.
+The native adapter is internal. Consumers of `pkg/v3/snapshotio` need CGO and a
+compatible `milvus-storage.pc`/library pinned to revision
+`953f0b5f3701f59b2e15793ca4d67a5c6ce203ca` (matching
+`internal/core/thirdparty/milvus-storage/CMakeLists.txt`, which provides
+`loon_manifest_deserialize`). Production dependencies do not include Milvus
+`internal/` packages or `libmilvus_core`, and `pkg/v3/snapshotio` itself does
+not require the `dynamic` build tag. Pure-Go consumers that only need snapshot
+metadata/format helpers or the S3 object store can import
+`pkg/v3/snapshotio/format` and `pkg/v3/objectstorage/store` without CGO. Pin
+the `pkg` revision and matching native library together. Milvus integration
+fixtures remain under `internal/snapshotio/storage` and additionally use Milvus
+core. Library unit tests have no server-package imports. Run both from the
+repository root with `-tags dynamic,test`.
 
 ## Copy lifecycle
 
