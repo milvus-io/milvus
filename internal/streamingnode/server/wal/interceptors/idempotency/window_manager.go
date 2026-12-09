@@ -31,7 +31,7 @@ import (
 )
 
 type cachedRecord struct {
-	*idempotencyview.Record
+	spill.Record
 	window      *Window
 	key         IdempotencyKey
 	expiryIndex int
@@ -178,7 +178,8 @@ func (m *windowManager) addLocked(w *Window, record *idempotencyview.Record) *ca
 		m.removeLocked(old)
 	}
 	m.sequence++
-	item := &cachedRecord{Record: record, window: w, key: key, size: record.Size(), seq: m.sequence}
+	packed := spill.Pack(record)
+	item := &cachedRecord{Record: packed, window: w, key: key, size: packed.Size(), seq: m.sequence}
 	heap.Push(&m.expiry, item)
 	item.global = m.order.PushBack(item)
 	item.local = w.order.PushBack(item)

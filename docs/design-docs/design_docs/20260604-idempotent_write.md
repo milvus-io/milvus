@@ -268,6 +268,11 @@ copy. A result larger than the byte cap spills directly. The byte estimate
 covers record data. Pebble, WAL buffers, Summary chunks and pending requests
 have separate memory costs.
 
+The hot window and its local spill value store a consecutive INT64 PK column
+or request-offset column as its first value and count. Each column is checked
+in its original order; other values stay literal. Only a retry expands the
+ranges. WAL messages and durable Summary sections retain their existing format.
+
 One local Pebble database serves the node's writable PChannels. Each WAL open
 allocates a private range identified by PChannel, term and open generation.
 One batch writes an eight-byte commit TimeTick under the metadata key and the
