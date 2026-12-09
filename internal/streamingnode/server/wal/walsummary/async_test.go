@@ -423,24 +423,29 @@ func TestSummaryPressurePromotesQueuedWritesAndPublication(t *testing.T) {
 	m.ObserveMessage(ctx, newTestDeleteMessage(t, "v1", 100, 10, 1))
 	m.RequestFlushThrough(100)
 	first := m.pendingSealed[0].task
+	m.ObserveMessage(ctx, summaryAlterWAL(150))
+	m.cfg.FlushMaxBytes = 1
+	m.ObserveMessage(ctx, newTestDeleteMessage(t, "v1", 200, 10, 2))
+	require.Len(t, m.pendingSealed, 2)
+	later := m.pendingSealed[1].task
 	require.Empty(t, promoted)
 	require.Empty(t, m.pending)
-	m.flushBacklog(ctx, 100) // Already sealed backlog still needs promotion.
+	m.flushBacklog(ctx, 150)
 	require.True(t, promoted[&first.priority])
+	require.False(t, promoted[&later.priority], "the first chunk carries the AlterWAL marker")
 	require.NoError(t, first.Execute(ctx))
 	manifest := m.manifestTask
 	require.True(t, promoted[&manifest.priority])
 	clear(promoted)
-	m.flushBacklog(ctx, 100) // The first manifest still gates the recovery frontier.
+	m.flushBacklog(ctx, 150) // Only the first manifest still gates the marker.
 	require.Same(t, manifest, m.manifestTask)
 	require.True(t, promoted[&manifest.priority])
+	require.False(t, promoted[&later.priority])
 	require.NoError(t, manifest.Execute(ctx))
-	require.Equal(t, uint64(100), m.LastAcked())
+	require.Equal(t, uint64(150), m.LastAcked())
+	m.flushBacklog(ctx, 200)
+	require.True(t, promoted[&later.priority], "the higher target needs the second chunk")
 	clear(promoted)
-	m.ObserveMessage(ctx, newTestDeleteMessage(t, "v1", 200, 10, 2))
-	m.RequestFlushThrough(200)
-	later := m.pendingSealed[0].task
-	require.Empty(t, promoted, "new work cannot inherit an old pressure target")
 	require.NoError(t, later.Execute(ctx))
 	require.Empty(t, promoted)
 	publication := m.manifestTask
@@ -449,6 +454,8 @@ func TestSummaryPressurePromotesQueuedWritesAndPublication(t *testing.T) {
 	require.False(t, promoted[&publication.priority])
 	require.NoError(t, publication.Execute(ctx))
 	require.Equal(t, uint64(200), m.LastAcked())
+	m.ObserveMessage(ctx, newTestDeleteMessage(t, "v1", 300, 10, 3))
+	require.Empty(t, promoted, "new work cannot inherit an old pressure target")
 	m.terminalErr = context.Canceled
 	m.flushBacklog(ctx, 300)
 	require.Same(t, publication, m.manifestTask)

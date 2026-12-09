@@ -48,10 +48,14 @@ func (m *Manager) flushBacklog(ctx context.Context, target uint64) {
 		return
 	}
 	m.pressureThrough = max(m.pressureThrough, target)
-	// A queued chunk may already cover the target while its upload or first
-	// manifest publication is pending. Leave newer records in the open batch.
+	// A flush marker observed after a seal extends what the upload and first
+	// manifest can acknowledge without changing the chunk's stored coverage.
+	coveredThrough := max(m.sealedThrough, m.uploadedFlushThrough)
+	if n := len(m.pendingSealed); n > 0 {
+		coveredThrough = max(coveredThrough, m.pendingSealed[n-1].flushThrough)
+	}
 	var err error
-	if target > m.sealedThrough {
+	if target > coveredThrough {
 		_, err = m.sealLocked()
 	}
 	failed := err != nil && m.setTerminalErrorLocked(err)
@@ -128,14 +132,16 @@ func (m *Manager) scheduleWrite() {
 		return
 	}
 	var tasks []*chunkWriteTask
+	coveredThrough := max(m.manifest.GetCoverage().GetEndTimeTick(), m.uploadedFlushThrough)
 	for _, sc := range m.pendingSealed {
 		if sc.task == nil {
 			sc.task = &chunkWriteTask{manager: m, chunk: sc}
 			tasks = append(tasks, sc.task)
 		}
-		if sc.Coverage.Start <= m.pressureThrough {
+		if coveredThrough < m.pressureThrough {
 			sc.task.priority.Promote()
 		}
+		coveredThrough = max(coveredThrough, sc.Coverage.End, sc.flushThrough)
 	}
 	m.mu.Unlock()
 	for _, task := range tasks {
