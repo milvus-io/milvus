@@ -18,6 +18,7 @@
 
 #include <cstdint>
 #include <exception>
+#include <memory>
 #include <mutex>
 #include <optional>
 
@@ -27,30 +28,44 @@
 
 namespace milvus::exec {
 
-class Expr;
-
 // Lives in the query context until the synchronous vector search has joined its tasks.
 class OffsetPredicate {
  public:
     OffsetPredicate(expr::TypedExprPtr predicate, QueryContext* query);
+    ~OffsetPredicate();
+
     const knowhere::CandidateEvaluatorView&
     view() const {
         return view_;
     }
+
+    // Verifies that every leaf in the predicate tree can evaluate random row
+    // offsets on this sealed segment (either via raw column chunks or a
+    // scalar index exposing IScalarValueReader / INullReader).
+    bool
+    IsAdmissibleForExplicitIterative() const;
+
+    // Verifies that all leaves support random row-offset evaluation AND at
+    // least one leaf is a heavy scan path (RawData or linear-scan ScalarIndex),
+    // then estimates segment filter ratio via stratified uniform sampling.
     std::optional<double>
-    SampleFilterRatio(int32_t requested_rows,
-                      Expr* compiled_seq_expr = nullptr) const;
+    SampleFilterRatio(int32_t requested_rows) const;
+
     void
     RethrowIfFailed() const;
 
  private:
     struct Worker;
+    std::unique_ptr<Worker>
+    BuildValidatedWorker(bool require_heavy_scan) const;
     void
     CaptureFailure() const noexcept;
+
     expr::TypedExprPtr predicate_;
     QueryContext* query_;
     knowhere::CandidateEvaluatorView view_;
     mutable std::mutex mutex_;
+    mutable std::unique_ptr<Worker> prebuilt_worker_;
     mutable std::exception_ptr failure_;
 };
 

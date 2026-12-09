@@ -36,11 +36,11 @@ type QueryHook interface {
 // whether a filtered vector search should skip Two-Stage pre-filtering and use
 // segment-level iterative deferred evaluation.
 type FilterStrategyInput struct {
-	IndexType           string
-	ExplicitHint        string
-	IsRangeSearch       bool
-	GlobalRefineEnabled bool
-	Anns                *planpb.VectorANNS
+	IndexType        string
+	ExplicitHint     string
+	IsRangeSearch    bool
+	ScalarIndexTypes func(fieldID int64) []string
+	Anns             *planpb.VectorANNS
 }
 
 // IterativeFilterQueryHook is an optional extension implemented by QueryHook

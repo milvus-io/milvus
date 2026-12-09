@@ -70,12 +70,7 @@ func OptimizeSearchParams(ctx context.Context, req *querypb.SearchRequest, query
 			return nil, merr.WrapErrParameterInvalidMsg("missing search query info")
 		}
 		var params map[string]any
-		var autoIterative bool
-		var autoSampleRows int32
-		if !isSecondStageSearch {
-			autoIterative, autoSampleRows = parseAutoIterativeFlags(queryInfo.GetSearchParams())
-		}
-		explicitIterative := isExplicitInnerIterative(queryInfo)
+		autoIterative, autoSampleRows, explicitIterative := inspectIterativeSearchParams(queryInfo, isSecondStageSearch)
 		if explicitIterative && queryInfo.GetHints() == "" {
 			queryInfo.Hints = innerIterativeHint
 		}
@@ -98,7 +93,7 @@ func OptimizeSearchParams(ctx context.Context, req *querypb.SearchRequest, query
 			if withFilter && channelNum > 1 {
 				params[common.ChannelNumKey] = channelNum
 			}
-			globalRefineEnable := paramtable.Get().AutoIndexConfig.GlobalRefineEnable.GetAsBool() && !autoIterative && !explicitIterative
+			globalRefineEnable := paramtable.Get().AutoIndexConfig.GlobalRefineEnable.GetAsBool()
 			// Only check dim threshold and other conditions when global refine is enabled to reduce overhead
 			if globalRefineEnable && (req.GetReq().GetSearchType() == internalpb.SearchType_PURE_ANN_SEARCH_NO_FILTER || req.GetReq().GetSearchType() == internalpb.SearchType_PURE_ANN_SEARCH_WITH_FILTER) {
 				isFloatVector := plan.GetVectorAnns().GetVectorType() <= planpb.VectorType_BFloat16Vector && plan.GetVectorAnns().GetVectorType() >= planpb.VectorType_FloatVector

@@ -36,27 +36,39 @@ BindOffsetInputRecursive(Expr* expr) {
     }
 }
 
+// Inspects an un-decorated physical expression tree BEFORE has_offset_input_
+// is bound (so NGRAM and other non-offset-capable indexes are still detected as
+// ScalarIndex rather than downgraded to RawData). Every leaf must be a
+// SegmentExpr supporting random offset evaluation; *has_heavy_leaf records
+// whether at least one leaf would execute as RawData or a linear-scan index.
 bool
-CanSampleSegmentSources(Expr* expr) {
+InspectOffsetPredicateTree(Expr* expr, bool* has_heavy_leaf) {
     if (expr == nullptr) {
         return false;
     }
     if (const auto* seg_expr = dynamic_cast<const SegmentExpr*>(expr);
         seg_expr != nullptr) {
-        return seg_expr->HasChunkedFieldDataForSampling();
+        if (!seg_expr->CanEvaluateByOffsets()) {
+            return false;
+        }
+        if (has_heavy_leaf != nullptr && seg_expr->IsHeavyScanForIterative()) {
+            *has_heavy_leaf = true;
+        }
+        return true;
     }
     const auto& children = expr->GetInputsRef();
     if (children.empty()) {
         return false;
     }
     for (const auto& child : children) {
-        if (!CanSampleSegmentSources(child.get())) {
+        if (!InspectOffsetPredicateTree(child.get(), has_heavy_leaf)) {
             return false;
         }
     }
     return true;
 }
 }  // namespace
+
 using EvalStatus = knowhere::CandidateEvalStatus;
 
 struct OffsetPredicate::Worker {
@@ -65,14 +77,17 @@ struct OffsetPredicate::Worker {
           query(owner.query_->MakeOffsetContext()),
           ctx(query.get()),
           root(CompileExpression(owner.predicate_, query.get(), {}, false)) {
-        AssertInfo(root != nullptr && root->SupportOffsetInput(),
-                   "offset predicate is not supported");
+    }
+
+    void
+    FinalizeForOffsetEval() {
         BindOffsetInputRecursive(root.get());
         root->MarkNullRejecting();
     }
 
-    // Compile a task-private physical root directly: sequential filter-cache
-    // and batch-LIKE rewrites for a full scan do not apply to arbitrary offsets.
+    // Compile a task-private physical root directly without RawExprCacheAdapter:
+    // sequential filter-cache and batch-LIKE rewrites for a full scan do not
+    // apply to arbitrary candidate row offsets.
     const OffsetPredicate& owner;
     std::unique_ptr<QueryContext> query;
     ExecContext ctx;
@@ -93,7 +108,16 @@ OffsetPredicate::OffsetPredicate(expr::TypedExprPtr predicate,
         *out = nullptr;
         const auto& owner = *static_cast<const OffsetPredicate*>(ctx);
         try {
-            *out = new Worker(owner);
+            {
+                std::lock_guard lock(owner.mutex_);
+                if (owner.prebuilt_worker_ != nullptr) {
+                    *out = owner.prebuilt_worker_.release();
+                    return EvalStatus::Success;
+                }
+            }
+            auto worker = owner.BuildValidatedWorker(false);
+            AssertInfo(worker != nullptr, "offset predicate is not supported");
+            *out = worker.release();
             return EvalStatus::Success;
         } catch (...) {
             owner.CaptureFailure();
@@ -160,51 +184,79 @@ OffsetPredicate::OffsetPredicate(expr::TypedExprPtr predicate,
     };
 }
 
-std::optional<double>
-OffsetPredicate::SampleFilterRatio(int32_t requested_rows,
-                                   Expr* compiled_seq_expr) const {
-    if (requested_rows <= 0 || query_ == nullptr) {
-        return std::nullopt;
+OffsetPredicate::~OffsetPredicate() = default;
+
+std::unique_ptr<OffsetPredicate::Worker>
+OffsetPredicate::BuildValidatedWorker(bool require_heavy_scan) const {
+    if (query_ == nullptr) {
+        return nullptr;
     }
-    checkCancellation(query_);
     const auto active = query_->get_active_count();
     const auto* segment = query_->get_segment();
     if (segment == nullptr || active <= 0 ||
         active > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+        return nullptr;
+    }
+    auto worker = std::make_unique<Worker>(*this);
+    if (worker->root == nullptr || !worker->root->SupportOffsetInput()) {
+        return nullptr;
+    }
+    bool has_heavy_leaf = false;
+    if (!InspectOffsetPredicateTree(worker->root.get(), &has_heavy_leaf)) {
+        return nullptr;
+    }
+    if (require_heavy_scan && !has_heavy_leaf) {
+        return nullptr;
+    }
+    worker->FinalizeForOffsetEval();
+    return worker;
+}
+
+bool
+OffsetPredicate::IsAdmissibleForExplicitIterative() const {
+    if (query_ == nullptr) {
+        return false;
+    }
+    checkCancellation(query_);
+    auto worker = BuildValidatedWorker(/*require_heavy_scan=*/false);
+    if (worker == nullptr) {
+        return false;
+    }
+    std::lock_guard lock(mutex_);
+    if (prebuilt_worker_ == nullptr) {
+        prebuilt_worker_ = std::move(worker);
+    }
+    return true;
+}
+
+std::optional<double>
+OffsetPredicate::SampleFilterRatio(int32_t requested_rows) const {
+    if (requested_rows <= 0 || query_ == nullptr) {
+        return std::nullopt;
+    }
+    checkCancellation(query_);
+    auto worker = BuildValidatedWorker(/*require_heavy_scan=*/true);
+    if (worker == nullptr) {
         return std::nullopt;
     }
 
-    if (compiled_seq_expr != nullptr) {
-        if (!CanSampleSegmentSources(compiled_seq_expr)) {
-            return std::nullopt;
-        }
-    } else {
-        auto check_query = query_->MakeOffsetContext();
-        auto check_root =
-            CompileExpression(predicate_, check_query.get(), {}, false);
-        if (check_root == nullptr ||
-            !CanSampleSegmentSources(check_root.get())) {
-            return std::nullopt;
-        }
-    }
-
-    Worker worker(*this);
+    const auto active = query_->get_active_count();
     constexpr int64_t kMaxSampleRows = 4096;
     const auto count = std::min<int64_t>(
         std::clamp<int64_t>(requested_rows, 1, kMaxSampleRows), active);
-    worker.offsets.resize(static_cast<size_t>(count));
+    worker->offsets.resize(static_cast<size_t>(count));
     if (count == active) {
-        std::iota(worker.offsets.begin(), worker.offsets.end(), int32_t{0});
+        std::iota(worker->offsets.begin(), worker->offsets.end(), int32_t{0});
     } else {
         for (int64_t i = 0; i < count; ++i) {
-            worker.offsets[static_cast<size_t>(i)] = static_cast<int32_t>(
+            worker->offsets[static_cast<size_t>(i)] = static_cast<int32_t>(
                 (i * active + active / (2 * count)) / count);
         }
     }
 
-    EvalCtx eval(&worker.ctx, &worker.offsets);
+    EvalCtx eval(&worker->ctx, &worker->offsets);
     VectorPtr result;
-    worker.root->Eval(eval, result);
+    worker->root->Eval(eval, result);
     auto column = std::dynamic_pointer_cast<ColumnVector>(result);
     AssertInfo(column != nullptr && column->IsBitmap() &&
                    static_cast<int64_t>(column->size()) == count,
@@ -217,7 +269,15 @@ OffsetPredicate::SampleFilterRatio(int32_t requested_rows,
             ++accepted;
         }
     }
-    return 1.0 - static_cast<double>(accepted) / static_cast<double>(count);
+    const double ratio =
+        1.0 - static_cast<double>(accepted) / static_cast<double>(count);
+    {
+        std::lock_guard lock(mutex_);
+        if (prebuilt_worker_ == nullptr) {
+            prebuilt_worker_ = std::move(worker);
+        }
+    }
+    return ratio;
 }
 
 void
