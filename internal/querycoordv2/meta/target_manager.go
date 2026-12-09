@@ -209,26 +209,6 @@ func (mgr *TargetManager) UpdateCollectionNextTarget(ctx context.Context, collec
 	return nil
 }
 
-func mergeDmChannelInfo(infos []*datapb.VchannelInfo) *DmChannel {
-	var dmChannel *DmChannel
-
-	for _, info := range infos {
-		if dmChannel == nil {
-			dmChannel = DmChannelFromVChannel(info)
-			continue
-		}
-
-		if info.SeekPosition.GetTimestamp() < dmChannel.SeekPosition.GetTimestamp() {
-			dmChannel.SeekPosition = info.SeekPosition
-		}
-		dmChannel.DroppedSegmentIds = append(dmChannel.DroppedSegmentIds, info.DroppedSegmentIds...)
-		dmChannel.UnflushedSegmentIds = append(dmChannel.UnflushedSegmentIds, info.UnflushedSegmentIds...)
-		dmChannel.FlushedSegmentIds = append(dmChannel.FlushedSegmentIds, info.FlushedSegmentIds...)
-	}
-
-	return dmChannel
-}
-
 // RemoveCollection removes all channels and segments in the given collection
 func (mgr *TargetManager) RemoveCollection(ctx context.Context, collectionID int64) {
 	mlog.Info(ctx, "remove collection from targets",
