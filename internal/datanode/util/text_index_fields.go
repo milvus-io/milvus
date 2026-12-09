@@ -92,7 +92,7 @@ func StructTextIndexSources(ctx context.Context, schema *schemapb.CollectionSche
 		}
 		return inputs, nil
 	}
-	present, err := textIndexSourceFields(ctx, source, present)
+	present, err := textIndexSourceFields(ctx, schema, source, present)
 	if err != nil {
 		return nil, err
 	}
@@ -128,13 +128,19 @@ func StructTextIndexSources(ctx context.Context, schema *schemapb.CollectionSche
 	return inputs, nil
 }
 
-func textIndexSourceFields(ctx context.Context, source TextIndexSource, present map[int64]struct{}) (map[int64]struct{}, error) {
+func textIndexSourceFields(ctx context.Context, schema *schemapb.CollectionSchema, source TextIndexSource, present map[int64]struct{}) (map[int64]struct{}, error) {
 	for _, group := range source.InsertLogs {
 		if len(group.GetBinlogs()) == 0 {
 			return nil, merr.WrapErrDataIntegrityMsg("text-index source group %d contains no physical files", group.GetFieldID())
 		}
 	}
 	if source.StorageVersion != storage.StorageV1 {
+		structSubFields := make(map[int64]struct{})
+		for _, st := range schema.GetStructArrayFields() {
+			for _, child := range st.GetFields() {
+				structSubFields[child.GetFieldID()] = struct{}{}
+			}
+		}
 		for _, group := range source.InsertLogs {
 			if len(group.GetChildFields()) > 0 {
 				continue
@@ -142,20 +148,39 @@ func textIndexSourceFields(ctx context.Context, source TextIndexSource, present 
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			firstPath := getInsertLogPath(group.GetBinlogs()[0], source.StorageConfig,
-				source.CollectionID, source.PartitionID, source.SegmentID, group.GetFieldID())
-			perFile, err := packed.GetPackedFileFieldIDs([]string{firstPath}, source.StorageConfig, source.PluginContext)
+			paths := make([]string, 0, len(group.GetBinlogs()))
+			for _, binlog := range group.GetBinlogs() {
+				paths = append(paths, getInsertLogPath(binlog, source.StorageConfig,
+					source.CollectionID, source.PartitionID, source.SegmentID, group.GetFieldID()))
+			}
+			perFile, err := packed.GetPackedFileFieldIDs(paths, source.StorageConfig, source.PluginContext)
 			if err != nil {
 				return nil, merr.Wrap(err, "inspect struct text-index source packed footers")
 			}
-			if len(perFile) != 1 {
-				return nil, merr.WrapErrDataIntegrityMsg("packed text-index source returned %d field inventories for 1 file", len(perFile))
+			if len(perFile) != len(paths) {
+				return nil, merr.WrapErrDataIntegrityMsg("packed text-index source returned %d field inventories for %d files", len(perFile), len(paths))
 			}
-			if len(perFile[0]) == 0 {
-				return nil, merr.WrapErrDataIntegrityMsg("packed text-index source file contains no physical fields")
+			files := make(map[int64]int)
+			for _, fileFieldIDs := range perFile {
+				if len(fileFieldIDs) == 0 {
+					return nil, merr.WrapErrDataIntegrityMsg("packed text-index source file contains no physical fields")
+				}
+				seen := make(map[int64]struct{}, len(fileFieldIDs))
+				for _, fieldID := range fileFieldIDs {
+					if _, dup := seen[fieldID]; dup {
+						continue
+					}
+					seen[fieldID] = struct{}{}
+					present[fieldID] = struct{}{}
+					files[fieldID]++
+				}
 			}
-			for _, fieldID := range perFile[0] {
-				present[fieldID] = struct{}{}
+			for fieldID, count := range files {
+				if _, ok := structSubFields[fieldID]; ok && count != len(paths) {
+					return nil, merr.WrapErrDataIntegrityMsg(
+						"struct sub-field %d is stored in %d of %d files of column group %d",
+						fieldID, count, len(paths), group.GetFieldID())
+				}
 			}
 		}
 	}
