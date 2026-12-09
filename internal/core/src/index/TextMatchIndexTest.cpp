@@ -1647,6 +1647,49 @@ TEST(TextMatch, GrowingFirstBatchVisibleImmediately) {
     ASSERT_FALSE(second_res[1]);
 }
 
+TEST(TextMatch, GrowingHitsAreLimitedToTheCollectedPrefix) {
+    class IndexWithCount : public index::TextMatchIndex {
+     public:
+        using TextMatchIndex::TextMatchIndex;
+        int64_t
+        Count() override {
+            return allocation_size;
+        }
+        int64_t allocation_size = 0;
+    };
+    IndexWithCount index(60000, "coverage", "milvus_tokenizer", "{}", false);
+    index.Commit();
+    index.CreateReader(milvus::index::SetBitsetGrowing);
+    const std::array<std::string, 3> texts{"new york", "", "new york"};
+    const std::array<bool, 3> valid{true, false, true};
+    index.AddTextsGrowing(texts.size(), texts.data(), valid.data(), 0);
+    index.Commit();
+    index.Reload();
+
+    // Count() can observe a commit before the searcher, or a reload can
+    // advance the searcher after Count() has sized the collector's bitmap.
+    for (const int64_t allocation_size : {4, 2}) {
+        SCOPED_TRACE(allocation_size);
+        index.allocation_size = allocation_size;
+        const size_t covered = std::min<size_t>(allocation_size, texts.size());
+        auto check = [&](const TargetBitmap& hits) {
+            ASSERT_EQ(hits.size(), covered);
+            EXPECT_TRUE(hits[0]);
+            EXPECT_FALSE(hits[1]);
+            if (covered == 3) {
+                EXPECT_TRUE(hits[2]);
+            }
+        };
+        check(index.MatchQuery("new", 1));
+        check(index.MatchQuery("new york", 2));
+        check(index.PhraseMatchQuery("new york", 0));
+        check(index.FuzzyMatchQuery("york", 1));
+        auto validity = index.IsNotNull();
+        ASSERT_GE(validity.size(), covered);
+        EXPECT_FALSE(validity[1]);
+    }
+}
+
 TEST(TextMatch, GrowingNaive) {
     auto schema = GenTestSchema();
     auto seg = CreateGrowingSegment(schema, empty_index_meta);

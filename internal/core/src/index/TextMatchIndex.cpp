@@ -34,6 +34,14 @@ StripTextLogPrefix(const std::string& path, const std::string& base_prefix) {
     }
     return path;
 }
+// Growing collectors discard hits outside the preallocated bitmap. A newer
+// searcher cannot extend it, and an older searcher only covers its own prefix.
+void
+TruncateToSearcherCoverage(TargetBitmap& bitset, uint32_t covered) {
+    if (covered < bitset.size()) {
+        bitset.resize(covered);
+    }
+}
 }  // namespace
 
 TextMatchIndex::TextMatchIndex(int64_t commit_interval_in_ms,
@@ -275,6 +283,7 @@ TextMatchIndex::AddTextsGrowing(size_t n,
                                 const std::string* texts,
                                 const bool* valids,
                                 int64_t offset_begin) {
+    // Record NULLs before indexing so validity is final for every visible document.
     if (valids != nullptr) {
         std::vector<size_t> null_offsets;
         for (int i = 0; i < n; i++) {
@@ -509,7 +518,8 @@ TextMatchIndex::MatchQuery(const std::string& query,
                            uint32_t min_should_match) {
     tracer::AutoSpan span("TextMatchIndex::MatchQuery", tracer::GetRootSpan());
     TargetBitmap bitset = PrepareBitset();
-    wrapper_->match_query(query, min_should_match, &bitset);
+    TruncateToSearcherCoverage(
+        bitset, wrapper_->match_query(query, min_should_match, &bitset));
     return bitset;
 }
 
@@ -518,7 +528,8 @@ TextMatchIndex::PhraseMatchQuery(const std::string& query, uint32_t slop) {
     tracer::AutoSpan span("TextMatchIndex::PhraseMatchQuery",
                           tracer::GetRootSpan());
     TargetBitmap bitset = PrepareBitset();
-    wrapper_->phrase_match_query(query, slop, &bitset);
+    TruncateToSearcherCoverage(
+        bitset, wrapper_->phrase_match_query(query, slop, &bitset));
     return bitset;
 }
 
@@ -528,7 +539,8 @@ TextMatchIndex::FuzzyMatchQuery(const std::string& query,
     tracer::AutoSpan span("TextMatchIndex::FuzzyMatchQuery",
                           tracer::GetRootSpan());
     TargetBitmap bitset = PrepareBitset();
-    wrapper_->fuzzy_match_query(query, max_edit_distance, &bitset);
+    TruncateToSearcherCoverage(
+        bitset, wrapper_->fuzzy_match_query(query, max_edit_distance, &bitset));
     return bitset;
 }
 
