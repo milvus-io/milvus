@@ -225,6 +225,8 @@ TEST(OffsetPredicateTest, SamplingBoundsValueLookupCompositeAndInvertedGate) {
     auto str_fid = schema->AddDebugField("text", DataType::VARCHAR);
     auto num_fid = schema->AddDebugField("num", DataType::INT64);
     auto inv_fid = schema->AddDebugField("inv_only", DataType::VARCHAR);
+    auto inv_raw_fid = schema->AddDebugField("inv_raw", DataType::VARCHAR);
+    auto bmp_fid = schema->AddDebugField("bmp_nocache", DataType::VARCHAR);
     auto ngram_fid = schema->AddDebugField("ngram_text", DataType::VARCHAR);
     auto json_fid = schema->AddDebugField("meta", DataType::JSON);
     schema->set_primary_field_id(pk);
@@ -259,6 +261,8 @@ TEST(OffsetPredicateTest, SamplingBoundsValueLookupCompositeAndInvertedGate) {
     SetStringField(raw, str_fid, str_vals);
     SetInt64Field(raw, num_fid, num_vals);
     SetStringField(raw, inv_fid, str_vals);
+    SetStringField(raw, inv_raw_fid, str_vals);
+    SetStringField(raw, bmp_fid, str_vals);
     SetStringField(raw, ngram_fid, str_vals);
 
     auto sort_str_idx = milvus::BuildTestScalarIndex<std::string>(
@@ -326,17 +330,48 @@ TEST(OffsetPredicateTest, SamplingBoundsValueLookupCompositeAndInvertedGate) {
     json_info.index = CreateTestIndex("json_inv", std::move(json_idx));
     idx_seg->LoadIndex(json_info);
 
-    // Load raw field data ONLY for pk, vec, and meta (leaving str_fid, num_fid, and inv_fid index-only!).
-    LoadGeneratedDataIntoSegment(raw,
-                                 idx_seg.get(),
-                                 /*with_mmap=*/false,
-                                 {str_fid.get(), num_fid.get(), inv_fid.get()});
+    auto inv_raw_idx = milvus::BuildTestScalarIndex<std::string>(
+        index::families::kInverted, kChunkRows, str_vals.data());
+    LoadIndexInfo inv_raw_info{};
+    inv_raw_info.field_id = inv_raw_fid.get();
+    inv_raw_info.field_type = DataType::VARCHAR;
+    inv_raw_info.index_params =
+        GenIndexParams(inv_raw_idx.get(), index::families::kInverted);
+    SetTestIndexMetadata(
+        inv_raw_info, *inv_raw_idx, index::families::kInverted);
+    inv_raw_info.index = CreateTestIndex("inv_raw", std::move(inv_raw_idx));
+    idx_seg->LoadIndex(inv_raw_info);
+
+    auto bmp_idx = milvus::BuildTestScalarIndex<std::string>(
+        index::families::kBitmap, kChunkRows, str_vals.data());
+    ASSERT_TRUE(bmp_idx->Caps().value_lookup);
+    ASSERT_FALSE(bmp_idx->Caps().cheap_value_lookup);
+    LoadIndexInfo bmp_info{};
+    bmp_info.field_id = bmp_fid.get();
+    bmp_info.field_type = DataType::VARCHAR;
+    bmp_info.index_params =
+        GenIndexParams(bmp_idx.get(), index::families::kBitmap);
+    SetTestIndexMetadata(bmp_info, *bmp_idx, index::families::kBitmap);
+    bmp_info.index = CreateTestIndex("bmp_nocache", std::move(bmp_idx));
+    idx_seg->LoadIndex(bmp_info);
+
+    // Load raw field data ONLY for pk, vec, inv_raw, ngram_text, and meta
+    // (leaving str_fid, num_fid, inv_fid, and bmp_fid index-only!).
+    LoadGeneratedDataIntoSegment(
+        raw,
+        idx_seg.get(),
+        /*with_mmap=*/false,
+        {str_fid.get(), num_fid.get(), inv_fid.get(), bmp_fid.get()});
     ASSERT_TRUE(idx_seg->HasIndex(str_fid));
     ASSERT_FALSE(idx_seg->HasFieldData(str_fid));
     ASSERT_TRUE(idx_seg->HasIndex(num_fid));
     ASSERT_FALSE(idx_seg->HasFieldData(num_fid));
     ASSERT_TRUE(idx_seg->HasIndex(inv_fid));
     ASSERT_FALSE(idx_seg->HasFieldData(inv_fid));
+    ASSERT_TRUE(idx_seg->HasIndex(inv_raw_fid));
+    ASSERT_TRUE(idx_seg->HasFieldData(inv_raw_fid));
+    ASSERT_TRUE(idx_seg->HasIndex(bmp_fid));
+    ASSERT_FALSE(idx_seg->HasFieldData(bmp_fid));
     ASSERT_TRUE(idx_seg->HasJsonIndex(json_fid));
 
     QueryContext idx_qctx(
@@ -371,6 +406,28 @@ TEST(OffsetPredicateTest, SamplingBoundsValueLookupCompositeAndInvertedGate) {
                              &idx_qctx);
     EXPECT_FALSE(inv_pred.IsAdmissibleForExplicitIterative());
     EXPECT_FALSE(inv_pred.SampleFilterRatio(24).has_value());
+    // Uncached BITMAP without raw chunks (value_lookup=true, cheap_value_lookup=false) is rejected to avoid O(cardinality) per-offset scan
+    OffsetPredicate bmp_pred(
+        ParseFilterExpr(schema, "bmp_nocache == 'xx_hit_yy'"), &idx_qctx);
+    EXPECT_FALSE(bmp_pred.IsAdmissibleForExplicitIterative());
+    EXPECT_FALSE(
+        OffsetPredicate(
+            ParseFilterExpr(schema,
+                            "text like '%hit%' and bmp_nocache == 'xx_hit_yy'"),
+            &idx_qctx)
+            .SampleFilterRatio(24)
+            .has_value());
+    // INVERTED with raw chunks admits prefix-less multi-wildcard Match ('%hit%yy') while keeping fixed-prefix Match ('xx_hit%yy') on Tantivy pre-filter
+    EXPECT_DOUBLE_EQ(
+        *OffsetPredicate(ParseFilterExpr(schema, "inv_raw like '%hit%yy'"),
+                         &idx_qctx)
+             .SampleFilterRatio(kChunkRows),
+        0.75);
+    EXPECT_FALSE(
+        OffsetPredicate(ParseFilterExpr(schema, "inv_raw like 'xx_hit%yy'"),
+                        &idx_qctx)
+            .SampleFilterRatio(24)
+            .has_value());
     // NGRAM-indexed field WITH raw chunks loaded must still be recognized as ScalarIndex (not downgraded to RawData!)
     ASSERT_TRUE(idx_seg->HasIndex(ngram_fid));
     ASSERT_TRUE(idx_seg->HasFieldData(ngram_fid));
@@ -573,11 +630,12 @@ TEST(OffsetPredicateTest,
     EXPECT_EQ(g_hook_calls.load(std::memory_order_relaxed), 3);
 
     // 6. GlobalRefine (y = 2.0) + Auto-Iterative (x = 2.0 at p=0.50) stack multiplicatively:
-    //    segment returns R = 2 * kTopK = 20 post-filter coarse candidates!
+    //    even at high ef0 = 80 > 2 * kTopK, segment target R stays anchored at 2 * kTopK = 20
+    //    (not inflated to ef0 = 80) while exploration beam scales to x * max(ef0, R) = 160!
     g_hook_calls.store(0, std::memory_order_relaxed);
     auto global_refine_iter_plan = make_plan(
         "text like '%keep%'",
-        R"({"ef":15,"skip_refine":true,"__auto_iterative_filter":true,"__auto_iterative_sample_rows":32})",
+        R"({"ef":80,"skip_refine":true,"__auto_iterative_filter":true,"__auto_iterative_sample_rows":32})",
         "",
         /*search_topk_ratio=*/2.0f,
         /*refine_topk_ratio=*/1.5f);
