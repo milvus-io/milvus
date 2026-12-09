@@ -781,7 +781,10 @@ func cancelGoDQL(t *testing.T, ctx context.Context, operator *client.Client, col
 func TestCancelGoExternalSearchAndQuery(t *testing.T) {
 	const dim, nq, rowsPerFile, files = 512, 16384, 4000, 10
 	ctx := hp.CreateContext(t, time.Second*common.DefaultTimeout)
-	app := hp.CreateDefaultMilvusClient(ctx, t)
+	calls := &runningRequestSearchWireCounter{methods: []string{"/Search", "/Query"}}
+	cfg := hp.GetDefaultClientConfig()
+	cfg.DialOptions = append(cfg.DialOptions, grpc.WithStatsHandler(calls))
+	app := hp.CreateMilvusClient(ctx, t, cfg)
 	operator := hp.CreateDefaultMilvusClient(ctx, t)
 	storeConfig := getMinIOConfig()
 	store, err := newMinIOClient(storeConfig)
@@ -876,7 +879,9 @@ func TestCancelGoExternalSearchAndQuery(t *testing.T) {
 			_, err := search(ctx, input)
 			return err
 		})
+		before := calls.sent.Load()
 		require.Equal(t, baselineID, verify(), "virtual primary key changed after cancellation")
+		require.EqualValues(t, 1, calls.sent.Load()-before, "external recovery Search must use its original RPC")
 	})
 
 	t.Run("Query", func(t *testing.T) {
@@ -916,7 +921,9 @@ func TestCancelGoExternalSearchAndQuery(t *testing.T) {
 			_, err := query(ctx, expr, queryLimit)
 			return err
 		})
+		before := calls.sent.Load()
 		verify()
+		require.EqualValues(t, 1, calls.sent.Load()-before, "external recovery Query must use its original RPC")
 	})
 }
 

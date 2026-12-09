@@ -1,8 +1,9 @@
 """Standard CI coverage for viewing and canceling running requests."""
 
 import asyncio
+from base64 import b64encode
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, ExitStack
 from threading import Barrier, Event
 from time import monotonic, sleep
 from unittest.mock import Mock
@@ -18,6 +19,7 @@ from common.running_requests import (
     STRUCT_DIM,
     STRUCT_ROWS,
     TOPK,
+    assert_ranked_control,
     assert_running_request_owner_answer,
     assert_struct_query_rows,
     dql_rpc_attempts,
@@ -33,15 +35,6 @@ from common.running_requests import (
     search_for_management,
     validate_management_records,
     wait_for_requests,
-)
-from common.running_requests import (
-    check_cancel_iterator_batch_preserves_independent_iterator as check_cancel_iterator_batch_preserves_independent_iterator,
-)
-from common.running_requests import (
-    check_cancel_search_on_specialized_index as check_cancel_search_on_specialized_index,
-)
-from common.running_requests import (
-    check_rest_manage_indexed_search as check_rest_manage_indexed_search,
 )
 from common.running_requests import (
     indexed_search as indexed_search,
@@ -86,8 +79,6 @@ def single_node_id(result):
 
 @pytest.fixture(scope="module")
 def expression_collection(request):
-    from contextlib import ExitStack
-
     from pymilvus import MilvusClient
 
     uri = (
@@ -1150,12 +1141,58 @@ class TestRunningRequestsIndexes:
         ],
         indirect=True,
     )
-    def test_cancel_search_on_specialized_index(self, running_requests_endpoint, indexed_search):
-        return check_cancel_search_on_specialized_index(
-            running_requests_endpoint=running_requests_endpoint,
-            indexed_search=indexed_search,
-            management_transport="python",
-        )
+    def test_cancel_search_on_specialized_index(self, indexed_search):
+        path, collection, app, operator, vectors, search = indexed_search
+        # Each partition retains both even- and odd-ID BM25 text samples.
+        target_expr, control_expr = "id % 4 < 2", "id % 4 >= 2"
+        reason = f"indexed-cancel-{uuid4().hex}"
+        baseline = search(app, vectors, filter_expr=control_expr)
+        start = Barrier(2)
+
+        def invoke(expr):
+            start.wait(timeout=10)
+            return search(app, vectors, filter_expr=expr)
+
+        with dql_rpc_attempts(app) as attempts, ThreadPoolExecutor(max_workers=2) as pool:
+            calls = {expr: pool.submit(invoke, expr) for expr in (target_expr, control_expr)}
+            rows = wait_for_requests(operator, collection, calls)
+            target, control = rows[target_expr], rows[control_expr]
+            for row in rows.values():
+                assert row.nq == len(vectors) and row.topk == TOPK and row.cancellable, row
+            assert target.request_id != control.request_id
+
+            def require_in_flight():
+                for expr, call in calls.items():
+                    if call.done():
+                        call.result()
+                        pytest.fail(f"Search {expr!r} completed before Cancel")
+
+            require_in_flight()
+            canceled = operator.cancel_requests([target.request_id], reason=reason, timeout=10)
+            canceled_ids = [row.request_id for row in canceled.canceled]
+            not_found, undetermined = canceled.not_found, canceled.undetermined
+            assert canceled_ids == [target.request_id], canceled_ids
+            assert not_found == undetermined == [], (not_found, undetermined)
+            with pytest.raises(MilvusException) as error:
+                calls[target_expr].result(timeout=60)
+            assert error.value.code == 3002 and reason in error.value.message
+            control_hits = calls[control_expr].result(timeout=90)
+            assert attempts[control_expr] == 1, f"Control Search was sent {attempts[control_expr]} times"
+            assert_ranked_control(
+                control_hits,
+                baseline,
+                vectors,
+                search,
+                app,
+                descending=path in ("sparse", "bm25"),
+                eligible=lambda pk: 0 <= pk < ROWS and pk % 4 >= 2,
+            )
+
+        remaining = operator.list_running_requests(collection_name=collection, timeout=10)
+        assert remaining.complete, remaining
+        for owner in {target.proxy_id, control.proxy_id}:
+            assert_running_request_owner_answer(remaining, owner)
+        assert {target.request_id, control.request_id}.isdisjoint(row.request_id for row in remaining.requests)
 
     @pytest.mark.tags(CaseLabel.L1)
     @pytest.mark.parametrize(
@@ -1168,13 +1205,115 @@ class TestRunningRequestsIndexes:
     )
     @pytest.mark.parametrize("query_transport", ["python", "rest"])
     def test_rest_manage_indexed_search(self, running_requests_endpoint, indexed_search, query_transport, token):
-        return check_rest_manage_indexed_search(
-            running_requests_endpoint=running_requests_endpoint,
-            indexed_search=indexed_search,
-            query_transport=query_transport,
-            token=token,
-            management_transport="rest",
+        path, collection, app, _, vectors, search = indexed_search
+        uri = f"{running_requests_endpoint}"
+        expr = "id >= 0"
+        reason = f"rest-indexed-cancel-{uuid4().hex}"
+
+        def records(*, owning_proxy_id=None):
+            result = management_call("rest", uri, token, "list", collection=collection)
+            assert result["code"] == 0, result
+            if owning_proxy_id is not None:
+                assert owning_proxy_id in result["nodes"], result
+            return result["rows"]
+
+        def rest_search(data):
+            if path == "binary":
+                data = [b64encode(value).decode("ascii") for value in data]
+            response = post_running_requests_rest(
+                uri,
+                "entities/search",
+                headers={"Authorization": f"Bearer {token}"} if token else {},
+                json={
+                    "collectionName": collection,
+                    "annsField": "vector",
+                    "data": data,
+                    "filter": expr,
+                    "limit": TOPK,
+                    "searchParams": {"params": {"nprobe": 64} if path == "ivf" else {}},
+                },
+                timeout=90,
+            )
+            response.raise_for_status()
+            return response.json()
+
+        baseline = search(app, vectors[:1], filter_expr=expr)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            call = (
+                pool.submit(rest_search, vectors)
+                if query_transport == "rest"
+                else pool.submit(search, app, vectors, filter_expr=expr)
+            )
+            deadline = monotonic() + 30
+            while monotonic() < deadline:
+                rows = [row for row in records() if row["expr"] == expr and row["kind"] == "Search"]
+                if rows:
+                    assert len(rows) == 1, rows
+                    request_id = rows[0]["id"]
+                    owning_proxy_id = rows[0]["proxy"]
+                    break
+                if call.done():
+                    outcome = call.result()
+                    if query_transport == "rest":
+                        assert outcome["code"] == 0, outcome
+                    pytest.fail("Search completed before REST List captured it")
+                sleep(0.02)
+            else:
+                pytest.fail("REST List did not capture indexed Search")
+            canceled = management_call("rest", uri, token, "cancel", ids=[request_id], reason=reason)
+            assert canceled["code"] == 0, canceled
+            assert [row["id"] for row in canceled["rows"]] == [request_id], canceled
+            assert canceled["not_found"] == canceled["undetermined"] == [], canceled
+            if query_transport == "rest":
+                outcome = call.result(timeout=95)
+                assert outcome["code"] == 3002 and reason in outcome["message"], outcome
+            else:
+                with pytest.raises(MilvusException) as error:
+                    call.result(timeout=95)
+                assert error.value.code == 3002 and reason in error.value.message
+        remaining = records(owning_proxy_id=owning_proxy_id)
+        assert not remaining, remaining
+        if query_transport == "rest":
+            result = rest_search(vectors[:1])
+            assert result["code"] == 0 and result["topks"] == [TOPK] and type(result["topks"][0]) is int, result
+            actual = [[{"id": int64_value(hit["id"]), "distance": hit["distance"]} for hit in result["data"]]]
+        else:
+            actual = search(app, vectors[:1], filter_expr=expr)
+        assert_ranked_control(
+            actual,
+            baseline,
+            vectors[:1],
+            search,
+            app,
+            descending=path in {"sparse", "bm25"},
+            eligible=lambda pk: 0 <= pk < ROWS,
         )
+
+
+def iterator_page_ids(page, kind, batch_size):
+    ids = list(page.ids()) if kind == "Search" else [row["id"] for row in page]
+    assert len(ids) == batch_size
+    assert all(
+        isinstance(pk, (int, np.integer)) and not isinstance(pk, bool) and 0 <= pk < ROWS for pk in ids
+    ), "Invalid Int64 primary key in iterator page"
+    assert len(set(ids)) == batch_size
+    return ids
+
+
+def assert_search_iterator_page(actual, actual_ids, expected, batch_size):
+    expected_ids = iterator_page_ids(expected, "Search", batch_size)
+    distances = list(actual.distances())
+    expected_distances = list(expected.distances())
+    assert len(distances) == len(expected_distances) == batch_size
+    assert all(left <= right for left, right in zip(distances, distances[1:])), "L2 page is out of order"
+    assert set(actual_ids) == set(expected_ids)
+    assert dict(zip(actual_ids, distances)) == pytest.approx(dict(zip(expected_ids, expected_distances)))
+
+
+def assert_query_iterator_page(page, ids, start, batch_size, inserted_vectors):
+    assert ids == list(range(start, start + batch_size))
+    for row in page:
+        assert row["vector"] == inserted_vectors[row["id"]], f"Wrong vector for ID {row['id']}"
 
 
 class TestRunningRequestsIterators:
@@ -1188,20 +1327,132 @@ class TestRunningRequestsIterators:
         management_clients,
         monkeypatch,
         transport,
-        host,
-        port,
         token,
     ):
-        return check_cancel_iterator_batch_preserves_independent_iterator(
-            running_requests_endpoint=running_requests_endpoint,
-            kind=kind,
-            management_clients=management_clients,
-            monkeypatch=monkeypatch,
-            transport=transport,
-            host=host,
-            port=port,
-            token=token,
-        )
+        """Verify that canceling one iterator batch preserves a second iterator.
+
+        Read the control iterator's first page, cancel the registered target batch,
+        and check that the control iterator returns its expected second page.
+        """
+        app, operator = management_clients
+        collection = f"running_requests_iterator_{uuid4().hex}"
+        expr = f"id >= -{int(uuid4().hex[:7], 16)}"
+        reason = f"iterator-batch-{uuid4().hex}"
+
+        batch_size = 8192 if kind == "Search" else 16384
+        inserted_vectors = {}
+
+        def capture_vectors(batch):
+            inserted_vectors.update((row["id"], row["vector"]) for row in batch if row["id"] < 2 * batch_size)
+
+        capture = capture_vectors if kind == "Query" else None
+        with search_collection(app, collection, on_insert=capture) as vectors, ExitStack() as resources:
+
+            def iterator(client):
+                if kind == "Search":
+                    return client.search_iterator(
+                        collection,
+                        data=vectors[:1].tolist(),
+                        anns_field="vector",
+                        batch_size=8192,
+                        limit=24576,
+                        filter=expr,
+                        search_params={"metric_type": "L2"},
+                        timeout=90,
+                    )
+                return client.query_iterator(
+                    collection,
+                    batch_size=16384,
+                    limit=49152,
+                    filter=expr,
+                    output_fields=["id", "vector"],
+                    timeout=90,
+                )
+
+            target = iterator(app)
+            resources.callback(target.close)
+            reference = iterator(operator)
+            resources.callback(reference.close)
+
+            first = reference.next()
+            first_ids = iterator_page_ids(first, kind, batch_size)
+            if kind == "Search":
+                with ExitStack() as baseline_resources:
+                    baseline = iterator(operator)
+                    baseline_resources.callback(baseline.close)
+                    baseline_first = baseline.next()
+                    baseline_next = baseline.next()
+
+            if kind == "Search":
+                assert_search_iterator_page(first, first_ids, baseline_first, batch_size)
+            else:
+                assert_query_iterator_page(first, first_ids, 0, batch_size, inserted_vectors)
+
+            stub = app._get_connection()._stub
+            original = getattr(stub, kind)
+            attempts = []
+
+            def counted_rpc(*args, **kwargs):
+                attempts.append(1)
+                return original(*args, **kwargs)
+
+            with (
+                monkeypatch.context() as patch,
+                ThreadPoolExecutor(max_workers=1) as pool,
+            ):
+                patch.setattr(stub, kind, counted_rpc)
+                call = pool.submit(target.next)
+                row = wait_for_requests(operator, collection, {expr: call}, kind)[expr]
+                assert len(attempts) == 1 and row.cancellable and row.collection_name == collection, row
+                if transport == "rest":
+                    uri = f"{running_requests_endpoint}"
+                    listed = management_call(transport, uri, token, "list", collection=collection)
+                    assert listed["code"] == 0, listed
+                    matches = [record for record in listed["rows"] if record["id"] == row.request_id]
+                    assert len(matches) == 1 and matches[0]["kind"] == kind, listed
+                    result = management_call(transport, uri, token, "cancel", ids=[matches[0]["id"]], reason=reason)
+                    assert result["code"] == 0, result
+                    assert [record["id"] for record in result["rows"]] == [row.request_id], result
+                    assert result["not_found"] == result["undetermined"] == [], result
+                    assert row.proxy_id in result["nodes"], result
+                    (canceled_row,) = result["rows"]
+                    assert canceled_row["trace"] == row.trace_id, canceled_row
+                    assert canceled_row["state"] in {"Queued", "Running"}, canceled_row
+                    assert (
+                        canceled_row["kind"],
+                        canceled_row["proxy"],
+                        canceled_row["user"],
+                        canceled_row["collection"],
+                    ) == (row.type, row.proxy_id, row.user, row.collection_name), canceled_row
+                else:
+                    canceled = operator.cancel_requests([row.request_id], reason=reason, timeout=10)
+                    assert_running_request_owner_answer(canceled, row.proxy_id)
+                    (snapshot,) = canceled.canceled
+                    assert (snapshot.request_id, snapshot.proxy_id, snapshot.trace_id) == (
+                        row.request_id, row.proxy_id, row.trace_id
+                    ), canceled
+                    assert snapshot.state in {"Queued", "Running"}, canceled
+                    assert canceled.not_found == canceled.undetermined == [], canceled
+                with pytest.raises(MilvusException) as error:
+                    call.result(timeout=90)
+                assert error.value.code == 3002 and reason in error.value.message
+                assert len(attempts) == 1
+            remaining = management_records(operator, owning_proxy_id=row.proxy_id, collection_name=collection)
+            assert not remaining, remaining
+            if kind == "Search":
+                with dql_rpc_attempts(operator) as reference_attempts:
+                    following = reference.next()
+                assert sum(reference_attempts.values()) == 1, (
+                    f"Control SearchIterator page must use one RPC: {reference_attempts}"
+                )
+            else:
+                following = reference.next()
+            following_ids = iterator_page_ids(following, kind, batch_size)
+            assert set(first_ids).isdisjoint(following_ids)
+            if kind == "Search":
+                assert_search_iterator_page(following, following_ids, baseline_next, batch_size)
+            else:
+                assert_query_iterator_page(following, following_ids, batch_size, batch_size, inserted_vectors)
 
 
 class TestRunningRequestsSchema:
