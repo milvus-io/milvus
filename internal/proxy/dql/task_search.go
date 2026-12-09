@@ -178,7 +178,11 @@ type SearchTask struct {
 	legacyGroupByWire bool
 
 	hybridSubSearchInfos []hybridSubSearchInfo
-	hybridElementLevel   bool
+	// hybridSubSearchBoosted marks the sub-requests whose plan has Boost
+	// scorers: segcore rewrites their scores, so their raw distance is read
+	// from the $distance column.
+	hybridSubSearchBoosted []bool
+	hybridElementLevel     bool
 	// hybridSubSearches carries each HybridSearch sub-request's function_score
 	// next to the converted sub-search. Nil for tasks not built from a
 	// HybridSearchRequest.
@@ -834,6 +838,7 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 	t.SubReqs = make([]*internalpb.SubSearchRequest, len(t.request.GetSubReqs()))
 	t.queryInfos = make([]*planpb.QueryInfo, len(t.request.GetSubReqs()))
 	t.hybridSubSearchInfos = make([]hybridSubSearchInfo, len(t.request.GetSubReqs()))
+	t.hybridSubSearchBoosted = make([]bool, len(t.request.GetSubReqs()))
 	t.hybridElementLevel = false
 	queryFieldIDs := []int64{}
 	// families collects the retrieval families of the subrequests; the
@@ -882,6 +887,7 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 			return merr.WrapErrParameterInvalid("", "",
 				"search iterator v2 is not supported for hybrid search")
 		}
+		t.hybridSubSearchBoosted[index] = len(plan.GetScorers()) > 0
 
 		convertedPlaceholder, placeholderType, err := t.convertPlaceholderIfNeeded(subReq.GetPlaceholderGroup(), queryInfo.GetQueryFieldId())
 		if err != nil {
@@ -2611,6 +2617,9 @@ func (t *SearchTask) OnEnqueue() error {
 func (t *SearchTask) getVirtualColumnStash() *virtualColumnStash {
 	if t.virtualColumnStash == nil {
 		t.virtualColumnStash = newVirtualColumnStash(t.outputProjection.searchRowItemIDs(), t.outputProjection.hasSubRequestColumns())
+		if t.virtualColumnStash != nil {
+			t.virtualColumnStash.boosted = t.hybridSubSearchBoosted
+		}
 	}
 	return t.virtualColumnStash
 }
