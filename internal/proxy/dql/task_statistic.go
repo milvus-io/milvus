@@ -322,7 +322,9 @@ func (g *GetStatisticsTask) getStatisticsShard(ctx context.Context, nodeID int64
 			mlog.Int64("nodeID", nodeID),
 			mlog.String("channel", channel),
 			mlog.Err(err))
-		g.shardclientMgr.InvalidateShardLeaderCache([]int64{g.CollectionID})
+		if !merr.IsCanceled(ctx.Err()) {
+			g.shardclientMgr.InvalidateShardLeaderCache([]int64{g.CollectionID})
+		}
 		return err
 	}
 	if result.GetStatus().GetErrorCode() == commonpb.ErrorCode_NotShardLeader {
