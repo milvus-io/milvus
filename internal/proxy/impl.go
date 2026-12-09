@@ -90,6 +90,102 @@ import (
 
 const moduleName = "Proxy"
 
+// checkNumRowsAgainstFieldsData rejects a request whose client-supplied num_rows
+// is larger than the number of rows present in fields_data. The insert and
+// upsert paths size per-row buffers (such as err_index) from num_rows, so it
+// must be bounded by the data before anything is allocated.
+func checkNumRowsAgainstFieldsData(numRows uint32, fieldsData []*schemapb.FieldData) error {
+	if dataRows := maxRawFieldsDataRows(fieldsData); uint64(numRows) > dataRows {
+		return merr.WrapErrParameterInvalidMsg("num_rows (%d) exceeds the number of rows in fields_data (%d)", numRows, dataRows)
+	}
+	return nil
+}
+
+// maxRawFieldsDataRows returns an upper bound on the rows carried by fields_data
+// as sent by the client. The data is not normalized yet, so compact nullable
+// columns, WKT geometry and struct arrays have to be counted here as well.
+func maxRawFieldsDataRows(fieldsData []*schemapb.FieldData) uint64 {
+	var maxRows uint64
+	for _, fd := range fieldsData {
+		maxRows = max(maxRows, rawFieldDataRows(fd))
+	}
+	return maxRows
+}
+
+func rawFieldDataRows(fd *schemapb.FieldData) uint64 {
+	n := uint64(len(typeutil.GetFieldDataValidData(fd)))
+	if sf := fd.GetScalars(); sf != nil {
+		n = max(n, rawScalarFieldRows(sf))
+	}
+	if vf := fd.GetVectors(); vf != nil {
+		n = max(n, rawVectorFieldRows(vf))
+	}
+	if sa := fd.GetStructArrays(); sa != nil {
+		n = max(n, maxRawFieldsDataRows(sa.GetFields()))
+	}
+	return n
+}
+
+func rawScalarFieldRows(sf *schemapb.ScalarField) uint64 {
+	switch sf.GetData().(type) {
+	case *schemapb.ScalarField_BoolData:
+		return uint64(len(sf.GetBoolData().GetData()))
+	case *schemapb.ScalarField_IntData:
+		return uint64(len(sf.GetIntData().GetData()))
+	case *schemapb.ScalarField_LongData:
+		return uint64(len(sf.GetLongData().GetData()))
+	case *schemapb.ScalarField_FloatData:
+		return uint64(len(sf.GetFloatData().GetData()))
+	case *schemapb.ScalarField_DoubleData:
+		return uint64(len(sf.GetDoubleData().GetData()))
+	case *schemapb.ScalarField_TimestamptzData:
+		return uint64(len(sf.GetTimestamptzData().GetData()))
+	case *schemapb.ScalarField_StringData:
+		return uint64(len(sf.GetStringData().GetData()))
+	case *schemapb.ScalarField_BytesData:
+		return uint64(len(sf.GetBytesData().GetData()))
+	case *schemapb.ScalarField_ArrayData:
+		return uint64(len(sf.GetArrayData().GetData()))
+	case *schemapb.ScalarField_JsonData:
+		return uint64(len(sf.GetJsonData().GetData()))
+	case *schemapb.ScalarField_GeometryData:
+		return uint64(len(sf.GetGeometryData().GetData()))
+	case *schemapb.ScalarField_GeometryWktData:
+		return uint64(len(sf.GetGeometryWktData().GetData()))
+	}
+	return 0
+}
+
+// rawVectorFieldRows divides the data by the row width when dim is set. Without
+// a dim it falls back to the element count, which still bounds the rows. Dim is
+// client-supplied, so the math is unsigned to avoid overflow.
+func rawVectorFieldRows(vf *schemapb.VectorField) uint64 {
+	var elems, perRow uint64
+	dim := uint64(max(vf.GetDim(), 1))
+	switch vf.GetData().(type) {
+	case *schemapb.VectorField_FloatVector:
+		elems, perRow = uint64(len(vf.GetFloatVector().GetData())), dim
+	case *schemapb.VectorField_BinaryVector:
+		elems, perRow = uint64(len(vf.GetBinaryVector())), max(dim/8, 1)
+	case *schemapb.VectorField_Float16Vector:
+		elems, perRow = uint64(len(vf.GetFloat16Vector())), dim*2
+	case *schemapb.VectorField_Bfloat16Vector:
+		elems, perRow = uint64(len(vf.GetBfloat16Vector())), dim*2
+	case *schemapb.VectorField_Int8Vector:
+		elems, perRow = uint64(len(vf.GetInt8Vector())), dim
+	case *schemapb.VectorField_SparseFloatVector:
+		return uint64(len(vf.GetSparseFloatVector().GetContents()))
+	case *schemapb.VectorField_VectorArray:
+		return uint64(len(vf.GetVectorArray().GetData()))
+	default:
+		return 0
+	}
+	if elems == 0 {
+		return 0
+	}
+	return 1 + (elems-1)/perRow
+}
+
 // checkExternalCollectionBlockedForWrite checks if the collection is external and returns error if so.
 // External collections do not support write operations (insert, delete, upsert, flush, etc).
 func checkExternalCollectionBlockedForWrite(ctx context.Context, metaCache Cache, dbName, collName, operation string) error {
@@ -2330,6 +2426,12 @@ func (node *Proxy) Insert(ctx context.Context, request *milvuspb.InsertRequest) 
 		}, nil
 	}
 
+	if err := checkNumRowsAgainstFieldsData(request.GetNumRows(), request.GetFieldsData()); err != nil {
+		return &milvuspb.MutationResult{
+			Status: merr.Status(err),
+		}, nil
+	}
+
 	// Check for external collection - insert is not supported
 	if err := checkExternalCollectionBlockedForWrite(ctx, node.GetMetaCache(), request.GetDbName(), request.GetCollectionName(), "insert"); err != nil {
 		return &milvuspb.MutationResult{
@@ -2523,6 +2625,12 @@ func (node *Proxy) Upsert(ctx context.Context, request *milvuspb.UpsertRequest) 
 	mlog.Debug(context.TODO(), "Start processing upsert request in Proxy")
 
 	if err := merr.CheckHealthy(node.GetStateCode()); err != nil {
+		return &milvuspb.MutationResult{
+			Status: merr.Status(err),
+		}, nil
+	}
+
+	if err := checkNumRowsAgainstFieldsData(request.GetNumRows(), request.GetFieldsData()); err != nil {
 		return &milvuspb.MutationResult{
 			Status: merr.Status(err),
 		}, nil
