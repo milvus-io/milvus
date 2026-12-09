@@ -81,6 +81,7 @@ type rwOptions struct {
 	externalReader    packed.ExternalReaderContext
 	writerFormat      string
 	presentFields     map[FieldID]struct{} // reader: caller-known physically-present field IDs, skips a manifest re-read
+	uniformFields     map[FieldID]struct{} // reader: extra field IDs that must appear in every file of their column group
 	pkStatsConfig     *PkStatsConfig
 }
 
@@ -228,6 +229,14 @@ func WithExternalReaderContext(externalReader packed.ExternalReaderContext) RwOp
 func WithPresentFields(present map[FieldID]struct{}) RwOption {
 	return func(options *rwOptions) {
 		options.presentFields = present
+	}
+}
+
+// WithUniformFields marks extra field IDs that must appear in every file of
+// their column group or in none when scanning packed binlog footers.
+func WithUniformFields(fields map[FieldID]struct{}) RwOption {
+	return func(options *rwOptions) {
+		options.uniformFields = fields
 	}
 }
 
@@ -648,16 +657,25 @@ func packedBinlogPresentFields(ctx context.Context, binlogs []*datapb.FieldBinlo
 	if present, ok := binlogFieldIDSet(binlogs); ok {
 		return present, nil
 	}
-	elementNullable := make(map[FieldID]struct{})
+	uniformFields := make(map[FieldID]struct{}, len(options.uniformFields))
 	for _, st := range schema.GetStructArrayFields() {
 		for _, child := range st.GetFields() {
 			if child.GetElementNullable() {
-				elementNullable[child.GetFieldID()] = struct{}{}
+				uniformFields[child.GetFieldID()] = struct{}{}
 			}
 		}
 	}
+	for fieldID := range options.uniformFields {
+		uniformFields[fieldID] = struct{}{}
+	}
 	present := make(map[FieldID]struct{})
 	for _, fb := range binlogs {
+		if children := fb.GetChildFields(); len(children) > 0 {
+			for _, child := range children {
+				present[child] = struct{}{}
+			}
+			continue
+		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -671,17 +689,31 @@ func packedBinlogPresentFields(ctx context.Context, binlogs []*datapb.FieldBinlo
 		if err != nil {
 			return nil, merr.Wrapf(err, "read field ids from packed binlog footers of column group %d", fb.GetFieldID())
 		}
+		if len(perFile) != len(paths) {
+			return nil, merr.WrapErrDataIntegrityMsg(
+				"packed binlog footer scan returned %d field inventories for %d files of column group %d",
+				len(perFile), len(paths), fb.GetFieldID())
+		}
 		files := make(map[FieldID]int)
 		for _, fieldIDs := range perFile {
+			if len(fieldIDs) == 0 {
+				return nil, merr.WrapErrDataIntegrityMsg(
+					"packed binlog file in column group %d contains no physical fields", fb.GetFieldID())
+			}
+			seen := make(map[FieldID]struct{}, len(fieldIDs))
 			for _, fieldID := range fieldIDs {
+				if _, dup := seen[fieldID]; dup {
+					continue
+				}
+				seen[fieldID] = struct{}{}
 				present[fieldID] = struct{}{}
 				files[fieldID]++
 			}
 		}
 		for fieldID, count := range files {
-			if _, ok := elementNullable[fieldID]; ok && count != len(paths) {
+			if _, ok := uniformFields[fieldID]; ok && count != len(paths) {
 				return nil, merr.WrapErrDataIntegrityMsg(
-					"element-nullable struct sub-field %d is stored in %d of %d files of column group %d",
+					"field %d is stored in %d of %d files of column group %d",
 					fieldID, count, len(paths), fb.GetFieldID())
 			}
 		}
