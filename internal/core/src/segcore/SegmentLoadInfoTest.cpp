@@ -1815,6 +1815,43 @@ TEST_F(SegmentLoadInfoTest, ComputeDiffTextIndexReplacesLocalReader) {
     EXPECT_TRUE(diff.text_indexes_to_create.empty());
 }
 
+TEST_F(SegmentLoadInfoTest, ComputeDiffReloadsChangedTextStats) {
+    auto schema = CreateSchemaWithTextMatchField();
+    const FieldId field_id(102);
+    proto::segcore::SegmentLoadInfo proto;
+    proto.set_segmentid(100);
+    proto.set_num_of_rows(1000);
+    auto& stats = (*proto.mutable_textstatslogs())[field_id.get()];
+    stats.set_fieldid(field_id.get());
+    stats.set_buildid(5001);
+    stats.set_version(1);
+    stats.set_base_path("/path/to/old");
+    stats.add_files("text_index");
+    SegmentLoadInfo current(proto, schema);
+
+    for (const auto replacement : {
+             +[](proto::segcore::TextIndexStats& stats) {
+                 stats.set_buildid(5002);
+             },
+             +[](proto::segcore::TextIndexStats& stats) {
+                 stats.set_version(2);
+             },
+             +[](proto::segcore::TextIndexStats& stats) {
+                 stats.set_files(0, "new");
+             },
+             +[](proto::segcore::TextIndexStats& stats) {
+                 stats.set_base_path("/new");
+             },
+         }) {
+        auto target_proto = proto;
+        replacement((*target_proto.mutable_textstatslogs())[field_id.get()]);
+        SegmentLoadInfo target(target_proto, schema);
+        const auto diff = current.ComputeDiff(target);
+        EXPECT_EQ(diff.text_indexes_to_load.count(field_id), 1);
+        EXPECT_TRUE(diff.text_indexes_to_create.empty());
+    }
+}
+
 TEST_F(SegmentLoadInfoTest, ComputeDiffTextIndexCreateForUnindexed) {
     // ComputeDiff: enable_match field without pre-built index and not yet
     // created -> should be in text_indexes_to_create
