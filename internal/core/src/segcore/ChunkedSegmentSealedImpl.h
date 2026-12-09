@@ -260,7 +260,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     }
 
     bool
-    Contain(const PkType& pk) const override;
+    Contain(const PkType& pk,
+            milvus::OpContext* op_ctx = nullptr) const override;
 
     void
     FillPrimaryKeys(const query::Plan* plan,
@@ -1068,9 +1069,15 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         }
     }
 
+    // Locate the LAST row of a PK in the sorted PK column — the only row the
+    // deduped find_first_n_element can have returned for that PK (design
+    // 20261119, review #4830548202). A query-iterator cursor always points at
+    // a returned row, so resumption must skip that same row's already-returned
+    // elements; pointing at the first duplicate row instead would re-emit the
+    // returned row's remaining elements.
     template <typename PK>
     std::optional<int64_t>
-    find_sorted_pk_doc_offset(
+    find_sorted_pk_last_doc_offset(
         const PK& pk, const std::shared_ptr<ChunkStorage>& pk_column) const {
         milvus::OpContext op_ctx;
         op_ctx.runtime_load_priority =
@@ -1081,7 +1088,14 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         if (!exact_match) {
             return std::nullopt;
         }
-        return pk_column->GetNumRowsUntilChunk(chunk_id) + in_chunk_offset;
+        auto [last_chunk_id, last_in_chunk_offset] =
+            this->find_last_pk_position<PK>(pk,
+                                            pk_column.get(),
+                                            all_chunk_pins,
+                                            chunk_id,
+                                            in_chunk_offset);
+        return pk_column->GetNumRowsUntilChunk(last_chunk_id) +
+               last_in_chunk_offset;
     }
 
     template <typename PK>

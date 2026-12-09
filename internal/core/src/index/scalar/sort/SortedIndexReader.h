@@ -417,6 +417,9 @@ class SortedIndexReader final
     std::optional<owned_t<T>>
     Lookup(int64_t offset) const override;
 
+    bool
+    HasValueLookup() const override;
+
     void
     Gather(const int64_t* offsets,
            int64_t count,

@@ -547,6 +547,11 @@ class ArrayEqualityCountingIndex final
         return values_->Lookup(offset);
     }
 
+    bool
+    HasValueLookup() const override {
+        return values_ != nullptr && values_->HasValueLookup();
+    }
+
     void
     Gather(const int64_t* offsets,
            int64_t count,

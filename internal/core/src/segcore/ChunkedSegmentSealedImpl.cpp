@@ -720,6 +720,17 @@ is_scalar_registration(const IndexRegistration& entry) {
     return entry.kind == IndexKind::Scalar;
 }
 
+// A system PK lookup index load carries the fixed STL_SORT marker in the
+// system-reserved index-param key (design 20261119); user scalar indexes on
+// the PK field never do. MakeSealedIndexRegistration reads the same key, so
+// this check must stay in sync with it.
+static bool
+is_pk_lookup_index_load(const LoadIndexInfo& info) {
+    const auto pk_index_type = info.index_params.find(index::PK_INDEX_TYPE);
+    return pk_index_type != info.index_params.end() &&
+           pk_index_type->second == index::PK_INDEX_TYPE_STL_SORT;
+}
+
 // Local mirror of milvus::exec::ToIndexCompareOp (exec/expression/Expr.h).
 // ChunkedSegmentSealedImpl.cpp only includes ExprCache.h, so the mapping is
 // duplicated here; the plan OpType and index CompareOp value orders differ and
@@ -1014,7 +1025,8 @@ ChunkedSegmentSealedImpl::CreateIndexReader(milvus::OpContext* op_ctx,
 }
 
 bool
-ChunkedSegmentSealedImpl::Contain(const PkType& pk) const {
+ChunkedSegmentSealedImpl::Contain(const PkType& pk,
+                                  milvus::OpContext* op_ctx) const {
     auto snapshot = CapturePublishedState();
     auto runtime = snapshot->runtime;
     // Zero-storage pk2offset (VirtualPKOffsetMap) resolves PKs by bit-extract.
@@ -1067,33 +1079,34 @@ ChunkedSegmentSealedImpl::Contain(const PkType& pk) const {
     // PKIndexed (STL_SORT): in-repo scalar-index point lookup. Cross-casting to
     // IPkLookupReader selects only the DataCoord-declared PK lookup index; a
     // user INVERTED/Trie index satisfies IScalarPredicateReader but never
-    // IPkLookupReader (design 20261119, review #56179).
-    if (HasPkIndex(runtime)) {
-        auto pk_reader = CreatePkIndexReader(nullptr, runtime);
-        if (pk_reader != nullptr) {
-            switch (primary_key_type_) {
-                case DataType::INT64: {
-                    auto* reader = dynamic_cast<
-                        const index::IPkLookupReader<int64_t>*>(
-                        pk_reader.get());
-                    if (reader != nullptr) {
-                        return reader->Contain(std::get<int64_t>(pk));
-                    }
-                    break;
+    // IPkLookupReader (design 20261119, review #56179). CreatePkIndexReader
+    // returns nullptr when no PK lookup registration exists, so one
+    // registration scan serves as both the gate and the reader construction
+    // (review #4830549032); the threaded op_ctx makes a first synchronous load
+    // cancellable.
+    if (auto pk_reader = CreatePkIndexReader(op_ctx, runtime);
+        pk_reader != nullptr) {
+        switch (primary_key_type_) {
+            case DataType::INT64: {
+                auto* reader = dynamic_cast<
+                    const index::IPkLookupReader<int64_t>*>(pk_reader.get());
+                if (reader != nullptr) {
+                    return reader->Contain(std::get<int64_t>(pk));
                 }
-                case DataType::VARCHAR: {
-                    auto* reader = dynamic_cast<
-                        const index::IPkLookupReader<std::string_view>*>(
-                        pk_reader.get());
-                    if (reader != nullptr) {
-                        std::string_view value(std::get<std::string>(pk));
-                        return reader->Contain(value);
-                    }
-                    break;
-                }
-                default:
-                    break;
+                break;
             }
+            case DataType::VARCHAR: {
+                auto* reader = dynamic_cast<
+                    const index::IPkLookupReader<std::string_view>*>(
+                    pk_reader.get());
+                if (reader != nullptr) {
+                    std::string_view value(std::get<std::string>(pk));
+                    return reader->Contain(value);
+                }
+                break;
+            }
+            default:
+                break;
         }
     }
     // Lazy pk2offset (unsorted segments without a PK lookup index).
@@ -1387,8 +1400,30 @@ ChunkedSegmentSealedImpl::LoadScalarIndex(
              info.field_id,
              id_,
              is_pk);
-    // if segment is pk sorted, user created indexes bring no performance gain but extra memory usage
-    if (is_pk && is_sorted_by_pk_) {
+    // A system PK lookup index load carries the STL_SORT marker; user scalar
+    // indexes on the PK field never do.
+    const bool pk_lookup_load = is_pk && is_pk_lookup_index_load(info);
+    // Skip user scalar indexes on the PK field whenever the segment has a PK
+    // access path: data_sorted (column binary search) or pk_indexed (the
+    // DataCoord-declared STL_SORT PK lookup index). They bring no performance
+    // gain over the access path but cost extra memory (design 20261119,
+    // §Bonus). The system PK lookup index load itself is never skipped.
+    auto has_pk_index = [&]() {
+        const RuntimeResourceState* rs =
+            runtime != nullptr ? runtime : snapshot->runtime.get();
+        if (rs == nullptr) {
+            return false;
+        }
+        for (const auto& registration : rs->indexes.Entries(field_id)) {
+            if (is_scalar_registration(registration) &&
+                registration.pk_index_type != PkIndexType::UNKNOWN) {
+                return true;
+            }
+        }
+        return false;
+    };
+    if (is_pk && !pk_lookup_load &&
+        (is_sorted_by_pk_ || has_pk_index())) {
         LOG_INFO(
             "segment pk sorted, skip user index loading for primary key "
             "field");
@@ -1432,14 +1467,17 @@ ChunkedSegmentSealedImpl::LoadScalarIndex(
     bool has_index =
         get_bit_if_present(visible_state.index_ready_bitset, field_id);
 
-    if (is_replace) {
+    if (is_replace || pk_lookup_load) {
         if (target_runtime == nullptr) {
             owned_runtime = CloneRuntimeResourceState(snapshot->runtime);
             target_runtime = owned_runtime.get();
         }
-        LOG_INFO("Replacing scalar index for field {} in segment {}",
+        LOG_INFO("Replacing scalar index for field {} in segment {} "
+                 "(replace: {}, pk lookup: {})",
                  field_id.get(),
-                 id_);
+                 id_,
+                 is_replace,
+                 pk_lookup_load);
     } else {
         AssertInfo(
             !has_index,
@@ -1498,13 +1536,22 @@ ChunkedSegmentSealedImpl::LoadScalarIndex(
         owned_runtime = CloneRuntimeResourceState(snapshot->runtime);
         target_runtime = owned_runtime.get();
     }
-    if (is_replace) {
+    if (is_replace || pk_lookup_load) {
         for (auto& retired :
              erase_index_entries(target_runtime->indexes,
                                  field_id,
                                  [](const IndexRegistration& entry) {
+                                     // Replacing a user scalar index (or
+                                     // loading the system PK lookup index)
+                                     // must not erase a coexisting system PK
+                                     // lookup registration on the same field:
+                                     // it would silently degrade lookups to
+                                     // pk2offset (design 20261119 §Bonus,
+                                     // review #4830548591).
                                      return !is_vector_registration(entry) &&
-                                            !is_text_registration(entry);
+                                            !is_text_registration(entry) &&
+                                            entry.pk_index_type ==
+                                                PkIndexType::UNKNOWN;
                                  })) {
             retire_indexing(std::move(retired));
         }
@@ -5308,8 +5355,7 @@ ChunkedSegmentSealedImpl::search_batch_pks(
         // batch input order, same contract as the sorted path below.
         if (HasPkIndex(runtime)) {
             auto pk_reader = CreatePkIndexReader(nullptr, runtime);
-            if (pk_reader != nullptr &&
-                pk_reader->Caps().value_lookup) {
+            if (pk_reader != nullptr) {
                 bool used = false;
                 auto timestamp_hit =
                     include_same_ts ? [](Timestamp lhs,
@@ -5325,7 +5371,12 @@ ChunkedSegmentSealedImpl::search_batch_pks(
                         auto* value_reader =
                             dynamic_cast<const index::IScalarValueReader<
                                 int64_t>*>(pk_reader.get());
-                        if (reader != nullptr && value_reader != nullptr) {
+                        // Gate on the live storage state, not the reader's
+                        // static Caps(): Lookup nulls out when the storage
+                        // lacks value lookup, and a Caps()/state disagreement
+                        // would silently drop deletes (review #4830549341).
+                        if (reader != nullptr && value_reader != nullptr &&
+                            value_reader->HasValueLookup()) {
                             std::vector<int64_t> unique;
                             std::unordered_map<int64_t, std::vector<size_t>>
                                 groups;
@@ -5377,7 +5428,12 @@ ChunkedSegmentSealedImpl::search_batch_pks(
                         auto* value_reader =
                             dynamic_cast<const index::IScalarValueReader<
                                 std::string_view>*>(pk_reader.get());
-                        if (reader != nullptr && value_reader != nullptr) {
+                        // Gate on the live storage state, not the reader's
+                        // static Caps(): Lookup nulls out when the storage
+                        // lacks value lookup, and a Caps()/state disagreement
+                        // would silently drop deletes (review #4830549341).
+                        if (reader != nullptr && value_reader != nullptr &&
+                            value_reader->HasValueLookup()) {
                             std::vector<std::string_view> unique;
                             std::unordered_map<std::string_view,
                                                std::vector<size_t>>
@@ -5852,28 +5908,87 @@ ChunkedSegmentSealedImpl::find_first_n(int64_t limit,
         limit = runtime != nullptr ? runtime->row_count : 0;
     }
 
-    int64_t hit_num = 0;  // avoid counting the number everytime.
     auto size = bitset.size();
-    int64_t cnt = size - bitset.count();
-    auto more_hit_than_limit = cnt > limit;
-    limit = std::min(limit, cnt);
     std::vector<int64_t> seg_offsets;
-    seg_offsets.reserve(limit);
+    seg_offsets.reserve(limit > 0 && limit < static_cast<int64_t>(size)
+                             ? limit
+                             : static_cast<int64_t>(size));
 
-    int64_t offset = 0;
-    std::optional<size_t> result = bitset.find_first(false);
-    while (result.has_value() && hit_num < limit) {
-        hit_num++;
-        seg_offsets.push_back(result.value());
-        offset = result.value();
-        if (offset >= size) {
-            // In fact, this case won't happen on sealed segments.
-            continue;
+    // The sorted column's row order IS the PK order. Dedup by PK: only the
+    // largest unfiltered offset per PK group is returned, matching pk2offset's
+    // latest-per-key find_first_n (design 20261119, review #4830548202). A
+    // PK's rows are adjacent in the sorted column, so consecutive passing rows
+    // with the same key belong to one group; the last passing row of the group
+    // supersedes the earlier ones.
+    auto pk_field_id = primary_key_field_id_;
+    AssertInfo(pk_field_id.get() != -1, "Primary key is -1");
+    auto pk_column = get_column(runtime, pk_field_id);
+    AssertInfo(pk_column != nullptr, "primary key column not loaded");
+    auto all_chunk_pins = pk_column->GetAllChunks(nullptr);
+
+    auto collect_latest_per_pk = [&](auto value_at) {
+        using Key = decltype(value_at(int64_t{}));
+        std::vector<int64_t> offsets;
+        offsets.reserve(limit > 0 && limit < static_cast<int64_t>(size)
+                              ? limit
+                              : static_cast<int64_t>(size));
+        int64_t emitted = 0;
+        std::optional<Key> group_key;
+        int64_t group_latest = -1;
+        std::optional<size_t> result = bitset.find_first(false);
+        while (result.has_value()) {
+            const auto offset = static_cast<int64_t>(*result);
+            const auto key = value_at(offset);
+            if (group_key.has_value() && key == *group_key) {
+                // Same PK: this row supersedes the previous one in the group.
+                group_latest = offset;
+            } else {
+                if (group_latest >= 0) {
+                    if (emitted < limit) {
+                        offsets.push_back(group_latest);
+                        ++emitted;
+                    } else {
+                        // A passing group exists beyond the filled limit.
+                        return std::pair{std::move(offsets), true};
+                    }
+                }
+                group_key = key;
+                group_latest = offset;
+            }
+            result = bitset.find_next(offset, false);
         }
-        result = bitset.find_next(offset, false);
-    }
+        if (group_latest >= 0) {
+            if (emitted < limit) {
+                offsets.push_back(group_latest);
+                ++emitted;
+            } else {
+                return std::pair{std::move(offsets), true};
+            }
+        }
+        return std::pair{std::move(offsets), false};
+    };
 
-    return {seg_offsets, more_hit_than_limit && result.has_value()};
+    switch (primary_key_type_) {
+        case DataType::INT64:
+            return collect_latest_per_pk([&](int64_t offset) {
+                auto [cid, off_in_chunk] =
+                    pk_column->GetChunkIDByOffset(offset);
+                auto src = reinterpret_cast<const int64_t*>(
+                    all_chunk_pins[cid].get()->RawData());
+                return src[off_in_chunk];
+            });
+        case DataType::VARCHAR:
+            return collect_latest_per_pk([&](int64_t offset) {
+                auto [cid, off_in_chunk] =
+                    pk_column->GetChunkIDByOffset(offset);
+                auto string_chunk =
+                    static_cast<StringChunk*>(all_chunk_pins[cid].get());
+                return string_chunk->operator[](off_in_chunk);
+            });
+        default:
+            ThrowInfo(DataTypeInvalid,
+                      fmt::format("unsupported type {}", primary_key_type_));
+    }
 }
 
 std::tuple<std::vector<int64_t>, std::vector<std::vector<int32_t>>, bool>
@@ -5902,17 +6017,21 @@ ChunkedSegmentSealedImpl::find_first_n_element(
             limit, element_bitset, struct_element_offsets, cursor);
     }
 
-    // Sorted by PK, element_id order = (PK, element_index) order
-    // Directly iterate element_bitset in order
+    // Sorted by PK, element_id order = (PK, element_index) order. Dedup by PK
+    // (design 20261119, review #4830548202): only the LAST doc of each PK
+    // group contributes its elements, matching pk2offset's latest-doc-per-key
+    // find_first_n_element. Docs of the same PK are adjacent in the sorted
+    // element order, so the last doc of a group supersedes the earlier ones.
     if (limit == Unlimited || limit == NoLimit) {
         limit = static_cast<int64_t>(element_bitset.size());
     }
 
     // We iterate matching elements by global element id, which maps back
     // to (doc_offset, element_offset). The cursor, however, only tells us the
-    // last returned PK and element offset. Find the row for that PK first; the
-    // scan can then skip only elements from that row whose element offset has
-    // already been returned.
+    // last returned PK and element offset. Find the LAST row for that PK first
+    // (the only one the deduped scan can have returned); the scan can then skip
+    // only elements from that row whose element offset has already been
+    // returned, and never re-visits a superseded older duplicate row.
     std::optional<int64_t> cursor_doc_offset;
     if (cursor.has_value()) {
         auto pk_field_id = primary_key_field_id_;
@@ -5921,12 +6040,13 @@ ChunkedSegmentSealedImpl::find_first_n_element(
         AssertInfo(pk_column != nullptr, "primary key column not loaded");
         switch (primary_key_type_) {
             case DataType::INT64:
-                cursor_doc_offset = find_sorted_pk_doc_offset<int64_t>(
+                cursor_doc_offset = find_sorted_pk_last_doc_offset<int64_t>(
                     std::get<int64_t>(cursor->last_pk), pk_column);
                 break;
             case DataType::VARCHAR:
-                cursor_doc_offset = find_sorted_pk_doc_offset<std::string>(
-                    std::get<std::string>(cursor->last_pk), pk_column);
+                cursor_doc_offset =
+                    find_sorted_pk_last_doc_offset<std::string>(
+                        std::get<std::string>(cursor->last_pk), pk_column);
                 break;
             default:
                 ThrowInfo(
@@ -5935,44 +6055,102 @@ ChunkedSegmentSealedImpl::find_first_n_element(
         }
     }
 
-    int64_t hit_num = 0;
-    auto element_size = static_cast<int64_t>(element_bitset.size());
-    int64_t cnt = element_size - element_bitset.count();
-    auto more_hit_than_limit = cnt > limit;
-    limit = std::min(limit, cnt);
-
     std::vector<int64_t> doc_offsets;
     std::vector<std::vector<int32_t>> element_indices;
 
-    int64_t current_doc_id = -1;
-    std::optional<size_t> elem_opt = element_bitset.find_first(false);
-    while (elem_opt.has_value() && hit_num < limit) {
-        int64_t elem_id = static_cast<int64_t>(elem_opt.value());
-        auto [doc_id, elem_idx] =
-            struct_element_offsets->ElementIDToRowID(elem_id);
-        if (cursor_doc_offset.has_value() &&
-            doc_id == cursor_doc_offset.value() &&
-            elem_idx <= cursor->last_element_offset) {
+    auto pk_field_id = primary_key_field_id_;
+    AssertInfo(pk_field_id.get() != -1, "Primary key is -1");
+    auto pk_column = get_column(runtime, pk_field_id);
+    AssertInfo(pk_column != nullptr, "primary key column not loaded");
+    auto all_chunk_pins = pk_column->GetAllChunks(nullptr);
+
+    auto dedup_elements = [&](auto value_at) {
+        using Key = decltype(value_at(int64_t{}));
+        int64_t hit_num = 0;  // emitted element count
+        int64_t current_doc_id = -1;
+        std::optional<Key> group_key;
+        std::vector<int32_t> pending;  // current doc's buffered elements
+        // Emit the current doc's buffered elements, up to the remaining limit.
+        // Returns whether more matching elements exist beyond the emission.
+        auto emit_doc = [&]() -> bool {
+            if (pending.empty()) {
+                return false;
+            }
+            if (hit_num >= limit) {
+                return true;  // limit already full; this doc lies beyond it
+            }
+            const int64_t take =
+                std::min<int64_t>(pending.size(), limit - hit_num);
+            doc_offsets.push_back(current_doc_id);
+            element_indices.push_back(
+                {pending.begin(), pending.begin() + take});
+            hit_num += take;
+            return take < static_cast<int64_t>(pending.size());
+        };
+        std::optional<size_t> elem_opt = element_bitset.find_first(false);
+        while (elem_opt.has_value()) {
+            if (hit_num >= limit) {
+                // Limit exactly filled by an earlier flush: any further passing
+                // element lies beyond it.
+                return std::tuple{std::move(doc_offsets),
+                                  std::move(element_indices),
+                                  true};
+            }
+            const int64_t elem_id = static_cast<int64_t>(*elem_opt);
+            const auto [doc_id, elem_idx] =
+                struct_element_offsets->ElementIDToRowID(elem_id);
+            if (cursor_doc_offset.has_value() &&
+                doc_id == cursor_doc_offset.value() &&
+                elem_idx <= cursor->last_element_offset) {
+                elem_opt = element_bitset.find_next(elem_id, false);
+                continue;
+            }
+            if (doc_id != current_doc_id) {
+                const auto key = value_at(doc_id);
+                const bool new_group =
+                    !group_key.has_value() || key != *group_key;
+                if (new_group && current_doc_id >= 0) {
+                    // Flush the previous group's last doc.
+                    if (emit_doc()) {
+                        return std::tuple{std::move(doc_offsets),
+                                          std::move(element_indices),
+                                          true};
+                    }
+                }
+                group_key = key;
+                current_doc_id = doc_id;
+                pending.clear();
+            }
+            pending.push_back(static_cast<int32_t>(elem_idx));
             elem_opt = element_bitset.find_next(elem_id, false);
-            continue;
         }
+        const bool more = emit_doc();
+        return std::tuple{std::move(doc_offsets),
+                          std::move(element_indices),
+                          more};
+    };
 
-        if (doc_id != current_doc_id) {
-            // New document - start a new entry
-            doc_offsets.push_back(doc_id);
-            element_indices.push_back({static_cast<int32_t>(elem_idx)});
-            current_doc_id = doc_id;
-        } else {
-            // Same document - append to existing entry
-            element_indices.back().push_back(static_cast<int32_t>(elem_idx));
-        }
-        hit_num++;
-        elem_opt = element_bitset.find_next(elem_id, false);
+    switch (primary_key_type_) {
+        case DataType::INT64:
+            return dedup_elements([&](int64_t doc_offset) {
+                auto [cid, off_in_chunk] =
+                    pk_column->GetChunkIDByOffset(doc_offset);
+                auto src = reinterpret_cast<const int64_t*>(
+                    all_chunk_pins[cid].get()->RawData());
+                return src[off_in_chunk];
+            });
+        case DataType::VARCHAR:
+            return dedup_elements([&](int64_t doc_offset) {
+                auto [cid, off_in_chunk] =
+                    pk_column->GetChunkIDByOffset(doc_offset);
+                auto string_chunk =
+                    static_cast<StringChunk*>(all_chunk_pins[cid].get());
+                return string_chunk->operator[](off_in_chunk);
+            });
+        default:
+            ThrowInfo(DataTypeInvalid,
+                      fmt::format("unsupported type {}", primary_key_type_));
     }
-
-    return {std::move(doc_offsets),
-            std::move(element_indices),
-            more_hit_than_limit && elem_opt.has_value()};
 }
 
 ChunkedSegmentSealedImpl::ChunkedSegmentSealedImpl(

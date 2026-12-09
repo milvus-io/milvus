@@ -3601,6 +3601,120 @@ TEST_P(TestChunkSegmentStorageV2, TestColumnExprWithScalarIndexValueLookup) {
     }
 }
 
+// A system PK lookup index load (DataCoord-declared pk_indexed, STL_SORT
+// marker in the system-reserved index-param key) and a user scalar index on
+// the SAME primary-key field must not corrupt each other (design 20261119
+// §Bonus, review #4830548591). The system load is replace-tolerant: it erases
+// only user (UNKNOWN pk_index_type) registrations and never erases a coexisting
+// PK lookup registration. A later user scalar index on the PK field is skipped
+// entirely whenever a PK access path (sorted column or registered PK lookup
+// index) exists.
+TEST_P(TestChunkSegmentStorageV2, LoadScalarIndexPkLookupConflict) {
+    // The review scenario is an UNSORTED pk_indexed segment: a user scalar
+    // index on the PK field and the system PK lookup index on the same field
+    // must coexist. The fixture's default `segment` is sorted by PK, which
+    // would skip the user index via the legacy is_sorted_by_pk_ gate, so the
+    // test builds its own unsorted segments (one per scenario).
+    const auto pk_field_id = fields.at("pk");
+    auto pk_registrations =
+        [&](const segcore::SegmentSealedUPtr& seg)
+        -> std::vector<segcore::IndexRegistration> {
+        auto* segment_impl =
+            dynamic_cast<ChunkedSegmentSealedImpl*>(seg.get());
+        if (segment_impl == nullptr) {
+            return {};
+        }
+        auto snapshot = segment_impl->TestGetPublishedStateSnapshot();
+        return snapshot->runtime->indexes.Entries(pk_field_id);
+    };
+
+    // A plain user scalar index on the PK field: never carries the PK lookup
+    // marker, so its registration stays PkIndexType::UNKNOWN.
+    auto make_user_pk_index = [&]() -> LoadIndexInfo {
+        LoadIndexInfo info;
+        if (GetParam()) {
+            auto opened = BuildScalarReader<std::string>(
+                pk_field_id,
+                DataType::VARCHAR,
+                index::INVERTED_INDEX_TYPE,
+                RowCount(),
+                string_data.data());
+            info = MakeLoadIndexInfo(
+                std::move(opened), DataType::VARCHAR, pk_field_id.get());
+        } else {
+            auto opened = BuildScalarReader<int64_t>(
+                pk_field_id,
+                DataType::INT64,
+                index::INVERTED_INDEX_TYPE,
+                RowCount(),
+                int_pk_data.data());
+            info = MakeLoadIndexInfo(
+                std::move(opened), DataType::INT64, pk_field_id.get());
+        }
+        return info;
+    };
+
+    // The system PK lookup index: STL_SORT over the PK column plus the fixed
+    // system-reserved marker that the DataCoord sets for pk_indexed segments.
+    auto make_system_pk_index = [&]() -> LoadIndexInfo {
+        LoadIndexInfo info;
+        if (GetParam()) {
+            auto opened = BuildScalarReader<std::string>(
+                pk_field_id,
+                DataType::VARCHAR,
+                index::ASCENDING_SORT,
+                RowCount(),
+                string_data.data());
+            info = MakeLoadIndexInfo(
+                std::move(opened), DataType::VARCHAR, pk_field_id.get());
+        } else {
+            auto opened = BuildScalarReader<int64_t>(
+                pk_field_id,
+                DataType::INT64,
+                index::ASCENDING_SORT,
+                RowCount(),
+                int_pk_data.data());
+            info = MakeLoadIndexInfo(
+                std::move(opened), DataType::INT64, pk_field_id.get());
+        }
+        info.index_params[index::PK_INDEX_TYPE] = index::PK_INDEX_TYPE_STL_SORT;
+        return info;
+    };
+
+    // Scenario B: user scalar index first (the fresh unsorted segment has no
+    // PK access path yet, so it is not skipped), then the system PK lookup
+    // index replaces it without asserting and without leaving a stale UNKNOWN
+    // registration.
+    {
+        auto segment_b = CreateSegment(false);
+        auto user = make_user_pk_index();
+        ASSERT_NO_THROW(segment_b->LoadIndex(user));
+        auto before = pk_registrations(segment_b);
+        ASSERT_EQ(before.size(), 1);
+        EXPECT_EQ(before.front().pk_index_type, PkIndexType::UNKNOWN);
+
+        auto system = make_system_pk_index();
+        ASSERT_NO_THROW(segment_b->LoadIndex(system));
+        auto after = pk_registrations(segment_b);
+        ASSERT_EQ(after.size(), 1);
+        EXPECT_EQ(after.front().pk_index_type, PkIndexType::STL_SORT);
+    }
+
+    // Scenario A: the system PK lookup index is loaded first; a later user
+    // scalar index on the PK field is skipped (PK access path exists), so the
+    // PK lookup registration survives untouched and no second entry appears.
+    {
+        auto segment_a = CreateSegment(false);
+        auto system = make_system_pk_index();
+        ASSERT_NO_THROW(segment_a->LoadIndex(system));
+        auto user = make_user_pk_index();
+        ASSERT_NO_THROW(segment_a->LoadIndex(user));
+        auto after = pk_registrations(segment_a);
+        ASSERT_EQ(after.size(), 1);
+        EXPECT_EQ(after.front().pk_index_type, PkIndexType::STL_SORT);
+    }
+}
+
 TEST_P(TestChunkSegmentStorageV2,
        TestStringExpressionsWithSmallScanWindowsAndOffsets) {
     // Both fields contain identical strings in separate physical column groups.

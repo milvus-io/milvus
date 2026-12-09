@@ -99,7 +99,8 @@ class SegmentGrowingImpl : public SegmentGrowing {
            std::shared_ptr<InsertRecordProto> insert_record_proto) override;
 
     bool
-    Contain(const PkType& pk) const override {
+    Contain(const PkType& pk,
+            milvus::OpContext* op_ctx = nullptr) const override {
         return insert_record_.contain(pk);
     }
 
