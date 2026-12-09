@@ -925,12 +925,13 @@ func TestSnapshotExportManifest_V6Paths(t *testing.T) {
 				TextIndexFiles:    map[int64]*datapb.TextIndexStats{1: {Files: []string{"source/text"}}},
 				JsonKeyIndexFiles: map[int64]*datapb.JsonKeyStats{2: {Files: []string{"source/json"}}},
 			}
-			if mode == "V3" {
+			switch mode {
+			case "V3":
 				segment.StorageVersion = storageV3
 				segment.Binlogs[0].Binlogs[0].LogPath = "legacy/insert/placeholder"
-			} else if mode == "invalid path" {
+			case "invalid path":
 				segment.Deltalogs[0].Binlogs[0].LogPath = "source/../outside"
-			} else if mode == "encode failure" {
+			case "encode failure":
 				defer mockey.Mock(format.MarshalSegmentManifest).Return(nil, merr.ErrServiceUnavailable).Build().UnPatch()
 			}
 			before := proto.Clone(segment)
