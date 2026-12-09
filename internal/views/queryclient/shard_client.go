@@ -633,14 +633,14 @@ type shardExecParams struct {
 // shardRetryState outlives executeShard only for request-scoped streaming retries.
 type shardRetryState struct {
 	// Keep the single overload failover budget across pre-output stream restarts.
-	overloadExtraUsed bool
-	pendingOverload   error                   // Receive-phase refusal awaiting its one immediate alternative.
-	lastReplica       int64                   // Most recent replica; the immediate overload alternative excludes its ID.
-	attempt           int                     // Completed attempts, including successful stream openings.
-	lastErr           error                   // Original failure returned when the budget is exhausted.
-	tried             map[qviews.Replica]bool // Attempted replica versions; true requires a newer plan/session.
-	deadNodes         map[int64]struct{}      // QNs excluded only for missing sessions, not raw Unavailable.
-	sessionChanged    <-chan struct{}         // Wakes routing when excluded worker sessions change.
+	overloadExtraUsed  bool
+	pendingOverload    error                   // Receive-phase refusal awaiting its one immediate alternative.
+	lastReplica        int64                   // Most recent replica; the immediate overload alternative excludes its ID.
+	attempt            int                     // Completed attempts, including successful stream openings.
+	lastErr            error                   // Original failure returned when the budget is exhausted.
+	tried              map[qviews.Replica]bool // Attempted replica versions; true requires a newer plan/session.
+	deadNodes          map[int64]struct{}      // QNs excluded only for missing sessions, not raw Unavailable.
+	sessionChanged     <-chan struct{}         // Wakes routing when excluded worker sessions change.
 	previousReplicas   map[int64]struct{}      // Replicas to defer after earlier whole-Proxy failures.
 	lastPlannedMaximum bool                    // Whether the latest plan matched candidate.MaxUpViewVersion.
 }

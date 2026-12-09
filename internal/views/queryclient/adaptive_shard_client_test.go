@@ -36,6 +36,7 @@ import (
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/service/balancer/picker"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -1354,4 +1355,69 @@ func TestAdaptiveSamplesWhileHedgingDisabled(t *testing.T) {
 		key := replicaPolicyKey{channel: "channel", class: "search/Strong"}
 		require.Equal(t, 500*time.Millisecond, client.selection.hedgeDelay(key, cfg), "live enabling must use latency observed while hedging was off")
 	})
+}
+
+func TestAdaptiveShardRetryBypassesHandoffSource(t *testing.T) {
+	for _, recoverTarget := range []bool{false, true} {
+		name := "exhausted"
+		if recoverTarget {
+			name = "healthy target"
+		}
+		t.Run(name, func(t *testing.T) {
+			latest := qviews.QueryViewVersion{QueryVersion: 2}
+			plans, dispatches := 0, 0
+			planner := &adaptiveTestPlanner{plan: func(_ context.Context, shard qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+				plans++
+				require.EqualValues(t, 123, req.GetBarrierMvcc())
+				require.Equal(t, plans > 1, req.GetBypassHandoff())
+				resp := adaptiveTestPlan(shard)
+				resp.Plan.Version = &viewpb.QueryViewVersion{QueryVersion: 1}
+				resp.Plan.WorkNodes[0].GetQueryNode().NodeId = 11
+				if recoverTarget && req.GetBypassHandoff() {
+					resp.Plan.Version = latest.IntoProto()
+					resp.Plan.WorkNodes[0].GetQueryNode().NodeId = 12
+				}
+				return resp, nil
+			}}
+			service := &adaptiveTestService{search: func(_ context.Context, node qviews.WorkNode, _ *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
+				dispatches++
+				if node.(qviews.QueryNode).ID == 11 {
+					return nil, picker.ErrSubConnNotExist
+				}
+				return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success()}}, nil
+			}}
+			client := adaptiveTestClient(planner, service)
+			client.maxRetries = 3
+			client.replicas.channels["channel"] = &replicaRoute{
+				changed: make(chan struct{}),
+				snapshot: qviews.ReplicaSnapshot{
+					Valid:    true,
+					Replicas: []qviews.Replica{{ReplicaID: 1, MaxUpViewVersion: latest}},
+				},
+			}
+			cfg := adaptiveTestConfig()
+			cfg.LatencyWeighted = true
+			cfg.HedgeEnabled = false
+			client.selectionConfig = func() ReplicaSelectionConfig { return cfg }
+
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			plan, err := client.Search(ctx, &ShardSearchRequest{
+				VChannel:    "channel",
+				BarrierMVCC: 123,
+				Req:         &internalpb.SearchRequest{CollectionID: 100},
+				Reducer:     newLegacySearchCollector(),
+			})
+			if recoverTarget {
+				require.Equal(t, 2, plans, "retry selects the target without waiting for a directory update")
+				require.NoError(t, err)
+				require.Equal(t, latest, qviews.FromProtoQueryViewVersion(plan.Version))
+				require.Equal(t, 2, dispatches, "known dead source must not be dispatched again")
+			} else {
+				require.Equal(t, 3, plans, "older SNs may ignore bypass_handoff; the budget still bounds retries")
+				require.ErrorIs(t, err, picker.ErrSubConnNotExist, "return the cause within the attempt budget, not the caller deadline")
+				require.Equal(t, 1, dispatches)
+			}
+		})
+	}
 }
