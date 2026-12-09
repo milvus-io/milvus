@@ -1299,3 +1299,15 @@ message HighlightRowResult {
 message HighlightResult {
     repeated HighlightRowResult results = 1;
 }
+
+// CachedIdempotencyResult is local to a StreamingNode WAL lifetime. Hot windows
+// and Pebble share this representation; WAL and Summary carry the original data.
+message CachedIdempotencyResult {
+    common.MessageID id = 1;
+    common.MessageID last_confirmed_id = 2;
+    messages.IdempotentInsertResult insert_result = 3; // fields stored literally
+    int64 first_pk = 4;
+    uint32 pk_count = 5; // nonzero replaces insert_result.ids with a +1 run
+    uint32 first_offset = 6;
+    uint32 offset_count = 7; // nonzero replaces insert_result.row_offsets
+}

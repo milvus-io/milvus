@@ -188,3 +188,38 @@ func TestReplacedColdResultCannotReturnAfterTTLExtension(t *testing.T) {
 	ttl = time.Hour
 	require.Equal(t, BeginDecisionOwner, w.Begin("reused", nil).Decision)
 }
+
+func TestDenseRestoredResultFitsHotBudgetAndSurvivesSpill(t *testing.T) {
+	m := newWindowManager(WindowConfig{MaxCount: 1, MaxSize: 256})
+	var err error
+	m.spill, err = new(spill.Pool).Open(t.TempDir(), types.PChannelInfo{Name: "p"})
+	require.NoError(t, err)
+	defer m.shutdown()
+	prepared := &PreparedWindow{m}
+	ids := make([]int64, 8192)
+	offsets := make([]uint32, len(ids))
+	for i := range ids {
+		ids[i], offsets[i] = int64(50+i), uint32(2+i)
+	}
+	original := &messagespb.IdempotentInsertResult{
+		Ids:        &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: ids}}},
+		RowOffsets: offsets,
+	}
+	require.NoError(t, prepared.Restore("v", &idempotencyview.Record{IdempotencyKey: "first", SourceTimeTick: 1, InsertResult: original}))
+	w := m.acquireWindow("v")
+	defer w.release()
+	require.False(t, m.spill.MayContain("v"))
+	require.LessOrEqual(t, m.bytes, 256)
+	hot := w.Begin("first", nil)
+	require.Equal(t, BeginDecisionDuplicate, hot.Decision)
+	require.True(t, proto.Equal(original, hot.Entry.InsertResult))
+	// A caller owning an expanded response cannot change the cached run.
+	hot.Entry.InsertResult.RowOffsets[0]++
+	require.NoError(t, prepared.Restore("v", &idempotencyview.Record{IdempotencyKey: "second", SourceTimeTick: 2}))
+	require.NotContains(t, w.entries, IdempotencyKey("first"))
+	cold := w.Begin("first", nil)
+	require.NoError(t, cold.Err)
+	require.Equal(t, BeginDecisionDuplicate, cold.Decision)
+	require.True(t, proto.Equal(original, cold.Entry.InsertResult))
+	require.EqualValues(t, 1, cold.Entry.SourceTimeTick)
+}

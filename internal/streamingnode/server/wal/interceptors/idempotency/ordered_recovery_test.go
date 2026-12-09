@@ -68,7 +68,7 @@ func TestOrderedWindowRestoreMatchesLegacy(t *testing.T) {
 		left, right := ordered.order.Front(), legacy.order.Front()
 		for left != nil {
 			a, b := left.Value.(*cachedRecord), right.Value.(*cachedRecord)
-			require.Same(t, b.Record, a.Record)
+			require.Equal(t, b.Record, a.Record)
 			left, right = left.Next(), right.Next()
 		}
 		for vc, w := range windows {

@@ -9,8 +9,6 @@
 package idempotencyview
 
 import (
-	"google.golang.org/protobuf/proto"
-
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 )
@@ -42,17 +40,6 @@ type Record struct {
 	// halves are stored in different sections: RowOffsets with the key, Ids with
 	// the write. They are rejoined on read.
 	InsertResult *messagespb.IdempotentInsertResult
-}
-
-// Size estimates the record's memory footprint for the byte budgets that bound
-// the staging buffer and the dedup window. The primary keys dominate it by far,
-// so the estimate is theirs plus a small fixed remainder.
-func (r *Record) Size() int {
-	if r == nil {
-		return 0
-	}
-	return len(r.IdempotencyKey) + 8 + proto.Size(r.SourceMessageID) +
-		proto.Size(r.LastConfirmedMessageID) + proto.Size(r.InsertResult)
 }
 
 // Snapshot is what recovery hands the idempotency interceptor once it has

@@ -27,10 +27,7 @@ import (
 	"github.com/cockroachdb/pebble"
 	"github.com/cockroachdb/pebble/bloom"
 	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/types/known/anypb"
 
-	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/idempotencyview"
-	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -106,16 +103,8 @@ func (s *Store) Close() error {
 	return err
 }
 
-func (s *Store) Put(vc string, r *idempotencyview.Record) error {
-	wire := &streamingpb.ProduceMessageResponseResult{Id: r.SourceMessageID, LastConfirmedId: r.LastConfirmedMessageID}
-	if r.InsertResult != nil {
-		extra, err := anypb.New(r.InsertResult)
-		if err != nil {
-			return err
-		}
-		wire.Extra = extra
-	}
-	value, err := proto.Marshal(wire)
+func (s *Store) Put(vc string, r Record) error {
+	value, err := proto.Marshal(r.CachedIdempotencyResult)
 	if err != nil {
 		return err
 	}
@@ -135,7 +124,7 @@ func (s *Store) Put(vc string, r *idempotencyview.Record) error {
 
 // Get returns nil only for an absent or expired key. Missing result data for a
 // valid timestamp is corruption and must not start another append.
-func (s *Store) Get(vc, key string, cutoff uint64) (*idempotencyview.Record, error) {
+func (s *Store) Get(vc, key string, cutoff uint64) (*Record, error) {
 	if !s.MayContain(vc) {
 		return nil, nil
 	}
@@ -166,16 +155,13 @@ func (s *Store) Get(vc, key string, cutoff uint64) (*idempotencyview.Record, err
 		return nil, err
 	}
 	defer cl.Close()
-	var wire streamingpb.ProduceMessageResponseResult
+	var wire streamingpb.CachedIdempotencyResult
 	if err = proto.Unmarshal(value, &wire); err != nil {
 		return nil, err
 	}
-	r := &idempotencyview.Record{IdempotencyKey: key, SourceTimeTick: tick, SourceMessageID: wire.Id, LastConfirmedMessageID: wire.LastConfirmedId}
-	if wire.Extra != nil {
-		r.InsertResult = &messagespb.IdempotentInsertResult{}
-		if err = wire.Extra.UnmarshalTo(r.InsertResult); err != nil {
-			return nil, err
-		}
+	r := &Record{IdempotencyKey: key, SourceTimeTick: tick, CachedIdempotencyResult: &wire}
+	if !r.valid() {
+		return nil, merr.WrapErrDataIntegrityMsg("invalid idempotency spill result range")
 	}
 	return r, nil
 }

@@ -9,6 +9,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/idempotencyview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/idempotency/spill"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 )
@@ -107,6 +108,15 @@ func NewWindowFromSnapshot(config WindowConfig, snapshot *idempotencyview.Snapsh
 }
 
 func (w *Window) Begin(key IdempotencyKey, msg message.MutableMessage) BeginResult {
+	result, duplicate := w.begin(key, msg)
+	if duplicate != nil {
+		result.Entry = duplicate.Expand()
+	}
+	return result
+}
+
+// Return an immutable duplicate so Begin can expand it outside the shared PChannel lock.
+func (w *Window) begin(key IdempotencyKey, msg message.MutableMessage) (BeginResult, *spill.Record) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
@@ -119,16 +129,16 @@ func (w *Window) Begin(key IdempotencyKey, msg message.MutableMessage) BeginResu
 		if !w.manager.expired(entry.SourceTimeTick, now) {
 			w.manager.touchLocked(entry)
 			observeWindowDuplicate(vchannelOf(msg))
-			return BeginResult{Decision: BeginDecisionDuplicate, Entry: entry.Record}
+			return BeginResult{Decision: BeginDecisionDuplicate}, &entry.Record
 		}
 		w.manager.removeLocked(entry)
 	}
 
 	if pending, ok := w.inflight[key]; ok {
-		return BeginResult{Decision: BeginDecisionWait, Pending: pending}
+		return BeginResult{Decision: BeginDecisionWait, Pending: pending}, nil
 	}
 	if w.manager.storageErr != nil {
-		return BeginResult{Err: w.manager.storageErr}
+		return BeginResult{Err: w.manager.storageErr}, nil
 	}
 	if w.manager.spill != nil && w.manager.spill.MayContain(w.vchannel) {
 		if w.manager.metrics != nil {
@@ -137,7 +147,7 @@ func (w *Window) Begin(key IdempotencyKey, msg message.MutableMessage) BeginResu
 		entry, err := w.manager.spill.Get(w.vchannel, string(key), idempotencyview.Cutoff(now, w.manager.ttl()))
 		if err != nil {
 			w.manager.storageFailure(err)
-			return BeginResult{Err: w.manager.storageErr}
+			return BeginResult{Err: w.manager.storageErr}, nil
 		}
 		if entry != nil {
 			if w.manager.metrics != nil {
@@ -147,7 +157,7 @@ func (w *Window) Begin(key IdempotencyKey, msg message.MutableMessage) BeginResu
 			if w.hadRecords {
 				observeWindowDuplicate(w.vchannel)
 			}
-			return BeginResult{Decision: BeginDecisionDuplicate, Entry: entry}
+			return BeginResult{Decision: BeginDecisionDuplicate}, entry
 		}
 	}
 
@@ -159,7 +169,7 @@ func (w *Window) Begin(key IdempotencyKey, msg message.MutableMessage) BeginResu
 	}
 	w.inflight[key] = pending
 	observeWindowInflight(vchannelOf(msg), len(w.inflight))
-	return BeginResult{Decision: BeginDecisionOwner, Pending: pending}
+	return BeginResult{Decision: BeginDecisionOwner, Pending: pending}, nil
 }
 
 func (w *Window) Complete(pending *PendingEntry, result CommitResult, msg message.MutableMessage) (bool, int) {
