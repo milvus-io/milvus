@@ -847,6 +847,9 @@ func searchRowKeys(data *schemapb.SearchResultData, elementLevel bool) []virtual
 type virtualColumnStash struct {
 	columnIDs  []int64
 	subResults []*stashedSubResult
+	// boosted marks the hybrid sub-requests whose scores a Boost scorer
+	// rewrote in segcore.
+	boosted []bool
 }
 
 // stashedSubResult is one reduced result: one per Search, one per
@@ -864,9 +867,10 @@ type stashedSubResult struct {
 	// in the captured order is matched by position and never needs it.
 	rows    map[virtualColumnRowKey]int
 	columns map[int64]*schemapb.FieldData
-	// scores are the values the sub-request ranked its rows by, in the
-	// metric's natural direction unless rewritten is set. ranks holds each
-	// row's 1-based position inside its query's result.
+	// scores are the values the sub-request ranked its rows by. ranks holds
+	// each row's 1-based position inside its query's result. rewritten is
+	// set when a function chain or a Boost scorer on the QueryNode replaced
+	// the raw distance in scores.
 	scores    []float32
 	ranks     []int64
 	rewritten bool
@@ -900,6 +904,9 @@ func (s *virtualColumnStash) capture(reduced []*milvuspb.SearchResults, scoreInf
 		}
 		if r < len(scoreInfos) {
 			stashed.rewritten = scoreInfos[r].Rewritten
+		}
+		if r < len(s.boosted) && s.boosted[r] {
+			stashed.rewritten = true
 		}
 		for _, topk := range data.GetTopks() {
 			for rank := int64(1); rank <= topk; rank++ {
