@@ -38,89 +38,20 @@ import (
 	"github.com/milvus-io/milvus/tests/integration"
 )
 
-const (
-	rawDataRows = 512
-	rawDataDim  = 8
-)
-
-// rawDataCampaign describes one shared scalar, vector, or StructArray scenario.
-type rawDataCampaign struct {
-	name       string
-	schema     *schemapb.CollectionSchema
-	fields     []*schemapb.FieldData
-	loadFields []string
-	search     bool
-	shardsNum  int32
-}
-
-// prepareRawDataCollection creates a collection that can accept more batches.
-func (s *rawDataSuite) prepareRawDataCollection(ctx context.Context, c rawDataCampaign) *milvuspb.DescribeCollectionResponse {
-	collection := "cmek_raw_" + c.name + "_" + funcutil.GenRandomStr()
-	shardsNum := c.shardsNum
-	if shardsNum == 0 {
-		shardsNum = common.DefaultShardsNum
-	}
-	c.schema.Name = collection
-	encoded, err := proto.Marshal(c.schema)
-	s.Require().NoError(err)
-	status, err := s.Cluster.MilvusClient.CreateCollection(ctx, &milvuspb.CreateCollectionRequest{
-		DbName: s.dbName, CollectionName: collection, Schema: encoded, ShardsNum: shardsNum,
-	})
-	s.Require().NoError(merr.CheckRPCCall(status, err))
-	dbName := s.dbName
-	s.T().Cleanup(func() { s.cleanupRawCollectionInDB(dbName, collection) })
-	description, err := s.Cluster.MilvusClient.DescribeCollection(ctx, &milvuspb.DescribeCollectionRequest{DbName: s.dbName, CollectionName: collection})
-	s.Require().NoError(merr.CheckRPCCall(description, err))
-	expectedEZ := ""
-	if s.ezID != 0 {
-		expectedEZ = strconv.FormatInt(s.ezID, 10)
-	}
-	s.Require().Equal(expectedEZ, propertyValue(description.GetProperties(), common.EncryptionEzIDKey))
-	s.Require().Equal(expectedEZ, propertyValue(description.GetSchema().GetProperties(), common.EncryptionEzIDKey))
-	if description.GetSchema().GetEnableDynamicField() {
-		// The public schema omits $meta. Keep its user-facing struct names,
-		// and obtain the dynamic field ID from the coordinator's full schema.
-		internal, err := s.Cluster.MixCoordClient.DescribeCollection(ctx, &milvuspb.DescribeCollectionRequest{
-			Base:   &commonpb.MsgBase{MsgType: commonpb.MsgType_DescribeCollection},
-			DbName: s.dbName, CollectionName: collection,
-		})
-		s.Require().NoError(merr.CheckRPCCall(internal, err))
-		s.Require().Equal(description.GetCollectionID(), internal.GetCollectionID())
-		for _, field := range internal.GetSchema().GetFields() {
-			if field.GetIsDynamic() {
-				description.Schema.Fields = append(description.Schema.Fields, field)
-			}
-		}
-	}
-	s.bindRawDataFieldIDs(description.GetSchema(), c.fields)
-	// Finish logical-index broadcasts before insert/flush starts the segment lifecycle.
-	s.createRawVectorIndexes(ctx, collection, description.GetSchema())
-	return description
-}
-
-func (s *rawDataSuite) insertRawDataBatch(ctx context.Context, description *milvuspb.DescribeCollectionResponse, fields []*schemapb.FieldData, rows int) *milvuspb.MutationResult {
-	s.bindRawDataFieldIDs(description.GetSchema(), fields)
-	insert, err := s.Cluster.MilvusClient.Insert(ctx, &milvuspb.InsertRequest{
-		DbName: s.dbName, CollectionName: description.GetCollectionName(), FieldsData: fields,
-		HashKeys: integration.GenerateHashKeys(rows), NumRows: uint32(rows),
-	})
-	s.Require().NoError(merr.CheckRPCCall(insert, err))
-	s.Require().Equal(int64(rows), insert.GetInsertCnt())
-	return insert
-}
+const rawDataRows = 512
 
 // prepareRawDataCampaign returns the complete nonempty output of this flush.
 // Compaction is disabled before the cluster starts, so the same segments are
 // inspected and then read after release/reload.
-func (s *rawDataSuite) prepareRawDataCampaign(ctx context.Context, c rawDataCampaign) (*milvuspb.DescribeCollectionResponse, []*datapb.SegmentInfo) {
-	description := s.prepareRawDataCollection(ctx, c)
+func (s *RawDataSuite) prepareRawDataCampaign(ctx context.Context, c rawDataCampaign) (*milvuspb.DescribeCollectionResponse, []*datapb.SegmentInfo) {
+	description := s.PrepareRawDataCollection(ctx, c)
 	collection := description.GetCollectionName()
-	s.insertRawDataBatch(ctx, description, c.fields, rawDataRows)
-	flush, err := s.Cluster.MilvusClient.Flush(ctx, &milvuspb.FlushRequest{DbName: s.dbName, CollectionNames: []string{collection}})
+	s.InsertRawDataBatch(ctx, description, c.fields, rawDataRows)
+	flush, err := s.Cluster.MilvusClient.Flush(ctx, &milvuspb.FlushRequest{DbName: s.DBName, CollectionNames: []string{collection}})
 	s.Require().NoError(merr.CheckRPCCall(flush, err))
 	ids := flush.GetFlushCollSegIDs()[collection].GetData()
 	s.Require().NotEmpty(ids)
-	s.WaitForFlush(ctx, ids, flush.GetCollFlushTs()[collection], s.dbName, collection)
+	s.WaitForFlush(ctx, ids, flush.GetCollFlushTs()[collection], s.DBName, collection)
 	segments := s.rawFlushedSegments(collection, ids)
 	var rows int64
 	for _, segment := range segments {
@@ -134,57 +65,18 @@ func (s *rawDataSuite) prepareRawDataCampaign(ctx context.Context, c rawDataCamp
 	return description, segments
 }
 
-func (s *rawDataSuite) bindRawDataFieldIDs(schema *schemapb.CollectionSchema, data []*schemapb.FieldData) {
-	ids := make(map[string]int64)
-	for _, field := range schema.GetFields() {
-		ids[field.GetName()] = field.GetFieldID()
-	}
-	for _, field := range schema.GetStructArrayFields() {
-		ids[field.GetName()] = field.GetFieldID()
-		for _, child := range field.GetFields() {
-			ids[typeutil.ConcatStructFieldName(field.GetName(), child.GetName())] = child.GetFieldID()
-		}
-	}
-	for _, field := range data {
-		field.FieldId = ids[field.GetFieldName()]
-		s.Require().Positive(field.FieldId, "field %s is missing from accepted schema", field.GetFieldName())
-		for _, child := range field.GetStructArrays().GetFields() {
-			name := typeutil.ConcatStructFieldName(field.GetFieldName(), child.GetFieldName())
-			child.FieldId = ids[name]
-			s.Require().Positive(child.FieldId, "field %s is missing from accepted schema", name)
-		}
-	}
-}
-
-func requestedFieldIDs(schema *schemapb.CollectionSchema, names []string) []int64 {
-	fields := make(map[string][]int64)
-	for _, field := range schema.GetFields() {
-		fields[field.GetName()] = []int64{field.GetFieldID()}
-	}
-	for _, field := range schema.GetStructArrayFields() {
-		for _, child := range field.GetFields() {
-			fields[field.GetName()] = append(fields[field.GetName()], child.GetFieldID())
-		}
-	}
-	var ids []int64
-	for _, name := range names {
-		ids = append(ids, fields[name]...)
-	}
-	return ids
-}
-
-func (s *rawDataSuite) assertRawDataOracle(ctx context.Context, collection string, c rawDataCampaign) {
-	inserted, loadFields := c.fields, c.loadFields
+func (s *RawDataSuite) assertRawDataOracle(ctx context.Context, collection string, c rawDataCampaign) {
+	inserted, loadFields := c.fields, c.LoadFields
 	count, err := s.Cluster.MilvusClient.Query(ctx, &milvuspb.QueryRequest{
-		DbName: s.dbName, CollectionName: collection, Expr: "", OutputFields: []string{"count(*)"},
+		DbName: s.DBName, CollectionName: collection, Expr: "", OutputFields: []string{"count(*)"},
 		ConsistencyLevel: commonpb.ConsistencyLevel_Strong,
 	})
 	s.Require().NoError(merr.CheckRPCCall(count, err))
 	s.Require().Equal(int64(rawDataRows), count.GetFieldsData()[0].GetScalars().GetLongData().GetData()[0])
 
 	query, err := s.Cluster.MilvusClient.Query(ctx, &milvuspb.QueryRequest{
-		DbName: s.dbName, CollectionName: collection,
-		Expr: fmt.Sprintf("%s in [0, %d]", fixturePrimaryKey, rawDataRows-1), OutputFields: loadFields,
+		DbName: s.DBName, CollectionName: collection,
+		Expr: fmt.Sprintf("%s in [0, %d]", FixturePrimaryKey, rawDataRows-1), OutputFields: loadFields,
 		ConsistencyLevel: commonpb.ConsistencyLevel_Strong,
 	})
 	s.Require().NoError(merr.CheckRPCCall(query, err))
@@ -238,13 +130,13 @@ func (s *rawDataSuite) assertRawDataOracle(ctx context.Context, collection strin
 	}
 	s.Require().Empty(expectedByName)
 	if c.search {
-		s.assertExactFloatSearch(ctx, collection, "float_vector", firstFloatVector(c.fields, "float_vector", rawDataDim), rawDataRows)
+		s.assertExactFloatSearch(ctx, collection, "float_vector", firstFloatVector(c.fields, "float_vector", RawDataDim), rawDataRows)
 	}
 }
 
-func (s *rawDataSuite) assertExactFloatSearch(ctx context.Context, collection, field string, vector []float32, ef int) {
-	request := integration.ConstructSearchRequest(s.dbName, collection, "", field, schemapb.DataType_FloatVector,
-		[]string{fixturePrimaryKey}, metric.L2, map[string]any{"ef": ef}, 1, len(vector), 1, -1)
+func (s *RawDataSuite) assertExactFloatSearch(ctx context.Context, collection, field string, vector []float32, ef int) {
+	request := integration.ConstructSearchRequest(s.DBName, collection, "", field, schemapb.DataType_FloatVector,
+		[]string{FixturePrimaryKey}, metric.L2, map[string]any{"ef": ef}, 1, len(vector), 1, -1)
 	placeholder, err := proto.Marshal(funcutil.Float32VectorsToPlaceholderGroup([][]float32{vector}))
 	s.Require().NoError(err)
 	request.SearchInput = &milvuspb.SearchRequest_PlaceholderGroup{PlaceholderGroup: placeholder}
@@ -256,9 +148,9 @@ func (s *rawDataSuite) assertExactFloatSearch(ctx context.Context, collection, f
 }
 
 func newRawScalarCampaign() rawDataCampaign {
-	fields := []*schemapb.FieldSchema{{Name: fixturePrimaryKey, IsPrimaryKey: true, DataType: schemapb.DataType_Int64}}
-	data := []*schemapb.FieldData{testutils.NewInt64FieldData(fixturePrimaryKey, rawDataRows)}
-	loadFields := []string{fixturePrimaryKey}
+	fields := []*schemapb.FieldSchema{{Name: FixturePrimaryKey, IsPrimaryKey: true, DataType: schemapb.DataType_Int64}}
+	data := []*schemapb.FieldData{testutils.NewInt64FieldData(FixturePrimaryKey, rawDataRows)}
+	loadFields := []string{FixturePrimaryKey}
 	scalarTypes := []struct {
 		name   string
 		typeID schemapb.DataType
@@ -330,16 +222,16 @@ func newRawScalarCampaign() rawDataCampaign {
 	data = append(data, deterministicJSONField(common.MetaFieldName, rawDataRows, true))
 	// Partial load requires one vector field. This helper is loaded only to
 	// satisfy that collection-level invariant; scalar assertions remain complete.
-	fields = append(fields, vectorSchema("scalar_helper", schemapb.DataType_FloatVector, rawDataDim))
-	data = append(data, deterministicFloatVectors("scalar_helper", rawDataRows, rawDataDim))
+	fields = append(fields, vectorSchema("scalar_helper", schemapb.DataType_FloatVector, RawDataDim))
+	data = append(data, deterministicFloatVectors("scalar_helper", rawDataRows, RawDataDim))
 	loadFields = append(loadFields, "scalar_helper")
-	return rawDataCampaign{name: "scalar", schema: &schemapb.CollectionSchema{EnableDynamicField: true, Fields: fields}, fields: data, loadFields: loadFields}
+	return rawDataCampaign{name: "scalar", Schema: &schemapb.CollectionSchema{EnableDynamicField: true, Fields: fields}, fields: data, LoadFields: loadFields}
 }
 
 func newRawVectorCampaign() rawDataCampaign {
-	fields := []*schemapb.FieldSchema{{Name: fixturePrimaryKey, IsPrimaryKey: true, DataType: schemapb.DataType_Int64}}
-	data := []*schemapb.FieldData{testutils.NewInt64FieldData(fixturePrimaryKey, rawDataRows)}
-	loadFields := []string{fixturePrimaryKey}
+	fields := []*schemapb.FieldSchema{{Name: FixturePrimaryKey, IsPrimaryKey: true, DataType: schemapb.DataType_Int64}}
+	data := []*schemapb.FieldData{testutils.NewInt64FieldData(FixturePrimaryKey, rawDataRows)}
+	loadFields := []string{FixturePrimaryKey}
 	types := []struct {
 		name   string
 		typeID schemapb.DataType
@@ -352,11 +244,11 @@ func newRawVectorCampaign() rawDataCampaign {
 		{"int8_vector", schemapb.DataType_Int8Vector},
 	}
 	for _, item := range types {
-		fields = append(fields, vectorSchema(item.name, item.typeID, rawDataDim))
-		data = append(data, deterministicVectorField(item.name, item.typeID, rawDataRows, rawDataDim))
+		fields = append(fields, vectorSchema(item.name, item.typeID, RawDataDim))
+		data = append(data, deterministicVectorField(item.name, item.typeID, rawDataRows, RawDataDim))
 		loadFields = append(loadFields, item.name)
 	}
-	return rawDataCampaign{name: "vector", schema: &schemapb.CollectionSchema{Fields: fields}, fields: data, loadFields: loadFields, search: true}
+	return rawDataCampaign{name: "vector", Schema: &schemapb.CollectionSchema{Fields: fields}, fields: data, LoadFields: loadFields, search: true}
 }
 
 func newStructArrayCampaign() rawDataCampaign {
@@ -376,11 +268,11 @@ func newStructArrayCampaign() rawDataCampaign {
 	} {
 		children = append(children, &schemapb.FieldSchema{
 			Name: item.name, DataType: schemapb.DataType_ArrayOfVector, ElementType: item.typeID,
-			TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: strconv.Itoa(rawDataDim)}, {Key: common.MaxCapacityKey, Value: "100"}},
+			TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: strconv.Itoa(RawDataDim)}, {Key: common.MaxCapacityKey, Value: "100"}},
 		})
 	}
 	structField := &schemapb.StructArrayFieldSchema{Name: "structs", Fields: children}
-	regularFields := []*schemapb.FieldSchema{{Name: fixturePrimaryKey, IsPrimaryKey: true, DataType: schemapb.DataType_Int64}, vectorSchema("struct_helper", schemapb.DataType_FloatVector, rawDataDim)}
+	regularFields := []*schemapb.FieldSchema{{Name: FixturePrimaryKey, IsPrimaryKey: true, DataType: schemapb.DataType_Int64}, vectorSchema("struct_helper", schemapb.DataType_FloatVector, RawDataDim)}
 	schema := &schemapb.CollectionSchema{
 		Fields:            regularFields,
 		StructArrayFields: []*schemapb.StructArrayFieldSchema{structField},
@@ -388,25 +280,17 @@ func newStructArrayCampaign() rawDataCampaign {
 	structChildren := []*schemapb.FieldData{deterministicArrayField("ints", schemapb.DataType_Int32, rawDataRows)}
 	structChildren[0].FieldId = children[0].GetFieldID()
 	for _, child := range children[1:] {
-		structChildren = append(structChildren, deterministicVectorArrayField(child.GetName(), child.GetFieldID(), child.GetElementType(), rawDataRows, rawDataDim))
+		structChildren = append(structChildren, deterministicVectorArrayField(child.GetName(), child.GetFieldID(), child.GetElementType(), rawDataRows, RawDataDim))
 	}
 	structData := &schemapb.FieldData{
 		Type: schemapb.DataType_ArrayOfStruct, FieldName: structField.GetName(), FieldId: structField.GetFieldID(),
 		Field: &schemapb.FieldData_StructArrays{StructArrays: &schemapb.StructArrayField{Fields: structChildren}},
 	}
 	return rawDataCampaign{
-		name: "struct_array", schema: schema,
-		fields:     []*schemapb.FieldData{testutils.NewInt64FieldData(fixturePrimaryKey, rawDataRows), deterministicFloatVectors("struct_helper", rawDataRows, rawDataDim), structData},
-		loadFields: []string{fixturePrimaryKey, structField.GetName()},
+		name: "struct_array", Schema: schema,
+		fields:     []*schemapb.FieldData{testutils.NewInt64FieldData(FixturePrimaryKey, rawDataRows), deterministicFloatVectors("struct_helper", rawDataRows, RawDataDim), structData},
+		LoadFields: []string{FixturePrimaryKey, structField.GetName()},
 	}
-}
-
-func vectorSchema(name string, dataType schemapb.DataType, dim int) *schemapb.FieldSchema {
-	field := &schemapb.FieldSchema{Name: name, DataType: dataType}
-	if dataType != schemapb.DataType_SparseFloatVector {
-		field.TypeParams = []*commonpb.KeyValuePair{{Key: common.DimKey, Value: strconv.Itoa(dim)}}
-	}
-	return field
 }
 
 func deterministicFloatVectors(name string, rows, dim int) *schemapb.FieldData {
@@ -535,12 +419,4 @@ func deterministicArrayField(name string, elementType schemapb.DataType, rows in
 		}
 	}
 	return &schemapb.FieldData{Type: schemapb.DataType_Array, FieldName: name, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_ArrayData{ArrayData: &schemapb.ArrayArray{Data: values, ElementType: elementType}}}}}
-}
-
-func fieldDataByName(fields []*schemapb.FieldData) map[string]*schemapb.FieldData {
-	result := make(map[string]*schemapb.FieldData, len(fields))
-	for _, field := range fields {
-		result[field.GetFieldName()] = field
-	}
-	return result
 }

@@ -13,10 +13,17 @@ export MILVUS_WORK_DIR="$PWD"
 export MILVUS_CMEK_FIXTURE_DIR="$PWD/bin/cmek-fixtures"
 
 go test -race -tags dynamic,test -gcflags="all=-N -l" -count=1 -v \
-  ./tests/integration/cmek -run '^TestKeyPropagation' -timeout 90m
+  ./tests/integration/cmek/... -run '^TestKeyPropagation' -timeout 90m
 ```
 
-Use an entry point from the tables below to narrow `-run`, for example `'^TestKeyPropagationImport$'`. The build tags and compiler flags also apply to focused runs. `make integration-test-cmek` builds the fixtures and runs the entire CMEK package through the integration-test runner.
+Use a package path and an entry point from the tables below for a focused run. For example:
+
+```bash
+go test -race -tags dynamic,test -gcflags="all=-N -l" -count=1 -v \
+  ./tests/integration/cmek/propagation_import -run '^TestKeyPropagationImport$' -timeout 90m
+```
+
+`make integration-test-cmek` builds the fixtures and runs `./cmek/...` from `tests/integration`. The root package runs the raw-data, scalar-index, vector-index and flush suites. CI can shard the import, compaction and index propagation packages independently. All four packages default `AWS_EC2_METADATA_DISABLED` to `true` for their MiniCluster processes and preserve an explicitly set value.
 
 ## IT entry points
 
@@ -62,10 +69,11 @@ Import protocol version is independent of Segment Storage Version: both protocol
 
 | File | Responsibility |
 | --- | --- |
-| [`key_propagation_test.go`](key_propagation_test.go) | All seven entry points and case matrices; fault controls, registration observations, cold-node replacement, storage snapshots and helpers shared across business groups. |
-| [`key_propagation_write_test.go`](key_propagation_write_test.go) | Flush and Import flows, including source/target EZ setup, stage metadata and reshard-fragment checks. |
-| [`key_propagation_index_test.go`](key_propagation_index_test.go) | Ordinary index builds and independent JSON Stats. Independent Text Stats is exercised after schema backfill. |
-| [`key_propagation_compaction_test.go`](key_propagation_compaction_test.go) | Sort/Mix, schema append/rewrite and Analyze-to-clustering flows; their task-specific output checks. |
+| [`key_propagation_flush_test.go`](key_propagation_flush_test.go) | Ordinary flush and writer-key recovery. |
+| [`propagation_import`](propagation_import/key_propagation_import_test.go) | Import and early-dispatch cases, source/target EZ setup, stage metadata and reshard-fragment checks. |
+| [`propagation_compaction`](propagation_compaction/key_propagation_compaction_test.go) | Sort/Mix, schema append/rewrite, independent Text Stats and Analyze-to-clustering flows. |
+| [`propagation_index`](propagation_index/key_propagation_index_test.go) | Ordinary index builds and independent JSON Stats. |
+| [`propagation_harness.go`](propagation_harness.go) | Fault controls, registration observations, cold-node replacement, storage snapshots and shared task checks. |
 
 The fixture protocol and physical-format inspectors are shared with the other CMEK suites, as described below. External KMS availability, key revocation and WAL message encryption are outside this suite. Analyze intermediates and JSON shredding BSON values remain outside the supported CMEK object formats; Vortex and TEXT/LOB encryption are also outside current coverage.
 
@@ -73,10 +81,12 @@ The fixture protocol and physical-format inspectors are shared with the other CM
 
 | File | Responsibility |
 | --- | --- |
-| `raw_data_suite_test.go` | Shared V2/V3 MiniCluster setup, flushed-segment metadata, loaded fields and absence of physical vector indexes. |
-| `raw_data_campaign_test.go` | Shared scalar/vector/StructArray schemas, deterministic data, collection preparation, server-assigned field IDs, flush and exact query/search assertions. Its vector-data helper is also used by the vector-index suite. |
-| `scalar_index_fixture_test.go` | Shared scalar-index cluster lifecycle and `runCell` flow: create, insert, flush, build/locate/inspect index objects, release/reload and query. It also currently owns package-wide `TestMain`, temporary cipher configuration and fixture plugin-path resolution used by all CMEK suites. |
+| `raw_data_suite.go`, `raw_data_suite_test.go` | Shared V2/V3 MiniCluster setup, flushed-segment metadata, loaded fields and absence of physical vector indexes. |
+| `raw_data_collection.go`, `raw_data_campaign_test.go` | Shared scalar/vector/StructArray schemas, deterministic data, collection preparation, server-assigned field IDs, flush and exact query/search assertions. Its vector-data helper is also used by the vector-index suite. |
+| `scalar_index_fixture_test.go` | Shared scalar-index cluster lifecycle and `runCell` flow: create, insert, flush, build/locate/inspect index objects, release/reload and query. |
 | `scalar_index_oracle_test.go` | Scalar-index test inputs, index parameters, query predicates and expected IDs/counts for each family. `assertOracle` compares Milvus query results with those expectations. |
+| `fixture_main.go` | Resolves the checkout and fixture paths and prepares a temporary cipher configuration for each test package. |
+| `consumer_fixture.go` | Consumer collection schema, data, flush, query and HNSW checks used by propagation cases and the V3 consumer suite. |
 | `fixture_keys_test.go` | Independently authenticate fixture EDEKs and derive object DEKs for the real Parquet object's three key modes. |
 
 Raw-data format campaigns disable compaction before starting the cluster; propagation scenarios enable the required task explicitly. On master, ordinary flush persists WAL SegmentView data through PackWriter and chooses BulkPackWriterV2 or BulkPackWriterV3 using the Segment Storage Version. Each campaign inspects every object reported by its completed flush, releases/reloads the collection, and verifies the loaded Segment identities. The old QueryNode growing-source writer and its dedicated batch/recovery tests are excluded from this PR.

@@ -115,7 +115,7 @@ func (s *VectorIndexV2Suite) TestVectorIndexData() {
 		Name:       collection,
 		Properties: []*commonpb.KeyValuePair{{Key: common.WarmupVectorIndexKey, Value: common.WarmupSync}},
 		Fields: []*schemapb.FieldSchema{
-			{FieldID: 100, Name: fixturePrimaryKey, IsPrimaryKey: true, DataType: schemapb.DataType_Int64},
+			{FieldID: 100, Name: FixturePrimaryKey, IsPrimaryKey: true, DataType: schemapb.DataType_Int64},
 			{
 				FieldID: vectorIndexFieldID, Name: fixtureVectorName, DataType: schemapb.DataType_FloatVector,
 				TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: strconv.Itoa(vectorIndexDim)}, {Key: common.WarmupKey, Value: common.WarmupSync}},
@@ -134,12 +134,12 @@ func (s *VectorIndexV2Suite) TestVectorIndexData() {
 	})
 	s.Require().NoError(merr.CheckRPCCall(describeCollection, err))
 	collectionID := describeCollection.GetCollectionID()
-	s.Require().Equal(strconv.FormatInt(s.ezID, 10), propertyValue(describeCollection.GetProperties(), common.EncryptionEzIDKey))
+	s.Require().Equal(strconv.FormatInt(s.ezID, 10), PropertyValue(describeCollection.GetProperties(), common.EncryptionEzIDKey))
 
 	vectors := deterministicFloatVectors(fixtureVectorName, vectorIndexRows, vectorIndexDim)
 	insert, err := s.Cluster.MilvusClient.Insert(ctx, &milvuspb.InsertRequest{
 		DbName: s.dbName, CollectionName: collection,
-		FieldsData: []*schemapb.FieldData{newInt64FieldData(fixturePrimaryKey, sequentialIDs(vectorIndexRows)), vectors},
+		FieldsData: []*schemapb.FieldData{newInt64FieldData(FixturePrimaryKey, SequentialIDs(vectorIndexRows)), vectors},
 		HashKeys:   integration.GenerateHashKeys(vectorIndexRows), NumRows: vectorIndexRows,
 	})
 	s.Require().NoError(merr.CheckRPCCall(insert, err))
@@ -186,7 +186,7 @@ func (s *VectorIndexV2Suite) TestVectorIndexData() {
 	s.inspectVectorIndexObjects(ctx, sets)
 	load, err := s.Cluster.MilvusClient.LoadCollection(ctx, &milvuspb.LoadCollectionRequest{
 		DbName: s.dbName, CollectionName: collection, ReplicaNumber: 1,
-		LoadFields: []string{fixturePrimaryKey, fixtureVectorName},
+		LoadFields: []string{FixturePrimaryKey, fixtureVectorName},
 	})
 	s.Require().NoError(merr.CheckRPCCall(load, err))
 	s.WaitForLoadWithDB(ctx, s.dbName, collection)
@@ -208,10 +208,10 @@ func (s *VectorIndexV2Suite) assertVectorIndexDescription(ctx context.Context, c
 	s.Require().Equal(commonpb.IndexState_Finished, description.GetState())
 	s.Require().Equal(vectorIndexVersion, description.GetMinIndexVersion())
 	s.Require().Equal(vectorIndexVersion, description.GetMaxIndexVersion())
-	s.Require().Equal(vectorIndexType, propertyValue(description.GetParams(), common.IndexTypeKey))
-	s.Require().Equal(metric.L2, propertyValue(description.GetParams(), common.MetricTypeKey))
-	s.Require().Equal("30", propertyValue(description.GetParams(), "M"))
-	s.Require().Equal("360", propertyValue(description.GetParams(), "efConstruction"))
+	s.Require().Equal(vectorIndexType, PropertyValue(description.GetParams(), common.IndexTypeKey))
+	s.Require().Equal(metric.L2, PropertyValue(description.GetParams(), common.MetricTypeKey))
+	s.Require().Equal("30", PropertyValue(description.GetParams(), "M"))
+	s.Require().Equal("360", PropertyValue(description.GetParams(), "efConstruction"))
 	return description.GetIndexID()
 }
 
@@ -376,7 +376,7 @@ func (s *VectorIndexV2Suite) assertVectorLoadedFields(ctx context.Context, colle
 
 func (s *VectorIndexV2Suite) assertVectorIndexSearch(ctx context.Context, collection string, vector []float32) {
 	request := integration.ConstructSearchRequest(s.dbName, collection, "", fixtureVectorName, schemapb.DataType_FloatVector,
-		[]string{fixturePrimaryKey}, metric.L2, map[string]any{"ef": vectorIndexRows}, 1, vectorIndexDim, 1, -1)
+		[]string{FixturePrimaryKey}, metric.L2, map[string]any{"ef": vectorIndexRows}, 1, vectorIndexDim, 1, -1)
 	value := make([]byte, len(vector)*4)
 	for i, item := range vector {
 		binary.LittleEndian.PutUint32(value[i*4:], math.Float32bits(item))
@@ -435,12 +435,4 @@ func (s *VectorIndexV2Suite) cleanupVectorCollection(collection string) {
 	_, _ = s.Cluster.MilvusClient.ReleaseCollection(ctx, &milvuspb.ReleaseCollectionRequest{DbName: s.dbName, CollectionName: collection})
 	status, err := s.Cluster.MilvusClient.DropCollection(ctx, &milvuspb.DropCollectionRequest{DbName: s.dbName, CollectionName: collection})
 	s.NoError(merr.CheckRPCCall(status, err))
-}
-
-func sequentialIDs(rows int) []int64 {
-	ids := make([]int64, rows)
-	for i := range ids {
-		ids[i] = int64(i)
-	}
-	return ids
 }
