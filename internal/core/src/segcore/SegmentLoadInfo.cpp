@@ -910,24 +910,9 @@ void
 SegmentLoadInfo::ComputeDiffTextIndexes(LoadDiff& diff,
                                         SegmentLoadInfo& new_info,
                                         const SealedFieldLayoutPtr& fields) {
-    // Build current text indexed fields (fields with loaded text index stats)
-    std::set<FieldId> current_text_indexed;
-    for (const auto& [field_id, stats] : GetTextStatsLogs()) {
-        if (HasFieldInSchema(FieldId(field_id))) {
-            current_text_indexed.insert(FieldId(field_id));
-        }
-    }
-    // Also include text indexes created from raw data
-    for (const auto& field_id : created_text_indexes_) {
-        current_text_indexed.insert(field_id);
-    }
-
-    // Build new text indexed info (like Go textIndexedInfo)
-    // Keep higher version if duplicate field_id
-    std::unordered_map<FieldId, const proto::segcore::TextIndexStats*>
-        new_text_indexed;
+    std::unordered_set<FieldId> new_text_indexed;
     for (const auto& [field_id, stats] : new_info.GetTextStatsLogs()) {
-        auto fid = FieldId(field_id);
+        const auto fid = FieldId(field_id);
         if (!new_info.HasFieldInSchema(fid)) {
             continue;
         }
@@ -935,20 +920,12 @@ SegmentLoadInfo::ComputeDiffTextIndexes(LoadDiff& diff,
         if (field_meta.is_array_text_field() && !field_meta.enable_match()) {
             continue;
         }
-        auto it = new_text_indexed.find(fid);
-        if (it == new_text_indexed.end() ||
-            stats.version() > it->second->version()) {
-            new_text_indexed[fid] = &stats;
-        }
-    }
-
-    // Find text indexes to load: in new_info but not in current
-    // Convert TextIndexStats -> LoadTextIndexInfo using new_info's context
-    for (const auto& [field_id, stats] : new_text_indexed) {
-        if (current_text_indexed.find(field_id) == current_text_indexed.end()) {
-            diff.text_indexes_to_load[field_id] =
+        new_text_indexed.insert(fid);
+        if (!HasFieldInSchema(fid) || !HasTextStatsLog(field_id) ||
+            HasTextIndexCreated(fid)) {
+            diff.text_indexes_to_load[fid] =
                 new_info.ConvertTextIndexStatsToLoadTextIndexInfo(
-                    *stats, field_id, fields);
+                    stats, fid, fields);
         }
     }
 
