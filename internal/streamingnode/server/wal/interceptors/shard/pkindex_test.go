@@ -43,6 +43,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -697,21 +698,31 @@ func TestPKIndexAcquireErrorClassification(t *testing.T) {
 	cases := []struct {
 		name          string
 		probeErr      error
+		wantCode      streamingpb.StreamingCode
 		unrecoverable bool
 	}{
 		{
 			name:          "ErrCorrupted maps to UnrecoverableError",
 			probeErr:      errors.Mark(errors.New("sst block checksum mismatch"), pkindex.ErrCorrupted),
+			wantCode:      streamingpb.StreamingCode_STREAMING_CODE_UNRECOVERABLE,
 			unrecoverable: true,
 		},
 		{
-			name:          "ErrIO maps to retryable INNER",
+			name:          "ErrIO maps to UnrecoverableError",
 			probeErr:      pkindex.MarkIO(errors.New("eio"), "read sst"),
-			unrecoverable: false,
+			wantCode:      streamingpb.StreamingCode_STREAMING_CODE_UNRECOVERABLE,
+			unrecoverable: true,
+		},
+		{
+			name:          "uncategorized internal error maps to UnrecoverableError",
+			probeErr:      errors.New("engine returned wrong value count"),
+			wantCode:      streamingpb.StreamingCode_STREAMING_CODE_UNRECOVERABLE,
+			unrecoverable: true,
 		},
 		{
 			name:          "ErrUnavailable maps to retryable INNER",
 			probeErr:      errors.Mark(engine.ErrClosed, pkindex.ErrUnavailable),
+			wantCode:      streamingpb.StreamingCode_STREAMING_CODE_INNER,
 			unrecoverable: false,
 		},
 	}
@@ -730,8 +741,27 @@ func TestPKIndexAcquireErrorClassification(t *testing.T) {
 			_, _, err := impl.pkIndex.Acquire(context.Background(), msg)
 			require.Error(t, err)
 			se := status.AsStreamingError(err)
+			require.NotNil(t, se)
+			assert.Equal(t, tc.wantCode, se.Code)
 			assert.Equal(t, tc.unrecoverable, se.IsUnrecoverable())
 			assert.False(t, se.IsOnShutdown())
 		})
 	}
+
+	t.Run("canceled context propagates ctx.Err", func(t *testing.T) {
+		const vch = "p_err_class_cancel_v0"
+		impl, lookup, _ := newPKTestShardInterceptor(t, "", 0)
+		dec := dedup.New(vch, failingProbeEngine{err: context.Canceled}, dedup.Config{})
+		t.Cleanup(dec.Close)
+		lookup.mu.Lock()
+		lookup.targets[vch] = interceptors.PKIndexTarget{Decider: dec, PKDataType: schemapb.DataType_Int64}
+		lookup.mu.Unlock()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		msg := newPKTestInsertV2(vch, 1, 10, []int64{1}, nil)
+		_, _, err := impl.pkIndex.Acquire(ctx, msg)
+		require.Error(t, err)
+		assert.True(t, status.IsCanceled(err))
+	})
 }

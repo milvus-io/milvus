@@ -168,13 +168,19 @@ func (a *pkIndexAdapter) Acquire(ctx context.Context, msg message.MutableMessage
 				},
 			}
 		}
-		if errors.Is(err, pkindex.ErrCorrupted) {
-			return ctx, nil, status.NewUnrecoverableError("primary key index corrupted on vchannel %s: %v", msg.VChannel(), err)
-		}
 		if ctx.Err() != nil {
 			return ctx, nil, ctx.Err()
 		}
-		return ctx, nil, status.NewInner("primary key index decision failed on vchannel %s: %v", msg.VChannel(), err)
+		switch {
+		case errors.Is(err, pkindex.ErrUnavailable):
+			return ctx, nil, status.NewInner("primary key index unavailable on vchannel %s: %v", msg.VChannel(), err)
+		case errors.Is(err, pkindex.ErrCorrupted):
+			return ctx, nil, status.NewUnrecoverableError("primary key index corrupted on vchannel %s: %v", msg.VChannel(), err)
+		case errors.Is(err, pkindex.ErrIO):
+			return ctx, nil, status.NewUnrecoverableError("primary key index io failed on vchannel %s: %v", msg.VChannel(), err)
+		default:
+			return ctx, nil, status.NewUnrecoverableError("primary key index decision failed on vchannel %s: %v", msg.VChannel(), err)
+		}
 	}
 	a.metrics.observeDecide(time.Since(start), intent.LockWait(), len(pks), len(intent.CompanionDeletePKs()))
 
