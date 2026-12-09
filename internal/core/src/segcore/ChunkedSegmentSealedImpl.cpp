@@ -5943,9 +5943,13 @@ ChunkedSegmentSealedImpl::CreateTextIndexWithSchema(
 
     const auto& field_meta = schema_snapshot->operator[](field_id);
     auto& cfg = storage::MmapManager::GetInstance().GetMmapConfig();
+    const auto [has_mmap_setting, mmap_enabled] =
+        schema_snapshot->MmapEnabled(field_id);
+    const bool use_mmap =
+        has_mmap_setting ? mmap_enabled : cfg.GetScalarIndexEnableMmap();
     std::unique_ptr<index::TextMatchIndex> index;
     std::string unique_id = GetUniqueFieldId(field_meta.get_id().get());
-    if (!cfg.GetScalarIndexEnableMmap()) {
+    if (!use_mmap) {
         // build text index in ram.
         // Sealed interim index: no background merge. Its bounded build keeps
         // the small number of segments produced by memory-budget flushes and
@@ -6149,7 +6153,7 @@ ChunkedSegmentSealedImpl::CreateTextIndexWithSchema(
                             field_meta.get_analyzer_params().c_str());
 
     auto text_index_holder = std::make_shared<index::TextMatchIndexHolder>(
-        std::move(index), cfg.GetScalarIndexEnableMmap());
+        std::move(index), use_mmap);
 
     CheckCancellation(op_ctx,
                       id_,
@@ -8203,6 +8207,9 @@ ChunkedSegmentSealedImpl::PrepareLoadDiffForReopen(
                              schema_snapshot,
                              segment_load_info,
                              committer);
+        for (const auto& [field_id, _] : diff.text_indexes_to_load) {
+            segment_load_info.ClearTextIndexCreated(field_id);
+        }
     }
 
     CheckCancellation(op_ctx, id_, "ChunkedSegmentSealedImpl::ApplyLoadDiff()");
@@ -9399,6 +9406,7 @@ ChunkedSegmentSealedImpl::ReloadColumns(const std::vector<FieldId>& field_ids,
 
     storage::WaitAllFutures(reload_futures);
 }
+
 void
 ChunkedSegmentSealedImpl::LoadBatchTextIndexes(
     milvus::OpContext* op_ctx,
@@ -9411,6 +9419,9 @@ ChunkedSegmentSealedImpl::LoadBatchTextIndexes(
     auto& pool = ThreadPools::GetThreadPool(milvus::ThreadPoolPriority::MIDDLE);
     std::vector<std::future<void>> load_index_futures;
     load_index_futures.reserve(text_indexes_to_load.size());
+    // Submitted tasks borrow the staged state even if a later submission fails.
+    auto futures_guard = folly::makeGuard(
+        [&load_index_futures]() { storage::DrainFutures(load_index_futures); });
 
     for (auto& [field_id, load_text_index_info] : text_indexes_to_load) {
         AssertInfo(field_exists_in_schema(schema_snapshot, field_id),
@@ -9429,12 +9440,8 @@ ChunkedSegmentSealedImpl::LoadBatchTextIndexes(
             committer.Commit([field_id, text_index = std::move(text_index)](
                                  RuntimeResourceState& runtime,
                                  PublishedSegmentState&) mutable {
-                AssertInfo(runtime.text_indexes.find(field_id) ==
-                               runtime.text_indexes.end(),
-                           "text index for field {} already exists, "
-                           "refusing to reload",
-                           field_id.get());
-                runtime.text_indexes.emplace(field_id, std::move(text_index));
+                runtime.text_indexes.insert_or_assign(field_id,
+                                                      std::move(text_index));
             });
             build_guard.Commit();
         });

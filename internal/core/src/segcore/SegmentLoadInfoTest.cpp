@@ -1794,6 +1794,27 @@ TEST_F(SegmentLoadInfoTest, ComputeDiffTextIndexCreatedFromRawData) {
     EXPECT_TRUE(diff.text_indexes_to_load.empty());
 }
 
+TEST_F(SegmentLoadInfoTest, ComputeDiffTextIndexReplacesLocalReader) {
+    auto schema = CreateSchemaWithTextMatchField();
+    const FieldId field_id(102);
+    proto::segcore::SegmentLoadInfo proto;
+    proto.set_segmentid(100);
+    proto.set_num_of_rows(1000);
+    SegmentLoadInfo current(proto, schema);
+    current.SetTextIndexCreated(field_id);
+
+    auto& stats = (*proto.mutable_textstatslogs())[field_id.get()];
+    stats.set_fieldid(field_id.get());
+    stats.set_buildid(5001);
+    stats.add_files("/path/to/text_index");
+    SegmentLoadInfo target(proto, schema);
+    const auto diff = current.ComputeDiff(target);
+
+    ASSERT_EQ(diff.text_indexes_to_load.count(field_id), 1);
+    EXPECT_EQ(diff.text_indexes_to_load.at(field_id)->buildid(), 5001);
+    EXPECT_TRUE(diff.text_indexes_to_create.empty());
+}
+
 TEST_F(SegmentLoadInfoTest, ComputeDiffTextIndexCreateForUnindexed) {
     // ComputeDiff: enable_match field without pre-built index and not yet
     // created -> should be in text_indexes_to_create
