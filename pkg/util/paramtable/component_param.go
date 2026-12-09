@@ -6117,7 +6117,7 @@ user-task-polling:
 		Key:          "queryNode.exprCache.admissionDecayInterval",
 		Version:      "3.0.0",
 		DefaultValue: "100000",
-		Doc:          "Per-process admission observations between frequency counter halvings, shared by memory and disk modes. Cache hits do not count. Invalid or non-positive values use 100000. Refresh rebuilds the cache and resets frequency history.",
+		Doc:          "per-process admission observations between frequency halvings; hits do not count. Invalid/non-positive values use 100000. Refresh rebuilds the cache.",
 		Export:       true,
 		Formatter: func(v string) string {
 			if getAsInt64(v) <= 0 {
