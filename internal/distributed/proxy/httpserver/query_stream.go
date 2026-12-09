@@ -243,12 +243,12 @@ func writeDQLTransportResponse(ctx context.Context, w http.ResponseWriter, body 
 		transport = unwrapper.Unwrap()
 	}
 	controller := http.NewResponseController(transport)
-	// Keep cancellation active through both the write and the transport flush.
-	// Wait for the callback so it cannot outlive the ResponseWriter.
+	// Keep cancellation active through write, flush, and any compression
+	// trailer. Wait for the callback so it cannot outlive the ResponseWriter.
 	interrupted := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
 		defer close(interrupted)
-		_ = controller.SetWriteDeadline(time.Now())
+		_ = controller.SetWriteDeadline(time.Unix(1, 0))
 	})
 	defer func() {
 		if !stop() {
@@ -262,5 +262,18 @@ func writeDQLTransportResponse(ctx context.Context, w http.ResponseWriter, body 
 	if n != len(body) {
 		return io.ErrShortWrite
 	}
-	return controller.Flush()
+	if err := controller.Flush(); err != nil {
+		return err
+	}
+	for cur := transport; cur != nil; {
+		if finisher, ok := cur.(interface{ FinishResponse() error }); ok {
+			return finisher.FinishResponse()
+		}
+		unwrapper, ok := cur.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			break
+		}
+		cur = unwrapper.Unwrap()
+	}
+	return nil
 }

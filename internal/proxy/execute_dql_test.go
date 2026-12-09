@@ -439,6 +439,70 @@ func TestExecuteDQLByteLimitIncludesUnfinishedResults(t *testing.T) {
 	}
 }
 
+func TestExecuteDQLShutdownAndCancelPrecedenceOverSynthesizedByteLimit(t *testing.T) {
+	ready := &milvuspb.SearchResults{Status: merr.Success()}
+	exactOneItem := proto.Size(&milvuspb.ExecuteDQLResponse{
+		Status: merr.Success(), Results: []*milvuspb.DQLResult{executeDQLTestSearchResult(ready)},
+	})
+	for _, tc := range []struct {
+		name      string
+		stopBatch func(p *Proxy, cancel context.CancelFunc)
+		wantErr   error
+	}{
+		{
+			name:      "scheduler stop",
+			stopBatch: func(p *Proxy, _ context.CancelFunc) { go p.sched.Close() },
+			wantErr:   merr.ErrServiceUnavailable,
+		},
+		{
+			name:      "parent cancel",
+			stopBatch: func(_ *Proxy, cancel context.CancelFunc) { cancel() },
+			wantErr:   context.Canceled,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				// Fit the completed item exactly so adding a synthesized
+				// unfinished slot would exceed maxResultBytes.
+				setExecuteDQLResultLimit(t, exactOneItem)
+				p := NewExecuteDQLTestProxy(t, 1, 1)
+				nodeID := paramtable.GetStringNodeID()
+				canceled := metrics.ProxyExecuteDQLSubrequestsTotal.WithLabelValues(nodeID, "cancelled") //nolint:misspell // Preserve the documented cancellation label.
+				beforeCanceled := testutil.ToFloat64(canceled)
+
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				inSecond := make(chan struct{})
+				type batchOutcome struct {
+					results []*milvuspb.DQLResult
+					err     error
+				}
+				done := make(chan batchOutcome, 1)
+				items := []ExecuteDQLPrepare{executeDQLTestPrepare("ready"), executeDQLTestPrepare("blocked")}
+				go func() {
+					results, err := p.RunExecuteDQL(ctx, ExecuteDQLOptions{MaxConcurrency: 1}, items,
+						func(ctx context.Context, req *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
+							if req.GetCollectionName() == "ready" {
+								return ready, nil
+							}
+							close(inSecond)
+							<-ctx.Done()
+							return nil, ctx.Err()
+						})
+					done <- batchOutcome{results: results, err: err}
+				}()
+				<-inSecond
+				tc.stopBatch(p, cancel)
+				out := <-done
+				require.Empty(t, out.results)
+				require.ErrorIs(t, out.err, tc.wantErr)
+				require.NotErrorIs(t, out.err, merr.ErrParameterTooLarge)
+				require.Equal(t, beforeCanceled+1, testutil.ToFloat64(canceled))
+			})
+		})
+	}
+}
+
 func TestExecuteDQLKeepsInputOrder(t *testing.T) {
 	p := NewExecuteDQLTestProxy(t, 1, 1)
 	ctx, cancel := context.WithTimeout(metrics.WrapRestfulContext(t.Context(), 123), 5*time.Second)
@@ -497,6 +561,7 @@ func TestExecuteDQLLimitsActiveItems(t *testing.T) {
 		{name: "configured below default", configured: "2", wantActive: 2},
 		{name: "configured below explicit request", configured: "3", maxConcurrency: ^uint32(0), wantActive: 3},
 		{name: "per-task concurrency capped by batch workers", configured: "16", maxTasks: "2", maxConcurrency: 8, wantActive: 2},
+		{name: "plus-prefixed maxTaskNum matches startup cap", configured: "16", maxTasks: "+2", maxConcurrency: 8, wantActive: 2},
 		{name: "limited by batch size", configured: "32", maxConcurrency: ^uint32(0), wantActive: itemCount},
 		{name: "zero maximum still makes progress", configured: "0", maxConcurrency: 8, wantActive: 1},
 		{name: "negative maximum still makes progress", configured: "-1", maxConcurrency: 8, wantActive: 1},

@@ -29,7 +29,9 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -875,4 +877,64 @@ func testExecuteDQLGRPCSearchPanic(t *testing.T, panicInQuota bool) {
 	require.NoError(t, err)
 	require.Contains(t, string(data), "Search [status: Failed] [collection: panic] [error: 5]")
 	require.Contains(t, string(data), "Search [status: Successful] [collection: ready] [error: 0]")
+}
+
+func grpcLatencySampleCount(t *testing.T, method, label, cause string) uint64 {
+	t.Helper()
+	observer := metrics.ProxyGRPCLatency.WithLabelValues(paramtable.GetStringNodeID(), method, label, cause)
+	var m dto.Metric
+	require.NoError(t, observer.(prometheus.Metric).Write(&m))
+	return m.GetHistogram().GetSampleCount()
+}
+
+func TestServerExecuteDQLDoesNotRecordChildSearchGRPCLatency(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	for key, value := range map[string]string{
+		params.CommonCfg.AuthorizationEnabled.Key:    "false",
+		params.QuotaConfig.QuotaAndLimitsEnabled.Key: "false",
+	} {
+		previous := params.GetWithDefault(key, "")
+		require.NoError(t, params.Save(key, value))
+		t.Cleanup(func() { require.NoError(t, params.Save(key, previous)) })
+	}
+
+	runner := proxy.NewExecuteDQLTestProxy(t, 1, 1)
+	cache := proxy.InitEmptyMetaCacheForTest()
+	cache.SeedDBInfoForTest(util.DefaultDBName, &metacache.DatabaseInfo{DBID: 1})
+	cache.SeedCollectionForTest(util.DefaultDBName, "books", 11)
+	component := &executeDQLTestProxy{
+		cache:   cache,
+		limiter: executeDQLTestLimiter{check: func(int64, map[int64][]int64, internalpb.RateType, int) error { return nil }},
+		run:     runner.RunExecuteDQL,
+		search: func(_ context.Context, req *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
+			return &milvuspb.SearchResults{Status: merr.Success(), CollectionName: req.GetCollectionName()}, nil
+		},
+	}
+	client := startExecuteDQLTestProxy(t, component)
+	nodeID := paramtable.GetStringNodeID()
+
+	beforeBatchLatency := grpcLatencySampleCount(t, "ExecuteDQL", metrics.SuccessLabel, metrics.CauseNA)
+	beforeSearchLatency := grpcLatencySampleCount(t, "Search", metrics.SuccessLabel, metrics.CauseNA)
+	searchSuccess := metrics.ProxyFunctionCall.WithLabelValues(nodeID, "Search", metrics.SuccessLabel, metrics.CauseNA, util.DefaultDBName, "books", "")
+	beforeSearchCount := testutil.ToFloat64(searchSuccess)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	input := &milvuspb.SearchRequest_Ids{Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1}}}}}
+	resp, err := client.ExecuteDQL(ctx, &milvuspb.ExecuteDQLRequest{
+		Requests: executeDQLSearchRequests(
+			&milvuspb.SearchRequest{CollectionName: "books", SearchInput: input},
+			&milvuspb.SearchRequest{CollectionName: "books", SearchInput: input},
+		),
+	})
+	require.NoError(t, err)
+	require.NoError(t, merr.Error(resp.GetStatus()))
+	require.Len(t, resp.GetResults(), 2)
+	for _, item := range resp.GetResults() {
+		require.NoError(t, merr.Error(item.GetStatus()))
+	}
+	require.Equal(t, beforeBatchLatency+1, grpcLatencySampleCount(t, "ExecuteDQL", metrics.SuccessLabel, metrics.CauseNA))
+	require.Equal(t, beforeSearchLatency, grpcLatencySampleCount(t, "Search", metrics.SuccessLabel, metrics.CauseNA))
+	require.Equal(t, beforeSearchCount+2, testutil.ToFloat64(searchSuccess))
 }

@@ -181,6 +181,7 @@ func (node *Proxy) RunExecuteDQL(ctx context.Context, options ExecuteDQLOptions,
 		items:             items,
 		execute:           execute,
 		maxConcurrency:    options.MaxConcurrency,
+		maxTaskLimit:      s.ExecuteDQLQueue.MaxTaskLimit(),
 		cancel:            cancel,
 		maxResultBytes:    maxResultBytes,
 		maxResultLimitKey: maxResultLimitKey,
@@ -202,7 +203,17 @@ func (node *Proxy) RunExecuteDQL(ctx context.Context, options ExecuteDQLOptions,
 	if unfinished == nil {
 		unfinished = err
 	}
-	batchResults, limitErr := batch.finish(ctx, unfinished)
+	outerErr := contextutil.ErrOrDeadlineExceeded(ctx)
+	if outerErr == nil && s.Context().Err() != nil {
+		outerErr = merr.WrapErrServiceUnavailableMsg("ExecuteDQL scheduler is stopping")
+	}
+	// When the outer call or scheduler has already ended, skip synthesized
+	// byte-limit rejection so shutdown or cancellation is not misclassified as
+	// 1102, while still recording terminal subrequest metrics for unfinished items.
+	batchResults, limitErr := batch.finish(ctx, unfinished, outerErr == nil)
+	if outerErr != nil {
+		return nil, outerErr
+	}
 	if limitErr != nil {
 		return nil, limitErr
 	}
@@ -227,6 +238,7 @@ type ExecuteDQLTask struct {
 	items             []ExecuteDQLPrepare
 	execute           ExecuteDQLExecute
 	maxConcurrency    uint32
+	maxTaskLimit      int64
 	concurrency       int
 	nodeID            string
 	startedAt         time.Time
@@ -263,10 +275,13 @@ func (b *ExecuteDQLTask) PreExecute(ctx context.Context) error {
 	if requested == 0 {
 		requested = defaultExecuteDQLConcurrency
 	}
-	maxPerTask := max(uint64(1), paramtable.Get().ProxyCfg.ExecuteDQLMaxConcurrencyPerTask.GetAsUint64())
-	maxTasks := max(uint64(1), paramtable.Get().ProxyCfg.ExecuteDQLMaxTaskNum.GetAsUint64())
+	maxPerTask := max(int64(1), paramtable.Get().ProxyCfg.ExecuteDQLMaxConcurrencyPerTask.GetAsInt64())
+	maxTasks := b.maxTaskLimit
+	if maxTasks <= 0 {
+		maxTasks = max(int64(1), paramtable.Get().ProxyCfg.ExecuteDQLMaxTaskNum.GetAsInt64())
+	}
 	limit := min(maxPerTask, maxTasks)
-	b.concurrency = int(min(uint64(requested), limit, uint64(len(b.items))))
+	b.concurrency = int(min(int64(requested), limit, int64(len(b.items))))
 	return nil
 }
 
@@ -285,10 +300,10 @@ func (b *ExecuteDQLTask) Execute(ctx context.Context) error {
 			itemCtx := metrics.WithIndependentRPCStats(ctx)
 			var result *milvuspb.DQLResult
 			defer func() {
-				if recover() != nil {
+				if r := recover(); r != nil {
 					err := merr.WrapErrServiceInternalMsg("ExecuteDQL requests[%d] panicked", i)
 					mlog.Error(itemCtx, "ExecuteDQL item panicked", mlog.Int("index", i),
-						mlog.FieldTaskID(b.ID()), mlog.Err(err), mlog.ByteString("panic_stack", debug.Stack()))
+						mlog.FieldTaskID(b.ID()), mlog.Err(err), mlog.Any("panic", r), mlog.ByteString("panic_stack", debug.Stack()))
 					result = &milvuspb.DQLResult{Status: merr.Status(err)}
 				}
 				b.complete(itemCtx, i, result)
@@ -350,7 +365,9 @@ func (b *ExecuteDQLTask) complete(ctx context.Context, i int, result *milvuspb.D
 }
 
 // finish is called once by RunExecuteDQL, which owns final response accounting.
-func (b *ExecuteDQLTask) finish(ctx context.Context, unfinished error) ([]*milvuspb.DQLResult, error) {
+// When deliver is false, synthesized unfinished slots are observed for metrics
+// and tracing without allocating cloned payloads or failing on byte limits.
+func (b *ExecuteDQLTask) finish(ctx context.Context, unfinished error, deliver bool) ([]*milvuspb.DQLResult, error) {
 	b.mu.Lock()
 	// Transfer ownership to the caller. Late searches can no longer write
 	// slots or retain completed Search data while they unwind.
@@ -375,22 +392,35 @@ func (b *ExecuteDQLTask) finish(ctx context.Context, unfinished error) ([]*milvu
 				unfinished = merr.WrapErrServiceInternalMsg("ExecuteDQL item finished without a result")
 			}
 			unfinishedResult = &milvuspb.DQLResult{Status: merr.Status(unfinished)}
-			unfinishedBytes = executeDQLResultSize(unfinishedResult)
+			if deliver {
+				unfinishedBytes = executeDQLResultSize(unfinishedResult)
+			}
 		}
-		resultBytes += unfinishedBytes
-		if resultBytes > b.maxResultBytes {
-			return nil, executeDQLResultLimitError(b.maxResultLimitKey, b.maxResultBytes, resultBytes, false)
+		if deliver {
+			resultBytes += unfinishedBytes
+			if resultBytes > b.maxResultBytes {
+				return nil, executeDQLResultLimitError(b.maxResultLimitKey, b.maxResultBytes, resultBytes, false)
+			}
 		}
+	}
+	var label string
+	var code int32
+	if unfinishedResult != nil {
+		label, code = executeDQLResultLabel(unfinishedResult.GetStatus())
 	}
 	for i, result := range results {
 		if result != nil {
 			continue
 		}
-		results[i] = proto.CloneOf(unfinishedResult)
-		label, code := executeDQLResultLabel(unfinishedResult.GetStatus())
+		if deliver {
+			results[i] = proto.CloneOf(unfinishedResult)
+		}
 		traceExecuteDQLCompletion(ctx, i, label, code, duration)
 		logExecuteDQLCompletion(ctx, i, label, code, duration)
 		metrics.ProxyExecuteDQLSubrequestsTotal.WithLabelValues(b.nodeID, label).Inc()
+	}
+	if !deliver {
+		return nil, nil
 	}
 	return results, nil
 }

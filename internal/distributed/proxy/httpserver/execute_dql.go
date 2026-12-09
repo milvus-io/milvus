@@ -38,6 +38,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/distributed/proxy/httpserver/httpcompress"
 	mhttp "github.com/milvus-io/milvus/internal/http"
 	"github.com/milvus-io/milvus/internal/proxy"
 	"github.com/milvus-io/milvus/internal/proxy/accesslog"
@@ -118,6 +119,13 @@ func abortExecuteDQLRead(c *gin.Context, status int, code int32, message string)
 	HTTPAbortReturn(c, status, gin.H{HTTPReturnCode: code, HTTPReturnMessage: message})
 }
 
+func executeDQLReceivedAt(ctx context.Context) time.Time {
+	if state, ok := ctx.Value(dqlStreamKey{}).(*dqlStreamState); ok && state != nil && !state.receivedAt.IsZero() {
+		return state.receivedAt
+	}
+	return time.Now()
+}
+
 func (h *HandlersV2) executeDQLReadTimeout(c *gin.Context) {
 	timeout, err := executeDQLHeaderTimeout(c.Request.Header)
 	if err != nil {
@@ -128,8 +136,7 @@ func (h *HandlersV2) executeDQLReadTimeout(c *gin.Context) {
 		return
 	}
 	ctx := c.Request.Context()
-	state := ctx.Value(dqlStreamKey{}).(*dqlStreamState)
-	deadline := state.receivedAt.Add(*timeout)
+	deadline := executeDQLReceivedAt(ctx).Add(*timeout)
 	if !time.Now().Before(deadline) {
 		abortExecuteDQLRead(c, http.StatusRequestTimeout, merr.TimeoutCode, "request timeout")
 		return
@@ -147,7 +154,7 @@ func (h *HandlersV2) executeDQLReadTimeout(c *gin.Context) {
 	stop := context.AfterFunc(readCtx, func() {
 		defer close(interrupted)
 		if readCtx.Err() == context.DeadlineExceeded {
-			_ = controller.SetReadDeadline(time.Now())
+			_ = controller.SetReadDeadline(time.Unix(1, 0))
 		}
 	})
 	disarm := sync.OnceValue(func() bool {
@@ -159,6 +166,19 @@ func (h *HandlersV2) executeDQLReadTimeout(c *gin.Context) {
 		return expired
 	})
 	defer disarm()
+	c.Request = c.Request.WithContext(httpcompress.WithRequestBodyReadHook(ctx, readCtx, func(c *gin.Context, rejected bool) bool {
+		// Disarm before RequestBodyMiddleware writes any rejection response so
+		// SetReadDeadline cannot race with an HTTP/1.1 background read, and
+		// close HTTP/1.1 connections so net/http does not stall draining unread bytes.
+		if disarm() {
+			abortExecuteDQLRead(c, http.StatusRequestTimeout, merr.TimeoutCode, "request timeout")
+			return true
+		}
+		if rejected && c.Request.ProtoMajor == 1 {
+			c.Header("Connection", "close")
+		}
+		return false
+	}))
 	c.Set(executeDQLReadTimeoutKey, &executeDQLBodyDeadline{timeout: timeout, deadline: deadline, disarm: disarm})
 	c.Next()
 }
@@ -172,7 +192,7 @@ func (h *HandlersV2) executeDQLRoute() gin.HandlerFunc {
 		readDeadline, _ := value.(*executeDQLBodyDeadline)
 		req := &ExecuteDQLReqV2{}
 		bindErr := bindExecuteDQLRequest(c, req)
-		expired := readDeadline != nil && readDeadline.disarm()
+		expired := readDeadline != nil && (readDeadline.disarm() || !time.Now().Before(readDeadline.deadline))
 		var netErr net.Error
 		if expired || errors.Is(bindErr, os.ErrDeadlineExceeded) || errors.Is(bindErr, context.DeadlineExceeded) || (errors.As(bindErr, &netErr) && netErr.Timeout()) {
 			abortExecuteDQLRead(c, http.StatusRequestTimeout, merr.TimeoutCode, "request timeout")
@@ -242,8 +262,8 @@ func (h *HandlersV2) executeDQL(ctx context.Context, c *gin.Context, anyReq any,
 	if err := proxy.CheckExecuteDQLBatchSize(len(req.Requests)); err != nil {
 		return fail(err)
 	}
-	state := ctx.Value(dqlStreamKey{}).(*dqlStreamState)
-	deadline, err := proxy.ExecuteDQLExecutionDeadline(state.receivedAt, req.TimeoutMs)
+	receivedAt := executeDQLReceivedAt(ctx)
+	deadline, err := proxy.ExecuteDQLExecutionDeadline(receivedAt, req.TimeoutMs)
 	if err != nil {
 		return fail(err)
 	}
@@ -252,7 +272,7 @@ func (h *HandlersV2) executeDQL(ctx context.Context, c *gin.Context, anyReq any,
 		if req.headerTimeout != nil {
 			timeout = *req.headerTimeout
 		}
-		deadline = state.receivedAt.Add(timeout)
+		deadline = receivedAt.Add(timeout)
 	}
 	vectorEncoding, err := parseFloatVectorEncoding(c.Request.Header)
 	if err != nil {
@@ -305,6 +325,7 @@ func (h *HandlersV2) executeDQL(ctx context.Context, c *gin.Context, anyReq any,
 		} else {
 			data[i] = renderExecuteDQLItemFailure(result.GetStatus())
 		}
+		results[i] = nil
 	}
 	HTTPReturnStream(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(nil), HTTPReturnData: data})
 	return merr.Success(), nil
@@ -405,8 +426,10 @@ func (h *HandlersV2) executeExecuteDQLItem(ctx context.Context, req *milvuspb.Se
 		if err != nil {
 			return nil, err
 		}
+		accessInfo.UpdateCtx(ctx)
 	}
 	response, err := proxy.HookInterceptor(ctx, req, username, searchMethod, func(reqCtx context.Context, req any) (resp any, err error) {
+		accessInfo.UpdateCtx(reqCtx)
 		defer func() {
 			if r := recover(); r != nil {
 				panicErr := merr.WrapErrServiceInternalMsg("ExecuteDQL Search panicked")

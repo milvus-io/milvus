@@ -490,7 +490,7 @@ func newExternalUnaryInterceptor(component types.ProxyComponent, getMetaCache fu
 		connection.KeepActiveInterceptor,
 	)
 	search := grpc_middleware.ChainUnaryServer(
-		UnaryRequestStatsInterceptor,
+		unaryRequestStatsWithoutLatencyInterceptor,
 		accesslog.UnaryAccessLogInterceptor,
 		authorize,
 		hook,

@@ -528,6 +528,7 @@ func NewTaskScheduler(ctx context.Context,
 		BaseTaskQueue: newBaseTaskQueue(tsoAllocatorIns),
 		ctx:           ctx1,
 		workers:       int(executeDQLMaxTaskNum),
+		maxTaskLimit:  executeDQLMaxTaskNum,
 	}
 	s.ExecuteDQLQueue.SetMaxTaskNum(executeDQLMaxTaskNum)
 

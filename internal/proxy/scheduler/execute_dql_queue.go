@@ -26,8 +26,17 @@ import (
 // ExecuteDQLQueue admits batch orchestration independently of child DQL work.
 type ExecuteDQLQueue struct {
 	*BaseTaskQueue
-	ctx     context.Context
-	workers int
+	ctx          context.Context
+	workers      int
+	maxTaskLimit int64
+}
+
+// MaxTaskLimit returns the startup-resolved proxy.executeDQL.maxTaskNum cap.
+func (queue *ExecuteDQLQueue) MaxTaskLimit() int64 {
+	if queue == nil || queue.maxTaskLimit <= 0 {
+		return 1
+	}
+	return queue.maxTaskLimit
 }
 
 // WithExecuteDQLQueue sizes the independent waiting and execution capacities.

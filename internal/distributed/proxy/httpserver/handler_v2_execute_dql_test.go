@@ -635,6 +635,7 @@ func TestExecuteDQLRejectsMissingSearchResult(t *testing.T) {
 type blockedFlushRecorder struct {
 	*httptest.ResponseRecorder
 	interrupted chan struct{}
+	skipFlushes int
 }
 
 func (w *blockedFlushRecorder) SetWriteDeadline(time.Time) error {
@@ -643,6 +644,10 @@ func (w *blockedFlushRecorder) SetWriteDeadline(time.Time) error {
 }
 
 func (w *blockedFlushRecorder) FlushError() error {
+	if w.skipFlushes > 0 {
+		w.skipFlushes--
+		return nil
+	}
 	<-w.interrupted
 	return context.DeadlineExceeded
 }
@@ -740,9 +745,54 @@ func TestExecuteDQLReadDeadlineInterruptsStalledUploads(t *testing.T) {
 			require.NoError(t, err)
 			defer resp.Body.Close()
 			require.Equal(t, http.StatusRequestTimeout, resp.StatusCode)
+			require.True(t, resp.Close, "timed-out HTTP/1.1 upload must close the connection")
 			var body ReturnErrMsg
 			require.NoError(t, json.NewDecoder(resp.Body).Decode(&body))
 			require.Equal(t, merr.TimeoutCode, body.Code)
+			require.Equal(t, "request timeout", body.Message)
+		})
+	}
+}
+
+func TestExecuteDQLReadDeadlineEarlyCompressedRejectDoesNotStallOnUnreadBody(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	maxRecvKey := params.ProxyGrpcServerCfg.ServerMaxRecvSize.Key
+	require.NoError(t, params.Save(maxRecvKey, "64"))
+	t.Cleanup(func() { require.NoError(t, params.Reset(maxRecvKey)) })
+
+	engine := gin.New()
+	NewHandlersV2(&executeDQLAdmissionProxy{}).RegisterRoutesToV2(
+		engine.Group("/v2/vectordb"), httpcompress.RequestBodyMiddleware(AbortHTTPResponse))
+	server := httptest.NewServer(httpcompress.Handler(DQLStreamingHTTPHandler(engine)))
+	defer server.Close()
+
+	oversized := zstdEncode(t, []byte(`{"requests":[{"search":{"filter":"`+strings.Repeat("a", 256)+`"}}]}`))
+	for _, tc := range []struct {
+		name       string
+		encoding   string
+		body       []byte
+		extraBytes int
+		wantStatus int
+	}{
+		{name: "unsupported encoding with stalled upload", encoding: "br", body: []byte("abc"), extraBytes: 1024, wantStatus: http.StatusUnsupportedMediaType},
+		{name: "oversized zstd with trailing unread bytes", encoding: httpcompress.ContentEncodingZstd, body: oversized, extraBytes: 1024, wantStatus: http.StatusRequestEntityTooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, err := net.Dial("tcp", server.Listener.Addr().String())
+			require.NoError(t, err)
+			defer conn.Close()
+			require.NoError(t, conn.SetDeadline(time.Now().Add(3*time.Second)))
+			_, err = fmt.Fprintf(conn, "POST %s HTTP/1.1\r\nHost: %s\r\nContent-Encoding: %s\r\nRequest-Timeout: 10\r\nContent-Length: %d\r\n\r\n",
+				versionalV2(EntityCategory, ExecuteDQLAction), server.Listener.Addr(), tc.encoding, len(tc.body)+tc.extraBytes)
+			require.NoError(t, err)
+			_, err = conn.Write(tc.body)
+			require.NoError(t, err)
+			resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			require.Equal(t, tc.wantStatus, resp.StatusCode)
+			require.True(t, resp.Close, "early rejected HTTP/1.1 compressed upload must close the connection")
 		})
 	}
 }
@@ -915,6 +965,25 @@ func TestExecuteDQLCompressionEndToEnd(t *testing.T) {
 			req.Header.Set(mhttp.HTTPHeaderRequestTimeout, "1")
 
 			rec := &blockedFlushRecorder{ResponseRecorder: httptest.NewRecorder(), interrupted: make(chan struct{})}
+			require.PanicsWithValue(t, http.ErrAbortHandler, func() {
+				stack.ServeHTTP(rec, req)
+			})
+			require.Equal(t, http.StatusOK, rec.Code)
+			require.Equal(t, httpcompress.ContentEncodingZstd, rec.Header().Get("Content-Encoding"))
+		})
+	})
+
+	t.Run("compressed response transport deadline aborts trailer finish", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			stack := httpcompress.Handler(DQLStreamingHTTPHandler(engine))
+			req := httptest.NewRequest(http.MethodPost, versionalV2(EntityCategory, ExecuteDQLAction),
+				bytes.NewReader(zstdEncode(t, []byte(`{"requests":[{"search":{}}],"timeoutMs":0}`))))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Content-Encoding", httpcompress.ContentEncodingZstd)
+			req.Header.Set("Accept-Encoding", httpcompress.ContentEncodingZstd)
+			req.Header.Set(mhttp.HTTPHeaderRequestTimeout, "1")
+
+			rec := &blockedFlushRecorder{ResponseRecorder: httptest.NewRecorder(), interrupted: make(chan struct{}), skipFlushes: 1}
 			require.PanicsWithValue(t, http.ErrAbortHandler, func() {
 				stack.ServeHTTP(rec, req)
 			})
