@@ -127,6 +127,16 @@ func (b *builderImpl) getWpConfig() (*config.Configuration, error) {
 }
 
 func setCustomWpConfig(wpConfig *config.Configuration, cfg *paramtable.WoodpeckerConfig) error {
+	return setCustomWpConfigWithCallbacks(wpConfig, cfg, true)
+}
+
+// setCustomWpProbeConfig applies the Milvus settings needed by a read-only
+// health probe without changing the process-wide ParamItem callbacks.
+func setCustomWpProbeConfig(wpConfig *config.Configuration, cfg *paramtable.WoodpeckerConfig) error {
+	return setCustomWpConfigWithCallbacks(wpConfig, cfg, false)
+}
+
+func setCustomWpConfigWithCallbacks(wpConfig *config.Configuration, cfg *paramtable.WoodpeckerConfig, registerCallbacks bool) error {
 	// set the rootPath as the prefix for wp object storage
 	wpConfig.Woodpecker.Meta.Prefix = cfg.MetaPrefix.GetValue()
 	wpConfig.Etcd.RootPath = paramtable.Get().EtcdCfg.RootPath.GetValue()
@@ -200,7 +210,7 @@ func setCustomWpConfig(wpConfig *config.Configuration, cfg *paramtable.Woodpecke
 	setClientOperationalConfig(wpConfig, cfg)
 
 	// quorum configuration
-	setQuorumConfig(wpConfig, cfg)
+	setQuorumConfigWithCallbacks(wpConfig, cfg, registerCallbacks)
 
 	// logStore
 	wpConfig.Woodpecker.Logstore.SegmentSyncPolicy.MaxInterval = config.NewDurationMillisecondsFromInt(int(cfg.SyncMaxInterval.GetAsDurationByParse().Milliseconds()))
@@ -299,6 +309,10 @@ func setCustomWpConfig(wpConfig *config.Configuration, cfg *paramtable.Woodpecke
 }
 
 func setQuorumConfig(wpConfig *config.Configuration, cfg *paramtable.WoodpeckerConfig) {
+	setQuorumConfigWithCallbacks(wpConfig, cfg, true)
+}
+
+func setQuorumConfigWithCallbacks(wpConfig *config.Configuration, cfg *paramtable.WoodpeckerConfig, registerCallbacks bool) {
 	q := &wpConfig.Woodpecker.Client.Quorum
 
 	// Bind milvus' dynamic config as the runtime source for woodpecker's quorum
@@ -347,19 +361,24 @@ func setQuorumConfig(wpConfig *config.Configuration, cfg *paramtable.WoodpeckerC
 	// Validate the current JSON values once at startup (the change callbacks below
 	// only fire on subsequent updates, not on the initial value). Invalid JSON only
 	// warns; woodpecker falls back to its static default.
-	validateQuorumJSON("woodpecker quorum buffer pools", cfg.QuorumBufferPools.GetValue(), func(b []byte) error {
-		var v []config.QuorumBufferPool
-		return json.Unmarshal(b, &v)
-	})
-	validateQuorumJSON("woodpecker quorum custom placement", cfg.QuorumCustomPlacement.GetValue(), func(b []byte) error {
-		var v []config.CustomPlacement
-		return json.Unmarshal(b, &v)
-	})
+	if registerCallbacks {
+		validateQuorumJSON("woodpecker quorum buffer pools", cfg.QuorumBufferPools.GetValue(), func(b []byte) error {
+			var v []config.QuorumBufferPool
+			return json.Unmarshal(b, &v)
+		})
+		validateQuorumJSON("woodpecker quorum custom placement", cfg.QuorumCustomPlacement.GetValue(), func(b []byte) error {
+			var v []config.CustomPlacement
+			return json.Unmarshal(b, &v)
+		})
+	}
 
 	// Validate JSON format on config change. A non-nil error is logged once per
 	// change by the param framework ("param change callback failed"); it does not
 	// veto the change, so on bad JSON woodpecker simply falls back to its static
 	// default on the next .Get().
+	if !registerCallbacks {
+		return
+	}
 	cfg.QuorumBufferPools.RegisterCallback(func(ctx context.Context, key, oldValue, newValue string) error {
 		if newValue == "" {
 			return nil
