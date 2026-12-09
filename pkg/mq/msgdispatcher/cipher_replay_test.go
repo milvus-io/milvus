@@ -2,6 +2,7 @@ package msgdispatcher
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"sync/atomic"
 	"testing"
@@ -203,7 +204,9 @@ func testStreamingReplay(t *testing.T) {
 		require.NoError(t, err)
 		deleteBody := deletedMsg.WithTimeTick(130).WithLastConfirmed(rmq.NewRmqID(30)).IntoImmutableMessage(rmq.NewRmqID(31))
 		broken := restore(live, 32).IntoMessageProto()
-		broken.Payload = append([]byte("encrypted:"), 0xff)
+		headerLen := int(binary.BigEndian.Uint32(broken.Payload[len(broken.Payload)-4:]))
+		trailer := broken.Payload[len(broken.Payload)-4-headerLen:]
+		broken.Payload = append(append([]byte("encrypted:"), 0xff), trailer...)
 		insertBody := message.NewImmutableMesasge(rmq.NewRmqID(32), broken.Payload, broken.Properties)
 		// Exercise failure after and before a valid body.
 		for _, bodies := range [][]message.ImmutableMessage{{deleteBody, insertBody}, {insertBody, deleteBody}} {
