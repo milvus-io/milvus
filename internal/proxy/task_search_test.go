@@ -5148,6 +5148,7 @@ func (s *MaterializedViewTestSuite) TestHybridSearchPartitionScope() {
 		})
 	}
 }
+
 func (s *MaterializedViewTestSuite) TestMvEnabledPartitionKeyOnVarCharWithIsolationInvalidOr() {
 	isAdanceds := []bool{true, false}
 	for _, isAdvanced := range isAdanceds {
