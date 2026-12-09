@@ -39,16 +39,17 @@ namespace exec {
 
 namespace {
 
-std::string
+ExprCacheSignature
 BuildExprCacheKey(const plan::FilterBitsNode& filter,
                   QueryContext* query_context) {
-    auto key = filter.ToString();
+    auto key = filter.filter()->CacheSignature().Derive(3);
     auto* segment =
         query_context != nullptr ? query_context->get_segment() : nullptr;
     if (segment != nullptr &&
         segment->get_schema_snapshot()->get_ttl_field_id().has_value()) {
-        key += fmt::format("|entity_ttl_physical_time_us:{}",
-                           query_context->get_entity_ttl_physical_time_us());
+        key = key.Derive(
+                     segment->get_schema_snapshot()->get_ttl_field_id()->get())
+                  .Derive(query_context->get_entity_ttl_physical_time_us());
     }
     return key;
 }
@@ -97,20 +98,26 @@ PhyFilterBitsNode::PhyFilterBitsNode(
 
     enable_expr_cache_ = query_context_->get_enable_expr_cache();
     if (enable_expr_cache_) {
-        // Only cache the predicate result when EVERY expression in it is
-        // cacheable. A bloom_match subtree is non-cacheable (its slim ToString
-        // cache key cannot distinguish distinct filter blobs), and that
-        // propagates up, so a predicate containing bloom_match is never cached
-        // and can never reuse another query's bitmap.
-        for (const auto& e : exprs_->exprs()) {
-            if (e && !e->IsCacheable()) {
-                enable_expr_cache_ = false;
-                break;
+        const bool cache_setup_completed = RunExprCacheBestEffort([&]() {
+            // Only cache the predicate result when EVERY expression in it is
+            // cacheable. A bloom_match subtree is non-cacheable (its slim
+            // ToString cache key cannot distinguish distinct filter blobs),
+            // and that propagates up, so a predicate containing bloom_match is
+            // never cached and can never reuse another query's bitmap.
+            for (const auto& e : exprs_->exprs()) {
+                if (e && !e->IsCacheable()) {
+                    enable_expr_cache_ = false;
+                    break;
+                }
             }
+            if (enable_expr_cache_) {
+                expr_cache_key_ = BuildExprCacheKey(*filter, query_context_);
+            }
+        });
+        if (!cache_setup_completed) {
+            enable_expr_cache_ = false;
+            expr_cache_key_.reset();
         }
-    }
-    if (enable_expr_cache_) {
-        expr_cache_key_ = BuildExprCacheKey(*filter, query_context_);
     }
 }
 
@@ -143,28 +150,40 @@ PhyFilterBitsNode::GetOutput() {
 
     // Cache read: Stage 2 of two-stage search reuses the bitset cached by Stage 1.
     // Cache lives in the process-level ExprResCacheManager keyed by
-    // (segment_id, FilterBitsNode signature + dynamic filter context), so
+    // (segment_id, snapshot generation, signature + dynamic filter context), so
     // cross-query reuse is automatic only when the effective predicate matches.
     auto* cache_segment = query_context_->get_segment();
-    const bool can_use_cache = enable_expr_cache_ && !expr_cache_key_.empty() &&
-                               cache_segment != nullptr &&
-                               cache_segment->type() == SegmentType::Sealed &&
-                               ExprResCacheManager::IsEnabled();
+    const bool can_use_cache =
+        enable_expr_cache_ && expr_cache_key_.has_value() &&
+        ExprCacheHelper::HasCacheIdentity(
+            cache_segment, query_context_->get_read_snapshot().get()) &&
+        cache_segment->type() == SegmentType::Sealed &&
+        ExprResCacheManager::IsEnabled();
     if (can_use_cache) {
-        ExprResCacheManager::Key key{cache_segment->get_segment_id(),
-                                     expr_cache_key_};
-        ExprResCacheManager::Value cached;
-        cached.active_count = need_process_rows_;
-        if (ExprResCacheManager::Instance().Get(key, cached) &&
-            cached.result != nullptr &&
-            cached.result->size() == need_process_rows_) {
-            num_processed_rows_ = need_process_rows_;
+        RowVectorPtr cached_output;
+        RunExprCacheBestEffort([&]() {
+            auto key = ExprCacheHelper::MakeKey(
+                cache_segment,
+                query_context_->get_read_snapshot().get(),
+                *expr_cache_key_);
+            ExprResCacheManager::Value cached;
+            cached.active_count = need_process_rows_;
+            if (!ExprResCacheManager::Instance().Get(key, cached) ||
+                cached.result == nullptr || cached.valid_result == nullptr ||
+                cached.result->size() != need_process_rows_) {
+                return;
+            }
+
             std::vector<VectorPtr> col_res;
-            col_res.push_back(std::make_shared<ColumnVector>(
-                cached.result->clone(),
-                cached.valid_result ? cached.valid_result->clone()
-                                    : TargetBitmap(need_process_rows_, true)));
-            return std::make_shared<RowVector>(std::move(col_res));
+            // Get returns a private pair. Keep its lease with the returned
+            // column while moving the bitmaps instead of cloning them again.
+            col_res.push_back(ExprCacheHelper::MoveToColumn(
+                cached.result, cached.valid_result));
+            cached_output = std::make_shared<RowVector>(std::move(col_res));
+            num_processed_rows_ = need_process_rows_;
+        });
+        if (cached_output != nullptr) {
+            return cached_output;
         }
     }
 
@@ -208,13 +227,17 @@ PhyFilterBitsNode::GetOutput() {
                    need_process_rows_);
 
         if (can_use_cache) {
-            ExprResCacheManager::Key key{cache_segment->get_segment_id(),
-                                         expr_cache_key_};
-            ExprResCacheManager::Value v;
-            v.result = std::make_shared<TargetBitmap>(view);
-            v.valid_result = std::make_shared<TargetBitmap>(valid_view);
-            v.active_count = need_process_rows_;
-            ExprResCacheManager::Instance().Put(key, v);
+            RunExprCacheBestEffort([&]() {
+                auto key = ExprCacheHelper::MakeKey(
+                    cache_segment,
+                    query_context_->get_read_snapshot().get(),
+                    *expr_cache_key_);
+                ExprResCacheManager::Value v;
+                v.result = std::make_shared<TargetBitmap>(view);
+                v.valid_result = std::make_shared<TargetBitmap>(valid_view);
+                v.active_count = need_process_rows_;
+                ExprResCacheManager::Instance().Put(key, v);
+            });
         }
 
         std::vector<VectorPtr> col_res;
@@ -272,13 +295,18 @@ PhyFilterBitsNode::GetOutput() {
     // search. Must clone before move since Stage 1 still owns the bitset for
     // the ColumnVector return value below.
     if (can_use_cache) {
-        ExprResCacheManager::Key key{cache_segment->get_segment_id(),
-                                     expr_cache_key_};
-        ExprResCacheManager::Value v;
-        v.result = std::make_shared<TargetBitmap>(bitset.clone());
-        v.valid_result = std::make_shared<TargetBitmap>(valid_bitset.clone());
-        v.active_count = need_process_rows_;
-        ExprResCacheManager::Instance().Put(key, v);
+        RunExprCacheBestEffort([&]() {
+            auto key = ExprCacheHelper::MakeKey(
+                cache_segment,
+                query_context_->get_read_snapshot().get(),
+                *expr_cache_key_);
+            ExprResCacheManager::Value v;
+            v.result = std::make_shared<TargetBitmap>(bitset.clone());
+            v.valid_result =
+                std::make_shared<TargetBitmap>(valid_bitset.clone());
+            v.active_count = need_process_rows_;
+            ExprResCacheManager::Instance().Put(key, v);
+        });
     }
 
     // num_processed_rows_ = need_process_rows_;

@@ -1523,8 +1523,8 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJsonByStats() {
         CachePut(CacheElapsedUs(cache_compute_start));
     }
 
-    auto res = MoveOrSliceBitmap(*cached_index_chunk_res_,
-                                 *cached_index_chunk_valid_res_,
+    auto res = MoveOrSliceBitmap(cached_index_chunk_res_,
+                                 cached_index_chunk_valid_res_,
                                  current_data_global_pos_,
                                  real_batch_size);
     MoveCursor();
@@ -2320,16 +2320,21 @@ PhyUnaryRangeFilterExpr::ExecTextMatch(const OffsetVector* offsets) {
 
     // Cache lookup + full-bitset compute via helper
     if (cached_match_res_ == nullptr) {
-        // Shared cache slots contain segment-row bitmaps. The element bitmap
-        // lives on this expression so every batch uses the same pinned result.
-        // A growing text reader may also publish at a fixed active row count.
+        // Shared cache and flights contain segment-row bitmaps. Element-level
+        // results stay on this expression, and growing text visibility can
+        // change after commit/reload without changing the active row count.
         const auto visible_count = position(active_count_);
         const auto* cache_segment =
-            !elements && segment_->type() == SegmentType::Sealed ? segment_
-                                                                 : nullptr;
+            IsResultCacheAllowed() && !elements &&
+                    segment_->type() == SegmentType::Sealed
+                ? segment_
+                : nullptr;
+        const ExprCacheFlightOptions flight_options{
+            op_ctx_ ? &op_ctx_->cancellation_token : nullptr};
         auto cached = exec::ExprCacheHelper::GetOrCompute(
             cache_segment,
-            this->ToString(),
+            snapshot_,
+            [this]() { return CacheSignature(); },
             active_count_,
             [&]() -> exec::ExprCacheHelper::ComputeResult {
                 auto pw = segment_->GetTextIndex(op_ctx_, field_id_);
@@ -2381,7 +2386,8 @@ PhyUnaryRangeFilterExpr::ExecTextMatch(const OffsetVector* offsets) {
                 }
                 return {std::move(res), std::move(valid_res)};
             },
-            enable_sub_expr_cache_write_);
+            enable_sub_expr_cache_write_,
+            &flight_options);
         cached_match_res_ = cached.result;
         cached_index_chunk_valid_res_ = cached.valid;
     }
@@ -2391,12 +2397,12 @@ PhyUnaryRangeFilterExpr::ExecTextMatch(const OffsetVector* offsets) {
             *cached_match_res_, *cached_index_chunk_valid_res_, *offsets);
     }
 
-    // When execute_all_at_once_ and result is not shared with cache, move to avoid copy
-    if (execute_all_at_once_ && cached_match_res_.use_count() == 1) {
+    // GetOrCompute returns a private pair. A hit's two aliasing pointers share
+    // its lease owner, so use_count() is not a test for shared bitmap data.
+    if (execute_all_at_once_) {
         MoveCursor();
-        return std::make_shared<ColumnVector>(
-            std::move(*cached_match_res_),
-            std::move(*cached_index_chunk_valid_res_));
+        return ExprCacheHelper::MoveToColumn(cached_match_res_,
+                                             cached_index_chunk_valid_res_);
     }
 
     TargetBitmap result;

@@ -310,6 +310,21 @@ class Expr : public std::enable_shared_from_this<Expr> {
         ThrowInfo(ErrorCode::NotImplemented, "not implemented");
     }
 
+    void
+    SetLogicalExpression(expr::TypedExprPtr logical) {
+        logical_expression_ = std::move(logical);
+    }
+
+    ExprCacheSignature
+    CacheSignature() const {
+        if (logical_expression_) {
+            return logical_expression_->CacheSignature();
+        }
+        // Directly constructed physical expressions (e.g. backend tests).
+        std::call_once(signature_once_, [this] { signature_ = ToString(); });
+        return signature_;
+    }
+
     // check if this expression can be executed all at once without batch iteration.
     virtual bool
     CanExecuteAllAtOnce() const {
@@ -353,6 +368,18 @@ class Expr : public std::enable_shared_from_this<Expr> {
             }
         }
         return true;
+    }
+
+    // Per-node result-cache policy copied from the logical expression.
+    // Backend enablement and raw-adapter support are checked separately.
+    void
+    SetResultCacheAllowed(bool allowed) {
+        result_cache_allowed_ = allowed;
+    }
+
+    bool
+    IsResultCacheAllowed() const {
+        return result_cache_allowed_;
     }
 
     // Minimum segment row end covered by any evaluated growing text index in
@@ -416,6 +443,10 @@ class Expr : public std::enable_shared_from_this<Expr> {
     // whether we have offset input and do expr filtering on these data
     // default is false which means we will do expr filtering on the total segment data
     bool has_offset_input_ = false;
+    bool result_cache_allowed_{true};
+    expr::TypedExprPtr logical_expression_;
+    mutable std::once_flag signature_once_;
+    mutable ExprCacheSignature signature_;
 };
 
 using ExprPtr = std::shared_ptr<milvus::exec::Expr>;
@@ -679,6 +710,35 @@ class SegmentExpr : public Expr {
                    : static_cast<int64_t>(chunk) * size_per_chunk_ + chunk_pos;
     }
 
+    ExprExecPath
+    GetExecPath() const {
+        EnsureExecPathDetermined();
+        return exec_path_;
+    }
+
+    const segcore::SegmentInternalInterface*
+    GetSegment() const {
+        return segment_;
+    }
+
+    int64_t
+    GetActiveCount() const {
+        return active_count_;
+    }
+
+    // Opt-in contract for the composition-based RawData expression-cache
+    // adapter. An undecorated expression keeps its original execution hot path.
+    virtual bool
+    SupportsRawExprCache() const {
+        return false;
+    }
+
+    ExprCacheSignature
+    GetSignatureForRawExprCache() const {
+        // 3.0 raw scans preserve validity; use the raw cache domain.
+        return CacheSignature().Derive(1);
+    }
+
     // Apply field nullability to an already-initialized valid_result bitmap.
     // Pinned path reads the column from the frozen snapshot so the validity
     // data comes from the same generation as the chunk boundaries above.
@@ -819,53 +879,68 @@ class SegmentExpr : public Expr {
         ApplyValidMask(validity, res, valid_res, size);
     }
 
+    bool
+    HasExprCacheIdentity() const {
+        return IsResultCacheAllowed() &&
+               ExprCacheHelper::HasCacheIdentity(segment_, snapshot_);
+    }
+
+    ExprResCacheManager::Key
+    MakeExprCacheKey(ExprCacheSignature signature) const {
+        return ExprCacheHelper::MakeKey(
+            segment_, snapshot_, std::move(signature));
+    }
+
     // Try to load the full bitset from ExprResCache.
     // Returns true if cache hit (cached_index_chunk_res_ populated).
     // Call at the top of ByStats / ByIndex methods to skip computation.
     bool
     TryCacheGet() {
-        if (!ExprResCacheManager::IsEnabled() || segment_ == nullptr) {
+        if (!ExprResCacheManager::IsEnabled() || !HasExprCacheIdentity()) {
             return false;
         }
-        if (ExprResCacheManager::Instance().GetMode() == CacheMode::Disk &&
-            segment_->type() != SegmentType::Sealed) {
-            return false;
-        }
-        ExprResCacheManager::Key key{segment_->get_segment_id(),
-                                     this->ToString()};
-        ExprResCacheManager::Value got;
-        got.active_count = active_count_;
-        if (ExprResCacheManager::Instance().Get(key, got)) {
-            cached_index_chunk_res_ = got.result;
-            cached_index_chunk_valid_res_ = got.valid_result;
-            cached_index_chunk_id_ = 0;
-            return true;
-        }
-        return false;
+        bool cache_hit = false;
+        RunExprCacheBestEffort([&]() {
+            auto& manager = ExprResCacheManager::Instance();
+            if (!manager.CanCacheSegment(segment_->type())) {
+                return;
+            }
+            auto key = MakeExprCacheKey(CacheSignature());
+            ExprResCacheManager::Value got;
+            got.active_count = active_count_;
+            if (manager.Get(key, got)) {
+                cached_index_chunk_res_ = got.result;
+                cached_index_chunk_valid_res_ = got.valid_result;
+                cached_index_chunk_id_ = 0;
+                cache_hit = true;
+            }
+        });
+        return cache_hit;
     }
 
     // Put the current cached_index_chunk_res_ into ExprResCache.
     // Call after full bitset computation completes.
     void
     CachePut(int64_t eval_duration_us) {
-        if (!ExprResCacheManager::IsEnabled() || segment_ == nullptr) {
-            return;
-        }
-        if (ExprResCacheManager::Instance().GetMode() == CacheMode::Disk &&
-            segment_->type() != SegmentType::Sealed) {
+        if (!ExprResCacheManager::IsEnabled() || !HasExprCacheIdentity()) {
             return;
         }
         if (!cached_index_chunk_res_ || !cached_index_chunk_valid_res_) {
             return;
         }
-        ExprResCacheManager::Key key{segment_->get_segment_id(),
-                                     this->ToString()};
-        ExprResCacheManager::Value v;
-        v.result = cached_index_chunk_res_;
-        v.valid_result = cached_index_chunk_valid_res_;
-        v.active_count = active_count_;
-        v.eval_duration_us = eval_duration_us;
-        ExprResCacheManager::Instance().Put(key, v);
+        RunExprCacheBestEffort([&]() {
+            auto& manager = ExprResCacheManager::Instance();
+            if (!manager.CanCacheSegment(segment_->type())) {
+                return;
+            }
+            auto key = MakeExprCacheKey(CacheSignature());
+            ExprResCacheManager::Value v;
+            v.result = cached_index_chunk_res_;
+            v.valid_result = cached_index_chunk_valid_res_;
+            v.active_count = active_count_;
+            v.eval_duration_us = eval_duration_us;
+            manager.Put(key, v);
+        });
     }
 
     using CacheClock = std::chrono::steady_clock;
@@ -2642,9 +2717,18 @@ class SegmentExpr : public Expr {
             auto* index_ptr = const_cast<Index*>(scalar_index);
             cached_is_nested_index_ = index_ptr->IsNestedIndex();
 
+            // Only a complete row-domain result may join a flight. A nested
+            // reader is eligible when func performs the element-to-row fold
+            // itself; equal element and row counts do not establish this.
+            const bool flight_eligible =
+                !cached_is_nested_index_ || func_returns_row_level;
+            const ExprCacheFlightOptions flight_options{
+                op_ctx_ ? &op_ctx_->cancellation_token : nullptr};
+
             auto cached = ExprCacheHelper::GetOrCompute(
-                segment_,
-                this->ToString(),
+                IsResultCacheAllowed() ? segment_ : nullptr,
+                snapshot_,
+                [this]() { return CacheSignature(); },
                 active_count_,
                 [&]() -> ExprCacheHelper::ComputeResult {
                     TargetBitmap res = func(index_ptr, values...);
@@ -2656,7 +2740,9 @@ class SegmentExpr : public Expr {
                         valid_res = index_ptr->IsNotNull();
                     }
                     return {std::move(res), std::move(valid_res)};
-                });
+                },
+                /*enable_cache_write=*/true,
+                flight_eligible ? &flight_options : nullptr);
             cached_index_chunk_res_ = cached.result;
             cached_index_chunk_valid_res_ = cached.valid;
             cached_index_chunk_id_ = 0;
@@ -2715,9 +2801,8 @@ class SegmentExpr : public Expr {
             // through to the slicing branch, which bounds by active_count_
             // and asserts coverage.
             current_index_chunk_pos_ += cached_index_chunk_res_->size();
-            return std::make_shared<ColumnVector>(
-                std::move(*cached_index_chunk_res_),
-                std::move(*cached_index_chunk_valid_res_));
+            return ExprCacheHelper::MoveToColumn(cached_index_chunk_res_,
+                                                 cached_index_chunk_valid_res_);
         } else {
             // Normal index or row-level result: batch by rows directly.
             //
@@ -3233,8 +3318,8 @@ class SegmentExpr : public Expr {
         }
         if (execute_all_at_once_) {
             MoveCursor();
-            return std::make_shared<ColumnVector>(
-                std::move(*cached_result_), std::move(*cached_valid_result_));
+            return ExprCacheHelper::MoveToColumn(cached_result_,
+                                                 cached_valid_result_);
         }
         TargetBitmap result;
         TargetBitmap valid_result;
@@ -3271,27 +3356,25 @@ class SegmentExpr : public Expr {
                                               std::move(valid_result));
     }
 
-    // Move or slice a locally-owned cached bitmap.
-    // When execute_all_at_once_, moves the bitmap content to avoid a copy.
-    // WARNING: Only use on non-shared bitmaps (not from ExprResCacheManager).
+    // Move or slice a private bitmap pair, retaining its owners (and any
+    // materialization lease) when transferring the buffers to the output.
     VectorPtr
-    MoveOrSliceBitmap(TargetBitmap& cached_res,
-                      TargetBitmap& cached_valid_res,
+    MoveOrSliceBitmap(const std::shared_ptr<TargetBitmap>& cached_res,
+                      const std::shared_ptr<TargetBitmap>& cached_valid_res,
                       int64_t pos,
                       int64_t size) {
         if (execute_all_at_once_) {
-            return std::make_shared<ColumnVector>(std::move(cached_res),
-                                                  std::move(cached_valid_res));
+            return ExprCacheHelper::MoveToColumn(cached_res, cached_valid_res);
         }
         TargetBitmap result;
         TargetBitmap valid_result;
-        result.append(cached_res, pos, size);
-        valid_result.append(cached_valid_res, pos, size);
+        result.append(*cached_res, pos, size);
+        valid_result.append(*cached_valid_res, pos, size);
         return std::make_shared<ColumnVector>(std::move(result),
                                               std::move(valid_result));
     }
 
-    // Overload for paths where valid bitmap is always all-true.
+    // Local, uncharged bitmap paths where validity is always all-true.
     VectorPtr
     MoveOrSliceBitmap(TargetBitmap& cached_res, int64_t pos, int64_t size) {
         if (execute_all_at_once_) {
@@ -3310,20 +3393,28 @@ class SegmentExpr : public Expr {
                       prefetch_pool) override {
         auto self = std::static_pointer_cast<SegmentExpr>(shared_from_this());
         prefetch_future_.emplace(folly::via(prefetch_pool.get(), [self]() {
-            if (self->op_ctx_ != nullptr &&
-                self->op_ctx_->cancellation_token.isCancellationRequested()) {
-                return;
-            }
-            self->EnsureExecPathDetermined();
-            if (self->exec_path_ == ExprExecPath::RawData) {
-                if (self->ShouldPrefetchRawDataEagerly()) {
-                    self->PrefetchRawData();
-                    self->prefetched_ = true;
-                } else {
-                    self->raw_data_prefetch_deferred_ = true;
-                }
-            }
+            self->PrefetchOnCurrentThread();
         }));
+    }
+
+    // Execute the prefetch body without scheduling another task. This keeps
+    // composition wrappers that already run on the prefetch pool from adding
+    // a second queueing hop.
+    void
+    PrefetchOnCurrentThread() {
+        if (op_ctx_ != nullptr &&
+            op_ctx_->cancellation_token.isCancellationRequested()) {
+            return;
+        }
+        EnsureExecPathDetermined();
+        if (exec_path_ == ExprExecPath::RawData) {
+            if (ShouldPrefetchRawDataEagerly()) {
+                PrefetchRawData();
+                prefetched_ = true;
+            } else {
+                raw_data_prefetch_deferred_ = true;
+            }
+        }
     }
 
     bool

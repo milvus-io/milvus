@@ -4609,14 +4609,21 @@ type queryNodeConfig struct {
 	EnableLatestDeleteSnapshotOptimization ParamItem `refreshable:"true"`
 
 	// expr cache
-	ExprResCacheEnabled               ParamItem `refreshable:"true"`
-	ExprResCacheMode                  ParamItem `refreshable:"true"`
-	ExprResCacheMinEvalDurationUs     ParamItem `refreshable:"true"`
-	ExprResCacheAdmissionThreshold    ParamItem `refreshable:"true"`
-	ExprResCacheMemMaxBytes           ParamItem `refreshable:"true"`
-	ExprResCacheMemCompressionEnabled ParamItem `refreshable:"true"`
-	ExprResCacheDiskMaxBytes          ParamItem `refreshable:"true"`
-	ExprResCacheDiskMaxFileSizeBytes  ParamItem `refreshable:"true"`
+	ExprResCacheEnabled                      ParamItem `refreshable:"true"`
+	ExprResCacheMode                         ParamItem `refreshable:"true"`
+	ExprResCacheMinEvalDurationUs            ParamItem `refreshable:"true"`
+	ExprResCacheAdmissionThreshold           ParamItem `refreshable:"true"`
+	ExprResCacheAdmissionDecayInterval       ParamItem `refreshable:"true"`
+	ExprResCacheMaterializationMaxBytes      ParamItem `refreshable:"true"`
+	ExprResCacheMemMaxBytes                  ParamItem `refreshable:"true"`
+	ExprResCacheMemCompressionEnabled        ParamItem `refreshable:"true"`
+	ExprResCacheDiskMaxBytes                 ParamItem `refreshable:"true"`
+	ExprResCacheDiskMaxFileSizeBytes         ParamItem `refreshable:"true"`
+	ExprResCacheSingleFlightEnabled          ParamItem `refreshable:"true"`
+	ExprResCacheSingleFlightMaxWaitMs        ParamItem `refreshable:"true"`
+	ExprResCacheSingleFlightMaxFlights       ParamItem `refreshable:"true"`
+	ExprResCacheSingleFlightMaxWaiters       ParamItem `refreshable:"true"`
+	ExprResCacheSingleFlightMaxWaitersPerKey ParamItem `refreshable:"true"`
 
 	// pipeline
 	CleanExcludeSegInterval ParamItem `refreshable:"false"`
@@ -6027,11 +6034,33 @@ user-task-polling:
 	}
 	p.ExprResCacheEnabled.Init(base.mgr)
 
+	for _, item := range []struct {
+		param *ParamItem
+		name  string
+		value string
+		doc   string
+	}{
+		{&p.ExprResCacheSingleFlightEnabled, "enabled", "false", "Coalesce concurrent sealed full-row expression cache misses; requires exprCache.enabled"},
+		{&p.ExprResCacheSingleFlightMaxWaitMs, "maxWaitMs", "1000", "Maximum synchronous single-flight wait in milliseconds (1-60000); timeout falls back to computation"},
+		{&p.ExprResCacheSingleFlightMaxFlights, "maxFlights", "1024", "Maximum live single-flight records, including detached records held by readers"},
+		{&p.ExprResCacheSingleFlightMaxWaiters, "maxWaiters", "64", "Maximum concurrent single-flight followers per process; tune below the available query worker capacity"},
+		{&p.ExprResCacheSingleFlightMaxWaitersPerKey, "maxWaitersPerKey", "8", "Maximum concurrent single-flight followers per expression snapshot"},
+	} {
+		*item.param = ParamItem{
+			Key:          "queryNode.exprCache.singleFlight." + item.name,
+			Version:      "3.0.0",
+			DefaultValue: item.value,
+			Doc:          item.doc,
+			Export:       true,
+		}
+		item.param.Init(base.mgr)
+	}
+
 	p.ExprResCacheMode = ParamItem{
 		Key:          "queryNode.exprCache.mode",
 		Version:      "3.0.0",
 		DefaultValue: "disk",
-		Doc:          "cache mode: 'disk' (sealed segments only, pread/pwrite + fixed slots) or 'memory' (sealed and growing segments, malloc + Clock + compression)",
+		Doc:          "cache mode: 'disk' or 'memory' (sealed segments only)",
 		Export:       true,
 	}
 	p.ExprResCacheMode.Init(base.mgr)
@@ -6045,6 +6074,15 @@ user-task-polling:
 		Export:       true,
 	}
 	p.ExprResCacheMinEvalDurationUs.Init(base.mgr)
+
+	p.ExprResCacheMaterializationMaxBytes = ParamItem{
+		Key:          "queryNode.exprCache.materialization.maxBytes",
+		Version:      "3.0.0",
+		DefaultValue: "268435456",
+		Doc:          "max transient heap memory for full expression-cache bitmap materializations in memory and disk modes (default 256MB)",
+		Export:       true,
+	}
+	p.ExprResCacheMaterializationMaxBytes.Init(base.mgr)
 
 	p.ExprResCacheMemMaxBytes = ParamItem{
 		Key:          "queryNode.exprCache.memory.maxBytes",
@@ -6070,10 +6108,25 @@ user-task-polling:
 		Key:          "queryNode.exprCache.admissionThreshold",
 		Version:      "3.0.0",
 		DefaultValue: "2",
-		Doc:          "frequency admission for memory and disk mode: cache after N+ occurrences (1=no gating)",
+		Doc:          "per-cache-key frequency admission for memory and disk mode: cache after N+ occurrences (1=no gating)",
 		Export:       true,
 	}
 	p.ExprResCacheAdmissionThreshold.Init(base.mgr)
+
+	p.ExprResCacheAdmissionDecayInterval = ParamItem{
+		Key:          "queryNode.exprCache.admissionDecayInterval",
+		Version:      "3.0.0",
+		DefaultValue: "100000",
+		Doc:          "per-process admission observations between frequency halvings; hits do not count. Invalid/non-positive values use 100000. Refresh rebuilds the cache.",
+		Export:       true,
+		Formatter: func(v string) string {
+			if getAsInt64(v) <= 0 {
+				return "100000"
+			}
+			return v
+		},
+	}
+	p.ExprResCacheAdmissionDecayInterval.Init(base.mgr)
 
 	p.ExprResCacheDiskMaxBytes = ParamItem{
 		Key:          "queryNode.exprCache.disk.maxBytes",

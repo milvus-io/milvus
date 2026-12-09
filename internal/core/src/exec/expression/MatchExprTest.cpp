@@ -33,6 +33,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -51,6 +52,7 @@
 #include "exec/QueryContext.h"
 #include "exec/expression/ConjunctExpr.h"
 #include "exec/expression/EvalCtx.h"
+#include "exec/expression/ExprCacheFlight.h"
 #include "exec/expression/MatchExpr.h"
 #include "exec/expression/LogicalUnaryExpr.h"
 #include "expr/ITypeExpr.h"
@@ -5200,7 +5202,118 @@ INSTANTIATE_TEST_SUITE_P(
         return info.param.type_name;
     });
 
-class MatchExprStructText : public ::testing::TestWithParam<bool> {};
+TEST_F(MatchExprTest, WholeFilterCacheDistinguishesInnerPredicates) {
+    using exec::ExprResCacheManager;
+    auto& cache = ExprResCacheManager::Instance();
+    auto reset = folly::makeGuard([&] {
+        cache.Clear();
+        ExprResCacheManager::SetEnabled(false);
+        EXPECT_TRUE(cache.SetConfig(exec::CacheConfig{}));
+    });
+    auto data = DataGen(schema_, N_);
+    *data.raw_ = *insert_data_;
+    auto sealed = CreateSealedWithFieldDataLoaded(schema_, data);
+    const auto path =
+        (std::filesystem::temp_directory_path() /
+         ("match-generation-" +
+          std::to_string(
+              std::chrono::steady_clock::now().time_since_epoch().count())))
+            .string();
+    auto cleanup = folly::makeGuard([&] {
+        cache.Clear();
+        std::filesystem::remove_all(path);
+    });
+    for (auto mode : {exec::CacheMode::Memory, exec::CacheMode::Disk}) {
+        exec::CacheConfig config;
+        config.mode = mode;
+        config.disk_base_path = path;
+        config.disk_max_file_size = 1 << 20;
+        config.admission_threshold = 1;
+        config.mem_min_eval_duration_us = config.disk_min_eval_duration_us = 0;
+        ASSERT_TRUE(cache.SetConfig(config));
+        ExprResCacheManager::SetEnabled(true);
+        for (auto type : {expr::MatchType::MatchAny,
+                          expr::MatchType::MatchAll,
+                          expr::MatchType::MatchLeast,
+                          expr::MatchType::MatchMost,
+                          expr::MatchType::MatchExact}) {
+            cache.Clear();
+            const int64_t count = type == expr::MatchType::MatchExact
+                                      ? array_len_
+                                  : type == expr::MatchType::MatchLeast ? 1
+                                                                        : 0;
+            std::vector<std::shared_ptr<plan::FilterBitsNode>> plans;
+            for (int threshold : {0, 1000}) {
+                auto column = expr::ColumnInfo(sub_int_fid_, DataType::ARRAY);
+                column.element_type_ = DataType::INT32;
+                column.element_level_ = true;
+                proto::plan::GenericValue value;
+                value.set_int64_val(threshold);
+                auto predicate = std::make_shared<expr::UnaryRangeFilterExpr>(
+                    column, proto::plan::OpType::GreaterThan, value);
+                auto match = std::make_shared<expr::MatchExpr>(
+                    "struct_array", type, count, predicate);
+                plans.push_back(std::make_shared<plan::FilterBitsNode>(
+                    DEFAULT_PLANNODE_ID, match));
+            }
+            ASSERT_NE(plans[0]->ToString(), plans[1]->ToString());
+            for (int pass = 0; pass < 3; ++pass) {
+                for (size_t i = 0; i < plans.size(); ++i) {
+                    auto context = std::make_shared<exec::QueryContext>(
+                        DEAFULT_QUERY_ID, sealed.get(), N_, MAX_TIMESTAMP);
+                    context->set_read_snapshot(sealed->CaptureReadSnapshot());
+                    context->set_enable_expr_cache(true);
+                    context->set_enable_sub_expr_cache_write(false);
+                    auto fragment = plan::PlanFragment(plans[i]);
+                    auto result = query::ExecPlanNodeVisitor::ExecuteTask(
+                        fragment, context);
+                    auto column = std::dynamic_pointer_cast<ColumnVector>(
+                        result->childrens()[0]);
+                    ASSERT_NE(column, nullptr);
+                    BitsetTypeView excluded(column->GetRawData(),
+                                            column->size());
+                    const bool matches =
+                        type == expr::MatchType::MatchMost ? i == 1 : i == 0;
+                    EXPECT_EQ(excluded.count(), matches ? 0 : N_);
+                }
+            }
+            EXPECT_EQ(cache.GetEntryCount(), 2);
+        }
+    }
+}
+
+// Exercise the upstream element-text semantics with the new cache/flight
+// layer both disabled and enabled. Element-domain results must stay private.
+class MatchExprStructText
+    : public ::testing::TestWithParam<std::tuple<bool, bool>> {
+ protected:
+    void
+    SetUp() override {
+        auto& cache = exec::ExprResCacheManager::Instance();
+        exec::ExprResCacheManager::SetEnabled(false);
+        cache.Clear();
+        exec::CacheConfig config;
+        config.admission_threshold = 1;
+        config.mem_min_eval_duration_us = 0;
+        ASSERT_TRUE(cache.SetConfig(config));
+        exec::ExprCacheFlightConfig flights;
+        flights.enabled = std::get<1>(GetParam());
+        ASSERT_TRUE(cache.Flights().Configure(flights));
+        exec::ExprResCacheManager::SetEnabled(std::get<1>(GetParam()));
+    }
+
+    void
+    TearDown() override {
+        auto& cache = exec::ExprResCacheManager::Instance();
+        EXPECT_EQ(cache.GetEntryCount(), 0);
+        EXPECT_EQ(cache.Flights().GetStats().waiters, 0);
+        EXPECT_EQ(cache.Flights().GetStats().flights, 0);
+        exec::ExprResCacheManager::SetEnabled(false);
+        cache.Clear();
+        EXPECT_TRUE(cache.Flights().Configure({}));
+        EXPECT_TRUE(cache.SetConfig(exec::CacheConfig{}));
+    }
+};
 
 TEST_P(MatchExprStructText, QuantifiesTextDocumentsOnGrowingAndSealed) {
     const auto previous = EXEC_EVAL_EXPR_BATCH_SIZE.exchange(2);
@@ -5217,7 +5330,7 @@ TEST_P(MatchExprStructText, QuantifiesTextDocumentsOnGrowingAndSealed) {
     field.set_name("reviews[body]");
     field.set_data_type(proto::schema::DataType::Array);
     field.set_element_type(proto::schema::DataType::VarChar);
-    field.set_element_nullable(GetParam());
+    field.set_element_nullable(std::get<0>(GetParam()));
     for (const char* key :
          {"enable_match", "enable_analyzer", "__array_text_match__"}) {
         auto* param = field.add_type_params();
@@ -5235,7 +5348,7 @@ TEST_P(MatchExprStructText, QuantifiesTextDocumentsOnGrowingAndSealed) {
         auto* strings = bodies[i].mutable_string_data();
         auto* integers = scores[i].mutable_int_data();
         for (size_t j = 0; j < texts[i].size(); ++j) {
-            if (GetParam()) {
+            if (std::get<0>(GetParam())) {
                 bodies[i].add_valid_data(!(i == 3 && j == 1));
             }
             strings->add_data(texts[i][j]);
@@ -5259,11 +5372,21 @@ TEST_P(MatchExprStructText, QuantifiesTextDocumentsOnGrowingAndSealed) {
     generated.row_ids_ = ids;
     generated.timestamps_.assign(ids.begin(), ids.end());
     ScopedSchemaHandle handle(*schema);
+    // Each parameter combination needs a fresh manifest: the writer appends
+    // files when the base path already contains a committed version.
+    const auto path =
+        (std::filesystem::temp_directory_path() /
+         ("milvus_match_struct_text_" +
+          std::to_string(
+              std::chrono::steady_clock::now().time_since_epoch().count())))
+            .string();
+    auto directory_guard =
+        folly::makeGuard([&] { std::filesystem::remove_all(path); });
     for (bool sealed : {false, true}) {
         SCOPED_TRACE(sealed);
         std::unique_ptr<SegmentInternalInterface> segment;
         if (sealed) {
-            if (GetParam()) {
+            if (std::get<0>(GetParam())) {
                 // Element-nullable arrays are written as native lists in Storage V3.
                 auto storage_proto = schema->ToProto();
                 for (auto [id, name] :
@@ -5307,7 +5430,6 @@ TEST_P(MatchExprStructText, QuantifiesTextDocumentsOnGrowingAndSealed) {
                     storage_schema->ConvertToLoonArrowSchema(),
                     n,
                     std::move(columns));
-                const auto path = TestRemotePath + "/struct-text";
                 auto version = test::WriteRecordBatchesToV3(
                     storage_schema,
                     path,
@@ -5364,7 +5486,7 @@ TEST_P(MatchExprStructText, QuantifiesTextDocumentsOnGrowingAndSealed) {
             {R"(match_most(reviews, text_match($[body], "york"), threshold=0))",
              {false, false, true, false, true}},
             {R"(match_any(reviews, not text_match($[body], "new")))",
-             {true, false, false, !GetParam(), false}},
+             {true, false, false, !std::get<0>(GetParam()), false}},
             {R"(match_any(reviews, $[score] == 1 && phrase_match($[body], "new york")))",
              {false, true, false, false, false}},
             {R"(match_any(reviews, text_match_fuzzy($[body], "yorl", max_edit_distance=1)))",
@@ -5409,7 +5531,7 @@ TEST_P(MatchExprStructText, UncommittedGrowingTextRowsStayUnknownUnderMatch) {
     field.set_name("reviews[body]");
     field.set_data_type(proto::schema::DataType::Array);
     field.set_element_type(proto::schema::DataType::VarChar);
-    field.set_element_nullable(GetParam());
+    field.set_element_nullable(std::get<0>(GetParam()));
     for (const char* key :
          {"enable_match", "enable_analyzer", "__array_text_match__"}) {
         auto* param = field.add_type_params();
@@ -5427,7 +5549,7 @@ TEST_P(MatchExprStructText, UncommittedGrowingTextRowsStayUnknownUnderMatch) {
             auto* strings = bodies[i].mutable_string_data();
             auto* integers = scores[i].mutable_int_data();
             for (size_t j = 0; j < texts[i].size(); ++j) {
-                if (GetParam()) {
+                if (std::get<0>(GetParam())) {
                     bodies[i].add_valid_data(true);
                 }
                 strings->add_data(texts[i][j]);
@@ -5559,4 +5681,5 @@ TEST_P(MatchExprStructText, UncommittedGrowingTextRowsStayUnknownUnderMatch) {
 
 INSTANTIATE_TEST_SUITE_P(StorageFormats,
                          MatchExprStructText,
-                         ::testing::Bool());
+                         ::testing::Combine(::testing::Bool(),
+                                            ::testing::Bool()));
