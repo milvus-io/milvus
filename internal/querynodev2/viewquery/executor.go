@@ -11,7 +11,7 @@ import (
 var _ SegmentTaskExecutor = (*DirectSegmentTaskExecutor)(nil)
 
 type DirectSegmentTaskExecutor struct {
-	serverID     int64
+	getServerID  func() int64
 	searchRunner SearchTaskRunner
 	queryRunner  QueryTaskRunner
 }
@@ -20,12 +20,19 @@ type DirectSegmentTaskExecutor struct {
 // The caller owns the selected segment handles throughout this call.
 type ScheduleRead func(scheduler.Task) error
 
-func NewDirectSegmentTaskExecutor(serverID int64, schedule ScheduleRead) *DirectSegmentTaskExecutor {
+func NewDirectSegmentTaskExecutor(getServerID func() int64, schedule ScheduleRead) *DirectSegmentTaskExecutor {
 	return &DirectSegmentTaskExecutor{
-		serverID:     serverID,
+		getServerID:  getServerID,
 		searchRunner: searchTaskRunner{schedule: schedule},
 		queryRunner:  queryTaskRunner{schedule: schedule},
 	}
+}
+
+func (e *DirectSegmentTaskExecutor) serverID() int64 {
+	if e.getServerID == nil {
+		return 0
+	}
+	return e.getServerID()
 }
 
 func (e *DirectSegmentTaskExecutor) Search(ctx context.Context, tasks []qnview.QNSearchSegmentTask) (*internalpb.SearchResults, error) {
@@ -36,7 +43,7 @@ func (e *DirectSegmentTaskExecutor) Search(ctx context.Context, tasks []qnview.Q
 	req := buildQNSearchRequest(tasks[0].Request, handles)
 	req.FilterOnly = tasks[0].Options.GetFilterOnly()
 	req.EnableExprCache = tasks[0].Options.GetEnableExprCache()
-	return e.searchRunner.Search(ctx, collection, selected, req, e.serverID)
+	return e.searchRunner.Search(ctx, collection, selected, req, e.serverID())
 }
 
 func (e *DirectSegmentTaskExecutor) Query(ctx context.Context, tasks []qnview.QNQuerySegmentTask) (*internalpb.RetrieveResults, error) {
@@ -45,5 +52,5 @@ func (e *DirectSegmentTaskExecutor) Query(ctx context.Context, tasks []qnview.QN
 		return nil, err
 	}
 	req := buildQNQueryRequest(tasks[0].Request, tasks[0].MVCC, handles)
-	return e.queryRunner.Query(ctx, collection, selected, req, e.serverID)
+	return e.queryRunner.Query(ctx, collection, selected, req, e.serverID())
 }

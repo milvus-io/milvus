@@ -145,8 +145,10 @@ func TestQueryTaskRunnerMultiSegmentFieldRetrieval(t *testing.T) {
 				return original(ctx, segments, plan, indices, offsets, budget)
 			}).Build()
 			defer fill.UnPatch()
-			result, err := queryTaskRunner{}.Query(ctx, collection, selected, req, 1)
+			serverID := paramtable.GetNodeID() + 42
+			result, err := queryTaskRunner{}.Query(ctx, collection, selected, req, serverID)
 			require.NoError(t, err)
+			require.Equal(t, serverID, result.GetBase().GetSourceID())
 			require.Equal(t, []int64{0, 1, 2}, result.GetIds().GetIntId().GetData())
 			require.Len(t, result.GetFieldsData(), 3)
 			require.Equal(t, []int64{0, 10, 20}, result.GetFieldsData()[1].GetScalars().GetLongData().GetData())

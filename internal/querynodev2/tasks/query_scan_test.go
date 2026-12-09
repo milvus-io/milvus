@@ -94,7 +94,7 @@ func testRealQueryTask(t *testing.T, enableScan bool) {
 		data, err := proto.Marshal(p)
 		require.NoError(t, err)
 		req := &querypb.QueryRequest{Req: &internalpb.RetrieveRequest{Base: &commonpb.MsgBase{}, CollectionID: 100, PartitionIDs: []int64{10}, SerializedExprPlan: data, MvccTimestamp: typeutil.MaxTimestamp, Limit: queryLimit, OutputFieldsId: []int64{100, textFieldID, 1}}, SegmentIDs: segmentIDs, Scope: querypb.DataScope_Streaming}
-		task := NewQueryTask(ctx, collection, manager, req)
+		task := NewQueryTask(ctx, collection, manager, req, 1)
 		if err = task.PreExecute(); err != nil {
 			task.scheduleSpan.End()
 			return nil, err

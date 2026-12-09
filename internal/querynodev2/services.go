@@ -1001,7 +1001,7 @@ func (node *QueryNode) Search(ctx context.Context, req *querypb.SearchRequest) (
 
 // workerTaskFunc builds a worker's query task (tasks.NewQueryTask,
 // tasks.NewMaterializeTask).
-type workerTaskFunc func(context.Context, *segments.Collection, *segments.Manager, *querypb.QueryRequest) *tasks.QueryTask
+type workerTaskFunc func(context.Context, *segments.Collection, *segments.Manager, *querypb.QueryRequest, int64) *tasks.QueryTask
 
 // runWorkerQueryTask is the part shared by QuerySegments and
 // MaterializeSegments: lifetime, metrics, collection ref, scheduling and
@@ -1064,7 +1064,7 @@ func (node *QueryNode) runWorkerQueryTask(ctx context.Context, req *querypb.Quer
 		node.manager.Collection.Unref(req.GetReq().GetCollectionID(), 1)
 	}()
 	// Send task to scheduler and wait until it finished.
-	task = newTask(queryCtx, collection, node.manager, req)
+	task = newTask(queryCtx, collection, node.manager, req, node.serverID)
 	if err := node.scheduler.Add(task); err != nil {
 		log.Warn(ctx, "failed to add query task into scheduler", mlog.Err(err))
 		return nil, 0, err
@@ -1133,7 +1133,7 @@ func (node *QueryNode) Materialize(ctx context.Context, req *querypb.QueryReques
 		return materializeError(err), nil
 	}
 	resp, err := delegator.AggregateMaterializeResults(results,
-		paramtable.GetNodeID(),
+		node.GetNodeID(),
 		paramtable.Get().QueryNodeCfg.EnableWorkerSQCostMetrics.GetAsBool(),
 		paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64())
 	if err != nil {

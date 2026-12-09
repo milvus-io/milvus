@@ -24,7 +24,6 @@ import (
 	_ "github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/kafka"
 	_ "github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/pulsar"
 	_ "github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/rmq"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 // Server is the streamingnode server.
@@ -104,7 +103,7 @@ func (s *Server) registerGRPCService(grpcServer *grpc.Server) {
 	viewpb.RegisterViewSyncServiceServer(grpcServer, snview.NewPChannelViewSyncServer(s.walManager))
 	viewpb.RegisterViewQueryServiceServer(grpcServer, snview.NewPChannelViewQueryServer(
 		s.walManager,
-		snviewquery.NewScheduler(snviewquery.NewDirectSegmentTaskExecutor(paramtable.GetNodeID())),
+		snviewquery.NewScheduler(snviewquery.NewDirectSegmentTaskExecutor(s.session.ServerID)),
 	))
 	viewpb.RegisterQueryPlanServiceServer(grpcServer, queryplan.NewServer(s.walManager))
 }

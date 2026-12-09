@@ -7,7 +7,6 @@ import (
 	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
 	qnviewquery "github.com/milvus-io/milvus/internal/querynodev2/viewquery"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 func registerQueryViewServers(grpcServer *grpc.Server, segMgr qnview.SegmentManager, executor qnviewquery.SegmentTaskExecutor) *qnview.QNQueryViewHandler {
@@ -19,7 +18,7 @@ func registerQueryViewServers(grpcServer *grpc.Server, segMgr qnview.SegmentMana
 
 func (s *Server) registerQueryViewServers() {
 	node, _ := s.querynode.(*qn.QueryNode)
-	executor := qnviewquery.NewDirectSegmentTaskExecutor(paramtable.GetNodeID(), node.ScheduleQueryViewRead)
+	executor := qnviewquery.NewDirectSegmentTaskExecutor(s.serverID.Load, node.ScheduleQueryViewRead)
 	queryViewHandler := registerQueryViewServers(s.grpcServer, &lazyQNSegmentManager{
 		scheduler: nodescheduler.Get(),
 		build: func() qnview.SegmentManager {

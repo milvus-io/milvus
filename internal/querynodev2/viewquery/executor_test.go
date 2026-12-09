@@ -4,6 +4,7 @@ package viewquery
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -11,6 +12,8 @@ import (
 
 	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
+	"github.com/milvus-io/milvus/internal/querynodev2/tasks"
+	readscheduler "github.com/milvus-io/milvus/internal/util/searchutil/scheduler"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
@@ -86,6 +89,51 @@ func TestDirectSegmentTaskExecutorQueryRejectsUnreadableSegment(t *testing.T) {
 	_, err := executor.Query(context.Background(), tasks)
 
 	require.Error(t, err)
+}
+
+func TestQueryTaskRunnerPropagatesServerID(t *testing.T) {
+	var scheduled *tasks.QueryTask
+	runner := queryTaskRunner{
+		schedule: func(task readscheduler.Task) error {
+			var ok bool
+			scheduled, ok = task.(*tasks.QueryTask)
+			require.True(t, ok)
+			return nil
+		},
+	}
+
+	_, err := runner.Query(context.Background(), nil, nil, &querypb.QueryRequest{Req: &internalpb.RetrieveRequest{}}, 4321)
+	require.NoError(t, err)
+	require.NotNil(t, scheduled)
+	assert.Equal(t, int64(4321), scheduled.GetNodeID())
+}
+
+func TestDirectSegmentTaskExecutorResolvesServerIDLazily(t *testing.T) {
+	var nodeID atomic.Int64
+	searchRunner := &fakeSearchTaskRunner{result: &internalpb.SearchResults{NumQueries: 1}}
+	queryRunner := &fakeQueryTaskRunner{result: &internalpb.RetrieveResults{AllRetrieveCount: 1}}
+	executor := &DirectSegmentTaskExecutor{
+		getServerID:  nodeID.Load,
+		searchRunner: searchRunner,
+		queryRunner:  queryRunner,
+	}
+
+	// Simulate QueryNode Init storing the session server ID after executor construction.
+	nodeID.Store(9876)
+
+	handle := fakeSealedSegmentHandle{id: 1, segment: fakeReadableSegment{id: 1, vchannel: "v1"}}
+	mvcc := &viewpb.QueryPlanMVCC{TransformingTimetick: 10}
+	_, err := executor.Search(context.Background(), []qnview.QNSearchSegmentTask{
+		{Handle: handle, Request: &internalpb.SearchRequest{CollectionID: 10}, MVCC: mvcc},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, int64(9876), searchRunner.serverID)
+
+	_, err = executor.Query(context.Background(), []qnview.QNQuerySegmentTask{
+		{Handle: handle, Request: &internalpb.RetrieveRequest{CollectionID: 10}, MVCC: mvcc},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, int64(9876), queryRunner.serverID)
 }
 
 type fakeSearchTaskRunner struct {
@@ -205,7 +253,7 @@ func (s fakeTransformOnlySegment) Release(context.Context) error {
 
 func NewDirectSegmentTaskExecutorForTest(serverID int64, searchRunner SearchTaskRunner, queryRunner QueryTaskRunner) *DirectSegmentTaskExecutor {
 	return &DirectSegmentTaskExecutor{
-		serverID:     serverID,
+		getServerID:  func() int64 { return serverID },
 		searchRunner: searchRunner,
 		queryRunner:  queryRunner,
 	}
