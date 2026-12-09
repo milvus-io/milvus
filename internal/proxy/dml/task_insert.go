@@ -1,6 +1,7 @@
 package dml
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"strconv"
@@ -198,43 +199,21 @@ func (it *InsertTask) PreExecute(ctx context.Context) error {
 		return err
 	}
 
-	collID, err := it.GetMetaCache().GetCollectionID(context.Background(), it.insertMsg.GetDbName(), collectionName)
+	collID, err := it.GetMetaCache().GetCollectionID(ctx, it.insertMsg.GetDbName(), collectionName)
 	if err != nil {
 		log.Warn(ctx, "fail to get collection id", mlog.Err(err))
 		return err
 	}
 	it.collectionID = collID
 
-	colInfo, err := it.GetMetaCache().GetCollectionInfo(ctx, it.insertMsg.GetDbName(), collectionName, collID)
+	colInfo, schema, err := resolveWriteSchema(ctx, it.GetMetaCache(), it.insertMsg.GetDbName(), collectionName, collID, it.schemaTimestamp)
 	if err != nil {
-		log.Warn(ctx, "fail to get collection info", mlog.Err(err))
 		return err
 	}
-	canonicalDBName := colInfo.DBName
-	if canonicalDBName == "" {
-		canonicalDBName = it.insertMsg.GetDbName()
-	}
-	collectionName = colInfo.Schema.GetName()
-	it.insertMsg.DbName = canonicalDBName
+	collectionName = cmp.Or(schema.GetName(), collectionName)
+	it.insertMsg.DbName = cmp.Or(schema.GetDbName(), colInfo.DBName, it.insertMsg.GetDbName())
 	it.insertMsg.CollectionName = collectionName
 	it.insertMsg.CollectionID = collID
-
-	if it.schemaTimestamp != 0 {
-		if it.schemaTimestamp != colInfo.UpdateTimestamp {
-			err := merr.WrapErrCollectionSchemaMisMatch(collectionName)
-			log.Info(ctx, "collection schema mismatch",
-				mlog.String("collectionName", collectionName),
-				mlog.Uint64("requestSchemaTs", it.schemaTimestamp),
-				mlog.Uint64("collectionSchemaTs", colInfo.UpdateTimestamp),
-				mlog.Err(err))
-			return err
-		}
-	}
-
-	schema, err := colInfo.GetWriteSchema(ctx)
-	if err != nil {
-		return err
-	}
 	it.schema = schema.CollectionSchema
 	it.schemaVersion = schema.Version
 	if err := dql.ValidateTextStorageV3Enabled(it.schema); err != nil {
@@ -248,7 +227,7 @@ func (it *InsertTask) PreExecute(ctx context.Context) error {
 	}
 	excludeAutoIDPrimary := primaryFieldSchema.GetAutoID() &&
 		!typeutil.IsPrimaryFieldDataExist(it.insertMsg.GetFieldsData(), primaryFieldSchema)
-	if err := it.prepareIdempotencyKey(colInfo.Properties); err != nil {
+	if err := it.prepareIdempotencyKey(schema.GetProperties()); err != nil {
 		return err
 	}
 

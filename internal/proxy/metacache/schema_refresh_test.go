@@ -147,3 +147,25 @@ func TestMetaCacheInvalidationDrainsSchemaRefresh(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, 2, refreshes.Load())
 }
+
+func TestUserWriteSchema(t *testing.T) {
+	info := &CollectionInfo{}
+	_, err := info.GetUserWriteSchema(t.Context())
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+
+	full, err := NewSchemaInfo(&schemapb.CollectionSchema{
+		Version: 2, Fields: []*schemapb.FieldSchema{
+			{FieldID: 0, Name: "RowID"},
+			{FieldID: 1, Name: "Timestamp"},
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		},
+	})
+	require.NoError(t, err)
+	defer mockey.Mock((*CollectionInfo).GetWriteSchema).Return(full, nil).Build().UnPatch()
+	user, err := info.GetUserWriteSchema(t.Context())
+	require.NoError(t, err)
+	require.EqualValues(t, 2, user.GetVersion())
+	require.Len(t, user.Fields, 1)
+	require.Same(t, full.Fields[2], user.Fields[0])
+	require.Len(t, full.Fields, 3)
+}

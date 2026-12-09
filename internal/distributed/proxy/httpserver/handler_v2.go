@@ -1851,7 +1851,7 @@ func (h *HandlersV2) insert(ctx context.Context, c *gin.Context, anyReq any, dbN
 	}
 	c.Set(ContextRequest, req)
 
-	collSchema, err := h.GetCollectionSchema(ctx, c, dbName, httpReq.CollectionName)
+	collSchema, err := h.getWriteCollectionSchema(ctx, c, dbName, httpReq.CollectionName)
 	if err != nil {
 		return nil, err
 	}
@@ -1947,7 +1947,7 @@ func (h *HandlersV2) upsert(ctx context.Context, c *gin.Context, anyReq any, dbN
 	}
 	c.Set(ContextRequest, req)
 
-	collSchema, err := h.GetCollectionSchema(ctx, c, dbName, httpReq.CollectionName)
+	collSchema, err := h.getWriteCollectionSchema(ctx, c, dbName, httpReq.CollectionName)
 	if err != nil {
 		return nil, err
 	}
@@ -4576,11 +4576,30 @@ func refreshExternalCollectionJobInfoToMap(jobInfo *milvuspb.RefreshExternalColl
 	return detail
 }
 
+func (h *HandlersV2) getWriteCollectionSchema(ctx context.Context, c *gin.Context, dbName, collectionName string) (*schemapb.CollectionSchema, error) {
+	schema, err := proxy.GetCachedWriteCollectionSchema(ctx, h.metaCache(), dbName, collectionName)
+	switch {
+	case err == nil:
+		return schema, nil
+	case errors.Is(err, merr.ErrServiceNotReady):
+		return h.GetCollectionSchema(ctx, c, dbName, collectionName)
+	case errors.Is(err, merr.ErrCollectionNotFound), errors.Is(err, merr.ErrDatabaseNotFound):
+		return h.describeCollectionSchema(ctx, c, dbName, collectionName)
+	default:
+		HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error()})
+		return nil, err
+	}
+}
+
 func (h *HandlersV2) GetCollectionSchema(ctx context.Context, c *gin.Context, dbName, collectionName string) (*schemapb.CollectionSchema, error) {
 	collSchema, err := proxy.GetCachedCollectionSchema(ctx, h.metaCache(), dbName, collectionName)
 	if err == nil {
 		return collSchema.CollectionSchema, nil
 	}
+	return h.describeCollectionSchema(ctx, c, dbName, collectionName)
+}
+
+func (h *HandlersV2) describeCollectionSchema(ctx context.Context, c *gin.Context, dbName, collectionName string) (*schemapb.CollectionSchema, error) {
 	descReq := &milvuspb.DescribeCollectionRequest{
 		DbName:         dbName,
 		CollectionName: collectionName,

@@ -16,6 +16,7 @@
 package dml
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"strconv"
@@ -2106,39 +2107,19 @@ func (it *UpsertTask) PreExecute(ctx context.Context) error {
 	}
 
 	// check collection exists
-	collID, err := it.GetMetaCache().GetCollectionID(context.Background(), it.req.GetDbName(), collectionName)
+	collID, err := it.GetMetaCache().GetCollectionID(ctx, it.req.GetDbName(), collectionName)
 	if err != nil {
 		log.Warn(ctx, "fail to get collection id", mlog.Err(err))
 		return err
 	}
 	it.collectionID = collID
 
-	colInfo, err := it.GetMetaCache().GetCollectionInfo(ctx, it.req.GetDbName(), collectionName, collID)
-	if err != nil {
-		log.Warn(ctx, "fail to get collection info", mlog.Err(err))
-		return err
-	}
-	it.collectionName = colInfo.Schema.GetName()
-	canonicalDBName := colInfo.DBName
-	if canonicalDBName == "" {
-		canonicalDBName = it.req.GetDbName()
-	}
-
-	if it.schemaTimestamp != 0 {
-		if it.schemaTimestamp != colInfo.UpdateTimestamp {
-			err := merr.WrapErrCollectionSchemaMisMatch(collectionName)
-			log.Info(ctx, "collection schema mismatch", mlog.String("collectionName", collectionName),
-				mlog.Uint64("requestSchemaTs", it.schemaTimestamp),
-				mlog.Uint64("collectionSchemaTs", colInfo.UpdateTimestamp),
-				mlog.Err(err))
-			return err
-		}
-	}
-
-	schema, err := colInfo.GetWriteSchema(ctx)
+	colInfo, schema, err := resolveWriteSchema(ctx, it.GetMetaCache(), it.req.GetDbName(), collectionName, collID, it.schemaTimestamp)
 	if err != nil {
 		return err
 	}
+	it.collectionName = cmp.Or(schema.GetName(), collectionName)
+	canonicalDBName := cmp.Or(schema.GetDbName(), colInfo.DBName, it.req.GetDbName())
 	it.schema = schema
 	it.schemaVersion = schema.Version
 	if err := validateUpsertNamespace(it.req.Namespace, schema.CollectionSchema); err != nil {
@@ -2183,7 +2164,7 @@ func (it *UpsertTask) PreExecute(ctx context.Context) error {
 		// insert to _default partition
 		partitionTag := it.req.GetPartitionName()
 		if len(partitionTag) <= 0 {
-			pinfo, err := it.GetMetaCache().GetPartitionInfo(ctx, it.req.GetDbName(), it.collectionName, "")
+			pinfo, err := it.GetMetaCache().GetPartitionInfo(ctx, canonicalDBName, it.collectionName, "")
 			if err != nil {
 				log.Warn(ctx, "get partition info failed", mlog.String("collectionName", collectionName), mlog.Err(err))
 				return err
