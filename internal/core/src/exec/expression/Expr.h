@@ -686,7 +686,7 @@ class SegmentExpr : public Expr {
             return true;
         }
         return selected_index_entry_.has_value() &&
-               selected_index_entry_->caps.value_lookup &&
+               selected_index_entry_->caps.cheap_value_lookup &&
                !selected_index_entry_->caps.nested &&
                !selected_index_entry_->caps.json_paths;
     }

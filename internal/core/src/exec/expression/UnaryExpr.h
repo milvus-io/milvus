@@ -960,7 +960,8 @@ class PhyUnaryRangeFilterExpr : public SegmentExpr {
             if (family == index::families::kMarisa) {
                 return true;
             }
-            if (family == index::families::kSort) {
+            if (family == index::families::kSort ||
+                family == index::families::kInverted) {
                 return extract_fixed_prefix_from_pattern(
                            expr_->val_.string_val())
                     .empty();

@@ -214,18 +214,15 @@ PhyVectorSearchNode::GetOutput() {
         // When Global Refine is active on a refine-capable index, compute the
         // target post-filter coarse candidate count R (y * topk) BEFORE
         // Iterative multiplies the exploration beam width (ef / search_list)
-        // by x, so the two factors stack multiplicatively (beam = x * max(ef0, R)).
+        // by x, so the two factors stack multiplicatively (beam = x * max(ef0, R))
+        // while preserving Cardinal's rank-R distance pruning threshold.
         int64_t effective_topk = search_info_.topk_;
         if (search_info_.global_refine_enable_ &&
             query_context_->deferred_vector_refine_enabled) {
-            if (scale_by_mult) {
-                effective_topk = segcore::GetEffectiveSearchTopk(search_info_);
-            } else {
-                effective_topk = std::max<int64_t>(
-                    search_info_.topk_,
-                    static_cast<int64_t>(std::ceil(
-                        search_info_.search_topk_ratio_ * search_info_.topk_)));
-            }
+            effective_topk = std::max<int64_t>(
+                search_info_.topk_,
+                static_cast<int64_t>(std::ceil(search_info_.search_topk_ratio_ *
+                                               search_info_.topk_)));
             search_info_.topk_ = effective_topk;
         }
 
