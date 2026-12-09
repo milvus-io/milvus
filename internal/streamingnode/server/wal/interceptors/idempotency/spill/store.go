@@ -159,11 +159,7 @@ func (s *Store) Get(vc, key string, cutoff uint64) (*Record, error) {
 	if err = proto.Unmarshal(value, &wire); err != nil {
 		return nil, err
 	}
-	r := &Record{IdempotencyKey: key, SourceTimeTick: tick, CachedIdempotencyResult: &wire}
-	if !r.valid() {
-		return nil, merr.WrapErrDataIntegrityMsg("invalid idempotency spill result range")
-	}
-	return r, nil
+	return &Record{IdempotencyKey: key, SourceTimeTick: tick, CachedIdempotencyResult: &wire}, nil
 }
 
 func readTick(v []byte) (uint64, error) {

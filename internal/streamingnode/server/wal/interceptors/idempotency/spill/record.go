@@ -17,120 +17,83 @@
 package spill
 
 import (
-	"math"
+	"bytes"
+	"sync"
 
+	"github.com/golang/snappy"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/idempotencyview"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-// Record is the immutable cached response. The key and timestamp live in
-// the metadata index; only CachedIdempotencyResult is serialized on spill.
+// Record is immutable. Only the response goes into the result KV.
 type Record struct {
 	IdempotencyKey string
 	SourceTimeTick uint64
 	*streamingpb.CachedIdempotencyResult
 }
 
-// Bound the allocation a single encoded count can request on read. Longer
-// columns remain literal and are still eligible for spill.
-const maxRunLength = 1 << 20
+// Larger inputs can still spill as ordinary protobuf. Use the same limit on
+// read before letting a stored Snappy length allocate a decode buffer.
+const maxSnappyResultSize = 64 << 20
 
-func consecutive[T int64 | uint32](v []T, maxValue T) bool {
-	n := len(v)
-	if n < 4 || n > maxRunLength || v[0] > maxValue-T(n-1) || v[n-1] != v[0]+T(n-1) {
-		return false
-	}
-	for i, x := range v {
-		if x != v[0]+T(i) {
-			return false
-		}
-	}
-	return true
-}
+var encodeScratch = sync.Pool{New: func() any { return new([]byte) }}
 
-// Pack borrows immutable literal columns and releases the cached reference to each packed column.
 func Pack(src *idempotencyview.Record) Record {
-	raw := src.InsertResult
-	wire := &streamingpb.CachedIdempotencyResult{
-		Id: src.SourceMessageID, LastConfirmedId: src.LastConfirmedMessageID, InsertResult: raw,
-	}
+	wire := &streamingpb.CachedIdempotencyResult{Id: src.SourceMessageID, LastConfirmedId: src.LastConfirmedMessageID}
 	r := Record{IdempotencyKey: src.IdempotencyKey, SourceTimeTick: src.SourceTimeTick, CachedIdempotencyResult: wire}
-	if raw == nil || len(raw.ProtoReflect().GetUnknown()) != 0 {
+	if src.InsertResult == nil {
 		return r
 	}
-	ids, offsets := raw.Ids, raw.RowOffsets
-	ints := ids.GetIntId()
-	if consecutive(ints.GetData(), int64(math.MaxInt64)) &&
-		len(ids.ProtoReflect().GetUnknown()) == 0 && len(ints.ProtoReflect().GetUnknown()) == 0 {
-		wire.FirstPk, wire.PkCount = ints.Data[0], uint32(len(ints.Data))
-		ids = nil
+	wire.Result = &streamingpb.CachedIdempotencyResult_InsertResult{InsertResult: src.InsertResult}
+	if n := proto.Size(src.InsertResult); n == 0 || n > maxSnappyResultSize {
+		return r
 	}
-	if consecutive(offsets, uint32(math.MaxUint32)) {
-		wire.FirstOffset, wire.OffsetCount = offsets[0], uint32(len(offsets))
-		offsets = nil
+	raw, err := proto.Marshal(src.InsertResult)
+	if err != nil {
+		// The append already committed. Keep its original response available
+		// and let a later spill surface a serialization failure to the WAL.
+		return r
 	}
-	if wire.PkCount != 0 || wire.OffsetCount != 0 {
-		wire.InsertResult = nil
-		if ids != nil || len(offsets) != 0 {
-			wire.InsertResult = &messagespb.IdempotentInsertResult{Ids: ids, RowOffsets: offsets}
-		}
+	scratch := encodeScratch.Get().(*[]byte)
+	encoded := snappy.Encode(*scratch, raw)
+	if len(encoded) < len(raw) {
+		// Snappy reserves MaxEncodedLen. Retain only the bytes in the block.
+		wire.Result = &streamingpb.CachedIdempotencyResult_SnappyInsertResult{SnappyInsertResult: bytes.Clone(encoded)}
+	}
+	if cap(encoded) <= 1<<20 {
+		*scratch = encoded[:cap(encoded)]
+		encodeScratch.Put(scratch)
 	}
 	return r
 }
 
-// Size charges literal data as before and the fixed-width start and count
-// of each retained run. WALSummary continues to budget its own original data.
 func (r Record) Size() int {
-	n := len(r.IdempotencyKey) + 8 + proto.Size(r.Id) + proto.Size(r.LastConfirmedId) + proto.Size(r.InsertResult)
-	if r.PkCount != 0 {
-		n += 8 + 4
-	}
-	if r.OffsetCount != 0 {
-		n += 4 + 4
-	}
-	return n
+	return len(r.IdempotencyKey) + 8 + proto.Size(r.CachedIdempotencyResult)
 }
 
-func validRun[T int64 | uint32](first T, count uint32, maxValue T, hasLiteral bool) bool {
-	if count == 0 {
-		return first == 0
-	}
-	return !hasLiteral && count <= maxRunLength && first <= maxValue-T(count-1)
-}
-
-func (r Record) valid() bool {
-	return validRun(r.FirstPk, r.PkCount, int64(math.MaxInt64), r.InsertResult.GetIds() != nil) &&
-		validRun(r.FirstOffset, r.OffsetCount, uint32(math.MaxUint32), len(r.InsertResult.GetRowOffsets()) != 0)
-}
-
-func expandRun[T int64 | uint32](first T, count uint32) []T {
-	out := make([]T, count)
-	for i := range out {
-		out[i] = first + T(i)
-	}
-	return out
-}
-
-// Expand only at a retry boundary. Neither tier keeps the expanded slices.
-func (r Record) Expand() *idempotencyview.Record {
-	result := r.InsertResult
-	if r.PkCount != 0 || r.OffsetCount != 0 {
-		result = &messagespb.IdempotentInsertResult{Ids: result.GetIds(), RowOffsets: result.GetRowOffsets()}
-		if r.PkCount != 0 {
-			result.Ids = &schemapb.IDs{IdField: &schemapb.IDs_IntId{
-				IntId: &schemapb.LongArray{Data: expandRun(r.FirstPk, r.PkCount)},
-			}}
+// Expand is called only on a retry, outside the shared pchannel mutex.
+func (r Record) Expand() (*idempotencyview.Record, error) {
+	result := r.GetInsertResult()
+	if block, ok := r.Result.(*streamingpb.CachedIdempotencyResult_SnappyInsertResult); ok {
+		n, err := snappy.DecodedLen(block.SnappyInsertResult)
+		if err != nil || n <= 0 || n > maxSnappyResultSize {
+			return nil, merr.WrapErrDataIntegrityMsg("invalid cached Snappy result length")
 		}
-		if r.OffsetCount != 0 {
-			result.RowOffsets = expandRun(r.FirstOffset, r.OffsetCount)
+		raw, err := snappy.Decode(nil, block.SnappyInsertResult)
+		if err != nil {
+			return nil, merr.WrapErrDataIntegrity(err, "decode cached Snappy result")
+		}
+		result = &messagespb.IdempotentInsertResult{}
+		if err := proto.Unmarshal(raw, result); err != nil {
+			return nil, merr.WrapErrDataIntegrity(err, "unmarshal cached insert result")
 		}
 	}
 	return &idempotencyview.Record{
 		IdempotencyKey: r.IdempotencyKey, SourceTimeTick: r.SourceTimeTick,
 		SourceMessageID: r.Id, LastConfirmedMessageID: r.LastConfirmedId, InsertResult: result,
-	}
+	}, nil
 }

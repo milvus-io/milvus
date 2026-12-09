@@ -339,7 +339,9 @@ func TestIdempotencyWindowRestoreDeduplicatesRepeatedKey(t *testing.T) {
 	assert.Equal(t, spill.Pack(newer).Size(), window.bytes, "the repeated key's bytes must be counted once")
 	entry, ok := window.entries["key-1"]
 	require.True(t, ok)
-	assert.Equal(t, int64(20), entry.InsertResult.GetIds().GetIntId().GetData()[0],
+	expanded, err := entry.Expand()
+	require.NoError(t, err)
+	assert.Equal(t, int64(20), expanded.InsertResult.GetIds().GetIntId().GetData()[0],
 		"the newest record must win")
 }
 
