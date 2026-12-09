@@ -124,7 +124,8 @@ type SearchTask struct {
 	// planOnly marks a task that runs PreExecute only, never Execute.
 	// PreExecute then skips embedding the query text through the
 	// collection's model provider; a new PreExecute step that calls a query
-	// node or a model provider must check it too.
+	// node or a model provider must check it too. The hybrid path does not:
+	// ExplainSearch, the only setter, rejects sub-requests up front.
 	planOnly bool
 
 	translatedOutputFields []string
@@ -1010,7 +1011,7 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 		}
 	}
 
-	if !t.planOnly && embedding.HasNonBM25AndMinHashFunctions(t.schema.Functions, queryFieldIDs) {
+	if embedding.HasNonBM25AndMinHashFunctions(t.schema.Functions, queryFieldIDs) {
 		ctx, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "Proxy-AdvancedSearch-call-function-udf")
 		defer sp.End()
 		exec, err := embedding.NewFunctionExecutor(t.schema.CollectionSchema, nil, &models.ModelExtraInfo{ClusterID: paramtable.Get().CommonCfg.ClusterPrefix.GetValue(), DBName: t.request.GetDbName()})

@@ -54,8 +54,16 @@ func TestDQLAdmissionRejectsBeforeDecode(t *testing.T) {
 	// not add its client-declared size to the restful byte accounting
 	receiveBytes := metrics.ProxyReceiveBytes.WithLabelValues("0", "", "", "")
 	receiveBytesBefore := testutil.ToFloat64(receiveBytes)
-	for _, action := range []string{QueryAction, GetAction, SearchAction, AdvancedSearchAction, HybridSearchAction} {
+	// the explain route labels its bytes itself
+	explainBytes := metrics.ProxyReceiveBytes.WithLabelValues(nodeID, "ExplainSearch", "", "")
+	explainBytesBefore := testutil.ToFloat64(explainBytes)
+	for _, action := range []string{QueryAction, GetAction, SearchAction, AdvancedSearchAction, HybridSearchAction, ExplainDQLAction} {
 		methodTag := routeToMethod[versionalV2(EntityCategory, action)]
+		assert.NotEmpty(t, methodTag, action)
+		if action == ExplainDQLAction {
+			// counted under its own tag, not as a search
+			assert.Equal(t, "ExplainSearch", methodTag)
+		}
 		total := metrics.ProxyFunctionCall.WithLabelValues(nodeID, methodTag, metrics.TotalLabel, metrics.CauseNA, "", "", "")
 		rejected := metrics.ProxyFunctionCall.WithLabelValues(nodeID, methodTag, metrics.RejectedLabel, metrics.CauseSystem, "", "", "")
 		totalBefore, rejectedBefore := testutil.ToFloat64(total), testutil.ToFloat64(rejected)
@@ -76,6 +84,7 @@ func TestDQLAdmissionRejectsBeforeDecode(t *testing.T) {
 		assert.Equal(t, rejectedBefore+1, testutil.ToFloat64(rejected), action)
 	}
 	assert.Equal(t, receiveBytesBefore, testutil.ToFloat64(receiveBytes))
+	assert.Equal(t, explainBytesBefore, testutil.ToFloat64(explainBytes))
 }
 
 func TestDQLAdmissionSparesNonDQLRoutes(t *testing.T) {
@@ -95,11 +104,13 @@ func TestDQLAdmissionSparesNonDQLRoutes(t *testing.T) {
 
 func TestDQLAdmissionPassesWhenNotFull(t *testing.T) {
 	server := initHTTPServerV2(&dqlFullProxy{full: false}, false)
-	w := postJSONBody(server, versionalV2(EntityCategory, SearchAction), "{")
-	assert.Equal(t, http.StatusOK, w.Code)
-	returnBody := &ReturnErrMsg{}
-	assert.NoError(t, json.Unmarshal(w.Body.Bytes(), returnBody))
-	assert.Equal(t, merr.Code(merr.ErrIncorrectParameterFormat), returnBody.Code)
+	for _, action := range []string{SearchAction, ExplainDQLAction} {
+		w := postJSONBody(server, versionalV2(EntityCategory, action), "{")
+		assert.Equal(t, http.StatusOK, w.Code, action)
+		returnBody := &ReturnErrMsg{}
+		assert.NoError(t, json.Unmarshal(w.Body.Bytes(), returnBody), action)
+		assert.Equal(t, merr.Code(merr.ErrIncorrectParameterFormat), returnBody.Code, action)
+	}
 }
 
 func TestDQLAdmissionDisabled(t *testing.T) {

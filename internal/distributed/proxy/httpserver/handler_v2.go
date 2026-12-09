@@ -175,7 +175,7 @@ var routeToMethod = map[string]string{ //nolint:gosec // not credentials, just a
 	"/v2/vectordb/entities/insert":          "Insert",
 	"/v2/vectordb/entities/upsert":          "Upsert",
 	"/v2/vectordb/entities/search":          "Search",
-	"/v2/vectordb/entities/explain":         "ExplainSearch",
+	"/v2/vectordb/entities/explain_dql":     "ExplainSearch",
 	"/v2/vectordb/entities/advanced_search": "HybridSearch",
 	"/v2/vectordb/entities/hybrid_search":   "HybridSearch",
 
@@ -348,10 +348,17 @@ func (h *HandlersV2) RegisterRoutesToV2(group gin.IRouter, bodyMiddleware ...gin
 	dql.POST(EntityCategory+HybridSearchAction, restfulSizeMiddleware(dqlTimeoutMiddleware(wrapperPost(func() any {
 		return &HybridSearchReq{}
 	}, wrapperTraceLog(h.advancedSearch))), true))
-	// Explain prepares a plan without submitting a search to the DQL queue.
-	router.POST(EntityCategory+ExplainAction, timeoutMiddleware(wrapperPost(func() any {
-		return &ExplainReqV2{}
-	}, wrapperTraceLog(h.explain))))
+	// Explain is admitted and rate-limited like a search, but only prepares
+	// the plan and never enqueues a search. No proxy RPC labels its payload
+	// sizes as Proxy.Search does for a search, so the route labels them
+	// itself, before the timeout middleware starts its worker.
+	explainHandler := dqlTimeoutMiddleware(wrapperPost(func() any {
+		return &ExplainDQLReq{}
+	}, wrapperTraceLog(h.explain)))
+	dql.POST(EntityCategory+ExplainDQLAction, restfulSizeMiddleware(func(c *gin.Context) {
+		metrics.GetStats(c.Request.Context()).SetNodeID(paramtable.GetNodeID()).SetInboundLabel("ExplainSearch")
+		explainHandler(c)
+	}, true))
 
 	router.POST(PartitionCategory+ListAction, timeoutMiddleware(wrapperPost(func() any { return &CollectionNameReq{} }, wrapperTraceLog(h.listPartitions))))
 	router.POST(PartitionCategory+HasAction, timeoutMiddleware(wrapperPost(func() any { return &PartitionReq{} }, wrapperTraceLog(h.hasPartitions))))
@@ -723,13 +730,15 @@ func getTraceLogRequestFieldWithoutSensitiveInfo(req any) mlog.Field {
 		redactedReq := *request
 		redactedReq.ExprParams = redactExprParams(request.ExprParams)
 		return mlog.Any("request", &redactedReq)
-	case *ExplainReqV2:
-		if request == nil {
+	case *ExplainDQLReq:
+		if request == nil || request.Search == nil || len(request.Search.ExprParams) == 0 {
 			return proxy.GetRequestFieldWithoutSensitiveInfo(req)
 		}
-		// logged as the search body it embeds, which the *SearchReqV2 arm
-		// redacts; format is not sensitive and the route is in the base info
-		return getTraceLogRequestFieldWithoutSensitiveInfo(&request.SearchReqV2)
+		redactedSearch := *request.Search
+		redactedSearch.ExprParams = redactExprParams(request.Search.ExprParams)
+		redactedReq := *request
+		redactedReq.Search = &redactedSearch
+		return mlog.Any("request", &redactedReq)
 	case *HybridSearchReq:
 		if request == nil || !hasExprParams(request.Search) {
 			return proxy.GetRequestFieldWithoutSensitiveInfo(req)
@@ -2231,10 +2240,11 @@ func appendSearchLimit(params []*commonpb.KeyValuePair, key string, limit *int32
 }
 
 // buildSearchRequest turns the RESTful search body into the proxy's
-// SearchRequest and fetches the collection schema it needs on the way. Every
-// error path has already written the HTTP response, so callers return the
-// error as is.
-func (h *HandlersV2) buildSearchRequest(ctx context.Context, c *gin.Context, httpReq *SearchReqV2, dbName string) (*milvuspb.SearchRequest, *schemapb.CollectionSchema, error) {
+// SearchRequest and fetches the collection schema it needs on the way.
+// searchBody is the raw JSON httpReq was decoded from; the query vectors are
+// read from its data. Every error path has already written the HTTP response,
+// so callers return the error as is.
+func (h *HandlersV2) buildSearchRequest(ctx context.Context, c *gin.Context, httpReq *SearchReqV2, searchBody []byte, dbName string) (*milvuspb.SearchRequest, *schemapb.CollectionSchema, error) {
 	req := &milvuspb.SearchRequest{
 		DbName:         dbName,
 		CollectionName: httpReq.CollectionName,
@@ -2449,8 +2459,7 @@ func (h *HandlersV2) buildSearchRequest(ctx context.Context, c *gin.Context, htt
 	} else {
 		// Search by vectors (existing logic)
 		searchParams = append(searchParams, &commonpb.KeyValuePair{Key: proxy.AnnsFieldKey, Value: httpReq.AnnsField})
-		body, _ := c.Get(gin.BodyBytesKey)
-		placeholderGroup, err := generatePlaceholderGroup(ctx, string(body.([]byte)), collSchema, httpReq.AnnsField)
+		placeholderGroup, err := generatePlaceholderGroup(ctx, string(searchBody), collSchema, httpReq.AnnsField)
 		if err != nil {
 			mlog.Warn(ctx, "high level restful api, search with vector invalid", mlog.Err(err))
 			HTTPAbortReturn(c, http.StatusOK, gin.H{
@@ -2485,7 +2494,8 @@ func (h *HandlersV2) search(ctx context.Context, c *gin.Context, anyReq any, dbN
 		return nil, err
 	}
 	httpReq := anyReq.(*SearchReqV2)
-	req, collSchema, err := h.buildSearchRequest(ctx, c, httpReq, dbName)
+	body, _ := c.Get(gin.BodyBytesKey)
+	req, collSchema, err := h.buildSearchRequest(ctx, c, httpReq, body.([]byte), dbName)
 	if err != nil {
 		return nil, err
 	}
@@ -2584,22 +2594,27 @@ func (h *HandlersV2) search(ctx context.Context, c *gin.Context, anyReq any, dbN
 	return resp, err
 }
 
-// explain returns the plan the search body would send to the query nodes,
-// without running it. The body becomes a SearchRequest and is authorized
-// exactly as a search is; the proxy then stops after PreExecute instead of
-// enqueuing the task.
+// explain returns the plan the search operation would send to the query
+// nodes, without running it. The search becomes a SearchRequest that is
+// authorized and rate-limited exactly as a search is; the proxy then stops
+// after PreExecute instead of enqueuing the task.
 func (h *HandlersV2) explain(ctx context.Context, c *gin.Context, anyReq any, dbName string) (interface{}, error) {
-	httpReq := anyReq.(*ExplainReqV2)
-	format := httpReq.Format
-	if format == "" {
-		format = ExplainFormatJSON
-	}
-	if format != ExplainFormatJSON && format != ExplainFormatText {
-		err := merr.WrapErrParameterInvalidMsg("format must be %q or %q, got %q", ExplainFormatJSON, ExplainFormatText, format)
+	httpReq := anyReq.(*ExplainDQLReq)
+	if err := httpReq.checkEnvelope(); err != nil {
 		HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error()})
 		return nil, err
 	}
-	req, _, err := h.buildSearchRequest(ctx, c, &httpReq.SearchReqV2, dbName)
+	// Inside search, a bind error is reported as wrapperPost reports it for
+	// /entities/search.
+	if bindErr := httpReq.searchErr; bindErr != nil {
+		err := merr.ErrIncorrectParameterFormat
+		if _, ok := bindErr.(validator.ValidationErrors); ok {
+			err = merr.ErrMissingRequiredParameters
+		}
+		HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error() + ", error: " + bindErr.Error()})
+		return nil, err
+	}
+	req, _, err := h.buildSearchRequest(ctx, c, httpReq.Search, httpReq.searchBody, dbName)
 	if err != nil {
 		return nil, err
 	}
@@ -2607,7 +2622,7 @@ func (h *HandlersV2) explain(ctx context.Context, c *gin.Context, anyReq any, db
 	// segment is the route's routeToMethod tag. The forward interceptor
 	// matches the DML/DQL RPC names exactly; with the Search name it would
 	// run a real search on a legacy proxy in standalone mode.
-	resp, err := h.wrapperProxy(ctx, c, req, h.checkAuth, false, "/milvus.proto.milvus.MilvusService/ExplainSearch", func(reqCtx context.Context, req any) (interface{}, error) {
+	resp, err := h.wrapperProxyWithLimit(ctx, c, req, h.checkAuth, false, "/milvus.proto.milvus.MilvusService/ExplainSearch", true, h.proxy, func(reqCtx context.Context, req any) (interface{}, error) {
 		explainer, ok := h.proxy.(searchExplainer)
 		if !ok {
 			return nil, merr.Wrap(merr.ErrServiceUnimplemented, "explain is only served by the proxy that hosts this REST server")
@@ -2624,14 +2639,15 @@ func (h *HandlersV2) explain(ctx context.Context, c *gin.Context, anyReq any, db
 		return resp, err
 	}
 	// A hook that mocks search requests by type answers with search results,
-	// since the request type is the one search uses.
+	// since the request type is the one search uses; it may also return a
+	// typed nil.
 	explanation, ok := resp.(*planparserv2.PlanExplanation)
-	if !ok {
-		err := merr.WrapErrServiceInternalMsg("explain got a %T instead of a plan explanation", resp)
+	if !ok || explanation == nil {
+		err := merr.WrapErrServiceInternalMsg("explain got no plan explanation (response type %T)", resp)
 		HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error()})
 		return merr.Status(err), err
 	}
-	if format == ExplainFormatText {
+	if httpReq.Format == ExplainFormatText {
 		HTTPReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(nil), HTTPReturnData: explanation.Text()})
 		return resp, nil
 	}

@@ -67,7 +67,7 @@ const (
 	AdvancedSearchAction = "advanced_search"
 	CancelAction         = "cancel"
 	HybridSearchAction   = "hybrid_search"
-	ExplainAction        = "explain"
+	ExplainDQLAction     = "explain_dql"
 
 	UpdatePasswordAction            = "update_password"
 	GrantRoleAction                 = "grant_role"
