@@ -81,7 +81,6 @@ func (t *Search) Execute(manager *segments.Manager, selected []segments.Segment)
 
 	tr := timerecord.NewTimeRecorderWithTrace(t.ctx, "SearchTask")
 
-	req := t.req
 	prepareTimer := taskSearchPrepare.Begin()
 	defer func() { prepareTimer.End(retErr) }()
 	prepareStart := time.Now()
