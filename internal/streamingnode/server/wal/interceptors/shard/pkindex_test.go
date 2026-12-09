@@ -683,10 +683,14 @@ func TestPKIndexWaitRequiredAndClosedMapping(t *testing.T) {
 }
 
 type failingProbeEngine struct {
-	err error
+	err        error
+	onMultiGet func()
 }
 
 func (e failingProbeEngine) MultiGet(context.Context, [][]byte) ([][]byte, error) {
+	if e.onMultiGet != nil {
+		e.onMultiGet()
+	}
 	return nil, e.err
 }
 
@@ -748,20 +752,27 @@ func TestPKIndexAcquireErrorClassification(t *testing.T) {
 		})
 	}
 
-	t.Run("canceled context propagates ctx.Err", func(t *testing.T) {
+	t.Run("canceled context during Decide propagates ctx.Err", func(t *testing.T) {
 		const vch = "p_err_class_cancel_v0"
 		impl, lookup, _ := newPKTestShardInterceptor(t, "", 0)
-		dec := dedup.New(vch, failingProbeEngine{err: context.Canceled}, dedup.Config{})
+		ctx, cancel := context.WithCancel(context.Background())
+		var multiGetCalled atomic.Bool
+		dec := dedup.New(vch, failingProbeEngine{
+			err: errors.New("probe interrupted by cancellation"),
+			onMultiGet: func() {
+				multiGetCalled.Store(true)
+				cancel()
+			},
+		}, dedup.Config{})
 		t.Cleanup(dec.Close)
 		lookup.mu.Lock()
 		lookup.targets[vch] = interceptors.PKIndexTarget{Decider: dec, PKDataType: schemapb.DataType_Int64}
 		lookup.mu.Unlock()
 
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
 		msg := newPKTestInsertV2(vch, 1, 10, []int64{1}, nil)
 		_, _, err := impl.pkIndex.Acquire(ctx, msg)
 		require.Error(t, err)
+		assert.True(t, multiGetCalled.Load(), "Decide/MultiGet must run before ctx cancellation is observed")
 		assert.True(t, status.IsCanceled(err))
 	})
 }

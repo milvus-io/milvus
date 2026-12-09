@@ -251,7 +251,12 @@ func buildDeleteEffectsPayload(ctx context.Context, src, dst *messageImpl, isUps
 	if err != nil {
 		return 0, 0, err
 	}
-	payload := make([]byte, 0, len(raw))
+	primaryKeys := projection.GetRows().GetPrimaryKeys()
+	suffix, err := proto.Marshal(&UpsertMessageBody{DeleteEffects: fastpb.CompactDeleteEffects(primaryKeys, effects)})
+	if err != nil {
+		return 0, 0, err
+	}
+	payload := make([]byte, 0, len(raw)+len(suffix))
 	if err := upsertWireFields(raw, func(number protowire.Number, _ protowire.Type, encoded, _ []byte) error {
 		// InsertMessageBody and UpsertMessageBody only share field 1 (rows); field 3
 		// on UpsertMessageBody is partial_update_cas. For Insert V2 -> Upsert V2,
@@ -264,11 +269,6 @@ func buildDeleteEffectsPayload(ctx context.Context, src, dst *messageImpl, isUps
 		return nil
 	}); err != nil {
 		return 0, 0, errors.Wrap(ErrMalformedBody, err.Error())
-	}
-	primaryKeys := projection.GetRows().GetPrimaryKeys()
-	suffix, err := proto.Marshal(&UpsertMessageBody{DeleteEffects: fastpb.CompactDeleteEffects(primaryKeys, effects)})
-	if err != nil {
-		return 0, 0, err
 	}
 	payload = append(payload, suffix...)
 	if err := dst.replaceUpsertPayload(payload); err != nil {
