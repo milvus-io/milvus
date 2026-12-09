@@ -2,7 +2,7 @@
 
 - **Created:** 2026-11-16
 - **Author(s):** @czs007
-- **Status:** Draft for discussion. Steps 1–7 of the implementation sequence are implemented in draft PR [#55950](https://github.com/milvus-io/milvus/pull/55950); steps 8 (`having`) and 9 (element offsets) are not implemented
+- **Status:** Draft for discussion. Steps 1–7 of the implementation sequence are implemented in draft PR [#55950](https://github.com/milvus-io/milvus/pull/55950); step 8 (`having`) is not implemented; step 9 (element offsets) is implemented and tested on a local branch, with no PR yet
 - **Component:** Parser / Proxy / QueryNode / SDK
 - **Related Issues:** [#50923](https://github.com/milvus-io/milvus/issues/50923), [#55091](https://github.com/milvus-io/milvus/issues/55091)
 - **Related Design:** [#55119](https://github.com/milvus-io/milvus/pull/55119) (Boost scoring in Query)
@@ -280,7 +280,9 @@ Rules:
   different columns. With the rule, a field name denotes the same column in
   every clause. Two costs follow: when a field is later added under a name
   that a request uses as an alias, that request fails and needs another
-  alias; and once expressions exist, `price * 0.8 AS price` must be written
+  alias (the error is returned before execution, never a result with an
+  unclear meaning, and an alias with a prefix of the application, such as
+  `out_title`, makes such a clash less likely); and once expressions exist, `price * 0.8 AS price` must be written
   with a new name such as `price * 0.8 AS sale_price`. The rule can be
   relaxed later without affecting any accepted request; tightening it later
   would break accepted requests.
@@ -350,9 +352,10 @@ Rules:
   collection with a struct array field the alias `offset` is therefore
   rejected, in Search and in Query. Only such a collection returns
   element-level results. The rule is decided per collection rather than per
-  request because segcore decides whether a request is element-level from the
-  vector field type, the placeholder type and where `element_filter` appears;
-  repeating that decision in the proxy would risk disagreeing with segcore.
+  request: aliases are checked before the plan is built and the query
+  vectors are parsed, when it is not yet known whether the request is
+  element-level, and a per-collection rule makes an alias either valid or
+  invalid in every request of the collection.
   In a collection without a struct array field no `offset` key is returned
   and the alias `offset` is accepted. The `offset` key is unconditional: a
   request cannot control it. "Element-level requests: element offsets"
@@ -711,17 +714,24 @@ element-level fails when it names one of these columns:
 | Element-level Query | `$element_offsets` available |
 | Any other Search or Query, including aggregation | error |
 
-Whether a request is element-level is decided by segcore (see "Names and
-scopes" for why). The errors of rows 1, 2 and 4 are therefore raised by
-segcore: it fails a request whose plan carries the projection item when the
-request is not element-level. Segcore already has that decision at execution
-time, as `placeholder.element_level_` for Search
-(`query/ExecPlanNodeVisitor.cpp:515`) and `bitset_is_element_level()` for
-Query (`:350`). The decision exists without any hit, so the error does not
-depend on whether the result is empty. Row 3 is rejected by the proxy before
-execution: every sub-request is element-level for segcore, and only the
-proxy knows that the results will be collapsed to rows (`hybridElementLevel`,
-`task_search.go:929`).
+All of these errors are raised by the proxy before execution, so they depend
+neither on whether there is a hit nor on whether the collection holds data.
+The proxy decides whether a request is element-level by the two conditions
+segcore uses:
+
+- **Search**: `anns_field` is a vector sub-field of a struct array, and the
+  query vector is a single vector rather than an embedding list. The proxy
+  decides in `classifyHybridSubSearch` (`struct_hybrid_search.go:189`), which
+  hybrid search already uses to tell its sub-requests apart; segcore decides
+  when it parses the query vectors (`query/Plan.cpp:151`).
+- **Query**: the outermost filter expression is `element_filter`. The proxy
+  looks at the plan it built (`plan.query.predicates` is an
+  `ElementFilterExpr`); segcore applies the same condition to the same plan
+  (`query/PlanProto.cpp:913`).
+
+Hybrid search uses the proxy's existing `hybridElementLevel`
+(`task_search.go:929`), which is true only when every sub-request is an
+element-level search on the same struct field.
 
 #### Relation to the `offset` key
 
@@ -734,6 +744,9 @@ response is left empty. Clients write the `offset` key from
   longer overwritten.
 - pymilvus Query no longer expands rows per element. One row of data is one
   result, with its offsets in the `$element_offsets` column.
+- `limit` of an element-level Query keeps its meaning: it counts matched
+  elements, not rows. With `limit=7` the offsets of the returned rows add up
+  to 7, and the last row may carry only a part of its matched offsets.
 - REST and pymilvus need no code change. REST returns early when
   `element_indices` is empty (`utils.go:4756`).
 
@@ -755,13 +768,16 @@ carries them to the proxy:
   proxy through `internalpb` (`internal.proto:293`, `query_pipeline.go:208`),
   one list per row.
 
-Two things are added. One is the availability check in segcore described
-above. The other is in the last step of the proxy's result handling: convert
+All changes are in the proxy; segcore and the protocol are unchanged. Besides
+the availability check above, one step is added at the end of the proxy's
+result handling: convert
 the final `element_indices` into a column, put it into `fields_data` under
 the projection item's ID and output name, and clear `element_indices`. The
 column is Int64 in Search and an array with Int64 elements in Query. Because
 this is the last step, requests with a requery, `order_by` or group-by need
-nothing extra: the column arrives the way `element_indices` arrives.
+nothing extra: the column arrives the way `element_indices` arrives. The conversion checks
+that the number of offsets equals the number of result rows and fails the
+request otherwise.
 
 ## HAVING
 
@@ -1354,10 +1370,10 @@ it, but no writer was found in this repository. This design does not use it.
    operator in the aggregation pipelines; no limit below the proxy when
    `having` is present. SDK and REST parameter.
 9. Element offsets: the `$element_offset` and `$element_offsets` tokens;
-   segcore rejects them in a request that is not element-level; the proxy
-   converts `element_indices` into a column in the last result step and
-   clears the field; hybrid search that is not same-struct element-level is
-   rejected at the proxy. Element offsets need no SDK or REST change. The
+   the proxy rejects them before execution in a request that is not
+   element-level, converts `element_indices` into a column in the last
+   result step and clears the field. Proxy only: no segcore, protocol, SDK
+   or REST change for the element offsets. The
    same step adds one rule to the REST gateway: no `distance` key when a
    Search request names `$score` or `$distance`.
 
@@ -1368,7 +1384,8 @@ Steps 2–9 are independently shippable.
 Steps 1–7 are implemented and were tested on development builds (x86-64 and
 arm64) with unit tests and end-to-end cases written from the list below. Not
 run: a mixed-version cluster and a deployment with several QueryNodes. The
-HAVING and element-offset cases (steps 8 and 9) have not been run.
+HAVING cases (step 8) have not been run. The element-offset cases (step 9)
+were run on a local branch as unit tests and end-to-end cases.
 
 - **Aggregates in the grammar.** Every form accepted by the current regex:
   each of the five functions, mixed case, spaces inside and around the
