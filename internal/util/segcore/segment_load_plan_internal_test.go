@@ -106,6 +106,7 @@ func TestPreparedPlanNativeResourceProfile(t *testing.T) {
 		plan, err := PrepareSegmentLoadPlan(context.Background(), segment, schema, 0, info, true)
 		require.NoError(t, err)
 		require.False(t, plan.HasIndexLoads)
+		require.Equal(t, tiered == "false", plan.NativeCostsReserved)
 		require.EqualValues(t, 80, plan.NativeAdded.MemoryBytes)
 		require.EqualValues(t, 80, plan.NativeOverhead.MemoryBytes)
 		require.EqualValues(t, 80, plan.Loaded.MemoryBytes)

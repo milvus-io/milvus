@@ -498,8 +498,7 @@ func gpuIndexRequiresGpu(indexParams []*commonpb.KeyValuePair) bool {
 
 // PreparedLoadingResource applies the existing Go policy and ancillary costs
 // to a native plan estimate. GPU checks are supplied separately by the loader.
-func PreparedLoadingResource(schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo, added, overhead SegmentResourceUsage, timestamp, interim uint64, mmapCount int) SegmentResourceUsage {
-	options := DefaultSegmentLoadingEstimateOptions()
+func PreparedLoadingResource(schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo, added, overhead SegmentResourceUsage, timestamp, interim uint64, mmapCount int, options SegmentLoadingEstimateOptions) SegmentResourceUsage {
 	usage := estimateSegmentLoadingExtras(schema, info, options, timestamp, interim)
 	if !options.TieredEvictionEnabled {
 		usage.MemoryBytes += added.MemoryBytes + overhead.MemoryBytes
@@ -511,8 +510,7 @@ func PreparedLoadingResource(schema *schemapb.CollectionSchema, info *querypb.Se
 
 // PreparedNativeLoadingResource reserves one plan's native costs. Go companion
 // work is reserved separately by the QV owner through the entire prepare call.
-func PreparedNativeLoadingResource(added, overhead SegmentResourceUsage, timestamp, interim uint64, mmapCount int) SegmentResourceUsage {
-	options := DefaultSegmentLoadingEstimateOptions()
+func PreparedNativeLoadingResource(added, overhead SegmentResourceUsage, timestamp, interim uint64, mmapCount int, options SegmentLoadingEstimateOptions) SegmentResourceUsage {
 	usage := SegmentResourceUsage{MemoryBytes: timestamp, MmapFieldCount: mmapCount}
 	if !options.TieredEvictionEnabled {
 		usage.MemoryBytes += added.MemoryBytes + overhead.MemoryBytes
