@@ -13,7 +13,7 @@ package server
 
 import (
 	"os"
-	"sync"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -43,13 +43,22 @@ func Test_InitRocksMQ(t *testing.T) {
 }
 
 func Test_InitRocksMQError(t *testing.T) {
-	once = sync.Once{}
-	dir := t.TempDir() + "/"
-	dummyPath := dir + "dummy"
+	CloseRocksMQ()
+	dir := t.TempDir()
+	dummyPath := filepath.Join(dir, "dummy")
 	f, err := os.Create(dummyPath)
-	defer f.Close()
 	assert.NoError(t, err)
+	assert.NoError(t, f.Close())
+
 	err = InitRocksMQ(dummyPath)
 	assert.Error(t, err)
-	assert.Equal(t, err, InitRocksMQ(dummyPath))
+	assert.Nil(t, Rmq)
+
+	// A transient initialization failure must not poison later retries.
+	validPath := filepath.Join(dir, "rdb_retry")
+	assert.NoError(t, InitRocksMQ(validPath))
+	assert.NotNil(t, Rmq)
+	assert.NoError(t, InitRocksMQ(validPath))
+	CloseRocksMQ()
+	assert.Nil(t, Rmq)
 }

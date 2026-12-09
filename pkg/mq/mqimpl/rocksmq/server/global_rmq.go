@@ -25,41 +25,51 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-// Rmq is global rocksmq instance that will be initialized only once
-var Rmq *rocksmq
-
-// Each WAL opener observes the result of the same initialization attempt.
+// Rmq is global rocksmq instance.
 var (
-	once    sync.Once
-	initErr error
+	Rmq   *rocksmq
+	rmqMu sync.Mutex
 )
 
-// InitRocksMQ init global rocksmq single instance
+// InitRocksMQ initializes the global rocksmq single instance.
+// Only a successful initialization is cached so transient failures can be retried.
 func InitRocksMQ(path string) error {
-	once.Do(func() {
-		mlog.Debug(context.TODO(), "initializing global rmq", mlog.String("path", path))
-		var fi os.FileInfo
-		fi, initErr = os.Stat(path)
-		if os.IsNotExist(initErr) {
-			initErr = os.MkdirAll(path, os.ModePerm)
-			if initErr != nil {
-				return
-			}
-		} else if initErr != nil {
-			return
-		} else if !fi.IsDir() {
-			initErr = merr.WrapErrServiceInternal("can't create a directory because there exists a file with the same name")
-			return
+	rmqMu.Lock()
+	defer rmqMu.Unlock()
+	if Rmq != nil {
+		return nil
+	}
+
+	mlog.Debug(context.TODO(), "initializing global rmq", mlog.String("path", path))
+	fi, err := os.Stat(path)
+	if os.IsNotExist(err) {
+		if err = os.MkdirAll(path, os.ModePerm); err != nil {
+			return err
 		}
-		Rmq, initErr = NewRocksMQ(path)
-	})
-	return initErr
+	} else if err != nil {
+		return err
+	} else if !fi.IsDir() {
+		return merr.WrapErrServiceInternal("can't create a directory because there exists a file with the same name")
+	}
+
+	rmq, err := NewRocksMQ(path)
+	if err != nil {
+		return err
+	}
+	Rmq = rmq
+	return nil
 }
 
-// CloseRocksMQ is used to close global rocksmq
+// CloseRocksMQ is used to close global rocksmq.
 func CloseRocksMQ() {
+	rmqMu.Lock()
+	defer rmqMu.Unlock()
+
 	mlog.Debug(context.TODO(), "Close Rocksmq!")
-	if Rmq != nil && Rmq.store != nil {
-		Rmq.Close()
+	if Rmq != nil {
+		if Rmq.store != nil {
+			Rmq.Close()
+		}
+		Rmq = nil
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/mq/msgstream"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -70,6 +71,7 @@ func (f *DefaultFactory) Init(params *paramtable.ComponentParam) {
 
 	// Publish the selected backend for observability. RocksMQ is opened by its WAL builder.
 	mqType := mustSelectMQType(f.standAlone, params.MQCfg.Type.GetValue(), mqEnable{params.RocksmqEnable(), params.PulsarEnable(), params.KafkaEnable(), params.WoodpeckerEnable()})
+	mlog.Info(context.TODO(), "try to init mq", mlog.Bool("standalone", f.standAlone), mlog.String("mqType", mqType))
 	metrics.RegisterMQType(mqType)
 }
 

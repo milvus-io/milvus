@@ -12,6 +12,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/registry"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func TestRegistry(t *testing.T) {
@@ -40,4 +41,18 @@ func TestWAL(t *testing.T) {
 		path.SwapTempValue(old)
 	})
 	walimpls.NewWALImplsTestFramework(t, 1000, &builderImpl{}).Run()
+}
+
+func TestBuilderRejectsNonStandaloneRole(t *testing.T) {
+	paramtable.Init()
+	prevRole := paramtable.GetRole()
+	paramtable.SetRole(typeutil.StreamingNodeRole)
+	t.Cleanup(func() {
+		paramtable.SetRole(prevRole)
+	})
+
+	opener, err := (&builderImpl{}).Build()
+	assert.Error(t, err)
+	assert.Nil(t, opener)
+	assert.Nil(t, server.Rmq)
 }
