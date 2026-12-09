@@ -41,6 +41,67 @@ func BuildMergedRetrieveResults(results []*internalpb.RetrieveResults, rows []Ro
 	return buildMergedRetrieveResults(results, rows, schema)
 }
 
+// RangeSliceRetrieveResults extracts a contiguous row range [start, end) using zero-copy sub-slicing.
+func RangeSliceRetrieveResults(result *internalpb.RetrieveResults, start, end int) (*internalpb.RetrieveResults, error) {
+	return rangeSliceRetrieveResults(result, start, end)
+}
+
+// ClearRetrieveResultPayloadPointers zeroes pointer-bearing slice entries in a
+// sent Query Chunk so Go GC can reclaim sent strings, JSON, bytes, and nested
+// payloads while the worker waits on stream backpressure. Call only after the
+// Chunk has been serialized (e.g., after gRPC Send returns).
+func ClearRetrieveResultPayloadPointers(result *internalpb.RetrieveResults) {
+	if result == nil {
+		return
+	}
+	if ids := result.GetIds().GetStrId(); ids != nil {
+		clear(ids.Data)
+	}
+	clear(result.ElementIndices)
+	for _, fd := range result.GetFieldsData() {
+		clearFieldDataPayloadPointers(fd)
+	}
+	for _, fd := range result.GetComputedResults() {
+		clearFieldDataPayloadPointers(fd)
+	}
+}
+
+func clearFieldDataPayloadPointers(fd *schemapb.FieldData) {
+	if fd == nil {
+		return
+	}
+	switch field := fd.GetField().(type) {
+	case *schemapb.FieldData_Scalars:
+		switch data := field.Scalars.GetData().(type) {
+		case *schemapb.ScalarField_StringData:
+			clear(data.StringData.Data)
+		case *schemapb.ScalarField_BytesData:
+			clear(data.BytesData.Data)
+		case *schemapb.ScalarField_JsonData:
+			clear(data.JsonData.Data)
+		case *schemapb.ScalarField_ArrayData:
+			clear(data.ArrayData.Data)
+		case *schemapb.ScalarField_GeometryData:
+			clear(data.GeometryData.Data)
+		case *schemapb.ScalarField_GeometryWktData:
+			clear(data.GeometryWktData.Data)
+		case *schemapb.ScalarField_MolData:
+			clear(data.MolData.Data)
+		}
+	case *schemapb.FieldData_Vectors:
+		switch data := field.Vectors.GetData().(type) {
+		case *schemapb.VectorField_SparseFloatVector:
+			clear(data.SparseFloatVector.Contents)
+		case *schemapb.VectorField_VectorArray:
+			clear(data.VectorArray.Data)
+		}
+	case *schemapb.FieldData_StructArrays:
+		for _, subFd := range field.StructArrays.GetFields() {
+			clearFieldDataPayloadPointers(subFd)
+		}
+	}
+}
+
 // PrepareComputedResults validates incoming computed columns and returns empty typed columns.
 func PrepareComputedResults(results []*internalpb.RetrieveResults) ([]*schemapb.FieldData, error) {
 	return prepareComputedResults(results)

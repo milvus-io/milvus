@@ -922,10 +922,7 @@ func (s *failingQueryServerStream) Send(*viewpb.QueryOnViewStreamResponse) error
 func TestViewStreamPreservesSendErrorAndStopsSplitting(t *testing.T) {
 	sendErr := status.Error(codes.Canceled, "client stopped reading")
 	t.Run("search_send_error", func(t *testing.T) {
-		server := NewServer(
-			&streamTestProvider{searchTasks: &streamTestSearchTasks{tasks: []SearchSegmentTask{struct{}{}}}},
-			&streamTestScheduler{result: streamTestResult()},
-		)
+		server := (&streamWorker{result: streamTestResult()}).framework()
 		req := streamTestRequest()
 		req.StreamChunkBytes = 1
 		stream := &failingSearchServerStream{ctx: context.Background(), req: req, sendErr: sendErr}
@@ -934,10 +931,7 @@ func TestViewStreamPreservesSendErrorAndStopsSplitting(t *testing.T) {
 		require.Equal(t, 1, stream.sent)
 	})
 	t.Run("search_split_error", func(t *testing.T) {
-		server := NewServer(
-			&streamTestProvider{searchTasks: &streamTestSearchTasks{tasks: []SearchSegmentTask{struct{}{}}}},
-			&streamTestScheduler{result: streamTestResult()},
-		)
+		server := (&streamWorker{result: streamTestResult()}).framework()
 		req := streamTestRequest()
 		req.StreamChunkBytes = 0
 		stream := &failingSearchServerStream{ctx: context.Background(), req: req}
@@ -956,10 +950,7 @@ func TestViewStreamPreservesSendErrorAndStopsSplitting(t *testing.T) {
 				}},
 			}},
 		}
-		server := NewServer(
-			&streamTestProvider{queryTasks: &streamTestQueryTasks{tasks: []QuerySegmentTask{struct{}{}}}},
-			&streamTestScheduler{queryResult: result},
-		)
+		server := (&streamWorker{queryResult: result}).framework()
 		req := &viewpb.QueryOnViewRequest{
 			LegacyReq:        &internalpb.RetrieveRequest{CollectionID: 10, Limit: 3},
 			ShardId:          streamTestRequest().GetShardId(),
@@ -973,10 +964,7 @@ func TestViewStreamPreservesSendErrorAndStopsSplitting(t *testing.T) {
 		require.Equal(t, 1, stream.sent)
 	})
 	t.Run("query_split_error", func(t *testing.T) {
-		server := NewServer(
-			&streamTestProvider{queryTasks: &streamTestQueryTasks{tasks: []QuerySegmentTask{struct{}{}}}},
-			&streamTestScheduler{queryResult: &internalpb.RetrieveResults{Status: merr.Success()}},
-		)
+		server := (&streamWorker{queryResult: &internalpb.RetrieveResults{Status: merr.Success()}}).framework()
 		req := &viewpb.QueryOnViewRequest{
 			LegacyReq:        &internalpb.RetrieveRequest{CollectionID: 10, Limit: 3},
 			ShardId:          streamTestRequest().GetShardId(),
@@ -989,4 +977,46 @@ func TestViewStreamPreservesSendErrorAndStopsSplitting(t *testing.T) {
 		require.Equal(t, codes.Internal, status.Code(err))
 		require.Zero(t, stream.sent)
 	})
+}
+
+func TestQueryOnViewStreamClearsSentPayloadPointers(t *testing.T) {
+	ids := []string{"pk-0", "pk-1", "pk-2"}
+	vals := []string{"val-0", "val-1", "val-2"}
+	owned := &internalpb.RetrieveResults{
+		Status: merr.Success(),
+		Ids:    &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: ids}}},
+		FieldsData: []*schemapb.FieldData{{
+			Type: schemapb.DataType_VarChar, FieldId: 101,
+			Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+				Data: &schemapb.ScalarField_StringData{StringData: &schemapb.StringArray{Data: vals}},
+			}},
+		}},
+	}
+	server := (&streamWorker{queryResult: owned}).framework()
+	client, cleanup := startSearchStreamTestServer(t, server)
+	defer cleanup()
+
+	stream, err := reduce.NewQueryGRPCReduceStream(t.Context(), client, &viewpb.QueryOnViewRequest{
+		LegacyReq:        &internalpb.RetrieveRequest{CollectionID: 10, Limit: 3},
+		ShardId:          streamTestRequest().GetShardId(),
+		Version:          streamTestRequest().GetVersion(),
+		Mvcc:             streamTestRequest().GetMvcc(),
+		StreamChunkBytes: 1,
+	})
+	require.NoError(t, err)
+	var gotIDs, gotVals []string
+	for {
+		chunk, recvErr := stream.Recv()
+		if errors.Is(recvErr, io.EOF) {
+			break
+		}
+		require.NoError(t, recvErr)
+		gotIDs = append(gotIDs, chunk.GetIds().GetStrId().GetData()...)
+		gotVals = append(gotVals, chunk.GetFieldsData()[0].GetScalars().GetStringData().GetData()...)
+	}
+	require.NoError(t, stream.Close())
+	require.Equal(t, []string{"pk-0", "pk-1", "pk-2"}, gotIDs)
+	require.Equal(t, []string{"val-0", "val-1", "val-2"}, gotVals)
+	require.Equal(t, []string{"", "", ""}, ids)
+	require.Equal(t, []string{"", "", ""}, vals)
 }
