@@ -1140,6 +1140,7 @@ func (t *QueryTask) executeWorkload(ctx context.Context, exec shardclient.Execut
 		Nq:             1,
 		Exec:           exec,
 		PreferredNodes: t.preferredNodes,
+		ReadOnly:       true,
 	}
 	if NamespacePartitionKeyModeEnabled(t.schema.CollectionSchema) && t.request.Namespace != nil {
 		channelNames, err := t.chMgr.GetVChannels(t.CollectionID)
