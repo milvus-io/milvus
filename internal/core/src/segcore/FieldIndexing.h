@@ -320,6 +320,11 @@ class VectorFieldIndexing : public FieldIndexing {
         return state_.load(std::memory_order_acquire);
     }
 
+    int64_t
+    get_async_pending_upto_for_test() const {
+        return pending_upto_.load(std::memory_order_acquire);
+    }
+
     bool
     is_async_build_enabled() const {
         return async_build_enabled_;

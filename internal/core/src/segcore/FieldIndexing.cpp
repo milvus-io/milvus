@@ -823,10 +823,10 @@ VectorFieldIndexing::AppendSegmentIndexSparseProto(
     }
 
     std::lock_guard<std::mutex> lock(append_mutex_);
-    const int64_t contiguous_end =
-        RecordAsyncRawRangeLocked(reserved_offset, size, new_data_dim);
     switch (state_.load(std::memory_order_relaxed)) {
         case GrowingIndexState::kNotBuilt: {
+            const int64_t contiguous_end =
+                RecordAsyncRawRangeLocked(reserved_offset, size, new_data_dim);
             const int64_t valid_ready =
                 field_raw_data->is_mapping_storage()
                     ? PhysicalTarget(field_raw_data, contiguous_end)
@@ -838,6 +838,7 @@ VectorFieldIndexing::AppendSegmentIndexSparseProto(
             break;
         }
         case GrowingIndexState::kBuilding:
+            RecordAsyncRawRangeLocked(reserved_offset, size, new_data_dim);
             break;
         case GrowingIndexState::kSynced: {
             auto rows = SparseBytesToRows(
@@ -895,10 +896,10 @@ VectorFieldIndexing::AppendSegmentIndexSparse(int64_t reserved_offset,
     // index -- later kSynced batches would then compute a negative source
     // offset in AddBatchSparse (out-of-bounds read). See spec §4.2.
     std::lock_guard<std::mutex> lock(append_mutex_);
-    const int64_t contiguous_end =
-        RecordAsyncRawRangeLocked(reserved_offset, size, new_data_dim);
     switch (state_.load(std::memory_order_relaxed)) {
         case GrowingIndexState::kNotBuilt: {
+            const int64_t contiguous_end =
+                RecordAsyncRawRangeLocked(reserved_offset, size, new_data_dim);
             const int64_t valid_ready =
                 field_raw_data->is_mapping_storage()
                     ? PhysicalTarget(field_raw_data, contiguous_end)
@@ -910,6 +911,7 @@ VectorFieldIndexing::AppendSegmentIndexSparse(int64_t reserved_offset,
             break;
         }
         case GrowingIndexState::kBuilding:
+            RecordAsyncRawRangeLocked(reserved_offset, size, new_data_dim);
             break;
         case GrowingIndexState::kSynced:
             AddBatchSparse(reserved_offset,
@@ -957,10 +959,10 @@ VectorFieldIndexing::AppendSegmentIndexDense(int64_t reserved_offset,
     // Async path; see the note in AppendSegmentIndexSparse for why state_ must
     // be read and acted on inside append_mutex_.
     std::lock_guard<std::mutex> lock(append_mutex_);
-    const int64_t contiguous_end =
-        RecordAsyncRawRangeLocked(reserved_offset, size, /*new_data_dim=*/0);
     switch (state_.load(std::memory_order_relaxed)) {
         case GrowingIndexState::kNotBuilt: {
+            const int64_t contiguous_end = RecordAsyncRawRangeLocked(
+                reserved_offset, size, /*new_data_dim=*/0);
             const int64_t valid_ready =
                 field_raw_data->is_mapping_storage()
                     ? PhysicalTarget(field_raw_data, contiguous_end)
@@ -972,6 +974,8 @@ VectorFieldIndexing::AppendSegmentIndexDense(int64_t reserved_offset,
             break;
         }
         case GrowingIndexState::kBuilding:
+            RecordAsyncRawRangeLocked(
+                reserved_offset, size, /*new_data_dim=*/0);
             break;
         case GrowingIndexState::kSynced:
             AddBatchDense(reserved_offset, size, field_raw_data, data_source);

@@ -4191,3 +4191,102 @@ TEST(GrowingIndexAsyncBuildTest, LargeGapDoesNotForceLockedFinalize) {
     EXPECT_EQ(probe_sr->seg_offsets_[0], trigger_batch + probe_row);
     EXPECT_NEAR(probe_sr->distances_[0], 0.0f, 1e-5);
 }
+
+TEST(GrowingIndexAsyncBuildTest,
+     TerminalStatesStopMaintainingCatchupWatermarks) {
+    auto& config = SegcoreConfig::default_config();
+    ScopedSegcoreConfigRestore config_restore(config);
+    ScopedAsyncGrowingBuild async_build(config, true);
+    ApplyAsyncBuildConfig(config);
+
+    // 1. Dense kSynced: post-publication appends skip RecordAsyncRawRangeLocked.
+    {
+        auto fixture =
+            MakeAsyncBuildFixture(DataType::VECTOR_FLOAT,
+                                  knowhere::IndexEnum::INDEX_FAISS_IVFFLAT,
+                                  knowhere::metric::L2,
+                                  /*nullable=*/false);
+        auto segment = CreateGrowingSegment(fixture.schema, fixture.meta);
+        auto* impl = dynamic_cast<SegmentGrowingImpl*>(segment.get());
+        ASSERT_NE(impl, nullptr);
+
+        InsertAsyncBatch(segment.get(), fixture.schema, 25000, 11);
+        ASSERT_TRUE(WaitSynced(impl, fixture.vec, /*timeout_ms=*/60000));
+        const auto& vec_idx =
+            impl->get_indexing_record().get_vec_field_indexing(fixture.vec);
+        const int64_t watermark_at_publish =
+            vec_idx.get_async_pending_upto_for_test();
+        EXPECT_EQ(watermark_at_publish, 25000);
+
+        InsertAsyncBatch(segment.get(), fixture.schema, 2000, 22);
+        EXPECT_EQ(vec_idx.get_async_pending_upto_for_test(),
+                  watermark_at_publish);
+        EXPECT_EQ(IndexedRowCount(impl, fixture.vec), 27000);
+    }
+
+    // 2. Sparse proto + FieldData load in kSynced: both sparse entry points
+    // stop advancing catch-up watermarks after publication.
+    {
+        auto fixture = MakeAsyncBuildFixture(
+            DataType::VECTOR_SPARSE_U32_F32,
+            knowhere::IndexEnum::INDEX_SPARSE_INVERTED_INDEX,
+            knowhere::metric::IP,
+            /*nullable=*/false);
+        auto segment = CreateGrowingSegment(fixture.schema, fixture.meta);
+        auto* impl = dynamic_cast<SegmentGrowingImpl*>(segment.get());
+        ASSERT_NE(impl, nullptr);
+
+        InsertAsyncBatch(segment.get(), fixture.schema, 25000, 33);
+        ASSERT_TRUE(WaitSynced(impl, fixture.vec, /*timeout_ms=*/60000));
+        const auto& vec_idx =
+            impl->get_indexing_record().get_vec_field_indexing(fixture.vec);
+        const int64_t watermark_at_publish =
+            vec_idx.get_async_pending_upto_for_test();
+        EXPECT_EQ(watermark_at_publish, 25000);
+
+        // AppendSegmentIndexSparseProto path (Insert)
+        InsertAsyncBatch(segment.get(), fixture.schema, 1500, 44);
+        EXPECT_EQ(vec_idx.get_async_pending_upto_for_test(),
+                  watermark_at_publish);
+        EXPECT_EQ(IndexedRowCount(impl, fixture.vec), 26500);
+    }
+
+    // 3. kDisabled: post-failure appends also skip catch-up watermark updates.
+    {
+        ScopedBuildHook fail_hook(
+            [](VectorFieldIndexing::GrowingBuildPhase phase) {
+                if (phase ==
+                    VectorFieldIndexing::GrowingBuildPhase::kBeforeBuild) {
+                    throw std::runtime_error("injected build failure");
+                }
+            });
+        auto fixture =
+            MakeAsyncBuildFixture(DataType::VECTOR_FLOAT,
+                                  knowhere::IndexEnum::INDEX_FAISS_IVFFLAT,
+                                  knowhere::metric::L2,
+                                  /*nullable=*/false);
+        auto segment = CreateGrowingSegment(fixture.schema, fixture.meta);
+        auto* impl = dynamic_cast<SegmentGrowingImpl*>(segment.get());
+        ASSERT_NE(impl, nullptr);
+
+        InsertAsyncBatch(segment.get(), fixture.schema, 25000, 55);
+        const auto& vec_idx =
+            impl->get_indexing_record().get_vec_field_indexing(fixture.vec);
+        for (int waited = 0;
+             waited < 30000 &&
+             vec_idx.get_growing_index_state() !=
+                 VectorFieldIndexing::GrowingIndexState::kDisabled;
+             waited += 5) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        ASSERT_EQ(vec_idx.get_growing_index_state(),
+                  VectorFieldIndexing::GrowingIndexState::kDisabled);
+        const int64_t watermark_at_disable =
+            vec_idx.get_async_pending_upto_for_test();
+
+        InsertAsyncBatch(segment.get(), fixture.schema, 2000, 66);
+        EXPECT_EQ(vec_idx.get_async_pending_upto_for_test(),
+                  watermark_at_disable);
+        EXPECT_EQ(segment->get_row_count(), 27000);
+    }
+}
