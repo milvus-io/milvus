@@ -521,20 +521,21 @@ KnowhereGrowingVectorIndex<T>::~KnowhereGrowingVectorIndex() {
 }
 
 template <typename T>
-void
+std::optional<KnowhereEngine>
 KnowhereGrowingVectorIndex<T>::DisableAsyncBuild(const char* reason,
                                                  AsyncBuildFailure kind) {
     if (async_disabled_) {
-        return;
+        return std::nullopt;
     }
     // Reclamation and metrics run after publication. An exception there
     // must never discard an engine that already has readers.
     if (built_) {
         LOG_WARN("async growing index post-publication work failed: {}",
                  reason);
-        return;
+        return std::nullopt;
     }
     async_disabled_ = true;
+    auto retired = std::move(engine_);
     engine_.reset();
     // Diagnostics are best effort once raw fallback has been selected.
     try {
@@ -549,6 +550,7 @@ KnowhereGrowingVectorIndex<T>::DisableAsyncBuild(const char* reason,
                  reason);
     } catch (...) {
     }
+    return retired;
 }
 
 template <typename T>
@@ -578,11 +580,17 @@ KnowhereGrowingVectorIndex<T>::StartAsyncBuild() {
                 try {
                     BuildAndCatchUp();
                 } catch (const std::exception& e) {
-                    std::lock_guard lock(writer_mutex_);
-                    DisableAsyncBuild(e.what());
+                    std::optional<KnowhereEngine> retired;
+                    {
+                        std::lock_guard lock(writer_mutex_);
+                        retired = DisableAsyncBuild(e.what());
+                    }
                 } catch (...) {
-                    std::lock_guard lock(writer_mutex_);
-                    DisableAsyncBuild("unknown build failure");
+                    std::optional<KnowhereEngine> retired;
+                    {
+                        std::lock_guard lock(writer_mutex_);
+                        retired = DisableAsyncBuild("unknown build failure");
+                    }
                 }
             });
         completion_ = build->get_future().share();
@@ -657,9 +665,12 @@ KnowhereGrowingVectorIndex<T>::BuildAndCatchUp() {
         if (logical < target) {
             if (ElapsedMs(catchup_start) >= async_build_.catchup_deadline_ms &&
                 !fits_budget(target - logical, target_physical - physical)) {
-                std::lock_guard lock(writer_mutex_);
-                DisableAsyncBuild("catch-up deadline exceeded",
-                                  AsyncBuildFailure::kDeadline);
+                std::optional<KnowhereEngine> retired;
+                {
+                    std::lock_guard lock(writer_mutex_);
+                    retired = DisableAsyncBuild("catch-up deadline exceeded",
+                                                AsyncBuildFailure::kDeadline);
+                }
                 return;
             }
             // Bound by logical rows as well as vector bytes. In particular,
@@ -667,19 +678,26 @@ KnowhereGrowingVectorIndex<T>::BuildAndCatchUp() {
             // bitmap allocation or unbounded work in the publication lock.
             drain(logical + std::min(target - logical, slice));
             BuildHook(GrowingBuildPhase::kAfterCatchupRound);
+            if (task_->cancelled.load()) {
+                return;
+            }
         }
         BuildHook(GrowingBuildPhase::kBeforeFinalize);
         std::unique_lock lock(writer_mutex_);
+        if (task_->cancelled.load()) {
+            return;
+        }
         const auto gap = accepted_row_end_ - logical;
-        // No newly accepted vector does not mean no work: advancing a
-        // nullable IdMap still materializes and consumes a logical bitmap.
-        // Drain a null-only tail in the next unlocked slice.
+        // Advancing a nullable IdMap still materializes and consumes a logical
+        // bitmap; GrowingIndexCatchupCost budgets logical and physical work
+        // separately, so unsampled or over-budget null tails defer outside the
+        // lock while small sampled null tails can finalize immediately.
         if (gap != 0 &&
-            (accepted_physical_count_ == physical ||
-             !fits_budget(gap, accepted_physical_count_ - physical))) {
+            !fits_budget(gap, accepted_physical_count_ - physical)) {
             if (ElapsedMs(catchup_start) >= async_build_.catchup_deadline_ms) {
-                DisableAsyncBuild("catch-up deadline exceeded",
-                                  AsyncBuildFailure::kDeadline);
+                auto retired = DisableAsyncBuild("catch-up deadline exceeded",
+                                                 AsyncBuildFailure::kDeadline);
+                lock.unlock();
                 return;
             }
             continue;

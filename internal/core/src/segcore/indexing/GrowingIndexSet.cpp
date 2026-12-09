@@ -263,12 +263,16 @@ struct GrowingIndexSet::DeferredColumnRelease {
 
     void
     OnPublished(RawReleaseWindow& window, int64_t covered_end) {
-        std::lock_guard lock(window.mutex);
-        if (column && window.safe_end >= 0 && covered_end >= window.safe_end &&
-            column->num_chunk() > 0) {
-            column->clear();
+        ChunkSnapshot retired;
+        {
+            std::lock_guard lock(window.mutex);
+            if (column && window.safe_end >= 0 &&
+                covered_end >= window.safe_end && column->num_chunk() > 0) {
+                retired = column->acquire_chunks();
+                column->clear();
+            }
+            column = nullptr;
         }
-        column = nullptr;
     }
 };
 
@@ -571,8 +575,11 @@ GrowingIndexSet::PinVectorDataForOffsets(
             it->second.source_backed) {
             return {};
         }
-        it->second.owner->CommitIfNeeded();
         pin = it->second.PinOwnedVectorData(op_ctx);
+        if (!pin) {
+            return {};
+        }
+        it->second.owner->CommitIfNeeded();
     }
     if (pin &&
         std::none_of(offsets.begin(), offsets.end(), [&](int64_t offset) {

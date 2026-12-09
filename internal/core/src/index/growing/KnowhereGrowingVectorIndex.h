@@ -103,7 +103,7 @@ class KnowhereGrowingVectorIndex final
 
     enum class AsyncBuildFailure { kBuild, kDeadline, kSubmit };
 
-    void
+    std::optional<KnowhereEngine>
     DisableAsyncBuild(const char* reason,
                       AsyncBuildFailure kind = AsyncBuildFailure::kBuild);
 

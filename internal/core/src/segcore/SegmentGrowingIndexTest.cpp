@@ -2116,9 +2116,6 @@ TEST(GrowingIndexAsyncBuildTest, OutOfOrderInsertsKeepWatermarkMonotonic) {
                               knowhere::IndexEnum::INDEX_FAISS_IVFFLAT,
                               knowhere::metric::L2,
                               /*nullable=*/false);
-    auto segment = CreateGrowingSegment(fixture.schema, fixture.meta);
-    auto* segment_impl = dynamic_cast<SegmentGrowingImpl*>(segment.get());
-    ASSERT_NE(segment_impl, nullptr);
 
     std::promise<void> parked;
     auto parked_future = parked.get_future();
@@ -2131,7 +2128,10 @@ TEST(GrowingIndexAsyncBuildTest, OutOfOrderInsertsKeepWatermarkMonotonic) {
             }
         }
     });
+    auto segment = CreateGrowingSegment(fixture.schema, fixture.meta);
     ScopedFlagOnExit release_on_exit(release);
+    auto* segment_impl = dynamic_cast<SegmentGrowingImpl*>(segment.get());
+    ASSERT_NE(segment_impl, nullptr);
 
     // Cross the threshold in one batch; the background task parks at
     // kBeforeBuild, freezing the segment in kBuilding.
@@ -3415,15 +3415,35 @@ TEST(GrowingIndexAsyncBuildTest,
         knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR;
     ApplyInterimIndexConfigForTest(interim_config, config);
 
-    std::atomic<bool> at_before_build{false};
+    constexpr int64_t total_rows = 25000;
+    const ConcurrentVector<milvus::FloatVector>* mmap_vec_col = nullptr;
+    float expected_first = 0.0f;
+    float expected_last = 0.0f;
+    std::atomic<bool> at_after_build{false};
     std::atomic<bool> release_build{false};
+    std::atomic<bool> mmap_read_matched{false};
     ScopedBuildHook hook([&](GrowingBuildPhase phase) {
-        if (phase != GrowingBuildPhase::kBeforeBuild) {
+        if (phase != GrowingBuildPhase::kAfterBuild) {
             return;
         }
-        at_before_build.store(true);
+        at_after_build.store(true);
         while (!release_build.load()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        // ~SegmentGrowingImpl()'s destructor body has already run and teardown
+        // is blocked joining this worker; reading the mmap-backed vector chunks
+        // here faults under ASan if mmap_descriptor_ was unregistered early.
+        if (mmap_vec_col != nullptr) {
+            auto chunks = mmap_vec_col->acquire_chunks();
+            const auto* first_row = static_cast<const float*>(
+                mmap_vec_col->get_physical_element(chunks, 0));
+            const auto* last_row = static_cast<const float*>(
+                mmap_vec_col->get_physical_element(chunks, total_rows - 1));
+            if (first_row != nullptr && last_row != nullptr &&
+                first_row[0] == expected_first &&
+                last_row[kAsyncDim - 1] == expected_last) {
+                mmap_read_matched.store(true);
+            }
         }
     });
 
@@ -3433,12 +3453,33 @@ TEST(GrowingIndexAsyncBuildTest,
                               knowhere::metric::L2,
                               /*nullable=*/false);
     auto segment = CreateGrowingSegment(fixture.schema, fixture.meta);
-    InsertAsyncBatch(segment.get(), fixture.schema, 25000, 13);
-    ASSERT_TRUE(WaitFlag(at_before_build, /*timeout_ms=*/60000));
-    // MmapManager::GetDiskUsage() was removed upstream (dead-code sweep), so
-    // the mmap-liveness evidence is now behavioral: the destructor must block
-    // below while the build is parked, and once released the build reads the
-    // mmap-backed chunks -- a premature unmap faults under ASAN.
+    ScopedFlagOnExit release_on_exit(release_build);
+    auto* segment_impl = dynamic_cast<SegmentGrowingImpl*>(segment.get());
+    ASSERT_NE(segment_impl, nullptr);
+
+    mmap_vec_col = dynamic_cast<const ConcurrentVector<milvus::FloatVector>*>(
+        segment_impl->get_insert_record().get_data_base(fixture.vec));
+    ASSERT_NE(mmap_vec_col, nullptr);
+    ASSERT_TRUE(mmap_vec_col->is_mmap());
+
+    std::weak_ptr<storage::MmapChunkDescriptor> weak_desc =
+        segment_impl->get_mmap_descriptor();
+    auto mcm = storage::MmapManager::GetInstance().GetMmapChunkManager();
+    ASSERT_NE(mcm, nullptr);
+    {
+        auto pinned = weak_desc.lock();
+        ASSERT_NE(pinned, nullptr);
+        ASSERT_TRUE(mcm->HasRegister(pinned));
+    }
+
+    auto inserted =
+        InsertAsyncBatch(segment.get(), fixture.schema, total_rows, 13);
+    auto inserted_vecs = inserted.get_col<float>(fixture.vec);
+    ASSERT_EQ(inserted_vecs.size(),
+              static_cast<size_t>(total_rows * kAsyncDim));
+    expected_first = inserted_vecs.front();
+    expected_last = inserted_vecs.back();
+    ASSERT_TRUE(WaitFlag(at_after_build, /*timeout_ms=*/60000));
 
     std::atomic<bool> destroy_started{false};
     std::atomic<bool> destroyed{false};
@@ -3451,9 +3492,22 @@ TEST(GrowingIndexAsyncBuildTest,
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
     EXPECT_FALSE(destroyed.load());
 
+    // Verify mmap_descriptor_ remains registered in MmapChunkManager while
+    // teardown is blocked joining the in-flight worker. Drop the temporary
+    // shared_ptr before releasing the worker so teardown owns the last ref.
+    {
+        auto during_join = weak_desc.lock();
+        EXPECT_NE(during_join, nullptr);
+        if (during_join != nullptr) {
+            EXPECT_TRUE(mcm->HasRegister(during_join));
+        }
+    }
+
     release_build.store(true);
     destroyer.join();
     EXPECT_TRUE(destroyed.load());
+    EXPECT_TRUE(mmap_read_matched.load());
+    EXPECT_TRUE(weak_desc.expired());
 }
 
 // Spec §7 G2 step 3b / §4.6, the kQueued half of the destructor handshake

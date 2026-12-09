@@ -93,6 +93,7 @@ struct NativeControl {
     WriterPause build;
     WriterPause add;
     std::atomic<int> adds{0};
+    std::atomic<bool> fail_add{false};
     std::atomic<bool> fail_publication_after_add{false};
     std::atomic<bool> short_count{false};
 };
@@ -133,6 +134,9 @@ class ControlledVectorNode final : public knowhere::IndexNode {
         bool use_pool) override {
         ++control_->adds;
         control_->add.Enter();
+        if (control_->fail_add) {
+            return knowhere::Status::internal_error;
+        }
         const auto status =
             inner_.Node()->Add(dataset, std::move(cfg), use_pool);
         if (status == knowhere::Status::success &&
@@ -325,6 +329,36 @@ TEST_F(KnowhereGrowingVectorIndexTest, VectorDataPinRequiresFullCoverage) {
     EXPECT_FALSE(indexes_->PinVectorDataForOffsets(nullptr, field_, partial));
 }
 
+TEST_F(KnowhereGrowingVectorIndexTest,
+       UnpublishedPoisonedColdBuildKeepsVectorDataPinEmpty) {
+    // First batch stays below build_threshold (2) and remains in raw chunks.
+    const bool valid = true;
+    owner_->Append(0, VectorBatch<float>{1, source_->values.data(), 2, &valid});
+
+    // Second batch crosses build_threshold (3 > 2): BuildFromSource succeeds on
+    // the threshold prefix, then AddFromSource fails on the tail and poisons
+    // the owner before any reader is published.
+    control_->fail_add = true;
+    const std::array<bool, 2> valid_pair{true, true};
+    EXPECT_ANY_THROW(owner_->Append(
+        1,
+        VectorBatch<float>{
+            2, source_->values.data() + 2, 2, valid_pair.data()}));
+
+    // Because no reader was ever published, raw chunks remain authoritative for
+    // earlier acknowledged rows; PinVectorDataForOffsets must return an empty
+    // pin rather than rethrowing the poison error.
+    const std::array<int64_t, 1> acknowledged_offset{0};
+    GrowingIndexSnapshotPin data_pin;
+    EXPECT_NO_THROW(data_pin = indexes_->PinVectorDataForOffsets(
+                        nullptr, field_, acknowledged_offset));
+    EXPECT_FALSE(data_pin);
+
+    // Direct index queries and subsequent writer calls still observe poison.
+    EXPECT_ANY_THROW(Pin());
+    EXPECT_ANY_THROW(owner_->Flush());
+}
+
 TEST_F(KnowhereGrowingVectorIndexTest, PinDoesNotWaitForAdd) {
     FirstBatch();
     control_->add.Arm();
@@ -430,10 +464,11 @@ TEST_F(DeadlineGrowingVectorIndexTest, NullOnlyFinalizeDeferralHonorsDeadline) {
     growing_build_test_hook = [&](GrowingBuildPhase phase) {
         if (phase == GrowingBuildPhase::kBeforeFinalize &&
             ++finalize_attempts == 1) {
-            // FirstBatch already drained a row after the build prefix, so a
-            // single null fits the finalization budget but still must defer.
+            // Exact-threshold build ran zero unlocked catch-up slices, so this
+            // trailing null has no logical-cost sample yet (+inf) and must
+            // defer outside writer_mutex_, honoring the catch-up deadline.
             const bool valid = false;
-            owner_->Append(4, VectorBatch<float>{1, nullptr, 2, &valid});
+            owner_->Append(3, VectorBatch<float>{1, nullptr, 2, &valid});
             std::this_thread::sleep_for(std::chrono::milliseconds(kDeadlineMs));
         }
     };
@@ -445,11 +480,42 @@ TEST_F(DeadlineGrowingVectorIndexTest, NullOnlyFinalizeDeferralHonorsDeadline) {
         monitor::internal_core_growing_index_deadline_failures;
     const auto failures_before = deadline_failures.Value();
 
-    FirstBatch();
+    const std::array<bool, 3> exact_threshold_valid{true, false, true};
+    owner_->Append(
+        0,
+        VectorBatch<float>{
+            3, source_->values.data(), 2, exact_threshold_valid.data()});
     owner_->Flush();
     EXPECT_EQ(finalize_attempts, 1);
     EXPECT_FALSE(Pin());
     EXPECT_DOUBLE_EQ(deadline_failures.Value(), failures_before + 1);
+}
+
+TEST_F(DeadlineGrowingVectorIndexTest,
+       SampledInBudgetNullTailFinalizesWithoutDeferral) {
+    int finalize_attempts = 0;
+    growing_build_test_hook = [&](GrowingBuildPhase phase) {
+        if (phase == GrowingBuildPhase::kBeforeFinalize &&
+            ++finalize_attempts == 1) {
+            // FirstBatch already sampled logical catch-up cost on its trailing
+            // null row; one more in-budget null row must finalize immediately
+            // under writer_mutex_ instead of starving publication.
+            const bool valid = false;
+            owner_->Append(4, VectorBatch<float>{1, nullptr, 2, &valid});
+        }
+    };
+    auto guard = folly::makeGuard([&] {
+        indexes_.reset();
+        growing_build_test_hook = {};
+    });
+
+    FirstBatch();
+    owner_->Flush();
+    EXPECT_EQ(finalize_attempts, 1);
+    const auto pin = Pin();
+    ASSERT_TRUE(pin);
+    EXPECT_EQ(pin.CoveredRowEnd(), 5);
+    EXPECT_EQ(pin.Reader().Count(), 2);
 }
 
 TEST_F(AsyncGrowingVectorIndexTest,
