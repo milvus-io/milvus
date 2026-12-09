@@ -7,6 +7,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -24,10 +25,17 @@ func (w *linearHandoff) targetWeight(now time.Time) float64 {
 	return w.initial + (1-w.initial)*progress
 }
 
+func planningMeta(entry *snViewEntry) *viewpb.QueryViewMeta {
+	if entry.servingView != nil {
+		return entry.servingView.Meta
+	}
+	return entry.sm.meta
+}
+
 // Schema-less statistics retain the newest schema. Within one schema, the
 // newest immutable load configuration is the data-visibility boundary.
 func newerPlanningCandidate(candidate, current *snViewEntry) bool {
-	a, b := candidate.sm.meta, current.sm.meta
+	a, b := planningMeta(candidate), planningMeta(current)
 	if a.GetSchemaVersion() != b.GetSchemaVersion() {
 		return a.GetSchemaVersion() > b.GetSchemaVersion()
 	}
@@ -54,13 +62,13 @@ func (s *snShardView) startHandoffLocked(version qviews.QueryViewVersion, target
 			continue
 		}
 		s.advancePendingDownLocked(otherVersion, other)
-		if other.servingView == nil || other.sm.meta.GetSchemaVersion() != target.sm.meta.GetSchemaVersion() {
+		if other.servingView == nil || other.leaseDisabled || other.sm.State() != qviews.QueryViewStateUp || planningMeta(other).GetSchemaVersion() != planningMeta(target).GetSchemaVersion() {
 			continue
 		}
 		if newerPlanningCandidate(other, target) {
 			return
 		}
-		if other.sm.meta.GetLoadInfoVersion() == target.sm.meta.GetLoadInfoVersion() && (source == nil || newerPlanningCandidate(other, source)) {
+		if planningMeta(other).GetLoadInfoVersion() == planningMeta(target).GetLoadInfoVersion() && (source == nil || newerPlanningCandidate(other, source)) {
 			source = other
 		}
 	}
@@ -74,7 +82,7 @@ func (s *snShardView) startHandoffLocked(version qviews.QueryViewVersion, target
 		previousSource := s.views[source.handoff.source]
 		source.handoff = nil
 		metrics.QVHandoffWindows.WithLabelValues("superseded").Inc()
-		if previousSource != nil && previousSource.servingView != nil {
+		if previousSource != nil && previousSource.servingView != nil && !previousSource.leaseDisabled && previousSource.sm.State() == qviews.QueryViewStateUp {
 			source = previousSource
 		}
 	}
@@ -98,7 +106,7 @@ func (s *snShardView) selectHandoffLocked(version qviews.QueryViewVersion, targe
 		reason = "policy_changed"
 	case weight >= 1:
 		reason = "elapsed"
-	case source == nil || source.servingView == nil:
+	case source == nil || source.servingView == nil || source.leaseDisabled || source.sm.State() != qviews.QueryViewStateUp:
 		reason = "source_unavailable"
 	}
 	if reason != "" {

@@ -513,13 +513,17 @@ func (s *snShardView) tryAcquireUpViewForSchema(ctx context.Context, schema *int
 	var generation *snViewEntry
 	for version, entry := range s.views {
 		s.advancePendingDownLocked(version, entry)
-		if schema != nil && entry.sm.meta.GetSchemaVersion() != *schema {
+		if schema != nil && planningMeta(entry).GetSchemaVersion() != *schema {
 			continue
 		}
-		// Recovering (or failed recovery of) a persisted Up must not admit
-		// new plans at an older LoadInfoVersion while its resources catch up.
+		// A fenced (unpersisted) Up transition has servingView == nil and must
+		// not advance the planning generation; a fenced Down/Dropped retains
+		// its persisted servingView until deletion commits. Recovering (or
+		// failed recovery of) a persisted Up also fences older LoadInfoVersions.
 		state := entry.sm.State()
-		wasUp := state == qviews.QueryViewStateUp || (entry.recovered && (entry.sm.IsRecovering() || state == qviews.QueryViewStateUnrecoverable))
+		wasUp := entry.servingView != nil ||
+			(entry.leaseDisabled && state == qviews.QueryViewStateUp) ||
+			(entry.recovered && (entry.sm.IsRecovering() || state == qviews.QueryViewStateUnrecoverable))
 		if !wasUp {
 			continue
 		}
@@ -531,13 +535,13 @@ func (s *snShardView) tryAcquireUpViewForSchema(ctx context.Context, schema *int
 	var selectedVersion qviews.QueryViewVersion
 	recovering := false
 	for version, entry := range s.views {
-		if generation == nil || entry.sm.meta.GetSchemaVersion() != generation.sm.meta.GetSchemaVersion() || entry.sm.meta.GetLoadInfoVersion() != generation.sm.meta.GetLoadInfoVersion() {
+		if generation == nil || planningMeta(entry).GetSchemaVersion() != planningMeta(generation).GetSchemaVersion() || planningMeta(entry).GetLoadInfoVersion() != planningMeta(generation).GetLoadInfoVersion() {
 			continue
 		}
 		if entry.sm.IsRecovering() {
 			recovering = true
 		}
-		if entry.servingView == nil {
+		if entry.servingView == nil || entry.leaseDisabled {
 			continue
 		}
 		if selected == nil || newerPlanningCandidate(entry, selected) {
