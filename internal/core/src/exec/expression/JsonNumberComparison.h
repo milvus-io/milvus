@@ -242,8 +242,16 @@ CompareBsonArrayNumberToBound(const milvus::bson::array_view& array,
     return std::nullopt;
 }
 
+template <typename Number>
+    requires requires(const Number& n) {
+                 n.is_int64();
+                 n.is_uint64();
+                 n.get_int64();
+                 n.get_uint64();
+                 n.get_double();
+             }
 inline std::optional<int>
-CompareJsonNumberToBound(const simdjson::ondemand::number& number,
+CompareJsonNumberToBound(const Number& number,
                          const proto::plan::GenericValue& bound) {
     if (number.is_int64()) {
         return CompareJsonNumberToBound(number.get_int64(), bound);
@@ -272,10 +280,17 @@ CompareJsonNumberToBound(const simdjson::ondemand::number& number,
 
 // JSON stats and typed JSON indexes store uint64 values as double. Preserve
 // that established behavior while comparing int64 JSON values exactly.
+template <typename Number>
+    requires requires(const Number& n) {
+                 n.is_int64();
+                 n.is_uint64();
+                 n.get_int64();
+                 n.get_uint64();
+                 n.get_double();
+             }
 inline std::optional<int>
 CompareJsonNumberToBoundWithUint64DoubleFallback(
-    const simdjson::ondemand::number& number,
-    const proto::plan::GenericValue& bound) {
+    const Number& number, const proto::plan::GenericValue& bound) {
     if (number.is_uint64()) {
         return CompareJsonNumberToBound(
             static_cast<double>(number.get_uint64()), bound);

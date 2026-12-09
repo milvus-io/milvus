@@ -15,6 +15,7 @@
 // limitations under the License.
 
 #include "UnaryExpr.h"
+#include "exec/expression/GrowingJsonPathCache.h"
 
 #include <folly/executors/CPUThreadPoolExecutor.h>
 #include <folly/futures/Future-inl.h>
@@ -361,10 +362,24 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJsonPreciseNumeric(
     auto bound = expr_->val_;
     const auto op_type = expr_->op_type_;
 
+    GrowingJsonPathCache::Batch json_cache(
+        segment_->type() == SegmentType::Growing,
+        segment_->segment_instance_uid(),
+        field_id_.get(),
+        pointer,
+        current_data_global_pos_,
+        has_offset_input_ ? input->data() : nullptr,
+        real_batch_size);
     size_t processed_cursor = 0;
     auto execute_sub_batch =
-        [ pointer, bound, op_type, &bitmap_input, &
-          processed_cursor ]<FilterType filter_type = FilterType::sequential>(
+        [
+            pointer,
+            bound,
+            op_type,
+            &bitmap_input,
+            &json_cache,
+            &processed_cursor
+        ]<FilterType filter_type = FilterType::sequential>(
             const milvus::Json* data,
             ValidityView valid_data,
             const int32_t* offsets,
@@ -389,7 +404,8 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJsonPreciseNumeric(
                 continue;
             }
 
-            auto number = data[offset].at_numeric(pointer);
+            auto number =
+                json_cache.Read(processed_cursor + i, data[offset], pointer);
             if (number.error()) {
                 res[i] = valid_res[i] = false;
                 continue;
@@ -414,6 +430,7 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJsonPreciseNumeric(
                "expect batch size {}",
                processed_size,
                real_batch_size);
+    json_cache.Flush();
     return res_vec;
 }
 
@@ -860,6 +877,15 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJson(EvalCtx& context) {
     const ExprValueType& val = value_arg_.GetValue<ExprValueType>();
     auto op_type = expr_->op_type_;
     auto pointer = milvus::Json::pointer(expr_->column_.nested_path_);
+    GrowingJsonPathCache::Batch json_cache(
+        std::is_same_v<GetType, int64_t> &&
+            segment_->type() == SegmentType::Growing,
+        segment_->segment_instance_uid(),
+        field_id_.get(),
+        pointer,
+        current_data_global_pos_,
+        has_offset_input_ ? input->data() : nullptr,
+        real_batch_size);
 
 // For int64_t GetType, uses at_numeric() (get_number()) to extract any JSON
 // number in a single parse.  Branches on actual type to preserve int64
@@ -867,38 +893,39 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJson(EvalCtx& context) {
 // consistent with the Tantivy index and JSON-stats paths.
 // - 'cmp' must reference 'value' (auto-typed as int64_t or double).
 // Missing path and type mismatch are UNKNOWN/NULL under JSON 3VL semantics.
-#define UnaryRangeJSONCompare(cmp)                                     \
-    do {                                                               \
-        if constexpr (std::is_same_v<GetType, int64_t>) {              \
-            auto x_num = data[offset].at_numeric(pointer);             \
-            if (x_num.error()) {                                       \
-                res[i] = valid_res[i] = false;                         \
-                break;                                                 \
-            }                                                          \
-            auto n = x_num.value();                                    \
-            if (n.is_int64()) {                                        \
-                auto value = n.get_int64();                            \
-                res[i] = (cmp);                                        \
-            } else {                                                   \
-                auto value = n.is_uint64()                             \
-                                 ? static_cast<double>(n.get_uint64()) \
-                                 : n.get_double();                     \
-                res[i] = (cmp);                                        \
-            }                                                          \
-        } else {                                                       \
-            auto x = data[offset].template at<GetType>(pointer);       \
-            if (x.error()) {                                           \
-                res[i] = valid_res[i] = false;                         \
-                break;                                                 \
-            }                                                          \
-            auto value = x.value();                                    \
-            res[i] = (cmp);                                            \
-        }                                                              \
+#define UnaryRangeJSONCompare(cmp)                                            \
+    do {                                                                      \
+        if constexpr (std::is_same_v<GetType, int64_t>) {                     \
+            auto x_num =                                                      \
+                json_cache.Read(processed_cursor + i, data[offset], pointer); \
+            if (x_num.error()) {                                              \
+                res[i] = valid_res[i] = false;                                \
+                break;                                                        \
+            }                                                                 \
+            auto n = x_num.value();                                           \
+            if (n.is_int64()) {                                               \
+                auto value = n.get_int64();                                   \
+                res[i] = (cmp);                                               \
+            } else {                                                          \
+                auto value = n.is_uint64()                                    \
+                                 ? static_cast<double>(n.get_uint64())        \
+                                 : n.get_double();                            \
+                res[i] = (cmp);                                               \
+            }                                                                 \
+        } else {                                                              \
+            auto x = data[offset].template at<GetType>(pointer);              \
+            if (x.error()) {                                                  \
+                res[i] = valid_res[i] = false;                                \
+                break;                                                        \
+            }                                                                 \
+            auto value = x.value();                                           \
+            res[i] = (cmp);                                                   \
+        }                                                                     \
     } while (false)
 
     int processed_cursor = 0;
     auto execute_sub_batch =
-        [ op_type, pointer, &processed_cursor, &
+        [ op_type, pointer, &json_cache, &processed_cursor, &
           bitmap_input ]<FilterType filter_type = FilterType::sequential>(
             const milvus::Json* data,
             ValidityView valid_data,
@@ -1152,6 +1179,7 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJson(EvalCtx& context) {
                "expect batch size {}",
                processed_size,
                real_batch_size);
+    json_cache.Flush();
     return res_vec;
 }
 

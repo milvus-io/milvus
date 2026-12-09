@@ -4965,6 +4965,10 @@ type queryNodeConfig struct {
 	EnableLatestDeleteSnapshotOptimization ParamItem `refreshable:"true"`
 
 	// expr cache
+	GrowingJsonPathCacheEnabled     ParamItem `refreshable:"false"`
+	GrowingJsonPathCacheMaxBytes    ParamItem `refreshable:"false"`
+	GrowingJsonPathCacheIdleSeconds ParamItem `refreshable:"false"`
+
 	ExprResCacheEnabled                      ParamItem `refreshable:"true"`
 	ExprResCacheMode                         ParamItem `refreshable:"true"`
 	ExprResCacheMinEvalDurationUs            ParamItem `refreshable:"true"`
@@ -6588,6 +6592,23 @@ user-task-polling:
 	p.EnableLatestDeleteSnapshotOptimization.Init(base.mgr)
 
 	// expr cache
+	for _, item := range []struct {
+		param            *ParamItem
+		name, value, doc string
+	}{
+		{&p.GrowingJsonPathCacheEnabled, "enabled", "false", "Cache extracted numbers for Growing JSON integer predicates"},
+		{&p.GrowingJsonPathCacheMaxBytes, "maxBytes", "67108864", "Process-wide Growing JSON path cache byte budget"},
+		{&p.GrowingJsonPathCacheIdleSeconds, "idleSeconds", "300", "Expire paths without query use after this many seconds"},
+	} {
+		*item.param = ParamItem{
+			Key:          "queryNode.segcore.growingJsonPathCache." + item.name,
+			DefaultValue: item.value,
+			Doc:          item.doc,
+			Export:       true,
+		}
+		item.param.Init(base.mgr)
+	}
+
 	p.ExprResCacheEnabled = ParamItem{
 		Key:          "queryNode.exprCache.enabled",
 		FallbackKeys: []string{"enable_expr_cache"},

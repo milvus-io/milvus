@@ -38,6 +38,7 @@
 #include "SegmentGrowing.h"
 #include "cachinglayer/CacheSlot.h"
 #include "cachinglayer/Manager.h"
+#include "exec/expression/GrowingJsonPathCache.h"
 #include "cachinglayer/Utils.h"
 #include "common/Array.h"
 #include "segcore/TextLobSpillover.h"
@@ -453,6 +454,8 @@ class SegmentGrowingImpl : public SegmentGrowing {
     }
 
     ~SegmentGrowingImpl() {
+        exec::GrowingJsonPathCache::Instance().RemoveSegment(
+            segment_instance_uid());
         // Clean up geometry cache for all fields in this segment
         auto& cache_manager =
             milvus::exec::SimpleGeometryCacheManager::Instance();
