@@ -5,7 +5,6 @@ import (
 
 	"github.com/cockroachdb/errors"
 
-	"github.com/milvus-io/milvus/pkg/v3/mq/common"
 	"github.com/milvus-io/milvus/pkg/v3/mq/msgstream/mqwrapper"
 )
 
@@ -40,22 +39,6 @@ func (f *CommonFactory) NewTtMsgStream(ctx context.Context) (ms MsgStream, err e
 		return nil, err
 	}
 	return NewMqTtMsgStream(context.Background(), f.ReceiveBufSize, f.MQBufSize, cli, f.DispatcherFactory.NewUnmarshalDispatcher())
-}
-
-// NewMsgStreamDisposer returns a function that can be used to dispose of a message stream.
-// The returned function takes a slice of channel names and a subscription name, and
-// disposes of the message stream associated with those arguments.
-func (f *CommonFactory) NewMsgStreamDisposer(ctx context.Context) func([]string, string) error {
-	return func(channels []string, subName string) (err error) {
-		defer wrapError(&err, "NewMsgStreamDisposer")
-		msgs, err := f.NewMsgStream(ctx)
-		if err != nil {
-			return err
-		}
-		msgs.AsConsumer(ctx, channels, subName, common.SubscriptionPositionUnknown)
-		msgs.Close()
-		return nil
-	}
 }
 
 func wrapError(err *error, method string) {

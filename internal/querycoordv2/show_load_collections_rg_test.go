@@ -114,3 +114,14 @@ func TestShowLoadCollectionsQueryViewResourceGroups(t *testing.T) {
 	require.NoError(t, store.Put(ctx, cfg))
 	check("a", 0) // Release/reload cannot use the former Up configuration.
 }
+
+func TestGetLoadPercentageByResourceGroup_NotHealthy(t *testing.T) {
+	f := newShardLeaderReadinessFixture(t)
+	f.putLoadedCollection(t, 1100, 11000, "1100-dmc0")
+	f.putReplica(t, 1100, "rg-target", 110)
+	s := &Server{meta: f.meta, targetMgr: f.targetMgr, dist: f.dist}
+	require.Equal(t, commonpb.StateCode_Initializing, s.State())
+	percentage, err := s.GetLoadPercentageByResourceGroup(t.Context(), 1100, "rg-target")
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+	require.EqualValues(t, -1, percentage)
+}
