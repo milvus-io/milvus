@@ -105,6 +105,9 @@ func TestQNHandler_AcquireQuerySegmentTasksReleasesViewRefAfterHandles(t *testin
 		assert.True(t, mgr.waitCalled)
 	}
 	h := NewQNQueryViewHandler(mgr)
+	// These tests assert immediate release after the last task handle; the
+	// time-based serving lease would defer it, so disable the lease.
+	h.leaseDuration = 0
 	h.localOptimizer = optimizer
 
 	rc := &reportCollector{}
@@ -150,6 +153,9 @@ func TestQNHandler_AcquireSearchSegmentTasksReleasesViewRefAfterHandles(t *testi
 		assert.True(t, mgr.waitCalled)
 	}
 	h := NewQNQueryViewHandler(mgr)
+	// These tests assert immediate release after the last task handle; the
+	// time-based serving lease would defer it, so disable the lease.
+	h.leaseDuration = 0
 	h.localOptimizer = optimizer
 
 	rc := &reportCollector{}
@@ -189,6 +195,9 @@ func TestQNHandler_AcquireQuerySegmentTasksReleasesViewRefOnHandleError(t *testi
 	mgr := newMockSegmentManager()
 	mgr.queryErr = errors.New("segment handle unavailable")
 	h := NewQNQueryViewHandler(mgr)
+	// Immediate release after the error path is asserted; the serving lease
+	// would defer it, so disable the lease.
+	h.leaseDuration = 0
 
 	rc := &reportCollector{}
 	view := newPreparingQNView(1, 1)
@@ -214,6 +223,7 @@ func TestQNHandler_AcquireSearchSegmentTasksReleasesViewRefOnOptimizerError(t *t
 	mgr := newMockSegmentManager()
 	optimizerErr := errors.New("optimizer failed")
 	h := NewQNQueryViewHandler(mgr)
+	h.leaseDuration = 0
 	h.localOptimizer = &fakeLocalOptimizer{searchErr: optimizerErr}
 
 	rc := &reportCollector{}
@@ -242,6 +252,9 @@ func TestQNHandler_AcquireQuerySegmentTasksReleasesViewRefOnTransformWaitError(t
 	waitErr := errors.New("transform visibility wait failed")
 	mgr.waitErr = waitErr
 	h := NewQNQueryViewHandler(mgr)
+	// Immediate release after the error path is asserted; the serving lease
+	// would defer it, so disable the lease.
+	h.leaseDuration = 0
 
 	rc := &reportCollector{}
 	view := newPreparingQNView(1, 1)

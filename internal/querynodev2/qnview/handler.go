@@ -2,10 +2,12 @@ package qnview
 
 import (
 	"sync"
+	"time"
 
 	"github.com/milvus-io/milvus/internal/views/optimizer"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/worknode/handler"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 var _ handler.QueryViewHandler = (*QNQueryViewHandler)(nil)
@@ -56,6 +58,7 @@ type QNQueryViewHandler struct {
 	shards         map[qviews.ShardID]*qnShardView
 	segMgr         SegmentManager
 	localOptimizer optimizer.LocalOptimizer
+	leaseDuration  time.Duration
 	stopping       bool
 	closeOnce      sync.Once
 	closing        chan struct{}
@@ -68,6 +71,7 @@ func NewQNQueryViewHandler(segMgr SegmentManager) *QNQueryViewHandler {
 		shards:         make(map[qviews.ShardID]*qnShardView),
 		segMgr:         segMgr,
 		localOptimizer: optimizer.NewNoopLocalOptimizer(),
+		leaseDuration:  max(0, paramtable.Get().QueryViewCfg.LeaseDuration.GetAsDurationByParse()),
 		closing:        make(chan struct{}),
 		closed:         make(chan struct{}),
 	}
@@ -107,9 +111,10 @@ func (h *QNQueryViewHandler) getOrCreateShard(shardID qviews.ShardID) *qnShardVi
 	shard, ok := h.shards[shardID]
 	if !ok {
 		shard = &qnShardView{
-			views:    make(map[qviews.QueryViewVersion]*qnViewEntry),
-			segMgr:   h.segMgr,
-			stopping: h.stopping,
+			views:         make(map[qviews.QueryViewVersion]*qnViewEntry),
+			segMgr:        h.segMgr,
+			leaseDuration: h.leaseDuration,
+			stopping:      h.stopping,
 			onEmpty: func(emptyShard *qnShardView) {
 				h.mu.Lock()
 				defer h.mu.Unlock()
