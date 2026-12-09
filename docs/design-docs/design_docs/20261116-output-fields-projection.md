@@ -2,7 +2,7 @@
 
 - **Created:** 2026-11-16
 - **Author(s):** @czs007
-- **Status:** Draft for discussion. Steps 1–7 of the implementation sequence are implemented in draft PR [#55950](https://github.com/milvus-io/milvus/pull/55950); step 8 (`having`) is not implemented; step 9 (element offsets) is implemented and tested on a local branch, with no PR yet
+- **Status:** Draft for discussion. Steps 1–7 of the implementation sequence are implemented in draft PR [#55950](https://github.com/milvus-io/milvus/pull/55950); step 8 (`having`) is not implemented; step 9 (element offsets) is implemented in draft PR [#56698](https://github.com/milvus-io/milvus/pull/56698), stacked on #55950
 - **Component:** Parser / Proxy / QueryNode / SDK
 - **Related Issues:** [#50923](https://github.com/milvus-io/milvus/issues/50923), [#55091](https://github.com/milvus-io/milvus/issues/55091)
 - **Related Design:** [#55119](https://github.com/milvus-io/milvus/pull/55119) (Boost scoring in Query)
@@ -1385,7 +1385,7 @@ Steps 1–7 are implemented and were tested on development builds (x86-64 and
 arm64) with unit tests and end-to-end cases written from the list below. Not
 run: a mixed-version cluster and a deployment with several QueryNodes. The
 HAVING cases (step 8) have not been run. The element-offset cases (step 9)
-were run on a local branch as unit tests and end-to-end cases.
+were run on #56698 as unit tests and end-to-end cases.
 
 - **Aggregates in the grammar.** Every form accepted by the current regex:
   each of the five functions, mixed case, spaces inside and around the
