@@ -66,11 +66,11 @@ func checkLegacyNamespaceBroadcastTasks(ctx context.Context, protos []*streaming
 		case message.MessageTypeCreateCollectionV1:
 			createMsg, err := message.AsMutableCreateCollectionMessageV1(msg)
 			if err != nil {
-				continue
+				return merr.Wrapf(err, "failed to decode CreateCollectionV1 broadcast task %d during legacy namespace recovery check", broadcastID)
 			}
 			body, err := createMsg.Body(ctx)
 			if err != nil {
-				continue
+				return merr.Wrapf(err, "failed to decode CreateCollectionV1 broadcast task %d body during legacy namespace recovery check", broadcastID)
 			}
 			if body.GetCollectionSchema().GetEnableNamespace() {
 				header := createMsg.Header()
@@ -88,11 +88,11 @@ func checkLegacyNamespaceBroadcastTasks(ctx context.Context, protos []*streaming
 		case message.MessageTypeRestoreSnapshotV2:
 			restoreMsg, err := message.AsMutableRestoreSnapshotMessageV2(msg)
 			if err != nil {
-				continue
+				return merr.Wrapf(err, "failed to decode RestoreSnapshotV2 broadcast task %d during legacy namespace recovery check", broadcastID)
 			}
 			body, err := restoreMsg.Body(ctx)
 			if err != nil {
-				continue
+				return merr.Wrapf(err, "failed to decode RestoreSnapshotV2 broadcast task %d body during legacy namespace recovery check", broadcastID)
 			}
 			if body.GetCollection().GetCollectionSchema().GetEnableNamespace() {
 				collHeader := body.GetCollectionHeader()

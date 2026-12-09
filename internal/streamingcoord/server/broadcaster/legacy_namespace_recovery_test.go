@@ -125,4 +125,32 @@ func TestRecoverBroadcasterRejectsLegacyNamespaceTasks(t *testing.T) {
 		err := checkLegacyNamespaceBroadcastTasks(context.Background(), tasks)
 		require.NoError(t, err)
 	})
+
+	t.Run("fails closed when context is canceled after ListBroadcastTask", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		meta := mock_metastore.NewMockStreamingCoordCataLog(t)
+		meta.EXPECT().ListBroadcastTask(mock.Anything).RunAndReturn(func(context.Context) ([]*streamingpb.BroadcastTask, error) {
+			cancel()
+			return []*streamingpb.BroadcastTask{
+				buildCreateCollectionBroadcastTask(10, streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_PENDING, 1, 100, "ns_pending", true),
+			}, nil
+		}).Once()
+		resource.InitForTest(resource.OptStreamingCatalog(meta))
+
+		bc, err := RecoverBroadcaster(ctx)
+		require.Nil(t, bc)
+		require.ErrorIs(t, err, context.Canceled)
+	})
+
+	t.Run("fails closed on malformed payload", func(t *testing.T) {
+		task := buildRestoreSnapshotBroadcastTask(20, streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_WAIT_ACK, 1, 200, "ns_restore", true)
+		task.Message.Payload = []byte("not-a-valid-protobuf")
+		meta := mock_metastore.NewMockStreamingCoordCataLog(t)
+		meta.EXPECT().ListBroadcastTask(mock.Anything).Return([]*streamingpb.BroadcastTask{task}, nil).Once()
+		resource.InitForTest(resource.OptStreamingCatalog(meta))
+
+		bc, err := RecoverBroadcaster(context.Background())
+		require.Nil(t, bc)
+		require.Error(t, err)
+	})
 }
