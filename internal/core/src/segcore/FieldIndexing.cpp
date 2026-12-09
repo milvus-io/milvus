@@ -1206,6 +1206,8 @@ VectorFieldIndexing::CatchUp(const VectorBase* field_raw_data) {
     auto logical_cursor = [&]() -> int64_t {
         return mapping ? index_->GetLogicalCount() : index_cur_.load();
     };
+    int64_t last_deferred_hole_pending = -1;
+    int64_t last_deferred_hole_max = -1;
     for (;;) {
         if (IsCancelled()) {
             // Segment tearing down: stay kBuilding, never publish.
@@ -1249,7 +1251,7 @@ VectorFieldIndexing::CatchUp(const VectorBase* field_raw_data) {
             const auto estimate_ms =
                 cost.EstimateMs(latest_gap, latest_vectors);
             const double rate = consume_rate();
-            LOG_INFO(
+            LOG_DEBUG(
                 "async growing index catch-up round completed: "
                 "round_rows={}, round_ms={}, consumed_rows={}, "
                 "consumed_ms={}, consume_rows_per_ms={}, latest_gap_rows={}, "
@@ -1306,22 +1308,32 @@ VectorFieldIndexing::CatchUp(const VectorBase* field_raw_data) {
              !fits_budget(logical_gap, frozen_estimate_ms))) {
             const auto max_raw_end = max_raw_end_;
             lock.unlock();
-            LOG_INFO(
-                "async growing index finalize deferred after locking: "
-                "frozen_gap_rows={}, estimated_finalize_ms={}, "
-                "finalize_budget_ms={}, logical_tail_rows={}, "
-                "pending_upto={}, max_raw_end={}, "
-                "consume_rows_per_ms={}, "
-                "lock_wait_ms={}, catchup_elapsed_ms={}, decision=continue",
-                frozen_gap,
-                frozen_estimate_ms,
-                async_finalize_budget_ms_,
-                logical_tail,
-                pending,
-                max_raw_end,
-                consume_rate(),
-                lock_wait_ms,
-                ElapsedMs(catchup_start));
+            const bool repeated_hole_spin =
+                has_disjoint_tail && logical_gap == 0 &&
+                pending == last_deferred_hole_pending &&
+                max_raw_end == last_deferred_hole_max;
+            if (!repeated_hole_spin) {
+                if (has_disjoint_tail && logical_gap == 0) {
+                    last_deferred_hole_pending = pending;
+                    last_deferred_hole_max = max_raw_end;
+                }
+                LOG_DEBUG(
+                    "async growing index finalize deferred after locking: "
+                    "frozen_gap_rows={}, estimated_finalize_ms={}, "
+                    "finalize_budget_ms={}, logical_tail_rows={}, "
+                    "pending_upto={}, max_raw_end={}, "
+                    "consume_rows_per_ms={}, "
+                    "lock_wait_ms={}, catchup_elapsed_ms={}, decision=continue",
+                    frozen_gap,
+                    frozen_estimate_ms,
+                    async_finalize_budget_ms_,
+                    logical_tail,
+                    pending,
+                    max_raw_end,
+                    consume_rate(),
+                    lock_wait_ms,
+                    ElapsedMs(catchup_start));
+            }
             if (ElapsedMs(catchup_start) >= async_catchup_deadline_ms_) {
                 throw_deadline(logical_gap, frozen_gap, frozen_estimate_ms);
             }
