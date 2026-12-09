@@ -6,8 +6,13 @@ import (
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/internal/views/worknode/handler"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 )
+
+type pchannelWALProvider interface {
+	GetAvailableWAL(channel types.PChannelInfo) (wal.WAL, error)
+}
 
 var _ viewpb.ViewSyncServiceServer = (*PChannelViewSyncServer)(nil)
 
