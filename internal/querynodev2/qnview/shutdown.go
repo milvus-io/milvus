@@ -71,6 +71,8 @@ func (h *QNQueryViewHandler) close(ctx context.Context) {
 }
 
 func (h *QNQueryViewHandler) drain() {
+	// Dropped can wait on segment handles owned by outstanding pins.
+	h.hitPins.Close()
 	h.mu.Lock()
 	close(h.closing)
 	shards := h.shardsLocked()

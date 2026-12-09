@@ -10,7 +10,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/internal/views/viewquery/hitpin"
 	"github.com/milvus-io/milvus/internal/views/worknode/handler"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
@@ -32,6 +34,10 @@ func shutdownViewState(h *QNQueryViewHandler, key qviews.QueryViewKey) qviews.Qu
 	defer shard.mu.Unlock()
 	return shard.views[key.QueryViewVersion].sm.State()
 }
+
+type shutdownHit struct{ mockSealedSegmentHandle }
+
+func (h *shutdownHit) TakeHitHandles(map[int64]struct{}) []hitpin.Handle { return []hitpin.Handle{h} }
 
 func TestQueryViewStoppingPreservesReadyAndRejectsPreparation(t *testing.T) {
 	mockey.PatchConvey("stopping preserves serving views and cancels preparation exactly once", t, func() {
@@ -58,6 +64,15 @@ func TestQueryViewStoppingPreservesReadyAndRejectsPreparation(t *testing.T) {
 		release.OnDropped() // Early cleanup must not erase Unrecoverable before Coord sees it.
 		second.OnReady(map[int64][]int64{10: {1000, 1001}, 20: {2000}})
 		require.Equal(t, qviews.QueryViewStateReady, shutdownViewState(h, first.Key))
+		hit := &shutdownHit{mockSealedSegmentHandle{id: 7}}
+		snapshot := hitpin.Snapshot{View: first.Key}
+		loc := &internalpb.SearchHitLocations{SegmentIds: []int64{7}, SegmentOffsets: []int64{4}}
+		token, err := h.hitPins.Publish(t.Context(), snapshot, loc, hit, time.Now().Add(time.Minute))
+		require.NoError(t, err)
+		require.NoError(t, h.hitPins.Read(snapshot, token, []*viewpb.SegmentHitOffsets{{SegmentId: 7, Offsets: []int64{4}}}, func(handles map[int64]hitpin.Handle) error {
+			require.Same(t, hit, handles[7])
+			return nil
+		}))
 		lease, err := h.AcquireReadyView(t.Context(), first.Key.ShardID, first.Key.QueryViewVersion)
 		require.NoError(t, err)
 		h.ApplyViews([]handler.ApplyView{{View: ready, OnReport: report}, {View: preparing, OnReport: report}, {View: newPreparingQNView(1, 3), OnReport: report}})
@@ -86,6 +101,7 @@ func TestQueryViewStoppingPreservesReadyAndRejectsPreparation(t *testing.T) {
 		require.Equal(t, first.Key, release.Key)
 		release.OnDropped()
 		awaitShutdown(t, closed)
+		require.Equal(t, 1, hit.releaseCount)
 		require.NoError(t, h.Close(t.Context()))
 		require.Empty(t, released) // Preparing cleanup was not repeated.
 		h.ApplyViews([]handler.ApplyView{{View: newPreparingQNView(1, 4), OnReport: report}})

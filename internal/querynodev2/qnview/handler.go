@@ -5,6 +5,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/views/optimizer"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/internal/views/viewquery/hitpin"
 	"github.com/milvus-io/milvus/internal/views/worknode/handler"
 )
 
@@ -52,6 +53,7 @@ var _ handler.QueryViewHandler = (*QNQueryViewHandler)(nil)
 //   - Dropped, SM in Dropped: responds immediately with Dropped re-report.
 //     (In practice unreachable — entry is deleted upon reaching Dropped.)
 type QNQueryViewHandler struct {
+	hitPins        hitpin.Store
 	mu             sync.Mutex
 	shards         map[qviews.ShardID]*qnShardView
 	segMgr         SegmentManager
@@ -60,6 +62,10 @@ type QNQueryViewHandler struct {
 	closeOnce      sync.Once
 	closing        chan struct{}
 	closed         chan struct{}
+}
+
+func (h *QNQueryViewHandler) SearchHitPins(_ qviews.ShardID) (*hitpin.Store, error) {
+	return &h.hitPins, nil
 }
 
 // NewQNQueryViewHandler creates a new QNQueryViewHandler.
