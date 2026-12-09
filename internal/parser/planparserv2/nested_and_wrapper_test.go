@@ -111,4 +111,42 @@ func TestNestedAndWithWrapperPredicatePreservation(t *testing.T) {
 			require.Equal(t, planpb.BinaryExpr_LogicalAnd, pred.GetOp())
 		}
 	})
+
+	t.Run("rejects element_filter combined via OR in both ParseExpr and ParseExprTemplate", func(t *testing.T) {
+		invalidExprs := []string{
+			"Int64Field > 1 || ELEMENT_FILTER(struct_array, $[sub_int] == 1)",
+			"ELEMENT_FILTER(struct_array, $[sub_int] == 1) || Int64Field > 1",
+			"(Int64Field > 1 || ELEMENT_FILTER(struct_array, $[sub_int] == 1)) && Int32Field == 7",
+			"not (Int64Field > 1 || ELEMENT_FILTER(struct_array, $[sub_int] == 1))",
+			"(Int64Field > 1 || ELEMENT_FILTER(struct_array, $[sub_int] == 1)) && ELEMENT_FILTER(struct_array, $[sub_int] == 2)",
+		}
+		for _, raw := range invalidExprs {
+			_, err := ParseExpr(schemaHelper, raw, nil)
+			require.Error(t, err, "ParseExpr should reject %s", raw)
+			_, err = ParseExprTemplate(schemaHelper, raw, nil)
+			require.Error(t, err, "ParseExprTemplate should reject %s", raw)
+		}
+	})
+
+	t.Run("allows element_filter with boolean literal OR folding and passes placement guard", func(t *testing.T) {
+		for _, raw := range []string{
+			"false || ELEMENT_FILTER(struct_array, $[sub_int] == 1)",
+			"ELEMENT_FILTER(struct_array, $[sub_int] == 1) || false",
+		} {
+			expr, err := ParseExpr(schemaHelper, raw, nil)
+			require.NoError(t, err, raw)
+			require.NotNil(t, expr.GetElementFilterExpr(), raw)
+		}
+
+		expr, err := ParseExpr(schemaHelper, "true || ELEMENT_FILTER(struct_array, $[sub_int] == 1)", nil)
+		require.NoError(t, err)
+		require.Nil(t, expr.GetElementFilterExpr())
+
+		templates := map[string]*schemapb.TemplateValue{
+			"x": {Val: &schemapb.TemplateValue_Int64Val{Int64Val: 1}},
+		}
+		expr, err = ParseExpr(schemaHelper, "true || ELEMENT_FILTER(struct_array, $[sub_int] == {x})", templates)
+		require.NoError(t, err)
+		require.Nil(t, expr.GetElementFilterExpr())
+	})
 }

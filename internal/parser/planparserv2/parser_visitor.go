@@ -2061,8 +2061,8 @@ func (v *ParserVisitor) VisitLogicalOr(ctx *parser.LogicalOrContext) interface{}
 		return merr.WrapErrQueryPlanMsg("random sample expression cannot be used in logical and expression")
 	}
 
-	if isElementFilterExpr(leftExpr) {
-		return merr.WrapErrQueryPlanMsg("element filter expression can only be the last expression in the logical or expression")
+	if isElementFilterExpr(leftExpr) || isElementFilterExpr(rightExpr) {
+		return merr.WrapErrQueryPlanMsg("element filter expression cannot be used in logical or expression with other predicates; combine document-level predicates with AND")
 	}
 
 	if !canBeExecuted(leftExpr) || !canBeExecuted(rightExpr) {
