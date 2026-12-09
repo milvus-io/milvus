@@ -279,6 +279,7 @@ func TestSearchTask_PostExecute(t *testing.T) {
 				Ids:        resultIDs,
 				Scores:     scores,
 				NumQueries: 1,
+				Topks:      []int64{int64(rows)},
 			}
 
 			qt := &SearchTask{
