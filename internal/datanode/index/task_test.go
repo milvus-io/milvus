@@ -554,9 +554,9 @@ func (suite *IndexBuildTaskSuite) TestCancelInFlightVamanaDiskIndexBuildAndRetry
 		indexVersion    int32
 		cancelScheduler bool
 	}{
-		{name: "cardinal_vamana_task_cancel", buildID: 9564871, indexVersion: 11, cancelScheduler: false},
-		{name: "cardinal_vamana_scheduler_close", buildID: 9564872, indexVersion: 11, cancelScheduler: true},
-		{name: "knowhere_diskann_scheduler_close", buildID: 9564873, indexVersion: 0, cancelScheduler: true},
+		{name: "vamana_v11_task_cancel", buildID: 9564871, indexVersion: 11, cancelScheduler: false},
+		{name: "vamana_v11_scheduler_close", buildID: 9564872, indexVersion: 11, cancelScheduler: true},
+		{name: "diskann_v0_scheduler_close", buildID: 9564873, indexVersion: 0, cancelScheduler: true},
 	} {
 		suite.Run(tc.name, func() {
 			// Pin build pool to 1 thread during the cancelled build so high-core CI machines
