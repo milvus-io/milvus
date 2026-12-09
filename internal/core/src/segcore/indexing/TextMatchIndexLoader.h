@@ -81,6 +81,7 @@ class TextMatchIndexLoader {
 
     TextMatchIndexLoadInfo load_info_;
     milvus::storage::FileManagerContext file_manager_context_;
+    int64_t estimated_document_count_;
     milvus::Config config_;
     std::string key_;
     milvus::cachinglayer::Meta meta_;
