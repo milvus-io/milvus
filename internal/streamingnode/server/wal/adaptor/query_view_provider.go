@@ -32,12 +32,12 @@ func (w *walAdaptorImpl) QueryViewHandler() worknodehandler.QueryViewHandler {
 	return w.queryViewHandler
 }
 
-func (w *walAdaptorImpl) SearchHitPins(shard qviews.ShardID) (*hitpin.Store, error) {
+func (w *walAdaptorImpl) SearchHitPins(ctx context.Context, shard qviews.ShardID) (*hitpin.Store, error) {
 	h, err := w.queryViewTaskHandler(shard)
 	if err != nil {
 		return nil, err
 	}
-	return h.SearchHitPins(shard)
+	return h.SearchHitPins(ctx, shard)
 }
 
 func (w *walAdaptorImpl) Statistics(ctx context.Context, req *viewpb.StatisticsOnViewRequest) (int64, error) {

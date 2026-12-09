@@ -155,6 +155,7 @@ func assembleAdvancedSearchResults(results []*internalpb.SearchResults) *interna
 			TopK:           result.GetTopK(),
 			SlicedBlob:     result.GetSlicedBlob(),
 			ResultData:     result.GetResultData(),
+			HitLocations:   result.GetHitLocations(),
 			SlicedNumCount: result.GetSlicedNumCount(),
 			SlicedOffset:   result.GetSlicedOffset(),
 			ReqIndex:       int64(index),

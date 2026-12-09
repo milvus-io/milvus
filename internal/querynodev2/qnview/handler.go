@@ -1,6 +1,7 @@
 package qnview
 
 import (
+	"context"
 	"sync"
 
 	"github.com/milvus-io/milvus/internal/views/optimizer"
@@ -64,7 +65,7 @@ type QNQueryViewHandler struct {
 	closed         chan struct{}
 }
 
-func (h *QNQueryViewHandler) SearchHitPins(_ qviews.ShardID) (*hitpin.Store, error) {
+func (h *QNQueryViewHandler) SearchHitPins(_ context.Context, _ qviews.ShardID) (*hitpin.Store, error) {
 	return &h.hitPins, nil
 }
 

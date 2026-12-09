@@ -22,6 +22,7 @@ import (
 // Framework serves unary and streaming Phase 2 RPCs for either role.
 type Framework struct {
 	viewpb.UnimplementedViewQueryServiceServer
+	pins       HitPinProvider
 	execution  nodeExecution
 	activeRPCs atomic.Int64
 }
@@ -112,6 +113,7 @@ func (s *Framework) SearchOnViewStream(stream viewpb.ViewQueryService_SearchOnVi
 	chunkBytes := int(request.GetStreamChunkBytes())
 	chunks, err := searchreducestream.SplitSearchResult(response.GetLegacyResults(), chunkBytes)
 	if err != nil {
+		s.releaseUnsentHits(stream.Context(), request, response.GetLegacyResults())
 		return status.Errorf(codes.Internal, "split SearchOnView result: %v", err)
 	}
 	for _, chunk := range chunks {
