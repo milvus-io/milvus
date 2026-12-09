@@ -33,7 +33,12 @@ target_include_directories(bitmap_range_benchmark PRIVATE
     ${KNOWHERE_INCLUDE_DIR}
     ${MILVUS_STORAGE_INCLUDE_DIR}
     ${MILVUS_COMMON_INCLUDE_DIR})
-target_link_libraries(bitmap_range_benchmark PRIVATE milvus_core milvus_conan_deps benchmark::benchmark)
+target_link_libraries(bitmap_range_benchmark PRIVATE
+    "$<COMPILE_ONLY:milvus_core>"
+    "$<TARGET_FILE:milvus_core>"
+    folly::folly
+    benchmark::benchmark)
+add_dependencies(bitmap_range_benchmark milvus_core)
 if (LINUX)
     # Same XXH symbol collision as the unit-test binaries, see unittest/CMakeLists.txt.
     target_link_options(bitmap_range_benchmark PRIVATE "LINKER:--allow-multiple-definition")
