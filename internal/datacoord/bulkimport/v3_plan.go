@@ -137,8 +137,8 @@ func writerSpec(segmentSchema *schemapb.CollectionSchema, cfg importV3Config) (*
 // configuration snapshot.
 //
 // totalBytes and totalRows are the decoded bytes and rows the job's preimport
-// measured (preImportV3Totals); they size the fragments of a row capped
-// collection, see importV3FragmentSize.
+// measured (preImportV3Totals); they bound the fragment bytes of a row capped
+// collection for a DataNode that cuts on bytes alone, see importV3FragmentSize.
 func reshardPlan(job ImportJob, p *datapb.ReshardTask, cfg importV3Config, totalBytes, totalRows int64) (*importv3pb.ReshardTaskPlan, error) {
 	jobFiles := lo.SliceToMap(job.GetFiles(), func(file *internalpb.ImportFile) (int64, *internalpb.ImportFile) {
 		return file.GetId(), file
@@ -173,6 +173,7 @@ func reshardPlan(job ImportJob, p *datapb.ReshardTask, cfg importV3Config, total
 		Files:            append([]*internalpb.ImportFile(nil), files...),
 		Options:          append([]*commonpb.KeyValuePair(nil), job.GetOptions()...),
 		FragmentSize:     fragmentSize,
+		FragmentMaxRows:  importV3FragmentMaxRows(job),
 	}, nil
 }
 
@@ -323,23 +324,31 @@ func importFragmentSizeBytes(cfg importV3Config) (int64, error) {
 	return cfg.fragmentSizeInMB * 1024 * 1024, nil
 }
 
-// importV3FragmentSize is the fragment target of a reshard run: the configured
-// fragment size and, for a row capped collection (dataCoord.segment.maxRows),
-// at most half the bytes that maxRows rows of this job take.
+// importV3FragmentMaxRows is the row limit of one fragment of a reshard run:
+// half the row cap of a segment (dataCoord.segment.maxRows), 0 without a cap.
 //
-// Segment planning packs whole fragments into segments of the row capped byte
-// target and never splits one, so a fragment holding more than maxRows rows
-// becomes a segment above the cap: with the default 128 MiB fragment, narrow
-// rows put millions of rows in one fragment. The row size here is the job's
-// preimport estimate (decoded bytes / rows), while the reshard run cuts on the
-// bytes it decodes itself, and the two can differ. Half the capped bytes keeps
-// a fragment below one segment's worth of rows while the estimate is within
-// twice the decoded size, and planning still packs two or more such fragments
-// into one segment.
+// Segment planning packs whole fragments and never splits one, so a fragment
+// has to hold fewer rows than a segment may. The DataNode counts the rows of a
+// bucket and cuts it before a chunk would take it past this limit; half the
+// cap lets planning pack two fragments into one segment.
+func importV3FragmentMaxRows(job ImportJob) int64 {
+	maxRows := importSegmentMaxRows(job)
+	if maxRows <= 0 {
+		return 0
+	}
+	return max(maxRows/2, 1)
+}
+
+// importV3FragmentSize is the byte target of one fragment of a reshard run:
+// the configured fragment size and, for a row capped collection, at most half
+// the bytes that maxRows rows of this job take.
 //
-// A reshard run cuts a bucket only between source chunks, so a fragment holds
-// at least one chunk: a segment of an import can still exceed maxRows by up to
-// the rows of one read batch, as on the legacy import path.
+// The row cap is enforced by importV3FragmentMaxRows, on counted rows. The
+// byte bound here covers a DataNode that does not know that field (a rolling
+// upgrade): it cuts on bytes alone, and with the default 128 MiB fragment
+// narrow rows would put millions of rows in one fragment. The row size is the
+// job's preimport estimate (decoded bytes / rows), so on such a node the bound
+// holds only while the rows of a bucket are at least half that size.
 func importV3FragmentSize(job ImportJob, cfg importV3Config, totalBytes, totalRows int64) (int64, error) {
 	fragmentSize, err := importFragmentSizeBytes(cfg)
 	if err != nil {

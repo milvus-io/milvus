@@ -99,6 +99,7 @@ func (r *reshardPlanExecutor) logSummary() {
 		mlog.Int64("slot", r.slot),
 		mlog.Int64("memoryBudget", r.memory.budget),
 		mlog.Int64("fragmentTarget", r.fragment.target),
+		mlog.Int64("fragmentMaxRows", r.fragment.maxRows),
 		mlog.Int64("effectiveFragmentInput", r.fragment.sortInput),
 		mlog.Int64("residentBudget", r.memory.residentBudget),
 		mlog.Int64("flushConcurrency", r.memory.model.Flushes()),

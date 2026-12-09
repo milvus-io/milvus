@@ -216,6 +216,7 @@ func (t *reshardTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, 
 	}
 	mlog.Info(context.TODO(), "reshard task fragment size",
 		WrapTaskLog(t, mlog.Int64("fragmentSize", plan.GetFragmentSize()),
+			mlog.Int64("fragmentMaxRows", plan.GetFragmentMaxRows()),
 			mlog.Int64("configuredFragmentSize", cfg.fragmentSizeInMB*1024*1024),
 			mlog.Int64("preimportBytes", totalBytes), mlog.Int64("preimportRows", totalRows))...)
 	req := &datapb.ReshardTaskRequest{
