@@ -893,6 +893,20 @@ JsonStatsFilesEqual(const proto::segcore::JsonKeyStats& lhs,
 }
 
 bool
+TextStatsLoadIdentityEqual(const proto::segcore::TextIndexStats& lhs,
+                           const proto::segcore::TextIndexStats& rhs) {
+    return lhs.buildid() == rhs.buildid() && lhs.version() == rhs.version() &&
+           lhs.base_path() == rhs.base_path() &&
+           lhs.memory_size() == rhs.memory_size() &&
+           lhs.current_scalar_index_version() ==
+               rhs.current_scalar_index_version() &&
+           std::equal(lhs.files().begin(),
+                      lhs.files().end(),
+                      rhs.files().begin(),
+                      rhs.files().end());
+}
+
+bool
 JsonStatsLoadIdentityEqual(const proto::segcore::JsonKeyStats& lhs,
                            const proto::segcore::JsonKeyStats& rhs) {
     return lhs.version() == rhs.version() && lhs.buildid() == rhs.buildid() &&
@@ -921,8 +935,10 @@ SegmentLoadInfo::ComputeDiffTextIndexes(LoadDiff& diff,
             continue;
         }
         new_text_indexed.insert(fid);
-        if (!HasFieldInSchema(fid) || !HasTextStatsLog(field_id) ||
-            HasTextIndexCreated(fid)) {
+        const auto* current =
+            HasFieldInSchema(fid) ? GetTextStatsLog(field_id) : nullptr;
+        if (current == nullptr || HasTextIndexCreated(fid) ||
+            !TextStatsLoadIdentityEqual(*current, stats)) {
             diff.text_indexes_to_load[fid] =
                 new_info.ConvertTextIndexStatsToLoadTextIndexInfo(
                     stats, fid, fields);

@@ -6641,6 +6641,10 @@ ChunkedSegmentSealedImpl::CreateTextIndexWithSchema(
     const SealedFieldLayoutPtr& schema_snapshot,
     milvus::OpContext* op_ctx,
     StagedStateCommitter& committer) {
+    // Removed stats can leave a persisted reader in the cloned runtime.
+    committer.Commit([&](RuntimeResourceState&, PublishedSegmentState&) {
+        committer.StageTextIndexDropLocked(field_id);
+    });
     CreateTextIndexWithSchema(
         field_id, schema_snapshot, op_ctx, false, committer.runtime());
 }
