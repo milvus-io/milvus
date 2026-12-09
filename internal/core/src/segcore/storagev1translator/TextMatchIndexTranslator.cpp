@@ -17,14 +17,17 @@
 #include "segcore/storagev1translator/TextMatchIndexTranslator.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <optional>
 #include <string_view>
 #include <type_traits>
 #include <utility>
 
 #include "common/ScopedTimer.h"
+#include "common/Utils.h"
 #include "fmt/core.h"
 #include "glog/logging.h"
 #include "index/TextMatchIndex.h"
@@ -36,6 +39,32 @@
 namespace milvus::segcore::storagev1translator {
 
 namespace {
+
+// Bound the element document count using the capacity validated in the schema.
+int64_t
+EstimateElementDocumentCount(const proto::schema::FieldSchema& schema,
+                             int64_t num_rows) {
+    int64_t capacity = 1;
+    for (const auto& param : schema.type_params()) {
+        if (param.key() != "max_capacity") {
+            continue;
+        }
+        std::string_view value = param.value();
+        if (value.starts_with('+')) {
+            value.remove_prefix(1);
+        }
+        int64_t parsed = 0;
+        const auto* end = value.data() + value.size();
+        const auto [ptr, ec] = std::from_chars(value.data(), end, parsed);
+        if (ec == std::errc{} && ptr == end) {
+            capacity = std::max(capacity, parsed);
+        }
+    }
+    const auto max = std::numeric_limits<int64_t>::max();
+    return num_rows > max / capacity
+               ? max
+               : std::max<int64_t>(num_rows, 0) * capacity;
+}
 
 int64_t
 EstimateValidityBitmapBytes(int64_t num_rows) {
@@ -55,6 +84,7 @@ TextMatchIndexTranslator::TextMatchIndexTranslator(
     milvus::Config config)
     : load_info_(std::move(load_info)),
       file_manager_context_(std::move(file_manager_context)),
+      estimated_document_count_(load_info_.num_rows),
       config_(std::move(config)),
       key_(fmt::format(
           "seg_{}_textindex_{}", load_info_.segment_id, load_info_.field_id)),
@@ -69,6 +99,13 @@ TextMatchIndexTranslator::TextMatchIndexTranslator(
             /* support_eviction */ true,
             std::nullopt,
             milvus::segcore::MetricAttributionFromShard(load_info_.shard)) {
+    const auto& schema = file_manager_context_.fieldDataMeta.field_schema;
+    if (schema.data_type() == proto::schema::Array &&
+        schema.element_type() == proto::schema::VarChar &&
+        IsStructSubField(schema.name())) {
+        estimated_document_count_ =
+            EstimateElementDocumentCount(schema, load_info_.num_rows);
+    }
 }
 
 size_t
@@ -88,7 +125,7 @@ TextMatchIndexTranslator::estimated_loading_usage(
         return {};
     }
     // ignore the cid checking, because there is only one cell
-    auto bitmap_bytes = EstimateValidityBitmapBytes(load_info_.num_rows);
+    auto bitmap_bytes = EstimateValidityBitmapBytes(estimated_document_count_);
     if (load_info_.enable_mmap) {
         return {{bitmap_bytes, load_info_.index_size},
                 {load_info_.index_size, 0}};
