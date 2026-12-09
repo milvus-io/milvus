@@ -453,7 +453,7 @@ func TestRestoreIndexRecipeValidationAndIdentity(t *testing.T) {
 					return &types.BroadcastAppendResult{}, nil
 				}).Build()
 				manager := &Manager{CollectionRestorer: &rootcoord.Core{}, Allocator: &restoreAllocatorTarget{}, IndexEngineVersionManager: &index.VersionManagerImpl{}}
-				snapshot := &snapshotstorage.SnapshotData{Collection: &datapb.CollectionDescription{Schema: &schemapb.CollectionSchema{Name: "source", Properties: []*commonpb.KeyValuePair{{Key: "property", Value: "value"}}}}, Indexes: []*indexpb.IndexInfo{{FieldID: 101, IndexName: "vector_index", TypeParams: []*commonpb.KeyValuePair{{Key: common.MmapEnabledKey, Value: "true"}}}}}
+				snapshot := &snapshotstorage.SnapshotData{Collection: &datapb.CollectionDescription{Schema: &schemapb.CollectionSchema{Name: "source", Properties: []*commonpb.KeyValuePair{{Key: "property", Value: "value"}}}}, Indexes: []*indexpb.IndexInfo{{FieldID: 101, IndexName: "vector_index", IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "HNSW"}}, TypeParams: []*commonpb.KeyValuePair{{Key: common.MmapEnabledKey, Value: "true"}}}}}
 				jobID, err := manager.broadcastRestoreCollection(t.Context(), snapshot, "snapshot", 1, "target", "default", 0, false, "", "")
 				if failure != "" {
 					require.Error(t, err)
