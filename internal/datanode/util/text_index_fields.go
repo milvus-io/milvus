@@ -92,7 +92,7 @@ func StructTextIndexSources(ctx context.Context, schema *schemapb.CollectionSche
 		}
 		return inputs, nil
 	}
-	present, err := textIndexSourceFields(ctx, schema, source, present)
+	present, err := textIndexSourceFields(ctx, targets, source, present)
 	if err != nil {
 		return nil, err
 	}
@@ -128,17 +128,17 @@ func StructTextIndexSources(ctx context.Context, schema *schemapb.CollectionSche
 	return inputs, nil
 }
 
-func textIndexSourceFields(ctx context.Context, schema *schemapb.CollectionSchema, source TextIndexSource, present map[int64]struct{}) (map[int64]struct{}, error) {
+func textIndexSourceFields(ctx context.Context, targets map[int64]*schemapb.StructArrayFieldSchema, source TextIndexSource, present map[int64]struct{}) (map[int64]struct{}, error) {
 	for _, group := range source.InsertLogs {
 		if len(group.GetBinlogs()) == 0 {
 			return nil, merr.WrapErrDataIntegrityMsg("text-index source group %d contains no physical files", group.GetFieldID())
 		}
 	}
 	if source.StorageVersion != storage.StorageV1 {
-		structSubFields := make(map[int64]struct{})
-		for _, st := range schema.GetStructArrayFields() {
+		requiredUniform := make(map[int64]struct{})
+		for _, st := range targets {
 			for _, child := range st.GetFields() {
-				structSubFields[child.GetFieldID()] = struct{}{}
+				requiredUniform[child.GetFieldID()] = struct{}{}
 			}
 		}
 		for _, group := range source.InsertLogs {
@@ -176,7 +176,7 @@ func textIndexSourceFields(ctx context.Context, schema *schemapb.CollectionSchem
 				}
 			}
 			for fieldID, count := range files {
-				if _, ok := structSubFields[fieldID]; ok && count != len(paths) {
+				if _, ok := requiredUniform[fieldID]; ok && count != len(paths) {
 					return nil, merr.WrapErrDataIntegrityMsg(
 						"struct sub-field %d is stored in %d of %d files of column group %d",
 						fieldID, count, len(paths), group.GetFieldID())

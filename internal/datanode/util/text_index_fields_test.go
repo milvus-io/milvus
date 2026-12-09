@@ -161,6 +161,28 @@ func TestStructTextIndexSources(t *testing.T) {
 		require.Contains(t, missing, int64(201))
 		require.Equal(t, int64(202), missing[201].GetSiblingFieldSchema().GetFieldID())
 	})
+	t.Run("packed V2 ignores partial sub-field of unrelated non-text struct", func(t *testing.T) {
+		multiStructSchema := structTextIndexSchema()
+		multiStructSchema.StructArrayFields = append(multiStructSchema.StructArrayFields, &schemapb.StructArrayFieldSchema{
+			FieldID: 300,
+			Name:    "other",
+			Fields: []*schemapb.FieldSchema{{
+				FieldID: 301, Name: "other[id]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64,
+			}},
+		})
+		read := mockey.Mock(packed.GetPackedFileFieldIDs).To(func(paths []string, _ *indexpb.StorageConfig, _ *indexcgopb.StoragePluginContext) ([][]int64, error) {
+			require.Equal(t, []string{"first.parquet", "second.parquet"}, paths)
+			return [][]int64{{202}, {202, 301}}, nil
+		}).Build()
+		defer read.UnPatch()
+		missing, err := StructTextIndexSources(ctx, multiStructSchema, TextIndexSource{
+			StorageVersion: storage.StorageV2,
+			InsertLogs:     []*datapb.FieldBinlog{{FieldID: 0, Binlogs: []*datapb.Binlog{{LogPath: "first.parquet"}, {LogPath: "second.parquet"}}}},
+		})
+		require.NoError(t, err)
+		require.Contains(t, missing, int64(201))
+		require.Equal(t, int64(202), missing[201].GetSiblingFieldSchema().GetFieldID())
+	})
 	t.Run("packed V2 rejects mismatched footer count or empty file inventory", func(t *testing.T) {
 		for _, inventories := range [][][]int64{{{202}}, {{202}, {}}} {
 			read := mockey.Mock(packed.GetPackedFileFieldIDs).To(func(paths []string, _ *indexpb.StorageConfig, _ *indexcgopb.StoragePluginContext) ([][]int64, error) {
