@@ -18,6 +18,7 @@ package meta
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -1646,6 +1647,67 @@ func (suite *ResourceManagerSuite) TestSetupInMemResourceGroup_NodeIDMapCleanup(
 	suite.Equal("rg1", suite.manager.nodeIDMap[1])
 	_, exists := suite.manager.nodeIDMap[2]
 	suite.False(exists, "nodeIDMap should not contain node 2 after it was removed from rg1")
+}
+
+func TestDropPrecheckSerializesWithNodeReconciliation(t *testing.T) {
+	paramtable.Init()
+	ctx := t.Context()
+	const (
+		source         = "draining"
+		departed int64 = 10
+		live     int64 = 11
+	)
+	nodes := session.NewNodeManager()
+	nodes.Add(session.NewNodeInfo(session.ImmutableNodeInfo{NodeID: live}))
+	catalog := metastoremocks.NewQueryCoordCatalog(t)
+	manager := NewResourceManager(catalog, nodes)
+	group := &querypb.ResourceGroup{Name: source, Config: newResourceGroupConfig(0, 0), Nodes: []int64{departed, live}}
+	catalog.EXPECT().GetResourceGroups(ctx).Return([]*querypb.ResourceGroup{group}, nil).Once()
+	require.NoError(t, manager.Recover(ctx))
+
+	catalog.EXPECT().SaveResourceGroup(ctx, mock.Anything).Return(context.DeadlineExceeded).Once()
+	require.ErrorIs(t, manager.ReconcileNodes(ctx), context.DeadlineExceeded)
+	require.Equal(t, source, manager.GetResourceGroupByNodeID(departed))
+
+	persisted := map[string][]int64{source: group.GetNodes()}
+	save := func(_ context.Context, groups ...*querypb.ResourceGroup) {
+		for _, rg := range groups {
+			persisted[rg.GetName()] = rg.GetNodes()
+		}
+	}
+	var reconciled chan error
+	catalog.EXPECT().SaveResourceGroup(ctx, mock.Anything).Run(save).Return(nil).Maybe()
+	catalog.EXPECT().SaveResourceGroup(ctx, mock.Anything, mock.Anything).Run(func(ctx context.Context, groups ...*querypb.ResourceGroup) {
+		// Hold the transfer at the catalog boundary while the observer tries
+		// to reconcile the same group.
+		started := make(chan struct{})
+		reconciled = make(chan error, 1)
+		go func() {
+			close(started)
+			reconciled <- manager.ReconcileNodes(ctx)
+		}()
+		<-started
+		select {
+		case err := <-reconciled:
+			t.Fatalf("node reconciliation returned %v before the drop precheck committed its transfer", err)
+		case <-time.After(100 * time.Millisecond):
+		}
+		save(ctx, groups...)
+	}).Return(nil).Once()
+
+	ignored, err := manager.CheckIfResourceGroupDropable(ctx, source)
+	require.NoError(t, err)
+	require.False(t, ignored)
+	require.NotNil(t, reconciled, "the precheck must transfer the live node")
+	require.NoError(t, <-reconciled)
+	require.Empty(t, persisted[source])
+	require.Equal(t, []int64{live}, persisted[DefaultResourceGroupName])
+	require.Empty(t, manager.GetResourceGroupByNodeID(departed))
+	require.Equal(t, DefaultResourceGroupName, manager.GetResourceGroupByNodeID(live))
+
+	catalog.EXPECT().RemoveResourceGroup(ctx, source).Return(nil).Once()
+	require.NoError(t, manager.DropResourceGroup(ctx, source))
+	require.False(t, manager.ContainResourceGroup(ctx, source))
 }
 
 func TestReconcileNodeRemovalAfterResourceGroupSwap(t *testing.T) {
