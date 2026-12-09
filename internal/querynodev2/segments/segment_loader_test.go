@@ -41,9 +41,11 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/mocks/util/mock_segcore"
+	"github.com/milvus-io/milvus/internal/querynodev2/pkoracle"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments/state"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/util/bloomfilter"
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
@@ -4226,4 +4228,31 @@ func TestLoadingResourceConcurrentCommit(t *testing.T) {
 		reservation.Release()
 	}
 	require.Zero(t, loader.committedResource)
+}
+
+func TestLoadBloomFilterSetVarCharBounds(t *testing.T) {
+	alice := storage.NewVarCharPrimaryKey("alice")
+	stats, err := storage.NewPrimaryKeyStatsWithConfig(100, int64(schemapb.DataType_VarChar), storage.PkStatsConfig{
+		Capacity:              1,
+		BloomFilterType:       bloomfilter.BasicBFName,
+		MaxBloomFalsePositive: 0.01,
+	})
+	require.NoError(t, err)
+	stats.Update(alice)
+	stats.MaxPk = nil // The writer serializes this bound as JSON null.
+	writer := &storage.StatsWriter{}
+	require.NoError(t, writer.GenerateList([]*storage.PrimaryKeyStats{stats}))
+
+	bfs := pkoracle.NewBloomFilterSet(1, 1, SegmentTypeSealed)
+	loader := &segmentLoader{}
+	require.NoError(t, loader.loadBloomFilter(t.Context(), bfs, []string{"stats/" + storage.CompoundStatsType.LogIdx()},
+		func(context.Context, []string) ([][]byte, error) {
+			return [][]byte{writer.GetBuffer()}, nil
+		}))
+	require.True(t, bfs.PkCandidateExist())
+	require.NotNil(t, bfs.GetMinPk())
+	assert.Equal(t, alice, *bfs.GetMinPk())
+	assert.Nil(t, bfs.GetMaxPk())
+	assert.True(t, bfs.MayPkExist(storage.NewLocationsCache(alice)))
+	assert.Equal(t, []bool{true}, bfs.BatchPkExist(storage.NewBatchLocationsCache([]storage.PrimaryKey{alice})))
 }

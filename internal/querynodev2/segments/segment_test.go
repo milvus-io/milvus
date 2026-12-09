@@ -851,6 +851,27 @@ func TestBaseSegment_GetMinMaxPkWithStats(t *testing.T) {
 	assert.NotNil(t, maxPk)
 }
 
+func TestBaseSegment_GetMinMaxPkWithHistoricalStats(t *testing.T) {
+	bs := newTestBaseSegment(100, 10)
+	bfs := pkoracle.NewBloomFilterSet(bs.ID(), bs.Partition(), SegmentTypeSealed)
+	bs.SetPKCandidate(bfs)
+	assert.Nil(t, bs.GetMinPk())
+	assert.Nil(t, bs.GetMaxPk())
+
+	minPk := storage.NewVarCharPrimaryKey("")
+	maxPk := storage.NewVarCharPrimaryKey("bob")
+	bfs.AddHistoricalStats(&storage.PkStatistics{MinPK: minPk, MaxPK: maxPk})
+	require.NotNil(t, bs.GetMinPk())
+	assert.Equal(t, minPk, *bs.GetMinPk())
+	require.NotNil(t, bs.GetMaxPk())
+	assert.Equal(t, maxPk, *bs.GetMaxPk())
+
+	bfs.AddHistoricalStats(&storage.PkStatistics{MinPK: storage.NewVarCharPrimaryKey("m")})
+	require.NotNil(t, bs.GetMinPk())
+	assert.Equal(t, minPk, *bs.GetMinPk())
+	assert.Nil(t, bs.GetMaxPk())
+}
+
 // TestBaseSegment_PkCandidateNil tests pkCandidate wrapper methods when candidate is nil.
 func TestBaseSegment_PkCandidateNil(t *testing.T) {
 	paramtable.Init()

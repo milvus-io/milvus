@@ -19,6 +19,7 @@ package delegator
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"strconv"
@@ -31,6 +32,7 @@ import (
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"google.golang.org/protobuf/proto"
 
@@ -3004,4 +3006,79 @@ func TestDeleteBuffer_CatchUpUsesCommitTs(t *testing.T) {
 
 func TestDelegatorDataSuite(t *testing.T) {
 	suite.Run(t, new(DelegatorDataSuite))
+}
+
+func TestForwardBufferedDeletesVarCharBounds(t *testing.T) {
+	paramtable.Init()
+
+	const fieldID = 100
+	alice := storage.NewVarCharPrimaryKey("alice")
+	empty := storage.NewVarCharPrimaryKey("")
+	stats, err := storage.NewPrimaryKeyStatsWithConfig(fieldID, int64(schemapb.DataType_VarChar), storage.PkStatsConfig{
+		Capacity:              2,
+		BloomFilterType:       bloomfilter.BasicBFName,
+		MaxBloomFalsePositive: 0.01,
+	})
+	require.NoError(t, err)
+	stats.Update(alice)
+	stats.Update(empty)
+	writer := &storage.StatsWriter{}
+	require.NoError(t, writer.Generate(stats))
+
+	for _, tt := range []struct {
+		name    string
+		max     json.RawMessage
+		wantPKs []string
+		wantTss []uint64
+	}{
+		{name: "missing max", wantPKs: []string{"alice", ""}, wantTss: []uint64{101, 102}},
+		{name: "explicit empty max", max: json.RawMessage(`""`), wantPKs: []string{""}, wantTss: []uint64{102}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var fields map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(writer.GetBuffer(), &fields))
+			if tt.max == nil {
+				delete(fields, "maxPk")
+			} else {
+				fields["maxPk"] = tt.max
+			}
+			payload, err := json.Marshal(fields)
+			require.NoError(t, err)
+
+			decoded, err := storage.DeserializeBloomFilterStats(
+				[]string{storage.DefaultStatsType.LogIdx()}, []*storage.Blob{{Value: payload}})
+			require.NoError(t, err)
+			require.Len(t, decoded, 1)
+
+			info := &querypb.SegmentLoadInfo{CollectionID: 1, PartitionID: 2, SegmentID: 3}
+			candidate := pkoracle.NewBloomFilterSet(info.GetSegmentID(), info.GetPartitionID(), commonpb.SegmentState_Sealed)
+			candidate.AddHistoricalStats(&storage.PkStatistics{
+				PkFilter: decoded[0].BF,
+				MinPK:    decoded[0].MinPk,
+				MaxPK:    decoded[0].MaxPk,
+			})
+
+			records := []*deletebuffer.Item{{
+				Ts: 102,
+				Data: []deletebuffer.BufferItem{{
+					PartitionID: info.GetPartitionID(),
+					DeleteData:  *storage.NewDeleteData([]storage.PrimaryKey{alice, empty}, []uint64{101, 102}),
+				}},
+			}}
+			worker := cluster.NewMockWorker(t)
+			worker.EXPECT().Delete(mock.Anything, mock.Anything).
+				Run(func(_ context.Context, req *querypb.DeleteRequest) {
+					assert.Equal(t, info.GetSegmentID(), req.GetSegmentId())
+					assert.Equal(t, tt.wantPKs, req.GetPrimaryKeys().GetStrId().GetData())
+					assert.Equal(t, tt.wantTss, req.GetTimestamps())
+				}).Return(nil).Once()
+			forwarder := NewBufferedForwarder(1024, deleteViaWorker(t.Context(), worker, 1, info, querypb.DataScope_Historical))
+			sd := &shardDelegator{}
+			tsHit, bfHit, err := sd.processDeleteRecords(candidate, records, forwarder)
+			require.NoError(t, err)
+			assert.EqualValues(t, 2, tsHit)
+			assert.EqualValues(t, len(tt.wantPKs), bfHit)
+			require.NoError(t, forwarder.Flush())
+		})
+	}
 }
