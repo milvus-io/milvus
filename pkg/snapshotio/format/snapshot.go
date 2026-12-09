@@ -23,6 +23,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"io"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -30,6 +31,7 @@ import (
 	"github.com/hamba/avro/v2"
 	"github.com/hamba/avro/v2/ocf"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
@@ -89,6 +91,10 @@ func ManifestSchema() (avro.Schema, error) {
 			`{"name": "index_store_path_version", "type": "int", "default": 0},
 			{"name": "index_type", "type": "string", "default": ""},
 			{"name": "encryption_state", "type": "int", "default": 0}`, 1)
+		schema = strings.Replace(schema,
+			`{"name": "commit_timestamp", "type": "long", "default": 0},`,
+			`{"name": "commit_timestamp", "type": "long", "default": 0},
+			{"name": "stats", "type": ["null", "bytes"], "default": null},`, 1)
 		manifestSchema, manifestSchemaErr = avro.Parse(schema)
 	})
 	return manifestSchema, manifestSchemaErr
@@ -226,6 +232,7 @@ type ManifestEntry struct {
 	StorageVersion    int64                   `avro:"storage_version"`
 	IsSorted          bool                    `avro:"is_sorted"`
 	CommitTimestamp   int64                   `avro:"commit_timestamp"`
+	Stats             *[]byte                 `avro:"stats"`
 }
 
 // AvroFieldBinlog represents datapb.FieldBinlog in Avro-compatible format.
@@ -326,7 +333,12 @@ func MarshalSegmentManifest(segment *datapb.SegmentDescription) ([]byte, error) 
 	if err != nil {
 		return nil, merr.WrapErrServiceInternalErr(err, "failed to create avro container")
 	}
-	if err := encoder.Encode(SegmentToManifestEntry(segment)); err != nil {
+	entry, err := segmentToManifestEntry(segment)
+	if err != nil {
+		_ = encoder.Close()
+		return nil, err
+	}
+	if err := encoder.Encode(entry); err != nil {
 		_ = encoder.Close()
 		return nil, merr.WrapErrServiceInternalErr(err, "failed to serialize entry to avro")
 	}
@@ -369,7 +381,11 @@ func ParseSegmentManifest(data []byte, formatVersion int) (*datapb.SegmentDescri
 		if err := decoder.Error(); err != nil {
 			return nil, merr.WrapErrServiceInternalErr(err, "failed to read avro container")
 		}
-		return ManifestEntryToSegment(record), nil
+		segment, err := manifestEntryToSegment(record)
+		if err != nil {
+			return nil, err
+		}
+		return segment, nil
 	}
 	if formatVersion >= SelfDescribingManifestVersion {
 		return nil, merr.WrapErrServiceInternalMsg("snapshot format %d requires an avro container", formatVersion)
@@ -382,7 +398,11 @@ func ParseSegmentManifest(data []byte, formatVersion int) (*datapb.SegmentDescri
 	if err := avro.Unmarshal(avroSchema, data, &record); err != nil {
 		return nil, merr.WrapErrServiceInternalErr(err, "failed to parse avro data")
 	}
-	return ManifestEntryToSegment(record), nil
+	segment, err := manifestEntryToSegment(record)
+	if err != nil {
+		return nil, err
+	}
+	return segment, nil
 }
 
 // validateOCFBlockSizes scans framing without allocating block buffers. The OCF
@@ -410,8 +430,14 @@ func validateOCFBlockSizes(data []byte) error {
 	return merr.WrapErrDataIntegrity(reader.Error, "failed to read avro container framing")
 }
 
-// SegmentToManifestEntry converts a protobuf SegmentDescription to Avro format.
+// SegmentToManifestEntry converts a protobuf SegmentDescription to Avro format,
+// dropping Stats on marshal failure; use MarshalSegmentManifest to surface errors.
 func SegmentToManifestEntry(segment *datapb.SegmentDescription) ManifestEntry {
+	entry, _ := segmentToManifestEntry(segment)
+	return entry
+}
+
+func segmentToManifestEntry(segment *datapb.SegmentDescription) (ManifestEntry, error) {
 	var avroBinlogFiles []AvroFieldBinlog
 	for _, binlog := range segment.GetBinlogs() {
 		avroBinlogFiles = append(avroBinlogFiles, FieldBinlogToAvro(binlog))
@@ -437,7 +463,7 @@ func SegmentToManifestEntry(segment *datapb.SegmentDescription) ManifestEntry {
 		avroIndexFiles = append(avroIndexFiles, IndexFilePathInfoToAvro(indexFile))
 	}
 
-	return ManifestEntry{
+	entry := ManifestEntry{
 		SegmentID:         segment.GetSegmentId(),
 		PartitionID:       segment.GetPartitionId(),
 		SegmentLevel:      int64(segment.GetSegmentLevel()),
@@ -456,10 +482,24 @@ func SegmentToManifestEntry(segment *datapb.SegmentDescription) ManifestEntry {
 		IsSorted:          segment.GetIsSorted(),
 		CommitTimestamp:   int64(segment.GetCommitTimestamp()),
 	}
+	if stats := segment.GetStats(); stats != nil {
+		encoded, err := proto.MarshalOptions{Deterministic: true}.Marshal(stats)
+		if err != nil {
+			return entry, merr.WrapErrServiceInternalErr(err, "failed to marshal segment stats")
+		}
+		entry.Stats = &encoded
+	}
+	return entry, nil
 }
 
-// ManifestEntryToSegment converts an Avro manifest record to a protobuf segment.
+// ManifestEntryToSegment converts an Avro manifest record to a protobuf segment,
+// leaving Stats nil on decode failure; use ParseSegmentManifest to surface errors.
 func ManifestEntryToSegment(record ManifestEntry) *datapb.SegmentDescription {
+	segment, _ := manifestEntryToSegment(record)
+	return segment
+}
+
+func manifestEntryToSegment(record ManifestEntry) (*datapb.SegmentDescription, error) {
 	segment := &datapb.SegmentDescription{
 		SegmentId:       record.SegmentID,
 		PartitionId:     record.PartitionID,
@@ -490,7 +530,55 @@ func ManifestEntryToSegment(record ManifestEntry) *datapb.SegmentDescription {
 	}
 	segment.TextIndexFiles = AvroToTextIndexMap(record.TextIndexFiles)
 	segment.JsonKeyIndexFiles = AvroToJSONKeyIndexMap(record.JSONKeyIndexFiles)
-	return segment
+	if record.Stats != nil {
+		stats := &datapb.Statistics{}
+		if err := proto.Unmarshal(*record.Stats, stats); err != nil {
+			return segment, merr.WrapErrDataIntegrity(err, "failed to unmarshal segment stats from manifest")
+		}
+		if err := validateSegmentStatistics(stats, record.SegmentID, record.NumOfRows); err != nil {
+			return segment, err
+		}
+		segment.Stats = stats
+	}
+	return segment, nil
+}
+
+func validateSegmentStatistics(stats *datapb.Statistics, segmentID, numOfRows int64) error {
+	insertSize := stats.GetInsertBinlogSize()
+	statsSize := stats.GetStatsBinlogSize()
+	deltaSize := stats.GetDeltaBinlogSize()
+	if insertSize < 0 ||
+		statsSize < 0 ||
+		deltaSize < 0 ||
+		stats.GetDeleteNumRows() < 0 ||
+		stats.GetInsertBinlogCount() < 0 ||
+		stats.GetDeltaBinlogCount() < 0 {
+		return merr.WrapErrDataIntegrityMsg("segment %d has negative statistics counters", segmentID)
+	}
+	if insertSize > math.MaxInt64-statsSize || insertSize+statsSize > math.MaxInt64-deltaSize {
+		return merr.WrapErrDataIntegrityMsg("segment %d total binlog size overflows int64", segmentID)
+	}
+	for _, quantile := range stats.GetTimestampQuantiles() {
+		if quantile < 0 {
+			return merr.WrapErrDataIntegrityMsg("segment %d has negative timestamp quantile %d", segmentID, quantile)
+		}
+	}
+	for fieldID, count := range stats.GetNullCounts() {
+		if count < 0 || (numOfRows >= 0 && count > numOfRows) {
+			return merr.WrapErrDataIntegrityMsg("segment %d field %d has invalid null count %d for %d rows", segmentID, fieldID, count, numOfRows)
+		}
+	}
+	for fieldID, count := range stats.GetValidElementCounts() {
+		if count < 0 {
+			return merr.WrapErrDataIntegrityMsg("segment %d field %d has negative valid element count %d", segmentID, fieldID, count)
+		}
+	}
+	for _, group := range stats.GetLoadResource().GetColumnGroups() {
+		if group.GetMemorySize() < 0 {
+			return merr.WrapErrDataIntegrityMsg("segment %d column group %d has negative memory size %d", segmentID, group.GetGroupId(), group.GetMemorySize())
+		}
+	}
+	return nil
 }
 
 // FieldBinlogToAvro converts protobuf FieldBinlog to Avro format.

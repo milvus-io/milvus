@@ -18,6 +18,7 @@ package copysegment
 
 import (
 	"context"
+	"math"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -28,8 +29,10 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
@@ -37,12 +40,16 @@ import (
 	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 type CopySegmentTaskSuite struct {
@@ -1572,4 +1579,305 @@ func (s *CopySegmentTaskSuite) TestQueryTaskOnWorker_WorkerLossDoesNotResetWhenJ
 	s.EqualValues(10, updatedTask.GetNodeId())
 	s.Equal(datapb.CopySegmentJobState_CopySegmentJobFailed,
 		copyMeta.GetJob(context.Background(), 100).GetState())
+}
+
+func TestSyncCopySegmentTaskPreservesV3Stats(t *testing.T) {
+	ctx := context.Background()
+	schema := &schemapb.CollectionSchema{
+		Name: "v3_coll",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{
+				FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "128"}},
+			},
+		},
+	}
+
+	newHarness := func(seg *meta.SegmentInfo, collSchema *schemapb.CollectionSchema) (*meta.Meta, CopySegmentMeta, CopySegmentTask, *index.IndexMeta) {
+		catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+		mt := &meta.Meta{
+			Ctx:         ctx,
+			Catalog:     catalog,
+			Segments:    meta.NewSegmentsInfo(),
+			Collections: typeutil.NewConcurrentMap[typeutil.UniqueID, *meta.CollectionInfo](),
+		}
+		if collSchema != nil {
+			mt.AddCollection(&meta.CollectionInfo{ID: seg.GetCollectionID(), Schema: collSchema})
+		}
+		require.NoError(t, mt.AddSegment(ctx, seg))
+		copyMeta, err := NewCopySegmentMeta(ctx, catalog, mt, nil, nil, nil)
+		require.NoError(t, err)
+		job := newTestCopyJob(100, datapb.CopySegmentJobState_CopySegmentJobExecuting).(*Job)
+		job.CollectionId = seg.GetCollectionID()
+		require.NoError(t, copyMeta.AddJob(ctx, job))
+		task := CreateTestCopyTask(seg.GetCollectionID(), seg.GetID()).(*Task)
+		require.NoError(t, copyMeta.AddTask(ctx, task))
+		im := index.CreateTestIndexMeta(t, seg.GetCollectionID(), nil, catalog)
+		return mt, copyMeta, task, im
+	}
+
+	syncOne := func(t *testing.T, mt *meta.Meta, copyMeta CopySegmentMeta, task CopySegmentTask, im *index.IndexMeta, res *datapb.CopySegmentResult) {
+		t.Helper()
+		resp := &datapb.QueryCopySegmentResponse{
+			State:          datapb.CopySegmentTaskState_CopySegmentTaskCompleted,
+			SegmentResults: []*datapb.CopySegmentResult{res},
+		}
+		require.NoError(t, SyncCopySegmentTask(task, resp, copyMeta, mt, im))
+	}
+
+	t.Run("V3 empty result binlogs preserves pre-registered Stats", func(t *testing.T) {
+		expectedStats := &datapb.Statistics{
+			InsertBinlogSize:  512 << 20,
+			StatsBinlogSize:   4 << 20,
+			DeltaBinlogSize:   1 << 20,
+			DeleteNumRows:     25,
+			InsertBinlogCount: 3,
+			DeltaBinlogCount:  2,
+			LoadResource: &datapb.LoadResourceStatistics{
+				ColumnGroups: []*datapb.ColumnGroupStatistics{
+					{GroupId: 0, FieldIds: []int64{100}, MemorySize: 8 << 20},
+					{GroupId: 1, FieldIds: []int64{101}, MemorySize: 504 << 20},
+				},
+			},
+		}
+		seg := meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 2001, CollectionID: 1, PartitionID: 10, InsertChannel: "ch1",
+			NumOfRows: 100000, State: commonpb.SegmentState_Importing, IsImporting: true,
+			Level: datapb.SegmentLevel_L1, StorageVersion: storage.StorageV3,
+			Stats: expectedStats,
+		})
+		mt, copyMeta, task, im := newHarness(seg, schema)
+		syncOne(t, mt, copyMeta, task, im, &datapb.CopySegmentResult{
+			SegmentId:    2001,
+			ImportedRows: 100000,
+			ManifestPath: packed.MarshalManifestPath("files/insert_log/1/10/2001", 2),
+		})
+		got := mt.GetSegment(ctx, 2001)
+		require.NotNil(t, got)
+		assert.Equal(t, commonpb.SegmentState_Flushed, got.GetState())
+		assert.True(t, proto.Equal(expectedStats, got.GetStats()))
+		assert.Equal(t, int64((512<<20)+(4<<20)+(1<<20)), got.GetSegmentSize())
+	})
+
+	t.Run("legacy 3.07 restarted snapshot recovers exact physical stats from worker manifest copy", func(t *testing.T) {
+		seg := meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 2020, CollectionID: 1, PartitionID: 10, InsertChannel: "ch1",
+			NumOfRows: 10000, State: commonpb.SegmentState_Importing, IsImporting: true,
+			Level: datapb.SegmentLevel_L1, StorageVersion: storage.StorageV3,
+		})
+		mt, copyMeta, task, im := newHarness(seg, schema)
+		syncOne(t, mt, copyMeta, task, im, &datapb.CopySegmentResult{
+			SegmentId:    2020,
+			ImportedRows: 10000,
+			Deltalogs: []*datapb.FieldBinlog{{
+				FieldID: 0,
+				Binlogs: []*datapb.Binlog{{LogID: 9, EntriesNum: 20, MemorySize: 512, TimestampFrom: 500, TimestampTo: 600}},
+			}},
+			ManifestPath: packed.MarshalManifestPath("files/insert_log/1/10/2020", 4),
+			Stats: &datapb.Statistics{
+				InsertBinlogSize:  40 << 20,
+				InsertBinlogCount: 2,
+				StatsBinlogSize:   4096,
+				DeleteNumRows:     1020,
+				DeltaBinlogCount:  2,
+				DeltaBinlogSize:   8192,
+				Formats:           []string{"parquet"},
+				LoadResource: &datapb.LoadResourceStatistics{
+					ColumnGroups: []*datapb.ColumnGroupStatistics{
+						{GroupId: 0, FieldIds: []int64{100}, MemorySize: 2 << 20},
+						{GroupId: 1, FieldIds: []int64{101}, MemorySize: 38 << 20},
+					},
+				},
+			},
+		})
+		got := mt.GetSegment(ctx, 2020)
+		require.NotNil(t, got)
+		assert.Equal(t, int64(40<<20), got.GetStats().GetInsertBinlogSize())
+		assert.Equal(t, int64(2), got.GetStats().GetInsertBinlogCount())
+		assert.Equal(t, int64(4096), got.GetStats().GetStatsBinlogSize())
+		assert.Equal(t, int64(1020), got.GetStats().GetDeleteNumRows())
+		assert.Equal(t, int64(2), got.GetStats().GetDeltaBinlogCount())
+		assert.Equal(t, int64(8192), got.GetStats().GetDeltaBinlogSize())
+		assert.Equal(t, uint64(500), got.GetStats().GetDeltaTimestampFrom())
+		assert.Equal(t, uint64(600), got.GetStats().GetDeltaTimestampTo())
+		assert.Equal(t, []string{"parquet"}, got.GetStats().GetFormats())
+		require.Len(t, got.GetStats().GetLoadResource().GetColumnGroups(), 2)
+
+		// Legacy cross-cluster V3 L0 segment with empty Deltalogs recovers exact deletes from worker Stats.
+		l0Seg := meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 2021, CollectionID: 1, PartitionID: -1, InsertChannel: "ch1",
+			NumOfRows: 0, State: commonpb.SegmentState_Importing, IsImporting: true,
+			Level: datapb.SegmentLevel_L0, StorageVersion: storage.StorageV3,
+		})
+		mtL0, copyMetaL0, taskL0, imL0 := newHarness(l0Seg, schema)
+		syncOne(t, mtL0, copyMetaL0, taskL0, imL0, &datapb.CopySegmentResult{
+			SegmentId:    2021,
+			ManifestPath: packed.MarshalManifestPath("files/insert_log/1/-1/2021", 2),
+			Stats: &datapb.Statistics{
+				DeleteNumRows:    5000,
+				DeltaBinlogCount: 3,
+				DeltaBinlogSize:  65536,
+			},
+		})
+		gotL0 := mtL0.GetSegment(ctx, 2021)
+		require.NotNil(t, gotL0)
+		assert.Equal(t, int64(0), gotL0.GetStats().GetInsertBinlogSize())
+		assert.Equal(t, int64(5000), gotL0.GetStats().GetDeleteNumRows())
+		assert.Equal(t, int64(3), gotL0.GetStats().GetDeltaBinlogCount())
+		assert.Equal(t, int64(65536), gotL0.GetStats().GetDeltaBinlogSize())
+	})
+
+	t.Run("legacy Spark-backfilled snapshot trusts recomputed worker Stats over stale PB binlogs", func(t *testing.T) {
+		const numRows = int64(100_000)
+		evolvedSchema := &schemapb.CollectionSchema{
+			Name: "v3_nullable_backfill_coll",
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+				{
+					FieldID: 101, Name: "vec8", DataType: schemapb.DataType_FloatVector,
+					TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "8"}},
+				},
+				{
+					FieldID: 102, Name: "vec128", DataType: schemapb.DataType_FloatVector, Nullable: true,
+					TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "128"}},
+				},
+			},
+		}
+		originalPB := []*datapb.FieldBinlog{
+			{FieldID: 0, ChildFields: []int64{0, 1, 100}, Format: "parquet", Binlogs: []*datapb.Binlog{{LogID: 1, EntriesNum: numRows, TimestampFrom: 100, TimestampTo: 200, MemorySize: 800_000}}},
+			{FieldID: 101, ChildFields: []int64{101}, Format: "parquet", Binlogs: []*datapb.Binlog{{LogID: 2, EntriesNum: numRows, TimestampFrom: 100, TimestampTo: 200, MemorySize: 3_200_000}}},
+		}
+
+		// Case 1: Unmaterialized nullable 128D vector — worker scanned manifest (2 groups, 4 MB).
+		segUnmat := meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 2025, CollectionID: 1, PartitionID: 10, InsertChannel: "ch1",
+			NumOfRows: numRows, State: commonpb.SegmentState_Importing, IsImporting: true,
+			Level: datapb.SegmentLevel_L1, StorageVersion: storage.StorageV3,
+		})
+		mt1, copyMeta1, task1, im1 := newHarness(segUnmat, evolvedSchema)
+		syncOne(t, mt1, copyMeta1, task1, im1, &datapb.CopySegmentResult{
+			SegmentId:    2025,
+			ImportedRows: numRows,
+			Binlogs:      originalPB,
+			ManifestPath: packed.MarshalManifestPath("files/insert_log/1/10/2025", 2),
+			Stats: &datapb.Statistics{
+				InsertBinlogSize:   4_000_000,
+				InsertBinlogCount:  2,
+				TimestampFrom:      100,
+				TimestampTo:        200,
+				TimestampQuantiles: []int64{120, 140, 160, 180, 200},
+				NullCounts:         map[int64]int64{100: 0, 101: 0},
+				Formats:            []string{"parquet"},
+				LoadResource: &datapb.LoadResourceStatistics{
+					ColumnGroups: []*datapb.ColumnGroupStatistics{
+						{GroupId: 0, FieldIds: []int64{0, 1, 100}, MemorySize: 800_000},
+						{GroupId: 1, FieldIds: []int64{101}, MemorySize: 3_200_000},
+					},
+				},
+			},
+		})
+		gotUnmat := mt1.GetSegment(ctx, 2025)
+		require.NotNil(t, gotUnmat)
+		assert.Equal(t, int64(4_000_000), gotUnmat.GetStats().GetInsertBinlogSize())
+		assert.Equal(t, int64(2), gotUnmat.GetStats().GetInsertBinlogCount())
+		require.Len(t, gotUnmat.GetStats().GetLoadResource().GetColumnGroups(), 2)
+		assert.Equal(t, uint64(100), gotUnmat.GetStats().GetTimestampFrom())
+		assert.Equal(t, uint64(200), gotUnmat.GetStats().GetTimestampTo())
+
+		// Case 2: Spark-backfilled nullable 128D vector (manifest has 3rd group [102] totaling 55 MB,
+		// while legacy PB binlogs still list only the original 2 groups totaling 4 MB).
+		segBackfilled := meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 2026, CollectionID: 1, PartitionID: 10, InsertChannel: "ch1",
+			NumOfRows: numRows, State: commonpb.SegmentState_Importing, IsImporting: true,
+			Level: datapb.SegmentLevel_L1, StorageVersion: storage.StorageV3,
+		})
+		mt2, copyMeta2, task2, im2 := newHarness(segBackfilled, evolvedSchema)
+		syncOne(t, mt2, copyMeta2, task2, im2, &datapb.CopySegmentResult{
+			SegmentId:    2026,
+			ImportedRows: numRows,
+			Binlogs:      originalPB,
+			ManifestPath: packed.MarshalManifestPath("files/insert_log/1/10/2026", 3),
+			Stats: &datapb.Statistics{
+				InsertBinlogSize:   55_200_000,
+				InsertBinlogCount:  3,
+				StatsBinlogSize:    4096,
+				TimestampFrom:      100,
+				TimestampTo:        200,
+				TimestampQuantiles: []int64{120, 140, 160, 180, 200},
+				NullCounts:         map[int64]int64{100: 0, 101: 0, 102: 7500},
+				Formats:            []string{"parquet"},
+				LoadResource: &datapb.LoadResourceStatistics{
+					ColumnGroups: []*datapb.ColumnGroupStatistics{
+						{GroupId: 0, FieldIds: []int64{0, 1, 100}, MemorySize: 800_000},
+						{GroupId: 1, FieldIds: []int64{101}, MemorySize: 3_200_000},
+						{GroupId: 2, FieldIds: []int64{102}, MemorySize: 51_200_000},
+					},
+				},
+			},
+		})
+		gotBackfilled := mt2.GetSegment(ctx, 2026)
+		require.NotNil(t, gotBackfilled)
+		assert.Equal(t, int64(55_200_000), gotBackfilled.GetStats().GetInsertBinlogSize())
+		assert.Equal(t, int64(3), gotBackfilled.GetStats().GetInsertBinlogCount())
+		assert.Equal(t, int64(4096), gotBackfilled.GetStats().GetStatsBinlogSize())
+		assert.Equal(t, int64(7500), gotBackfilled.GetStats().GetNullCounts()[102])
+		require.Len(t, gotBackfilled.GetStats().GetLoadResource().GetColumnGroups(), 3)
+		assert.Equal(t, []int64{102}, gotBackfilled.GetStats().GetLoadResource().GetColumnGroups()[2].GetFieldIds())
+		assert.Equal(t, int64(51_200_000), gotBackfilled.GetStats().GetLoadResource().GetColumnGroups()[2].GetMemorySize())
+		assert.Equal(t, uint64(100), gotBackfilled.GetStats().GetTimestampFrom())
+		assert.Equal(t, uint64(200), gotBackfilled.GetStats().GetTimestampTo())
+	})
+
+	t.Run("rolling upgrade fallback, overflow capping, and malformed worker Stats sanitization", func(t *testing.T) {
+		segFallback := meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 2023, CollectionID: 1, PartitionID: 10, InsertChannel: "ch1",
+			NumOfRows: 10000, State: commonpb.SegmentState_Importing, IsImporting: true,
+			Level: datapb.SegmentLevel_L1, StorageVersion: storage.StorageV3,
+		})
+		mt, copyMeta, task, im := newHarness(segFallback, schema)
+		syncOne(t, mt, copyMeta, task, im, &datapb.CopySegmentResult{
+			SegmentId:    2023,
+			ImportedRows: 10000,
+			ManifestPath: packed.MarshalManifestPath("files/insert_log/1/10/2023", 1),
+			Stats: &datapb.Statistics{
+				InsertBinlogSize:   -100,
+				DeleteNumRows:      -10,
+				TimestampQuantiles: []int64{10, -5},
+				NullCounts:         map[int64]int64{100: -1, 101: 10001},
+				ValidElementCounts: map[int64]int64{101: -3},
+				LoadResource: &datapb.LoadResourceStatistics{
+					ColumnGroups: []*datapb.ColumnGroupStatistics{{GroupId: 0, FieldIds: []int64{100}, MemorySize: 0}},
+				},
+			},
+		})
+		got := mt.GetSegment(ctx, 2023)
+		require.NotNil(t, got)
+		assert.Equal(t, int64(5_200_000), got.GetStats().GetInsertBinlogSize())
+		assert.Zero(t, got.GetStats().GetDeleteNumRows())
+		assert.Nil(t, got.GetStats().GetLoadResource())
+		assert.Empty(t, got.GetStats().GetTimestampQuantiles())
+		assert.Empty(t, got.GetStats().GetNullCounts())
+		assert.Empty(t, got.GetStats().GetValidElementCounts())
+
+		segOverflow := meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 2024, CollectionID: 1, PartitionID: 10, InsertChannel: "ch1",
+			NumOfRows: 10000, State: commonpb.SegmentState_Importing, IsImporting: true,
+			Level: datapb.SegmentLevel_L1, StorageVersion: storage.StorageV3,
+			Stats: &datapb.Statistics{
+				StatsBinlogSize: math.MaxInt64 - 1000,
+				DeltaBinlogSize: 500,
+			},
+		})
+		mt2, copyMeta2, task2, im2 := newHarness(segOverflow, schema)
+		syncOne(t, mt2, copyMeta2, task2, im2, &datapb.CopySegmentResult{
+			SegmentId:    2024,
+			ImportedRows: 10000,
+			ManifestPath: packed.MarshalManifestPath("files/insert_log/1/10/2024", 2),
+		})
+		got2 := mt2.GetSegment(ctx, 2024)
+		require.NotNil(t, got2)
+		assert.Equal(t, int64(500), got2.GetStats().GetInsertBinlogSize())
+		assert.Equal(t, int64(math.MaxInt64), got2.GetSegmentSize())
+	})
 }

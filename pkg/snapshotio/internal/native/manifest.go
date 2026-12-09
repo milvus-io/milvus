@@ -21,8 +21,11 @@ package native
 import "C"
 
 import (
+	"math"
 	"net/url"
 	"path"
+	"slices"
+	"strconv"
 	"strings"
 	"unsafe"
 
@@ -112,6 +115,11 @@ func DecodeManifest(data []byte, basePath string) (*ManifestFiles, error) {
 			group.paths[i] = resolve(value, group.directory)
 		}
 	}
+	for i := range files.ColumnGroups {
+		for j, value := range files.ColumnGroups[i].Files {
+			files.ColumnGroups[i].Files[j] = resolve(value, "_data")
+		}
+	}
 	for i := range files.LobFiles {
 		files.LobFiles[i].Path = resolve(files.LobFiles[i].Path, "../lobs")
 	}
@@ -129,28 +137,108 @@ func inventory(manifestPath string, manifest *C.LoonManifest) (*ManifestFiles, e
 		if group.num_of_files > 0 && group.files == nil {
 			return nil, merr.WrapErrDataIntegrityMsg("manifest has missing column files")
 		}
+		cgInfo := format.NativeColumnGroupInfo{}
+		if group.format != nil {
+			cgInfo.Format = strings.TrimSpace(C.GoString(group.format))
+		}
+		if group.num_of_columns > 0 && group.columns != nil {
+			allNumeric := true
+			fieldIDs := make([]int64, 0, int(group.num_of_columns))
+			for _, col := range unsafe.Slice(group.columns, int(group.num_of_columns)) {
+				if col == nil {
+					allNumeric = false
+					break
+				}
+				fieldID, parseErr := strconv.ParseInt(C.GoString(col), 10, 64)
+				if parseErr != nil {
+					allNumeric = false
+					break
+				}
+				fieldIDs = append(fieldIDs, fieldID)
+			}
+			if allNumeric && len(fieldIDs) > 0 {
+				slices.Sort(fieldIDs)
+				cgInfo.FieldIDs = slices.Compact(fieldIDs)
+			}
+		}
+		cgInfo.Files = make([]string, 0, int(group.num_of_files))
 		for _, file := range unsafe.Slice(group.files, int(group.num_of_files)) {
 			if file.path == nil || C.GoString(file.path) == "" {
 				return nil, merr.WrapErrDataIntegrityMsg("manifest has empty column file path")
 			}
-			files.ColumnFiles = append(files.ColumnFiles, C.GoString(file.path))
+			filePath := C.GoString(file.path)
+			files.ColumnFiles = append(files.ColumnFiles, filePath)
+			cgInfo.Files = append(cgInfo.Files, filePath)
 		}
+		files.ColumnGroups = append(files.ColumnGroups, cgInfo)
 	}
-	files.DeltaFiles, err = manifestFilePaths(manifest.delta_logs.delta_log_paths, int(manifest.delta_logs.num_delta_logs))
+	numDeltaLogs := int(manifest.delta_logs.num_delta_logs)
+	files.DeltaFiles, err = manifestFilePaths(manifest.delta_logs.delta_log_paths, numDeltaLogs)
 	if err != nil {
 		return nil, err
 	}
+	if numDeltaLogs > 0 && manifest.delta_logs.delta_log_num_entries != nil {
+		for _, entryCount := range unsafe.Slice(manifest.delta_logs.delta_log_num_entries, numDeltaLogs) {
+			n := int64(entryCount)
+			if n <= 0 {
+				continue
+			}
+			if n > math.MaxInt64-files.DeltaNumRows {
+				files.DeltaNumRows = math.MaxInt64
+				break
+			}
+			files.DeltaNumRows += n
+		}
+	}
 	stats := manifest.stats
-	if stats.num_stats > 0 && (stats.stat_files == nil || stats.stat_file_counts == nil || stats.stat_keys == nil) {
+	if stats.num_stats > 0 && (stats.stat_files == nil || stats.stat_file_counts == nil) {
 		return nil, merr.WrapErrDataIntegrityMsg("manifest has missing stats files")
 	}
-	counts := unsafe.Slice(stats.stat_file_counts, int(stats.num_stats))
-	for i, paths := range unsafe.Slice(stats.stat_files, int(stats.num_stats)) {
+	numStats := int(stats.num_stats)
+	counts := unsafe.Slice(stats.stat_file_counts, numStats)
+	hasStatMetadata := numStats > 0 &&
+		stats.stat_keys != nil &&
+		stats.stat_metadata_keys != nil &&
+		stats.stat_metadata_values != nil &&
+		stats.stat_metadata_counts != nil
+	var statKeys []*C.char
+	var statMetaKeys, statMetaValues [][]*C.char
+	if hasStatMetadata {
+		statKeys = unsafe.Slice(stats.stat_keys, numStats)
+		rawMetaKeys := unsafe.Slice(stats.stat_metadata_keys, numStats)
+		rawMetaValues := unsafe.Slice(stats.stat_metadata_values, numStats)
+		rawMetaCounts := unsafe.Slice(stats.stat_metadata_counts, numStats)
+		statMetaKeys = make([][]*C.char, numStats)
+		statMetaValues = make([][]*C.char, numStats)
+		for i := 0; i < numStats; i++ {
+			mCount := int(rawMetaCounts[i])
+			if mCount > 0 && rawMetaKeys[i] != nil && rawMetaValues[i] != nil {
+				statMetaKeys[i] = unsafe.Slice(rawMetaKeys[i], mCount)
+				statMetaValues[i] = unsafe.Slice(rawMetaValues[i], mCount)
+			}
+		}
+	}
+	for i, paths := range unsafe.Slice(stats.stat_files, numStats) {
 		values, err := manifestFilePaths(paths, int(counts[i]))
 		if err != nil {
 			return nil, err
 		}
 		files.StatsFiles = append(files.StatsFiles, values...)
+		if hasStatMetadata && statKeys[i] != nil && isStatsBinlogKey(C.GoString(statKeys[i])) {
+			mKeys := statMetaKeys[i]
+			mVals := statMetaValues[i]
+			for j := range mKeys {
+				if mKeys[j] != nil && mVals[j] != nil && C.GoString(mKeys[j]) == "memory_size" {
+					if n, parseErr := strconv.ParseInt(C.GoString(mVals[j]), 10, 64); parseErr == nil && n > 0 {
+						if n > math.MaxInt64-files.StatsBlobSize {
+							files.StatsBlobSize = math.MaxInt64
+						} else {
+							files.StatsBlobSize += n
+						}
+					}
+				}
+			}
+		}
 	}
 	lobs := manifest.lob_files
 	if lobs.num_files > 0 && lobs.files == nil {
@@ -181,6 +269,19 @@ func manifestFilePaths(paths **C.char, count int) ([]string, error) {
 		result = append(result, C.GoString(value))
 	}
 	return result, nil
+}
+
+func isStatsBinlogKey(key string) bool {
+	idx := strings.LastIndex(key, ".")
+	if idx < 0 {
+		return false
+	}
+	prefix := key[:idx]
+	if prefix != "bloom_filter" && prefix != "bm25" {
+		return false
+	}
+	_, err := strconv.ParseInt(key[idx+1:], 10, 64)
+	return err == nil
 }
 
 type LobFileInfo = format.LobFileInfo

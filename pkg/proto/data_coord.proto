@@ -1210,6 +1210,10 @@ message CopySegmentSource {
 
   // Snapshot-declared row count, used when StorageV3 omits legacy PB binlogs.
   int64 num_of_rows = 16;
+  // When true (legacy StorageV3 snapshots without authoritative Stats), the
+  // CopySegment worker scans the copied segment data once to compute exact
+  // Statistics. New snapshots carry Stats directly and keep this false.
+  bool recompute_stats = 18;
 }
 
 message CopySegmentTarget {
@@ -1232,6 +1236,8 @@ message CopySegmentRequest {
   index.StorageConfig storage_config = 6;
   int64 task_slot = 7;
   string external_spec = 8;
+  // Target collection schema, populated when any source requests recompute_stats.
+  schema.CollectionSchema schema = 10;
 }
 
 message QueryCopySegmentRequest {
@@ -1295,6 +1301,11 @@ message CopySegmentResult {
 
   // Transformed manifest path for target segment
   string manifest_path = 10;
+
+  // Physical statistics observed by the copy worker from the copied StorageV3
+  // manifest and copied object byte sizes. Absent on older workers or V1/V2.
+  // Field number 14 matches master for 3.0 -> 3.x wire compatibility.
+  Statistics stats = 14;
 }
 
 // CopySegmentTask represents a copy segment task that copies segment data and optionally indexes
@@ -1957,6 +1968,11 @@ message SegmentDescription {
   // Must be preserved across snapshot/restore so temporal protections
   // (GC, TTL, MVCC) are not lost on the restored segments.
   uint64 commit_timestamp = 18;
+  // Aggregate statistics captured from the source segment.
+  // Preserves insert/stats/delta byte counts and resource metadata for
+  // manifest-backed StorageV3 segments whose FieldBinlog arrays are empty.
+  // Field number 21 matches master for 3.0 -> 3.x wire compatibility.
+  Statistics stats = 21;
 }
 
 message CollectionDescription {
