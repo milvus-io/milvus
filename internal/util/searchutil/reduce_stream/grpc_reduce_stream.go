@@ -71,14 +71,21 @@ type grpcReduceStream struct {
 	cancel context.CancelFunc
 }
 
-func (s *grpcReduceStream) Recv() (*internalpb.SearchResults, error) {
+func (s *grpcReduceStream) TryRecv() (*internalpb.SearchResults, bool, error) {
 	if s.first != nil {
 		result := s.first
 		s.first = nil
-		return result, nil
+		return result, true, nil
 	}
 	if s.rpc == nil {
-		return nil, io.EOF
+		return nil, true, io.EOF
+	}
+	return nil, false, nil
+}
+
+func (s *grpcReduceStream) Recv() (*internalpb.SearchResults, error) {
+	if chunk, ok, err := s.TryRecv(); ok {
+		return chunk, err
 	}
 	return s.rpc.Recv()
 }

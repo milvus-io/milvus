@@ -30,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/resource"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -573,6 +574,59 @@ func TestOrderedReduceStreamBreaksScoreTiesByPKAndElementIndex(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []int64{5, 5}, got.GetResultData().GetIds().GetIntId().GetData())
 	require.Equal(t, []int64{0, 2}, got.GetResultData().GetElementIndices().GetData())
+}
+
+func TestSplitSearchResultSmallBlobSkipsDecodeAndEarlyMsgPinsRelease(t *testing.T) {
+	t.Run("small_sliced_blob_forwards_without_decode", func(t *testing.T) {
+		// An invalid blob strictly below chunkBytes/8 proves decodeChunk was not invoked.
+		blob := []byte{0xff, 0xff, 0xff}
+		result := &internalpb.SearchResults{SlicedBlob: blob, SlicedNumCount: 1, MetricType: "IP"}
+		released := 0
+		resource.MsgPins.Pin(result, func() { released++ })
+		defer resource.MsgPins.Release(result)
+
+		calls := 0
+		err := SplitSearchResult(result, 1, 4, 256*1024, func(chunk *internalpb.SearchResults) error {
+			calls++
+			require.Same(t, result, chunk)
+			require.Equal(t, blob, chunk.GetSlicedBlob())
+			require.EqualValues(t, 1, chunk.GetNumQueries())
+			require.EqualValues(t, 4, chunk.GetTopK())
+			require.Zero(t, released, "single-Chunk pass-through must keep SlicedBlob pinned during send")
+			return nil
+		})
+		require.NoError(t, err)
+		require.Equal(t, 1, calls)
+	})
+
+	t.Run("multi_chunk_releases_msg_pins_before_send_and_preallocates", func(t *testing.T) {
+		data := newSearchData(1, 4)
+		data.Topks[0] = 4
+		for i := range 4 {
+			typeutil.AppendPKs(data.Ids, int64(i+1))
+			data.Scores = append(data.Scores, float32(4-i))
+		}
+		blob, err := proto.Marshal(data)
+		require.NoError(t, err)
+		result := &internalpb.SearchResults{SlicedBlob: blob, SlicedNumCount: 1, MetricType: "IP"}
+		released := 0
+		resource.MsgPins.Pin(result, func() { released++ })
+		defer resource.MsgPins.Release(result)
+
+		var chunkSizes []int
+		err = SplitSearchResult(result, 1, 4, 24, func(chunk *internalpb.SearchResults) error {
+			require.Equal(t, 1, released, "multi-Chunk split must release MsgPins before sending Chunk 0")
+			require.Empty(t, chunk.GetSlicedBlob())
+			scores := chunk.GetResultData().GetScores()
+			require.Equal(t, len(scores), cap(scores))
+			ids := chunk.GetResultData().GetIds().GetIntId().GetData()
+			require.Equal(t, len(ids), cap(ids))
+			chunkSizes = append(chunkSizes, len(scores))
+			return nil
+		})
+		require.NoError(t, err)
+		require.Equal(t, []int{2, 2}, chunkSizes)
+	})
 }
 
 func BenchmarkSplitSearchResultAndMarshal(b *testing.B) {

@@ -172,11 +172,40 @@ func appendSearchHit(dst, src *schemapb.SearchResultData, query int, row int64, 
 	return size
 }
 
+func newSearchDataForSlice(nq, topK int64, src *schemapb.SearchResultData, count int) *schemapb.SearchResultData {
+	ids := &schemapb.IDs{}
+	switch src.GetIds().GetIdField().(type) {
+	case *schemapb.IDs_IntId:
+		ids.IdField = &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: make([]int64, 0, count)}}
+	case *schemapb.IDs_StrId:
+		ids.IdField = &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: make([]string, 0, count)}}
+	}
+	chunk := &schemapb.SearchResultData{
+		NumQueries: nq, TopK: topK, Topks: make([]int64, nq),
+		Ids:    ids,
+		Scores: make([]float32, 0, count),
+	}
+	if len(src.GetFieldsData()) != 0 {
+		chunk.FieldsData = typeutil.PrepareResultFieldData(src.GetFieldsData(), int64(count))
+	}
+	if src.GetElementIndices() != nil {
+		chunk.ElementIndices = &schemapb.LongArray{Data: make([]int64, 0, count)}
+	}
+	return chunk
+}
+
 // SplitSearchResult emits one Chunk at a time from the completed leader result.
 // Leader metadata and AllSearchCount travel only on the first Chunk.
 func SplitSearchResult(result *internalpb.SearchResults, nq, topK int64, chunkBytes int, send func(*internalpb.SearchResults) error) error {
 	if chunkBytes <= 0 {
 		return merr.WrapErrServiceInternalMsg("Search Chunk bytes must be positive")
+	}
+	// A compact int64 column expands at most 8x from 1-byte protobuf varints,
+	// so a SlicedBlob strictly below chunkBytes/8 always fits in one Chunk
+	// without decoding on the sender. The receiver still decodes and validates.
+	if result.GetResultData() == nil && len(result.GetSlicedBlob()) > 0 && len(result.GetSlicedBlob()) < chunkBytes/8 {
+		result.NumQueries, result.TopK = nq, topK
+		return send(result)
 	}
 	data, err := decodeChunk(result, nq, topK)
 	if err != nil {
@@ -216,7 +245,7 @@ func SplitSearchResult(result *internalpb.SearchResults, nq, topK int64, chunkBy
 				groupValues[i] = typeutil.GetDataIterator(field)
 			}
 		}
-		chunk := newSearchData(nq, topK)
+		chunk := newSearchDataForSlice(nq, topK, data, end-start)
 		for copyCursor.row < int64(end) {
 			appendSearchHit(chunk, data, copyCursor.query, copyCursor.row, copyCursor.fields.Compute(copyCursor.row))
 			copyCursor.row++
@@ -247,6 +276,9 @@ func SplitSearchResult(result *internalpb.SearchResults, nq, topK int64, chunkBy
 		if start == 0 {
 			out = result
 			out.SlicedBlob, out.SlicedNumCount, out.SlicedOffset = nil, 0, 0
+			// Multi-chunk splitting already decoded SlicedBlob into owned Go
+			// data; drop any pinned native blob before streaming waits on send.
+			resource.MsgPins.Release(result)
 			chunk.AllSearchCount = data.AllSearchCount
 		}
 		out.ResultData = chunk

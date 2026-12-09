@@ -745,3 +745,54 @@ func TestSplitRetrieveResultSingleChunkThresholdAndValidation(t *testing.T) {
 		require.ErrorIs(t, err, merr.ErrServiceInternal)
 	})
 }
+
+func TestClearRetrieveResultsPointersPreservesUnsentSuffix(t *testing.T) {
+	src := &internalpb.RetrieveResults{
+		Status: merr.Success(),
+		Ids:    &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: []string{"pk0", "pk1", "pk2", "pk3"}}}},
+		FieldsData: []*schemapb.FieldData{
+			{
+				FieldId: 101, Type: schemapb.DataType_VarChar,
+				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+					Data: &schemapb.ScalarField_StringData{StringData: &schemapb.StringArray{Data: []string{"s0", "s1", "s2", "s3"}}},
+				}},
+			},
+			{
+				FieldId: 102, Type: schemapb.DataType_JSON,
+				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+					Data: &schemapb.ScalarField_JsonData{JsonData: &schemapb.JSONArray{Data: [][]byte{[]byte("j0"), []byte("j1"), []byte("j2"), []byte("j3")}}},
+				}},
+			},
+		},
+		ElementLevel: true,
+		ElementIndices: []*internalpb.ElementIndices{
+			{Indices: []int32{0}}, {Indices: []int32{1}}, {Indices: []int32{2}}, {Indices: []int32{3}},
+		},
+	}
+
+	var receivedPKs []string
+	var receivedStrs []string
+	chunkIdx := 0
+	// Each row is 3 (pk) + 2 (str) + 2 (json) + 4 (elem) = 11 bytes; threshold 22 gives two 2-row chunks.
+	err := SplitRetrieveResult(src, 22, func(chunk *internalpb.RetrieveResults) error {
+		receivedPKs = append(receivedPKs, chunk.GetIds().GetStrId().GetData()...)
+		receivedStrs = append(receivedStrs, chunk.GetFieldsData()[0].GetScalars().GetStringData().GetData()...)
+		ClearRetrieveResultsPointers(chunk)
+		if chunkIdx == 0 {
+			// Sent prefix [0:2] is cleared while unsent suffix [2:4] stays intact.
+			require.Equal(t, []string{"", "", "pk2", "pk3"}, src.GetIds().GetStrId().GetData())
+			require.Equal(t, []string{"", "", "s2", "s3"}, src.GetFieldsData()[0].GetScalars().GetStringData().GetData())
+			require.Nil(t, src.GetFieldsData()[1].GetScalars().GetJsonData().GetData()[0])
+			require.Equal(t, []byte("j2"), src.GetFieldsData()[1].GetScalars().GetJsonData().GetData()[2])
+			require.Nil(t, src.GetElementIndices()[0])
+			require.NotNil(t, src.GetElementIndices()[2])
+		}
+		chunkIdx++
+		return nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, 2, chunkIdx)
+	require.Equal(t, []string{"pk0", "pk1", "pk2", "pk3"}, receivedPKs)
+	require.Equal(t, []string{"s0", "s1", "s2", "s3"}, receivedStrs)
+	require.Equal(t, []string{"", "", "", ""}, src.GetIds().GetStrId().GetData())
+}

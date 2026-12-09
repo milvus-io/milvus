@@ -1254,7 +1254,20 @@ func (node *QueryNode) QueryReduceStream(stream querypb.QueryNode_QueryReduceStr
 	if err != nil {
 		return stream.Send(&internalpb.RetrieveResults{Status: merr.Status(err)})
 	}
-	err = queryutil.SplitRetrieveResult(result, int(request.GetChunkBytes()), stream.Send)
+	send := stream.Send
+	if _, inMemory := stream.(interface{ IsInMemory() bool }); request.GetWorker() && !inMemory {
+		// On a real gRPC worker stream, Send marshals synchronously before
+		// returning; clearing sent pointer-bearing sub-slices releases VarChar
+		// and JSON payloads while remaining Chunks wait on flow control.
+		send = func(chunk *internalpb.RetrieveResults) error {
+			if err := stream.Send(chunk); err != nil {
+				return err
+			}
+			queryutil.ClearRetrieveResultsPointers(chunk)
+			return nil
+		}
+	}
+	err = queryutil.SplitRetrieveResult(result, int(request.GetChunkBytes()), send)
 	if merr.IsMilvusError(err) {
 		return stream.Send(&internalpb.RetrieveResults{Status: merr.Status(err)})
 	}
