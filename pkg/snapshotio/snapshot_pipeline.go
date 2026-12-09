@@ -256,6 +256,9 @@ func CopySegmentRange(ctx context.Context, req RangeCopyRequest) (*RangeCopyResu
 	if err != nil {
 		return nil, err
 	}
+	if err := format.ValidateSnapshotMetadataLocation(req.SourceMetadataPath, snapshot.SnapshotInfo); err != nil {
+		return nil, err
+	}
 	if req.ExpectedSnapshotID > 0 && snapshot.SnapshotInfo.GetId() != req.ExpectedSnapshotID ||
 		req.ExpectedCollectionID > 0 && snapshot.SnapshotInfo.GetCollectionId() != req.ExpectedCollectionID {
 		return nil, merr.WrapErrDataIntegrityMsg("snapshot export source identity changed")
@@ -292,6 +295,9 @@ func PrepareSegmentRanges(ctx context.Context, req PrepareRangesRequest) (*Prepa
 	}
 	snapshot, err := newSnapshotReader(sourceIO).readSnapshot(ctx, req.SourceMetadataPath)
 	if err != nil {
+		return nil, err
+	}
+	if err := format.ValidateSnapshotMetadataLocation(req.SourceMetadataPath, snapshot.SnapshotInfo); err != nil {
 		return nil, err
 	}
 	if req.ExpectedSnapshotID > 0 && snapshot.SnapshotInfo.GetId() != req.ExpectedSnapshotID ||
@@ -481,8 +487,8 @@ func prepareRanges(
 	var next, totalFiles, totalBytes int64
 	for _, r := range ranges {
 		if r.SourceMetadataURI != snapshot.MetadataPath ||
-			(r.SourceBucket != "" && r.SourceBucket != srcBucket) ||
-			(r.SourceRoot != "" && r.SourceRoot != sourceRoot) ||
+			r.SourceBucket != srcBucket ||
+			r.SourceRoot != sourceRoot ||
 			r.SnapshotID != snapshot.SnapshotInfo.GetId() ||
 			r.CollectionID != snapshot.SnapshotInfo.GetCollectionId() ||
 			r.TargetRoot != targetRoot ||

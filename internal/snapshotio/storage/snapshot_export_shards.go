@@ -24,6 +24,7 @@ import (
 	milvusstorage "github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	sharedsnapshot "github.com/milvus-io/milvus/pkg/v3/snapshotio"
+	snapshotformat "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -66,6 +67,14 @@ func FinalizeSnapshotExport(
 	if err != nil {
 		return nil, err
 	}
+	sourceBucket := exportSourceBucket(sourceCM, req.GetSourceStorageConfig())
+	if sourceBucket == "" && snapshotformat.HasURITransportScheme(req.GetSnapshotMetadataPath()) {
+		if uriBucket, _, _, err := snapshotformat.ParseObjectURI(req.GetSnapshotMetadataPath(), false); err == nil {
+			sourceBucket = uriBucket
+		}
+	}
+	sourceRoot := sourceCM.RootPath()
+
 	results := make([]sharedsnapshot.RangeCopyResult, 0, len(tasks))
 	var next int64
 	seen := make(map[int64]bool, len(tasks))
@@ -89,6 +98,8 @@ func FinalizeSnapshotExport(
 		next = task.GetSegmentEnd()
 		results = append(results, sharedsnapshot.RangeCopyResult{
 			SourceMetadataURI: req.GetSnapshotMetadataPath(),
+			SourceBucket:      sourceBucket,
+			SourceRoot:        sourceRoot,
 			SnapshotID:        req.GetSnapshotId(),
 			CollectionID:      req.GetCollectionId(),
 			TargetRoot:        targetURI,
@@ -103,8 +114,8 @@ func FinalizeSnapshotExport(
 	prepared, err := sharedsnapshot.PrepareSegmentRanges(ctx, sharedsnapshot.PrepareRangesRequest{
 		Source:               milvusstorage.NewObjectStore(sourceCM),
 		Target:               exportTargetStore{cm: resolved.ForeignCM, store: resolved.TargetStore},
-		SourceBucket:         exportSourceBucket(sourceCM, req.GetSourceStorageConfig()),
-		SourceRoot:           sourceCM.RootPath(),
+		SourceBucket:         sourceBucket,
+		SourceRoot:           sourceRoot,
 		SourceMetadataPath:   req.GetSnapshotMetadataPath(),
 		ExpectedSnapshotID:   req.GetSnapshotId(),
 		ExpectedCollectionID: req.GetCollectionId(),

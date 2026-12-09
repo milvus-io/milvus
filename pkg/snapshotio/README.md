@@ -107,5 +107,5 @@ retains cleanup paths even when a successful provider write races a timeout.
 Copy always returns a size on success. A `CopySizeError` preserves a confirmed
 destination for Restore cleanup when size lookup fails; its bytes are not counted.
 Export/CopySnapshot retain Avro rewriting and bundle publication. Restore retains ID
-mapping, native index commits, metadata results and cleanup policy. Segment
+mapping, manifest path rewriting, metadata results and cleanup policy. Segment
 scheduling remains outside the file executor; it does not merge their lifecycles.

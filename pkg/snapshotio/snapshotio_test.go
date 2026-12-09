@@ -681,6 +681,8 @@ func TestPrepareSegmentRangesSourceRootAndBareKeyOverlap(t *testing.T) {
 			TargetRoot:           "minio://minio:9000/dst-bucket/exports/out",
 			Ranges: []RangeCopyResult{{
 				SourceMetadataURI: metaPath,
+				SourceBucket:      "src-bucket",
+				SourceRoot:        "legacy-root",
 				SnapshotID:        2,
 				CollectionID:      100,
 				TargetRoot:        "minio://minio:9000/dst-bucket/exports/out",
@@ -698,6 +700,70 @@ func TestPrepareSegmentRangesSourceRootAndBareKeyOverlap(t *testing.T) {
 		require.NoError(t, protojson.Unmarshal(stagingBytes, staged))
 		require.Len(t, staged.GetStoragev2ManifestList(), 1)
 		require.JSONEq(t, `{"base_path":"exports/out/files/insert_log/100/1/10","ver":1}`, staged.GetStoragev2ManifestList()[0].GetManifest())
+	})
+
+	t.Run("empty range SourceRoot is not treated as wildcard", func(t *testing.T) {
+		sourceObjects := make(map[string][]byte)
+		metaPath := "files/snapshots/100/metadata/3.json"
+		segManifest := `{"base_path":"files/insert_log/100/1/10","ver":1}`
+		metaBytes, err := format.MarshalSnapshotMetadata(&datapb.SnapshotMetadata{
+			FormatVersion:         format.SnapshotFormatVersion,
+			SnapshotInfo:          &datapb.SnapshotInfo{Id: 3, CollectionId: 100, S3Location: metaPath},
+			Collection:            &datapb.CollectionDescription{},
+			ManifestList:          []string{"files/snapshots/100/manifests/3/10.avro"},
+			SegmentIds:            []int64{10},
+			Storagev2ManifestList: []*datapb.StorageV2SegmentManifest{{SegmentId: 10, Manifest: segManifest}},
+			Layout:                datapb.SnapshotLayout_SnapshotLayoutReferenced,
+		})
+		require.NoError(t, err)
+		sourceObjects[metaPath] = metaBytes
+
+		_, err = PrepareSegmentRanges(ctx, PrepareRangesRequest{
+			Source:             newMemoryObjectStore(sourceObjects),
+			Target:             newMemoryObjectStore(make(map[string][]byte)),
+			SourceBucket:       "src-bucket",
+			SourceRoot:         "files",
+			SourceMetadataPath: metaPath,
+			TargetBucket:       "dst-bucket",
+			TargetRoot:         "s3://dst-bucket/backup",
+			Ranges: []RangeCopyResult{{
+				SourceMetadataURI: metaPath,
+				SourceBucket:      "src-bucket",
+				SourceRoot:        "",
+				SnapshotID:        3,
+				CollectionID:      100,
+				TargetRoot:        "s3://dst-bucket/backup",
+				SegmentStart:      0,
+				SegmentEnd:        1,
+				CopiedFiles:       1,
+				TotalFiles:        1,
+			}},
+		})
+		require.ErrorIs(t, err, merr.ErrDataIntegrity)
+
+		res, err := PrepareSegmentRanges(ctx, PrepareRangesRequest{
+			Source:             newMemoryObjectStore(sourceObjects),
+			Target:             newMemoryObjectStore(make(map[string][]byte)),
+			SourceBucket:       "src-bucket",
+			SourceRoot:         "",
+			SourceMetadataPath: metaPath,
+			TargetBucket:       "dst-bucket",
+			TargetRoot:         "s3://dst-bucket/backup",
+			Ranges: []RangeCopyResult{{
+				SourceMetadataURI: metaPath,
+				SourceBucket:      "src-bucket",
+				SourceRoot:        "",
+				SnapshotID:        3,
+				CollectionID:      100,
+				TargetRoot:        "s3://dst-bucket/backup",
+				SegmentStart:      0,
+				SegmentEnd:        1,
+				CopiedFiles:       1,
+				TotalFiles:        1,
+			}},
+		})
+		require.NoError(t, err)
+		require.Equal(t, "s3://dst-bucket/backup/snapshots/100/metadata/3.json", res.MetadataURI)
 	})
 }
 
@@ -1194,5 +1260,69 @@ func TestRangeAPIBoundaryValidation(t *testing.T) {
 			TargetRoot:         "s3://dst-bucket/export",
 		})
 		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	})
+
+	t.Run("range entrypoints reject canonical metadata path ID mismatch when Expected IDs omitted", func(t *testing.T) {
+		srcObjects := make(map[string][]byte)
+		metaPath := "root/snapshots/100/metadata/1.json"
+		metaBytes, err := format.MarshalSnapshotMetadata(&datapb.SnapshotMetadata{
+			FormatVersion: format.SnapshotFormatVersion,
+			SnapshotInfo:  &datapb.SnapshotInfo{Id: 2, CollectionId: 100, S3Location: metaPath},
+			Collection:    &datapb.CollectionDescription{},
+			ManifestList:  []string{"root/snapshots/100/manifests/2/10.avro"},
+			Layout:        datapb.SnapshotLayout_SnapshotLayoutReferenced,
+		})
+		require.NoError(t, err)
+		srcObjects[metaPath] = metaBytes
+
+		_, err = CopySegmentRange(ctx, RangeCopyRequest{
+			Source:             newMemoryObjectStore(srcObjects),
+			Target:             newMemoryObjectStore(make(map[string][]byte)),
+			SourceBucket:       "src-bucket",
+			SourceRoot:         "root",
+			SourceMetadataPath: metaPath,
+			TargetBucket:       "dst-bucket",
+			TargetRoot:         "s3://dst-bucket/export",
+			SegmentStart:       0,
+			SegmentEnd:         1,
+			Permits:            make(chan struct{}, 1),
+		})
+		require.ErrorIs(t, err, merr.ErrDataIntegrity)
+
+		_, err = PrepareSegmentRanges(ctx, PrepareRangesRequest{
+			Source:             newMemoryObjectStore(srcObjects),
+			Target:             newMemoryObjectStore(make(map[string][]byte)),
+			SourceBucket:       "src-bucket",
+			SourceRoot:         "root",
+			SourceMetadataPath: metaPath,
+			TargetBucket:       "dst-bucket",
+			TargetRoot:         "s3://dst-bucket/export",
+		})
+		require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	})
+
+	t.Run("CopySnapshot rejects summary-mode index_files_from_manifest metadata", func(t *testing.T) {
+		for _, flagKey := range []string{"index_files_from_manifest", "indexFilesFromManifest"} {
+			srcObjects := make(map[string][]byte)
+			metaKey := "root/snapshots/100/metadata/1.json"
+			srcObjects[metaKey] = []byte(fmt.Sprintf(`{
+				"format_version": %d,
+				"snapshot_info": {"id": 1, "collection_id": 100, "s3_location": "s3://src-bucket/%s"},
+				"collection": {},
+				"%s": true
+			}`, format.SnapshotFormatVersion, metaKey, flagKey))
+			_, err := CopySnapshot(
+				ctx,
+				newMemoryObjectStore(srcObjects),
+				newMemoryObjectStore(make(map[string][]byte)),
+				CopyRequest{
+					SourceMetadataURI: "s3://src-bucket/" + metaKey,
+					TargetRoot:        "s3://dst-bucket/export",
+				},
+				Options{Concurrency: 1},
+			)
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			require.ErrorContains(t, err, "index_files_from_manifest")
+		}
 	})
 }

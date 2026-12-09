@@ -436,12 +436,25 @@ func GetManifestHandleWithExtfs(
 	extfs ExternalSpecContext,
 	talonStages ...uint32,
 ) (loonManifestHandle *C.LoonManifest, err error) {
+	return getManifestHandleWithExtfs(context.Background(), manifestPath, storageConfig, extfs, talonStages...)
+}
+
+func getManifestHandleWithExtfs(
+	ctx context.Context,
+	manifestPath string,
+	storageConfig *indexpb.StorageConfig,
+	extfs ExternalSpecContext,
+	talonStages ...uint32,
+) (loonManifestHandle *C.LoonManifest, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var cManifestHandle *C.LoonManifest
 	basePath, version, err := UnmarshalManifestPath(manifestPath)
 	if err != nil {
 		return cManifestHandle, err
 	}
-	mlog.Debug(context.TODO(), "GetManifest", mlog.String("manifestPath", manifestPath), mlog.String("basePath", basePath), mlog.Int64("version", version))
+	mlog.Debug(ctx, "GetManifest", mlog.String("manifestPath", manifestPath), mlog.String("basePath", basePath), mlog.Int64("version", version))
 
 	cProperties, err := MakePropertiesFromStorageConfig(storageConfig, nil, talonStages...)
 	if err != nil {
@@ -458,7 +471,9 @@ func GetManifestHandleWithExtfs(
 	// The open reads the manifest revision from storage and blocks the calling
 	// goroutine's OS thread; bound it process-wide like every other blocking
 	// manifest FFI call so concurrent commits cannot explode thread count.
-	acquireManifestFFI(context.Background())
+	if err := acquireManifestFFI(ctx); err != nil {
+		return cManifestHandle, err
+	}
 	result := C.loon_transaction_begin(cBasePath, cProperties, C.int64_t(version), C.int32_t(0) /* resolve_id */, C.uint32_t(1) /* retry_limit */, &cTransactionHandle)
 	releaseManifestFFI()
 	err = HandleLoonFFIResult(result)
@@ -477,9 +492,9 @@ func GetManifestHandleWithExtfs(
 }
 
 // ReadManifestFiles opens the pinned StorageV3 manifest revision through the
-// server transaction path (retaining process-wide manifestFFI CGO limits,
-// stage-aware Talon properties, recorded manifest size, and read metrics) and
-// projects its paths into Go-owned inventory before freeing the native handle.
+// server transaction path (retaining process-wide manifestFFI CGO limits and
+// stage-aware Talon properties) and projects its paths into Go-owned inventory
+// before freeing the native handle.
 func ReadManifestFiles(ctx context.Context, manifestPath string, config *indexpb.StorageConfig) (*snapshotformat.NativeManifestFiles, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -497,7 +512,7 @@ func ReadManifestFiles(ctx context.Context, manifestPath string, config *indexpb
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	manifest, err := GetManifestHandle(manifestPath, config)
+	manifest, err := getManifestHandleWithExtfs(ctx, manifestPath, config, ExternalSpecContext{})
 	if err != nil {
 		return nil, err
 	}

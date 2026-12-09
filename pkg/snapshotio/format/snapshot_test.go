@@ -116,6 +116,12 @@ func TestParseSnapshotMetadata(t *testing.T) {
 	assert.NoError(t, ValidateFormatVersion(0))
 	assert.NoError(t, ValidateFormatVersion(SnapshotFormatVersion))
 	assert.NoError(t, ValidateFormatVersion(SnapshotFormatVersion+1))
+
+	assert.True(t, HasManifestIndexSummaryFlag([]byte(`{"index_files_from_manifest":true}`)))
+	assert.True(t, HasManifestIndexSummaryFlag([]byte(`{"indexFilesFromManifest":true}`)))
+	assert.False(t, HasManifestIndexSummaryFlag([]byte(`{"index_files_from_manifest":false}`)))
+	assert.False(t, HasManifestIndexSummaryFlag([]byte(`{"format_version":1}`)))
+	assert.False(t, HasManifestIndexSummaryFlag([]byte(`{`)))
 }
 
 func TestSegmentManifestRoundTrip(t *testing.T) {

@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"path"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/apache/arrow/go/v17/arrow"
@@ -24,6 +25,7 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/semaphore"
 
 	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -952,4 +954,18 @@ func TestReadManifestFilesPinnedRevision(t *testing.T) {
 	cancel()
 	_, err = ReadManifestFiles(canceledCtx, first, cfg)
 	require.ErrorIs(t, err, context.Canceled)
+
+	origLimit := manifestFFI
+	saturated := &manifestFFILimit{slots: semaphore.NewWeighted(1)}
+	saturated.once.Do(func() {})
+	require.NoError(t, saturated.acquire(context.Background()))
+	manifestFFI = saturated
+	defer func() {
+		manifestFFI = origLimit
+		saturated.release()
+	}()
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer waitCancel()
+	_, err = ReadManifestFiles(waitCtx, first, cfg)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
 }

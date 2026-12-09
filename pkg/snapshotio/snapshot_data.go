@@ -180,6 +180,9 @@ func (r *snapshotReader) readSnapshot(ctx context.Context, metadataFilePath stri
 	if err != nil {
 		return nil, merr.WrapErrDataIntegrity(err, "invalid snapshot metadata")
 	}
+	if format.HasManifestIndexSummaryFlag(raw) {
+		return nil, merr.WrapErrParameterInvalidMsg("snapshot requires native manifest index resolution (index_files_from_manifest=true), which is not supported in Milvus 3.0; export it to a self-contained bundle with a compatible version first")
+	}
 	return r.readSnapshotFromMetadata(metadataFilePath, metadata)
 }
 
