@@ -95,7 +95,13 @@ func packInsertOrUpsertMessages(ctx context.Context, cache Cache, channels []str
 			if err != nil {
 				return nil, err
 			}
-			built, err = message.NewInsertMessageBuilderV2().WithVChannel(channel).WithHeader(&message.InsertMessageHeaderV2{CollectionId: source.GetCollectionID(), Partitions: assignments, SchemaVersion: &version}).WithBodyEncoder(encoder).WithCipher(cipher).WithIdempotencyKey(key).BuildMutable()
+			insertBuilder := message.NewInsertMessageBuilderV2().WithVChannel(channel).WithHeader(&message.InsertMessageHeaderV2{CollectionId: source.GetCollectionID(), Partitions: assignments, SchemaVersion: &version}).WithBodyEncoder(encoder).WithIdempotencyKey(key)
+			if cipher != nil && cipher.DeferToWALBoundary {
+				insertBuilder.WithCipherExpected(cipher)
+			} else {
+				insertBuilder.WithCipher(cipher)
+			}
+			built, err = insertBuilder.BuildMutable()
 			if err != nil {
 				return nil, err
 			}
@@ -117,7 +123,12 @@ func packInsertOrUpsertMessages(ctx context.Context, cache Cache, channels []str
 			if err != nil {
 				return nil, err
 			}
-			builder := message.NewUpsertMessageBuilderV2().WithVChannel(channel).WithHeader(&message.UpsertMessageHeader{CollectionId: source.GetCollectionID(), Partitions: assignments, SchemaVersion: &version, DeleteRows: uint64(len(offsets))}).WithBodyEncoder(encoder).WithCipher(cipher).WithIdempotencyKey(key)
+			builder := message.NewUpsertMessageBuilderV2().WithVChannel(channel).WithHeader(&message.UpsertMessageHeader{CollectionId: source.GetCollectionID(), Partitions: assignments, SchemaVersion: &version, DeleteRows: uint64(len(offsets))}).WithBodyEncoder(encoder).WithIdempotencyKey(key)
+			if cipher != nil && cipher.DeferToWALBoundary {
+				builder.WithCipherExpected(cipher)
+			} else {
+				builder.WithCipher(cipher)
+			}
 			if body.PartialUpdateCas != nil {
 				builder.WithProperty("_puc", "")
 			}

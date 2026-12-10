@@ -18,6 +18,7 @@ var (
 	notPersistedValue      walCtxKey = 2
 	metricsValue           walCtxKey = 3
 	flushFromOldArchValue  walCtxKey = 4
+	preparedCipherValue    walCtxKey = 5
 )
 
 // ExtraAppendResult is the extra append result.
@@ -144,4 +145,18 @@ func WithFlushFromOldArch(ctx context.Context) context.Context {
 func GetFlushFromOldArch(ctx context.Context) bool {
 	result := ctx.Value(flushFromOldArchValue)
 	return result != nil
+}
+
+// WithPreparedCipher attaches a pre-validated WAL-boundary cipher to ctx.
+func WithPreparedCipher(ctx context.Context, cipher *message.PreparedCipher) context.Context {
+	return context.WithValue(ctx, preparedCipherValue, cipher)
+}
+
+// GetPreparedCipher retrieves the pre-validated WAL-boundary cipher from ctx.
+func GetPreparedCipher(ctx context.Context) *message.PreparedCipher {
+	val := ctx.Value(preparedCipherValue)
+	if val == nil {
+		return nil
+	}
+	return val.(*message.PreparedCipher)
 }
