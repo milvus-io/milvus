@@ -132,7 +132,7 @@ func collectInNotEqualGroups(parts []*planpb.Expr, op planpb.BinaryExpr_BinaryOp
 		for i, part := range parts {
 			equal := part.GetUnaryRangeExpr()
 			col := equal.GetColumnInfo()
-			if equal.GetOp() != planpb.OpType_Equal || !supportsSetAndPointRangeRewrite(col) || !valueMatchesType(col.GetDataType(), equal.GetValue()) {
+			if equal.GetOp() != planpb.OpType_Equal || !supportsSetAndPointRangeRewrite(col) || !valueMatchesType(col, col.GetDataType(), equal.GetValue()) {
 				continue
 			}
 			key, ok := valueGroupKey(col, equal.GetValue())
@@ -180,7 +180,7 @@ func newNotInExpr(col *planpb.ColumnInfo, values []*planpb.GenericValue) *planpb
 // OR of exclusions excludes only values common to every exclusion list.
 // An included value makes that value eligible even if every list excludes it.
 func combineOrWithNotIn(group *inNotEqualGroup) *planpb.Expr {
-	if !canBuildTermExpr(group.exclusionValues...) || !valueMatchesType(group.col.GetDataType(), group.exclusionValues[0]) {
+	if !canBuildTermExpr(group.exclusionValues...) || !valueMatchesType(group.col, group.col.GetDataType(), group.exclusionValues[0]) {
 		return nil
 	}
 	kind := valueCase(group.exclusionValues[0])
@@ -266,7 +266,7 @@ func combineInNotEqual(parts []*planpb.Expr, op planpb.BinaryExpr_BinaryOp) []*p
 		}
 		if len(group.termIdxs) == 0 && group.equal == nil {
 			if group.hasNotIn && len(group.exclusions) > 1 &&
-				canBuildTermExpr(group.exclusionValues...) && valueMatchesType(group.col.GetDataType(), group.exclusionValues[0]) {
+				canBuildTermExpr(group.exclusionValues...) && valueMatchesType(group.col, group.col.GetDataType(), group.exclusionValues[0]) {
 				// Multiple exclusions already required a copy of the first list.
 				values := sortGenericValues(group.exclusionValues)
 				replacements[group.exclusions[0].index] = newNotInExpr(group.col, values)
