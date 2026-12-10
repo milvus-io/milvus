@@ -16,10 +16,12 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <vector>
 #include <fmt/core.h>
 
 #include "common/EasyAssert.h"
@@ -497,28 +499,19 @@ struct ArithOpIndexFunc {
         }
 
         TargetBitmap res(size);
-        for (size_t i = 0; i < size; ++i) {
-            auto offset = i;
-            if constexpr (filter_type == FilterType::random) {
-                offset = (offsets) ? offsets[i] : i;
-            }
-            auto raw = index->Lookup(offset);
-            if (!raw.has_value()) {
-                res[i] = false;
-                continue;
-            }
+        auto evaluate = [&](size_t i, T raw) {
             if constexpr (cmp_op == proto::plan::OpType::Equal) {
                 if constexpr (arith_op == proto::plan::ArithOpType::Add) {
-                    res[i] = (raw.value() + right_operand) == val;
+                    res[i] = (raw + right_operand) == val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::Sub) {
-                    res[i] = (raw.value() - right_operand) == val;
+                    res[i] = (raw - right_operand) == val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::Mul) {
-                    res[i] = (raw.value() * right_operand) == val;
+                    res[i] = (raw * right_operand) == val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::Div) {
-                    res[i] = safe_div(raw.value(), right_operand) == val;
+                    res[i] = safe_div(raw, right_operand) == val;
                 } else if constexpr (arith_op ==
                                          proto::plan::ArithOpType::Mod ||
                                      arith_op ==
@@ -531,8 +524,8 @@ struct ArithOpIndexFunc {
                                          proto::plan::ArithOpType::Shl ||
                                      arith_op ==
                                          proto::plan::ArithOpType::Shr) {
-                    auto v = SafeEvalInt64BitwiseOrMod<arith_op>(raw.value(),
-                                                                 right_operand);
+                    auto v =
+                        SafeEvalInt64BitwiseOrMod<arith_op>(raw, right_operand);
                     res[i] = v.has_value() && (*v == val);
                 } else {
                     ThrowInfo(
@@ -543,16 +536,16 @@ struct ArithOpIndexFunc {
                 }
             } else if constexpr (cmp_op == proto::plan::OpType::NotEqual) {
                 if constexpr (arith_op == proto::plan::ArithOpType::Add) {
-                    res[i] = (raw.value() + right_operand) != val;
+                    res[i] = (raw + right_operand) != val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::Sub) {
-                    res[i] = (raw.value() - right_operand) != val;
+                    res[i] = (raw - right_operand) != val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::Mul) {
-                    res[i] = (raw.value() * right_operand) != val;
+                    res[i] = (raw * right_operand) != val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::Div) {
-                    res[i] = safe_div(raw.value(), right_operand) != val;
+                    res[i] = safe_div(raw, right_operand) != val;
                 } else if constexpr (arith_op ==
                                          proto::plan::ArithOpType::Mod ||
                                      arith_op ==
@@ -565,8 +558,8 @@ struct ArithOpIndexFunc {
                                          proto::plan::ArithOpType::Shl ||
                                      arith_op ==
                                          proto::plan::ArithOpType::Shr) {
-                    auto v = SafeEvalInt64BitwiseOrMod<arith_op>(raw.value(),
-                                                                 right_operand);
+                    auto v =
+                        SafeEvalInt64BitwiseOrMod<arith_op>(raw, right_operand);
                     res[i] = v.has_value() && (*v != val);
                 } else {
                     ThrowInfo(
@@ -577,16 +570,16 @@ struct ArithOpIndexFunc {
                 }
             } else if constexpr (cmp_op == proto::plan::OpType::GreaterThan) {
                 if constexpr (arith_op == proto::plan::ArithOpType::Add) {
-                    res[i] = (raw.value() + right_operand) > val;
+                    res[i] = (raw + right_operand) > val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::Sub) {
-                    res[i] = (raw.value() - right_operand) > val;
+                    res[i] = (raw - right_operand) > val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::Mul) {
-                    res[i] = (raw.value() * right_operand) > val;
+                    res[i] = (raw * right_operand) > val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::Div) {
-                    res[i] = safe_div(raw.value(), right_operand) > val;
+                    res[i] = safe_div(raw, right_operand) > val;
                 } else if constexpr (arith_op ==
                                          proto::plan::ArithOpType::Mod ||
                                      arith_op ==
@@ -599,8 +592,8 @@ struct ArithOpIndexFunc {
                                          proto::plan::ArithOpType::Shl ||
                                      arith_op ==
                                          proto::plan::ArithOpType::Shr) {
-                    auto v = SafeEvalInt64BitwiseOrMod<arith_op>(raw.value(),
-                                                                 right_operand);
+                    auto v =
+                        SafeEvalInt64BitwiseOrMod<arith_op>(raw, right_operand);
                     res[i] = v.has_value() && (*v > val);
                 } else {
                     ThrowInfo(
@@ -611,16 +604,16 @@ struct ArithOpIndexFunc {
                 }
             } else if constexpr (cmp_op == proto::plan::OpType::GreaterEqual) {
                 if constexpr (arith_op == proto::plan::ArithOpType::Add) {
-                    res[i] = (raw.value() + right_operand) >= val;
+                    res[i] = (raw + right_operand) >= val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::Sub) {
-                    res[i] = (raw.value() - right_operand) >= val;
+                    res[i] = (raw - right_operand) >= val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::Mul) {
-                    res[i] = (raw.value() * right_operand) >= val;
+                    res[i] = (raw * right_operand) >= val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::Div) {
-                    res[i] = safe_div(raw.value(), right_operand) >= val;
+                    res[i] = safe_div(raw, right_operand) >= val;
                 } else if constexpr (arith_op ==
                                          proto::plan::ArithOpType::Mod ||
                                      arith_op ==
@@ -633,8 +626,8 @@ struct ArithOpIndexFunc {
                                          proto::plan::ArithOpType::Shl ||
                                      arith_op ==
                                          proto::plan::ArithOpType::Shr) {
-                    auto v = SafeEvalInt64BitwiseOrMod<arith_op>(raw.value(),
-                                                                 right_operand);
+                    auto v =
+                        SafeEvalInt64BitwiseOrMod<arith_op>(raw, right_operand);
                     res[i] = v.has_value() && (*v >= val);
                 } else {
                     ThrowInfo(
@@ -645,16 +638,16 @@ struct ArithOpIndexFunc {
                 }
             } else if constexpr (cmp_op == proto::plan::OpType::LessThan) {
                 if constexpr (arith_op == proto::plan::ArithOpType::Add) {
-                    res[i] = (raw.value() + right_operand) < val;
+                    res[i] = (raw + right_operand) < val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::Sub) {
-                    res[i] = (raw.value() - right_operand) < val;
+                    res[i] = (raw - right_operand) < val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::Mul) {
-                    res[i] = (raw.value() * right_operand) < val;
+                    res[i] = (raw * right_operand) < val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::Div) {
-                    res[i] = safe_div(raw.value(), right_operand) < val;
+                    res[i] = safe_div(raw, right_operand) < val;
                 } else if constexpr (arith_op ==
                                          proto::plan::ArithOpType::Mod ||
                                      arith_op ==
@@ -667,8 +660,8 @@ struct ArithOpIndexFunc {
                                          proto::plan::ArithOpType::Shl ||
                                      arith_op ==
                                          proto::plan::ArithOpType::Shr) {
-                    auto v = SafeEvalInt64BitwiseOrMod<arith_op>(raw.value(),
-                                                                 right_operand);
+                    auto v =
+                        SafeEvalInt64BitwiseOrMod<arith_op>(raw, right_operand);
                     res[i] = v.has_value() && (*v < val);
                 } else {
                     ThrowInfo(
@@ -679,16 +672,16 @@ struct ArithOpIndexFunc {
                 }
             } else if constexpr (cmp_op == proto::plan::OpType::LessEqual) {
                 if constexpr (arith_op == proto::plan::ArithOpType::Add) {
-                    res[i] = (raw.value() + right_operand) <= val;
+                    res[i] = (raw + right_operand) <= val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::Sub) {
-                    res[i] = (raw.value() - right_operand) <= val;
+                    res[i] = (raw - right_operand) <= val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::Mul) {
-                    res[i] = (raw.value() * right_operand) <= val;
+                    res[i] = (raw * right_operand) <= val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::Div) {
-                    res[i] = safe_div(raw.value(), right_operand) <= val;
+                    res[i] = safe_div(raw, right_operand) <= val;
                 } else if constexpr (arith_op ==
                                          proto::plan::ArithOpType::Mod ||
                                      arith_op ==
@@ -701,8 +694,8 @@ struct ArithOpIndexFunc {
                                          proto::plan::ArithOpType::Shl ||
                                      arith_op ==
                                          proto::plan::ArithOpType::Shr) {
-                    auto v = SafeEvalInt64BitwiseOrMod<arith_op>(raw.value(),
-                                                                 right_operand);
+                    auto v =
+                        SafeEvalInt64BitwiseOrMod<arith_op>(raw, right_operand);
                     res[i] = v.has_value() && (*v <= val);
                 } else {
                     ThrowInfo(
@@ -712,6 +705,25 @@ struct ArithOpIndexFunc {
                             arith_op));
                 }
             }
+        };
+
+        // Gather lets a blocked index pin each run once. Bound the offset
+        // scratch even when the caller evaluates the entire segment.
+        constexpr size_t kBatchRows = 128 * 1024;
+        std::vector<int64_t> rows(std::min(size, kBatchRows));
+        for (size_t begin = 0; begin < size; begin += rows.size()) {
+            const size_t count = std::min(rows.size(), size - begin);
+            for (size_t i = 0; i < count; ++i) {
+                rows[i] = filter_type == FilterType::random && offsets
+                              ? offsets[begin + i]
+                              : static_cast<int64_t>(begin + i);
+            }
+            index->Gather(
+                rows.data(), count, [&](int64_t i, const T* value, bool valid) {
+                    if (valid) {
+                        evaluate(begin + i, *value);
+                    }
+                });
         }
         return res;
     }

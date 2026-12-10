@@ -17,6 +17,7 @@
 #include "index/scalar/sort/SortedIndexBuilder.h"
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <map>
 #include <optional>
@@ -30,6 +31,7 @@
 #include "index/Utils.h"
 #include "index/contracts/Registry.h"
 #include "index/scalar/sort/SortedIndexArtifact.h"
+#include "index/scalar/sort/SortedIndexFormat.h"
 
 namespace milvus::index {
 namespace {
@@ -392,14 +394,29 @@ class SortedArrayIndexBuilder::Impl {
 
 namespace {
 
+// NaNs have no position in the sorted order. Omit the posting, never
+// the row: validity is independent of the number of matching elements.
+template <typename T, typename Visitor>
+void
+VisitArrayPostings(const ArrayView& array, Visitor visit) {
+    for (int i = 0; i < array.length(); ++i) {
+        const auto element = ArrayValue<T>(array, i);
+        if constexpr (std::is_floating_point_v<T>) {
+            if (std::isnan(element)) {
+                continue;
+            }
+        }
+        visit(element);
+    }
+}
+
 template <typename T>
 class NumericArrayBuilderImpl final : public SortedArrayIndexBuilder::Impl {
  public:
     void
     AddRow(const ArrayView& value, int32_t coordinate) override {
-        for (int i = 0; i < value.length(); ++i) {
-            data_.emplace_back(ArrayValue<T>(value, i), coordinate);
-        }
+        VisitArrayPostings<T>(
+            value, [&](T element) { data_.emplace_back(element, coordinate); });
     }
 
     storage::ArtifactPtr
@@ -543,13 +560,108 @@ SortedArrayIndexBuilder::Build(const ScalarBuildInput<ArrayView>& input) && {
 
 namespace {
 
+// The underlying builder always sees the complete input. Only persistence
+// depends on the block policy, so every ordinal and row id is global.
+class BlockedSortedArtifact final : public storage::Artifact {
+ public:
+    BlockedSortedArtifact(storage::ArtifactPtr sorted,
+                          DataType type,
+                          BlockPolicy policy)
+        : sorted_(std::move(sorted)), type_(type), policy_(policy) {
+    }
+    void
+    Serialize(storage::FileSink&) const override {
+        ThrowInfo(Unsupported, "blocked sorted indexes require packed V3");
+    }
+    void
+    Serialize(storage::IndexEntryWriter& writer) const override {
+        writer.PutMeta(std::string(sort_format::kBlockVersion),
+                       sort_format::kBlockedFormatVersion);
+        writer.PutMeta(std::string(sort_format::kValueType),
+                       static_cast<int>(type_));
+        dynamic_cast<const SortedArtifact&>(*sorted_).SerializeBlocks(writer,
+                                                                      policy_);
+    }
+
+ private:
+    storage::ArtifactPtr sorted_;
+    DataType type_;
+    BlockPolicy policy_;
+};
+
+BlockPolicy
+ParseBlockPolicy(const BuildParams& config) {
+    constexpr auto rows = "sort_block_rows";
+    constexpr auto bytes = "sort_block_bytes";
+    const auto strategy = config.find("sort_block_strategy");
+    if (strategy != config.end() && *strategy != "rows" &&
+        *strategy != "size") {
+        ThrowInfo(InvalidParameter, "sort_block_strategy must be rows or size");
+    }
+    const bool by_rows =
+        strategy == config.end() ? config.contains(rows) : *strategy == "rows";
+    if (config.contains(by_rows ? bytes : rows)) {
+        ThrowInfo(InvalidParameter, "conflicting STL_SORT block limits");
+    }
+    const auto key = by_rows ? rows : bytes;
+    const auto it = config.find(key);
+    if (it == config.end()) {
+        return {by_rows,
+                by_rows ? sort_format::kRowsPerBlock
+                        : sort_format::kDefaultBlockBytes};
+    }
+    const auto text = it->is_string() ? it->get<std::string>() : it->dump();
+    uint32_t limit = 0;
+    const auto end = text.data() + text.size();
+    const auto parsed = std::from_chars(text.data(), end, limit);
+    const uint32_t minimum = by_rows ? 1024 : 64 * 1024;
+    if (parsed.ec != std::errc{} || parsed.ptr != end || limit < minimum ||
+        limit > INT32_MAX) {
+        ThrowInfo(InvalidParameter,
+                  "{} must be an integer in [{}, 2147483647]",
+                  key,
+                  minimum);
+    }
+    return {by_rows, limit};
+}
+
+template <typename T, typename Builder>
+class BlockedSortedBuilder final
+    : public IArtifactBuilder<ScalarBuildInput<T>> {
+ public:
+    BlockedSortedBuilder(SortedBuildParams params, BlockPolicy policy)
+        : params_(params), policy_(policy) {
+    }
+    storage::ArtifactPtr
+        Build(const ScalarBuildInput<T>& input) &&
+        override {
+        return std::make_unique<BlockedSortedArtifact>(
+            Builder(params_).Build(input), params_.value_type, policy_);
+    }
+
+ private:
+    SortedBuildParams params_;
+    BlockPolicy policy_;
+};
+
+template <typename T, typename Builder>
+std::unique_ptr<IArtifactBuilder<ScalarBuildInput<T>>>
+MakeSortedBuilder(const BuildParams& config, SortedBuildParams params) {
+    if (sort_format::EngineVersion(config) >=
+        sort_format::kMinBlockedEngineVersion) {
+        return std::make_unique<BlockedSortedBuilder<T, Builder>>(
+            params, ParseBlockPolicy(config));
+    }
+    return std::make_unique<Builder>(params);
+}
+
 template <typename T>
 bool
 RegisterSortedBuilder() {
     BuilderRegistry<ScalarBuildInput<T>>::Instance().Register(
         families::kSort, [](const BuildParams& params) {
-            return std::make_unique<SortedIndexBuilder<T>>(
-                ParseBuildParams(params, CppDataType<T>(), false));
+            return MakeSortedBuilder<T, SortedIndexBuilder<T>>(
+                params, ParseBuildParams(params, CppDataType<T>(), false));
         });
     return true;
 }
@@ -563,8 +675,9 @@ const bool kRegistered =
 const bool kStringRegistered = [] {
     BuilderRegistry<ScalarBuildInput<std::string_view>>::Instance().Register(
         families::kSort, [](const BuildParams& params) {
-            return std::make_unique<SortedStringIndexBuilder>(
-                ParseBuildParams(params, DataType::VARCHAR, false));
+            return MakeSortedBuilder<std::string_view,
+                                     SortedStringIndexBuilder>(
+                params, ParseBuildParams(params, DataType::VARCHAR, false));
         });
     return true;
 }();
@@ -578,7 +691,8 @@ const bool kArrayRegistered = [] {
                 ThrowInfo(DataTypeInvalid,
                           "sorted ARRAY builder requires array_element_type");
             }
-            return std::make_unique<SortedArrayIndexBuilder>(std::move(parsed));
+            return MakeSortedBuilder<ArrayView, SortedArrayIndexBuilder>(
+                params, parsed);
         });
     return true;
 }();
