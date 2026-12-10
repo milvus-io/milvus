@@ -450,7 +450,7 @@ ChunkedSegmentSealedImpl::ShouldDeferManifestColumnGroup(
 // Lazy projections defer reader opening and size estimation to materialization;
 // regular synchronous opens remain on their MIDDLE-pool workers.
 [[nodiscard]] std::vector<ManifestLoadTask>
-ChunkedSegmentSealedImpl::PrepareManifestLoadTasks(
+ChunkedSegmentSealedImpl::StageManifestLoadTasks(
     const std::shared_ptr<milvus_storage::api::Reader>& reader,
     const SealedFieldLayoutPtr& schema_snapshot,
     const SegmentLoadInfo& segment_load_info,
@@ -3034,12 +3034,12 @@ ChunkedSegmentSealedImpl::LoadColumnGroups(
     }
 
     const bool enable_async_load = milvus::storage::LoadAsyncReadEnabled();
-    tasks = PrepareManifestLoadTasks(reader,
-                                     schema_snapshot,
-                                     segment_load_info,
-                                     op_ctx,
-                                     enable_async_load,
-                                     std::move(tasks));
+    tasks = StageManifestLoadTasks(reader,
+                                   schema_snapshot,
+                                   segment_load_info,
+                                   op_ctx,
+                                   enable_async_load,
+                                   std::move(tasks));
     tasks.reserve(tasks.size() + vortex_tasks.size());
     for (auto& task : vortex_tasks) {
         tasks.emplace_back(std::move(task));
@@ -10208,13 +10208,13 @@ ChunkedSegmentSealedImpl::LoadColumnGroups(
         add_task(cg_index, field_ids, /*eager_load=*/false);
     }
     const bool enable_async_load = milvus::storage::LoadAsyncReadEnabled();
-    tasks = PrepareManifestLoadTasks(reader,
-                                     schema_snapshot,
-                                     segment_load_info,
-                                     op_ctx,
-                                     enable_async_load,
-                                     std::move(tasks),
-                                     deferred);
+    tasks = StageManifestLoadTasks(reader,
+                                   schema_snapshot,
+                                   segment_load_info,
+                                   op_ctx,
+                                   enable_async_load,
+                                   std::move(tasks),
+                                   deferred);
     tasks.reserve(tasks.size() + vortex_tasks.size());
     for (auto& task : vortex_tasks) {
         tasks.emplace_back(std::move(task));

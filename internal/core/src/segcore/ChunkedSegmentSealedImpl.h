@@ -1603,7 +1603,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         const SealedFieldLayoutPtr& schema_snapshot) const;
 
     [[nodiscard]] std::vector<ManifestLoadTask>
-    PrepareManifestLoadTasks(
+    StageManifestLoadTasks(
         const std::shared_ptr<milvus_storage::api::Reader>& reader,
         const SealedFieldLayoutPtr& schema_snapshot,
         const SegmentLoadInfo& segment_load_info,
