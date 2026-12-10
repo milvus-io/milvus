@@ -19,6 +19,7 @@ import (
 	nodecatalog "github.com/milvus-io/milvus/internal/metastore/kv/streamingnode"
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/internal/views/worknode/handler"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -706,6 +707,9 @@ func TestSNHandler_CloseForHandoffWaitsForExistingRelease(t *testing.T) {
 		}
 	}, time.Second, 5*time.Millisecond)
 	assert.Equal(t, 1, mgr.releasedCount())
+	_, err := h.AcquireLatestUpView(t.Context(), qviews.ShardID{VChannel: view.ShardID().VChannel})
+	require.Error(t, err)
+	require.True(t, viewerror.AsViewError(err).IsViewNotFound())
 }
 
 // ---------------------------------------------------------------------------

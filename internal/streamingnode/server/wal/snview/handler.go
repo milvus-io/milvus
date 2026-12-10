@@ -74,6 +74,7 @@ type SNQueryViewHandler struct {
 	ctx            context.Context
 	pchannel       string
 	shards         map[qviews.ShardID]*snShardView
+	vchannelShards map[string]map[qviews.ShardID]struct{}
 	catalog        metastore.StreamingNodeCataLog
 	resMgr         StreamingNodeResourceManager
 	localOptimizer optimizer.LocalOptimizer
@@ -96,6 +97,7 @@ func recoverSNQueryViewHandler(
 		ctx:            ctx,
 		pchannel:       pchannel,
 		shards:         make(map[qviews.ShardID]*snShardView),
+		vchannelShards: make(map[string]map[qviews.ShardID]struct{}),
 		catalog:        catalog,
 		resMgr:         resMgr,
 		localOptimizer: optimizer.NewNoopLocalOptimizer(),
@@ -126,7 +128,7 @@ func recoverSNQueryViewHandler(
 		}
 		shard.leaseDuration = h.leaseDuration
 		shard.onEmpty = h.makeOnEmpty(shardID)
-		h.shards[shardID] = shard
+		h.addShard(shard)
 	}
 	views = slices.Clone(views)
 	// A vchannel runtime is shared by replicas. Register the oldest recovered
@@ -209,6 +211,7 @@ func (h *SNQueryViewHandler) CloseForHandoff() {
 		shards = append(shards, shard)
 	}
 	h.shards = make(map[qviews.ShardID]*snShardView)
+	h.vchannelShards = make(map[string]map[qviews.ShardID]struct{})
 	h.mu.Unlock()
 
 	for _, shard := range shards {
@@ -236,9 +239,20 @@ func (h *SNQueryViewHandler) getOrCreateShard(shardID qviews.ShardID) *snShardVi
 			leaseDuration: h.leaseDuration,
 		}
 		shard.queriesStopped = h.queriesStopped
-		h.shards[shardID] = shard
+		h.addShard(shard)
 	}
 	return shard
+}
+
+func (h *SNQueryViewHandler) addShard(shard *snShardView) {
+	shardID := shard.shardID
+	h.shards[shardID] = shard
+	shardIDs, ok := h.vchannelShards[shardID.VChannel]
+	if !ok {
+		shardIDs = make(map[qviews.ShardID]struct{})
+		h.vchannelShards[shardID.VChannel] = shardIDs
+	}
+	shardIDs[shardID] = struct{}{}
 }
 
 func (h *SNQueryViewHandler) makeOnEmpty(shardID qviews.ShardID) func(*snShardView) {
@@ -247,6 +261,11 @@ func (h *SNQueryViewHandler) makeOnEmpty(shardID qviews.ShardID) func(*snShardVi
 		defer h.mu.Unlock()
 		if h.shards[shardID] == emptyShard {
 			delete(h.shards, shardID)
+			shardIDs := h.vchannelShards[shardID.VChannel]
+			delete(shardIDs, shardID)
+			if len(shardIDs) == 0 {
+				delete(h.vchannelShards, shardID.VChannel)
+			}
 		}
 	}
 }
@@ -284,10 +303,8 @@ func (h *SNQueryViewHandler) acquireUpViewForSchema(ctx context.Context, shardID
 		if shard := h.shards[shardID]; shard != nil {
 			candidates = append(candidates, shard)
 		} else if shardID.ReplicaID == qviews.UnknownReplicaID {
-			for id, candidate := range h.shards {
-				if id.VChannel == shardID.VChannel {
-					candidates = append(candidates, candidate)
-				}
+			for id := range h.vchannelShards[shardID.VChannel] {
+				candidates = append(candidates, h.shards[id])
 			}
 		}
 		h.mu.Unlock()
