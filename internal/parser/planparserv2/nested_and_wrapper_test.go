@@ -17,12 +17,14 @@
 package planparserv2
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -148,5 +150,45 @@ func TestNestedAndWithWrapperPredicatePreservation(t *testing.T) {
 		expr, err = ParseExpr(schemaHelper, "true || ELEMENT_FILTER(struct_array, $[sub_int] == {x})", templates)
 		require.NoError(t, err)
 		require.Nil(t, expr.GetElementFilterExpr())
+	})
+
+	t.Run("validates full OR and AND chains before constant folding", func(t *testing.T) {
+		for _, optimize := range []bool{false, true} {
+			t.Run(fmt.Sprintf("optimize=%t", optimize), func(t *testing.T) {
+				old := paramtable.Get().CommonCfg.EnabledOptimizeExpr.SwapTempValue(fmt.Sprint(optimize))
+				t.Cleanup(func() { paramtable.Get().CommonCfg.EnabledOptimizeExpr.SwapTempValue(old) })
+
+				for _, invalid := range []string{
+					"Int64Field > 0 || (true || ELEMENT_FILTER(struct_array, $[sub_int] > 0))",
+					"(true || ELEMENT_FILTER(struct_array, $[sub_int] > 0)) || Int64Field > 0",
+					"true || (ELEMENT_FILTER(struct_array, $[sub_int] > 0) || Int64Field > 0)",
+					"Int64Field > 0 || (false || ELEMENT_FILTER(struct_array, $[sub_int] > 0))",
+					"(false && ELEMENT_FILTER(struct_array, $[sub_int] > 0)) && Int64Field > 0",
+					"false && (ELEMENT_FILTER(struct_array, $[sub_int] > 0) && Int64Field > 0)",
+					"Int64Field > 0 || (true || random_sample(0.5))",
+					"(true || random_sample(0.5)) || Int64Field > 0",
+					"(false && random_sample(0.5)) && Int64Field > 0",
+				} {
+					_, err := ParseExpr(schemaHelper, invalid, nil)
+					require.Error(t, err, "ParseExpr should reject %s", invalid)
+					_, err = ParseExprTemplate(schemaHelper, invalid, nil)
+					require.Error(t, err, "ParseExprTemplate should reject %s", invalid)
+				}
+
+				expr, err := ParseExpr(schemaHelper, "true || ELEMENT_FILTER(struct_array, $[sub_int] > 0)", nil)
+				require.NoError(t, err)
+				require.NotNil(t, expr.GetAlwaysTrueExpr())
+
+				expr, err = ParseExpr(schemaHelper, "false || ELEMENT_FILTER(struct_array, $[sub_int] > 0)", nil)
+				require.NoError(t, err)
+				require.NotNil(t, expr.GetElementFilterExpr())
+
+				expr, err = ParseExpr(schemaHelper, "Int64Field == 1 && (true && (Int32Field == 2 && ELEMENT_FILTER(struct_array, $[sub_int] > 0)))", nil)
+				require.NoError(t, err)
+				ef := expr.GetElementFilterExpr()
+				require.NotNil(t, ef)
+				require.ElementsMatch(t, []int64{fieldID("Int64Field"), fieldID("Int32Field")}, collectAndFieldIDs(ef.GetPredicate()))
+			})
+		}
 	})
 }

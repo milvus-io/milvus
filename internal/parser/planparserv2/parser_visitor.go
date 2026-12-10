@@ -2008,14 +2008,102 @@ func andExistingPredicate(leftExpr *ExprWithType, existing *planpb.Expr, wrapper
 	return predicate, wrapperTemplate || predicate.GetIsTemplate()
 }
 
-// VisitLogicalOr apply logical or to two boolean expressions.
-func (v *ParserVisitor) VisitLogicalOr(ctx *parser.LogicalOrContext) interface{} {
-	left := ctx.Expr(0).Accept(v)
-	if err := getError(left); err != nil {
+// validateLogicalOperands owns the type and wrapper-placement rules for both
+// whole chains and pairwise folds. Validate a whole chain before folding can
+// discard operands, and recheck accumulated results with the same rules.
+// Boolean literals do not move a terminal wrapper before another predicate.
+func validateLogicalOperands(operands []interface{}, op planpb.BinaryExpr_BinaryOp) error {
+	name := "or"
+	if op == planpb.BinaryExpr_LogicalAnd {
+		name = "and"
+	}
+	lastPredicate := -1
+	predicateCount := 0
+	for i, operand := range operands {
+		if err := getError(operand); err != nil {
+			return err
+		}
+		if value := getGenericValue(operand); value != nil {
+			if !IsBool(value) {
+				return merr.WrapErrQueryPlanMsg("'%s' can only be used between boolean expressions", name)
+			}
+			continue
+		}
+		expr := getExpr(operand)
+		if expr == nil || !canBeExecuted(expr) {
+			return merr.WrapErrQueryPlanMsg("'%s' can only be used between boolean expressions", name)
+		}
+		lastPredicate = i
+		predicateCount++
+	}
+	for i, operand := range operands {
+		if getGenericValue(operand) != nil {
+			continue
+		}
+		expr := getExpr(operand)
+		if isRandomSampleExpr(expr) {
+			// Boolean literals may fold an OR back to the sampler (or true).
+			// A real predicate beside it still makes an unsupported OR plan.
+			if op == planpb.BinaryExpr_LogicalOr && predicateCount != 1 {
+				return merr.WrapErrQueryPlanMsg("random sample expression cannot be used in logical or expression")
+			}
+			if i != lastPredicate {
+				return merr.WrapErrQueryPlanMsg("random sample expression can only be the last expression in the logical and expression")
+			}
+		}
+		if isElementFilterExpr(expr) {
+			// Only boolean literals may accompany element_filter under OR:
+			// they can fold away without mixing document and element scopes.
+			// Validate here so ParseExprTemplate callers enforce the same rule.
+			if op == planpb.BinaryExpr_LogicalOr && predicateCount != 1 {
+				return merr.WrapErrQueryPlanMsg("element filter expression cannot be used in logical or expression with other predicates; combine document-level predicates with AND")
+			}
+			if i != lastPredicate {
+				return merr.WrapErrQueryPlanMsg("element filter expression can only be the last expression in the logical %s expression", name)
+			}
+		}
+	}
+	return nil
+}
+
+// foldOrOperands folds an OR chain of two or more already-visited operands
+// into a single expression, preserving the original pairwise short-circuit
+// semantics. Operands are folded left-to-right in source order.
+func (v *ParserVisitor) foldOrOperands(operands []interface{}) interface{} {
+	if err := validateLogicalOperands(operands, planpb.BinaryExpr_LogicalOr); err != nil {
 		return err
 	}
-	right := ctx.Expr(1).Accept(v)
-	if err := getError(right); err != nil {
+	if len(operands) == 1 {
+		return operands[0]
+	}
+
+	cur := operands[0]
+	for i := 1; i < len(operands); i++ {
+		cur = v.foldOr2(cur, operands[i])
+	}
+	return cur
+}
+
+// foldAndOperands folds visited operands left-to-right, keeping a terminal
+// random_sample/element_filter last and preserving its document predicate.
+func (v *ParserVisitor) foldAndOperands(operands []interface{}) interface{} {
+	if err := validateLogicalOperands(operands, planpb.BinaryExpr_LogicalAnd); err != nil {
+		return err
+	}
+	if len(operands) == 1 {
+		return operands[0]
+	}
+
+	cur := operands[0]
+	for i := 1; i < len(operands); i++ {
+		cur = v.foldAnd2(cur, operands[i])
+	}
+	return cur
+}
+
+// foldOr2 folds two operands after checking them with the shared logical rules.
+func (v *ParserVisitor) foldOr2(left, right interface{}) interface{} {
+	if err := validateLogicalOperands([]interface{}{left, right}, planpb.BinaryExpr_LogicalOr); err != nil {
 		return err
 	}
 
@@ -2037,9 +2125,6 @@ func (v *ParserVisitor) VisitLogicalOr(ctx *parser.LogicalOrContext) interface{}
 			boolLiteral = rightValue
 			otherExpr = getExpr(left)
 		}
-		if !IsBool(boolLiteral) || otherExpr == nil || !canBeExecuted(otherExpr) {
-			return merr.WrapErrQueryPlanMsg("'or' can only be used between boolean expressions")
-		}
 		if boolLiteral.GetBoolVal() {
 			// Keep the discarded operand until its template and element scope
 			// have been validated. The rewriter can then fold the constant.
@@ -2057,28 +2142,56 @@ func (v *ParserVisitor) VisitLogicalOr(ctx *parser.LogicalOrContext) interface{}
 	}
 
 	leftExpr, rightExpr := getExpr(left), getExpr(right)
-	if isRandomSampleExpr(leftExpr) || isRandomSampleExpr(rightExpr) {
-		return merr.WrapErrQueryPlanMsg("random sample expression cannot be used in logical and expression")
-	}
-
-	if isElementFilterExpr(leftExpr) || isElementFilterExpr(rightExpr) {
-		return merr.WrapErrQueryPlanMsg("element filter expression cannot be used in logical or expression with other predicates; combine document-level predicates with AND")
-	}
-
-	if !canBeExecuted(leftExpr) || !canBeExecuted(rightExpr) {
-		return merr.WrapErrQueryPlanMsg("'or' can only be used between boolean expressions")
-	}
 	return newLogicalBinaryExpr(leftExpr, rightExpr, planpb.BinaryExpr_LogicalOr)
 }
 
-// VisitLogicalAnd apply logical and to two boolean expressions.
-func (v *ParserVisitor) VisitLogicalAnd(ctx *parser.LogicalAndContext) interface{} {
-	left := ctx.Expr(0).Accept(v)
-	if err := getError(left); err != nil {
-		return err
+// collectLogicalOperands iteratively flattens a same-operator chain, including
+// parentheses, without crossing mixed AND/OR boundaries. Reverse stack pushes
+// preserve source order and avoid recursion through long logical chains.
+func (v *ParserVisitor) collectLogicalOperands(ctx antlr.ParseTree, op planpb.BinaryExpr_BinaryOp) []interface{} {
+	var operands []interface{}
+	stack := []antlr.ParseTree{ctx}
+	for len(stack) > 0 {
+		node := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		var exprs []parser.IExprContext
+		switch n := node.(type) {
+		case *parser.LogicalOrContext:
+			if op == planpb.BinaryExpr_LogicalOr {
+				exprs = n.AllExpr()
+			}
+		case *parser.LogicalAndContext:
+			if op == planpb.BinaryExpr_LogicalAnd {
+				exprs = n.AllExpr()
+			}
+		case *parser.ParensContext:
+			stack = append(stack, n.Expr())
+			continue
+		}
+		if exprs != nil {
+			for i := len(exprs) - 1; i >= 0; i-- {
+				stack = append(stack, exprs[i])
+			}
+			continue
+		}
+		operands = append(operands, node.Accept(v))
 	}
-	right := ctx.Expr(1).Accept(v)
-	if err := getError(right); err != nil {
+	return operands
+}
+
+// VisitLogicalOr applies logical OR to operands collected in source order.
+func (v *ParserVisitor) VisitLogicalOr(ctx *parser.LogicalOrContext) interface{} {
+	return v.foldOrOperands(v.collectLogicalOperands(ctx, planpb.BinaryExpr_LogicalOr))
+}
+
+// VisitLogicalAnd applies logical AND to operands collected in source order.
+func (v *ParserVisitor) VisitLogicalAnd(ctx *parser.LogicalAndContext) interface{} {
+	return v.foldAndOperands(v.collectLogicalOperands(ctx, planpb.BinaryExpr_LogicalAnd))
+}
+
+// foldAnd2 folds two operands after checking them with the shared logical rules.
+func (v *ParserVisitor) foldAnd2(left, right interface{}) interface{} {
+	if err := validateLogicalOperands([]interface{}{left, right}, planpb.BinaryExpr_LogicalAnd); err != nil {
 		return err
 	}
 
@@ -2100,9 +2213,6 @@ func (v *ParserVisitor) VisitLogicalAnd(ctx *parser.LogicalAndContext) interface
 			boolLiteral = rightValue
 			otherExpr = getExpr(left)
 		}
-		if !IsBool(boolLiteral) || otherExpr == nil || !canBeExecuted(otherExpr) {
-			return merr.WrapErrQueryPlanMsg("'and' can only be used between boolean expressions")
-		}
 		if !boolLiteral.GetBoolVal() {
 			// Keep the discarded operand until its template and element scope
 			// have been validated. The rewriter can then fold the constant.
@@ -2120,18 +2230,6 @@ func (v *ParserVisitor) VisitLogicalAnd(ctx *parser.LogicalAndContext) interface
 	}
 
 	leftExpr, rightExpr := getExpr(left), getExpr(right)
-	if isRandomSampleExpr(leftExpr) {
-		return merr.WrapErrQueryPlanMsg("random sample expression can only be the last expression in the logical and expression")
-	}
-
-	if isElementFilterExpr(leftExpr) {
-		return merr.WrapErrQueryPlanMsg("element filter expression can only be the last expression in the logical and expression")
-	}
-
-	if !canBeExecuted(leftExpr) || !canBeExecuted(rightExpr) {
-		return merr.WrapErrQueryPlanMsg("'and' can only be used between boolean expressions")
-	}
-
 	if isRandomSampleExpr(rightExpr) {
 		randomSampleExpr := rightExpr.expr.GetRandomSampleExpr()
 		predicate, isTemplate := andExistingPredicate(leftExpr, randomSampleExpr.GetPredicate(), rightExpr.expr.GetIsTemplate())
