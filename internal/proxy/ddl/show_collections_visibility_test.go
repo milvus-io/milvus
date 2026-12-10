@@ -18,11 +18,13 @@ package ddl
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -32,9 +34,13 @@ import (
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util"
+	"github.com/milvus-io/milvus/pkg/v3/util/crypto"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
+
+// listingCaller is the user showInMemory runs as.
+const listingCaller = "alice"
 
 // listingCoordinator lists, like RootCoord, only the collections the caller
 // may see, while describing any collection to the shared metadata cache.
@@ -43,15 +49,38 @@ type listingCoordinator struct {
 	collections map[string]int64 // name -> ID, all in the default database
 	aliases     map[string]string
 	listable    map[int64]bool
+	// dropping holds collections being dropped or restored. RootCoord
+	// describes them by name as not found, naming their ID.
+	dropping map[string]int64
 
-	listRequests []*milvuspb.ShowCollectionsRequest
-	loadRequests [][]int64
+	listRequests  []*milvuspb.ShowCollectionsRequest
+	loadRequests  [][]int64
+	describeUsers []string // user of each DescribeCollection, "" for none
+	listUsers     []string // user of each ShowCollections, "" for none
 }
 
-func (c *listingCoordinator) DescribeCollection(_ context.Context, req *milvuspb.DescribeCollectionRequest, _ ...grpc.CallOption) (*milvuspb.DescribeCollectionResponse, error) {
+// outgoingUser returns the user an RPC carries, or "" if it carries none.
+func outgoingUser(ctx context.Context) string {
+	md, _ := metadata.FromOutgoingContext(ctx)
+	values := md.Get(strings.ToLower(util.HeaderAuthorize))
+	if len(values) == 0 {
+		return ""
+	}
+	credential, err := crypto.Base64Decode(values[len(values)-1])
+	if err != nil {
+		return "undecodable"
+	}
+	return strings.SplitN(credential, util.CredentialSeparator, 2)[0]
+}
+
+func (c *listingCoordinator) DescribeCollection(ctx context.Context, req *milvuspb.DescribeCollectionRequest, _ ...grpc.CallOption) (*milvuspb.DescribeCollectionResponse, error) {
+	c.describeUsers = append(c.describeUsers, outgoingUser(ctx))
 	name := req.GetCollectionName()
 	if target, ok := c.aliases[name]; ok {
 		name = target
+	}
+	if id, ok := c.dropping[name]; ok {
+		return &milvuspb.DescribeCollectionResponse{Status: merr.Status(merr.WrapErrCollectionNotFound(id))}, nil
 	}
 	for collectionName, collectionID := range c.collections {
 		if req.GetCollectionID() != 0 && collectionID == req.GetCollectionID() {
@@ -64,23 +93,33 @@ func (c *listingCoordinator) DescribeCollection(_ context.Context, req *milvuspb
 			Status: merr.Status(merr.WrapErrCollectionNotFoundWithDB(req.GetDbName(), req.GetCollectionName())),
 		}, nil
 	}
-	return &milvuspb.DescribeCollectionResponse{
+	resp := &milvuspb.DescribeCollectionResponse{
 		Status: merr.Success(), CollectionID: id, DbName: util.DefaultDBName, ShardsNum: 1,
 		Schema: &schemapb.CollectionSchema{Name: name, Fields: []*schemapb.FieldSchema{
 			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
 		}},
-	}, nil
+	}
+	// RootCoord declares the aliases, which lets the cache resolve them.
+	for alias, target := range c.aliases {
+		if target == name {
+			resp.Aliases = append(resp.Aliases, alias)
+		}
+	}
+	return resp, nil
 }
 
-func (c *listingCoordinator) ShowCollections(_ context.Context, req *milvuspb.ShowCollectionsRequest, _ ...grpc.CallOption) (*milvuspb.ShowCollectionsResponse, error) {
+func (c *listingCoordinator) ShowCollections(ctx context.Context, req *milvuspb.ShowCollectionsRequest, _ ...grpc.CallOption) (*milvuspb.ShowCollectionsResponse, error) {
 	c.listRequests = append(c.listRequests, proto.Clone(req).(*milvuspb.ShowCollectionsRequest))
+	user := outgoingUser(ctx)
+	c.listUsers = append(c.listUsers, user)
 	selected := map[string]bool{}
 	for _, name := range req.GetCollectionNames() {
 		selected[name] = true
 	}
 	resp := &milvuspb.ShowCollectionsResponse{Status: merr.Success()}
 	for name, id := range c.collections {
-		if !c.listable[id] || (len(selected) > 0 && !selected[name]) {
+		// RootCoord lists every collection for a request without a user.
+		if (user != "" && !c.listable[id]) || (len(selected) > 0 && !selected[name]) {
 			continue
 		}
 		resp.CollectionNames = append(resp.CollectionNames, name)
@@ -111,7 +150,7 @@ func (c *listingCoordinator) ShowLoadCollections(_ context.Context, req *querypb
 }
 
 func showInMemory(t *testing.T, coord *listingCoordinator, cache Cache, names ...string) (*milvuspb.ShowCollectionsResponse, error) {
-	ctx := context.Background()
+	ctx := GetContext(context.Background(), listingCaller+util.CredentialSeparator+"password")
 	task := &ShowCollectionsTask{
 		baseTask:  baseTask{MetaCache: cache},
 		Condition: NewTaskCondition(ctx),
@@ -158,12 +197,23 @@ func TestShowCollectionsInMemoryHidesUnlistedCollections(t *testing.T) {
 			coord := newCoord(true)
 			cache := newCache(coord)
 			if warm {
-				_, err := cache.GetCollectionID(context.Background(), util.DefaultDBName, name)
-				require.NoError(t, err)
+				for _, warmed := range []string{"visible", name} {
+					_, err := cache.GetCollectionID(context.Background(), util.DefaultDBName, warmed)
+					require.NoError(t, err)
+				}
 			}
+			describes := len(coord.describeUsers)
 			_, hiddenErr := showInMemory(t, coord, cache, "visible", name)
 			require.Error(t, hiddenErr)
 			assert.Empty(t, coord.loadRequests, "load state of an unlisted collection must not be read")
+			for _, user := range coord.describeUsers {
+				assert.Empty(t, user, "names are resolved with the cluster identity")
+			}
+			require.Len(t, coord.listUsers, 1)
+			assert.Equal(t, listingCaller, coord.listUsers[0], "RootCoord lists for the caller")
+			if warm {
+				assert.Equal(t, describes, len(coord.describeUsers), "%s: a warm name is not described again", name)
+			}
 
 			absent := newCoord(false)
 			_, absentErr := showInMemory(t, absent, newCache(absent), "visible", name)
@@ -198,4 +248,87 @@ func TestShowCollectionsInMemoryHidesUnlistedCollections(t *testing.T) {
 	require.NoError(t, err)
 	assert.ElementsMatch(t, []string{"visible", "hidden_alias"}, resp.GetCollectionNames())
 	assert.Equal(t, commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode())
+}
+
+// In a batch, the first name that cannot be returned is reported, and it is
+// the same name whether the other names are absent or only hidden.
+func TestShowCollectionsInMemoryReportsFirstUnreturnableName(t *testing.T) {
+	paramtable.Init()
+	newCoord := func(withProbe bool) *listingCoordinator {
+		coord := &listingCoordinator{
+			collections: map[string]int64{"visible": 1},
+			aliases:     map[string]string{},
+			listable:    map[int64]bool{1: true},
+		}
+		if withProbe {
+			coord.collections["probe"] = 2
+		}
+		return coord
+	}
+	newCache := func(coord *listingCoordinator) *metacache.MetaCache {
+		cache, err := metacache.NewMetaCache(coord)
+		require.NoError(t, err)
+		t.Cleanup(cache.Close)
+		return cache
+	}
+
+	for _, tc := range []struct {
+		names    []string
+		reported string
+	}{
+		{[]string{"probe", "never_existed"}, "probe"},
+		{[]string{"visible", "probe", "never_existed"}, "probe"},
+		{[]string{"never_existed", "probe"}, "never_existed"},
+	} {
+		for _, warm := range []bool{false, true} {
+			hidden := newCoord(true)
+			cache := newCache(hidden)
+			if warm {
+				_, err := cache.GetCollectionID(context.Background(), util.DefaultDBName, "probe")
+				require.NoError(t, err)
+			}
+			_, hiddenErr := showInMemory(t, hidden, cache, tc.names...)
+			require.ErrorIs(t, hiddenErr, merr.ErrCollectionNotFound)
+			assert.Empty(t, hidden.loadRequests)
+
+			absent := newCoord(false)
+			_, absentErr := showInMemory(t, absent, newCache(absent), tc.names...)
+			require.ErrorIs(t, absentErr, merr.ErrCollectionNotFound)
+			assert.True(t, proto.Equal(merr.Status(hiddenErr), merr.Status(absentErr)),
+				"warm=%v %v: a hidden collection must look absent: %v / %v", warm, tc.names, hiddenErr, absentErr)
+			assert.Contains(t, hiddenErr.Error(), "[collection="+tc.reported+"]")
+		}
+	}
+}
+
+// A collection being dropped or restored is reported by name, like an absent
+// one, not by the ID RootCoord names.
+func TestShowCollectionsInMemoryDroppingCollectionLooksAbsent(t *testing.T) {
+	paramtable.Init()
+	for _, names := range [][]string{{"gone"}, {"visible", "gone"}} {
+		newCoord := func() *listingCoordinator {
+			return &listingCoordinator{
+				collections: map[string]int64{"visible": 1},
+				aliases:     map[string]string{},
+				listable:    map[int64]bool{1: true},
+			}
+		}
+		dropping := newCoord()
+		dropping.dropping = map[string]int64{"gone": 449000000000000123}
+		droppingCache, err := metacache.NewMetaCache(dropping)
+		require.NoError(t, err)
+		t.Cleanup(droppingCache.Close)
+		_, droppingErr := showInMemory(t, dropping, droppingCache, names...)
+		require.ErrorIs(t, droppingErr, merr.ErrCollectionNotFound)
+
+		absent := newCoord()
+		absentCache, err := metacache.NewMetaCache(absent)
+		require.NoError(t, err)
+		t.Cleanup(absentCache.Close)
+		_, absentErr := showInMemory(t, absent, absentCache, names...)
+		require.ErrorIs(t, absentErr, merr.ErrCollectionNotFound)
+		assert.True(t, proto.Equal(merr.Status(droppingErr), merr.Status(absentErr)),
+			"%v: %v / %v", names, droppingErr, absentErr)
+		assert.NotContains(t, droppingErr.Error(), "449000000000000123")
+	}
 }
