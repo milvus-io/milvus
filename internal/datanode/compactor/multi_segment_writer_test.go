@@ -339,6 +339,8 @@ func (s *MultiSegmentWriterSuite) TestWriteMultipleSegments() {
 	)
 	s.Require().NoError(err)
 
+	baseOptionCount := len(writer.rwOption)
+
 	// Write enough data to exceed segment size multiple times
 	numRows := 1000
 	expectedSegments := 3 // Expect at least 3 segments given the small size
@@ -362,6 +364,7 @@ func (s *MultiSegmentWriterSuite) TestWriteMultipleSegments() {
 	// Check that multiple segments were created
 	segments := writer.GetCompactionSegments()
 	s.GreaterOrEqual(len(segments), expectedSegments)
+	s.Len(writer.rwOption, baseOptionCount)
 
 	// Verify all segments are valid
 	totalRows := int64(0)

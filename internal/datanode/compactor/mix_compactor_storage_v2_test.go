@@ -210,26 +210,31 @@ func (s *MixCompactionTaskStorageV2Suite) TestCompactDupPK_V2ToV2Format() {
 	s.Empty(segment.Deltalogs)
 }
 
-// TestCompactKeepsInputSizedBloomFilterForSingleOutput deletes most input rows, so the output segment has far fewer rows than
-// the input. A single-output estimate must retain the existing BF sizing even when deferred sizing is enabled.
-func (s *MixCompactionTaskStorageV2Suite) TestCompactKeepsInputSizedBloomFilterForSingleOutput() {
-	s.testCompactSingleOutputBloomFilter(storage.StorageV2, false)
+// After high deletes, a single blocked Bloom filter is sized to the surviving rows.
+func (s *MixCompactionTaskStorageV2Suite) TestCompactSizesBloomFilterForSingleOutput() {
+	s.testCompactSingleOutputBloomFilter(storage.StorageV2, false, bloomfilter.BlockedBF)
 }
 
-func (s *MixCompactionTaskStorageV2Suite) TestCompactKeepsInputSizedBloomFilterForSingleOutputV3() {
-	s.testCompactSingleOutputBloomFilter(storage.StorageV3, false)
+func (s *MixCompactionTaskStorageV2Suite) TestCompactSizesBloomFilterForSingleOutputV3() {
+	s.testCompactSingleOutputBloomFilter(storage.StorageV3, false, bloomfilter.BlockedBF)
+}
+
+func (s *MixCompactionTaskStorageV2Suite) TestCompactKeepsInputSizedBasicBloomFilter() {
+	s.testCompactSingleOutputBloomFilter(storage.StorageV2, false, bloomfilter.BasicBF)
 }
 
 func (s *MixCompactionTaskStorageV2Suite) TestCompactOverestimatedBloomFilterOutputs() {
-	s.testCompactSingleOutputBloomFilter(storage.StorageV2, true)
+	s.testCompactSingleOutputBloomFilter(storage.StorageV2, true, bloomfilter.BlockedBF)
 }
 
 func (s *MixCompactionTaskStorageV2Suite) TestCompactOverestimatedBloomFilterOutputsV3() {
-	s.testCompactSingleOutputBloomFilter(storage.StorageV3, true)
+	s.testCompactSingleOutputBloomFilter(storage.StorageV3, true, bloomfilter.BlockedBF)
 }
 
-func (s *MixCompactionTaskStorageV2Suite) testCompactSingleOutputBloomFilter(version int64, overestimate bool) {
+func (s *MixCompactionTaskStorageV2Suite) testCompactSingleOutputBloomFilter(version int64, overestimate bool, bfType bloomfilter.BFType) {
 	pt := paramtable.Get()
+	s.Require().NoError(pt.Save(pt.CommonCfg.BloomFilterType.Key, bfType.String()))
+	defer pt.Reset(pt.CommonCfg.BloomFilterType.Key)
 	// Deliberately disagree with the plan to verify the local setting is ignored.
 	s.Require().NoError(pt.Save(pt.DataNodeCfg.EnableDeferredBloomFilter.Key, "false"))
 	defer pt.Reset(pt.DataNodeCfg.EnableDeferredBloomFilter.Key)
@@ -308,15 +313,17 @@ func (s *MixCompactionTaskStorageV2Suite) testCompactSingleOutputBloomFilter(ver
 	}
 	stats := s.readOutputPkStats(result.GetSegments()[0], statsBlobs, version)
 	fp := paramtable.Get().CommonCfg.MaxBloomFalsePositive.GetAsFloat()
-	inputRows := int64(len(segments) * rowsPerSegment)
-	expectedRows := inputRows
 	if overestimate {
 		s.Greater(s.task.estimatedOutputSegmentCount, int64(1))
-		expectedRows = outputRows
 	} else {
 		s.LessOrEqual(s.task.estimatedOutputSegmentCount, int64(1))
 	}
-	s.Equal(bloomfilter.NewBloomFilterWithType(uint(expectedRows), fp, bloomfilter.BlockBFName).Cap(), stats.BF.Cap())
+	expectedRows := uint(outputRows)
+	if bfType == bloomfilter.BasicBF {
+		expectedRows = uint(len(segments) * rowsPerSegment)
+	}
+	s.Equal(bfType, stats.BFType)
+	s.Equal(bloomfilter.NewBloomFilterWithType(expectedRows, fp, bfType.String()).Cap(), stats.BF.Cap())
 	for _, segID := range segments {
 		for i := int64(deletedPerSegment); i < rowsPerSegment; i++ {
 			var key [8]byte
@@ -421,8 +428,9 @@ func (s *MixCompactionTaskStorageV2Suite) testCompactSizesBloomFilterPerOutputSe
 		s.Require().Equal(rows[i], segment.GetNumOfRows())
 		totalRows += segment.GetNumOfRows()
 		stats := s.readOutputPkStats(segment, statsBlobs, version)
+		s.Equal(bloomfilter.BlockedBF, stats.BFType)
 		expectedRows := uint(inputRows)
-		if enabled && !underestimate {
+		if enabled {
 			expectedRows = uint(rows[i])
 			s.Less(stats.BF.Cap(), bloomfilter.NewBloomFilterWithType(inputRows, fp, bloomfilter.BlockBFName).Cap())
 		}
@@ -476,7 +484,6 @@ func (s *MixCompactionTaskStorageV2Suite) readOutputPkStats(
 	stats, err := storage.DeserializeStats([]*storage.Blob{{Value: blob}})
 	s.Require().NoError(err)
 	s.Require().Len(stats, 1)
-	s.Equal(bloomfilter.BlockedBF, stats[0].BFType)
 	return stats[0]
 }
 
