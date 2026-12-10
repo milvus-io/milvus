@@ -924,7 +924,8 @@ JsonKeyStats::LoadShreddingMeta(
 void
 JsonKeyStats::LoadColumnGroup(int64_t column_group_id,
                               const std::vector<int64_t>& file_ids,
-                              const std::string& warmup_policy) {
+                              const std::string& warmup_policy,
+                              milvus::OpContext* op_ctx) {
     if (file_ids.empty()) {
         return;
     }
@@ -1014,7 +1015,7 @@ JsonKeyStats::LoadColumnGroup(int64_t column_group_id,
         warmup_policy);
 
     auto chunked_column_group =
-        std::make_shared<ChunkedColumnGroup>(std::move(translator));
+        std::make_shared<ChunkedColumnGroup>(std::move(translator), op_ctx);
 
     // Create ProxyChunkColumn for each field in this column group
     for (const auto& inner_field_id : milvus_field_ids) {
@@ -1037,7 +1038,8 @@ JsonKeyStats::LoadColumnGroup(int64_t column_group_id,
 
 void
 JsonKeyStats::LoadShreddingData(const std::vector<std::string>& index_files,
-                                const std::string& warmup_policy) {
+                                const std::string& warmup_policy,
+                                milvus::OpContext* op_ctx) {
     // sort files by column group id and file id
     auto sorted_files = SortByParquetPath(index_files);
 
@@ -1046,7 +1048,7 @@ JsonKeyStats::LoadShreddingData(const std::vector<std::string>& index_files,
 
     // load shredding data
     for (const auto& [column_group_id, file_ids] : sorted_files) {
-        LoadColumnGroup(column_group_id, file_ids, warmup_policy);
+        LoadColumnGroup(column_group_id, file_ids, warmup_policy, op_ctx);
     }
 }
 
@@ -1118,7 +1120,8 @@ JsonKeyStats::Load(milvus::tracer::TraceContext ctx,
 
     // load shredding data
     LoadShreddingData(shredding_data_files,
-                      config.contains(WARMUP) ? config.at(WARMUP) : "");
+                      config.contains(WARMUP) ? config.at(WARMUP) : "",
+                      op_ctx);
 
     // load shared key index
     bson_inverted_index_->LoadIndex(
