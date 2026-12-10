@@ -21,6 +21,7 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/cockroachdb/errors"
 
@@ -28,8 +29,11 @@ import (
 	pkroot "github.com/milvus-io/milvus/internal/pkindex"
 	"github.com/milvus-io/milvus/internal/pkindex/dedup"
 	"github.com/milvus-io/milvus/internal/pkindex/engine"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -318,9 +322,77 @@ func (c *PChannelIndexManager) ObserveTimeTick(tt uint64, tail WALTailSnapshot) 
 	}
 	c.tail.Store(&tail)
 	c.trackStall(tt, tail)
+	c.updateMetrics()
 	if c.wantsHandover() {
 		c.signal()
 	}
+}
+
+// checkpointLag returns the physical time gap between lastObserved and
+// LastAcked, or 0 when no index holds the checkpoint back or no checkpoint
+// has been committed yet (lastAcked == 0).
+func (c *PChannelIndexManager) checkpointLag() time.Duration {
+	lastAcked := c.lastAckedReadOnly()
+	lastObs := c.lastObserved.Load()
+	if lastAcked == 0 || lastAcked >= lastObs {
+		return 0
+	}
+	lag := tsoutil.PhysicalTime(lastObs).Sub(tsoutil.PhysicalTime(lastAcked))
+	if lag < 0 {
+		return 0
+	}
+	return lag
+}
+
+// updateMetrics publishes the per-pchannel handover backlog and checkpoint
+// stall/lag gauges. It is read-only and checks c.closed under c.mu when
+// writing gauges so it never recreates label series deleted by Close.
+func (c *PChannelIndexManager) updateMetrics() {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	dirty := c.dirty.members()
+	c.mu.Unlock()
+
+	var pending, frozen int
+	var activeBytes uint64
+	for _, idx := range dirty {
+		if idx.hasPending() {
+			pending++
+		}
+		stats := idx.eng.Stats()
+		frozen += stats.FrozenGenerations
+		activeBytes += stats.ActiveBytes
+	}
+	stallSec := c.stalledFor().Seconds()
+	lagSec := c.checkpointLag().Seconds()
+
+	c.mu.Lock()
+	if !c.closed {
+		nodeID := paramtable.GetStringNodeID()
+		ch := c.info.Name
+		metrics.StreamingNodePKIndexDirtyIndexes.WithLabelValues(nodeID, ch).Set(float64(len(dirty)))
+		metrics.StreamingNodePKIndexPendingHandovers.WithLabelValues(nodeID, ch).Set(float64(pending))
+		metrics.StreamingNodePKIndexFrozenGenerations.WithLabelValues(nodeID, ch).Set(float64(frozen))
+		metrics.StreamingNodePKIndexActiveBytes.WithLabelValues(nodeID, ch).Set(float64(activeBytes))
+		metrics.StreamingNodePKIndexCheckpointStallSeconds.WithLabelValues(nodeID, ch).Set(stallSec)
+		metrics.StreamingNodePKIndexCheckpointLagSeconds.WithLabelValues(nodeID, ch).Set(lagSec)
+	}
+	c.mu.Unlock()
+}
+
+// deleteMetrics removes the per-pchannel gauge label series on Close.
+func (c *PChannelIndexManager) deleteMetrics() {
+	nodeID := paramtable.GetStringNodeID()
+	ch := c.info.Name
+	metrics.StreamingNodePKIndexDirtyIndexes.DeleteLabelValues(nodeID, ch)
+	metrics.StreamingNodePKIndexPendingHandovers.DeleteLabelValues(nodeID, ch)
+	metrics.StreamingNodePKIndexFrozenGenerations.DeleteLabelValues(nodeID, ch)
+	metrics.StreamingNodePKIndexActiveBytes.DeleteLabelValues(nodeID, ch)
+	metrics.StreamingNodePKIndexCheckpointStallSeconds.DeleteLabelValues(nodeID, ch)
+	metrics.StreamingNodePKIndexCheckpointLagSeconds.DeleteLabelValues(nodeID, ch)
 }
 
 // trackStall starts the stall clock at tt when the index holds the WAL
@@ -400,6 +472,7 @@ func (c *PChannelIndexManager) Close() {
 		c.detachLocked(idx)
 	}
 	c.closed = true
+	c.deleteMetrics()
 	c.mu.Unlock()
 	for _, idx := range indexes {
 		idx.Close(c.ctx)

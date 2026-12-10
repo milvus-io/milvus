@@ -193,9 +193,12 @@ The primary key index engine uses sibling `gen-N`, `staged-N`, and `retired-N`
 directories. `generationDir` creates the generation path and
 `existingGenerations` discovers it using the same `gen-` prefix. Engine `Open`
 does not migrate earlier generation directory names. The streaming-node
-`pkindex.openIndex` currently removes leftover local `engine/` and `sst/`
-directories before opening an empty index; production recovery wiring remains
-follow-up work. These local names do not change the complete object keys built
+primary key index stores per-vchannel local state under
+`<localStorage.path>/pk_index/_streaming/<vchannel>/{engine,sst}` (reserved
+under `common.PKIndexPath`, separate from `_compaction` and numeric collection
+directories). `pkindex.openIndex` currently removes leftover local `engine/`
+and `sst/` directories before opening an empty index; production recovery
+wiring remains follow-up work. These local names do not change the complete object keys built
 by `internal/pkindex/objpath.go`.
 
 The official Docker Compose and embedded standalone launchers run Milvus as the

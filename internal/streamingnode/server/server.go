@@ -8,6 +8,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/metastore/kv/streamingcoord"
 	"github.com/milvus-io/milvus/internal/streamingnode/client/handler/registry"
+	snpkindex "github.com/milvus-io/milvus/internal/streamingnode/server/pkindex"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/queryplan"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/service"
@@ -47,8 +48,8 @@ type Server struct {
 	replicaControl *walmanager.ReplicaControl
 	sqScheduler    *sqscheduler.SQScheduler
 
-	// pkindex is nil when the primary key index is off.
-	pkindex *pkindexComponents
+	// pkindexManager is nil when the primary key index is off.
+	pkindexManager *snpkindex.Manager
 }
 
 // Init initializes the streamingnode server.
@@ -89,8 +90,10 @@ func (s *Server) Stop() {
 	mlog.Info(context.TODO(), "close wal manager...")
 	s.walManager.Close()
 	// Close the index manager and shared caches after every WAL has stopped.
-	mlog.Info(context.TODO(), "close primary key index...")
-	s.pkindex.close()
+	if s.pkindexManager != nil {
+		mlog.Info(context.TODO(), "close primary key index...")
+		s.pkindexManager.Close()
+	}
 	expr.CloseXGBoostModels()
 	fileresource.CloseAnalyzerResourceManager()
 	mlog.Info(context.TODO(), "release streamingnode resources...")

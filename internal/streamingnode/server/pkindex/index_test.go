@@ -40,12 +40,12 @@ func TestReopenedIndexStartsEmpty(t *testing.T) {
 	idx.insert(t, 10, 1, 2)
 	idx.observed.Store(10)
 	// A frozen generation from a failed handover is left on disk too.
-	idx.committer.set(func(c *FakeCommitter) { c.commitErrs = []error{merr.WrapErrServiceUnavailable("down")} })
+	idx.committer.set(func(c *fakeCommitter) { c.commitErrs = []error{merr.WrapErrServiceUnavailable("down")} })
 	_, err := idx.Handover(ctx)
 	require.Error(t, err)
 	require.Len(t, idx.eng.FrozenGenerations(), 1)
 	idx.reopen(t)
-	require.Empty(t, idx.committer.manifest(testVChannel).Tables)
+	require.Empty(t, idx.committer.manifest(testVChannel).SSTs)
 
 	assert.Empty(t, idx.eng.FrozenGenerations())
 	assert.NoDirExists(t, idx.sstStore.dir)
@@ -148,7 +148,7 @@ func TestInstallDownloadsMissingTables(t *testing.T) {
 	idx.observed.Store(10)
 	require.True(t, idx.handover(t))
 	first := idx.committer.manifest(testVChannel)
-	require.NotEmpty(t, first.Tables)
+	require.NotEmpty(t, first.SSTs)
 
 	// The next install needs the first tables, which are not on this node.
 	require.NoError(t, os.RemoveAll(idx.sstStore.dir))
@@ -157,7 +157,7 @@ func TestInstallDownloadsMissingTables(t *testing.T) {
 	idx.observed.Store(20)
 	require.True(t, idx.handover(t))
 
-	assert.EqualValues(t, len(first.Tables), idx.store.downloads.Load())
+	assert.EqualValues(t, len(first.SSTs), idx.store.downloads.Load())
 	for _, id := range sstIDs(first) {
 		assert.FileExists(t, sstPath(idx.sstStore.dir, sst.ID(id)))
 	}

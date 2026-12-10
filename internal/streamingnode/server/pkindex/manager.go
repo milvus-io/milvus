@@ -123,11 +123,13 @@ type ManagerConfig struct {
 // Manager owns the primary key indexes of one streaming node. It opens one
 // PChannelIndexManager per pchannel.
 //
-// The Manager does not own ManagerConfig.Shared. The caller releases it after
-// Close returns.
+// When created via NewManager, the Manager does not own ManagerConfig.Shared
+// and the caller releases it after Close returns. When created via Open, the
+// Manager owns its SharedResources and releases them in Close.
 type Manager struct {
-	cfg      ManagerConfig
-	lifetime *typeutil.Lifetime
+	cfg       ManagerConfig
+	ownShared bool
+	lifetime  *typeutil.Lifetime
 
 	mu       sync.Mutex
 	channels map[string]*PChannelIndexManager // by pchannel name
@@ -196,7 +198,8 @@ func (m *Manager) forget(c *PChannelIndexManager) {
 	}
 }
 
-// Close closes every open PChannelIndexManager. It does not release ManagerConfig.Shared.
+// Close closes every open PChannelIndexManager and releases the shared engine
+// resources if the Manager owns them (created via Open).
 func (m *Manager) Close() {
 	m.lifetime.SetState(typeutil.LifetimeStateStopped)
 	m.lifetime.Wait()
@@ -209,5 +212,8 @@ func (m *Manager) Close() {
 	m.mu.Unlock()
 	for _, c := range channels {
 		c.Close()
+	}
+	if m.ownShared && m.cfg.Shared != nil {
+		m.cfg.Shared.Release()
 	}
 }

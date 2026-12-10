@@ -46,6 +46,9 @@ const (
 	StreamingNodeLabelName                = "streaming_node"
 	NodeIDLabelName                       = nodeIDLabelName
 	pkIndexProbeResultLabelName           = "result"
+	pkIndexHandoverTriggerLabelName       = "trigger"
+	pkIndexHandoverStageLabelName         = "stage"
+	pkIndexHandoverReasonLabelName        = "reason"
 )
 
 var (
@@ -55,6 +58,8 @@ var (
 	messageBytesBuckets = prometheus.ExponentialBucketsRange(64, 8388608, 10)
 	// from 1ms to 5s
 	secondsBuckets = prometheus.ExponentialBucketsRange(0.001, 5, 10)
+	// from 5ms to 60s
+	handoverDurationBuckets = prometheus.ExponentialBucketsRange(0.005, 60, 12)
 
 	// Streaming Service Client Producer Metrics.
 	StreamingServiceClientResumingProducerTotal = newStreamingServiceClientGaugeVec(prometheus.GaugeOpts{
@@ -234,13 +239,59 @@ var (
 
 	StreamingNodePKIndexHandoverTotal = newStreamingNodeCounterVec(prometheus.CounterOpts{
 		Name: "pkindex_handover_total",
-		Help: "Primary key index handovers that finished, including handovers with nothing to publish",
-	})
+		Help: "Primary key index handovers that finished, by trigger",
+	}, pkIndexHandoverTriggerLabelName)
 
 	StreamingNodePKIndexHandoverFailuresTotal = newStreamingNodeCounterVec(prometheus.CounterOpts{
 		Name: "pkindex_handover_failures_total",
-		Help: "Primary key index handovers that failed and will be retried",
+		Help: "Primary key index handover failures, by stage and reason",
+	}, pkIndexHandoverStageLabelName, pkIndexHandoverReasonLabelName)
+
+	StreamingNodePKIndexHandoverDurationSeconds = newStreamingNodeHistogramVec(prometheus.HistogramOpts{
+		Name:    "pkindex_handover_duration_seconds",
+		Help:    "Duration of primary key index handover stages in seconds",
+		Buckets: handoverDurationBuckets,
+	}, pkIndexHandoverStageLabelName)
+
+	StreamingNodePKIndexHandoverUploadedBytesTotal = newStreamingNodeCounterVec(prometheus.CounterOpts{
+		Name: "pkindex_handover_uploaded_bytes_total",
+		Help: "Total bytes of primary key index SSTs uploaded to object storage",
 	})
+
+	StreamingNodePKIndexHandoverUploadedSSTsTotal = newStreamingNodeCounterVec(prometheus.CounterOpts{
+		Name: "pkindex_handover_uploaded_ssts_total",
+		Help: "Total number of primary key index SSTs uploaded to object storage",
+	})
+
+	StreamingNodePKIndexCheckpointStallSeconds = newStreamingNodeGaugeVec(prometheus.GaugeOpts{
+		Name: "pkindex_checkpoint_stall_seconds",
+		Help: "Duration in observed time that the primary key index has held back the WAL checkpoint on a pchannel",
+	}, WALChannelLabelName)
+
+	StreamingNodePKIndexCheckpointLagSeconds = newStreamingNodeGaugeVec(prometheus.GaugeOpts{
+		Name: "pkindex_checkpoint_lag_seconds",
+		Help: "Physical time gap between lastObserved and LastAcked on a pchannel",
+	}, WALChannelLabelName)
+
+	StreamingNodePKIndexDirtyIndexes = newStreamingNodeGaugeVec(prometheus.GaugeOpts{
+		Name: "pkindex_dirty_indexes",
+		Help: "Number of dirty vchannel primary key indexes on a pchannel",
+	}, WALChannelLabelName)
+
+	StreamingNodePKIndexPendingHandovers = newStreamingNodeGaugeVec(prometheus.GaugeOpts{
+		Name: "pkindex_pending_handovers",
+		Help: "Number of vchannel primary key indexes with an uncommitted pending handover on a pchannel",
+	}, WALChannelLabelName)
+
+	StreamingNodePKIndexFrozenGenerations = newStreamingNodeGaugeVec(prometheus.GaugeOpts{
+		Name: "pkindex_frozen_generations",
+		Help: "Total frozen generations across dirty vchannel primary key indexes on a pchannel",
+	}, WALChannelLabelName)
+
+	StreamingNodePKIndexActiveBytes = newStreamingNodeGaugeVec(prometheus.GaugeOpts{
+		Name: "pkindex_active_bytes",
+		Help: "Total logical active bytes across dirty vchannel primary key indexes on a pchannel",
+	}, WALChannelLabelName)
 
 	// WAL WAL metrics
 	WALInfo = newWALGaugeVec(prometheus.GaugeOpts{
@@ -728,6 +779,15 @@ func RegisterStreamingNode(registry *prometheus.Registry) {
 	registry.MustRegister(StreamingNodePKIndexLockWaitDurationSeconds)
 	registry.MustRegister(StreamingNodePKIndexHandoverTotal)
 	registry.MustRegister(StreamingNodePKIndexHandoverFailuresTotal)
+	registry.MustRegister(StreamingNodePKIndexHandoverDurationSeconds)
+	registry.MustRegister(StreamingNodePKIndexHandoverUploadedBytesTotal)
+	registry.MustRegister(StreamingNodePKIndexHandoverUploadedSSTsTotal)
+	registry.MustRegister(StreamingNodePKIndexCheckpointStallSeconds)
+	registry.MustRegister(StreamingNodePKIndexCheckpointLagSeconds)
+	registry.MustRegister(StreamingNodePKIndexDirtyIndexes)
+	registry.MustRegister(StreamingNodePKIndexPendingHandovers)
+	registry.MustRegister(StreamingNodePKIndexFrozenGenerations)
+	registry.MustRegister(StreamingNodePKIndexActiveBytes)
 
 	registerWAL(registry)
 	RegisterLoggingMetrics(registry)

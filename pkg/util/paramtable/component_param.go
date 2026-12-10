@@ -10369,7 +10369,6 @@ type streamingConfig struct {
 
 	// primary key index
 	PKIndexEnabled             ParamItem `refreshable:"false"`
-	PKIndexDataDir             ParamItem `refreshable:"false"`
 	PKIndexBlockCacheSize      ParamItem `refreshable:"false"`
 	PKIndexMaxOpenFiles        ParamItem `refreshable:"false"`
 	PKIndexMemTableSize        ParamItem `refreshable:"false"`
@@ -10813,16 +10812,6 @@ so that a row write of an existing primary key carries an all-partitions delete 
 		Export:       false,
 	}
 	p.PKIndexEnabled.Init(base.mgr)
-
-	p.PKIndexDataDir = ParamItem{
-		Key:          "streaming.pkindex.dataDir",
-		Version:      "3.0.0",
-		Forbidden:    true,
-		Doc:          "The local directory of primary key index data. Empty means <localStorage.path>/pkindex.",
-		DefaultValue: "",
-		Export:       true,
-	}
-	p.PKIndexDataDir.Init(base.mgr)
 
 	p.PKIndexBlockCacheSize = ParamItem{
 		Key:          "streaming.pkindex.blockCacheSize",

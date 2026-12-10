@@ -35,7 +35,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-func refIDs(refs []TableRef) []int64 {
+func refIDs(refs []sst.Info) []int64 {
 	ids := make([]int64, 0, len(refs))
 	for _, r := range refs {
 		ids = append(ids, int64(r.ID))
@@ -97,9 +97,9 @@ func TestHandoverNormal(t *testing.T) {
 	assert.Equal(t, testVChannel, req.VChannel)
 	assert.Equal(t, testTerm, req.PChannelTerm)
 	assert.Equal(t, schemapb.DataType_Int64, req.PKDataType)
-	require.NotEmpty(t, req.AddTables)
+	require.NotEmpty(t, req.AddSSTs)
 
-	for _, ref := range req.AddTables {
+	for _, ref := range req.AddSSTs {
 		assert.Greater(t, ref.Size, int64(0))
 		assert.Equal(t, int64(3), ref.NumEntries)
 		assert.NotZero(t, ref.TableFormat)
@@ -109,7 +109,7 @@ func TestHandoverNormal(t *testing.T) {
 		assert.FileExists(t, path)
 		assert.Equal(t, path, p.local[ref.ID])
 	}
-	addIDs := refIDs(req.AddTables)
+	addIDs := refIDs(req.AddSSTs)
 	assert.ElementsMatch(t, addIDs, storeIDs(t, idx.store, idx.sstStore.sstBasePath))
 
 	assert.Equal(t, int64(1), idx.sstStore.version(), "the first flush creates version 1")
@@ -139,7 +139,7 @@ func TestFirstHandoverCreatesTheManifest(t *testing.T) {
 	assert.EqualValues(t, 1, m.Version)
 	assert.Equal(t, idx.sstStore.sstBasePath, m.SSTBasePath)
 	keys := idx.store.Keys()
-	for _, ref := range m.Tables {
+	for _, ref := range m.SSTs {
 		assert.Contains(t, keys, pkroot.SSTKey(idx.sstStore.sstBasePath, int64(ref.ID)))
 	}
 }
@@ -153,7 +153,7 @@ func TestTwoHandoversInOneProcess(t *testing.T) {
 	first := idx.committer.manifest(testVChannel)
 	require.EqualValues(t, 1, first.Version, "the first flush creates the manifest")
 	require.EqualValues(t, 10, first.CheckpointTimeTick)
-	require.NotEmpty(t, first.Tables)
+	require.NotEmpty(t, first.SSTs)
 	assert.EqualValues(t, 10, idx.LastCommittedTimeTick())
 	assert.Empty(t, idx.eng.FrozenGenerations())
 
@@ -164,7 +164,7 @@ func TestTwoHandoversInOneProcess(t *testing.T) {
 	require.EqualValues(t, 2, second.Version)
 	// The second install holds the tables of the first, which come from installedPaths.
 	assert.Subset(t, sstIDs(second), sstIDs(first))
-	assert.Equal(t, len(second.Tables), idx.eng.Stats().CommittedTables)
+	assert.Equal(t, len(second.SSTs), idx.eng.Stats().CommittedTables)
 	assert.EqualValues(t, 20, idx.LastCommittedTimeTick())
 	assert.EqualValues(t, 10, idx.segmentOf(t, 1))
 	assert.EqualValues(t, 20, idx.segmentOf(t, 4))
@@ -207,12 +207,12 @@ func TestHandoverCommitFailsBeforeApplyThenRetry(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, p)
 
-	idx.committer.set(func(c *FakeCommitter) { c.commitErrs = []error{pkroot.MarkIO(errors.New("disk gone"), "commit")} })
+	idx.committer.set(func(c *fakeCommitter) { c.commitErrs = []error{pkroot.MarkIO(errors.New("disk gone"), "commit")} })
 	err = idx.uploadAndCommit(ctx, p)
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, pkroot.ErrIO))
 	objects := idx.store.Len()
-	assert.Equal(t, len(p.request.AddTables), objects)
+	assert.Equal(t, len(p.request.AddSSTs), objects)
 	assert.Empty(t, idx.committer.appliedList())
 	assert.Equal(t, 1, idx.eng.Stats().FrozenGenerations)
 	assert.Zero(t, idx.sstStore.version())
@@ -239,7 +239,7 @@ func TestLostResponseRetriesTheSameRequest(t *testing.T) {
 
 	idx.insert(t, 10, 1, 2)
 	idx.observed.Store(10)
-	idx.committer.set(func(c *FakeCommitter) { c.loseNext = true })
+	idx.committer.set(func(c *fakeCommitter) { c.loseNext = true })
 	committed, err := idx.Handover(ctx)
 	require.Error(t, err)
 	assert.False(t, committed)
@@ -293,7 +293,7 @@ func TestHandoverRejectsAManifestThatWentBack(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
 			idx := newTestIndex(t)
-			idx.committer.set(func(c *FakeCommitter) { c.rewrite = tc.rewrite })
+			idx.committer.set(func(c *fakeCommitter) { c.rewrite = tc.rewrite })
 			idx.insert(t, 10, 1)
 			idx.observed.Store(50)
 			idx.sstStore.installedVersion = tc.installed
@@ -379,7 +379,7 @@ func TestUploadFailuresKeepThePending(t *testing.T) {
 	assert.EqualValues(t, 10, reqs[0].CheckpointTimeTick)
 	assert.EqualValues(t, 10, idx.LastCommittedTimeTick())
 	assert.Empty(t, idx.eng.FrozenGenerations(), "exactly one rotate happened")
-	assert.Equal(t, len(reqs[0].AddTables), idx.store.Len())
+	assert.Equal(t, len(reqs[0].AddSSTs), idx.store.Len())
 	assert.EqualValues(t, 10, idx.segmentOf(t, 1))
 }
 
@@ -409,7 +409,7 @@ func TestRetryReuploadsOldTables(t *testing.T) {
 	idx := newTestIndex(t)
 	idx.insert(t, 10, 1, 2)
 	idx.observed.Store(10)
-	idx.committer.set(func(c *FakeCommitter) {
+	idx.committer.set(func(c *fakeCommitter) {
 		c.commitErrs = []error{merr.WrapErrServiceUnavailable("down"), merr.WrapErrServiceUnavailable("down")}
 	})
 	_, err := idx.Handover(ctx)
@@ -419,7 +419,7 @@ func TestRetryReuploadsOldTables(t *testing.T) {
 	uploads := idx.store.uploads.Load()
 	objects := idx.store.Len()
 	keys := idx.store.Keys()
-	require.EqualValues(t, len(p.request.AddTables), uploads)
+	require.EqualValues(t, len(p.request.AddSSTs), uploads)
 
 	// A recent upload is not repeated.
 	_, err = idx.Handover(ctx)
@@ -430,7 +430,7 @@ func TestRetryReuploadsOldTables(t *testing.T) {
 	idx.params.Store(&Params{ReuploadAfter: 0})
 	require.True(t, idx.handover(t))
 	assert.Nil(t, idx.pending.Load())
-	assert.EqualValues(t, uploads+int64(len(p.request.AddTables)), idx.store.uploads.Load())
+	assert.EqualValues(t, uploads+int64(len(p.request.AddSSTs)), idx.store.uploads.Load())
 	assert.Equal(t, objects, idx.store.Len())
 	assert.Equal(t, keys, idx.store.Keys(), "the upload repeats under the same keys")
 	reqs := idx.committer.requestList()
@@ -497,10 +497,10 @@ func (idx *testIndex) uploadAndCommit(ctx context.Context, p *pendingHandover) e
 // reclaimAt makes the fake manifest service reject a flush that adds a table
 // at or below id, as after garbage collection raised the reclaimed SST ID.
 func (ti *testIndex) reclaimAt(id sst.ID) {
-	ti.committer.set(func(c *FakeCommitter) {
+	ti.committer.set(func(c *fakeCommitter) {
 		cur := c.manifests[testVChannel]
 		if cur == nil {
-			cur = &FakeManifest{
+			cur = &fakeManifest{
 				View:       ManifestView{SSTBasePath: ti.sstStore.sstBasePath},
 				PKDataType: schemapb.DataType_Int64,
 			}
@@ -526,19 +526,19 @@ func TestReclaimedTablesAreRenamed(t *testing.T) {
 	require.Len(t, reqs, 2)
 	first, second := reqs[0], reqs[1]
 	assert.Equal(t, first.CheckpointTimeTick, second.CheckpointTimeTick)
-	require.Len(t, second.AddTables, len(first.AddTables))
-	for i, ref := range second.AddTables {
-		old := first.AddTables[i]
+	require.Len(t, second.AddSSTs, len(first.AddSSTs))
+	for i, ref := range second.AddSSTs {
+		old := first.AddSSTs[i]
 		assert.LessOrEqual(t, int64(old.ID), int64(5000))
 		assert.Greater(t, int64(ref.ID), int64(1_000_000))
 		old.ID = ref.ID
 		assert.Equal(t, old, ref, "only the ID changes")
-		assert.NoFileExists(t, sstPath(idx.sstStore.dir, first.AddTables[i].ID))
+		assert.NoFileExists(t, sstPath(idx.sstStore.dir, first.AddSSTs[i].ID))
 		assert.FileExists(t, sstPath(idx.sstStore.dir, ref.ID))
 	}
 	assert.EqualValues(t, 1, idx.syncs.Load())
-	assert.EqualValues(t, 2*len(first.AddTables), idx.store.uploads.Load(), "the tables are uploaded again under the new keys")
-	assert.Subset(t, storeIDs(t, idx.store, idx.sstStore.sstBasePath), refIDs(second.AddTables))
+	assert.EqualValues(t, 2*len(first.AddSSTs), idx.store.uploads.Load(), "the SSTs are uploaded again under the new keys")
+	assert.Subset(t, storeIDs(t, idx.store, idx.sstStore.sstBasePath), refIDs(second.AddSSTs))
 
 	assert.Nil(t, idx.pending.Load())
 	assert.EqualValues(t, 50, idx.LastCommittedTimeTick())
@@ -566,7 +566,7 @@ func TestReclaimedTwiceBacksOff(t *testing.T) {
 	p := idx.pending.Load()
 	require.NotNil(t, p)
 	assert.True(t, p.uploadedAt.IsZero())
-	for _, ref := range p.request.AddTables {
+	for _, ref := range p.request.AddSSTs {
 		assert.FileExists(t, p.local[ref.ID])
 	}
 
@@ -574,7 +574,7 @@ func TestReclaimedTwiceBacksOff(t *testing.T) {
 	require.True(t, idx.handover(t))
 	reqs := idx.committer.requestList()
 	require.Len(t, reqs, 4, "the pending IDs are still at or below the reclaimed sst ID once more")
-	for _, ref := range reqs[3].AddTables {
+	for _, ref := range reqs[3].AddSSTs {
 		assert.Greater(t, int64(ref.ID), int64(1_000_000))
 	}
 	assert.EqualValues(t, 50, idx.LastCommittedTimeTick())
@@ -588,7 +588,7 @@ func TestAppliedRetryIsNotReclaimed(t *testing.T) {
 	idx := newTestIndex(t)
 	idx.insert(t, 10, 1, 2)
 	idx.observed.Store(50)
-	idx.committer.set(func(c *FakeCommitter) { c.loseNext = true })
+	idx.committer.set(func(c *fakeCommitter) { c.loseNext = true })
 
 	_, err := idx.Index.handover(ctx)
 	require.Error(t, err)

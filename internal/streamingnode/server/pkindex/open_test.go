@@ -14,17 +14,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package server
+package pkindex
 
 import (
 	"context"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/internal/pkindex/engine"
-	"github.com/milvus-io/milvus/internal/storage"
-	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -40,29 +41,49 @@ func TestOpenFileLimitShort(t *testing.T) {
 	assert.Equal(t, uint64(engine.DefaultMaxOpenFiles+openFileReserve), need)
 }
 
-func TestPKIndexComponentsOff(t *testing.T) {
+func TestOpenOff(t *testing.T) {
 	paramtable.Init()
 	params := paramtable.Get()
 	params.Save(params.StreamingCfg.PKIndexEnabled.Key, "false")
 	defer params.Reset(params.StreamingCfg.PKIndexEnabled.Key)
 
-	c := newPKIndexComponents(context.Background(), nil)
-	assert.Nil(t, c)
-	assert.Nil(t, c.manager())
-	c.close()
+	mgr := Open(context.Background(), OpenDeps{})
+	assert.Nil(t, mgr)
 }
 
-// TODO: when the Committer is injected over the manifest service client,
-// check that the components are built, with the data dir from the config and
-// from the local storage path.
-func TestPKIndexComponentsOnPanicsWithoutACommitter(t *testing.T) {
+func TestOpenOnPanicsWithoutCommitter(t *testing.T) {
 	paramtable.Init()
 	params := paramtable.Get()
 	params.Save(params.StreamingCfg.PKIndexEnabled.Key, "true")
 	defer params.Reset(params.StreamingCfg.PKIndexEnabled.Key)
-	params.Save(params.StreamingCfg.PKIndexDataDir.Key, t.TempDir())
-	defer params.Reset(params.StreamingCfg.PKIndexDataDir.Key)
-	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	params.Save(params.LocalStorageCfg.Path.Key, t.TempDir())
+	defer params.Reset(params.LocalStorageCfg.Path.Key)
 
-	assert.Panics(t, func() { newPKIndexComponents(context.Background(), cm) })
+	assert.Panics(t, func() {
+		Open(context.Background(), OpenDeps{
+			Store:           newFakeStore(),
+			StorageRootPath: fakeStorageRoot,
+		})
+	})
+}
+
+func TestOpenOnBuildsAndClosesOwnShared(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	localRoot := t.TempDir()
+	params.Save(params.StreamingCfg.PKIndexEnabled.Key, "true")
+	defer params.Reset(params.StreamingCfg.PKIndexEnabled.Key)
+	params.Save(params.LocalStorageCfg.Path.Key, localRoot)
+	defer params.Reset(params.LocalStorageCfg.Path.Key)
+
+	mgr := Open(context.Background(), OpenDeps{
+		Store:           newFakeStore(),
+		StorageRootPath: fakeStorageRoot,
+		AllocID:         func(context.Context) (int64, error) { return 1, nil },
+		Committer:       newFakeCommitter(),
+	})
+	require.NotNil(t, mgr)
+	assert.True(t, mgr.ownShared)
+	assert.Equal(t, filepath.Join(localRoot, common.PKIndexPath, "_streaming"), mgr.cfg.Root)
+	mgr.Close()
 }

@@ -51,31 +51,28 @@ func IsFatal(err error) bool {
 	return errors.Is(err, ErrFenced) || errors.Is(err, ErrRejected) || errors.Is(err, pkroot.ErrCorrupted)
 }
 
-// TableRef describes a committed table in a manifest.
-type TableRef = sst.Info
-
 // ManifestView is the part of a vchannel manifest that the handover uses.
 type ManifestView struct {
 	// Version goes up by one with each change of the manifest. The first
 	// flush of a vchannel creates the manifest at version 1.
 	Version int64
-	// SSTBasePath is the object key prefix of the tables. See pkindex.SSTKey.
+	// SSTBasePath is the object key prefix of the SSTs. See pkindex.SSTKey.
 	SSTBasePath string
-	// CheckpointTimeTick is the time tick that the tables cover.
+	// CheckpointTimeTick is the time tick that the SSTs cover.
 	CheckpointTimeTick uint64
-	// Tables is the complete committed table set.
-	Tables []TableRef
+	// SSTs is the complete committed SST set.
+	SSTs []sst.Info
 }
 
-// FlushArgs adds tables to the manifest of a vchannel and moves its
-// checkpoint to CheckpointTimeTick. The first flush of a vchannel creates
-// its manifest with PKDataType.
+// FlushArgs adds SSTs to the manifest of a vchannel and moves its checkpoint
+// to CheckpointTimeTick. The first flush of a vchannel creates its manifest
+// with PKDataType.
 type FlushArgs struct {
 	CollectionID       int64
 	VChannel           string
 	PChannelTerm       int64
 	PKDataType         schemapb.DataType
-	AddTables          []TableRef
+	AddSSTs            []sst.Info
 	CheckpointTimeTick uint64
 }
 

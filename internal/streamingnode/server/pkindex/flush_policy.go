@@ -30,6 +30,24 @@ import (
 // The policy operates on a read-only snapshot collected by the handover driver
 // and never acquires locks or touches engine state.
 
+// flushTrigger names the policy rule that selected an Index for handover.
+type flushTrigger string
+
+const (
+	flushTriggerPending  flushTrigger = "pending"
+	flushTriggerExplicit flushTrigger = "explicit"
+	flushTriggerSize     flushTrigger = "size"
+	flushTriggerTail     flushTrigger = "tail"
+	flushTriggerStall    flushTrigger = "stall"
+)
+
+// flushPick is one Index selected by pickFlushes together with the trigger
+// rule that selected it.
+type flushPick struct {
+	idx     *Index
+	trigger flushTrigger
+}
+
 // flushCandidate is the point-in-time state of one dirty vchannel Index used
 // to evaluate flush triggers.
 type flushCandidate struct {
@@ -54,8 +72,9 @@ type flushPolicyState struct {
 }
 
 // pickFlushes evaluates all flush triggers at now against state. It returns
-// the indexes to hand over now, the earliest instant at which a dirty Index in
-// backoff may retry (zero when none is), and whether the stall trigger picked.
+// the indexes to hand over now (each labeled with its trigger) and the
+// earliest instant at which a dirty Index in backoff may retry (zero when none
+// is).
 //
 // Per-index triggers (pending retry, explicit flush, active generation size)
 // run independently for each runnable candidate. PChannel WAL-bound triggers
@@ -63,7 +82,7 @@ type flushPolicyState struct {
 // with the oldest commit—the one holding LastAcked back. When that oldest
 // Index cannot run now, WAL-bound triggers pick nothing because handing over a
 // younger Index would not move LastAcked.
-func pickFlushes(state flushPolicyState, params Params, now time.Time) (out []*Index, next time.Time, stalled bool) {
+func pickFlushes(state flushPolicyState, params Params, now time.Time) (out []flushPick, next time.Time) {
 	var oldest *flushCandidate
 	oldestRunnable := false
 	for i := range state.candidates {
@@ -81,25 +100,29 @@ func pickFlushes(state flushPolicyState, params Params, now time.Time) (out []*I
 		if !runnable {
 			continue
 		}
-		if shouldFlushPending(*c) ||
-			shouldFlushExplicit(*c, state.lastObserved) ||
-			shouldFlushBySize(*c, params.ActiveBytes) {
-			out = append(out, c.idx)
+		switch {
+		case shouldFlushPending(*c):
+			out = append(out, flushPick{idx: c.idx, trigger: flushTriggerPending})
+		case shouldFlushExplicit(*c, state.lastObserved):
+			out = append(out, flushPick{idx: c.idx, trigger: flushTriggerExplicit})
+		case shouldFlushBySize(*c, params.ActiveBytes):
+			out = append(out, flushPick{idx: c.idx, trigger: flushTriggerSize})
 		}
 	}
 	// WAL-bound triggers fire only when the index holds the WAL checkpoint
 	// back. Otherwise another component holds the tail, and a handover only
 	// produces a small table.
-	if oldest == nil || !oldestRunnable || slices.Contains(out, oldest.idx) || !state.holdsCheckpointBack {
-		return out, next, false
+	if oldest == nil || !oldestRunnable || !state.holdsCheckpointBack ||
+		slices.ContainsFunc(out, func(p flushPick) bool { return p.idx == oldest.idx }) {
+		return out, next
 	}
 	if shouldFlushForWALTail(state.tail, params) {
-		return append(out, oldest.idx), next, false
+		return append(out, flushPick{idx: oldest.idx, trigger: flushTriggerTail}), next
 	}
 	if shouldFlushForStall(state.stalledFor, params) {
-		return append(out, oldest.idx), next, true
+		return append(out, flushPick{idx: oldest.idx, trigger: flushTriggerStall}), next
 	}
-	return out, next, false
+	return out, next
 }
 
 // shouldFlushPending reports whether a prepared handover is waiting to retry

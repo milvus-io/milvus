@@ -51,7 +51,7 @@ const testStorageRoot = fakeStorageRoot
 
 // countingStore counts uploads and downloads, and can report every object as missing.
 type countingStore struct {
-	*FakeStore
+	*fakeStore
 	downloads atomic.Int64
 	uploads   atomic.Int64
 	missing   atomic.Bool
@@ -59,7 +59,7 @@ type countingStore struct {
 
 func (s *countingStore) UploadFile(ctx context.Context, key, path string) error {
 	s.uploads.Add(1)
-	return s.FakeStore.UploadFile(ctx, key, path)
+	return s.fakeStore.UploadFile(ctx, key, path)
 }
 
 func (s *countingStore) DownloadFile(ctx context.Context, key, path string) error {
@@ -67,7 +67,7 @@ func (s *countingStore) DownloadFile(ctx context.Context, key, path string) erro
 	if s.missing.Load() {
 		return errors.Mark(errors.Newf("object %s is missing", key), pkroot.ErrCorrupted)
 	}
-	return s.FakeStore.DownloadFile(ctx, key, path)
+	return s.fakeStore.DownloadFile(ctx, key, path)
 }
 
 // syncScheduler runs a task inside Submit.
@@ -119,12 +119,12 @@ func (h chanHandle) Wait(ctx context.Context) error {
 	}
 }
 
-// testEnv is a Manager over a real engine, a FakeCommitter and an in-memory store.
+// testEnv is a Manager over a real engine, a fakeCommitter and an in-memory store.
 type testEnv struct {
 	t      *testing.T
 	root   string
 	store  *countingStore
-	client *FakeCommitter
+	client *fakeCommitter
 	mgr    *Manager
 	params atomic.Pointer[Params]
 
@@ -147,8 +147,8 @@ func newTestEnv(t *testing.T, sched nodescheduler.Scheduler) *testEnv {
 	env := &testEnv{
 		t:      t,
 		root:   t.TempDir(),
-		store:  &countingStore{FakeStore: NewFakeStore()},
-		client: NewFakeCommitter(),
+		store:  &countingStore{fakeStore: newFakeStore()},
+		client: newFakeCommitter(),
 	}
 	p := defaultTestParams()
 	env.params.Store(&p)
@@ -287,8 +287,8 @@ func segmentOf(t *testing.T, idx *Index, pk int64) int64 {
 }
 
 func sstIDs(m ManifestView) []int64 {
-	ids := make([]int64, 0, len(m.Tables))
-	for _, s := range m.Tables {
+	ids := make([]int64, 0, len(m.SSTs))
+	for _, s := range m.SSTs {
 		ids = append(ids, int64(s.ID))
 	}
 	return ids
@@ -304,7 +304,14 @@ func int64PKs(values ...int64) []dedup.PK {
 
 // picks returns the indexes that the driver would hand over at now.
 func picks(ch *PChannelIndexManager, now time.Time) []*Index {
-	out, _, _ := ch.pickHandovers(now)
+	picked, _ := ch.pickHandovers(now)
+	if len(picked) == 0 {
+		return nil
+	}
+	out := make([]*Index, len(picked))
+	for i, p := range picked {
+		out[i] = p.idx
+	}
 	return out
 }
 
@@ -320,14 +327,14 @@ func insertRequest(pks ...int64) dedup.DecideRequest {
 }
 
 // testIndex is a standalone Index of testVChannel over a countingStore and
-// FakeCommitter, backed by a PChannelIndexManager whose driver does not run.
+// fakeCommitter, backed by a PChannelIndexManager whose driver does not run.
 type testIndex struct {
 	*Index
 	ch        *PChannelIndexManager
 	root      string
 	shared    *engine.SharedResources
 	store     *countingStore
-	committer *FakeCommitter
+	committer *fakeCommitter
 	nextID    atomic.Int64
 	syncFloor atomic.Int64
 	syncs     atomic.Int64
@@ -348,8 +355,8 @@ func openTestIndex(t *testing.T) *testIndex {
 	ti := &testIndex{
 		root:      t.TempDir(),
 		shared:    engine.NewSharedResources(engine.SharedConfig{CacheBytes: 8 << 20}),
-		store:     &countingStore{FakeStore: NewFakeStore()},
-		committer: NewFakeCommitter(),
+		store:     &countingStore{fakeStore: newFakeStore()},
+		committer: newFakeCommitter(),
 	}
 	t.Cleanup(ti.shared.Release)
 	ti.nextID.Store(1000)

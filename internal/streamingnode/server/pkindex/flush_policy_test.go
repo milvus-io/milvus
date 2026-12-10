@@ -48,10 +48,13 @@ func TestPickFlushesPerIndexTriggers(t *testing.T) {
 		},
 	}
 
-	out, next, stalled := pickFlushes(state, params, now)
-	assert.Equal(t, []*Index{pendingIdx, explicitIdx, sizedIdx}, out)
+	out, next := pickFlushes(state, params, now)
+	assert.Equal(t, []flushPick{
+		{idx: pendingIdx, trigger: flushTriggerPending},
+		{idx: explicitIdx, trigger: flushTriggerExplicit},
+		{idx: sizedIdx, trigger: flushTriggerSize},
+	}, out)
 	assert.True(t, next.IsZero())
-	assert.False(t, stalled)
 }
 
 func TestPickFlushesBackoffReturnsEarliestNext(t *testing.T) {
@@ -74,10 +77,9 @@ func TestPickFlushesBackoffReturnsEarliestNext(t *testing.T) {
 		},
 	}
 
-	out, next, stalled := pickFlushes(state, params, now)
+	out, next := pickFlushes(state, params, now)
 	assert.Empty(t, out)
 	assert.Equal(t, now.Add(3*time.Second), next)
-	assert.False(t, stalled)
 }
 
 func TestPickFlushesWALBoundTriggers(t *testing.T) {
@@ -101,9 +103,8 @@ func TestPickFlushesWALBoundTriggers(t *testing.T) {
 				{idx: youngerIdx, runnable: true, dirty: true, lastCommitted: 20},
 			},
 		}
-		out, _, stalled := pickFlushes(state, params, now)
+		out, _ := pickFlushes(state, params, now)
 		assert.Empty(t, out)
-		assert.False(t, stalled)
 	})
 
 	t.Run("tail takes precedence over stall without marking stalled", func(t *testing.T) {
@@ -116,9 +117,8 @@ func TestPickFlushesWALBoundTriggers(t *testing.T) {
 				{idx: oldestIdx, runnable: true, dirty: true, lastCommitted: 10},
 			},
 		}
-		out, _, stalled := pickFlushes(state, params, now)
-		assert.Equal(t, []*Index{oldestIdx}, out)
-		assert.False(t, stalled)
+		out, _ := pickFlushes(state, params, now)
+		assert.Equal(t, []flushPick{{idx: oldestIdx, trigger: flushTriggerTail}}, out)
 	})
 
 	t.Run("stall fires when tail below thresholds and holding checkpoint back", func(t *testing.T) {
@@ -130,9 +130,8 @@ func TestPickFlushesWALBoundTriggers(t *testing.T) {
 				{idx: oldestIdx, runnable: true, dirty: true, lastCommitted: 10},
 			},
 		}
-		out, _, stalled := pickFlushes(state, params, now)
-		assert.Equal(t, []*Index{oldestIdx}, out)
-		assert.True(t, stalled)
+		out, _ := pickFlushes(state, params, now)
+		assert.Equal(t, []flushPick{{idx: oldestIdx, trigger: flushTriggerStall}}, out)
 	})
 
 	t.Run("not holding checkpoint back suppresses tail and stall", func(t *testing.T) {
@@ -144,9 +143,8 @@ func TestPickFlushesWALBoundTriggers(t *testing.T) {
 				{idx: oldestIdx, runnable: true, dirty: true, lastCommitted: 10},
 			},
 		}
-		out, _, stalled := pickFlushes(state, params, now)
+		out, _ := pickFlushes(state, params, now)
 		assert.Empty(t, out)
-		assert.False(t, stalled)
 	})
 
 	t.Run("oldest already picked by per-index rule is not duplicated or marked stalled", func(t *testing.T) {
@@ -158,9 +156,8 @@ func TestPickFlushesWALBoundTriggers(t *testing.T) {
 				{idx: oldestIdx, runnable: true, dirty: true, lastCommitted: 10, hasPending: true},
 			},
 		}
-		out, _, stalled := pickFlushes(state, params, now)
-		assert.Equal(t, []*Index{oldestIdx}, out)
-		assert.False(t, stalled)
+		out, _ := pickFlushes(state, params, now)
+		assert.Equal(t, []flushPick{{idx: oldestIdx, trigger: flushTriggerPending}}, out)
 	})
 
 	t.Run("non-positive stall timeout disables stall trigger", func(t *testing.T) {
@@ -174,8 +171,7 @@ func TestPickFlushesWALBoundTriggers(t *testing.T) {
 				{idx: oldestIdx, runnable: true, dirty: true, lastCommitted: 10},
 			},
 		}
-		out, _, stalled := pickFlushes(state, p, now)
+		out, _ := pickFlushes(state, p, now)
 		assert.Empty(t, out)
-		assert.False(t, stalled)
 	})
 }

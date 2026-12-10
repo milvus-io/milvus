@@ -25,15 +25,57 @@ import (
 	pkroot "github.com/milvus-io/milvus/internal/pkindex"
 	"github.com/milvus-io/milvus/internal/pkindex/engine"
 	"github.com/milvus-io/milvus/internal/pkindex/sst"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
+
+type handoverStage string
+
+const (
+	stagePrepare    handoverStage = "prepare"
+	stageUpload     handoverStage = "upload"
+	stageCommit     handoverStage = "commit"
+	stageInstall    handoverStage = "install"
+	stageReallocate handoverStage = "reallocate"
+	stageTotal      handoverStage = "total"
+)
+
+type handoverStageError struct {
+	stage handoverStage
+	err   error
+}
+
+func (e *handoverStageError) Error() string { return e.err.Error() }
+func (e *handoverStageError) Unwrap() error { return e.err }
+
+func wrapStageErr(stage handoverStage, err error) error {
+	if err == nil {
+		return nil
+	}
+	return &handoverStageError{stage: stage, err: err}
+}
+
+func stageOf(err error) handoverStage {
+	var se *handoverStageError
+	if errors.As(err, &se) {
+		return se.stage
+	}
+	return stageTotal
+}
+
+func observeHandoverDuration(stage handoverStage, start time.Time) {
+	metrics.StreamingNodePKIndexHandoverDurationSeconds.
+		WithLabelValues(paramtable.GetStringNodeID(), string(stage)).
+		Observe(time.Since(start).Seconds())
+}
 
 // pendingHandover is an immutable snapshot of a prepared handover. Every retry
 // sends the same request, so the manifest service sees an exact retry
 // (checkpoint not advanced, every SST present) and returns the committed
 // manifest after a lost response. Any state transition (recording uploadedAt or
-// renaming tables after ErrSSTReclaimed) publishes a new copy into idx.pending.
+// reallocating SST IDs after ErrSSTReclaimed) publishes a new copy into idx.pending.
 type pendingHandover struct {
 	// gens are the frozen generations that the handover retires.
 	gens []engine.Generation
@@ -64,11 +106,15 @@ func (idx *Index) Handover(taskCtx context.Context) (committed bool, err error) 
 	stop := context.AfterFunc(taskCtx, cancel)
 	defer stop()
 
+	start := time.Now()
 	committed, err = idx.handover(ctx)
 	idx.ch.refreshDirty(idx)
 	if err != nil && ctx.Err() != nil {
 		// The Index or the scheduler is closing, this is not a failure.
 		return false, context.Canceled
+	}
+	if committed || err != nil {
+		observeHandoverDuration(stageTotal, start)
 	}
 	return committed, err
 }
@@ -110,7 +156,7 @@ func (idx *Index) handover(ctx context.Context) (bool, error) {
 	}
 	// Keep the pending request on every failure below: a retry must send
 	// the same request, except after ErrSSTReclaimed.
-	for renamed := false; ; renamed = true {
+	for reallocated := false; ; reallocated = true {
 		next, err := idx.upload(ctx, p)
 		if err != nil {
 			return false, err
@@ -126,9 +172,13 @@ func (idx *Index) handover(ctx context.Context) (bool, error) {
 		if !errors.Is(err, ErrSSTReclaimed) {
 			return false, err
 		}
-		// The flush did not take effect: send the tables under new IDs, at
-		// once the first time; after that the step fails and backs off.
-		next, rerr := idx.renameTables(ctx, p)
+		// The flush did not take effect: send the SSTs under new IDs, at once
+		// the first time; after that the step fails and backs off.
+		if !reallocated {
+			metrics.StreamingNodePKIndexHandoverFailuresTotal.
+				WithLabelValues(paramtable.GetStringNodeID(), string(stageCommit), "reclaimed").Inc()
+		}
+		next, rerr := idx.reallocateSSTIDs(ctx, p)
 		if rerr != nil {
 			return false, rerr
 		}
@@ -136,13 +186,13 @@ func (idx *Index) handover(ctx context.Context) (bool, error) {
 		p = next
 		idx.pending.Store(p)
 		idx.sstStore.removeLinks(ctx, oldLocal)
-		if renamed {
+		if reallocated {
 			return false, err
 		}
 	}
 	idx.pending.Store(nil)
 	idx.logger.Debug(ctx, "primary key index handover committed",
-		mlog.Uint64("checkpointTimeTick", p.covered), mlog.Int("ssts", len(p.request.AddTables)))
+		mlog.Uint64("checkpointTimeTick", p.covered), mlog.Int("ssts", len(p.request.AddSSTs)))
 	return true, nil
 }
 
@@ -173,22 +223,25 @@ func (idx *Index) prepare(ctx context.Context) (*pendingHandover, error) {
 		return nil, nil
 	}
 
+	start := time.Now()
+	defer func() { observeHandoverDuration(stagePrepare, start) }()
+
 	if _, err := idx.eng.RotateGeneration(ctx); err != nil {
-		return nil, err
+		return nil, wrapStageErr(stagePrepare, err)
 	}
 	// Newest first, with the generations that earlier failed handovers left.
 	gens := idx.eng.FrozenGenerations()
 	local := make(map[sst.ID]string)
-	var refs []TableRef
+	var refs []sst.Info
 	for _, g := range gens {
 		staged, err := idx.eng.StageFrozen(ctx, g)
 		if err != nil {
-			return nil, err
+			return nil, wrapStageErr(stagePrepare, err)
 		}
 		for _, s := range staged {
 			path, err := idx.sstStore.linkStaged(s)
 			if err != nil {
-				return nil, err
+				return nil, wrapStageErr(stagePrepare, err)
 			}
 			local[s.Info.ID] = path
 			refs = append(refs, s.Info)
@@ -202,7 +255,7 @@ func (idx *Index) prepare(ctx context.Context) (*pendingHandover, error) {
 			VChannel:           idx.vchannel,
 			PChannelTerm:       idx.ch.info.Term,
 			PKDataType:         idx.pkDataType,
-			AddTables:          refs,
+			AddSSTs:            refs,
 			CheckpointTimeTick: covered,
 		}
 	}
@@ -225,55 +278,59 @@ func (idx *Index) upload(ctx context.Context, p *pendingHandover) (*pendingHando
 		return p, nil
 	}
 	start := time.Now()
-	for _, ref := range p.request.AddTables {
+	defer func() { observeHandoverDuration(stageUpload, start) }()
+	nodeID := paramtable.GetStringNodeID()
+	for _, ref := range p.request.AddSSTs {
 		if err := cfg.Store.UploadFile(ctx, pkroot.SSTKey(idx.sstStore.sstBasePath, int64(ref.ID)), p.local[ref.ID]); err != nil {
-			return nil, err
+			return nil, wrapStageErr(stageUpload, err)
 		}
+		metrics.StreamingNodePKIndexHandoverUploadedSSTsTotal.WithLabelValues(nodeID).Inc()
+		metrics.StreamingNodePKIndexHandoverUploadedBytesTotal.WithLabelValues(nodeID).Add(float64(ref.Size))
 	}
 	next := *p
 	next.uploadedAt = start
 	return &next, nil
 }
 
-// renameTables builds a new pendingHandover that gives every table of p a new
-// ID after the manifest service returned ErrSSTReclaimed: garbage collection
-// may have deleted the uploaded objects, and the manifest service rejects the
-// old IDs for good. The frozen generations and covered stay the same, so the
-// Index does not rotate again. It first syncs the ID allocator so that the new
-// IDs are above every ID allocated before, links each local file under its new
-// ID, and clears uploadedAt so that the next step uploads the tables under the
-// new keys. On error p is untouched.
-func (idx *Index) renameTables(ctx context.Context, p *pendingHandover) (*pendingHandover, error) {
+// reallocateSSTIDs builds a new pendingHandover that assigns every SST of p a
+// new ID after the manifest service returned ErrSSTReclaimed: garbage
+// collection may have deleted the uploaded objects, and the manifest service
+// rejects the old IDs for good. The frozen generations and covered stay the
+// same, so the Index does not rotate again. It first syncs the ID allocator so
+// that the new IDs are above every ID allocated before, links each local file
+// under its new ID, and clears uploadedAt so that the next step uploads the
+// SSTs under the new keys. On error p is untouched.
+func (idx *Index) reallocateSSTIDs(ctx context.Context, p *pendingHandover) (*pendingHandover, error) {
 	cfg := idx.ch.m.cfg
 	if cfg.SyncIDAllocator != nil {
 		cfg.SyncIDAllocator()
 	}
-	tables := make([]TableRef, 0, len(p.request.AddTables))
-	local := make(map[sst.ID]string, len(p.request.AddTables))
-	for _, t := range p.request.AddTables {
+	ssts := make([]sst.Info, 0, len(p.request.AddSSTs))
+	local := make(map[sst.ID]string, len(p.request.AddSSTs))
+	for _, t := range p.request.AddSSTs {
 		raw, err := cfg.AllocID(ctx)
 		if err != nil {
-			return nil, errors.Wrapf(err, "allocate a new id for sst %d", int64(t.ID))
+			return nil, wrapStageErr(stageReallocate, errors.Wrapf(err, "allocate a new id for sst %d", int64(t.ID)))
 		}
 		id := sst.ID(raw)
 		path, err := idx.sstStore.linkAlias(p.local[t.ID], id)
 		if err != nil {
-			return nil, err
+			return nil, wrapStageErr(stageReallocate, err)
 		}
 		t.ID = id
-		tables = append(tables, t)
+		ssts = append(ssts, t)
 		local[id] = path
 	}
 	request := *p.request
-	request.AddTables = tables
+	request.AddSSTs = ssts
 	next := &pendingHandover{
 		gens:    p.gens,
 		local:   local,
 		request: &request,
 		covered: p.covered,
 	}
-	idx.logger.Info(ctx, "primary key index handover renamed its tables, the manifest may have reclaimed the old ids",
-		mlog.Int("ssts", len(tables)), mlog.Uint64("checkpointTimeTick", p.covered))
+	idx.logger.Info(ctx, "primary key index handover reallocated SST IDs after ErrSSTReclaimed",
+		mlog.Int("ssts", len(ssts)), mlog.Uint64("checkpointTimeTick", p.covered))
 	return next, nil
 }
 
@@ -294,20 +351,25 @@ func (idx *Index) renameTables(ctx context.Context, p *pendingHandover) (*pendin
 // prepare, upload or commit of one Index runs at a time.
 func (idx *Index) commit(ctx context.Context, p *pendingHandover) error {
 	before := idx.sstStore.version()
+	commitStart := time.Now()
 	m, err := idx.ch.m.cfg.Committer.CommitFlush(ctx, *p.request)
+	observeHandoverDuration(stageCommit, commitStart)
 	if err != nil {
-		return err
+		return wrapStageErr(stageCommit, err)
 	}
 	if m.Version < before || m.CheckpointTimeTick < p.covered {
-		return errors.Wrapf(ErrRejected, "vchannel %s: the manifest after the flush has version %d and checkpoint %d, want at least version %d and checkpoint %d",
-			idx.vchannel, m.Version, m.CheckpointTimeTick, before, p.covered)
+		return wrapStageErr(stageCommit, errors.Wrapf(ErrRejected, "vchannel %s: the manifest after the flush has version %d and checkpoint %d, want at least version %d and checkpoint %d",
+			idx.vchannel, m.Version, m.CheckpointTimeTick, before, p.covered))
 	}
 	if m.SSTBasePath != idx.sstStore.sstBasePath {
-		return errors.Wrapf(ErrRejected, "vchannel %s: the manifest has the SST base path %s, the tables are uploaded under %s",
-			idx.vchannel, m.SSTBasePath, idx.sstStore.sstBasePath)
+		return wrapStageErr(stageCommit, errors.Wrapf(ErrRejected, "vchannel %s: the manifest has the SST base path %s, the tables are uploaded under %s",
+			idx.vchannel, m.SSTBasePath, idx.sstStore.sstBasePath))
 	}
-	if err := idx.sstStore.installIfNewer(ctx, idx.eng, m, p.local, p.gens...); err != nil {
-		return err
+	installStart := time.Now()
+	err = idx.sstStore.installIfNewer(ctx, idx.eng, m, p.local, p.gens...)
+	observeHandoverDuration(stageInstall, installStart)
+	if err != nil {
+		return wrapStageErr(stageInstall, err)
 	}
 	idx.lastCommitted.Store(p.covered)
 	return nil

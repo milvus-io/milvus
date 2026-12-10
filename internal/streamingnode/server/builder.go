@@ -8,7 +8,9 @@ import (
 
 	"github.com/milvus-io/milvus/internal/metastore/kv/streamingcoord"
 	"github.com/milvus-io/milvus/internal/metastore/kv/streamingnode"
+	"github.com/milvus-io/milvus/internal/pkindex/objstore"
 	"github.com/milvus-io/milvus/internal/storage"
+	snpkindex "github.com/milvus-io/milvus/internal/streamingnode/server/pkindex"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
@@ -70,14 +72,26 @@ func (b *ServerBuilder) WithMetaKV(kv kv.MetaKv) *ServerBuilder {
 
 // Build builds a streaming node server.
 func (b *ServerBuilder) Build() *Server {
-	// The index manager uses the same chunk manager as the resource. It reads the ID allocator from the resource only when a WAL
-	// opens, which is after resource.Init.
-	pkindex := newPKIndexComponents(context.TODO(), b.chunkManager)
+	// The index manager uses the same chunk manager as the resource. It reads
+	// the ID allocator from the resource only when a WAL opens, which is after
+	// resource.Init.
+	pkindexMgr := snpkindex.Open(context.TODO(), snpkindex.OpenDeps{
+		Store:           objstore.New(b.chunkManager),
+		StorageRootPath: b.chunkManager.RootPath(),
+		AllocID: func(ctx context.Context) (int64, error) {
+			id, err := resource.Resource().IDAllocator().Allocate(ctx)
+			return int64(id), err
+		},
+		SyncIDAllocator: func() { resource.Resource().IDAllocator().Sync() },
+		// TODO: a later change injects the Committer over the manifest service
+		// client. Until then Open panics when streaming.pkindex.enabled is true.
+		Committer: nil,
+	})
 	resource.Init(
 		resource.OptETCD(b.etcdClient),
 		resource.OptReplicaClient(b.etcdClient),
 		resource.OptChunkManager(b.chunkManager),
-		resource.OptPKIndexManager(pkindex.manager()),
+		resource.OptPKIndexManager(pkindexMgr),
 		resource.OptMixCoordClient(b.mixc),
 		resource.OptStreamingNodeCatalog(streamingnode.NewCataLog(b.kv)),
 	)
@@ -85,7 +99,7 @@ func (b *ServerBuilder) Build() *Server {
 		session:         b.session,
 		topologyCatalog: streamingcoord.NewReplicaTopologyCatalog(b.kv),
 		grpcServer:      b.grpcServer,
-		pkindex:         pkindex,
+		pkindexManager:  pkindexMgr,
 	}
 	s.init()
 	return s

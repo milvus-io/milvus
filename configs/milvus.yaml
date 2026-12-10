@@ -1915,7 +1915,6 @@ streaming:
     # If the wal implementation is woodpecker, the minimum threshold is 3s
     appendSlowThreshold: 1s
   pkindex:
-    dataDir:  # The local directory of primary key index data. Empty means <localStorage.path>/pkindex.
     blockCacheSize: 512m # The size of the block cache that all primary key indexes on one streaming node share.
     maxOpenFiles: 4096 # The maximum number of open files in the table cache that all primary key indexes on one streaming node share.
     memTableSize: 4m # The memtable size of the primary key index of one vchannel.

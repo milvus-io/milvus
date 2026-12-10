@@ -62,7 +62,7 @@ packages:  server/pkindex  ──▶  pkindex/dedup  ──▶  pkindex/{codec, 
   - `Index` owns the engine of a vchannel, its `Decider`, its `sstStore`
     (local `sst/` directory and installed version bookkeeping), its
     handover schedule, and its handover steps (`prepare`, `upload`, `commit`,
-    `renameTables`). `Index.Apply` writes the change of one WAL message
+    `reallocateSSTIDs`). `Index.Apply` writes the change of one WAL message
     (`Write`: the deletes, the puts each with its segment, and the time tick)
     into the engine; it is the only engine write. Its order is the engine
     write, then `Decider.Observe`, then the dirty mark. The package does not
@@ -91,9 +91,8 @@ The handover owns the types that it exchanges with the manifest service:
 
 | Type | Fields |
 |---|---|
-| `ManifestView` | `Version`, `SSTBasePath`, `CheckpointTimeTick`, `Tables []TableRef` |
-| `TableRef` | the table info of the core library (`sst.Info`): `ID`, `TableFormat`, `Size`, `MinKey`, `MaxKey`, `NumEntries` |
-| `FlushArgs` | `CollectionID`, `VChannel`, `PChannelTerm`, `PKDataType`, `AddTables`, `CheckpointTimeTick` |
+| `ManifestView` | `Version`, `SSTBasePath`, `CheckpointTimeTick`, `SSTs []sst.Info` |
+| `FlushArgs` | `CollectionID`, `VChannel`, `PChannelTerm`, `PKDataType`, `AddSSTs []sst.Info`, `CheckpointTimeTick` |
 
 ```go
 type Committer interface {
@@ -211,10 +210,12 @@ the primary key index:
 
 ### Wiring into the streaming node
 
-When `streaming.pkindex.enabled` is true, the streaming node builds the
-`Manager` at start. The `Manager` gets the shared engine caches, the local data
-directory, the chunk manager as the `pkindex.Store`, the node ID allocator and
-the node scheduler. The WAL interceptors get the `Manager` as a streaming
+When `streaming.pkindex.enabled` is true, `pkindex.Open` builds the `Manager`
+at streaming node start (taking the `pkindex.Store`, storage root path, ID
+allocator callbacks, and `Committer` from the server builder). `Open` reads the
+config, warns if the soft open-file limit is low, creates the node-level shared
+engine caches, and hands ownership of them to the `Manager` so `Manager.Close`
+releases them on stop. The WAL interceptors get the `Manager` as a streaming
 node resource.
 
 The `Manager` gets no `Committer` in this change. A later change builds the
@@ -694,15 +695,20 @@ reach 64 MiB and hand over through triggers 2 and 4.
 
 Metrics:
 
-- `pkindex_handover_total`: finished handovers, with the empty ones.
-- `pkindex_handover_failures_total`: failed handovers that will retry.
+- `pkindex_handover_total{node_id, trigger}`: finished handovers by trigger (`pending`, `explicit`, `size`, `tail`, `stall`).
+- `pkindex_handover_failures_total{node_id, stage, reason}`: handover failures by stage (`prepare`, `upload`, `commit`, `install`, `reallocate`) and reason (`retryable`, `reclaimed`, `fatal`).
+- `pkindex_handover_duration_seconds{node_id, stage}`: stage latency histogram (`prepare`, `upload`, `commit`, `install`, `total`).
+- `pkindex_handover_uploaded_bytes_total{node_id}` and `pkindex_handover_uploaded_ssts_total{node_id}`: uploaded SST volume and file count.
+- Per-pchannel gauges (`{node_id, channel_name}`, cleaned up on channel `Close`):
+  - `pkindex_checkpoint_stall_seconds`: how long in observed time the index has held back the WAL checkpoint.
+  - `pkindex_checkpoint_lag_seconds`: physical time gap between `lastObserved` and `LastAcked` once a checkpoint is committed.
+  - `pkindex_dirty_indexes`, `pkindex_pending_handovers`, `pkindex_frozen_generations`, `pkindex_active_bytes`: backlog and retry-queue gauges.
 
 ## Configuration
 
 | Key | Default | Refreshable | Meaning |
 |---|---|---|---|
 | `streaming.pkindex.enabled` | `false` | No, forbidden at runtime | Experimental. Turns the index on. |
-| `streaming.pkindex.dataDir` | empty | No, forbidden at runtime | Local data directory. Empty means `<localStorage.path>/pkindex`. |
 | `streaming.pkindex.blockCacheSize` | `512m` | No, forbidden at runtime | Block cache that all indexes on one streaming node share. |
 | `streaming.pkindex.maxOpenFiles` | `4096` | No, forbidden at runtime | Table cache size that all indexes on one streaming node share. |
 | `streaming.pkindex.handover.activeBytes` | `64m` | Yes, at the next observed TimeTick | Size trigger. |
@@ -713,9 +719,11 @@ Metrics:
 | `dataNode.segment.syncPeriod` | `600` (s) | Yes, at the next observed TimeTick | Existing key. Stall trigger, in observed time. |
 | `dataCoord.pkindex.gc.grace` | `86400` (s) | No, read when the params are read | Key defined by the manifest service on master. `ReuploadAfter` of the primary key index is half of it: a retry uploads the tables again after that age, so that the garbage collection of the manifest service is less likely to select them before the commit. |
 
-The first backoff wait (1 s) is a constant.
+The local data directory is always `<localStorage.path>/pk_index/_streaming`
+(inside the reserved `common.PKIndexPath` namespace, sibling to DataNode's
+`pk_index/_compaction`). The first backoff wait (1 s) is a constant.
 
-The config system does not apply a change of the four keys that are
+The config system does not apply a change of the three keys that are
 forbidden at runtime. A read returns the value from start. The
 streaming node builds the `Manager` only when `enabled` is true, and the
 interceptor uses the index only when the `Manager` exists.

@@ -108,7 +108,7 @@ func TestRemoveWaitsForARunningHandover(t *testing.T) {
 	idx := env.add(ch, "v0")
 	entered := make(chan struct{}, 1)
 	block := make(chan struct{})
-	env.client.set(func(c *FakeCommitter) {
+	env.client.set(func(c *fakeCommitter) {
 		c.commitEntered = entered
 		c.commitBlock = block
 	})
@@ -179,7 +179,7 @@ func TestFencedCommitStopsTheHandovers(t *testing.T) {
 	env := newTestEnv(t, syncScheduler{})
 	ch := env.channel(0)
 	idx := env.add(ch, "v0")
-	env.client.set(func(c *FakeCommitter) { c.commitErrs = []error{errors.Wrap(ErrFenced, "v0")} })
+	env.client.set(func(c *fakeCommitter) { c.commitErrs = []error{errors.Wrap(ErrFenced, "v0")} })
 	insert(t, ch, idx, 1, 1)
 	ch.ObserveTimeTick(10, WALTailSnapshot{})
 	ch.step(farFuture)
@@ -200,7 +200,7 @@ func TestRejectedCommitIsFatal(t *testing.T) {
 	env := newTestEnv(t, syncScheduler{})
 	ch := env.channel(0)
 	idx := env.add(ch, "v0")
-	env.client.set(func(c *FakeCommitter) { c.commitErrs = []error{errors.Wrap(ErrRejected, "duplicate table")} })
+	env.client.set(func(c *fakeCommitter) { c.commitErrs = []error{errors.Wrap(ErrRejected, "duplicate table")} })
 	insert(t, ch, idx, 1, 1)
 	ch.ObserveTimeTick(10, WALTailSnapshot{})
 	ch.step(farFuture)

@@ -117,8 +117,8 @@ func (s *sstStore) version() int64 {
 func (s *sstStore) installIfNewer(ctx context.Context, eng *engine.Engine, m ManifestView, local map[sst.ID]string, gens ...engine.Generation) error {
 	s.mu.Lock()
 	newer := m.Version > s.installedVersion
-	known := make(map[sst.ID]string, len(m.Tables))
-	for _, ref := range m.Tables {
+	known := make(map[sst.ID]string, len(m.SSTs))
+	for _, ref := range m.SSTs {
 		if p, ok := s.installedPaths[ref.ID]; ok {
 			known[ref.ID] = p
 		}
@@ -129,8 +129,8 @@ func (s *sstStore) installIfNewer(ctx context.Context, eng *engine.Engine, m Man
 		return s.retireCovered(ctx, eng, m, gens)
 	}
 
-	tables := make([]engine.CommittedTable, 0, len(m.Tables))
-	for _, ref := range m.Tables {
+	tables := make([]engine.CommittedTable, 0, len(m.SSTs))
+	for _, ref := range m.SSTs {
 		path, err := s.resolveLocal(ctx, m.SSTBasePath, ref.ID, local, known)
 		if err != nil {
 			return err

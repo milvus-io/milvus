@@ -14,8 +14,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build test
-
 package pkindex
 
 import (
@@ -25,9 +23,9 @@ import (
 	"github.com/milvus-io/milvus/internal/pkindex/sst"
 )
 
-// FakeManifest is a manifest of one vchannel as a fake manifest service
+// fakeManifest is a manifest of one vchannel as a fake manifest service
 // keeps it. Tests use it to fake a Committer.
-type FakeManifest struct {
+type fakeManifest struct {
 	View ManifestView
 	// LastFlushTerm is the term of the last flush that changed the manifest.
 	LastFlushTerm int64
@@ -38,13 +36,13 @@ type FakeManifest struct {
 }
 
 // clone returns a copy of m that shares no slice with m.
-func (m *FakeManifest) clone() *FakeManifest {
+func (m *fakeManifest) clone() *fakeManifest {
 	c := *m
-	c.View.Tables = append([]TableRef(nil), m.View.Tables...)
+	c.View.SSTs = append([]sst.Info(nil), m.View.SSTs...)
 	return &c
 }
 
-// FakeFlush applies a flush to cur (nil when the vchannel has no manifest),
+// fakeFlush applies a flush to cur (nil when the vchannel has no manifest),
 // with the rules of the manifest service. assigned is the term of the
 // pchannel meta of the streaming coordinator, and basePath the SST base path
 // of a new manifest. It returns the manifest after the flush and whether the
@@ -59,7 +57,7 @@ func (m *FakeManifest) clone() *FakeManifest {
 //   - a table that is in cur or listed twice: ErrRejected,
 //   - a table at or below cur.MaxReclaimedSSTID: ErrSSTReclaimed,
 //   - else the next version with the new tables in front.
-func FakeFlush(cur *FakeManifest, assigned int64, args FlushArgs, basePath string) (*FakeManifest, bool, error) {
+func fakeFlush(cur *fakeManifest, assigned int64, args FlushArgs, basePath string) (*fakeManifest, bool, error) {
 	if args.PChannelTerm < assigned {
 		return nil, false, errors.Wrapf(ErrFenced, "vchannel %s: assigned term %d, flush term %d", args.VChannel, assigned, args.PChannelTerm)
 	}
@@ -67,7 +65,7 @@ func FakeFlush(cur *FakeManifest, assigned int64, args FlushArgs, basePath strin
 		return nil, false, errors.Wrapf(ErrRejected, "vchannel %s: term %d is not the assigned term", args.VChannel, args.PChannelTerm)
 	}
 	if cur == nil {
-		cur = &FakeManifest{View: ManifestView{SSTBasePath: basePath}, PKDataType: args.PKDataType}
+		cur = &fakeManifest{View: ManifestView{SSTBasePath: basePath}, PKDataType: args.PKDataType}
 	}
 	if args.PKDataType != cur.PKDataType {
 		return nil, false, errors.Wrapf(ErrRejected, "vchannel %s: primary key type %s, flush %s", args.VChannel, cur.PKDataType, args.PKDataType)
@@ -78,17 +76,17 @@ func FakeFlush(cur *FakeManifest, assigned int64, args FlushArgs, basePath strin
 		}
 		return cur.clone(), false, nil
 	}
-	seen := make(map[sst.ID]struct{}, len(cur.View.Tables)+len(args.AddTables))
-	for _, t := range cur.View.Tables {
+	seen := make(map[sst.ID]struct{}, len(cur.View.SSTs)+len(args.AddSSTs))
+	for _, t := range cur.View.SSTs {
 		seen[t.ID] = struct{}{}
 	}
-	for _, t := range args.AddTables {
+	for _, t := range args.AddSSTs {
 		if _, ok := seen[t.ID]; ok {
 			return nil, false, errors.Wrapf(ErrRejected, "vchannel %s: duplicate table %d", args.VChannel, t.ID)
 		}
 		seen[t.ID] = struct{}{}
 	}
-	for _, t := range args.AddTables {
+	for _, t := range args.AddSSTs {
 		if t.ID <= cur.MaxReclaimedSSTID {
 			return nil, false, errors.Wrapf(ErrSSTReclaimed, "vchannel %s: table %d, reclaimed sst ID %d", args.VChannel, t.ID, cur.MaxReclaimedSSTID)
 		}
@@ -97,6 +95,6 @@ func FakeFlush(cur *FakeManifest, assigned int64, args FlushArgs, basePath strin
 	next.View.Version++
 	next.LastFlushTerm = args.PChannelTerm
 	next.View.CheckpointTimeTick = args.CheckpointTimeTick
-	next.View.Tables = append(append([]TableRef(nil), args.AddTables...), cur.View.Tables...)
+	next.View.SSTs = append(append([]sst.Info(nil), args.AddSSTs...), cur.View.SSTs...)
 	return next, true, nil
 }

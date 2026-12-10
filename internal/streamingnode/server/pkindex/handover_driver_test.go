@@ -63,7 +63,7 @@ func TestTailTriggerPicksTheOldestCommit(t *testing.T) {
 
 	insert(t, ch, a, 1, 1)
 	ch.ObserveTimeTick(10, WALTailSnapshot{})
-	ch.submitHandover(a)
+	ch.submitHandover(flushPick{idx: a, trigger: flushTriggerSize})
 	require.EqualValues(t, 10, a.LastCommittedTimeTick())
 	insert(t, ch, a, 1, 2)
 	insert(t, ch, b, 1, 1)
@@ -75,7 +75,7 @@ func TestTailTriggerPicksTheOldestCommit(t *testing.T) {
 	ch.ObserveTimeTick(20, WALTailSnapshot{Bytes: 100, CompletedTimeTick: 1000})
 	assert.Equal(t, []*Index{b}, picks(ch, farFuture))
 
-	ch.submitHandover(b)
+	ch.submitHandover(flushPick{idx: b, trigger: flushTriggerSize})
 	require.EqualValues(t, 20, b.LastCommittedTimeTick())
 	insert(t, ch, b, 1, 2)
 	assert.Equal(t, []*Index{a}, picks(ch, farFuture))
@@ -130,7 +130,7 @@ func TestTailTriggerIgnoresTheLastAckedClamp(t *testing.T) {
 	})
 	insert(t, ch, a, 1, 1)
 	ch.ObserveTimeTick(10, WALTailSnapshot{})
-	ch.submitHandover(a)
+	ch.submitHandover(flushPick{idx: a, trigger: flushTriggerSize})
 	require.False(t, a.dirty())
 	ch.ObserveTimeTick(100, WALTailSnapshot{})
 	require.EqualValues(t, 100, ch.LastAcked())
@@ -238,7 +238,7 @@ func TestStallPickRestartsTheClock(t *testing.T) {
 	ch := env.channel(0)
 	idx := env.add(ch, "v0")
 	// the handover fails, so the index keeps holding the checkpoint back
-	env.client.set(func(c *FakeCommitter) { c.commitErrs = []error{merr.WrapErrServiceUnavailable("down")} })
+	env.client.set(func(c *fakeCommitter) { c.commitErrs = []error{merr.WrapErrServiceUnavailable("down")} })
 	insert(t, ch, idx, 1, 1)
 	ch.ObserveTimeTick(tsAt(0), WALTailSnapshot{CompletedTimeTick: tsAt(0)})
 	ch.ObserveTimeTick(tsAt(11*time.Minute), WALTailSnapshot{CompletedTimeTick: tsAt(11 * time.Minute)})
@@ -295,10 +295,10 @@ func TestTailTriggerWaitsForTheHolderInBackoff(t *testing.T) {
 		p.MaxBackoff = 2 * time.Hour
 	})
 	// a fails its handover and goes into backoff with the oldest commit
-	env.client.set(func(c *FakeCommitter) { c.commitErrs = []error{merr.WrapErrServiceUnavailable("down")} })
+	env.client.set(func(c *fakeCommitter) { c.commitErrs = []error{merr.WrapErrServiceUnavailable("down")} })
 	insert(t, ch, a, 1, 1)
 	ch.ObserveTimeTick(10, WALTailSnapshot{})
-	ch.submitHandover(a)
+	ch.submitHandover(flushPick{idx: a, trigger: flushTriggerSize})
 	require.Zero(t, a.LastCommittedTimeTick())
 	require.True(t, a.hasPending())
 	insert(t, ch, b, 1, 1)
@@ -324,7 +324,7 @@ func TestTailTriggerWaitsForTheHolderThatIsNotReady(t *testing.T) {
 	ch.ObserveTimeTick(10, WALTailSnapshot{})
 	ch.start(false)
 	b := env.add(ch, "vb")
-	ch.submitHandover(b)
+	ch.submitHandover(flushPick{idx: b, trigger: flushTriggerSize})
 	require.EqualValues(t, 10, b.LastCommittedTimeTick())
 	insert(t, ch, b, 1, 1)
 
@@ -356,11 +356,11 @@ func TestTailTriggerWaitsForTheHolderWithARunningHandover(t *testing.T) {
 	// a, with the oldest commit, starts a handover that blocks in the commit
 	entered := make(chan struct{}, 1)
 	block := make(chan struct{})
-	env.client.set(func(c *FakeCommitter) {
+	env.client.set(func(c *fakeCommitter) {
 		c.commitEntered = entered
 		c.commitBlock = block
 	})
-	ch.submitHandover(a)
+	ch.submitHandover(flushPick{idx: a, trigger: flushTriggerSize})
 	<-entered
 	ch.ObserveTimeTick(30, WALTailSnapshot{Bytes: 300, CompletedTimeTick: 1000})
 	assert.Empty(t, picks(ch, farFuture), "the holder runs, b would not move LastAcked")
@@ -380,7 +380,7 @@ func TestRetryableCommitErrorBacksOff(t *testing.T) {
 		p.MaxBackoff = 2 * time.Hour
 	})
 	idx := env.add(ch, "v0")
-	env.client.set(func(c *FakeCommitter) { c.commitErrs = []error{merr.WrapErrServiceUnavailable("down")} })
+	env.client.set(func(c *fakeCommitter) { c.commitErrs = []error{merr.WrapErrServiceUnavailable("down")} })
 	insert(t, ch, idx, 1, 1)
 	ch.ObserveTimeTick(10, WALTailSnapshot{})
 	now := time.Now()
@@ -401,7 +401,7 @@ func TestBackoffParamsApplyAfterASuccess(t *testing.T) {
 		p.MaxBackoff = time.Hour
 	})
 	idx := env.add(ch, "v0")
-	env.client.set(func(c *FakeCommitter) { c.commitErrs = []error{merr.WrapErrServiceUnavailable("down")} })
+	env.client.set(func(c *fakeCommitter) { c.commitErrs = []error{merr.WrapErrServiceUnavailable("down")} })
 	insert(t, ch, idx, 1, 1)
 	ch.ObserveTimeTick(10, WALTailSnapshot{})
 	ch.step(farFuture)
@@ -417,7 +417,7 @@ func TestBackoffParamsApplyAfterASuccess(t *testing.T) {
 	require.Zero(t, idx.schedule.failures)
 	require.EqualValues(t, 10, idx.LastCommittedTimeTick())
 
-	env.client.set(func(c *FakeCommitter) { c.commitErrs = []error{merr.WrapErrServiceUnavailable("down")} })
+	env.client.set(func(c *fakeCommitter) { c.commitErrs = []error{merr.WrapErrServiceUnavailable("down")} })
 	insert(t, ch, idx, 2, 2)
 	ch.ObserveTimeTick(20, WALTailSnapshot{})
 	ch.step(farFuture)
@@ -459,7 +459,7 @@ func TestPendingIndexInBackoffDoesNotWakeTheDriver(t *testing.T) {
 		p.BackoffBase = time.Hour
 		p.MaxBackoff = 2 * time.Hour
 	})
-	env.client.set(func(c *FakeCommitter) { c.commitErrs = []error{merr.WrapErrServiceUnavailable("down")} })
+	env.client.set(func(c *fakeCommitter) { c.commitErrs = []error{merr.WrapErrServiceUnavailable("down")} })
 	insert(t, ch, idx, 1, 1)
 	ch.ObserveTimeTick(10, WALTailSnapshot{})
 	ch.step(time.Now())
@@ -474,7 +474,7 @@ func TestPendingIndexInBackoffDoesNotWakeTheDriver(t *testing.T) {
 		t.Fatal("the TimeTick woke the driver for an Index in backoff")
 	default:
 	}
-	_, next, _ := ch.pickHandovers(time.Now())
+	_, next := ch.pickHandovers(time.Now())
 	assert.False(t, next.IsZero(), "the driver sets its timer for the retry")
 }
 

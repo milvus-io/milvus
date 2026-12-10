@@ -67,6 +67,20 @@ func (c *PChannelIndexManager) lastAckedUnclamped() uint64 {
 	return c.lastAckedLocked()
 }
 
+// lastAckedReadOnly returns the same value LastAcked would return without
+// mutating lastAckedMax, for observability.
+func (c *PChannelIndexManager) lastAckedReadOnly() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.hadIndex {
+		return math.MaxUint64
+	}
+	if c.closed {
+		return c.lastAckedMax
+	}
+	return max(c.lastAckedMax, c.lastAckedLocked())
+}
+
 // lastAckedLocked computes LastAcked from the heap, without the clamp. The
 // caller holds mu.
 //

@@ -2512,7 +2512,6 @@ func TestPKIndexEnabledConfig(t *testing.T) {
 	assert.Equal(t, "streaming.pkindex.enabled", item.Key)
 	assert.False(t, item.Export)
 	assert.False(t, item.GetAsBool())
-	assert.Equal(t, "", params.StreamingCfg.PKIndexDataDir.GetValue())
 	assert.Equal(t, int64(512*1024*1024), params.StreamingCfg.PKIndexBlockCacheSize.GetAsSize())
 	assert.Equal(t, 4096, params.StreamingCfg.PKIndexMaxOpenFiles.GetAsInt())
 	assert.Equal(t, int64(4*1024*1024), params.StreamingCfg.PKIndexMemTableSize.GetAsSize())
@@ -2525,7 +2524,6 @@ func TestPKIndexEnabledConfig(t *testing.T) {
 	assert.False(t, item.GetAsBool())
 	for _, startupItem := range []*ParamItem{
 		&params.StreamingCfg.PKIndexEnabled,
-		&params.StreamingCfg.PKIndexDataDir,
 		&params.StreamingCfg.PKIndexBlockCacheSize,
 		&params.StreamingCfg.PKIndexMaxOpenFiles,
 	} {

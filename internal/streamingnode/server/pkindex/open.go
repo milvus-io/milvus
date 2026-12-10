@@ -14,7 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package server
+package pkindex
 
 import (
 	"context"
@@ -22,11 +22,9 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	pkroot "github.com/milvus-io/milvus/internal/pkindex"
 	"github.com/milvus-io/milvus/internal/pkindex/engine"
-	"github.com/milvus-io/milvus/internal/pkindex/objstore"
-	"github.com/milvus-io/milvus/internal/storage"
-	snpkindex "github.com/milvus-io/milvus/internal/streamingnode/server/pkindex"
-	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -36,26 +34,32 @@ import (
 // than the primary key index table cache, such as network connections.
 const openFileReserve = 10000
 
-// pkindexComponents holds the primary key index objects of the streaming node.
-// A nil *pkindexComponents means the index is off.
-type pkindexComponents struct {
-	// root is the local directory of the index data.
-	root   string
-	mgr    *snpkindex.Manager
-	shared *engine.SharedResources
+// OpenDeps holds the external node-level dependencies injected when opening the
+// primary key index Manager from node configuration.
+type OpenDeps struct {
+	Store           pkroot.Store
+	StorageRootPath string
+	AllocID         func(ctx context.Context) (int64, error)
+	SyncIDAllocator func()
+	Committer       Committer
 }
 
-// newPKIndexComponents builds the primary key index manager when
-// streaming.pkindex.enabled is true. It returns nil when the index is off.
-func newPKIndexComponents(ctx context.Context, cm storage.ChunkManager) *pkindexComponents {
+// Open builds the streaming node primary key index Manager from paramtable
+// configuration when streaming.pkindex.enabled is true. It returns nil when
+// the index is off. The returned Manager owns its shared engine caches and
+// releases them in Close.
+func Open(ctx context.Context, deps OpenDeps) *Manager {
 	cfg := &paramtable.Get().StreamingCfg
 	if !cfg.PKIndexEnabled.GetAsBool() {
 		return nil
 	}
-	root := cfg.PKIndexDataDir.GetValue()
-	if root == "" {
-		root = filepath.Join(paramtable.Get().LocalStorageCfg.Path.GetValue(), "pkindex")
+	if deps.Committer == nil {
+		panic("the primary key index manager needs a Committer")
 	}
+	// pk_index is reserved against ordinary local import sources; keep
+	// streaming node local state under _streaming, separate from _compaction
+	// and numeric collection directories used by local object storage.
+	root := filepath.Join(paramtable.Get().LocalStorageCfg.Path.GetValue(), common.PKIndexPath, "_streaming")
 	maxOpenFiles := cfg.PKIndexMaxOpenFiles.GetAsInt()
 	checkOpenFileLimit(ctx, maxOpenFiles)
 
@@ -63,45 +67,23 @@ func newPKIndexComponents(ctx context.Context, cm storage.ChunkManager) *pkindex
 		CacheBytes:   cfg.PKIndexBlockCacheSize.GetAsSize(),
 		MaxOpenFiles: maxOpenFiles,
 	})
-	mgr := snpkindex.NewManager(snpkindex.ManagerConfig{
-		Root:   root,
-		Shared: shared,
-		// The resource is set before any WAL opens, so the call is safe.
-		AllocID: func(ctx context.Context) (int64, error) {
-			id, err := resource.Resource().IDAllocator().Allocate(ctx)
-			return int64(id), err
-		},
-		SyncIDAllocator: func() { resource.Resource().IDAllocator().Sync() },
-		Store:           objstore.New(cm),
-		StorageRootPath: cm.RootPath(),
-		// TODO: a later change injects the Committer over the manifest
-		// service client. Until then NewManager panics, so a streaming node
-		// with streaming.pkindex.enabled set to true does not start.
-		Committer: nil,
-		Sched:     nodescheduler.Get(),
-		Params:    snpkindex.ParamsFromConfig,
+	mgr := NewManager(ManagerConfig{
+		Root:            root,
+		Shared:          shared,
+		AllocID:         deps.AllocID,
+		SyncIDAllocator: deps.SyncIDAllocator,
+		Store:           deps.Store,
+		StorageRootPath: deps.StorageRootPath,
+		Committer:       deps.Committer,
+		Sched:           nodescheduler.Get(),
+		Params:          ParamsFromConfig,
 	})
-	mlog.Info(ctx, "primary key index manager created", mlog.String("root", root),
-		mlog.Int64("blockCacheBytes", cfg.PKIndexBlockCacheSize.GetAsSize()), mlog.Int("maxOpenFiles", maxOpenFiles))
-	return &pkindexComponents{root: root, mgr: mgr, shared: shared}
-}
-
-// manager returns the index manager, nil when the index is off.
-func (c *pkindexComponents) manager() *snpkindex.Manager {
-	if c == nil {
-		return nil
-	}
-	return c.mgr
-}
-
-// close closes the manager and the shared caches in this order. Call it
-// after the WAL manager closes.
-func (c *pkindexComponents) close() {
-	if c == nil {
-		return
-	}
-	c.mgr.Close()
-	c.shared.Release()
+	mgr.ownShared = true
+	mlog.Info(ctx, "primary key index manager created",
+		mlog.String("root", root),
+		mlog.Int64("blockCacheBytes", cfg.PKIndexBlockCacheSize.GetAsSize()),
+		mlog.Int("maxOpenFiles", maxOpenFiles))
+	return mgr
 }
 
 // checkOpenFileLimit logs a warning when the soft limit of open files is too
