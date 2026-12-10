@@ -17,6 +17,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/mocks/util/mock_segcore"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
+	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/internal/util/segcore"
@@ -132,6 +133,25 @@ func TestScheduledGrowingSearchAppliesBoostScorers(t *testing.T) {
 		require.Less(t, off, int64(len(pks)))
 		require.Equal(t, boostedData.GetIds().GetIntId().Data[i], pks[off])
 	}
+	// Read back the pinned offsets after the Search RPC and its scheduler handle closed.
+	reader := viewquerytest.HitReader(pool, reads)
+	shard := &viewpb.ShardID{Vchannel: "v1"}
+	var pkID int64
+	for _, field := range schema.Fields {
+		if field.IsPrimaryKey {
+			pkID = field.FieldID
+			break
+		}
+	}
+	projection, err := reader.ReadSearchHits(t.Context(), &viewpb.ReadSearchHitsRequest{
+		ShardId: shard, Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{}}, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: req.Req.MvccTimestamp},
+		PinToken: boosted.HitLocations.PinToken, CollectionId: req.Req.CollectionID, SchemaVersion: req.Req.SchemaVersion, OutputFieldIds: []int64{pkID},
+		Segments: []*viewpb.SegmentHitOffsets{{SegmentId: segment.ID(), Offsets: boosted.HitLocations.SegmentOffsets}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, boostedData.Ids.GetIntId().Data, projection.FieldsData[0].GetScalars().GetLongData().Data)
+	_, err = reader.ReleaseSearchHits(t.Context(), &viewpb.ReleaseSearchHitsRequest{ShardId: shard, PinToken: boosted.HitLocations.PinToken})
+	require.NoError(t, err)
 	require.True(t, proto.Equal(baseData.GetIds(), boostedData.GetIds()))
 	require.Len(t, boostedData.Scores, len(baseData.Scores))
 	for i, score := range baseData.Scores {
@@ -197,6 +217,21 @@ func TestScheduledGrowingQueryMultiSegmentFieldRetrieval(t *testing.T) {
 		require.NoError(t, err)
 		selected = append(selected, segment)
 	}
+	t.Run("read pinned hit offsets", func(t *testing.T) {
+		coll, segs, err := buildGrowingTaskInputs(collection, []segcore.CSegment{selected[1], selected[0]}, 1, 0, "v1")
+		require.NoError(t, err)
+		req := &viewpb.ReadSearchHitsRequest{
+			CollectionId: 1, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 100},
+			OutputFieldIds: []int64{101, 100},
+			Segments:       []*viewpb.SegmentHitOffsets{{SegmentId: 2, Offsets: []int64{1, 0, 1}}, {SegmentId: 1, Offsets: []int64{1}}},
+		}
+		result, err := segments.ReadSearchHitFields(ctx, req, coll, segs)
+		require.NoError(t, err)
+		require.EqualValues(t, 4, result.AllRetrieveCount)
+		require.Len(t, result.FieldsData, 2)
+		require.Equal(t, []int64{30, 10, 30, 20}, result.FieldsData[0].GetScalars().GetLongData().Data)
+		require.Equal(t, []int64{3, 1, 3, 2}, result.FieldsData[1].GetScalars().GetLongData().Data)
+	})
 	helper, err := typeutil.CreateSchemaHelper(schema)
 	require.NoError(t, err)
 	plan, err := planparserv2.CreateRetrievePlan(helper, "id >= 0", nil)

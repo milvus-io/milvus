@@ -34,5 +34,6 @@ func (s *Server) registerQueryViewServers() {
 		node.SetQueryViewServices(handler, scheduler)
 	}
 	registerQueryViewSyncHandler(s.grpcServer, handler)
-	viewpb.RegisterViewQueryServiceServer(s.grpcServer, viewquery.NewFramework(handler, handler.LocalOptimizer(), scheduler))
+	framework := viewquery.NewFramework(handler, handler.LocalOptimizer(), scheduler)
+	viewpb.RegisterViewQueryServiceServer(s.grpcServer, framework)
 }

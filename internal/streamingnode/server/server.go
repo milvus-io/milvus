@@ -118,6 +118,7 @@ func (s *Server) registerGRPCService(grpcServer *grpc.Server) {
 	streamingpb.RegisterStreamingNodeWALReplicaServiceServer(grpcServer, service.NewWALReplicaService(s.walManager, s.replicaControl))
 	viewpb.RegisterViewSyncServiceServer(grpcServer, snview.NewPChannelViewSyncServer(s.walManager))
 	s.sqScheduler = sqscheduler.NewSQScheduler(paramtable.GetNodeID(), metrics.StreamingNodeSQScheduler)
-	viewpb.RegisterViewQueryServiceServer(grpcServer, viewquery.NewFramework(snview.NewPChannelSegmentProvider(s.walManager), optimizer.NewNoopLocalOptimizer(), s.sqScheduler))
+	framework := viewquery.NewFramework(snview.NewPChannelSegmentProvider(s.walManager), optimizer.NewNoopLocalOptimizer(), s.sqScheduler)
+	viewpb.RegisterViewQueryServiceServer(grpcServer, framework)
 	viewpb.RegisterQueryPlanServiceServer(grpcServer, queryplan.NewServer(s.walManager))
 }
