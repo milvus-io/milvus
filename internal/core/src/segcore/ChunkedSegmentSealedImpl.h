@@ -2312,20 +2312,19 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                            FieldId field_id);
 
     void
-    StageLoadDiffResources(
-        milvus::OpContext* op_ctx,
-        SegmentLoadInfo& segment_load_info,
-        LoadDiff& load_diff,
-        const SealedFieldLayoutPtr& schema_snapshot,
-        StagedStateCommitter& committer,
-        milvus::monitor::SegmentLoadTiming* timing = nullptr);
+    StageLoadDiff(milvus::OpContext* op_ctx,
+                  SegmentLoadInfo& segment_load_info,
+                  LoadDiff& load_diff,
+                  const SealedFieldLayoutPtr& schema_snapshot,
+                  StagedStateCommitter& committer,
+                  milvus::monitor::SegmentLoadTiming* timing = nullptr);
 
     void
-    FinalizeLoadDiffResources(milvus::OpContext* op_ctx,
-                              SegmentLoadInfo& segment_load_info,
-                              LoadDiff& load_diff,
-                              const SealedFieldLayoutPtr& schema_snapshot,
-                              StagedStateCommitter& committer);
+    FinalizeLoadDiff(milvus::OpContext* op_ctx,
+                     SegmentLoadInfo& segment_load_info,
+                     LoadDiff& load_diff,
+                     const SealedFieldLayoutPtr& schema_snapshot,
+                     StagedStateCommitter& committer);
 
     void
     ApplyLoadDiff(milvus::OpContext* op_ctx,
