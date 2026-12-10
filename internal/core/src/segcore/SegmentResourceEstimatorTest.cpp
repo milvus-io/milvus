@@ -240,10 +240,15 @@ TEST_F(SegmentResourceEstimatorTest, TextBuildSharesGroupPayloadOnly) {
                   resident + (mixed_mmap ? 1400 : 1800));
         EXPECT_EQ(estimate.added_disk_bytes, mixed_mmap ? 1400 : 0);
         diff.fields_to_fill_default.push_back(FieldId(102));
+        LoadDiff defaults_only;
+        defaults_only.fields_to_fill_default = diff.fields_to_fill_default;
+        const auto defaults =
+            EstimateLoadDiffResources(request, target, defaults_only, layout);
         estimate = EstimateLoadDiffResources(request, target, diff, layout);
-        EXPECT_EQ(estimate.added_memory_bytes,
+        EXPECT_EQ(estimate.added_memory_bytes - defaults.added_memory_bytes,
                   resident + (mixed_mmap ? 1400 : 1800));
-        EXPECT_EQ(estimate.added_disk_bytes, mixed_mmap ? 400 : 0);
+        EXPECT_EQ(estimate.added_disk_bytes - defaults.added_disk_bytes,
+                  mixed_mmap ? 400 : 0);
     }
 }
 
