@@ -44,7 +44,7 @@ func TestAckOnceMetadataRegistrationPreservesErrorOnlyCallbacks(t *testing.T) {
 	require.Equal(t, 2, calls)
 	metaCallback, err := ResolveMessageAckOnceMetaCallback(t.Context(), message.MessageTypeCreateSnapshotV2)
 	require.NoError(t, err)
-	metadata, err := metaCallback(t.Context(), msg, nil)
+	metadata, err := metaCallback(t.Context(), msg)
 	require.NoError(t, err)
 	require.Nil(t, metadata)
 	require.NoError(t, CallResolvedMessageAckOnceCallbacks(t.Context(), nil, msg))
