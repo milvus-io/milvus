@@ -271,10 +271,18 @@ func (w *MultiSegmentWriter) GetCompactionSegments() []*datapb.CompactionSegment
 }
 
 func (w *MultiSegmentWriter) Write(r storage.Record) error {
-	// A record is a whole batch, which for narrow rows is hundreds of
-	// thousands of rows. Under a row cap the batch that crosses the cap is
-	// split, so that a segment ends at segmentMaxRows rows and not one batch
-	// later.
+	return w.writeRanges(r, nil)
+}
+
+// writeRanges writes r and reports, after each successful write, the output
+// segment that took rows [start, end) of r.
+//
+// A record is a whole batch: MergeSort accumulates up to BinLogMaxSize bytes,
+// which for narrow rows is hundreds of thousands of rows. The batch that
+// crosses the row cap or the segment size is split, so that a segment ends at
+// its limit and not one batch later.
+func (w *MultiSegmentWriter) writeRanges(r storage.Record, written func(segmentID int64, start, end int)) error {
+	rowBytes := w.recordRowBytes(r)
 	for start := 0; ; {
 		if err := w.rotateWriterOrGrowCurrent(); err != nil {
 			return err
@@ -285,6 +293,9 @@ func (w *MultiSegmentWriter) Write(r storage.Record) error {
 		if room := w.segmentMaxRows - w.currentRows; w.segmentMaxRows > 0 && room > 0 && int64(end-start) > room {
 			end = start + int(room)
 		}
+		if room := w.rowsToSegmentSize(rowBytes); end-start > room {
+			end = start + room
+		}
 		if start == 0 && end == r.Len() {
 			if err := w.writer.Write(r); err != nil {
 				return err
@@ -293,11 +304,61 @@ func (w *MultiSegmentWriter) Write(r storage.Record) error {
 			return err
 		}
 		w.currentRows += int64(end - start)
+		if written != nil {
+			written(w.currentSegmentID, start, end)
+		}
 		if end >= r.Len() {
 			return nil
 		}
 		start = end
 	}
+}
+
+// recordRowBytes returns the average uncompressed size of a row of r, measured
+// the way the record writers count the bytes they have written. It returns 0
+// when the writer does not cut on bytes.
+func (w *MultiSegmentWriter) recordRowBytes(r storage.Record) float64 {
+	if w.segmentSize <= 0 || r.Len() == 0 {
+		return 0
+	}
+	var size uint64
+	measure := func(field *schemapb.FieldSchema) {
+		if col, ok := storage.TryRecordColumn(r, field.GetFieldID()); ok && col != nil && col.Data() != nil {
+			size += storage.ActualSizeInBytes(col.Data())
+		}
+	}
+	for _, field := range w.schema.GetFields() {
+		measure(field)
+	}
+	for _, structField := range w.schema.GetStructArrayFields() {
+		for _, field := range structField.GetFields() {
+			measure(field)
+		}
+	}
+	return float64(size) / float64(r.Len())
+}
+
+// rowsToSegmentSize returns how many rows of rowBytes bytes the current
+// segment takes until it reaches segmentSize, and at least one. The row that
+// reaches the size stays in the segment, as it does on the WriteValue path,
+// where the size is checked before each row.
+//
+// The count comes from the average row size of the batch, so the cut can miss
+// the size by the spread of the row sizes within one batch. A segment that is
+// still below the size after the cut takes further rows of the same batch.
+func (w *MultiSegmentWriter) rowsToSegmentSize(rowBytes float64) int {
+	if rowBytes <= 0 || w.allocator.isSegmentIDBudgetExhausted() {
+		return math.MaxInt
+	}
+	size, done := uint64(w.segmentSize), w.writer.GetWrittenUncompressed()
+	if done >= size {
+		return math.MaxInt
+	}
+	rows := math.Ceil(float64(size-done) / rowBytes)
+	if rows >= math.MaxInt32 {
+		return math.MaxInt
+	}
+	return max(int(rows), 1)
 }
 
 // writeSlice writes rows [start, end) of r to the current segment.
