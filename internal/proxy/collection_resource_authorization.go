@@ -24,6 +24,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus/internal/proxy/privilege"
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/commonpbutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -69,13 +70,22 @@ func (node *Proxy) resolveCollectionResource(ctx context.Context, collectionID i
 	}, nil
 }
 
-// resourceSubject is the caller to authorize. With authorization disabled
-// every caller bypasses the check.
-func resourceSubject(ctx context.Context) (rbacSubject, error) {
+// resourceSubject is the caller to authorize for action. With authorization
+// disabled every caller bypasses the check. So does a caller that holds action
+// on every collection of every database, the built-in admin role included:
+// such a caller may see the resource whether or not its collection still
+// exists, so a client polling a job keeps getting its retained result after a
+// drop.
+func resourceSubject(ctx context.Context, action string) (rbacSubject, error) {
 	if authorizationDisabled() {
 		return rbacSubject{bypass: true}, nil
 	}
-	return getCurrentUserRBACSubject(ctx)
+	subject, err := getCurrentUserRBACSubject(ctx)
+	if err != nil || subject.bypass {
+		return subject, err
+	}
+	subject.bypass, err = privilege.HasGlobalCollectionPrivilege(subject.roleNames, action)
+	return subject, err
 }
 
 func (r *collectionResource) permits(subject rbacSubject, privilege string) (bool, error) {

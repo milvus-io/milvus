@@ -19,6 +19,8 @@ package proxy
 import (
 	"context"
 
+	"github.com/cockroachdb/errors"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -29,7 +31,26 @@ import (
 // annotation and PrivilegeInterceptor lets them through. Each handler below
 // resolves the collection that owns the job and authorizes the caller on it.
 // A job that does not exist and a job the caller may not see give the same
-// answer.
+// answer. A caller holding the privilege on every collection sees the job
+// even after its collection was dropped (see resourceSubject).
+
+// hideMissingJob answers a lookup of a job DataCoord does not have, reported
+// as absent, the same way as a job outside the caller's grants. A caller who
+// may see every job learns nothing from the difference and keeps DataCoord's
+// error.
+func hideMissingJob(ctx context.Context, err error, absent error, action string, denied func() error) error {
+	if !errors.Is(err, absent) {
+		return err
+	}
+	subject, subjectErr := resourceSubject(ctx, action)
+	if subjectErr != nil {
+		return subjectErr
+	}
+	if subject.bypass {
+		return err
+	}
+	return denied()
+}
 
 func restoreJobDenied() error {
 	// Do not reveal whether a job exists or the database/collection that owns it.
@@ -41,36 +62,41 @@ func restoreJobDenied() error {
 // collection, RestoreSnapshot on the source collection (what RestoreSnapshot
 // itself is authorized on; the target is created by the job), or, for a job
 // restored from an external snapshot, the global RestoreExternalSnapshot.
-func (node *Proxy) authorizeRestoreSnapshotJob(ctx context.Context, info *datapb.RestoreSnapshotInfo) error {
-	subject, err := resourceSubject(ctx)
+// targetVisible reports whether the caller may also see which collection the
+// job restores into: only a caller authorized on the target may.
+func (node *Proxy) authorizeRestoreSnapshotJob(ctx context.Context, info *datapb.RestoreSnapshotInfo) (targetVisible bool, err error) {
+	restore := commonpb.ObjectPrivilege_PrivilegeRestoreSnapshot.String()
+	subject, err := resourceSubject(ctx, restore)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if subject.bypass {
-		return nil
+		return true, nil
 	}
 	if info == nil {
-		return restoreJobDenied()
+		return false, restoreJobDenied()
+	}
+	if target := info.GetCollectionId(); target > 0 {
+		_, allowed, err := node.authorizeCollectionID(ctx, target, subject, restore, "restore snapshot job")
+		if err != nil || allowed {
+			return allowed, err
+		}
 	}
 	if info.GetExternal() {
 		allowed, err := subject.permitsCluster(commonpb.ObjectPrivilege_PrivilegeRestoreExternalSnapshot.String())
 		if err != nil || allowed {
-			return err
+			return false, err
 		}
 	}
 	// Coordinators that predate source_collection_id report zero; the job can
 	// then be authorized only through its target.
-	for _, collectionID := range []int64{info.GetCollectionId(), info.GetSourceCollectionId()} {
-		if collectionID <= 0 {
-			continue
-		}
-		_, allowed, err := node.authorizeCollectionID(ctx, collectionID, subject,
-			commonpb.ObjectPrivilege_PrivilegeRestoreSnapshot.String(), "restore snapshot job")
+	if source := info.GetSourceCollectionId(); source > 0 {
+		_, allowed, err := node.authorizeCollectionID(ctx, source, subject, restore, "restore snapshot job")
 		if err != nil || allowed {
-			return err
+			return false, err
 		}
 	}
-	return restoreJobDenied()
+	return false, restoreJobDenied()
 }
 
 func refreshJobDenied() error {
@@ -88,7 +114,7 @@ type refreshJobAuthorizer struct {
 }
 
 func (node *Proxy) newRefreshJobAuthorizer(ctx context.Context) (*refreshJobAuthorizer, error) {
-	subject, err := resourceSubject(ctx)
+	subject, err := resourceSubject(ctx, commonpb.ObjectPrivilege_PrivilegeRefreshExternalCollection.String())
 	if err != nil {
 		return nil, err
 	}
@@ -121,7 +147,13 @@ func compactionNotVisible() *milvuspb.GetCompactionPlansResponse {
 	}
 }
 
-// compactionPlansVisible reports whether the caller may see the tasks a
+// compactionSubject is the caller to authorize for compaction status. A
+// caller that bypasses the check needs no task lookup.
+func compactionSubject(ctx context.Context) (rbacSubject, error) {
+	return resourceSubject(ctx, commonpb.ObjectPrivilege_PrivilegeCompaction.String())
+}
+
+// compactionPlansVisible reports whether subject may see the tasks a
 // compaction ID selected: the caller needs Compaction, the privilege that
 // starts a manual compaction, on every collection the tasks belong to. A
 // compaction the caller may not see is presented as an unknown compaction ID,
@@ -131,11 +163,7 @@ func compactionNotVisible() *milvuspb.GetCompactionPlansResponse {
 // nothing) and a manual rewrite whose tasks are not generated yet are polled
 // through IDs with no tasks. Such an answer carries a state and no task, and
 // is returned as is.
-func (node *Proxy) compactionPlansVisible(ctx context.Context, plans *milvuspb.GetCompactionPlansResponse) (bool, error) {
-	subject, err := resourceSubject(ctx)
-	if err != nil {
-		return false, err
-	}
+func (node *Proxy) compactionPlansVisible(ctx context.Context, subject rbacSubject, plans *milvuspb.GetCompactionPlansResponse) (bool, error) {
 	if subject.bypass {
 		return true, nil
 	}

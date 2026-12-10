@@ -4615,8 +4615,15 @@ func (node *Proxy) GetCompactionState(ctx context.Context, req *milvuspb.GetComp
 	mlog.Debug(context.TODO(), "received GetCompactionState response",
 		mlog.Any("resp", resp),
 		mlog.Err(err))
-	if err != nil || !merr.Ok(resp.GetStatus()) || authorizationDisabled() {
+	if err != nil || !merr.Ok(resp.GetStatus()) {
 		return resp, err
+	}
+	subject, err := compactionSubject(ctx)
+	if err != nil {
+		return &milvuspb.GetCompactionStateResponse{Status: merr.Status(err)}, nil
+	}
+	if subject.bypass {
+		return resp, nil
 	}
 	// The response does not say which collection the compaction belongs to;
 	// its tasks do. Read them after the state, so that tasks generated in
@@ -4627,7 +4634,7 @@ func (node *Proxy) GetCompactionState(ctx context.Context, req *milvuspb.GetComp
 	if err := merr.CheckRPCCall(plans, err); err != nil {
 		return &milvuspb.GetCompactionStateResponse{Status: merr.Status(err)}, nil
 	}
-	visible, err := node.compactionPlansVisible(ctx, plans)
+	visible, err := node.compactionPlansVisible(ctx, subject, plans)
 	if err != nil {
 		return &milvuspb.GetCompactionStateResponse{Status: merr.Status(err)}, nil
 	}
@@ -4739,13 +4746,17 @@ func (node *Proxy) GetCompactionStateWithPlans(ctx context.Context, req *milvusp
 	mlog.Debug(context.TODO(), "received GetCompactionStateWithPlans response",
 		mlog.Any("resp", resp),
 		mlog.Err(err))
-	if err != nil || !merr.Ok(resp.GetStatus()) || authorizationDisabled() {
+	if err != nil || !merr.Ok(resp.GetStatus()) {
 		return resp, err
 	}
 	// Selected by compaction ID, the tasks can belong to any collection.
 	// Selected by name, they belong to the authorized collection unless it was
 	// renamed or recreated after the name was resolved; check them either way.
-	visible, err := node.compactionPlansVisible(ctx, resp)
+	subject, err := compactionSubject(ctx)
+	if err != nil {
+		return &milvuspb.GetCompactionPlansResponse{Status: merr.Status(err)}, nil
+	}
+	visible, err := node.compactionPlansVisible(ctx, subject, resp)
 	if err != nil {
 		return &milvuspb.GetCompactionPlansResponse{Status: merr.Status(err)}, nil
 	}
@@ -7567,11 +7578,9 @@ func (node *Proxy) GetRefreshExternalCollectionProgress(ctx context.Context, req
 	})
 	if err = merr.CheckRPCCall(resp, err); err != nil {
 		mlog.Warn(context.TODO(), "failed to get refresh external collection progress", mlog.Err(err))
-		// DataCoord reports an absent job as ParameterInvalid. Hide its
-		// existence exactly as for a job outside the caller's grants.
-		if !authorizationDisabled() && errors.Is(err, merr.ErrParameterInvalid) {
-			err = refreshJobDenied()
-		}
+		// DataCoord reports an absent job as ParameterInvalid.
+		err = hideMissingJob(ctx, err, merr.ErrParameterInvalid,
+			commonpb.ObjectPrivilege_PrivilegeRefreshExternalCollection.String(), refreshJobDenied)
 		return &milvuspb.GetRefreshExternalCollectionProgressResponse{
 			Status: merr.Status(err),
 		}, nil

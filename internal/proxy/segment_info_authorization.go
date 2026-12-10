@@ -38,7 +38,7 @@ type segmentInfoAuthorizer struct {
 }
 
 func (node *Proxy) newSegmentInfoAuthorizer(ctx context.Context) (*segmentInfoAuthorizer, error) {
-	subject, err := resourceSubject(ctx)
+	subject, err := resourceSubject(ctx, commonpb.ObjectPrivilege_PrivilegeGetStatistics.String())
 	if err != nil {
 		return nil, err
 	}
