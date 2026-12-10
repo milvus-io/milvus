@@ -4681,7 +4681,12 @@ func (node *Proxy) GetCompactionState(ctx context.Context, req *milvuspb.GetComp
 	if err != nil {
 		return &milvuspb.GetCompactionStateResponse{Status: merr.Status(err)}, nil
 	}
-	if !visible {
+	// Both reads summarize the same task list, in which every task the state
+	// counts is also a plan. Fewer plans than counted tasks mean that DataCoord
+	// cleaned tasks up between the two reads, so the state counts tasks that
+	// were never checked.
+	counted := resp.GetExecutingPlanNo() + resp.GetCompletedPlanNo() + resp.GetFailedPlanNo() + resp.GetTimeoutPlanNo()
+	if !visible || int64(len(plans.GetMergeInfos())) < counted {
 		return &milvuspb.GetCompactionStateResponse{
 			Status: merr.Success(),
 			State:  compactionNotVisible().GetState(),
