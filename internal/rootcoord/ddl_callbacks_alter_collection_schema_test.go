@@ -1467,7 +1467,7 @@ func TestAlterCollectionV2AckCallbackUsesHeaderDroppedFieldIDs(t *testing.T) {
 
 	published, waited := false, false
 	meta := &MetaTable{}
-	read := mockey.Mock((*MetaTable).GetCollectionByIDWithMaxTs).Return(&model.Collection{CollectionID: 1, SchemaVersion: 1}, nil).Build()
+	read := mockey.Mock((*MetaTable).GetCollectionByID).Return(&model.Collection{CollectionID: 1, SchemaVersion: 1}, nil).Build()
 	defer read.UnPatch()
 	publish := mockey.Mock((*MetaTable).AlterCollection).To(func(_ *MetaTable, ctx context.Context, result message.BroadcastResultAlterCollectionMessageV2) error {
 		require.True(t, waited)
@@ -2493,7 +2493,7 @@ func TestAlterCollectionV2AckCallbackCascadesDroppedStructSubFieldIndex(t *testi
 	// The schema callback reads the published version before preparing the
 	// target. Keep the real unloaded-collection preparation path from the fixture.
 	meta := &MetaTable{}
-	read := mockey.Mock((*MetaTable).GetCollectionByIDWithMaxTs).Return(&model.Collection{
+	read := mockey.Mock((*MetaTable).GetCollectionByID).Return(&model.Collection{
 		CollectionID: 1, Name: "test", SchemaVersion: 1, UpdateTimestamp: 50,
 	}, nil).Build()
 	defer read.UnPatch()

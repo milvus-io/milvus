@@ -47,6 +47,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -2725,7 +2726,14 @@ func TestMetaTable_GetAvailableCollectionCount(t *testing.T) {
 }
 
 func TestMetaTable_AvailableCollectionCountTransitions(t *testing.T) {
-	ctx := context.Background()
+	for _, state := range []pb.CollectionState{pb.CollectionState_CollectionCreated, pb.CollectionState_CollectionRestoring} {
+		t.Run(state.String(), func(t *testing.T) { testAvailableCollectionCountTransitions(t, state) })
+	}
+}
+
+func testAvailableCollectionCountTransitions(t *testing.T, state pb.CollectionState) {
+	t.Helper()
+	ctx := t.Context()
 	channel.ResetStaticPChannelStatsManager()
 	channel.RecoverPChannelStatsManager([]string{})
 
@@ -2757,7 +2765,7 @@ func TestMetaTable_AvailableCollectionCountTransitions(t *testing.T) {
 		DBID:         util.DefaultDBID,
 		DBName:       util.DefaultDBName,
 		Name:         "c1",
-		State:        pb.CollectionState_CollectionCreated,
+		State:        state,
 		ShardsNum:    1,
 		Partitions: []*model.Partition{
 			{PartitionID: 10, PartitionName: "_default", State: pb.PartitionState_PartitionCreated},
@@ -2801,6 +2809,7 @@ func TestMetaTable_AvailableCollectionCountTransitions(t *testing.T) {
 	assert.Equal(t, 1, dbCount)
 	assert.Equal(t, 1, total)
 
+	require.NoError(t, meta.CompleteRestoreCollection(ctx, 100))
 	err = meta.DropCollection(ctx, 100, 300)
 	require.NoError(t, err)
 	dbCount, total, ok = meta.GetAvailableCollectionCount(ctx, int64(11))
@@ -3792,6 +3801,34 @@ func TestMetaTable_PrivilegeGroup(t *testing.T) {
 	assert.Error(t, err)
 	_, err = mt.ListPrivilegeGroups(context.TODO())
 	assert.NoError(t, err)
+}
+
+func TestTruncateCallbacksWaitForRestore(t *testing.T) {
+	ctx := t.Context()
+	mt := &MetaTable{collID2Meta: map[int64]*model.Collection{1: {CollectionID: 1, State: pb.CollectionState_CollectionRestoring}}}
+	callback := &DDLCallback{Core: &Core{meta: mt}}
+	header := &message.TruncateCollectionMessageHeader{CollectionId: 1}
+	const shard = "test_1v0"
+	raw := message.NewTruncateCollectionMessageBuilderV2().WithHeader(header).
+		WithBody(&message.TruncateCollectionMessageBody{}).WithVChannel(shard).
+		MustBuildMutable().WithTimeTick(100).WithLastConfirmedUseMessageID().IntoImmutableMessage(walimplstest.NewTestMessageID(1))
+	once := message.AckResultTruncateCollectionMessageV2{Message: message.MustAsImmutableTruncateCollectionMessageV2(raw)}
+	broadcast := message.NewTruncateCollectionMessageBuilderV2().WithHeader(header).
+		WithBody(&message.TruncateCollectionMessageBody{}).WithBroadcast([]string{shard}, message.OptBuildBroadcastAckBarrier()).MustBuildBroadcast()
+	all := message.BroadcastResultTruncateCollectionMessageV2{
+		Message: message.MustAsBroadcastTruncateCollectionMessageV2(broadcast),
+		Results: map[string]*message.AppendResult{shard: {TimeTick: 100}},
+	}
+
+	require.ErrorIs(t, callback.truncateCollectionV2AckOnceCallback(ctx, once), merr.ErrServiceNotReady)
+	require.Empty(t, mt.collID2Meta[1].Properties)
+	require.ErrorIs(t, callback.truncateCollectionV2AckCallback(ctx, all), merr.ErrServiceNotReady)
+	require.ErrorIs(t, mt.TruncateCollection(ctx, all), merr.ErrServiceNotReady)
+
+	// A replay after the collection has been removed can finish its shard ACK.
+	delete(mt.collID2Meta, 1)
+	require.NoError(t, callback.truncateCollectionV2AckOnceCallback(ctx, once))
+	require.ErrorIs(t, mt.TruncateCollection(ctx, all), errAlterCollectionNotFound)
 }
 
 func TestMetaTable_TruncateCollection(t *testing.T) {

@@ -18,6 +18,7 @@ import (
 	qvresource "github.com/milvus-io/milvus/internal/views/coord/resource"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	pb "github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/proxypb"
@@ -473,12 +474,22 @@ func (c *DDLCallback) alterCollectionV2AckCallback(ctx context.Context, result m
 // durable WAL task is the preparation source; no nested broadcast is needed.
 func (c *DDLCallback) prepareAndPublishCollectionSchema(ctx context.Context, result message.BroadcastResultAlterCollectionMessageV2) error {
 	id := result.Message.Header().CollectionId
-	published, err := c.meta.GetCollectionByIDWithMaxTs(ctx, id)
+	published, err := c.meta.GetCollectionByID(ctx, "", id, typeutil.MaxTimestamp, true)
 	if err != nil {
 		if errors.Is(err, merr.ErrCollectionNotFound) {
 			return errAlterCollectionNotFound
 		}
 		return err
+	}
+	switch published.State {
+	case pb.CollectionState_CollectionDropping, pb.CollectionState_CollectionDropped:
+		return errAlterCollectionNotFound
+	case pb.CollectionState_CollectionRestoring:
+		return merr.WrapErrServiceNotReadyMsg("collection %d is restoring", id)
+	case pb.CollectionState_CollectionCreated:
+		// The published schema can participate in the handoff.
+	default:
+		return merr.WrapErrServiceNotReadyMsg("collection %d is in state %s", id, published.State)
 	}
 	resources := qvresource.Resource()
 	// Publication may have succeeded before a cache invalidation failed. Replaying

@@ -1841,6 +1841,44 @@ func TestRestoreSnapshot_FailurePathUnpinsWithCorrectPinID(t *testing.T) {
 	assert.Equal(t, []int64{expectedPinID}, unpinCalls, "failure path must unpin with the pinID from PinSnapshot")
 }
 
+func TestCanceledRestoreReleasesPermanentPin(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	meta := NewReplicaSnapshotTestMeta(t)
+	require.NoError(t, meta.SaveSnapshot(ctx, ReplicaSnapshotTestData()))
+	manager := &Manager{snapshotMeta: meta, meta: NewRestoreAbsentTargetMeta(), CollectionRestorer: struct{ RestoreCollectionManager }{}}
+
+	read := mockey.Mock((*Manager).ReadSnapshotData).To(func(_ *Manager, readCtx context.Context, id int64, name string) (*snapshotstorage.SnapshotData, error) {
+		info, err := meta.GetSnapshot(readCtx, id, name)
+		require.NoError(t, err)
+		require.Len(t, info.GetPinIds(), 1)
+		require.Empty(t, info.GetPinExpireAtMs())
+		cancel()
+		return nil, readCtx.Err()
+	}).Build()
+	defer read.UnPatch()
+	var unpin func(*SnapshotMeta, context.Context, int64) (int64, string, int, error)
+	cleanup := mockey.Mock((*SnapshotMeta).UnpinSnapshot).Origin(&unpin).To(func(m *SnapshotMeta, cleanupCtx context.Context, pin int64) (int64, string, int, error) {
+		require.NoError(t, cleanupCtx.Err())
+		deadline, bounded := cleanupCtx.Deadline()
+		require.True(t, bounded)
+		require.LessOrEqual(t, time.Until(deadline), 10*time.Second)
+		return unpin(m, cleanupCtx, pin)
+	}).Build()
+	defer cleanup.UnPatch()
+
+	_, err := manager.RestoreSnapshot(ctx, 100, "snapshot", "target", "default",
+		func(context.Context, int64, string, string, string) (broadcaster.BroadcastAPI, error) {
+			return &mockBroadcastAPI{closeFn: func() {}}, nil
+		}, nil, nil, nil)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, 1, cleanup.Times())
+	stored, err := meta.catalog.ListSnapshots(t.Context())
+	require.NoError(t, err)
+	require.Len(t, stored, 1)
+	require.Empty(t, stored[0].GetPinIds())
+}
+
 // TestRestoreSnapshot_PostPhase2FailurePathsUnpinAndRollback drives each phase
 // past Phase 0 pin success and then fails it, asserting: (a) the deferred Unpin
 // is invoked once with the correct pinID, (b) if a target collection was created,

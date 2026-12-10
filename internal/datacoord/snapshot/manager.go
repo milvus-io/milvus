@@ -817,16 +817,18 @@ func (sm *Manager) RestoreSnapshot(
 	pinOwned := true
 	defer func() {
 		if pinOwned {
-			collID, snapName, remaining, unpinErr := sm.snapshotMeta.UnpinSnapshot(ctx, pinID)
+			unpinCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			defer cancel()
+			collID, snapName, remaining, unpinErr := sm.snapshotMeta.UnpinSnapshot(unpinCtx, pinID)
 			if unpinErr != nil {
-				mlog.Warn(context.TODO(), "failed to release pin on failure path",
+				mlog.Warn(unpinCtx, "failed to release pin on failure path",
 					mlog.Int64("pinID", pinID), mlog.Err(unpinErr))
 				return
 			}
 			if snapName != "" {
 				copysegment.SetSnapshotActivePinsGauge(collID, snapName, remaining)
 			}
-			mlog.Info(context.TODO(), "released pin on failure path", mlog.Int64("pinID", pinID))
+			mlog.Info(unpinCtx, "released pin on failure path", mlog.Int64("pinID", pinID))
 		}
 	}()
 
