@@ -21,7 +21,8 @@ import (
 )
 
 func TestAlterWALInvalidatesChunkBudgetBeforeUnlock(t *testing.T) {
-	const budget = 1024
+	// Keep room for properties and interceptor metadata while forcing chunks.
+	const budget = paramtable.MinWALRecordBudget
 	gate := &fenceTestGateInterceptor{
 		insertEntered: make(chan struct{}), releaseInsert: make(chan struct{}),
 		alterAppended: make(chan struct{}), releaseAlter: make(chan struct{}),
@@ -50,7 +51,6 @@ func TestAlterWALInvalidatesChunkBudgetBeforeUnlock(t *testing.T) {
 	w := newFenceTestWAL(t, auto, gate)
 	params := paramtable.Get()
 	for key, value := range map[string]string{
-		params.StreamingCfg.SplitChunkSN.Key:    "true",
 		params.PulsarCfg.MaxMessageSize.Key:     strconv.Itoa(testMinWALMessageSize),
 		params.PulsarCfg.MessageReserveSize.Key: strconv.Itoa(testMinWALMessageSize - budget),
 		params.WoodpeckerCfg.MaxMessageSize.Key: strconv.Itoa(2 * testMinWALMessageSize),

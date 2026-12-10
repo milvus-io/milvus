@@ -66,8 +66,6 @@ type ResourceManager struct {
 	rwmutex           sync.RWMutex
 	rgChangedNotifier *syncutil.VersionedNotifier // used to notify that resource group has been changed.
 	// resource_observer will listen this notifier to do a resource group recovery.
-	nodeChangedNotifier *syncutil.VersionedNotifier // used to notify that node distribution in resource group has been changed.
-	// replica_observer will listen this notifier to do a replica recovery.
 }
 
 // NewResourceManager is used to create a ResourceManager instance.
@@ -82,9 +80,8 @@ func NewResourceManager(catalog metastore.QueryCoordCatalog, nodeMgr *session.No
 		catalog:      catalog,
 		nodeMgr:      nodeMgr,
 
-		rwmutex:             sync.RWMutex{},
-		rgChangedNotifier:   syncutil.NewVersionedNotifier(),
-		nodeChangedNotifier: syncutil.NewVersionedNotifier(),
+		rwmutex:           sync.RWMutex{},
+		rgChangedNotifier: syncutil.NewVersionedNotifier(),
 	}
 }
 
@@ -458,8 +455,7 @@ func (rm *ResourceManager) DropResourceGroup(ctx context.Context, rgName string)
 	metrics.QueryCoordResourceGroupReplicaTotal.DeletePartialMatch(prometheus.Labels{
 		metrics.ResourceGroupLabelName: rgName,
 	})
-	metrics.QueryCoordLoadDemandMemoryBytes.DeleteLabelValues(rgName)
-	metrics.QueryCoordLoadDemandDiskBytes.DeleteLabelValues(rgName)
+	metrics.DeleteQueryCoordLoadDemand(rgName)
 
 	mlog.Info(context.TODO(), "remove resource group",
 		mlog.String("rgName", rgName),
@@ -467,21 +463,6 @@ func (rm *ResourceManager) DropResourceGroup(ctx context.Context, rgName string)
 	// notify that resource group has been changed.
 	rm.rgChangedNotifier.NotifyAll()
 	return nil
-}
-
-// GetResourceGroups return snapshots of multi resource groups, it can be used to get a consistent view of multi rg.
-func (rm *ResourceManager) GetResourceGroups(ctx context.Context, rgNames []string) (map[string]*ResourceGroup, error) {
-	rm.rwmutex.RLock()
-	defer rm.rwmutex.RUnlock()
-
-	ret := make(map[string]*ResourceGroup, len(rgNames))
-	for _, name := range rgNames {
-		if rm.groups[name] == nil {
-			return nil, merr.WrapErrResourceGroupNotFound(name)
-		}
-		ret[name] = rm.groups[name].Snapshot()
-	}
-	return ret, nil
 }
 
 // GetNodes return nodes of given resource group.
@@ -492,43 +473,6 @@ func (rm *ResourceManager) GetNodes(ctx context.Context, rgName string) ([]int64
 		return nil, merr.WrapErrResourceGroupNotFound(rgName)
 	}
 	return rm.groups[rgName].GetNodes(), nil
-}
-
-// VerifyNodeCount verifies that every required resource group has exactly the required number of nodes.
-func (rm *ResourceManager) VerifyNodeCount(ctx context.Context, requiredNodeCount map[string]int) error {
-	rm.rwmutex.RLock()
-	defer rm.rwmutex.RUnlock()
-	for rgName, nodeCount := range requiredNodeCount {
-		if rm.groups[rgName] == nil {
-			return merr.WrapErrResourceGroupNotFound(rgName)
-		}
-		if rm.groups[rgName].NodeNum() != nodeCount {
-			return errNodeNotEnough
-		}
-	}
-
-	return nil
-}
-
-// GetOutgoingNodeNumByReplica return outgoing node num on each rg from this replica.
-func (rm *ResourceManager) GetOutgoingNodeNumByReplica(ctx context.Context, replica *Replica) map[string]int32 {
-	rm.rwmutex.RLock()
-	defer rm.rwmutex.RUnlock()
-
-	if rm.groups[replica.GetResourceGroup()] == nil {
-		return nil
-	}
-	rg := rm.groups[replica.GetResourceGroup()]
-
-	ret := make(map[string]int32)
-	replica.RangeOverRONodes(func(node int64) bool {
-		// if rgOfNode is not equal to rg of replica, outgoing node found.
-		if rgOfNode := rm.getResourceGroupByNodeID(node); rgOfNode != nil && rgOfNode.GetName() != rg.GetName() {
-			ret[rgOfNode.GetName()]++
-		}
-		return true
-	})
-	return ret
 }
 
 // getResourceGroupByNodeID get resource group by node id.
@@ -577,16 +521,6 @@ func (rm *ResourceManager) GetNodesSuspended(nodeIDs []int64) map[int64]bool {
 		result[nodeID] = isSuspended
 	}
 	return result
-}
-
-// ContainsNode return whether given node is in given resource group.
-func (rm *ResourceManager) ContainsNode(ctx context.Context, rgName string, node int64) bool {
-	rm.rwmutex.RLock()
-	defer rm.rwmutex.RUnlock()
-	if rm.groups[rgName] == nil {
-		return false
-	}
-	return rm.groups[rgName].ContainNode(node)
 }
 
 // ContainResourceGroup return whether given resource group is exist.
@@ -676,8 +610,6 @@ func (rm *ResourceManager) handleNodeDown(ctx context.Context, node int64) {
 	// then `unassignNode` will do nothing
 	rgName, err := rm.unassignNode(ctx, node)
 
-	// trigger node changes, expected to remove ro node from replica immediately
-	rm.nodeChangedNotifier.NotifyAll()
 	mlog.Info(context.TODO(), "HandleNodeDown: remove node from resource group",
 		mlog.String("rgName", rgName),
 		mlog.Int64("node", node),
@@ -704,11 +636,6 @@ func (rm *ResourceManager) handleNodeStopping(ctx context.Context, node int64) {
 // ListenResourceGroupChanged return a listener for resource group changed.
 func (rm *ResourceManager) ListenResourceGroupChanged(ctx context.Context) *syncutil.VersionedListener {
 	return rm.rgChangedNotifier.Listen(syncutil.VersionedListenAtEarliest)
-}
-
-// ListenNodeChanged return a listener for node changed.
-func (rm *ResourceManager) ListenNodeChanged(ctx context.Context) *syncutil.VersionedListener {
-	return rm.nodeChangedNotifier.Listen(syncutil.VersionedListenAtEarliest)
 }
 
 // AssignPendingIncomingNode assign incoming node to resource group.
@@ -1089,8 +1016,6 @@ func (rm *ResourceManager) transferNode(ctx context.Context, rgName string, node
 		mlog.Int64("node", node),
 	)
 
-	// notify that node distribution has been changed.
-	rm.nodeChangedNotifier.NotifyAll()
 	return nil
 }
 
@@ -1130,8 +1055,6 @@ func (rm *ResourceManager) unassignNode(ctx context.Context, node int64) (string
 			mlog.Int64("node", node),
 		)
 
-		// notify that node distribution has been changed.
-		rm.nodeChangedNotifier.NotifyAll()
 		return rg.GetName(), nil
 	}
 
@@ -1206,8 +1129,7 @@ func (rm *ResourceManager) validateResourceGroupIsDeletable(rgName string) error
 
 // setupInMemResourceGroup setup resource group in memory.
 func (rm *ResourceManager) setupInMemResourceGroup(r *ResourceGroup) {
-	metrics.QueryCoordLoadDemandMemoryBytes.WithLabelValues(r.GetName()).Add(0)
-	metrics.QueryCoordLoadDemandDiskBytes.WithLabelValues(r.GetName()).Add(0)
+	metrics.InitQueryCoordLoadDemand(r.GetName())
 
 	// clear old metrics and nodeIDMap entries.
 	// Use GetAllNodes (bypasses label filter) to ensure all physical nodes are cleaned up,

@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"strconv"
 	"sync"
 	"testing"
 
@@ -517,16 +518,55 @@ func hasKeyValue(props []*commonpb.KeyValuePair, key, value string) bool {
 	return false
 }
 
+func unregisterCipherCallbacks() {
+	params := paramtable.GetCipherParams()
+	params.DefaultRootKey.UnregisterCallback()
+	params.KmsAwsRoleARN.UnregisterCallback()
+	params.KmsAwsExternalID.UnregisterCallback()
+	params.RotationPeriodInHours.UnregisterCallback()
+	params.UpdatePeriodInMinutes.UnregisterCallback()
+}
+
 func (s *CipherSuite) TestRegisterCallback() {
 	initCipherOnce = sync.Once{}
 	storeCipher(nil)
 	InitTestCipher()
+	defer unregisterCipherCallbacks()
 
 	registerCallback()
 
 	ctx := context.Background()
 	err := reloadCipherConfig(ctx, "test.key", "old", "new")
 	s.NoError(err)
+}
+
+type cipherInitRecorder struct {
+	testCipher
+	key    string
+	values []string
+}
+
+func (c *cipherInitRecorder) Init(config map[string]string) error {
+	c.values = append(c.values, config[c.key])
+	return nil
+}
+
+func (s *CipherSuite) TestUpdatePeriodReloadsCipher() {
+	const key = "cipherPlugin.updatePeriodInMinutes"
+	params := paramtable.GetCipherParams()
+	previous := params.UpdatePeriodInMinutes.GetValue()
+	updated := strconv.Itoa(params.UpdatePeriodInMinutes.GetAsInt() + 1)
+	c := &cipherInitRecorder{key: key}
+	defer SetTestCipher(c)()
+	defer func() {
+		s.Require().NoError(params.Save(key, previous))
+		s.Require().NoError(params.Reset(key))
+	}()
+	defer unregisterCipherCallbacks()
+
+	registerCallback()
+	s.Require().NoError(params.Save(key, updated))
+	s.Equal([]string{updated}, c.values)
 }
 
 func (s *CipherSuite) TestGetEzByCollPropertiesNotFound() {

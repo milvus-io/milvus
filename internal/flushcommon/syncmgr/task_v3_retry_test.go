@@ -180,7 +180,7 @@ func TestSyncTaskV3RetryTransientWriterFailure(t *testing.T) {
 			defer mockey.Mock(packed.CommitManifestUpdates).To(func(base string, cfg *indexpb.StorageConfig, updates *packed.ManifestUpdates) (string, error) {
 				commits++
 				if stage == "commit" && commits == 1 {
-					return "", transient
+					return "", merr.Mark(packed.ErrLoonPermanent, packed.ErrLoonCommitRetryable)
 				}
 				return commit(base, cfg, updates)
 			}).Origin(&commit).Build().UnPatch()

@@ -8,7 +8,6 @@ import (
 
 	"github.com/cockroachdb/errors"
 
-	"github.com/milvus-io/milvus/internal/flushcommon/metacache"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/policy"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/utils"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -37,9 +36,8 @@ type StatsManager struct {
 	totalFlushSize             uint64
 	pchannelStats              map[string]*aggregatedMetrics
 	vchannelStats              map[string]*aggregatedMetrics
-	segmentStats               map[int64]*SegmentStats  // map[SegmentID]SegmentStats
-	segmentIndex               map[int64]SegmentBelongs // map[SegmentID]channels
-	segmentFlushSourceModes    map[int64]metacache.FlushSourceMode
+	segmentStats               map[int64]*SegmentStats       // map[SegmentID]SegmentStats
+	segmentIndex               map[int64]SegmentBelongs      // map[SegmentID]channels
 	pchannelIndex              map[string]map[int64]struct{} // map[PChannel]SegmentID
 	growingL1SegmentsByChannel map[channelKey]map[int64]struct{}
 	segmentDeletePressures     map[int64]deletePressure // map[SegmentID]aggregated delete pressure
@@ -77,7 +75,6 @@ func NewStatsManager() *StatsManager {
 		vchannelStats:              make(map[string]*aggregatedMetrics),
 		segmentStats:               make(map[int64]*SegmentStats),
 		segmentIndex:               make(map[int64]SegmentBelongs),
-		segmentFlushSourceModes:    make(map[int64]metacache.FlushSourceMode),
 		pchannelIndex:              make(map[string]map[int64]struct{}),
 		growingL1SegmentsByChannel: make(map[channelKey]map[int64]struct{}),
 		segmentDeletePressures:     make(map[int64]deletePressure),
@@ -201,7 +198,21 @@ func (m *StatsManager) registerNewGrowingSegment(belongs SegmentBelongs, stats *
 	m.metricHelper.ObservePChannelBytesUpdate(belongs.PChannel, m.pchannelStats[belongs.PChannel])
 }
 
-// AllocRows alloc number of rows on current segment.
+// CanAllocRows checks the soft assignment target without charging rows or bytes.
+// It preserves the asynchronous capacity hint for a segment that is already full.
+// The result is not a reservation; AllocRowsBatch revalidates under the same mutex.
+func (m *StatsManager) CanAllocRows(segmentID int64) bool {
+	m.mu.Lock()
+	stat := m.segmentStats[segmentID]
+	sealed := stat != nil && stat.ShouldBeSealed()
+	available := stat != nil && !sealed
+	m.mu.Unlock()
+	if sealed {
+		m.worker.NotifySealSegment(segmentID, policy.PolicyCapacity())
+	}
+	return available
+}
+
 // AllocRows treats the segment limits as soft sealing targets: every segment
 // may accept one allocation that crosses a target and is sealed afterwards;
 // later allocations are rejected so the caller can move to another segment.
@@ -234,6 +245,10 @@ func (m *StatsManager) allocRows(segmentID int64, insert ModifiedMetrics, runtim
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	return m.allocRowsLocked(segmentID, insert, runtimeFlushSize)
+}
+
+func (m *StatsManager) allocRowsLocked(segmentID int64, insert ModifiedMetrics, runtimeFlushSize uint64) (bool, error) {
 	// Must be exist, otherwise it's a bug.
 	info, ok := m.segmentIndex[segmentID]
 	if !ok {
@@ -244,9 +259,6 @@ func (m *StatsManager) allocRows(segmentID int64, insert ModifiedMetrics, runtim
 
 	// update the total stats if inserted.
 	if inserted {
-		if m.segmentFlushSourceModes[segmentID] == metacache.FlushSourceWriteBuffer {
-			runtimeFlushSize = insert.BinarySize
-		}
 		stat.AllocRuntimeFlushSize(runtimeFlushSize)
 		m.totalFlushSize = utils.SaturatingAddUint64(m.totalFlushSize, runtimeFlushSize)
 		m.metricHelper.ObserveFlushPressureBytesUpdate(m.totalFlushSize)
@@ -264,37 +276,6 @@ func (m *StatsManager) allocRows(segmentID int64, insert ModifiedMetrics, runtim
 		return stat.ShouldBeSealed(), nil
 	}
 	return stat.ShouldBeSealed(), ErrNotEnoughSpace
-}
-
-// UpdateFlushSourceMode records the segment-level sticky flush source chosen by writebuffer.
-func (m *StatsManager) UpdateFlushSourceMode(segmentID int64, mode metacache.FlushSourceMode) {
-	if mode != metacache.FlushSourceWriteBuffer && mode != metacache.FlushSourceGrowing {
-		return
-	}
-
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	stat, ok := m.segmentStats[segmentID]
-	if !ok {
-		return
-	}
-	current := m.segmentFlushSourceModes[segmentID]
-	if current != metacache.FlushSourceUnknown && current != mode {
-		return
-	}
-	m.segmentFlushSourceModes[segmentID] = mode
-	if mode == metacache.FlushSourceWriteBuffer {
-		oldFlushSize := stat.FlushSize()
-		stat.RuntimeFlushSize = stat.Modified.BinarySize
-		newFlushSize := stat.FlushSize()
-		if oldFlushSize > newFlushSize {
-			m.totalFlushSize = utils.SaturatingSubUint64(m.totalFlushSize, oldFlushSize-newFlushSize)
-		} else if newFlushSize > oldFlushSize {
-			m.totalFlushSize = utils.SaturatingAddUint64(m.totalFlushSize, newFlushSize-oldFlushSize)
-		}
-		m.metricHelper.ObserveFlushPressureBytesUpdate(m.totalFlushSize)
-	}
 }
 
 // RecordDelete records local delete metrics on matching growing L1 segments.
@@ -381,7 +362,6 @@ func (m *StatsManager) unregisterSealedSegment(segmentID int64) *SegmentStats {
 	m.metricHelper.ObserveFlushPressureBytesUpdate(m.totalFlushSize)
 	delete(m.segmentStats, segmentID)
 	delete(m.segmentIndex, segmentID)
-	delete(m.segmentFlushSourceModes, segmentID)
 	delete(m.segmentDeletePressures, segmentID)
 	if stats.Level == datapb.SegmentLevel_L1 {
 		key := channelKey{pchannel: info.PChannel, vchannel: info.VChannel}
@@ -587,4 +567,43 @@ func (m *StatsManager) getConfig() statsConfig {
 type segmentWithBinarySize struct {
 	segmentID  int64
 	binarySize uint64
+}
+
+// Allocation describes one segment in an all-or-nothing batch.
+type Allocation struct {
+	SegmentID        int64
+	Modified         ModifiedMetrics
+	RuntimeFlushSize uint64
+}
+
+// AllocRowsBatch validates every segment before changing any accounting.
+func (m *StatsManager) AllocRowsBatch(batch []Allocation) error {
+	m.mu.Lock()
+	for _, allocation := range batch {
+		stat := m.segmentStats[allocation.SegmentID]
+		if stat == nil || stat.ShouldBeSealed() {
+			m.mu.Unlock()
+			return ErrNotEnoughSpace
+		}
+		if allocation.Modified.Rows == 0 || allocation.Modified.BinarySize == 0 {
+			m.mu.Unlock()
+			return ErrNotEnoughSpace
+		}
+	}
+	var sealed []int64
+	for _, allocation := range batch {
+		seal, err := m.allocRowsLocked(allocation.SegmentID, allocation.Modified, normalizeRuntimeFlushSize(allocation.Modified, allocation.RuntimeFlushSize))
+		if err != nil {
+			panic("validated batch allocation failed")
+		}
+		if seal {
+			sealed = append(sealed, allocation.SegmentID)
+		}
+	}
+	m.mu.Unlock()
+	for _, id := range sealed {
+		m.worker.NotifySealSegment(id, policy.PolicyCapacity())
+	}
+	m.notifyIfTotalGrowingBytesOverHWM()
+	return nil
 }

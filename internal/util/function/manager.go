@@ -768,7 +768,17 @@ func (e *functionRunnerCollectionEntry) Materialize(
 		return false, nil
 	}
 
-	body := message.MustBody()
+	var body *msgpb.InsertRequest
+	if reader, ok := message.(interface {
+		Body(context.Context) (*msgpb.InsertRequest, error)
+	}); ok {
+		body, err = reader.Body(ctx)
+		if err != nil {
+			return false, err
+		}
+	} else {
+		body = message.MustBody()
+	}
 	if body == nil {
 		return false, merr.WrapErrFunctionFailedMsg("insert request is nil")
 	}

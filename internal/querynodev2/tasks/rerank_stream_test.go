@@ -32,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
+	"github.com/milvus-io/milvus/internal/views/execution/executiontest"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -47,7 +48,7 @@ func TestWorkerRerankStreamingMatchesBatch(t *testing.T) {
 		workers = 4
 		metric  = "L2"
 	)
-	ts := setupTestSegments(t, workers*2, rows, setupOpts{
+	ts := executiontest.NewSegments(t, workers*2, rows, executiontest.Options{
 		SkipSearchReq: true,
 		MutateInsertData: func(segment int, data *storage.InsertData) {
 			vectors := data.Data[107].(*storage.FloatVectorFieldData)
@@ -62,14 +63,14 @@ func TestWorkerRerankStreamingMatchesBatch(t *testing.T) {
 			}
 		},
 	})
-	defer ts.cleanup()
+	defer ts.Cleanup()
 	ctx := context.Background()
 
-	mapScore := mapOpWithParamsForTest("$score", "num_combine",
-		map[string]*schemapb.FunctionParamValue{"mode": stringParamForTest("sum")},
-		columnArgForTest("doubleField"), columnArgForTest("floatField"))
-	l0 := l0FunctionChainForTest(mapScore)
-	l1 := l1FunctionChainForTest(
+	mapScore := executiontest.MapOpWithParams("$score", "num_combine",
+		map[string]*schemapb.FunctionParamValue{"mode": executiontest.StringParam("sum")},
+		executiontest.ColumnArg("doubleField"), executiontest.ColumnArg("floatField"))
+	l0 := executiontest.L0FunctionChain(mapScore)
+	l1 := executiontest.L1FunctionChain(
 		&schemapb.FunctionChainOp{Op: "sort", Inputs: []string{"$id"}, Params: map[string]*schemapb.FunctionParamValue{
 			"desc": {Value: &schemapb.FunctionParamValue_BoolValue{BoolValue: true}},
 		}},
@@ -92,7 +93,7 @@ func TestWorkerRerankStreamingMatchesBatch(t *testing.T) {
 		t.Run(metric+"/"+tc.name, func(t *testing.T) {
 			var workerResults []*internalpb.SearchResults
 			for worker := 0; worker < workers; worker++ {
-				request, err := mock_segcore.GenQueryRequest(ts.collection.GetCCollection(), ts.segIDs[worker*2:worker*2+2], nq, topK, testCollectionID)
+				request, err := mock_segcore.GenQueryRequest(ts.Collection.GetCCollection(), ts.SegmentIDs[worker*2:worker*2+2], nq, topK, executiontest.CollectionID)
 				require.NoError(t, err)
 				plan := &planpb.PlanNode{}
 				require.NoError(t, proto.Unmarshal(request.Req.SerializedExprPlan, plan))
@@ -121,8 +122,8 @@ func TestWorkerRerankStreamingMatchesBatch(t *testing.T) {
 				}
 				request.Req.PlaceholderGroup, err = proto.Marshal(placeholder)
 				require.NoError(t, err)
-				task := NewSearchTask(ctx, ts.collection, ts.manager, request, int64(worker+1))
-				require.NoError(t, task.ExecuteOnSegments(ts.segs[worker*2:worker*2+2]))
+				task := NewSearchTask(ctx, ts.Collection, ts.Manager, request, int64(worker+1))
+				require.NoError(t, task.ExecuteOnSegments(ts.Segments[worker*2:worker*2+2]))
 				result := task.SearchResult()
 				require.NoError(t, merr.Error(result.GetStatus()))
 				data, err := segments.DecodeSearchResults(ctx, []*internalpb.SearchResults{result})
@@ -133,8 +134,8 @@ func TestWorkerRerankStreamingMatchesBatch(t *testing.T) {
 					plan.Scorers, plan.ScoreOption = nil, nil
 					request.Req.SerializedExprPlan, err = proto.Marshal(plan)
 					require.NoError(t, err)
-					baseline := NewSearchTask(ctx, ts.collection, ts.manager, request, int64(worker+1))
-					require.NoError(t, baseline.ExecuteOnSegments(ts.segs[worker*2:worker*2+2]))
+					baseline := NewSearchTask(ctx, ts.Collection, ts.Manager, request, int64(worker+1))
+					require.NoError(t, baseline.ExecuteOnSegments(ts.Segments[worker*2:worker*2+2]))
 					unboosted, err := segments.DecodeSearchResults(ctx, []*internalpb.SearchResults{baseline.SearchResult()})
 					require.NoError(t, err)
 					require.Len(t, unboosted, 1)

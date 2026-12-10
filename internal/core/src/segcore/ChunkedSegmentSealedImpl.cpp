@@ -61,6 +61,7 @@
 #include "cachinglayer/Translator.h"
 #include "common/Array.h"
 #include "common/StructElementOffsets.h"
+#include "common/StructTextValues.h"
 #include "common/ColumnarArrayChunkBuilder.h"
 #include "common/ArrowDataWrapper.h"
 #include "common/Channel.h"
@@ -1239,7 +1240,14 @@ ChunkedSegmentSealedImpl::LoadScalarIndex(
     RuntimeResourceState* runtime,
     PublishedSegmentState* staged_state,
     StagedStateCommitter* committer) {
-    // NOTE: lock only when data is ready to avoid starvation
+    // This function does not take mutex_. It writes only to target_runtime
+    // (a private clone, or the batch-private runtime of the committer) and to
+    // staged_state. Readers cannot see these objects before publication, and
+    // the callers serialize the writes (reopen_mutex_ or
+    // StagedStateCommitter::Commit). An exclusive lock on mutex_ here would
+    // wait for the readers that hold the shared lock during Search and
+    // Retrieve, and std::shared_mutex does not stop new readers while a
+    // writer waits.
     auto field_id = FieldId(info.field_id);
     auto snapshot = CapturePublishedState();
     auto& field_meta = schema_snapshot->operator[](field_id);
@@ -1290,7 +1298,6 @@ ChunkedSegmentSealedImpl::LoadScalarIndex(
             info.field_id,
             id_);
         if (is_replace) {
-            std::unique_lock lck(mutex_);
             if (target_runtime == nullptr) {
                 owned_runtime = CloneRuntimeResourceState(snapshot->runtime);
                 target_runtime = owned_runtime.get();
@@ -1304,7 +1311,6 @@ ChunkedSegmentSealedImpl::LoadScalarIndex(
                      })) {
                 retire_indexing(std::move(retired));
             }
-            lck.unlock();
             if (staged_state != nullptr) {
                 DropIndexFromState(*staged_state, field_id);
             } else if (owned_runtime != nullptr) {
@@ -1322,7 +1328,6 @@ ChunkedSegmentSealedImpl::LoadScalarIndex(
     bool has_index =
         get_bit_if_present(visible_state.index_ready_bitset, field_id);
 
-    std::unique_lock lck(mutex_);
     if (is_replace) {
         if (target_runtime == nullptr) {
             owned_runtime = CloneRuntimeResourceState(snapshot->runtime);
@@ -1364,7 +1369,6 @@ ChunkedSegmentSealedImpl::LoadScalarIndex(
                     owned_runtime != nullptr
                         ? ToConstRuntimeState(std::move(owned_runtime))
                         : FreezeRuntimeResourceState(*target_runtime);
-                lck.unlock();
                 PublishIndexReadyLocked(field_id, false, published_runtime);
                 cancel_retired_indexings();
             }
@@ -1376,7 +1380,6 @@ ChunkedSegmentSealedImpl::LoadScalarIndex(
             } else if (owned_runtime != nullptr) {
                 auto published_runtime =
                     ToConstRuntimeState(std::move(owned_runtime));
-                lck.unlock();
                 MutatePublishedStateLocked([&](PublishedSegmentState& state) {
                     state.runtime = published_runtime;
                     SyncJsonIndexState(state, *published_runtime, field_id);
@@ -1427,7 +1430,6 @@ ChunkedSegmentSealedImpl::LoadScalarIndex(
         info.field_id,
         id_,
         request.has_raw_data);
-    lck.unlock();
     if (staged_state != nullptr) {
         clear_bit_if_present(staged_state->published_binlog_index_ready_bitset,
                              field_id);
@@ -1742,6 +1744,124 @@ BulkSubscriptWithSnapshot(
             op_ctx, field_id, seg_offsets, count, *dynamic_field_names);
     }
     return segment->bulk_subscript(op_ctx, field_id, seg_offsets, count);
+}
+
+FieldDataPtr
+BulkSubscriptWithSnapshot(
+    const SegmentInternalInterface* segment,
+    const std::shared_ptr<const SegmentReadSnapshot>& read_snapshot,
+    milvus::OpContext* op_ctx,
+    FieldId fieldId,
+    DataType dataType,
+    const int64_t* seg_offsets,
+    int64_t count,
+    TargetBitmap& valid_view) {
+    auto* sealed = dynamic_cast<const ChunkedSegmentSealedImpl*>(segment);
+    auto state = sealed
+                     ? ChunkedSegmentSealedImpl::ToPublishedState(read_snapshot)
+                     : nullptr;
+    bool field_exists = state ? state->fields->has_field(fieldId)
+                              : segment->is_field_exist(fieldId);
+    if (!field_exists) {
+        valid_view.reset();
+        return InitScalarFieldDataWithLength(dataType, count);
+    }
+    auto read = [&](void* output) {
+        if (state) {
+            sealed->bulk_subscript_from_state(state,
+                                              op_ctx,
+                                              fieldId,
+                                              dataType,
+                                              seg_offsets,
+                                              count,
+                                              output,
+                                              valid_view,
+                                              true);
+        } else {
+            segment->bulk_subscript(op_ctx,
+                                    fieldId,
+                                    dataType,
+                                    seg_offsets,
+                                    count,
+                                    output,
+                                    valid_view,
+                                    true);
+        }
+    };
+    // ProjectNode's typed path supports primitive and STRING/VARCHAR/TEXT fields,
+    // including TIMESTAMPTZ; JSON, GEOMETRY and ARRAY are not supported here.
+    FieldDataPtr ret = nullptr;
+    switch (dataType) {
+        case milvus::DataType::BOOL: {
+            FixedVector<bool> vec(count);
+            read(vec.data());
+            ret = std::make_shared<FieldDataImpl<bool, true>>(
+                1, dataType, false, std::move(vec));
+            break;
+        }
+        case milvus::DataType::INT8: {
+            FixedVector<int8_t> vec(count);
+            read(vec.data());
+            ret = std::make_shared<FieldDataImpl<int8_t, true>>(
+                1, dataType, false, std::move(vec));
+            break;
+        }
+        case milvus::DataType::INT16: {
+            FixedVector<int16_t> vec(count);
+            read(vec.data());
+            ret = std::make_shared<FieldDataImpl<int16_t, true>>(
+                1, dataType, false, std::move(vec));
+            break;
+        }
+        case milvus::DataType::INT32: {
+            FixedVector<int32_t> vec(count);
+            read(vec.data());
+            ret = std::make_shared<FieldDataImpl<int32_t, true>>(
+                1, dataType, false, std::move(vec));
+            break;
+        }
+        case milvus::DataType::TIMESTAMPTZ:
+        case milvus::DataType::INT64: {
+            FixedVector<int64_t> vec(count);
+            read(vec.data());
+            ret = std::make_shared<FieldDataImpl<int64_t, true>>(
+                1, dataType, false, std::move(vec));
+            break;
+        }
+        case milvus::DataType::FLOAT: {
+            FixedVector<float> vec(count);
+            read(vec.data());
+            ret = std::make_shared<FieldDataImpl<float, true>>(
+                1, dataType, false, std::move(vec));
+            break;
+        }
+        case milvus::DataType::DOUBLE: {
+            FixedVector<double> vec(count);
+            read(vec.data());
+            ret = std::make_shared<FieldDataImpl<double, true>>(
+                1, dataType, false, std::move(vec));
+            break;
+        }
+        case milvus::DataType::STRING:
+        case milvus::DataType::VARCHAR:
+        case milvus::DataType::TEXT: {
+            FixedVector<std::string> vec(count);
+            read(vec.data());
+            ret = std::make_shared<FieldDataImpl<std::string, true>>(
+                1, dataType, false, std::move(vec));
+            break;
+        }
+        default: {
+            // The only caller is ProjectNode. dataType comes from the
+            // internally constructed projection schema, so reaching an
+            // unsupported type here is an execution capability / plan
+            // contract failure, not invalid caller data.
+            ThrowInfo(UnexpectedError,
+                      fmt::format("unsupported data type {}", dataType));
+        }
+    }
+
+    return ret;
 }
 
 std::shared_ptr<const ChunkedSegmentSealedImpl::RuntimeResourceState>
@@ -2924,14 +3044,15 @@ ChunkedSegmentSealedImpl::LoadColumnGroups(
         tasks.size(),
         cg_field_ids.size());
 
-    auto& pool = ThreadPools::GetExecutor(milvus::ThreadPoolPriority::MIDDLE);
+    auto pool = ThreadPools::GetMiddleLoadExecutor(
+        op_ctx, segment_load_info.GetPriority());
     std::vector<folly::SemiFuture<folly::Unit>> load_group_futures;
     load_group_futures.reserve(tasks.size());
     for (auto& task : tasks) {
         const auto submitted = milvus::monitor::QueryStageClock::now();
         auto future =
             folly::via(
-                &pool,
+                pool.get(),
                 [this,
                  submitted,
                  column_groups,
@@ -3470,7 +3591,7 @@ ChunkedSegmentSealedImpl::load_column_group_data_internal(
                 packing.force_one_row_group_per_cell,
                 std::move(packing.skip_metrics_by_field));
         auto chunked_column_group =
-            std::make_shared<ChunkedColumnGroup>(std::move(translator));
+            std::make_shared<ChunkedColumnGroup>(std::move(translator), op_ctx);
 
         for (const auto& field_id : milvus_field_ids) {
             const auto& field_meta = field_metas.at(field_id);
@@ -5625,8 +5746,105 @@ ChunkedSegmentSealedImpl::bulk_subscript(milvus::OpContext* op_ctx,
                                          void* data,
                                          TargetBitmap& valid_map,
                                          bool small_int_raw_type) const {
-    auto snapshot = CapturePublishedState();
+    bulk_subscript_from_state(CapturePublishedState(),
+                              op_ctx,
+                              field_id,
+                              data_type,
+                              seg_offsets,
+                              count,
+                              data,
+                              valid_map,
+                              small_int_raw_type);
+}
+
+void
+ChunkedSegmentSealedImpl::bulk_subscript_from_state(
+    const std::shared_ptr<const PublishedSegmentState>& snapshot,
+    milvus::OpContext* op_ctx,
+    FieldId field_id,
+    DataType data_type,
+    const int64_t* seg_offsets,
+    int64_t count,
+    void* data,
+    TargetBitmap& valid_map,
+    bool small_int_raw_type) const {
+    if (count == 0) {
+        return;
+    }
     auto& field_meta = snapshot->fields->operator[](field_id);
+    bool use_field_data =
+        SegcoreConfig::default_config()
+            .get_prefer_field_data_when_index_has_raw_data() &&
+        HasFieldDataFromState(*snapshot, field_id);
+    if (!use_field_data) {
+        auto reader =
+            CreateScalarValueReaderFromState(*snapshot, op_ctx, field_id);
+        if (reader) {
+            auto gather = [&]<typename Input,
+                              typename Output = index::owned_t<Input>>() {
+                auto* values =
+                    dynamic_cast<const index::IScalarValueReader<Input>*>(
+                        reader.get());
+                AssertInfo(values != nullptr,
+                           "index reader for field {} does not support value "
+                           "lookup",
+                           field_id.get());
+                auto* output = static_cast<Output*>(data);
+                valid_map.reset();
+                values->Gather(seg_offsets,
+                               count,
+                               [&](int64_t i, const Input* value, bool valid) {
+                                   valid_map.set(i, valid);
+                                   if (valid) {
+                                       AssertInfo(value != nullptr,
+                                                  "index reader returned a "
+                                                  "null value for valid row {}",
+                                                  i);
+                                       output[i] = *value;
+                                   }
+                               });
+            };
+            switch (data_type) {
+                case DataType::BOOL:
+                    gather.operator()<bool>();
+                    return;
+                case DataType::INT8:
+                    if (small_int_raw_type) {
+                        gather.operator()<int8_t>();
+                    } else {
+                        gather.operator()<int8_t, int32_t>();
+                    }
+                    return;
+                case DataType::INT16:
+                    if (small_int_raw_type) {
+                        gather.operator()<int16_t>();
+                    } else {
+                        gather.operator()<int16_t, int32_t>();
+                    }
+                    return;
+                case DataType::INT32:
+                    gather.operator()<int32_t>();
+                    return;
+                case DataType::TIMESTAMPTZ:
+                case DataType::INT64:
+                    gather.operator()<int64_t>();
+                    return;
+                case DataType::FLOAT:
+                    gather.operator()<float>();
+                    return;
+                case DataType::DOUBLE:
+                    gather.operator()<double>();
+                    return;
+                case DataType::STRING:
+                case DataType::VARCHAR:
+                case DataType::TEXT:
+                    gather.operator()<std::string_view>();
+                    return;
+                default:
+                    break;
+            }
+        }
+    }
     // Keep a shared column owner from the captured runtime instead of reading
     // through a mutable live map.
     // we have to clone the shared pointer, to make sure it won't get released
@@ -6022,9 +6240,11 @@ ChunkedSegmentSealedImpl::CreateTextIndexWithSchema(
                "text index field {} has negative row count",
                field_id.get());
     const auto declared_row_count = static_cast<size_t>(row_count);
+    const bool elements = field_meta.uses_element_text_domain();
+    size_t document_count = elements ? 0 : declared_row_count;
     index::TextIndexBuildParams params{
         .field_name = unique_id,
-        .value_type = field_meta.get_data_type(),
+        .value_type = elements ? DataType::VARCHAR : field_meta.get_data_type(),
         .analyzer_name = "milvus_tokenizer",
         .analyzer_params = field_meta.get_analyzer_params(),
         .tantivy_index_version = index::TANTIVY_INDEX_LATEST_VERSION,
@@ -6042,7 +6262,10 @@ ChunkedSegmentSealedImpl::CreateTextIndexWithSchema(
             // their current-source pins. Neither policy retains old batches.
             const auto scan_options = ScanOptions::ForData(
                 0,
-                TargetType::StringView,
+                elements ? (field_meta.is_native_list_array()
+                                ? TargetType::ArrayValueView
+                                : TargetType::ArrayView)
+                         : TargetType::StringView,
                 dynamic_cast<const ChunkedColumnBase*>(column.get()) != nullptr
                     ? ScanPinPolicy::AllCells
                     : ScanPinPolicy::CursorOwned);
@@ -6051,7 +6274,43 @@ ChunkedSegmentSealedImpl::CreateTextIndexWithSchema(
                               id_,
                               field_id.get(),
                               "ChunkedSegmentSealedImpl::CreateTextIndex()");
-            if (field_meta.get_data_type() == DataType::TEXT) {
+            if (elements) {
+                auto cursor = column->Scan(op_ctx, scan_options);
+                AssertInfo(cursor != nullptr,
+                           "struct text scan is unsupported");
+                ScanBatch batch;
+                StructTextValues documents;
+                size_t rows = 0;
+                while (cursor->Next(kTextLobIndexBuildBatchSize,
+                                    ScanReadMode::DataAndValidity,
+                                    &batch)) {
+                    CheckCancellation(
+                        op_ctx, id_, field_id.get(), "build struct text index");
+                    AssertInfo(batch.row_id_start == rows && batch.size > 0 &&
+                                   batch.size <= declared_row_count - rows,
+                               "invalid struct text scan range");
+                    documents.Clear();
+                    for (int64_t i = 0; i < batch.size; ++i) {
+                        if (batch.validity && !batch.validity[i]) {
+                            continue;
+                        }
+                        if (field_meta.is_native_list_array()) {
+                            documents.Append(
+                                batch.values.data_as<ArrayValueView>()[i]);
+                        } else {
+                            documents.Append(
+                                batch.values.data_as<ArrayView>()[i]);
+                        }
+                    }
+                    builder.AddBatch(
+                        {documents.values,
+                         ValidityView::FromExpanded(documents.Validity())});
+                    document_count += documents.values.size();
+                    rows += batch.size;
+                }
+                AssertInfo(rows == declared_row_count,
+                           "incomplete struct text scan");
+            } else if (field_meta.get_data_type() == DataType::TEXT) {
                 const auto* path_map = &target_runtime->text_lob_paths;
                 auto it = path_map->find(field_id);
                 AssertInfo(it != path_map->end(),
@@ -6232,24 +6491,34 @@ ChunkedSegmentSealedImpl::CreateTextIndexWithSchema(
             AssertInfo(value_reader != nullptr,
                        "failed to create text index, field index cannot be "
                        "converted to a string value reader");
-            AssertInfo(index_reader->CoordDomain() == index::Domain::Row &&
-                           index_reader->Count() == row_count,
-                       "text source index for field {} has row domain/count "
-                       "mismatch: expected {}, got {}",
-                       field_id.get(),
-                       row_count,
-                       index_reader->Count());
+            if (elements) {
+                const auto it =
+                    target_runtime->struct_element_offsets_map.find(field_id);
+                AssertInfo(
+                    it != target_runtime->struct_element_offsets_map.end(),
+                    "missing struct element offsets");
+                document_count = it->second->GetTotalElementCount();
+            }
+            AssertInfo(
+                index_reader->CoordDomain() == (elements
+                                                    ? index::Domain::Element
+                                                    : index::Domain::Row) &&
+                    index_reader->Count() == document_count,
+                "text source index for field {} has unexpected coordinates "
+                "or document count: expected {}, got {}",
+                field_id.get(),
+                document_count,
+                index_reader->Count());
 
             std::vector<int64_t> offsets(kTextLobIndexBuildBatchSize);
             std::vector<std::string> values(kTextLobIndexBuildBatchSize);
             std::vector<std::string_view> views(kTextLobIndexBuildBatchSize);
             FixedVector<bool> validity(kTextLobIndexBuildBatchSize, false);
             std::vector<uint8_t> seen(kTextLobIndexBuildBatchSize, 0);
-            for (size_t batch_start = 0; batch_start < declared_row_count;
+            for (size_t batch_start = 0; batch_start < document_count;
                  batch_start += kTextLobIndexBuildBatchSize) {
-                const auto batch_size =
-                    std::min(kTextLobIndexBuildBatchSize,
-                             declared_row_count - batch_start);
+                const auto batch_size = std::min(kTextLobIndexBuildBatchSize,
+                                                 document_count - batch_start);
                 for (size_t i = 0; i < batch_size; ++i) {
                     offsets[i] = static_cast<int64_t>(batch_start + i);
                     values[i].clear();
@@ -6272,11 +6541,14 @@ ChunkedSegmentSealedImpl::CreateTextIndexWithSchema(
                                    "text gather produced output {} twice",
                                    i);
                         seen[pos] = 1;
-                        AssertInfo(valid || field_meta.is_nullable(),
-                                   "non-nullable text field {} produced a "
-                                   "null row at offset {}",
-                                   field_id.get(),
-                                   offsets[pos]);
+                        AssertInfo(
+                            valid ||
+                                (elements ? field_meta.is_element_nullable()
+                                          : field_meta.is_nullable()),
+                            "non-nullable text field {} produced a "
+                            "null row at offset {}",
+                            field_id.get(),
+                            offsets[pos]);
                         validity[pos] = valid;
                         if (valid) {
                             AssertInfo(
@@ -6294,7 +6566,8 @@ ChunkedSegmentSealedImpl::CreateTextIndexWithSchema(
                 }
                 builder.AddBatch(index::ScalarBuildBatch<std::string_view>{
                     std::span<const std::string_view>(views.data(), batch_size),
-                    field_meta.is_nullable()
+                    (elements ? field_meta.is_element_nullable()
+                              : field_meta.is_nullable())
                         ? ValidityView::FromExpanded(validity.data())
                         : ValidityView{}});
                 CheckCancellation(
@@ -6312,12 +6585,13 @@ ChunkedSegmentSealedImpl::CreateTextIndexWithSchema(
                       field_id.get(),
                       "ChunkedSegmentSealedImpl::CreateTextIndex()");
 
-    auto artifact = std::move(builder).Finish(declared_row_count);
+    auto artifact = std::move(builder).Finish(document_count);
     auto storage = std::move(*artifact).IntoStorage();
-    const index::IndexMetadata metadata{index::ReaderCaps{.text_match = true},
-                                        index::Domain::Row,
-                                        storage->value_type_,
-                                        storage->count_};
+    const index::IndexMetadata metadata{
+        index::ReaderCaps{.text_match = true, .nested = elements},
+        elements ? index::Domain::Element : index::Domain::Row,
+        storage->value_type_,
+        storage->count_};
     auto load_info = CaptureLoadInfoSnapshot();
     auto translator = std::make_unique<CompletedTextStorageTranslator>(
         std::move(storage),
@@ -6583,7 +6857,8 @@ ChunkedSegmentSealedImpl::LoadBatchJsonKeyIndexes(
     const SegmentLoadInfo& segment_load_info,
     const SealedFieldLayoutPtr& schema_snapshot,
     StagedStateCommitter& committer) {
-    auto& pool = ThreadPools::GetExecutor(milvus::ThreadPoolPriority::MIDDLE);
+    auto pool = ThreadPools::GetMiddleLoadExecutor(
+        op_ctx, segment_load_info.GetPriority());
     std::vector<folly::SemiFuture<folly::Unit>> load_index_futures;
     load_index_futures.reserve(infos.size());
     auto futures_guard = folly::makeGuard(
@@ -6595,7 +6870,7 @@ ChunkedSegmentSealedImpl::LoadBatchJsonKeyIndexes(
                    field_id.get());
         auto future =
             folly::via(
-                &pool,
+                pool.get(),
                 [this,
                  op_ctx,
                  field_id = field_id,
@@ -7027,6 +7302,45 @@ ChunkedSegmentSealedImpl::bulk_subscript(milvus::OpContext* op_ctx,
         CapturePublishedState(), op_ctx, field_id, seg_offsets, count);
 }
 
+index::IIndexReaderBasePtr
+ChunkedSegmentSealedImpl::CreateScalarValueReaderFromState(
+    const PublishedSegmentState& state,
+    milvus::OpContext* op_ctx,
+    FieldId field_id) const {
+    if (!IndexHasRawDataFromState(state, field_id)) {
+        return nullptr;
+    }
+    AssertInfo(state.runtime != nullptr,
+               "field {} index has raw data but runtime is missing",
+               field_id.get());
+    // Select from one runtime generation, excluding text and JSON-path indexes.
+    std::optional<IndexKey> value_key;
+    auto capability =
+        state.runtime->indexes.ResolveCapability(op_ctx, field_id);
+    for (const auto& entry : capability.entries()) {
+        if (!entry.caps.value_lookup || is_vector_entry(entry) ||
+            is_text_entry(entry) ||
+            entry.json_cast_type.data_type() !=
+                JsonCastType::DataType::UNKNOWN) {
+            continue;
+        }
+        value_key = entry.key;
+        if (entry.caps.cheap_value_lookup) {
+            break;
+        }
+    }
+    AssertInfo(value_key.has_value(),
+               "field {} index has raw data but no scalar value reader is "
+               "available",
+               field_id.get());
+    auto reader = state.runtime->indexes.CreateIndexReader(op_ctx, *value_key);
+    AssertInfo(reader != nullptr,
+               "field {} index has raw data but failed to create a scalar "
+               "value reader",
+               field_id.get());
+    return reader;
+}
+
 std::unique_ptr<DataArray>
 ChunkedSegmentSealedImpl::bulk_subscript_from_state(
     const std::shared_ptr<const PublishedSegmentState>& snapshot,
@@ -7068,34 +7382,12 @@ ChunkedSegmentSealedImpl::bulk_subscript_from_state(
 
     if (!IsVectorDataType(field_meta.get_data_type())) {
         // === Scalar field ===
-        if (!use_field_data && IndexHasRawDataFromState(*snapshot, field_id) &&
-            snapshot->runtime != nullptr) {
-            // Select and pin from the same published runtime generation. Text
-            // match and JSON-path indexes can coexist with the ordinary scalar
-            // value index but are not raw-value retrieval candidates.
-            std::optional<IndexKey> value_key;
-            auto capability =
-                snapshot->runtime->indexes.ResolveCapability(op_ctx, field_id);
-            for (const auto& entry : capability.entries()) {
-                if (!entry.caps.value_lookup || is_vector_entry(entry) ||
-                    is_text_entry(entry) ||
-                    entry.json_cast_type.data_type() !=
-                        JsonCastType::DataType::UNKNOWN) {
-                    continue;
-                }
-                value_key = entry.key;
-                if (entry.caps.cheap_value_lookup) {
-                    break;
-                }
-            }
-            if (value_key.has_value()) {
-                auto index_reader =
-                    snapshot->runtime->indexes.CreateIndexReader(op_ctx,
-                                                                 *value_key);
-                if (index_reader) {
-                    return ReverseDataFromIndex(
-                        index_reader.get(), seg_offsets, count, field_meta);
-                }
+        if (!use_field_data) {
+            auto reader =
+                CreateScalarValueReaderFromState(*snapshot, op_ctx, field_id);
+            if (reader) {
+                return ReverseDataFromIndex(
+                    reader.get(), seg_offsets, count, field_meta);
             }
         }
         return get_raw_data_from_state(
@@ -8426,20 +8718,23 @@ ChunkedSegmentSealedImpl::PrepareLoadDiffForReopen(
     }
 
     // Index batches have resolved capabilities, including prepared requests.
-    std::unordered_set<FieldId> index_raw_fields;
+    std::unordered_set<FieldId> skip_raw_fields;
     if (!diff.binlogs_to_load.empty() || !diff.binlogs_to_replace.empty()) {
         std::unordered_set<FieldId> binlogs_replaced_fields;
         for (const auto& [field_ids, _] : diff.binlogs_to_replace) {
             binlogs_replaced_fields.insert(field_ids.begin(), field_ids.end());
         }
         const auto& staged = *committer.staged_state();
-        index_raw_fields.reserve(schema_snapshot->get_field_ids().size());
+        skip_raw_fields.reserve(schema_snapshot->get_field_ids().size());
         for (const auto field : schema_snapshot->get_field_ids()) {
             const bool pending_drop = diff.indexes_to_drop.contains(field) &&
                                       !diff.indexes_to_load.contains(field) &&
                                       !diff.indexes_to_replace.contains(field);
+            const bool has_bm25_index =
+                get_bit_if_present(staged.index_ready_bitset, field) &&
+                schema_snapshot->IsBM25FunctionOutput(field);
             if (SystemProperty::Instance().IsSystem(field) || pending_drop ||
-                !HasIndexRawDataFromState(staged, field)) {
+                !(HasIndexRawDataFromState(staged, field) || has_bm25_index)) {
                 continue;
             }
             // An interim index bound to the old column cannot skip its replacement.
@@ -8448,7 +8743,7 @@ ChunkedSegmentSealedImpl::PrepareLoadDiffForReopen(
                 !get_bit_if_present(staged.index_ready_bitset, field)) {
                 continue;
             }
-            index_raw_fields.insert(field);
+            skip_raw_fields.insert(field);
         }
     }
 
@@ -8631,7 +8926,7 @@ ChunkedSegmentSealedImpl::PrepareLoadDiffForReopen(
                            op_ctx,
                            false,
                            committer,
-                           index_raw_fields);
+                           skip_raw_fields);
     }
 
     CheckCancellation(op_ctx, id_, "ChunkedSegmentSealedImpl::ApplyLoadDiff()");
@@ -8643,7 +8938,7 @@ ChunkedSegmentSealedImpl::PrepareLoadDiffForReopen(
                            op_ctx,
                            true,
                            committer,
-                           index_raw_fields);
+                           skip_raw_fields);
     }
 
     std::unordered_set<FieldId> affected_fields;
@@ -9774,14 +10069,15 @@ ChunkedSegmentSealedImpl::LoadColumnGroups(
         tasks.emplace_back(std::move(task));
     }
 
-    auto& pool = ThreadPools::GetExecutor(milvus::ThreadPoolPriority::MIDDLE);
+    auto pool = ThreadPools::GetMiddleLoadExecutor(
+        op_ctx, segment_load_info.GetPriority());
     std::vector<folly::SemiFuture<folly::Unit>> load_group_futures;
     load_group_futures.reserve(tasks.size());
     for (auto& task : tasks) {
         const auto submitted = milvus::monitor::QueryStageClock::now();
         auto future =
             folly::via(
-                &pool,
+                pool.get(),
                 [this,
                  submitted,
                  column_groups,
@@ -10156,7 +10452,7 @@ ChunkedSegmentSealedImpl::LoadColumnGroup(
             /*enable_async_load=*/enable_async_load,
             std::move(struct_projections));
     const auto chunked_column_group =
-        std::make_shared<ChunkedColumnGroup>(std::move(translator));
+        std::make_shared<ChunkedColumnGroup>(std::move(translator), op_ctx);
 
     for (const auto& field_id : milvus_field_ids) {
         const auto& field_meta = field_metas.at(field_id);
@@ -10237,7 +10533,8 @@ ChunkedSegmentSealedImpl::LoadBatchTextIndexes(
     const SealedFieldLayoutPtr& schema_snapshot,
     const SegmentLoadInfo& segment_load_info,
     StagedStateCommitter& committer) {
-    auto& pool = ThreadPools::GetExecutor(milvus::ThreadPoolPriority::MIDDLE);
+    auto pool = ThreadPools::GetMiddleLoadExecutor(
+        op_ctx, segment_load_info.GetPriority());
     std::vector<folly::SemiFuture<folly::Unit>> load_index_futures;
     load_index_futures.reserve(text_indexes_to_load.size());
 
@@ -10247,7 +10544,7 @@ ChunkedSegmentSealedImpl::LoadBatchTextIndexes(
                    field_id.get());
         auto future =
             folly::via(
-                &pool,
+                pool.get(),
                 [this,
                  op_ctx,
                  field_id = field_id,
@@ -10296,9 +10593,15 @@ ChunkedSegmentSealedImpl::LoadBatchIndexes(
     StagedStateCommitter& committer) {
     milvus::monitor::QueryStageTimer batch_timer(
         milvus::monitor::QueryStage::LoadIndexesBatch);
-    auto& pool = ThreadPools::GetExecutor(milvus::ThreadPoolPriority::MIDDLE);
     std::vector<folly::SemiFuture<folly::Unit>> load_index_futures;
-    load_index_futures.reserve(field_id_to_index_info.size());
+    size_t index_count = 0;
+    for (const auto& [field_id, indexes] : field_id_to_index_info) {
+        index_count += indexes.size();
+    }
+    load_index_futures.reserve(index_count);
+    // Submitted tasks borrow batch metadata and the caller's committer.
+    auto futures_guard = folly::makeGuard(
+        [&load_index_futures]() { storage::DrainFutures(load_index_futures); });
 
     for (auto& pair : field_id_to_index_info) {
         auto field_id = pair.first;
@@ -10309,9 +10612,16 @@ ChunkedSegmentSealedImpl::LoadBatchIndexes(
         for (auto& load_index_info : index_infos) {
             auto* load_index_info_ptr = &load_index_info;
             const auto submitted = milvus::monitor::QueryStageClock::now();
+            const auto priority_it =
+                load_index_info.index_params.find(LOAD_PRIORITY);
+            auto pool = ThreadPools::GetMiddleLoadExecutor(
+                op_ctx,
+                priority_it == load_index_info.index_params.end()
+                    ? proto::common::LoadPriority::HIGH
+                    : PriorityForLoad(priority_it->second));
             auto future =
                 folly::via(
-                    &pool,
+                    pool.get(),
                     [this,
                      submitted,
                      trace_ctx,
@@ -10379,7 +10689,7 @@ ChunkedSegmentSealedImpl::LoadBatchFieldData(
     milvus::OpContext* op_ctx,
     bool is_replace,
     StagedStateCommitter& committer,
-    const std::unordered_set<FieldId>& index_raw_fields) {
+    const std::unordered_set<FieldId>& skip_raw_fields) {
     LOG_INFO("Loading field binlog for {} fields in segment {}",
              field_binlog_to_load.size(),
              id_);
@@ -10407,7 +10717,7 @@ ChunkedSegmentSealedImpl::LoadBatchFieldData(
                        field_id.get());
         }
 
-        bool index_has_raw_data = true;
+        bool skip_group_raw_data = true;
         bool has_mmap_setting = false;
         bool mmap_enabled = false;
         bool is_vector = false;
@@ -10428,8 +10738,8 @@ ChunkedSegmentSealedImpl::LoadBatchFieldData(
             has_mmap_setting = has_mmap_setting || field_has_setting;
             mmap_enabled = mmap_enabled || field_mmap_enabled;
 
-            index_has_raw_data =
-                index_has_raw_data && index_raw_fields.contains(child_field_id);
+            skip_group_raw_data =
+                skip_group_raw_data && skip_raw_fields.contains(child_field_id);
 
             AccumulateWarmupPolicyForGroup(
                 resolve_field_data_warmup_policy(
@@ -10438,14 +10748,9 @@ ChunkedSegmentSealedImpl::LoadBatchFieldData(
         }
 
         auto group_id = field_binlog.fieldid();
-        // Normally we skip loading field data when the index already carries
-        // raw data, but prefer_field_data_when_index_has_raw_data opts into
-        // keeping both resident so retrieve can read the column directly.
-        if (index_has_raw_data && !prefer_field_data) {
+        if (skip_group_raw_data && !prefer_field_data) {
             LOG_INFO(
-                "Skip loading fielddata for segment {} group {} because "
-                "index "
-                "has raw data",
+                "Indexes allow skipping raw field data for segment {} group {}",
                 id_,
                 group_id);
             continue;
@@ -10491,7 +10796,8 @@ ChunkedSegmentSealedImpl::LoadBatchFieldData(
         field_data_to_load.emplace_back(group_id, load_field_data_info);
     }
 
-    auto& pool = ThreadPools::GetExecutor(milvus::ThreadPoolPriority::MIDDLE);
+    auto pool = ThreadPools::GetMiddleLoadExecutor(
+        op_ctx, segment_load_info.GetPriority());
     std::vector<folly::SemiFuture<folly::Unit>> load_field_futures;
     load_field_futures.reserve(field_data_to_load.size());
 
@@ -10500,7 +10806,7 @@ ChunkedSegmentSealedImpl::LoadBatchFieldData(
         const auto field_data = load_field_data_info;
         const auto captured_field_id = field_id;
         auto future =
-            folly::via(&pool,
+            folly::via(pool.get(),
                        [this,
                         field_data,
                         captured_field_id,

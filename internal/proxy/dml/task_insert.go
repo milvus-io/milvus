@@ -237,6 +237,9 @@ func (it *InsertTask) PreExecute(ctx context.Context) error {
 	}
 	it.schema = schema.CollectionSchema
 	it.schemaVersion = schema.Version
+	if err := common.CheckNamespaceUnsupported(it.insertMsg.Namespace); err != nil {
+		return err
+	}
 	if err := dql.ValidateTextStorageV3Enabled(it.schema); err != nil {
 		return err
 	}
@@ -297,11 +300,6 @@ func (it *InsertTask) PreExecute(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-	}
-
-	err = addNamespaceData(it.schema, it.insertMsg)
-	if err != nil {
-		return err
 	}
 
 	err = checkAndFlattenStructFieldData(it.schema, it.insertMsg)

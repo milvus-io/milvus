@@ -178,7 +178,7 @@ func TestBuildGrowingInsertData_PersistsWALTimetick(t *testing.T) {
 	insert := buildCrashTestInsertMessage(t, vchannel, collectionID, partitionID, segmentID, 999, timeTick)
 	pack := crashTestPack(collectionID, partitionID, segmentID, vchannel, timeTick, schema, insert)
 
-	insertData, _, err := buildGrowingInsertData(schema, pack)
+	insertData, _, err := buildGrowingInsertData(t.Context(), schema, pack)
 	require.NoError(t, err)
 	require.Len(t, insertData, 1)
 

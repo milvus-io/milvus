@@ -6,7 +6,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 
-	"github.com/milvus-io/milvus/internal/util/sessionutil"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/service/resolver"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
@@ -32,7 +32,6 @@ func newWatcher() *watcher {
 // watcher is the watcher for assignment discovery.
 type watcher struct {
 	cond                    *syncutil.ContextCond
-	sessions                map[int64]*sessionutil.SessionRaw
 	routes                  *types.VersionedStreamingNodeAssignments
 	highestTerm             map[string]int64
 	lastVersionedAssignment types.VersionedStreamingNodeAssignments
@@ -101,14 +100,12 @@ func (w *watcher) Update(assignments types.VersionedStreamingNodeAssignments) {
 	w.cond.LockAndBroadcast()
 	if assignments.Version.GT(w.lastVersionedAssignment.Version) {
 		w.lastVersionedAssignment = assignments
-		w.refreshRoutes()
 	}
 	w.cond.L.Unlock()
 }
 
-func (w *watcher) updateSessions(sessions map[int64]*sessionutil.SessionRaw) {
+func (w *watcher) updateSessions(state resolver.VersionedState) {
 	w.cond.LockAndBroadcast()
 	defer w.cond.L.Unlock()
-	w.sessions = sessions
-	w.refreshRoutes()
+	w.routes = sessionAssignments(state, w.highestTerm)
 }

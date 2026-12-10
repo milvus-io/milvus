@@ -15,6 +15,7 @@
 // limitations under the License.
 
 #include "segcore/indexing/TextMatchIndexLoader.h"
+#include "common/Utils.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -23,7 +24,7 @@
 #include <utility>
 #include "folly/ScopeGuard.h"
 #include "folly/coro/BlockingWait.h"
-#include "storage/AsyncLoadExecutor.h"
+#include "storage/LoadScheduling.h"
 
 #include "common/Consts.h"
 #include "common/EasyAssert.h"
@@ -41,6 +42,7 @@
 #include "log/Log.h"
 #include "segcore/CacheMetricAttribution.h"
 #include "segcore/Utils.h"
+#include "storage/ThreadPools.h"
 #include "storage/artifact/FileSource.h"
 #include "storage/artifact/LoadOptions.h"
 
@@ -93,15 +95,27 @@ TextMatchIndexLoader::TextMatchIndexLoader(
             std::nullopt,
             milvus::segcore::MetricAttributionFromShard(load_info_.shard)) {
     milvus::index::IndexFamily family = milvus::index::families::kText;
-    const auto value_type = static_cast<DataType>(
-        file_manager_context_.fieldDataMeta.field_schema.data_type());
+    const auto& schema = file_manager_context_.fieldDataMeta.field_schema;
+    const bool elements =
+        schema.data_type() == proto::schema::DataType::Array &&
+        schema.element_type() == proto::schema::DataType::VarChar &&
+        IsStructSubField(schema.name());
+    const auto value_type = elements
+                                ? DataType::VARCHAR
+                                : static_cast<DataType>(schema.data_type());
     AssertInfo(IsStringDataType(value_type),
                "text index requires a string field type");
-    config_[INDEX_NUM_ROWS_KEY] = load_info_.num_rows;
+    // The segment row count cannot validate the cardinality of an element index.
+    // Its reader obtains the document count from the persisted Tantivy index.
+    if (elements) {
+        config_.erase(INDEX_NUM_ROWS_KEY);
+    } else {
+        config_[INDEX_NUM_ROWS_KEY] = load_info_.num_rows;
+    }
     config_["field_type"] = static_cast<int32_t>(value_type);
     config_["value_type"] = static_cast<int32_t>(value_type);
-    config_["nested"] = false;
-    config_["is_nested"] = false;
+    config_["nested"] = elements;
+    config_["is_nested"] = elements;
     config_["analyzer_name"] = "milvus_tokenizer";
     config_["analyzer_params"] = load_info_.analyzer_params;
     config_[milvus::index::ENABLE_MMAP] = load_info_.enable_mmap;
@@ -163,11 +177,10 @@ TextMatchIndexLoader::TextMatchIndexLoader(
         };
         file_load_resource_request_ =
             folly::coro::blockingWait(folly::coro::co_withExecutor(
-                storage::ResolveAsyncLoadExecutor(
+                storage::ResolveLoadExecutor(
                     {},
-                    metadata_ctx.ctx.runtime_load_priority.value_or(0) != 0
-                        ? proto::common::LoadPriority::LOW
-                        : proto::common::LoadPriority::HIGH),
+                    &metadata_ctx.ctx,
+                    milvus::ResolveLoadPriority(&metadata_ctx.ctx)),
                 inspect()));
         if (meta_.cache_warmup_policy ==
             CacheWarmupPolicy::CacheWarmupPolicy_Disable) {

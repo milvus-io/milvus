@@ -8,23 +8,18 @@ packages:
   github.com/milvus-io/milvus/pkg/v3/kv:
     interfaces:
       MetaKv:
-      WatchKV:
   github.com/milvus-io/milvus/pkg/v3/streaming/util/message:
     interfaces:
       MessageID:
       ImmutableMessage:
       ImmutableTxnMessage:
       MutableMessage:
-      BroadcastMutableMessage:
   github.com/milvus-io/milvus/pkg/v3/streaming/walimpls:
     interfaces:
       OpenerBuilderImpls:
       OpenerImpls:
       ScannerImpls:
       WALImpls:
-      Interceptor:
-      InterceptorWithReady:
-      InterceptorBuilder:
   github.com/milvus-io/milvus/pkg/v3/streaming/util/types:
     interfaces:
       AssignmentDiscoverWatcher:
@@ -43,9 +38,7 @@ packages:
       StreamingNodeHandlerServiceClient:
       StreamingNodeHandlerService_ConsumeClient:
       StreamingNodeHandlerService_ProduceClient:
-      StreamingCoordBroadcastService_WatchServer:
       StreamingCoordBroadcastServiceClient:
-      StreamingCoordBroadcastService_WatchClient:
   github.com/milvus-io/milvus-proto/go-api/v3/hook:
     interfaces:
       Cipher:

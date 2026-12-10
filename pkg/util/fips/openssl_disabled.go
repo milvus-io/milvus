@@ -18,6 +18,9 @@
 
 package fips
 
+// Enabled reports whether Milvus was built with MILVUS_FIPS_ENABLED=ON.
+const Enabled = false
+
 // MaybeEnableOpenSSLFIPS reports false: this is not a MILVUS_FIPS_ENABLED=ON build.
 func MaybeEnableOpenSSLFIPS() bool {
 	return false

@@ -1,6 +1,6 @@
 # Shard Management
 
-The Shard interceptor manages per-PChannel collection/partition/segment in-memory metadata and assigns each incoming DML message to a growing segment. All state is purely in-memory, should always keep consistent with underlying-WAL; on WAL open, it is recovered from the [RecoveryStorage](recovery-storage.md) snapshot.
+The Shard interceptor manages per-PChannel collection/partition/segment in-memory metadata and assigns incoming row writes to growing segments. All state is purely in-memory, should always keep consistent with underlying-WAL; on WAL open, it is recovered from the [RecoveryStorage](recovery-storage.md) snapshot.
 
 See [Collection Messages](../message/message-semantic-collection.md) for per-message semantics and the messages handled by this interceptor.
 
@@ -13,7 +13,56 @@ mask semantics. `collection.on.truncating` remains coordinator/DataCoord state.
 The CreateSegment append interceptor sets the encoding SchemaVersion and applies
 the schema's storage format requirements while holding the VChannel lock.
 An asynchronous allocation started before a schema DDL therefore uses the
-schema in effect when its CreateSegment enters the WAL.
+schema in effect when its CreateSegment enters the WAL. During writer handoff,
+Seal wakes inserts waiting for a growing segment. The writer drains appends
+already in the physical WAL before withdrawing its advertisement.
+
+## Upsert assignment
+
+Insert V2 and Upsert carry a partition table for one collection/VChannel and
+share nested InsertRows. Legacy Insert v0/V1 keeps its existing path. Schema mismatch is checked
+before schema-dependent content checks. Shard admission checks ownership,
+namespace support, compound body shape, and CAS proof shape; producers validate
+ordinary column values. Function preparation retains its existing append path.
+
+Single-target and batch assignment use the same selection and accounting path.
+All target partitions must be ready before any rows or bytes are charged.
+Ack references precede batch accounting and capacity-triggered sealing; accounting
+failure releases them. A later target requiring redo leaves no charged prefix.
+Per-partition binary size covers only that partition's inserted rows, PKs, and
+RowIDs. The receiver supplies local segment IDs, including for CDC writes.
+
+Producers construct ordinary, persisted, replicable business-VChannel messages.
+There is no separate Upsert flags validator. Ordinary CChannel messages skip
+shard effects; the existing PChannel-level exception remains.
+See [Unified Insert and Upsert WAL format](../../../design-docs/design_docs/wal/upsert_message.md).
+
+The shard interceptor writes assigned segment IDs into the header after successful batch assignment. Flush and schema operations write the complete local segment list, including an empty list. The WAL adaptor chunks oversized headers together with the body.
+
+## Primary key index write path
+
+When `InterceptorBuildParam.PKIndexLookup` is non-nil, the shard builder
+installs `InterceptorBuildParam.PKIndexGuard` to resolve per-vchannel
+`dedup.Decider` instances on the write path.
+
+- Transactional `Insert`/`Upsert` and legacy `Insert V1` are rejected as
+  unrecoverable on pkindex-enabled vchannels; intra-batch duplicate primary keys
+  are rejected with `InvalidArgument`.
+- In `handleInsertOrUpsert`, after sizing and before `AssignSegments`,
+  `buildUpsertWithCompanionDeletes` attaches companion delete PKs decided during
+  `PKIndexGuard.Acquire` by calling `message.WithUpsertDeleteEffects` without
+  mutating the original `msg`: `Insert V2` becomes a new `Upsert V2` while
+  keeping field-1 `InsertRows` bytes untouched, and `Upsert V2` appends only
+  keys not already covered by an existing `AllPartitions` delete effect
+  (preserving partition-scoped delete effects and `PartialUpdateCas`).
+  `WithUpsertDeleteEffects` also returns the normalized delete-effect byte size
+  directly, avoiding redundant projection scans.
+- Because the original `msg` is never mutated, any error or `ErrRedo` simply
+  discards the derived message. On dispatch, `shard` records the derived
+  message via `utility.SetAppendResultMessage(ctx, outMsg)` so `timetick`
+  consumes it (`utility.TakeAppendResultMessage`) for `IntoImmutableMessage`
+  (WAB / `QueryMVCC.Publish`), `MVCCManager.UpdateMVCC`, and append metrics.
+  See [Primary Key Index Write Path](../../../design-docs/design_docs/primary-key-index/write-path.md).
 
 ## Seal Policies
 
@@ -37,3 +86,13 @@ DropPartition retires its target partition with the `partition_removed` seal
 policy before fencing the surviving partitions. Flush metrics are recorded only
 when a growing segment first becomes flushed; a later fence/drop also removes
 segments with pending async Flush messages without recording them again.
+
+Proxy packs row identities, partition routing and row counts without computing
+per-partition logical sizes. Insert V2/Upsert admission supplies authoritative
+`BinarySize` values before segment allocation: unchanged single-partition
+writes use projection column framing plus logical PK/RowID sizes; sparse-vector and nullable-mask
+normalization, multi-partition writes and changed function outputs retain exact
+decoded sizing. When decoding is needed, admission reuses one body within each
+attempt for function materialization, writeback and partition sizing. This is
+local ownership, not a mutable body cache: redo starts a fresh attempt. Header-only segment assignment
+does not change the rows. Function outputs are encoded only when changed.

@@ -25,6 +25,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/commonpbutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/crypto"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -872,6 +873,13 @@ func (s *mixCoordImpl) HandleAlterWAL(w http.ResponseWriter, req *http.Request) 
 		return
 	}
 
+	if targetWAL == message.WALNameRocksmq && !paramtable.IsStandalone() {
+		logger.Info(req.Context(), "HandleAlterWAL rocksmq is only valid in standalone mode",
+			mlog.String("role", paramtable.GetRole()))
+		http.Error(w, `{"msg": "rocksmq WAL is only valid in standalone mode"}`, http.StatusBadRequest)
+		return
+	}
+
 	// Check if targetWALName is the same as current mq.type
 	// GetValue() will automatically resolve from all config sources including etcd
 	currentMQType := paramtable.Get().MQCfg.Type.GetValue()
@@ -1028,6 +1036,8 @@ func (s *mixCoordImpl) HandleAlterConfig(writer http.ResponseWriter, request *ht
 	seen := make(map[string]struct{}, len(requestBody.Configs))
 	configsToUpdate := make(map[string]string)
 	keysToDelete := make([]string, 0)
+	passwordHashAlgorithmKey := paramtable.Get().CommonCfg.PasswordHashAlgorithm.Key
+	normalizedPasswordHashAlgorithmKey := pkgconfig.FormatKey(passwordHashAlgorithmKey)
 
 	for _, config := range requestBody.Configs {
 		if config.Key == "" {
@@ -1083,11 +1093,18 @@ func (s *mixCoordImpl) HandleAlterConfig(writer http.ResponseWriter, request *ht
 			return
 		}
 
-		if config.Value != nil {
-			configsToUpdate[config.Key] = *config.Value
-		} else {
+		if config.Value == nil {
 			keysToDelete = append(keysToDelete, config.Key)
+			continue
 		}
+		value := *config.Value
+		if normalizedKey == normalizedPasswordHashAlgorithmKey && value != crypto.PasswordHashBcrypt && value != crypto.PasswordHashPBKDF2SHA512 {
+			err := merr.WrapErrParameterInvalidMsg("%s must be %q or %q", passwordHashAlgorithmKey,
+				crypto.PasswordHashBcrypt, crypto.PasswordHashPBKDF2SHA512)
+			writeJSONError(writer, err.Error(), http.StatusBadRequest)
+			return
+		}
+		configsToUpdate[config.Key] = value
 	}
 
 	// Get EtcdSource to save the configuration

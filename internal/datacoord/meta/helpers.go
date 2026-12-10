@@ -400,7 +400,7 @@ func NeedDoTextIndex(segment *SegmentInfo, fieldIDs []UniqueID, allowUnsorted bo
 	if !IsFlush(segment) || segment.GetLevel() == datapb.SegmentLevel_L0 {
 		return false
 	}
-	if !allowUnsorted && !segment.GetIsSorted() && !segment.GetIsSortedByNamespace() {
+	if !allowUnsorted && !segment.GetIsSorted() {
 		return false
 	}
 
@@ -420,7 +420,7 @@ func NeedDoJSONKeyIndex(segment *SegmentInfo, fieldIDs []UniqueID, allowUnsorted
 	if !IsFlush(segment) || segment.GetLevel() == datapb.SegmentLevel_L0 {
 		return false
 	}
-	if !allowUnsorted && !segment.GetIsSorted() && !segment.GetIsSortedByNamespace() {
+	if !allowUnsorted && !segment.GetIsSorted() {
 		return false
 	}
 

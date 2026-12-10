@@ -29,6 +29,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
+	"github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/internal/metacache"
 	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
@@ -976,19 +977,27 @@ func (s *indexTaskSuite) TestQueryTaskOnWorkerAbortsWhenTargetDropped() {
 		return job
 	}
 
-	s.Run("index dropped", func() {
+	s.Run("index dropped before recovery", func() {
 		catalog := catalogmocks.NewDataCoordCatalog(s.T())
-		catalog.EXPECT().AlterSegmentIndexes(mock.Anything, mock.Anything).Return(nil)
-		it, _ := s.newInProgressTaskWithMeta(catalog)
+		it, mt := s.newInProgressTaskWithMeta(catalog)
 		it.indexMeta.Indexes[s.collID][s.indexID].IsDeleted = true
 
-		// No QueryIndex expectation: the dropped target is detected before
-		// polling the worker, and the job is canceled before meta is written.
-		cluster := session.NewMockCluster(s.T())
-		cluster.EXPECT().DropIndex(int64(1), s.taskID).Return(nil)
-		it.QueryTaskOnWorker(cluster)
+		var recovered *indexBuildTask
+		scheduler := task.NewMockGlobalScheduler(s.T())
+		scheduler.EXPECT().Enqueue(mock.Anything).Run(func(enqueued task.Task) {
+			recovered = enqueued.(*indexBuildTask)
+		}).Once()
+		NewIndexInspector(context.Background(), nil, mt, it.indexMeta, scheduler, nil, nil, nil, nil).reloadFromMeta()
+		s.Require().NotNil(recovered)
 
-		s.Equal(indexpb.JobState_JobStateFailed, indexpb.JobState(it.IndexState))
+		// The scheduler can cancel the recovered job before persisting a
+		// terminal state that makes it eligible for GC.
+		cluster := session.NewMockCluster(s.T())
+		drop := cluster.EXPECT().DropIndex(int64(1), s.taskID).Return(nil).Once()
+		catalog.EXPECT().AlterSegmentIndexes(mock.Anything, mock.Anything).Return(nil).Once().NotBefore(drop)
+		recovered.QueryTaskOnWorker(cluster)
+
+		s.Equal(indexpb.JobState_JobStateFailed, indexpb.JobState(recovered.IndexState))
 		job := assertMetaState(it.indexMeta, commonpb.IndexState_Failed)
 		s.Contains(job.FailReason, "index")
 	})

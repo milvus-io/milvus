@@ -573,9 +573,6 @@ func TestSegmentReadiness_SortTerm(t *testing.T) {
 
 	seg.IsSorted = true
 	require.True(t, r.SortReady(seg))
-	seg.IsSorted = false
-	seg.IsSortedByNamespace = true
-	require.True(t, r.SortReady(seg), "IsSortedByNamespace satisfies the sort term")
 
 	t.Run("sort compaction disabled exempts", func(t *testing.T) {
 		Params.Save(Params.DataCoordCfg.EnableSortCompaction.Key, "false")

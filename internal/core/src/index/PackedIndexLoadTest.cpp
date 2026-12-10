@@ -171,7 +171,7 @@ TEST(ScalarIndexV3LoadTest, TypedStorageCleanupPrecedesFailedPlanCleanup) {
                 auto run = [](auto task) {
                     return folly::coro::blockingWait(
                         folly::coro::co_withExecutor(
-                            storage::ResolveAsyncLoadExecutor(
+                            storage::ResolveLoadExecutor(
                                 {}, proto::common::LoadPriority::HIGH),
                             std::move(task)));
                 };
@@ -495,8 +495,7 @@ TEST(ScalarIndexV3AsyncTest, InvertedCancelledDirectReadCanRetry) {
     const auto packed = MakePackedArtifactBuffer(SerializeV3(*artifact));
     auto run = []<typename T>(folly::coro::Task<T> task) {
         return folly::coro::blockingWait(folly::coro::co_withExecutor(
-            storage::ResolveAsyncLoadExecutor(
-                {}, proto::common::LoadPriority::HIGH),
+            storage::ResolveLoadExecutor({}, proto::common::LoadPriority::HIGH),
             std::move(task)));
     };
     for (bool mmap : {false, true}) {
@@ -627,8 +626,7 @@ CheckControlledPackedLoad(bool cancel_first) {
         "zulu", large, "alpha", "null", "omega"};
     auto run = []<typename T>(folly::coro::Task<T> task) {
         return folly::coro::blockingWait(folly::coro::co_withExecutor(
-            storage::ResolveAsyncLoadExecutor(
-                {}, proto::common::LoadPriority::HIGH),
+            storage::ResolveLoadExecutor({}, proto::common::LoadPriority::HIGH),
             std::move(task)));
     };
     for (bool mmap : {false, true}) {
@@ -769,7 +767,7 @@ TEST(ScalarIndexV3LoadTest,
                 if (use_async)
                     return folly::coro::blockingWait(
                         folly::coro::co_withExecutor(
-                            storage::ResolveAsyncLoadExecutor(
+                            storage::ResolveLoadExecutor(
                                 {}, proto::common::LoadPriority::HIGH),
                             std::move(task)));
                 return folly::coro::blockingWait(std::move(task));
@@ -1066,7 +1064,7 @@ TEST(ScalarIndexV3ErrorCodeTest, CorruptPayloadCleansSyncAndAsyncTargets) {
                 const auto priority = proto::common::LoadPriority::HIGH;
                 auto async_source =
                     folly::coro::blockingWait(folly::coro::co_withExecutor(
-                        storage::ResolveAsyncLoadExecutor({}, priority),
+                        storage::ResolveLoadExecutor({}, priority),
                         storage::AsyncIndexEntryReader::Open(
                             input, 0, priority)));
                 static_cast<void>(
@@ -1301,7 +1299,7 @@ TEST(IndexArrayCacheTest, ElementCountsIgnoreParentRowMetadata) {
                                 storage::AsyncIndexEntryReader>(
                                 folly::coro::blockingWait(
                                     folly::coro::co_withExecutor(
-                                        storage::ResolveAsyncLoadExecutor(
+                                        storage::ResolveLoadExecutor(
                                             {},
                                             proto::common::LoadPriority::HIGH),
                                         storage::AsyncIndexEntryReader::Open(

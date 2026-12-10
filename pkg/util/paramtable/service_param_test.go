@@ -685,6 +685,7 @@ func TestRuntimConfig(t *testing.T) {
 }
 
 func TestNormalizePulsarMessageReserve(t *testing.T) {
+	require.Equal(t, 8*1024, minPulsarMessageReserveSize)
 	const maxMessageSize = 2 * 1024 * 1024
 
 	t.Run("configured reserve is honored", func(t *testing.T) {
@@ -823,5 +824,17 @@ func TestTLSAllowedPath(t *testing.T) {
 			params.init(base)
 			require.Equal(t, tc.want, params.TLSAllowedPath.GetValue())
 		})
+	}
+}
+
+func TestReserveLeavesControlMessageBudget(t *testing.T) {
+	for _, limit := range []int{minWALMessageSize, 2 * 1024 * 1024} {
+		for _, remaining := range []int{1, 1024, MinWALRecordBudget - 1, MinWALRecordBudget} {
+			reserve := normalizePulsarMessageReserve(limit, limit-remaining)
+			assert.GreaterOrEqual(t, limit-reserve, MinWALRecordBudget)
+			if remaining == MinWALRecordBudget {
+				assert.Equal(t, limit-remaining, reserve)
+			}
+		}
 	}
 }
