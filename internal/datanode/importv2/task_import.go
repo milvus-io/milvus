@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"runtime/debug"
+	"sync"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -28,6 +29,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
+	"github.com/milvus-io/milvus/internal/datanode/taskcost"
 	"github.com/milvus-io/milvus/internal/flushcommon/metacache"
 	"github.com/milvus-io/milvus/internal/flushcommon/syncmgr"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -40,8 +42,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
-	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -91,17 +91,14 @@ func NewImportTask(req *datapb.ImportRequest,
 		cancel:       cancel,
 		segmentsInfo: make(map[int64]*datapb.ImportSegmentInfo),
 		req:          req,
-		// Every reader of an import reserves from the import allocator; the
-		// hashed batches waiting for sync come on top, covered by the same
-		// factor DataCoord's estimate applies.
-		resource:  resource,
-		allocator: alloc,
-		manager:   manager,
-		syncMgr:   syncMgr,
-		cm:        cm,
-		picker:    NewSegmentPicker(),
+		resource:     resource,
+		allocator:    alloc,
+		manager:      manager,
+		syncMgr:      syncMgr,
+		cm:           cm,
+		picker:       NewSegmentPicker(),
 	}
-	task.metaCaches = NewMetaCache(req)
+	task.metaCaches = NewMetaCache(req, req.GetStorageVersion(), req.GetUseLoonFfi())
 	return task
 }
 
@@ -129,28 +126,12 @@ func (t *ImportTask) GetResource() taskcommon.Resource {
 	return t.resource
 }
 
+func (t *ImportTask) bufferBasis() int64 {
+	return taskcost.ImportReadBasis(t.req.GetReadBasisBytes(), t.resource.Memory)
+}
+
 func (t *ImportTask) GetBufferSize() int64 {
-	// Calculate the task buffer size based on the number of vchannels and partitions
-	baseBufferSize := paramtable.Get().DataNodeCfg.ImportBaseBufferSize.GetAsInt()
-	vchannelNum := len(t.GetVchannels())
-	partitionNum := len(t.GetPartitionIDs())
-	taskBufferSize := int64(baseBufferSize * vchannelNum * partitionNum)
-
-	// If the file size is smaller than the task buffer size, use the file size
-	fileSize := lo.MaxBy(t.GetFileStats(), func(a, b *datapb.ImportFileStats) bool {
-		return a.GetTotalMemorySize() > b.GetTotalMemorySize()
-	}).GetTotalMemorySize()
-	if fileSize != 0 && fileSize < taskBufferSize {
-		taskBufferSize = fileSize
-	}
-
-	// Task buffer size should not exceed the memory limit
-	percentage := paramtable.Get().DataNodeCfg.ImportMemoryLimitPercentage.GetAsFloat()
-	memoryLimit := int64(float64(hardware.GetMemoryCount()) * percentage / 100.0)
-	if taskBufferSize > memoryLimit {
-		return memoryLimit
-	}
-	return taskBufferSize
+	return taskcost.NewBudget(t.bufferBasis()).ReadBatchBytes(len(t.req.GetFiles()))
 }
 
 func (t *ImportTask) Cancel() {
@@ -272,16 +253,6 @@ func (t *ImportTask) Execute() []*conc.Future[any] {
 				err = fn(t.ctx, file, rowBuffer, budget, nil)
 				return err, err
 			}
-			// Wait until memory is available. A canceled task leaves the wait
-			// without charging memory, so there is nothing to release.
-			if err := GetMemoryAllocator().BlockingAllocate(t.ctx, t.GetTaskID(), bufferSize); err != nil {
-				mlog.Warn(t.ctx, "import task canceled while waiting for memory", WrapLogFields(t, mlog.Err(err))...)
-				return err, err
-			}
-			defer func() {
-				GetMemoryAllocator().Release(t.GetTaskID(), bufferSize)
-				debug.FreeOSMemory()
-			}()
 			err := fn(t.ctx, file, bufferSize, 0, nil)
 			return err, err
 		})
@@ -290,9 +261,56 @@ func (t *ImportTask) Execute() []*conc.Future[any] {
 	return futures
 }
 
-func (t *ImportTask) importFile(reader importutilv2.Reader, cur *importid.FileIDRange) error {
-	syncFutures := make([]*conc.Future[struct{}], 0)
-	syncTasks := make([]syncmgr.Task, 0)
+type importWrite struct {
+	future  *conc.Future[struct{}]
+	task    syncmgr.Task
+	release func()
+}
+
+// finishImportWrites drains every submission even when reading or submitting
+// failed. A file publishes its results only after every write succeeded.
+func finishImportWrites(writes []importWrite, manager TaskManager, taskID int64, caches map[string]metacache.MetaCache, err error) error {
+	for _, write := range writes {
+		if e := write.future.Err(); err == nil {
+			err = e
+		}
+		// A canceled submission may resolve without running its callbacks.
+		if write.release != nil {
+			write.release()
+		}
+	}
+	if err != nil {
+		return err
+	}
+	actions := make([]UpdateAction, 0, len(writes))
+	for _, write := range writes {
+		info, err := NewImportSegmentInfo(write.task, caches)
+		if err != nil {
+			return err
+		}
+		actions = append(actions, UpdateSegmentInfo(info))
+	}
+	if len(actions) > 0 {
+		manager.Update(taskID, actions...)
+	}
+	return nil
+}
+
+// SyncManager serializes writes by segment ID. Files can share a segment,
+// and one channel/partition pair can have multiple output segments.
+func (t *ImportTask) writeBufferSize() int64 {
+	outputs := len(t.req.GetRequestSegments())
+	if outputs == 0 {
+		outputs = len(t.GetVchannels()) * len(t.GetPartitionIDs())
+	}
+	return taskcost.NewBudget(t.bufferBasis()).WriteBufferBytes(outputs)
+}
+
+func (t *ImportTask) importFile(reader importutilv2.Reader, cur *importid.FileIDRange) (retErr error) {
+	share := t.writeBufferSize()
+	var writes []importWrite
+	defer func() { retErr = finishImportWrites(writes, t.manager, t.GetTaskID(), t.metaCaches, retErr) }()
+
 	for {
 		data, err := reader.Read()
 		if err != nil {
@@ -331,70 +349,92 @@ func (t *ImportTask) importFile(reader importutilv2.Reader, cur *importid.FileID
 				return err
 			}
 		}
-		hashedData, err := HashData(t, data)
-		if err != nil {
+		if err := t.submitRows(data, share, &writes); err != nil {
 			return err
 		}
-		fs, sts, err := t.sync(hashedData)
-		if err != nil {
-			return err
-		}
-		syncFutures = append(syncFutures, fs...)
-		syncTasks = append(syncTasks, sts...)
-	}
-	err := conc.AwaitAll(syncFutures...)
-	if err != nil {
-		return err
-	}
-	for _, syncTask := range syncTasks {
-		segmentInfo, err := NewImportSegmentInfo(syncTask, t.metaCaches)
-		if err != nil {
-			return err
-		}
-		t.manager.Update(t.GetTaskID(), UpdateSegmentInfo(segmentInfo))
-		mlog.Info(t.ctx, "sync import data done", WrapLogFields(t, mlog.Any("segmentInfo", segmentInfo))...)
 	}
 	return nil
 }
 
-func (t *ImportTask) sync(hashedData HashedData) ([]*conc.Future[struct{}], []syncmgr.Task, error) {
-	mlog.Info(t.ctx, "start to sync import data", WrapLogFields(t)...)
-	futures := make([]*conc.Future[struct{}], 0)
-	syncTasks := make([]syncmgr.Task, 0)
-	for channelIdx, datas := range hashedData {
-		channel := t.GetVchannels()[channelIdx]
-		for partitionIdx, data := range datas {
-			if data.GetRowNum() == 0 {
-				continue
+func (t *ImportTask) submitRows(data *storage.InsertData, share int64, writes *[]importWrite) error {
+	schema := typeutil.AppendSystemFields(t.GetSchema())
+	src := NewRowBatch(schema, data)
+	return RouteHashRows(schema, t.GetVchannels(), t.GetPartitionIDs(), data, nil, func(c, p int, rows []int) error {
+		for len(rows) > 0 {
+			if err := t.ctx.Err(); err != nil {
+				return err
 			}
-			partitionID := t.GetPartitionIDs()[partitionIdx]
-			segmentID, err := t.picker.PickSegment(t.req.GetRequestSegments(), channel, partitionID, int64(data.GetMemorySize()))
+			write, n, err := t.submitWrite(t.GetVchannels()[c], t.GetPartitionIDs()[p], src, rows, share)
 			if err != nil {
-				return nil, nil, err
+				return err
 			}
-			bm25Stats := make(map[int64]*storage.BM25Stats)
-			for _, fn := range t.req.GetSchema().GetFunctions() {
-				if fn.GetType() == schemapb.FunctionType_BM25 {
-					// BM25 function guarantees single output field
-					outputSparseFieldId := fn.GetOutputFieldIds()[0]
-					bm25Stats[outputSparseFieldId] = storage.NewBM25Stats()
-					bm25Stats[outputSparseFieldId].AppendFieldData(data.Data[outputSparseFieldId].(*storage.SparseFloatVectorFieldData))
-				}
+			*writes = append(*writes, write)
+			rows = rows[n:]
+		}
+		return nil
+	})
+}
+
+func (t *ImportTask) submitWrite(channel string, partitionID int64, src *RowBatch, rows []int, share int64) (importWrite, int, error) {
+	var (
+		data *storage.InsertData
+		size int64
+		err  error
+	)
+	packed := t.req.GetStorageVersion() == storage.StorageV2 || t.req.GetStorageVersion() == storage.StorageV3
+	if packed {
+		rows, size = src.Select(rows, share)
+	} else {
+		data, size, err = src.Take(rows, share)
+		if err != nil {
+			return importWrite{}, 0, err
+		}
+		rows = rows[:data.GetRowNum()]
+	}
+	segmentID, err := t.picker.PickSegment(t.req.GetRequestSegments(), channel, partitionID, size)
+	if err != nil {
+		return importWrite{}, 0, err
+	}
+	bm25Stats := make(map[int64]*storage.BM25Stats)
+	for _, fn := range t.req.GetSchema().GetFunctions() {
+		if fn.GetType() == schemapb.FunctionType_BM25 {
+			id := fn.GetOutputFieldIds()[0]
+			stats := storage.NewBM25Stats()
+			values := src.data.Data[id].(*storage.SparseFloatVectorFieldData).GetContents()
+			for _, row := range rows {
+				stats.AppendBytes(values[row])
 			}
-			syncTask, err := NewSyncTask(t.ctx, t.allocator, t.metaCaches, t.req.GetTs(),
-				segmentID, partitionID, t.GetCollectionID(), channel, data, nil,
-				bm25Stats, t.req.GetStorageVersion(), t.req.GetUseLoonFfi(), t.req.GetStorageConfig(), t.importCipher.Target)
-			if err != nil {
-				return nil, nil, err
-			}
-			future, err := t.syncMgr.SyncDataWithChunkManager(t.ctx, syncTask, t.cm)
-			if err != nil {
-				mlog.Error(context.TODO(), "sync data failed", WrapLogFields(t, mlog.Err(err))...)
-				return nil, nil, err
-			}
-			futures = append(futures, future)
-			syncTasks = append(syncTasks, syncTask)
+			bm25Stats[id] = stats
 		}
 	}
-	return futures, syncTasks, nil
+	task, err := NewSyncTask(t.allocator, t.metaCaches, t.req.GetTs(),
+		segmentID, partitionID, t.GetCollectionID(), channel, data, nil,
+		bm25Stats, t.req.GetStorageConfig(), t.importCipher.Target)
+	if err != nil {
+		return importWrite{}, 0, err
+	}
+	task.WithWriteBufferSize(share)
+	write := importWrite{task: task}
+	var callbacks []func(error) error
+	if packed {
+		rec, err := src.Record(rows, src.schema, true)
+		if err != nil {
+			return importWrite{}, 0, err
+		}
+		task.WithInsertRecord(rec)
+		release := sync.OnceFunc(rec.Release)
+		write.release = release
+		callbacks = append(callbacks, func(err error) error {
+			release()
+			return err
+		})
+	}
+	write.future, err = t.syncMgr.SyncDataWithChunkManager(t.ctx, task, t.cm, callbacks...)
+	if err != nil {
+		if write.release != nil {
+			write.release()
+		}
+		return importWrite{}, 0, err
+	}
+	return write, len(rows), nil
 }

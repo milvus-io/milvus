@@ -72,7 +72,6 @@ func TestCalculateTaskSlotSnapshotBudgets(t *testing.T) {
 	paramtable.Init()
 	params := paramtable.Get()
 	for item, value := range map[*paramtable.ParamItem]string{
-		&params.DataNodeCfg.ImportBaseBufferSize:      "16777216",
 		&params.DataNodeCfg.ImportDeleteBufferSize:    "134217728",
 		&params.DataCoordCfg.ImportMemoryLimitPerSlot: "167772160",
 		&params.DataCoordCfg.ImportFileNumPerSlot:     "4",
@@ -88,8 +87,8 @@ func TestCalculateTaskSlotSnapshotBudgets(t *testing.T) {
 		preSlots, importSlots       int
 	}{
 		{"empty", 0, 0, 1, 1, false, false, 1, 1},
-		{"ordinary_cpu", 0, 8, 2, 3, false, false, 2, 2},
-		{"ordinary_memory", 0, 1, 20, 1, false, false, 1, 2},
+		{"ordinary_cpu", 0, 8, 2, 3, false, false, 2, max(2, int(importV2Slot(0, 0)))},
+		{"ordinary_memory", 0, 1, 20, 1, false, false, 1, int(importV2Slot(0, 0))},
 		{"legacy_l0", 0, 8, 20, 3, false, true, 2, 2},
 		{"no_shared_l0", 1, 3, 2, 3, false, false, 3, 5},
 		{"external_only", 2, 3, 2, 3, false, false, 3, 5},
@@ -124,6 +123,10 @@ func TestCalculateTaskSlotSnapshotBudgets(t *testing.T) {
 			pre.Task.Store(&datapb.PreImportTask{JobID: 1, FileStats: files})
 			imp := &Task{ImportMeta: mt}
 			imp.Task.Store(&datapb.ImportTaskV2{JobID: 1, FileStats: files})
+			if tc.version != 0 {
+				tc.preSlots = int(meta.CeilDiv(pre.GetTaskResource().Memory, 160<<20))
+				tc.importSlots = int(meta.CeilDiv(imp.GetTaskResource().Memory, 160<<20))
+			}
 			require.EqualValues(t, tc.preSlots, pre.GetTaskSlot())
 			require.EqualValues(t, tc.importSlots, imp.GetTaskSlot())
 		})
@@ -163,9 +166,12 @@ func TestImportUtil_NewPreImportTasks(t *testing.T) {
 		id := rand.Int63()
 		return id, id + n, nil
 	})
-	tasks, err := NewPreImportTasks(fileGroups, job, alloc, nil)
+	tasks, err := NewPreImportTasks(fileGroups, job, alloc, nil, 128<<20)
 	assert.NoError(t, err)
 	assert.Equal(t, 2, len(tasks))
+	for _, task := range tasks {
+		require.EqualValues(t, 128<<20, task.(*PreImportTask).Task.Load().GetSegmentTargetBytes())
+	}
 }
 
 func TestImportUtil_NewImportTasks(t *testing.T) {
@@ -245,6 +251,7 @@ func TestImportUtil_NewImportTasks(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, 2, len(tasks))
 	for _, task := range tasks {
+		require.EqualValues(t, 1<<30, task.(*Task).Task.Load().GetSegmentTargetBytes())
 		segmentIDs := task.(*Task).GetSegmentIDs()
 		assert.Equal(t, 3, len(segmentIDs))
 		for _, id := range segmentIDs {
@@ -325,6 +332,7 @@ func TestImportUtil_NewImportTasksWithDataTt(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, 2, len(tasks))
 	for _, task := range tasks {
+		require.EqualValues(t, 1<<30, task.(*Task).Task.Load().GetSegmentTargetBytes())
 		segmentIDs := task.(*Task).GetSegmentIDs()
 		assert.Equal(t, 3, len(segmentIDs))
 	}

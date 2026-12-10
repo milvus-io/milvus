@@ -29,6 +29,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/datanode/taskcost"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
@@ -37,14 +38,52 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
+// Exercise reservation and cancellation independently of delete-map setup.
+func reserveTestMemory(ctx context.Context, allocator MemoryAllocator, taskID, size int64) error {
+	ma := allocator.(*memoryAllocator)
+	ma.mutex.Lock()
+	defer ma.mutex.Unlock()
+	limit := int64(float64(ma.systemTotalMemory) * paramtable.Get().DataNodeCfg.ImportMemoryLimitPercentage.GetAsFloat() / 100)
+	return ma.waitForMemory(ctx, taskID, size, limit)
+}
+
+func TestOrdinaryImportSharedBuffer(t *testing.T) {
+	paramtable.Init()
+	req := &datapb.ImportRequest{
+		Files:     []*internalpb.ImportFile{{}, {}, {}, {}},
+		Vchannels: []string{"a", "b"}, PartitionIDs: []int64{1, 2, 3},
+	}
+	task := &ImportTask{req: req, resource: taskcommon.Resource{Memory: 128 << 20}}
+	require.EqualValues(t, 4<<20, task.GetBufferSize())
+	req.PartitionIDs = []int64{1}
+	require.EqualValues(t, 4<<20, task.GetBufferSize())
+	req.ReadBasisBytes = 16 << 20
+	require.EqualValues(t, 1<<20, task.GetBufferSize())
+	task.resource.Memory = 0
+	require.EqualValues(t, 1<<20, task.GetBufferSize())
+}
+
+func TestPreImportScanBuffer(t *testing.T) {
+	paramtable.Init()
+	req := &datapb.PreImportRequest{ImportFiles: []*internalpb.ImportFile{{}, {}}}
+	resource := taskcommon.Resource{Memory: 2 << 30}
+	// One GiB shared across four read rounds and two files. The other
+	// GiB is reserved for decoding.
+	require.EqualValues(t, 128<<20, (&PreImportTask{req: req, resource: resource}).GetBufferSize())
+	require.EqualValues(t, 128<<20, (&L0PreImportTask{req: req, resource: resource}).GetBufferSize())
+	req.ReadBasisBytes = 16 << 20
+	require.EqualValues(t, 2<<20, (&PreImportTask{req: req, resource: resource}).GetBufferSize())
+	require.EqualValues(t, 2<<20, (&L0PreImportTask{req: req}).GetBufferSize())
+}
+
 func TestSnapshotDefaultDeleteBudgetAdmission(t *testing.T) {
 	paramtable.Init()
 	params := paramtable.Get()
 	budget := params.DataNodeCfg.ImportDeleteBufferSize.GetAsInt64()
 	const mib = int64(1024 * 1024)
 	require.EqualValues(t, 128*mib, budget)
-	require.EqualValues(t, 16*mib, (&L0ImportTask{}).GetBufferSize())
-	require.EqualValues(t, 16*mib, (&L0PreImportTask{}).GetBufferSize())
+	require.EqualValues(t, taskcost.NewBudget(0).ReadBatchBytes(1), (&L0ImportTask{}).GetBufferSize())
+	require.EqualValues(t, taskcost.NewBudget(0).ReadBatchBytes(1), (&L0PreImportTask{}).GetBufferSize())
 	old := params.DataNodeCfg.ImportMemoryLimitPercentage.SwapTempValue("10")
 	defer params.DataNodeCfg.ImportMemoryLimitPercentage.SwapTempValue(old)
 	for _, tc := range []struct {
@@ -118,7 +157,7 @@ func TestSnapshotTaskMemoryAdmission(t *testing.T) {
 		})
 	}
 	ma := NewMemoryAllocator(1024).(*memoryAllocator)
-	ma.BlockingAllocate(context.Background(), 1, 512)
+	reserveTestMemory(context.Background(), ma, 1, 512)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
@@ -179,7 +218,7 @@ func TestSnapshotMemoryAdmission(t *testing.T) {
 
 	// A legacy reader occupies half the allowance. Snapshot readers must wait
 	// for their full reservation, not shrink to the currently free half.
-	ma.BlockingAllocate(context.Background(), 1, 512)
+	reserveTestMemory(context.Background(), ma, 1, 512)
 	ctx, cancel = context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
@@ -269,12 +308,12 @@ func TestMemoryAllocatorBasicOperations(t *testing.T) {
 	// Test initial state
 	assert.Equal(t, int64(0), ma.(*memoryAllocator).usedMemory)
 
-	// Test memory allocation for task 1 using BlockingAllocate
-	ma.BlockingAllocate(context.Background(), 1, 50*1024*1024) // 50MB for task 1
+	// Test memory allocation for task 1 using the snapshot allocator
+	reserveTestMemory(context.Background(), ma, 1, 50*1024*1024) // 50MB for task 1
 	assert.Equal(t, int64(50*1024*1024), ma.(*memoryAllocator).usedMemory)
 
 	// Test memory allocation for task 2
-	ma.BlockingAllocate(context.Background(), 2, 50*1024*1024) // 50MB for task 2
+	reserveTestMemory(context.Background(), ma, 2, 50*1024*1024) // 50MB for task 2
 	assert.Equal(t, int64(100*1024*1024), ma.(*memoryAllocator).usedMemory)
 
 	// Test memory release for task 1
@@ -297,13 +336,13 @@ func TestMemoryAllocatorMemoryLimit(t *testing.T) {
 	testSize := memoryLimit / 10 // Use 10% of available memory
 
 	// Allocate memory up to the limit
-	ma.BlockingAllocate(context.Background(), 1, testSize)
+	reserveTestMemory(context.Background(), ma, 1, testSize)
 	assert.Equal(t, testSize, ma.(*memoryAllocator).usedMemory)
 
 	// Try to allocate more memory than available (this will block, so we test in a goroutine)
 	done := make(chan bool)
 	go func() {
-		ma.BlockingAllocate(context.Background(), 2, testSize)
+		reserveTestMemory(context.Background(), ma, 2, testSize)
 		done <- true
 	}()
 
@@ -329,7 +368,7 @@ func TestMemoryAllocatorConcurrentAccess(t *testing.T) {
 	for i := 0; i < 10; i++ {
 		taskID := int64(i + 1)
 		go func() {
-			ma.BlockingAllocate(context.Background(), taskID, 50*1024*1024) // 50MB each
+			reserveTestMemory(context.Background(), ma, taskID, 50*1024*1024) // 50MB each
 			ma.Release(taskID, 50*1024*1024)
 			done <- true
 		}()
@@ -351,7 +390,7 @@ func TestMemoryAllocatorNegativeRelease(t *testing.T) {
 	ma := NewMemoryAllocator(1024 * 1024 * 1024)
 
 	// Allocate some memory
-	ma.BlockingAllocate(context.Background(), 1, 100*1024*1024) // 100MB
+	reserveTestMemory(context.Background(), ma, 1, 100*1024*1024) // 100MB
 	assert.Equal(t, int64(100*1024*1024), ma.(*memoryAllocator).usedMemory)
 
 	// Release more than allocated (should not go negative)
@@ -369,7 +408,7 @@ func TestMemoryAllocatorMultipleTasks(t *testing.T) {
 	sizes := []int64{20, 30, 25, 15, 35} // Total: 125MB
 
 	for i, taskID := range taskIDs {
-		ma.BlockingAllocate(context.Background(), taskID, sizes[i]*1024*1024)
+		reserveTestMemory(context.Background(), ma, taskID, sizes[i]*1024*1024)
 	}
 
 	// Verify total used memory
@@ -402,7 +441,7 @@ func TestMemoryAllocatorZeroSize(t *testing.T) {
 	ma := NewMemoryAllocator(1024 * 1024 * 1024)
 
 	// Test zero size allocation
-	ma.BlockingAllocate(context.Background(), 1, 0)
+	reserveTestMemory(context.Background(), ma, 1, 0)
 	assert.Equal(t, int64(0), ma.(*memoryAllocator).usedMemory)
 
 	// Test zero size release
@@ -419,7 +458,7 @@ func TestMemoryAllocatorSimple(t *testing.T) {
 	assert.Equal(t, int64(0), ma.(*memoryAllocator).usedMemory)
 
 	// Test memory allocation
-	ma.BlockingAllocate(context.Background(), 1, 50*1024*1024) // 50MB
+	reserveTestMemory(context.Background(), ma, 1, 50*1024*1024) // 50MB
 	assert.Equal(t, int64(50*1024*1024), ma.(*memoryAllocator).usedMemory)
 
 	// Test memory release
@@ -451,7 +490,7 @@ func TestMemoryAllocatorMassiveConcurrency(t *testing.T) {
 
 		go func(id int64, size int64) {
 			defer wg.Done()
-			ma.BlockingAllocate(context.Background(), id, size)
+			reserveTestMemory(context.Background(), ma, id, size)
 			time.Sleep(1 * time.Millisecond)
 			ma.Release(id, size)
 		}(taskID, memorySize)
@@ -475,7 +514,7 @@ func TestMemoryAllocatorOversizedRequest(t *testing.T) {
 	allocateAsync := func(taskID int64, size int64) chan struct{} {
 		done := make(chan struct{})
 		go func() {
-			ma.BlockingAllocate(context.Background(), taskID, size)
+			reserveTestMemory(context.Background(), ma, taskID, size)
 			close(done)
 		}()
 		return done
@@ -523,13 +562,13 @@ func TestMemoryAllocatorCancelWhileWaiting(t *testing.T) {
 		paramtable.Get().DataNodeCfg.ImportMemoryLimitPercentage.GetAsFloat() / 100.0)
 
 	// Task 1 fills the budget.
-	assert.NoError(t, ma.BlockingAllocate(context.Background(), 1, memoryLimit))
+	assert.NoError(t, reserveTestMemory(context.Background(), ma, 1, memoryLimit))
 
 	// Task 2 waits, then is canceled.
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	errCh := make(chan error, 1)
-	go func() { errCh <- ma.BlockingAllocate(ctx, 2, 1) }()
+	go func() { errCh <- reserveTestMemory(ctx, ma, 2, 1) }()
 	select {
 	case err := <-errCh:
 		t.Fatalf("allocation returned before cancel: %v", err)
@@ -546,7 +585,7 @@ func TestMemoryAllocatorCancelWhileWaiting(t *testing.T) {
 
 	// Task 3 still gets memory when task 1 releases.
 	done := make(chan error, 1)
-	go func() { done <- ma.BlockingAllocate(context.Background(), 3, 1) }()
+	go func() { done <- reserveTestMemory(context.Background(), ma, 3, 1) }()
 	ma.Release(1, memoryLimit)
 	select {
 	case err := <-done:
@@ -568,13 +607,13 @@ func TestMemoryAllocatorPreCanceledRequest(t *testing.T) {
 	cancel()
 
 	// Idle allocator.
-	err := ma.BlockingAllocate(ctx, 1, 1)
+	err := reserveTestMemory(ctx, ma, 1, 1)
 	assert.ErrorIs(t, err, context.Canceled)
 	assert.Equal(t, int64(0), ma.(*memoryAllocator).usedMemory, "pre-canceled request must not be charged")
 
 	// Spare capacity.
-	assert.NoError(t, ma.BlockingAllocate(context.Background(), 2, 1))
-	err = ma.BlockingAllocate(ctx, 3, 1)
+	assert.NoError(t, reserveTestMemory(context.Background(), ma, 2, 1))
+	err = reserveTestMemory(ctx, ma, 3, 1)
 	assert.ErrorIs(t, err, context.Canceled)
 	assert.Equal(t, int64(1), ma.(*memoryAllocator).usedMemory, "pre-canceled request must not be charged")
 	ma.Release(2, 1)
@@ -590,11 +629,11 @@ func TestMemoryAllocatorCancelRacesRelease(t *testing.T) {
 		paramtable.Get().DataNodeCfg.ImportMemoryLimitPercentage.GetAsFloat() / 100.0)
 
 	// Task 1 fills the budget, task 2 parks in Cond.Wait.
-	assert.NoError(t, ma.BlockingAllocate(context.Background(), 1, memoryLimit))
+	assert.NoError(t, reserveTestMemory(context.Background(), ma, 1, memoryLimit))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	errCh := make(chan error, 1)
-	go func() { errCh <- ma.BlockingAllocate(ctx, 2, 1) }()
+	go func() { errCh <- reserveTestMemory(ctx, ma, 2, 1) }()
 	select {
 	case err := <-errCh:
 		t.Fatalf("allocation returned before cancel: %v", err)
@@ -621,7 +660,7 @@ func TestMemoryAllocatorCancelRacesRelease(t *testing.T) {
 func TestMemoryAllocatorUsed(t *testing.T) {
 	ma := NewMemoryAllocator(1 << 30)
 	assert.Zero(t, ma.Used())
-	assert.NoError(t, ma.BlockingAllocate(context.Background(), 1, 1<<20))
+	assert.NoError(t, reserveTestMemory(context.Background(), ma, 1, 1<<20))
 	assert.Equal(t, int64(1<<20), ma.Used())
 	ma.Release(1, 1<<20)
 	assert.Zero(t, ma.Used())

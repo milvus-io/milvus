@@ -13,14 +13,15 @@
 package importv3pb
 
 import (
+	reflect "reflect"
+	sync "sync"
+
 	commonpb "github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	schemapb "github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	internalpb "github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	planpb "github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
-	reflect "reflect"
-	sync "sync"
 )
 
 const (
@@ -875,22 +876,24 @@ func file_import_v3_proto_rawDescGZIP() []byte {
 	return file_import_v3_proto_rawDescData
 }
 
-var file_import_v3_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
-var file_import_v3_proto_goTypes = []interface{}{
-	(*ReshardTaskPlan)(nil),           // 0: milvus.proto.importv3.ReshardTaskPlan
-	(*FragmentDescriptor)(nil),        // 1: milvus.proto.importv3.FragmentDescriptor
-	(*ReshardManifest)(nil),           // 2: milvus.proto.importv3.ReshardManifest
-	(*FragmentRef)(nil),               // 3: milvus.proto.importv3.FragmentRef
-	(*ColumnGroupSpec)(nil),           // 4: milvus.proto.importv3.ColumnGroupSpec
-	(*TextColumnWriteSpec)(nil),       // 5: milvus.proto.importv3.TextColumnWriteSpec
-	(*V2PackedIOConfig)(nil),          // 6: milvus.proto.importv3.V2PackedIOConfig
-	(*WriterSpec)(nil),                // 7: milvus.proto.importv3.WriterSpec
-	(*ImportTaskPlan)(nil),            // 8: milvus.proto.importv3.ImportTaskPlan
-	(*schemapb.CollectionSchema)(nil), // 9: milvus.proto.schema.CollectionSchema
-	(*internalpb.ImportFile)(nil),     // 10: milvus.proto.internal.ImportFile
-	(*commonpb.KeyValuePair)(nil),     // 11: milvus.proto.common.KeyValuePair
-	(*planpb.Expr)(nil),               // 12: milvus.proto.plan.Expr
-}
+var (
+	file_import_v3_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
+	file_import_v3_proto_goTypes  = []interface{}{
+		(*ReshardTaskPlan)(nil),           // 0: milvus.proto.importv3.ReshardTaskPlan
+		(*FragmentDescriptor)(nil),        // 1: milvus.proto.importv3.FragmentDescriptor
+		(*ReshardManifest)(nil),           // 2: milvus.proto.importv3.ReshardManifest
+		(*FragmentRef)(nil),               // 3: milvus.proto.importv3.FragmentRef
+		(*ColumnGroupSpec)(nil),           // 4: milvus.proto.importv3.ColumnGroupSpec
+		(*TextColumnWriteSpec)(nil),       // 5: milvus.proto.importv3.TextColumnWriteSpec
+		(*V2PackedIOConfig)(nil),          // 6: milvus.proto.importv3.V2PackedIOConfig
+		(*WriterSpec)(nil),                // 7: milvus.proto.importv3.WriterSpec
+		(*ImportTaskPlan)(nil),            // 8: milvus.proto.importv3.ImportTaskPlan
+		(*schemapb.CollectionSchema)(nil), // 9: milvus.proto.schema.CollectionSchema
+		(*internalpb.ImportFile)(nil),     // 10: milvus.proto.internal.ImportFile
+		(*commonpb.KeyValuePair)(nil),     // 11: milvus.proto.common.KeyValuePair
+		(*planpb.Expr)(nil),               // 12: milvus.proto.plan.Expr
+	}
+)
 var file_import_v3_proto_depIdxs = []int32{
 	9,  // 0: milvus.proto.importv3.ReshardTaskPlan.collection_schema:type_name -> milvus.proto.schema.CollectionSchema
 	10, // 1: milvus.proto.importv3.ReshardTaskPlan.files:type_name -> milvus.proto.internal.ImportFile

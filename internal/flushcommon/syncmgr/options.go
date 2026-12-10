@@ -69,6 +69,20 @@ func (t *SyncTask) WithMetaWriter(metaWriter MetaWriter) *SyncTask {
 	return t
 }
 
+// WithInsertRecord borrows a packed import batch through all write retries.
+// The submitter owns the record until the task completes or is canceled.
+func (t *SyncTask) WithInsertRecord(record storage.Record) *SyncTask {
+	t.pack.insertRecord = record
+	t.batchRows = int64(record.Len())
+	t.pack.batchRows = t.batchRows
+	return t
+}
+
+func (t *SyncTask) WithWriteBufferSize(size int64) *SyncTask {
+	t.writeBufferSize = size
+	return t
+}
+
 func (t *SyncTask) WithWriteRetryOptions(opts ...retry.Option) *SyncTask {
 	t.writeRetryOpts = opts
 	return t

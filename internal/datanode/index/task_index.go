@@ -27,6 +27,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/datanode/taskcost"
 	"github.com/milvus-io/milvus/internal/datanode/util"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/indexcgowrapper"
@@ -296,12 +297,14 @@ func (it *indexBuildTask) createBuilder(ctx context.Context) error {
 	indexType := it.newIndexParams[common.IndexTypeKey]
 	var fieldDataSize uint64
 
-	// Estimate field data size, only used for diskann and aisaq
+	// Dense vector sizes also determine the index read budget.
 	dim := uint64(it.req.GetDim())
 	numRows := uint64(it.req.GetNumRows())
 	switch it.req.GetField().GetDataType() {
 	case schemapb.DataType_BinaryVector:
 		fieldDataSize = dim / 8 * numRows
+	case schemapb.DataType_Int8Vector:
+		fieldDataSize = dim * numRows
 	case schemapb.DataType_FloatVector:
 		fieldDataSize = dim * numRows * 4
 	case schemapb.DataType_Float16Vector, schemapb.DataType_BFloat16Vector:
@@ -361,7 +364,16 @@ func (it *indexBuildTask) createBuilder(ctx context.Context) error {
 		})
 	}
 
+	var readBatchBytes int64
+	if basis := it.req.GetReadBasisBytes(); basis > 0 {
+		readBatchBytes = taskcost.NewBudget(basis).ReadBatchBytes(1)
+	} else if fieldDataSize > 0 {
+		readBatchBytes = taskcost.NewBudget(int64(fieldDataSize)).ReadBatchBytes(1)
+	} else {
+		readBatchBytes = taskcost.FieldReadBatchBytes(it.req.GetInsertLogs(), []*schemapb.FieldSchema{it.req.GetField()}, 0, 1)
+	}
 	buildIndexParams := &indexcgopb.BuildIndexInfo{
+		ReadBatchBytes:            readBatchBytes,
 		ClusterID:                 it.req.GetClusterID(),
 		BuildID:                   it.req.GetBuildID(),
 		CollectionID:              it.req.GetCollectionID(),

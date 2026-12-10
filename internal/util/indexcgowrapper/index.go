@@ -5,6 +5,13 @@ package indexcgowrapper
 
 #include "indexbuilder/index_c.h"
 #include "common/type_c.h"
+#include "common/arrow_c_data_c.h"
+
+static inline void releaseTextIndexStream(struct ArrowArrayStream* stream) {
+    if (stream->release != NULL) {
+        stream->release(stream);
+    }
+}
 */
 import "C"
 
@@ -12,6 +19,10 @@ import (
 	"context"
 	"runtime"
 	"unsafe"
+
+	"github.com/apache/arrow/go/v17/arrow"
+	"github.com/apache/arrow/go/v17/arrow/array"
+	"github.com/apache/arrow/go/v17/arrow/cdata"
 
 	_ "github.com/milvus-io/milvus/internal/util/cgo"
 	"github.com/milvus-io/milvus/internal/util/schemautil"
@@ -46,23 +57,102 @@ type CgoIndex struct {
 	close    bool
 }
 
-func CreateIndex(ctx context.Context, buildIndexInfo *indexcgopb.BuildIndexInfo) (CodecIndex, error) {
-	index, err := createIndex(ctx, buildIndexInfo, true)
+func CreateIndex(ctx context.Context, info *indexcgopb.BuildIndexInfo) (CodecIndex, error) {
+	return buildIndex(ctx, info, nil)
+}
+
+// CreateTextIndexFromArrow takes ownership of reader until loading completes.
+func CreateTextIndexFromArrow(ctx context.Context, info *indexcgopb.BuildIndexInfo, reader array.RecordReader) (CodecIndex, error) {
+	return buildIndex(ctx, info, reader)
+}
+
+// The source only changes the load step. Prepared input and published artifacts
+// have the same owner whether the source was a storage reader or a sorted column.
+func buildIndex(ctx context.Context, info *indexcgopb.BuildIndexInfo, reader array.RecordReader) (CodecIndex, error) {
+	index, err := newIndexBuilder(ctx, info)
 	if err != nil {
+		if reader != nil {
+			reader.Release()
+		}
+		return nil, err
+	}
+	if reader != nil {
+		err = index.loadTextData(ctx, reader)
+		reader.Release()
+	} else {
+		err = index.LoadData()
+	}
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err == nil {
+		var admitted bool
+		admitted, err = index.TryReserveBuild()
+		if err == nil && !admitted {
+			err = merr.WrapErrServiceInternalMsg("index build admission denied")
+		}
+	}
+	if err == nil {
+		err = index.Build()
+	}
+	if err != nil {
+		_ = index.Delete()
 		return nil, err
 	}
 	return index, nil
+}
+
+type textIndexReader struct {
+	array.RecordReader
+	ctx     context.Context
+	buffers runtime.Pinner
+}
+
+func (r *textIndexReader) Next() bool {
+	if r.ctx.Err() != nil || !r.RecordReader.Next() {
+		return false
+	}
+	// Arrow retains the array, but the C stream also needs stable pointers
+	// to its validity bitmap, offsets and values after get_next returns.
+	for _, buf := range r.Record().Column(0).Data().Buffers() {
+		if buf != nil && buf.Len() > 0 {
+			r.buffers.Pin(&buf.Bytes()[0])
+		}
+	}
+	return true
+}
+
+func (index *CgoIndex) loadTextData(ctx context.Context, reader array.RecordReader) error {
+	if schema := reader.Schema(); schema == nil || schema.NumFields() != 1 || schema.Field(0).Type.ID() != arrow.STRING {
+		return merr.WrapErrDataIntegrityMsg("sorted text index input requires one string column")
+	}
+	source := &textIndexReader{RecordReader: reader, ctx: ctx}
+	defer source.buffers.Unpin()
+	var stream cdata.CArrowArrayStream
+	cdata.ExportRecordReader(source, &stream)
+	input := (*C.struct_ArrowArrayStream)(unsafe.Pointer(&stream))
+	// ImportRecordBatchReader moves the stream on success.
+	defer C.releaseTextIndexStream(input)
+	status := C.LoadTextIndexData(index.indexPtr, input)
+	err := HandleCStatus(&status, "failed to load sorted text index data")
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
 }
 
 func CreateIndexBuilder(ctx context.Context, buildIndexInfo *indexcgopb.BuildIndexInfo) (PreparedIndex, error) {
-	index, err := createIndex(ctx, buildIndexInfo, false)
+	index, err := newIndexBuilder(ctx, buildIndexInfo)
 	if err != nil {
 		return nil, err
 	}
 	return index, nil
 }
 
-func createIndex(ctx context.Context, buildIndexInfo *indexcgopb.BuildIndexInfo, build bool) (*CgoIndex, error) {
+func newIndexBuilder(ctx context.Context, buildIndexInfo *indexcgopb.BuildIndexInfo) (*CgoIndex, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	buildIndexInfoBlob, err := schemautil.MarshalBuildIndexInfoForNative(buildIndexInfo)
 	if err != nil {
 		mlog.Warn(ctx, "marshal buildIndexInfo failed",
@@ -74,12 +164,7 @@ func createIndex(ctx context.Context, buildIndexInfo *indexcgopb.BuildIndexInfo,
 	var indexPtr C.CIndex
 	data := (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(buildIndexInfoBlob)))
 	size := C.uint64_t(len(buildIndexInfoBlob))
-	var status C.CStatus
-	if build {
-		status = C.CreateIndex(&indexPtr, data, size)
-	} else {
-		status = C.CreateIndexBuilder(&indexPtr, data, size)
-	}
+	status := C.CreateIndexBuilder(&indexPtr, data, size)
 	if err := HandleCStatus(&status, "failed to create index"); err != nil {
 		return nil, err
 	}

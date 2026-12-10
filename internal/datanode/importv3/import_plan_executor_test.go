@@ -17,7 +17,6 @@ package importv3
 
 import (
 	"context"
-	"errors"
 	"io"
 	"path/filepath"
 	"strconv"
@@ -25,6 +24,7 @@ import (
 
 	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/bytedance/mockey"
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -37,7 +37,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	importv3pb "github.com/milvus-io/milvus/pkg/v3/proto/importv3pb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -164,7 +163,7 @@ func runExecuteImportPlan(t *testing.T, fake storage.BinlogRecordWriter, sources
 		}).Build()
 	defer writerMock.UnPatch()
 
-	return executeImportPlan(context.Background(), nil, req, req.GetPlan(), nil)
+	return executeImportPlan(context.Background(), nil, req, req.GetPlan(), nil, 0)
 }
 
 // TestExecuteImportPlanManifestLastWrite pins the Storage V3 happy path: two
@@ -244,7 +243,7 @@ func TestExecuteImportPlanFinalLogicalSizes(t *testing.T) {
 			req.LogRange = &datapb.IDRange{Begin: 100, End: 1000}
 			req.Plan.FanIn, req.Plan.Backup = 2, backup
 			cm := storage.NewLocalChunkManager(objectstorage.RootPath(root))
-			result, err := executeImportPlan(context.Background(), cm, req, req.Plan, nil)
+			result, err := executeImportPlan(context.Background(), cm, req, req.Plan, nil, 0)
 			require.NoError(t, err)
 			require.Len(t, result, 1)
 			segment := result[0]
@@ -301,11 +300,10 @@ func (w *planBulkWriter) Close() error { w.closes++; return nil }
 
 func TestExecuteImportPlanWholeSegment(t *testing.T) {
 	initReshardPipelineParams(t)
-	// Force several Arrow batches even for a three-row output segment.
-	require.NoError(t, paramtable.Get().Save(paramtable.Get().DataNodeCfg.ImportBaseBufferSize.Key, "0.000001"))
 	schema := importPlanTestSchema()
 	sources := map[string]fragmentReaderFactory{"f": planFragmentSource(t, []int64{3, 7, 9}, []string{"a", "b", "c"}, importutilv2.FragmentSchema(schema, false))}
 	req := newImportPlanRequest(schema, []*importv3pb.FragmentRef{{Path: "f", Rows: 3}}, 3, defaultImportPlanWriterSpec(schema))
+	req.ReadBasisBytes = 1 // Force three one-row writes.
 	for _, fail := range []bool{false, true} {
 		writer := &planBulkWriter{planFakeBinlogWriter: planFakeBinlogWriter{rows: 3}}
 		if fail {
@@ -441,16 +439,16 @@ func TestBuildImportV3WriterOptionsValidation(t *testing.T) {
 		require.ErrorContains(t, err, "writer format is empty")
 	})
 
-	t.Run("non-positive V2 sizes", func(t *testing.T) {
+	t.Run("V2 multipart size is required but legacy buffer size is ignored", func(t *testing.T) {
 		_, err := buildImportV3WriterOptions(storageConfig, 1, 10, 5, segmentSchema, valid(func(s *importv3pb.WriterSpec) {
 			s.V2 = &importv3pb.V2PackedIOConfig{BufferSize: 0, MultipartSize: 1}
 		}))
-		require.ErrorContains(t, err, "V2 IO sizes must be positive")
+		require.NoError(t, err)
 
 		_, err = buildImportV3WriterOptions(storageConfig, 1, 10, 5, segmentSchema, valid(func(s *importv3pb.WriterSpec) {
 			s.V2 = &importv3pb.V2PackedIOConfig{BufferSize: 1, MultipartSize: -1}
 		}))
-		require.ErrorContains(t, err, "V2 IO sizes must be positive")
+		require.ErrorContains(t, err, "V2 multipart size must be positive")
 	})
 
 	t.Run("invalid TEXT config", func(t *testing.T) {
@@ -552,18 +550,20 @@ func TestImportMergeOrdersRowsAcrossBatchBoundaries(t *testing.T) {
 		require.NoError(t, r.Close())
 		return batch
 	}
-	retain := func(recs ...storage.Record) []storage.Record {
+	reader := func(recs ...storage.Record) storage.RecordReader {
 		for _, r := range recs {
 			r.Retain()
 		}
-		return recs
+		r := &testReader{records: recs}
+		t.Cleanup(func() { require.NoError(t, r.Close()) })
+		return r
 	}
 	left := []storage.Record{record([]int64{1, 2}, []string{"a", "b"}), record([]int64{2, 5}, []string{"c", "d"})}
 	right := []storage.Record{record([]int64{2, 4}, []string{"e", "f"})}
 	out := &captureRecordWriter{}
 	rows, err := storage.MergeSort(1<<20, schema, []storage.RecordReader{
-		storage.NewSimpleRecordsReader(retain(left...)),
-		storage.NewSimpleRecordsReader(retain(right...)),
+		reader(left...),
+		reader(right...),
 	}, out, nil, []int64{100})
 	require.NoError(t, err)
 	require.EqualValues(t, 6, rows)
@@ -577,7 +577,7 @@ func TestImportMergeOrdersRowsAcrossBatchBoundaries(t *testing.T) {
 	}
 	require.Equal(t, []string{"a", "b", "c", "e", "f", "d"}, notes)
 	_, err = storage.MergeSort(1<<20, schema, []storage.RecordReader{
-		storage.NewSimpleRecordsReader(retain(left[1], left[0])),
+		reader(left[1], left[0]),
 	}, out, nil, []int64{100})
 	require.ErrorContains(t, err, "not sorted by the merge key")
 }

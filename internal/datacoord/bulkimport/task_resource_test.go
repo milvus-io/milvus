@@ -17,6 +17,7 @@
 package bulkimport
 
 import (
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -26,42 +27,13 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/taskresource"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/importv3pb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-func TestImportFileBufferSize(t *testing.T) {
-	paramtable.Init()
-	base := Params.DataNodeCfg.ImportBaseBufferSize.GetAsInt64()
-	job := &Job{ImportJob: &datapb.ImportJob{JobID: 1, Vchannels: []string{"a", "b"}, PartitionIDs: []int64{1, 2, 3}}}
-	task := &Task{}
-	task.Task.Store(&datapb.ImportTaskV2{JobID: 1, TaskID: 3})
-
-	// Base buffer per (vchannel, partition) pair, exactly as the worker sizes it,
-	// with no largest-file cap because the worker never applies one.
-	assert.Equal(t, base*2*3, importFileBufferSize(task, job))
-
-	// A snapshot-source task imports into its single target partition, which is
-	// all the request carries, so the worker sizes one partition's buffer.
-	snapshot := &Task{}
-	snapshot.Task.Store(&datapb.ImportTaskV2{JobID: 1, TaskID: 4, FileStats: []*datapb.ImportFileStats{{
-		ImportFile: &internalpb.ImportFile{SnapshotSource: &internalpb.SnapshotImportSource{TargetPartitionId: 2}},
-	}}})
-	assert.Equal(t, base*2, importFileBufferSize(snapshot, job))
-
-	// L0 import: the worker uses the base buffer regardless of shards.
-	l0Job := &Job{ImportJob: &datapb.ImportJob{
-		JobID: 1, Vchannels: []string{"a", "b"}, PartitionIDs: []int64{1, 2, 3},
-		Options: []*commonpb.KeyValuePair{{Key: importutilv2.L0Import, Value: "true"}},
-	}}
-	assert.Equal(t, base, importFileBufferSize(task, l0Job))
-}
-
-// TestImportTaskResource_ManyFilesManyPartitions is the shape the adversarial
-// review called out: a partition-key collection (16 partitions) with many small
-// files. The per-file buffer is 16 x 2 x 16 = 512MiB, but each file only holds
-// its own bytes, so the task is priced at their sum rather than at 100 buffers.
+// Channels and partitions share the task budget even for many small files.
 func TestImportTaskResource_ManyFilesManyPartitions(t *testing.T) {
 	paramtable.Init()
 	const mib = int64(1) << 20
@@ -81,40 +53,68 @@ func TestImportTaskResource_ManyFilesManyPartitions(t *testing.T) {
 	task := &Task{ImportMeta: importMeta}
 	task.Task.Store(&datapb.ImportTaskV2{JobID: 1, TaskID: 3, FileStats: fileStats})
 
-	assert.Equal(t, taskresource.Import(100*mib, 0), task.GetTaskResource())
-	// Far below what "one buffer per file" would have priced.
-	assert.Less(t, task.GetTaskResource().Memory, taskresource.Import(100*importFileBufferSize(task, job), 0).Memory/100)
+	assert.Equal(t, 300*mib, task.GetTaskResource().Memory)
+	fileStats[0].TotalMemorySize = 0
+	assert.Equal(t, 3*taskresource.SegmentMaxSizeBytes(), task.GetTaskResource().Memory)
+}
+
+func TestImportUsesPersistedSegmentTarget(t *testing.T) {
+	paramtable.Init()
+	job := &Job{ImportJob: &datapb.ImportJob{JobID: 1}}
+	im := &Meta{Jobs: map[int64]ImportJob{1: job}}
+	for _, target := range []int64{128 << 20, 2 * taskresource.SegmentMaxSizeBytes()} {
+		pre := &PreImportTask{ImportMeta: im}
+		pre.Task.Store(&datapb.PreImportTask{JobID: 1, SegmentTargetBytes: target})
+		assert.Equal(t, 2*target, pre.GetTaskResource().Memory)
+		for _, source := range []int64{0, 48 << 20, 3 * target} {
+			v2 := &Task{ImportMeta: im}
+			v2.Task.Store(&datapb.ImportTaskV2{JobID: 1, SegmentTargetBytes: target, FileStats: []*datapb.ImportFileStats{{TotalMemorySize: source}}})
+			v3 := NewImportTaskV3(&datapb.ImportTaskV3{JobId: 1, SegmentTargetBytes: target, Fragments: []*importv3pb.FragmentRef{{LogicalBytes: source}}}, im, nil, nil)
+			reshard := newReshardTask(&datapb.ReshardTask{JobId: 1, SegmentTargetBytes: target, DecodedBytes: source}, im, nil, nil)
+			basis := taskresource.ClampMemory(taskresource.BoundedSegmentBasis(source, target))
+			assert.Equal(t, 3*basis, v2.GetTaskResource().Memory)
+			assert.Equal(t, 2*basis, v3.GetTaskResource().Memory)
+			assert.Equal(t, 3*basis, reshard.GetTaskResource().Memory)
+			assert.Equal(t, taskresource.MemorySlots(3*basis), v2.GetTaskSlot())
+			assert.Equal(t, taskresource.MemorySlots(2*basis), v3.GetTaskSlot())
+			assert.Equal(t, taskresource.MemorySlots(3*basis), reshard.GetTaskSlot())
+		}
+	}
 }
 
 func TestImportTaskResource(t *testing.T) {
 	paramtable.Init()
-	base := paramtable.Get().DataNodeCfg.ImportBaseBufferSize.GetAsInt64()
+	const base = int64(16 << 20)
 	job := &Job{ImportJob: &datapb.ImportJob{JobID: 1, Vchannels: []string{"a", "b"}, PartitionIDs: []int64{1, 2, 3}}}
 
 	importMeta := NewMockImportMeta(t)
 	importMeta.EXPECT().GetJob(mock.Anything, int64(1)).Return(job)
 	importMeta.EXPECT().GetJob(mock.Anything, int64(2)).Return(nil)
 
-	// Three files exceeding SegmentMaxSizeBytes() are bounded at 2 * SegmentMaxSizeBytes().
+	// Three files exceeding SegmentMaxSizeBytes() are bounded at 3 * SegmentMaxSizeBytes().
 	imp := &Task{ImportMeta: importMeta}
 	imp.Task.Store(&datapb.ImportTaskV2{JobID: 1, TaskID: 3, FileStats: []*datapb.ImportFileStats{
 		{TotalMemorySize: base * 100}, {TotalMemorySize: base * 100}, {TotalMemorySize: base * 100},
 	}})
 	maxSeg := taskresource.SegmentMaxSizeBytes()
-	assert.Equal(t, taskresource.Import(maxSeg, 0), imp.GetTaskResource())
-	assert.Equal(t, taskcommon.Resource{CPU: taskresource.ImportCPU(), Memory: 2 * maxSeg}, imp.GetTaskResource())
+	assert.Equal(t, taskresource.ImportV2(maxSeg, 0), imp.GetTaskResource())
+	assert.Equal(t, taskcommon.Resource{CPU: taskresource.ImportCPU(), Memory: 3 * maxSeg}, imp.GetTaskResource())
 
-	// Files smaller than SegmentMaxSizeBytes() are charged 2 * total input size.
+	// Small inputs use the working-set minimum before applying the V2 factor.
 	smallFiles := &Task{ImportMeta: importMeta}
 	smallFiles.Task.Store(&datapb.ImportTaskV2{JobID: 1, TaskID: 7, FileStats: []*datapb.ImportFileStats{
 		{TotalMemorySize: base}, {TotalMemorySize: base / 2},
 	}})
-	assert.Equal(t, taskresource.Import(base+base/2, 0), smallFiles.GetTaskResource())
+	assert.Equal(t, taskresource.ImportV2(base+base/2, 0), smallFiles.GetTaskResource())
 
-	// Pre-import with unknown file sizes falls back to one base buffer per file.
+	// A scan reserves one task-wide read basis plus decoding, including on partial stats.
 	pre := &PreImportTask{ImportMeta: importMeta}
 	pre.Task.Store(&datapb.PreImportTask{JobID: 1, TaskID: 4, FileStats: []*datapb.ImportFileStats{{}, {}}})
-	assert.Equal(t, taskresource.PreImport(2*base), pre.GetTaskResource())
+	assert.Equal(t, 2*maxSeg, pre.GetTaskResource().Memory)
+	pre.Task.Store(&datapb.PreImportTask{JobID: 1, FileStats: []*datapb.ImportFileStats{{TotalMemorySize: base}, {FileSize: base}}})
+	assert.Equal(t, 2*maxSeg, pre.GetTaskResource().Memory)
+	pre.Task.Store(&datapb.PreImportTask{JobID: 1, FileStats: []*datapb.ImportFileStats{{TotalMemorySize: base}, {TotalMemorySize: base}}})
+	assert.Equal(t, 2*maxSeg, pre.GetTaskResource().Memory)
 
 	// Job dropped between enqueue and dispatch: the floor, never zero.
 	orphanImport := &Task{ImportMeta: importMeta}
@@ -125,7 +125,7 @@ func TestImportTaskResource(t *testing.T) {
 	// not change its answer.
 	orphanPre := &PreImportTask{ImportMeta: importMeta}
 	orphanPre.Task.Store(&datapb.PreImportTask{JobID: 2, TaskID: 6, FileStats: []*datapb.ImportFileStats{{}}})
-	assert.Equal(t, taskresource.PreImport(base), orphanPre.GetTaskResource())
+	assert.Equal(t, taskresource.PreImportV2(0, 0), orphanPre.GetTaskResource())
 }
 
 // TestSnapshotImportTaskResource: a snapshot-source reader reserves its row
@@ -134,7 +134,7 @@ func TestImportTaskResource(t *testing.T) {
 // not only the read buffers.
 func TestSnapshotImportTaskResource(t *testing.T) {
 	paramtable.Init()
-	base := paramtable.Get().DataNodeCfg.ImportBaseBufferSize.GetAsInt64()
+	base := taskresource.SegmentMaxSizeBytes()
 	deleteBudget := paramtable.Get().DataNodeCfg.ImportDeleteBufferSize.GetAsInt64()
 	job := &Job{ImportJob: &datapb.ImportJob{JobID: 1, Vchannels: []string{"a", "b"}, PartitionIDs: []int64{1, 2, 3}}}
 	l0Job := &Job{ImportJob: &datapb.ImportJob{
@@ -150,7 +150,7 @@ func TestSnapshotImportTaskResource(t *testing.T) {
 		files := make([]*datapb.ImportFileStats, 0, 3)
 		for i := 0; i < 3; i++ {
 			files = append(files, &datapb.ImportFileStats{
-				// Small files: the ordinary formula would price them at 1 byte each.
+				// The three sources together fit below the working-set minimum.
 				TotalMemorySize: 1,
 				ImportFile: &internalpb.ImportFile{SnapshotSource: &internalpb.SnapshotImportSource{
 					TargetPartitionId: 2, Version: version,
@@ -160,51 +160,44 @@ func TestSnapshotImportTaskResource(t *testing.T) {
 		return files
 	}
 
-	// One target partition: per-reader buffer = base x 2 vchannels.
-	perReader := base * 2
+	// All three one-byte sources share the same task basis.
+	const perReader = int64(1)
 	private := &Task{ImportMeta: importMeta}
 	private.Task.Store(&datapb.ImportTaskV2{JobID: 1, TaskID: 10, FileStats: snapshotFiles(4)})
 	// The memory factor applies to the row buffers only; delete budgets are
 	// fixed-size reservations and are added once.
-	assert.Equal(t, taskresource.Import(3*perReader, 3*deleteBudget), private.GetTaskResource())
-	factor := paramtable.Get().DataCoordCfg.TaskResourceImportMemoryFactor.GetAsFloat()
-	assert.Equal(t, int64(float64(3*perReader)*factor)+3*deleteBudget, private.GetTaskResource().Memory)
+	assert.Equal(t, taskresource.ImportV2(3*perReader, 3*deleteBudget), private.GetTaskResource())
+	assert.Equal(t, 3*taskresource.ClampMemory(3*perReader)+3*deleteBudget, private.GetTaskResource().Memory)
 
 	shared := &Task{ImportMeta: importMeta}
 	shared.Task.Store(&datapb.ImportTaskV2{JobID: 1, TaskID: 11, FileStats: snapshotFiles(5)})
 	assert.True(t, importutilv2.SnapshotSourceUsesSharedL0(shared.GetFileStats()[0].GetImportFile().GetSnapshotSource()))
-	assert.Equal(t, taskresource.Import(3*perReader, 3*deleteBudget+deleteBudget), shared.GetTaskResource())
+	assert.Equal(t, taskresource.ImportV2(3*perReader, 3*deleteBudget+deleteBudget), shared.GetTaskResource())
 
 	// The slot comes from the same bytes.
-	rowBytes, deleteBytes, ok := snapshotImportBufferBytes(shared, job, perReader)
-	assert.True(t, ok)
-	bytes := rowBytes + deleteBytes
-	assert.Equal(t, 3*(perReader+deleteBudget)+deleteBudget, bytes)
+	bytes := shared.GetTaskResource().Memory
 	memoryLimitPerSlot := paramtable.Get().DataCoordCfg.ImportMemoryLimitPerSlot.GetAsInt64()
 	cpuBasedSlots := max(int64(1), 3/paramtable.Get().DataCoordCfg.ImportFileNumPerSlot.GetAsInt64())
 	assert.Equal(t, max(cpuBasedSlots, (bytes-1)/memoryLimitPerSlot+1), shared.GetTaskSlot())
 
-	// Pre-import of snapshot files: one base buffer plus a delete budget per reader.
+	// Pre-import of snapshot files: a scan plus one delete budget per reader.
 	pre := &PreImportTask{ImportMeta: importMeta}
 	pre.Task.Store(&datapb.PreImportTask{JobID: 1, TaskID: 12, FileStats: snapshotFiles(4)})
-	assert.Equal(t, taskresource.PreImport(3*(base+deleteBudget)), pre.GetTaskResource())
+	assert.Equal(t, taskresource.PreImportV2(base, 3*deleteBudget), pre.GetTaskResource())
 
 	// L0 import is not a snapshot reservation, whatever its files say.
 	l0 := &Task{ImportMeta: importMeta}
 	l0.Task.Store(&datapb.ImportTaskV2{JobID: 2, TaskID: 13, FileStats: snapshotFiles(4)})
-	_, _, ok = snapshotImportBufferBytes(l0, l0Job, base)
-	assert.False(t, ok)
-	assert.Equal(t, taskresource.Import(3, 0), l0.GetTaskResource())
+	assert.Zero(t, snapshotDeleteBytes(l0, l0Job))
+	assert.Equal(t, taskresource.ImportV2(3, 0), l0.GetTaskResource())
 
-	// A pre-import whose job is gone keeps the ordinary per-file price.
+	// A pre-import whose job is gone uses the ordinary scan budget.
 	orphanPre := &PreImportTask{ImportMeta: importMeta}
 	orphanPre.Task.Store(&datapb.PreImportTask{JobID: 3, TaskID: 14, FileStats: snapshotFiles(4)})
-	assert.Equal(t, taskresource.PreImport(3), orphanPre.GetTaskResource())
+	assert.Equal(t, taskresource.PreImportV2(0, 0), orphanPre.GetTaskResource())
 }
 
-// TestImportNodeMemoryShare: an import whose readers all reserve from the
-// worker's import allocator is bounded at placement by the allocator's share
-// of the node; an L0 import and a plain pre-import are not.
+// Only snapshot reservations are bounded at placement by the allocator.
 func TestImportNodeMemoryShare(t *testing.T) {
 	paramtable.Init()
 	share := taskresource.ImportNodeMemoryShare()
@@ -216,7 +209,7 @@ func TestImportNodeMemoryShare(t *testing.T) {
 	}}
 	importMeta := NewMockImportMeta(t)
 	importMeta.EXPECT().GetJob(mock.Anything, int64(1)).Return(job)
-	importMeta.EXPECT().GetJob(mock.Anything, int64(2)).Return(l0Job)
+	importMeta.EXPECT().GetJob(mock.Anything, int64(2)).Return(l0Job).Maybe()
 	importMeta.EXPECT().GetJob(mock.Anything, int64(3)).Return(nil)
 	snapshotFile := []*datapb.ImportFileStats{{ImportFile: &internalpb.ImportFile{
 		SnapshotSource: &internalpb.SnapshotImportSource{TargetPartitionId: 1, Version: 4},
@@ -234,8 +227,10 @@ func TestImportNodeMemoryShare(t *testing.T) {
 		return task
 	}
 
-	assert.Equal(t, taskresource.ImportTaskNodeMemoryShare(), newImport(1).NodeMemoryShare(), "an import also holds batches waiting for sync")
-	assert.Greater(t, newImport(1).NodeMemoryShare(), share)
+	assert.Zero(t, newImport(1).NodeMemoryShare(), "ordinary imports reserve the whole task budget")
+	snapshot := newImport(1)
+	snapshot.Task.Load().FileStats = snapshotFile
+	assert.Equal(t, taskresource.ImportTaskNodeMemoryShare(), snapshot.NodeMemoryShare())
 	assert.Zero(t, newImport(2).NodeMemoryShare(), "L0 import")
 	assert.Zero(t, newImport(3).NodeMemoryShare(), "job gone")
 	assert.Equal(t, share, newPre(1, snapshotFile).NodeMemoryShare())
@@ -243,32 +238,66 @@ func TestImportNodeMemoryShare(t *testing.T) {
 	assert.Zero(t, newPre(3, snapshotFile).NodeMemoryShare(), "job gone")
 }
 
-// The count-only V3 preimport is priced at one base read buffer per file, from
-// the task's own file count: the worker counts every file at once, and a JSON
-// or CSV file is scanned through one buffer. The files are not resolved, so a
-// parquet file is priced the same.
 func TestPreImportV3TaskResource(t *testing.T) {
 	paramtable.Init()
-	filesWithSizes := func(sizes ...int64) *preImportV3Task {
-		stats := make([]*datapb.ImportV3FileStats, len(sizes))
-		for i, sz := range sizes {
-			stats[i] = &datapb.ImportV3FileStats{FileId: int64(i + 1), TotalMemorySize: sz}
-		}
-		return newPreImportTaskV3(&datapb.PreImportTaskV3{JobId: 1, TaskId: 2, FileStats: stats}, nil)
+	const target int64 = 128 << 20
+	scan := 2 * target
+	footer := taskresource.ClampMemory(2 * Params.DataCoordCfg.ImportParquetFooterMaxSize.GetAsInt64())
+	for _, tc := range []struct {
+		name   string
+		paths  []string
+		backup bool
+		want   int64
+	}{
+		{"parquet", []string{"a.parquet", "b.parquet"}, false, footer},
+		{"numpy", []string{"a.npy"}, false, taskresource.ClampMemory(0)},
+		{"backup", []string{"prefix/"}, true, taskresource.ClampMemory(0)},
+		{"mixed", []string{"a.parquet", "b.csv"}, false, scan},
+		{"scan", []string{"a.json"}, false, scan},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			job := &Job{ImportJob: &datapb.ImportJob{JobID: 1}}
+			if tc.backup {
+				job.Options = []*commonpb.KeyValuePair{{Key: importutilv2.BackupFlag, Value: "true"}}
+			}
+			var stats []*datapb.ImportV3FileStats
+			for i, path := range tc.paths {
+				job.Files = append(job.Files, &internalpb.ImportFile{Id: int64(i + 1), Paths: []string{path}})
+				stats = append(stats, &datapb.ImportV3FileStats{FileId: int64(i + 1)})
+			}
+			im := &Meta{Jobs: map[int64]ImportJob{1: job}}
+			task := newPreImportTaskV3(&datapb.PreImportTaskV3{JobId: 1, TaskId: 2, FileStats: stats, SegmentTargetBytes: target}, im)
+			assert.Equal(t, tc.want, task.GetTaskResource().Memory)
+			for _, file := range stats {
+				file.DecodedBytes = 100 << 20
+			}
+			assert.Equal(t, tc.want, task.GetTaskResource().Memory, "retry")
+			assert.EqualValues(t, 1, task.GetTaskSlot())
+		})
 	}
-	price := func(task *preImportV3Task) taskcommon.Resource {
-		return task.GetTaskResource()
+}
+
+func TestPreImportV3FooterReservation(t *testing.T) {
+	paramtable.Init()
+	limit := &Params.DataCoordCfg.ImportParquetFooterMaxSize
+	defer limit.SwapTempValue(limit.SwapTempValue("50331648"))
+	job := &Job{ImportJob: &datapb.ImportJob{JobID: 1}}
+	im := &Meta{Jobs: map[int64]ImportJob{1: job}}
+	task := newPreImportTaskV3(&datapb.PreImportTaskV3{
+		JobId: 1, SegmentTargetBytes: 128 << 20, FileStats: []*datapb.ImportV3FileStats{{FileId: 1}},
+	}, im)
+	assert.EqualValues(t, 256<<20, task.GetTaskResource().Memory, "unresolved input requires a scan")
+	job.Files = []*internalpb.ImportFile{{Id: 1, Paths: []string{"a.parquet"}}}
+	assert.EqualValues(t, 96<<20, task.GetTaskResource().Memory)
+	clone := task.Clone().(*preImportV3Task)
+	assert.Same(t, task.mode.Load(), clone.mode.Load())
+	task.setV3FileStats([]*datapb.ImportV3FileStats{{FileId: 2}})
+	assert.EqualValues(t, 256<<20, task.GetTaskResource().Memory)
+	assert.EqualValues(t, 96<<20, clone.GetTaskResource().Memory)
+	for _, invalid := range []string{"0", "-1"} {
+		limit.SwapTempValue(invalid)
+		assert.EqualValues(t, 128<<20, clone.GetTaskResource().Memory)
 	}
-	maxSeg := taskresource.SegmentMaxSizeBytes()
-	const mib = int64(1 << 20)
-
-	base := paramtable.Get().DataNodeCfg.ImportBaseBufferSize.GetAsInt64()
-	// Unknown input sizes fall back to one base buffer per file.
-	assert.Equal(t, taskresource.PreImport(2*base), price(filesWithSizes(0, 0)))
-	assert.Equal(t, taskresource.PreImport(0), price(filesWithSizes()))
-	assert.Equal(t, int64(1), filesWithSizes(0, 0).GetTaskSlot())
-
-	// Known input sizes budget 2 * min(inputSize, SegmentMaxSizeBytes()).
-	assert.Equal(t, taskcommon.Resource{CPU: taskresource.ImportCPU(), Memory: 2 * 100 * mib}, price(filesWithSizes(60*mib, 40*mib)))
-	assert.Equal(t, taskcommon.Resource{CPU: taskresource.ImportCPU(), Memory: 2 * maxSeg}, price(filesWithSizes(2*maxSeg)))
+	limit.SwapTempValue("9223372036854775807")
+	assert.EqualValues(t, math.MaxInt64, clone.GetTaskResource().Memory)
 }

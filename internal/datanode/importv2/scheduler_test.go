@@ -37,6 +37,8 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/datanode/taskcost"
+	"github.com/milvus-io/milvus/internal/flushcommon/metacache"
 	"github.com/milvus-io/milvus/internal/flushcommon/syncmgr"
 	"github.com/milvus-io/milvus/internal/json"
 	"github.com/milvus-io/milvus/internal/mocks"
@@ -185,13 +187,12 @@ func TestSnapshotCMEKTargetOnlyNullableTextBothPhases(t *testing.T) {
 	}).Build()
 	defer openPatch.UnPatch()
 	imported := 0
-	syncPatch := mockey.Mock((*ImportTask).sync).To(func(_ *ImportTask, data HashedData) ([]*conc.Future[struct{}], []syncmgr.Task, error) {
-		rows := data[0][0]
+	syncPatch := mockey.Mock((*ImportTask).submitRows).To(func(_ *ImportTask, rows *storage.InsertData, _ int64, _ *[]importWrite) error {
 		imported += rows.GetRowNum()
 		assert.Equal(t, int64(42), rows.Data[100].GetRow(0))
 		assert.Equal(t, []bool{false}, rows.Data[101].GetValidData())
 		assert.Nil(t, rows.Data[101].GetRow(0), "the target-only TEXT must be NULL at the write boundary")
-		return nil, nil, nil
+		return nil
 	}).Build()
 	defer syncPatch.UnPatch()
 	file := &internalpb.ImportFile{Id: 1, SnapshotSource: &internalpb.SnapshotImportSource{
@@ -239,7 +240,7 @@ func TestSnapshotSharedTaskLifecycle(t *testing.T) {
 			if mode == "cancel_wait_slot" {
 				old := paramtable.Get().DataNodeCfg.ImportMemoryLimitPercentage.SwapTempValue("100")
 				defer paramtable.Get().DataNodeCfg.ImportMemoryLimitPercentage.SwapTempValue(old)
-				ma.systemTotalMemory = paramtable.Get().DataNodeCfg.ImportBaseBufferSize.GetAsInt64() + 2*paramtable.Get().DataNodeCfg.ImportDeleteBufferSize.GetAsInt64()
+				ma.systemTotalMemory = (16 << 20) + 2*paramtable.Get().DataNodeCfg.ImportDeleteBufferSize.GetAsInt64()
 			}
 			if mode == "admission_error" {
 				ma.systemTotalMemory = 0
@@ -247,7 +248,9 @@ func TestSnapshotSharedTaskLifecycle(t *testing.T) {
 			memoryPatch := mockey.Mock(GetMemoryAllocator).Return(ma).Build()
 			defer memoryPatch.UnPatch()
 			manager := NewTaskManager()
-			task := NewPreImportTask(&datapb.PreImportRequest{TaskID: 1}, manager, nil, taskcommon.Resource{})
+			task := NewPreImportTask(&datapb.PreImportRequest{
+				TaskID: 1, SnapshotL0Source: &internalpb.SnapshotImportL0Source{},
+			}, manager, nil, taskcommon.Resource{})
 			defer task.Cancel()
 			manager.Add(task)
 			ctx, cancel := context.WithCancel(context.Background())
@@ -493,17 +496,13 @@ func TestSnapshotL0BothImportPhases(t *testing.T) {
 			deltaPatch := mockey.Mock(packed.GetDeltaLogPathsFromManifest).Return(manifestDeletes, nil).Build()
 			defer deltaPatch.UnPatch()
 			var imported []int64
-			syncPatch := mockey.Mock((*ImportTask).sync).To(func(task *ImportTask, data HashedData) ([]*conc.Future[struct{}], []syncmgr.Task, error) {
+			syncPatch := mockey.Mock((*ImportTask).submitRows).To(func(task *ImportTask, rows *storage.InsertData, _ int64, _ *[]importWrite) error {
 				assert.Same(t, targetCM, task.cm, "source resolution must not replace the target writer client")
 				assert.Same(t, targetCfg, task.req.StorageConfig)
-				for _, partitions := range data {
-					for _, rows := range partitions {
-						for i := 0; i < rows.GetRowNum(); i++ {
-							imported = append(imported, rows.Data[100].GetRow(i).(int64))
-						}
-					}
+				for i := 0; i < rows.GetRowNum(); i++ {
+					imported = append(imported, rows.Data[100].GetRow(i).(int64))
 				}
-				return nil, nil, nil
+				return nil
 			}).Build()
 			defer syncPatch.UnPatch()
 			file := &internalpb.ImportFile{Id: 1, SnapshotSource: &internalpb.SnapshotImportSource{
@@ -633,8 +632,6 @@ func TestSnapshotReaderBudgetsAndCleanup(t *testing.T) {
 	type snapshotErrorReader struct{ importutilv2.Reader }
 	paramtable.Init()
 	const mib = int64(1024 * 1024)
-	oldRow := paramtable.Get().DataNodeCfg.ImportBaseBufferSize.SwapTempValue(strconv.FormatInt(16*mib, 10))
-	defer paramtable.Get().DataNodeCfg.ImportBaseBufferSize.SwapTempValue(oldRow)
 	oldDelete := paramtable.Get().DataNodeCfg.ImportDeleteBufferSize.SwapTempValue(strconv.FormatInt(16*mib, 10))
 	defer paramtable.Get().DataNodeCfg.ImportDeleteBufferSize.SwapTempValue(oldDelete)
 	oldPercentage := paramtable.Get().DataNodeCfg.ImportMemoryLimitPercentage.SwapTempValue("10")
@@ -672,14 +669,16 @@ func TestSnapshotReaderBudgetsAndCleanup(t *testing.T) {
 			file := &internalpb.ImportFile{Id: 1, SnapshotSource: &internalpb.SnapshotImportSource{
 				Version: 1, ManifestPath: packed.MarshalManifestPath("snapshot/segment/10", 7), SourceCommitTimestamp: 300,
 			}}
+			var basis int64
 			wantRow, wantDelete, wantReserved := 8*mib, 16*mib, 24*mib
 			if !tc.snapshot {
 				file.SnapshotSource = nil
 				file.Paths = []string{"rows.json"}
-				wantRow, wantDelete, wantReserved = 16*mib, 0, 16*mib
-				if tc.preimport {
-					wantReserved = 0 // Ordinary PreImport does not reserve memory.
-				}
+				// Ordinary readers use the task basis even when the snapshot
+				// allocator would clamp a 16 MiB row buffer to 8 MiB.
+				basis = 48 * mib
+				wantRow = basis / paramtable.Get().CommonCfg.ReadBatchCount.GetAsInt64()
+				wantDelete, wantReserved = 0, 0
 			}
 			if tc.pkRange {
 				file.IdRange = &commonpb.IDRange{Begin: 10, End: 20}
@@ -701,8 +700,6 @@ func TestSnapshotReaderBudgetsAndCleanup(t *testing.T) {
 				if gotFile != file {
 					return nil, merr.WrapErrServiceInternalMsg("task did not retain its import file")
 				}
-				// Check the real task-to-reader boundary, not only allocator
-				// arithmetic: only snapshot readers shrink from 16 to 8 MiB.
 				if int64(rowBuffer) != wantRow || deleteBudget != wantDelete || ma.usedMemory != wantReserved {
 					return nil, merr.WrapErrServiceInternalMsg("reader budgets do not match the clamped reservation")
 				}
@@ -727,12 +724,12 @@ func TestSnapshotReaderBudgetsAndCleanup(t *testing.T) {
 			var task Task
 			if tc.preimport {
 				task = NewPreImportTask(&datapb.PreImportRequest{
-					TaskID: 1, Schema: schema, Options: options,
+					TaskID: 1, Schema: schema, Options: options, ReadBasisBytes: basis,
 					ImportFiles: []*internalpb.ImportFile{file}, PartitionIDs: []int64{1}, Vchannels: []string{"v1"},
 				}, manager, nil, taskcommon.Resource{})
 			} else {
 				task = NewImportTask(&datapb.ImportRequest{
-					TaskID: 1, Schema: schema, Options: options,
+					TaskID: 1, Schema: schema, Options: options, ReadBasisBytes: basis,
 					Files: []*internalpb.ImportFile{file}, PartitionIDs: []int64{1}, Vchannels: []string{"v1"},
 				}, manager, nil, nil, taskcommon.Resource{})
 			}
@@ -1190,6 +1187,39 @@ func (s *SchedulerSuite) TestScheduler_ImportFile() {
 	s.NoError(err)
 }
 
+func (s *SchedulerSuite) TestImportSingleRowWithGeneratedIDs() {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", IsPrimaryKey: true, AutoID: true, DataType: schemapb.DataType_Int64},
+		{
+			FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector,
+			TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "128"}},
+		},
+	}}
+	data := &storage.InsertData{Data: map[int64]storage.FieldData{
+		101: &storage.FloatVectorFieldData{Dim: 128, Data: make([]float32, 128)},
+	}}
+	req := &datapb.ImportRequest{
+		JobID: 10, TaskID: 11, CollectionID: 12, PartitionIDs: []int64{13}, Vchannels: []string{"v0"},
+		Schema: schema, Files: []*internalpb.ImportFile{{Paths: []string{"row.json"}}},
+		Ts: 1000, IDRange: &datapb.IDRange{Begin: 1, End: 100},
+		RequestSegments: []*datapb.ImportRequestSegment{{SegmentID: 14, PartitionID: 13, Vchannel: "v0"}},
+		ReadBasisBytes:  int64(data.GetMemorySize()),
+	}
+	task := NewImportTask(req, s.manager, s.syncMgr, s.cm, taskcommon.Resource{Memory: 64 << 20}).(*ImportTask)
+	defer task.Cancel()
+	s.manager.Add(task)
+	reader := importutilv2.NewMockReader(s.T())
+	reader.EXPECT().Read().Return(data, nil).Once()
+	reader.EXPECT().Read().Return(nil, io.EOF).Once()
+	s.syncMgr.EXPECT().SyncDataWithChunkManager(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
+		func(context.Context, syncmgr.Task, storage.ChunkManager, ...func(error) error) (*conc.Future[struct{}], error) {
+			return conc.Go(func() (struct{}, error) { return struct{}{}, nil }), nil
+		}).Once()
+	s.Require().NoError(task.importFile(reader, nil))
+	s.Greater(int64(data.GetRowSize(0)), req.GetReadBasisBytes())
+	s.Equal(req.GetReadBasisBytes(), task.bufferBasis())
+}
+
 func (s *SchedulerSuite) TestScheduler_ImportFileWithFunction() {
 	paramtable.Init()
 	paramtable.Get().CredentialCfg.Credential.GetFunc = func() map[string]string {
@@ -1563,7 +1593,7 @@ func (s *SchedulerSuite) TestScheduler_CanceledReadersRemainAccountedByAllocator
 			task := newFakeImportTask(3101, s.manager, nil)
 			task.resource = taskcommon.Resource{CPU: 1, Memory: 256 << 20}
 			s.manager.Add(task)
-			s.Require().NoError(ma.BlockingAllocate(task.ctx, 3101, 512<<20))
+			s.Require().NoError(reserveTestMemory(task.ctx, ma, 3101, 512<<20))
 			if removed {
 				s.manager.Remove(3101)
 			} else {
@@ -1637,8 +1667,8 @@ func (s *SchedulerSuite) TestScheduler_ResourceCoversAllocatorReservations() {
 	s.Equal(priced, s.scheduler.Resource(), "nothing reserved yet: the priced booking")
 
 	// Two readers each reserve a 512MiB buffer for files priced far below it.
-	s.Require().NoError(ma.BlockingAllocate(context.Background(), 3201, 512<<20))
-	s.Require().NoError(ma.BlockingAllocate(context.Background(), 3201, 512<<20))
+	s.Require().NoError(reserveTestMemory(context.Background(), ma, 3201, 512<<20))
+	s.Require().NoError(reserveTestMemory(context.Background(), ma, 3201, 512<<20))
 	s.Equal(int64(1<<30), ma.Used())
 	s.Equal(taskcommon.Resource{CPU: 1, Memory: 1 << 30}, s.scheduler.Resource())
 
@@ -1650,7 +1680,7 @@ func (s *SchedulerSuite) TestScheduler_ResourceCoversAllocatorReservations() {
 	// A reservation with no booked task still counts: a node is never reported
 	// idle while import buffers are held.
 	s.manager.Update(3201, UpdateState(datapb.ImportTaskStateV2_Completed))
-	s.Require().NoError(ma.BlockingAllocate(context.Background(), 3202, 256<<20))
+	s.Require().NoError(reserveTestMemory(context.Background(), ma, 3202, 256<<20))
 	s.Equal(taskcommon.Resource{Memory: 256 << 20}, s.scheduler.Resource())
 	ma.Release(3202, 256<<20)
 }
@@ -1715,4 +1745,82 @@ func (s *SchedulerSuite) TestScheduler_FailureCancelsSiblingsDuringSubmission() 
 	s.scheduler.collectCompletedTasks()
 	s.Empty(s.scheduler.futures)
 	s.Equal(datapb.ImportTaskStateV2_Failed, s.manager.Get(3501).GetState())
+}
+
+func TestImportWriteBufferUsesOutputSegments(t *testing.T) {
+	paramtable.Init()
+	for _, tc := range []struct{ files, segments, outputs int }{
+		{1, 4, 4}, // one partition can span multiple segments
+		{4, 1, 1}, // files can share a segment
+		{2, 0, 6}, // legacy request without assignments
+	} {
+		req := &datapb.ImportRequest{
+			ReadBasisBytes: 1024,
+			Files:          make([]*internalpb.ImportFile, tc.files),
+			Vchannels:      []string{"a", "b"}, PartitionIDs: []int64{1, 2, 3},
+		}
+		for i := range tc.segments {
+			req.RequestSegments = append(req.RequestSegments, &datapb.ImportRequestSegment{SegmentID: int64(i + 1), Vchannel: "a", PartitionID: 1})
+		}
+		task := &ImportTask{req: req}
+		require.Equal(t, taskcost.NewBudget(req.ReadBasisBytes).WriteBufferBytes(tc.outputs), task.writeBufferSize())
+	}
+}
+
+func TestSnapshotWriteBufferIndependentOfReaderReservation(t *testing.T) {
+	paramtable.Init()
+	percentage := &paramtable.Get().DataNodeCfg.ImportMemoryLimitPercentage
+	defer percentage.SwapTempValue(percentage.SwapTempValue("100"))
+	req := &datapb.ImportRequest{
+		Files:           []*internalpb.ImportFile{{SnapshotSource: &internalpb.SnapshotImportSource{}}},
+		RequestSegments: []*datapb.ImportRequestSegment{{SegmentID: 1}, {SegmentID: 2}},
+	}
+	task := &ImportTask{req: req}
+	const preferred = int64(128) << 20
+	private, err := NewMemoryAllocator(preferred).Allocate(t.Context(), 1, preferred, 64<<20)
+	require.NoError(t, err)
+	shared, _, err := NewMemoryAllocator(preferred).AllocateSnapshotTask(t.Context(), 1, preferred, 32<<20, 2)
+	require.NoError(t, err)
+	for _, admitted := range []int64{private, shared} {
+		require.EqualValues(t, 64<<20, admitted)
+		require.Equal(t, taskcost.NewBudget(req.ReadBasisBytes).WriteBufferBytes(2), task.writeBufferSize())
+	}
+}
+
+func TestImportInitializesSharedSegmentBeforeSync(t *testing.T) {
+	paramtable.Init()
+	req := &datapb.ImportRequest{
+		Schema:       &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}}},
+		CollectionID: 1, PartitionIDs: []int64{2}, Vchannels: []string{"ch"},
+		Files:           []*internalpb.ImportFile{{Id: 1}, {Id: 2}},
+		RequestSegments: []*datapb.ImportRequestSegment{{SegmentID: 3, Vchannel: "ch", PartitionID: 2}},
+		StorageVersion:  storage.StorageV3, UseLoonFfi: true, StorageConfig: &indexpb.StorageConfig{RootPath: "root"},
+	}
+	task := NewImportTask(req, nil, nil, nil, taskcommon.Resource{}).(*ImportTask)
+	defer task.Cancel()
+	cache := task.metaCaches["ch"]
+	initial, ok := cache.GetSegmentByID(3)
+	require.True(t, ok)
+	base := storage.SegmentManifestBasePath("root", 1, 2, 3)
+	require.Equal(t, packed.MarshalManifestPath(base, packed.ManifestEarliest), initial.ManifestPath())
+	next := packed.MarshalManifestPath(base, 7)
+	for i := range req.Files {
+		_, err := NewSyncTask(task.allocator, task.metaCaches, 0, 3, 2, 1, "ch", &storage.InsertData{}, nil, nil, req.StorageConfig, nil)
+		require.NoError(t, err)
+		if i == 0 {
+			cache.UpdateSegments(metacache.MergeSegmentAction(metacache.UpdateNumOfRows(10), metacache.UpdateManifestPath(next)), metacache.WithSegmentIDs(3))
+		}
+	}
+	current, ok := cache.GetSegmentByID(3)
+	require.True(t, ok)
+	require.EqualValues(t, 10, current.FlushedRows())
+	require.Same(t, initial.GetBloomFilterSet(), current.GetBloomFilterSet())
+	require.Same(t, initial.Statistics(), current.Statistics())
+	require.Equal(t, next, current.ManifestPath())
+	l0 := NewL0ImportTask(req, nil, nil, nil, taskcommon.Resource{}).(*L0ImportTask)
+	defer l0.Cancel()
+	segment, ok := l0.metaCaches["ch"].GetSegmentByID(3)
+	require.True(t, ok)
+	require.EqualValues(t, storage.StorageV2, segment.GetStorageVersion())
+	require.Empty(t, segment.ManifestPath())
 }

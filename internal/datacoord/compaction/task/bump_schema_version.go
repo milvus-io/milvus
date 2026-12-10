@@ -82,15 +82,18 @@ func (t *BumpSchemaVersionTask) GetTaskProto() *datapb.CompactionTask {
 	return t.taskProto.Load().(*datapb.CompactionTask)
 }
 
-// GetTaskResource: a schema bump streams one segment through the mix
-// compaction writer, so it is priced like a mix compaction of that segment.
 func (t *BumpSchemaVersionTask) GetTaskResource() taskcommon.Resource {
 	return t.resource.Get(func() (taskcommon.Resource, bool) {
-		inputSize, ok := compactionInputSize(t.meta, t.GetTaskProto())
-		if !ok {
+		task := t.GetTaskProto()
+		if len(task.GetInputSegments()) != 1 || task.GetSchema() == nil {
 			return taskresource.Default(), false
 		}
-		return taskresource.MixCompaction(inputSize, 0, 0, t.GetTaskProto().GetMaxSize()), true
+		segment := t.meta.GetHealthySegment(context.TODO(), task.GetInputSegments()[0])
+		if segment == nil {
+			return taskresource.Default(), false
+		}
+		resource, _ := taskresource.BumpSchemaVersion(segment, task.GetSchema(), task.GetMaxSize())
+		return resource, true
 	})
 }
 
@@ -139,6 +142,10 @@ func (t *BumpSchemaVersionTask) BuildCompactionRequest() (*datapb.CompactionPlan
 		segInfo := t.meta.GetHealthySegment(context.TODO(), segID)
 		if segInfo == nil {
 			return nil, merr.WrapErrSegmentNotFound(segID)
+		}
+		// Bump is one-to-one. Its streaming limit excludes non-buffer charges.
+		if _, basis := taskresource.BumpSchemaVersion(segInfo, taskProto.GetSchema(), taskProto.GetMaxSize()); basis > 0 {
+			plan.ReadBasisBytes = basis
 		}
 		plan.SegmentBinlogs = append(plan.SegmentBinlogs, &datapb.CompactionSegmentBinlogs{
 			SegmentID:           segID,

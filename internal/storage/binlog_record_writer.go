@@ -59,6 +59,13 @@ type BinlogRecordWriter interface {
 	Schema() *schemapb.CollectionSchema
 }
 
+// AbortBinlogWriter discards unfinished writes without committing a manifest.
+func AbortBinlogWriter(writer BinlogRecordWriter) {
+	if aborter, ok := writer.(interface{ Abort() }); ok {
+		aborter.Abort()
+	}
+}
+
 // SegmentManifestBasePath returns the loon manifest base path for a segment's
 // insert log: <rootPath>/insert_log/<collectionID>/<partitionID>/<segmentID>.
 //

@@ -412,6 +412,35 @@ func (suite *ReaderSuite) TestDecodeError() {
 	testLinesDecode("{\"pk\": 3}\n{\"pk\": 4}\n", false)
 }
 
+func (suite *ReaderSuite) TestReadLinesBoundsGeneratedVectors() {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", IsPrimaryKey: true, DataType: schemapb.DataType_Int64},
+		{
+			FieldID: 101, Name: "text", DataType: schemapb.DataType_VarChar,
+			TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "128"}},
+		},
+		{
+			FieldID: 102, Name: "vec", DataType: schemapb.DataType_FloatVector, IsFunctionOutput: true,
+			TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "1536"}},
+		},
+	}}
+	cm := mocks.NewChunkManager(suite.T())
+	cm.EXPECT().Reader(mock.Anything, mock.Anything).Return(importcommon.NewMockReader(`{"pk":1,"text":"a"}
+{"pk":2,"text":"b"}
+{"pk":3,"text":"c"}`), nil)
+	reader, err := NewLinesReader(context.Background(), cm, schema, "vectors.jsonl", 32<<10)
+	suite.Require().NoError(err)
+	defer reader.Close()
+	for _, keys := range [][]int64{{1, 2}, {3}} {
+		data, err := reader.Read()
+		suite.Require().NoError(err)
+		suite.Equal(keys, data.Data[100].(*storage.Int64FieldData).Data)
+		suite.NotContains(data.Data, int64(102))
+	}
+	_, err = reader.Read()
+	suite.ErrorIs(err, io.EOF)
+}
+
 func (suite *ReaderSuite) TestReadCount() {
 	schema := &schemapb.CollectionSchema{
 		Fields: []*schemapb.FieldSchema{

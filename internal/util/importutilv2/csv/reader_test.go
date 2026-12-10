@@ -479,17 +479,22 @@ func (suite *ReaderSuite) TestFunctionOutputField() {
 		})
 
 		reader, err := NewReader(context.Background(), cm, schema, "dummy path", 1024, ',', "")
-		suite.NoError(err)
-		res, err := reader.Read()
-		suite.NoError(err)
-		suite.Equal(2, res.GetRowNum())
-		// BM25 function output field should be removed (not populated from CSV)
-		_, hasSparse := res.Data[102]
-		suite.False(hasSparse)
-		// Nullable non-function-output field should be retained (filled with nil, not removed)
-		scoreData, hasScore := res.Data[103]
-		suite.True(hasScore)
-		suite.Equal(2, scoreData.RowNum())
+		suite.Require().NoError(err)
+		rows := 0
+		for {
+			res, err := reader.Read()
+			if err == io.EOF {
+				break
+			}
+			suite.Require().NoError(err)
+			suite.Require().Positive(res.GetRowNum())
+			rows += res.GetRowNum()
+			// Skip the BM25 output but keep the nullable score in every batch.
+			suite.NotContains(res.Data, int64(102))
+			suite.Require().Contains(res.Data, int64(103))
+			suite.Equal(res.GetRowNum(), res.Data[103].RowNum())
+		}
+		suite.Equal(2, rows)
 	}
 
 	// Test 2: Non-BM25 function output in CSV with property enabled should be included

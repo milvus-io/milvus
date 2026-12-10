@@ -53,39 +53,22 @@ func WrapTaskNotFoundError(taskID int64) error {
 	return merr.WrapErrImportSysFailedMsg("cannot find import task with id %d", taskID)
 }
 
-func NewSyncTask(ctx context.Context,
-	allocator allocator.Interface,
+func NewSyncTask(allocator allocator.Interface,
 	metaCaches map[string]metacache.MetaCache,
 	ts uint64,
 	segmentID, partitionID, collectionID int64, vchannel string,
 	insertData *storage.InsertData,
 	deleteData *storage.DeleteData,
 	bm25Stats map[int64]*storage.BM25Stats,
-	storageVersion int64,
-	useLoonFFI bool,
 	storageConfig *indexpb.StorageConfig,
 	importTarget *indexcgopb.StoragePluginContext,
-) (syncmgr.Task, error) {
+) (*syncmgr.SyncTask, error) {
 	metaCache := metaCaches[vchannel]
+	if metaCache == nil {
+		return nil, merr.WrapErrServiceInternalMsg("missing import channel %s", vchannel)
+	}
 	if _, ok := metaCache.GetSegmentByID(segmentID); !ok {
-		segment := &datapb.SegmentInfo{
-			ID:             segmentID,
-			State:          commonpb.SegmentState_Importing,
-			CollectionID:   collectionID,
-			PartitionID:    partitionID,
-			InsertChannel:  vchannel,
-			StorageVersion: storageVersion,
-		}
-		// init first manifest path
-		if useLoonFFI {
-			basePath := storage.SegmentManifestBasePath(storageConfig.GetRootPath(), collectionID, partitionID, segmentID)
-			// ManifestEarliest for first write
-			segment.ManifestPath = packed.MarshalManifestPath(basePath, packed.ManifestEarliest)
-		}
-		metaCache.AddSegment(segment, func(info *datapb.SegmentInfo) pkoracle.PkStat {
-			bfs := pkoracle.NewBloomFilterSet()
-			return bfs
-		}, metacache.NewBM25StatsFactory)
+		return nil, merr.WrapErrSegmentNotFound(segmentID, "import failed")
 	}
 
 	segmentLevel := datapb.SegmentLevel_L1
@@ -787,9 +770,10 @@ func UnsetAutoID(schema *schemapb.CollectionSchema) {
 	}
 }
 
-func NewMetaCache(req *datapb.ImportRequest) map[string]metacache.MetaCache {
+func NewMetaCache(req *datapb.ImportRequest, storageVersion int64, useLoonFFI bool) map[string]metacache.MetaCache {
 	metaCaches := make(map[string]metacache.MetaCache)
 	schema := typeutil.AppendSystemFields(req.GetSchema())
+	newPKStats := func(*datapb.SegmentInfo) pkoracle.PkStat { return pkoracle.NewBloomFilterSet() }
 	for _, channel := range req.GetVchannels() {
 		info := &datapb.ChannelWatchInfo{
 			Vchan: &datapb.VchannelInfo{
@@ -798,10 +782,27 @@ func NewMetaCache(req *datapb.ImportRequest) map[string]metacache.MetaCache {
 			},
 			Schema: schema,
 		}
-		metaCache := metacache.NewMetaCache(info, func(segment *datapb.SegmentInfo) pkoracle.PkStat {
-			return pkoracle.NewBloomFilterSet()
-		}, metacache.NoneBm25StatsFactory)
-		metaCaches[channel] = metaCache
+		metaCaches[channel] = metacache.NewMetaCache(info, newPKStats, metacache.NoneBm25StatsFactory)
+	}
+	// Files may share an output segment. Publish its initial state once, before any file can sync.
+	for _, output := range req.GetRequestSegments() {
+		cache := metaCaches[output.GetVchannel()]
+		if cache == nil {
+			continue
+		}
+		segment := &datapb.SegmentInfo{
+			ID:             output.GetSegmentID(),
+			State:          commonpb.SegmentState_Importing,
+			CollectionID:   req.GetCollectionID(),
+			PartitionID:    output.GetPartitionID(),
+			InsertChannel:  output.GetVchannel(),
+			StorageVersion: storageVersion,
+		}
+		if useLoonFFI {
+			basePath := storage.SegmentManifestBasePath(req.GetStorageConfig().GetRootPath(), segment.CollectionID, segment.PartitionID, segment.ID)
+			segment.ManifestPath = packed.MarshalManifestPath(basePath, packed.ManifestEarliest)
+		}
+		cache.AddSegment(segment, newPKStats, metacache.NewBM25StatsFactory)
 	}
 	return metaCaches
 }

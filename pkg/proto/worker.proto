@@ -120,6 +120,8 @@ message CreateJobRequest {
   // Check decoded non-null rows when nullable vector statistics are unknown.
   // Zero disables the worker-side check.
   int64 min_effective_rows = 37;
+  // Decoded field bytes before the index build multiplier.
+  int64 read_basis_bytes = 38;
 }
 
 message QueryJobsRequest {
@@ -217,6 +219,8 @@ message CreateStatsRequest {
   // Absent or false keeps the manifest transaction on the worker. Sort always
   // includes stats in its complete output manifest, regardless of this flag.
   bool enable_manifest_delta = 33;
+  // Shared across all readers for this stats job.
+  int64 read_basis_bytes = 34;
 }
 
 message CreateJobV2Request {

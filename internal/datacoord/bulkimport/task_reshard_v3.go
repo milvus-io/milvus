@@ -111,7 +111,8 @@ func (t *reshardTask) GetTaskState() taskcommon.State {
 }
 func (t *reshardTask) GetTaskNodeID() int64 { return t.GetNodeID() }
 func (t *reshardTask) GetTaskSlot() int64 {
-	return reshardSlot(reshardSourceBytes(t.importMeta, t.task.Load()), getImportV3Config())
+	p := t.task.Load()
+	return taskresource.MemorySlots(taskresource.Reshard(p.GetDecodedBytes(), p.GetSegmentTargetBytes()).Memory)
 }
 
 func (t *reshardTask) GetTaskVersion() int64 { return t.task.Load().GetRunId() }
@@ -121,24 +122,8 @@ func (t *reshardTask) GetTaskResource() taskcommon.Resource {
 	if job == nil {
 		return taskresource.Default()
 	}
-	workingSet, err := reshardWorkingSet(job, getImportV3Config())
-	if err != nil {
-		return taskresource.Default()
-	}
-	return taskresource.ReshardV3(workingSet)
-}
-
-func reshardSourceBytes(importMeta ImportMeta, p *datapb.ReshardTask) int64 {
-	if importMeta == nil || p == nil {
-		return 0
-	}
-	preImportTasks := importMeta.GetTaskByJob(context.TODO(), p.GetJobId(), WithType(PreImportTaskV3Type))
-	sizesByFile := preImportV3PackingSizes(preImportTasks)
-	var total int64
-	for _, fileID := range p.GetFileIds() {
-		total += sizesByFile[fileID]
-	}
-	return total
+	p := t.task.Load()
+	return taskresource.Reshard(p.GetDecodedBytes(), p.GetSegmentTargetBytes())
 }
 
 func (t *reshardTask) SetTaskTime(tt taskcommon.TimeType, tm time.Time) { t.times.SetTaskTime(tt, tm) }
@@ -220,8 +205,9 @@ func (t *reshardTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, 
 		return
 	}
 	req := &datapb.ReshardTaskRequest{
-		JobId: p.GetJobId(), TaskId: p.GetTaskId(), RunId: p.GetRunId(),
-		Slot: reshardSlot(reshardSourceBytes(t.importMeta, p), cfg), StorageConfig: meta.CreateStorageConfig(),
+		ReadBasisBytes: taskresource.BoundedSegmentBasis(p.GetDecodedBytes(), p.GetSegmentTargetBytes()),
+		JobId:          p.GetJobId(), TaskId: p.GetTaskId(), RunId: p.GetRunId(),
+		Slot: t.GetTaskSlot(), StorageConfig: meta.CreateStorageConfig(),
 		Plan: plan,
 	}
 	if err := meta.WrapPluginContext(t.GetCollectionID(), job.GetSchema().GetProperties(), req); err != nil {

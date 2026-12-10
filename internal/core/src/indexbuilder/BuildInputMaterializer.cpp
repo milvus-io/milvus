@@ -26,6 +26,7 @@
 #include <utility>
 #include <vector>
 
+#include "arrow/api.h"
 #include "common/Array.h"
 #include "common/Consts.h"
 #include "common/EasyAssert.h"
@@ -36,6 +37,7 @@
 #include "index/scalar/ScalarIndexUtils.h"
 #include "index/scalar/text/TextIndexBuilder.h"
 #include "indexbuilder/JsonBuildMaterializer.h"
+#include "storage/StatusToErrorCode.h"
 
 namespace milvus::indexbuilder {
 namespace {
@@ -588,17 +590,21 @@ class NestedStringMaterializer final
     std::vector<std::unique_ptr<Batch>> batches_;
 };
 
-class StreamingNestedTextMaterializer final : public BuildInputMaterializer {
+class StreamingTextMaterializer final : public BuildInputMaterializer {
  public:
-    StreamingNestedTextMaterializer(DataType element_type,
-                                    DataType value_type,
-                                    int64_t expected_rows,
-                                    const index::BuildParams& params)
-        : element_type_(element_type), expected_rows_(expected_rows) {
+    StreamingTextMaterializer(DataType element_type,
+                              DataType value_type,
+                              int64_t expected_rows,
+                              const index::BuildParams& params)
+        : element_type_(element_type),
+          source_type_(value_type),
+          expected_rows_(expected_rows) {
         auto document_params = params;
-        document_params["nested"] = false;
-        document_params["is_nested"] = false;
-        document_params["field_type"] = static_cast<int>(value_type);
+        if (element_type != DataType::NONE) {
+            document_params["nested"] = false;
+            document_params["is_nested"] = false;
+            document_params["field_type"] = static_cast<int>(value_type);
+        }
         builder_ = index::CreateTextIndexBuilder(document_params);
         AssertInfo(builder_ != nullptr, "text builder must not be null");
         spec_ = builder_->InputSpec();
@@ -615,18 +621,30 @@ class StreamingNestedTextMaterializer final : public BuildInputMaterializer {
     Add(const FieldDataPtr& input) override {
         AssertInfo(!consumed_,
                    "cannot add to consumed streaming text materializer");
-        AssertInfo(
-            input != nullptr && input->get_data_type() == DataType::ARRAY,
-            "nested string ARRAY source has incompatible field data");
+        AssertInfo(input != nullptr, "text source produced a null batch");
         const auto rows = input->Length();
-        AssertInfo(
-            rows <= static_cast<size_t>(std::numeric_limits<int64_t>::max()) &&
-                rows_seen_ <= expected_rows_ &&
-                static_cast<int64_t>(rows) <= expected_rows_ - rows_seen_,
-            "scalar source exceeds expected row count {}",
-            expected_rows_);
+        CheckRows(rows);
 
         const auto validity = BatchValidity(input);
+        if (element_type_ == DataType::NONE) {
+            AssertInfo(index::ScalarValueTypesMatch(input->get_data_type(),
+                                                    source_type_),
+                       "incompatible text source type {}",
+                       input->get_data_type());
+            // AddBatch consumes borrowed views synchronously. No previous
+            // batch has to survive until Finish.
+            const auto* values = static_cast<const std::string*>(input->Data());
+            AssertInfo(rows == 0 || values, "text batch has no values");
+            std::vector<std::string_view> views;
+            views.reserve(rows);
+            for (size_t i = 0; i < rows; ++i) {
+                views.emplace_back(values[i]);
+            }
+            AddStrings({views, validity});
+            return;
+        }
+        AssertInfo(input->get_data_type() == DataType::ARRAY,
+                   "nested string ARRAY source has incompatible field data");
         documents_.Clear();
         const bool native =
             dynamic_cast<const FieldData<ArrayValue>*>(input.get()) != nullptr;
@@ -655,6 +673,44 @@ class StreamingNestedTextMaterializer final : public BuildInputMaterializer {
     }
 
     void
+    LoadSorted(arrow::RecordBatchReader& reader, bool nullable) {
+        for (;;) {
+            std::shared_ptr<arrow::RecordBatch> batch;
+            const auto status = reader.ReadNext(&batch);
+            if (!status.ok()) {
+                ThrowInfo(milvus::storage::ArrowStatusToErrorCode(status),
+                          "read text index input: {}",
+                          status.ToString());
+            }
+            if (batch == nullptr) {
+                break;
+            }
+            AssertInfo(batch->num_columns() == 1 &&
+                           batch->column(0)->type_id() == arrow::Type::STRING &&
+                           batch->column(0)->length() == batch->num_rows() &&
+                           (nullable || batch->column(0)->null_count() == 0),
+                       "invalid sorted Arrow input for text index");
+            const auto& values =
+                static_cast<const arrow::StringArray&>(*batch->column(0));
+            CheckRows(values.length());
+            if (values.length() == 0) {
+                continue;
+            }
+            const auto valid =
+                ValidityView::FromPacked(values.null_bitmap_data())
+                    .Subview(values.offset());
+            std::vector<std::string_view> views;
+            views.reserve(values.length());
+            for (int64_t i = 0; i < values.length(); ++i) {
+                views.emplace_back(values.GetView(i));
+            }
+            AddStrings({views, valid});
+        }
+        // Admission must never see a partially loaded stream.
+        CheckComplete();
+    }
+
+    void
     AddMissingStructRows(int64_t rows, size_t null_documents) override {
         AssertInfo(!consumed_,
                    "cannot add to consumed streaming text materializer");
@@ -675,21 +731,37 @@ class StreamingNestedTextMaterializer final : public BuildInputMaterializer {
         AssertInfo(!consumed_,
                    "streaming text materializer was already consumed");
         consumed_ = true;
+        CheckComplete();
+        auto builder = std::move(builder_);
+        return std::move(*builder).Finish(document_count_);
+    }
+
+ private:
+    void
+    CheckRows(size_t rows) const {
+        AssertInfo(rows_seen_ <= expected_rows_ &&
+                       rows <= static_cast<size_t>(expected_rows_ - rows_seen_),
+                   "scalar source exceeds expected row count {}",
+                   expected_rows_);
+    }
+
+    void
+    CheckComplete() const {
         AssertInfo(rows_seen_ == expected_rows_,
                    "scalar source produced {} rows, expected {}",
                    rows_seen_,
                    expected_rows_);
-        auto builder = std::move(builder_);
-        try {
-            return std::move(*builder).Finish(document_count_);
-        } catch (...) {
-            builder.reset();
-            throw;
-        }
     }
 
- private:
+    void
+    AddStrings(const index::ScalarBuildBatch<std::string_view>& batch) {
+        builder_->AddBatch(batch);
+        rows_seen_ += static_cast<int64_t>(batch.values.size());
+        document_count_ += batch.values.size();
+    }
+
     DataType element_type_{DataType::NONE};
+    DataType source_type_;
     int64_t expected_rows_{0};
     int64_t rows_seen_{0};
     size_t document_count_{0};
@@ -720,6 +792,18 @@ MakeNested(DataType element_type,
 }
 
 }  // namespace
+
+BuildInputMaterializerPtr
+MaterializeSortedText(arrow::RecordBatchReader& reader,
+                      DataType source_type,
+                      bool nullable,
+                      int64_t expected_rows,
+                      const index::BuildParams& params) {
+    auto materializer = std::make_unique<StreamingTextMaterializer>(
+        DataType::NONE, source_type, expected_rows, params);
+    materializer->LoadSorted(reader, nullable);
+    return materializer;
+}
 
 BuildInputMaterializerPtr
 MakeScalarBuildInputMaterializer(DataType source_type,
@@ -783,7 +867,7 @@ MakeScalarBuildInputMaterializer(DataType source_type,
             case DataType::VARCHAR:
             case DataType::TEXT:
                 if (family == index::families::kText) {
-                    return std::make_unique<StreamingNestedTextMaterializer>(
+                    return std::make_unique<StreamingTextMaterializer>(
                         element_type, value_type, expected_rows, params);
                 }
                 return std::make_unique<NestedStringMaterializer>(
@@ -824,6 +908,11 @@ MakeScalarBuildInputMaterializer(DataType source_type,
         case DataType::STRING:
         case DataType::VARCHAR:
         case DataType::TEXT:
+            if (family == index::families::kText) {
+                return std::make_unique<StreamingTextMaterializer>(
+                    DataType::NONE, source_type, expected_rows, params);
+            }
+            [[fallthrough]];
         case DataType::GEOMETRY:
             return std::make_unique<StringMaterializer>(
                 source_type, expected_rows, family, params);

@@ -25,7 +25,6 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
-#include <deque>
 #include <filesystem>
 #include <functional>
 #include <limits>
@@ -1689,7 +1688,7 @@ detail::VisitFieldDataFromStorageV2Paged(
     const auto slice_size = FILE_SLICE_SIZE.load();
     AssertInfo(slice_size > 0, "[StorageV2] file slice size must be positive");
     const auto parallel_degree =
-        std::max<uint64_t>(1, DEFAULT_FIELD_MAX_MEMORY_LIMIT / slice_size);
+        std::max<uint64_t>(1, window_bytes / slice_size);
 
     // remote files might not followed the sequence of column group id,
     // so we need to put into map<column_group_id, remote_chunk_files>
@@ -1905,6 +1904,7 @@ detail::VisitFieldDataFromStorageV2Paged(
                      fs,
                      prepared,
                      parallel_degree,
+                     window_bytes,
                      row_groups = std::move(row_groups)]() mutable {
                         auto strategy = std::make_unique<
                             segcore::ParallelDegreeSplitStrategy>(
@@ -1914,7 +1914,7 @@ detail::VisitFieldDataFromStorageV2Paged(
                         LoadWithStrategy(
                             std::vector<std::string>{column_group_file},
                             channel,
-                            DEFAULT_FIELD_MAX_MEMORY_LIMIT,
+                            window_bytes,
                             std::move(strategy),
                             row_group_lists,
                             fs,
@@ -2044,6 +2044,75 @@ GetFieldDatasFromStorageV2(std::vector<std::vector<std::string>>& remote_files,
     return field_data_list;
 }
 
+static std::unique_ptr<milvus_storage::api::Reader>
+CreateManifestFieldReader(
+    const std::shared_ptr<milvus_storage::api::ColumnGroups>& groups,
+    const std::shared_ptr<arrow::Schema>& schema,
+    const std::string& column,
+    std::shared_ptr<const milvus_storage::api::Properties> properties) {
+    auto columns = std::make_shared<std::vector<std::string>>(
+        std::vector<std::string>{column});
+    auto reader = milvus_storage::api::Reader::create(
+        groups, schema, columns, std::move(properties));
+    AssertInfo(reader != nullptr, "Failed to create manifest reader");
+    if (PluginLoader::GetInstance().getCipherPlugin()) {
+        reader->set_keyretriever([](const std::string& key_metadata) {
+            return KeyRetriever().GetKey(key_metadata);
+        });
+    }
+    return reader;
+}
+
+// Storage chooses the read rounds. Copy each Arrow slice directly into the
+// final tensor before advancing the scan, without staging FieldData.
+static arrow::Result<size_t>
+ReadVectorInput(milvus_storage::api::Reader& reader,
+                size_t expected_rows,
+                size_t row_bytes,
+                const std::function<uint8_t*()>& allocate) {
+    ARROW_ASSIGN_OR_RAISE(auto scan, reader.get_record_batch_reader(""));
+    if (row_bytes == 0 || expected_rows > SIZE_MAX / row_bytes) {
+        return arrow::Status::Invalid("Invalid vector input size");
+    }
+    auto* destination = allocate();
+    size_t rows = 0;
+    while (true) {
+        ARROW_ASSIGN_OR_RAISE(auto batch, scan->Next());
+        if (!batch) {
+            break;
+        }
+        if (batch->num_rows() == 0) {
+            continue;
+        }
+        if (batch->num_columns() != 1 ||
+            batch->num_rows() > expected_rows - rows) {
+            return arrow::Status::Invalid(
+                "Vector input does not match its destination");
+        }
+        const auto& values = batch->column(0);
+        if (values->type_id() != arrow::Type::FIXED_SIZE_BINARY ||
+            values->null_count() != 0) {
+            return arrow::Status::Invalid(
+                "Vector input requires non-null fixed-size binary values");
+        }
+        const auto& binary =
+            static_cast<const arrow::FixedSizeBinaryArray&>(*values);
+        if (binary.byte_width() != row_bytes) {
+            return arrow::Status::Invalid(
+                "Vector width does not match its destination");
+        }
+        std::memcpy(destination + rows * row_bytes,
+                    binary.raw_values(),
+                    batch->num_rows() * row_bytes);
+        rows += batch->num_rows();
+    }
+    if (rows != expected_rows) {
+        return arrow::Status::Invalid(
+            "Vector input returned ", rows, " rows, expected ", expected_rows);
+    }
+    return rows;
+}
+
 std::optional<size_t>
 ReadFieldDataFromManifestInto(const std::string& manifest_path,
                               const FileManagerContext& context,
@@ -2073,8 +2142,7 @@ ReadFieldDataFromManifestInto(const std::string& manifest_path,
     if (ReadMilvusTableFieldIdMapping(*column_groups) != nullptr) {
         return std::nullopt;
     }
-    for (size_t i = 0; i < column_groups->size(); ++i) {
-        const auto& group = column_groups->at(i);
+    for (const auto& group : *column_groups) {
         if (std::find(group->columns.begin(), group->columns.end(), column) ==
             group->columns.end()) {
             continue;
@@ -2089,125 +2157,16 @@ ReadFieldDataFromManifestInto(const std::string& manifest_path,
         if (source_rows != expected_rows) {
             return std::nullopt;
         }
-        auto read = [&]() -> arrow::Result<size_t> {
-            auto columns = std::make_shared<std::vector<std::string>>(
-                std::vector<std::string>{column});
-            auto reader_properties = MakeInternalProperties(properties);
-            (*reader_properties)[PROPERTY_READER_ASYNC_TASK_SPLIT_STRATEGY] =
-                std::string("bytes");
-            auto reader = milvus_storage::api::Reader::create(
-                column_groups, nullptr, columns, reader_properties);
-            if (PluginLoader::GetInstance().getCipherPlugin()) {
-                reader->set_keyretriever([](const std::string& key_metadata) {
-                    return KeyRetriever().GetKey(key_metadata);
-                });
-            }
-            const auto parallelism =
-                milvus_storage::ThreadPoolHolder::GetParallelism();
-            auto pool =
-                milvus_storage::ThreadPoolHolder::GetThreadPool(parallelism);
-            ARROW_ASSIGN_OR_RAISE(auto chunks,
-                                  reader->get_chunk_reader_async(i, columns)
-                                      .via(pool.get())
-                                      .get());
-            const auto row_bytes =
-                vector_bytes_per_element(type, context.indexMeta.dim);
-            const size_t total_chunks = chunks->total_number_of_chunks();
-            auto* destination = allocate();
-
-            // Stream in bounded chunk rounds so decoded Arrow batches for only
-            // one window coexist with the target tensor (~1x peak RSS).
-            constexpr size_t kReadRounds = 4;
-            const size_t window_chunks = std::max<size_t>(
-                1, (total_chunks + kReadRounds - 1) / kReadRounds);
-            size_t rows = 0;
-            for (size_t chunk_begin = 0; chunk_begin < total_chunks;
-                 chunk_begin += window_chunks) {
-                const size_t chunk_end =
-                    std::min(total_chunks, chunk_begin + window_chunks);
-                std::vector<int64_t> win_indices(chunk_end - chunk_begin);
-                std::iota(win_indices.begin(),
-                          win_indices.end(),
-                          static_cast<int64_t>(chunk_begin));
-                ARROW_ASSIGN_OR_RAISE(
-                    auto batches,
-                    chunks->get_chunks_async(win_indices, parallelism)
-                        .via(pool.get())
-                        .get());
-
-                std::vector<size_t> offsets;
-                offsets.reserve(batches.size());
-                for (auto& batch : batches) {
-                    if (batch->num_columns() != 1) {
-                        return arrow::Status::Invalid(
-                            "Vector input requires a single projected column");
-                    }
-                    if (rows > expected_rows ||
-                        batch->num_rows() > expected_rows - rows) {
-                        return arrow::Status::Invalid(
-                            "Vector input does not match its destination");
-                    }
-                    offsets.push_back(rows * row_bytes);
-                    rows += batch->num_rows();
-                }
-
-                std::vector<folly::Future<arrow::Status>> copies;
-                const auto copy_tasks = std::min(batches.size(), parallelism);
-                copies.reserve(copy_tasks);
-                auto wait_for_copies = folly::makeGuard([&] {
-                    for (auto& copy : copies) {
-                        if (copy.valid()) {
-                            copy.wait();
-                        }
-                    }
-                });
-                for (size_t task = 0; task < copy_tasks; ++task) {
-                    const auto first = task * batches.size() / copy_tasks;
-                    const auto last = (task + 1) * batches.size() / copy_tasks;
-                    copies.push_back(folly::via(
-                        pool.get(), [&, first, last]() -> arrow::Status {
-                            for (size_t index = first; index < last; ++index) {
-                                const auto& batch = batches[index];
-                                if (batch->num_rows() == 0) {
-                                    batches[index].reset();
-                                    continue;
-                                }
-                                auto values = batch->column(0);
-                                if (values->type_id() !=
-                                        arrow::Type::FIXED_SIZE_BINARY ||
-                                    values->null_count() != 0) {
-                                    return arrow::Status::Invalid(
-                                        "Vector input requires non-null "
-                                        "fixed-size binary values");
-                                }
-                                auto binary = std::static_pointer_cast<
-                                    arrow::FixedSizeBinaryArray>(values);
-                                if (binary->byte_width() != row_bytes) {
-                                    return arrow::Status::Invalid(
-                                        "Vector input does not match its "
-                                        "destination");
-                                }
-                                std::memcpy(destination + offsets[index],
-                                            binary->raw_values(),
-                                            batch->num_rows() * row_bytes);
-                                batches[index].reset();
-                            }
-                            return arrow::Status::OK();
-                        }));
-                }
-                for (auto& copy : copies) {
-                    ARROW_RETURN_NOT_OK(std::move(copy).get());
-                }
-            }
-            if (rows != expected_rows) {
-                return arrow::Status::Invalid(
-                    "Vector input returned an unexpected row count");
-            }
-            return rows;
-        }();
+        auto reader = CreateManifestFieldReader(
+            column_groups, nullptr, column, MakeInternalProperties(properties));
+        auto read = ReadVectorInput(
+            *reader,
+            expected_rows,
+            vector_bytes_per_element(type, context.indexMeta.dim),
+            allocate);
         if (!read.ok()) {
             ThrowInfo(ArrowStatusToErrorCode(read.status()),
-                      "failed to read manifest input: {}",
+                      "Failed to read manifest input: {}",
                       read.status().ToString());
         }
         return read.ValueOrDie();
@@ -2264,13 +2223,13 @@ VisitFieldDataFromManifestPaged(
     std::optional<DataType> element_type,
     std::optional<StorageColumnMapping> storage_column_mapping,
     const FieldDataVisitor& visitor,
-    int64_t max_inflight_bytes,
+    int64_t read_batch_bytes,
     size_t max_rows,
     size_t offset,
     const std::optional<proto::schema::TypeSchema>& array_type) {
-    AssertInfo(max_inflight_bytes > 0,
-               "max_inflight_bytes must be positive, got {}",
-               max_inflight_bytes);
+    AssertInfo(read_batch_bytes >= 0,
+               "negative read_batch_bytes: {}",
+               read_batch_bytes);
     AssertInfo(static_cast<bool>(visitor),
                "manifest field-data visitor is empty");
     auto loon_manifest = GetLoonManifest(manifest_path, loon_ffi_properties);
@@ -2330,8 +2289,6 @@ VisitFieldDataFromManifestPaged(
         return missing_field();
     }
 
-    std::vector<std::string> needed_columns = {column_name};
-
     bool nullable = field_meta.field_schema.nullable();
     std::shared_ptr<const FieldMeta> normalize_field_meta;
     if (is_external) {
@@ -2387,110 +2344,18 @@ VisitFieldDataFromManifestPaged(
             arrow::Schema({arrow_schema->field(0)->WithName(column_name)}));
     }
 
-    auto needed_cols_ptr =
-        std::make_shared<std::vector<std::string>>(needed_columns);
     auto scan_properties = MakeInternalProperties(loon_ffi_properties);
-    auto reader =
-        milvus_storage::api::Reader::create(column_groups,
-                                            reader_schema,
-                                            needed_cols_ptr,
-                                            std::move(scan_properties));
-
-    if (!(reader != nullptr)) {
-        ThrowInfo(ErrorCode::FileReadFailed, "Failed to create reader");
+    // Index builds carry the task budget on their private properties.
+    // Analyze supplies the same per-reader share directly.
+    if (!scan_properties->contains(PROPERTY_READER_RECORD_BATCH_MAX_SIZE)) {
+        SetReadBatchBytes(*scan_properties, read_batch_bytes);
     }
-    if (PluginLoader::GetInstance().getCipherPlugin()) {
-        reader->set_keyretriever([](const std::string& key_metadata) {
-            return KeyRetriever().GetKey(key_metadata);
-        });
-    }
-    std::shared_ptr<arrow::RecordBatch> batch;
-
-    // Decode batches on a background thread pool while this thread keeps
-    // draining the record batch reader. ReadNext must stay single-threaded
-    // (the reader is not thread-safe), but everything after it — external
-    // normalization plus FieldData materialization — is pure per-batch work
-    // and is the dominant cost. Offloading it keeps the reader thread free
-    // to trigger the next prefetch round, so network fetch and decode
-    // overlap instead of strictly alternating. Results are delivered to
-    // `consumer` on this thread in batch order; the bounded in-flight
-    // window provides backpressure so decoded-but-undelivered batches
-    // cannot pile up without limit.
-    //
-    // The window is bounded by bytes, not by batch count: a count-based cap
-    // scales with the pool size and the per-batch size, so on a large pool
-    // with 64MB batches it would admit gigabytes of decoded data per build
-    // (and several builds may run concurrently). The byte budget below bounds
-    // the window regardless of batch size and thread count; at least two
-    // batches are always admitted so decode can still overlap with fetch when
-    // a single batch exceeds the budget.
-    //
-    // What is charged is each batch's *input* arrow bytes
-    // (EstimateRecordBatchBytes on the source slice), not the decoded
-    // FieldData that actually accumulates in `pending`. For internal native
-    // types the two are close, but on the external path
-    // NormalizeExternalArrowByType can inflate the decoded footprint by a
-    // type-dependent factor, so peak retained bytes can exceed
-    // max_inflight_bytes by roughly that factor. Charging post-decode would
-    // need the decode to finish before admission, which is exactly the
-    // serialization this pipeline exists to avoid; the accounting is
-    // symmetric (deliver_front discharges what emplace_back charged), so this
-    // is a looser bound, not a leak.
-    //
-    // The budget is a parameter because what it buys depends on the caller.
-    // For a streaming consumer (DiskFileManagerImpl spilling to local disk)
-    // the window *replaces* full-column retention, so a large one is a net
-    // reduction. For an accumulating caller — GetFieldDatasFromManifest, and
-    // through it every storage-v3 index build that goes via
-    // MemFileManagerImpl — the whole column is retained regardless, so the
-    // window only adds the source arrow batches that in-flight futures keep
-    // alive: pure extra peak RSS, on top of a column the Go-side build memory
-    // estimate already sized without it. Those callers pass
-    // kAccumulatingInflightBytes.
-    //
-    // The decode tasks go to the LOW pool, not MIDDLE. Every production
-    // caller of this function is an index build (DiskFileManagerImpl /
-    // MemFileManagerImpl), i.e. background batch work. Keep decode off the
-    // MIDDLE pool used by batch field and index loading. LOW's default
-    // CPU_NUM-sized capacity is sufficient for this CPU-bound decode.
-    // Invariant this relies on: the calling thread blocks on decode futures,
-    // so this function must not be called from a LOW-pool thread. Index
-    // build tasks enter segcore from Go, so no caller does today.
-    auto& pool = ThreadPools::GetExecutor(ThreadPoolPriority::LOW);
-    const size_t max_inflight_batches =
-        std::max<size_t>(2, pool.numThreads() * 2);
-    std::deque<std::pair<folly::SemiFuture<FieldDataPtr>, int64_t>> pending;
-    int64_t pending_bytes = 0;
-
-    // No decode task may outlive this scope, on any exit path: ReadNext
-    // failing, a decode task rethrowing out of future::get(), or `consumer`
-    // throwing (for index build it writes to local disk). Only the first of
-    // those used to drain, which is safe today solely because the decode
-    // lambda below captures everything by value; a scope guard makes the
-    // guarantee structural instead of something every future edit has to
-    // re-derive. A future already consumed by a throwing get() is invalid
-    // and is skipped.
-    struct PendingDrainGuard {
-        std::deque<std::pair<folly::SemiFuture<FieldDataPtr>, int64_t>>&
-            pending;
-
-        ~PendingDrainGuard() {
-            for (auto& entry : pending) {
-                if (entry.first.valid()) {
-                    entry.first.wait();
-                }
-            }
-        }
-    } pending_drain_guard{pending};
-
-    // Phase accounting for the streaming loop, reported once at the end.
-    // fetch = ReadNext (network/prefetch wait), decode_wait = blocking on
-    // the decode future, consume = the consumer callback (for index build:
-    // the local disk write). The three phases run on this thread and are
-    // mutually exclusive, so comparing their totals against the wall time
-    // shows where the pipeline actually spends its time — in particular
-    // whether a blocking consumer is starving ReadNext (fetch_max grows)
-    // or the writes themselves are slow (consume dominates).
+    read_batch_bytes = GetStorageProperty<int64_t>(
+        scan_properties, PROPERTY_READER_RECORD_BATCH_MAX_SIZE);
+    auto reader = CreateManifestFieldReader(
+        column_groups, reader_schema, column_name, std::move(scan_properties));
+    // ReadNext, waiting for decode and visiting the result are disjoint
+    // intervals on the caller thread.
     int64_t fetch_ns = 0, fetch_max_ns = 0;
     int64_t decode_wait_ns = 0;
     int64_t consume_ns = 0, consume_max_ns = 0;
@@ -2503,40 +2368,29 @@ VisitFieldDataFromManifestPaged(
             .count();
     };
 
-    auto deliver_front = [&]() {
-        auto t0 = now_ns();
-        auto field_data = std::move(pending.front().first).get();
-        auto t1 = now_ns();
-        pending_bytes -= pending.front().second;
-        pending.pop_front();
-        const auto control = visitor(std::move(field_data));
-        auto t2 = now_ns();
-        decode_wait_ns += t1 - t0;
-        consume_ns += t2 - t1;
-        consume_max_ns = std::max(consume_max_ns, t2 - t1);
-        return control;
-    };
-
-    auto drain_after_stop = [&]() {
-        std::exception_ptr first_failure;
-        while (!pending.empty()) {
-            try {
-                std::move(pending.front().first).get();
-            } catch (...) {
-                if (!first_failure) {
-                    first_failure = std::current_exception();
-                }
-            }
-            pending_bytes -= pending.front().second;
-            pending.pop_front();
+    const auto data_type_v = data_type.value();
+    const auto element_type_v = element_type.value();
+    auto decode = [&](const std::shared_ptr<arrow::RecordBatch>& batch) {
+        auto column = batch->GetColumnByName(column_name);
+        if (is_external) {
+            column = NormalizeExternalArrowByType(column,
+                                                  data_type_v,
+                                                  dim,
+                                                  nullable,
+                                                  element_type_v,
+                                                  *normalize_field_meta,
+                                                  false,
+                                                  column_name);
         }
-        if (first_failure) {
-            std::rethrow_exception(first_failure);
-        }
+        auto data = CreateFieldData(data_type_v,
+                                    element_type_v,
+                                    nullable,
+                                    dim,
+                                    batch->num_rows(),
+                                    array_type);
+        data->FillFieldData(std::make_shared<arrow::ChunkedArray>(column));
+        return data;
     };
-
-    auto data_type_v = data_type.value();
-    auto element_type_v = element_type.value();
     bool stopped = false;
     if (max_rows == 0) {  // read all with record batches
         auto reader_result = reader->get_record_batch_reader("");
@@ -2547,100 +2401,50 @@ VisitFieldDataFromManifestPaged(
                       error.what());
         }
         auto record_batch_reader = reader_result.ValueOrDie();
-        while (!stopped) {
+        // Only the caller advances the reader. Decode N on the LOW pool
+        // while fetching N+1, then deliver N before starting another read.
+        auto& pool = ThreadPools::GetExecutor(ThreadPoolPriority::LOW);
+        auto pending = folly::SemiFuture<FieldDataPtr>::makeEmpty();
+        auto join = folly::makeGuard([&] {
+            if (pending.valid()) {
+                pending.wait();
+            }
+        });
+        while (true) {
+            std::shared_ptr<arrow::RecordBatch> batch;
             auto fetch_start = now_ns();
             auto status = record_batch_reader->ReadNext(&batch);
             auto fetch_elapsed = now_ns() - fetch_start;
             fetch_ns += fetch_elapsed;
             fetch_max_ns = std::max(fetch_max_ns, fetch_elapsed);
             if (!status.ok()) {
-                // pending_drain_guard waits for the outstanding decode tasks
-                // while this throw unwinds.
                 auto error = milvus_storage::ToSegcoreError(status);
                 ThrowInfo(error.get_error_code(),
                           "Failed to read record batch: {}",
                           error.what());
             }
-            if (batch == nullptr) {
+            if (pending.valid()) {
+                auto start = now_ns();
+                auto field_data = std::move(pending).get();
+                auto decoded = now_ns();
+                stopped = visitor(std::move(field_data)) == VisitControl::Stop;
+                auto consumed = now_ns() - decoded;
+                decode_wait_ns += decoded - start;
+                consume_ns += consumed;
+                consume_max_ns = std::max(consume_max_ns, consumed);
+            }
+            if (stopped || !batch) {
                 break;
             }
-
-            auto num_rows = batch->num_rows();
+            const auto num_rows = batch->num_rows();
             if (num_rows == 0) {
                 continue;
             }
-
-            // Charge this slice's arrow input bytes against the byte budget
-            // (see the note on the budget above for why input, not decoded,
-            // bytes). A record batch may share a large row-group backing
-            // buffer with adjacent slices, so count only the ranges this
-            // slice references.
-            auto batch_bytes = EstimateRecordBatchBytes(*batch);
-
-            auto decode_future =
-                folly::via(
-                    &pool,
-                    [batch,
-                     column_name,
-                     is_external,
-                     data_type_v,
-                     element_type_v,
-                     dim,
-                     nullable,
-                     normalize_field_meta,
-                     array_type,
-                     num_rows]() -> FieldDataPtr {
-                        auto raw_column = batch->GetColumnByName(column_name);
-                        if (is_external) {
-                            raw_column = NormalizeExternalArrowByType(
-                                raw_column,
-                                data_type_v,
-                                dim,
-                                nullable,
-                                element_type_v,
-                                *normalize_field_meta,
-                                false,
-                                column_name);
-                        }
-                        auto chunked_array =
-                            std::make_shared<arrow::ChunkedArray>(raw_column);
-                        auto field_data = CreateFieldData(data_type_v,
-                                                          element_type_v,
-                                                          nullable,
-                                                          dim,
-                                                          num_rows,
-                                                          array_type);
-                        field_data->FillFieldData(chunked_array);
-                        return field_data;
-                    })
-                    .semi();
-            pending.emplace_back(std::move(decode_future), batch_bytes);
-            pending_bytes += batch_bytes;
-            total_batch_bytes += batch_bytes;
+            total_batch_bytes += EstimateRecordBatchBytes(*batch);
             ++batch_count;
-
-            // Backpressure: block on the oldest batch once the window is full
-            // by bytes or by count. Always keep at least one in flight so a
-            // single oversized batch cannot deadlock the loop.
-            while (pending.size() > 1 &&
-                   (pending_bytes > max_inflight_bytes ||
-                    pending.size() >= max_inflight_batches)) {
-                if (deliver_front() == VisitControl::Stop) {
-                    stopped = true;
-                    break;
-                }
-            }
-            if (stopped) {
-                break;
-            }
-            // Opportunistically deliver whatever is already done, keeping
-            // consumer-side work (e.g. disk writes) interleaved with fetching.
-            while (!pending.empty() && pending.front().first.isReady()) {
-                if (deliver_front() == VisitControl::Stop) {
-                    stopped = true;
-                    break;
-                }
-            }
+            pending = folly::via(&pool, [&decode, batch = std::move(batch)] {
+                          return decode(batch);
+                      }).semi();
         }
     } else {  // read specific rows with chunk_reader
         auto reader_result = reader->get_chunk_reader(column_group_index);
@@ -2669,62 +2473,49 @@ VisitFieldDataFromManifestPaged(
             chunk_rows.empty() ? 0 : chunk_rows[0]);
 
         // Determine the row range [offset, offset + effective_rows).
-        int64_t signed_offset = static_cast<int64_t>(offset);
-        if (signed_offset >= segment_total_rows) {
+        if (offset >= static_cast<size_t>(segment_total_rows)) {
             LOG_DEBUG("[StorageV3] offset: {} is beyond total_rows: {}",
                       offset,
                       segment_total_rows);
             return VisitOutcome::Exhausted;
         }
-        int64_t effective_rows = std::min(static_cast<int64_t>(max_rows),
-                                          segment_total_rows - signed_offset);
+        const auto signed_offset = static_cast<int64_t>(offset);
+        const auto effective_rows = static_cast<int64_t>(std::min(
+            max_rows, static_cast<size_t>(segment_total_rows - signed_offset)));
 
-        std::vector<int64_t> row_indices;
-        row_indices.reserve(effective_rows);
-        for (int64_t i = signed_offset; i < signed_offset + effective_rows;
-             i++) {
-            row_indices.push_back(i);
+        // A contiguous range only needs the chunks it intersects. Avoid
+        // materializing and looking up a row index for every sampled row.
+        std::vector<int64_t> chunk_indices;
+        int64_t chunk_start = 0;
+        int64_t skip_in_first = 0;
+        const auto end = signed_offset + effective_rows;
+        for (size_t i = 0; i < chunk_rows.size() && chunk_start < end; ++i) {
+            const auto rows = static_cast<int64_t>(chunk_rows[i]);
+            if (rows > 0 && chunk_start + rows > signed_offset) {
+                if (chunk_indices.empty()) {
+                    skip_in_first = signed_offset - chunk_start;
+                }
+                chunk_indices.push_back(static_cast<int64_t>(i));
+            }
+            chunk_start += rows;
         }
-        AssertInfo(!row_indices.empty(),
-                   "row_indices unexpectedly empty after range check");
+        const auto parallel_degree =
+            milvus_storage::ThreadPoolHolder::GetParallelism();
 
-        auto chunk_indices_result =
-            chunk_reader->get_chunk_indices(row_indices);
-        if (!chunk_indices_result.ok()) {
-            auto error =
-                milvus_storage::ToSegcoreError(chunk_indices_result.status());
-            ThrowInfo(error.get_error_code(),
-                      "Failed to get chunk indices at offset {}: {}",
-                      offset,
-                      error.what());
-        }
-        auto chunk_indices = chunk_indices_result.ValueOrDie();
-        auto parallel_degree = static_cast<uint64_t>(
-            DEFAULT_FIELD_MAX_MEMORY_LIMIT / FILE_SLICE_SIZE);
-        LOG_DEBUG(
-            "[StorageV3] Fetching {} chunks, first chunk is: {} "
-            "parallel_degree is: {}",
-            chunk_indices.size(),
-            chunk_indices[0],
-            parallel_degree);
-
-        int64_t first_chunk_global_start = 0;
-        for (int64_t ci = 0; ci < static_cast<int64_t>(chunk_indices[0]);
-             ci++) {
-            first_chunk_global_start += chunk_rows[ci];
-        }
-        int64_t skip_in_first = signed_offset - first_chunk_global_start;
-        AssertInfo(skip_in_first >= 0,
-                   "skip_in_first must be non-negative, got: " +
-                       std::to_string(skip_in_first));
-
-        // Partition chunk_indices into bounded inflight windows so max_rows > 0
-        // honors max_inflight_bytes instead of buffering all chunks at once.
+        // Charge the projected vector bytes for Analyze. For variable-width
+        // data without estimates, advance one chunk at a time.
         std::vector<uint64_t> chunk_estimated_sizes;
-        if (max_inflight_bytes > 0) {
-            auto sz_res = chunk_reader->get_chunk_estimated_size();
-            if (sz_res.ok()) {
-                chunk_estimated_sizes = std::move(sz_res).ValueOrDie();
+        if (data_type && IsVectorDataType(*data_type) &&
+            !IsSparseFloatVectorDataType(*data_type) &&
+            *data_type != DataType::VECTOR_ARRAY && dim > 0) {
+            const auto width = vector_bytes_per_element(*data_type, dim);
+            for (auto rows : chunk_rows) {
+                chunk_estimated_sizes.push_back(rows * width);
+            }
+        } else {
+            auto sizes = chunk_reader->get_chunk_estimated_size();
+            if (sizes.ok()) {
+                chunk_estimated_sizes = std::move(sizes).ValueOrDie();
             }
         }
         int64_t consumed_rows = 0;
@@ -2736,19 +2527,20 @@ VisitFieldDataFromManifestPaged(
             size_t win_bytes = 0;
             while (chunk_cursor < chunk_indices.size()) {
                 int64_t cid = chunk_indices[chunk_cursor];
-                size_t est_bytes = 0;
+                size_t est_bytes = read_batch_bytes;
                 if (cid >= 0 &&
                     static_cast<size_t>(cid) < chunk_estimated_sizes.size()) {
                     est_bytes = chunk_estimated_sizes[static_cast<size_t>(cid)];
                 }
-                if (!win_chunks.empty() && max_inflight_bytes > 0 &&
-                    win_bytes + est_bytes > max_inflight_bytes) {
+                if (!win_chunks.empty() &&
+                    est_bytes >
+                        static_cast<size_t>(read_batch_bytes) - win_bytes) {
                     break;
                 }
                 win_chunks.push_back(cid);
                 win_bytes += est_bytes;
                 ++chunk_cursor;
-                if (max_inflight_bytes > 0 && win_bytes >= max_inflight_bytes) {
+                if (win_bytes >= static_cast<size_t>(read_batch_bytes)) {
                     break;
                 }
             }
@@ -2762,9 +2554,9 @@ VisitFieldDataFromManifestPaged(
                           "Failed to read chunks: {}",
                           error.what());
             }
-            auto batches = chunks_result.ValueOrDie();
-            for (size_t i = 0; i < batches.size(); i++) {
-                batch = batches[i];
+            auto batches = std::move(chunks_result).ValueOrDie();
+            for (auto& source : batches) {
+                auto batch = std::move(source);
                 int64_t num_rows = batch->num_rows();
                 if (num_rows == 0) {
                     continue;
@@ -2787,28 +2579,7 @@ VisitFieldDataFromManifestPaged(
                     num_rows = batch->num_rows();
                 }
 
-                auto raw_column = batch->GetColumnByName(column_name);
-                if (is_external) {
-                    raw_column =
-                        NormalizeExternalArrowByType(raw_column,
-                                                     data_type_v,
-                                                     dim,
-                                                     nullable,
-                                                     element_type_v,
-                                                     *normalize_field_meta,
-                                                     false,
-                                                     column_name);
-                }
-                auto chunked_array =
-                    std::make_shared<arrow::ChunkedArray>(raw_column);
-                auto field_data = CreateFieldData(data_type_v,
-                                                  element_type_v,
-                                                  nullable,
-                                                  dim,
-                                                  num_rows,
-                                                  array_type);
-                field_data->FillFieldData(chunked_array);
-                if (visitor(std::move(field_data)) == VisitControl::Stop) {
+                if (visitor(decode(batch)) == VisitControl::Stop) {
                     stopped = true;
                     break;
                 }
@@ -2821,21 +2592,6 @@ VisitFieldDataFromManifestPaged(
                         consumed_rows);
                     break;
                 }
-            }
-        }
-    }
-
-    if (stopped) {
-        // These decodes were submitted before the stop decision. They receive
-        // no callback, but get() still preserves the first real failure rather
-        // than turning it into cancellation or hiding it behind normal Stop.
-        drain_after_stop();
-    } else {
-        while (!pending.empty()) {
-            if (deliver_front() == VisitControl::Stop) {
-                stopped = true;
-                drain_after_stop();
-                break;
             }
         }
     }
@@ -2872,7 +2628,7 @@ VisitFieldDataFromManifest(
     std::optional<DataType> element_type,
     std::optional<StorageColumnMapping> storage_column_mapping,
     const FieldDataVisitor& visitor,
-    int64_t max_inflight_bytes,
+    int64_t read_batch_bytes,
     const std::optional<proto::schema::TypeSchema>& array_type) {
     return VisitFieldDataFromManifestPaged(manifest_path,
                                            loon_ffi_properties,
@@ -2882,7 +2638,7 @@ VisitFieldDataFromManifest(
                                            element_type,
                                            std::move(storage_column_mapping),
                                            visitor,
-                                           max_inflight_bytes,
+                                           read_batch_bytes,
                                            /*max_rows=*/0,
                                            /*offset=*/0,
                                            array_type);
@@ -2899,7 +2655,7 @@ IterateFieldDataFromManifest(
     std::optional<DataType> element_type,
     std::optional<StorageColumnMapping> storage_column_mapping,
     const std::function<void(FieldDataPtr)>& consumer,
-    int64_t max_inflight_bytes,
+    int64_t read_batch_bytes,
     size_t max_rows,
     size_t offset) {
     const auto outcome = VisitFieldDataFromManifestPaged(
@@ -2914,7 +2670,7 @@ IterateFieldDataFromManifest(
             consumer(std::move(field_data));
             return VisitControl::Continue;
         },
-        max_inflight_bytes,
+        read_batch_bytes,
         max_rows,
         offset,
         std::nullopt);
@@ -2952,11 +2708,8 @@ GetFieldDatasFromManifest(
         [&](FieldDataPtr field_data) {
             field_datas.push_back(std::move(field_data));
         },
-        // Every decoded batch is retained below, so a large in-flight window
-        // would only pin extra source arrow batches on top of the full
-        // column. Keep it small; overlap still happens, the peak does not
-        // grow by half a gigabyte per concurrent build.
-        kAccumulatingInflightBytes,
+        // Legacy range reads use 64 MiB. Full scans keep the storage default.
+        max_rows == 0 ? 0 : 64LL << 20,
         max_rows,
         offset);
     return field_datas;

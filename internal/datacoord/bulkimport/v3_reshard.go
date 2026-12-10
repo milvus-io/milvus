@@ -16,12 +16,6 @@
 
 package bulkimport
 
-// This file owns the reshard stage: turning a job's source files into
-// ReshardTasks, plus the pure packing and slot-sizing helpers that stage
-// builds on. It is recovery-safe: files already covered by an existing task
-// are skipped, so a crash between task creation and the job-state write
-// replays cleanly.
-
 import (
 	"math"
 	"sort"
@@ -85,15 +79,19 @@ func createTask(jc *importV3JobContext, taskID int64, sources []reshardSource) e
 	if _, err := importFragmentSizeBytes(getImportV3Config()); err != nil {
 		return err
 	}
+	target := GetSegmentMaxSize(job, jc.indexMeta)
+	decoded := sumDecodedBytes(sources, func(source reshardSource) int64 { return source.decoded })
 	task := newReshardTask(&datapb.ReshardTask{
-		JobId:        job.GetJobID(),
-		TaskId:       taskID,
-		CollectionId: job.GetCollectionID(),
-		State:        datapb.ImportTaskStateV2_Pending,
-		RunId:        1,
-		NodeId:       meta.NullNodeID,
-		FileIds:      sourceIDs,
-		CreatedTime:  time.Now().Format(time.RFC3339),
+		SegmentTargetBytes: target,
+		DecodedBytes:       decoded,
+		JobId:              job.GetJobID(),
+		TaskId:             taskID,
+		CollectionId:       job.GetCollectionID(),
+		State:              datapb.ImportTaskStateV2_Pending,
+		RunId:              1,
+		NodeId:             meta.NullNodeID,
+		FileIds:            sourceIDs,
+		CreatedTime:        time.Now().Format(time.RFC3339),
 	}, jc.importMeta, jc.meta, jc.alloc)
 	return jc.importMeta.AddTask(jc.ctx, task)
 }
@@ -137,8 +135,9 @@ func coveredSourceIDs(jc *importV3JobContext) (map[int64]struct{}, error) {
 }
 
 type reshardSource struct {
-	file *internalpb.ImportFile
-	size int64
+	decoded int64
+	file    *internalpb.ImportFile
+	size    int64
 }
 
 // groupSources implements stable one-dimensional BFD. ImportFile is the atom:
@@ -147,22 +146,16 @@ type reshardSource struct {
 // ordinal. Only the grouped sources are returned; bin sizes are a transient
 // packing detail.
 //
-// The bin target mirrors RegroupImportFiles: one task holds at most one
-// segment's worth of data per (vchannel, partition) bucket, capped by
-// MaxSizeInMBPerImportTask. Import V3 never handles L0, so the segment target
-// comes straight from getExpectedSegmentSize.
-//
-// Source size comes from the job's PreImportTaskV3 stats (preImportV3PackingSizes):
-// per file, the decoded total_memory_size when the worker measured one, else the
-// physical file_size. Both are measured on the DataNode — the backup path sizes
-// its expanded insert+delta object list without reading any content — so
-// DataCoord makes no object-store call while packing.
+// Each destination gets two fragments, subject to MaxSizeInMBPerImportTask.
+// PreImport sizes (including metadata estimates and physical bytes) are packing
+// hints. Only fully measured decoded sizes also inform admission.
 func groupSources(jc *importV3JobContext, files []*internalpb.ImportFile) ([][]reshardSource, error) {
 	ctx, job := jc.ctx, jc.job
-	sizesByFile := preImportV3PackingSizes(jc.importMeta.GetTaskByJob(ctx, job.GetJobID(), WithType(PreImportTaskV3Type)))
+	sizesByFile := preImportV3Sizes(jc.importMeta.GetTaskByJob(ctx, job.GetJobID(), WithType(PreImportTaskV3Type)))
 	sources := make([]reshardSource, 0, len(files))
 	for _, file := range files {
-		sources = append(sources, reshardSource{file: file, size: sizesByFile[file.GetId()]})
+		sizes := sizesByFile[file.GetId()]
+		sources = append(sources, reshardSource{file: file, size: sizes.packing, decoded: sizes.decoded})
 	}
 	sort.SliceStable(sources, func(i, j int) bool {
 		return sources[i].size > sources[j].size
@@ -198,14 +191,4 @@ func groupSources(jc *importV3JobContext, files []*internalpb.ImportFile) ([][]r
 		bins[best].size += source.size
 	}
 	return lo.Map(bins, func(b bin, _ int) []reshardSource { return b.sources }), nil
-}
-
-func calculateImportV3Slots(workingSet, memoryPerSlot int64) int64 {
-	if memoryPerSlot <= 0 {
-		// A zero or negative slot size is a configuration error. Keep the slot
-		// helper total and fail closed instead of dividing by zero; paramtable
-		// startup validation is the primary guard for the real config value.
-		return 1
-	}
-	return max((workingSet+memoryPerSlot-1)/memoryPerSlot, 1)
 }

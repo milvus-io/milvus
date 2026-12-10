@@ -44,7 +44,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
-	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -103,8 +102,8 @@ func TestNormalizeReshardBatchKeepsBackupFunctionOutput(t *testing.T) {
 
 // TestNormalizeReshardBatchFillsMissingStructSubFields pins that the reshard
 // normalization fills element-nullable struct sub-fields a file does not carry
-// (N null elements per row, N from the present sibling) and that the spill
-// serde writes the filled columns as native lists of null elements.
+// (N null elements per row, N from the present sibling) and that the fragment
+// reader exposes the filled columns as native lists of null elements.
 func TestNormalizeReshardBatchFillsMissingStructSubFields(t *testing.T) {
 	const structName = "clips"
 	schema := &schemapb.CollectionSchema{
@@ -154,13 +153,7 @@ func TestNormalizeReshardBatchFillsMissingStructSubFields(t *testing.T) {
 		require.Equal(t, make([]bool, n), typeutil.GetVectorArrayElementValidData(data.Data[113].(*storage.VectorArrayFieldData).Data[i]))
 	}
 
-	mgr, err := NewSpillManager(t.TempDir(), schema, 1)
-	require.NoError(t, err)
-	defer func() { _ = mgr.Close() }()
-	r, err := mgr.Append(0, []SpillBatch{{Data: data, Bytes: int64(data.GetMemorySize())}})
-	require.NoError(t, err)
-	require.Equal(t, int64(3), r.Rows)
-	reader, err := mgr.RangeReader(r)
+	reader, err := storage.NewInsertDataRecordReader(data, importutilv2.FragmentSchema(schema, false))
 	require.NoError(t, err)
 	defer func() { _ = reader.Close() }()
 	record, err := reader.Next()
@@ -439,49 +432,6 @@ func TestImportV3FinalWriterBackupRejectsBadTimestampColumn(t *testing.T) {
 	})
 }
 
-// TestExecuteReshardPlanSpillsAtMemoryCheckpoint pins the dynamic spill path
-// end to end: with an unbounded bucket tail (a single bucket inside the
-// resident cap) but a process pinned near the high-water mark, every
-// source-batch checkpoint drains the largest bucket into the spill manager, and
-// the end-of-input flush replays all ranges with rows intact.
-func TestExecuteReshardPlanSpillsAtMemoryCheckpoint(t *testing.T) {
-	initReshardPipelineParams(t)
-	const mib = int64(1024 * 1024)
-	totalMock := mockey.Mock(hardware.GetMemoryCount).Return(uint64(1024 * mib)).Build()
-	defer totalMock.UnPatch()
-	usedMock := mockey.Mock(hardware.GetUsedMemoryCount).Return(uint64(1000 * mib)).Build()
-	defer usedMock.UnPatch()
-
-	fix := newReshardPipelineFixture()
-	readers := map[int64]reshardReaderBuilder{
-		1: staticReshardReader(&scriptReader{batches: []*storage.InsertData{
-			fix.wideBatch(1), fix.wideBatch(3000), fix.wideBatch(6000),
-		}, size: 100}),
-	}
-	// slot=3 x default 160MiB per slot. The fixture's single bucket stays
-	// within reshardResidentBucketCap, so its tail cap is unbounded and the
-	// ~18.6MiB of test data can only reach disk through the dynamic
-	// free-memory checkpoint (free=24MiB is far below the flush spike plus
-	// the 10% reserve).
-	plan := fix.plan([]*internalpb.ImportFile{fix.source(1)}, 30*mib)
-	recorder := &reshardCallRecorder{}
-	mockReshardBoundaries(t, readers, recorder)
-
-	require.NoError(t, executeReshardPlan(context.Background(), nil, fix.request(plan, 3), plan, nil, nil, NewMetrics(1), nil))
-	require.Equal(t, int64(1), recorder.publishCalled.Load())
-	require.Len(t, recorder.published, 1)
-	// One drained range per source-batch checkpoint; the single end-of-input
-	// flush (18.6MiB <= 30MiB sort input) replays all three ranges as one group.
-	require.Equal(t, []int{3}, recorder.spillRanges,
-		"every source-batch checkpoint must have spilled under memory pressure")
-	require.Equal(t, []int64{0}, recorder.seqs)
-	var totalRows int64
-	for _, fragment := range recorder.published[0].GetFragments() {
-		totalRows += fragment.GetRows()
-	}
-	require.Equal(t, int64(6000), totalRows, "spilled bytes must survive the spill and come back through flush")
-}
-
 // sentinelPackedWriter is a fake importV3PackedRecordWriter whose
 // GetWrittenUncompressed returns a caller-chosen sentinel, so a test can tell
 // whether the descriptor carried the writer metric or the decoded metric.
@@ -500,6 +450,20 @@ func (w *sentinelPackedWriter) GetWrittenPaths(typeutil.UniqueID) string {
 }
 
 // TestWriteReshardFragmentReportsDecodedLogicalBytes pins the packing metric:
+func newTestFragmentInput(t *testing.T, schema *schemapb.CollectionSchema, batches ...*storage.InsertData) fragmentInput {
+	t.Helper()
+	var input fragmentInput
+	t.Cleanup(input.close)
+	for _, batch := range batches {
+		reader, err := storage.NewInsertDataRecordReader(batch, schema)
+		require.NoError(t, err)
+		input.readers = append(input.readers, reader)
+		input.rows += int64(batch.GetRowNum())
+		input.logicalBytes += int64(batch.GetMemorySize())
+	}
+	return input
+}
+
 // FragmentDescriptor.logical_bytes carries the fragment input's normalized
 // decoded bytes (group.logicalBytes, the same value the fragment target and
 // the sort split accumulate), not the packed writer's arrow-columnar
@@ -525,11 +489,7 @@ func TestWriteReshardFragmentReportsDecodedLogicalBytes(t *testing.T) {
 	}}
 	const rows = int64(3)
 	logicalBytes := int64(batch1.GetMemorySize()) + int64(batch2.GetMemorySize())
-	group := fragmentInput{
-		pieces:       []piece{{mem: batch1}, {mem: batch2}},
-		rows:         rows,
-		logicalBytes: logicalBytes,
-	}
+	group := newTestFragmentInput(t, tempSchema, batch1, batch2)
 
 	fake := &sentinelPackedWriter{rowNum: rows, path: "fragments/0/10/3_7.parquet", uncompressed: 999}
 	writerMock := mockey.Mock(newImportV3PackedRecordWriter).To(
@@ -547,9 +507,7 @@ func TestWriteReshardFragmentReportsDecodedLogicalBytes(t *testing.T) {
 	// the two assertions below cannot tell the metrics apart.
 	require.NotEqual(t, int64(999), logicalBytes)
 	spec := &writeSpec{req: req, plan: plan, fragmentSchema: tempSchema, bufferSize: 16 * 1024 * 1024}
-	finish, err := prepareFragment(spec, nil, 0, 0, group, 7)
-	require.NoError(t, err)
-	outcome, err := finish()
+	outcome, err := writeFragment(spec, 0, 0, group, 7)
 	require.NoError(t, err)
 	require.Equal(t, logicalBytes, outcome.descriptor.GetLogicalBytes())
 	require.NotEqual(t, int64(999), outcome.descriptor.GetLogicalBytes())
@@ -562,7 +520,7 @@ func TestWriteReshardFragmentReportsDecodedLogicalBytes(t *testing.T) {
 	require.Equal(t, uint64(999), outcome.writtenUncompressed)
 }
 
-func TestWriteSortedFragmentMixesSpillAndResidentRows(t *testing.T) {
+func TestWriteSortedFragmentPreservesOrderAcrossBatches(t *testing.T) {
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
 		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
 		{FieldID: 101, Name: "namespace", DataType: schemapb.DataType_VarChar},
@@ -575,102 +533,15 @@ func TestWriteSortedFragmentMixesSpillAndResidentRows(t *testing.T) {
 	}
 	first := rows([]int64{5, 2, 1}, []string{"b", "a", "b"}, []int64{0, 1, 2})
 	second := rows([]int64{2, 1, 2}, []string{"b", "a", "a"}, []int64{3, 4, 5})
-	spill, err := NewSpillManager(t.TempDir(), schema, 1)
+	w := &captureRecordWriter{}
+	input := newTestFragmentInput(t, schema, first, second)
+	count, _, err := storage.Sort(uint64(input.logicalBytes), schema, input.readers, w, nil, []int64{101, 100}, nil)
 	require.NoError(t, err)
-	defer spill.Close()
-	onDisk, err := spill.Append(0, []SpillBatch{{Data: first, Bytes: int64(first.GetMemorySize())}})
-	require.NoError(t, err)
-	for _, head := range []piece{{mem: first}, {disk: &onDisk}} {
-		w := &captureRecordWriter{}
-		count, _, err := writeSortedFragment(&writeSpec{fragmentSchema: schema, sortFields: []int64{101, 100}}, spill, fragmentInput{rows: 6, pieces: []piece{head, {mem: second}}}, w)
-		require.NoError(t, err)
-		require.Equal(t, 6, count)
-		require.Len(t, w.records, 1)
-		record := w.records[0]
-		require.Equal(t, []int64{4, 1, 5, 2, 3, 0}, record.Column(102).(*array.Int64).Int64Values())
-		record.Release()
-	}
-}
-
-// TestPackFragmentsAccountsDecodedBytes pins that the sort split preserves the
-// bucket's decoded-byte accounting: packing gates on the pieces' decoded logical
-// bytes (never the memory-accounted size, which additionally carries the
-// per-fragment structural overhead), every input carries the bytes of exactly
-// its own pieces, and the input sums reproduce the bucket totals, so the
-// published descriptor bytes match the fragment-target metric.
-func TestPackFragmentsAccountsDecodedBytes(t *testing.T) {
-	batch1 := &storage.InsertData{Data: map[int64]storage.FieldData{
-		100: &storage.Int64FieldData{Data: []int64{1, 2, 3}},
-	}}
-	batch2 := &storage.InsertData{Data: map[int64]storage.FieldData{
-		100: &storage.Int64FieldData{Data: []int64{4}},
-	}}
-	size1 := int64(batch1.GetMemorySize())
-	size2 := int64(batch2.GetMemorySize())
-	// The bucket's pieces in arrival order: the spilled range first, then the
-	// in-memory tail (batch1, batch2).
-	pieces := []piece{
-		{disk: &SpillRange{Stream: 0, Begin: 8, End: 108, Logical: 100, Rows: 5}, logical: 100, rows: 5},
-		{mem: batch1, accounted: size1 + 600, logical: size1, rows: 3},
-		{mem: batch2, accounted: size2 + 600, logical: size2, rows: 1},
-	}
-	totalBytes := int64(100) + size1 + size2
-	totalRows := int64(5 + 3 + 1)
-	// The accounted bytes a detached write releases once its fragment is
-	// written: the in-memory pieces' accounted sizes (decoded plus the +600
-	// structural overhead). The spilled piece contributes nothing -- its bytes
-	// were released when the tail went to disk.
-	totalAccounted := size1 + 600 + size2 + 600
-	sumGroups := func(groups []fragmentInput) (int64, int64, int64) {
-		var sumBytes, sumRows, sumAccounted int64
-		for _, g := range groups {
-			sumBytes += g.logicalBytes
-			sumRows += g.rows
-			sumAccounted += g.accounted
-		}
-		return sumBytes, sumRows, sumAccounted
-	}
-
-	// A limit covering the whole bucket keeps a single group.
-	groups := packFragments(pieces, totalBytes)
-	require.Len(t, groups, 1)
-	require.Equal(t, totalBytes, groups[0].logicalBytes)
-	require.Equal(t, totalRows, groups[0].rows)
-	require.Equal(t, totalAccounted, groups[0].accounted)
-
-	// A limit fitting the spilled piece plus the first in-memory piece packs
-	// those two and leaves the second alone; the accounted overhead (+600) must
-	// not leak into the packing decision.
-	groups = packFragments(pieces, 100+size1)
-	require.Len(t, groups, 2)
-	require.Equal(t, int64(100)+size1, groups[0].logicalBytes)
-	require.Equal(t, size2, groups[1].logicalBytes)
-	require.Equal(t, size1+600, groups[0].accounted)
-	require.Equal(t, size2+600, groups[1].accounted)
-	sumBytes, sumRows, sumAccounted := sumGroups(groups)
-	require.Equal(t, totalBytes, sumBytes)
-	require.Equal(t, totalRows, sumRows)
-	require.Equal(t, totalAccounted, sumAccounted)
-
-	// A limit below every piece still isolates each piece instead of dropping
-	// or merging bytes across pieces.
-	groups = packFragments(pieces, 1)
-	require.Len(t, groups, 3)
-	sumBytes, sumRows, sumAccounted = sumGroups(groups)
-	require.Equal(t, totalBytes, sumBytes)
-	require.Equal(t, totalRows, sumRows)
-	require.Equal(t, totalAccounted, sumAccounted)
-
-	// A non-positive limit degrades to one group per piece.
-	groups = packFragments(pieces, 0)
-	require.Len(t, groups, 3)
-	for _, g := range groups {
-		require.Equal(t, 1, len(g.pieces))
-	}
-	sumBytes, sumRows, sumAccounted = sumGroups(groups)
-	require.Equal(t, totalBytes, sumBytes)
-	require.Equal(t, totalRows, sumRows)
-	require.Equal(t, totalAccounted, sumAccounted)
+	require.Equal(t, 6, count)
+	require.Len(t, w.records, 1)
+	record := w.records[0]
+	require.Equal(t, []int64{4, 1, 5, 2, 3, 0}, record.Column(102).(*array.Int64).Int64Values())
+	record.Release()
 }
 
 // scriptReader is a fake importutilv2.Reader that replays canned batches. It
@@ -770,7 +641,6 @@ type reshardCallRecorder struct {
 	seqs          []int64
 	rows          []int64
 	logicalBytes  []int64
-	spillRanges   []int
 	paths         []string
 	readContexts  []*indexcgopb.StoragePluginContext
 	writeContexts []*indexcgopb.StoragePluginContext
@@ -800,35 +670,32 @@ func mockReshardBoundaries(t *testing.T, readers map[int64]reshardReaderBuilder,
 			return build(ctx), nil
 		}).Build()
 	t.Cleanup(func() { readerMock.UnPatch() })
-	writerMock := mockey.Mock(prepareFragment).To(
-		func(spec *writeSpec, _ *SpillManager, vchannelOrdinal, partitionOrdinal int, input fragmentInput, seq int64) (finishFragment, error) {
-			return func() (*fragmentOutcome, error) {
-				recorder.mu.Lock()
-				call := len(recorder.seqs)
-				recorder.seqs = append(recorder.seqs, seq)
-				recorder.rows = append(recorder.rows, input.rows)
-				recorder.logicalBytes = append(recorder.logicalBytes, input.logicalBytes)
-				recorder.spillRanges = append(recorder.spillRanges, len(input.ranges()))
-				recorder.writeContexts = append(recorder.writeContexts, spec.pluginContext)
-				recorder.mu.Unlock()
-				if recorder.onWrite != nil {
-					if err := recorder.onWrite(call, input); err != nil {
-						return nil, err
-					}
+	writerMock := mockey.Mock(writeFragment).To(
+		func(spec *writeSpec, vchannelOrdinal, partitionOrdinal int, input fragmentInput, seq int64) (*fragmentOutcome, error) {
+			recorder.mu.Lock()
+			call := len(recorder.seqs)
+			recorder.seqs = append(recorder.seqs, seq)
+			recorder.rows = append(recorder.rows, input.rows)
+			recorder.logicalBytes = append(recorder.logicalBytes, input.logicalBytes)
+			recorder.writeContexts = append(recorder.writeContexts, spec.pluginContext)
+			recorder.mu.Unlock()
+			if recorder.onWrite != nil {
+				if err := recorder.onWrite(call, input); err != nil {
+					return nil, err
 				}
-				descriptor := &importv3pb.FragmentDescriptor{
-					VchannelIndex: int32(vchannelOrdinal), PartitionId: spec.plan.GetPartitionIds()[partitionOrdinal], Seq: seq,
-					Path: fmt.Sprintf("frag-%d-%d-%d.parquet", vchannelOrdinal, partitionOrdinal, seq),
-					Rows: input.rows, LogicalBytes: input.logicalBytes,
-				}
-				recorder.mu.Lock()
-				recorder.paths = append(recorder.paths, descriptor.GetPath())
-				recorder.mu.Unlock()
-				return &fragmentOutcome{
-					descriptor:          descriptor,
-					timings:             &storage.SortTimings{},
-					writtenUncompressed: uint64(input.logicalBytes),
-				}, nil
+			}
+			descriptor := &importv3pb.FragmentDescriptor{
+				VchannelIndex: int32(vchannelOrdinal), PartitionId: spec.plan.GetPartitionIds()[partitionOrdinal], Seq: seq,
+				Path: fmt.Sprintf("frag-%d-%d-%d.parquet", vchannelOrdinal, partitionOrdinal, seq),
+				Rows: input.rows, LogicalBytes: input.logicalBytes,
+			}
+			recorder.mu.Lock()
+			recorder.paths = append(recorder.paths, descriptor.GetPath())
+			recorder.mu.Unlock()
+			return &fragmentOutcome{
+				descriptor:          descriptor,
+				timings:             &storage.SortTimings{},
+				writtenUncompressed: uint64(input.logicalBytes),
 			}, nil
 		}).Build()
 	t.Cleanup(func() { writerMock.UnPatch() })
@@ -847,14 +714,78 @@ func initReshardPipelineParams(t *testing.T) {
 	t.Helper()
 	paramtable.Init()
 	t.Cleanup(func() { paramtable.Get().Reset(paramtable.Get().LocalStorageCfg.Path.Key) })
-	t.Cleanup(func() { paramtable.Get().Reset(paramtable.Get().DataCoordCfg.ImportMemoryLimitPerSlot.Key) })
-	t.Cleanup(func() { paramtable.Get().Reset(paramtable.Get().DataNodeCfg.ImportBaseBufferSize.Key) })
-	t.Cleanup(func() { paramtable.Get().Reset(paramtable.Get().DataCoordCfg.ReshardFlushConcurrency.Key) })
 	paramtable.Get().Save(paramtable.Get().LocalStorageCfg.Path.Key, t.TempDir())
-	// The memory-budget tests below compute thresholds from this buffer size.
-	paramtable.Get().Save(paramtable.Get().DataNodeCfg.ImportBaseBufferSize.Key, "16")
-	// Size the memory model for one full fragment write.
-	paramtable.Get().Save(paramtable.Get().DataCoordCfg.ReshardFlushConcurrency.Key, "1")
+}
+
+func TestReshardRetriesRowAfterFlushingPartialBucket(t *testing.T) {
+	initReshardPipelineParams(t)
+	fix := newReshardPipelineFixture()
+	file := fix.source(1)
+	plan := fix.plan([]*internalpb.ImportFile{file}, 1<<20)
+	req := fix.request(plan, 1)
+	req.ReadBasisBytes = 100
+	batch := func(id int64, note string) *storage.InsertData {
+		data := fix.batch(id)
+		data.Data[101] = &storage.StringFieldData{Data: []string{note}, DataType: schemapb.DataType_VarChar, Nullable: true, ValidData: []bool{true}}
+		return data
+	}
+	// Either row fits by itself, but the second cannot share the first fragment.
+	reader := &scriptReader{batches: []*storage.InsertData{
+		batch(1, "short"), batch(2, "a variable length value that needs a new fragment"),
+	}, size: 128}
+	recorder := &reshardCallRecorder{}
+	var mu sync.Mutex
+	var got []int64
+	recorder.onWrite = func(_ int, input fragmentInput) error {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, reader := range input.readers {
+			rec, err := reader.Next()
+			if err != nil {
+				return err
+			}
+			got = append(got, rec.Column(100).(*array.Int64).Int64Values()...)
+		}
+		return nil
+	}
+	mockReshardBoundaries(t, map[int64]reshardReaderBuilder{1: staticReshardReader(reader)}, recorder)
+	require.NoError(t, executeReshardPlan(t.Context(), nil, req, plan, nil, nil, NewMetrics(1), nil, 0))
+	require.ElementsMatch(t, []int64{1, 2}, got)
+	require.Equal(t, []int64{1, 1}, recorder.rows)
+	for _, size := range recorder.logicalBytes {
+		require.LessOrEqual(t, size, req.ReadBasisBytes)
+	}
+}
+
+func TestExecuteReshardPlanSplitsOversizedSourceBatch(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		target, basis int64
+		split         bool
+	}{
+		{"write share", 128 << 20, 4 << 20, true},
+		{"smaller plan target", 4 << 20, 128 << 20, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			initReshardPipelineParams(t)
+			fix := newReshardPipelineFixture()
+			plan := fix.plan([]*internalpb.ImportFile{fix.source(1)}, tc.target)
+			req := fix.request(plan, 1)
+			req.ReadBasisBytes = tc.basis
+			recorder := &reshardCallRecorder{}
+			mockReshardBoundaries(t, map[int64]reshardReaderBuilder{
+				1: staticReshardReader(&scriptReader{batches: []*storage.InsertData{fix.wideBatch(0)}, size: 6 << 20}),
+			}, recorder)
+			require.NoError(t, executeReshardPlan(context.Background(), nil, req, plan, nil, nil, NewMetrics(1), nil, 2<<30))
+			require.Equal(t, tc.split, len(recorder.rows) > 1)
+			var rows int64
+			for i, n := range recorder.rows {
+				rows += n
+				require.LessOrEqual(t, recorder.logicalBytes[i], tc.basis)
+			}
+			require.EqualValues(t, 2000, rows)
+		})
+	}
 }
 
 // TestExecuteReshardPlanKeepsManifestDeterministic pins the run's ordering
@@ -875,6 +806,8 @@ func TestExecuteReshardPlanKeepsManifestDeterministic(t *testing.T) {
 		2: staticReshardReader(&scriptReader{batches: []*storage.InsertData{b21, b22}, size: 100}),
 	}
 	plan := fix.plan([]*internalpb.ImportFile{fix.source(1), fix.source(2)}, 1)
+	req := fix.request(plan, 3)
+	req.ReadBasisBytes = 1
 	recorder := &reshardCallRecorder{}
 	mockReshardBoundaries(t, readers, recorder)
 
@@ -883,25 +816,22 @@ func TestExecuteReshardPlanKeepsManifestDeterministic(t *testing.T) {
 	logicalBefore := testutil.ToFloat64(logical)
 	routeBefore := histogramSampleCount(t, route)
 
-	require.NoError(t, executeReshardPlan(context.Background(), nil, fix.request(plan, 3), plan, nil, nil, NewMetrics(1), nil))
+	require.NoError(t, executeReshardPlan(context.Background(), nil, req, plan, nil, nil, NewMetrics(1), nil, 0))
 	require.Equal(t, int64(1), recorder.publishCalled.Load())
 	require.Len(t, recorder.published, 1)
 	manifest := recorder.published[0]
 
-	// One flush per non-empty batch: the zero-row batch contributes no job
-	// and no sequence number.
-	require.Len(t, manifest.GetFragments(), 4)
-	require.Len(t, recorder.seqs, 4)
+	// A one-byte target forces one indivisible row per fragment.
+	require.Len(t, manifest.GetFragments(), 10)
+	require.Len(t, recorder.seqs, 10)
 	for i, fragment := range manifest.GetFragments() {
 		require.Equal(t, int64(i), fragment.GetSeq(), "manifest must be contiguous from 0 in flush order")
 		require.Equal(t, int32(0), fragment.GetVchannelIndex())
 		require.Equal(t, int64(10), fragment.GetPartitionId())
 	}
-	require.ElementsMatch(t, []int64{0, 1, 2, 3}, recorder.seqs)
-	expectedRows := []int64{3, 2, 4, 1}
 	for i, seq := range recorder.seqs {
-		require.Equal(t, expectedRows[seq], recorder.rows[i])
-		require.Equal(t, expectedRows[seq], manifest.GetFragments()[seq].GetRows())
+		require.EqualValues(t, 1, recorder.rows[i])
+		require.EqualValues(t, 1, manifest.GetFragments()[seq].GetRows())
 	}
 	var totalRows int64
 	seen := make(map[string]struct{})
@@ -912,7 +842,7 @@ func TestExecuteReshardPlanKeepsManifestDeterministic(t *testing.T) {
 		seen[fragment.GetPath()] = struct{}{}
 	}
 	require.Equal(t, int64(10), totalRows)
-	require.Len(t, recorder.logicalBytes, 4)
+	require.Len(t, recorder.logicalBytes, 10)
 	var logicalBytesTotal int64
 	for i, logicalBytes := range recorder.logicalBytes {
 		require.Equal(t, logicalBytes, manifest.GetFragments()[recorder.seqs[i]].GetLogicalBytes())
@@ -922,129 +852,6 @@ func TestExecuteReshardPlanKeepsManifestDeterministic(t *testing.T) {
 	require.Equal(t, logicalBefore+float64(logicalBytesTotal), testutil.ToFloat64(logical))
 	require.Equal(t, routeBefore+1, histogramSampleCount(t, route))
 }
-
-// TestExecuteReshardPlanDetachesConcurrentFragmentWrites checks publication order:
-// with two detached writes the second fragment is written while the first one
-// is still in flight (both meet at a barrier), and the published manifest still
-// carries contiguous sequence numbers in routing order even though the writes
-// complete in the opposite order.
-func TestExecuteReshardPlanDetachesConcurrentFragmentWrites(t *testing.T) {
-	initReshardPipelineParams(t)
-	paramtable.Get().Save(paramtable.Get().DataCoordCfg.ReshardFlushConcurrency.Key, "2")
-	fix := newReshardPipelineFixture()
-	readers := map[int64]reshardReaderBuilder{
-		1: staticReshardReader(&scriptReader{batches: []*storage.InsertData{fix.batch(1, 2), fix.batch(3, 4, 5)}, size: 100}),
-	}
-	plan := fix.plan([]*internalpb.ImportFile{fix.source(1)}, 1)
-	recorder := &reshardCallRecorder{}
-
-	// The first write blocks until the second one is inside the mock too, so
-	// the run only completes if the writes are genuinely detached; the timeout
-	// turns a regression into an error instead of a hung test. The first write
-	// then finishes last, so completion order is the reverse of routing order.
-	firstEntered := make(chan struct{})
-	secondFinished := make(chan struct{})
-	var completedMu sync.Mutex
-	var completed []int64
-	recorder.onWrite = func(_ int, group fragmentInput) error {
-		if group.rows == 2 {
-			close(firstEntered)
-			select {
-			case <-secondFinished:
-			case <-time.After(10 * time.Second):
-				return merr.WrapErrImportSysFailedMsg("the second fragment write never overlapped the first")
-			}
-		} else {
-			select {
-			case <-firstEntered:
-			case <-time.After(10 * time.Second):
-				return merr.WrapErrImportSysFailedMsg("the first fragment write never started")
-			}
-			defer close(secondFinished)
-		}
-		completedMu.Lock()
-		completed = append(completed, group.rows)
-		completedMu.Unlock()
-		return nil
-	}
-	mockReshardBoundaries(t, readers, recorder)
-
-	require.NoError(t, executeReshardPlan(context.Background(), nil, fix.request(plan, 3), plan, nil, nil, NewMetrics(1), nil))
-	require.Equal(t, int64(1), recorder.publishCalled.Load())
-	require.Len(t, recorder.published, 1)
-	fragments := recorder.published[0].GetFragments()
-	require.Len(t, fragments, 2)
-	for i, fragment := range fragments {
-		require.Equal(t, int64(i), fragment.GetSeq(), "the manifest keeps routing order no matter which write finished first")
-	}
-	require.Equal(t, []int64{2, 3}, []int64{fragments[0].GetRows(), fragments[1].GetRows()})
-	completedMu.Lock()
-	defer completedMu.Unlock()
-	require.Equal(t, []int64{3, 2}, completed, "the second fragment completed while the first was still in flight")
-}
-
-// Hold every fragment write open until the task reads and dispatches all six.
-func TestExecuteReshardPlanPrefetchesReadDuringFlush(t *testing.T) {
-	initReshardPipelineParams(t)
-	paramtable.Get().Save(paramtable.Get().DataCoordCfg.ReshardFlushConcurrency.Key, "6")
-	unit := paramtable.Get().DataNodeCfg.WorkerSlotUnit.Key
-	paramtable.Get().Save(unit, "1024")
-	t.Cleanup(func() { paramtable.Get().Reset(unit) })
-	fix := newReshardPipelineFixture()
-	inner := &scriptReader{batches: []*storage.InsertData{
-		fix.batch(1, 2), fix.batch(3, 4), fix.batch(5, 6),
-		fix.batch(7, 8), fix.batch(9, 10), fix.batch(11, 12),
-	}, size: 100}
-	release := make(chan struct{})
-	readers := map[int64]reshardReaderBuilder{
-		1: staticReshardReader(&blockingReader{inner: inner, release: release}),
-	}
-	plan := fix.plan([]*internalpb.ImportFile{fix.source(1)}, 1)
-	recorder := &reshardCallRecorder{}
-	allStarted := make(chan struct{})
-	var started atomic.Int64
-	recorder.onWrite = func(_ int, _ fragmentInput) error {
-		n := started.Add(1)
-		if n == 1 {
-			close(release)
-		}
-		if n == int64(len(inner.batches)) {
-			close(allStarted)
-		}
-		select {
-		case <-allStarted:
-			return nil
-		case <-time.After(10 * time.Second):
-			return merr.WrapErrImportSysFailedMsg("fragment submission waited for an earlier write")
-		}
-	}
-	mockReshardBoundaries(t, readers, recorder)
-
-	require.NoError(t, executeReshardPlan(context.Background(), nil, fix.request(plan, 3), plan, nil, nil, NewMetrics(1), nil))
-	require.Equal(t, int64(len(inner.batches)+1), inner.reads.Load())
-	require.Len(t, recorder.published[0].GetFragments(), len(inner.batches))
-}
-
-// blockingReader holds back every Read after the first two batches until
-// release is closed, so the run-ahead test controls exactly which reads can
-// proceed during the first flush. Two batches are released because the routing
-// side flushes a bucket before the crossing batch joins it, so the first flush
-// needs the second batch to arrive before any write is in flight.
-type blockingReader struct {
-	inner   *scriptReader
-	release <-chan struct{}
-}
-
-func (r *blockingReader) Size() (int64, error) { return r.inner.Size() }
-
-func (r *blockingReader) Read() (*storage.InsertData, error) {
-	if r.inner.pos > 1 {
-		<-r.release
-	}
-	return r.inner.Read()
-}
-
-func (r *blockingReader) Close() {}
 
 // ctxBlockingReader blocks every Read after the first two batches until the ctx
 // it was constructed with is canceled, then fails with the ctx error — the same
@@ -1084,6 +891,8 @@ func TestExecuteReshardPlanFlushErrorFailsRun(t *testing.T) {
 		},
 	}
 	plan := fix.plan([]*internalpb.ImportFile{fix.source(1)}, 1)
+	req := fix.request(plan, 3)
+	req.ReadBasisBytes = 1
 	recorder := &reshardCallRecorder{}
 	recorder.onWrite = func(_ int, _ fragmentInput) error {
 		return merr.WrapErrImportSysFailedMsg("injected flush failure")
@@ -1092,7 +901,7 @@ func TestExecuteReshardPlanFlushErrorFailsRun(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- executeReshardPlan(context.Background(), nil, fix.request(plan, 3), plan, nil, nil, NewMetrics(1), nil)
+		done <- executeReshardPlan(context.Background(), nil, req, plan, nil, nil, NewMetrics(1), nil, 0)
 	}()
 	select {
 	case err := <-done:
@@ -1192,16 +1001,10 @@ func TestStartReshardPrepareCancelInterruptsBlockedSend(t *testing.T) {
 	first, ok := <-results
 	require.True(t, ok)
 	require.NoError(t, first.err)
-	// The channel (depth reshardPrepareDepth) now fills with the second batch
-	// and the stage parks on its third send with nobody draining; wait until
-	// the third Read has happened so the park is established.
-	deadline := time.Now().Add(10 * time.Second)
-	for reader.reads.Load() < 3 {
-		if time.Now().After(deadline) {
-			t.Fatal("prepare stage did not advance to a blocked send")
-		}
-		time.Sleep(time.Millisecond)
-	}
+	// Keep routing the first batch. The second can be prepared, but the
+	// producer cannot start the third until we accept the second.
+	require.Zero(t, cap(results))
+	require.Eventually(t, func() bool { return reader.reads.Load() == 2 }, time.Second, time.Millisecond)
 	cancel()
 	done := make(chan struct{})
 	go func() { stop(); close(done) }()
@@ -1210,6 +1013,7 @@ func TestStartReshardPrepareCancelInterruptsBlockedSend(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("stop did not return after cancel: the stage must not wait out a blocked send")
 	}
+	require.EqualValues(t, 2, reader.reads.Load())
 }
 
 // TestExecuteReshardPlanRunsFunctionsInPrepareStage pins the pipeline
@@ -1259,12 +1063,15 @@ func TestExecuteReshardPlanRunsFunctionsInPrepareStage(t *testing.T) {
 	recorder.onWrite = func(_ int, group fragmentInput) error {
 		mu.Lock()
 		defer mu.Unlock()
-		for _, p := range group.pieces {
-			b := p.mem
-			s, ok := b.Data[102].(*storage.SparseFloatVectorFieldData)
+		for _, reader := range group.readers {
+			rec, err := reader.Next()
+			if err != nil {
+				return err
+			}
+			s, ok := rec.Column(102).(*array.Binary)
 			rows := 0
 			if ok {
-				rows = s.RowNum()
+				rows = s.Len()
 			}
 			seen = append(seen, sparseSeen{ok: ok, rows: rows})
 		}
@@ -1272,10 +1079,10 @@ func TestExecuteReshardPlanRunsFunctionsInPrepareStage(t *testing.T) {
 	}
 	mockReshardBoundaries(t, readers, recorder)
 
-	require.NoError(t, executeReshardPlan(context.Background(), nil, fix.request(plan, 3), plan, nil, nil, NewMetrics(1), nil))
+	require.NoError(t, executeReshardPlan(context.Background(), nil, fix.request(plan, 3), plan, nil, nil, NewMetrics(1), nil, 0))
 	require.Equal(t, int64(1), recorder.publishCalled.Load())
 	require.Len(t, recorder.published, 1)
-	// The fragment target is large enough to keep both batches resident, so the
+	// The write share is large enough to keep both batches resident, so the
 	// run publishes a single fragment whose batches must already carry the BM25
 	// output column produced by the prepare stage.
 	require.Len(t, recorder.published[0].GetFragments(), 1)
@@ -1291,119 +1098,17 @@ func TestExecuteReshardPlanRunsFunctionsInPrepareStage(t *testing.T) {
 	require.Equal(t, 3, totalRows)
 }
 
-// TestExecuteReshardPlanSpillsOverResidentBudgetAndReplaysThroughFlush pins the
-// whole-task resident budget end to end: two buckets over a resident cap of one
-// share a single min(buckets, cap) x fragmentSize budget (8MiB); the run's
-// total in-memory bytes exceed it, so the executor spills the largest bucket
-// into the run's shared spill manager (a real Arrow IPC range) instead of
-// spilling every bucket under an equal per-bucket share. The end-of-input flush
-// replays the spilled ranges with all rows intact, and the flush-side release
-// plus the run-end directory cleanup leave no spill file behind. The memory
-// mocks pin the dynamic checkpoint closed (unlimited free memory) so only the
-// static resident budget can spill; the assertions stay independent of the
-// exact flush/split so they do not re-encode the spill cadence.
-func TestExecuteReshardPlanSpillsOverResidentBudgetAndReplaysThroughFlush(t *testing.T) {
-	initReshardPipelineParams(t)
-	paramtable.Get().Save(paramtable.Get().DataCoordCfg.ImportMemoryLimitPerSlot.Key, "16")
-	paramtable.Get().Save(paramtable.Get().DataCoordCfg.ReshardResidentBucketCap.Key, "1")
-	t.Cleanup(func() { paramtable.Get().Reset(paramtable.Get().DataCoordCfg.ReshardResidentBucketCap.Key) })
-	totalMock := mockey.Mock(hardware.GetMemoryCount).Return(uint64(1) << 40).Build()
-	defer totalMock.UnPatch()
-	usedMock := mockey.Mock(hardware.GetUsedMemoryCount).Return(uint64(0)).Build()
-	defer usedMock.UnPatch()
-
-	schema := &schemapb.CollectionSchema{
-		Fields: []*schemapb.FieldSchema{
-			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
-			{FieldID: 101, Name: "note", DataType: schemapb.DataType_VarChar, Nullable: true},
-			{FieldID: 102, Name: "part", DataType: schemapb.DataType_Int64, IsPartitionKey: true},
-		},
-	}
-	// Two partition-key values that provably land in different buckets under
-	// the live hash, so the tail cap is crossed in both regardless of the
-	// hash function's mixing.
-	partB := int64(1)
-	hashA, _ := typeutil.Hash32Int64(0)
-	for {
-		hashB, _ := typeutil.Hash32Int64(partB)
-		if hashB%2 != hashA%2 {
-			break
-		}
-		partB++
-	}
-	splitBatch := func(start int64) *storage.InsertData {
-		const rows = 2000
-		ids := make([]int64, rows)
-		parts := make([]int64, rows)
-		payload := make([]string, rows)
-		blob := string(make([]byte, 3000))
-		for i := range ids {
-			ids[i] = start + int64(i)
-			if i%2 == 0 {
-				parts[i] = 0
-			} else {
-				parts[i] = partB
-			}
-			payload[i] = blob
-		}
-		return &storage.InsertData{Data: map[int64]storage.FieldData{
-			100: &storage.Int64FieldData{Data: ids},
-			101: &storage.StringFieldData{Data: payload},
-			102: &storage.Int64FieldData{Data: parts},
-		}}
-	}
-	readers := map[int64]reshardReaderBuilder{
-		1: staticReshardReader(&scriptReader{batches: []*storage.InsertData{
-			splitBatch(1), splitBatch(3000), splitBatch(6000),
-		}, size: 100}),
-	}
-	const mib = int64(1024 * 1024)
-	fix := newReshardPipelineFixture()
-	plan := &importv3pb.ReshardTaskPlan{
-		CollectionSchema: schema,
-		Vchannels:        []string{"ch0"}, PartitionIds: []int64{10, 11},
-		Files: []*internalpb.ImportFile{fix.source(1)}, FragmentSize: 8 * mib,
-	}
-	recorder := &reshardCallRecorder{}
-	mockReshardBoundaries(t, readers, recorder)
-
-	require.NoError(t, executeReshardPlan(context.Background(), nil, fix.request(plan, 1), plan, nil, nil, NewMetrics(1), nil))
-	require.Equal(t, int64(1), recorder.publishCalled.Load())
-	require.Len(t, recorder.published, 1)
-	// The whole-task budget was exceeded and at least one bucket was spilled;
-	// a spilled range must come back through a flush group. Sequence numbers
-	// stay contiguous from 0 in flush order regardless of where the spill fell.
-	spilledGroups := 0
-	for _, ranges := range recorder.spillRanges {
-		if ranges > 0 {
-			spilledGroups++
-		}
-	}
-	require.Greater(t, spilledGroups, 0,
-		"resident over the whole-task budget must spill a bucket and replay its ranges through flush")
-	for i, fragment := range recorder.published[0].GetFragments() {
-		require.Equal(t, int64(i), fragment.GetSeq(), "the manifest must be contiguous from 0 in flush order")
-	}
-	var totalRows int64
-	for _, fragment := range recorder.published[0].GetFragments() {
-		totalRows += fragment.GetRows()
-	}
-	require.Equal(t, int64(6000), totalRows, "spilled bytes must survive the spill and come back through flush")
-	_, err := os.ReadDir(paramtable.Get().LocalStorageCfg.Path.GetValue() + "/" + importV3SpillRootDir + "/1/2/3")
-	require.True(t, os.IsNotExist(err), "the run spill directory must be cleaned up, got: %v", err)
-}
-
-// TestCleanImportV3PrefixesRemovesSpillOnly pins the startup contract: the
-// spill root is garbage after a restart and must be removed, while the
+// TestCleanImportV3PrefixesRemovesMergeIntermediatesOnly pins the startup contract: the
+// local merge root is garbage after a restart and must be removed, while the
 // import_v3 prefix holds durable reshard output under local storage and must
-// survive the cleanup (see importV3SpillRootDir).
-func TestCleanImportV3PrefixesRemovesSpillOnly(t *testing.T) {
+// survive the cleanup (see importV3MergeRootDir).
+func TestCleanImportV3PrefixesRemovesMergeIntermediatesOnly(t *testing.T) {
 	paramtable.Init()
 	t.Cleanup(func() { paramtable.Get().Reset(paramtable.Get().LocalStorageCfg.Path.Key) })
 	root := t.TempDir()
 	paramtable.Get().Save(paramtable.Get().LocalStorageCfg.Path.Key, root)
 
-	spill := path.Join(root, importV3SpillRootDir, "1", "2", "3", "chunk.bin")
+	spill := path.Join(root, importV3MergeRootDir, "1", "2", "3", "chunk.bin")
 	require.NoError(t, os.MkdirAll(path.Dir(spill), 0o755))
 	require.NoError(t, os.WriteFile(spill, []byte("leftover"), 0o600))
 
@@ -1413,8 +1118,8 @@ func TestCleanImportV3PrefixesRemovesSpillOnly(t *testing.T) {
 
 	CleanImportV3Prefixes()
 
-	_, err := os.Stat(path.Join(root, importV3SpillRootDir))
-	require.True(t, os.IsNotExist(err), "spill root must be removed, got: %v", err)
+	_, err := os.Stat(path.Join(root, importV3MergeRootDir))
+	require.True(t, os.IsNotExist(err), "local merge root must be removed, got: %v", err)
 	got, err := os.ReadFile(fragment)
 	require.NoError(t, err, "durable reshard output must survive the startup cleanup")
 	require.Equal(t, "durable", string(got))
@@ -1423,14 +1128,14 @@ func TestCleanImportV3PrefixesRemovesSpillOnly(t *testing.T) {
 func TestExecuteReshardPlanIgnoresRetiredRLSPredicate(t *testing.T) {
 	initReshardPipelineParams(t)
 	fix := newReshardPipelineFixture()
-	plan := fix.plan([]*internalpb.ImportFile{fix.source(1)}, 1)
+	plan := fix.plan([]*internalpb.ImportFile{fix.source(1)}, 256)
 	plan.RlsCheckPredicate = &planpb.Expr{}
 	readers := map[int64]reshardReaderBuilder{
 		1: staticReshardReader(&scriptReader{batches: []*storage.InsertData{fix.batch(1, 2)}, size: 100}),
 	}
 	recorder := &reshardCallRecorder{}
 	mockReshardBoundaries(t, readers, recorder)
-	err := executeReshardPlan(context.Background(), nil, fix.request(plan, 3), plan, nil, nil, NewMetrics(1), nil)
+	err := executeReshardPlan(context.Background(), nil, fix.request(plan, 3), plan, nil, nil, NewMetrics(1), nil, 0)
 	require.NoError(t, err)
 	require.Equal(t, int64(1), recorder.publishCalled.Load())
 }

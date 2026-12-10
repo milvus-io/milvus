@@ -1,0 +1,246 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package parquet
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"math"
+	"runtime"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/apache/arrow/go/v17/parquet/file"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
+
+	"github.com/milvus-io/milvus/internal/mocks"
+	"github.com/milvus-io/milvus/internal/util/importutilv2/common"
+)
+
+type roundCountingReader struct {
+	*bytes.Reader
+	reads *atomic.Int64
+}
+
+func (c *roundCountingReader) ReadAt(p []byte, off int64) (int, error) {
+	c.reads.Add(1)
+	return c.Reader.ReadAt(p, off)
+}
+
+func (c *roundCountingReader) Size() (int64, error) { return c.Reader.Size(), nil }
+func (c *roundCountingReader) Close() error         { return nil }
+
+func newTestRoundReader(t *testing.T, base *roundCountingReader) *roundRangeReaderAt {
+	t.Helper()
+	cm := mocks.NewChunkManager(t)
+	cm.EXPECT().ReadAt(mock.Anything, "source.parquet", mock.Anything, mock.Anything).RunAndReturn(
+		func(_ context.Context, _ string, off, length int64) ([]byte, error) {
+			b := make([]byte, length)
+			n, err := base.ReadAt(b, off)
+			return b[:n], err
+		}).Maybe()
+	return newRoundRangeReaderAt(t.Context(), cm, "source.parquet", base)
+}
+
+func TestCoalesceRoundSpans(t *testing.T) {
+	ranges := []rgByteRange{
+		{start: 0, end: 100},
+		{start: 100, end: 250},
+		{start: 250, end: 400},
+		{start: 450, end: 500},  // gap [400, 450)
+		{start: 500, end: 1200}, // 700 bytes > maxSpanBytes(500)
+	}
+	spans := coalesceRoundSpans(ranges, 500)
+	require.Len(t, spans, 3)
+	assert.Equal(t, rgSpan{startOffset: 0, endOffset: 400, firstSlot: 0, lastSlot: 2}, spans[0])
+	assert.Equal(t, rgSpan{startOffset: 450, endOffset: 500, firstSlot: 3, lastSlot: 3}, spans[1])
+	assert.Equal(t, rgSpan{startOffset: 500, endOffset: 1200, firstSlot: 4, lastSlot: 4}, spans[2])
+}
+
+func TestRoundRangeReaderAt_CoalescedRead(t *testing.T) {
+	payload := make([]byte, 4096)
+	for i := range payload {
+		payload[i] = byte(i % 251)
+	}
+	var reads atomic.Int64
+	base := &roundCountingReader{Reader: bytes.NewReader(payload), reads: &reads}
+	rr := newTestRoundReader(t, base)
+	rr.ranges = []rgByteRange{
+		{start: 100, end: 1100},
+		{start: 1100, end: 2100},
+		{start: 2100, end: 3100},
+		{start: 3100, end: 4000},
+	}
+	rr.roundBounds = []rgRoundBounds{{start: 0, end: 4}}
+	rr.rgRound = []int{0, 0, 0, 0}
+	rr.effectiveBudget = 16 << 20
+
+	prevProcs := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(prevProcs)
+
+	buf := make([]byte, 100)
+	for i, rg := range rr.ranges {
+		n, err := rr.ReadAt(buf, rg.start+50)
+		require.NoError(t, err)
+		require.Equal(t, 100, n, "rg %d", i)
+		assert.Equal(t, payload[rg.start+50:rg.start+150], buf)
+	}
+	// All 4 contiguous row groups within one round must be fetched in 1 coalesced ReadAt.
+	assert.Equal(t, int64(1), reads.Load())
+	assert.NoError(t, rr.Close())
+	assert.Equal(t, io.EOF, func() error {
+		_, err := base.ReadAt(buf, int64(len(payload)))
+		return err
+	}())
+}
+
+func TestRoundReaderCrossesBudgetAndBypassesOversizedGroup(t *testing.T) {
+	payload := []byte("abcdefghijklmnop")
+	var reads atomic.Int64
+	rr := newTestRoundReader(t, &roundCountingReader{Reader: bytes.NewReader(payload), reads: &reads})
+	defer rr.Close()
+	rr.ranges = []rgByteRange{{0, 4}, {4, 8}, {8, 16}}
+	rr.effectiveBudget = 4
+	rr.roundBounds, rr.rgRound = partitionRowGroupsByBudget(rr.ranges, rr.effectiveBudget)
+	buf := make([]byte, 10)
+	n, err := rr.ReadAt(buf, 2)
+	require.NoError(t, err)
+	require.Equal(t, len(buf), n)
+	require.Equal(t, payload[2:12], buf)
+	require.EqualValues(t, 3, reads.Load())
+	require.Empty(t, rr.roundBufs)
+}
+
+func TestRoundReaderInvalidMetadataFallsBackToBase(t *testing.T) {
+	data := writePlainParquetInt64(t, 32)
+	for _, tc := range []string{"negative", "overflow", "overlap", "past EOF"} {
+		t.Run(tc, func(t *testing.T) {
+			pr, err := file.NewParquetReader(bytes.NewReader(data))
+			require.NoError(t, err)
+			defer pr.Close()
+			meta := pr.MetaData()
+			group := meta.GetRowGroups()[0]
+			column := group.GetColumns()[0].GetMetaData()
+			switch tc {
+			case "negative":
+				column.DataPageOffset = -1
+			case "overflow":
+				column.TotalCompressedSize = math.MaxInt64
+			case "overlap":
+				meta.RowGroups = append(meta.RowGroups, group)
+			case "past EOF":
+				column.TotalCompressedSize = int64(len(data))
+			}
+			var reads atomic.Int64
+			rr := newTestRoundReader(t, &roundCountingReader{Reader: bytes.NewReader(data), reads: &reads})
+			defer rr.Close()
+			rr.setParquetReader(pr, int64(len(data)))
+			require.Empty(t, rr.ranges)
+			buf := make([]byte, 4)
+			n, err := rr.ReadAt(buf, 0)
+			require.NoError(t, err)
+			require.Equal(t, len(buf), n)
+			require.Equal(t, data[:4], buf)
+			require.EqualValues(t, 1, reads.Load())
+		})
+	}
+}
+
+func TestRoundReadCountKeepsColumnsAligned(t *testing.T) {
+	r := reader{count: 5, roundRows: []int64{3, 0, 8}}
+	for _, want := range []int64{3, 5, 3, 5} {
+		require.Equal(t, want, r.nextReadCount())
+	}
+}
+
+func TestLateColumnReadPreservesCurrentRound(t *testing.T) {
+	payload := []byte("abcdefgh")
+	var reads atomic.Int64
+	rr := newTestRoundReader(t, &roundCountingReader{Reader: bytes.NewReader(payload), reads: &reads})
+	defer rr.Close()
+	rr.ranges = []rgByteRange{{0, 4}, {4, 8}}
+	rr.effectiveBudget = 4
+	rr.roundBounds, rr.rgRound = partitionRowGroupsByBudget(rr.ranges, rr.effectiveBudget)
+	for _, offset := range []int64{0, 4, 1, 5} {
+		var buf [1]byte
+		_, err := rr.ReadAt(buf[:], offset)
+		require.NoError(t, err)
+		require.Equal(t, payload[offset], buf[0])
+	}
+	require.EqualValues(t, 3, reads.Load())
+}
+
+func TestRoundReaderIndependentRangeRequests(t *testing.T) {
+	prev := runtime.GOMAXPROCS(2)
+	defer runtime.GOMAXPROCS(prev)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	cm := mocks.NewChunkManager(t)
+	started := make(chan struct{})
+	var count atomic.Int32
+	data := []byte("abcd-efgh")
+	cm.EXPECT().ReadAt(mock.Anything, "source.parquet", mock.Anything, int64(4)).RunAndReturn(
+		func(ctx context.Context, _ string, off, length int64) ([]byte, error) {
+			if count.Add(1) == 2 {
+				close(started)
+			}
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-started:
+				return data[off : off+length], nil
+			}
+		}).Twice()
+	rr := newRoundRangeReaderAt(ctx, cm, "source.parquet", nil)
+	rr.ranges = []rgByteRange{{0, 4}, {5, 9}}
+	rr.effectiveBudget = 8
+	rr.roundBounds, rr.rgRound = partitionRowGroupsByBudget(rr.ranges, rr.effectiveBudget)
+	var buf [4]byte
+	for _, off := range []int64{0, 5} {
+		n, err := rr.ReadAt(buf[:], off)
+		require.NoError(t, err)
+		require.Equal(t, len(buf), n)
+		require.Equal(t, data[off:off+4], buf[:])
+	}
+}
+
+func TestRoundReaderRangeFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{{"short", nil}, {"short EOF", io.EOF}, {"canceled", context.Canceled}} {
+		t.Run(tc.name, func(t *testing.T) {
+			cm := mocks.NewChunkManager(t)
+			cm.EXPECT().ReadAt(mock.Anything, "source.parquet", int64(0), int64(4)).Return([]byte("a"), tc.err).Once()
+			rr := newRoundRangeReaderAt(t.Context(), cm, "source.parquet", nil)
+			rr.ranges = []rgByteRange{{0, 4}}
+			rr.effectiveBudget = 4
+			rr.roundBounds, rr.rgRound = partitionRowGroupsByBudget(rr.ranges, rr.effectiveBudget)
+			_, err := rr.ReadAt(make([]byte, 4), 0)
+			if tc.err == context.Canceled {
+				require.ErrorIs(t, err, context.Canceled)
+			} else {
+				require.True(t, common.IsTypedIOErr(err))
+			}
+			require.Empty(t, rr.roundBufs)
+		})
+	}
+}

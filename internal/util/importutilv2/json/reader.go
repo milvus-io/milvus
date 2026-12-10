@@ -264,7 +264,7 @@ func (j *reader) readJSONLines(insertData *storage.InsertData) error {
 		cnt++
 		if cnt >= j.count {
 			cnt = 0
-			if insertData.GetMemorySize() >= j.bufferSize {
+			if common.ReadBatchFull(j.schema, insertData, j.bufferSize) {
 				break
 			}
 		}

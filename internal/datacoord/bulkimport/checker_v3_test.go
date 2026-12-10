@@ -19,6 +19,7 @@ package bulkimport
 import (
 	"context"
 	"fmt"
+	"math"
 	"path"
 	"testing"
 	"time"
@@ -34,6 +35,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
+	"github.com/milvus-io/milvus/internal/datacoord/taskresource"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	mocks2 "github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -131,28 +133,13 @@ func TestImportCheckerV3TimeoutRespectsCommitBroadcastMarker(t *testing.T) {
 func TestCalculateImportV3TaskSlots(t *testing.T) {
 	const mib = int64(1024 * 1024)
 
-	cfg := getImportV3Config()
 	fragments := []*importv3pb.FragmentRef{{Rows: 20, LogicalBytes: 60 * mib}, {Rows: 11, LogicalBytes: 40 * mib}}
-	require.Equal(t, int64(1), importSlot(fragments, cfg))
-	require.Equal(t, int64(1), reshardSlot(100*mib, cfg))
-	require.Equal(t, int64(1), calculateImportV3Slots(1, 160*mib))
-	require.Equal(t, int64(2), calculateImportV3Slots(160*mib+1, 160*mib))
-	// The slot helper must not divide by zero when the configured per-slot
-	// memory limit is invalid; paramtable validation remains the primary guard.
-	require.Equal(t, int64(1), calculateImportV3Slots(1, 0))
-	require.Equal(t, int64(1), calculateImportV3Slots(1, -1))
-}
-
-func TestTextWriterBuffer(t *testing.T) {
-	cfg := importV3Config{textFlushThresholdBytes: 16 * 1024 * 1024}
-	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
-		{DataType: schemapb.DataType_Text},
-		{DataType: schemapb.DataType_VarChar},
-		{DataType: schemapb.DataType_Text},
-	}}
-	require.Equal(t, int64(2*16*1024*1024), textWriterBuffer(cfg, schema))
-	require.Zero(t, textWriterBuffer(cfg, nil))
-	require.Zero(t, textWriterBuffer(cfg, &schemapb.CollectionSchema{}))
+	decoded := sumDecodedBytes(fragments, (*importv3pb.FragmentRef).GetLogicalBytes)
+	require.Equal(t, 100*mib, decoded)
+	require.Zero(t, sumDecodedBytes(append(fragments, nil), (*importv3pb.FragmentRef).GetLogicalBytes))
+	require.EqualValues(t, math.MaxInt64, decodedImportBytes([]*datapb.ImportFileStats{{TotalMemorySize: math.MaxInt64}, {TotalMemorySize: 1}}))
+	require.Equal(t, int64(1), taskresource.MemorySlots(taskresource.ImportV3(decoded, 0).Memory))
+	require.Equal(t, int64(1), taskresource.MemorySlots(taskresource.ImportV3(100*mib, 50*mib).Memory))
 }
 
 func TestEffectiveImportV3FanIn(t *testing.T) {
@@ -188,7 +175,10 @@ func TestCreateImportV3TaskWritesPendingWithoutSegment(t *testing.T) {
 		newImportV3JobContext(checker, job),
 		&importv3pb.WriterSpec{StorageVersion: 1},
 		10, 100,
-		importTaskV3Spec{channel: "v0", partitionID: 4, fragments: []*importv3pb.FragmentRef{{Path: "f0", Rows: 1, LogicalBytes: 1024}}, rows: 5},
+		importTaskV3Spec{
+			channel: "v0", partitionID: 4, segmentTargetBytes: 128 << 20,
+			fragments: []*importv3pb.FragmentRef{{Path: "f0", Rows: 1, LogicalBytes: 1024}}, rows: 5,
+		},
 	)
 	require.NoError(t, err)
 	require.Equal(t, datapb.ImportTaskStateV2_Pending, task.GetState())
@@ -198,7 +188,8 @@ func TestCreateImportV3TaskWritesPendingWithoutSegment(t *testing.T) {
 	require.Equal(t, int64(4), p.GetPartitionId())
 	require.Len(t, p.GetFragments(), 1)
 	require.Equal(t, "f0", p.GetFragments()[0].GetPath())
-	require.Equal(t, int64(1), importSlot(p.GetFragments(), getImportV3Config()))
+	require.Equal(t, int64(128<<20), p.GetSegmentTargetBytes())
+	require.Equal(t, int64(1), task.GetTaskSlot())
 	// Planning creates no segment record.
 	require.Nil(t, mt.GetSegment(ctx, 100))
 }
@@ -252,7 +243,8 @@ func TestCreateReshardTasksKeepsExistingAndAddsMissingSources(t *testing.T) {
 		}).Times(2)
 	importMeta.EXPECT().AddTask(mock.Anything, mock.Anything).Run(func(_ context.Context, added ImportTask) {
 		p := added.(*reshardTask).task.Load()
-		require.Equal(t, int64(1), reshardSlot(4096, getImportV3Config()))
+		require.Zero(t, p.GetDecodedBytes(), "physical bytes are only a packing hint")
+		require.Positive(t, p.GetSegmentTargetBytes())
 		require.Equal(t, []int64{2}, p.GetFileIds())
 	}).Return(nil).Once()
 	importMeta.EXPECT().UpdateJob(mock.Anything, int64(1), mock.Anything).Return(nil).Once()
@@ -280,9 +272,9 @@ func TestGroupSourcesSizesFromPreImportV3Stats(t *testing.T) {
 	sized := newPreImportTaskV3(&datapb.PreImportTaskV3{
 		JobId: 1, TaskId: 10, CollectionId: 2, State: datapb.ImportTaskStateV2_Completed,
 		FileStats: []*datapb.ImportV3FileStats{
-			{FileId: 1, FileSize: 7, TotalMemorySize: 200}, // decoded size wins
-			{FileId: 2, FileSize: 50, TotalMemorySize: 0},  // physical fallback
-			{FileId: 3, FileSize: 0, TotalMemorySize: 0},   // empty
+			{FileId: 1, FileSize: 7, TotalMemorySize: 200, DecodedBytes: 200},
+			{FileId: 2, FileSize: 50, TotalMemorySize: 0}, // physical fallback
+			{FileId: 3, FileSize: 0, TotalMemorySize: 0},  // empty
 		},
 	}, importMeta)
 	preimportProbe := newPreImportTaskV3(&datapb.PreImportTaskV3{}, importMeta)
@@ -299,6 +291,7 @@ func TestGroupSourcesSizesFromPreImportV3Stats(t *testing.T) {
 	// All three fit the default target, so one bin, sorted by the stats' sizes.
 	require.Len(t, groups, 1)
 	require.Len(t, groups[0], 3)
+	require.Equal(t, []int64{200, 0, 0}, []int64{groups[0][0].decoded, groups[0][1].decoded, groups[0][2].decoded})
 	require.Equal(t, []int64{200, 50, 0}, []int64{groups[0][0].size, groups[0][1].size, groups[0][2].size})
 	require.Equal(t, []int64{1, 2, 3}, []int64{
 		groups[0][0].file.GetId(), groups[0][1].file.GetId(), groups[0][2].file.GetId(),
@@ -498,7 +491,7 @@ func TestBuildImportV3SegmentPlansPacksDefaultFragmentTarget(t *testing.T) {
 	plans = buildImportV3SegmentPlans(oversized, []string{"v0"}, 1024*mib)
 	require.Len(t, plans, 2)
 	require.Equal(t, "big", plans[0].fragments[0].GetPath())
-	require.Equal(t, int64(2*1024*mib), plans[0].fragments[0].GetLogicalBytes())
+	require.Equal(t, 2*1024*mib, plans[0].fragments[0].GetLogicalBytes())
 	require.Equal(t, "small", plans[1].fragments[0].GetPath())
 }
 
@@ -586,7 +579,7 @@ func TestBuildImportV3TaskPlanDerivesExecutionInput(t *testing.T) {
 		JobId: 1, TaskId: 10, CollectionId: 2, Vchannel: "v0", PartitionId: 4, Rows: 5,
 		Fragments: []*importv3pb.FragmentRef{{Path: "f0", Rows: 5}},
 	}
-	plan, _, err := importPlan(job, task, getImportV3Config())
+	plan, err := importPlan(job, task, getImportV3Config())
 	require.NoError(t, err)
 	require.Equal(t, int64(4), plan.GetPartitionId())
 	require.Equal(t, int64(5), plan.GetRows())
@@ -596,7 +589,7 @@ func TestBuildImportV3TaskPlanDerivesExecutionInput(t *testing.T) {
 	require.False(t, plan.GetBackup())
 
 	task.Rows = 0
-	_, _, err = importPlan(job, task, getImportV3Config())
+	_, err = importPlan(job, task, getImportV3Config())
 	require.Error(t, err)
 }
 

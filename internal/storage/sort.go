@@ -43,41 +43,21 @@ type SortTimings struct {
 	// predicate over every row. Splitting the two tells a read that is slow
 	// because of object storage from one that is slow because of the
 	// per-row work, which no amount of read concurrency changes.
-	FetchCost   time.Duration
-	SortCost    time.Duration
-	ReorderCost time.Duration
-	WriteCost   time.Duration
-	NumBatches  int
-	NumRows     int
+	FetchCost  time.Duration
+	SortCost   time.Duration
+	WriteCost  time.Duration
+	NumBatches int
+	NumRows    int
 }
 
 // Sort materializes the records from rr, stable-selects the rows for which
 // predicate returns true (or all rows when nil), sorts them by sortByFieldIDs,
 // and writes them out through rw in batches of roughly batchSize bytes.
-// Optional observers receive the reordered Arrow table before batches are emitted.
+// If set, onReady borrows the reordered table before the first write.
+// Retain any arrays needed after the callback returns.
 func Sort(batchSize uint64, schema *schemapb.CollectionSchema, rr []RecordReader,
 	rw RecordWriter, predicate func(r Record, ri, i int) bool, sortByFieldIDs []int64,
-	onReady ...func(arrow.Table, map[FieldID]int),
-) (int, *SortTimings, error) {
-	var observer func(arrow.Table, map[FieldID]int)
-	if len(onReady) > 0 {
-		observer = onReady[0]
-	}
-	return sortRecords(rr, predicate, sortByFieldIDs, func(records []Record, indices []rowIndex, releaseInput func()) (time.Duration, error) {
-		if len(indices) == 0 {
-			return 0, nil
-		}
-		return writeSortedColumns(schema, records, indices, batchSize, rw, func(table arrow.Table, fields map[FieldID]int) {
-			releaseInput()
-			if observer != nil {
-				observer(table, fields)
-			}
-		})
-	})
-}
-
-func sortRecords(rr []RecordReader, predicate func(r Record, ri, i int) bool, sortByFieldIDs []int64,
-	write func([]Record, []rowIndex, func()) (time.Duration, error),
+	onReady func(arrow.Table, map[FieldID]int),
 ) (int, *SortTimings, error) {
 	if predicate == nil {
 		predicate = func(Record, int, int) bool { return true }
@@ -85,7 +65,7 @@ func sortRecords(rr []RecordReader, predicate func(r Record, ri, i int) bool, so
 	records := make([]Record, 0)
 	indices := make([]rowIndex, 0)
 
-	// The column gather can release its inputs as soon as its output is independent.
+	// Release the records on early return or when their columns take ownership.
 	releaseInput := func() {
 		for _, rec := range records {
 			rec.Release()
@@ -192,20 +172,21 @@ func sortRecords(rr []RecordReader, predicate func(r Record, ri, i int) bool, so
 
 	phaseStart = time.Now()
 	numBatches := len(records)
-	reorderCost, err := write(records, indices, releaseInput)
-	if err != nil {
-		return 0, nil, err
+	if len(indices) > 0 {
+		err := writeSortedColumns(schema, records, indices, batchSize, rw, releaseInput, onReady)
+		if err != nil {
+			return 0, nil, err
+		}
 	}
 	writeCost := time.Since(phaseStart)
 
 	timings := &SortTimings{
-		ReadCost:    readCost,
-		FetchCost:   fetchCost,
-		SortCost:    sortCost,
-		ReorderCost: reorderCost,
-		WriteCost:   writeCost,
-		NumBatches:  numBatches,
-		NumRows:     len(indices),
+		ReadCost:   readCost,
+		FetchCost:  fetchCost,
+		SortCost:   sortCost,
+		WriteCost:  writeCost,
+		NumBatches: numBatches,
+		NumRows:    len(indices),
 	}
 	return len(indices), timings, nil
 }
@@ -576,10 +557,8 @@ func MergeSort(batchSize uint64, schema *schemapb.CollectionSchema, rr []RecordR
 		}
 		numRows++
 
-		// Due to current arrow impl (v12), the write performance is largely dependent on the batch size,
-		//	small batch size will cause write performance degradation. To work around this issue, we accumulate
-		//	records and write them in batches. This requires additional memory copy.
-		if rb.GetSize() >= batchSize {
+		// Capacity includes validity bits, offsets and allocated vector space.
+		if rb.GetMemorySize() >= batchSize {
 			if err := writeRecord(); err != nil {
 				return 0, err
 			}

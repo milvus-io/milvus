@@ -273,7 +273,7 @@ func classifyStorageV3Err(err error) error {
 // The returned WriterOutput is owned by the caller and must be Destroy'd
 // after the surrounding commit (success or failure).
 func (bw *BulkPackWriterV3) writeInserts(ctx context.Context, pack *SyncPack, basePath string) (logs map[int64]*datapb.FieldBinlog, files packed.WriterOutput, fieldSizes *datapb.FieldLogicalSizes, err error) {
-	if len(pack.insertData) == 0 {
+	if !pack.hasInserts() {
 		return make(map[int64]*datapb.FieldBinlog), nil, nil, nil
 	}
 
@@ -546,7 +546,7 @@ func (bw *BulkPackWriterV3) hasExistingManifest() bool {
 // returns the resulting StatEntry list. The caller folds the entries into
 // a ManifestUpdates that commits atomically with inserts / delta / bm25.
 func (bw *BulkPackWriterV3) writeStats(ctx context.Context, pack *SyncPack, basePath string) ([]packed.StatEntry, error) {
-	if len(pack.insertData) == 0 {
+	if !pack.hasInserts() {
 		return nil, nil
 	}
 

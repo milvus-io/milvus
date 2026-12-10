@@ -90,22 +90,10 @@ func (p *PreImportTask) GetTaskState() taskcommon.State {
 	return taskcommon.FromImportState(p.GetState())
 }
 
-// GetTaskResource prices a pre-import by one base read buffer per file,
-// mirroring what the worker allocates (taskresource.PreImport). A
-// snapshot-source task takes the snapshot reservation its slot is sized on. Not cached,
-// for the same reason as Task.GetTaskResource.
+// Ordinary V2 files are scanned for per-channel and partition statistics.
 func (p *PreImportTask) GetTaskResource() taskcommon.Resource {
-	base := Params.DataNodeCfg.ImportBaseBufferSize.GetAsInt64()
-	if job := p.ImportMeta.GetJob(context.TODO(), p.GetJobID()); job != nil {
-		if rowBytes, deleteBytes, ok := snapshotImportBufferBytes(p, job, base); ok {
-			return taskresource.PreImport(rowBytes + deleteBytes)
-		}
-	}
-	inputBytes := taskresource.ImportFileStatsBytes(p.GetFileStats())
-	if inputBytes <= 0 {
-		return taskresource.PreImport(taskresource.ImportBufferedBytes(p.GetFileStats(), base))
-	}
-	return taskresource.PreImport(taskresource.BoundedSegmentMemory(inputBytes, 0))
+	job := p.ImportMeta.GetJob(context.TODO(), p.GetJobID())
+	return taskresource.PreImportV2(p.Task.Load().GetSegmentTargetBytes(), snapshotDeleteBytes(p, job))
 }
 
 // NodeMemoryShare implements task.NodeMemoryBounded. Only a snapshot-source
@@ -118,14 +106,14 @@ func (p *PreImportTask) NodeMemoryShare() float64 {
 	if job == nil {
 		return 0
 	}
-	if _, _, ok := snapshotImportBufferBytes(p, job, 0); !ok {
+	if snapshotDeleteBytes(p, job) == 0 {
 		return 0
 	}
 	return taskresource.ImportNodeMemoryShare()
 }
 
 func (p *PreImportTask) GetTaskSlot() int64 {
-	return int64(CalculateTaskSlot(p, p.ImportMeta))
+	return int64(CalculateTaskSlot(p, p.ImportMeta, p.Task.Load().GetSegmentTargetBytes()))
 }
 
 func (p *PreImportTask) SetTaskTime(timeType taskcommon.TimeType, time time.Time) {
@@ -179,7 +167,8 @@ func (p *PreImportTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster
 		}
 		return
 	}
-	err = cluster.CreatePreImport(nodeID, req, p.GetTaskSlot(), resource)
+	req.ReadBasisBytes = taskresource.BoundedSegmentBasis(0, p.Task.Load().GetSegmentTargetBytes())
+	err = cluster.CreatePreImport(nodeID, req, req.GetTaskSlot(), resource)
 	if err != nil {
 		mlog.Warn(context.TODO(), "preimport failed", WrapTaskLog(p, mlog.Err(err))...)
 		p.retryTimes++

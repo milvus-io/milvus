@@ -89,12 +89,7 @@ func TestDeltalogReaderWriter(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// Set deltalog format
-			originalFormat := paramtable.Get().DataNodeCfg.DeltalogFormat.GetValue()
-			paramtable.Get().Save(paramtable.Get().DataNodeCfg.DeltalogFormat.Key, tt.format)
-			defer paramtable.Get().Save(paramtable.Get().DataNodeCfg.DeltalogFormat.Key, originalFormat)
-
-			writer, finalizer, err := createDeltalogWriter(testCollectionID, testPartitionID, testSegmentID, tt.pkType, testBatchSize)
+			writer, finalizer, err := createDeltalogWriter(testCollectionID, testPartitionID, testSegmentID, tt.pkType, testBatchSize, tt.format)
 			if tt.wantErr {
 				assert.Error(t, err)
 				return
@@ -150,7 +145,7 @@ func TestDeltalogReaderWriter(t *testing.T) {
 }
 
 func makeParquetDeltalogBlob(t *testing.T, startPk int64, numRows int) *Blob {
-	writer, finalizer, err := createDeltalogWriter(1, 2, 3, schemapb.DataType_Int64, 1024)
+	writer, finalizer, err := createDeltalogWriter(1, 2, 3, schemapb.DataType_Int64, 1024, "parquet")
 	require.NoError(t, err)
 	for i := int64(0); i < int64(numRows); i++ {
 		require.NoError(t, writer.WriteValue(NewDeleteLog(NewInt64PrimaryKey(startPk+i), uint64(100+i))))
