@@ -21,7 +21,11 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
@@ -221,4 +225,29 @@ func (s *StatisticTaskSuite) TestStatisticTask_Success() {
 
 func TestStatisticTaskSuite(t *testing.T) {
 	suite.Run(t, new(StatisticTaskSuite))
+}
+
+func TestGetStatisticsShardCanceledContextKeepsShardLeaderCache(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	qn := mocks.NewMockQueryNodeClient(t)
+	qn.EXPECT().GetStatistics(mock.Anything, mock.Anything).RunAndReturn(
+		func(rpcCtx context.Context, _ *querypb.GetStatisticsRequest, _ ...grpc.CallOption) (*internalpb.GetStatisticsResponse, error) {
+			cancel()
+			return nil, status.FromContextError(rpcCtx.Err()).Err()
+		}).Once()
+	mgr := shardclient.NewMockShardClientManager(t)
+	mgr.EXPECT().InvalidateShardLeaderCache(mock.Anything).Return().Maybe()
+	task := &GetStatisticsTask{
+		GetStatisticsRequest: &internalpb.GetStatisticsRequest{
+			Base:         &commonpb.MsgBase{},
+			CollectionID: 7,
+		},
+		shardclientMgr: mgr,
+	}
+
+	err := task.getStatisticsShard(ctx, 1, qn, "ch-canceled")
+	require.Equal(t, codes.Canceled, status.Code(err))
+	mgr.AssertNotCalled(t, "InvalidateShardLeaderCache", mock.Anything)
 }
