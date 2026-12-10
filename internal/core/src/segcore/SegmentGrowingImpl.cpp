@@ -3083,9 +3083,8 @@ SegmentGrowingImpl::BuildTextIndexForMeta(const FieldMeta& field_meta) {
                    field_meta.is_array_text_field(),
                "text index requires a string field or VarChar array");
     std::string unique_id = GetUniqueFieldId(field_meta.get_id().get());
-    // todo: make this(200) configurable.
     auto index = std::make_unique<index::TextMatchIndex>(
-        200,
+        segcore_config_.get_growing_text_commit_interval_ms(),
         unique_id.c_str(),
         "milvus_tokenizer",
         field_meta.get_analyzer_params().c_str(),
