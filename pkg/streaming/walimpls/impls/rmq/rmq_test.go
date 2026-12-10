@@ -1,7 +1,7 @@
 package rmq
 
 import (
-	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -12,19 +12,8 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/registry"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
-
-func TestMain(m *testing.M) {
-	paramtable.Init()
-	tmpPath, err := os.MkdirTemp("", "rocksdb_test")
-	if err != nil {
-		panic(err)
-	}
-	defer os.RemoveAll(tmpPath)
-	server.InitRocksMQ(tmpPath)
-	defer server.CloseRocksMQ()
-	m.Run()
-}
 
 func TestRegistry(t *testing.T) {
 	registeredB := registry.MustGetBuilder(message.WALNameRocksmq)
@@ -44,5 +33,26 @@ func TestRegistry(t *testing.T) {
 }
 
 func TestWAL(t *testing.T) {
+	paramtable.Init()
+	path := &paramtable.Get().RocksmqCfg.Path
+	old := path.SwapTempValue(filepath.Join(t.TempDir(), "rocksmq"))
+	t.Cleanup(func() {
+		server.CloseRocksMQ()
+		path.SwapTempValue(old)
+	})
 	walimpls.NewWALImplsTestFramework(t, 1000, &builderImpl{}).Run()
+}
+
+func TestBuilderRejectsNonStandaloneRole(t *testing.T) {
+	paramtable.Init()
+	prevRole := paramtable.GetRole()
+	paramtable.SetRole(typeutil.StreamingNodeRole)
+	t.Cleanup(func() {
+		paramtable.SetRole(prevRole)
+	})
+
+	opener, err := (&builderImpl{}).Build()
+	assert.Error(t, err)
+	assert.Nil(t, opener)
+	assert.Nil(t, server.Rmq)
 }

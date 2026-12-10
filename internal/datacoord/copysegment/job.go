@@ -70,20 +70,34 @@ func CopyJobTimeoutTs(timeout time.Duration) uint64 {
 
 type UpdateCopySegmentJobAction func(job CopySegmentJob)
 
+func setCopyJobCleanupTs(job CopySegmentJob, pinTTL time.Duration) {
+	retention := Params.DataCoordCfg.CopySegmentTaskRetention.GetAsDuration(time.Second)
+	cleanupTime := time.Now().Add(pinTTL).Add(retention)
+	cleanupTs := tsoutil.ComposeTSByTime(cleanupTime)
+	job.(*Job).CleanupTs = cleanupTs
+	mlog.Info(context.TODO(), "set copy segment job cleanup ts",
+		mlog.FieldJobID(job.GetJobId()),
+		mlog.Time("cleanupTime", cleanupTime),
+		mlog.Uint64("cleanupTs", cleanupTs))
+}
+
+func UpdateCopyJobCleanupTs() UpdateCopySegmentJobAction {
+	return func(job CopySegmentJob) {
+		setCopyJobCleanupTs(job, 0)
+	}
+}
+
 func UpdateCopyJobState(state datapb.CopySegmentJobState) UpdateCopySegmentJobAction {
 	return func(job CopySegmentJob) {
 		job.(*Job).State = state
 		if state == datapb.CopySegmentJobState_CopySegmentJobCompleted ||
 			state == datapb.CopySegmentJobState_CopySegmentJobFailed {
-			// Set cleanup ts based on copy segment task retention
-			dur := Params.DataCoordCfg.CopySegmentTaskRetention.GetAsDuration(time.Second)
-			cleanupTime := time.Now().Add(dur)
-			cleanupTs := tsoutil.ComposeTSByTime(cleanupTime)
-			job.(*Job).CleanupTs = cleanupTs
-			mlog.Info(context.TODO(), "set copy segment job cleanup ts",
-				mlog.FieldJobID(job.GetJobId()),
-				mlog.Time("cleanupTime", cleanupTime),
-				mlog.Uint64("cleanupTs", cleanupTs))
+			// Persist a deadline that survives restart even if the pin can only expire by TTL.
+			var pinTTL time.Duration
+			if job.GetPinId() > 0 {
+				pinTTL = max(0, Params.DataCoordCfg.SnapshotRestorePinTTLSeconds.GetAsDuration(time.Second))
+			}
+			setCopyJobCleanupTs(job, pinTTL)
 		}
 	}
 }

@@ -41,6 +41,8 @@ type SnapshotSource interface {
 	) (*snapshotstorage.SnapshotData, error)
 	// UnpinSnapshot removes a pin ID from its snapshot and returns the collection ID, snapshot name and active pin count.
 	UnpinSnapshot(ctx context.Context, pinID int64) (int64, string, int, error)
+	// IsPinActive reports whether pinID is currently present on a snapshot and not yet expired.
+	IsPinActive(pinID int64) bool
 }
 
 func IsPermanentSnapshotError(err error) bool {

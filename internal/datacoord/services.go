@@ -1041,153 +1041,9 @@ func (s *Server) GetComponentStates(ctx context.Context, req *milvuspb.GetCompon
 	return resp, nil
 }
 
-// GetRecoveryInfo get recovery info for segment.
-// Called by: QueryCoord.
+// GetRecoveryInfo is the retired v1 recovery RPC.
 func (s *Server) GetRecoveryInfo(ctx context.Context, req *datapb.GetRecoveryInfoRequest) (*datapb.GetRecoveryInfoResponse, error) {
-	collectionID := req.GetCollectionID()
-	partitionID := req.GetPartitionID()
-	resp := &datapb.GetRecoveryInfoResponse{
-		Status: merr.Success(),
-	}
-	if err := merr.CheckHealthy(s.GetStateCode()); err != nil {
-		return &datapb.GetRecoveryInfoResponse{
-			Status: merr.Status(err),
-		}, nil
-	}
-
-	coll, err := s.meta.GetCollectionOrNotFound(collectionID)
-	if err != nil {
-		mlog.Error(ctx, "get collection info failed",
-			mlog.Err(err))
-		resp.Status = merr.Status(err)
-		return resp, nil
-	}
-	channels := coll.VChannelNames
-	channelInfos := make([]*datapb.VchannelInfo, 0, len(channels))
-	flushedIDs := make(typeutil.UniqueSet)
-	for _, c := range channels {
-		channelInfo := s.handler.GetQueryVChanPositions(&meta.ChannelMeta{Name: c, CollectionID: collectionID}, partitionID)
-		channelInfos = append(channelInfos, channelInfo)
-		mlog.Info(context.TODO(), "datacoord append channelInfo in GetRecoveryInfo",
-			mlog.String("channel", channelInfo.GetChannelName()),
-			mlog.Int("# of unflushed segments", len(channelInfo.GetUnflushedSegmentIds())),
-			mlog.Int("# of flushed segments", len(channelInfo.GetFlushedSegmentIds())),
-			mlog.Int("# of dropped segments", len(channelInfo.GetDroppedSegmentIds())),
-			mlog.Int("# of indexed segments", len(channelInfo.GetIndexedSegmentIds())),
-			mlog.Int("# of l0 segments", len(channelInfo.GetLevelZeroSegmentIds())),
-		)
-		flushedIDs.Insert(channelInfo.GetFlushedSegmentIds()...)
-	}
-
-	segment2Binlogs := make(map[UniqueID][]*datapb.FieldBinlog)
-	segment2StatsBinlogs := make(map[UniqueID][]*datapb.FieldBinlog)
-	segment2DeltaBinlogs := make(map[UniqueID][]*datapb.FieldBinlog)
-	segment2InsertChannel := make(map[UniqueID]string)
-	segmentsNumOfRows := make(map[UniqueID]int64)
-	segment2TextStatsLogs := make(map[UniqueID]map[UniqueID]*datapb.TextIndexStats)
-	for id := range flushedIDs {
-		seg := s.meta.GetSegment(ctx, id)
-		if seg == nil {
-			err := merr.WrapErrSegmentNotFound(id)
-			mlog.Warn(context.TODO(), "failed to get segment", mlog.Int64("segmentID", id))
-			resp.Status = merr.Status(err)
-			return resp, nil
-		}
-		// Skip non-flushing, non-flushed and dropped segments.
-		if seg.State != commonpb.SegmentState_Flushed && seg.State != commonpb.SegmentState_Flushing && seg.State != commonpb.SegmentState_Dropped {
-			continue
-		}
-		// Also skip bulk insert & fake segments.
-		if seg.GetIsImporting() || seg.GetIsFake() {
-			continue
-		}
-		segment2InsertChannel[seg.ID] = seg.InsertChannel
-		binlogs := seg.GetBinlogs()
-
-		if len(binlogs) == 0 && seg.GetManifestPath() == "" {
-			flushedIDs.Remove(id)
-			continue
-		}
-
-		field2Binlog := make(map[UniqueID]*datapb.FieldBinlog)
-		for _, field := range binlogs {
-			fieldBinlog, ok := field2Binlog[field.GetFieldID()]
-			if !ok {
-				fieldBinlog = &datapb.FieldBinlog{
-					FieldID:     field.GetFieldID(),
-					ChildFields: field.GetChildFields(),
-					Format:      field.GetFormat(),
-				}
-				field2Binlog[field.GetFieldID()] = fieldBinlog
-			} else {
-				if len(fieldBinlog.ChildFields) == 0 {
-					fieldBinlog.ChildFields = field.GetChildFields()
-				}
-				if fieldBinlog.Format == "" {
-					fieldBinlog.Format = field.GetFormat()
-				}
-			}
-			fieldBinlog.Binlogs = append(fieldBinlog.Binlogs, field.GetBinlogs()...)
-		}
-
-		for _, fieldBinlogs := range field2Binlog {
-			segment2Binlogs[id] = append(segment2Binlogs[id], fieldBinlogs)
-		}
-
-		if seg.GetStorageVersion() != storage.StorageV3 {
-			if newCount := segmentutil.CalcRowCountFromBinLog(seg.SegmentInfo); newCount != seg.NumOfRows && newCount > 0 {
-				mlog.Warn(context.TODO(), "segment row number meta inconsistent with bin log row count and will be corrected",
-					mlog.Int64("segmentID", seg.GetID()),
-					mlog.Int64("segment meta row count (wrong)", seg.GetNumOfRows()),
-					mlog.Int64("segment bin log row count (correct)", newCount))
-				segmentsNumOfRows[id] = newCount
-			} else {
-				segmentsNumOfRows[id] = seg.NumOfRows
-			}
-		} else {
-			// V3 segments: NumOfRows is authoritative (advanced from the writer
-			// checkpoint); binlog arrays may be empty or delta-only.
-			segmentsNumOfRows[id] = seg.NumOfRows
-		}
-
-		statsBinlogs := seg.GetStatslogs()
-		field2StatsBinlog := make(map[UniqueID][]*datapb.Binlog)
-		for _, field := range statsBinlogs {
-			field2StatsBinlog[field.GetFieldID()] = append(field2StatsBinlog[field.GetFieldID()], field.GetBinlogs()...)
-		}
-
-		for f, paths := range field2StatsBinlog {
-			fieldBinlogs := &datapb.FieldBinlog{
-				FieldID: f,
-				Binlogs: paths,
-			}
-			segment2StatsBinlogs[id] = append(segment2StatsBinlogs[id], fieldBinlogs)
-		}
-
-		segment2TextStatsLogs[id] = seg.GetTextStatsLogs()
-
-		if seg.EnsureStats().GetDeltaBinlogCount() > 0 {
-			segment2DeltaBinlogs[id] = append(segment2DeltaBinlogs[id], seg.GetDeltalogs()...)
-		}
-	}
-
-	binlogs := make([]*datapb.SegmentBinlogs, 0, len(segment2Binlogs))
-	for segmentID := range flushedIDs {
-		sbl := &datapb.SegmentBinlogs{
-			SegmentID:     segmentID,
-			NumOfRows:     segmentsNumOfRows[segmentID],
-			FieldBinlogs:  segment2Binlogs[segmentID],
-			Statslogs:     segment2StatsBinlogs[segmentID],
-			Deltalogs:     segment2DeltaBinlogs[segmentID],
-			InsertChannel: segment2InsertChannel[segmentID],
-			TextStatsLogs: segment2TextStatsLogs[segmentID],
-		}
-		binlogs = append(binlogs, sbl)
-	}
-
-	resp.Channels = channelInfos
-	resp.Binlogs = binlogs
-	return resp, nil
+	return &datapb.GetRecoveryInfoResponse{Status: merr.Status(merr.ErrServiceUnimplemented)}, nil
 }
 
 // GetRecoveryInfoV2 get recovery info for segment
@@ -1262,16 +1118,15 @@ func (s *Server) GetRecoveryInfoV2(ctx context.Context, req *datapb.GetRecoveryI
 		}
 
 		segmentInfos = append(segmentInfos, &datapb.SegmentInfo{
-			ID:                  seg.ID,
-			PartitionID:         seg.PartitionID,
-			CollectionID:        seg.CollectionID,
-			InsertChannel:       seg.InsertChannel,
-			NumOfRows:           rowCount,
-			Level:               seg.GetLevel(),
-			IsSorted:            seg.GetIsSorted(),
-			IsSortedByNamespace: seg.GetIsSortedByNamespace(),
-			ManifestPath:        seg.GetManifestPath(),
-			DataVersion:         seg.GetDataVersion(),
+			ID:            seg.ID,
+			PartitionID:   seg.PartitionID,
+			CollectionID:  seg.CollectionID,
+			InsertChannel: seg.InsertChannel,
+			NumOfRows:     rowCount,
+			Level:         seg.GetLevel(),
+			IsSorted:      seg.GetIsSorted(),
+			ManifestPath:  seg.GetManifestPath(),
+			DataVersion:   seg.GetDataVersion(),
 		})
 	}
 

@@ -189,7 +189,7 @@ func (s *BloomFilterSet) UpdatePkCandidate(pks []storage.PrimaryKey) {
 }
 
 // GetMinPk returns the global minimum PK across all statistics (current + historical).
-// Returns nil if no statistics with a valid MinPK are available.
+// Returns nil if there are no statistics or any entry is missing MinPK.
 func (s *BloomFilterSet) GetMinPk() *storage.PrimaryKey {
 	if !s.tryLoadOnDemand() {
 		return nil
@@ -198,12 +198,18 @@ func (s *BloomFilterSet) GetMinPk() *storage.PrimaryKey {
 	defer s.statsMutex.RUnlock()
 
 	var minPk storage.PrimaryKey
-	if s.currentStat != nil && s.currentStat.MinPK != nil {
+	if s.currentStat != nil {
+		if s.currentStat.MinPK == nil {
+			return nil
+		}
 		minPk = s.currentStat.MinPK
 	}
 	for _, stat := range s.historyStats {
-		if stat == nil || stat.MinPK == nil {
+		if stat == nil {
 			continue
+		}
+		if stat.MinPK == nil {
+			return nil
 		}
 		if minPk == nil || stat.MinPK.LT(minPk) {
 			minPk = stat.MinPK
@@ -216,7 +222,7 @@ func (s *BloomFilterSet) GetMinPk() *storage.PrimaryKey {
 }
 
 // GetMaxPk returns the global maximum PK across all statistics (current + historical).
-// Returns nil if no statistics with a valid MaxPK are available.
+// Returns nil if there are no statistics or any entry is missing MaxPK.
 func (s *BloomFilterSet) GetMaxPk() *storage.PrimaryKey {
 	if !s.tryLoadOnDemand() {
 		return nil
@@ -225,12 +231,18 @@ func (s *BloomFilterSet) GetMaxPk() *storage.PrimaryKey {
 	defer s.statsMutex.RUnlock()
 
 	var maxPk storage.PrimaryKey
-	if s.currentStat != nil && s.currentStat.MaxPK != nil {
+	if s.currentStat != nil {
+		if s.currentStat.MaxPK == nil {
+			return nil
+		}
 		maxPk = s.currentStat.MaxPK
 	}
 	for _, stat := range s.historyStats {
-		if stat == nil || stat.MaxPK == nil {
+		if stat == nil {
 			continue
+		}
+		if stat.MaxPK == nil {
+			return nil
 		}
 		if maxPk == nil || stat.MaxPK.GT(maxPk) {
 			maxPk = stat.MaxPK

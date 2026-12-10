@@ -158,7 +158,7 @@ func (s *growingSegment) loadPersisted(ctx context.Context, visible walview.Visi
 	if err := s.prepareEncodingCollectionLocked(); err != nil {
 		return err
 	}
-	csegment, err := segcore.CreateCSegment(&segcore.CreateCSegmentRequest{
+	csegment, err := segcore.CreateCSegmentWithContext(ctx, &segcore.CreateCSegmentRequest{
 		Collection:  s.collection,
 		SegmentID:   s.segmentID,
 		SegmentType: segcore.SegmentTypeGrowing,

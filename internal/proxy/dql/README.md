@@ -20,6 +20,8 @@ via the exported constructors, enqueue it on the scheduler's `DqQueue`/`DdQueue`
 and wait for the result. Execution flows through the search/query pipelines
 (`PreExecute -> Execute -> PostExecute`), which fan out to query nodes via the
 shard client, reduce per-shard results, and reconstruct the final response.
+`ExplainSearch` is the one path that bypasses the scheduler: it builds a
+`SearchTask`, runs only `PreExecute`, and explains the plan it serialized.
 
 ### Tasks
 
@@ -56,8 +58,8 @@ host node's `taskmodel.QueryRunner` (`Proxy.ExecuteQuery` in the root package).
 4. **Query-param constants** — the search/query `*Key` constants (in `keys.go`)
    consumed across the proxy.
 5. **Shared util closure** — `util_dql.go` holds the dql-only helpers plus copies
-   of small shared helpers (name/partition-tag validation, guarantee-ts parsing,
-   namespace routing), so DQL does not depend on the root package.
+   of small shared helpers (name/partition-tag validation, guarantee-ts parsing),
+   so DQL does not depend on the root package.
 
 ## Architecture
 
@@ -97,6 +99,9 @@ func NewGetStatisticsTask(node taskmodel.TaskNode, ctx context.Context,
 func NewHybridSearchTask(ctx context.Context, node taskmodel.TaskNode,
     sched *scheduler.TaskScheduler, request *milvuspb.HybridSearchRequest,
     optimizedSearch bool, tr *timerecord.TimeRecorder) (*SearchTask, *milvuspb.SearchRequest)
+
+func ExplainSearch(ctx context.Context, node taskmodel.TaskNode,
+    request *milvuspb.SearchRequest) (*planparserv2.PlanExplanation, error)
 
 func ConvertHybridSearchToSearch(req *milvuspb.HybridSearchRequest) *milvuspb.SearchRequest
 func PickFieldData(ids *schemapb.IDs, pkOffset map[any]int,

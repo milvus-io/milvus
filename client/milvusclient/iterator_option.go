@@ -70,6 +70,9 @@ func (opt *searchIteratorOption) WithPartitions(partitionNames ...string) *searc
 	return opt
 }
 
+// WithNamespace sets the collection namespace on the request.
+//
+// Deprecated: Collection namespace has been removed and is no longer supported by Milvus.
 func (opt *searchIteratorOption) WithNamespace(namespace string) *searchIteratorOption {
 	opt.searchOption.WithNamespace(namespace)
 	return opt
@@ -133,6 +136,26 @@ func (opt *searchIteratorOption) WithStrictGroupSize(strictGroupSize bool) *sear
 
 func (opt *searchIteratorOption) WithIgnoreGrowing(ignoreGrowing bool) *searchIteratorOption {
 	opt.annRequest.WithIgnoreGrowing(ignoreGrowing)
+	return opt
+}
+
+func (opt *searchIteratorOption) WithRoundDecimal(roundDecimal int) *searchIteratorOption {
+	opt.annRequest.WithRoundDecimal(roundDecimal)
+	return opt
+}
+
+func (opt *searchIteratorOption) WithTimezone(timezone string) *searchIteratorOption {
+	opt.searchOption.timezone = timezone
+	return opt
+}
+
+func (opt *searchIteratorOption) WithOrderByFields(fields ...string) *searchIteratorOption {
+	opt.searchOption.orderByFields = fields
+	return opt
+}
+
+func (opt *searchIteratorOption) WithHighlighter(highlighter entity.Highlighter) *searchIteratorOption {
+	opt.searchOption.highlighter = highlighter
 	return opt
 }
 
@@ -232,6 +255,9 @@ func (opt *queryIteratorOption) WithPartitions(partitionNames ...string) *queryI
 	return opt
 }
 
+// WithNamespace sets the collection namespace on the request.
+//
+// Deprecated: Collection namespace has been removed and is no longer supported by Milvus.
 func (opt *queryIteratorOption) WithNamespace(namespace string) *queryIteratorOption {
 	opt.namespace = &namespace
 	return opt

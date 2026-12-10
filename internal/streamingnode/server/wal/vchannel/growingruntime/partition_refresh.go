@@ -61,7 +61,7 @@ func (r *Runtime) PreparePartitions(ctx context.Context, meta *viewpb.QueryViewM
 	collection := r.collection
 	r.mu.Unlock()
 	defer r.unpinQuery()
-	if base.CaptureQueryView == nil {
+	if base.CaptureQueryView == nil && base.CaptureQueryViewWithContext == nil {
 		return merr.WrapErrServiceInternalMsg("growing partition refresh has no WAL snapshot provider")
 	}
 	ctx, cancel := context.WithCancel(ctx)
@@ -75,7 +75,7 @@ func (r *Runtime) PreparePartitions(ctx context.Context, meta *viewpb.QueryViewM
 	stop := context.AfterFunc(ctx, func() { r.eventMu.Lock(); stage.err = ctx.Err(); r.eventCond.Broadcast(); r.eventMu.Unlock() })
 	defer stop()
 	var view walview.VChannelWALView
-	if !base.CaptureQueryView(target, func(captured walview.VChannelWALView) {
+	if !base.Capture(ctx, target, func(captured walview.VChannelWALView) {
 		view = captured
 		r.eventMu.Lock()
 		stage.timeTick, stage.version = view.BaseGrowingTimeTick, view.SegmentSnapshot.DataVersion

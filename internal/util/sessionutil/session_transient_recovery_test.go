@@ -36,6 +36,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/json"
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -348,7 +349,7 @@ func newStoppingSession(ctx context.Context, kv clientv3.KV) (*Session, *clientv
 func TestWALSessionLateCommit(t *testing.T) {
 	paramtable.Init()
 	shared, _ := kvfactory.GetEtcdAndPath()
-	for _, scenario := range []string{"older commits first", "newer commits first", "stopping commits first"} {
+	for _, scenario := range []string{"older commits first", "newer commits first", "stopping commits first", "withdrawal commits first"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
@@ -368,11 +369,11 @@ func TestWALSessionLateCommit(t *testing.T) {
 			defer cli.Delete(context.Background(), root+"/", clientv3.WithPrefix())
 			s := NewSessionWithEtcd(ctx, root, cli, WithResueNodeID(false))
 			require.NoError(t, s.Init(typeutil.StreamingNodeRole, "localhost:1234", false))
-			s.WAL = &WALRoutes{}
+
 			require.NoError(t, s.Register())
 			defer s.Stop()
 
-			require.ErrorIs(t, s.PublishWALRoutes(context.WithValue(ctx, delayTxn{}, true), map[string]int64{"p": 7}), context.DeadlineExceeded)
+			require.ErrorIs(t, s.SetWALAdvertisement(context.WithValue(ctx, delayTxn{}, true), "p", &streamingpb.WALAdvertisement{Pchannel: "p", WalReplicaId: 1, WriterTerm: proto.Int64(7)}), context.DeadlineExceeded)
 			require.NotNil(t, delayed)
 			commitDelayed := func(wantSuccess bool) {
 				t.Helper()
@@ -380,15 +381,17 @@ func TestWALSessionLateCommit(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, wantSuccess, resp.Succeeded)
 			}
-			newRoutes := map[string]int64{"p": 7, "q": 1}
+			next := &streamingpb.WALAdvertisement{Pchannel: "p", WalReplicaId: 2, WriterTerm: proto.Int64(8)}
 			if scenario == "older commits first" {
 				commitDelayed(true)
 			}
 			stopping := scenario == "stopping commits first"
 			if stopping {
 				require.NoError(t, s.GoingStop())
+			} else if scenario == "withdrawal commits first" {
+				require.NoError(t, s.SetWALAdvertisement(ctx, "p", nil))
 			} else {
-				require.NoError(t, s.PublishWALRoutes(ctx, newRoutes))
+				require.NoError(t, s.SetWALAdvertisement(ctx, "p", next))
 			}
 			if scenario != "older commits first" {
 				commitDelayed(false)
@@ -401,8 +404,11 @@ func TestWALSessionLateCommit(t *testing.T) {
 			require.NoError(t, json.Unmarshal(entry.Kvs[0].Value, &stored))
 			require.Equal(t, stopping, stored.Stopping)
 			require.Equal(t, int64(*s.LeaseID), entry.Kvs[0].Lease)
-			if !stopping {
-				require.Equal(t, newRoutes, stored.WAL.WriterTerms)
+			if scenario == "withdrawal commits first" {
+				require.Empty(t, stored.WALReplicas)
+			} else if !stopping {
+				require.Len(t, stored.WALReplicas, 1)
+				require.True(t, proto.Equal(next, stored.WALReplicas[0]))
 			}
 		})
 	}
@@ -416,11 +422,11 @@ func TestWALSessionGoingStopAfterExpiry(t *testing.T) {
 	require.NoError(t, err)
 	defer cli.Revoke(context.Background(), lease.ID)
 	s := &Session{ctx: ctx, etcdCli: cli, metaRoot: funcutil.RandomString(12), SessionRaw: SessionRaw{
-		ServerName: typeutil.StreamingNodeRole, ServerID: 1, LeaseID: &lease.ID, WAL: &WALRoutes{},
+		ServerName: typeutil.StreamingNodeRole, ServerID: 1, LeaseID: &lease.ID,
 	}}
 	s.UpdateRegistered(true)
 	key := s.getCompleteKey()
-	require.Error(t, s.PublishWALRoutes(ctx, map[string]int64{"p": 1}))
+	require.Error(t, s.SetWALAdvertisement(ctx, "p", &streamingpb.WALAdvertisement{Pchannel: "p", WalReplicaId: 1, WriterTerm: proto.Int64(1)}))
 	require.NoError(t, s.GoingStop())
 	entry, err := cli.Get(ctx, key)
 	require.NoError(t, err)
@@ -446,28 +452,64 @@ func TestStoppingWhileWALPublishIsBlocked(t *testing.T) {
 	defer cancel()
 	s, cli := newStoppingSession(ctx, nil)
 	defer cli.Close()
-	s.WAL = &WALRoutes{}
+	s.ServerName = typeutil.StreamingNodeRole
 	s.registered.Store(true)
 	publishing := make(chan struct{})
-	var publishDeadline, stopDeadline time.Time
-	defer mockey.Mock((*Session).putWALSession).To(func(_ *Session, request context.Context, record SessionRaw) error {
+	var publishRequest context.Context
+	var stopDeadline time.Time
+	defer mockey.Mock((*Session).editWALSession).To(func(_ *Session, request context.Context, _ bool, change func(*SessionRaw) (bool, error)) error {
+		var record SessionRaw
+		_, _ = change(&record)
 		if record.Stopping {
 			stopDeadline, _ = request.Deadline()
 			return request.Err()
 		}
-		publishDeadline, _ = request.Deadline()
+		publishRequest = request
 		close(publishing)
 		<-request.Done()
 		return request.Err()
 	}).Build().UnPatch()
 
 	published := make(chan error, 1)
-	go func() { published <- s.PublishWALRoutes(ctx, map[string]int64{"p": 1}) }()
+	go func() {
+		published <- s.SetWALAdvertisement(ctx, "p", &streamingpb.WALAdvertisement{Pchannel: "p", WalReplicaId: 1, WriterTerm: proto.Int64(1)})
+	}()
 	<-publishing
 	require.NoError(t, s.GoingStop())
+	require.NoError(t, publishRequest.Err(), "Stopping can publish while another route update is blocked")
+	require.False(t, stopDeadline.IsZero())
 	require.ErrorIs(t, <-published, context.DeadlineExceeded)
-	require.True(t, stopDeadline.Sub(publishDeadline) >= 100*time.Millisecond)
 	require.NoError(t, ctx.Err())
+}
+
+func TestSessionGoingStopWithContext(t *testing.T) {
+	paramtable.Init()
+	requestTimeout := &paramtable.Get().EtcdCfg.RequestTimeout
+	old := requestTimeout.SwapTempValue("10000")
+	defer requestTimeout.SwapTempValue(old)
+
+	for _, role := range []string{typeutil.StreamingNodeRole, typeutil.QueryNodeRole} {
+		t.Run(role, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			kv := &lifecycleSessionEtcd{get: func(request context.Context) (*clientv3.GetResponse, error) {
+				cancel() // Graceful stop is canceled while the etcd read is in flight.
+				<-request.Done()
+				return nil, request.Err()
+			}}
+			s, cli := newStoppingSession(t.Context(), kv)
+			defer cli.Close()
+			s.ServerName = role
+			start := time.Now()
+			require.ErrorIs(t, s.GoingStopWithContext(ctx), context.Canceled)
+			require.Less(t, time.Since(start), time.Second)
+			require.NoError(t, s.ctx.Err())
+
+			// A later attempt succeeds if the registration expired in the meantime.
+			kv.get = func(context.Context) (*clientv3.GetResponse, error) { return &clientv3.GetResponse{}, nil }
+			require.NoError(t, s.GoingStopWithContext(t.Context()))
+		})
+	}
 }
 
 func TestSessionGoingStop_RetryTransientWrite(t *testing.T) {

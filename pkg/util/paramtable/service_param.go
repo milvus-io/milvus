@@ -52,23 +52,14 @@ const (
 	// 256 KiB.
 	minWALMessageSize = 256 * 1024
 
-	// MinWALRecordBudget leaves minimum physical record headroom for
-	// static properties and chunk payload budgets after the framing reserve.
+	// MinWALRecordBudget leaves space for the framed payload after the reserve.
 	MinWALRecordBudget = 16 * 1024
 
-	// defaultPulsarMessageReserveSize is the framing headroom kept outside the
-	// record budget (limit - reserve) for broker message framing, cipher
-	// expansion, and chunk markers. Encoded WAL message properties (including
-	// the streaming message header) are bounded against a static properties
-	// budget carved from (limit - reserve), doubled for Pulsar batch metadata
-	// repetition.
+	// defaultPulsarMessageReserveSize covers record metadata and broker framing.
 	defaultPulsarMessageReserveSize = 64 * 1024
 
-	// minPulsarMessageReserveSize is the smallest framing headroom that can
-	// plausibly absorb one record's non-property envelope (broker framing,
-	// cipher expansion, and chunk markers). The effective reserve is clamped
-	// rather than trusted.
-	minPulsarMessageReserveSize = 1024
+	// minPulsarMessageReserveSize covers fixed properties and the broker envelope.
+	minPulsarMessageReserveSize = 8 * 1024
 
 	defaultLocalStoragePath = "/var/lib/milvus/data"
 )
@@ -1561,12 +1552,8 @@ type PulsarConfig struct {
 	ProducerCreateTimeout ParamItem `refreshable:"true"`
 }
 
-// GetMessageSizeLimitsFor generalizes the record budget to an arbitrary WAL
-// backend's broker limit -- not necessarily Pulsar's own. The framing reserve
-// (broker message framing, cipher expansion, and chunk markers) covers the
-// same non-property envelope regardless of which backend produced
-// maxMessageSize, so it is still read from pulsar.messageReserveSize; encoded
-// WAL properties are charged separately against (maxMessageSize - reserve).
+// GetMessageSizeLimitsFor reserves space for record properties and broker metadata
+// under the active backend limit. The remainder holds one framed payload chunk.
 func (p *PulsarConfig) GetMessageSizeLimitsFor(maxMessageSize int) (int, int) {
 	return maxMessageSize, normalizePulsarMessageReserve(maxMessageSize, p.MessageReserveSize.GetAsInt())
 }
@@ -1709,9 +1696,8 @@ Values below 256 KiB are clamped to 256 KiB. The Pulsar broker/proxy limit must 
 		Key:          "pulsar.messageReserveSize",
 		Version:      "3.0.2",
 		DefaultValue: strconv.Itoa(defaultPulsarMessageReserveSize),
-		Doc: `The framing headroom reserved out of the active WAL backend's message-size limit (pulsar.maxMessageSize, kafka.producer.message.max.bytes, or woodpecker.maxMessageSize) for non-property envelope overhead outside the plaintext body. Unit: Byte.
-This reserve covers broker message framing, cipher expansion, and chunk markers. The remaining record budget (active limit minus this value) is statically split into a fixed properties budget (up to 256 KiB, halved for primary replicable DML to reserve CDC headroom, doubled for Pulsar batch metadata repetition) and a static chunk payload size.
-Must be a 32-bit integer of at least 1024 bytes and leave at least 16384 bytes under the active WAL backend's message-size limit; do not set it close to the active limit because variable-size properties (such as multi-partition DML or flush segment-ID headers) must fit inside that remaining budget. Invalid or out-of-range values fall back to the default reserve size.`,
+		Doc: `Headroom in bytes for WAL properties, chunk markers, and broker metadata under the active WAL backend's message-size limit. The remaining bytes hold a physical chunk of the framed body and header.
+The minimum reserve is 8192 bytes. At least 16384 bytes must remain for the chunk payload. Invalid values use the normalized fallback.`,
 		Export: true,
 		Formatter: func(value string) string {
 			reserveSize, err := strconv.ParseInt(value, 10, 32)

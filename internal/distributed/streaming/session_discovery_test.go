@@ -19,6 +19,7 @@ import (
 	streamingcatalog "github.com/milvus-io/milvus/internal/metastore/kv/streamingcoord"
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/cchannel"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -46,7 +47,12 @@ func TestWALSessionDiscoveryWithoutCoordinator(t *testing.T) {
 	root := paramtable.Get().EtcdCfg.MetaRootPath.GetValue()
 	t.Cleanup(func() { _, _ = cli.Delete(context.Background(), root+"/", clientv3.WithPrefix()) })
 	store := etcdkv.NewEtcdKV(cli, root)
+	stopLoader := cchannel.Register(ctx, store)
+	defer stopLoader()
 	require.NoError(t, streamingcatalog.NewCataLog(store).SaveCChannel(ctx, &streamingpb.CChannelMeta{Pchannel: "p"}))
+	publish := func(s *sessionutil.Session, term int64) error {
+		return s.SetWALAdvertisement(ctx, "p", &streamingpb.WALAdvertisement{Pchannel: "p", WalReplicaId: s.ServerID, WriterTerm: &term})
+	}
 	startNode := func(name string, term int64) *sessionutil.Session {
 		listener, err := net.Listen("tcp", "127.0.0.1:0")
 		require.NoError(t, err)
@@ -56,10 +62,9 @@ func TestWALSessionDiscoveryWithoutCoordinator(t *testing.T) {
 		t.Cleanup(server.Stop)
 		node := sessionutil.NewSessionWithEtcd(ctx, root, cli, sessionutil.WithResueNodeID(false))
 		require.NoError(t, node.Init(typeutil.StreamingNodeRole, listener.Addr().String(), false))
-		node.WAL = &sessionutil.WALRoutes{}
 		require.NoError(t, node.Register())
 		t.Cleanup(node.Stop)
-		require.NoError(t, node.PublishWALRoutes(ctx, map[string]int64{"p": term}))
+		require.NoError(t, publish(node, term))
 		return node
 	}
 
@@ -75,28 +80,22 @@ func TestWALSessionDiscoveryWithoutCoordinator(t *testing.T) {
 		require.Equal(t, name, resp.Schema.Name)
 		require.Equal(t, (&streamingpb.PChannelInfo{Name: "p", Term: term}).String(), resp.Schema.Description)
 	}
-	// Bound the wait even if ControlChannel regresses to the old discovery stream.
-	control := make(chan string, 1)
-	go func() { control <- w.ControlChannel() }()
-	select {
-	case name := <-control:
-		require.Equal(t, "p_vcchan", name)
-	case <-ctx.Done():
-		t.Fatal("catalog binding did not resolve")
-	}
+	control, err := cchannel.Get(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "p_vcchan", control)
 	call("first", 7)
 	oldOwner.Stop() // Revokes the lease, including all its advertised routes.
 	require.Eventually(t, func() bool { _, err := w.ResolvePChannelInfo(ctx, "p_1v0"); return err != nil }, 3*time.Second, 10*time.Millisecond)
-	require.Error(t, oldOwner.PublishWALRoutes(ctx, map[string]int64{"p": 7}))
+	require.Error(t, publish(oldOwner, 7))
 	newOwner := startNode("second", 8)
 	call("second", 8)
 	// Both local writers may race. Stopping must remain visible and the
 	// registration must retain its lease.
 	reports := make(chan error, 1)
-	go func() { reports <- newOwner.PublishWALRoutes(ctx, map[string]int64{"p": 8}) }()
+	go func() { reports <- publish(newOwner, 8) }()
 	require.NoError(t, newOwner.GoingStop())
 	require.NoError(t, <-reports)
-	require.NoError(t, newOwner.PublishWALRoutes(ctx, map[string]int64{"p": 9}))
+	require.NoError(t, publish(newOwner, 8))
 	keyPath := fmt.Sprintf("%s/%s-%d", path.Join(root, sessionutil.DefaultServiceRoot), typeutil.StreamingNodeRole, newOwner.ServerID)
 	entry, err := cli.Get(ctx, keyPath)
 	require.NoError(t, err)
@@ -104,6 +103,8 @@ func TestWALSessionDiscoveryWithoutCoordinator(t *testing.T) {
 	require.NoError(t, json.Unmarshal(entry.Kvs[0].Value, &record))
 	require.True(t, record.Stopping)
 	require.Equal(t, int64(*newOwner.LeaseID), entry.Kvs[0].Lease)
+	call("second", 8)
+	require.NoError(t, newOwner.SetWALAdvertisement(ctx, "p", nil))
 	require.Eventually(t, func() bool { _, err := w.ResolvePChannelInfo(ctx, "p_1v0"); return err != nil }, 3*time.Second, 10*time.Millisecond)
 	coord, err := cli.Get(ctx, path.Join(root, sessionutil.DefaultServiceRoot, typeutil.MixCoordRole))
 	require.NoError(t, err)

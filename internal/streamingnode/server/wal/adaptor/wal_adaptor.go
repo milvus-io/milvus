@@ -15,6 +15,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/redo"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/metricsutil"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel"
@@ -72,9 +73,13 @@ func adaptImplsToRWWAL(
 	if roWAL.Channel().AccessMode != types.AccessModeRW {
 		panic("wal should be read-write")
 	}
-	// build append interceptor for a wal.
+	// End writer-only waits on Seal while the WAL context continues draining accepted writes.
+	writerCtx, cancelWriter := context.WithCancel(roWAL.availableCtx)
+	interceptorParam.WriterDone = writerCtx.Done()
 	wal := &walAdaptorImpl{
 		roWALAdaptorImpl: roWAL,
+		writerCtx:        writerCtx,
+		cancelWriter:     cancelWriter,
 		rwWALImpls:       roWAL.roWALImpls.(walimpls.WALImpls),
 		// TODO: remove the pool, use a queue instead.
 		appendExecutionPool:    conc.NewPool[struct{}](0),
@@ -93,8 +98,13 @@ func adaptImplsToRWWAL(
 
 // walAdaptorImpl is a wrapper of WALImpls to extend it into a WAL interface.
 type walAdaptorImpl struct {
+	readSide            *roWALAdaptorImpl
+	writerCtx           context.Context
+	cancelWriter        context.CancelFunc
+	writeAdmission      replica.Admission
 	queryViewHandler    *snview.SNQueryViewHandler
 	viewResourceManager *vchannel.PChannelRecoveryManager
+	replicaViews        *writerViewControl
 	*roWALAdaptorImpl
 
 	rwWALImpls             walimpls.WALImpls
@@ -107,6 +117,40 @@ type walAdaptorImpl struct {
 	chunkPayloadSizeValue  atomic.Int64                // cached payload budget per chunked WAL record; 0 until first computed.
 	chunkPayloadSizeAt     atomic.Int64                // unixnano of the last chunk-payload-size recompute.
 }
+
+func (w *walAdaptorImpl) PrepareHandoff(ctx context.Context) error {
+	err := w.writerPersistence.Drain(ctx, walCloseGrace)
+	if (err == nil || status.IsHandoffForced(err)) && w.replicaViews != nil {
+		w.replicaViews.Stop()
+	}
+	return err
+}
+
+func (w *walAdaptorImpl) SealHandoff(ctx context.Context) error {
+	w.cancelWriter()
+	err := w.writeAdmission.DrainWithGrace(ctx, walCloseGrace, w.availableCancel)
+	if err == nil || status.IsHandoffForced(err) {
+		w.replicaPublisher.Close()
+	}
+	return err
+}
+
+// ReadReplica stays available while writer admission and writer resources drain.
+func (w *walAdaptorImpl) ReadReplica() wal.WAL { return w.readSide }
+
+func (w *walAdaptorImpl) Demote() wal.WAL {
+	reader := w.readSide
+	w.closeWriter()
+	reader.startFollowing()
+	return reader
+}
+
+func (w *walAdaptorImpl) PersistedTimeTick() (uint64, error) {
+	return w.param.WriteAheadBuffer.PersistedTimeTick()
+}
+
+// ReplicaPublisher exposes writer signals only on the read-write adaptor.
+func (w *walAdaptorImpl) ReplicaPublisher() *replica.Publisher { return w.replicaPublisher }
 
 // Metrics returns the metrics of the wal.
 func (w *walAdaptorImpl) Metrics() types.WALMetrics {
@@ -163,6 +207,10 @@ func (w *walAdaptorImpl) Append(ctx context.Context, msg message.MutableMessage)
 	}
 	defer w.lifetime.Done()
 
+	if !w.writeAdmission.Enter() {
+		return nil, status.MarkAppendNotSubmitted(status.NewChannelFenced(w.Channel().Name))
+	}
+	defer w.writeAdmission.Leave()
 	ctx, span := message.StartSpanForMessage(ctx, msg, message.SpanNameWALAppend)
 	defer func() {
 		if err != nil {
@@ -187,17 +235,16 @@ func (w *walAdaptorImpl) Append(ctx context.Context, msg message.MutableMessage)
 	case <-ctx.Done():
 		return nil, status.MarkAppendNotSubmitted(ctx.Err())
 	case <-w.availableCtx.Done():
-		return nil, status.MarkAppendNotSubmitted(status.NewOnShutdownError("wal is on shutdown"))
 	case <-w.interceptorBuildResult.Interceptor.Ready():
+	}
+	// Ready can remain closed after the writer stops.
+	if w.availableCtx.Err() != nil {
+		return nil, status.MarkAppendNotSubmitted(status.NewOnShutdownError("wal is on shutdown"))
 	}
 
 	// Setup the term of wal.
 	msg = msg.WithWALTerm(w.Channel().Term)
-	// Budget cache reads and writes must be under the WAL lock, like AlterWAL
-	// invalidation. Volatile confirmations never reach the physical backend.
-	if utility.GetNotPersisted(ctx) == nil {
-		ctx = interceptors.WithRecordBudget(ctx, w.chunkPayloadSize)
-	}
+
 	ctx = redo.WithCallerContext(ctx)
 
 	// we need to promise the state of wal kept consistent with the memory state of streamingnode.
@@ -229,7 +276,7 @@ func (w *walAdaptorImpl) Append(ctx context.Context, msg message.MutableMessage)
 			}
 
 			metricsGuard.StartWALImplAppend()
-			msgID, err := w.appendWithOptionalChunking(ctx, msg, interceptors.RecordBudget(ctx))
+			msgID, err := w.appendWithOptionalChunking(ctx, msg)
 			metricsGuard.FinishWALImplAppend()
 			if err != nil {
 				return msgID, err
@@ -257,7 +304,7 @@ func (w *walAdaptorImpl) Append(ctx context.Context, msg message.MutableMessage)
 		}
 		return nil, err
 	}
-	w.appendRateCounter.Add(int64(msg.EstimateSize()))
+	w.appendRateCounter.Add(int64(appendMetrics.Message().EstimateSize()))
 
 	var extra *anypb.Any
 	if extraAppendResult.Extra != nil {
@@ -288,21 +335,14 @@ func (w *walAdaptorImpl) Append(ctx context.Context, msg message.MutableMessage)
 // watermark over the consecutive acknowledged prefix, and a chunked message
 // acknowledges exactly once -- when its whole run is persisted), so no
 // downstream component can ever observe a half-written pack.
-func (w *walAdaptorImpl) appendWithOptionalChunking(ctx context.Context, msg message.MutableMessage, recordBudget int) (message.MessageID, error) {
+func (w *walAdaptorImpl) appendWithOptionalChunking(ctx context.Context, msg message.MutableMessage) (message.MessageID, error) {
 	// A switch link must be one complete physical record: splitting it would
 	// switch the backend before its remaining chunks were appended.
 	if msg.MessageType() == message.MessageTypeAlterWAL {
 		return w.appendOne(ctx, msg)
 	}
 
-	if err := interceptors.CheckProperties(msg, recordBudget); err != nil {
-		return nil, err
-	}
-	chunkPayloadSize := interceptors.ChunkPayloadSize(recordBudget)
-	if chunkPayloadSize <= 0 || len(msg.IntoMessageProto().GetPayload()) <= chunkPayloadSize {
-		return w.appendOne(ctx, msg)
-	}
-
+	chunkPayloadSize := w.chunkPayloadSize()
 	// Split into chunks when the payload exceeds the backend's per-message
 	// limit, so the backend never sees an oversized record. Backends without
 	// a per-record cap (RocksMQ) get a zero budget and keep the pre-chunking
@@ -337,9 +377,7 @@ const chunkPayloadSizeRefresh = time.Second
 // chunkPayloadSize reports the physical record budget per WAL record: the
 // active backend's enforced limit, or Woodpecker's configured Milvus chunk
 // threshold, minus reserve headroom for framing and bounded metadata added
-// during append. interceptors.PropertiesBudget and
-// interceptors.ChunkPayloadSize partition this budget into fixed property and
-// payload shares. A zero value disables chunking because no
+// during append. A zero value disables chunking because no
 // limit/threshold is configured (RocksMQ or an unrecognized WAL); bounded WAL
 // configuration is normalized to at least 256 KiB before reaching this path.
 //
@@ -403,6 +441,21 @@ func (w *walAdaptorImpl) AppendAsync(ctx context.Context, msg message.MutableMes
 
 // Close overrides Scanner Close function.
 func (w *walAdaptorImpl) Close() {
+	if w.readSide != nil {
+		// Full retirement also stops the replica scanner and its runtime.
+		w.readSide.availableCancel()
+	}
+	w.closeWriter()
+	if w.readSide != nil {
+		w.readSide.Close()
+	}
+}
+
+func (w *walAdaptorImpl) closeWriter() {
+	w.cancelWriter()
+	if w.replicaViews != nil {
+		w.replicaViews.Stop()
+	}
 	w.Logger().Info(context.TODO(), "wal begin to close, start graceful close...")
 	// graceful close the interceptors before wal closing.
 	w.interceptorBuildResult.GracefulCloseFunc()
@@ -411,13 +464,13 @@ func (w *walAdaptorImpl) Close() {
 	// begin to close the wal.
 	w.lifetime.SetState(typeutil.LifetimeStateStopped)
 	w.forceCancelAfterGracefulTimeout()
-	if w.queryViewHandler != nil {
+	if w.readSide == nil && w.queryViewHandler != nil {
 		// Recovery waiters hold a lifetime reference. Wake them before waiting
 		// for in-flight operations, without releasing their query resources yet.
 		w.queryViewHandler.StopQueryAcquisition()
 	}
 	w.lifetime.Wait()
-	if w.queryViewHandler != nil {
+	if w.queryViewHandler != nil && w.readSide == nil {
 		w.queryViewHandler.CloseForHandoff()
 	}
 
@@ -425,6 +478,12 @@ func (w *walAdaptorImpl) Close() {
 	w.Logger().Info(context.TODO(), "wal begin to close recovery storage...")
 	if w.param.RecoveryStorage != nil {
 		w.param.RecoveryStorage.Close()
+	}
+	if w.replicaPublisher != nil {
+		w.replicaPublisher.Close()
+	}
+	if w.replicaBuffer != nil {
+		w.replicaBuffer.Close()
 	}
 
 	w.Logger().Info(context.TODO(), "wal begin to close scanners...")

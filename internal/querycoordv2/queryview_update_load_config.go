@@ -4,7 +4,6 @@ import (
 	"context"
 	"maps"
 
-	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
 	"github.com/milvus-io/milvus/internal/querycoordv2/utils"
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -50,11 +49,7 @@ func (s *Server) updateCollectionLoadConfig(ctx context.Context, id int64, repli
 	}
 	// Only borrow the resource guard: configuration reconciliation does not
 	// create another WAL operation or wait for QueryView resource preparation.
-	if err := s.qviewsRuntime.loadManager.UpdateReplicaConfig(ctx, id, replicas, groups); err != nil {
-		return err
-	}
-	meta.GlobalFailedLoadCache.Remove(id)
-	return nil
+	return s.qviewsRuntime.loadManager.UpdateReplicaConfig(ctx, id, replicas, groups)
 }
 
 // clusterDefaultPlacementChange uses only immutable local load metadata. Always

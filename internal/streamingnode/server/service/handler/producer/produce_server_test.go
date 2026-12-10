@@ -21,6 +21,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/walmanager"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/mocks/proto/mock_streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
@@ -1032,4 +1033,11 @@ func TestProduceServerValidateMessageRejectsChunkMarkers(t *testing.T) {
 		err := p.validateMessage(message.CreateTestEmptyInsertMesage(1, props))
 		assert.Error(t, err, "properties: %v", props)
 	}
+}
+
+func TestProduceRejectsInvalidFrame(t *testing.T) {
+	wire := message.CreateTestEmptyInsertMesage(1, nil).IntoMessageProto()
+	m := message.NewMutableMessageBeforeAppend(nil, wire.Properties)
+	err := (&ProduceServer{}).validateMessage(m)
+	assert.True(t, status.AsStreamingError(err).IsInvalidArgument())
 }

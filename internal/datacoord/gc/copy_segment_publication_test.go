@@ -238,16 +238,6 @@ func TestCopyResultRevalidatesTargetBeforeFinalization(t *testing.T) {
 	}
 }
 
-type localCopyObjects struct{ storage.ChunkManager }
-
-func (c localCopyObjects) CopyCrossBucket(ctx context.Context, _, source, _, target string) error {
-	data, err := c.Read(ctx, source)
-	if err != nil {
-		return err
-	}
-	return c.Write(ctx, target, data)
-}
-
 type legacyCopyListing struct {
 	storage.ChunkManager
 	afterList func(string) error
@@ -352,7 +342,7 @@ func testV0CopyDestination(t *testing.T, legacy bool, scenario v0CopyScenario) {
 			StorageConfig: cfg, Sources: []*datapb.CopySegmentSource{source}, Targets: []*datapb.CopySegmentTarget{target},
 		}))
 	}
-	result, paths, err := importv2.CopySegmentAndIndexFiles(ctx, make(chan struct{}, 2), cm, cfg, cfg, localCopyObjects{cm}, "", "", source, target, nil)
+	result, paths, err := importv2.CopySegmentAndIndexFiles(ctx, make(chan struct{}, 2), cm, cfg, cfg, storage.NewObjectStore(cm), "", "", source, target, nil)
 	require.NoError(t, err)
 	require.Contains(t, paths, targetFile)
 	require.False(t, dm.IndexMeta.HasBuildInfo(51))

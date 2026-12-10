@@ -4,6 +4,7 @@ import (
 	"context"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
@@ -17,7 +18,9 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/queryresource"
 	"github.com/milvus-io/milvus/internal/views/optimizer"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/internal/views/sqscheduler"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
+	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
@@ -512,4 +515,73 @@ func TestQueryPlanFeedbackAdmissionBoundary(t *testing.T) {
 		require.EqualValues(t, 7, samples[qviews.NewShardIDFromQVMeta(meta)].ShardID.ReplicaID)
 		require.EqualValues(t, 1, samples[qviews.NewShardIDFromQVMeta(meta)].RequestCount)
 	})
+}
+
+func TestWALReadPreservesCallerCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(t.Context())
+	available, retire := context.WithCancel(t.Context())
+	defer retire()
+	cause := viewerror.NewViewNotFound("caller lost its view")
+	_, err := whileWALAvailable(ctx, available, func(merged context.Context) (int, error) {
+		cancel(cause)
+		<-merged.Done()
+		return 0, merged.Err()
+	})
+	require.ErrorIs(t, err, cause)
+	retire()
+	unexpected := func(context.Context) (int, error) {
+		t.Fatal("read started after cancellation")
+		return 0, nil
+	}
+	_, err = whileWALAvailable(ctx, available, unexpected)
+	require.ErrorIs(t, err, cause)
+	_, err = whileWALAvailable(t.Context(), available, unexpected)
+	require.True(t, viewerror.AsViewError(err).IsOnShutdown())
+}
+
+func TestQueryViewScopeCancelsAtWALHandoff(t *testing.T) {
+	for _, phase := range []string{"open", "pin"} {
+		t.Run(phase, func(t *testing.T) {
+			available, retire := context.WithCancel(t.Context())
+			defer retire()
+			handler := &snview.SNQueryViewHandler{}
+			w := &walAdaptorImpl{roWALAdaptorImpl: &roWALAdaptorImpl{availableCtx: available, lifetime: typeutil.NewLifetime()}}
+			defer mockey.Mock((*walAdaptorImpl).queryViewTaskHandler).Return(handler, nil).Build().UnPatch()
+			entered := make(chan struct{})
+			wait := func(ctx context.Context) error { close(entered); <-ctx.Done(); return ctx.Err() }
+			defer mockey.Mock((*snview.SNQueryViewHandler).OpenScope).To(func(_ *snview.SNQueryViewHandler, ctx context.Context, _ viewquery.ReadScope) (*viewquery.OpenedReadScope, error) {
+				if phase == "open" {
+					return nil, wait(ctx)
+				}
+				return &viewquery.OpenedReadScope{Release: func() {}, Pin: func(ctx context.Context, _ *viewpb.SegmentSelection) (*sqscheduler.PinnedSegments, error) {
+					return nil, wait(ctx)
+				}}, nil
+			}).Build().UnPatch()
+			done := make(chan error, 1)
+			go func() {
+				opened, err := w.OpenScope(t.Context(), viewquery.ReadScope{})
+				if err == nil {
+					_, err = opened.Pin(t.Context(), nil)
+					opened.Release()
+				}
+				done <- err
+			}()
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("WAL read did not start")
+			}
+			retire()
+			select {
+			case err := <-done:
+				require.True(t, viewerror.AsViewError(err).IsOnShutdown())
+			case <-time.After(5 * time.Second):
+				t.Fatal("handoff did not wake read")
+			}
+			w.lifetime.Wait()
+			w.lifetime.SetState(typeutil.LifetimeStateStopped)
+			_, err := w.OpenScope(t.Context(), viewquery.ReadScope{})
+			require.True(t, viewerror.AsViewError(err).IsOnShutdown())
+		})
+	}
 }

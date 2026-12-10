@@ -146,4 +146,7 @@ message SegmentLoadInfo {
   // MVCC/TTL/delete logic uses the commit time instead of raw row timestamps.
   uint64 commit_timestamp = 24;
   repeated int64 field_hints = 25; // Preload preferences within the explicit query scope; empty means all scope fields.
+  reserved 26;
+  // Uncompressed bytes for each field covering num_of_rows in the pinned growing manifest.
+  map<int64, uint64> field_uncompressed_sizes = 27;
 }

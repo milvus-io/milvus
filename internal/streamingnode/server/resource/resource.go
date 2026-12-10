@@ -5,10 +5,9 @@ import (
 
 	clientv3 "go.etcd.io/etcd/client/v3"
 
-	"github.com/milvus-io/milvus/internal/flushcommon/syncmgr"
-	"github.com/milvus-io/milvus/internal/flushcommon/writebuffer"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/storage"
+	clientmanager "github.com/milvus-io/milvus/internal/streamingnode/client/manager"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/stats"
 	tinspector "github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick/inspector"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchantempstore"
@@ -48,6 +47,11 @@ func OptMixCoordClient(mixCoordClient *syncutil.Future[types.MixCoordClient]) op
 	}
 }
 
+func (r *resourceImpl) ReplicaClient() *clientmanager.WALReplicaClient { return r.replicaClient }
+func OptReplicaClient(etcd *clientv3.Client) optResourceInit {
+	return func(r *resourceImpl) { r.replicaClient = clientmanager.NewWALReplicaClient(etcd) }
+}
+
 // OptStreamingNodeCatalog provides the streaming node catalog to the resource.
 func OptStreamingNodeCatalog(catalog metastore.StreamingNodeCataLog) optResourceInit {
 	return func(r *resourceImpl) {
@@ -73,25 +77,21 @@ func Init(opts ...optResourceInit) {
 	newR.logger = mlog.With(mlog.FieldModule(typeutil.StreamingNodeRole))
 	newR.segmentStatsManager = stats.NewStatsManager()
 	newR.timeTickInspector = tinspector.NewTimeTickSyncInspector()
-	newR.syncMgr = syncmgr.NewSyncManager(newR.chunkManager)
-	newR.wbMgr = writebuffer.NewManager(newR.syncMgr)
-	newR.wbMgr.Start()
 	assertNotNil(newR.ChunkManager())
 	assertNotNil(newR.TSOAllocator())
 	assertNotNil(newR.MixCoordClient())
 	assertNotNil(newR.StreamingNodeCatalog())
 	assertNotNil(newR.SegmentStatsManager())
 	assertNotNil(newR.TimeTickInspector())
-	assertNotNil(newR.SyncManager())
-	assertNotNil(newR.WriteBufferManager())
 	r = newR
 }
 
 // Release releases the singleton of resources.
 func Release() {
+	if r.replicaClient != nil {
+		r.replicaClient.Close()
+	}
 	r.timeTickInspector.Close()
-	r.wbMgr.Stop()
-	r.syncMgr.Close()
 }
 
 // Resource access the underlying singleton of resources.
@@ -102,6 +102,7 @@ func Resource() *resourceImpl {
 // resourceImpl is a basic resource dependency for streamingnode server.
 // All utility on it is concurrent-safe and singleton.
 type resourceImpl struct {
+	replicaClient        *clientmanager.WALReplicaClient
 	logger               *mlog.Logger
 	timestampAllocator   idalloc.Allocator
 	idAllocator          idalloc.Allocator
@@ -112,10 +113,6 @@ type resourceImpl struct {
 	segmentStatsManager  *stats.StatsManager
 	timeTickInspector    tinspector.TimeTickSyncInspector
 	vchannelTempStorage  *vchantempstore.VChannelTempStorage
-
-	// TODO: Global flusher components, should be removed afteer flushering in wal refactoring.
-	syncMgr syncmgr.SyncManager
-	wbMgr   writebuffer.BufferManager
 }
 
 // TSOAllocator returns the timestamp allocator to allocate timestamp.
@@ -136,16 +133,6 @@ func (r *resourceImpl) ETCD() *clientv3.Client {
 // ChunkManager returns the chunk manager.
 func (r *resourceImpl) ChunkManager() storage.ChunkManager {
 	return r.chunkManager
-}
-
-// SyncManager returns the sync manager.
-func (r *resourceImpl) SyncManager() syncmgr.SyncManager {
-	return r.syncMgr
-}
-
-// WriteBufferManager returns the write buffer manager.
-func (r *resourceImpl) WriteBufferManager() writebuffer.BufferManager {
-	return r.wbMgr
 }
 
 // RootCoordClient returns the root coordinator client.

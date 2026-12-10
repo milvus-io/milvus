@@ -644,13 +644,9 @@ TEST_F(DetermineExecPathTest, FeatureBits_UsesLogicalSchemaForInternalFilters) {
     auto segment = CreateSegmentWithInt64Index();
     auto expr = MakeUnaryRangeExpr(
         int64_fid_, DataType::INT64, proto::plan::OpType::Equal, 42);
-    for (bool ttl : {true, false}) {
+    {
         auto logical = std::make_shared<Schema>(*schema_);
-        if (ttl) {
-            logical->set_ttl_field_id(int64_fid_);
-        } else {
-            logical->set_namespace_field_id(int64_fid_);
-        }
+        logical->set_ttl_field_id(int64_fid_);
         auto recorder = std::make_shared<FeatureRecorder>();
         auto compiled =
             CompileWithRecorder({expr}, segment.get(), N_, recorder, logical);
