@@ -234,6 +234,34 @@ func TestMilvusTableSourceManifestOutsideExternalSourceIsNotRead(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestMilvusTableSourceManifestDeltalogsOutsideExternalSourceAreRejected(t *testing.T) {
+	config := manifestTestStorageConfig(t)
+	const localDeltalog = "/var/lib/milvus/data/delta_log/1/2/10/7"
+	deltalogs := []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{
+		{LogPath: "files/insert_log/1/2/10/_delta/6", EntriesNum: 1},
+		{LogPath: localDeltalog, EntriesNum: 1},
+	}}}
+	// The source manifest is in the external source, but it lists a deltalog
+	// that is not.
+	patch := mockey.Mock(getDeltaLogsFromManifest).
+		To(func(_ string, _ *indexpb.StorageConfig, _ ExternalSpecContext, _ []string, _ ...uint32) ([]*datapb.FieldBinlog, error) {
+			return deltalogs, nil
+		}).Build()
+	defer patch.UnPatch()
+	manifest := MarshalManifestPath(milvusTableTestExternalPrefix+"files/insert_log/1/2/10", 2)
+
+	got, err := GetMilvusTableSourceDeltalogs(manifest, config, milvusTableTestExtfs, []string{"100"})
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.ErrorContains(t, err, "external source storage: "+localDeltalog)
+	require.Nil(t, got)
+
+	// Deltalogs that are all in the external source are returned.
+	deltalogs[0].Binlogs = deltalogs[0].Binlogs[:1]
+	got, err = GetMilvusTableSourceDeltalogs(manifest, config, milvusTableTestExtfs, []string{"100"})
+	require.NoError(t, err)
+	require.Equal(t, deltalogs, got)
+}
+
 func TestCheckMilvusTableSourceDeltalogPaths(t *testing.T) {
 	config := manifestTestStorageConfig(t)
 	check := func(path string) error {
