@@ -2496,6 +2496,29 @@ func TestCredentialBrokerStartupPolicy(t *testing.T) {
 	require.Panics(t, func() { var invalid ComponentParam; invalid.Init(bad) })
 }
 
+func TestExternalTableServerIdentityStartupPolicy(t *testing.T) {
+	const key = "common.security.allowExternalTableServerIdentity"
+	nodeIAM := map[string]string{specutil.ExtfsKeyUseIAM: "true"}
+	bt := NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil))
+	defer bt.mgr.Close()
+	var params ComponentParam
+	params.Init(bt)
+	require.False(t, params.CommonCfg.AllowExternalTableServerIdentity.GetAsBool())
+	require.False(t, params.CommonCfg.CredentialBrokerPolicy().AllowsServerIdentity())
+	require.Error(t, params.CommonCfg.CredentialBrokerPolicy().Validate(nodeIAM))
+
+	allowed := NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil))
+	defer allowed.mgr.Close()
+	require.NoError(t, allowed.Save(key, "true"))
+	var allowedParams ComponentParam
+	allowedParams.Init(allowed)
+	require.True(t, allowedParams.CommonCfg.CredentialBrokerPolicy().AllowsServerIdentity())
+	require.NoError(t, allowedParams.CommonCfg.CredentialBrokerPolicy().Validate(nodeIAM))
+	// Runtime updates cannot change the startup policy.
+	require.NoError(t, allowed.Save(key, "false"))
+	require.True(t, allowedParams.CommonCfg.CredentialBrokerPolicy().AllowsServerIdentity())
+}
+
 func TestCredentialBrokerStartupPolicyJSON(t *testing.T) {
 	const key = "common.security.credentialBrokerAllowedEndpoints"
 	for _, raw := range []string{"", "  ", "[]"} {

@@ -1305,9 +1305,7 @@ func TestMakePropertiesFromStorageConfig_Talon(t *testing.T) {
 					assert.Equal(t, tc.wantExternalMode, loonPropertyString(props, "extfs.42.talon.mode"))
 					assert.Equal(t, "127.0.0.1:7000", loonPropertyString(props, "extfs.42.talon.coordinator"))
 					assert.Equal(t, "request-namespace", loonPropertyString(props, "extfs.42.talon.namespace"))
-					require.NoError(t, injectExternalSpecProperties(props, 42, "s3://bucket/data/", `{"format":"parquet","extfs":{"storage_type":"local"}}`))
-					assert.Empty(t, loonPropertyString(props, "extfs.42.talon.mode"))
-					assert.Empty(t, loonPropertyString(props, "extfs.42.talon.namespace"))
+					require.ErrorIs(t, injectExternalSpecProperties(props, 42, "s3://bucket/data/", `{"format":"parquet","extfs":{"storage_type":"local"}}`), ErrLoonPermanent)
 				})
 			}
 		})
@@ -2096,7 +2094,7 @@ func TestInjectExternalSpecProperties_PaimonScanMode(t *testing.T) {
 		{name: "invalid_type", field: `,"scan_mode":true`, wantErr: merr.ErrParameterInvalid},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			spec := fmt.Sprintf(`{"format":"paimon-table","extfs":{"cloud_provider":"aws","region":"us-east-1","use_iam":"true"}%s}`, test.field)
+			spec := fmt.Sprintf(`{"format":"paimon-table","extfs":{"cloud_provider":"aws","region":"us-east-1","access_key_id":"ak","access_key_value":"sk"}%s}`, test.field)
 			validationErr := externalspec.ValidateSourceAndSpec(source, spec)
 			config := &indexpb.StorageConfig{StorageType: "local", RootPath: t.TempDir()}
 			props, err := MakePropertiesFromStorageConfig(config, nil)
@@ -2121,7 +2119,7 @@ func TestInjectExternalSpecProperties_LegacyKeys(t *testing.T) {
 	props, err := MakePropertiesFromStorageConfig(config, nil)
 	require.NoError(t, err)
 	defer FreeProperties(props)
-	const spec = `{"FORMAT":"paimon-table","Snapshot_Id":9007199254740993,"SCAN_MODE":"data-split","EXTFS":{"cloud_provider":"aws","region":"us-east-1","use_iam":"true"}}`
+	const spec = `{"FORMAT":"paimon-table","Snapshot_Id":9007199254740993,"SCAN_MODE":"data-split","EXTFS":{"cloud_provider":"aws","region":"us-east-1","access_key_id":"ak","access_key_value":"sk"}}`
 	require.NoError(t, injectExternalSpecProperties(props, 42, "s3://bucket/table", spec))
 	require.Equal(t, "data-split", loonPropertyString(props, "paimon.scan_mode"))
 	require.Equal(t, "9007199254740993", loonPropertyString(props, "reader.exttable.snapshot_id"))

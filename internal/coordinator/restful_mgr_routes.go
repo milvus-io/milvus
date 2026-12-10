@@ -1073,6 +1073,10 @@ func (s *mixCoordImpl) HandleAlterConfig(writer http.ResponseWriter, request *ht
 			writeJSONError(writer, "credentialBrokerAllowedEndpoints cannot be modified through this endpoint; set it in the configuration file and restart", http.StatusBadRequest)
 			return
 		}
+		if normalizedKey == pkgconfig.FormatKey(paramtable.Get().CommonCfg.AllowExternalTableServerIdentity.Key) {
+			writeJSONError(writer, "allowExternalTableServerIdentity cannot be modified through this endpoint; set it in the configuration file and restart", http.StatusBadRequest)
+			return
+		}
 
 		// The management-plane auth gate is not settable here. This endpoint is
 		// itself behind that gate, so allowing it would mean: while the gate is

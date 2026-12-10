@@ -447,6 +447,7 @@ type commonConfig struct {
 	EnableCollectionWithoutVector        ParamItem `refreshable:"true"`
 
 	CredentialBrokerAllowedEndpoints    ParamItem `refreshable:"false"`
+	AllowExternalTableServerIdentity    ParamItem `refreshable:"false"`
 	credentialBrokerPolicy              *specutil.BrokerPolicy
 	StoragePathPrefix                   ParamItem `refreshable:"false"`
 	StorageZstdConcurrency              ParamItem `refreshable:"false"`
@@ -1235,11 +1236,22 @@ For example, if the rate limit is 100KB/s, and the high priority ratio is 2, the
 			panic("common.security.credentialBrokerAllowedEndpoints must be a JSON array of URL strings")
 		}
 	}
-	var brokerErr error
-	p.credentialBrokerPolicy, brokerErr = specutil.NewBrokerPolicy(brokerEndpoints)
+	p.AllowExternalTableServerIdentity = ParamItem{
+		Key:          "common.security.allowExternalTableServerIdentity",
+		Version:      "3.0.8",
+		DefaultValue: "false",
+		Export:       true,
+		Doc: "Whether External Tables may read with the cloud identity of the Milvus components that open their files:\n" +
+			"extfs.use_iam=true, extfs.role_arn or extfs.gcp_target_service_account without a credential Broker.\n" +
+			"When false, an External Table uses access keys or a Broker listed in credentialBrokerAllowedEndpoints.\n" +
+			"Restart all components after changing this value. It cannot be changed through the management API.",
+	}
+	p.AllowExternalTableServerIdentity.Init(base.mgr)
+	brokerPolicy, brokerErr := specutil.NewBrokerPolicy(brokerEndpoints)
 	if brokerErr != nil {
 		panic(brokerErr)
 	}
+	p.credentialBrokerPolicy = brokerPolicy.WithServerIdentity(p.AllowExternalTableServerIdentity.GetAsBool())
 
 	p.AuthorizationEnabled = ParamItem{
 		Key:          "common.security.authorizationEnabled",

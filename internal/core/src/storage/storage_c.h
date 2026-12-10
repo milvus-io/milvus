@@ -88,6 +88,9 @@ InitExternalIopsConfig(uint32_t initial_rate, uint32_t max_rate);
 CStatus
 InitCredentialBrokerPolicy(const char* endpoints_json);
 
+CStatus
+InitExternalServerIdentityPolicy(bool allowed);
+
 // Plugin related APIs
 CStatus
 InitPluginLoader(const char* plugin_path);
