@@ -502,7 +502,8 @@ EstimateIndexResourcesFromLoadInfo(const proto::cgo::LoadIndexInfo& info) {
 SegmentEstimate
 EstimateSegment(const proto::cgo::SegmentLoadResources& input,
                 const proto::cgo::BatchLoadResourceRequest& request,
-                const RuntimeLimits& limits) {
+                const RuntimeLimits& limits,
+                bool collect_gpu_resources) {
     AssertInfo(input.has_schema(), "resource estimate schema is missing");
     const auto fields = FieldsById(input.schema());
     const auto collection_mmap =
@@ -554,20 +555,23 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
             std::max(resource.max_disk_cost, resource.final_disk_cost));
         const auto field_id = info.field().fieldid();
         indexed_fields.insert(field_id);
-        const std::string* index_type = nullptr;
-        std::string_view adapt_for_cpu;
-        // Protobuf map hashing may use different Abseil seeds across shared libraries.
-        for (const auto& [key, value] : info.index_params()) {
-            if (key == "index_type") {
-                index_type = &value;
-            } else if (key == "adapt_for_cpu") {
-                adapt_for_cpu = value;
+        if (collect_gpu_resources) {
+            const std::string* index_type = nullptr;
+            std::string_view adapt_for_cpu;
+            // Protobuf map hashing may use different Abseil seeds across shared libraries.
+            for (const auto& [key, value] : info.index_params()) {
+                if (key == "index_type") {
+                    index_type = &value;
+                } else if (key == "adapt_for_cpu") {
+                    adapt_for_cpu = value;
+                }
             }
-        }
-        AssertInfo(index_type != nullptr, "index type is missing");
-        if (IsVector(info.field()) &&
-            IndexRequiresGpu(*index_type, adapt_for_cpu)) {
-            usage.field_gpu_memory_bytes.push_back(resource.max_memory_cost);
+            AssertInfo(index_type != nullptr, "index type is missing");
+            if (IsVector(info.field()) &&
+                IndexRequiresGpu(*index_type, adapt_for_cpu)) {
+                usage.field_gpu_memory_bytes.push_back(
+                    resource.max_memory_cost);
+            }
         }
         if (resource.has_raw_data &&
             !request.prefer_field_data_when_index_has_raw_data() &&
@@ -923,7 +927,8 @@ EstimateSegmentResourcesImpl(
     response.segments.reserve(request.segments_size());
     SegmentEstimate total;
     for (const auto& input : request.segments()) {
-        auto estimate = EstimateSegment(input, request, limits);
+        auto estimate =
+            EstimateSegment(input, request, limits, profile == nullptr);
         Accumulate(estimate, total);
         if (profile != nullptr) {
             profile->added_memory_bytes = SaturatingAdd(
@@ -1385,8 +1390,6 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
                              *fields,
                              text_index_expansion,
                              profile);
-    // GPU admission stays in Go; native plans do not own per-device budgets.
-    result.field_gpu_memory_bytes.clear();
     return profile;
 }
 
