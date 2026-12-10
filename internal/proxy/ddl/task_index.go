@@ -152,6 +152,10 @@ func (cit *CreateIndexTask) parseFunctionParamsToIndex(indexParamsMap map[string
 	return indexparamcheck.FillFunctionOutputIndexParams(cit.functionSchema.GetType(), indexParamsMap)
 }
 
+func isSupportedTextScalarIndexType(indexType string) bool {
+	return indexType == indexparamcheck.IndexNGRAM || indexType == indexparamcheck.IndexFMINDEX
+}
+
 func (cit *CreateIndexTask) parseIndexParams(ctx context.Context) error {
 	cit.newExtraParams = cit.req.GetExtraParams()
 	if err := indexparamcheck.ValidateIndexParamsSize(cit.newExtraParams...); err != nil {
@@ -179,8 +183,8 @@ func (cit *CreateIndexTask) parseIndexParams(ctx context.Context) error {
 		return err
 	}
 
-	if isTextField && indexParamsMap[common.IndexTypeKey] != indexparamcheck.IndexNGRAM {
-		return merr.WrapErrParameterInvalidMsg("TEXT fields require an explicit NGRAM index; AUTOINDEX and other scalar index types are not supported")
+	if isTextField && !isSupportedTextScalarIndexType(indexParamsMap[common.IndexTypeKey]) {
+		return merr.WrapErrParameterInvalidMsg("TEXT fields require an explicit NGRAM or FMINDEX index; AUTOINDEX and other scalar index types are not supported")
 	}
 
 	if err := fieldvalidator.ValidateAutoIndexMmapConfig(isVecIndex, indexParamsMap); err != nil {
@@ -217,7 +221,7 @@ func (cit *CreateIndexTask) parseIndexParams(ctx context.Context) error {
 		specifyIndexType, exist := indexParamsMap[common.IndexTypeKey]
 		autoIndexEnable := paramtable.Get().AutoIndexConfig.ScalarAutoIndexEnable.GetAsBool()
 
-		// TEXT supports explicit NGRAM only. Preserve that choice even when
+		// TEXT supports explicit NGRAM or FMINDEX. Preserve that choice even when
 		// scalar autoindex overrides explicit types for other scalar fields.
 		if !isTextField && (autoIndexEnable || !exist || specifyIndexType == AutoIndexName) {
 			getPrimitiveIndexType := func(dataType schemapb.DataType) string {
@@ -486,8 +490,8 @@ func (cit *CreateIndexTask) parseIndexParams(ctx context.Context) error {
 			indexParamsMap[common.JSONPathKey] = cit.req.FieldName
 		}
 	}
-	if isTextField && (indexParamsMap[common.IndexTypeKey] != indexparamcheck.IndexNGRAM || cit.isAutoIndex) {
-		return merr.WrapErrServiceInternalMsg("explicit TEXT NGRAM index changed during parameter resolution")
+	if isTextField && (!isSupportedTextScalarIndexType(indexParamsMap[common.IndexTypeKey]) || cit.isAutoIndex) {
+		return merr.WrapErrServiceInternalMsg("explicit TEXT scalar index changed during parameter resolution")
 	}
 
 	if err := indexparamcheck.ValidateIndexParamsMapSize(indexParamsMap); err != nil {

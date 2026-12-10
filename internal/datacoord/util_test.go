@@ -815,6 +815,19 @@ func (suite *UtilSuite) TestEstimateFMIndexBuildPeakBytes() {
 	compactPeak := index.EstimateFMIndexBuildPeakBytes(int64(^uint32(0)>>1)-1, 0, defaultParams)
 	widePeak := index.EstimateFMIndexBuildPeakBytes(int64(^uint32(0)>>1), 0, defaultParams)
 	suite.Greater(widePeak, compactPeak)
+
+	// Keep the symbol count fixed by replacing eight payload bytes with eight
+	// rows. Each row adds a string, two views and a boundary; both bitmaps grow.
+	suite.EqualValues(8*(32+2*16+8)-8+2,
+		index.EstimateFMIndexBuildPeakBytes(100*mib-8, 8, defaultParams)-
+			index.EstimateFMIndexBuildPeakBytes(100*mib, 0, defaultParams))
+
+	// At exactly 2^32 symbols the sampled positions still fit in four bytes.
+	// The two wide scratch arrays hold M and M+6144 int64 entries.
+	const symbols = int64(1 << 32)
+	const shared = (symbols - 1) + 8 + symbols/8 + (symbols/512+1)*16 + symbols/8*4
+	suite.Equal(shared+16*symbols+6144*8,
+		index.EstimateFMIndexBuildPeakBytes(symbols-1, 0, defaultParams))
 }
 
 func (suite *UtilSuite) TestFMIndexBuildTaskSlotsStandaloneRatio() {

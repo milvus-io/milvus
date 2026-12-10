@@ -732,4 +732,29 @@ TEST(IndexInventoryTest,
     EXPECT_EQ(inventory.Drop(entry.key), reg_entry);
 }
 
+TEST(FieldIndexCapabilityTest, ClassifiesFmIndexAndChecksConditionTreeCaps) {
+    IndexCapabilityEntry fm_entry =
+        TestEntry(FieldId(10),
+                  1,
+                  index::ReaderCaps{.pattern_match = true,
+                                    .condition_tree_candidates = true});
+    fm_entry.family = index::families::kFmIndex;
+    EXPECT_EQ(RegistrationFromCapability(fm_entry).kind, IndexKind::FmIndex);
+
+    IndexCapabilityEntry ngram_entry =
+        TestEntry(FieldId(10),
+                  2,
+                  index::ReaderCaps{.ngram_candidates = true,
+                                    .condition_tree_candidates = true,
+                                    .exact = false});
+    ngram_entry.family = index::families::kNgram;
+    EXPECT_EQ(RegistrationFromCapability(ngram_entry).kind, IndexKind::Ngram);
+
+    const index::ReaderCaps base{.pattern_match = true};
+    const index::ReaderCaps with_cond{.pattern_match = true,
+                                      .condition_tree_candidates = true};
+    EXPECT_TRUE(SameCaps(with_cond, with_cond));
+    EXPECT_FALSE(SameCaps(base, with_cond));
+}
+
 }  // namespace milvus::segcore

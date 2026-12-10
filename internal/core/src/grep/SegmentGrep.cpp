@@ -24,7 +24,8 @@
 #include "grep/GrepResult.h"
 #include "grep/IndexCondition.h"
 #include "grep/SegmentGrepTestHooks.h"
-#include "index/contracts/query/INgramReader.h"
+#include "index/Families.h"
+#include "index/contracts/query/IConditionTreeReader.h"
 #include "log/Log.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/SegmentInterface.h"
@@ -298,9 +299,21 @@ ReadOwnedGrepBatchAsync(
 // enumerate postings; a successful probe can finish without candidate lookup.
 struct GrepIndex {
     index::IIndexReaderBasePtr owner;
-    const index::INgramReader* reader;
+    const index::IConditionTreeReader* reader;
     RegexLiteralCondition condition;
+    std::string family;
 };
+
+int
+ConditionTreePriority(const std::string& family) {
+    if (family == index::families::kFmIndex) {
+        return 0;
+    }
+    if (family == index::families::kNgram) {
+        return 1;
+    }
+    return 2;
+}
 
 enum class GrepMode { Scan, Probe, Index };
 
@@ -345,8 +358,9 @@ struct GrepProbeBudget {
     }
 };
 
-// Creates only sealed, whole-field NGRAM readers with complete row coverage.
-// Loading errors propagate; they are not index ineligibility.
+// Creates sealed, whole-field condition-tree readers with complete row
+// coverage, preferring FMINDEX over NGRAM. Loading errors propagate; they are
+// not index ineligibility.
 std::optional<GrepIndex>
 PrepareGrepIndex(const SegmentInternalInterface* segment,
                  milvus::OpContext* op_ctx,
@@ -360,7 +374,9 @@ PrepareGrepIndex(const SegmentInternalInterface* segment,
     const auto registrations = segment->IndexRegistrations(meta.get_id());
     if (std::none_of(
             registrations.begin(), registrations.end(), [](const auto& r) {
-                return r.kind == IndexKind::Ngram && r.json_path.empty();
+                return (r.kind == IndexKind::Ngram ||
+                        r.kind == IndexKind::FmIndex) &&
+                       r.json_path.empty();
             })) {
         return std::nullopt;
     }
@@ -370,24 +386,35 @@ PrepareGrepIndex(const SegmentInternalInterface* segment,
     }
     const auto capabilities =
         segment->ResolveIndexCapability(op_ctx, meta.get_id());
+    std::vector<const IndexCapabilityEntry*> entries;
     for (const auto& entry : capabilities.entries()) {
-        if (!entry.caps.ngram_candidates || entry.caps.nested ||
+        if (!entry.caps.condition_tree_candidates || entry.caps.nested ||
             !entry.json_path.empty() ||
             entry.value_type != meta.get_data_type()) {
             continue;
         }
-        auto owner = segment->CreateIndexReader(op_ctx, entry.key);
+        entries.push_back(&entry);
+    }
+    std::stable_sort(entries.begin(),
+                     entries.end(),
+                     [](const auto* lhs, const auto* rhs) {
+                         return ConditionTreePriority(lhs->family) <
+                                ConditionTreePriority(rhs->family);
+                     });
+    for (const auto* entry : entries) {
+        auto owner = segment->CreateIndexReader(op_ctx, entry->key);
         if (!owner || owner->CoordDomain() != index::Domain::Row ||
             owner->Count() != rows ||
             owner->ValueType() != meta.get_data_type()) {
             continue;
         }
         const auto* reader =
-            dynamic_cast<const index::INgramReader*>(owner.get());
+            dynamic_cast<const index::IConditionTreeReader*>(owner.get());
         if (!reader || !reader->CanHandleConditionTree(condition)) {
             continue;
         }
-        return GrepIndex{std::move(owner), reader, std::move(condition)};
+        return GrepIndex{
+            std::move(owner), reader, std::move(condition), entry->family};
     }
     return std::nullopt;
 }
@@ -547,6 +574,7 @@ ExecuteGrepScan(const SegmentInternalInterface* segment,
     const bool use_views = varchar && view_column;
 
     auto index = PrepareGrepIndex(segment, &op_ctx, meta, plan, size, rows);
+    const std::string index_family = index ? index->family : "none";
     // A borrowed view lets Probe check byte lengths without materializing an
     // unbounded batch. TEXT and VARCHAR without such views remain index-first.
     auto mode = !index ? GrepMode::Scan
@@ -813,11 +841,12 @@ ExecuteGrepScan(const SegmentInternalInterface* segment,
                                  .count();
         LOG_DEBUG(
             "grep execution finished: segmentID={}, fieldID={}, path={}, "
-            "inputRows={}, selectedRows={}, elapsedMs={}",
+            "indexFamily={}, inputRows={}, selectedRows={}, elapsedMs={}",
             segment->get_segment_id(),
             opt.field_id,
             using_index ? (probe_started ? "probe_then_index" : "index_only")
                         : (probe_started ? "probe_only" : "scan"),
+            using_index ? index_family : "none",
             original_size,
             result->num_rows(),
             elapsed * 1000);

@@ -572,6 +572,15 @@ func EstimateFieldSize(segment *meta.SegmentInfo, schema *schemapb.CollectionSch
 	return segmentSize
 }
 
+// EstimateFieldPayloadSize returns value bytes for models that account for
+// validity separately. Older segments use the usual field-size estimate.
+func EstimateFieldPayloadSize(segment *meta.SegmentInfo, schema *schemapb.CollectionSchema, fieldID int64) int64 {
+	if size, ok := meta.SegmentFieldLogicalSizes(segment.SegmentInfo).GetFields()[fieldID]; ok {
+		return int64(min(size.PayloadBytes, uint64(math.MaxInt64)))
+	}
+	return EstimateFieldSize(segment, schema, fieldID)
+}
+
 // Cache memoizes a resolved estimate to avoid repeating the metadata walk.
 // Unresolved estimates are retried on the next pricing call. Placement passes
 // its selected estimate to request construction unchanged.

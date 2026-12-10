@@ -3318,7 +3318,8 @@ class SegmentExpr : public Expr {
                               : std::string{};
         for (const auto& registration : registrations) {
             if (registration.kind != segcore::IndexKind::Scalar &&
-                registration.kind != segcore::IndexKind::Ngram) {
+                registration.kind != segcore::IndexKind::Ngram &&
+                registration.kind != segcore::IndexKind::FmIndex) {
                 continue;
             }
             if (field_type_ != DataType::JSON) {

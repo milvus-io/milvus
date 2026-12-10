@@ -845,7 +845,7 @@ func Test_parseIndexParams(t *testing.T) {
 				}
 				err := cit.parseIndexParams(context.TODO())
 				assert.Error(t, err)
-				assert.Contains(t, err.Error(), "TEXT fields require an explicit NGRAM index")
+				assert.Contains(t, err.Error(), "TEXT fields require an explicit NGRAM or FMINDEX index")
 			})
 		}
 	})
@@ -1792,7 +1792,7 @@ func Test_fmindex_parseIndexParams(t *testing.T) {
 	})
 
 	t.Run("fmindex on json field rejected", func(t *testing.T) {
-		// FMINDEX is VARCHAR-only in this release; JSON is a follow-up.
+		// JSON is unsupported.
 		cit := &CreateIndexTask{
 			req: &milvuspb.CreateIndexRequest{
 				ExtraParams: []*commonpb.KeyValuePair{

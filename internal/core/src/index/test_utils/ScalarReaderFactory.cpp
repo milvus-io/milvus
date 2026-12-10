@@ -44,6 +44,7 @@ CapsEqual(const ReaderCaps& left, const ReaderCaps& right) {
            left.pattern_match == right.pattern_match &&
            left.text_match == right.text_match &&
            left.ngram_candidates == right.ngram_candidates &&
+           left.condition_tree_candidates == right.condition_tree_candidates &&
            left.spatial == right.spatial && left.nested == right.nested &&
            left.value_lookup == right.value_lookup &&
            left.cheap_value_lookup == right.cheap_value_lookup &&

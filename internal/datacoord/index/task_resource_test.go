@@ -137,10 +137,10 @@ func TestTaskResource_IndexFieldLogicalSize(t *testing.T) {
 		{"nullable vector payload", "HNSW", schemapb.DataType_FloatVector, 256000000, 1000000, 8, 512250000},
 		// With the default FM parameters, the suffix-array phase determines
 		// these peaks for one million VARCHAR rows (including empty values).
-		{"fmindex payload", indexparamcheck.IndexFMINDEX, schemapb.DataType_VarChar, 32000000, 0, 1, 373930884},
+		{"fmindex payload", indexparamcheck.IndexFMINDEX, schemapb.DataType_VarChar, 32000000, 0, 1, 389930884},
 		{"ngram known zero", "NGRAM", schemapb.DataType_Text, 0, 0, 1, 1 << 20},
 		{"inverted known zero", "INVERTED", schemapb.DataType_Text, 0, 0, 1, 1 << 20},
-		{"fmindex known zero", indexparamcheck.IndexFMINDEX, schemapb.DataType_VarChar, 0, 0, 1, 64930884},
+		{"fmindex known zero", indexparamcheck.IndexFMINDEX, schemapb.DataType_VarChar, 0, 0, 1, 80930884},
 		{"empty sparse vectors", "SPARSE_INVERTED_INDEX", schemapb.DataType_SparseFloatVector, 0, 0, 8, 1 << 20},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -261,6 +261,57 @@ func TestTaskResource_IndexFMIndex(t *testing.T) {
 	assert.Equal(t, want, it.GetTaskResource())
 	assert.Greater(t, want.Memory, taskresource.Index(fieldSize, false).Memory,
 		"the generic factor would under-price an FM-index build")
+}
+
+func TestTaskResource_TextFMIndex(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	minMemory := params.DataCoordCfg.TaskResourceMinTaskMemory.Key
+	require.NoError(t, params.Save(minMemory, "1MB"))
+	t.Cleanup(func() { params.Reset(minMemory) })
+
+	const rows = taskresource.BigFixtureRows
+	for _, tc := range []struct {
+		name    string
+		known   bool
+		payload int64
+	}{
+		{"logical LOB payload", true, 16 << 30},
+		{"all NULL", true, 0},
+		{"unknown LOB payload", false, rows * 64 * 1024},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mt, im := fixtureIndexMeta(t, taskresource.NewFixtureMeta(true))
+			schema := taskresource.FixtureSchema()
+			schema.Fields[2] = &schemapb.FieldSchema{FieldID: 102, DataType: schemapb.DataType_Text, Nullable: true}
+			taskresource.PutFixtureSchema(mt, schema)
+			idx := im.Indexes[1][4]
+			idx.FieldID = 102
+			idx.IndexParams = []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: indexparamcheck.IndexFMINDEX}}
+			taskresource.UpdateFixtureSegment(mt, func(seg *datapb.SegmentInfo) {
+				seg.ManifestPath = packed.MarshalManifestPath("files/insert_log/1/2/3", 1)
+				seg.Stats.LoadResource = &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{
+					{GroupId: 102, FieldIds: []int64{102}, MemorySize: rows * 24},
+				}}
+				if tc.known {
+					seg.FieldLogicalSizesManifest = seg.ManifestPath
+					seg.Stats.FieldLogicalSizes = &datapb.FieldLogicalSizes{
+						Version: 1, RowCount: rows,
+						Fields: map[int64]*datapb.FieldLogicalSize{102: {PayloadBytes: uint64(tc.payload), ValidityBits: uint64(rows)}},
+					}
+				}
+			})
+			want := taskresource.FMIndex(EstimateFMIndexBuildPeakBytes(tc.payload, rows, idx.IndexParams))
+			got := bigFixtureIndexTask(mt, im).GetTaskResource()
+			require.Equal(t, want, got)
+			if tc.known {
+				assert.Greater(t, got.Memory, taskresource.Default().Memory)
+				assert.Less(t, got.Memory, EstimateFMIndexBuildPeakBytes(tc.payload+rows/8, rows, idx.IndexParams))
+				taskresource.DropFixtureSchema(mt)
+				assert.Equal(t, want, bigFixtureIndexTask(mt, im).GetTaskResource())
+			}
+		})
+	}
 }
 
 // TestTaskResource_IndexFMIndexSchemaCacheMiss: while the schema is missing an

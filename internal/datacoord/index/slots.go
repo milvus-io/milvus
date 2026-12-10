@@ -42,24 +42,24 @@ func getFMIndexBuildParam(indexParams []*commonpb.KeyValuePair, key string, defa
 	return defaultValue
 }
 
-// estimateFMIndexBuildPeakBytes mirrors the allocations in
-// fmindex::FMIndex::Build. fieldSize is the uncompressed VARCHAR payload size;
+// EstimateFMIndexBuildPeakBytes mirrors the allocations in
+// fmindex::FMIndex::Build. payloadBytes is the uncompressed VARCHAR/TEXT payload size;
 // numRows determines the per-row object/view/boundary overhead and separator
 // count. The larger of suffix-array construction and wavelet construction is
 // returned because their scratch buffers do not all overlap.
-func EstimateFMIndexBuildPeakBytes(fieldSize, numRows int64, indexParams []*commonpb.KeyValuePair) int64 {
-	fieldSize = max(fieldSize, 0)
+func EstimateFMIndexBuildPeakBytes(payloadBytes, numRows int64, indexParams []*commonpb.KeyValuePair) int64 {
+	payloadBytes = max(payloadBytes, 0)
 	numRows = max(numRows, 0)
 	saSampleRate := getFMIndexBuildParam(indexParams, indexparamcheck.FmSaSampleRateKey, int64(indexparamcheck.FmSaSampleRateDefault))
 	blockBytes := getFMIndexBuildParam(indexParams, indexparamcheck.FmBlockBytesKey, int64(indexparamcheck.FmBlockBytesDefault))
 
 	// One separator per row and one trailing sentinel are appended to the text.
-	textSymbols := meta.SaturatingAdd(fieldSize, numRows, 1)
+	textSymbols := meta.SaturatingAdd(payloadBytes, numRows, 1)
 	rowBitmaps := meta.SaturatingMul(meta.CeilDiv(numRows, 8), 2) // valid + null bitmap
 	inputAndRows := meta.SaturatingAdd(
-		fieldSize,
-		meta.SaturatingMul(numRows, 32), // FieldData std::string objects (libstdc++)
-		meta.SaturatingMul(numRows, 16), // build-time std::string_view array
+		payloadBytes,
+		meta.SaturatingMul(numRows, 32),                       // FieldData std::string objects (libstdc++)
+		meta.SaturatingMul(numRows, 32),                       // StringMaterializer and FmIndexBuilder each hold 16-byte views of the same payload
 		meta.SaturatingMul(meta.SaturatingAdd(numRows, 1), 8), // document boundaries
 		rowBitmaps,
 	)
@@ -69,15 +69,17 @@ func EstimateFMIndexBuildPeakBytes(fieldSize, numRows int64, indexParams []*comm
 	sampleWords := meta.CeilDiv(textSymbols, 64)
 	sampleBitmap := meta.SaturatingMul(sampleWords, 8)
 	sampleDirectory := meta.SaturatingMul(meta.SaturatingAdd(meta.CeilDiv(sampleWords, 8), 1), 16)
-	sampleCount := meta.SaturatingAdd((textSymbols-1)/saSampleRate, 1)
+	sampleCount := meta.CeilDiv(textSymbols, saSampleRate)
 	sampleWidth := int64(4)
-	if textSymbols >= 1<<32 {
+	if textSymbols > 1<<32 {
 		sampleWidth = 8
 	}
 	samples := meta.SaturatingMul(sampleCount, sampleWidth)
 	shared := meta.SaturatingAdd(inputAndRows, sampleBitmap, sampleDirectory, samples)
 
-	// Compact builds hold int32 text + int32 SA (including libsais scratch).
+	// Both scratch arrays are released before wavelet construction. The SA
+	// includes extra workspace for libsais. Additional worst-case allocator
+	// and libsais headroom requires empirical calibration.
 	// The C++ decision uses the pre-sentinel length, so textSymbols itself can
 	// equal INT32_MAX and still use the compact path.
 	var suffixArrayScratch int64
@@ -87,7 +89,10 @@ func EstimateFMIndexBuildPeakBytes(fieldSize, numRows int64, indexParams []*comm
 			meta.SaturatingMul(meta.SaturatingAdd(textSymbols, fmIndexSuffixArrayExtra), 4),
 		)
 	} else {
-		suffixArrayScratch = meta.SaturatingMul(textSymbols, 16)
+		suffixArrayScratch = meta.SaturatingAdd(
+			meta.SaturatingMul(textSymbols, 8),
+			meta.SaturatingMul(meta.SaturatingAdd(textSymbols, fmIndexSuffixArrayExtra), 8),
+		)
 	}
 	suffixArrayPeak := meta.SaturatingAdd(shared, suffixArrayScratch)
 

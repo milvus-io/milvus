@@ -337,7 +337,8 @@ FmIndexLoader::Load(milvus::OpContext* context, const IndexCacheConfig& cache) {
 ReaderCaps
 FmIndexLoader::DeriveCaps(const Config& index_meta) {
     static_cast<void>(ParseRuntimeParams(index_meta));
-    return ReaderCaps{.pattern_match = true};
+    return ReaderCaps{.pattern_match = true,
+                      .condition_tree_candidates = true};
 }
 
 IndexLoadPlan

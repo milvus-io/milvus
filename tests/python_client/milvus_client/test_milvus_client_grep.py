@@ -385,6 +385,83 @@ class TestMilvusClientGrep(TestMilvusClientV2Base):
 
     @pytest.mark.tags(CaseLabel.L1)
     @pytest.mark.parametrize("text_type", [DataType.VARCHAR, DataType.TEXT])
+    def test_grep_sealed_fmindex_matches_scan(self, text_type):
+        """Loaded FMINDEX and raw sealed collections return identical rows/details."""
+        client = self._client()
+        indexed = self._create(client, text_type)
+        raw = self._create(client, text_type)
+        # Keep rows padded so default fmindexCostRatio=0.001 accelerates rare/CJK/absent
+        # patterns through FMINDEX while declining high-frequency tokens to scan, and
+        # exceed the 256-row VARCHAR prefix budget so FMINDEX is queried on sealed segments.
+        pad = "ordinary log payload " + "pad_" * 20
+        special = {
+            300: None,
+            301: "",
+            302: "中文\nrare_timeout rare_timeout\nsecond rare_timeout\r\n",
+            303: "RARE_TIMEOUT mixed case ERROR_RARE error_rare",
+            304: "rare_timeout",
+            305: "prerare_timeoutpost",
+            306: "warning_rare then rare_timeout",
+            307: "rare_timeout then warning_rare",
+            308: "中",
+            309: "ab",
+            310: ("x" * 70000 + "\nrare_timeout") if text_type == DataType.TEXT else ("x" * 4096 + "\nrare_timeout"),
+        }
+        rows = [
+            self._row(pk, special.get(pk, f"{pad} row_{pk}"), pk)
+            for pk in range(2048)
+        ]
+        for name in (indexed, raw):
+            self.release_collection(client, name)
+        fmindex = client.prepare_index_params()
+        fmindex.add_index(
+            field_name="text",
+            index_name="text_fmindex",
+            index_type="FMINDEX",
+            params={"fm_sa_sample_rate": 8, "fm_block_bytes": 64},
+        )
+        self.create_index(client, indexed, fmindex)
+        for name in (indexed, raw):
+            self.insert(client, name, rows)
+            self.flush(client, name)
+        assert self.wait_for_index_ready(client, indexed, "text_fmindex", timeout=180)
+        info, _ = self.describe_index(client, indexed, "text_fmindex")
+        assert info["index_type"] == "FMINDEX", info
+        assert info["indexed_rows"] == len(rows), info
+        assert info["pending_index_rows"] == 0, info
+        for name in (indexed, raw):
+            self.load_collection(client, name)
+
+        cases = [
+            ("-F -e rare_timeout", "revision >= 0", 2048, 0),
+            ("-i -e error_rare", "revision >= 0", 2048, 0),
+            ("-w -e rare_timeout", "revision >= 0", 2048, 0),
+            ("-x -e rare_timeout", "revision >= 0", 2048, 0),
+            ('-e "rare_timeout.*warning_rare"', "revision >= 0", 2048, 0),
+            ("-e rare_timeout -e warning_rare", "revision >= 0", 2048, 0),
+            ("-F -e 中", "revision >= 0", 2048, 0),
+            ("-F -e ab", "revision >= 0", 2048, 0),
+            ("-c -F -e rare_timeout", "revision >= 0", 2048, 0),
+            ("-l -F -e rare_timeout", "revision >= 0", 2048, 0),
+            ("-C 1 -F -e rare_timeout", "revision >= 0", 2048, 0),
+            ("-F -e rare_timeout", "revision >= 303", 2, 1),
+            ("-F -e absent_needle", "revision >= 0", 2048, 0),
+            ("-F -e ordinary", "revision >= 0", 20, 0),
+        ]
+        for arguments, expression, limit, offset in cases:
+            options = {"arguments": arguments, "filter": expression, "limit": limit, "offset": offset}
+            baseline = self._query(client, raw, **options)
+            actual = self._query(client, indexed, **options)
+            assert list(actual) == list(baseline), (text_type, options)
+            if arguments == "-F -e rare_timeout" and expression == "revision >= 0":
+                self._assert_rows(actual, rows, pattern="rare_timeout", limit=limit, offset=offset)
+            elif arguments == "-F -e absent_needle":
+                assert actual == [], (text_type, options)
+            else:
+                assert baseline, (text_type, options)
+
+    @pytest.mark.tags(CaseLabel.L1)
+    @pytest.mark.parametrize("text_type", [DataType.VARCHAR, DataType.TEXT])
     @pytest.mark.parametrize("string_pk", [False, True])
     def test_grep_projection_and_paging(self, text_type, string_pk):
         """Check all projected fields and decoded JSON with Strong consistency."""
