@@ -294,7 +294,11 @@ func (dr *DeleteRunner) Init(ctx context.Context) error {
 	colTimezone := dql.GetColTimezone(colInfo)
 	// Count the user's filter before the rewriter changes it.
 	var exprFeatures featureusage.FeatureSet
-	visitorArgs := &planparserv2.ParserVisitorArgs{Timezone: colTimezone, OnParsedExpr: dql.ExprFeatureObserver(&exprFeatures)}
+	visitorArgs := &planparserv2.ParserVisitorArgs{
+		Timezone:                      colTimezone,
+		OnParsedExpr:                  dql.ExprFeatureObserver(&exprFeatures),
+		DisallowApproximateMembership: true,
+	}
 
 	parseDeletePlan := func(expr string) (*planpb.PlanNode, error) {
 		start := time.Now()
