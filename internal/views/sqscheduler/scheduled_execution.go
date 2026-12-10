@@ -27,15 +27,14 @@ func newStageRequest(ctx context.Context, op string, count int) *stageRequest {
 	return r
 }
 
-// The input has already passed native plan preparation. FilterOnly skips refine
-// and reranking, so it needs no Go plan decode here.
+// The input has already passed native plan preparation.
 func (s *scheduledSearch) prepare() {
 	req := s.req
+	var plan planpb.PlanNode
+	if err := proto.Unmarshal(req.Req.SerializedExprPlan, &plan); err != nil {
+		return
+	}
 	if !req.GetFilterOnly() {
-		var plan planpb.PlanNode
-		if err := proto.Unmarshal(req.Req.SerializedExprPlan, &plan); err != nil {
-			return
-		}
 		info := plan.GetVectorAnns().GetQueryInfo()
 		s.deferRefine = len(s.reads.Segments) > 1 && info.GetSearchTopkRatio() > 0 && info.GetRefineTopkRatio() > 0
 		// Iterator V2 requires NQ=1. Strict grouping uses different controls at NQ=1.
@@ -45,6 +44,11 @@ func (s *scheduledSearch) prepare() {
 		if len(plan.GetQuerynodeFunctionChains()) > 0 {
 			return
 		}
+	}
+	// Keep explain requests isolated so concurrent callers do not share a
+	// physical scan or pollute each other's counters.
+	if plan.GetPlanOptions().GetExplainLevel() != planpb.ExplainLevel_ExplainLevelNone {
+		return
 	}
 	if req.Req.Nq >= paramtable.Get().QueryNodeCfg.MaxGroupNQ.GetAsInt64() {
 		return

@@ -40,14 +40,13 @@ namespace exec {
 
 void
 PhyBinaryArithOpEvalRangeExpr::Eval(EvalCtx& context, VectorPtr& result) {
-    WaitPrefetch();
+    auto* input = context.get_offset_input();
+    auto eval_guard =
+        PrepareLeafEval(context, /*bind_offset_before_wait=*/false);
     tracer::AutoSpan span(
         "PhyBinaryArithOpEvalRangeExpr::Eval", tracer::GetRootSpan(), true);
     span.SetAttribute("data_type", static_cast<int>(expr_->column_.data_type_));
     span.SetAttribute("op_type", static_cast<int>(expr_->op_type_));
-
-    auto input = context.get_offset_input();
-    SetHasOffsetInput((input != nullptr));
     auto data_type = expr_->column_.data_type_;
     const bool is_nested_array =
         data_type == DataType::ARRAY &&
@@ -1359,6 +1358,7 @@ PhyBinaryArithOpEvalRangeExpr::ExecArrayLength(OffsetVector* input) {
                     }
                 });
             AssertInfo(i == real_batch_size, "incomplete ARRAY length result");
+            RecordRawScan(real_batch_size);
             if (!has_offset_input_)
                 MoveCursorForData();
             return res_vec;

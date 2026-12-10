@@ -100,6 +100,9 @@ class PhyExistsFilterExpr : public SegmentExpr {
         return true;
     }
 
+    IndexRequirementResult
+    GetIndexRequirement() const override;
+
     void
     DetermineExecPath() override;
 

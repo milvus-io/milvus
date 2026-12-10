@@ -40,12 +40,11 @@ namespace exec {
 
 void
 PhyNullExpr::Eval(EvalCtx& context, VectorPtr& result) {
-    WaitPrefetch();
+    auto* input = context.get_offset_input();
+    auto eval_guard =
+        PrepareLeafEval(context, /*bind_offset_before_wait=*/false);
     tracer::AutoSpan span("PhyNullExpr::Eval", tracer::GetRootSpan(), true);
     span.SetAttribute("data_type", static_cast<int>(expr_->column_.data_type_));
-
-    auto input = context.get_offset_input();
-    SetHasOffsetInput(input != nullptr);
     if (expr_->column_.element_level_) {
         result = ExecElementLevelNull(input);
         return;
@@ -119,23 +118,45 @@ PhyNullExpr::Eval(EvalCtx& context, VectorPtr& result) {
     }
 }
 
-void
-PhyNullExpr::DetermineExecPath() {
+IndexRequirementResult
+PhyNullExpr::GetIndexRequirement() const {
     // Element validity is read from raw data; a field without null elements
-    // is not read at all.
-    if (expr_->column_.element_level_ ||
-        IsVectorDataType(expr_->column_.data_type_)) {
-        exec_path_ = ExprExecPath::RawData;
-        return;
+    // is not read at all. ARRAY stays on raw data so legacy pre-3.0 BITMAP /
+    // HYBRID array artifacts without a validity sidecar (where RebuildValidity
+    // cannot distinguish empty [] from NULL) keep existing raw-data semantics.
+    const bool schema_not_nullable = expr_->column_.element_level_
+                                         ? !is_element_nullable_
+                                         : !expr_->column_.nullable_;
+    if (schema_not_nullable || expr_->column_.element_level_ ||
+        IsVectorDataType(expr_->column_.data_type_) ||
+        expr_->column_.data_type_ == DataType::JSON ||
+        expr_->column_.data_type_ == DataType::ARRAY) {
+        return IndexRequirementResult::Declined(
+            DeclineReason::CapabilityMismatch);
     }
 
     auto req = MakeIndexRequirement(RequiredReader::Null);
     req.value_type = expr_->column_.data_type_;
-    SelectAndCreateIndexReader(req);
-    if (SelectedIndexIsNested()) {
-        ClearSelectedIndex();
+    return req;
+}
+
+void
+PhyNullExpr::DetermineExecPath() {
+    const bool schema_not_nullable = expr_->column_.element_level_
+                                         ? !is_element_nullable_
+                                         : !expr_->column_.nullable_;
+    if (schema_not_nullable) {
+        SetSchemaNotNullable();
         exec_path_ = ExprExecPath::RawData;
+        return;
     }
+    auto req = GetIndexRequirement();
+    if (!req.has_value()) {
+        decline_reason_ = req.decline_reason;
+        exec_path_ = ExprExecPath::RawData;
+        return;
+    }
+    SelectAndCreateIndexReader(*req);
 }
 
 void
@@ -162,6 +183,10 @@ PhyNullExpr::CanExecuteAllAtOnce() const {
     if (expr_->column_.element_level_ ||
         IsOrdinaryVectorDataType(expr_->column_.data_type_)) {
         return false;
+    }
+    if (!expr_->column_.nullable_) {
+        EnsureExecPathDetermined();
+        return true;
     }
     return SegmentExpr::CanExecuteAllAtOnce();
 }
@@ -218,6 +243,7 @@ PhyNullExpr::ExecVectorNull(OffsetVector* input) {
                                                offsets.data(),
                                                offsets.size(),
                                                TargetBitmapView(valid_res));
+        RecordRawScan(static_cast<int64_t>(offsets.size()));
         return BuildNullResult(std::move(valid_res));
     }
 
@@ -229,6 +255,7 @@ PhyNullExpr::ExecVectorNull(OffsetVector* input) {
                                          current_data_global_pos_,
                                          batch_size,
                                          TargetBitmapView(valid_res));
+    RecordRawScan(batch_size);
     current_data_global_pos_ += batch_size;
     return BuildNullResult(std::move(valid_res));
 }

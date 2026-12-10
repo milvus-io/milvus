@@ -240,12 +240,14 @@ func (t *SearchTask) canMerge(other *SearchTask) bool {
 	}
 	// Plans are identical, so checking one is sufficient. Keep function-chain
 	// failures scoped to the original request instead of propagating them to
-	// every request in a merged task through Done.
+	// every request in a merged task through Done, and keep explain requests
+	// isolated so concurrent callers do not pollute each other's counters.
 	plan := &planpb.PlanNode{}
 	if err := proto.Unmarshal(t.req.GetReq().GetSerializedExprPlan(), plan); err != nil {
 		return false
 	}
-	if len(plan.GetQuerynodeFunctionChains()) > 0 {
+	if len(plan.GetQuerynodeFunctionChains()) > 0 ||
+		plan.GetPlanOptions().GetExplainLevel() != planpb.ExplainLevel_ExplainLevelNone {
 		return false
 	}
 

@@ -458,12 +458,15 @@ func workerReadContext(ctx context.Context) context.Context {
 // executeSearchSubTasks is a helper that encapsulates the common pattern of
 // organizeSubTask + executeSubTasks for search operations.
 // Used by both normal search and two-stage search to reduce code duplication.
+// If onResult is non-nil, it is invoked for each successful subtask response
+// with the exact subtask request (preserving DataScope and TargetID).
 func (sd *shardDelegator) executeSearchSubTasks(
 	ctx context.Context,
 	req *querypb.SearchRequest,
 	sealed []SnapshotItem,
 	growing []SegmentEntry,
 	sealedRowCount map[int64]int64,
+	onResult func(req *querypb.SearchRequest, resp *internalpb.SearchResults),
 ) ([]*internalpb.SearchResults, error) {
 	log := sd.getLogger(ctx)
 	tasks, err := organizeSubTask(ctx, req, sealed, growing, sd, true, sd.modifySearchRequest)
@@ -478,6 +481,9 @@ func (sd *shardDelegator) executeSearchSubTasks(
 			resp, err := worker.SearchSegments(ctx, req)
 			if grpcclient.IsServerIDMismatchErr(err) && req.GetScope() == querypb.DataScope_Historical {
 				sd.distribution.MarkOfflineSegments(req.GetReq().GetBase().GetTargetID(), req.GetSegmentIDs())
+			}
+			if onResult != nil && err == nil && resp != nil && resp.GetStatus().GetErrorCode() == commonpb.ErrorCode_Success {
+				onResult(req, resp)
 			}
 			return resp, err
 		}, "Search", log)
@@ -570,7 +576,7 @@ func (sd *shardDelegator) search(ctx context.Context, req *querypb.SearchRequest
 		mlog.Warn(ctx, "failed to optimize search params", mlog.Err(err))
 		return nil, err
 	}
-	results, err := sd.executeSearchSubTasks(ctx, req, sealed, growing, sealedRowCount)
+	results, err := sd.executeSearchSubTasks(ctx, req, sealed, growing, sealedRowCount, nil)
 	if err != nil {
 		return nil, err
 	}

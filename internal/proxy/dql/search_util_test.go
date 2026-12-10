@@ -564,3 +564,14 @@ func TestSearchIteratorV2CursorRoundTrip(t *testing.T) {
 		assert.False(t, typeutil.CompareSearchResultTieKey(a, 1, b, 1)) // (10,0) > (5,3)
 	})
 }
+
+func TestIsIterativeFilterSearch(t *testing.T) {
+	assert.True(t, isIterativeFilterSearch(iterativeFilterKey, ""))
+	assert.True(t, isIterativeFilterSearch(iterativeFilterKey, `{"hints": "disable"}`))
+	assert.False(t, isIterativeFilterSearch("disable", `{"hints": "iterative_filter"}`))
+	assert.True(t, isIterativeFilterSearch("", `{"hints": "iterative_filter"}`))
+	assert.False(t, isIterativeFilterSearch("", `{"hints": "iterative_filter_v2"}`))
+	assert.False(t, isIterativeFilterSearch("", `{"hints": ["iterative_filter"]}`))
+	assert.False(t, isIterativeFilterSearch("", `{"tag": "iterative_filter"}`))
+	assert.False(t, isIterativeFilterSearch("", ""))
+}

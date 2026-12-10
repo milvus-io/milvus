@@ -204,6 +204,23 @@ class PhyCompareFilterExpr : public Expr {
     Eval(EvalCtx& context, VectorPtr& result) override;
 
     void
+    CollectIndexAccesses(std::vector<IndexAccess>& out) const override {
+        if (index_hints_ != nullptr && !index_hints_->empty()) {
+            out.push_back(IndexAccess{
+                .field_id = left_field_,
+                .is_json = expr_->left_data_type_ == DataType::JSON,
+                .selector_checked = false,
+            });
+            out.push_back(IndexAccess{
+                .field_id = right_field_,
+                .is_json = expr_->right_data_type_ == DataType::JSON,
+                .selector_checked = false,
+            });
+        }
+        Expr::CollectIndexAccesses(out);
+    }
+
+    void
     SetSnapshot(const segcore::SegmentReadSnapshot* snapshot) override {
         snapshot_ = snapshot;
     }
@@ -541,6 +558,11 @@ class PhyCompareFilterExpr : public Expr {
     VectorPtr
     ExecCompareRightType(EvalCtx& context);
 
+    void
+    RecordCompareExplain(bool left_used_index,
+                         bool right_used_index,
+                         int64_t batch_rows);
+
  private:
     const FieldId left_field_;
     const FieldId right_field_;
@@ -552,6 +574,9 @@ class PhyCompareFilterExpr : public Expr {
     const int64_t active_count_;
     const segcore::SegmentReadSnapshot* snapshot_{nullptr};
     int64_t batch_size_;
+    bool explain_recorded_{false};
+    IndexDecision left_explain_;
+    IndexDecision right_explain_;
     std::shared_ptr<const milvus::expr::CompareExpr> expr_;
     ValueLookupSource left_value_lookup_;
     ValueLookupSource right_value_lookup_;

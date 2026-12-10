@@ -41,14 +41,19 @@ CopyScoresToBuffers(const std::vector<std::optional<float>>& scores,
 
 std::unique_ptr<exec::ExprSet>
 BuildFilterExprSet(const expr::TypedExprPtr& filter,
-                   exec::ExecContext* exec_context) {
+                   exec::ExecContext* scorer_exec_ctx) {
     std::vector<expr::TypedExprPtr> filters;
     filters.emplace_back(filter);
     // Boost scoring reads only the data bits of the filter output — an
     // UNKNOWN (NULL) row never receives a boost, exactly like FALSE — so
     // the consumer is null-rejecting, same as PhyIterativeFilterNode.
-    return std::make_unique<exec::ExprSet>(
-        filters, exec_context, /*null_rejecting=*/true);
+    // Scorer filters are not query filter predicates, so they never inherit
+    // query-level index_hints or strict hint enforcement.
+    return std::make_unique<exec::ExprSet>(filters,
+                                           scorer_exec_ctx,
+                                           /*null_rejecting=*/true,
+                                           exec::ExprScope::Row,
+                                           /*apply_index_hints=*/false);
 }
 
 bool
@@ -86,7 +91,9 @@ ComputeNonNativeFilterBitset(exec::ExecContext* exec_context,
     if (!filter) {
         return std::nullopt;
     }
-    auto expr_set = BuildFilterExprSet(filter, exec_context);
+    exec::ExecContext scorer_exec_ctx(exec_context->get_query_context());
+    scorer_exec_ctx.set_explain(nullptr);
+    auto expr_set = BuildFilterExprSet(filter, &scorer_exec_ctx);
     if (AllSupportOffsetInput(*expr_set)) {
         // Native filter: no whole-segment bitset, but hand the compiled
         // expressions back so per-chunk scoring does not rebuild them.
@@ -95,7 +102,7 @@ ComputeNonNativeFilterBitset(exec::ExecContext* exec_context,
         }
         return std::nullopt;
     }
-    auto bitset = EvalFilterOverAllBatches(exec_context, *expr_set);
+    auto bitset = EvalFilterOverAllBatches(&scorer_exec_ctx, *expr_set);
     // The non-native path is fully answered by the bitset; the expressions
     // have been advanced to the end of the segment and must not be reused.
     if (out_expr_set != nullptr) {
@@ -136,15 +143,18 @@ ComputeScorerScores(exec::ExecContext* exec_context,
         return;
     }
 
+    exec::ExecContext scorer_exec_ctx(exec_context->get_query_context());
+    scorer_exec_ctx.set_explain(nullptr);
+
     std::unique_ptr<exec::ExprSet> owned_expr_set;
     if (prepared_expr_set == nullptr) {
-        owned_expr_set = BuildFilterExprSet(filter, exec_context);
+        owned_expr_set = BuildFilterExprSet(filter, &scorer_exec_ctx);
         prepared_expr_set = owned_expr_set.get();
     }
     auto& expr_set = prepared_expr_set;
     if (AllSupportOffsetInput(*expr_set)) {
         std::vector<VectorPtr> results;
-        exec::EvalCtx eval_ctx(exec_context);
+        exec::EvalCtx eval_ctx(&scorer_exec_ctx);
         eval_ctx.set_offset_input(&offsets);
         expr_set->Eval(0, 1, true, eval_ctx, results);
 
@@ -173,7 +183,7 @@ ComputeScorerScores(exec::ExecContext* exec_context,
                             bitsetview,
                             output_scores);
     } else {
-        auto bitset = EvalFilterOverAllBatches(exec_context, *expr_set);
+        auto bitset = EvalFilterOverAllBatches(&scorer_exec_ctx, *expr_set);
         scorer->batch_score(
             op_context, segment, function_mode, offsets, bitset, output_scores);
     }

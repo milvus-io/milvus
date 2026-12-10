@@ -25,6 +25,7 @@ namespace exec {
 
 void
 PhyAlwaysTrueExpr::Eval(EvalCtx& context, VectorPtr& result) {
+    RecordExplainDecision();
     auto input = context.get_offset_input();
     has_offset_input_ = (input != nullptr);
     const int64_t batch_size =

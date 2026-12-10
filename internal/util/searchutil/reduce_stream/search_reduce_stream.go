@@ -25,9 +25,11 @@ import (
 
 	commonpb "github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/util/explain"
 	"github.com/milvus-io/milvus/internal/util/queryutil"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/explainpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/fastpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -308,6 +310,7 @@ func SplitSearchResult(result *internalpb.SearchResults, chunkBytes int) ([]*int
 	first.ScannedTotalBytes = result.GetScannedTotalBytes()
 	first.FeatureBits = result.GetFeatureBits()
 	first.FilterValidCounts = append([]int64(nil), result.GetFilterValidCounts()...)
+	first.Explain = result.GetExplain()
 	first.ResultData.AllSearchCount = data.GetAllSearchCount()
 	return chunks, nil
 }
@@ -324,23 +327,24 @@ type OrderedReduceStream struct {
 	childStreams *reduce.ChildStreams[*internalpb.SearchResults] // Receives and closes child streams.
 	childBuffers []orderedChildBuffer                            // Holds each child's current Chunk and Unit cursor.
 
-	nq                 int64                     // Number of query vectors in the request.
-	topK               int64                     // Requested candidate window, or group count for Search Group By.
-	chunkBytes         int                       // Reducible-payload byte threshold for output Chunks.
-	metricType         string                    // Search metric carried by child and output Chunks.
-	currentQuery       int64                     // Query vector currently being reduced.
-	emittedPerQuery    []int64                   // Number of Units emitted for each query vector.
-	seenPKs            map[any]struct{}          // Per-vchannel Search: deduplicate PKs, including element indexes when present.
-	groupByFieldIDs    []int64                   // Search Group By: field IDs identifying a group.
-	groupSize          int64                     // Search Group By: maximum accepted members per group.
-	groupOffset        int64                     // Search Group By: number of leading groups skipped.
-	groups             map[uint64][]*searchGroup // Search Group By: accepted and skipped groups for the current vector.
-	groupCount         int64                     // Search Group By: number of groups encountered for the current vector.
-	preserveCandidates bool                      // Forward all vchannel candidates in order for Hybrid Group By fusion.
-	isTopKReduce       bool                      // OR of the IsTopkReduce flags received from children.
-	isRecallEval       bool                      // OR of the IsRecallEvaluation flags received from children.
-	metadata           *internalpb.SearchResults // Metadata accumulated from child Chunks.
-	metadataEmitted    bool                      // Metadata has already been attached to an output Chunk.
+	nq                 int64                         // Number of query vectors in the request.
+	topK               int64                         // Requested candidate window, or group count for Search Group By.
+	chunkBytes         int                           // Reducible-payload byte threshold for output Chunks.
+	metricType         string                        // Search metric carried by child and output Chunks.
+	currentQuery       int64                         // Query vector currently being reduced.
+	emittedPerQuery    []int64                       // Number of Units emitted for each query vector.
+	seenPKs            map[any]struct{}              // Per-vchannel Search: deduplicate PKs, including element indexes when present.
+	groupByFieldIDs    []int64                       // Search Group By: field IDs identifying a group.
+	groupSize          int64                         // Search Group By: maximum accepted members per group.
+	groupOffset        int64                         // Search Group By: number of leading groups skipped.
+	groups             map[uint64][]*searchGroup     // Search Group By: accepted and skipped groups for the current vector.
+	groupCount         int64                         // Search Group By: number of groups encountered for the current vector.
+	preserveCandidates bool                          // Forward all vchannel candidates in order for Hybrid Group By fusion.
+	isTopKReduce       bool                          // OR of the IsTopkReduce flags received from children.
+	isRecallEval       bool                          // OR of the IsRecallEvaluation flags received from children.
+	metadata           *internalpb.SearchResults     // Metadata accumulated from child Chunks.
+	explains           []*explainpb.ExecutionExplain // Per-child explain payloads merged once on metadata emission.
+	metadataEmitted    bool                          // Metadata has already been attached to an output Chunk.
 
 	closed   bool  // Child streams have been closed and buffers released.
 	finished bool  // Reduction reached EOF; subsequent Recv calls return EOF.
@@ -608,6 +612,9 @@ func (s *OrderedReduceStream) acceptMetadata(chunk *internalpb.SearchResults, da
 	s.metadata.ScannedRemoteBytes += chunk.GetScannedRemoteBytes()
 	s.metadata.ScannedTotalBytes += chunk.GetScannedTotalBytes()
 	s.metadata.FeatureBits |= chunk.GetFeatureBits()
+	if exp := chunk.GetExplain(); exp != nil {
+		s.explains = append(s.explains, exp)
+	}
 	s.metadata.ResultData.AllSearchCount += data.GetAllSearchCount()
 }
 
@@ -813,9 +820,18 @@ func (s *OrderedReduceStream) attachMetadata(chunk *internalpb.SearchResults) {
 	chunk.ScannedTotalBytes = s.metadata.GetScannedTotalBytes()
 	chunk.FeatureBits = s.metadata.GetFeatureBits()
 	chunk.FilterValidCounts = append([]int64(nil), s.metadata.GetFilterValidCounts()...)
+	switch len(s.explains) {
+	case 0:
+		chunk.Explain = nil
+	case 1:
+		chunk.Explain = s.explains[0]
+	default:
+		chunk.Explain = explain.Merge(s.explains...)
+	}
 	chunk.ResultData.AllSearchCount = s.metadata.GetResultData().GetAllSearchCount()
 	s.metadataEmitted = true
 	s.metadata = nil
+	s.explains = nil
 }
 
 func buildSearchChunk(
@@ -943,6 +959,7 @@ func (s *OrderedReduceStream) closeChildren() error {
 		s.childBuffers[i] = orderedChildBuffer{}
 	}
 	s.metadata = nil
+	s.explains = nil
 	s.seenPKs = nil
 	s.groups = nil
 	return s.closeErr

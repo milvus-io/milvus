@@ -13,6 +13,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
+	"github.com/milvus-io/milvus/pkg/v3/proto/explainpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -209,6 +210,48 @@ func TestIsEmptySuccessfulQueryResponsePreservesAccounting(t *testing.T) {
 	require.Equal(t, uint64((1<<1)|(1<<3)), results[0].GetFeatureBits())
 	require.EqualValues(t, 12, results[0].GetScannedRemoteBytes())
 	require.EqualValues(t, 60, results[0].GetScannedTotalBytes())
+}
+
+func TestReduceLegacyShardSearchExplainNoDoubleCountWithEmptyWorker(t *testing.T) {
+	paramtable.Init()
+	req := &internalpb.SearchRequest{Nq: 1, Topk: 3, MetricType: "IP"}
+	data := &schemapb.SearchResultData{
+		NumQueries: 1,
+		TopK:       3,
+		Topks:      []int64{1},
+		Ids:        shardTestIDs(1),
+		Scores:     []float32{0.9},
+	}
+	hitWorker := &internalpb.SearchResults{
+		Status:     merr.Success(),
+		NumQueries: 1,
+		TopK:       3,
+		MetricType: "IP",
+		ResultData: data,
+		Explain: &explainpb.ExecutionExplain{
+			Group: &explainpb.ExplainSegmentGroup{
+				Segments:       1,
+				SealedSegments: 1,
+				RowsTotal:      100,
+			},
+		},
+	}
+	emptyWorker := &internalpb.SearchResults{
+		Status: merr.Success(),
+		Explain: &explainpb.ExecutionExplain{
+			Group: &explainpb.ExplainSegmentGroup{
+				Segments:        1,
+				GrowingSegments: 1,
+				RowsTotal:       80,
+			},
+		},
+	}
+
+	result, err := reduceLegacyShardSearch(t.Context(), req, []*internalpb.SearchResults{hitWorker, emptyWorker})
+	require.NoError(t, err)
+	require.NotNil(t, result.GetExplain())
+	require.Equal(t, int64(2), result.GetExplain().GetGroup().GetSegments())
+	require.Equal(t, int64(180), result.GetExplain().GetGroup().GetRowsTotal())
 }
 
 func TestLegacyExplicitMVCCSurvivesShardRetry(t *testing.T) {
