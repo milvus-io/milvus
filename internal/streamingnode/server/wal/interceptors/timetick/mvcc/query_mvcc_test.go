@@ -4,6 +4,7 @@ import (
 	"context"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -340,4 +341,34 @@ func TestPureUpsertPublishesOnlyGrowing(t *testing.T) {
 	actual, ready := cm.Snapshot("v", 20)
 	require.True(t, ready)
 	require.Equal(t, QueryVChannelMVCC{20, 10}, actual)
+}
+
+func TestWaitSnapshotTargetedPublication(t *testing.T) {
+	cm := NewQueryMVCCManager(5)
+	cm.ApplyRecoveryBarrier("v", 5)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	const readers = 128
+	near, far := make(chan error, readers), make(chan error, readers)
+	func() {
+		cm.mu.Lock()
+		defer cm.mu.Unlock()
+		for range readers {
+			go func() { _, err := cm.WaitSnapshot(ctx, "v", 20); near <- err }()
+			go func() { _, err := cm.WaitSnapshot(ctx, "v", 40); far <- err }()
+		}
+		require.Eventually(t, func() bool { return cm.throughNotifier.WaiterCount() == 2*readers }, time.Second, time.Millisecond)
+	}()
+	for tick := uint64(6); tick <= 20; tick++ {
+		cm.Publish(nil, tick, []string{"v"})
+	}
+	for range readers {
+		require.NoError(t, <-near)
+	}
+	require.EqualValues(t, readers, cm.throughNotifier.WaiterCount())
+	cm.ApplyRecoveryBarrier("v", 40)
+	for range readers {
+		require.NoError(t, <-far)
+	}
+	require.Zero(t, cm.throughNotifier.WaiterCount())
 }
