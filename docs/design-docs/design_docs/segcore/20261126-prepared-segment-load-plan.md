@@ -4,7 +4,7 @@ Status: Design and implementation draft. Date: 2026-11-26.
 
 ## Scope
 
-C++ uses the LoadDiff that will actually execute to estimate the additional peak resources needed to load a sealed segment and its final resource footprint. Go continues to own load scheduling, resource reservations, admission, GPU memory checks, and the final serving state.
+C++ uses the LoadDiff that will actually execute to estimate the additional peak resources needed to load a sealed segment. Go continues to own load scheduling, resource reservations, admission, GPU memory checks, and the final serving state.
 
 Go SegmentLoadPacer owns capacity admission and in-flight resource summaries. This phase adds no inflight-byte limit, task queue, timeout policy, or QueryView scheduling change. It preserves the existing memory measurement (RSS minus shared mappings), disk thresholds, GPU checks and tiered-eviction reservation policy.
 
@@ -16,7 +16,7 @@ Go creates an unpublished segment / pins an existing segment
       Capture metadata and state identity
       Read planning metadata
       Build LoadDiff
-      Estimate loading and loaded resources from the load operations
+      Estimate added resources and loading overhead from the load operations
   ← Plan handle + memory/disk estimates
 Go adds ancillary costs and GPU requirements
   → SegmentLoadPacer aggregates immutable summaries and checks capacity
@@ -34,7 +34,7 @@ Preparation and estimation form one logical operation. The Go wrapper may implem
 - `loading`: The additional peak resources that executing the plan may require beyond resources already present, including new resources and temporary buffers. When replacing an index, its old resources cannot be deducted before they are released.
 - `NativeAdded`: New native resources retained by this execution, including replacement allocations and deferred-column metadata. Old resources are not subtracted, and untouched projections contribute nothing. This excludes timestamp/interim allowances and Go ancillary estimates.
 - `NativeOverhead`: The native temporary peak above those new allocations. Private allocations remain additive; worker-owned scratch uses the existing byte/slot/worker limits. The sum of these two values is the native loading reservation, before Go policy.
-- `loaded`: The estimated final footprint of the target segment. This is not a second reservation and must not simply be added to `loading`.
+- Plans do not calculate the whole target segment's final footprint. Callers that need that estimate use the separate stateless estimation API.
 - These values are estimates derived from current metadata and runtime configuration, not measured RSS. They do not guarantee coverage of unknown allocations inside plugins.
 - Go may apply an admission ratio using existing policy; this phase adds no configuration. A ratio below 1 represents overcommit and cannot be described as a hard upper bound.
 - C++ estimates field/index concurrency, mmap usage, and streaming scratch budgets within a segment. Pacer aggregates copied native profiles across active admissions, applying those shared scratch limits once while retaining additive private costs.
@@ -170,7 +170,7 @@ Native preparation is queued at HIGH priority on the existing load CPU executor;
 
 A lazy projection in LoadDiff alone is not a guarantee of deferred payload reads. Preparation resolves effective warmup using the same helper as execution and records exact internal V3 projections that can defer payload reads. Execution preserves those decisions across warmup, lazy-load, and local-format configuration changes; subsequent queries materialize the lazy column with warmup disabled.
 
-Only these prepared deferred projections omit payload costs from `loading`. They retain a metadata/proxy allowance (including schema metadata), rather than reporting zero memory. Vortex, struct-array offset construction, pending text/interim index builds, and unresolved projections remain conservatively charged. Async warmup and index loading retain their existing estimates and budget lifetime; this change does not extend reservations to asynchronous completion. `loaded` retains the target-footprint definition above.
+Only these prepared deferred projections omit payload costs from `loading`. They retain a metadata/proxy allowance (including schema metadata), rather than reporting zero memory. Vortex, struct-array offset construction, pending text/interim index builds, and unresolved projections remain conservatively charged. Async warmup and index loading retain their existing estimates and budget lifetime; this change does not extend reservations to asynchronous completion.
 
 When supplied size metadata cannot identify a column group, field membership is used when available. Unmatched projections share one whole-input fallback instead of each copying every supplied binlog.
 

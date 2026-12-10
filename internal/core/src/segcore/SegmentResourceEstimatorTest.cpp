@@ -124,7 +124,7 @@ TEST_F(SegmentResourceEstimatorTest,
               std::numeric_limits<uint64_t>::max());
 }
 
-TEST_F(SegmentResourceEstimatorTest, EmptyDiffKeepsFinalButHasNoLoadingCost) {
+TEST_F(SegmentResourceEstimatorTest, EmptyDiffHasNoLoadingCost) {
     proto::cgo::BatchLoadResourceRequest request;
     auto* input = AddFieldSegment(request, proto::schema::Int64, 1000);
     input->mutable_schema()->mutable_fields(0)->set_name("pk");
@@ -140,7 +140,6 @@ TEST_F(SegmentResourceEstimatorTest, EmptyDiffKeepsFinalButHasNoLoadingCost) {
     EXPECT_EQ(profile.added_disk_bytes, 0);
     EXPECT_EQ(estimate.max_memory_bytes(), 0);
     EXPECT_EQ(estimate.max_disk_bytes(), 0);
-    EXPECT_EQ(estimate.final_memory_bytes(), 1000);
 }
 
 TEST_F(SegmentResourceEstimatorTest, DiffUsesCapturedSchemaAndMmap) {
@@ -270,7 +269,6 @@ TEST_F(SegmentResourceEstimatorTest, BM25SkippingUsesCapturedFunctionIdentity) {
                 std::vector<FieldId>{FieldId(100)}, binlog);
             const auto plan =
                 EstimateLoadDiffResources(request, target, diff, layout);
-            EXPECT_EQ(plan.resources.final_memory_bytes(), expected);
             // Explicit diff projections are never skipped a second time.
             EXPECT_EQ(plan.added_memory_bytes, 4096);
         }
@@ -381,7 +379,6 @@ TEST_F(SegmentResourceEstimatorTest, DiffLoadsOnlyChangedBinlogProjection) {
     EXPECT_EQ(profile.added_memory_bytes, 1000);
     EXPECT_EQ(profile.added_disk_bytes, 0);
     EXPECT_EQ(estimate.max_memory_bytes(), 2000);
-    EXPECT_EQ(estimate.final_memory_bytes(), 10000);
 }
 
 TEST_F(SegmentResourceEstimatorTest, SinglePlanCapsScratchButNotNewResources) {
@@ -511,8 +508,7 @@ TEST_F(SegmentResourceEstimatorTest,
                 EXPECT_GT(lazy.max_memory_bytes(), 0);
                 EXPECT_LT(lazy.max_memory_bytes(), 1 << 20);
                 EXPECT_EQ(lazy.max_disk_bytes(), 0);
-                EXPECT_EQ(lazy.final_memory_bytes(), full.final_memory_bytes());
-                EXPECT_EQ(lazy.final_disk_bytes(), full.final_disk_bytes());
+                EXPECT_LT(lazy.max_memory_bytes(), full.max_memory_bytes());
             }
         }
     }
@@ -739,7 +735,7 @@ TEST_F(SegmentResourceEstimatorTest,
     }
 }
 
-TEST_F(SegmentResourceEstimatorTest, BulkDefaultsReplaceFirstAndAppendMissing) {
+TEST_F(SegmentResourceEstimatorTest, BulkDefaultsIgnoreSuppliedFieldSizes) {
     constexpr int count = 512;
     proto::cgo::BatchLoadResourceRequest request;
     auto* input = AddFieldSegment(request, proto::schema::Int64, 0);
@@ -776,9 +772,6 @@ TEST_F(SegmentResourceEstimatorTest, BulkDefaultsReplaceFirstAndAppendMissing) {
         EXPECT_EQ(
             mmap ? estimate.added_disk_bytes : estimate.added_memory_bytes,
             count * 80);
-        EXPECT_EQ(mmap ? estimate.resources.final_disk_bytes()
-                       : estimate.resources.final_memory_bytes(),
-                  count * 80 + 17);
     }
 }
 

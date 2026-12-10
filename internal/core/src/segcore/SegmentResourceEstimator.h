@@ -28,7 +28,7 @@ proto::cgo::BatchLoadResourceResponse
 EstimateSegmentResources(const proto::cgo::BatchLoadResourceRequest& request);
 
 // Metadata-only profile for one execution. Replacements count new allocations
-// without deducting old resources; resources.final_* still describe the target.
+// without deducting old resources. resources.final_* are not part of this API.
 struct LoadDiffResourceEstimate {
     proto::cgo::CoreResourceUsage resources;
     uint64_t added_memory_bytes{0};
@@ -36,7 +36,7 @@ struct LoadDiffResourceEstimate {
     CLoadResourceProfile profile{};
 };
 
-// Estimates only actions in diff for loading; final occupancy uses the target.
+// Estimates only actions in diff, without estimating whole-target occupancy.
 // Input must describe exactly one segment. No field/index payload is read.
 LoadDiffResourceEstimate
 EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,

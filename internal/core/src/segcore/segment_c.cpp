@@ -433,8 +433,6 @@ EstimatePreparedSegmentLoad(CSegmentLoadPlan handle,
                 std::min(result.max_memory_bytes(), profile.added_memory_bytes),
             result.max_disk_bytes() -
                 std::min(result.max_disk_bytes(), profile.added_disk_bytes),
-            result.final_memory_bytes(),
-            result.final_disk_bytes(),
             result.timestamp_memory_bytes(),
             result.interim_index_bytes(),
             result.mmap_field_count(),
