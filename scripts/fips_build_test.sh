@@ -46,7 +46,7 @@ check_settings "v1.0.0|dynamic,custom,use_asan,cuda,milvus_fips" \
     MILVUS_FIPS_ENABLED=ON GOFIPS140=inprocess MILVUS_GO_BUILD_TAGS=dynamic,custom USE_ASAN=ON WITH_GPU=ON
 
 check_settings "v1.0.0|dynamic,custom,milvus_fips" \
-    MILVUS_FIPS_ENABLED=ON 'MILVUS_GO_BUILD_TAGS=dynamic   custom milvus_fips'
+    MILVUS_FIPS_ENABLED=ON 'MILVUS_GO_BUILD_TAGS=custom   milvus_fips'
 
 # Embedded quotes change how Go parses the entire list, including the required tag.
 for tags in "'dynamic' 'custom'" '"dynamic" "custom"'; do

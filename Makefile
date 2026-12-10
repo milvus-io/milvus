@@ -170,13 +170,12 @@ $(error FIPS build tags must not contain literal quote characters)
 endif
 	override GOFIPS140 := $(GO_FIPS_SNAPSHOT)
 	export GOFIPS140
-	# Go accepts whitespace-separated or comma-separated tags. Normalize custom
-	# lists before adding a required tag so the Go tool sees it as its own tag.
+	# Normalize custom tags and use Conan's librdkafka in FIPS builds.
 	empty :=
 	space := $(empty) $(empty)
 	comma := ,
 	fips_go_tags := $(subst $(comma), ,$(MILVUS_GO_BUILD_TAGS)$(asan_go_tag)$(cuda_go_tag))
-	override MILVUS_GO_BUILD_TAGS := $(subst $(space),$(comma),$(strip $(filter-out milvus_fips,$(fips_go_tags)) milvus_fips))
+	override MILVUS_GO_BUILD_TAGS := $(subst $(space),$(comma),$(strip dynamic $(filter-out dynamic milvus_fips,$(fips_go_tags)) milvus_fips))
 else
 	MILVUS_GO_BUILD_TAGS := $(MILVUS_GO_BUILD_TAGS)$(asan_go_tag)$(cuda_go_tag)
 endif
