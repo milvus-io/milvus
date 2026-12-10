@@ -255,8 +255,11 @@ func canBuildTermExpr(values ...*planpb.GenericValue) bool {
 	if kind == "nil" || kind == "other" || kind == "array" {
 		return false
 	}
-	for _, value := range values[1:] {
+	for _, value := range values {
 		if valueCaseWithNil(value) != kind {
+			return false
+		}
+		if kind == "float" && math.IsNaN(value.GetFloatVal()) {
 			return false
 		}
 	}
