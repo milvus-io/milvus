@@ -1,4 +1,5 @@
 import json
+import math
 import random
 import time
 from datetime import datetime
@@ -10,16 +11,15 @@ import yaml
 from common.cus_resource_opts import CustomResourceOperations as CusResource
 from common.milvus_sys import MilvusSys
 from pymilvus import connections
-from utils.util_common import wait_signal_to_apply_chaos
+from utils.util_common import format_duration_seconds, parse_duration_seconds, wait_signal_to_apply_chaos
 from utils.util_k8s import get_milvus_deploy_tool, get_milvus_instance_name, wait_pods_ready
 from utils.util_log import test_log as log
 
 
 def parse_duration(duration_str):
     """Parse duration string like '24h', '10m', '30s' to seconds."""
-    s = duration_str.strip()
-    s = s.replace("h", "*3600+").replace("m", "*60+").replace("s", "*1+") + "+0"
-    return eval(s)
+    seconds = parse_duration_seconds(duration_str)
+    return int(seconds) if seconds.is_integer() else seconds
 
 
 # All available chaos actions, keyed by selectable name.
@@ -263,12 +263,9 @@ class TestChaosApplyMultiReplicas:
                 chaos_res.delete(meta_name, raise_ex=False)
         sleep(2)
 
-    def _apply_single_chaos(self, chaos_config, chaos_duration_seconds):
-        """Apply one chaos CR, wait for duration, delete and wait recovery.
-        Returns event record dict.
-        """
+    def _apply_single_chaos(self, chaos_config, chaos_duration_seconds, deadline=None):
+        """Return the completed injection record, or None if it cannot fit before the deadline."""
         meta_name = chaos_config["metadata"]["name"]
-        self.chaos_configs.append(chaos_config)
 
         log.info(f"applying chaos: {meta_name}")
         log.info(f"chaos spec: {json.dumps(chaos_config['spec'], indent=2)}")
@@ -279,6 +276,10 @@ class TestChaosApplyMultiReplicas:
             version=constants.CHAOS_VERSION,
             namespace=constants.CHAOS_NAMESPACE,
         )
+        if deadline is not None and time.time() + chaos_duration_seconds > deadline:
+            log.info(f"skipping {meta_name}: insufficient time before the workload deadline")
+            return None
+        self.chaos_configs.append(chaos_config)
         chaos_res.create(chaos_config)
         create_time = datetime.fromtimestamp(time.time()).strftime("%Y-%m-%d %H:%M:%S.%f")
         log.info(f"chaos injected: {meta_name}")
@@ -339,6 +340,8 @@ class TestChaosApplyMultiReplicas:
         components=None,
         template_path=None,
         chaos_pool=None,
+        deadline=None,
+        steps=None,
     ):
         """Apply chaos to one RG with per-component injection, wait and recover.
 
@@ -354,27 +357,29 @@ class TestChaosApplyMultiReplicas:
             components: list of components to inject sequentially (e.g. ['querynode', 'streamingnode'])
             template_path: optional path to external ChaosMesh YAML template
             chaos_pool: list of chaos action dicts to randomly pick from
+            deadline: latest time by which the scheduled fault duration must end
+            steps: optional output list retaining completed injections if a later step raises
 
         Returns:
             Event record dict with per-component details.
         """
         release_name = self.release_name
-        duration_str = (
-            f"{chaos_duration_seconds // 60}m" if chaos_duration_seconds >= 60 else f"{chaos_duration_seconds}s"
-        )
+        duration_str = format_duration_seconds(chaos_duration_seconds)
 
         record = {
             "target_rg": target_rg,
             "chaos_type": chaos_type,
             "mode": mode,
-            "steps": [],
+            "steps": steps if steps is not None else [],
         }
 
         if template_path:
             # Use external template, replace RG with current cycle's target
             log.info(f"using external template: {template_path}, target_rg={target_rg}")
             chaos_config = load_chaos_template(template_path, self.milvus_ns, release_name, target_rg=target_rg)
-            step_record = self._apply_single_chaos(chaos_config, chaos_duration_seconds)
+            step_record = self._apply_single_chaos(chaos_config, chaos_duration_seconds, deadline)
+            if step_record is None:
+                return record
             step_record["source"] = "template"
             step_record["target_rg"] = target_rg
             record["steps"].append(step_record)
@@ -428,7 +433,9 @@ class TestChaosApplyMultiReplicas:
                         duration=duration_str,
                         grace_period=actual_grace_period,
                     )
-                step_record = self._apply_single_chaos(chaos_config, chaos_duration_seconds)
+                step_record = self._apply_single_chaos(chaos_config, chaos_duration_seconds, deadline)
+                if step_record is None:
+                    break
                 step_record["component"] = component or "all"
                 step_record["mode"] = mode
                 step_record["actual_kind"] = actual_kind
@@ -437,23 +444,33 @@ class TestChaosApplyMultiReplicas:
                 record["steps"].append(step_record)
 
         # Wait recovery after all injections in this cycle
-        recovery_time, pods_ready_time = self._wait_recovery()
-        record["recovery_time"] = recovery_time
-        record["pods_ready_time"] = pods_ready_time
+        if record["steps"]:
+            record["recovery_time"], record["pods_ready_time"] = self._wait_recovery()
 
         return record
 
     def test_chaos_apply(
-        self, chaos_type, target_rgs, chaos_duration, chaos_mode, target_components, chaos_template, wait_signal
+        self,
+        chaos_type,
+        target_rgs,
+        chaos_duration,
+        chaos_mode,
+        target_components,
+        chaos_template,
+        wait_signal,
+        request_duration,
+        wait_signal_timeout,
+        signal_file,
     ):
         """One-shot chaos injection to specific RGs (for quick testing)."""
         log.info("*********************Multi-Replica Chaos Test Start**********************")
+        chaos_duration_seconds = parse_duration(chaos_duration)
         if wait_signal:
-            ready_for_chaos = wait_signal_to_apply_chaos()
-            if not ready_for_chaos:
-                log.info("get the signal to apply chaos timeout")
-            else:
-                log.info("get the signal to apply chaos")
+            wait_signal_to_apply_chaos(
+                timeout=wait_signal_timeout,
+                signal_file=signal_file,
+                request_duration=request_duration,
+            )
 
         log.info(connections.get_connection_addr("default"))
         rg_list = [rg.strip() for rg in target_rgs.split(",") if rg.strip()]
@@ -462,7 +479,6 @@ class TestChaosApplyMultiReplicas:
         components = [c.strip() for c in target_components.split(",") if c.strip()] if target_components else None
         template_path = chaos_template if chaos_template else None
 
-        chaos_duration_seconds = parse_duration(chaos_duration)
         chaos_pool = build_chaos_action_pool(chaos_type)
         record = self._apply_and_wait_chaos(
             chaos_type,
@@ -490,6 +506,8 @@ class TestChaosApplyMultiReplicas:
         target_components,
         chaos_template,
         wait_signal,
+        wait_signal_timeout,
+        signal_file,
     ):
         """Periodically inject chaos to RGs with per-component injection.
 
@@ -509,12 +527,24 @@ class TestChaosApplyMultiReplicas:
             wait_signal: whether to wait for signal before starting
         """
         log.info("*********************Periodic Chaos Test Start**********************")
+        total_seconds = parse_duration(request_duration)
+        interval_seconds = parse_duration(chaos_interval)
+        chaos_dur_seconds = parse_duration(chaos_duration)
+        start_time = time.time()
+        end_time = start_time + total_seconds
         if wait_signal:
-            ready_for_chaos = wait_signal_to_apply_chaos()
-            if not ready_for_chaos:
-                log.info("get the signal to apply chaos timeout")
-            else:
-                log.info("get the signal to apply chaos")
+            ready_event = wait_signal_to_apply_chaos(
+                timeout=wait_signal_timeout,
+                signal_file=signal_file,
+                request_duration=request_duration,
+            )
+            ready_deadline = ready_event.get("deadline_ts") if isinstance(ready_event, dict) else None
+            if (
+                isinstance(ready_deadline, (int, float))
+                and not isinstance(ready_deadline, bool)
+                and math.isfinite(ready_deadline)
+            ):
+                end_time = ready_deadline
 
         log.info(connections.get_connection_addr("default"))
 
@@ -524,10 +554,10 @@ class TestChaosApplyMultiReplicas:
         components = [c.strip() for c in target_components.split(",") if c.strip()] if target_components else None
         template_path = chaos_template if chaos_template else None
 
-        total_seconds = parse_duration(request_duration)
-        interval_seconds = parse_duration(chaos_interval)
-        chaos_dur_seconds = parse_duration(chaos_duration)
         chaos_pool = build_chaos_action_pool(chaos_type)
+        injections_per_round = len(components) if components and not template_path else 1
+        round_duration = chaos_dur_seconds * injections_per_round
+        remaining_budget = max(0.0, end_time - time.time())
 
         log.info("periodic chaos config:")
         log.info(f"  target RGs (round-robin): {rg_list}")
@@ -537,33 +567,32 @@ class TestChaosApplyMultiReplicas:
         log.info(f"  chaos template: {template_path or 'none (built-in)'}")
         log.info(f"  chaos duration per component: {chaos_duration} ({chaos_dur_seconds}s)")
         log.info(f"  interval between cycles: {chaos_interval} ({interval_seconds}s)")
-        log.info(f"  total duration: {request_duration} ({total_seconds}s)")
-        log.info(f"  expected cycles: ~{total_seconds // interval_seconds}")
+        log.info(f"  total duration: {request_duration} ({total_seconds}s, remaining={remaining_budget:.0f}s)")
+        log.info(f"  expected cycles: ~{int(remaining_budget // interval_seconds)}")
         if chaos_pool:
             pool_desc = [f"{a['kind']}:{a['action']}" for a in chaos_pool]
             log.info(f"  chaos pool: {pool_desc}")
 
-        start_time = time.time()
         round_num = 0
         all_records = []
 
-        while time.time() - start_time < total_seconds:
-            round_num += 1
+        while time.time() < end_time:
             cycle_start = time.time()
             elapsed = cycle_start - start_time
-            remaining = total_seconds - elapsed
+            remaining = end_time - cycle_start
 
+            if remaining < round_duration:
+                log.info(f"remaining time ({remaining:.0f}s) < full round duration ({round_duration}s), stopping")
+                break
+
+            round_num += 1
             # Round-robin: pick RG by index
             target_rg = rg_list[(round_num - 1) % len(rg_list)]
             log.info(
                 f"===== Round {round_num} | elapsed={elapsed / 3600:.1f}h | remaining={remaining / 3600:.1f}h | target={target_rg} ====="
             )
 
-            # Don't start a new cycle if remaining time < chaos duration
-            if remaining < chaos_dur_seconds:
-                log.info(f"remaining time ({remaining:.0f}s) < chaos duration ({chaos_dur_seconds}s), stopping")
-                break
-
+            steps = []
             try:
                 record = self._apply_and_wait_chaos(
                     chaos_type,
@@ -573,10 +602,14 @@ class TestChaosApplyMultiReplicas:
                     components=components,
                     template_path=template_path,
                     chaos_pool=chaos_pool,
+                    deadline=end_time,
+                    steps=steps,
                 )
                 record["round"] = round_num
                 all_records.append(record)
-                log.info(f"round {round_num} completed: target={target_rg}, recovery={record['pods_ready_time']:.1f}s")
+                log.info(
+                    f"round {round_num}: target={target_rg}, completed {len(steps)}/{injections_per_round} injections"
+                )
             except Exception as e:
                 log.error(f"round {round_num} failed: {e}")
                 all_records.append(
@@ -584,6 +617,7 @@ class TestChaosApplyMultiReplicas:
                         "round": round_num,
                         "target_rg": target_rg,
                         "error": str(e),
+                        "steps": steps,
                         "time": datetime.fromtimestamp(time.time()).strftime("%Y-%m-%d %H:%M:%S.%f"),
                     }
                 )
@@ -591,13 +625,17 @@ class TestChaosApplyMultiReplicas:
             # Wait for next interval
             cycle_elapsed = time.time() - cycle_start
             wait_time = interval_seconds - cycle_elapsed
-            if wait_time > 0 and time.time() - start_time + wait_time < total_seconds:
+            if wait_time > 0:
+                if time.time() + wait_time + round_duration > end_time:
+                    log.info("not enough remaining time for next cycle after interval wait, stopping")
+                    break
                 log.info(f"waiting {wait_time:.0f}s until next cycle")
                 sleep(wait_time)
 
         # Save all event records
         summary = {
             "total_rounds": round_num,
+            "completed_injections": sum(len(record["steps"]) for record in all_records),
             "total_duration_hours": (time.time() - start_time) / 3600,
             "chaos_type": chaos_type,
             "chaos_mode": chaos_mode,
@@ -607,6 +645,10 @@ class TestChaosApplyMultiReplicas:
         }
         with open(constants.CHAOS_INFO_SAVE_PATH, "w") as f:
             json.dump(summary, f, indent=2)
+
+        assert summary["completed_injections"] > 0, (
+            f"No chaos injections completed; see {constants.CHAOS_INFO_SAVE_PATH}"
+        )
 
         log.info("*********************Periodic Chaos Test Completed**********************")
         log.info(f"total rounds: {round_num}, duration: {(time.time() - start_time) / 3600:.1f}h")
