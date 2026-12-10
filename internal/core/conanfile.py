@@ -175,6 +175,8 @@ class MilvusConan(ConanFile):
         self.requires("aws-c-io/1.1.1#2dd777871cf93ce4f35ba714a1ba87ef")
         self.requires("aws-c-http/1.1.1#4ebd9cad4c949ed136f95419ce0ceee3")
         self.requires("aws-c-s3/1.5.1#41f018ea69dd13668a2ffe76d0731742")
+        # Match Storage's s2n recipe with working libcrypto feature probes.
+        self.requires("s2n/1.7.13@milvus/dev#a2e265cdf6cf858bcf836fabc4f86d9a", override=True)
         # Force snappy/lz4 versions to override Arrow's older transitive deps
         # (arrow/*:with_snappy and arrow/*:with_lz4 are enabled for Parquet decoding)
         self.requires("snappy/1.2.1#b940695c64ccbff63c1aabd4b1eee3f3", force=True)

@@ -104,7 +104,7 @@ func TestNilConfig(t *testing.T) {
 	assert.Error(t, err)
 }
 
-func TestGetFilesystemMetricsWithConfig_RemoteSDK(t *testing.T) {
+func TestGetFilesystemMetricsWithConfig_RemoteCRT(t *testing.T) {
 	config := &indexpb.StorageConfig{
 		Address:                 "127.0.0.1:1",
 		BucketName:              "metrics-sdk-config",
@@ -115,13 +115,12 @@ func TestGetFilesystemMetricsWithConfig_RemoteSDK(t *testing.T) {
 		CloudProvider:           "aws",
 		IAMEndpoint:             "http://127.0.0.1:1",
 		Region:                  "us-east-1",
-		SslCACert:               "test-ca-path",
 		GcpCredentialJSON:       `{}`,
 		UseSSL:                  true,
 		UseVirtualHost:          true,
 		RequestTimeoutMs:        1000,
 		MaxConnections:          64,
-		SslTlsMinVersion:        "1.3",
+		SslTlsMinVersion:        "1.2",
 		UseCrc32CChecksum:       true,
 		TalonSmallReadThreshold: 1048576,
 		TalonBlockSize:          67108864,

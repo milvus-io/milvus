@@ -3169,7 +3169,7 @@ func TestMakePropertiesFromStorageConfig_AllFields(t *testing.T) {
 		PropertyFSUseSSL:            "true", PropertyFSUseIAM: "true", PropertyFSUseVirtualHost: "true",
 		PropertyFSRequestTimeoutMS: "5000", PropertyFSMaxConnections: "237",
 		PropertyFSTLSMinVersion: "1.3", PropertyFSUseCRC32CChecksum: "true",
-		PropertyFSS3UseCRT:            "false",
+		PropertyFSS3UseCRT:            "",
 		PropertyFSUseCustomPartUpload: "true", PropertyFSLogLevel: "warn",
 	} {
 		assert.Equal(t, want, loonPropertyString(props, key), key)
