@@ -14,6 +14,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -191,16 +192,18 @@ func (l *fakeQVLoader) Load(_ context.Context, collectionID int64, version int64
 }
 
 type fakeQVSegment struct {
-	id           int64
-	partitionID  int64
-	deletedPKs   storage.PrimaryKeys
-	deletedTS    []uint64
-	candidateOK  bool
-	hits         []bool
-	released     bool
-	releaseCount int
-	onRelease    func()
-	err          error
+	updatedBodies []*messagespb.UpdateMessageBody
+	updatedTS     []uint64
+	id            int64
+	partitionID   int64
+	deletedPKs    storage.PrimaryKeys
+	deletedTS     []uint64
+	candidateOK   bool
+	hits          []bool
+	released      bool
+	releaseCount  int
+	onRelease     func()
+	err           error
 }
 
 type fakeQVCollectionRuntime struct {
@@ -246,6 +249,16 @@ func (s *fakeQVSegment) Partition() int64 {
 func (s *fakeQVSegment) Delete(_ context.Context, pks storage.PrimaryKeys, timestamps []uint64) error {
 	s.deletedPKs = pks
 	s.deletedTS = timestamps
+	return s.err
+}
+
+func (s *fakeQVSegment) ApplyUpdates(_ context.Context, ts uint64, body *messagespb.UpdateMessageBody) error {
+	s.updatedTS = append(s.updatedTS, ts)
+	s.updatedBodies = append(s.updatedBodies, body)
+	return s.err
+}
+
+func (s *fakeQVSegment) GCUpdates(context.Context, uint64) error {
 	return s.err
 }
 

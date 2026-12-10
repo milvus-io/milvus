@@ -53,6 +53,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
@@ -1870,3 +1871,24 @@ func (s *LocalSegment) FlushData(ctx context.Context, startOffset, endOffset int
 var createPoolWait = stage.New("queryNode", "segment_create", "pool_wait")
 
 var createInitialize = stage.New("queryNode", "segment_create", "initialize")
+
+func (s *LocalSegment) ApplyUpdates(ctx context.Context, ts uint64, body *messagespb.UpdateMessageBody) error {
+	if err := s.PinIfNotReleased(); err != nil {
+		return err
+	}
+	defer s.Unpin()
+	s.deltaMut.Lock()
+	defer s.deltaMut.Unlock()
+	if err := s.csegment.ApplyUpdates(ctx, ts, body); err != nil {
+		return err
+	}
+	s.memSize.Store(-1)
+	return nil
+}
+func (s *LocalSegment) GCUpdates(ctx context.Context, ts uint64) error {
+	if err := s.PinIfNotReleased(); err != nil {
+		return err
+	}
+	defer s.Unpin()
+	return s.csegment.GCUpdates(ctx, ts)
+}
