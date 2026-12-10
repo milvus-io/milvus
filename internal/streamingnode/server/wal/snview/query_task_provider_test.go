@@ -49,6 +49,20 @@ func (h *mockGrowingSegmentHandle) Release() {
 	h.releaseCount++
 }
 
+func TestSNTransferOnlySearchHitHandles(t *testing.T) {
+	hit := &mockGrowingSegmentHandle{id: 7}
+	miss := &mockGrowingSegmentHandle{id: 9}
+	tasks := NewSNSearchSegmentTasks([]SNSearchSegmentTask{{Handle: hit}, {Handle: miss}})
+	owned := tasks.TakeHitHandles(map[int64]struct{}{7: {}})
+	require.Len(t, owned, 1)
+	tasks.Release()
+	tasks.Release()
+	require.Zero(t, hit.releaseCount)
+	require.Equal(t, 1, miss.releaseCount)
+	owned[0].Release()
+	require.Equal(t, 1, hit.releaseCount)
+}
+
 func TestSNHandler_AcquireSearchSegmentTasksWaitsRuntimeAndReleasesViewRef(t *testing.T) {
 	cat := newMockCatalog()
 	mgr := newMockResourceManager()

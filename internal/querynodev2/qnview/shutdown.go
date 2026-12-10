@@ -9,6 +9,7 @@ import (
 // beginStopping rejects preparation while existing Ready views continue serving
 // until the coordinator migrates them. It serializes with readiness callbacks.
 func (h *QNQueryViewHandler) beginStopping() []<-chan struct{} {
+	h.hitPins.Close()
 	h.mu.Lock()
 	h.stopping = true
 	shards := h.shardsLocked()

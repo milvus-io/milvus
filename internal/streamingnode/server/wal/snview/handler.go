@@ -12,6 +12,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/optimizer"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
+	"github.com/milvus-io/milvus/internal/views/viewquery/hitpin"
 	"github.com/milvus-io/milvus/internal/views/worknode/handler"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -67,6 +68,7 @@ var _ handler.QueryViewHandler = (*SNQueryViewHandler)(nil)
 //     Repeated Down pushes update the callback without renewing the lease.
 //   - Other states: SM handles coord push and responds accordingly.
 type SNQueryViewHandler struct {
+	hitPins        hitpin.Store
 	feedback       viewFeedback
 	replicas       *replicaDirectory
 	mu             sync.Mutex
@@ -80,6 +82,10 @@ type SNQueryViewHandler struct {
 	leaseDuration  time.Duration
 	// queriesStopped fails new acquisitions once WAL shutdown starts.
 	queriesStopped bool
+}
+
+func (h *SNQueryViewHandler) SearchHitPins(_ qviews.ShardID) (*hitpin.Store, error) {
+	return &h.hitPins, nil
 }
 
 // recoverSNQueryViewHandler reconstructs the handler from persisted views
@@ -199,6 +205,7 @@ func (h *SNQueryViewHandler) ApplyViews(views []handler.ApplyView) {
 }
 
 func (h *SNQueryViewHandler) CloseForHandoff() {
+	h.hitPins.Close()
 	if h.replicas != nil {
 		h.replicas.Close()
 	}
