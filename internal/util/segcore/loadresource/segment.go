@@ -174,11 +174,11 @@ func EstimateBytesPerRow(schema *schemapb.CollectionSchema, info *querypb.Segmen
 	if !typeutil.IsExternalCollection(schema) || info.GetNumOfRows() <= 0 || len(info.GetBinlogPaths()) == 0 {
 		return info.GetEstimatedBytesPerRow()
 	}
-	var bytes int64
+	var bytes uint64
 	for _, group := range info.GetBinlogPaths() {
-		bytes += loadingFieldBinlogMemorySize(group)
+		bytes = addPreparedLoadBytes(bytes, loadingFieldBinlogMemorySize(group))
 	}
-	return bytes / info.GetNumOfRows()
+	return int64(min(bytes/uint64(info.GetNumOfRows()), uint64(math.MaxInt64)))
 }
 
 func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, options SegmentFinalEstimateOptions, runner Runner) (SegmentResourceUsage, error) {
@@ -248,12 +248,12 @@ func EstimateSegmentsLoadingResource(ctx context.Context, schemas []*schemapb.Co
 	for i, loadInfo := range loadInfos {
 		estimate := core.GetSegments()[i]
 		extra := estimateSegmentLoadingExtras(schemas[i], loadInfo, options, estimate.GetTimestampMemoryBytes(), estimate.GetInterimIndexBytes(), false)
-		total.MemoryBytes += extra.MemoryBytes
-		total.DiskBytes += extra.DiskBytes
+		total.MemoryBytes = addPreparedLoadBytes(total.MemoryBytes, extra.MemoryBytes)
+		total.DiskBytes = addPreparedLoadBytes(total.DiskBytes, extra.DiskBytes)
 		usage := extra
 		if !options.TieredEvictionEnabled {
-			usage.MemoryBytes += estimate.GetMaxMemoryBytes()
-			usage.DiskBytes += estimate.GetMaxDiskBytes()
+			usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, estimate.GetMaxMemoryBytes())
+			usage.DiskBytes = addPreparedLoadBytes(usage.DiskBytes, estimate.GetMaxDiskBytes())
 		}
 		usage.MmapFieldCount = int(estimate.GetMmapFieldCount())
 		usage.FieldGPUMemoryBytes = estimate.GetFieldGpuMemoryBytes()
@@ -269,21 +269,21 @@ func EstimateSegmentsLoadingResource(ctx context.Context, schemas []*schemapb.Co
 func estimateSegmentLoadingExtras(schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, options SegmentLoadingEstimateOptions, timestampBytes, interimIndexBytes uint64, prepared bool) SegmentResourceUsage {
 	usage := SegmentResourceUsage{MemoryBytes: timestampBytes}
 	if !options.TieredEvictionEnabled && options.EnableInterimSegmentIndex && !options.GrowingMmapEnabled {
-		usage.MemoryBytes += uint64(float64(interimIndexBytes) * options.TempSegmentIndexFactor)
+		usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, scaleLoadBytes(float64(interimIndexBytes), options.TempSegmentIndexFactor))
 	}
 	binlogs, deltalogs := ResolveSegmentEstimateLogs(schema, loadInfo)
 	if typeutil.IsExternalCollection(schema) && loadInfo.GetNumOfRows() > 0 {
-		var fakeBinlogMemSize int64
+		var fakeBinlogMemSize uint64
 		for _, fb := range binlogs {
-			fakeBinlogMemSize += loadingFieldBinlogMemorySize(fb)
+			fakeBinlogMemSize = addPreparedLoadBytes(fakeBinlogMemSize, loadingFieldBinlogMemorySize(fb))
 		}
 		if !externalRawDataLoadingCanBeSkipped(schema, loadInfo, options) && !options.TieredEvictionEnabled && options.ExternalRawDataFactor > 1 {
-			usage.MemoryBytes += uint64(float64(fakeBinlogMemSize) * (options.ExternalRawDataFactor - 1))
+			usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, scaleLoadBytes(float64(fakeBinlogMemSize), options.ExternalRawDataFactor-1))
 		}
 	}
 	// Stats and deletes are not managed by the evictable caching layer.
 	for _, fieldBinlog := range loadInfo.GetStatslogs() {
-		usage.MemoryBytes += uint64(loadingFieldBinlogMemorySize(fieldBinlog))
+		usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, uint64(loadingFieldBinlogMemorySize(fieldBinlog)))
 	}
 	for _, fieldBinlog := range deltalogs {
 		expansionFactor := float64(2) // Go and C++ delete buffers coexist.
@@ -291,21 +291,21 @@ func estimateSegmentLoadingExtras(schema *schemapb.CollectionSchema, loadInfo *q
 		if memSize == loadingFieldBinlogDiskSize(fieldBinlog) {
 			expansionFactor = options.DeltaDataExpansionFactor
 		}
-		usage.MemoryBytes += uint64(float64(memSize) * expansionFactor)
+		usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, scaleLoadBytes(float64(memSize), expansionFactor))
 	}
 	rowCount := uint64(loadInfo.GetNumOfRows())
 	for range len(schema.GetStructArrayFields()) {
-		usage.MemoryBytes += 4*rowCount + 4*rowCount*10
+		usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, scaleLoadBytes(float64(rowCount), 44))
 	}
 	if options.TieredEvictionEnabled {
 		return usage
 	}
 	for _, stats := range loadInfo.GetJsonKeyStatsLogs() {
-		size := uint64(float64(stats.GetMemorySize()) * options.JSONKeyStatsExpansionFactor)
+		size := scaleLoadBytes(float64(stats.GetMemorySize()), options.JSONKeyStatsExpansionFactor)
 		if options.MmapJSONStats {
-			usage.DiskBytes += size
+			usage.DiskBytes = addPreparedLoadBytes(usage.DiskBytes, size)
 		} else {
-			usage.MemoryBytes += size
+			usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, size)
 		}
 	}
 	// The prepared native plan already accounts for text-index actions.
@@ -314,12 +314,12 @@ func estimateSegmentLoadingExtras(schema *schemapb.CollectionSchema, loadInfo *q
 	}
 	validityBitmapBytes := estimateTantivyValidityBitmapBytes(loadInfo.GetNumOfRows())
 	for _, stats := range loadInfo.GetTextStatsLogs() {
-		size := uint64(float64(stats.GetMemorySize()) * options.TextIndexExpansionFactor)
-		usage.MemoryBytes += validityBitmapBytes
+		size := scaleLoadBytes(float64(stats.GetMemorySize()), options.TextIndexExpansionFactor)
+		usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, validityBitmapBytes)
 		if options.MmapScalarField {
-			usage.DiskBytes += size
+			usage.DiskBytes = addPreparedLoadBytes(usage.DiskBytes, size)
 		} else {
-			usage.MemoryBytes += size
+			usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, size)
 		}
 	}
 	return usage
@@ -436,13 +436,12 @@ func fieldBinlogMemorySize(fieldBinlog *datapb.FieldBinlog) int64 {
 	return fieldSize
 }
 
-func loadingFieldBinlogMemorySize(fieldBinlog *datapb.FieldBinlog) int64 {
-	fieldSize := int64(0)
-	for _, binlog := range fieldBinlog.Binlogs {
-		fieldSize += binlog.GetMemorySize()
+func loadingFieldBinlogMemorySize(fieldBinlog *datapb.FieldBinlog) uint64 {
+	var size uint64
+	for _, binlog := range fieldBinlog.GetBinlogs() {
+		size = addPreparedLoadBytes(size, uint64(binlog.GetMemorySize()))
 	}
-
-	return fieldSize
+	return size
 }
 
 func fieldBinlogDiskSize(fieldBinlog *datapb.FieldBinlog) int64 {
@@ -453,13 +452,12 @@ func fieldBinlogDiskSize(fieldBinlog *datapb.FieldBinlog) int64 {
 	return fieldSize
 }
 
-func loadingFieldBinlogDiskSize(fieldBinlog *datapb.FieldBinlog) int64 {
-	fieldSize := int64(0)
-	for _, binlog := range fieldBinlog.Binlogs {
-		fieldSize += binlog.GetLogSize()
+func loadingFieldBinlogDiskSize(fieldBinlog *datapb.FieldBinlog) uint64 {
+	var size uint64
+	for _, binlog := range fieldBinlog.GetBinlogs() {
+		size = addPreparedLoadBytes(size, uint64(binlog.GetLogSize()))
 	}
-
-	return fieldSize
+	return size
 }
 
 func applyTieredRatio(value uint64, enabled bool, ratio float64) uint64 {
@@ -521,7 +519,7 @@ func PreparedNativeLoadingResource(added, overhead SegmentResourceUsage, timesta
 	usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, addPreparedLoadBytes(added.MemoryBytes, overhead.MemoryBytes))
 	usage.DiskBytes = addPreparedLoadBytes(added.DiskBytes, overhead.DiskBytes)
 	if options.EnableInterimSegmentIndex && !options.GrowingMmapEnabled {
-		usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, uint64(float64(interim)*options.TempSegmentIndexFactor))
+		usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, scaleLoadBytes(float64(interim), options.TempSegmentIndexFactor))
 	}
 	return usage
 }
@@ -537,4 +535,13 @@ func addPreparedLoadBytes(a, b uint64) uint64 {
 // plan. Retain conservative stats, delta and policy margins for the whole attempt.
 func EstimateAncillaryLoadingResource(schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo) SegmentResourceUsage {
 	return estimateSegmentLoadingExtras(schema, info, DefaultSegmentLoadingEstimateOptions(), 0, 0, true)
+}
+
+// Saturate before converting: an out-of-range float-to-uint conversion can wrap.
+func scaleLoadBytes(bytes, factor float64) uint64 {
+	size := bytes * factor
+	if math.IsNaN(size) || size < 0 || size >= float64(math.MaxUint64) {
+		return math.MaxUint64
+	}
+	return uint64(size)
 }

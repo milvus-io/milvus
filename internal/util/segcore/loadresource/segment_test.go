@@ -18,6 +18,7 @@ package loadresource
 
 import (
 	"context"
+	"math"
 	"strconv"
 	"testing"
 
@@ -1004,4 +1005,13 @@ func TestPreparedResourcesSplitNativeAndAncillary(t *testing.T) {
 		require.Zero(t, ancillary.DiskBytes)
 		require.Equal(t, total.MmapFieldCount, native.MmapFieldCount)
 	}
+}
+
+func TestLoadingExtrasSaturate(t *testing.T) {
+	schema := &schemapb.CollectionSchema{}
+	info := &querypb.SegmentLoadInfo{Statslogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: math.MaxInt64}, {MemorySize: math.MaxInt64}, {MemorySize: 8}}}}}
+	usage := estimateSegmentLoadingExtras(schema, info, SegmentLoadingEstimateOptions{}, 8, 0, true)
+	require.Equal(t, uint64(math.MaxUint64), usage.MemoryBytes)
+	require.Equal(t, uint64(math.MaxUint64), scaleLoadBytes(float64(math.MaxUint64), 2))
+	require.Equal(t, uint64(12), scaleLoadBytes(8, 1.5))
 }
