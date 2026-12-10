@@ -121,10 +121,7 @@ func (dt *DeleteTask) GetChannels() []pChan {
 }
 
 func (dt *DeleteTask) PreExecute(ctx context.Context) error {
-	if dt.req.Namespace == nil {
-		return nil
-	}
-	return common.CheckNamespace(dt.schema.CollectionSchema, dt.req.Namespace)
+	return nil
 }
 
 func (dt *DeleteTask) PostExecute(ctx context.Context) error {
@@ -263,15 +260,11 @@ func (dr *DeleteRunner) Init(ctx context.Context) error {
 	}
 
 	dr.schema = colInfo.Schema
-	if err := dql.ValidateTextStorageV3Enabled(dr.schema.CollectionSchema); err != nil {
-		return ErrWithLog(log, "TEXT field requires StorageV3", err)
-	}
-	partitionName, namespaceAsPartition, err := resolveNamespacePartitionName(dr.schema.CollectionSchema, dr.req.Namespace, dr.req.GetPartitionName())
-	if err != nil {
+	if err := common.CheckNamespaceUnsupported(dr.req.Namespace); err != nil {
 		return err
 	}
-	if namespaceAsPartition {
-		dr.req.PartitionName = partitionName
+	if err := dql.ValidateTextStorageV3Enabled(dr.schema.CollectionSchema); err != nil {
+		return ErrWithLog(log, "TEXT field requires StorageV3", err)
 	}
 
 	colTimezone := dql.GetColTimezone(colInfo)
@@ -315,23 +308,10 @@ func (dr *DeleteRunner) Init(ctx context.Context) error {
 			"membership_match with an approximate bloom filter blob cannot be used in delete expressions"))
 	}
 
-	dr.plan.Namespace = dql.NamespaceForPlan(dr.schema.CollectionSchema, dr.req.Namespace)
 	// Set partitionIDs, could be empty if no partition name specified and no partition key
 	dr.partitionIDs = nil
 	partName := dr.req.GetPartitionName()
-	if dql.NamespacePartitionKeyMode(dr.schema.CollectionSchema) && dr.req.Namespace != nil {
-		if len(partName) > 0 {
-			return merr.WrapErrParameterInvalidMsg("not support manually specifying the partition names if namespace is used")
-		}
-		hashedPartitionNames, err := dql.AssignNamespacePartitionKey(ctx, dr.GetMetaCache(), dr.req.GetDbName(), dr.req.GetCollectionName(), dr.schema.CollectionSchema, dr.req.Namespace)
-		if err != nil {
-			return err
-		}
-		dr.partitionIDs, err = dql.GetPartitionIDs(ctx, dr.GetMetaCache(), dr.req.GetDbName(), dr.req.GetCollectionName(), hashedPartitionNames)
-		if err != nil {
-			return err
-		}
-	} else if dr.schema.IsPartitionKeyCollection() {
+	if dr.schema.IsPartitionKeyCollection() {
 		if len(partName) > 0 {
 			return merr.WrapErrParameterInvalidMsg("not support manually specifying the partition names if partition key mode is used")
 		}
@@ -570,13 +550,6 @@ func (dr *DeleteRunner) complexDelete(ctx context.Context) error {
 	}
 
 	exec := dr.getStreamingQueryAndDelteFunc(serializedPlan, dr.plan.GetOutputFieldIds())
-	channelName, useNamespaceChannel, err := dql.NamespaceShardingChannel(dr.schema.CollectionSchema, dr.req.Namespace, dr.vChannels)
-	if err != nil {
-		return err
-	}
-	// One workload for both paths: the namespace fast path derives its
-	// single-channel workload from it, so every collection-level field -- the
-	// resource-group scope included -- reaches both paths or neither.
 	workload := shardclient.CollectionWorkLoad{
 		Db:             dr.req.GetDbName(),
 		CollectionName: dr.req.GetCollectionName(),
@@ -584,11 +557,7 @@ func (dr *DeleteRunner) complexDelete(ctx context.Context) error {
 		Nq:             1,
 		Exec:           exec,
 	}
-	if useNamespaceChannel {
-		err = dr.lb.ExecuteWithRetry(ctx, workload.ForChannel(channelName, 0))
-	} else {
-		err = dr.lb.Execute(ctx, workload)
-	}
+	err = dr.lb.Execute(ctx, workload)
 	dr.result.DeleteCnt = dr.count.Load()
 	dr.result.Timestamp = dr.sessionTS.Load()
 	if err != nil {

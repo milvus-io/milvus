@@ -3241,6 +3241,9 @@ func (node *Proxy) preflightSearchByPK(ctx context.Context, request *milvuspb.Se
 	if ids == nil || typeutil.GetSizeOfIDs(ids) == 0 {
 		return nil, nil
 	}
+	if err := common.CheckNamespaceUnsupported(request.Namespace); err != nil {
+		return nil, err
+	}
 	if len(request.GetSubReqs()) > 0 {
 		return nil, merr.WrapErrParameterInvalidMsg("search by IDs is not supported for hybrid search")
 	}
@@ -3377,7 +3380,6 @@ func (node *Proxy) transformSearchByPK(ctx context.Context, request *milvuspb.Se
 		GuaranteeTimestamp:    request.GuaranteeTimestamp,
 		ConsistencyLevel:      request.ConsistencyLevel,
 		UseDefaultConsistency: request.UseDefaultConsistency,
-		Namespace:             request.Namespace,
 	}
 
 	// Create queryTask to execute the retrieval

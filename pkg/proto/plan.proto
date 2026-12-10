@@ -458,7 +458,7 @@ message PlanNode {
   repeated ScoreFunction scorers = 6;
   PlanOption plan_options = 7;
   ScoreOption score_option = 8;
-  optional string namespace = 9;
+  optional string namespace = 9 [deprecated = true];
   // Worker-owned chains: Search L0/L1 or QueryScan-stage chains for a QueryPlanNode.
   // Query chains retain raw expression arguments and output_columns here; do
   // not duplicate their configuration in the enclosing RetrieveRequest.

@@ -6545,7 +6545,6 @@ func TestValidateMilvusTableSchemaIdentity(t *testing.T) {
 	t.Run("unmapped source partition or clustering key rejected", func(t *testing.T) {
 		for _, field := range []*schemapb.FieldSchema{
 			{FieldID: 102, Name: "partition_key", DataType: schemapb.DataType_Int64, IsPartitionKey: true},
-			{FieldID: 102, Name: common.NamespaceFieldName, DataType: schemapb.DataType_VarChar, IsPartitionKey: true},
 			{FieldID: 102, Name: "clustering_key", DataType: schemapb.DataType_Int64, IsClusteringKey: true},
 		} {
 			sourceWithKey := proto.Clone(source).(*schemapb.CollectionSchema)

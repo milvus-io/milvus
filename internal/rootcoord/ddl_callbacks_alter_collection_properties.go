@@ -2,7 +2,6 @@ package rootcoord
 
 import (
 	"context"
-	"strings"
 
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
@@ -51,14 +50,6 @@ func (c *Core) broadcastAlterCollectionForAlterCollection(ctx context.Context, r
 
 	if hookutil.ContainsCipherProperties(req.GetProperties(), req.GetDeleteKeys()) {
 		return merr.WrapErrParameterInvalidMsg("can not alter cipher related properties")
-	}
-
-	if err := common.ValidateNamespaceShardingEnabledNotAltered(req.GetProperties(), req.GetDeleteKeys()); err != nil {
-		return err
-	}
-
-	if err := validateNamespaceModeImmutable(req.GetProperties(), req.GetDeleteKeys()); err != nil {
-		return err
 	}
 
 	if funcutil.SliceContain(req.GetDeleteKeys(), common.EnableDynamicSchemaKey) {
@@ -226,26 +217,6 @@ func validateReservedCollectionProperties(properties []*commonpb.KeyValuePair, d
 	}
 	if funcutil.SliceContain(deleteKeys, common.MaxFieldIDKey) {
 		return merr.WrapErrParameterInvalidMsg("cannot delete reserved collection property %s", common.MaxFieldIDKey)
-	}
-	return nil
-}
-
-func validateNamespaceModeImmutable(properties []*commonpb.KeyValuePair, deleteKeys []string) error {
-	for _, prop := range properties {
-		if prop.GetKey() == common.NamespaceModeKey {
-			return merr.WrapErrParameterInvalidMsg("cannot alter %s via alter_collection_properties; namespace mode is immutable after collection creation", common.NamespaceModeKey)
-		}
-		if strings.EqualFold(prop.GetKey(), common.NamespaceModeKey) {
-			return merr.WrapErrParameterInvalidMsg("invalid property key %q, did you mean %q?", prop.GetKey(), common.NamespaceModeKey)
-		}
-	}
-	for _, key := range deleteKeys {
-		if key == common.NamespaceModeKey {
-			return merr.WrapErrParameterInvalidMsg("cannot delete %s; namespace mode is immutable after collection creation", common.NamespaceModeKey)
-		}
-		if strings.EqualFold(key, common.NamespaceModeKey) {
-			return merr.WrapErrParameterInvalidMsg("invalid property key %q, did you mean %q?", key, common.NamespaceModeKey)
-		}
 	}
 	return nil
 }

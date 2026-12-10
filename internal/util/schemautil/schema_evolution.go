@@ -599,7 +599,7 @@ func maxEvolutionFieldID(fields *evolutionFieldMaps) int64 {
 
 func isReservedEvolutionFieldName(name string) bool {
 	switch name {
-	case common.RowIDFieldName, common.TimeStampFieldName, common.MetaFieldName, common.NamespaceFieldName, common.VirtualPKFieldName:
+	case common.RowIDFieldName, common.TimeStampFieldName, common.MetaFieldName, common.VirtualPKFieldName:
 		return true
 	default:
 		return false

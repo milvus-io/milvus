@@ -56,8 +56,8 @@ host node's `taskmodel.QueryRunner` (`Proxy.ExecuteQuery` in the root package).
 4. **Query-param constants** — the search/query `*Key` constants (in `keys.go`)
    consumed across the proxy.
 5. **Shared util closure** — `util_dql.go` holds the dql-only helpers plus copies
-   of small shared helpers (name/partition-tag validation, guarantee-ts parsing,
-   namespace routing), so DQL does not depend on the root package.
+   of small shared helpers (name/partition-tag validation, guarantee-ts parsing),
+   so DQL does not depend on the root package.
 
 ## Architecture
 

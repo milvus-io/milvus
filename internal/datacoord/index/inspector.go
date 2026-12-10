@@ -223,7 +223,7 @@ func (i *IndexInspector) getUnIndexTaskSegments(ctx context.Context, filters ...
 		if segment.GetLevel() == datapb.SegmentLevel_L0 {
 			return false
 		}
-		if sortCompactionEnabled && !segment.GetIsSorted() && !segment.GetIsSortedByNamespace() {
+		if sortCompactionEnabled && !segment.GetIsSorted() {
 			isExternal, ok := externalCollections[segment.CollectionID]
 			if !ok {
 				isExternal = i.isExternalCollection(segment.CollectionID)
@@ -306,14 +306,14 @@ func (i *IndexInspector) canCreateIndexForSegmentNow(segment *meta.SegmentInfo) 
 	if segment.GetLevel() == datapb.SegmentLevel_L0 {
 		return false
 	}
-	if meta.EnableSortCompaction() && !segment.GetIsSorted() && !segment.GetIsSortedByNamespace() && !i.isExternalCollection(segment.CollectionID) {
+	if meta.EnableSortCompaction() && !segment.GetIsSorted() && !i.isExternalCollection(segment.CollectionID) {
 		return false
 	}
 	return true
 }
 
 func (i *IndexInspector) createIndexesForSegment(ctx context.Context, segment *meta.SegmentInfo) error {
-	if meta.EnableSortCompaction() && !segment.GetIsSorted() && !segment.GetIsSortedByNamespace() && !i.isExternalCollection(segment.CollectionID) {
+	if meta.EnableSortCompaction() && !segment.GetIsSorted() && !i.isExternalCollection(segment.CollectionID) {
 		mlog.Debug(ctx, "segment is not sorted by pk, skip create indexes", mlog.FieldSegmentID(segment.GetID()))
 		return nil
 	}

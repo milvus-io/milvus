@@ -21,7 +21,6 @@ counter	proxy	search_iterator=v1
 counter	proxy	search_iterator=v2
 counter	proxy	range_search
 counter	proxy	primary_key_search
-counter	proxy	namespace
 counter	proxy	not_return_all_meta
 counter	proxy	deprecated_travel_timestamp
 counter	proxy	group_size

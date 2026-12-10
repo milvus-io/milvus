@@ -455,6 +455,9 @@ func (opt *searchOption) WithPartitions(partitionNames ...string) *searchOption 
 	return opt
 }
 
+// WithNamespace sets the collection namespace on the request.
+//
+// Deprecated: Collection namespace has been removed and is no longer supported by Milvus.
 func (opt *searchOption) WithNamespace(namespace string) *searchOption {
 	opt.namespace = &namespace
 	return opt
@@ -676,6 +679,9 @@ func (opt *hybridSearchOption) WithPartitions(partitions ...string) *hybridSearc
 	return opt
 }
 
+// WithNamespace sets the collection namespace on the request.
+//
+// Deprecated: Collection namespace has been removed and is no longer supported by Milvus.
 func (opt *hybridSearchOption) WithNamespace(namespace string) *hybridSearchOption {
 	opt.namespace = &namespace
 	return opt
@@ -917,6 +923,9 @@ func (opt *queryOption) WithPartitions(partitionNames ...string) *queryOption {
 	return opt
 }
 
+// WithNamespace sets the collection namespace on the request.
+//
+// Deprecated: Collection namespace has been removed and is no longer supported by Milvus.
 func (opt *queryOption) WithNamespace(namespace string) *queryOption {
 	opt.namespace = &namespace
 	return opt
