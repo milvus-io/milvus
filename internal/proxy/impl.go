@@ -953,7 +953,8 @@ func (node *Proxy) AddCollectionStructField(ctx context.Context, request *milvus
 		return merr.Status(err), nil
 	}
 
-	if typeutil.IsExternalCollection(dresp.GetSchema()) {
+	if typeutil.IsExternalCollection(dresp.GetSchema()) &&
+		!typeutil.NewStorageColumnResolver(dresp.GetSchema()).IsMilvusTable() {
 		return merr.Status(merr.WrapErrParameterInvalidMsg(
 			"add struct field operation is not supported for external collection %s", request.GetCollectionName())), nil
 	}
@@ -1035,8 +1036,8 @@ func (node *Proxy) AlterCollectionSchema(ctx context.Context, request *milvuspb.
 		case nil:
 			return &milvuspb.AlterCollectionSchemaResponse{AlterStatus: merr.Status(merr.WrapErrParameterInvalidMsg("unknown action type in alter collection schema request"))}, nil
 		}
-		if plan == nil || plan.Kind != schemautil.AlterSchemaAddField {
-			return &milvuspb.AlterCollectionSchemaResponse{AlterStatus: merr.Status(merr.WrapErrOperationNotSupportedMsg("external collections support only mapped milvus-table top-level field additions"))}, nil
+		if plan == nil || (plan.Kind != schemautil.AlterSchemaAddField && plan.Kind != schemautil.AlterSchemaAddStructSubField) {
+			return &milvuspb.AlterCollectionSchemaResponse{AlterStatus: merr.Status(merr.WrapErrOperationNotSupportedMsg("external collections support only mapped milvus-table field additions"))}, nil
 		}
 	}
 
@@ -2724,7 +2725,7 @@ func (node *Proxy) search(ctx context.Context, request *milvuspb.SearchRequest, 
 		metrics.SearchLabel,
 		request.GetDbName(),
 		request.GetCollectionName(),
-	).Add(float64(request.GetNq()))
+	).Add(float64(searchRequestNq(request)))
 
 	if err := merr.CheckHealthy(node.GetStateCode()); err != nil {
 		return &milvuspb.SearchResults{
@@ -4387,6 +4388,11 @@ func (node *Proxy) GetMetrics(ctx context.Context, req *milvuspb.GetMetricsReque
 			Status: merr.Status(err),
 		}, nil
 	}
+	if err := authorizeClusterDiagnostics(ctx, req, milvuspb.MilvusService_GetMetrics_FullMethodName); err != nil {
+		return &milvuspb.GetMetricsResponse{
+			Status: merr.Status(err),
+		}, nil
+	}
 
 	ret := gjson.Parse(req.GetRequest())
 	metricType, err := metricsinfo.ParseMetricRequestType(ret)
@@ -4820,7 +4826,7 @@ func convertToV1GetImportResponse(rsp *internalpb.GetImportProgressResponse) *mi
 		switch state {
 		case internalpb.ImportJobState_Pending:
 			return commonpb.ImportState_ImportPending
-		case internalpb.ImportJobState_Importing:
+		case internalpb.ImportJobState_Importing, internalpb.ImportJobState_Uncommitted, internalpb.ImportJobState_Committing:
 			return commonpb.ImportState_ImportStarted
 		case internalpb.ImportJobState_Completed:
 			return commonpb.ImportState_ImportCompleted
@@ -5660,7 +5666,7 @@ func (node *Proxy) RefreshPolicyInfoCache(ctx context.Context, req *proxypb.Refr
 
 	priCache := privilege.GetPrivilegeCache()
 	if priCache != nil {
-		err := priCache.RefreshPolicyInfoWithVisibility(typeutil.CacheOp{
+		err := priCache.RefreshPolicyInfoWithVisibility(ctx, typeutil.CacheOp{
 			OpType: typeutil.CacheOpType(req.OpType),
 			OpKey:  req.OpKey,
 		}, req.GetCollectionVisibility())
@@ -6295,11 +6301,26 @@ func (node *Proxy) GetImportProgress(ctx context.Context, req *internalpb.GetImp
 	mlog.Info(ctx, rpcReceived(method))
 
 	nodeID := paramtable.GetStringNodeID()
+	resp, err := node.getImportJobSnapshot(ctx, req)
+	metrics.ProxyReqLatency.WithLabelValues(nodeID, method).Observe(float64(tr.ElapseSpan().Milliseconds()))
+	if err != nil || !merr.Ok(resp.GetStatus()) || authorizationDisabled() {
+		return resp, err
+	}
+	resource, err := node.authorizedImportJobResource(ctx, resp.GetCollectionId())
+	if err != nil {
+		return &internalpb.GetImportProgressResponse{Status: merr.Status(err)}, nil
+	}
+	if resource != nil {
+		resp.CollectionName = resource.collectionName
+	}
+	return resp, nil
+}
+
+func (node *Proxy) getImportJobSnapshot(ctx context.Context, req *internalpb.GetImportProgressRequest) (*internalpb.GetImportProgressResponse, error) {
 	resp, err := node.mixCoord.GetImportProgress(ctx, req)
 	if resp.GetStatus().GetCode() != 0 || err != nil {
-		mlog.Warn(context.TODO(), "get import progress failed", mlog.String("reason", resp.GetStatus().GetReason()), mlog.Err(err))
+		mlog.Warn(ctx, "get import progress failed", mlog.String("reason", resp.GetStatus().GetReason()), mlog.Err(err))
 	}
-	metrics.ProxyReqLatency.WithLabelValues(nodeID, method).Observe(float64(tr.ElapseSpan().Milliseconds()))
 	if err != nil {
 		return nil, err
 	}
@@ -6310,20 +6331,6 @@ func (node *Proxy) GetImportProgress(ctx context.Context, req *internalpb.GetImp
 			err = importPrivilegeDenied()
 		}
 		return &internalpb.GetImportProgressResponse{Status: merr.Status(err)}, nil
-	}
-	if !authorizationDisabled() {
-		subject, err := importSubject(ctx)
-		if err != nil {
-			return &internalpb.GetImportProgressResponse{Status: merr.Status(err)}, nil
-		}
-		resource, err := node.resolveImportResource(ctx, resp.GetCollectionId())
-		if err == nil {
-			err = node.authorizeImportResource(ctx, resp.GetCollectionId(), resource, subject)
-		}
-		if err != nil {
-			return &internalpb.GetImportProgressResponse{Status: merr.Status(err)}, nil
-		}
-		resp.CollectionName = resource.collectionName
 	}
 	return resp, nil
 }
@@ -6377,11 +6384,17 @@ func (node *Proxy) CommitImport(ctx context.Context, req *datapb.CommitImportReq
 	if err := merr.CheckHealthy(node.GetStateCode()); err != nil {
 		return merr.Status(err), nil
 	}
+	if err := node.authorizeImportMutation(ctx, req.GetJobId()); err != nil {
+		return merr.Status(err), nil
+	}
 	return node.mixCoord.CommitImport(ctx, req)
 }
 
 func (node *Proxy) AbortImport(ctx context.Context, req *datapb.AbortImportRequest) (*commonpb.Status, error) {
 	if err := merr.CheckHealthy(node.GetStateCode()); err != nil {
+		return merr.Status(err), nil
+	}
+	if err := node.authorizeImportMutation(ctx, req.GetJobId()); err != nil {
 		return merr.Status(err), nil
 	}
 	return node.mixCoord.AbortImport(ctx, req)
@@ -6395,8 +6408,13 @@ func DeregisterSubLabel(subLabel string) {
 
 // RegisterRestRouter registers the router for the proxy
 func (node *Proxy) RegisterRestRouter(router gin.IRouter) {
+	// Routes that read coordinator metrics report cluster-wide data and can
+	// select other metrics actions through their query parameters, so all of
+	// them need the grant GetMetrics needs.
+	diagnosticsAuth := ConsoleDiagnosticsAuthMiddleware()
+
 	// Cluster request that executed by proxy
-	router.GET(http.ClusterInfoPath, getClusterInfo(node))
+	router.GET(http.ClusterInfoPath, diagnosticsAuth, getClusterInfo(node))
 	router.GET(http.ClusterConfigsPath, getProjectedConfigs(paramtable.Get().GetConfigsView))
 	router.GET(http.ClusterClientsPath, getConnectedClients)
 	router.GET(http.ClusterDependenciesPath, getDependencies)
@@ -6408,29 +6426,29 @@ func (node *Proxy) RegisterRestRouter(router gin.IRouter) {
 	router.GET(http.SlowQueryPath, getSlowQuery(node))
 
 	// QueryCoord requests that are forwarded from proxy
-	router.GET(http.QCTargetPath, getQueryComponentMetrics(node, metricsinfo.TargetKey))
-	router.GET(http.QCDistPath, getQueryComponentMetrics(node, metricsinfo.DistKey))
-	router.GET(http.QCReplicaPath, getQueryComponentMetrics(node, metricsinfo.ReplicaKey))
-	router.GET(http.QCResourceGroupPath, getQueryComponentMetrics(node, metricsinfo.ResourceGroupKey))
-	router.GET(http.QCAllTasksPath, getQueryComponentMetrics(node, metricsinfo.AllTaskKey))
-	router.GET(http.QCSegmentsPath, getQueryComponentMetrics(node, metricsinfo.SegmentKey, metricsinfo.RequestParamsInQC))
+	router.GET(http.QCTargetPath, diagnosticsAuth, getQueryComponentMetrics(node, metricsinfo.TargetKey))
+	router.GET(http.QCDistPath, diagnosticsAuth, getQueryComponentMetrics(node, metricsinfo.DistKey))
+	router.GET(http.QCReplicaPath, diagnosticsAuth, getQueryComponentMetrics(node, metricsinfo.ReplicaKey))
+	router.GET(http.QCResourceGroupPath, diagnosticsAuth, getQueryComponentMetrics(node, metricsinfo.ResourceGroupKey))
+	router.GET(http.QCAllTasksPath, diagnosticsAuth, getQueryComponentMetrics(node, metricsinfo.AllTaskKey))
+	router.GET(http.QCSegmentsPath, diagnosticsAuth, getQueryComponentMetrics(node, metricsinfo.SegmentKey, metricsinfo.RequestParamsInQC))
 
 	// QueryNode requests that are forwarded from querycoord
-	router.GET(http.QNSegmentsPath, getQueryComponentMetrics(node, metricsinfo.SegmentKey, metricsinfo.RequestParamsInQN))
-	router.GET(http.QNChannelsPath, getQueryComponentMetrics(node, metricsinfo.ChannelKey))
+	router.GET(http.QNSegmentsPath, diagnosticsAuth, getQueryComponentMetrics(node, metricsinfo.SegmentKey, metricsinfo.RequestParamsInQN))
+	router.GET(http.QNChannelsPath, diagnosticsAuth, getQueryComponentMetrics(node, metricsinfo.ChannelKey))
 
 	// DataCoord requests that are forwarded from proxy
-	router.GET(http.DCDistPath, getDataComponentMetrics(node, metricsinfo.DistKey))
-	router.GET(http.DCCompactionTasksPath, getDataComponentMetrics(node, metricsinfo.CompactionTaskKey))
-	router.GET(http.DCImportTasksPath, getDataComponentMetrics(node, metricsinfo.ImportTaskKey))
-	router.GET(http.DCBuildIndexTasksPath, getDataComponentMetrics(node, metricsinfo.BuildIndexTaskKey))
-	router.GET(http.IndexListPath, getDataComponentMetrics(node, metricsinfo.IndexKey))
-	router.GET(http.DCSegmentsPath, getDataComponentMetrics(node, metricsinfo.SegmentKey, metricsinfo.RequestParamsInDC))
+	router.GET(http.DCDistPath, diagnosticsAuth, getDataComponentMetrics(node, metricsinfo.DistKey))
+	router.GET(http.DCCompactionTasksPath, diagnosticsAuth, getDataComponentMetrics(node, metricsinfo.CompactionTaskKey))
+	router.GET(http.DCImportTasksPath, diagnosticsAuth, getDataComponentMetrics(node, metricsinfo.ImportTaskKey))
+	router.GET(http.DCBuildIndexTasksPath, diagnosticsAuth, getDataComponentMetrics(node, metricsinfo.BuildIndexTaskKey))
+	router.GET(http.IndexListPath, diagnosticsAuth, getDataComponentMetrics(node, metricsinfo.IndexKey))
+	router.GET(http.DCSegmentsPath, diagnosticsAuth, getDataComponentMetrics(node, metricsinfo.SegmentKey, metricsinfo.RequestParamsInDC))
 
 	// Datanode requests that are forwarded from datacoord
-	router.GET(http.DNSyncTasksPath, getDataComponentMetrics(node, metricsinfo.SyncTaskKey))
-	router.GET(http.DNSegmentsPath, getDataComponentMetrics(node, metricsinfo.SegmentKey, metricsinfo.RequestParamsInDN))
-	router.GET(http.DNChannelsPath, getDataComponentMetrics(node, metricsinfo.ChannelKey))
+	router.GET(http.DNSyncTasksPath, diagnosticsAuth, getDataComponentMetrics(node, metricsinfo.SyncTaskKey))
+	router.GET(http.DNSegmentsPath, diagnosticsAuth, getDataComponentMetrics(node, metricsinfo.SegmentKey, metricsinfo.RequestParamsInDN))
+	router.GET(http.DNChannelsPath, diagnosticsAuth, getDataComponentMetrics(node, metricsinfo.ChannelKey))
 
 	// Database requests
 	router.GET(http.DatabaseListPath, listDatabase(node))
@@ -6666,15 +6684,19 @@ func (node *Proxy) GetQuotaMetrics(ctx context.Context, req *internalpb.GetQuota
 			Status: merr.Status(err),
 		}, nil
 	}
+	if err := authorizeClusterDiagnostics(ctx, req, getQuotaMetricsFullMethod); err != nil {
+		return &internalpb.GetQuotaMetricsResponse{
+			Status: merr.Status(err),
+		}, nil
+	}
 
 	mlog.Info(context.TODO(), "receive GetQuotaMetrics request")
 
 	metricsResp, err := node.mixCoord.GetQuotaMetrics(ctx, req)
 	if err != nil {
-		mlog.Warn(context.TODO(), "GetQuotaMetrics fail",
+		mlog.Warn(ctx, "GetQuotaMetrics fail",
 			mlog.Err(err))
-		metricsResp.Status = merr.Status(err)
-		return metricsResp, nil
+		return &internalpb.GetQuotaMetricsResponse{Status: merr.Status(err)}, nil
 	}
 	err = merr.Error(metricsResp.GetStatus())
 	if err != nil {

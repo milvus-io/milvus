@@ -31,10 +31,11 @@ func Init() {
 	c, _ := kvfactory.GetEtcdAndPath()
 	// init and select wal name
 	util.InitAndSelectWALName()
-	// register cipher for cipher message
-	if hookutil.IsClusterEncryptionEnabled() {
-		message.RegisterCipher(hookutil.GetCipher())
-	}
+	// Register a lazy cipher provider instead of loading the plugin eagerly.
+	// Cold-loading the cipher plugin accesses etcd and KMS (and starts rotation/
+	// polling loops on coordinator roles), so a standby server such as MixCoord
+	// must not load it before becoming active.
+	message.RegisterCipherProvider(hookutil.GetCipher)
 	singleton = newWALAccesser(c)
 }
 

@@ -44,6 +44,15 @@ ParsePksFromIDs(std::vector<PkType>& pks,
                 DataType data_type,
                 const IdArray& data);
 
+// Resolves a single row's primary key via bulk_subscript while propagating
+// cancellation/load priority and recording scanned bytes in search_result.
+std::optional<PkType>
+LookupSegmentPk(const SegmentInternalInterface& segment,
+                FieldId pk_field_id,
+                int64_t offset,
+                milvus::OpContext* op_context,
+                SearchResult& search_result);
+
 int64_t
 GetSizeOfIdArray(const IdArray& data);
 
@@ -219,15 +228,18 @@ TimestampToPhysicalMs(Timestamp timestamp) {
     return timestamp >> LOGICAL_BITS;
 }
 
+// Returns native-width FieldData: INT8/INT16 are not widened to INT32.
+// Pass the QueryContext read snapshot for pinned reads; nullptr reads live state.
 FieldDataPtr
-bulk_script_field_data(milvus::OpContext* op_ctx,
-                       FieldId fieldId,
-                       DataType dataType,
-                       const int64_t* seg_offsets,
-                       int64_t count,
-                       const segcore::SegmentInternalInterface* segment,
-                       TargetBitmap& valid_view,
-                       bool small_int_raw_type = false);
+bulk_script_field_data(
+    milvus::OpContext* op_ctx,
+    FieldId fieldId,
+    DataType dataType,
+    const int64_t* seg_offsets,
+    int64_t count,
+    const segcore::SegmentInternalInterface* segment,
+    TargetBitmap& valid_view,
+    const std::shared_ptr<const SegmentReadSnapshot>& read_snapshot = nullptr);
 
 /**
  * @brief Check if an operation has been cancelled and throw if so.
@@ -283,13 +295,14 @@ GetEffectiveSearchTopk(const SearchInfo& search_info) {
                     lower_bound);
 }
 
-// SortEqualScoresByPks normalizes the in-segment ordering by sorting
-// equal-score runs by PK ASC, in place. The C++ search engine returns rows in
-// score DESC order but with undefined PK order within equal-score runs; the
-// Go reduce path requires a deterministic order so PK dedup picks the same
-// row across runs. Operates on seg_offsets_, distances_, primary_keys_, and
-// (if present) element_indices_ and composite_group_by_values_, using an in-place
-// cyclic permutation.
+// SortEqualScoresByPks normalizes the in-segment ordering by sorting runs of
+// exactly equal scores by PK ASC (and element_index ASC for element-level
+// results), in place. The C++ search engine returns rows in score DESC order
+// but with undefined PK order within equal-score runs; the Go reduce path
+// requires a deterministic order so PK dedup picks the same row across runs.
+// Permutes primary_keys_, seg_offsets_, and (if present) element_indices_ and
+// composite_group_by_values_ using in-place cycles. distances_ remain
+// unchanged because each run contains only equal scores.
 void
 SortEqualScoresByPks(SearchResult* search_result);
 

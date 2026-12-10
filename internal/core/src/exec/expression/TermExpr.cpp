@@ -262,9 +262,6 @@ PhyTermFilterExpr::ExecVisitorImplTemplateJson(EvalCtx& context) {
     } else {
         if (exec_path_ == ExprExecPath::ScalarIndex && !has_offset_input_) {
             if constexpr (std::is_same_v<ValueType, int64_t>) {
-                if (PinnedJsonIndexIsFlat()) {
-                    return ExecVisitorImplForIndex<int64_t>();
-                }
                 return ExecVisitorImplForIndex<double>();
             } else {
                 return ExecVisitorImplForIndex<ValueType>();
@@ -590,6 +587,9 @@ PhyTermFilterExpr::ExecJsonInVariableByStats() {
                                        std::string_view,
                                        ValueType>;
     auto real_batch_size = GetNextBatchSize();
+    if (real_batch_size == 0) {
+        return nullptr;
+    }
 
     auto pointer = milvus::index::JsonPointer(expr_->column_.nested_path_);
     if (!arg_inited_) {
@@ -746,8 +746,8 @@ PhyTermFilterExpr::ExecJsonInVariableByStats() {
         CachePut(CacheElapsedUs(cache_compute_start));
     }
 
-    auto res = MoveOrSliceBitmap(*cached_index_chunk_res_,
-                                 *cached_index_chunk_valid_res_,
+    auto res = MoveOrSliceBitmap(cached_index_chunk_res_,
+                                 cached_index_chunk_valid_res_,
                                  current_data_global_pos_,
                                  real_batch_size);
     MoveCursor();
@@ -1292,30 +1292,25 @@ PhyTermFilterExpr::DetermineExecPath() {
         return;
     }
 
-    SegmentExpr::DetermineExecPath();
-    if (exec_path_ != ExprExecPath::ScalarIndex) {
-        return;
-    }
-
     if (data_type == DataType::JSON && !expr_->vals_.empty() &&
         expr_->vals_[0].val_case() ==
-            proto::plan::GenericValue::ValCase::kInt64Val) {
-        const auto has_unsafe_literal = std::any_of(
+            proto::plan::GenericValue::ValCase::kInt64Val &&
+        std::any_of(
             expr_->vals_.begin(), expr_->vals_.end(), [this](const auto& val) {
                 return !IsInt64SafeForJsonDoubleIndex(val.int64_val());
-            });
-        if (has_unsafe_literal && !PinnedJsonIndexIsFlat()) {
-            exec_path_ = ExprExecPath::RawData;
-        }
+            })) {
+        exec_path_ = ExprExecPath::RawData;
         return;
     }
+    SegmentExpr::DetermineExecPath();
 
     // IN / NOT IN is a disjunction of equalities. Ask the pinned string index
     // whether it wants the equality op (represented as Equal): FMINDEX declines
     // it (a term set of exact values is better served by the scan / an equality
     // index), while INVERTED and the others accept it (base default). FMINDEX is
     // VARCHAR-only, so only the string path needs the check.
-    if ((data_type == DataType::VARCHAR || data_type == DataType::TEXT) &&
+    if (exec_path_ == ExprExecPath::ScalarIndex &&
+        (data_type == DataType::VARCHAR || data_type == DataType::TEXT) &&
         !SegmentExpr::CanUseIndexForOp<std::string>(
             proto::plan::OpType::Equal)) {
         exec_path_ = ExprExecPath::RawData;

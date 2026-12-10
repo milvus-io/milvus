@@ -421,6 +421,7 @@ func Test_parseIndexParamsSkipsStructSubFieldOriginMarker(t *testing.T) {
 			TypeParams: []*commonpb.KeyValuePair{
 				{Key: DimKey, Value: "128"},
 				{Key: common.StructSubFieldAddedKey, Value: "true"},
+				{Key: common.ArrayTextMatchKey, Value: "true"},
 			},
 		},
 	}

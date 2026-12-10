@@ -22,6 +22,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestDataCoordNumSegmentsWithStorageVersionAndFormat(t *testing.T) {
@@ -112,4 +113,32 @@ func TestDataCoordNumSegmentsLabelNames(t *testing.T) {
 
 	// Clean up
 	DataCoordNumSegments.Reset()
+}
+
+func TestCleanupDataCoordSnapshotCreateDuration(t *testing.T) {
+	DataCoordSnapshotCreateDuration.Reset()
+	t.Cleanup(DataCoordSnapshotCreateDuration.Reset)
+	registry := prometheus.NewRegistry()
+	registry.MustRegister(DataCoordSnapshotCreateDuration)
+	for _, status := range []string{SuccessLabel, FailLabel} {
+		DataCoordSnapshotCreateDuration.WithLabelValues("47097", status).Observe(1)
+		DataCoordSnapshotCreateDuration.WithLabelValues("47098", status).Observe(2)
+	}
+
+	CleanupDataCoordWithCollectionID(47097)
+
+	families, err := registry.Gather()
+	require.NoError(t, err)
+	require.Len(t, families, 1)
+	require.Equal(t, "milvus_datacoord_snapshot_create_duration_seconds", families[0].GetName())
+	require.Len(t, families[0].Metric, 2)
+	for _, sample := range families[0].Metric {
+		for _, label := range sample.GetLabel() {
+			if label.GetName() == collectionIDLabelName {
+				require.Equal(t, "47098", label.GetValue())
+			}
+		}
+		require.EqualValues(t, 1, sample.GetHistogram().GetSampleCount())
+		require.Equal(t, float64(2), sample.GetHistogram().GetSampleSum())
+	}
 }

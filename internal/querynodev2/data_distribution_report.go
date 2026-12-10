@@ -122,6 +122,7 @@ func (c *dataDistributionDeltaTracker) markChannelRemove(channel string) {
 }
 
 func buildSegmentVersionInfo(s segments.Segment) *querypb.SegmentVersionInfo {
+	loadInfo := s.LoadInfo()
 	return &querypb.SegmentVersionInfo{
 		ID:                 s.ID(),
 		Collection:         s.Collection(),
@@ -135,8 +136,9 @@ func buildSegmentVersionInfo(s segments.Segment) *querypb.SegmentVersionInfo {
 			return info.IndexInfo.IndexID, info.IndexInfo
 		}),
 		JsonStatsInfo: s.GetFieldJSONIndexStats(),
-		ManifestPath:  s.LoadInfo().GetManifestPath(),
-		DataVersion:   proto.Int32(s.LoadInfo().GetDataVersion()),
+		ManifestPath:  loadInfo.GetManifestPath(),
+		DataVersion:   proto.Int32(loadInfo.GetDataVersion()),
+		NumRows:       proto.Int64(loadInfo.GetNumOfRows()),
 	}
 }
 

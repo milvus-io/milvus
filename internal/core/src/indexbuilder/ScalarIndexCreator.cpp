@@ -162,10 +162,9 @@ ScalarIndexCreator::ScalarIndexCreator(
             config, milvus::index::TANTIVY_INDEX_VERSION)
             .value_or(milvus::index::TANTIVY_INDEX_LATEST_VERSION);
 
-    auto is_text_match_str =
-        milvus::index::GetValueFromConfig<std::string>(config, "is_text_match")
-            .value_or("false");
-    index_info.is_text_match = (is_text_match_str == "true");
+    index_info.is_text_match =
+        milvus::index::GetValueFromConfig<bool>(config, "is_text_match")
+            .value_or(false);
 
     index_info.analyzer_extra_info =
         milvus::index::GetValueFromConfig<std::string>(config,

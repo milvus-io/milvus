@@ -34,7 +34,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -166,6 +165,22 @@ func ResolveSegmentEstimateLogs(schema *schemapb.CollectionSchema, loadInfo *que
 	return binlogs, deltalogs
 }
 
+// An indexed BM25 function output does not need its separate raw column.
+func indexSkipsRawField(schema *schemapb.CollectionSchema, field *schemapb.FieldSchema, index *querypb.FieldIndexInfo, hasRaw, preferFieldData, manifest bool) (bool, error) {
+	isVector := typeutil.IsVectorType(field.GetDataType())
+	if hasRaw && !preferFieldData {
+		// Manifest scalar columns remain resident for column-based reads.
+		return isVector || !manifest, nil
+	}
+	if !isVector {
+		return false, nil
+	}
+	if _, err := funcutil.GetAttrByKeyFromRepeatedKV(common.MetricTypeKey, index.GetIndexParams()); err != nil {
+		return false, err
+	}
+	return !preferFieldData && typeutil.IsBM25FunctionOutputField(field, schema), nil
+}
+
 func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, options SegmentFinalEstimateOptions, runner Runner) (SegmentResourceUsage, error) {
 	if schema == nil {
 		return SegmentResourceUsage{}, merr.WrapErrServiceInternalMsg("collection schema is nil")
@@ -188,6 +203,7 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 		id2Binlogs[fieldBinlog.GetFieldID()] = fieldBinlog
 	}
 
+	skipRawFields := typeutil.NewUniqueSet()
 	for _, fieldIndexInfo := range loadInfo.GetIndexInfos() {
 		if len(fieldIndexInfo.GetIndexFilePaths()) == 0 {
 			continue
@@ -211,24 +227,15 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 		evictable.MemoryBytes += estimate.FinalMemoryBytes
 		evictable.DiskBytes += estimate.FinalDiskBytes
 
-		if estimate.HasRawData && !options.PreferFieldDataWhenIndexHasRawData {
-			delete(id2Binlogs, fieldID)
-			continue
-		}
-
-		if !typeutil.IsVectorType(fieldSchema.GetDataType()) {
-			continue
-		}
-
-		metricType, err := funcutil.GetAttrByKeyFromRepeatedKV(common.MetricTypeKey, fieldIndexInfo.GetIndexParams())
+		skip, err := indexSkipsRawField(schema, fieldSchema, fieldIndexInfo, estimate.HasRawData, options.PreferFieldDataWhenIndexHasRawData, loadInfo.GetManifestPath() != "")
 		if err != nil {
 			return SegmentResourceUsage{}, errors.Wrapf(err, "failed to estimate final resource usage of index, metric type not found, collection %d, segment %d, indexBuildID %d",
 				loadInfo.GetCollectionID(),
 				loadInfo.GetSegmentID(),
 				fieldIndexInfo.GetBuildID())
 		}
-		if metricType == metric.BM25 {
-			delete(id2Binlogs, fieldID)
+		if skip {
+			skipRawFields.Insert(fieldID)
 		}
 	}
 
@@ -236,6 +243,9 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 		fieldIDs := fieldBinlog.GetChildFields()
 		if len(fieldIDs) == 0 {
 			fieldIDs = []int64{fieldID}
+		}
+		if skipRawFields.Contain(fieldIDs...) {
+			continue
 		}
 		binlogSize := uint64(fieldBinlogMemorySize(fieldBinlog))
 
@@ -348,6 +358,7 @@ func EstimateSegmentLoadingResource(ctx context.Context, schema *schemapb.Collec
 		return SegmentResourceUsage{}, err
 	}
 	indexedFields := make(map[int64]struct{})
+	skipRawFields := typeutil.NewUniqueSet()
 
 	// PART 1: calculate size of indexes
 	for _, fieldIndexInfo := range loadInfo.IndexInfos {
@@ -360,8 +371,6 @@ func EstimateSegmentLoadingResource(ctx context.Context, schema *schemapb.Collec
 				continue
 			}
 			indexedFields[fieldID] = struct{}{}
-
-			isVectorType := typeutil.IsVectorType(fieldSchema.GetDataType())
 
 			estimateResult, err := EstimateIndexLoadResourceWithRunner(ctx, fieldSchema, loadInfo, fieldIndexInfo, runner)
 			if err != nil {
@@ -380,30 +389,15 @@ func EstimateSegmentLoadingResource(ctx context.Context, schema *schemapb.Collec
 				fieldGPUMemorySize = append(fieldGPUMemorySize, estimateResult.MaxMemoryBytes)
 			}
 
-			// could skip binlog or
-			// could be missing for new field or storage v2 group 0
-			if estimateResult.HasRawData &&
-				!options.PreferFieldDataWhenIndexHasRawData {
-				delete(id2Binlogs, fieldID)
-				continue
-			}
-
-			// BM25 only checks vector datatype
-			// scalar index does not have metrics type key
-			if !isVectorType {
-				continue
-			}
-
-			metricType, err := funcutil.GetAttrByKeyFromRepeatedKV(common.MetricTypeKey, fieldIndexInfo.IndexParams)
+			skip, err := indexSkipsRawField(schema, fieldSchema, fieldIndexInfo, estimateResult.HasRawData, options.PreferFieldDataWhenIndexHasRawData, loadInfo.GetManifestPath() != "")
 			if err != nil {
 				return SegmentResourceUsage{}, errors.Wrapf(err, "failed to estimate loading resource usage of index, metric type not found, collection %d, segment %d, indexBuildID %d",
 					loadInfo.GetCollectionID(),
 					loadInfo.GetSegmentID(),
 					fieldIndexInfo.GetBuildID())
 			}
-			// skip raw data for BM25 index
-			if metricType == metric.BM25 {
-				delete(id2Binlogs, fieldID)
+			if skip {
+				skipRawFields.Insert(fieldID)
 			}
 		}
 	}
@@ -414,6 +408,9 @@ func EstimateSegmentLoadingResource(ctx context.Context, schema *schemapb.Collec
 		// legacy default split
 		if len(fieldIDs) == 0 {
 			fieldIDs = []int64{fieldID}
+		}
+		if skipRawFields.Contain(fieldIDs...) {
+			continue
 		}
 		binlogSize := uint64(loadingFieldBinlogMemorySize(fieldBinlog))
 
@@ -513,8 +510,8 @@ func EstimateSegmentLoadingResource(ctx context.Context, schema *schemapb.Collec
 	//      because their binlogs are already in Arrow IPC format). When tiered
 	//      eviction is enabled, the caching layer reserves this loading
 	//      overhead, so Go must not reserve the same raw-data margin again.
-	//   2. Full-lazy path (all external fields warmup=disable): no eager
-	//      load, so subtract the raw data size that PART 2 added.
+	//   2. When raw-data loading can be skipped: subtract the raw data size
+	//      that PART 2 added.
 	// Also propagate EstimatedBytesPerRow to the C++ ManifestGroupTranslator
 	// so the tiered-cache layer sizes chunks correctly.
 	if typeutil.IsExternalCollection(schema) && loadInfo.GetNumOfRows() > 0 {
@@ -524,8 +521,8 @@ func EstimateSegmentLoadingResource(ctx context.Context, schema *schemapb.Collec
 		}
 		loadInfo.EstimatedBytesPerRow = fakeBinlogMemSize / loadInfo.GetNumOfRows()
 
-		if isExternalCollectionLazyLoadForLoading(schema) {
-			// Full-lazy -> zero eager load. Undo PART 2's rawSize addition.
+		if canSkipExternalRawDataLoading(schema, indexedFields, loadInfo.GetTextStatsLogs(), options) {
+			// No raw-data loading is budgeted. Undo PART 2's rawSize addition.
 			// Safety factor does not apply: no peak to cover.
 			if segMemoryLoadingSize >= uint64(fakeBinlogMemSize) {
 				segMemoryLoadingSize -= uint64(fakeBinlogMemSize)
@@ -670,11 +667,30 @@ func supportInterimIndexDataTypeForLoading(dataType schemapb.DataType) bool {
 		dataType == schemapb.DataType_BFloat16Vector
 }
 
-func isExternalCollectionLazyLoadForLoading(schema *schemapb.CollectionSchema) bool {
+// canSkipExternalRawDataLoading reports whether the loading estimate can omit
+// source raw-data memory. It accounts for warmup and mandatory load-time reads.
+// Keep this conservative check aligned with ChunkedSegmentSealedImpl's
+// resolve_field_data_warmup_policy, CanUseLazyManifestField, Struct offset loading,
+// and generate_interim_index. Unlike segcore, this estimate does not have the full
+// runtime index state: it retains the budget when interim preparation is possible,
+// even if segcore's additional index metadata checks ultimately skip that work.
+func canSkipExternalRawDataLoading(schema *schemapb.CollectionSchema, indexedFields map[int64]struct{}, textStats map[int64]*datapb.TextIndexStats, options SegmentLoadingEstimateOptions) bool {
+	// Struct offsets read a child column before segment publication, even with warmup disabled.
+	if len(schema.GetStructArrayFields()) > 0 {
+		return false
+	}
 	resolver := typeutil.NewStorageColumnResolver(schema)
 	for _, field := range schema.GetFields() {
 		if !resolver.IsSourceDataField(field) {
 			continue
+		}
+		// Local text-index creation reads the source column regardless of warmup.
+		if _, hasTextIndex := textStats[field.GetFieldID()]; !hasTextIndex && typeutil.IsTextMatchEnabled(field) {
+			return false
+		}
+		// Geometry cache construction reads the source column regardless of warmup.
+		if field.GetDataType() == schemapb.DataType_Geometry && paramtable.Get().QueryNodeCfg.EnableGeometryCache.GetAsBool() {
+			return false
 		}
 		if resolver.IsMilvusTable() && field.GetIsPrimaryKey() {
 			// Real-PK milvus-table segments always load the source PK column and
@@ -683,6 +699,18 @@ func isExternalCollectionLazyLoadForLoading(schema *schemapb.CollectionSchema) b
 			return false
 		}
 		policy := getFieldWarmupPolicyForLoading(field)
+		if _, hasIndex := indexedFields[field.GetFieldID()]; typeutil.IsVectorType(field.GetDataType()) && !hasIndex {
+			// Interim preparation can read raw vectors even when warmup is disabled.
+			if options.EnableInterimSegmentIndex && !options.GrowingMmapEnabled && supportInterimIndexDataTypeForLoading(field.GetDataType()) {
+				return false
+			}
+			// Without a usable index, segcore warms raw vectors as the search index.
+			var exist bool
+			policy, exist = common.GetWarmupPolicyByKey(common.WarmupVectorIndexKey, schema.GetProperties()...)
+			if !exist {
+				policy = paramtable.Get().QueryNodeCfg.TieredWarmupVectorIndex.GetValue()
+			}
+		}
 		if policy != common.WarmupDisable {
 			return false
 		}

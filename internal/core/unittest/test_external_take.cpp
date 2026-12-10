@@ -14,6 +14,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <arrow/array/concatenate.h>
+#include <arrow/memory_pool.h>
 #include <nlohmann/json.hpp>
 #include "milvus-storage/filesystem/fs.h"
 #include <arrow/array.h>
@@ -1023,7 +1025,8 @@ BuildInternalSchemaWithTextAndDynamicFields() {
 
 std::shared_ptr<arrow::Table>
 BuildInternalTakeArrowTableWithTextAndDynamicFields(
-    const InternalSchemaWithTextAndDynamicFields& info) {
+    const InternalSchemaWithTextAndDynamicFields& info,
+    bool null_dynamic_row = false) {
     arrow::Int64Builder int64_b;
     arrow::BinaryBuilder text_b;
     arrow::BinaryBuilder dynamic_b;
@@ -1035,6 +1038,10 @@ BuildInternalTakeArrowTableWithTextAndDynamicFields(
                         .Append(encoded_text.data(),
                                 static_cast<int32_t>(encoded_text.size()))
                         .ok());
+        if (null_dynamic_row && i == 1) {
+            EXPECT_TRUE(dynamic_b.AppendNull().ok());
+            continue;
+        }
         auto dynamic = R"({"foo":)" + std::to_string(i) + R"(,"bar":true})";
         EXPECT_TRUE(
             dynamic_b
@@ -2363,6 +2370,67 @@ TEST(InternalTakeTest, TryTakeForSearch_ProjectsDynamicField) {
     EXPECT_EQ(dynamic_data->scalars().json_data().data(1), R"({"foo":0})");
 }
 
+TEST(InternalTakeTest, NullableDynamicProjectionPreservesRows) {
+    for (bool external : {false, true}) {
+        auto info = BuildInternalSchemaWithTextAndDynamicFields();
+        if (external) {
+            info.base.schema->set_external_source("s3://bucket/snapshot");
+            info.base.schema->set_external_spec(R"({"format":"milvus-table"})");
+        }
+        auto table =
+            BuildInternalTakeArrowTableWithTextAndDynamicFields(info, true);
+        SegmentSealedUPtr holder;
+        auto* segment = CreateExternalSegment(holder, info.base.schema);
+        segment->SetReaderForTesting(std::make_unique<MockTakeReader>(table));
+        segment->SetUseTakeForOutputForTesting(true);
+        // Include repeated and reordered null rows to exercise result_mapping.
+        std::vector<int64_t> offsets = {1, 3, 1, 0};
+        for (bool project : {false, true}) {
+            SCOPED_TRACE(::testing::Message()
+                         << "external=" << external << " project=" << project);
+            auto check = [&](const DataArray& data) {
+                ASSERT_EQ(data.scalars().json_data().data_size(), 4);
+                const auto& validity = GetFieldDataRowValidData(data);
+                ASSERT_EQ(validity.size(), 4);
+                EXPECT_FALSE(validity[0]);
+                EXPECT_TRUE(validity[1]);
+                EXPECT_FALSE(validity[2]);
+                EXPECT_TRUE(validity[3]);
+                EXPECT_TRUE(data.scalars().json_data().data(0).empty());
+                EXPECT_TRUE(data.scalars().json_data().data(2).empty());
+                EXPECT_EQ(data.scalars().json_data().data(1),
+                          project ? R"({"foo":3})" : R"({"foo":3,"bar":true})");
+                EXPECT_EQ(data.scalars().json_data().data(3),
+                          project ? R"({"foo":0})" : R"({"foo":0,"bar":true})");
+            };
+            auto retrieve =
+                std::make_unique<query::RetrievePlan>(info.base.schema);
+            retrieve->field_ids_ = {info.dynamic_id};
+            if (project) {
+                retrieve->target_dynamic_fields_ = {"foo"};
+            }
+            auto result = std::make_unique<proto::segcore::RetrieveResults>();
+            ASSERT_TRUE(segment->TryTakeForRetrieve(retrieve.get(),
+                                                    result,
+                                                    offsets.data(),
+                                                    offsets.size(),
+                                                    false,
+                                                    false));
+            ASSERT_EQ(result->fields_data_size(), 1);
+            check(result->fields_data(0));
+            auto search = std::make_unique<query::Plan>(info.base.schema);
+            search->target_entries_ = {info.dynamic_id};
+            if (project) {
+                search->target_dynamic_fields_ = {"foo"};
+            }
+            SearchResult search_result;
+            ASSERT_TRUE(segment->TestTryTakeForSearch(
+                search.get(), offsets.data(), offsets.size(), search_result));
+            check(*search_result.output_fields_data_.at(info.dynamic_id));
+        }
+    }
+}
+
 // ---------- TryTakeForRetrieve: error & edge-case paths ----------
 
 // take() returns error → fallback
@@ -3553,8 +3621,8 @@ TEST(InjectExtfsAllowlist, CaseSensitiveAllowlist) {
     milvus_storage::api::Properties props;
     const int64_t coll_id = 42;
     // The allowlist is case-sensitive — an attacker cannot smuggle a secret
-    // key by changing case. Only the lowercase form "access_key_id" is
-    // recognised.
+    // key by changing case. A case variant of an allowlisted key fails the
+    // request, as Go's extfs allowlist check (ParseExternalSpec) does.
     std::string spec = R"({
         "format": "parquet",
         "extfs": {
@@ -3562,8 +3630,9 @@ TEST(InjectExtfsAllowlist, CaseSensitiveAllowlist) {
         }
     })";
 
-    ::InjectExternalSpecProperties(
-        props, coll_id, "s3://s3.amazonaws.com/bucket/key", spec);
+    EXPECT_THROW(::InjectExternalSpecProperties(
+                     props, coll_id, "s3://s3.amazonaws.com/bucket/key", spec),
+                 milvus::SegcoreError);
 
     // The non-allowlisted upper-case variant must not land under its own
     // name or be silently case-folded into the lowercase slot.
@@ -3571,6 +3640,152 @@ TEST(InjectExtfsAllowlist, CaseSensitiveAllowlist) {
     // Layer 0 empties static credentials; the case-variant bypass attempt
     // must not fill the lowercase slot.
     EXPECT_EQ(std::get<std::string>(props.at("extfs.42.access_key_id")), "");
+}
+
+// Go's encoding/json reads a top-level key that equals an ExternalSpec field
+// ignoring case as that field, lets a later occurrence override an earlier one
+// and merges two extfs objects. This reader reads one occurrence, so a spec
+// that sets one key twice is rejected.
+TEST(InjectExtfsAllowlist, KeysSetTwiceAreRejected) {
+    const std::vector<std::pair<std::string, std::string>> cases = {
+        {R"({"extfs":{"use_iam":"true"},"extfs":{"use_iam":"false","access_key_id":"AK","access_key_value":"SK"}})",
+         "external_spec key 'extfs' is duplicated"},
+        {R"({"extfs":{"use_iam":"true"},"\u0065xtfs":{"use_iam":"false"}})",
+         "external_spec key 'extfs' is duplicated"},
+        {R"({"format":"parquet","format":"lance-table"})",
+         "external_spec key 'format' is duplicated"},
+        {R"({"extfs":{"use_iam":"true"},"Extfs":{"use_iam":"false"}})",
+         "external_spec keys 'extfs' and 'Extfs' differ only in case"},
+        {R"({"Extfs":{"use_iam":"true"},"EXTFS":{"use_iam":"false"}})",
+         "external_spec keys 'Extfs' and 'EXTFS' differ only in case"},
+        {R"({"Format":"lance-table","format":"parquet"})",
+         "external_spec keys 'Format' and 'format' differ only in case"},
+        {R"({"format":"iceberg-table","snapshot_id":"7","Snapshot_ID":"8"})",
+         "external_spec keys 'snapshot_id' and 'Snapshot_ID' differ only in "
+         "case"},
+        // U+017F (long s) folds to 's' in Go.
+        {"{\"extfs\":{\"region\":\"us-east-1\"},"
+         "\"extf\xC5\xBF\":{\"region\":\"us-west-2\"}}",
+         "differ only in case"},
+        {R"({"extfs":{"use_iam":"true","use_iam":""}})",
+         "extfs key 'use_iam' is duplicated"},
+        {R"({"EXTFS":{"region":"a","region":"b"}})",
+         "extfs key 'region' is duplicated"},
+        {R"({"extfs":{"Use_IAM":"true"}})",
+         "extfs key 'Use_IAM' must be written as 'use_iam'"},
+        {R"({"Extfs":{"Use_IAM":"true"}})",
+         "extfs key 'Use_IAM' must be written as 'use_iam'"},
+        // U+212A (Kelvin sign) folds to 'k' in Go.
+        {"{\"extfs\":{\"access_\xE2\x84\xAA"
+         "ey_id\":\"AK\"}}",
+         "must be written as 'access_key_id'"},
+    };
+    for (const auto& [spec, expected] : cases) {
+        SCOPED_TRACE(spec);
+        milvus_storage::api::Properties props;
+        try {
+            ::InjectExternalSpecProperties(
+                props, 42, "s3://s3.amazonaws.com/bucket/key", spec);
+            FAIL() << "expected the spec to be rejected";
+        } catch (const milvus::SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(),
+                      milvus::ErrorCode::InvalidParameter);
+            EXPECT_NE(std::string(error.what()).find(expected),
+                      std::string::npos)
+                << error.what();
+        }
+    }
+
+    // Keys that only resemble a canonical key stay unknown and are dropped.
+    milvus_storage::api::Properties props;
+    ::InjectExternalSpecProperties(
+        props,
+        42,
+        "s3://s3.amazonaws.com/bucket/key",
+        R"({"comment":"a","Comment":"b","extfs":{"region":"us-west-2"}})");
+    EXPECT_EQ(std::get<std::string>(props.at("extfs.42.region")), "us-west-2");
+}
+
+// A lone non-canonical spelling is read as the canonical key, as Go reads it.
+TEST(InjectExtfsAllowlist, LoneCaseVariantsAreRead) {
+    {
+        milvus_storage::api::Properties props;
+        ::InjectExternalSpecProperties(
+            props,
+            42,
+            "s3://s3.amazonaws.com/bucket/key",
+            R"({"Format":"iceberg-table","Snapshot_ID":"7","EXTFS":{"region":"us-west-2"}})");
+        EXPECT_EQ(std::get<std::string>(props.at("extfs.42.region")),
+                  "us-west-2");
+        const auto snapshot_id = milvus_storage::api::GetValue<int64_t>(
+            props, PROPERTY_READER_EXTTABLE_SNAPSHOT_ID);
+        ASSERT_TRUE(snapshot_id.ok()) << snapshot_id.status().ToString();
+        EXPECT_EQ(*snapshot_id, 7);
+    }
+    {
+        // U+017F (long s) folds to 's' in Go, so this key is extfs.
+        milvus_storage::api::Properties props;
+        ::InjectExternalSpecProperties(
+            props,
+            42,
+            "s3://s3.amazonaws.com/bucket/key",
+            "{\"extf\xC5\xBF\":{\"region\":\"us-west-2\"}}");
+        EXPECT_EQ(std::get<std::string>(props.at("extfs.42.region")),
+                  "us-west-2");
+    }
+}
+
+// Go decodes escapes in keys, so "extfs", "format" and "snapshot_id" are
+// found by their unescaped names; simdjson's find_field compares raw bytes.
+TEST(InjectExtfsAllowlist, EscapedKeysAreRead) {
+    milvus_storage::api::Properties props;
+    ::InjectExternalSpecProperties(
+        props,
+        42,
+        "s3://s3.amazonaws.com/bucket/key",
+        R"({"\u0066ormat":"iceberg-table","snapshot_\u0069d":"7","\u0065xtfs":{"region":"us-west-2"}})");
+
+    EXPECT_EQ(std::get<std::string>(props.at("extfs.42.region")), "us-west-2");
+    const auto snapshot_id = milvus_storage::api::GetValue<int64_t>(
+        props, PROPERTY_READER_EXTTABLE_SNAPSHOT_ID);
+    ASSERT_TRUE(snapshot_id.ok()) << snapshot_id.status().ToString();
+    EXPECT_EQ(*snapshot_id, 7);
+}
+
+// Go's encoding/json decodes an escaped lone surrogate in a key as U+FFFD and
+// accepts the spec, so it must load here too.
+TEST(InjectExtfsAllowlist, LoneSurrogateKeyEscapeIsRead) {
+    milvus_storage::api::Properties props;
+    ::InjectExternalSpecProperties(
+        props,
+        42,
+        "s3://s3.amazonaws.com/bucket/key",
+        R"({"format":"parquet","comment\ud800":"x","extfs":{"region":"us-west-2"}})");
+    EXPECT_EQ(std::get<std::string>(props.at("extfs.42.region")), "us-west-2");
+}
+
+// A spec simdjson cannot read fails instead of loading without its extfs. Go
+// decodes invalid UTF-8 as U+FFFD, so it may have accepted such a spec.
+TEST(InjectExtfsAllowlist, UnreadableSpecIsRejected) {
+    for (const std::string& spec :
+         {std::string("{\"comment\":\"\xC5\","
+                      "\"extfs\":{\"region\":\"us-west-2\"}}"),
+          std::string(R"({"extfs":{"region":"us-west-2"},)")}) {
+        SCOPED_TRACE(spec);
+        milvus_storage::api::Properties props;
+        try {
+            ::InjectExternalSpecProperties(
+                props, 42, "s3://s3.amazonaws.com/bucket/key", spec);
+            FAIL() << "expected the spec to be rejected";
+        } catch (const milvus::SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(),
+                      milvus::ErrorCode::InvalidParameter);
+            EXPECT_NE(std::string(error.what())
+                          .find("external_spec cannot be parsed"),
+                      std::string::npos)
+                << error.what();
+        }
+    }
 }
 
 TEST(InjectExtfsAllowlist, EmptySpecNoExtfsSection) {
@@ -4570,12 +4785,8 @@ TEST(InjectExtfsAllowlist, BrokerFormatCompatibility) {
                         milvus_storage::FilesystemCache::resolve_config(
                             props, "s3://" + address + "/bucket/path");
                     ASSERT_TRUE(config.ok()) << config.status();
-                    const bool talon_supported =
-                        iam || std::string_view(cloud) == "aws";
                     EXPECT_EQ(config->talon_mode,
-                              talon_supported
-                                  ? milvus_storage::TalonMode::Full
-                                  : milvus_storage::TalonMode::Disabled);
+                              milvus_storage::TalonMode::Full);
                 }
                 spec["extfs"].erase("credential_endpoint");
                 milvus_storage::api::Properties props;
@@ -5221,9 +5432,7 @@ TEST(InjectExtfsAllowlist, S3BrokerTargetRoleAcrossClouds) {
             EXPECT_EQ(config->access_key_id, "");
             EXPECT_EQ(config->access_key_value, "");
             EXPECT_EQ(config->talon_mode,
-                      std::string_view(cloud) == "aws"
-                          ? milvus_storage::TalonMode::SmallReads
-                          : milvus_storage::TalonMode::Disabled);
+                      milvus_storage::TalonMode::SmallReads);
         }
         // A target role and the Broker's own identity are different modes.
         auto spec = valid;
@@ -5505,3 +5714,239 @@ TEST_F(AwsInstanceProfileDeathTest,
 
 }  // namespace
 }  // namespace milvus::storage
+
+TEST(SchemaExternalColumns, OrdinaryStructChildrenSharePhysicalParent) {
+    milvus::proto::schema::CollectionSchema source;
+    source.set_external_source("s3://bucket/data");
+    source.set_external_spec(R"({"format":"parquet"})");
+    auto* pk = source.add_fields();
+    pk->set_name("pk");
+    pk->set_fieldid(100);
+    pk->set_data_type(milvus::proto::schema::DataType::Int64);
+    pk->set_is_primary_key(true);
+    auto* parent = source.add_struct_array_fields();
+    parent->set_name("items");
+    parent->set_external_field("raw_items");
+    parent->set_fieldid(200);
+    for (int64_t i = 0; i < 2; ++i) {
+        auto* child = parent->add_fields();
+        child->set_name(i == 0 ? "items[a]" : "items[b]");
+        child->set_fieldid(101 + i);
+        child->set_data_type(milvus::proto::schema::DataType::Array);
+        child->set_element_type(milvus::proto::schema::DataType::Int64);
+        child->set_nullable(true);
+        child->set_external_field(i == 0 ? "raw_items[a]" : "raw_items[b]");
+    }
+    auto schema = Schema::ParseFrom(source);
+    EXPECT_EQ(*schema->GetExternalColumnNames(),
+              std::vector<std::string>{"raw_items"});
+    EXPECT_EQ(schema->GetPhysicalColumnName(FieldId(101)), "raw_items");
+    EXPECT_EQ(schema->GetPhysicalColumnName(FieldId(102)), "raw_items");
+    const auto projections =
+        schema->GetOrdinaryStructProjections(schema->get_field_ids());
+    ASSERT_EQ(projections.size(), 1);
+    EXPECT_EQ(projections.at("raw_items").parent_field_id, FieldId(200));
+    EXPECT_EQ(projections.at("raw_items").child_field_ids,
+              (std::vector<FieldId>{FieldId(101), FieldId(102)}));
+    milvus::proto::schema::FieldSchema field;
+    field.set_name("items[a]");
+    field.set_fieldid(101);
+    field.set_data_type(milvus::proto::schema::DataType::Array);
+    field.set_element_type(milvus::proto::schema::DataType::Int64);
+    field.set_external_field("raw_items[a]");
+    auto mapping = milvus::ResolvePhysicalColumnMapping(false, field);
+    EXPECT_EQ(mapping.schema_column_name, "items[a]");
+    EXPECT_EQ(mapping.storage_column_name, "raw_items");
+    EXPECT_TRUE(mapping.is_external_column);
+    EXPECT_EQ(
+        milvus::ResolvePhysicalColumnMapping(true, field).storage_column_name,
+        "101");
+}
+
+namespace {
+
+// Storage take can return separate chunks for rows read from different files.
+// Keep those chunks intact instead of letting compute::Take combine them.
+class ChunkedTakeResultReader : public MockTakeReader {
+ public:
+    using MockTakeReader::MockTakeReader;
+    size_t calls = 0;
+
+    arrow::Result<std::shared_ptr<arrow::Table>>
+    take(const std::vector<int64_t>& row_indices,
+         size_t,
+         const std::shared_ptr<std::vector<std::string>>&) override {
+        ++calls;
+        EXPECT_EQ(row_indices, (std::vector<int64_t>{0, 1, 2, 3}));
+        return table_;
+    }
+};
+
+class ExternalTakeStructParentTest : public ::testing::TestWithParam<bool> {};
+
+TEST_P(ExternalTakeStructParentTest, CombinesPhysicalParentOncePerRequest) {
+    proto::schema::CollectionSchema source;
+    source.set_external_source("s3://bucket/data");
+    source.set_external_spec(R"({"format":"parquet"})");
+    auto* pk = source.add_fields();
+    pk->set_name("pk");
+    pk->set_fieldid(100);
+    pk->set_data_type(proto::schema::DataType::Int64);
+    pk->set_is_primary_key(true);
+    auto* parent = source.add_struct_array_fields();
+    parent->set_name("items");
+    parent->set_fieldid(200);
+    for (int64_t i = 0; i < 2; ++i) {
+        auto* child = parent->add_fields();
+        child->set_name(i == 0 ? "items[a]" : "items[b]");
+        child->set_fieldid(101 + i);
+        child->set_data_type(proto::schema::DataType::Array);
+        child->set_element_type(proto::schema::DataType::Int64);
+        child->set_nullable(true);
+        child->set_external_field(child->name());
+    }
+    auto schema = Schema::ParseFrom(source);
+    auto* pool = arrow::default_memory_pool();
+    auto a = std::make_shared<arrow::Int64Builder>();
+    auto b = std::make_shared<arrow::Int64Builder>();
+    auto objects = std::make_shared<arrow::StructBuilder>(
+        arrow::struct_({arrow::field("a", arrow::int64()),
+                        arrow::field("b", arrow::int64())}),
+        pool,
+        std::vector<std::shared_ptr<arrow::ArrayBuilder>>{a, b});
+    arrow::ListBuilder lists(pool, objects);
+    ASSERT_TRUE(lists.Append().ok());
+    for (int64_t value : {10, 11}) {
+        ASSERT_TRUE(objects->Append().ok());
+        ASSERT_TRUE(a->Append(value).ok());
+        ASSERT_TRUE(b->Append(value + 100).ok());
+    }
+    ASSERT_TRUE(lists.AppendNull().ok());
+    auto first = lists.Finish().ValueOrDie();
+    ASSERT_TRUE(lists.Append().ok());  // Valid empty array.
+    ASSERT_TRUE(lists.Append().ok());
+    ASSERT_TRUE(objects->Append().ok());
+    ASSERT_TRUE(a->Append(30).ok());
+    ASSERT_TRUE(b->Append(130).ok());
+    auto second = lists.Finish().ValueOrDie();
+    arrow::ArrayVector chunks{first, second};
+    const auto before_concat = pool->total_bytes_allocated();
+    auto combined = arrow::Concatenate(chunks).ValueOrDie();
+    const auto concat_bytes = pool->total_bytes_allocated() - before_concat;
+    ASSERT_GT(concat_bytes, 0);
+    auto arrow_schema = arrow::schema({arrow::field("items", first->type())});
+    auto single_table = arrow::Table::Make(
+        arrow_schema, {std::make_shared<arrow::ChunkedArray>(combined)});
+    auto multi_table = arrow::Table::Make(
+        arrow_schema, {std::make_shared<arrow::ChunkedArray>(chunks)});
+    SegmentSealedUPtr holder;
+    auto* segment = CreateExternalSegment(holder, schema);
+    auto reader = std::make_unique<ChunkedTakeResultReader>(single_table);
+    auto* reader_ptr = reader.get();
+    segment->SetReaderForTesting(std::move(reader));
+    segment->SetUseTakeForOutputForTesting(true);
+    query::RetrievePlan retrieve(schema);
+    query::Plan search(schema);
+    // Deliberately reverse child order as well as row order.
+    retrieve.field_ids_ = {FieldId(102), FieldId(101)};
+    search.target_entries_ = retrieve.field_ids_;
+    const std::vector<int64_t> offsets{3, 0, 1, 2, 3};
+    auto verify = [&](const DataArray& data, int64_t field_id) {
+        EXPECT_EQ(data.field_id(), field_id);
+        const auto& valid_data = GetFieldDataRowValidData(data);
+        ASSERT_EQ(valid_data.size(), offsets.size());
+        const auto& arrays = data.scalars().array_data();
+        EXPECT_EQ(arrays.element_type(), proto::schema::DataType::Int64);
+        ASSERT_EQ(arrays.data_size(), offsets.size());
+        const int64_t delta = field_id == 102 ? 100 : 0;
+        const std::vector<std::vector<int64_t>> expected{
+            {30 + delta}, {10 + delta, 11 + delta}, {}, {}, {30 + delta}};
+        for (size_t row = 0; row < offsets.size(); ++row) {
+            EXPECT_EQ(valid_data[row], row != 2);
+            const auto& values = arrays.data(row).long_data().data();
+            EXPECT_EQ(std::vector<int64_t>(values.begin(), values.end()),
+                      expected[row]);
+        }
+    };
+    auto run = [&]() {
+        // All fixtures are prepared before measuring the synchronous take call.
+        auto result = std::make_unique<proto::segcore::RetrieveResults>();
+        SearchResult search_result;
+        const auto before = pool->total_bytes_allocated();
+        const bool ok =
+            GetParam()
+                ? segment->TestTryTakeForSearch(
+                      &search, offsets.data(), offsets.size(), search_result)
+                : segment->TryTakeForRetrieve(&retrieve,
+                                              result,
+                                              offsets.data(),
+                                              offsets.size(),
+                                              false,
+                                              false);
+        const auto bytes = pool->total_bytes_allocated() - before;
+        EXPECT_TRUE(ok);
+        if (GetParam()) {
+            EXPECT_EQ(search_result.output_fields_data_.size(), 2);
+            for (auto id : search.target_entries_) {
+                auto it = search_result.output_fields_data_.find(id);
+                EXPECT_NE(it, search_result.output_fields_data_.end());
+                if (it != search_result.output_fields_data_.end()) {
+                    verify(*it->second, id.get());
+                }
+            }
+        } else {
+            EXPECT_EQ(result->fields_data_size(), 2);
+            for (int i = 0; i < result->fields_data_size(); ++i) {
+                verify(result->fields_data(i), retrieve.field_ids_[i].get());
+            }
+        }
+        return bytes;
+    };
+    const auto single_bytes = run();
+    reader_ptr->table_ = multi_table;
+    EXPECT_EQ(run() - single_bytes, concat_bytes);
+    // A second request must combine again, rather than reuse stale parent data.
+    EXPECT_EQ(run() - single_bytes, concat_bytes);
+}
+
+TEST_P(ExternalTakeStructParentTest, EmptyPhysicalColumnFallsBack) {
+    auto info = BuildExternalSchema();
+    auto schema = info.schema;
+    auto field_id = info.int64_id;
+    auto empty = std::make_shared<arrow::ChunkedArray>(arrow::ArrayVector{},
+                                                       arrow::int64());
+    auto table = arrow::Table::Make(
+        arrow::schema({arrow::field("int64_col", arrow::int64())}), {empty});
+    SegmentSealedUPtr holder;
+    auto* segment = CreateExternalSegment(holder, schema);
+    auto reader = std::make_unique<ChunkedTakeResultReader>(table);
+    auto* reader_ptr = reader.get();
+    segment->SetReaderForTesting(std::move(reader));
+    segment->SetUseTakeForOutputForTesting(true);
+    query::RetrievePlan retrieve(schema);
+    query::Plan search(schema);
+    retrieve.field_ids_ = {field_id};
+    search.target_entries_ = {field_id};
+    const std::vector<int64_t> offsets{0, 1, 2, 3};
+    auto result = std::make_unique<proto::segcore::RetrieveResults>();
+    SearchResult search_result;
+    const bool ok =
+        GetParam() ? segment->TestTryTakeForSearch(
+                         &search, offsets.data(), offsets.size(), search_result)
+                   : segment->TryTakeForRetrieve(&retrieve,
+                                                 result,
+                                                 offsets.data(),
+                                                 offsets.size(),
+                                                 false,
+                                                 false);
+    EXPECT_FALSE(ok);
+    EXPECT_EQ(reader_ptr->calls, 1);
+    EXPECT_TRUE(search_result.output_fields_data_.empty());
+    EXPECT_EQ(result->fields_data_size(), 0);
+}
+
+INSTANTIATE_TEST_SUITE_P(RetrieveAndSearch,
+                         ExternalTakeStructParentTest,
+                         ::testing::Bool());
+
+}  // namespace
