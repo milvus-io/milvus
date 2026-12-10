@@ -55,19 +55,25 @@ type shardViewQueryClient struct {
 // workerReduceStream retains worker identity for shard or Proxy replica reselection.
 type workerReduceStream[T any] struct {
 	reduce.ReduceStream[T]
-	node         qviews.WorkNode
-	shardID      qviews.ShardID
-	onFirstRecv  func()  // Runs once, when the first Recv returns, whether it failed or not.
+	node    qviews.WorkNode
+	shardID qviews.ShardID
+	// onFirstRecv runs once, when the first Recv returns, whether it failed or
+	// not, or when the stream is closed before any Recv returned.
+	onFirstRecv  func()
+	firstRecv    sync.Once
 	onFirstChunk func(T) // Adds attempt-local Search filter metadata exactly once.
 	onChunk      func(T) // Sees every Chunk before the reducer, e.g. to take the node's stages out.
 }
 
+func (s *workerReduceStream[T]) firstRecvDone() {
+	if s.onFirstRecv != nil {
+		s.firstRecv.Do(s.onFirstRecv)
+	}
+}
+
 func (s *workerReduceStream[T]) Recv() (T, error) {
 	chunk, err := s.ReduceStream.Recv()
-	if s.onFirstRecv != nil {
-		s.onFirstRecv()
-		s.onFirstRecv = nil
-	}
+	s.firstRecvDone()
 	if err != nil && !errors.Is(err, io.EOF) {
 		return chunk, &workNodeFailure{node: s.node, shardID: s.shardID, err: err}
 	}
@@ -79,6 +85,13 @@ func (s *workerReduceStream[T]) Recv() (T, error) {
 		s.onFirstChunk = nil
 	}
 	return chunk, err
+}
+
+// Close closes the stream. A stream closed before its first receive, e.g. a
+// sibling's in a failed shard attempt, still ends its onFirstRecv there.
+func (s *workerReduceStream[T]) Close() error {
+	s.firstRecvDone()
+	return s.ReduceStream.Close()
 }
 
 // profiledSearchStream merges the stages of the shard attempt that produced
@@ -424,6 +437,8 @@ func (s *shardViewQueryClient) SearchStreams(
 						Version: plan.Version, Mvcc: plan.GetMvcc(), StreamChunkBytes: int64(chunkBytes), ExecutionOptions: stage.options,
 					})
 					if err != nil {
+						// Like in Search, an RPC that failed to open counts too.
+						profile.ObserveSince(searchprofile.ProxyShardRPC, opened, workNodeID(node))
 						return err
 					}
 					if stream == nil {
@@ -434,8 +449,9 @@ func (s *shardViewQueryClient) SearchStreams(
 					child := &workerReduceStream[*internalpb.SearchResults]{
 						ReduceStream: stream, node: node, shardID: shardID,
 						// The node sends its first Chunk, or its error, after its search
-						// finished, so the RPC is timed from opening to that first receive.
-						// Like in Search, every RPC counts, whether its attempt is kept or not.
+						// finished, so the RPC is timed from opening to that first receive,
+						// or to its close if it is closed first. Like in Search, every RPC
+						// counts, whether its attempt is kept or not.
 						onFirstRecv: func() {
 							profile.ObserveSince(searchprofile.ProxyShardRPC, opened, workNodeID(node))
 						},

@@ -983,9 +983,66 @@ func TestShardSearchStreamRetryKeepsOnlyWinningAttempt(t *testing.T) {
 	require.Equal(t, 2, planClient.planReqCount, "the shard retried once")
 	stages := stagesByName(profile)
 	require.EqualValues(t, 2, stages[searchprofile.ProxyQueryPlan].Count, "query_plan counts every attempt")
-	// The failed worker's RPC and the two of the winning attempt; the worker that
-	// finished in the failed attempt counts too if the shard read it before failing.
-	require.GreaterOrEqual(t, stages[searchprofile.ProxyShardRPC].Count, int64(3), "the failed RPC counts too")
+	// Both RPCs of the failed attempt and the two of the winning one: the worker
+	// that finished in the failed attempt counts when it is read or, if the shard
+	// failed first, when it is closed.
+	require.EqualValues(t, 4, stages[searchprofile.ProxyShardRPC].Count, "the failed attempt's RPCs count too")
+	require.Equal(t, searchprofile.Stage{
+		Name: searchprofile.QNSegmentSearch, SumUs: 16, MaxUs: 9, Count: 2, MaxNodeID: 12, MaxID: 102,
+	}, stages[searchprofile.QNSegmentSearch])
+}
+
+func TestShardSearchStreamCountsRPCsThatNeverReceived(t *testing.T) {
+	setupTestReplicaRouting(t)
+	shardID := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
+	leftNode, rightNode := qviews.NewQueryNode(11), qviews.NewQueryNode(12)
+	request := newTestSearchRequest(3)
+	plan, planResponse := newStreamTestPlan(shardID, request, leftNode, rightNode)
+
+	var mu sync.Mutex
+	opens := 0
+	rightOpened := make(chan struct{})
+	var unread *fakeSearchStream
+	queryService := &fakeViewQueryServiceClient{
+		searchOnViewStream: func(_ context.Context, node qviews.WorkNode, _ *viewpb.SearchOnViewRequest) (searchreducestream.ReduceStream, error) {
+			mu.Lock()
+			opens++
+			firstAttempt := opens <= 2
+			mu.Unlock()
+			if firstAttempt {
+				// The right worker opens but is never read: the left one fails to
+				// open, after the right one opened, and the shard attempt is retried.
+				if node.Key() == leftNode.Key() {
+					<-rightOpened
+					return nil, status.Error(codes.Unavailable, "worker unreachable")
+				}
+				unread = &fakeSearchStream{recv: []fakeSearchStreamRecv{{chunk: stagedSearchChunk([]int64{2}, []float32{0.8}, 12, 102, 5)}}}
+				close(rightOpened)
+				return unread, nil
+			}
+			if node.Key() == leftNode.Key() {
+				return &fakeSearchStream{recv: []fakeSearchStreamRecv{{chunk: stagedSearchChunk([]int64{1}, []float32{0.9}, 11, 101, 7)}}}, nil
+			}
+			return &fakeSearchStream{recv: []fakeSearchStreamRecv{{chunk: stagedSearchChunk([]int64{2}, []float32{0.8}, 12, 102, 9)}}}, nil
+		},
+	}
+	planClient := &fakeQueryPlanClient{plan: plan, clientOptimizeInfo: planResponse.ClientOptimizeInfo}
+	client := newShardViewQueryClient(2, planClient, queryService)
+	profile := searchprofile.NewRecorder(1)
+
+	shardStreams, _, err := client.SearchStreams(searchprofile.WithRecorder(context.Background(), profile), &ShardSearchRequest{
+		VChannel: shardID.VChannel, Req: request, BarrierMVCC: 123,
+	}, 1<<20)
+	require.NoError(t, err)
+	drainSearchStream(t, shardStreams[0])
+
+	require.Equal(t, 2, planClient.planReqCount, "the shard retried once")
+	require.Positive(t, unread.closeCount(), "the unread worker was closed")
+	stages := stagesByName(profile)
+	// The RPC that failed to open, the one closed unread, and the two of the
+	// winning attempt.
+	require.EqualValues(t, 4, stages[searchprofile.ProxyShardRPC].Count, "every RPC counts, read or not")
+	// Only the winning attempt's node stages are kept.
 	require.Equal(t, searchprofile.Stage{
 		Name: searchprofile.QNSegmentSearch, SumUs: 16, MaxUs: 9, Count: 2, MaxNodeID: 12, MaxID: 102,
 	}, stages[searchprofile.QNSegmentSearch])
