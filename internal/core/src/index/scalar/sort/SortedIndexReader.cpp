@@ -18,6 +18,7 @@
 #include "index/scalar/sort/SortedMembership.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <sys/mman.h>
@@ -760,6 +761,11 @@ SortedStorageView<T>::Contain(const T& value) const {
     if (data_.size == 0) {
         return false;
     }
+    if constexpr (std::is_floating_point_v<T>) {
+        if (std::isnan(value)) {
+            return false;
+        }
+    }
     const auto* begin = data_.data;
     const auto* end = begin + data_.size;
     const auto range = std::equal_range(begin, end, IndexStructure<T>(value));
@@ -822,6 +828,11 @@ SortedStorageView<T>::Range(size_t count,
                             CompareOp op) const {
     if (op == CompareOp::Equal || op == CompareOp::NotEqual) {
         const bool equal = op == CompareOp::Equal;
+        if constexpr (std::is_floating_point_v<T>) {
+            if (std::isnan(value)) {
+                return equal ? TargetBitmap(count, false) : validity.clone();
+            }
+        }
         if (data_.size == 0) {
             return equal ? TargetBitmap(count, false) : validity.clone();
         }
@@ -849,6 +860,11 @@ SortedStorageView<T>::Range(size_t count,
             SetNumericRow(result, static_cast<size_t>(it->idx_), false);
         }
         return result;
+    }
+    if constexpr (std::is_floating_point_v<T>) {
+        if (std::isnan(value)) {
+            return TargetBitmap(count, false);
+        }
     }
     if (data_.size == 0 || ShouldSkip(value, value, op)) {
         return TargetBitmap(count, false);
@@ -887,6 +903,11 @@ SortedStorageView<T>::Range(size_t count,
                             bool lo_inc,
                             const T& hi,
                             bool hi_inc) const {
+    if constexpr (std::is_floating_point_v<T>) {
+        if (std::isnan(lo) || std::isnan(hi)) {
+            return TargetBitmap(count, false);
+        }
+    }
     if (data_.size == 0 || hi < lo || (lo == hi && !(lo_inc && hi_inc)) ||
         ShouldSkip(lo, hi, CompareOp::Equal)) {
         return TargetBitmap(count, false);
