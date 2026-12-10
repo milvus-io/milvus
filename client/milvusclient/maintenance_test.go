@@ -265,6 +265,9 @@ func (s *MaintenanceSuite) TestFlush() {
 				CollSegIDs: map[string]*schemapb.LongArray{
 					collectionName: {Data: []int64{1, 2, 3}},
 				},
+				FlushCollSegIDs: map[string]*schemapb.LongArray{
+					collectionName: {Data: []int64{1}},
+				},
 				CollFlushTs: map[string]uint64{collectionName: 321},
 			}, nil
 		}).Once()
@@ -302,6 +305,32 @@ func (s *MaintenanceSuite) TestFlush() {
 		case <-time.After(time.Second):
 			s.FailNow("task not done after index set finished")
 		}
+	})
+
+	// A healthy Flush response that is missing the collection keys in
+	// CollSegIDs/FlushCollSegIDs/CollFlushTs must not silently degrade to an
+	// empty watch list (no segment IDs, flushTs == 0): that would make Await
+	// poll GetFlushState with nothing to watch and the server would report
+	// flushed immediately, fabricating a flush guarantee for data that was
+	// never flushed. Flush must fail fast instead.
+	s.Run("response missing collection map entries", func() {
+		collectionName := fmt.Sprintf("coll_%s", s.randString(6))
+
+		s.mock.EXPECT().Flush(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, fr *milvuspb.FlushRequest) (*milvuspb.FlushResponse, error) {
+			return &milvuspb.FlushResponse{
+				Status: merr.Success(),
+				// healthy status, but maps do not contain the collection
+				CollSegIDs:      map[string]*schemapb.LongArray{},
+				FlushCollSegIDs: map[string]*schemapb.LongArray{},
+				CollFlushTs:     map[string]uint64{},
+			}, nil
+		}).Once()
+
+		s.mock.EXPECT().GetFlushState(mock.Anything, mock.Anything).Unset()
+
+		_, err := s.client.Flush(ctx, NewFlushOption(collectionName))
+		s.Error(err)
+		s.ErrorContains(err, collectionName)
 	})
 
 	s.Run("failure", func() {
