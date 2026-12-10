@@ -5501,6 +5501,24 @@ INSTANTIATE_TEST_SUITE_P(StorageFormats,
                          MatchExprStructText,
                          ::testing::Bool());
 
+namespace {
+
+// Growing text indexes commit inserted rows on a wall-clock interval, which a
+// slow build can exceed at any point. Tests of uncommitted rows use an interval
+// longer than any test run; 0 commits every insert.
+constexpr int64_t kTextCommitAfterTestMs = 60 * 60 * 1000;
+
+SegmentGrowingPtr
+CreateGrowingSegmentWithTextCommitInterval(const SchemaPtr& schema,
+                                           int64_t interval_ms) {
+    ScopedSegcoreConfigRestore restore;
+    SegcoreConfig::default_config().set_growing_text_commit_interval_ms(
+        interval_ms);
+    return CreateGrowingSegment(schema, empty_index_meta);
+}
+
+}  // namespace
+
 TEST_P(MatchExprStructText, UncommittedGrowingTextRowsStayUnknownUnderMatch) {
     const auto previous = EXEC_EVAL_EXPR_BATCH_SIZE.exchange(2);
     auto restore =
@@ -5561,25 +5579,33 @@ TEST_P(MatchExprStructText, UncommittedGrowingTextRowsStayUnknownUnderMatch) {
         return generated;
     };
 
-    auto growing = CreateGrowingSegment(schema, empty_index_meta);
-    auto batch1 = make_batch(0, {{"alpha"}, {"new york"}});
-    growing->PreInsert(2);
-    growing->Insert(0,
+    // Batch 1 is committed; batch 2 stays uncommitted unless the segment
+    // commits every insert.
+    auto make_growing = [&](int64_t commit_interval_ms) {
+        auto seg = CreateGrowingSegmentWithTextCommitInterval(
+            schema, commit_interval_ms);
+        auto batch1 = make_batch(0, {{"alpha"}, {"new york"}});
+        seg->PreInsert(2);
+        seg->Insert(0,
                     2,
                     batch1.row_ids_.data(),
                     batch1.timestamps_.data(),
                     batch1.SharedRaw());
-    // First pin commits batch 1 and starts the 200ms growing commit interval.
-    ASSERT_EQ(growing->PinGrowingIndex(nullptr, body).CoveredRowEnd(), 2);
+        // The first pin commits batch 1.
+        EXPECT_EQ(seg->PinGrowingIndex(nullptr, body).CoveredRowEnd(), 2);
 
-    auto batch2 = make_batch(2, {{"new york"}, {"new york", "x"}});
-    growing->PreInsert(2);
-    growing->Insert(2,
+        auto batch2 = make_batch(2, {{"new york"}, {"new york", "x"}});
+        seg->PreInsert(2);
+        seg->Insert(2,
                     2,
                     batch2.row_ids_.data(),
                     batch2.timestamps_.data(),
                     batch2.SharedRaw());
-    ASSERT_EQ(growing->PinGrowingIndex(nullptr, body).CoveredRowEnd(), 2);
+        EXPECT_EQ(seg->PinGrowingIndex(nullptr, body).CoveredRowEnd(),
+                  commit_interval_ms == 0 ? 4 : 2);
+        return seg;
+    };
+    auto growing = make_growing(kTextCommitAfterTestMs);
 
     ScopedSchemaHandle handle(*schema);
     struct Expectation {
@@ -5651,7 +5677,7 @@ TEST_P(MatchExprStructText, UncommittedGrowingTextRowsStayUnknownUnderMatch) {
     }
     ASSERT_EQ(growing->PinGrowingIndex(nullptr, body).CoveredRowEnd(), 2);
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    growing = make_growing(0);
     ASSERT_EQ(growing->PinGrowingIndex(nullptr, body).CoveredRowEnd(), 4);
 
     for (const auto& tc : cases) {
@@ -5751,10 +5777,11 @@ TEST_P(MatchExprStructText,
             return generated;
         };
 
-    // Each uncommitted sub-phase uses a fresh segment so all queries run well
-    // inside the 200ms growing text-index commit window even under ASAN/CI load.
-    auto make_uncommitted_growing = [&]() {
-        auto seg = CreateGrowingSegment(schema, empty_index_meta);
+    // Each sub-phase uses a fresh segment. Rows 2-4 stay uncommitted unless the
+    // segment commits every insert.
+    auto make_growing = [&](int64_t commit_interval_ms) {
+        auto seg = CreateGrowingSegmentWithTextCommitInterval(
+            schema, commit_interval_ms);
         auto batch1 = make_batch(0, {{{"alpha", 0}}, {{"needle", 1}}});
         seg->PreInsert(2);
         seg->Insert(0,
@@ -5776,7 +5803,8 @@ TEST_P(MatchExprStructText,
                     batch2.row_ids_.data(),
                     batch2.timestamps_.data(),
                     batch2.SharedRaw());
-        EXPECT_EQ(seg->PinGrowingIndex(nullptr, body).CoveredRowEnd(), 2);
+        EXPECT_EQ(seg->PinGrowingIndex(nullptr, body).CoveredRowEnd(),
+                  commit_interval_ms == 0 ? 5 : 2);
         return seg;
     };
 
@@ -5816,7 +5844,7 @@ TEST_P(MatchExprStructText,
          false},
     };
     {
-        auto empty_growing = make_uncommitted_growing();
+        auto empty_growing = make_growing(kTextCommitAfterTestMs);
         for (const auto& ec : empty_cases) {
             SCOPED_TRACE(ec.raw_query);
             auto solo_bytes = handle.Parse(ec.solo_query);
@@ -5951,7 +5979,7 @@ TEST_P(MatchExprStructText,
     const exec::OffsetVector all_offsets{4, 3, 2, 1, 0};
     SegmentGrowingPtr growing;
     for (const int64_t batch_sz : {int64_t(16), int64_t(2)}) {
-        growing = make_uncommitted_growing();
+        growing = make_growing(kTextCommitAfterTestMs);
         const auto saved_bs = EXEC_EVAL_EXPR_BATCH_SIZE.exchange(batch_sz);
         auto bs_guard = folly::makeGuard(
             [&] { EXEC_EVAL_EXPR_BATCH_SIZE.store(saved_bs); });
@@ -5988,7 +6016,7 @@ TEST_P(MatchExprStructText,
         ASSERT_EQ(growing->PinGrowingIndex(nullptr, body).CoveredRowEnd(), 2);
     }
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    growing = make_growing(0);
     ASSERT_EQ(growing->PinGrowingIndex(nullptr, body).CoveredRowEnd(), 5);
 
     for (const auto& tc : compound_cases) {
