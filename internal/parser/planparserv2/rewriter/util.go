@@ -225,6 +225,60 @@ func canFoldPredicateToBoolConstant(col *planpb.ColumnInfo) bool {
 		!hasNullableFieldSemantics(col) && !hasMissingPathSemantics(col)
 }
 
+// ExprContainsPartitionKey reports whether e references any partition key column.
+func ExprContainsPartitionKey(e *planpb.Expr) bool {
+	if e == nil {
+		return false
+	}
+	switch real := e.GetExpr().(type) {
+	case *planpb.Expr_BinaryExpr:
+		return ExprContainsPartitionKey(real.BinaryExpr.GetLeft()) ||
+			ExprContainsPartitionKey(real.BinaryExpr.GetRight())
+	case *planpb.Expr_UnaryExpr:
+		return ExprContainsPartitionKey(real.UnaryExpr.GetChild())
+	case *planpb.Expr_TermExpr:
+		return real.TermExpr.GetColumnInfo().GetIsPartitionKey()
+	case *planpb.Expr_UnaryRangeExpr:
+		return real.UnaryRangeExpr.GetColumnInfo().GetIsPartitionKey()
+	case *planpb.Expr_BinaryRangeExpr:
+		return real.BinaryRangeExpr.GetColumnInfo().GetIsPartitionKey()
+	case *planpb.Expr_CompareExpr:
+		return real.CompareExpr.GetLeftColumnInfo().GetIsPartitionKey() ||
+			real.CompareExpr.GetRightColumnInfo().GetIsPartitionKey()
+	case *planpb.Expr_BinaryArithOpEvalRangeExpr:
+		return real.BinaryArithOpEvalRangeExpr.GetColumnInfo().GetIsPartitionKey()
+	case *planpb.Expr_BinaryArithExpr:
+		return ExprContainsPartitionKey(real.BinaryArithExpr.GetLeft()) ||
+			ExprContainsPartitionKey(real.BinaryArithExpr.GetRight())
+	case *planpb.Expr_NullExpr:
+		return real.NullExpr.GetColumnInfo().GetIsPartitionKey()
+	case *planpb.Expr_JsonContainsExpr:
+		return real.JsonContainsExpr.GetColumnInfo().GetIsPartitionKey()
+	case *planpb.Expr_CallExpr:
+		for _, param := range real.CallExpr.GetFunctionParameters() {
+			if ExprContainsPartitionKey(param) {
+				return true
+			}
+		}
+		return false
+	case *planpb.Expr_RandomSampleExpr:
+		return ExprContainsPartitionKey(real.RandomSampleExpr.GetPredicate())
+	case *planpb.Expr_GisfunctionFilterExpr:
+		return real.GisfunctionFilterExpr.GetColumnInfo().GetIsPartitionKey()
+	case *planpb.Expr_ElementFilterExpr:
+		return ExprContainsPartitionKey(real.ElementFilterExpr.GetElementExpr()) ||
+			ExprContainsPartitionKey(real.ElementFilterExpr.GetPredicate())
+	case *planpb.Expr_MatchExpr:
+		return ExprContainsPartitionKey(real.MatchExpr.GetPredicate())
+	case *planpb.Expr_BloomFilterExpr:
+		return real.BloomFilterExpr.GetColumnInfo().GetIsPartitionKey()
+	case *planpb.Expr_RoaringFilterExpr:
+		return real.RoaringFilterExpr.GetColumnInfo().GetIsPartitionKey()
+	default:
+		return false
+	}
+}
+
 // canRewriteNotEqual reports whether NOT(col == value) can be rewritten as
 // col != value without changing UNKNOWN results. JSON scalar and array
 // comparisons preserve missing paths, nulls, and type mismatches as UNKNOWN.

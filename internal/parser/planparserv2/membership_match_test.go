@@ -278,6 +278,39 @@ func TestMembershipMatchDeleteSafety(t *testing.T) {
 		assert.True(t, hasDeleteUnsafeMembershipFilterExpr(deferred),
 			"a unified call whose kind is not yet resolved must be treated as unsafe")
 	})
+
+	t.Run("DisallowApproximateMembership rejects MBF1 even under constant folding", func(t *testing.T) {
+		tvBloom, _ := bloomBytesTemplate(t, 0.001, 1, 2, 3)
+		tvRoaring, _ := roaringBytesTemplate(t, 1, 2, 3)
+		mvBloom := map[string]*schemapb.TemplateValue{"bf": tvBloom}
+		mvRoaring := map[string]*schemapb.TemplateValue{"rb": tvRoaring}
+		deleteArgs := &ParserVisitorArgs{DisallowApproximateMembership: true}
+
+		for _, exprStr := range []string{
+			"(Int64Field > 10 && Int64Field < 5) && membership_match(Int64Field, {bf})",
+			"(1 == 2) && membership_match(Int64Field, {bf})",
+			"(1 == 1) || membership_match(Int64Field, {bf})",
+		} {
+			_, err := CreateRetrievePlanArgs(helper, exprStr, mvBloom, deleteArgs)
+			require.Error(t, err, exprStr)
+			assert.ErrorContains(t, err, "approximate bloom filter blob", exprStr)
+			assert.ErrorContains(t, err, "cannot be used in delete expressions", exprStr)
+		}
+
+		// Exact MRB1 roaring remains allowed with DisallowApproximateMembership.
+		plan, err := CreateRetrievePlanArgs(helper,
+			"(Int64Field > 10 && Int64Field < 5) && membership_match(Int64Field, {rb})",
+			mvRoaring, deleteArgs)
+		require.NoError(t, err)
+		assert.False(t, PlanContainsMembershipFilterUnsafeForDelete(plan))
+
+		// Without DisallowApproximateMembership (Search/Query), MBF1 is allowed and folds cleanly.
+		searchPlan, err := CreateRetrievePlanArgs(helper,
+			"(Int64Field > 10 && Int64Field < 5) && membership_match(Int64Field, {bf})",
+			mvBloom, &ParserVisitorArgs{})
+		require.NoError(t, err)
+		assert.NotNil(t, searchPlan)
+	})
 }
 
 func TestMembershipMatchElementLevelGuards(t *testing.T) {

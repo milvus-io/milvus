@@ -379,15 +379,32 @@ func foldBinary(op planpb.BinaryExpr_BinaryOp, exprs []*planpb.Expr) *planpb.Exp
 	switch op {
 	case planpb.BinaryExpr_LogicalAnd:
 		filtered := make([]*planpb.Expr, 0, len(exprs))
+		hasAlwaysFalse := false
 		for _, e := range exprs {
 			if IsAlwaysFalseExpr(e) {
-				// AND: any AlwaysFalse → entire expression is AlwaysFalse
-				return newAlwaysFalseExpr()
+				hasAlwaysFalse = true
+				continue
 			}
 			if !IsAlwaysTrueExpr(e) {
 				// Filter out AlwaysTrue (since AlwaysTrue AND X = X)
 				filtered = append(filtered, e)
 			}
+		}
+		if hasAlwaysFalse {
+			// Preserve partition key predicates alongside AlwaysFalse so Proxy
+			// partition key isolation validation and single-partition pruning
+			// still see the partition key constraint.
+			partKeyExprs := make([]*planpb.Expr, 0, 1)
+			for _, p := range filtered {
+				if ExprContainsPartitionKey(p) {
+					partKeyExprs = append(partKeyExprs, p)
+				}
+			}
+			if len(partKeyExprs) == 0 {
+				return newAlwaysFalseExpr()
+			}
+			exprs = append(partKeyExprs, newAlwaysFalseExpr())
+			break
 		}
 		exprs = filtered
 		// If all were AlwaysTrue, return AlwaysTrue
