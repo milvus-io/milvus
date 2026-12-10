@@ -1894,17 +1894,28 @@ func (t *ShowCollectionsTask) Execute(ctx context.Context) error {
 		// way however the cache is warmed. Whether the caller may see the
 		// collection is decided below, by RootCoord, never by the cache.
 		metadataCtx := describeCollectionMetadataContext(ctx)
-		requestedIDs = make([]UniqueID, 0, len(t.CollectionNames))
+		// 0 marks a name that resolves to no collection. It is reported below,
+		// in request order, exactly like a collection RootCoord does not list,
+		// so the first name that cannot be returned is the same whether a
+		// name is absent or only hidden from the caller.
+		requestedIDs = make([]UniqueID, len(t.CollectionNames))
 		collectionNames := make([]string, 0, len(t.CollectionNames))
-		for _, collectionName := range t.CollectionNames {
+		for offset, collectionName := range t.CollectionNames {
 			collectionInfo, err := t.GetMetaCache().GetCollectionInfo(metadataCtx, t.GetDbName(), collectionName, 0)
+			if errors.Is(err, merr.ErrCollectionNotFound) {
+				continue
+			}
 			if err != nil {
 				mlog.Debug(ctx, "Failed to get collection id.", mlog.String("collectionName", collectionName),
 					mlog.Int64("requestID", t.Base.MsgID), mlog.String("requestType", "showCollections"))
 				return err
 			}
-			requestedIDs = append(requestedIDs, collectionInfo.CollID)
+			requestedIDs[offset] = collectionInfo.CollID
 			collectionNames = append(collectionNames, collectionInfo.Schema.GetName())
+		}
+		if requestedIDs[0] == 0 {
+			// The first name cannot be returned, whatever RootCoord lists.
+			return collectionNotFoundByName(t.GetDbName(), t.CollectionNames[0])
 		}
 		// RootCoord selects by collection name, not by alias.
 		request = proto.Clone(request).(*milvuspb.ShowCollectionsRequest)
@@ -1926,7 +1937,7 @@ func (t *ShowCollectionsTask) Execute(ctx context.Context) error {
 			collectionID := requestedIDs[offset]
 			// RootCoord lists only the collections the caller may see. Report
 			// any other one exactly as a collection that does not exist.
-			if _, ok := IDs2Names[collectionID]; !ok {
+			if _, ok := IDs2Names[collectionID]; collectionID == 0 || !ok {
 				mlog.Debug(ctx, "Collection is not listed for the caller.", mlog.String("collectionName", collectionName),
 					mlog.Int64("requestID", t.Base.MsgID), mlog.String("requestType", "showCollections"))
 				return collectionNotFoundByName(t.GetDbName(), collectionName)
