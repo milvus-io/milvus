@@ -4634,20 +4634,25 @@ func (node *Proxy) GetCompactionState(ctx context.Context, req *milvuspb.GetComp
 	if err := merr.CheckRPCCall(plans, err); err != nil {
 		return &milvuspb.GetCompactionStateResponse{Status: merr.Status(err)}, nil
 	}
-	visible, err := node.compactionPlansVisible(ctx, subject, plans)
-	if err != nil {
-		return &milvuspb.GetCompactionStateResponse{Status: merr.Status(err)}, nil
+	hidden := &milvuspb.GetCompactionStateResponse{
+		Status: merr.Success(),
+		State:  compactionNotVisible().GetState(),
 	}
 	// Both reads summarize the same task list, in which every task the state
 	// counts is also a plan. Fewer plans than counted tasks mean that DataCoord
 	// cleaned tasks up between the two reads, so the state counts tasks that
-	// were never checked.
+	// can no longer be checked. Whatever the remaining plans are, answer as
+	// for an unknown ID.
 	counted := resp.GetExecutingPlanNo() + resp.GetCompletedPlanNo() + resp.GetFailedPlanNo() + resp.GetTimeoutPlanNo()
-	if !visible || int64(len(plans.GetMergeInfos())) < counted {
-		return &milvuspb.GetCompactionStateResponse{
-			Status: merr.Success(),
-			State:  compactionNotVisible().GetState(),
-		}, nil
+	if int64(len(plans.GetMergeInfos())) < counted {
+		return hidden, nil
+	}
+	visible, err := node.compactionPlansVisible(ctx, subject, plans)
+	if err != nil {
+		return &milvuspb.GetCompactionStateResponse{Status: merr.Status(err)}, nil
+	}
+	if !visible {
+		return hidden, nil
 	}
 	return resp, nil
 }

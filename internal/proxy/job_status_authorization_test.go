@@ -198,14 +198,27 @@ func (c *statusAuthzCoordinator) compactionPlans(compactionID int64) *milvuspb.G
 	return &milvuspb.GetCompactionPlansResponse{Status: merr.Success(), State: commonpb.CompactionState_UndefiedState}
 }
 
+// GetCompactionState counts each task under its state, as DataCoord does.
+// DataCoord also counts a cleaned task by the state it ended in, which the
+// plans do not carry; the fixtures have no cleaned task.
 func (c *statusAuthzCoordinator) GetCompactionState(_ context.Context, req *milvuspb.GetCompactionStateRequest, _ ...grpc.CallOption) (*milvuspb.GetCompactionStateResponse, error) {
 	plans := c.compactionPlans(req.GetCompactionID())
 	resp := &milvuspb.GetCompactionStateResponse{Status: merr.Success(), State: plans.GetState()}
 	for _, info := range plans.GetMergeInfos() {
-		if info.GetState() == commonpb.CompactionTaskState_CompactionTaskStateExecuting {
+		switch info.GetState() {
+		case commonpb.CompactionTaskState_CompactionTaskStateExecuting,
+			commonpb.CompactionTaskState_CompactionTaskStatePipelining,
+			commonpb.CompactionTaskState_CompactionTaskStateAnalyzing,
+			commonpb.CompactionTaskState_CompactionTaskStateIndexing,
+			commonpb.CompactionTaskState_CompactionTaskStateMetaSaved,
+			commonpb.CompactionTaskState_CompactionTaskStateStatistic:
 			resp.ExecutingPlanNo++
-		} else {
+		case commonpb.CompactionTaskState_CompactionTaskStateCompleted:
 			resp.CompletedPlanNo++
+		case commonpb.CompactionTaskState_CompactionTaskStateFailed:
+			resp.FailedPlanNo++
+		case commonpb.CompactionTaskState_CompactionTaskStateTimeout:
+			resp.TimeoutPlanNo++
 		}
 	}
 	if c.afterState != nil {
@@ -373,6 +386,20 @@ func TestRestoreSnapshotStateAuthorization(t *testing.T) {
 				}
 			})
 		}
+	})
+
+	t.Run("target_renamed", func(t *testing.T) {
+		// The metadata cache still names the target as it was before a
+		// rename; the caller is authorized on the new name only.
+		coord.grant(t, statusAuthzGrant{"tenant_b", "restored", restore})
+		require.Equal(t, "restored", get("reader", 7).GetInfo().GetCollectionName())
+		coord.collections[50] = statusAuthzCollection{db: "tenant_d", name: "moved"}
+		defer func() { coord.collections[50] = statusAuthzCollection{db: "tenant_b", name: "restored"} }()
+		coord.grant(t, statusAuthzGrant{"tenant_d", "moved", restore})
+		resp := get("reader", 7)
+		require.NoError(t, merr.Error(resp.GetStatus()))
+		assert.Equal(t, "tenant_d", resp.GetInfo().GetDbName())
+		assert.Equal(t, "moved", resp.GetInfo().GetCollectionName())
 	})
 
 	t.Run("unrestricted_callers", func(t *testing.T) {
@@ -613,11 +640,16 @@ func TestCompactionStateAuthorization(t *testing.T) {
 		// The built-in admin role and a Compaction grant on every collection
 		// see every compaction, including one of a dropped collection, and
 		// GetCompactionState needs no task lookup for them.
+		// Compaction 6 has one failed task, compaction 7 one completed task.
+		counts := func(resp *milvuspb.GetCompactionStateResponse) [4]int64 {
+			return [4]int64{resp.GetExecutingPlanNo(), resp.GetCompletedPlanNo(), resp.GetFailedPlanNo(), resp.GetTimeoutPlanNo()}
+		}
+		want := map[int64][4]int64{6: {0, 0, 1, 0}, 7: {0, 1, 0, 0}}
 		check := func(user string) {
 			for _, id := range []int64{6, 7} {
 				assert.Len(t, plans(user, &milvuspb.GetCompactionPlansRequest{CompactionID: id}).GetMergeInfos(), 1, "%s: compaction %d", user, id)
 				before := coord.planLookups
-				assert.Equal(t, int64(1), state(user, id).GetCompletedPlanNo(), "%s: compaction %d", user, id)
+				assert.Equal(t, want[id], counts(state(user, id)), "%s: compaction %d", user, id)
 				assert.Equal(t, before, coord.planLookups, "%s: compaction %d", user, id)
 			}
 		}
@@ -629,7 +661,7 @@ func TestCompactionStateAuthorization(t *testing.T) {
 		// Anyone else needs the lookup.
 		coord.grant(t, statusAuthzGrant{"tenant_c", "other", compact})
 		before := coord.planLookups
-		assert.Equal(t, int64(1), state("reader", 6).GetCompletedPlanNo())
+		assert.Equal(t, want[6], counts(state("reader", 6)))
 		assert.Equal(t, before+1, coord.planLookups)
 		disableAuthorizationForTest(t)
 		check("no_roles")
@@ -639,7 +671,7 @@ func TestCompactionStateAuthorization(t *testing.T) {
 		coord.grant(t)
 		coord.compactions[9] = &milvuspb.GetCompactionPlansResponse{
 			Status: merr.Success(), State: commonpb.CompactionState_Completed,
-			MergeInfos: []*milvuspb.CompactionMergeInfo{{PlanId: 901, TriggerId: 9}},
+			MergeInfos: []*milvuspb.CompactionMergeInfo{{PlanId: 901, TriggerId: 9, State: commonpb.CompactionTaskState_CompactionTaskStateCompleted}},
 		}
 		resp := state("no_roles", 9)
 		assert.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrServiceUnavailable)
@@ -689,29 +721,46 @@ func TestCompactionStateAuthorization(t *testing.T) {
 				{PlanId: 1301, TriggerId: 13, CollectionId: 41, Sources: []int64{26}, State: commonpb.CompactionTaskState_CompactionTaskStateCompleted},
 				{PlanId: 1302, TriggerId: 13, CollectionId: 60, Sources: []int64{27}, State: commonpb.CompactionTaskState_CompactionTaskStateCompleted},
 			}}
+			// A compaction of tenant_c.other whose task failed.
+			coord.compactions[14] = &milvuspb.GetCompactionPlansResponse{Status: merr.Success(), State: commonpb.CompactionState_Completed, MergeInfos: []*milvuspb.CompactionMergeInfo{
+				{PlanId: 1401, TriggerId: 14, CollectionId: 60, Sources: []int64{28}, State: commonpb.CompactionTaskState_CompactionTaskStateFailed},
+			}}
+			// A compaction of tenant_b.records and tenant_c.other, whose
+			// tenant_c task timed out.
+			coord.compactions[15] = &milvuspb.GetCompactionPlansResponse{Status: merr.Success(), State: commonpb.CompactionState_Completed, MergeInfos: []*milvuspb.CompactionMergeInfo{
+				{PlanId: 1501, TriggerId: 15, CollectionId: 41, Sources: []int64{29}, State: commonpb.CompactionTaskState_CompactionTaskStateCompleted},
+				{PlanId: 1502, TriggerId: 15, CollectionId: 60, Sources: []int64{30}, State: commonpb.CompactionTaskState_CompactionTaskStateTimeout},
+			}}
+			// A compaction of tenant_c.other with a task that names no owner.
+			coord.compactions[16] = &milvuspb.GetCompactionPlansResponse{Status: merr.Success(), State: commonpb.CompactionState_Completed, MergeInfos: []*milvuspb.CompactionMergeInfo{
+				{PlanId: 1601, TriggerId: 16, Sources: []int64{31}, State: commonpb.CompactionTaskState_CompactionTaskStateCompleted},
+				{PlanId: 1602, TriggerId: 16, CollectionId: 60, Sources: []int64{32}, State: commonpb.CompactionTaskState_CompactionTaskStateCompleted},
+			}}
 		}
-		// Between the two reads, every task of 12 and the tenant_c task of 13
-		// are cleaned up.
+		// Between the two reads, every task of 12 and 14 and the tenant_c
+		// task of 13, 15 and 16 are cleaned up. What remains of 16 names no
+		// owner.
 		coord.afterState = func(id int64) {
 			switch id {
-			case 12:
-				delete(coord.compactions, 12)
-			case 13:
-				coord.compactions[13].MergeInfos = coord.compactions[13].MergeInfos[:1]
+			case 12, 14:
+				delete(coord.compactions, id)
+			case 13, 15, 16:
+				coord.compactions[id].MergeInfos = coord.compactions[id].MergeInfos[:1]
 			}
 		}
 		t.Cleanup(func() {
 			coord.afterState = nil
-			delete(coord.compactions, 12)
-			delete(coord.compactions, 13)
+			for _, id := range []int64{12, 13, 14, 15, 16} {
+				delete(coord.compactions, id)
+			}
 		})
 
 		coord.grant(t, statusAuthzGrant{"tenant_b", "records", compact})
 		for _, user := range []string{"no_roles", "reader"} {
 			unknown := state(user, 404)
-			for _, id := range []int64{12, 13} {
+			for _, id := range []int64{12, 13, 14, 15, 16} {
 				install()
-				assert.True(t, proto.Equal(state(user, id), unknown), "%s: compaction %d", user, id)
+				assert.True(t, proto.Equal(state(user, id), unknown), "%s: compaction %d: %v", user, id, state(user, id))
 			}
 		}
 	})
