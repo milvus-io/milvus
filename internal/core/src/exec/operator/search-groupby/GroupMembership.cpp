@@ -22,6 +22,9 @@
 #include <type_traits>
 #include <unordered_map>
 
+#include "index/contracts/query/IIndexReaderBase.h"
+#include "index/contracts/query/INullReader.h"
+#include "index/contracts/query/IScalarPredicateReader.h"
 #include "mmap/ColumnInterface.h"
 #include "segcore/SegmentInterface.h"
 #include "segcore/Utils.h"
@@ -49,7 +52,9 @@ ScanRawField(milvus::OpContext* op_ctx,
                                segment.get_segment_id(),
                                field_id.get(),
                                "strict group membership");
-    if (!segment.HasFieldData(field_id)) {
+    // Ask the state the scan reads from whether it holds the column.
+    if (!(snapshot != nullptr ? snapshot->HasFieldData(field_id)
+                              : segment.HasFieldData(field_id))) {
         return false;
     }
     if (row_count == 0) {
@@ -98,6 +103,55 @@ ScanRawField(milvus::OpContext* op_ctx,
     return true;
 }
 
+// Membership from the index reader that served the phase-one group keys: one
+// exact lookup per group, In for a value and IsNull for the NULL group.
+// Returns nullopt when the reader cannot answer, so strict search keeps the
+// original iterator instead of scanning a column registered only for lazy load.
+template <typename T>
+std::optional<std::vector<std::vector<int64_t>>>
+BuildIndexedGroupOffsets(milvus::OpContext* op_ctx,
+                         const segcore::SegmentInternalInterface& segment,
+                         FieldId field_id,
+                         const index::IIndexReaderBase& reader,
+                         int64_t row_count,
+                         const std::vector<GroupKey<T>>& groups,
+                         const TargetBitmap* base_filter) {
+    using Value =
+        std::conditional_t<std::is_same_v<T, std::string>, std::string_view, T>;
+    const auto* predicates =
+        dynamic_cast<const index::IScalarPredicateReader<Value>*>(&reader);
+    const auto* nulls = dynamic_cast<const index::INullReader*>(&reader);
+    if (predicates == nullptr) {
+        return std::nullopt;
+    }
+    std::vector<std::vector<int64_t>> offsets(groups.size());
+    for (size_t i = 0; i < groups.size(); ++i) {
+        segcore::CheckCancellation(op_ctx,
+                                   segment.get_segment_id(),
+                                   field_id.get(),
+                                   "strict group membership");
+        TargetBitmap hits;
+        if (groups[i].has_value()) {
+            const Value value(*groups[i]);
+            hits = predicates->In(1, &value);
+        } else if (nulls != nullptr) {
+            hits = nulls->IsNull();
+        } else {
+            return std::nullopt;
+        }
+        if (hits.size() != static_cast<size_t>(row_count)) {
+            return std::nullopt;
+        }
+        for (auto offset = hits.find_first(); offset.has_value();
+             offset = hits.find_next(*offset)) {
+            if (IsEligible(base_filter, *offset)) {
+                offsets[i].push_back(static_cast<int64_t>(*offset));
+            }
+        }
+    }
+    return offsets;
+}
+
 }  // namespace
 
 template <typename T>
@@ -108,6 +162,7 @@ BuildGroupOffsets(milvus::OpContext* op_ctx,
                   int64_t row_count,
                   const std::vector<GroupKey<T>>& groups,
                   const TargetBitmap* base_filter,
+                  const index::IIndexReaderBase* key_index,
                   const segcore::SegmentReadSnapshot* snapshot) {
     if (row_count < 0 || (base_filter && base_filter->size() !=
                                              static_cast<size_t>(row_count))) {
@@ -118,6 +173,18 @@ BuildGroupOffsets(milvus::OpContext* op_ctx,
         if (!group_ids.emplace(groups[i], i).second) {
             return std::nullopt;
         }
+    }
+    // Membership reads the reader that served the phase-one group keys. When
+    // they came from an index, the column may be registered only for lazy
+    // load, and scanning it would fetch all of it.
+    if (key_index != nullptr) {
+        return BuildIndexedGroupOffsets<T>(op_ctx,
+                                           segment,
+                                           field_id,
+                                           *key_index,
+                                           row_count,
+                                           groups,
+                                           base_filter);
     }
     std::vector<std::vector<int64_t>> offsets(groups.size());
     if (!ScanRawField<T>(
@@ -147,6 +214,7 @@ BuildGroupOffsets(milvus::OpContext* op_ctx,
                          int64_t,                                  \
                          const std::vector<std::optional<T>>&,     \
                          const TargetBitmap*,                      \
+                         const index::IIndexReaderBase*,           \
                          const segcore::SegmentReadSnapshot*);
 
 INSTANTIATE_GROUP_OFFSETS(bool)

@@ -130,6 +130,22 @@ class SegmentReadSnapshot {
     // state. Consumers that require element-to-row conversion must check it.
     virtual std::shared_ptr<const IStructElementOffsets>
     GetStructElementOffsets(FieldId field_id) const = 0;
+
+    // HasFieldData() answered from the captured state: a loaded column, a
+    // column registered only for lazy load, or a default-filled field.
+    virtual bool
+    HasFieldData(FieldId field_id) const {
+        return GetColumn(field_id) != nullptr;
+    }
+
+    // The index reader that serves this scalar field's values in the captured
+    // state, or nullptr when the column serves them; retrieve and projection
+    // choose the same reader. Throws when the state says the index serves the
+    // values but no value reader can be created.
+    virtual index::IIndexReaderBasePtr
+    CreateScalarValueReader(milvus::OpContext* op_ctx, FieldId field_id) const {
+        return nullptr;
+    }
 };
 
 // common interface of SegmentSealed and SegmentGrowing used by C API

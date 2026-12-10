@@ -66,7 +66,9 @@ class ScopedSegcoreConfigRestore {
           async_growing_index_catchup_deadline_ms_(
               config.get_async_growing_index_catchup_deadline_ms()),
           growing_index_build_pool_ratio_(
-              config.get_growing_index_build_pool_ratio()) {
+              config.get_growing_index_build_pool_ratio()),
+          prefer_field_data_(
+              config.get_prefer_field_data_when_index_has_raw_data()) {
     }
 
     ~ScopedSegcoreConfigRestore() {
@@ -93,6 +95,8 @@ class ScopedSegcoreConfigRestore {
             async_growing_index_catchup_deadline_ms_);
         config_.set_growing_index_build_pool_ratio(
             growing_index_build_pool_ratio_);
+        config_.set_prefer_field_data_when_index_has_raw_data(
+            prefer_field_data_);
     }
 
     ScopedSegcoreConfigRestore(const ScopedSegcoreConfigRestore&) = delete;
@@ -118,6 +122,7 @@ class ScopedSegcoreConfigRestore {
     int64_t async_growing_index_finalize_budget_ms_;
     int64_t async_growing_index_catchup_deadline_ms_;
     float growing_index_build_pool_ratio_;
+    bool prefer_field_data_;
 };
 
 struct InterimIndexConfigForTest {

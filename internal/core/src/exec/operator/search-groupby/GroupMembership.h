@@ -25,11 +25,16 @@
 
 namespace milvus::exec {
 
-// One raw-column pass classifies eligible logical row offsets into groups.
-// Missing or incomplete raw data returns nullopt; retain the original iterator
-// rather than rescanning an indexed column once for each target group. When a
-// request-scoped sealed read snapshot is available, the raw scan reads the
-// pinned column and chunk boundaries from the frozen published state.
+// Classifies eligible logical row offsets into groups, reading the source
+// that served the phase-one group keys so both phases agree on every key.
+// key_index is that source when it is an index (DataGetter::IndexReader()):
+// one In per value group and one IsNull for the NULL group, and the raw
+// column is never touched, as it may be registered only for lazy load.
+// Without key_index, one pass over the raw column classifies every row; with
+// a request-scoped sealed read snapshot, the scan reads the pinned column and
+// chunk boundaries from the frozen published state. Returns nullopt when the
+// source cannot answer (no raw column, or an index without the needed
+// reader); strict search then keeps the original iterator.
 template <typename T>
 std::optional<std::vector<std::vector<int64_t>>>
 BuildGroupOffsets(milvus::OpContext* op_ctx,
@@ -38,6 +43,7 @@ BuildGroupOffsets(milvus::OpContext* op_ctx,
                   int64_t row_count,
                   const std::vector<std::optional<T>>& groups,
                   const TargetBitmap* base_filter,
+                  const index::IIndexReaderBase* key_index,
                   const segcore::SegmentReadSnapshot* snapshot = nullptr);
 
 }  // namespace milvus::exec

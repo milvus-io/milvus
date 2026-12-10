@@ -281,7 +281,7 @@ func SyncPreferFieldDataWhenIndexHasRawData(ctx context.Context, params *paramta
 	v := params.QueryNodeCfg.PreferFieldDataWhenIndexHasRawData.GetAsBool()
 	C.SegcoreSetPreferFieldDataWhenIndexHasRawData(C.bool(v))
 	if v {
-		mlog.Info(ctx, "preferFieldDataWhenIndexHasRawData=true: sealed retrieve will read field data instead of index raw data; "+
+		mlog.Info(ctx, "preferFieldDataWhenIndexHasRawData=true: sealed reads (retrieve, query projection, search group-by) will read field data instead of index raw data; "+
 			"both will stay resident in memory, increasing the memory footprint for fields whose index also holds raw data")
 	}
 }

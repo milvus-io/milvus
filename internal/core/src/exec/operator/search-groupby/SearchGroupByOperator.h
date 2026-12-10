@@ -116,6 +116,14 @@ class DataGetter {
     virtual std::optional<T>
     Get(int64_t idx) const = 0;
 
+    // The index reader Get() reads keys from, or nullptr when they come from
+    // raw data. Strict group membership classifies rows with this reader, so
+    // both phases read one source.
+    virtual const index::IIndexReaderBase*
+    IndexReader() const {
+        return nullptr;
+    }
+
  protected:
     std::optional<std::string> json_path_;
     bool specific_json_type_ = false;
@@ -203,32 +211,58 @@ class SealedDataGetter : public DataGetter<OutputType> {
           segment_(segment),
           snapshot_(snapshot),
           field_id_(field_id) {
-        if (segment_.HasFieldData(field_id_)) {
-            if (!snapshot_) {
-                column_owner_ = segment_.GetColumn(field_id_);
+        // An index that serves the values goes first: HasFieldData() also
+        // reports a column registered only for lazy load, and reading that
+        // column would fetch all of it on the first Get. The request snapshot
+        // decides and supplies the reader. Callers without one read per call,
+        // so the reader comes from the state captured for this call; readers
+        // keep their index alive on their own.
+        if constexpr (!std::is_same_v<InnerRawType, milvus::Json>) {
+            if (snapshot_ != nullptr) {
+                index_reader_ =
+                    snapshot_->CreateScalarValueReader(op_ctx_, field_id_);
+            } else if (auto state = segment_.CaptureReadSnapshot()) {
+                index_reader_ =
+                    state->CreateScalarValueReader(op_ctx_, field_id_);
             }
-            const auto* column = snapshot_ ? snapshot_->GetColumn(field_id_)
-                                           : column_owner_.get();
-            AssertInfo(column,
-                       "group-by field {} has no loaded column",
-                       field_id_.get());
-            using Policy = ColumnInterface::GetterPinPolicy;
-            // Legacy Raw scalar Get copied one value under a temporary pin;
-            // string/JSON and decoded Vortex files are reused across candidates.
-            const auto policy = std::is_arithmetic_v<ReadType> &&
-                                        column->GetLocalFormat() ==
-                                            ColumnInterface::LocalFormat::Raw
-                                    ? Policy::Transient
-                                    : Policy::Cache;
-            getter_.emplace(column->OpenGetter<ReadType>(op_ctx_, policy));
-        } else {
-            if (!InitValueReader(json_path, json_type, strict_cast)) {
-                ThrowInfo(
-                    UnexpectedError,
-                    "The segment:{} used to init data getter has no effective "
-                    "data source, neither"
-                    "index or data",
-                    segment_.get_segment_id());
+            if (index_reader_ != nullptr) {
+                value_reader_ = dynamic_cast<
+                    const index::IScalarValueReader<IndexValueType>*>(
+                    index_reader_.get());
+                AssertInfo(value_reader_ != nullptr,
+                           "index value reader of group-by field {} does not "
+                           "match the group key type",
+                           field_id_.get());
+            }
+        }
+        if (value_reader_ == nullptr) {
+            if (snapshot_ != nullptr ? snapshot_->HasFieldData(field_id_)
+                                     : segment_.HasFieldData(field_id_)) {
+                if (!snapshot_) {
+                    column_owner_ = segment_.GetColumn(field_id_);
+                }
+                const auto* column = snapshot_ ? snapshot_->GetColumn(field_id_)
+                                               : column_owner_.get();
+                AssertInfo(column,
+                           "group-by field {} has no loaded column",
+                           field_id_.get());
+                using Policy = ColumnInterface::GetterPinPolicy;
+                // Legacy Raw scalar Get copied one value under a temporary pin;
+                // string/JSON and decoded Vortex files are reused across candidates.
+                const auto policy =
+                    std::is_arithmetic_v<ReadType> &&
+                            column->GetLocalFormat() ==
+                                ColumnInterface::LocalFormat::Raw
+                        ? Policy::Transient
+                        : Policy::Cache;
+                getter_.emplace(column->OpenGetter<ReadType>(op_ctx_, policy));
+            } else if (!InitValueReader(json_path, json_type, strict_cast)) {
+                // Without a column, any index with a value reader is the last
+                // resort; this lookup still resolves against the live segment.
+                ThrowInfo(UnexpectedError,
+                          "The segment:{} used to init data getter has no "
+                          "effective data source, neither index or data",
+                          segment_.get_segment_id());
             }
         }
         this->json_path_ = json_path;
@@ -265,7 +299,7 @@ class SealedDataGetter : public DataGetter<OutputType> {
     }
 
     std::optional<OutputType>
-    Get(int64_t idx) const {
+    Get(int64_t idx) const override {
         if constexpr (std::is_same_v<InnerRawType, milvus::Json>) {
             if (shredding_reader_) {
                 auto value = shredding_reader_->Get(idx);
@@ -304,6 +338,14 @@ class SealedDataGetter : public DataGetter<OutputType> {
             // indexed and raw sources produce the same nullable group key.
             return value_reader_->Lookup(idx);
         }
+    }
+
+    const index::IIndexReaderBase*
+    IndexReader() const override {
+        if (value_reader_ == nullptr) {
+            return nullptr;
+        }
+        return json_view_ ? json_view_.get() : index_reader_.get();
     }
 
  private:

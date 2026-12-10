@@ -1657,6 +1657,22 @@ class ChunkedSegmentSealedImpl::SealedReadSnapshot
         return GetStructElementOffsetsFromState(*state_, field_id);
     }
 
+    bool
+    HasFieldData(FieldId field_id) const override {
+        return HasFieldDataFromState(*state_, field_id);
+    }
+
+    index::IIndexReaderBasePtr
+    CreateScalarValueReader(milvus::OpContext* op_ctx,
+                            FieldId field_id) const override {
+        if (!field_exists_in_schema(state_->fields, field_id) ||
+            IsVectorDataType(
+                state_->fields->operator[](field_id).get_data_type())) {
+            return nullptr;
+        }
+        return CreateScalarValueReaderFromState(*state_, op_ctx, field_id);
+    }
+
     // Plain (non-virtual) accessor so the enclosing segment's ToPublishedState
     // can rebind the concrete published state. The facade itself stays opaque.
     const std::shared_ptr<const PublishedSegmentState>&
@@ -2396,12 +2412,24 @@ ChunkedSegmentSealedImpl::HasRawDataFromState(
 
 bool
 ChunkedSegmentSealedImpl::IndexHasRawDataFromState(
-    const PublishedSegmentState& state, FieldId field_id) const {
+    const PublishedSegmentState& state, FieldId field_id) {
     if (!get_bit_if_present(state.index_ready_bitset, field_id) &&
         !get_bit_if_present(state.binlog_index_bitset, field_id)) {
         return false;
     }
     return HasIndexRawDataFromState(state, field_id);
+}
+
+bool
+ChunkedSegmentSealedImpl::ReadsValuesFromIndexFromState(
+    const PublishedSegmentState& state, FieldId field_id) {
+    if (!IndexHasRawDataFromState(state, field_id)) {
+        return false;
+    }
+    // The flag is off by default; test it before the field-data lookup.
+    return !(SegcoreConfig::default_config()
+                 .get_prefer_field_data_when_index_has_raw_data() &&
+             HasFieldDataFromState(state, field_id));
 }
 
 void
@@ -5772,77 +5800,70 @@ ChunkedSegmentSealedImpl::bulk_subscript_from_state(
         return;
     }
     auto& field_meta = snapshot->fields->operator[](field_id);
-    bool use_field_data =
-        SegcoreConfig::default_config()
-            .get_prefer_field_data_when_index_has_raw_data() &&
-        HasFieldDataFromState(*snapshot, field_id);
-    if (!use_field_data) {
-        auto reader =
-            CreateScalarValueReaderFromState(*snapshot, op_ctx, field_id);
-        if (reader) {
-            auto gather = [&]<typename Input,
-                              typename Output = index::owned_t<Input>>() {
-                auto* values =
-                    dynamic_cast<const index::IScalarValueReader<Input>*>(
-                        reader.get());
-                AssertInfo(values != nullptr,
-                           "index reader for field {} does not support value "
-                           "lookup",
-                           field_id.get());
-                auto* output = static_cast<Output*>(data);
-                valid_map.reset();
-                values->Gather(seg_offsets,
-                               count,
-                               [&](int64_t i, const Input* value, bool valid) {
-                                   valid_map.set(i, valid);
-                                   if (valid) {
-                                       AssertInfo(value != nullptr,
-                                                  "index reader returned a "
-                                                  "null value for valid row {}",
-                                                  i);
-                                       output[i] = *value;
-                                   }
-                               });
-            };
-            switch (data_type) {
-                case DataType::BOOL:
-                    gather.operator()<bool>();
-                    return;
-                case DataType::INT8:
-                    if (small_int_raw_type) {
-                        gather.operator()<int8_t>();
-                    } else {
-                        gather.operator()<int8_t, int32_t>();
-                    }
-                    return;
-                case DataType::INT16:
-                    if (small_int_raw_type) {
-                        gather.operator()<int16_t>();
-                    } else {
-                        gather.operator()<int16_t, int32_t>();
-                    }
-                    return;
-                case DataType::INT32:
-                    gather.operator()<int32_t>();
-                    return;
-                case DataType::TIMESTAMPTZ:
-                case DataType::INT64:
-                    gather.operator()<int64_t>();
-                    return;
-                case DataType::FLOAT:
-                    gather.operator()<float>();
-                    return;
-                case DataType::DOUBLE:
-                    gather.operator()<double>();
-                    return;
-                case DataType::STRING:
-                case DataType::VARCHAR:
-                case DataType::TEXT:
-                    gather.operator()<std::string_view>();
-                    return;
-                default:
-                    break;
-            }
+    if (auto reader =
+            CreateScalarValueReaderFromState(*snapshot, op_ctx, field_id)) {
+        auto gather = [&]<typename Input,
+                          typename Output = index::owned_t<Input>>() {
+            auto* values =
+                dynamic_cast<const index::IScalarValueReader<Input>*>(
+                    reader.get());
+            AssertInfo(values != nullptr,
+                       "index reader for field {} does not support value "
+                       "lookup",
+                       field_id.get());
+            auto* output = static_cast<Output*>(data);
+            valid_map.reset();
+            values->Gather(seg_offsets,
+                           count,
+                           [&](int64_t i, const Input* value, bool valid) {
+                               valid_map.set(i, valid);
+                               if (valid) {
+                                   AssertInfo(value != nullptr,
+                                              "index reader returned a "
+                                              "null value for valid row {}",
+                                              i);
+                                   output[i] = *value;
+                               }
+                           });
+        };
+        switch (data_type) {
+            case DataType::BOOL:
+                gather.operator()<bool>();
+                return;
+            case DataType::INT8:
+                if (small_int_raw_type) {
+                    gather.operator()<int8_t>();
+                } else {
+                    gather.operator()<int8_t, int32_t>();
+                }
+                return;
+            case DataType::INT16:
+                if (small_int_raw_type) {
+                    gather.operator()<int16_t>();
+                } else {
+                    gather.operator()<int16_t, int32_t>();
+                }
+                return;
+            case DataType::INT32:
+                gather.operator()<int32_t>();
+                return;
+            case DataType::TIMESTAMPTZ:
+            case DataType::INT64:
+                gather.operator()<int64_t>();
+                return;
+            case DataType::FLOAT:
+                gather.operator()<float>();
+                return;
+            case DataType::DOUBLE:
+                gather.operator()<double>();
+                return;
+            case DataType::STRING:
+            case DataType::VARCHAR:
+            case DataType::TEXT:
+                gather.operator()<std::string_view>();
+                return;
+            default:
+                break;
         }
     }
     // Keep a shared column owner from the captured runtime instead of reading
@@ -7313,8 +7334,8 @@ index::IIndexReaderBasePtr
 ChunkedSegmentSealedImpl::CreateScalarValueReaderFromState(
     const PublishedSegmentState& state,
     milvus::OpContext* op_ctx,
-    FieldId field_id) const {
-    if (!IndexHasRawDataFromState(state, field_id)) {
+    FieldId field_id) {
+    if (!ReadsValuesFromIndexFromState(state, field_id)) {
         return nullptr;
     }
     AssertInfo(state.runtime != nullptr,
@@ -7377,25 +7398,12 @@ ChunkedSegmentSealedImpl::bulk_subscript_from_state(
         return ret;
     }
 
-    // Decide once whether to serve this retrieve from column data instead of
-    // the index-backed raw data. The flag is off by default, so short-circuit
-    // before touching HasFieldDataFromState — that call reads the pinned
-    // snapshot and would otherwise be paid on every retrieve regardless of the
-    // flag.
-    bool use_field_data =
-        SegcoreConfig::default_config()
-            .get_prefer_field_data_when_index_has_raw_data() &&
-        HasFieldDataFromState(*snapshot, field_id);
-
     if (!IsVectorDataType(field_meta.get_data_type())) {
         // === Scalar field ===
-        if (!use_field_data) {
-            auto reader =
-                CreateScalarValueReaderFromState(*snapshot, op_ctx, field_id);
-            if (reader) {
-                return ReverseDataFromIndex(
-                    reader.get(), seg_offsets, count, field_meta);
-            }
+        if (auto reader =
+                CreateScalarValueReaderFromState(*snapshot, op_ctx, field_id)) {
+            return ReverseDataFromIndex(
+                reader.get(), seg_offsets, count, field_meta);
         }
         return get_raw_data_from_state(
             *snapshot, op_ctx, field_id, field_meta, seg_offsets, count);
@@ -7406,8 +7414,8 @@ ChunkedSegmentSealedImpl::bulk_subscript_from_state(
         std::chrono::high_resolution_clock::now();
 
     std::unique_ptr<DataArray> vector{nullptr};
-    // Try index first: if vector index exists and has raw data, read from index
-    if (!use_field_data && IndexHasRawDataFromState(*snapshot, field_id)) {
+    // Read from the index when it has raw data and the column is not preferred.
+    if (ReadsValuesFromIndexFromState(*snapshot, field_id)) {
         if (IsVectorArrayDataType(field_meta.get_data_type())) {
             vector = get_emb_list_from_state(
                 *snapshot, op_ctx, field_id, field_meta, seg_offsets, count);
@@ -7568,7 +7576,7 @@ ChunkedSegmentSealedImpl::HasJsonIndex(FieldId field_id) const {
 
 bool
 ChunkedSegmentSealedImpl::HasFieldDataFromState(
-    const PublishedSegmentState& snapshot, FieldId field_id) const {
+    const PublishedSegmentState& snapshot, FieldId field_id) {
     if (SystemProperty::Instance().IsSystem(field_id)) {
         return snapshot.system_field_ready;
     }
@@ -10712,7 +10720,7 @@ ChunkedSegmentSealedImpl::LoadBatchFieldData(
              id_);
 
     // When the flag is on, the loader must keep the column resident alongside
-    // the index so bulk_subscript can serve retrieve from field data.
+    // the index so sealed reads can serve values from field data.
     auto prefer_field_data =
         SegcoreConfig::default_config()
             .get_prefer_field_data_when_index_has_raw_data();

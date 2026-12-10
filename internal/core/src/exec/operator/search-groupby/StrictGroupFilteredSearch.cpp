@@ -560,6 +560,7 @@ TryStrictGroupFiltered(const std::shared_ptr<VectorIterator>& iterator,
             context->search_result->total_data_cnt_,
             groups,
             context->search_result->GetVectorSearchBaseFilter(),
+            data_getter->IndexReader(),
             context->snapshot);
         stats.membership_build_us =
             std::chrono::duration_cast<std::chrono::microseconds>(

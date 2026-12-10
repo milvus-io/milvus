@@ -6143,7 +6143,7 @@ Without another eligible replica, the refusal reaches the caller. Tasks labeled 
 		Key:          "queryNode.preferFieldDataWhenIndexHasRawData",
 		Version:      "3.0.0",
 		DefaultValue: "false",
-		Doc: "when true, sealed retrieve prefers field data in columns over index raw data when both are available. " +
+		Doc: "when true, sealed reads (retrieve, query projection and search group-by) prefer field data in columns over index raw data when both are available. " +
 			"Note: enabling this keeps both the raw field data and the index resident in memory, " +
 			"roughly doubling the memory footprint for fields whose index normally supplies raw data.",
 		Export: false,
