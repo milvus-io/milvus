@@ -6142,7 +6142,7 @@ type CompactionSegmentBinlogs struct {
 	CommitTimestamp uint64 `protobuf:"varint,14,opt,name=commit_timestamp,json=commitTimestamp,proto3" json:"commit_timestamp,omitempty"`
 	// A full input-column total can follow the rows into one output on TEXT reuse.
 	FieldLogicalSizes *FieldLogicalSizes `protobuf:"bytes,15,opt,name=field_logical_sizes,json=fieldLogicalSizes,proto3" json:"field_logical_sizes,omitempty"`
-	// Uncompressed insert binlog bytes, excluding delete and stats logs.
+	// Mix compaction plans use uncompressed insert binlog bytes to estimate output size.
 	DataSize int64 `protobuf:"varint,16,opt,name=data_size,json=dataSize,proto3" json:"data_size,omitempty"`
 }
 

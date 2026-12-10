@@ -891,7 +891,7 @@ message CompactionSegmentBinlogs {
   uint64 commit_timestamp = 14;
   // A full input-column total can follow the rows into one output on TEXT reuse.
   FieldLogicalSizes field_logical_sizes = 15;
-  // Uncompressed insert binlog bytes, excluding delete and stats logs.
+  // Mix compaction plans use uncompressed insert binlog bytes to estimate output size.
   int64 data_size = 16;
 }
 

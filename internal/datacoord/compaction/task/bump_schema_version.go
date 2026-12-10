@@ -155,7 +155,6 @@ func (t *BumpSchemaVersionTask) BuildCompactionRequest() (*datapb.CompactionPlan
 			Manifest:            segInfo.GetManifestPath(),
 			FieldLogicalSizes:   meta.SegmentFieldLogicalSizes(segInfo.SegmentInfo),
 			CommitTimestamp:     segInfo.GetCommitTimestamp(),
-			DataSize:            segInfo.EnsureStats().GetInsertBinlogSize(),
 		})
 		segments = append(segments, segInfo)
 	}
