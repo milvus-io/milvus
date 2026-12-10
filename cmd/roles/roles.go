@@ -575,6 +575,10 @@ func (mr *MilvusRoles) Run() error {
 		mlog.Error(ctx, "failed to initialize storage runtime", mlog.Err(err))
 		panic(err)
 	}
+	if err := initcore.InitParquetBackend(paramtable.Get()); err != nil {
+		mlog.Error(ctx, "failed to initialize parquet backend", mlog.Err(err))
+		panic(err)
+	}
 
 	// Worker nodes (querynode, datanode, streamingnode) host no credential
 	// metadata, so without this their management plane and pprof would answer

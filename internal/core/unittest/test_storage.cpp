@@ -1195,6 +1195,75 @@ TEST_F(StorageTest, ArrowReaderConfigAppliesToFreshLoonProperties) {
     EXPECT_EQ(range_size_limit.ValueOrDie(), 0);
 }
 
+TEST_F(StorageTest, InitParquetBackend) {
+    auto& singleton = LoonFFIPropertiesSingleton::GetInstance();
+    const auto previous = singleton.GetParquetBackend();
+    auto restore = folly::makeGuard([&] {
+        auto s = InitParquetBackend(previous.c_str());
+        EXPECT_EQ(s.error_code, Success);
+    });
+
+    auto status = InitParquetBackend(nullptr);
+    EXPECT_EQ(status.error_code, ConfigInvalid);
+    FreeErrorStatus(status);
+
+    status = InitParquetBackend("");
+    EXPECT_EQ(status.error_code, ConfigInvalid);
+    FreeErrorStatus(status);
+
+    status = InitParquetBackend("invalid");
+    EXPECT_EQ(status.error_code, ConfigInvalid);
+    FreeErrorStatus(status);
+    EXPECT_EQ(std::string(GetParquetBackend()), previous);
+
+    status = InitParquetBackend("cpp");
+    ASSERT_EQ(status.error_code, Success) << status.error_msg;
+    EXPECT_EQ(std::string(GetParquetBackend()), "cpp");
+
+    auto cpp_singleton_props = singleton.GetProperties();
+    ASSERT_NE(cpp_singleton_props, nullptr);
+    auto cpp_backend = milvus_storage::api::GetValue<std::string>(
+        cpp_singleton_props, PROPERTY_PARQUET_BACKEND);
+    ASSERT_TRUE(cpp_backend.ok()) << cpp_backend.status().ToString();
+    EXPECT_EQ(cpp_backend.ValueOrDie(), "cpp");
+
+    auto cpp_fresh_props =
+        MakeInternalPropertiesFromStorageConfig(get_azure_storage_config());
+    auto cpp_fresh_backend = milvus_storage::api::GetValue<std::string>(
+        cpp_fresh_props, PROPERTY_PARQUET_BACKEND);
+    ASSERT_TRUE(cpp_fresh_backend.ok())
+        << cpp_fresh_backend.status().ToString();
+    EXPECT_EQ(cpp_fresh_backend.ValueOrDie(), "cpp");
+
+    status = InitParquetBackend("rust");
+    ASSERT_EQ(status.error_code, Success) << status.error_msg;
+    EXPECT_EQ(std::string(GetParquetBackend()), "rust");
+
+    auto rust_singleton_props = singleton.GetProperties();
+    EXPECT_NE(cpp_singleton_props, rust_singleton_props);
+    auto rust_backend = milvus_storage::api::GetValue<std::string>(
+        rust_singleton_props, PROPERTY_PARQUET_BACKEND);
+    ASSERT_TRUE(rust_backend.ok()) << rust_backend.status().ToString();
+    EXPECT_EQ(rust_backend.ValueOrDie(), "rust");
+
+    // Existing snapshot retains its previous value; explicit caller override
+    // survives MakeInternalProperties without being overwritten.
+    auto old_backend = milvus_storage::api::GetValue<std::string>(
+        cpp_singleton_props, PROPERTY_PARQUET_BACKEND);
+    ASSERT_TRUE(old_backend.ok()) << old_backend.status().ToString();
+    EXPECT_EQ(old_backend.ValueOrDie(), "cpp");
+
+    auto explicit_props = std::make_shared<milvus_storage::api::Properties>();
+    (*explicit_props)[PROPERTY_FS_STORAGE_TYPE] = std::string("local");
+    (*explicit_props)[PROPERTY_PARQUET_BACKEND] = std::string("cpp");
+    auto preserved = MakeInternalProperties(explicit_props);
+    auto preserved_backend = milvus_storage::api::GetValue<std::string>(
+        preserved, PROPERTY_PARQUET_BACKEND);
+    ASSERT_TRUE(preserved_backend.ok())
+        << preserved_backend.status().ToString();
+    EXPECT_EQ(preserved_backend.ValueOrDie(), "cpp");
+}
+
 TEST_F(StorageTest, InitLoonReaderThreadPool) {
     auto status = InitLoonReaderThreadPool(-1);
     EXPECT_EQ(status.error_code, ConfigInvalid);

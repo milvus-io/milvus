@@ -219,6 +219,34 @@ InitArrowReaderConfig(CArrowReaderConfig c_arrow_reader_config) {
     CGO_CATCH_AND_RETURN_CSTATUS
 }
 
+CStatus
+InitParquetBackend(const char* backend) {
+    try {
+        if (backend == nullptr) {
+            return milvus::FailureCStatus(milvus::ConfigInvalid,
+                                          "parquet backend must not be null");
+        }
+        const std::string value(backend);
+        if (value != "cpp" && value != "rust") {
+            return milvus::FailureCStatus(
+                milvus::ConfigInvalid,
+                "parquet backend must be one of [cpp, rust]");
+        }
+        milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
+            .SetParquetBackend(value);
+        return milvus::SuccessCStatus();
+    }
+    CGO_CATCH_AND_RETURN_CSTATUS
+}
+
+const char*
+GetParquetBackend() {
+    const auto backend =
+        milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
+            .GetParquetBackend();
+    return backend == "rust" ? "rust" : "cpp";
+}
+
 void
 SetExternalVectorPartialNullAsRowNull(bool enabled) {
     milvus::storage::SetExternalVectorPartialNullAsRowNull(enabled);

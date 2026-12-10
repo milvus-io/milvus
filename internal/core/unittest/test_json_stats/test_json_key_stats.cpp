@@ -78,6 +78,7 @@
 #include "storage/ThreadPools.h"
 #include "storage/Types.h"
 #include "storage/Util.h"
+#include "storage/loon_ffi/property_singleton.h"
 #include "test_utils/AsyncLoadTestUtils.h"
 #include "test_utils/Constants.h"
 
@@ -1912,12 +1913,25 @@ TEST_P(JsonStatsPreparationTest, PinsModeAndPreservesLegacyLayout) {
     EXPECT_FALSE(load_index_->GetShreddingFields("/int").empty());
     EXPECT_EQ(fs->async_opens.load() > 0, use_async);
     EXPECT_EQ(fs->sync_footer_opens.load(), parquet_files);
+    const bool is_rust_backend =
+        storage::LoonFFIPropertiesSingleton::GetInstance()
+            .GetParquetBackend() == "rust";
     for (const auto& [path, file] : fs->footer_files) {
-        EXPECT_EQ(
-            !file->DirectReadCalls().empty() || file->AsyncReadCalls() > 0,
-            use_async);
-        if (use_async)
+        if (use_async) {
+            EXPECT_TRUE(!file->DirectReadCalls().empty() ||
+                        file->AsyncReadCalls() > 0);
             EXPECT_EQ(file->ReadAtCalls(), 0);
+        } else if (is_rust_backend) {
+            // Rust Parquet shares its NonBlockingRandomAccessFile path across
+            // sync open() and open_async() (matching Vortex), so sync mode is
+            // pinned via fs->async_opens above while footer reads still use
+            // ReadAtAsyncInto when the file supports it.
+            EXPECT_FALSE(file->DirectReadCalls().empty());
+            EXPECT_EQ(file->ReadAtCalls(), 0);
+        } else {
+            EXPECT_TRUE(file->DirectReadCalls().empty() &&
+                        file->AsyncReadCalls() == 0);
+        }
     }
     VerifyPathInShredding("/int");
     VerifyPathInShared("/array");

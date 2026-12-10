@@ -1398,6 +1398,57 @@ func TestMakePropertiesFromStorageConfig_ExtraKVsOverrideStorageFormat(t *testin
 	assert.Equal(t, "parquet", loonPropertyString(props, PropertyWriterFormat))
 }
 
+func TestMakePropertiesFromStorageConfig_UsesConfiguredParquetBackend(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	key := params.CommonCfg.StorageParquetBackend.Key
+	t.Cleanup(func() {
+		_ = params.Reset(key)
+	})
+
+	config := &indexpb.StorageConfig{
+		StorageType: "local",
+		BucketName:  t.TempDir(),
+		RootPath:    t.TempDir(),
+	}
+
+	props, err := MakePropertiesFromStorageConfig(config, nil)
+	require.NoError(t, err)
+	assert.Equal(t, "rust", loonPropertyString(props, PropertyParquetBackend))
+	FreeProperties(props)
+
+	require.NoError(t, params.Save(key, " CPP "))
+	props, err = MakePropertiesFromStorageConfig(config, nil)
+	require.NoError(t, err)
+	assert.Equal(t, "cpp", loonPropertyString(props, PropertyParquetBackend))
+	FreeProperties(props)
+
+	props, err = MakePropertiesFromStorageConfig(config, map[string]string{
+		PropertyParquetBackend: "rust",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "rust", loonPropertyString(props, PropertyParquetBackend))
+	FreeProperties(props)
+
+	require.NoError(t, params.Save(key, "invalid"))
+	props, err = MakePropertiesFromStorageConfig(config, nil)
+	assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+	assert.Nil(t, props)
+
+	props, err = MakePropertiesFromStorageConfig(config, map[string]string{
+		PropertyParquetBackend: " CPP ",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "cpp", loonPropertyString(props, PropertyParquetBackend))
+	FreeProperties(props)
+
+	props, err = MakePropertiesFromStorageConfig(config, map[string]string{
+		PropertyParquetBackend: "bogus",
+	})
+	assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+	assert.Nil(t, props)
+}
+
 func TestExternalFileReaders_DeclarePathForm(t *testing.T) {
 	config := &indexpb.StorageConfig{StorageType: "local"}
 	extfs := ExternalSpecContext{

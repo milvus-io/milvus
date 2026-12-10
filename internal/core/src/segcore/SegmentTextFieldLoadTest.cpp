@@ -299,6 +299,8 @@ WriteLobManifest(const SchemaPtr& schema,
                                   LOON_COLUMN_GROUP_POLICY_SCHEMA_BASED);
     milvus_storage::api::SetValue(
         properties, PROPERTY_WRITER_SCHEMA_BASE_PATTERNS, "100|101");
+    milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
+        .ApplyParquetBackend(properties);
     auto shared_properties =
         std::make_shared<const milvus_storage::api::Properties>(
             std::move(properties));

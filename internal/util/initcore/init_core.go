@@ -652,6 +652,22 @@ func InitArrowReaderConfig(params *paramtable.ComponentParam) error {
 	return HandleCStatus(&status, "InitArrowReaderConfig failed")
 }
 
+// InitParquetBackend publishes the startup-only V3 Parquet backend ("cpp" or
+// "rust") shared by native milvus-storage readers and writers.
+func InitParquetBackend(params *paramtable.ComponentParam) error {
+	backend := strings.ToLower(strings.TrimSpace(params.CommonCfg.StorageParquetBackend.GetValue()))
+	if backend != "cpp" && backend != "rust" {
+		return merr.WrapErrParameterInvalidMsg(
+			"%s must be one of [cpp, rust], got %q",
+			params.CommonCfg.StorageParquetBackend.Key,
+			params.CommonCfg.StorageParquetBackend.GetValue())
+	}
+	cBackend := C.CString(backend)
+	defer C.free(unsafe.Pointer(cBackend))
+	status := C.InitParquetBackend(cBackend)
+	return HandleCStatus(&status, "InitParquetBackend failed")
+}
+
 // InitExternalVectorNullPolicy publishes the process-wide normalization policy
 // used by both QueryNode external reads and DataNode index builds. The setting
 // is intentionally startup-only so one task cannot observe different semantics
@@ -691,6 +707,10 @@ func externalSparseConversionMemoryLimit() int64 {
 
 func externalVectorPartialNullAsRowNullEnabled() bool {
 	return bool(C.GetExternalVectorPartialNullAsRowNull())
+}
+
+func parquetBackend() string {
+	return C.GoString(C.GetParquetBackend())
 }
 
 var coreParamCallbackInitOnce sync.Once

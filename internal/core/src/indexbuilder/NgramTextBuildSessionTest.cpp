@@ -33,6 +33,7 @@
 #include "milvus-storage/properties.h"
 #include "milvus-storage/transaction/transaction.h"
 #include "milvus-storage/writer.h"
+#include "storage/loon_ffi/property_singleton.h"
 #include "storage/loon_ffi/util.h"
 
 namespace milvus::indexbuilder::test {
@@ -59,6 +60,8 @@ class NgramTextBuildSessionTest : public SourceBuildTest {
             properties, PROPERTY_FS_STORAGE_TYPE, LOON_FS_TYPE_LOCAL);
         milvus_storage::api::SetValue(
             properties, PROPERTY_FS_ROOT_PATH, kLoonLocalFSRootPath);
+        milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
+            .ApplyParquetBackend(properties);
         ASSERT_FALSE(
             milvus_storage::api::SetValue(
                 properties, PROPERTY_READER_RECORD_BATCH_MAX_ROWS, "1024")

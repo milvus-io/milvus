@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "storage/loon_ffi/property_singleton.h"
 #include "storage/loon_ffi/util.h"
 #include <cstdint>
 #include <filesystem>
@@ -110,6 +111,8 @@ WriteRecordBatchesToV3(
     }
     milvus_storage::api::SetValue(
         props, PROPERTY_WRITER_FORMAT, LOON_FORMAT_PARQUET);
+    milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
+        .ApplyParquetBackend(props);
     auto shared_properties =
         std::make_shared<const milvus_storage::api::Properties>(
             std::move(props));
@@ -260,6 +263,8 @@ class V3SegmentTestData {
                                       LOON_COLUMN_GROUP_POLICY_SCHEMA_BASED);
         milvus_storage::api::SetValue(
             props, PROPERTY_WRITER_SCHEMA_BASE_PATTERNS, pattern.c_str());
+        milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
+            .ApplyParquetBackend(props);
 
         // Rolling each batch gives tests distinct small row groups.
         if (file_per_batch) {
@@ -353,6 +358,8 @@ class V3SegmentTestData {
             reader_props, PROPERTY_FS_STORAGE_TYPE, LOON_FS_TYPE_LOCAL);
         milvus_storage::api::SetValue(
             reader_props, PROPERTY_FS_ROOT_PATH, kLoonLocalFSRootPath);
+        milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
+            .ApplyParquetBackend(reader_props);
         auto reader = milvus_storage::api::Reader::create(
             column_groups_,
             loon_schema_,
