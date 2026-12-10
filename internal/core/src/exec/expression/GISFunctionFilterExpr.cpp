@@ -271,15 +271,24 @@ namespace exec {
                real_batch_size);                                                 \
     return res_vec;
 
-void
-PhyGISFunctionFilterExpr::DetermineExecPath() {
+std::optional<ExprIndexRequirement>
+PhyGISFunctionFilterExpr::GetIndexRequirement() const {
     if (expr_->op_ == proto::plan::GISFunctionFilterExpr_GISOp_STIsValid) {
-        exec_path_ = ExprExecPath::RawData;
-        return;
+        return std::nullopt;
     }
     auto req = MakeIndexRequirement(RequiredReader::Spatial);
     req.value_type = DataType::GEOMETRY;
-    SelectAndCreateIndexReader(req);
+    return req;
+}
+
+void
+PhyGISFunctionFilterExpr::DetermineExecPath() {
+    auto req = GetIndexRequirement();
+    if (!req.has_value()) {
+        exec_path_ = ExprExecPath::RawData;
+        return;
+    }
+    SelectAndCreateIndexReader(*req);
 }
 
 void

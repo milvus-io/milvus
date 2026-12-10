@@ -51,6 +51,8 @@ const (
 	FeatureIgnoreGrowing
 	FeatureHints
 	FeatureHintsOther
+	FeatureIndexHints
+	FeatureIndexHintStrict
 	FeatureQueryIterator
 	FeatureAnalyzerName
 	FeatureOutputDynamicField
@@ -303,6 +305,8 @@ var featureNames = [numFeatures]string{
 	FeatureIgnoreGrowing:             "ignore_growing",
 	FeatureHints:                     "hints=iterative_filter",
 	FeatureHintsOther:                "hints=" + OtherValue,
+	FeatureIndexHints:                "index_hints",
+	FeatureIndexHintStrict:           "index_hint_strict",
 	FeatureQueryIterator:             "query_iterator",
 	FeatureAnalyzerName:              "analyzer_name",
 	FeatureOutputDynamicField:        "output_fields=dynamic",
