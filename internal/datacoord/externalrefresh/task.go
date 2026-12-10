@@ -456,9 +456,13 @@ func applyExternalCollectionSegmentUpdateWithBaseAtFence(ctx context.Context, mt
 					mlog.FieldSegmentID(segmentID))
 				continue
 			}
-			if err := validateExternalRefreshPatch(existing, incoming, collectionID, baseManifests[segmentID]); err != nil {
+			expectedBase := baseManifests[segmentID]
+			if err := validateExternalRefreshPatch(existing, incoming, collectionID, expectedBase); err != nil {
 				mlog.Warn(ctx, "invalid external refresh segment patch",
 					mlog.FieldSegmentID(incoming.GetID()),
+					mlog.String("expectedBaseManifest", expectedBase),
+					mlog.String("existingManifest", existing.GetManifestPath()),
+					mlog.String("incomingManifest", incoming.GetManifestPath()),
 					mlog.Err(err))
 				return modPack.Fail(err)
 			}
@@ -729,12 +733,19 @@ func validateExternalRefreshPatch(oldSeg *meta.SegmentInfo, incoming *datapb.Seg
 			incoming.GetID(), incoming.GetStorageVersion(), oldSeg.GetStorageVersion())
 	}
 	if expectedBase != "" && !packed.SameManifestPath(oldSeg.GetManifestPath(), expectedBase) {
-		return merr.WrapErrServiceUnavailableMsg("segment %d manifest advanced concurrently: expectedBase=%s existing=%s incoming=%s",
-			oldSeg.GetID(), expectedBase, oldSeg.GetManifestPath(), incoming.GetManifestPath())
+		return merr.WrapErrServiceUnavailableMsg(
+			"segment %d was updated concurrently during external refresh (for example by index or stats build); rerunning refresh is safe, retry refresh",
+			oldSeg.GetID(),
+		)
 	}
 	if cmp, err := packed.CompareManifestPath(oldSeg.GetManifestPath(), incoming.GetManifestPath()); err == nil && cmp > 0 {
-		return merr.WrapErrServiceUnavailableMsg("segment %d manifest advanced concurrently: existing=%s incoming=%s",
-			oldSeg.GetID(), oldSeg.GetManifestPath(), incoming.GetManifestPath())
+		if expectedBase != "" {
+			return merr.WrapErrServiceInternalMsg("manifest version rollback for segment %d", oldSeg.GetID())
+		}
+		return merr.WrapErrServiceUnavailableMsg(
+			"segment %d was updated concurrently during external refresh (for example by index or stats build); rerunning refresh is safe, retry refresh",
+			oldSeg.GetID(),
+		)
 	}
 	if incoming.GetSchemaVersion() < oldSeg.GetSchemaVersion() {
 		return merr.WrapErrServiceInternalMsg("schema version rollback for segment %d: got %d, want >= %d",

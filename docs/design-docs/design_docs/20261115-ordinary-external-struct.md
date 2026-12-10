@@ -89,10 +89,14 @@ can still use original children. Accessing a newly added child requires a
 matching binding in the loaded revision. Legacy manifests expose the original
 children and use the schema's added-child marker to identify later additions.
 
-Refresh updates the bindings and any missing physical columns together and
-samples the new projection before publishing the segment revision. Missing or
-incompatible children fail the refresh and leave the previous revision live.
-RefreshLoad makes the validated revision visible on a loaded collection.
+Refresh updates the bindings and any missing physical columns together. When a
+Struct child was added through `AlterSchemaAddStructSubField`, refresh checks
+each unique file's footer schema against the Struct projection before
+publishing segment revisions, while row-size sampling retains the baseline
+segment-sampling policy. Missing children or incompatible file schemas fail the
+refresh and leave the previous revision live. Value-level defects in
+non-sampled rows still surface on read through the shared normalization path.
+`RefreshLoad` makes the updated revision visible on a loaded collection.
 
 ## CDC boundary
 

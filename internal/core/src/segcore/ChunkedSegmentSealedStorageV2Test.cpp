@@ -53,6 +53,7 @@
 #include <utility>
 #include <vector>
 #include "segcore/default_fs.h"
+#include "segcore/external_utils_c.h"
 #include "segcore/retrieve_result_export_c.h"
 
 #include "NamedType/named_type_impl.hpp"
@@ -5900,6 +5901,178 @@ TEST(LazyManifest, OrdinaryStructAddedChildRequiresRefreshedManifest) {
         });
     EXPECT_EQ(vec_outcome, storage::VisitOutcome::Exhausted);
     EXPECT_EQ(visited_vec, (std::vector<float>{1.5f, 2.5f}));
+}
+
+TEST(LazyManifest, ValidateExternalStructFooterSchemaAndZeroRowVectors) {
+    auto fs = GetDefaultArrowFileSystem();
+    const auto path = UniqueManifestTestPath("ordinary_struct_footer_validate");
+    StorageV2TempDirGuard guard(fs, path);
+    ASSERT_TRUE(fs->CreateDir(path).ok());
+
+    proto::schema::CollectionSchema schema;
+    schema.set_external_source(path);
+    schema.set_external_spec(R"({"format":"parquet"})");
+    auto* parent = schema.add_struct_array_fields();
+    parent->set_name("items");
+    parent->set_external_field("physical");
+    parent->set_fieldid(200);
+    auto* child_a = parent->add_fields();
+    child_a->set_fieldid(201);
+    child_a->set_name("items[a]");
+    child_a->set_external_field("physical[a]");
+    child_a->set_data_type(proto::schema::DataType::Array);
+    child_a->set_element_type(proto::schema::DataType::Int64);
+    auto* child_b = parent->add_fields();
+    child_b->set_fieldid(202);
+    child_b->set_name("items[b]");
+    child_b->set_external_field("physical[b]");
+    child_b->set_data_type(proto::schema::DataType::Array);
+    child_b->set_element_type(proto::schema::DataType::Int64);
+    child_b->set_element_nullable(true);
+    auto* child_vec = parent->add_fields();
+    child_vec->set_fieldid(203);
+    child_vec->set_name("items[vec]");
+    child_vec->set_external_field("physical[vec]");
+    child_vec->set_data_type(proto::schema::DataType::ArrayOfVector);
+    child_vec->set_element_type(proto::schema::DataType::FloatVector);
+    child_vec->set_element_nullable(true);
+    auto* dim = child_vec->add_type_params();
+    dim->set_key("dim");
+    dim->set_value("2");
+
+    auto vec_meta = FieldMeta::ParseFrom(*child_vec);
+    auto null_buf_floats = arrow::MakeArray(
+        arrow::ArrayData::Make(arrow::float32(), 0, {nullptr, nullptr}, 0));
+    auto empty_offsets = arrow::Buffer::Wrap(std::vector<int32_t>{0});
+    auto empty_var_list_vec = std::make_shared<arrow::ListArray>(
+        arrow::list(arrow::float32()), 0, empty_offsets, null_buf_floats);
+    auto empty_struct_var =
+        arrow::StructArray::Make({empty_var_list_vec},
+                                 std::vector<std::string>{"vec"})
+            .ValueOrDie();
+    EXPECT_NO_THROW(storage::NormalizeExternalArrow(
+        empty_struct_var, vec_meta, false, "physical"));
+
+    auto bad_fsl_vec = std::make_shared<arrow::FixedSizeListArray>(
+        arrow::fixed_size_list(arrow::float32(), 3), 0, null_buf_floats);
+    auto bad_struct_fsl =
+        arrow::StructArray::Make({bad_fsl_vec}, std::vector<std::string>{"vec"})
+            .ValueOrDie();
+    EXPECT_THROW(storage::NormalizeExternalArrow(
+                     bad_struct_fsl, vec_meta, false, "physical"),
+                 SegcoreError);
+
+    auto write_parquet = [&](const std::string& name,
+                             const std::vector<std::string>& ints,
+                             int vec_dim) {
+        arrow::ArrayVector cols;
+        std::vector<std::string> names = ints;
+        for (size_t i = 0; i < ints.size(); ++i) {
+            arrow::Int64Builder b;
+            EXPECT_TRUE(b.Append(static_cast<int64_t>(i + 1)).ok());
+            cols.push_back(b.Finish().ValueOrDie());
+        }
+        if (vec_dim > 0) {
+            names.push_back("vec");
+            arrow::FloatBuilder fb;
+            for (int d = 0; d < vec_dim; ++d) {
+                EXPECT_TRUE(fb.Append(1.0f).ok());
+            }
+            auto floats = fb.Finish().ValueOrDie();
+            auto fsl = arrow::FixedSizeListArray::FromArrays(floats, vec_dim)
+                           .ValueOrDie();
+            cols.push_back(fsl);
+        }
+        auto st = arrow::StructArray::Make(cols, names).ValueOrDie();
+        auto tbl = arrow::Table::Make(
+            arrow::schema({arrow::field("physical", st->type())}), {st});
+        const auto file = path + "/" + name;
+        auto sink = fs->OpenOutputStream(file).ValueOrDie();
+        EXPECT_TRUE(::parquet::arrow::WriteTable(
+                        *tbl,
+                        arrow::default_memory_pool(),
+                        sink,
+                        1,
+                        ::parquet::default_writer_properties(),
+                        ::parquet::ArrowWriterProperties::Builder()
+                            .store_schema()
+                            ->build())
+                        .ok());
+        EXPECT_TRUE(sink->Close().ok());
+        return file;
+    };
+
+    const auto f_ok = write_parquet("ok.parquet", {"a", "b"}, 2);
+    const auto f_extra = write_parquet("extra.parquet", {"a", "b", "c"}, 2);
+    const auto f_missing = write_parquet("missing.parquet", {"a"}, 2);
+    const auto f_baddim = write_parquet("baddim.parquet", {"a", "b"}, 3);
+
+    std::string serialized;
+    ASSERT_TRUE(schema.SerializeToString(&serialized));
+    CProto c_schema{serialized.data(), static_cast<int64_t>(serialized.size())};
+    const char* prop_keys[] = {loon_properties_fs_storage_type,
+                               loon_properties_fs_root_path};
+    const char* prop_values[] = {"local", "/"};
+    LoonProperties props{};
+    auto props_res = loon_properties_create(prop_keys, prop_values, 2, &props);
+    ASSERT_NE(loon_ffi_is_success(&props_res), 0);
+    loon_ffi_free_result(&props_res);
+    SCOPE_EXIT {
+        loon_properties_free(&props);
+    };
+
+    auto free_cstatus = [](CStatus& s) {
+        if (s.error_code != Success && s.error_msg != nullptr) {
+            free(const_cast<char*>(s.error_msg));
+            s.error_msg = nullptr;
+        }
+    };
+
+    auto run_validate = [&](const std::vector<std::string>& files) -> CStatus {
+        const char* col = "physical";
+        std::vector<const char*> c_paths;
+        std::vector<int64_t> starts(files.size(), 0);
+        std::vector<int64_t> ends(files.size(), 1);
+        std::vector<LoonProperties> file_props(files.size(),
+                                               LoonProperties{nullptr, 0});
+        for (const auto& f : files) {
+            c_paths.push_back(f.c_str());
+        }
+        LoonColumnGroups* cgs = nullptr;
+        auto res = loon_column_groups_create(&col,
+                                             1,
+                                             const_cast<char*>("parquet"),
+                                             const_cast<char**>(c_paths.data()),
+                                             starts.data(),
+                                             ends.data(),
+                                             file_props.data(),
+                                             files.size(),
+                                             &cgs);
+        EXPECT_NE(loon_ffi_is_success(&res), 0);
+        loon_ffi_free_result(&res);
+        auto status = ValidateExternalStructColumnGroups(cgs, &props, c_schema);
+        loon_column_groups_destroy(cgs);
+        return status;
+    };
+
+    auto ok_status = run_validate({f_ok, f_extra});
+    EXPECT_EQ(ok_status.error_code, Success)
+        << (ok_status.error_msg ? ok_status.error_msg : "");
+    free_cstatus(ok_status);
+
+    auto miss_status = run_validate({f_ok, f_missing});
+    EXPECT_EQ(miss_status.error_code, DataFormatBroken);
+    ASSERT_NE(miss_status.error_msg, nullptr);
+    EXPECT_NE(std::string(miss_status.error_msg).find("child 'b' not found"),
+              std::string::npos);
+    free_cstatus(miss_status);
+
+    auto dim_status = run_validate({f_ok, f_baddim});
+    EXPECT_EQ(dim_status.error_code, DataFormatBroken);
+    ASSERT_NE(dim_status.error_msg, nullptr);
+    EXPECT_NE(std::string(dim_status.error_msg).find("length mismatch"),
+              std::string::npos);
+    free_cstatus(dim_status);
 }
 
 TEST(LazyManifest, EmptyExternalStructViewDoesNotRegisterChildren) {

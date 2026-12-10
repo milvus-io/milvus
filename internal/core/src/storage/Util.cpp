@@ -3714,28 +3714,30 @@ NormalizeVectorArraysToFixedSizeBinary(const arrow::ArrayVector& arrays,
                           elem_bit_width);
             }
             int elem_byte_size = elem_bit_width / 8;
-            auto raw = reinterpret_cast<const uint8_t*>(
-                values->data()->buffers[1]->data());
-            for (int64_t i = 0; i < num_rows; i++) {
-                if (array->IsValid(i)) {
-                    auto offset = list_array->value_offset(i);
-                    auto actual_length =
-                        list_array->value_offset(i + 1) - offset;
-                    if (!(actual_length == expected_list_length)) {
-                        ThrowInfo(ErrorCode::DataFormatBroken,
-                                  "vector list length mismatch{}, expected {}, "
-                                  "actual {} at row {}",
-                                  FieldErrorSuffix(field_meta),
-                                  expected_list_length,
-                                  actual_length,
-                                  i);
-                    }
-                    if (should_copy_row(
-                            values, offset, offset + actual_length, i)) {
-                        milvus::fastmem::FastMemcpy(
-                            dst + i * byte_width,
-                            raw + offset * elem_byte_size,
-                            byte_width);
+            if (num_rows > 0) {
+                auto raw = reinterpret_cast<const uint8_t*>(
+                    values->data()->buffers[1]->data());
+                for (int64_t i = 0; i < num_rows; i++) {
+                    if (array->IsValid(i)) {
+                        auto offset = list_array->value_offset(i);
+                        auto actual_length =
+                            list_array->value_offset(i + 1) - offset;
+                        if (!(actual_length == expected_list_length)) {
+                            ThrowInfo(ErrorCode::DataFormatBroken,
+                                      "vector list length mismatch{}, "
+                                      "expected {}, actual {} at row {}",
+                                      FieldErrorSuffix(field_meta),
+                                      expected_list_length,
+                                      actual_length,
+                                      i);
+                        }
+                        if (should_copy_row(
+                                values, offset, offset + actual_length, i)) {
+                            milvus::fastmem::FastMemcpy(
+                                dst + i * byte_width,
+                                raw + offset * elem_byte_size,
+                                byte_width);
+                        }
                     }
                 }
             }
@@ -3767,17 +3769,21 @@ NormalizeVectorArraysToFixedSizeBinary(const arrow::ArrayVector& arrays,
                     expected_list_length,
                     fsl_array->value_length());
             }
-            auto raw = reinterpret_cast<const uint8_t*>(
-                values->data()->buffers[1]->data());
-            for (int64_t i = 0; i < num_rows; i++) {
-                if (array->IsValid(i)) {
-                    auto offset = fsl_array->value_offset(i);
-                    if (should_copy_row(
-                            values, offset, offset + expected_list_length, i)) {
-                        milvus::fastmem::FastMemcpy(
-                            dst + i * byte_width,
-                            raw + offset * elem_byte_size,
-                            byte_width);
+            if (num_rows > 0) {
+                auto raw = reinterpret_cast<const uint8_t*>(
+                    values->data()->buffers[1]->data());
+                for (int64_t i = 0; i < num_rows; i++) {
+                    if (array->IsValid(i)) {
+                        auto offset = fsl_array->value_offset(i);
+                        if (should_copy_row(values,
+                                            offset,
+                                            offset + expected_list_length,
+                                            i)) {
+                            milvus::fastmem::FastMemcpy(
+                                dst + i * byte_width,
+                                raw + offset * elem_byte_size,
+                                byte_width);
+                        }
                     }
                 }
             }

@@ -2397,6 +2397,8 @@ func TestApplyExternalRefreshConcurrentIndex(t *testing.T) {
 			map[int64]string{seg.ID: initial}, nil,
 		)
 		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+		require.ErrorContains(t, err, "rerunning refresh is safe, retry refresh")
+		require.NotContains(t, err.Error(), "base_path")
 		live := mt.Segments.GetSegment(seg.ID)
 		require.Equal(t, indexed, live.GetManifestPath())
 		require.True(t, live.GetManifestHasIndex())
@@ -2427,16 +2429,27 @@ func TestApplyExternalRefreshConcurrentIndex(t *testing.T) {
 		)
 		require.NoError(t, err)
 
-		// Even when expectedBase matches the live manifest, an incoming rollback
-		// to an older revision must be rejected.
 		rollback := proto.Clone(incoming).(*datapb.SegmentInfo)
 		rollback.ManifestPath = initial
-		err = applyExternalCollectionSegmentUpdateWithBaseAtFence(
-			ctx, mt, seg.CollectionID, 0, []int64{seg.ID}, nil, []*datapb.SegmentInfo{rollback},
-			map[int64]string{seg.ID: live.GetManifestPath()}, nil,
-		)
-		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
-		require.Equal(t, live.GetManifestPath(), mt.Segments.GetSegment(seg.ID).GetManifestPath())
+		t.Run("rollback_below_matched_expected_base_is_internal_error", func(t *testing.T) {
+			err := applyExternalCollectionSegmentUpdateWithBaseAtFence(
+				ctx, mt, seg.CollectionID, 0, []int64{seg.ID}, nil, []*datapb.SegmentInfo{rollback},
+				map[int64]string{seg.ID: live.GetManifestPath()}, nil,
+			)
+			require.ErrorIs(t, err, merr.ErrServiceInternal)
+			require.ErrorContains(t, err, "manifest version rollback")
+			require.Equal(t, live.GetManifestPath(), mt.Segments.GetSegment(seg.ID).GetManifestPath())
+		})
+
+		t.Run("legacy_without_expected_base_treats_older_manifest_as_concurrent_advance", func(t *testing.T) {
+			err := applyExternalCollectionSegmentUpdateWithBaseAtFence(
+				ctx, mt, seg.CollectionID, 0, []int64{seg.ID}, nil, []*datapb.SegmentInfo{rollback},
+				nil, nil,
+			)
+			require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+			require.ErrorContains(t, err, "rerunning refresh is safe, retry refresh")
+			require.NotContains(t, err.Error(), "base_path")
+		})
 	})
 
 	t.Run("same_schema_version_healing_not_skipped_when_index_advances_manifest", func(t *testing.T) {

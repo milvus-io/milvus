@@ -99,6 +99,7 @@ type RefreshExternalCollectionTask struct {
 	milvusTableFieldIDMapping  map[string]string
 	milvusTableMissingBindings map[int64][]string
 	ordinaryStructPrecheck     map[int64]packed.OrdinaryStructRefreshPrecheck
+	validatedStructFiles       map[string]struct{}
 
 	milvusTableSourceDeltalogsMu sync.Mutex
 	milvusTableSourceDeltalogs   map[string][]*datapb.FieldBinlog
@@ -163,6 +164,8 @@ func (t *RefreshExternalCollectionTask) Reset() {
 	t.keptSegmentIDs = nil
 	t.updatedSegments = nil
 	t.milvusTableMissingBindings = nil
+	t.ordinaryStructPrecheck = nil
+	t.validatedStructFiles = nil
 }
 
 func (t *RefreshExternalCollectionTask) PreExecute(ctx context.Context) error {
@@ -364,6 +367,7 @@ func (t *RefreshExternalCollectionTask) organizeSegments(
 	)
 	t.keptSegmentIDs = nil
 	t.updatedSegments = nil
+	t.validatedStructFiles = nil
 
 	// Build new fragment map using composite key (FilePath + StartRow + EndRow)
 	// This is necessary because a single file can be split into multiple fragments
@@ -399,6 +403,18 @@ func (t *RefreshExternalCollectionTask) organizeSegments(
 			return nil, merr.Wrap(err, "resolve function output columns")
 		}
 	}
+
+	type pendingSegmentPatch struct {
+		seg                       *datapb.SegmentInfo
+		fragments                 []packed.Fragment
+		matchedNewFragments       []packed.Fragment
+		plan                      externalColumnPatchPlan
+		shouldRefreshDeltalogs    bool
+		restoreMilvusTableColumns bool
+		needsOrdinaryColumnPatch  bool
+	}
+	var pendingPatches []pendingSegmentPatch
+	anyMilvusTablePatch := false
 
 	// Check each current segment
 	for _, seg := range t.req.GetCurrentSegments() {
@@ -465,77 +481,36 @@ func (t *RefreshExternalCollectionTask) organizeSegments(
 		}
 		restoreMilvusTableColumns := len(plan.missingPhysicalColumns) > 0 && t.parsedSpec != nil &&
 			t.parsedSpec.Format == externalspec.FormatMilvusTable
-		var patchedSegment *datapb.SegmentInfo
-		if shouldRefreshDeltalogs || restoreMilvusTableColumns {
-			updatedSegment, err := t.refreshMilvusTableSegmentManifest(ctx, seg, matchedNewFragments, shouldRefreshDeltalogs)
-			if err != nil {
-				return nil, err
-			}
-			patchedSegment = updatedSegment
-			if shouldRefreshDeltalogs {
-				deltalogRefreshedSegments++
-			}
-			if restoreMilvusTableColumns {
-				missingColumnPatchedSegments++
-			}
-			taskLog.Info(ctx, "Segment kept with refreshed milvus-table manifest",
-				mlog.FieldSegmentID(seg.GetID()),
-				mlog.String("updateReason", "refreshed_milvus_table_deltalogs"),
-				mlog.Bool("deltalogsChanged", shouldRefreshDeltalogs),
-				mlog.Strings("restoredColumns", plan.missingPhysicalColumns),
-				mlog.String("oldManifestPath", seg.GetManifestPath()),
-				mlog.String("newManifestPath", updatedSegment.GetManifestPath()))
-		}
-
-		// Milvus-table fragments contain source manifests, not data-file paths.
-		// The refresh above imports their physical groups and retains local artifacts.
-		if (len(plan.missingPhysicalColumns) > 0 || len(plan.structBindings) > 0) && !restoreMilvusTableColumns {
-			segmentToPatch := seg
-			patchFragments := fragments
-			if patchedSegment != nil {
-				segmentToPatch = patchedSegment
-				patchFragments = matchedNewFragments
-			}
-			patchedWithColumns, err := t.patchSegmentForMissingColumns(ctx, segmentToPatch, patchFragments, plan)
-			if err != nil {
-				return nil, err
-			}
-			patchedSegment = patchedWithColumns
-			missingColumnPatchedSegments++
-			taskLog.Info(ctx, "Segment patched with missing external columns",
-				mlog.FieldSegmentID(seg.GetID()),
-				mlog.String("updateReason", "missing_external_columns"),
-				mlog.Strings("missingColumns", plan.missingPhysicalColumns),
-				mlog.Bool("updateStructBindings", len(plan.structBindings) > 0))
-		}
-
-		if patchedSegment != nil && (len(patchedSegment.GetBinlogs()) == 0 || restoreMilvusTableColumns) {
-			// Catalog recovery omits V3 fake binlogs. Even when every physical
-			// column exists, DataCoord requires them on a same-ID manifest patch.
-			// Restore metadata from the final manifest without appending columns.
-			// Repaired columns also invalidate any pre-existing size/coverage estimate.
-			patchedSegment, err = t.rebuildSegmentFakeBinlogs(ctx, patchedSegment, patchedSegment.GetManifestPath())
-			if err != nil {
-				return nil, err
-			}
-		}
+		needsMilvusTableRefresh := shouldRefreshDeltalogs || restoreMilvusTableColumns
+		needsOrdinaryColumnPatch := (len(plan.missingPhysicalColumns) > 0 || len(plan.structBindings) > 0) && !restoreMilvusTableColumns
 
 		for _, f := range fragments {
 			if err := ensureContext(ctx); err != nil {
 				return nil, err
 			}
-			key := fragmentKey(f)
-			usedFragments[key] = true
+			usedFragments[fragmentKey(f)] = true
 		}
-		if patchedSegment == nil {
-			// Keep this segment unchanged
+
+		if !needsMilvusTableRefresh && !needsOrdinaryColumnPatch {
 			keptSegments = append(keptSegments, seg)
 			taskLog.Debug(ctx, "Segment kept unchanged",
 				mlog.FieldSegmentID(seg.GetID()),
 				mlog.String("updateReason", "unchanged"))
-		} else {
-			patchedSegments = append(patchedSegments, patchedSegment)
+			continue
 		}
+
+		if needsMilvusTableRefresh {
+			anyMilvusTablePatch = true
+		}
+		pendingPatches = append(pendingPatches, pendingSegmentPatch{
+			seg:                       seg,
+			fragments:                 fragments,
+			matchedNewFragments:       matchedNewFragments,
+			plan:                      plan,
+			shouldRefreshDeltalogs:    shouldRefreshDeltalogs,
+			restoreMilvusTableColumns: restoreMilvusTableColumns,
+			needsOrdinaryColumnPatch:  needsOrdinaryColumnPatch,
+		})
 	}
 
 	// Collect orphan fragments (new + from invalidated segments)
@@ -547,6 +522,148 @@ func (t *RefreshExternalCollectionTask) organizeSegments(
 		key := fragmentKey(f)
 		if !usedFragments[key] {
 			orphanFragments = append(orphanFragments, f)
+		}
+	}
+
+	if packed.HasAddedExternalStructSubField(t.req.GetSchema()) {
+		var structValidateFragments []packed.Fragment
+		for _, p := range pendingPatches {
+			if p.needsOrdinaryColumnPatch {
+				structValidateFragments = append(structValidateFragments, p.fragments...)
+			}
+		}
+		structValidateFragments = append(structValidateFragments, orphanFragments...)
+		if err := t.validateAddedStructFilesOnce(ctx, structValidateFragments); err != nil {
+			return nil, err
+		}
+	}
+
+	if anyMilvusTablePatch {
+		for _, p := range pendingPatches {
+			if err := ensureContext(ctx); err != nil {
+				return nil, err
+			}
+			var patchedSegment *datapb.SegmentInfo
+			if p.shouldRefreshDeltalogs || p.restoreMilvusTableColumns {
+				updatedSegment, err := t.refreshMilvusTableSegmentManifest(ctx, p.seg, p.matchedNewFragments, p.shouldRefreshDeltalogs)
+				if err != nil {
+					return nil, err
+				}
+				patchedSegment = updatedSegment
+				if p.shouldRefreshDeltalogs {
+					deltalogRefreshedSegments++
+				}
+				if p.restoreMilvusTableColumns {
+					missingColumnPatchedSegments++
+				}
+				taskLog.Info(ctx, "Segment kept with refreshed milvus-table manifest",
+					mlog.FieldSegmentID(p.seg.GetID()),
+					mlog.String("updateReason", "refreshed_milvus_table_deltalogs"),
+					mlog.Bool("deltalogsChanged", p.shouldRefreshDeltalogs),
+					mlog.Strings("restoredColumns", p.plan.missingPhysicalColumns),
+					mlog.String("oldManifestPath", p.seg.GetManifestPath()),
+					mlog.String("newManifestPath", updatedSegment.GetManifestPath()))
+			}
+			if p.needsOrdinaryColumnPatch {
+				segmentToPatch := p.seg
+				patchFragments := p.fragments
+				if patchedSegment != nil {
+					segmentToPatch = patchedSegment
+					patchFragments = p.matchedNewFragments
+				}
+				patchedWithColumns, err := t.patchSegmentForMissingColumns(ctx, segmentToPatch, patchFragments, p.plan)
+				if err != nil {
+					return nil, err
+				}
+				patchedSegment = patchedWithColumns
+				missingColumnPatchedSegments++
+				taskLog.Info(ctx, "Segment patched with missing external columns",
+					mlog.FieldSegmentID(p.seg.GetID()),
+					mlog.String("updateReason", "missing_external_columns"),
+					mlog.Strings("missingColumns", p.plan.missingPhysicalColumns),
+					mlog.Bool("updateStructBindings", len(p.plan.structBindings) > 0))
+			}
+			if patchedSegment != nil && (len(patchedSegment.GetBinlogs()) == 0 || p.restoreMilvusTableColumns) {
+				var err error
+				patchedSegment, err = t.rebuildSegmentFakeBinlogs(ctx, patchedSegment, patchedSegment.GetManifestPath())
+				if err != nil {
+					return nil, err
+				}
+			}
+			patchedSegments = append(patchedSegments, patchedSegment)
+		}
+	} else if len(pendingPatches) > 0 {
+		patchedSegments = make([]*datapb.SegmentInfo, len(pendingPatches))
+		p0 := pendingPatches[0]
+		patched0, avg0, err := t.patchSegmentWithAvg(ctx, p0.seg, p0.fragments, p0.plan, nil)
+		if err != nil {
+			return nil, err
+		}
+		patchedSegments[0] = patched0
+		missingColumnPatchedSegments++
+		taskLog.Info(ctx, "Segment patched with missing external columns",
+			mlog.FieldSegmentID(p0.seg.GetID()),
+			mlog.String("updateReason", "missing_external_columns"),
+			mlog.Strings("missingColumns", p0.plan.missingPhysicalColumns),
+			mlog.Bool("updateStructBindings", len(p0.plan.structBindings) > 0))
+
+		if len(pendingPatches) > 1 {
+			if err := ensureContext(ctx); err != nil {
+				return nil, err
+			}
+			samplePerSegment := paramtable.Get().QueryNodeCfg.ExternalCollectionSamplePerSegment.GetAsBool()
+			var reuseAvg *int64
+			if !samplePerSegment {
+				reuseAvg = &avg0
+			}
+			const patchManifestWorkers = 16
+			patchCtx, cancelPatch := context.WithCancel(ctx)
+			defer cancelPatch()
+
+			workers := min(patchManifestWorkers, len(pendingPatches)-1)
+			patchPool := conc.NewPool[*datapb.SegmentInfo](workers)
+			defer patchPool.Release()
+
+			futures := make([]*conc.Future[*datapb.SegmentInfo], len(pendingPatches)-1)
+			for i := 1; i < len(pendingPatches); i++ {
+				pi := pendingPatches[i]
+				futures[i-1] = patchPool.Submit(func() (*datapb.SegmentInfo, error) {
+					if err := ensureContext(patchCtx); err != nil {
+						return nil, err
+					}
+					patched, _, err := t.patchSegmentWithAvg(patchCtx, pi.seg, pi.fragments, pi.plan, reuseAvg)
+					if err != nil {
+						cancelPatch()
+						return nil, err
+					}
+					return patched, nil
+				})
+			}
+
+			var patchErr error
+			for i, f := range futures {
+				patched, err := f.Await()
+				if err != nil {
+					if patchErr == nil || errors.Is(patchErr, context.Canceled) {
+						patchErr = err
+					}
+					continue
+				}
+				patchedSegments[i+1] = patched
+				pi := pendingPatches[i+1]
+				missingColumnPatchedSegments++
+				taskLog.Info(ctx, "Segment patched with missing external columns",
+					mlog.FieldSegmentID(pi.seg.GetID()),
+					mlog.String("updateReason", "missing_external_columns"),
+					mlog.Strings("missingColumns", pi.plan.missingPhysicalColumns),
+					mlog.Bool("updateStructBindings", len(pi.plan.structBindings) > 0))
+			}
+			if err := ensureContext(ctx); err != nil {
+				return nil, err
+			}
+			if patchErr != nil {
+				return nil, patchErr
+			}
 		}
 	}
 
@@ -810,20 +927,79 @@ func filterMissingColumns(neededColumns, missingColumns []string) []string {
 	return filtered
 }
 
+func (t *RefreshExternalCollectionTask) validateAddedStructFilesOnce(ctx context.Context, fragments []packed.Fragment) error {
+	if err := ensureContext(ctx); err != nil {
+		return err
+	}
+	if len(fragments) == 0 || t.parsedSpec == nil || !packed.HasAddedExternalStructSubField(t.req.GetSchema()) {
+		return nil
+	}
+	unvalidated := make([]packed.Fragment, 0, len(fragments))
+	pendingKeys := make([]string, 0, len(fragments))
+	seenPending := make(map[string]struct{}, len(fragments))
+	for _, f := range fragments {
+		if packed.IsZeroRowExternalFragment(f) {
+			continue
+		}
+		key := packed.ExternalStructFileValidationKey(t.parsedSpec.Format, f)
+		if _, done := t.validatedStructFiles[key]; done {
+			continue
+		}
+		if _, dup := seenPending[key]; dup {
+			continue
+		}
+		seenPending[key] = struct{}{}
+		unvalidated = append(unvalidated, f)
+		pendingKeys = append(pendingKeys, key)
+	}
+	if len(unvalidated) == 0 {
+		return nil
+	}
+	if err := packed.ValidateExternalStructFiles(
+		ctx,
+		t.parsedSpec.Format,
+		unvalidated,
+		t.req.GetCollectionID(),
+		t.req.GetExternalSource(),
+		t.req.GetExternalSpec(),
+		t.req.GetSchema(),
+		t.req.GetStorageConfig(),
+	); err != nil {
+		return err
+	}
+	if t.validatedStructFiles == nil {
+		t.validatedStructFiles = make(map[string]struct{}, len(pendingKeys))
+	}
+	for _, key := range pendingKeys {
+		t.validatedStructFiles[key] = struct{}{}
+	}
+	return nil
+}
+
 func (t *RefreshExternalCollectionTask) patchSegmentForMissingColumns(
 	ctx context.Context,
 	seg *datapb.SegmentInfo,
 	fragments []packed.Fragment,
 	plan externalColumnPatchPlan,
 ) (*datapb.SegmentInfo, error) {
-	// A binding-only change reads the same physical columns. Validate and
-	// size the projection before writing a revision that could be orphaned.
+	patched, _, err := t.patchSegmentWithAvg(ctx, seg, fragments, plan, nil)
+	return patched, err
+}
+
+func (t *RefreshExternalCollectionTask) patchSegmentWithAvg(
+	ctx context.Context,
+	seg *datapb.SegmentInfo,
+	fragments []packed.Fragment,
+	plan externalColumnPatchPlan,
+	reuseExternalAvg *int64,
+) (*datapb.SegmentInfo, int64, error) {
 	var patched *datapb.SegmentInfo
-	if len(plan.missingPhysicalColumns) == 0 {
+	var externalAvg int64
+	if len(plan.missingPhysicalColumns) == 0 && reuseExternalAvg == nil {
 		var err error
-		patched, err = t.rebuildSegmentFakeBinlogs(ctx, seg, seg.GetManifestPath())
+		patched, externalAvg, err = t.rebuildSegmentFakeBinlogsWithAvg(ctx, seg, seg.GetManifestPath(), nil)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	}
 	newManifestPath, err := packed.PatchExternalSegmentManifest(
@@ -836,57 +1012,70 @@ func (t *RefreshExternalCollectionTask) patchSegmentForMissingColumns(
 		t.req.GetStorageConfig(),
 	)
 	if err != nil {
-		return nil, merr.Wrapf(err, "failed to append manifest columns for segment %d", seg.GetID())
+		return nil, 0, merr.Wrapf(err, "failed to append manifest columns for segment %d", seg.GetID())
 	}
 	if patched != nil {
 		patched.ManifestPath = newManifestPath
-		return patched, nil
+		return patched, externalAvg, nil
 	}
-	return t.rebuildSegmentFakeBinlogs(ctx, seg, newManifestPath)
+	return t.rebuildSegmentFakeBinlogsWithAvg(ctx, seg, newManifestPath, reuseExternalAvg)
 }
 
-// rebuildSegmentFakeBinlogs restores load-size and field-coverage metadata from
-// an existing manifest. It never changes column groups or recomputes Functions.
 func (t *RefreshExternalCollectionTask) rebuildSegmentFakeBinlogs(
 	ctx context.Context,
 	seg *datapb.SegmentInfo,
 	manifestPath string,
 ) (*datapb.SegmentInfo, error) {
+	patched, _, err := t.rebuildSegmentFakeBinlogsWithAvg(ctx, seg, manifestPath, nil)
+	return patched, err
+}
+
+func (t *RefreshExternalCollectionTask) rebuildSegmentFakeBinlogsWithAvg(
+	ctx context.Context,
+	seg *datapb.SegmentInfo,
+	manifestPath string,
+	reuseExternalAvg *int64,
+) (*datapb.SegmentInfo, int64, error) {
 	if err := ensureContext(ctx); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	schema := t.req.GetSchema()
-	sampleRows := paramtable.Get().QueryNodeCfg.ExternalCollectionSampleRows.GetAsInt()
-	if int64(sampleRows) > seg.GetNumOfRows() {
-		sampleRows = int(seg.GetNumOfRows())
+	var externalAvgBytes int64
+	if reuseExternalAvg != nil {
+		externalAvgBytes = *reuseExternalAvg
+	} else {
+		sampleRows := paramtable.Get().QueryNodeCfg.ExternalCollectionSampleRows.GetAsInt()
+		if int64(sampleRows) > seg.GetNumOfRows() {
+			sampleRows = int(seg.GetNumOfRows())
+		}
+		fieldSizes, err := packed.SampleExternalFieldSizes(
+			manifestPath,
+			sampleRows,
+			t.req.GetCollectionID(),
+			t.req.GetExternalSource(),
+			t.req.GetExternalSpec(),
+			schema,
+			t.req.GetStorageConfig(),
+		)
+		if err != nil {
+			return nil, 0, merr.Wrapf(err, "failed to sample external field sizes for segment %d", seg.GetID())
+		}
+		if err := ensureContext(ctx); err != nil {
+			return nil, 0, err
+		}
+		externalAvgBytes = sumFieldSizes(fieldSizes, schema)
 	}
-	fieldSizes, err := packed.SampleExternalFieldSizes(
-		manifestPath,
-		sampleRows,
-		t.req.GetCollectionID(),
-		t.req.GetExternalSource(),
-		t.req.GetExternalSpec(),
-		schema,
-		t.req.GetStorageConfig(),
-	)
-	if err != nil {
-		return nil, merr.Wrapf(err, "failed to sample external field sizes for segment %d", seg.GetID())
-	}
-	if err := ensureContext(ctx); err != nil {
-		return nil, err
-	}
-	externalAvgBytes := sumFieldSizes(fieldSizes, schema)
 	if externalAvgBytes <= 0 {
-		return nil, merr.WrapErrParameterInvalidMsg(
+		return nil, 0, merr.WrapErrParameterInvalidMsg(
 			fmt.Sprintf("external field size sample for segment %d produced non-positive average size %d", seg.GetID(), externalAvgBytes))
 	}
 	functionOutputAvgBytes, err := estimateFunctionOutputBytesPerRow(schema)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	memorySize := (externalAvgBytes + functionOutputAvgBytes) * seg.GetNumOfRows()
 	if memorySize <= 0 {
-		return nil, merr.WrapErrParameterInvalidMsg(
+		return nil, 0, merr.WrapErrParameterInvalidMsg(
 			fmt.Sprintf("external field size sample for segment %d produced non-positive memory size %d", seg.GetID(), memorySize))
 	}
 
@@ -895,7 +1084,7 @@ func (t *RefreshExternalCollectionTask) rebuildSegmentFakeBinlogs(
 	patched.SchemaVersion = schema.GetVersion()
 	patched.StorageVersion = storage.StorageV3
 	patched.Binlogs = buildFakeBinlogs(seg.GetID(), seg.GetNumOfRows(), memorySize, schema, t.parsedSpec.Format)
-	return patched, nil
+	return patched, externalAvgBytes, nil
 }
 
 // balanceFragmentsToSegments organizes fragments into segments with balanced row counts
@@ -926,6 +1115,10 @@ func (t *RefreshExternalCollectionTask) balanceFragmentsToSegments(ctx context.C
 	if totalRows == 0 {
 		return nil, merr.WrapErrParameterInvalidMsg(
 			fmt.Sprintf("external source has %d fragments but zero total rows", len(fragments)))
+	}
+
+	if err := t.validateAddedStructFilesOnce(ctx, fragments); err != nil {
+		return nil, err
 	}
 
 	// Phase 1: Allocate segment IDs (sequential, lightweight)
@@ -1238,82 +1431,8 @@ func (t *RefreshExternalCollectionTask) balanceFragmentsToSegments(ctx context.C
 		return total, nil
 	}
 
-	requireStrictStructValidation := len(packed.BuildExternalStructBindings(t.req.GetSchema())) > 0
 	if len(manifestPaths) > 0 {
-		if requireStrictStructValidation {
-			// Every segment manifest publishes external.struct_bindings claiming
-			// all Struct children are readable. Sample segment 0 first to obtain
-			// fallbackAvg (and fail fast when all files share a bad mapping), then
-			// validate remaining segments with bounded concurrency so large tables
-			// do not pay serial O(N_segments) sampling latency.
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			avg0, err := sampleOne(manifestPaths[0], sampleRows)
-			if err != nil {
-				return nil, err
-			}
-			fallbackAvg = avg0
-			segmentAvgBytes[0] = avg0
-
-			if len(manifestPaths) > 1 {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-				sampleCtx, cancelSample := context.WithCancel(ctx)
-				defer cancelSample()
-
-				sampleWorkers := min(workerLimit, len(manifestPaths)-1)
-				samplePool := conc.NewPool[int64](sampleWorkers)
-				defer samplePool.Release()
-
-				rowsPerRemaining := 1
-				if samplePerSegment {
-					rowsPerRemaining = sampleRows
-				}
-				sampleFutures := make([]*conc.Future[int64], len(manifestPaths)-1)
-				for i := 1; i < len(manifestPaths); i++ {
-					mp := manifestPaths[i]
-					sampleFutures[i-1] = samplePool.Submit(func() (int64, error) {
-						if err := sampleCtx.Err(); err != nil {
-							return 0, err
-						}
-						avg, err := sampleOne(mp, rowsPerRemaining)
-						if err != nil {
-							cancelSample()
-							return 0, err
-						}
-						return avg, nil
-					})
-				}
-
-				var sampleValidationErr error
-				for i, f := range sampleFutures {
-					avg, err := f.Await()
-					if err != nil {
-						if sampleValidationErr == nil || errors.Is(sampleValidationErr, context.Canceled) {
-							sampleValidationErr = err
-						}
-						continue
-					}
-					if samplePerSegment {
-						segmentAvgBytes[i+1] = avg
-					} else {
-						segmentAvgBytes[i+1] = fallbackAvg
-					}
-				}
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-				if sampleValidationErr != nil {
-					return nil, sampleValidationErr
-				}
-			}
-			taskLog.Info(ctx, "strict external Struct segment sampling complete",
-				mlog.Int("numSegments", len(manifestPaths)),
-				mlog.Bool("samplePerSegment", samplePerSegment),
-				mlog.Int64("fallbackAvgBytesPerRow", fallbackAvg))
-		} else if samplePerSegment {
+		if samplePerSegment {
 			for i, mp := range manifestPaths {
 				if avg, err := sampleOne(mp, sampleRows); err == nil {
 					segmentAvgBytes[i] = avg
