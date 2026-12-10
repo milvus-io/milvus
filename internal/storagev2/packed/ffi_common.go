@@ -220,9 +220,6 @@ func MakePropertiesFromStorageConfig(storageConfig *indexpb.StorageConfig, extra
 
 	keys = append(keys, PropertyFSUseCustomPartUpload)
 	values = append(values, "true") // hardcoded to true as in the original code
-	// Preserve SDK I/O and its TLS minimum enforcement across the SDK upgrade.
-	keys = append(keys, PropertyFSS3UseCRT)
-	values = append(values, "false")
 
 	// Add integer fields
 	keys = append(keys, PropertyFSRequestTimeoutMS)

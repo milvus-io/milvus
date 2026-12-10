@@ -121,7 +121,7 @@ TEST(StorageV2FSCacheLocalRootTest, InternalPropertiesUseSlashForLocal) {
     auto use_crt = milvus_storage::api::GetValue<bool>(remote_props,
                                                        PROPERTY_FS_S3_USE_CRT);
     ASSERT_TRUE(use_crt.ok());
-    EXPECT_FALSE(*use_crt);
+    EXPECT_TRUE(*use_crt);
 }
 
 TEST(StorageProperties, RemoteBoundaryPreservesOptionsAndOwnsStrings) {
@@ -173,7 +173,7 @@ TEST(StorageProperties, RemoteBoundaryPreservesOptionsAndOwnsStrings) {
     EXPECT_TRUE(actual.use_crc32c_checksum);
     EXPECT_EQ(actual.tls_min_version, "1.3");
     EXPECT_EQ(actual.crt_queue_sizes, 9);
-    EXPECT_FALSE(actual.s3_use_crt);
+    EXPECT_TRUE(actual.s3_use_crt);
     EXPECT_EQ(std::get<std::string>(properties->at(PROPERTY_FS_ADDRESS)),
               "objects.example:9000");
     EXPECT_EQ(std::get<std::string>(properties->at(PROPERTY_FS_STORAGE_TYPE)),
@@ -279,7 +279,10 @@ TEST(StorageProperties, RemoteBoundaryPreservesOptionsAndOwnsStrings) {
                   "warn");
         EXPECT_TRUE(
             std::get<bool>(defaults->at(PROPERTY_FS_USE_CUSTOM_PART_UPLOAD)));
-        EXPECT_FALSE(std::get<bool>(defaults->at(PROPERTY_FS_S3_USE_CRT)));
+        auto use_crt = milvus_storage::api::GetValue<bool>(
+            defaults, PROPERTY_FS_S3_USE_CRT);
+        ASSERT_TRUE(use_crt.ok());
+        EXPECT_TRUE(*use_crt);
         EXPECT_EQ(
             std::get<uint32_t>(defaults->at(PROPERTY_FS_S3_CRT_QUEUE_SIZES)),
             250);

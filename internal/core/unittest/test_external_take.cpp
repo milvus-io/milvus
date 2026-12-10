@@ -4835,6 +4835,7 @@ TEST(InjectExtfsAllowlist, BrokerIamPolicyAndLegacyAliases) {
             for (uint32_t mode : {0u, 1u, 2u}) {
                 milvus_storage::api::Properties props;
                 props["milvus.talon.external_mode"] = mode;
+                props[PROPERTY_FS_TLS_MIN_VERSION] = std::string("1.3");
                 props[PROPERTY_FS_TALON_MODE] = uint32_t{1};
                 props[PROPERTY_FS_TALON_COORDINATOR] =
                     std::string("talon:1234");
@@ -4867,7 +4868,8 @@ TEST(InjectExtfsAllowlist, BrokerIamPolicyAndLegacyAliases) {
                 EXPECT_EQ(config->use_iam, iam);
                 EXPECT_TRUE(config->IsAwsCredentialBrokerEnabled());
                 EXPECT_EQ(config->credential_endpoint, endpoint);
-                EXPECT_FALSE(config->s3_use_crt);
+                EXPECT_TRUE(config->s3_use_crt);
+                EXPECT_EQ(config->tls_min_version, "1.3");
                 EXPECT_EQ(static_cast<uint32_t>(config->talon_mode), mode);
                 EXPECT_EQ(config->talon_coordinator, "talon:1234");
                 spec["extfs"]["credential_endpoint"] = endpoint + "/other";
@@ -4920,8 +4922,7 @@ TEST(InjectExtfsAllowlist, NonBrokerRetainsTalonMode) {
         EXPECT_EQ(std::get<std::string>(props.at("extfs.42.talon.coordinator")),
                   "talon:1234");
         EXPECT_EQ(props.count("extfs.42.credential_endpoint"), 0u);
-        EXPECT_EQ(std::get<std::string>(props.at("extfs.42.s3.use_crt")),
-                  "false");
+        EXPECT_EQ(props.count("extfs.42.s3.use_crt"), 0u);
     }
 }
 

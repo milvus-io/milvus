@@ -506,7 +506,6 @@ MakeStorageProperties(CStorageConfig config) {
     if (config.max_connections > 0) {
         (*properties)[PROPERTY_FS_MAX_CONNECTIONS] = config.max_connections;
     }
-    (*properties)[PROPERTY_FS_S3_USE_CRT] = false;
     (*properties)[PROPERTY_FS_S3_CRT_QUEUE_SIZES] =
         config.crt_queue_sizes > 0
             ? config.crt_queue_sizes
@@ -591,7 +590,6 @@ MakeInternalProperties(
             result->erase(key);
         }
     }
-    (*result)[PROPERTY_FS_S3_USE_CRT] = false;
     if (!result->contains(PROPERTY_FS_S3_CRT_QUEUE_SIZES)) {
         (*result)[PROPERTY_FS_S3_CRT_QUEUE_SIZES] =
             milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
@@ -678,16 +676,15 @@ ExternalFsPropertyKey(const std::string& extfs_prefix,
 //
 // milvus-storage builds each external filesystem purely from its own
 // extfs.<name>.* keys (ExtractExternalFsProperties) — there is no fallback to
-// fs.*, and a missing key silently takes the library's built-in default. So
-// anything that is server-side capacity/tuning config rather than part of the
-// external source's identity has to be copied across explicitly, or it is a
-// no-op on every external read.
+// fs.*, and a missing key takes the library's default. Copy server-side
+// settings explicitly so they apply to external reads.
 //
 // These are deliberately NOT in kAllowedExtfsSpecKeys: they come from
 // milvus.yaml, not from a user-supplied external_spec.
 static const std::vector<const char*> kExtfsInheritedFsFields = {
     PROPERTY_FS_MAX_CONNECTIONS,
     PROPERTY_FS_S3_CRT_QUEUE_SIZES,
+    PROPERTY_FS_TLS_MIN_VERSION,
 };
 
 // PropertyValueAsString renders a PropertyVariant back to the string form
@@ -850,9 +847,6 @@ InjectExternalSpecProperties(
     std::string extfs_prefix = std::string(PROPERTY_EXTFS_PREFIX) +
                                std::to_string(collection_id) + ".";
 
-    // External origin filesystems retain the same SDK backend as internal I/O.
-    properties[extfs_prefix + "s3.use_crt"] = std::string("false");
-
     // Only set registered boolean defaults. Storage has no fs.anonymous key.
     for (const auto& [name, is_bool] : kExtfsFields) {
         if (is_bool && name != "anonymous") {
@@ -880,13 +874,12 @@ InjectExternalSpecProperties(
                                   max_rate_key.c_str(),
                                   std::to_string(iops_config.max_rate).c_str());
 
-    // Layer 0b: inherit process-level fs.* tuning. Position relative to the
+    // Layer 0b: inherit process-level fs.* settings. Position relative to the
     // later layers is arbitrary — none of these keys is in
     // kAllowedExtfsSpecKeys nor derived from the URI, so no other layer
     // writes them; it sits next to Layer 0 because both are defaults rather
     // than external-source-derived values.
-    // "0" is treated as unset, like the empty string: for every fs.* tunable
-    // inherited here, 0 means "producer did not set it" (the convention in
+    // For numeric tunables, "0" means "producer did not set it" (the convention in
     // ChunkManager.cpp, MinioChunkManager.cpp and the Go producer). Mirroring
     // it would be worse than not mirroring at all — before this key existed on
     // the extfs side, ExtractExternalFsProperties fell back to the library
