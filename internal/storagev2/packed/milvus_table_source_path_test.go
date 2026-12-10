@@ -19,6 +19,7 @@ package packed
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -482,4 +483,225 @@ func TestReadMilvusTableSourceMetadataRejectsClusterStoragePath(t *testing.T) {
 	data, err = readExternalSourceFile(config, local, ExternalSpecContext{})
 	require.NoError(t, err)
 	require.Equal(t, []byte("{}"), data)
+}
+
+func TestCheckMilvusTableSourceFilePaths(t *testing.T) {
+	config := manifestTestStorageConfig(t)
+	check := func(path string) error {
+		return CheckMilvusTableSourceFilePaths([]string{
+			milvusTableTestExternalPrefix + "files/stats_log/1/2/10/100/1",
+			path,
+		}, config, milvusTableTestExtfs)
+	}
+	require.NoError(t, check("files/stats_log/1/2/10/100/2"))
+	require.NoError(t, check("s3://snapshots/files/stats_log/1/2/10/100/2"))
+	require.NoError(t, check(milvusTableTestExternalPrefix+"files/stats_log/1/2/10/100/2"))
+	for _, path := range []string{
+		"/var/lib/milvus/data/stats_log/1/2/10/100/2",
+		"s3://snapshots//files/stats_log/1/2/10/100/2",
+		milvusTableTestExternalPrefix + "/files/stats_log/1/2/10/100/2",
+		"",
+	} {
+		require.ErrorIs(t, check(path), merr.ErrParameterInvalid, path)
+	}
+	// Without an external source, paths are not checked.
+	require.NoError(t, CheckMilvusTableSourceFilePaths([]string{"/var/lib/milvus/data/stats_log/1"}, config, ExternalSpecContext{}))
+}
+
+// milvusTableImportProperties are the properties the import writes for each
+// file of a target column group. A refresh reads such a file as the source
+// manifest it was imported from.
+func milvusTableImportProperties() map[string]string {
+	return map[string]string{
+		milvusTableSourceManifestPathProperty: MarshalManifestPath(milvusTableTestExternalPrefix+"files/insert_log/1/2/10", 1),
+		milvusTableSourceRowCountProperty:     "2",
+	}
+}
+
+// commitTargetColumnGroups commits a target manifest whose files carry the
+// properties the import writes. The first column group and the first file of
+// the second are valid; the second group is in format and its second file is
+// at path.
+func commitTargetColumnGroups(t *testing.T, config *indexpb.StorageConfig, segment int, format, path string) string {
+	t.Helper()
+	valid := milvusTableTestExternalPrefix + "files/insert_log/1/2/10/_data/"
+	properties := milvusTableImportProperties()
+	basePath := filepath.Join(config.GetRootPath(), "insert_log/3/4", strconv.Itoa(segment))
+	manifest, err := CommitManifestUpdates(basePath, ManifestEarliest, config,
+		&ManifestUpdates{ColumnGroups: []ColumnGroupEntry{
+			{Columns: []string{"100"}, Format: "parquet", Files: []ColumnGroupFileEntry{
+				{Path: valid + "1.parquet", EndIndex: 2, Properties: properties},
+			}},
+			{Columns: []string{"101"}, Format: format, Files: []ColumnGroupFileEntry{
+				{Path: valid + "2.parquet", EndIndex: 1, Properties: properties},
+				{Path: path, StartIndex: 1, EndIndex: 2, Properties: properties},
+			}},
+		}})
+	require.NoError(t, err)
+	return manifest
+}
+
+func TestCheckMilvusTableColumnGroupPaths(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		format   string
+		path     string
+		rejected bool
+	}{
+		{name: "uri", format: "parquet", path: milvusTableTestExternalPrefix + "files/insert_log/1/2/10/_data/3.parquet"},
+		{name: "vortex", format: "vortex", path: milvusTableTestExternalPrefix + "files/insert_log/1/2/10/_data/3.vortex"},
+		{name: "absolute path", format: "parquet", path: "/var/lib/milvus/data/insert_log/1/2/10/_data/3.parquet", rejected: true},
+		{name: "key starting with slash", format: "parquet", path: "s3://snapshots//files/insert_log/1/2/10/_data/3.parquet", rejected: true},
+		{name: "other format", format: "iceberg-table", path: milvusTableTestExternalPrefix + "files/insert_log/1/2/10/_data/3.parquet", rejected: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := manifestTestStorageConfig(t)
+			manifest := commitTargetColumnGroups(t, config, 30, tc.format, tc.path)
+			err := CheckMilvusTableColumnGroupPaths(manifest, config, milvusTableTestExtfs)
+			switch {
+			case !tc.rejected:
+				require.NoError(t, err)
+			case tc.format != "parquet":
+				require.ErrorIs(t, err, merr.ErrParameterInvalid)
+				require.ErrorContains(t, err, "format must be parquet or vortex: "+tc.format)
+			default:
+				// The path the manifest returns for the second file of the
+				// second group is checked, not the source manifest the import
+				// records for the file. milvus-storage reads a URI whose key
+				// starts with '/' as a path under the manifest's _data/.
+				groups, readErr := ReadManifestColumnGroups(manifest, config)
+				require.NoError(t, readErr)
+				require.ErrorIs(t, err, merr.ErrParameterInvalid)
+				require.ErrorContains(t, err, "external source storage: "+groups[1].Files[1].Path+":")
+				require.NotContains(t, err.Error(), "base_path")
+			}
+			// Without an external source, paths are not checked.
+			require.NoError(t, CheckMilvusTableColumnGroupPaths(manifest, config, ExternalSpecContext{}))
+		})
+	}
+}
+
+// A target the import writes passes the check a QueryNode runs when it loads
+// the segment. For each file the import records the source manifest it was
+// imported from; the check reads the file path itself.
+func TestImportedMilvusTableColumnGroupsPassLoadCheck(t *testing.T) {
+	config := manifestTestStorageConfig(t)
+	dir := config.GetRootPath()
+	sourceBase := filepath.Join(dir, "insert_log/1/2/10")
+	source, err := CommitManifestUpdates(sourceBase, ManifestEarliest, config,
+		&ManifestUpdates{ColumnGroups: []ColumnGroupEntry{
+			{Columns: []string{"100"}, Format: "parquet", Files: []ColumnGroupFileEntry{
+				{Path: filepath.Join(sourceBase, "_data/1.parquet"), EndIndex: 2},
+			}},
+			{Columns: []string{"101"}, Format: "parquet", Files: []ColumnGroupFileEntry{
+				{Path: filepath.Join(sourceBase, "_data/2.parquet"), EndIndex: 1},
+				{Path: filepath.Join(sourceBase, "_data/3.parquet"), StartIndex: 1, EndIndex: 2},
+			}},
+		}})
+	require.NoError(t, err)
+
+	// The import, with a source in this cluster's storage and no external
+	// source. Its file paths stay in this cluster's storage.
+	imported, err := CreateMilvusTableManifestFromSegmentManifests(filepath.Join(dir, "insert_log/3/4/30"),
+		[]string{"100", "101"}, []Fragment{{FilePath: source, EndRow: 2, RowCount: 2}}, config, ExternalSpecContext{})
+	require.NoError(t, err)
+	groups, err := ReadManifestColumnGroups(imported, config)
+	require.NoError(t, err)
+	require.Len(t, groups, 2)
+	require.Len(t, groups[1].Files, 2)
+	for _, group := range groups {
+		for _, file := range group.Files {
+			require.Equal(t, source, file.Properties[milvusTableSourceManifestPathProperty])
+		}
+	}
+	err = CheckMilvusTableColumnGroupPaths(imported, config, milvusTableTestExtfs)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.ErrorContains(t, err, "external source storage: "+filepath.Join(sourceBase, "_data/1.parquet"))
+	require.NoError(t, CheckMilvusTableColumnGroupPaths(imported, config, ExternalSpecContext{}))
+
+	// The same target with the file paths the import records for a file of
+	// the external source, keeping the properties the import wrote.
+	props, err := MakePropertiesFromStorageConfig(config, nil)
+	require.NoError(t, err)
+	defer FreeProperties(props)
+	require.NoError(t, injectExternalSpecProperties(props, milvusTableTestExtfs.CollectionID, milvusTableTestExtfs.Source, milvusTableTestExtfs.Spec))
+	for i, sourcePath := range []string{
+		"files/insert_log/1/2/10/_data/1.parquet",
+		"s3://snapshots/files/insert_log/1/2/10/_data/1.parquet",
+		milvusTableTestExternalPrefix + "files/insert_log/1/2/10/_data/1.parquet",
+	} {
+		sourceGroups, err := createColumnGroups([]string{"100"}, "parquet", []Fragment{{FilePath: sourcePath, EndRow: 1}})
+		require.NoError(t, err)
+		sourceColumnGroups := &ColumnGroups{cColumnGroups: sourceGroups}
+		resolvedGroups, err := resolveMilvusTableSourceColumnGroups(sourceGroups, props, milvusTableTestExtfs)
+		sourceColumnGroups.Destroy()
+		require.NoError(t, err, sourcePath)
+		resolved, err := columnGroupEntriesFromC(resolvedGroups)
+		(&ColumnGroups{cColumnGroups: resolvedGroups}).Destroy()
+		require.NoError(t, err)
+		uri := resolved[0].Files[0].Path
+
+		target := make([]ColumnGroupEntry, 0, len(groups))
+		for _, group := range groups {
+			files := make([]ColumnGroupFileEntry, 0, len(group.Files))
+			for _, file := range group.Files {
+				file.Path = uri
+				files = append(files, file)
+			}
+			target = append(target, ColumnGroupEntry{Columns: group.Columns, Format: group.Format, Files: files})
+		}
+		manifest, err := CommitManifestUpdates(
+			filepath.Join(dir, "insert_log/3/4", strconv.Itoa(31+i)), ManifestEarliest, config,
+			&ManifestUpdates{ColumnGroups: target})
+		require.NoError(t, err)
+		require.NoError(t, CheckMilvusTableColumnGroupPaths(manifest, config, milvusTableTestExtfs), sourcePath)
+	}
+}
+
+// milvus-storage reads an empty column-group or stats path in a manifest as
+// the manifest's _data/ or _stats/ directory, so the checks see that path. A
+// path given to the C++ column-group resolver directly must not be empty: a
+// reader would open it through this cluster's own storage.
+func TestMilvusTableEmptySourceFilePaths(t *testing.T) {
+	config := manifestTestStorageConfig(t)
+	base := filepath.Join(config.GetRootPath(), "insert_log/3/4/30")
+	manifest, err := CommitManifestUpdates(base, ManifestEarliest, config,
+		&ManifestUpdates{
+			ColumnGroups: []ColumnGroupEntry{{
+				Columns: []string{"100", "101"}, Format: "parquet",
+				Files: []ColumnGroupFileEntry{{Path: "", StartIndex: 0, EndIndex: 1}},
+			}},
+			Stats: []StatEntry{{Key: "bloom_filter.100", Files: []string{""}}},
+		})
+	require.NoError(t, err)
+
+	groups, err := ReadManifestColumnGroups(manifest, config)
+	require.NoError(t, err)
+	require.Equal(t, base+"/_data/", groups[0].Files[0].Path)
+	err = CheckMilvusTableColumnGroupPaths(manifest, config, milvusTableTestExtfs)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.ErrorContains(t, err, "external source storage: "+base+"/_data/")
+
+	stats, err := GetManifestStats(manifest, config)
+	require.NoError(t, err)
+	require.Equal(t, []string{base + "/_stats/"}, stats["bloom_filter.100"].Paths)
+	err = CheckMilvusTableSourceFilePaths(stats["bloom_filter.100"].Paths, config, milvusTableTestExtfs)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.ErrorContains(t, err, "external source storage: "+base+"/_stats/")
+
+	// The column-group resolver used by the import and the source reader for
+	// virtual-PK delete translation.
+	props, err := MakePropertiesFromStorageConfig(config, nil)
+	require.NoError(t, err)
+	defer FreeProperties(props)
+	cGroups, err := createColumnGroups([]string{"100"}, "parquet", []Fragment{{FilePath: "", EndRow: 1}})
+	require.NoError(t, err)
+	source := &ColumnGroups{cColumnGroups: cGroups}
+	defer source.Destroy()
+	for _, extfs := range []ExternalSpecContext{{}, milvusTableTestExtfs} {
+		require.NoError(t, injectExternalSpecProperties(props, extfs.CollectionID, extfs.Source, extfs.Spec))
+		_, err = resolveMilvusTableSourceColumnGroups(cGroups, props, extfs)
+		require.ErrorIs(t, err, ErrLoonPermanent)
+		require.ErrorContains(t, err, "source file path is empty")
+	}
 }
