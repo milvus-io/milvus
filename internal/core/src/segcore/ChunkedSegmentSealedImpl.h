@@ -435,7 +435,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         milvus::OpContext* op_ctx,
         const proto::segcore::SegmentLoadInfo* target = nullptr,
         SealedFieldLayoutPtr fields = nullptr,
-        std::shared_ptr<milvus_storage::api::ColumnGroups> groups = nullptr);
+        std::shared_ptr<milvus_storage::api::ColumnGroups> groups = nullptr,
+        bool inherit_index_meta = false);
 
     /**
      * @brief Execute once under the segment update lock.
