@@ -68,13 +68,14 @@ func (kv *etcdKV) WalkWithPrefixInRanges(ctx context.Context, prefix string, bou
 	contexts := make([]context.Context, count)
 	cancels := make([]context.CancelFunc, count)
 	for i := range contexts {
-		contexts[i], cancels[i] = context.WithCancel(ctx)
+		rangeCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		contexts[i], cancels[i] = rangeCtx, cancel
 	}
 	errs := make([]error, count)
 	var wg sync.WaitGroup
 	for i, rangeCtx := range contexts {
 		wg.Go(func() {
-			defer cancels[i]()
 			errs[i] = kv.walkRangeAt(rangeCtx, points[i], points[i+1], paginationSize, revision, func(k, v []byte) error {
 				return fn(i, k, v)
 			})
