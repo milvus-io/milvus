@@ -57,7 +57,11 @@ omitted), the three S3 clouds require role_arn for Broker AssumeRole;
 external_id is optional. Requested S3 credential lifetime must be 900..3600
 seconds. Request timeout remains the storage default.
 
-Without a Broker endpoint, native authentication selection is unchanged.
+Without a Broker endpoint, `use_iam=true`, `role_arn` and
+`gcp_target_service_account` select the identity of the Milvus component that
+opens the files. Admission and native injection reject them unless
+`common.security.allowExternalTableServerIdentity` is true (default false,
+startup only).
 Other cloud providers cannot use the new endpoint in this release.
 
 ## Azure compatibility

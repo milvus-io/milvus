@@ -1053,14 +1053,21 @@ func CleanPluginLoader() {
 	C.CleanPluginLoader()
 }
 
-// InitCredentialBrokerPolicy publishes the immutable startup allowlist to native readers.
+// InitCredentialBrokerPolicy publishes the immutable startup credential policy
+// to native readers: the Broker allowlist and whether External Tables may read
+// with the server's own identity.
 func InitCredentialBrokerPolicy(params *paramtable.ComponentParam) error {
-	data, err := json.Marshal(params.CommonCfg.CredentialBrokerPolicy().Endpoints())
+	policy := params.CommonCfg.CredentialBrokerPolicy()
+	data, err := json.Marshal(policy.Endpoints())
 	if err != nil {
 		return merr.WrapErrServiceInternalErr(err, "encode credential broker policy")
 	}
 	value := C.CString(string(data))
 	defer C.free(unsafe.Pointer(value))
 	status := C.InitCredentialBrokerPolicy(value)
-	return HandleCStatus(&status, "InitCredentialBrokerPolicy failed")
+	if err := HandleCStatus(&status, "InitCredentialBrokerPolicy failed"); err != nil {
+		return err
+	}
+	status = C.InitExternalServerIdentityPolicy(C.bool(policy.AllowsServerIdentity()))
+	return HandleCStatus(&status, "InitExternalServerIdentityPolicy failed")
 }

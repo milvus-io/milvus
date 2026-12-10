@@ -1145,14 +1145,14 @@ TEST(StorageTalonConfig, PropertiesFollowStorageConfig) {
                         EXPECT_EQ(static_cast<uint32_t>(resolved->talon_mode),
                                   external ? reader_mode : 0);
                         EXPECT_EQ(resolved->talon_open_only, open_only);
-                        ::InjectExternalSpecProperties(
-                            *external_properties,
-                            42,
-                            "s3://s3.amazonaws.com/bucket/data/",
-                            R"({"extfs":{"storage_type":"local"}})");
-                        EXPECT_EQ(
-                            external_properties->count("extfs.42.talon.mode"),
-                            0);
+                        // External Tables read object storage only.
+                        EXPECT_THROW(
+                            ::InjectExternalSpecProperties(
+                                *external_properties,
+                                42,
+                                "s3://s3.amazonaws.com/bucket/data/",
+                                R"({"extfs":{"storage_type":"local"}})"),
+                            milvus::SegcoreError);
                         ::InjectExternalSpecProperties(
                             *external_properties,
                             42,
@@ -1338,12 +1338,12 @@ TEST(StorageTalonConfig, PropertiesFollowStorageConfig) {
                 EXPECT_EQ(resolved->talon_namespace, first.talon_namespace);
                 EXPECT_EQ(resolved->talon_block_size, 8388608);
                 EXPECT_EQ(resolved->talon_max_idle_per_addr, 32);
-                ::InjectExternalSpecProperties(
-                    *properties,
-                    42,
-                    "s3://s3.amazonaws.com/bucket/data/",
-                    R"({"extfs":{"storage_type":"local"}})");
-                EXPECT_EQ(properties->count("extfs.42.talon.mode"), 0);
+                EXPECT_THROW(::InjectExternalSpecProperties(
+                                 *properties,
+                                 42,
+                                 "s3://s3.amazonaws.com/bucket/data/",
+                                 R"({"extfs":{"storage_type":"local"}})"),
+                             milvus::SegcoreError);
                 ::InjectExternalSpecProperties(
                     *properties, 42, "s3://s3.amazonaws.com/bucket/data/", "");
                 EXPECT_EQ(std::get<std::string>(

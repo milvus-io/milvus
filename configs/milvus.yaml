@@ -1368,6 +1368,11 @@ common:
     # Example: '["https://broker.example.com/token?scope=a,b"]'
     # Empty or [] denies all Brokers. Restart all components after changing this value.
     credentialBrokerAllowedEndpoints: "[]"
+    # Whether External Tables may read with the cloud identity of the Milvus components that open their files:
+    # extfs.use_iam=true, extfs.role_arn or extfs.gcp_target_service_account without a credential Broker.
+    # When false, an External Table uses access keys or a Broker listed in credentialBrokerAllowedEndpoints.
+    # Restart all components after changing this value. It cannot be changed through the management API.
+    allowExternalTableServerIdentity: false
     internaltlsEnabled: false
     tlsMode: 0
   session:
