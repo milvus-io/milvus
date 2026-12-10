@@ -10,7 +10,29 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
+
+// NeedsStableGroupMerge reports whether grouping uses partial states whose
+// sum or moment merge can round differently depending on input order.
+// AVG and variance are lowered to physical slots before dispatch.
+func NeedsStableGroupMerge(groupIDs []int64, aggregates []*planpb.Aggregate, schema *schemapb.CollectionSchema) bool {
+	if len(groupIDs) == 0 {
+		return false
+	}
+	for _, a := range aggregates {
+		switch a.GetOp() {
+		case planpb.AggregateOp_mean, planpb.AggregateOp_m2:
+			return true
+		case planpb.AggregateOp_sum, planpb.AggregateOp_avg:
+			field := typeutil.GetFieldByID(schema, a.GetFieldId())
+			if field == nil || typeutil.IsFloatingType(field.GetDataType()) {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 const (
 	kSum   = "sum"

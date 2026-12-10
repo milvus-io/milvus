@@ -19,6 +19,7 @@ package reducestream
 import (
 	"context"
 	"io"
+	"slices"
 	"sync"
 	"testing"
 
@@ -548,6 +549,37 @@ func TestUnOrderedReduceStreamMergesGroupedChunks(t *testing.T) {
 	require.ErrorIs(t, err, io.EOF)
 	require.Equal(t, 1, childA.closeCount())
 	require.Equal(t, 1, childB.closeCount())
+}
+
+// Group 1 appears in different chunks in each child. Consuming a "round"
+// of one chunk per child can reorder its partial sums even if the round is sorted.
+func TestStableGroupReduceStreamPreservesChildOrderAcrossChunks(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "group", DataType: schemapb.DataType_Int64},
+		{FieldID: 101, Name: "value", DataType: schemapb.DataType_Double},
+	}}
+	request := &internalpb.RetrieveRequest{GroupByFieldIds: []int64{100}, Aggregates: []*planpb.Aggregate{{Op: planpb.AggregateOp_sum, FieldId: 101}}}
+	row := func(group int64, total float64) queryTestRecv {
+		r := newGroupQueryTestChunk([]int64{group}, nil)
+		r.FieldsData[1] = &schemapb.FieldData{Type: schemapb.DataType_Double, FieldId: 101, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_DoubleData{DoubleData: &schemapb.DoubleArray{Data: []float64{total}}}}}}
+		return queryTestRecv{chunk: r}
+	}
+	children := []ReduceStream{
+		&queryTestStream{recv: []queryTestRecv{row(2, 0.5), row(1, 1e16)}},
+		&queryTestStream{recv: []queryTestRecv{row(1, -1e16)}},
+		&queryTestStream{recv: []queryTestRecv{row(1, 1)}},
+	}
+	stream, err := NewStableGroupReduceStream(request, schema, children, 1<<20)
+	require.NoError(t, err)
+	defer stream.Close()
+	result, err := stream.Recv()
+	require.NoError(t, err)
+	groups := result.GetFieldsData()[0].GetScalars().GetLongData().GetData()
+	sums := result.GetFieldsData()[1].GetScalars().GetDoubleData().GetData()
+	require.Len(t, groups, 2)
+	idx := slices.Index(groups, int64(1))
+	require.NotEqual(t, -1, idx)
+	require.Equal(t, float64(1), sums[idx])
 }
 
 func TestUnOrderedReduceStreamEmptyChildren(t *testing.T) {

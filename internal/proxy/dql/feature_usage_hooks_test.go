@@ -31,6 +31,7 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/util/function/chain"
 	chaintypes "github.com/milvus-io/milvus/internal/util/function/chain/types"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -545,6 +546,20 @@ func aggregatesOf(t *testing.T, exprs ...string) []agg.AggregateBase {
 		out = append(out, aggs...)
 	}
 	return out
+}
+
+func TestQueryHiddenAggregateOrderFeatureUsage(t *testing.T) {
+	task := &QueryTask{
+		RetrieveRequest: &internalpb.RetrieveRequest{},
+		request:         &milvuspb.QueryRequest{OutputFields: []string{"pk", "count(*)"}},
+		schema:          mustNewSchemaInfo(testSchema()),
+		queryParams:     &queryParams{groupByFields: []string{"pk"}, orderByFields: []string{"avg(val):desc"}},
+		collectFeatures: true,
+	}
+	require.NoError(t, task.createPlan(t.Context()))
+	assert.True(t, task.features.Has(featureusage.FeatureQueryAggCount))
+	assert.True(t, task.features.Has(featureusage.FeatureQueryAggAvg))
+	assert.False(t, task.features.Has(featureusage.FeatureQueryAggSum))
 }
 
 func TestFeatureUsageHooksBlockA(t *testing.T) {

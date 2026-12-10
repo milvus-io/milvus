@@ -107,7 +107,11 @@ func (s *shardViewQueryClient) queryWithReplicaSelection(ctx context.Context, re
 	key := replicaPolicyKey{channel: req.VChannel, class: "query/" + req.Req.ConsistencyLevel.String()}
 	return s.executeAdaptiveShard(ctx, key, req.Req.CollectionID, cfg, func(observation *replicaObservation) *adaptiveShardAttempt {
 		var mu sync.Mutex
-		var responses []*viewpb.QueryOnViewResponse
+		type workerReply struct {
+			node qviews.WorkNode
+			resp *viewpb.QueryOnViewResponse
+		}
+		var responses []workerReply
 		service := &observedViewQueryService{ViewQueryServiceClient: s.queryServiceClient, observation: observation}
 		return &adaptiveShardAttempt{
 			params: &shardExecParams{
@@ -136,7 +140,7 @@ func (s *shardViewQueryClient) queryWithReplicaSelection(ctx context.Context, re
 					}
 					if !isEmptySuccessfulQueryResponse(response) {
 						mu.Lock()
-						responses = append(responses, response)
+						responses = append(responses, workerReply{node, response})
 						mu.Unlock()
 					}
 					return nil
@@ -144,7 +148,7 @@ func (s *shardViewQueryClient) queryWithReplicaSelection(ctx context.Context, re
 			},
 			commit: func(shard qviews.ShardID) error {
 				for _, response := range responses {
-					if err := req.Reducer.Add(shard, response); err != nil {
+					if err := req.addWorker(shard, response.node, response.resp); err != nil {
 						req.Reducer.ResetShard(shard)
 						return err
 					}

@@ -23,6 +23,23 @@ func init() {
 	paramtable.Init()
 }
 
+func TestNeedsStableGroupMerge(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 101, DataType: schemapb.DataType_Int64},
+		{FieldID: 102, DataType: schemapb.DataType_Double},
+	}}
+	sum := &planpb.Aggregate{Op: planpb.AggregateOp_sum, FieldId: 101}
+	count := &planpb.Aggregate{Op: planpb.AggregateOp_count, FieldId: 101}
+	groups := []int64{100}
+	assert.False(t, NeedsStableGroupMerge(groups, []*planpb.Aggregate{count}, schema))
+	assert.False(t, NeedsStableGroupMerge(groups, []*planpb.Aggregate{sum, count}, schema))
+	moment := &planpb.Aggregate{Op: planpb.AggregateOp_m2, FieldId: 101}
+	assert.True(t, NeedsStableGroupMerge(groups, []*planpb.Aggregate{count, moment}, schema))
+	sum.FieldId = 102
+	assert.True(t, NeedsStableGroupMerge(groups, []*planpb.Aggregate{sum, count}, schema))
+	assert.False(t, NeedsStableGroupMerge(nil, []*planpb.Aggregate{sum}, schema))
+}
+
 func makeTestSchema() *schemapb.CollectionSchema {
 	return &schemapb.CollectionSchema{
 		Fields: []*schemapb.FieldSchema{

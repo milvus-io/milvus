@@ -1215,6 +1215,9 @@ func TestQueryTaskGroupCountOrderOutputQuota(t *testing.T) {
 					legacy.queryResult.Results = []*internalpb.RetrieveResults{partial}
 				}
 				require.NoError(t, task.Execute(t.Context()))
+				// The final reducer already merged these groups. Even with a one-byte
+				// stream chunk size, the Proxy must receive a single merged partial.
+				require.Len(t, task.resultBuf.Collect(), 1)
 				err := task.PostExecute(t.Context())
 				if limit == typeutil.Unlimited {
 					require.ErrorContains(t, err, "maxOutputSize")
@@ -1225,6 +1228,51 @@ func TestQueryTaskGroupCountOrderOutputQuota(t *testing.T) {
 				require.Equal(t, []int64{22}, task.result.GetFieldsData()[0].GetScalars().GetLongData().GetData())
 			})
 		}
+	}
+}
+
+func TestGroupedAggregateFormattedTimestampQuota(t *testing.T) {
+	quota := &paramtable.Get().QuotaConfig.MaxOutputSize
+	old := quota.GetValue()
+	t.Cleanup(func() { require.NoError(t, paramtable.Get().Save(quota.Key, old)) })
+
+	schema := testSchema()
+	schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
+		FieldID: 202, Name: "ts", DataType: schemapb.DataType_Timestamptz,
+	})
+	const iso = "2025-12-15T20:25:45.123456Z"
+	for _, maxSize := range []int{12, len(iso)} {
+		t.Run(fmt.Sprintf("maxSize=%d", maxSize), func(t *testing.T) {
+			require.NoError(t, paramtable.Get().Save(quota.Key, fmt.Sprint(maxSize)))
+			legacy := &fakeLegacyQueryClient{queryResult: &queryclient.LegacyQueryResult{}}
+			task := newQueryViewQueryTask(t, legacy, 1)
+			task.ctx = t.Context()
+			task.schema = mustNewSchemaInfo(schema)
+			task.resolvedTimezoneStr = "UTC"
+			task.request.OutputFields = []string{"max(ts)"}
+			task.queryParams = &queryParams{groupByFields: []string{"val"}, orderByFields: []string{"max(ts):desc"}, limit: 1}
+			require.NoError(t, task.createPlan(t.Context()))
+
+			ts := &schemapb.FieldData{
+				Type: schemapb.DataType_Timestamptz, FieldId: 202, FieldName: "ts",
+				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+					Data: &schemapb.ScalarField_TimestamptzData{
+						TimestamptzData: &schemapb.TimestamptzArray{Data: []int64{1765830345123456}},
+					},
+				}},
+			}
+			legacy.queryResult.Results = []*internalpb.RetrieveResults{{Status: merr.Success(), FieldsData: []*schemapb.FieldData{
+				makeTestInt64Field(101, "val", []int64{1}), ts,
+			}}}
+			require.NoError(t, task.Execute(t.Context()))
+			err := task.PostExecute(t.Context())
+			if maxSize < len(iso) {
+				require.ErrorContains(t, err, "maxOutputSize")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, []string{iso}, task.result.FieldsData[0].GetScalars().GetStringData().GetData())
+		})
 	}
 }
 

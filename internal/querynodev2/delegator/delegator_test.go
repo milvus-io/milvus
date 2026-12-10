@@ -856,6 +856,18 @@ func TestSearchLateWorkerMismatchAfterSegmentMove(t *testing.T) {
 	assert.True(t, dist.sealedSegments[unmovedSegment].Offline)
 }
 
+func TestQueryPartialResultsOrder(t *testing.T) {
+	one := &internalpb.RetrieveResults{AllRetrieveCount: 1}
+	two := &internalpb.RetrieveResults{AllRetrieveCount: 2}
+	three := &internalpb.RetrieveResults{AllRetrieveCount: 3}
+	completed := []queryWorkerPartial{
+		{RetrieveResults: three, node: 2, scope: querypb.DataScope_Historical},
+		{RetrieveResults: two, node: 1, scope: querypb.DataScope_Historical},
+		{RetrieveResults: one, node: 1, scope: querypb.DataScope_Streaming},
+	}
+	require.Equal(t, []*internalpb.RetrieveResults{one, two, three}, orderedQueryPartialResults(completed))
+}
+
 func (s *DelegatorSuite) TestQuery() {
 	s.delegator.Start()
 	paramtable.SetNodeID(1)

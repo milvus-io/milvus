@@ -924,6 +924,34 @@ func TestQueryTask_all(t *testing.T) {
 			require.Equal(t, []int64{10}, task.result.GetFieldsData()[1].GetScalars().GetLongData().GetData())
 		})
 
+		t.Run("floating sum top group is stable across shard arrival orders", func(t *testing.T) {
+			metric := "sum(" + testDoubleField + ")"
+			// All partials have the same (unspecified) SourceID. Vchannels a,b,c
+			// contribute 1e16, -1e16, 1 to group 1; group 2 totals 0.5.
+			shards := []struct {
+				channel string
+				totals  []float64
+			}{
+				{"a", []float64{1e16, 0.5}}, {"b", []float64{-1e16, 0}}, {"c", []float64{1, 0}},
+			}
+			for _, arrival := range [][]int{{0, 1, 2}, {2, 1, 0}, {1, 2, 0}} {
+				task := makeTask(expr, []string{testInt32Field, metric}, 1, testInt32Field)
+				task.request.QueryParams = append(task.request.QueryParams, &commonpb.KeyValuePair{Key: OrderByFieldsKey, Value: metric + ":desc"})
+				require.NoError(t, task.PreExecute(ctx))
+				task.resultBuf = typeutil.NewConcurrentSet[*internalpb.RetrieveResults]()
+				for _, i := range arrival {
+					groups := testutils.NewInt32FieldDataWithValue(testInt32Field, []int32{1, 2})
+					groups.FieldId = task.GroupByFieldIds[0]
+					sums := testutils.NewDoubleFieldDataWithValue("sum", shards[i].totals)
+					sums.FieldId = task.Aggregates[0].GetFieldId()
+					task.addShardResult(shards[i].channel, &internalpb.RetrieveResults{FieldsData: []*schemapb.FieldData{groups, sums}})
+				}
+				require.NoError(t, task.PostExecute(ctx))
+				require.Equal(t, []int32{1}, task.result.GetFieldsData()[0].GetScalars().GetIntData().GetData())
+				require.Equal(t, []float64{1}, task.result.GetFieldsData()[1].GetScalars().GetDoubleData().GetData())
+			}
+		})
+
 		t.Run("order by finalized average across workers", func(t *testing.T) {
 			metric := "avg(" + testInt64Field + ")"
 			task := makeTask(expr, []string{testInt32Field, metric}, 1, testInt32Field)

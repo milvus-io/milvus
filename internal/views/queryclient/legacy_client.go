@@ -2,6 +2,7 @@ package queryclient
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"time"
 
@@ -88,6 +89,8 @@ type LegacyQueryRequest struct {
 	BarrierMVCC uint64
 	// AllowStreaming is resolved by Proxy from server configuration for Queries without retained plans.
 	AllowStreaming bool
+	// StableGroupOrder merges floating partials in logical shard and worker order.
+	StableGroupOrder bool
 	// ReduceStreamChunkBytes is the server setting captured for this request.
 	ReduceStreamChunkBytes int
 	// RetryErrors retain failed workers from earlier whole-Proxy stream attempts.
@@ -359,12 +362,13 @@ func (c *legacyClient) Query(ctx context.Context, req *LegacyQueryRequest) (resu
 		i := i
 		g.Go(func() error {
 			plan, err := c.shardClient.Query(gCtx, &ShardQueryRequest{
-				VChannel:    vchannels[i],
-				Req:         req.Req,
-				Schema:      req.Schema,
-				MVCC:        req.MVCC,
-				BarrierMVCC: req.BarrierMVCC,
-				Reducer:     collector,
+				VChannel:         vchannels[i],
+				StableGroupOrder: req.StableGroupOrder,
+				Req:              req.Req,
+				Schema:           req.Schema,
+				MVCC:             req.MVCC,
+				BarrierMVCC:      req.BarrierMVCC,
+				Reducer:          collector,
 			})
 			if err != nil {
 				return err
@@ -392,17 +396,22 @@ func (c *legacyClient) queryStream(ctx context.Context, req *LegacyQueryRequest,
 		return nil, err
 	}
 
+	if req.StableGroupOrder {
+		vchannels = slices.Clone(vchannels)
+		slices.Sort(vchannels)
+	}
 	vchannelStreams, shardPlans, streamPlans, err := openVchannelStreams(ctx, len(vchannels),
 		func(setupCtx context.Context, register func(context.CancelFunc), i int) (queryreducestream.ReduceStream, *ShardPlan, error) {
 			return c.shardClient.QueryStream(ctx, &ShardQueryRequest{
-				VChannel:       vchannels[i],
-				Req:            req.Req,
-				Schema:         req.Schema,
-				MVCC:           req.MVCC,
-				BarrierMVCC:    req.BarrierMVCC,
-				retryErrors:    req.RetryErrors,
-				setupCtx:       setupCtx,
-				registerCancel: register,
+				VChannel:         vchannels[i],
+				StableGroupOrder: req.StableGroupOrder,
+				Req:              req.Req,
+				Schema:           req.Schema,
+				MVCC:             req.MVCC,
+				BarrierMVCC:      req.BarrierMVCC,
+				retryErrors:      req.RetryErrors,
+				setupCtx:         setupCtx,
+				registerCancel:   register,
 			}, chunkBytes)
 		}, func(stream queryreducestream.ReduceStream) {
 			if stream != nil {
@@ -415,7 +424,11 @@ func (c *legacyClient) queryStream(ctx context.Context, req *LegacyQueryRequest,
 		return nil, err
 	}
 
-	finalStream, err := queryreducestream.NewReduceStream(req.Req, req.Schema, vchannelStreams, chunkBytes)
+	newStream := queryreducestream.NewReduceStream
+	if req.StableGroupOrder {
+		newStream = queryreducestream.NewStableGroupReduceStream
+	}
+	finalStream, err := newStream(req.Req, req.Schema, vchannelStreams, chunkBytes)
 	if err != nil {
 		for _, stream := range vchannelStreams {
 			if closeErr := stream.Close(); closeErr != nil {
@@ -464,8 +477,9 @@ func (c *legacySearchCollector) Finish() (*internalpb.SearchResults, error) {
 }
 
 type legacyQueryCollector struct {
-	mu      sync.Mutex
-	results map[string][]*internalpb.RetrieveResults
+	mu         sync.Mutex
+	results    map[string][]*internalpb.RetrieveResults
+	workerKeys map[*internalpb.RetrieveResults]string
 }
 
 func newLegacyQueryCollector() *legacyQueryCollector {
@@ -475,6 +489,10 @@ func newLegacyQueryCollector() *legacyQueryCollector {
 }
 
 func (c *legacyQueryCollector) Add(shardID qviews.ShardID, resp *viewpb.QueryOnViewResponse) error {
+	return c.addWorker(shardID, "", resp)
+}
+
+func (c *legacyQueryCollector) addWorker(shardID qviews.ShardID, key string, resp *viewpb.QueryOnViewResponse) error {
 	result := resp.GetLegacyResults()
 	if result == nil {
 		return merr.WrapErrServiceInternalMsg("missing legacy query result for shard %s", shardID.String())
@@ -485,6 +503,12 @@ func (c *legacyQueryCollector) Add(shardID qviews.ShardID, resp *viewpb.QueryOnV
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if key != "" {
+		if c.workerKeys == nil {
+			c.workerKeys = make(map[*internalpb.RetrieveResults]string)
+		}
+		c.workerKeys[result] = key
+	}
 	c.results[shardID.String()] = append(c.results[shardID.String()], result)
 	return nil
 }
@@ -492,6 +516,9 @@ func (c *legacyQueryCollector) Add(shardID qviews.ShardID, resp *viewpb.QueryOnV
 func (c *legacyQueryCollector) ResetShard(shardID qviews.ShardID) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	for _, result := range c.results[shardID.String()] {
+		delete(c.workerKeys, result)
+	}
 	delete(c.results, shardID.String())
 }
 
@@ -518,6 +545,9 @@ func (c *legacyClient) queryRetainedPlans(ctx context.Context, req *LegacyQueryR
 				}
 				if isEmptySuccessfulQueryResponse(response) {
 					return nil
+				}
+				if req.StableGroupOrder {
+					return collector.addWorker(plan.ShardID, node.Key(), response)
 				}
 				return collector.Add(plan.ShardID, response)
 			})

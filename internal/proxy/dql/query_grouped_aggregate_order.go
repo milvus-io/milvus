@@ -24,8 +24,10 @@ import (
 	"github.com/milvus-io/milvus/internal/agg"
 	"github.com/milvus-io/milvus/internal/util/queryutil"
 	"github.com/milvus-io/milvus/internal/util/reduce/orderby"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // groupedAggregateOrder addresses finalized result columns by position. AVG and
@@ -36,6 +38,9 @@ type groupedAggregateOrder struct {
 	visible   int
 	order     []*orderby.OrderByField
 	positions []int
+	// Shard replies share SourceID when their vchannels have the same leader.
+	// Only floating-point rankings need a stable addition/variance merge order.
+	shardKeys *typeutil.ConcurrentMap[*internalpb.RetrieveResults, string]
 }
 
 func canonicalGroupResult(name string) string {
@@ -51,6 +56,7 @@ func planGroupedAggregateOrder(specs, output, groups []string, groupIDs []int64,
 	}
 
 	var metrics []*schemapb.FieldSchema
+	var needsStableMerge bool
 	for _, spec := range specs {
 		name, _, _ := strings.Cut(spec, ":")
 		name = strings.TrimSpace(name)
@@ -81,6 +87,12 @@ func planGroupedAggregateOrder(specs, output, groups []string, groupIDs []int64,
 		// The negative ID only distinguishes a metric from a physical group
 		// key when appending implicit tie-breakers. It stays within the Proxy.
 		metrics = append(metrics, &schemapb.FieldSchema{FieldID: -1, Name: name, DataType: dt})
+		switch op {
+		case "sum", "avg":
+			needsStableMerge = needsStableMerge || inputType == schemapb.DataType_Float || inputType == schemapb.DataType_Double
+		case "var_pop", "var_samp", "stddev_pop", "stddev_samp":
+			needsStableMerge = true
+		}
 	}
 	if len(metrics) == 0 {
 		return nil, nil
@@ -95,6 +107,9 @@ func planGroupedAggregateOrder(specs, output, groups []string, groupIDs []int64,
 	}
 
 	plan := &groupedAggregateOrder{fields: slices.Clone(output), visible: len(output), order: order}
+	if needsStableMerge {
+		plan.shardKeys = typeutil.NewConcurrentMap[*internalpb.RetrieveResults, string]()
+	}
 	positions := make(map[string]int, len(output)+len(order))
 	for i, field := range output {
 		positions[canonicalGroupResult(field)] = i

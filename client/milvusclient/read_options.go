@@ -46,6 +46,7 @@ const (
 	spRoundDecimal    = `round_decimal`
 	spIgnoreGrowing   = `ignore_growing`
 	spGroupBy         = `group_by_field`
+	spGroupByFields   = `group_by_fields`
 	spGroupSize       = `group_size`
 	spStrictGroupSize = `strict_group_size`
 	spOrderByFields   = `order_by_fields`
@@ -887,6 +888,19 @@ func (opt *queryOption) WithLimit(limit int) *queryOption {
 		opt.queryParams = make(map[string]string)
 	}
 	opt.queryParams[spLimit] = strconv.Itoa(limit)
+	return opt
+}
+
+// WithGroupByFields groups scalar Query results by the supplied fields, in order.
+func (opt *queryOption) WithGroupByFields(fields ...string) *queryOption {
+	if len(fields) == 0 {
+		delete(opt.queryParams, spGroupByFields)
+		return opt
+	}
+	if opt.queryParams == nil {
+		opt.queryParams = make(map[string]string)
+	}
+	opt.queryParams[spGroupByFields] = strings.Join(fields, ",")
 	return opt
 }
 

@@ -18,6 +18,7 @@
 package delegator
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"path"
@@ -35,6 +36,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/agg"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/featureusage"
 	"github.com/milvus-io/milvus/internal/flushcommon/syncmgr"
@@ -957,15 +959,32 @@ func (sd *shardDelegator) Query(ctx context.Context, req *querypb.QueryRequest) 
 	log := sd.getLogger(ctx)
 	var results []*internalpb.RetrieveResults
 	err := sd.withQuerySubTasks(ctx, req, func(tasks []subTask[*querypb.QueryRequest], sealedRowCount map[int64]int64, delegatorBits uint64) error {
-		var err error
-		results, err = executeSubTasks(ctx, tasks, NewRowCountBasedEvaluator(sealedRowCount), func(ctx context.Context, req *querypb.QueryRequest, worker cluster.Worker) (*internalpb.RetrieveResults, error) {
+		evaluator := NewRowCountBasedEvaluator(sealedRowCount)
+		query := func(ctx context.Context, req *querypb.QueryRequest, worker cluster.Worker) (*internalpb.RetrieveResults, error) {
 			ctx = workerReadContext(ctx)
 			resp, err := worker.QuerySegments(ctx, req)
 			if grpcclient.IsServerIDMismatchErr(err) && req.GetScope() == querypb.DataScope_Historical {
 				sd.distribution.MarkOfflineSegments(req.GetReq().GetBase().GetTargetID(), req.GetSegmentIDs())
 			}
 			return resp, err
-		}, "Query", log)
+		}
+		var schema *schemapb.CollectionSchema
+		if sd.collection != nil && len(tasks) > 1 && len(req.GetReq().GetGroupByFieldIds()) > 0 {
+			schema = sd.collection.Schema()
+		}
+		var err error
+		if len(tasks) > 1 && agg.NeedsStableGroupMerge(req.GetReq().GetGroupByFieldIds(), req.GetReq().GetAggregates(), schema) {
+			var partials []queryWorkerPartial
+			partials, err = executeSubTasks(ctx, tasks, evaluator, func(ctx context.Context, req *querypb.QueryRequest, worker cluster.Worker) (queryWorkerPartial, error) {
+				resp, err := query(ctx, req, worker)
+				return queryWorkerPartial{RetrieveResults: resp, node: req.GetReq().GetBase().GetTargetID(), scope: req.GetScope()}, err
+			}, "Query", log)
+			if err == nil {
+				results = orderedQueryPartialResults(partials)
+			}
+		} else {
+			results, err = executeSubTasks(ctx, tasks, evaluator, query, "Query", log)
+		}
 		if err != nil {
 			mlog.Warn(ctx, "Delegator query failed", mlog.Err(err))
 			return err
@@ -979,6 +998,25 @@ func (sd *shardDelegator) Query(ctx context.Context, req *querypb.QueryRequest) 
 
 	mlog.Debug(ctx, "Delegator Query done")
 	return results, nil
+}
+
+// A shard dispatches at most one historical task per worker plus one streaming
+// task. The same worker can serve both, so node ID alone does not order them.
+type queryWorkerPartial struct {
+	*internalpb.RetrieveResults
+	node  int64
+	scope querypb.DataScope
+}
+
+func orderedQueryPartialResults(partials []queryWorkerPartial) []*internalpb.RetrieveResults {
+	slices.SortFunc(partials, func(a, b queryWorkerPartial) int {
+		return cmp.Or(cmp.Compare(a.node, b.node), cmp.Compare(a.scope, b.scope))
+	})
+	results := make([]*internalpb.RetrieveResults, len(partials))
+	for i, partial := range partials {
+		results[i] = partial.RetrieveResults
+	}
+	return results
 }
 
 // Materialize relays the workers' Arrow replies unchanged (design doc

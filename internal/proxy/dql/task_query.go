@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -658,6 +659,7 @@ func (t *QueryTask) createPlanArgs(ctx context.Context, visitorArgs *planparserv
 			if err != nil {
 				return err
 			}
+			collectQueryAggregationFeatures(hiddenAggregates, t.featureSink())
 			aggregates = append(aggregates, hiddenAggregates...)
 		}
 		outputFields = t.aggregateOrder.fields
@@ -1120,6 +1122,7 @@ func (t *QueryTask) executeByQueryView(ctx context.Context) error {
 	request := &queryclient.LegacyQueryRequest{
 		Req: t.RetrieveRequest, Plans: t.queryViewPlans, Schema: t.schema.CollectionSchema,
 		BarrierMVCC: t.MvccTimestamp, AllowStreaming: enableReduceStream,
+		StableGroupOrder:       t.aggregateOrder != nil && t.aggregateOrder.shardKeys != nil,
 		ReduceStreamChunkBytes: reduceStreamChunkBytes,
 	}
 	// Batch retries within each shard before returning. Streaming may fail after
@@ -1146,8 +1149,16 @@ func (t *QueryTask) executeByQueryView(ctx context.Context) error {
 			return merr.WrapErrServiceInternalMsg("QueryView Query returned a nil result")
 		}
 		if result.Stream == nil {
-			for _, retrieveResult := range result.Results {
-				t.resultBuf.Insert(retrieveResult)
+			// Batch Reduce returns one result per plan in the same order.
+			if request.StableGroupOrder && len(result.Results) > 1 && len(result.Results) != len(result.Plans) {
+				return merr.WrapErrServiceInternalMsg("batch aggregate Query returned %d results for %d shard plans", len(result.Results), len(result.Plans))
+			}
+			for i, r := range result.Results {
+				if request.StableGroupOrder && len(result.Results) > 1 {
+					t.addShardResult(result.Plans[i].ShardID.VChannel, r)
+				} else {
+					t.resultBuf.Insert(r)
+				}
 			}
 		} else {
 			streamResults, recvErr := t.receiveQueryResults(result.Stream)
@@ -1240,6 +1251,13 @@ func (t *QueryTask) PostExecute(ctx context.Context) error {
 			return true
 		})
 	}
+	if o := t.aggregateOrder; o != nil && o.shardKeys != nil && len(toReduceResults) > 1 {
+		slices.SortFunc(toReduceResults, func(a, b *internalpb.RetrieveResults) int {
+			left, _ := o.shardKeys.Get(a)
+			right, _ := o.shardKeys.Get(b)
+			return strings.Compare(left, right)
+		})
+	}
 	recordExecFeatures(!t.internalTask && t.plan.GetPlanOptions().GetCollectFeatureBits(), execBits, t.storageCost.ScannedRemoteBytes)
 
 	metrics.ProxyDecodeResultLatency.WithLabelValues(strconv.FormatInt(paramtable.GetNodeID(), 10), t.getQueryLabel()).Observe(0.0)
@@ -1267,20 +1285,9 @@ func (t *QueryTask) PostExecute(ctx context.Context) error {
 	}
 
 	if t.aggregateOrder != nil {
-		// Only the projected, paginated rows count towards the client output
-		// quota. Both transports can carry additional partial aggregate columns.
+		// Drop hidden sort and tie-break columns before formatting the response.
 		clear(t.result.FieldsData[t.aggregateOrder.visible:])
 		t.result.FieldsData = t.result.FieldsData[:t.aggregateOrder.visible]
-		fields := t.result.FieldsData
-		calculator := queryutil.NewOrderedRowSizeCalculator(fields, nil, nil)
-		maxSize := paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64()
-		var size int64
-		for row := range queryutil.GetRowCount(&internalpb.RetrieveResults{FieldsData: fields}) {
-			size += calculator.RowSize(int64(row))
-			if size > maxSize {
-				return merr.WrapErrParameterInvalidMsg("query results exceed the maxOutputSize Limit %d", maxSize)
-			}
-		}
 	}
 
 	// FieldName/Type/IsDynamic setting and timestamp column removal are now
@@ -1314,6 +1321,20 @@ func (t *QueryTask) PostExecute(ctx context.Context) error {
 	}
 	if err := t.formatTimeFields(ctx); err != nil {
 		return err
+	}
+	if t.aggregateOrder != nil {
+		// Time formatting above converts an eight-byte TIMESTAMPTZ into a
+		// string or extracted components. Charge the actual projected payload.
+		fields := t.result.FieldsData
+		calculator := queryutil.NewOrderedRowSizeCalculator(fields, nil, nil)
+		maxSize := paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64()
+		var size int64
+		for row := range queryutil.GetRowCount(&internalpb.RetrieveResults{FieldsData: fields}) {
+			size += calculator.RowSize(int64(row))
+			if size > maxSize {
+				return merr.WrapErrParameterInvalidMsg("query results exceed the maxOutputSize Limit %d", maxSize)
+			}
+		}
 	}
 	if t.executePath != "" {
 		// After the reduce: Query reduces across shards here, Materialize
@@ -1349,6 +1370,14 @@ func (t *QueryTask) formatTimeFields(ctx context.Context) error {
 func (t *QueryTask) receiveQueryResults(stream queryreducestream.ReduceStream) ([]*internalpb.RetrieveResults, error) {
 	if t.aggregateOrder == nil {
 		result, err := t.consumeQueryResultStream(stream)
+		if err != nil {
+			return nil, err
+		}
+		return []*internalpb.RetrieveResults{result}, nil
+	}
+
+	if grouped, ok := stream.(*queryreducestream.UnOrderedReduceStream); ok {
+		result, err := grouped.Materialize()
 		if err != nil {
 			return nil, err
 		}
@@ -1571,9 +1600,17 @@ func (t *QueryTask) queryShard(ctx context.Context, nodeID int64, qn types.Query
 	}
 
 	log.Debug(ctx, "get query result")
-	t.resultBuf.Insert(result)
+	t.addShardResult(channel, result)
 	t.shardDone(nodeID, channel, result.GetMvccTimestamp(), result.GetCostAggregation())
 	return nil
+}
+
+// Keep the logical provenance which is absent from legacy partial result headers.
+func (t *QueryTask) addShardResult(channel string, result *internalpb.RetrieveResults) {
+	if o := t.aggregateOrder; o != nil && o.shardKeys != nil {
+		o.shardKeys.Insert(result, channel)
+	}
+	t.resultBuf.Insert(result)
 }
 
 // shardReplyError returns the error a shard's reply fails the shard with,
