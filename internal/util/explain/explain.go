@@ -498,9 +498,34 @@ func (la *hintListAcc) finish() {
 	}
 }
 
+type segAcc struct {
+	dst   *explainpb.ExplainSegmentStats
+	ops   opListAcc
+	hints hintListAcc
+}
+
+func newSegAcc(dst *explainpb.ExplainSegmentStats) *segAcc {
+	return &segAcc{
+		dst:   dst,
+		ops:   opListAcc{dst: &dst.Operators},
+		hints: hintListAcc{dst: &dst.Hints},
+	}
+}
+
+func (sa *segAcc) add(src *explainpb.ExplainSegmentStats) {
+	mergeSegmentStats(sa.dst, src)
+	sa.ops.add(src.GetOperators())
+	sa.hints.add(src.GetHints())
+}
+
+func (sa *segAcc) finish() {
+	sa.ops.finish()
+	sa.hints.finish()
+}
+
 type groupAcc struct {
 	dst   *explainpb.ExplainSegmentGroup
-	bySeg map[int64]*explainpb.ExplainSegmentStats
+	bySeg map[int64]*segAcc
 	ops   opListAcc
 	hints hintListAcc
 }
@@ -525,10 +550,10 @@ func (ga *groupAcc) add(src *explainpb.ExplainSegmentGroup) {
 
 	if len(src.GetSegmentStats()) > 0 {
 		if ga.bySeg == nil {
-			ga.bySeg = make(map[int64]*explainpb.ExplainSegmentStats, len(dst.SegmentStats)+len(src.SegmentStats))
+			ga.bySeg = make(map[int64]*segAcc, len(dst.SegmentStats)+len(src.SegmentStats))
 			for _, seg := range dst.SegmentStats {
 				if seg != nil {
-					ga.bySeg[seg.GetSegmentId()] = seg
+					ga.bySeg[seg.GetSegmentId()] = newSegAcc(seg)
 				}
 			}
 		}
@@ -537,12 +562,19 @@ func (ga *groupAcc) add(src *explainpb.ExplainSegmentGroup) {
 				continue
 			}
 			if existing := ga.bySeg[seg.GetSegmentId()]; existing != nil {
-				mergeSegmentStats(existing, seg)
+				existing.add(seg)
 				continue
 			}
-			cloned := cloneClean(seg)
+			cloned := &explainpb.ExplainSegmentStats{
+				SegmentId: seg.GetSegmentId(),
+				RowsTotal: seg.GetRowsTotal(),
+				IsGrowing: seg.GetIsGrowing(),
+			}
+			sa := newSegAcc(cloned)
+			sa.ops.add(seg.GetOperators())
+			sa.hints.add(seg.GetHints())
 			dst.SegmentStats = append(dst.SegmentStats, cloned)
-			ga.bySeg[seg.GetSegmentId()] = cloned
+			ga.bySeg[seg.GetSegmentId()] = sa
 		}
 	}
 
@@ -552,10 +584,15 @@ func (ga *groupAcc) add(src *explainpb.ExplainSegmentGroup) {
 
 func (ga *groupAcc) finish() {
 	dst := ga.dst
-	if ga.bySeg != nil && len(dst.SegmentStats) > 1 {
-		sort.Slice(dst.SegmentStats, func(i, j int) bool {
-			return dst.SegmentStats[i].GetSegmentId() < dst.SegmentStats[j].GetSegmentId()
-		})
+	if ga.bySeg != nil {
+		for _, sa := range ga.bySeg {
+			sa.finish()
+		}
+		if len(dst.SegmentStats) > 1 {
+			sort.Slice(dst.SegmentStats, func(i, j int) bool {
+				return dst.SegmentStats[i].GetSegmentId() < dst.SegmentStats[j].GetSegmentId()
+			})
+		}
 	}
 	ga.ops.finish()
 	ga.hints.finish()
@@ -668,7 +705,11 @@ func unionSubSearchGroups(subs []*explainpb.ExplainSubSearchGroup) *explainpb.Ex
 				mergeSegmentStats(existing, seg)
 				continue
 			}
-			byID[seg.GetSegmentId()] = cloneClean(seg)
+			byID[seg.GetSegmentId()] = &explainpb.ExplainSegmentStats{
+				SegmentId: seg.GetSegmentId(),
+				RowsTotal: seg.GetRowsTotal(),
+				IsGrowing: seg.GetIsGrowing(),
+			}
 		}
 	}
 
@@ -690,8 +731,18 @@ func unionSubSearchGroups(subs []*explainpb.ExplainSubSearchGroup) *explainpb.Ex
 	}
 }
 
+func hasSegmentDetail(g *explainpb.ExplainSegmentGroup) bool {
+	for _, seg := range g.GetSegmentStats() {
+		if len(seg.GetOperators()) > 0 || len(seg.GetHints()) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // AssembleHybrid merges sub-search explains, computes the deduplicated
-// top-level segment union when not yet populated, and strips per-segment stats.
+// top-level segment union when not yet populated, and strips summary-only
+// segment stats while retaining per-segment detail operators.
 func AssembleHybrid(nodes ...*explainpb.ExecutionExplain) *explainpb.ExecutionExplain {
 	merged := Merge(nodes...)
 	if merged == nil {
@@ -700,11 +751,11 @@ func AssembleHybrid(nodes ...*explainpb.ExecutionExplain) *explainpb.ExecutionEx
 	if merged.Group == nil && len(merged.GetSubSearches()) > 0 {
 		merged.Group = unionSubSearchGroups(merged.GetSubSearches())
 	}
-	if merged.Group != nil {
+	if merged.Group != nil && (len(merged.GetSubSearches()) > 0 || !hasSegmentDetail(merged.Group)) {
 		merged.Group.SegmentStats = nil
 	}
 	for _, sub := range merged.GetSubSearches() {
-		if sub.GetGroup() != nil {
+		if sub.GetGroup() != nil && !hasSegmentDetail(sub.GetGroup()) {
 			sub.Group.SegmentStats = nil
 		}
 	}
@@ -715,11 +766,8 @@ func AssembleHybrid(nodes ...*explainpb.ExecutionExplain) *explainpb.ExecutionEx
 // across explains so the Proxy can resolve index names before building Summary.
 func CollectIndexIDs(explains ...*explainpb.ExecutionExplain) []int64 {
 	var seen map[int64]struct{}
-	collectGroup := func(g *explainpb.ExplainSegmentGroup) {
-		if g == nil {
-			return
-		}
-		for _, op := range g.GetOperators() {
+	collectOps := func(ops []*explainpb.ExplainOpStats) {
+		for _, op := range ops {
 			for _, cond := range op.GetConditions() {
 				for _, u := range cond.GetUsed() {
 					if id := u.GetIndexId(); id != 0 {
@@ -731,12 +779,27 @@ func CollectIndexIDs(explains ...*explainpb.ExecutionExplain) []int64 {
 				}
 			}
 		}
-		for _, h := range g.GetHints() {
+	}
+	collectHints := func(hints []*explainpb.ExplainHintStats) {
+		for _, h := range hints {
 			if id := h.GetIndexId(); id != 0 {
 				if seen == nil {
 					seen = make(map[int64]struct{}, 4)
 				}
 				seen[id] = struct{}{}
+			}
+		}
+	}
+	collectGroup := func(g *explainpb.ExplainSegmentGroup) {
+		if g == nil {
+			return
+		}
+		collectOps(g.GetOperators())
+		collectHints(g.GetHints())
+		for _, seg := range g.GetSegmentStats() {
+			if seg != nil {
+				collectOps(seg.GetOperators())
+				collectHints(seg.GetHints())
 			}
 		}
 	}

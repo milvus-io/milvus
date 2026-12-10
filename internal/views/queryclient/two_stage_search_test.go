@@ -12,6 +12,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/featureusage"
+	"github.com/milvus-io/milvus/internal/util/explain"
 	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/views/qviews"
@@ -658,4 +659,101 @@ func TestTwoStageSearchStreamsExplainMergedOnceAndRetryDiscardsStale(t *testing.
 	require.Equal(t, explainpb.ExplainOp_EXPLAIN_OP_STAGE1_FILTER, ops[0].GetKind())
 	require.EqualValues(t, 200, ops[0].GetRowsIn())
 	require.Equal(t, explainpb.ExplainOp_EXPLAIN_OP_FILTER, ops[1].GetKind())
+}
+
+func TestTwoStageSearchDetailPairsSegmentStatsAcrossWorkers(t *testing.T) {
+	stage1Op := &explainpb.ExplainOpStats{
+		Kind:     explainpb.ExplainOp_EXPLAIN_OP_STAGE1_FILTER,
+		Segments: 1,
+		RowsIn:   100,
+		RowsOut:  20,
+	}
+	stage2Op := &explainpb.ExplainOpStats{
+		Kind:           explainpb.ExplainOp_EXPLAIN_OP_FILTER,
+		Segments:       1,
+		CachedSegments: 1,
+		RowsIn:         100,
+		RowsOut:        20,
+	}
+	stage := twoStageSearch{
+		completed: true,
+		filters: map[int64]*internalpb.SearchResults{
+			11: {
+				Explain: &explainpb.ExecutionExplain{
+					Group: &explainpb.ExplainSegmentGroup{
+						Operators: []*explainpb.ExplainOpStats{stage1Op},
+						SegmentStats: []*explainpb.ExplainSegmentStats{{
+							SegmentId: 1001,
+							Operators: []*explainpb.ExplainOpStats{stage1Op},
+						}},
+					},
+				},
+			},
+		},
+	}
+	qnResp := &viewpb.SearchOnViewResponse{
+		LegacyResults: &internalpb.SearchResults{
+			Explain: &explainpb.ExecutionExplain{
+				Group: &explainpb.ExplainSegmentGroup{
+					Segments:       1,
+					SealedSegments: 1,
+					RowsTotal:      100,
+					Operators:      []*explainpb.ExplainOpStats{stage2Op},
+					SegmentStats: []*explainpb.ExplainSegmentStats{{
+						SegmentId: 1001,
+						RowsTotal: 100,
+						Operators: []*explainpb.ExplainOpStats{stage2Op},
+					}},
+				},
+			},
+		},
+	}
+	snResp := &viewpb.SearchOnViewResponse{
+		LegacyResults: &internalpb.SearchResults{
+			Explain: &explainpb.ExecutionExplain{
+				Group: &explainpb.ExplainSegmentGroup{
+					Segments:        1,
+					GrowingSegments: 1,
+					RowsTotal:       15,
+					Operators: []*explainpb.ExplainOpStats{{
+						Kind:     explainpb.ExplainOp_EXPLAIN_OP_FILTER,
+						Segments: 1,
+						RowsIn:   15,
+						RowsOut:  5,
+					}},
+					SegmentStats: []*explainpb.ExplainSegmentStats{{
+						SegmentId: 2001,
+						RowsTotal: 15,
+						IsGrowing: true,
+						Operators: []*explainpb.ExplainOpStats{{
+							Kind:     explainpb.ExplainOp_EXPLAIN_OP_FILTER,
+							Segments: 1,
+							RowsIn:   15,
+							RowsOut:  5,
+						}},
+					}},
+				},
+			},
+		},
+	}
+	stage.mergeFeatures(qviews.NewQueryNode(11), qnResp)
+	stage.mergeFeatures(qviews.NewStreamingNode("p"), snResp)
+
+	summary := explain.Summarize([]*explainpb.ExecutionExplain{
+		qnResp.GetLegacyResults().GetExplain(),
+		snResp.GetLegacyResults().GetExplain(),
+	}, explain.SummarizeOptions{Detail: true})
+	require.Equal(t, explain.LevelDetail, summary.Level)
+	require.Equal(t, 2, summary.Segments)
+	require.Len(t, summary.SegmentDetails, 2)
+	bySeg := make(map[int64]explain.SegmentDetail, 2)
+	for _, d := range summary.SegmentDetails {
+		bySeg[d.SegmentID] = d
+	}
+	require.Len(t, bySeg[1001].Operators, 2)
+	require.Equal(t, "stage1_filter", bySeg[1001].Operators[0].Op)
+	require.Equal(t, "filter", bySeg[1001].Operators[1].Op)
+	require.Len(t, bySeg[2001].Operators, 1)
+	require.Equal(t, "growing", bySeg[2001].State)
+	require.Equal(t, "filter", bySeg[2001].Operators[0].Op)
 }

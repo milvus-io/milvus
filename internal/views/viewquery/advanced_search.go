@@ -169,8 +169,9 @@ func assembleAdvancedSearchResults(results []*internalpb.SearchResults) *interna
 
 	// Non-streaming advanced search reduces all sub-searches locally on the
 	// worker, so AssembleHybrid computes the worker-local segment union and
-	// strips SegmentStats here (streaming hybrid search instead streams raw
-	// sub-search explains with SegmentStats to Proxy for cross-stream union).
+	// strips summary-only SegmentStats while retaining Detail SegmentStats on
+	// each sub-search (streaming hybrid search instead streams raw sub-search
+	// explains with SegmentStats to Proxy for cross-stream union).
 	if len(explains) > 0 {
 		searchResults.Explain = explain.AssembleHybrid(explains...)
 	}

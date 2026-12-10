@@ -375,19 +375,26 @@ func TestExplainParams(t *testing.T) {
 	assert.Equal(t, planpb.ExplainLevel_ExplainLevelSummary, cfg.Level)
 	assert.Equal(t, "json", cfg.Format)
 
+	cfg, err = ParseExplainConfig([]*commonpb.KeyValuePair{
+		kv(ExplainKey, "DETAIL"),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, planpb.ExplainLevel_ExplainLevelDetail, cfg.Level)
+	assert.Equal(t, "text", cfg.Format)
+
 	_, err = ParseExplainConfig([]*commonpb.KeyValuePair{kv(ExplainFormatKey, "yaml")})
 	assert.Error(t, err)
 	_, err = ParseExplainConfig([]*commonpb.KeyValuePair{kv(ExplainKey, "verbose")})
 	assert.Error(t, err)
-	_, err = ParseExplainConfig([]*commonpb.KeyValuePair{kv(ExplainKey, "detail")})
+	_, err = ParseExplainConfig([]*commonpb.KeyValuePair{kv(ExplainKey, "trace")})
 	assert.Error(t, err)
 
 	// Nested ParamsKey JSON (RESTful v2 / search_params["params"]).
 	cfg, err = ParseExplainConfig([]*commonpb.KeyValuePair{
-		kv(ParamsKey, `{"explain": "summary", "explain_format": "json"}`),
+		kv(ParamsKey, `{"explain": "detail", "explain_format": "json"}`),
 	})
 	require.NoError(t, err)
-	assert.Equal(t, planpb.ExplainLevel_ExplainLevelSummary, cfg.Level)
+	assert.Equal(t, planpb.ExplainLevel_ExplainLevelDetail, cfg.Level)
 	assert.Equal(t, "json", cfg.Format)
 
 	cfg, err = ParseExplainConfig([]*commonpb.KeyValuePair{
@@ -654,6 +661,10 @@ func TestConfigureExplainPlanAndEmptyExprUntagged(t *testing.T) {
 	assert.Equal(t, planpb.ExplainLevel_ExplainLevelSummary, plan.GetPlanOptions().GetExplainLevel())
 	assert.Equal(t, int64(1), plan.GetQuery().GetPredicates().GetExprId())
 	assert.Len(t, leaves, 1)
+
+	// Detail mode sets ExplainLevelDetail.
+	require.NoError(t, configureExplainPlanForTest(subPlan, []*commonpb.KeyValuePair{{Key: ExplainKey, Value: explain.LevelDetail}}, false, true, 0, schema, &next, &leaves))
+	assert.Equal(t, planpb.ExplainLevel_ExplainLevelDetail, subPlan.GetPlanOptions().GetExplainLevel())
 
 	// Requery / recall rerun resets ExplainLevel to None.
 	require.NoError(t, configureExplainPlanForTest(subPlan, enableJSONExplainKV(), true, true, 0, schema, &next, &leaves))
@@ -977,9 +988,19 @@ func TestRenderExplainZeroSegmentsAndBuildEmptyExplain(t *testing.T) {
 	assert.Nil(t, emptyRes)
 
 	assert.Error(t, ValidateExplainParams([]*commonpb.KeyValuePair{{Key: ExplainKey, Value: "invalid"}}))
-	assert.Error(t, ValidateExplainParams([]*commonpb.KeyValuePair{{Key: ExplainKey, Value: "detail"}}))
-	_, err = BuildEmptyExplain([]*commonpb.KeyValuePair{{Key: ExplainKey, Value: "detail"}})
+	assert.Error(t, ValidateExplainParams([]*commonpb.KeyValuePair{{Key: ExplainKey, Value: "trace"}}))
+	assert.NoError(t, ValidateExplainParams([]*commonpb.KeyValuePair{{Key: ExplainKey, Value: "detail"}}))
+	_, err = BuildEmptyExplain([]*commonpb.KeyValuePair{{Key: ExplainKey, Value: "trace"}})
 	assert.Error(t, err)
+
+	detailZeroRes, err := BuildEmptyExplain([]*commonpb.KeyValuePair{
+		{Key: ExplainKey, Value: explain.LevelDetail},
+		{Key: ExplainFormatKey, Value: explain.FormatJSON},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, detailZeroRes)
+	assert.Equal(t, explain.FormatJSON, detailZeroRes.GetFormat())
+	assert.JSONEq(t, `{"level":"detail","segments":0,"sealed_segments":0,"growing_segments":0,"rows_total":0}`, detailZeroRes.GetText())
 
 	// Canceled request context skips index lookup instead of detaching via WithoutCancel.
 	canceledCtx, cancel := context.WithCancel(context.Background())
@@ -1333,4 +1354,73 @@ func TestRenderExplainTimingAndPrefetchWaitInJSONAndText(t *testing.T) {
 	assert.Contains(t, jsonOut, `"eval_time_ns":{"sum_ns":1500000,"min_ns":1500000,"avg_ns":1500000,"max_ns":1500000}`)
 	assert.Contains(t, jsonOut, `"prefetch_time_ns":{"sum_ns":6500000,"min_ns":6500000,"avg_ns":6500000,"max_ns":6500000}`)
 	assert.NotContains(t, jsonOut, "459123456789100001")
+}
+
+func TestRenderExplainDetailModeJSONAndTextNoInternalIDLeak(t *testing.T) {
+	schema := &schemapb.CollectionSchema{
+		Fields: []*schemapb.FieldSchema{{FieldID: 101, Name: "title"}},
+	}
+	leaves := map[int64]explain.LeafInfo{
+		3: {Condition: `title contains "%降噪%"`, Type: "contains", FieldID: 101, Field: "title"},
+	}
+
+	fast := explainSegment()
+	fast.Group.Operators[0].Time = &explainpb.ExplainTimeAccum{Count: 1, SumNs: 900_000, MinNs: 900_000, MaxNs: 900_000}
+	fast.Group.SegmentStats = []*explainpb.ExplainSegmentStats{{
+		SegmentId: 77001,
+		RowsTotal: fast.Group.RowsTotal,
+		Operators: fast.Group.Operators,
+	}}
+
+	slow := explainSegment()
+	slow.Group.RowsTotal = 80000
+	slow.Group.Operators[0].RowsIn = 80000
+	slow.Group.Operators[0].Time = &explainpb.ExplainTimeAccum{Count: 1, SumNs: 9_500_000, MinNs: 9_500_000, MaxNs: 9_500_000}
+	slow.Group.SegmentStats = []*explainpb.ExplainSegmentStats{{
+		SegmentId: 77002,
+		RowsTotal: slow.Group.RowsTotal,
+		Operators: slow.Group.Operators,
+	}}
+
+	merged := explain.Merge(fast, slow)
+
+	detailTextKV := []*commonpb.KeyValuePair{{Key: ExplainKey, Value: explain.LevelDetail}}
+	detailJSONKV := []*commonpb.KeyValuePair{
+		{Key: ExplainKey, Value: explain.LevelDetail},
+		{Key: ExplainFormatKey, Value: explain.FormatJSON},
+	}
+	resolver := func([]int64) map[int64]string {
+		return map[int64]string{459123456789100001: "title_ngram"}
+	}
+
+	textOut, err := renderExplainForTest(detailTextKV, []*explainpb.ExecutionExplain{merged}, leaves, schema, nil, resolver)
+	require.NoError(t, err)
+	assert.Contains(t, textOut, "  segments_detail (count=2):\n")
+	assert.Contains(t, textOut, "    [segment 77002] sealed (rows_total=80000)\n")
+	assert.Contains(t, textOut, "    [segment 77001] sealed (rows_total=50000)\n")
+	assert.Less(t, strings.Index(textOut, "[segment 77002]"), strings.Index(textOut, "[segment 77001]"))
+	assert.NotContains(t, textOut, "459123456789100001")
+
+	jsonOut, err := renderExplainForTest(detailJSONKV, []*explainpb.ExecutionExplain{merged}, leaves, schema, nil, resolver)
+	require.NoError(t, err)
+	assert.Contains(t, jsonOut, `"level":"detail"`)
+	assert.Contains(t, jsonOut, `"segment_id":77002`)
+	assert.Contains(t, jsonOut, `"segment_id":77001`)
+	assert.NotContains(t, jsonOut, "459123456789100001")
+	assert.NotContains(t, jsonOut, `"expr_id"`)
+	assert.NotContains(t, jsonOut, `"field_id"`)
+	assert.NotContains(t, jsonOut, `"index_id"`)
+	assert.NotContains(t, jsonOut, `"node_id"`)
+
+	var decoded map[string]any
+	require.NoError(t, json.Unmarshal([]byte(jsonOut), &decoded))
+	assert.Equal(t, "detail", decoded["level"])
+	segDetails := decoded["segments_detail"].([]any)
+	require.Len(t, segDetails, 2)
+	seg0 := segDetails[0].(map[string]any)
+	assert.Equal(t, float64(77002), seg0["segment_id"])
+	op0 := seg0["operators"].([]any)[0].(map[string]any)
+	cond0 := op0["conditions"].([]any)[0].(map[string]any)
+	used0 := cond0["used"].([]any)[0].(map[string]any)
+	assert.Equal(t, "title_ngram", used0["index_name"])
 }
