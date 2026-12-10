@@ -962,6 +962,11 @@ PhyTermFilterExpr::ExecVisitorImplForIndex() {
             auto converted_val =
                 GetValueFromProtoWithOverflow<T>(val, overflowed);
             if (!overflowed) {
+                if constexpr (std::is_floating_point_v<T>) {
+                    if (std::isnan(converted_val)) {
+                        continue;
+                    }
+                }
                 vals.emplace_back(converted_val);
             }
         }
@@ -1060,6 +1065,11 @@ PhyTermFilterExpr::ExecVisitorImplForData(EvalCtx& context) {
             auto converted_val =
                 GetValueFromProtoWithOverflow<T>(val, overflowed);
             if (!overflowed) {
+                if constexpr (std::is_floating_point_v<T>) {
+                    if (std::isnan(converted_val)) {
+                        continue;
+                    }
+                }
                 vals.emplace_back(converted_val);
             }
         }
@@ -1292,6 +1302,15 @@ PhyTermFilterExpr::DetermineExecPath() {
         return;
     }
 
+    if (data_type == DataType::JSON &&
+        std::any_of(
+            expr_->vals_.begin(), expr_->vals_.end(), [](const auto& val) {
+                return val.has_float_val() && std::isnan(val.float_val());
+            })) {
+        exec_path_ = ExprExecPath::RawData;
+        return;
+    }
+
     if (data_type == DataType::JSON && !expr_->vals_.empty() &&
         expr_->vals_[0].val_case() ==
             proto::plan::GenericValue::ValCase::kInt64Val &&
@@ -1374,6 +1393,11 @@ PhyTermFilterExpr::PrefetchRawData() {
     elements.reserve(expr_->vals_.size());
     for (const auto& val : expr_->vals_) {
         auto e = GetValueWithCastNumber<T>(val);
+        if constexpr (std::is_floating_point_v<T>) {
+            if (std::isnan(e)) {
+                continue;
+            }
+        }
         elements.push_back(e);
     }
 

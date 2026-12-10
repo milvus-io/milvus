@@ -18,6 +18,7 @@
 
 #include <stdint.h>
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <exception>
 #include <map>
@@ -355,16 +356,29 @@ class FloatFieldChunkMetrics : public FieldChunkMetrics {
                 return false;  // Mixed types in IN list, cannot evaluate
             }
         }
-        T typed_min = std::get<T>(values[0]);
-        T typed_max = std::get<T>(values[0]);
+        bool has_non_nan = false;
+        T typed_min = 0;
+        T typed_max = 0;
         for (const auto& v : values) {
             const T& current_val = std::get<T>(v);
+            if (std::isnan(current_val)) {
+                continue;
+            }
+            if (!has_non_nan) {
+                typed_min = current_val;
+                typed_max = current_val;
+                has_non_nan = true;
+                continue;
+            }
             if (current_val < typed_min) {
                 typed_min = current_val;
             }
             if (current_val > typed_max) {
                 typed_max = current_val;
             }
+        }
+        if (!has_non_nan) {
+            return false;
         }
         return RangeShouldSkip(typed_min, typed_max, min_, max_, true, true);
     }
