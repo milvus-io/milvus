@@ -23,13 +23,3 @@ func (dc *dataCoordBroker) SaveBinlogPaths(ctx context.Context, req *datapb.Save
 
 	return nil
 }
-
-func (dc *dataCoordBroker) DropVirtualChannel(ctx context.Context, req *datapb.DropVirtualChannelRequest) (*datapb.DropVirtualChannelResponse, error) {
-	resp, err := dc.client.DropVirtualChannel(ctx, req)
-	if err := merr.CheckRPCCall(resp, err); err != nil {
-		mlog.Warn(ctx, "failed to DropVirtualChannel", mlog.Err(err))
-		return resp, err
-	}
-
-	return resp, nil
-}

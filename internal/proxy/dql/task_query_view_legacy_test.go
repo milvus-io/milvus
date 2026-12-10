@@ -1231,6 +1231,69 @@ func TestQueryTaskGroupCountOrderOutputQuota(t *testing.T) {
 	}
 }
 
+func TestGroupedAggregateOrderReadUsage(t *testing.T) {
+	for _, metered := range []bool{false, true} {
+		t.Run(fmt.Sprintf("metered=%t", metered), func(t *testing.T) {
+			result := &queryclient.LegacyQueryResult{}
+			legacy := &fakeLegacyQueryClient{queryResult: result}
+			task := newQueryViewQueryTask(t, legacy, typeutil.Unlimited)
+			task.ctx = t.Context()
+			schema := testSchema()
+			schema.Fields = append(schema.Fields, &schemapb.FieldSchema{FieldID: 202, Name: "price", DataType: schemapb.DataType_Double})
+			task.schema = mustNewSchemaInfo(schema)
+			task.CollectQueryReadUsage = metered
+			task.request.OutputFields = []string{"val"}
+			task.queryParams = &queryParams{groupByFields: []string{"val"}, orderByFields: []string{"sum(price):desc"}, limit: 1}
+			require.NoError(t, task.createPlan(t.Context()))
+
+			for i, channel := range []string{"second", "first"} {
+				// Group 10 loses locally on both shards, then wins by global sum.
+				sums := &schemapb.FieldData{FieldId: 202, Type: schemapb.DataType_Double, Field: &schemapb.FieldData_Scalars{
+					Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_DoubleData{DoubleData: &schemapb.DoubleArray{Data: []float64{5, 6}}}},
+				}}
+				partial := &internalpb.RetrieveResults{Status: merr.Success(), FieldsData: []*schemapb.FieldData{
+					makeTestInt64Field(101, "val", []int64{10, int64(20 + i)}), sums,
+				}}
+				if metered {
+					partial.CostAggregation = &internalpb.CostAggregation{QueryReadUsage: &internalpb.QueryReadUsage{
+						DataBytes: uint64(10 + i), ValidityBits: map[int64]uint64{202: 3},
+					}}
+				}
+				result.Results = append(result.Results, partial)
+				result.Plans = append(result.Plans, queryclient.ShardPlan{ShardID: qviews.ShardID{VChannel: channel}})
+			}
+
+			if !metered {
+				children := make([]queryreducestream.ReduceStream, 0, len(result.Results))
+				for _, partial := range result.Results {
+					children = append(children, &fakeLegacyQueryStream{recv: []fakeLegacyQueryRecv{{chunk: partial}}})
+				}
+				stream, err := queryreducestream.NewStableGroupReduceStream(task.RetrieveRequest, schema, children, 1)
+				require.NoError(t, err)
+				result.Stream, result.Results = stream, nil
+			}
+
+			require.NoError(t, task.Execute(t.Context()))
+			require.True(t, legacy.lastQuery.StableGroupOrder)
+			require.Equal(t, !metered, legacy.lastQuery.AllowStreaming)
+			require.NoError(t, task.PostExecute(t.Context()))
+			fields := task.Result().GetFieldsData()
+			require.Len(t, fields, 1)
+			require.Equal(t, "val", fields[0].GetFieldName())
+			require.Equal(t, []int64{10}, fields[0].GetScalars().GetLongData().GetData())
+			if metered {
+				require.EqualValues(t, 21, task.ReadUsage().GetDataBytes())
+				require.EqualValues(t, 6, task.ReadUsage().GetValidityBits()[202])
+				// 21 input bytes + 1 byte for the combined validity bits + one returned INT64.
+				require.EqualValues(t, 30, task.UsageBytes())
+			} else {
+				require.Nil(t, task.ReadUsage())
+				require.Zero(t, task.UsageBytes())
+			}
+		})
+	}
+}
+
 func TestGroupedAggregateFormattedTimestampQuota(t *testing.T) {
 	quota := &paramtable.Get().QuotaConfig.MaxOutputSize
 	old := quota.GetValue()

@@ -14,16 +14,25 @@ import (
 )
 
 var (
-	_       interceptors.Interceptor                  = (*redoAppendInterceptor)(nil)
-	_       interceptors.InterceptorWithGracefulClose = (*redoAppendInterceptor)(nil)
-	ErrRedo                                           = errors.New("redo")
+	_       interceptors.Interceptor = (*redoAppendInterceptor)(nil)
+	ErrRedo                          = errors.New("redo")
 )
+
+// WaitRequiredError signals that an append must wait outside the WAL locks
+// (via the redo interceptor) before retrying admission.
+type WaitRequiredError struct {
+	Wait func(ctx context.Context) error
+}
+
+func (e *WaitRequiredError) Error() string {
+	return "append requires waiting outside WAL locks"
+}
 
 // redoAppendInterceptor is an append interceptor to retry the append operation if needed.
 // It's useful when the append operation want to refresh the append context (such as timetick belong to the message)
 type redoAppendInterceptor struct {
 	shardManager shards.ShardManager
-	gracefulStop chan struct{}
+	writerDone   <-chan struct{}
 }
 
 func (r *redoAppendInterceptor) DoAppend(ctx context.Context, msg message.MutableMessage, append interceptors.Append) (msgID message.MessageID, err error) {
@@ -49,8 +58,50 @@ func (r *redoAppendInterceptor) DoAppend(ctx context.Context, msg message.Mutabl
 			}
 			continue
 		}
+		var waitReq *WaitRequiredError
+		if errors.As(err, &waitReq) {
+			// The inner chain has released its WAL locks before waiting.
+			if err := interceptors.WaitOutsideAppend(ctx, func() error { return r.waitRequired(ctx, waitReq) }); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		return msgID, err
 	}
+}
+
+func (r *redoAppendInterceptor) waitRequired(ctx context.Context, req *WaitRequiredError) error {
+	select {
+	case <-r.writerDone:
+		return status.NewOnShutdownError("WAL writer stopped while waiting outside append")
+	default:
+	}
+	if caller, ok := ctx.Value(callerContextKey{}).(context.Context); ok {
+		var cancel context.CancelFunc
+		ctx, cancel = contextutil.MergeContext(caller, ctx)
+		defer cancel()
+	}
+	waitCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-r.writerDone:
+			cancel()
+		case <-done:
+		}
+	}()
+	err := req.Wait(waitCtx)
+	select {
+	case <-r.writerDone:
+		return status.NewOnShutdownError("WAL writer stopped while waiting outside append")
+	default:
+	}
+	if err != nil {
+		return err
+	}
+	return ctx.Err()
 }
 
 type callerContextKey struct{}
@@ -126,18 +177,14 @@ func (r *redoAppendInterceptor) waitUntilGrowingSegmentReady(ctx context.Context
 				return ctx.Err()
 			case <-ready:
 				return nil
-			case <-r.gracefulStop:
-				return status.NewOnShutdownError("redo interceptor is on shutdown")
+			case <-r.writerDone:
+				return status.NewOnShutdownError("WAL writer stopped while waiting for a growing segment")
 			}
 		}); err != nil {
 			return err
 		}
 	}
 	return nil
-}
-
-func (r *redoAppendInterceptor) GracefulClose() {
-	close(r.gracefulStop)
 }
 
 func (r *redoAppendInterceptor) Close() {}

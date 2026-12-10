@@ -19,6 +19,7 @@ package delegator
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"strconv"
@@ -31,13 +32,13 @@ import (
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/flushcommon/syncmgr"
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/mocks/util/mock_segcore"
 	"github.com/milvus-io/milvus/internal/querynodev2/cluster"
@@ -258,18 +259,13 @@ func (s *DelegatorDataSuite) genCollectionWithFunction() {
 		}},
 	}, nil, &querypb.LoadMetaInfo{SchemaBarrierTs: 0})
 
-	delegator, err := NewShardDelegator(context.Background(), s.collectionID, s.replicaID, s.vchannelName, s.version, s.workerManager, s.manager, s.loader, 10000, nil, s.chunkManager, NewChannelQueryView(nil, nil, nil, initialTargetVersion), nil)
+	delegator, err := NewShardDelegator(context.Background(), s.collectionID, s.replicaID, s.vchannelName, s.version, s.workerManager, s.manager, s.loader, 10000, nil, s.chunkManager, NewChannelQueryView(nil, nil, nil, initialTargetVersion))
 	s.NoError(err)
 	s.delegator = delegator.(*shardDelegator)
 	s.allocFunctionRunnersForTest()
 }
 
 func (s *DelegatorDataSuite) SetupTest() {
-	paramtable.Get().Save(paramtable.Get().CommonCfg.EnableGrowingSourceFlush.Key, "false")
-	s.T().Cleanup(func() {
-		paramtable.Get().Reset(paramtable.Get().CommonCfg.EnableGrowingSourceFlush.Key)
-	})
-
 	s.workerManager = &cluster.MockManager{}
 	s.manager = segments.NewManager()
 	s.loader = &segments.MockLoader{}
@@ -282,20 +278,11 @@ func (s *DelegatorDataSuite) SetupTest() {
 	s.rootPath = s.Suite.T().Name()
 	chunkManagerFactory := storage.NewTestChunkManagerFactory(paramtable.Get(), s.rootPath)
 	s.chunkManager, _ = chunkManagerFactory.NewPersistentStorageChunkManager(context.Background())
-	delegator, err := NewShardDelegator(context.Background(), s.collectionID, s.replicaID, s.vchannelName, s.version, s.workerManager, s.manager, s.loader, 10000, nil, s.chunkManager, NewChannelQueryView(nil, nil, nil, initialTargetVersion), nil)
+	delegator, err := NewShardDelegator(context.Background(), s.collectionID, s.replicaID, s.vchannelName, s.version, s.workerManager, s.manager, s.loader, 10000, nil, s.chunkManager, NewChannelQueryView(nil, nil, nil, initialTargetVersion))
 	s.Require().NoError(err)
 	sd, ok := delegator.(*shardDelegator)
 	s.Require().True(ok)
 	s.delegator = sd
-}
-
-func (s *DelegatorDataSuite) enableGrowingSourceFlush() {
-	paramtable.Get().Save(paramtable.Get().CommonCfg.UseLoonFFI.Key, "true")
-	paramtable.Get().Save(paramtable.Get().CommonCfg.EnableGrowingSourceFlush.Key, "true")
-	s.T().Cleanup(func() {
-		paramtable.Get().Reset(paramtable.Get().CommonCfg.UseLoonFFI.Key)
-		paramtable.Get().Reset(paramtable.Get().CommonCfg.EnableGrowingSourceFlush.Key)
-	})
 }
 
 func (s *DelegatorDataSuite) TearDownTest() {
@@ -360,7 +347,7 @@ func (s *DelegatorDataSuite) TestProcessInsert() {
 
 	s.Run("notify_new_growing_segment_once", func() {
 		var notifiedChannels []string
-		delegator, err := NewShardDelegator(context.Background(), s.collectionID, s.replicaID, s.vchannelName, s.version, s.workerManager, s.manager, s.loader, 10000, nil, s.chunkManager, NewChannelQueryView(nil, nil, nil, initialTargetVersion), nil,
+		delegator, err := NewShardDelegator(context.Background(), s.collectionID, s.replicaID, s.vchannelName, s.version, s.workerManager, s.manager, s.loader, 10000, nil, s.chunkManager, NewChannelQueryView(nil, nil, nil, initialTargetVersion),
 			WithLeaderViewUpdatedCallback(func(channel string) {
 				notifiedChannels = append(notifiedChannels, channel)
 			}))
@@ -1189,7 +1176,7 @@ func (s *DelegatorDataSuite) TestLoadSegments() {
 			s.workerManager,
 			s.manager,
 			s.loader,
-			10000, nil, nil, NewChannelQueryView(nil, nil, nil, initialTargetVersion), nil)
+			10000, nil, nil, NewChannelQueryView(nil, nil, nil, initialTargetVersion))
 		s.NoError(err)
 
 		growing0 := segments.NewMockSegment(s.T())
@@ -1899,290 +1886,6 @@ func (s *DelegatorDataSuite) TestReleaseSegmentsWorkerNotAvailable() {
 	if locked {
 		s.delegator.growingSegmentLock.Unlock()
 	}
-}
-
-func (s *DelegatorDataSuite) TestReleaseGrowingSourceAfterPreparedHandoff() {
-	ctx := context.Background()
-	s.workerManager = &cluster.MockManager{}
-	s.manager = segments.NewManager()
-	s.loader = &segments.MockLoader{}
-	s.genTextCollection()
-	s.enableGrowingSourceFlush()
-
-	delegator, err := NewShardDelegator(
-		ctx,
-		s.collectionID,
-		s.replicaID,
-		s.vchannelName,
-		s.version,
-		s.workerManager,
-		s.manager,
-		s.loader,
-		10000,
-		nil,
-		s.chunkManager,
-		NewChannelQueryView(nil, nil, nil, initialTargetVersion),
-		nil)
-	s.Require().NoError(err)
-	sd := delegator.(*shardDelegator)
-	defer sd.Close()
-
-	const (
-		segmentID    = int64(1001)
-		partitionID  = int64(500)
-		targetOffset = int64(10)
-	)
-
-	segment := segments.NewMockSegment(s.T())
-	segment.EXPECT().ID().Return(segmentID).Maybe()
-	segment.EXPECT().Version().Return(int64(1)).Maybe()
-	segment.EXPECT().Shard().Return(s.channel).Maybe()
-	segment.EXPECT().Collection().Return(s.collectionID).Maybe()
-	segment.EXPECT().Partition().Return(partitionID).Maybe()
-	segment.EXPECT().Type().Return(segments.SegmentTypeGrowing).Maybe()
-	segment.EXPECT().Level().Return(datapb.SegmentLevel_Legacy).Maybe()
-	segment.EXPECT().PinIfNotReleased().Return(nil).Once()
-	segment.EXPECT().InsertCount().Return(targetOffset).Once()
-	segment.EXPECT().MemSize().Return(int64(1024)).Once()
-	segment.EXPECT().Unpin().Maybe()
-
-	s.manager.Segment.Put(ctx, segments.SegmentTypeGrowing, segment)
-	sd.distribution.AddGrowing(SegmentEntry{
-		NodeID:      paramtable.GetNodeID(),
-		SegmentID:   segmentID,
-		PartitionID: partitionID,
-		Version:     1,
-	})
-	worker := &cluster.MockWorker{}
-	worker.EXPECT().ReleaseSegments(mock.Anything, mock.AnythingOfType("*querypb.ReleaseSegmentsRequest")).Return(nil).Once()
-	s.workerManager.EXPECT().GetWorker(mock.Anything, paramtable.GetNodeID()).Return(worker, nil).Once()
-
-	err = sd.growingSourceProvider.PrepareGrowingSourceReleaseHandoff(ctx, 10000, []syncmgr.GrowingSourceReleaseHandoffSegment{
-		{
-			SegmentID:    segmentID,
-			TargetOffset: targetOffset,
-		},
-	})
-	s.Require().NoError(err)
-
-	err = sd.ReleaseSegments(ctx, &querypb.ReleaseSegmentsRequest{
-		Base:         commonpbutil.NewMsgBase(),
-		NodeID:       paramtable.GetNodeID(),
-		CollectionID: s.collectionID,
-		SegmentIDs:   []int64{segmentID},
-		Scope:        querypb.DataScope_Streaming,
-		Shard:        s.vchannelName,
-	}, false)
-	s.Require().NoError(err)
-}
-
-func (s *DelegatorDataSuite) TestReleaseGrowingSourceAfterFencePreparedHandoff() {
-	ctx := context.Background()
-	s.workerManager = &cluster.MockManager{}
-	s.manager = segments.NewManager()
-	s.loader = &segments.MockLoader{}
-	s.genTextCollection()
-	s.enableGrowingSourceFlush()
-
-	delegator, err := NewShardDelegator(
-		ctx,
-		s.collectionID,
-		s.replicaID,
-		s.vchannelName,
-		s.version,
-		s.workerManager,
-		s.manager,
-		s.loader,
-		10000,
-		nil,
-		s.chunkManager,
-		NewChannelQueryView(nil, nil, nil, initialTargetVersion),
-		nil)
-	s.Require().NoError(err)
-	sd := delegator.(*shardDelegator)
-	defer sd.Close()
-
-	const segmentID = int64(1001)
-	sd.distribution.AddGrowing(SegmentEntry{
-		NodeID:      paramtable.GetNodeID(),
-		SegmentID:   segmentID,
-		PartitionID: 500,
-		Version:     1,
-	})
-
-	err = sd.growingSourceProvider.PrepareGrowingSourceReleaseHandoff(ctx, 10000, []syncmgr.GrowingSourceReleaseHandoffSegment{
-		{SegmentID: segmentID},
-	})
-	s.Require().NoError(err)
-	worker := &cluster.MockWorker{}
-	worker.EXPECT().ReleaseSegments(mock.Anything, mock.AnythingOfType("*querypb.ReleaseSegmentsRequest")).Return(nil).Once()
-	s.workerManager.EXPECT().GetWorker(mock.Anything, paramtable.GetNodeID()).Return(worker, nil).Once()
-
-	err = sd.ReleaseSegments(ctx, &querypb.ReleaseSegmentsRequest{
-		Base:         commonpbutil.NewMsgBase(),
-		NodeID:       paramtable.GetNodeID(),
-		CollectionID: s.collectionID,
-		SegmentIDs:   []int64{segmentID},
-		Scope:        querypb.DataScope_Streaming,
-		Shard:        s.vchannelName,
-		Checkpoint:   &msgpb.MsgPosition{Timestamp: 10000},
-	}, false)
-	s.Require().NoError(err)
-}
-
-func (s *DelegatorDataSuite) TestReleaseGrowingSourceAfterNoRetainPreparedHandoff() {
-	ctx := context.Background()
-	s.workerManager = &cluster.MockManager{}
-	s.manager = segments.NewManager()
-	s.loader = &segments.MockLoader{}
-	s.genTextCollection()
-	s.enableGrowingSourceFlush()
-
-	delegator, err := NewShardDelegator(
-		ctx,
-		s.collectionID,
-		s.replicaID,
-		s.vchannelName,
-		s.version,
-		s.workerManager,
-		s.manager,
-		s.loader,
-		10000,
-		nil,
-		s.chunkManager,
-		NewChannelQueryView(nil, nil, nil, initialTargetVersion),
-		nil)
-	s.Require().NoError(err)
-	sd := delegator.(*shardDelegator)
-	defer sd.Close()
-
-	const segmentID = int64(1001)
-	sd.distribution.AddGrowing(SegmentEntry{
-		NodeID:      paramtable.GetNodeID(),
-		SegmentID:   segmentID,
-		PartitionID: 500,
-		Version:     1,
-	})
-
-	err = sd.growingSourceProvider.PrepareGrowingSourceReleaseHandoff(ctx, 10000, []syncmgr.GrowingSourceReleaseHandoffSegment{
-		{SegmentID: segmentID},
-	})
-	s.Require().NoError(err)
-
-	worker := &cluster.MockWorker{}
-	worker.EXPECT().ReleaseSegments(mock.Anything, mock.AnythingOfType("*querypb.ReleaseSegmentsRequest")).Return(nil).Once()
-	s.workerManager.EXPECT().GetWorker(mock.Anything, paramtable.GetNodeID()).Return(worker, nil).Once()
-
-	err = sd.ReleaseSegments(ctx, &querypb.ReleaseSegmentsRequest{
-		Base:         commonpbutil.NewMsgBase(),
-		NodeID:       paramtable.GetNodeID(),
-		CollectionID: s.collectionID,
-		SegmentIDs:   []int64{segmentID},
-		Scope:        querypb.DataScope_Streaming,
-		Shard:        s.vchannelName,
-		Checkpoint:   &msgpb.MsgPosition{Timestamp: 10000},
-	}, false)
-	s.Require().NoError(err)
-}
-
-func (s *DelegatorDataSuite) TestReleaseGrowingSourceWithoutPreparedHandoff() {
-	ctx := context.Background()
-	s.workerManager = &cluster.MockManager{}
-	s.manager = segments.NewManager()
-	s.loader = &segments.MockLoader{}
-	s.genTextCollection()
-	s.enableGrowingSourceFlush()
-
-	delegator, err := NewShardDelegator(
-		ctx,
-		s.collectionID,
-		s.replicaID,
-		s.vchannelName,
-		s.version,
-		s.workerManager,
-		s.manager,
-		s.loader,
-		10000,
-		nil,
-		s.chunkManager,
-		NewChannelQueryView(nil, nil, nil, initialTargetVersion),
-		nil)
-	s.Require().NoError(err)
-	sd := delegator.(*shardDelegator)
-	defer sd.Close()
-
-	const segmentID = int64(1001)
-	sd.distribution.AddGrowing(SegmentEntry{
-		NodeID:      paramtable.GetNodeID(),
-		SegmentID:   segmentID,
-		PartitionID: 500,
-		Version:     1,
-	})
-
-	worker := &cluster.MockWorker{}
-	worker.EXPECT().ReleaseSegments(mock.Anything, mock.AnythingOfType("*querypb.ReleaseSegmentsRequest")).Return(nil).Once()
-	s.workerManager.EXPECT().GetWorker(mock.Anything, paramtable.GetNodeID()).Return(worker, nil).Once()
-
-	err = sd.ReleaseSegments(ctx, &querypb.ReleaseSegmentsRequest{
-		Base:         commonpbutil.NewMsgBase(),
-		NodeID:       paramtable.GetNodeID(),
-		CollectionID: s.collectionID,
-		SegmentIDs:   []int64{segmentID},
-		Scope:        querypb.DataScope_Streaming,
-		Shard:        s.vchannelName,
-		Checkpoint:   &msgpb.MsgPosition{Timestamp: 10000},
-	}, false)
-	s.Require().NoError(err)
-}
-
-func (s *DelegatorDataSuite) TestReleaseGrowingSourceDroppedChannelWithoutPreparedHandoff() {
-	ctx := context.Background()
-	s.workerManager = &cluster.MockManager{}
-	s.manager = segments.NewManager()
-	s.loader = &segments.MockLoader{}
-	s.genTextCollection()
-	s.enableGrowingSourceFlush()
-
-	delegator, err := NewShardDelegator(
-		ctx,
-		s.collectionID,
-		s.replicaID,
-		s.vchannelName,
-		s.version,
-		s.workerManager,
-		s.manager,
-		s.loader,
-		10000,
-		nil,
-		s.chunkManager,
-		NewChannelQueryView(nil, nil, nil, initialTargetVersion),
-		nil)
-	s.Require().NoError(err)
-	sd := delegator.(*shardDelegator)
-	defer sd.Close()
-
-	const segmentID = int64(1001)
-	sd.distribution.AddGrowing(SegmentEntry{
-		NodeID:      paramtable.GetNodeID(),
-		SegmentID:   segmentID,
-		PartitionID: 500,
-		Version:     1,
-	})
-
-	worker := &cluster.MockWorker{}
-	worker.EXPECT().ReleaseSegments(mock.Anything, mock.AnythingOfType("*querypb.ReleaseSegmentsRequest")).Return(nil).Once()
-	s.workerManager.EXPECT().GetWorker(mock.Anything, paramtable.GetNodeID()).Return(worker, nil).Once()
-
-	err = sd.ReleaseSegments(ctx, &querypb.ReleaseSegmentsRequest{
-		Base:         commonpbutil.NewMsgBase(),
-		NodeID:       paramtable.GetNodeID(),
-		CollectionID: s.collectionID,
-		SegmentIDs:   []int64{segmentID},
-		Scope:        querypb.DataScope_Streaming,
-		Shard:        s.vchannelName,
-		Checkpoint:   &msgpb.MsgPosition{Timestamp: typeutil.MaxTimestamp},
-	}, false)
-	s.Require().NoError(err)
 }
 
 func (s *DelegatorDataSuite) TestLoadPartitionStats() {
@@ -3004,4 +2707,79 @@ func TestDeleteBuffer_CatchUpUsesCommitTs(t *testing.T) {
 
 func TestDelegatorDataSuite(t *testing.T) {
 	suite.Run(t, new(DelegatorDataSuite))
+}
+
+func TestForwardBufferedDeletesVarCharBounds(t *testing.T) {
+	paramtable.Init()
+
+	const fieldID = 100
+	alice := storage.NewVarCharPrimaryKey("alice")
+	empty := storage.NewVarCharPrimaryKey("")
+	stats, err := storage.NewPrimaryKeyStatsWithConfig(fieldID, int64(schemapb.DataType_VarChar), storage.PkStatsConfig{
+		Capacity:              2,
+		BloomFilterType:       bloomfilter.BasicBFName,
+		MaxBloomFalsePositive: 0.01,
+	})
+	require.NoError(t, err)
+	stats.Update(alice)
+	stats.Update(empty)
+	writer := &storage.StatsWriter{}
+	require.NoError(t, writer.Generate(stats))
+
+	for _, tt := range []struct {
+		name    string
+		max     json.RawMessage
+		wantPKs []string
+		wantTss []uint64
+	}{
+		{name: "missing max", wantPKs: []string{"alice", ""}, wantTss: []uint64{101, 102}},
+		{name: "explicit empty max", max: json.RawMessage(`""`), wantPKs: []string{""}, wantTss: []uint64{102}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var fields map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(writer.GetBuffer(), &fields))
+			if tt.max == nil {
+				delete(fields, "maxPk")
+			} else {
+				fields["maxPk"] = tt.max
+			}
+			payload, err := json.Marshal(fields)
+			require.NoError(t, err)
+
+			decoded, err := storage.DeserializeBloomFilterStats(
+				[]string{storage.DefaultStatsType.LogIdx()}, []*storage.Blob{{Value: payload}})
+			require.NoError(t, err)
+			require.Len(t, decoded, 1)
+
+			info := &querypb.SegmentLoadInfo{CollectionID: 1, PartitionID: 2, SegmentID: 3}
+			candidate := pkoracle.NewBloomFilterSet(info.GetSegmentID(), info.GetPartitionID(), commonpb.SegmentState_Sealed)
+			candidate.AddHistoricalStats(&storage.PkStatistics{
+				PkFilter: decoded[0].BF,
+				MinPK:    decoded[0].MinPk,
+				MaxPK:    decoded[0].MaxPk,
+			})
+
+			records := []*deletebuffer.Item{{
+				Ts: 102,
+				Data: []deletebuffer.BufferItem{{
+					PartitionID: info.GetPartitionID(),
+					DeleteData:  *storage.NewDeleteData([]storage.PrimaryKey{alice, empty}, []uint64{101, 102}),
+				}},
+			}}
+			worker := cluster.NewMockWorker(t)
+			worker.EXPECT().Delete(mock.Anything, mock.Anything).
+				Run(func(_ context.Context, req *querypb.DeleteRequest) {
+					assert.Equal(t, info.GetSegmentID(), req.GetSegmentId())
+					assert.Equal(t, tt.wantPKs, req.GetPrimaryKeys().GetStrId().GetData())
+					assert.Equal(t, tt.wantTss, req.GetTimestamps())
+				}).Return(nil).Once()
+			forwarder := NewBufferedForwarder(1024, deleteViaWorker(t.Context(), worker, 1, info, querypb.DataScope_Historical))
+			sd := &shardDelegator{}
+			tsHit, bfHit, err := sd.processDeleteRecords(candidate, records, forwarder)
+			require.NoError(t, err)
+			assert.EqualValues(t, 2, tsHit)
+			assert.EqualValues(t, len(tt.wantPKs), bfHit)
+			require.NoError(t, forwarder.Flush())
+		})
+	}
 }

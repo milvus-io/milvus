@@ -9,6 +9,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/featureusage"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
+	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -30,8 +31,18 @@ func (c *legacyQueryCollector) Reduce(ctx context.Context, req *LegacyQueryReque
 				return strings.Compare(c.workerKeys[left], c.workerKeys[right])
 			})
 		}
+		var readUsage *internalpb.QueryReadUsage
+		if req.Req.GetCollectQueryReadUsage() {
+			readUsage = &internalpb.QueryReadUsage{}
+			for _, input := range inputs {
+				if err := querymeter.AddReadUsage(readUsage, input.GetCostAggregation().GetQueryReadUsage()); err != nil {
+					return nil, err
+				}
+			}
+		}
 		if len(inputs) == 0 {
-			inputs = []*internalpb.RetrieveResults{{Status: merr.Success()}}
+			empty := &internalpb.RetrieveResults{Status: merr.Success()}
+			inputs = []*internalpb.RetrieveResults{empty}
 		}
 		hasAggregation := len(req.Req.GetGroupByFieldIds()) > 0 || len(req.Req.GetAggregates()) > 0
 		var result *internalpb.RetrieveResults
@@ -48,6 +59,12 @@ func (c *legacyQueryCollector) Reduce(ctx context.Context, req *LegacyQueryReque
 				costs = append(costs, input.GetCostAggregation())
 			}
 			result.CostAggregation = mergeLegacyCosts(costs)
+		}
+		if readUsage != nil {
+			if result.CostAggregation == nil {
+				result.CostAggregation = &internalpb.CostAggregation{}
+			}
+			result.CostAggregation.QueryReadUsage = readUsage
 		}
 		result.FeatureBits |= executionSummaryFeatureBits(plan.ExecutionSummary)
 		result.MvccTimestamp = max(plan.Mvcc.GetGrowingTimetick(), plan.Mvcc.GetTransformingTimetick())
@@ -70,6 +87,12 @@ func (c *legacySearchCollector) Reduce(ctx context.Context, req *internalpb.Sear
 		result, err := reduceLegacyShardSearch(ctx, req, inputs)
 		if err != nil {
 			return nil, err
+		}
+		if req.GetCollectSearchReadUsage() {
+			result.SearchReadUsage, err = querymeter.CollectSearchUsage(inputs)
+			if err != nil {
+				return nil, err
+			}
 		}
 		result.FeatureBits |= executionSummaryFeatureBits(plan.ExecutionSummary)
 		result.ChannelsMvcc = map[string]uint64{plan.ShardID.VChannel: max(plan.Mvcc.GetGrowingTimetick(), plan.Mvcc.GetTransformingTimetick())}

@@ -43,12 +43,14 @@ func (readSchemaBuilder) NewRuntime() (QueryRuntimeModule, error) {
 }
 
 type readSchemas struct {
-	pool    *readSchemaPool
-	capture func(*viewpb.QueryViewMeta, func(walview.VChannelWALView)) bool
+	pool               *readSchemaPool
+	capture            func(*viewpb.QueryViewMeta, func(walview.VChannelWALView)) bool
+	captureWithContext func(context.Context, *viewpb.QueryViewMeta, func(walview.VChannelWALView)) bool
 }
 
 func (r *readSchemas) Prepare(_ context.Context, view walview.VChannelWALView) error {
 	r.capture = view.CaptureQueryView
+	r.captureWithContext = view.CaptureQueryViewWithContext
 	return nil
 }
 
@@ -72,7 +74,8 @@ func (b *readSchemaBinding) Prepare(ctx context.Context, provider LoadInfoProvid
 		return nil
 	}
 	var view walview.VChannelWALView
-	if b.module.capture == nil || !b.module.capture(b.meta, func(v walview.VChannelWALView) { view = v }) {
+	base := walview.VChannelWALView{CaptureQueryView: b.module.capture, CaptureQueryViewWithContext: b.module.captureWithContext}
+	if !base.Capture(ctx, b.meta, func(v walview.VChannelWALView) { view = v }) {
 		return merr.WrapErrServiceNotReadyMsg("query view read schema snapshot is not ready")
 	}
 	if view.Schema == nil || view.Schema.GetVersion() != b.meta.GetSchemaVersion() {
@@ -245,27 +248,41 @@ func (r *ReadRuntime) AcquireGrowingSegmentHandles(ctx context.Context, version 
 			}
 			return nil, merr.WrapErrServiceNotReadyMsg("query read schema is released")
 		}
-		handles[i] = &readSchemaHandle{GrowingSegmentHandle: handle, schema: r.schema, done: done}
+		pinned := &readSchemaHandle{GrowingSegmentHandle: handle, schema: r.schema, version: version, done: done}
+		pinned.refs.Store(1)
+		handles[i] = pinned
 	}
 	return handles, nil
 }
 
 type readSchemaHandle struct {
 	snview.GrowingSegmentHandle
-	schema *readSchema
-	done   func()
-	once   sync.Once
+	schema  *readSchema
+	version qviews.DataVersion
+	refs    atomic.Int64
+	done    func()
+	once    sync.Once
 }
 
 func (h *readSchemaHandle) Collection() *segcore.CCollection { return h.schema.collection }
-func (h *readSchemaHandle) Release() {
-	h.once.Do(func() {
+func (h *readSchemaHandle) SearchIdentity() snview.GrowingSearchIdentity {
+	return snview.GrowingSearchIdentity{Segment: h.Segment().RawPointer(), Collection: h.Collection(), Version: h.version}
+}
+
+// A borrower must hold a live handle when it acquires another reference.
+func (h *readSchemaHandle) Borrow() func() {
+	h.refs.Add(1)
+	return sync.OnceFunc(h.dropRef)
+}
+
+func (h *readSchemaHandle) Release() { h.once.Do(h.dropRef) }
+
+func (h *readSchemaHandle) dropRef() {
+	if h.refs.Add(-1) == 0 {
 		h.GrowingSegmentHandle.Release()
 		h.schema.release()
-		if h.done != nil {
-			h.done()
-		}
-	})
+		h.done()
+	}
 }
 
 func (r *ReadRuntime) GlobalOptimizer() optimizer.GlobalOptimizer {

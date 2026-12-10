@@ -27,7 +27,6 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
-	"github.com/milvus-io/milvus/internal/proxy/dql"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/mq/msgstream"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
@@ -38,14 +37,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
-
-// validateUpsertNamespace checks the namespace restrictions of the selected WAL format.
-func validateUpsertNamespace(namespace *string, schema *schemapb.CollectionSchema) error {
-	if namespace != nil {
-		return merr.WrapErrParameterInvalidMsg("Upsert WAL does not support namespace requests")
-	}
-	return message.ValidateUpsertSchema(schema)
-}
 
 // repackInsertMessages encodes ordinary Insert rows without delete effects or CAS.
 func repackInsertMessages(ctx context.Context, cache Cache, channels []string, source *msgstream.InsertMsg, ids *schemapb.IDs, partitionKeys *schemapb.FieldData, schema *schemapb.CollectionSchema, version int32, cipher *message.CipherConfig, key message.IdempotencyKey) ([]message.MutableMessage, error) {
@@ -341,28 +332,10 @@ func repackDeleteMessages(
 	partitionID int64,
 	partitionName string,
 	dbName string,
-	namespace *string,
-	schema *schemapb.CollectionSchema,
 ) ([]*msgstream.DeleteMsg, int64, error) {
-	var hashValues []uint32
-	// Delete tombstones are PK+timestamp based. Namespace can narrow routing,
-	// but it is not part of the tombstone identity; PKs must stay unique across
-	// namespaces in the same collection.
-	channelID, ok, err := dql.NamespaceShardingChannelID(schema, namespace, vChannels)
+	hashValues, err := typeutil.HashPK2Channels(primaryKeys, vChannels)
 	if err != nil {
 		return nil, 0, err
-	}
-	if ok {
-		size := typeutil.GetSizeOfIDs(primaryKeys)
-		hashValues = make([]uint32, size)
-		for i := 0; i < size; i++ {
-			hashValues[i] = channelID
-		}
-	} else {
-		hashValues, err = typeutil.HashPK2Channels(primaryKeys, vChannels)
-		if err != nil {
-			return nil, 0, err
-		}
 	}
 	// Route first. Only the logical Delete quota splits a VChannel's keys;
 	// the WAL remains responsible for backend-size chunking of each message.

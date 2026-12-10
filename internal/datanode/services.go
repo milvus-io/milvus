@@ -76,19 +76,6 @@ func importStateV2ToCopySegmentTaskState(state datapb.ImportTaskStateV2) datapb.
 	}
 }
 
-type chunkManagerCopier struct {
-	cm storage.ChunkManager
-}
-
-func (c chunkManagerCopier) CopyCrossBucket(ctx context.Context, srcBucket, srcObject, dstBucket, dstObject string) error {
-	if c.cm == nil {
-		return merr.WrapErrServiceInternalMsg("chunk manager is nil")
-	}
-	// Same-bucket restore can use the normal ChunkManager copy path while still
-	// satisfying the CopySegment copier interface.
-	return c.cm.Copy(ctx, srcObject, dstObject)
-}
-
 func objectstorageConfigFromIndexConfig(config *indexpb.StorageConfig) *objectstorage.Config {
 	return snapshotstorage.ObjectStorageConfigFromIndexConfig(config)
 }
@@ -297,20 +284,12 @@ func (node *DataNode) compactionV2(ctx context.Context, req *datapb.CompactionPl
 		if req.GetPreAllocatedSegmentIDs() == nil || req.GetPreAllocatedSegmentIDs().GetBegin() == 0 {
 			return merr.Status(merr.WrapErrServiceInternalMsg("invalid pre-allocated segmentID range")), nil
 		}
-		if common.UsesNamespacePartitionKey(req.GetSchema()) {
-			sortFields, err := importutilv2.SortFieldIDs(req.GetSchema())
-			if err != nil {
-				return merr.Status(err), err
-			}
-			task = compactor.NewNamespaceCompactor(taskCtx, req, binlogIO, cm, compactionParams, sortFields)
-		} else {
-			task = compactor.NewClusteringCompactionTask(
-				taskCtx,
-				binlogIO,
-				req,
-				compactionParams,
-			)
-		}
+		task = compactor.NewClusteringCompactionTask(
+			taskCtx,
+			binlogIO,
+			req,
+			compactionParams,
+		)
 	case datapb.CompactionType_SortCompaction:
 		if req.GetPreAllocatedSegmentIDs() == nil || req.GetPreAllocatedSegmentIDs().GetBegin() == 0 {
 			return merr.Status(merr.WrapErrServiceInternalMsg("invalid pre-allocated segmentID range")), nil
@@ -651,10 +630,7 @@ func (node *DataNode) copySegment(ctx context.Context, req *datapb.CopySegmentRe
 	sourceStorageConfig := req.GetStorageConfig()
 	targetBucket := req.GetStorageConfig().GetBucketName()
 	sourceBucket := targetBucket
-	copier, ok := targetCM.(storage.CrossBucketCopier)
-	if !ok {
-		copier = chunkManagerCopier{cm: targetCM}
-	}
+	targetStore := storage.NewObjectStore(targetCM)
 
 	if external {
 		// External copy tasks always carry a complete source root URI. Resolve it
@@ -680,7 +656,7 @@ func (node *DataNode) copySegment(ctx context.Context, req *datapb.CopySegmentRe
 
 		sourceCM = resolved.ForeignCM
 		sourceStorageConfig = resolved.ForeignStorageConfig
-		copier = resolved.Copier
+		targetStore = resolved.TargetStore
 		sourceBucket = resolved.ForeignBucket
 		targetBucket = req.GetStorageConfig().GetBucketName()
 	}
@@ -693,7 +669,7 @@ func (node *DataNode) copySegment(ctx context.Context, req *datapb.CopySegmentRe
 		sourceCM,
 		targetCM,
 		sourceStorageConfig,
-		copier,
+		targetStore,
 		sourceBucket,
 		targetBucket,
 		resource,

@@ -318,6 +318,102 @@ func (s *SearchOptionSuite) TestQueryGroupByFields() {
 	s.NotContains(entity.KvPairsMap(req.GetQueryParams()), "group_by_fields")
 }
 
+func (s *SearchOptionSuite) TestNewDQLParams() {
+	collName := "dql_params"
+
+	s.Run("search round_decimal_timezone_order_by", func() {
+		req, err := NewSearchOption(collName, 0, []entity.Vector{entity.FloatVector([]float32{0.1, 0.2})}).
+			WithANNSField("vector").
+			WithRoundDecimal(3).
+			WithTimezone("Asia/Shanghai").
+			WithOrderByFields("price:desc", "name:asc").
+			Request()
+		s.Require().NoError(err)
+
+		params := entity.KvPairsMap(req.GetSearchParams())
+		s.Equal("3", params[spRoundDecimal])
+		s.Equal("Asia/Shanghai", params[spTimezone])
+		s.Equal("price:desc,name:asc", params[spOrderByFields])
+		// the caller's limit is passed through untouched: the server validates
+		// the range [1, 16384], and the SDK does not inject a default
+		s.Equal("0", params[spTopK])
+	})
+
+	s.Run("search round_decimal defaults to -1", func() {
+		req, err := NewSearchOption(collName, 10, []entity.Vector{entity.FloatVector([]float32{0.1, 0.2})}).
+			WithANNSField("vector").
+			Request()
+		s.Require().NoError(err)
+		params := entity.KvPairsMap(req.GetSearchParams())
+		s.Equal("-1", params[spRoundDecimal])
+	})
+
+	s.Run("search highlighter lexical", func() {
+		hl := entity.NewLexicalHighlighter().
+			WithParam("pre_tags", []string{"<b>"}).
+			WithParam("post_tags", []string{"</b>"}).
+			WithParam("fragment_size", 300).
+			WithParam("highlight_search_text", true)
+		req, err := NewSearchOption(collName, 10, []entity.Vector{entity.FloatVector([]float32{0.1, 0.2})}).
+			WithANNSField("vector").
+			WithHighlighter(hl).
+			Request()
+		s.Require().NoError(err)
+
+		h := req.GetHighlighter()
+		s.Require().NotNil(h)
+		s.Equal(commonpb.HighlightType_Lexical, h.GetType())
+		params := entity.KvPairsMap(h.GetParams())
+		s.Equal(`["<b>"]`, params["pre_tags"])
+		s.Equal("300", params["fragment_size"])
+		s.Equal("true", params["highlight_search_text"])
+	})
+
+	s.Run("search highlighter semantic", func() {
+		hl := entity.NewSemanticHighlighter([]string{"query"}, []string{"text"}).
+			WithParam("threshold", 0.5)
+		req, err := NewSearchOption(collName, 10, []entity.Vector{entity.FloatVector([]float32{0.1, 0.2})}).
+			WithANNSField("vector").
+			WithHighlighter(hl).
+			Request()
+		s.Require().NoError(err)
+
+		h := req.GetHighlighter()
+		s.Require().NotNil(h)
+		s.Equal(commonpb.HighlightType_Semantic, h.GetType())
+		params := entity.KvPairsMap(h.GetParams())
+		s.Equal(`["query"]`, params["queries"])
+		s.Equal(`["text"]`, params["input_fields"])
+		s.Equal("0.5", params["threshold"])
+	})
+
+	s.Run("query default output fields and new params", func() {
+		req, err := NewQueryOption(collName).
+			WithFilter("id > 0").
+			WithTimezone("UTC").
+			WithIgnoreGrowing(true).
+			WithGroupByFields("category", "region").
+			Request()
+		s.Require().NoError(err)
+
+		// no default output fields are injected: empty stays empty so the
+		// server returns only the primary key (established SDK behavior)
+		s.Empty(req.GetOutputFields())
+		params := entity.KvPairsMap(req.GetQueryParams())
+		s.Equal("UTC", params[spTimezone])
+		s.Equal("true", params[spIgnoreGrowing])
+		s.Equal("category,region", params[spGroupByFields])
+	})
+
+	s.Run("query preserves explicit output fields", func() {
+		req, err := NewQueryOption(collName).
+			WithOutputFields("id", "name").
+			Request()
+		s.Require().NoError(err)
+		s.Equal([]string{"id", "name"}, req.GetOutputFields())
+	})
+}
+
 func (s *SearchOptionSuite) TestPlaceHolder() {
 	type testCase struct {
 		tag         string

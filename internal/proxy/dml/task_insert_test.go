@@ -781,8 +781,71 @@ func TestInsertTask_Function(t *testing.T) {
 		mock.Anything,
 	).Return(&collectionInfo{Schema: info}, nil)
 	task.MetaCache = cache
+	task.EnableWriteUsage()
 	err = task.PreExecute(ctx)
-	assert.NoError(t, err)
+	require.NoError(t, err)
+	assert.EqualValues(t, 2*len("sentence"), task.WriteBytes())
+}
+
+func TestInsertWriteRequestBytes(t *testing.T) {
+	schema := mustNewSchemaInfo(&schemapb.CollectionSchema{
+		Name: "metered",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{FieldID: 101, Name: "small", DataType: schemapb.DataType_Int8, Nullable: true},
+			{FieldID: 102, Name: common.MetaFieldName, DataType: schemapb.DataType_JSON, IsDynamic: true},
+		},
+		StructArrayFields: []*schemapb.StructArrayFieldSchema{{
+			FieldID: 103,
+			Name:    "items",
+			Fields: []*schemapb.FieldSchema{{
+				FieldID: 104, Name: "items[vec]", DataType: schemapb.DataType_ArrayOfVector,
+				ElementType: schemapb.DataType_FloatVector,
+				TypeParams:  []*commonpb.KeyValuePair{{Key: "dim", Value: "2"}},
+			}},
+		}},
+	})
+	json := []byte(`{"dynamic":"值"}`)
+	fields := []*schemapb.FieldData{
+		{
+			FieldName: "id",
+			Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+				Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{1, 2}}},
+			}},
+		},
+		{
+			FieldName: "small",
+			ValidData: []bool{true, false},
+			Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+				Data: &schemapb.ScalarField_IntData{IntData: &schemapb.IntArray{Data: []int32{7, 0}}},
+			}},
+		},
+		{
+			IsDynamic: true,
+			Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+				Data: &schemapb.ScalarField_JsonData{JsonData: &schemapb.JSONArray{Data: [][]byte{json, json}}},
+			}},
+		},
+		{
+			FieldName: "items",
+			Field: &schemapb.FieldData_StructArrays{StructArrays: &schemapb.StructArrayField{
+				Fields: []*schemapb.FieldData{{
+					FieldName: "vec",
+					Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
+						Data: &schemapb.VectorField_VectorArray{VectorArray: &schemapb.VectorArray{
+							Data: []*schemapb.VectorField{
+								{Data: &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: []float32{1, 2, 3, 4}}}},
+								{Data: &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: []float32{5, 6}}}},
+							},
+						}},
+					}},
+				}},
+			}},
+		},
+	}
+	bytes, err := writeRequestBytes(fields, schema)
+	require.NoError(t, err)
+	require.EqualValues(t, 2*8+1+2*len(json)+6*4, bytes)
 }
 
 func TestInsertTaskForSchemaMismatch(t *testing.T) {
@@ -840,76 +903,12 @@ func TestInsertTask_Namespace(t *testing.T) {
 	defer idAllocator.Close()
 	assert.NoError(t, err)
 
-	schemaWithNamespaceEnabled := &schemapb.CollectionSchema{
-		Name: "test",
-		Fields: []*schemapb.FieldSchema{
-			{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true, AutoID: true},
-			{FieldID: 101, Name: common.NamespaceFieldName, DataType: schemapb.DataType_VarChar, IsPartitionKey: true, TypeParams: []*commonpb.KeyValuePair{
-				{Key: common.MaxLengthKey, Value: "100"},
-			}},
-		},
-		EnableNamespace: true,
-	}
-
 	schemaWithNamespaceDisabled := &schemapb.CollectionSchema{
 		Name: "test",
 		Fields: []*schemapb.FieldSchema{
 			{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true, AutoID: true},
 		},
 	}
-
-	t.Run("test insert with namespace enabled", func(t *testing.T) {
-		cache.EXPECT().GetCollectionInfo(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Unset()
-		cache.EXPECT().GetCollectionSchema(mock.Anything, mock.Anything, mock.Anything).Unset()
-		cache.EXPECT().GetPartitionInfo(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Unset()
-		cache.EXPECT().GetCollectionInfo(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(&collectionInfo{
-			Schema: mustNewSchemaInfo(schemaWithNamespaceEnabled),
-		}, nil).Maybe()
-		cache.EXPECT().GetCollectionSchema(mock.Anything, mock.Anything, mock.Anything).Return(mustNewSchemaInfo(schemaWithNamespaceEnabled), nil).Maybe()
-		cache.EXPECT().GetPartitionInfo(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(&partitionInfo{
-			Name:                "p1",
-			PartitionID:         10,
-			CreatedTimestamp:    10001,
-			CreatedUtcTimestamp: 10002,
-		}, nil).Maybe()
-		namespace := "test"
-		it := InsertTask{
-			ctx: context.Background(),
-			insertMsg: &msgstream.InsertMsg{
-				InsertRequest: &msgpb.InsertRequest{
-					Base:           &commonpb.MsgBase{},
-					CollectionName: "test",
-					Namespace:      &namespace,
-					NumRows:        100,
-					Version:        msgpb.InsertDataVersion_ColumnBased,
-				},
-			},
-			baseTask:    baseTask{MetaCache: cache},
-			schema:      schemaWithNamespaceEnabled,
-			idAllocator: idAllocator,
-		}
-		require.NoError(t, it.PreExecute(context.Background()))
-		require.NotEmpty(t, it.insertMsg.FieldsData)
-		it.vChannels = []string{"p_0v0"}
-		err := it.Execute(context.Background())
-		require.ErrorContains(t, err, "namespace")
-
-		// namespace data is not set
-		it = InsertTask{
-			ctx: context.Background(),
-			insertMsg: &msgstream.InsertMsg{
-				InsertRequest: &msgpb.InsertRequest{
-					CollectionName: "test",
-					NumRows:        100,
-					Version:        msgpb.InsertDataVersion_ColumnBased,
-				},
-			},
-			idAllocator: idAllocator,
-			baseTask:    baseTask{MetaCache: cache},
-		}
-		err = it.PreExecute(context.Background())
-		assert.Error(t, err)
-	})
 
 	t.Run("test insert with namespace disabled", func(t *testing.T) {
 		cache.EXPECT().GetCollectionInfo(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Unset()
@@ -984,28 +983,4 @@ func TestInsertExecuteProducesV2(t *testing.T) {
 	defer appendPatch.UnPatch()
 	require.NoError(t, task.Execute(t.Context()))
 	require.Equal(t, 1, calls)
-}
-
-func TestInsertNamespaceRejectedBeforePacking(t *testing.T) {
-	for _, kind := range []string{"request", "collection"} {
-		t.Run(kind, func(t *testing.T) {
-			source, result := newIdempotentRepackInsertMsg(1)
-			schema := upsertPackingSchema()
-			namespace := "tenant"
-			if kind == "request" {
-				source.Namespace = &namespace
-			} else {
-				schema.EnableNamespace = true
-			}
-			task := &InsertTask{ctx: t.Context(), insertMsg: source, result: result, schema: schema, collectionID: 100, vChannels: []string{"p_100v0"}}
-			calls := 0
-			patch := mockey.Mock(repackInsertMessages).To(func(context.Context, Cache, []string, *msgstream.InsertMsg, *schemapb.IDs, *schemapb.FieldData, *schemapb.CollectionSchema, int32, *message.CipherConfig, message.IdempotencyKey) ([]message.MutableMessage, error) {
-				calls++
-				return nil, nil
-			}).Build()
-			defer patch.UnPatch()
-			require.ErrorContains(t, task.Execute(t.Context()), "namespace")
-			require.Zero(t, calls)
-		})
-	}
 }

@@ -83,6 +83,11 @@ func (s *shardViewQueryClient) searchWithReplicaSelection(ctx context.Context, r
 					if err := merr.Error(response.GetLegacyResults().GetStatus()); err != nil {
 						return err
 					}
+					if req.Req.GetCollectSearchReadUsage() {
+						if err := stage.mergeReadUsage(node, response.GetLegacyResults()); err != nil {
+							return err
+						}
+					}
 					stage.mergeFeatures(node, response)
 					mu.Lock()
 					responses = append(responses, response)
@@ -138,7 +143,7 @@ func (s *shardViewQueryClient) queryWithReplicaSelection(ctx context.Context, re
 					if err := merr.Error(response.GetLegacyResults().GetStatus()); err != nil {
 						return err
 					}
-					if !isEmptySuccessfulQueryResponse(response) {
+					if req.Req.GetCollectQueryReadUsage() || !isEmptySuccessfulQueryResponse(response) {
 						mu.Lock()
 						responses = append(responses, workerReply{node, response})
 						mu.Unlock()

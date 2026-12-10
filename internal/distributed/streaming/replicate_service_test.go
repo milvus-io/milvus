@@ -817,6 +817,7 @@ func newReplicateService(t *testing.T, c *mock_client.MockClient, h *mock_handle
 	h.EXPECT().CreateProducer(mock.Anything, mock.Anything).Return(p, nil).Maybe()
 	return &replicateService{
 		walAccesserImpl: &walAccesserImpl{
+			ctx:                  t.Context(),
 			lifetime:             typeutil.NewLifetime(),
 			clusterID:            "by-dev",
 			streamingCoordClient: c,
@@ -1255,7 +1256,7 @@ func TestReplicateServiceControlChannel(t *testing.T) {
 			"by-dev", replicateConfig,
 		), nil)
 		rs := newReplicateService(t, c, h)
-		defer mockey.Mock((*cchannel.Loader).Get).Return("by-dev-rootcoord-dml_0_vcchan", nil).Build().UnPatch()
+		defer mockey.Mock(cchannel.Get).Return("by-dev-rootcoord-dml_0_vcchan", nil).Build().UnPatch()
 
 		// Create a non-broadcast message on the control channel
 		// primary-rootcoord-dml_0_vcchan maps to by-dev-rootcoord-dml_0_vcchan
@@ -1277,7 +1278,7 @@ func TestReplicateServiceControlChannel(t *testing.T) {
 		), nil)
 		// Return a different pchannel than expected
 		rs := newReplicateService(t, c, h)
-		defer mockey.Mock((*cchannel.Loader).Get).Return("by-dev-rootcoord-dml_99_vcchan", nil).Build().UnPatch()
+		defer mockey.Mock(cchannel.Get).Return("by-dev-rootcoord-dml_99_vcchan", nil).Build().UnPatch()
 
 		replicateMsgs := createReplicateControlChannelMessages()
 		_, err := rs.Append(context.Background(), replicateMsgs[0])
@@ -1295,7 +1296,7 @@ func TestReplicateServiceControlChannel(t *testing.T) {
 			"by-dev", replicateConfig,
 		), nil)
 		rs := newReplicateService(t, c, h)
-		defer mockey.Mock((*cchannel.Loader).Get).Return("", errors.New("catalog unavailable")).Build().UnPatch()
+		defer mockey.Mock(cchannel.Get).Return("", errors.New("catalog unavailable")).Build().UnPatch()
 
 		replicateMsgs := createReplicateControlChannelMessages()
 		_, err := rs.Append(context.Background(), replicateMsgs[0])

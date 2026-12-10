@@ -32,7 +32,7 @@ func TestLegacyFloatGroupMergeUsesWorkerIdentity(t *testing.T) {
 	id := qviews.ShardID{ReplicaID: 1, VChannel: "test"}
 	plan := ShardPlan{ShardID: id, Mvcc: &viewpb.QueryPlanMVCC{}}
 	req := &LegacyQueryRequest{StableGroupOrder: true, Req: &internalpb.RetrieveRequest{
-		GroupByFieldIds: []int64{100}, Aggregates: []*planpb.Aggregate{{Op: planpb.AggregateOp_sum, FieldId: 101}},
+		CollectQueryReadUsage: true, GroupByFieldIds: []int64{100}, Aggregates: []*planpb.Aggregate{{Op: planpb.AggregateOp_sum, FieldId: 101}},
 	}, Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
 		{FieldID: 100, Name: "group", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}, {FieldID: 101, Name: "value", DataType: schemapb.DataType_Double},
 	}}}
@@ -43,11 +43,17 @@ func TestLegacyFloatGroupMergeUsesWorkerIdentity(t *testing.T) {
 		for _, i := range arrival {
 			sums := &schemapb.FieldData{FieldId: 101, Type: schemapb.DataType_Double, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_DoubleData{DoubleData: &schemapb.DoubleArray{Data: totals[i : i+1]}}}}}
 			resp := &viewpb.QueryOnViewResponse{LegacyResults: &internalpb.RetrieveResults{Status: merr.Success(), FieldsData: []*schemapb.FieldData{shardTestField(100, 1), sums}}}
+			resp.LegacyResults.CostAggregation = &internalpb.CostAggregation{QueryReadUsage: &internalpb.QueryReadUsage{
+				DataBytes: uint64(i + 1), ValidityBits: map[int64]uint64{101: 3},
+			}}
 			require.NoError(t, shardReq.addWorker(id, qviews.NewQueryNode(int64(i)), resp))
 		}
 		r, err := c.Reduce(t.Context(), req, []ShardPlan{plan})
 		require.NoError(t, err)
 		require.Len(t, r, 1)
+		usage := r[0].GetCostAggregation().GetQueryReadUsage()
+		require.EqualValues(t, 6, usage.GetDataBytes())
+		require.EqualValues(t, 9, usage.GetValidityBits()[101])
 		require.Equal(t, []float64{1}, r[0].GetFieldsData()[1].GetScalars().GetDoubleData().GetData())
 	}
 }
@@ -58,12 +64,15 @@ func TestLegacyShardQueryReduction(t *testing.T) {
 	id := qviews.ShardID{VChannel: "p_1v0", ReplicaID: 1}
 	plan := ShardPlan{ShardID: id, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 100, TransformingTimetick: 90}}
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}, {FieldID: 101, Name: "value", DataType: schemapb.DataType_Int64}}}
-	req := &LegacyQueryRequest{Req: &internalpb.RetrieveRequest{Limit: 10, OutputFieldsId: []int64{101}}, Schema: schema}
+	req := &LegacyQueryRequest{Req: &internalpb.RetrieveRequest{Limit: 10, OutputFieldsId: []int64{101}, CollectQueryReadUsage: true}, Schema: schema}
 	collector := newLegacyQueryCollector()
-	for _, input := range []*internalpb.RetrieveResults{
+	for i, input := range []*internalpb.RetrieveResults{
 		{Status: merr.Success(), Ids: shardTestIDs(1, 2), FieldsData: []*schemapb.FieldData{shardTestField(1, 10, 10), shardTestField(101, 11, 22)}, AllRetrieveCount: 2, ScannedTotalBytes: 4, CostAggregation: &internalpb.CostAggregation{ResponseTime: 10, TotalRelatedDataSize: 20}},
 		{Status: merr.Success(), Ids: shardTestIDs(1, 3), FieldsData: []*schemapb.FieldData{shardTestField(1, 20, 20), shardTestField(101, 99, 33)}, AllRetrieveCount: 2, ScannedTotalBytes: 6, HasMoreResult: true, CostAggregation: &internalpb.CostAggregation{ResponseTime: 5, TotalRelatedDataSize: 30}},
 	} {
+		input.CostAggregation.QueryReadUsage = &internalpb.QueryReadUsage{
+			DataBytes: uint64(i+1) * 10, ValidityBits: map[int64]uint64{101: 3},
+		}
 		require.NoError(t, collector.Add(id, &viewpb.QueryOnViewResponse{LegacyResults: input}))
 	}
 	results, err := collector.Reduce(t.Context(), req, []ShardPlan{plan})
@@ -75,6 +84,8 @@ func TestLegacyShardQueryReduction(t *testing.T) {
 	require.EqualValues(t, 4, result.AllRetrieveCount)
 	require.EqualValues(t, 10, result.ScannedTotalBytes)
 	require.EqualValues(t, 50, result.CostAggregation.TotalRelatedDataSize)
+	require.EqualValues(t, 30, result.CostAggregation.GetQueryReadUsage().GetDataBytes())
+	require.EqualValues(t, 6, result.CostAggregation.GetQueryReadUsage().GetValidityBits()[101])
 	require.True(t, result.HasMoreResult)
 	require.EqualValues(t, 100, result.MvccTimestamp)
 	collector.ResetShard(id)
@@ -85,6 +96,22 @@ func TestLegacyShardQueryReduction(t *testing.T) {
 	require.Empty(t, results[0].GetFieldsData())
 	require.Zero(t, results[0].GetAllRetrieveCount())
 	require.EqualValues(t, 100, results[0].GetMvccTimestamp())
+}
+
+func TestMeteredQueryRequiresWorkerUsage(t *testing.T) {
+	id := qviews.ShardID{VChannel: "p_1v0", ReplicaID: 1}
+	plans := []ShardPlan{{ShardID: id}}
+	request := &LegacyQueryRequest{Req: &internalpb.RetrieveRequest{CollectQueryReadUsage: true}}
+	collector := newLegacyQueryCollector()
+	empty, err := collector.Reduce(t.Context(), request, plans)
+	require.NoError(t, err)
+	require.NotNil(t, empty[0].GetCostAggregation().GetQueryReadUsage())
+	require.Zero(t, empty[0].GetCostAggregation().GetQueryReadUsage().GetDataBytes())
+
+	response := &viewpb.QueryOnViewResponse{LegacyResults: &internalpb.RetrieveResults{Status: merr.Success()}}
+	require.NoError(t, collector.Add(id, response))
+	_, err = collector.Reduce(t.Context(), request, plans)
+	require.ErrorContains(t, err, "query execution did not report read usage")
 }
 
 func TestLegacyShardSearchReduction(t *testing.T) {

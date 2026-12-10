@@ -318,7 +318,7 @@ func storedRootStructSubFieldName(structName string, fieldName string) string {
 }
 
 func isReservedStructFieldName(fieldName string) bool {
-	return funcutil.SliceContain([]string{common.RowIDFieldName, common.TimeStampFieldName, common.MetaFieldName, common.NamespaceFieldName, common.VirtualPKFieldName}, fieldName)
+	return funcutil.SliceContain([]string{common.RowIDFieldName, common.TimeStampFieldName, common.MetaFieldName, common.VirtualPKFieldName}, fieldName)
 }
 
 func validateAddedStructFieldName(fieldName string) error {

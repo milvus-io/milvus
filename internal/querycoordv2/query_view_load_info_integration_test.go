@@ -68,7 +68,6 @@ func TestQueryViewLoadInfoInitializationAndRecovery(t *testing.T) {
 			s.mixCoord = &loadInfoIndexSourceForTest{}
 		}
 		require.NoError(t, s.initMeta())
-		require.Empty(t, s.meta.GetAll(ctx))
 		// QueryView runtime owns load recovery; initMeta only restores resource groups.
 		deps := newDefaultQViewsRuntimeDependencies(storage, queryview.NewQueryViewCatalog(storage, "coord"), client, nil, s.mixCoord)
 		require.Equal(t, []string{"p1", "p2"}, deps.pchannels)
@@ -162,7 +161,7 @@ func TestReconcileSchemaVersionProvider(t *testing.T) {
 					ID: collectionID, State: state, Schema: &schemapb.CollectionSchema{Version: tc.published},
 				})
 			}
-			collections := meta.NewCollectionManager(nil, store)
+			collections := meta.NewCollectionManager(store)
 			var steps []string
 			patch := mockey.Mock(broadcast.GetPendingSchemaTarget).To(func(id int64) (*broadcaster.SchemaTarget, error) {
 				require.Equal(t, collectionID, id)

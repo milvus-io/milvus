@@ -34,8 +34,8 @@ Explore is a separate layout: local temporary manifests live under
   listed in `InternalStorageRootSegments`. The manifest pointers are meta kv
   keys under `pkindex-meta/manifest/`, built by
   `internal/datacoord/pkindex/manifest`. A flush also reads the streaming
-  coordinator key `streamingcoord-meta/pchannel/<pchannel>`, built by
-  `BuildPChannelInfoPath` in `internal/metastore/kv/streamingcoord`.
+  coordinator key `streamingcoord-meta/wal-topology/<pchannel>`, built by
+  `TopologyKey` in `internal/metastore/kv/streamingcoord`.
 - Readers consume the complete key recorded in metadata or the manifest.
   They must not prepend another root.
 - Some API fields describe relative file names rather than complete keys.
@@ -364,6 +364,11 @@ owns bundle layouts, credentials and relocation.
   empty inventory); non-external Restore retains manifest index fallback when
   Avro IndexFiles is empty and ManifestHasIndex is not false. Missing
   references/read failures fail closed; they do not enable LIST fallback.
+- External Collection Restore also uses the pinned inventory. Before normalization,
+  it excludes native references carrying a valid URI scheme and preserves them
+  in the copied manifest. The manifest object and snapshot-selected indexes still
+  copy. This is reference provenance, not a bucket-equality test; no directory walk
+  supplies additional objects.
 - Validate raw external URI ownership before key deduplication. Destination
   keys remain literal. Per-segment source/destination conflicts fail before that
   segment writes; there is no task/job-wide preparation barrier.
