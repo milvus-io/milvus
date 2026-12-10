@@ -536,6 +536,27 @@ message ImportFile {
   // Mutually exclusive with paths. Empty legacy paths make old consumers fail
   // closed instead of importing rows without the snapshot's L0 deletes.
   SnapshotImportSource snapshot_source = 5;
+  // Set on every file of a Lance import once DataCoord has split the dataset. A
+  // job starts with one file without it, the dataset directory in paths, which
+  // no task may read. Mutually exclusive with paths, so that code that reads
+  // paths cannot take a range for the whole dataset, and a DataNode that does not
+  // know this field finds no file and fails.
+  LanceImportSource lance_source = 6;
+}
+
+// LanceImportSource is the part of a Lance dataset that one import file reads.
+// DataCoord explores the pinned version once per job and splits its rows over
+// the job's import files.
+message LanceImportSource {
+  // The dataset directory.
+  string dataset_path = 1;
+  // The manifest explore wrote, which lists the fragments of the version.
+  string explore_manifest_path = 2;
+  // The rows [row_begin, row_end) of the version, without its deleted rows,
+  // numbered through the fragments of that list in the order of their paths. Both
+  // are 0 when the version has no row.
+  int64 row_begin = 3;
+  int64 row_end = 4;
 }
 
 // ImportVersion is the single execution-version number shared by the internal

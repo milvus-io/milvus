@@ -55,6 +55,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/externalspec/specutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/stage"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // ExternalReaderContext carries per-collection context needed by the FFI
@@ -175,6 +176,62 @@ func NewFFIPackedReaderWithFragments(
 		})
 }
 
+// FindFragmentColumns returns which of columns the fragment's file has, as a
+// set of names. It opens the file's own schema and reads no data. A reader
+// opened with a column the file lacks fails, so a caller whose columns are
+// optional asks here first.
+func FindFragmentColumns(
+	ctx context.Context,
+	columns []string,
+	format string,
+	fragment Fragment,
+	storageConfig *indexpb.StorageConfig,
+	extfs ExternalSpecContext,
+) (typeutil.Set[string], error) {
+	found := typeutil.NewSet[string]()
+	if len(columns) == 0 {
+		return found, nil
+	}
+	if storageConfig == nil {
+		return nil, merr.WrapErrServiceInternalMsg("storageConfig is required")
+	}
+	readerFragments, err := resolveFFIReaderFragments([]Fragment{fragment}, storageConfig, extfs)
+	if err != nil {
+		return nil, err
+	}
+	cColumnGroups, err := createColumnGroups(columns, format, readerFragments)
+	if err != nil {
+		return nil, err
+	}
+	defer C.loon_column_groups_destroy(cColumnGroups)
+	cStorageConfig, cleanupStorageConfig := newCStorageConfig(storageConfig)
+	defer cleanupStorageConfig()
+	cExternalSource, cExternalSpec, cleanupExternalContext, err := newCExternalContext(extfs.Source, extfs.Spec)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanupExternalContext()
+
+	exists := make([]C.bool, len(columns))
+	// Opening the file blocks on storage, so it shares the budget of the other
+	// blocking metadata calls.
+	if err := acquireManifestFFI(ctx); err != nil {
+		return nil, err
+	}
+	status := C.FindFFIFileColumns(cColumnGroups, cStorageConfig, C.int64_t(extfs.CollectionID),
+		cExternalSource, cExternalSpec, &exists[0])
+	releaseManifestFFI()
+	if err := ConsumeCStatusIntoError(&status); err != nil {
+		return nil, merr.Wrapf(err, "find the columns of %s", fragment.FilePath)
+	}
+	for i, column := range columns {
+		if exists[i] {
+			found.Insert(column)
+		}
+	}
+	return found, nil
+}
+
 type ffiReaderOpenFunc func(
 	cSchema *C.struct_ArrowSchema,
 	cNeededColumnArray **C.char,
@@ -197,10 +254,15 @@ func openFFIPackedReader(
 	extfs ExternalSpecContext,
 	open ffiReaderOpenFunc,
 ) (*FFIPackedReader, error) {
-	var cas cdata.CArrowSchema
-	cdata.ExportArrowSchema(schema, &cas)
-	cSchema := (*C.struct_ArrowSchema)(unsafe.Pointer(&cas))
-	defer cdata.ReleaseCArrowSchema(&cas)
+	// A nil schema makes milvus-storage take each column's type from the source
+	// format, and the stream below then reports those native types.
+	var cSchema *C.struct_ArrowSchema
+	if schema != nil {
+		var cas cdata.CArrowSchema
+		cdata.ExportArrowSchema(schema, &cas)
+		cSchema = (*C.struct_ArrowSchema)(unsafe.Pointer(&cas))
+		defer cdata.ReleaseCArrowSchema(&cas)
+	}
 
 	var cPackedReader C.CFFIPackedReader
 
@@ -253,6 +315,11 @@ func openFFIPackedReader(
 		return nil, merr.WrapErrStorage(err, "failed to import record reader")
 	}
 
+	if schema == nil {
+		// Without a requested schema, the stream's own schema describes the
+		// records, so Schema() stays non-nil.
+		schema = recordReader.schema
+	}
 	return &FFIPackedReader{
 		cPackedReader: cPackedReader,
 		recordReader:  recordReader,

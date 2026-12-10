@@ -97,6 +97,8 @@ func importFileTypeFeature(t importutilv2.FileType) (featureusage.Feature, bool)
 		return featureusage.FeatureImportParquet, true
 	case importutilv2.FileTypeCsv:
 		return featureusage.FeatureImportCSV, true
+	case importutilv2.FileTypeLance:
+		return featureusage.FeatureImportLance, true
 	default:
 		return 0, false
 	}

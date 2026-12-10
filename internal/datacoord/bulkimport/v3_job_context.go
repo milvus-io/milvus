@@ -88,8 +88,9 @@ var importV3StageOfState = map[internalpb.ImportJobState]string{
 
 // ImportV3JobTransitTo is the single writer of the V3 job state. It persists the
 // transition, then records the latency of the state being left. Every call site
-// is responsible for taking a legal edge. The DDL callbacks are shared with
-// ImportV2 (CommitImport / UpdateImport acks), so they keep their own writes.
+// is responsible for taking a legal edge. The DDL callbacks (CommitImport /
+// UpdateImport acks) and the split of a Lance dataset are shared with ImportV2, so
+// they keep their own writes.
 func ImportV3JobTransitTo(
 	ctx context.Context,
 	importMeta ImportMeta,

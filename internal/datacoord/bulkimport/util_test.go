@@ -2009,13 +2009,12 @@ func TestValidateImportFilePaths(t *testing.T) {
 		// write it, so a caller directory of that name must pass.
 		{"remote root, cache-named dir", "files", "files/cache/mine.json", nil, false, "remote"},
 
-		// Explore planning manifests are written at the local root, and at the
-		// bucket root outside minio.rootPath on remote storage -- so the segment
-		// is denied under the root only when the storage type is local.
+		// Lance import writes its explore manifests under the root on every storage
+		// type, external collection refresh only under a local one.
 		{"local root, explore temp dir", "/var/lib/milvus/data", "/var/lib/milvus/data/__explore_temp__/coord_1/attempt_1/manifest.json", nil, true, "local"},
-		{"remote root, explore-named dir", "files", "files/__explore_temp__/mine.json", nil, false, "remote"},
-		// On remote storage the manifests themselves live at the bucket root,
-		// outside minio.rootPath, so no root-anchored entry reaches them.
+		{"remote root, lance explore manifests", "files", "files/__explore_temp__/import_1/attempt/mine.json", nil, true, "remote"},
+		// On remote storage the manifests of external collection refresh live at the
+		// bucket root, outside minio.rootPath, so no root-anchored entry reaches them.
 		{"remote root, explore temp at bucket root", "files", "__explore_temp__/coord_1/attempt_1/milvus-table-explore.json", nil, true, "remote"},
 
 		// External refresh task results are root-anchored on both storage types.

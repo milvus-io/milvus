@@ -97,7 +97,7 @@ func IsTerminalImportV3Err(err error) bool {
 	}
 	// The producer already classified this as retryable; a storage wrapper must
 	// not turn it terminal.
-	if errors.Is(err, packed.ErrLoonTransient) {
+	if errors.Is(err, packed.ErrLoonTransient) || merr.IsTransientSegcoreErr(err) {
 		return false
 	}
 	// ID exhaustion is recoverable: DataCoord's prepareRetry re-derives the

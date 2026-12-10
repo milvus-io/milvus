@@ -217,7 +217,7 @@ func (t *ImportTask) Execute() []*conc.Future[any] {
 			mlog.Warn(t.ctx, "do import failed", WrapLogFields(t, mlog.String("file", file.String()), mlog.Err(err))...)
 			return outputs.failFile(file, err)
 		}
-		mlog.Info(t.ctx, "import file done", WrapLogFields(t, mlog.Strings("files", file.GetPaths()),
+		mlog.Info(t.ctx, "import file done", WrapLogFields(t, mlog.String("file", file.String()),
 			mlog.Duration("dur", time.Since(start)))...)
 		return nil
 	}

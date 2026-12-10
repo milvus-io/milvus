@@ -26,6 +26,7 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
@@ -260,6 +261,46 @@ func TestOption_GetCSVSep(t *testing.T) {
 		_, err = GetCSVSep(options)
 		assert.Error(t, err)
 	}
+}
+
+func TestOption_GetLanceVersion(t *testing.T) {
+	_, err := GetLanceVersion(Options{})
+	assert.ErrorIs(t, err, merr.ErrImportFailed)
+	_, err = GetLanceVersion(Options{{Key: LanceVersion, Value: ""}})
+	assert.ErrorIs(t, err, merr.ErrImportFailed)
+	for _, bad := range []string{"0", "abc", "-1", "1.5", "9223372036854775808"} {
+		_, err = GetLanceVersion(Options{{Key: LanceVersion, Value: bad}})
+		assert.ErrorIs(t, err, merr.ErrImportFailed, bad)
+	}
+	v, err := GetLanceVersion(Options{{Key: LanceVersion, Value: "3"}})
+	assert.NoError(t, err)
+	assert.Equal(t, uint64(3), v)
+}
+
+func TestValidateLanceImportFiles(t *testing.T) {
+	files := func(paths ...string) []*internalpb.ImportFile {
+		out := make([]*internalpb.ImportFile, 0, len(paths))
+		for _, p := range paths {
+			out = append(out, &internalpb.ImportFile{Paths: []string{p}})
+		}
+		return out
+	}
+	for _, ok := range [][]*internalpb.ImportFile{
+		nil,
+		files("data/ds.lance"),
+		files("data/ds.lance/"),
+		files("a.parquet", "b.parquet", "c.json"),
+	} {
+		assert.NoError(t, ValidateLanceImportFiles(ok))
+	}
+	for _, bad := range [][]*internalpb.ImportFile{
+		files("a.lance", "b.lance"),
+		files("a.parquet", "b.lance/"),
+	} {
+		assert.ErrorIs(t, ValidateLanceImportFiles(bad), merr.ErrImportFailed)
+	}
+	// A file of an unknown type is reported as such.
+	assert.Error(t, ValidateLanceImportFiles(files("a.parquet", "b.unknown")))
 }
 
 func TestOption_GetCSVNullKey(t *testing.T) {

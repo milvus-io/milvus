@@ -30,6 +30,8 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	storage "github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/importutilv2/lance"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
@@ -47,6 +49,10 @@ const (
 
 	// CSVNullKey specifies the null key used when importing CSV files.
 	CSVNullKey = "nullkey"
+
+	// LanceVersion specifies the fixed Lance dataset version (snapshot) to import.
+	// Lance versions are 1-based; the option is required and has no "latest" default.
+	LanceVersion = "lance_version"
 )
 
 // AutoCommitKey is the option key for enabling/disabling auto-commit of import jobs.
@@ -569,6 +575,79 @@ func GetCSVSep(options Options) (rune, error) {
 		return 0, merr.WrapErrImportFailedMsg("unsupported csv separator: %s", sep)
 	}
 	return []rune(sep)[0], nil
+}
+
+func GetLanceVersion(options Options) (uint64, error) {
+	v, err := funcutil.GetAttrByKeyFromRepeatedKV(LanceVersion, options)
+	if err != nil || len(v) == 0 {
+		return 0, merr.WrapErrImportFailedMsg("lance import requires the option %s, the dataset version to read", LanceVersion)
+	}
+	ver, err := strconv.ParseUint(v, 10, 64)
+	if err != nil || ver == 0 || ver > math.MaxInt64 {
+		return 0, merr.WrapErrImportFailedMsg("invalid %s '%s': it must be a positive integer", LanceVersion, v)
+	}
+	return ver, nil
+}
+
+// ValidateFileTypeOptions checks the options a file type requires. Proxy calls
+// it for every import file, so a bad request fails synchronously instead of
+// creating a job that can only fail, and the reader checks it again.
+func ValidateFileTypeOptions(fileType FileType, options Options) error {
+	if fileType == FileTypeLance {
+		_, err := GetLanceVersion(options)
+		return err
+	}
+	return nil
+}
+
+// IsLanceUnsplit reports whether files is the one dataset directory of a Lance
+// job that DataCoord has not split into import files yet. No task may read it.
+func IsLanceUnsplit(files []*internalpb.ImportFile, options Options) bool {
+	if len(files) != 1 || files[0].GetLanceSource() != nil || IsBackup(options) || IsL0Import(options) {
+		return false
+	}
+	fileType, err := GetFileType(files[0])
+	return err == nil && fileType == FileTypeLance
+}
+
+// ValidateLanceImportFiles checks that a job with a Lance dataset imports
+// nothing else. lance_version is a job option, so a second dataset in the job
+// would be read at the same version number of an unrelated history.
+func ValidateLanceImportFiles(files []*internalpb.ImportFile) error {
+	if len(files) <= 1 {
+		return nil
+	}
+	for _, file := range files {
+		fileType, err := GetFileType(file)
+		if err != nil {
+			return err
+		}
+		if fileType == FileTypeLance {
+			return merr.WrapErrImportFailedMsg(
+				"a job imports exactly one Lance dataset, because lance_version applies to the whole job, "+
+					"but the request has %d import files", len(files))
+		}
+	}
+	return nil
+}
+
+// LanceExternalSource returns the external bucket a Lance dataset is read
+// from, given by the storage.* options, or nil when the dataset is in
+// Milvus's storage.
+func LanceExternalSource(options Options) (*lance.ExternalSource, error) {
+	source, err := GetSourceStorageConfig(options)
+	if err != nil || source == nil {
+		return nil, err
+	}
+	return &lance.ExternalSource{
+		Endpoint:        source.Endpoint,
+		Bucket:          source.Bucket,
+		AccessKeyID:     source.AccessKeyID,
+		SecretAccessKey: source.SecretAccessKey,
+		Region:          source.Region,
+		UseSSL:          source.UseSSL,
+		UseVirtualHost:  source.UseVirtualHost,
+	}, nil
 }
 
 func GetCSVNullKey(options Options) (string, error) {
