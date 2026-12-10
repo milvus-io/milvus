@@ -262,7 +262,7 @@ func TestAssignmentLaterPartitionFailuresCanRetryWithoutDoubleCharge(t *testing.
 				state := resource.Resource().SegmentStatsManager().GetStatsOfSegment(segments[index].GetSegmentID())
 				require.EqualValues(t, 5, state.Modified.Rows)
 				require.EqualValues(t, 50, state.Modified.BinarySize)
-				require.EqualValues(t, 100, state.RuntimeFlushSize)
+				require.EqualValues(t, 50, state.RuntimeFlushSize)
 			}
 		})
 	}

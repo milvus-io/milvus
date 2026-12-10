@@ -2,6 +2,7 @@ package l0materializer
 
 import (
 	"context"
+	"io"
 	"testing"
 
 	"github.com/bytedance/mockey"
@@ -18,6 +19,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -32,10 +34,9 @@ func TestWALMaterializerRegistrationErrors(t *testing.T) {
 		name    string
 		err     error
 		ignored bool
-		poison  bool
 	}{
 		{name: "channel retired", err: merr.WrapErrChannelNotFound("v1"), ignored: true},
-		{name: "WAL migrated", err: merr.WrapErrChannelMisrouted("v1"), poison: true},
+		{name: "WAL migrated", err: merr.WrapErrChannelMisrouted("v1")},
 		{name: "no available assignment", err: merr.WrapErrChannelNotAvailable("v1")},
 		{name: "RPC timeout", err: context.DeadlineExceeded},
 	} {
@@ -78,27 +79,6 @@ func TestWALMaterializerRegistrationErrors(t *testing.T) {
 			case tc.ignored:
 				require.NoError(t, err)
 				require.Equal(t, uint64(110), m.MaterializedTimeTick())
-			case tc.poison:
-				require.ErrorIs(t, err, merr.ErrChannelMisrouted)
-				require.False(t, errors.Is(err, nodescheduler.ErrDelay))
-				require.Zero(t, m.MaterializedTimeTick())
-				require.Zero(t, updates)
-				for _, root := range roots {
-					require.True(t, root.IsPoisoned())
-				}
-				require.Empty(t, m.pending)
-				require.Zero(t, m.pendingBytes)
-				require.Nil(t, m.task)
-				future := tracker.Track(walDelete(140))
-				h := future.Clone()
-				m.ObserveMessage(context.Background(), h)
-				h.Release()
-				require.True(t, future.IsPoisoned())
-				future.Release()
-				m.RequestPersistThrough(200)
-				require.Len(t, tasks, 1)
-				require.ErrorIs(t, tasks[0].Execute(context.Background()), merr.ErrChannelMisrouted)
-				require.Equal(t, 1, registrations, "terminal task cannot write again")
 			default:
 				require.True(t, errors.Is(err, nodescheduler.ErrDelay))
 				require.Zero(t, m.MaterializedTimeTick())
@@ -113,23 +93,35 @@ func TestWALMaterializerRegistrationErrors(t *testing.T) {
 			for _, root := range roots {
 				root.Release()
 			}
-			if tc.poison {
-				require.Zero(t, tracker.CompletedPoint().TimeTick)
-				// Poison belongs to the old consumer; replay by a new owner succeeds.
-				outputErr = nil
-				restored := NewWALMaterializer(config)
-				replay := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
-				walObserve(restored, replay, walDelete(100))
-				walObserve(restored, replay, walFlush(110))
-				require.NoError(t, tasks[len(tasks)-1].Execute(context.Background()))
-				require.Equal(t, uint64(110), replay.CompletedPoint().TimeTick)
-			} else {
-				require.Equal(t, uint64(110), tracker.CompletedPoint().TimeTick)
-				outputErr = nil
-				require.Len(t, tasks, 2)
-				require.NoError(t, tasks[1].Execute(context.Background()))
-				require.Equal(t, uint64(130), tracker.CompletedPoint().TimeTick)
-			}
+			require.Equal(t, uint64(110), tracker.CompletedPoint().TimeTick)
+			outputErr = nil
+			require.Len(t, tasks, 2)
+			require.NoError(t, tasks[1].Execute(context.Background()))
+			require.Equal(t, uint64(130), tracker.CompletedPoint().TimeTick)
 		})
 	}
+}
+
+func TestWALMaterializerUnreadableEntryPoisonsPendingHandles(t *testing.T) {
+	m, tasks, _ := testWALMaterializer(t, 0, 1<<20)
+	tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
+	var roots []message.OwnedImmutableMessage
+	for _, msg := range []message.ImmutableMessage{walDelete(100), walFlush(110), walDelete(120)} {
+		owner := tracker.Track(msg)
+		roots = append(roots, owner)
+		h := owner.Clone()
+		require.NoError(t, m.ObserveMessage(t.Context(), h))
+		h.Release()
+	}
+	require.Len(t, *tasks, 1)
+	defer mockey.Mock(messageutil.ReadTransformLogEntry).Return(nil, io.ErrUnexpectedEOF).Build().UnPatch()
+	task := (*tasks)[0]
+	require.ErrorIs(t, task.Execute(t.Context()), io.ErrUnexpectedEOF)
+	require.ErrorIs(t, task.Execute(t.Context()), io.ErrUnexpectedEOF)
+	for _, root := range roots {
+		require.True(t, root.IsPoisoned())
+		root.Release()
+	}
+	require.Zero(t, tracker.CompletedPoint().TimeTick)
+	require.Zero(t, m.MaterializedTimeTick())
 }

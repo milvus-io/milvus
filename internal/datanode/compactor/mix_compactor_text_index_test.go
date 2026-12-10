@@ -350,7 +350,6 @@ func TestMixCompaction_Compact_InlineTextIndex(t *testing.T) {
 	mergeOut := []*datapb.CompactionSegment{
 		{SegmentID: 1, NumOfRows: 100, IsSorted: true},                            // build
 		{SegmentID: 2, NumOfRows: 0, IsSorted: true},                              // skip: empty
-		{SegmentID: 3, NumOfRows: 200, IsSortedByNamespace: true},                 // build
 		{SegmentID: 4, NumOfRows: 50},                                             // skip: unsorted interim output
 		{SegmentID: 5, NumOfRows: 300, IsSorted: true, Manifest: "orig-manifest"}, // build + V3 manifest
 	}
@@ -420,10 +419,9 @@ func TestMixCompaction_Compact_InlineTextIndex(t *testing.T) {
 	for _, s := range result.GetSegments() {
 		byID[s.GetSegmentID()] = s
 	}
-	require.Len(t, byID, 5)
+	require.Len(t, byID, 4)
 	assert.Len(t, byID[1].GetTextStatsLogs(), 1, "sorted output gets inline text index")
 	assert.Nil(t, byID[2].GetTextStatsLogs(), "empty output skipped")
-	assert.Len(t, byID[3].GetTextStatsLogs(), 1, "sorted-by-namespace output gets inline text index")
 	assert.Nil(t, byID[4].GetTextStatsLogs(), "unsorted interim output skipped")
 	assert.Len(t, byID[5].GetTextStatsLogs(), 1, "V3 sorted output gets inline text index")
 	assert.Equal(t, "new-manifest", byID[5].GetManifest(), "V3 manifest rewritten")

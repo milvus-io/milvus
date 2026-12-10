@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
@@ -12,6 +13,7 @@ import (
 	"github.com/milvus-io/milvus/internal/flushcommon/metacache"
 	"github.com/milvus-io/milvus/internal/flushcommon/metacache/pkoracle"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 )
@@ -83,6 +85,19 @@ func (s *MetaWriterSuite) TestNormalSave() {
 
 	err := s.writer.UpdateSync(ctx, task)
 	s.NoError(err)
+}
+
+func (s *MetaWriterSuite) TestMisroutedRegistrationReturnsToTask() {
+	task := newV3RetryTask(s.T())
+	task.bm25Binlogs = map[int64]*datapb.FieldBinlog{102: {FieldID: 102, Binlogs: []*datapb.Binlog{{LogID: 5}}}}
+	failed := mockey.Mock((*broker.MockBroker).SaveBinlogPaths).To(func(_ context.Context, req *datapb.SaveBinlogPathsRequest) error {
+		s.Require().Len(req.GetField2Bm25LogPaths(), 1)
+		return merr.WrapErrChannelMisrouted(req.GetChannel())
+	}).Build()
+	defer failed.UnPatch()
+	err := BrokerMetaWriter(s.broker, 1, retry.Attempts(3)).UpdateSync(s.T().Context(), task)
+	s.ErrorIs(err, merr.ErrChannelMisrouted)
+	s.Equal(1, failed.MockTimes())
 }
 
 func (s *MetaWriterSuite) TestReturnError() {

@@ -40,7 +40,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 )
 
-func newHybridDynamicSearchTask(t *testing.T, partitionMode bool, outputs []string, topChain *schemapb.FunctionChain) *SearchTask {
+func newHybridDynamicSearchTask(t *testing.T, outputs []string, topChain *schemapb.FunctionChain) *SearchTask {
 	t.Helper()
 	schema := newFunctionChainJSONTestSchema().CollectionSchema
 	schema.Name = "hybrid_dynamic"
@@ -48,10 +48,6 @@ func newHybridDynamicSearchTask(t *testing.T, partitionMode bool, outputs []stri
 		FieldID: 104, Name: "vec", DataType: schemapb.DataType_FloatVector,
 		TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "4"}},
 	})
-	if partitionMode {
-		schema.EnableNamespace = true
-		schema.Properties = []*commonpb.KeyValuePair{{Key: common.NamespaceModeKey, Value: common.NamespaceModePartition}}
-	}
 	placeholder, err := proto.Marshal(&commonpb.PlaceholderGroup{Placeholders: []*commonpb.PlaceholderValue{{
 		Tag: "$0", Type: commonpb.PlaceholderType_FloatVector, Values: [][]byte{make([]byte, 16), make([]byte, 16)},
 	}}})
@@ -59,10 +55,6 @@ func newHybridDynamicSearchTask(t *testing.T, partitionMode bool, outputs []stri
 	request := &milvuspb.HybridSearchRequest{
 		CollectionName: schema.Name, OutputFields: outputs,
 		RankParams: []*commonpb.KeyValuePair{{Key: LimitKey, Value: "3"}},
-	}
-	if partitionMode {
-		namespace := "_default"
-		request.Namespace = &namespace
 	}
 	if topChain != nil {
 		request.FunctionChains = []*schemapb.FunctionChain{topChain}
@@ -123,86 +115,80 @@ func hybridDynamicFields(ids []int64) []*schemapb.FieldData {
 
 func TestHybridDynamicPipeline(t *testing.T) {
 	paramtable.Init()
-	for _, direct := range []bool{false, true} {
-		for _, returnRoots := range []bool{false, true} {
-			for _, inputKind := range []string{"json", "dynamic", "both"} {
-				t.Run(fmt.Sprintf("direct=%v/roots=%v/%s", direct, returnRoots, inputKind), func(t *testing.T) {
-					path := `metadata["rank"]`
-					if inputKind == "dynamic" {
-						path = `$meta["profile"]["rank"]`
-					}
-					topChain := hybridDynamicSortChain(path)
-					if inputKind == "both" {
-						op := mapOp(types.ScoreFieldName, "num_combine", columnArg(`metadata["rank"]`), columnArg(`$meta["profile"]["rank"]`))
-						op.Expr.Params["mode"] = chainStringParam("sum")
-						op.Params = map[string]*schemapb.FunctionParamValue{types.InputDataTypesParam: chainDataTypesParam(schemapb.DataType_Int64, schemapb.DataType_Int64)}
-						topChain.Ops = append(topChain.Ops[:1], op, &schemapb.FunctionChainOp{
-							Op: types.OpTypeSort, Inputs: []string{types.ScoreFieldName, types.IDFieldName},
-							Params: map[string]*schemapb.FunctionParamValue{"desc": {Value: &schemapb.FunctionParamValue_BoolValue{BoolValue: true}}},
-						})
-					}
-					outputs := []string{"pk"}
-					if returnRoots {
-						outputs = []string{"metadata", "title"}
-					}
-					task := newHybridDynamicSearchTask(t, direct, outputs, topChain)
-					// Duplicate PK 2 occurs in both sub-searches; the first sub-search
-					// has no hits for query 2. Fields must survive merge in both cases.
-					makeResult := func(ids []int64, topks []int64) *milvuspb.SearchResults {
-						return &milvuspb.SearchResults{Status: merr.Success(), Results: &schemapb.SearchResultData{
-							NumQueries: 2, TopK: 3, Topks: topks, Ids: testSearchResultIDs(ids...),
-							Scores: make([]float32, len(ids)), FieldsData: hybridDynamicFields(ids),
-						}}
-					}
-					original := opFactory[hybridSearchReduceOp]
-					t.Cleanup(func() { opFactory[hybridSearchReduceOp] = original })
-					opFactory[hybridSearchReduceOp] = func(*SearchTask, map[string]any) (operator, error) {
-						return searchPipelineTestOperator(func(context.Context, trace.Span, ...any) ([]any, error) {
-							return []any{[]*milvuspb.SearchResults{
-								makeResult([]int64{1, 2}, []int64{2, 0}),
-								makeResult([]int64{2, 3, 1, 3}, []int64{2, 2}),
-							}, []searchScoreInfo{
-								// Both nested chains write $score (L0 and L1 respectively).
-								newSearchScoreInfo(metric.IP, true),
-								newSearchScoreInfo(metric.IP, true),
-							}}, nil
-						}), nil
-					}
-					queryMock := mockTestTo(t, (*requeryOperator).requery, func(_ *requeryOperator, _ context.Context, _ trace.Span, ids *schemapb.IDs, fields []string) (*milvuspb.QueryResults, segcore.StorageCost, error) {
-						assert.ElementsMatch(t, []int64{1, 2, 3}, ids.GetIntId().GetData())
-						for _, name := range task.rerankMeta.GetInputFieldNames() {
-							assert.Contains(t, fields, name)
-						}
-						assert.NotContains(t, fields, path)
-						// Requery order differs from every sub-result's order.
-						return &milvuspb.QueryResults{FieldsData: hybridDynamicFields([]int64{3, 1, 2})}, segcore.StorageCost{}, nil
+	for _, returnRoots := range []bool{false, true} {
+		for _, inputKind := range []string{"json", "dynamic", "both"} {
+			t.Run(fmt.Sprintf("roots=%v/%s", returnRoots, inputKind), func(t *testing.T) {
+				path := `metadata["rank"]`
+				if inputKind == "dynamic" {
+					path = `$meta["profile"]["rank"]`
+				}
+				topChain := hybridDynamicSortChain(path)
+				if inputKind == "both" {
+					op := mapOp(types.ScoreFieldName, "num_combine", columnArg(`metadata["rank"]`), columnArg(`$meta["profile"]["rank"]`))
+					op.Expr.Params["mode"] = chainStringParam("sum")
+					op.Params = map[string]*schemapb.FunctionParamValue{types.InputDataTypesParam: chainDataTypesParam(schemapb.DataType_Int64, schemapb.DataType_Int64)}
+					topChain.Ops = append(topChain.Ops[:1], op, &schemapb.FunctionChainOp{
+						Op: types.OpTypeSort, Inputs: []string{types.ScoreFieldName, types.IDFieldName},
+						Params: map[string]*schemapb.FunctionParamValue{"desc": {Value: &schemapb.FunctionParamValue_BoolValue{BoolValue: true}}},
 					})
-					t.Cleanup(func() { queryMock.UnPatch() })
-					pipeline, err := newSearchPipeline(task)
-					require.NoError(t, err)
-					result, _, err := pipeline.Run(task.ctx, trace.SpanFromContext(task.ctx), nil, segcore.StorageCost{})
-					require.NoError(t, err)
-					assert.Equal(t, []int64{3, 2}, result.Results.Topks)
-					assert.Equal(t, []int64{2, 3, 1, 3, 1}, result.Results.Ids.GetIntId().GetData())
-					if inputKind == "both" {
-						assert.Equal(t, []float32{60, 40, 20, 40, 20}, result.Results.Scores)
+				}
+				outputs := []string{"pk"}
+				if returnRoots {
+					outputs = []string{"metadata", "title"}
+				}
+				task := newHybridDynamicSearchTask(t, outputs, topChain)
+				// Duplicate PK 2 occurs in both sub-searches; the first sub-search
+				// has no hits for query 2. Fields must survive merge in both cases.
+				makeResult := func(ids []int64, topks []int64) *milvuspb.SearchResults {
+					return &milvuspb.SearchResults{Status: merr.Success(), Results: &schemapb.SearchResultData{
+						NumQueries: 2, TopK: 3, Topks: topks, Ids: testSearchResultIDs(ids...),
+						Scores: make([]float32, len(ids)), FieldsData: hybridDynamicFields(ids),
+					}}
+				}
+				original := opFactory[hybridSearchReduceOp]
+				t.Cleanup(func() { opFactory[hybridSearchReduceOp] = original })
+				opFactory[hybridSearchReduceOp] = func(*SearchTask, map[string]any) (operator, error) {
+					return searchPipelineTestOperator(func(context.Context, trace.Span, ...any) ([]any, error) {
+						return []any{[]*milvuspb.SearchResults{
+							makeResult([]int64{1, 2}, []int64{2, 0}),
+							makeResult([]int64{2, 3, 1, 3}, []int64{2, 2}),
+						}, []searchScoreInfo{
+							// Both nested chains write $score (L0 and L1 respectively).
+							newSearchScoreInfo(metric.IP, true),
+							newSearchScoreInfo(metric.IP, true),
+						}}, nil
+					}), nil
+				}
+				queryMock := mockTestTo(t, (*requeryOperator).requery, func(_ *requeryOperator, _ context.Context, _ trace.Span, ids *schemapb.IDs, fields []string) (*milvuspb.QueryResults, segcore.StorageCost, error) {
+					assert.ElementsMatch(t, []int64{1, 2, 3}, ids.GetIntId().GetData())
+					for _, name := range task.rerankMeta.GetInputFieldNames() {
+						assert.Contains(t, fields, name)
 					}
-					if returnRoots {
-						require.Len(t, result.Results.FieldsData, 2)
-						want := hybridDynamicFields(result.Results.Ids.GetIntId().GetData())
-						for _, field := range result.Results.FieldsData {
-							assert.True(t, proto.Equal(want[field.FieldId-101], field))
-						}
-					} else {
-						assert.Empty(t, result.Results.FieldsData)
-					}
-					if direct {
-						assert.Zero(t, queryMock.Times())
-					} else {
-						assert.Equal(t, 1, queryMock.Times())
-					}
+					assert.NotContains(t, fields, path)
+					// Requery order differs from every sub-result's order.
+					return &milvuspb.QueryResults{FieldsData: hybridDynamicFields([]int64{3, 1, 2})}, segcore.StorageCost{}, nil
 				})
-			}
+				t.Cleanup(func() { queryMock.UnPatch() })
+				pipeline, err := newSearchPipeline(task)
+				require.NoError(t, err)
+				result, _, err := pipeline.Run(task.ctx, trace.SpanFromContext(task.ctx), nil, segcore.StorageCost{})
+				require.NoError(t, err)
+				assert.Equal(t, []int64{3, 2}, result.Results.Topks)
+				assert.Equal(t, []int64{2, 3, 1, 3, 1}, result.Results.Ids.GetIntId().GetData())
+				if inputKind == "both" {
+					assert.Equal(t, []float32{60, 40, 20, 40, 20}, result.Results.Scores)
+				}
+				if returnRoots {
+					require.Len(t, result.Results.FieldsData, 2)
+					want := hybridDynamicFields(result.Results.Ids.GetIntId().GetData())
+					for _, field := range result.Results.FieldsData {
+						assert.True(t, proto.Equal(want[field.FieldId-101], field))
+					}
+				} else {
+					assert.Empty(t, result.Results.FieldsData)
+				}
+				assert.Equal(t, 1, queryMock.Times())
+			})
 		}
 	}
 }
@@ -222,42 +208,34 @@ func hybridDynamicSortChain(path string) *schemapb.FunctionChain {
 
 func TestHybridDynamicInputPlan(t *testing.T) {
 	paramtable.Init()
-	for _, partitionMode := range []bool{false, true} {
-		for _, output := range []string{"pk", "title", common.MetaFieldName} {
-			for _, path := range []string{`$meta["rank"]`, `$meta["profile"]["rank"]`, `metadata["rank"]`} {
-				t.Run(output+"/"+path+"/"+map[bool]string{true: "direct", false: "requery"}[partitionMode], func(t *testing.T) {
-					task := newHybridDynamicSearchTask(t, partitionMode, []string{output}, hybridDynamicSortChain(path))
-					assert.Equal(t, !partitionMode, task.needRequery)
-					input := task.rerankMeta.GetInputPlan().Inputs[0]
-					assert.Equal(t, []int64{input.SourceFieldID}, task.rerankMeta.GetInputFieldIDs())
-					for i, sub := range task.GetSubReqs() {
-						plan := &planpb.PlanNode{}
-						require.NoError(t, proto.Unmarshal(sub.SerializedExprPlan, plan))
-						require.Len(t, plan.QuerynodeFunctionChains, 1)
-						assert.True(t, proto.Equal(task.request.SubReqs[i].FunctionChains[0], plan.QuerynodeFunctionChains[0]))
-						assert.NotContains(t, plan.DynamicFields, "nested_only")
-						if !partitionMode {
-							assert.Equal(t, []int64{input.SourceFieldID}, plan.OutputFieldIds)
-							assert.Empty(t, plan.DynamicFields)
-						} else if output == "title" {
-							wantKeys := []string{"title"}
-							if input.FieldName == common.MetaFieldName {
-								wantKeys = append(wantKeys, input.NestedPath[0])
-							}
-							assert.ElementsMatch(t, wantKeys, plan.DynamicFields)
-						} else {
-							assert.Empty(t, plan.DynamicFields, "full dynamic roots must remain unpruned")
-						}
-					}
-					assert.NotContains(t, task.userOutputFields, path)
-					assert.NotContains(t, task.userDynamicFields, "rank")
-					assert.NotContains(t, task.userDynamicFields, "profile")
-				})
-			}
+	for _, output := range []string{"pk", "title", common.MetaFieldName} {
+		for _, path := range []string{`$meta["rank"]`, `$meta["profile"]["rank"]`, `metadata["rank"]`} {
+			t.Run(output+"/"+path+"/requery", func(t *testing.T) {
+				task := newHybridDynamicSearchTask(t, []string{output}, hybridDynamicSortChain(path))
+				assert.True(t, task.needRequery)
+				input := task.rerankMeta.GetInputPlan().Inputs[0]
+				assert.Equal(t, []int64{input.SourceFieldID}, task.rerankMeta.GetInputFieldIDs())
+				for i, sub := range task.GetSubReqs() {
+					plan := &planpb.PlanNode{}
+					require.NoError(t, proto.Unmarshal(sub.SerializedExprPlan, plan))
+					require.Len(t, plan.QuerynodeFunctionChains, 1)
+					assert.True(t, proto.Equal(task.request.SubReqs[i].FunctionChains[0], plan.QuerynodeFunctionChains[0]))
+					assert.NotContains(t, plan.DynamicFields, "nested_only")
+					assert.Equal(t, []int64{input.SourceFieldID}, plan.OutputFieldIds)
+					assert.Empty(t, plan.DynamicFields)
+				}
+				assert.NotContains(t, task.userOutputFields, path)
+				assert.NotContains(t, task.userDynamicFields, "rank")
+				assert.NotContains(t, task.userDynamicFields, "profile")
+			})
 		}
 	}
 	t.Run("nested only does not add proxy inputs", func(t *testing.T) {
-		task := newHybridDynamicSearchTask(t, true, []string{"title"}, nil)
+		key := paramtable.Get().CommonCfg.HybridSearchRequeryPolicy.Key
+		old := paramtable.Get().CommonCfg.HybridSearchRequeryPolicy.GetValue()
+		paramtable.Get().Save(key, "OutputVector")
+		t.Cleanup(func() { paramtable.Get().Save(key, old) })
+		task := newHybridDynamicSearchTask(t, []string{"title"}, nil)
 		assert.Empty(t, task.rerankMeta.GetInputFieldIDs())
 		for _, sub := range task.GetSubReqs() {
 			plan := &planpb.PlanNode{}

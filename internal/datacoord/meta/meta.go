@@ -1622,7 +1622,13 @@ func UpdateBumpSchemaVersionMaterializationOperator(segmentID int64, schema *sch
 	}
 }
 
-// update startPosition
+// A Woodpecker (segment 0, entry 0) ID has an empty protobuf encoding.
+// Its backend tag distinguishes it from a missing position.
+func hasWALPosition(pos *msgpb.MsgPosition) bool {
+	return len(pos.GetMsgID()) != 0 || (pos.GetWALName() == commonpb.WALName_WoodPecker && pos.GetTimestamp() != 0)
+}
+
+// UpdateStartPosition records each segment's physical start.
 func UpdateStartPosition(startPositions []*datapb.SegmentStartPosition) UpdateOperator {
 	return func(modPack *UpdateSegmentPack) bool {
 		for _, pos := range startPositions {
@@ -1641,7 +1647,7 @@ func UpdateStartPosition(startPositions []*datapb.SegmentStartPosition) UpdateOp
 			// position. Their timestamp-only StartPosition is a valid delete
 			// retention boundary used by QueryCoord/delegators, not a WAL seek
 			// position. Dropping it would allow live L0 deletes to be evicted.
-			if len(startPosition.GetMsgID()) == 0 &&
+			if !hasWALPosition(startPosition) &&
 				(s.GetLevel() != datapb.SegmentLevel_L0 || startPosition.GetTimestamp() == 0) {
 				continue
 			}
@@ -1654,7 +1660,7 @@ func UpdateStartPosition(startPositions []*datapb.SegmentStartPosition) UpdateOp
 
 func UpdateDmlPosition(segmentID int64, dmlPosition *msgpb.MsgPosition) UpdateOperator {
 	return func(modPack *UpdateSegmentPack) bool {
-		if len(dmlPosition.GetMsgID()) == 0 {
+		if !hasWALPosition(dmlPosition) {
 			mlog.Warn(modPack.Meta.Ctx, "meta update: update dml position failed - nil position msg id",
 				mlog.Int64("segmentID", segmentID))
 			return false
@@ -1712,7 +1718,7 @@ func UpdateCheckPointOperator(segmentID int64, checkpoints []*datapb.CheckPoint,
 		// V3 segments carry the authoritative cumulative row count on the
 		// checkpoint (FlushedRows + batchRows maintained on the writer). Their
 		// in-memory binlog arrays are a pass-through cache that may be empty
-		// (V3 recovery) or delta-only (growing source flush), so the
+		// (V3 recovery) or contain only an incremental update, so the
 		// array-derived count must never override the checkpoint.
 		if segment.GetStorageVersion() == storage.StorageV3 {
 			if cpNumRows > 0 {
@@ -2850,7 +2856,6 @@ func (m *Meta) completeMixCompactionMutation(
 			DmlPosition:                 dmlPos,
 			IsSorted:                    compactToSegment.GetIsSorted(),
 			ManifestPath:                compactToSegment.GetManifest(),
-			IsSortedByNamespace:         compactToSegment.GetIsSortedByNamespace(),
 			ExpirQuantiles:              compactToSegment.GetExpirQuantiles(),
 			SchemaVersion:               outputSchemaVersion,
 			CommitTimestamp:             0, // Normalized: row timestamps already rewritten
@@ -3397,7 +3402,6 @@ func (m *Meta) CompleteSortCompactionMutation(
 		IsSorted:                    resultSegment.GetIsSorted(),
 		ManifestPath:                resultSegment.GetManifest(),
 		ExpirQuantiles:              resultSegment.GetExpirQuantiles(),
-		IsSortedByNamespace:         resultSegment.GetIsSortedByNamespace(),
 		SchemaVersion:               outputSchemaVersion,
 		CommitTimestamp:             0, // Normalized: row timestamps already rewritten
 	}
@@ -3677,7 +3681,6 @@ func (m *Meta) completeBumpSchemaVersionReplacementMutation(
 		IsSorted:                    oldSegment.GetIsSorted(),
 		ManifestPath:                resultSegment.GetManifest(),
 		ExpirQuantiles:              resultSegment.GetExpirQuantiles(),
-		IsSortedByNamespace:         oldSegment.GetIsSortedByNamespace(),
 		SchemaVersion:               schemaVersion,
 	}
 	if err := m.installReportedStats(segmentInfo, resultSegment.GetStats()); err != nil {

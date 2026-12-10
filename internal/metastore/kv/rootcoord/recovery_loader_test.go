@@ -42,6 +42,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 	"github.com/milvus-io/milvus/pkg/v3/util/tikv"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -546,4 +547,61 @@ func TestCatalogListCollectionsForRecoveryMatchesPerDatabaseReads(t *testing.T) 
 			assert.EqualValues(t, 6, batchStore.walkWithPrefix.Load())
 		})
 	}
+}
+
+func TestListCollectionsForRecoveryRejectsLegacyNamespaceCollections(t *testing.T) {
+	paramtable.Init()
+	ctx := context.Background()
+
+	marshalColl := func(dbID, collID int64, name string, state pb.CollectionState, enableNamespace bool) []byte {
+		data, err := proto.Marshal(&pb.CollectionInfo{
+			ID:    collID,
+			DbId:  dbID,
+			State: state,
+			Schema: &schemapb.CollectionSchema{
+				Name:            name,
+				EnableNamespace: enableNamespace,
+			},
+		})
+		require.NoError(t, err)
+		return data
+	}
+
+	t.Run("rejects active legacy namespace collections with unrecoverable summary error", func(t *testing.T) {
+		records := map[string][]byte{
+			fmt.Sprintf("%s/%d/%d", CollectionInfoMetaPrefix, util.DefaultDBID, 200): marshalColl(util.DefaultDBID, 200, "ns_coll_b", pb.CollectionState_CollectionCreated, true),
+			fmt.Sprintf("%s/%d/%d", CollectionInfoMetaPrefix, 2, 100):                marshalColl(2, 100, "ns_coll_a", pb.CollectionState_CollectionCreated, true),
+			fmt.Sprintf("%s/%d/%d", CollectionInfoMetaPrefix, util.DefaultDBID, 300): marshalColl(util.DefaultDBID, 300, "normal_coll", pb.CollectionState_CollectionCreated, false),
+			fmt.Sprintf("%s/%d/%d", CollectionInfoMetaPrefix, util.DefaultDBID, 400): marshalColl(util.DefaultDBID, 400, "dropped_ns", pb.CollectionState_CollectionDropped, true),
+			fmt.Sprintf("%s/%d/%d", CollectionInfoMetaPrefix, util.DefaultDBID, 500): marshalColl(util.DefaultDBID, 500, "dropping_ns", pb.CollectionState_CollectionDropping, true),
+		}
+		recorder := &recoveryWalkRecorder{calls: make(map[string]int)}
+		metaKV := newRecoveryMetaKV(t, records, recorder, false)
+		catalog := NewCatalog(metaKV).(*Catalog)
+
+		_, err := catalog.ListCollectionsForRecovery(ctx, []int64{util.NonDBID, util.DefaultDBID, 2}, typeutil.MaxTimestamp)
+		require.Error(t, err)
+		assert.False(t, retry.IsRecoverable(err))
+		assert.ErrorIs(t, err, merr.ErrServiceInternal)
+		assert.ErrorContains(t, err, "db=2/ns_coll_a(id=100), db=1/ns_coll_b(id=200)")
+		assert.ErrorContains(t, err, "downgrade to the previous Milvus version")
+		assert.NotContains(t, err.Error(), "dropped_ns")
+		assert.NotContains(t, err.Error(), "dropping_ns")
+		assert.NotContains(t, err.Error(), "normal_coll")
+	})
+
+	t.Run("ignores dropped and dropping legacy namespace collections", func(t *testing.T) {
+		records := map[string][]byte{
+			fmt.Sprintf("%s/%d/%d", CollectionInfoMetaPrefix, util.DefaultDBID, 400): marshalColl(util.DefaultDBID, 400, "dropped_ns", pb.CollectionState_CollectionDropped, true),
+			fmt.Sprintf("%s/%d/%d", CollectionInfoMetaPrefix, util.DefaultDBID, 500): marshalColl(util.DefaultDBID, 500, "dropping_ns", pb.CollectionState_CollectionDropping, true),
+			fmt.Sprintf("%s/%d/%d", CollectionInfoMetaPrefix, util.DefaultDBID, 600): marshalColl(util.DefaultDBID, 600, "normal_coll", pb.CollectionState_CollectionCreated, false),
+		}
+		recorder := &recoveryWalkRecorder{calls: make(map[string]int)}
+		metaKV := newRecoveryMetaKV(t, records, recorder, false)
+		catalog := NewCatalog(metaKV).(*Catalog)
+
+		colls, err := catalog.ListCollectionsForRecovery(ctx, []int64{util.DefaultDBID}, typeutil.MaxTimestamp)
+		require.NoError(t, err)
+		assert.Len(t, colls[util.DefaultDBID], 3)
+	})
 }

@@ -346,15 +346,12 @@ func TestCollectionAndVChannelMetricInventoryIsCardinalityControlled(t *testing.
 	assert.Equal(t, []string{
 		"DataCoordCheckpointUnixSeconds",
 		"DataCoordCompactionLatency",
-		"DataNodeGrowingSourceSyncFailureCount",
 		"DataNodeMsgDispatcherTtLag",
 		"QueryCoordCurrentTargetAllReplicasCheckpointUnixSeconds",
 		"QueryCoordCurrentTargetCheckpointUnixSeconds",
 		"QueryCoordTaskLatency",
 		"QueryNodeDeleteBufferRowNum",
 		"QueryNodeDeleteBufferSize",
-		"QueryNodeGrowingSourceRetainedBytes",
-		"QueryNodeGrowingSourceRetainedSegments",
 		"QueryNodeLevelZeroSize",
 		"QueryNodeMsgDispatcherTtLag",
 	}, vchannelMetrics)
@@ -370,7 +367,6 @@ func TestCollectionAndVChannelMetricInventoryIsCardinalityControlled(t *testing.
 		}
 	}
 	assert.Equal(t, []string{
-		"DataNodeGrowingSourceSyncFailureCount",
 		"QueryCoordTaskLatency",
 		"QueryNodeLevelZeroSize",
 	}, overlapMetrics)

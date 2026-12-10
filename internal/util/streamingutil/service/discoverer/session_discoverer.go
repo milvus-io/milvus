@@ -215,7 +215,7 @@ func (sw *sessionDiscoverer) parseSession(value []byte) (*sessionutil.SessionRaw
 		return nil, err
 	}
 	if sw.ignoreWALRoutes {
-		session.WAL = nil
+		session.WALReplicas = nil
 	}
 	return session, nil
 }

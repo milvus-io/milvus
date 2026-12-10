@@ -42,7 +42,6 @@ const (
 	FeatureSearchIterV2
 	FeatureRangeSearch
 	FeatureSearchByPrimaryKeys
-	FeatureNamespace
 	FeatureNotReturnAllMeta
 	FeatureDeprecatedTravelTimestamp
 	FeatureGroupSize
@@ -295,7 +294,6 @@ var featureNames = [numFeatures]string{
 	FeatureSearchIterV2:              "search_iterator=v2",
 	FeatureRangeSearch:               "range_search",
 	FeatureSearchByPrimaryKeys:       "primary_key_search",
-	FeatureNamespace:                 "namespace",
 	FeatureNotReturnAllMeta:          "not_return_all_meta",
 	FeatureDeprecatedTravelTimestamp: "deprecated_travel_timestamp",
 	FeatureGroupSize:                 "group_size",

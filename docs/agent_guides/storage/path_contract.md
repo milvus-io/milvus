@@ -34,8 +34,8 @@ Explore is a separate layout: local temporary manifests live under
   listed in `InternalStorageRootSegments`. The manifest pointers are meta kv
   keys under `pkindex-meta/manifest/`, built by
   `internal/datacoord/pkindex/manifest`. A flush also reads the streaming
-  coordinator key `streamingcoord-meta/pchannel/<pchannel>`, built by
-  `BuildPChannelInfoPath` in `internal/metastore/kv/streamingcoord`.
+  coordinator key `streamingcoord-meta/wal-topology/<pchannel>`, built by
+  `TopologyKey` in `internal/metastore/kv/streamingcoord`.
 - Readers consume the complete key recorded in metadata or the manifest.
   They must not prepend another root.
 - Some API fields describe relative file names rather than complete keys.

@@ -335,7 +335,7 @@ func (s *scheduler) exec() {
 			}
 			if queued.overloaded(now) {
 				s.recordReadTaskQueueDuration(queued, now, readTaskQueueOutcomeOverloaded)
-				finishUnrunTask(queued, overloadedError(queued, queued.queueDuration(now)))
+				finishUnrunTask(queued, droppedError(queued, now))
 				return nil, nil
 			}
 			s.recordReadTaskQueueDuration(queued, now, readTaskQueueOutcomeScheduled)
@@ -428,13 +428,13 @@ func (s *scheduler) setupExecListener(lastWaitingTask *queuedTask, now time.Time
 				continue
 			}
 			if lastWaitingTask.overloaded(now) {
-				// The queue holds more than the node gets done in the time
-				// the task may wait. Executing it would make the tasks behind
-				// it wait as long: fail it now, so that the Proxy can turn to
-				// another replica while the request still has time.
+				// Backstop only: the task was let in, but it has waited for
+				// several times its limit, so the node has become much slower
+				// than when it was admitted. Fail it now rather than make the
+				// tasks behind it wait as long.
 				s.updateWaitingTaskCounter(-1, -lastWaitingTask.countedNQ())
 				s.recordReadTaskQueueDuration(lastWaitingTask, now, readTaskQueueOutcomeOverloaded)
-				finishUnrunTask(lastWaitingTask, overloadedError(lastWaitingTask, lastWaitingTask.queueDuration(now)))
+				finishUnrunTask(lastWaitingTask, droppedError(lastWaitingTask, now))
 				lastWaitingTask = nil
 				continue
 			}
@@ -480,6 +480,12 @@ func finishUnrunTask(task *queuedTask, err error) {
 // next has waited: the refused task itself, or the one it would queue behind.
 func overloadedError(task *queuedTask, waited time.Duration) error {
 	return queueOverloadedError(task.maxWait, waited)
+}
+
+// droppedError is what an admitted task fails with that has waited in the
+// queue for longer than an admitted task may, see admittedWaitFactor.
+func droppedError(task *queuedTask, now time.Time) error {
+	return queueOverloadedError(admittedWaitLimit(task.maxWait), task.queueDuration(now))
 }
 
 func queueOverloadedError(maxWait, waited time.Duration) error {
