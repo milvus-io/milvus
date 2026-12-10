@@ -130,7 +130,6 @@ type QueryTask struct {
 	storageCost          segcore.StorageCost
 	aggregationFieldMap  *agg.AggregationFieldMap
 	aggregateOrder       *groupedAggregateOrder
-	aggregateAliases     *groupAggregateAliases
 	chMgr                channelmgr.ChannelsMgr
 }
 
@@ -621,11 +620,7 @@ func (t *QueryTask) createPlanArgs(ctx context.Context, visitorArgs *planparserv
 		metrics.ProxyParseExpressionLatency.WithLabelValues(strconv.FormatInt(paramtable.GetNodeID(), 10), metrics.QueryLabel, metrics.SuccessLabel).Observe(float64(time.Since(start).Microseconds()) / 1000.0)
 	}
 	// parse output fields names
-	t.aggregateAliases, err = parseGroupAggregateAliases(t.request.GetOutputFields(), t.queryParams.groupByFields, schema.CollectionSchema)
-	if err != nil {
-		return err
-	}
-	outputFields := t.aggregateAliases.expressions(t.request.GetOutputFields())
+	outputFields := t.request.GetOutputFields()
 	t.translatedOutputFields, t.userOutputFields, t.userDynamicFields, t.userAggregates, _, err = translateOutputFields(outputFields, t.schema, false)
 	collectOutputFieldFeatures(t.userDynamicFields, t.translatedOutputFields, t.schema, t.featureSink())
 	collectQueryAggregationFeatures(t.userAggregates, t.featureSink())
@@ -641,8 +636,7 @@ func (t *QueryTask) createPlanArgs(ctx context.Context, visitorArgs *planparserv
 	t.plan.GetQuery().GroupByFieldIds = groupByFieldsIDs
 	t.GroupByFieldIds = groupByFieldsIDs
 
-	orderSpecs := t.aggregateAliases.orderBy(t.queryParams.orderByFields)
-	t.aggregateOrder, err = planGroupedAggregateOrder(orderSpecs, outputFields, t.queryParams.groupByFields,
+	t.aggregateOrder, err = planGroupedAggregateOrder(t.queryParams.orderByFields, outputFields, t.queryParams.groupByFields,
 		groupByFieldsIDs, len(t.userAggregates) != 0, schema)
 	if err != nil {
 		return err
@@ -664,7 +658,7 @@ func (t *QueryTask) createPlanArgs(ctx context.Context, visitorArgs *planparserv
 		}
 		outputFields = t.aggregateOrder.fields
 	} else {
-		t.OrderByFields, err = translateOrderByFields(orderSpecs, groupByFieldsIDs, schema.CollectionSchema)
+		t.OrderByFields, err = translateOrderByFields(t.queryParams.orderByFields, groupByFieldsIDs, schema.CollectionSchema)
 		if err != nil {
 			return err
 		}
@@ -1302,7 +1296,6 @@ func (t *QueryTask) PostExecute(ctx context.Context) error {
 		}
 	}
 	t.result.OutputFields = t.userOutputFields
-	t.aggregateAliases.renameOutput(t.result)
 	if !t.reQuery {
 		reconstructStructFieldDataForQuery(t.result, t.schema.CollectionSchema)
 	}

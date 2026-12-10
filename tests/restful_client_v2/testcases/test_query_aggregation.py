@@ -339,22 +339,22 @@ class TestQueryAggregation(TestBase):
         assert rows == [{"category": "category_2"}, {"category": "category_3"}]
 
     @pytest.mark.tags(CaseLabel.L0)
-    def test_query_order_by_aliased_nullable_count(self):
+    def test_query_order_by_nullable_count(self):
         rows = self._query(
             {
                 "collectionName": self.collection_name,
                 "filter": "id < 12",
                 "groupByFields": ["category"],
-                "outputFields": ["category", "count(*) AS events", "count(nullable_value) AS present"],
-                "orderByFields": ["present:asc", "events:desc", "category:desc"],
+                "outputFields": ["category", "count(*)", "count(nullable_value)"],
+                "orderByFields": ["count(nullable_value):asc", "count(*):desc", "category:desc"],
                 "offset": 1,
                 "limit": 3,
             }
         )
         assert rows == [
-            {"category": "category_3", "events": 2, "present": 1},
-            {"category": "category_0", "events": 3, "present": 2},
-            {"category": "category_2", "events": 2, "present": 2},
+            {"category": "category_3", "count(*)": 2, "count(nullable_value)": 1},
+            {"category": "category_0", "count(*)": 3, "count(nullable_value)": 2},
+            {"category": "category_2", "count(*)": 2, "count(nullable_value)": 2},
         ]
 
     @pytest.mark.tags(CaseLabel.L1)

@@ -905,8 +905,7 @@ func (opt *queryOption) WithGroupByFields(fields ...string) *queryOption {
 }
 
 // WithOrderByFields sorts query results by scalar fields. Grouped queries can
-// also sort by aggregate expressions or their output aliases, such as
-// "avg(latency):desc" or "avg_ms:desc" for "avg(latency) AS avg_ms".
+// also sort by aggregate expressions such as "avg(latency):desc".
 // Directions default to ascending. Ordering by an aggregate allows an omitted
 // limit and does not require projecting the sort expression.
 func (opt *queryOption) WithOrderByFields(fields ...string) *queryOption {
