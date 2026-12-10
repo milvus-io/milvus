@@ -13,11 +13,16 @@ import (
 
 	"github.com/milvus-io/milvus/internal/distributed/streaming/internal/errs"
 	"github.com/milvus-io/milvus/internal/mocks/streamingnode/client/handler/mock_producer"
+	"github.com/milvus-io/milvus/internal/mocks/streamingnode/server/mock_wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/client/handler"
 	handlerproducer "github.com/milvus-io/milvus/internal/streamingnode/client/handler/producer"
+	"github.com/milvus-io/milvus/internal/streamingnode/client/handler/registry"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func producerCASUpsert(t *testing.T) message.MutableMessage {
@@ -169,4 +174,98 @@ func TestCASAutocommitPreservesPreSubmissionCancel(t *testing.T) {
 			require.False(t, status.IsAppendOutcomeUnknown(err))
 		})
 	}
+}
+
+type casTestLocalWALManager struct {
+	wal wal.WAL
+}
+
+func (m *casTestLocalWALManager) GetAvailableWAL(types.PChannelInfo) (wal.WAL, error) {
+	return m.wal, nil
+}
+
+func (m *casTestLocalWALManager) Metrics() (*types.StreamingNodeMetrics, error) {
+	return &types.StreamingNodeMetrics{}, nil
+}
+
+func newLocalCASProducerHandler(t *testing.T, mockWAL *mock_wal.MockWAL) handlerproducer.Producer {
+	t.Helper()
+	paramtable.Init()
+	paramtable.SetLocalComponentEnabled(typeutil.StreamingNodeRole)
+	registry.ResetRegisterLocalWALManager()
+	t.Cleanup(registry.ResetRegisterLocalWALManager)
+	registry.RegisterLocalWALManager(&casTestLocalWALManager{wal: mockWAL})
+
+	localWAL, err := registry.GetLocalAvailableWAL(types.PChannelInfo{Name: "test", Term: 1})
+	require.NoError(t, err)
+	require.True(t, registry.IsLocal(localWAL))
+	localProd, ok := any(localWAL).(handlerproducer.Producer)
+	require.True(t, ok)
+	return localProd
+}
+
+func TestCASAutocommitLocalWALPreAndPostSubmission(t *testing.T) {
+	t.Run("retries pre-submission fenced and shutdown", func(t *testing.T) {
+		for _, cause := range []error{
+			status.NewOnShutdownError("wal is on shutdown"),
+			status.NewChannelFenced("test"),
+		} {
+			t.Run(cause.Error(), func(t *testing.T) {
+				mw := mock_wal.NewMockWAL(t)
+				mw.EXPECT().Unavailable().Return(make(chan struct{})).Maybe()
+				mw.EXPECT().IsAvailable().Return(true).Maybe()
+				mw.EXPECT().Close().Return().Maybe()
+				first := mw.EXPECT().Append(mock.Anything, mock.Anything).Return(nil, status.MarkAppendNotSubmitted(cause)).Once()
+				mw.EXPECT().Append(mock.Anything, mock.Anything).Return(&types.AppendResult{TimeTick: 456}, nil).Once().NotBefore(first)
+
+				localProd := newLocalCASProducerHandler(t, mw)
+				rp := NewResumableProducer(func(context.Context, *handler.ProducerOptions) (handlerproducer.Producer, error) {
+					return localProd, nil
+				}, &ProducerOptions{PChannel: "test"})
+				t.Cleanup(rp.Close)
+
+				result, err := rp.produceInternal(t.Context(), producerCASUpsert(t))
+				require.NoError(t, err)
+				require.EqualValues(t, 456, result.TimeTick)
+			})
+		}
+	})
+
+	t.Run("preserves pre-submission deadline exceeded", func(t *testing.T) {
+		mw := mock_wal.NewMockWAL(t)
+		mw.EXPECT().Unavailable().Return(make(chan struct{})).Maybe()
+		mw.EXPECT().IsAvailable().Return(true).Maybe()
+		mw.EXPECT().Close().Return().Maybe()
+		mw.EXPECT().Append(mock.Anything, mock.Anything).Return(nil, status.MarkAppendNotSubmitted(context.DeadlineExceeded)).Once()
+
+		localProd := newLocalCASProducerHandler(t, mw)
+		rp := NewResumableProducer(func(context.Context, *handler.ProducerOptions) (handlerproducer.Producer, error) {
+			return localProd, nil
+		}, &ProducerOptions{PChannel: "test"})
+		t.Cleanup(rp.Close)
+
+		_, err := rp.produceInternal(t.Context(), producerCASUpsert(t))
+		require.True(t, errors.Is(err, errs.ErrCanceledOrDeadlineExceed))
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.False(t, status.IsAppendOutcomeUnknown(err))
+	})
+
+	t.Run("marks post-DoAppend fenced as outcome unknown", func(t *testing.T) {
+		mw := mock_wal.NewMockWAL(t)
+		mw.EXPECT().Unavailable().Return(make(chan struct{})).Maybe()
+		mw.EXPECT().IsAvailable().Return(true).Maybe()
+		mw.EXPECT().Close().Return().Maybe()
+		fenced := status.NewChannelFenced("test")
+		mw.EXPECT().Append(mock.Anything, mock.Anything).Return(nil, fenced).Once()
+
+		localProd := newLocalCASProducerHandler(t, mw)
+		rp := NewResumableProducer(func(context.Context, *handler.ProducerOptions) (handlerproducer.Producer, error) {
+			return localProd, nil
+		}, &ProducerOptions{PChannel: "test"})
+		t.Cleanup(rp.Close)
+
+		_, err := rp.produceInternal(t.Context(), producerCASUpsert(t))
+		require.True(t, status.IsAppendOutcomeUnknown(err))
+		require.ErrorIs(t, err, fenced)
+	})
 }

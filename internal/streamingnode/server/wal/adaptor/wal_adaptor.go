@@ -159,7 +159,7 @@ func (w *walAdaptorImpl) GetSalvageCheckpoint() []*utility.ReplicateCheckpoint {
 // Append writes a record to the log.
 func (w *walAdaptorImpl) Append(ctx context.Context, msg message.MutableMessage) (_ *wal.AppendResult, err error) {
 	if !w.lifetime.Add(typeutil.LifetimeStateWorking) {
-		return nil, status.NewOnShutdownError("wal is on shutdown")
+		return nil, status.MarkAppendNotSubmitted(status.NewOnShutdownError("wal is on shutdown"))
 	}
 	defer w.lifetime.Done()
 
@@ -174,7 +174,7 @@ func (w *walAdaptorImpl) Append(ctx context.Context, msg message.MutableMessage)
 
 	if w.isFenced.Load() {
 		// if the wal is fenced, we should reject all append operations.
-		return nil, status.NewChannelFenced(w.Channel().String())
+		return nil, status.MarkAppendNotSubmitted(status.NewChannelFenced(w.Channel().String()))
 	}
 
 	if msg.MessageType().IsDMLMessageType() && w.IsRejected() {
@@ -185,9 +185,9 @@ func (w *walAdaptorImpl) Append(ctx context.Context, msg message.MutableMessage)
 	// Check if interceptor is ready.
 	select {
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, status.MarkAppendNotSubmitted(ctx.Err())
 	case <-w.availableCtx.Done():
-		return nil, status.NewOnShutdownError("wal is on shutdown")
+		return nil, status.MarkAppendNotSubmitted(status.NewOnShutdownError("wal is on shutdown"))
 	case <-w.interceptorBuildResult.Interceptor.Ready():
 	}
 
