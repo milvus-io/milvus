@@ -283,7 +283,7 @@ func estimateSegmentLoadingExtras(schema *schemapb.CollectionSchema, loadInfo *q
 	}
 	// Stats and deletes are not managed by the evictable caching layer.
 	for _, fieldBinlog := range loadInfo.GetStatslogs() {
-		usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, uint64(loadingFieldBinlogMemorySize(fieldBinlog)))
+		usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, loadingFieldBinlogMemorySize(fieldBinlog))
 	}
 	for _, fieldBinlog := range deltalogs {
 		expansionFactor := float64(2) // Go and C++ delete buffers coexist.

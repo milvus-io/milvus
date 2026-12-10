@@ -155,7 +155,6 @@ func TestPreparedPlanNativeResourceProfile(t *testing.T) {
 		defer plan.Close()
 		require.EqualValues(t, 1500, plan.NativeAdded.MemoryBytes+plan.NativeAdded.DiskBytes-baseline.NativeAdded.MemoryBytes-baseline.NativeAdded.DiskBytes)
 	})
-
 }
 
 func TestPreparedReadStatePlanUsesCollectionScope(t *testing.T) {
