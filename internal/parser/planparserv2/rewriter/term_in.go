@@ -187,6 +187,12 @@ func (v *visitor) combineAndInWithEqual(parts []*planpb.Expr) []*planpb.Expr {
 		if g.term == nil || len(g.eqIdxs) == 0 {
 			continue
 		}
+		// An empty intersection on a nullable field or missing path leaves
+		// multiple IN predicates intact. Checking only g.term (the last IN)
+		// must not consume the other sets and lose their constraints.
+		if len(g.termIdxs) != 1 {
+			continue
+		}
 		// Build set of eq values and check presence in term set.
 		termVals := g.term.GetValues()
 		eqUnique := []*planpb.GenericValue{}
