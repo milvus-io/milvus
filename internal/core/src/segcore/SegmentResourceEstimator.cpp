@@ -1071,6 +1071,7 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
             groups_by_id.try_emplace(group.fieldid(), &group);
         }
     }
+    std::unordered_map<int64_t, std::unordered_set<int64_t>> members_by_group;
     // Resolve membership when an ID lookup misses or names a different projection.
     std::optional<std::unordered_map<int64_t, std::vector<int>>>
         groups_by_field;
@@ -1103,15 +1104,28 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
                 found == groups_by_id.end() ? nullptr : found->second;
             // Diff keys are manifest positions, whereas descriptor IDs may be
             // persistent group or field IDs. Numeric equality is insufficient.
-            if (source && !std::all_of(ids.begin(), ids.end(), [&](FieldId id) {
-                    const auto& members = source->child_fields();
-                    return members.empty()
-                               ? source->fieldid() == id.get()
-                               : std::find(members.begin(),
-                                           members.end(),
-                                           id.get()) != members.end();
-                })) {
-                source = nullptr;
+            if (source) {
+                const auto& members = source->child_fields();
+                const std::unordered_set<int64_t>* indexed_members = nullptr;
+                if (!members.empty()) {
+                    if (members_by_group.empty()) {
+                        members_by_group.reserve(groups_by_id.size());
+                    }
+                    auto [it, inserted] =
+                        members_by_group.try_emplace(group_id);
+                    if (inserted) {
+                        it->second.reserve(members.size());
+                        it->second.insert(members.begin(), members.end());
+                    }
+                    indexed_members = &it->second;
+                }
+                if (!std::all_of(ids.begin(), ids.end(), [&](FieldId id) {
+                        return indexed_members
+                                   ? indexed_members->contains(id.get())
+                                   : source->fieldid() == id.get();
+                    })) {
+                    source = nullptr;
+                }
             }
             proto::segcore::FieldBinlog fallback;
             if (!source) {
