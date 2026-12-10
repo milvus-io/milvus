@@ -144,6 +144,59 @@ TEST_F(SegmentResourceEstimatorTest, EmptyDiffHasNoLoadingCost) {
     EXPECT_EQ(estimate.max_disk_bytes, 0);
 }
 
+TEST_F(SegmentResourceEstimatorTest, JsonStatsDiffUsesCapturedMemoryMetadata) {
+    proto::cgo::BatchLoadResourceRequest request;
+    auto* input = AddFieldSegment(request, proto::schema::Int64, 0);
+    auto* pk = input->mutable_schema()->mutable_fields(0);
+    pk->set_name("pk");
+    pk->set_is_primary_key(true);
+    auto* json = input->mutable_schema()->add_fields();
+    json->set_fieldid(101);
+    json->set_name("json");
+    json->set_data_type(proto::schema::JSON);
+    auto schema = Schema::ParseFrom(input->schema());
+    auto layout = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope::FromLegacySchema(*schema));
+    // The original estimate request has no stats; manifest resolution populated
+    // only the native target. File bytes deliberately differ from memory bytes.
+    proto::segcore::SegmentLoadInfo info;
+    auto& stats = (*info.mutable_jsonkeystatslogs())[101];
+    stats.set_fieldid(101);
+    stats.set_memory_size(1000);
+    stats.set_log_size(100);
+    SegmentLoadInfo target(info, layout);
+    for (bool mmap : {false, true}) {
+        for (bool replace : {false, true}) {
+            LoadDiff diff;
+            auto load = target.ConvertJsonKeyStatsToLoadJsonKeyIndexInfo(
+                stats, FieldId(101), layout);
+            load->set_enable_mmap(mmap);
+            (replace ? diff.json_stats_to_replace : diff.json_stats_to_load)
+                .emplace(FieldId(101), load);
+            const auto estimate = EstimateLoadDiffResources(
+                request, target, diff, layout, 1, 1.5);
+            EXPECT_EQ(estimate.added_memory_bytes, mmap ? 0 : 1500);
+            EXPECT_EQ(estimate.added_disk_bytes, mmap ? 1500 : 0);
+            const auto peak =
+                AggregateSegmentLoadResources(&estimate.profile, 1);
+            EXPECT_EQ(peak.memory_bytes, estimate.added_memory_bytes);
+            EXPECT_EQ(peak.disk_bytes, estimate.added_disk_bytes);
+            EXPECT_EQ(estimate.resources.max_memory_bytes, peak.memory_bytes);
+            EXPECT_EQ(estimate.resources.max_disk_bytes, peak.disk_bytes);
+        }
+    }
+    LoadDiff unchanged;
+    const auto retained =
+        EstimateLoadDiffResources(request, target, unchanged, layout);
+    EXPECT_EQ(retained.added_memory_bytes, 0);
+    EXPECT_EQ(retained.added_disk_bytes, 0);
+    unchanged.json_stats_to_drop.insert(FieldId(101));
+    const auto dropped =
+        EstimateLoadDiffResources(request, target, unchanged, layout);
+    EXPECT_EQ(dropped.added_memory_bytes, 0);
+    EXPECT_EQ(dropped.added_disk_bytes, 0);
+}
+
 TEST_F(SegmentResourceEstimatorTest, TextDiffChargesNewReaderAndElementBitmap) {
     proto::cgo::BatchLoadResourceRequest request;
     auto* input = AddFieldSegment(request, proto::schema::Int64, 1000);

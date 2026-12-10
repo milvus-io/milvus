@@ -297,7 +297,8 @@ func estimateSegmentLoadingExtras(schema *schemapb.CollectionSchema, loadInfo *q
 	for range len(schema.GetStructArrayFields()) {
 		usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, scaleLoadBytes(float64(rowCount), 44))
 	}
-	if options.TieredEvictionEnabled {
+	// The prepared native plan accounts for text and JSON-stat actions.
+	if options.TieredEvictionEnabled || prepared {
 		return usage
 	}
 	for _, stats := range loadInfo.GetJsonKeyStatsLogs() {
@@ -307,10 +308,6 @@ func estimateSegmentLoadingExtras(schema *schemapb.CollectionSchema, loadInfo *q
 		} else {
 			usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, size)
 		}
-	}
-	// The prepared native plan already accounts for text-index actions.
-	if prepared {
-		return usage
 	}
 	validityBitmapBytes := estimateTantivyValidityBitmapBytes(loadInfo.GetNumOfRows())
 	for _, stats := range loadInfo.GetTextStatsLogs() {

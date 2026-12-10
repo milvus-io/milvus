@@ -54,6 +54,12 @@ use source sizes to estimate the output and reserve one Tantivy writer per
 segment because the fields build sequentially. That writer allowance applies
 in tiered mode as well, before the completed reader is registered in the cache.
 
+Prepared plans also count JSON stats selected for loading or replacement. The
+estimate uses `memory_size` from the captured target (including manifest-resolved
+stats), the existing JSON expansion factor, and the diff's mmap setting. Retained
+or dropped stats add no new budget. Go ancillary estimates exclude these costs
+for prepared loads; stateless estimates retain their existing JSON policy.
+
 ## SegmentLoadPacer admission
 
 The loader owns preparation, execution, publication and failure cleanup. Its

@@ -23,12 +23,14 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -129,6 +131,31 @@ func TestPreparedPlanNativeResourceProfile(t *testing.T) {
 	require.NoError(t, err)
 	defer indexed.Close()
 	require.True(t, indexed.HasIndexLoads)
+
+	t.Run("JSON stats expansion reaches native plan", func(t *testing.T) {
+		jsonSchema := proto.Clone(schema).(*schemapb.CollectionSchema)
+		jsonSchema.Fields = append(jsonSchema.Fields, &schemapb.FieldSchema{FieldID: 101, Name: "json", DataType: schemapb.DataType_JSON})
+		jsonCollection, err := CreateCCollection(&CreateCCollectionRequest{CollectionID: 100, Schema: jsonSchema})
+		require.NoError(t, err)
+		defer jsonCollection.Release()
+		jsonInfo := proto.Clone(info).(*querypb.SegmentLoadInfo)
+		jsonInfo.IndexInfos = nil
+		jsonInfo.BinlogPaths = append(jsonInfo.BinlogPaths, &datapb.FieldBinlog{FieldID: 101, Binlogs: []*datapb.Binlog{{EntriesNum: 10, MemorySize: 100, LogPath: "/must/not/read/json"}}})
+		jsonSegment, err := CreateCSegment(&CreateCSegmentRequest{Collection: jsonCollection, SegmentID: 100, SegmentType: SegmentTypeSealed, LoadInfo: jsonInfo})
+		require.NoError(t, err)
+		defer jsonSegment.Release()
+		baseline, err := PrepareSegmentLoadPlan(context.Background(), jsonSegment, jsonSchema, 0, jsonInfo, false)
+		require.NoError(t, err)
+		defer baseline.Close()
+		jsonInfo.JsonKeyStatsLogs = map[int64]*datapb.JsonKeyStats{101: {FieldID: 101, Version: 1, BuildID: 1, MemorySize: 1000, LogSize: 100, Files: []string{"/must/not/read/json_stats"}, JsonKeyStatsDataFormat: common.JSONStatsDataFormatVersion}}
+		factor := params.QueryNodeCfg.JSONKeyStatsExpansionFactor.SwapTempValue("1.5")
+		defer params.QueryNodeCfg.JSONKeyStatsExpansionFactor.SwapTempValue(factor)
+		plan, err := PrepareSegmentLoadPlan(context.Background(), jsonSegment, jsonSchema, 0, jsonInfo, false)
+		require.NoError(t, err)
+		defer plan.Close()
+		require.EqualValues(t, 1500, plan.NativeAdded.MemoryBytes+plan.NativeAdded.DiskBytes-baseline.NativeAdded.MemoryBytes-baseline.NativeAdded.DiskBytes)
+	})
+
 }
 
 func TestPreparedReadStatePlanUsesCollectionScope(t *testing.T) {

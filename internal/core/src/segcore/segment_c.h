@@ -152,6 +152,7 @@ EstimatePreparedSegmentLoad(CSegmentLoadPlan plan,
                             const uint8_t* request,
                             uint64_t length,
                             double text_index_expansion,
+                            double json_stats_expansion,
                             CSegmentLoadEstimate* result);
 
 // Future returns a bool: false means stale, with no payload load started.

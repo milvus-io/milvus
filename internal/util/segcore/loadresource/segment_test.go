@@ -1055,3 +1055,18 @@ func TestLoadingResourceSaturatesCorePlusExtras(t *testing.T) {
 	require.Equal(t, uint64(math.MaxUint64), total.MemoryBytes)
 	require.Equal(t, uint64(math.MaxUint64), perSegment[0].MemoryBytes)
 }
+
+func TestPreparedResourcesDoNotRepeatJSONStats(t *testing.T) {
+	schema := &schemapb.CollectionSchema{}
+	info := &querypb.SegmentLoadInfo{JsonKeyStatsLogs: map[int64]*datapb.JsonKeyStats{101: {MemorySize: 1000, LogSize: 100}}}
+	for _, mmap := range []bool{false, true} {
+		options := SegmentLoadingEstimateOptions{MmapJSONStats: mmap, JSONKeyStatsExpansionFactor: 1.5}
+		expected := SegmentResourceUsage{MemoryBytes: 1500}
+		if mmap {
+			expected = SegmentResourceUsage{DiskBytes: 1500}
+		}
+		require.Equal(t, expected, estimateSegmentLoadingExtras(schema, info, options, 0, 0, false))
+		require.Equal(t, SegmentResourceUsage{}, estimateSegmentLoadingExtras(schema, info, options, 0, 0, true))
+		require.Equal(t, expected, PreparedLoadingResource(schema, info, expected, options))
+	}
+}
