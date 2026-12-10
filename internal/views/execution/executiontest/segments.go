@@ -73,6 +73,7 @@ const (
 )
 
 type Options struct {
+	PKType           schemapb.DataType
 	NQ               int64
 	TopK             int64
 	OutputFieldIDs   []int64
@@ -114,7 +115,11 @@ func NewSegments(t *testing.T, numSegments int, msgLength int, opts Options) *Se
 	if opts.NullableVec {
 		schema = mock_segcore.GenTestCollectionSchemaWithNullableVec("test-late-mat", schemapb.DataType_Int64)
 	} else {
-		schema = mock_segcore.GenTestCollectionSchema("test-late-mat", schemapb.DataType_Int64, true)
+		pkType := opts.PKType
+		if pkType == schemapb.DataType_None {
+			pkType = schemapb.DataType_Int64
+		}
+		schema = mock_segcore.GenTestCollectionSchema("test-late-mat", pkType, true)
 	}
 	indexMeta := mock_segcore.GenTestIndexMeta(collectionID, schema)
 

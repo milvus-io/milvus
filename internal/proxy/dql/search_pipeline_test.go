@@ -4622,7 +4622,7 @@ func (s *SearchPipelineSuite) TestIsSameGroupByValue() {
 	s.False(isSameGroupByValue(boolField, 1, 2)) // true != false
 }
 
-func (s *SearchPipelineSuite) TestNewSearchReduceOperatorUsesPipelineOffsetParam() {
+func (s *SearchPipelineSuite) TestNewSearchReduceOperatorDefersOrderByOffset() {
 	task := &SearchTask{
 		ctx: context.Background(),
 		SearchRequest: &internalpb.SearchRequest{
@@ -4640,7 +4640,8 @@ func (s *SearchPipelineSuite) TestNewSearchReduceOperatorUsesPipelineOffsetParam
 		queryInfos: []*planpb.QueryInfo{{}},
 	}
 
-	op, err := newSearchReduceOperator(task, map[string]any{reduceOffsetParamKey: int64(0)})
+	task.orderByFields = []OrderByField{{FieldName: "price"}}
+	op, err := newSearchReduceOperator(task, nil)
 
 	s.NoError(err)
 	s.Equal(int64(0), op.(*searchReduceOperator).offset)
@@ -8150,67 +8151,76 @@ func (s *SearchPipelineSuite) TestReorderFieldDataUnhandledType() {
 	s.Contains(err.Error(), "unhandled data type")
 }
 
-// TestNewSearchPipelineWithOrderBy tests that newSearchPipeline correctly routes
-// to searchWithOrderByPipe when orderByFields is set
 func (s *SearchPipelineSuite) TestNewSearchPipelineWithOrderBy() {
-	collectionName := "test_collection"
-
-	// Mock requery operation
-	f1 := testutils.GenerateScalarFieldData(schemapb.DataType_Int64, "intField", 20)
-	f1.FieldId = 101
-	f2 := testutils.GenerateScalarFieldData(schemapb.DataType_Int64, "int64", 20)
-	f2.FieldId = 100
-	mocker := mockTest(s.T(), (*requeryOperator).requery, &milvuspb.QueryResults{
-		FieldsData: []*schemapb.FieldData{f1, f2},
-	}, segcore.StorageCost{ScannedRemoteBytes: 100, ScannedTotalBytes: 200}, nil)
-	defer mocker.UnPatch()
-
-	task := &SearchTask{
-		ctx:            context.Background(),
-		collectionName: collectionName,
-		SearchRequest: &internalpb.SearchRequest{
-			Base: &commonpb.MsgBase{
-				MsgType:   commonpb.MsgType_Search,
-				Timestamp: uint64(time.Now().UnixNano()),
-			},
-			MetricType:   "L2",
-			Topk:         10,
-			Nq:           2,
-			PartitionIDs: []int64{1},
-			CollectionID: 1,
-			DbID:         1,
-			IsAdvanced:   false, // Regular search, not hybrid
-		},
-		schema: &schemaInfo{
-			CollectionSchema: &schemapb.CollectionSchema{
-				Fields: []*schemapb.FieldSchema{
-					{FieldID: 100, Name: "int64", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
-					{FieldID: 101, Name: "intField", DataType: schemapb.DataType_Int64},
-				},
-			},
-			PkField: &schemapb.FieldSchema{FieldID: 100, Name: "int64", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
-		},
-		queryInfos:             []*planpb.QueryInfo{{}},
-		translatedOutputFields: []string{"intField"},
-		request:                &milvuspb.SearchRequest{Namespace: nil},
-		// Set orderByFields to trigger searchWithOrderByPipe
-		orderByFields: []OrderByField{
-			{FieldName: "intField", OutputFieldName: "intField", Ascending: true},
-		},
+	schema := mustNewSchemaInfo(&schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 101, Name: "price", DataType: schemapb.DataType_Int64},
+		{FieldID: 102, Name: "vec", DataType: schemapb.DataType_FloatVector, TypeParams: []*commonpb.KeyValuePair{{Key: "dim", Value: "2"}}},
+	}})
+	for _, tc := range []struct {
+		name        string
+		policy      string
+		outputPrice bool
+		requeries   int
+	}{
+		{"covered", "outputvector", true, 0},
+		{"missing price", "outputvector", false, 1},
+		{"forced", "always", true, 1},
+	} {
+		s.Run(tc.name, func() {
+			t := s.T()
+			params := paramtable.Get()
+			policy := &params.CommonCfg.SearchRequeryPolicy
+			oldPolicy := policy.GetValue()
+			require.NoError(t, params.Save(policy.Key, tc.policy))
+			t.Cleanup(func() { params.Save(policy.Key, oldPolicy) })
+			task := &SearchTask{
+				ctx: t.Context(), schema: schema,
+				SearchRequest: &internalpb.SearchRequest{Base: &commonpb.MsgBase{}, CollectionID: 1, Nq: 1},
+				request: &milvuspb.SearchRequest{SearchParams: []*commonpb.KeyValuePair{
+					{Key: AnnsFieldKey, Value: "vec"},
+					{Key: TopKKey, Value: "2"},
+					{Key: OffsetKey, Value: "1"},
+					{Key: OrderByFieldsKey, Value: "price"},
+					{Key: "metric_type", Value: "COSINE"},
+				}},
+			}
+			if tc.outputPrice {
+				task.request.OutputFields = []string{"price"}
+				task.translatedOutputFields = task.request.OutputFields
+				task.OutputFieldsId = []int64{101}
+			}
+			require.NoError(t, task.initSearchRequest(t.Context()))
+			p, err := newSearchPipeline(task)
+			require.NoError(t, err)
+			ids := testSearchResultIDs(1, 2, 3)
+			price := testutils.GenerateScalarFieldDataWithID(schemapb.DataType_Int64, "price", 101, 3)
+			price.GetScalars().GetLongData().Data = []int64{30, 10, 20}
+			fields := []*schemapb.FieldData{typeutil.PrimaryFieldDataFromIDs(schema.PkField, ids), price}
+			requery := mockTest(t, (*requeryOperator).requery, &milvuspb.QueryResults{FieldsData: fields}, segcore.StorageCost{}, nil)
+			defer requery.UnPatch()
+			data := &schemapb.SearchResultData{
+				NumQueries: 1, TopK: 3, Topks: []int64{3}, Ids: ids, Scores: []float32{3, 2, 1},
+			}
+			if tc.requeries == 0 {
+				data.FieldsData = fields
+			}
+			blob, err := proto.Marshal(data)
+			require.NoError(t, err)
+			result, _, err := p.Run(t.Context(), s.span, []*internalpb.SearchResults{{
+				NumQueries: 1, TopK: 3, MetricType: "COSINE", SlicedBlob: blob,
+			}}, segcore.StorageCost{})
+			require.NoError(t, err)
+			require.Equal(t, tc.requeries, requery.Times())
+			require.Equal(t, []int64{3, 1}, result.Results.Ids.GetIntId().GetData())
+			if tc.outputPrice {
+				require.Len(t, result.Results.FieldsData, 1)
+				require.Equal(t, []int64{20, 30}, result.Results.FieldsData[0].GetScalars().GetLongData().GetData())
+			} else {
+				require.Empty(t, result.Results.FieldsData)
+			}
+		})
 	}
-
-	// Use newSearchPipeline (the actual entry point)
-	pipeline, err := newSearchPipeline(task)
-	s.NoError(err)
-	s.NotNil(pipeline)
-
-	// Run the pipeline with test data
-	sr := genTestSearchResultData(2, 10, schemapb.DataType_Int64, "intField", 101, false)
-	results, _, err := pipeline.Run(context.Background(), s.span, []*internalpb.SearchResults{sr}, segcore.StorageCost{ScannedRemoteBytes: 100, ScannedTotalBytes: 200})
-	s.NoError(err)
-	s.NotNil(results)
-	s.NotNil(results.Results)
-	s.Equal(int64(2), results.Results.NumQueries)
 }
 
 func (s *SearchPipelineSuite) TestNewRequeryOperator_WithHighlightDynamicFields() {

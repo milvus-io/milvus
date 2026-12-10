@@ -31,6 +31,7 @@ type Search struct {
 	result                 *internalpb.SearchResults
 	nq, topk               int64
 	originNqs, originTopks []int64
+	pkOnlyOutput           *schemapb.FieldSchema
 	placeholderGroup       []byte
 	others                 []*Search
 	tr                     *timerecord.TimeRecorder

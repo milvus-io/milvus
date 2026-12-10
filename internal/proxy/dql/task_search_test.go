@@ -5311,6 +5311,51 @@ func TestSearchTask_InitSearchRequestWithStructArrayFields(t *testing.T) {
 	}
 }
 
+func TestSearchTask_OrderByPKDynamicProjection(t *testing.T) {
+	paramtable.Init()
+	schema := newFunctionChainJSONTestSchema().CollectionSchema
+	schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
+		FieldID: 104, Name: "vec", DataType: schemapb.DataType_FloatVector,
+		TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "2"}},
+	})
+	info := mustNewSchemaInfo(schema)
+	for _, tc := range []struct {
+		name          string
+		outputs, keys []string
+	}{
+		{"one key", []string{"tag"}, []string{"tag"}},
+		{"whole column and one key", []string{common.MetaFieldName, "tag"}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := &SearchTask{
+				ctx: t.Context(), schema: info,
+				SearchRequest: &internalpb.SearchRequest{Base: &commonpb.MsgBase{}},
+				request: &milvuspb.SearchRequest{OutputFields: tc.outputs, SearchParams: []*commonpb.KeyValuePair{
+					{Key: AnnsFieldKey, Value: "vec"},
+					{Key: TopKKey, Value: "1"},
+					{Key: common.MetricTypeKey, Value: metric.L2},
+					{Key: OrderByFieldsKey, Value: "pk"},
+				}},
+			}
+			var err error
+			task.translatedOutputFields, task.userOutputFields, task.userDynamicFields, _, _, err = translateOutputFields(tc.outputs, info, true)
+			require.NoError(t, err)
+			task.OutputFieldsId, err = getOutputFieldIDs(info, task.translatedOutputFields)
+			require.NoError(t, err)
+			require.NoError(t, task.initSearchRequest(t.Context()))
+			var plan planpb.PlanNode
+			require.NoError(t, proto.Unmarshal(task.SerializedExprPlan, &plan))
+			require.Contains(t, plan.GetOutputFieldIds(), int64(103))
+			require.ElementsMatch(t, tc.keys, plan.GetDynamicFields())
+			p, err := newSearchPipeline(task)
+			require.NoError(t, err)
+			for _, node := range p.nodes {
+				require.NotEqual(t, requeryOp, node.opName)
+			}
+		})
+	}
+}
+
 func TestSearchTask_L2DynamicInputProjection(t *testing.T) {
 	paramtable.Init()
 	policy := &paramtable.Get().CommonCfg.SearchRequeryPolicy
@@ -5338,6 +5383,7 @@ func TestSearchTask_L2DynamicInputProjection(t *testing.T) {
 		{name: "shared root and ordinary JSON", outputs: []string{"title"}, paths: []string{`$meta["profile"]["rank"]`, `$meta["profile"]["bonus"]`, `metadata["value"]`}, expected: []string{"title", "profile"}},
 		{name: "input already requested", outputs: []string{"rank"}, paths: []string{`$meta["rank"]`}, expected: []string{"rank"}},
 		{name: "no dynamic output", outputs: []string{"pk"}, paths: []string{`$meta["rank"]`}},
+		{name: "complete dynamic root with output and highlight keys", outputs: []string{"tag", common.MetaFieldName}, paths: []string{`$meta["rank"]`}, highlight: []string{"content"}},
 		{name: "complete dynamic root", outputs: []string{common.MetaFieldName}, paths: []string{`$meta["rank"]`}},
 		{name: "ordinary JSON input", outputs: []string{"title"}, paths: []string{`metadata["rank"]`}, expected: []string{"title"}},
 		{name: "highlight and rerank inputs", outputs: []string{"title"}, paths: []string{`$meta["rank"]`}, highlight: []string{"content"}, expected: []string{"title", "content", "rank"}},

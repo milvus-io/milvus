@@ -493,42 +493,80 @@ func TestLateMaterializeOutputFields_NoOutputFieldsCanceled(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 }
 
-func TestLateMaterializeOutputFields_OnlyPrimaryKey(t *testing.T) {
-	const primaryKeyFieldID int64 = 109
+func TestExecuteSearchOnlyPrimaryKey(t *testing.T) {
+	for _, pkType := range []schemapb.DataType{schemapb.DataType_Int64, schemapb.DataType_VarChar} {
+		t.Run(pkType.String(), func(t *testing.T) {
+			ts := executiontest.NewSegments(t, 2, 100, executiontest.Options{
+				PKType: pkType, SkipSearchReq: true,
+				MutateInsertData: func(_ int, data *storage.InsertData) {
+					timestamps := data.Data[common.TimeStampField].(*storage.Int64FieldData).Data
+					for i := range timestamps {
+						timestamps[i] += 10
+					}
+				},
+			})
+			defer ts.Cleanup()
+			pk, err := typeutil.GetPrimaryFieldSchema(ts.Collection.Schema())
+			require.NoError(t, err)
+			req, err := mock_segcore.GenQueryRequest(ts.Collection.GetCCollection(), ts.SegmentIDs, 2, 5, executiontest.CollectionID)
+			require.NoError(t, err)
+			var plan planpb.PlanNode
+			require.NoError(t, proto.Unmarshal(req.Req.SerializedExprPlan, &plan))
+			plan.OutputFieldIds = []int64{pk.GetFieldID()}
+			req.Req.SerializedExprPlan, err = proto.Marshal(&plan)
+			require.NoError(t, err)
+			fill := mockey.Mock(segcore.FillOutputFieldsOrdered).Return([]byte(nil), merr.ErrServiceInternal).Build()
+			defer fill.UnPatch()
 
-	ts := executiontest.NewSegments(t, 1, 100, executiontest.Options{
-		NQ:             1,
-		TopK:           5,
-		OutputFieldIDs: []int64{primaryKeyFieldID},
-	})
-	defer ts.Cleanup()
-
-	reduceResult, segDFs := runGoReducePipeline(t, ts)
-	defer func() {
-		reduceResult.DF.Release()
-		for _, df := range segDFs {
-			df.Release()
-		}
-	}()
-
-	searchResultData, err := marshalReduceResult(reduceResult)
-	require.NoError(t, err)
-
-	plan := ts.SearchReq.Plan()
-	require.True(t, plan.HasTargetEntries())
-	require.NoError(t, lateMaterializeOutputFields(
-		context.Background(),
-		ts.SearchResults,
-		plan,
-		reduceResult.Sources,
-		searchResultData,
-	))
-
-	require.Len(t, searchResultData.FieldsData, 1)
-	assert.Equal(t, primaryKeyFieldID, searchResultData.FieldsData[0].GetFieldId())
-	pkData := searchResultData.FieldsData[0].GetScalars().GetLongData().GetData()
-	require.NotNil(t, searchResultData.GetIds().GetIntId())
-	assert.Equal(t, searchResultData.GetIds().GetIntId().GetData(), pkData)
+			for _, empty := range []bool{false, true} {
+				if empty {
+					req.Req.MvccTimestamp = 1 // before the inserted rows
+				}
+				task := NewSearch(t.Context(), ts.Collection, req, 1)
+				require.NoError(t, task.Execute(ts.Manager, nil))
+				result := task.SearchResult()
+				// QueryView schedules a separate field fetch per segment after reduce.
+				// PK-only outputs must be ready without scheduling that phase.
+				prepared, err := PrepareViewSearch(t.Context(), ts.Collection, req, 1)
+				require.NoError(t, err)
+				defer prepared.Release()
+				parts := make([]*ViewSearchPart, len(ts.Segments))
+				for i := range ts.Segments {
+					parts[i] = &ViewSearchPart{}
+					defer parts[i].Release()
+					require.NoError(t, parts[i].Scan(t.Context(), prepared, ts.Segments[i:i+1], false))
+				}
+				hits, err := ReduceViewSearch(t.Context(), parts)
+				require.NoError(t, err)
+				defer hits.Release()
+				require.Zero(t, hits.FetchCount())
+				results, err := hits.Results(t.Context())
+				require.NoError(t, err)
+				require.Len(t, results, 1)
+				for _, res := range []*internalpb.SearchResults{result, results[0]} {
+					data := res.GetResultData()
+					if data == nil {
+						data = &schemapb.SearchResultData{}
+						require.NoError(t, proto.Unmarshal(res.GetSlicedBlob(), data))
+					}
+					require.Equal(t, empty, len(data.GetScores()) == 0)
+					require.Len(t, data.FieldsData, 1)
+					column := data.FieldsData[0]
+					require.Equal(t, pk.GetFieldID(), column.GetFieldId())
+					require.Equal(t, pk.GetName(), column.GetFieldName())
+					require.Equal(t, pkType, column.GetType())
+					if pkType == schemapb.DataType_Int64 {
+						require.NotNil(t, column.GetScalars().GetLongData())
+						require.Equal(t, data.Ids.GetIntId().GetData(), column.GetScalars().GetLongData().GetData())
+					} else {
+						require.NotNil(t, column.GetScalars().GetStringData())
+						require.Equal(t, data.Ids.GetStrId().GetData(), column.GetScalars().GetStringData().GetData())
+					}
+				}
+				require.Zero(t, fill.Times())
+			}
+		})
+	}
 }
 
 func TestLateMaterializeOutputFields_PreservesPrimaryKeyWithOtherFields(t *testing.T) {
@@ -1087,7 +1125,7 @@ func TestExecuteFilterOnly(t *testing.T) {
 	require.NoError(t, err)
 	defer searchReqFilterOnly.Delete()
 
-	prepare := mockey.Mock(prepareQueryNodeFunctionChains).Return((*preparedQueryNodeFunctionChains)(nil), merr.ErrServiceInternal).Build()
+	prepare := mockey.Mock((*Search).prepareSearchPlan).Return((*preparedQueryNodeFunctionChains)(nil), merr.ErrServiceInternal).Build()
 	defer prepare.UnPatch()
 
 	task := NewSearch(ctx, ts.Collection, queryReq, 1)

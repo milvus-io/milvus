@@ -119,6 +119,21 @@ func (p *ViewSearchPart) Release() {
 	}
 }
 
+// Decode the plan once for function chains and the final output projection.
+func (t *Search) prepareSearchPlan(serializedPlan []byte) (*preparedQueryNodeFunctionChains, error) {
+	plan, err := extractPlanWithScorers(serializedPlan)
+	if err != nil {
+		return nil, merr.WrapErrServiceInternalErr(err, "querynode function chain: failed to parse search plan")
+	}
+	schema := t.collection.Schema()
+	if fields := plan.GetOutputFieldIds(); len(fields) == 1 {
+		if field := typeutil.GetFieldByID(schema, fields[0]); field.GetIsPrimaryKey() {
+			t.pkOnlyOutput = field
+		}
+	}
+	return prepareQueryNodeFunctionChainsFromPlan(plan, schema)
+}
+
 func (t *Search) prepareSegmentSearch() (*segcore.SearchRequest, *preparedQueryNodeFunctionChains, error) {
 	if err := t.combinePlaceHolderGroups(); err != nil {
 		return nil, nil, err
@@ -130,7 +145,7 @@ func (t *Search) prepareSegmentSearch() (*segcore.SearchRequest, *preparedQueryN
 	t.setTakeForOutputAllowed(req)
 	var prepared *preparedQueryNodeFunctionChains
 	if !req.FilterOnly() {
-		prepared, err = prepareQueryNodeFunctionChains(t.req.GetReq().GetSerializedExprPlan(), t.collection.Schema())
+		prepared, err = t.prepareSearchPlan(t.req.GetReq().GetSerializedExprPlan())
 		if err != nil {
 			req.Delete()
 			return nil, nil, err
@@ -303,7 +318,7 @@ func (hits *ViewSearchHits) storeOutput(i int, reduced *mergeResult) error {
 		ids[j] = strings.Clone(id)
 	}
 	hits.outputs[i] = out
-	if p.request.Plan().HasTargetEntries() {
+	if t.pkOnlyOutput == nil && p.request.Plan().HasTargetEntries() {
 		row := 0
 		for _, perNQ := range reduced.Sources {
 			for _, src := range perNQ {

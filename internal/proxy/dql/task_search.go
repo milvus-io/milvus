@@ -976,7 +976,7 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 			allFieldIDs.Insert(rerankInputFieldIDs...)
 			allFieldIDs.Insert(primaryFieldSchema.FieldID)
 			plan.OutputFieldIds = allFieldIDs.Collect()
-			plan.DynamicFields = t.userDynamicFields
+			plan.DynamicFields = t.firstRoundDynamicFields()
 		}
 		t.retainRerankDynamicFields(plan)
 		plan.QuerynodeFunctionChains = querynodeFunctionChains
@@ -1311,16 +1311,9 @@ func (t *SearchTask) initSearchRequest(ctx context.Context) error {
 		allFieldIDs.Insert(rerankInputFieldIDs...)
 		allFieldIDs.Insert(primaryFieldSchema.FieldID)
 		plan.OutputFieldIds = allFieldIDs.Collect()
-		plan.DynamicFields = t.userDynamicFields
-		// Merge highlight dynamic fields into plan.DynamicFields
-		if t.highlighter != nil {
-			highlightDynFields := t.highlighter.DynamicFieldNames()
-			if len(highlightDynFields) > 0 {
-				dynFieldSet := typeutil.NewSet[string](plan.DynamicFields...)
-				dynFieldSet.Insert(highlightDynFields...)
-				plan.DynamicFields = dynFieldSet.Collect()
-			}
-		}
+		plan.DynamicFields = t.firstRoundDynamicFields()
+		// Sorting can use the first-round projection if it includes every sort key.
+		t.needRequery = !orderByFieldsCovered(t.orderByFields, plan)
 	}
 	t.retainRerankDynamicFields(plan)
 	plan.QuerynodeFunctionChains = querynodeFunctionChains
@@ -1436,6 +1429,22 @@ func (t *SearchTask) initSearchRequest(ctx context.Context) error {
 		mlog.Stringer("plan", planparserv2.RedactPlanForLog(plan))) // may be very large if a large term is passed; membership blobs are redacted.
 
 	return nil
+}
+
+// An explicit dynamic column (also included by "*") covers any individual keys
+// requested for output or highlighting. An empty key list fetches the whole column.
+func (t *SearchTask) firstRoundDynamicFields() []string {
+	if lo.Contains(t.userOutputFields, common.MetaFieldName) {
+		return nil
+	}
+	if t.highlighter != nil {
+		if keys := t.highlighter.DynamicFieldNames(); len(keys) > 0 {
+			fields := typeutil.NewSet(t.userDynamicFields...)
+			fields.Insert(keys...)
+			return fields.Collect()
+		}
+	}
+	return t.userDynamicFields
 }
 
 // retainRerankDynamicFields keeps hidden L2 inputs in the materialized dynamic
@@ -2254,29 +2263,7 @@ func (t *SearchTask) PostExecute(ctx context.Context) error {
 	primaryFieldSchema, _ := t.schema.GetPkField()
 	if t.userRequestedPkFieldExplicitly {
 		t.result.Results.OutputFields = append(t.result.Results.OutputFields, primaryFieldSchema.GetName())
-		var scalars *schemapb.ScalarField
-		if primaryFieldSchema.GetDataType() == schemapb.DataType_Int64 {
-			scalars = &schemapb.ScalarField{
-				Data: &schemapb.ScalarField_LongData{
-					LongData: t.result.Results.Ids.GetIntId(),
-				},
-			}
-		} else {
-			scalars = &schemapb.ScalarField{
-				Data: &schemapb.ScalarField_StringData{
-					StringData: t.result.Results.Ids.GetStrId(),
-				},
-			}
-		}
-		pkFieldData := &schemapb.FieldData{
-			FieldName: primaryFieldSchema.GetName(),
-			FieldId:   primaryFieldSchema.GetFieldID(),
-			Type:      primaryFieldSchema.GetDataType(),
-			IsDynamic: false,
-			Field: &schemapb.FieldData_Scalars{
-				Scalars: scalars,
-			},
-		}
+		pkFieldData := typeutil.PrimaryFieldDataFromIDs(primaryFieldSchema, t.result.Results.Ids)
 		t.result.Results.FieldsData = append(t.result.Results.FieldsData, pkFieldData)
 	}
 	t.result.Results.PrimaryFieldName = primaryFieldSchema.GetName()

@@ -201,16 +201,14 @@ type searchReduceOperator struct {
 	isSearchAggregation bool
 }
 
-const reduceOffsetParamKey = "reduce_offset"
-
-func newSearchReduceOperator(t *SearchTask, params map[string]any) (operator, error) {
+func newSearchReduceOperator(t *SearchTask, _ map[string]any) (operator, error) {
 	pkField, err := t.schema.GetPkField()
 	if err != nil {
 		return nil, err
 	}
 	offset := t.GetOffset()
-	if v, ok := params[reduceOffsetParamKey].(int64); ok {
-		offset = v
+	if len(t.orderByFields) > 0 {
+		offset = 0 // Apply pagination after sorting the full candidate list.
 	}
 	return &searchReduceOperator{
 		scoreRewritten:      chain.QueryNodeChainsWriteScore(t.request.GetFunctionChains()),
@@ -3679,85 +3677,16 @@ var hybridSearchWithRequeryPipe = &pipelineDef{
 	},
 }
 
-// searchWithOrderByPipe: reduce without offset → requery → organize → order_by
-// For common search with order_by_fields
-var searchWithOrderByPipe = &pipelineDef{
-	name: "searchWithOrderBy",
-	nodes: []*nodeDef{
-		{
-			name:    "reduce",
-			inputs:  []string{pipelineInput, pipelineStorageCost},
-			outputs: []string{"reduced", "score_infos"},
-			params: map[string]any{
-				reduceOffsetParamKey: int64(0),
-			},
-			opName: searchReduceOp,
-		},
-		{
-			name:    "merge",
-			inputs:  []string{"reduced"},
-			outputs: []string{"unique_ids"},
-			opName:  lambdaOp,
-			params: map[string]any{
-				lambdaParamKey: mergeIDsFunc,
-			},
-		},
-		{
-			name:    "requery",
-			inputs:  []string{"unique_ids", pipelineStorageCost},
-			outputs: []string{"fields", pipelineStorageCost},
-			opName:  requeryOp,
-		},
-		{
-			name:    "gen_ids",
-			inputs:  []string{"reduced"},
-			outputs: []string{"ids"},
-			opName:  lambdaOp,
-			params: map[string]any{
-				lambdaParamKey: func(ctx context.Context, span trace.Span, inputs ...any) ([]any, error) {
-					return []any{[]*schemapb.IDs{inputs[0].([]*milvuspb.SearchResults)[0].Results.Ids}}, nil
-				},
-			},
-		},
-		{
-			name:    "organize",
-			inputs:  []string{"fields", "ids"},
-			outputs: []string{"organized_fields"},
-			opName:  organizeOp,
-		},
-		{
-			name:    "pick",
-			inputs:  []string{"reduced", "organized_fields"},
-			outputs: []string{"result"},
-			params: map[string]any{
-				lambdaParamKey: func(ctx context.Context, span trace.Span, inputs ...any) ([]any, error) {
-					result := inputs[0].([]*milvuspb.SearchResults)[0]
-					fields := inputs[1].([][]*schemapb.FieldData)
-					result.Results.FieldsData = fields[0]
-					return []any{result}, nil
-				},
-			},
-			opName: lambdaOp,
-		},
-		{
-			name:    "order_by",
-			inputs:  []string{"result"},
-			outputs: []string{"result"},
-			opName:  orderByOp,
-		},
-	},
+var orderByNode = &nodeDef{
+	name:    "order_by",
+	inputs:  []string{"result"},
+	outputs: []string{"result"},
+	opName:  orderByOp,
 }
 
 func newBuiltInPipeline(t *SearchTask) (*pipeline, error) {
 	if t.aggCtx != nil {
 		return newPipeline(searchWithAggPipe, t)
-	}
-
-	hasOrderBy := len(t.orderByFields) > 0
-
-	// Common search with order_by: reduce without offset, then order and slice.
-	if !t.GetIsAdvanced() && hasOrderBy {
-		return newPipeline(searchWithOrderByPipe, t)
 	}
 
 	hasRerank := t.rerankMeta != nil
@@ -3800,6 +3729,12 @@ func newSearchPipeline(t *SearchTask) (*pipeline, error) {
 
 	if t.aggCtx != nil {
 		return p, nil
+	}
+
+	if len(t.orderByFields) > 0 {
+		if err := p.AddNodes(t, orderByNode); err != nil {
+			return nil, err
+		}
 	}
 
 	if t.highlighter != nil {
