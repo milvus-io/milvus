@@ -17,6 +17,7 @@
 #include "segcore/SegmentResourceEstimator.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <charconv>
 #include <cmath>
@@ -499,11 +500,60 @@ EstimateIndexResourcesFromLoadInfo(const proto::cgo::LoadIndexInfo& info) {
                                     encrypted);
 }
 
+// Borrow descriptor identities for this estimate only; each entry describes
+// one physical projection, whose reader scratch must still be charged in full.
+using ProjectionSources =
+    std::unordered_map<const proto::segcore::FieldBinlog*,
+                       std::vector<const proto::segcore::FieldBinlog*>>;
+
+struct DescriptorResidency {
+    uint64_t bytes = 0;
+    std::unordered_set<int64_t> members;
+    std::array<std::unordered_set<int64_t>, 2> charged_fields;
+
+    explicit DescriptorResidency(const proto::segcore::FieldBinlog& source) {
+        for (const auto& log : source.binlogs()) {
+            bytes = SaturatingAdd(
+                bytes,
+                Nonnegative(log.memory_size() != 0 ? log.memory_size()
+                                                   : log.log_size()));
+        }
+        members.reserve(std::max(1, source.child_fields_size()));
+        if (source.child_fields().empty()) {
+            members.insert(source.fieldid());
+        } else {
+            members.insert(source.child_fields().begin(),
+                           source.child_fields().end());
+        }
+    }
+
+    uint64_t
+    Charge(const proto::segcore::FieldBinlog& projection, bool mmap) {
+        auto& charged = charged_fields[mmap ? 1 : 0];
+        const bool first = charged.empty();
+        if (first) {
+            charged.reserve(members.size());
+        }
+        bool overlaps = false;
+        bool matched = false;
+        for (const auto id : projection.child_fields()) {
+            if (members.contains(id)) {
+                matched = true;
+                overlaps |= !charged.insert(id).second;
+            }
+        }
+        // Disjoint columns share the descriptor's whole-group allowance.
+        // Repeated fields may allocate again; do not discount those operations.
+        return first || overlaps || !matched ? bytes : 0;
+    }
+};
+
 SegmentEstimate
 EstimateSegment(const proto::cgo::SegmentLoadResources& input,
                 const proto::cgo::BatchLoadResourceRequest& request,
                 const RuntimeLimits& limits,
-                bool collect_gpu_resources) {
+                bool collect_gpu_resources,
+                const ProjectionSources* projection_sources) {
     AssertInfo(input.has_schema(), "resource estimate schema is missing");
     const auto fields = FieldsById(input.schema());
     const auto collection_mmap =
@@ -603,6 +653,11 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
         bool external_double_memory = false;
     };
     std::optional<FieldInspection> unknown_inspection;
+    std::unordered_map<const proto::segcore::FieldBinlog*, DescriptorResidency>
+        residency;
+    if (projection_sources) {
+        residency.reserve(projection_sources->size());
+    }
     for (const auto& group : input.fields()) {
         uint64_t bytes = 0;
         uint64_t rows = 0;
@@ -727,12 +782,25 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
                        : (has_vector ? request.mmap_vector_field()
                                      : request.mmap_scalar_field()));
         const bool external = input.external_collection();
+        uint64_t persistent_bytes = bytes;
+        if (projection_sources && !external && !unknown_group_fields) {
+            const auto found = projection_sources->find(&group);
+            if (found != projection_sources->end()) {
+                persistent_bytes = 0;
+                for (const auto* source : found->second) {
+                    auto [it, inserted] =
+                        residency.try_emplace(source, *source);
+                    persistent_bytes = SaturatingAdd(
+                        persistent_bytes, it->second.Charge(group, mmap));
+                }
+            }
+        }
         // External sampling retains the previous conservative string/JSON factor.
         const auto resident = SaturatingMultiply(
-            bytes, external && external_double_memory ? 2u : 1u);
+            persistent_bytes, external && external_double_memory ? 2u : 1u);
         if (mmap) {
             usage.final_disk_bytes =
-                SaturatingAdd(usage.final_disk_bytes, bytes);
+                SaturatingAdd(usage.final_disk_bytes, persistent_bytes);
             usage.mmap_field_count = SaturatingAdd(usage.mmap_field_count, 1u);
         }
         // Unknown groups may contain heap fields even if another field uses mmap.
@@ -745,8 +813,9 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
         }
         if (mmap) {
             result.added_disk_bytes =
-                SaturatingAdd(result.added_disk_bytes, bytes);
-            usage.max_disk_bytes = SaturatingAdd(usage.max_disk_bytes, bytes);
+                SaturatingAdd(result.added_disk_bytes, persistent_bytes);
+            usage.max_disk_bytes =
+                SaturatingAdd(usage.max_disk_bytes, persistent_bytes);
         }
         if (!mmap || unknown_group_fields) {
             result.added_memory_bytes =
@@ -871,7 +940,8 @@ struct BatchResourceEstimate {
 BatchResourceEstimate
 EstimateSegmentResourcesImpl(
     const proto::cgo::BatchLoadResourceRequest& request,
-    LoadDiffResourceEstimate* profile = nullptr) {
+    LoadDiffResourceEstimate* profile = nullptr,
+    const ProjectionSources* projection_sources = nullptr) {
     BatchResourceEstimate response;
     if (request.segments().empty()) {
         return response;
@@ -927,8 +997,8 @@ EstimateSegmentResourcesImpl(
     response.segments.reserve(request.segments_size());
     SegmentEstimate total;
     for (const auto& input : request.segments()) {
-        auto estimate =
-            EstimateSegment(input, request, limits, profile == nullptr);
+        auto estimate = EstimateSegment(
+            input, request, limits, profile == nullptr, projection_sources);
         Accumulate(estimate, total);
         if (profile != nullptr) {
             profile->added_memory_bytes = SaturatingAdd(
@@ -1061,8 +1131,8 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
     add_binlogs(diff.binlogs_to_load);
     add_binlogs(diff.binlogs_to_replace);
 
-    // Column-group sizes remain metadata estimates. Charge the entire group
-    // for each selected projection when per-field sizes are unavailable.
+    // Keep whole-group sizes for each reader. Track descriptor identities so
+    // disjoint projections can share their persistent allowance.
     const auto& supplied = supplied_segment.fields();
     std::unordered_map<int64_t, const proto::segcore::FieldBinlog*>
         groups_by_id;
@@ -1089,6 +1159,7 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
     bool unknown_has_mmap_setting = false;
     bool unknown_explicit_mmap = false;
     bool unknown_vector = false;
+    ProjectionSources projection_sources;
     auto add_groups = [&](const auto& entries) {
         for (const auto& entry : entries) {
             const auto& [group_id, ids] = entry;
@@ -1132,6 +1203,10 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
                     source = nullptr;
                 }
             }
+            std::vector<const proto::segcore::FieldBinlog*> descriptors;
+            if (source) {
+                descriptors.push_back(source);
+            }
             proto::segcore::FieldBinlog fallback;
             if (!source) {
                 // Legacy metadata can be keyed by field rather than group.
@@ -1168,7 +1243,9 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
                 matched_groups.erase(
                     std::unique(matched_groups.begin(), matched_groups.end()),
                     matched_groups.end());
+                descriptors.reserve(matched_groups.size());
                 for (const auto i : matched_groups) {
+                    descriptors.push_back(&supplied.Get(i));
                     for (const auto& log : supplied.Get(i).binlogs()) {
                         *fallback.add_binlogs() = log;
                     }
@@ -1199,6 +1276,7 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
                     continue;
                 }
                 if (fallback.binlogs().empty()) {
+                    descriptors.clear();
                     uint64_t bytes = 0;
                     for (const auto id : ids) {
                         const auto& field = (*fields)[id];
@@ -1220,6 +1298,9 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
             }
             auto* group = input->add_fields();
             *group = *source;
+            if (!descriptors.empty()) {
+                projection_sources.emplace(group, std::move(descriptors));
+            }
             group->set_fieldid(group_id);
             group->clear_child_fields();
             for (const auto id : ids) {
@@ -1254,6 +1335,7 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
         }
     }
     if (diff.load_external_manifest) {
+        projection_sources.clear();
         *input->mutable_fields() = supplied;
     }
     for (const auto id : diff.fields_to_fill_default) {
@@ -1316,7 +1398,9 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
     }
     LoadDiffResourceEstimate profile;
     auto& result = profile.resources;
-    result = EstimateSegmentResourcesImpl(loading, &profile).segments.front();
+    result =
+        EstimateSegmentResourcesImpl(loading, &profile, &projection_sources)
+            .segments.front();
     // The plan already decided which interim indexes need construction.
     std::unordered_set<int64_t> interim_fields;
     for (const auto& ids : diff.interim_indexes_to_build) {
