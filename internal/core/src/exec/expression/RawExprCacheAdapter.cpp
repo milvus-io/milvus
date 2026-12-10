@@ -457,11 +457,6 @@ RawExprCacheAdapter::MarkNullRejecting() {
     input_->MarkNullRejecting();
 }
 
-void
-RawExprCacheAdapter::SetFilterNegated(bool negated) {
-    input_->SetFilterNegated(negated);
-}
-
 bool
 RawExprCacheAdapter::IsCacheable() const {
     return input_->IsCacheable();

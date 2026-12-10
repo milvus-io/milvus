@@ -266,8 +266,8 @@ CompileExpressions(const std::vector<expr::TypedExprPtr>& sources,
         OptimizeCompiledExprs(context, exprs);
     }
 
-    // Apply polarity to the final tree before cache decoration or prefetch so
-    // every EXISTS leaf has its final cache identity.
+    // Apply polarity to the final tree before execution so EXISTS knows
+    // whether legacy stats need an exact recheck.
     for (const auto& expr : exprs) {
         expr->SetFilterNegated(false);
     }

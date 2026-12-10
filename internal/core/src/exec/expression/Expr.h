@@ -455,7 +455,7 @@ class Expr : public std::enable_shared_from_this<Expr> {
         logical_expression_ = std::move(logical);
     }
 
-    virtual ExprCacheSignature
+    ExprCacheSignature
     CacheSignature() const {
         if (logical_expression_) {
             return logical_expression_->CacheSignature();

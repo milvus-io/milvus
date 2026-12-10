@@ -60,9 +60,6 @@ class RawExprCacheAdapter final : public Expr {
     void
     MarkNullRejecting() override;
 
-    void
-    SetFilterNegated(bool negated) override;
-
     bool
     IsCacheable() const override;
 
