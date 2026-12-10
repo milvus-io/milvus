@@ -2357,7 +2357,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                            FieldId field_id);
 
     void
-    PrepareLoadDiffForReopen(
+    StageLoadDiffResources(
         milvus::OpContext* op_ctx,
         SegmentLoadInfo& segment_load_info,
         LoadDiff& load_diff,
@@ -2366,7 +2366,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         milvus::monitor::SegmentLoadTiming* timing = nullptr);
 
     void
-    FinalizeLoadDiffForReopen(milvus::OpContext* op_ctx,
+    FinalizeLoadDiffResources(milvus::OpContext* op_ctx,
                               SegmentLoadInfo& segment_load_info,
                               LoadDiff& load_diff,
                               const SealedFieldLayoutPtr& schema_snapshot,

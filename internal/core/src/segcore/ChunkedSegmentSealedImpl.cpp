@@ -8847,7 +8847,7 @@ ChunkedSegmentSealedImpl::BuildStructElementOffsets(
 }
 
 void
-ChunkedSegmentSealedImpl::PrepareLoadDiffForReopen(
+ChunkedSegmentSealedImpl::StageLoadDiffResources(
     milvus::OpContext* op_ctx,
     SegmentLoadInfo& segment_load_info,
     LoadDiff& diff,
@@ -9209,7 +9209,7 @@ ChunkedSegmentSealedImpl::PrepareLoadDiffForReopen(
 }
 
 void
-ChunkedSegmentSealedImpl::FinalizeLoadDiffForReopen(
+ChunkedSegmentSealedImpl::FinalizeLoadDiffResources(
     milvus::OpContext* op_ctx,
     SegmentLoadInfo& segment_load_info,
     LoadDiff& diff,
@@ -9446,8 +9446,8 @@ ChunkedSegmentSealedImpl::ReopenSchemaLocked(milvus::OpContext* op_ctx,
     staged->commit_ts = current->commit_ts;
     NormalizePublishedState(*staged);
     StagedStateCommitter committer(*this, next_runtime.get(), staged.get());
-    PrepareLoadDiffForReopen(op_ctx, new_local, diff, sch, committer);
-    FinalizeLoadDiffForReopen(op_ctx, new_local, diff, sch, committer);
+    StageLoadDiffResources(op_ctx, new_local, diff, sch, committer);
+    FinalizeLoadDiffResources(op_ctx, new_local, diff, sch, committer);
     new_local.CompactRuntimeInfoForManifest();
     auto published = std::make_shared<const SegmentLoadInfo>(new_local);
     auto delta = MakeStateDelta(sch,
@@ -9542,8 +9542,8 @@ ChunkedSegmentSealedImpl::Reopen(
     staged->commit_ts = current->commit_ts;
     NormalizePublishedState(*staged);
     StagedStateCommitter committer(*this, next_runtime.get(), staged.get());
-    PrepareLoadDiffForReopen(op_ctx, new_local, diff, target_schema, committer);
-    FinalizeLoadDiffForReopen(
+    StageLoadDiffResources(op_ctx, new_local, diff, target_schema, committer);
+    FinalizeLoadDiffResources(
         op_ctx, new_local, diff, target_schema, committer);
     new_local.CompactRuntimeInfoForManifest();
     auto published = std::make_shared<const SegmentLoadInfo>(new_local);
@@ -9706,11 +9706,11 @@ ChunkedSegmentSealedImpl::ApplyLoadDiff(
     staged->commit_ts = current->commit_ts;
     NormalizePublishedState(*staged);
     StagedStateCommitter committer(*this, next_runtime.get(), staged.get());
-    PrepareLoadDiffForReopen(
+    StageLoadDiffResources(
         op_ctx, segment_load_info, diff, schema_snapshot, committer, timing);
     milvus::monitor::SegmentLoadTiming::SwitchTo(
         timing, milvus::monitor::SegmentLoadPhase::Finalize);
-    FinalizeLoadDiffForReopen(
+    FinalizeLoadDiffResources(
         op_ctx, segment_load_info, diff, schema_snapshot, committer);
     milvus::monitor::SegmentLoadTiming::SwitchTo(
         timing, milvus::monitor::SegmentLoadPhase::Publish);
