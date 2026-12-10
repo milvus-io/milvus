@@ -274,7 +274,23 @@ PhyExistsFilterExpr::EvalJsonExistsForDataSegmentByStats() {
                 auto index = segment->GetJsonStats(op_ctx_, field_id);
                 Assert(index.get() != nullptr);
 
-                TargetBitmap res(active_count_);
+                auto shredding_fields =
+                    index->GetShreddingFieldsWithPrefix(pointer);
+                const bool needs_shared_data =
+                    index->NeedsSharedDataForExists(pointer);
+                const auto sole_field = shredding_fields.size() == 1
+                                            ? *shredding_fields.begin()
+                                            : std::string{};
+                const auto sole_type =
+                    shredding_fields.size() == 1
+                        ? index->GetShreddingJsonType(sole_field)
+                        : index::JSONType::UNKNOWN;
+                const bool write_directly =
+                    !needs_shared_data && sole_type != index::JSONType::ARRAY &&
+                    sole_type != index::JSONType::OBJECT &&
+                    sole_type != index::JSONType::NONE &&
+                    sole_type != index::JSONType::UNKNOWN;
+                TargetBitmap res(active_count_, write_directly);
                 TargetBitmapView res_view(res);
 
                 // process shredding data
@@ -283,51 +299,55 @@ PhyExistsFilterExpr::EvalJsonExistsForDataSegmentByStats() {
                         "exists_json_stats_shredding_data", [this](double us) {
                             json_stats_shredding_latency_us_ += us;
                         });
-                    auto shredding_fields =
-                        index->GetShreddingFieldsWithPrefix(pointer);
-                    // Resolve cheap scalar validity first, regardless of field
-                    // name order, before reading any array payloads.
-                    for (const auto& field : shredding_fields) {
-                        if (index->GetShreddingJsonType(field) ==
-                            index::JSONType::ARRAY) {
-                            continue;
-                        }
-                        if (res_view.all()) {
-                            break;
-                        }
-                        TargetBitmap temp_valid(active_count_, true);
-                        TargetBitmapView temp_valid_view(temp_valid);
+                    if (write_directly) {
                         index->ExecutorForGettingValid(
-                            op_ctx_, field, temp_valid_view);
-                        res_view |= temp_valid_view;
-                    }
+                            op_ctx_, sole_field, res_view);
+                    } else {
+                        // Resolve cheap scalar validity first, regardless of field
+                        // name order, before reading any array payloads.
+                        for (const auto& field : shredding_fields) {
+                            if (index->GetShreddingJsonType(field) ==
+                                index::JSONType::ARRAY) {
+                                continue;
+                            }
+                            if (res_view.all()) {
+                                break;
+                            }
+                            TargetBitmap temp_valid(active_count_, true);
+                            TargetBitmapView temp_valid_view(temp_valid);
+                            index->ExecutorForGettingValid(
+                                op_ctx_, field, temp_valid_view);
+                            res_view |= temp_valid_view;
+                        }
 
-                    // Only read arrays if scalar validity left unresolved rows.
-                    for (const auto& field : shredding_fields) {
-                        if (index->GetShreddingJsonType(field) !=
-                            index::JSONType::ARRAY) {
-                            continue;
+                        // Only read arrays if scalar validity left unresolved rows.
+                        for (const auto& field : shredding_fields) {
+                            if (index->GetShreddingJsonType(field) !=
+                                index::JSONType::ARRAY) {
+                                continue;
+                            }
+                            if (res_view.all()) {
+                                break;
+                            }
+                            TargetBitmap array_exists(active_count_, false);
+                            // Fully resolved cells need neither payload nor
+                            // validity. Mixed cells still skip resolved rows in
+                            // the evaluator; its validity output is unused.
+                            index->ExecutorForUnresolvedShreddingData<
+                                std::string_view>(
+                                op_ctx_,
+                                field,
+                                EvaluateShreddedArrayExists,
+                                TargetBitmapView(array_exists),
+                                TargetBitmapView(array_exists),
+                                res_view);
+                            res_view |= TargetBitmapView(array_exists);
                         }
-                        if (res_view.all()) {
-                            break;
-                        }
-                        TargetBitmap array_exists(active_count_, false);
-                        // Fully resolved cells need neither payload nor
-                        // validity. Mixed cells still skip resolved rows in
-                        // the evaluator; its validity output is unused.
-                        index->ExecutorForUnresolvedShreddingData<
-                            std::string_view>(op_ctx_,
-                                              field,
-                                              EvaluateShreddedArrayExists,
-                                              TargetBitmapView(array_exists),
-                                              TargetBitmapView(array_exists),
-                                              res_view);
-                        res_view |= TargetBitmapView(array_exists);
                     }
                 }
 
                 // process shared data
-                if (!res_view.all()) {
+                if (!res_view.all() && needs_shared_data) {
                     milvus::ScopedTimer timer(
                         "exists_json_stats_shared_data", [this](double us) {
                             json_stats_shared_latency_us_ += us;

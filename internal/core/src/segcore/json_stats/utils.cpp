@@ -331,4 +331,34 @@ JsonStatsMeta::DeserializeToKeyFieldMap(const std::string& json_str) {
     return key_field_map;
 }
 
+std::optional<std::unordered_map<std::string, uint32_t>>
+JsonStatsMeta::DeserializeSharedKeyTypeMask(const std::string& json_str) {
+    std::optional<std::unordered_map<std::string, uint32_t>>
+        shared_key_type_mask;
+    try {
+        const auto root = nlohmann::json::parse(json_str);
+        const auto it = root.find(META_KEY_LAYOUT_TYPE_MAP);
+        if (it != root.end()) {
+            shared_key_type_mask.emplace();
+            for (const auto& [column_name, layout_type_str] :
+                 it.value().items()) {
+                if (JsonKeyLayoutTypeFromString(layout_type_str) !=
+                    JsonKeyLayoutType::SHARED) {
+                    continue;
+                }
+                const auto type = GetJsonTypeFromKeyName(column_name);
+                (*shared_key_type_mask)[GetKeyFromColumnName(column_name)] |=
+                    uint32_t{1} << static_cast<uint32_t>(type);
+            }
+        }
+    } catch (const std::bad_alloc&) {
+        throw;
+    } catch (const std::exception& e) {
+        ThrowInfo(ErrorCode::DataFormatBroken,
+                  "Failed to deserialize JsonStatsMeta shared types: {}",
+                  e.what());
+    }
+    return shared_key_type_mask;
+}
+
 }  // namespace milvus::index

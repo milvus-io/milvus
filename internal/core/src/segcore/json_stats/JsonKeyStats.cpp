@@ -192,7 +192,85 @@ PrefetchStatsColumn(OpContext* ctx,
     }
 }
 
+bool
+JsonStatsHasArrayIndexToken(const std::string& pointer) {
+    const std::string_view path(pointer);
+    size_t begin = 0;
+    while (begin < path.size()) {
+        const auto separator = path.find('/', begin);
+        const auto end = separator == std::string_view::npos ? path.size()
+                                                             : separator;
+        const auto token = path.substr(begin, end - begin);
+        if (!token.empty() &&
+            std::all_of(token.begin(), token.end(), [](unsigned char c) {
+                return c >= '0' && c <= '9';
+            })) {
+            return true;
+        }
+        begin = end + 1;
+    }
+    return false;
+}
+
+constexpr uint32_t
+JsonStatsTypeBit(JSONType type) {
+    return uint32_t{1} << static_cast<uint32_t>(type);
+}
+
 }  // namespace
+
+bool
+JsonKeyStats::NeedsSharedData(
+    const std::string& pointer,
+    std::initializer_list<JSONType> types) const {
+    if (!shared_key_metadata_loaded_) {
+        // The legacy method only performs lookups, but lacks const.
+        return !const_cast<JsonKeyStats*>(this)->HasAllShreddingFields(pointer,
+                                                                     types);
+    }
+    const auto shared = shared_key_type_mask_.find(pointer);
+    if (shared == shared_key_type_mask_.end()) {
+        return false;
+    }
+    uint32_t requested_types = 0;
+    for (const auto type : types) {
+        requested_types |= JsonStatsTypeBit(type);
+        if (type == JSONType::INT64 || type == JSONType::DOUBLE) {
+            requested_types |=
+                JsonStatsTypeBit(JSONType::INT8) |
+                JsonStatsTypeBit(JSONType::INT16) |
+                JsonStatsTypeBit(JSONType::INT32) |
+                JsonStatsTypeBit(JSONType::INT64) |
+                JsonStatsTypeBit(JSONType::FLOAT) |
+                JsonStatsTypeBit(JSONType::DOUBLE);
+        } else if (type == JSONType::STRING) {
+            requested_types |= JsonStatsTypeBit(JSONType::STRING_ESCAPE);
+        }
+    }
+    return (shared->second & requested_types) != 0;
+}
+
+bool
+JsonKeyStats::NeedsSharedDataForExists(const std::string& pointer) const {
+    if (!shared_key_metadata_loaded_) {
+        return true;
+    }
+    constexpr auto empty_types = JsonStatsTypeBit(JSONType::NONE) |
+                                 JsonStatsTypeBit(JSONType::OBJECT);
+    for (const auto& [path, types] : shared_key_type_mask_) {
+        const bool matches =
+            pointer.empty()
+                ? !path.empty()
+                : path == pointer ||
+                      (path.size() > pointer.size() &&
+                       path.compare(0, pointer.size(), pointer) == 0 &&
+                       path[pointer.size()] == '/');
+        if (matches && (types & ~empty_types) != 0) {
+            return true;
+        }
+    }
+    return false;
+}
 
 void
 JsonKeyStats::PrefetchBsonIndex(OpContext* ctx) const {
@@ -216,7 +294,10 @@ JsonKeyStats::PrefetchTypedColumns(
             PrefetchStatsColumn(ctx, shredding_columns_.at(field));
         }
     }
-    if (uses_shared) {
+    // Numeric tokens may select an element from a whole-array BSON path.
+    // Keep the previous rule until that path has explicit array-index routing.
+    if (JsonStatsHasArrayIndexToken(pointer) ? uses_shared
+                                            : NeedsSharedData(pointer, types)) {
         PrefetchBsonIndex(ctx);
     }
 }
@@ -227,7 +308,10 @@ JsonKeyStats::PrefetchExistsColumns(OpContext* ctx,
     for (const auto& field : GetShreddingFieldsWithPrefix(pointer)) {
         PrefetchStatsColumn(ctx, shredding_columns_.at(field));
     }
-    PrefetchBsonIndex(ctx);
+    if (JsonStatsHasArrayIndexToken(pointer) ||
+        NeedsSharedDataForExists(pointer)) {
+        PrefetchBsonIndex(ctx);
+    }
 }
 
 struct JsonStatsParquetMetadata {
@@ -1781,7 +1865,17 @@ JsonKeyStats::LoadMetaFile(const std::string& remote_path, OpContext* ctx) {
     }
     storage::ThrowIfCancelled(ctx->cancellation_token,
                               "load JSON stats metadata");
-    key_field_map_ = JsonStatsMeta::DeserializeToKeyFieldMap(content);
+    auto key_field_map = JsonStatsMeta::DeserializeToKeyFieldMap(content);
+    auto shared_key_type_mask =
+        JsonStatsMeta::DeserializeSharedKeyTypeMask(content);
+    key_field_map_ = std::move(key_field_map);
+    if (shared_key_type_mask) {
+        shared_key_type_mask_ = std::move(*shared_key_type_mask);
+        shared_key_metadata_loaded_ = true;
+    } else {
+        shared_key_type_mask_.clear();
+        shared_key_metadata_loaded_ = false;
+    }
 }
 
 BinarySet
@@ -1850,9 +1944,12 @@ JsonKeyStats::BuildWithFieldData(const std::vector<FieldDataPtr>& field_datas,
              PrintJsonKeyLayoutType(key_types_),
              segment_id_,
              field_id_);
+    std::unordered_map<std::string, uint32_t> shared_key_type_mask;
     for (const auto& [json_key, type] : key_types_) {
         if (type == JsonKeyLayoutType::SHARED) {
             shared_keys_.insert(json_key);
+            shared_key_type_mask[json_key.key_] |=
+                JsonStatsTypeBit(json_key.type_);
         } else {
             column_keys_.insert(json_key);
         }
@@ -1893,6 +1990,9 @@ JsonKeyStats::BuildWithFieldData(const std::vector<FieldDataPtr>& field_datas,
 
     // write meta file with layout type map and other metadata
     WriteMetaFile();
+    // Also serve queries against a directly built instance before any reload.
+    shared_key_type_mask_ = std::move(shared_key_type_mask);
+    shared_key_metadata_loaded_ = true;
 }
 
 void
@@ -1964,6 +2064,9 @@ JsonKeyStats::ParseParquetLayout(
         return;
     }
 
+    // Publish complete SHARED metadata only after every layout entry parses.
+    bool has_layout_metadata = false;
+    std::unordered_map<std::string, uint32_t> shared_key_type_mask;
     // Deserialize key field map from metadata
     for (int i = 0; i < kv_metadata->size(); ++i) {
         const auto& key = kv_metadata->key(i);
@@ -1979,13 +2082,14 @@ JsonKeyStats::ParseParquetLayout(
                 auto layout_type_json = nlohmann::json::parse(value);
                 for (const auto& [k, v] : layout_type_json.items()) {
                     auto layout_type = JsonKeyLayoutTypeFromString(v);
-                    // Only store metadata for shredding columns (TYPED/DYNAMIC),
-                    // skip SHARED keys to save memory
                     if (layout_type == JsonKeyLayoutType::SHARED) {
-                        continue;
+                        shared_key_type_mask[GetKeyFromColumnName(k)] |=
+                            JsonStatsTypeBit(GetJsonTypeFromKeyName(k));
+                    } else {
+                        key_field_map_[GetKeyFromColumnName(k)].insert(k);
                     }
-                    key_field_map_[GetKeyFromColumnName(k)].insert(k);
                 }
+                has_layout_metadata = true;
             } catch (const std::exception& e) {
                 ThrowInfo(
                     ErrorCode::UnexpectedError,
@@ -1996,6 +2100,10 @@ JsonKeyStats::ParseParquetLayout(
                     segment_id_);
             }
         }
+    }
+    if (has_layout_metadata) {
+        shared_key_type_mask_ = std::move(shared_key_type_mask);
+        shared_key_metadata_loaded_ = true;
     }
 }
 

@@ -250,15 +250,25 @@ EndWith(std::string_view str, std::string_view suffix) {
 
 inline JSONType
 GetJsonTypeFromKeyName(const std::string& key_name) {
-    if (EndWith(key_name, "_INT64")) {
+    if (EndWith(key_name, "_INT8")) {
+        return JSONType::INT8;
+    } else if (EndWith(key_name, "_INT16")) {
+        return JSONType::INT16;
+    } else if (EndWith(key_name, "_INT32")) {
+        return JSONType::INT32;
+    } else if (EndWith(key_name, "_INT64")) {
         return JSONType::INT64;
+    } else if (EndWith(key_name, "_FLOAT")) {
+        return JSONType::FLOAT;
     } else if (EndWith(key_name, "_DOUBLE")) {
         return JSONType::DOUBLE;
     } else if (EndWith(key_name, "_STRING")) {
         return JSONType::STRING;
+    } else if (EndWith(key_name, "_STRING_ESCAPE")) {
+        return JSONType::STRING_ESCAPE;
     } else if (EndWith(key_name, "_BOOL")) {
         return JSONType::BOOL;
-    } else if (EndWith(key_name, "_NULL")) {
+    } else if (EndWith(key_name, "_NULL") || EndWith(key_name, "_NONE")) {
         return JSONType::NONE;
     } else if (EndWith(key_name, "_ARRAY")) {
         return JSONType::ARRAY;
@@ -271,23 +281,15 @@ GetJsonTypeFromKeyName(const std::string& key_name) {
 
 inline std::string
 GetKeyFromColumnName(const std::string& column_name) {
-    if (EndWith(column_name, "_INT64")) {
-        return column_name.substr(0, column_name.size() - 6);
-    } else if (EndWith(column_name, "_DOUBLE")) {
-        return column_name.substr(0, column_name.size() - 7);
-    } else if (EndWith(column_name, "_STRING")) {
-        return column_name.substr(0, column_name.size() - 7);
-    } else if (EndWith(column_name, "_BOOL")) {
-        return column_name.substr(0, column_name.size() - 5);
-    } else if (EndWith(column_name, "_NULL")) {
-        return column_name.substr(0, column_name.size() - 5);
-    } else if (EndWith(column_name, "_ARRAY")) {
-        return column_name.substr(0, column_name.size() - 6);
-    } else if (EndWith(column_name, "_OBJECT")) {
-        return column_name.substr(0, column_name.size() - 7);
-    } else {
+    const auto type = GetJsonTypeFromKeyName(column_name);
+    if (type == JSONType::UNKNOWN) {
         return column_name;
     }
+    // Historical null columns use NULL; current metadata serializes NONE.
+    const auto suffix_size = EndWith(column_name, "_NULL")
+                                 ? size_t{5}
+                                 : ToString(type).size() + 1;
+    return column_name.substr(0, column_name.size() - suffix_size);
 }
 
 // construct json pointer with nested path vector
@@ -545,6 +547,11 @@ class JsonStatsMeta {
 
     static std::unordered_map<std::string, std::set<std::string>>
     DeserializeToKeyFieldMap(const std::string& json_str);
+
+    // Retain only SHARED path/type pairs; an absent layout map is distinct
+    // from a complete layout with no SHARED paths.
+    static std::optional<std::unordered_map<std::string, uint32_t>>
+    DeserializeSharedKeyTypeMask(const std::string& json_str);
 
     size_t
     GetSerializedSize() const {

@@ -490,6 +490,17 @@ class JsonKeyStats {
     void
     PrefetchExistsColumns(OpContext* ctx, const std::string& pointer) const;
 
+    // Whether a requested type has any SHARED values at this exact path.
+    // Without complete shared metadata, retain the legacy conservative rule.
+    bool
+    NeedsSharedData(const std::string& pointer,
+                    std::initializer_list<JSONType> types) const;
+
+    // EXISTS accepts nonempty descendants as well as the exact path. SHARED
+    // null/object markers alone cannot make that predicate true.
+    bool
+    NeedsSharedDataForExists(const std::string& pointer) const;
+
     bool
     HasAllShreddingFields(const std::string& pointer,
                           std::initializer_list<JSONType> types) {
@@ -789,6 +800,10 @@ class JsonKeyStats {
     // some meta cache for searching
     // json_path -> [json_path_int, json_path_string, ...], only for shredding columns
     std::unordered_map<std::string, std::set<std::string>> key_field_map_;
+    // Complete layout metadata has been read, including the valid case of
+    // zero SHARED paths. Only SHARED entries occupy this path -> type-bit map.
+    bool shared_key_metadata_loaded_ = false;
+    std::unordered_map<std::string, uint32_t> shared_key_type_mask_;
     // field_name -> data_type, such as json_path_int -> JSONType::INT64, only for real shredding columns
     std::unordered_map<std::string, JSONType> shred_field_data_type_map_;
     // field_name -> field_id, such as json_path_int -> 1001

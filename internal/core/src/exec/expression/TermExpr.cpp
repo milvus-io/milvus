@@ -605,22 +605,45 @@ PhyTermFilterExpr::ExecJsonInVariableByStats() {
         auto index = segment->GetJsonStats(op_ctx_, field_id);
         Assert(index.get() != nullptr);
 
+        std::string primary_field;
+        std::string secondary_field;
+        bool skip_shared_data = false;
+        if constexpr (std::is_same_v<GetType, bool>) {
+            primary_field = index->GetShreddingField(
+                pointer, milvus::index::JSONType::BOOL);
+            skip_shared_data = !index->NeedsSharedData(
+                pointer, {milvus::index::JSONType::BOOL});
+        } else if constexpr (std::is_same_v<GetType, int64_t> ||
+                             std::is_same_v<GetType, double>) {
+            primary_field = index->GetShreddingField(
+                pointer, milvus::index::JSONType::INT64);
+            secondary_field = index->GetShreddingField(
+                pointer, milvus::index::JSONType::DOUBLE);
+            skip_shared_data =
+                !index->NeedsSharedData(pointer,
+                                        {milvus::index::JSONType::INT64,
+                                         milvus::index::JSONType::DOUBLE});
+        } else if constexpr (std::is_same_v<GetType, std::string_view> ||
+                             std::is_same_v<GetType, std::string>) {
+            primary_field = index->GetShreddingField(
+                pointer, milvus::index::JSONType::STRING);
+            skip_shared_data = !index->NeedsSharedData(
+                pointer, {milvus::index::JSONType::STRING});
+        }
+        const auto column_count =
+            size_t(!primary_field.empty()) + size_t(!secondary_field.empty());
+        const bool write_directly = column_count == 1 && skip_shared_data;
+
         cached_index_chunk_res_ = std::make_shared<TargetBitmap>(active_count_);
         cached_index_chunk_valid_res_ =
-            std::make_shared<TargetBitmap>(active_count_);
+            std::make_shared<TargetBitmap>(active_count_, write_directly);
         TargetBitmapView res_view(*cached_index_chunk_res_);
         TargetBitmapView valid_res_view(*cached_index_chunk_valid_res_);
 
         // process shredding data
-        auto try_execute = [&](milvus::index::JSONType json_type,
-                               auto get_type) {
-            auto target_field = index->GetShreddingField(pointer, json_type);
+        auto try_execute = [&](const std::string& target_field, auto get_type) {
             if (!target_field.empty()) {
                 using ColType = decltype(get_type);
-                TargetBitmap target_res(active_count_, false);
-                TargetBitmapView target_res_view(target_res);
-                TargetBitmap target_valid(active_count_, true);
-                TargetBitmapView target_valid_view(target_valid);
                 auto shredding_executor = [this](const ColType* src,
                                                  ValidityView valid,
                                                  size_t size,
@@ -642,15 +665,29 @@ PhyTermFilterExpr::ExecJsonInVariableByStats() {
                         }
                     }
                 };
-                index->ExecutorForShreddingData<ColType>(op_ctx_,
-                                                         target_field,
-                                                         shredding_executor,
-                                                         nullptr,
-                                                         target_res_view,
-                                                         target_valid_view);
-                res_view.inplace_or_with_count(target_res_view, active_count_);
-                valid_res_view.inplace_or_with_count(target_valid_view,
-                                                     active_count_);
+                if (write_directly) {
+                    index->ExecutorForShreddingData<ColType>(op_ctx_,
+                                                             target_field,
+                                                             shredding_executor,
+                                                             nullptr,
+                                                             res_view,
+                                                             valid_res_view);
+                } else {
+                    TargetBitmap target_res(active_count_, false);
+                    TargetBitmapView target_res_view(target_res);
+                    TargetBitmap target_valid(active_count_, true);
+                    TargetBitmapView target_valid_view(target_valid);
+                    index->ExecutorForShreddingData<ColType>(op_ctx_,
+                                                             target_field,
+                                                             shredding_executor,
+                                                             nullptr,
+                                                             target_res_view,
+                                                             target_valid_view);
+                    res_view.inplace_or_with_count(target_res_view,
+                                                   active_count_);
+                    valid_res_view.inplace_or_with_count(target_valid_view,
+                                                         active_count_);
+                }
                 LOG_DEBUG("using shredding data's field: {} count {}",
                           target_field,
                           res_view.count());
@@ -663,20 +700,19 @@ PhyTermFilterExpr::ExecJsonInVariableByStats() {
                 [this](double us) { json_stats_shredding_latency_us_ += us; });
 
             if constexpr (std::is_same_v<GetType, bool>) {
-                try_execute(milvus::index::JSONType::BOOL, bool{});
+                try_execute(primary_field, bool{});
             } else if constexpr (std::is_same_v<GetType, int64_t>) {
-                try_execute(milvus::index::JSONType::INT64, int64_t{});
+                try_execute(primary_field, int64_t{});
                 // and double compare
-                try_execute(milvus::index::JSONType::DOUBLE, double{});
+                try_execute(secondary_field, double{});
 
             } else if constexpr (std::is_same_v<GetType, double>) {
-                try_execute(milvus::index::JSONType::DOUBLE, double{});
+                try_execute(secondary_field, double{});
                 // and int64 compare
-                try_execute(milvus::index::JSONType::INT64, int64_t{});
+                try_execute(primary_field, int64_t{});
             } else if constexpr (std::is_same_v<GetType, std::string_view> ||
                                  std::is_same_v<GetType, std::string>) {
-                try_execute(milvus::index::JSONType::STRING,
-                            std::string_view{});
+                try_execute(primary_field, std::string_view{});
             }
         }
 
@@ -708,22 +744,6 @@ PhyTermFilterExpr::ExecJsonInVariableByStats() {
                 return;
             }
         };
-
-        bool skip_shared_data = false;
-        if constexpr (std::is_same_v<GetType, bool>) {
-            skip_shared_data = index->HasAllShreddingFields(
-                pointer, {milvus::index::JSONType::BOOL});
-        } else if constexpr (std::is_same_v<GetType, int64_t> ||
-                             std::is_same_v<GetType, double>) {
-            skip_shared_data =
-                index->HasAllShreddingFields(pointer,
-                                             {milvus::index::JSONType::INT64,
-                                              milvus::index::JSONType::DOUBLE});
-        } else if constexpr (std::is_same_v<GetType, std::string_view> ||
-                             std::is_same_v<GetType, std::string>) {
-            skip_shared_data = index->HasAllShreddingFields(
-                pointer, {milvus::index::JSONType::STRING});
-        }
 
         if (!skip_shared_data) {
             milvus::ScopedTimer timer(

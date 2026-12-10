@@ -22,6 +22,7 @@
 #include <simdjson.h>
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <iterator>
@@ -1189,11 +1190,77 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJsonByStats() {
         auto field_id = expr_->column_.field_id_;
         auto index = segment->GetJsonStats(op_ctx_, field_id);
         Assert(index.get() != nullptr);
+        size_t shredded_column_count = 0;
+        auto count_column = [&](milvus::index::JSONType type) {
+            shredded_column_count +=
+                !index->GetShreddingField(pointer, type).empty();
+        };
+        if constexpr (std::is_same_v<GetType, int64_t> ||
+                      std::is_same_v<GetType, double>) {
+            count_column(milvus::index::JSONType::INT64);
+            count_column(milvus::index::JSONType::DOUBLE);
+        } else if constexpr (std::is_same_v<GetType, bool>) {
+            count_column(milvus::index::JSONType::BOOL);
+        } else if constexpr (std::is_same_v<GetType, proto::plan::Array>) {
+            count_column(milvus::index::JSONType::ARRAY);
+        } else if constexpr (std::is_same_v<GetType, std::string> ||
+                             std::is_same_v<GetType, std::string_view>) {
+            count_column(milvus::index::JSONType::STRING);
+        }
+        bool skip_shared_data = false;
+        if (array_index == INVALID_ARRAY_INDEX) {
+            if constexpr (std::is_same_v<GetType, std::string> ||
+                          std::is_same_v<GetType, std::string_view>) {
+                skip_shared_data = !index->NeedsSharedData(
+                    pointer, {milvus::index::JSONType::STRING});
+            } else if constexpr (std::is_same_v<GetType, int64_t> ||
+                                 std::is_same_v<GetType, double>) {
+                skip_shared_data =
+                    !index->NeedsSharedData(pointer,
+                                            {milvus::index::JSONType::INT64,
+                                             milvus::index::JSONType::DOUBLE});
+            } else if constexpr (std::is_same_v<GetType, bool>) {
+                skip_shared_data = !index->NeedsSharedData(
+                    pointer, {milvus::index::JSONType::BOOL});
+            } else if constexpr (std::is_same_v<GetType, proto::plan::Array>) {
+                skip_shared_data = !index->NeedsSharedData(
+                    pointer, {milvus::index::JSONType::ARRAY});
+            }
+        }
+
+        const bool direct_column =
+            shredded_column_count == 1 && skip_shared_data;
         cached_index_chunk_res_ = std::make_shared<TargetBitmap>(active_count_);
         cached_index_chunk_valid_res_ =
-            std::make_shared<TargetBitmap>(active_count_);
+            std::make_shared<TargetBitmap>(active_count_, direct_column);
         TargetBitmapView res_view(*cached_index_chunk_res_);
         TargetBitmapView valid_res_view(*cached_index_chunk_valid_res_);
+
+        auto execute_column = [&]<typename ColType>(const auto& target_field,
+                                                    auto executor) {
+            if (direct_column) {
+                index->ExecutorForShreddingData<ColType>(op_ctx_,
+                                                         target_field,
+                                                         std::move(executor),
+                                                         nullptr,
+                                                         res_view,
+                                                         valid_res_view);
+                return;
+            }
+            TargetBitmap target_res(active_count_, false);
+            TargetBitmap target_valid(active_count_, true);
+            TargetBitmapView target_res_view(target_res);
+            TargetBitmapView target_valid_view(target_valid);
+            index->ExecutorForShreddingData<ColType>(op_ctx_,
+                                                     target_field,
+                                                     std::move(executor),
+                                                     nullptr,
+                                                     target_res_view,
+                                                     target_valid_view);
+            res_view.inplace_or_with_count(target_res_view, active_count_);
+            valid_res_view.inplace_or_with_count(target_valid_view,
+                                                 active_count_);
+        };
 
         // process shredding data
         const auto& numeric_bound = expr_->val_;
@@ -1210,17 +1277,41 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJsonByStats() {
                 constexpr bool kNumericValue =
                     std::is_same_v<ValType, int64_t> ||
                     std::is_same_v<ValType, double>;
-                TargetBitmap target_res(active_count_, false);
-                TargetBitmapView target_res_view(target_res);
-                TargetBitmap target_valid(active_count_, true);
-                TargetBitmapView target_valid_view(target_valid);
                 if constexpr (kNumericColumn && kNumericValue) {
-                    auto executor = [op_type, &numeric_bound](
+                    std::optional<ColType> typed_bound;
+                    if constexpr (std::is_same_v<ColType, int64_t>) {
+                        if (numeric_bound.has_int64_val()) {
+                            typed_bound = numeric_bound.int64_val();
+                        } else if (numeric_bound.has_float_val()) {
+                            typed_bound =
+                                DoubleToInt64Exact(numeric_bound.float_val());
+                        }
+                    } else {
+                        if (numeric_bound.has_float_val() &&
+                            !std::isnan(numeric_bound.float_val())) {
+                            typed_bound = numeric_bound.float_val();
+                        } else if (numeric_bound.has_int64_val() &&
+                                   numeric_bound.int64_val() >=
+                                       -9007199254740992LL &&
+                                   numeric_bound.int64_val() <=
+                                       9007199254740992LL) {
+                            typed_bound =
+                                static_cast<double>(numeric_bound.int64_val());
+                        }
+                    }
+                    auto executor = [op_type, &numeric_bound, typed_bound](
                                         const ColType* src,
                                         ValidityView valid,
                                         size_t size,
                                         TargetBitmapView res,
                                         TargetBitmapView valid_res) {
+                        if (typed_bound) {
+                            auto bound = *typed_bound;
+                            BatchUnaryCompare<ColType, ColType>(
+                                src, size, bound, op_type, res);
+                            ApplyValidMask(valid, res, valid_res, size);
+                            return;
+                        }
                         for (size_t i = 0; i < size; ++i) {
                             if (valid && !valid[i]) {
                                 res[i] = valid_res[i] = false;
@@ -1232,26 +1323,14 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJsonByStats() {
                                      JsonNumberMatchesOp(*comparison, op_type);
                         }
                     };
-                    index->ExecutorForShreddingData<ColType>(op_ctx_,
-                                                             target_field,
-                                                             executor,
-                                                             nullptr,
-                                                             target_res_view,
-                                                             target_valid_view);
+                    execute_column.template operator()<ColType>(
+                        target_field, std::move(executor));
                 } else {
                     ShreddingExecutor<ColType, ValType> executor(
                         op_type, pointer, val);
-                    index->ExecutorForShreddingData<ColType>(
-                        op_ctx_,
-                        target_field,
-                        std::move(executor),
-                        nullptr,
-                        target_res_view,
-                        target_valid_view);
+                    execute_column.template operator()<ColType>(
+                        target_field, std::move(executor));
                 }
-                res_view.inplace_or_with_count(target_res_view, active_count_);
-                valid_res_view.inplace_or_with_count(target_valid_view,
-                                                     active_count_);
                 LOG_DEBUG(
                     "using shredding data's field: {} with value {}, count {} "
                     "for segment {}",
@@ -1292,47 +1371,13 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJsonByStats() {
                 auto target_field = index->GetShreddingField(
                     pointer, milvus::index::JSONType::ARRAY);
                 if (!target_field.empty()) {
-                    TargetBitmap target_res(active_count_, false);
-                    TargetBitmapView target_res_view(target_res);
-                    TargetBitmap target_valid(active_count_, true);
-                    TargetBitmapView target_valid_view(target_valid);
                     ShreddingArrayBsonExecutor executor(op_type, pointer, val);
-                    index->ExecutorForShreddingData<std::string_view>(
-                        op_ctx_,
-                        target_field,
-                        executor,
-                        nullptr,
-                        target_res_view,
-                        target_valid_view);
-                    res_view.inplace_or_with_count(target_res_view,
-                                                   active_count_);
-                    valid_res_view.inplace_or_with_count(target_valid_view,
-                                                         active_count_);
+                    execute_column.template operator()<std::string_view>(
+                        target_field, std::move(executor));
                     LOG_DEBUG("using shredding array field: {}, count {}",
                               target_field,
                               res_view.count());
                 }
-            }
-        }
-
-        bool skip_shared_data = false;
-        if (array_index == INVALID_ARRAY_INDEX) {
-            if constexpr (std::is_same_v<GetType, std::string> ||
-                          std::is_same_v<GetType, std::string_view>) {
-                skip_shared_data = index->HasAllShreddingFields(
-                    pointer, {milvus::index::JSONType::STRING});
-            } else if constexpr (std::is_same_v<GetType, int64_t> ||
-                                 std::is_same_v<GetType, double>) {
-                skip_shared_data = index->HasAllShreddingFields(
-                    pointer,
-                    {milvus::index::JSONType::INT64,
-                     milvus::index::JSONType::DOUBLE});
-            } else if constexpr (std::is_same_v<GetType, bool>) {
-                skip_shared_data = index->HasAllShreddingFields(
-                    pointer, {milvus::index::JSONType::BOOL});
-            } else if constexpr (std::is_same_v<GetType, proto::plan::Array>) {
-                skip_shared_data = index->HasAllShreddingFields(
-                    pointer, {milvus::index::JSONType::ARRAY});
             }
         }
 

@@ -733,8 +733,7 @@ PhyJsonContainsFilterExpr::ExecJsonContainsByStats() {
                 }
             }
         };
-        if (!index->HasAllShreddingFields(pointer,
-                                          {milvus::index::JSONType::ARRAY})) {
+        if (index->NeedsSharedData(pointer, {milvus::index::JSONType::ARRAY})) {
             milvus::ScopedTimer timer(
                 "json_contains_stats_shared_data",
                 [this](double us) { json_stats_shared_latency_us_ += us; });
@@ -974,8 +973,7 @@ PhyJsonContainsFilterExpr::ExecJsonContainsArrayByStats() {
             }
             res_view[row_offset] = false;
         };
-        if (!index->HasAllShreddingFields(pointer,
-                                          {milvus::index::JSONType::ARRAY})) {
+        if (index->NeedsSharedData(pointer, {milvus::index::JSONType::ARRAY})) {
             milvus::ScopedTimer timer(
                 "json_contains_array_stats_shared_data",
                 [this](double us) { json_stats_shared_latency_us_ += us; });
@@ -1431,8 +1429,8 @@ PhyJsonContainsFilterExpr::ExecJsonContainsAllByStats() {
                                                      active_count_);
             }
         }
-        const bool need_shared_data = !index->HasAllShreddingFields(
-            pointer, {milvus::index::JSONType::ARRAY});
+        const bool need_shared_data =
+            index->NeedsSharedData(pointer, {milvus::index::JSONType::ARRAY});
         if (need_shared_data) {
             // process shared data
             ContainsAllMatcher<GetType> shared_matcher(*elements);
@@ -1858,8 +1856,7 @@ PhyJsonContainsFilterExpr::ExecJsonContainsAllWithDiffTypeByStats() {
             }
             res_view[row_offset] = tmp_elements_index.size() == 0;
         };
-        if (!index->HasAllShreddingFields(pointer,
-                                          {milvus::index::JSONType::ARRAY})) {
+        if (index->NeedsSharedData(pointer, {milvus::index::JSONType::ARRAY})) {
             milvus::ScopedTimer timer(
                 "json_contains_all_difftype_stats_shared_data",
                 [this](double us) { json_stats_shared_latency_us_ += us; });
@@ -2105,8 +2102,7 @@ PhyJsonContainsFilterExpr::ExecJsonContainsAllArrayByStats() {
             res_view[row_offset] =
                 exist_elements_index.size() == elements.size();
         };
-        if (!index->HasAllShreddingFields(pointer,
-                                          {milvus::index::JSONType::ARRAY})) {
+        if (index->NeedsSharedData(pointer, {milvus::index::JSONType::ARRAY})) {
             milvus::ScopedTimer timer(
                 "json_contains_all_array_stats_shared_data",
                 [this](double us) { json_stats_shared_latency_us_ += us; });
@@ -2435,8 +2431,7 @@ PhyJsonContainsFilterExpr::ExecJsonContainsWithDiffTypeByStats() {
                 }
             }
         };
-        if (!index->HasAllShreddingFields(pointer,
-                                          {milvus::index::JSONType::ARRAY})) {
+        if (index->NeedsSharedData(pointer, {milvus::index::JSONType::ARRAY})) {
             milvus::ScopedTimer timer(
                 "json_contains_difftype_stats_shared_data",
                 [this](double us) { json_stats_shared_latency_us_ += us; });
