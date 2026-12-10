@@ -22,12 +22,14 @@ this order inside the existing WAL scope lock:
    explicit delete-effect PKs, including delete-only keys and cross-partition
    deletes. Acquire exclusive row locks for that union **before** TimeTick
    allocation. Ordinary writes use the same row-lock manager.
-2. Allocate a TimeTick and perform existing shard/schema/function admission.
+2. Allocate a TimeTick and verify collection/schema version match.
 3. Validate the observed PChannel term, WAL history floor, incomplete replicated
    transaction fence, PK versions (including forgotten-write bounds) and
-   collection fence against the read snapshot. Reuse transaction Commit's
-   validator, but create no pending transaction or lease.
-4. Append the complete Upsert. On success publish every affected PK version at
+   collection fence against the read snapshot before function materialization,
+   PK-index rewrite, segment assignment, or delete accounting. Reuse transaction
+   Commit's validator, but create no pending transaction or lease.
+4. Run function materialization, shard segment/delete accounting, and append the
+   complete Upsert. On success publish every affected PK version at
    the message TimeTick. Finish the existing TimeTick ACK/MVCC path before
    releasing row locks. A failed append does not publish versions.
 

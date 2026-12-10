@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility/primarykey"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -433,7 +434,18 @@ func (i *appendInterceptor) Acquire(ctx context.Context, msg message.MutableMess
 		if err != nil {
 			return ctx, nil, err
 		}
-		ctx = context.WithValue(ctx, casWriteContextKey{}, write)
+		attempt := &casWriteAttempt{write: write}
+		ctx = context.WithValue(ctx, casWriteContextKey{}, attempt)
+		ctx = interceptors.WithPreShardWriteValidator(ctx, func(m message.MutableMessage) error {
+			if m.ReplicateHeader() != nil {
+				return nil
+			}
+			if err := i.state.validateLocalCAS(m, attempt.write.scope.collectionID, attempt.write.pks, attempt.write.proof); err != nil {
+				return err
+			}
+			attempt.validated = true
+			return nil
+		})
 		release, err := i.state.rowLocks.acquire(ctx, msg.VChannel(), write.pks, true)
 		return ctx, release, err
 	}

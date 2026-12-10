@@ -217,6 +217,13 @@ type casWrite struct {
 	proof *messagespb.PartialUpdateCAS
 }
 
+// casWriteAttempt is owned by one inner append attempt. Redo releases its row
+// locks and extracts a fresh write set before allocating another TimeTick.
+type casWriteAttempt struct {
+	write     casWrite
+	validated bool
+}
+
 type casWriteContextKey struct{}
 
 func (i *appendInterceptor) extractCASAutocommit(ctx context.Context, msg message.MutableMessage) (casWrite, error) {
@@ -230,6 +237,9 @@ func extractCASUpsert(ctx context.Context, msg message.BasicMessage, descriptorG
 	header, err := message.ReadInsertOrUpsertHeader(msg)
 	if err != nil {
 		return casWrite{}, status.RowWriteDecodeError(ctx, err)
+	}
+	if header.SchemaVersion == nil {
+		return casWrite{}, status.NewUnrecoverableError("partial update CAS upsert schema version is missing")
 	}
 	body, err := message.ReadInsertOrUpsertProjection(ctx, msg)
 	if err != nil {
@@ -254,8 +264,11 @@ func extractCASUpsert(ctx context.Context, msg message.BasicMessage, descriptorG
 }
 
 func (i *appendInterceptor) appendCASAutocommit(ctx context.Context, msg message.MutableMessage, appendOp interceptors.Append) (message.MessageID, error) {
-	write, cached := ctx.Value(casWriteContextKey{}).(casWrite)
-	if !cached {
+	attempt, cached := ctx.Value(casWriteContextKey{}).(*casWriteAttempt)
+	var write casWrite
+	if cached {
+		write = attempt.write
+	} else {
 		// Replicated messages bypass local row-lock admission. The primary has
 		// already decided their effects, but they still publish local versions.
 		var err error
@@ -264,7 +277,7 @@ func (i *appendInterceptor) appendCASAutocommit(ctx context.Context, msg message
 			return nil, err
 		}
 	}
-	if msg.ReplicateHeader() == nil {
+	if msg.ReplicateHeader() == nil && (!cached || !attempt.validated) {
 		if err := i.state.validateLocalCAS(msg, write.scope.collectionID, write.pks, write.proof); err != nil {
 			return nil, err
 		}

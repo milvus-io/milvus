@@ -116,8 +116,9 @@ Each partition's `binary_size` describes its own selected rows, including PK and
 A single local CAS Upsert uses one autocommit append. Its exclusive row locks
 cover validation, append and version publication. An ambiguous producer response
 stops resend and reports an unknown write outcome; see
-[CAS autocommit Upsert](partial_update_autocommit.md). Legacy CAS Insert and
-multi-message groups retain the transaction protocol below:
+[CAS autocommit Upsert](partial_update_autocommit.md). Multi-message groups
+retain the transaction protocol below, and StreamingNode retains legacy CAS
+Insert transaction admission for 3.0 upgrade compatibility:
 
 1. Wait for Begin to succeed.
 2. Send bodies and wait for every body to succeed.

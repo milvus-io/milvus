@@ -3,6 +3,8 @@ package producer
 import (
 	"context"
 	"io"
+	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -278,17 +280,36 @@ func TestProducerAppendCancelAfterHandoffDoesNotRaceProperties(t *testing.T) {
 	})
 	sendEntered := make(chan struct{})
 	releaseSend := make(chan struct{})
+	sentSCCh := make(chan trace.SpanContext, 1)
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() { close(releaseSend) })
+	}
 	cc.EXPECT().Send(mock.Anything).RunAndReturn(func(pr *streamingpb.ProduceRequest) error {
 		if pr.GetProduce() == nil {
 			return nil
 		}
 		close(sendEntered)
-		<-releaseSend
-		// Simulate gRPC marshaling reading the properties map after caller ctx cancellation.
-		for k, v := range pr.GetProduce().GetMessage().GetProperties() {
-			_ = k + v
+		// Concurrently read the serialized properties map while the caller mutates
+		// its own msg after cancellation, then report the transmitted trace context.
+		for {
+			for k, v := range pr.GetProduce().GetMessage().GetProperties() {
+				_ = k + v
+			}
+			select {
+			case <-releaseSend:
+				serializedMsg := pr.GetProduce().GetMessage()
+				serializedImmutable := message.NewImmutableMesasge(
+					walimplstest.NewTestMessageID(1),
+					serializedMsg.GetPayload(),
+					serializedMsg.GetProperties(),
+				)
+				sentSCCh <- trace.SpanContextFromContext(message.ExtractTraceContext(context.Background(), serializedImmutable))
+				return nil
+			default:
+				runtime.Gosched()
+			}
 		}
-		return nil
 	})
 	c.EXPECT().Produce(mock.Anything, mock.Anything).Return(cc, nil)
 	cc.EXPECT().CloseSend().RunAndReturn(func() error {
@@ -311,10 +332,13 @@ func TestProducerAppendCancelAfterHandoffDoesNotRaceProperties(t *testing.T) {
 	p, err := CreateProducer(context.Background(), opts, c)
 	require.NoError(t, err)
 	defer p.Close()
+	// Registered after defer p.Close() so LIFO unblocks sendLoop before Close waits.
+	defer release()
 
 	baseCtx, cancel := context.WithCancel(context.Background())
 	distCtx, distSpan := otel.Tracer("test").Start(baseCtx, message.SpanNameWALDistAppend)
 	defer distSpan.End()
+	distSC := trace.SpanContextFromContext(distCtx)
 
 	msg := message.NewUpsertMessageBuilderV2().
 		WithVChannel("test-v").
@@ -339,10 +363,15 @@ func TestProducerAppendCancelAfterHandoffDoesNotRaceProperties(t *testing.T) {
 	require.Equal(t, "test-v", msg.VChannel())
 	require.Equal(t, message.MessageTypeUpsert, msg.MessageType())
 	otherCtx, otherSpan := otel.Tracer("test").Start(context.Background(), "caller-after-cancel")
+	otherSC := trace.SpanContextFromContext(otherCtx)
 	message.OverwriteTraceContext(otherCtx, msg)
 	otherSpan.End()
 
-	close(releaseSend)
+	release()
+	sentSC := <-sentSCCh
+	require.Equal(t, distSC.TraceID(), sentSC.TraceID())
+	require.Equal(t, distSC.SpanID(), sentSC.SpanID())
+	require.NotEqual(t, otherSC.TraceID(), sentSC.TraceID())
 }
 
 func TestProducerAppendMarksPreSubmissionFailures(t *testing.T) {

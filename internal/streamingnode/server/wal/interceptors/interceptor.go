@@ -40,6 +40,23 @@ func WaitOutsideAppend(ctx context.Context, wait func() error) error {
 	return wait()
 }
 
+type preShardWriteValidatorKey struct{}
+
+// WithPreShardWriteValidator attaches a per-attempt validator that runs inside
+// shard admission after schema-version matching and before materialization,
+// PK-index rewrites, or irreversible segment/delete accounting.
+func WithPreShardWriteValidator(ctx context.Context, validate func(message.MutableMessage) error) context.Context {
+	return context.WithValue(ctx, preShardWriteValidatorKey{}, validate)
+}
+
+// ValidatePreShardWrite runs any pre-shard-write validator attached to ctx.
+func ValidatePreShardWrite(ctx context.Context, msg message.MutableMessage) error {
+	if validate, ok := ctx.Value(preShardWriteValidatorKey{}).(func(message.MutableMessage) error); ok {
+		return validate(msg)
+	}
+	return nil
+}
+
 // WriteGuard coordinates writes under the shard lifecycle lock and before
 // TimeTick allocates the write timestamp, while passing the final append error
 // to its release callback so the guard can record the durable outcome.

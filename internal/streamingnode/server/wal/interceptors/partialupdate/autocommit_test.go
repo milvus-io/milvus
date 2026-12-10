@@ -6,7 +6,9 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/redo"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -216,4 +218,79 @@ func TestCASAutocommitMalformedProofRejectedBeforeLocking(t *testing.T) {
 			requireTestRowLocksAvailable(t, i.state.rowLocks, "v1", 10, 20, 30)
 		})
 	}
+}
+
+func TestCASAutocommitPreShardValidatorHook(t *testing.T) {
+	t.Run("conflict rejected before shard accounting", func(t *testing.T) {
+		i := newTestAppendInterceptor(types.PChannelInfo{Name: "p1", Term: 1})
+		t.Cleanup(i.Close)
+		i.state.rowLocks = newRowLockManager()
+		i.state.pkVersions.UpdateAll("v1", []any{int64(20)}, 110)
+
+		msg := casAutocommitUpsert(t, 100).WithTimeTick(120)
+		ctx, release, err := i.Acquire(t.Context(), msg)
+		require.NoError(t, err)
+		err = interceptors.ValidatePreShardWrite(ctx, msg)
+		release()
+		requirePartialUpdateRetryable(t, err)
+		require.NoError(t, i.state.pkVersions.Verify("v1", []any{int64(10), int64(30)}, 119, 121))
+		requireTestRowLocksAvailable(t, i.state.rowLocks, "v1", 10, 20, 30)
+	})
+
+	t.Run("validated attempt skips duplicate validation in DoAppend and publishes on success", func(t *testing.T) {
+		i := newTestAppendInterceptor(types.PChannelInfo{Name: "p1", Term: 1})
+		t.Cleanup(i.Close)
+		i.state.rowLocks = newRowLockManager()
+
+		msg := casAutocommitUpsert(t, 100).WithTimeTick(120)
+		ctx, release, err := i.Acquire(t.Context(), msg)
+		require.NoError(t, err)
+		require.NoError(t, interceptors.ValidatePreShardWrite(ctx, msg))
+		// Mutate state after pre-shard validation to prove DoAppend reuses the
+		// validated flag rather than running validateLocalCAS a second time.
+		i.state.channel.Term = 99
+		_, err = i.DoAppend(ctx, msg, appendOK)
+		release()
+		require.NoError(t, err)
+		for _, pk := range []int64{10, 20, 30} {
+			requirePartialUpdateRetryable(t, i.state.pkVersions.Verify("v1", []any{pk}, 119, 121))
+		}
+		requireTestRowLocksAvailable(t, i.state.rowLocks, "v1", 10, 20, 30)
+	})
+}
+
+func TestCASAutocommitSchemaVersionValidation(t *testing.T) {
+	t.Run("nil schema version rejected", func(t *testing.T) {
+		i := newTestAppendInterceptor(types.PChannelInfo{Name: "p1", Term: 1})
+		t.Cleanup(i.Close)
+		i.state.rowLocks = newRowLockManager()
+
+		msg := casAutocommitUpsert(t, 100)
+		typed := message.MustAsMutableUpsertMessageV2(msg)
+		header := typed.Header()
+		header.SchemaVersion = nil
+		typed.OverwriteHeader(header)
+
+		_, _, err := i.Acquire(t.Context(), msg)
+		require.True(t, status.AsStreamingError(err).IsUnrecoverable(), "%v", err)
+		requireTestRowLocksAvailable(t, i.state.rowLocks, "v1", 10, 20, 30)
+	})
+
+	t.Run("explicit zero schema version accepted", func(t *testing.T) {
+		i := newTestAppendInterceptor(types.PChannelInfo{Name: "p1", Term: 1})
+		t.Cleanup(i.Close)
+		i.state.rowLocks = newRowLockManager()
+
+		msg := casAutocommitUpsert(t, 100).WithTimeTick(120)
+		typed := message.MustAsMutableUpsertMessageV2(msg)
+		header := typed.Header()
+		header.SchemaVersion = proto.Int32(0)
+		typed.OverwriteHeader(header)
+
+		ctx, release, err := i.Acquire(t.Context(), msg)
+		require.NoError(t, err)
+		_, err = i.DoAppend(ctx, msg, appendOK)
+		release()
+		require.NoError(t, err)
+	})
 }
