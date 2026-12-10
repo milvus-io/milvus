@@ -385,3 +385,252 @@ func TestDeleteQueryRunsAfterWorkerWait(t *testing.T) {
 	s.pool.Release()
 	s.gpuPool.Release()
 }
+
+func TestReQueryQueueWaitExemption(t *testing.T) {
+	setQueueWait(t, "0.15", "1s")
+	now := time.Now()
+	newReQuery := func(ctx context.Context) Task {
+		return newMockTask(mockTaskConfig{ctx: contextutil.WithQueryLabel(ctx, metrics.ReQueryLabel)})
+	}
+	s := newScheduler(newFIFOPolicy()).(*scheduler)
+	defer s.Stop()
+	requeryTask := newReQuery(t.Context())
+	require.Zero(t, maxQueueWait(requeryTask, now))
+	// A stale head refuses ordinary reads but admits Stage-2 ReQuery tasks.
+	s.head = newQueuedTask(taskWithTimeout(t, now, time.Hour), now.Add(-time.Minute))
+	require.ErrorIs(t, addAt(s, taskWithTimeout(t, now, time.Hour), now), merr.ErrServiceTooManyRequests)
+	require.NoError(t, addAt(s, requeryTask, now))
+	next, _, _ := s.setupExecListener(nil, now.Add(time.Minute))
+	require.True(t, next.valid())
+	require.Same(t, requeryTask, next.Task)
+	require.False(t, next.overloaded(now.Add(time.Hour)))
+
+	// Exemption does not lift capacity, cancellation, or deadlines.
+	require.ErrorIs(t, func() error {
+		errCh := make(chan error, 1)
+		s.handleAddTaskRequest(addTaskReq{task: newReQuery(t.Context()), err: errCh}, 1, now)
+		return <-errCh
+	}(), merr.ErrServiceTooManyRequests)
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, addAt(s, newReQuery(canceled), now), context.Canceled)
+	deadline, cancelDeadline := context.WithDeadline(t.Context(), now.Add(time.Minute))
+	defer cancelDeadline()
+	require.ErrorIs(t, addAt(s, newReQuery(deadline), now.Add(2*time.Minute)), context.DeadlineExceeded)
+}
+
+func TestReQueryRunsAfterWorkerWait(t *testing.T) {
+	setQueueWait(t, "0.15", "1ms")
+	s := newScheduler(newFIFOPolicy()).(*scheduler)
+	s.wg.Add(1)
+	go s.exec()
+	executed := false
+	task := newMockTask(mockTaskConfig{
+		ctx:         contextutil.WithQueryLabel(t.Context(), metrics.ReQueryLabel),
+		executeCost: time.Nanosecond,
+		execution:   func(context.Context) error { executed = true; return nil },
+	})
+	s.execChan <- newQueuedTask(task, time.Now().Add(-time.Minute))
+	require.NoError(t, task.Wait())
+	require.True(t, executed)
+	close(s.execChan)
+	s.wg.Wait()
+	s.pool.Release()
+	s.gpuPool.Release()
+}
+
+func TestQueueWaitWindow(t *testing.T) {
+	paramtable.Init()
+	require.Equal(t, 100*time.Millisecond, queueWaitSustainWindow())
+	var w queueWaitWindow
+	t0 := time.Now()
+
+	// Empty window falls back to headWait (e.g. stalled worker).
+	assert.Equal(t, 120*time.Millisecond, w.sustainedWait(t0, 120*time.Millisecond))
+	assert.Zero(t, w.sustainedWait(t0, -5*time.Millisecond))
+
+	// Dam-burst draining: tasks leave every 10ms with wait == t.
+	w.record(t0, 0)
+	for ms := 10; ms <= 110; ms += 10 {
+		w.record(t0.Add(time.Duration(ms)*time.Millisecond), time.Duration(ms)*time.Millisecond)
+	}
+	// At t=118ms, window is (18ms, 118ms]: earliest sample is (20ms, 20ms).
+	assert.Equal(t, 20*time.Millisecond, w.sustainedWait(t0.Add(118*time.Millisecond), 118*time.Millisecond))
+
+	// Continue draining into sustained overload (>91ms across the whole window).
+	for ms := 120; ms <= 210; ms += 10 {
+		w.record(t0.Add(time.Duration(ms)*time.Millisecond), time.Duration(ms)*time.Millisecond)
+	}
+	// At t=218ms, window is (118ms, 218ms]: minimum sample is (120ms, 120ms).
+	assert.Equal(t, 120*time.Millisecond, w.sustainedWait(t0.Add(218*time.Millisecond), 218*time.Millisecond))
+
+	// Instant recovery when current head is young, even while older samples remain.
+	assert.Equal(t, 15*time.Millisecond, w.sustainedWait(t0.Add(218*time.Millisecond), 15*time.Millisecond))
+
+	// Instant recovery when queue empties (records 0).
+	w.record(t0.Add(220*time.Millisecond), 0)
+	assert.Zero(t, w.sustainedWait(t0.Add(225*time.Millisecond), 150*time.Millisecond))
+
+	// Hung worker: once (220ms, 0) ages out at 320ms, sustainedWait returns headWait.
+	assert.Equal(t, 100*time.Millisecond, w.sustainedWait(t0.Add(320*time.Millisecond), 100*time.Millisecond))
+
+	// Compaction: monotonic increasing records across many windows stay bounded.
+	for i := 1; i <= 500; i++ {
+		ts := t0.Add(time.Second + time.Duration(i)*2*time.Millisecond)
+		w.record(ts, time.Duration(i)*time.Millisecond)
+	}
+	assert.LessOrEqual(t, len(w.samples), 128)
+}
+
+func TestSchedulerSustainedOverloadAndRecovery(t *testing.T) {
+	setQueueWait(t, "0.15", "1s")
+	t0 := time.Now()
+	s := newScheduler(newFIFOPolicy()).(*scheduler)
+	defer s.Stop()
+
+	// Seed a burst at t=0 and drain tasks every 20ms.
+	require.NoError(t, addAt(s, taskWithTimeout(t, t0, 2*time.Second), t0))
+	head, _, _ := s.setupExecListener(nil, t0)
+	require.True(t, head.valid())
+
+	for ms := 20; ms <= 100; ms += 20 {
+		at := t0.Add(time.Duration(ms) * time.Millisecond)
+		s.waitWindow.record(at, time.Duration(ms)*time.Millisecond)
+	}
+	// At t=118ms (head_age=118ms > 91ms cutoff for 1213ms remaining), (20ms, 20ms)
+	// is still inside (18ms, 118ms] so admission stays open.
+	at118 := t0.Add(118 * time.Millisecond)
+	require.NoError(t, addAt(s, taskWithTimeout(t, at118, 1213*time.Millisecond), at118))
+
+	// Once every dispatch in the last 100ms waited >=100ms, sustainedWait exceeds
+	// the 91ms cutoff and incoming reads are refused.
+	for ms := 120; ms <= 200; ms += 20 {
+		at := t0.Add(time.Duration(ms) * time.Millisecond)
+		s.waitWindow.record(at, time.Duration(ms)*time.Millisecond)
+	}
+	at200 := t0.Add(200 * time.Millisecond)
+	require.ErrorIs(t, addAt(s, taskWithTimeout(t, at200, 1213*time.Millisecond), at200), merr.ErrServiceTooManyRequests)
+
+	// Draining to empty immediately clears overload state.
+	empty, _, _ := s.setupExecListener(nil, at200)
+	require.True(t, empty.valid()) // pops the task added at 118ms
+	empty, _, _ = s.setupExecListener(nil, at200)
+	require.False(t, empty.valid())
+	require.NoError(t, addAt(s, taskWithTimeout(t, at200, 1213*time.Millisecond), at200))
+}
+
+// Reproduces #56721: a transient dam-burst drains in ~120ms; near the end of
+// the drain, the oldest remaining burst task at head has aged past 0.5*maxWait
+// (e.g. 91ms for a task with 1.2s left), yet earlier tasks in the trailing
+// 100ms window waited far less, so the queue is draining rather than stuck in
+// sustained overload and must admit the incoming task.
+func TestSchedulerAdmitsTaskDuringTransientDamBurst(t *testing.T) {
+	setQueueWait(t, "0.15", "1s")
+	s := newScheduler(newFIFOPolicy()).(*scheduler)
+	s.pool.Release()
+	s.pool = conc.NewPool[any](1)
+	s.Start()
+	defer s.Stop()
+
+	// Occupy the single worker so a burst of tasks queues up together at t=0.
+	workerBusy := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	first := newMockTask(mockTaskConfig{
+		ctx:         t.Context(),
+		executeCost: time.Nanosecond,
+		execution: func(context.Context) error {
+			close(workerBusy)
+			<-releaseFirst
+			return nil
+		},
+	})
+	require.NoError(t, s.Add(first))
+	<-workerBusy
+
+	// Enqueue a transient burst of 7 tasks: tasks 0..3 drain every 20ms, task 4
+	// holds the single worker, task 5 blocks in exec() waiting for the pool, so
+	// task 6 is guaranteed to sit at s.head while its age exceeds 91ms (and
+	// tasks 2..4 remain inside the trailing 100ms window).
+	const burstSize = 7
+	const stepCost = 20 * time.Millisecond
+	fifthStarted := make(chan struct{})
+	releaseFifth := make(chan struct{})
+	burstStart := time.Now()
+	burstTasks := make([]Task, burstSize)
+	for i := 0; i < burstSize; i++ {
+		idx := i
+		burstTasks[i] = newMockTask(mockTaskConfig{
+			ctx:         t.Context(),
+			executeCost: time.Nanosecond,
+			execution: func(context.Context) error {
+				if idx == 4 {
+					close(fifthStarted)
+					<-releaseFifth
+					return nil
+				}
+				time.Sleep(stepCost)
+				return nil
+			},
+		})
+		require.NoError(t, s.Add(burstTasks[i]))
+	}
+	// Release the worker so the burst starts draining (task 0 at ~0ms, task 1
+	// at ~20ms, task 2 at ~40ms, task 3 at ~60ms, task 4 at ~80ms).
+	close(releaseFirst)
+	<-fifthStarted
+	// Wait until burstTasks[6] at s.head has waited >=115ms (>91ms) while
+	// tasks 2..4 (wait ~40-80ms) are still inside the trailing 100ms window.
+	if rem := 115*time.Millisecond - time.Since(burstStart); rem > 0 {
+		time.Sleep(rem)
+	}
+
+	// Incoming task with 1213ms remaining -> maxWait=182ms -> 0.5*maxWait=91ms.
+	// Head age is >=115ms (>91ms), but wait has not been >91ms for 100ms.
+	incoming := taskWithTimeout(t, time.Now(), 1213*time.Millisecond)
+	addErr := s.Add(incoming)
+	close(releaseFifth)
+	require.NoError(t, addErr)
+	require.NoError(t, incoming.Wait())
+	for _, bt := range burstTasks {
+		require.NoError(t, bt.Wait())
+	}
+	require.NoError(t, first.Wait())
+}
+
+func TestQueueWaitSustainWindowConfig(t *testing.T) {
+	setQueueWait(t, "0.15", "1s")
+	cfg := &paramtable.Get().QueryNodeCfg
+	assert.Equal(t, 100*time.Millisecond, queueWaitSustainWindow())
+	t.Cleanup(func() { paramtable.Get().Reset(cfg.QueueWaitSustainWindow.Key) })
+
+	t0 := time.Now()
+	s := newScheduler(newFIFOPolicy()).(*scheduler)
+	defer s.Stop()
+	require.NoError(t, addAt(s, taskWithTimeout(t, t0, 2*time.Second), t0))
+	head, _, _ := s.setupExecListener(nil, t0)
+	require.True(t, head.valid())
+	// A dispatch 30ms ago waited only 10ms; the head has waited 118ms.
+	s.waitWindow.record(t0.Add(88*time.Millisecond), 10*time.Millisecond)
+	at := t0.Add(118 * time.Millisecond)
+
+	// Default window: the short recent wait keeps admission open.
+	require.NoError(t, addAt(s, taskWithTimeout(t, at, 1213*time.Millisecond), at))
+
+	// A longer window, changed at runtime, still sees that short wait.
+	paramtable.Get().Save(cfg.QueueWaitSustainWindow.Key, "150")
+	assert.Equal(t, 150*time.Millisecond, queueWaitSustainWindow())
+	require.NoError(t, addAt(s, taskWithTimeout(t, at, 1213*time.Millisecond), at))
+
+	// A window shorter than the time since that dispatch leaves only the head
+	// wait, which is above the 91ms admission share. The refusal reports both.
+	paramtable.Get().Save(cfg.QueueWaitSustainWindow.Key, "20ms")
+	err := addAt(s, taskWithTimeout(t, at, 1213*time.Millisecond), at)
+	require.ErrorIs(t, err, merr.ErrServiceTooManyRequests)
+	assert.Contains(t, err.Error(), "at least 118ms in the queue over the last 20ms (head task waited 118ms)")
+
+	// 0 judges by the head wait alone, as before the window was introduced.
+	paramtable.Get().Save(cfg.QueueWaitSustainWindow.Key, "0")
+	assert.Zero(t, queueWaitSustainWindow())
+	s.waitWindow.record(at, 10*time.Millisecond)
+	require.ErrorIs(t, addAt(s, taskWithTimeout(t, at, 1213*time.Millisecond), at), merr.ErrServiceTooManyRequests)
+}

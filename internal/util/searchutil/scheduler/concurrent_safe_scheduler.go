@@ -81,6 +81,11 @@ type scheduler struct {
 	// goroutine.
 	head *queuedTask
 
+	// waitWindow tracks the trailing minimum queue wait so admission sheds
+	// sustained queues without rejecting healthy traffic during transient
+	// burst drains. Owned by the schedule goroutine.
+	waitWindow queueWaitWindow
+
 	schedulerCounter
 }
 
@@ -199,12 +204,15 @@ func (s *scheduler) schedule() {
 			result, task = s.clearQueuedTasks(req.filter, req.reason, task, now)
 			req.resp <- clearQueuedResp{result: result}
 		case execChan <- execTask:
+			// The select may have blocked for long: take the time again and
+			// record how long the dispatched task waited in the queue.
+			dispatchNow := time.Now()
+			s.waitWindow.record(dispatchNow, execTask.queueDuration(dispatchNow))
 			// Task sent, drop the ownership of sent task.
 			// Update waiting task counter.
 			s.updateWaitingTaskCounter(-1, -nq)
-			// And produce new task into execChan as much as possible. The
-			// select may have blocked for long: take the time again.
-			task = s.produceExecChan(time.Now())
+			// And produce new task into execChan as much as possible.
+			task = s.produceExecChan(dispatchNow)
 		}
 	}
 }
@@ -254,14 +262,16 @@ func (s *scheduler) handleAddTaskRequest(req addTaskReq, maxWaitTaskNum int64, n
 		// out of time, not refused for the load on this node.
 		s.recordReadTaskQueueDuration(queued, now, readTaskQueueOutcomeExpired)
 		req.err <- cleanupTaskError(queued)
-	} else if queued.mustWaitTooLong(s.head, now) {
-		// The task that leaves the queue next has waited so long that this
-		// one would wait for longer than it may. Refuse it now, while the
-		// request has all its time left, rather than when it has waited for
-		// nothing.
+	} else if sustained, window := s.sustainedQueueWait(now); queued.mustWaitTooLong(sustained) {
+		// Queue wait has stayed above this task's admission share across the
+		// trailing observation window. Refuse it now, while the request still
+		// has its time left, rather than when it has waited for nothing.
 		s.recordReadTaskQueueDuration(queued, now, readTaskQueueOutcomeOverloaded)
-		req.err <- overloadedError(queued, s.head.queueDuration(now))
+		req.err <- refusedError(queued, sustained, window, s.head.queueDuration(now))
 	} else {
+		if !s.head.valid() {
+			s.waitWindow.record(now, 0)
+		}
 		// Push the task into the policy to schedule and update the counter of the ready queue.
 		nq := queued.NQ()
 		newTaskAdded, err := s.policy.Push(queued)
@@ -289,6 +299,7 @@ func (s *scheduler) produceExecChan(now time.Time) *queuedTask {
 
 		select {
 		case execChan <- execTask:
+			s.waitWindow.record(now, execTask.queueDuration(now))
 			// Update waiting task counter.
 			s.updateWaitingTaskCounter(-1, -nq)
 			// Task sent, drop the ownership of sent task.
@@ -451,9 +462,19 @@ func (s *scheduler) setupExecListener(lastWaitingTask *queuedTask, now time.Time
 		execChan = s.execChan
 		nq = lastWaitingTask.countedNQ()
 		s.head = lastWaitingTask
+	} else {
+		s.waitWindow.record(now, 0)
 	}
 
 	return lastWaitingTask, nq, execChan
+}
+
+func (s *scheduler) sustainedQueueWait(now time.Time) (sustained, window time.Duration) {
+	if !s.head.valid() {
+		return 0, 0
+	}
+	window = queueWaitSustainWindow()
+	return s.waitWindow.sustainedWaitFor(now, s.head.queueDuration(now), window), window
 }
 
 func prunedQueueOutcome(cause error) string {
@@ -479,11 +500,25 @@ func finishUnrunTask(task *queuedTask, err error) {
 	task.Done(err)
 }
 
-// overloadedError is what a task fails with that would wait, or has waited,
-// for longer than it may. waited is how long the task that leaves the queue
-// next has waited: the refused task itself, or the one it would queue behind.
-func overloadedError(task *queuedTask, waited time.Duration) error {
-	return queueOverloadedError(task.maxWait, waited)
+// refusedError is what a task fails with that is refused when it is queued.
+// It reports sustained, the queue wait admission judged by over window (see
+// queueWaitSustainWindow), together with headWait, how long the task it would
+// queue behind has waited, so that a refusal can be explained from the log
+// when the two differ.
+func refusedError(task *queuedTask, sustained, window, headWait time.Duration) error {
+	cfg := &paramtable.Get().QueryNodeCfg
+	return merr.WrapErrTooManyRequests(
+		int32(task.maxWait.Milliseconds()),
+		fmt.Sprintf("read tasks have waited at least %s in the queue over the last %s (head task waited %s), more than %g of the %s queue wait limit, limit by %s, %s and %s",
+			sustained,
+			window,
+			headWait,
+			queueWaitAdmitShare,
+			task.maxWait,
+			cfg.MaxQueueWaitRatio.Key,
+			cfg.MaxQueueWait.Key,
+			cfg.QueueWaitSustainWindow.Key),
+	)
 }
 
 // droppedError is what an admitted task fails with that has waited in the
