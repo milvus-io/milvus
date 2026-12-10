@@ -408,6 +408,7 @@ CStatus
 EstimatePreparedSegmentLoad(CSegmentLoadPlan handle,
                             const uint8_t* request,
                             uint64_t length,
+                            double text_index_expansion,
                             CSegmentLoadEstimate* output) {
     try {
         AssertInfo(handle && output, "load plan or estimate output is null");
@@ -421,8 +422,12 @@ EstimatePreparedSegmentLoad(CSegmentLoadPlan handle,
         const auto& plan = *static_cast<
             milvus::segcore::ChunkedSegmentSealedImpl::PreparedLoadPlan*>(
             handle);
-        const auto profile = milvus::segcore::EstimateLoadDiffResources(
-            input, plan.load_info, plan.diff, plan.fields);
+        const auto profile =
+            milvus::segcore::EstimateLoadDiffResources(input,
+                                                       plan.load_info,
+                                                       plan.diff,
+                                                       plan.fields,
+                                                       text_index_expansion);
         const auto& result = profile.resources;
         // Clamp subtraction if an index estimate reports peak < final; never
         // reserve less than the new allocation.
@@ -436,6 +441,7 @@ EstimatePreparedSegmentLoad(CSegmentLoadPlan handle,
             result.timestamp_memory_bytes(),
             result.interim_index_bytes(),
             result.mmap_field_count(),
+            profile.local_text_build_memory_bytes,
             profile.profile,
             !plan.diff.indexes_to_load.empty() ||
                 !plan.diff.indexes_to_replace.empty()};

@@ -46,6 +46,14 @@ a validity bitmap, but no vector payload. Struct sub-fields with existing elemen
 offsets retain conservative sizing until those element counts are available to
 planning.
 
+Prepared plans count text indexes scheduled for loading, replacement, or
+local construction. Persisted indexes use artifact metadata and the mmap policy
+captured by the diff. For StructArray fields the bitmap estimate uses parent
+rows multiplied by the configured maximum element count per row. Local builds
+use source sizes to estimate the output and reserve one Tantivy writer per
+segment because the fields build sequentially. That writer allowance applies
+in tiered mode as well, before the completed reader is registered in the cache.
+
 ## SegmentLoadPacer admission
 
 The loader owns preparation, execution, publication and failure cleanup. Its

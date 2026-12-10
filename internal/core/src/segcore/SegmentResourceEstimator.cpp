@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <map>
@@ -49,6 +50,8 @@
 #include "storage/FileWriter.h"
 #include "storage/LoadConfig.h"
 #include "storage/LocalFileIOPool.h"
+#include "storage/MmapManager.h"
+#include "tantivy-wrapper.h"
 #include "storage/ThreadPools.h"
 
 namespace milvus::segcore {
@@ -99,6 +102,183 @@ uint64_t
 Nonnegative(int64_t value) {
     AssertInfo(value >= 0, "negative field resource metadata: {}", value);
     return static_cast<uint64_t>(value);
+}
+
+int64_t
+TextDocumentCount(const FieldMeta& field, int64_t rows) {
+    if (!field.uses_element_text_domain()) {
+        return rows;
+    }
+    const auto schema = field.ToProto();
+    const auto param =
+        GetStringFromRepeatedKVs(schema.type_params(), "max_capacity");
+    if (!param || param->empty()) {
+        return rows;
+    }
+    std::string_view value = *param;
+    if (value.starts_with('+')) {
+        value.remove_prefix(1);
+    }
+    int64_t capacity = 0;
+    const auto* end = value.data() + value.size();
+    const auto [ptr, ec] = std::from_chars(value.data(), end, capacity);
+    if (ec != std::errc{} || ptr != end || capacity <= 0) {
+        return rows;
+    }
+    return rows > std::numeric_limits<int64_t>::max() / capacity
+               ? std::numeric_limits<int64_t>::max()
+               : rows * capacity;
+}
+
+uint64_t
+ExpandTextBytes(uint64_t bytes, double expansion) {
+    if (!std::isfinite(expansion) || expansion <= 0 || expansion == 1) {
+        return bytes;
+    }
+    const auto scaled = std::ceil(static_cast<long double>(bytes) * expansion);
+    return scaled >= std::numeric_limits<uint64_t>::max()
+               ? std::numeric_limits<uint64_t>::max()
+               : static_cast<uint64_t>(scaled);
+}
+
+void
+AddTextIndexCosts(LoadDiffResourceEstimate& estimate,
+                  const LoadResourceRequest& cost) {
+    auto& usage = estimate.resources;
+    estimate.added_memory_bytes =
+        SaturatingAdd(estimate.added_memory_bytes, cost.final_memory_cost);
+    estimate.added_disk_bytes =
+        SaturatingAdd(estimate.added_disk_bytes, cost.final_disk_cost);
+    estimate.profile.memory_base =
+        SaturatingAdd(estimate.profile.memory_base, cost.max_memory_cost);
+    estimate.profile.disk_base =
+        SaturatingAdd(estimate.profile.disk_base, cost.max_disk_cost);
+    usage.set_max_memory_bytes(
+        SaturatingAdd(usage.max_memory_bytes(), cost.max_memory_cost));
+    usage.set_max_disk_bytes(
+        SaturatingAdd(usage.max_disk_bytes(), cost.max_disk_cost));
+}
+
+void
+EstimateTextIndexActions(const proto::cgo::SegmentLoadResources& input,
+                         int64_t rows,
+                         const LoadDiff& diff,
+                         const SealedFieldLayout& fields,
+                         double expansion,
+                         LoadDiffResourceEstimate& estimate) {
+    if (diff.text_indexes_to_load.empty() &&
+        diff.text_indexes_to_create.empty()) {
+        return;
+    }
+    Nonnegative(rows);
+    const std::map<std::string, std::string> legacy_params{
+        {index::INDEX_TYPE, index::INVERTED_INDEX_TYPE}};
+    const std::map<std::string, std::string> packed_params{
+        {index::INDEX_TYPE, index::INVERTED_INDEX_TYPE},
+        {index::SCALAR_INDEX_ENGINE_VERSION, "3"}};
+    for (const auto& [id, info] : diff.text_indexes_to_load) {
+        const bool packed =
+            info->files_size() == 1 && info->files(0).ends_with(".v3");
+        const auto cost = index::ScalarIndexLoadResource(
+            DataType::VARCHAR,
+            IndexVersion(0),
+            ExpandTextBytes(Nonnegative(info->index_size()), expansion),
+            packed ? packed_params : legacy_params,
+            info->enable_mmap(),
+            TextDocumentCount(fields[id], rows));
+        AddTextIndexCosts(estimate, cost);
+    }
+    if (diff.text_indexes_to_create.empty()) {
+        return;
+    }
+
+    // Reopen can build from a retained column. Use the supplied field or
+    // group metadata even if this plan has no raw-data load for that field.
+    std::unordered_map<FieldId, uint64_t> source_bytes;
+    source_bytes.reserve(diff.text_indexes_to_create.size());
+    for (const auto& group : input.fields()) {
+        uint64_t bytes = 0;
+        for (const auto& log : group.binlogs()) {
+            bytes = SaturatingAdd(
+                bytes,
+                Nonnegative(log.memory_size() != 0 ? log.memory_size()
+                                                   : log.log_size()));
+        }
+        const auto add_source = [&](FieldId id) {
+            if (diff.text_indexes_to_create.contains(id)) {
+                auto& total = source_bytes[id];
+                total = SaturatingAdd(total, bytes);
+            }
+        };
+        if (group.child_fields().empty()) {
+            add_source(FieldId(group.fieldid()));
+        } else {
+            for (const auto id : group.child_fields()) {
+                add_source(FieldId(id));
+            }
+        }
+    }
+
+    const auto& mmap_config =
+        storage::MmapManager::GetInstance().GetMmapConfig();
+    for (const auto id : diff.text_indexes_to_create) {
+        const auto& field = fields[id];
+        const auto docs = static_cast<uint64_t>(TextDocumentCount(field, rows));
+        const bool defaulted =
+            std::find(diff.fields_to_fill_default.begin(),
+                      diff.fields_to_fill_default.end(),
+                      id) != diff.fields_to_fill_default.end();
+        const auto source = source_bytes.find(id);
+        const auto payload =
+            defaulted
+                ? (field.has_default_value()
+                       ? SaturatingMultiply(
+                             docs, field.default_value()->string_data().size())
+                       : 0)
+            : source != source_bytes.end() && source->second > 0
+                ? source->second
+                : SaturatingMultiply(docs, field.get_sizeof());
+        // There are no artifact sizes before construction. Use source bytes
+        // plus a per-document allowance as a proxy for the new index payload.
+        const auto artifact_bytes = ExpandTextBytes(
+            SaturatingAdd(payload, SaturatingMultiply(docs, sizeof(uint32_t))),
+            expansion);
+        const auto [has_mmap, mmap] = fields.MmapEnabled(id);
+        const bool file_backed =
+            has_mmap ? mmap : mmap_config.GetScalarIndexEnableMmap();
+        const auto bitmap_bytes = ((docs + 63) / 64) * sizeof(uint64_t);
+        LoadResourceRequest cost{};
+        cost.final_memory_cost =
+            SaturatingAdd(bitmap_bytes, index::kScalarIndexFixedResidentBytes);
+        if (file_backed) {
+            cost.final_disk_cost = artifact_bytes;
+        } else {
+            cost.final_memory_cost =
+                SaturatingAdd(cost.final_memory_cost, artifact_bytes);
+        }
+        cost.max_disk_cost = cost.final_disk_cost;
+        cost.max_memory_cost = cost.final_memory_cost;
+        AddTextIndexCosts(estimate, cost);
+
+        // Writers run one field at a time. Null offsets can coexist with the
+        // writer and bitmap during finalization, before the cache owns the cell.
+        const bool nullable = field.uses_element_text_domain()
+                                  ? field.is_element_nullable()
+                                  : field.is_nullable();
+        const auto null_offsets =
+            nullable ? SaturatingMultiply(docs, 2 * sizeof(size_t)) : 0;
+        estimate.local_text_build_memory_bytes = std::max(
+            estimate.local_text_build_memory_bytes,
+            SaturatingAdd(tantivy::DEFAULT_OVERALL_MEMORY_BUDGET_IN_BYTES,
+                          null_offsets));
+    }
+
+    const auto scratch = estimate.local_text_build_memory_bytes;
+    estimate.profile.memory_base =
+        SaturatingAdd(estimate.profile.memory_base, scratch);
+    auto& usage = estimate.resources;
+    usage.set_max_memory_bytes(
+        SaturatingAdd(usage.max_memory_bytes(), scratch));
 }
 
 bool
@@ -781,7 +961,8 @@ LoadDiffResourceEstimate
 EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
                           const SegmentLoadInfo& target,
                           const LoadDiff& diff,
-                          const SealedFieldLayoutPtr& fields) {
+                          const SealedFieldLayoutPtr& fields,
+                          double text_index_expansion) {
     AssertInfo(request.segments_size() == 1,
                "load plan estimate requires exactly one segment");
     auto loading = request;
@@ -1166,6 +1347,12 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
         result.set_max_memory_bytes(
             SaturatingAdd(result.max_memory_bytes(), deferred_metadata_bytes));
     }
+    EstimateTextIndexActions(request.segments(0),
+                             target.GetNumOfRows(),
+                             diff,
+                             *fields,
+                             text_index_expansion,
+                             profile);
     // GPU admission stays in Go; native plans do not own per-device budgets.
     result.clear_field_gpu_memory_bytes();
     return profile;

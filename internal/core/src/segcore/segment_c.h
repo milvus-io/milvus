@@ -123,6 +123,7 @@ typedef struct {
     uint64_t timestamp_memory_bytes;
     uint64_t interim_index_bytes;
     uint64_t mmap_field_count;
+    uint64_t local_text_build_memory_bytes;
     CLoadResourceProfile profile;
     bool has_index_loads;
 } CSegmentLoadEstimate;
@@ -150,6 +151,7 @@ CStatus
 EstimatePreparedSegmentLoad(CSegmentLoadPlan plan,
                             const uint8_t* request,
                             uint64_t length,
+                            double text_index_expansion,
                             CSegmentLoadEstimate* result);
 
 // Future returns a bool: false means stale, with no payload load started.

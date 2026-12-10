@@ -955,19 +955,23 @@ func TestPreparedLoadingResourceProfile(t *testing.T) {
 	defer params.Save(key, old)
 	schema := &schemapb.CollectionSchema{}
 	info := &querypb.SegmentLoadInfo{
-		Statslogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: 30}}}},
-		Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: 20, LogSize: 10}}}},
+		Statslogs:     []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: 30}}}},
+		Deltalogs:     []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: 20, LogSize: 10}}}},
+		TextStatsLogs: map[int64]*datapb.TextIndexStats{101: {MemorySize: 3000}},
 	}
 	added := SegmentResourceUsage{MemoryBytes: 1000, DiskBytes: 2000}
 	overhead := SegmentResourceUsage{MemoryBytes: 100, DiskBytes: 200}
 	for _, tiered := range []bool{false, true} {
 		require.NoError(t, params.Save(key, strconv.FormatBool(tiered)))
-		usage := PreparedLoadingResource(schema, info, added, overhead, 8, 0, 3, DefaultSegmentLoadingEstimateOptions())
+		options := DefaultSegmentLoadingEstimateOptions()
+		native := PreparedNativeLoadingResource(added, overhead, 8, 0, 40, 3, options)
+		usage := PreparedLoadingResource(schema, info, native, options)
 		expected := uint64(8 + 30 + 2*20)
 		if !tiered {
 			expected += 1100
 			require.EqualValues(t, 2200, usage.DiskBytes)
 		} else {
+			expected += 40
 			require.Zero(t, usage.DiskBytes)
 		}
 		require.Equal(t, expected, usage.MemoryBytes)
@@ -991,9 +995,9 @@ func TestPreparedResourcesSplitNativeAndAncillary(t *testing.T) {
 	overhead := SegmentResourceUsage{MemoryBytes: 10, DiskBytes: 20}
 	for _, tiered := range []bool{false, true} {
 		require.NoError(t, params.Save(key, strconv.FormatBool(tiered)))
-		native := PreparedNativeLoadingResource(added, overhead, 8, 40, 3, DefaultSegmentLoadingEstimateOptions())
+		native := PreparedNativeLoadingResource(added, overhead, 8, 40, 0, 3, DefaultSegmentLoadingEstimateOptions())
 		ancillary := EstimateAncillaryLoadingResource(schema, info)
-		total := PreparedLoadingResource(schema, info, added, overhead, 8, 40, 3, DefaultSegmentLoadingEstimateOptions())
+		total := PreparedLoadingResource(schema, info, native, DefaultSegmentLoadingEstimateOptions())
 		require.Equal(t, total.MemoryBytes, native.MemoryBytes+ancillary.MemoryBytes)
 		require.Equal(t, total.DiskBytes, native.DiskBytes+ancillary.DiskBytes)
 		require.EqualValues(t, 70, ancillary.MemoryBytes)
