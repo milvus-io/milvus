@@ -528,7 +528,7 @@ func (c *Callbacks) CommitImportV2AckCallback(ctx context.Context, result messag
 		if funcutil.IsControlChannel(channel) {
 			continue
 		}
-		if err := c.commitImportShard(ctx, jobID, channel, appendResult.TimeTick, result.Message.ReplicateHeader() != nil && header.GetCommitByCoordinator()); err != nil {
+		if committed, err := c.commitImportShard(ctx, jobID, channel, appendResult.TimeTick, result.Message.ReplicateHeader() != nil && header.GetCommitByCoordinator()); err != nil || !committed {
 			return err
 		}
 	}
@@ -818,7 +818,7 @@ func (c *Callbacks) CommitImportV2AckOnceCallback(ctx context.Context, result me
 	if !msg.Header().GetCommitByCoordinator() {
 		return nil
 	}
-	if err := c.commitImportShard(ctx, jobID, msg.VChannel(), msg.TimeTick(), msg.ReplicateHeader() != nil); err != nil {
+	if committed, err := c.commitImportShard(ctx, jobID, msg.VChannel(), msg.TimeTick(), msg.ReplicateHeader() != nil); err != nil || !committed {
 		return err
 	}
 	// Retry publication even when a previous attempt already saved the channel marker.
@@ -829,20 +829,24 @@ func (c *Callbacks) CommitImportV2AckOnceCallback(ctx context.Context, result me
 	return err
 }
 
-func (c *Callbacks) commitImportShard(ctx context.Context, jobID int64, channel string, tick uint64, replicated bool) error {
+// commitImportShard reports whether the shard has committed data to publish.
+// A terminally failed local job acknowledges the WAL message without publication.
+func (c *Callbacks) commitImportShard(ctx context.Context, jobID int64, channel string, tick uint64, replicated bool) (bool, error) {
 	job := c.ImportMeta.GetJob(ctx, jobID)
 	if job == nil {
-		return merr.WrapErrServiceNotReadyMsg("import job %d is not registered", jobID)
+		return false, merr.WrapErrServiceNotReadyMsg("import job %d is not registered", jobID)
 	}
 	switch job.GetState() {
 	case internalpb.ImportJobState_Completed:
-		return nil
+		return true, nil
 	case internalpb.ImportJobState_Failed:
-		return merr.WrapErrDataIntegrityMsg("cannot publish failed import job %d: %s", jobID, job.GetReason())
+		mlog.Warn(ctx, "skipping shard commit for failed import job", mlog.FieldJobID(jobID),
+			mlog.FieldVChannel(channel), mlog.String("reason", job.GetReason()))
+		return false, nil
 	case internalpb.ImportJobState_Committing:
 		// The persisted commit phase protects staged publication from cleanup.
 	default:
-		return merr.WrapErrServiceNotReadyMsg("import job %d is waiting for the commit phase", jobID)
+		return false, merr.WrapErrServiceNotReadyMsg("import job %d is waiting for the commit phase", jobID)
 	}
 	ids := bulkimport.GetImportSegmentIDsByVchannel(ctx, c.ImportMeta, c.Meta, jobID, channel)
 	// Group publication takes the DataView lock and reads pending imports.
@@ -856,10 +860,10 @@ func (c *Callbacks) commitImportShard(ctx context.Context, jobID int64, channel 
 		var err error
 		staged, err = c.StageImportChange(ctx, job, channel, ids, tick, source)
 		if err != nil {
-			return err
+			return false, err
 		}
 	}
-	return c.ImportMeta.HandleCommitVchannel(ctx, jobID, channel, func() error {
+	err := c.ImportMeta.HandleCommitVchannel(ctx, jobID, channel, func() error {
 		if staged {
 			return nil
 		}
@@ -872,4 +876,5 @@ func (c *Callbacks) commitImportShard(ctx context.Context, jobID int64, channel 
 		}
 		return c.Meta.UpdateSegmentsInfo(ctx, ops...)
 	})
+	return err == nil, err
 }

@@ -801,6 +801,10 @@ func populateSnapshotMetadata(data *snapshotstorage.SnapshotData, collInfo *meta
 	// Clone schema and add consistency level to properties
 	// This is needed because mustConsumeConsistencyLevel in restore expects consistency level in schema.Properties
 	schema := proto.Clone(collInfo.Schema).(*schemapb.CollectionSchema)
+	isTruncatingFlag := func(property *commonpb.KeyValuePair) bool {
+		return property.GetKey() == common.CollectionOnTruncatingKey
+	}
+	schema.Properties = slices.DeleteFunc(schema.Properties, isTruncatingFlag)
 	schema.Properties = append(schema.Properties, &commonpb.KeyValuePair{
 		Key:   common.ConsistencyLevel,
 		Value: strconv.Itoa(int(collInfo.ConsistencyLevel)),
@@ -811,7 +815,7 @@ func populateSnapshotMetadata(data *snapshotstorage.SnapshotData, collInfo *meta
 		NumShards:           int64(collInfo.ShardsNum),
 		NumPartitions:       int64(len(partitionIDs)),
 		ConsistencyLevel:    collInfo.ConsistencyLevel,
-		Properties:          common.CloneKeyValuePairs(collInfo.Properties),
+		Properties:          slices.DeleteFunc(common.CloneKeyValuePairs(collInfo.Properties), isTruncatingFlag),
 		Partitions:          partitionMapping,
 		VirtualChannelNames: slices.Clone(collInfo.VChannelNames),
 	}

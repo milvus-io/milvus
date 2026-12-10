@@ -912,23 +912,53 @@ func TestImportShardAckRetriesPublicationAfterMarker(t *testing.T) {
 	require.NoError(t, server.ddl.CommitImportV2AckOnceCallback(t.Context(), result))
 }
 
-func TestImportShardAckWaitsForLocalPreparationAndRejectsFailure(t *testing.T) {
-	for _, state := range []internalpb.ImportJobState{internalpb.ImportJobState_Importing, internalpb.ImportJobState_Failed} {
-		t.Run(state.String(), func(t *testing.T) {
-			server, _, _ := newImportCommitCallbackTest(t)
-			require.NoError(t, server.importMeta.UpdateJob(t.Context(), 1, bulkimport.UpdateJobState(state)))
-			raw := message.NewCommitImportMessageBuilderV2().WithVChannel("v1").WithHeader(&message.CommitImportMessageHeader{CollectionId: 100, JobId: 1, CommitByCoordinator: true}).WithBody(&message.CommitImportMessageBody{}).MustBuildMutable().WithTimeTick(200).IntoImmutableMessage(walimplstest.NewTestMessageID(1))
-			result := message.AckResultCommitImportMessageV2{Message: message.MustAsImmutableCommitImportMessageV2(raw)}
-			require.Error(t, server.ddl.CommitImportV2AckOnceCallback(t.Context(), result))
-			require.True(t, server.meta.GetSegment(t.Context(), 10).GetIsImporting())
-			require.Empty(t, server.importMeta.GetJob(t.Context(), 1).GetCommittedVchannels())
-			if state == internalpb.ImportJobState_Importing {
-				require.NoError(t, server.importMeta.UpdateJob(t.Context(), 1, bulkimport.UpdateJobState(internalpb.ImportJobState_Uncommitted)))
-				require.NoError(t, server.ddl.CommitImportV2AckOnceCallback(t.Context(), result))
-				require.False(t, server.meta.GetSegment(t.Context(), 10).GetIsImporting())
-			} else {
-				require.ErrorIs(t, server.importMeta.HandleCommitVchannel(t.Context(), 1, "v1", func() error { t.Fatal("failed job must not publish"); return nil }), merr.ErrDataIntegrity)
-			}
-		})
+func importShardAck(jobID int64, tick uint64) message.AckResultCommitImportMessageV2 {
+	raw := message.NewCommitImportMessageBuilderV2().
+		WithVChannel("v1").
+		WithHeader(&message.CommitImportMessageHeader{CollectionId: 100, JobId: jobID, CommitByCoordinator: true}).
+		WithBody(&message.CommitImportMessageBody{}).
+		MustBuildMutable().WithTimeTick(tick).IntoImmutableMessage(walimplstest.NewTestMessageID(int64(tick)))
+	return message.AckResultCommitImportMessageV2{Message: message.MustAsImmutableCommitImportMessageV2(raw)}
+}
+
+func TestImportShardAckWaitsForLocalPreparation(t *testing.T) {
+	server, _, _ := newImportCommitCallbackTest(t)
+	ctx := t.Context()
+	result := importShardAck(1, 200)
+	require.NoError(t, server.importMeta.UpdateJob(ctx, 1, bulkimport.UpdateJobState(internalpb.ImportJobState_Importing)))
+	require.ErrorIs(t, server.ddl.CommitImportV2AckOnceCallback(ctx, result), merr.ErrServiceNotReady)
+	require.True(t, server.meta.GetSegment(ctx, 10).GetIsImporting())
+	require.Empty(t, server.importMeta.GetJob(ctx, 1).GetCommittedVchannels())
+
+	require.NoError(t, server.importMeta.UpdateJob(ctx, 1, bulkimport.UpdateJobState(internalpb.ImportJobState_Uncommitted)))
+	require.NoError(t, server.ddl.CommitImportV2AckOnceCallback(ctx, result))
+	require.False(t, server.meta.GetSegment(ctx, 10).GetIsImporting())
+}
+
+func TestImportShardAckSkipsFailedJob(t *testing.T) {
+	server, _, _ := newImportCommitCallbackTest(t)
+	ctx := t.Context()
+	require.NoError(t, server.importMeta.AddJob(ctx, &bulkimport.Job{ImportJob: &datapb.ImportJob{
+		JobID: 2, CollectionID: 100, Vchannels: []string{"v1"}, State: internalpb.ImportJobState_Failed, CommitByCoordinator: true,
+	}, Tr: timerecord.NewTimeRecorder("failed import")}))
+
+	refresh := server.ddl.RefreshImportDataView
+	server.ddl.RefreshImportDataView = func(context.Context, int64) (dataview.DataViewRef, error) {
+		t.Fatal("failed job must not publish a DataView")
+		return nil, nil
 	}
+	result := importShardAck(2, 190)
+	for range 2 {
+		require.NoError(t, server.ddl.CommitImportV2AckOnceCallback(ctx, result))
+	}
+	require.Empty(t, server.importMeta.GetJob(ctx, 2).GetCommittedVchannels())
+	require.ErrorIs(t, server.importMeta.HandleCommitVchannel(ctx, 2, "v1", func() error {
+		t.Fatal("failed job must not publish")
+		return nil
+	}), merr.ErrDataIntegrity)
+
+	server.ddl.RefreshImportDataView = refresh
+	require.NoError(t, server.ddl.CommitImportV2AckOnceCallback(ctx, importShardAck(1, 200)))
+	require.False(t, server.meta.GetSegment(ctx, 10).GetIsImporting())
+	require.Equal(t, []string{"v1"}, server.importMeta.GetJob(ctx, 1).GetCommittedVchannels())
 }

@@ -780,7 +780,7 @@ func (mt *MetaTable) markCollectionDropping(ctx context.Context, collectionID Un
 	pn := coll.GetPartitionNum(true)
 
 	mt.generalCnt -= pn * int(coll.ShardsNum)
-	if coll.Available() || coll.State == pb.CollectionState_CollectionRestoring {
+	if countsTowardsCollectionQuota(coll) {
 		mt.decreaseAvailableCollectionCountLocked(coll.DBID)
 	}
 	channel.StaticPChannelStatsManager.MustGet().RemoveVChannel(coll.VirtualChannelNames...)
@@ -1362,7 +1362,7 @@ func (mt *MetaTable) AlterCollection(ctx context.Context, result message.Broadca
 
 	mt.names.remove(oldColl.DBName, oldColl.Name)
 	mt.names.insert(newColl.DBName, newColl.Name, newColl.CollectionID)
-	if dbChanged && oldColl.Available() && newColl.Available() {
+	if dbChanged && countsTowardsCollectionQuota(oldColl) {
 		mt.moveAvailableCollectionCountLocked(oldColl.DBID, newColl.DBID)
 	}
 	oldView, _ = mt.collViews.Get(newColl.CollectionID)
@@ -1390,6 +1390,9 @@ func (mt *MetaTable) BeginTruncateCollection(ctx context.Context, collectionID U
 	coll, ok := mt.collID2Meta[collectionID]
 	if !ok {
 		return errAlterCollectionNotFound
+	}
+	if coll.State == pb.CollectionState_CollectionRestoring {
+		return merr.WrapErrServiceNotReadyMsg("collection %d is restoring", collectionID)
 	}
 
 	// Apply the properties to override the existing properties.
@@ -1422,6 +1425,9 @@ func (mt *MetaTable) TruncateCollection(ctx context.Context, result message.Broa
 	coll, ok := mt.collID2Meta[collectionID]
 	if !ok {
 		return errAlterCollectionNotFound
+	}
+	if coll.State == pb.CollectionState_CollectionRestoring {
+		return merr.WrapErrServiceNotReadyMsg("collection %d is restoring", collectionID)
 	}
 
 	oldColl := coll.Clone()
@@ -1989,6 +1995,10 @@ func normalizeCollectionDBID(dbID int64) int64 {
 	return dbID
 }
 
+func countsTowardsCollectionQuota(coll *model.Collection) bool {
+	return coll.Available() || coll.State == pb.CollectionState_CollectionRestoring
+}
+
 func (mt *MetaTable) rebuildAvailableCollectionCountLocked() {
 	mt.availableCollectionCount = 0
 	mt.availableCollectionCountByDB = make(map[int64]int, len(mt.dbName2Meta))
@@ -1996,7 +2006,7 @@ func (mt *MetaTable) rebuildAvailableCollectionCountLocked() {
 		mt.availableCollectionCountByDB[db.ID] = 0
 	}
 	for _, coll := range mt.collID2Meta {
-		if !coll.Available() && coll.State != pb.CollectionState_CollectionRestoring {
+		if !countsTowardsCollectionQuota(coll) {
 			continue
 		}
 		mt.increaseAvailableCollectionCountLocked(coll.DBID)
