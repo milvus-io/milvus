@@ -2207,7 +2207,7 @@ TEST(test_chunk_segment, ReopenSharesCachedColumnGroupsForSameManifest) {
     info.set_num_of_rows(5);
     info.set_manifest_path(R"({"ver":3,"base_path":"segment"})");
     auto groups = std::make_shared<milvus_storage::api::ColumnGroups>();
-    base->SetLoadInfo(info, groups);
+    base->SetLoadInfo(info, {groups, nullptr});
 
     auto reopen = [&](segcore::ChunkedSegmentSealedImpl& read,
                       const LoonManifest& manifest) {

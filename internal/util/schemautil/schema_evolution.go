@@ -268,11 +268,13 @@ func validateAddedEvolutionFields(oldFields, newFields *evolutionFieldMaps, newS
 			if err == nil {
 				expectedExt = typeutil.ConcatStructFieldName(parentExt, shortName)
 			}
-			mappedStructChild := typeutil.NewStorageColumnResolver(newSchema).IsMilvusTable() && field.GetExternalField() == expectedExt
+			oldParent, parentExisted := oldFields.structFields[parentID]
+			mappingAllowed := oldParent.GetExternalField() != "" || typeutil.NewStorageColumnResolver(newSchema).IsMilvusTable()
+			mappedStructChild := mappingAllowed && field.GetExternalField() == expectedExt
 			if field.GetIsPrimaryKey() || field.GetAutoID() || field.GetIsPartitionKey() || field.GetIsClusteringKey() || field.GetIsFunctionOutput() || field.GetIsDynamic() || (field.GetExternalField() != "" && !mappedStructChild) {
 				return merr.WrapErrParameterInvalidMsg("cannot add struct sub-field %q with a protected role", field.GetName())
 			}
-			if _, parentExisted := oldFields.structFields[parentID]; parentExisted {
+			if parentExisted {
 				if err := validateAddedEvolutionStructSubField(field, parent); err != nil {
 					return err
 				}

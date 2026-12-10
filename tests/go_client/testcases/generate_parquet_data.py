@@ -243,7 +243,7 @@ def write_struct_dataset(output_file, shape, fmt, prefix, epoch, scenario="basic
     elif scenario == "null_element":
         assert shape == "list_struct"
         clips = [[None, {"score": i, "ignored": "valid"}] for i in range(count)]
-    elif scenario == "rich":
+    elif scenario in ("rich", "evolved"):
         assert shape == "list_struct"
         nested_type = pa.struct(
             [("score", pa.int64()), ("tags", pa.list_(pa.int64())), ("vec", vector_type), ("ignored", pa.string())]
@@ -258,6 +258,20 @@ def write_struct_dataset(output_file, shape, fmt, prefix, epoch, scenario="basic
             ],
             [{"score": 30, "tags": None, "vec": struct.pack("<2f", 4.0, 1.0), "ignored": "c"}],
         ]
+        if scenario == "evolved":
+            nested_type = pa.struct(
+                [
+                    ("score", pa.int64()),
+                    ("tags", pa.list_(pa.string())),
+                    ("vec", vector_type),
+                    ("extra_str", pa.string()),
+                ]
+            )
+            for row in clips:
+                for child in row or []:
+                    child["extra_str"] = child.pop("ignored")
+                    if child["tags"] is not None:
+                        child["tags"] = [str(tag) for tag in child["tags"]]
         count = len(clips)
     table = pa.table(
         {
@@ -278,12 +292,16 @@ def write_struct_dataset(output_file, shape, fmt, prefix, epoch, scenario="basic
                 if scenario == "missing_child"
                 else StructType(NestedField(5, "score", LongType()), NestedField(6, "ignored", StringType()))
             )
-            if scenario == "rich":
+            if scenario in ("rich", "evolved"):
                 child = StructType(
                     NestedField(5, "score", LongType()),
-                    NestedField(7, "tags", ListType(8, LongType(), element_required=False)),
+                    NestedField(
+                        7,
+                        "tags",
+                        ListType(8, StringType() if scenario == "evolved" else LongType(), element_required=False),
+                    ),
                     NestedField(9, "vec", FixedType(8)),
-                    NestedField(6, "ignored", StringType()),
+                    NestedField(6, "extra_str" if scenario == "evolved" else "ignored", StringType()),
                 )
             schema = Schema(
                 NestedField(1, "id", LongType()),
@@ -353,7 +371,9 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=10000)
     parser.add_argument("--format", default="parquet", choices=("parquet", "vortex", "lance-table", "iceberg-table"))
     parser.add_argument("--prefix", default="")
-    parser.add_argument("--struct-case", choices=("basic", "missing_child", "null_element", "rich"), default="basic")
+    parser.add_argument(
+        "--struct-case", choices=("basic", "missing_child", "null_element", "rich", "evolved"), default="basic"
+    )
     args = parser.parse_args()
     if args.schema in ("struct", "list_struct"):
         write_struct_dataset(args.output_file, args.schema, args.format, args.prefix, args.start_id, args.struct_case)

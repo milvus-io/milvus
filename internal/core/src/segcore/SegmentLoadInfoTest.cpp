@@ -4704,6 +4704,49 @@ TEST(SealedFieldLayoutTest, EmptyPreloadsKeepSelectedFieldsOnDemand) {
     EXPECT_TRUE(legacy.ShouldLoadField(id));
 }
 
+TEST(SealedFieldLayoutTest, ExternalStructBindingUsesIdentityAndOrigin) {
+    proto::schema::FieldSchema field;
+    field.set_fieldid(103);
+    field.set_name("items[b]");
+    field.set_external_field("source[b]");
+    field.set_data_type(proto::schema::DataType::ArrayOfVector);
+    field.set_element_type(proto::schema::DataType::FloatVector);
+    auto dim = field.add_type_params();
+    dim->set_key("dim");
+    dim->set_value("2");
+    auto original = FieldMeta::ParseFrom(field);
+    EXPECT_TRUE(IsOrdinaryExternalStructChildBound(original, true, nullptr));
+    auto marker = field.add_type_params();
+    marker->set_key("__struct_sub_field_added__");
+    marker->set_value("true");
+    auto added = FieldMeta::ParseFrom(field);
+    EXPECT_TRUE(
+        FieldMeta::ParseFrom(added.ToProto()).is_added_struct_sub_field());
+    EXPECT_FALSE(IsOrdinaryExternalStructChildBound(added, true, nullptr));
+    EXPECT_TRUE(IsOrdinaryExternalStructChildBound(added, false, nullptr));
+
+    milvus_storage::api::Manifest manifest;
+    EXPECT_FALSE(ReadExternalStructBindings(manifest));
+    auto& entries = manifest.stats()[kExternalStructBindingsStatKey].metadata;
+    entries["103"] = "source[a]";
+    EXPECT_FALSE(IsOrdinaryExternalStructChildBound(
+        added, true, ReadExternalStructBindings(manifest).get()));
+    entries["103"] = "source[b]";
+    EXPECT_TRUE(IsOrdinaryExternalStructChildBound(
+        added, true, ReadExternalStructBindings(manifest).get()));
+    for (const auto& key :
+         {"-1", "103x", "0103", "9223372036854775808", "104"}) {
+        entries[key] = std::string_view(key) == "104" ? "" : "source[b]";
+        try {
+            (void)ReadExternalStructBindings(manifest);
+            FAIL() << "accepted invalid binding " << key;
+        } catch (const SegcoreError& err) {
+            EXPECT_EQ(err.get_error_code(), DataFormatBroken);
+        }
+        entries.erase(key);
+    }
+}
+
 TEST(SealedFieldLayoutTest, OrdinaryStructProjectionRespectsLoadScope) {
     milvus::proto::schema::CollectionSchema source;
     source.set_external_source("s3://bucket/path");
