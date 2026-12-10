@@ -71,8 +71,9 @@ func (node *Proxy) resolveCollectionResource(ctx context.Context, collectionID i
 }
 
 // resourceSubject is the caller to authorize for action. With authorization
-// disabled every caller bypasses the check. So does a caller that holds action
-// on every collection of every database, the built-in admin role included:
+// disabled no caller is checked per object. Neither is a caller that holds
+// action on every collection of every database, the built-in admin role
+// included:
 // such a caller may see the resource whether or not its collection still
 // exists, so a client polling a job keeps getting its retained result after a
 // drop.

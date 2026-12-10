@@ -148,7 +148,7 @@ func compactionNotVisible() *milvuspb.GetCompactionPlansResponse {
 }
 
 // compactionSubject is the caller to authorize for compaction status. A
-// caller that bypasses the check needs no task lookup.
+// caller that is not checked per object needs no task lookup.
 func compactionSubject(ctx context.Context) (rbacSubject, error) {
 	return resourceSubject(ctx, commonpb.ObjectPrivilege_PrivilegeCompaction.String())
 }
@@ -160,9 +160,9 @@ func compactionSubject(ctx context.Context) (rbacSubject, error) {
 // the answer DataCoord gives for an ID it has nothing for, so that a caller
 // cannot tell the two apart. This is a filter rather than an error because
 // DataCoord does not reject unknown IDs: -1 (a manual compaction that planned
-// nothing) and a manual rewrite whose tasks are not generated yet are polled
-// through IDs with no tasks. Such an answer carries a state and no task, and
-// is returned as is.
+// nothing) and a manual rewrite target, before its tasks are generated or
+// after they are cleaned up, are polled through IDs with no tasks. Such an
+// answer carries a state and no task, and is returned as is.
 func (node *Proxy) compactionPlansVisible(ctx context.Context, subject rbacSubject, plans *milvuspb.GetCompactionPlansResponse) (bool, error) {
 	if subject.bypass {
 		return true, nil
