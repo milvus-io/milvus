@@ -23,6 +23,7 @@ package packed
 #include "milvus-storage/ffi_c.h"
 
 int MilvusTablePathRoutesToClusterStorage(const char* path);
+int MilvusTablePathIsSegmentOwnDataFile(const char* path, const char* base);
 int MilvusTableSourceFormatSupported(const char* format);
 
 LoonFFIResult loon_milvus_table_resolve_source_column_groups(
@@ -58,6 +59,17 @@ func checkMilvusTableExternalPath(resolvedPath, sourcePath string) error {
 			"milvus-table source path must be stored in the external source storage: %s", sourcePath)
 	}
 	return nil
+}
+
+// isSegmentOwnDataFile reports whether path names a file directly under the
+// _data/ directory of the segment whose manifest base path is basePath, with
+// both paths in this cluster's storage and in lexical normal form.
+func isSegmentOwnDataFile(path, basePath string) bool {
+	cPath := C.CString(path)
+	defer C.free(unsafe.Pointer(cPath))
+	cBase := C.CString(basePath)
+	defer C.free(unsafe.Pointer(cBase))
+	return C.MilvusTablePathIsSegmentOwnDataFile(cPath, cBase) != 0
 }
 
 // resolveMilvusTableSourcePath resolves a path named by milvus-table snapshot
@@ -143,10 +155,16 @@ func CheckMilvusTableSourceFilePaths(
 
 // CheckMilvusTableColumnGroupPaths rejects a milvus-table target manifest
 // whose column groups a reader with extfs would open through this cluster's
-// own storage. The readers segcore uses open each file at the path the
-// manifest returns, so that path is checked as is. The format is checked as
-// the import checks it, because readers of some formats, such as Iceberg, open
-// more files that a file's properties name.
+// own storage, other than files that Milvus wrote for the segment itself. The
+// readers segcore uses open each file at the path the manifest decodes it to,
+// so that path is checked as is. A file directly under the segment's own _data/
+// directory is accepted unless the import wrote it: a refresh before function
+// output fields were rejected wrote their column groups there, and a backfill
+// commits its column groups there. The import marks each file it writes with
+// the source manifest the file came from; such a file must be in the external
+// source storage wherever its path points. The format is checked as the import
+// checks it, because readers of some formats, such as Iceberg, open more files
+// that a file's properties name.
 func CheckMilvusTableColumnGroupPaths(
 	manifestPath string,
 	storageConfig *indexpb.StorageConfig,
@@ -154,6 +172,10 @@ func CheckMilvusTableColumnGroupPaths(
 ) error {
 	if extfs.Source == "" || manifestPath == "" {
 		return nil
+	}
+	basePath, _, err := UnmarshalManifestPath(manifestPath)
+	if err != nil {
+		return merr.WrapErrDataIntegrity(err, "parse manifest path %s", manifestPath)
 	}
 	groups, err := ReadManifestColumnGroups(manifestPath, storageConfig)
 	if err != nil {
@@ -164,6 +186,10 @@ func CheckMilvusTableColumnGroupPaths(
 			return err
 		}
 		for _, file := range group.Files {
+			_, imported := file.Properties[milvusTableSourceManifestPathProperty]
+			if !imported && isSegmentOwnDataFile(file.Path, basePath) {
+				continue
+			}
 			if err := checkMilvusTableExternalPath(file.Path, file.Path); err != nil {
 				return err
 			}

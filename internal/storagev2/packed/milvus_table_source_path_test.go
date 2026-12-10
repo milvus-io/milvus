@@ -18,16 +18,20 @@ package packed
 
 import (
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/apache/arrow/go/v17/arrow"
+	"github.com/apache/arrow/go/v17/arrow/array"
+	"github.com/apache/arrow/go/v17/arrow/memory"
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/encoding/protojson"
 
+	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	snapshotio "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
@@ -546,6 +550,13 @@ func milvusTableImportProperties() map[string]string {
 // at path.
 func commitTargetColumnGroups(t *testing.T, config *indexpb.StorageConfig, segment int, format, path string) string {
 	t.Helper()
+	return commitTargetColumnGroupsFile(t, config, segment, format, path, milvusTableImportProperties())
+}
+
+// commitTargetColumnGroupsFile is commitTargetColumnGroups with the file at
+// path carrying pathProperties in place of the import's properties.
+func commitTargetColumnGroupsFile(t *testing.T, config *indexpb.StorageConfig, segment int, format, path string, pathProperties map[string]string) string {
+	t.Helper()
 	valid := milvusTableTestExternalPrefix + "files/insert_log/1/2/10/_data/"
 	properties := milvusTableImportProperties()
 	basePath := filepath.Join(config.GetRootPath(), "insert_log/3/4", strconv.Itoa(segment))
@@ -556,7 +567,7 @@ func commitTargetColumnGroups(t *testing.T, config *indexpb.StorageConfig, segme
 			}},
 			{Columns: []string{"101"}, Format: format, Files: []ColumnGroupFileEntry{
 				{Path: valid + "2.parquet", EndIndex: 1, Properties: properties},
-				{Path: path, StartIndex: 1, EndIndex: 2, Properties: properties},
+				{Path: path, StartIndex: 1, EndIndex: 2, Properties: pathProperties},
 			}},
 		}})
 	require.NoError(t, err)
@@ -725,5 +736,157 @@ func TestMilvusTableEmptySourceFilePaths(t *testing.T) {
 		_, err = resolveMilvusTableSourceColumnGroups(cGroups, props, extfs)
 		require.ErrorIs(t, err, ErrLoonPermanent)
 		require.ErrorContains(t, err, "source file path is empty")
+	}
+}
+
+// Milvus writes some column groups of a milvus-table target into the segment's
+// own _data/ directory: a refresh wrote the column groups of function output
+// fields there before such fields were rejected, and a backfill commits its
+// column groups there. The check accepts a file directly under that directory,
+// with the path and the base in lexical normal form, and no other path in this
+// cluster's storage.
+func TestMilvusTableSegmentOwnDataFile(t *testing.T) {
+	for _, base := range []string{"files/insert_log/4242/1/9001", "/var/lib/milvus/data/insert_log/4242/1/9001"} {
+		partition := path.Dir(base)
+		for _, tc := range []struct {
+			name string
+			path string
+			own  bool
+		}{
+			{name: "file in _data", path: base + "/_data/0_x.parquet", own: true},
+			{name: "_data directory", path: base + "/_data"},
+			{name: "_data directory with a slash", path: base + "/_data/"},
+			{name: "dot", path: base + "/_data/."},
+			{name: "dot dot", path: base + "/_data/.."},
+			{name: "file in the base directory", path: base + "/0_x.parquet"},
+			{name: "file in _stats", path: base + "/_stats/bm25.102/0"},
+			{name: "file in a directory under _data", path: base + "/_data/sub/0_x.parquet"},
+			{name: "_data prefix without its slash", path: base + "/_data_x.parquet"},
+			{name: "_DATA directory", path: base + "/_DATA/0_x.parquet"},
+			{name: "double slash", path: base + "//_data/0_x.parquet"},
+			{name: "dot segment", path: base + "/./_data/0_x.parquet"},
+			{name: "dot dot back into _data", path: base + "/_data/sub/../0_x.parquet"},
+			{name: "dot dot out of the base", path: base + "/../9002/_data/0_x.parquet"},
+			{name: "dot dot out of _data", path: base + "/_data/../../9002/_data/0_x.parquet"},
+			{name: "encoded dot dot", path: base + "/_data/%2e%2e/%2e%2e/9002/_data/0_x.parquet"},
+			{name: "another segment", path: partition + "/9002/_data/0_x.parquet"},
+			{name: "segment ID with the same prefix", path: partition + "/90010/_data/0_x.parquet"},
+			{name: "leading slash", path: "/" + base + "/_data/0_x.parquet"},
+			{name: "uri", path: "s3://bucket/" + strings.TrimPrefix(base, "/") + "/_data/0_x.parquet"},
+			{name: "empty", path: ""},
+		} {
+			t.Run(base+"/"+tc.name, func(t *testing.T) {
+				require.Equal(t, tc.own, isSegmentOwnDataFile(tc.path, base))
+			})
+		}
+	}
+	// The base must be in lexical normal form as well.
+	for _, base := range []string{"", "files/insert_log/4242/1/9001/", "files/insert_log/4242/1/9002/../9001"} {
+		require.False(t, isSegmentOwnDataFile(base+"/_data/0_x.parquet", base), base)
+	}
+}
+
+// commitSegmentOwnColumnGroup writes column under basePath/_data/ with the
+// packed writer, as a refresh writes function output fields and a backfill
+// writes the columns it fills, and commits it onto manifest, dropping
+// dropColumns as a backfill does.
+func commitSegmentOwnColumnGroup(t *testing.T, config *indexpb.StorageConfig, basePath, manifest, column string, dropColumns []string) string {
+	t.Helper()
+	schema := arrow.NewSchema([]arrow.Field{{
+		Name: column, Type: arrow.PrimitiveTypes.Int64,
+		Metadata: arrow.NewMetadata([]string{ArrowFieldIdMetadataKey}, []string{column}),
+	}}, nil)
+	writer, err := NewFFIPackedWriter(basePath, schema, []storagecommon.ColumnGroup{{Columns: []int{0}}}, config, nil)
+	require.NoError(t, err)
+	writer.AsNewColumnGroups()
+	builder := array.NewRecordBuilder(memory.DefaultAllocator, schema)
+	defer builder.Release()
+	builder.Field(0).(*array.Int64Builder).AppendValues([]int64{1, 2}, nil)
+	record := builder.NewRecord()
+	defer record.Release()
+	require.NoError(t, writer.WriteRecordBatch(record))
+	output, err := writer.Close()
+	require.NoError(t, err)
+	defer output.Destroy()
+	_, version, err := UnmarshalManifestPath(manifest)
+	require.NoError(t, err)
+	manifest, err = CommitManifestUpdates(basePath, version, config, &ManifestUpdates{NewFiles: output, DropColumns: dropColumns})
+	require.NoError(t, err)
+	return manifest
+}
+
+// A target that a refresh wrote with a function output field, and one that a
+// backfill then changed, pass the check; a path that leaves the segment's own
+// _data/ directory is rejected.
+func TestMilvusTableColumnGroupsInSegmentDataDir(t *testing.T) {
+	config := manifestTestStorageConfig(t)
+	partition := filepath.Join(config.GetRootPath(), "insert_log/3/4")
+	basePath := filepath.Join(partition, "50")
+	imported := milvusTableTestExternalPrefix + "files/insert_log/1/2/10/_data/"
+	manifest, err := CommitManifestUpdates(basePath, ManifestEarliest, config,
+		&ManifestUpdates{ColumnGroups: []ColumnGroupEntry{
+			{Columns: []string{"100"}, Format: "parquet", Files: []ColumnGroupFileEntry{
+				{Path: imported + "1.parquet", EndIndex: 2, Properties: milvusTableImportProperties()},
+			}},
+			{Columns: []string{"101"}, Format: "parquet", Files: []ColumnGroupFileEntry{
+				{Path: imported + "2.parquet", EndIndex: 2, Properties: milvusTableImportProperties()},
+			}},
+		}})
+	require.NoError(t, err)
+
+	manifest = commitSegmentOwnColumnGroup(t, config, basePath, manifest, "102", nil)
+	groups, err := ReadManifestColumnGroups(manifest, config)
+	require.NoError(t, err)
+	require.Len(t, groups, 3)
+	require.True(t, strings.HasPrefix(groups[2].Files[0].Path, basePath+"/_data/"), groups[2].Files[0].Path)
+	require.NoError(t, CheckMilvusTableColumnGroupPaths(manifest, config, milvusTableTestExtfs))
+
+	manifest = commitSegmentOwnColumnGroup(t, config, basePath, manifest, "101", []string{"101"})
+	groups, err = ReadManifestColumnGroups(manifest, config)
+	require.NoError(t, err)
+	require.Len(t, groups, 3)
+	require.NoError(t, CheckMilvusTableColumnGroupPaths(manifest, config, milvusTableTestExtfs))
+
+	// The file under test is one Milvus wrote, without the import's
+	// properties, unless imported is set.
+	for i, tc := range []struct {
+		name     string
+		path     string
+		imported bool
+		rejected bool
+	}{
+		{name: "file name", path: "0_x.parquet"},
+		{name: "file in _data", path: basePath + "/_data/0_x.parquet"},
+		{name: "relative dot dot back into _data", path: "sub/../0_x.parquet"},
+		{name: "imported file in _data", path: basePath + "/_data/0_x.parquet", imported: true, rejected: true},
+		{name: "relative dot dot", path: "../../51/_data/0_x.parquet", rejected: true},
+		{name: "encoded dot dot", path: "%2e%2e/%2e%2e/51/_data/0_x.parquet", rejected: true},
+		{name: "dot dot out of _data", path: basePath + "/_data/../../51/_data/0_x.parquet", rejected: true},
+		{name: "dot dot out of the base", path: basePath + "/../51/_data/0_x.parquet", rejected: true},
+		{name: "double slash", path: basePath + "//_data/0_x.parquet", rejected: true},
+		{name: "file in a directory under _data", path: basePath + "/_data/sub/0_x.parquet", rejected: true},
+		{name: "file in _stats", path: basePath + "/_stats/bm25.102/0", rejected: true},
+		{name: "segment ID with the same prefix", path: basePath + "0/_data/0_x.parquet", rejected: true},
+		{name: "_data prefix without its slash", path: basePath + "/_data_x.parquet", rejected: true},
+		{name: "_DATA directory", path: basePath + "/_DATA/0_x.parquet", rejected: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			segment := 60 + i
+			var properties map[string]string
+			if tc.imported {
+				properties = milvusTableImportProperties()
+			}
+			manifest := commitTargetColumnGroupsFile(t, config, segment, "parquet",
+				strings.ReplaceAll(tc.path, basePath, filepath.Join(partition, strconv.Itoa(segment))), properties)
+			err := CheckMilvusTableColumnGroupPaths(manifest, config, milvusTableTestExtfs)
+			if !tc.rejected {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			groups, readErr := ReadManifestColumnGroups(manifest, config)
+			require.NoError(t, readErr)
+			require.ErrorContains(t, err, "external source storage: "+groups[1].Files[1].Path+":")
+		})
 	}
 }
