@@ -317,7 +317,7 @@ func (it *indexBuildTask) createBuilder(ctx context.Context) error {
 	}
 
 	// system resource-related parameters, such as memory limits, CPU limits, and disk limits, are appended here to the parameter list
-	if vecindexmgr.GetVecIndexMgrInstance().IsVecIndex(indexType) && paramtable.Get().KnowhereConfig.Enable.GetAsBool() {
+	if vecindexmgr.GetVecIndexMgrInstance().IsVecIndex(indexType) {
 		it.newIndexParams, _ = paramtable.Get().KnowhereConfig.MergeResourceParams(fieldDataSize, paramtable.BuildStage, it.newIndexParams)
 	}
 
