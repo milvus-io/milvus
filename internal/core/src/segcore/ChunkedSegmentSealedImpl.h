@@ -1726,6 +1726,10 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         StageVectorIndexMutationLocked(
             std::shared_ptr<IndexInventory::Entry> entry, bool drop_existing);
 
+        // Detach text readers from the staged runtime. Retire them on publish.
+        void
+        StageTextIndexDropLocked(FieldId field_id);
+
         void
         StageVectorIndexDropLocked(FieldId field_id) {
             RetireVectorIndexingLocked(field_id);
