@@ -75,9 +75,17 @@ func estimateCoreResources(ctx context.Context, schemas []*schemapb.CollectionSc
 	return result, nil
 }
 
-// MarshalResourceEstimateRequest supplies existing metadata to a native plan;
-// it performs no field/index I/O and is also used by stateless estimation.
+// MarshalResourceEstimateRequest builds the stateless estimate input.
 func MarshalResourceEstimateRequest(ctx context.Context, schemas []*schemapb.CollectionSchema, loadInfos []*querypb.SegmentLoadInfo, mmapVector, mmapScalar, preferFieldData, finalOnly bool, loadingOptions ...SegmentLoadingEstimateOptions) ([]byte, error) {
+	return marshalResourceEstimateRequest(ctx, schemas, loadInfos, mmapVector, mmapScalar, preferFieldData, finalOnly, true, loadingOptions...)
+}
+
+// MarshalPreparedResourceEstimateRequest omits indexes already captured by the native plan.
+func MarshalPreparedResourceEstimateRequest(ctx context.Context, schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo, options SegmentLoadingEstimateOptions) ([]byte, error) {
+	return marshalResourceEstimateRequest(ctx, []*schemapb.CollectionSchema{schema}, []*querypb.SegmentLoadInfo{info}, options.MmapVectorField, options.MmapScalarField, options.PreferFieldDataWhenIndexHasRawData, false, false, options)
+}
+
+func marshalResourceEstimateRequest(ctx context.Context, schemas []*schemapb.CollectionSchema, loadInfos []*querypb.SegmentLoadInfo, mmapVector, mmapScalar, preferFieldData, finalOnly, includeIndexes bool, loadingOptions ...SegmentLoadingEstimateOptions) ([]byte, error) {
 	if len(schemas) != len(loadInfos) {
 		return nil, merr.WrapErrServiceInternalMsg("schema and segment counts differ")
 	}
@@ -114,7 +122,6 @@ func MarshalResourceEstimateRequest(ctx context.Context, schemas []*schemapb.Col
 			StorageVersion:     loadInfo.GetStorageVersion(),
 			HasManifest:        loadInfo.GetManifestPath() != "",
 			ExternalCollection: typeutil.IsExternalCollection(schema),
-			Indexes:            make([]*cgopb.LoadIndexInfo, 0, len(loadInfo.GetIndexInfos())),
 		}
 		for _, field := range fields {
 			group := &segcorepb.FieldBinlog{FieldID: field.GetFieldID(), ChildFields: field.GetChildFields(), Binlogs: make([]*segcorepb.Binlog, 0, len(field.GetBinlogs()))}
@@ -125,20 +132,23 @@ func MarshalResourceEstimateRequest(ctx context.Context, schemas []*schemapb.Col
 		}
 
 		segment.ExternalLazyLoad = segment.ExternalCollection && externalRawDataLoadingCanBeSkipped(schema, loadInfo, options)
-		for _, index := range loadInfo.GetIndexInfos() {
-			if !hasIndexArtifact(index) {
-				continue
+		if includeIndexes {
+			segment.Indexes = make([]*cgopb.LoadIndexInfo, 0, len(loadInfo.GetIndexInfos()))
+			for _, index := range loadInfo.GetIndexInfos() {
+				if !hasIndexArtifact(index) {
+					continue
+				}
+				field, err := helper.GetFieldFromID(index.GetFieldID())
+				if err != nil {
+					mlog.Info(ctx, "skip index for dropped field", mlog.Int64("fieldID", index.GetFieldID()), mlog.String("name", schema.GetName()))
+					continue
+				}
+				info, err := buildCLoadIndexInfo(field, loadInfo, index)
+				if err != nil {
+					return nil, merr.Wrapf(err, "prepare index resource estimate, collection %d, segment %d, indexBuildID %d", loadInfo.GetCollectionID(), loadInfo.GetSegmentID(), index.GetBuildID())
+				}
+				segment.Indexes = append(segment.Indexes, info)
 			}
-			field, err := helper.GetFieldFromID(index.GetFieldID())
-			if err != nil {
-				mlog.Info(ctx, "skip index for dropped field", mlog.Int64("fieldID", index.GetFieldID()), mlog.String("name", schema.GetName()))
-				continue
-			}
-			info, err := buildCLoadIndexInfo(field, loadInfo, index)
-			if err != nil {
-				return nil, merr.Wrapf(err, "prepare index resource estimate, collection %d, segment %d, indexBuildID %d", loadInfo.GetCollectionID(), loadInfo.GetSegmentID(), index.GetBuildID())
-			}
-			segment.Indexes = append(segment.Indexes, info)
 		}
 		request.Segments = append(request.Segments, segment)
 	}

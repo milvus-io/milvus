@@ -1007,6 +1007,17 @@ func TestPreparedResourcesSplitNativeAndAncillary(t *testing.T) {
 	}
 }
 
+func TestPreparedResourceRequestOmitsCapturedIndexes(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64}}}
+	info := &querypb.SegmentLoadInfo{IndexInfos: []*querypb.FieldIndexInfo{{FieldID: 100, IndexFilePaths: []string{"already-captured"}}}}
+	blob, err := MarshalPreparedResourceEstimateRequest(context.Background(), schema, info, DefaultSegmentLoadingEstimateOptions())
+	require.NoError(t, err)
+	var request cgopb.BatchLoadResourceRequest
+	require.NoError(t, proto.Unmarshal(blob, &request))
+	require.Empty(t, request.GetSegments()[0].GetIndexes())
+	require.Len(t, info.GetIndexInfos(), 1)
+}
+
 func TestLoadingExtrasSaturate(t *testing.T) {
 	schema := &schemapb.CollectionSchema{}
 	info := &querypb.SegmentLoadInfo{Statslogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: math.MaxInt64}, {MemorySize: math.MaxInt64}, {MemorySize: 8}}}}}

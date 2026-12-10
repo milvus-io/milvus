@@ -128,7 +128,7 @@ func prepareSegmentLoadPlan(ctx context.Context, segment CSegment, schema *schem
 	}
 	plan := &SegmentLoadPlan{handle: C.CSegmentLoadPlan(ptr)}
 	options := loadresource.DefaultSegmentLoadingEstimateOptions()
-	request, err := loadresource.MarshalResourceEstimateRequest(ctx, []*schemapb.CollectionSchema{schema}, []*querypb.SegmentLoadInfo{info}, options.MmapVectorField, options.MmapScalarField, options.PreferFieldDataWhenIndexHasRawData, false)
+	request, err := loadresource.MarshalPreparedResourceEstimateRequest(ctx, schema, info, options)
 	if err != nil {
 		plan.Close()
 		return nil, err
