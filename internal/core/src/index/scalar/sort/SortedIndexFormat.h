@@ -16,10 +16,63 @@
 
 #pragma once
 
+#include <charconv>
 #include <cstdint>
+#include <string>
 #include <string_view>
 
+#include "common/EasyAssert.h"
+#include "index/Meta.h"
+#include "nlohmann/json.hpp"
+
 namespace milvus::index::sort_format {
+
+// Engine 6 selects row-blocked STL_SORT within the existing V3 container.
+inline constexpr int32_t kBlockedEngineVersion = 6;
+inline constexpr uint32_t kBlockedFormatVersion = 1;
+inline constexpr size_t kRowsPerBlock = 16384;
+inline constexpr std::string_view kBlockVersion = "sort_block_version";
+inline constexpr std::string_view kBlocks = "sort_blocks";
+inline constexpr std::string_view kValueType = "sort_value_type";
+inline constexpr std::string_view kValidCount = "valid_count";
+inline constexpr std::string_view kBounds = "bounds";
+
+inline int32_t
+EngineVersion(const nlohmann::json& params) {
+    const auto it = params.find(SCALAR_INDEX_ENGINE_VERSION);
+    if (it == params.end()) {
+        return 0;
+    }
+    int64_t version = -1;
+    if (it->is_string()) {
+        const auto& str = it->get_ref<const std::string&>();
+        const auto end = str.data() + str.size();
+        const auto parsed = std::from_chars(str.data(), end, version);
+        if (parsed.ec != std::errc{} || parsed.ptr != end) {
+            ThrowInfo(DataFormatBroken, "malformed sorted engine version");
+        }
+    } else if (it->is_number_integer()) {
+        if (it->is_number_unsigned() && it->get<uint64_t>() > INT32_MAX) {
+            ThrowInfo(Unsupported,
+                      "unsupported sorted engine version {}",
+                      it->dump());
+        }
+        version = it->get<int64_t>();
+    }
+    if (version < 0) {
+        ThrowInfo(
+            DataFormatBroken, "invalid sorted engine version {}", it->dump());
+    }
+    if (version > kBlockedEngineVersion) {
+        ThrowInfo(Unsupported, "unsupported sorted engine version {}", version);
+    }
+    return static_cast<int32_t>(version);
+}
+
+inline std::string
+BlockEntry(size_t block, std::string_view name) {
+    return "sort_" + std::to_string(block) + "_" + std::string(name);
+}
 
 inline constexpr std::string_view kIndexData = "index_data";
 inline constexpr std::string_view kIndexLength = "index_length";

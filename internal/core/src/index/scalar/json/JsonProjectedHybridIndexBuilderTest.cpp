@@ -34,6 +34,7 @@
 #include "index/Meta.h"
 #include "index/contracts/query/IJsonIndexReader.h"
 #include "index/contracts/query/IScalarPredicateReader.h"
+#include "index/scalar/sort/SortedIndexFormat.h"
 #include "index/test_utils/ArtifactTestUtils.h"
 #include "indexbuilder/BuildInputMaterializer.h"
 #include "knowhere/build_scheduler.h"
@@ -168,6 +169,42 @@ TEST(JsonProjectedHybridIndexBuilderTest, HighCardinalityNumbersSelectSorted) {
 }
 
 TEST(JsonProjectedHybridIndexBuilderTest,
+     BlockedSortedProjectionUsesSegmentWideExistenceOffsets) {
+    const size_t rows = sort_format::kRowsPerBlock + 3;
+    std::vector<std::string> raw(rows, R"({"n":1})");
+    raw[1] = "{}";
+    raw[rows - 3] = R"({"n":2})";
+    raw[rows - 2] = R"({"n":"invalid"})";
+    raw.back() = "{}";
+    const auto persisted =
+        BuildProjectedIndex(raw, DataType::DOUBLE, "DOUBLE", "/n", 1, 6);
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectSelector(persisted, ScalarIndexType::STLSORT));
+    const auto& backend =
+        ScalarReaderBackends().Get<double>("JsonProjectedHybridDouble");
+    auto reader = OpenV3(backend,
+                         persisted,
+                         {.row_count = rows, .values = {{JSON_PATH, "/n"}}},
+                         true,
+                         nullptr,
+                         6);
+    ASSERT_NE(reader, nullptr);
+    const auto& json = dynamic_cast<const IJsonIndexReader&>(*reader);
+    const auto exists = json.Exists("/n");
+    ASSERT_EQ(exists.size(), rows);
+    EXPECT_EQ(exists.count(), rows - 2);
+    EXPECT_FALSE(exists[1]);
+    EXPECT_FALSE(exists[rows - 1]);
+    EXPECT_TRUE(exists[rows - 2]);
+    auto resolved = json.Resolve("/n", JsonCastType::FromString("DOUBLE"));
+    ASSERT_TRUE(static_cast<bool>(resolved));
+    const auto& predicate =
+        dynamic_cast<const IScalarPredicateReader<double>&>(*resolved.get());
+    const double key = 2;
+    ExpectHits(predicate.In(1, &key), rows, {rows - 3});
+}
+
+TEST(JsonProjectedHybridIndexBuilderTest,
      MissingAndCastInvalidRowsDoNotRaiseCardinality) {
     std::vector<std::string> raw;
     raw.reserve(110);
@@ -220,7 +257,7 @@ CheckProjectedArrayIndexes(std::string_view type_name,
           std::pair{ASCENDING_SORT, 1}}) {
         const bool hybrid = std::string_view(index_type) == HYBRID_INDEX_TYPE;
         for (const int engine_version :
-             hybrid ? std::vector<int>{3, 4, 5} : std::vector<int>{5}) {
+             hybrid ? std::vector<int>{3, 4, 5, 6} : std::vector<int>{5, 6}) {
             const auto persisted = BuildProjectedIndex(raw,
                                                        value_type,
                                                        cast,
@@ -251,7 +288,9 @@ CheckProjectedArrayIndexes(std::string_view type_name,
                     auto reader = OpenV3(backend,
                                          persisted,
                                          {.row_count = raw.size()},
-                                         use_async);
+                                         use_async,
+                                         nullptr,
+                                         engine_version);
                     const auto* json =
                         dynamic_cast<const IJsonIndexReader*>(reader.get());
                     ASSERT_NE(json, nullptr);
