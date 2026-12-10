@@ -506,20 +506,19 @@ func readFixedSizeListParquet(t *testing.T, schema *schemapb.CollectionSchema, f
 func readFixedSizeListParquetWithEncoding(t *testing.T, schema *schemapb.CollectionSchema, fixedSizeList arrow.Array, canonicalZeroElementNull bool) *storage.InsertData {
 	t.Helper()
 
-	var rowCount, nullCount, listSize int
-	if fsl, ok := fixedSizeList.(*array.FixedSizeList); ok {
-		rowCount = fsl.Len()
-		nullCount = fsl.NullN()
-		listSize = int(fsl.DataType().(*arrow.FixedSizeListType).Len())
-	}
+	fsl, ok := fixedSizeList.(*array.FixedSizeList)
+	require.True(t, ok)
+	rowCount := fsl.Len()
+	nullCount := fsl.NullN()
+	listSize := int(fsl.DataType().(*arrow.FixedSizeListType).Len())
 
 	var filePath string
 	if canonicalZeroElementNull {
 		filePath = writeCanonicalFixedSizeListParquet(t, schema, fixedSizeList)
-		assertDecodedFixedSizeListChildLength(t, filePath, rowCount, nullCount, listSize)
 	} else {
 		filePath = writeFixedSizeListParquet(t, schema, fixedSizeList)
 	}
+	assertDecodedFixedSizeListChildLength(t, filePath, rowCount, nullCount, listSize)
 
 	insertData, err := readParquetFile(t, schema, filePath)
 	require.NoError(t, err)
@@ -633,6 +632,12 @@ func fixedSizeListToCanonicalVarList(t *testing.T, fsl *array.FixedSizeList) arr
 	listSize := int(listType.Len())
 	values := fsl.ListValues()
 	n := fsl.Len()
+	// FixedSizeList child arrays must hold listSize slots per row (including null
+	// rows); fail loudly if a compacted child array is ever passed in.
+	require.GreaterOrEqual(t, values.Len(), (fsl.Data().Offset()+n)*listSize)
+	if fsl.Data().Offset() == 0 {
+		require.Equal(t, n*listSize, values.Len())
+	}
 
 	offsetsBuf := memory.NewResizableBuffer(mem)
 	defer offsetsBuf.Release()
