@@ -263,6 +263,9 @@ func TestReopenSegmentsExternalDeltalogs(t *testing.T) {
 			defer resourcePatch.UnPatch()
 			freePatch := mockey.Mock((*segmentLoader).freeRequestResource).Return().Build()
 			defer freePatch.UnPatch()
+			// The target manifest is not written; its column groups are not under test.
+			columnGroupPatch := mockey.Mock(packed.CheckMilvusTableColumnGroupPaths).Return(nil).Build()
+			defer columnGroupPatch.UnPatch()
 
 			injected := merr.Wrap(merr.ErrIoTooManyRequests, "injected reopen failure")
 			if scenario.permanent {
@@ -409,6 +412,9 @@ func TestReopenSegmentsSkipsReplayForUnchangedDeltaSource(t *testing.T) {
 	defer resourcePatch.UnPatch()
 	freePatch := mockey.Mock((*segmentLoader).freeRequestResource).Return().Build()
 	defer freePatch.UnPatch()
+	// The target manifest is not written; its column groups are not under test.
+	columnGroupPatch := mockey.Mock(packed.CheckMilvusTableColumnGroupPaths).Return(nil).Build()
+	defer columnGroupPatch.UnPatch()
 	coreCalls := 0
 	corePatch := mockey.Mock((*reopenTestCore).Reopen).To(
 		func(_ *reopenTestCore, _ context.Context, _ *segcore.ReopenRequest) error {
@@ -2192,6 +2198,32 @@ func (suite *SegmentLoaderSuite) TestLoadBloomFilterSetExternalRealPKIgnoresBloo
 	suite.Equal(externalStatsPaths, gotPaths)
 	suite.True(bfs[0].PkCandidateExist())
 	suite.True(bfs[0].MayPkExist(storage.NewLocationsCache(storage.NewInt64PrimaryKey(1))))
+}
+
+// A target imported before the import checked source paths may name stats in
+// this cluster's own storage. No stats file is read once one of them does.
+func (suite *SegmentLoaderSuite) TestLoadBloomFilterSetExternalRealPKRejectsStatsInClusterStorage() {
+	ctx := context.Background()
+	pkFieldID := GetPkField(suite.schema).GetFieldID()
+	for _, statsPath := range []string{
+		fmt.Sprintf("/files/stats_log/1/2/3/%d/1002", pkFieldID),
+		fmt.Sprintf("s3://bucket//source/_stats/bloom_filter.%d/1002", pkFieldID),
+		"",
+	} {
+		suite.Run(statsPath, func() {
+			loadInfo, _, _ := suite.makeExternalRealPKBFLoadInfo(ctx)
+			loadInfo.GetStatslogs()[0].GetBinlogs()[1].LogPath = statsPath
+			readBF := mockey.Mock(packed.ReadFileWithExternalSpec).
+				Return(nil, errors.New("stats must not be read")).Build()
+			defer readBF.UnPatch()
+
+			bfs, err := suite.loader.LoadBloomFilterSetWithSchema(ctx, suite.schema, loadInfo)
+
+			suite.ErrorIs(err, merr.ErrParameterInvalid)
+			suite.Nil(bfs)
+			suite.Zero(readBF.Times())
+		})
+	}
 }
 
 // TestLoadDeltaLogsV1StillUsesPathRead ensures the skip logic does not break

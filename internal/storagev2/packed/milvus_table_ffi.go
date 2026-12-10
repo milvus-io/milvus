@@ -23,6 +23,7 @@ package packed
 #include "milvus-storage/ffi_c.h"
 
 int MilvusTablePathRoutesToClusterStorage(const char* path);
+int MilvusTableSourceFormatSupported(const char* format);
 
 LoonFFIResult loon_milvus_table_resolve_source_column_groups(
     const LoonColumnGroups* source_groups,
@@ -89,13 +90,35 @@ func checkMilvusTableSourceManifestPath(manifestPath string, extfs ExternalSpecC
 
 // CheckMilvusTableSourceDeltalogPaths rejects source deltalogs that a reader
 // with extfs would read through this cluster's own storage. The paths are
-// resolved the same way the deltalog readers resolve them.
+// resolved the same way the deltalog readers resolve them. A zero-entry marker
+// may have no path; no reader opens it.
 func CheckMilvusTableSourceDeltalogPaths(
 	deltalogs []*datapb.FieldBinlog,
 	storageConfig *indexpb.StorageConfig,
 	extfs ExternalSpecContext,
 ) error {
-	if extfs.Source == "" || len(deltalogs) == 0 {
+	var paths []string
+	for _, fieldBinlog := range deltalogs {
+		for _, binlog := range fieldBinlog.GetBinlogs() {
+			if binlog.GetLogPath() != "" {
+				paths = append(paths, binlog.GetLogPath())
+			}
+		}
+	}
+	return CheckMilvusTableSourceFilePaths(paths, storageConfig, extfs)
+}
+
+// CheckMilvusTableSourceFilePaths rejects source files, such as bloom-filter
+// stats, that ReadFileWithExternalSpec with extfs would read through this
+// cluster's own storage. The paths are resolved the same way that reader
+// resolves them. The check also rejects an empty path, which the reader would
+// open through this cluster's own storage.
+func CheckMilvusTableSourceFilePaths(
+	paths []string,
+	storageConfig *indexpb.StorageConfig,
+	extfs ExternalSpecContext,
+) error {
+	if extfs.Source == "" || len(paths) == 0 {
 		return nil
 	}
 	cProperties, err := MakePropertiesFromStorageConfig(storageConfig, nil)
@@ -106,19 +129,75 @@ func CheckMilvusTableSourceDeltalogPaths(
 	if err := injectExternalSpecProperties(cProperties, extfs.CollectionID, extfs.Source, extfs.Spec); err != nil {
 		return merr.Wrap(err, "inject extfs")
 	}
-	for _, fieldBinlog := range deltalogs {
-		for _, binlog := range fieldBinlog.GetBinlogs() {
-			if binlog.GetLogPath() == "" {
-				continue
-			}
-			resolvedPath, err := resolveExternalResolvedPath(binlog.GetLogPath(), cProperties, extfs)
-			if err != nil {
-				return err
-			}
-			if err := checkMilvusTableExternalPath(resolvedPath, binlog.GetLogPath()); err != nil {
+	for _, path := range paths {
+		resolvedPath, err := resolveExternalResolvedPath(path, cProperties, extfs)
+		if err != nil {
+			return err
+		}
+		if err := checkMilvusTableExternalPath(resolvedPath, path); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// CheckMilvusTableColumnGroupPaths rejects a milvus-table target manifest
+// whose column groups a reader with extfs would open through this cluster's
+// own storage. The readers segcore uses open each file at the path the
+// manifest returns, so that path is checked as is. The format is checked as
+// the import checks it, because readers of some formats, such as Iceberg, open
+// more files that a file's properties name.
+func CheckMilvusTableColumnGroupPaths(
+	manifestPath string,
+	storageConfig *indexpb.StorageConfig,
+	extfs ExternalSpecContext,
+) error {
+	if extfs.Source == "" || manifestPath == "" {
+		return nil
+	}
+	groups, err := readManifestFileColumnGroups(manifestPath, storageConfig)
+	if err != nil {
+		return err
+	}
+	for _, group := range groups {
+		if err := checkMilvusTableSourceFormat(group.Format); err != nil {
+			return err
+		}
+		for _, file := range group.Files {
+			if err := checkMilvusTableExternalPath(file.Path, file.Path); err != nil {
 				return err
 			}
 		}
+	}
+	return nil
+}
+
+// readManifestFileColumnGroups returns the column groups of a manifest with
+// each file at the path the manifest records. ReadManifestColumnGroups is not
+// used: for a file of a milvus-table target it returns the source manifest the
+// file was imported from, as a refresh reads it, not the file segcore opens.
+func readManifestFileColumnGroups(manifestPath string, storageConfig *indexpb.StorageConfig) ([]ColumnGroupEntry, error) {
+	manifest, err := GetManifestHandle(manifestPath, storageConfig)
+	if err != nil {
+		return nil, merr.Wrap(err, "read manifest column groups")
+	}
+	if manifest == nil {
+		return nil, merr.WrapErrDataIntegrityMsg("manifest %s is nil", manifestPath)
+	}
+	defer C.loon_manifest_destroy(manifest)
+	groups, err := columnGroupEntriesFromC(&manifest.column_groups)
+	if err != nil {
+		return nil, merr.WrapErrDataIntegrity(err, "decode column groups from manifest %s", manifestPath)
+	}
+	return groups, nil
+}
+
+func checkMilvusTableSourceFormat(format string) error {
+	cFormat := C.CString(format)
+	defer C.free(unsafe.Pointer(cFormat))
+	if C.MilvusTableSourceFormatSupported(cFormat) == 0 {
+		return merr.WrapErrParameterInvalidMsg(
+			"milvus-table source column group format must be parquet or vortex: %s", format)
 	}
 	return nil
 }

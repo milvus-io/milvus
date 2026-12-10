@@ -78,6 +78,9 @@ func (s *sealedReadState) RowNum() int64 {
 // waiting for native execution to finish after cancellation.
 func (s *LocalSegment) PrepareReadState(ctx context.Context, reuse ReadState, info *querypb.SegmentLoadInfo, collection *Collection) (ReadState, error) {
 	info = withoutJSONFlatIndexes(info, collection.Schema())
+	if err := checkMilvusTableColumnGroups(collection.Schema(), info); err != nil {
+		return nil, err
+	}
 	if err := s.PinIfNotReleased(); err != nil {
 		return nil, err
 	}

@@ -368,9 +368,14 @@ RoutesToClusterStorage(const std::string& path) {
 // in one of these formats. Readers of some formats, such as Iceberg, open
 // more files that a file's properties name, and choose a filesystem for each
 // of those paths again.
+bool
+IsMilvusTableSourceFormat(const std::string& format) {
+    return format == LOON_FORMAT_PARQUET || format == LOON_FORMAT_VORTEX;
+}
+
 void
 CheckMilvusTableSourceFormat(const std::string& format) {
-    if (format != LOON_FORMAT_PARQUET && format != LOON_FORMAT_VORTEX) {
+    if (!IsMilvusTableSourceFormat(format)) {
         throw LoonFFIError(
             LOON_INVALID_ARGS,
             milvus::storage::LoonErrCodeToErrorCode(LOON_INVALID_ARGS),
@@ -477,6 +482,23 @@ MakeExternalUriForSourcePath(const std::string& source_path,
         CheckExternalSourcePath(resolved, source_path);
     }
     return resolved;
+}
+
+// Resolves the path of a file that a reader opens. A zero-entry deltalog
+// marker may have no path, but a file must: milvus-storage would open an empty
+// path through this cluster's own storage.
+std::string
+MakeExternalUriForSourceFile(const std::string& source_path,
+                             const char* external_source,
+                             const LoonProperties* properties) {
+    if (source_path.empty()) {
+        throw LoonFFIError(
+            LOON_INVALID_ARGS,
+            milvus::storage::LoonErrCodeToErrorCode(LOON_INVALID_ARGS),
+            "milvus-table source file path is empty");
+    }
+    return MakeExternalUriForSourcePath(
+        source_path, external_source, properties);
 }
 
 uint32_t
@@ -628,7 +650,7 @@ BuildTargetColumnGroups(
                           std::string("source column group has null path"));
             }
             FileData target_file;
-            target_file.path = MakeExternalUriForSourcePath(
+            target_file.path = MakeExternalUriForSourceFile(
                 source_file.path, external_source, properties);
             target_file.start_index = source_file.start_index;
             target_file.end_index = source_file.end_index;
@@ -867,7 +889,7 @@ CollectBloomFilterStats(
                           "{}",
                           std::string("manifest stat has null file path"));
             }
-            auto normalized_path = MakeExternalUriForSourcePath(
+            auto normalized_path = MakeExternalUriForSourceFile(
                 source_stats.stat_files[i][j], external_source, properties);
             auto dedupe_key = key + "\n" + normalized_path;
             if (added_stat_paths.insert(dedupe_key).second) {
@@ -1093,6 +1115,13 @@ MilvusTablePathRoutesToClusterStorage(const char* path) {
     }
 }
 
+// Reports whether a milvus-table source may store column groups in format.
+// QueryNode uses it for targets imported before the import checked formats.
+extern "C" int
+MilvusTableSourceFormatSupported(const char* format) {
+    return format != nullptr && IsMilvusTableSourceFormat(format) ? 1 : 0;
+}
+
 // Resolves source column-group files as the target manifest records them, so
 // a Go reader of a milvus-table source reads the files the import references.
 // Release out_groups with loon_column_groups_destroy.
@@ -1122,7 +1151,7 @@ loon_milvus_table_resolve_source_column_groups(
             }
             CheckMilvusTableSourceFormat(group->format);
             for (auto& file : group->files) {
-                file.path = MakeExternalUriForSourcePath(
+                file.path = MakeExternalUriForSourceFile(
                     file.path, external_source, properties);
             }
         }
