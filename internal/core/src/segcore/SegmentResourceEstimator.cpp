@@ -512,19 +512,21 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
     indexed_fields.reserve(input.indexes_size());
     skip_fields.reserve(input.indexes_size());
     std::unordered_set<int64_t> bm25_outputs;
-    std::unordered_set<std::string_view> bm25_output_names;
-    for (const auto& function : input.schema().functions()) {
-        if (function.type() == proto::schema::BM25) {
-            bm25_outputs.insert(function.output_field_ids().begin(),
-                                function.output_field_ids().end());
-            bm25_output_names.insert(function.output_field_names().begin(),
-                                     function.output_field_names().end());
+    if (!request.prefer_field_data_when_index_has_raw_data()) {
+        std::unordered_set<std::string_view> bm25_output_names;
+        for (const auto& function : input.schema().functions()) {
+            if (function.type() == proto::schema::BM25) {
+                bm25_outputs.insert(function.output_field_ids().begin(),
+                                    function.output_field_ids().end());
+                bm25_output_names.insert(function.output_field_names().begin(),
+                                         function.output_field_names().end());
+            }
         }
-    }
-    for (const auto& [id, field] : fields) {
-        if (field->is_function_output() &&
-            bm25_output_names.contains(field->name())) {
-            bm25_outputs.insert(id);
+        for (const auto& [id, field] : fields) {
+            if (field->is_function_output() &&
+                bm25_output_names.contains(field->name())) {
+                bm25_outputs.insert(id);
+            }
         }
     }
     SegmentEstimate result;
@@ -1005,18 +1007,10 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
     auto* schema = input->mutable_schema();
     schema->Clear();
     schema->mutable_fields()->Reserve(fields->get_field_ids().size());
-    proto::schema::FunctionSchema* bm25 = nullptr;
     for (const auto id : fields->get_field_ids()) {
         auto* field = schema->add_fields();
         *field = (*fields)[id].ToProto();
         field->set_is_function_output(fields->is_function_output(id));
-        if (fields->IsBM25FunctionOutput(id)) {
-            if (bm25 == nullptr) {
-                bm25 = schema->add_functions();
-                bm25->set_type(proto::schema::BM25);
-            }
-            bm25->add_output_field_ids(id.get());
-        }
         const auto [has_mmap, mmap] = fields->MmapEnabled(id);
         if (has_mmap) {
             auto* setting = field->add_type_params();

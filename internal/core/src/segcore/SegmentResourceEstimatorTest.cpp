@@ -317,7 +317,8 @@ TEST_F(SegmentResourceEstimatorTest, ExternalLazyRequiresCapturedPolicies) {
     }
 }
 
-TEST_F(SegmentResourceEstimatorTest, BM25SkippingUsesCapturedFunctionIdentity) {
+TEST_F(SegmentResourceEstimatorTest,
+       BM25SkippingOnlyAppliesToStatelessEstimates) {
     for (const bool function_output : {false, true}) {
         for (const bool prefer_raw : {false, true}) {
             proto::cgo::BatchLoadResourceRequest request;
@@ -368,7 +369,7 @@ TEST_F(SegmentResourceEstimatorTest, BM25SkippingUsesCapturedFunctionIdentity) {
                               .final_memory_bytes(),
                           expected);
             }
-            // A later Go schema must not change the captured plan's footprint.
+            // Prepared estimates use the diff even without BM25 function metadata.
             input->mutable_schema()->clear_functions();
             proto::segcore::SegmentLoadInfo info;
             info.set_num_of_rows(10);
