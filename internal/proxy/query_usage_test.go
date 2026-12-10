@@ -60,16 +60,17 @@ func TestQueryReportsOneUsageValue(t *testing.T) {
 
 	mockey.PatchConvey("only a successful Query emits usage", t, func() {
 		node := &Proxy{viewQueryClient: struct{ queryclient.Client }{}}
-		request := &milvuspb.QueryRequest{DbName: "db", CollectionName: "collection"}
+		request := &milvuspb.QueryRequest{DbName: t.Name(), CollectionName: "collection"}
+		t.Cleanup(func() { metrics.CleanupProxyDBMetrics(paramtable.GetNodeID(), request.GetDbName()) })
 		reporter := &queryUsageReporter{}
 		oldReporter := extension.RequestUsageReporter()
 		extension.SetRequestUsageReporter(reporter)
 		t.Cleanup(func() { extension.SetRequestUsageReporter(oldReporter) })
 		mockey.Mock((*Proxy).ensureCollectionReady).Return(nil).Build()
-		usageBytes := int64(73)
+		usageBytes := querymeter.ReadBytes{Queried: 61, Returned: 12}
 		var execErr error
 		var cancel context.CancelFunc
-		mockey.Mock((*Proxy).executeQuery).To(func(_ *Proxy, _ context.Context, _ *milvuspb.QueryRequest, metered bool) (*milvuspb.QueryResults, int64, error) {
+		mockey.Mock((*Proxy).executeQuery).To(func(_ *Proxy, _ context.Context, _ *milvuspb.QueryRequest, metered bool) (*milvuspb.QueryResults, querymeter.ReadBytes, error) {
 			require.True(t, metered)
 			if cancel != nil {
 				cancel()
@@ -84,12 +85,14 @@ func TestQueryReportsOneUsageValue(t *testing.T) {
 		report := reporter.reports[0].(map[string]any)
 		require.Len(t, report, 4)
 		require.Equal(t, int64(73), report["bytes"])
+		assertReadUsageBytes(t, hookutil.OpTypeQuery, request.GetDbName(), 61, 12)
 
 		execErr = merr.WrapErrServiceInternalMsg("missing query read usage")
 		response, err = node.Query(t.Context(), request)
 		require.NoError(t, err)
 		require.False(t, merr.Ok(response.GetStatus()))
 		require.Len(t, reporter.reports, 1)
+		assertReadUsageBytes(t, hookutil.OpTypeQuery, request.GetDbName(), 61, 12)
 
 		execErr = nil
 		ctx, cancelQuery := context.WithCancel(t.Context())
@@ -98,10 +101,12 @@ func TestQueryReportsOneUsageValue(t *testing.T) {
 		require.NoError(t, err)
 		require.False(t, merr.Ok(response.GetStatus()))
 		require.Len(t, reporter.reports, 1)
+		assertReadUsageBytes(t, hookutil.OpTypeQuery, request.GetDbName(), 61, 12)
 
 		cancel = nil
 		request.QueryParams = []*commonpb.KeyValuePair{{Key: IteratorField, Value: "true"}}
-		for i, pageBytes := range []int64{90, 20} {
+		queried, returned := float64(61), float64(12)
+		for i, pageBytes := range []querymeter.ReadBytes{{Queried: 80, Returned: 10}, {Queried: 20}} {
 			request.GuaranteeTimestamp = uint64(i) * 100
 			usageBytes = pageBytes
 			response, err = node.Query(t.Context(), request)
@@ -109,7 +114,10 @@ func TestQueryReportsOneUsageValue(t *testing.T) {
 			require.True(t, merr.Ok(response.GetStatus()))
 			require.Len(t, reporter.reports, i+2)
 			page := reporter.reports[i+1].(map[string]any)
-			require.Equal(t, pageBytes, page["bytes"])
+			require.Equal(t, pageBytes.Total(), page["bytes"])
+			queried += float64(pageBytes.Queried)
+			returned += float64(pageBytes.Returned)
+			assertReadUsageBytes(t, hookutil.OpTypeQuery, request.GetDbName(), queried, returned)
 		}
 	})
 }
@@ -118,7 +126,8 @@ func TestSearchReportsOneUsageValue(t *testing.T) {
 	paramtable.Init()
 	mockey.PatchConvey("only a successful Search emits its accumulated usage", t, func() {
 		node := &Proxy{viewQueryClient: struct{ queryclient.Client }{}}
-		request := &milvuspb.SearchRequest{DbName: "db", CollectionName: "collection"}
+		request := &milvuspb.SearchRequest{DbName: t.Name(), CollectionName: "collection"}
+		t.Cleanup(func() { metrics.CleanupProxyDBMetrics(paramtable.GetNodeID(), request.GetDbName()) })
 		reporter := &queryUsageReporter{}
 		oldReporter := extension.RequestUsageReporter()
 		extension.SetRequestUsageReporter(reporter)
@@ -156,12 +165,14 @@ func TestSearchReportsOneUsageValue(t *testing.T) {
 		require.Len(t, report, 4)
 		require.Equal(t, hookutil.OpTypeSearch, report[hookutil.OpTypeKey])
 		require.EqualValues(t, 102, report[hookutil.BytesKey])
+		assertReadUsageBytes(t, hookutil.OpTypeSearch, request.GetDbName(), 90, 12)
 
 		fail = merr.WrapErrServiceInternalMsg("missing search read usage")
 		response, err = node.Search(t.Context(), request)
 		require.NoError(t, err)
 		require.False(t, merr.Ok(response.GetStatus()))
 		require.Len(t, reporter.reports, 1)
+		assertReadUsageBytes(t, hookutil.OpTypeSearch, request.GetDbName(), 90, 12)
 
 		fail = nil
 		ctx, cancelSearch := context.WithCancel(t.Context())
@@ -171,6 +182,7 @@ func TestSearchReportsOneUsageValue(t *testing.T) {
 		require.NoError(t, err)
 		require.False(t, merr.Ok(response.GetStatus()))
 		require.Len(t, reporter.reports, 1)
+		assertReadUsageBytes(t, hookutil.OpTypeSearch, request.GetDbName(), 90, 12)
 	})
 }
 
@@ -178,7 +190,8 @@ func TestHybridSearchReportsOneUsageValue(t *testing.T) {
 	paramtable.Init()
 	mockey.PatchConvey("HybridSearch bills the final response and shared query stages once", t, func() {
 		node := &Proxy{viewQueryClient: struct{ queryclient.Client }{}}
-		request := &milvuspb.HybridSearchRequest{DbName: "db", CollectionName: "collection"}
+		request := &milvuspb.HybridSearchRequest{DbName: t.Name(), CollectionName: "collection"}
+		t.Cleanup(func() { metrics.CleanupProxyDBMetrics(paramtable.GetNodeID(), request.GetDbName()) })
 		reporter := &queryUsageReporter{}
 		oldReporter := extension.RequestUsageReporter()
 		extension.SetRequestUsageReporter(reporter)
@@ -204,12 +217,14 @@ func TestHybridSearchReportsOneUsageValue(t *testing.T) {
 		require.Len(t, report, 4)
 		require.Equal(t, hookutil.OpTypeHybridSearch, report[hookutil.OpTypeKey])
 		require.EqualValues(t, 134, report[hookutil.BytesKey])
+		assertReadUsageBytes(t, hookutil.OpTypeHybridSearch, request.GetDbName(), 126, 8)
 
 		execErr = merr.WrapErrServiceInternalMsg("missing sub-search usage")
 		response, err = node.HybridSearch(t.Context(), request)
 		require.NoError(t, err)
 		require.False(t, merr.Ok(response.GetStatus()))
 		require.Len(t, reporter.reports, 1)
+		assertReadUsageBytes(t, hookutil.OpTypeHybridSearch, request.GetDbName(), 126, 8)
 	})
 }
 
@@ -228,6 +243,7 @@ func TestSearchUsageCanceledDuringResponseSizing(t *testing.T) {
 					ctx, cancel := context.WithCancel(t.Context())
 					defer cancel()
 					db := t.Name()
+					t.Cleanup(func() { metrics.CleanupProxyDBMetrics(paramtable.GetNodeID(), db) })
 					counter := metrics.ProxyReportValue.WithLabelValues(paramtable.GetStringNodeID(), op, db, GetCurUserFromContextOrDefault(ctx))
 					before := testutil.ToFloat64(counter)
 
@@ -258,6 +274,7 @@ func TestSearchUsageCanceledDuringResponseSizing(t *testing.T) {
 					require.NoError(t, err)
 					require.Empty(t, reporter.reports)
 					require.Equal(t, before, testutil.ToFloat64(counter))
+					assertReadUsageBytes(t, op, db, 0, 0)
 					if canceler == "operator" {
 						require.True(t, operatorCanceled)
 						require.ErrorIs(t, merr.Error(response.GetStatus()), merr.ErrRequestCanceled)
@@ -270,33 +287,57 @@ func TestSearchUsageCanceledDuringResponseSizing(t *testing.T) {
 	}
 }
 
-func TestMutationsReportReadUsageOnSharedMetric(t *testing.T) {
-	for _, op := range []string{hookutil.OpTypeDelete, hookutil.OpTypeUpsert} {
-		t.Run(op, func(t *testing.T) { testMutationReadUsageMetric(t, op) })
+func TestMutationsReportReadAndWriteUsage(t *testing.T) {
+	paramtable.Init()
+	for _, tc := range []struct {
+		name  string
+		op    string
+		usage mutationUsage
+	}{
+		{name: "insert", op: hookutil.OpTypeInsert, usage: mutationUsage{writeBytes: 32}},
+		{name: "delete by PK", op: hookutil.OpTypeDelete, usage: mutationUsage{writeBytes: 8}},
+		{name: "delete with no matches", op: hookutil.OpTypeDelete, usage: mutationUsage{queryBytes: 61, hasQuery: true}},
+		{name: "upsert", op: hookutil.OpTypeUpsert, usage: mutationUsage{writeBytes: 24, queryBytes: 61, hasQuery: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) { testMutationUsageMetrics(t, tc.op, tc.usage) })
 	}
 }
 
-func testMutationReadUsageMetric(t *testing.T, op string) {
-	paramtable.Init()
+func testMutationUsageMetrics(t *testing.T, op string, usage mutationUsage) {
 	ctx := t.Context()
 	db := t.Name()
+	t.Cleanup(func() { metrics.CleanupProxyDBMetrics(paramtable.GetNodeID(), db) })
 	reporter := &queryUsageReporter{value: 7}
-	counter := metrics.ProxyReportValue.WithLabelValues(paramtable.GetStringNodeID(), op, db, GetCurUserFromContextOrDefault(ctx))
-	before := testutil.ToFloat64(counter)
-	newReport := func() map[string]any {
-		return map[string]any{hookutil.SuccessCntKey: int64(0), hookutil.BytesKey: int64(61)}
-	}
-	reportMutationUsage(ctx, merr.Success(), reporter, op, db, newReport())
+	nodeID := paramtable.GetStringNodeID()
+	counter := metrics.ProxyReportValue.WithLabelValues(nodeID, op, db, GetCurUserFromContextOrDefault(ctx))
+	writeCounter := metrics.ProxyWriteUsageBytes.WithLabelValues(nodeID, op, db)
+	reportMutationUsage(ctx, merr.Success(), reporter, op, db, map[string]any{}, usage)
 	require.Len(t, reporter.reports, 1)
 	report := reporter.reports[0].(map[string]any)
 	require.Equal(t, op, report[hookutil.OpTypeKey])
-	require.EqualValues(t, 61, report[hookutil.BytesKey])
-	require.Equal(t, before+7, testutil.ToFloat64(counter))
+	require.Equal(t, usage.writeBytes, report[hookutil.WriteBytesKey])
+	if usage.hasQuery {
+		require.Equal(t, usage.queryBytes, report[hookutil.BytesKey])
+	} else {
+		require.NotContains(t, report, hookutil.BytesKey)
+	}
+	require.Equal(t, float64(7), testutil.ToFloat64(counter))
+	require.Equal(t, float64(usage.writeBytes), testutil.ToFloat64(writeCounter))
+	assertReadUsageBytes(t, op, db, float64(usage.queryBytes), 0)
 
-	reportMutationUsage(ctx, merr.Status(merr.ErrServiceUnavailable), reporter, op, db, newReport())
+	reportMutationUsage(ctx, merr.Status(merr.ErrServiceUnavailable), reporter, op, db, map[string]any{}, usage)
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
-	reportMutationUsage(canceled, merr.Success(), reporter, op, db, newReport())
+	reportMutationUsage(canceled, merr.Success(), reporter, op, db, map[string]any{}, usage)
 	require.Len(t, reporter.reports, 1)
-	require.Equal(t, before+7, testutil.ToFloat64(counter))
+	require.Equal(t, float64(7), testutil.ToFloat64(counter))
+	require.Equal(t, float64(usage.writeBytes), testutil.ToFloat64(writeCounter))
+	assertReadUsageBytes(t, op, db, float64(usage.queryBytes), 0)
+}
+
+func assertReadUsageBytes(t *testing.T, op, db string, queried, returned float64) {
+	t.Helper()
+	nodeID := paramtable.GetStringNodeID()
+	require.Equal(t, queried, testutil.ToFloat64(metrics.ProxyReadUsageBytes.WithLabelValues(nodeID, op, db, "query")))
+	require.Equal(t, returned, testutil.ToFloat64(metrics.ProxyReadUsageBytes.WithLabelValues(nodeID, op, db, "return")))
 }

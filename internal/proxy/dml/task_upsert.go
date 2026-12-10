@@ -385,7 +385,7 @@ func retrieveByPKsOnce(ctx context.Context, queryRunner taskmodel.QueryRunner, t
 		var returnedBytes uint64
 		if t.req.GetPartialUpdate() {
 			// Count the old values in the completed lookup before the merge modifies them.
-			returnedBytes, err = storage.LogicalQueryResultBytes(queryResult.GetFieldsData(), readSchema.CollectionSchema)
+			returnedBytes, err = storage.LogicalQueryResultBytes(queryResult, readSchema.CollectionSchema)
 			if err != nil {
 				return nil, storageCost, err
 			}

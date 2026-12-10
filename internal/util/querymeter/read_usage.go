@@ -150,7 +150,27 @@ func addValidityBits(usage *internalpb.QueryReadUsage, fieldID int64, bits uint6
 	return nil
 }
 
-// BillableBytes produces the single Proxy report value for a successful Query.
+// ReadBytes holds the separately metered execution and client response bytes.
+type ReadBytes struct {
+	Queried  int64
+	Returned int64
+}
+
+func (b ReadBytes) Total() int64 {
+	return b.Queried + b.Returned
+}
+
+// SplitReadBytes preserves the total validated by BillableBytes and attributes
+// validity bitmap bytes to the queried columns.
+func SplitReadBytes(usage *internalpb.QueryReadUsage, returnedBytes uint64) (ReadBytes, error) {
+	total, err := BillableBytes(usage, returnedBytes)
+	if err != nil {
+		return ReadBytes{}, err
+	}
+	return ReadBytes{Queried: total - int64(returnedBytes), Returned: int64(returnedBytes)}, nil
+}
+
+// BillableBytes produces the combined byte count for the Proxy reporter.
 func BillableBytes(usage *internalpb.QueryReadUsage, returnedBytes uint64) (int64, error) {
 	if usage == nil {
 		return 0, merr.WrapErrServiceInternalMsg("query execution did not report read usage")
