@@ -141,6 +141,7 @@ func (m *windowManager) ttl() time.Duration {
 	}
 	return m.config.TTL
 }
+
 func (m *windowManager) expired(tt uint64, now time.Time) bool {
 	ttl := m.ttl()
 	return ttl > 0 && tt <= idempotencyview.Cutoff(now, ttl)

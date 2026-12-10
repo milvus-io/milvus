@@ -21,9 +21,11 @@ import (
 )
 
 func record(key string, tt uint64) *idempotencyview.Record {
-	return &idempotencyview.Record{IdempotencyKey: key, SourceTimeTick: tt,
+	return &idempotencyview.Record{
+		IdempotencyKey: key, SourceTimeTick: tt,
 		SourceMessageID: &commonpb.MessageID{Id: "10"}, LastConfirmedMessageID: &commonpb.MessageID{Id: "7"},
-		InsertResult: &messagespb.IdempotentInsertResult{RowOffsets: []uint32{3, 19}, Ids: &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: []string{"a", strings.Repeat("z", 1024)}}}}}}
+		InsertResult: &messagespb.IdempotentInsertResult{RowOffsets: []uint32{3, 19}, Ids: &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: []string{"a", strings.Repeat("z", 1024)}}}}},
+	}
 }
 
 func TestSpillRoundTripAndIsolation(t *testing.T) {
