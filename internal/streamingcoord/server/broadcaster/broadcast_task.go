@@ -118,9 +118,6 @@ type broadcastTask struct {
 	messageTypeWithVersion message.MessageTypeWithVersion  // immutable after construction; safe to read without mu.
 	idempotencyScope       string                          // immutable; MarkIgnore only changes the replication header.
 	task                   *streamingpb.BroadcastTask
-	anchor                 DataViewAnchor
-	pendingAckDataVersion  map[string]dataViewPin
-	dataViewPins           map[string]func()
 	pendingAckMeta         map[string]*anypb.Any    // successful callbacks retained across uncertain saves.
 	ackOnceInFlight        map[string]chan struct{} // protected by mu; business work runs outside mu.
 	dirty                  bool                     // a flag to indicate that the task has been modified and needs to be saved into the recovery info.
@@ -184,7 +181,6 @@ func (b *broadcastTask) broadcastResult() (message.BroadcastMutableMessage, map[
 			MessageID:              message.MustUnmarshalMessageID(cp.MessageId),
 			LastConfirmedMessageID: message.MustUnmarshalMessageID(cp.LastConfirmedMessageId),
 			TimeTick:               cp.TimeTick,
-			AckDataVersion:         proto.CloneOf(cp.AckDataVersion),
 		}
 	}
 	return b.msg, result, true
@@ -468,23 +464,11 @@ func (b *broadcastTask) prepareAckOnce(ctx context.Context, callback registry.Re
 		}
 		done := make(chan struct{})
 		b.ackOnceInFlight[channel] = done
-		collectionID, anchor := b.header().DataViewCollectionID, b.anchor
 		b.mu.Unlock()
 		var metadata *anypb.Any
 		var err error
-		var pin dataViewPin
-		if collectionID > 0 && !funcutil.IsControlChannel(channel) {
-			if anchor == nil {
-				err = merr.WrapErrServiceNotReadyMsg("DataView anchor is not attached")
-			} else {
-				pin.version, pin.release, err = anchor.PinLatest(ctx, collectionID)
-			}
-		}
-		if err == nil && callback != nil {
-			metadata, err = callback(ctx, msg, proto.CloneOf(pin.version))
-		}
-		if err != nil && pin.release != nil {
-			pin.release()
+		if callback != nil {
+			metadata, err = callback(ctx, msg)
 		}
 		b.mu.Lock()
 		if err == nil {
@@ -492,12 +476,6 @@ func (b *broadcastTask) prepareAckOnce(ctx context.Context, callback registry.Re
 				b.pendingAckMeta = make(map[string]*anypb.Any)
 			}
 			b.pendingAckMeta[channel] = metadata
-			if pin.release != nil {
-				if b.pendingAckDataVersion == nil {
-					b.pendingAckDataVersion = make(map[string]dataViewPin)
-				}
-				b.pendingAckDataVersion[channel] = pin
-			}
 		}
 		delete(b.ackOnceInFlight, channel)
 		close(done)
@@ -519,7 +497,6 @@ func (b *broadcastTask) ack(ctx context.Context, callback registry.ResolvedMessa
 		idx := findIdxOfVChannel(channel, b.header().VChannels)
 		if cp := b.task.AckedCheckpoints[idx]; cp.GetTimeTick() != 0 {
 			cp.AckOnceMeta = metadata
-			cp.AckDataVersion = b.pendingAckDataVersion[channel].version
 		}
 	}
 	if err := b.saveTaskIfDirty(ctx, b.Logger()); err != nil {
@@ -527,10 +504,6 @@ func (b *broadcastTask) ack(ctx context.Context, callback registry.ResolvedMessa
 	}
 	for channel := range b.pendingAckMeta {
 		if b.task.AckedCheckpoints[findIdxOfVChannel(channel, b.header().VChannels)].GetTimeTick() != 0 {
-			if pin, ok := b.pendingAckDataVersion[channel]; ok {
-				b.holdPin(channel, pin.release)
-				delete(b.pendingAckDataVersion, channel)
-			}
 			delete(b.pendingAckMeta, channel)
 		}
 	}
@@ -738,9 +711,15 @@ func (b *broadcastTask) MarkAckCallbackDone(ctx context.Context) error {
 	defer b.mu.Unlock()
 	if b.task.State != streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_TOMBSTONE {
 		b.task.State = streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_TOMBSTONE
+		close(b.done)
 		b.dirty = true
 	}
-	return b.saveTaskIfDirty(ctx, b.Logger())
+
+	if err := b.saveTaskIfDirty(ctx, b.Logger()); err != nil {
+		return err
+	}
+
+	return nil
 }
 
 // saveTaskIfDirty saves the broadcast task recovery info if the task is dirty.
@@ -751,20 +730,12 @@ func (b *broadcastTask) saveTaskIfDirty(ctx context.Context, logger *mlog.Logger
 	logger = logger.With(mlog.String("state", b.task.State.String()), mlog.Int("ackedVChannelCount", ackedCount(b.task)))
 	if err := resource.Resource().StreamingCatalog().SaveBroadcastTask(ctx, b.header().BroadcastID, b.task); err != nil {
 		logger.Warn(ctx, "save broadcast task failed", mlog.FieldMessage(b.msg), mlog.Err(err))
-		if ctx.Err() == nil && b.header().DataViewCollectionID == 0 {
+		if ctx.Err() == nil {
 			panic("critical error: the save broadcast task is failed before the context is done")
 		}
 		return err
 	}
 	b.dirty = false
-	if b.task.State == streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_TOMBSTONE {
-		b.releaseDataViewPinsLocked()
-		select {
-		case <-b.done:
-		default:
-			close(b.done)
-		}
-	}
 	if b.guards != nil && b.task.State == streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_TOMBSTONE {
 		b.guards.Release()
 	}

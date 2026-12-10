@@ -27,7 +27,6 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/rmq"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -36,7 +35,7 @@ import (
 func TestSnapshotAckOnceCapturesPrimaryAndReplicaCut(t *testing.T) {
 	var captured *datapb.SnapshotShardCapture
 	fail := false
-	patch := mockey.Mock((*snapshot.Manager).CaptureSnapshotShard).To(func(_ *snapshot.Manager, _ context.Context, c *datapb.SnapshotShardCapture, _ *viewpb.DataVersion) (*datapb.SnapshotShardCapture, error) {
+	patch := mockey.Mock((*snapshot.Manager).CaptureSnapshotShard).To(func(_ *snapshot.Manager, _ context.Context, c *datapb.SnapshotShardCapture) (*datapb.SnapshotShardCapture, error) {
 		captured = proto.Clone(c).(*datapb.SnapshotShardCapture)
 		if fail {
 			return nil, merr.WrapErrServiceUnavailableMsg("catalog unavailable")

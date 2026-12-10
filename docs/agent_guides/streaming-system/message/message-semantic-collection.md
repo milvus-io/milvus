@@ -9,13 +9,13 @@ All broadcast messages implicitly carry **SharedCluster** via the Broadcaster.
 | CreateCollection | Broadcast: VChannels + CChannel | Yes (VChannel) | SharedDBName + ExclusiveCollectionName |
 | DropCollection | Broadcast: VChannels + CChannel | Yes (VChannel) | SharedDBName + ExclusiveCollectionName |
 | AlterCollection | Broadcast: VChannels + CChannel (AckSyncUp) | Yes (VChannel) | SharedDBName + ExclusiveCollectionName |
-| TruncateCollection | Broadcast: VChannels + CChannel (AckSyncUp) | Yes (VChannel) | SharedDBName + ExclusiveCollectionName |
+| TruncateCollection | Broadcast: VChannels + CChannel (BARRIER) | Yes (VChannel) | SharedDBName + ExclusiveCollectionName |
 | CreatePartition | Broadcast: VChannels + CChannel | Yes (VChannel) | SharedDBName + ExclusiveCollectionName |
 | DropPartition | Broadcast: VChannels + CChannel | Yes (VChannel) | SharedDBName + ExclusiveCollectionName |
 | CreateIndex | Broadcast: CChannel | No | SharedDBName + ExclusiveCollectionName |
 | AlterIndex | Broadcast: CChannel | No | SharedDBName + ExclusiveCollectionName |
 | DropIndex | Broadcast: CChannel | No | SharedDBName + ExclusiveCollectionName |
-| CreateSnapshot | Broadcast: All Collection VChannels + CChannel (AckSyncUp) | Yes | SharedDBName + ExclusiveCollectionName + ExclusiveSnapshotName |
+| CreateSnapshot | Broadcast: All Collection VChannels + CChannel (BARRIER) | Yes | SharedDBName + ExclusiveCollectionName + ExclusiveSnapshotName |
 | DropSnapshot | Broadcast: CChannel | No | ExclusiveSnapshotName |
 | RestoreSnapshot | Broadcast: target VChannels + CChannel (AckSyncUp); legacy CChannel-only | Yes for target creation | SharedDBName + ExclusiveCollectionName + SharedSnapshotName (local source) |
 | DropSnapshotsByCollection | Broadcast: CChannel | No | SharedDBName + SharedCollectionName |
@@ -38,10 +38,10 @@ All broadcast messages implicitly carry **SharedCluster** via the Broadcaster.
 - **CreateCollection**: Creates a new collection with its partitions and VChannels.
 - **DropCollection**: Drops a collection and all its data, indexes, and load config. Implicitly flushes all growing segments.
 - **AlterCollection**: Alters collection properties, description, consistency level, or schema. Schema changes implicitly flush growing segments. Producers use AckSyncUp so recovery schema updates complete before the coordinator callback invalidates Proxy metadata caches; checkpoint publication is independent. When used for **RenameCollection**, the ResourceKey changes to `ExclusiveDBName(srcDB) + ExclusiveDBName(dstDB)` (deduplicated if same DB), blocking all collection DDL in both databases.
-- **TruncateCollection**: Logically truncates by sealing and dropping all segments before the truncation timestamp. Implicitly flushes all growing segments. Uses AckSyncUp.
+- **TruncateCollection**: Logically truncates by sealing and dropping all segments before the truncation timestamp. Implicitly flushes all growing segments. Uses BARRIER.
 - **CreatePartition** / **DropPartition**: Creates or drops a partition. DropPartition seals and flushes all earlier growing segments of the collection on each VChannel, but logically drops only the requested partition.
 - **CreateIndex** / **AlterIndex** / **DropIndex**: Manages indexes on a collection's field. CChannel-only.
-- **CreateSnapshot**: Broadcasts to all collection VChannels plus CChannel with AckSyncUp. The primary allocates SnapshotID before broadcast; replicas reuse it while generating their own local storage snapshot. Flushes earlier L1/L0 data and uses each receiving business channel's message position as the snapshot cut. A callback waits for an earlier asynchronous Restore to make the collection available.
+- **CreateSnapshot**: Broadcasts to all collection VChannels plus CChannel with BARRIER. The primary allocates SnapshotID before broadcast; replicas reuse it while generating their own local storage snapshot. Flushes earlier L1/L0 data and uses each receiving business channel's message position as the snapshot cut. A callback waits for an earlier asynchronous Restore to make the collection available.
 - **RestoreSnapshot**: New messages carry the primary's collection, partition, index and Job IDs. Replicas remap the embedded creation channels and install the source pin locally before starting their own copy Job. Collections become available after local restore publication. Empty legacy bodies restore into an already-created target.
 - **DropSnapshot** / **DropSnapshotsByCollection**: CChannel-only snapshot deletion. A replicated DropSnapshot retries while an earlier local restore still holds the source pin.
 - **Import**: Initiates a bulk import job for a collection through its broadcast callback; CChannel is excluded from the job's data-channel list.

@@ -1484,25 +1484,6 @@ func (m *IndexMeta) GetQueryViewIndexSnapshot(collectionID UniqueID, segmentIDs 
 	m.fieldIndexLock.RLock()
 	defer m.fieldIndexLock.RUnlock()
 
-	return m.queryViewIndexSnapshotLocked(collectionID, segmentIDs, classify, captureSegment)
-}
-
-// CaptureSnapshotIndexes freezes index definitions and legacy build slots while
-// capture reads the shard's SegmentMeta snapshot. segmentIDs are sorted and unique.
-func (m *IndexMeta) CaptureSnapshotIndexes(collectionID int64, segmentIDs []int64, capture func()) ([]*model.Index, map[int64]map[int64]*model.SegmentIndex) {
-	classify := m.indexClassifier(collectionID)
-	m.fieldIndexLock.RLock()
-	defer m.fieldIndexLock.RUnlock()
-	locks := m.getSegmentIndexMapLocks()
-	for _, id := range segmentIDs {
-		locks.RLock(id)
-		defer locks.RUnlock(id)
-	}
-	capture()
-	return m.queryViewIndexSnapshotLocked(collectionID, segmentIDs, classify, nil)
-}
-
-func (m *IndexMeta) queryViewIndexSnapshotLocked(collectionID int64, segmentIDs []int64, classify func(*model.Index) indexKind, captureSegment func(int64, func())) ([]*model.Index, map[int64]map[int64]*model.SegmentIndex) {
 	indexes := make([]*model.Index, 0, len(m.Indexes[collectionID]))
 	for _, index := range m.Indexes[collectionID] {
 		if !index.IsDeleted && classify(index) == indexPhysical {

@@ -38,7 +38,6 @@ type ackCallbackScheduler struct {
 
 	notifier           *syncutil.AsyncTaskNotifier[struct{}]
 	triggerChan        chan struct{}
-	callbacks          sync.WaitGroup
 	tombstoneScheduler *tombstoneScheduler
 	// Only enqueue and queue exchange hold pendingMu; task inspection and
 	// resource-key scheduling run after releasing it.
@@ -107,7 +106,6 @@ func (s *ackCallbackScheduler) notify() {
 func (s *ackCallbackScheduler) Close() {
 	s.notifier.Cancel()
 	s.notifier.BlockUntilFinish()
-	s.callbacks.Wait()
 
 	// close the tombstone scheduler after the ack scheduler is closed.
 	s.tombstoneScheduler.Close()
@@ -168,7 +166,7 @@ func (s *ackCallbackScheduler) triggerAckCallback() {
 			// Force promote: handle fix + ack callback entirely in background goroutine.
 			// No FastLock needed upfront — fix doesn't require resource key lock,
 			// and the goroutine acquires the lock itself before running ack callback.
-			s.callbacks.Go(func() { s.doForcePromoteFixIncompleteBroadcasts(task) })
+			go s.doForcePromoteFixIncompleteBroadcasts(task)
 			continue
 		}
 
@@ -194,7 +192,7 @@ func (s *ackCallbackScheduler) triggerAckCallback() {
 		}
 
 		// Execute the ack callback in background.
-		s.callbacks.Go(func() { s.doAckCallback(task, g) })
+		go s.doAckCallback(task, g)
 	}
 	s.pendingAckedTasks = pendingTasks
 	if len(pendingTasks) > 0 {
@@ -324,7 +322,6 @@ func (s *ackCallbackScheduler) executeAckCallback(bt *broadcastTask, g *lockGuar
 	for vchannel, result := range result {
 		makeMap[vchannel] = &message.AppendResult{
 			AckOnceMeta:            metadata[vchannel],
-			AckDataVersion:         result.AckDataVersion,
 			MessageID:              result.MessageID,
 			LastConfirmedMessageID: result.LastConfirmedMessageID,
 			TimeTick:               result.TimeTick,
@@ -340,10 +337,11 @@ func (s *ackCallbackScheduler) executeAckCallback(bt *broadcastTask, g *lockGuar
 	bt.ObserveAckCallbackDone()
 
 	logger.Debug(ctx, "ack callback done")
-	// A lost catalog response must retry the tombstone without repeating AckAll.
-	policy := backoff.NewExponentialBackOff()
-	policy.MaxElapsedTime = 0
-	return backoff.Retry(func() error { return bt.MarkAckCallbackDone(ctx) }, backoff.WithContext(policy, ctx))
+	if err := bt.MarkAckCallbackDone(ctx); err != nil {
+		// The catalog is reliable to write, so we can mark the ack callback done without retrying.
+		return err
+	}
+	return nil
 }
 
 // callMessageAckCallbackUntilDone calls the message ack callback until done.

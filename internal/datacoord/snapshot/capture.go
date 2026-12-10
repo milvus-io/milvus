@@ -28,14 +28,8 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
-
-type anchoredShardGenerator interface {
-	CaptureDataViewShard(context.Context, *datapb.SnapshotShardCapture, *viewpb.DataVersion) (*snapshotstorage.SnapshotData, error)
-	ReadDataViewShard(context.Context, *datapb.SnapshotShardCapture, *viewpb.DataVersion, *snapshotstorage.SnapshotData) error
-}
 
 type shardSnapshotGenerator interface {
 	GenSnapshotShard(context.Context, int64, *msgpb.MsgPosition) (*snapshotstorage.SnapshotData, error)
@@ -45,7 +39,7 @@ type shardSnapshotGenerator interface {
 // CaptureSnapshotShard runs inside the broadcaster's task-owned GC assertion
 // and the SN's Flush barrier. The result is persisted by the broadcaster in the
 // same task KV write as the shard ACK; no independent capture catalog exists.
-func (m *Manager) CaptureSnapshotShard(ctx context.Context, capture *datapb.SnapshotShardCapture, version *viewpb.DataVersion) (*datapb.SnapshotShardCapture, error) {
+func (m *Manager) CaptureSnapshotShard(ctx context.Context, capture *datapb.SnapshotShardCapture) (*datapb.SnapshotShardCapture, error) {
 	sm := m.snapshotMeta
 	if info, ok := sm.SnapshotID2Info.Get(capture.GetSnapshotId()); ok && info.GetState() == datapb.SnapshotState_SnapshotStateCommitted {
 		if info.GetCollectionId() != capture.GetCollectionId() {
@@ -63,17 +57,8 @@ func (m *Manager) CaptureSnapshotShard(ctx context.Context, capture *datapb.Snap
 	if !m.meta.GetCollection(capture.GetCollectionId()).IsCreated() {
 		return nil, merr.WrapErrServiceNotReadyMsg("snapshot is waiting for preceding Restore publication")
 	}
-	finished := proto.Clone(capture).(*datapb.SnapshotShardCapture)
-	var data *snapshotstorage.SnapshotData
-	var err error
-	if version == nil {
-		data, err = m.handler.(shardSnapshotGenerator).GenSnapshotShard(ctx, capture.GetCollectionId(), capture.GetLocalCut())
-	} else {
-		data, err = m.handler.(anchoredShardGenerator).CaptureDataViewShard(ctx, finished, version)
-		if err == nil && data == nil {
-			return finished, nil
-		}
-	}
+	generator := m.handler.(shardSnapshotGenerator)
+	data, err := generator.GenSnapshotShard(ctx, capture.GetCollectionId(), capture.GetLocalCut())
 	if err != nil {
 		return nil, err
 	}
@@ -83,11 +68,12 @@ func (m *Manager) CaptureSnapshotShard(ctx context.Context, capture *datapb.Snap
 	if err != nil {
 		return nil, err
 	}
+	finished := proto.Clone(capture).(*datapb.SnapshotShardCapture)
 	finished.MetadataPath = metadataPath
 	return finished, nil
 }
 
-func (m *Manager) assembleCaptures(ctx context.Context, collectionID, snapshotID int64, positions []*msgpb.MsgPosition, captures map[string]*datapb.SnapshotShardCapture, versions map[string]*viewpb.DataVersion) (*snapshotstorage.SnapshotData, error) {
+func (sm *SnapshotMeta) assembleCaptures(ctx context.Context, collectionID, snapshotID int64, positions []*msgpb.MsgPosition, captures map[string]*datapb.SnapshotShardCapture) (*snapshotstorage.SnapshotData, error) {
 	result := &snapshotstorage.SnapshotData{}
 	manifests := make(map[int64]string)
 	seen := make(map[string]bool, len(positions))
@@ -104,21 +90,12 @@ func (m *Manager) assembleCaptures(ctx context.Context, collectionID, snapshotID
 		if capture.GetSnapshotId() != snapshotID || capture.GetCollectionId() != collectionID || capture.GetVchannel() != channel || !proto.Equal(capture.GetLocalCut(), position) {
 			return nil, merr.WrapErrDataIntegrityMsg("snapshot capture does not match broadcast boundary")
 		}
-		if capture.GetMetadataPath() == "" && versions[channel] == nil {
+		if capture.GetMetadataPath() == "" {
 			return nil, merr.WrapErrDataIntegrityMsg("snapshot shard capture is incomplete")
 		}
-		data := &snapshotstorage.SnapshotData{SnapshotInfo: &datapb.SnapshotInfo{CollectionId: collectionID, CreateTs: int64(position.GetTimestamp())}, Collection: &datapb.CollectionDescription{}}
-		if capture.MetadataPath != "" {
-			var err error
-			data, err = m.snapshotMeta.reader.ReadSnapshot(ctx, capture.MetadataPath, true)
-			if err != nil {
-				return nil, err
-			}
-		}
-		if version := versions[channel]; version != nil {
-			if err := m.handler.(anchoredShardGenerator).ReadDataViewShard(ctx, capture, version, data); err != nil {
-				return nil, err
-			}
+		data, err := sm.reader.ReadSnapshot(ctx, capture.GetMetadataPath(), true)
+		if err != nil {
+			return nil, err
 		}
 		if result.SnapshotInfo == nil {
 			result.SnapshotInfo = data.SnapshotInfo
@@ -163,13 +140,4 @@ func (sm *SnapshotMeta) captureRoot(snapshotID int64) string {
 // still holds the temporary assertion until the task's tombstone is durable.
 func (sm *SnapshotMeta) releaseCaptures(ctx context.Context, snapshotID int64) error {
 	return sm.chunkManager.RemoveWithPrefix(ctx, sm.captureRoot(snapshotID)+"/")
-}
-
-func hasCaptureObjects(captures map[string]*datapb.SnapshotShardCapture) bool {
-	for _, c := range captures {
-		if c.GetMetadataPath() != "" {
-			return true
-		}
-	}
-	return false
 }

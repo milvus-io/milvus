@@ -29,7 +29,6 @@ import (
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/adaptor"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -47,7 +46,6 @@ func (c *Callbacks) CreateSnapshotV2AckCallback(ctx context.Context, result mess
 	)
 	log.Info(ctx, "createSnapshotV2AckCallback received")
 
-	versions := make(map[string]*viewpb.DataVersion)
 	captures := make(map[string]*datapb.SnapshotShardCapture)
 	positions := make([]*msgpb.MsgPosition, 0, len(result.Results))
 	for channel, fence := range result.Results {
@@ -64,11 +62,6 @@ func (c *Callbacks) CreateSnapshotV2AckCallback(ctx context.Context, result mess
 			}
 			captures[channel] = capture
 		}
-		if fence.AckDataVersion != nil {
-			versions[channel] = fence.AckDataVersion
-		} else if result.Message.BroadcastHeader().DataViewCollectionID > 0 && captures[channel].GetMetadataPath() == "" {
-			return merr.WrapErrDataIntegrityMsg("snapshot shard %s has no anchored version or legacy capture", channel)
-		}
 		positions = append(positions, &msgpb.MsgPosition{
 			ChannelName: channel,
 			Timestamp:   fence.TimeTick,
@@ -81,7 +74,7 @@ func (c *Callbacks) CreateSnapshotV2AckCallback(ctx context.Context, result mess
 	var err error
 	if message.IsAckBarrier(result.Message) {
 		snapshotID, err = c.SnapshotManager.(*snapshot.Manager).CreateSnapshotFromCaptures(ctx, header.CollectionId,
-			header.Name, header.Description, header.CompactionProtectionSeconds, positions, header.GetSnapshotId(), captures, versions)
+			header.Name, header.Description, header.CompactionProtectionSeconds, positions, header.GetSnapshotId(), captures)
 	} else if header.GetSnapshotId() != 0 {
 		snapshotID, err = c.SnapshotManager.(*snapshot.Manager).CreateSnapshotWithID(ctx, header.CollectionId,
 			header.Name, header.Description, header.CompactionProtectionSeconds, positions, header.GetSnapshotId())
@@ -121,7 +114,7 @@ func (c *Callbacks) CreateSnapshotV2AckOnceCallback(ctx context.Context, result 
 		capture.SourceClusterId = origin.ClusterID
 		capture.SourceTimeTick = origin.TimeTick
 	}
-	finished, err := c.SnapshotManager.(*snapshot.Manager).CaptureSnapshotShard(ctx, capture, result.AckDataVersion)
+	finished, err := c.SnapshotManager.(*snapshot.Manager).CaptureSnapshotShard(ctx, capture)
 	if err != nil {
 		return nil, err
 	}

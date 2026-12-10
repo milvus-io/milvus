@@ -29,7 +29,6 @@ import (
 	"github.com/milvus-io/milvus/internal/rootcoord"
 	"github.com/milvus-io/milvus/internal/storage"
 	streamingcoord "github.com/milvus-io/milvus/internal/streamingcoord/server"
-	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/adminauth"
 	"github.com/milvus-io/milvus/internal/util/dependency"
@@ -1676,9 +1675,6 @@ func (s *mixCoordImpl) initDataAndQueryCoord() error {
 	s.queryCoordServer.StartMetaPrefetch()
 	s.datacoordServer.SetFileResourceObserver(s.fileResourceObserver)
 	if err := s.datacoordServer.Init(); err != nil {
-		return err
-	}
-	if err := broadcast.AttachDataViewAnchor(s.ctx, s.datacoordServer); err != nil {
 		return err
 	}
 	s.queryCoordServer.SetFileResourceObserver(s.fileResourceObserver)

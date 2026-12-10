@@ -703,7 +703,47 @@ func (h *ServerHandler) genSnapshot(ctx context.Context, collectionID UniqueID, 
 		}
 		segmentIDs = append(segmentIDs, segInfo.GetID())
 		manifestBuildIDs = append(manifestBuildIDs, buildIDs...)
-		segDescList = append(segDescList, h.snapshotDescription(segInfo, indexFiles, collInfo.IsExternal()))
+		uncompressedJSONStats := make(map[int64]*datapb.JsonKeyStats)
+		for id, jsonStats := range segInfo.GetJsonKeyStats() {
+			uncompressedJSONStats[id] = uncompressJSONStats(h, segInfo, jsonStats)
+		}
+		var fieldSizes *datapb.FieldLogicalSizes
+		if !collInfo.IsExternal() {
+			fieldSizes = meta.SegmentFieldLogicalSizes(segInfo)
+		}
+		var stats *datapb.Statistics
+		if segInfo.GetStorageVersion() >= storage.StorageV3 {
+			stats = segInfo.GetStats()
+			if stats != nil {
+				stats.FieldLogicalSizes = nil
+			}
+			if !snapshotstorage.HasNonEmptySegmentStats(stats) {
+				stats = nil
+			}
+		}
+		segDescList = append(segDescList, &datapb.SegmentDescription{
+			SegmentId:         segInfo.GetID(),
+			SegmentLevel:      segInfo.GetLevel(),
+			PartitionId:       segInfo.GetPartitionID(),
+			ChannelName:       segInfo.GetInsertChannel(),
+			NumOfRows:         segInfo.GetNumOfRows(),
+			StartPosition:     segInfo.GetStartPosition(),
+			DmlPosition:       segInfo.GetDmlPosition(),
+			CommitTimestamp:   segInfo.GetCommitTimestamp(),
+			StorageVersion:    segInfo.GetStorageVersion(),
+			IsSorted:          segInfo.GetIsSorted(),
+			Binlogs:           segInfo.GetBinlogs(),
+			Deltalogs:         segInfo.GetDeltalogs(),
+			Statslogs:         segInfo.GetStatslogs(),
+			Bm25Statslogs:     segInfo.GetBm25Statslogs(),
+			IndexFiles:        indexFiles,
+			JsonKeyIndexFiles: uncompressedJSONStats,
+			TextIndexFiles:    segInfo.GetTextStatsLogs(),
+			ManifestPath:      segInfo.GetManifestPath(),
+			ManifestHasIndex:  proto.Bool(segInfo.GetManifestHasIndex()),
+			FieldLogicalSizes: fieldSizes,
+			Stats:             stats,
+		})
 	}
 
 	data := &snapshotstorage.SnapshotData{
@@ -860,7 +900,6 @@ func (h *ServerHandler) GetDeltaLogFromCompactTo(ctx context.Context, segmentID 
 
 	return getChildrenDelta(segmentID)
 }
-
 // mergeSnapshotDeltaStats incrementally folds compactTo deltalogs into stats
 // without resetting previously accumulated manifest-owned delta counters.
 func mergeSnapshotDeltaStats(stats *datapb.Statistics, addedDeltalogs []*datapb.FieldBinlog) {
@@ -885,49 +924,5 @@ func mergeSnapshotDeltaStats(stats *datapb.Statistics, addedDeltalogs []*datapb.
 	}
 	if tsTo := deltaInc.GetDeltaTimestampTo(); tsTo > stats.DeltaTimestampTo {
 		stats.DeltaTimestampTo = tsTo
-	}
-}
-
-func (h *ServerHandler) snapshotDescription(segInfo *datapb.SegmentInfo, indexFiles []*indexpb.IndexFilePathInfo, external bool) *datapb.SegmentDescription {
-	uncompressedJSONStats := make(map[int64]*datapb.JsonKeyStats)
-	for id, jsonStats := range segInfo.GetJsonKeyStats() {
-		uncompressedJSONStats[id] = uncompressJSONStats(h, segInfo, jsonStats)
-	}
-	var fieldSizes *datapb.FieldLogicalSizes
-	if !external {
-		fieldSizes = meta.SegmentFieldLogicalSizes(segInfo)
-	}
-	var stats *datapb.Statistics
-	if segInfo.GetStorageVersion() >= storage.StorageV3 {
-		stats = segInfo.GetStats()
-		if stats != nil {
-			stats.FieldLogicalSizes = nil
-		}
-		if !snapshotstorage.HasNonEmptySegmentStats(stats) {
-			stats = nil
-		}
-	}
-	return &datapb.SegmentDescription{
-		SegmentId:         segInfo.GetID(),
-		SegmentLevel:      segInfo.GetLevel(),
-		PartitionId:       segInfo.GetPartitionID(),
-		ChannelName:       segInfo.GetInsertChannel(),
-		NumOfRows:         segInfo.GetNumOfRows(),
-		StartPosition:     segInfo.GetStartPosition(),
-		DmlPosition:       segInfo.GetDmlPosition(),
-		CommitTimestamp:   segInfo.GetCommitTimestamp(),
-		StorageVersion:    segInfo.GetStorageVersion(),
-		IsSorted:          segInfo.GetIsSorted(),
-		Binlogs:           segInfo.GetBinlogs(),
-		Deltalogs:         segInfo.GetDeltalogs(),
-		Statslogs:         segInfo.GetStatslogs(),
-		Bm25Statslogs:     segInfo.GetBm25Statslogs(),
-		IndexFiles:        indexFiles,
-		JsonKeyIndexFiles: uncompressedJSONStats,
-		TextIndexFiles:    segInfo.GetTextStatsLogs(),
-		ManifestPath:      segInfo.GetManifestPath(),
-		ManifestHasIndex:  proto.Bool(segInfo.GetManifestHasIndex()),
-		FieldLogicalSizes: fieldSizes,
-		Stats:             stats,
 	}
 }

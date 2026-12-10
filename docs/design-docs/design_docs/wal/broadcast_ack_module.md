@@ -149,12 +149,12 @@ as before; they are recovery positions, not proof of this Flush's completion.
 
 ## Snapshot API Completion
 
-New messages selecting the common `ack_mode = BARRIER` additionally use the bidirectional Flush barrier
+New messages selecting the common `ack_mode = BARRIER` use a bidirectional Flush barrier on each business VChannel
 and durable per-shard AckOnce recipe described in [Snapshot cut and shard capture](snapshot.md).
-Their final callback resolves exact anchored revisions and the registered L0 IDs. The
+Their final callback assembles registered recipes, not live SegmentMeta. The
 legacy flow below remains applicable to messages without that mode.
 
-CreateSnapshot broadcasts with `AckSyncUp` to every collection VChannel plus
+Legacy CreateSnapshot messages used `AckSyncUp` to broadcast to every collection VChannel plus
 CChannel under the existing collection/snapshot resource locks. The append
 interceptor fences segment allocation, and business-channel consuming-side Acks
 wait for earlier L1 final commits and L0 output/registration. L0 treats each
@@ -320,23 +320,3 @@ AckAll receives the recovered local Any in AppendResult.AckOnceMeta. The Any
 is not added to the original message or replicated WAL. Business handlers own
 version dispatch; Broadcaster preserves opaque payloads. Resource lifetime can
 be protected by [Broadcaster resource reservations](broadcast_gc_assertion.md).
-
-## DataView anchor lifecycle
-
-For a BARRIER message with a positive `data_view_collection_id`, prepare the
-business-channel ACK by calling `DataViewAnchor.PinLatest`. Pass its exact
-version to the typed AckOnce callback. A callback error releases the reference
-before returning to WAL recovery. Successful preparation retains the version,
-reference and opaque Any until the complete checkpoint write is confirmed. A
-retry after an uncertain write uses those same values. The CChannel has no pin.
-
-AckAll receives each checkpoint's version in `BroadcastResult.Results[channel]`.
-The task retains all pins through publication and durable TOMBSTONE. Startup
-reacquires persisted versions before DataCoord starts its version GC. A missing
-version of an active collection fails startup. A confirmed dropped collection
-has no remaining reference to recover.
-
-CreateSnapshot validates the pinned shard against the SegmentMeta read that
-also selects active L0s. Pure V3 shards store the IDs in the Any. Shards with
-unversioned bases also store a path to those bases' frozen descriptors. See
-[Snapshot cut and shard capture](snapshot.md).
