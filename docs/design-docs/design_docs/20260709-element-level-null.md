@@ -209,14 +209,9 @@ load batch written into a growing chunk and read rows as `ArrayValueView`;
 vector Arrays are stored per
 batch as well and read as `VectorArrayView` (see
 [Recursive Array Columnar Layout](./20260724-recursive-array-struct-column-layout.md#growing-segments)).
-The growing-source flush
-path (`FlushGrowingSegmentData`/`AllowGrowingSourceFlush`) does not write
-these formats. It is in use when `common.storage.enableGrowingSourceFlush`
-is on and StorageV3 (`common.storage.useLoonFFI`) is enabled; then the proxy
-rejects create collection, add struct field and add struct sub-field
-requests that carry an element-nullable or nested Array field. An added
-struct sub-field is always element-nullable, so adding one is always rejected
-in that configuration. The check runs only on these DDL requests.
+
+V2/V3 persist these native Array layouts through the storage writers. V1
+insert binlogs do not support element-nullable or nested Array fields.
 
 ## Upsert
 

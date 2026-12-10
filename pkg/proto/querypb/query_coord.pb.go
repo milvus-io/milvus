@@ -2092,8 +2092,7 @@ type ShardLeadersList struct {
 	// serve the collection. A replica that is not query-visible yet is
 	// filtered out before this list is built, so a group still coming up
 	// simply does not appear -- absence here does not mean the group holds no
-	// replica. Ask GetShardLeaderReadinessByResourceGroup for that; it
-	// separates "shards without a leader" from "no replica in this group".
+	// replica.
 	ResourceGroups []string `protobuf:"bytes,5,rep,name=resource_groups,json=resourceGroups,proto3" json:"resource_groups,omitempty"`
 }
 

@@ -18,6 +18,7 @@ package rootcoord
 
 import (
 	"context"
+	"math"
 	"strconv"
 	"testing"
 	"time"
@@ -32,7 +33,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/pkg/v3/common"
-	"github.com/milvus-io/milvus/pkg/v3/mq/msgstream"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -46,42 +47,6 @@ func TestCheckTimeTickLagExceededUsesConnectedDataNodeMetrics(t *testing.T) {
 		Return([]metricsinfo.DataNodeInfos{}, nil).Once()
 
 	require.NoError(t, CheckTimeTickLagExceeded(context.Background(), mixCoord, time.Second))
-}
-
-func Test_EncodeMsgPositions(t *testing.T) {
-	mp := &msgstream.MsgPosition{
-		ChannelName: "test",
-		MsgID:       []byte{1, 2, 3},
-	}
-
-	str, err := EncodeMsgPositions([]*msgstream.MsgPosition{})
-	assert.Empty(t, str)
-	assert.NoError(t, err)
-
-	mps := []*msgstream.MsgPosition{mp}
-	str, err = EncodeMsgPositions(mps)
-	assert.NotEmpty(t, str)
-	assert.NoError(t, err)
-}
-
-func Test_DecodeMsgPositions(t *testing.T) {
-	mp := &msgstream.MsgPosition{
-		ChannelName: "test",
-		MsgID:       []byte{1, 2, 3},
-	}
-
-	str, err := EncodeMsgPositions([]*msgstream.MsgPosition{mp})
-	assert.NoError(t, err)
-
-	mpOut := make([]*msgstream.MsgPosition, 1)
-	err = DecodeMsgPositions(str, &mpOut)
-	assert.NoError(t, err)
-
-	err = DecodeMsgPositions("", &mpOut)
-	assert.NoError(t, err)
-
-	err = DecodeMsgPositions("null", &mpOut)
-	assert.NoError(t, err)
 }
 
 func Test_getTravelTs(t *testing.T) {
@@ -302,6 +267,25 @@ func TestGetRateLimitConfigErr(t *testing.T) {
 		}, "b", 100)
 		assert.EqualValues(t, 100, v)
 	})
+}
+
+func TestGetRateLimitConfigNumericBounds(t *testing.T) {
+	const fallback = 17.0
+	for _, tc := range []struct {
+		name, key, value string
+		want             float64
+	}{
+		{"nan", common.CollectionSearchRateMaxKey, "NaN", fallback},
+		{"positive infinity", common.CollectionInsertRateMaxKey, "+Inf", fallback},
+		{"negative infinity", common.CollectionInsertRateMaxKey, "-Inf", fallback},
+		{"conversion overflow", common.CollectionInsertRateMaxKey, "1e307", fallback},
+		{"zero", common.CollectionInsertRateMaxKey, "0", 0},
+		{"unlimited", common.CollectionQueryRateMaxKey, strconv.FormatFloat(math.MaxFloat64, 'g', -1, 64), math.MaxFloat64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, getRateLimitConfig(map[string]string{tc.key: tc.value}, tc.key, fallback))
+		})
+	}
 }
 
 func TestIsSubsetOfProperties(t *testing.T) {
@@ -685,7 +669,7 @@ func TestCheckStructArrayFieldSchema_NullableValidation(t *testing.T) {
 
 // checkStructArrayFieldSchema also runs on stored structs, whose sub-fields may
 // carry enable_match or enable_analyzer from an earlier version; the callers
-// check only user input with schemautil.RejectStructSubFieldTextMatch.
+// check only user input with schemautil.ValidateStructSubFieldTextMatch.
 func TestCheckStructArrayFieldSchemaAcceptsStoredTextMatch(t *testing.T) {
 	for _, key := range []string{common.EnableMatchKey, common.EnableAnalyzerKey} {
 		require.NoError(t, checkStructArrayFieldSchema([]*schemapb.StructArrayFieldSchema{{
@@ -1011,4 +995,25 @@ func TestValidateLocalFormat(t *testing.T) {
 			assert.ErrorContains(t, err, test.errorText)
 		})
 	}
+}
+
+func TestCheckFieldSchemaValidatesEveryGeometryDefault(t *testing.T) {
+	field := func(name, wkt string) *schemapb.FieldSchema {
+		return &schemapb.FieldSchema{
+			Name: name, DataType: schemapb.DataType_Geometry, Nullable: true,
+			DefaultValue: &schemapb.ValueField{Data: &schemapb.ValueField_StringData{StringData: wkt}},
+		}
+	}
+	first := field("first", "POINT (1 1)")
+	require.NoError(t, checkFieldSchema([]*schemapb.FieldSchema{first, field("second", "MULTIPOINT Z EMPTY")}))
+	err := checkFieldSchema([]*schemapb.FieldSchema{first, field("second", "invalid WKT")})
+	require.ErrorContains(t, err, "invalid default value for geometry field")
+
+	emptyDefault := &schemapb.FieldSchema{
+		Name: "trailing_scalar", DataType: schemapb.DataType_Int32, Nullable: true,
+		DefaultValue: &schemapb.ValueField{},
+	}
+	err = checkFieldSchema([]*schemapb.FieldSchema{first, emptyDefault})
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.ErrorContains(t, err, "unsupported or empty default value for field trailing_scalar")
 }

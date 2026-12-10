@@ -138,6 +138,7 @@ func assembleAdvancedSearchResults(results []*internalpb.SearchResults) *interna
 			searchResults.IsRecallEvaluation = true
 		}
 		relatedDataSize += result.GetCostAggregation().GetTotalRelatedDataSize()
+		searchResults.FeatureBits |= result.GetFeatureBits()
 		searchResults.ScannedRemoteBytes += result.GetScannedRemoteBytes()
 		searchResults.ScannedTotalBytes += result.GetScannedTotalBytes()
 		for channel, ts := range result.GetChannelsMvcc() {

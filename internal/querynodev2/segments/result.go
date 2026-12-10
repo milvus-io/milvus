@@ -88,6 +88,11 @@ func ReduceSearchResults(ctx context.Context, results []*internalpb.SearchResult
 	mlog.Debug(ctx, "shard leader get valid search results", mlog.Int("numbers", len(searchResultData)))
 
 	for i, sData := range searchResultData {
+		normalized, err := reduce.NormalizeSearchResultTopks(sData, info.GetNq())
+		if err != nil {
+			return nil, merr.Wrapf(err, "decode worker search result %d", i)
+		}
+		searchResultData[i] = normalized
 		mlog.Debug(ctx, "reduceSearchResultData",
 			mlog.Int("result No.", i),
 			mlog.Int64("nq", sData.NumQueries),

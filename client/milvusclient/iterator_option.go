@@ -70,6 +70,9 @@ func (opt *searchIteratorOption) WithPartitions(partitionNames ...string) *searc
 	return opt
 }
 
+// WithNamespace sets the collection namespace on the request.
+//
+// Deprecated: Collection namespace has been removed and is no longer supported by Milvus.
 func (opt *searchIteratorOption) WithNamespace(namespace string) *searchIteratorOption {
 	opt.searchOption.WithNamespace(namespace)
 	return opt
@@ -232,6 +235,9 @@ func (opt *queryIteratorOption) WithPartitions(partitionNames ...string) *queryI
 	return opt
 }
 
+// WithNamespace sets the collection namespace on the request.
+//
+// Deprecated: Collection namespace has been removed and is no longer supported by Milvus.
 func (opt *queryIteratorOption) WithNamespace(namespace string) *queryIteratorOption {
 	opt.namespace = &namespace
 	return opt

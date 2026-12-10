@@ -15,6 +15,7 @@
 // limitations under the License.
 
 #include "storage/IndexEntryReader.h"
+#include "storage/ThreadPools.h"
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -62,7 +63,7 @@ struct ActiveSliceTask {
 // Translate admission cancellation without masking read/validation failures.
 folly::coro::Task<LoadAdmissionLease>
 AcquireEntrySlice(size_t bytes,
-                  LoadAdmissionPriority priority,
+                  LoadSchedulingPriority priority,
                   const folly::CancellationToken& token) {
     try {
         co_return co_await LoadAdmissionController::GetInstance().AcquireAsync(

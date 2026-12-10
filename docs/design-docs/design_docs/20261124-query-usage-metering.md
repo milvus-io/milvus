@@ -12,13 +12,13 @@ AgentBase uses a distribution-installed reporter to record one `bytes` value at 
 
 Filtering, MVCC and the number of groups do not reduce the planned column sizes.
 
-AgentBase read metering applies to QueryView. Query and Search workers count column references on the segment handles acquired for the request before evaluating predicates.
+AgentBase read metering applies to QueryView. Query and Search workers count column references on the request's pinned segment handles before submitting segment scans. When requests share a segment scan, each Search still uses its own column sizes and effective NQ.
 
 For a managed sealed Storage V3 segment, QueryNode sums each column's `column_uncompressed_sizes` entries across the files of the loaded manifest. The entries must cover the segment's row count. QueryNode retains these bytes with the read state, so in-flight requests keep the sizes for their revision after a reload. The storage writer measures the physical column's uncompressed Arrow buffers, including offsets and validity buffers. For external TEXT values, the current manifest counts the encoded references in the main data file. A future manifest change will define how to account for the text bodies. [Storage manifest format](https://github.com/milvus-io/milvus-storage/pull/871)
 
 DataCoord uses its existing per-field payload counters in segment metadata to estimate task memory, including external TEXT bodies. QueryView load requests omit those counters.
 
-Growing recovery uses the same manifest bytes for the persisted rows. Inserts after that prefix contribute their in-memory logical payload and validity bits as rows become visible. The same rows can have a different measured size after recovery or sealed handoff. A metered read fails if any planned column lacks full statistics, including a column in an older manifest. An explicit zero is valid.
+Growing recovery uses the same manifest bytes for the persisted rows. Inserts after that prefix contribute their in-memory logical payload and validity bits as rows become visible. The same rows can have a different measured size after recovery or sealed handoff. If a complete managed manifest proves a schema-evolved column was never stored and the schema can synthesize it, the persisted rows contribute zero bytes. A metered read fails if any planned column still lacks a known size, including when an older manifest has incomplete statistics.
 
 Workers return their usage in the Query or Search response. Proxy combines completed worker contributions and the returned values, then reports once after the outer request succeeds. A failed or canceled request emits no usage. Empty results retain their planned usage. Each successful QueryIterator page is measured independently. Metered requests use the unary QueryView client path.
 

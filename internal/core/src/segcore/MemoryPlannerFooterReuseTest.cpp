@@ -186,14 +186,14 @@ MakePackedFile(int32_t base = 0) {
     ARROW_ASSIGN_OR_RAISE(auto array, values.Finish());
     auto table = arrow::Table::Make(schema, {array});
     ARROW_ASSIGN_OR_RAISE(auto output, arrow::io::BufferOutputStream::Create());
-    parquet::WriterProperties::Builder props;
-    ARROW_RETURN_NOT_OK(parquet::arrow::WriteTable(
+    ::parquet::WriterProperties::Builder props;
+    ARROW_RETURN_NOT_OK(::parquet::arrow::WriteTable(
         *table,
         arrow::default_memory_pool(),
         output,
         2,
         props.build(),
-        parquet::ArrowWriterProperties::Builder().store_schema()->build()));
+        ::parquet::ArrowWriterProperties::Builder().store_schema()->build()));
     return output->Finish();
 }
 

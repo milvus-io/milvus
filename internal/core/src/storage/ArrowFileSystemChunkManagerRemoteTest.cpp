@@ -127,21 +127,13 @@ TEST_P(ArrowFileSystemChunkManagerRemote, CRUD) {
         azure_account_fs = proxy->base_fs();
     }
 
-    // S3 checks connectivity at construction; Azure remains lazy. Backend
-    // failures must keep their classifications at the first actual request.
+    // Access errors surface on the first storage operation.
     auto invalid = std::make_shared<milvus_storage::api::Properties>(*config);
     (*invalid)[PROPERTY_FS_BUCKET_NAME] =
         std::string("missing-fs-chunk-" + std::to_string(::getpid()));
-    ChunkManagerPtr invalid_azure_cm;
-    if (is_azure) {
-        ASSERT_NO_THROW(invalid_azure_cm = CreateChunkManager(invalid));
-    }
+    auto invalid_cm = CreateChunkManager(invalid);
     try {
-        if (is_azure) {
-            invalid_azure_cm->Size("missing");
-        } else {
-            CreateChunkManager(invalid);
-        }
+        invalid_cm->Size("missing");
         FAIL() << "missing bucket must report ObjectNotExist";
     } catch (const milvus::SegcoreError& error) {
         EXPECT_EQ(error.get_error_code(), milvus::ErrorCode::ObjectNotExist);
@@ -149,17 +141,13 @@ TEST_P(ArrowFileSystemChunkManagerRemote, CRUD) {
     invalid = std::make_shared<milvus_storage::api::Properties>(*config);
     if (is_azure) {
         (*invalid)[PROPERTY_FS_ACCESS_KEY_VALUE] = "A" + secret.substr(1);
-        ASSERT_NO_THROW(invalid_azure_cm = CreateChunkManager(invalid));
     } else {
         (*invalid)[PROPERTY_FS_ACCESS_KEY_ID] =
             std::string("invalid-fs-chunk-key");
     }
+    invalid_cm = CreateChunkManager(invalid);
     try {
-        if (is_azure) {
-            invalid_azure_cm->Exist("missing");
-        } else {
-            CreateChunkManager(invalid);
-        }
+        invalid_cm->Exist("missing");
         FAIL() << "invalid credentials must report StorageError";
     } catch (const milvus::SegcoreError& error) {
         EXPECT_EQ(error.get_error_code(), milvus::ErrorCode::StorageError);

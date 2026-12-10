@@ -32,11 +32,15 @@ func emptySearchResults(req *internalpb.SearchRequest) *internalpb.SearchResults
 	return result
 }
 
-func emptyQueryResults() *internalpb.RetrieveResults {
-	return &internalpb.RetrieveResults{
+func emptyQueryResults(req *internalpb.RetrieveRequest) *internalpb.RetrieveResults {
+	result := &internalpb.RetrieveResults{
 		Status:          merr.Success(),
 		CostAggregation: &internalpb.CostAggregation{},
 	}
+	if req.GetCollectQueryReadUsage() {
+		result.CostAggregation.QueryReadUsage = &internalpb.QueryReadUsage{}
+	}
+	return result
 }
 
 // EmptySearchResults preserves the regular/hybrid response shape for plans

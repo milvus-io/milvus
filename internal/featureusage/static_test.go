@@ -109,8 +109,6 @@ func sampleCollection() *model.Collection {
 			kv(common.EncryptionEnabledKey, "true"),
 			kv(common.EncryptionRootKeyKey, sentinel),
 			kv(common.MaxFieldIDKey, "105"),
-			// The server's default; only "true" is the user's.
-			kv(common.NamespaceShardingEnabledKey, "false"),
 			kv(sentinel, sentinel),
 			kv("another."+sentinel, "true"),
 		},
@@ -122,22 +120,17 @@ func TestComputeCollectionEntries(t *testing.T) {
 	plain := &model.Collection{
 		CollectionID: 2, Name: sentinel, DBName: sentinel, ShardsNum: 1, ConsistencyLevel: commonpb.ConsistencyLevel_Strong,
 		// One partition being dropped: not counted, as RootCoord counts.
-		Partitions:      []*model.Partition{{PartitionID: 1}, {PartitionID: 2, State: pb.PartitionState_PartitionDropping}},
-		EnableNamespace: true,
-		ExternalSource:  sentinel,
+		Partitions:     []*model.Partition{{PartitionID: 1}, {PartitionID: 2, State: pb.PartitionState_PartitionDropping}},
+		ExternalSource: sentinel,
 		Fields: []*model.Field{
 			{FieldID: 100, DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
 			vectorField(101, schemapb.DataType_FloatVector, "128"),
-			// The Proxy adds these; they are the server's, not the schema's.
-			{FieldID: 102, Name: common.NamespaceFieldName, DataType: schemapb.DataType_Int64},
+			// The Proxy adds this; it is the server's, not the schema's.
 			{FieldID: 103, Name: common.VirtualPKFieldName, DataType: schemapb.DataType_Int64, IsPrimaryKey: true, AutoID: true},
 		},
 		Properties: []*commonpb.KeyValuePair{
 			// Declared through the property path only, after AlterCollection.
 			kv(common.EnableDynamicSchemaKey, "true"),
-			kv(common.NamespaceShardingEnabledKey, "true"),
-			// Written by the server when the namespace field is added.
-			kv(common.PartitionKeyIsolationKey, "true"),
 			// Written by the server on every new collection.
 			kv(common.TimezoneKey, "UTC"),
 			kv(common.EncryptionEzIDKey, "7"),
@@ -162,7 +155,7 @@ func TestComputeCollectionEntries(t *testing.T) {
 		}
 		require.Contains(t, ft, name, "enum value %s must be emitted", name)
 	}
-	assert.EqualValues(t, 2, ft["Int64"].Value, "the namespace and virtual-pk fields are the server's")
+	assert.EqualValues(t, 2, ft["Int64"].Value, "the virtual-pk field is the server's")
 	assert.EqualValues(t, 2, ft["FloatVector"].Value)
 	assert.EqualValues(t, 1, ft["VarChar"].Value)
 	assert.EqualValues(t, 1, ft["ArrayOfVector"].Value, "struct sub-fields are counted")
@@ -183,7 +176,6 @@ func TestComputeCollectionEntries(t *testing.T) {
 	assert.EqualValues(t, 1, dc[DeclaredPartitionKey].Value)
 	assert.EqualValues(t, 0, dc[DeclaredClusteringKey].Value, "predicates are present at zero")
 	assert.EqualValues(t, 1, dc[DeclaredEnableDynamicField].Value, "declared via property only")
-	assert.EqualValues(t, 1, dc[DeclaredEnableNamespace].Value, "the schema flag; the sharding property alone is not it")
 	assert.EqualValues(t, 1, dc[DeclaredExternalCollection].Value)
 	assert.EqualValues(t, 1, dc[DeclaredNullable].Value)
 	assert.EqualValues(t, 1, dc[DeclaredDefaultValue].Value)
@@ -205,9 +197,6 @@ func TestComputeCollectionEntries(t *testing.T) {
 	assert.NotContains(t, pr, common.MaxFieldIDKey, "server-managed key is not reported")
 	assert.NotContains(t, pr, common.TimezoneKey, "copied from the database onto every collection")
 	assert.NotContains(t, pr, common.EncryptionEzIDKey, "copied from the database onto every collection")
-	assert.NotContains(t, pr, common.PartitionKeyIsolationKey+"=true", "set by the server with the namespace field")
-	assert.NotContains(t, pr, common.NamespaceShardingEnabledKey+"=false", "the server's default")
-	assert.EqualValues(t, 1, pr[common.NamespaceShardingEnabledKey+"=true"].Value)
 	assert.NotContains(t, pr, common.MmapEnabledKey+"=true")
 
 	dbp := indexGroup(entries, GroupDBProperties)
@@ -407,10 +396,9 @@ func TestSanitization(t *testing.T) {
 	assert.NotContains(t, sb.String(), sentinel)
 }
 
-// The server adds RowID and Timestamp to every collection, and a namespace
-// field when namespaces are on. None of them is a user's field: a collection
-// whose only user fields are VarChar and a vector must not show up as an Int64
-// user, and the namespace field is reported by enable_namespace, not by type.
+// The server adds RowID and Timestamp to every collection. None of them is a
+// user's field: a collection whose only user fields are VarChar and a vector
+// must not show up as an Int64 user.
 func TestServerFieldsAreNotCounted(t *testing.T) {
 	col := &model.Collection{
 		CollectionID: 1, ShardsNum: 1,
@@ -418,7 +406,6 @@ func TestServerFieldsAreNotCounted(t *testing.T) {
 			{FieldID: common.RowIDField, Name: common.RowIDFieldName, DataType: schemapb.DataType_Int64},
 			{FieldID: common.TimeStampField, Name: common.TimeStampFieldName, DataType: schemapb.DataType_Int64},
 			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_VarChar, IsPrimaryKey: true},
-			{FieldID: 101, Name: common.NamespaceFieldName, DataType: schemapb.DataType_Int64},
 			{FieldID: 102, Name: "vec", DataType: schemapb.DataType_FloatVector, TypeParams: []*commonpb.KeyValuePair{kv(common.DimKey, "8")}},
 		},
 	}

@@ -30,6 +30,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	grpc_middleware "github.com/grpc-ecosystem/go-grpc-middleware"
 	"github.com/prometheus/client_golang/prometheus"
@@ -62,8 +63,10 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/componentutil"
 	"github.com/milvus-io/milvus/internal/util/dependency"
+	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/internal/util/fileresource"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/cchannel"
 	"github.com/milvus-io/milvus/internal/util/testutil"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/internal/views/queryclient/resolver"
@@ -925,6 +928,14 @@ func checkPartitionInMemory(t *testing.T, ctx context.Context, proxy *Proxy, dbN
 	return false
 }
 
+func TestProxyInitRequiresSession(t *testing.T) {
+	defer mockey.Mock(sessionutil.NewSession).Return(nil).Build().UnPatch()
+	node := &Proxy{ctx: t.Context()}
+
+	require.ErrorIs(t, node.Init(), merr.ErrServiceNotReady)
+	require.Nil(t, node.sched)
+}
+
 func TestProxy(t *testing.T) {
 	var err error
 	paramtable.Init()
@@ -939,12 +950,13 @@ func TestProxy(t *testing.T) {
 	// params.Save(params.EtcdCfg.RequestTimeout.Key, "300000")
 	// params.Save(params.CommonCfg.SessionTTL.Key, "300")
 	// params.Save(params.CommonCfg.SessionRetryTimes.Key, "500")
-	// params.Save(params.CommonCfg.GracefulStopTimeout.Key, "3600")
 
 	params.Save(params.EtcdCfg.RequestTimeout.Key, "300000")
 	params.Save(params.CommonCfg.SessionTTL.Key, "300")
 	params.Save(params.CommonCfg.SessionRetryTimes.Key, "500")
-	params.Save(params.CommonCfg.GracefulStopTimeout.Key, "3600")
+	// This fixture has no second StreamingNode to take over its WALs at shutdown.
+	previousGrace := params.CommonCfg.GracefulStopTimeout.SwapTempValue("1")
+	defer params.CommonCfg.GracefulStopTimeout.SwapTempValue(previousGrace)
 
 	params.RootCoordGrpcServerCfg.IP = "localhost"
 	params.QueryCoordGrpcServerCfg.IP = "localhost"
@@ -963,8 +975,12 @@ func TestProxy(t *testing.T) {
 
 	mlog.Info(context.TODO(), "Initialize parameter table of Proxy")
 
-	// Background quota RPCs may arrive as soon as a worker registers.
-	// Install its WAL accessor before starting any server.
+	// Set up process-wide streaming dependencies before starting any server.
+	metaKV, closeMetaKV, err := kvfactory.OpenMetaKV()
+	require.NoError(t, err)
+	defer closeMetaKV()
+	stopCChannel := cchannel.Register(ctx, metaKV)
+	defer stopCChannel()
 	streaming.Init()
 
 	mix := runMixCoord(ctx, localMsg)

@@ -143,6 +143,19 @@ func (c *Client) TransferReplica(ctx context.Context, opt TransferReplicaOption,
 	return err
 }
 
+// TransferNode transfers nodes from one resource group to another, matching the
+// C++ SDK's TransferNode.
+func (c *Client) TransferNode(ctx context.Context, opt TransferNodeOption, callOptions ...grpc.CallOption) error {
+	req := opt.Request()
+
+	err := c.callService(func(milvusService milvuspb.MilvusServiceClient) error {
+		resp, err := milvusService.TransferNode(ctx, req, callOptions...)
+		return merr.CheckRPCCall(resp, err)
+	})
+
+	return err
+}
+
 func (c *Client) DescribeReplica(ctx context.Context, opt DescribeReplicaOption, callOptions ...grpc.CallOption) ([]*entity.ReplicaInfo, error) {
 	req := opt.Request()
 

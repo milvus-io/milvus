@@ -6,6 +6,7 @@ import (
 
 	"github.com/apache/arrow/go/v17/arrow"
 
+	"github.com/milvus-io/milvus/internal/querynodev2/pkoracle"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -18,6 +19,7 @@ import (
 // reference; each query retains another reference until result reduction ends.
 type ReadState interface {
 	Segment
+	PKCandidate() pkoracle.Candidate
 	RetainReadState() func()
 	ReleaseReadState()
 }
@@ -28,6 +30,10 @@ type sealedReadState struct {
 	native     segcore.CSegment
 	fieldSizes map[int64]uint64
 	refs       atomic.Int64
+}
+
+func (s *sealedReadState) PKCandidate() pkoracle.Candidate {
+	return s.parent.pkCandidate
 }
 
 func (s *sealedReadState) RetainReadState() func() {

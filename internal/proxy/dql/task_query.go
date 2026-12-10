@@ -875,12 +875,8 @@ func (t *QueryTask) PreExecute(ctx context.Context) error {
 	if err := ValidateTextStorageV3Enabled(t.schema.CollectionSchema); err != nil {
 		return err
 	}
-	partitionNames, namespaceAsPartition, err := resolveNamespacePartitionNames(t.schema.CollectionSchema, t.request.Namespace, t.request.GetPartitionNames())
-	if err != nil {
+	if err := common.CheckNamespaceUnsupported(t.request.Namespace); err != nil {
 		return err
-	}
-	if namespaceAsPartition {
-		t.request.PartitionNames = partitionNames
 	}
 
 	t.partitionKeyMode = schema.IsPartitionKeyCollection()
@@ -978,14 +974,7 @@ func (t *QueryTask) PreExecute(ctx context.Context) error {
 	// convert partition names only when requery is false
 	if !t.reQuery {
 		partitionNames := t.request.GetPartitionNames()
-		if NamespacePartitionKeyMode(t.schema.CollectionSchema) && t.request.Namespace != nil {
-			hashedPartitionNames, err := AssignNamespacePartitionKey(ctx, t.GetMetaCache(), t.request.GetDbName(), t.request.CollectionName, t.schema.CollectionSchema, t.request.Namespace)
-			if err != nil {
-				return err
-			}
-
-			partitionNames = append(partitionNames, hashedPartitionNames...)
-		} else if t.partitionKeyMode {
+		if t.partitionKeyMode {
 			expr, err := exprutil.ParseExprFromPlan(t.plan)
 			if err != nil {
 				return err
@@ -1009,7 +998,6 @@ func (t *QueryTask) PreExecute(ctx context.Context) error {
 	if t.hasCountStar() && t.queryParams.limit != typeutil.Unlimited && len(t.GetGroupByFieldIds()) == 0 {
 		return merr.WrapErrParameterInvalidMsg("count entities with pagination is not allowed")
 	}
-	t.plan.Namespace = NamespaceForPlan(t.schema.CollectionSchema, t.request.Namespace)
 
 	t.SerializedExprPlan, _, err = MarshalPlanWithMembershipFilterSizeLimit(t.plan, 0)
 	if err != nil {
@@ -1143,10 +1131,6 @@ func (t *QueryTask) executeWorkload(ctx context.Context, exec shardclient.Execut
 		log.Debug(ctx, "Query Execute done.")
 		return nil
 	}
-	// Built once, ahead of the namespace fast path below, so that the fast
-	// path derives its single-channel workload from the same value Execute
-	// would fan out -- every collection-level field, the resource-group scope
-	// included, reaches both paths or neither.
 	workload := shardclient.CollectionWorkLoad{
 		Db:             t.request.GetDbName(),
 		CollectionID:   t.CollectionID,
@@ -1154,26 +1138,7 @@ func (t *QueryTask) executeWorkload(ctx context.Context, exec shardclient.Execut
 		Nq:             1,
 		Exec:           exec,
 		PreferredNodes: t.preferredNodes,
-	}
-	if NamespacePartitionKeyModeEnabled(t.schema.CollectionSchema) && t.request.Namespace != nil {
-		channelNames, err := t.chMgr.GetVChannels(t.CollectionID)
-		if err != nil {
-			log.Warn(ctx, "get vChannels failed", mlog.Int64("collectionID", t.CollectionID), mlog.Err(err))
-			return err
-		}
-		channelName, ok, err := NamespaceShardingChannel(t.schema.CollectionSchema, t.request.Namespace, channelNames)
-		if err != nil {
-			return err
-		}
-		if ok {
-			if err := t.lb.ExecuteWithRetry(ctx, workload.ForChannel(channelName, preferredNodeForChannel(t.preferredNodes, channelName))); err != nil {
-				log.Warn(ctx, "fail to execute query", mlog.Err(err))
-				return errors.Wrap(err, "failed to query")
-			}
-
-			log.Debug(ctx, "Query Execute done.")
-			return nil
-		}
+		ReadOnly:       true,
 	}
 	err := t.lb.Execute(ctx, workload)
 	if err != nil {

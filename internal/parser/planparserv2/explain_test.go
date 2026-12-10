@@ -1138,7 +1138,6 @@ func TestExplainPlan_QueryOptions(t *testing.T) {
 	q.Aggregates = []*planpb.Aggregate{{Op: planpb.AggregateOp_count, FieldId: intID}}
 	q.OrderByFields = []*planpb.OrderByField{{FieldId: strID, Ascending: true, NullsFirst: true}}
 	q.QueryIteratorCursor = &planpb.QueryIteratorCursor{LastIntPk: proto.Int64(42), LastElementOffset: 3}
-	plan.Namespace = proto.String("tenant-a")
 	plan.ScoreOption = &planpb.ScoreOption{BoostMode: planpb.BoostMode_BoostModeSum, FunctionMode: planpb.FunctionMode_FunctionModeSum}
 	plan.OutputFieldIds = []int64{intID, 9999}
 	plan.DynamicFields = []string{"a", "b"}
@@ -1164,14 +1163,12 @@ func TestExplainPlan_QueryOptions(t *testing.T) {
 	assert.Equal(t, int64(42), *got.Query.Cursor.LastIntPK)
 	assert.Nil(t, got.Query.Cursor.LastStrPK)
 	assert.Equal(t, int64(3), got.Query.Cursor.LastElementOffset)
-	require.NotNil(t, got.Namespace)
-	assert.Equal(t, "tenant-a", *got.Namespace)
 	require.NotNil(t, got.ScoreOption)
 	assert.Equal(t, "BoostModeSum", got.ScoreOption.BoostMode)
 	assert.Equal(t, "FunctionModeSum", got.ScoreOption.FunctionMode)
 
 	text := got.Text()
-	assert.Contains(t, text, "plan: query\nnamespace: \"tenant-a\"\n")
+	assert.Contains(t, text, "plan: query\n")
 	assert.Contains(t, text, "query: is_count=true limit=10\n")
 	assert.Contains(t, text, "group_by: Int64Field\n")
 	assert.Contains(t, text, "aggregate: count(Int64Field)\n")
@@ -1196,48 +1193,6 @@ func TestExplainPlan_QueryOptions(t *testing.T) {
 		got, err := ExplainPlan(plan, helper, nil)
 		require.NoError(t, err)
 		assert.Contains(t, got.Text(), "cursor: last_element_offset=5\n")
-	})
-}
-
-// PlanNode.namespace is proto3 optional and segcore keys on its presence
-// (has_namespace_), adding a `$namespace == value` predicate even for "".
-// A present empty namespace is therefore a different plan from an absent
-// one and must not explain the same way.
-func TestExplainPlan_NamespacePresence(t *testing.T) {
-	helper := newTestSchemaHelper(t)
-	plan, err := CreateRetrievePlan(helper, "Int64Field > 1", nil)
-	require.NoError(t, err)
-
-	t.Run("absent", func(t *testing.T) {
-		got, err := ExplainPlan(plan, helper, nil)
-		require.NoError(t, err)
-		assert.Nil(t, got.Namespace)
-		js, err := got.JSON()
-		require.NoError(t, err)
-		assert.NotContains(t, string(js), `"namespace"`)
-		assert.NotContains(t, got.Text(), "namespace:")
-	})
-	t.Run("present but empty", func(t *testing.T) {
-		plan.Namespace = proto.String("")
-		got, err := ExplainPlan(plan, helper, nil)
-		require.NoError(t, err)
-		require.NotNil(t, got.Namespace)
-		assert.Equal(t, "", *got.Namespace)
-		js, err := got.JSON()
-		require.NoError(t, err)
-		assert.Contains(t, string(js), `"namespace":""`)
-		assert.Contains(t, got.Text(), "plan: query\nnamespace: \"\"\n")
-	})
-	t.Run("present", func(t *testing.T) {
-		plan.Namespace = proto.String("tenant-a")
-		got, err := ExplainPlan(plan, helper, nil)
-		require.NoError(t, err)
-		require.NotNil(t, got.Namespace)
-		assert.Equal(t, "tenant-a", *got.Namespace)
-		js, err := got.JSON()
-		require.NoError(t, err)
-		assert.Contains(t, string(js), `"namespace":"tenant-a"`)
-		assert.Contains(t, got.Text(), "plan: query\nnamespace: \"tenant-a\"\n")
 	})
 }
 
@@ -1827,7 +1782,6 @@ OrderByExplanation.nulls_first
 PlanExplanation.detail,omitempty
 PlanExplanation.dynamic_fields
 PlanExplanation.function_chains,omitempty
-PlanExplanation.namespace,omitempty
 PlanExplanation.options,omitempty
 PlanExplanation.output_fields
 PlanExplanation.plan_type

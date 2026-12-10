@@ -12,13 +12,24 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
 
+func (m *VChannelRecoveryModule) acceptsQueryVersionLocked(version qviews.DataVersion) bool {
+	return !m.removed && m.vchannelView != nil && m.vchannelView.IsActive() && version.GTE(m.vchannelView.SegmentDataVersionSummary())
+}
+
+func (m *VChannelRecoveryModule) oldestQueryVersionLocked() (qviews.DataVersion, bool) {
+	if m.queryRetention != nil {
+		return m.queryRetention.OldestDataVersion(m.vchannel)
+	}
+	return m.queryResources.OldestDataVersion()
+}
+
 func (m *VChannelRecoveryModule) AcquireQueryResource(req snview.AcquireResource) {
 	if req.Meta == nil || req.Meta.GetVchannel() != m.vchannel {
 		panic("query view vchannel does not match recovery module")
 	}
 	m.mu.Lock()
 	requested := qviews.FromProtoDataVersion(req.Meta.GetVersion().GetDataVersion())
-	if m.removed || m.vchannelView == nil || !m.vchannelView.IsActive() || !requested.GTE(m.vchannelView.SegmentDataVersionSummary()) {
+	if !m.acceptsQueryVersionLocked(requested) {
 		m.queryResources.Reject(req)
 		m.mu.Unlock()
 		return
@@ -45,6 +56,9 @@ func (m *VChannelRecoveryModule) QueryRuntime(key qviews.QueryViewKey) (*queryre
 }
 
 func (m *VChannelRecoveryModule) QueryReadRuntime(key qviews.QueryViewKey) (*queryresource.ReadRuntime, bool) {
+	if m.queryResources == nil {
+		return nil, false
+	}
 	return m.queryResources.ReadRuntime(key)
 }
 
@@ -214,7 +228,9 @@ func (m *VChannelRecoveryModule) ObserveQueryBarrier(ctx context.Context, timeti
 		m.queryBarrierTimeTick = timetick
 		m.queryObservedTimeTick = max(m.queryObservedTimeTick, timetick)
 		m.observeQueryResourceEvent(ctx, walview.VChannelResourceEvent{QueryBarrier: &walview.QueryBarrierEvent{TimeTick: timetick}})
-		m.queryResources.TryBuildLocked(m.queryWALViewLocked)
+		if m.queryResources != nil {
+			m.queryResources.TryBuildLocked(m.queryWALViewLocked)
+		}
 	}
 	return true
 }

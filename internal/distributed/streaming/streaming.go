@@ -32,10 +32,11 @@ func Init() {
 	c, _ := kvfactory.GetEtcdAndPath()
 	// init and select wal name
 	util.InitAndSelectWALName()
-	// register cipher for cipher message
-	if hookutil.IsClusterEncryptionEnabled() {
-		message.RegisterCipher(hookutil.GetCipher())
-	}
+	// Register a lazy cipher provider instead of loading the plugin eagerly.
+	// Cold-loading the cipher plugin accesses etcd and KMS (and starts rotation/
+	// polling loops on coordinator roles), so a standby server such as MixCoord
+	// must not load it before becoming active.
+	message.RegisterCipherProvider(hookutil.GetCipher)
 	singleton = newWALAccesser(c)
 }
 
@@ -183,9 +184,6 @@ type WALAccesser interface {
 	// SchemaClient returns schema access backed by streaming discovery.
 	SchemaClient() SchemaClient
 
-	// ForwardService returns the forward service of the wal.
-	ForwardService() ForwardService
-
 	// Replicate returns the replicate service of the wal.
 	Replicate() ReplicateService
 
@@ -227,10 +225,6 @@ type Local interface {
 	// GetLatestMVCCTimestampIfLocal gets the latest mvcc timestamp of the vchannel.
 	// If the wal is located at remote, it will return 0, error.
 	GetLatestMVCCTimestampIfLocal(ctx context.Context, vchannel string) (uint64, error)
-
-	// PrepareReleaseManualFlushIfLocal prepares process-local release handoff.
-	// If the wal is located at remote, it will return false, error.
-	PrepareReleaseManualFlushIfLocal(ctx context.Context, collectionID int64, vchannel string, releaseSegmentIDs []int64) (bool, error)
 
 	// GetMetricsIfLocal gets the metrics of the local wal.
 	// It will only return the metrics of the local wal but not the remote wal.

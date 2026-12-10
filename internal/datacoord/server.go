@@ -25,13 +25,11 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/blang/semver/v4"
 	"github.com/samber/lo"
 	"github.com/tidwall/gjson"
 	"github.com/tikv/client-go/v2/txnkv"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"golang.org/x/sync/errgroup"
-	"golang.org/x/time/rate"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
@@ -203,6 +201,8 @@ type Server struct {
 
 	ddl *ddl.Callbacks
 
+	getImportLoadDemandRecorder func(context.Context, int64) func([]int64)
+
 	metricsRequest *metricsinfo.MetricsRequest
 
 	// file resource
@@ -265,6 +265,13 @@ func WithCatalog(catalog metastore.DataCoordCatalog) Option {
 func WithPKIndexService(svc *pkindexservice.Service) Option {
 	return func(svr *Server) {
 		svr.pkindexService = svc
+	}
+}
+
+// WithImportLoadDemandRecorder supplies a recorder for a loaded collection.
+func WithImportLoadDemandRecorder(getRecorder func(context.Context, int64) func([]int64)) Option {
+	return func(svr *Server) {
+		svr.getImportLoadDemandRecorder = getRecorder
 	}
 }
 
@@ -375,9 +382,6 @@ func (s *Server) initDataCoord() (initErr error) {
 	}
 
 	s.handler = newServerHandler(s)
-
-	// check whether old node exist, if yes suspend auto balance until all old nodes down
-	s.updateBalanceConfigLoop(s.ctx)
 
 	if err = s.initCluster(); err != nil {
 		return err
@@ -491,7 +495,8 @@ func (s *Server) initDataCoord() (initErr error) {
 	if err != nil {
 		return err
 	}
-	s.snapshotExportManager = snapshot.NewSnapshotExportManager(s.ctx, snapshotExportMeta, snapshotManager)
+	exportCluster, _ := s.cluster2.(session.SnapshotExportCluster)
+	s.snapshotExportManager = snapshot.NewSnapshotExportManager(s.ctx, snapshotExportMeta, snapshotManager, s.globalScheduler, exportCluster)
 	snapshotManager.ExportManager = s.snapshotExportManager
 	mlog.Info(s.ctx, "init snapshot manager done")
 
@@ -537,7 +542,6 @@ func (s *Server) startDataCoord() {
 	// (snapshot restore pre-registration, V2 import segment allocation).
 	s.importInspector.Reload()
 	s.startServerLoop()
-	s.afterStart()
 	s.UpdateStateCode(commonpb.StateCode_Healthy)
 	// The first prewarm round reads the recovered metadata through a healthy
 	// DataCoord; starting it earlier could skip that round as not ready.
@@ -553,8 +557,6 @@ func (s *Server) GetServerID() int64 {
 	}
 	return paramtable.GetNodeID()
 }
-
-func (s *Server) afterStart() {}
 
 func (s *Server) initCluster() error {
 	if s.nodeManager == nil {
@@ -653,11 +655,10 @@ func (s *Server) initGarbageCollection(cli storage.ChunkManager) {
 }
 
 func (s *Server) initServiceDiscovery() error {
-	r := semver.MustParseRange(">=2.2.3")
 	if s.indexEngineVersionManager == nil {
 		s.indexEngineVersionManager = index.NewIndexEngineVersionManager()
 	}
-	sessions, rev, err := s.session.GetSessionsWithVersionRange(typeutil.DataNodeRole, r)
+	sessions, rev, err := s.session.GetSessions(s.ctx, typeutil.DataNodeRole)
 	if err != nil {
 		mlog.Warn(s.ctx, "DataCoord failed to init service discovery", mlog.Err(err))
 		return err
@@ -682,7 +683,7 @@ func (s *Server) initServiceDiscovery() error {
 		}
 		mlog.Info(s.ctx, "DataCoord Cluster Manager start up successfully")
 
-		s.dnSessionWatcher = s.session.WatchServicesWithVersionRange(typeutil.DataNodeRole, r, rev+1, s.rewatchDataNodes)
+		s.dnSessionWatcher = s.session.WatchServices(typeutil.DataNodeRole, rev+1, s.rewatchDataNodes)
 	}
 
 	qnSessions, qnRevision, err := s.session.GetSessions(s.ctx, typeutil.QueryNodeRole)
@@ -691,7 +692,7 @@ func (s *Server) initServiceDiscovery() error {
 		return err
 	}
 	s.rewatchQueryNodes(qnSessions)
-	s.qnSessionWatcher = s.session.WatchServicesWithVersionRange(typeutil.QueryNodeRole, r, qnRevision+1, s.rewatchQueryNodes)
+	s.qnSessionWatcher = s.session.WatchServices(typeutil.QueryNodeRole, qnRevision+1, s.rewatchQueryNodes)
 
 	return nil
 }
@@ -709,21 +710,11 @@ func (s *Server) rewatchDataNodes(sessions map[string]*sessionutil.Session) erro
 	if s.indexEngineVersionManager == nil {
 		s.indexEngineVersionManager = index.NewIndexEngineVersionManager()
 	}
-	legacyVersion, err := semver.Parse(paramtable.Get().DataCoordCfg.LegacyVersionWithoutRPCWatch.GetValue())
-	if err != nil {
-		mlog.Warn(s.ctx, "DataCoord failed to init service discovery", mlog.Err(err))
-		return err
-	}
-
 	datanodes := make([]*session.NodeInfo, 0, len(sessions))
 	for _, ss := range sessions {
 		info := &session.NodeInfo{
 			NodeID:  ss.ServerID,
 			Address: ss.Address,
-		}
-
-		if ss.Version.LTE(legacyVersion) {
-			info.IsLegacy = true
 		}
 
 		datanodes = append(datanodes, info)
@@ -887,6 +878,26 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 	if !ok {
 		return merr.WrapErrServiceInternalMsg("datacoord catalog does not support DataView persistence")
 	}
+	// List the persisted DataViews while the phases below recover SegmentMeta
+	// and Collections. No DataView key can change before RecoverManager: every
+	// writer goes through the DataViewManager it builds, the DDL callbacks that
+	// reach the manager are registered only after recovery, and external RPCs
+	// wait for the recovery barrier. A failed RecoverManager attempt may have
+	// dropped or written keys, so only the first attempt uses this listing.
+	listCtx, cancelList := context.WithCancel(s.ctx)
+	var (
+		listed      = make(chan struct{})
+		listedErr   error
+		listedViews []*viewpb.DataViewOfCollection
+	)
+	go func() {
+		defer close(listed)
+		listedViews, listedErr = catalog.ListAllDataViews(listCtx)
+	}()
+	defer func() {
+		cancelList()
+		<-listed
+	}()
 	var (
 		recoveredMeta        *meta.Meta
 		recoveredDomainMetas domainMetas
@@ -913,8 +924,6 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 			recoveredMeta.CloseManifestCommitExecutor()
 		}
 	}()
-	// Retry each recovery phase independently: a later metadata error must
-	// not repeat newMeta's successful object-storage manifest scan.
 	var recoveredImports bulkimport.ImportMeta
 	if err := retry.Do(s.ctx, func() error {
 		var err error
@@ -941,7 +950,26 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 		return c.ID, c.VChannelNames
 	})
 	var manager dataview.Manager
+	firstAttempt := true
 	if err := retry.Do(s.ctx, func() error {
+		options := []dataview.Option{
+			dataview.WithRecoveryConcurrency(paramtable.Get().MetaStoreCfg.ReadConcurrency.GetAsInt()),
+			dataview.WithFrontierProjector(func(ctx context.Context, collectionID int64) (map[string]uint64, error) {
+				return transformFrontierBounds(ctx, recoveredMeta, recoveredImports, collectionID)
+			}),
+			dataview.WithPendingTransformProjector(func(ctx context.Context, view *viewpb.DataViewOfCollection) (map[string]uint64, error) {
+				return pendingTransformBounds(ctx, recoveredMeta, recoveredImports, view)
+			}),
+		}
+		if firstAttempt {
+			firstAttempt = false
+			<-listed
+			if listedErr != nil {
+				return listedErr
+			}
+			options = append(options, dataview.WithListedDataViews(listedViews))
+			listedViews = nil
+		}
 		var err error
 		recoveryCtx, cancel := context.WithCancel(s.ctx)
 		recovered := false
@@ -957,12 +985,7 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 			recoveredMeta.LoadableProjection,
 			collectionIDs,
 			collectionVChannels,
-			dataview.WithFrontierProjector(func(ctx context.Context, collectionID int64) (map[string]uint64, error) {
-				return transformFrontierBounds(ctx, recoveredMeta, recoveredImports, collectionID)
-			}),
-			dataview.WithPendingTransformProjector(func(ctx context.Context, view *viewpb.DataViewOfCollection) (map[string]uint64, error) {
-				return pendingTransformBounds(ctx, recoveredMeta, recoveredImports, view)
-			}),
+			options...,
 		)
 		if err != nil {
 			return err
@@ -1200,25 +1223,6 @@ func (s *Server) startTaskScheduler() {
 	s.segmentChangeInspector.Start()
 	// Note: externalCollectionInspector.Start() is called in startServerLoop as a goroutine
 	s.startCollectMetaMetrics(s.serverLoopCtx)
-}
-
-func (s *Server) getFlushableSegmentsInfo(ctx context.Context, flushableIDs []int64) []*meta.SegmentInfo {
-	res := make([]*meta.SegmentInfo, 0, len(flushableIDs))
-	for _, id := range flushableIDs {
-		sinfo := s.meta.GetHealthySegment(ctx, id)
-		if sinfo == nil {
-			mlog.Error(ctx, "get segment from meta error", mlog.Int64("id", id))
-			continue
-		}
-		res = append(res, sinfo)
-	}
-	return res
-}
-
-func (s *Server) setLastFlushTime(segments []*meta.SegmentInfo) {
-	for _, sinfo := range segments {
-		s.meta.SetLastFlushTime(sinfo.GetID(), time.Now())
-	}
 }
 
 // start a goroutine wto watch services
@@ -1636,53 +1640,6 @@ func (s *Server) registerMetricsRequest() {
 			return s.indexMeta.GetIndexJSON(collectionID), nil
 		})
 	mlog.Info(s.ctx, "register metrics actions finished")
-}
-
-func (s *Server) updateBalanceConfigLoop(ctx context.Context) {
-	success := s.updateBalanceConfig()
-	if success {
-		return
-	}
-
-	s.serverLoopWg.Add(1)
-	go func() {
-		defer s.serverLoopWg.Done()
-		ticker := time.NewTicker(Params.DataCoordCfg.CheckAutoBalanceConfigInterval.GetAsDuration(time.Second))
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				mlog.Info(ctx, "update balance config loop exit!")
-				return
-
-			case <-ticker.C:
-				success := s.updateBalanceConfig()
-				if success {
-					return
-				}
-			}
-		}
-	}()
-}
-
-func (s *Server) updateBalanceConfig() bool {
-	r := semver.MustParseRange("<2.3.0")
-	sessions, _, err := s.session.GetSessionsWithVersionRange(typeutil.DataNodeRole, r)
-	if err != nil {
-		mlog.Warn(s.ctx, "check data node version occur error on etcd", mlog.Err(err))
-		return false
-	}
-
-	if len(sessions) == 0 {
-		// only balance channel when all data node's version > 2.3.0
-		Params.Reset(Params.DataCoordCfg.AutoBalance.Key)
-		mlog.Info(s.ctx, "all old data node down, enable auto balance!")
-		return true
-	}
-
-	Params.Save(Params.DataCoordCfg.AutoBalance.Key, "false")
-	mlog.RatedDebug(s.ctx, rate.Limit(10), "old data node exist", mlog.Strings("sessions", lo.Keys(sessions)))
-	return false
 }
 
 func (s *Server) listLoadedSegments(ctx context.Context) ([]int64, error) {

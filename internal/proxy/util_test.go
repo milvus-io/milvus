@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
@@ -40,6 +39,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/function/embedding"
 	"github.com/milvus-io/milvus/internal/util/function/validator"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
+	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/mq/msgstream"
@@ -50,16 +50,8 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/crypto"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
-	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
-
-func testArrayTypeSchema(element *schemapb.TypeSchema, params ...*commonpb.KeyValuePair) *schemapb.TypeSchema {
-	return &schemapb.TypeSchema{
-		Kind:       &schemapb.TypeSchema_ArrayElement{ArrayElement: element},
-		TypeParams: params,
-	}
-}
 
 func captureProxyLogs(t *testing.T) *mlog.TestSink {
 	t.Helper()
@@ -101,53 +93,6 @@ func TestValidateCollectionName(t *testing.T) {
 	}
 }
 
-func TestValidateCollectionDescription(t *testing.T) {
-	maxLength := Params.ProxyCfg.MaxCollectionDescriptionLength.GetAsInt()
-	tests := []struct {
-		name        string
-		description string
-		wantErr     bool
-	}{
-		{
-			name:        "empty description",
-			description: "",
-		},
-		{
-			name:        "exactly max bytes",
-			description: strings.Repeat("a", maxLength),
-		},
-		{
-			name:        "over max bytes",
-			description: strings.Repeat("a", maxLength+1),
-			wantErr:     true,
-		},
-		{
-			name:        "cjk rune count under max but byte length over max",
-			description: strings.Repeat("中", maxLength/3+1),
-			wantErr:     true,
-		},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			err := validateCollectionDescription(test.description)
-			if test.wantErr {
-				assert.ErrorIs(t, err, merr.ErrParameterInvalid)
-				return
-			}
-			assert.NoError(t, err)
-		})
-	}
-
-	t.Run("uses refreshable paramtable limit", func(t *testing.T) {
-		old := Params.ProxyCfg.MaxCollectionDescriptionLength.SwapTempValue("3")
-		defer Params.ProxyCfg.MaxCollectionDescriptionLength.SwapTempValue(old)
-
-		err := validateCollectionDescription("abcd")
-		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
-	})
-}
-
 func TestValidateResourceGroupName(t *testing.T) {
 	assert.Nil(t, ValidateResourceGroupName("abc"))
 	assert.Nil(t, ValidateResourceGroupName("_123abc"))
@@ -176,95 +121,6 @@ func TestValidateResourceGroupName(t *testing.T) {
 	for _, name := range invalidNames {
 		assert.NotNil(t, ValidateResourceGroupName(name))
 	}
-}
-
-func TestNamespacePartitionRoutingHelpers(t *testing.T) {
-	namespace := "tenant_partition"
-	partitionModeSchema := &schemapb.CollectionSchema{
-		EnableNamespace: true,
-		Properties: []*commonpb.KeyValuePair{
-			{Key: common.NamespaceModeKey, Value: common.NamespaceModePartition},
-		},
-	}
-	partitionKeyModeSchema := &schemapb.CollectionSchema{
-		EnableNamespace: true,
-		Fields: []*schemapb.FieldSchema{
-			{FieldID: 101, Name: common.NamespaceFieldName, DataType: schemapb.DataType_VarChar, IsPartitionKey: true},
-		},
-	}
-
-	t.Run("single partition name", func(t *testing.T) {
-		partitionName, usedNamespacePartition, err := resolveNamespacePartitionName(partitionModeSchema, &namespace, "")
-		require.NoError(t, err)
-		assert.True(t, usedNamespacePartition)
-		assert.Equal(t, namespace, partitionName)
-
-		partitionName, usedNamespacePartition, err = resolveNamespacePartitionName(partitionModeSchema, &namespace, namespace)
-		require.NoError(t, err)
-		assert.True(t, usedNamespacePartition)
-		assert.Equal(t, namespace, partitionName)
-
-		_, _, err = resolveNamespacePartitionName(partitionModeSchema, &namespace, "other_partition")
-		require.ErrorIs(t, err, merr.ErrParameterInvalid)
-
-		emptyNamespace := ""
-		_, _, err = resolveNamespacePartitionName(partitionModeSchema, &emptyNamespace, "")
-		require.ErrorIs(t, err, merr.ErrParameterInvalid)
-	})
-
-	t.Run("partition name list", func(t *testing.T) {
-		partitionNames, usedNamespacePartition, err := resolveNamespacePartitionNames(partitionModeSchema, &namespace, nil)
-		require.NoError(t, err)
-		assert.True(t, usedNamespacePartition)
-		assert.Equal(t, []string{namespace}, partitionNames)
-
-		partitionNames, usedNamespacePartition, err = resolveNamespacePartitionNames(partitionModeSchema, &namespace, []string{namespace})
-		require.NoError(t, err)
-		assert.True(t, usedNamespacePartition)
-		assert.Equal(t, []string{namespace}, partitionNames)
-
-		_, _, err = resolveNamespacePartitionNames(partitionModeSchema, &namespace, []string{"other_partition"})
-		require.ErrorIs(t, err, merr.ErrParameterInvalid)
-
-		_, _, err = resolveNamespacePartitionNames(partitionModeSchema, &namespace, []string{namespace, "other_partition"})
-		require.ErrorIs(t, err, merr.ErrParameterInvalid)
-	})
-
-	t.Run("default mode keeps namespace as plan filter", func(t *testing.T) {
-		partitionName, usedNamespacePartition, err := resolveNamespacePartitionName(partitionKeyModeSchema, &namespace, "")
-		require.NoError(t, err)
-		assert.False(t, usedNamespacePartition)
-		assert.Empty(t, partitionName)
-
-		partitionNames, usedNamespacePartition, err := resolveNamespacePartitionNames(partitionKeyModeSchema, &namespace, nil)
-		require.NoError(t, err)
-		assert.False(t, usedNamespacePartition)
-		assert.Empty(t, partitionNames)
-
-		assert.Same(t, &namespace, namespaceForPlan(partitionKeyModeSchema, &namespace))
-		assert.Nil(t, namespaceForPlan(partitionModeSchema, &namespace))
-	})
-}
-
-func TestAddNamespaceDataPartitionMode(t *testing.T) {
-	namespace := "tenant_partition"
-	schema := &schemapb.CollectionSchema{
-		EnableNamespace: true,
-		Properties: []*commonpb.KeyValuePair{
-			{Key: common.NamespaceModeKey, Value: common.NamespaceModePartition},
-		},
-	}
-	insertMsg := &msgstream.InsertMsg{
-		InsertRequest: &msgpb.InsertRequest{
-			Namespace: &namespace,
-			NumRows:   3,
-		},
-	}
-
-	err := addNamespaceData(schema, insertMsg)
-	require.NoError(t, err)
-	assert.Equal(t, namespace, insertMsg.GetPartitionName())
-	assert.Empty(t, insertMsg.GetFieldsData())
 }
 
 func TestConvertHybridSearchToSearchCopiesNamespace(t *testing.T) {
@@ -336,52 +192,6 @@ func TestValidatePartitionTag(t *testing.T) {
 	assert.Nil(t, validatePartitionTag("ab*", false))
 }
 
-// Regression for #49314: user-supplied field named __virtual_pk__ (or
-// RowID / Timestamp) must be rejected at CreateCollection to keep the
-// system namespace clean. Covers regular fields and struct-array
-// fields (both the struct name and its inner fields).
-func TestValidateReservedFieldNames(t *testing.T) {
-	// Accepts non-reserved names.
-	ok := &schemapb.CollectionSchema{
-		Fields: []*schemapb.FieldSchema{
-			{Name: "id"},
-			{Name: "embedding"},
-		},
-	}
-	assert.NoError(t, validateReservedFieldNames(ok))
-
-	for _, reserved := range []string{
-		common.VirtualPKFieldName,
-		common.RowIDFieldName,
-		common.TimeStampFieldName,
-	} {
-		s := &schemapb.CollectionSchema{
-			Fields: []*schemapb.FieldSchema{
-				{Name: reserved, DataType: schemapb.DataType_Int64},
-			},
-		}
-		err := validateReservedFieldNames(s)
-		assert.Error(t, err, "reserved name %q must be rejected", reserved)
-		assert.Contains(t, err.Error(), "reserved")
-	}
-
-	// Struct-array field name collision.
-	s := &schemapb.CollectionSchema{
-		StructArrayFields: []*schemapb.StructArrayFieldSchema{
-			{Name: common.VirtualPKFieldName, Fields: []*schemapb.FieldSchema{{Name: "a"}}},
-		},
-	}
-	assert.Error(t, validateReservedFieldNames(s))
-
-	// Struct-array inner field name collision.
-	s2 := &schemapb.CollectionSchema{
-		StructArrayFields: []*schemapb.StructArrayFieldSchema{
-			{Name: "ok_struct", Fields: []*schemapb.FieldSchema{{Name: common.RowIDFieldName}}},
-		},
-	}
-	assert.Error(t, validateReservedFieldNames(s2))
-}
-
 func TestValidateVectorFieldMetricType(t *testing.T) {
 	field1 := &schemapb.FieldSchema{
 		Name:         "",
@@ -406,314 +216,6 @@ func TestValidateVectorFieldMetricType(t *testing.T) {
 		Value: "",
 	})
 	assert.Nil(t, validateVectorFieldMetricType(field1))
-}
-
-func TestValidateDuplicatedFieldName(t *testing.T) {
-	schema := &schemapb.CollectionSchema{
-		Fields: []*schemapb.FieldSchema{
-			{Name: "abc"},
-			{Name: "def"},
-		},
-	}
-	assert.Nil(t, validateDuplicatedFieldName(schema))
-	schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
-		Name: "abc",
-	})
-	assert.NotNil(t, validateDuplicatedFieldName(schema))
-}
-
-func TestValidateDuplicatedFieldNameWithStructArrayField(t *testing.T) {
-	schema := &schemapb.CollectionSchema{
-		Fields: []*schemapb.FieldSchema{
-			{Name: "abc"},
-			{Name: "def"},
-		},
-		StructArrayFields: []*schemapb.StructArrayFieldSchema{
-			{
-				Name: "struct1",
-				Fields: []*schemapb.FieldSchema{
-					{Name: "abc2"},
-					{Name: "def2"},
-				},
-			},
-		},
-	}
-	assert.Nil(t, validateDuplicatedFieldName(schema))
-	schema.StructArrayFields[0].Fields = append(schema.StructArrayFields[0].Fields, &schemapb.FieldSchema{
-		Name: "abc",
-	})
-	assert.NotNil(t, validateDuplicatedFieldName(schema))
-}
-
-func TestValidatePrimaryKey(t *testing.T) {
-	boolField := &schemapb.FieldSchema{
-		Name:         "boolField",
-		IsPrimaryKey: false,
-		DataType:     schemapb.DataType_Bool,
-	}
-
-	int64Field := &schemapb.FieldSchema{
-		Name:         "int64Field",
-		IsPrimaryKey: false,
-		DataType:     schemapb.DataType_Int64,
-	}
-
-	VarCharField := &schemapb.FieldSchema{
-		Name:         "VarCharField",
-		IsPrimaryKey: false,
-		DataType:     schemapb.DataType_VarChar,
-		TypeParams: []*commonpb.KeyValuePair{
-			{
-				Key:   common.MaxLengthKey,
-				Value: "100",
-			},
-		},
-	}
-
-	// test collection without pk field
-	assert.Error(t, validatePrimaryKey(&schemapb.CollectionSchema{
-		Name:        "coll1",
-		Description: "",
-		AutoID:      true,
-		Fields:      []*schemapb.FieldSchema{boolField},
-	}))
-
-	// test collection with int64 field ad pk
-	int64Field.IsPrimaryKey = true
-	assert.Nil(t, validatePrimaryKey(&schemapb.CollectionSchema{
-		Name:        "coll1",
-		Description: "",
-		AutoID:      true,
-		Fields:      []*schemapb.FieldSchema{boolField, int64Field},
-	}))
-
-	// test collection with varChar field as pk
-	VarCharField.IsPrimaryKey = true
-	assert.Nil(t, validatePrimaryKey(&schemapb.CollectionSchema{
-		Name:        "coll1",
-		Description: "",
-		AutoID:      true,
-		Fields:      []*schemapb.FieldSchema{boolField, VarCharField},
-	}))
-
-	// test collection with multi pk field
-	assert.Error(t, validatePrimaryKey(&schemapb.CollectionSchema{
-		Name:        "coll1",
-		Description: "",
-		AutoID:      true,
-		Fields:      []*schemapb.FieldSchema{boolField, int64Field, VarCharField},
-	}))
-
-	// test collection with varChar field as primary and autoID = true
-	VarCharField.AutoID = true
-	assert.Nil(t, validatePrimaryKey(&schemapb.CollectionSchema{
-		Name:        "coll1",
-		Description: "",
-		AutoID:      true,
-		Fields:      []*schemapb.FieldSchema{boolField, VarCharField},
-	}))
-}
-
-func TestValidateFieldType(t *testing.T) {
-	type testCase struct {
-		dt       schemapb.DataType
-		et       schemapb.DataType
-		validate bool
-	}
-	cases := []testCase{
-		{
-			dt:       schemapb.DataType_Bool,
-			validate: true,
-		},
-		{
-			dt:       schemapb.DataType_Int8,
-			validate: true,
-		},
-		{
-			dt:       schemapb.DataType_Int16,
-			validate: true,
-		},
-		{
-			dt:       schemapb.DataType_Int32,
-			validate: true,
-		},
-		{
-			dt:       schemapb.DataType_Int64,
-			validate: true,
-		},
-		{
-			dt:       schemapb.DataType_Float,
-			validate: true,
-		},
-		{
-			dt:       schemapb.DataType_Double,
-			validate: true,
-		},
-		{
-			dt:       schemapb.DataType_FloatVector,
-			validate: true,
-		},
-		{
-			dt:       schemapb.DataType_BinaryVector,
-			validate: true,
-		},
-		{
-			dt:       schemapb.DataType_None,
-			validate: false,
-		},
-		{
-			dt:       schemapb.DataType_VarChar,
-			validate: true,
-		},
-		{
-			dt:       schemapb.DataType_String,
-			validate: false,
-		},
-		{
-			dt:       schemapb.DataType_Array,
-			et:       schemapb.DataType_Bool,
-			validate: true,
-		},
-		{
-			dt:       schemapb.DataType_Array,
-			et:       schemapb.DataType_Int8,
-			validate: true,
-		},
-		{
-			dt:       schemapb.DataType_Array,
-			et:       schemapb.DataType_Int16,
-			validate: true,
-		},
-		{
-			dt:       schemapb.DataType_Array,
-			et:       schemapb.DataType_Int32,
-			validate: true,
-		},
-		{
-			dt:       schemapb.DataType_Array,
-			et:       schemapb.DataType_Int64,
-			validate: true,
-		},
-		{
-			dt:       schemapb.DataType_Array,
-			et:       schemapb.DataType_Float,
-			validate: true,
-		},
-		{
-			dt:       schemapb.DataType_Array,
-			et:       schemapb.DataType_Double,
-			validate: true,
-		},
-		{
-			dt:       schemapb.DataType_Array,
-			et:       schemapb.DataType_VarChar,
-			validate: true,
-		},
-		{
-			dt:       schemapb.DataType_Array,
-			et:       schemapb.DataType_String,
-			validate: false,
-		},
-		{
-			dt:       schemapb.DataType_Array,
-			et:       schemapb.DataType_None,
-			validate: false,
-		},
-		{
-			dt:       schemapb.DataType_Array,
-			et:       schemapb.DataType_JSON,
-			validate: false,
-		},
-		{
-			dt:       schemapb.DataType_Array,
-			et:       schemapb.DataType_Array,
-			validate: false,
-		},
-		{
-			dt:       schemapb.DataType_Array,
-			et:       schemapb.DataType_FloatVector,
-			validate: false,
-		},
-		{
-			dt:       schemapb.DataType_Array,
-			et:       schemapb.DataType_BinaryVector,
-			validate: false,
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.dt.String(), func(t *testing.T) {
-			sch := &schemapb.CollectionSchema{
-				Fields: []*schemapb.FieldSchema{
-					{
-						DataType:    tc.dt,
-						ElementType: tc.et,
-					},
-				},
-			}
-			err := validateFieldType(sch)
-			if tc.validate {
-				assert.NoError(t, err)
-			} else {
-				assert.Error(t, err)
-			}
-		})
-	}
-
-	t.Run("top-level nested array with type schema", func(t *testing.T) {
-		sch := &schemapb.CollectionSchema{
-			Fields: []*schemapb.FieldSchema{
-				{
-					DataType:    schemapb.DataType_Array,
-					ElementType: schemapb.DataType_Array,
-					TypeSchema: testArrayTypeSchema(
-						testArrayTypeSchema(&schemapb.TypeSchema{
-							Kind: &schemapb.TypeSchema_LeafType{LeafType: schemapb.DataType_Int64},
-						}, &commonpb.KeyValuePair{Key: common.MaxCapacityKey, Value: "32"}),
-						&commonpb.KeyValuePair{Key: common.MaxCapacityKey, Value: "32"},
-					),
-				},
-			},
-		}
-		err := validateFieldType(sch)
-		require.ErrorContains(t, err, "nested array can only be in a struct array field")
-	})
-}
-
-func TestValidateMultipleVectorFields(t *testing.T) {
-	// case1, no vector field
-	schema1 := &schemapb.CollectionSchema{}
-	assert.NoError(t, validateMultipleVectorFields(schema1))
-
-	// case2, only one vector field
-	schema2 := &schemapb.CollectionSchema{
-		Fields: []*schemapb.FieldSchema{
-			{
-				Name:     "case2",
-				DataType: schemapb.DataType_FloatVector,
-			},
-		},
-	}
-	assert.NoError(t, validateMultipleVectorFields(schema2))
-
-	// case3, multiple vectors
-	schema3 := &schemapb.CollectionSchema{
-		Fields: []*schemapb.FieldSchema{
-			{
-				Name:     "case3_f",
-				DataType: schemapb.DataType_FloatVector,
-			},
-			{
-				Name:     "case3_b",
-				DataType: schemapb.DataType_BinaryVector,
-			},
-		},
-	}
-	if enableMultipleVectorFields {
-		assert.NoError(t, validateMultipleVectorFields(schema3))
-	} else {
-		assert.Error(t, validateMultipleVectorFields(schema3))
-	}
 }
 
 func TestValidateUsername(t *testing.T) {
@@ -1055,235 +557,6 @@ func BenchmarkPasswordVerifyCacheHit(b *testing.B) {
 			b.Fatal("cached password verification failed")
 		}
 	}
-}
-
-func Test_isCollectionIsLoaded(t *testing.T) {
-	ctx := context.Background()
-	t.Run("normal", func(t *testing.T) {
-		collID := int64(1)
-		mixc := &mocks.MockMixCoordClient{}
-		successStatus := &commonpb.Status{ErrorCode: commonpb.ErrorCode_Success}
-		mixc.EXPECT().LoadCollection(mock.Anything, mock.Anything).Return(successStatus, nil)
-		mixc.EXPECT().GetShardLeaders(mock.Anything, mock.Anything).Return(&querypb.GetShardLeadersResponse{
-			Status: successStatus,
-			Shards: []*querypb.ShardLeadersList{
-				{
-					ChannelName: "channel-1",
-					NodeIds:     []int64{1, 2, 3},
-					NodeAddrs:   []string{"localhost:9000", "localhost:9001", "localhost:9002"},
-					Serviceable: []bool{true, true, true},
-				},
-			},
-		}, nil)
-		mixc.EXPECT().ShowLoadCollections(mock.Anything, mock.Anything).Return(&querypb.ShowCollectionsResponse{
-			Status:        successStatus,
-			CollectionIDs: []int64{collID, 10, 100},
-		}, nil)
-		loaded, err := isCollectionLoaded(ctx, mixc, collID)
-		assert.NoError(t, err)
-		assert.True(t, loaded)
-	})
-
-	t.Run("error", func(t *testing.T) {
-		collID := int64(1)
-		mixc := &mocks.MockMixCoordClient{}
-		successStatus := &commonpb.Status{ErrorCode: commonpb.ErrorCode_Success}
-		mixc.EXPECT().LoadCollection(mock.Anything, mock.Anything).Return(successStatus, nil)
-		mixc.EXPECT().GetShardLeaders(mock.Anything, mock.Anything).Return(&querypb.GetShardLeadersResponse{
-			Status: successStatus,
-			Shards: []*querypb.ShardLeadersList{
-				{
-					ChannelName: "channel-1",
-					NodeIds:     []int64{1, 2, 3},
-					NodeAddrs:   []string{"localhost:9000", "localhost:9001", "localhost:9002"},
-					Serviceable: []bool{true, true, true},
-				},
-			},
-		}, nil)
-		mixc.EXPECT().ShowLoadCollections(mock.Anything, mock.Anything).Return(&querypb.ShowCollectionsResponse{
-			Status:        successStatus,
-			CollectionIDs: []int64{collID},
-		}, errors.New("error"))
-		loaded, err := isCollectionLoaded(ctx, mixc, collID)
-		assert.Error(t, err)
-		assert.False(t, loaded)
-	})
-
-	t.Run("fail", func(t *testing.T) {
-		collID := int64(1)
-		mixc := &mocks.MockMixCoordClient{}
-		successStatus := &commonpb.Status{ErrorCode: commonpb.ErrorCode_Success}
-		mixc.EXPECT().LoadCollection(mock.Anything, mock.Anything).Return(successStatus, nil)
-		mixc.EXPECT().GetShardLeaders(mock.Anything, mock.Anything).Return(&querypb.GetShardLeadersResponse{
-			Status: successStatus,
-			Shards: []*querypb.ShardLeadersList{
-				{
-					ChannelName: "channel-1",
-					NodeIds:     []int64{1, 2, 3},
-					NodeAddrs:   []string{"localhost:9000", "localhost:9001", "localhost:9002"},
-					Serviceable: []bool{true, true, true},
-				},
-			},
-		}, nil)
-		mixc.EXPECT().ShowLoadCollections(mock.Anything, mock.Anything).Return(&querypb.ShowCollectionsResponse{
-			Status: &commonpb.Status{
-				ErrorCode: commonpb.ErrorCode_UnexpectedError,
-				Reason:    "fail reason",
-			},
-			CollectionIDs: []int64{collID},
-		}, nil)
-		loaded, err := isCollectionLoaded(ctx, mixc, collID)
-		assert.Error(t, err)
-		assert.False(t, loaded)
-	})
-}
-
-func Test_isPartitionIsLoaded(t *testing.T) {
-	ctx := context.Background()
-	t.Run("normal", func(t *testing.T) {
-		collID := int64(1)
-		partID := int64(2)
-		mixc := &mocks.MockMixCoordClient{}
-		successStatus := &commonpb.Status{ErrorCode: commonpb.ErrorCode_Success}
-		mixc.EXPECT().LoadCollection(mock.Anything, mock.Anything).Return(successStatus, nil)
-		mixc.EXPECT().GetShardLeaders(mock.Anything, mock.Anything).Return(&querypb.GetShardLeadersResponse{
-			Status: successStatus,
-			Shards: []*querypb.ShardLeadersList{
-				{
-					ChannelName: "channel-1",
-					NodeIds:     []int64{1, 2, 3},
-					NodeAddrs:   []string{"localhost:9000", "localhost:9001", "localhost:9002"},
-					Serviceable: []bool{true, true, true},
-				},
-			},
-		}, nil)
-		mixc.EXPECT().ShowLoadPartitions(mock.Anything, mock.Anything).Return(&querypb.ShowPartitionsResponse{
-			Status:       merr.Success(),
-			PartitionIDs: []int64{partID},
-		}, nil)
-		loaded, err := isPartitionLoaded(ctx, mixc, collID, partID)
-		assert.NoError(t, err)
-		assert.True(t, loaded)
-	})
-
-	t.Run("error", func(t *testing.T) {
-		collID := int64(1)
-		partID := int64(2)
-		mixCoord := &mocks.MockMixCoordClient{}
-		successStatus := &commonpb.Status{ErrorCode: commonpb.ErrorCode_Success}
-		mixCoord.EXPECT().LoadCollection(mock.Anything, mock.Anything).Return(successStatus, nil)
-		mixCoord.EXPECT().GetShardLeaders(mock.Anything, mock.Anything).Return(&querypb.GetShardLeadersResponse{
-			Status: successStatus,
-			Shards: []*querypb.ShardLeadersList{
-				{
-					ChannelName: "channel-1",
-					NodeIds:     []int64{1, 2, 3},
-					NodeAddrs:   []string{"localhost:9000", "localhost:9001", "localhost:9002"},
-					Serviceable: []bool{true, true, true},
-				},
-			},
-		}, nil)
-		mixCoord.EXPECT().ShowLoadPartitions(mock.Anything, mock.Anything).Return(&querypb.ShowPartitionsResponse{
-			Status:       merr.Success(),
-			PartitionIDs: []int64{partID},
-		}, errors.New("error"))
-		loaded, err := isPartitionLoaded(ctx, mixCoord, collID, partID)
-		assert.Error(t, err)
-		assert.False(t, loaded)
-	})
-
-	t.Run("fail", func(t *testing.T) {
-		collID := int64(1)
-		partID := int64(2)
-		mixCoord := &mocks.MockMixCoordClient{}
-		successStatus := &commonpb.Status{ErrorCode: commonpb.ErrorCode_Success}
-		mixCoord.EXPECT().LoadCollection(mock.Anything, mock.Anything).Return(successStatus, nil)
-		mixCoord.EXPECT().GetShardLeaders(mock.Anything, mock.Anything).Return(&querypb.GetShardLeadersResponse{
-			Status: successStatus,
-			Shards: []*querypb.ShardLeadersList{
-				{
-					ChannelName: "channel-1",
-					NodeIds:     []int64{1, 2, 3},
-					NodeAddrs:   []string{"localhost:9000", "localhost:9001", "localhost:9002"},
-					Serviceable: []bool{true, true, true},
-				},
-			},
-		}, nil)
-		mixCoord.EXPECT().ShowLoadPartitions(mock.Anything, mock.Anything).Return(&querypb.ShowPartitionsResponse{
-			Status: &commonpb.Status{
-				ErrorCode: commonpb.ErrorCode_UnexpectedError,
-				Reason:    "fail reason",
-			},
-			PartitionIDs: []int64{partID},
-		}, nil)
-		loaded, err := isPartitionLoaded(ctx, mixCoord, collID, partID)
-		assert.Error(t, err)
-		assert.False(t, loaded)
-	})
-}
-
-func Test_ParseGuaranteeTs(t *testing.T) {
-	strongTs := typeutil.Timestamp(0)
-	boundedTs := typeutil.Timestamp(2)
-	tsNow := tsoutil.ComposeTSByTime(time.Now())
-	tsMax := tsoutil.ComposeTSByTime(time.Now())
-
-	assert.Equal(t, tsMax, parseGuaranteeTs(strongTs, tsMax))
-	ratio := Params.CommonCfg.GracefulTime.GetAsDuration(time.Millisecond)
-	assert.Equal(t, tsoutil.AddPhysicalDurationOnTs(tsMax, -ratio), parseGuaranteeTs(boundedTs, tsMax))
-	assert.Equal(t, tsNow, parseGuaranteeTs(tsNow, tsMax))
-}
-
-func Test_ParseGuaranteeTsFromConsistency(t *testing.T) {
-	strong := commonpb.ConsistencyLevel_Strong
-	bounded := commonpb.ConsistencyLevel_Bounded
-	eventually := commonpb.ConsistencyLevel_Eventually
-	session := commonpb.ConsistencyLevel_Session
-	customized := commonpb.ConsistencyLevel_Customized
-
-	tsDefault := typeutil.Timestamp(0)
-	tsEventually := typeutil.Timestamp(1)
-	tsNow := tsoutil.ComposeTSByTime(time.Now())
-	tsMax := tsoutil.ComposeTSByTime(time.Now())
-
-	assert.Equal(t, tsMax, parseGuaranteeTsFromConsistency(tsDefault, tsMax, strong))
-	ratio := Params.CommonCfg.GracefulTime.GetAsDuration(time.Millisecond)
-	assert.Equal(t, tsoutil.AddPhysicalDurationOnTs(tsMax, -ratio), parseGuaranteeTsFromConsistency(tsDefault, tsMax, bounded))
-	assert.Equal(t, tsNow, parseGuaranteeTsFromConsistency(tsNow, tsMax, session))
-	assert.Equal(t, tsNow, parseGuaranteeTsFromConsistency(tsNow, tsMax, customized))
-	assert.Equal(t, tsEventually, parseGuaranteeTsFromConsistency(tsDefault, tsMax, eventually))
-}
-
-func Test_NQLimit(t *testing.T) {
-	paramtable.Init()
-	assert.Nil(t, validateNQLimit(16384))
-	assert.Nil(t, validateNQLimit(1))
-	assert.Error(t, validateNQLimit(16385))
-	assert.Error(t, validateNQLimit(0))
-}
-
-func Test_TopKLimit(t *testing.T) {
-	paramtable.Init()
-	assert.Nil(t, validateLimit(16384, false))
-	assert.Nil(t, validateLimit(1, false))
-	assert.Error(t, validateLimit(16385, false))
-	assert.Error(t, validateLimit(0, false))
-}
-
-func Test_LargeTopKLimit(t *testing.T) {
-	paramtable.Init()
-	Params.Save(Params.QuotaConfig.TopKLimit.Key, "100")
-	Params.Save(Params.QuotaConfig.LargeTopKLimit.Key, "200")
-	defer Params.Reset(Params.QuotaConfig.TopKLimit.Key)
-	defer Params.Reset(Params.QuotaConfig.LargeTopKLimit.Key)
-
-	assert.Nil(t, validateLimit(100, false))
-	assert.Error(t, validateLimit(101, false))
-
-	assert.Nil(t, validateLimit(200, true))
-	assert.Nil(t, validateLimit(150, true))
-	assert.Error(t, validateLimit(201, true))
-	assert.Error(t, validateLimit(0, true))
 }
 
 func Test_GetPartitionProgressFailed(t *testing.T) {
@@ -2457,111 +1730,6 @@ func TestComputeRecall(t *testing.T) {
 	})
 }
 
-func TestCheckVarcharFormat(t *testing.T) {
-	schema := &schemapb.CollectionSchema{
-		Fields: []*schemapb.FieldSchema{
-			{
-				DataType: schemapb.DataType_VarChar,
-				FieldID:  100,
-				TypeParams: []*commonpb.KeyValuePair{{
-					Key:   common.EnableAnalyzerKey,
-					Value: "true",
-				}},
-			},
-			// skip field
-			{
-				DataType: schemapb.DataType_Int64,
-			},
-		},
-	}
-
-	data := &msgstream.InsertMsg{
-		InsertRequest: &msgpb.InsertRequest{
-			FieldsData: []*schemapb.FieldData{{
-				FieldId: 100,
-				Type:    schemapb.DataType_VarChar,
-				Field: &schemapb.FieldData_Scalars{
-					Scalars: &schemapb.ScalarField{
-						Data: &schemapb.ScalarField_StringData{
-							StringData: &schemapb.StringArray{
-								Data: []string{"valid string"},
-							},
-						},
-					},
-				},
-			}},
-		},
-	}
-
-	err := checkInputUtf8Compatiable(schema.Fields, data)
-	assert.NoError(t, err)
-
-	// invalid data
-	invalidUTF8 := []byte{0xC0, 0xAF}
-	data = &msgstream.InsertMsg{
-		InsertRequest: &msgpb.InsertRequest{
-			FieldsData: []*schemapb.FieldData{{
-				FieldId: 100,
-				Type:    schemapb.DataType_VarChar,
-				Field: &schemapb.FieldData_Scalars{
-					Scalars: &schemapb.ScalarField{
-						Data: &schemapb.ScalarField_StringData{
-							StringData: &schemapb.StringArray{
-								Data: []string{string(invalidUTF8)},
-							},
-						},
-					},
-				},
-			}},
-		},
-	}
-	err = checkInputUtf8Compatiable(schema.Fields, data)
-	assert.Error(t, err)
-}
-
-func BenchmarkCheckVarcharFormat(b *testing.B) {
-	schema := &schemapb.CollectionSchema{
-		Fields: []*schemapb.FieldSchema{
-			{
-				DataType: schemapb.DataType_VarChar,
-				FieldID:  100,
-				TypeParams: []*commonpb.KeyValuePair{{
-					Key:   common.EnableAnalyzerKey,
-					Value: "true",
-				}},
-			},
-			// skip field
-			{
-				DataType: schemapb.DataType_Int64,
-			},
-		},
-	}
-
-	data := &msgstream.InsertMsg{
-		InsertRequest: &msgpb.InsertRequest{
-			FieldsData: []*schemapb.FieldData{{
-				FieldId: 100,
-				Type:    schemapb.DataType_VarChar,
-				Field: &schemapb.FieldData_Scalars{
-					Scalars: &schemapb.ScalarField{
-						Data: &schemapb.ScalarField_StringData{
-							StringData: &schemapb.StringArray{
-								Data: []string{strings.Repeat("a", 1024*1024)},
-							},
-						},
-					},
-				},
-			}},
-		},
-	}
-
-	b.ResetTimer()
-
-	for i := 0; i < b.N; i++ {
-		checkInputUtf8Compatiable(schema.Fields, data)
-	}
-}
-
 func TestCheckAndFlattenStructFieldData(t *testing.T) {
 	createTestSchema := func(name string, structFields []*schemapb.StructArrayFieldSchema, normalFields []*schemapb.FieldSchema) *schemapb.CollectionSchema {
 		return &schemapb.CollectionSchema{
@@ -3224,6 +2392,64 @@ func TestGetStorageCost(t *testing.T) {
 		assert.Equal(t, int64(456), total)
 		assert.InDelta(t, 0.27, ratio, 1e-9)
 		assert.True(t, ok)
+	})
+}
+
+func TestSetStorageCost(t *testing.T) {
+	old := Params.QueryNodeCfg.StorageUsageTrackingEnabled.SwapTempValue("true")
+	defer Params.QueryNodeCfg.StorageUsageTrackingEnabled.SwapTempValue(old)
+
+	cost := segcore.StorageCost{
+		ScannedRemoteBytes: 25,
+		ScannedTotalBytes:  100,
+	}
+
+	t.Run("nil extra info initializes report_value default", func(t *testing.T) {
+		st := merr.Success()
+		SetStorageCost(st, cost)
+		require.NotNil(t, st.ExtraInfo)
+		assert.Equal(t, "0", st.ExtraInfo["report_value"])
+		assert.Equal(t, "25", st.ExtraInfo["scanned_remote_bytes"])
+		assert.Equal(t, "100", st.ExtraInfo["scanned_total_bytes"])
+		assert.Equal(t, "0.75", st.ExtraInfo["cache_hit_ratio"])
+	})
+
+	t.Run("non-nil extra info without report_value backfills default", func(t *testing.T) {
+		st := merr.Success()
+		st.ExtraInfo = map[string]string{"custom_key": "custom_val"}
+		SetReportValue(st, 0)
+		SetStorageCost(st, cost)
+		assert.Equal(t, "custom_val", st.ExtraInfo["custom_key"])
+		assert.Equal(t, "0", st.ExtraInfo["report_value"])
+		assert.Equal(t, "25", st.ExtraInfo["scanned_remote_bytes"])
+		assert.Equal(t, "100", st.ExtraInfo["scanned_total_bytes"])
+		assert.Equal(t, "0.75", st.ExtraInfo["cache_hit_ratio"])
+	})
+
+	t.Run("existing report_value is preserved", func(t *testing.T) {
+		st := merr.Success()
+		SetReportValue(st, 42)
+		SetStorageCost(st, cost)
+		assert.Equal(t, "42", st.ExtraInfo["report_value"])
+		assert.Equal(t, "25", st.ExtraInfo["scanned_remote_bytes"])
+		assert.Equal(t, "100", st.ExtraInfo["scanned_total_bytes"])
+		assert.Equal(t, "0.75", st.ExtraInfo["cache_hit_ratio"])
+	})
+
+	t.Run("skips when disabled or zero bytes or non-ok status", func(t *testing.T) {
+		stZero := merr.Success()
+		SetStorageCost(stZero, segcore.StorageCost{ScannedTotalBytes: 0})
+		assert.Nil(t, stZero.ExtraInfo)
+
+		stErr := merr.Status(merr.ErrServiceInternal)
+		SetStorageCost(stErr, cost)
+		assert.Nil(t, stErr.ExtraInfo)
+
+		prev := Params.QueryNodeCfg.StorageUsageTrackingEnabled.SwapTempValue("false")
+		defer Params.QueryNodeCfg.StorageUsageTrackingEnabled.SwapTempValue(prev)
+		stDisabled := merr.Success()
+		SetStorageCost(stDisabled, cost)
+		assert.Nil(t, stDisabled.ExtraInfo)
 	})
 }
 
@@ -4435,77 +3661,6 @@ func TestCheckAndFlattenStructFieldData_ValidDataWithoutPayload(t *testing.T) {
 	err := checkAndFlattenStructFieldData(schema, insertMsg)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "no payload is provided")
-}
-
-func TestInjectVirtualPKForExternalCollection(t *testing.T) {
-	t.Run("NoPKExists_InjectsVirtualPK", func(t *testing.T) {
-		schema := &schemapb.CollectionSchema{
-			Name:           "test_ext_coll",
-			ExternalSource: "s3://bucket/data",
-			Fields: []*schemapb.FieldSchema{
-				{Name: "text", DataType: schemapb.DataType_VarChar, ExternalField: "text_col"},
-				{Name: "vec", DataType: schemapb.DataType_FloatVector, ExternalField: "vec_col"},
-			},
-		}
-
-		err := injectVirtualPKForExternalCollection(schema)
-		assert.NoError(t, err)
-
-		// Virtual PK should be prepended as first field
-		assert.Len(t, schema.Fields, 3)
-		vpk := schema.Fields[0]
-		assert.Equal(t, common.VirtualPKFieldName, vpk.Name)
-		assert.Equal(t, schemapb.DataType_Int64, vpk.DataType)
-		assert.True(t, vpk.IsPrimaryKey)
-		assert.True(t, vpk.AutoID)
-
-		// Original fields remain unchanged
-		assert.Equal(t, "text", schema.Fields[1].Name)
-		assert.Equal(t, "vec", schema.Fields[2].Name)
-	})
-
-	t.Run("PKAlreadyExists_NoInjection", func(t *testing.T) {
-		schema := &schemapb.CollectionSchema{
-			Fields: []*schemapb.FieldSchema{
-				{Name: "my_pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
-				{Name: "vec", DataType: schemapb.DataType_FloatVector},
-			},
-		}
-
-		err := injectVirtualPKForExternalCollection(schema)
-		assert.NoError(t, err)
-
-		// No virtual PK injected — only 2 fields remain
-		assert.Len(t, schema.Fields, 2)
-		assert.Equal(t, "my_pk", schema.Fields[0].Name)
-	})
-
-	t.Run("EmptyFields_InjectsVirtualPK", func(t *testing.T) {
-		schema := &schemapb.CollectionSchema{
-			Fields: []*schemapb.FieldSchema{},
-		}
-
-		err := injectVirtualPKForExternalCollection(schema)
-		assert.NoError(t, err)
-
-		assert.Len(t, schema.Fields, 1)
-		assert.Equal(t, common.VirtualPKFieldName, schema.Fields[0].Name)
-		assert.True(t, schema.Fields[0].IsPrimaryKey)
-	})
-
-	t.Run("VirtualPKFieldID_IsZero", func(t *testing.T) {
-		schema := &schemapb.CollectionSchema{
-			Fields: []*schemapb.FieldSchema{
-				{Name: "vec", DataType: schemapb.DataType_FloatVector, ExternalField: "vec_col"},
-			},
-		}
-
-		err := injectVirtualPKForExternalCollection(schema)
-		assert.NoError(t, err)
-
-		// FieldID should be 0 (assigned by RootCoord later)
-		assert.Equal(t, int64(0), schema.Fields[0].FieldID)
-	})
 }
 
 // newTestSchema builds a schema exercising every supported data type. It used

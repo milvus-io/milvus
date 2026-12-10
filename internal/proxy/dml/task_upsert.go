@@ -316,7 +316,6 @@ func retrieveByPKsOnce(ctx context.Context, queryRunner taskmodel.QueryRunner, t
 		OutputFields:          outputFields,
 		UseDefaultConsistency: false,
 		GuaranteeTimestamp:    0,
-		Namespace:             t.req.Namespace,
 	}
 	pkField, err := typeutil.GetPrimaryFieldSchema(t.schema.CollectionSchema)
 	if err != nil {
@@ -347,7 +346,6 @@ func retrieveByPKsOnce(ctx context.Context, queryRunner taskmodel.QueryRunner, t
 	}
 
 	plan := planparserv2.CreateRequeryPlan(pkField, ids)
-	plan.Namespace = dql.NamespaceForPlan(t.schema.CollectionSchema, t.req.Namespace)
 	qt := dql.NewQueryTask(t.ctx, t.node, queryReq, plan, &internalpb.RetrieveRequest{
 		Base: commonpbutil.NewMsgBase(
 			commonpbutil.WithMsgType(commonpb.MsgType_Retrieve),
@@ -1985,11 +1983,6 @@ func (it *UpsertTask) insertPreExecute(ctx context.Context) error {
 		}
 	}
 
-	err = addNamespaceData(it.schema.CollectionSchema, it.upsertMsg.InsertMsg)
-	if err != nil {
-		return err
-	}
-
 	if err = checkAndFlattenStructFieldData(it.schema.CollectionSchema, it.upsertMsg.InsertMsg); err != nil {
 		return err
 	}
@@ -2194,6 +2187,9 @@ func (it *UpsertTask) PreExecute(ctx context.Context) error {
 	}
 	it.schema = schema
 	it.schemaVersion = schema.Version
+	if err := common.CheckNamespaceUnsupported(it.req.Namespace); err != nil {
+		return err
+	}
 	if err := dql.ValidateTextStorageV3Enabled(schema.CollectionSchema); err != nil {
 		return err
 	}
@@ -2214,14 +2210,6 @@ func (it *UpsertTask) PreExecute(ctx context.Context) error {
 		return err
 	}
 	recordUpsertFeatures(it.req)
-
-	partitionName, namespaceAsPartition, err := resolveNamespacePartitionName(schema.CollectionSchema, it.req.Namespace, it.req.GetPartitionName())
-	if err != nil {
-		return err
-	}
-	if namespaceAsPartition {
-		it.req.PartitionName = partitionName
-	}
 
 	it.partitionKeyMode = schema.IsPartitionKeyCollection()
 	if it.partitionKeyMode {
@@ -2271,7 +2259,6 @@ func (it *UpsertTask) PreExecute(ctx context.Context) error {
 				NumRows:        uint64(it.req.NumRows),
 				Version:        msgpb.InsertDataVersion_ColumnBased,
 				DbName:         canonicalDBName,
-				Namespace:      it.req.Namespace,
 			},
 		},
 		DeleteMsg: &msgstream.DeleteMsg{

@@ -155,37 +155,6 @@ func (hc *handlerClientImpl) GetSalvageCheckpoint(ctx context.Context, pchannel 
 	return cps.([]*wal.ReplicateCheckpoint), nil
 }
 
-// PrepareReleaseManualFlushIfLocal appends a normal ManualFlush and prepares local growing-source retention if the WAL is local.
-func (hc *handlerClientImpl) PrepareReleaseManualFlushIfLocal(ctx context.Context, collectionID int64, vchannel string, releaseSegmentIDs []int64) (bool, error) {
-	if !hc.lifetime.Add(typeutil.LifetimeStateWorking) {
-		return false, ErrClientClosed
-	}
-	defer hc.lifetime.Done()
-
-	pchannel := funcutil.ToPhysicalChannel(vchannel)
-	assign := hc.watcher.Get(ctx, pchannel)
-	for assign == nil {
-		if err := hc.watcher.Watch(ctx, pchannel, nil); err != nil {
-			return false, err
-		}
-		assign = hc.watcher.Get(ctx, pchannel)
-	}
-
-	w, err := registry.GetLocalAvailableWAL(assign.Channel)
-	if err != nil {
-		return false, err
-	}
-	if w.Channel().AccessMode != types.AccessModeRW {
-		return false, ErrReadOnlyWAL
-	}
-
-	preparer, err := registry.GetLocalReleaseManualFlushPreparer()
-	if err != nil {
-		return false, err
-	}
-	return preparer.PrepareReleaseManualFlush(ctx, assign.Channel, collectionID, vchannel, releaseSegmentIDs)
-}
-
 // GetWALMetricsIfLocal gets the metrics of the local wal.
 func (hc *handlerClientImpl) GetWALMetricsIfLocal(ctx context.Context) (*types.StreamingNodeMetrics, error) {
 	if !hc.lifetime.Add(typeutil.LifetimeStateWorking) {
@@ -344,7 +313,10 @@ func (hc *handlerClientImpl) createHandlerAfterStreamingNodeReady(ctx context.Co
 
 			// Check if the error is permanent failure until new assignment.
 			if assign != nil && isPermanentFailureUntilNewAssignment(err) {
-				reportErr := hc.rebalanceTrigger.ReportAssignmentError(ctx, assign.Channel, err)
+				// A control-plane hint must not block discovery of the next writer.
+				reportCtx, cancel := context.WithTimeout(ctx, backoff.InitialInterval)
+				reportErr := hc.rebalanceTrigger.ReportAssignmentError(reportCtx, assign.Channel, err)
+				cancel()
 				logger.Info(ctx, "report assignment error", mlog.NamedError("assignmentError", err), mlog.Err(reportErr))
 			}
 		} else {
@@ -401,10 +373,8 @@ func (hc *handlerClientImpl) waitForNextBackoff(ctx context.Context, pchannel st
 // Close closes the handler client.
 func (hc *handlerClientImpl) Close() {
 	hc.lifetime.SetState(typeutil.LifetimeStateStopped)
-	// Owners close resumable clients before joining physical stream acquisition.
-	hc.lifetime.Wait()
-
 	hc.watcher.Close()
+	hc.lifetime.Wait()
 	hc.service.Close()
 	hc.rb.Close()
 }

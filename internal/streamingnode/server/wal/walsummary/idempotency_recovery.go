@@ -60,6 +60,12 @@ func (m *Manager) ReadIdempotencyRecovery(ctx context.Context, config idempotenc
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	m.mu.Lock()
+	terminalErr := m.terminalErr
+	m.mu.Unlock()
+	if terminalErr != nil {
+		return nil, terminalErr
+	}
 	if config.MaxSize <= 0 {
 		return nil, nil
 	}
@@ -176,6 +182,12 @@ func (m *Manager) ReadIdempotencyRecovery(ctx context.Context, config idempotenc
 			}
 			legacy.Records = append(legacy.Records, section.Records...)
 		}
+	}
+	m.mu.Lock()
+	terminalErr = m.terminalErr
+	m.mu.Unlock()
+	if terminalErr != nil {
+		return nil, terminalErr
 	}
 	return out, nil
 }

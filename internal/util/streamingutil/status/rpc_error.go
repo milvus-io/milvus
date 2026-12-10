@@ -13,6 +13,7 @@ import (
 )
 
 var streamingErrorToGRPCStatus = map[streamingpb.StreamingCode]codes.Code{
+	streamingpb.StreamingCode_STREAMING_CODE_HANDOFF_FORCED:            codes.FailedPrecondition,
 	streamingpb.StreamingCode_STREAMING_CODE_OK:                        codes.OK,
 	streamingpb.StreamingCode_STREAMING_CODE_CHANNEL_NOT_EXIST:         codes.FailedPrecondition,
 	streamingpb.StreamingCode_STREAMING_CODE_CHANNEL_FENCED:            codes.FailedPrecondition,

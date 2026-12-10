@@ -4,15 +4,12 @@ import (
 	"context"
 
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
-	"github.com/milvus-io/milvus/internal/querynodev2/tasks"
 	"github.com/milvus-io/milvus/internal/util/segcore"
+	"github.com/milvus-io/milvus/internal/views/execution"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 )
 
-// TODO(#40451): replace the legacy QueryNode SearchTask/QueryTask execution and
-// reduce adapters below with a shared QueryView execution layer over segcore
-// handles, preserving QueryView-owned MVCC checks and handle lifetimes.
 type SearchTaskRunner interface {
 	Search(ctx context.Context, collection *segcore.CCollection, selected []segcore.CSegment, req *querypb.SearchRequest, serverID int64) (*internalpb.SearchResults, error)
 }
@@ -28,11 +25,11 @@ func (searchTaskRunner) Search(ctx context.Context, collection *segcore.CCollect
 	if err != nil {
 		return nil, err
 	}
-	task := tasks.NewSearchTask(ctx, qnCollection, nil, req, serverID)
-	if err := task.ExecuteOnSegments(qnSegments); err != nil {
+	search := execution.NewSearch(ctx, qnCollection, req, serverID)
+	if err := search.Execute(nil, qnSegments); err != nil {
 		return nil, err
 	}
-	return task.SearchResult(), nil
+	return search.SearchResult(), nil
 }
 
 type queryTaskRunner struct{}
@@ -42,14 +39,14 @@ func (queryTaskRunner) Query(ctx context.Context, collection *segcore.CCollectio
 	if err != nil {
 		return nil, err
 	}
-	task := tasks.NewQueryTask(ctx, qnCollection, nil, req)
-	if err := task.PreExecute(); err != nil {
+	query := execution.NewQuery(ctx, qnCollection, req, false)
+	if err := query.Prepare(); err != nil {
 		return nil, err
 	}
-	if err := task.ExecuteOnSegments(qnSegments); err != nil {
+	if err := query.Execute(nil, qnSegments); err != nil {
 		return nil, err
 	}
-	return task.Result(), nil
+	return query.Result(), nil
 }
 
 func buildGrowingSearchTaskInputs(collection *segcore.CCollection, selected []segcore.CSegment, req *querypb.SearchRequest) (*segments.Collection, []segments.Segment, error) {

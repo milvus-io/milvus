@@ -466,6 +466,7 @@ TEST_P(GrowingManifestLoadTest, LoadStorageV3ManifestCapsRowsAtCheckpoint) {
     load_info.set_partitionid(2);
     load_info.set_segmentid(3);
     load_info.set_storageversion(STORAGE_V3);
+    load_info.set_priority(proto::common::LoadPriority::LOW);
     load_info.set_num_of_rows(checkpoint_rows);
     load_info.set_manifest_path(test_data.ManifestPathJson());
     load_info.set_insert_channel("by-dev-rootcoord-dml_0_1v0");
@@ -489,10 +490,30 @@ TEST_P(GrowingManifestLoadTest, LoadStorageV3ManifestCapsRowsAtCheckpoint) {
         auto& admission = storage::LoadAdmissionController::GetInstance();
         admission.SetCapacitySlots(1);
         auto lease = folly::coro::blockingWait(admission.AcquireAsync(
-            {0, 1}, storage::LoadAdmissionPriority::High));
+            {0, 1}, storage::LoadSchedulingPriority::High));
         auto load = std::async(std::launch::async,
                                [&] { segment->Load(trace_ctx, nullptr); });
-        EXPECT_EQ(load.wait_for(std::chrono::milliseconds(100)),
+        auto release_lease = folly::makeGuard([&] { lease.Release(); });
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        double pending_low = 0;
+        double pending_high = 0;
+        do {
+            admission.UpdateMetrics();
+            pending_low =
+                milvus::monitor::internal_load_admission_pending_requests_low
+                    .Value();
+            pending_high =
+                milvus::monitor::internal_load_admission_pending_requests_high
+                    .Value();
+            if (pending_low + pending_high > 0) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        } while (std::chrono::steady_clock::now() < deadline);
+        EXPECT_GT(pending_low, 0);
+        EXPECT_EQ(pending_high, 0);
+        EXPECT_EQ(load.wait_for(std::chrono::milliseconds(0)),
                   std::future_status::timeout);
         lease.Release();
         load.get();
@@ -891,6 +912,41 @@ TEST(Growing, InsertRejectsTruncatedGeometryBeforeWritingSegmentData) {
             ->mutable_data()
             ->RemoveLast();
     });
+}
+
+TEST(Growing, ReopenFillsMissingGeometryWithWkb) {
+    auto schema = std::make_shared<Schema>();
+    schema->set_schema_version(1);
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    auto segment = CreateGrowingSegment(schema, empty_index_meta);
+    constexpr int64_t rows = 2;
+    auto data = DataGen(schema, rows);
+    auto offset = segment->PreInsert(rows);
+    segment->Insert(offset,
+                    rows,
+                    data.row_ids_.data(),
+                    data.timestamps_.data(),
+                    data.SharedRaw());
+
+    auto next = std::make_shared<Schema>(*schema);
+    next->set_schema_version(2);
+    DefaultValueType value;
+    // Little-endian ISO WKB for MULTIPOINT Z EMPTY.
+    const std::string expected("\x01\xec\x03\x00\x00\x00\x00\x00\x00", 9);
+    value.set_bytes_data(expected);
+    auto geo =
+        next->AddDebugFieldWithDefaultValue("geo", DataType::GEOMETRY, value);
+    segment->Reopen(next);
+
+    const int64_t offsets[] = {0, 1};
+    auto result = segment->bulk_subscript(nullptr, geo, offsets, rows);
+    const auto& geometries = result->scalars().geometry_data().data();
+    ASSERT_EQ(geometries.size(), rows);
+    for (int i = 0; i < rows; ++i) {
+        EXPECT_TRUE(GetFieldDataRowValidData(*result).Get(i));
+        EXPECT_EQ(geometries[i], expected);
+    }
 }
 
 TEST(Growing, MissingStructElementOffsetsReturnsEmptyForOldRows) {

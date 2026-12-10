@@ -413,8 +413,7 @@ message ShardLeadersList {  // All leaders of all replicas of one shard
     // serve the collection. A replica that is not query-visible yet is
     // filtered out before this list is built, so a group still coming up
     // simply does not appear -- absence here does not mean the group holds no
-    // replica. Ask GetShardLeaderReadinessByResourceGroup for that; it
-    // separates "shards without a leader" from "no replica in this group".
+    // replica.
     repeated string resource_groups = 5;
 }
 

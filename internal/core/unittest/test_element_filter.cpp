@@ -4564,10 +4564,18 @@ inline void
 LoadElementHnswIndex(SegmentSealed* segment,
                      FieldId vec_fid,
                      const std::vector<float>& flat_data) {
-    auto indexing = GenVecIndexing(kElemN * kElemArrayLen,
-                                   kElemDim,
-                                   flat_data.data(),
-                                   knowhere::IndexEnum::INDEX_HNSW);
+    // Build with one thread. The target is a far outlier, and a concurrent
+    // HNSW build can prune every edge that points to it. The target is then
+    // unreachable from the entry point and no search returns it (#56383).
+    auto build_conf = knowhere::Json{{knowhere::indexparam::NLIST, "1024"},
+                                     {knowhere::meta::DEVICE_ID, 0},
+                                     {knowhere::meta::NUM_BUILD_THREAD, "1"}};
+    auto indexing = BuildTestVectorIndex<float>(kElemN * kElemArrayLen,
+                                                kElemDim,
+                                                flat_data.data(),
+                                                knowhere::IndexEnum::INDEX_HNSW,
+                                                knowhere::metric::L2,
+                                                std::move(build_conf));
     LoadIndexInfo load_index_info{};
     load_index_info.field_id = vec_fid.get();
     SetTestIndexMetadata(
@@ -5631,10 +5639,14 @@ CreateElementNullableSealed(const ElementNullableSchema& s,
     // Keep one file per cell; the default target merges them into one chunk.
     const auto cell_target =
         segcore::storagev2translator::GetCellTargetSizeBytes();
+    auto restore_cell_target = folly::makeGuard([cell_target] {
+        segcore::storagev2translator::SetCellTargetSizeBytes(cell_target);
+    });
     segcore::storagev2translator::SetCellTargetSizeBytes(1);
     milvus::tracer::TraceContext trace_ctx;
     segment->Load(trace_ctx, nullptr);
-    segcore::storagev2translator::SetCellTargetSizeBytes(cell_target);
+    // Lazy columns must pick their cell size before restoring the test setting.
+    segment->num_chunk(s.vec);
     return segment;
 }
 
@@ -6119,10 +6131,14 @@ CreateElementNullableFilterSealed(const ElementNullableFilterSchema& s,
     segment->SetLoadInfo(load_info);
     const auto cell_target =
         segcore::storagev2translator::GetCellTargetSizeBytes();
+    auto restore_cell_target = folly::makeGuard([cell_target] {
+        segcore::storagev2translator::SetCellTargetSizeBytes(cell_target);
+    });
     segcore::storagev2translator::SetCellTargetSizeBytes(1);
     milvus::tracer::TraceContext trace_ctx;
     segment->Load(trace_ctx, nullptr);
-    segcore::storagev2translator::SetCellTargetSizeBytes(cell_target);
+    // Lazy columns must pick their cell size before restoring the test setting.
+    segment->num_chunk(s.vec);
     return segment;
 }
 

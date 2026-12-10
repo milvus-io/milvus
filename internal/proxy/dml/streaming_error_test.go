@@ -113,7 +113,7 @@ func TestMutationTasksReportWriteOutcomeUnknown(t *testing.T) {
 			var st *commonpb.Status
 			switch operation {
 			case "insert":
-				patch := mockey.Mock(repackInsertDataForStreamingService).Return(newStreamingErrorTestMessages("insert-v1", "insert-v2"), nil).Build()
+				patch := mockey.Mock(repackInsertMessages).Return(newStreamingErrorTestMessages("insert-v1", "insert-v2"), nil).Build()
 				defer patch.UnPatch()
 				task := &InsertTask{
 					ctx: context.Background(), vChannels: []string{"test-vchannel"},
@@ -123,7 +123,7 @@ func TestMutationTasksReportWriteOutcomeUnknown(t *testing.T) {
 				require.NoError(t, task.Execute(context.Background()))
 				st = task.result.Status
 			case "delete":
-				patch := mockey.Mock(repackDeleteMsgByHash).Return(map[uint32][]*msgstream.DeleteMsg{0: {{DeleteRequest: &msgpb.DeleteRequest{CollectionID: 1, NumRows: 1}}}}, int64(1), nil).Build()
+				patch := mockey.Mock(repackDeleteMessages).Return([]*msgstream.DeleteMsg{{DeleteRequest: &msgpb.DeleteRequest{CollectionID: 1, NumRows: 1, ShardName: "delete-v1"}}}, int64(1), nil).Build()
 				defer patch.UnPatch()
 				task := &DeleteTask{req: &milvuspb.DeleteRequest{Expr: "id in [1]"}, vChannels: []string{"delete-v1"}}
 				st = merr.Status(task.Execute(context.Background()))
@@ -138,10 +138,8 @@ func TestMutationTasksReportWriteOutcomeUnknown(t *testing.T) {
 				if operation == "partial replace" {
 					task.req.FieldOps[0].Op = schemapb.FieldPartialUpdateOp_REPLACE
 				}
-				insertPatch := mockey.Mock((*UpsertTask).packInsertMessage).Return(msgs, nil).Build()
+				insertPatch := mockey.Mock((*UpsertTask).packUpsertMessages).Return(msgs, nil).Build()
 				defer insertPatch.UnPatch()
-				deletePatch := mockey.Mock((*UpsertTask).packDeleteMessage).Return(nil, nil).Build()
-				defer deletePatch.UnPatch()
 				st = merr.Status(task.Execute(context.Background()))
 			}
 			assertWriteOutcomeUnknownStatus(t, st)

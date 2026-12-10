@@ -32,3 +32,21 @@ type Segment struct {
 func (s Segment) Flushed() bool {
 	return s.State == commonpb.SegmentState_Flushed
 }
+
+// QuerySegmentInfo describes a query segment returned by the server for a
+// collection, mirroring pymilvus's LoadedSegmentInfo.
+type QuerySegmentInfo struct {
+	SegmentID      int64
+	CollectionID   int64
+	PartitionID    int64
+	MemSize        int64
+	NumRows        int64
+	IndexName      string
+	IndexID        int64
+	NodeID         int64
+	State          commonpb.SegmentState
+	NodeIDs        []int64
+	Level          commonpb.SegmentLevel
+	IsSorted       bool
+	StorageVersion int64
+}
