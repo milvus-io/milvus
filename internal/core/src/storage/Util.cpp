@@ -3472,6 +3472,77 @@ ValidateNoNullValuesInRange(const std::shared_ptr<arrow::Array>& values,
     }
 }
 
+void
+ValidateArrowValidityBitmap(const arrow::ArrayData& data,
+                            std::string_view context) {
+    if (data.offset < 0 || data.length < 0 ||
+        data.offset > std::numeric_limits<int64_t>::max() - data.length) {
+        ThrowInfo(ErrorCode::DataFormatBroken, "{}: invalid range", context);
+    }
+    if (data.null_count != arrow::kUnknownNullCount &&
+        (data.null_count < 0 || data.null_count > data.length)) {
+        ThrowInfo(
+            ErrorCode::DataFormatBroken, "{}: invalid null count", context);
+    }
+    const auto tid = data.type != nullptr ? data.type->id() : arrow::Type::NA;
+    if (tid == arrow::Type::NA || tid == arrow::Type::SPARSE_UNION ||
+        tid == arrow::Type::DENSE_UNION ||
+        tid == arrow::Type::RUN_END_ENCODED) {
+        return;
+    }
+    if (data.buffers.empty()) {
+        ThrowInfo(ErrorCode::DataFormatBroken, "{}: missing buffers", context);
+    }
+    const auto& bitmap = data.buffers[0];
+    if (bitmap == nullptr) {
+        if (data.null_count > 0) {
+            ThrowInfo(ErrorCode::DataFormatBroken,
+                      "{}: null array has no validity bitmap",
+                      context);
+        }
+        return;
+    }
+    if (bitmap->size() < 0) {
+        ThrowInfo(ErrorCode::DataFormatBroken,
+                  "{}: invalid validity buffer size",
+                  context);
+    }
+    if (data.length == 0) {
+        return;
+    }
+    const auto bits =
+        static_cast<uint64_t>(data.offset) + static_cast<uint64_t>(data.length);
+    const auto bytes = bits / 8 + (bits % 8 != 0);
+    if (bitmap->data() == nullptr ||
+        bytes > static_cast<uint64_t>(bitmap->size())) {
+        ThrowInfo(ErrorCode::DataFormatBroken,
+                  "{}: validity buffer is shorter than the declared range",
+                  context);
+    }
+}
+
+void
+ValidateFixedSizeListLayout(const arrow::FixedSizeListArray& fsl,
+                            std::string_view context) {
+    ValidateArrowValidityBitmap(*fsl.data(), context);
+    auto inner = fsl.values();
+    if (inner == nullptr) {
+        ThrowInfo(ErrorCode::DataFormatBroken,
+                  "{}: fixed_size_list has no child values",
+                  context);
+    }
+    auto fsl_type =
+        std::static_pointer_cast<arrow::FixedSizeListType>(fsl.type());
+    const int64_t list_size = fsl_type->list_size();
+    if (list_size < 0 || inner->length() < 0 ||
+        (fsl.length() > 0 && list_size > 0 &&
+         (fsl.offset() + fsl.length()) > inner->length() / list_size)) {
+        ThrowInfo(ErrorCode::DataFormatBroken,
+                  "{}: invalid fixed_size_list range",
+                  context);
+    }
+}
+
 int64_t
 CountValidValuesInRange(const std::shared_ptr<arrow::Array>& values,
                         int64_t begin,
@@ -3481,8 +3552,10 @@ CountValidValuesInRange(const std::shared_ptr<arrow::Array>& values,
         return length;
     }
     auto bitmap = values->null_bitmap_data();
-    AssertInfo(bitmap != nullptr,
-               "vector child array reports nulls without a validity bitmap");
+    if (bitmap == nullptr) {
+        ThrowInfo(ErrorCode::DataFormatBroken,
+                  "vector child array reports nulls without a validity bitmap");
+    }
     return arrow::internal::CountSetBits(
         bitmap, values->offset() + begin, length);
 }
@@ -3613,6 +3686,9 @@ NormalizeVectorArraysToFixedSizeBinary(const arrow::ArrayVector& arrays,
             continue;
         }
 
+        ValidateArrowValidityBitmap(
+            *array->data(),
+            fmt::format("vector array{}", FieldErrorSuffix(field_meta)));
         int64_t num_rows = array->length();
         auto buffer_result = arrow::AllocateBuffer(num_rows * byte_width);
         if (!buffer_result.ok()) {
@@ -3695,9 +3771,94 @@ NormalizeVectorArraysToFixedSizeBinary(const arrow::ArrayVector& arrays,
                       coerce_partial_null ? "null" : "error");
         };
 
+        auto get_values_raw = [&](const std::shared_ptr<arrow::Array>& values,
+                                  int elem_byte_size) -> const uint8_t* {
+            ValidateArrowValidityBitmap(
+                *values->data(),
+                fmt::format("vector list child array{}",
+                            FieldErrorSuffix(field_meta)));
+            if (values->length() == 0) {
+                return nullptr;
+            }
+            const auto& buffers = values->data()->buffers;
+            if (buffers.size() <= 1 || buffers[1] == nullptr ||
+                buffers[1]->data() == nullptr) {
+                ThrowInfo(ErrorCode::DataFormatBroken,
+                          "vector list child array{} has null data buffer",
+                          FieldErrorSuffix(field_meta));
+            }
+            const auto buf_size = buffers[1]->size();
+            const auto max_elems = buf_size / elem_byte_size;
+            if (buf_size < 0 || values->offset() > max_elems ||
+                values->length() > max_elems - values->offset()) {
+                ThrowInfo(ErrorCode::DataFormatBroken,
+                          "vector list child array{} range (offset={}, "
+                          "length={}) exceeds data buffer size {}",
+                          FieldErrorSuffix(field_meta),
+                          values->offset(),
+                          values->length(),
+                          buf_size);
+            }
+            return buffers[1]->data() +
+                   values->offset() * static_cast<int64_t>(elem_byte_size);
+        };
+        auto process_vector_row =
+            [&](const std::shared_ptr<arrow::Array>& values,
+                const uint8_t* raw,
+                int elem_byte_size,
+                int64_t child_offset,
+                int64_t count,
+                int64_t row) {
+                if (child_offset < 0 || count < 0 ||
+                    child_offset > values->length() ||
+                    count > values->length() - child_offset) {
+                    ThrowInfo(ErrorCode::DataFormatBroken,
+                              "vector list child range [{}, +{}) out of "
+                              "bounds{} at row {}",
+                              child_offset,
+                              count,
+                              FieldErrorSuffix(field_meta),
+                              row);
+                }
+                if (!should_copy_row(
+                        values, child_offset, child_offset + count, row)) {
+                    return;
+                }
+                if (raw == nullptr) {
+                    ThrowInfo(ErrorCode::DataFormatBroken,
+                              "vector list child array{} has null data buffer",
+                              FieldErrorSuffix(field_meta));
+                }
+                milvus::fastmem::FastMemcpy(dst + row * byte_width,
+                                            raw + child_offset * elem_byte_size,
+                                            byte_width);
+            };
+
         if (type_id == arrow::Type::LIST) {
             auto list_array = std::static_pointer_cast<arrow::ListArray>(array);
             auto values = list_array->values();
+            if (values == nullptr) {
+                ThrowInfo(ErrorCode::DataFormatBroken,
+                          "vector list{} has no child values",
+                          FieldErrorSuffix(field_meta));
+            }
+            if (num_rows > 0) {
+                const auto& buffers = list_array->data()->buffers;
+                const auto first = static_cast<uint64_t>(list_array->offset());
+                const auto needed = static_cast<uint64_t>(num_rows) + 1;
+                if (buffers.size() <= 1 || buffers[1] == nullptr ||
+                    buffers[1]->data() == nullptr || buffers[1]->size() < 0 ||
+                    first > static_cast<uint64_t>(buffers[1]->size()) /
+                                sizeof(int32_t) ||
+                    needed > static_cast<uint64_t>(buffers[1]->size()) /
+                                     sizeof(int32_t) -
+                                 first) {
+                    ThrowInfo(ErrorCode::DataFormatBroken,
+                              "vector list{} offsets buffer is shorter than "
+                              "the declared range",
+                              FieldErrorSuffix(field_meta));
+                }
+            }
             ValidateVectorListElementType(
                 values->type(), data_type, field_meta);
             // Computed per array: the expected length depends on the actual
@@ -3714,36 +3875,32 @@ NormalizeVectorArraysToFixedSizeBinary(const arrow::ArrayVector& arrays,
                           elem_bit_width);
             }
             int elem_byte_size = elem_bit_width / 8;
-            if (num_rows > 0) {
-                auto raw = reinterpret_cast<const uint8_t*>(
-                    values->data()->buffers[1]->data());
-                for (int64_t i = 0; i < num_rows; i++) {
-                    if (array->IsValid(i)) {
-                        auto offset = list_array->value_offset(i);
-                        auto actual_length =
-                            list_array->value_offset(i + 1) - offset;
-                        if (!(actual_length == expected_list_length)) {
-                            ThrowInfo(ErrorCode::DataFormatBroken,
-                                      "vector list length mismatch{}, "
-                                      "expected {}, actual {} at row {}",
-                                      FieldErrorSuffix(field_meta),
-                                      expected_list_length,
-                                      actual_length,
-                                      i);
-                        }
-                        if (should_copy_row(
-                                values, offset, offset + actual_length, i)) {
-                            milvus::fastmem::FastMemcpy(
-                                dst + i * byte_width,
-                                raw + offset * elem_byte_size,
-                                byte_width);
-                        }
+            const uint8_t* raw = get_values_raw(values, elem_byte_size);
+            for (int64_t i = 0; i < num_rows; i++) {
+                if (array->IsValid(i)) {
+                    const int64_t offset = list_array->value_offset(i);
+                    const int64_t end = list_array->value_offset(i + 1);
+                    const int64_t actual_length = end - offset;
+                    if (!(actual_length == expected_list_length)) {
+                        ThrowInfo(ErrorCode::DataFormatBroken,
+                                  "vector list length mismatch{}, expected {}, "
+                                  "actual {} at row {}",
+                                  FieldErrorSuffix(field_meta),
+                                  expected_list_length,
+                                  actual_length,
+                                  i);
                     }
+                    process_vector_row(
+                        values, raw, elem_byte_size, offset, actual_length, i);
                 }
             }
         } else if (type_id == arrow::Type::FIXED_SIZE_LIST) {
             auto fsl_array =
                 std::static_pointer_cast<arrow::FixedSizeListArray>(array);
+            ValidateFixedSizeListLayout(
+                *fsl_array,
+                fmt::format("vector fixed_size_list{}",
+                            FieldErrorSuffix(field_meta)));
             auto values = fsl_array->values();
             ValidateVectorListElementType(
                 values->type(), data_type, field_meta);
@@ -3769,22 +3926,16 @@ NormalizeVectorArraysToFixedSizeBinary(const arrow::ArrayVector& arrays,
                     expected_list_length,
                     fsl_array->value_length());
             }
-            if (num_rows > 0) {
-                auto raw = reinterpret_cast<const uint8_t*>(
-                    values->data()->buffers[1]->data());
-                for (int64_t i = 0; i < num_rows; i++) {
-                    if (array->IsValid(i)) {
-                        auto offset = fsl_array->value_offset(i);
-                        if (should_copy_row(values,
-                                            offset,
-                                            offset + expected_list_length,
-                                            i)) {
-                            milvus::fastmem::FastMemcpy(
-                                dst + i * byte_width,
-                                raw + offset * elem_byte_size,
-                                byte_width);
-                        }
-                    }
+            const uint8_t* raw = get_values_raw(values, elem_byte_size);
+            for (int64_t i = 0; i < num_rows; i++) {
+                if (array->IsValid(i)) {
+                    const int64_t offset = fsl_array->value_offset(i);
+                    process_vector_row(values,
+                                       raw,
+                                       elem_byte_size,
+                                       offset,
+                                       expected_list_length,
+                                       i);
                 }
             }
         } else {
@@ -4055,13 +4206,7 @@ CanonicalizeArrowVariants(const std::shared_ptr<arrow::Array>& array,
     if (tid == arrow::Type::LARGE_LIST || tid == arrow::Type::LIST_VIEW ||
         tid == arrow::Type::LIST) {
         const auto& data = array->data();
-        if (array->offset() < 0 || array->length() < 0 ||
-            array->offset() >
-                std::numeric_limits<int64_t>::max() - array->length() ||
-            data->buffers.empty()) {
-            ThrowInfo(ErrorCode::DataFormatBroken,
-                      "CanonicalizeArrowVariants: invalid list range");
-        }
+        ValidateArrowValidityBitmap(*data, "CanonicalizeArrowVariants: list");
         auto require_buffer_range = [&](size_t index,
                                         uint64_t count,
                                         size_t width) {
@@ -4071,6 +4216,7 @@ CanonicalizeArrowVariants(const std::shared_ptr<arrow::Array>& array,
             const auto first = static_cast<uint64_t>(array->offset());
             if (data->buffers.size() <= index ||
                 data->buffers[index] == nullptr ||
+                data->buffers[index]->data() == nullptr ||
                 data->buffers[index]->size() < 0 ||
                 first > static_cast<uint64_t>(data->buffers[index]->size()) /
                             width ||
@@ -4083,31 +4229,27 @@ CanonicalizeArrowVariants(const std::shared_ptr<arrow::Array>& array,
                           index);
             }
         };
-        const auto& bitmap = data->buffers[0];
-        if (bitmap == nullptr && data->null_count > 0) {
-            ThrowInfo(ErrorCode::DataFormatBroken,
-                      "CanonicalizeArrowVariants: null list has no bitmap");
-        }
-        if (bitmap != nullptr) {
-            const auto bits = static_cast<uint64_t>(array->offset()) +
-                              static_cast<uint64_t>(array->length());
-            const auto bytes = bits / 8 + (bits % 8 != 0);
-            if (bitmap->size() < 0 ||
-                bytes > static_cast<uint64_t>(bitmap->size())) {
-                ThrowInfo(ErrorCode::DataFormatBroken,
-                          "CanonicalizeArrowVariants: list validity buffer "
-                          "is shorter than the declared range");
+        if (array->length() > 0) {
+            require_buffer_range(1,
+                                 static_cast<uint64_t>(array->length()) +
+                                     (tid == arrow::Type::LIST_VIEW ? 0 : 1),
+                                 tid == arrow::Type::LARGE_LIST
+                                     ? sizeof(int64_t)
+                                     : sizeof(int32_t));
+            if (tid == arrow::Type::LIST_VIEW) {
+                require_buffer_range(
+                    2, static_cast<uint64_t>(array->length()), sizeof(int32_t));
             }
         }
-        require_buffer_range(
-            1,
-            static_cast<uint64_t>(array->length()) +
-                (tid == arrow::Type::LIST_VIEW ? 0 : 1),
-            tid == arrow::Type::LARGE_LIST ? sizeof(int64_t) : sizeof(int32_t));
-        if (tid == arrow::Type::LIST_VIEW) {
-            require_buffer_range(
-                2, static_cast<uint64_t>(array->length()), sizeof(int32_t));
-        }
+        const bool has_canonical_offsets =
+            array->length() > 0 ||
+            (data->buffers.size() > 1 && data->buffers[1] != nullptr &&
+             data->buffers[1]->data() != nullptr &&
+             data->buffers[1]->size() >=
+                 static_cast<int64_t>(sizeof(int32_t)) &&
+             static_cast<uint64_t>(array->offset()) <
+                 static_cast<uint64_t>(data->buffers[1]->size()) /
+                     sizeof(int32_t));
         std::shared_ptr<arrow::Array> values;
         std::vector<std::pair<int64_t, int64_t>> ranges;
         ranges.reserve(array->length());
@@ -4170,9 +4312,19 @@ CanonicalizeArrowVariants(const std::shared_ptr<arrow::Array>& array,
                       "CanonicalizeArrowVariants: list has no child values");
         }
 
+        auto is_nested_list_type = [](arrow::Type::type type_id) {
+            return type_id == arrow::Type::LIST ||
+                   type_id == arrow::Type::LARGE_LIST ||
+                   type_id == arrow::Type::LIST_VIEW ||
+                   type_id == arrow::Type::FIXED_SIZE_LIST;
+        };
+
         // External Arrow null lists may own hidden child ranges. Remove them
         // before recursion: invisible nested values must not affect validation.
         bool compacted = false;
+        int64_t value_base = 0;
+        bool cropped_values = false;
+        std::shared_ptr<arrow::Array> target_values = values;
         if (discard_null_list_payload) {
             int64_t next = 0;
             arrow::ArrayVector visible;
@@ -4200,13 +4352,43 @@ CanonicalizeArrowVariants(const std::shared_ptr<arrow::Array>& array,
                     values = result.ValueOrDie();
                 }
             }
+            target_values = values;
+        } else if (array->length() > 0) {
+            bool has_nonempty_row = false;
+            int64_t min_start = 0;
+            int64_t max_end = 0;
+            for (int64_t i = 0; i < array->length(); ++i) {
+                auto [start, end] = ranges[i];
+                if (end > start) {
+                    if (!has_nonempty_row) {
+                        min_start = start;
+                        max_end = end;
+                        has_nonempty_row = true;
+                    } else {
+                        min_start = std::min(min_start, start);
+                        max_end = std::max(max_end, end);
+                    }
+                }
+            }
+            if (min_start != 0 || max_end != values->length()) {
+                ValidateArrowValidityBitmap(
+                    *values->data(), "CanonicalizeArrowVariants: list child");
+                target_values = values->Slice(min_start, max_end - min_start);
+                value_base = min_start;
+                cropped_values = true;
+            }
         }
         auto canonical_values =
-            CanonicalizeArrowVariants(values, discard_null_list_payload);
+            CanonicalizeArrowVariants(target_values, discard_null_list_payload);
 
-        // Fast path: already canonical LIST and inner unchanged -> return as-is
-        if (tid == arrow::Type::LIST && !compacted &&
-            canonical_values.get() == values.get()) {
+        // Fast path: already canonical LIST with canonical offsets and inner
+        // unchanged -> return as-is. Rebuild when a nested list/FSL child was
+        // cropped so off-slice rows are excluded from the returned array.
+        const bool must_rebuild_for_crop =
+            cropped_values && is_nested_list_type(values->type_id());
+        if (tid == arrow::Type::LIST && !compacted && !must_rebuild_for_crop &&
+            has_canonical_offsets &&
+            canonical_values.get() == target_values.get()) {
             return array;
         }
 
@@ -4231,8 +4413,11 @@ CanonicalizeArrowVariants(const std::shared_ptr<arrow::Array>& array,
                         ErrorCode::DataFormatBroken,
                         "CanonicalizeArrowVariants: int32 offset overflow");
                 }
-                slices.push_back(canonical_values->Slice(s, len));
-                cur += static_cast<int32_t>(len);
+                if (len > 0) {
+                    slices.push_back(
+                        canonical_values->Slice(s - value_base, len));
+                    cur += static_cast<int32_t>(len);
+                }
             }
             if (auto _st = offset_builder.Append(cur); !_st.ok()) {
                 ThrowInfo(milvus::storage::ArrowStatusToErrorCode(_st),
@@ -4247,12 +4432,17 @@ CanonicalizeArrowVariants(const std::shared_ptr<arrow::Array>& array,
 
         std::shared_ptr<arrow::Array> concat_values;
         if (slices.empty()) {
-            auto empty = arrow::MakeArrayOfNull(canonical_values->type(), 0);
-            if (!empty.ok()) {
-                ThrowInfo(milvus::storage::ArrowStatusToErrorCode(empty),
-                          "empty values");
+            if (array->length() == 0 && !compacted) {
+                concat_values = canonical_values;
+            } else {
+                auto empty =
+                    arrow::MakeArrayOfNull(canonical_values->type(), 0);
+                if (!empty.ok()) {
+                    ThrowInfo(milvus::storage::ArrowStatusToErrorCode(empty),
+                              "empty values");
+                }
+                concat_values = *empty;
             }
-            concat_values = *empty;
         } else {
             auto concat = arrow::Concatenate(slices);
             if (!concat.ok()) {
@@ -4275,20 +4465,39 @@ CanonicalizeArrowVariants(const std::shared_ptr<arrow::Array>& array,
             0);
     }
 
-    // FIXED_SIZE_LIST: recurse into values only (layout already canonical)
+    // FIXED_SIZE_LIST: recurse into visible values only (layout already
+    // canonical)
     if (tid == arrow::Type::FIXED_SIZE_LIST) {
         auto fsl = std::static_pointer_cast<arrow::FixedSizeListArray>(array);
+        ValidateFixedSizeListLayout(*fsl, "CanonicalizeArrowVariants");
         auto inner = fsl->values();
-        auto canonical_inner =
-            CanonicalizeArrowVariants(inner, discard_null_list_payload);
-        if (canonical_inner.get() == inner.get()) {
-            return array;
-        }
+        ValidateArrowValidityBitmap(
+            *inner->data(), "CanonicalizeArrowVariants: fixed_size_list child");
         auto fsl_type =
             std::static_pointer_cast<arrow::FixedSizeListType>(fsl->type());
+        const int64_t list_size = fsl_type->list_size();
+        const int64_t child_offset =
+            fsl->length() == 0 ? 0 : fsl->offset() * list_size;
+        const int64_t child_length = fsl->length() * list_size;
+        const bool cropped_inner =
+            child_offset != 0 || inner->length() != child_length;
+        auto target_inner =
+            cropped_inner ? inner->Slice(child_offset, child_length) : inner;
+        auto canonical_inner =
+            CanonicalizeArrowVariants(target_inner, discard_null_list_payload);
+        const auto inner_tid = inner->type_id();
+        const bool nested_inner = inner_tid == arrow::Type::LIST ||
+                                  inner_tid == arrow::Type::LARGE_LIST ||
+                                  inner_tid == arrow::Type::LIST_VIEW ||
+                                  inner_tid == arrow::Type::FIXED_SIZE_LIST;
+        if (canonical_inner.get() == target_inner.get() &&
+            !(cropped_inner && nested_inner)) {
+            return array;
+        }
         return std::make_shared<arrow::FixedSizeListArray>(
-            arrow::fixed_size_list(canonical_inner->type(),
-                                   fsl_type->list_size()),
+            arrow::fixed_size_list(
+                fsl_type->value_field()->WithType(canonical_inner->type()),
+                fsl_type->list_size()),
             fsl->length(),
             canonical_inner,
             RebuildNullBitmap(fsl),
@@ -4675,30 +4884,93 @@ NormalizeVectorArrayInner(const arrow::ArrayVector& arrays,
             continue;
         }
         auto list_arr = std::static_pointer_cast<arrow::ListArray>(arr);
+        ValidateArrowValidityBitmap(
+            *list_arr->data(),
+            fmt::format("VECTOR_ARRAY list{}", FieldErrorSuffix(field_meta)));
+        auto values = list_arr->values();
+        if (values == nullptr) {
+            ThrowInfo(ErrorCode::DataFormatBroken,
+                      "VECTOR_ARRAY list{} has no child values",
+                      FieldErrorSuffix(field_meta));
+        }
         if (!(field_meta.is_nullable() || list_arr->null_count() == 0)) {
             ThrowInfo(ErrorCode::DataFormatBroken,
                       "VECTOR_ARRAY does not support null rows");
         }
-        if (list_arr->values()->type_id() == arrow::Type::FIXED_SIZE_BINARY) {
-            ValidateFixedSizeBinaryVectorWidth(list_arr->values(),
-                                               element_type,
-                                               static_cast<int>(dim),
-                                               field_meta);
+        if (values->type_id() == arrow::Type::FIXED_SIZE_BINARY) {
+            ValidateFixedSizeBinaryVectorWidth(
+                values, element_type, static_cast<int>(dim), field_meta);
             result.push_back(arr);
             continue;
         }
-        auto normalized =
-            NormalizeVectorArraysToFixedSizeBinary({list_arr->values()},
-                                                   element_type,
-                                                   static_cast<int>(dim),
-                                                   field_meta);
+        const int64_t n = list_arr->length();
+        int64_t start = 0;
+        int64_t end = 0;
+        if (n > 0) {
+            start = list_arr->value_offset(0);
+            end = list_arr->value_offset(n);
+            if (start < 0 || end < start || end > values->length()) {
+                ThrowInfo(ErrorCode::DataFormatBroken,
+                          "VECTOR_ARRAY list offsets out of bounds{}",
+                          FieldErrorSuffix(field_meta));
+            }
+        }
+        const bool cropped = (start != 0 || end != values->length());
+        if (cropped) {
+            ValidateArrowValidityBitmap(
+                *values->data(),
+                fmt::format("VECTOR_ARRAY list child{}",
+                            FieldErrorSuffix(field_meta)));
+        }
+        auto target_values =
+            cropped ? values->Slice(start, end - start) : values;
+        auto normalized = NormalizeVectorArraysToFixedSizeBinary(
+            {target_values}, element_type, static_cast<int>(dim), field_meta);
+        const bool can_reuse_offsets =
+            !cropped &&
+            (n > 0 || (list_arr->value_offsets() != nullptr &&
+                       list_arr->value_offsets()->data() != nullptr &&
+                       list_arr->value_offsets()->size() >=
+                           static_cast<int64_t>(sizeof(int32_t))));
+        if (can_reuse_offsets) {
+            auto rebuilt_data = arrow::ArrayData::Make(
+                arrow::list(normalized[0]->type()),
+                n,
+                {list_arr->null_bitmap(), list_arr->value_offsets()},
+                {normalized[0]->data()},
+                list_arr->null_count(),
+                list_arr->offset());
+            result.push_back(arrow::MakeArray(rebuilt_data));
+            continue;
+        }
+        auto offsets_result = arrow::AllocateBuffer((n + 1) * sizeof(int32_t));
+        if (!offsets_result.ok()) {
+            ThrowInfo(milvus::storage::ArrowStatusToErrorCode(offsets_result),
+                      "Failed to allocate vector array offsets buffer");
+        }
+        auto offsets_buf = std::move(*offsets_result);
+        auto* out_offsets =
+            reinterpret_cast<int32_t*>(offsets_buf->mutable_data());
+        if (n == 0) {
+            out_offsets[0] = 0;
+        } else {
+            for (int64_t i = 0; i <= n; ++i) {
+                const int64_t rel = list_arr->value_offset(i) - start;
+                if (rel < 0 || rel > end - start) {
+                    ThrowInfo(ErrorCode::DataFormatBroken,
+                              "VECTOR_ARRAY list offsets out of bounds{}",
+                              FieldErrorSuffix(field_meta));
+                }
+                out_offsets[i] = static_cast<int32_t>(rel);
+            }
+        }
         auto rebuilt_data = arrow::ArrayData::Make(
             arrow::list(normalized[0]->type()),
-            list_arr->length(),
-            {list_arr->null_bitmap(), list_arr->value_offsets()},
+            n,
+            {RebuildNullBitmap(list_arr), std::move(offsets_buf)},
             {normalized[0]->data()},
             list_arr->null_count(),
-            list_arr->offset());
+            /*offset=*/0);
         result.push_back(arrow::MakeArray(rebuilt_data));
     }
     return result;
@@ -5194,6 +5466,11 @@ ProjectExternalStructColumn(const std::shared_ptr<arrow::Array>& input,
     if (physical_column_name != parent_name && tid != arrow::Type::STRUCT &&
         !list_of_struct) {
         return input;
+    }
+    ValidateArrowValidityBitmap(*input->data(), "projecting external Struct");
+    if (tid == arrow::Type::FIXED_SIZE_LIST) {
+        auto fsl = std::static_pointer_cast<arrow::FixedSizeListArray>(input);
+        ValidateFixedSizeListLayout(*fsl, "projecting external Struct");
     }
     auto valid = input->ValidateFull();
     if (!valid.ok()) {
