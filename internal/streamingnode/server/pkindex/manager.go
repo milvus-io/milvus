@@ -19,7 +19,7 @@
 // the member table of its vchannels, takes the writes and the TimeTicks of the
 // observe of the WAL recovery, drives the handovers and keeps the LastAcked
 // bound. Each vchannel is an Index, which owns the engine of the vchannel, its
-// local committed table store, and the write path decider on top of it
+// local SST store, and the write path decider on top of it
 // (package internal/pkindex/dedup), and hands its tables over to object
 // storage through a Committer.
 package pkindex

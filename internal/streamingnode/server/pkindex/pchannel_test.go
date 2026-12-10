@@ -79,7 +79,7 @@ func TestDropRemovesTheLocalFiles(t *testing.T) {
 	insert(t, ch, idx, 10, 1)
 	ch.ObserveTimeTick(10, WALTailSnapshot{})
 	ch.step(farFuture)
-	require.DirExists(t, idx.committed.dir)
+	require.DirExists(t, idx.sstStore.dir)
 
 	require.NoError(t, ch.DropCollection(context.Background(), "v0"))
 	assert.Nil(t, ch.get("v0"))
@@ -214,12 +214,12 @@ func TestRejectedCommitIsFatal(t *testing.T) {
 	assert.Len(t, env.client.requestList(), 1)
 }
 
-// dropCommittedFiles makes the committed tables of idx missing on this node.
-func dropCommittedFiles(t *testing.T, idx *Index) {
-	require.NoError(t, os.RemoveAll(idx.committed.dir))
-	idx.committed.mu.Lock()
-	idx.committed.installedPaths = nil
-	idx.committed.mu.Unlock()
+// dropLocalSSTFiles makes the local SST files of idx missing on this node.
+func dropLocalSSTFiles(t *testing.T, idx *Index) {
+	require.NoError(t, os.RemoveAll(idx.sstStore.dir))
+	idx.sstStore.mu.Lock()
+	idx.sstStore.installedPaths = nil
+	idx.sstStore.mu.Unlock()
 }
 
 func TestMissingObjectIsFatal(t *testing.T) {
@@ -232,7 +232,7 @@ func TestMissingObjectIsFatal(t *testing.T) {
 	require.EqualValues(t, 10, idx.LastCommittedTimeTick())
 
 	// the next install needs the first tables, which are gone everywhere
-	dropCommittedFiles(t, idx)
+	dropLocalSSTFiles(t, idx)
 	env.store.missing.Store(true)
 	insert(t, ch, idx, 2, 2)
 	ch.ObserveTimeTick(20, WALTailSnapshot{})

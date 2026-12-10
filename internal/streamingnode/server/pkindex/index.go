@@ -31,16 +31,16 @@ import (
 )
 
 // Index is the primary key index of one vchannel on a streaming node. It owns
-// the engine, the write path decider on top of it, the local committed table
-// store, and the handover state of the vchannel.
+// the engine, the write path decider on top of it, the local SST store, and
+// the handover state of the vchannel.
 type Index struct {
 	ch           *PChannelIndexManager
 	vchannel     string
 	collectionID int64
 	pkDataType   schemapb.DataType
 	eng          *engine.Engine
-	auth         dedup.Decider
-	committed    *committedStore
+	decider      dedup.Decider
+	sstStore     *sstStore
 	logger       *mlog.Logger
 
 	// ctx is canceled when the Index closes.
@@ -70,8 +70,8 @@ type Index struct {
 // The local directories of the vchannel may hold files from before this open:
 // a crash, or a close that kept them. The files are removed and the Index
 // starts empty; the recovery brings the committed table set back and replays
-// the WAL from its checkpoint. The engine dir and the committed dir are checked
-// together, because a table in committed/ is only useful with the engine state
+// the WAL from its checkpoint. The engine dir and the sst dir are checked
+// together, because a table in sst/ is only useful with the engine state
 // that installed it, and both are rebuilt by the writes since. A file in only
 // one of the two directories, such as the temporary file of a download that did
 // not finish or the rest of a wipe that did not finish, counts too.
@@ -79,10 +79,10 @@ func openIndex(ctx context.Context, ch *PChannelIndexManager, vchannel string, c
 	cfg := ch.m.cfg
 	params := cfg.Params()
 	dir := indexDir(cfg.Root, vchannel)
-	// engine.Destroy removes the engine dir, so the committed tables live outside it.
+	// engine.Destroy removes the engine dir, so the local SSTs live outside it.
 	engineDir := filepath.Join(dir, "engine")
-	committedDir := filepath.Join(dir, "committed")
-	wiped, err := wipeLeftoverDirs(engineDir, committedDir)
+	sstDir := filepath.Join(dir, "sst")
+	wiped, err := wipeLeftoverDirs(engineDir, sstDir)
 	if err != nil {
 		return nil, err
 	}
@@ -109,7 +109,7 @@ func openIndex(ctx context.Context, ch *PChannelIndexManager, vchannel string, c
 		collectionID: collectionID,
 		pkDataType:   pkDataType,
 		eng:          eng,
-		committed:    newCommittedStore(committedDir, sstBasePath, cfg.Store, logger),
+		sstStore:     newSSTStore(sstDir, sstBasePath, cfg.Store, logger),
 		logger:       logger,
 		ctx:          idxCtx,
 		cancel:       cancel,
@@ -119,12 +119,12 @@ func openIndex(ctx context.Context, ch *PChannelIndexManager, vchannel string, c
 	}
 	// The decider only reads the engine; the observe of the WAL recovery writes
 	// it through Apply.
-	idx.auth = dedup.New(vchannel, eng, dedup.Config{Ready: idx.ready})
+	idx.decider = dedup.New(vchannel, eng, dedup.Config{Ready: idx.ready})
 	return idx, nil
 }
 
 // indexDir is the local directory of the Index of a vchannel under root. It
-// holds the engine directory and the committed directory.
+// holds the engine directory and the sst directory.
 func indexDir(root, vchannel string) string {
 	return filepath.Join(root, vchannel)
 }
@@ -137,7 +137,7 @@ func (idx *Index) CollectionID() int64 { return idx.collectionID }
 
 // Decider returns the write path decider of the vchannel. The WAL interceptor
 // decides every write through it.
-func (idx *Index) Decider() dedup.Decider { return idx.auth }
+func (idx *Index) Decider() dedup.Decider { return idx.decider }
 
 // LastCommittedTimeTick returns the checkpoint of the last successful handover:
 // all pkindex changes of messages with a time tick <= the returned value are
@@ -175,7 +175,7 @@ func (idx *Index) MarkReady(ctx context.Context) {
 	if !first {
 		return
 	}
-	idx.ch.refreshAcked(idx)
+	idx.ch.refreshDirty(idx)
 	idx.logger.Info(ctx, "primary key index ready")
 }
 
@@ -185,7 +185,7 @@ func (idx *Index) MarkReady(ctx context.Context) {
 func (idx *Index) Close(ctx context.Context) {
 	idx.lifetime.SetState(typeutil.LifetimeStateStopped)
 	idx.cancel()
-	idx.auth.Close()
+	idx.decider.Close()
 	idx.lifetime.Wait()
 	if err := idx.eng.Close(); err != nil {
 		idx.logger.Warn(ctx, "failed to close primary key index engine", mlog.Err(err))

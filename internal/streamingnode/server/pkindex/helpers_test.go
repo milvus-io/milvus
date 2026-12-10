@@ -308,11 +308,11 @@ func picks(ch *PChannelIndexManager, now time.Time) []*Index {
 	return out
 }
 
-// inHeap reports whether idx is in the LastAcked heap of its PChannelIndexManager.
+// inHeap reports whether idx is in the dirty heap of its PChannelIndexManager.
 func inHeap(ch *PChannelIndexManager, idx *Index) bool {
 	ch.mu.Lock()
 	defer ch.mu.Unlock()
-	return ch.acked.contains(idx)
+	return ch.dirty.contains(idx)
 }
 
 func insertRequest(pks ...int64) dedup.DecideRequest {

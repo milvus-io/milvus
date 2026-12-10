@@ -36,22 +36,22 @@ import (
 const warnFailures = 5
 
 // handoverSchedule is what the driver keeps about the handovers of one Index:
-// whether one runs, whether they stopped, the time tick of the last observed
-// flush, and when the next one may start. The driver step reads and changes it only while
-// running is false, and the handover task only while running is true.
-// running is set before the submit and cleared as the last action of the
+// whether one runs, whether they stopped, the highest requested flush time
+// tick, and when the next one may start. The driver step reads and changes it
+// only while running is false, and the handover task only while running is
+// true. running is set before the submit and cleared as the last action of the
 // task, so the two never overlap. The atomics are the exception: the observe
-// raises flushTT and reads the others from its own goroutine.
+// raises requestedFlushTT and reads the others from its own goroutine.
 type handoverSchedule struct {
 	// running is true from the submit of a handover until its end.
 	running atomic.Bool
 	// stopped is set after a fatal handover error. The Index keeps serving
 	// writes, but it does not hand over again.
 	stopped atomic.Bool
-	// flushTT is the highest time tick of a flush that the observe saw, see
-	// ObserveFlush. It is never reset: a flush is served once
+	// requestedFlushTT is the highest time tick requested via RequestFlush /
+	// RequestFlushAll. It is never reset: a request is served once
 	// LastCommittedTimeTick reaches it.
-	flushTT atomic.Uint64
+	requestedFlushTT atomic.Uint64
 	// retryAt is the instant of the next attempt after a failure, in unix
 	// nanoseconds, 0 when the Index is not in backoff. The task sets it from
 	// backoff, so that the observe can read it without the backoff.
@@ -258,14 +258,14 @@ func (c *PChannelIndexManager) snapshotFlushState(dirty []*Index) flushPolicySta
 	for i, idx := range dirty {
 		s := &idx.schedule
 		candidates[i] = flushCandidate{
-			idx:           idx,
-			runnable:      !s.running.Load() && !s.stopped.Load() && idx.Ready(),
-			retryAt:       s.nextAttempt(),
-			dirty:         idx.dirty(),
-			hasPending:    idx.hasPending(),
-			lastCommitted: idx.LastCommittedTimeTick(),
-			flushTT:       s.flushTT.Load(),
-			activeBytes:   idx.activeBytes(),
+			idx:              idx,
+			runnable:         !s.running.Load() && !s.stopped.Load() && idx.Ready(),
+			retryAt:          s.nextAttempt(),
+			dirty:            idx.dirty(),
+			hasPending:       idx.hasPending(),
+			lastCommitted:    idx.LastCommittedTimeTick(),
+			requestedFlushTT: s.requestedFlushTT.Load(),
+			activeBytes:      idx.activeBytes(),
 		}
 	}
 	return flushPolicyState{

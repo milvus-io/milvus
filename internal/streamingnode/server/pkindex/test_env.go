@@ -250,5 +250,5 @@ func (idx *Index) EngineForTest() *engine.Engine {
 // SetDeciderEngineForTest makes the Decider of the Index read eng instead of
 // the engine of the Index. Call it before the first decision.
 func (idx *Index) SetDeciderEngineForTest(eng engine.RW) {
-	idx.auth = dedup.New(idx.vchannel, eng, dedup.Config{Ready: idx.ready})
+	idx.decider = dedup.New(idx.vchannel, eng, dedup.Config{Ready: idx.ready})
 }

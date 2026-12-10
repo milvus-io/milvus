@@ -54,20 +54,20 @@ func storeIDs(t *testing.T, store *countingStore, basePath string) []int64 {
 	return ids
 }
 
-func TestLinkCommittedReusesExistingLink(t *testing.T) {
+func TestLinkSSTReusesExistingLink(t *testing.T) {
 	src := filepath.Join(t.TempDir(), "staged.sst")
 	require.NoError(t, os.WriteFile(src, []byte("x"), 0o600))
-	dir := filepath.Join(t.TempDir(), "committed")
+	dir := filepath.Join(t.TempDir(), "sst")
 	s := engine.StagedTable{Info: sst.Info{ID: 42}, Path: src}
 
-	p1, err := linkCommitted(dir, s)
+	p1, err := linkSST(dir, s)
 	require.NoError(t, err)
 	assert.Equal(t, filepath.Join(dir, "42.sst"), p1)
-	p2, err := linkCommitted(dir, s)
+	p2, err := linkSST(dir, s)
 	require.NoError(t, err)
 	assert.Equal(t, p1, p2)
 
-	_, err = linkCommitted(dir, engine.StagedTable{Info: sst.Info{ID: 43}, Path: filepath.Join(t.TempDir(), "missing")})
+	_, err = linkSST(dir, engine.StagedTable{Info: sst.Info{ID: 43}, Path: filepath.Join(t.TempDir(), "missing")})
 	assert.True(t, errors.Is(err, pkroot.ErrIO))
 }
 
@@ -105,14 +105,14 @@ func TestHandoverNormal(t *testing.T) {
 		assert.NotZero(t, ref.TableFormat)
 		assert.Equal(t, codec.EncodeInt64PK(1), ref.MinKey)
 		assert.Equal(t, codec.EncodeInt64PK(3), ref.MaxKey)
-		path := committedPath(idx.committed.dir, ref.ID)
+		path := sstPath(idx.sstStore.dir, ref.ID)
 		assert.FileExists(t, path)
 		assert.Equal(t, path, p.local[ref.ID])
 	}
 	addIDs := refIDs(req.AddTables)
-	assert.ElementsMatch(t, addIDs, storeIDs(t, idx.store, idx.committed.sstBasePath))
+	assert.ElementsMatch(t, addIDs, storeIDs(t, idx.store, idx.sstStore.sstBasePath))
 
-	assert.Equal(t, int64(1), idx.committed.version(), "the first flush creates version 1")
+	assert.Equal(t, int64(1), idx.sstStore.version(), "the first flush creates version 1")
 	for _, pk := range []int64{1, 2, 3} {
 		assert.EqualValues(t, 10, idx.segmentOf(t, pk))
 	}
@@ -127,7 +127,7 @@ func TestHandoverNormal(t *testing.T) {
 // handover.
 func TestFirstHandoverCreatesTheManifest(t *testing.T) {
 	idx := newTestIndex(t)
-	assert.Equal(t, "root/pk_index/100/v0/sst", idx.committed.sstBasePath)
+	assert.Equal(t, "root/pk_index/100/v0/sst", idx.sstStore.sstBasePath)
 
 	idx.insert(t, 10, 1)
 	idx.observed.Store(10)
@@ -137,10 +137,10 @@ func TestFirstHandoverCreatesTheManifest(t *testing.T) {
 	assert.Equal(t, schemapb.DataType_Int64, reqs[0].PKDataType)
 	m := idx.committer.manifest(testVChannel)
 	assert.EqualValues(t, 1, m.Version)
-	assert.Equal(t, idx.committed.sstBasePath, m.SSTBasePath)
+	assert.Equal(t, idx.sstStore.sstBasePath, m.SSTBasePath)
 	keys := idx.store.Keys()
 	for _, ref := range m.Tables {
-		assert.Contains(t, keys, pkroot.SSTKey(idx.committed.sstBasePath, int64(ref.ID)))
+		assert.Contains(t, keys, pkroot.SSTKey(idx.sstStore.sstBasePath, int64(ref.ID)))
 	}
 }
 
@@ -192,7 +192,7 @@ func TestHandoverNothingToPublish(t *testing.T) {
 
 	assert.Empty(t, idx.committer.requestList())
 	assert.Equal(t, 0, idx.store.Len())
-	assert.Zero(t, idx.committed.version())
+	assert.Zero(t, idx.sstStore.version())
 	assert.Equal(t, uint64(20), idx.LastCommittedTimeTick())
 	assert.Equal(t, 0, idx.eng.Stats().FrozenGenerations)
 }
@@ -215,7 +215,7 @@ func TestHandoverCommitFailsBeforeApplyThenRetry(t *testing.T) {
 	assert.Equal(t, len(p.request.AddTables), objects)
 	assert.Empty(t, idx.committer.appliedList())
 	assert.Equal(t, 1, idx.eng.Stats().FrozenGenerations)
-	assert.Zero(t, idx.committed.version())
+	assert.Zero(t, idx.sstStore.version())
 	assert.Zero(t, idx.LastCommittedTimeTick())
 
 	require.NoError(t, idx.uploadAndCommit(ctx, p))
@@ -296,7 +296,7 @@ func TestHandoverRejectsAManifestThatWentBack(t *testing.T) {
 			idx.committer.set(func(c *FakeCommitter) { c.rewrite = tc.rewrite })
 			idx.insert(t, 10, 1)
 			idx.observed.Store(50)
-			idx.committed.installedVersion = tc.installed
+			idx.sstStore.installedVersion = tc.installed
 
 			p, err := idx.prepare(ctx)
 			require.NoError(t, err)
@@ -306,7 +306,7 @@ func TestHandoverRejectsAManifestThatWentBack(t *testing.T) {
 			assert.True(t, errors.Is(err, ErrRejected))
 			assert.Equal(t, 0, idx.eng.Stats().CommittedTables, "nothing is installed")
 			assert.Zero(t, idx.LastCommittedTimeTick())
-			assert.Equal(t, tc.installed, idx.committed.version())
+			assert.Equal(t, tc.installed, idx.sstStore.version())
 			assert.Equal(t, 1, idx.eng.Stats().FrozenGenerations)
 		})
 	}
@@ -320,14 +320,14 @@ func TestHandoverAcceptsTheSameVersion(t *testing.T) {
 	idx := newTestIndex(t)
 	idx.insert(t, 10, 1)
 	idx.observed.Store(50)
-	idx.committed.installedVersion = 1
+	idx.sstStore.installedVersion = 1
 
 	p, err := idx.prepare(ctx)
 	require.NoError(t, err)
 	require.NotNil(t, p)
 	require.NoError(t, idx.uploadAndCommit(ctx, p))
 
-	assert.Equal(t, int64(1), idx.committed.version())
+	assert.Equal(t, int64(1), idx.sstStore.version())
 	assert.Equal(t, 0, idx.eng.Stats().FrozenGenerations, "the generations of the handover retire")
 	assert.Equal(t, uint64(50), idx.LastCommittedTimeTick())
 }
@@ -479,8 +479,8 @@ func TestRetireCoveredDropsSeveralGenerationsInOneCall(t *testing.T) {
 	gens := idx.eng.FrozenGenerations()
 	require.Len(t, gens, 2)
 
-	idx.committed.installedVersion = 5
-	require.NoError(t, idx.committed.installIfNewer(ctx, idx.eng, ManifestView{Version: 3}, nil, gens...))
+	idx.sstStore.installedVersion = 5
+	require.NoError(t, idx.sstStore.installIfNewer(ctx, idx.eng, ManifestView{Version: 3}, nil, gens...))
 	assert.Equal(t, 0, idx.eng.Stats().FrozenGenerations, "an older manifest retires the generations it covers")
 }
 
@@ -501,7 +501,7 @@ func (ti *testIndex) reclaimAt(id sst.ID) {
 		cur := c.manifests[testVChannel]
 		if cur == nil {
 			cur = &FakeManifest{
-				View:       ManifestView{SSTBasePath: ti.committed.sstBasePath},
+				View:       ManifestView{SSTBasePath: ti.sstStore.sstBasePath},
 				PKDataType: schemapb.DataType_Int64,
 			}
 			c.manifests[testVChannel] = cur
@@ -533,16 +533,16 @@ func TestReclaimedTablesAreRenamed(t *testing.T) {
 		assert.Greater(t, int64(ref.ID), int64(1_000_000))
 		old.ID = ref.ID
 		assert.Equal(t, old, ref, "only the ID changes")
-		assert.NoFileExists(t, committedPath(idx.committed.dir, first.AddTables[i].ID))
-		assert.FileExists(t, committedPath(idx.committed.dir, ref.ID))
+		assert.NoFileExists(t, sstPath(idx.sstStore.dir, first.AddTables[i].ID))
+		assert.FileExists(t, sstPath(idx.sstStore.dir, ref.ID))
 	}
 	assert.EqualValues(t, 1, idx.syncs.Load())
 	assert.EqualValues(t, 2*len(first.AddTables), idx.store.uploads.Load(), "the tables are uploaded again under the new keys")
-	assert.Subset(t, storeIDs(t, idx.store, idx.committed.sstBasePath), refIDs(second.AddTables))
+	assert.Subset(t, storeIDs(t, idx.store, idx.sstStore.sstBasePath), refIDs(second.AddTables))
 
 	assert.Nil(t, idx.pending.Load())
 	assert.EqualValues(t, 50, idx.LastCommittedTimeTick())
-	assert.Equal(t, int64(1), idx.committed.version())
+	assert.Equal(t, int64(1), idx.sstStore.version())
 	assert.Equal(t, 0, idx.eng.Stats().FrozenGenerations)
 	for _, pk := range []int64{1, 2, 3} {
 		assert.EqualValues(t, 10, idx.segmentOf(t, pk))

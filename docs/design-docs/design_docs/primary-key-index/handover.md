@@ -39,15 +39,15 @@ problems stay:
 Manager                     one per streaming node: shared engine caches, config
  └─ PChannelIndexManager    one per pchannel: the member table, the handover driver,
      │                      lastObserved, the triggers, LastAcked
-     └─ Index               one per vchannel: engine, Decider, committedStore, lastCommittedTimeTick
+     └─ Index               one per vchannel: engine, Decider, sstStore, lastCommittedTimeTick
           │  └─ Decider     the write path decision over the engine (reads only)
           ├─ Apply ◀── the observe of the WAL recovery, the only writer of the engine
           └─ handover ── upload ──▶ object storage   (pkindex.Store)
                       ── commit ──▶ manifest service (Committer)
-                      ── install ─▶ engine           (InstallCommitted via committedStore)
+                      ── install ─▶ engine           (InstallCommitted via sstStore)
 
 packages:  server/pkindex  ──▶  pkindex/dedup  ──▶  pkindex/{codec, engine}
-           (Manager, PChannelIndexManager, Index, committedStore, handover)
+           (Manager, PChannelIndexManager, Index, sstStore, handover)
 ```
 
 - `internal/streamingnode/server/pkindex` owns both the pchannel level and the
@@ -59,8 +59,8 @@ packages:  server/pkindex  ──▶  pkindex/dedup  ──▶  pkindex/{codec, 
     `ObserveTimeTick`), evaluates the handover triggers at each TimeTick
     (`flush_policy.go`), drives the handovers once the recovery started it
     (`Start`), and keeps `lastObserved` and `LastAcked` (`lastacked.go`).
-  - `Index` owns the engine of a vchannel, its `Decider`, its `committedStore`
-    (local `committed/` SST directory and installed version bookkeeping), its
+  - `Index` owns the engine of a vchannel, its `Decider`, its `sstStore`
+    (local `sst/` directory and installed version bookkeeping), its
     handover schedule, and its handover steps (`prepare`, `upload`, `commit`,
     `renameTables`). `Index.Apply` writes the change of one WAL message
     (`Write`: the deletes, the puts each with its segment, and the time tick)
@@ -174,7 +174,7 @@ the primary key index:
   message at a time, for the replay and for the live stream alike. At every
   persisted TimeTick it calls `ObserveTimeTick(tt, tail)` with the WAL tail
   of the recovery storage. When it sees a ManualFlush or a FlushAll, it calls
-  `ObserveFlush` or `ObserveFlushAll` with the time tick of the flush; the
+  `RequestFlush` or `RequestFlushAll` with the time tick of the flush; the
   `Index` then commits a checkpoint at or above that time tick soon, once
   `lastObserved` reaches it. The flush is evaluated with the other triggers
   at the next TimeTick. A
@@ -251,7 +251,7 @@ Prepare (only when the vchannel has no pending request):
   RotateGeneration                             freeze the active generation
   for each frozen generation, newest first:   includes leftovers of failed handovers
       StageFrozen                             same tables, same IDs on every call
-      hard-link each table to <dir>/committed/<id>.sst
+      hard-link each table to <dir>/sst/<id>.sst
   request := CommitFlushRequest{pk_data_type, add_ssts, checkpoint_time_tick = covered}
   record it as the pending request at once    no upload yet
                                               (request is nil when there are no tables)
@@ -358,7 +358,7 @@ renames the tables of the pending request:
    sync, a new owner can get IDs from an old batch that are still below the
    reclaimed SST ID.
 2. Allocate a new ID for each table and hard-link the local file to
-   `committed/<new id>.sst`. The content of a table does not hold its ID.
+   `sst/<new id>.sst`. The content of a table does not hold its ID.
 3. Replace the tables of the request, keep the frozen generations and the
    covered time tick, and clear the upload time. Remove the links under the
    old IDs. The objects under the old keys are garbage for GC.
@@ -377,14 +377,14 @@ checkpoint looks like a retry to the manifest service, and the service would
 not add its tables. The writes stay in the engine, and a later handover
 covers them.
 
-### Local copies of committed tables
+### Local copies of SSTs
 
 `StageFrozen` puts the tables in a staging directory of the engine. That
 directory goes away when its generation retires. The handover hard-links each
-table to `<root>/<vchannel>/committed/<id>.sst` and installs that path. The
-engine lives in `<root>/<vchannel>/engine/`. `committed/` is outside it,
+table to `<root>/<vchannel>/sst/<id>.sst` and installs that path. The
+engine lives in `<root>/<vchannel>/engine/`. `sst/` is outside it,
 because `engine.Destroy` removes the whole engine directory. An open that
-finds files from before in the engine directory or in `committed/` removes
+finds files from before in the engine directory or in `sst/` removes
 both directories (see
 [Readiness](#readiness)). So the links are not reused after a restart.
 
@@ -405,13 +405,13 @@ Before the install, `Index` finds a local file for each table, in this order:
 
 1. the links of this handover,
 2. the tables that the `Index` installed before,
-3. `committed/<id>.sst` (a link or a download of an earlier attempt of this
+3. `sst/<id>.sst` (a link or a download of an earlier attempt of this
    open),
-4. a download from object storage to `committed/<id>.sst`.
+4. a download from object storage to `sst/<id>.sst`.
 
 The download writes a temporary file and renames it. It syncs the file
 before the rename and the directory after it. A temporary file that a crash
-left in `committed/` is a file from before, so the next open removes both
+left in `sst/` is a file from before, so the next open removes both
 local directories. The download runs outside the install lock, and the
 version check runs again under the lock.
 
@@ -456,7 +456,7 @@ Why the index before its install can not hand over:
   then has a manifest, and the install brings its tables back.
 
 So an open removes the local files from before (the engine directory and
-`committed/`, a file in only one of them counts too), and the `Index` starts
+`sst/`, a file in only one of them counts too), and the `Index` starts
 empty; the recovery brings the committed set back.
 
 While an `Index` is not ready, its engine misses the committed records, so
@@ -743,7 +743,7 @@ interceptor uses the index only when the `Manager` exists.
   recovery storage does not use it. It goes in with recovery, because the
   bound only matters with replay.
 - **Compaction and the view sync after it.** Nothing merges committed tables.
-  Files in `committed/` that leave the committed set are not deleted.
+  Files in `sst/` that leave the committed set are not deleted.
 - **A sweep of orphan local directories.** When the removal at DropCollection
   fails, or the node stops between the append and the removal, the directory
   of the dropped vchannel stays on disk. A sweep at WAL open can remove the
@@ -753,7 +753,7 @@ interceptor uses the index only when the `Manager` exists.
   checkpoint of the pchannel anyway. The need depends on the measured recovery
   speed.
 - **The observe wiring.** The calls of `Apply`, `ObserveTimeTick`,
-  `ObserveFlush` and `ObserveFlushAll` from the observe of the WAL
+  `RequestFlush` and `RequestFlushAll` from the observe of the WAL
   recovery storage, and the translation of a message into a `Write`,
   come with the recovery change. In this change nothing calls them outside
   the tests, and the triggers never fire.
@@ -795,7 +795,7 @@ Unit tests cover these cases:
   makes it a candidate; a collection created after `Start` is ready at once.
   A ready `Index` uploads under the SST base path that it computes and
   creates the manifest at version 1 with its first handover. An open with
-  files from before, in the engine directory or in `committed/` only,
+  files from before, in the engine directory or in `sst/` only,
   removes them and starts empty.
 - No `Committer`: `NewManager` panics.
 - Fatal errors: `ErrFenced`, `ErrRejected` and `ErrCorrupted` are fatal.

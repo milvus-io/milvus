@@ -32,10 +32,11 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 )
 
-// committedStore owns the local committed/ SST directory of one vchannel,
-// resolves missing tables from object storage, and serializes committed table
-// set installations against the vchannel engine.
-type committedStore struct {
+// sstStore owns the local sst/ directory of one vchannel (holding staged and
+// committed SST hard-links and downloaded tables), resolves missing tables
+// from object storage, and serializes committed table set installations
+// against the vchannel engine.
+type sstStore struct {
 	dir         string
 	sstBasePath string
 	remote      pkroot.Store
@@ -46,8 +47,8 @@ type committedStore struct {
 	installedPaths   map[sst.ID]string
 }
 
-func newCommittedStore(dir, sstBasePath string, remote pkroot.Store, logger *mlog.Logger) *committedStore {
-	return &committedStore{
+func newSSTStore(dir, sstBasePath string, remote pkroot.Store, logger *mlog.Logger) *sstStore {
+	return &sstStore{
 		dir:         dir,
 		sstBasePath: sstBasePath,
 		remote:      remote,
@@ -55,41 +56,41 @@ func newCommittedStore(dir, sstBasePath string, remote pkroot.Store, logger *mlo
 	}
 }
 
-// committedPath returns the local file of committed table id under dir.
-func committedPath(dir string, id sst.ID) string {
+// sstPath returns the local SST file of table id under dir.
+func sstPath(dir string, id sst.ID) string {
 	return filepath.Join(dir, strconv.FormatInt(int64(id), 10)+sst.Extension)
 }
 
-// linkCommitted hard-links a staged table into dir and returns the path of
-// the link. The staged file goes away when its generation retires, and the
-// link keeps the table on local disk. It reuses a link from an earlier attempt.
-func linkCommitted(dir string, s engine.StagedTable) (string, error) {
+// linkSST hard-links a staged table into dir and returns the path of the link.
+// The staged file goes away when its generation retires, and the link keeps the
+// table on local disk. It reuses a link from an earlier attempt.
+func linkSST(dir string, s engine.StagedTable) (string, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", pkroot.MarkIO(err, "create committed dir %s", dir)
+		return "", pkroot.MarkIO(err, "create sst dir %s", dir)
 	}
-	path := committedPath(dir, s.Info.ID)
+	path := sstPath(dir, s.Info.ID)
 	if err := os.Link(s.Path, path); err != nil && !errors.Is(err, fs.ErrExist) {
 		return "", pkroot.MarkIO(err, "link sst %d to %s", s.Info.ID, path)
 	}
 	return path, nil
 }
 
-// linkStaged hard-links s into the local committed directory.
-func (s *committedStore) linkStaged(t engine.StagedTable) (string, error) {
-	return linkCommitted(s.dir, t)
+// linkStaged hard-links t into the local sst directory.
+func (s *sstStore) linkStaged(t engine.StagedTable) (string, error) {
+	return linkSST(s.dir, t)
 }
 
-// linkAlias hard-links an existing local committed file src under a new table ID.
-func (s *committedStore) linkAlias(src string, id sst.ID) (string, error) {
-	path := committedPath(s.dir, id)
+// linkAlias hard-links an existing local SST file src under a new table ID.
+func (s *sstStore) linkAlias(src string, id sst.ID) (string, error) {
+	path := sstPath(s.dir, id)
 	if err := os.Link(src, path); err != nil && !errors.Is(err, fs.ErrExist) {
 		return "", pkroot.MarkIO(err, "link sst %d to %s", int64(id), path)
 	}
 	return path, nil
 }
 
-// removeLinks removes obsolete local committed hard-links after a table rename.
-func (s *committedStore) removeLinks(ctx context.Context, paths map[sst.ID]string) {
+// removeLinks removes obsolete local SST hard-links after a table rename.
+func (s *sstStore) removeLinks(ctx context.Context, paths map[sst.ID]string) {
 	for id, path := range paths {
 		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			s.logger.Warn(ctx, "failed to remove the local link of a renamed table",
@@ -99,7 +100,7 @@ func (s *committedStore) removeLinks(ctx context.Context, paths map[sst.ID]strin
 }
 
 // version returns the version of the installed manifest, 0 when none is installed.
-func (s *committedStore) version() int64 {
+func (s *sstStore) version() int64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.installedVersion
@@ -110,10 +111,10 @@ func (s *committedStore) version() int64 {
 // of this handover to their local files.
 //
 // It finds the local file of every table of m in this order: local, the
-// tables that the store installed before, the committed directory (the links
+// tables that the store installed before, the sst directory (the links
 // survive a restart), and last a download from remote. It downloads outside mu
 // and checks the version again under it.
-func (s *committedStore) installIfNewer(ctx context.Context, eng *engine.Engine, m ManifestView, local map[sst.ID]string, gens ...engine.Generation) error {
+func (s *sstStore) installIfNewer(ctx context.Context, eng *engine.Engine, m ManifestView, local map[sst.ID]string, gens ...engine.Generation) error {
 	s.mu.Lock()
 	newer := m.Version > s.installedVersion
 	known := make(map[sst.ID]string, len(m.Tables))
@@ -145,7 +146,7 @@ func (s *committedStore) installIfNewer(ctx context.Context, eng *engine.Engine,
 	if err := eng.InstallCommitted(ctx, tables, gens...); err != nil {
 		return err
 	}
-	// TODO: no code deletes a local committed file. A compaction must delete
+	// TODO: no code deletes a local SST file. A compaction must delete
 	// the files of the tables that leave the set.
 	paths := make(map[sst.ID]string, len(tables))
 	for _, t := range tables {
@@ -157,7 +158,7 @@ func (s *committedStore) installIfNewer(ctx context.Context, eng *engine.Engine,
 }
 
 // retireCovered drops gens when a newer manifest than m is installed.
-func (s *committedStore) retireCovered(ctx context.Context, eng *engine.Engine, m ManifestView, gens []engine.Generation) error {
+func (s *sstStore) retireCovered(ctx context.Context, eng *engine.Engine, m ManifestView, gens []engine.Generation) error {
 	if len(gens) == 0 {
 		return nil
 	}
@@ -170,7 +171,7 @@ func (s *committedStore) retireCovered(ctx context.Context, eng *engine.Engine, 
 // m. m covers gens, and a later version keeps covering what m covers, so the
 // installed tables hold the data of gens. Without the drop, gens stay frozen,
 // and the next handover sends their committed tables again. The caller holds mu.
-func (s *committedStore) retireCoveredLocked(ctx context.Context, eng *engine.Engine, m ManifestView, gens []engine.Generation) error {
+func (s *sstStore) retireCoveredLocked(ctx context.Context, eng *engine.Engine, m ManifestView, gens []engine.Generation) error {
 	if len(gens) == 0 {
 		return nil
 	}
@@ -185,21 +186,21 @@ func (s *committedStore) retireCoveredLocked(ctx context.Context, eng *engine.En
 
 // resolveLocal returns the local file of table id, downloading it from remote
 // when no local copy exists.
-func (s *committedStore) resolveLocal(ctx context.Context, basePath string, id sst.ID, local, known map[sst.ID]string) (string, error) {
+func (s *sstStore) resolveLocal(ctx context.Context, basePath string, id sst.ID, local, known map[sst.ID]string) (string, error) {
 	if p, ok := local[id]; ok {
 		return p, nil
 	}
 	if p, ok := known[id]; ok {
 		return p, nil
 	}
-	path := committedPath(s.dir, id)
+	path := sstPath(s.dir, id)
 	if _, err := os.Stat(path); err == nil {
 		return path, nil
 	} else if !os.IsNotExist(err) {
-		return "", pkroot.MarkIO(err, "stat committed sst %s", path)
+		return "", pkroot.MarkIO(err, "stat local sst %s", path)
 	}
 	if err := os.MkdirAll(s.dir, 0o755); err != nil {
-		return "", pkroot.MarkIO(err, "create committed dir %s", s.dir)
+		return "", pkroot.MarkIO(err, "create sst dir %s", s.dir)
 	}
 	if err := s.remote.DownloadFile(ctx, pkroot.SSTKey(basePath, int64(id)), path); err != nil {
 		return "", err

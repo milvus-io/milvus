@@ -33,14 +33,14 @@ import (
 // flushCandidate is the point-in-time state of one dirty vchannel Index used
 // to evaluate flush triggers.
 type flushCandidate struct {
-	idx           *Index
-	runnable      bool      // not running, not stopped, and Ready()
-	retryAt       time.Time // zero when not in backoff
-	dirty         bool
-	hasPending    bool
-	lastCommitted uint64
-	flushTT       uint64
-	activeBytes   uint64
+	idx              *Index
+	runnable         bool      // not running, not stopped, and Ready()
+	retryAt          time.Time // zero when not in backoff
+	dirty            bool
+	hasPending       bool
+	lastCommitted    uint64
+	requestedFlushTT uint64
+	activeBytes      uint64
 }
 
 // flushPolicyState is the point-in-time pchannel state evaluated by
@@ -108,10 +108,11 @@ func shouldFlushPending(c flushCandidate) bool {
 	return c.hasPending
 }
 
-// shouldFlushExplicit reports whether an observed ManualFlush / FlushAll at
-// c.flushTT is covered by lastObserved and not yet committed (trigger 5).
+// shouldFlushExplicit reports whether a requested flush (from ManualFlush /
+// FlushAll) at c.requestedFlushTT is covered by lastObserved and not yet
+// committed (trigger 5).
 func shouldFlushExplicit(c flushCandidate, lastObserved uint64) bool {
-	return c.dirty && c.lastCommitted < c.flushTT && lastObserved >= c.flushTT
+	return c.dirty && c.lastCommitted < c.requestedFlushTT && lastObserved >= c.requestedFlushTT
 }
 
 // shouldFlushBySize reports whether the active generation reached the size

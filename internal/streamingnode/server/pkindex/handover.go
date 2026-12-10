@@ -37,7 +37,7 @@ import (
 type pendingHandover struct {
 	// gens are the frozen generations that the handover retires.
 	gens []engine.Generation
-	// local maps the tables of request to their committed local files.
+	// local maps the tables of request to their local SST files.
 	local map[sst.ID]string
 	// request is nil when there is nothing to publish.
 	request *FlushArgs
@@ -65,7 +65,7 @@ func (idx *Index) Handover(taskCtx context.Context) (committed bool, err error) 
 	defer stop()
 
 	committed, err = idx.handover(ctx)
-	idx.ch.refreshAcked(idx)
+	idx.ch.refreshDirty(idx)
 	if err != nil && ctx.Err() != nil {
 		// The Index or the scheduler is closing, this is not a failure.
 		return false, context.Canceled
@@ -87,7 +87,7 @@ func (idx *Index) handover(ctx context.Context) (bool, error) {
 		p, err = idx.prepare(ctx)
 		if err != nil || p == nil {
 			// The writes may still be only in the active generation; the
-			// refreshAcked after this step puts the Index back into the heap.
+			// refreshDirty after this step puts the Index back into the heap.
 			idx.markDirty()
 			return false, err
 		}
@@ -135,7 +135,7 @@ func (idx *Index) handover(ctx context.Context) (bool, error) {
 		oldLocal := p.local
 		p = next
 		idx.pending.Store(p)
-		idx.committed.removeLinks(ctx, oldLocal)
+		idx.sstStore.removeLinks(ctx, oldLocal)
 		if renamed {
 			return false, err
 		}
@@ -186,7 +186,7 @@ func (idx *Index) prepare(ctx context.Context) (*pendingHandover, error) {
 			return nil, err
 		}
 		for _, s := range staged {
-			path, err := idx.committed.linkStaged(s)
+			path, err := idx.sstStore.linkStaged(s)
 			if err != nil {
 				return nil, err
 			}
@@ -226,7 +226,7 @@ func (idx *Index) upload(ctx context.Context, p *pendingHandover) (*pendingHando
 	}
 	start := time.Now()
 	for _, ref := range p.request.AddTables {
-		if err := cfg.Store.UploadFile(ctx, pkroot.SSTKey(idx.committed.sstBasePath, int64(ref.ID)), p.local[ref.ID]); err != nil {
+		if err := cfg.Store.UploadFile(ctx, pkroot.SSTKey(idx.sstStore.sstBasePath, int64(ref.ID)), p.local[ref.ID]); err != nil {
 			return nil, err
 		}
 	}
@@ -256,7 +256,7 @@ func (idx *Index) renameTables(ctx context.Context, p *pendingHandover) (*pendin
 			return nil, errors.Wrapf(err, "allocate a new id for sst %d", int64(t.ID))
 		}
 		id := sst.ID(raw)
-		path, err := idx.committed.linkAlias(p.local[t.ID], id)
+		path, err := idx.sstStore.linkAlias(p.local[t.ID], id)
 		if err != nil {
 			return nil, err
 		}
@@ -293,7 +293,7 @@ func (idx *Index) renameTables(ctx context.Context, p *pendingHandover) (*pendin
 // commit does not read lastObserved again and does not rotate. Only one
 // prepare, upload or commit of one Index runs at a time.
 func (idx *Index) commit(ctx context.Context, p *pendingHandover) error {
-	before := idx.committed.version()
+	before := idx.sstStore.version()
 	m, err := idx.ch.m.cfg.Committer.CommitFlush(ctx, *p.request)
 	if err != nil {
 		return err
@@ -302,11 +302,11 @@ func (idx *Index) commit(ctx context.Context, p *pendingHandover) error {
 		return errors.Wrapf(ErrRejected, "vchannel %s: the manifest after the flush has version %d and checkpoint %d, want at least version %d and checkpoint %d",
 			idx.vchannel, m.Version, m.CheckpointTimeTick, before, p.covered)
 	}
-	if m.SSTBasePath != idx.committed.sstBasePath {
+	if m.SSTBasePath != idx.sstStore.sstBasePath {
 		return errors.Wrapf(ErrRejected, "vchannel %s: the manifest has the SST base path %s, the tables are uploaded under %s",
-			idx.vchannel, m.SSTBasePath, idx.committed.sstBasePath)
+			idx.vchannel, m.SSTBasePath, idx.sstStore.sstBasePath)
 	}
-	if err := idx.committed.installIfNewer(ctx, idx.eng, m, p.local, p.gens...); err != nil {
+	if err := idx.sstStore.installIfNewer(ctx, idx.eng, m, p.local, p.gens...); err != nil {
 		return err
 	}
 	idx.lastCommitted.Store(p.covered)

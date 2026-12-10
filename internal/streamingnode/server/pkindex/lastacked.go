@@ -34,14 +34,14 @@ import (
 // every write the observe applied to it is committed.
 //
 // The value does not go down while the pchannel has an index: LastAcked
-// keeps the largest value it returned in ackedMax and never returns less.
+// keeps the largest value it returned in lastAckedMax and never returns less.
 // The clamp never reports too much. Every returned value is at most the
 // lastObserved of that time. Apply adds an Index to the heap inside the
 // observe, before the observe moves lastObserved past the write, so every
 // write with a time tick at or below lastObserved either put its Index in
 // the heap already or is committed. An Index that joins the heap with a key
-// below ackedMax therefore has only writes above ackedMax, and ackedMax
-// stays a safe answer.
+// below lastAckedMax therefore has only writes above lastAckedMax, and
+// lastAckedMax stays a safe answer.
 func (c *PChannelIndexManager) LastAcked() uint64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -49,18 +49,18 @@ func (c *PChannelIndexManager) LastAcked() uint64 {
 		return math.MaxUint64
 	}
 	if c.closed {
-		return c.ackedMax
+		return c.lastAckedMax
 	}
 	v := c.lastAckedLocked()
-	if v < c.ackedMax {
-		return c.ackedMax
+	if v < c.lastAckedMax {
+		return c.lastAckedMax
 	}
-	c.ackedMax = v
+	c.lastAckedMax = v
 	return v
 }
 
-// lastAckedUnclamped returns LastAcked without the clamp to ackedMax, and
-// does not change ackedMax. The caller makes sure that the PChannelIndexManager has an index.
+// lastAckedUnclamped returns LastAcked without the clamp to lastAckedMax, and
+// does not change lastAckedMax. The caller makes sure that the PChannelIndexManager has an index.
 func (c *PChannelIndexManager) lastAckedUnclamped() uint64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -82,7 +82,7 @@ func (c *PChannelIndexManager) lastAckedUnclamped() uint64 {
 // in the engines yet.
 func (c *PChannelIndexManager) lastAckedLocked() uint64 {
 	v := c.lastObserved.Load()
-	if k, ok := c.acked.min(); ok && k < v {
+	if k, ok := c.dirty.min(); ok && k < v {
 		v = k
 	}
 	return v
@@ -95,7 +95,7 @@ func (c *PChannelIndexManager) lastAckedLocked() uint64 {
 //     (trackDirty, from Apply). The observe sets the flag first, in
 //     Index.Apply, and then takes mu.
 //   - The end of every handover and of the manifest lookup refreshes the Index
-//     (refreshAcked). It reads the flag under mu. If it reads false, no
+//     (refreshDirty). It reads the flag under mu. If it reads false, no
 //     write set the flag yet, and that write adds the Index later. If it
 //     reads true, the Index stays. So a dirty Index is never left out.
 //   - Remove and Close delete the Index.
@@ -109,25 +109,25 @@ func (c *PChannelIndexManager) lastAckedLocked() uint64 {
 func (c *PChannelIndexManager) trackDirty(idx *Index) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.attachedLocked(idx) || c.acked.contains(idx) {
+	if !c.attachedLocked(idx) || c.dirty.contains(idx) {
 		return
 	}
-	c.acked.update(idx, idx.LastCommittedTimeTick())
+	c.dirty.update(idx, idx.LastCommittedTimeTick())
 }
 
-// refreshAcked removes idx from the heap when it is no longer dirty, and
+// refreshDirty removes idx from the heap when it is no longer dirty, and
 // otherwise updates its key.
-func (c *PChannelIndexManager) refreshAcked(idx *Index) {
+func (c *PChannelIndexManager) refreshDirty(idx *Index) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.attachedLocked(idx) {
 		return
 	}
 	if !idx.dirty() {
-		c.acked.remove(idx)
+		c.dirty.remove(idx)
 		return
 	}
-	c.acked.update(idx, idx.LastCommittedTimeTick())
+	c.dirty.update(idx, idx.LastCommittedTimeTick())
 }
 
 // dirtyIndexes returns the members of the heap: the dirty Indexes of the
@@ -136,47 +136,48 @@ func (c *PChannelIndexManager) refreshAcked(idx *Index) {
 func (c *PChannelIndexManager) dirtyIndexes() []*Index {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.acked.members()
+	return c.dirty.members()
 }
 
-// ackTracker is a min-heap of Indexes by their key, the LastCommittedTimeTick
-// at the last refresh. It keeps the position of every member itself, so an
-// Index carries nothing of the heap. The PChannelIndexManager guards it with mu.
-type ackTracker struct {
-	items []ackItem
+// dirtyTracker is a min-heap of dirty Indexes by their key, the
+// LastCommittedTimeTick at the last refresh. It keeps the position of every
+// member itself, so an Index carries nothing of the heap. The
+// PChannelIndexManager guards it with mu.
+type dirtyTracker struct {
+	items []dirtyItem
 	pos   map[*Index]int
 }
 
-type ackItem struct {
+type dirtyItem struct {
 	idx *Index
 	key uint64
 }
 
 // contains reports whether idx is a member.
-func (t *ackTracker) contains(idx *Index) bool {
+func (t *dirtyTracker) contains(idx *Index) bool {
 	_, ok := t.pos[idx]
 	return ok
 }
 
 // update sets the key of idx, and adds idx when it is not a member.
-func (t *ackTracker) update(idx *Index, key uint64) {
+func (t *dirtyTracker) update(idx *Index, key uint64) {
 	if i, ok := t.pos[idx]; ok {
 		t.items[i].key = key
 		heap.Fix(t, i)
 		return
 	}
-	heap.Push(t, ackItem{idx: idx, key: key})
+	heap.Push(t, dirtyItem{idx: idx, key: key})
 }
 
 // remove deletes idx if it is a member.
-func (t *ackTracker) remove(idx *Index) {
+func (t *dirtyTracker) remove(idx *Index) {
 	if i, ok := t.pos[idx]; ok {
 		heap.Remove(t, i)
 	}
 }
 
 // min returns the smallest key, and false when the heap is empty.
-func (t *ackTracker) min() (uint64, bool) {
+func (t *dirtyTracker) min() (uint64, bool) {
 	if len(t.items) == 0 {
 		return 0, false
 	}
@@ -184,7 +185,7 @@ func (t *ackTracker) min() (uint64, bool) {
 }
 
 // members returns the Indexes in the heap, in no particular order.
-func (t *ackTracker) members() []*Index {
+func (t *dirtyTracker) members() []*Index {
 	out := make([]*Index, len(t.items))
 	for i, it := range t.items {
 		out[i] = it.idx
@@ -194,17 +195,17 @@ func (t *ackTracker) members() []*Index {
 
 // heap.Interface. Only the methods above call it.
 
-func (t *ackTracker) Len() int           { return len(t.items) }
-func (t *ackTracker) Less(i, j int) bool { return t.items[i].key < t.items[j].key }
+func (t *dirtyTracker) Len() int           { return len(t.items) }
+func (t *dirtyTracker) Less(i, j int) bool { return t.items[i].key < t.items[j].key }
 
-func (t *ackTracker) Swap(i, j int) {
+func (t *dirtyTracker) Swap(i, j int) {
 	t.items[i], t.items[j] = t.items[j], t.items[i]
 	t.pos[t.items[i].idx] = i
 	t.pos[t.items[j].idx] = j
 }
 
-func (t *ackTracker) Push(x any) {
-	it := x.(ackItem)
+func (t *dirtyTracker) Push(x any) {
+	it := x.(dirtyItem)
 	if t.pos == nil {
 		t.pos = make(map[*Index]int)
 	}
@@ -212,10 +213,10 @@ func (t *ackTracker) Push(x any) {
 	t.items = append(t.items, it)
 }
 
-func (t *ackTracker) Pop() any {
+func (t *dirtyTracker) Pop() any {
 	n := len(t.items)
 	it := t.items[n-1]
-	t.items[n-1] = ackItem{}
+	t.items[n-1] = dirtyItem{}
 	t.items = t.items[:n-1]
 	delete(t.pos, it.idx)
 	return it

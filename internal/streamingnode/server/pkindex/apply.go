@@ -84,6 +84,6 @@ func (idx *Index) Apply(ctx context.Context, w Write) (dirtied bool, err error) 
 	for _, p := range w.Puts {
 		keys = append(keys, p.PK)
 	}
-	idx.auth.Observe(w.TimeTick, keys)
+	idx.decider.Observe(w.TimeTick, keys)
 	return idx.markDirty(), nil
 }

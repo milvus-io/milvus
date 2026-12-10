@@ -72,12 +72,12 @@ type PChannelIndexManager struct {
 	// happens outside mu.
 	opMu sync.Mutex
 
-	// mu guards indexes, the LastAcked heap, ackedMax, hadIndex, closed and
+	// mu guards indexes, the dirty heap, lastAckedMax, hadIndex, closed and
 	// started.
-	mu       sync.Mutex
-	indexes  map[string]*Index
-	acked    ackTracker
-	ackedMax uint64
+	mu           sync.Mutex
+	indexes      map[string]*Index
+	dirty        dirtyTracker
+	lastAckedMax uint64
 	// hadIndex is set by the first CreateCollection. Before it, LastAcked
 	// has no index to report on.
 	hadIndex bool
@@ -232,11 +232,11 @@ func (c *PChannelIndexManager) attachedLocked(idx *Index) bool {
 	return c.indexes[idx.VChannel()] == idx
 }
 
-// detachLocked removes idx from the map and from the LastAcked heap. The
+// detachLocked removes idx from the map and from the dirty heap. The
 // caller holds mu.
 func (c *PChannelIndexManager) detachLocked(idx *Index) {
 	delete(c.indexes, idx.VChannel())
-	c.acked.remove(idx)
+	c.dirty.remove(idx)
 }
 
 // Lookup returns the write-path decider and primary key data type of vchannel.
@@ -348,31 +348,30 @@ func (c *PChannelIndexManager) signal() {
 	}
 }
 
-// ObserveFlush tells the Index of a vchannel that the observe saw a flush at
-// tt. The Index then commits a checkpoint at or above tt soon, once
-// lastObserved reaches tt, regardless of size and tail. The observe of the WAL
-// recovery calls it when it sees a ManualFlush, with the time tick of the
-// flush. The request stays until a handover commits a checkpoint at or above
-// tt. A vchannel without an Index is ignored.
-func (c *PChannelIndexManager) ObserveFlush(vchannel string, tt uint64) {
+// RequestFlush asks the Index of vchannel to commit a checkpoint at or above
+// tt soon, once lastObserved reaches tt, regardless of size and tail. The
+// observe of the WAL recovery calls it when it sees a ManualFlush, with the
+// time tick of the flush. The request stays until a handover commits a
+// checkpoint at or above tt. A vchannel without an Index is ignored.
+func (c *PChannelIndexManager) RequestFlush(vchannel string, tt uint64) {
 	if idx := c.get(vchannel); idx != nil {
-		c.observeFlush(idx, tt)
+		c.requestFlush(idx, tt)
 	}
 }
 
-// ObserveFlushAll is ObserveFlush for every vchannel: a FlushAll.
-func (c *PChannelIndexManager) ObserveFlushAll(tt uint64) {
+// RequestFlushAll is RequestFlush for every vchannel: a FlushAll.
+func (c *PChannelIndexManager) RequestFlushAll(tt uint64) {
 	for _, idx := range c.list() {
-		c.observeFlush(idx, tt)
+		c.requestFlush(idx, tt)
 	}
 }
 
-// observeFlush raises the flush time tick of idx to tt.
-func (c *PChannelIndexManager) observeFlush(idx *Index, tt uint64) {
+// requestFlush raises the requested flush time tick of idx to tt.
+func (c *PChannelIndexManager) requestFlush(idx *Index, tt uint64) {
 	s := &idx.schedule
 	for {
-		cur := s.flushTT.Load()
-		if cur >= tt || s.flushTT.CompareAndSwap(cur, tt) {
+		cur := s.requestedFlushTT.Load()
+		if cur >= tt || s.requestedFlushTT.CompareAndSwap(cur, tt) {
 			return
 		}
 	}
@@ -392,7 +391,7 @@ func (c *PChannelIndexManager) Close() {
 	c.mu.Lock()
 	// LastAcked keeps the value of this moment, also when nothing asked for
 	// it before: the heap is about to go
-	c.ackedMax = max(c.ackedMax, c.lastAckedLocked())
+	c.lastAckedMax = max(c.lastAckedMax, c.lastAckedLocked())
 	indexes := make([]*Index, 0, len(c.indexes))
 	for _, idx := range c.indexes {
 		indexes = append(indexes, idx)

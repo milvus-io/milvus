@@ -261,7 +261,7 @@ func TestExplicitFlushRequestsAHandoverOnceLastObservedReachesIt(t *testing.T) {
 	require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(1, 1), TimeTick: 25}))
 
 	// the observe saw a ManualFlush of v0 at tt 30
-	ch.ObserveFlush("v0", 30)
+	ch.RequestFlush("v0", 30)
 	ch.ObserveTimeTick(20, WALTailSnapshot{})
 	assert.False(t, ch.wantsHandover(), "lastObserved is below the flush")
 	assert.Empty(t, picks(ch, farFuture))
@@ -272,8 +272,8 @@ func TestExplicitFlushRequestsAHandoverOnceLastObservedReachesIt(t *testing.T) {
 	assert.EqualValues(t, 30, idx.LastCommittedTimeTick(), "the handover covers the flush")
 	assert.False(t, ch.wantsHandover(), "the flush is served")
 
-	ch.ObserveFlush("no-such-vchannel", 40) // ignored
-	ch.ObserveFlushAll(40)
+	ch.RequestFlush("no-such-vchannel", 40) // ignored
+	ch.RequestFlushAll(40)
 	require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(1, 2), TimeTick: 35}))
 	ch.ObserveTimeTick(40, WALTailSnapshot{})
 	assert.Equal(t, []*Index{idx}, picks(ch, farFuture))

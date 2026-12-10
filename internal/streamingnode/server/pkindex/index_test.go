@@ -48,28 +48,28 @@ func TestReopenedIndexStartsEmpty(t *testing.T) {
 	require.Empty(t, idx.committer.manifest(testVChannel).Tables)
 
 	assert.Empty(t, idx.eng.FrozenGenerations())
-	assert.NoDirExists(t, idx.committed.dir)
+	assert.NoDirExists(t, idx.sstStore.dir)
 	assert.Zero(t, idx.segmentOf(t, 1), "the old key is gone")
 
 	idx.insert(t, 20, 3)
 	assert.EqualValues(t, 20, idx.segmentOf(t, 3))
 }
 
-// TestLeftoverInCommittedOnlyIsRemovedAtOpen checks that a file left in the
-// committed directory alone, such as a download that did not finish, is
-// removed at open, and the Index starts empty.
-func TestLeftoverInCommittedOnlyIsRemovedAtOpen(t *testing.T) {
+// TestLeftoverInSSTDirOnlyIsRemovedAtOpen checks that a file left in the
+// sst directory alone, such as a download that did not finish, is removed
+// at open, and the Index starts empty.
+func TestLeftoverInSSTDirOnlyIsRemovedAtOpen(t *testing.T) {
 	idx := openTestIndex(t)
 	idx.Close(context.Background())
 	require.NoError(t, os.RemoveAll(indexDir(idx.root, testVChannel)))
-	committed := filepath.Join(indexDir(idx.root, testVChannel), "committed")
-	require.NoError(t, os.MkdirAll(committed, 0o755))
+	sstDir := filepath.Join(indexDir(idx.root, testVChannel), "sst")
+	require.NoError(t, os.MkdirAll(sstDir, 0o755))
 	// A download that did not finish, and no engine directory.
-	leftover := filepath.Join(committed, "1001.sst.download-123")
+	leftover := filepath.Join(sstDir, "1001.sst.download-123")
 	require.NoError(t, os.WriteFile(leftover, []byte("partial"), 0o600))
 
 	idx.open(t)
-	assert.NoDirExists(t, committed)
+	assert.NoDirExists(t, sstDir)
 	assert.Empty(t, idx.eng.FrozenGenerations())
 	assert.Zero(t, idx.segmentOf(t, 1))
 }
@@ -87,7 +87,7 @@ func (corruptedEngine) MultiGet(context.Context, [][]byte) ([][]byte, error) {
 func TestDecideErrorsReachTheCaller(t *testing.T) {
 	ctx := context.Background()
 	idx := newTestIndex(t)
-	idx.auth = dedup.New(idx.vchannel, corruptedEngine{RW: idx.eng}, dedup.Config{Ready: idx.ready})
+	idx.decider = dedup.New(idx.vchannel, corruptedEngine{RW: idx.eng}, dedup.Config{Ready: idx.ready})
 
 	// Corrupted data is reported to the caller. The WAL interceptor, not the
 	// Index, decides that it makes the WAL unavailable.
@@ -151,15 +151,15 @@ func TestInstallDownloadsMissingTables(t *testing.T) {
 	require.NotEmpty(t, first.Tables)
 
 	// The next install needs the first tables, which are not on this node.
-	require.NoError(t, os.RemoveAll(idx.committed.dir))
-	idx.committed.installedPaths = nil
+	require.NoError(t, os.RemoveAll(idx.sstStore.dir))
+	idx.sstStore.installedPaths = nil
 	idx.insert(t, 20, 3)
 	idx.observed.Store(20)
 	require.True(t, idx.handover(t))
 
 	assert.EqualValues(t, len(first.Tables), idx.store.downloads.Load())
 	for _, id := range sstIDs(first) {
-		assert.FileExists(t, committedPath(idx.committed.dir, sst.ID(id)))
+		assert.FileExists(t, sstPath(idx.sstStore.dir, sst.ID(id)))
 	}
 	assert.EqualValues(t, 20, idx.LastCommittedTimeTick())
 	assert.EqualValues(t, 10, idx.segmentOf(t, 1))
@@ -173,15 +173,15 @@ func TestInstallIfNewerIgnoresAnOlderVersion(t *testing.T) {
 	idx.insert(t, 20, 2)
 	idx.observed.Store(20)
 	require.True(t, idx.handover(t))
-	require.EqualValues(t, 2, idx.committed.version())
-	paths := idx.committed.installedPaths
+	require.EqualValues(t, 2, idx.sstStore.version())
+	paths := idx.sstStore.installedPaths
 	tables := idx.eng.Stats().CommittedTables
 
 	older := idx.committer.version(testVChannel, 1)
 	require.NotNil(t, older)
-	require.NoError(t, idx.committed.installIfNewer(context.Background(), idx.eng, *older, nil))
-	assert.EqualValues(t, 2, idx.committed.version())
-	assert.Equal(t, paths, idx.committed.installedPaths)
+	require.NoError(t, idx.sstStore.installIfNewer(context.Background(), idx.eng, *older, nil))
+	assert.EqualValues(t, 2, idx.sstStore.version())
+	assert.Equal(t, paths, idx.sstStore.installedPaths)
 	assert.Equal(t, tables, idx.eng.Stats().CommittedTables)
 	assert.EqualValues(t, 20, idx.segmentOf(t, 2))
 }

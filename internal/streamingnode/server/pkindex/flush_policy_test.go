@@ -41,8 +41,8 @@ func TestPickFlushesPerIndexTriggers(t *testing.T) {
 		lastObserved: 50,
 		candidates: []flushCandidate{
 			{idx: pendingIdx, runnable: true, hasPending: true},
-			{idx: explicitIdx, runnable: true, dirty: true, lastCommitted: 20, flushTT: 50},
-			{idx: notCoveredIdx, runnable: true, dirty: true, lastCommitted: 20, flushTT: 60},
+			{idx: explicitIdx, runnable: true, dirty: true, lastCommitted: 20, requestedFlushTT: 50},
+			{idx: notCoveredIdx, runnable: true, dirty: true, lastCommitted: 20, requestedFlushTT: 60},
 			{idx: sizedIdx, runnable: true, dirty: true, activeBytes: 100},
 			{idx: smallIdx, runnable: true, dirty: true, activeBytes: 99},
 		},
