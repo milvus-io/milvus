@@ -3862,6 +3862,69 @@ func TestProxy_BatchUpdateManifest(t *testing.T) {
 			assert.True(t, merr.Ok(resp))
 		})
 	})
+
+	// The privilege check reads the database from the request body or the
+	// connection header. The collection must be resolved in that same database,
+	// also when the body leaves db_name empty.
+	t.Run("collection resolved in the database used for the privilege check", func(t *testing.T) {
+		mockey.PatchConvey("TestProxy_BatchUpdateManifest_database", t, func() {
+			collectionIDs := map[string]UniqueID{util.DefaultDBName: 100, "db1": 200, "db2": 300}
+			var lookupDBs []string
+			metaCache := &MetaCache{}
+			mockey.Mock((*MetaCache).GetCollectionID).To(func(m *MetaCache, ctx context.Context, dbName, collectionName string) (UniqueID, error) {
+				lookupDBs = append(lookupDBs, dbName)
+				if dbName == "" {
+					// RootCoord resolves an empty database name to the default database.
+					dbName = util.DefaultDBName
+				}
+				return collectionIDs[dbName], nil
+			}).Build()
+			mockey.Mock((*MetaCache).RemoveDatabase).To(func(m *MetaCache, ctx context.Context, dbName string) {}).Build()
+
+			mockey.Mock(paramtable.Init).Return().Build()
+			mockey.Mock((*paramtable.ComponentParam).Save).Return().Build()
+
+			node := createTestProxy()
+			node.setMetaCache(metaCache)
+			defer node.sched.Close()
+
+			var sentCollectionIDs []int64
+			node.mixCoord = &grpcmixcoordclient.Client{}
+			mockey.Mock((*grpcmixcoordclient.Client).BatchUpdateManifest).To(func(c *grpcmixcoordclient.Client, ctx context.Context, req *datapb.BatchUpdateManifestRequest, opts ...grpc.CallOption) (*commonpb.Status, error) {
+				sentCollectionIDs = append(sentCollectionIDs, req.GetCollectionId())
+				return merr.Success(), nil
+			}).Build()
+
+			for _, tc := range []struct{ name, header, body, want string }{
+				{"header_only", "db1", "", "db1"},
+				{"explicit_body", "db1", "db2", "db2"},
+				{"no_database", "", "", util.DefaultDBName},
+			} {
+				lookupDBs, sentCollectionIDs = nil, nil
+				ctx := context.Background()
+				if tc.header != "" {
+					ctx = metadata.NewIncomingContext(ctx, metadata.Pairs(util.HeaderDBName, tc.header))
+				}
+				req := &milvuspb.BatchUpdateManifestRequest{
+					DbName:         tc.body,
+					CollectionName: "test_collection",
+					Items:          []*milvuspb.BatchUpdateManifestItem{{SegmentId: 1, ManifestVersion: 10}},
+				}
+
+				var privilegeDB string
+				resp, err := DatabaseInterceptor()(ctx, req, &grpc.UnaryServerInfo{}, func(ctx context.Context, r any) (any, error) {
+					privilegeDB = GetCurDBNameFromRequestOrContext(ctx, r)
+					return node.BatchUpdateManifest(ctx, r.(*milvuspb.BatchUpdateManifestRequest))
+				})
+
+				assert.NoError(t, err, tc.name)
+				assert.True(t, merr.Ok(resp.(*commonpb.Status)), tc.name)
+				assert.Equal(t, tc.want, privilegeDB, tc.name)
+				assert.Equal(t, []string{tc.want}, lookupDBs, tc.name)
+				assert.Equal(t, []int64{collectionIDs[tc.want]}, sentCollectionIDs, tc.name)
+			}
+		})
+	})
 }
 
 func TestProxyAdmitsExternalStructSubField(t *testing.T) {
