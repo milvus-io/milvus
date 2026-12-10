@@ -523,10 +523,7 @@ ValidateExternalStructColumnGroups(const LoonColumnGroups* c_column_groups,
                     }
                     for (const auto& child_meta : group.children) {
                         (void)milvus::storage::NormalizeExternalArrow(
-                            *empty_result,
-                            child_meta,
-                            false,
-                            group.column_name);
+                            *empty_result, child_meta, group.column_name);
                     }
                 }
             }

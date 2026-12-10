@@ -4920,3 +4920,83 @@ func (s *RefreshExternalCollectionTaskSuite) TestOrganizeSegmentsPatchesRetained
 		s.False(missing)
 	}
 }
+
+func (s *RefreshExternalCollectionTaskSuite) TestOrganizeSegmentsSamplesEverySegmentWithMissingPhysicalColumns() {
+	ctx := context.Background()
+	dir := s.T().TempDir()
+	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: dir, BucketName: dir}
+
+	origSamplePerSeg := paramtable.Get().QueryNodeCfg.ExternalCollectionSamplePerSegment.GetValue()
+	paramtable.Get().Save(paramtable.Get().QueryNodeCfg.ExternalCollectionSamplePerSegment.Key, "false")
+	defer paramtable.Get().Save(paramtable.Get().QueryNodeCfg.ExternalCollectionSamplePerSegment.Key, origSamplePerSeg)
+
+	baseSchema := &schemapb.CollectionSchema{
+		Version:      1,
+		ExternalSpec: `{"format":"parquet"}`,
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{FieldID: 101, Name: "c1", ExternalField: "c1", DataType: schemapb.DataType_Int64},
+		},
+	}
+
+	var currentSegs []*datapb.SegmentInfo
+	currentFragments := make(packed.SegmentFragments, 2)
+	var allFragments []packed.Fragment
+	for idx := 0; idx < 2; idx++ {
+		frag := packed.Fragment{
+			FilePath: filepath.Join(dir, fmt.Sprintf("top_%d.parquet", idx)),
+			StartRow: 0,
+			EndRow:   5,
+			RowCount: 5,
+		}
+		segID := int64(60 + idx)
+		mp, err := packed.CreateManifestForSegment(
+			filepath.Join(dir, fmt.Sprintf("top_manifest_%d", idx)),
+			[]string{"c1"},
+			"parquet",
+			[]packed.Fragment{frag},
+			cfg,
+		)
+		s.Require().NoError(err)
+		currentSegs = append(currentSegs, &datapb.SegmentInfo{
+			ID:             segID,
+			ManifestPath:   mp,
+			SchemaVersion:  1,
+			NumOfRows:      5,
+			StorageVersion: storage.StorageV3,
+			Binlogs:        buildFakeBinlogs(segID, 5, 40, baseSchema, "parquet"),
+		})
+		currentFragments[segID] = []packed.Fragment{frag}
+		allFragments = append(allFragments, frag)
+	}
+
+	evolvedSchema := proto.Clone(baseSchema).(*schemapb.CollectionSchema)
+	evolvedSchema.Version = 2
+	evolvedSchema.Fields = append(evolvedSchema.Fields, &schemapb.FieldSchema{
+		FieldID: 102, Name: "c2", ExternalField: "c2", DataType: schemapb.DataType_Int64, Nullable: true,
+	})
+
+	var sampleCalls atomic.Int32
+	mockSample := mockey.Mock(packed.SampleExternalFieldSizes).To(func(
+		string, int, int64, string, string, *schemapb.CollectionSchema, *indexpb.StorageConfig,
+	) (map[string]int64, error) {
+		sampleCalls.Add(1)
+		return map[string]int64{"c1": 8, "c2": 8}, nil
+	}).Build()
+	defer mockSample.UnPatch()
+
+	task := s.newTask(ctx, &datapb.RefreshExternalCollectionTaskRequest{
+		CollectionID:    1,
+		PartitionID:     2,
+		Schema:          evolvedSchema,
+		CurrentSegments: currentSegs,
+		StorageConfig:   cfg,
+		ExternalSpec:    evolvedSchema.ExternalSpec,
+	})
+	task.parsedSpec = &externalspec.ExternalSpec{Format: "parquet"}
+	task.columns = []string{"c1", "c2"}
+
+	_, err := task.organizeSegments(ctx, currentFragments, allFragments)
+	s.Require().NoError(err)
+	s.Equal(int32(2), sampleCalls.Load(), "segments with missing physical columns must each be sampled individually")
+}

@@ -4571,7 +4571,8 @@ TEST(LazyManifest, ValidateExternalStructFooterSchemaAndZeroRowVectors) {
     auto vec_meta = FieldMeta::ParseFrom(*child_vec);
     auto null_buf_floats = arrow::MakeArray(
         arrow::ArrayData::Make(arrow::float32(), 0, {nullptr, nullptr}, 0));
-    auto empty_offsets = arrow::Buffer::Wrap(std::vector<int32_t>{0});
+    const std::vector<int32_t> empty_offset_values{0};
+    auto empty_offsets = arrow::Buffer::Wrap(empty_offset_values);
     auto empty_var_list_vec = std::make_shared<arrow::ListArray>(
         arrow::list(arrow::float32()), 0, empty_offsets, null_buf_floats);
     auto empty_struct_var =
@@ -4579,16 +4580,16 @@ TEST(LazyManifest, ValidateExternalStructFooterSchemaAndZeroRowVectors) {
                                  std::vector<std::string>{"vec"})
             .ValueOrDie();
     EXPECT_NO_THROW(storage::NormalizeExternalArrow(
-        empty_struct_var, vec_meta, false, "physical"));
+        empty_struct_var, vec_meta, "physical"));
 
     auto bad_fsl_vec = std::make_shared<arrow::FixedSizeListArray>(
         arrow::fixed_size_list(arrow::float32(), 3), 0, null_buf_floats);
     auto bad_struct_fsl =
         arrow::StructArray::Make({bad_fsl_vec}, std::vector<std::string>{"vec"})
             .ValueOrDie();
-    EXPECT_THROW(storage::NormalizeExternalArrow(
-                     bad_struct_fsl, vec_meta, false, "physical"),
-                 SegcoreError);
+    EXPECT_THROW(
+        storage::NormalizeExternalArrow(bad_struct_fsl, vec_meta, "physical"),
+        SegcoreError);
 
     auto write_parquet = [&](const std::string& name,
                              const std::vector<std::string>& ints,

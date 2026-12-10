@@ -594,63 +594,91 @@ func (t *RefreshExternalCollectionTask) organizeSegments(
 		}
 	} else if len(pendingPatches) > 0 {
 		patchedSegments = make([]*datapb.SegmentInfo, len(pendingPatches))
-		p0 := pendingPatches[0]
-		patched0, avg0, err := t.patchSegmentWithAvg(ctx, p0.seg, p0.fragments, p0.plan, nil)
-		if err != nil {
-			return nil, err
+		samplePerSegment := paramtable.Get().QueryNodeCfg.ExternalCollectionSamplePerSegment.GetAsBool()
+		var reuseBindingOnlyAvg *int64
+		seedIdx := -1
+		if !samplePerSegment {
+			for i, p := range pendingPatches {
+				if len(p.plan.missingPhysicalColumns) == 0 && len(p.plan.structBindings) > 0 {
+					seedIdx = i
+					break
+				}
+			}
 		}
-		patchedSegments[0] = patched0
-		missingColumnPatchedSegments++
-		taskLog.Info(ctx, "Segment patched with missing external columns",
-			mlog.FieldSegmentID(p0.seg.GetID()),
-			mlog.String("updateReason", "missing_external_columns"),
-			mlog.Strings("missingColumns", p0.plan.missingPhysicalColumns),
-			mlog.Bool("updateStructBindings", len(p0.plan.structBindings) > 0))
-
-		if len(pendingPatches) > 1 {
-			if err := ensureContext(ctx); err != nil {
+		if seedIdx >= 0 {
+			seed := pendingPatches[seedIdx]
+			patchedSeed, avg, err := t.patchSegmentWithAvg(ctx, seed.seg, seed.fragments, seed.plan, nil)
+			if err != nil {
 				return nil, err
 			}
-			samplePerSegment := paramtable.Get().QueryNodeCfg.ExternalCollectionSamplePerSegment.GetAsBool()
-			var reuseAvg *int64
-			if !samplePerSegment {
-				reuseAvg = &avg0
+			patchedSegments[seedIdx] = patchedSeed
+			reuseBindingOnlyAvg = &avg
+			missingColumnPatchedSegments++
+			taskLog.Info(ctx, "Segment patched with missing external columns",
+				mlog.FieldSegmentID(seed.seg.GetID()),
+				mlog.String("updateReason", "missing_external_columns"),
+				mlog.Strings("missingColumns", seed.plan.missingPhysicalColumns),
+				mlog.Bool("updateStructBindings", len(seed.plan.structBindings) > 0))
+		}
+
+		remaining := len(pendingPatches)
+		if seedIdx >= 0 {
+			remaining--
+		}
+		if remaining > 0 {
+			if err := ensureContext(ctx); err != nil {
+				return nil, err
 			}
 			const patchManifestWorkers = 16
 			patchCtx, cancelPatch := context.WithCancel(ctx)
 			defer cancelPatch()
 
-			workers := min(patchManifestWorkers, len(pendingPatches)-1)
+			workers := min(patchManifestWorkers, remaining)
 			patchPool := conc.NewPool[*datapb.SegmentInfo](workers)
 			defer patchPool.Release()
 
-			futures := make([]*conc.Future[*datapb.SegmentInfo], len(pendingPatches)-1)
-			for i := 1; i < len(pendingPatches); i++ {
-				pi := pendingPatches[i]
-				futures[i-1] = patchPool.Submit(func() (*datapb.SegmentInfo, error) {
-					if err := ensureContext(patchCtx); err != nil {
-						return nil, err
-					}
-					patched, _, err := t.patchSegmentWithAvg(patchCtx, pi.seg, pi.fragments, pi.plan, reuseAvg)
-					if err != nil {
-						cancelPatch()
-						return nil, err
-					}
-					return patched, nil
+			type patchFuture struct {
+				idx int
+				fut *conc.Future[*datapb.SegmentInfo]
+			}
+			futures := make([]patchFuture, 0, remaining)
+			for i, p := range pendingPatches {
+				if i == seedIdx {
+					continue
+				}
+				idx := i
+				pi := p
+				var avgForPatch *int64
+				if len(pi.plan.missingPhysicalColumns) == 0 && len(pi.plan.structBindings) > 0 {
+					avgForPatch = reuseBindingOnlyAvg
+				}
+				futures = append(futures, patchFuture{
+					idx: idx,
+					fut: patchPool.Submit(func() (*datapb.SegmentInfo, error) {
+						if err := ensureContext(patchCtx); err != nil {
+							return nil, err
+						}
+						patched, _, err := t.patchSegmentWithAvg(patchCtx, pi.seg, pi.fragments, pi.plan, avgForPatch)
+						if err != nil {
+							cancelPatch()
+							return nil, err
+						}
+						return patched, nil
+					}),
 				})
 			}
 
 			var patchErr error
-			for i, f := range futures {
-				patched, err := f.Await()
+			for _, pf := range futures {
+				patched, err := pf.fut.Await()
 				if err != nil {
 					if patchErr == nil || errors.Is(patchErr, context.Canceled) {
 						patchErr = err
 					}
 					continue
 				}
-				patchedSegments[i+1] = patched
-				pi := pendingPatches[i+1]
+				patchedSegments[pf.idx] = patched
+				pi := pendingPatches[pf.idx]
 				missingColumnPatchedSegments++
 				taskLog.Info(ctx, "Segment patched with missing external columns",
 					mlog.FieldSegmentID(pi.seg.GetID()),
