@@ -315,16 +315,25 @@ class ElementFilterBitsNode : public PlanNode {
 
 class ProjectNode : public PlanNode {
  public:
+    // validity_only marks fields whose consumers read only the validity
+    // bitmap (count(field)); empty means every field projects its values.
     ProjectNode(const PlanNodeId& id,
                 std::vector<FieldId>&& field_ids,
                 std::vector<std::string>&& field_names,
                 std::vector<milvus::DataType>&& field_types,
-                std::vector<PlanNodePtr> sources = std::vector<PlanNodePtr>{})
+                std::vector<PlanNodePtr> sources = std::vector<PlanNodePtr>{},
+                std::vector<bool> validity_only = {})
         : PlanNode(id),
           sources_(std::move(sources)),
           field_ids_(std::move(field_ids)),
+          validity_only_(std::move(validity_only)),
           output_type_(std::make_shared<RowType>(std::move(field_names),
                                                  std::move(field_types))) {
+        AssertInfo(validity_only_.empty() ||
+                       validity_only_.size() == field_ids_.size(),
+                   "validity-only flags ({}) must match projected fields ({})",
+                   validity_only_.size(),
+                   field_ids_.size());
     }
 
     const std::vector<PlanNodePtr>&
@@ -353,9 +362,15 @@ class ProjectNode : public PlanNode {
         return field_ids_;
     }
 
+    const std::vector<bool>&
+    ValidityOnlyFields() const {
+        return validity_only_;
+    }
+
  private:
     const std::vector<PlanNodePtr> sources_;
     const std::vector<FieldId> field_ids_;
+    const std::vector<bool> validity_only_;
     const RowTypePtr output_type_;
 };
 
