@@ -354,6 +354,17 @@ func (c *countingMetaKV) WalkWithPrefix(ctx context.Context, prefix string, pagi
 	return c.MetaKv.WalkWithPrefix(ctx, prefix, paginationSize, fn)
 }
 
+type countingRangeMetaKV struct {
+	*countingMetaKV
+	walker     kv.RangeWalker
+	rangeWalks atomic.Int64
+}
+
+func (c *countingRangeMetaKV) WalkWithPrefixInRanges(ctx context.Context, prefix string, bounds []string, size int, fn func(int, []byte, []byte) error) error {
+	c.rangeWalks.Add(1)
+	return c.walker.WalkWithPrefixInRanges(ctx, prefix, bounds, size, fn)
+}
+
 func newTiKVRecoveryStore(t *testing.T) kv.MetaKv {
 	client := tikv.SetupLocalTxn()
 	t.Cleanup(func() { client.Close() })
@@ -543,7 +554,13 @@ func TestCatalogListCollectionsForRecoveryMatchesPerDatabaseReads(t *testing.T) 
 				expected[dbID] = collections
 			}
 
-			batchCatalog := NewCatalog(batchStore).(*Catalog)
+			var ranged *countingRangeMetaKV
+			var batchKV kv.MetaKv = batchStore
+			if name == "etcd" {
+				ranged = &countingRangeMetaKV{countingMetaKV: batchStore, walker: batchStore.MetaKv.(kv.RangeWalker)}
+				batchKV = ranged
+			}
+			batchCatalog := NewCatalog(batchKV).(*Catalog)
 			actual, err := batchCatalog.ListCollectionsForRecovery(ctx, dbIDs, typeutil.MaxTimestamp)
 			require.NoError(t, err)
 
@@ -578,7 +595,12 @@ func TestCatalogListCollectionsForRecoveryMatchesPerDatabaseReads(t *testing.T) 
 
 			// One scan per prefix, and no per-database or per-collection reads.
 			assert.Zero(t, batchStore.loadWithPrefix.Load())
-			assert.EqualValues(t, 6, batchStore.walkWithPrefix.Load())
+			if ranged != nil {
+				assert.EqualValues(t, 4, ranged.rangeWalks.Load())
+				assert.EqualValues(t, 2, batchStore.walkWithPrefix.Load())
+			} else {
+				assert.EqualValues(t, 6, batchStore.walkWithPrefix.Load())
+			}
 		})
 	}
 }
