@@ -82,6 +82,8 @@ NewPackedFFIReaderWithManifest(const LoonManifest* loon_manifest,
  * This is used when the caller already has the physical file layout, such as
  * StorageV3 deltalogs from a manifest. The reader uses the same property
  * injection and CMEK path as NewPackedFFIReaderWithManifest.
+ *
+ * schema may be NULL: each column's type is then taken from the source format.
  */
 CStatus
 NewPackedFFIReaderWithColumnGroups(const LoonColumnGroups* column_groups,

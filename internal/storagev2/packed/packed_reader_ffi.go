@@ -191,10 +191,15 @@ func openFFIPackedReader(
 	extfs ExternalSpecContext,
 	open ffiReaderOpenFunc,
 ) (*FFIPackedReader, error) {
-	var cas cdata.CArrowSchema
-	cdata.ExportArrowSchema(schema, &cas)
-	cSchema := (*C.struct_ArrowSchema)(unsafe.Pointer(&cas))
-	defer cdata.ReleaseCArrowSchema(&cas)
+	// A nil schema makes milvus-storage take each column's type from the source
+	// format, and the stream below then reports those native types.
+	var cSchema *C.struct_ArrowSchema
+	if schema != nil {
+		var cas cdata.CArrowSchema
+		cdata.ExportArrowSchema(schema, &cas)
+		cSchema = (*C.struct_ArrowSchema)(unsafe.Pointer(&cas))
+		defer cdata.ReleaseCArrowSchema(&cas)
+	}
 
 	var cPackedReader C.CFFIPackedReader
 
@@ -246,6 +251,13 @@ func openFFIPackedReader(
 		return nil, merr.WrapErrStorage(err, "failed to import record reader")
 	}
 
+	if schema == nil {
+		// Without a requested schema, the stream's own schema describes the
+		// records, so Schema() stays non-nil.
+		if withSchema, ok := recordReader.(interface{ Schema() *arrow.Schema }); ok {
+			schema = withSchema.Schema()
+		}
+	}
 	return &FFIPackedReader{
 		cPackedReader: cPackedReader,
 		recordReader:  recordReader,
