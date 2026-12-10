@@ -285,14 +285,16 @@ func ViewFilterResult(parts []*ViewSearchPart) *internalpb.SearchResults {
 		remote += p.result.GetMetadata().StorageCost.ScannedRemoteBytes
 		out.CostAggregation.TotalRelatedDataSize += segments.GetSegmentRelatedDataSize(p.segment)
 	}
-	if parts[0].request != nil && parts[0].request.ExplainLevel() != planpb.ExplainLevel_ExplainLevelNone {
-		results := make([]*segments.SearchResult, len(parts))
-		segs := make([]segments.Segment, len(parts))
-		for i, p := range parts {
-			results[i] = p.result
-			segs[i] = p.segment
+	if parts[0].request != nil {
+		if level := parts[0].request.ExplainLevel(); level != planpb.ExplainLevel_ExplainLevelNone {
+			results := make([]*segments.SearchResult, len(parts))
+			segs := make([]segments.Segment, len(parts))
+			for i, p := range parts {
+				results[i] = p.result
+				segs[i] = p.segment
+			}
+			out.Explain = buildSearchExplain(parts[0].search.ctx, results, segs, true, parts[0].request.EnableExprCache(), level)
 		}
-		out.Explain = buildSearchExplain(parts[0].search.ctx, results, segs, true, parts[0].request.EnableExprCache())
 	}
 	out.FeatureBits |= segments.ColdReadFeatureBit(remote)
 	out.CostAggregation.ServiceTime = parts[0].search.tr.ElapseSpan().Milliseconds()
@@ -533,8 +535,10 @@ func (h *ViewSearchHits) Results(ctx context.Context) ([]*internalpb.SearchResul
 		segs[i] = part.segment
 		bits |= part.result.ScanFeatureBits() | part.sharedColdRead
 	}
-	if p.request != nil && p.request.ExplainLevel() != planpb.ExplainLevel_ExplainLevelNone {
-		t.explain = buildSearchExplain(ctx, results, segs, false, p.request.EnableExprCache())
+	if p.request != nil {
+		if level := p.request.ExplainLevel(); level != planpb.ExplainLevel_ExplainLevelNone {
+			t.explain = buildSearchExplain(ctx, results, segs, false, p.request.EnableExprCache(), level)
+		}
 	}
 	for member, out := range h.outputs {
 		if err := t.encodeAndAssignReducedResult(member, out, p.request.Plan().GetMetricType(), t.tr, h.relatedDataSize); err != nil {

@@ -142,8 +142,8 @@ func (t *Search) Execute(manager *segments.Manager, selected []segments.Segment)
 	if err != nil {
 		return err
 	}
-	if searchReq.ExplainLevel() != planpb.ExplainLevel_ExplainLevelNone {
-		t.explain = buildSearchExplain(t.ctx, results, searchedSegments, searchReq.FilterOnly(), searchReq.EnableExprCache())
+	if level := searchReq.ExplainLevel(); level != planpb.ExplainLevel_ExplainLevelNone {
+		t.explain = buildSearchExplain(t.ctx, results, searchedSegments, searchReq.FilterOnly(), searchReq.EnableExprCache(), level)
 	}
 
 	// In filter-only mode, extract filter statistics and return early.
@@ -373,10 +373,9 @@ func (t *Search) Execute(manager *segments.Manager, selected []segments.Segment)
 }
 
 // buildSearchExplain merges per-segment execution explain payloads into a single
-// worker-level ExplainSegmentGroup, recording per-segment references on Stage 2
-// / normal searches so HybridSearch computes an exact segment union before
-// Proxy strips them.
-func buildSearchExplain(ctx context.Context, results []*segments.SearchResult, searchedSegments []segments.Segment, filterOnly bool, enableExprCache bool) *explainpb.ExecutionExplain {
+// worker-level ExplainSegmentGroup, recording per-segment stats on Stage 2 /
+// normal searches (and per-segment operator pipelines when level is Detail).
+func buildSearchExplain(ctx context.Context, results []*segments.SearchResult, searchedSegments []segments.Segment, filterOnly bool, enableExprCache bool, level planpb.ExplainLevel) *explainpb.ExecutionExplain {
 	var rawSegments []*explainpb.ExecutionExplain
 	for i, result := range results {
 		if i >= len(searchedSegments) {
@@ -394,8 +393,13 @@ func buildSearchExplain(ctx context.Context, results []*segments.SearchResult, s
 		if node == nil {
 			continue
 		}
-		if filterOnly {
-			if g := node.GetGroup(); g != nil {
+		if g := node.GetGroup(); g != nil {
+			var segID int64
+			if seg := searchedSegments[i]; seg != nil {
+				segID = seg.ID()
+			}
+			isGrowing := g.GetGrowingSegments() > 0
+			if filterOnly {
 				g.Segments = 0
 				g.SealedSegments = 0
 				g.GrowingSegments = 0
@@ -416,21 +420,29 @@ func buildSearchExplain(ctx context.Context, results []*segments.SearchResult, s
 					}
 				}
 				g.Operators = stage1Ops
+				if level == planpb.ExplainLevel_ExplainLevelDetail && (len(g.Operators) > 0 || len(g.Hints) > 0) {
+					g.SegmentStats = []*explainpb.ExplainSegmentStats{{
+						SegmentId: segID,
+						IsGrowing: isGrowing,
+						Operators: g.Operators,
+						Hints:     g.GetHints(),
+					}}
+				}
+			} else {
+				if enableExprCache && !isGrowing {
+					g.Hints = nil
+				}
+				segStats := &explainpb.ExplainSegmentStats{
+					SegmentId: segID,
+					RowsTotal: g.GetRowsTotal(),
+					IsGrowing: isGrowing,
+				}
+				if level == planpb.ExplainLevel_ExplainLevelDetail {
+					segStats.Operators = g.GetOperators()
+					segStats.Hints = g.GetHints()
+				}
+				g.SegmentStats = []*explainpb.ExplainSegmentStats{segStats}
 			}
-		} else if g := node.GetGroup(); g != nil {
-			var segID int64
-			if seg := searchedSegments[i]; seg != nil {
-				segID = seg.ID()
-			}
-			isGrowing := g.GetGrowingSegments() > 0
-			if enableExprCache && !isGrowing {
-				g.Hints = nil
-			}
-			g.SegmentStats = []*explainpb.ExplainSegmentStats{{
-				SegmentId: segID,
-				RowsTotal: g.GetRowsTotal(),
-				IsGrowing: isGrowing,
-			}}
 		}
 		rawSegments = append(rawSegments, node)
 	}

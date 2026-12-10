@@ -89,11 +89,15 @@ message ExplainOpStats {
 }
 
 // Per-segment statistics carried on search explain groups so HybridSearch can
-// compute the exact segment set-union before Proxy strips it.
+// compute the exact segment set-union before Proxy strips summary-only entries.
+// When explain="detail" is requested, operators and hints hold the segment's
+// pipeline and per-hint outcomes.
 message ExplainSegmentStats {
   int64 segment_id = 1;
   int64 rows_total = 2;
   bool is_growing = 3;
+  repeated ExplainOpStats operators = 4;
+  repeated ExplainHintStats hints = 5;
 }
 
 message ExplainHintReasonStats {

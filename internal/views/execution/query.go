@@ -248,8 +248,8 @@ func (t *Query) finishRetrieve(reducedResult *segcorepb.RetrieveResults, arrowSe
 	cost.ServiceTime = tr.ElapseSpan().Milliseconds()
 
 	var explainNode *explainpb.ExecutionExplain
-	if retrievePlan.ExplainLevel() != planpb.ExplainLevel_ExplainLevelNone {
-		explainNode = queryNodeExplain(t.ctx, results)
+	if level := retrievePlan.ExplainLevel(); level != planpb.ExplainLevel_ExplainLevelNone {
+		explainNode = queryNodeExplain(t.ctx, results, level)
 	}
 
 	t.result = &internalpb.RetrieveResults{
@@ -315,6 +315,7 @@ func (t *Query) MaterializeResult() *internalpb.MaterializeResults {
 func queryNodeExplain(
 	ctx context.Context,
 	results []segments.RetrieveSegmentResult,
+	level planpb.ExplainLevel,
 ) *explainpb.ExecutionExplain {
 	var rawSegments []*explainpb.ExecutionExplain
 	for _, result := range results {
@@ -330,6 +331,21 @@ func queryNodeExplain(
 			}
 			mlog.Warn(ctx, "failed to decode segment execution explain", mlog.Int64("segmentID", segID), mlog.Err(err))
 			continue
+		}
+		if level == planpb.ExplainLevel_ExplainLevelDetail {
+			if g := node.GetGroup(); g != nil {
+				var segID int64
+				if result.Segment != nil {
+					segID = result.Segment.ID()
+				}
+				g.SegmentStats = []*explainpb.ExplainSegmentStats{{
+					SegmentId: segID,
+					RowsTotal: g.GetRowsTotal(),
+					IsGrowing: g.GetGrowingSegments() > 0,
+					Operators: g.GetOperators(),
+					Hints:     g.GetHints(),
+				}}
+			}
 		}
 		rawSegments = append(rawSegments, node)
 	}

@@ -810,3 +810,197 @@ func TestMergeTimeAccumCommutativeAndStripsUnknownFields(t *testing.T) {
 	require.Len(t, merged.GetGroup().GetSegmentStats(), 1)
 	assert.Empty(t, merged.GetGroup().GetSegmentStats()[0].ProtoReflect().GetUnknown())
 }
+
+func TestSegmentStatsDetailMergeHybridAndTwoStage(t *testing.T) {
+	withDetail := func(growing bool, segID, rows int64, ops ...*explainpb.ExplainOpStats) *explainpb.ExecutionExplain {
+		ex := singleSegmentExplain(growing, rows, ops...)
+		ex.Group.SegmentStats = []*explainpb.ExplainSegmentStats{{
+			SegmentId: segID,
+			RowsTotal: rows,
+			IsGrowing: growing,
+			Operators: append([]*explainpb.ExplainOpStats(nil), ops...),
+		}}
+		return ex
+	}
+
+	// Single-segment detail snapshots merge associatively and commutatively across workers.
+	segA := withDetail(false, 101, 200,
+		&explainpb.ExplainOpStats{
+			Kind:     explainpb.ExplainOp_EXPLAIN_OP_VECTOR_SEARCH,
+			Segments: 1,
+			RowsIn:   10,
+			RowsOut:  5,
+			Time:     &explainpb.ExplainTimeAccum{Count: 1, SumNs: 400_000, MinNs: 400_000, MaxNs: 400_000},
+		},
+		&explainpb.ExplainOpStats{
+			Kind:     explainpb.ExplainOp_EXPLAIN_OP_FILTER,
+			Segments: 1,
+			RowsIn:   200,
+			RowsOut:  10,
+			Time:     &explainpb.ExplainTimeAccum{Count: 1, SumNs: 1_000_000, MinNs: 1_000_000, MaxNs: 1_000_000},
+		},
+	)
+	segB := withDetail(true, 102, 50,
+		&explainpb.ExplainOpStats{
+			Kind:     explainpb.ExplainOp_EXPLAIN_OP_VECTOR_SEARCH,
+			Segments: 1,
+			RowsIn:   50,
+			RowsOut:  10,
+			Time:     &explainpb.ExplainTimeAccum{Count: 1, SumNs: 2_000_000, MinNs: 2_000_000, MaxNs: 2_000_000},
+		},
+	)
+
+	ab := Merge(segA, segB)
+	ba := Merge(segB, segA)
+	require.NotNil(t, ab)
+	assert.True(t, proto.Equal(ab, ba), "Merge with detail SegmentStats must be commutative")
+	require.Len(t, ab.GetGroup().GetSegmentStats(), 2)
+	assert.Equal(t, int64(101), ab.GetGroup().GetSegmentStats()[0].GetSegmentId())
+	assert.False(t, ab.GetGroup().GetSegmentStats()[0].GetIsGrowing())
+	assert.Equal(t, int64(200), ab.GetGroup().GetSegmentStats()[0].GetRowsTotal())
+	require.Len(t, ab.GetGroup().GetSegmentStats()[0].GetOperators(), 2)
+	assert.Equal(t, explainpb.ExplainOp_EXPLAIN_OP_FILTER, ab.GetGroup().GetSegmentStats()[0].GetOperators()[0].GetKind())
+	assert.Equal(t, explainpb.ExplainOp_EXPLAIN_OP_VECTOR_SEARCH, ab.GetGroup().GetSegmentStats()[0].GetOperators()[1].GetKind())
+	assert.Equal(t, int64(102), ab.GetGroup().GetSegmentStats()[1].GetSegmentId())
+	assert.True(t, ab.GetGroup().GetSegmentStats()[1].GetIsGrowing())
+
+	// Same-segment merge with unsorted/unknown ops and an empty-ops peer remains commutative.
+	unsortedSeg := &explainpb.ExecutionExplain{
+		Group: &explainpb.ExplainSegmentGroup{
+			Segments:       1,
+			SealedSegments: 1,
+			RowsTotal:      100,
+			SegmentStats: []*explainpb.ExplainSegmentStats{{
+				SegmentId: 909,
+				RowsTotal: 100,
+				Operators: []*explainpb.ExplainOpStats{
+					{Kind: explainpb.ExplainOp_EXPLAIN_OP_VECTOR_SEARCH, Segments: 1, RowsIn: 10, RowsOut: 5},
+					{Kind: explainpb.ExplainOp_EXPLAIN_OP_UNKNOWN, Segments: 1},
+					{Kind: explainpb.ExplainOp_EXPLAIN_OP_FILTER, Segments: 1, RowsIn: 100, RowsOut: 10},
+				},
+			}},
+		},
+	}
+	emptyOpsSameSeg := &explainpb.ExecutionExplain{
+		Group: &explainpb.ExplainSegmentGroup{
+			SegmentStats: []*explainpb.ExplainSegmentStats{{
+				SegmentId: 909,
+				RowsTotal: 100,
+			}},
+		},
+	}
+	commAB := Merge(unsortedSeg, emptyOpsSameSeg)
+	commBA := Merge(emptyOpsSameSeg, unsortedSeg)
+	assert.True(t, proto.Equal(commAB, commBA), "same-segment merge with empty ops must stay commutative")
+	require.Len(t, commAB.GetGroup().GetSegmentStats(), 1)
+	require.Len(t, commAB.GetGroup().GetSegmentStats()[0].GetOperators(), 2)
+	assert.Equal(t, explainpb.ExplainOp_EXPLAIN_OP_FILTER, commAB.GetGroup().GetSegmentStats()[0].GetOperators()[0].GetKind())
+	assert.Equal(t, explainpb.ExplainOp_EXPLAIN_OP_VECTOR_SEARCH, commAB.GetGroup().GetSegmentStats()[0].GetOperators()[1].GetKind())
+
+	// HybridSearch AssembleHybrid computes exact top-level union via unified SegmentStats
+	// and retains per-sub-search detail SegmentStats while stripping top-level SegmentStats.
+	hSub0 := WrapSubSearch(0, []*explainpb.ExecutionExplain{segA})
+	hSub1 := WrapSubSearch(1, []*explainpb.ExecutionExplain{segA, segB})
+	hAssembled := AssembleHybrid(hSub0, hSub1)
+	require.NotNil(t, hAssembled)
+	assert.Equal(t, int64(2), hAssembled.GetGroup().GetSegments())
+	assert.Equal(t, int64(1), hAssembled.GetGroup().GetSealedSegments())
+	assert.Equal(t, int64(1), hAssembled.GetGroup().GetGrowingSegments())
+	assert.Equal(t, int64(250), hAssembled.GetGroup().GetRowsTotal())
+	assert.Empty(t, hAssembled.GetGroup().GetSegmentStats())
+	assert.Len(t, hAssembled.GetSubSearches()[0].GetGroup().GetSegmentStats(), 1)
+	assert.Len(t, hAssembled.GetSubSearches()[1].GetGroup().GetSegmentStats(), 2)
+
+	// Two-Stage Search pairs Stage 1 stage1_filter into matching sealed SegmentStats via Merge.
+	s1Seg1 := &explainpb.ExecutionExplain{
+		Group: &explainpb.ExplainSegmentGroup{
+			Operators: []*explainpb.ExplainOpStats{{
+				Kind:     explainpb.ExplainOp_EXPLAIN_OP_STAGE1_FILTER,
+				Segments: 1,
+				RowsIn:   1000,
+				RowsOut:  50,
+				Time:     &explainpb.ExplainTimeAccum{Count: 1, SumNs: 900_000, MinNs: 900_000, MaxNs: 900_000},
+				Conditions: []*explainpb.ExplainConditionStats{{
+					ExprId:   1,
+					FieldId:  101,
+					Segments: 1,
+					RowsIn:   1000,
+					IdxScan:  1000,
+					RowsOut:  50,
+					Used: []*explainpb.ExplainIndexUseStats{{
+						IndexId:  501,
+						Family:   "ngram",
+						Segments: 1,
+						IdxScan:  1000,
+					}},
+				}},
+			}},
+			SegmentStats: []*explainpb.ExplainSegmentStats{{
+				SegmentId: 301,
+				Operators: []*explainpb.ExplainOpStats{{
+					Kind:     explainpb.ExplainOp_EXPLAIN_OP_STAGE1_FILTER,
+					Segments: 1,
+					RowsIn:   1000,
+					RowsOut:  50,
+					Time:     &explainpb.ExplainTimeAccum{Count: 1, SumNs: 900_000, MinNs: 900_000, MaxNs: 900_000},
+					Conditions: []*explainpb.ExplainConditionStats{{
+						ExprId:   1,
+						FieldId:  101,
+						Segments: 1,
+						RowsIn:   1000,
+						IdxScan:  1000,
+						RowsOut:  50,
+						Used: []*explainpb.ExplainIndexUseStats{{
+							IndexId:  501,
+							Family:   "ngram",
+							Segments: 1,
+							IdxScan:  1000,
+						}},
+					}},
+				}},
+			}},
+		},
+	}
+	s2Seg1 := withDetail(false, 301, 1000,
+		&explainpb.ExplainOpStats{
+			Kind:           explainpb.ExplainOp_EXPLAIN_OP_FILTER,
+			Segments:       1,
+			CachedSegments: 1,
+			RowsIn:         1000,
+			RowsOut:        50,
+			Time:           &explainpb.ExplainTimeAccum{Count: 1, SumNs: 5_000, MinNs: 5_000, MaxNs: 5_000},
+		},
+		&explainpb.ExplainOpStats{
+			Kind:     explainpb.ExplainOp_EXPLAIN_OP_VECTOR_SEARCH,
+			Segments: 1,
+			RowsIn:   50,
+			RowsOut:  10,
+			Time:     &explainpb.ExplainTimeAccum{Count: 1, SumNs: 300_000, MinNs: 300_000, MaxNs: 300_000},
+		},
+	)
+	paired := Merge(s2Seg1, s1Seg1)
+	pairedRev := Merge(s1Seg1, s2Seg1)
+	assert.True(t, proto.Equal(paired, pairedRev))
+	require.Len(t, paired.GetGroup().GetSegmentStats(), 1)
+	d301 := paired.GetGroup().GetSegmentStats()[0]
+	assert.Equal(t, int64(301), d301.GetSegmentId())
+	assert.Equal(t, int64(1000), d301.GetRowsTotal())
+	require.Len(t, d301.GetOperators(), 3)
+	assert.Equal(t, explainpb.ExplainOp_EXPLAIN_OP_STAGE1_FILTER, d301.GetOperators()[0].GetKind())
+	assert.Equal(t, explainpb.ExplainOp_EXPLAIN_OP_FILTER, d301.GetOperators()[1].GetKind())
+	assert.Equal(t, explainpb.ExplainOp_EXPLAIN_OP_VECTOR_SEARCH, d301.GetOperators()[2].GetKind())
+
+	// Stage 2 sealed segments omit duplicate cached hints in buildSearchExplain,
+	// so Merge preserves Stage 1's per-segment Hints commutatively.
+	s1Seg1.Group.Hints = []*explainpb.ExplainHintStats{{IndexId: 501, UsedSegments: 1}}
+	s1Seg1.Group.SegmentStats[0].Hints = []*explainpb.ExplainHintStats{{IndexId: 501, UsedSegments: 1}}
+	twoStage := Merge(s1Seg1, s2Seg1)
+	assert.True(t, proto.Equal(twoStage, Merge(s2Seg1, s1Seg1)))
+	require.Len(t, twoStage.GetGroup().GetHints(), 1)
+	assert.Equal(t, int64(1), twoStage.GetGroup().GetHints()[0].GetUsedSegments())
+	assert.Empty(t, twoStage.GetGroup().GetHints()[0].GetUnused())
+	require.Len(t, twoStage.GetGroup().GetSegmentStats(), 1)
+	require.Len(t, twoStage.GetGroup().GetSegmentStats()[0].GetHints(), 1)
+	assert.Equal(t, int64(1), twoStage.GetGroup().GetSegmentStats()[0].GetHints()[0].GetUsedSegments())
+	assert.Empty(t, twoStage.GetGroup().GetSegmentStats()[0].GetHints()[0].GetUnused())
+}
