@@ -562,6 +562,11 @@ func (suite *ResultSuite) TestReduceSearchResults_FilterIncludesResultData() {
 				Segments:       1,
 				SealedSegments: 1,
 				RowsTotal:      100,
+				SegmentStats: []*explainpb.ExplainSegmentStats{{
+					SegmentId: 101,
+					RowsTotal: 100,
+					Operators: []*explainpb.ExplainOpStats{{Kind: explainpb.ExplainOp_EXPLAIN_OP_VECTOR_SEARCH, Segments: 1}},
+				}},
 			},
 		},
 	}
@@ -571,6 +576,12 @@ func (suite *ResultSuite) TestReduceSearchResults_FilterIncludesResultData() {
 				Segments:        1,
 				GrowingSegments: 1,
 				RowsTotal:       80,
+				SegmentStats: []*explainpb.ExplainSegmentStats{{
+					SegmentId: 102,
+					IsGrowing: true,
+					RowsTotal: 80,
+					Operators: []*explainpb.ExplainOpStats{{Kind: explainpb.ExplainOp_EXPLAIN_OP_VECTOR_SEARCH, Segments: 1}},
+				}},
 			},
 		},
 	}
@@ -591,6 +602,7 @@ func (suite *ResultSuite) TestReduceSearchResults_FilterIncludesResultData() {
 	suite.Same(resultData, out.GetResultData())
 	suite.Equal(int64(2), out.GetExplain().GetGroup().GetSegments())
 	suite.Equal(int64(180), out.GetExplain().GetGroup().GetRowsTotal())
+	suite.Len(out.GetExplain().GetGroup().GetSegmentStats(), 2)
 	suite.Equal(int64(1), emptyWithExplain.GetExplain().GetGroup().GetSegments())
 	suite.Equal(int64(80), emptyWithExplain.GetExplain().GetGroup().GetRowsTotal())
 }
