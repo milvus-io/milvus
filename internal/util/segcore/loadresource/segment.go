@@ -382,7 +382,7 @@ func canSkipExternalRawDataLoading(schema *schemapb.CollectionSchema, indexedFie
 			// delete/reinsert ordering.
 			return false
 		}
-		policy := getFieldWarmupPolicyForLoading(field)
+		policy := getFieldWarmupPolicyForLoading(schema, field)
 		if _, hasIndex := indexedFields[field.GetFieldID()]; typeutil.IsVectorType(field.GetDataType()) && !hasIndex {
 			// Interim preparation can read raw vectors even when warmup is disabled.
 			if options.EnableInterimSegmentIndex && !options.GrowingMmapEnabled && supportInterimIndexDataTypeForLoading(field.GetDataType()) {
@@ -413,9 +413,16 @@ func externalRawDataLoadingCanBeSkipped(schema *schemapb.CollectionSchema, info 
 	return canSkipExternalRawDataLoading(schema, indexedFields, info.GetTextStatsLogs(), options)
 }
 
-func getFieldWarmupPolicyForLoading(field *schemapb.FieldSchema) string {
+func getFieldWarmupPolicyForLoading(schema *schemapb.CollectionSchema, field *schemapb.FieldSchema) string {
 	policy, exist := common.GetWarmupPolicy(field.GetTypeParams()...)
 	if exist {
+		return policy
+	}
+	key := common.WarmupScalarFieldKey
+	if typeutil.IsVectorType(field.GetDataType()) {
+		key = common.WarmupVectorFieldKey
+	}
+	if policy, exist := common.GetWarmupPolicyByKey(key, schema.GetProperties()...); exist {
 		return policy
 	}
 	if typeutil.IsVectorType(field.GetDataType()) {

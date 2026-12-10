@@ -1015,3 +1015,18 @@ func TestLoadingExtrasSaturate(t *testing.T) {
 	require.Equal(t, uint64(math.MaxUint64), scaleLoadBytes(float64(math.MaxUint64), 2))
 	require.Equal(t, uint64(12), scaleLoadBytes(8, 1.5))
 }
+
+func TestLoadingWarmupPolicyPrecedence(t *testing.T) {
+	paramtable.Init()
+	for _, dataType := range []schemapb.DataType{schemapb.DataType_Int64, schemapb.DataType_FloatVector} {
+		field := &schemapb.FieldSchema{DataType: dataType}
+		key := common.WarmupScalarFieldKey
+		if dataType == schemapb.DataType_FloatVector {
+			key = common.WarmupVectorFieldKey
+		}
+		schema := &schemapb.CollectionSchema{Properties: []*commonpb.KeyValuePair{{Key: key, Value: common.WarmupSync}}}
+		require.Equal(t, common.WarmupSync, getFieldWarmupPolicyForLoading(schema, field))
+		field.TypeParams = []*commonpb.KeyValuePair{{Key: common.WarmupKey, Value: common.WarmupDisable}}
+		require.Equal(t, common.WarmupDisable, getFieldWarmupPolicyForLoading(schema, field))
+	}
+}
