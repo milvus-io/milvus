@@ -376,6 +376,22 @@ func (c *Client) Flush(ctx context.Context, option FlushOption, callOptions ...g
 			return err
 		}
 
+		// A successful Flush response must carry an entry per requested
+		// collection. If the collection is missing, the zero-value fallbacks
+		// (empty segment IDs, flushTs == 0) would make Await poll GetFlushState
+		// with nothing to watch; the server then reports flushed immediately,
+		// fabricating a flush guarantee for data that was never flushed. Fail
+		// fast instead of silently degrading the wait.
+		if _, ok := resp.GetCollSegIDs()[collectionName]; !ok {
+			return merr.WrapErrServiceInternal("flush response missing segment IDs entry for collection %s", collectionName)
+		}
+		if _, ok := resp.GetFlushCollSegIDs()[collectionName]; !ok {
+			return merr.WrapErrServiceInternal("flush response missing flushed segment IDs entry for collection %s", collectionName)
+		}
+		if _, ok := resp.GetCollFlushTs()[collectionName]; !ok {
+			return merr.WrapErrServiceInternal("flush response missing flush timestamp entry for collection %s", collectionName)
+		}
+
 		task = &FlushTask{
 			client:             c,
 			collectionName:     collectionName,
