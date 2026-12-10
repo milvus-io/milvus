@@ -58,7 +58,7 @@ Non-goals:
 | Explain level | `explain` | `explain` (`string` or `bool`) | `""` / `"false"` (off), `"true"` / `"default"` / `"summary"`, `"detail"` |
 | Explain format | `explain_format` | `explainFormat` (`string`) | `"text"` (default) or `"json"` |
 
-On gRPC, both keys are accepted at top level or inside the `"params"` JSON blob. On RESTful v2, both are top-level fields, and specifying them in both top level and nested `searchParams` is rejected. On `HybridSearch`, `explain` and `explain_format` apply to the outer request only and are rejected on individual sub-requests. (This document specifies the complete Execution Explain design; latency timing and `explain="detail"` are enabled in the subsequent implementation stages.)
+On gRPC, both keys are accepted at top level or inside the `"params"` JSON blob. On RESTful v2, both are top-level fields, and specifying them in both top level and nested `searchParams` is rejected. On `HybridSearch`, `explain` and `explain_format` apply to the outer request only and are rejected on individual sub-requests.
 
 Example RESTful v2 search request with detailed text explain:
 

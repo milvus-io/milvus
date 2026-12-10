@@ -207,8 +207,8 @@ func (t *Query) finishRetrieve(reducedResult *segcorepb.RetrieveResults, arrowSe
 	}
 
 	var explainNode *explainpb.ExecutionExplain
-	if retrievePlan.ExplainLevel() != planpb.ExplainLevel_ExplainLevelNone {
-		explainNode = queryNodeExplain(t.ctx, results)
+	if level := retrievePlan.ExplainLevel(); level != planpb.ExplainLevel_ExplainLevelNone {
+		explainNode = queryNodeExplain(t.ctx, results, level)
 	}
 
 	t.result = &internalpb.RetrieveResults{
