@@ -105,3 +105,6 @@ func TestSealedCutoverPreservesAlreadyAcquiredHandles(t *testing.T) {
 	held[0].Release()
 	require.Equal(t, int32(1), released.Load())
 }
+
+func (r *Runtime) markGrowingTimeTick(tick uint64)   { r.markTimeTicks(tick, 0) }
+func (r *Runtime) markTransformTimeTick(tick uint64) { r.markTimeTicks(0, tick) }

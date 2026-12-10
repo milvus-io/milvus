@@ -132,9 +132,8 @@ func (r *Runtime) PreparePartitions(ctx context.Context, meta *viewpb.QueryViewM
 			r.eventMu.Unlock()
 			return context.Canceled
 		}
-		for id, segment := range next.segments {
-			r.segments[id] = segment
-			r.segmentIDs = append(r.segmentIDs, id)
+		for _, segment := range next.segments {
+			r.attachSegmentLocked(segment)
 		}
 		for id := range missing {
 			r.loadedPartitions[id] = struct{}{}
