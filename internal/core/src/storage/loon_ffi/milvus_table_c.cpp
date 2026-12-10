@@ -27,6 +27,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "milvus-storage/common/config.h"
 #include "milvus-storage/ffi_c.h"
 #include "milvus-storage/ffi_internal/bridge.h"
 #include "milvus-storage/ffi_internal/ffi_error_code.h"
@@ -339,11 +340,37 @@ HasExternalSource(const char* external_source) {
 // milvus-storage reads a path without a URI scheme through this cluster's own
 // storage (the fs.* properties), and a URI only through the extfs.*
 // filesystems; see FilesystemCache::resolve_config. A path named by an
-// external source must never take the first route.
+// external source must never take the first route, and must not turn into
+// such a path in a later reader:
+// - a string that StorageUri::Parse rejects cannot be opened as it is, but a
+//   manifest reader joins a path it does not see as a URI under the manifest
+//   base path, and the joined path has no scheme;
+// - a URI whose key starts with '/' (an empty segment after the bucket, or an
+//   encoded '/') becomes an absolute path without a scheme when a Go reader
+//   strips the extfs bucket from it.
 bool
 RoutesToClusterStorage(const std::string& path) {
     auto parsed = milvus_storage::StorageUri::Parse(path);
-    return parsed.ok() && parsed.ValueOrDie().IsRelativeUri();
+    if (!parsed.ok()) {
+        return true;
+    }
+    const auto& uri = parsed.ValueOrDie();
+    return uri.IsRelativeUri() || (!uri.key.empty() && uri.key.front() == '/');
+}
+
+// A milvus-table source is a Milvus snapshot, whose column groups Milvus wrote
+// in one of these formats. Readers of some formats, such as Iceberg, open
+// more files that a file's properties name, and choose a filesystem for each
+// of those paths again.
+void
+CheckMilvusTableSourceFormat(const std::string& format) {
+    if (format != LOON_FORMAT_PARQUET && format != LOON_FORMAT_VORTEX) {
+        throw LoonFFIError(LOON_INVALID_ARGS,
+                           milvus::ErrorCode::InvalidParameter,
+                           "milvus-table source column group format must be " +
+                               std::string(LOON_FORMAT_PARQUET) + " or " +
+                               std::string(LOON_FORMAT_VORTEX) + ": " + format);
+    }
 }
 
 void
@@ -555,6 +582,7 @@ BuildTargetColumnGroups(
         if (source_group.format == nullptr) {
             throw std::runtime_error("source column group has null format");
         }
+        CheckMilvusTableSourceFormat(source_group.format);
         target_group.format = source_group.format;
         if (source_group.files == nullptr && source_group.num_of_files > 0) {
             throw std::runtime_error(
@@ -1040,6 +1068,7 @@ loon_milvus_table_resolve_source_column_groups(
             if (group == nullptr) {
                 continue;
             }
+            CheckMilvusTableSourceFormat(group->format);
             for (auto& file : group->files) {
                 file.path = MakeExternalUriForSourcePath(
                     file.path, external_source, properties);

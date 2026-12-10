@@ -22,6 +22,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -56,6 +57,16 @@ func TestCheckMilvusTableExternalPath(t *testing.T) {
 		{path: ""},
 		// milvus-storage cannot parse it as a URI and treats it as a path.
 		{path: "s3://storage:9000/snapshots/files/insert_log/1 2"},
+		// milvus-storage rejects these as storage URIs; a manifest reader
+		// would join them under the manifest base path.
+		{path: "s3://snapshots//files/delta_log/1/2/20/7"},
+		{path: "s3://snapshots/%2Ffiles/delta_log/1/2/20/7"},
+		{path: "s3://h//../../files/_delta/7"},
+		{path: "s3://snapshots"},
+		// The key starts with '/', so stripping the bucket leaves an
+		// absolute path.
+		{path: "s3://storage:9000/snapshots//files/delta_log/1/2/20/7"},
+		{path: "s3://storage:9000/snapshots/%2Ffiles/delta_log/1/2/20/7"},
 	} {
 		t.Run(tc.path, func(t *testing.T) {
 			err := checkMilvusTableExternalPath(tc.path, tc.path)
@@ -135,17 +146,40 @@ func TestExploreMilvusTableRejectsSnapshotPathsOutsideExternalSource(t *testing.
 			LogPath: "/var/lib/milvus/data/delta_log/1/2/20/7", EntriesNum: 1,
 		}}}},
 	}
-	for _, tc := range []struct {
+	l0WithDeltalog := func(logPath string) *datapb.SegmentDescription {
+		return &datapb.SegmentDescription{
+			SegmentId: 20, SegmentLevel: datapb.SegmentLevel_L0,
+			Deltalogs: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{
+				LogPath: logPath, EntriesNum: 1,
+			}}}},
+		}
+	}
+	type rejectCase struct {
 		name     string
 		manifest string
 		base     string
 		segment  *datapb.SegmentDescription
 		badPath  string
-	}{
+	}
+	cases := []rejectCase{
 		{name: "absolute manifest base path", manifest: "metadata/10.avro", base: localSegment, segment: l1, badPath: localSegment},
 		{name: "absolute segment manifest", manifest: "/var/lib/milvus/data/snapshots/1/manifests/10.avro", base: "files/insert_log/1/2/10", segment: l1, badPath: "/var/lib/milvus/data/snapshots/1/manifests/10.avro"},
 		{name: "absolute deltalog", manifest: "metadata/10.avro", base: "files/insert_log/1/2/10", segment: l0, badPath: "/var/lib/milvus/data/delta_log/1/2/20/7"},
+	}
+	// Deltalog URIs of the external source whose key starts with '/', and one
+	// that milvus-storage cannot parse.
+	for _, logPath := range []string{
+		"s3://snapshots//files/delta_log/1/2/20/7",
+		"s3://snapshots/%2Ffiles/delta_log/1/2/20/7",
+		milvusTableTestExternalPrefix + "/files/delta_log/1/2/20/7",
+		"s3://h//../../files/_delta/7",
 	} {
+		cases = append(cases, rejectCase{
+			name: "deltalog " + logPath, manifest: "metadata/10.avro", base: "files/insert_log/1/2/10",
+			segment: l0WithDeltalog(logPath), badPath: logPath,
+		})
+	}
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			infos, reads, err := exploreMilvusTableTestSource(t, map[string][]byte{
 				milvusTableTestExtfs.Source:                        milvusTableTestSnapshot(t, tc.manifest, tc.base),
@@ -256,6 +290,12 @@ func TestResolveMilvusTableSourceColumnGroups(t *testing.T) {
 		"/var/lib/milvus/data/insert_log/1/2/10/_data/1.parquet",
 		// Not a URI to milvus-storage, so it would be read as a path.
 		"s3://storage:9000/snapshots/files/insert_log/1/2/10/_data/1 2.parquet",
+		// URIs whose key starts with '/'.
+		"s3://snapshots//files/insert_log/1/2/10/_data/1.parquet",
+		"s3://snapshots/%2Ffiles/insert_log/1/2/10/_data/1.parquet",
+		milvusTableTestExternalPrefix + "/files/insert_log/1/2/10/_data/1.parquet",
+		// milvus-storage cannot parse it as a storage URI.
+		"s3://h//../../files/insert_log/1/2/10/_data/1.parquet",
 	} {
 		_, err := resolve(path)
 		require.ErrorIs(t, err, ErrLoonPermanent, path)
@@ -263,7 +303,9 @@ func TestResolveMilvusTableSourceColumnGroups(t *testing.T) {
 	}
 }
 
-func TestMilvusTableSourceManifestOutsideExternalSourceIsNotRead(t *testing.T) {
+// The import and the Go readers check a source manifest's base path before
+// they read the manifest.
+func TestMilvusTableSourceManifestOutsideExternalSourceIsRejected(t *testing.T) {
 	config := manifestTestStorageConfig(t)
 	dir := config.GetRootPath()
 	// A real StorageV3 manifest in this cluster's storage.
@@ -275,9 +317,17 @@ func TestMilvusTableSourceManifestOutsideExternalSourceIsNotRead(t *testing.T) {
 	require.ErrorIs(t, err, ErrLoonPermanent)
 	require.ErrorContains(t, err, "external source storage")
 
+	manifestReads := 0
+	readPatch := mockey.Mock(getDeltaLogsFromManifest).
+		To(func(_ string, _ *indexpb.StorageConfig, _ ExternalSpecContext, _ []string, _ ...uint32) ([]*datapb.FieldBinlog, error) {
+			manifestReads++
+			return nil, nil
+		}).Build()
 	deltalogs, err := GetMilvusTableSourceDeltalogs(source, config, milvusTableTestExtfs, []string{"100"})
+	readPatch.UnPatch()
 	require.ErrorIs(t, err, merr.ErrParameterInvalid)
 	require.Nil(t, deltalogs)
+	require.Zero(t, manifestReads)
 
 	reader, err := NewMilvusTableSourceFFIPackedReader(source, nil, []string{"100"}, DefaultReadBufferSize, config, nil, milvusTableTestExtfs)
 	require.ErrorIs(t, err, merr.ErrParameterInvalid)
@@ -310,6 +360,19 @@ func TestMilvusTableSourceManifestDeltalogsOutsideExternalSourceAreRejected(t *t
 	require.ErrorContains(t, err, "external source storage: "+localDeltalog)
 	require.Nil(t, got)
 
+	// URIs of the external source whose key starts with '/'.
+	for _, badDeltalog := range []string{
+		"s3://snapshots//files/delta_log/1/2/10/7",
+		"s3://snapshots/%2Ffiles/delta_log/1/2/10/7",
+		milvusTableTestExternalPrefix + "/files/delta_log/1/2/10/7",
+	} {
+		deltalogs[0].Binlogs[1].LogPath = badDeltalog
+		got, err := GetMilvusTableSourceDeltalogs(manifest, config, milvusTableTestExtfs, []string{"100"})
+		require.ErrorIs(t, err, merr.ErrParameterInvalid, badDeltalog)
+		require.ErrorContains(t, err, "external source storage: "+badDeltalog)
+		require.Nil(t, got)
+	}
+
 	// Deltalogs that are all in the external source are returned.
 	deltalogs[0].Binlogs = deltalogs[0].Binlogs[:1]
 	got, err = GetMilvusTableSourceDeltalogs(manifest, config, milvusTableTestExtfs, []string{"100"})
@@ -331,4 +394,92 @@ func TestCheckMilvusTableSourceDeltalogPaths(t *testing.T) {
 	require.NoError(t, CheckMilvusTableSourceDeltalogPaths([]*datapb.FieldBinlog{{
 		FieldID: 100, Binlogs: []*datapb.Binlog{{LogPath: "/var/lib/milvus/data/delta_log/7", EntriesNum: 1}},
 	}}, config, ExternalSpecContext{}))
+}
+
+func milvusTableTestSourceSchema() *arrow.Schema {
+	return arrow.NewSchema([]arrow.Field{
+		{Name: "pk", Type: arrow.PrimitiveTypes.Int64, Metadata: arrow.NewMetadata([]string{ArrowFieldIdMetadataKey}, []string{"100"})},
+		{Name: "ts", Type: arrow.PrimitiveTypes.Int64, Metadata: arrow.NewMetadata([]string{ArrowFieldIdMetadataKey}, []string{"101"})},
+	}, nil)
+}
+
+// A Milvus snapshot only has column groups in the formats Milvus writes.
+// Readers of some formats, such as Iceberg, open more files that a file's
+// properties name.
+func TestMilvusTableSourceColumnGroupsMustUseMilvusFormats(t *testing.T) {
+	config := manifestTestStorageConfig(t)
+	dir := config.GetRootPath()
+	dataFile := filepath.Join(dir, "insert_log/1/2/10/_data/1.parquet")
+	source, err := CommitManifestUpdates(filepath.Join(dir, "insert_log/1/2/10"), ManifestEarliest, config,
+		&ManifestUpdates{ColumnGroups: []ColumnGroupEntry{{
+			Columns: []string{"100", "101"},
+			Format:  "iceberg-table",
+			Files:   []ColumnGroupFileEntry{{Path: dataFile, StartIndex: 0, EndIndex: 1}},
+		}}})
+	require.NoError(t, err)
+
+	// The import checks the format whether or not the source is external. The
+	// manifest is in this cluster's storage, so import it without one.
+	target := filepath.Join(dir, "insert_log/3/4/30")
+	got, err := CreateMilvusTableManifestFromSegmentManifests(target, []string{"100", "101"},
+		[]Fragment{{FilePath: source, EndRow: 1, RowCount: 1}}, config, ExternalSpecContext{})
+	require.ErrorIs(t, err, ErrLoonPermanent)
+	require.ErrorContains(t, err, "format must be parquet or vortex: iceberg-table")
+	require.Empty(t, got)
+
+	// The source reader used for virtual-PK delete translation. The manifest
+	// base path passes as one in the external source.
+	patch := mockey.Mock(checkMilvusTableSourceManifestPath).Return(nil).Build()
+	defer patch.UnPatch()
+	reader, err := NewMilvusTableSourceFFIPackedReader(source, milvusTableTestSourceSchema(), []string{"100"},
+		DefaultReadBufferSize, config, nil, milvusTableTestExtfs)
+	require.ErrorIs(t, err, ErrLoonPermanent)
+	require.ErrorContains(t, err, "format must be parquet or vortex: iceberg-table")
+	require.Nil(t, reader)
+}
+
+// The source reader used for virtual-PK delete translation resolves source
+// column groups before it opens them.
+func TestMilvusTableSourceReaderRejectsColumnGroupsInClusterStorage(t *testing.T) {
+	config := manifestTestStorageConfig(t)
+	dir := config.GetRootPath()
+	// A real StorageV3 manifest whose column-group files are in this
+	// cluster's storage.
+	source := createBaseManifest(t, filepath.Join(dir, "insert_log/1/2/10"), config)
+	schema := milvusTableTestSourceSchema()
+
+	// Without an external source, it is read from this cluster's storage.
+	reader, err := NewMilvusTableSourceFFIPackedReader(source, schema, []string{"pk"},
+		DefaultReadBufferSize, config, nil, ExternalSpecContext{})
+	require.NoError(t, err)
+	require.NoError(t, reader.Close())
+
+	// With an external source, its base path passes as one in the external
+	// source, and only the column groups it lists are outside it.
+	patch := mockey.Mock(checkMilvusTableSourceManifestPath).Return(nil).Build()
+	defer patch.UnPatch()
+	reader, err = NewMilvusTableSourceFFIPackedReader(source, schema, []string{"pk"},
+		DefaultReadBufferSize, config, nil, milvusTableTestExtfs)
+	require.ErrorIs(t, err, ErrLoonPermanent)
+	require.ErrorContains(t, err, "external source storage: "+dir)
+	require.Nil(t, reader)
+}
+
+// The snapshot metadata is the first file a milvus-table source reads.
+func TestReadMilvusTableSourceMetadataRejectsClusterStoragePath(t *testing.T) {
+	config := manifestTestStorageConfig(t)
+	// This cluster's storage is the local filesystem rooted at "/".
+	config.RootPath = "/"
+	local := filepath.Join(t.TempDir(), "v1.json")
+	require.NoError(t, os.WriteFile(local, []byte("{}"), 0o600))
+
+	data, err := readExternalSourceFile(config, local, milvusTableTestExtfs)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.ErrorContains(t, err, "external source storage: "+local)
+	require.Nil(t, data)
+
+	// Without an external source, the file is read from this cluster's storage.
+	data, err = readExternalSourceFile(config, local, ExternalSpecContext{})
+	require.NoError(t, err)
+	require.Equal(t, []byte("{}"), data)
 }
