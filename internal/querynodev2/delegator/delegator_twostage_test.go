@@ -31,12 +31,15 @@ import (
 	"github.com/milvus-io/milvus/internal/querynodev2/cluster"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/explain"
 	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/proto/explainpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -365,7 +368,7 @@ func (s *TwoStageSearchSuite) TestExecuteFilterStage() {
 		}
 		sealedRowCount := map[int64]int64{1000: 10000}
 
-		validCounts, _, err := s.delegator.executeFilterStage(ctx, req, sealed, sealedRowCount)
+		validCounts, _, _, err := s.delegator.executeFilterStage(ctx, req, sealed, sealedRowCount)
 		s.NoError(err)
 		s.NotNil(validCounts)
 		s.Len(validCounts, 1)
@@ -413,7 +416,7 @@ func (s *TwoStageSearchSuite) TestExecuteFilterStage() {
 		}
 		sealedRowCount := map[int64]int64{1001: 10000}
 
-		validCounts, _, err := s.delegator.executeFilterStage(ctx, req, sealed, sealedRowCount)
+		validCounts, _, _, err := s.delegator.executeFilterStage(ctx, req, sealed, sealedRowCount)
 		s.Error(err)
 		s.Nil(validCounts)
 	})
@@ -1268,7 +1271,7 @@ func (s *TwoStageSearchSuite) TestExecuteFilterStageWithMultipleNodes() {
 			8002: 10000,
 		}
 
-		validCounts, _, err := s.delegator.executeFilterStage(ctx, req, sealed, sealedRowCount)
+		validCounts, _, _, err := s.delegator.executeFilterStage(ctx, req, sealed, sealedRowCount)
 		s.NoError(err)
 		s.NotNil(validCounts)
 		s.Len(validCounts, 3)
@@ -1280,6 +1283,284 @@ func (s *TwoStageSearchSuite) TestExecuteFilterStageWithMultipleNodes() {
 		}
 		s.Equal(int64(600), totalValidCount)
 	})
+}
+
+func (s *TwoStageSearchSuite) TestTwoStageSearchExplainPairsPerWorkerUnderPartialFailure() {
+	s.delegator.Start()
+	paramtable.SetNodeID(1)
+	origRatio := paramtable.Get().QueryNodeCfg.PartialResultRequiredDataRatio.GetValue()
+	paramtable.Get().Save(paramtable.Get().QueryNodeCfg.PartialResultRequiredDataRatio.Key, "0.5")
+	defer paramtable.Get().Save(paramtable.Get().QueryNodeCfg.PartialResultRequiredDataRatio.Key, origRatio)
+	defer func() {
+		s.workerManager.ExpectedCalls = nil
+	}()
+
+	worker1 := &cluster.MockWorker{}
+	worker2 := &cluster.MockWorker{}
+	workers := map[int64]*cluster.MockWorker{1: worker1, 2: worker2}
+
+	stage1WorkerExplain := func(indexID int64) *explainpb.ExecutionExplain {
+		return &explainpb.ExecutionExplain{
+			Group: &explainpb.ExplainSegmentGroup{
+				Operators: []*explainpb.ExplainOpStats{{
+					Kind:     explainpb.ExplainOp_EXPLAIN_OP_STAGE1_FILTER,
+					Segments: 1,
+					RowsIn:   10000,
+					RowsOut:  100,
+					Conditions: []*explainpb.ExplainConditionStats{{
+						ExprId:   1,
+						FieldId:  101,
+						Segments: 1,
+						RowsIn:   10000,
+						IdxScan:  10000,
+						RowsOut:  100,
+						Used: []*explainpb.ExplainIndexUseStats{{
+							IndexId:  indexID,
+							Family:   "sort",
+							Segments: 1,
+							IdxScan:  10000,
+						}},
+					}},
+				}},
+			},
+		}
+	}
+
+	// Stage 1: both workers succeed; Stage 2: worker 1 succeeds (with nil SealedSegmentIDsSearched)
+	// while worker 2 fails under partial search (0.5 <= 20000/30000).
+	worker1.EXPECT().SearchSegments(mock.Anything, mock.MatchedBy(func(r *querypb.SearchRequest) bool {
+		return r.GetFilterOnly()
+	})).Return(&internalpb.SearchResults{
+		Base:                     &commonpb.MsgBase{SourceID: 1},
+		Status:                   merr.Success(),
+		FilterValidCounts:        []int64{100},
+		SealedSegmentIDsSearched: []int64{8200},
+		Explain:                  stage1WorkerExplain(5001),
+	}, nil)
+	worker2.EXPECT().SearchSegments(mock.Anything, mock.MatchedBy(func(r *querypb.SearchRequest) bool {
+		return r.GetFilterOnly()
+	})).Return(&internalpb.SearchResults{
+		Base:                     &commonpb.MsgBase{SourceID: 2},
+		Status:                   merr.Success(),
+		FilterValidCounts:        []int64{100},
+		SealedSegmentIDsSearched: []int64{8201},
+		Explain:                  stage1WorkerExplain(5002),
+	}, nil)
+
+	worker1.EXPECT().SearchSegments(mock.Anything, mock.MatchedBy(func(r *querypb.SearchRequest) bool {
+		return !r.GetFilterOnly()
+	})).Return(&internalpb.SearchResults{
+		Base:   &commonpb.MsgBase{SourceID: 1},
+		Status: merr.Success(),
+		Explain: &explainpb.ExecutionExplain{
+			Group: &explainpb.ExplainSegmentGroup{
+				Segments:       1,
+				SealedSegments: 1,
+				RowsTotal:      10000,
+				Operators: []*explainpb.ExplainOpStats{
+					{
+						Kind:           explainpb.ExplainOp_EXPLAIN_OP_FILTER,
+						Segments:       1,
+						CachedSegments: 1,
+						RowsIn:         10000,
+						RowsOut:        100,
+					},
+					{
+						Kind:     explainpb.ExplainOp_EXPLAIN_OP_VECTOR_SEARCH,
+						Segments: 1,
+						RowsIn:   100,
+						RowsOut:  10,
+					},
+				},
+			},
+		},
+	}, nil)
+	worker2.EXPECT().SearchSegments(mock.Anything, mock.MatchedBy(func(r *querypb.SearchRequest) bool {
+		return !r.GetFilterOnly()
+	})).Return(nil, merr.WrapErrServiceInternal("worker 2 stage 2 failure"))
+
+	s.workerManager.EXPECT().GetWorker(mock.Anything, mock.AnythingOfType("int64")).Call.Return(func(_ context.Context, nodeID int64) cluster.Worker {
+		return workers[nodeID]
+	}, nil)
+	s.delegator.distribution.AddDistributions(
+		SegmentEntry{NodeID: 1, SegmentID: 8200},
+		SegmentEntry{NodeID: 2, SegmentID: 8201},
+	)
+
+	req := &querypb.SearchRequest{
+		Req:         &internalpb.SearchRequest{Topk: 10, FieldId: 101},
+		DmlChannels: []string{s.vchannelName},
+	}
+	sealed := []SnapshotItem{
+		{NodeID: 1, Segments: []SegmentEntry{{SegmentID: 8200, NodeID: 1}}},
+		{NodeID: 2, Segments: []SegmentEntry{{SegmentID: 8201, NodeID: 2}}},
+	}
+	results, fallback, _, err := s.delegator.twoStageSearch(context.Background(), req, sealed, nil, map[int64]int64{8200: 20000, 8201: 10000})
+	s.Require().NoError(err)
+	s.False(fallback)
+	s.Require().Len(results, 1)
+	exp := results[0].GetExplain()
+	s.Require().NotNil(exp)
+	s.Equal(int64(1), exp.GetGroup().GetSegments())
+	s.Equal(int64(10000), exp.GetGroup().GetRowsTotal())
+	s.Require().Len(exp.GetGroup().GetOperators(), 3)
+	stage1Op := exp.GetGroup().GetOperators()[0]
+	s.Equal(explainpb.ExplainOp_EXPLAIN_OP_STAGE1_FILTER, stage1Op.GetKind())
+	s.Require().Len(stage1Op.GetConditions(), 1)
+	s.Equal(int64(5001), stage1Op.GetConditions()[0].GetUsed()[0].GetIndexId())
+	s.Equal(explainpb.ExplainOp_EXPLAIN_OP_FILTER, exp.GetGroup().GetOperators()[1].GetKind())
+	s.Equal(int64(1), exp.GetGroup().GetOperators()[1].GetCachedSegments())
+}
+
+// TestTwoStageSearchExplainHistoricalScopeOnlyUnderPartialFailure verifies that
+// when partial search is enabled and a delegator node hosts both sealed and
+// growing segments, a Stage 2 Historical failure on that node must never attach
+// the failed sealed Stage 1 explain onto the surviving co-located Streaming
+// subtask sharing the same SourceID.
+func (s *TwoStageSearchSuite) TestTwoStageSearchExplainHistoricalScopeOnlyUnderPartialFailure() {
+	paramtable.Get().Save(paramtable.Get().QueryNodeCfg.PartialResultRequiredDataRatio.Key, "0.5")
+	defer paramtable.Get().Reset(paramtable.Get().QueryNodeCfg.PartialResultRequiredDataRatio.Key)
+
+	s.delegator.Start()
+	paramtable.SetNodeID(1)
+
+	worker1 := cluster.NewMockWorker(s.T())
+	worker2 := cluster.NewMockWorker(s.T())
+	workers := map[int64]cluster.Worker{1: worker1, 2: worker2}
+
+	worker1.EXPECT().SearchSegments(mock.Anything, mock.MatchedBy(func(r *querypb.SearchRequest) bool {
+		return r.GetFilterOnly() && r.GetScope() == querypb.DataScope_Historical
+	})).Return(&internalpb.SearchResults{
+		Base:              &commonpb.MsgBase{SourceID: 1},
+		Status:            merr.Success(),
+		FilterValidCounts: []int64{40},
+		Explain: &explainpb.ExecutionExplain{
+			Group: &explainpb.ExplainSegmentGroup{
+				Operators: []*explainpb.ExplainOpStats{{
+					Kind:     explainpb.ExplainOp_EXPLAIN_OP_STAGE1_FILTER,
+					Segments: 1,
+					RowsIn:   8000,
+					RowsOut:  40,
+				}},
+			},
+		},
+	}, nil)
+	worker2.EXPECT().SearchSegments(mock.Anything, mock.MatchedBy(func(r *querypb.SearchRequest) bool {
+		return r.GetFilterOnly() && r.GetScope() == querypb.DataScope_Historical
+	})).Return(&internalpb.SearchResults{
+		Base:              &commonpb.MsgBase{SourceID: 2},
+		Status:            merr.Success(),
+		FilterValidCounts: []int64{100},
+		Explain: &explainpb.ExecutionExplain{
+			Group: &explainpb.ExplainSegmentGroup{
+				Operators: []*explainpb.ExplainOpStats{{
+					Kind:     explainpb.ExplainOp_EXPLAIN_OP_STAGE1_FILTER,
+					Segments: 1,
+					RowsIn:   20000,
+					RowsOut:  100,
+				}},
+			},
+		},
+	}, nil)
+
+	// Stage 2: node 1's Historical fails while node 1's Streaming succeeds;
+	// node 2's Historical succeeds and satisfies the 0.5 partial search threshold.
+	worker1.EXPECT().SearchSegments(mock.Anything, mock.MatchedBy(func(r *querypb.SearchRequest) bool {
+		return !r.GetFilterOnly() && r.GetScope() == querypb.DataScope_Historical
+	})).Return(nil, merr.WrapErrServiceInternal("node 1 historical stage 2 failure"))
+	worker1.EXPECT().SearchSegments(mock.Anything, mock.MatchedBy(func(r *querypb.SearchRequest) bool {
+		return !r.GetFilterOnly() && r.GetScope() == querypb.DataScope_Streaming
+	})).Return(&internalpb.SearchResults{
+		Base:   &commonpb.MsgBase{SourceID: 1},
+		Status: merr.Success(),
+		Explain: &explainpb.ExecutionExplain{
+			Group: &explainpb.ExplainSegmentGroup{
+				Segments:        1,
+				GrowingSegments: 1,
+				RowsTotal:       500,
+				Operators: []*explainpb.ExplainOpStats{{
+					Kind:     explainpb.ExplainOp_EXPLAIN_OP_VECTOR_SEARCH,
+					Segments: 1,
+					RowsIn:   500,
+					RowsOut:  5,
+				}},
+			},
+		},
+	}, nil)
+	worker2.EXPECT().SearchSegments(mock.Anything, mock.MatchedBy(func(r *querypb.SearchRequest) bool {
+		return !r.GetFilterOnly() && r.GetScope() == querypb.DataScope_Historical
+	})).Return(&internalpb.SearchResults{
+		Base:   &commonpb.MsgBase{SourceID: 2},
+		Status: merr.Success(),
+		Explain: &explainpb.ExecutionExplain{
+			Group: &explainpb.ExplainSegmentGroup{
+				Segments:       1,
+				SealedSegments: 1,
+				RowsTotal:      20000,
+				Operators: []*explainpb.ExplainOpStats{
+					{
+						Kind:           explainpb.ExplainOp_EXPLAIN_OP_FILTER,
+						Segments:       1,
+						CachedSegments: 1,
+						RowsIn:         20000,
+						RowsOut:        100,
+					},
+					{
+						Kind:     explainpb.ExplainOp_EXPLAIN_OP_VECTOR_SEARCH,
+						Segments: 1,
+						RowsIn:   100,
+						RowsOut:  10,
+					},
+				},
+			},
+		},
+	}, nil)
+
+	s.workerManager.EXPECT().GetWorker(mock.Anything, mock.AnythingOfType("int64")).Call.Return(func(_ context.Context, nodeID int64) cluster.Worker {
+		return workers[nodeID]
+	}, nil)
+	s.delegator.distribution.AddDistributions(
+		SegmentEntry{NodeID: 1, SegmentID: 8300},
+		SegmentEntry{NodeID: 2, SegmentID: 8301},
+	)
+
+	req := &querypb.SearchRequest{
+		Req:         &internalpb.SearchRequest{Topk: 10, FieldId: 101},
+		DmlChannels: []string{s.vchannelName},
+	}
+	sealed := []SnapshotItem{
+		{NodeID: 1, Segments: []SegmentEntry{{SegmentID: 8300, NodeID: 1}}},
+		{NodeID: 2, Segments: []SegmentEntry{{SegmentID: 8301, NodeID: 2}}},
+	}
+	growing := []SegmentEntry{{SegmentID: 8302, NodeID: 1}}
+	results, fallback, _, err := s.delegator.twoStageSearch(
+		context.Background(), req, sealed, growing, map[int64]int64{8300: 8000, 8301: 20000},
+	)
+	s.Require().NoError(err)
+	s.False(fallback)
+	s.Require().Len(results, 2)
+
+	var explains []*explainpb.ExecutionExplain
+	for _, r := range results {
+		if r.GetExplain() != nil {
+			explains = append(explains, r.GetExplain())
+		}
+	}
+	merged := explain.Merge(explains...)
+	s.Require().NotNil(merged)
+	s.Equal(int64(2), merged.GetGroup().GetSegments())
+	s.Equal(int64(1), merged.GetGroup().GetSealedSegments())
+	s.Equal(int64(1), merged.GetGroup().GetGrowingSegments())
+	// Only node 2's Stage 1 filter (segments=1, rows_in=20000) should survive.
+	var stage1 *explainpb.ExplainOpStats
+	for _, op := range merged.GetGroup().GetOperators() {
+		if op.GetKind() == explainpb.ExplainOp_EXPLAIN_OP_STAGE1_FILTER {
+			stage1 = op
+		}
+	}
+	s.Require().NotNil(stage1)
+	s.Equal(int64(1), stage1.GetSegments())
+	s.Equal(int64(20000), stage1.GetRowsIn())
 }
 
 func TestTwoStageSearchSuite(t *testing.T) {

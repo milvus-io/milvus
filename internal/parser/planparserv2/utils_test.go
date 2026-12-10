@@ -1616,3 +1616,47 @@ func TestParseISO8601Duration(t *testing.T) {
 		})
 	}
 }
+
+func TestCollectPlanFilterColumns(t *testing.T) {
+	assert.Nil(t, CollectPlanFilterColumns(nil))
+
+	expr := &planpb.Expr{
+		Expr: &planpb.Expr_BinaryExpr{
+			BinaryExpr: &planpb.BinaryExpr{
+				Op: planpb.BinaryExpr_LogicalAnd,
+				Left: &planpb.Expr{
+					Expr: &planpb.Expr_UnaryRangeExpr{
+						UnaryRangeExpr: &planpb.UnaryRangeExpr{
+							ColumnInfo: &planpb.ColumnInfo{FieldId: 100},
+						},
+					},
+				},
+				Right: &planpb.Expr{
+					Expr: &planpb.Expr_JsonContainsExpr{
+						JsonContainsExpr: &planpb.JSONContainsExpr{
+							ColumnInfo: &planpb.ColumnInfo{
+								FieldId:    101,
+								NestedPath: []string{"a~b", "c/d"},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	expected := []ReferencedColumn{
+		{FieldID: 100, JSONPath: ""},
+		{FieldID: 101, JSONPath: "/a~0b/c~1d"},
+	}
+
+	assert.Equal(t, expected, CollectPlanFilterColumns(&planpb.PlanNode{
+		Node: &planpb.PlanNode_Query{Query: &planpb.QueryPlanNode{Predicates: expr}},
+	}))
+	assert.Equal(t, expected, CollectPlanFilterColumns(&planpb.PlanNode{
+		Node: &planpb.PlanNode_VectorAnns{VectorAnns: &planpb.VectorANNS{Predicates: expr}},
+	}))
+	assert.Equal(t, expected, CollectPlanFilterColumns(&planpb.PlanNode{
+		Node: &planpb.PlanNode_Predicates{Predicates: expr},
+	}))
+}

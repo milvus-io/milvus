@@ -22,6 +22,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/explainpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
@@ -808,4 +809,23 @@ func newTestSearchQueryPlan(shardID qviews.ShardID, mvcc *viewpb.QueryPlanMVCC) 
 			},
 		},
 	}
+}
+
+func TestIsEmptySuccessfulQueryResponsePreservesExplainAndComputedResults(t *testing.T) {
+	okStatus := &commonpb.Status{ErrorCode: commonpb.ErrorCode_Success}
+	emptyResp := &viewpb.QueryOnViewResponse{
+		LegacyResults: &internalpb.RetrieveResults{Status: okStatus},
+	}
+	require.True(t, isEmptySuccessfulQueryResponse(emptyResp))
+
+	withExplain := &viewpb.QueryOnViewResponse{
+		LegacyResults: &internalpb.RetrieveResults{
+			Status: okStatus,
+			Explain: &explainpb.ExecutionExplain{
+				Group: &explainpb.ExplainSegmentGroup{Segments: 1, SealedSegments: 1},
+			},
+		},
+	}
+	require.False(t, isEmptySuccessfulQueryResponse(withExplain),
+		"zero-hit query carrying execution explain must not be dropped before reducer")
 }

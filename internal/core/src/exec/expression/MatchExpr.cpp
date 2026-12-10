@@ -503,6 +503,15 @@ PhyMatchFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
             }
         }
         if (selected_elements == 0) {
+            if (selected_row_count > 0 || total_elements == 0) {
+                if (auto* exec_ctx = context.get_exec_context();
+                    exec_ctx != nullptr) {
+                    if (const auto& explain = exec_ctx->get_explain();
+                        explain != nullptr && !inputs_.empty()) {
+                        MarkExplainDomainEmpty(inputs_[0], explain.get());
+                    }
+                }
+            }
             // Every selected row is empty (or NULL). Quantifier results are
             // constant; skip predicate Eval and do not join its data prefetch.
             // MoveCursor selects/advances the appropriate sequential cursors.
@@ -629,9 +638,15 @@ PhyMatchFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
     auto match_type = expr_->get_match_type();
     int64_t threshold = expr_->get_count();
 
+    auto* exec_ctx = context.get_exec_context();
+    auto* explain =
+        exec_ctx != nullptr ? exec_ctx->get_explain().get() : nullptr;
     VectorPtr match_result;
     if (elem_count > 0) {
-        inputs_[0]->Eval(eval_ctx, match_result);
+        if (explain != nullptr && !inputs_.empty()) {
+            MarkExplainDomainNonEmpty(inputs_[0], explain);
+        }
+        EvalChildWithExplain(inputs_[0], eval_ctx, match_result, explain);
     } else if (!use_offsets) {
         // Keep element-level child expressions aligned across all-empty batches.
         inputs_[0]->MoveCursor();
@@ -647,6 +662,9 @@ PhyMatchFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
                    "Match child returned empty result for non-empty element "
                    "batch, elem_count={}",
                    elem_count);
+        if (explain != nullptr && !inputs_.empty()) {
+            MarkExplainDomainEmpty(inputs_[0], explain);
+        }
         if (MatchHitCount(match_type, threshold, 0, 0)) {
             if (select_rows) {
                 for (const auto position : output_positions) {

@@ -19,13 +19,16 @@ package delegator
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/samber/lo"
 
+	"github.com/milvus-io/milvus/internal/util/explain"
 	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/explainpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -34,15 +37,15 @@ import (
 
 // executeFilterStage executes the filter-only stage of two-stage search.
 // It sets FilterOnly=true on the request, executes search subtasks, and returns
-// filter statistics together with the execution feature bits the stage
-// recorded (OR over the workers), which the caller carries into the final
-// results.
+// filter statistics, per-worker Stage 1 execution explains, and the execution
+// feature bits the stage recorded (OR over the workers), which the caller
+// carries into the final results.
 func (sd *shardDelegator) executeFilterStage(
 	ctx context.Context,
 	req *querypb.SearchRequest,
 	sealed []SnapshotItem,
 	sealedRowCount map[int64]int64,
-) ([]int64, uint64, error) {
+) ([]int64, map[int64]*explainpb.ExecutionExplain, uint64, error) {
 	originalFilterOnly := req.FilterOnly
 	originalEnableExprCache := req.EnableExprCache
 	req.FilterOnly = true
@@ -56,31 +59,48 @@ func (sd *shardDelegator) executeFilterStage(
 	// SegmentIDs) are owned by the proto and may share backing arrays across
 	// merged worker responses. Treat all slices on these results as read-only;
 	// copy before any mutation (append/sort/dedup).
-	filterResults, err := sd.executeSearchSubTasks(ctx, req, sealed, []SegmentEntry{}, sealedRowCount)
+	var stage1Mu sync.Mutex
+	var stage1Explains map[int64]*explainpb.ExecutionExplain
+	filterResults, err := sd.executeSearchSubTasks(ctx, req, sealed, []SegmentEntry{}, sealedRowCount,
+		func(subReq *querypb.SearchRequest, resp *internalpb.SearchResults) {
+			exp := resp.GetExplain()
+			if exp == nil {
+				return
+			}
+			targetID := subReq.GetReq().GetBase().GetTargetID()
+			stage1Mu.Lock()
+			if stage1Explains == nil {
+				stage1Explains = make(map[int64]*explainpb.ExecutionExplain, len(sealed))
+			}
+			if prev := stage1Explains[targetID]; prev != nil {
+				stage1Explains[targetID] = explain.Merge(prev, exp)
+			} else {
+				stage1Explains[targetID] = exp
+			}
+			stage1Mu.Unlock()
+		})
 	if err != nil {
 		log := sd.getLogger(ctx)
 		log.Warn(ctx, "Two-stage search: filter stage failed", mlog.Err(err))
-		return nil, 0, err
+		return nil, nil, 0, err
 	}
 
 	// NOTE: validCounts ordering is non-deterministic because filterResults
 	// come from concurrent worker goroutines. This is safe for the current
 	// consumer (CalculateEffectiveSegmentNum) which only cares about the
 	// aggregate distribution, not per-segment identity.
-	// TODO: if a future consumer needs per-segment association, pair each
-	// count with its SegmentID before returning.
 	validCounts := make([]int64, 0, len(sealedRowCount))
 	var featureBits uint64
 	for _, result := range filterResults {
 		featureBits |= result.GetFeatureBits()
 		for _, vc := range result.GetFilterValidCounts() {
 			if vc < 0 {
-				return nil, 0, merr.WrapErrServiceInternalMsg("filter stage returned negative valid_count %d, segment may not support filter-only search", vc)
+				return nil, nil, 0, merr.WrapErrServiceInternalMsg("filter stage returned negative valid_count %d, segment may not support filter-only search", vc)
 			}
 			validCounts = append(validCounts, vc)
 		}
 	}
-	return validCounts, featureBits, nil
+	return validCounts, stage1Explains, featureBits, nil
 }
 
 // twoStageSearch implements the two-stage search flow:
@@ -109,7 +129,7 @@ func (sd *shardDelegator) twoStageSearch(
 	collectionID := fmt.Sprint(sd.collectionID)
 
 	stage1Start := time.Now()
-	validCounts, stage1Bits, err := sd.executeFilterStage(ctx, req, sealed, sealedRowCount)
+	validCounts, stage1ByNode, stage1Bits, err := sd.executeFilterStage(ctx, req, sealed, sealedRowCount)
 	stage1Dur := float64(time.Since(stage1Start).Milliseconds())
 	metrics.QueryNodeTwoStageFilterLatency.WithLabelValues(nodeID, collectionID).Observe(stage1Dur)
 	if err != nil {
@@ -152,9 +172,29 @@ func (sd *shardDelegator) twoStageSearch(
 	// Filter bitset is read from ExprResCacheManager (cached in Stage 1), skipping re-execution
 	log.Debug(ctx, "Starting vector search stage with optimized params")
 	optimizedReq.EnableExprCache = true
-	// vector search stage need to search both sealed and growing segments
+	// vector search stage need to search both sealed and growing segments.
+	// Pair each worker's Stage 1 explain only onto its surviving Historical
+	// subtask so partial search never attaches failed sealed Stage 1 ops onto
+	// a co-located Streaming result with the same node ID.
+	var stage1Mu sync.Mutex
+	var onStage2Result func(*querypb.SearchRequest, *internalpb.SearchResults)
+	if len(stage1ByNode) > 0 {
+		onStage2Result = func(subReq *querypb.SearchRequest, resp *internalpb.SearchResults) {
+			if subReq.GetScope() != querypb.DataScope_Historical {
+				return
+			}
+			targetID := subReq.GetReq().GetBase().GetTargetID()
+			stage1Mu.Lock()
+			s1 := stage1ByNode[targetID]
+			delete(stage1ByNode, targetID)
+			stage1Mu.Unlock()
+			if s1 != nil {
+				resp.Explain = explain.MergeTwoStage(s1, resp.GetExplain())
+			}
+		}
+	}
 	stage2Start := time.Now()
-	results, err := sd.executeSearchSubTasks(ctx, optimizedReq, sealed, growing, sealedRowCount)
+	results, err := sd.executeSearchSubTasks(ctx, optimizedReq, sealed, growing, sealedRowCount, onStage2Result)
 	stage2Dur := float64(time.Since(stage2Start).Milliseconds())
 	metrics.QueryNodeTwoStageSearchLatency.WithLabelValues(nodeID, collectionID).Observe(stage2Dur)
 	if err != nil {

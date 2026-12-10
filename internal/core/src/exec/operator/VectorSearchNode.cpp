@@ -129,6 +129,7 @@ PhyVectorSearchNode::GetOutput() {
     // Normal path: build BitsetView from the bitmap produced upstream.
     milvus::BitsetView search_view;
     int64_t data_cnt = active_count_;
+    int64_t candidate_rows = active_count_;
 
     if (!ph.element_level_ && query_context_->bitset_is_element_level()) {
         ThrowInfo(ExprInvalid,
@@ -160,6 +161,10 @@ PhyVectorSearchNode::GetOutput() {
 
             query_context_->set_active_element_count(element_bitset.size());
             if (element_bitset.empty()) {
+                if (const auto& explain = query_context_->get_explain();
+                    explain != nullptr) {
+                    explain->SetOpRows(get_operator_id(), 0, 0);
+                }
                 query_context_->set_search_result(
                     empty_search_result(num_queries, ph.element_level_));
                 return input_;
@@ -174,8 +179,15 @@ PhyVectorSearchNode::GetOutput() {
 
         auto col_input = GetColumnVector(input_);
         TargetBitmapView view(col_input->GetRawData(), col_input->size());
+        const auto& explain = query_context_->get_explain();
+        if (explain != nullptr) {
+            candidate_rows = static_cast<int64_t>(view.size() - view.count());
+        }
 
         if (view.all()) {
+            if (explain != nullptr) {
+                explain->SetOpRows(get_operator_id(), 0, 0);
+            }
             auto search_result = empty_search_result(num_queries);
             search_result.total_data_cnt_ = data_cnt;
             search_result.element_level_ = ph.element_level_;
@@ -207,6 +219,59 @@ PhyVectorSearchNode::GetOutput() {
     if (search_result.used_interim_index_) {
         MarkFeature(query_context_->get_plan_options().feature_recorder.get(),
                     FeatureBit::InterimIndexSearch);
+    }
+
+    if (auto explain = query_context_->get_explain(); explain != nullptr) {
+        const int32_t vec_step = get_operator_id();
+        const int32_t downstream_step = explain->NextOpStep(vec_step);
+        if (search_result.filtered_vector_search_fn_) {
+            auto orig_fn = std::move(search_result.filtered_vector_search_fn_);
+            search_result.filtered_vector_search_fn_ =
+                [orig_fn = std::move(orig_fn),
+                 explain,
+                 vec_step,
+                 downstream_step](
+                    const BitsetView& filter, int64_t topk, SearchResult& out) {
+                    const auto phase2_start = std::chrono::steady_clock::now();
+                    orig_fn(filter, topk, out);
+                    const auto phase2_ns =
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - phase2_start)
+                            .count();
+                    const int64_t candidates =
+                        CountValidSearchOffsets(out.seg_offsets_);
+                    if (candidates > 0) {
+                        explain->AddOpRowsOut(vec_step, candidates);
+                        if (downstream_step >= 0 &&
+                            downstream_step != vec_step) {
+                            explain->AddOpRowsIn(downstream_step, candidates);
+                        }
+                    }
+                    if (phase2_ns > 0) {
+                        if (downstream_step >= 0 &&
+                            downstream_step != vec_step) {
+                            explain->RecordDelegatedTimeNs(
+                                vec_step, downstream_step, phase2_ns);
+                        } else {
+                            explain->AddOpTimeNs(vec_step, phase2_ns);
+                        }
+                    }
+                };
+        }
+        if (search_result.vector_iterators_.has_value()) {
+            explain->SetOpRows(vec_step, candidate_rows, 0);
+            for (auto& it : search_result.vector_iterators_.value()) {
+                if (it != nullptr) {
+                    it = std::make_shared<CountingVectorIterator>(
+                        std::move(it), explain, vec_step, downstream_step);
+                }
+            }
+        } else {
+            explain->SetOpRows(
+                vec_step,
+                candidate_rows,
+                CountValidSearchOffsets(search_result.seg_offsets_));
+        }
     }
 
     search_result.total_data_cnt_ = data_cnt;

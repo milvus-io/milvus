@@ -49,6 +49,7 @@
 #include "plan/PlanNode.h"
 #include "plan/PlanNodeIdGenerator.h"
 #include "prometheus/histogram.h"
+#include "exec/ExplainRecorder.h"
 #include "query/ExecPlanNodeVisitor.h"
 #include "query/PlanImpl.h"
 #include "query/PlanNode.h"
@@ -229,9 +230,48 @@ SegmentInternalInterface::Search(
     visitor.SetReadSchema(plan->schema_);
     visitor.SetFilterOnly(filter_only);
     visitor.SetEnableExprCache(enable_expr_cache);
+    // Explain carries the segment row count for the payload's rows_total.
+    // get_active_count only reads the timestamps of this segment; get_real_count
+    // can run a count(*) Retrieve, which would re-enter this function and
+    // recurse on growing segments that have deletes.
+    std::shared_ptr<milvus::exec::ExplainRecorder> explain;
+    if (plan->plan_node_->plan_options_.explain_enabled()) {
+        const bool is_growing = type() == SegmentType::Growing;
+        explain = std::make_shared<milvus::exec::ExplainRecorder>(
+            get_active_count(timestamp), is_growing);
+        for (const auto& hint : plan->plan_node_->plan_options_.index_hints) {
+            if (is_growing) {
+                explain->RegisterHint(
+                    hint.index_id, FieldId(hint.field_id), false);
+                continue;
+            }
+            const auto regs = IndexRegistrations(FieldId(hint.field_id));
+            const auto target = IndexIdentity::PreBuiltIndex(hint.index_id);
+            const auto it =
+                std::find_if(regs.begin(), regs.end(), [&](const auto& reg) {
+                    return reg.key.identity == target;
+                });
+            if (it == regs.end()) {
+                explain->RegisterHint(
+                    hint.index_id, FieldId(hint.field_id), false);
+            } else {
+                const bool is_json = it->json_cast_type.data_type() !=
+                                     JsonCastType::DataType::UNKNOWN;
+                explain->RegisterHint(hint.index_id,
+                                      FieldId(hint.field_id),
+                                      true,
+                                      is_json,
+                                      it->json_path);
+            }
+        }
+        visitor.SetExplainRecorder(explain);
+    }
     auto results = std::make_unique<SearchResult>();
     *results = visitor.get_moved_result(*plan->plan_node_);
     results->segment_ = (void*)this;
+    if (explain != nullptr) {
+        results->explain_blob_ = explain->Finish();
+    }
     return results;
 }
 
@@ -309,6 +349,38 @@ SegmentInternalInterface::Retrieve(tracer::TraceContext* trace_ctx,
     if (candidates) {
         visitor.SetRetrieveCandidateBudget(limit_size);
     }
+    std::shared_ptr<milvus::exec::ExplainRecorder> explain;
+    if (plan->plan_node_->plan_options_.explain_enabled()) {
+        const bool is_growing = type() == SegmentType::Growing;
+        explain = std::make_shared<milvus::exec::ExplainRecorder>(
+            get_active_count(timestamp), is_growing);
+        for (const auto& hint : plan->plan_node_->plan_options_.index_hints) {
+            if (is_growing) {
+                explain->RegisterHint(
+                    hint.index_id, FieldId(hint.field_id), false);
+                continue;
+            }
+            const auto regs = IndexRegistrations(FieldId(hint.field_id));
+            const auto target = IndexIdentity::PreBuiltIndex(hint.index_id);
+            const auto it =
+                std::find_if(regs.begin(), regs.end(), [&](const auto& reg) {
+                    return reg.key.identity == target;
+                });
+            if (it == regs.end()) {
+                explain->RegisterHint(
+                    hint.index_id, FieldId(hint.field_id), false);
+            } else {
+                const bool is_json = it->json_cast_type.data_type() !=
+                                     JsonCastType::DataType::UNKNOWN;
+                explain->RegisterHint(hint.index_id,
+                                      FieldId(hint.field_id),
+                                      true,
+                                      is_json,
+                                      it->json_path);
+            }
+        }
+        visitor.SetExplainRecorder(explain);
+    }
     auto retrieve_results = visitor.get_retrieve_result(*plan->plan_node_);
 
     retrieve_results.segment_ = (void*)this;
@@ -348,6 +420,8 @@ SegmentInternalInterface::Retrieve(tracer::TraceContext* trace_ctx,
 
     if (candidates) {
         // Carry offsets and optional element lists; defer all field reads.
+        // Attach explain only after checking the candidate byte budget so
+        // explain metadata does not count against limit_size.
         milvus::futures::throwIfCancelled(cancel_token);
         if (results->ByteSizeLong() > static_cast<uint64_t>(limit_size)) {
             ThrowInfo(InvalidParameter,
@@ -355,7 +429,14 @@ SegmentInternalInterface::Retrieve(tracer::TraceContext* trace_ctx,
                       "(limit={} bytes); add a more selective filter",
                       limit_size);
         }
+        if (explain != nullptr) {
+            results->set_explain(explain->Finish());
+        }
         return results;
+    }
+
+    if (explain != nullptr) {
+        results->set_explain(explain->Finish());
     }
 
     std::chrono::high_resolution_clock::time_point get_target_entry_start =

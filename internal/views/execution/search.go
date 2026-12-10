@@ -11,11 +11,14 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
+	"github.com/milvus-io/milvus/internal/util/explain"
 	"github.com/milvus-io/milvus/internal/util/function/chain"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/explainpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/stage"
@@ -33,6 +36,7 @@ type Search struct {
 	originNqs, originTopks []int64
 	placeholderGroup       []byte
 	others                 []*Search
+	explain                *explainpb.ExecutionExplain
 	tr                     *timerecord.TimeRecorder
 }
 
@@ -138,6 +142,9 @@ func (t *Search) Execute(manager *segments.Manager, selected []segments.Segment)
 	if err != nil {
 		return err
 	}
+	if searchReq.ExplainLevel() != planpb.ExplainLevel_ExplainLevelNone {
+		t.explain = buildSearchExplain(t.ctx, results, searchedSegments, searchReq.FilterOnly())
+	}
 
 	// In filter-only mode, extract filter statistics and return early.
 	// This supports two-stage search: stage-1 collects per-segment valid
@@ -165,10 +172,14 @@ func (t *Search) Execute(manager *segments.Manager, selected []segments.Segment)
 		for i := range t.originNqs {
 			task := t.subTaskAt(i)
 			task.result = &internalpb.SearchResults{
+				Base: &commonpb.MsgBase{
+					SourceID: t.serverID,
+				},
 				Status:                   merr.Success(),
 				SealedSegmentIDsSearched: segmentIDs,
 				FilterValidCounts:        validCounts,
 				FeatureBits:              featureBits,
+				Explain:                  t.explain,
 				CostAggregation: &internalpb.CostAggregation{
 					ServiceTime:          tr.ElapseSpan().Milliseconds(),
 					TotalRelatedDataSize: relatedDataSize,
@@ -202,6 +213,7 @@ func (t *Search) Execute(manager *segments.Manager, selected []segments.Segment)
 			}
 			searchResults.SlicedOffset = 1
 			searchResults.SlicedNumCount = 1
+			searchResults.Explain = t.explain
 			searchResults.CostAggregation = &internalpb.CostAggregation{
 				ServiceTime: tr.ElapseSpan().Milliseconds(),
 			}
@@ -358,6 +370,67 @@ func (t *Search) Execute(manager *segments.Manager, selected []segments.Segment)
 		metrics.BatchReduce).
 		Observe(float64(reduceTR.RecordSpan().Microseconds()) / 1000.0)
 	return nil
+}
+
+// buildSearchExplain merges per-segment execution explain payloads into a single
+// worker-level ExplainSegmentGroup, recording per-segment references on Stage 2
+// / normal searches so HybridSearch computes an exact segment union before
+// Proxy strips them.
+func buildSearchExplain(ctx context.Context, results []*segments.SearchResult, searchedSegments []segments.Segment, filterOnly bool) *explainpb.ExecutionExplain {
+	var rawSegments []*explainpb.ExecutionExplain
+	for i, result := range results {
+		if i >= len(searchedSegments) {
+			break
+		}
+		node, err := result.GetExplain()
+		if err != nil {
+			var segID int64
+			if seg := searchedSegments[i]; seg != nil {
+				segID = seg.ID()
+			}
+			mlog.Warn(ctx, "failed to decode segment execution explain", mlog.Int64("segmentID", segID), mlog.Err(err))
+			continue
+		}
+		if node == nil {
+			continue
+		}
+		if filterOnly {
+			if g := node.GetGroup(); g != nil {
+				g.Segments = 0
+				g.SealedSegments = 0
+				g.GrowingSegments = 0
+				g.RowsTotal = 0
+				g.SegmentStats = nil
+				stage1Ops := make([]*explainpb.ExplainOpStats, 0, len(g.GetOperators()))
+				for _, op := range g.GetOperators() {
+					if op == nil {
+						continue
+					}
+					switch op.GetKind() {
+					case explainpb.ExplainOp_EXPLAIN_OP_FILTER:
+						op.Kind = explainpb.ExplainOp_EXPLAIN_OP_STAGE1_FILTER
+						stage1Ops = append(stage1Ops, op)
+					case explainpb.ExplainOp_EXPLAIN_OP_ELEMENT_FILTER:
+						op.Kind = explainpb.ExplainOp_EXPLAIN_OP_STAGE1_ELEMENT_FILTER
+						stage1Ops = append(stage1Ops, op)
+					}
+				}
+				g.Operators = stage1Ops
+			}
+		} else if g := node.GetGroup(); g != nil {
+			var segID int64
+			if seg := searchedSegments[i]; seg != nil {
+				segID = seg.ID()
+			}
+			g.SegmentStats = []*explainpb.ExplainSegmentStats{{
+				SegmentId: segID,
+				RowsTotal: g.GetRowsTotal(),
+				IsGrowing: g.GetGrowingSegments() > 0,
+			}}
+		}
+		rawSegments = append(rawSegments, node)
+	}
+	return explain.Merge(rawSegments...)
 }
 
 func emptySearchResultData(nq, topK int64) *schemapb.SearchResultData {

@@ -36,6 +36,7 @@
 #include "exec/expression/GISConjunctExpr.h"
 #include "exec/expression/GISFunctionFilterExpr.h"
 #include "exec/expression/JsonContainsExpr.h"
+#include "exec/expression/LikeConjunctExpr.h"
 #include "exec/expression/LogicalBinaryExpr.h"
 #include "exec/expression/LogicalUnaryExpr.h"
 #include "exec/expression/MatchExpr.h"
@@ -82,16 +83,17 @@ Expr::JoinPrefetch(std::optional<folly::Future<folly::Unit>>& pending) {
     pending.reset();
     const auto start = std::chrono::steady_clock::now();
     std::move(future).get();
-    prefetch_wait_us_ += std::chrono::duration<double, std::micro>(
+    const auto wait_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                              std::chrono::steady_clock::now() - start)
                              .count();
+    RecordForegroundPrefetchWaitNs(wait_ns);
 }
 
-double
-Expr::PrefetchWaitMicros() const {
-    double total = prefetch_wait_us_;
+int64_t
+Expr::PrefetchWaitNs() const {
+    int64_t total = prefetch_wait_ns_;
     for (const auto& input : inputs_) {
-        total += input->PrefetchWaitMicros();
+        total += input->PrefetchWaitNs();
     }
     return total;
 }
@@ -173,20 +175,180 @@ SegmentExpr::~SegmentExpr() {
 }
 
 void
+ExprSet::ValidateStrictIndexHints() {
+    if (!NeedsStrictIndexHintValidation()) {
+        return;
+    }
+    strict_hints_validated_ = true;
+    if (query_context_ == nullptr || query_context_->get_active_count() <= 0 ||
+        query_context_->get_segment() == nullptr) {
+        return;
+    }
+    const auto& hints = query_context_->get_plan_options().index_hints;
+    if (hints.empty()) {
+        return;
+    }
+
+    std::vector<IndexAccess> accesses;
+    for (const auto& root : exprs_) {
+        if (root != nullptr) {
+            root->CollectIndexAccesses(accesses);
+        }
+    }
+    if (accesses.empty()) {
+        return;
+    }
+
+    auto matches_registration =
+        [](const IndexAccess& access,
+           const segcore::IndexRegistration& reg) -> bool {
+        if (reg.key.field_id != access.field_id) {
+            return false;
+        }
+        const bool reg_is_json =
+            reg.json_cast_type.data_type() != JsonCastType::DataType::UNKNOWN;
+        if (!access.is_json) {
+            return !reg_is_json;
+        }
+        return reg_is_json && reg.json_path == access.json_path;
+    };
+
+    auto is_hinted_id =
+        [&](const segcore::IndexRegistration& target_reg,
+            const std::vector<segcore::IndexRegistration>& field_regs,
+            const std::optional<int64_t>& id) -> bool {
+        if (!id.has_value()) {
+            return false;
+        }
+        const FieldId field_id = target_reg.key.field_id;
+        const bool in_hints = std::any_of(
+            hints.begin(), hints.end(), [&](const IndexHintOption& h) {
+                return h.field_id == field_id.get() && h.index_id == *id;
+            });
+        if (!in_hints) {
+            return false;
+        }
+        const bool target_is_json = target_reg.json_cast_type.data_type() !=
+                                    JsonCastType::DataType::UNKNOWN;
+        if (!target_is_json) {
+            return true;
+        }
+        const auto consumed_target = segcore::IndexIdentity::PreBuiltIndex(*id);
+        const auto consumed_it =
+            std::find_if(field_regs.begin(),
+                         field_regs.end(),
+                         [&](const segcore::IndexRegistration& r) {
+                             return r.key.identity == consumed_target;
+                         });
+        if (consumed_it == field_regs.end()) {
+            return false;
+        }
+        return consumed_it->json_path == target_reg.json_path;
+    };
+
+    // Strict mode enforces hint consumption on sealed segments that have loaded
+    // the hinted index; unloaded, growing, or small unindexed segments carry no
+    // matching PreBuiltIndex registration and pass through with normal selection.
+    const auto* segment = query_context_->get_segment();
+    for (const auto& hint : hints) {
+        const auto regs = segment->IndexRegistrations(FieldId(hint.field_id));
+        const auto target =
+            segcore::IndexIdentity::PreBuiltIndex(hint.index_id);
+        const auto reg_it =
+            std::find_if(regs.begin(), regs.end(), [&](const auto& reg) {
+                return reg.key.identity == target;
+            });
+        if (reg_it == regs.end()) {
+            continue;
+        }
+
+        bool any_matching_access = false;
+        bool consumed_hint = false;
+        bool saw_unindexed_raw_expr = false;
+        DeclineReason best_reason = DeclineReason::None;
+
+        for (const auto& access : accesses) {
+            if (!matches_registration(access, *reg_it)) {
+                continue;
+            }
+            any_matching_access = true;
+            if (is_hinted_id(*reg_it, regs, access.consumed_index_id)) {
+                consumed_hint = true;
+                break;
+            }
+            if (!access.selector_checked) {
+                saw_unindexed_raw_expr = true;
+            }
+            if (access.hint_reject_reason > best_reason) {
+                best_reason = access.hint_reject_reason;
+            }
+        }
+
+        if (!any_matching_access || consumed_hint) {
+            continue;
+        }
+
+        std::string_view reason_text;
+        if (best_reason != DeclineReason::None) {
+            reason_text = ToString(best_reason);
+        } else if (saw_unindexed_raw_expr) {
+            reason_text = "expression requires raw data scan";
+        } else {
+            reason_text = ToString(DeclineReason::CapabilityMismatch);
+        }
+        if (!reg_it->json_path.empty()) {
+            ThrowInfo(InvalidParameter,
+                      "index_hints cannot be satisfied on field {} path '{}' "
+                      "(index {}, segment {}, strict mode): {}",
+                      hint.field_id,
+                      reg_it->json_path,
+                      hint.index_id,
+                      segment->get_segment_id(),
+                      reason_text);
+        }
+        ThrowInfo(InvalidParameter,
+                  "index_hints cannot be satisfied on field {} "
+                  "(index {}, segment {}, strict mode): {}",
+                  hint.field_id,
+                  hint.index_id,
+                  segment->get_segment_id(),
+                  reason_text);
+    }
+}
+
+void
 ExprSet::Eval(int32_t begin,
               int32_t end,
               bool initialize,
               EvalCtx& context,
               std::vector<VectorPtr>& results) {
     tracer::AutoSpan span("ExprSet::Eval", tracer::GetRootSpan(), true);
+    if (NeedsStrictIndexHintValidation()) {
+        ValidateStrictIndexHints();
+    }
 
     results.resize(exprs_.size());
     auto* exec_ctx = context.get_exec_context();
     auto* query_ctx =
         exec_ctx != nullptr ? exec_ctx->get_query_context() : nullptr;
+    auto* explain =
+        exec_ctx != nullptr ? exec_ctx->get_explain().get() : nullptr;
+    if (explain == nullptr) {
+        for (size_t i = begin; i < end; ++i) {
+            milvus::exec::checkCancellation(query_ctx);
+            exprs_[i]->Eval(context, results[i]);
+        }
+        return;
+    }
+    if (!explain_eval_marked_) {
+        explain_eval_marked_ = true;
+        for (size_t i = begin; i < end; ++i) {
+            MarkExplainEvalEntered({exprs_[i]}, explain);
+        }
+    }
     for (size_t i = begin; i < end; ++i) {
         milvus::exec::checkCancellation(query_ctx);
-        exprs_[i]->Eval(context, results[i]);
+        EvalChildWithExplain(exprs_[i], context, results[i], explain);
     }
 }
 
@@ -229,40 +391,58 @@ CreateTTLFieldFilterExpression(QueryContext* query_context) {
 
     // The comparison and its enclosing OR depend on the request's physical
     // time. Skip their result-cache work, but leave the stable IS NULL child
-    // and the user filter under their normal cache policies.
+    // and the user filter under their normal cache policies. Internal TTL
+    // predicates also never inherit user index_hints / strict enforcement.
     ttl_greater_expr->SetResultCacheAllowed(false);
     ttl_or_expr->SetResultCacheAllowed(false);
+    ttl_or_expr->SetIndexHintsAllowed(false);
 
     return ttl_or_expr;
 }
+
+static ExprPtr
+CompileExpressionImpl(const expr::TypedExprPtr& expr,
+                      QueryContext* context,
+                      const std::unordered_set<std::string>& flatten_candidates,
+                      bool enable_constant_folding,
+                      const std::vector<IndexHintOption>* index_hints,
+                      ExplainRecorder* explain);
 
 std::vector<ExprPtr>
 CompileExpressions(const std::vector<expr::TypedExprPtr>& sources,
                    ExecContext* context,
                    const std::unordered_set<std::string>& flatten_candidate,
                    bool enable_constant_folding,
-                   ExprScope scope) {
+                   ExprScope scope,
+                   bool apply_index_hints) {
     std::vector<std::shared_ptr<Expr>> exprs;
     exprs.reserve(sources.size());
 
-    // Entity TTL is a parent-row predicate, never an element predicate.
-    auto ttl_expr =
-        scope == ExprScope::Row
-            ? CreateTTLFieldFilterExpression(context->get_query_context())
-            : nullptr;
+    auto* query_context = context->get_query_context();
+    const auto& plan_hints = query_context->get_plan_options().index_hints;
+    const auto* index_hints =
+        (apply_index_hints && !plan_hints.empty()) ? &plan_hints : nullptr;
+    auto* explain = context != nullptr ? context->get_explain().get() : nullptr;
 
-    // Merge TTL expression with the first source expression if TTL exists
+    // Entity TTL is a parent-row predicate, never an element predicate, and
+    // never inherits user index_hints / index_hint_strict or explain.
+    auto ttl_expr = scope == ExprScope::Row
+                        ? CreateTTLFieldFilterExpression(query_context)
+                        : nullptr;
+
+    // Merge TTL expression with the first source expression if TTL exists.
     for (size_t i = 0; i < sources.size(); ++i) {
         expr::TypedExprPtr expr_to_compile = sources[i];
         if (i == 0 && ttl_expr != nullptr) {
-            // Merge TTL expression with the first expression using AND
             expr_to_compile = std::make_shared<expr::LogicalBinaryExpr>(
                 expr::LogicalBinaryExpr::OpType::And, sources[i], ttl_expr);
         }
-        exprs.emplace_back(CompileExpression(expr_to_compile,
-                                             context->get_query_context(),
-                                             flatten_candidate,
-                                             enable_constant_folding));
+        exprs.emplace_back(CompileExpressionImpl(expr_to_compile,
+                                                 query_context,
+                                                 flatten_candidate,
+                                                 enable_constant_folding,
+                                                 index_hints,
+                                                 explain));
     }
 
     if (OPTIMIZE_EXPR_ENABLED.load()) {
@@ -270,7 +450,6 @@ CompileExpressions(const std::vector<expr::TypedExprPtr>& sources,
     }
 
     if (ExprResCacheManager::IsEnabled()) {
-        auto* query_context = context->get_query_context();
         DecorateRawExprCache(exprs,
                              query_context->get_op_context(),
                              query_context->get_enable_sub_expr_cache_write());
@@ -316,7 +495,8 @@ static void
 FlattenInput(const expr::TypedExprPtr& input,
              const std::string& flatten_call,
              std::vector<expr::TypedExprPtr>& flat) {
-    if (IsCall(input, flatten_call) && AllInputTypeEqual(input)) {
+    if (IsCall(input, flatten_call) && AllInputTypeEqual(input) &&
+        input->IsIndexHintsAllowed()) {
         for (auto& child : input->inputs()) {
             FlattenInput(child, flatten_call, flat);
         }
@@ -325,10 +505,12 @@ FlattenInput(const expr::TypedExprPtr& input,
     }
 }
 
-std::vector<ExprPtr>
-CompileInputs(const expr::TypedExprPtr& expr,
-              QueryContext* context,
-              const std::unordered_set<std::string>& flatten_cadidates) {
+static std::vector<ExprPtr>
+CompileInputsImpl(const expr::TypedExprPtr& expr,
+                  QueryContext* context,
+                  const std::unordered_set<std::string>& flatten_cadidates,
+                  const std::vector<IndexHintOption>* index_hints,
+                  ExplainRecorder* explain) {
     std::vector<ExprPtr> compiled_inputs;
     auto flatten = ShouldFlatten(expr);
     for (auto& input : expr->inputs()) {
@@ -341,25 +523,69 @@ CompileInputs(const expr::TypedExprPtr& expr,
                 std::vector<expr::TypedExprPtr> flat_exprs;
                 FlattenInput(input, flatten.value(), flat_exprs);
                 for (auto& flat_input : flat_exprs) {
-                    compiled_inputs.push_back(CompileExpression(
-                        flat_input, context, flatten_cadidates, false));
+                    compiled_inputs.push_back(
+                        CompileExpressionImpl(flat_input,
+                                              context,
+                                              flatten_cadidates,
+                                              false,
+                                              index_hints,
+                                              explain));
                 }
             } else {
-                compiled_inputs.push_back(CompileExpression(
-                    input, context, flatten_cadidates, false));
+                compiled_inputs.push_back(
+                    CompileExpressionImpl(input,
+                                          context,
+                                          flatten_cadidates,
+                                          false,
+                                          index_hints,
+                                          explain));
             }
         }
     }
     return compiled_inputs;
 }
 
+std::vector<ExprPtr>
+CompileInputs(const expr::TypedExprPtr& expr,
+              QueryContext* context,
+              const std::unordered_set<std::string>& flatten_cadidates,
+              ExplainRecorder* explain) {
+    const auto& plan_hints = context->get_plan_options().index_hints;
+    const auto* index_hints =
+        (expr->IsIndexHintsAllowed() && !plan_hints.empty()) ? &plan_hints
+                                                             : nullptr;
+    return CompileInputsImpl(
+        expr, context, flatten_cadidates, index_hints, explain);
+}
+
 ExprPtr
 CompileExpression(const expr::TypedExprPtr& expr,
                   QueryContext* context,
                   const std::unordered_set<std::string>& flatten_candidates,
-                  bool enable_constant_folding) {
+                  bool enable_constant_folding,
+                  ExplainRecorder* explain) {
+    const auto& plan_hints = context->get_plan_options().index_hints;
+    const auto* index_hints = plan_hints.empty() ? nullptr : &plan_hints;
+    return CompileExpressionImpl(expr,
+                                 context,
+                                 flatten_candidates,
+                                 enable_constant_folding,
+                                 index_hints,
+                                 explain);
+}
+
+static ExprPtr
+CompileExpressionImpl(const expr::TypedExprPtr& expr,
+                      QueryContext* context,
+                      const std::unordered_set<std::string>& flatten_candidates,
+                      bool enable_constant_folding,
+                      const std::vector<IndexHintOption>* index_hints,
+                      ExplainRecorder* explain) {
+    const auto* node_hints =
+        expr->IsIndexHintsAllowed() ? index_hints : nullptr;
     ExprPtr result;
-    auto compiled_inputs = CompileInputs(expr, context, flatten_candidates);
+    auto compiled_inputs = CompileInputsImpl(
+        expr, context, flatten_candidates, node_hints, explain);
 
     auto GetTypes = [](const std::vector<ExprPtr>& exprs) {
         std::vector<DataType> types;
@@ -595,18 +821,38 @@ CompileExpression(const expr::TypedExprPtr& expr,
         ThrowInfo(UnexpectedError, "unsupport expr: {}", expr->ToString());
     }
     // Bind the request-scoped sealed read snapshot (nullptr for growing /
-    // non-pinned paths) to this expression. Runs for the whole compiled tree
-    // because CompileExpression is recursive over inputs.
+    // non-pinned paths) and query index hints to this expression. Runs for the
+    // whole compiled tree because CompileExpressionImpl is recursive over inputs.
     result->SetSnapshot(context->get_read_snapshot().get());
     result->SetResultCacheAllowed(expr->IsResultCacheAllowed());
     result->SetLogicalExpression(expr);
+    result->SetIndexHints(node_hints);
+    // The plan node id travels with the logical expression; the explain records
+    // it so the proxy can group decisions by leaf across segments.
+    result->SetExprId(expr->expr_id());
+    if (explain != nullptr) {
+        bool is_internal_filter = false;
+        if (expr->expr_id() == 0) {
+            if (const auto* seg_expr =
+                    dynamic_cast<const SegmentExpr*>(result.get());
+                seg_expr != nullptr) {
+                auto schema = context->get_read_schema();
+                is_internal_filter =
+                    schema != nullptr &&
+                    schema->get_ttl_field_id().has_value() &&
+                    *schema->get_ttl_field_id() == seg_expr->field_id();
+            }
+        }
+        if (!is_internal_filter) {
+            result->SetExplainRecorder(explain);
+        }
+    }
     if (plan_options.feature_recorder) {
         result->SetFeatureRecorder(plan_options.feature_recorder.get(),
                                    *context->get_read_schema());
     }
     return result;
 }
-
 bool
 IsLikeExpr(std::shared_ptr<Expr> input) {
     if (input->name() == "PhyUnaryRangeFilterExpr") {
@@ -690,64 +936,59 @@ SplitFuseGISConjunct(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
         }
     };
 
-    auto emit_split_nodes =
-        [&](int64_t field,
-            bool is_and,
-            const std::vector<std::shared_ptr<PhyGISFunctionFilterExpr>>&
-                leaves,
-            std::vector<std::shared_ptr<Expr>>& out) {
-            auto state = std::make_shared<GISGroupState>();
-            state->field_id = FieldId(field);
-            state->is_and = is_and;
-            // Denominator for the pruning ratios reported when the state dies;
-            // set here so it is valid even if neither node ever executes.
-            state->active_count = active;
-            for (auto& g : leaves) {
-                auto le = g->GetGISExpr();
-                // Guard at the point of use, independent of the
-                // as_groupable_gis whitelist above: the split path drops
-                // DWithin's distance (Pred carries no distance,
-                // EvalPrepared hardcodes 0.0) and RunRTreeQuery performs no
-                // bbox expansion, so a grouped DWithin would silently
-                // under-match. Fail loudly if a future whitelist edit ever
-                // lets it through.
-                AssertInfo(
-                    le->op_ != proto::plan::GISFunctionFilterExpr_GISOp_DWithin,
-                    "DWithin must not enter the GIS split/fusion group: the "
-                    "grouped path drops its distance and skips the coarse "
-                    "bbox expansion");
-                GISGroupState::Pred p;
-                p.op = le->op_;
-                p.query_wkt = le->geometry_wkt_;
-                p.has_index = segment->HasIndex(FieldId(field));
-                state->preds.push_back(std::move(p));
-            }
-            auto coarse = std::make_shared<PhyGISCoarseConjunctExpr>(
-                state,
-                "PhyGISCoarseConjunctExpr",
-                op_ctx,
-                segment,
-                active,
-                bs,
-                cl);
-            // The coarse pass is where the R-Tree serves the group. The refine
-            // pass always re-checks its candidates on raw data by design, so
-            // it records nothing.
-            if (qc->get_plan_options().feature_recorder) {
-                coarse->SetFeatureRecorder(
-                    qc->get_plan_options().feature_recorder.get(),
-                    *qc->get_read_schema());
-            }
-            out.push_back(std::move(coarse));
-            out.push_back(std::make_shared<PhyGISRefineConjunctExpr>(
-                state,
-                "PhyGISRefineConjunctExpr",
-                op_ctx,
-                segment,
-                active,
-                bs,
-                cl));
-        };
+    auto emit_split_nodes = [&](int64_t field,
+                                bool is_and,
+                                const std::vector<
+                                    std::shared_ptr<PhyGISFunctionFilterExpr>>&
+                                    leaves,
+                                std::vector<std::shared_ptr<Expr>>& out) {
+        auto state = std::make_shared<GISGroupState>();
+        state->field_id = FieldId(field);
+        state->is_and = is_and;
+        // Denominator for the pruning ratios reported when the state dies;
+        // set here so it is valid even if neither node ever executes.
+        state->active_count = active;
+        for (auto& g : leaves) {
+            auto le = g->GetGISExpr();
+            // Guard at the point of use, independent of the
+            // as_groupable_gis whitelist above: the split path drops
+            // DWithin's distance (Pred carries no distance,
+            // EvalPrepared hardcodes 0.0) and RunRTreeQuery performs no
+            // bbox expansion, so a grouped DWithin would silently
+            // under-match. Fail loudly if a future whitelist edit ever
+            // lets it through.
+            AssertInfo(
+                le->op_ != proto::plan::GISFunctionFilterExpr_GISOp_DWithin,
+                "DWithin must not enter the GIS split/fusion group: the "
+                "grouped path drops its distance and skips the coarse "
+                "bbox expansion");
+            GISGroupState::Pred p;
+            p.op = le->op_;
+            p.query_wkt = le->geometry_wkt_;
+            p.has_index = segment->HasIndex(FieldId(field));
+            p.expr_id = g->expr_id();
+            state->preds.push_back(std::move(p));
+        }
+        auto coarse = std::make_shared<PhyGISCoarseConjunctExpr>(
+            state, "PhyGISCoarseConjunctExpr", op_ctx, segment, active, bs, cl);
+        coarse->SetIndexHints(leaves.front()->GetIndexHints());
+        // The coarse pass is where the R-Tree serves the group. The refine
+        // pass always re-checks its candidates on raw data by design, so
+        // it records no exec path feature bits.
+        if (qc->get_plan_options().feature_recorder) {
+            coarse->SetFeatureRecorder(
+                qc->get_plan_options().feature_recorder.get(),
+                *qc->get_read_schema());
+        }
+        auto refine = std::make_shared<PhyGISRefineConjunctExpr>(
+            state, "PhyGISRefineConjunctExpr", op_ctx, segment, active, bs, cl);
+        if (const auto& explain = context->get_explain(); explain != nullptr) {
+            coarse->SetExplainRecorder(explain.get());
+            refine->SetExplainRecorder(explain.get());
+        }
+        out.push_back(std::move(coarse));
+        out.push_back(std::move(refine));
+    };
 
     const auto& inputs = expr->GetInputsRef();
     std::vector<std::shared_ptr<Expr>> kept;
@@ -829,6 +1070,118 @@ SplitFuseGISConjunct(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
         rebuilt.push_back(e);
     }
     expr->RebuildInputs(std::move(rebuilt));
+}
+
+static bool
+CanPromoteToIndexedExpr(const segcore::SegmentInternalInterface* segment,
+                        const std::shared_ptr<Expr>& input) {
+    const auto* seg_expr = dynamic_cast<const SegmentExpr*>(input.get());
+    if (seg_expr == nullptr) {
+        return false;
+    }
+    const auto req = seg_expr->GetIndexRequirement();
+    if (!req.has_value()) {
+        return false;
+    }
+    const auto peeked = segment->PeekIndexCapabilities(req->field_id);
+    if (peeked.empty()) {
+        return false;
+    }
+
+    std::vector<segcore::IndexCapabilityEntry> entries;
+    entries.reserve(peeked.size());
+    for (const auto& [reg, cap] : peeked) {
+        if (cap.has_value()) {
+            entries.push_back(segcore::IndexCapabilityEntry{
+                .key = reg.key,
+                .json_path = reg.json_path,
+                .json_cast_type = reg.json_cast_type,
+                .family = cap->family,
+                .value_type = cap->value_type,
+                .caps = cap->caps,
+                .params = reg.params,
+                .has_json_cast_function = reg.has_json_cast_function,
+            });
+            continue;
+        }
+        // Unresolved lazy entry without static capability (cold HYBRID, cold
+        // JSON path projection, or cold nested StructArray index): build a
+        // zero-I/O placeholder so first-query reordering matches warm state.
+        if (reg.kind == segcore::IndexKind::Vector) {
+            continue;
+        }
+        if (reg.kind == segcore::IndexKind::Ngram) {
+            entries.push_back(segcore::IndexCapabilityEntry{
+                .key = reg.key,
+                .json_path = reg.json_path,
+                .json_cast_type = reg.json_cast_type,
+                .family = index::families::kNgram,
+                .value_type = DataType::VARCHAR,
+                .caps = {.ngram_candidates = true, .exact = false},
+                .params = reg.params,
+                .has_json_cast_function = reg.has_json_cast_function,
+            });
+            continue;
+        }
+        if (reg.kind == segcore::IndexKind::Scalar) {
+            DataType placeholder_type = req->value_type;
+            index::ReaderCaps placeholder_caps{
+                .predicate = true,
+                .pattern_match = IsStringDataType(req->value_type),
+                .nested = req->require_nested,
+                .exact = !req->require_nested,
+            };
+            if (reg.json_cast_type.data_type() !=
+                JsonCastType::DataType::UNKNOWN) {
+                const auto elem = reg.json_cast_type.element_type();
+                placeholder_type = (elem == JsonCastType::DataType::BOOL ||
+                                    elem == JsonCastType::DataType::DOUBLE ||
+                                    elem == JsonCastType::DataType::VARCHAR)
+                                       ? reg.json_cast_type.ToMilvusDataType()
+                                       : DataType::NONE;
+                placeholder_caps.pattern_match =
+                    reg.json_cast_type.data_type() ==
+                    JsonCastType::DataType::VARCHAR;
+                placeholder_caps.nested = false;
+                placeholder_caps.json_paths = true;
+                placeholder_caps.exact = true;
+            }
+            // Cold scalar entry with unknown concrete family (e.g. cold HYBRID):
+            // fall back to kBitmap as the conservative lower bound so pattern
+            // promotion matches warm state.
+            const std::string placeholder_family =
+                (!reg.family.empty() && reg.family != index::families::kHybrid)
+                    ? reg.family
+                    : std::string(index::families::kBitmap);
+            entries.push_back(segcore::IndexCapabilityEntry{
+                .key = reg.key,
+                .json_path = reg.json_path,
+                .json_cast_type = reg.json_cast_type,
+                .family = placeholder_family,
+                .value_type = placeholder_type,
+                .caps = placeholder_caps,
+                .params = reg.params,
+                .has_json_cast_function = reg.has_json_cast_function,
+            });
+        }
+    }
+
+    const segcore::FieldIndexCapability capabilities(req->field_id,
+                                                     std::move(entries));
+    const auto decision = exec::DetermineExecPath(*req, capabilities);
+    if (decision.candidates.empty()) {
+        return false;
+    }
+    if (req->reader == RequiredReader::PatternMatch) {
+        if (!req->has_pattern) {
+            return false;
+        }
+        const auto* top = capabilities.Find(decision.candidates.front());
+        return top != nullptr &&
+               index_path_detail::SupportsFastExactPatternLookup(
+                   top->family, top->caps, req->pattern_op);
+    }
+    return true;
 }
 
 void
@@ -913,8 +1266,11 @@ ReorderConjunctExpr(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
                 numeric_expr.push_back(i);
                 continue;
             }
-            if (segment->HasIndex(column.field_id_) && !IsLikeExpr(input)) {
+            if (CanPromoteToIndexedExpr(segment, input)) {
                 indexed_expr.push_back(i);
+                if (and_conjunction && IsLikeExpr(input)) {
+                    like_indices.push_back(i);
+                }
                 continue;
             }
 
@@ -1058,6 +1414,154 @@ OptimizeCompiledExprs(ExecContext* context, const std::vector<ExprPtr>& exprs) {
     double cost =
         std::chrono::duration<double, std::micro>(end - start).count();
     milvus::monitor::internal_core_optimize_expr_latency.Observe(cost / 1000);
+}
+
+namespace {
+
+template <typename Fn>
+void
+ForEachCompiledExplainLeaf(const ExprPtr& expr, Fn&& fn) {
+    if (!expr) {
+        return;
+    }
+    if (auto cached = std::dynamic_pointer_cast<RawExprCacheAdapter>(expr)) {
+        ForEachCompiledExplainLeaf(cached->wrapped_expr(), fn);
+        return;
+    }
+    if (auto like_conjunct =
+            std::dynamic_pointer_cast<PhyLikeConjunctExpr>(expr)) {
+        for (const auto& leaf : like_conjunct->ngram_exprs()) {
+            if (leaf && leaf->expr_id() != 0) {
+                FieldId fid(0);
+                if (auto col = leaf->GetColumnInfo(); col.has_value()) {
+                    fid = col->field_id_;
+                }
+                fn(leaf->expr_id(), fid);
+            }
+        }
+        return;
+    }
+    if (auto gis_coarse =
+            std::dynamic_pointer_cast<PhyGISCoarseConjunctExpr>(expr)) {
+        const auto& st = gis_coarse->group_state();
+        for (const auto& p : st.preds) {
+            if (p.expr_id != 0) {
+                fn(p.expr_id, st.field_id);
+            }
+        }
+        return;
+    }
+    if (auto gis_refine =
+            std::dynamic_pointer_cast<PhyGISRefineConjunctExpr>(expr)) {
+        const auto& st = gis_refine->group_state();
+        for (const auto& p : st.preds) {
+            if (p.expr_id != 0) {
+                fn(p.expr_id, st.field_id);
+            }
+        }
+        return;
+    }
+    for (const auto& child : expr->GetInputsRef()) {
+        ForEachCompiledExplainLeaf(child, fn);
+    }
+    if (expr->expr_id() != 0) {
+        FieldId fid(0);
+        if (auto col = expr->GetColumnInfo(); col.has_value()) {
+            fid = col->field_id_;
+        }
+        fn(expr->expr_id(), fid);
+    }
+}
+
+template <typename Fn>
+void
+ForEachCompiledExplainExprId(const ExprPtr& expr, Fn&& fn) {
+    ForEachCompiledExplainLeaf(expr,
+                               [&](int64_t expr_id, FieldId) { fn(expr_id); });
+}
+
+}  // namespace
+
+void
+MarkExplainEvalEntered(const std::vector<ExprPtr>& exprs,
+                       ExplainRecorder* explain) {
+    if (explain == nullptr) {
+        return;
+    }
+    for (const auto& expr : exprs) {
+        ForEachCompiledExplainExprId(
+            expr, [&](int64_t expr_id) { explain->MarkEvalEntered(expr_id); });
+    }
+}
+
+void
+RecordWholeFilterCacheHitExplain(const std::vector<ExprPtr>& exprs,
+                                 ExplainRecorder* explain,
+                                 int64_t rows_in,
+                                 int64_t rows_out) {
+    if (explain == nullptr) {
+        return;
+    }
+    explain->RecordAllLoadedHintsOutcome(HintOutcome::Cached);
+    const bool bare_single_leaf =
+        exprs.size() == 1 && exprs[0] != nullptr && exprs[0]->expr_id() != 0;
+    std::set<int64_t> seen;
+    for (const auto& expr : exprs) {
+        ForEachCompiledExplainLeaf(
+            expr, [&](int64_t expr_id, FieldId field_id) {
+                if (!seen.insert(expr_id).second) {
+                    return;
+                }
+                explain->RecordDecision(field_id,
+                                        expr_id,
+                                        /*used_index=*/false,
+                                        /*index_id=*/0,
+                                        /*family=*/"",
+                                        /*nested=*/false,
+                                        /*path=*/"",
+                                        DeclineReason::Cached);
+                explain->MarkLeafWholeFilterCached(expr_id);
+                if (bare_single_leaf) {
+                    explain->AddRows(expr_id, rows_in, rows_out);
+                }
+            });
+    }
+}
+
+void
+MarkExplainDomainEmpty(const ExprPtr& expr, ExplainRecorder* explain) {
+    if (explain == nullptr || !expr) {
+        return;
+    }
+    ForEachCompiledExplainExprId(
+        expr, [&](int64_t expr_id) { explain->MarkDomainEmpty(expr_id); });
+}
+
+void
+MarkExplainDomainNonEmpty(const ExprPtr& expr, ExplainRecorder* explain) {
+    if (explain == nullptr || !expr) {
+        return;
+    }
+    ForEachCompiledExplainExprId(
+        expr, [&](int64_t expr_id) { explain->MarkDomainNonEmpty(expr_id); });
+}
+
+void
+RegisterCompiledExplainLeaves(const std::vector<ExprPtr>& exprs,
+                              ExplainRecorder* explain,
+                              int32_t op_step) {
+    if (explain == nullptr) {
+        return;
+    }
+    if (op_step >= 0) {
+        explain->SetDefaultFilterStep(op_step);
+    }
+    for (const auto& expr : exprs) {
+        ForEachCompiledExplainLeaf(
+            expr, [&](int64_t expr_id, FieldId field_id) {
+                explain->RegisterLeaf(expr_id, field_id, op_step);
+            });
+    }
 }
 
 TargetBitmap
