@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/bytedance/mockey"
@@ -42,9 +43,12 @@ import (
 // A target imported before the import checked source paths may record column
 // group files that segcore would read through this cluster's own storage.
 var milvusTableColumnGroupCases = []struct {
-	name     string
-	format   string
-	path     string
+	name   string
+	format string
+	path   string
+	// own marks a file that Milvus wrote for the segment itself, which does
+	// not carry the properties the import writes.
+	own      bool
 	rejected bool
 }{
 	// The forms the import records for a file of the external source.
@@ -56,6 +60,17 @@ var milvusTableColumnGroupCases = []struct {
 	// directory.
 	{name: "relative path", format: "parquet", path: "files/insert_log/1/2/3/0.parquet", rejected: true},
 	{name: "empty path", format: "parquet", path: "", rejected: true},
+	// Milvus writes some column groups of a target into the segment's own
+	// _data/ directory ({base} is the segment's manifest base path), such as
+	// the column groups of function output fields that a refresh wrote before
+	// such fields were rejected.
+	{name: "file in the segment's _data", format: "parquet", path: "{base}/_data/0.parquet", own: true},
+	{name: "file name", format: "parquet", path: "0.parquet", own: true},
+	{name: "file in another segment's _data", format: "parquet", path: "{base}/../3001/_data/0.parquet", own: true, rejected: true},
+	{name: "file in the segment's _stats", format: "parquet", path: "{base}/_stats/bm25.102/0", own: true, rejected: true},
+	// A file that the import wrote must be in the external source storage,
+	// even in the segment's _data/ directory.
+	{name: "imported file in the segment's _data", format: "parquet", path: "{base}/_data/0.parquet", rejected: true},
 	// Readers of some formats, such as Iceberg, open more files that a file's
 	// properties name.
 	{name: "other format", format: "iceberg-table", path: "s3://source-bucket/files/insert_log/1/2/3/0.parquet", rejected: true},
@@ -74,8 +89,17 @@ func milvusTableColumnGroupTestSchema(format string) *schemapb.CollectionSchema 
 // reads, a target manifest whose files carry the properties the import writes:
 // the source manifest each file was imported from, which a refresh reads. The
 // first column group and the first file of the second are valid; the second
-// group is in format and its second file is at path.
+// group is in format and its second file is at path, with {base} replaced by
+// the segment's manifest base path.
 func commitMilvusTableTarget(t *testing.T, format, path string) string {
+	t.Helper()
+	return commitMilvusTableTargetFile(t, format, path, false)
+}
+
+// commitMilvusTableTargetFile is commitMilvusTableTarget with the file at path
+// written by Milvus for the segment itself when own is set: that file does not
+// carry the import's properties.
+func commitMilvusTableTargetFile(t *testing.T, format, path string, own bool) string {
 	t.Helper()
 	params := paramtable.Get()
 	root := t.TempDir()
@@ -90,8 +114,14 @@ func commitMilvusTableTarget(t *testing.T, format, path string) string {
 		"milvus_table.source_row_count":     "2",
 	}
 	valid := "s3://source-bucket/files/insert_log/1/2/3/_data/"
+	basePath := filepath.Join(root, "insert_log/1000/2000/3000")
+	path = strings.ReplaceAll(path, "{base}", basePath)
+	pathProperties := properties
+	if own {
+		pathProperties = nil
+	}
 	manifest, err := packed.CommitManifestUpdates(
-		packed.MarshalManifestPath(filepath.Join(root, "insert_log/1000/2000/3000"), packed.ManifestEarliest),
+		packed.MarshalManifestPath(basePath, packed.ManifestEarliest),
 		createStorageConfig(),
 		&packed.ManifestUpdates{ColumnGroups: []packed.ColumnGroupEntry{
 			{Columns: []string{"100"}, Format: "parquet", Files: []packed.ColumnGroupFileEntry{
@@ -99,7 +129,7 @@ func commitMilvusTableTarget(t *testing.T, format, path string) string {
 			}},
 			{Columns: []string{"101"}, Format: format, Files: []packed.ColumnGroupFileEntry{
 				{Path: valid + "2.parquet", EndIndex: 1, Properties: properties},
-				{Path: path, StartIndex: 1, EndIndex: 2, Properties: properties},
+				{Path: path, StartIndex: 1, EndIndex: 2, Properties: pathProperties},
 			}},
 		}})
 	require.NoError(t, err)
@@ -120,7 +150,7 @@ func TestNewSegmentChecksMilvusTableColumnGroups(t *testing.T) {
 	reachedSegcore := errors.New("load info reached segcore")
 	for _, tc := range milvusTableColumnGroupCases {
 		t.Run(tc.name, func(t *testing.T) {
-			manifest := commitMilvusTableTarget(t, tc.format, tc.path)
+			manifest := commitMilvusTableTargetFile(t, tc.format, tc.path, tc.own)
 			create := mockey.Mock((*Collection).CreateCSegment).Return(nil, reachedSegcore).Build()
 			defer create.UnPatch()
 
@@ -164,7 +194,7 @@ func TestLocalSegmentReopenChecksMilvusTableColumnGroups(t *testing.T) {
 	paramtable.Init()
 	for _, tc := range milvusTableColumnGroupCases {
 		t.Run(tc.name, func(t *testing.T) {
-			manifest := commitMilvusTableTarget(t, tc.format, tc.path)
+			manifest := commitMilvusTableTargetFile(t, tc.format, tc.path, tc.own)
 			csegment := mock_segcore.NewMockCSegment(t)
 			if !tc.rejected {
 				csegment.EXPECT().Reopen(mock.Anything, mock.Anything).Return(nil)

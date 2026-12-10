@@ -364,6 +364,37 @@ RoutesToClusterStorage(const std::string& path) {
     return uri.IsRelativeUri() || (!uri.key.empty() && uri.key.front() == '/');
 }
 
+bool
+IsLexicallyNormalPath(const std::string& path) {
+    return !path.empty() &&
+           std::filesystem::path(path).lexically_normal().generic_string() ==
+               path;
+}
+
+// Reports whether path names a file directly under <base>/_data/, where base
+// is the base path of a segment manifest in this cluster's storage. Milvus
+// writes the files there for that segment only: column groups of function
+// output fields, which a refresh of a milvus-table collection wrote before
+// such fields were rejected, and column groups that a backfill commits. Both
+// strings must already be in lexical normal form, so that the prefix
+// comparison sees the exact path that milvus-storage opens; a path whose
+// meaning depends on how a filesystem resolves empty, "." or ".." segments is
+// rejected rather than normalized.
+bool
+IsSegmentOwnDataFile(const std::string& path, const std::string& base) {
+    if (!RoutesToClusterStorage(path) || !RoutesToClusterStorage(base) ||
+        !IsLexicallyNormalPath(base) || !IsLexicallyNormalPath(path)) {
+        return false;
+    }
+    const std::string prefix = base + "/_data/";
+    if (path.compare(0, prefix.size(), prefix) != 0) {
+        return false;
+    }
+    const auto name = path.substr(prefix.size());
+    return !name.empty() && name.find('/') == std::string::npos &&
+           name != "." && name != "..";
+}
+
 // A milvus-table source is a Milvus snapshot, whose column groups Milvus wrote
 // in one of these formats. Readers of some formats, such as Iceberg, open
 // more files that a file's properties name, and choose a filesystem for each
@@ -1112,6 +1143,22 @@ MilvusTablePathRoutesToClusterStorage(const char* path) {
     } catch (...) {
         // Treat a path that cannot be checked as one to reject.
         return 1;
+    }
+}
+
+// Reports whether path names a file directly under the _data/ directory of
+// the segment whose manifest base path is base; see IsSegmentOwnDataFile.
+// QueryNode uses it to load such column groups of a milvus-table target from
+// this cluster's storage.
+extern "C" int
+MilvusTablePathIsSegmentOwnDataFile(const char* path, const char* base) {
+    try {
+        return path != nullptr && base != nullptr &&
+                       IsSegmentOwnDataFile(path, base)
+                   ? 1
+                   : 0;
+    } catch (...) {
+        return 0;
     }
 }
 
