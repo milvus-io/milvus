@@ -193,7 +193,7 @@ func (v *visitor) combineAndInWithEqual(parts []*planpb.Expr) []*planpb.Expr {
 		for _, ev := range g.eqValues {
 			dup := false
 			for _, u := range eqUnique {
-				if equalsGeneric(u, ev) {
+				if equalsForColumn(g.col, u, ev) {
 					dup = true
 					break
 				}
@@ -221,7 +221,7 @@ func (v *visitor) combineAndInWithEqual(parts []*planpb.Expr) []*planpb.Expr {
 		ev := eqUnique[0]
 		inSet := false
 		for _, tv := range termVals {
-			if equalsGeneric(tv, ev) {
+			if equalsForColumn(g.col, tv, ev) {
 				inSet = true
 				break
 			}
@@ -560,7 +560,7 @@ func (v *visitor) combineAndInWithIn(parts []*planpb.Expr) []*planpb.Expr {
 		if len(g.idxs) <= 1 {
 			continue
 		}
-		inter, ok := intersectSortedTermValues(g.values)
+		inter, ok := intersectSortedTermValuesForColumn(g.col, g.values)
 		if !ok {
 			continue
 		}
@@ -584,9 +584,9 @@ func (v *visitor) combineAndInWithIn(parts []*planpb.Expr) []*planpb.Expr {
 	return out
 }
 
-// intersectSortedTermValues intersects normalized TermExpr value lists without
+// intersectSortedTermValuesForColumn intersects normalized TermExpr value lists without
 // mutating them. Unsupported values fall back to the original conjunction.
-func intersectSortedTermValues(valueSets [][]*planpb.GenericValue) ([]*planpb.GenericValue, bool) {
+func intersectSortedTermValuesForColumn(col *planpb.ColumnInfo, valueSets [][]*planpb.GenericValue) ([]*planpb.GenericValue, bool) {
 	if len(valueSets) == 0 || len(valueSets[0]) == 0 {
 		return nil, false
 	}
@@ -614,15 +614,20 @@ func intersectSortedTermValues(valueSets [][]*planpb.GenericValue) ([]*planpb.Ge
 	for _, values := range valueSets[1:] {
 		result := make([]*planpb.GenericValue, 0, min(len(intersection), len(values)))
 		for i, j := 0, 0; i < len(intersection) && j < len(values); {
-			switch compareSortedTermValue(kind, intersection[i], values[j]) {
+			switch compareSortedTermValueForColumn(col, kind, intersection[i], values[j]) {
 			case -1:
 				i++
 			case 1:
 				j++
 			default:
-				result = append(result, intersection[i])
-				i++
-				j++
+				matched := intersection[i]
+				result = append(result, matched)
+				for i < len(intersection) && compareSortedTermValueForColumn(col, kind, intersection[i], matched) == 0 {
+					i++
+				}
+				for j < len(values) && compareSortedTermValueForColumn(col, kind, values[j], matched) == 0 {
+					j++
+				}
 			}
 		}
 		intersection = result
@@ -631,6 +636,45 @@ func intersectSortedTermValues(valueSets [][]*planpb.GenericValue) ([]*planpb.Ge
 		}
 	}
 	return intersection, true
+}
+
+func compareSortedTermValueForColumn(col *planpb.ColumnInfo, kind string, left, right *planpb.GenericValue) int {
+	if effectiveDataType(col) == schemapb.DataType_Float && (kind == "float" || kind == "int64") {
+		lf, lOK := numericAsFloat32(left)
+		rf, rOK := numericAsFloat32(right)
+		if lOK && rOK {
+			return cmp.Compare(lf, rf)
+		}
+	}
+	return compareSortedTermValue(kind, left, right)
+}
+
+func equalsForColumn(col *planpb.ColumnInfo, a, b *planpb.GenericValue) bool {
+	if effectiveDataType(col) == schemapb.DataType_Float {
+		af, aOK := numericAsFloat32(a)
+		bf, bOK := numericAsFloat32(b)
+		if aOK && bOK {
+			return af == bf
+		}
+	}
+	return equalsGeneric(a, b)
+}
+
+func numericAsFloat32(v *planpb.GenericValue) (float32, bool) {
+	if v == nil || v.GetVal() == nil {
+		return 0, false
+	}
+	switch x := v.GetVal().(type) {
+	case *planpb.GenericValue_FloatVal:
+		if math.IsNaN(x.FloatVal) {
+			return 0, false
+		}
+		return float32(x.FloatVal), true
+	case *planpb.GenericValue_Int64Val:
+		return float32(x.Int64Val), true
+	default:
+		return 0, false
+	}
 }
 
 func compareSortedTermValue(kind string, left, right *planpb.GenericValue) int {
