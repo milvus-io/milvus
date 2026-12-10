@@ -1949,12 +1949,14 @@ func (loader *segmentLoader) checkLoadingResource(
 	memUsage uint64,
 	localDiskUsage int64,
 ) error {
+	physicalMemUsage := memUsage
 	memUsage += loader.committedResource.MemorySize
 	if memUsage == 0 || totalMem == 0 {
 		return merr.WrapErrServiceInternalMsg("get memory failed when checkLoadingResource")
 	}
 
-	diskUsage := uint64(localDiskUsage) + loader.committedResource.DiskSize
+	physicalDiskUsage := uint64(localDiskUsage)
+	diskUsage := physicalDiskUsage + loader.committedResource.DiskSize
 	predictMemUsage := memUsage + loadingUsage.MemorySize
 	predictDiskUsage := diskUsage + loadingUsage.DiskSize
 
@@ -1972,25 +1974,53 @@ func (loader *segmentLoader) checkLoadingResource(
 
 	if !paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.GetAsBool() {
 		// fallback to original segment loading logic
-		if predictMemUsage > uint64(float64(totalMem)*paramtable.Get().QueryNodeCfg.OverloadedMemoryThresholdPercentage.GetAsFloat()) {
-			mlog.Warn(context.TODO(), "load segment failed, OOM if load",
+		memThresholdFactor := paramtable.Get().QueryNodeCfg.OverloadedMemoryThresholdPercentage.GetAsFloat()
+		memThreshold := uint64(float64(totalMem) * memThresholdFactor)
+		if predictMemUsage > memThreshold {
+			if physicalMemUsage+loadingUsage.MemorySize <= memThreshold {
+				mlog.Warn(ctx, "load segment throttled due to concurrent loading memory reservation",
+					mlog.String("resourceType", "Memory"),
+					mlog.Float64("maxSegmentSizeMB", logutil.ToMB(float64(maxSegmentSize))),
+					mlog.Float64("physicalMemUsageMB", logutil.ToMB(float64(physicalMemUsage))),
+					mlog.Float64("committedMemSizeMB", logutil.ToMB(float64(loader.committedResource.MemorySize))),
+					mlog.Float64("predictMemUsageMB", logutil.ToMB(float64(predictMemUsage))),
+					mlog.Float64("totalMemMB", logutil.ToMB(float64(totalMem))),
+					mlog.Float64("thresholdFactor", memThresholdFactor),
+				)
+				return merr.Wrap(merr.ErrServiceTooManyRequests, "concurrent segment loads reserve too much memory")
+			}
+			mlog.Warn(ctx, "load segment failed, OOM if load",
 				mlog.String("resourceType", "Memory"),
 				mlog.Float64("maxSegmentSizeMB", logutil.ToMB(float64(maxSegmentSize))),
 				mlog.Float64("memUsageMB", logutil.ToMB(float64(memUsage))),
 				mlog.Float64("predictMemUsageMB", logutil.ToMB(float64(predictMemUsage))),
 				mlog.Float64("totalMemMB", logutil.ToMB(float64(totalMem))),
-				mlog.Float64("thresholdFactor", paramtable.Get().QueryNodeCfg.OverloadedMemoryThresholdPercentage.GetAsFloat()),
+				mlog.Float64("thresholdFactor", memThresholdFactor),
 			)
 			return merr.WrapErrSegmentRequestResourceFailed("Memory")
 		}
 
-		if predictDiskUsage > uint64(float64(paramtable.Get().QueryNodeCfg.DiskCapacityLimit.GetAsInt64())*paramtable.Get().QueryNodeCfg.MaxDiskUsagePercentage.GetAsFloat()) {
-			mlog.Warn(context.TODO(), "load segment failed, disk space is not enough",
+		diskLimit := uint64(paramtable.Get().QueryNodeCfg.DiskCapacityLimit.GetAsInt64())
+		diskThresholdFactor := paramtable.Get().QueryNodeCfg.MaxDiskUsagePercentage.GetAsFloat()
+		diskThreshold := uint64(float64(diskLimit) * diskThresholdFactor)
+		if predictDiskUsage > diskThreshold {
+			if physicalDiskUsage+loadingUsage.DiskSize <= diskThreshold {
+				mlog.Warn(ctx, "load segment throttled due to concurrent loading disk reservation",
+					mlog.String("resourceType", "Disk"),
+					mlog.Float64("physicalDiskUsageMB", logutil.ToMB(float64(physicalDiskUsage))),
+					mlog.Float64("committedDiskSizeMB", logutil.ToMB(float64(loader.committedResource.DiskSize))),
+					mlog.Float64("predictDiskUsageMB", logutil.ToMB(float64(predictDiskUsage))),
+					mlog.Float64("totalDiskMB", logutil.ToMB(float64(diskLimit))),
+					mlog.Float64("thresholdFactor", diskThresholdFactor),
+				)
+				return merr.Wrap(merr.ErrServiceTooManyRequests, "concurrent segment loads reserve too much disk")
+			}
+			mlog.Warn(ctx, "load segment failed, disk space is not enough",
 				mlog.String("resourceType", "Disk"),
 				mlog.Float64("diskUsageMB", logutil.ToMB(float64(diskUsage))),
 				mlog.Float64("predictDiskUsageMB", logutil.ToMB(float64(predictDiskUsage))),
-				mlog.Float64("totalDiskMB", logutil.ToMB(float64(uint64(paramtable.Get().QueryNodeCfg.DiskCapacityLimit.GetAsInt64())))),
-				mlog.Float64("thresholdFactor", paramtable.Get().QueryNodeCfg.MaxDiskUsagePercentage.GetAsFloat()),
+				mlog.Float64("totalDiskMB", logutil.ToMB(float64(diskLimit))),
+				mlog.Float64("thresholdFactor", diskThresholdFactor),
 			)
 			return merr.WrapErrSegmentRequestResourceFailed("Disk")
 		}

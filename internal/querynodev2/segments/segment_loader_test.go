@@ -4220,7 +4220,8 @@ func TestLoadingResourceConcurrentCommit(t *testing.T) {
 	require.Len(t, errs, 6)
 	require.Equal(t, uint64(800), loader.committedResource.MemorySize)
 	for err := range errs {
-		require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
+		require.ErrorIs(t, err, merr.ErrServiceTooManyRequests)
+		require.NotErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
 	}
 	for result := range results {
 		reservation := &loadResourceReservation{loader: loader, result: result}
@@ -4228,6 +4229,88 @@ func TestLoadingResourceConcurrentCommit(t *testing.T) {
 		reservation.Release()
 	}
 	require.Zero(t, loader.committedResource)
+}
+
+func TestCheckLoadingResourceDistinguishesTransientReservationFromExhaustion(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name              string
+		memUsage          uint64
+		committedMem      uint64
+		diskUsageRatio    float64
+		committedDiskFrac float64
+		physicalDiskFrac  float64
+		wantErr           error
+		wantNotErr        error
+		wantRetriable     bool
+	}{
+		{
+			name:          "memory_transient_reservation_congestion",
+			memUsage:      400,
+			committedMem:  500, // physical(100)+usage(400)=500 <= 900, +committed(500)=1000 > 900
+			wantErr:       merr.ErrServiceTooManyRequests,
+			wantNotErr:    merr.ErrSegmentRequestResourceFailed,
+			wantRetriable: true,
+		},
+		{
+			name:          "memory_physical_exhaustion_without_committed",
+			memUsage:      850, // physical(100)+usage(850)=950 > 900
+			wantErr:       merr.ErrSegmentRequestResourceFailed,
+			wantNotErr:    merr.ErrServiceTooManyRequests,
+			wantRetriable: false,
+		},
+		{
+			name:          "memory_physical_exhaustion_even_with_committed",
+			memUsage:      850, // physical(100)+usage(850)=950 > 900
+			committedMem:  20,
+			wantErr:       merr.ErrSegmentRequestResourceFailed,
+			wantNotErr:    merr.ErrServiceTooManyRequests,
+			wantRetriable: false,
+		},
+		{
+			name:              "disk_transient_reservation_congestion",
+			memUsage:          10,
+			diskUsageRatio:    0.5,
+			committedDiskFrac: 0.5, // physical(10%)+usage(50%)=60% <= threshold, +committed(50%)=110% > threshold
+			physicalDiskFrac:  0.1,
+			wantErr:           merr.ErrServiceTooManyRequests,
+			wantNotErr:        merr.ErrSegmentRequestResourceFailed,
+			wantRetriable:     true,
+		},
+		{
+			name:              "disk_physical_exhaustion",
+			memUsage:          10,
+			diskUsageRatio:    0.95, // physical(10%)+usage(95%)=105% > threshold
+			committedDiskFrac: 0.01,
+			physicalDiskFrac:  0.1,
+			wantErr:           merr.ErrSegmentRequestResourceFailed,
+			wantNotErr:        merr.ErrServiceTooManyRequests,
+			wantRetriable:     false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			usage := &ResourceUsage{MemorySize: tc.memUsage}
+			loader := newResourceTestLoader(t, false, usage)
+			diskCap := float64(paramtable.Get().QueryNodeCfg.DiskCapacityLimit.GetAsUint64())
+			usage.DiskSize = uint64(diskCap * tc.diskUsageRatio)
+			committed := LoadResource{
+				MemorySize: tc.committedMem,
+				DiskSize:   uint64(diskCap * tc.committedDiskFrac),
+			}
+			loader.committedResource = committed
+			loader.duf.usage.Store(int64(diskCap * tc.physicalDiskFrac))
+
+			result, err := loader.requestResourceWithSchema(ctx, nil, &querypb.SegmentLoadInfo{SegmentID: 1})
+			require.ErrorIs(t, err, tc.wantErr)
+			require.NotErrorIs(t, err, tc.wantNotErr)
+			require.Equal(t, tc.wantRetriable, merr.IsRetryableErr(err))
+			require.Equal(t, merr.SystemError, merr.GetErrorType(err))
+			require.Zero(t, result.Resource)
+			require.Equal(t, committed, loader.committedResource)
+		})
+	}
 }
 
 func TestLoadBloomFilterSetVarCharBounds(t *testing.T) {
