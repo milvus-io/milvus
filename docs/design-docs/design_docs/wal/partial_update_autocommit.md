@@ -59,9 +59,10 @@ After submitting local autocommit CAS to a producer, only known pre-persistence
 responses retain the existing rejection/retry behavior: CAS conflict, terminal
 admission errors, rate limit rejection, wrong-node/term rejection and explicitly
 ignored operations. Transport errors, cancellation, shutdown, fencing and
-unclassified failures stop producer resend. They carry a client-side typed
+unclassified failures after submission stop producer resend. They carry a client-side typed
 unknown-outcome marker preserving the cause; no new wire code is introduced.
-Failures obtaining a producer before submission retain the existing behavior.
+Failures obtaining a producer or failing in the client handler before enqueue
+retain the existing behavior.
 Backend retries within the same logical append remain unchanged.
 
 Proxy projects this marker to the existing `ErrServiceWriteOutcomeUnknown`.

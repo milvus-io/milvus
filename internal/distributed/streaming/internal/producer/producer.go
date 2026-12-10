@@ -157,7 +157,7 @@ func (p *ResumableProducer) produceInternal(ctx context.Context, msg message.Mut
 		if err == nil {
 			return produceResult, nil
 		}
-		if localCAS && !isDefiniteCASAppendRejection(err) {
+		if localCAS && !status.IsAppendNotSubmitted(err) && !isDefiniteCASAppendRejection(err) {
 			return nil, errors.Mark(status.MarkAppendOutcomeUnknown(err), errs.ErrUnrecoverable)
 		}
 		// It's ok to stop retry if the error is canceled or deadline exceed.

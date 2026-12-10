@@ -29,3 +29,27 @@ func IsAppendOutcomeUnknown(err error) bool {
 	var outcome *appendOutcomeUnknown
 	return errors.As(err, &outcome)
 }
+
+// appendNotSubmitted marks a client-side failure returned before the message
+// was handed off for transmission, proving it was never persisted.
+type appendNotSubmitted struct {
+	cause error
+}
+
+func (e *appendNotSubmitted) Error() string { return e.cause.Error() }
+
+func (e *appendNotSubmitted) Unwrap() error { return e.cause }
+
+// MarkAppendNotSubmitted tags an error returned before request submission.
+func MarkAppendNotSubmitted(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &appendNotSubmitted{cause: err}
+}
+
+// IsAppendNotSubmitted reports whether an append failed before submission.
+func IsAppendNotSubmitted(err error) bool {
+	var outcome *appendNotSubmitted
+	return errors.As(err, &outcome)
+}

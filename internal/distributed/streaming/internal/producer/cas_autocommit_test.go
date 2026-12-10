@@ -6,10 +6,12 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/milvus-io/milvus/internal/distributed/streaming/internal/errs"
 	"github.com/milvus-io/milvus/internal/mocks/streamingnode/client/handler/mock_producer"
 	"github.com/milvus-io/milvus/internal/streamingnode/client/handler"
 	handlerproducer "github.com/milvus-io/milvus/internal/streamingnode/client/handler/producer"
@@ -136,4 +138,35 @@ func TestCASAutocommitCancelDoesNotRaceMessageProperties(t *testing.T) {
 	wg.Wait()
 	require.True(t, status.IsAppendOutcomeUnknown(err), "%v", err)
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestCASAutocommitRetriesPreSubmissionFailures(t *testing.T) {
+	for _, cause := range []error{
+		status.NewOnShutdownError("producer client is shutting down"),
+		status.NewChannelFenced("test"),
+		status.NewInner("producer send arm is closed"),
+		status.NewInner("producer recv arm is closed"),
+	} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			p := mock_producer.NewMockProducer(t)
+			first := p.EXPECT().Append(mock.Anything, mock.Anything).Return(nil, status.MarkAppendNotSubmitted(cause)).Once()
+			p.EXPECT().Append(mock.Anything, mock.Anything).Return(&types.AppendResult{TimeTick: 123}, nil).Once().NotBefore(first)
+			result, err := casTestProducer(t, p).produceInternal(t.Context(), producerCASUpsert(t))
+			require.NoError(t, err)
+			require.EqualValues(t, 123, result.TimeTick)
+		})
+	}
+}
+
+func TestCASAutocommitPreservesPreSubmissionCancel(t *testing.T) {
+	for _, cause := range []error{context.Canceled, context.DeadlineExceeded} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			p := mock_producer.NewMockProducer(t)
+			p.EXPECT().Append(mock.Anything, mock.Anything).Return(nil, status.MarkAppendNotSubmitted(cause)).Once()
+			_, err := casTestProducer(t, p).produceInternal(t.Context(), producerCASUpsert(t))
+			require.True(t, errors.Is(err, errs.ErrCanceledOrDeadlineExceed))
+			require.ErrorIs(t, err, cause)
+			require.False(t, status.IsAppendOutcomeUnknown(err))
+		})
+	}
 }

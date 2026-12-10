@@ -13,6 +13,7 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
+	"go.uber.org/atomic"
 
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mocks/proto/mock_streamingpb"
@@ -22,6 +23,8 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/ratelimit"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
+	"github.com/milvus-io/milvus/pkg/v3/util/lifetime"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func TestProducer(t *testing.T) {
@@ -327,7 +330,9 @@ func TestProducerAppendCancelAfterHandoffDoesNotRaceProperties(t *testing.T) {
 
 	<-sendEntered
 	cancel()
-	require.ErrorIs(t, <-appendErrCh, context.Canceled)
+	appendErr := <-appendErrCh
+	require.ErrorIs(t, appendErr, context.Canceled)
+	require.False(t, status.IsAppendNotSubmitted(appendErr))
 
 	// Concurrently read and mutate caller's msg properties (as Proxy response
 	// handling or retry does) while sendLoop is still marshaling its own copy.
@@ -338,4 +343,76 @@ func TestProducerAppendCancelAfterHandoffDoesNotRaceProperties(t *testing.T) {
 	otherSpan.End()
 
 	close(releaseSend)
+}
+
+func TestProducerAppendMarksPreSubmissionFailures(t *testing.T) {
+	newBareProducer := func() *producerImpl {
+		return &producerImpl{
+			assignment: types.PChannelInfoAssigned{
+				Channel: types.PChannelInfo{Name: "test", Term: 1},
+			},
+			lifetime:   typeutil.NewLifetime(),
+			isFenced:   atomic.NewBool(false),
+			available:  lifetime.NewSafeChan(),
+			requestCh:  make(chan *produceRequest),
+			sendExitCh: make(chan struct{}),
+			recvExitCh: make(chan struct{}),
+		}
+	}
+	msg := message.CreateTestEmptyInsertMesage(1, nil)
+
+	t.Run("shutdown", func(t *testing.T) {
+		p := newBareProducer()
+		p.lifetime.SetState(typeutil.LifetimeStateStopped)
+		_, err := p.Append(context.Background(), msg)
+		require.True(t, status.IsAppendNotSubmitted(err))
+		require.True(t, status.AsStreamingError(err).IsOnShutdown())
+	})
+
+	t.Run("fenced", func(t *testing.T) {
+		p := newBareProducer()
+		p.isFenced.Store(true)
+		_, err := p.Append(context.Background(), msg)
+		require.True(t, status.IsAppendNotSubmitted(err))
+		require.True(t, status.AsStreamingError(err).IsFenced())
+	})
+
+	t.Run("already canceled", func(t *testing.T) {
+		p := newBareProducer()
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err := p.Append(ctx, msg)
+		require.True(t, status.IsAppendNotSubmitted(err))
+		require.ErrorIs(t, err, context.Canceled)
+	})
+
+	t.Run("canceled before enqueue", func(t *testing.T) {
+		p := newBareProducer()
+		ctx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := p.Append(ctx, msg)
+			errCh <- err
+		}()
+		cancel()
+		err := <-errCh
+		require.True(t, status.IsAppendNotSubmitted(err))
+		require.ErrorIs(t, err, context.Canceled)
+	})
+
+	t.Run("send arm closed", func(t *testing.T) {
+		p := newBareProducer()
+		close(p.sendExitCh)
+		_, err := p.Append(context.Background(), msg)
+		require.True(t, status.IsAppendNotSubmitted(err))
+		require.Equal(t, streamingpb.StreamingCode_STREAMING_CODE_INNER, status.AsStreamingError(err).Code)
+	})
+
+	t.Run("recv arm closed", func(t *testing.T) {
+		p := newBareProducer()
+		close(p.recvExitCh)
+		_, err := p.Append(context.Background(), msg)
+		require.True(t, status.IsAppendNotSubmitted(err))
+		require.Equal(t, streamingpb.StreamingCode_STREAMING_CODE_INNER, status.AsStreamingError(err).Code)
+	})
 }
