@@ -827,7 +827,7 @@ func (scheduler *taskScheduler) preAdd(task Task) error {
 			old = nil
 		}
 	}
-	if old != nil && task.Priority() <= old.Priority() {
+	if old != nil && (task.Priority() <= old.Priority() || scheduler.shouldKeepProcessingMoveOnGrowPreempt(old, task)) {
 		return merr.WrapErrServiceInternal("task with the same " + object + " exists")
 	}
 	if old == nil {
@@ -1222,6 +1222,41 @@ func (scheduler *taskScheduler) isOfflineMoveSourceReduce(task Task, action Acti
 		return false
 	}
 	return scheduler.nodeMgr.Get(segAction.Node()) == nil && segAction.isDistMatched(scheduler.distMgr)
+}
+
+func (scheduler *taskScheduler) shouldKeepProcessingMoveOnGrowPreempt(old, incoming Task) bool {
+	if _, ok := incoming.(*SegmentTask); !ok || GetTaskType(incoming) != TaskTypeGrow {
+		return false
+	}
+	entry, ok := scheduler.tasks.Get(old.ID())
+	if !ok || entry.task != old || entry.stage != taskProcessing {
+		return false
+	}
+	segTask, ok := old.(*SegmentTask)
+	if !ok || GetTaskType(segTask) != TaskTypeMove {
+		return false
+	}
+	if leaderID := segTask.ShardLeaderID(); leaderID >= 0 && scheduler.nodeMgr.Get(leaderID) == nil {
+		return false
+	}
+	hasOfflineSourceReduce := false
+	for _, action := range segTask.Actions() {
+		segAction, ok := action.(*SegmentAction)
+		if !ok {
+			return false
+		}
+		if segAction.Type() == ActionTypeReduce {
+			if scheduler.isOfflineMoveSourceReduce(segTask, segAction) {
+				hasOfflineSourceReduce = true
+				continue
+			}
+			return false
+		}
+		if scheduler.nodeMgr.Get(action.Node()) == nil || scheduler.nodeMgr.Get(actionExecutorNode(action)) == nil {
+			return false
+		}
+	}
+	return hasOfflineSourceReduce
 }
 
 func (scheduler *taskScheduler) shouldKeepProcessingMoveOnSourceDown(entry scheduledTask, deadNode int64) bool {
