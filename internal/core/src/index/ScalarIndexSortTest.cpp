@@ -327,16 +327,8 @@ CheckTypedMembership(ScalarIndexSort<T>& index,
         const auto not_in = index.NotIn(query.size(), values);
         ASSERT_EQ(in.size(), rows.size());
         ASSERT_EQ(not_in.size(), rows.size());
-        bool legacy_nan_query = false;
-        if constexpr (std::is_floating_point_v<T>) {
-            legacy_nan_query = std::any_of(
-                query.begin(), query.end(), [](T v) { return std::isnan(v); });
-        }
         for (size_t row = 0; row < rows.size(); ++row) {
-            // Keep the legacy NaN-query contract distinct from the equality
-            // scan oracle: lower/upper_bound(NaN) spans every non-NaN entry.
             const bool hit =
-                legacy_nan_query ||
                 std::find(query.begin(), query.end(), rows[row]) != query.end();
             const bool is_valid = !valid || valid[row];
             ASSERT_EQ(in[row], is_valid && hit) << "row=" << row;
@@ -530,6 +522,85 @@ TEST(StlSortIndexTest, MmapByteSizeCountsValidBitsetOnce) {
                               valid_bitset.size_in_bytes();
 
     ASSERT_EQ(index->ByteSize(), static_cast<int64_t>(expected_byte_size));
+}
+
+TEST(StlSortIndexTest, FloatInAndNotInSkipNaN) {
+    const float f_nan = std::numeric_limits<float>::quiet_NaN();
+    std::vector<float> data = {1.0f, 2.0f, 3.0f, 4.0f};
+    uint8_t valid_data = 0x0B;  // rows 0, 1, and 3 are valid; row 2 is null.
+
+    auto field_data =
+        storage::CreateFieldData(DataType::FLOAT, DataType::NONE, true);
+    field_data->FillFieldData(data.data(), &valid_data, data.size(), 0);
+
+    auto ctx = CreateScalarSortTestFileManagerContext();
+    ctx.fieldDataMeta.field_schema.set_data_type(
+        proto::schema::DataType::Float);
+    auto index = std::make_shared<index::ScalarIndexSort<float>>(ctx);
+    index->BuildWithFieldData({field_data});
+
+    // In([NaN]) must match 0 rows instead of matching [begin(), end()).
+    {
+        std::vector<float> vals = {f_nan};
+        auto res = index->In(vals.size(), vals.data());
+        ASSERT_EQ(res.size(), data.size());
+        for (size_t i = 0; i < data.size(); ++i) {
+            EXPECT_FALSE(res[i]) << "row " << i;
+        }
+    }
+
+    // In([1.0f, NaN]) must match only row 0.
+    {
+        std::vector<float> vals = {1.0f, f_nan};
+        auto res = index->In(vals.size(), vals.data());
+        ASSERT_EQ(res.size(), data.size());
+        EXPECT_TRUE(res[0]);
+        EXPECT_FALSE(res[1]);
+        EXPECT_FALSE(res[2]);
+        EXPECT_FALSE(res[3]);
+    }
+
+    // NotIn([NaN]) must match all non-null rows and keep null row 2 false.
+    {
+        std::vector<float> vals = {f_nan};
+        auto res = index->NotIn(vals.size(), vals.data());
+        ASSERT_EQ(res.size(), data.size());
+        EXPECT_TRUE(res[0]);
+        EXPECT_TRUE(res[1]);
+        EXPECT_FALSE(res[2]);
+        EXPECT_TRUE(res[3]);
+    }
+
+    // NotIn([1.0f, NaN]) must match valid rows != 1.0f and keep null row 2 false.
+    {
+        std::vector<float> vals = {1.0f, f_nan};
+        auto res = index->NotIn(vals.size(), vals.data());
+        ASSERT_EQ(res.size(), data.size());
+        EXPECT_FALSE(res[0]);
+        EXPECT_TRUE(res[1]);
+        EXPECT_FALSE(res[2]);
+        EXPECT_TRUE(res[3]);
+    }
+
+    // Unary and binary Range with NaN must match 0 rows.
+    for (auto op : {OpType::LessThan,
+                    OpType::LessEqual,
+                    OpType::GreaterThan,
+                    OpType::GreaterEqual}) {
+        auto res = index->Range(f_nan, op);
+        ASSERT_EQ(res.size(), data.size());
+        for (size_t i = 0; i < data.size(); ++i) {
+            EXPECT_FALSE(res[i]) << "op=" << op << " row=" << i;
+        }
+    }
+    for (const auto& [lo, hi] : std::vector<std::pair<float, float>>{
+             {1.0f, f_nan}, {f_nan, 4.0f}, {f_nan, f_nan}}) {
+        auto res = index->Range(lo, true, hi, true);
+        ASSERT_EQ(res.size(), data.size());
+        for (size_t i = 0; i < data.size(); ++i) {
+            EXPECT_FALSE(res[i]) << "row=" << i;
+        }
+    }
 }
 
 // V2 compat test removed: kScalarIndexUseV3 flag deleted,

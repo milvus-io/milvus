@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <exception>
 #include <filesystem>
@@ -470,7 +471,6 @@ const TargetBitmap
 ScalarIndexSort<T>::In(const size_t n, const T* values) {
     AssertInfo(is_built_, "index has not been built");
     TargetBitmap bitset(Count());
-
     auto visit = [&](int32_t row) { bitset[row] = true; };
     auto validate = [](const T target, const auto& entry) {
         if (entry.a_ != target) {
@@ -492,7 +492,6 @@ ScalarIndexSort<T>::NotIn(const size_t n, const T* values) {
     AssertInfo(is_built_, "index has not been built");
     // NotIn must keep null rows false, so start from the validity bitmap.
     auto bitset = valid_bitset_.clone();
-
     auto visit = [&](int32_t row) { bitset[row] = false; };
     auto validate = [](const T target, const auto& entry) {
         if (entry.a_ != target) {
@@ -528,6 +527,11 @@ template <typename T>
 const TargetBitmap
 ScalarIndexSort<T>::Range(const T& value, const OpType op) {
     AssertInfo(is_built_, "index has not been built");
+    if constexpr (std::is_floating_point_v<T>) {
+        if (std::isnan(value)) {
+            return TargetBitmap(Count());
+        }
+    }
     auto lb = begin();
     auto ub = end();
     if (ShouldSkip(value, value, op)) {
@@ -584,6 +588,11 @@ ScalarIndexSort<T>::Range(const T& lower_bound_value,
                           const T& upper_bound_value,
                           bool ub_inclusive) {
     AssertInfo(is_built_, "index has not been built");
+    if constexpr (std::is_floating_point_v<T>) {
+        if (std::isnan(lower_bound_value) || std::isnan(upper_bound_value)) {
+            return TargetBitmap(Count());
+        }
+    }
     if (lower_bound_value > upper_bound_value ||
         (lower_bound_value == upper_bound_value &&
          !(lb_inclusive && ub_inclusive))) {
