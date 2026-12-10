@@ -317,6 +317,11 @@ class SortedIndex final : public IIndex,
         std::shared_ptr<cachinglayer::CacheSlot<SortedIndexStorage<T>>> slot,
         IndexMetadata metadata);
 
+    SortedIndex(
+        std::shared_ptr<cachinglayer::CacheSlot<SortedIndexStorage<T>>> slot,
+        IndexMetadata metadata,
+        cachinglayer::cid_t cell);
+
     IndexMetadata
     Metadata() const override;
 
@@ -329,12 +334,14 @@ class SortedIndex final : public IIndex,
  private:
     friend class SortedIndexReader<T>;
     friend class JsonPathIndex;
+    friend class SortedIndexLoader;
     std::shared_ptr<const SortedIndexStorage<T>>
     PinStorage(milvus::OpContext* op_ctx) const;
 
     struct CachedStorage {
         std::shared_ptr<cachinglayer::CacheSlot<SortedIndexStorage<T>>> slot;
         IndexMetadata metadata;
+        cachinglayer::cid_t cell;
     };
     std::variant<std::shared_ptr<const SortedIndexStorage<T>>, CachedStorage>
         storage_;

@@ -1,0 +1,139 @@
+# MEP: Partial loading for STL_SORT scalar indexes
+
+- **Created:** 2026-12-10
+- **Author(s):** @congqixia
+- **Status:** Under Review
+- **Component:** Index
+- **Related Issues:** [#56763](https://github.com/milvus-io/milvus/issues/56763)
+
+## Summary
+
+Scalar engine version 6 writes STL_SORT as a sequence of independently
+loadable blocks inside one packed V3 artifact. A reverse lookup can address a
+single block by row offset. An equality or range predicate can skip blocks
+whose key bounds exclude every match.
+
+## Motivation
+
+With scalar index warmup disabled, a cold lookup currently loads the whole
+sealed segment's STL_SORT cache cell. Even a request for a single row brings
+in sorted data, reverse offsets and validity for the entire index. Segment
+size therefore determines the size of the first read. A smaller cache unit
+allows lookup and eviction to operate on the rows a query actually uses.
+
+## Public Interfaces
+
+Clients continue to request STL_SORT and use its existing predicate, pattern,
+null and value lookup interfaces. HYBRID can select this layout for its sorted
+child. The existing scalar index warmup policy controls when cache cells are
+loaded. The default is synchronous warmup. Set
+`queryNode.segcore.tieredStorage.warmup.scalarIndex` to `disable` to load on
+demand.
+
+## Design Details
+
+### Packed layout and coordinate domain
+
+The builder splits the input into blocks of 16,384 consecutive coordinates
+across input batches. The last block may be shorter. Ordinary arrays use
+parent-row coordinates, so all postings for a row belong to the same block.
+Nested arrays use flattened element coordinates. Each block starts numbering
+its local coordinates at zero.
+
+| Packed entry | Contents |
+| --- | --- |
+| `sort_<id>_index_data` | Sorted value and local coordinate pairs for numbers, or a sorted string dictionary with posting lists and offset tables. |
+| `sort_<id>_idx_to_offsets` | One int32 per coordinate for the child reader's reverse lookup. |
+| `sort_<id>_valid_bitset` | Coordinate validity, including the distinction between an empty array and NULL. |
+| `__meta__` | Layout version, value type, coordinate count, nested flag and ordered `sort_blocks` directory. |
+
+Each directory record carries the child format metadata, valid coordinate
+count and optional key bounds. String bounds use byte arrays. Bounds are
+omitted for an empty value set, a string boundary over 64 bytes, or a
+floating-point block containing a non-finite value. A predicate considers
+blocks with missing bounds. The V3 entry directory supplies physical byte
+ranges and checksums. A packed string payload retains its own format version.
+
+### Query I/O
+
+With warmup disabled, opening the object reads its header, footer, directory
+and metadata. A cell miss loads the three entries for the selected block.
+An existing cell serves both forward and reverse access.
+
+| Operation | Blocks visited |
+| --- | --- |
+| Lookup and gather | Lookup computes the block ID from the coordinate. Gather groups consecutive requests to the same block and preserves callback order. |
+| Equality, membership and range | The reader scans in-memory bounds, queries candidate blocks, and appends local bitmaps in coordinate order. Overlapping key ranges can make every block a candidate. |
+| Not equal and negative membership | For a block whose bounds exclude the keys, all valid rows match. Only mixed-validity blocks need a payload read to recover that mask. |
+| Null checks | Uniform blocks contribute a bitmap directly from their valid count. Mixed blocks load the cell. |
+| String patterns | Visit each block with valid coordinates. Prefix narrowing operates on the dictionary inside the block. |
+| JSON path existence | Block zero owns the projection-wide existence bitmap and reads the missing-path sidecar when present. Other blocks evaluate ordinary value predicates independently. |
+
+The translator maps each block to a cache cell with the same ID and accounts
+for resident bytes for the requested cells. The existing packed loader
+verifies CRCs, propagates cancellation and supports both heap and mmap
+placement. The shared packed source processes one cold block at a time
+because its synchronous load context is mutable. Concurrent readers can use
+resident blocks independently. A broad predicate releases each pin after
+copying its local result. Prefetching a request reader without a predicate
+defers block selection until the first operation.
+
+### Format validation and failure handling
+
+Opening the index validates the engine and layout versions, block count,
+coordinate domain, value type, bounds representation and required entry sizes.
+Unsupported versions and inconsistent metadata fail before warmup. Payload
+CRC validation occurs when the selected block loads, so corruption in a cold
+block can surface on its first access. A failed or cancelled load can be
+retried.
+
+## Compatibility, Deprecation, and Migration Plan
+
+DataCoord negotiates the scalar engine version across QueryNodes. An older
+QueryNode that omits Maximum contributes its Current version as its upper
+bound. DataNode clamps the negotiated version to its own maximum and reports
+the actual build version. On load, QueryNode uses the version persisted for
+the segment index.
+
+Versions 0–5 retain their existing writers and readers, including historical
+indexes without a reported engine version. Version 6 requires a packed V3
+source with `sort_block_version=1`. Existing segments can be rebuilt through
+the usual index rebuild workflow. Before downgrading all readers to version 5
+or earlier, rebuild v6 artifacts at a supported engine version.
+
+## Test Plan
+
+- Compare v5 and v6 result bitmaps across overlapping key ranges, duplicate
+  values, NULLs and open or closed bounds. Exercise gather order, string
+  patterns, ordinary and nested arrays, HYBRID and JSON projection existence.
+- Build from a real binlog, publish the packed artifact, and read it back.
+  Exercise the sealed loader after releasing the construction inputs.
+- Corrupt the middle of three blocks. With warmup disabled, queries for the
+  outer blocks must still succeed. Accessing the damaged block must report a
+  CRC error. Restore the bytes and retry. Exercise cancellation and concurrent
+  first use with synchronous and asynchronous readers in heap and mmap modes.
+- Exercise legacy reads, incompatible engine/layout combinations, malformed
+  directories and DataCoord negotiation when a QueryNode omits Maximum.
+- Cluster-level follow-up covers a live rolling upgrade and measurements of
+  cold bytes and latency on clustered and shuffled keys.
+
+## Rejected Alternatives
+
+- **Retain a single cache cell.** This preserves the old format but charges a
+  full segment load to a one-row lookup.
+- **Partition by key range.** This can improve predicate pruning on shuffled
+  inputs. A direct row lookup would need a separate row-to-block map, and
+  ordinary arrays can have postings in multiple key ranges. Row blocks give
+  each coordinate a single address computable without I/O.
+- **Cache data, reverse offsets and validity separately.** This could reduce
+  bytes for a validity-only read. It would introduce additional pins and
+  lifetimes for a lookup that needs all three. The chosen layout keeps the
+  existing child reader as the unit of ownership.
+
+## References
+
+- [#56763](https://github.com/milvus-io/milvus/issues/56763)
+- [Block reader and operator routing](../../../internal/core/src/index/scalar/sort/BlockedSortedIndex.h)
+- [Multi-cell translator](../../../internal/core/src/index/scalar/sort/SortedBlockTranslator.h)
+- [Segcore manifest group translator](../../../internal/core/src/segcore/storagev2translator/ManifestGroupTranslator.cpp)
+- [Local SST block reader](../../../internal/pkindex/sst/reader.go)

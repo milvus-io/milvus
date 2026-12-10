@@ -16,9 +16,11 @@
 
 #include "index/scalar/sort/SortedIndexArtifact.h"
 
-#include <type_traits>
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <limits>
+#include <type_traits>
 #include <utility>
 
 #include "common/EasyAssert.h"
@@ -217,6 +219,38 @@ SortedIndexArtifact<T>::SortedIndexArtifact(std::vector<IndexStructure<T>> data,
 
 template <typename T>
 SortedIndexArtifact<T>::~SortedIndexArtifact() = default;
+
+template <typename T>
+nlohmann::json
+SortedIndexArtifact<T>::Bounds() const {
+    if (data_.empty()) {
+        return nullptr;
+    }
+    if constexpr (std::is_floating_point_v<T>) {
+        if (std::any_of(data_.begin(), data_.end(), [](const auto& pair) {
+                return !std::isfinite(pair.a_);
+            })) {
+            return nullptr;
+        }
+    }
+    return nlohmann::json::array({data_.front().a_, data_.back().a_});
+}
+
+nlohmann::json
+SortedStringIndexArtifact::Bounds() const {
+    if (layout_->UniqueCount() == 0) {
+        return nullptr;
+    }
+    const auto first = layout_->Value(0);
+    const auto last = layout_->Value(layout_->UniqueCount() - 1);
+    // Keep the directory bounded. Byte arrays also handle non-UTF8 keys.
+    if (std::max(first.size(), last.size()) > 64) {
+        return nullptr;
+    }
+    return nlohmann::json::array(
+        {std::vector<uint8_t>(first.begin(), first.end()),
+         std::vector<uint8_t>(last.begin(), last.end())});
+}
 
 template <typename T>
 void

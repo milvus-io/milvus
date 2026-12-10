@@ -89,6 +89,12 @@ class SortedIndexLoader final : public IndexLoader {
     LoadTyped(milvus::OpContext* context, const IndexCacheConfig& cache);
 
     template <typename T>
+    IndexPtr
+    LoadBlocks(milvus::OpContext* context,
+               const IndexCacheConfig& cache,
+               IndexMetadata metadata);
+
+    template <typename T>
     static folly::coro::Task<std::unique_ptr<SortedIndexStorage<T>>>
     LoadStorage(OpenedIndexSource& source,
                 const storage::LoadOptions& options,

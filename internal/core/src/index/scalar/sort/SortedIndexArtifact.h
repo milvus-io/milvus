@@ -42,8 +42,16 @@ struct SortedStringPackedPlan {
 SortedStringPackedPlan
 PlanSortedStringPayload(const SortedStringLayout& layout);
 
+class SortedArtifact : public storage::Artifact {
+ public:
+    virtual nlohmann::json
+    Bounds() const = 0;
+    virtual size_t
+    ValidCount() const = 0;
+};
+
 template <typename T>
-class SortedIndexArtifact final : public storage::Artifact {
+class SortedIndexArtifact final : public SortedArtifact {
  public:
     SortedIndexArtifact(std::vector<IndexStructure<T>> data,
                         TargetBitmap valid_bitset,
@@ -52,6 +60,13 @@ class SortedIndexArtifact final : public storage::Artifact {
                         bool nested);
 
     ~SortedIndexArtifact() override;
+
+    nlohmann::json
+    Bounds() const override;
+    size_t
+    ValidCount() const override {
+        return valid_bitset_.count();
+    }
 
     void
     Serialize(storage::FileSink& sink) const override;
@@ -71,7 +86,7 @@ class SortedIndexArtifact final : public storage::Artifact {
     bool nested_{false};
 };
 
-class SortedStringIndexArtifact final : public storage::Artifact {
+class SortedStringIndexArtifact final : public SortedArtifact {
  public:
     SortedStringIndexArtifact(
         std::vector<std::string> unique_values,
@@ -82,6 +97,13 @@ class SortedStringIndexArtifact final : public storage::Artifact {
         bool nested);
 
     ~SortedStringIndexArtifact() override;
+
+    nlohmann::json
+    Bounds() const override;
+    size_t
+    ValidCount() const override {
+        return valid_bitset_.count();
+    }
 
     void
     Serialize(storage::FileSink& sink) const override;
