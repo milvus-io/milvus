@@ -27,6 +27,12 @@ func addHandoffView(t *testing.T, h *SNQueryViewHandler, version int64, schema i
 	t.Helper()
 	meta := buildHandlerTestMeta(version)
 	meta.SchemaVersion, meta.LoadInfoVersion = schema, load
+	meta.MinimumHandoffDataVersion = &viewpb.DataVersion{StreamingVersion: 1}
+	return promoteHandoffView(t, h, meta)
+}
+
+func promoteHandoffView(t *testing.T, h *SNQueryViewHandler, meta *viewpb.QueryViewMeta) *snViewEntry {
+	t.Helper()
 	view := qviews.NewQueryViewAtStreamingNode(meta, &viewpb.QueryViewOfStreamingNode{})
 	h.ApplyViews([]handler.ApplyView{{View: view}})
 	acquired, ok := h.resMgr.(*mockResourceManager).getAcquired(view.QueryViewKey())
@@ -415,4 +421,107 @@ func TestHandoffPolicyHotUpdate(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(2), planned.Version.QueryVersion)
 	planned.Release()
+}
+
+func TestHandoffDataVisibility(t *testing.T) {
+	useLinearHandoff(t)
+	a := qviews.DataVersion{StreamingVersion: 7}
+	flush := qviews.DataVersion{StreamingVersion: 8}
+	imported := qviews.DataVersion{StreamingVersion: 7, CompactVersion: 1}
+	for _, tc := range []struct {
+		name     string
+		data     qviews.DataVersion
+		min      *viewpb.DataVersion
+		eligible bool
+	}{
+		{"legacy rebalance", a, nil, true},
+		{"legacy flush", flush, nil, false},
+		{"flush", flush, &viewpb.DataVersion{StreamingVersion: 1}, true},
+		{"import", imported, imported.IntoProto(), false},
+		{"flush after unseen import", flush, imported.IntoProto(), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := recoverSNQueryViewHandler(t.Context(), testPChannel, newMockCatalog(), newMockResourceManager(), nil)
+			source := buildHandlerTestMeta(1)
+			source.Version.DataVersion = a.IntoProto()
+			old := promoteHandoffView(t, h, source)
+			target := buildHandlerTestMeta(2)
+			target.Version.DataVersion = tc.data.IntoProto()
+			target.MinimumHandoffDataVersion = tc.min
+			current := promoteHandoffView(t, h, target)
+			shard := current.View.ShardID()
+			if tc.eligible {
+				require.NotNil(t, current.handoff)
+				require.Equal(t, old.View.QueryViewKey().QueryViewVersion, current.handoff.source)
+			} else {
+				require.Nil(t, current.handoff)
+			}
+			patch := mockey.Mock(rand.Float64).Return(.99).Build()
+			defer patch.UnPatch()
+			for _, bypass := range []bool{false, true} {
+				lease, err := h.AcquireUpViewForPlanning(t.Context(), shard, nil, bypass)
+				require.NoError(t, err)
+				want := current
+				if tc.eligible && !bypass {
+					want = old
+				}
+				require.Equal(t, want.View.QueryViewKey().QueryViewVersion, lease.Version)
+				lease.Release()
+			}
+			// A replacement with a legacy bound may share the target's exact data
+			// version, but must discard an inherited source below its own bound.
+			replacement := buildHandlerTestMeta(3)
+			replacement.Version.DataVersion = tc.data.IntoProto()
+			next := promoteHandoffView(t, h, replacement)
+			require.NotNil(t, next.handoff)
+			if tc.data != a {
+				require.Equal(t, current.View.QueryViewKey().QueryViewVersion, next.handoff.source)
+			}
+		})
+	}
+}
+
+func TestHandoffRecoveryDataVisibility(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		data, min qviews.DataVersion
+		allowOld  bool
+	}{
+		{"import", qviews.DataVersion{StreamingVersion: 7, CompactVersion: 1}, qviews.DataVersion{StreamingVersion: 7, CompactVersion: 1}, false},
+		{"flush", qviews.DataVersion{StreamingVersion: 8}, qviews.DataVersion{StreamingVersion: 1}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old, newest := buildHandlerTestMeta(1), buildHandlerTestMeta(2)
+			old.Version.DataVersion = &viewpb.DataVersion{StreamingVersion: 7}
+			newest.Version.DataVersion = tc.data.IntoProto()
+			newest.MinimumHandoffDataVersion = tc.min.IntoProto()
+			old.State, newest.State = viewpb.QueryViewState_QueryViewStateUp, viewpb.QueryViewState_QueryViewStateUp
+			resources := newMockResourceManager()
+			views := []*viewpb.QueryViewOfShard{{Meta: old, StreamingNode: &viewpb.QueryViewOfStreamingNode{}}, {Meta: newest, StreamingNode: &viewpb.QueryViewOfStreamingNode{}}}
+			h := recoverSNQueryViewHandler(t.Context(), testPChannel, newMockCatalog(), resources, views)
+			shard := h.shards[qviews.NewShardIDFromQVMeta(old)]
+			oldResource, ok := resources.getAcquired(qviews.NewQueryViewAtWorkNodeFromProto(views[0]).QueryViewKey())
+			require.True(t, ok)
+			oldResource.OnReady()
+			for _, bypass := range []bool{false, true} {
+				lease, wait, err := shard.tryAcquireUpViewForSchema(t.Context(), nil, bypass)
+				require.NoError(t, err)
+				if tc.allowOld {
+					require.Nil(t, wait)
+					require.Equal(t, qviews.FromProtoQueryViewVersion(old.Version), lease.Version)
+					lease.Release()
+				} else {
+					require.NotNil(t, wait)
+					require.Nil(t, lease)
+				}
+			}
+			target, ok := resources.getAcquired(qviews.NewQueryViewAtWorkNodeFromProto(views[1]).QueryViewKey())
+			require.True(t, ok)
+			target.OnReady()
+			lease, err := h.AcquireLatestUpView(t.Context(), shard.shardID)
+			require.NoError(t, err)
+			require.Equal(t, qviews.FromProtoQueryViewVersion(newest.Version), lease.Version)
+			lease.Release()
+		})
+	}
 }

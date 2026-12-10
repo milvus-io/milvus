@@ -16,6 +16,7 @@ import (
 )
 
 func TestBalancerRecoversOnlyLatestView(t *testing.T) {
+	minimum := qviews.DataVersion{StreamingVersion: 1}
 	var latest atomic.Int32
 	patch := mockey.Mock(testLatestSchema).To(func(context.Context, int64) (int32, error) { return latest.Load(), nil }).Build()
 	defer patch.UnPatch()
@@ -26,6 +27,9 @@ func TestBalancerRecoversOnlyLatestView(t *testing.T) {
 				if response.GetMeta().GetSchemaVersion() == 1 {
 					continue // Historical function output is still being materialized.
 				}
+				if got := qviews.FromProtoDataVersion(response.GetMeta().GetMinimumHandoffDataVersion()); got != minimum {
+					t.Errorf("published schema handoff minimum = %v, want %v", got, minimum)
+				}
 				if response.Meta.State == viewpb.QueryViewState_QueryViewStatePreparing {
 					response.Meta.State = viewpb.QueryViewState_QueryViewStateReady
 				}
@@ -35,8 +39,11 @@ func TestBalancerRecoversOnlyLatestView(t *testing.T) {
 		return nil
 	})
 	cache := newTestCache(cfgFor(1, 10, []int64{1}, nil))
+	require.Zero(t, newPlanningContext(cache).MinimumHandoffDataVersionForCollection(999))
 	id := cacheShard(1, 10)
 	data := cacheData(1, id.VChannel, 100)
+	data.DataVersion.CompactVersion = 1
+	data.MinimumHandoffDataVersion = minimum
 	cache.PublishDataView(1, data)
 	cache.PublishNode(1, &NodeInfo{NodeID: 1, Alive: true, ResourceGroup: "rg1"})
 	t.Cleanup(registry.RegisterPublicationListener(cache.PublishShard))
@@ -78,7 +85,7 @@ func TestBalancerRecoversOnlyLatestView(t *testing.T) {
 	old = manager.Stats().UpBySchema[0].Version
 	data = cacheData(1, id.VChannel, 100)
 	data.SchemaVersion = 1
-	data.DataVersion.CompactVersion = 1
+	data.DataVersion.CompactVersion = 2
 	cache.PublishDataView(1, data)
 	controller.Trigger()
 	require.NoError(t, controller.Reconcile(t.Context()))

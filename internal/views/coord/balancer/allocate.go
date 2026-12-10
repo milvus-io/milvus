@@ -37,12 +37,6 @@ func allocate(p *planningContext, shardID qviews.ShardID, baseRows map[int64]int
 	entries := shard.SegmentsBySize
 	// Published-schema recovery uses every segment of the retained view.
 	retained := p.recovery != nil && p.recovery.shardID == shardID
-	dataVersion, _ := p.DataVersionForCollection(desired.CollectionID)
-	// Published-schema recovery references its historical LoadInfo; the final
-	// View admission validates that exact config rather than today's desired one.
-	if !retained && !dataVersion.GTE(desired.MinimumDataVersion) {
-		return nil
-	}
 	if !retained && !collection.LoadsAllPartitions() {
 		var loaded []*SegmentDataView
 		for _, segment := range entries {
@@ -130,6 +124,7 @@ func (r *allocationResult) materialize(p *planningContext, shardID qviews.ShardI
 	dataVersion, _ := p.DataVersionForCollection(r.collectionID)
 	return qviews.NewQueryViewAtCoordBuilderFromMetadata(shardID, qviews.QueryViewBuilderMetadata{
 		CollectionID: r.collectionID, DataVersion: dataVersion,
+		MinimumHandoffDataVersion:   p.MinimumHandoffDataVersionForCollection(r.collectionID),
 		RequiredStreamingVersion:    r.shard.RequiredStreamingVersion,
 		SchemaVersion:               p.SchemaVersion(r.collectionID),
 		TransformStartAfterTimetick: r.shard.TransformStartAfterTimetick(),
@@ -158,20 +153,20 @@ func findReplica(cfg *loadmgr.LoadConfig, replicaID int64) *loadmgr.ReplicaAssig
 }
 
 // syntheticDataView constructs the minimal DataViewOfCollection the builder
-// needs from the native shard snapshot. Only DataVersion, CollectionId, and
+// needs from the native shard snapshot. Only collection identity, data version, handoff bound, and
 // the target shard are populated — the builder does not look at other shards.
 // The native structure is decoupled from the viewpb wire format, so the shard
 // is re-materialized as proto here at the builder boundary, retaining the
 // runtime transform frontier and the exact segment materialization metadata.
 func syntheticDataView(
-	cfg *loadmgr.LoadConfig,
-	dv qviews.DataVersion,
+	data *CollectionDataView,
 	shard *ShardDataView,
 ) *viewpb.DataViewOfCollection {
 	return &viewpb.DataViewOfCollection{
-		CollectionId: cfg.CollectionID,
-		DataVersion:  dv.IntoProto(),
-		Shards:       []*viewpb.DataViewOfShard{shardDataViewToProto(shard)},
+		CollectionId:              data.CollectionID,
+		DataVersion:               data.DataVersion.IntoProto(),
+		MinimumHandoffDataVersion: qviews.EffectiveHandoffMinimum(data.DataVersion, data.MinimumHandoffDataVersion).IntoProto(),
+		Shards:                    []*viewpb.DataViewOfShard{shardDataViewToProto(shard)},
 	}
 }
 

@@ -112,10 +112,14 @@ session-directory revision. When the actual plan differs from that maximum,
 keep the candidate eligible for bounded planning retries: an old handoff source
 or exact-schema View cannot certify failure of the newer advertised View, and
 ending a handoff need not change the directory. These retries retain the existing
-100 ms backoff and attempt budget. After the first failed attempt,
+100 ms backoff and attempt budget. On shard retries and from the first attempt
+of a whole-Proxy retry,
 `GetQueryPlanRequest.bypass_handoff` selects the newest eligible View, preserving
-exact schema, greatest already-Up LoadInfoVersion and MVCC constraints. This
-request-local flag does not end the handoff window for other queries. Older SNs
+exact schema, greatest already-Up LoadInfoVersion and MVCC constraints.
+Sealed-only requests also bypass linear handoff, including hybrid searches with
+a non-skipped sealed-only subrequest. During recovery a serving View may still
+be selected while a newer one recovers if it meets the generation’s handoff
+lower bound. The handoff window remains active for other queries. Older SNs
 ignore the additive flag; the existing retry budget still bounds repeated old
 plans, but deterministic target selection requires an upgraded SN.
 A newly planned

@@ -239,6 +239,7 @@ func (m *Meta) PublishGroup(ctx context.Context, g *model.SegmentChangeGroup, al
 		view, commitView, abortView, err = m.DataViewManager.PublishChange(ctx, dataview.ChangeGroupDataViewEvent{
 			CollectionID:         g.CollectionID,
 			NewSegments:          loadable,
+			PreserveHandoffBase:  g.Source.PreservesLogicalData(),
 			SupersededSegmentIDs: retired,
 		})
 		if err != nil {

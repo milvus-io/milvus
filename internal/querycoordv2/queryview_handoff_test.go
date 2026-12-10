@@ -100,10 +100,18 @@ func TestQueryViewDataHandoffAndRefreshProgress(t *testing.T) {
 			response, err := s.ShowLoadCollections(ctx, &querypb.ShowCollectionsRequest{CollectionIDs: []int64{1}})
 			require.NoError(t, err)
 			require.NoError(t, merr.Error(response.Status))
-			require.Equal(t, []int64{50}, response.InMemoryPercentages, "refresh publishes a new load version with a data visibility minimum")
+			require.Equal(t, []int64{100}, response.InMemoryPercentages)
 			require.Equal(t, []int64{50}, response.RefreshProgress)
 		}
 	}
+	progress, err := s.qviewsLoadProgress(ctx, 1)
+	require.NoError(t, err)
+	require.True(t, progress.Ready())
+	s.qviewsRuntime.resources.Reconciler = &datacoord.Server{}
+	patch := mockey.Mock((*datacoord.Server).RefreshDataView).Return(nil, context.DeadlineExceeded).Build()
+	defer patch.UnPatch()
+	require.ErrorIs(t, s.refreshCollection(ctx, 1), context.DeadlineExceeded)
+	require.Equal(t, 1, patch.Times(), "concurrent refresh passed the load-readiness gate")
 	// A config update invalidates even a sufficiently new Up data version.
 	cfg := s.qviewsRuntime.loadConfigStore.GetConfig(1).Clone()
 	cfg.PartitionIDs = append(cfg.PartitionIDs, 20)
@@ -116,9 +124,9 @@ func TestQueryViewDataHandoffAndRefreshProgress(t *testing.T) {
 	require.NoError(t, s.qviewsRuntime.resources.WaitDataVersion(ctx, 1, qviews.DataVersion{StreamingVersion: 1}))
 	version, _ := s.qviewsRuntime.refreshVersions.Load(int64(1))
 	require.Equal(t, qviews.DataVersion{StreamingVersion: 2}, version)
-	progress, err := s.qviewsRefreshProgress(ctx, 1, 100)
+	percentage, err := s.qviewsRefreshProgress(ctx, 1, 100)
 	require.NoError(t, err)
-	require.Equal(t, int64(100), progress)
+	require.Equal(t, int64(100), percentage)
 }
 
 func TestQueryViewDataHandoffCancellationAndRelease(t *testing.T) {

@@ -1786,7 +1786,7 @@ streamingNode:
 # Any configuration related to query views.
 queryView:
   handoffPolicy:
-    type: linear # New query plan handoff policy: linear or immediate. Unknown values use immediate. Linear shifts traffic between same-schema Up Views at the greatest LoadInfoVersion; old Views may retire before the window ends. Use immediate during upgrades until all coordinators support MinimumDataVersion.
+    type: linear # New query plan handoff policy: linear or immediate. Unknown values use immediate. Linear shifts traffic between Up Views with the same schema and greatest LoadInfoVersion when the source DataVersion meets the target's minimum_handoff_data_version. Legacy targets require the same DataVersion.
     linear:
       duration: 30s # Linear handoff window from local Ready-to-Up. Sampled at transition; non-positive durations use immediate handoff for that transition.
       initialRatio: 0.1 # Initial fraction of new plans routed to the target View, in [0,1). Sampled at transition; out-of-range values use immediate handoff for that transition.

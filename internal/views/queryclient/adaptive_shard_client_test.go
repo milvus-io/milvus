@@ -1421,3 +1421,67 @@ func TestAdaptiveShardRetryBypassesHandoffSource(t *testing.T) {
 		})
 	}
 }
+
+func TestWholeProxyRetryBypassesFirstPlan(t *testing.T) {
+	for _, op := range []string{"search", "query", "search streams", "query stream", "adaptive search", "adaptive query"} {
+		t.Run(op, func(t *testing.T) {
+			var calls atomic.Int32
+			var bypass atomic.Bool
+			planner := &adaptiveTestPlanner{plan: func(_ context.Context, _ qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+				calls.Add(1)
+				bypass.Store(req.GetBypassHandoff())
+				return nil, context.Canceled
+			}}
+			client := adaptiveTestClient(planner, nil)
+			client.maxRetries = 1
+			client.replicas.channels["channel"].snapshot.Replicas = []qviews.Replica{{ReplicaID: 1}}
+			if op != "adaptive search" && op != "adaptive query" {
+				client.selectionConfig = nil
+			}
+			previous := []error{&workNodeFailure{shardID: qviews.ShardID{VChannel: "channel", ReplicaID: 1}, node: qviews.NewQueryNode(10), err: status.Error(codes.Unavailable, "previous attempt")}}
+			search := &ShardSearchRequest{Req: newTestSearchRequest(1), Reducer: newLegacySearchCollector(), VChannel: "channel", BarrierMVCC: 10, retryErrors: previous}
+			query := &ShardQueryRequest{Req: &internalpb.RetrieveRequest{Limit: 1}, Reducer: newLegacyQueryCollector(), VChannel: "channel", BarrierMVCC: 10, retryErrors: previous}
+			var err error
+			switch op {
+			case "search", "adaptive search":
+				_, err = client.Search(t.Context(), search)
+			case "query", "adaptive query":
+				_, err = client.Query(t.Context(), query)
+			case "search streams":
+				_, _, err = client.SearchStreams(t.Context(), search, 128)
+			case "query stream":
+				_, _, err = client.QueryStream(t.Context(), query, 128)
+			}
+			require.ErrorIs(t, err, context.Canceled)
+			require.EqualValues(t, 1, calls.Load())
+			require.True(t, bypass.Load())
+		})
+	}
+}
+
+func TestAdaptiveQueryRetryValidatesWorkerResponse(t *testing.T) {
+	prior := []error{status.Error(codes.Unavailable, "previous attempt")}
+	req := &ShardQueryRequest{VChannel: "channel", Req: &internalpb.RetrieveRequest{CollectionID: 100}, Reducer: newLegacyQueryCollector(), retryErrors: prior}
+	planner := &adaptiveTestPlanner{plan: func(_ context.Context, shard qviews.ShardID, r *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+		if !r.GetBypassHandoff() {
+			return nil, context.Canceled
+		}
+		resp := adaptiveTestPlan(shard)
+		resp.Plan.Request = &viewpb.QueryPlan_LegacyRetrieveRequest{LegacyRetrieveRequest: r.GetLegacyRetrieveRequest()}
+		return resp, nil
+	}}
+	var result viewpb.QueryOnViewResponse
+	service := &adaptiveTestService{query: func(context.Context, qviews.WorkNode, *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
+		return &result, nil
+	}}
+	client := adaptiveTestClient(planner, service)
+	client.replicas.channels["channel"].snapshot.Replicas = []qviews.Replica{{ReplicaID: 1}}
+	_, err := client.Query(t.Context(), req)
+	require.ErrorContains(t, err, "missing legacy query result")
+	result.LegacyResults = &internalpb.RetrieveResults{Status: merr.Status(merr.ErrCollectionNotFound)}
+	_, err = client.Query(t.Context(), req)
+	require.ErrorIs(t, err, merr.ErrCollectionNotFound)
+	client.replicas.closed = true
+	_, err = client.Query(t.Context(), req)
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+}

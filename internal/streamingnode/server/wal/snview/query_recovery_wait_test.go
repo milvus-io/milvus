@@ -147,8 +147,10 @@ func TestSNHandler_RecoveryWaitExits(t *testing.T) {
 func TestSNHandler_RecoveryWaitPinsRequestedVersion(t *testing.T) {
 	old := newFullSNViewWithState(1, viewpb.QueryViewState_QueryViewStateUp, 101)
 	newer := newFullSNViewWithState(2, viewpb.QueryViewState_QueryViewStateUp, 102)
+	persisted := newer.IntoProto()
+	persisted.Meta.MinimumHandoffDataVersion = old.Version().DataVersion.IntoProto()
 	mgr := newMockResourceManager()
-	h := recoverSNQueryViewHandler(context.Background(), testPChannel, newMockCatalog(), mgr, []*viewpb.QueryViewOfShard{old.IntoProto(), newer.IntoProto()})
+	h := recoverSNQueryViewHandler(context.Background(), testPChannel, newMockCatalog(), mgr, []*viewpb.QueryViewOfShard{old.IntoProto(), persisted})
 	oldRecovery, _ := mgr.getAcquired(old.QueryViewKey())
 	newRecovery, _ := mgr.getAcquired(newer.QueryViewKey())
 	oldRecovery.OnReady()

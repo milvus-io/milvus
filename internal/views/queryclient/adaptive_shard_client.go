@@ -48,7 +48,7 @@ type adaptiveShardAttempt struct {
 
 func (s *shardViewQueryClient) searchWithReplicaSelection(ctx context.Context, req *ShardSearchRequest, cfg ReplicaSelectionConfig) (*ShardPlan, error) {
 	key := replicaPolicyKey{channel: req.VChannel, class: "search/" + req.Req.ConsistencyLevel.String()}
-	return s.executeAdaptiveShard(ctx, key, req.Req.CollectionID, cfg, func(observation *replicaObservation) *adaptiveShardAttempt {
+	return s.executeAdaptiveShard(ctx, key, req.Req.CollectionID, cfg, len(req.retryErrors) > 0, func(observation *replicaObservation) *adaptiveShardAttempt {
 		var mu sync.Mutex
 		var responses []*viewpb.SearchOnViewResponse
 		var stage twoStageSearch
@@ -105,7 +105,7 @@ func (s *shardViewQueryClient) searchWithReplicaSelection(ctx context.Context, r
 
 func (s *shardViewQueryClient) queryWithReplicaSelection(ctx context.Context, req *ShardQueryRequest, cfg ReplicaSelectionConfig) (*ShardPlan, error) {
 	key := replicaPolicyKey{channel: req.VChannel, class: "query/" + req.Req.ConsistencyLevel.String()}
-	return s.executeAdaptiveShard(ctx, key, req.Req.CollectionID, cfg, func(observation *replicaObservation) *adaptiveShardAttempt {
+	return s.executeAdaptiveShard(ctx, key, req.Req.CollectionID, cfg, len(req.retryErrors) > 0, func(observation *replicaObservation) *adaptiveShardAttempt {
 		var mu sync.Mutex
 		var responses []*viewpb.QueryOnViewResponse
 		service := &observedViewQueryService{ViewQueryServiceClient: s.queryServiceClient, observation: observation}
@@ -181,7 +181,7 @@ type adaptiveReplicaResult struct {
 	err       error
 }
 
-func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key replicaPolicyKey, collectionID int64, cfg ReplicaSelectionConfig, newAttempt func(*replicaObservation) *adaptiveShardAttempt) (*ShardPlan, error) {
+func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key replicaPolicyKey, collectionID int64, cfg ReplicaSelectionConfig, retryRound bool, newAttempt func(*replicaObservation) *adaptiveShardAttempt) (*ShardPlan, error) {
 	// Single-replica traffic can also reclaim state left by retired multi-replica channels.
 	s.selection.maybeCleanup(time.Now())
 	route, err := s.replicas.route(key.channel)
@@ -215,7 +215,6 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 	// permitted across all retry rounds for this shard read.
 	extraUsed := false
 	retryOverload := false
-	retryRound := false
 	for attempts := 0; ; {
 		if err := ctx.Err(); err != nil {
 			return nil, err

@@ -32,6 +32,8 @@ import (
 // parents leave it, all in one compact_version advance.
 type ChangeGroupDataViewEvent struct {
 	CollectionID int64
+	// PreserveHandoffBase is true only for a data-equivalent layout change.
+	PreserveHandoffBase bool
 	// NewSegments are the ready group members published by this batch. Their
 	// Manifest versions are resolved by the caller from the latest ManifestPath.
 	NewSegments []LoadableSegment
@@ -109,6 +111,11 @@ func (m *dataViewManager) PublishChange(ctx context.Context, event ChangeGroupDa
 		return view, commit, abort, nil
 	}
 	next.DataVersion = nextDataVersion(base, dataViewAdvanceCompact)
+	if event.PreserveHandoffBase {
+		next.MinimumHandoffDataVersion = inheritHandoffMinimumDataVersion(base, next.DataVersion)
+	} else {
+		next.MinimumHandoffDataVersion = cloneDataVersion(next.DataVersion)
+	}
 
 	// The published snapshot is incremental: next carries the base version's
 	// segments minus the superseded ones plus the new members, so its stats

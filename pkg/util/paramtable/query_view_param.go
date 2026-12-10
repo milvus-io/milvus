@@ -55,7 +55,7 @@ type queryViewConfig struct {
 func (p *queryViewConfig) init(base *BaseTable) {
 	p.HandoffPolicy = ParamItem{
 		Key: "queryView.handoffPolicy.type", Version: "3.1.0", DefaultValue: string(HandoffPolicyLinear), Export: true,
-		Doc: "New query plan handoff policy: linear or immediate. Unknown values use immediate. Linear shifts traffic between same-schema Up Views at the greatest LoadInfoVersion; old Views may retire before the window ends. Use immediate during upgrades until all coordinators support MinimumDataVersion.",
+		Doc: "New query plan handoff policy: linear or immediate. Unknown values use immediate. Linear shifts traffic between Up Views with the same schema and greatest LoadInfoVersion when the source DataVersion meets the target's minimum_handoff_data_version. Legacy targets require the same DataVersion.",
 	}
 	p.HandoffPolicy.Init(base.mgr)
 	p.LinearHandoffDuration = ParamItem{

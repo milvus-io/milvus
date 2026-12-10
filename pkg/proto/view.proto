@@ -39,9 +39,6 @@ message CollectionLoadConfig {
     bool user_specified_replica_mode = 8;
     // Loading intent created by AutoLoad. Boost preparation only while the shard lacks a healthy Up view.
     bool auto_load = 9;
-    // Every QueryView referencing this immutable configuration must cover this
-    // data publication. Absent means no additional lower bound (legacy records).
-    DataVersion minimum_data_version = 10;
 }
 
 // Field selection owned by immutable QueryView requirements. WAL messages use their own definition.
@@ -79,6 +76,9 @@ message DataViewOfCollection {
     DataVersion data_version = 3;
     // Read schema supported by this exact snapshot; advanced only by schema DDL.
     int32 schema_version = 4;
+    // Earliest DataVersion eligible to share handoff traffic with this snapshot.
+    // Flush and layout-only publications inherit the bound. Absent means data_version.
+    DataVersion minimum_handoff_data_version = 5;
 }
 
 // DataViewOfShard groups loadable segments by partition for one vchannel.
@@ -145,6 +145,8 @@ message QueryViewMeta {
     QueryViewControl control = 9;
     // Copied from the shard in the exact DataView used for placement.
     int64 required_streaming_version = 10;
+    // Copied from the selected DataView. Absent or zero means this View's own DataVersion.
+    DataVersion minimum_handoff_data_version = 11;
 }
 
 // QueryViewOfStreamingNode is the StreamingNode-local part of a QueryView.

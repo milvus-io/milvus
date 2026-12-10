@@ -181,18 +181,35 @@ func TestQueryPlanRejectsUnloadedPartitionBeforePruning(t *testing.T) {
 		mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForPlanning).Return(lease, nil).Build()
 		mockey.Mock((*queryresource.QueryRuntime).ResolvePartitions).To(func(_ *queryresource.QueryRuntime, version uint64, partitions []int64) ([]int64, error) {
 			require.Equal(t, uint64(2), version)
+			if len(partitions) == 0 {
+				return nil, nil
+			}
 			require.Equal(t, []int64{20}, partitions)
 			return nil, merr.WrapErrPartitionNotLoaded(20)
 		}).Build()
 		w := &walAdaptorImpl{roWALAdaptorImpl: &roWALAdaptorImpl{availableCtx: context.Background(), lifetime: typeutil.NewLifetime()}, queryViewHandler: &snview.SNQueryViewHandler{}, viewResourceManager: &vchannel.PChannelRecoveryManager{}}
 		req := &viewpb.GetQueryPlanRequest{ShardId: qviews.NewShardIDFromQVMeta(view.Meta).IntoProto(), Mvcc: &viewpb.GetQueryPlanRequest_QueryPlanMvcc{QueryPlanMvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 1}}}
-		req.Request = &viewpb.GetQueryPlanRequest_LegacyRetrieveRequest{LegacyRetrieveRequest: &internalpb.RetrieveRequest{PartitionIDs: []int64{20}}}
+		req.PartitionIds = []int64{20}
+		req.Request = &viewpb.GetQueryPlanRequest_LegacyRetrieveRequest{LegacyRetrieveRequest: &internalpb.RetrieveRequest{IgnoreGrowing: true}}
 		_, err := w.GetQueryPlan(t.Context(), req)
 		require.ErrorIs(t, err, merr.ErrPartitionNotLoaded)
-		req.Request = &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: &internalpb.SearchRequest{PartitionIDs: []int64{20}}}
+		req.Request = &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: &internalpb.SearchRequest{IgnoreGrowing: true}}
 		_, err = w.GetQueryPlan(t.Context(), req)
 		require.ErrorIs(t, err, merr.ErrPartitionNotLoaded)
-		require.EqualValues(t, 2, w.queryViewHandler.TakeViewFeedback().Shards[qviews.NewShardIDFromQVMeta(view.Meta)].RequestCount)
+		req.PartitionIds = nil
+		req.Request = &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: &internalpb.SearchRequest{IsAdvanced: true, SubReqs: []*internalpb.SubSearchRequest{{PartitionIDs: []int64{20}, IgnoreGrowing: true}}}}
+		_, err = w.GetQueryPlan(t.Context(), req)
+		require.ErrorIs(t, err, merr.ErrPartitionNotLoaded)
+		req.Request = &viewpb.GetQueryPlanRequest_StatisticsRequest{StatisticsRequest: &viewpb.StatisticsRequest{PartitionIds: []int64{20}}}
+		_, err = w.GetQueryPlan(t.Context(), req)
+		require.ErrorIs(t, err, merr.ErrPartitionNotLoaded)
+		req.Request = &viewpb.GetQueryPlanRequest_LegacySearchRequest{}
+		_, err = w.GetQueryPlan(t.Context(), req)
+		require.ErrorContains(t, err, "misses legacy search request")
+		req.Request = &viewpb.GetQueryPlanRequest_LegacyRetrieveRequest{}
+		_, err = w.GetQueryPlan(t.Context(), req)
+		require.ErrorContains(t, err, "misses legacy retrieve request")
+		require.EqualValues(t, 6, w.queryViewHandler.TakeViewFeedback().Shards[qviews.NewShardIDFromQVMeta(view.Meta)].RequestCount)
 	})
 }
 
@@ -612,6 +629,41 @@ func TestQueryViewScopeCancelsAtWALHandoff(t *testing.T) {
 			w.lifetime.SetState(typeutil.LifetimeStateStopped)
 			_, err := w.OpenScope(t.Context(), viewquery.ReadScope{})
 			require.True(t, viewerror.AsViewError(err).IsOnShutdown())
+		})
+	}
+}
+
+func TestQueryPlanBypassesHandoffForSealedOnlyRequests(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		retrieve *internalpb.RetrieveRequest
+		search   *internalpb.SearchRequest
+		bypass   bool
+	}{
+		{name: "retrieve", retrieve: &internalpb.RetrieveRequest{}},
+		{name: "sealed retrieve", retrieve: &internalpb.RetrieveRequest{IgnoreGrowing: true}, bypass: true},
+		{name: "search", search: &internalpb.SearchRequest{}},
+		{name: "sealed search", search: &internalpb.SearchRequest{IgnoreGrowing: true}, bypass: true},
+		{name: "hybrid active", search: &internalpb.SearchRequest{IsAdvanced: true, SubReqs: []*internalpb.SubSearchRequest{nil, {}, {IgnoreGrowing: true}}}, bypass: true},
+		{name: "hybrid skipped", search: &internalpb.SearchRequest{IsAdvanced: true, SubReqs: []*internalpb.SubSearchRequest{{Skip: true, IgnoreGrowing: true}, {}}}},
+		{name: "sealed hybrid", search: &internalpb.SearchRequest{IsAdvanced: true, IgnoreGrowing: true, SubReqs: []*internalpb.SubSearchRequest{{}}}, bypass: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &viewpb.GetQueryPlanRequest{ShardId: &viewpb.ShardID{Vchannel: "p_1v0", ReplicaId: 3}}
+			if tc.retrieve != nil {
+				req.Request = &viewpb.GetQueryPlanRequest_LegacyRetrieveRequest{LegacyRetrieveRequest: tc.retrieve}
+			} else {
+				req.Request = &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: tc.search}
+			}
+			patch := mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForPlanning).To(func(_ *snview.SNQueryViewHandler, _ context.Context, _ qviews.ShardID, _ *int32, bypass bool) (*snview.QueryViewLease, error) {
+				require.Equal(t, tc.bypass, bypass)
+				return nil, context.Canceled
+			}).Build()
+			defer patch.UnPatch()
+			w := &walAdaptorImpl{roWALAdaptorImpl: &roWALAdaptorImpl{availableCtx: t.Context(), lifetime: typeutil.NewLifetime()}, queryViewHandler: &snview.SNQueryViewHandler{}}
+			_, err := w.GetQueryPlan(t.Context(), req)
+			require.ErrorIs(t, err, context.Canceled)
+			require.Equal(t, 1, patch.Times())
 		})
 	}
 }

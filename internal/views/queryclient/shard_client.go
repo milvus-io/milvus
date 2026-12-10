@@ -202,6 +202,7 @@ func (s *shardViewQueryClient) Search(ctx context.Context, req *ShardSearchReque
 		collectionID:     req.Req.CollectionID,
 		consistencyLevel: req.Req.ConsistencyLevel,
 		mvcc:             req.MVCC,
+		retryErrors:      req.retryErrors,
 		barrierMVCC:      req.BarrierMVCC,
 		buildPlanReq: func(targetShardID qviews.ShardID) *viewpb.GetQueryPlanRequest {
 			return &viewpb.GetQueryPlanRequest{
@@ -457,6 +458,7 @@ func (s *shardViewQueryClient) Query(ctx context.Context, req *ShardQueryRequest
 		collectionID:     req.Req.CollectionID,
 		consistencyLevel: req.Req.ConsistencyLevel,
 		mvcc:             req.MVCC,
+		retryErrors:      req.retryErrors,
 		barrierMVCC:      req.BarrierMVCC,
 		buildPlanReq: func(targetShardID qviews.ShardID) *viewpb.GetQueryPlanRequest {
 			return &viewpb.GetQueryPlanRequest{
@@ -777,7 +779,7 @@ func (s *shardViewQueryClient) executeShard(
 
 		// Phase 1: GetQueryPlan with consistency routing.
 		planReq := params.buildPlanReq(targetShardID)
-		planReq.BypassHandoff = retry.attempt > 0
+		planReq.BypassHandoff = retry.attempt > 0 || len(params.retryErrors) > 0
 		planTimer := clientPlan.Begin()
 		response, source, err := s.executeGetQueryPlan(ctx, targetShardID, planReq, params)
 		planTimer.End(err)

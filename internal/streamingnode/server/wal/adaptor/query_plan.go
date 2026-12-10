@@ -89,6 +89,27 @@ func (w *walAdaptorImpl) latestQueryPlanMVCC(ctx context.Context, vchannel strin
 	}, nil
 }
 
+// A Flush can move rows from growing to sealed within one handoff window.
+func requestIgnoresGrowing(req *viewpb.GetQueryPlanRequest) bool {
+	switch request := req.GetRequest().(type) {
+	case *viewpb.GetQueryPlanRequest_LegacyRetrieveRequest:
+		return request.LegacyRetrieveRequest.GetIgnoreGrowing()
+	case *viewpb.GetQueryPlanRequest_LegacySearchRequest:
+		search := request.LegacySearchRequest
+		if search.GetIgnoreGrowing() {
+			return true
+		}
+		if search.GetIsAdvanced() {
+			for _, sub := range search.GetSubReqs() {
+				if sub != nil && !sub.GetSkip() && sub.GetIgnoreGrowing() {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func (w *walAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQueryPlanRequest) (response *viewpb.GetQueryPlanResponse, err error) {
 	totalTimer := planTotal.Begin()
 	defer totalTimer.EndError(&err)
@@ -136,7 +157,7 @@ func (w *walAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQueryP
 	if req.GetStatisticsRequest() != nil {
 		lease, err = views.AcquireUpViewForPlanning(ctx, shardID, nil, req.GetBypassHandoff())
 	} else {
-		lease, err = views.AcquireUpViewForPlanning(ctx, shardID, &schemaVersion, req.GetBypassHandoff())
+		lease, err = views.AcquireUpViewForPlanning(ctx, shardID, &schemaVersion, req.GetBypassHandoff() || requestIgnoresGrowing(req))
 	}
 	leaseTimer.End(err)
 	if err != nil {

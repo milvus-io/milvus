@@ -33,7 +33,7 @@ func planningMeta(entry *snViewEntry) *viewpb.QueryViewMeta {
 }
 
 // Schema-less statistics retain the newest schema. Within one schema, the
-// newest immutable load configuration is the data-visibility boundary.
+// greatest Up LoadInfoVersion determines the applicable load requirements.
 func newerPlanningCandidate(candidate, current *snViewEntry) bool {
 	a, b := planningMeta(candidate), planningMeta(current)
 	if a.GetSchemaVersion() != b.GetSchemaVersion() {
@@ -43,6 +43,10 @@ func newerPlanningCandidate(candidate, current *snViewEntry) bool {
 		return a.GetLoadInfoVersion() > b.GetLoadInfoVersion()
 	}
 	return candidate.View.QueryViewKey().QueryViewVersion.GT(current.View.QueryViewKey().QueryViewVersion)
+}
+
+func handoffMinimumDataVersion(entry *snViewEntry) qviews.DataVersion {
+	return qviews.EffectiveHandoffMinimum(entry.View.QueryViewKey().QueryViewVersion.DataVersion, qviews.FromProtoDataVersion(planningMeta(entry).GetMinimumHandoffDataVersion()))
 }
 
 // Called exactly once for a persisted Ready -> Up transition, under shard.mu.
@@ -56,6 +60,7 @@ func (s *snShardView) startHandoffLocked(version qviews.QueryViewVersion, target
 	if duration <= 0 || !(initial >= 0 && initial < 1) {
 		return
 	}
+	minDV := handoffMinimumDataVersion(target)
 	var source *snViewEntry
 	for otherVersion, other := range s.views {
 		if other == target {
@@ -68,7 +73,7 @@ func (s *snShardView) startHandoffLocked(version qviews.QueryViewVersion, target
 		if newerPlanningCandidate(other, target) {
 			return
 		}
-		if planningMeta(other).GetLoadInfoVersion() == planningMeta(target).GetLoadInfoVersion() && (source == nil || newerPlanningCandidate(other, source)) {
+		if planningMeta(other).GetLoadInfoVersion() == planningMeta(target).GetLoadInfoVersion() && otherVersion.DataVersion.GTE(minDV) && (source == nil || newerPlanningCandidate(other, source)) {
 			source = other
 		}
 	}
@@ -79,10 +84,11 @@ func (s *snShardView) startHandoffLocked(version qviews.QueryViewVersion, target
 	if source.handoff != nil && source.handoff.targetWeight(now) < 1 {
 		// Replace an in-progress target, retaining its source when still eligible.
 		// The new target starts a fresh window; never stack traffic distributions.
-		previousSource := s.views[source.handoff.source]
+		previousVersion := source.handoff.source
+		previousSource := s.views[previousVersion]
 		source.handoff = nil
 		metrics.QVHandoffWindows.WithLabelValues("superseded").Inc()
-		if previousSource != nil && previousSource.servingView != nil && !previousSource.leaseDisabled && previousSource.sm.State() == qviews.QueryViewStateUp {
+		if previousVersion.DataVersion.GTE(minDV) && previousSource != nil && previousSource.servingView != nil && !previousSource.leaseDisabled && previousSource.sm.State() == qviews.QueryViewStateUp {
 			source = previousSource
 		}
 	}

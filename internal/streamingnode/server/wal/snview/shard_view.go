@@ -531,11 +531,15 @@ func (s *snShardView) tryAcquireUpViewForSchema(ctx context.Context, schema *int
 			generation = entry
 		}
 	}
+	var minDV qviews.DataVersion
+	if generation != nil {
+		minDV = handoffMinimumDataVersion(generation)
+	}
 	var selected *snViewEntry
 	var selectedVersion qviews.QueryViewVersion
 	recovering := false
 	for version, entry := range s.views {
-		if generation == nil || planningMeta(entry).GetSchemaVersion() != planningMeta(generation).GetSchemaVersion() || planningMeta(entry).GetLoadInfoVersion() != planningMeta(generation).GetLoadInfoVersion() {
+		if generation == nil || !version.DataVersion.GTE(minDV) || planningMeta(entry).GetSchemaVersion() != planningMeta(generation).GetSchemaVersion() || planningMeta(entry).GetLoadInfoVersion() != planningMeta(generation).GetLoadInfoVersion() {
 			continue
 		}
 		if entry.sm.IsRecovering() {

@@ -73,6 +73,7 @@ func (m *dataViewManager) advanceSchemaLocked(ctx context.Context, state *collec
 	}
 	next.SchemaVersion = target
 	next.DataVersion = nextDataVersion(base, dataViewAdvanceCompact)
+	next.MinimumHandoffDataVersion = cloneDataVersion(next.DataVersion)
 	if err := m.persistLockedWithStats(ctx, state, next, stats); err != nil {
 		return nil, nil, err
 	}
