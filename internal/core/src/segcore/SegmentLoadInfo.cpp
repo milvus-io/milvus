@@ -924,7 +924,6 @@ void
 SegmentLoadInfo::ComputeDiffTextIndexes(LoadDiff& diff,
                                         SegmentLoadInfo& new_info,
                                         const SealedFieldLayoutPtr& fields) {
-    std::unordered_set<FieldId> new_text_indexed;
     for (const auto& [field_id, stats] : new_info.GetTextStatsLogs()) {
         const auto fid = FieldId(field_id);
         if (!new_info.HasFieldInSchema(fid)) {
@@ -934,7 +933,6 @@ SegmentLoadInfo::ComputeDiffTextIndexes(LoadDiff& diff,
         if (field_meta.is_array_text_field() && !field_meta.enable_match()) {
             continue;
         }
-        new_text_indexed.insert(fid);
         const auto* current =
             HasFieldInSchema(fid) ? GetTextStatsLog(field_id) : nullptr;
         if (current == nullptr || HasTextIndexCreated(fid) ||
@@ -953,7 +951,7 @@ SegmentLoadInfo::ComputeDiffTextIndexes(LoadDiff& diff,
             continue;
         }
         // Skip if has pre-built index in new_info
-        if (new_text_indexed.find(field_id) != new_text_indexed.end()) {
+        if (new_info.HasTextStatsLog(field_id.get())) {
             continue;
         }
         // Skip if already created from raw data
