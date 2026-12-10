@@ -329,7 +329,7 @@ func TestNodePicker_BoundedShareOfTheMachine(t *testing.T) {
 	defer memory.UnPatch()
 	p := newNodePicker(map[int64]*session.WorkerSlots{1: standalone})
 	req := taskcommon.Resource{CPU: 1, Memory: 4 * pickGiB}
-	share := 0.2 // 10% x importMemoryFactor 2
+	share := 0.2 // 10% for snapshot reads and another 10% for writes
 	booked := int64(float64(8*pickGiB) * share)
 
 	assert.Equal(t, booked, demand{slot: 1, resource: req, memoryShare: share}.on(p.nodes[0]).Memory)

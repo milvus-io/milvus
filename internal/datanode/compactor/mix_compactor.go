@@ -30,10 +30,10 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/compaction"
+	"github.com/milvus-io/milvus/internal/datanode/taskcost"
 	"github.com/milvus-io/milvus/internal/flushcommon/io"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storage"
-	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -249,8 +249,12 @@ func (t *mixCompactionTask) mergeSplit(
 	}
 
 	lineage := newTextSizeLineage(writerSchema, t.lobContext, t.plan.GetSegmentBinlogs())
+	readBasis := compactionReadBasis(t.plan)
+	budget := taskcost.NewBudget(readBasis)
+	mWriter.setWriteBudget(budget.WriteBufferBytes(1))
+	readBufferSize := budget.ReadBatchBytes(1)
 	for i, seg := range t.plan.GetSegmentBinlogs() {
-		input, err := t.prepareMixSegment(ctx, seg, pkField)
+		input, err := t.prepareMixSegment(ctx, seg, pkField, readBufferSize)
 		if err != nil {
 			_ = mWriter.Abort()
 			return nil, err
@@ -310,9 +314,10 @@ func (input *mixSegmentInput) close() {
 }
 
 func (t *mixCompactionTask) prepareMixSegment(ctx context.Context,
-	seg *datapb.CompactionSegmentBinlogs, pkField *schemapb.FieldSchema,
+	seg *datapb.CompactionSegmentBinlogs, pkField *schemapb.FieldSchema, readBufferSize int64,
 ) (*mixSegmentInput, error) {
 	delta, err := compaction.ComposeDeleteFromDeltalogs(ctx, pkField.DataType, seg,
+		storage.WithBufferSize(readBufferSize),
 		storage.WithDownloader(t.binlogIO.Download),
 		storage.WithStorageConfig(t.compactionParams.StorageConfig))
 	if err != nil {
@@ -324,14 +329,6 @@ func (t *mixCompactionTask) prepareMixSegment(ctx context.Context,
 	if err != nil {
 		return nil, err
 	}
-	readBasis := compactionReadBasis(t.plan, seg)
-	readBufferSize := compactionReaderBufferSize(
-		readBasis,
-		paramtable.Get().CommonCfg.ReadBatchCount.GetAsInt64(),
-		1,
-		int64(packed.DefaultReadBufferSize),
-		paramtable.Get().DataNodeCfg.SortReadBufferSize.GetAsSize(),
-	)
 	reader, existingFields, err := newTextDecodedCompactionSegmentRecordReader(ctx, seg, t.plan.GetSchema(), t.compactionParams.StorageConfig, textDecodeConfigs,
 		storage.WithCollectionID(t.collectionID),
 		storage.WithDownloader(t.binlogIO.Download),
@@ -360,15 +357,11 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 	}
 	defer materializer.Close()
 
-	write := mWriter.Write
+	var onWritten onSegmentWrite
 	if lineage != nil {
 		lineage.sources[source].present = input.existingFields
-		write = func(r storage.Record) error {
-			if err := mWriter.Write(r); err != nil {
-				return err
-			}
-			lineage.recordRange(mWriter.currentSegmentID, source, r, 0, r.Len())
-			return nil
+		onWritten = func(segmentID int64, r storage.Record, _ int) {
+			lineage.recordRange(segmentID, source, r, 0, r.Len())
 		}
 	}
 	hasTTLField := t.ttlFieldID >= common.StartOfUserFieldID
@@ -465,7 +458,7 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 					if out != rec {
 						defer out.Release()
 					}
-					return write(out)
+					return mWriter.write(out, onWritten)
 				}()
 				if err != nil {
 					rb.Release()
@@ -476,7 +469,7 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 			rb.Release()
 		} else {
 			out := overwriteRecordTimestamps(r, seg.GetCommitTimestamp())
-			err := write(out)
+			err := mWriter.write(out, onWritten)
 			if out != r {
 				out.Release()
 			}
@@ -544,12 +537,10 @@ func (t *mixCompactionTask) Compact() (*datapb.CompactionPlanResult, error) {
 
 	var res []*datapb.CompactionSegment
 	var err error
+	indexes := newCompactionTextIndexes(t.cm, t.plan, t.compactionParams, t.collectionID, t.partitionID)
 	if useMergeSort {
 		mlog.Info(context.TODO(), "compact by merge sort")
-		writerOpts := t.buildWriterOptions(ctx)
-		res, err = mergeSortMultipleSegments(ctxTimeout, t.plan, t.collectionID, t.partitionID, t.maxRows, t.binlogIO,
-			t.plan.GetSegmentBinlogs(), t.tr, t.currentTime, t.plan.GetCollectionTtl(), t.compactionParams,
-			writerOpts, t.lobContext, t.sortByFieldIDs)
+		res, err = t.mergeSortMultipleSegments(ctxTimeout, indexes)
 		if err != nil {
 			// Compactor-boundary catch-all: mergeSortMultipleSegments can fail
 			// before it ever reaches the merge sort step (reader/writer
@@ -576,52 +567,17 @@ func (t *mixCompactionTask) Compact() (*datapb.CompactionPlanResult, error) {
 		return nil, err
 	}
 
-	// Build text index inline for each output segment so the segment arrives at
-	// QueryNode with TextStatsLogs populated, avoiding the CGO_LOAD CreateTextIndex
-	// fallback at load time. Mirrors sortCompaction.
-	//
-	// Only sorted outputs get an inline text index. Unsorted mix-compaction outputs
-	// (from mergeSplit) are interim: a later sortcompaction will re-emit them as
-	// sorted and build the text index inline at that step. Building here would be
-	// discarded work. For non-external collections, stats_inspector also skips
-	// unsorted segments in its TextIndexJob filter, so the index would never be
-	// promoted to text_stats_logs in datacoord either. External collections are the
-	// exception (allowUnsorted = collection.IsExternal() in stats_inspector.go),
-	// where the async TextIndexJob still covers unsorted segments as a fallback.
+	// Unsorted outputs are intermediate segments. Their final sort builds the index.
 	textIndexStart := time.Now()
-	for _, resultSegment := range res {
-		if resultSegment.GetNumOfRows() == 0 {
+	for _, segment := range res {
+		if segment.GetNumOfRows() == 0 || !segment.GetIsSorted() {
 			continue
 		}
-		if !resultSegment.GetIsSorted() {
-			continue
-		}
-		textStatsLogs, err := t.createTextIndex(ctx, resultSegment)
-		if err != nil {
-			mlog.Warn(context.TODO(), "failed to create text indexes",
-				mlog.Int64("targetSegmentID", resultSegment.GetSegmentID()), mlog.Err(err))
+		if err := indexes.finish(ctx, segment, nil); err != nil {
 			return nil, err
 		}
-		// For V3 segments, register text index stats in manifest.
-		// TextStatsLogs already carries full object keys for mixed-version compatibility;
-		// AddStatsToManifest stores the manifest-relative representation at commit time.
-		if resultSegment.GetManifest() != "" && len(textStatsLogs) > 0 {
-			statEntries := packed.TextIndexStatEntries(textStatsLogs, t.plan.GetCurrentScalarIndexVersion())
-			newManifest, mErr := packed.AddStatsToManifest(
-				resultSegment.GetManifest(), t.compactionParams.StorageConfig, statEntries)
-			if mErr != nil {
-				mlog.Warn(context.TODO(), "failed to add text index stats to manifest",
-					mlog.Int64("targetSegmentID", resultSegment.GetSegmentID()), mlog.Err(mErr))
-				return nil, mErr
-			}
-			resultSegment.Manifest = newManifest
-			// Dual-write: V3 segments store text index stats in both manifest and segment metadata.
-			// Manifest is the source of truth at load time; metadata acts as a placeholder so that
-			// needDoTextIndex() in stats_inspector.go won't trigger a redundant TextIndexJob.
-		}
-		resultSegment.TextStatsLogs = textStatsLogs
 	}
-	createTextIndexCost := time.Since(textIndexStart)
+	createTextIndexCost := indexes.elapsed + time.Since(textIndexStart)
 	metrics.DataNodeCompactionStageLatency.
 		WithLabelValues(paramtable.GetStringNodeID(), t.plan.GetType().String(), "create_text_index").
 		Observe(float64(createTextIndexCost.Milliseconds()))
@@ -687,16 +643,6 @@ func GetBM25FieldIDs(coll *schemapb.CollectionSchema) []int64 {
 //   - REUSE_ALL: all TEXT fields reuse existing LOB files, merge LOB file references
 //   - REWRITE_ALL: all TEXT fields are rewritten, LOB files handled by segment writer
 //
-// createTextIndex delegates to the shared package-level createTextIndex helper,
-// sourcing collection/partition from the task and segment-specific fields from the
-// output segment. Mirrors sortCompactionTask.createTextIndex.
-func (t *mixCompactionTask) createTextIndex(ctx context.Context,
-	segment *datapb.CompactionSegment,
-) (map[int64]*datapb.TextIndexStats, error) {
-	return createTextIndex(ctx, t.cm, t.plan, t.compactionParams, segment.GetStorageVersion(),
-		t.collectionID, t.partitionID, segment.GetSegmentID(), t.GetPlanID(), segment)
-}
-
 // NOTE: SetSegmentRowStats() must be called during compaction iteration to track deleted rows per segment.
 func (t *mixCompactionTask) applyLOBCompaction(ctx context.Context, outputSegments []*datapb.CompactionSegment) error {
 	if t.lobContext == nil {

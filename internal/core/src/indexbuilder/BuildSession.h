@@ -32,6 +32,10 @@
 #include "storage/artifact/ArtifactStats.h"
 #include "storage/artifact/FileSink.h"
 
+namespace arrow {
+class RecordBatchReader;
+}
+
 namespace milvus::indexbuilder {
 
 class BuildInputMaterializer;
@@ -103,6 +107,7 @@ struct BuildRequest {
     // is an error, and a listed source file that cannot be read or decoded
     // fails the build instead of becoming missing rows.
     int64_t expected_rows{0};
+    int64_t read_batch_bytes{0};
 
     // Borrowed parent for family-owned build staging. The session injects it
     // into normalized builder parameters but never removes it.
@@ -179,6 +184,10 @@ class BuildSession final {
     // Completes decoding before requesting build admission.
     void
     LoadData();
+
+    // Consumes sorted strings synchronously. Build owns the decoded values.
+    void
+    LoadTextData(arrow::RecordBatchReader& reader);
 
     // False retains the prepared input for retry; success belongs to Build.
     bool

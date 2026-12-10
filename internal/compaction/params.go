@@ -31,6 +31,7 @@ var _ mlog.ObjectMarshaler = Params{}
 // tag, plus the non-secret locator fields of StorageConfig. The credentials in
 // StorageConfig are never logged.
 func (p Params) MarshalLogObject(enc mlog.ObjectEncoder) error {
+	enc.AddInt64("taskMemoryBytes", p.TaskMemoryBytes)
 	enc.AddInt64("storageVersion", p.StorageVersion)
 	enc.AddString("storageFormat", p.StorageFormat)
 	enc.AddUint64("binlogMaxSize", p.BinLogMaxSize)
@@ -55,6 +56,8 @@ func (p Params) MarshalLogObject(enc mlog.ObjectEncoder) error {
 }
 
 type Params struct {
+	// TaskMemoryBytes is the worker's actual allocation, never a plan setting.
+	TaskMemoryBytes           int64                  `json:"-"`
 	EnableDeferredBloomFilter bool                   `json:"enable_deferred_bloom_filter,omitempty"`
 	StorageVersion            int64                  `json:"storage_version,omitempty"`
 	StorageFormat             string                 `json:"storage_format,omitempty"`
@@ -108,19 +111,23 @@ func (p Params) GetStorageFormat() string {
 }
 
 func GenerateJSONParams(schema *schemapb.CollectionSchema) (string, error) {
-	compactionParams := GenParams()
+	return GenParams().MarshalForSchema(schema)
+}
+
+// MarshalForSchema applies the collection storage requirements to the plan.
+func (p Params) MarshalForSchema(schema *schemapb.CollectionSchema) (string, error) {
 	// TEXT fields require at least V3 manifest storage for LOB support.
 	// This is a safety net: even if UseLoonFFI is toggled off, collections
 	// with TEXT fields must stay on V3 to avoid data loss.
-	if compactionParams.StorageVersion < storage.StorageV3 {
+	if p.StorageVersion < storage.StorageV3 {
 		for _, field := range schema.GetFields() {
 			if field.GetDataType() == schemapb.DataType_Text {
-				compactionParams.StorageVersion = storage.StorageV3
+				p.StorageVersion = storage.StorageV3
 				break
 			}
 		}
 	}
-	params, err := json.Marshal(compactionParams)
+	params, err := json.Marshal(p)
 	if err != nil {
 		return "", err
 	}

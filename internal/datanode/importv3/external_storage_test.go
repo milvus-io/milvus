@@ -47,7 +47,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
-	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -55,13 +54,7 @@ import (
 func TestExternalStoragePreImportAndReshard(t *testing.T) {
 	paramtable.Init()
 	t.Cleanup(func() { paramtable.Get().Reset(paramtable.Get().LocalStorageCfg.Path.Key) })
-	t.Cleanup(func() { paramtable.Get().Reset(paramtable.Get().DataCoordCfg.ReshardFlushConcurrency.Key) })
 	paramtable.Get().Save(paramtable.Get().LocalStorageCfg.Path.Key, t.TempDir())
-	paramtable.Get().Save(paramtable.Get().DataCoordCfg.ReshardFlushConcurrency.Key, "1")
-	totalMem := mockey.Mock(hardware.GetMemoryCount).Return(uint64(1) << 40).Build()
-	t.Cleanup(func() { totalMem.UnPatch() })
-	usedMem := mockey.Mock(hardware.GetUsedMemoryCount).Return(uint64(0)).Build()
-	t.Cleanup(func() { usedMem.UnPatch() })
 
 	builder := array.NewInt64Builder(memory.DefaultAllocator)
 	defer builder.Release()
@@ -130,25 +123,27 @@ func TestExternalStoragePreImportAndReshard(t *testing.T) {
 			require.Same(t, cm, task.(*preImportTask).cm)
 
 			var gotPKs []int64
-			writerMock := mockey.Mock(prepareFragment).To(
-				func(spec *writeSpec, _ *SpillManager, vchannelOrdinal, partitionOrdinal int, input fragmentInput, seq int64) (finishFragment, error) {
+			writerMock := mockey.Mock(writeFragment).To(
+				func(spec *writeSpec, vchannelOrdinal, partitionOrdinal int, input fragmentInput, seq int64) (*fragmentOutcome, error) {
 					assert.True(t, proto.Equal(before, spec.req.GetStorageConfig()))
-					for _, p := range input.pieces {
-						gotPKs = append(gotPKs, p.mem.Data[100].(*storage.Int64FieldData).Data...)
+					for _, reader := range input.readers {
+						rec, err := reader.Next()
+						if err != nil {
+							return nil, err
+						}
+						gotPKs = append(gotPKs, rec.Column(100).(*array.Int64).Int64Values()...)
 					}
-					return func() (*fragmentOutcome, error) {
-						return &fragmentOutcome{
-							descriptor: &importv3pb.FragmentDescriptor{
-								VchannelIndex: int32(vchannelOrdinal),
-								PartitionId:   spec.plan.GetPartitionIds()[partitionOrdinal],
-								Seq:           seq,
-								Path:          "frag-0.parquet",
-								Rows:          input.rows,
-								LogicalBytes:  input.logicalBytes,
-							},
-							timings:             &storage.SortTimings{},
-							writtenUncompressed: uint64(input.logicalBytes),
-						}, nil
+					return &fragmentOutcome{
+						descriptor: &importv3pb.FragmentDescriptor{
+							VchannelIndex: int32(vchannelOrdinal),
+							PartitionId:   spec.plan.GetPartitionIds()[partitionOrdinal],
+							Seq:           seq,
+							Path:          "frag-0.parquet",
+							Rows:          input.rows,
+							LogicalBytes:  input.logicalBytes,
+						},
+						timings:             &storage.SortTimings{},
+						writtenUncompressed: uint64(input.logicalBytes),
 					}, nil
 				}).Build()
 			defer writerMock.UnPatch()
@@ -223,13 +218,7 @@ func buildInt64Parquet(t *testing.T, pks []int64) []byte {
 func TestExternalStorageWorkerSharesClientAcrossFiles(t *testing.T) {
 	paramtable.Init()
 	t.Cleanup(func() { paramtable.Get().Reset(paramtable.Get().LocalStorageCfg.Path.Key) })
-	t.Cleanup(func() { paramtable.Get().Reset(paramtable.Get().DataCoordCfg.ReshardFlushConcurrency.Key) })
 	paramtable.Get().Save(paramtable.Get().LocalStorageCfg.Path.Key, t.TempDir())
-	paramtable.Get().Save(paramtable.Get().DataCoordCfg.ReshardFlushConcurrency.Key, "1")
-	totalMem := mockey.Mock(hardware.GetMemoryCount).Return(uint64(1) << 40).Build()
-	t.Cleanup(func() { totalMem.UnPatch() })
-	usedMem := mockey.Mock(hardware.GetUsedMemoryCount).Return(uint64(0)).Build()
-	t.Cleanup(func() { usedMem.UnPatch() })
 
 	part0 := buildInt64Parquet(t, []int64{10, 11})
 	part1 := buildInt64Parquet(t, []int64{20, 21, 22})
@@ -291,24 +280,26 @@ func TestExternalStorageWorkerSharesClientAcrossFiles(t *testing.T) {
 
 	clientBuilds.Store(0)
 	var gotPKs []int64
-	writerMock := mockey.Mock(prepareFragment).To(
-		func(spec *writeSpec, _ *SpillManager, vchannelOrdinal, partitionOrdinal int, input fragmentInput, seq int64) (finishFragment, error) {
-			for _, p := range input.pieces {
-				gotPKs = append(gotPKs, p.mem.Data[100].(*storage.Int64FieldData).Data...)
+	writerMock := mockey.Mock(writeFragment).To(
+		func(spec *writeSpec, vchannelOrdinal, partitionOrdinal int, input fragmentInput, seq int64) (*fragmentOutcome, error) {
+			for _, reader := range input.readers {
+				rec, err := reader.Next()
+				if err != nil {
+					return nil, err
+				}
+				gotPKs = append(gotPKs, rec.Column(100).(*array.Int64).Int64Values()...)
 			}
-			return func() (*fragmentOutcome, error) {
-				return &fragmentOutcome{
-					descriptor: &importv3pb.FragmentDescriptor{
-						VchannelIndex: int32(vchannelOrdinal),
-						PartitionId:   spec.plan.GetPartitionIds()[partitionOrdinal],
-						Seq:           seq,
-						Path:          "frag-0.parquet",
-						Rows:          input.rows,
-						LogicalBytes:  input.logicalBytes,
-					},
-					timings:             &storage.SortTimings{},
-					writtenUncompressed: uint64(input.logicalBytes),
-				}, nil
+			return &fragmentOutcome{
+				descriptor: &importv3pb.FragmentDescriptor{
+					VchannelIndex: int32(vchannelOrdinal),
+					PartitionId:   spec.plan.GetPartitionIds()[partitionOrdinal],
+					Seq:           seq,
+					Path:          "frag-0.parquet",
+					Rows:          input.rows,
+					LogicalBytes:  input.logicalBytes,
+				},
+				timings:             &storage.SortTimings{},
+				writtenUncompressed: uint64(input.logicalBytes),
 			}, nil
 		}).Build()
 	t.Cleanup(func() { writerMock.UnPatch() })

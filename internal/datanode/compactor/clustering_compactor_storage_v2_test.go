@@ -47,7 +47,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
-	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -181,8 +180,8 @@ func (s *ClusteringCompactionTaskStorageV2Suite) TestCompactionWithBM25Function(
 	}
 }
 
-func (s *ClusteringCompactionTaskStorageV2Suite) TestScalarCompactionNormalByMemoryLimit() {
-	s.prepareScalarCompactionNormalByMemoryLimit()
+func (s *ClusteringCompactionTaskStorageV2Suite) TestScalarCompactionWithSmallTarget() {
+	s.prepareScalarCompactionWithSmallTarget()
 	// 8+8+8+4+7+4*4=51
 	// 51*1024 = 52224
 	// writer will automatically flush after 1024 rows.
@@ -246,15 +245,12 @@ func genInsertData(size int, seed int64, schema *schemapb.CollectionSchema) []*s
 	return []*storage.InsertData{buf}
 }
 
-// Force the native writer to retain submitted Records so this test isolates
-// FlushChunk behavior. This fixture does not measure production peak memory.
-func TestClusteringFlushChunkRetainsNativeWriterBuffers(t *testing.T) {
+func TestClusteringV2CloseReleasesOutputBatches(t *testing.T) {
 	schema := clusteringWideSchema()
-	task := &clusteringCompactionTask{memoryLimit: 1 << 20, flushPool: conc.NewPool[any](1)}
-	defer task.flushPool.Release()
+	var buffers []*ClusterBuffer
 	alloc := memory.NewCheckedAllocator(memory.DefaultAllocator)
 	for i := 0; i < 4; i++ {
-		buffer, _ := newClusteringTestBuffer(t, schema, 64<<10, storage.StorageV2, storage.WithBufferSize(8<<20))
+		buffer, _ := newClusteringTestBuffer(t, schema, 64<<10, storage.StorageV2)
 		buffer.id = i
 		// Install tracking only while constructing the output builders. They
 		// retain the allocator; input records and other writers are untracked.
@@ -265,25 +261,20 @@ func TestClusteringFlushChunkRetainsNativeWriterBuffers(t *testing.T) {
 			memory.DefaultAllocator = alloc
 			buffer.builder = storage.NewRecordBuilder(schema)
 		}()
-		task.clusterBuffers = append(task.clusterBuffers, buffer)
+		buffers = append(buffers, buffer)
 	}
-	for bucket, buffer := range task.clusterBuffers {
+	for bucket, buffer := range buffers {
 		record := clusteringTestRecord(t, schema, bucket*64, 64)
-		for row := 0; row < record.Len(); row++ {
-			require.NoError(t, buffer.WriteRecord(record, row))
+		rows := make([]int, record.Len())
+		for i := range rows {
+			rows[i] = i
 		}
+		require.NoError(t, buffer.writeClusterRows(record, &clusterRows{rows: rows}))
 		record.Release()
-		require.NoError(t, buffer.FlushChunk())
-		require.Zero(t, buffer.builder.GetRowNum())
 	}
-	before := alloc.CurrentAlloc()
-	require.Greater(t, before, int(task.memoryLimit), "tracked output buffers alone exceed the task budget")
-	require.NoError(t, task.flushLargestBuffers(context.Background()))
-	require.Equal(t, before, alloc.CurrentAlloc(), "V2 FlushChunk has not freed the submitted Arrow buffers")
-	t.Logf("forced writer buffering: limit=%d retained Arrow bytes=%d buckets=%d builderBytes=%d writerBytes=%d",
-		task.memoryLimit, before, len(task.clusterBuffers), task.clusterBuffers[0].writer.binLogMaxSize/2, 8<<20)
-	for bucket, buffer := range task.clusterBuffers {
+	for bucket, buffer := range buffers {
 		require.NoError(t, buffer.Close())
+		require.Nil(t, buffer.builder)
 		segments := buffer.GetCompactionSegments()
 		require.Len(t, segments, 1)
 		require.EqualValues(t, 64, segments[0].NumOfRows)

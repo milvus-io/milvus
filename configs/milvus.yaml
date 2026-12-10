@@ -911,6 +911,30 @@ indexNode:
     buildParallel: 1
 
 dataCoord:
+  taskResource:
+    # Admission only. These factors do not resize DataNode read or write buffers.
+    indexMemoryFactor: 2 # Vector index field size
+    scalarIndexMemoryFactor: 2 # Scalar index field size
+    fmIndexMemoryFactor: 1 # FM index modeled peak
+    statsMemoryFactor: 2 # BM25 statistics input
+    textStatsMemoryFactor: 1 # Standalone text statistics reservation (512 MiB minimum)
+    jsonKeyStatsMemoryFactor: 1 # Standalone JSON key statistics reservation (512 MiB minimum)
+    sortMemoryFactor: 2 # Whole-segment sorting, including inline dictionaries
+    mergeSortMemoryFactor: 2 # Sorted merge
+    mergeSplitMemoryFactor: 2 # Merge split
+    bumpSchemaVersionMemoryFactor: 2 # Schema append or rewrite
+    l0CompactionMemoryFactor: 2 # L0 deltas and target filters
+    scalarClusteringMemoryFactor: 2 # Scalar clustering over the full input
+    vectorClusteringMemoryFactor: 2 # Vector clustering
+    analyzeMemoryFactor: 2 # Analyze training input
+    preImportV2MemoryFactor: 2 # PreImport V2 scan
+    importV2MemoryFactor: 3 # Import V2
+    preImportV3MemoryFactor: 2 # PreImport V3 scan
+    preImportV3MetadataMemoryFactor: 2 # PreImport V3 Parquet footer
+    reshardMemoryFactor: 3 # Reshard
+    importV3MemoryFactor: 2 # Import V3 fragment merge
+    copySegmentMemoryFactor: 1 # Segment copy reservation
+    externalRefreshMemoryFactor: 1 # External refresh reservation
   channel:
     watchTimeoutInterval: 300 # Timeout on watching channels (in seconds). Datanode tickler update watch progress will reset timeout timer.
     legacyVersionWithoutRPCWatch: 2.4.1 # Datanodes <= this version are considered as legacy nodes, which doesn't have rpc based watch(). This is only used during rolling upgrade where legacy nodes won't get new channels
@@ -1123,12 +1147,9 @@ dataCoord:
     # raise this for files written with small row groups, many columns, or untruncated string statistics.
     parquetFooterMaxSize: 67108864
     fileNumPerSlot: 4 # The files number per slot for pre-import/import task.
-    memoryLimitPerSlot: 160 # The memory limit (in MB) of buffer size per slot for pre-import/import task.
+    memoryLimitPerSlot: 160 # Memory per legacy slot in MiB for snapshot and L0 pre-import/import tasks.
     fragmentSizeInMB: 128 # Target logical size in MiB for one sorted ImportTaskV3 fragment.
     fragmentMergeFanIn: 128 # Maximum direct merge fan-in used by ImportTaskV3. Values must be in [2,1024].
-    reshardResidentBucketCap: 16 # Number of (vchannel, partition) buckets whose full in-flight working set (cap x fragmentSizeInMB) the ImportTaskV3 reshard slot estimate keeps memory-resident as a ceiling, so a job with at most this many buckets can reshard without local spill on an idle node. Beyond the cap the task keeps the SAME whole-task resident budget (cap x fragmentSizeInMB) and, when the total in-memory bytes exceed it, spills the largest bucket first into the DataNode's shared spill log, so a skewed partition hash spends the spill on the hot buckets while cold buckets stay resident. The DataNode's dynamic memory probe may still spill below this ceiling when the real process memory is tight. The cap also bounds per-task slot demand so the task stays schedulable on small nodes.
-    reshardFlushConcurrency: 2 # Number of fragment writes one ImportTaskV3 reshard task keeps detached and in flight. A full bucket's sort/encode/upload runs on its own goroutine so it overlaps reading and hashing the next batches instead of stalling them. Every detached write holds its fragment input plus one sort copy, so the reshard slot estimate charges this many of them: raising it trades node task concurrency for per-task latency.
-    reshardMemoryExpansionFactor: 1.65 # Expansion factor applied to an ImportTaskV3 reshard task's whole per-task heap footprint when estimating its memory charge: WorkingSet charges factor x (fixed IO + pipeline + resident buckets + detached fragment inputs + their structural overhead + one sort copy per detached write). It covers the Go runtime headroom and the other growth between the source/flush boundaries the run returns memory at. Must be at least 1.
     maxSegmentsPerCopyTask: 100 # Maximum segments per snapshot export or restore copy task, including TEXT snapshots; must be positive.
   gracefulStopTimeout: 5 # seconds. force stop node without graceful stop
   slot:
@@ -1184,10 +1205,8 @@ dataNode:
   import:
     concurrencyPerCPUCore: 4 # The execution concurrency unit for import/pre-import tasks per CPU core.
     maxImportFileSizeInGB: 16 # The maximum file size (in GB) for an import file, where an import file refers to either a Row-Based file or a set of Column-Based files.
-    readBufferSizeInMB: 16 # The base insert buffer size (in MB) during import. The actual buffer size will be dynamically calculated based on the number of shards.
     readDeleteBufferSizeInMB: 128 # The delete memory budget (in MB) used for legacy L0 import slot estimation and typed snapshot delete maps. Shared-L0 snapshot tasks use bounded delete batches and pool the per-reader delete allowances for bitmaps in both phases; admission also reserves row buffers and requires an import memory allowance greater than twice this budget.
-    reshardSpillMaxStreams: 128 # Maximum number of spill files (Arrow IPC streams) one ImportTaskV3 reshard run keeps open. Buckets are mapped to streams by a fixed hash, so every range of one bucket lives in exactly one file and a run with more buckets than streams never opens more files than this cap. A stream file is removed as soon as all of its ranges are consumed; the actual stream count is min(buckets, this value). Must be at least 1.
-    memoryLimitPercentage: 10 # The percentage of memory limit for import/pre-import tasks.
+    memoryLimitPercentage: 10 # Memory allowance for snapshot readers and their resident delete maps, as a percentage of node memory.
     # Initial backoff interval in seconds for import write retry. Must be a positive integer;
     # a non-positive or unparseable value falls back to the default.
     writeRetryInitialInterval: 1
@@ -1197,8 +1216,6 @@ dataNode:
     writeRetryMaxInterval: 60
     copyObjectTimeout: 3600 # Timeout in seconds for copying one object during snapshot restore, including retries.
   compaction:
-    levelZeroBatchMemoryRatio: 0.5 # The minimal memory ratio of free memory for level zero compaction executing in batch mode
-    levelZeroMaxBatchSize: -1 # Max batch size refers to the max number of L1/L2 segments in a batch when executing L0 compaction. Default to -1, any value that is less than 1 means no limit. Valid range: >= 1.
     useMergeSort: true # Whether to enable mergeSort mode when performing mixCompaction.
     maxSegmentMergeSort: 30 # The maximum number of segments to be merged in mergeSort mode.
     lobHoleRatioThreshold: 0.3 # The hole ratio threshold for TEXT column compaction. If hole_ratio >= threshold, rewrite LOB files; otherwise reuse existing LOB files.
@@ -1211,7 +1228,6 @@ dataNode:
   slot:
     slotCap: 16 # The maximum number of tasks(e.g. compaction, importing) allowed to run concurrently on a datanode
   clusteringCompaction:
-    memoryBufferRatio: 0.3 # The ratio of memory buffer of clustering compaction. Data larger than threshold will be flushed to storage.
     workPoolSize: 8 # worker pool size for one clustering compaction job.
   bloomFilterApplyParallelFactor: 2 # parallel factor when to apply pk to bloom filter, default to 2*CPU_CORE_NUM
   storage:
@@ -1377,8 +1393,14 @@ common:
   parquetStatsSkipIndex:
     enabled: true # whether to force one row group per cache cell and build the sealed-segment chunk skip index from parquet footer statistics. When enabled, packing is 1:1 even without usable statistics; disabling allows target-size packing. Takes effect only at startup (not refreshable): the flag decides the segment cache cell layout, which must not change while queries are running. Storage v2 segments only; manifest-based (v3) segments do not build this index yet.
   storageType: remote # please adjust in embedded Milvus: local, available values are [local, remote], value minio is deprecated, use remote instead
+  arrow:
+    ioThreadPoolCoefficient: -1 # Coefficient for the process-wide Arrow IO pool and shared storage Tokio blocking-thread limit. -1 uses common.arrow.dataNodeIOThreadPoolCoefficient on a dedicated DataNode and 1 elsewhere. Threads = max(1, CPU cores x coefficient), truncated to an integer and capped by common.arrow.ioThreadPoolMaxCapacity when > 0. 0 uses 8 threads and ignores the cap. Explicit coefficients must be finite and nonnegative. Requires restart.
+    dataNodeIOThreadPoolCoefficient: 4 # IO threads per CPU on a dedicated DataNode when common.arrow.ioThreadPoolCoefficient is -1. The common IO thread cap still applies. Requires restart.
   storage:
-    readBatchCount: 4 # Number of streaming read rounds to divide task read memory budget.
+    readerThreadPoolSize: -1 # Process-wide storage reader threads. -1 uses common.storage.dataNodeReaderThreadPoolCoefficient on a dedicated DataNode and zero elsewhere. Positive values up to 1024 also affect co-located readers. Zero cannot destroy an existing pool without a restart.
+    dataNodeReaderThreadPoolCoefficient: 4 # Reader threads per CPU on a dedicated DataNode when common.storage.readerThreadPoolSize is -1. Capped at 1024 threads. Requires restart.
+    readBatchCount: 4 # Divisor of the task read basis for each round, shared across concurrent readers.
+    writeBufferCoefficient: 4 # Divide the task's base memory budget by this positive integer and the number of output buffers. The default of 4 assigns a quarter to writes.
     manifestTransactionRetryLimit: 10 # Maximum number of retry attempts for V3 storage manifest transaction commits on optimistic concurrency conflicts
     stv2:
       splitSystemColumn:

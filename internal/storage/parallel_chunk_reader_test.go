@@ -227,6 +227,21 @@ func TestParallelChunkReader_ReadsChunksConcurrently(t *testing.T) {
 	f.assertSettled(t, 0)
 }
 
+func TestParallelChunkReader_OneRoundAhead(t *testing.T) {
+	f := rowsOf(2, 2, 2, 2, 2, 2)
+	r := f.reader(context.Background(), 2)
+	defer r.Close()
+
+	_, err := r.Next()
+	require.NoError(t, err)
+	// Chunk 0 is still being consumed. Its worker may prepare chunk 2,
+	// but neither worker can start the third round.
+	require.Eventually(t, f.chunks[2].isOpened, time.Second, time.Millisecond)
+	require.NoError(t, r.Close())
+	require.False(t, f.chunks[4].isOpened())
+	f.assertSettled(t, 0)
+}
+
 func TestParallelChunkReader_ConcurrencyAboveChunkCount(t *testing.T) {
 	f := rowsOf(2, 2)
 	r := f.reader(context.Background(), 64)

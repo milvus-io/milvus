@@ -435,6 +435,7 @@ func (suite *IndexBuildTaskSuite) TestMaxConnectionsReachesCreateIndex() {
 				err := task.LoadData(ctx)
 				suite.NoError(err)
 				suite.Require().NotNil(captured)
+				suite.Equal(req.GetNumRows()*req.GetDim()*4/params.CommonCfg.ReadBatchCount.GetAsInt64(), captured.GetReadBatchBytes())
 				suite.Equal(uint32(237), captured.GetStorageConfig().GetMaxConnections())
 				suite.Equal(incomingMode, captured.GetStorageConfig().GetTalonMode())
 				suite.Equal(tc.mask, captured.GetStorageConfig().GetTalonEnabledStages())

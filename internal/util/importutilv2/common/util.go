@@ -43,6 +43,32 @@ func CheckArrayCapacity(arrLength int, maxCapacity int64, field *schemapb.FieldS
 	return nil
 }
 
+// functionOutputBytes estimates the columns that will be generated after
+// decoding. A supplied output already counts towards the decoded batch.
+func functionOutputBytes(schema *schemapb.CollectionSchema, data *storage.InsertData) (int, error) {
+	var outputs []*schemapb.FieldSchema
+	for _, field := range schema.GetFields() {
+		if !field.GetIsFunctionOutput() {
+			continue
+		}
+		if column := data.Data[field.GetFieldID()]; column != nil && column.RowNum() > 0 {
+			continue
+		}
+		outputs = append(outputs, field)
+	}
+	if len(outputs) == 0 {
+		return 0, nil
+	}
+	return typeutil.EstimateMaxSizePerRecord(&schemapb.CollectionSchema{Fields: outputs})
+}
+
+// ReadBatchFull counts decoded columns once, including the output fields
+// generated from this batch. Temporary copies use the task's existing headroom.
+func ReadBatchFull(schema *schemapb.CollectionSchema, data *storage.InsertData, bufferSize int) bool {
+	width, err := functionOutputBytes(schema, data)
+	return err != nil || data.GetMemorySize()+width*data.GetRowNum() >= bufferSize
+}
+
 func EstimateReadCountPerBatch(bufferSize int, schema *schemapb.CollectionSchema) (int64, error) {
 	sizePerRecord, err := typeutil.EstimateMaxSizePerRecord(schema)
 	if err != nil {
@@ -51,14 +77,7 @@ func EstimateReadCountPerBatch(bufferSize int, schema *schemapb.CollectionSchema
 	if sizePerRecord <= 0 || bufferSize <= 0 {
 		return 0, merr.WrapErrParameterInvalidMsg("invalid size, sizePerRecord=%d, bufferSize=%d", sizePerRecord, bufferSize)
 	}
-	if 1000*sizePerRecord <= bufferSize {
-		return 1000, nil
-	}
-	ret := int64(bufferSize) / int64(sizePerRecord)
-	if ret <= 0 {
-		return 1, nil
-	}
-	return ret, nil
+	return max(1, min(1000, int64(bufferSize)/int64(sizePerRecord))), nil
 }
 
 // SafeStringForError safely converts a string for use in error messages.

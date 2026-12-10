@@ -25,6 +25,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
+	"github.com/milvus-io/milvus/internal/datanode/taskcost"
 	flushio "github.com/milvus-io/milvus/internal/flushcommon/io"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagecommon"
@@ -71,6 +72,7 @@ func executeImportPlan(
 	req *datapb.ImportTaskV3Request,
 	plan *importv3pb.ImportTaskPlan,
 	pluginContext *indexcgopb.StoragePluginContext,
+	memoryBudget int64,
 ) ([]*datapb.ImportTaskV3Result, error) {
 	ctx, span := otel.Tracer(typeutil.DataNodeRole).Start(ctx, "ImportV3-Import",
 		trace.WithAttributes(
@@ -108,27 +110,13 @@ func executeImportPlan(
 	// without it the writer dereferences a nil callback on the first stats write.
 	writerOptions = append(writerOptions, storage.WithPluginContext(pluginContext), storage.WithUploader(flushio.NewBinlogIO(cm).Upload))
 	fragments := plan.GetFragments()
-	bufferSize := paramtable.Get().DataNodeCfg.ImportBaseBufferSize.GetAsInt64()
-	perReaderBudget := bufferSize
-	if len(fragments) > 0 {
-		factor := max(int64(1), paramtable.Get().CommonCfg.ReadBatchCount.GetAsInt64())
-		maxReaderBuf := paramtable.Get().DataNodeCfg.SortReadBufferSize.GetAsSize()
-		var totalInputBytes int64
-		for _, ref := range fragments {
-			totalInputBytes += ref.GetLogicalBytes()
-		}
-		targetSize := paramtable.Get().DataCoordCfg.SegmentMaxSize.GetAsInt64() << 20
-		readBasis := targetSize
-		if totalInputBytes > 0 {
-			readBasis = min(totalInputBytes, targetSize)
-		}
-		fanIn := max(int64(1), int64(plan.GetFanIn()))
-		effectiveReaders := min(int64(len(fragments)), fanIn)
-		perReaderBudget = max(int64(32<<20), readBasis/(factor*effectiveReaders))
-		if maxReaderBuf > 0 {
-			perReaderBudget = min(perReaderBudget, maxReaderBuf)
-		}
-	}
+	basis := taskcost.ImportReadBasis(req.GetReadBasisBytes(), memoryBudget)
+	// Intermediate and final passes run serially, with one output at a time.
+	budget := taskcost.NewBudget(basis)
+	writeBytes := budget.WriteBufferBytes(1)
+	writerOptions = append(writerOptions, storage.WithBufferSize(writeBytes))
+	// Only one fan-in group is open at a time, including on intermediate passes.
+	perReaderBudget := budget.ReadBatchBytes(min(len(fragments), int(plan.GetFanIn())))
 	sources := make([]Source, 0, len(fragments))
 	for _, ref := range fragments {
 		source, err := SourceFromFragment(
@@ -161,7 +149,7 @@ func executeImportPlan(
 		return writer, err
 	}
 	executor := &MergeExecutor{
-		FanIn: int(plan.GetFanIn()), BatchSize: uint64(bufferSize),
+		FanIn: int(plan.GetFanIn()), BatchSize: uint64(writeBytes),
 		Schema: fragmentSchema, SortFields: sortFields,
 		FinalWriter: func(output storage.RecordWriter) storage.RecordWriter {
 			return newImportV3FinalWriter(ctx, output, fragmentSchema, segmentSchema, plan.GetDataTs(), plan.GetBackup())
@@ -233,18 +221,16 @@ func buildImportV3WriterOptions(
 	if err != nil {
 		return nil, err
 	}
-	bufferSize := int64(packed.DefaultWriteBufferSize)
+
 	multipartSize := int64(packed.DefaultMultiPartUploadSize)
 	if spec.GetV2() != nil {
-		if spec.GetV2().GetBufferSize() <= 0 || spec.GetV2().GetMultipartSize() <= 0 {
-			return nil, merr.WrapErrDataIntegrityMsg("ImportTaskV3 WriterSpec V2 IO sizes must be positive")
+		if spec.GetV2().GetMultipartSize() <= 0 {
+			return nil, merr.WrapErrDataIntegrityMsg("ImportTaskV3 WriterSpec V2 multipart size must be positive")
 		}
-		bufferSize = spec.GetV2().GetBufferSize()
 		multipartSize = spec.GetV2().GetMultipartSize()
 	}
 	options := []storage.RwOption{
 		storage.WithVersion(spec.GetStorageVersion()),
-		storage.WithBufferSize(bufferSize),
 		storage.WithMultiPartUploadSize(multipartSize),
 		storage.WithColumnGroups(groups),
 		storage.WithStorageConfig(storageConfig),

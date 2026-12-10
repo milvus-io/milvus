@@ -6,6 +6,7 @@
 package importv3
 
 import (
+	"context"
 	"io"
 	"os"
 	"path/filepath"
@@ -17,17 +18,31 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
+
+// Local merge intermediates must stay outside the durable import_v3 prefix.
+const importV3MergeRootDir = "import_v3_spill"
+
+// CleanImportV3Prefixes removes abandoned merge intermediates at startup.
+func CleanImportV3Prefixes() {
+	root := filepath.Join(paramtable.Get().LocalStorageCfg.Path.GetValue(), importV3MergeRootDir)
+	if err := os.RemoveAll(root); err != nil {
+		mlog.Warn(context.TODO(), "failed to clean import v3 local root", mlog.String("root", root), mlog.Err(err))
+		return
+	}
+	mlog.Info(context.TODO(), "cleaned import v3 local root", mlog.String("root", root))
+}
 
 // The ImportTaskV3 merge re-reads every intermediate product on the next round,
 // so the intermediates stay on the node's local disk instead of the object
 // store: the doubled merge IO of a bounded-fan-in k-way merge then costs local
 // IO, and the object store sees each fragment exactly once.
 func importV3MergeLocalRunDir(jobID, taskID, runID int64) string {
-	return filepath.Join(paramtable.Get().LocalStorageCfg.Path.GetValue(), importV3SpillRootDir,
+	return filepath.Join(paramtable.Get().LocalStorageCfg.Path.GetValue(), importV3MergeRootDir,
 		strconv.FormatInt(jobID, 10), strconv.FormatInt(taskID, 10), strconv.FormatInt(runID, 10))
 }
 

@@ -592,13 +592,6 @@ VectorBuildMaterializer::BuildTyped(
     TypedState<T>& state,
     std::span<const index::VectorScalarFieldGroups> field_views) {
     using ValueType = typename TypedState<T>::ValueType;
-    const std::span<const ValueType> physical_values =
-        input_ ? std::span<const ValueType>(
-                     reinterpret_cast<const ValueType*>(input_.get()),
-                     layout_.PhysicalRows() *
-                         vector_bytes_per_element(value_type_, dim_) /
-                         sizeof(ValueType))
-               : std::span<const ValueType>(state.values);
     // An element-level VECTOR_ARRAY build is an ordinary vector input whose
     // logical rows are the logical elements; null rows contribute none.
     const bool element_level =
@@ -624,7 +617,13 @@ VectorBuildMaterializer::BuildTyped(
                        : ValidityView{};
     }
     index::VectorBuildInput<T> input{
-        .physical_values = physical_values,
+        .physical_values =
+            input_ ? std::span<const ValueType>(
+                         reinterpret_cast<const ValueType*>(input_.get()),
+                         layout_.PhysicalRows() *
+                             vector_bytes_per_element(value_type_, dim_) /
+                             sizeof(ValueType))
+                   : std::span<const ValueType>(state.values),
         .logical_rows = static_cast<int64_t>(logical_rows),
         .physical_rows = static_cast<int64_t>(physical_rows),
         .dim = observed_dim_,
@@ -636,7 +635,7 @@ VectorBuildMaterializer::BuildTyped(
     };
     auto builder = std::move(state.builder);
     try {
-        return std::move(*builder).Build(input);
+        return std::move(*builder).Build(std::move(input));
     } catch (...) {
         // Destroy the engine-side borrower while input owners and view arrays
         // are still alive.

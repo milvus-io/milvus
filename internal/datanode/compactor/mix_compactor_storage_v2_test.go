@@ -131,7 +131,7 @@ func (s *MixCompactionTaskStorageV2Suite) TestCompactDupPK_MixToV2Format() {
 	s.task.plan.SegmentBinlogs = make([]*datapb.CompactionSegmentBinlogs, 0)
 	for _, segID := range segments {
 		s.initSegBuffer(1, segID)
-		kvs, fBinlogs, err := serializeWrite(context.TODO(), alloc, s.segWriter)
+		kvs, fBinlogs, err := s.segWriter.Serialize(alloc)
 		s.Require().NoError(err)
 		s.mockBinlogIO.EXPECT().Download(mock.Anything, mock.MatchedBy(func(keys []string) bool {
 			left, right := lo.Difference(keys, lo.Keys(kvs))
@@ -258,7 +258,7 @@ func (s *MixCompactionTaskStorageV2Suite) testCompactSingleOutputBloomFilter(ver
 	s.task.plan.SegmentBinlogs = make([]*datapb.CompactionSegmentBinlogs, 0)
 	for _, segID := range segments {
 		s.initMultiRowsSegBuffer(segID, rowsPerSegment, 3)
-		kvs, fBinlogs, err := serializeWrite(context.TODO(), alloc, s.segWriter)
+		kvs, fBinlogs, err := s.segWriter.Serialize(alloc)
 		s.Require().NoError(err)
 		s.mockBinlogIO.EXPECT().Download(mock.Anything, mock.MatchedBy(func(keys []string) bool {
 			left, right := lo.Difference(keys, lo.Keys(kvs))
@@ -386,7 +386,7 @@ func (s *MixCompactionTaskStorageV2Suite) testCompactSizesBloomFilterPerOutputSe
 	for i, n := range rows {
 		seed := int64(1000 * (i + 1))
 		s.initMultiRowsSegBuffer(seed, n, 1)
-		kvs, fBinlogs, err := serializeWrite(context.TODO(), alloc, s.segWriter)
+		kvs, fBinlogs, err := s.segWriter.Serialize(alloc)
 		s.Require().NoError(err)
 		s.mockBinlogIO.EXPECT().Download(mock.Anything, mock.MatchedBy(func(keys []string) bool {
 			left, right := lo.Difference(keys, lo.Keys(kvs))

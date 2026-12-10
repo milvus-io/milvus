@@ -127,15 +127,6 @@ func (e *MergeExecutor) Execute(
 	if len(inputs) == 0 {
 		return 0, nil
 	}
-	readers, err := openSources(ctx, inputs)
-	if err != nil {
-		return 0, err
-	}
-	defer closeReaders(readers)
-	predicate := e.Predicate
-	if predicate == nil {
-		predicate = func(storage.Record, int, int) bool { return true }
-	}
 	lazyWriter := &lazyRecordWriter{ctx: ctx, factory: finalWriterFactory}
 	var output storage.RecordWriter = lazyWriter
 	if e.FinalWriter != nil {
@@ -144,8 +135,7 @@ func (e *MergeExecutor) Execute(
 			return 0, merr.WrapErrImportSysFailedMsg("import merge final writer adapter returned nil")
 		}
 	}
-	rows, err := storage.MergeSort(e.BatchSize, e.Schema, readers, output,
-		predicate, e.SortFields)
+	rows, err := e.mergeGroup(ctx, inputs, output, e.Predicate)
 	if err != nil {
 		if aborter, ok := output.(interface{ Abort() }); ok {
 			aborter.Abort()
@@ -221,17 +211,10 @@ func (e *MergeExecutor) mergeIntermediate(
 		return Source{}, merr.WrapErrImportSysFailedMsg(
 			"intermediate writer factory returned nil writer or commit callback")
 	}
-	readers, err := openSources(ctx, inputs)
+	rows, err := e.mergeGroup(ctx, inputs, writer, nil)
 	if err != nil {
 		_ = writer.Close()
 		return Source{}, err
-	}
-	defer closeReaders(readers)
-	rows, mergeErr := storage.MergeSort(e.BatchSize, e.Schema, readers, writer,
-		func(storage.Record, int, int) bool { return true }, e.SortFields)
-	if mergeErr != nil {
-		_ = writer.Close()
-		return Source{}, mergeErr
 	}
 	if int64(rows) != sumRows(inputs) {
 		_ = writer.Close()
@@ -257,6 +240,22 @@ func (e *MergeExecutor) mergeIntermediate(
 			"intermediate source rows mismatch: committed=%d actual=%d", source.Rows, rows)
 	}
 	return source, nil
+}
+
+// The writer owns the merged records. Release the input readers and their
+// Parquet buffers before closing the writer or committing the output.
+func (e *MergeExecutor) mergeGroup(
+	ctx context.Context,
+	inputs []Source,
+	writer storage.RecordWriter,
+	predicate func(storage.Record, int, int) bool,
+) (int, error) {
+	readers, err := openSources(ctx, inputs)
+	if err != nil {
+		return 0, err
+	}
+	defer closeReaders(readers)
+	return storage.MergeSort(e.BatchSize, e.Schema, readers, writer, predicate, e.SortFields)
 }
 
 func validateSources(sources []Source) error {

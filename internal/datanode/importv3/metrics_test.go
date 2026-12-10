@@ -34,21 +34,19 @@ func TestObserveReshardRunReportsBytesAndStages(t *testing.T) {
 
 	logical := metrics.DataNodeImportV3ReshardBytes.WithLabelValues(node, reshardBytesLogical)
 	written := metrics.DataNodeImportV3ReshardBytes.WithLabelValues(node, reshardBytesWritten)
-	spill := metrics.DataNodeImportV3ReshardBytes.WithLabelValues(node, reshardBytesSpill)
 	rows := metrics.DataNodeImportV3ReshardRows.WithLabelValues(node)
 	route := metrics.DataNodeImportV3ReshardStageLatency.WithLabelValues(node, reshardStageRoute)
 
 	logicalBefore := testutil.ToFloat64(logical)
 	writtenBefore := testutil.ToFloat64(written)
-	spillBefore := testutil.ToFloat64(spill)
 	rowsBefore := testutil.ToFloat64(rows)
 	routeBefore := histogramSampleCount(t, route)
 
 	m.ObserveReshardRun(ReshardRunObservation{
 		Rows:         42,
-		LogicalBytes: 100, WrittenBytes: 60, SpillBytes: 40,
+		LogicalBytes: 100, WrittenBytes: 60,
 		ReadWait: 2 * time.Millisecond, RouteCost: 3 * time.Millisecond,
-		FlushBlock: 4 * time.Millisecond, FlushWall: 5 * time.Millisecond,
+		FlushWall:   5 * time.Millisecond,
 		PrepareRead: time.Millisecond, PrepareNormalize: time.Millisecond,
 		PrepareFunctions: time.Millisecond, PrepareSend: time.Millisecond,
 		SortRead: time.Millisecond, Sort: time.Millisecond, SortWrite: time.Millisecond,
@@ -56,7 +54,6 @@ func TestObserveReshardRunReportsBytesAndStages(t *testing.T) {
 
 	require.Equal(t, logicalBefore+100, testutil.ToFloat64(logical))
 	require.Equal(t, writtenBefore+60, testutil.ToFloat64(written))
-	require.Equal(t, spillBefore+40, testutil.ToFloat64(spill))
 	require.Equal(t, rowsBefore+42, testutil.ToFloat64(rows))
 	require.Equal(t, routeBefore+1, histogramSampleCount(t, route))
 }

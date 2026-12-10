@@ -449,7 +449,7 @@ RunVectorArtifactLifecycle(const VectorLifecycleProfile& profile,
         .dim = profile.dim,
         .parent_validity = validity,
     };
-    auto artifact = std::move(*builder).Build(input);
+    auto artifact = std::move(*builder).Build(std::move(input));
     ASSERT_NE(artifact, nullptr);
 
     TestArtifactData persisted;
@@ -694,14 +694,14 @@ TEST_F(VectorSideInputFixture,
         const auto categories = physical.CategoryViews();
         const std::array<VectorScalarFieldGroups, 1> fields{
             VectorScalarFieldGroups{FieldId(kFieldId), categories}};
-        const VectorBuildInput<float> input{
+        VectorBuildInput<float> input{
             .physical_values = physical.values,
             .logical_rows = kRows,
             .physical_rows = kRows,
             .dim = kDim,
             .scalar_fields = fields,
         };
-        artifact = std::move(*builder).Build(input);
+        artifact = std::move(*builder).Build(std::move(input));
         ASSERT_NE(artifact, nullptr);
     }
 

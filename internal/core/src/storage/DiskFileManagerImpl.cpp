@@ -1051,11 +1051,7 @@ DiskFileManagerImpl::cache_raw_data_to_disk_storage_v2(const Config& config) {
             // embedding-list segment would need full-column memory plus Arrow
             // buffers and can OOM the very large-segment index builds this
             // path is meant to bound. Stream each batch straight to the local
-            // file instead, exactly as the pre-pagination code did: retention
-            // drops to the reader's prefetch window plus the bounded streaming
-            // decode window, and the disk write overlaps fetch/decode. This is
-            // streaming only; it does not add partial-download support for
-            // VECTOR_ARRAY.
+            // file instead. Only the next batch overlaps the current decode.
             cached_already = true;
             IterateFieldDataFromManifest(
                 manifest_path_str,

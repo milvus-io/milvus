@@ -41,7 +41,7 @@ import (
 type sourceStream struct {
 	spec    *sourceSpec
 	files   []*internalpb.ImportFile
-	runCtx  context.Context // run ctx: bounds function execution, checked between batches
+	runCtx  context.Context // bounds function execution across source switches
 	writer  *fragmentWriter // the source ctx derives from its ctx; its error stops the read side
 	timings *reshardStageTimings
 
@@ -67,7 +67,7 @@ func newReshardSourceStream(
 	}
 }
 
-func (s *sourceStream) consume(visit func(*storage.InsertData, *internalpb.ImportFile, bool) error) error {
+func (s *sourceStream) consume(visit func(*storage.InsertData, *internalpb.ImportFile) error) error {
 	for _, file := range s.files {
 		if err := s.consumeFile(file, visit); err != nil {
 			return err
@@ -77,33 +77,39 @@ func (s *sourceStream) consume(visit func(*storage.InsertData, *internalpb.Impor
 	return s.runCtx.Err()
 }
 
-func (s *sourceStream) consumeFile(file *internalpb.ImportFile, visit func(*storage.InsertData, *internalpb.ImportFile, bool) error) error {
+func (s *sourceStream) consumeFile(file *internalpb.ImportFile, visit func(*storage.InsertData, *internalpb.ImportFile) error) error {
 	if file == nil {
 		return merr.WrapErrDataIntegrityMsg("nil ReshardTask source")
+	}
+	if err := s.writer.cancelErr(); err != nil {
+		return err
 	}
 	ctx, cancel := context.WithCancel(s.writer.ctx)
 	defer cancel()
 	reader, err := s.newReader(ctx, file)
 	if err != nil {
+		if writeErr := s.writer.Err(); writeErr != nil {
+			return writeErr
+		}
 		return err
 	}
 	defer reader.Close()
-	stage := newReshardPrepareStage(ctx, cancel, s.runCtx, reader, file, s.spec.backup, s.spec.collectionSchema, s.spec.runFunctions, s.timings)
+	stage := newReshardPrepareStage(ctx, cancel, s.runCtx, reader, file, s.spec.backup, s.spec.collectionSchema, s.timings)
 	defer stage.close()
 	for {
 		start := time.Now()
 		batch, ok, err := stage.next()
 		s.readWait += time.Since(start)
-		if writeErr := s.writer.Err(); writeErr != nil {
-			return writeErr
+		if stopErr := s.writer.cancelErr(); stopErr != nil {
+			return stopErr
 		}
 		if err != nil {
 			return sourceReadErr(file.GetId(), err)
 		}
 		if !ok {
-			return ctx.Err()
+			return nil
 		}
-		if err := visit(batch, file, false); err != nil {
+		if err := visit(batch, file); err != nil {
 			return err
 		}
 	}
@@ -149,20 +155,12 @@ type reshardStageTimings struct {
 	send      atomic.Int64
 }
 
-// reshardPrepareStage is one source's read/normalize/validate/function pipeline.
-// A goroutine replays the reader strictly sequentially -- row counting,
-// normalization (including the sequential preallocated-ID offset) and function
-// execution all keep read order without any sharing with
-// the routing side -- streaming prepared batches into a buffered channel so
-// source-side work overlaps fragment sort/write.
+// The prepare stage owns the reader and assigns IDs in source order.
+// It prepares the next batch while the caller routes the current one.
 type reshardPrepareStage struct {
 	file         *internalpb.ImportFile
 	backup       bool
 	schema       *schemapb.CollectionSchema
-	runFunctions bool
-	// runCtx drives function execution: it is the run ctx, not the source ctx,
-	// exactly as before the stage existed. Only the source-side cancel (flush
-	// failure, source switch) stops the stage.
 	runCtx       context.Context
 	idOffset     int64
 	results      <-chan reshardPrepareResult
@@ -171,13 +169,10 @@ type reshardPrepareStage struct {
 	timings      *reshardStageTimings
 }
 
-// newReshardPrepareStage wires one source's prepare stage. It deliberately takes
-// two contexts: sourceCtx bounds the source reader and is canceled on a source
-// switch or flush failure, while runCtx drives function execution and is the run
-// context, not the source context. revive's context-as-argument rule cannot
-// express that split.
+// sourceCtx stops reads on a source switch or write failure. Field functions
+// run under runCtx for the lifetime of the task.
 //
-//nolint:revive // context-as-argument: two contexts by design (source cancel vs run functions)
+//nolint:revive // context-as-argument: the reader and functions have different cancellation scopes.
 func newReshardPrepareStage(
 	sourceCtx context.Context,
 	cancelSource context.CancelFunc,
@@ -186,14 +181,12 @@ func newReshardPrepareStage(
 	file *internalpb.ImportFile,
 	backup bool,
 	schema *schemapb.CollectionSchema,
-	runFunctions bool,
 	timings *reshardStageTimings,
 ) *reshardPrepareStage {
 	s := &reshardPrepareStage{
 		file:         file,
 		backup:       backup,
 		schema:       schema,
-		runFunctions: runFunctions,
 		runCtx:       runCtx,
 		cancelSource: cancelSource,
 		timings:      timings,
@@ -215,7 +208,7 @@ func (s *reshardPrepareStage) prepare(batch *storage.InsertData) (*storage.Inser
 	if rowNum == 0 {
 		return nil, nil
 	}
-	if s.runFunctions {
+	if !s.backup {
 		functionsStart := time.Now()
 		err := runFieldFunctions(s.runCtx, s.schema, batch)
 		s.timings.functions.Add(int64(time.Since(functionsStart)))
@@ -244,14 +237,6 @@ func (s *reshardPrepareStage) close() {
 	s.stop()
 }
 
-// reshardPrepareDepth bounds how far the source prepare stage runs ahead of the
-// routing side: one batch buffered in the channel plus one in-flight batch being
-// read, normalized, or function-processed inside the stage. The run-ahead exists
-// so source reading, normalization, and function execution overlap fragment
-// sort/write; deeper buffering only costs memory without helping steady state,
-// which is bounded by the slower stage either way.
-const reshardPrepareDepth = 1
-
 // reshardPrepareResult is one prepared source batch (or the terminal prepare
 // error) traveling from the prepare stage to the routing side. The batch is
 // normalized, function-processed, and non-empty: empty batches are skipped
@@ -261,26 +246,17 @@ type reshardPrepareResult struct {
 	err   error
 }
 
-// startReshardPrepare launches one goroutine replaying reader and preparing
-// every batch with prepare (row count, normalization, function execution),
-// streaming the prepared batches into a buffered channel so source-side work
-// overlaps fragment sort/write. A nil batch returned by prepare is skipped
-// without sending. The channel closes at io.EOF, or after an error result is
-// delivered. The returned stop func cancels the send side and joins the
-// goroutine, so a closed reader is never touched again; it must run before
-// reader.Close. timings records the read and hand-off phases; prepare records its
-// own normalization and function phases.
+// The caller joins the producer before closing the reader, even on cancellation.
 func startReshardPrepare(
 	ctx context.Context,
 	reader importutilv2.Reader,
 	prepare func(*storage.InsertData) (*storage.InsertData, error),
 	timings *reshardStageTimings,
 ) (<-chan reshardPrepareResult, func()) {
-	results := make(chan reshardPrepareResult, reshardPrepareDepth)
+	// Hand off directly. A queued batch would let Read start a third batch
+	// while the first is still being routed.
+	results := make(chan reshardPrepareResult)
 	ctx, cancel := context.WithCancel(ctx)
-	// The prepare stage runs one batch ahead on its own goroutine. The future
-	// joins it: the stop func cancels the shared ctx and waits for the goroutine
-	// to close results.
 	future := conc.Go(func() (struct{}, error) {
 		defer close(results)
 		for {

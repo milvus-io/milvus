@@ -19,7 +19,6 @@ package storage
 import (
 	"math"
 	"runtime"
-	"time"
 
 	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/apache/arrow/go/v17/arrow/array"
@@ -33,13 +32,32 @@ import (
 
 // writeSortedColumns shares one row permutation across columns. The table
 // owns the complete result before any record is handed to the writer.
-func writeSortedColumns(schema *schemapb.CollectionSchema, records []Record, indices []rowIndex, batchSize uint64, rw RecordWriter, onReady func(arrow.Table, map[FieldID]int)) (time.Duration, error) {
-	start := time.Now()
+func writeSortedColumns(schema *schemapb.CollectionSchema, records []Record, indices []rowIndex, batchSize uint64, rw RecordWriter, releaseInput func(), onReady func(arrow.Table, map[FieldID]int)) error {
 	rb := NewRecordBuilder(schema)
 	defer rb.Release()
 	if err := rb.prepareAppendDefaults(); err != nil {
-		return 0, err
+		return err
 	}
+	// Borrow all columns before moving ownership out of the records. A slow
+	// column must not keep every other source column alive during the gather.
+	input := make([][]arrow.Array, len(rb.fields))
+	for i, field := range rb.fields {
+		input[i] = make([]arrow.Array, len(records))
+		for j, record := range records {
+			col := record.Column(field.GetFieldID())
+			if col == nil || col.Len() != record.Len() {
+				return merr.WrapErrDataIntegrityMsg("missing or short source column")
+			}
+			input[i][j] = col
+		}
+	}
+	for _, chunks := range input {
+		for _, chunk := range chunks {
+			chunk.Retain()
+		}
+	}
+	releaseInput()
+
 	columns := make([]arrow.Column, len(rb.fields))
 	defer func() {
 		for i := range columns {
@@ -52,7 +70,11 @@ func writeSortedColumns(schema *schemapb.CollectionSchema, records []Record, ind
 	workers.SetLimit(runtime.GOMAXPROCS(0))
 	for i, field := range rb.fields {
 		workers.Go(func() error {
-			gathered, err := gatherSortColumn(records, indices, rb, i, batchSize)
+			gathered, err := gatherSortColumn(input[i], indices, rb, i, batchSize)
+			for _, chunk := range input[i] {
+				chunk.Release()
+			}
+			input[i] = nil
 			if err != nil {
 				return merr.Wrapf(err, "reorder field %s", field.GetName())
 			}
@@ -63,7 +85,7 @@ func writeSortedColumns(schema *schemapb.CollectionSchema, records []Record, ind
 		})
 	}
 	if err := workers.Wait(); err != nil {
-		return 0, err
+		return err
 	}
 	table := array.NewTable(arrow.NewSchema(rb.arrowFields, nil), columns, int64(len(indices)))
 	defer table.Release()
@@ -75,7 +97,6 @@ func writeSortedColumns(schema *schemapb.CollectionSchema, records []Record, ind
 			totalBytes += calculateActualDataSize(chunk)
 		}
 	}
-	reorderCost := time.Since(start)
 	if onReady != nil {
 		onReady(table, field2Col)
 	}
@@ -87,27 +108,21 @@ func writeSortedColumns(schema *schemapb.CollectionSchema, records []Record, ind
 	for reader.Next() {
 		record := NewSimpleArrowRecord(reader.Record(), field2Col)
 		if err := rw.Write(record); err != nil {
-			return reorderCost, err
+			return err
 		}
 	}
-	return reorderCost, reader.Err()
+	return reader.Err()
 }
 
-func gatherSortColumn(records []Record, indices []rowIndex, rb *RecordBuilder, colIdx int, batchSize uint64) (*arrow.Chunked, error) {
+func gatherSortColumn(chunks []arrow.Array, indices []rowIndex, rb *RecordBuilder, colIdx int, batchSize uint64) (*arrow.Chunked, error) {
 	field := rb.fields[colIdx]
 	builder := rb.builders[colIdx]
 	defaults := rb.defaults[colIdx]
-	chunks := make([]arrow.Array, len(records))
 	var size uint64
 	var targetCol arrow.Array
 	mixedNonNull := false
 	hasNulls := false
-	for i, record := range records {
-		col := record.Column(field.GetFieldID())
-		if col == nil || col.Len() != record.Len() {
-			return nil, merr.WrapErrDataIntegrityMsg("missing or short source column")
-		}
-		chunks[i] = col
+	for _, col := range chunks {
 		size += calculateActualDataSize(col)
 		if col.NullN() != 0 {
 			hasNulls = true
@@ -127,15 +142,11 @@ func gatherSortColumn(records []Record, indices []rowIndex, rb *RecordBuilder, c
 		targetCol = chunks[0]
 	}
 	if targetCol != nil {
-		var mixed bool
-		builder, mixed = rb.syncTextBuilder(colIdx, targetCol)
-		if mixed {
-			// Fall back to row-by-row append.
-		}
+		builder, _ = rb.syncTextBuilder(colIdx, targetCol)
 	}
 	// The existing value appender resolves schema defaults and validates list
 	// children. Preserve those semantics for columns that require them.
-	canTake := builder.Type().ID() != arrow.LIST && !(defaults.value != nil && hasNulls)
+	canTake := builder.Type().ID() != arrow.LIST && (defaults.value == nil || !hasNulls)
 	if canTake {
 		for _, col := range chunks {
 			if !arrow.TypeEqual(col.DataType(), builder.Type()) {
@@ -158,14 +169,14 @@ func gatherSortColumn(records []Record, indices []rowIndex, rb *RecordBuilder, c
 			gatherVariableValues[[]byte, *array.Binary](chunks, indices, b.AppendValues)
 		default:
 			if dt, ok := builder.Type().(arrow.FixedWidthDataType); ok && dt.BitWidth() >= 8 {
-				out := gatherFixedWidth(chunks, indices, dt)
+				out := gatherFixedWidth(rb.allocator, chunks, indices, dt)
 				defer out.Release()
 				return arrow.NewChunked(out.DataType(), []arrow.Array{out}), nil
 			}
 			// Booleans are bit-packed. Use the ordinary appender below.
 			goto appendRows
 		}
-		out := builder.NewArray()
+		out := finishColumn(builder)
 		defer out.Release()
 		return arrow.NewChunked(out.DataType(), []arrow.Array{out}), nil
 	}
@@ -191,19 +202,19 @@ appendRows:
 			return nil, err
 		}
 		written += n
-		if written >= min(batchSize, uint64(math.MaxInt32/2)) {
-			output = append(output, builder.NewArray())
+		if written >= batchSize {
+			output = append(output, finishColumn(builder))
 			written = 0
 		}
 	}
 	if builder.Len() > 0 {
-		output = append(output, builder.NewArray())
+		output = append(output, finishColumn(builder))
 	}
 	return arrow.NewChunked(builder.Type(), output), nil
 }
 
 // gatherFixedWidth copies selected elements directly from their source chunks.
-func gatherFixedWidth(chunks []arrow.Array, indices []rowIndex, dt arrow.FixedWidthDataType) arrow.Array {
+func gatherFixedWidth(allocator memory.Allocator, chunks []arrow.Array, indices []rowIndex, dt arrow.FixedWidthDataType) arrow.Array {
 	width := dt.BitWidth() / 8
 	sources := make([][]byte, len(chunks))
 	nullable := false
@@ -213,14 +224,14 @@ func gatherFixedWidth(chunks []arrow.Array, indices []rowIndex, dt arrow.FixedWi
 		}
 		nullable = nullable || c.NullN() != 0
 	}
-	values := memory.NewResizableBuffer(memory.DefaultAllocator)
+	values := memory.NewResizableBuffer(allocator)
 	defer values.Release()
 	values.Resize(len(indices) * width)
 	dest := values.Bytes()
 	var valid *memory.Buffer
 	nulls := 0
 	if nullable {
-		valid = memory.NewResizableBuffer(memory.DefaultAllocator)
+		valid = memory.NewResizableBuffer(allocator)
 		defer valid.Release()
 		valid.Resize((len(indices) + 7) / 8)
 		clear(valid.Bytes())

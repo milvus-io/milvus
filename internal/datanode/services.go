@@ -244,6 +244,7 @@ func (node *DataNode) compactionV2(ctx context.Context, req *datapb.CompactionPl
 	if err != nil {
 		return merr.Status(err), err
 	}
+	compactionParams.TaskMemoryBytes = resource.Memory
 	cm, err := node.storageFactory.NewChunkManager(node.ctx, compactionParams.StorageConfig)
 	if err != nil {
 		mlog.Error(context.TODO(), "create chunk manager failed",

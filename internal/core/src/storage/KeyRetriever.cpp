@@ -4,8 +4,10 @@
 #include <cstring>
 #include <exception>
 #include <mutex>
+#include <new>
 
 #include "arrow/io/caching.h"
+#include "arrow/result.h"
 #include "arrow/status.h"
 #include "common/EasyAssert.h"
 #include "fmt/format.h"
@@ -74,46 +76,59 @@ KeyRetriever::KeyRetriever(const CPluginContext* context) {
 
 std::string
 KeyRetriever::GetKey(const std::string& key_metadata) {
-    // Parquet C++ catches only ParquetStatusException / ParquetException inside
-    // async reader tasks; throwing SegcoreError there escapes into Folly's
-    // ThreadPoolExecutor and leaves the Arrow future unresolved.
-    auto context = DecodeKeyMetadata(key_metadata);
-    if (!context) {
-        throw ::parquet::ParquetStatusException(
-            ::arrow::Status::Invalid("invalid encryption metadata")
-                .WithDetail(std::make_shared<
-                            milvus_storage::ExtendStatusDetail>(
-                    milvus_storage::ExtendStatusCode::PackedFileCorrupted)));
-    }
-    auto plugin = PluginLoader::GetInstance().getCipherPlugin();
-    if (!plugin) {
-        throw ::parquet::ParquetStatusException(
-            ::arrow::Status::Invalid("cipher plugin not found"));
-    }
-    if (has_keyset_ && context->ez_id != bound_ez_id_) {
-        throw ::parquet::ParquetStatusException(
-            ::arrow::Status::Invalid(
-                fmt::format("file encryption zone {} does not match bound "
-                            "keyset zone {}",
-                            context->ez_id,
-                            bound_ez_id_))
+    // Async Parquet readers catch ParquetException. Translate failures here,
+    // before control returns to the storage executor.
+    auto retrieve = [&]() -> ::arrow::Result<std::string> {
+        auto context = DecodeKeyMetadata(key_metadata);
+        if (!context) {
+            return ::arrow::Status::Invalid("invalid encryption metadata")
                 .WithDetail(
                     std::make_shared<milvus_storage::ExtendStatusDetail>(
-                        milvus_storage::ExtendStatusCode::PackedInvalidArgs)));
-    }
-    auto decryptor =
-        has_keyset_ ? plugin->GetDecryptorForKeyset(context->ez_id,
+                        milvus_storage::ExtendStatusCode::PackedFileCorrupted));
+        }
+        if (has_keyset_ && context->ez_id != bound_ez_id_) {
+            return ::arrow::Status::Invalid(
+                       fmt::format(
+                           "file encryption zone {} does not match bound "
+                           "keyset zone {}",
+                           context->ez_id,
+                           bound_ez_id_))
+                .WithDetail(
+                    std::make_shared<milvus_storage::ExtendStatusDetail>(
+                        milvus_storage::ExtendStatusCode::PackedInvalidArgs));
+        }
+        try {
+            auto plugin = PluginLoader::GetInstance().getCipherPlugin();
+            if (!plugin) {
+                return ::arrow::Status::NotImplemented(
+                    "cipher plugin not found");
+            }
+            auto decryptor =
+                has_keyset_
+                    ? plugin->GetDecryptorForKeyset(context->ez_id,
                                                     context->collection_id,
                                                     bound_keyset_,
                                                     std::string(context->key))
                     : plugin->GetDecryptor(context->ez_id,
                                            context->collection_id,
                                            std::string(context->key));
-    if (!decryptor) {
-        throw ::parquet::ParquetStatusException(::arrow::Status::NotImplemented(
-            "cipher plugin returned no decryptor"));
-    }
-    return decryptor->GetKey();
+            if (!decryptor) {
+                return ::arrow::Status::NotImplemented(
+                    "cipher plugin returned no decryptor");
+            }
+            return decryptor->GetKey();
+        } catch (const ::parquet::ParquetStatusException& e) {
+            return e.status();
+        } catch (const std::bad_alloc&) {
+            return ::arrow::Status::OutOfMemory("retrieving decryption key");
+        } catch (...) {
+            // Plugin messages can contain key material.
+            return ::arrow::Status::IOError(
+                "cipher plugin failed to retrieve key");
+        }
+    };
+    PARQUET_ASSIGN_OR_THROW(auto key, retrieve());
+    return key;
 }
 
 parquet::ReaderProperties

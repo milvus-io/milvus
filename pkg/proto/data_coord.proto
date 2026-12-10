@@ -929,6 +929,8 @@ message CompactionPlan {
   // The requesting DataCoord can commit schema-bump manifest deltas. Absent
   // or false preserves the legacy worker-produced complete manifest response.
   bool enable_manifest_delta = 32;
+  // Streaming buffer basis before admission floors. max_size still controls segment rollover.
+  int64 read_basis_bytes = 33;
 }
 
 // ManifestColumnGroupFile is one loon/parquet file belonging to a column
@@ -1190,6 +1192,7 @@ message PreImportRequest {
   int64 task_slot = 11;
   repeated common.KeyValuePair plugin_context = 12;
   internal.SnapshotImportL0Source snapshot_l0_source = 13;
+  int64 read_basis_bytes = 14; // Before applying the scheduler memory floor.
 }
 
 message IDRange {
@@ -1223,6 +1226,7 @@ message ImportRequest {
   bool use_loon_ffi = 17;
   plan.Expr rls_check_predicate = 18;
   internal.SnapshotImportL0Source snapshot_l0_source = 19;
+  int64 read_basis_bytes = 20; // Before applying the scheduler memory floor.
 }
 
 message QueryPreImportRequest {
@@ -1635,6 +1639,7 @@ message PreImportTask {
   repeated ImportFileStats file_stats = 10;
   string created_time = 11;
   string complete_time = 12;
+  int64 segment_target_bytes = 13; // Frozen by DataCoord for scheduling and retries.
 }
 
 // ImportV3FileStats is the Import V3 count-only preimport per-file stat. Unlike
@@ -1649,6 +1654,8 @@ message ImportV3FileStats {
   // (dictionary/RLE under-count), the JSON/CSV scan path a real decoded size.
   // It must not be used for quota or memory budgets.
   int64 total_memory_size = 4;
+  // Present only when a full scan measured decoded input for admission.
+  int64 decoded_bytes = 5;
 }
 
 // PreImportTaskV3 is the Import V3 count-only preimport control record. It is
@@ -1665,6 +1672,7 @@ message PreImportTaskV3 {
   repeated ImportV3FileStats file_stats = 7;
   string created_time = 8;
   string complete_time = 9;
+  int64 segment_target_bytes = 10; // Frozen by DataCoord for scheduling and retries.
 }
 
 message QueryPreImportV3Request {
@@ -1693,6 +1701,7 @@ message ImportTaskV2 {
   repeated int64 sorted_segmentIDs = 10;
   string created_time = 11;
   ImportTaskSourceV2 source = 12;
+  int64 segment_target_bytes = 13; // Frozen by DataCoord for scheduling and retries.
 }
 
 // V3 tasks intentionally keep run_id on the task rather than introducing a
@@ -1718,6 +1727,9 @@ message ReshardTask {
   // ImportTaskV2 complete_time. Mirrors V2's per-task complete_time so
   // GetImportProgress can fill each source file's detail.
   string complete_time = 11;
+  // Output target chosen by the originating collection.
+  int64 segment_target_bytes = 12;
+  int64 decoded_bytes = 13; // Zero if any source has only a packing size.
 }
 
 // ImportTaskV3 persists only the per-segment ownership that Planning recovery
@@ -1745,6 +1757,8 @@ message ImportTaskV3 {
   // Segments this task used to own and no longer references (the superseded
   // segment of a retried run). The next dispatch drops them and clears the list.
   repeated int64 old_segment_ids = 16;
+  // Includes the row cap applied when packing this segment.
+  int64 segment_target_bytes = 17;
 }
 
 message ReshardTaskRequest {
@@ -1755,6 +1769,7 @@ message ReshardTaskRequest {
   index.StorageConfig storage_config = 5;
   repeated common.KeyValuePair plugin_context = 6;
   importv3.ReshardTaskPlan plan = 7;
+  int64 read_basis_bytes = 8; // Before applying the scheduler memory floor.
 }
 
 message ImportTaskV3Request {
@@ -1767,6 +1782,7 @@ message ImportTaskV3Request {
   index.StorageConfig storage_config = 7;
   repeated common.KeyValuePair plugin_context = 8;
   importv3.ImportTaskPlan plan = 9;
+  int64 read_basis_bytes = 10; // Before applying the scheduler memory floor.
 }
 
 // ImportTaskV3Result is the result of one ImportTaskV3 run: the single segment

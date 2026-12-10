@@ -37,6 +37,28 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+func TestPackedDeltalogFieldNames(t *testing.T) {
+	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: t.TempDir()}
+	path := cfg.RootPath + "/delta.parquet"
+	writer, err := NewDeltalogWriter(t.Context(), 1, 2, 3, 4, schemapb.DataType_Int64, path,
+		WithVersion(StorageV2), WithStorageConfig(cfg))
+	require.NoError(t, err)
+	record, _, _, err := BuildDeleteRecord([]PrimaryKey{NewInt64PrimaryKey(42)}, []Timestamp{100})
+	require.NoError(t, err)
+	defer record.Release()
+	require.NoError(t, writer.Write(record))
+	require.NoError(t, writer.Close())
+
+	// Inspect the physical names directly. The packed reader also accepts older unnamed columns.
+	reader, err := file.OpenParquetFile(path, false)
+	require.NoError(t, err)
+	defer reader.Close()
+	schema := reader.MetaData().Schema
+	require.Equal(t, 2, schema.NumColumns())
+	require.Equal(t, "0", schema.Column(0).Name())
+	require.Equal(t, "1", schema.Column(1).Name())
+}
+
 func TestPackedRecordBatchWriterFieldLogicalSizes(t *testing.T) {
 	// The target writes only name and TEXT. The reader also carries an anchor
 	// and has a different column order. Both target fields share a column group.

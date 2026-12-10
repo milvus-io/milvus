@@ -39,7 +39,6 @@
 #include "storage/PluginLoader.h"
 #include "storage/Types.h"
 #include "storage/Util.h"
-#include "storage/loon_ffi/property_singleton.h"
 #include "storage/loon_ffi/util.h"
 
 namespace milvus::indexbuilder {
@@ -142,8 +141,7 @@ ConfigureManifestContext(
                                      info.external_source(),
                                      info.external_spec());
     }
-    storage::LoonFFIPropertiesSingleton::GetInstance()
-        .ApplyIndexBuildReadWindow(*properties);
+    SetReadBatchBytes(*properties, info.read_batch_bytes());
     context.set_loon_ffi_properties(std::move(properties));
 
     const auto is_milvus_table =
@@ -418,6 +416,7 @@ AdaptBuildIndexInfo(const proto::indexcgo::BuildIndexInfo& info,
         // job does not set it. The session derives the missing prefix from the
         // rows it decodes.
         .expected_rows = info.num_rows(),
+        .read_batch_bytes = info.read_batch_bytes(),
         .staging_parent = staging_parent,
         .output = std::move(output),
         .json_path = json_path,

@@ -164,10 +164,10 @@ func (it *indexBuildTask) GetTaskResource() taskcommon.Resource {
 				bound := taskresource.EstimateFieldSize(segment, nil, fieldID)
 				return taskresource.FMIndex(EstimateFMIndexBuildPeakBytes(bound, segment.GetNumOfRows(), indexParams)), false
 			}
-			return taskresource.Index(taskresource.EstimateSegmentSize(segment, nil), false), false
+			return taskresource.UnresolvedIndex(taskresource.EstimateSegmentSize(segment, nil)), false
 		}
 		if indexType == "" || indexType == meta.InvalidIndexType {
-			return taskresource.Index(taskresource.EstimateSegmentSize(segment, coll.Schema), false), false
+			return taskresource.UnresolvedIndex(taskresource.EstimateSegmentSize(segment, coll.Schema)), false
 		}
 		isVectorIndex := vecindexmgr.GetVecIndexMgrInstance().IsVecIndex(indexType)
 		fieldID := it.indexMeta.GetFieldIDByIndexID(it.CollectionID, it.IndexID)
@@ -935,6 +935,7 @@ func (it *indexBuildTask) prepareJobRequest(ctx context.Context, segment *meta.S
 		TaskSlot:                  it.taskSlot,
 		LackBinlogRows:            segIndex.NumRows - totalRows,
 		InsertLogs:                segment.GetBinlogs(),
+		ReadBasisBytes:            taskresource.EstimateFieldSize(segment, schema, fieldID),
 		Manifest:                  segment.GetManifestPath(),
 		ExternalSource:            schema.GetExternalSource(),
 		ExternalSpec:              schema.GetExternalSpec(),

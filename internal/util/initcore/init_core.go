@@ -585,13 +585,6 @@ func InitDiskFileWriterConfig(params *paramtable.ComponentParam) error {
 // narrowed to int32 (e.g. 4294967296 -> 0, silently disabling the pool).
 const maxStorageReaderThreadPoolSize = 1024
 
-// maxIndexBuildReadWindowBytes mirrors the limit enforced by
-// InitIndexBuildReadWindow in storage_c.cpp (milvus-storage validates
-// reader.record_batch_max_size in [1, 4GB]). It is duplicated here so both
-// values can be checked before either one is applied; the C side stays
-// authoritative for callers that bypass this function.
-const maxIndexBuildReadWindowBytes = 4 << 30
-
 // loonReaderConfigMu serializes InitLoonReaderConfig. Config-event handlers
 // run inline on the updating goroutine and the dispatcher gives no ordering
 // guarantee across concurrent updates, so two writers (say 16 then 8) could
@@ -603,18 +596,7 @@ const maxIndexBuildReadWindowBytes = 4 << 30
 // and installs them last.
 var loonReaderConfigMu sync.Mutex
 
-// InitLoonReaderConfig applies the milvus-storage (loon) reader concurrency
-// settings: the global reader thread pool size (chunk/file-level read
-// fan-out) and the index-build read window (how many bytes one prefetch
-// round may span, which bounds how many row groups download in parallel per
-// round). -1 resolves both from the hardware on a DataNode, see
-// ResolveLoonReaderThreadPoolSize and ResolveIndexBuildReadWindowBytes; 0 is
-// the pre-existing sequential behavior.
-//
-// Both values are validated before either is applied. Resizing the global
-// reader pool is not revertible through config (it cannot be destroyed at
-// runtime), so applying it and only then rejecting the window would leave a
-// hot-reload half-applied with nothing but a generic failure log to show it.
+// InitLoonReaderConfig configures only the process-wide storage reader pool.
 func InitLoonReaderConfig(params *paramtable.ComponentParam) error {
 	loonReaderConfigMu.Lock()
 	defer loonReaderConfigMu.Unlock()
@@ -623,16 +605,8 @@ func InitLoonReaderConfig(params *paramtable.ComponentParam) error {
 	if err != nil {
 		return err
 	}
-	window, err := ResolveIndexBuildReadWindowBytes(params)
-	if err != nil {
-		return err
-	}
 	status := C.InitLoonReaderThreadPool(C.int32_t(poolSize))
-	if err := HandleCStatus(&status, "InitLoonReaderThreadPool failed"); err != nil {
-		return err
-	}
-	status = C.InitIndexBuildReadWindow(C.int64_t(window))
-	return HandleCStatus(&status, "InitIndexBuildReadWindow failed")
+	return HandleCStatus(&status, "InitLoonReaderThreadPool failed")
 }
 
 // EffectiveLoonReaderThreadPoolSize returns the pool size actually in effect,

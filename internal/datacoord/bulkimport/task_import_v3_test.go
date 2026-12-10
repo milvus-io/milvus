@@ -222,8 +222,9 @@ func TestImportTaskV3CreateTaskOnWorkerCreatesSegmentBeforeRunning(t *testing.T)
 	task := NewImportTaskV3(&datapb.ImportTaskV3{
 		JobId: 1, TaskId: 10, CollectionId: 2, State: datapb.ImportTaskStateV2_Pending,
 		RunId: 1, NodeId: meta.NullNodeID, SegmentId: 100, PartitionId: 3, Vchannel: "v0",
-		LogRange: &datapb.IDRange{Begin: 1000, End: 2000},
-		Rows:     5, Fragments: []*importv3pb.FragmentRef{{Path: "f0", Rows: 5}},
+		LogRange:           &datapb.IDRange{Begin: 1000, End: 2000},
+		SegmentTargetBytes: 128 << 20,
+		Rows:               5, Fragments: []*importv3pb.FragmentRef{{Path: "f0", Rows: 5, LogicalBytes: 1024}},
 	}, importMeta, mt, alloc)
 
 	importMeta.EXPECT().GetJob(mock.Anything, int64(1)).Return(job).Maybe()
@@ -238,7 +239,9 @@ func TestImportTaskV3CreateTaskOnWorkerCreatesSegmentBeforeRunning(t *testing.T)
 		}
 		return nil
 	}).Once()
-	cluster.EXPECT().CreateImportV3(int64(7), mock.Anything, int64(2), mock.Anything).Return(nil).Once()
+	cluster.EXPECT().CreateImportV3(int64(7), mock.MatchedBy(func(req *datapb.ImportTaskV3Request) bool {
+		return req.GetReadBasisBytes() == 1024
+	}), int64(2), mock.Anything).Return(nil).Once()
 
 	task.CreateTaskOnWorker(7, cluster, task.GetTaskResource())
 

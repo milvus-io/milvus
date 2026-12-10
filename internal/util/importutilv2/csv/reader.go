@@ -115,7 +115,7 @@ func (r *reader) Read() (*storage.InsertData, error) {
 		cnt++
 		if cnt >= r.count {
 			cnt = 0
-			if insertData.GetMemorySize() >= r.bufferSize {
+			if common.ReadBatchFull(r.schema, insertData, r.bufferSize) {
 				break
 			}
 		}

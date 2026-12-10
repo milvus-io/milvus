@@ -25,21 +25,16 @@ type reshardRunCounters struct {
 	logicalBytes int64 // sum of published descriptor.LogicalBytes (normalized decoded bytes)
 	writtenBytes int64 // sum of the packed writer's uncompressed output, reported
 	// alongside logicalBytes so the run log keeps both sides of the packing metric
-	spillRanges   int
-	spillBytes    int64
 	sortReadCost  time.Duration
 	sortCost      time.Duration
 	sortWriteCost time.Duration
-	// readWait and routeCost measure source waits and routing including cut/spill.
-	readWait     time.Duration
-	routeCost    time.Duration
-	runWall      time.Duration
-	peakResident int64
+	// readWait and routeCost measure source waits and routing including cut.
+	readWait  time.Duration
+	routeCost time.Duration
+	runWall   time.Duration
 }
 
-// collectOutcomes folds the seq-ordered fragment outcomes into the manifest and
-// the run counters. Collected in sequence order, which is the routing order the
-// synchronous pipeline appended to the manifest in.
+// Publish in dispatch order even when uploads finish out of order.
 func (r *reshardPlanExecutor) collectOutcomes() {
 	for _, outcome := range r.writer.outcomes() {
 		r.manifest.Fragments = append(r.manifest.Fragments, outcome.descriptor)
@@ -61,7 +56,6 @@ func (r *reshardPlanExecutor) observeRunMetrics() {
 		Rows:         r.counters.rows,
 		LogicalBytes: r.counters.logicalBytes,
 		WrittenBytes: r.counters.writtenBytes,
-		SpillBytes:   r.counters.spillBytes,
 		ReadWait:     r.counters.readWait,
 		RouteCost:    r.counters.routeCost,
 		FlushWall:    r.writer.flushWallDuration(),
@@ -84,24 +78,18 @@ func (r *reshardPlanExecutor) logSummary() {
 		mlog.Int64("taskID", r.req.GetTaskId()),
 		mlog.Int64("runID", r.req.GetRunId()),
 		mlog.Int64("slot", r.slot),
-		mlog.Int64("memoryBudget", r.memory.budget),
-		mlog.Int64("fragmentTarget", r.fragment.target),
-		mlog.Int64("effectiveFragmentInput", r.fragment.sortInput),
-		mlog.Int64("residentBudget", r.memory.residentBudget),
-		mlog.Int("buckets", r.buckets.len()),
+		mlog.Int64("memoryBudget", r.memoryBudget),
+		mlog.Int64("readBasisBytes", r.basis),
+		mlog.Int64("writeBufferBytes", r.write.bufferSize),
+		mlog.Int("buckets", len(r.buckets)),
 		mlog.Int("sources", len(r.plan.GetFiles())),
 		mlog.Int("fragments", r.counters.fragments),
 		mlog.Int64("rows", r.counters.rows),
 		mlog.Int64("logicalBytes", r.counters.logicalBytes),
 		mlog.Int64("writtenUncompressedBytes", r.counters.writtenBytes),
-		mlog.Int("spillRanges", r.counters.spillRanges),
-		mlog.Int("spillStreams", r.spillMgr.Streams()),
-		mlog.Int("spillFiles", r.spillMgr.Files()),
-		mlog.Int64("spillBytes", r.counters.spillBytes),
-		mlog.Int64("peakResidentBytes", r.counters.peakResident),
 		mlog.Duration("runWall", r.counters.runWall),
 		// Routing side: readWait is time starved by the prepare stage, routeCost
-		// covers hashing and flush/spill triggers.
+		// covers hashing and flush triggers.
 		mlog.Duration("readWait", r.counters.readWait),
 		mlog.Duration("routeCost", r.counters.routeCost),
 		mlog.Duration("flushWall", r.writer.flushWallDuration()),

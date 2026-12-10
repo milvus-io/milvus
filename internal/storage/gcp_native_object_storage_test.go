@@ -67,6 +67,28 @@ func TestGcpNativeObjectStorageCopyObjectCrossBucketUsesSeparateBuckets(t *testi
 	assert.True(t, runCalled)
 }
 
+func TestGcpNativeObjectRange(t *testing.T) {
+	bucket := mockey.Mock((*cstorage.BucketHandle).Attrs).Return(nil, errors.New("unexpected bucket lookup")).Build()
+	defer bucket.UnPatch()
+	attrs := mockey.Mock((*cstorage.ObjectHandle).Attrs).Return(nil, errors.New("unexpected object lookup")).Build()
+	defer attrs.UnPatch()
+	stop := errors.New("stop at range request")
+	var ranges [][2]int64
+	get := mockey.Mock((*cstorage.ObjectHandle).NewRangeReader).To(func(_ *cstorage.ObjectHandle, _ context.Context, off, length int64) (*cstorage.Reader, error) {
+		ranges = append(ranges, [2]int64{off, length})
+		return nil, stop
+	}).Build()
+	defer get.UnPatch()
+	gcs := &GcpNativeObjectStorage{client: &cstorage.Client{}}
+	for _, span := range [][2]int64{{0, 16}, {16, 32}, {4, 0}, {0, 0}} {
+		_, err := gcs.GetObject(t.Context(), "bucket", "object", span[0], span[1])
+		require.Error(t, err)
+	}
+	require.Equal(t, [][2]int64{{0, 16}, {16, 32}, {4, -1}, {0, -1}}, ranges)
+	require.Zero(t, bucket.Times())
+	require.Zero(t, attrs.Times())
+}
+
 func TestGcpCopyReturnsSizeWithoutStat(t *testing.T) {
 	for _, tc := range []struct {
 		name      string

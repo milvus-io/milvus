@@ -219,7 +219,9 @@ func TestBuildRecordFloatVectorBuilderGrowthIsAmortized(t *testing.T) {
 			builder := array.NewRecordBuilder(allocator, arrowSchema)
 			defer builder.Release()
 
-			for i := 0; i < chunkCount; i++ {
+			require.NoError(t, BuildRecord(builder, insertData, schema))
+			assert.Zero(t, allocator.reallocations, "the initial payload size is known")
+			for i := 1; i < chunkCount; i++ {
 				require.NoError(t, BuildRecord(builder, insertData, schema))
 			}
 

@@ -208,7 +208,12 @@ TEST_F(StorageV2BuildSessionOrderTest, VectorAndOptionalFieldKeepRowIds) {
                             {{index::METRIC_TYPE, "L2"},
                              {knowhere::indexparam::M, 16},
                              {knowhere::indexparam::EFCONSTRUCTION, 96},
+                             {knowhere::meta::RETRIEVE_FRIENDLY, true},
+                             {"refine_quant_type", "NONE"},
                              {"mv_build_minimum_category_size", 128}});
+    // Read at most one binlog per round, then verify the original vectors
+    // and the optional field still agree on row IDs across the boundary.
+    prepared.request.read_batch_bytes = rows / 2 * dim * sizeof(float);
     // Prepare serializes ordinary index params as strings. Optional-field
     // metadata is a typed config value, as produced by AdaptOptionalFields.
     prepared.request.params[PARTITION_KEY_ISOLATION_KEY] = true;

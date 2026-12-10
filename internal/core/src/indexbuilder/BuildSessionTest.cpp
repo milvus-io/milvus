@@ -27,6 +27,7 @@
 #include <variant>
 #include <vector>
 
+#include "arrow/api.h"
 #include "common/Array.h"
 #include "index/Families.h"
 #include "index/Meta.h"
@@ -382,6 +383,91 @@ TEST_F(BuildSessionTest, TextFieldUsesTextFamilyAndSchemaAnalyzer) {
         EXPECT_TRUE(compound[0]);
         EXPECT_EQ(compound[1], std::string(tokenizer) == "standard");
         EXPECT_FALSE(compound[2]);
+    }
+}
+
+TEST_F(BuildSessionTest, SortedStringsAreConsumedBeforeBuildAdmission) {
+    for (int64_t expected : {2, 3, 4}) {
+        SCOPED_TRACE(expected);
+        auto info = BuildInfo(schemapb::DataType::VarChar,
+                              index::INVERTED_INDEX_TYPE,
+                              expected,
+                              3);
+        info.mutable_field_schema()->set_nullable(true);
+        auto* analyzer = info.mutable_field_schema()->add_type_params();
+        analyzer->set_key("enable_analyzer");
+        analyzer->set_value("true");
+        auto* length = info.mutable_field_schema()->add_type_params();
+        length->set_key("max_length");
+        length->set_value("128");
+        auto* match = info.add_index_params();
+        match->set_key("is_text_match");
+        match->set_value("true");
+        // A real output path is required for V1 metadata, but must not be read.
+        info.add_insert_files(InsertPath());
+        auto prepared = AdaptBuildIndexInfo(info, BuildPurpose::ScalarIndex);
+        ASSERT_EQ(prepared.request.family, index::families::kText);
+        BuildSession session(std::move(prepared.request),
+                             prepared.file_manager_context);
+        std::weak_ptr<arrow::Buffer> input;
+        {
+            arrow::StringBuilder builder;
+            ASSERT_TRUE(builder.Append("discard").ok());
+            ASSERT_TRUE(builder.Append("alpha").ok());
+            ASSERT_TRUE(builder.AppendNull().ok());
+            ASSERT_TRUE(builder.Append("beta").ok());
+            std::shared_ptr<arrow::Array> values;
+            ASSERT_TRUE(builder.Finish(&values).ok());
+            auto schema =
+                arrow::schema({arrow::field("values", arrow::utf8())});
+            input = values->data()->buffers[2];
+            auto table = arrow::Table::Make(schema, {values->Slice(1)});
+            arrow::TableBatchReader reader(*table);
+            reader.set_chunksize(2);
+            if (expected != 3) {
+                EXPECT_ANY_THROW(session.LoadTextData(reader));
+                EXPECT_ANY_THROW(session.Build());
+                continue;
+            }
+            ASSERT_NO_THROW(session.LoadTextData(reader));
+            EXPECT_ANY_THROW(session.LoadTextData(reader));
+        }
+        EXPECT_TRUE(input.expired());
+        ASSERT_TRUE(session.TryReserveBuild());
+        ASSERT_NO_THROW(session.Build());
+        const auto stats = session.Publish();
+        ASSERT_EQ(stats.Files().size(), 1);
+        const auto& artifact = stats.Files().front();
+        segcore::TextMatchIndexLoadInfo load_info{false,
+                                                  info.segmentid(),
+                                                  info.field_schema().fieldid(),
+                                                  "{}",
+                                                  artifact.file_size,
+                                                  info.num_rows(),
+                                                  "disable",
+                                                  ""};
+        segcore::TextMatchIndexLoader loader(
+            load_info,
+            prepared.file_manager_context,
+            {{index::INDEX_FILES, std::vector<std::string>{artifact.file_name}},
+             {INDEX_NUM_ROWS_KEY, info.num_rows()}});
+        auto reader = loader.CreateIndex(nullptr)->CreateReader(nullptr);
+        ASSERT_EQ(reader->Count(), 3);
+        const auto& text =
+            dynamic_cast<const index::ITextMatchReader&>(*reader);
+        const auto alpha = text.MatchQuery("alpha", 1);
+        const auto beta = text.MatchQuery("beta", 1);
+        const auto nulls =
+            dynamic_cast<const index::INullReader&>(*reader).IsNull();
+        ASSERT_EQ(alpha.size(), 3);
+        ASSERT_EQ(beta.size(), 3);
+        ASSERT_EQ(nulls.size(), 3);
+        EXPECT_EQ(alpha.count(), 1);
+        EXPECT_TRUE(alpha[0]);
+        EXPECT_EQ(nulls.count(), 1);
+        EXPECT_TRUE(nulls[1]);
+        EXPECT_EQ(beta.count(), 1);
+        EXPECT_TRUE(beta[2]);
     }
 }
 

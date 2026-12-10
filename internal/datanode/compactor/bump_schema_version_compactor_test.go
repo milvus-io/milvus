@@ -37,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/compaction"
+	"github.com/milvus-io/milvus/internal/datanode/util"
 	"github.com/milvus-io/milvus/internal/mocks/flushcommon/mock_util"
 	mock_storage "github.com/milvus-io/milvus/internal/mocks/mock_storage"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -1336,8 +1337,7 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestFullRewriteRebuildsTextStats(
 func (s *BumpSchemaVersionCompactionTaskSuite) TestFullRewriteFillsMissingNullableTextAsBinary() {
 	const newTextFieldID = int64(104)
 	// Target schema gains a nullable TEXT field absent from the source segment.
-	// enable_match is intentionally omitted so createTextIndex skips it and the test
-	// exercises only the record-write path where the panic occurred.
+	// Leave match disabled to isolate the write path.
 	s.task.plan.Schema.Fields = append(s.task.plan.Schema.Fields, &schemapb.FieldSchema{
 		FieldID:  newTextFieldID,
 		Name:     "note",
@@ -1435,14 +1435,7 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestFullRewriteMaterializesAbsent
 	}
 }
 
-// TestFullRewriteMergesLOBRefsBeforeBuildingTextIndex guards the ordering fixed for
-// liliu-z's review. createTextIndex reads the TEXT column through the output segment's
-// manifest, so applyLOBCompaction -- which merges the carried source LOB file references
-// into that manifest -- must run BEFORE createTextIndex. Otherwise the text-match index
-// for an out-of-line (>=64KB) TEXT field is built against a manifest that does not yet
-// list the LOB files, silently missing that data. Mirrors sort/mix. We stamp the manifest
-// on LOB apply and assert createTextIndex observes the stamped (LOB-merged) manifest; the
-// old order (createTextIndex first) fails this assertion.
+// Stamp the manifest when the source LOBs become visible to the index reader.
 func (s *BumpSchemaVersionCompactionTaskSuite) TestFullRewriteMergesLOBRefsBeforeBuildingTextIndex() {
 	s.prepareBumpSchemaVersionCompactionWithDroppedField()
 
@@ -1455,10 +1448,8 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestFullRewriteMergesLOBRefsBefor
 	defer applyPatch.UnPatch()
 
 	var manifestAtTextIndex string
-	textIndexPatch := mockey.Mock(createTextIndex).
-		To(func(_ context.Context, _ storage.ChunkManager, _ *datapb.CompactionPlan, _ compaction.Params,
-			_ int64, _ int64, _ int64, _ int64, _ int64, seg *datapb.CompactionSegment,
-		) (map[int64]*datapb.TextIndexStats, error) {
+	textIndexPatch := mockey.Mock((*compactionTextIndexes).build).
+		To(func(_ *compactionTextIndexes, _ context.Context, seg *datapb.CompactionSegment, _ []*schemapb.FieldSchema, _ util.SortedTextColumns) (map[int64]*datapb.TextIndexStats, error) {
 			manifestAtTextIndex = seg.GetManifest()
 			return map[int64]*datapb.TextIndexStats{}, nil
 		}).Build()
@@ -1468,8 +1459,7 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestFullRewriteMergesLOBRefsBefor
 	s.Require().NoError(err)
 	s.Require().NotNil(result)
 	s.Contains(manifestAtTextIndex, lobStamp,
-		"applyLOBCompaction must run before createTextIndex so the text-match index is built "+
-			"against a manifest that already references the carried LOB files")
+		"text indexing requires the manifest containing the reused LOB files")
 }
 
 func (s *BumpSchemaVersionCompactionTaskSuite) TestSelectFullRewriteRecordDropsDeletedAndExpiredRows() {

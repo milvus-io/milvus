@@ -59,19 +59,19 @@ const (
 )
 
 type rwOptions struct {
-	version             int64
-	op                  rwOp
-	bufferSize          int64
-	parallelChunkRead   ParallelChunkRead
-	downloader          downloaderFn
-	uploader            uploaderFn
-	multiPartUploadSize int64
-	columnGroups        []storagecommon.ColumnGroup
-	collectionID        int64
-	storageConfig       *indexpb.StorageConfig
-	neededFields        typeutil.Set[int64]
-	useLoonFFI          bool
-	pluginContext       *indexcgopb.StoragePluginContext
+	version              int64
+	op                   rwOp
+	bufferSize           int64
+	chunkReadConcurrency int
+	downloader           downloaderFn
+	uploader             uploaderFn
+	multiPartUploadSize  int64
+	columnGroups         []storagecommon.ColumnGroup
+	collectionID         int64
+	storageConfig        *indexpb.StorageConfig
+	neededFields         typeutil.Set[int64]
+	useLoonFFI           bool
+	pluginContext        *indexcgopb.StoragePluginContext
 	// pluginContextSet distinguishes an explicit plaintext source from
 	// destination-schema fallback.
 	pluginContextSet  bool
@@ -140,35 +140,13 @@ func WithBufferSize(bufferSize int64) RwOption {
 	}
 }
 
-// ParallelChunkRead configures WithParallelChunkRead.
-type ParallelChunkRead struct {
-	// Concurrency is how many chunks are read at once. <= 1 keeps the serial
-	// reader, with the buffer size of WithBufferSize, exactly as without this
-	// option.
-	Concurrency int
-	// BufferSize is the size of one read round of a chunk. It applies only to
-	// the parallel reader. <= 0 means packed.DefaultReadBufferSize: the packed
-	// reader treats a non-positive size as unlimited, which would make one
-	// round the whole chunk.
-	BufferSize int64
-}
-
-// WithParallelChunkRead makes a StorageV2/V3 binlog reader read up to
-// Concurrency chunks at once, still delivering records in order.
-//
-// Memory, on top of what the caller keeps:
-//   - Decoded records: the reader does not wait for the caller, so up to the
-//     whole input may be decoded before the first record is consumed. Use this
-//     option only when the caller materializes its input anyway, such as a sort.
-//   - Raw file bytes: each in-flight chunk holds one read round, at most
-//     BufferSize, until the round is replaced or the chunk is closed. The total
-//     is up to Concurrency * BufferSize, and never more than the raw input.
-//
-// Only the binlog reader of NewBinlogRecordReader uses this option. Readers of
-// StorageV1 data and manifest readers ignore it, including its BufferSize.
-func WithParallelChunkRead(p ParallelChunkRead) RwOption {
+// WithParallelChunkRead reads packed chunks concurrently in source order.
+// Workers share WithBufferSize and hand off one whole chunk each. Only
+// materializing callers such as Sort can retain an indivisible chunk.
+// Manifest and V1 readers ignore this option.
+func WithParallelChunkRead(concurrency int) RwOption {
 	return func(options *rwOptions) {
-		options.parallelChunkRead = p
+		options.chunkReadConcurrency = concurrency
 	}
 }
 
@@ -875,7 +853,7 @@ func NewDeltalogWriter(
 			},
 		}
 		bucketName := rwOptions.storageConfig.BucketName
-		return NewPackedRecordWriter(bucketName, []string{path}, schema,
+		return NewPackedRecordWriterWithFieldIDNames(bucketName, []string{path}, schema,
 			rwOptions.bufferSize, rwOptions.multiPartUploadSize,
 			[]storagecommon.ColumnGroup{{GroupID: 0, Columns: []int{0, 1}, Fields: []int64{0, common.TimeStampField}}},
 			rwOptions.storageConfig, nil)

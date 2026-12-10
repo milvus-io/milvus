@@ -32,6 +32,16 @@ import (
 
 type zstdCodec struct{}
 
+// Parquet calls EncodeLevel once per page. Reuse the encoder and its history
+// across pages without making concurrent writers wait for each other.
+type pageEncoder struct {
+	*zstd.Encoder
+	level       zstd.EncoderLevel
+	concurrency int
+}
+
+var pageEncoders sync.Pool
+
 type zstdcloser struct {
 	*zstd.Decoder
 }
@@ -99,8 +109,21 @@ func (z zstdCodec) EncodeLevel(dst, src []byte, level int) []byte {
 	if level == compress.DefaultCompressionLevel {
 		compressLevel = zstd.SpeedDefault
 	}
-	enc, _ := zstd.NewWriter(nil, zstd.WithZeroFrames(true), zstd.WithEncoderLevel(compressLevel), zstd.WithEncoderConcurrency(z.getConcurrency()))
-	return enc.EncodeAll(src, dst[:0])
+	concurrency := z.getConcurrency()
+	enc, _ := pageEncoders.Get().(*pageEncoder)
+	if enc == nil || enc.level != compressLevel || enc.concurrency != concurrency {
+		// EncodeAll compresses independent pages. Avoid the extra history
+		// workspace used for streaming, keeping the same Zstd window.
+		writer, err := zstd.NewWriter(nil, zstd.WithZeroFrames(true), zstd.WithEncoderLevel(compressLevel),
+			zstd.WithEncoderConcurrency(concurrency), zstd.WithLowerEncoderMem(true))
+		if err != nil {
+			panic(err)
+		}
+		enc = &pageEncoder{Encoder: writer, level: compressLevel, concurrency: concurrency}
+	}
+	out := enc.EncodeAll(src, dst[:0])
+	pageEncoders.Put(enc)
+	return out
 }
 
 // from zstd.h, ZSTD_COMPRESSBOUND

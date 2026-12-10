@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/datanode/taskcost"
 	"github.com/milvus-io/milvus/internal/util/analyzecgowrapper"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
@@ -168,6 +169,7 @@ func buildAnalyzeInfo(req *workerpb.AnalyzeRequest) *clusteringpb.AnalyzeInfo {
 	}
 
 	return &clusteringpb.AnalyzeInfo{
+		ReadBatchCount:  taskcost.ReadBatchCount(),
 		ClusterID:       req.GetClusterID(),
 		BuildID:         req.GetTaskID(),
 		CollectionID:    req.GetCollectionID(),

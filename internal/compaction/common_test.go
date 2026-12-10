@@ -24,6 +24,7 @@ import (
 	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/apache/arrow/go/v17/arrow/memory"
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
@@ -412,9 +413,7 @@ func (s *CommonSuite) createBaseManifest(basePath string, storageConfig *indexpb
 	return manifestPath
 }
 
-func (s *CommonSuite) TestComposeDeleteFromDeltalogsV2() {
-	ctx := context.Background()
-
+func (s *CommonSuite) localDeltaStorage() *indexpb.StorageConfig {
 	pt := paramtable.Get()
 	pt.Save(pt.CommonCfg.StorageType.Key, "local")
 	dir := s.T().TempDir()
@@ -424,10 +423,16 @@ func (s *CommonSuite) TestComposeDeleteFromDeltalogsV2() {
 		pt.Reset(pt.LocalStorageCfg.Path.Key)
 	})
 
-	storageConfig := &indexpb.StorageConfig{
+	return &indexpb.StorageConfig{
 		RootPath:    dir,
 		StorageType: "local",
 	}
+}
+
+func (s *CommonSuite) TestComposeDeleteFromDeltalogsV2() {
+	ctx := context.Background()
+	storageConfig := s.localDeltaStorage()
+	dir := storageConfig.GetRootPath()
 
 	// Options that match production callers: downloader (for V1 validate) + storageConfig (for V2 ops)
 	options := []storage.RwOption{
@@ -513,5 +518,109 @@ func (s *CommonSuite) TestComposeDeleteFromDeltalogsV2() {
 		segment := &datapb.CompactionSegmentBinlogs{Manifest: manifestPath}
 		_, err := ComposeDeleteFromDeltalogs(ctx, schemapb.DataType_Int64, segment, options...)
 		s.NoError(err)
+	})
+}
+
+func (s *CommonSuite) TestVisitDeleteBatchesMixedVersions() {
+	ctx := context.Background()
+	const pkType = schemapb.DataType_Int64
+	cfg := s.localDeltaStorage()
+	blob := s.createTestDeltaLog(pkType, []int64{10, 20}, []int64{100, 200})
+	legacy := &datapb.CompactionSegmentBinlogs{
+		Deltalogs: []*datapb.FieldBinlog{{
+			Binlogs: []*datapb.Binlog{{LogPath: blob.Key, EntriesNum: 2}},
+		}},
+	}
+	download := storage.WithDownloader(func(_ context.Context, paths []string) ([][]byte, error) {
+		s.Require().Equal([]string{blob.Key}, paths)
+		return [][]byte{blob.Value}, nil
+	})
+	config := storage.WithStorageConfig(cfg)
+	manifestSegment := func(id string, pks, tss []int64) *datapb.CompactionSegmentBinlogs {
+		base := s.createBaseManifest(filepath.Join(cfg.RootPath, "insert_log/1/2", id), cfg)
+		path := filepath.Join(cfg.RootPath, "delta_log/1/2", id, "101")
+		if len(pks) > 0 {
+			s.writeV2DeltaLog(ctx, pkType, pks, tss, path, cfg)
+		}
+		manifest, err := packed.AddDeltaLogsToManifest(base, cfg, []packed.DeltaLogEntry{
+			{Path: path, NumEntries: int64(len(pks))},
+		})
+		s.Require().NoError(err)
+		return &datapb.CompactionSegmentBinlogs{Manifest: manifest}
+	}
+	first := manifestSegment("3", []int64{10, 30}, []int64{101, 300})
+	second := manifestSegment("4", []int64{40, 50}, []int64{400, 500})
+	empty := manifestSegment("5", nil, nil)
+	collect := func(ctx context.Context, segments []*datapb.CompactionSegmentBinlogs, opts ...storage.RwOption) (*storage.DeleteData, error) {
+		data := &storage.DeleteData{}
+		if err := VisitDeleteBatches(ctx, pkType, segments, collectDeletes(data), opts...); err != nil {
+			return nil, err
+		}
+		return data, nil
+	}
+	segments := []*datapb.CompactionSegmentBinlogs{first, legacy, empty, second}
+
+	s.Run("preserves every PK and timestamp across formats", func() {
+		data, err := collect(ctx, segments, config, download)
+		s.Require().NoError(err)
+		s.Require().EqualValues(6, data.RowCount)
+		s.Require().Len(data.Pks, 6)
+		s.Require().Len(data.Tss, 6)
+		type deletion struct {
+			pk int64
+			ts typeutil.Timestamp
+		}
+		got := make([]deletion, len(data.Pks))
+		for i, pk := range data.Pks {
+			got[i] = deletion{pk.GetValue().(int64), data.Tss[i]}
+		}
+		s.ElementsMatch([]deletion{
+			{10, 100}, {10, 101}, {20, 200}, {30, 300}, {40, 400}, {50, 500},
+		}, got)
+	})
+
+	s.Run("skips zero-entry files without opening them", func() {
+		data, err := collect(ctx, []*datapb.CompactionSegmentBinlogs{empty, {}}, config, download)
+		s.Require().NoError(err)
+		s.Zero(data.RowCount)
+		s.Empty(data.Pks)
+		s.Empty(data.Tss)
+	})
+
+	s.Run("V1 failure discards V3 rows", func() {
+		failure := errors.New("legacy download failed")
+		failDownload := storage.WithDownloader(func(context.Context, []string) ([][]byte, error) {
+			return nil, failure
+		})
+		data, err := collect(ctx, segments, config, failDownload)
+		s.ErrorIs(err, failure)
+		s.Nil(data)
+	})
+
+	s.Run("missing V3 file fails the whole batch", func() {
+		base := s.createBaseManifest(filepath.Join(cfg.RootPath, "insert_log/1/2/6"), cfg)
+		manifest, err := packed.AddDeltaLogsToManifest(base, cfg, []packed.DeltaLogEntry{
+			{Path: filepath.Join(cfg.RootPath, "delta_log/1/2/6/101"), NumEntries: 1},
+		})
+		s.Require().NoError(err)
+		broken := []*datapb.CompactionSegmentBinlogs{legacy, first, {Manifest: manifest}}
+		data, err := collect(ctx, broken, config, download)
+		s.Error(err)
+		s.Nil(data)
+	})
+
+	s.Run("invalid V3 manifest fails the whole batch", func() {
+		broken := []*datapb.CompactionSegmentBinlogs{legacy, first, {Manifest: "invalid"}}
+		data, err := collect(ctx, broken, config, download)
+		s.Error(err)
+		s.Nil(data)
+	})
+
+	s.Run("canceled before reading", func() {
+		canceled, cancel := context.WithCancel(ctx)
+		cancel()
+		data, err := collect(canceled, segments, config, download)
+		s.ErrorIs(err, context.Canceled)
+		s.Nil(data)
 	})
 }

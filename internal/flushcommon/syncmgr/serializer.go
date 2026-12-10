@@ -41,9 +41,10 @@ type SyncPack struct {
 	metacache     metacache.MetaCache
 	metawriter    MetaWriter
 	// data
-	insertData []*storage.InsertData
-	deltaData  *storage.DeleteData
-	bm25Stats  map[int64]*storage.BM25Stats
+	insertData   []*storage.InsertData
+	insertRecord storage.Record
+	deltaData    *storage.DeleteData
+	bm25Stats    map[int64]*storage.BM25Stats
 
 	// statistics
 	tsFrom        typeutil.Timestamp
@@ -67,6 +68,10 @@ type SyncPack struct {
 func (p *SyncPack) WithPluginContext(context *indexcgopb.StoragePluginContext) *SyncPack {
 	p.pluginContext = context
 	return p
+}
+
+func (p *SyncPack) hasInserts() bool {
+	return p.insertRecord != nil || len(p.insertData) != 0
 }
 
 func (p *SyncPack) WithInsertData(insertData []*storage.InsertData) *SyncPack {
@@ -160,6 +165,7 @@ func (p *SyncPack) WithDataSource(source string) *SyncPack {
 
 func (p *SyncPack) ReleaseData() {
 	p.insertData = nil
+	p.insertRecord = nil
 	p.deltaData = nil
 	p.bm25Stats = nil
 }

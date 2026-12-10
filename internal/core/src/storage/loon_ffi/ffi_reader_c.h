@@ -117,7 +117,6 @@ NewPackedFFIReaderWithColumnGroups(const LoonColumnGroups* column_groups,
  */
 CStatus
 GetFFIReaderStream(CFFIPackedReader c_packed_reader,
-                   int64_t batch_size,
                    struct ArrowArrayStream* out_stream);
 
 /**

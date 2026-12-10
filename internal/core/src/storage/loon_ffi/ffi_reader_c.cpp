@@ -181,11 +181,7 @@ MakePackedReaderProperties(CStorageConfig c_storage_config,
         (*properties)[PROPERTY_READER_ASYNC_TASK_SPLIT_STRATEGY] =
             std::string("bytes");
     }
-    if (buffer_size > 0) {
-        milvus_storage::api::SetValue(*properties,
-                                      PROPERTY_READER_RECORD_BATCH_MAX_SIZE,
-                                      std::to_string(buffer_size).c_str());
-    }
+    SetReadBatchBytes(*properties, buffer_size);
     if (external_source != nullptr && external_source[0] != '\0') {
         InjectExternalSpecProperties(*properties,
                                      collection_id,
@@ -285,7 +281,6 @@ NewPackedFFIReaderWithColumnGroups(const LoonColumnGroups* column_groups,
 
 CStatus
 GetFFIReaderStream(CFFIPackedReader c_packed_reader,
-                   int64_t buffer_size,
                    struct ArrowArrayStream* out_stream) {
     SCOPE_CGO_CALL_METRIC();
 

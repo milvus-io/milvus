@@ -17,6 +17,8 @@
 package importv2
 
 import (
+	"maps"
+	"slices"
 	"sync"
 
 	"github.com/samber/lo"
@@ -28,100 +30,72 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-type HashedData [][]*storage.InsertData // [vchannelIndex][partitionIndex]*storage.InsertData
-
-func HashData(task Task, rows *storage.InsertData) (HashedData, error) {
-	return HashDataBySchema(typeutil.AppendSystemFields(task.GetSchema()), task.GetVchannels(), task.GetPartitionIDs(), rows)
+// RowBatch shares a source batch across destinations without copying rows
+// until the destination has space. The source is immutable during routing.
+type RowBatch struct {
+	schema *schemapb.CollectionSchema
+	data   *storage.InsertData
+	fields []storage.FieldData
 }
 
-// HashDataBySchema applies the same vchannel/partition hashing used by the
-// legacy ImportTask, but does not require a concrete V2 task object.  V3 uses
-// this adapter while keeping the old hash functions and field semantics as the
-// single source of truth.
-func HashDataBySchema(schema *schemapb.CollectionSchema, vchannels []string, partitionIDs []int64, rows *storage.InsertData) (HashedData, error) {
-	var (
-		channelNum   = len(vchannels)
-		partitionNum = len(partitionIDs)
-	)
-	if schema == nil || rows == nil || channelNum == 0 || partitionNum == 0 {
-		return nil, merr.WrapErrServiceInternalMsg("invalid hash input")
+func NewRowBatch(schema *schemapb.CollectionSchema, data *storage.InsertData) *RowBatch {
+	b := &RowBatch{schema: schema, data: data}
+	for _, field := range data.Data {
+		b.fields = append(b.fields, field)
 	}
-
-	pkField, err := typeutil.GetPrimaryFieldSchema(schema)
-	if err != nil {
-		return nil, err
-	}
-	partKeyField, _ := typeutil.GetPartitionKeyFieldSchema(schema)
-
-	pkColumn := rows.Data[pkField.GetFieldID()]
-	partColumn := rows.Data[partKeyField.GetFieldID()]
-	hashPK := hashByVChannel(int64(channelNum), pkField)
-	hashPartition := hashByPartition(int64(partitionNum), partKeyField)
-
-	rowNum := rows.GetRowNum()
-	rowsHint := rowNum / (channelNum * partitionNum)
-	selections := buildRowSelections(pkColumn, partColumn, hashPK, hashPartition, rowNum, channelNum, partitionNum, rowsHint)
-	return gatherHashRows(schema, rows, selections)
+	return b
 }
 
-// buildRowSelections groups source row indices by vchannel and partition,
-// preserving source order within each bucket. Missing columns pass nil to
-// their hash functions. rowsHint only controls initial bucket capacity;
-// no source data is copied or modified.
-func buildRowSelections(pkColumn, partColumn storage.FieldData,
-	hashPK, hashPartition func(any) int64,
-	rowNum, channelNum, partitionNum, rowsHint int,
-) [][][]int {
-	return buildRowSelectionsInRange(pkColumn, partColumn, hashPK, hashPartition, 0, rowNum, channelNum, partitionNum, rowsHint)
-}
-
-func buildRowSelectionsInRange(pkColumn, partColumn storage.FieldData,
-	hashPK, hashPartition func(any) int64,
-	begin, end, channelNum, partitionNum, rowsHint int,
-) [][][]int {
-	// make space for selections
-	selections := make([][][]int, channelNum)
-	for c := range selections {
-		selections[c] = make([][]int, partitionNum)
-		for p := range selections[c] {
-			selections[c][p] = make([]int, 0, rowsHint)
-		}
-	}
-	// hash data and record line number
-	for i := begin; i < end; i++ {
-		var pk, partKey any
-		if pkColumn != nil {
-			pk = pkColumn.GetRow(i)
-		}
-		if partColumn != nil {
-			partKey = partColumn.GetRow(i)
-		}
-		c, p := hashPK(pk), hashPartition(partKey)
-		selections[c][p] = append(selections[c][p], i)
-	}
-	return selections
-}
-
-// gatherHashRows allocates each bucket using its routed row count and copies the selected rows using InsertData.CopyFrom.
-func gatherHashRows(schema *schemapb.CollectionSchema, src *storage.InsertData, selections [][][]int) (HashedData, error) {
-	res := make(HashedData, len(selections))
-	for c, partitions := range selections {
-		res[c] = make([]*storage.InsertData, len(partitions))
-		for p, indices := range partitions {
-			data, err := storage.NewInsertDataBuilder(schema).WithCapacity(len(indices)).WithFunctionOutputFields().Build()
-			if err != nil {
-				return nil, err
+// Select returns a prefix in source order without copying the source. One
+// indivisible row always makes progress, even at the end of a fragment.
+func (b *RowBatch) Select(rows []int, limit int64) ([]int, int64) {
+	var size int64
+	for i, row := range rows {
+		var width int64
+		for _, field := range b.fields {
+			width += int64(field.GetRowSize(row))
+			if field.GetNullable() {
+				width++
 			}
-			if err := data.CopyFrom(src, indices); err != nil {
-				return nil, err
-			}
-			res[c][p] = data
 		}
+		if i > 0 && size+width > limit {
+			return rows[:i], size
+		}
+		size += width
 	}
-	return res, nil
+	return rows, size
 }
 
-// HashWorkers assigns each bucket to one worker for the life of a Reshard task.
+// Record gathers the selected rows into their final Arrow representation.
+func (b *RowBatch) Record(rows []int, schema *schemapb.CollectionSchema, fieldIDs bool) (storage.Record, error) {
+	return storage.NewSelectedRecord(b.data, schema, rows, fieldIDs)
+}
+
+// Take materializes Go fields for the legacy binlog codec.
+func (b *RowBatch) Take(rows []int, limit int64) (*storage.InsertData, int64, error) {
+	if len(rows) == 0 {
+		return nil, 0, merr.WrapErrImportSysFailedMsg("empty row selection")
+	}
+	rows, _ = b.Select(rows, limit)
+	for {
+		data, err := storage.NewInsertDataBuilder(b.schema).WithCapacity(len(rows)).WithFunctionOutputFields().Build()
+		if err != nil {
+			return nil, 0, err
+		}
+		if err := data.CopyFrom(b.data, rows); err != nil {
+			return nil, 0, err
+		}
+		size := int64(data.GetMemorySize())
+		if len(rows) == 1 || size <= limit {
+			return data, size, nil
+		}
+		// Account for field headers and mappings without halving a nearly full batch.
+		n := int(float64(len(rows)) * float64(limit) / float64(size))
+		rows = rows[:max(1, min(len(rows)-1, n))]
+	}
+}
+
+// HashWorkers reuses workers across Reshard batches. Each bucket has one writer per batch.
 type HashWorkers struct {
 	jobs []chan func()
 	done sync.WaitGroup
@@ -154,6 +128,9 @@ func (w *HashWorkers) Close() {
 }
 
 func (w *HashWorkers) run(count int, work func(int) error) error {
+	if count == 1 {
+		return work(0)
+	}
 	var pending sync.WaitGroup
 	pending.Add(count)
 	errors := make([]error, count)
@@ -172,61 +149,94 @@ func (w *HashWorkers) run(count int, work func(int) error) error {
 	return nil
 }
 
-// RouteHashRows groups source rows, then visits each bucket on its owning worker.
+// RouteHashRows visits nonempty destinations in source row order. Import V2
+// routes on the calling goroutine. Reshard can distribute dense batches over workers.
 func RouteHashRows(schema *schemapb.CollectionSchema, vchannels []string, partitionIDs []int64,
 	rows *storage.InsertData, pool *HashWorkers, visit func(channel, partition int, rows []int) error,
 ) error {
-	channelNum, partitionNum := len(vchannels), len(partitionIDs)
-	if schema == nil || rows == nil || channelNum == 0 || partitionNum == 0 {
+	channels, partitions := len(vchannels), len(partitionIDs)
+	if schema == nil || rows == nil || channels == 0 || partitions == 0 {
 		return merr.WrapErrServiceInternalMsg("invalid hash input")
 	}
-	if pool == nil || len(pool.jobs) == 0 {
-		return merr.WrapErrServiceInternalMsg("invalid hash worker pool")
-	}
-	workers := len(pool.jobs)
 	pk, err := typeutil.GetPrimaryFieldSchema(schema)
 	if err != nil {
 		return err
 	}
-	partitionKey, _ := typeutil.GetPartitionKeyFieldSchema(schema)
-	pkColumn, partColumn := rows.Data[pk.GetFieldID()], rows.Data[partitionKey.GetFieldID()]
-	hashPK := hashByVChannel(int64(channelNum), pk)
-	hashPartition := hashByPartition(int64(partitionNum), partitionKey)
-	rowNum := rows.GetRowNum()
-	activeWorkers := min(workers, rowNum)
-	if activeWorkers == 0 {
+	part, _ := typeutil.GetPartitionKeyFieldSchema(schema)
+	pkColumn, partColumn := rows.Data[pk.GetFieldID()], rows.Data[part.GetFieldID()]
+	hashPK := hashByVChannel(int64(channels), pk)
+	hashPartition := hashByPartition(int64(partitions), part)
+	bucketFor := func(i int) int {
+		return int(hashPK(routingValue(pkColumn, i)))*partitions + int(hashPartition(routingValue(partColumn, i)))
+	}
+
+	n, buckets := rows.GetRowNum(), channels*partitions
+	if n == 0 {
+		return nil
+	}
+	// Sparse batches only allocate entries for destinations that receive rows.
+	// No other routing phase runs while this batch is being visited.
+	if n < buckets {
+		selected := make(map[int][]int)
+		for i := range n {
+			bin := bucketFor(i)
+			selected[bin] = append(selected[bin], i)
+		}
+		for _, bin := range slices.Sorted(maps.Keys(selected)) {
+			if err := visit(bin/partitions, bin%partitions, selected[bin]); err != nil {
+				return err
+			}
+		}
 		return nil
 	}
 
-	parts := make([][][][]int, activeWorkers)
-	if err := pool.run(activeWorkers, func(worker int) error {
-		begin, end := rowNum*worker/activeWorkers, rowNum*(worker+1)/activeWorkers
-		parts[worker] = buildRowSelectionsInRange(pkColumn, partColumn, hashPK, hashPartition,
-			begin, end, channelNum, partitionNum, (end-begin)/(channelNum*partitionNum))
+	// Hash disjoint ranges in parallel. Cap the number of bucket tables so
+	// their combined size is at most the number of input rows.
+	parallelism := 1
+	if pool != nil {
+		parallelism = max(1, len(pool.jobs))
+	}
+	workers := min(parallelism, n/buckets)
+	parts := make([][][]int, workers)
+	selectRows := func(worker int) error {
+		begin, end := n*worker/workers, n*(worker+1)/workers
+		selected := make([][]int, buckets)
+		for i := begin; i < end; i++ {
+			bin := bucketFor(i)
+			if selected[bin] == nil {
+				selected[bin] = make([]int, 0, (end-begin)/buckets)
+			}
+			selected[bin] = append(selected[bin], i)
+		}
+		parts[worker] = selected
 		return nil
-	}); err != nil {
+	}
+	if err := pool.run(workers, selectRows); err != nil {
 		return err
 	}
-
-	return pool.run(min(workers, channelNum*partitionNum), func(worker int) error {
-		for bin := worker; bin < channelNum*partitionNum; bin += workers {
-			channel, partition := bin/partitionNum, bin%partitionNum
-			total := 0
-			for _, part := range parts {
-				total += len(part[channel][partition])
-			}
-			indices := make([]int, 0, total)
-			for _, part := range parts {
-				indices = append(indices, part[channel][partition]...)
+	owners := min(parallelism, buckets)
+	route := func(owner int) error {
+		for bin := owner; bin < buckets; bin += owners {
+			indices := parts[0][bin]
+			if workers > 1 {
+				total := 0
+				for _, part := range parts {
+					total += len(part[bin])
+				}
+				indices = make([]int, 0, total)
+				for _, part := range parts {
+					indices = append(indices, part[bin]...)
+				}
 			}
 			if len(indices) > 0 {
-				if err := visit(channel, partition, indices); err != nil {
+				if err := visit(bin/partitions, bin%partitions, indices); err != nil {
 					return err
 				}
 			}
 		}
 		return nil
-	})
+	}
+	return pool.run(owners, route)
 }
 
 func HashDeleteData(task Task, delData *storage.DeleteData) ([]*storage.DeleteData, error) {
@@ -256,20 +266,16 @@ func HashDeleteData(task Task, delData *storage.DeleteData) ([]*storage.DeleteDa
 	return res, nil
 }
 
-// this method is only for GetRowsStats() to get a row from storage.InsertData
-// the GetRowsStats() is called by PreImportTask, some of nullable/default_value fields in the storage.InsertData could be zero row
-func getRowFromInsertData(rows *storage.InsertData, i int) map[int64]interface{} {
-	res := make(map[int64]interface{})
-	for field, data := range rows.Data {
-		if data.RowNum() > i {
-			res[field] = data.GetRow(i)
-		}
+// PreImport may omit optional fields. Only borrow the keys used for routing,
+// never materialize a map of every column for each row.
+func routingValue(column storage.FieldData, row int) any {
+	if column == nil || row >= column.RowNum() {
+		return nil
 	}
-	return res
+	return column.GetRow(row)
 }
 
-// this method is only for GetRowsStats() to get a row from storage.InsertData
-// the GetRowsStats() is called by PreImportTask, some of nullable/default_value fields in the storage.InsertData could be zero row
+// PreImport counts only fields present in the source.
 func getRowSizeFromInsertData(rows *storage.InsertData, i int) int {
 	size := 0
 	for _, data := range rows.Data {
@@ -307,13 +313,14 @@ func GetRowsStats(task Task, rows *storage.InsertData) (map[string]*datapb.Parti
 	if partitionNum > 1 && partKeyField.GetDefaultValue() != nil {
 		// Snapshot/backup readers may omit a target-only column with a default.
 		// PreImport needs its partition key before hashing, whereas Import fills
-		// defaults before HashData. Reuse that rule for just the routing column;
+		// defaults before routing. Reuse that rule for just the routing column;
 		// single-partition imports and unrelated optional columns stay unchanged.
 		partitionSchema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{partKeyField}}
 		if err := AppendNullableDefaultFieldsData(partitionSchema, rows, rowNum); err != nil {
 			return nil, err
 		}
 	}
+	partColumn := rows.Data[id2]
 	if pkField.GetAutoID() {
 		fn := hashByPartition(int64(partitionNum), partKeyField)
 		rows.Data = lo.PickBy(rows.Data, func(fieldID int64, _ storage.FieldData) bool {
@@ -322,8 +329,7 @@ func GetRowsStats(task Task, rows *storage.InsertData) (map[string]*datapb.Parti
 		hashByPartRowsCount := make([]int, partitionNum)
 		hashByPartDataSize := make([]int, partitionNum)
 		for i := 0; i < rowNum; i++ {
-			row := getRowFromInsertData(rows, i)
-			p := fn(row[id2])
+			p := fn(routingValue(partColumn, i))
 			hashByPartRowsCount[p]++
 			hashByPartDataSize[p] += getRowSizeFromInsertData(rows, i)
 		}
@@ -338,9 +344,9 @@ func GetRowsStats(task Task, rows *storage.InsertData) (map[string]*datapb.Parti
 	} else {
 		f1 := hashByVChannel(int64(channelNum), pkField)
 		f2 := hashByPartition(int64(partitionNum), partKeyField)
+		pkColumn := rows.Data[id1]
 		for i := 0; i < rowNum; i++ {
-			row := getRowFromInsertData(rows, i)
-			p1, p2 := f1(row[id1]), f2(row[id2])
+			p1, p2 := f1(routingValue(pkColumn, i)), f2(routingValue(partColumn, i))
 			hashRowsCount[p1][p2]++
 			hashDataSize[p1][p2] += getRowSizeFromInsertData(rows, i)
 		}

@@ -24,20 +24,14 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/compaction"
 	"github.com/milvus-io/milvus/internal/flushcommon/io"
 	"github.com/milvus-io/milvus/internal/flushcommon/metacache/pkoracle"
-	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 func TestL0ProcessReturnsCheckedNoMatchTargets(t *testing.T) {
 	task := &LevelZeroCompactionTask{BinlogIO: io.NewBinlogIO(nil), plan: &datapb.CompactionPlan{Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, IsPrimaryKey: true, DataType: schemapb.DataType_Int64}}}}}
-	deletes := mockey.Mock(compaction.ComposeDeleteDataFromSegments).Return(storage.NewDeleteData([]storage.PrimaryKey{storage.NewInt64PrimaryKey(1)}, []uint64{100}), nil).Build()
-	defer deletes.UnPatch()
-	batch := mockey.Mock(getMaxBatchSize).Return(2).Build()
-	defer batch.UnPatch()
 	bloom := mockey.Mock((*LevelZeroCompactionTask).loadBF).To(func(_ *LevelZeroCompactionTask, _ context.Context, targets []*datapb.CompactionSegmentBinlogs) (map[int64]*pkoracle.BloomFilterSet, error) {
 		out := make(map[int64]*pkoracle.BloomFilterSet)
 		for _, target := range targets {
@@ -46,7 +40,7 @@ func TestL0ProcessReturnsCheckedNoMatchTargets(t *testing.T) {
 		return out, nil
 	}).Build()
 	defer bloom.UnPatch()
-	write := mockey.Mock((*LevelZeroCompactionTask).splitAndWrite).To(func(_ *LevelZeroCompactionTask, _ context.Context, _ *storage.DeleteData, targets map[int64]*pkoracle.BloomFilterSet) ([]*datapb.CompactionSegment, error) {
+	write := mockey.Mock((*LevelZeroCompactionTask).splitAndWrite).To(func(_ *LevelZeroCompactionTask, _ context.Context, _ deleteScan, targets map[int64]*pkoracle.BloomFilterSet, _ int64, _ []*datapb.CompactionSegmentBinlogs) ([]*datapb.CompactionSegment, error) {
 		if _, exists := targets[20]; exists {
 			return []*datapb.CompactionSegment{{SegmentID: 20, Deltalogs: []*datapb.FieldBinlog{{FieldID: 100}}}}, nil
 		}

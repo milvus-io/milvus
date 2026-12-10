@@ -8,7 +8,7 @@ import (
 
 	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/apache/arrow/go/v17/arrow/array"
-	"github.com/apache/arrow/go/v17/arrow/memory"
+	"github.com/apache/arrow/go/v17/arrow/memory/mallocator"
 	"github.com/cockroachdb/errors"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -100,30 +100,35 @@ func NewInsertDataRecordReader(data *InsertData, schema *schemapb.CollectionSche
 	if data.GetRowNum() == 0 {
 		return &IterativeRecordReader{iterate: func() (RecordReader, error) { return nil, io.EOF }}, nil
 	}
-	rec, err := NewInsertDataRecord(data, schema)
+	record, err := NewSelectedRecord(data, schema, nil, false)
 	if err != nil {
 		return nil, err
 	}
-	return &singleRecordReader{record: rec}, nil
+	return NewSingleRecordReader(record), nil
 }
 
-// NewInsertDataRecord encodes the supplied column buffers into one caller-owned Arrow record.
-func NewInsertDataRecord(data *InsertData, schema *schemapb.CollectionSchema) (Record, error) {
-	arrowSchema, err := ConvertToArrowSchema(schema, false)
+// NewSelectedRecord gathers source rows directly into independently owned
+// Arrow buffers. A nil selection includes all rows in their original order.
+func NewSelectedRecord(data *InsertData, schema *schemapb.CollectionSchema, rows []int, fieldIDs bool) (Record, error) {
+	arrowSchema, err := ConvertToArrowSchema(schema, fieldIDs)
 	if err != nil {
 		return nil, err
 	}
-	builder := array.NewRecordBuilder(memory.DefaultAllocator, arrowSchema)
+	builder := array.NewRecordBuilder(mallocator.NewMallocator(), arrowSchema)
 	defer builder.Release()
-	if err := BuildRecord(builder, data, schema); err != nil {
+	if err := buildRecord(builder, data, schema, rows); err != nil {
 		return nil, err
 	}
-	record := builder.NewRecord()
 	field2Col := make(map[FieldID]int)
 	for i, field := range typeutil.GetAllFieldSchemas(schema) {
 		field2Col[field.GetFieldID()] = i
 	}
-	return NewSimpleArrowRecord(record, field2Col), nil
+	return NewSimpleArrowRecord(builder.NewRecord(), field2Col), nil
+}
+
+// NewSingleRecordReader takes ownership of record until EOF or Close.
+func NewSingleRecordReader(record Record) RecordReader {
+	return &singleRecordReader{record: record}
 }
 
 type singleRecordReader struct {
@@ -133,6 +138,9 @@ type singleRecordReader struct {
 
 func (r *singleRecordReader) Next() (Record, error) {
 	if r.read || r.record == nil {
+		// Next invalidates the previous record. A sorter that retained it can
+		// now release the input as soon as the reordered columns are ready.
+		_ = r.Close()
 		return nil, io.EOF
 	}
 	r.read = true
@@ -144,45 +152,6 @@ func (r *singleRecordReader) Close() error {
 		r.record.Release()
 		r.record = nil
 	}
-	return nil
-}
-
-type simpleRecordsReader struct {
-	records []Record
-	pos     int
-}
-
-// NewSimpleRecordsReader yields records sequentially until EOF, releasing each
-// previously yielded record on the next Next() call (matching RecordReader's
-// invalidation contract) and any remaining records on Close().
-func NewSimpleRecordsReader(records []Record) RecordReader {
-	return &simpleRecordsReader{records: append([]Record(nil), records...)}
-}
-
-func (r *simpleRecordsReader) releaseAt(idx int) {
-	if idx >= 0 && idx < len(r.records) && r.records[idx] != nil {
-		r.records[idx].Release()
-		r.records[idx] = nil
-	}
-}
-
-func (r *simpleRecordsReader) Next() (Record, error) {
-	if r.pos > 0 {
-		r.releaseAt(r.pos - 1)
-	}
-	if r.pos >= len(r.records) {
-		return nil, io.EOF
-	}
-	rec := r.records[r.pos]
-	r.pos++
-	return rec, nil
-}
-
-func (r *simpleRecordsReader) Close() error {
-	for i := max(0, r.pos-1); i < len(r.records); i++ {
-		r.releaseAt(i)
-	}
-	r.records = nil
 	return nil
 }
 
@@ -426,17 +395,13 @@ func newPackedChunksRecordReader(
 	options *rwOptions,
 	storagePluginContext *indexcgopb.StoragePluginContext,
 ) RecordReader {
-	parallel := options.parallelChunkRead
-	if parallel.Concurrency <= 1 {
+	concurrency := options.chunkReadConcurrency
+	if concurrency <= 1 {
 		return newIterativePackedRecordReader(paths, schema, options.bufferSize, options.storageConfig, storagePluginContext, options.externalReader)
 	}
-	bufferSize := parallel.BufferSize
-	if bufferSize <= 0 {
-		// The packed reader reads a non-positive buffer size as "no limit", and
-		// one round would then keep a whole chunk file resident per worker.
-		bufferSize = packed.DefaultReadBufferSize
-	}
-	return newParallelChunkRecordReader(ctx, len(paths), parallel.Concurrency, func(chunk int) (RecordReader, error) {
+	workers := max(1, min(len(paths), concurrency))
+	bufferSize := max(int64(1), options.bufferSize/int64(workers))
+	return newParallelChunkRecordReader(ctx, len(paths), concurrency, func(chunk int) (RecordReader, error) {
 		reader, err := newPackedRecordReader(paths[chunk], schema, bufferSize, options.storageConfig,
 			storagePluginContext, options.externalReader, packed.WithEagerPrebuffer())
 		if err != nil {

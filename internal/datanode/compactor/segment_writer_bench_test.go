@@ -28,6 +28,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/datanode/testutil"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -89,7 +90,7 @@ func testSegmentWriterBatchSize(b *testing.B, batchSize int) {
 	}
 	mlog.Info(context.TODO(), "prepare data done", mlog.Int("len", len(values)), mlog.Duration("dur", time.Since(start)))
 
-	writer, err := NewSegmentWriter(schema, numRows, batchSize, 1, 2, 3, nil)
+	writer, err := testutil.NewSegmentWriter(schema, numRows, batchSize, 1, 2, 3, nil)
 	assert.NoError(b, err)
 
 	b.ResetTimer()

@@ -29,7 +29,6 @@ import (
 
 	"github.com/samber/lo"
 
-	"github.com/milvus-io/milvus/internal/datacoord/compaction/policy"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -103,7 +102,7 @@ func planImportV3(jc *importV3JobContext) error {
 	// The segment target and the fragment bytes below must stay in the same
 	// normalized decoded-bytes metric: changing one side's metric without the
 	// other reopens a fragment/segment size mismatch.
-	target := policy.GetExpectedSegmentSize(jc.indexMeta, job.GetCollectionID(), job.GetSchema())
+	target := GetSegmentMaxSize(job, jc.indexMeta)
 	jobPartitions := make(map[int64]struct{}, len(job.GetPartitionIDs()))
 	for _, partitionID := range job.GetPartitionIDs() {
 		jobPartitions[partitionID] = struct{}{}
@@ -248,7 +247,8 @@ func createImportTaskV3(
 	// but no segment record: only the dispatch that actually runs the task
 	// creates its segment, so a task never owns a segment it does not use.
 	task := NewImportTaskV3(&datapb.ImportTaskV3{
-		JobId: job.GetJobID(), TaskId: taskID, CollectionId: job.GetCollectionID(),
+		SegmentTargetBytes: spec.segmentTargetBytes,
+		JobId:              job.GetJobID(), TaskId: taskID, CollectionId: job.GetCollectionID(),
 		State: datapb.ImportTaskStateV2_Pending, RunId: 1, NodeId: meta.NullNodeID,
 		SegmentId: segmentID, LogRange: &datapb.IDRange{Begin: logBegin, End: logEnd},
 		Rows:      spec.rows,
@@ -278,10 +278,11 @@ type importV3PlanningFragment struct {
 }
 
 type importTaskV3Spec struct {
-	channel     string
-	partitionID int64
-	fragments   []*importv3pb.FragmentRef
-	rows        int64
+	segmentTargetBytes int64
+	channel            string
+	partitionID        int64
+	fragments          []*importv3pb.FragmentRef
+	rows               int64
 }
 
 // buildImportV3SegmentPlans packs the canonical fragment sequence into per-bucket
@@ -295,7 +296,7 @@ func buildImportV3SegmentPlans(fragments []importV3PlanningFragment, vchannels [
 	for _, f := range fragments {
 		vchannel := vchannels[f.channelIndex]
 		if current == nil || current.channel != vchannel || current.partitionID != f.partitionID || (currentBytes > 0 && currentBytes+f.bytes > target) {
-			specs = append(specs, importTaskV3Spec{channel: vchannel, partitionID: f.partitionID})
+			specs = append(specs, importTaskV3Spec{segmentTargetBytes: target, channel: vchannel, partitionID: f.partitionID})
 			current = &specs[len(specs)-1]
 			currentBytes = 0
 		}

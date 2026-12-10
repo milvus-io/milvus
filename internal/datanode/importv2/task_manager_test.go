@@ -176,10 +176,18 @@ func TestUpdateSegmentInfoRefreshesStatsOnMerge(t *testing.T) {
 	UpdateSegmentInfo(&datapb.ImportSegmentInfo{
 		SegmentID:    10,
 		ImportedRows: 120,
+		ManifestPath: "latest",
 		Stats:        &datapb.Statistics{InsertBinlogSize: 250, InsertBinlogCount: 3},
 	})(task)
 
+	// An older file can finish reporting after a newer snapshot.
+	UpdateSegmentInfo(&datapb.ImportSegmentInfo{
+		SegmentID: 10, ImportedRows: 50, ManifestPath: "older",
+		Binlogs: []*datapb.FieldBinlog{{FieldID: 101}},
+	})(task)
 	got := task.segmentsInfo[10]
+	assert.Len(t, got.GetBinlogs(), 1)
+	assert.Equal(t, "latest", got.GetManifestPath())
 	assert.EqualValues(t, 120, got.GetImportedRows())
 	assert.EqualValues(t, 250, got.GetStats().GetInsertBinlogSize(), "stats must reflect the latest cumulative snapshot")
 	assert.EqualValues(t, 3, got.GetStats().GetInsertBinlogCount())
