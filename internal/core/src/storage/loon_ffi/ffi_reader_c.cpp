@@ -69,16 +69,26 @@ GetLoonReader(
     int64_t needed_columns_size,
     const std::shared_ptr<const milvus_storage::api::Properties>& properties,
     CPluginContext* c_plugin_context) {
-    auto result = arrow::ImportSchema(schema);
-    if (!result.ok()) {
-        ThrowInfo(milvus::storage::ArrowStatusToErrorCode(result),
-                  "Import arrow schema failed");
+    // A null schema lets milvus-storage take each column's type from the
+    // source format itself (Lance import reads native Arrow types this way).
+    std::shared_ptr<arrow::Schema> arrow_schema = nullptr;
+    if (schema != nullptr) {
+        auto result = arrow::ImportSchema(schema);
+        if (!result.ok()) {
+            ThrowInfo(milvus::storage::ArrowStatusToErrorCode(result),
+                      "Import arrow schema failed");
+        }
+        arrow_schema = result.ValueOrDie();
     }
-    auto arrow_schema = result.ValueOrDie();
     auto bound_columns = std::make_shared<std::vector<std::string>>(
         needed_columns, needed_columns + needed_columns_size);
     const auto mapping = ReadMilvusTableFieldIdMapping(*column_groups);
     if (mapping != nullptr) {
+        if (arrow_schema == nullptr) {
+            ThrowInfo(milvus::ErrorCode::UnexpectedError,
+                      "A field ID mapped column group requires an Arrow "
+                      "schema");
+        }
         std::vector<std::shared_ptr<arrow::Field>> projected_fields;
         std::unordered_set<std::string> seen_physical;
         if (bound_columns->empty()) {
@@ -249,6 +259,11 @@ NewPackedFFIReaderWithColumnGroups(const LoonColumnGroups* column_groups,
                                                      external_source,
                                                      external_spec,
                                                      buffer_size);
+        if (external_source == nullptr || external_source[0] == '\0') {
+            // Lance fragments in Milvus's own storage carry absolute URIs
+            // (scheme://address/bucket/key), which resolve only through extfs.
+            MirrorInternalFsAsExtfs(*properties);
+        }
         auto imported_column_groups =
             std::make_shared<milvus_storage::api::ColumnGroups>();
         auto status = milvus_storage::column_groups_import(
