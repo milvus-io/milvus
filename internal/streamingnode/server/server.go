@@ -46,6 +46,9 @@ type Server struct {
 	walManager     walmanager.Manager
 	replicaControl *walmanager.ReplicaControl
 	sqScheduler    *sqscheduler.SQScheduler
+
+	// pkindex is nil when the primary key index is off.
+	pkindex *pkindexComponents
 }
 
 // Init initializes the streamingnode server.
@@ -85,6 +88,9 @@ func (s *Server) Stop() {
 	}
 	mlog.Info(context.TODO(), "close wal manager...")
 	s.walManager.Close()
+	// Close the index manager and shared caches after every WAL has stopped.
+	mlog.Info(context.TODO(), "close primary key index...")
+	s.pkindex.close()
 	expr.CloseXGBoostModels()
 	fileresource.CloseAnalyzerResourceManager()
 	mlog.Info(context.TODO(), "release streamingnode resources...")
