@@ -3,6 +3,7 @@ package execution
 import (
 	"context"
 	"strings"
+	"time"
 
 	"github.com/apache/arrow/go/v17/arrow"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/function/chain"
 	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/internal/util/queryutil"
+	"github.com/milvus-io/milvus/internal/util/searchprofile"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
@@ -66,11 +68,23 @@ func ScanMergedViewSegment(ctx context.Context, segment segments.Segment, member
 	var raw *segments.SearchResult
 	var sharedColdRead uint64
 	err := members[0].Input.request.WithPlaceholderGroup(merged.placeholderGroup, func(req *segcore.SearchRequest) error {
-		results, err := segments.SearchSelectedSegments(ctx, req, []segments.Segment{segment})
+		// ctx is the first member's: the scan records into no profile itself,
+		// and every member records the whole scan below, as each waited for it.
+		start := time.Now()
+		results, err := segments.SearchSelectedSegments(searchprofile.WithRecorder(ctx, nil), req, []segments.Segment{segment})
 		if err != nil {
 			return err
 		}
 		raw = results[0]
+		elapsed, costs := time.Since(start), raw.OperatorCosts()
+		for _, m := range members {
+			if profile := searchprofile.FromContext(m.Context); profile != nil {
+				profile.Observe(searchprofile.QNSegmentSearch, elapsed, segment.ID())
+				for _, cost := range costs {
+					profile.Observe(searchprofile.OperatorPrefix+cost.OperatorType, cost.Duration, segment.ID())
+				}
+			}
+		}
 		sharedColdRead = segments.ColdReadFeatureBit(raw.GetMetadata().StorageCost.ScannedRemoteBytes)
 		return nil
 	})

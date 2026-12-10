@@ -35,6 +35,8 @@ std::atomic<bool> ENABLE_LATEST_DELETE_SNAPSHOT_OPTIMIZATION(
     DEFAULT_ENABLE_LATEST_DELETE_SNAPSHOT_OPTIMIZATION);
 std::atomic<bool> OPTIMIZE_EXPR_ENABLED(DEFAULT_OPTIMIZE_EXPR_ENABLED);
 std::atomic<bool> ENABLE_DRIVER_PREFETCH(DEFAULT_ENABLE_DRIVER_PREFETCH);
+std::atomic<bool> ENABLE_SEARCH_OPERATOR_TIMING(
+    DEFAULT_ENABLE_SEARCH_OPERATOR_TIMING);
 
 std::atomic<bool> JSON_KEY_STATS_ENABLED(DEFAULT_JSON_KEY_STATS_ENABLED);
 
@@ -99,6 +101,13 @@ SetDefaultDriverPrefetchEnable(bool val) {
     ENABLE_DRIVER_PREFETCH.store(val);
     LOG_INFO("set default driver prefetch enabled: {}",
              ENABLE_DRIVER_PREFETCH.load());
+}
+
+void
+SetDefaultSearchOperatorTimingEnable(bool val) {
+    ENABLE_SEARCH_OPERATOR_TIMING.store(val);
+    LOG_INFO("set default search operator timing enabled: {}",
+             ENABLE_SEARCH_OPERATOR_TIMING.load());
 }
 
 void

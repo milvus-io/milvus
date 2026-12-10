@@ -4,13 +4,16 @@ import (
 	"context"
 	"io"
 	"sync/atomic"
+	"time"
 
 	"github.com/cockroachdb/errors"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
+	"github.com/milvus-io/milvus/internal/util/searchprofile"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -72,10 +75,17 @@ func (s *Framework) searchOnView(ctx context.Context, req *viewpb.SearchOnViewRe
 	if err := validateSearchRequest(req); err != nil {
 		return nil, err
 	}
+	// The segment searches below, of every sub-search, record into profile
+	// through ctx; the stages go back to the Proxy in the result's Status.
+	profile := searchprofile.NewRecorder(paramtable.GetNodeID())
+	ctx = searchprofile.WithRecorder(ctx, profile)
+	start := time.Now()
 	result, err := s.execution.search(ctx, req)
 	if err != nil {
 		return nil, err
 	}
+	profile.ObserveSince(searchprofile.QNExecute, start, 0)
+	searchprofile.Attach(result.GetStatus(), profile.Stages())
 	return &viewpb.SearchOnViewResponse{LegacyResults: result}, nil
 }
 
@@ -110,9 +120,18 @@ func (s *Framework) SearchOnViewStream(stream viewpb.ViewQueryService_SearchOnVi
 		return err
 	}
 	chunkBytes := int(request.GetStreamChunkBytes())
+	// Splitting rebuilds the Status of each Chunk, so the stages SearchOnView
+	// attached are moved to the first Chunk: the search has finished before any
+	// Chunk is sent, and a reducer may stop reading before the last one.
+	stages := searchprofile.Take(response.GetLegacyResults().GetStatus())
 	chunks, err := searchreducestream.SplitSearchResult(response.GetLegacyResults(), chunkBytes)
 	if err != nil {
 		return status.Errorf(codes.Internal, "split SearchOnView result: %v", err)
+	}
+	if len(chunks) > 0 {
+		searchprofile.Attach(chunks[0].GetStatus(), stages)
+	} else if len(stages) > 0 {
+		mlog.Warn(stream.Context(), "SearchOnViewStream dropped its search stages: the result has no Chunk to carry them")
 	}
 	for _, chunk := range chunks {
 		if err := stream.Send(&viewpb.SearchOnViewStreamResponse{

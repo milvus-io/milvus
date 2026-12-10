@@ -1519,6 +1519,7 @@ common:
   enableFastPB: true # Enable fast protobuf decoding for RPC requests, query results, and search results. Disable to use the standard protobuf decoder.
   enabledOptimizeExpr: true # Indicates whether to enable optimize expr
   enableDriverPrefetch: false # Indicates whether to enable query driver prefetch in segcore.
+  enableSearchOperatorTiming: true # Indicates whether segcore times each operator of a search plan, logged as op.* stages of slow searches.
   enabledJSONShredding: true # Indicates sealedsegment whether to enable JSON key stats
   enabledGrowingSegmentJSONShredding: false # Indicates growingsegment whether to enable JSON key stats
   enableConfigParamTypeCheck: true # Indicates whether to enable config param type check

@@ -16,6 +16,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/reduce"
+	"github.com/milvus-io/milvus/internal/util/searchprofile"
 	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/balancer/picker"
@@ -54,21 +55,70 @@ type shardViewQueryClient struct {
 // workerReduceStream retains worker identity for shard or Proxy replica reselection.
 type workerReduceStream[T any] struct {
 	reduce.ReduceStream[T]
-	node         qviews.WorkNode
-	shardID      qviews.ShardID
+	node    qviews.WorkNode
+	shardID qviews.ShardID
+	// onFirstRecv runs once, when the first Recv returns, whether it failed or
+	// not, or when the stream is closed before any Recv returned.
+	onFirstRecv  func()
+	firstRecv    sync.Once
 	onFirstChunk func(T) // Adds attempt-local Search filter metadata exactly once.
+	onChunk      func(T) // Sees every Chunk before the reducer, e.g. to take the node's stages out.
+}
+
+func (s *workerReduceStream[T]) firstRecvDone() {
+	if s.onFirstRecv != nil {
+		s.firstRecv.Do(s.onFirstRecv)
+	}
 }
 
 func (s *workerReduceStream[T]) Recv() (T, error) {
 	chunk, err := s.ReduceStream.Recv()
+	s.firstRecvDone()
 	if err != nil && !errors.Is(err, io.EOF) {
 		return chunk, &workNodeFailure{node: s.node, shardID: s.shardID, err: err}
+	}
+	if err == nil && s.onChunk != nil {
+		s.onChunk(chunk)
 	}
 	if err == nil && s.onFirstChunk != nil {
 		s.onFirstChunk(chunk)
 		s.onFirstChunk = nil
 	}
 	return chunk, err
+}
+
+// Close closes the stream. A stream closed before its first receive, e.g. a
+// sibling's in a failed shard attempt, still ends its onFirstRecv there.
+func (s *workerReduceStream[T]) Close() error {
+	s.firstRecvDone()
+	return s.ReduceStream.Close()
+}
+
+// profiledSearchStream merges the stages of the shard attempt that produced
+// its results into the request's profile, once, when the stream ends or is
+// closed: a reducer may stop reading a child before its EOF, but always
+// closes it. A shard retries only before it returns its first Chunk, so the
+// attempt current at that point is the one whose results were used; if the
+// request fails, the caller drops its stages altogether.
+type profiledSearchStream struct {
+	searchreducestream.ReduceStream
+	merge func()
+	once  sync.Once
+}
+
+func (s *profiledSearchStream) Recv() (*internalpb.SearchResults, error) {
+	chunk, err := s.ReduceStream.Recv()
+	if errors.Is(err, io.EOF) {
+		s.once.Do(s.merge)
+	}
+	return chunk, err
+}
+
+func (s *profiledSearchStream) Close() error {
+	// Close first, so that receives still in flight have taken their stages.
+	err := s.ReduceStream.Close()
+	s.once.Do(s.merge)
+	return err
 }
 
 // shardReduceStream can replace a failed vchannel attempt only before returning
@@ -197,12 +247,19 @@ func (s *shardViewQueryClient) Search(ctx context.Context, req *ShardSearchReque
 	if cfg := s.replicaSelectionConfig(); cfg.LatencyWeighted || cfg.HedgeEnabled {
 		return s.searchWithReplicaSelection(ctx, req, cfg)
 	}
+	profile := searchprofile.FromContext(ctx)
 	var stage twoStageSearch
+	// attempt holds the stages of the current shard attempt. A retry replaces
+	// it, so on return it holds the attempt whose results the reducer kept;
+	// if Search fails, the caller drops the request's stages altogether.
+	var attempt *searchprofile.Recorder
+	defer func() { profile.Merge(attempt.Stages()) }()
 	return s.executeShard(ctx, req.VChannel, &shardExecParams{
 		collectionID:     req.Req.CollectionID,
 		consistencyLevel: req.Req.ConsistencyLevel,
 		mvcc:             req.MVCC,
 		barrierMVCC:      req.BarrierMVCC,
+		profile:          profile,
 		buildPlanReq: func(targetShardID qviews.ShardID) *viewpb.GetQueryPlanRequest {
 			return &viewpb.GetQueryPlanRequest{
 				CollectionId: req.Req.CollectionID,
@@ -215,9 +272,11 @@ func (s *shardViewQueryClient) Search(ctx context.Context, req *ShardSearchReque
 		},
 		beforeDispatch: func(ctx context.Context, response *viewpb.GetQueryPlanResponse, shardID qviews.ShardID) error {
 			stage = twoStageSearch{}
+			attempt = profile.Child()
 			return s.prepareTwoStageSearch(ctx, response, shardID, req.TotalChannelNum, &stage)
 		},
 		dispatchNode: func(ctx context.Context, node qviews.WorkNode, plan *viewpb.QueryPlan, shardID qviews.ShardID) error {
+			rpcStart := time.Now()
 			resp, err := s.queryServiceClient.SearchOnView(ctx, node, &viewpb.SearchOnViewRequest{
 				ExecutionOptions: stage.options,
 				LegacyReq:        legacySearchRequestForNode(plan, node),
@@ -227,6 +286,9 @@ func (s *shardViewQueryClient) Search(ctx context.Context, req *ShardSearchReque
 				Version:          plan.Version,
 				Mvcc:             plan.GetMvcc(),
 			})
+			// Like ProxyQueryPlan, every RPC counts, also one that failed or
+			// whose attempt is retried, so that the time a retry cost shows.
+			profile.ObserveSince(searchprofile.ProxyShardRPC, rpcStart, workNodeID(node))
 			if err != nil {
 				return err
 			}
@@ -235,11 +297,23 @@ func (s *shardViewQueryClient) Search(ctx context.Context, req *ShardSearchReque
 					return err
 				}
 			}
+			// Taken out of the Status before the reducer, so that the node's
+			// stages do not travel further with its result.
+			attempt.Merge(searchprofile.Take(resp.GetLegacyResults().GetStatus()))
 			stage.mergeFeatures(node, resp)
 			return req.Reducer.Add(shardID, resp)
 		},
 		resetShard: req.Reducer.ResetShard,
 	})
+}
+
+// workNodeID returns the node ID of a QueryNode, or 0 for a StreamingNode,
+// which is addressed by its pchannel.
+func workNodeID(node qviews.WorkNode) int64 {
+	if qn, ok := node.(qviews.QueryNode); ok {
+		return qn.ID
+	}
+	return 0
 }
 
 // SearchStreams returns one per-vchannel ReduceStream per sub-search, or one
@@ -255,6 +329,10 @@ func (s *shardViewQueryClient) SearchStreams(
 	if ctx.Err() != nil {
 		return nil, nil, ctx.Err()
 	}
+	profile := searchprofile.FromContext(ctx)
+	// attempts holds the stages of the current shard attempt, one Recorder per
+	// sub-search; profiledSearchStream merges the one whose results were kept.
+	var attempts []*searchprofile.Recorder
 	// Copy the request without setup coordination so the retry closure cannot retain it.
 	setupCtx, registerCancel := req.setupCtx, req.registerCancel
 	request := *req
@@ -293,6 +371,7 @@ func (s *shardViewQueryClient) SearchStreams(
 			retryErrors:      req.retryErrors,
 			retryState:       retry,
 			cancelStreams:    cancelWorkers,
+			profile:          profile,
 			buildPlanReq: func(shardID qviews.ShardID) *viewpb.GetQueryPlanRequest {
 				return &viewpb.GetQueryPlanRequest{
 					CollectionId: req.Req.GetCollectionID(), ShardId: shardID.IntoProto(), PartitionIds: req.Req.GetPartitionIDs(),
@@ -327,7 +406,9 @@ func (s *shardViewQueryClient) SearchStreams(
 				streamCtx := contextutil.WithQueryWALReplica(ctx, contextutil.QueryWALReplica(planCtx))
 				workerContexts = make([]context.Context, len(requests))
 				workerCancels = make([]context.CancelFunc, len(requests))
+				attempts = make([]*searchprofile.Recorder, len(requests))
 				for i := range requests {
+					attempts[i] = profile.Child()
 					workerContexts[i], workerCancels[i] = context.WithCancel(streamCtx) //nolint:gosec // G118: the shard stream owns the cancel after setup; failures cancel it earlier.
 					if registerCancel != nil {
 						registerCancel(workerCancels[i])
@@ -350,19 +431,35 @@ func (s *shardViewQueryClient) SearchStreams(
 					}
 					workerRequest := proto.Clone(plannedRequest).(*internalpb.SearchRequest)
 					workerRequest.MvccTimestamp = legacyMVCCForNode(plan.GetMvcc(), node)
+					opened := time.Now()
 					stream, err := s.queryServiceClient.SearchOnViewStream(workerContexts[index], node, &viewpb.SearchOnViewRequest{
 						LegacyReq: workerRequest, SegmentSelection: segmentSelection, ShardId: shardID.IntoProto(),
 						Version: plan.Version, Mvcc: plan.GetMvcc(), StreamChunkBytes: int64(chunkBytes), ExecutionOptions: stage.options,
 					})
 					if err != nil {
+						// Like in Search, an RPC that failed to open counts too.
+						profile.ObserveSince(searchprofile.ProxyShardRPC, opened, workNodeID(node))
 						return err
 					}
 					if stream == nil {
 						return merr.WrapErrServiceInternalMsg("SearchOnViewStream returned a nil stream for work node %s", node.String())
 					}
 					mu.Lock()
+					attempt := attempts[index]
 					child := &workerReduceStream[*internalpb.SearchResults]{
 						ReduceStream: stream, node: node, shardID: shardID,
+						// The node sends its first Chunk, or its error, after its search
+						// finished, so the RPC is timed from opening to that first receive,
+						// or to its close if it is closed first. Like in Search, every RPC
+						// counts, whether its attempt is kept or not.
+						onFirstRecv: func() {
+							profile.ObserveSince(searchprofile.ProxyShardRPC, opened, workNodeID(node))
+						},
+						// The node attaches its stages to its first Chunk. They are taken
+						// out before the reducer, so they go no further.
+						onChunk: func(chunk *internalpb.SearchResults) {
+							attempt.Merge(searchprofile.Take(chunk.GetStatus()))
+						},
 					}
 					if stage.filters != nil {
 						// Include filter costs and feature bits once per worker, not once per Chunk.
@@ -417,6 +514,14 @@ func (s *shardViewQueryClient) SearchStreams(
 	if planCtx == nil {
 		planCtx = ctx
 	}
+	profiled := func(index int, stream searchreducestream.ReduceStream) searchreducestream.ReduceStream {
+		return &profiledSearchStream{ReduceStream: stream, merge: func() {
+			// No Recorder when the attempt dispatched to no work node.
+			if index < len(attempts) {
+				profile.Merge(attempts[index].Stages())
+			}
+		}}
+	}
 	if req.Req.GetIsAdvanced() {
 		streams, cancels, plan, err := open(planCtx, registerCancel)
 		if err != nil {
@@ -426,6 +531,7 @@ func (s *shardViewQueryClient) SearchStreams(
 			streams[i] = &shardReduceStream[*internalpb.SearchResults]{
 				stream: streams[i], ctx: ctx, cancel: cancels[i], plan: plan,
 			}
+			streams[i] = profiled(i, streams[i])
 		}
 		return streams, plan, nil
 	}
@@ -448,6 +554,7 @@ func (s *shardViewQueryClient) SearchStreams(
 			return next[0], cancels[0], nextPlan, nil
 		},
 	}
+	streams[0] = profiled(0, streams[0])
 	return streams, plan, nil
 }
 
@@ -622,6 +729,7 @@ type shardExecParams struct {
 	retryErrors      []error                   // Worker failures from previous whole-Proxy attempts.
 	retryState       *shardRetryState          // Streaming keeps setup and receive retries in one budget.
 	cancelStreams    func()                    // Cancels worker opens in a failed streaming attempt.
+	profile          *searchprofile.Recorder   // When set, records how long each GetQueryPlan took.
 	// buildPlanReq creates the GetQueryPlanRequest for a target shard.
 	buildPlanReq func(targetShardID qviews.ShardID) *viewpb.GetQueryPlanRequest
 	// consumeResponse accepts inline SN results before worker dispatch.
@@ -782,8 +890,10 @@ func (s *shardViewQueryClient) executeShard(
 		// Phase 1: GetQueryPlan with consistency routing.
 		planReq := params.buildPlanReq(targetShardID)
 		planTimer := clientPlan.Begin()
+		planStart := time.Now()
 		response, source, err := s.executeGetQueryPlan(ctx, targetShardID, planReq, params)
 		planTimer.End(err)
+		params.profile.ObserveSince(searchprofile.ProxyQueryPlan, planStart, 0)
 		if err != nil {
 			if isOverloadErr(err) {
 				retry.lastErr, overloadErr = err, err
@@ -895,8 +1005,10 @@ func (s *shardViewQueryClient) executeReplica(ctx context.Context, targetShardID
 	metrics.QueryStageItems.WithLabelValues("proxy", "shard_query", "attempt", "attempts").Inc()
 	planReq := params.buildPlanReq(targetShardID)
 	planTimer := clientPlan.Begin()
+	planStart := time.Now()
 	response, source, err := s.executeGetQueryPlan(ctx, targetShardID, planReq, params)
 	planTimer.End(err)
+	params.profile.ObserveSince(searchprofile.ProxyQueryPlan, planStart, 0)
 	if err != nil {
 		return nil, false, err
 	}
