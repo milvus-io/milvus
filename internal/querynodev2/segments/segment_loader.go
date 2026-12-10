@@ -51,6 +51,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
+	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
 	"github.com/milvus-io/milvus/internal/util/vecindexmgr"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -123,7 +124,7 @@ type requestResourceResult struct {
 }
 
 type LoadResourceReservation interface {
-	Release()
+	Release(loadErr error)
 }
 
 type loadResourceReservation struct {
@@ -132,9 +133,9 @@ type loadResourceReservation struct {
 	once   sync.Once
 }
 
-func (r *loadResourceReservation) Release() {
+func (r *loadResourceReservation) Release(loadErr error) {
 	r.once.Do(func() {
-		r.loader.freeRequestResource(r.result)
+		r.loader.freeRequestResource(r.result, loadErr)
 	})
 }
 
@@ -248,7 +249,7 @@ func (loader *segmentLoader) Load(ctx context.Context,
 	segmentType SegmentType,
 	version int64,
 	segments ...*querypb.SegmentLoadInfo,
-) ([]Segment, error) {
+) (_ []Segment, err error) {
 	if len(segments) == 0 {
 		mlog.Info(context.TODO(), "no segment to load")
 		return nil, nil
@@ -274,17 +275,14 @@ func (loader *segmentLoader) Load(ctx context.Context,
 	// continue to wait other task done
 	mlog.Info(context.TODO(), "start loading...", mlog.Int("segmentNum", len(segments)), mlog.Int("afterFilter", len(infos)))
 
-	var err error
-	var requestResourceResult requestResourceResult
-
 	// Check memory & storage limit
 	// no need to check resource for lazy load here
-	requestResourceResult, err = loader.requestResource(ctx, infos...)
+	requestResourceResult, err := loader.requestResource(ctx, infos...)
 	if err != nil {
 		mlog.Warn(context.TODO(), "request resource failed", mlog.Err(err))
 		return nil, err
 	}
-	defer loader.freeRequestResource(requestResourceResult)
+	defer func() { loader.freeRequestResource(requestResourceResult, err) }()
 
 	newSegments := typeutil.NewConcurrentMap[int64, Segment]()
 	loaded := typeutil.NewConcurrentMap[int64, Segment]()
@@ -621,11 +619,18 @@ func (loader *segmentLoader) ReserveLoadResourceWithSchema(ctx context.Context, 
 }
 
 // freeRequestResource returns request memory & storage usage request.
-func (loader *segmentLoader) freeRequestResource(requestResourceResult requestResourceResult) {
+func (loader *segmentLoader) freeRequestResource(requestResourceResult requestResourceResult, loadErr error) {
 	resource := requestResourceResult.Resource
+	if loadErr != nil && resource.DiskSize > 0 {
+		// Keep the reservation in flight until the scan accounts for any files left
+		// behind. A scan error blocks admission until a later scan succeeds.
+		loader.refreshDiskUsage(segcore.GetLocalUsedSize)
+	}
 	loader.mut.Lock()
 	loader.committedResource.Sub(resource)
-	loader.pendingDiskReservationBytes += resource.DiskSize
+	if loadErr == nil {
+		loader.pendingDiskReservationBytes += resource.DiskSize
+	}
 	loader.mut.Unlock()
 
 	if paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.GetAsBool() {
@@ -1687,7 +1692,7 @@ func readExternalFiles(
 
 // LoadDeltaLogs load deltalog and write delta data into provided segment.
 // it also executes resource protection logic in case of OOM.
-func (loader *segmentLoader) LoadDeltaLogs(ctx context.Context, segment Segment, loadInfo *querypb.SegmentLoadInfo) error {
+func (loader *segmentLoader) LoadDeltaLogs(ctx context.Context, segment Segment, loadInfo *querypb.SegmentLoadInfo) (err error) {
 	collection := loader.manager.Collection.Get(segment.Collection())
 	if collection == nil {
 		return merr.WrapErrCollectionNotFound(segment.Collection())
@@ -1705,7 +1710,7 @@ func (loader *segmentLoader) LoadDeltaLogs(ctx context.Context, segment Segment,
 		mlog.Warn(context.TODO(), "request resource failed", mlog.Err(err))
 		return err
 	}
-	defer loader.freeRequestResource(requestResourceResult)
+	defer func() { loader.freeRequestResource(requestResourceResult, err) }()
 	return loader.loadDeltalogs(ctx, segment, loadInfo)
 }
 
@@ -2151,7 +2156,7 @@ func prepareIndexLoadParams(indexInfos []*querypb.FieldIndexInfo) error {
 
 func (loader *segmentLoader) ReopenSegments(ctx context.Context,
 	loadInfos []*querypb.SegmentLoadInfo,
-) error {
+) (err error) {
 	schemas := make(map[int64]*schemapb.CollectionSchema)
 	loadInfos = lo.Map(loadInfos, func(info *querypb.SegmentLoadInfo, _ int) *querypb.SegmentLoadInfo {
 		schema, ok := schemas[info.GetCollectionID()]
@@ -2175,7 +2180,7 @@ func (loader *segmentLoader) ReopenSegments(ctx context.Context,
 		mlog.Warn(context.TODO(), "reopen segment request resource failed", mlog.Err(err))
 		return err
 	}
-	defer loader.freeRequestResource(requestResourceResult)
+	defer func() { loader.freeRequestResource(requestResourceResult, err) }()
 
 	for _, info := range infos {
 		segment := loader.manager.Segment.GetSealed(info.GetSegmentID())

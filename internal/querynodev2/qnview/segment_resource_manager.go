@@ -623,16 +623,16 @@ func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collec
 	}
 	if m.estimator != nil {
 		reserveResourceStartedAt := time.Now()
-		reservation, err := m.estimator.Reserve(ctx, info, collection)
+		reservation, reserveErr := m.estimator.Reserve(ctx, info, collection)
 		timing.reserveResource = time.Since(reserveResourceStartedAt)
-		segmentReserve.Observe(timing.reserveResource, stage.Outcome(err))
-		if err != nil {
-			return nil, err
+		segmentReserve.Observe(timing.reserveResource, stage.Outcome(reserveErr))
+		if reserveErr != nil {
+			return nil, reserveErr
 		}
 		if reservation != nil {
 			defer func() {
 				releaseResourceStartedAt := time.Now()
-				reservation.Release()
+				reservation.Release(err)
 				timing.releaseResource = time.Since(releaseResourceStartedAt)
 				segmentUnreserve.Observe(timing.releaseResource, stage.Success)
 			}()

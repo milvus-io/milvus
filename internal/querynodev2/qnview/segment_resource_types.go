@@ -145,5 +145,5 @@ type SegmentResourceEstimator interface {
 }
 
 type ResourceReservation interface {
-	Release()
+	Release(loadErr error)
 }

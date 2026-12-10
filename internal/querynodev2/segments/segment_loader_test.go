@@ -185,7 +185,7 @@ func TestDiskReservationUntilSample(t *testing.T) {
 	_, err = request(3, 2*chunk)
 	require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
 
-	loader.freeRequestResource(first)
+	loader.freeRequestResource(first, nil)
 	_, err = request(3, 2*chunk)
 	require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed, "releasing a reservation must not create free space")
 	raw, err := loader.GetLocalDiskUsage()
@@ -200,7 +200,7 @@ func TestDiskReservationUntilSample(t *testing.T) {
 
 	// The scan covers the first load but has already visited the second load's directory.
 	loader.refreshDiskUsage(func(string) (int64, error) {
-		loader.freeRequestResource(second)
+		loader.freeRequestResource(second, nil)
 		return sampled + chunk, nil
 	})
 	_, err = request(3, 2*chunk)
@@ -211,6 +211,62 @@ func TestDiskReservationUntilSample(t *testing.T) {
 	retry, err := request(3, 2*chunk)
 	require.NoError(t, err)
 	require.EqualValues(t, 2*chunk, retry.Resource.DiskSize)
+}
+
+func TestFailedLoadRefreshesDiskUsage(t *testing.T) {
+	ctx := context.Background()
+	const chunk = 128 << 20
+	loader := newResourceTestLoader(t, false, &ResourceUsage{DiskSize: chunk})
+	loader.duf.ctx = ctx
+	loader.manager = NewManager()
+	loader.manager.Collection.(*collectionManager).collections[1] = NewCollectionWithoutSegcoreForTest(1, &schemapb.CollectionSchema{})
+	loader.loadingSegments = typeutil.NewConcurrentMap[int64, *loadResult]()
+
+	cfg := &paramtable.Get().QueryNodeCfg
+	limit := int64(float64(cfg.DiskCapacityLimit.GetAsUint64()) * cfg.MaxDiskUsagePercentage.GetAsFloat())
+	sampled := limit - 2*chunk
+	loader.duf.usage.Store(sampled - chunk) // One chunk of new files will be found by the forced scan.
+	loadErr := errors.New("physical load failed")
+	defer mockey.Mock(NewSegment).Return(nil, loadErr).Build().UnPatch()
+	var scanErr error
+	scans := 0
+	defer mockey.Mock(segcore.GetLocalUsedSize).To(func(string) (int64, error) {
+		scans++
+		require.EqualValues(t, chunk, loader.committedResource.DiskSize)
+		return sampled, scanErr
+	}).Build().UnPatch()
+
+	failLoad := func() error {
+		_, err := loader.Load(ctx, 1, SegmentTypeSealed, 1, &querypb.SegmentLoadInfo{CollectionID: 1, SegmentID: 1})
+		return err
+	}
+	for range 2 {
+		require.ErrorIs(t, failLoad(), loadErr)
+		require.Zero(t, loader.committedResource)
+		require.Zero(t, loader.pendingDiskReservationBytes)
+	}
+	raw, err := loader.GetLocalDiskUsage()
+	require.NoError(t, err)
+	require.Equal(t, sampled, raw)
+	other := &querypb.SegmentLoadInfo{CollectionID: 1, SegmentID: 2}
+	result, err := loader.requestResource(ctx, other)
+	require.NoError(t, err)
+	loader.freeRequestResource(result, nil)
+	require.Equal(t, 2, scans)
+
+	// A failed scan keeps the successful load pending and blocks new admission.
+	scanErr = errors.New("disk scan failed")
+	require.ErrorIs(t, failLoad(), loadErr)
+	require.Zero(t, loader.committedResource)
+	require.EqualValues(t, chunk, loader.pendingDiskReservationBytes)
+	require.ErrorIs(t, failLoad(), scanErr)
+	require.Equal(t, 3, scans)
+
+	// The next successful sample includes any files the failed load left behind.
+	loader.refreshDiskUsage(func(string) (int64, error) { return limit - chunk/2, nil })
+	require.Zero(t, loader.pendingDiskReservationBytes)
+	_, err = loader.requestResource(ctx, other)
+	require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
 }
 
 func TestGetLocalDiskUsage(t *testing.T) {
@@ -4034,7 +4090,7 @@ func TestReopenSegmentsResourceAndMissingSegment(t *testing.T) {
 			request := mockey.Mock((*segmentLoader).requestResource).Return(requestResourceResult{}, resourceErr).Build()
 			defer request.UnPatch()
 			freed := 0
-			free := mockey.Mock((*segmentLoader).freeRequestResource).To(func(_ *segmentLoader, _ requestResourceResult) {
+			free := mockey.Mock((*segmentLoader).freeRequestResource).To(func(_ *segmentLoader, _ requestResourceResult, _ error) {
 				freed++
 			}).Build()
 			defer free.UnPatch()
@@ -4123,7 +4179,7 @@ func TestLoadingResourceJSONFlatReservation(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, resource, result.Resource)
 				require.Zero(t, released)
-				loader.freeRequestResource(result)
+				loader.freeRequestResource(result, nil)
 			}
 			require.Equal(t, 1, released)
 			require.Zero(t, loader.committedResource)
@@ -4186,7 +4242,7 @@ func TestLoadingResourceReturnUnlocksAccounting(t *testing.T) {
 	workers.Add(1)
 	go func() {
 		defer workers.Done()
-		loader.freeRequestResource(requestResourceResult{Resource: previous})
+		loader.freeRequestResource(requestResourceResult{Resource: previous}, nil)
 	}()
 	require.Equal(t, previous, <-entered)
 	workers.Add(1)
@@ -4343,8 +4399,8 @@ func TestLoadingResourceConcurrentCommit(t *testing.T) {
 	}
 	for result := range results {
 		reservation := &loadResourceReservation{loader: loader, result: result}
-		reservation.Release()
-		reservation.Release()
+		reservation.Release(nil)
+		reservation.Release(nil)
 	}
 	require.Zero(t, loader.committedResource)
 }
