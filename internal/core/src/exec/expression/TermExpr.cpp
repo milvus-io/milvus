@@ -642,7 +642,8 @@ PhyTermFilterExpr::ExecJsonInVariableByStats() {
                         }
                     }
                 };
-                index->ExecutorForShreddingData<ColType>(op_ctx_,
+                index->ExecutorForShreddingData<ColType>(PrefetchGroup(),
+                                                         op_ctx_,
                                                          target_field,
                                                          shredding_executor,
                                                          nullptr,

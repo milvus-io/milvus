@@ -255,7 +255,8 @@ class JsonKeyStats {
     int64_t
     ExecutorForGettingValid(milvus::OpContext* op_ctx,
                             const std::string& path,
-                            TargetBitmapView valid_res) {
+                            TargetBitmapView valid_res,
+                            std::optional<uint64_t> prefetch_group = {}) {
         size_t processed_size = 0;
         // if path is not in shredding_columns_, return 0
         if (shredding_columns_.find(path) == shredding_columns_.end()) {
@@ -270,8 +271,10 @@ class JsonKeyStats {
         if (!column->IsNullable() || num_rows == 0) {
             return num_rows;
         }
-        auto cursor =
-            column->Scan(op_ctx, ScanOptions::ForData(0, TargetType::None));
+        auto options = ScanOptions::ForData(0, TargetType::None);
+        options.prefetch = prefetch_group.has_value();
+        options.prefetch_group = prefetch_group.value_or(0);
+        auto cursor = column->Scan(op_ctx, options);
         AssertInfo(cursor != nullptr,
                    "Shredding column {} does not support validity scan",
                    path);
@@ -306,6 +309,28 @@ class JsonKeyStats {
         TargetBitmapView res,
         TargetBitmapView valid_res,
         ValTypes... values) {
+        return ExecutorForShreddingData<T>({},
+                                           op_ctx,
+                                           path,
+                                           std::move(func),
+                                           std::move(skip_func),
+                                           res,
+                                           valid_res,
+                                           values...);
+    }
+
+    template <typename T, typename FUNC, typename... ValTypes>
+    int64_t
+    ExecutorForShreddingData(
+        std::optional<uint64_t> prefetch_group,
+        milvus::OpContext* op_ctx,
+        const std::string& path,
+        FUNC func,
+        std::function<bool(const milvus::SkipIndex&, std::string, int)>
+            skip_func,
+        TargetBitmapView res,
+        TargetBitmapView valid_res,
+        ValTypes... values) {
         milvus::detail::ColumnFilterPtr filter;
         if (skip_func) {
             filter = std::make_shared<milvus::detail::ColumnFilter>(
@@ -315,8 +340,15 @@ class JsonKeyStats {
                     return skip_func(skip_index_, path, cell_id);
                 });
         }
-        return ScanShreddingData<T>(
-            op_ctx, path, func, filter, nullptr, res, valid_res, values...);
+        return ScanShreddingData<T>(prefetch_group,
+                                    op_ctx,
+                                    path,
+                                    func,
+                                    filter,
+                                    nullptr,
+                                    res,
+                                    valid_res,
+                                    values...);
     }
 
     // EXISTS has already resolved the rows set in resolved. Skip their entire
@@ -330,14 +362,22 @@ class JsonKeyStats {
                                        TargetBitmapView res,
                                        TargetBitmapView valid_res,
                                        TargetBitmapView resolved) {
-        return ScanShreddingData<T>(
-            op_ctx, path, func, nullptr, &resolved, res, valid_res, resolved);
+        return ScanShreddingData<T>({},
+                                    op_ctx,
+                                    path,
+                                    func,
+                                    nullptr,
+                                    &resolved,
+                                    res,
+                                    valid_res,
+                                    resolved);
     }
 
  private:
     template <typename T, typename FUNC, typename... ValTypes>
     int64_t
-    ScanShreddingData(milvus::OpContext* op_ctx,
+    ScanShreddingData(std::optional<uint64_t> prefetch_group,
+                      milvus::OpContext* op_ctx,
                       const std::string& path,
                       FUNC& func,
                       milvus::detail::ColumnFilterPtr filter,
@@ -365,6 +405,8 @@ class JsonKeyStats {
         auto options =
             ColumnInterface::ScanOptions::ForData(0, TargetTypeOf<T>());
         options.filter = std::move(filter);
+        options.prefetch = prefetch_group.has_value();
+        options.prefetch_group = prefetch_group.value_or(0);
         auto cursor = column->Scan(op_ctx, options);
         AssertInfo(cursor != nullptr,
                    "Shredding column {} does not support data scan",
@@ -485,10 +527,13 @@ class JsonKeyStats {
     void
     PrefetchTypedColumns(OpContext* ctx,
                          const std::string& pointer,
-                         std::initializer_list<JSONType> types) const;
+                         std::initializer_list<JSONType> types,
+                         bool rolling = false) const;
 
     void
-    PrefetchExistsColumns(OpContext* ctx, const std::string& pointer) const;
+    PrefetchExistsColumns(OpContext* ctx,
+                          const std::string& pointer,
+                          bool rolling = false) const;
 
     bool
     HasAllShreddingFields(const std::string& pointer,

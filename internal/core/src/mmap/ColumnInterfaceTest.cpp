@@ -19,6 +19,10 @@
 #include <arrow/array/builder_binary.h>
 #include <array>
 #include <cstring>
+#include <condition_variable>
+#include <chrono>
+#include <future>
+#include <mutex>
 #include <iterator>
 #include <memory>
 #include <numeric>
@@ -28,12 +32,15 @@
 #include <utility>
 #include <vector>
 
+#include <folly/ScopeGuard.h>
+
 #include "common/Chunk.h"
 #include "common/ChunkWriter.h"
 #include "common/GroupChunk.h"
 #include "mmap/ChunkedColumn.h"
 #include "mmap/ChunkedColumnFilter.h"
 #include "mmap/ChunkedColumnGroup.h"
+#include "storage/PrefetchThreadPool.h"
 #include "test_utils/cachinglayer_test_utils.h"
 
 namespace milvus {
@@ -54,9 +61,38 @@ constexpr int64_t kVectorArrayFieldId = 2;
 constexpr int64_t kVectorArrayRows = 4;
 constexpr int64_t kVectorArrayDim = 2;
 
+// Translators may complete on either the demand thread or a prefetch worker.
+class FetchedCells {
+ public:
+    void
+    insert(cachinglayer::cid_t id) {
+        std::lock_guard lock(mutex_);
+        ids_.insert(id);
+        changed_.notify_all();
+    }
+    auto
+    Snapshot() const {
+        std::lock_guard lock(mutex_);
+        return ids_;
+    }
+    bool
+    WaitFor(std::set<cachinglayer::cid_t> expected) {
+        std::unique_lock lock(mutex_);
+        return changed_.wait_for(lock, std::chrono::seconds(5), [&] {
+            return std::includes(
+                ids_.begin(), ids_.end(), expected.begin(), expected.end());
+        });
+    }
+
+ private:
+    mutable std::mutex mutex_;
+    std::condition_variable changed_;
+    std::set<cachinglayer::cid_t> ids_;
+};
+
 struct ColumnFixture {
     std::shared_ptr<ChunkStorage> column;
-    std::shared_ptr<std::set<cachinglayer::cid_t>> fetched;
+    std::shared_ptr<FetchedCells> fetched;
     std::shared_ptr<std::vector<std::vector<int64_t>>> pin_requests;
     // Keeps chunk data buffers alive for the column's lifetime.
     std::shared_ptr<void> buffer_holder;
@@ -213,11 +249,10 @@ BuildStringChunkBuffer(const std::vector<std::string>& values) {
 
 class CountingChunkTranslator : public TestChunkTranslator {
  public:
-    CountingChunkTranslator(
-        std::vector<int64_t> rows,
-        std::string key,
-        std::vector<std::unique_ptr<Chunk>>&& chunks,
-        std::shared_ptr<std::set<cachinglayer::cid_t>> fetched)
+    CountingChunkTranslator(std::vector<int64_t> rows,
+                            std::string key,
+                            std::vector<std::unique_ptr<Chunk>>&& chunks,
+                            std::shared_ptr<FetchedCells> fetched)
         : TestChunkTranslator(
               std::move(rows), std::move(key), std::move(chunks)),
           fetched_(std::move(fetched)) {
@@ -233,7 +268,7 @@ class CountingChunkTranslator : public TestChunkTranslator {
     }
 
  private:
-    std::shared_ptr<std::set<cachinglayer::cid_t>> fetched_;
+    std::shared_ptr<FetchedCells> fetched_;
 };
 
 class CountingGroupChunkTranslator : public TestGroupChunkTranslator {
@@ -243,7 +278,7 @@ class CountingGroupChunkTranslator : public TestGroupChunkTranslator {
         std::vector<int64_t> rows,
         std::string key,
         std::vector<std::unique_ptr<GroupChunk>>&& chunks,
-        std::shared_ptr<std::set<cachinglayer::cid_t>> fetched)
+        std::shared_ptr<FetchedCells> fetched)
         : TestGroupChunkTranslator(
               num_fields, std::move(rows), std::move(key), std::move(chunks)),
           fetched_(std::move(fetched)) {
@@ -259,7 +294,7 @@ class CountingGroupChunkTranslator : public TestGroupChunkTranslator {
     }
 
  private:
-    std::shared_ptr<std::set<cachinglayer::cid_t>> fetched_;
+    std::shared_ptr<FetchedCells> fetched_;
 };
 
 class ScanCountingChunkedColumn : public ChunkedColumn {
@@ -272,6 +307,17 @@ class ScanCountingChunkedColumn : public ChunkedColumn {
         : ChunkedColumn(std::move(slot), field_meta),
           pin_requests_(std::move(pin_requests)),
           cell_reads_(std::move(cell_reads)) {
+    }
+
+    detail::CellPrefetchSource
+    MakeCellPrefetchSource(OpContext* ctx) const override {
+        auto source = ChunkedColumn::MakeCellPrefetchSource(ctx);
+        source.pin = [pin = std::move(source.pin), requests = pin_requests_](
+                         OpContext* ctx, int64_t id, bool* waited) {
+            requests->push_back({id});
+            return pin(ctx, id, waited);
+        };
+        return source;
     }
 
     PinWrapper<Chunk*>
@@ -331,6 +377,17 @@ class ScanCountingProxyChunkColumn : public ProxyChunkColumn {
           cell_reads_(std::move(cell_reads)) {
     }
 
+    detail::CellPrefetchSource
+    MakeCellPrefetchSource(OpContext* ctx) const override {
+        auto source = ProxyChunkColumn::MakeCellPrefetchSource(ctx);
+        source.pin = [pin = std::move(source.pin), requests = pin_requests_](
+                         OpContext* ctx, int64_t id, bool* waited) {
+            requests->push_back({id});
+            return pin(ctx, id, waited);
+        };
+        return source;
+    }
+
     PinWrapper<Chunk*>
     GetChunk(milvus::OpContext* op_ctx, int64_t chunk_id) const override {
         pin_requests_->emplace_back(std::vector<int64_t>{chunk_id});
@@ -384,6 +441,18 @@ class ScanCountingStringColumn : public ChunkedVariableColumn<std::string> {
         std::shared_ptr<std::vector<std::vector<int64_t>>> pin_requests)
         : ChunkedVariableColumn<std::string>(std::move(slot), field_meta),
           pin_requests_(std::move(pin_requests)) {
+    }
+
+    detail::CellPrefetchSource
+    MakeCellPrefetchSource(OpContext* ctx) const override {
+        auto source =
+            ChunkedVariableColumn<std::string>::MakeCellPrefetchSource(ctx);
+        source.pin = [pin = std::move(source.pin), requests = pin_requests_](
+                         OpContext* ctx, int64_t id, bool* waited) {
+            requests->push_back({id});
+            return pin(ctx, id, waited);
+        };
+        return source;
     }
 
     PinWrapper<Chunk*>
@@ -451,7 +520,7 @@ CreateNullableArrayColumn(const std::vector<std::vector<int64_t>>& first_rows,
         }
     }
 
-    auto fetched = std::make_shared<std::set<cachinglayer::cid_t>>();
+    auto fetched = std::make_shared<FetchedCells>();
     auto translator = std::make_unique<CountingChunkTranslator>(
         std::vector<int64_t>(num_cells, 2),
         "cc_nullable_array_iface",
@@ -488,7 +557,7 @@ struct ChunkedColumnFactory {
                                             (*buffers)[i].size()));
             start_logical_offset += spec.rows_per_chunk[i];
         }
-        auto fetched = std::make_shared<std::set<cachinglayer::cid_t>>();
+        auto fetched = std::make_shared<FetchedCells>();
         auto translator = std::make_unique<CountingChunkTranslator>(
             spec.rows_per_chunk, "cc_iface", std::move(chunks), fetched);
         auto fm = MakeTestFieldMeta(spec);
@@ -533,7 +602,7 @@ struct ProxyChunkColumnFactory {
             group_chunks.push_back(std::make_unique<GroupChunk>(fields));
             start_logical_offset += spec.rows_per_chunk[i];
         }
-        auto fetched = std::make_shared<std::set<cachinglayer::cid_t>>();
+        auto fetched = std::make_shared<FetchedCells>();
         auto translator = std::make_unique<CountingGroupChunkTranslator>(
             /*num_fields=*/1,
             spec.rows_per_chunk,
@@ -666,13 +735,13 @@ TYPED_TEST(ColumnInterfaceTest, BuildValidRowIdsBuildsFullMapping) {
                     true};
 
     auto fx = TypeParam::Create(spec);
-    EXPECT_TRUE(fx.fetched->empty());
+    EXPECT_TRUE(fx.fetched->Snapshot().empty());
 
     fx.column->BuildValidRowIds(nullptr);
-    EXPECT_EQ(fx.fetched->size(), 3u);
-    EXPECT_EQ(fx.fetched->count(0), 1u);
-    EXPECT_EQ(fx.fetched->count(1), 1u);
-    EXPECT_EQ(fx.fetched->count(2), 1u);
+    EXPECT_EQ(fx.fetched->Snapshot().size(), 3u);
+    EXPECT_EQ(fx.fetched->Snapshot().count(0), 1u);
+    EXPECT_EQ(fx.fetched->Snapshot().count(1), 1u);
+    EXPECT_EQ(fx.fetched->Snapshot().count(2), 1u);
 
     EXPECT_EQ(fx.column->GetValidCountInChunk(0), 3);
     EXPECT_EQ(fx.column->GetValidCountInChunk(1), 0);
@@ -701,7 +770,7 @@ TYPED_TEST(ColumnInterfaceTest, GetterPinPolicyPreservesScalarLifetime) {
         {
             auto getter =
                 fx.column->template OpenGetter<int32_t>(nullptr, policy);
-            EXPECT_TRUE(fx.fetched->empty());
+            EXPECT_TRUE(fx.fetched->Snapshot().empty());
             EXPECT_EQ(getter.GetOwn(row), 3);
             if (fx.group) {
                 fx.group->ManualEvictCache();
@@ -709,7 +778,7 @@ TYPED_TEST(ColumnInterfaceTest, GetterPinPolicyPreservesScalarLifetime) {
                 fx.column->ManualEvictCache();
             }
             EXPECT_EQ(fx.column->CellsLoaded(&row, 1), policy == Policy::Cache);
-            EXPECT_EQ(fx.fetched->size(), 1u);
+            EXPECT_EQ(fx.fetched->Snapshot().size(), 1u);
         }
     }
 }
@@ -721,7 +790,7 @@ TYPED_TEST(ColumnInterfaceTest, CellsLoadedDoesNotFetchCells) {
     const int64_t offsets[] = {0, 6};
 
     EXPECT_FALSE(fx.column->CellsLoaded(offsets, std::size(offsets)));
-    EXPECT_TRUE(fx.fetched->empty());
+    EXPECT_TRUE(fx.fetched->Snapshot().empty());
 }
 
 TYPED_TEST(ColumnInterfaceTest, CellsLoadedTracksFetchedCells) {
@@ -745,8 +814,8 @@ TYPED_TEST(ColumnInterfaceTest, CellsLoadedTracksFetchedCells) {
         fx.column->CellsLoaded(chunk0_offsets, std::size(chunk0_offsets)));
     EXPECT_FALSE(
         fx.column->CellsLoaded(mixed_offsets, std::size(mixed_offsets)));
-    EXPECT_EQ(fx.fetched->size(), 1u);
-    EXPECT_EQ(fx.fetched->count(1), 1u);
+    EXPECT_EQ(fx.fetched->Snapshot().size(), 1u);
+    EXPECT_EQ(fx.fetched->Snapshot().count(1), 1u);
 }
 
 TYPED_TEST(ColumnInterfaceTest, BuildValidRowIdsNonNullableIsNoop) {
@@ -757,7 +826,7 @@ TYPED_TEST(ColumnInterfaceTest, BuildValidRowIdsNonNullableIsNoop) {
 
     EXPECT_FALSE(fx.column->GetOffsetMapping().IsEnabled());
     EXPECT_EQ(fx.column->GetValidCountInChunk(0), 5);
-    EXPECT_TRUE(fx.fetched->empty());
+    EXPECT_TRUE(fx.fetched->Snapshot().empty());
 }
 
 TYPED_TEST(ColumnInterfaceTest,
@@ -803,9 +872,9 @@ TYPED_TEST(ColumnInterfaceTest,
     EXPECT_EQ(values, (std::vector<int32_t>{0, 2, 3, 8, 11}));
     EXPECT_FALSE(fx.column->GetOffsetMapping().IsEnabled());
     EXPECT_TRUE(fx.column->GetValidData().empty());
-    EXPECT_EQ(fx.fetched->size(), 2u);
-    EXPECT_EQ(fx.fetched->count(0), 1u);
-    EXPECT_EQ(fx.fetched->count(2), 1u);
+    EXPECT_EQ(fx.fetched->Snapshot().size(), 2u);
+    EXPECT_EQ(fx.fetched->Snapshot().count(0), 1u);
+    EXPECT_EQ(fx.fetched->Snapshot().count(2), 1u);
 }
 
 TYPED_TEST(ColumnInterfaceTest,
@@ -1000,7 +1069,7 @@ TYPED_TEST(ColumnInterfaceTest, FixedWidthDataScanReturnsNaturalChunkBatches) {
                                       1, ColumnInterface::TargetType::Int32));
     ASSERT_NE(cursor, nullptr);
     EXPECT_TRUE(fx.pin_requests->empty());
-    EXPECT_TRUE(fx.fetched->empty());
+    EXPECT_TRUE(fx.fetched->Snapshot().empty());
 
     ColumnInterface::ScanBatch batch;
     ASSERT_TRUE(cursor->Next(
@@ -1023,10 +1092,10 @@ TYPED_TEST(ColumnInterfaceTest, FixedWidthDataScanReturnsNaturalChunkBatches) {
     EXPECT_EQ(fx.pin_requests->size(), 2u);
     EXPECT_EQ((*fx.pin_requests)[0], (std::vector<int64_t>{0}));
     EXPECT_EQ((*fx.pin_requests)[1], (std::vector<int64_t>{1}));
-    EXPECT_EQ(*fx.fetched, (std::set<cachinglayer::cid_t>{0, 1}));
+    EXPECT_EQ(fx.fetched->Snapshot(), (std::set<cachinglayer::cid_t>{0, 1}));
 }
 
-TYPED_TEST(ColumnInterfaceTest, PrefetchOptionBatchWarmsRemainingCells) {
+TYPED_TEST(ColumnInterfaceTest, UngroupedPrefetchWarmsBeforeDemandPins) {
     ColumnSpec spec{{3, 2},
                     {{true, false, true}, {false, true}},
                     /*nullable=*/true};
@@ -1039,9 +1108,8 @@ TYPED_TEST(ColumnInterfaceTest, PrefetchOptionBatchWarmsRemainingCells) {
                                  ColumnInterface::ScanOptions::ForData(
                                      0, ColumnInterface::TargetType::Int32));
     ASSERT_NE(plain, nullptr);
-    EXPECT_TRUE(fx.fetched->empty());
+    EXPECT_TRUE(fx.fetched->Snapshot().empty());
 
-    // With prefetch, creation batch-warms every remaining cell.
     auto cursor =
         fx.column->Scan(nullptr,
                         ColumnInterface::ScanOptions::ForData(
@@ -1050,7 +1118,7 @@ TYPED_TEST(ColumnInterfaceTest, PrefetchOptionBatchWarmsRemainingCells) {
                             ColumnInterface::ScanPinPolicy::ResultOwned,
                             /*prefetch=*/true));
     ASSERT_NE(cursor, nullptr);
-    EXPECT_EQ(*fx.fetched, (std::set<cachinglayer::cid_t>{0, 1}));
+    EXPECT_EQ(fx.fetched->Snapshot(), (std::set<cachinglayer::cid_t>{0, 1}));
     // Warmup loads cells but does not retain pins; reads still pin per Cell.
     EXPECT_TRUE(fx.pin_requests->empty());
 
@@ -1084,12 +1152,47 @@ TYPED_TEST(ColumnInterfaceTest, LogicalPrefetchRespectsStartAndValidity) {
             [](int64_t id) { return id == 1; },
             need_validity);
         fx.column->PrefetchFrom(nullptr, 7, filter);
-        EXPECT_TRUE(fx.fetched->empty());
+        EXPECT_TRUE(fx.fetched->Snapshot().empty());
         fx.column->PrefetchFrom(nullptr, 3, filter);
-        EXPECT_EQ(*fx.fetched,
+        EXPECT_EQ(fx.fetched->Snapshot(),
                   (need_validity ? std::set<cachinglayer::cid_t>{1, 2}
                                  : std::set<cachinglayer::cid_t>{2}));
     }
+}
+
+TYPED_TEST(ColumnInterfaceTest, GroupedScanPrefetchUsesTheBackgroundPool) {
+    auto pool = GetPrefetchThreadPool();
+    const auto threads = pool->numThreads();
+    SetPrefetchThreadPoolSize(1);
+    auto restore =
+        folly::makeGuard([&] { SetPrefetchThreadPoolSize(threads); });
+    std::promise<void> entered, release;
+    auto gate = release.get_future();
+    pool->add([&] {
+        entered.set_value();
+        gate.wait();
+    });
+    entered.get_future().wait();
+    auto release_worker = folly::makeGuard([&] { release.set_value(); });
+
+    ColumnSpec spec{{3, 2}, {}, /*nullable=*/false, DataType::INT32};
+    auto fx = TypeParam::Create(spec);
+    auto options = ColumnInterface::ScanOptions::ForData(
+        0, ColumnInterface::TargetType::Int32);
+    options.prefetch = true;
+    options.prefetch_group = 42;
+    auto cursor = fx.column->Scan(nullptr, options);
+    ASSERT_NE(cursor, nullptr);
+    EXPECT_TRUE(fx.fetched->Snapshot().empty());
+
+    release_worker.dismiss();
+    release.set_value();
+    ASSERT_TRUE(fx.fetched->WaitFor({0, 1}));
+    ColumnInterface::ScanBatch batch;
+    ASSERT_TRUE(cursor->Next(
+        3, ColumnInterface::ScanReadMode::DataAndValidity, &batch));
+    EXPECT_EQ(batch.size, 3);
+    EXPECT_EQ(batch.values.data_as<int32_t>()[0], 0);
 }
 
 TYPED_TEST(ColumnInterfaceTest,
@@ -1118,7 +1221,8 @@ TYPED_TEST(ColumnInterfaceTest,
         auto cursor = fx.column->Scan(nullptr, options);
         ASSERT_NE(cursor, nullptr);
         EXPECT_EQ(*decisions, (std::vector<int>{1, 1}));
-        EXPECT_EQ(*fx.fetched, (std::set<cachinglayer::cid_t>{1}));
+        ASSERT_TRUE(fx.fetched->WaitFor({1}));
+        EXPECT_EQ(fx.fetched->Snapshot(), (std::set<cachinglayer::cid_t>{1}));
 
         ColumnInterface::ScanBatch batch;
         ASSERT_TRUE(cursor->Next(
@@ -1148,7 +1252,9 @@ TYPED_TEST(ColumnInterfaceTest,
         auto cursor = fx.column->Scan(nullptr, options);
         ASSERT_NE(cursor, nullptr);
         EXPECT_EQ(*decisions, (std::vector<int>{1, 1}));
-        EXPECT_EQ(*fx.fetched, (std::set<cachinglayer::cid_t>{0, 1}));
+        ASSERT_TRUE(fx.fetched->WaitFor({0, 1}));
+        EXPECT_EQ(fx.fetched->Snapshot(),
+                  (std::set<cachinglayer::cid_t>{0, 1}));
 
         ColumnInterface::ScanBatch batch;
         ASSERT_TRUE(cursor->Next(
@@ -1197,7 +1303,8 @@ TYPED_TEST(ColumnInterfaceTest, PrefetchOptionSkipsZeroRowCells) {
                             /*prefetch=*/true));
     ASSERT_NE(cursor, nullptr);
     // Only non-empty remaining cells are warmed; the zero-row cell is skipped.
-    EXPECT_EQ(*fx.fetched, (std::set<cachinglayer::cid_t>{0, 2}));
+    ASSERT_TRUE(fx.fetched->WaitFor({0, 2}));
+    EXPECT_EQ(fx.fetched->Snapshot(), (std::set<cachinglayer::cid_t>{0, 2}));
     EXPECT_TRUE(fx.pin_requests->empty());
 }
 
@@ -1348,10 +1455,11 @@ TYPED_TEST(ColumnInterfaceTest, DataScanPreservesLegacyReaderPinGranularity) {
     if constexpr (all_cells) {
         EXPECT_EQ(*fx.pin_requests,
                   (std::vector<std::vector<int64_t>>{{0, 1, 2}}));
-        EXPECT_EQ(*fx.fetched, (std::set<cachinglayer::cid_t>{0, 1, 2}));
+        EXPECT_EQ(fx.fetched->Snapshot(),
+                  (std::set<cachinglayer::cid_t>{0, 1, 2}));
     } else {
         EXPECT_TRUE(fx.pin_requests->empty());
-        EXPECT_TRUE(fx.fetched->empty());
+        EXPECT_TRUE(fx.fetched->Snapshot().empty());
     }
 
     ScanBatch batch;
@@ -1407,7 +1515,7 @@ TYPED_TEST(ColumnInterfaceTest,
     auto cursor = fx.column->Scan(nullptr, options);
     ASSERT_NE(cursor, nullptr);
     EXPECT_EQ(*fx.pin_requests, (std::vector<std::vector<int64_t>>{{0, 1}}));
-    EXPECT_EQ(*fx.fetched, (std::set<cachinglayer::cid_t>{0, 1}));
+    EXPECT_EQ(fx.fetched->Snapshot(), (std::set<cachinglayer::cid_t>{0, 1}));
     ScanBatch batch;
     ASSERT_TRUE(cursor->Next(1, ScanReadMode::DataAndValidity, &batch));
     EXPECT_EQ(batch.row_id_start, 1);
@@ -1616,14 +1724,14 @@ TYPED_TEST(ColumnInterfaceTest, NonNullableScanRejectsValidityOnlyMode) {
                                   ColumnInterface::ScanOptions::ForData(
                                       0, ColumnInterface::TargetType::Int32));
     ASSERT_NE(cursor, nullptr);
-    EXPECT_TRUE(fx.fetched->empty());
+    EXPECT_TRUE(fx.fetched->Snapshot().empty());
     EXPECT_TRUE(fx.pin_requests->empty());
 
     ColumnInterface::ScanBatch batch;
     EXPECT_THROW(
         cursor->Next(3, ColumnInterface::ScanReadMode::ValidityOnly, &batch),
         std::exception);
-    EXPECT_TRUE(fx.fetched->empty());
+    EXPECT_TRUE(fx.fetched->Snapshot().empty());
     EXPECT_TRUE(fx.pin_requests->empty());
 }
 
@@ -1720,7 +1828,7 @@ TYPED_TEST(ColumnInterfaceTest, TakeCandidateMaskExcludesCellsBeforePin) {
             EXPECT_EQ(owned.values.template data_as<int32_t>()[0], 4);
             EXPECT_EQ(owned.values.template data_as<int32_t>()[2], 0);
             EXPECT_EQ(owned.values.template data_as<int32_t>()[4], 4);
-            EXPECT_EQ(fx.fetched->count(1), 0);
+            EXPECT_EQ(fx.fetched->Snapshot().count(1), 0);
             EXPECT_EQ(offsets[1], -1);
             EXPECT_FALSE(candidates[1]);
         }
@@ -1792,8 +1900,8 @@ TYPED_TEST(ColumnInterfaceTest, TakeCandidateMaskKeepsNullableFilterValidity) {
             EXPECT_EQ(skipped.is_valid, !nullable);
             EXPECT_FALSE(skipped.value);
             EXPECT_EQ(*take->template Get<int32_t>(2).value, 4);
-            EXPECT_EQ(fx.fetched->count(0), nullable ? 1 : 0);
-            EXPECT_EQ(fx.fetched->count(1), 0);
+            EXPECT_EQ(fx.fetched->Snapshot().count(0), nullable ? 1 : 0);
+            EXPECT_EQ(fx.fetched->Snapshot().count(1), 0);
         }
     }
 }
@@ -1936,6 +2044,30 @@ TYPED_TEST(ColumnInterfaceTest, TakeSkippedNullableRowsStillReadRealValidity) {
     EXPECT_EQ((*fx.pin_requests)[1], (std::vector<int64_t>{1}));
 }
 
+TYPED_TEST(ColumnInterfaceTest, SparseWindowUsesOnlyCandidateOffsets) {
+    ColumnSpec spec{{1, 1, 1, 1, 1, 1}, {}, false};
+    spec.data_type = DataType::INT32;
+    auto fx = TypeParam::Create(spec);
+    const int64_t offsets[]{5, 1, 3, 5};
+    TargetBitmap mask(4, true);
+    mask[2] = false;
+    TargetBitmapView selected(mask);
+    auto take = fx.column->Take(nullptr,
+                                {OffsetView::From(offsets, 4),
+                                 TargetType::Int32,
+                                 nullptr,
+                                 TakePinPolicy::CurrentCell,
+                                 &selected,
+                                 123});
+    ASSERT_NE(take, nullptr);
+    auto items = take->template Access<int32_t>();
+    for (auto position : {0, 1, 3}) {
+        EXPECT_EQ(items[position].value, offsets[position]);
+    }
+    take.reset();
+    EXPECT_EQ(fx.fetched->Snapshot(), (std::set<cachinglayer::cid_t>{1, 5}));
+}
+
 TYPED_TEST(ColumnInterfaceTest, TakeAccessorPreservesStateAfterGetOwn) {
     for (const auto policy :
          {TakePinPolicy::CurrentCell, TakePinPolicy::Batch}) {
@@ -2059,7 +2191,7 @@ TYPED_TEST(ColumnInterfaceTest,
                                  TakePinPolicy::Batch});
     ASSERT_NE(take, nullptr);
     EXPECT_EQ(*fx.pin_requests, (std::vector<std::vector<int64_t>>{{2, 0}}));
-    EXPECT_EQ(*fx.fetched, (std::set<cachinglayer::cid_t>{0, 2}));
+    EXPECT_EQ(fx.fetched->Snapshot(), (std::set<cachinglayer::cid_t>{0, 2}));
     EXPECT_EQ(*fx.cell_reads, (std::vector<int64_t>{2, 0}));
     const auto items = take->template Access<int32_t>();
     for (const auto i : {3, 0, 2, 1, 4, 0, 3}) {
@@ -2254,7 +2386,7 @@ TYPED_TEST(ColumnInterfaceTest,
                                   TakePinPolicy::Batch}),
                  std::exception);
     EXPECT_TRUE(fx.pin_requests->empty());
-    EXPECT_TRUE(fx.fetched->empty());
+    EXPECT_TRUE(fx.fetched->Snapshot().empty());
     const int32_t negative_offsets[]{0, -1};
     EXPECT_THROW(fx.column->Take(nullptr,
                                  {OffsetView::From(negative_offsets, 2),
@@ -2263,7 +2395,7 @@ TYPED_TEST(ColumnInterfaceTest,
                                   TakePinPolicy::Batch}),
                  std::exception);
     EXPECT_TRUE(fx.pin_requests->empty());
-    EXPECT_TRUE(fx.fetched->empty());
+    EXPECT_TRUE(fx.fetched->Snapshot().empty());
     auto empty = fx.column->Take(
         nullptr,
         {OffsetView::From(static_cast<const int64_t*>(nullptr), 0),
@@ -2338,7 +2470,7 @@ TYPED_TEST(ColumnInterfaceTest,
     ASSERT_NE(take, nullptr);
     EXPECT_EQ(calls, (std::array<int, 3>{1, 1, 1}));
     EXPECT_TRUE(fx.pin_requests->empty());
-    EXPECT_TRUE(fx.fetched->empty());
+    EXPECT_TRUE(fx.fetched->Snapshot().empty());
     EXPECT_TRUE(fx.cell_reads->empty());
     fx.column.reset();
     fx.group.reset();
@@ -3242,7 +3374,8 @@ TEST(ColumnInterfaceTest, TakeViewBatchesPreserveMaskSkipAndValidity) {
                 begin += batch.size;
             }
             EXPECT_EQ(begin, 7);
-            EXPECT_EQ(*fx.fetched, (std::set<cachinglayer::cid_t>{0, 1}));
+            EXPECT_EQ(fx.fetched->Snapshot(),
+                      (std::set<cachinglayer::cid_t>{0, 1}));
 
             take.reset();
             mask.reset();

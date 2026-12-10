@@ -1578,8 +1578,12 @@ TEST(SearchOnGrowingBitsetLifetime,
 
 TEST(SearchOnSealedColumnCancellation,
      LazyMaterializationUsesCallerContextAndAllowsRetry) {
-    for (const bool nullable : {false, true}) {
+    for (auto [nullable, prefetch] : {std::pair{false, false},
+                                      std::pair{false, true},
+                                      std::pair{true, false},
+                                      std::pair{true, true}}) {
         SCOPED_TRACE(nullable);
+        SCOPED_TRACE(prefetch);
         constexpr int64_t num_rows = 3;
         constexpr int64_t dim = 2;
         Schema schema;
@@ -1628,6 +1632,9 @@ TEST(SearchOnSealedColumnCancellation,
             std::make_shared<ProxyChunkColumn>(
                 group, field_id, schema[field_id]);
         auto search_info = MakeNullableRawVectorSearchInfo(field_id, 2);
+        if (prefetch) {
+            search_info.prefetch_group_ = 42;
+        }
         const std::vector<float> query_vector{2, 0};
         auto search = [&](OpContext* op_ctx) {
             SearchResult result;
@@ -1701,6 +1708,20 @@ TEST(SearchOnSealedColumnNullableRawBruteForce,
     ASSERT_EQ(result.seg_offsets_.size(), 1);
     ExpectTargetReturnedAndFilteredSkipped(
         result, fixture.target_logical, fixture.filtered_logical);
+}
+
+TEST(SearchOnSealedColumnNullableRawBruteForce,
+     PrefetchedChunksPreserveFilteredTopKAndDistances) {
+    auto fixture = MakeNullableRawVectorFixture();
+    auto info = MakeNullableRawVectorSearchInfo(fixture.vector_field, 3);
+    const std::vector<int64_t> chunks{256, 257, 511, 376};
+    auto expected = SearchSealedNullableRawBruteForce(fixture, info, chunks);
+    info.prefetch_group_ = 42;
+    auto actual = SearchSealedNullableRawBruteForce(fixture, info, chunks);
+    ExpectTargetReturnedAndFilteredSkipped(
+        actual, fixture.target_logical, fixture.filtered_logical);
+    EXPECT_EQ(actual.seg_offsets_, expected.seg_offsets_);
+    EXPECT_EQ(actual.distances_, expected.distances_);
 }
 
 TEST(SearchOnSealedColumnNullableRawBruteForce,

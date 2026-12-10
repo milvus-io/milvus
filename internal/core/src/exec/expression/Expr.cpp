@@ -119,21 +119,24 @@ SegmentExpr::PrefetchJsonStatsPath(OpContext* ctx,
                                    index::JsonKeyStats& stats,
                                    const std::string& pointer) const {
     using index::JSONType;
+    const bool rolling = PrefetchGroup().has_value();
     switch (is_json_contains_ ? DataType::ARRAY : value_type_) {
         case DataType::BOOL:
-            stats.PrefetchTypedColumns(ctx, pointer, {JSONType::BOOL});
+            stats.PrefetchTypedColumns(ctx, pointer, {JSONType::BOOL}, rolling);
             break;
         case DataType::INT64:
         case DataType::DOUBLE:
             stats.PrefetchTypedColumns(
-                ctx, pointer, {JSONType::INT64, JSONType::DOUBLE});
+                ctx, pointer, {JSONType::INT64, JSONType::DOUBLE}, rolling);
             break;
         case DataType::VARCHAR:
         case DataType::STRING:
-            stats.PrefetchTypedColumns(ctx, pointer, {JSONType::STRING});
+            stats.PrefetchTypedColumns(
+                ctx, pointer, {JSONType::STRING}, rolling);
             break;
         case DataType::ARRAY:
-            stats.PrefetchTypedColumns(ctx, pointer, {JSONType::ARRAY});
+            stats.PrefetchTypedColumns(
+                ctx, pointer, {JSONType::ARRAY}, rolling);
             break;
         default:
             break;
@@ -477,7 +480,12 @@ CompileExpression(const expr::TypedExprPtr& expr,
             op_ctx,
             context->get_segment(),
             context->get_active_count(),
-            context->query_config()->get_expr_batch_size());
+            context->query_config()->get_expr_batch_size(),
+            plan_options.prefetch_group != 0 &&
+                    ENABLE_DRIVER_PREFETCH.load(std::memory_order_relaxed) &&
+                    context->get_segment()->type() == SegmentType::Sealed
+                ? std::optional(plan_options.prefetch_group)
+                : std::nullopt);
     } else if (auto casted_expr =
                    std::dynamic_pointer_cast<const milvus::expr::ExistsExpr>(
                        expr)) {

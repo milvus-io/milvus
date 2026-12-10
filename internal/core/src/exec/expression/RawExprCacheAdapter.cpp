@@ -477,9 +477,8 @@ RawExprCacheAdapter::GetColumnInfo() const {
 }
 
 void
-RawExprCacheAdapter::PrefetchAsync(
-    const std::shared_ptr<folly::CPUThreadPoolExecutor> prefetch_pool,
-    const folly::CancellationToken& token) {
+RawExprCacheAdapter::PrefetchAsync(const PrefetchExecutor& prefetch_pool,
+                                   const folly::CancellationToken& token) {
     if (input_->GetActiveCount() <= 0) {
         return;
     }

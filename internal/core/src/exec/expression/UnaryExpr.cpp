@@ -784,12 +784,11 @@ PhyUnaryRangeFilterExpr::ExecArrayEqualForIndex(EvalCtx& context,
         auto resources = CaptureDataScanResources();
         const auto& column = resources.first;
         AssertInfo(column != nullptr, "ARRAY equality requires a data column");
-        auto take = column->Take(
-            op_ctx_,
-            ColumnInterface::TakeOptions{ColumnInterface::OffsetView::From(
-                                             offsets.data(), offsets.size()),
-                                         DataTargetType<milvus::ArrayView>(),
-                                         nullptr});
+        ColumnInterface::TakeOptions options{
+            ColumnInterface::OffsetView::From(offsets.data(), offsets.size()),
+            DataTargetType<milvus::ArrayView>()};
+        options.prefetch_group = PrefetchGroup();
+        auto take = column->Take(op_ctx_, options);
         AssertInfo(take != nullptr && take->Size() == offsets.size(),
                    "ARRAY equality requires one value per candidate");
         const auto items = take->template Access<milvus::ArrayView>();
@@ -1232,7 +1231,8 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJsonByStats() {
                                      JsonNumberMatchesOp(*comparison, op_type);
                         }
                     };
-                    index->ExecutorForShreddingData<ColType>(op_ctx_,
+                    index->ExecutorForShreddingData<ColType>(PrefetchGroup(),
+                                                             op_ctx_,
                                                              target_field,
                                                              executor,
                                                              nullptr,
@@ -1242,6 +1242,7 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJsonByStats() {
                     ShreddingExecutor<ColType, ValType> executor(
                         op_type, pointer, val);
                     index->ExecutorForShreddingData<ColType>(
+                        PrefetchGroup(),
                         op_ctx_,
                         target_field,
                         std::move(executor),
@@ -1298,6 +1299,7 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJsonByStats() {
                     TargetBitmapView target_valid_view(target_valid);
                     ShreddingArrayBsonExecutor executor(op_type, pointer, val);
                     index->ExecutorForShreddingData<std::string_view>(
+                        PrefetchGroup(),
                         op_ctx_,
                         target_field,
                         executor,

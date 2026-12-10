@@ -73,9 +73,8 @@ class RawExprCacheAdapter final : public Expr {
     GetColumnInfo() const override;
 
     void
-    PrefetchAsync(
-        const std::shared_ptr<folly::CPUThreadPoolExecutor> prefetch_pool,
-        const folly::CancellationToken& token = {}) override;
+    PrefetchAsync(const PrefetchExecutor& prefetch_pool,
+                  const folly::CancellationToken& token = {}) override;
 
     void
     WaitPrefetch() override;

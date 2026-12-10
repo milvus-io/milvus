@@ -20,9 +20,7 @@
 #include <memory>
 #include <folly/CancellationToken.h>
 
-namespace folly {
-class CPUThreadPoolExecutor;
-}
+#include "common/PrefetchExecutor.h"
 
 namespace milvus::exec {
 
@@ -37,9 +35,13 @@ class BestEffortPrefetchTask {
     BestEffortPrefetchTask&
     operator=(const BestEffortPrefetchTask&) = delete;
     void
-    Start(const std::shared_ptr<folly::CPUThreadPoolExecutor>& pool,
+    Start(const PrefetchExecutor& executor,
           const folly::CancellationToken& token,
           WorkFn work);
+    void
+    Start(const PrefetchExecutor& executor, WorkFn work);
+    bool
+    IsReady() const;
     bool
     IsActive() const {
         return state_ != nullptr;

@@ -15,6 +15,7 @@
 // limitations under the License.
 
 #include "segcore/storagev2translator/AsyncLoadPipeline.h"
+#include "cachinglayer/StreamingTranslator.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1566,6 +1567,66 @@ TEST_F(AsyncLoadPipelineTest, DefaultOptionsUseConfiguredReadWindow) {
     EXPECT_EQ(run(milvus::storage::kDefaultLoadFieldDataReadWindowSizeBytes),
               1);
     EXPECT_EQ(run(1), cells.size());
+}
+
+TEST_F(AsyncLoadPipelineTest, PublishesCellsInStorageCompletionOrder) {
+    auto reader = std::make_shared<DeferredWindowReader>();
+    auto options = Options();
+    options.read_window_bytes = 1;
+    std::vector<CellSpec> cells{{.cid = 0,
+                                 .file_idx = 0,
+                                 .local_rg_offset = 0,
+                                 .rg_count = 1,
+                                 .memory_size = 1},
+                                {.cid = 1,
+                                 .file_idx = 0,
+                                 .local_rg_offset = 1,
+                                 .rg_count = 1,
+                                 .memory_size = 1}};
+    std::vector<int64_t> published;
+    auto future = Start(LoadCellsAsync(nullptr,
+                                       kTestSegmentId,
+                                       cells,
+                                       reader,
+                                       Finalizer(),
+                                       options,
+                                       [&](auto id, auto chunk) {
+                                           EXPECT_NE(chunk, nullptr);
+                                           published.push_back(id);
+                                       }));
+    ASSERT_EQ(reader->requests.size(), 2);
+    reader->Complete(1);
+    executor_.drain();
+    EXPECT_EQ(published, (std::vector<int64_t>{1}));
+    EXPECT_FALSE(future.isReady());
+    reader->Complete(0);
+    EXPECT_TRUE(Get(std::move(future)).empty());
+    EXPECT_EQ(published, (std::vector<int64_t>{1, 0}));
+}
+
+TEST_F(AsyncLoadPipelineTest, SaturatedPrefetchLeavesAdmissionToDemand) {
+    budget_.SetCapacitySlots(1);
+    auto lease = folly::coro::blockingWait(
+        budget_.AcquireAsync({1, 1}, storage::LoadSchedulingPriority::High));
+    auto reader = std::make_shared<FakeChunkReader>(&executor_);
+    auto options = Options();
+    options.speculative = true;
+    std::vector<CellSpec> cells{{.cid = 0,
+                                 .file_idx = 0,
+                                 .local_rg_offset = 0,
+                                 .rg_count = 1,
+                                 .memory_size = 1}};
+    auto hint = Start(LoadCellsAsync(
+        nullptr, kTestSegmentId, cells, reader, Finalizer(), options));
+    auto demand = Start(LoadCellsAsync(
+        nullptr, kTestSegmentId, cells, reader, Finalizer(), Options()));
+    EXPECT_TRUE(hint.isReady());
+    EXPECT_FALSE(demand.isReady());
+    EXPECT_EQ(reader->AsyncCalls(), 0);
+    lease.Release();
+    EXPECT_THROW(Get(std::move(hint)), cachinglayer::PrefetchDeferred);
+    EXPECT_EQ(Get(std::move(demand)).size(), 1);
+    EXPECT_EQ(reader->AsyncCalls(), 1);
 }
 
 TEST_F(AsyncLoadPipelineTest, RestoresRequestedCellOrder) {

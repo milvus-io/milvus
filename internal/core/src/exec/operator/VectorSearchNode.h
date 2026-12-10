@@ -81,7 +81,7 @@ class PhyVectorSearchNode : public Operator {
     }
 
     void
-    PrefetchAsync(const std::shared_ptr<folly::CPUThreadPoolExecutor> pool,
+    PrefetchAsync(const PrefetchExecutor& pool,
                   const folly::CancellationToken& token = {}) override;
 
     void

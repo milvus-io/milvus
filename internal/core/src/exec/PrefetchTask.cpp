@@ -18,7 +18,6 @@
 
 #include <atomic>
 #include <utility>
-#include <folly/executors/CPUThreadPoolExecutor.h>
 #include <folly/synchronization/Baton.h>
 #include "common/PrefetchContext.h"
 
@@ -61,14 +60,19 @@ struct BestEffortPrefetchTask::State {
     }
 
     void
-    Cancel() {
-        cancel.requestCancellation();
+    DiscardQueued() {
         auto expected = Phase::Queued;
         if (phase.compare_exchange_strong(expected, Phase::Cancelled)) {
             runner.store(CurrentThread());
             work = {};
             finished.post();
         }
+    }
+
+    void
+    Cancel() {
+        cancel.requestCancellation();
+        DiscardQueued();
     }
 
     void
@@ -84,21 +88,35 @@ BestEffortPrefetchTask::~BestEffortPrefetchTask() {
 }
 
 void
-BestEffortPrefetchTask::Start(
-    const std::shared_ptr<folly::CPUThreadPoolExecutor>& pool,
-    const folly::CancellationToken& token,
-    WorkFn work) {
+BestEffortPrefetchTask::Start(const PrefetchExecutor& executor,
+                              const folly::CancellationToken& token,
+                              WorkFn work) {
     CancelAndJoin();
-    if (!pool || token.isCancellationRequested()) {
+    if (!executor || token.isCancellationRequested() ||
+        executor.StopToken().isCancellationRequested()) {
         return;
     }
     auto state = std::make_shared<State>(token, std::move(work));
-    if (TryPrefetch([&] { pool->add([state] { state->Run(); }); })) {
+    if (TryPrefetch([&] {
+            executor.Submit([state] { state->Run(); }).ensure([state] {
+                state->DiscardQueued();
+            });
+        })) {
         state_ = std::move(state);
     } else {
         state->Cancel();
         state->Join();
     }
+}
+
+void
+BestEffortPrefetchTask::Start(const PrefetchExecutor& executor, WorkFn work) {
+    Start(executor, executor.StopToken(), std::move(work));
+}
+
+bool
+BestEffortPrefetchTask::IsReady() const {
+    return !state_ || state_->finished.try_wait();
 }
 
 void

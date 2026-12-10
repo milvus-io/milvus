@@ -72,9 +72,8 @@ class PhyElementFilterBitsNode : public Operator {
     }
 
     void
-    PrefetchAsync(
-        const std::shared_ptr<folly::CPUThreadPoolExecutor> prefetch_pool,
-        const folly::CancellationToken& token = {}) override {
+    PrefetchAsync(const PrefetchExecutor& prefetch_pool,
+                  const folly::CancellationToken& token = {}) override {
         element_exprs_->PrefetchAsync(prefetch_pool, token);
     }
 

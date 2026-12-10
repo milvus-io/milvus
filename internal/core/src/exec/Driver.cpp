@@ -53,8 +53,8 @@
 #include "glog/logging.h"
 #include "log/Log.h"
 #include "plan/PlanNode.h"
-#include "storage/PrefetchThreadPool.h"
 #include "common/PrefetchContext.h"
+#include "common/PrefetchExecutor.h"
 
 namespace milvus {
 namespace exec {
@@ -463,14 +463,15 @@ Driver::PrefetchAsync() {
          !operators_.front()->HasParallelPrefetch())) {
         return;
     }
-    auto prefetch_pool = GetPrefetchThreadPool();
     prefetch_cancellation_ = folly::CancellationSource{};
     auto token = prefetch_cancellation_.getToken();
     if (auto* ctx = query->get_op_context()) {
         token = folly::cancellation_token_merge(token, ctx->cancellation_token);
     }
+    auto executor = PrefetchExecutor::ForRequest(
+        query->get_plan_options().prefetch_group, token);
     for (auto& op : operators_) {
-        op->PrefetchAsync(prefetch_pool, token);
+        op->PrefetchAsync(executor, token);
     }
 }
 

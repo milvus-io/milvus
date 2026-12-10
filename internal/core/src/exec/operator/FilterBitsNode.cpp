@@ -142,9 +142,8 @@ PhyFilterBitsNode::IsFinished() {
 }
 
 void
-PhyFilterBitsNode::PrefetchAsync(
-    const std::shared_ptr<folly::CPUThreadPoolExecutor> pool,
-    const folly::CancellationToken& token) {
+PhyFilterBitsNode::PrefetchAsync(const PrefetchExecutor& pool,
+                                 const folly::CancellationToken& token) {
     auto* segment = query_context_->get_segment();
     if (need_process_rows_ == 0 || segment->type() == SegmentType::Growing) {
         return;

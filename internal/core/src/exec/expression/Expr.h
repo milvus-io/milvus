@@ -57,6 +57,7 @@
 #include "index/contracts/query/ISpatialReader.h"
 #include "index/contracts/query/ITextMatchReader.h"
 #include "log/Log.h"
+#include "mmap/ChunkStorage.h"
 #include "mmap/ChunkedColumnFilter.h"
 #include "query/PlanProto.h"
 #include "segcore/SegmentSealed.h"
@@ -557,9 +558,8 @@ class Expr : public std::enable_shared_from_this<Expr> {
     }
 
     virtual void
-    PrefetchAsync(
-        const std::shared_ptr<folly::CPUThreadPoolExecutor> prefetch_pool,
-        const folly::CancellationToken& token = {}) {
+    PrefetchAsync(const PrefetchExecutor& prefetch_pool,
+                  const folly::CancellationToken& token = {}) {
         for (const auto& input : inputs_) {
             input->PrefetchAsync(prefetch_pool, token);
         }
@@ -939,7 +939,11 @@ class SegmentExpr : public Expr {
 
         auto options = ColumnInterface::ScanOptions::ForData(
             current_data_global_pos_, target_type);
-        options.prefetch = cursor_prefetch;
+        const auto prefetch_group = PrefetchGroup();
+        options.prefetch_group = prefetch_group.value_or(0);
+        options.prefetch = cursor_prefetch ||
+                           (prefetch_group &&
+                            target_type != ColumnInterface::TargetType::None);
         options.filter = data_scan_filter_;
         data_scan_cursor_ = data_scan_column_->Scan(op_ctx_, options);
         if (!data_scan_cursor_)
@@ -955,6 +959,16 @@ class SegmentExpr : public Expr {
     UsesRawPrefetch(const ColumnInterface* column) {
         return column == nullptr ||
                column->GetLocalFormat() == ColumnInterface::LocalFormat::Raw;
+    }
+
+    std::optional<uint64_t>
+    PrefetchGroup() const {
+        if (plan_options_.prefetch_group != 0 &&
+            ENABLE_DRIVER_PREFETCH.load(std::memory_order_relaxed) &&
+            segment_->type() == SegmentType::Sealed) {
+            return plan_options_.prefetch_group;
+        }
+        return std::nullopt;
     }
 
     static void
@@ -1541,7 +1555,8 @@ class SegmentExpr : public Expr {
                 DataTargetType<T>(),
                 data_take_filter_,
                 TakePinPolicy::CurrentCell,
-                has_candidate_mask ? candidate_mask : nullptr});
+                has_candidate_mask ? candidate_mask : nullptr,
+                PrefetchGroup()});
         if (take == nullptr) {
             ThrowInfo(Unsupported,
                       "field {} does not support Take target {}",
@@ -2129,11 +2144,12 @@ class SegmentExpr : public Expr {
                                        std::move(resources.second),
                                        false);
         const auto consume = [&]<typename Row>() {
-            auto take =
-                column->Take(op_ctx_,
-                             {OffsetView::From(offsets.data(), offsets.size()),
-                              DataTargetType<Row>(),
-                              std::move(filter)});
+            TakeOptions options{
+                OffsetView::From(offsets.data(), offsets.size()),
+                DataTargetType<Row>(),
+                std::move(filter)};
+            options.prefetch_group = PrefetchGroup();
+            auto take = column->Take(op_ctx_, options);
             AssertInfo(take != nullptr && take->Size() == offsets.size(),
                        "incomplete ARRAY element Take");
             TakeBatch batch;
@@ -3482,7 +3498,7 @@ class SegmentExpr : public Expr {
     }
 
     void
-    PrefetchAsync(const std::shared_ptr<folly::CPUThreadPoolExecutor> pool,
+    PrefetchAsync(const PrefetchExecutor& pool,
                   const folly::CancellationToken& token = {}) override {
         if (active_count_ <= 0) {
             return;
@@ -3533,6 +3549,14 @@ class SegmentExpr : public Expr {
                 // Legacy chunk prefetch would eagerly load the full column
                 // and defeat their cache policy.
                 return;
+            }
+            if (const auto* chunks =
+                    dynamic_cast<const ChunkStorage*>(column.get());
+                chunks && PrefetchGroup()) {
+                chunks->Prepare(ctx);
+                if (chunks->num_chunks() > 1) {
+                    return;
+                }
             }
             if (ShouldPrefetchRawDataEagerly()) {
                 raw_prefetch_attempted_ = true;
@@ -3587,7 +3611,7 @@ class SegmentExpr : public Expr {
 
     void
     EnsureRawDataPrefetched() {
-        if (raw_prefetch_attempted_) {
+        if (raw_prefetch_attempted_ || PrefetchGroup()) {
             return;
         }
 
@@ -3962,9 +3986,8 @@ class ExprSet {
     }
 
     void
-    PrefetchAsync(
-        const std::shared_ptr<folly::CPUThreadPoolExecutor> prefetch_pool,
-        const folly::CancellationToken& token = {}) {
+    PrefetchAsync(const PrefetchExecutor& prefetch_pool,
+                  const folly::CancellationToken& token = {}) {
         for (const auto& expr : exprs_) {
             expr->PrefetchAsync(prefetch_pool, token);
         }

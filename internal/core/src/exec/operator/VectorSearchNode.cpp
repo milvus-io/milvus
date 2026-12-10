@@ -15,6 +15,7 @@
 // limitations under the License.
 
 #include "VectorSearchNode.h"
+#include "common/Common.h"
 
 #include <algorithm>
 #include <chrono>
@@ -71,6 +72,12 @@ PhyVectorSearchNode::PhyVectorSearchNode(
     active_count_ = query_context_->get_active_count();
     placeholder_group_ = query_context_->get_placeholder_group();
     search_info_ = query_context_->get_search_info();
+    const auto prefetch_group =
+        query_context_->get_plan_options().prefetch_group;
+    if (prefetch_group != 0 &&
+        ENABLE_DRIVER_PREFETCH.load(std::memory_order_relaxed)) {
+        search_info_.prefetch_group_ = prefetch_group;
+    }
     // Freeze the growing segment's visible-row bound at plan time and carry it
     // into the search kernels. They must not re-read it from the segment: a
     // concurrent insert can publish rows between this point and the kernel's
@@ -87,9 +94,8 @@ PhyVectorSearchNode::AddInput(RowVectorPtr& input) {
 }
 
 void
-PhyVectorSearchNode::PrefetchAsync(
-    const std::shared_ptr<folly::CPUThreadPoolExecutor> pool,
-    const folly::CancellationToken& token) {
+PhyVectorSearchNode::PrefetchAsync(const PrefetchExecutor& pool,
+                                   const folly::CancellationToken& token) {
     if (active_count_ == 0) {
         return;
     }

@@ -31,6 +31,7 @@
 
 #include "flat_hash_map/flat_hash_map.hpp"
 
+#include "mmap/CellPrefetchWindow.h"
 #include "mmap/ChunkedColumnFilter.h"
 #include "mmap/ChunkedColumn.h"
 
@@ -248,9 +249,10 @@ class RawTakeResult final : public ColumnInterface::TakeResult {
                         chunk =
                             batch_->cells[batch_->cell_indices[position]].chunk;
                     } else {
-                        chunk = current_chunk_ != nullptr
-                                    ? current_chunk_
-                                    : LoadCell(location.source_cell_id);
+                        chunk =
+                            current_chunk_ != nullptr
+                                ? current_chunk_
+                                : LoadCell(position, location.source_cell_id);
                     }
                     AssertInfo(chunk != nullptr,
                                "take batch source Cell is null");
@@ -474,6 +476,26 @@ class RawTakeResult final : public ColumnInterface::TakeResult {
             }
         }
         return pin_cell_ids;
+    }
+
+    void
+    EnablePrefetch(const ChunkStorage& column, OpContext* ctx, uint64_t group) {
+        window_ = MakeCellPrefetchWindow(
+            column, ctx, group, Size(), [this](int64_t pos) -> int64_t {
+                if constexpr (HasCandidateMask) {
+                    if (!(*candidate_mask_)[pos])
+                        return -1;
+                }
+                const auto id =
+                    planner_->Locate(offsets_.AtUnchecked(pos)).cell_id;
+                if (filter_ &&
+                    filter_->Source() ==
+                        ColumnFilter::MetricsSource::PreloadedStatistics &&
+                    (!nullable_ || !filter_->SkippedValidityRequired()) &&
+                    ShouldSkipFilteredCell(id))
+                    return -1;
+                return id;
+            });
     }
 
     void
@@ -867,11 +889,12 @@ class RawTakeResult final : public ColumnInterface::TakeResult {
 
     // Keep Cell-switch setup off the per-row resolver's stack frame.
     FOLLY_NOINLINE Chunk*
-    LoadCell(int64_t cell_id) const {
+    LoadCell(int64_t position, int64_t cell_id) const {
         Chunk* chunk;
         {
             ResetBorrowedPin();
-            auto next = access_cell_(cell_id);
+            auto next = window_ ? window_->Pin(position, cell_id)
+                                : access_cell_(cell_id);
             chunk = next.get();
             current_pin_.emplace(std::move(next));
         }
@@ -891,7 +914,7 @@ class RawTakeResult final : public ColumnInterface::TakeResult {
             auto* chunk = current_chunk_;
             if (chunk == nullptr ||
                 current_cell_id_ != location.source_cell_id) {
-                chunk = LoadCell(location.source_cell_id);
+                chunk = LoadCell(index, location.source_cell_id);
             }
             return {chunk, location.cell_offset};
         }
@@ -1019,6 +1042,7 @@ class RawTakeResult final : public ColumnInterface::TakeResult {
         current_data_ = nullptr;
     }
 
+    std::unique_ptr<CellPrefetchWindow> window_;
     CellAccess access_cell_;
     std::shared_ptr<const RawColumnPlanner> planner_;
     DataType data_type_;
@@ -1271,6 +1295,11 @@ RawColumnBase::Take(milvus::OpContext* op_ctx, TakeOptions options) const {
             return nullptr;
         }
         result->SetCellAccess(std::move(*access_cell));
+        if constexpr (PinPolicy == TakePinPolicy::CurrentCell) {
+            if (options.prefetch_group && options.offsets.size > 1) {
+                result->EnablePrefetch(*this, op_ctx, *options.prefetch_group);
+            }
+        }
         return result;
     };
     const auto with_policy = [&]<TakePinPolicy PinPolicy>() {

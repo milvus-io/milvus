@@ -121,6 +121,7 @@
 #include "milvus-storage/packed/chunk_manager.h"
 #include "milvus-storage/properties.h"
 #include "milvus-storage/reader.h"
+#include "mmap/CellPrefetchWindow.h"
 #include "mmap/ChunkedColumn.h"
 #include "mmap/ChunkedColumnGroup.h"
 #include "mmap/ChunkStorage.h"
@@ -12115,9 +12116,26 @@ ChunkedSegmentSealedImpl::MakeVectorPrefetch(
                 dynamic_cast<const index::IVectorReader*>(index_reader.get());
             AssertInfo(vector != nullptr, "invalid vector reader");
             index_reader->Prefetch();
-        } else {
-            PrefetchColumn(op_ctx, get_column(runtime, field_id));
+            return;
         }
+        auto column = get_column(runtime, field_id);
+        if (!column) {
+            return;
+        }
+        column->Prepare(prefetch.get());
+        if (column->num_chunks() > 1) {
+            auto source = column->MakeCellPrefetchSource(prefetch.get());
+            if (source.read) {
+                if (!prefetch.ctx.cancellation_token
+                         .isCancellationRequested()) {
+                    // A started load may be shared by other requests.
+                    prefetch.ctx.cancellation_token = {};
+                    source.read(prefetch.get(), {0});
+                }
+                return;
+            }
+        }
+        PrefetchColumn(op_ctx, column);
     };
 }
 }  // namespace milvus::segcore

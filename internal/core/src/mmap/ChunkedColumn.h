@@ -305,6 +305,12 @@ class ChunkedColumnBase : public RawColumnBase {
                GetNumRowsUntilChunk(chunk_id);
     }
 
+    detail::CellPrefetchSource
+    MakeCellPrefetchSource(OpContext*) const override {
+        return MakeSlotPrefetchSource(slot_,
+                                      [](Chunk* chunk) { return chunk; });
+    }
+
     // TODO(tiered storage): make it async
     void
     PrefetchChunks(milvus::OpContext* op_ctx,

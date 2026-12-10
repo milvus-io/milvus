@@ -37,6 +37,10 @@
 #include "index/FieldChunkMetricsProvider.h"
 namespace milvus {
 
+namespace detail {
+struct CellPrefetchSource;
+}
+
 namespace index {
 class FieldChunkMetrics;
 }  // namespace index
@@ -175,6 +179,9 @@ class ChunkStorage : public ColumnInterface, public FieldChunkMetricsProvider {
 
     virtual PinWrapper<Chunk*>
     GetChunk(milvus::OpContext* op_ctx, int64_t chunk_id) const = 0;
+
+    virtual detail::CellPrefetchSource
+    MakeCellPrefetchSource(OpContext*) const;
 
     virtual std::vector<PinWrapper<Chunk*>>
     GetAllChunks(milvus::OpContext* op_ctx) const = 0;
