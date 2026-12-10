@@ -1041,3 +1041,17 @@ func TestLoadingWarmupPolicyPrecedence(t *testing.T) {
 		require.Equal(t, common.WarmupDisable, getFieldWarmupPolicyForLoading(schema, field))
 	}
 }
+
+func TestLoadingResourceSaturatesCorePlusExtras(t *testing.T) {
+	paramtable.Init()
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}}}
+	info := &querypb.SegmentLoadInfo{
+		NumOfRows:   1,
+		BinlogPaths: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{MemorySize: math.MaxInt64, EntriesNum: 1}}}},
+		Statslogs:   []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: math.MaxInt64}, {MemorySize: math.MaxInt64}}}},
+	}
+	total, perSegment, err := EstimateSegmentsLoadingResource(context.Background(), []*schemapb.CollectionSchema{schema}, []*querypb.SegmentLoadInfo{info}, SegmentLoadingEstimateOptions{}, nil)
+	require.NoError(t, err)
+	require.Equal(t, uint64(math.MaxUint64), total.MemoryBytes)
+	require.Equal(t, uint64(math.MaxUint64), perSegment[0].MemoryBytes)
+}
