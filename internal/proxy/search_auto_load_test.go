@@ -470,6 +470,14 @@ type dqlRetryServiceClient struct {
 	client viewpb.ViewQueryServiceClient
 }
 
+func (c *dqlRetryServiceClient) ReadSearchHits(ctx context.Context, _ qviews.WorkNode, req *viewpb.ReadSearchHitsRequest) (*internalpb.RetrieveResults, error) {
+	return c.client.ReadSearchHits(ctx, req)
+}
+
+func (c *dqlRetryServiceClient) ReleaseSearchHits(ctx context.Context, _ qviews.WorkNode, req *viewpb.ReleaseSearchHitsRequest) (*commonpb.Status, error) {
+	return c.client.ReleaseSearchHits(ctx, req)
+}
+
 func (c *dqlRetryServiceClient) SearchOnView(ctx context.Context, _ qviews.WorkNode, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
 	resp, err := c.client.SearchOnView(ctx, req)
 	return resp, viewerror.ConvertViewError("SearchOnView", err)

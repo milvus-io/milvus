@@ -16,6 +16,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	worknodehandler "github.com/milvus-io/milvus/internal/views/worknode/handler"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -24,6 +25,8 @@ import (
 
 // QueryViewClient is the QueryView domain client under HandlerClient.
 type QueryViewClient interface {
+	ReadSearchHits(context.Context, types.PChannelInfo, *viewpb.ReadSearchHitsRequest) (*internalpb.RetrieveResults, error)
+	ReleaseSearchHits(context.Context, types.PChannelInfo, *viewpb.ReleaseSearchHitsRequest) (*commonpb.Status, error)
 	// GetQueryPlan generates a shard-level query plan from the StreamingNode owning the shard pchannel.
 	GetQueryPlan(ctx context.Context, shardID qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error)
 
@@ -223,4 +226,16 @@ func queryViewRPCNeedsWaitForReady(err error) bool {
 	}
 	viewErr := viewerror.AsViewError(err)
 	return viewErr.IsOnShutdown() || viewErr.IsNotPrimary() || grpcstatus.Code(err) == codes.Unavailable
+}
+
+func (qvc *queryViewClient) ReadSearchHits(ctx context.Context, pchannel types.PChannelInfo, req *viewpb.ReadSearchHitsRequest) (*internalpb.RetrieveResults, error) {
+	return executeViewQueryRPC(ctx, qvc, pchannel, viewpb.ViewQueryService_ReadSearchHits_FullMethodName, func(ctx context.Context, client viewpb.ViewQueryServiceClient) (*internalpb.RetrieveResults, error) {
+		return client.ReadSearchHits(ctx, req)
+	})
+}
+
+func (qvc *queryViewClient) ReleaseSearchHits(ctx context.Context, pchannel types.PChannelInfo, req *viewpb.ReleaseSearchHitsRequest) (*commonpb.Status, error) {
+	return executeViewQueryRPC(ctx, qvc, pchannel, viewpb.ViewQueryService_ReleaseSearchHits_FullMethodName, func(ctx context.Context, client viewpb.ViewQueryServiceClient) (*commonpb.Status, error) {
+		return client.ReleaseSearchHits(ctx, req)
+	})
 }

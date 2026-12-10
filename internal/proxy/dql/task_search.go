@@ -142,16 +142,18 @@ type SearchTask struct {
 
 	partitionIDsSet *typeutil.ConcurrentSet[UniqueID]
 
-	node              taskmodel.TaskNode
-	sched             *scheduler.TaskScheduler
-	lb                shardclient.LBPolicy
-	shardClientMgr    shardclient.ShardClientMgr
-	viewQueryClient   queryclient.Client
-	queryViewPlans    []queryclient.ShardPlan
-	queryChannelsTs   map[string]Timestamp
-	queryChannelsNode *typeutil.ConcurrentMap[string, int64]
-	queryInfos        []*planpb.QueryInfo
-	relatedDataSize   int64
+	node               taskmodel.TaskNode
+	sched              *scheduler.TaskScheduler
+	lb                 shardclient.LBPolicy
+	shardClientMgr     shardclient.ShardClientMgr
+	viewQueryClient    queryclient.Client
+	queryViewPlans     []queryclient.ShardPlan
+	physicalHits       *queryclient.SearchHitMaterialization
+	viewSearchFinished bool
+	queryChannelsTs    map[string]Timestamp
+	queryChannelsNode  *typeutil.ConcurrentMap[string, int64]
+	queryInfos         []*planpb.QueryInfo
+	relatedDataSize    int64
 
 	// Rerank configuration metadata (nil means no rerank)
 	rerankMeta rerankMeta
@@ -1643,6 +1645,29 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 		searchRequest = proto.Clone(searchRequest).(*internalpb.SearchRequest)
 		searchRequest.Offset = 0
 	}
+	req := queryclient.LegacySearchRequest{
+		Req: searchRequest, BarrierMVCC: t.MvccTimestamp,
+		AllowStreaming: enableReduceStream, ReduceStreamChunkBytes: reduceStreamChunkBytes,
+	}
+	if t.needRequery && t.aggCtx == nil {
+		err := t.viewQueryClient.SearchAndMaterialize(ctx, req, func(result *queryclient.LegacySearchResult) error {
+			t.physicalHits = result.Hits
+			defer func() { t.physicalHits = nil }()
+			t.resultBuf = typeutil.NewConcurrentSet[*internalpb.SearchResults]()
+			t.reducedResult, t.reducedSubResults = nil, nil
+			if err, closeErr := t.acceptViewSearch(ctx, searchRequest, result); err != nil {
+				return err
+			} else if closeErr != nil {
+				return closeErr
+			}
+			return t.postExecute(ctx)
+		})
+		if err != nil {
+			return QueryViewLoadError(ctx, t.node, t.GetCollectionID(), t.GetPartitionIDs(), err)
+		}
+		t.viewSearchFinished = true
+		return nil
+	}
 	// Batch retries within each shard before returning. Streaming may fail after
 	// a shard emits a Chunk, so Proxy bounds whole-request retries here.
 	maxAttempts := 1
@@ -1653,13 +1678,8 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 	var lastErr error
 	var retryErrors []error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		result, err := legacy.Search(ctx, &queryclient.LegacySearchRequest{
-			Req:                    searchRequest,
-			BarrierMVCC:            t.MvccTimestamp,
-			AllowStreaming:         enableReduceStream,
-			ReduceStreamChunkBytes: reduceStreamChunkBytes,
-			RetryErrors:            retryErrors,
-		})
+		req.RetryErrors = retryErrors
+		result, err := legacy.Search(ctx, &req)
 		if err != nil {
 			if enableReduceStream && ctx.Err() != nil {
 				return ctx.Err()
@@ -1673,85 +1693,91 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 		if result == nil {
 			return merr.WrapErrServiceInternalMsg("QueryView Search returned a nil result")
 		}
-		if result.Stream == nil && result.SubStreams == nil {
-			for _, searchResult := range result.Results {
-				t.resultBuf.Insert(searchResult)
-			}
-			t.queryViewPlans = append([]queryclient.ShardPlan{}, result.Plans...)
-			return nil
-		}
-
-		queryChannelsTs := make(map[string]uint64)
-		var relatedDataSize int64
-		var featureBits uint64
-		var isTopkReduce, isRecallEvaluation bool
-		storageCost := segcore.StorageCost{}
-		metricType := t.GetMetricType()
-		collectMetadata := func(r *internalpb.SearchResults) {
-			featureBits |= r.GetFeatureBits()
-			isTopkReduce = isTopkReduce || r.GetIsTopkReduce()
-			isRecallEvaluation = isRecallEvaluation || r.GetIsRecallEvaluation()
-			relatedDataSize += r.GetCostAggregation().GetTotalRelatedDataSize()
-			for channel, timestamp := range r.GetChannelsMvcc() {
-				queryChannelsTs[channel] = timestamp
-			}
-			storageCost.ScannedRemoteBytes += r.GetScannedRemoteBytes()
-			storageCost.ScannedTotalBytes += r.GetScannedTotalBytes()
-		}
-
-		var reducedResult *milvuspb.SearchResults
-		var reducedScoreInfo searchScoreInfo
-		var reducedSubResults []*milvuspb.SearchResults
-		var reducedSubScoreInfos []searchScoreInfo
-		var recvErr, closeErr error
-		if result.SubStreams != nil {
-			reducedSubResults, reducedSubScoreInfos, recvErr = t.consumeHybridResultStreams(result.SubStreams, collectMetadata)
-		} else {
-			scoreInfo := newSearchScoreInfo(metricType, chain.QueryNodeChainsWriteScore(t.request.GetFunctionChains()))
-			reducedResult, reducedScoreInfo, recvErr = t.consumeSearchResultStream(result.Stream, searchRequest, scoreInfo, collectMetadata)
-			closeErr = result.Stream.Close()
-		}
-		retryable := recvErr != nil && (viewerror.AsViewError(recvErr).IsRetryable() || status.Code(recvErr) == codes.Unavailable)
-		if recvErr != nil {
-			if closeErr != nil {
-				mlog.Warn(ctx, "failed to close Search result stream", mlog.Err(closeErr))
-			}
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			if retryable {
-				// Emitted output, exhausted shard retries, or shared Hybrid plans require a whole-attempt retry.
-				retryErrors = append(retryErrors, recvErr)
-				lastErr = recvErr
-				continue
-			}
-			return QueryViewLoadError(ctx, t.node, t.GetCollectionID(), t.GetPartitionIDs(), recvErr)
-		}
-		if closeErr != nil {
+		err, closeErr := t.acceptViewSearch(ctx, searchRequest, result)
+		if err == nil {
 			return closeErr
 		}
-		// Plans can change during pre-output shard retries. Read them only after Close.
-		plans := result.GetPlans()
-		for _, plan := range plans {
-			featureBits |= queryclient.ExecutionSummaryFeatureBits(plan.ExecutionSummary)
-			if _, received := queryChannelsTs[plan.ShardID.VChannel]; !received {
-				queryChannelsTs[plan.ShardID.VChannel] = max(plan.Mvcc.GetGrowingTimetick(), plan.Mvcc.GetTransformingTimetick())
-			}
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-
-		t.reducedResult = reducedResult
-		t.reducedScoreInfo = reducedScoreInfo
-		t.reducedSubResults, t.reducedSubScoreInfos = reducedSubResults, reducedSubScoreInfos
-		t.reducedFeatureBits = featureBits
-		t.queryChannelsTs = queryChannelsTs
-		t.relatedDataSize = relatedDataSize
-		t.isTopkReduce = isTopkReduce
-		t.isRecallEvaluation = isRecallEvaluation
-		t.storageCost = storageCost
-		t.queryViewPlans = append([]queryclient.ShardPlan{}, plans...)
-		return nil
+		if enableReduceStream && (viewerror.AsViewError(err).IsRetryable() || status.Code(err) == codes.Unavailable) {
+			retryErrors = append(retryErrors, err)
+			lastErr = err
+			continue
+		}
+		return QueryViewLoadError(ctx, t.node, t.GetCollectionID(), t.GetPartitionIDs(), err)
 	}
 	return QueryViewLoadError(ctx, t.node, t.GetCollectionID(), t.GetPartitionIDs(), lastErr)
+}
+
+func (t *SearchTask) acceptViewSearch(ctx context.Context, searchRequest *internalpb.SearchRequest, result *queryclient.LegacySearchResult) (error, error) {
+	if result.Stream == nil && result.SubStreams == nil {
+		for _, searchResult := range result.Results {
+			t.resultBuf.Insert(searchResult)
+		}
+		t.queryViewPlans = append([]queryclient.ShardPlan{}, result.Plans...)
+		return nil, nil
+	}
+
+	queryChannelsTs := make(map[string]uint64)
+	var relatedDataSize int64
+	var featureBits uint64
+	var isTopkReduce, isRecallEvaluation bool
+	storageCost := segcore.StorageCost{}
+	metricType := t.GetMetricType()
+	collectMetadata := func(r *internalpb.SearchResults) {
+		featureBits |= r.GetFeatureBits()
+		isTopkReduce = isTopkReduce || r.GetIsTopkReduce()
+		isRecallEvaluation = isRecallEvaluation || r.GetIsRecallEvaluation()
+		relatedDataSize += r.GetCostAggregation().GetTotalRelatedDataSize()
+		for channel, timestamp := range r.GetChannelsMvcc() {
+			queryChannelsTs[channel] = timestamp
+		}
+		storageCost.ScannedRemoteBytes += r.GetScannedRemoteBytes()
+		storageCost.ScannedTotalBytes += r.GetScannedTotalBytes()
+	}
+
+	var reducedResult *milvuspb.SearchResults
+	var reducedScoreInfo searchScoreInfo
+	var reducedSubResults []*milvuspb.SearchResults
+	var reducedSubScoreInfos []searchScoreInfo
+	var recvErr, closeErr error
+	if result.SubStreams != nil {
+		reducedSubResults, reducedSubScoreInfos, recvErr = t.consumeHybridResultStreams(result.SubStreams, collectMetadata)
+	} else {
+		scoreInfo := newSearchScoreInfo(metricType, chain.QueryNodeChainsWriteScore(t.request.GetFunctionChains()))
+		reducedResult, reducedScoreInfo, recvErr = t.consumeSearchResultStream(result.Stream, searchRequest, scoreInfo, collectMetadata)
+		closeErr = result.Stream.Close()
+	}
+	if recvErr != nil {
+		if closeErr != nil {
+			mlog.Warn(ctx, "failed to close Search result stream", mlog.Err(closeErr))
+		}
+		return recvErr, closeErr
+	}
+	if closeErr != nil {
+		return nil, closeErr
+	}
+	// Plans can change during pre-output shard retries. Read them only after Close.
+	plans := result.GetPlans()
+	for _, plan := range plans {
+		featureBits |= queryclient.ExecutionSummaryFeatureBits(plan.ExecutionSummary)
+		if _, received := queryChannelsTs[plan.ShardID.VChannel]; !received {
+			queryChannelsTs[plan.ShardID.VChannel] = max(plan.Mvcc.GetGrowingTimetick(), plan.Mvcc.GetTransformingTimetick())
+		}
+	}
+
+	t.reducedResult = reducedResult
+	t.reducedScoreInfo = reducedScoreInfo
+	t.reducedSubResults, t.reducedSubScoreInfos = reducedSubResults, reducedSubScoreInfos
+	t.reducedFeatureBits = featureBits
+	t.queryChannelsTs = queryChannelsTs
+	t.relatedDataSize = relatedDataSize
+	t.isTopkReduce = isTopkReduce
+	t.isRecallEvaluation = isRecallEvaluation
+	t.storageCost = storageCost
+	t.queryViewPlans = append([]queryclient.ShardPlan{}, plans...)
+	return nil, nil
 }
 
 // find the last bound based on reduced results and metric type
@@ -1865,7 +1891,7 @@ func appendFinalSearchChunk(
 
 			if fieldIndexComputer != nil {
 				fieldIndexes := fieldIndexComputer.Compute(rowIndex)
-				appendedSize += typeutil.AppendFieldData(output.FieldsData, chunk.GetFieldsData(), rowIndex, fieldIndexes...)
+				appendedSize += queryclient.AppendSearchFields(output.FieldsData, chunk.GetFieldsData(), rowIndex, fieldIndexes...)
 			}
 			if groupIndexComputer != nil {
 				// A Chunk with no nulls may omit validity; keep it aligned across Chunks.
@@ -1940,6 +1966,7 @@ func (t *SearchTask) consumeSearchResultStream(
 		Scores:     make([]float32, 0, request.GetNq()*limit),
 		Topks:      make([]int64, request.GetNq()),
 	}
+	var tags queryclient.HitRowTags
 	seenPerQuery := make([]int64, request.GetNq())
 	var resultSize int64
 	for {
@@ -1958,6 +1985,13 @@ func (t *SearchTask) consumeSearchResultStream(
 		if chunk.GetMetricType() != "" {
 			scoreInfo = newSearchScoreInfo(chunk.GetMetricType(), scoreInfo.Rewritten)
 		}
+		var restore func()
+		if t.physicalHits != nil {
+			restore, recvErr = tags.Attach(chunk.ResultData, chunk.HitLocations)
+			if recvErr != nil {
+				return nil, scoreInfo, recvErr
+			}
+		}
 		appendedSize, appendErr := appendFinalSearchChunk(
 			data,
 			chunk.GetResultData(),
@@ -1967,6 +2001,9 @@ func (t *SearchTask) consumeSearchResultStream(
 			scoreInfo,
 			preserveCandidates,
 		)
+		if restore != nil {
+			restore()
+		}
 		if appendErr != nil {
 			return nil, scoreInfo, appendErr
 		}
@@ -1991,6 +2028,11 @@ func (t *SearchTask) consumeSearchResultStream(
 		var err error
 		data, err = regroupFinalSearchResult(data, groupByFieldIDs)
 		if err != nil {
+			return nil, scoreInfo, err
+		}
+	}
+	if t.physicalHits != nil {
+		if err := t.physicalHits.Capture(data, &tags); err != nil {
 			return nil, scoreInfo, err
 		}
 	}
@@ -2166,6 +2208,13 @@ func validateElementFilterVectorSearch(plan *planpb.PlanNode, schema *schemapb.C
 }
 
 func (t *SearchTask) PostExecute(ctx context.Context) error {
+	if t.viewSearchFinished {
+		return nil
+	}
+	return t.postExecute(ctx)
+}
+
+func (t *SearchTask) postExecute(ctx context.Context) error {
 	ctx, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "Proxy-Search-PostExecute")
 	defer sp.End()
 

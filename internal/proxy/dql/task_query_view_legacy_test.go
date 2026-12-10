@@ -56,6 +56,10 @@ type fakeLegacyViewQueryClient struct {
 
 func (*fakeLegacyViewQueryClient) Close() {}
 
+func (c *fakeLegacyViewQueryClient) SearchAndMaterialize(ctx context.Context, req queryclient.LegacySearchRequest, finish func(*queryclient.LegacySearchResult) error) error {
+	return queryclient.RunSearchAttempts(ctx, req, c.legacy.MaxRetries(), c.legacy.Search, finish)
+}
+
 func (c *fakeLegacyViewQueryClient) Legacy() queryclient.LegacyClient {
 	return c.legacy
 }

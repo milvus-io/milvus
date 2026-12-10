@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
@@ -10,12 +11,15 @@ import (
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/lazygrpc"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // QueryViewClient is the QueryView domain client under the QueryNode handler client.
 type QueryViewClient interface {
+	ReadSearchHits(context.Context, int64, *viewpb.ReadSearchHitsRequest) (*internalpb.RetrieveResults, error)
+	ReleaseSearchHits(context.Context, int64, *viewpb.ReleaseSearchHitsRequest) (*commonpb.Status, error)
 	StatisticsOnView(ctx context.Context, nodeID int64, req *viewpb.StatisticsOnViewRequest) (*viewpb.StatisticsOnViewResponse, error)
 
 	SearchOnView(ctx context.Context, nodeID int64, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error)
@@ -99,5 +103,17 @@ func (qvc *queryViewClient) close() {
 func (qvc *queryViewClient) StatisticsOnView(ctx context.Context, nodeID int64, req *viewpb.StatisticsOnViewRequest) (*viewpb.StatisticsOnViewResponse, error) {
 	return executeViewQueryRPC(ctx, qvc, nodeID, func(ctx context.Context, client viewpb.ViewQueryServiceClient) (*viewpb.StatisticsOnViewResponse, error) {
 		return client.StatisticsOnView(ctx, req)
+	})
+}
+
+func (qvc *queryViewClient) ReadSearchHits(ctx context.Context, nodeID int64, req *viewpb.ReadSearchHitsRequest) (*internalpb.RetrieveResults, error) {
+	return executeViewQueryRPC(ctx, qvc, nodeID, func(ctx context.Context, client viewpb.ViewQueryServiceClient) (*internalpb.RetrieveResults, error) {
+		return client.ReadSearchHits(ctx, req)
+	})
+}
+
+func (qvc *queryViewClient) ReleaseSearchHits(ctx context.Context, nodeID int64, req *viewpb.ReleaseSearchHitsRequest) (*commonpb.Status, error) {
+	return executeViewQueryRPC(ctx, qvc, nodeID, func(ctx context.Context, client viewpb.ViewQueryServiceClient) (*commonpb.Status, error) {
+		return client.ReleaseSearchHits(ctx, req)
 	})
 }

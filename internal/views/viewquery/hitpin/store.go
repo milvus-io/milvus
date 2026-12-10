@@ -2,6 +2,7 @@
 package hitpin
 
 import (
+	"bytes"
 	"context"
 	"sync"
 	"time"
@@ -52,7 +53,8 @@ type entry struct {
 // Store is scoped to a QN handler or a single SN WAL owner. Its zero value is ready for use.
 type Store struct {
 	mu      sync.Mutex
-	entries map[uuid.UUID]*entry
+	issuer  uuid.UUID
+	entries map[string]*entry
 	closed  bool
 }
 
@@ -75,7 +77,7 @@ func (s *Store) Publish(ctx context.Context, snapshot Snapshot, locations *inter
 		wanted[id] = struct{}{}
 		e.rows[row{id, offsets[i]}] = struct{}{}
 	}
-	token := uuid.New()
+	id := uuid.New()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -100,18 +102,20 @@ func (s *Store) Publish(ctx context.Context, snapshot Snapshot, locations *inter
 		return nil, viewerror.NewUnknownError("Search hit segment missing from completed tasks")
 	}
 	if s.entries == nil {
-		s.entries = make(map[uuid.UUID]*entry)
+		s.issuer = uuid.New()
+		s.entries = make(map[string]*entry)
 	}
-	s.entries[token] = e
-	e.timer = time.AfterFunc(time.Until(deadline), func() { s.Release(snapshot.View.ShardID, token[:]) })
-	return token[:], nil
+	token := append(s.issuer[:len(s.issuer):len(s.issuer)], id[:]...)
+	s.entries[string(token)] = e
+	e.timer = time.AfterFunc(time.Until(deadline), func() { s.Release(snapshot.View.ShardID, token) })
+	return token, nil
 }
 
 // Read runs f against checked, immutable handles. Release and shutdown close
 // admission immediately and let readers already inside f finish.
 func (s *Store) Read(snapshot Snapshot, token []byte, groups []*viewpb.SegmentHitOffsets, f func(map[int64]Handle) error) error {
-	key, err := uuid.FromBytes(token)
-	if err != nil {
+	key := string(token)
+	if len(token) != 2*len(uuid.UUID{}) {
 		return viewerror.NewUnknownError("invalid Search hit pin")
 	}
 	s.mu.Lock()
@@ -154,7 +158,7 @@ func (e *entry) release() {
 
 // retire removes the entry under the store lock and reports whether the caller
 // owns final cleanup. Otherwise the last reader performs cleanup.
-func (s *Store) retire(key uuid.UUID, e *entry) bool {
+func (s *Store) retire(key string, e *entry) bool {
 	delete(s.entries, key)
 	e.timer.Stop()
 	e.retired = true
@@ -162,8 +166,8 @@ func (s *Store) retire(key uuid.UUID, e *entry) bool {
 }
 
 func (s *Store) Release(shard qviews.ShardID, token []byte) {
-	key, err := uuid.FromBytes(token)
-	if err != nil {
+	key := string(token)
+	if len(token) != 2*len(uuid.UUID{}) {
 		return
 	}
 	s.mu.Lock()
@@ -188,4 +192,11 @@ func (s *Store) Close() {
 	for _, e := range unused {
 		e.release()
 	}
+}
+
+// SameIssuer checks two pins returned by one WAL owner. WAL assignments can
+// change while their channel routing key stays the same.
+func SameIssuer(a, b []byte) bool {
+	size := len(uuid.UUID{})
+	return bytes.Equal(a, b) || (len(a) == 2*size && len(b) == 2*size && bytes.Equal(a[:size], b[:size]))
 }

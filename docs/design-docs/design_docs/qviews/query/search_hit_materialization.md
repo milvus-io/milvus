@@ -107,8 +107,9 @@ The current opt-in is a migration contract, not the final policy.
 ## Compatibility and verification
 
 Roll out readers before requesting locations in Proxy. If a required worker
-omits locations, release any acquired pins and use the existing retained-plan
-PK query. A malformed location vector is an internal protocol error. An
+omits locations, an opted-in Proxy invalidates the attempt. It can only return
+materialized fields when it can establish the locations of the contributors. A WAL owner incarnation
+is part of its physical identity even when the channel assignment changes. A malformed location vector is an internal protocol error. An
 expired or lost pin invalidates that attempt and follows the existing
 whole-request retry policy. A new plan must acquire fresh locations.
 

@@ -21,9 +21,7 @@ import (
 // It applies to both single search (e.g., decay, model-based rerank) and HybridSearch
 // (e.g., RRF/weighted across multiple sub-searches).
 type ViewQueryClient interface {
-	Close()
-	// Legacy returns the raw legacy execution domain used by Proxy's existing pipelines.
-	Legacy() LegacyClient
+	Client
 
 	// Search executes a vector search with optional reranking.
 	// Single Search: Req.IsAdvanced=false, may still have reranking (e.g., decay, model-based).

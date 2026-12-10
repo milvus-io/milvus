@@ -44,6 +44,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/function/models"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
+	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -188,6 +189,7 @@ func newSearchScoreInfo(metricType string, rewritten bool) searchScoreInfo {
 }
 
 type searchReduceOperator struct {
+	hits                *queryclient.SearchHitMaterialization
 	scoreRewritten      bool
 	traceCtx            context.Context
 	primaryFieldSchema  *schemapb.FieldSchema
@@ -213,6 +215,7 @@ func newSearchReduceOperator(t *SearchTask, params map[string]any) (operator, er
 		offset = v
 	}
 	return &searchReduceOperator{
+		hits:                t.physicalHits,
 		scoreRewritten:      chain.QueryNodeChainsWriteScore(t.request.GetFunctionChains()),
 		traceCtx:            t.TraceCtx(),
 		primaryFieldSchema:  pkField,
@@ -234,7 +237,7 @@ func (op *searchReduceOperator) run(ctx context.Context, span trace.Span, inputs
 	metricType := getMetricType(toReduceResults)
 	result, err := reduceResults(
 		op.traceCtx, toReduceResults, op.nq, op.topK, op.offset,
-		metricType, op.primaryFieldSchema.GetDataType(), op.queryInfos[0], false, op.isSearchAggregation, op.collectionID, op.partitionIDs, op.scoreRewritten)
+		metricType, op.primaryFieldSchema.GetDataType(), op.queryInfos[0], false, op.isSearchAggregation, op.collectionID, op.partitionIDs, op.scoreRewritten, op.hits)
 	if err != nil {
 		return nil, err
 	}
@@ -243,6 +246,7 @@ func (op *searchReduceOperator) run(ctx context.Context, span trace.Span, inputs
 }
 
 type hybridSearchReduceOperator struct {
+	hits               *queryclient.SearchHitMaterialization
 	scoresRewritten    []bool
 	traceCtx           context.Context
 	subReqs            []*internalpb.SubSearchRequest
@@ -259,6 +263,7 @@ func newHybridSearchReduceOperator(t *SearchTask, _ map[string]any) (operator, e
 		return nil, err
 	}
 	return &hybridSearchReduceOperator{
+		hits:               t.physicalHits,
 		scoresRewritten:    t.subSearchScoresRewritten(),
 		traceCtx:           t.TraceCtx(),
 		subReqs:            t.GetSubReqs(),
@@ -285,6 +290,7 @@ func (op *hybridSearchReduceOperator) run(ctx context.Context, span trace.Span, 
 		for _, subResult := range searchResult.GetSubResults() {
 			// swallow copy
 			internalResults := &internalpb.SearchResults{
+				HitLocations:   subResult.GetHitLocations(),
 				MetricType:     subResult.GetMetricType(),
 				NumQueries:     subResult.GetNumQueries(),
 				TopK:           subResult.GetTopK(),
@@ -307,7 +313,7 @@ func (op *hybridSearchReduceOperator) run(ctx context.Context, span trace.Span, 
 		subMetricType := getMetricType(internalResults)
 		result, err := reduceResults(
 			op.traceCtx, internalResults, subReq.GetNq(), subReq.GetTopk(), subReq.GetOffset(), subMetricType,
-			op.primaryFieldSchema.GetDataType(), op.queryInfos[index], true, false, op.collectionID, op.partitionIDs, scoreRewrittenAt(op.scoresRewritten, index))
+			op.primaryFieldSchema.GetDataType(), op.queryInfos[index], true, false, op.collectionID, op.partitionIDs, scoreRewrittenAt(op.scoresRewritten, index), op.hits)
 		if err != nil {
 			return nil, err
 		}
@@ -319,12 +325,14 @@ func (op *hybridSearchReduceOperator) run(ctx context.Context, span trace.Span, 
 }
 
 type elementBestCollapseOperator struct {
+	hits               *queryclient.SearchHitMaterialization
 	configs            []elementCollapseConfig
 	elementLevelHybrid bool
 }
 
 func newElementBestCollapseOperator(t *SearchTask, _ map[string]any) (operator, error) {
 	return &elementBestCollapseOperator{
+		hits:               t.physicalHits,
 		configs:            t.hybridCollapseConfigs(),
 		elementLevelHybrid: t.hybridElementLevel,
 	}, nil
@@ -406,8 +414,29 @@ func (op *elementBestCollapseOperator) run(ctx context.Context, span trace.Span,
 		if err := validateElementCollapseMetricType(config, metricType); err != nil {
 			return nil, err
 		}
-		collapsed[i], err = collapseElementLevelResultWithMetricDirection(result, info.LargerIsBetter, strings.TrimSpace(metricType) != "", config)
+		var selected [][]int64
+		var gather func([]bestElementHit)
+		if op.hits != nil {
+			gather = func(contributors []bestElementHit) {
+				rows := make([]int64, len(contributors))
+				for i, hit := range contributors {
+					rows[i] = int64(hit.rowIdx)
+				}
+				selected = append(selected, rows)
+			}
+		}
+		collapsed[i], err = collapseElementLevelResultWithMetricDirection(result, info.LargerIsBetter, strings.TrimSpace(metricType) != "", config, gather)
 		if err != nil {
+			return nil, err
+		}
+		if op.hits != nil && collapsed[i] != result {
+			if err := op.hits.CollapseRows(result.GetResults(), collapsed[i].GetResults(), selected); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if op.hits != nil {
+		if err := op.hits.IndexCollapsed(collapsed); err != nil {
 			return nil, err
 		}
 	}
@@ -451,10 +480,10 @@ func collapseElementLevelResultByBestScore(result *milvuspb.SearchResults, large
 }
 
 func collapseElementLevelResult(result *milvuspb.SearchResults, largerScoreIsBetter bool, config elementCollapseConfig) (*milvuspb.SearchResults, error) {
-	return collapseElementLevelResultWithMetricDirection(result, largerScoreIsBetter, true, config)
+	return collapseElementLevelResultWithMetricDirection(result, largerScoreIsBetter, true, config, nil)
 }
 
-func collapseElementLevelResultWithMetricDirection(result *milvuspb.SearchResults, largerScoreIsBetter bool, metricKnown bool, config elementCollapseConfig) (*milvuspb.SearchResults, error) {
+func collapseElementLevelResultWithMetricDirection(result *milvuspb.SearchResults, largerScoreIsBetter bool, metricKnown bool, config elementCollapseConfig, gather func([]bestElementHit)) (*milvuspb.SearchResults, error) {
 	if result == nil || result.GetResults() == nil || result.GetResults().GetElementIndices() == nil {
 		return result, nil
 	}
@@ -547,7 +576,10 @@ func collapseElementLevelResultWithMetricDirection(result *milvuspb.SearchResult
 
 		hits := make([]bestElementHit, 0, len(grouped))
 		for pk, pkHits := range grouped {
-			hit := aggregateElementHits(pkHits, config, largerScoreIsBetter)
+			hit, contributing := aggregateElementHits(pkHits, config, largerScoreIsBetter)
+			if gather != nil {
+				grouped[pk] = contributing
+			}
 			hit.order = groupOrder[pk]
 			hits = append(hits, hit)
 		}
@@ -573,6 +605,9 @@ func collapseElementLevelResultWithMetricDirection(result *milvuspb.SearchResult
 		}
 
 		for i, hit := range hits {
+			if gather != nil {
+				gather(grouped[typeutil.GetPK(data.GetIds(), hit.rowIdx)])
+			}
 			typeutil.AppendIDs(output.Ids, data.GetIds(), int(hit.rowIdx))
 			output.Scores = append(output.Scores, hit.aggregate)
 			// For aggregate collapse strategies, Score is the row aggregate while
@@ -593,9 +628,9 @@ func collapseElementLevelResultWithMetricDirection(result *milvuspb.SearchResult
 	return copySearchResultsWithData(result, output), nil
 }
 
-func aggregateElementHits(hits []bestElementHit, config elementCollapseConfig, largerScoreIsBetter bool) bestElementHit {
+func aggregateElementHits(hits []bestElementHit, config elementCollapseConfig, largerScoreIsBetter bool) (bestElementHit, []bestElementHit) {
 	if len(hits) == 0 {
-		return bestElementHit{}
+		return bestElementHit{}, nil
 	}
 
 	bestHits := append([]bestElementHit(nil), hits...)
@@ -618,7 +653,7 @@ func aggregateElementHits(hits []bestElementHit, config elementCollapseConfig, l
 		if config.Strategy == elementCollapseAvg {
 			selected.aggregate = sum / float32(len(hits))
 		}
-		return selected
+		return selected, bestHits[:selected.groupCount]
 	case elementCollapseTopKSum, elementCollapseTopKAvg:
 		k := config.TopK
 		if k <= 0 || k > len(bestHits) {
@@ -634,14 +669,14 @@ func aggregateElementHits(hits []bestElementHit, config elementCollapseConfig, l
 		if config.Strategy == elementCollapseTopKAvg {
 			selected.aggregate = sum / float32(k)
 		}
-		return selected
+		return selected, bestHits[:selected.groupCount]
 	case elementCollapseMax:
 		fallthrough
 	default:
 		selected := bestHits[0]
 		selected.aggregate = selected.score
 		selected.groupCount = 1
-		return selected
+		return selected, bestHits[:selected.groupCount]
 	}
 }
 
@@ -1264,8 +1299,10 @@ func (op *rerankOperator) run(ctx context.Context, span trace.Span, inputs ...an
 }
 
 type requeryOperator struct {
-	readSchema     *schemaInfo
-	queryViewPlans []queryclient.ShardPlan
+	hits              *queryclient.SearchHitMaterialization
+	userDynamicFields []string
+	readSchema        *schemaInfo
+	queryViewPlans    []queryclient.ShardPlan
 
 	traceCtx         context.Context
 	outputFieldNames []string
@@ -1332,6 +1369,7 @@ func newRequeryOperator(t *SearchTask, _ map[string]any) (operator, error) {
 		dbName = t.request.GetDbName()
 	}
 	return &requeryOperator{
+		hits: t.physicalHits, userDynamicFields: t.userDynamicFields,
 		readSchema:         t.schema,
 		queryViewPlans:     t.queryViewPlans,
 		traceCtx:           t.TraceCtx(),
@@ -1355,6 +1393,21 @@ func newRequeryOperator(t *SearchTask, _ map[string]any) (operator, error) {
 func (op *requeryOperator) run(ctx context.Context, span trace.Span, inputs ...any) ([]any, error) {
 	allIDs := inputs[0].(*schemapb.IDs)
 	storageCostFromLastOp := inputs[1].(segcore.StorageCost)
+	if op.hits != nil && op.hits.HasMissingLocations() {
+		return nil, viewerror.NewViewInvalidated("Search is missing physical hit locations")
+	}
+	if op.hits != nil && typeutil.GetSizeOfIDs(allIDs) > 0 {
+		names, _, dynamic, _, _, err := translateOutputFields(op.outputFieldNames, op.readSchema, false)
+		if err != nil {
+			return nil, err
+		}
+		fields, err := getOutputFieldIDs(op.readSchema, names)
+		if err != nil {
+			return nil, err
+		}
+		dynamic = typeutil.NewSet(append(dynamic, op.userDynamicFields...)...).Collect()
+		return []any{&pinnedSearchProjection{materialization: op.hits, fields: fields, dynamic: dynamic}, storageCostFromLastOp}, nil
+	}
 	if typeutil.GetSizeOfIDs(allIDs) == 0 {
 		return []any{[]*schemapb.FieldData{}, storageCostFromLastOp}, nil
 	}
@@ -1497,6 +1550,13 @@ func (op *organizeOperator) run(ctx context.Context, span trace.Span, inputs ...
 	_, sp := otel.Tracer(typeutil.ProxyRole).Start(op.traceCtx, "organizeOperator")
 	defer sp.End()
 
+	if projection, ok := inputs[0].(*pinnedSearchProjection); ok {
+		fields, err := projection.read(ctx, inputs[2])
+		if err != nil {
+			return nil, err
+		}
+		return []any{fields}, nil
+	}
 	fields := inputs[0].([]*schemapb.FieldData)
 	var idsList []*schemapb.IDs
 	switch inputs[1].(type) {
@@ -3146,6 +3206,16 @@ func newPipeline(pipeDef *pipelineDef, t *SearchTask) (*pipeline, error) {
 		node, err := NewNode(def, t)
 		if err != nil {
 			return nil, err
+		}
+		if t.physicalHits != nil && def.opName == organizeOp {
+			source := "reduced"
+			switch {
+			case def.name == "organize_rank_data":
+				source = "collapsed"
+			case pipeDef == hybridSearchWithRequeryPipe || pipeDef == searchWithRerankRequeryPipe || def.name == "organize_result":
+				source = "rank_result"
+			}
+			node.inputs = append(slices.Clip(node.inputs), source)
 		}
 		nodes[i] = node
 	}
