@@ -112,6 +112,7 @@ cwrapper_rocksdb_build/
 # local file data
 **/data/*
 !**/tantivy-binding/src/analyzer/data/*
+!tests/integration/import/testdata/**/data/*
 
 internal/proto/**/*.pb.go
 pkg/streaming/**/*.pb.go

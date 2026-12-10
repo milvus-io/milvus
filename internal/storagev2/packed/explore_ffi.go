@@ -465,21 +465,6 @@ func ExploreFilesReturnManifestPath(
 		return fileInfos, manifestPath, nil
 	}
 
-	cColumns := make([]*C.char, len(columns))
-	for i, col := range columns {
-		cColumns[i] = C.CString(col)
-	}
-	defer func() {
-		for _, c := range cColumns {
-			C.free(unsafe.Pointer(c))
-		}
-	}()
-
-	cFormat := C.CString(format)
-	defer C.free(unsafe.Pointer(cFormat))
-	cBaseDir := C.CString(baseDir)
-	defer C.free(unsafe.Pointer(cBaseDir))
-
 	cProperties, err := MakePropertiesFromStorageConfig(storageConfig, nil)
 	if err != nil {
 		return nil, "", merr.Wrap(err, "failed to create properties")
@@ -493,33 +478,10 @@ func ExploreFilesReturnManifestPath(
 	if err != nil {
 		return nil, "", merr.WrapErrStorage(err, "normalize external explore path")
 	}
-	cExploreDir := C.CString(normalizedExploreDir)
-	defer C.free(unsafe.Pointer(cExploreDir))
-
-	var exploreResult C.LoonExploreResult
-
-	var cColumnsPtr **C.char
-	if len(cColumns) > 0 {
-		cColumnsPtr = &cColumns[0]
-	}
-
-	// Explore lists/reads the external source and writes an explore manifest;
-	// blocking storage I/O bounded process-wide like the other FFI calls.
-	acquireManifestFFI(context.Background())
-	result := C.loon_exttable_explore(
-		cColumnsPtr, C.size_t(len(columns)),
-		cFormat, cBaseDir, cExploreDir, cProperties,
-		&exploreResult,
-	)
-	releaseManifestFFI()
-	if err := HandleLoonFFIResult(result); err != nil {
+	manifestPath, err := exploreManifest(context.Background(), columns, format, baseDir, normalizedExploreDir, cProperties)
+	if err != nil {
 		return nil, "", merr.WrapErrStorage(err, "loon_exttable_explore failed")
 	}
-	if exploreResult.column_groups_file_path == nil {
-		return nil, "", merr.WrapErrServiceInternalMsg("loon_exttable_explore returned nil column groups path")
-	}
-	manifestPath := C.GoString(exploreResult.column_groups_file_path)
-	C.loon_free_cstr(exploreResult.column_groups_file_path)
 
 	// Read manifest to get file infos
 	fileInfos, err := ReadFileInfosFromManifestPath(manifestPath, storageConfig)
@@ -538,6 +500,33 @@ func ExploreFilesReturnManifestPath(
 	}
 
 	return fileInfos, manifestPath, nil
+}
+
+// exploreManifest runs the native scan for both external tables and Lance imports.
+func exploreManifest(ctx context.Context, columns []string, format, baseDir, source string, props *C.LoonProperties) (string, error) {
+	names, count, freeNames := newCNeededColumns(columns)
+	defer freeNames()
+	cFormat := C.CString(format)
+	defer C.free(unsafe.Pointer(cFormat))
+	cBaseDir := C.CString(baseDir)
+	defer C.free(unsafe.Pointer(cBaseDir))
+	cSource := C.CString(source)
+	defer C.free(unsafe.Pointer(cSource))
+
+	if err := acquireManifestFFI(ctx); err != nil {
+		return "", err
+	}
+	defer releaseManifestFFI()
+	var result C.LoonExploreResult
+	status := C.loon_exttable_explore(names, C.size_t(count), cFormat, cBaseDir, cSource, props, &result)
+	if err := HandleLoonFFIResult(status); err != nil {
+		return "", err
+	}
+	if result.column_groups_file_path == nil {
+		return "", merr.WrapErrServiceInternalMsg("loon_exttable_explore returned nil column groups path")
+	}
+	defer C.loon_free_cstr(result.column_groups_file_path)
+	return C.GoString(result.column_groups_file_path), nil
 }
 
 // ReadFileInfosFromManifestPath reads the explore manifest and returns file infos.

@@ -59,6 +59,7 @@ type Deps struct {
 // Callbacks holds the DDL ack callbacks and the helpers they share with the RPC handlers.
 type Callbacks struct {
 	Deps
+	lanceWaits lanceSplitWaits
 }
 
 func (c *Callbacks) checkRestoreDDL(ctx context.Context, collectionID int64, msgType message.MessageType) (bool, error) {

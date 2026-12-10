@@ -210,3 +210,32 @@ func TestPreImportV3RejectsNumpyNamingNoField(t *testing.T) {
 	require.True(t, errors.Is(err, merr.ErrImportFailed),
 		"a file set naming no field must be a terminal input error: %v", err)
 }
+
+func TestPreImportV3LanceRanges(t *testing.T) {
+	req := &datapb.PreImportRequest{
+		Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", IsPrimaryKey: true, DataType: schemapb.DataType_Int64},
+		}},
+		ImportFiles: []*internalpb.ImportFile{
+			{Id: 7, LanceSource: &internalpb.LanceImportSource{RowBegin: 10, RowEnd: 10 + (1 << 32)}},
+			{Id: 8, LanceSource: &internalpb.LanceImportSource{}},
+		},
+	}
+	// Even a packing estimate above the file limit needs no source read.
+	task := NewPreImportTask(req, mocks.NewChunkManager(t), taskcommon.Resource{})
+	res, err := task.Execute(t.Context())
+	require.NoError(t, err)
+	stats := res.([]*datapb.ImportV3FileStats)
+	require.Len(t, stats, 2)
+	require.EqualValues(t, 7, stats[0].GetFileId())
+	require.EqualValues(t, 1<<32, stats[0].GetTotalRows())
+	require.EqualValues(t, 8<<32, stats[0].GetTotalMemorySize())
+	require.Zero(t, stats[0].GetFileSize())
+	require.Zero(t, stats[0].GetDecodedBytes())
+	require.Zero(t, stats[1].GetTotalRows())
+	require.Zero(t, stats[1].GetTotalMemorySize())
+
+	req.ImportFiles[0].LanceSource.RowEnd = 9
+	_, err = task.Execute(t.Context())
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+}

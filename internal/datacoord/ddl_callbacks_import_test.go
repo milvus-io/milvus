@@ -19,8 +19,10 @@ package datacoord
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bytedance/mockey"
@@ -54,6 +56,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -1715,6 +1718,105 @@ func validIDRangeFileRanges() map[int64]*commonpb.IDRange {
 	return map[int64]*commonpb.IDRange{
 		1: {Begin: 1010, End: 1010},
 		0: {Begin: 1000, End: 1010},
+	}
+}
+
+func TestUpdateImportAckCallback_LanceSplitWaitLogging(t *testing.T) {
+	logs := mlog.CaptureGlobalLogs(t, &mlog.Config{Level: "warn", Format: "json"})
+	const warning = "UpdateImport is waiting for the local Lance split"
+
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		im := bulkimport.NewMockImportMeta(t)
+		callbacks := newDDLCallbacks(seedCollections(&Server{importMeta: im}))
+		first := newIDRangeTestJob(20, internalpb.ImportJobState_Pending)
+		second := newIDRangeTestJob(21, internalpb.ImportJobState_Pending)
+		for _, job := range []*bulkimport.Job{first, second} {
+			job.CollectionID = job.GetJobID() + 100
+			job.Version = internalpb.ImportVersion_ImportVersionV3
+			job.Files = []*internalpb.ImportFile{{Paths: []string{"ds.lance"}}}
+			im.EXPECT().GetJob(mock.Anything, job.GetJobID()).Return(job)
+		}
+		retry := func(id int64) {
+			result := buildUpdateImportBroadcastResult(id, validIDRangeFileRanges(), 0)
+			require.ErrorIs(t, callbacks.UpdateImportAckCallback(ctx, result), merr.ErrServiceUnavailable)
+		}
+		retry(20)
+		retry(21)
+		time.Sleep(59 * time.Second)
+		retry(20)
+		require.NotContains(t, logs.String(), warning)
+
+		time.Sleep(time.Second)
+		retry(20)
+		retry(21)
+		require.Equal(t, 2, strings.Count(logs.String(), warning))
+		require.Contains(t, logs.String(), `"jobID":20`)
+		require.Contains(t, logs.String(), `"collectionID":120`)
+		require.Contains(t, logs.String(), `"waitDuration"`)
+		time.Sleep(59 * time.Second)
+		retry(20)
+		require.Equal(t, 2, strings.Count(logs.String(), warning))
+		time.Sleep(time.Second)
+		retry(20)
+		require.Equal(t, 3, strings.Count(logs.String(), warning))
+
+		// Both a terminal job and a canceled retry loop must forget their timers.
+		first.State = internalpb.ImportJobState_Failed
+		require.NoError(t, callbacks.UpdateImportAckCallback(ctx, buildUpdateImportBroadcastResult(20, nil, 0)))
+		cancel()
+		synctest.Wait()
+		time.Sleep(time.Minute)
+		ctx = t.Context()
+		first.State = internalpb.ImportJobState_Pending
+		retry(20)
+		retry(21)
+		require.Equal(t, 3, strings.Count(logs.String(), warning))
+	})
+}
+
+// The ranges of a Lance job are those of the files its dataset is split into. A
+// cluster that has not split its own copy of the job yet must neither fail it on
+// the file count nor drop the ranges: the callback is retried after the split.
+func TestUpdateImportAckCallback_WaitsForLanceSplit(t *testing.T) {
+	ctx := context.Background()
+	var saved []*datapb.ImportJob
+	importMeta := bulkimport.NewCapturingImportMeta(t, &saved)
+	job := newIDRangeTestJob(20, internalpb.ImportJobState_Pending)
+	job.Version = internalpb.ImportVersion_ImportVersionV3
+	job.Options = []*commonpb.KeyValuePair{{Key: importutilv2.LanceVersion, Value: "3"}}
+	job.Files = []*internalpb.ImportFile{{Id: 100, Paths: []string{"ds.lance"}}}
+	require.NoError(t, importMeta.AddJob(ctx, job))
+	callbacks := newDDLCallbacks(seedCollections(&Server{importMeta: importMeta}))
+	result := buildUpdateImportBroadcastResult(20, validIDRangeFileRanges(), 0)
+
+	require.ErrorIs(t, callbacks.UpdateImportAckCallback(ctx, result), merr.ErrServiceUnavailable)
+	require.Equal(t, internalpb.ImportJobState_Pending, importMeta.GetJob(ctx, 20).GetState())
+
+	split := importMeta.GetJob(ctx, 20).(*bulkimport.Job)
+	split.LancePaths = &internalpb.LanceImportSourcePaths{DatasetPath: "ds.lance", ExploreManifestPath: "local-manifest"}
+	split.Files = []*internalpb.ImportFile{
+		{Id: 101, LanceSource: &internalpb.LanceImportSource{RowBegin: 0, RowEnd: 1}},
+		{Id: 102, LanceSource: &internalpb.LanceImportSource{RowBegin: 1, RowEnd: 2}},
+	}
+	require.NoError(t, importMeta.AddJob(ctx, split))
+	require.NoError(t, callbacks.UpdateImportAckCallback(ctx, result))
+	applied := importMeta.GetJob(ctx, 20)
+	require.True(t, bulkimport.JobIDRangesSet(applied))
+	require.Equal(t, "local-manifest", applied.GetLancePaths().GetExploreManifestPath())
+	require.Empty(t, applied.GetFiles()[0].GetLanceSource().GetExploreManifestPath())
+
+	// Neither a V3 job past Pending nor a V2 job will ever split.
+	pastPending := newIDRangeTestJob(21, internalpb.ImportJobState_PreImporting)
+	pastPending.Version = internalpb.ImportVersion_ImportVersionV3
+	v2 := newIDRangeTestJob(22, internalpb.ImportJobState_Pending)
+	v2.Version = internalpb.ImportVersion_ImportVersionV2
+	for _, old := range []*bulkimport.Job{pastPending, v2} {
+		old.Options, old.Files = job.Options, []*internalpb.ImportFile{{Id: 100, Paths: []string{"ds.lance"}}}
+		require.NoError(t, importMeta.AddJob(ctx, old))
+		require.NoError(t, callbacks.UpdateImportAckCallback(ctx, buildUpdateImportBroadcastResult(old.GetJobID(), validIDRangeFileRanges(), 0)))
+		require.Equal(t, internalpb.ImportJobState_Failed, importMeta.GetJob(ctx, old.GetJobID()).GetState())
 	}
 }
 

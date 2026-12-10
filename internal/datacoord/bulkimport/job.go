@@ -231,6 +231,7 @@ type ImportJob interface {
 	GetCompleteTime() string
 	GetLogicalWriteBytes() int64
 	GetFiles() []*internalpb.ImportFile
+	GetLancePaths() *internalpb.LanceImportSourcePaths
 	GetSnapshotL0Sources() []*internalpb.SnapshotImportL0Source
 	GetOptions() []*commonpb.KeyValuePair
 	GetAutoCommit() bool

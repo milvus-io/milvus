@@ -25,6 +25,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/function/embedding"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/internal/util/importutilv2/binlog"
+	"github.com/milvus-io/milvus/internal/util/importutilv2/lance"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -33,6 +34,12 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
+
+// Reshard streams one source at a time and never queries its size.
+type reshardReader interface {
+	Read() (*storage.InsertData, error)
+	Close()
+}
 
 // sourceStream presents a run's sources as one stream of prepared batches: it
 // opens each file in turn, runs the shared prepare stage over it, applies the
@@ -128,7 +135,7 @@ func sourceReadErr(fileID int64, err error) error {
 	return merr.Wrapf(err, "prepare import source %d", fileID)
 }
 
-func (s *sourceStream) newReader(ctx context.Context, file *internalpb.ImportFile) (importutilv2.Reader, error) {
+func (s *sourceStream) newReader(ctx context.Context, file *internalpb.ImportFile) (reshardReader, error) {
 	spec := s.spec
 	return newReshardSourceReader(ctx, spec.cm, spec.collectionSchema, file, spec.options,
 		spec.bufferSize, spec.storageConfig, spec.pluginContext)
@@ -167,7 +174,7 @@ type reshardPrepareStage struct {
 func newReshardPrepareStage(
 	sourceCtx context.Context,
 	cancelSource context.CancelFunc,
-	reader importutilv2.Reader,
+	reader reshardReader,
 	file *internalpb.ImportFile,
 	backup bool,
 	schema *schemapb.CollectionSchema,
@@ -239,7 +246,7 @@ type reshardPrepareResult struct {
 // The caller joins the producer before closing the reader, even on cancellation.
 func startReshardPrepare(
 	ctx context.Context,
-	reader importutilv2.Reader,
+	reader reshardReader,
 	prepare func(*storage.InsertData) (*storage.InsertData, error),
 	timings *reshardStageTimings,
 ) (<-chan reshardPrepareResult, func()) {
@@ -297,7 +304,7 @@ func newReshardSourceReader(
 	bufferSize int64,
 	storageConfig *indexpb.StorageConfig,
 	pluginContext *indexcgopb.StoragePluginContext,
-) (importutilv2.Reader, error) {
+) (reshardReader, error) {
 	if file == nil {
 		return nil, merr.WrapErrDataIntegrityMsg("nil ReshardTask source")
 	}
@@ -311,6 +318,13 @@ func newReshardSourceReader(
 			return nil, err
 		}
 		return binlog.NewReader(ctx, cm, schema, storageConfig, storageVersion, file.GetPaths(), tsStart, tsEnd, int(bufferSize), binlog.SourceEncryption{Encrypted: pluginContext != nil, PluginContext: pluginContext})
+	}
+	if source := file.GetLanceSource(); source != nil {
+		version, external, err := importutilv2.GetLanceOptions(options)
+		if err != nil {
+			return nil, err
+		}
+		return lance.NewReader(ctx, cm, schema, version, source, int(bufferSize), storageConfig, external)
 	}
 	// V3 never carries a typed snapshot source, so no delete budget is reserved.
 	return importutilv2.NewReader(ctx, cm, schema, file, options, int(bufferSize), storageConfig, 0)

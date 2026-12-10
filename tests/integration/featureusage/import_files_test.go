@@ -33,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	pq "github.com/milvus-io/milvus/internal/util/importutilv2/parquet"
 	"github.com/milvus-io/milvus/internal/util/testutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -46,7 +47,7 @@ import (
 // compile-time array length.
 const importDim = 8
 
-// TestBinaryImportFileTypesAreCounted covers the two import formats the text
+// TestBinaryImportFileTypesAreCounted covers the import formats the text
 // writers cannot produce. Together with the JSON, JSONLines and CSV cases,
 // every file type in the catalog is driven by a real accepted import job.
 func (s *Suite) TestBinaryImportFileTypesAreCounted() {
@@ -58,6 +59,7 @@ func (s *Suite) TestBinaryImportFileTypesAreCounted() {
 	for _, tc := range []struct {
 		counter string
 		files   func() []*internalpb.ImportFile
+		options []*commonpb.KeyValuePair
 	}{
 		{
 			counter: "import_file_type=Parquet",
@@ -71,12 +73,23 @@ func (s *Suite) TestBinaryImportFileTypesAreCounted() {
 				return []*internalpb.ImportFile{{Paths: s.writeNumpyImportFiles(ctx, schema)}}
 			},
 		},
+		{
+			// The job is counted when it is accepted. DataCoord opens the dataset only
+			// after that, so this one does not have to exist.
+			counter: "import_file_type=Lance",
+			files: func() []*internalpb.ImportFile {
+				dataset := path.Join(s.Cluster.RootPath(), "fu_import", uuid.New().String()+".lance")
+				return []*internalpb.ImportFile{{Paths: []string{dataset}}}
+			},
+			options: []*commonpb.KeyValuePair{{Key: importutilv2.LanceVersion, Value: "1"}},
+		},
 	} {
 		s.Run(tc.counter, func() {
 			before := counters(s.report(ctx), typeutil.MixCoordRole)
 			resp, err := s.Cluster.ProxyClient.ImportV2(ctx, &internalpb.ImportRequest{
 				CollectionName: name,
 				Files:          tc.files(),
+				Options:        tc.options,
 			})
 			s.Require().NoError(err)
 			s.Require().NoError(merr.Error(resp.GetStatus()))

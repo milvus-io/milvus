@@ -350,3 +350,12 @@ func TestIsPermanentSegcoreErr(t *testing.T) {
 	assert.False(t, IsPermanentSegcoreErr(errors.New("plain error")))
 	assert.False(t, IsPermanentSegcoreErr(nil))
 }
+
+func TestIsTransientSegcoreErr(t *testing.T) {
+	wrapped := WrapErrStorage(SegcoreError(2045, "slow down"), "open")
+	assert.False(t, IsRetryableErr(wrapped), "the wrapper's own code hides it")
+	assert.True(t, IsTransientSegcoreErr(wrapped))
+	for _, err := range []error{SegcoreError(2017, "x"), SegcoreError(2044, "x"), SegcoreError(2099, "x"), errors.New("plain error"), nil} {
+		assert.False(t, IsTransientSegcoreErr(err))
+	}
+}

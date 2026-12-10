@@ -11726,6 +11726,10 @@ type ImportJob struct {
 	// A timeout or rollback must not reclaim a job whose WAL append may have begun.
 	CommitBroadcastStarted bool  `protobuf:"varint,26,opt,name=commit_broadcast_started,json=commitBroadcastStarted,proto3" json:"commit_broadcast_started,omitempty"`
 	LogicalWriteBytes      int64 `protobuf:"varint,27,opt,name=logical_write_bytes,json=logicalWriteBytes,proto3" json:"logical_write_bytes,omitempty"`
+	// After splitting a Lance dataset, DataCoord stores both paths once per job.
+	// Each file's LanceImportSource holds only its row bounds. DataCoord adds the
+	// paths back only when building Reshard plans. PreImport uses the bounds.
+	LancePaths *internalpb.LanceImportSourcePaths `protobuf:"bytes,28,opt,name=lance_paths,json=lancePaths,proto3" json:"lance_paths,omitempty"`
 }
 
 func (x *ImportJob) Reset() {
@@ -11947,6 +11951,13 @@ func (x *ImportJob) GetLogicalWriteBytes() int64 {
 		return x.LogicalWriteBytes
 	}
 	return 0
+}
+
+func (x *ImportJob) GetLancePaths() *internalpb.LanceImportSourcePaths {
+	if x != nil {
+		return x.LancePaths
+	}
+	return nil
 }
 
 type PreImportTask struct {
@@ -22446,7 +22457,7 @@ var file_data_coord_proto_rawDesc = []byte{
 	0x6e, 0x73, 0x45, 0x6e, 0x74, 0x72, 0x79, 0x12, 0x10, 0x0a, 0x03, 0x6b, 0x65, 0x79, 0x18, 0x01,
 	0x20, 0x01, 0x28, 0x09, 0x52, 0x03, 0x6b, 0x65, 0x79, 0x12, 0x14, 0x0a, 0x05, 0x76, 0x61, 0x6c,
 	0x75, 0x65, 0x18, 0x02, 0x20, 0x01, 0x28, 0x03, 0x52, 0x05, 0x76, 0x61, 0x6c, 0x75, 0x65, 0x3a,
-	0x02, 0x38, 0x01, 0x22, 0xe1, 0x0a, 0x0a, 0x09, 0x49, 0x6d, 0x70, 0x6f, 0x72, 0x74, 0x4a, 0x6f,
+	0x02, 0x38, 0x01, 0x22, 0xb1, 0x0b, 0x0a, 0x09, 0x49, 0x6d, 0x70, 0x6f, 0x72, 0x74, 0x4a, 0x6f,
 	0x62, 0x12, 0x14, 0x0a, 0x05, 0x6a, 0x6f, 0x62, 0x49, 0x44, 0x18, 0x01, 0x20, 0x01, 0x28, 0x03,
 	0x52, 0x05, 0x6a, 0x6f, 0x62, 0x49, 0x44, 0x12, 0x12, 0x0a, 0x04, 0x64, 0x62, 0x49, 0x44, 0x18,
 	0x02, 0x20, 0x01, 0x28, 0x03, 0x52, 0x04, 0x64, 0x62, 0x49, 0x44, 0x12, 0x22, 0x0a, 0x0c, 0x63,
@@ -22527,7 +22538,12 @@ var file_data_coord_proto_rawDesc = []byte{
 	0x61, 0x73, 0x74, 0x53, 0x74, 0x61, 0x72, 0x74, 0x65, 0x64, 0x12, 0x2e, 0x0a, 0x13, 0x6c, 0x6f,
 	0x67, 0x69, 0x63, 0x61, 0x6c, 0x5f, 0x77, 0x72, 0x69, 0x74, 0x65, 0x5f, 0x62, 0x79, 0x74, 0x65,
 	0x73, 0x18, 0x1b, 0x20, 0x01, 0x28, 0x03, 0x52, 0x11, 0x6c, 0x6f, 0x67, 0x69, 0x63, 0x61, 0x6c,
-	0x57, 0x72, 0x69, 0x74, 0x65, 0x42, 0x79, 0x74, 0x65, 0x73, 0x1a, 0x4b, 0x0a, 0x1d, 0x54, 0x72,
+	0x57, 0x72, 0x69, 0x74, 0x65, 0x42, 0x79, 0x74, 0x65, 0x73, 0x12, 0x4e, 0x0a, 0x0b, 0x6c, 0x61,
+	0x6e, 0x63, 0x65, 0x5f, 0x70, 0x61, 0x74, 0x68, 0x73, 0x18, 0x1c, 0x20, 0x01, 0x28, 0x0b, 0x32,
+	0x2d, 0x2e, 0x6d, 0x69, 0x6c, 0x76, 0x75, 0x73, 0x2e, 0x70, 0x72, 0x6f, 0x74, 0x6f, 0x2e, 0x69,
+	0x6e, 0x74, 0x65, 0x72, 0x6e, 0x61, 0x6c, 0x2e, 0x4c, 0x61, 0x6e, 0x63, 0x65, 0x49, 0x6d, 0x70,
+	0x6f, 0x72, 0x74, 0x53, 0x6f, 0x75, 0x72, 0x63, 0x65, 0x50, 0x61, 0x74, 0x68, 0x73, 0x52, 0x0a,
+	0x6c, 0x61, 0x6e, 0x63, 0x65, 0x50, 0x61, 0x74, 0x68, 0x73, 0x1a, 0x4b, 0x0a, 0x1d, 0x54, 0x72,
 	0x61, 0x6e, 0x73, 0x66, 0x6f, 0x72, 0x6d, 0x43, 0x6f, 0x6d, 0x6d, 0x69, 0x74, 0x54, 0x69, 0x6d,
 	0x65, 0x74, 0x69, 0x63, 0x6b, 0x73, 0x45, 0x6e, 0x74, 0x72, 0x79, 0x12, 0x10, 0x0a, 0x03, 0x6b,
 	0x65, 0x79, 0x18, 0x01, 0x20, 0x01, 0x28, 0x09, 0x52, 0x03, 0x6b, 0x65, 0x79, 0x12, 0x14, 0x0a,
@@ -25294,58 +25310,59 @@ var file_data_coord_proto_goTypes = []interface{}{
 	(indexpb.IndexStorePathVersion)(0),                   // 291: milvus.proto.index.IndexStorePathVersion
 	(internalpb.ImportJobState)(0),                       // 292: milvus.proto.internal.ImportJobState
 	(internalpb.ImportVersion)(0),                        // 293: milvus.proto.internal.ImportVersion
-	(*importv3pb.FragmentRef)(nil),                       // 294: milvus.proto.importv3.FragmentRef
-	(*importv3pb.ReshardTaskPlan)(nil),                   // 295: milvus.proto.importv3.ReshardTaskPlan
-	(*importv3pb.ImportTaskPlan)(nil),                    // 296: milvus.proto.importv3.ImportTaskPlan
-	(indexpb.JobState)(0),                                // 297: milvus.proto.index.JobState
-	(commonpb.ConsistencyLevel)(0),                       // 298: milvus.proto.common.ConsistencyLevel
-	(commonpb.WALName)(0),                                // 299: milvus.proto.common.WALName
-	(*indexpb.IndexInfo)(nil),                            // 300: milvus.proto.index.IndexInfo
-	(*commonpb.ImmutableMessage)(nil),                    // 301: milvus.proto.common.ImmutableMessage
-	(*indexpb.SegmentInfo)(nil),                          // 302: milvus.proto.index.SegmentInfo
-	(*milvuspb.GetFlushAllStateRequest)(nil),             // 303: milvus.proto.milvus.GetFlushAllStateRequest
-	(*internalpb.ShowConfigurationsRequest)(nil),         // 304: milvus.proto.internal.ShowConfigurationsRequest
-	(*milvuspb.GetMetricsRequest)(nil),                   // 305: milvus.proto.milvus.GetMetricsRequest
-	(*milvuspb.ManualCompactionRequest)(nil),             // 306: milvus.proto.milvus.ManualCompactionRequest
-	(*milvuspb.GetCompactionStateRequest)(nil),           // 307: milvus.proto.milvus.GetCompactionStateRequest
-	(*milvuspb.GetCompactionPlansRequest)(nil),           // 308: milvus.proto.milvus.GetCompactionPlansRequest
-	(*milvuspb.CheckHealthRequest)(nil),                  // 309: milvus.proto.milvus.CheckHealthRequest
-	(*indexpb.CreateIndexRequest)(nil),                   // 310: milvus.proto.index.CreateIndexRequest
-	(*indexpb.AlterIndexRequest)(nil),                    // 311: milvus.proto.index.AlterIndexRequest
-	(*indexpb.GetIndexStateRequest)(nil),                 // 312: milvus.proto.index.GetIndexStateRequest
-	(*indexpb.GetSegmentIndexStateRequest)(nil),          // 313: milvus.proto.index.GetSegmentIndexStateRequest
-	(*indexpb.GetIndexInfoRequest)(nil),                  // 314: milvus.proto.index.GetIndexInfoRequest
-	(*indexpb.DropIndexRequest)(nil),                     // 315: milvus.proto.index.DropIndexRequest
-	(*indexpb.DescribeIndexRequest)(nil),                 // 316: milvus.proto.index.DescribeIndexRequest
-	(*indexpb.GetIndexStatisticsRequest)(nil),            // 317: milvus.proto.index.GetIndexStatisticsRequest
-	(*indexpb.GetIndexBuildProgressRequest)(nil),         // 318: milvus.proto.index.GetIndexBuildProgressRequest
-	(*indexpb.ListIndexesRequest)(nil),                   // 319: milvus.proto.index.ListIndexesRequest
-	(*internalpb.ImportRequestInternal)(nil),             // 320: milvus.proto.internal.ImportRequestInternal
-	(*internalpb.GetImportProgressRequest)(nil),          // 321: milvus.proto.internal.GetImportProgressRequest
-	(*internalpb.ListImportsRequestInternal)(nil),        // 322: milvus.proto.internal.ListImportsRequestInternal
-	(*milvuspb.GetComponentStatesRequest)(nil),           // 323: milvus.proto.milvus.GetComponentStatesRequest
-	(*internalpb.GetStatisticsChannelRequest)(nil),       // 324: milvus.proto.internal.GetStatisticsChannelRequest
-	(*internalpb.SyncFileResourceRequest)(nil),           // 325: milvus.proto.internal.SyncFileResourceRequest
-	(*milvuspb.StringResponse)(nil),                      // 326: milvus.proto.milvus.StringResponse
-	(*milvuspb.GetFlushAllStateResponse)(nil),            // 327: milvus.proto.milvus.GetFlushAllStateResponse
-	(*internalpb.ShowConfigurationsResponse)(nil),        // 328: milvus.proto.internal.ShowConfigurationsResponse
-	(*milvuspb.GetMetricsResponse)(nil),                  // 329: milvus.proto.milvus.GetMetricsResponse
-	(*milvuspb.ManualCompactionResponse)(nil),            // 330: milvus.proto.milvus.ManualCompactionResponse
-	(*milvuspb.GetCompactionStateResponse)(nil),          // 331: milvus.proto.milvus.GetCompactionStateResponse
-	(*milvuspb.GetCompactionPlansResponse)(nil),          // 332: milvus.proto.milvus.GetCompactionPlansResponse
-	(*milvuspb.GetFlushStateResponse)(nil),               // 333: milvus.proto.milvus.GetFlushStateResponse
-	(*milvuspb.CheckHealthResponse)(nil),                 // 334: milvus.proto.milvus.CheckHealthResponse
-	(*indexpb.GetIndexStateResponse)(nil),                // 335: milvus.proto.index.GetIndexStateResponse
-	(*indexpb.GetSegmentIndexStateResponse)(nil),         // 336: milvus.proto.index.GetSegmentIndexStateResponse
-	(*indexpb.GetIndexInfoResponse)(nil),                 // 337: milvus.proto.index.GetIndexInfoResponse
-	(*indexpb.DescribeIndexResponse)(nil),                // 338: milvus.proto.index.DescribeIndexResponse
-	(*indexpb.GetIndexStatisticsResponse)(nil),           // 339: milvus.proto.index.GetIndexStatisticsResponse
-	(*indexpb.GetIndexBuildProgressResponse)(nil),        // 340: milvus.proto.index.GetIndexBuildProgressResponse
-	(*indexpb.ListIndexesResponse)(nil),                  // 341: milvus.proto.index.ListIndexesResponse
-	(*internalpb.ImportResponse)(nil),                    // 342: milvus.proto.internal.ImportResponse
-	(*internalpb.GetImportProgressResponse)(nil),         // 343: milvus.proto.internal.GetImportProgressResponse
-	(*internalpb.ListImportsResponse)(nil),               // 344: milvus.proto.internal.ListImportsResponse
-	(*milvuspb.ComponentStates)(nil),                     // 345: milvus.proto.milvus.ComponentStates
+	(*internalpb.LanceImportSourcePaths)(nil),            // 294: milvus.proto.internal.LanceImportSourcePaths
+	(*importv3pb.FragmentRef)(nil),                       // 295: milvus.proto.importv3.FragmentRef
+	(*importv3pb.ReshardTaskPlan)(nil),                   // 296: milvus.proto.importv3.ReshardTaskPlan
+	(*importv3pb.ImportTaskPlan)(nil),                    // 297: milvus.proto.importv3.ImportTaskPlan
+	(indexpb.JobState)(0),                                // 298: milvus.proto.index.JobState
+	(commonpb.ConsistencyLevel)(0),                       // 299: milvus.proto.common.ConsistencyLevel
+	(commonpb.WALName)(0),                                // 300: milvus.proto.common.WALName
+	(*indexpb.IndexInfo)(nil),                            // 301: milvus.proto.index.IndexInfo
+	(*commonpb.ImmutableMessage)(nil),                    // 302: milvus.proto.common.ImmutableMessage
+	(*indexpb.SegmentInfo)(nil),                          // 303: milvus.proto.index.SegmentInfo
+	(*milvuspb.GetFlushAllStateRequest)(nil),             // 304: milvus.proto.milvus.GetFlushAllStateRequest
+	(*internalpb.ShowConfigurationsRequest)(nil),         // 305: milvus.proto.internal.ShowConfigurationsRequest
+	(*milvuspb.GetMetricsRequest)(nil),                   // 306: milvus.proto.milvus.GetMetricsRequest
+	(*milvuspb.ManualCompactionRequest)(nil),             // 307: milvus.proto.milvus.ManualCompactionRequest
+	(*milvuspb.GetCompactionStateRequest)(nil),           // 308: milvus.proto.milvus.GetCompactionStateRequest
+	(*milvuspb.GetCompactionPlansRequest)(nil),           // 309: milvus.proto.milvus.GetCompactionPlansRequest
+	(*milvuspb.CheckHealthRequest)(nil),                  // 310: milvus.proto.milvus.CheckHealthRequest
+	(*indexpb.CreateIndexRequest)(nil),                   // 311: milvus.proto.index.CreateIndexRequest
+	(*indexpb.AlterIndexRequest)(nil),                    // 312: milvus.proto.index.AlterIndexRequest
+	(*indexpb.GetIndexStateRequest)(nil),                 // 313: milvus.proto.index.GetIndexStateRequest
+	(*indexpb.GetSegmentIndexStateRequest)(nil),          // 314: milvus.proto.index.GetSegmentIndexStateRequest
+	(*indexpb.GetIndexInfoRequest)(nil),                  // 315: milvus.proto.index.GetIndexInfoRequest
+	(*indexpb.DropIndexRequest)(nil),                     // 316: milvus.proto.index.DropIndexRequest
+	(*indexpb.DescribeIndexRequest)(nil),                 // 317: milvus.proto.index.DescribeIndexRequest
+	(*indexpb.GetIndexStatisticsRequest)(nil),            // 318: milvus.proto.index.GetIndexStatisticsRequest
+	(*indexpb.GetIndexBuildProgressRequest)(nil),         // 319: milvus.proto.index.GetIndexBuildProgressRequest
+	(*indexpb.ListIndexesRequest)(nil),                   // 320: milvus.proto.index.ListIndexesRequest
+	(*internalpb.ImportRequestInternal)(nil),             // 321: milvus.proto.internal.ImportRequestInternal
+	(*internalpb.GetImportProgressRequest)(nil),          // 322: milvus.proto.internal.GetImportProgressRequest
+	(*internalpb.ListImportsRequestInternal)(nil),        // 323: milvus.proto.internal.ListImportsRequestInternal
+	(*milvuspb.GetComponentStatesRequest)(nil),           // 324: milvus.proto.milvus.GetComponentStatesRequest
+	(*internalpb.GetStatisticsChannelRequest)(nil),       // 325: milvus.proto.internal.GetStatisticsChannelRequest
+	(*internalpb.SyncFileResourceRequest)(nil),           // 326: milvus.proto.internal.SyncFileResourceRequest
+	(*milvuspb.StringResponse)(nil),                      // 327: milvus.proto.milvus.StringResponse
+	(*milvuspb.GetFlushAllStateResponse)(nil),            // 328: milvus.proto.milvus.GetFlushAllStateResponse
+	(*internalpb.ShowConfigurationsResponse)(nil),        // 329: milvus.proto.internal.ShowConfigurationsResponse
+	(*milvuspb.GetMetricsResponse)(nil),                  // 330: milvus.proto.milvus.GetMetricsResponse
+	(*milvuspb.ManualCompactionResponse)(nil),            // 331: milvus.proto.milvus.ManualCompactionResponse
+	(*milvuspb.GetCompactionStateResponse)(nil),          // 332: milvus.proto.milvus.GetCompactionStateResponse
+	(*milvuspb.GetCompactionPlansResponse)(nil),          // 333: milvus.proto.milvus.GetCompactionPlansResponse
+	(*milvuspb.GetFlushStateResponse)(nil),               // 334: milvus.proto.milvus.GetFlushStateResponse
+	(*milvuspb.CheckHealthResponse)(nil),                 // 335: milvus.proto.milvus.CheckHealthResponse
+	(*indexpb.GetIndexStateResponse)(nil),                // 336: milvus.proto.index.GetIndexStateResponse
+	(*indexpb.GetSegmentIndexStateResponse)(nil),         // 337: milvus.proto.index.GetSegmentIndexStateResponse
+	(*indexpb.GetIndexInfoResponse)(nil),                 // 338: milvus.proto.index.GetIndexInfoResponse
+	(*indexpb.DescribeIndexResponse)(nil),                // 339: milvus.proto.index.DescribeIndexResponse
+	(*indexpb.GetIndexStatisticsResponse)(nil),           // 340: milvus.proto.index.GetIndexStatisticsResponse
+	(*indexpb.GetIndexBuildProgressResponse)(nil),        // 341: milvus.proto.index.GetIndexBuildProgressResponse
+	(*indexpb.ListIndexesResponse)(nil),                  // 342: milvus.proto.index.ListIndexesResponse
+	(*internalpb.ImportResponse)(nil),                    // 343: milvus.proto.internal.ImportResponse
+	(*internalpb.GetImportProgressResponse)(nil),         // 344: milvus.proto.internal.GetImportProgressResponse
+	(*internalpb.ListImportsResponse)(nil),               // 345: milvus.proto.internal.ListImportsResponse
+	(*milvuspb.ComponentStates)(nil),                     // 346: milvus.proto.milvus.ComponentStates
 }
 var file_data_coord_proto_depIdxs = []int32{
 	269, // 0: milvus.proto.data.FlushRequest.base:type_name -> milvus.proto.common.MsgBase
@@ -25620,365 +25637,366 @@ var file_data_coord_proto_depIdxs = []int32{
 	288, // 269: milvus.proto.data.ImportJob.snapshot_l0_sources:type_name -> milvus.proto.internal.SnapshotImportL0Source
 	293, // 270: milvus.proto.data.ImportJob.version:type_name -> milvus.proto.internal.ImportVersion
 	258, // 271: milvus.proto.data.ImportJob.transform_commit_timeticks:type_name -> milvus.proto.data.ImportJob.TransformCommitTimeticksEntry
-	10,  // 272: milvus.proto.data.PreImportTask.state:type_name -> milvus.proto.data.ImportTaskStateV2
-	120, // 273: milvus.proto.data.PreImportTask.file_stats:type_name -> milvus.proto.data.ImportFileStats
-	10,  // 274: milvus.proto.data.PreImportTaskV3.state:type_name -> milvus.proto.data.ImportTaskStateV2
-	139, // 275: milvus.proto.data.PreImportTaskV3.file_stats:type_name -> milvus.proto.data.ImportV3FileStats
-	270, // 276: milvus.proto.data.QueryPreImportV3Response.status:type_name -> milvus.proto.common.Status
-	10,  // 277: milvus.proto.data.QueryPreImportV3Response.state:type_name -> milvus.proto.data.ImportTaskStateV2
-	139, // 278: milvus.proto.data.QueryPreImportV3Response.file_stats:type_name -> milvus.proto.data.ImportV3FileStats
-	10,  // 279: milvus.proto.data.ImportTaskV2.state:type_name -> milvus.proto.data.ImportTaskStateV2
-	120, // 280: milvus.proto.data.ImportTaskV2.file_stats:type_name -> milvus.proto.data.ImportFileStats
-	11,  // 281: milvus.proto.data.ImportTaskV2.source:type_name -> milvus.proto.data.ImportTaskSourceV2
-	10,  // 282: milvus.proto.data.ReshardTask.state:type_name -> milvus.proto.data.ImportTaskStateV2
-	10,  // 283: milvus.proto.data.ImportTaskV3.state:type_name -> milvus.proto.data.ImportTaskStateV2
-	115, // 284: milvus.proto.data.ImportTaskV3.log_range:type_name -> milvus.proto.data.IDRange
-	294, // 285: milvus.proto.data.ImportTaskV3.fragments:type_name -> milvus.proto.importv3.FragmentRef
-	287, // 286: milvus.proto.data.ReshardTaskRequest.storage_config:type_name -> milvus.proto.index.StorageConfig
-	275, // 287: milvus.proto.data.ReshardTaskRequest.plugin_context:type_name -> milvus.proto.common.KeyValuePair
-	295, // 288: milvus.proto.data.ReshardTaskRequest.plan:type_name -> milvus.proto.importv3.ReshardTaskPlan
-	115, // 289: milvus.proto.data.ImportTaskV3Request.log_range:type_name -> milvus.proto.data.IDRange
-	287, // 290: milvus.proto.data.ImportTaskV3Request.storage_config:type_name -> milvus.proto.index.StorageConfig
-	275, // 291: milvus.proto.data.ImportTaskV3Request.plugin_context:type_name -> milvus.proto.common.KeyValuePair
-	296, // 292: milvus.proto.data.ImportTaskV3Request.plan:type_name -> milvus.proto.importv3.ImportTaskPlan
-	60,  // 293: milvus.proto.data.ImportTaskV3Result.insert_logs:type_name -> milvus.proto.data.FieldBinlog
-	60,  // 294: milvus.proto.data.ImportTaskV3Result.pk_log:type_name -> milvus.proto.data.FieldBinlog
-	60,  // 295: milvus.proto.data.ImportTaskV3Result.bm25_logs:type_name -> milvus.proto.data.FieldBinlog
-	50,  // 296: milvus.proto.data.ImportTaskV3Result.statistics:type_name -> milvus.proto.data.Statistics
-	270, // 297: milvus.proto.data.QueryReshardTaskResponse.status:type_name -> milvus.proto.common.Status
-	10,  // 298: milvus.proto.data.QueryReshardTaskResponse.state:type_name -> milvus.proto.data.ImportTaskStateV2
-	150, // 299: milvus.proto.data.QueryReshardTaskResponse.source_progresses:type_name -> milvus.proto.data.ReshardSourceProgress
-	270, // 300: milvus.proto.data.QueryImportTaskV3Response.status:type_name -> milvus.proto.common.Status
-	10,  // 301: milvus.proto.data.QueryImportTaskV3Response.state:type_name -> milvus.proto.data.ImportTaskStateV2
-	148, // 302: milvus.proto.data.QueryImportTaskV3Response.segments:type_name -> milvus.proto.data.ImportTaskV3Result
-	269, // 303: milvus.proto.data.GcControlRequest.base:type_name -> milvus.proto.common.MsgBase
-	12,  // 304: milvus.proto.data.GcControlRequest.command:type_name -> milvus.proto.data.GcCommand
-	275, // 305: milvus.proto.data.GcControlRequest.params:type_name -> milvus.proto.common.KeyValuePair
-	270, // 306: milvus.proto.data.QuerySlotResponse.status:type_name -> milvus.proto.common.Status
-	15,  // 307: milvus.proto.data.CompactionTarget.intent:type_name -> milvus.proto.data.TargetIntent
-	259, // 308: milvus.proto.data.CompactionTarget.properties:type_name -> milvus.proto.data.CompactionTarget.PropertiesEntry
-	14,  // 309: milvus.proto.data.CompactionTarget.state:type_name -> milvus.proto.data.TargetState
-	4,   // 310: milvus.proto.data.CompactionTask.type:type_name -> milvus.proto.data.CompactionType
-	13,  // 311: milvus.proto.data.CompactionTask.state:type_name -> milvus.proto.data.CompactionTaskState
-	273, // 312: milvus.proto.data.CompactionTask.pos:type_name -> milvus.proto.msg.MsgPosition
-	278, // 313: milvus.proto.data.CompactionTask.schema:type_name -> milvus.proto.schema.CollectionSchema
-	284, // 314: milvus.proto.data.CompactionTask.clustering_key_field:type_name -> milvus.proto.schema.FieldSchema
-	115, // 315: milvus.proto.data.CompactionTask.pre_allocated_segmentIDs:type_name -> milvus.proto.data.IDRange
-	281, // 316: milvus.proto.data.CompactionTask.diff_functions:type_name -> milvus.proto.schema.FunctionSchema
-	13,  // 317: milvus.proto.data.CompactionTask.terminal_state:type_name -> milvus.proto.data.CompactionTaskState
-	79,  // 318: milvus.proto.data.CompactionTask.split_routing:type_name -> milvus.proto.data.HashSplitRouting
-	269, // 319: milvus.proto.data.RefreshExternalCollectionTaskRequest.base:type_name -> milvus.proto.common.MsgBase
-	48,  // 320: milvus.proto.data.RefreshExternalCollectionTaskRequest.currentSegments:type_name -> milvus.proto.data.SegmentInfo
-	287, // 321: milvus.proto.data.RefreshExternalCollectionTaskRequest.storage_config:type_name -> milvus.proto.index.StorageConfig
-	278, // 322: milvus.proto.data.RefreshExternalCollectionTaskRequest.schema:type_name -> milvus.proto.schema.CollectionSchema
-	115, // 323: milvus.proto.data.RefreshExternalCollectionTaskRequest.pre_allocated_segment_ids:type_name -> milvus.proto.data.IDRange
-	270, // 324: milvus.proto.data.RefreshExternalCollectionTaskResponse.status:type_name -> milvus.proto.common.Status
-	48,  // 325: milvus.proto.data.RefreshExternalCollectionTaskResponse.updatedSegments:type_name -> milvus.proto.data.SegmentInfo
-	297, // 326: milvus.proto.data.RefreshExternalCollectionTaskResponse.state:type_name -> milvus.proto.index.JobState
-	269, // 327: milvus.proto.data.RefreshExternalCollectionRequest.base:type_name -> milvus.proto.common.MsgBase
-	270, // 328: milvus.proto.data.RefreshExternalCollectionResponse.status:type_name -> milvus.proto.common.Status
-	269, // 329: milvus.proto.data.GetRefreshExternalCollectionProgressRequest.base:type_name -> milvus.proto.common.MsgBase
-	297, // 330: milvus.proto.data.ExternalCollectionRefreshJob.state:type_name -> milvus.proto.index.JobState
-	260, // 331: milvus.proto.data.ExternalCollectionRefreshJob.transform_start_after_timeticks:type_name -> milvus.proto.data.ExternalCollectionRefreshJob.TransformStartAfterTimeticksEntry
-	297, // 332: milvus.proto.data.ExternalCollectionRefreshTask.state:type_name -> milvus.proto.index.JobState
-	48,  // 333: milvus.proto.data.ExternalCollectionRefreshTask.updated_segments:type_name -> milvus.proto.data.SegmentInfo
-	261, // 334: milvus.proto.data.ExternalCollectionRefreshTask.owned_segment_base_manifests:type_name -> milvus.proto.data.ExternalCollectionRefreshTask.OwnedSegmentBaseManifestsEntry
-	270, // 335: milvus.proto.data.GetRefreshExternalCollectionProgressResponse.status:type_name -> milvus.proto.common.Status
-	169, // 336: milvus.proto.data.GetRefreshExternalCollectionProgressResponse.job_info:type_name -> milvus.proto.data.ExternalCollectionRefreshJob
-	269, // 337: milvus.proto.data.ListRefreshExternalCollectionJobsRequest.base:type_name -> milvus.proto.common.MsgBase
-	270, // 338: milvus.proto.data.ListRefreshExternalCollectionJobsResponse.status:type_name -> milvus.proto.common.Status
-	169, // 339: milvus.proto.data.ListRefreshExternalCollectionJobsResponse.jobs:type_name -> milvus.proto.data.ExternalCollectionRefreshJob
-	269, // 340: milvus.proto.data.CreateSnapshotRequest.base:type_name -> milvus.proto.common.MsgBase
-	269, // 341: milvus.proto.data.DropSnapshotRequest.base:type_name -> milvus.proto.common.MsgBase
-	269, // 342: milvus.proto.data.ListSnapshotsRequest.base:type_name -> milvus.proto.common.MsgBase
-	270, // 343: milvus.proto.data.ListSnapshotsResponse.status:type_name -> milvus.proto.common.Status
-	221, // 344: milvus.proto.data.ListSnapshotsResponse.snapshot_summaries:type_name -> milvus.proto.data.SnapshotSummary
-	269, // 345: milvus.proto.data.ExportSnapshotRequest.base:type_name -> milvus.proto.common.MsgBase
-	270, // 346: milvus.proto.data.ExportSnapshotResponse.status:type_name -> milvus.proto.common.Status
-	1,   // 347: milvus.proto.data.SegmentDescription.segment_level:type_name -> milvus.proto.data.SegmentLevel
-	60,  // 348: milvus.proto.data.SegmentDescription.binlogs:type_name -> milvus.proto.data.FieldBinlog
-	60,  // 349: milvus.proto.data.SegmentDescription.deltalogs:type_name -> milvus.proto.data.FieldBinlog
-	60,  // 350: milvus.proto.data.SegmentDescription.statslogs:type_name -> milvus.proto.data.FieldBinlog
-	60,  // 351: milvus.proto.data.SegmentDescription.bm25_statslogs:type_name -> milvus.proto.data.FieldBinlog
-	262, // 352: milvus.proto.data.SegmentDescription.text_index_files:type_name -> milvus.proto.data.SegmentDescription.TextIndexFilesEntry
-	263, // 353: milvus.proto.data.SegmentDescription.json_key_index_files:type_name -> milvus.proto.data.SegmentDescription.JsonKeyIndexFilesEntry
-	290, // 354: milvus.proto.data.SegmentDescription.index_files:type_name -> milvus.proto.index.IndexFilePathInfo
-	273, // 355: milvus.proto.data.SegmentDescription.start_position:type_name -> milvus.proto.msg.MsgPosition
-	273, // 356: milvus.proto.data.SegmentDescription.dml_position:type_name -> milvus.proto.msg.MsgPosition
-	51,  // 357: milvus.proto.data.SegmentDescription.field_logical_sizes:type_name -> milvus.proto.data.FieldLogicalSizes
-	50,  // 358: milvus.proto.data.SegmentDescription.stats:type_name -> milvus.proto.data.Statistics
-	278, // 359: milvus.proto.data.CollectionDescription.schema:type_name -> milvus.proto.schema.CollectionSchema
-	298, // 360: milvus.proto.data.CollectionDescription.consistency_level:type_name -> milvus.proto.common.ConsistencyLevel
-	275, // 361: milvus.proto.data.CollectionDescription.properties:type_name -> milvus.proto.common.KeyValuePair
-	264, // 362: milvus.proto.data.CollectionDescription.partitions:type_name -> milvus.proto.data.CollectionDescription.PartitionsEntry
-	8,   // 363: milvus.proto.data.SnapshotInfo.state:type_name -> milvus.proto.data.SnapshotState
-	265, // 364: milvus.proto.data.SnapshotInfo.pin_expire_at_ms:type_name -> milvus.proto.data.SnapshotInfo.PinExpireAtMsEntry
-	273, // 365: milvus.proto.data.SnapshotInfo.channel_seek_positions:type_name -> milvus.proto.msg.MsgPosition
-	7,   // 366: milvus.proto.data.SnapshotInfo.storage_mode:type_name -> milvus.proto.data.SnapshotStorageMode
-	184, // 367: milvus.proto.data.SnapshotMetaKVPayload.manifests:type_name -> milvus.proto.data.SnapshotMetaKVSegmentManifest
-	299, // 368: milvus.proto.data.SnapshotMsgPosition.wal_name:type_name -> milvus.proto.common.WALName
-	1,   // 369: milvus.proto.data.SnapshotSegmentMeta.segment_level:type_name -> milvus.proto.data.SegmentLevel
-	186, // 370: milvus.proto.data.SnapshotSegmentMeta.start_position:type_name -> milvus.proto.data.SnapshotMsgPosition
-	186, // 371: milvus.proto.data.SnapshotSegmentMeta.dml_position:type_name -> milvus.proto.data.SnapshotMsgPosition
-	266, // 372: milvus.proto.data.SnapshotSegmentMeta.text_index_build_ids:type_name -> milvus.proto.data.SnapshotSegmentMeta.TextIndexBuildIdsEntry
-	267, // 373: milvus.proto.data.SnapshotSegmentMeta.json_key_index_build_ids:type_name -> milvus.proto.data.SnapshotSegmentMeta.JsonKeyIndexBuildIdsEntry
-	51,  // 374: milvus.proto.data.SnapshotSegmentMeta.field_logical_sizes:type_name -> milvus.proto.data.FieldLogicalSizes
-	50,  // 375: milvus.proto.data.SnapshotSegmentMeta.stats:type_name -> milvus.proto.data.Statistics
-	187, // 376: milvus.proto.data.StorageV2SegmentManifest.segment_meta:type_name -> milvus.proto.data.SnapshotSegmentMeta
-	183, // 377: milvus.proto.data.SnapshotMetadata.snapshot_info:type_name -> milvus.proto.data.SnapshotInfo
-	182, // 378: milvus.proto.data.SnapshotMetadata.collection:type_name -> milvus.proto.data.CollectionDescription
-	300, // 379: milvus.proto.data.SnapshotMetadata.indexes:type_name -> milvus.proto.index.IndexInfo
-	188, // 380: milvus.proto.data.SnapshotMetadata.storagev2_manifest_list:type_name -> milvus.proto.data.StorageV2SegmentManifest
-	16,  // 381: milvus.proto.data.SnapshotMetadata.layout:type_name -> milvus.proto.data.SnapshotLayout
-	9,   // 382: milvus.proto.data.RestoreSnapshotInfo.state:type_name -> milvus.proto.data.RestoreSnapshotState
-	269, // 383: milvus.proto.data.DescribeSnapshotRequest.base:type_name -> milvus.proto.common.MsgBase
-	270, // 384: milvus.proto.data.DescribeSnapshotResponse.status:type_name -> milvus.proto.common.Status
-	183, // 385: milvus.proto.data.DescribeSnapshotResponse.snapshot_info:type_name -> milvus.proto.data.SnapshotInfo
-	182, // 386: milvus.proto.data.DescribeSnapshotResponse.collection_info:type_name -> milvus.proto.data.CollectionDescription
-	300, // 387: milvus.proto.data.DescribeSnapshotResponse.index_infos:type_name -> milvus.proto.index.IndexInfo
-	269, // 388: milvus.proto.data.RestoreSnapshotRequest.base:type_name -> milvus.proto.common.MsgBase
-	270, // 389: milvus.proto.data.RestoreSnapshotResponse.status:type_name -> milvus.proto.common.Status
-	269, // 390: milvus.proto.data.GetRestoreSnapshotStateRequest.base:type_name -> milvus.proto.common.MsgBase
-	270, // 391: milvus.proto.data.GetRestoreSnapshotStateResponse.status:type_name -> milvus.proto.common.Status
-	190, // 392: milvus.proto.data.GetRestoreSnapshotStateResponse.info:type_name -> milvus.proto.data.RestoreSnapshotInfo
-	269, // 393: milvus.proto.data.ListRestoreSnapshotJobsRequest.base:type_name -> milvus.proto.common.MsgBase
-	270, // 394: milvus.proto.data.ListRestoreSnapshotJobsResponse.status:type_name -> milvus.proto.common.Status
-	190, // 395: milvus.proto.data.ListRestoreSnapshotJobsResponse.jobs:type_name -> milvus.proto.data.RestoreSnapshotInfo
-	269, // 396: milvus.proto.data.BatchUpdateManifestRequest.base:type_name -> milvus.proto.common.MsgBase
-	200, // 397: milvus.proto.data.BatchUpdateManifestRequest.items:type_name -> milvus.proto.data.BatchUpdateManifestItem
-	269, // 398: milvus.proto.data.CommitBackfillResultRequest.base:type_name -> milvus.proto.common.MsgBase
-	270, // 399: milvus.proto.data.CommitBackfillResultResponse.status:type_name -> milvus.proto.common.Status
-	202, // 400: milvus.proto.data.CommitBackfillResultResponse.segment_statuses:type_name -> milvus.proto.data.CommitBackfillResultSegmentStatus
-	269, // 401: milvus.proto.data.PinSnapshotDataRequest.base:type_name -> milvus.proto.common.MsgBase
-	270, // 402: milvus.proto.data.PinSnapshotDataResponse.status:type_name -> milvus.proto.common.Status
-	269, // 403: milvus.proto.data.UnpinSnapshotDataRequest.base:type_name -> milvus.proto.common.MsgBase
-	269, // 404: milvus.proto.data.CommitImportRequest.base:type_name -> milvus.proto.common.MsgBase
-	269, // 405: milvus.proto.data.AbortImportRequest.base:type_name -> milvus.proto.common.MsgBase
-	269, // 406: milvus.proto.data.HandleCommitVchannelRequest.base:type_name -> milvus.proto.common.MsgBase
-	48,  // 407: milvus.proto.data.ExternalCollectionRefreshTaskResult.updated_segments:type_name -> milvus.proto.data.SegmentInfo
-	211, // 408: milvus.proto.data.LoadResourceStatistics.column_groups:type_name -> milvus.proto.data.ColumnGroupStatistics
-	17,  // 409: milvus.proto.data.ExportSnapshotJob.state:type_name -> milvus.proto.data.ExportSnapshotJobState
-	225, // 410: milvus.proto.data.ExportSnapshotJob.copy_request:type_name -> milvus.proto.data.SnapshotExportCopyRequest
-	17,  // 411: milvus.proto.data.ExportSnapshotJobInfo.state:type_name -> milvus.proto.data.ExportSnapshotJobState
-	269, // 412: milvus.proto.data.GetExportSnapshotStateRequest.base:type_name -> milvus.proto.common.MsgBase
-	270, // 413: milvus.proto.data.GetExportSnapshotStateResponse.status:type_name -> milvus.proto.common.Status
-	214, // 414: milvus.proto.data.GetExportSnapshotStateResponse.info:type_name -> milvus.proto.data.ExportSnapshotJobInfo
-	268, // 415: milvus.proto.data.CopySegmentTargetIndex.properties:type_name -> milvus.proto.data.CopySegmentTargetIndex.PropertiesEntry
-	269, // 416: milvus.proto.data.GetStreamingNodeQueryViewResourcesRequest.base:type_name -> milvus.proto.common.MsgBase
-	276, // 417: milvus.proto.data.GetStreamingNodeQueryViewResourcesRequest.data_version:type_name -> milvus.proto.view.DataVersion
-	270, // 418: milvus.proto.data.GetStreamingNodeQueryViewResourcesResponse.status:type_name -> milvus.proto.common.Status
-	276, // 419: milvus.proto.data.GetStreamingNodeQueryViewResourcesResponse.data_version:type_name -> milvus.proto.view.DataVersion
-	220, // 420: milvus.proto.data.GetStreamingNodeQueryViewResourcesResponse.bm25_resources:type_name -> milvus.proto.data.StreamingNodeBM25Resource
-	60,  // 421: milvus.proto.data.StreamingNodeBM25Resource.bm25_binlogs:type_name -> milvus.proto.data.FieldBinlog
-	269, // 422: milvus.proto.data.GetDataViewRetentionRequest.base:type_name -> milvus.proto.common.MsgBase
-	270, // 423: milvus.proto.data.GetDataViewRetentionResponse.status:type_name -> milvus.proto.common.Status
-	226, // 424: milvus.proto.data.SnapshotExportCopyTask.result:type_name -> milvus.proto.data.SnapshotExportCopyResponse
-	287, // 425: milvus.proto.data.SnapshotExportCopyRequest.source_storage_config:type_name -> milvus.proto.index.StorageConfig
-	270, // 426: milvus.proto.data.SnapshotExportCopyResponse.status:type_name -> milvus.proto.common.Status
-	10,  // 427: milvus.proto.data.SnapshotExportCopyResponse.state:type_name -> milvus.proto.data.ImportTaskStateV2
-	273, // 428: milvus.proto.data.FlushResponse.ChannelCpsEntry.value:type_name -> milvus.proto.msg.MsgPosition
-	273, // 429: milvus.proto.data.FlushResult.ChannelCpsEntry.value:type_name -> milvus.proto.msg.MsgPosition
-	301, // 430: milvus.proto.data.FlushAllResponse.FlushAllMsgsEntry.value:type_name -> milvus.proto.common.ImmutableMessage
-	273, // 431: milvus.proto.data.GetSegmentInfoResponse.ChannelCheckpointEntry.value:type_name -> milvus.proto.msg.MsgPosition
-	302, // 432: milvus.proto.data.GetSegmentInfoResponse.IndexResourceInfoEntry.value:type_name -> milvus.proto.index.SegmentInfo
-	61,  // 433: milvus.proto.data.SegmentInfo.TextStatsLogsEntry.value:type_name -> milvus.proto.data.TextIndexStats
-	62,  // 434: milvus.proto.data.SegmentInfo.JsonKeyStatsEntry.value:type_name -> milvus.proto.data.JsonKeyStats
-	52,  // 435: milvus.proto.data.FieldLogicalSizes.FieldsEntry.value:type_name -> milvus.proto.data.FieldLogicalSize
-	61,  // 436: milvus.proto.data.SegmentBinlogs.TextStatsLogsEntry.value:type_name -> milvus.proto.data.TextIndexStats
-	81,  // 437: milvus.proto.data.SyncSegmentsRequest.SegmentInfosEntry.value:type_name -> milvus.proto.data.SyncSegmentInfo
-	61,  // 438: milvus.proto.data.CompactionSegment.TextStatsLogsEntry.value:type_name -> milvus.proto.data.TextIndexStats
-	299, // 439: milvus.proto.data.WatchChannelsRequest.ChannelWalNamesEntry.value:type_name -> milvus.proto.common.WALName
-	119, // 440: milvus.proto.data.ImportFileStats.HashedStatsEntry.value:type_name -> milvus.proto.data.PartitionImportStats
-	61,  // 441: milvus.proto.data.CopySegmentSource.TextIndexFilesEntry.value:type_name -> milvus.proto.data.TextIndexStats
-	62,  // 442: milvus.proto.data.CopySegmentSource.JsonKeyIndexFilesEntry.value:type_name -> milvus.proto.data.JsonKeyStats
-	132, // 443: milvus.proto.data.CopySegmentResult.IndexInfosEntry.value:type_name -> milvus.proto.data.VectorScalarIndexInfo
-	61,  // 444: milvus.proto.data.CopySegmentResult.TextIndexInfosEntry.value:type_name -> milvus.proto.data.TextIndexStats
-	62,  // 445: milvus.proto.data.CopySegmentResult.JsonKeyIndexInfosEntry.value:type_name -> milvus.proto.data.JsonKeyStats
-	61,  // 446: milvus.proto.data.SegmentDescription.TextIndexFilesEntry.value:type_name -> milvus.proto.data.TextIndexStats
-	62,  // 447: milvus.proto.data.SegmentDescription.JsonKeyIndexFilesEntry.value:type_name -> milvus.proto.data.JsonKeyStats
-	222, // 448: milvus.proto.data.DataCoord.GetDataViewRetention:input_type -> milvus.proto.data.GetDataViewRetentionRequest
-	218, // 449: milvus.proto.data.DataCoord.GetStreamingNodeQueryViewResources:input_type -> milvus.proto.data.GetStreamingNodeQueryViewResourcesRequest
-	19,  // 450: milvus.proto.data.DataCoord.Flush:input_type -> milvus.proto.data.FlushRequest
-	22,  // 451: milvus.proto.data.DataCoord.FlushAll:input_type -> milvus.proto.data.FlushAllRequest
-	27,  // 452: milvus.proto.data.DataCoord.AllocSegment:input_type -> milvus.proto.data.AllocSegmentRequest
-	29,  // 453: milvus.proto.data.DataCoord.AssignSegmentID:input_type -> milvus.proto.data.AssignSegmentIDRequest
-	35,  // 454: milvus.proto.data.DataCoord.GetSegmentInfo:input_type -> milvus.proto.data.GetSegmentInfoRequest
-	32,  // 455: milvus.proto.data.DataCoord.GetSegmentStates:input_type -> milvus.proto.data.GetSegmentStatesRequest
-	37,  // 456: milvus.proto.data.DataCoord.GetInsertBinlogPaths:input_type -> milvus.proto.data.GetInsertBinlogPathsRequest
-	39,  // 457: milvus.proto.data.DataCoord.GetCollectionStatistics:input_type -> milvus.proto.data.GetCollectionStatisticsRequest
-	41,  // 458: milvus.proto.data.DataCoord.GetPartitionStatistics:input_type -> milvus.proto.data.GetPartitionStatisticsRequest
-	43,  // 459: milvus.proto.data.DataCoord.GetSegmentInfoChannel:input_type -> milvus.proto.data.GetSegmentInfoChannelRequest
-	54,  // 460: milvus.proto.data.DataCoord.SaveBinlogPaths:input_type -> milvus.proto.data.SaveBinlogPathsRequest
-	65,  // 461: milvus.proto.data.DataCoord.GetRecoveryInfo:input_type -> milvus.proto.data.GetRecoveryInfoRequest
-	67,  // 462: milvus.proto.data.DataCoord.GetRecoveryInfoV2:input_type -> milvus.proto.data.GetRecoveryInfoRequestV2
-	68,  // 463: milvus.proto.data.DataCoord.GetChannelRecoveryInfo:input_type -> milvus.proto.data.GetChannelRecoveryInfoRequest
-	73,  // 464: milvus.proto.data.DataCoord.GetFlushedSegments:input_type -> milvus.proto.data.GetFlushedSegmentsRequest
-	71,  // 465: milvus.proto.data.DataCoord.GetSegmentsByStates:input_type -> milvus.proto.data.GetSegmentsByStatesRequest
-	303, // 466: milvus.proto.data.DataCoord.GetFlushAllState:input_type -> milvus.proto.milvus.GetFlushAllStateRequest
-	304, // 467: milvus.proto.data.DataCoord.ShowConfigurations:input_type -> milvus.proto.internal.ShowConfigurationsRequest
-	305, // 468: milvus.proto.data.DataCoord.GetMetrics:input_type -> milvus.proto.milvus.GetMetricsRequest
-	306, // 469: milvus.proto.data.DataCoord.ManualCompaction:input_type -> milvus.proto.milvus.ManualCompactionRequest
-	307, // 470: milvus.proto.data.DataCoord.GetCompactionState:input_type -> milvus.proto.milvus.GetCompactionStateRequest
-	308, // 471: milvus.proto.data.DataCoord.GetCompactionStateWithPlans:input_type -> milvus.proto.milvus.GetCompactionPlansRequest
-	93,  // 472: milvus.proto.data.DataCoord.WatchChannels:input_type -> milvus.proto.data.WatchChannelsRequest
-	111, // 473: milvus.proto.data.DataCoord.GetFlushState:input_type -> milvus.proto.data.GetFlushStateRequest
-	97,  // 474: milvus.proto.data.DataCoord.DropVirtualChannel:input_type -> milvus.proto.data.DropVirtualChannelRequest
-	95,  // 475: milvus.proto.data.DataCoord.SetSegmentState:input_type -> milvus.proto.data.SetSegmentStateRequest
-	100, // 476: milvus.proto.data.DataCoord.UpdateSegmentStatistics:input_type -> milvus.proto.data.UpdateSegmentStatisticsRequest
-	101, // 477: milvus.proto.data.DataCoord.UpdateChannelCheckpoint:input_type -> milvus.proto.data.UpdateChannelCheckpointRequest
-	104, // 478: milvus.proto.data.DataCoord.MarkSegmentsDropped:input_type -> milvus.proto.data.MarkSegmentsDroppedRequest
-	106, // 479: milvus.proto.data.DataCoord.BroadcastAlteredCollection:input_type -> milvus.proto.data.AlterCollectionRequest
-	309, // 480: milvus.proto.data.DataCoord.CheckHealth:input_type -> milvus.proto.milvus.CheckHealthRequest
-	310, // 481: milvus.proto.data.DataCoord.CreateIndex:input_type -> milvus.proto.index.CreateIndexRequest
-	311, // 482: milvus.proto.data.DataCoord.AlterIndex:input_type -> milvus.proto.index.AlterIndexRequest
-	312, // 483: milvus.proto.data.DataCoord.GetIndexState:input_type -> milvus.proto.index.GetIndexStateRequest
-	313, // 484: milvus.proto.data.DataCoord.GetSegmentIndexState:input_type -> milvus.proto.index.GetSegmentIndexStateRequest
-	314, // 485: milvus.proto.data.DataCoord.GetIndexInfos:input_type -> milvus.proto.index.GetIndexInfoRequest
-	315, // 486: milvus.proto.data.DataCoord.DropIndex:input_type -> milvus.proto.index.DropIndexRequest
-	316, // 487: milvus.proto.data.DataCoord.DescribeIndex:input_type -> milvus.proto.index.DescribeIndexRequest
-	317, // 488: milvus.proto.data.DataCoord.GetIndexStatistics:input_type -> milvus.proto.index.GetIndexStatisticsRequest
-	318, // 489: milvus.proto.data.DataCoord.GetIndexBuildProgress:input_type -> milvus.proto.index.GetIndexBuildProgressRequest
-	319, // 490: milvus.proto.data.DataCoord.ListIndexes:input_type -> milvus.proto.index.ListIndexesRequest
-	108, // 491: milvus.proto.data.DataCoord.GcConfirm:input_type -> milvus.proto.data.GcConfirmRequest
-	110, // 492: milvus.proto.data.DataCoord.ReportDataNodeTtMsgs:input_type -> milvus.proto.data.ReportDataNodeTtMsgsRequest
-	156, // 493: milvus.proto.data.DataCoord.GcControl:input_type -> milvus.proto.data.GcControlRequest
-	320, // 494: milvus.proto.data.DataCoord.ImportV2:input_type -> milvus.proto.internal.ImportRequestInternal
-	321, // 495: milvus.proto.data.DataCoord.GetImportProgress:input_type -> milvus.proto.internal.GetImportProgressRequest
-	322, // 496: milvus.proto.data.DataCoord.ListImports:input_type -> milvus.proto.internal.ListImportsRequestInternal
-	175, // 497: milvus.proto.data.DataCoord.CreateSnapshot:input_type -> milvus.proto.data.CreateSnapshotRequest
-	176, // 498: milvus.proto.data.DataCoord.DropSnapshot:input_type -> milvus.proto.data.DropSnapshotRequest
-	177, // 499: milvus.proto.data.DataCoord.ListSnapshots:input_type -> milvus.proto.data.ListSnapshotsRequest
-	191, // 500: milvus.proto.data.DataCoord.DescribeSnapshot:input_type -> milvus.proto.data.DescribeSnapshotRequest
-	193, // 501: milvus.proto.data.DataCoord.RestoreSnapshot:input_type -> milvus.proto.data.RestoreSnapshotRequest
-	179, // 502: milvus.proto.data.DataCoord.ExportSnapshot:input_type -> milvus.proto.data.ExportSnapshotRequest
-	215, // 503: milvus.proto.data.DataCoord.GetExportSnapshotState:input_type -> milvus.proto.data.GetExportSnapshotStateRequest
-	195, // 504: milvus.proto.data.DataCoord.GetRestoreSnapshotState:input_type -> milvus.proto.data.GetRestoreSnapshotStateRequest
-	197, // 505: milvus.proto.data.DataCoord.ListRestoreSnapshotJobs:input_type -> milvus.proto.data.ListRestoreSnapshotJobsRequest
-	204, // 506: milvus.proto.data.DataCoord.PinSnapshotData:input_type -> milvus.proto.data.PinSnapshotDataRequest
-	206, // 507: milvus.proto.data.DataCoord.UnpinSnapshotData:input_type -> milvus.proto.data.UnpinSnapshotDataRequest
-	199, // 508: milvus.proto.data.DataCoord.BatchUpdateManifest:input_type -> milvus.proto.data.BatchUpdateManifestRequest
-	201, // 509: milvus.proto.data.DataCoord.CommitBackfillResult:input_type -> milvus.proto.data.CommitBackfillResultRequest
-	166, // 510: milvus.proto.data.DataCoord.RefreshExternalCollection:input_type -> milvus.proto.data.RefreshExternalCollectionRequest
-	168, // 511: milvus.proto.data.DataCoord.GetRefreshExternalCollectionProgress:input_type -> milvus.proto.data.GetRefreshExternalCollectionProgressRequest
-	173, // 512: milvus.proto.data.DataCoord.ListRefreshExternalCollectionJobs:input_type -> milvus.proto.data.ListRefreshExternalCollectionJobsRequest
-	207, // 513: milvus.proto.data.DataCoord.CommitImport:input_type -> milvus.proto.data.CommitImportRequest
-	208, // 514: milvus.proto.data.DataCoord.AbortImport:input_type -> milvus.proto.data.AbortImportRequest
-	209, // 515: milvus.proto.data.DataCoord.HandleCommitVchannel:input_type -> milvus.proto.data.HandleCommitVchannelRequest
-	323, // 516: milvus.proto.data.DataNode.GetComponentStates:input_type -> milvus.proto.milvus.GetComponentStatesRequest
-	324, // 517: milvus.proto.data.DataNode.GetStatisticsChannel:input_type -> milvus.proto.internal.GetStatisticsChannelRequest
-	45,  // 518: milvus.proto.data.DataNode.WatchDmChannels:input_type -> milvus.proto.data.WatchDmChannelsRequest
-	46,  // 519: milvus.proto.data.DataNode.FlushSegments:input_type -> milvus.proto.data.FlushSegmentsRequest
-	304, // 520: milvus.proto.data.DataNode.ShowConfigurations:input_type -> milvus.proto.internal.ShowConfigurationsRequest
-	305, // 521: milvus.proto.data.DataNode.GetMetrics:input_type -> milvus.proto.milvus.GetMetricsRequest
-	84,  // 522: milvus.proto.data.DataNode.CompactionV2:input_type -> milvus.proto.data.CompactionPlan
-	80,  // 523: milvus.proto.data.DataNode.GetCompactionState:input_type -> milvus.proto.data.CompactionStateRequest
-	82,  // 524: milvus.proto.data.DataNode.SyncSegments:input_type -> milvus.proto.data.SyncSegmentsRequest
-	102, // 525: milvus.proto.data.DataNode.ResendSegmentStats:input_type -> milvus.proto.data.ResendSegmentStatsRequest
-	25,  // 526: milvus.proto.data.DataNode.FlushChannels:input_type -> milvus.proto.data.FlushChannelsRequest
-	112, // 527: milvus.proto.data.DataNode.NotifyChannelOperation:input_type -> milvus.proto.data.ChannelOperationsRequest
-	76,  // 528: milvus.proto.data.DataNode.CheckChannelOperationProgress:input_type -> milvus.proto.data.ChannelWatchInfo
-	114, // 529: milvus.proto.data.DataNode.PreImport:input_type -> milvus.proto.data.PreImportRequest
-	117, // 530: milvus.proto.data.DataNode.ImportV2:input_type -> milvus.proto.data.ImportRequest
-	118, // 531: milvus.proto.data.DataNode.QueryPreImport:input_type -> milvus.proto.data.QueryPreImportRequest
-	122, // 532: milvus.proto.data.DataNode.QueryImport:input_type -> milvus.proto.data.QueryImportRequest
-	125, // 533: milvus.proto.data.DataNode.DropImport:input_type -> milvus.proto.data.DropImportRequest
-	158, // 534: milvus.proto.data.DataNode.QuerySlot:input_type -> milvus.proto.data.QuerySlotRequest
-	163, // 535: milvus.proto.data.DataNode.DropCompactionPlan:input_type -> milvus.proto.data.DropCompactionPlanRequest
-	325, // 536: milvus.proto.data.DataNode.SyncFileResource:input_type -> milvus.proto.internal.SyncFileResourceRequest
-	223, // 537: milvus.proto.data.DataCoord.GetDataViewRetention:output_type -> milvus.proto.data.GetDataViewRetentionResponse
-	219, // 538: milvus.proto.data.DataCoord.GetStreamingNodeQueryViewResources:output_type -> milvus.proto.data.GetStreamingNodeQueryViewResourcesResponse
-	20,  // 539: milvus.proto.data.DataCoord.Flush:output_type -> milvus.proto.data.FlushResponse
-	24,  // 540: milvus.proto.data.DataCoord.FlushAll:output_type -> milvus.proto.data.FlushAllResponse
-	28,  // 541: milvus.proto.data.DataCoord.AllocSegment:output_type -> milvus.proto.data.AllocSegmentResponse
-	31,  // 542: milvus.proto.data.DataCoord.AssignSegmentID:output_type -> milvus.proto.data.AssignSegmentIDResponse
-	36,  // 543: milvus.proto.data.DataCoord.GetSegmentInfo:output_type -> milvus.proto.data.GetSegmentInfoResponse
-	34,  // 544: milvus.proto.data.DataCoord.GetSegmentStates:output_type -> milvus.proto.data.GetSegmentStatesResponse
-	38,  // 545: milvus.proto.data.DataCoord.GetInsertBinlogPaths:output_type -> milvus.proto.data.GetInsertBinlogPathsResponse
-	40,  // 546: milvus.proto.data.DataCoord.GetCollectionStatistics:output_type -> milvus.proto.data.GetCollectionStatisticsResponse
-	42,  // 547: milvus.proto.data.DataCoord.GetPartitionStatistics:output_type -> milvus.proto.data.GetPartitionStatisticsResponse
-	326, // 548: milvus.proto.data.DataCoord.GetSegmentInfoChannel:output_type -> milvus.proto.milvus.StringResponse
-	270, // 549: milvus.proto.data.DataCoord.SaveBinlogPaths:output_type -> milvus.proto.common.Status
-	64,  // 550: milvus.proto.data.DataCoord.GetRecoveryInfo:output_type -> milvus.proto.data.GetRecoveryInfoResponse
-	66,  // 551: milvus.proto.data.DataCoord.GetRecoveryInfoV2:output_type -> milvus.proto.data.GetRecoveryInfoResponseV2
-	69,  // 552: milvus.proto.data.DataCoord.GetChannelRecoveryInfo:output_type -> milvus.proto.data.GetChannelRecoveryInfoResponse
-	74,  // 553: milvus.proto.data.DataCoord.GetFlushedSegments:output_type -> milvus.proto.data.GetFlushedSegmentsResponse
-	72,  // 554: milvus.proto.data.DataCoord.GetSegmentsByStates:output_type -> milvus.proto.data.GetSegmentsByStatesResponse
-	327, // 555: milvus.proto.data.DataCoord.GetFlushAllState:output_type -> milvus.proto.milvus.GetFlushAllStateResponse
-	328, // 556: milvus.proto.data.DataCoord.ShowConfigurations:output_type -> milvus.proto.internal.ShowConfigurationsResponse
-	329, // 557: milvus.proto.data.DataCoord.GetMetrics:output_type -> milvus.proto.milvus.GetMetricsResponse
-	330, // 558: milvus.proto.data.DataCoord.ManualCompaction:output_type -> milvus.proto.milvus.ManualCompactionResponse
-	331, // 559: milvus.proto.data.DataCoord.GetCompactionState:output_type -> milvus.proto.milvus.GetCompactionStateResponse
-	332, // 560: milvus.proto.data.DataCoord.GetCompactionStateWithPlans:output_type -> milvus.proto.milvus.GetCompactionPlansResponse
-	94,  // 561: milvus.proto.data.DataCoord.WatchChannels:output_type -> milvus.proto.data.WatchChannelsResponse
-	333, // 562: milvus.proto.data.DataCoord.GetFlushState:output_type -> milvus.proto.milvus.GetFlushStateResponse
-	99,  // 563: milvus.proto.data.DataCoord.DropVirtualChannel:output_type -> milvus.proto.data.DropVirtualChannelResponse
-	96,  // 564: milvus.proto.data.DataCoord.SetSegmentState:output_type -> milvus.proto.data.SetSegmentStateResponse
-	270, // 565: milvus.proto.data.DataCoord.UpdateSegmentStatistics:output_type -> milvus.proto.common.Status
-	270, // 566: milvus.proto.data.DataCoord.UpdateChannelCheckpoint:output_type -> milvus.proto.common.Status
-	270, // 567: milvus.proto.data.DataCoord.MarkSegmentsDropped:output_type -> milvus.proto.common.Status
-	270, // 568: milvus.proto.data.DataCoord.BroadcastAlteredCollection:output_type -> milvus.proto.common.Status
-	334, // 569: milvus.proto.data.DataCoord.CheckHealth:output_type -> milvus.proto.milvus.CheckHealthResponse
-	270, // 570: milvus.proto.data.DataCoord.CreateIndex:output_type -> milvus.proto.common.Status
-	270, // 571: milvus.proto.data.DataCoord.AlterIndex:output_type -> milvus.proto.common.Status
-	335, // 572: milvus.proto.data.DataCoord.GetIndexState:output_type -> milvus.proto.index.GetIndexStateResponse
-	336, // 573: milvus.proto.data.DataCoord.GetSegmentIndexState:output_type -> milvus.proto.index.GetSegmentIndexStateResponse
-	337, // 574: milvus.proto.data.DataCoord.GetIndexInfos:output_type -> milvus.proto.index.GetIndexInfoResponse
-	270, // 575: milvus.proto.data.DataCoord.DropIndex:output_type -> milvus.proto.common.Status
-	338, // 576: milvus.proto.data.DataCoord.DescribeIndex:output_type -> milvus.proto.index.DescribeIndexResponse
-	339, // 577: milvus.proto.data.DataCoord.GetIndexStatistics:output_type -> milvus.proto.index.GetIndexStatisticsResponse
-	340, // 578: milvus.proto.data.DataCoord.GetIndexBuildProgress:output_type -> milvus.proto.index.GetIndexBuildProgressResponse
-	341, // 579: milvus.proto.data.DataCoord.ListIndexes:output_type -> milvus.proto.index.ListIndexesResponse
-	109, // 580: milvus.proto.data.DataCoord.GcConfirm:output_type -> milvus.proto.data.GcConfirmResponse
-	270, // 581: milvus.proto.data.DataCoord.ReportDataNodeTtMsgs:output_type -> milvus.proto.common.Status
-	270, // 582: milvus.proto.data.DataCoord.GcControl:output_type -> milvus.proto.common.Status
-	342, // 583: milvus.proto.data.DataCoord.ImportV2:output_type -> milvus.proto.internal.ImportResponse
-	343, // 584: milvus.proto.data.DataCoord.GetImportProgress:output_type -> milvus.proto.internal.GetImportProgressResponse
-	344, // 585: milvus.proto.data.DataCoord.ListImports:output_type -> milvus.proto.internal.ListImportsResponse
-	270, // 586: milvus.proto.data.DataCoord.CreateSnapshot:output_type -> milvus.proto.common.Status
-	270, // 587: milvus.proto.data.DataCoord.DropSnapshot:output_type -> milvus.proto.common.Status
-	178, // 588: milvus.proto.data.DataCoord.ListSnapshots:output_type -> milvus.proto.data.ListSnapshotsResponse
-	192, // 589: milvus.proto.data.DataCoord.DescribeSnapshot:output_type -> milvus.proto.data.DescribeSnapshotResponse
-	194, // 590: milvus.proto.data.DataCoord.RestoreSnapshot:output_type -> milvus.proto.data.RestoreSnapshotResponse
-	180, // 591: milvus.proto.data.DataCoord.ExportSnapshot:output_type -> milvus.proto.data.ExportSnapshotResponse
-	216, // 592: milvus.proto.data.DataCoord.GetExportSnapshotState:output_type -> milvus.proto.data.GetExportSnapshotStateResponse
-	196, // 593: milvus.proto.data.DataCoord.GetRestoreSnapshotState:output_type -> milvus.proto.data.GetRestoreSnapshotStateResponse
-	198, // 594: milvus.proto.data.DataCoord.ListRestoreSnapshotJobs:output_type -> milvus.proto.data.ListRestoreSnapshotJobsResponse
-	205, // 595: milvus.proto.data.DataCoord.PinSnapshotData:output_type -> milvus.proto.data.PinSnapshotDataResponse
-	270, // 596: milvus.proto.data.DataCoord.UnpinSnapshotData:output_type -> milvus.proto.common.Status
-	270, // 597: milvus.proto.data.DataCoord.BatchUpdateManifest:output_type -> milvus.proto.common.Status
-	203, // 598: milvus.proto.data.DataCoord.CommitBackfillResult:output_type -> milvus.proto.data.CommitBackfillResultResponse
-	167, // 599: milvus.proto.data.DataCoord.RefreshExternalCollection:output_type -> milvus.proto.data.RefreshExternalCollectionResponse
-	172, // 600: milvus.proto.data.DataCoord.GetRefreshExternalCollectionProgress:output_type -> milvus.proto.data.GetRefreshExternalCollectionProgressResponse
-	174, // 601: milvus.proto.data.DataCoord.ListRefreshExternalCollectionJobs:output_type -> milvus.proto.data.ListRefreshExternalCollectionJobsResponse
-	270, // 602: milvus.proto.data.DataCoord.CommitImport:output_type -> milvus.proto.common.Status
-	270, // 603: milvus.proto.data.DataCoord.AbortImport:output_type -> milvus.proto.common.Status
-	270, // 604: milvus.proto.data.DataCoord.HandleCommitVchannel:output_type -> milvus.proto.common.Status
-	345, // 605: milvus.proto.data.DataNode.GetComponentStates:output_type -> milvus.proto.milvus.ComponentStates
-	326, // 606: milvus.proto.data.DataNode.GetStatisticsChannel:output_type -> milvus.proto.milvus.StringResponse
-	270, // 607: milvus.proto.data.DataNode.WatchDmChannels:output_type -> milvus.proto.common.Status
-	270, // 608: milvus.proto.data.DataNode.FlushSegments:output_type -> milvus.proto.common.Status
-	328, // 609: milvus.proto.data.DataNode.ShowConfigurations:output_type -> milvus.proto.internal.ShowConfigurationsResponse
-	329, // 610: milvus.proto.data.DataNode.GetMetrics:output_type -> milvus.proto.milvus.GetMetricsResponse
-	270, // 611: milvus.proto.data.DataNode.CompactionV2:output_type -> milvus.proto.common.Status
-	91,  // 612: milvus.proto.data.DataNode.GetCompactionState:output_type -> milvus.proto.data.CompactionStateResponse
-	270, // 613: milvus.proto.data.DataNode.SyncSegments:output_type -> milvus.proto.common.Status
-	103, // 614: milvus.proto.data.DataNode.ResendSegmentStats:output_type -> milvus.proto.data.ResendSegmentStatsResponse
-	270, // 615: milvus.proto.data.DataNode.FlushChannels:output_type -> milvus.proto.common.Status
-	270, // 616: milvus.proto.data.DataNode.NotifyChannelOperation:output_type -> milvus.proto.common.Status
-	113, // 617: milvus.proto.data.DataNode.CheckChannelOperationProgress:output_type -> milvus.proto.data.ChannelOperationProgressResponse
-	270, // 618: milvus.proto.data.DataNode.PreImport:output_type -> milvus.proto.common.Status
-	270, // 619: milvus.proto.data.DataNode.ImportV2:output_type -> milvus.proto.common.Status
-	121, // 620: milvus.proto.data.DataNode.QueryPreImport:output_type -> milvus.proto.data.QueryPreImportResponse
-	124, // 621: milvus.proto.data.DataNode.QueryImport:output_type -> milvus.proto.data.QueryImportResponse
-	270, // 622: milvus.proto.data.DataNode.DropImport:output_type -> milvus.proto.common.Status
-	159, // 623: milvus.proto.data.DataNode.QuerySlot:output_type -> milvus.proto.data.QuerySlotResponse
-	270, // 624: milvus.proto.data.DataNode.DropCompactionPlan:output_type -> milvus.proto.common.Status
-	270, // 625: milvus.proto.data.DataNode.SyncFileResource:output_type -> milvus.proto.common.Status
-	537, // [537:626] is the sub-list for method output_type
-	448, // [448:537] is the sub-list for method input_type
-	448, // [448:448] is the sub-list for extension type_name
-	448, // [448:448] is the sub-list for extension extendee
-	0,   // [0:448] is the sub-list for field type_name
+	294, // 272: milvus.proto.data.ImportJob.lance_paths:type_name -> milvus.proto.internal.LanceImportSourcePaths
+	10,  // 273: milvus.proto.data.PreImportTask.state:type_name -> milvus.proto.data.ImportTaskStateV2
+	120, // 274: milvus.proto.data.PreImportTask.file_stats:type_name -> milvus.proto.data.ImportFileStats
+	10,  // 275: milvus.proto.data.PreImportTaskV3.state:type_name -> milvus.proto.data.ImportTaskStateV2
+	139, // 276: milvus.proto.data.PreImportTaskV3.file_stats:type_name -> milvus.proto.data.ImportV3FileStats
+	270, // 277: milvus.proto.data.QueryPreImportV3Response.status:type_name -> milvus.proto.common.Status
+	10,  // 278: milvus.proto.data.QueryPreImportV3Response.state:type_name -> milvus.proto.data.ImportTaskStateV2
+	139, // 279: milvus.proto.data.QueryPreImportV3Response.file_stats:type_name -> milvus.proto.data.ImportV3FileStats
+	10,  // 280: milvus.proto.data.ImportTaskV2.state:type_name -> milvus.proto.data.ImportTaskStateV2
+	120, // 281: milvus.proto.data.ImportTaskV2.file_stats:type_name -> milvus.proto.data.ImportFileStats
+	11,  // 282: milvus.proto.data.ImportTaskV2.source:type_name -> milvus.proto.data.ImportTaskSourceV2
+	10,  // 283: milvus.proto.data.ReshardTask.state:type_name -> milvus.proto.data.ImportTaskStateV2
+	10,  // 284: milvus.proto.data.ImportTaskV3.state:type_name -> milvus.proto.data.ImportTaskStateV2
+	115, // 285: milvus.proto.data.ImportTaskV3.log_range:type_name -> milvus.proto.data.IDRange
+	295, // 286: milvus.proto.data.ImportTaskV3.fragments:type_name -> milvus.proto.importv3.FragmentRef
+	287, // 287: milvus.proto.data.ReshardTaskRequest.storage_config:type_name -> milvus.proto.index.StorageConfig
+	275, // 288: milvus.proto.data.ReshardTaskRequest.plugin_context:type_name -> milvus.proto.common.KeyValuePair
+	296, // 289: milvus.proto.data.ReshardTaskRequest.plan:type_name -> milvus.proto.importv3.ReshardTaskPlan
+	115, // 290: milvus.proto.data.ImportTaskV3Request.log_range:type_name -> milvus.proto.data.IDRange
+	287, // 291: milvus.proto.data.ImportTaskV3Request.storage_config:type_name -> milvus.proto.index.StorageConfig
+	275, // 292: milvus.proto.data.ImportTaskV3Request.plugin_context:type_name -> milvus.proto.common.KeyValuePair
+	297, // 293: milvus.proto.data.ImportTaskV3Request.plan:type_name -> milvus.proto.importv3.ImportTaskPlan
+	60,  // 294: milvus.proto.data.ImportTaskV3Result.insert_logs:type_name -> milvus.proto.data.FieldBinlog
+	60,  // 295: milvus.proto.data.ImportTaskV3Result.pk_log:type_name -> milvus.proto.data.FieldBinlog
+	60,  // 296: milvus.proto.data.ImportTaskV3Result.bm25_logs:type_name -> milvus.proto.data.FieldBinlog
+	50,  // 297: milvus.proto.data.ImportTaskV3Result.statistics:type_name -> milvus.proto.data.Statistics
+	270, // 298: milvus.proto.data.QueryReshardTaskResponse.status:type_name -> milvus.proto.common.Status
+	10,  // 299: milvus.proto.data.QueryReshardTaskResponse.state:type_name -> milvus.proto.data.ImportTaskStateV2
+	150, // 300: milvus.proto.data.QueryReshardTaskResponse.source_progresses:type_name -> milvus.proto.data.ReshardSourceProgress
+	270, // 301: milvus.proto.data.QueryImportTaskV3Response.status:type_name -> milvus.proto.common.Status
+	10,  // 302: milvus.proto.data.QueryImportTaskV3Response.state:type_name -> milvus.proto.data.ImportTaskStateV2
+	148, // 303: milvus.proto.data.QueryImportTaskV3Response.segments:type_name -> milvus.proto.data.ImportTaskV3Result
+	269, // 304: milvus.proto.data.GcControlRequest.base:type_name -> milvus.proto.common.MsgBase
+	12,  // 305: milvus.proto.data.GcControlRequest.command:type_name -> milvus.proto.data.GcCommand
+	275, // 306: milvus.proto.data.GcControlRequest.params:type_name -> milvus.proto.common.KeyValuePair
+	270, // 307: milvus.proto.data.QuerySlotResponse.status:type_name -> milvus.proto.common.Status
+	15,  // 308: milvus.proto.data.CompactionTarget.intent:type_name -> milvus.proto.data.TargetIntent
+	259, // 309: milvus.proto.data.CompactionTarget.properties:type_name -> milvus.proto.data.CompactionTarget.PropertiesEntry
+	14,  // 310: milvus.proto.data.CompactionTarget.state:type_name -> milvus.proto.data.TargetState
+	4,   // 311: milvus.proto.data.CompactionTask.type:type_name -> milvus.proto.data.CompactionType
+	13,  // 312: milvus.proto.data.CompactionTask.state:type_name -> milvus.proto.data.CompactionTaskState
+	273, // 313: milvus.proto.data.CompactionTask.pos:type_name -> milvus.proto.msg.MsgPosition
+	278, // 314: milvus.proto.data.CompactionTask.schema:type_name -> milvus.proto.schema.CollectionSchema
+	284, // 315: milvus.proto.data.CompactionTask.clustering_key_field:type_name -> milvus.proto.schema.FieldSchema
+	115, // 316: milvus.proto.data.CompactionTask.pre_allocated_segmentIDs:type_name -> milvus.proto.data.IDRange
+	281, // 317: milvus.proto.data.CompactionTask.diff_functions:type_name -> milvus.proto.schema.FunctionSchema
+	13,  // 318: milvus.proto.data.CompactionTask.terminal_state:type_name -> milvus.proto.data.CompactionTaskState
+	79,  // 319: milvus.proto.data.CompactionTask.split_routing:type_name -> milvus.proto.data.HashSplitRouting
+	269, // 320: milvus.proto.data.RefreshExternalCollectionTaskRequest.base:type_name -> milvus.proto.common.MsgBase
+	48,  // 321: milvus.proto.data.RefreshExternalCollectionTaskRequest.currentSegments:type_name -> milvus.proto.data.SegmentInfo
+	287, // 322: milvus.proto.data.RefreshExternalCollectionTaskRequest.storage_config:type_name -> milvus.proto.index.StorageConfig
+	278, // 323: milvus.proto.data.RefreshExternalCollectionTaskRequest.schema:type_name -> milvus.proto.schema.CollectionSchema
+	115, // 324: milvus.proto.data.RefreshExternalCollectionTaskRequest.pre_allocated_segment_ids:type_name -> milvus.proto.data.IDRange
+	270, // 325: milvus.proto.data.RefreshExternalCollectionTaskResponse.status:type_name -> milvus.proto.common.Status
+	48,  // 326: milvus.proto.data.RefreshExternalCollectionTaskResponse.updatedSegments:type_name -> milvus.proto.data.SegmentInfo
+	298, // 327: milvus.proto.data.RefreshExternalCollectionTaskResponse.state:type_name -> milvus.proto.index.JobState
+	269, // 328: milvus.proto.data.RefreshExternalCollectionRequest.base:type_name -> milvus.proto.common.MsgBase
+	270, // 329: milvus.proto.data.RefreshExternalCollectionResponse.status:type_name -> milvus.proto.common.Status
+	269, // 330: milvus.proto.data.GetRefreshExternalCollectionProgressRequest.base:type_name -> milvus.proto.common.MsgBase
+	298, // 331: milvus.proto.data.ExternalCollectionRefreshJob.state:type_name -> milvus.proto.index.JobState
+	260, // 332: milvus.proto.data.ExternalCollectionRefreshJob.transform_start_after_timeticks:type_name -> milvus.proto.data.ExternalCollectionRefreshJob.TransformStartAfterTimeticksEntry
+	298, // 333: milvus.proto.data.ExternalCollectionRefreshTask.state:type_name -> milvus.proto.index.JobState
+	48,  // 334: milvus.proto.data.ExternalCollectionRefreshTask.updated_segments:type_name -> milvus.proto.data.SegmentInfo
+	261, // 335: milvus.proto.data.ExternalCollectionRefreshTask.owned_segment_base_manifests:type_name -> milvus.proto.data.ExternalCollectionRefreshTask.OwnedSegmentBaseManifestsEntry
+	270, // 336: milvus.proto.data.GetRefreshExternalCollectionProgressResponse.status:type_name -> milvus.proto.common.Status
+	169, // 337: milvus.proto.data.GetRefreshExternalCollectionProgressResponse.job_info:type_name -> milvus.proto.data.ExternalCollectionRefreshJob
+	269, // 338: milvus.proto.data.ListRefreshExternalCollectionJobsRequest.base:type_name -> milvus.proto.common.MsgBase
+	270, // 339: milvus.proto.data.ListRefreshExternalCollectionJobsResponse.status:type_name -> milvus.proto.common.Status
+	169, // 340: milvus.proto.data.ListRefreshExternalCollectionJobsResponse.jobs:type_name -> milvus.proto.data.ExternalCollectionRefreshJob
+	269, // 341: milvus.proto.data.CreateSnapshotRequest.base:type_name -> milvus.proto.common.MsgBase
+	269, // 342: milvus.proto.data.DropSnapshotRequest.base:type_name -> milvus.proto.common.MsgBase
+	269, // 343: milvus.proto.data.ListSnapshotsRequest.base:type_name -> milvus.proto.common.MsgBase
+	270, // 344: milvus.proto.data.ListSnapshotsResponse.status:type_name -> milvus.proto.common.Status
+	221, // 345: milvus.proto.data.ListSnapshotsResponse.snapshot_summaries:type_name -> milvus.proto.data.SnapshotSummary
+	269, // 346: milvus.proto.data.ExportSnapshotRequest.base:type_name -> milvus.proto.common.MsgBase
+	270, // 347: milvus.proto.data.ExportSnapshotResponse.status:type_name -> milvus.proto.common.Status
+	1,   // 348: milvus.proto.data.SegmentDescription.segment_level:type_name -> milvus.proto.data.SegmentLevel
+	60,  // 349: milvus.proto.data.SegmentDescription.binlogs:type_name -> milvus.proto.data.FieldBinlog
+	60,  // 350: milvus.proto.data.SegmentDescription.deltalogs:type_name -> milvus.proto.data.FieldBinlog
+	60,  // 351: milvus.proto.data.SegmentDescription.statslogs:type_name -> milvus.proto.data.FieldBinlog
+	60,  // 352: milvus.proto.data.SegmentDescription.bm25_statslogs:type_name -> milvus.proto.data.FieldBinlog
+	262, // 353: milvus.proto.data.SegmentDescription.text_index_files:type_name -> milvus.proto.data.SegmentDescription.TextIndexFilesEntry
+	263, // 354: milvus.proto.data.SegmentDescription.json_key_index_files:type_name -> milvus.proto.data.SegmentDescription.JsonKeyIndexFilesEntry
+	290, // 355: milvus.proto.data.SegmentDescription.index_files:type_name -> milvus.proto.index.IndexFilePathInfo
+	273, // 356: milvus.proto.data.SegmentDescription.start_position:type_name -> milvus.proto.msg.MsgPosition
+	273, // 357: milvus.proto.data.SegmentDescription.dml_position:type_name -> milvus.proto.msg.MsgPosition
+	51,  // 358: milvus.proto.data.SegmentDescription.field_logical_sizes:type_name -> milvus.proto.data.FieldLogicalSizes
+	50,  // 359: milvus.proto.data.SegmentDescription.stats:type_name -> milvus.proto.data.Statistics
+	278, // 360: milvus.proto.data.CollectionDescription.schema:type_name -> milvus.proto.schema.CollectionSchema
+	299, // 361: milvus.proto.data.CollectionDescription.consistency_level:type_name -> milvus.proto.common.ConsistencyLevel
+	275, // 362: milvus.proto.data.CollectionDescription.properties:type_name -> milvus.proto.common.KeyValuePair
+	264, // 363: milvus.proto.data.CollectionDescription.partitions:type_name -> milvus.proto.data.CollectionDescription.PartitionsEntry
+	8,   // 364: milvus.proto.data.SnapshotInfo.state:type_name -> milvus.proto.data.SnapshotState
+	265, // 365: milvus.proto.data.SnapshotInfo.pin_expire_at_ms:type_name -> milvus.proto.data.SnapshotInfo.PinExpireAtMsEntry
+	273, // 366: milvus.proto.data.SnapshotInfo.channel_seek_positions:type_name -> milvus.proto.msg.MsgPosition
+	7,   // 367: milvus.proto.data.SnapshotInfo.storage_mode:type_name -> milvus.proto.data.SnapshotStorageMode
+	184, // 368: milvus.proto.data.SnapshotMetaKVPayload.manifests:type_name -> milvus.proto.data.SnapshotMetaKVSegmentManifest
+	300, // 369: milvus.proto.data.SnapshotMsgPosition.wal_name:type_name -> milvus.proto.common.WALName
+	1,   // 370: milvus.proto.data.SnapshotSegmentMeta.segment_level:type_name -> milvus.proto.data.SegmentLevel
+	186, // 371: milvus.proto.data.SnapshotSegmentMeta.start_position:type_name -> milvus.proto.data.SnapshotMsgPosition
+	186, // 372: milvus.proto.data.SnapshotSegmentMeta.dml_position:type_name -> milvus.proto.data.SnapshotMsgPosition
+	266, // 373: milvus.proto.data.SnapshotSegmentMeta.text_index_build_ids:type_name -> milvus.proto.data.SnapshotSegmentMeta.TextIndexBuildIdsEntry
+	267, // 374: milvus.proto.data.SnapshotSegmentMeta.json_key_index_build_ids:type_name -> milvus.proto.data.SnapshotSegmentMeta.JsonKeyIndexBuildIdsEntry
+	51,  // 375: milvus.proto.data.SnapshotSegmentMeta.field_logical_sizes:type_name -> milvus.proto.data.FieldLogicalSizes
+	50,  // 376: milvus.proto.data.SnapshotSegmentMeta.stats:type_name -> milvus.proto.data.Statistics
+	187, // 377: milvus.proto.data.StorageV2SegmentManifest.segment_meta:type_name -> milvus.proto.data.SnapshotSegmentMeta
+	183, // 378: milvus.proto.data.SnapshotMetadata.snapshot_info:type_name -> milvus.proto.data.SnapshotInfo
+	182, // 379: milvus.proto.data.SnapshotMetadata.collection:type_name -> milvus.proto.data.CollectionDescription
+	301, // 380: milvus.proto.data.SnapshotMetadata.indexes:type_name -> milvus.proto.index.IndexInfo
+	188, // 381: milvus.proto.data.SnapshotMetadata.storagev2_manifest_list:type_name -> milvus.proto.data.StorageV2SegmentManifest
+	16,  // 382: milvus.proto.data.SnapshotMetadata.layout:type_name -> milvus.proto.data.SnapshotLayout
+	9,   // 383: milvus.proto.data.RestoreSnapshotInfo.state:type_name -> milvus.proto.data.RestoreSnapshotState
+	269, // 384: milvus.proto.data.DescribeSnapshotRequest.base:type_name -> milvus.proto.common.MsgBase
+	270, // 385: milvus.proto.data.DescribeSnapshotResponse.status:type_name -> milvus.proto.common.Status
+	183, // 386: milvus.proto.data.DescribeSnapshotResponse.snapshot_info:type_name -> milvus.proto.data.SnapshotInfo
+	182, // 387: milvus.proto.data.DescribeSnapshotResponse.collection_info:type_name -> milvus.proto.data.CollectionDescription
+	301, // 388: milvus.proto.data.DescribeSnapshotResponse.index_infos:type_name -> milvus.proto.index.IndexInfo
+	269, // 389: milvus.proto.data.RestoreSnapshotRequest.base:type_name -> milvus.proto.common.MsgBase
+	270, // 390: milvus.proto.data.RestoreSnapshotResponse.status:type_name -> milvus.proto.common.Status
+	269, // 391: milvus.proto.data.GetRestoreSnapshotStateRequest.base:type_name -> milvus.proto.common.MsgBase
+	270, // 392: milvus.proto.data.GetRestoreSnapshotStateResponse.status:type_name -> milvus.proto.common.Status
+	190, // 393: milvus.proto.data.GetRestoreSnapshotStateResponse.info:type_name -> milvus.proto.data.RestoreSnapshotInfo
+	269, // 394: milvus.proto.data.ListRestoreSnapshotJobsRequest.base:type_name -> milvus.proto.common.MsgBase
+	270, // 395: milvus.proto.data.ListRestoreSnapshotJobsResponse.status:type_name -> milvus.proto.common.Status
+	190, // 396: milvus.proto.data.ListRestoreSnapshotJobsResponse.jobs:type_name -> milvus.proto.data.RestoreSnapshotInfo
+	269, // 397: milvus.proto.data.BatchUpdateManifestRequest.base:type_name -> milvus.proto.common.MsgBase
+	200, // 398: milvus.proto.data.BatchUpdateManifestRequest.items:type_name -> milvus.proto.data.BatchUpdateManifestItem
+	269, // 399: milvus.proto.data.CommitBackfillResultRequest.base:type_name -> milvus.proto.common.MsgBase
+	270, // 400: milvus.proto.data.CommitBackfillResultResponse.status:type_name -> milvus.proto.common.Status
+	202, // 401: milvus.proto.data.CommitBackfillResultResponse.segment_statuses:type_name -> milvus.proto.data.CommitBackfillResultSegmentStatus
+	269, // 402: milvus.proto.data.PinSnapshotDataRequest.base:type_name -> milvus.proto.common.MsgBase
+	270, // 403: milvus.proto.data.PinSnapshotDataResponse.status:type_name -> milvus.proto.common.Status
+	269, // 404: milvus.proto.data.UnpinSnapshotDataRequest.base:type_name -> milvus.proto.common.MsgBase
+	269, // 405: milvus.proto.data.CommitImportRequest.base:type_name -> milvus.proto.common.MsgBase
+	269, // 406: milvus.proto.data.AbortImportRequest.base:type_name -> milvus.proto.common.MsgBase
+	269, // 407: milvus.proto.data.HandleCommitVchannelRequest.base:type_name -> milvus.proto.common.MsgBase
+	48,  // 408: milvus.proto.data.ExternalCollectionRefreshTaskResult.updated_segments:type_name -> milvus.proto.data.SegmentInfo
+	211, // 409: milvus.proto.data.LoadResourceStatistics.column_groups:type_name -> milvus.proto.data.ColumnGroupStatistics
+	17,  // 410: milvus.proto.data.ExportSnapshotJob.state:type_name -> milvus.proto.data.ExportSnapshotJobState
+	225, // 411: milvus.proto.data.ExportSnapshotJob.copy_request:type_name -> milvus.proto.data.SnapshotExportCopyRequest
+	17,  // 412: milvus.proto.data.ExportSnapshotJobInfo.state:type_name -> milvus.proto.data.ExportSnapshotJobState
+	269, // 413: milvus.proto.data.GetExportSnapshotStateRequest.base:type_name -> milvus.proto.common.MsgBase
+	270, // 414: milvus.proto.data.GetExportSnapshotStateResponse.status:type_name -> milvus.proto.common.Status
+	214, // 415: milvus.proto.data.GetExportSnapshotStateResponse.info:type_name -> milvus.proto.data.ExportSnapshotJobInfo
+	268, // 416: milvus.proto.data.CopySegmentTargetIndex.properties:type_name -> milvus.proto.data.CopySegmentTargetIndex.PropertiesEntry
+	269, // 417: milvus.proto.data.GetStreamingNodeQueryViewResourcesRequest.base:type_name -> milvus.proto.common.MsgBase
+	276, // 418: milvus.proto.data.GetStreamingNodeQueryViewResourcesRequest.data_version:type_name -> milvus.proto.view.DataVersion
+	270, // 419: milvus.proto.data.GetStreamingNodeQueryViewResourcesResponse.status:type_name -> milvus.proto.common.Status
+	276, // 420: milvus.proto.data.GetStreamingNodeQueryViewResourcesResponse.data_version:type_name -> milvus.proto.view.DataVersion
+	220, // 421: milvus.proto.data.GetStreamingNodeQueryViewResourcesResponse.bm25_resources:type_name -> milvus.proto.data.StreamingNodeBM25Resource
+	60,  // 422: milvus.proto.data.StreamingNodeBM25Resource.bm25_binlogs:type_name -> milvus.proto.data.FieldBinlog
+	269, // 423: milvus.proto.data.GetDataViewRetentionRequest.base:type_name -> milvus.proto.common.MsgBase
+	270, // 424: milvus.proto.data.GetDataViewRetentionResponse.status:type_name -> milvus.proto.common.Status
+	226, // 425: milvus.proto.data.SnapshotExportCopyTask.result:type_name -> milvus.proto.data.SnapshotExportCopyResponse
+	287, // 426: milvus.proto.data.SnapshotExportCopyRequest.source_storage_config:type_name -> milvus.proto.index.StorageConfig
+	270, // 427: milvus.proto.data.SnapshotExportCopyResponse.status:type_name -> milvus.proto.common.Status
+	10,  // 428: milvus.proto.data.SnapshotExportCopyResponse.state:type_name -> milvus.proto.data.ImportTaskStateV2
+	273, // 429: milvus.proto.data.FlushResponse.ChannelCpsEntry.value:type_name -> milvus.proto.msg.MsgPosition
+	273, // 430: milvus.proto.data.FlushResult.ChannelCpsEntry.value:type_name -> milvus.proto.msg.MsgPosition
+	302, // 431: milvus.proto.data.FlushAllResponse.FlushAllMsgsEntry.value:type_name -> milvus.proto.common.ImmutableMessage
+	273, // 432: milvus.proto.data.GetSegmentInfoResponse.ChannelCheckpointEntry.value:type_name -> milvus.proto.msg.MsgPosition
+	303, // 433: milvus.proto.data.GetSegmentInfoResponse.IndexResourceInfoEntry.value:type_name -> milvus.proto.index.SegmentInfo
+	61,  // 434: milvus.proto.data.SegmentInfo.TextStatsLogsEntry.value:type_name -> milvus.proto.data.TextIndexStats
+	62,  // 435: milvus.proto.data.SegmentInfo.JsonKeyStatsEntry.value:type_name -> milvus.proto.data.JsonKeyStats
+	52,  // 436: milvus.proto.data.FieldLogicalSizes.FieldsEntry.value:type_name -> milvus.proto.data.FieldLogicalSize
+	61,  // 437: milvus.proto.data.SegmentBinlogs.TextStatsLogsEntry.value:type_name -> milvus.proto.data.TextIndexStats
+	81,  // 438: milvus.proto.data.SyncSegmentsRequest.SegmentInfosEntry.value:type_name -> milvus.proto.data.SyncSegmentInfo
+	61,  // 439: milvus.proto.data.CompactionSegment.TextStatsLogsEntry.value:type_name -> milvus.proto.data.TextIndexStats
+	300, // 440: milvus.proto.data.WatchChannelsRequest.ChannelWalNamesEntry.value:type_name -> milvus.proto.common.WALName
+	119, // 441: milvus.proto.data.ImportFileStats.HashedStatsEntry.value:type_name -> milvus.proto.data.PartitionImportStats
+	61,  // 442: milvus.proto.data.CopySegmentSource.TextIndexFilesEntry.value:type_name -> milvus.proto.data.TextIndexStats
+	62,  // 443: milvus.proto.data.CopySegmentSource.JsonKeyIndexFilesEntry.value:type_name -> milvus.proto.data.JsonKeyStats
+	132, // 444: milvus.proto.data.CopySegmentResult.IndexInfosEntry.value:type_name -> milvus.proto.data.VectorScalarIndexInfo
+	61,  // 445: milvus.proto.data.CopySegmentResult.TextIndexInfosEntry.value:type_name -> milvus.proto.data.TextIndexStats
+	62,  // 446: milvus.proto.data.CopySegmentResult.JsonKeyIndexInfosEntry.value:type_name -> milvus.proto.data.JsonKeyStats
+	61,  // 447: milvus.proto.data.SegmentDescription.TextIndexFilesEntry.value:type_name -> milvus.proto.data.TextIndexStats
+	62,  // 448: milvus.proto.data.SegmentDescription.JsonKeyIndexFilesEntry.value:type_name -> milvus.proto.data.JsonKeyStats
+	222, // 449: milvus.proto.data.DataCoord.GetDataViewRetention:input_type -> milvus.proto.data.GetDataViewRetentionRequest
+	218, // 450: milvus.proto.data.DataCoord.GetStreamingNodeQueryViewResources:input_type -> milvus.proto.data.GetStreamingNodeQueryViewResourcesRequest
+	19,  // 451: milvus.proto.data.DataCoord.Flush:input_type -> milvus.proto.data.FlushRequest
+	22,  // 452: milvus.proto.data.DataCoord.FlushAll:input_type -> milvus.proto.data.FlushAllRequest
+	27,  // 453: milvus.proto.data.DataCoord.AllocSegment:input_type -> milvus.proto.data.AllocSegmentRequest
+	29,  // 454: milvus.proto.data.DataCoord.AssignSegmentID:input_type -> milvus.proto.data.AssignSegmentIDRequest
+	35,  // 455: milvus.proto.data.DataCoord.GetSegmentInfo:input_type -> milvus.proto.data.GetSegmentInfoRequest
+	32,  // 456: milvus.proto.data.DataCoord.GetSegmentStates:input_type -> milvus.proto.data.GetSegmentStatesRequest
+	37,  // 457: milvus.proto.data.DataCoord.GetInsertBinlogPaths:input_type -> milvus.proto.data.GetInsertBinlogPathsRequest
+	39,  // 458: milvus.proto.data.DataCoord.GetCollectionStatistics:input_type -> milvus.proto.data.GetCollectionStatisticsRequest
+	41,  // 459: milvus.proto.data.DataCoord.GetPartitionStatistics:input_type -> milvus.proto.data.GetPartitionStatisticsRequest
+	43,  // 460: milvus.proto.data.DataCoord.GetSegmentInfoChannel:input_type -> milvus.proto.data.GetSegmentInfoChannelRequest
+	54,  // 461: milvus.proto.data.DataCoord.SaveBinlogPaths:input_type -> milvus.proto.data.SaveBinlogPathsRequest
+	65,  // 462: milvus.proto.data.DataCoord.GetRecoveryInfo:input_type -> milvus.proto.data.GetRecoveryInfoRequest
+	67,  // 463: milvus.proto.data.DataCoord.GetRecoveryInfoV2:input_type -> milvus.proto.data.GetRecoveryInfoRequestV2
+	68,  // 464: milvus.proto.data.DataCoord.GetChannelRecoveryInfo:input_type -> milvus.proto.data.GetChannelRecoveryInfoRequest
+	73,  // 465: milvus.proto.data.DataCoord.GetFlushedSegments:input_type -> milvus.proto.data.GetFlushedSegmentsRequest
+	71,  // 466: milvus.proto.data.DataCoord.GetSegmentsByStates:input_type -> milvus.proto.data.GetSegmentsByStatesRequest
+	304, // 467: milvus.proto.data.DataCoord.GetFlushAllState:input_type -> milvus.proto.milvus.GetFlushAllStateRequest
+	305, // 468: milvus.proto.data.DataCoord.ShowConfigurations:input_type -> milvus.proto.internal.ShowConfigurationsRequest
+	306, // 469: milvus.proto.data.DataCoord.GetMetrics:input_type -> milvus.proto.milvus.GetMetricsRequest
+	307, // 470: milvus.proto.data.DataCoord.ManualCompaction:input_type -> milvus.proto.milvus.ManualCompactionRequest
+	308, // 471: milvus.proto.data.DataCoord.GetCompactionState:input_type -> milvus.proto.milvus.GetCompactionStateRequest
+	309, // 472: milvus.proto.data.DataCoord.GetCompactionStateWithPlans:input_type -> milvus.proto.milvus.GetCompactionPlansRequest
+	93,  // 473: milvus.proto.data.DataCoord.WatchChannels:input_type -> milvus.proto.data.WatchChannelsRequest
+	111, // 474: milvus.proto.data.DataCoord.GetFlushState:input_type -> milvus.proto.data.GetFlushStateRequest
+	97,  // 475: milvus.proto.data.DataCoord.DropVirtualChannel:input_type -> milvus.proto.data.DropVirtualChannelRequest
+	95,  // 476: milvus.proto.data.DataCoord.SetSegmentState:input_type -> milvus.proto.data.SetSegmentStateRequest
+	100, // 477: milvus.proto.data.DataCoord.UpdateSegmentStatistics:input_type -> milvus.proto.data.UpdateSegmentStatisticsRequest
+	101, // 478: milvus.proto.data.DataCoord.UpdateChannelCheckpoint:input_type -> milvus.proto.data.UpdateChannelCheckpointRequest
+	104, // 479: milvus.proto.data.DataCoord.MarkSegmentsDropped:input_type -> milvus.proto.data.MarkSegmentsDroppedRequest
+	106, // 480: milvus.proto.data.DataCoord.BroadcastAlteredCollection:input_type -> milvus.proto.data.AlterCollectionRequest
+	310, // 481: milvus.proto.data.DataCoord.CheckHealth:input_type -> milvus.proto.milvus.CheckHealthRequest
+	311, // 482: milvus.proto.data.DataCoord.CreateIndex:input_type -> milvus.proto.index.CreateIndexRequest
+	312, // 483: milvus.proto.data.DataCoord.AlterIndex:input_type -> milvus.proto.index.AlterIndexRequest
+	313, // 484: milvus.proto.data.DataCoord.GetIndexState:input_type -> milvus.proto.index.GetIndexStateRequest
+	314, // 485: milvus.proto.data.DataCoord.GetSegmentIndexState:input_type -> milvus.proto.index.GetSegmentIndexStateRequest
+	315, // 486: milvus.proto.data.DataCoord.GetIndexInfos:input_type -> milvus.proto.index.GetIndexInfoRequest
+	316, // 487: milvus.proto.data.DataCoord.DropIndex:input_type -> milvus.proto.index.DropIndexRequest
+	317, // 488: milvus.proto.data.DataCoord.DescribeIndex:input_type -> milvus.proto.index.DescribeIndexRequest
+	318, // 489: milvus.proto.data.DataCoord.GetIndexStatistics:input_type -> milvus.proto.index.GetIndexStatisticsRequest
+	319, // 490: milvus.proto.data.DataCoord.GetIndexBuildProgress:input_type -> milvus.proto.index.GetIndexBuildProgressRequest
+	320, // 491: milvus.proto.data.DataCoord.ListIndexes:input_type -> milvus.proto.index.ListIndexesRequest
+	108, // 492: milvus.proto.data.DataCoord.GcConfirm:input_type -> milvus.proto.data.GcConfirmRequest
+	110, // 493: milvus.proto.data.DataCoord.ReportDataNodeTtMsgs:input_type -> milvus.proto.data.ReportDataNodeTtMsgsRequest
+	156, // 494: milvus.proto.data.DataCoord.GcControl:input_type -> milvus.proto.data.GcControlRequest
+	321, // 495: milvus.proto.data.DataCoord.ImportV2:input_type -> milvus.proto.internal.ImportRequestInternal
+	322, // 496: milvus.proto.data.DataCoord.GetImportProgress:input_type -> milvus.proto.internal.GetImportProgressRequest
+	323, // 497: milvus.proto.data.DataCoord.ListImports:input_type -> milvus.proto.internal.ListImportsRequestInternal
+	175, // 498: milvus.proto.data.DataCoord.CreateSnapshot:input_type -> milvus.proto.data.CreateSnapshotRequest
+	176, // 499: milvus.proto.data.DataCoord.DropSnapshot:input_type -> milvus.proto.data.DropSnapshotRequest
+	177, // 500: milvus.proto.data.DataCoord.ListSnapshots:input_type -> milvus.proto.data.ListSnapshotsRequest
+	191, // 501: milvus.proto.data.DataCoord.DescribeSnapshot:input_type -> milvus.proto.data.DescribeSnapshotRequest
+	193, // 502: milvus.proto.data.DataCoord.RestoreSnapshot:input_type -> milvus.proto.data.RestoreSnapshotRequest
+	179, // 503: milvus.proto.data.DataCoord.ExportSnapshot:input_type -> milvus.proto.data.ExportSnapshotRequest
+	215, // 504: milvus.proto.data.DataCoord.GetExportSnapshotState:input_type -> milvus.proto.data.GetExportSnapshotStateRequest
+	195, // 505: milvus.proto.data.DataCoord.GetRestoreSnapshotState:input_type -> milvus.proto.data.GetRestoreSnapshotStateRequest
+	197, // 506: milvus.proto.data.DataCoord.ListRestoreSnapshotJobs:input_type -> milvus.proto.data.ListRestoreSnapshotJobsRequest
+	204, // 507: milvus.proto.data.DataCoord.PinSnapshotData:input_type -> milvus.proto.data.PinSnapshotDataRequest
+	206, // 508: milvus.proto.data.DataCoord.UnpinSnapshotData:input_type -> milvus.proto.data.UnpinSnapshotDataRequest
+	199, // 509: milvus.proto.data.DataCoord.BatchUpdateManifest:input_type -> milvus.proto.data.BatchUpdateManifestRequest
+	201, // 510: milvus.proto.data.DataCoord.CommitBackfillResult:input_type -> milvus.proto.data.CommitBackfillResultRequest
+	166, // 511: milvus.proto.data.DataCoord.RefreshExternalCollection:input_type -> milvus.proto.data.RefreshExternalCollectionRequest
+	168, // 512: milvus.proto.data.DataCoord.GetRefreshExternalCollectionProgress:input_type -> milvus.proto.data.GetRefreshExternalCollectionProgressRequest
+	173, // 513: milvus.proto.data.DataCoord.ListRefreshExternalCollectionJobs:input_type -> milvus.proto.data.ListRefreshExternalCollectionJobsRequest
+	207, // 514: milvus.proto.data.DataCoord.CommitImport:input_type -> milvus.proto.data.CommitImportRequest
+	208, // 515: milvus.proto.data.DataCoord.AbortImport:input_type -> milvus.proto.data.AbortImportRequest
+	209, // 516: milvus.proto.data.DataCoord.HandleCommitVchannel:input_type -> milvus.proto.data.HandleCommitVchannelRequest
+	324, // 517: milvus.proto.data.DataNode.GetComponentStates:input_type -> milvus.proto.milvus.GetComponentStatesRequest
+	325, // 518: milvus.proto.data.DataNode.GetStatisticsChannel:input_type -> milvus.proto.internal.GetStatisticsChannelRequest
+	45,  // 519: milvus.proto.data.DataNode.WatchDmChannels:input_type -> milvus.proto.data.WatchDmChannelsRequest
+	46,  // 520: milvus.proto.data.DataNode.FlushSegments:input_type -> milvus.proto.data.FlushSegmentsRequest
+	305, // 521: milvus.proto.data.DataNode.ShowConfigurations:input_type -> milvus.proto.internal.ShowConfigurationsRequest
+	306, // 522: milvus.proto.data.DataNode.GetMetrics:input_type -> milvus.proto.milvus.GetMetricsRequest
+	84,  // 523: milvus.proto.data.DataNode.CompactionV2:input_type -> milvus.proto.data.CompactionPlan
+	80,  // 524: milvus.proto.data.DataNode.GetCompactionState:input_type -> milvus.proto.data.CompactionStateRequest
+	82,  // 525: milvus.proto.data.DataNode.SyncSegments:input_type -> milvus.proto.data.SyncSegmentsRequest
+	102, // 526: milvus.proto.data.DataNode.ResendSegmentStats:input_type -> milvus.proto.data.ResendSegmentStatsRequest
+	25,  // 527: milvus.proto.data.DataNode.FlushChannels:input_type -> milvus.proto.data.FlushChannelsRequest
+	112, // 528: milvus.proto.data.DataNode.NotifyChannelOperation:input_type -> milvus.proto.data.ChannelOperationsRequest
+	76,  // 529: milvus.proto.data.DataNode.CheckChannelOperationProgress:input_type -> milvus.proto.data.ChannelWatchInfo
+	114, // 530: milvus.proto.data.DataNode.PreImport:input_type -> milvus.proto.data.PreImportRequest
+	117, // 531: milvus.proto.data.DataNode.ImportV2:input_type -> milvus.proto.data.ImportRequest
+	118, // 532: milvus.proto.data.DataNode.QueryPreImport:input_type -> milvus.proto.data.QueryPreImportRequest
+	122, // 533: milvus.proto.data.DataNode.QueryImport:input_type -> milvus.proto.data.QueryImportRequest
+	125, // 534: milvus.proto.data.DataNode.DropImport:input_type -> milvus.proto.data.DropImportRequest
+	158, // 535: milvus.proto.data.DataNode.QuerySlot:input_type -> milvus.proto.data.QuerySlotRequest
+	163, // 536: milvus.proto.data.DataNode.DropCompactionPlan:input_type -> milvus.proto.data.DropCompactionPlanRequest
+	326, // 537: milvus.proto.data.DataNode.SyncFileResource:input_type -> milvus.proto.internal.SyncFileResourceRequest
+	223, // 538: milvus.proto.data.DataCoord.GetDataViewRetention:output_type -> milvus.proto.data.GetDataViewRetentionResponse
+	219, // 539: milvus.proto.data.DataCoord.GetStreamingNodeQueryViewResources:output_type -> milvus.proto.data.GetStreamingNodeQueryViewResourcesResponse
+	20,  // 540: milvus.proto.data.DataCoord.Flush:output_type -> milvus.proto.data.FlushResponse
+	24,  // 541: milvus.proto.data.DataCoord.FlushAll:output_type -> milvus.proto.data.FlushAllResponse
+	28,  // 542: milvus.proto.data.DataCoord.AllocSegment:output_type -> milvus.proto.data.AllocSegmentResponse
+	31,  // 543: milvus.proto.data.DataCoord.AssignSegmentID:output_type -> milvus.proto.data.AssignSegmentIDResponse
+	36,  // 544: milvus.proto.data.DataCoord.GetSegmentInfo:output_type -> milvus.proto.data.GetSegmentInfoResponse
+	34,  // 545: milvus.proto.data.DataCoord.GetSegmentStates:output_type -> milvus.proto.data.GetSegmentStatesResponse
+	38,  // 546: milvus.proto.data.DataCoord.GetInsertBinlogPaths:output_type -> milvus.proto.data.GetInsertBinlogPathsResponse
+	40,  // 547: milvus.proto.data.DataCoord.GetCollectionStatistics:output_type -> milvus.proto.data.GetCollectionStatisticsResponse
+	42,  // 548: milvus.proto.data.DataCoord.GetPartitionStatistics:output_type -> milvus.proto.data.GetPartitionStatisticsResponse
+	327, // 549: milvus.proto.data.DataCoord.GetSegmentInfoChannel:output_type -> milvus.proto.milvus.StringResponse
+	270, // 550: milvus.proto.data.DataCoord.SaveBinlogPaths:output_type -> milvus.proto.common.Status
+	64,  // 551: milvus.proto.data.DataCoord.GetRecoveryInfo:output_type -> milvus.proto.data.GetRecoveryInfoResponse
+	66,  // 552: milvus.proto.data.DataCoord.GetRecoveryInfoV2:output_type -> milvus.proto.data.GetRecoveryInfoResponseV2
+	69,  // 553: milvus.proto.data.DataCoord.GetChannelRecoveryInfo:output_type -> milvus.proto.data.GetChannelRecoveryInfoResponse
+	74,  // 554: milvus.proto.data.DataCoord.GetFlushedSegments:output_type -> milvus.proto.data.GetFlushedSegmentsResponse
+	72,  // 555: milvus.proto.data.DataCoord.GetSegmentsByStates:output_type -> milvus.proto.data.GetSegmentsByStatesResponse
+	328, // 556: milvus.proto.data.DataCoord.GetFlushAllState:output_type -> milvus.proto.milvus.GetFlushAllStateResponse
+	329, // 557: milvus.proto.data.DataCoord.ShowConfigurations:output_type -> milvus.proto.internal.ShowConfigurationsResponse
+	330, // 558: milvus.proto.data.DataCoord.GetMetrics:output_type -> milvus.proto.milvus.GetMetricsResponse
+	331, // 559: milvus.proto.data.DataCoord.ManualCompaction:output_type -> milvus.proto.milvus.ManualCompactionResponse
+	332, // 560: milvus.proto.data.DataCoord.GetCompactionState:output_type -> milvus.proto.milvus.GetCompactionStateResponse
+	333, // 561: milvus.proto.data.DataCoord.GetCompactionStateWithPlans:output_type -> milvus.proto.milvus.GetCompactionPlansResponse
+	94,  // 562: milvus.proto.data.DataCoord.WatchChannels:output_type -> milvus.proto.data.WatchChannelsResponse
+	334, // 563: milvus.proto.data.DataCoord.GetFlushState:output_type -> milvus.proto.milvus.GetFlushStateResponse
+	99,  // 564: milvus.proto.data.DataCoord.DropVirtualChannel:output_type -> milvus.proto.data.DropVirtualChannelResponse
+	96,  // 565: milvus.proto.data.DataCoord.SetSegmentState:output_type -> milvus.proto.data.SetSegmentStateResponse
+	270, // 566: milvus.proto.data.DataCoord.UpdateSegmentStatistics:output_type -> milvus.proto.common.Status
+	270, // 567: milvus.proto.data.DataCoord.UpdateChannelCheckpoint:output_type -> milvus.proto.common.Status
+	270, // 568: milvus.proto.data.DataCoord.MarkSegmentsDropped:output_type -> milvus.proto.common.Status
+	270, // 569: milvus.proto.data.DataCoord.BroadcastAlteredCollection:output_type -> milvus.proto.common.Status
+	335, // 570: milvus.proto.data.DataCoord.CheckHealth:output_type -> milvus.proto.milvus.CheckHealthResponse
+	270, // 571: milvus.proto.data.DataCoord.CreateIndex:output_type -> milvus.proto.common.Status
+	270, // 572: milvus.proto.data.DataCoord.AlterIndex:output_type -> milvus.proto.common.Status
+	336, // 573: milvus.proto.data.DataCoord.GetIndexState:output_type -> milvus.proto.index.GetIndexStateResponse
+	337, // 574: milvus.proto.data.DataCoord.GetSegmentIndexState:output_type -> milvus.proto.index.GetSegmentIndexStateResponse
+	338, // 575: milvus.proto.data.DataCoord.GetIndexInfos:output_type -> milvus.proto.index.GetIndexInfoResponse
+	270, // 576: milvus.proto.data.DataCoord.DropIndex:output_type -> milvus.proto.common.Status
+	339, // 577: milvus.proto.data.DataCoord.DescribeIndex:output_type -> milvus.proto.index.DescribeIndexResponse
+	340, // 578: milvus.proto.data.DataCoord.GetIndexStatistics:output_type -> milvus.proto.index.GetIndexStatisticsResponse
+	341, // 579: milvus.proto.data.DataCoord.GetIndexBuildProgress:output_type -> milvus.proto.index.GetIndexBuildProgressResponse
+	342, // 580: milvus.proto.data.DataCoord.ListIndexes:output_type -> milvus.proto.index.ListIndexesResponse
+	109, // 581: milvus.proto.data.DataCoord.GcConfirm:output_type -> milvus.proto.data.GcConfirmResponse
+	270, // 582: milvus.proto.data.DataCoord.ReportDataNodeTtMsgs:output_type -> milvus.proto.common.Status
+	270, // 583: milvus.proto.data.DataCoord.GcControl:output_type -> milvus.proto.common.Status
+	343, // 584: milvus.proto.data.DataCoord.ImportV2:output_type -> milvus.proto.internal.ImportResponse
+	344, // 585: milvus.proto.data.DataCoord.GetImportProgress:output_type -> milvus.proto.internal.GetImportProgressResponse
+	345, // 586: milvus.proto.data.DataCoord.ListImports:output_type -> milvus.proto.internal.ListImportsResponse
+	270, // 587: milvus.proto.data.DataCoord.CreateSnapshot:output_type -> milvus.proto.common.Status
+	270, // 588: milvus.proto.data.DataCoord.DropSnapshot:output_type -> milvus.proto.common.Status
+	178, // 589: milvus.proto.data.DataCoord.ListSnapshots:output_type -> milvus.proto.data.ListSnapshotsResponse
+	192, // 590: milvus.proto.data.DataCoord.DescribeSnapshot:output_type -> milvus.proto.data.DescribeSnapshotResponse
+	194, // 591: milvus.proto.data.DataCoord.RestoreSnapshot:output_type -> milvus.proto.data.RestoreSnapshotResponse
+	180, // 592: milvus.proto.data.DataCoord.ExportSnapshot:output_type -> milvus.proto.data.ExportSnapshotResponse
+	216, // 593: milvus.proto.data.DataCoord.GetExportSnapshotState:output_type -> milvus.proto.data.GetExportSnapshotStateResponse
+	196, // 594: milvus.proto.data.DataCoord.GetRestoreSnapshotState:output_type -> milvus.proto.data.GetRestoreSnapshotStateResponse
+	198, // 595: milvus.proto.data.DataCoord.ListRestoreSnapshotJobs:output_type -> milvus.proto.data.ListRestoreSnapshotJobsResponse
+	205, // 596: milvus.proto.data.DataCoord.PinSnapshotData:output_type -> milvus.proto.data.PinSnapshotDataResponse
+	270, // 597: milvus.proto.data.DataCoord.UnpinSnapshotData:output_type -> milvus.proto.common.Status
+	270, // 598: milvus.proto.data.DataCoord.BatchUpdateManifest:output_type -> milvus.proto.common.Status
+	203, // 599: milvus.proto.data.DataCoord.CommitBackfillResult:output_type -> milvus.proto.data.CommitBackfillResultResponse
+	167, // 600: milvus.proto.data.DataCoord.RefreshExternalCollection:output_type -> milvus.proto.data.RefreshExternalCollectionResponse
+	172, // 601: milvus.proto.data.DataCoord.GetRefreshExternalCollectionProgress:output_type -> milvus.proto.data.GetRefreshExternalCollectionProgressResponse
+	174, // 602: milvus.proto.data.DataCoord.ListRefreshExternalCollectionJobs:output_type -> milvus.proto.data.ListRefreshExternalCollectionJobsResponse
+	270, // 603: milvus.proto.data.DataCoord.CommitImport:output_type -> milvus.proto.common.Status
+	270, // 604: milvus.proto.data.DataCoord.AbortImport:output_type -> milvus.proto.common.Status
+	270, // 605: milvus.proto.data.DataCoord.HandleCommitVchannel:output_type -> milvus.proto.common.Status
+	346, // 606: milvus.proto.data.DataNode.GetComponentStates:output_type -> milvus.proto.milvus.ComponentStates
+	327, // 607: milvus.proto.data.DataNode.GetStatisticsChannel:output_type -> milvus.proto.milvus.StringResponse
+	270, // 608: milvus.proto.data.DataNode.WatchDmChannels:output_type -> milvus.proto.common.Status
+	270, // 609: milvus.proto.data.DataNode.FlushSegments:output_type -> milvus.proto.common.Status
+	329, // 610: milvus.proto.data.DataNode.ShowConfigurations:output_type -> milvus.proto.internal.ShowConfigurationsResponse
+	330, // 611: milvus.proto.data.DataNode.GetMetrics:output_type -> milvus.proto.milvus.GetMetricsResponse
+	270, // 612: milvus.proto.data.DataNode.CompactionV2:output_type -> milvus.proto.common.Status
+	91,  // 613: milvus.proto.data.DataNode.GetCompactionState:output_type -> milvus.proto.data.CompactionStateResponse
+	270, // 614: milvus.proto.data.DataNode.SyncSegments:output_type -> milvus.proto.common.Status
+	103, // 615: milvus.proto.data.DataNode.ResendSegmentStats:output_type -> milvus.proto.data.ResendSegmentStatsResponse
+	270, // 616: milvus.proto.data.DataNode.FlushChannels:output_type -> milvus.proto.common.Status
+	270, // 617: milvus.proto.data.DataNode.NotifyChannelOperation:output_type -> milvus.proto.common.Status
+	113, // 618: milvus.proto.data.DataNode.CheckChannelOperationProgress:output_type -> milvus.proto.data.ChannelOperationProgressResponse
+	270, // 619: milvus.proto.data.DataNode.PreImport:output_type -> milvus.proto.common.Status
+	270, // 620: milvus.proto.data.DataNode.ImportV2:output_type -> milvus.proto.common.Status
+	121, // 621: milvus.proto.data.DataNode.QueryPreImport:output_type -> milvus.proto.data.QueryPreImportResponse
+	124, // 622: milvus.proto.data.DataNode.QueryImport:output_type -> milvus.proto.data.QueryImportResponse
+	270, // 623: milvus.proto.data.DataNode.DropImport:output_type -> milvus.proto.common.Status
+	159, // 624: milvus.proto.data.DataNode.QuerySlot:output_type -> milvus.proto.data.QuerySlotResponse
+	270, // 625: milvus.proto.data.DataNode.DropCompactionPlan:output_type -> milvus.proto.common.Status
+	270, // 626: milvus.proto.data.DataNode.SyncFileResource:output_type -> milvus.proto.common.Status
+	538, // [538:627] is the sub-list for method output_type
+	449, // [449:538] is the sub-list for method input_type
+	449, // [449:449] is the sub-list for extension type_name
+	449, // [449:449] is the sub-list for extension extendee
+	0,   // [0:449] is the sub-list for field type_name
 }
 
 func init() { file_data_coord_proto_init() }

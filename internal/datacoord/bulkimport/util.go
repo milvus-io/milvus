@@ -1015,6 +1015,14 @@ func getV3JobProgress(ctx context.Context, job ImportJob, importMeta ImportMeta,
 	return 0, internalpb.ImportJobState_None, 0, 0, "unknown import job state"
 }
 
+func progressFileName(job ImportJob, file *internalpb.ImportFile) string {
+	if paths := job.GetLancePaths(); paths != nil {
+		source := file.GetLanceSource()
+		return fmt.Sprintf("[%s] rows [%d, %d)", paths.GetDatasetPath(), source.GetRowBegin(), source.GetRowEnd())
+	}
+	return fmt.Sprintf("%v", file.GetPaths())
+}
+
 func GetTaskProgresses(ctx context.Context, job ImportJob, importMeta ImportMeta, mt *meta.Meta) []*internalpb.ImportTaskProgress {
 	if isV3Job(job) {
 		return getV3TaskProgresses(ctx, job, importMeta)
@@ -1058,7 +1066,7 @@ func GetTaskProgresses(ctx context.Context, job ImportJob, importMeta ImportMeta
 func getV3TaskProgresses(ctx context.Context, job ImportJob, importMeta ImportMeta) []*internalpb.ImportTaskProgress {
 	pathsByFile := make(map[int64]string)
 	for _, file := range job.GetFiles() {
-		pathsByFile[file.GetId()] = fmt.Sprintf("%v", file.GetPaths())
+		pathsByFile[file.GetId()] = progressFileName(job, file)
 	}
 	rowsByFile, sizeByFile := make(map[int64]int64), make(map[int64]int64)
 	for _, task := range importMeta.GetTaskByJob(ctx, job.GetJobID(), WithType(PreImportTaskV3Type)) {
@@ -1356,8 +1364,8 @@ func ValidateImportFilePaths(cm storage.ChunkManager, files []*msgpb.ImportFile,
 			paramtable.Get().MinioCfg.RootPath.GetValue(), common.SegmentInsertLogPath)
 		denied = appendDenied(denied, legacyInsertLog, localStorage)
 	} else {
-		// Explore planning manifests live at the bucket root on remote storage,
-		// outside minio.rootPath (external_collection_refresh_manager.go
+		// The explore manifests of an external collection refresh live at the bucket
+		// root on remote storage, outside minio.rootPath (externalrefresh/manager.go
 		// exploreDirForChunkManager), so no root-anchored entry can reach them.
 		// They are milvus-table-explore.json, which the import extension
 		// whitelist accepts, so nothing else bounds them either.

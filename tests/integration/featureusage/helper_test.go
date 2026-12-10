@@ -46,6 +46,8 @@ type Suite struct {
 func (s *Suite) SetupSuite() {
 	s.WithMilvusConfig(paramtable.Get().CommonCfg.FeatureUsageEnabled.Key, "true")
 	s.WithMilvusConfig(paramtable.Get().CommonCfg.FeatureUsageCountersEnabled.Key, "true")
+	// The Lance import counter requires an accepted Import V3 job.
+	s.WithMilvusConfig(paramtable.Get().DataCoordCfg.EnableImportV3.Key, "true")
 	// Two QueryNode paths are off by default and would report zero forever.
 	// Turning them on here is what lets the coverage check demand them.
 	s.WithMilvusConfig(paramtable.Get().QueryNodeCfg.EnableSegmentPrune.Key, "true")

@@ -666,7 +666,7 @@ func staticReshardReader(reader importutilv2.Reader) reshardReaderBuilder {
 func mockReshardBoundaries(t *testing.T, readers map[int64]reshardReaderBuilder, recorder *reshardCallRecorder) {
 	t.Helper()
 	readerMock := mockey.Mock(newReshardSourceReader).To(
-		func(ctx context.Context, _ storage.ChunkManager, _ *schemapb.CollectionSchema, file *internalpb.ImportFile, _ importutilv2.Options, _ int64, _ *indexpb.StorageConfig, pluginContext *indexcgopb.StoragePluginContext) (importutilv2.Reader, error) {
+		func(ctx context.Context, _ storage.ChunkManager, _ *schemapb.CollectionSchema, file *internalpb.ImportFile, _ importutilv2.Options, _ int64, _ *indexpb.StorageConfig, pluginContext *indexcgopb.StoragePluginContext) (reshardReader, error) {
 			recorder.mu.Lock()
 			recorder.readContexts = append(recorder.readContexts, pluginContext)
 			recorder.mu.Unlock()
@@ -874,7 +874,7 @@ func TestExecuteReshardPlanEmptyInputPublishesNonEmptyManifest(t *testing.T) {
 
 	emptyBatch := &storage.InsertData{Data: map[int64]storage.FieldData{}}
 	readerMock := mockey.Mock(newReshardSourceReader).To(
-		func(_ context.Context, _ storage.ChunkManager, _ *schemapb.CollectionSchema, _ *internalpb.ImportFile, _ importutilv2.Options, _ int64, _ *indexpb.StorageConfig, _ *indexcgopb.StoragePluginContext) (importutilv2.Reader, error) {
+		func(_ context.Context, _ storage.ChunkManager, _ *schemapb.CollectionSchema, _ *internalpb.ImportFile, _ importutilv2.Options, _ int64, _ *indexpb.StorageConfig, _ *indexcgopb.StoragePluginContext) (reshardReader, error) {
 			return &scriptReader{batches: []*storage.InsertData{emptyBatch}, size: 100}, nil
 		}).Build()
 	defer readerMock.UnPatch()

@@ -209,6 +209,10 @@ func (h indexBuildingHandler) Handle(jc *importV3JobContext) error {
 type pendingHandler struct{}
 
 func (h pendingHandler) Handle(jc *importV3JobContext) error {
+	if NeedsLanceSplit(jc.job) {
+		jc.splits.start(jc)
+		return nil
+	}
 	return createPreImportV3Tasks(jc)
 }
 
