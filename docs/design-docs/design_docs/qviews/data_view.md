@@ -292,6 +292,16 @@ transactions, text/JSON stats, index publication, schema bump and backfill.
 This path runs outside metadata/Manifest locks after catalog and memory commit,
 and requests DataView recomputation. Metadata-only/no-op reconciliations retain
 the same version when the projected snapshot is unchanged.
+
+`GetCollectionStatistics` measures physical schema backfill against the latest
+published DataView. Each published member contributes to the total, including
+a retired parent serving while its replacement is being indexed. A member is
+consistent when its SegmentMeta carries the collection schema version and any
+positive manifest revision in the view matches the current manifest revision.
+This also gates in-place schema bumps until their new revision is published.
+An empty view has no backfill counts. Collections without a view use the
+legacy SegmentMeta scan. A transient view read error fails the request.
+
 The queue and its worker live inside the Manager: a non-blocking, per-Collection
 deduplicated request (a Collection with a pending request is not queued again),
 drained by a single worker that rebuilds the snapshot against the injected
