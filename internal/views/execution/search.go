@@ -16,6 +16,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/stage"
@@ -34,6 +35,10 @@ type Search struct {
 	placeholderGroup       []byte
 	others                 []*Search
 	tr                     *timerecord.TimeRecorder
+	// placementItems are the plan's virtual columns this layer computes.
+	placementItems []*planpb.ProjectionItem
+	// placement is set while a request with placementItems is reduced.
+	placement *searchPlacement
 }
 
 func NewSearch(ctx context.Context, collection *segments.Collection, req *querypb.SearchRequest, nodeID int64) *Search {
@@ -240,6 +245,11 @@ func (t *Search) Execute(manager *segments.Manager, selected []segments.Segment)
 		mlog.Warn(t.ctx, "failed to prepare search results for export", mlog.Err(err))
 		return err
 	}
+
+	if len(t.placementItems) > 0 && len(results) != len(searchedSegments) {
+		return merr.WrapErrServiceInternalMsg("search: result count %d != segment count %d", len(results), len(searchedSegments))
+	}
+	t.setPlacement(lo.Map(searchedSegments, func(segment segments.Segment, _ int) int64 { return segment.ID() }))
 
 	// Export per-segment results as Arrow DataFrames.
 	var l0InputPlan *chain.DataFrameInputPlan
