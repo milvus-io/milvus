@@ -5943,7 +5943,8 @@ TEST(LazyManifest, ValidateExternalStructFooterSchemaAndZeroRowVectors) {
     auto vec_meta = FieldMeta::ParseFrom(*child_vec);
     auto null_buf_floats = arrow::MakeArray(
         arrow::ArrayData::Make(arrow::float32(), 0, {nullptr, nullptr}, 0));
-    auto empty_offsets = arrow::Buffer::Wrap(std::vector<int32_t>{0});
+    const std::vector<int32_t> empty_offset_values{0};
+    auto empty_offsets = arrow::Buffer::Wrap(empty_offset_values);
     auto empty_var_list_vec = std::make_shared<arrow::ListArray>(
         arrow::list(arrow::float32()), 0, empty_offsets, null_buf_floats);
     auto empty_struct_var =
