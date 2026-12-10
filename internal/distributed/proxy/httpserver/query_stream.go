@@ -262,9 +262,8 @@ func writeDQLTransportResponse(ctx context.Context, w http.ResponseWriter, body 
 	if n != len(body) {
 		return io.ErrShortWrite
 	}
-	if err := controller.Flush(); err != nil {
-		return err
-	}
+	// A complete body lets compression apply its minimum size before it
+	// closes the encoder and flushes the underlying transport.
 	for cur := transport; cur != nil; {
 		if finisher, ok := cur.(interface{ FinishResponse() error }); ok {
 			return finisher.FinishResponse()
@@ -275,5 +274,5 @@ func writeDQLTransportResponse(ctx context.Context, w http.ResponseWriter, body 
 		}
 		cur = unwrapper.Unwrap()
 	}
-	return nil
+	return controller.Flush()
 }

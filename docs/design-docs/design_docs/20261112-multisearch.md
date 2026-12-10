@@ -194,7 +194,7 @@ flowchart LR
 - **Aggregate concurrency:** With default `maxTaskNum = 64` and `maxConcurrencyPerTask = 16`, batches requesting at least 16 concurrent items can offer `64 × 16 = 1024` active Searches to the shared Proxy, alongside ordinary Search. A request omitting concurrency still defaults to 4. There is no additional Proxy-wide active-item semaphore. Items beyond each batch's active window wait until a slot finishes.
 - **Per-item retry policy:** Batch-level retry triggers only on `ErrServiceRateLimit` and `ErrServiceTooManyRequests` from main Proxy DQL admission. The main queue sets the attempt marker for both the Search task and the vector lookup Query used by Search-by-PK. Queue saturation for an internal subtask, downstream QueryNode `TooManyRequests`, `force-deny`, RBAC denials, and input errors terminate the item.
   - Up to `10` total attempts (1 initial + 9 retries), exponential backoff starting at `200 ms` and capping at `3 s` (`pkg/v3/util/retry` defaults, no jitter).
-  - Each attempt clones a clean request (`copySearchRequestForAttempt`, preserving `RlsPrincipal`/`SkipRls`), re-runs authorization/hook/quota checks for the item's resolved target and NQ, and shares the batch execution deadline.
+  - Each attempt deep-copies the prepared Search request, including `RlsPrincipal` and `SkipRls`, re-runs authorization/hook/quota checks for the item's resolved target and NQ, and shares the batch execution deadline.
   - If the next backoff does not fit in the remaining budget while `executionCtx` is still live, the item stops retrying and preserves its last refusal status; once `executionCtx` expires, unfinished items finalize as timeout (`10001`).
 
 ### Execution Budget and Timeout Semantics

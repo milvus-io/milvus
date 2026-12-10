@@ -122,6 +122,10 @@ func rejectQueueFullBeforeDecode(c *gin.Context, err error) {
 		label, cause := requestutil.ParseMetricLabel(nil, err)
 		metrics.ProxyFunctionCall.WithLabelValues(nodeID, methodTag, label, cause, "", "", "").Inc()
 	}
+	// Otherwise net/http can block draining an unread HTTP/1 body before sending the 429.
+	if c.Request != nil && c.Request.ProtoMajor == 1 {
+		c.Header("Connection", "close")
+	}
 	rejectQueueFull(c, err)
 }
 

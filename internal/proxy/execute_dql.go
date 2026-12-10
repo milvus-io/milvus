@@ -444,7 +444,8 @@ func (b *ExecuteDQLTask) runItem(ctx context.Context, index int, prepare Execute
 		}
 		attemptCtx, rejected := scheduler.WithDQLAdmissionTracking(ctx)
 		var err error
-		search, err = execute(attemptCtx, copySearchRequestForAttempt(request))
+		// Hooks can mutate any part of the request, including its vector payload.
+		search, err = execute(attemptCtx, proto.CloneOf(request))
 		switch {
 		case err != nil:
 			itemStatus = ExecuteDQLErrorStatus(err)

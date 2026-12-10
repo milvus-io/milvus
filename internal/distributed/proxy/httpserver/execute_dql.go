@@ -40,6 +40,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/distributed/proxy/httpserver/httpcompress"
 	mhttp "github.com/milvus-io/milvus/internal/http"
+	"github.com/milvus-io/milvus/internal/json"
 	"github.com/milvus-io/milvus/internal/proxy"
 	"github.com/milvus-io/milvus/internal/proxy/accesslog"
 	"github.com/milvus-io/milvus/internal/proxy/accesslog/info"
@@ -343,7 +344,14 @@ func renderExecuteDQLSearch(ctx context.Context, index int, result *milvuspb.Sea
 	if search[HTTPReturnCode] != merr.Code(nil) {
 		return gin.H{HTTPReturnCode: search[HTTPReturnCode], HTTPReturnMessage: search[HTTPReturnMessage]}
 	}
-	return gin.H{HTTPReturnCode: merr.Code(nil), "search": search}
+	// Encoding can still fail on a projected field, such as a non-finite vector.
+	// Finish it here while the failure belongs to this item.
+	encoded, err := json.Marshal(search)
+	if err != nil {
+		mlog.RatedWarn(ctx, 1, "failed to encode ExecuteDQL Search result", mlog.Int("itemIndex", index), mlog.Err(err))
+		return gin.H{HTTPReturnCode: merr.Code(merr.ErrInvalidSearchResult), HTTPReturnMessage: resultErrMessage(err)}
+	}
+	return gin.H{HTTPReturnCode: merr.Code(nil), "search": stdjson.RawMessage(encoded)}
 }
 
 func renderExecuteDQLItemFailure(status *commonpb.Status) gin.H {

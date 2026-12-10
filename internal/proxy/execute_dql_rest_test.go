@@ -1061,6 +1061,42 @@ func (h executeDQLMetricsHook) After(ctx context.Context, resp any, err error, _
 	return nil
 }
 
+func TestExecuteDQLRESTRetryIsolatesHookMutations(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var limits []string
+		var minimums []int64
+		hookutil.InitOnceHook()
+		hookutil.SetTestHook(executeDQLMetricsHook{before: func(ctx context.Context, req any) (context.Context, error) {
+			search := req.(*milvuspb.SearchRequest)
+			for _, param := range search.GetSearchParams() {
+				if param.GetKey() == "topk" {
+					limits = append(limits, param.GetValue())
+					param.Value = "10"
+				}
+			}
+			values := search.GetExprTemplateValues()
+			minimums = append(minimums, values["min"].GetInt64Val())
+			values["min"] = &schemapb.TemplateValue{Val: &schemapb.TemplateValue_Int64Val{Int64Val: 99}}
+			return ctx, nil
+		}})
+		t.Cleanup(func() { hookutil.SetTestHook(hookutil.DefaultHook{}) })
+		p := newExecuteDQLHTTPProxy(t, nil, func(context.Context, *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
+			if len(minimums) == 1 {
+				return &milvuspb.SearchResults{Status: merr.Status(merr.ErrServiceRateLimit)}, nil
+			}
+			return successfulSearchResult(), nil
+		})
+		payload := `{"requests":[{"search":{"collectionName":"ready","data":[[1,0]],"limit":4,"filter":"id > {min}","exprParams":{"min":7}}}]}`
+		status, body := recordExecuteDQL(t, newExecuteDQLRESTHandler(p), strings.NewReader(payload), "")
+		require.Equal(t, http.StatusOK, status)
+		require.Zero(t, body.Code)
+		require.Len(t, body.Data, 1)
+		require.NotNil(t, body.Data[0].Search)
+		require.Equal(t, []string{"4", "4"}, limits)
+		require.Equal(t, []int64{7, 7}, minimums)
+	})
+}
+
 func TestExecuteDQLRESTRequestMetricsIsolateConcurrentAttempts(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		metrics.ProxyFunctionCall.Reset()

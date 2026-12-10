@@ -22,6 +22,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -64,6 +65,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/testutils"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -90,10 +92,37 @@ func TestExecuteDQLRejectsBeforeDecode(t *testing.T) {
 	require.Equal(t, merr.Code(merr.ErrServiceTooManyRequests), body.Code)
 }
 
+func TestDQLAdmissionRespondsDuringHTTP1Upload(t *testing.T) {
+	p := &executeDQLRESTProxy{executeDQLAdmissionProxy: executeDQLAdmissionProxy{precheckErr: merr.ErrServiceTooManyRequests}}
+	server := httptest.NewServer(initHTTPServerV2(p, false))
+	defer server.Close()
+	for _, action := range []string{ExecuteDQLAction, SearchAction} {
+		t.Run(action, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			body, upload := io.Pipe()
+			defer upload.Close()
+			stop := context.AfterFunc(ctx, func() { _ = upload.CloseWithError(ctx.Err()) })
+			defer stop()
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+versionalV2(EntityCategory, action), body)
+			require.NoError(t, err)
+			req.ContentLength = 1024
+			resp, err := server.Client().Do(req)
+			require.NoError(t, err, "admission must reply while the upload is still open")
+			defer resp.Body.Close()
+			require.Equal(t, "HTTP/1.1", resp.Proto)
+			require.Equal(t, http.StatusTooManyRequests, resp.StatusCode)
+			require.Equal(t, "1", resp.Header.Get("Retry-After"))
+			require.True(t, resp.Close, "net/http exposes Connection: close in Response.Close")
+		})
+	}
+}
+
 func TestExecuteDQLRejectsAtEnqueue(t *testing.T) {
 	server := initHTTPServerV2(&executeDQLAdmissionProxy{enqueueErr: merr.ErrServiceTooManyRequests}, false)
 	response := postJSONBody(server, versionalV2(EntityCategory, ExecuteDQLAction), `{"requests":[{"search":{}}]}`)
 	require.Equal(t, http.StatusTooManyRequests, response.Code)
+	require.Empty(t, response.Header().Get("Connection"))
 	var body ReturnErrMsg
 	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &body))
 	require.Equal(t, merr.Code(merr.ErrServiceTooManyRequests), body.Code)
@@ -632,22 +661,84 @@ func TestExecuteDQLRejectsMissingSearchResult(t *testing.T) {
 	require.NotContains(t, body.Data[0], "search")
 }
 
-type blockedFlushRecorder struct {
+func TestExecuteDQLIsolatesSearchEncodingErrors(t *testing.T) {
+	result := func(value float32) *milvuspb.DQLResult {
+		search := &milvuspb.SearchResults{Status: merr.Success(), Results: &schemapb.SearchResultData{
+			TopK: 1, NumQueries: 1, Topks: []int64{1},
+			FieldsData: []*schemapb.FieldData{testutils.NewFloatVectorFieldDataWithValue("v", []float32{value}, 1)},
+		}}
+		return &milvuspb.DQLResult{Status: merr.Success(), Result: &milvuspb.DQLResult_Search{Search: search}}
+	}
+	path := versionalV2(EntityCategory, ExecuteDQLAction)
+	const requests = `"requests":[{"search":{}},{"search":{}},{"search":{}}]`
+	for _, encoding := range []struct{ name, first, last string }{
+		{"array", "[1]", "[3]"},
+		{"base64", `"AACAPw=="`, `"AABAQA=="`},
+	} {
+		for _, transport := range []string{"default", "explicit timeout", "stream encoder"} {
+			t.Run(encoding.name+"/"+transport, func(t *testing.T) {
+				p := &executeDQLAdmissionProxy{results: []*milvuspb.DQLResult{result(1), result(float32(math.NaN())), result(3)}}
+				var handler http.Handler
+				if transport == "stream encoder" {
+					// Exercise HTTPReturnStream's encoder without the ExecuteDQL transport recorder.
+					router := gin.New()
+					router.POST(path, genAuthMiddleWare(false), wrapperPost(func() any { return &ExecuteDQLReqV2{} }, NewHandlersV2(p).executeDQL))
+					handler = router
+				} else {
+					handler = initHTTPServerV2(p, false)
+				}
+				body := "{" + requests + "}"
+				if transport == "explicit timeout" {
+					body = `{"timeoutMs":5000,` + requests + "}"
+				}
+				req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set(HTTPHeaderFloatVectorEncoding, encoding.name)
+				if transport == "explicit timeout" {
+					req.Header.Set(mhttp.HTTPHeaderRequestTimeout, "5")
+				}
+				w := httptest.NewRecorder()
+				handler.ServeHTTP(w, req)
+				require.Equal(t, http.StatusOK, w.Code)
+				var response struct {
+					Code int32
+					Data []json.RawMessage
+				}
+				require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
+				require.Zero(t, response.Code)
+				require.Len(t, response.Data, 3)
+				for i, vector := range map[int]string{0: encoding.first, 2: encoding.last} {
+					require.JSONEq(t, `{"code":0,"search":{"code":0,"cost":0,"topks":[1],"data":[{"v":`+vector+`}]}}`, string(response.Data[i]))
+				}
+				var failure map[string]any
+				require.NoError(t, json.Unmarshal(response.Data[1], &failure))
+				require.EqualValues(t, merr.Code(merr.ErrInvalidSearchResult), failure[HTTPReturnCode])
+				require.NotEmpty(t, failure[HTTPReturnMessage])
+				require.NotContains(t, failure, "search")
+			})
+		}
+	}
+}
+
+type executeDQLFlushRecorder struct {
 	*httptest.ResponseRecorder
 	t           *testing.T
 	interrupted chan struct{}
-	skipFlushes int
+	flushes     int
+	flushErr    error
 }
 
-func (w *blockedFlushRecorder) SetWriteDeadline(time.Time) error {
-	close(w.interrupted)
+func (w *executeDQLFlushRecorder) SetWriteDeadline(time.Time) error {
+	if w.interrupted != nil {
+		close(w.interrupted)
+	}
 	return nil
 }
 
-func (w *blockedFlushRecorder) FlushError() error {
-	if w.skipFlushes > 0 {
-		w.skipFlushes--
-		return nil
+func (w *executeDQLFlushRecorder) FlushError() error {
+	w.flushes++
+	if w.interrupted == nil {
+		return w.flushErr
 	}
 	select {
 	case <-w.interrupted:
@@ -892,18 +983,21 @@ func TestExecuteDQLCompressionEndToEnd(t *testing.T) {
 
 	plainClient := &http.Client{Transport: &http.Transport{DisableCompression: true}}
 	url := srv.URL + versionalV2(EntityCategory, ExecuteDQLAction)
-	reqBody := []byte(`{"requests":[{"search":{"collectionName":"papers","data":[[1,0]]}}]}`)
+	const search = `{"search":{"collectionName":"papers","data":[[1,0]]}}`
+	reqBody := []byte(`{"requests":[` + search + `]}`)
+	largeBatch := []byte(`{"requests":[` + strings.Repeat(search+",", 15) + search + `]}`)
 
 	for _, tc := range []struct {
-		name   string
-		coding string
-		accept string
-		body   []byte
+		name, coding, accept, wantEncoding string
+		body                               []byte
+		items                              int
 	}{
-		{name: "gzip request plain response", coding: httpcompress.ContentEncodingGzip, body: gzipEncode(t, reqBody)},
-		{name: "zstd request plain response", coding: httpcompress.ContentEncodingZstd, body: zstdEncode(t, reqBody)},
-		{name: "gzip request gzip response", coding: httpcompress.ContentEncodingGzip, accept: httpcompress.ContentEncodingGzip, body: gzipEncode(t, reqBody)},
-		{name: "zstd request zstd response", coding: httpcompress.ContentEncodingZstd, accept: httpcompress.ContentEncodingZstd, body: zstdEncode(t, reqBody)},
+		{"gzip request plain response", "gzip", "", "", gzipEncode(t, reqBody), 1},
+		{"zstd request plain response", "zstd", "", "", zstdEncode(t, reqBody), 1},
+		{"small response accepting gzip", "gzip", "gzip", "", gzipEncode(t, reqBody), 1},
+		{"small response accepting zstd", "zstd", "zstd", "", zstdEncode(t, reqBody), 1},
+		{"large gzip response", "gzip", "gzip", "gzip", gzipEncode(t, largeBatch), 16},
+		{"large zstd response", "zstd", "zstd", "zstd", zstdEncode(t, largeBatch), 16},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			header := http.Header{}
@@ -914,11 +1008,11 @@ func TestExecuteDQLCompressionEndToEnd(t *testing.T) {
 			res := doREST(t, plainClient, url, header, tc.body)
 			require.Equal(t, http.StatusOK, res.status)
 			require.Equal(t, httpcompress.SupportedRequestEncodings, res.acceptEncoding)
-			require.Equal(t, tc.accept, res.contentEncoding)
+			require.Equal(t, tc.wantEncoding, res.contentEncoding)
 			require.EqualValues(t, 0, res.body[HTTPReturnCode], res.body[HTTPReturnMessage])
 			items, ok := res.body[HTTPReturnData].([]any)
 			require.True(t, ok)
-			require.Len(t, items, 1)
+			require.Len(t, items, tc.items)
 			item := items[0].(map[string]any)
 			require.EqualValues(t, 0, item[HTTPReturnCode])
 			search := item["search"].(map[string]any)
@@ -959,14 +1053,18 @@ func TestExecuteDQLCompressionEndToEnd(t *testing.T) {
 		require.EqualValues(t, merr.Code(merr.ErrParameterTooLarge), res.body[HTTPReturnCode])
 	})
 
-	// The zstd pool reuses codecs with internal channels across requests.
-	// Run both deadlines on the real clock so those channels can be reused.
+	// Use the real clock because the zstd pool shares codec channels across requests.
 	for _, tc := range []struct {
-		name        string
-		skipFlushes int
+		name, accept, wantEncoding string
+		blockFlush                 bool
+		flushErr                   error
 	}{
-		{name: "compressed response transport deadline aborts flush"},
-		{name: "compressed response transport deadline aborts trailer finish", skipFlushes: 1},
+		{"flush identity once", "zstd", "", false, nil},
+		{"flush compressed response once", "zstd, identity;q=0", "zstd", false, nil},
+		{"identity flush reports transport error", "zstd", "", false, io.ErrClosedPipe},
+		{"compressed flush reports transport error", "zstd, identity;q=0", "zstd", false, io.ErrClosedPipe},
+		{"deadline interrupts identity flush", "zstd", "", true, nil},
+		{"deadline interrupts compressed flush", "zstd, identity;q=0", "zstd", true, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stack := httpcompress.Handler(DQLStreamingHTTPHandler(engine))
@@ -974,20 +1072,21 @@ func TestExecuteDQLCompressionEndToEnd(t *testing.T) {
 				bytes.NewReader(zstdEncode(t, []byte(`{"requests":[{"search":{}}],"timeoutMs":0}`))))
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set("Content-Encoding", httpcompress.ContentEncodingZstd)
-			req.Header.Set("Accept-Encoding", httpcompress.ContentEncodingZstd)
+			req.Header.Set("Accept-Encoding", tc.accept)
 			req.Header.Set(mhttp.HTTPHeaderRequestTimeout, "1")
 
-			rec := &blockedFlushRecorder{
-				ResponseRecorder: httptest.NewRecorder(),
-				t:                t,
-				interrupted:      make(chan struct{}),
-				skipFlushes:      tc.skipFlushes,
+			rec := &executeDQLFlushRecorder{ResponseRecorder: httptest.NewRecorder(), t: t, flushErr: tc.flushErr}
+			if tc.blockFlush {
+				rec.interrupted = make(chan struct{})
 			}
-			require.PanicsWithValue(t, http.ErrAbortHandler, func() {
+			if tc.blockFlush || tc.flushErr != nil {
+				require.PanicsWithValue(t, http.ErrAbortHandler, func() { stack.ServeHTTP(rec, req) })
+			} else {
 				stack.ServeHTTP(rec, req)
-			})
+			}
 			require.Equal(t, http.StatusOK, rec.Code)
-			require.Equal(t, httpcompress.ContentEncodingZstd, rec.Header().Get("Content-Encoding"))
+			require.Equal(t, tc.wantEncoding, rec.Header().Get("Content-Encoding"))
+			require.Equal(t, 1, rec.flushes)
 		})
 	}
 
