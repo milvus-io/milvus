@@ -640,7 +640,7 @@ func TestNewAlterWALBroadcastMessage(t *testing.T) {
 	// The ack callback writes mq.type into etcd, so it must wait for the streaming
 	// nodes to consume the message instead of being fast-acked at append time.
 	require.NotNil(t, msg.BroadcastHeader())
-	assert.Equal(t, message.BroadcastAckModeSyncUp, msg.BroadcastHeader().GetAckMode())
+	assert.Equal(t, message.BroadcastAckModeSyncUp, msg.BroadcastHeader().AckMode)
 
 	// Both properties must survive the split into per-pchannel messages.
 	msg.WithBroadcastID(1)
@@ -648,7 +648,7 @@ func TestNewAlterWALBroadcastMessage(t *testing.T) {
 	require.Len(t, splitMsgs, 2)
 	for _, splitMsg := range splitMsgs {
 		assert.True(t, splitMsg.IsUnreplicable())
-		assert.Equal(t, message.BroadcastAckModeSyncUp, splitMsg.BroadcastHeader().GetAckMode())
+		assert.Equal(t, message.BroadcastAckModeSyncUp, splitMsg.BroadcastHeader().AckMode)
 	}
 }
 

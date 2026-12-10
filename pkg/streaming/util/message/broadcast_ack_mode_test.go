@@ -43,24 +43,33 @@ func TestBroadcastAckModesCompatibilityAndReplay(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newBroadcastHeaderFromProto(&messagespb.BroadcastHeader{AckSyncUp: tc.old, AckMode: tc.mode})
-			require.Equal(t, tc.expected, h.GetAckMode())
+			require.Equal(t, tc.expected, h.AckMode)
 		})
 	}
 	require.Panics(t, func() { newBroadcastHeaderFromProto(&messagespb.BroadcastHeader{AckMode: 99}) })
-	require.Panics(t, func() { OptBuildBroadcastAckMode(99)(&messagespb.BroadcastHeader{}) })
+	require.Panics(t, func() { OptBuildBroadcastAckMode(99) })
+
+	// An explicit UNSPECIFIED resets a previous SYNC_UP option, including its legacy flag.
+	header := &messagespb.BroadcastHeader{}
+	OptBuildBroadcastAckSyncUp()(header)
+	OptBuildBroadcastAckMode(messagespb.BroadcastAckMode_BROADCAST_ACK_MODE_UNSPECIFIED)(header)
+	require.Equal(t, BroadcastAckModeNone, header.AckMode)
+	require.False(t, header.GetAckSyncUp())
 	for _, mode := range []BroadcastAckMode{BroadcastAckModeNone, BroadcastAckModeSyncUp, BroadcastAckModeBarrier} {
 		b := NewCreateIndexMessageBuilderV2().WithHeader(&CreateIndexMessageHeader{}).WithBody(&CreateIndexMessageBody{}).WithBroadcast([]string{"p_1v0", "p_vcchan"}, OptBuildBroadcastAckMode(mode)).MustBuildBroadcast().WithBroadcastID(42)
 		for _, m := range b.SplitIntoMutableMessage() {
-			require.Equal(t, mode, m.BroadcastHeader().GetAckMode())
-			require.Equal(t, mode != BroadcastAckModeNone, m.BroadcastHeader().AckSyncUp)
+			require.Equal(t, mode, m.BroadcastHeader().AckMode)
+			wireHeader := m.(*messageImpl).broadcastHeader()
+			require.Equal(t, mode, wireHeader.AckMode)
+			require.Equal(t, mode != BroadcastAckModeNone, wireHeader.GetAckSyncUp())
 			id := testMessageID("1")
 			original := m.WithTimeTick(100).WithLastConfirmed(id).IntoImmutableMessage(id)
 			replica, err := NewReplicateMessage("primary", original.IntoImmutableMessageProto())
 			require.NoError(t, err)
-			require.Equal(t, mode, replica.BroadcastHeader().GetAckMode())
+			require.Equal(t, mode, replica.BroadcastHeader().AckMode)
 			wire := replica.IntoMessageProto()
 			replay := NewMutableMessageBeforeAppend(wire.GetPayload(), wire.GetProperties())
-			require.Equal(t, mode, replay.BroadcastHeader().GetAckMode())
+			require.Equal(t, mode, replay.BroadcastHeader().AckMode)
 			require.Equal(t, mode == BroadcastAckModeBarrier, IsAckBarrier(replay))
 		}
 	}

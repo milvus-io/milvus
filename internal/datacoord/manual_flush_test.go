@@ -97,7 +97,7 @@ func TestManualFlushSyncCompletion(t *testing.T) {
 			}
 			require.Equal(t, message.MessageTypeManualFlush, msg.MessageType())
 			require.True(t, msg.IsUnreplicable())
-			require.Equal(t, message.BroadcastAckModeSyncUp, msg.BroadcastHeader().GetAckMode())
+			require.Equal(t, message.BroadcastAckModeSyncUp, msg.BroadcastHeader().AckMode)
 			require.ElementsMatch(t, coll.VChannelNames, msg.BroadcastHeader().VChannels)
 			require.Zero(t, msg.BarrierTimeTick())
 			require.Zero(t, message.MustAsBroadcastManualFlushMessageV2(msg).Header().GetFlushTs())

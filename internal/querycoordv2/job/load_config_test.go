@@ -34,7 +34,7 @@ func TestGenerateAlterLoadConfigMessageUsesControlChannelWithoutAckSyncUp(t *tes
 	require.NoError(t, err)
 	require.NotNil(t, msg)
 	assert.Empty(t, msg.BroadcastHeader().VChannels)
-	assert.Equal(t, message.BroadcastAckModeNone, msg.BroadcastHeader().GetAckMode())
+	assert.Equal(t, message.BroadcastAckModeNone, msg.BroadcastHeader().AckMode)
 }
 
 // These two tests pin the reconciliation the load-placement seam upstream of

@@ -1407,7 +1407,7 @@ func testBroadcastTargetsDataVchannels(t *testing.T, broadcastFn func(*Server, c
 	require.NotNil(t, capture.Captured, "Broadcast must have been called")
 	assert.ElementsMatch(t, wantVchannels, capture.Captured.BroadcastHeader().VChannels,
 		"broadcast must target the job's data vchannels; the broadcaster adds the control channel")
-	assert.Equal(t, message.BroadcastAckModeNone, capture.Captured.BroadcastHeader().GetAckMode())
+	assert.Equal(t, message.BroadcastAckModeNone, capture.Captured.BroadcastHeader().AckMode)
 }
 
 // CommitImport targets business channels and CChannel for the unified callback.
@@ -1442,7 +1442,7 @@ func TestBroadcastCommitImportMessagePreservesJobProtocol(t *testing.T) {
 				if coordinator {
 					expectedMode = message.BroadcastAckModeSyncUp
 				}
-				assert.Equal(t, expectedMode, msg.BroadcastHeader().GetAckMode(),
+				assert.Equal(t, expectedMode, msg.BroadcastHeader().AckMode,
 					"coordinator commits wait for query MVCC publication; legacy commits retain FastAck")
 			}
 		})

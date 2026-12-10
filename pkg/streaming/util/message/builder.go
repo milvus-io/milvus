@@ -186,9 +186,8 @@ type OptBuildBroadcast func(*messagespb.BroadcastHeader)
 // set the deprecated bool for older readers; they cannot enforce two-way
 // isolation on a consumer that does not support AckBarrier.
 func OptBuildBroadcastAckMode(mode BroadcastAckMode) OptBuildBroadcast {
+	effectiveMode := decodeBroadcastAckMode(&messagespb.BroadcastHeader{AckMode: mode})
 	return func(bh *messagespb.BroadcastHeader) {
-		header := BroadcastHeader{AckMode: mode}
-		effectiveMode := header.GetAckMode()
 		bh.AckMode = effectiveMode
 		bh.AckSyncUp = effectiveMode != BroadcastAckModeNone //nolint:staticcheck // Compatibility write for older consumers.
 	}

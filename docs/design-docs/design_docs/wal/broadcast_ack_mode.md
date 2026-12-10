@@ -47,6 +47,7 @@ uses its own WAL ticks for ordering.
 
 Historical UNSPECIFIED headers decode as NONE or SYNC_UP according to the
 deprecated `ack_sync_up` bool (tag 4). An explicit enum (tag 5) takes precedence.
+Go callers read the normalized mode from `message.BroadcastHeader.AckMode`.
 Unknown values fail closed. New writers mirror SYNC_UP and BARRIER to the old
 bool. Older consumers therefore enforce SYNC_UP for either value. Deploy
 BARRIER-capable consumers before relying on suffix isolation.

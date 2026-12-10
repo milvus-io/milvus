@@ -10,29 +10,24 @@ import (
 )
 
 // newBroadcastHeaderFromProto creates a BroadcastHeader from proto.
-func newBroadcastHeaderFromProto(proto *messagespb.BroadcastHeader) *BroadcastHeader {
-	rks := make(typeutil.Set[ResourceKey], len(proto.GetResourceKeys()))
-	for _, key := range proto.GetResourceKeys() {
+func newBroadcastHeaderFromProto(pb *messagespb.BroadcastHeader) *BroadcastHeader {
+	rks := make(typeutil.Set[ResourceKey], len(pb.GetResourceKeys()))
+	for _, key := range pb.GetResourceKeys() {
 		rks.Insert(NewResourceKeyFromProto(key))
 	}
-	header := &BroadcastHeader{
-		BroadcastID:  proto.GetBroadcastId(),
-		VChannels:    proto.GetVchannels(),
+	return &BroadcastHeader{
+		BroadcastID:  pb.GetBroadcastId(),
+		VChannels:    pb.GetVchannels(),
 		ResourceKeys: rks,
-		AckSyncUp:    proto.GetAckSyncUp(), //nolint:staticcheck // Historical WAL compatibility.
-		AckMode:      proto.GetAckMode(),
+		AckMode:      decodeBroadcastAckMode(pb),
 	}
-	header.GetAckMode() // Validate before exposing a decoded header.
-	return header
 }
 
 type BroadcastHeader struct {
 	BroadcastID  uint64
 	VChannels    []string
 	ResourceKeys typeutil.Set[ResourceKey]
-	// Deprecated: use GetAckMode; BroadcastAckModeSyncUp supersedes this bool.
-	AckSyncUp bool
-	AckMode   BroadcastAckMode
+	AckMode      BroadcastAckMode
 }
 
 // BroadcastAckMode is the ordering strength carried by every broadcast copy.
@@ -44,25 +39,24 @@ const (
 	BroadcastAckModeBarrier = messagespb.BroadcastAckMode_BROADCAST_ACK_MODE_BARRIER
 )
 
-// GetAckMode interprets old headers without weakening explicitly selected modes.
-func (h *BroadcastHeader) GetAckMode() BroadcastAckMode {
-	switch h.AckMode {
+func decodeBroadcastAckMode(pb *messagespb.BroadcastHeader) BroadcastAckMode {
+	switch mode := pb.GetAckMode(); mode {
 	case messagespb.BroadcastAckMode_BROADCAST_ACK_MODE_UNSPECIFIED:
-		if h.AckSyncUp {
+		if pb.GetAckSyncUp() { //nolint:staticcheck // Historical WAL headers only carry ack_sync_up.
 			return BroadcastAckModeSyncUp
 		}
 		return BroadcastAckModeNone
 	case BroadcastAckModeNone, BroadcastAckModeSyncUp, BroadcastAckModeBarrier:
-		return h.AckMode
+		return mode
 	default:
-		panic(merr.Wrapf(merr.ErrServiceUnimplemented, "unsupported broadcast ACK mode %d", h.AckMode))
+		panic(merr.Wrapf(merr.ErrServiceUnimplemented, "unsupported broadcast ACK mode %d", mode))
 	}
 }
 
 // IsAckBarrier identifies the common bidirectional Flush/ACK protocol.
 func IsAckBarrier(msg BasicMessage) bool {
 	header := msg.BroadcastHeader()
-	return header != nil && header.GetAckMode() == BroadcastAckModeBarrier
+	return header != nil && header.AckMode == BroadcastAckModeBarrier
 }
 
 // BroadcastResult is the result of broadcast operation.
