@@ -167,11 +167,26 @@ def wait_for_requests(operator, collection, calls, request_type="Search"):
 
 def post_running_requests_rest(uri, path, *, json, **options):
     endpoint = urlsplit(uri)
-    database = endpoint.path.strip("/")
+    database = endpoint.path.strip("/").split("/", 1)[0]
     if database and not path.startswith("requests/running/") and "dbName" not in json:
         json = {**json, "dbName": database}
+    host = endpoint.hostname or "localhost"
+    if ":" in host:
+        host = f"[{host}]"
+    scheme = "https" if endpoint.scheme == "https" else "http"
+    port = endpoint.port or (443 if scheme == "https" else 19530)
+    headers = requests.structures.CaseInsensitiveDict(options.pop("headers", None))
+    if endpoint.username and "Authorization" not in headers:
+        token = f"{endpoint.username}:{endpoint.password}" if endpoint.password else endpoint.username
+        headers["Authorization"] = f"Bearer {token}"
+    # An explicit auth hook prevents Requests from replacing the SDK identity via netrc.
+    options.setdefault("auth", lambda request: request)
     response = requests.post(
-        f"{endpoint.scheme}://{endpoint.netloc}/v2/vectordb/{path}", json=json, allow_redirects=False, **options
+        f"{scheme}://{host}:{port}/v2/vectordb/{path}",
+        json=json,
+        headers=headers,
+        allow_redirects=False,
+        **options,
     )
     assert not 300 <= response.status_code < 400, (path, response.status_code)
     return response
@@ -316,6 +331,7 @@ def dql_rpc_attempts(*clients):
     counts = Counter()
     lock = Lock()
     originals = []
+    monitored = []
 
     class ObservedCall:
         def __init__(self, call):
@@ -344,7 +360,9 @@ def dql_rpc_attempts(*clients):
 
     try:
         for client in clients:
-            stub = client._get_connection()._stub
+            handler = client._get_connection()
+            stub = handler._stub
+            monitored.append((client, handler, stub))
             for name in ("Search", "HybridSearch", "Query"):
                 call = getattr(stub, name, None)
                 if call is None:
@@ -352,6 +370,10 @@ def dql_rpc_attempts(*clients):
                 originals.append((stub, name, call))
                 setattr(stub, name, ObservedCall(call))
         yield counts
+        for client, handler, stub in monitored:
+            assert client._get_connection() is handler and handler._stub is stub, (
+                "SDK replaced the monitored connection or stub; RPC attempt counts are incomplete"
+            )
     finally:
         for stub, name, call in reversed(originals):
             setattr(stub, name, call)

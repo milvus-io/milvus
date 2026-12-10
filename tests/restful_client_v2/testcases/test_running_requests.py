@@ -24,7 +24,10 @@ def running_requests_connection(request):
 
 @pytest.fixture(scope="module")
 def rest(running_requests_connection):
-    endpoint, token = running_requests_connection
+    return running_requests_rest_client(*running_requests_connection)
+
+
+def running_requests_rest_client(endpoint, token):
     headers = {"Authorization": f"Bearer {token}"} if token else {}
 
     def post(path, payload, timeout=10, *, allow_int64=False):
@@ -37,10 +40,13 @@ def rest(running_requests_connection):
                 "Accept-Type-Allow-Int64": str(allow_int64).lower(),
             },
             timeout=timeout,
+            # Preserve the configured identity even when Requests finds netrc credentials.
+            auth=lambda request: request,
             allow_redirects=False,
         )
         assert response.status_code == 200, (path, response.status_code, response.text)
         body = response.json()
+        assert isinstance(body, dict) and type(body.get("code")) is int, (path, body)
         arrays = {
             "requests/running/list": ("requests", "nodeResults"),
             "requests/running/cancel": ("canceled", "notFound", "undetermined", "nodeResults"),
@@ -117,7 +123,7 @@ def rest_search_workload(rest, request, single_proxy_id):
         timeout=120,
     )
     generator = np.random.default_rng(1113)
-    inserted_vectors = np.empty((100_000, 128), dtype=np.float32)
+    inserted_vectors = np.empty((30_000, 128), dtype=np.float32)
     batch_size = 5000
     for start in range(0, len(inserted_vectors), batch_size):
         batch = inserted_vectors[start : start + batch_size]
@@ -129,7 +135,7 @@ def rest_search_workload(rest, request, single_proxy_id):
             {**filters, "data": [{"id": start + i, "vector": v} for i, v in enumerate(vectors)]},
             timeout=60,
         )
-        assert inserted["insertCount"] == 5000, inserted
+        assert inserted["insertCount"] == len(batch), inserted
     successful(rest, "collections/flush", filters, timeout=120)
     successful(rest, "collections/load", filters, timeout=120)
     deadline = monotonic() + 120
@@ -183,7 +189,21 @@ def test_list_cancel_invalid_input(rest, method, payload, code):
 
 @pytest.mark.tags(CaseLabel.L0)
 @pytest.mark.xdist_group("test_running_requests_workload")
-def test_rest_search_cancel_lifecycle(rest, rest_search_workload):
+@pytest.mark.parametrize(
+    "cross_user",
+    [
+        pytest.param(False, id="own-request"),
+        pytest.param(
+            True,
+            id="cross-user-filter",
+            marks=pytest.mark.skipif(
+                not os.getenv("MILVUS_RUNNING_REQUEST_REST_OPERATOR_TOKEN"),
+                reason="Set MILVUS_RUNNING_REQUEST_REST_OPERATOR_TOKEN to an authorized operator token",
+            ),
+        ),
+    ],
+)
+def test_rest_search_cancel_lifecycle(rest, rest_search_workload, running_requests_connection, cross_user):
     filters, node_id, vectors, expected = rest_search_workload
     collection = filters["collectionName"]
     expr = f"id >= -{int(uuid4().hex[:7], 16)}"
@@ -219,23 +239,31 @@ def test_rest_search_cancel_lifecycle(rest, rest_search_workload):
         assert isinstance(request_id, str) and request_id, row
         assert row["type"] == "Search" and row["collectionName"] == collection, row
         assert row["proxyId"] == node_id and row["dbName"] == "default" and row["cancellable"], row
-        wrong_user = f"nonmatching-{uuid4().hex}"
-        assert not records(user=wrong_user)
-        missed = successful(
-            rest,
-            "requests/running/cancel",
-            {"requestIds": [request_id], "user": wrong_user, "reason": f"wrong-user-{uuid4().hex}"},
-        )
-        assert single_node_id(missed) == node_id
-        assert missed["notFound"] == [request_id] and missed["canceled"] == missed["undetermined"] == [], missed
-        (still_running,) = records(user=row["user"])
-        assert still_running["requestId"] == request_id and still_running["state"] in ("Queued", "Running"), (
-            still_running
-        )
-        assert not call.done(), "Search completed before matching-user Cancel"
-        canceled = successful(
-            rest, "requests/running/cancel", {"requestIds": [request_id], "user": row["user"], "reason": reason}
-        )
+        cancel_payload = {"requestIds": [request_id], "reason": reason}
+        operator = rest
+        if cross_user:
+            operator = running_requests_rest_client(
+                running_requests_connection[0], os.environ["MILVUS_RUNNING_REQUEST_REST_OPERATOR_TOKEN"]
+            )
+            wrong_user = f"nonmatching-{uuid4().hex}"
+            excluded = successful(operator, "requests/running/list", {**filters, "user": wrong_user})
+            assert single_node_id(excluded) == node_id
+            assert not excluded["requests"], excluded
+            missed = successful(
+                operator,
+                "requests/running/cancel",
+                {"requestIds": [request_id], "user": wrong_user, "reason": f"wrong-user-{uuid4().hex}"},
+            )
+            assert single_node_id(missed) == node_id
+            assert missed["notFound"] == [request_id] and missed["canceled"] == missed["undetermined"] == [], missed
+            (still_running,) = records()
+            assert still_running["requestId"] == request_id and still_running["state"] in (
+                "Queued",
+                "Running",
+            ), still_running
+            cancel_payload["user"] = row["user"]
+        assert not call.done(), "Search completed before Cancel"
+        canceled = successful(operator, "requests/running/cancel", cancel_payload)
         assert single_node_id(canceled) == node_id
         (snapshot,) = canceled["canceled"]
         assert snapshot["requestId"] == request_id, canceled
@@ -332,6 +360,7 @@ def test_rest_list_live_request_snapshot_and_elapsed_filter(rest, rest_search_wo
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         submitted_ms = time() * 1000
+        submitted = monotonic()
         call = pool.submit(
             rest,
             "entities/search",
@@ -362,6 +391,7 @@ def test_rest_list_live_request_snapshot_and_elapsed_filter(rest, rest_search_wo
             assert type(first[field]) is int and first[field] >= 0, first
         assert first["startTimeMs"] > 0
         assert first["queuedMs"] <= first["elapsedMs"], first
+        assert first["elapsedMs"] <= (first_end - submitted) * 1000 + 1, first
         assert isinstance(first["clientAddr"], str), first
         assert re.fullmatch(r"[0-9a-f]{32}", first["traceId"]), first
         task_ids = {int(task) for task in first["taskIds"]}
@@ -380,6 +410,7 @@ def test_rest_list_live_request_snapshot_and_elapsed_filter(rest, rest_search_wo
         for field in ("startTimeMs", "clientAddr", "expr", "traceId", "queuedMs"):
             assert matches[0][field] == first[field], (field, first, matches)
         assert task_ids <= {int(task) for task in matches[0]["taskIds"]}, matches
+        assert matches[0]["elapsedMs"] <= (next_end - submitted) * 1000 + 1, matches
         delta = matches[0]["elapsedMs"] - first["elapsedMs"]
         assert delta > 0
         assert (next_begin - first_end) * 1000 - 10 <= delta <= (next_end - first_begin) * 1000 + 10
@@ -550,7 +581,8 @@ def test_rest_exact_running_id_and_task_id_wire_types(rest, rest_search_workload
             rest, "requests/running/cancel", {"requestIds": sorted(nonmatching), "reason": f"wrong-id-{uuid4().hex}"}
         )
         assert single_node_id(missed) == node_id
-        assert set(missed["notFound"]) == nonmatching and not missed["canceled"] and not missed["undetermined"], missed
+        assert sorted(missed["notFound"]) == sorted(nonmatching), missed
+        assert missed["canceled"] == missed["undetermined"] == [], missed
         (still_running,) = [row for row in records() if row["requestId"] == request_id]
         assert still_running["state"] == "Running", still_running
 
@@ -571,4 +603,5 @@ def test_rest_exact_running_id_and_task_id_wire_types(rest, rest_search_workload
         assert outcome["code"] == 3002 and reason in outcome["message"], outcome
     assert not records()
     repeated = successful(rest, "requests/running/cancel", {"requestIds": [request_id]})
+    assert single_node_id(repeated) == node_id
     assert repeated["notFound"] == [request_id] and not repeated["canceled"] and not repeated["undetermined"], repeated

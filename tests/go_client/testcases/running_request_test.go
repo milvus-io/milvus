@@ -55,6 +55,7 @@ func TestCancelRequestsNotFound(t *testing.T) {
 	require.NotEmpty(t, list.NodeResults)
 	for _, nr := range list.NodeResults {
 		require.NoError(t, nr.Err, "proxy %d", nr.NodeID)
+		require.False(t, nr.Unimplemented, "proxy %d", nr.NodeID)
 	}
 }
 
@@ -71,12 +72,12 @@ func TestListAndCancelRunningSearch(t *testing.T) {
 	mc := hp.CreateMilvusClient(ctx, t, cfg)
 
 	prepare, schema := hp.CollPrepare.CreateCollection(ctx, t, mc, hp.NewCreateCollectionParams(hp.Int64Vec), hp.TNewFieldsOption(), hp.TNewSchemaOption())
-	prepare.InsertData(ctx, t, mc, hp.NewInsertParams(schema), hp.TNewDataOption().TWithNb(100000))
+	prepare.InsertData(ctx, t, mc, hp.NewInsertParams(schema), hp.TNewDataOption().TWithNb(30_000))
 	prepare.FlushData(ctx, t, mc, schema.CollectionName)
 	prepare.CreateIndex(ctx, t, mc, hp.TNewIndexParams(schema).TWithFieldIndex(map[string]index.Index{common.DefaultFloatVecFieldName: index.NewFlatIndex(entity.L2)}))
 	prepare.Load(ctx, t, mc, hp.NewLoadParams(schema.CollectionName))
 
-	// A FLAT search over 100,000 rows with the maximum query count gives
+	// A FLAT search over 30,000 rows with the maximum query count gives
 	// List and Cancel time to observe the request.
 	const nq = 16384
 	const limit = 10
@@ -568,7 +569,7 @@ func TestCancelGoQueryAndHybridSearch(t *testing.T) {
 	operator := hp.CreateDefaultMilvusClient(ctx, t)
 	prepare, schema := hp.CollPrepare.CreateCollection(ctx, t, app, hp.NewCreateCollectionParams(hp.Int64Vec), hp.TNewFieldsOption(), hp.TNewSchemaOption())
 	field := common.DefaultFloatVecFieldName
-	expectedVectors := insertRunningRequestVectors(t, ctx, app.Client, schema, 100000)
+	expectedVectors := insertRunningRequestVectors(t, ctx, app.Client, schema, 30_000)
 	prepare.FlushData(ctx, t, app, schema.CollectionName)
 	prepare.CreateIndex(ctx, t, app, hp.TNewIndexParams(schema).TWithFieldIndex(map[string]index.Index{
 		field: index.NewFlatIndex(entity.L2),
@@ -610,7 +611,9 @@ func TestCancelGoQueryAndHybridSearch(t *testing.T) {
 			return err
 		})
 		require.EqualValues(t, 1, queryCalls.sent.Load()-before, "canceled Query was retransmitted")
+		before = queryCalls.sent.Load()
 		checkControl()
+		require.EqualValues(t, 1, queryCalls.sent.Load()-before, "control Query must use its original RPC")
 	})
 
 	t.Run("HybridSearch", func(t *testing.T) {
@@ -621,6 +624,13 @@ func TestCancelGoQueryAndHybridSearch(t *testing.T) {
 			return app.HybridSearch(ctx, client.NewHybridSearchOption(schema.CollectionName, topK, ann, ann).
 				WithReranker(client.NewRRFReranker().WithK(rrfK)).WithConsistencyLevel(entity.ClStrong))
 		}
+		expected, err := app.Search(ctx, client.NewSearchOption(schema.CollectionName, topK, vectors[:1]).
+			WithANNSField(field).WithFilter(expr).WithConsistencyLevel(entity.ClStrong))
+		require.NoError(t, err)
+		require.Len(t, expected, 1)
+		require.NoError(t, expected[0].Err)
+		require.NotNil(t, expected[0].IDs)
+		require.Equal(t, topK, expected[0].IDs.Len())
 		checkFusion := func(results []client.ResultSet) {
 			t.Helper()
 			require.Len(t, results, 1)
@@ -636,6 +646,9 @@ func TestCancelGoQueryAndHybridSearch(t *testing.T) {
 				require.NoError(t, err)
 				require.GreaterOrEqual(t, id, int64(0))
 				require.Less(t, id, int64(len(expectedVectors)))
+				expectedID, err := expected[0].IDs.GetAsInt64(rank)
+				require.NoError(t, err)
+				require.Equal(t, expectedID, id, "wrong HybridSearch primary key at rank %d", rank)
 				require.NotContains(t, seen, id, "duplicate HybridSearch primary key at rank %d", rank)
 				seen[id] = struct{}{}
 				require.InDelta(t, 2.0/float64(rrfK+rank+1), score, 1e-6, "two-branch RRF score at rank %d", rank+1)
@@ -650,8 +663,10 @@ func TestCancelGoQueryAndHybridSearch(t *testing.T) {
 			return err
 		})
 		require.EqualValues(t, 1, hybridCalls.sent.Load()-before, "canceled HybridSearch was retransmitted")
+		before = hybridCalls.sent.Load()
 		control, err := hybrid(ctx, vectors[:1])
 		require.NoError(t, err)
+		require.EqualValues(t, 1, hybridCalls.sent.Load()-before, "control HybridSearch must use its original RPC")
 		checkFusion(control)
 		require.Equal(t, baseline[0].IDs, control[0].IDs)
 		require.InDeltaSlice(t, baseline[0].Scores, control[0].Scores, 1e-5)
@@ -1116,7 +1131,7 @@ func TestCancelGoIteratorBatch(t *testing.T) {
 	operatorCfg.DialOptions = append(operatorCfg.DialOptions, grpc.WithStatsHandler(controlRPCs))
 	operator := hp.CreateMilvusClient(ctx, t, operatorCfg)
 	prepare, schema := hp.CollPrepare.CreateCollection(ctx, t, app, hp.NewCreateCollectionParams(hp.Int64Vec), hp.TNewFieldsOption(), hp.TNewSchemaOption())
-	expectedVectors := insertRunningRequestVectors(t, ctx, app.Client, schema, 100000)
+	expectedVectors := insertRunningRequestVectors(t, ctx, app.Client, schema, 50_000)
 	prepare.FlushData(ctx, t, app, schema.CollectionName)
 	pk, field := common.DefaultInt64FieldName, common.DefaultFloatVecFieldName
 	prepare.CreateIndex(ctx, t, app, hp.TNewIndexParams(schema).TWithFieldIndex(map[string]index.Index{
@@ -1261,7 +1276,11 @@ func TestCancelGoSearchOnSchemaVariants(t *testing.T) {
 	for _, variant := range []string{"mmap", "nullable", "add-field"} {
 		t.Run(variant, func(t *testing.T) {
 			ctx := hp.CreateContext(t, time.Second*common.DefaultTimeout)
-			app := hp.CreateDefaultMilvusClient(ctx, t)
+			searchCalls := &runningRequestSearchWireCounter{}
+			queryCalls := &runningRequestSearchWireCounter{methods: []string{"/Query"}}
+			cfg := hp.GetDefaultClientConfig()
+			cfg.DialOptions = append(cfg.DialOptions, grpc.WithStatsHandler(searchCalls), grpc.WithStatsHandler(queryCalls))
+			app := hp.CreateMilvusClient(ctx, t, cfg)
 			operator := hp.CreateDefaultMilvusClient(ctx, t)
 			name := common.GenRandomString("rr_schema", 10)
 			schema := entity.NewSchema().WithName(name).
@@ -1375,8 +1394,10 @@ func TestCancelGoSearchOnSchemaVariants(t *testing.T) {
 				return app.Search(ctx, opt)
 			}
 			verify := func() {
+				before := searchCalls.sent.Load()
 				result, err := search(ctx, []entity.Vector{probe}, expr)
 				require.NoError(t, err)
+				require.EqualValues(t, 1, searchCalls.sent.Load()-before, "control schema Search must use its original RPC")
 				require.Len(t, result, 1)
 				require.NoError(t, result[0].Err)
 				require.Equal(t, 1, result[0].ResultCount)
@@ -1399,10 +1420,12 @@ func TestCancelGoSearchOnSchemaVariants(t *testing.T) {
 					value, err := result[0].GetColumn("extra").GetAsInt64(0)
 					require.NoError(t, err)
 					require.EqualValues(t, 7, value)
+					before = queryCalls.sent.Load()
 					projected, err := app.Query(ctx, client.NewQueryOption(name).
 						WithFilter(fmt.Sprintf("id in [0, %d]", rows)).WithOutputFields("id", "extra").
 						WithConsistencyLevel(entity.ClStrong))
 					require.NoError(t, err)
+					require.EqualValues(t, 1, queryCalls.sent.Load()-before, "control add-field Query must use its original RPC")
 					pk, extra := projected.GetColumn("id"), projected.GetColumn("extra")
 					require.NotNil(t, pk)
 					require.NotNil(t, extra)
@@ -1437,10 +1460,12 @@ func TestCancelGoSearchOnSchemaVariants(t *testing.T) {
 
 			verify()
 			vectors := hp.GenSearchVectors(nq, dim, entity.FieldTypeFloatVector)
+			before := searchCalls.sent.Load()
 			cancelGoDQL(t, ctx, operator.Client, name, "Search", expr, nq, 1, func(ctx context.Context) error {
 				_, err := search(ctx, vectors, expr)
 				return err
 			})
+			require.EqualValues(t, 1, searchCalls.sent.Load()-before, "canceled schema Search must use its original RPC")
 			verify()
 		})
 	}
@@ -1449,7 +1474,10 @@ func TestCancelGoSearchOnSchemaVariants(t *testing.T) {
 func TestCancelGoStructArraySearchAndQuery(t *testing.T) {
 	const rows, dim, topK = 20000, 32, 10
 	ctx := hp.CreateContext(t, time.Second*common.DefaultTimeout)
-	app := hp.CreateDefaultMilvusClient(ctx, t)
+	calls := &runningRequestSearchWireCounter{methods: []string{"/Search", "/Query"}}
+	cfg := hp.GetDefaultClientConfig()
+	cfg.DialOptions = append(cfg.DialOptions, grpc.WithStatsHandler(calls))
+	app := hp.CreateMilvusClient(ctx, t, cfg)
 	operator := hp.CreateDefaultMilvusClient(ctx, t)
 	name := common.GenRandomString("rr_struct", 10)
 	structSchema := entity.NewStructSchema().
@@ -1522,11 +1550,15 @@ func TestCancelGoStructArraySearchAndQuery(t *testing.T) {
 			require.NoError(t, err)
 			require.Zero(t, id%2)
 		}
+		before := calls.sent.Load()
 		cancelGoDQL(t, ctx, operator.Client, name, "Search", expr, nq, topK, func(ctx context.Context) error {
 			_, err := search(ctx, vectors)
 			return err
 		})
+		require.EqualValues(t, 1, calls.sent.Load()-before, "canceled StructArray Search must use its original RPC")
+		before = calls.sent.Load()
 		actual, err := search(ctx, vectors[:1])
+		require.EqualValues(t, 1, calls.sent.Load()-before, "control StructArray Search must use its original RPC")
 		require.NoError(t, err)
 		require.Len(t, actual, 1)
 		require.NoError(t, actual[0].Err)
@@ -1571,11 +1603,15 @@ func TestCancelGoStructArraySearchAndQuery(t *testing.T) {
 		}
 		verify()
 		const queryLimit = rows / 2
+		before := calls.sent.Load()
 		cancelGoDQL(t, ctx, operator.Client, name, "Query", expr, 0, queryLimit, func(ctx context.Context) error {
 			_, err := query(ctx, expr, queryLimit)
 			return err
 		})
+		require.EqualValues(t, 1, calls.sent.Load()-before, "canceled StructArray Query must use its original RPC")
+		before = calls.sent.Load()
 		verify()
+		require.EqualValues(t, 1, calls.sent.Load()-before, "control StructArray Query must use its original RPC")
 	})
 }
 
@@ -1786,6 +1822,8 @@ func checkRunningExpression(t *testing.T, ctx context.Context, mc *client.Client
 	require.NoError(t, err)
 	requireRunningRequestOwnerAnswer(t, canceled.NodeResults, proxyID)
 	require.Len(t, canceled.Canceled, 1)
+	require.Empty(t, canceled.NotFound)
+	require.Empty(t, canceled.Undetermined)
 	require.Equal(t, proxyID, canceled.Canceled[0].ProxyID)
 	require.Equal(t, id, canceled.Canceled[0].ID)
 	require.Equal(t, traceID, canceled.Canceled[0].TraceID)
