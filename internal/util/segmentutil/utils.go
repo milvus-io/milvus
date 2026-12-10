@@ -3,11 +3,29 @@ package segmentutil
 import (
 	"context"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 )
+
+// ToPersistentSegmentInfo returns the public metadata for a selected segment.
+func ToPersistentSegmentInfo(info *datapb.SegmentInfo) *milvuspb.PersistentSegmentInfo {
+	return &milvuspb.PersistentSegmentInfo{
+		SegmentID:      info.GetID(),
+		CollectionID:   info.GetCollectionID(),
+		PartitionID:    info.GetPartitionID(),
+		NumRows:        info.GetNumOfRows(),
+		State:          info.GetState(),
+		Level:          commonpb.SegmentLevel(info.GetLevel()),
+		IsSorted:       info.GetIsSorted(),
+		StorageVersion: info.GetStorageVersion(),
+		InsertChannel:  info.GetInsertChannel(),
+		CompactionFrom: info.GetCompactionFrom(),
+	}
+}
 
 // ReCalcRowCount re-calculates number of rows of `oldSeg` based on its bin log count, and correct its value in its
 // cloned copy, which is `newSeg`.

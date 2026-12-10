@@ -59,6 +59,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/internal/util/segcore"
+	"github.com/milvus-io/milvus/internal/util/segmentutil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/extension"
@@ -4230,51 +4231,43 @@ func (node *Proxy) GetPersistentSegmentInfo(ctx context.Context, req *milvuspb.G
 		resp.Status = merr.Status(err)
 		return resp, nil
 	}
+	if status := getSegmentsByStatesResponse.GetStatus(); !merr.Ok(status) {
+		resp.Status = status
+		return resp, nil
+	}
 
-	// get Segment info
-	infoResp, err := node.mixCoord.GetSegmentInfo(ctx, &datapb.GetSegmentInfoRequest{
-		Base: commonpbutil.NewMsgBase(
-			commonpbutil.WithMsgType(commonpb.MsgType_SegmentInfo),
-			commonpbutil.WithSourceID(paramtable.GetNodeID()),
-		),
-		SegmentIDs:       getSegmentsByStatesResponse.Segments,
-		IncludeUnHealthy: lo.Contains(states, commonpb.SegmentState_Dropped),
-	})
-	if err != nil {
-		mlog.Warn(ctx, "GetPersistentSegmentInfo fail",
-			mlog.Err(err))
-		resp.Status = merr.Status(err)
-		return resp, nil
-	}
-	err = merr.Error(infoResp.GetStatus())
-	if err != nil {
-		resp.Status = merr.Status(err)
-		return resp, nil
-	}
-	mlog.Debug(ctx, "GetPersistentSegmentInfo",
-		mlog.Int("len(infos)", len(infoResp.Infos)),
-		mlog.Any("status", infoResp.Status))
-	persistentInfos := make([]*milvuspb.PersistentSegmentInfo, 0, len(infoResp.Infos))
-	for _, info := range infoResp.Infos {
-		// Segment state may have changed since GetSegmentsByStates selected its ID.
-		if !lo.Contains(states, info.GetState()) {
-			continue
-		}
-		persistentInfos = append(persistentInfos, &milvuspb.PersistentSegmentInfo{
-			SegmentID:      info.ID,
-			CollectionID:   info.CollectionID,
-			PartitionID:    info.PartitionID,
-			NumRows:        info.NumOfRows,
-			State:          info.State,
-			Level:          commonpb.SegmentLevel(info.Level),
-			IsSorted:       info.GetIsSorted(),
-			StorageVersion: info.GetStorageVersion(),
-			InsertChannel:  info.GetInsertChannel(),
-			CompactionFrom: info.GetCompactionFrom(),
+	resp.Infos = getSegmentsByStatesResponse.GetInfos()
+	if len(resp.Infos) == 0 && len(getSegmentsByStatesResponse.GetSegments()) > 0 {
+		// Fallback for a coordinator that returns IDs only.
+		infoResp, err := node.mixCoord.GetSegmentInfo(ctx, &datapb.GetSegmentInfoRequest{
+			Base: commonpbutil.NewMsgBase(
+				commonpbutil.WithMsgType(commonpb.MsgType_SegmentInfo),
+				commonpbutil.WithSourceID(paramtable.GetNodeID()),
+			),
+			SegmentIDs:       getSegmentsByStatesResponse.GetSegments(),
+			IncludeUnHealthy: lo.Contains(states, commonpb.SegmentState_Dropped),
 		})
+		if err != nil {
+			mlog.Warn(ctx, "GetPersistentSegmentInfo fail",
+				mlog.Err(err))
+			resp.Status = merr.Status(err)
+			return resp, nil
+		}
+		err = merr.Error(infoResp.GetStatus())
+		if err != nil {
+			resp.Status = merr.Status(err)
+			return resp, nil
+		}
+		resp.Infos = make([]*milvuspb.PersistentSegmentInfo, 0, len(infoResp.GetInfos()))
+		for _, info := range infoResp.GetInfos() {
+			// Segment state may have changed since the first lookup.
+			if lo.Contains(states, info.GetState()) {
+				resp.Infos = append(resp.Infos, segmentutil.ToPersistentSegmentInfo(info))
+			}
+		}
 	}
+	mlog.Debug(ctx, "GetPersistentSegmentInfo", mlog.Int("len(infos)", len(resp.Infos)))
 	metrics.ProxyReqLatency.WithLabelValues(strconv.FormatInt(paramtable.GetNodeID(), 10), method).Observe(float64(tr.ElapseSpan().Milliseconds()))
-	resp.Infos = persistentInfos
 	return resp, nil
 }
 
