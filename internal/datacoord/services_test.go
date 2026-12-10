@@ -6403,6 +6403,8 @@ func TestServer_BatchUpdateManifest(t *testing.T) {
 		assert.Error(t, merr.Error(resp))
 	})
 
+	// A cluster that is not the primary fails StartBroadcast with ErrNotPrimary.
+	// That error is returned before the segments are checked.
 	t.Run("start_broadcast_failed", func(t *testing.T) {
 		ctx := context.Background()
 
@@ -6416,24 +6418,37 @@ func TestServer_BatchUpdateManifest(t *testing.T) {
 
 		mockBroadcast := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(
 			func(ctx context.Context, keys ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
-				return nil, errors.New("failed to start broadcast")
+				return nil, broadcast.ErrNotPrimary
 			}).Build()
 		defer mockBroadcast.UnPatch()
 
+		m, err := meta.NewMemoryMeta(t)
+		require.NoError(t, err)
+		require.NoError(t, m.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID:            2,
+			CollectionID:  200,
+			PartitionID:   1,
+			InsertChannel: "ch",
+			State:         commonpb.SegmentState_Flushed,
+		})))
 		server := &Server{
+			ctx:    ctx,
+			meta:   m,
 			broker: mockBroker,
 		}
 		server.stateCode.Store(commonpb.StateCode_Healthy)
 
+		// Segment 2 is not in collection 100, so the segment check would reject it.
 		resp, err := server.BatchUpdateManifest(ctx, &datapb.BatchUpdateManifestRequest{
 			CollectionId: 100,
 			Items: []*datapb.BatchUpdateManifestItem{
-				{SegmentId: 1, ManifestVersion: 10},
+				{SegmentId: 2, ManifestVersion: 10},
 			},
 		})
 
 		assert.NoError(t, err)
-		assert.Error(t, merr.Error(resp))
+		assert.Contains(t, resp.GetReason(), broadcast.ErrNotPrimary.Error())
+		assert.False(t, errors.Is(merr.Error(resp), merr.ErrSegmentNotFound))
 	})
 
 	t.Run("broadcast_send_failed", func(t *testing.T) {
