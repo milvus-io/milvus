@@ -46,6 +46,16 @@ The response contains `service` and `mean_latency`. A null latency contributes t
 
 To paginate, supply `offset` together with `limit`, following the existing Query API. The Proxy reads `offset` only when it receives a limit. Omitting both requests every group when `proxy.http.queryDefaultLimit` is unset (the default). A deployment that configures a positive HTTP default applies that page size to REST requests that omit `limit`.
 
+The Go SDK accepts the same grouping and sort keys:
+
+```go
+option := milvusclient.NewQueryOption("logs").
+    WithGroupByFields("service").
+    WithOutputFields("service", "avg(latency_ms)").
+    WithOrderByFields("avg(latency_ms):desc:nulls_last").
+    WithLimit(20)
+```
+
 ## Design details
 
 The Proxy binds each grouped sort specification to a grouping key or a logical aggregate output. A projected alias resolves to the aggregate it names. The planner includes unprojected sort aggregates in the physical request and keeps a separate mapping for the client projection. Bind by both aggregate function and input column so that `sum(latency_ms)`, `count(latency_ms)`, and `avg(latency_ms)` can coexist.
@@ -60,9 +70,9 @@ Consider two shards and a request for the largest group:
 
 Each shard would discard B if it applied a local limit of one. For any ordering that references an aggregate, dispatch the ordinary grouped aggregation with every partial group eligible for merging. Suppress the user page bound and aggregate ordering in the segment, QueryNode and delegator execution plans. A streaming reducer must consume all upstream groups before emitting the first page by aggregate value. Existing intermediate group-count and memory limits continue to apply.
 
-At the Proxy, merge partial states by the complete group key and finalize the sort metrics. For example, a service with one 1,000 ms request on shard A and nine zero-latency requests on shard B has a global average of 100 ms. It ranks below a service averaging 200 ms. Comparing shard averages or sorting by an intermediate sum produces a different answer. The existing aggregate finalizers also determine sample/population variance and standard deviation before comparison.
+At the Proxy, merge partial states by the complete group key and finalize the sort metrics. For example, a service with one 1,000 ms request on shard A and nine zero-latency requests on shard B has a global average of 100 ms. It ranks below a service averaging 200 ms. Comparing shard averages or sorting by an intermediate sum produces a different answer. The existing aggregate finalizers also determine sample/population variance and standard deviation before comparison. For a fixed snapshot and execution layout, merge partials in a stable order before comparing order-sensitive floating-point metrics. For example, changing the order of the partial sums `1e16`, `1`, and `-1e16` can change the first page even when the data is unchanged. Changing segment boundaries, moving data between workers, or routing to a replica with a different layout can still change floating-point rounding.
 
-Apply the sort keys in request order, then apply offset and limit once. Return the requested output names and columns. The normal group limit and projected output-size checks apply. Group-key-only requests keep their existing execution path. The existing Query order strings and grouped aggregation protocol suffice for this final Proxy sort.
+Apply the sort keys in request order, then apply offset and limit once. Return the requested output names and columns. The final streaming reducer can hand its already merged group columns directly to the Proxy for finalization and sorting. This avoids splitting a materialized local result and rebuilding the same group table. Intermediate network streams keep their normal chunking. Measure the projected output after timestamp formatting so the byte quota accounts for its returned string or extracted components. Group-key-only requests keep their existing execution path. The existing Query order strings and grouped aggregation protocol suffice for this final Proxy sort.
 
 ## Test plan
 
