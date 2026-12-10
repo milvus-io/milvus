@@ -992,20 +992,22 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
                           double text_index_expansion) {
     AssertInfo(request.segments_size() == 1,
                "load plan estimate requires exactly one segment");
-    auto loading = request;
-    loading.set_final_only(false);
+    const auto& supplied_segment = request.segments(0);
+    proto::cgo::BatchLoadResourceRequest loading;
+    loading.set_mmap_vector_field(request.mmap_vector_field());
+    loading.set_mmap_scalar_field(request.mmap_scalar_field());
     // The diff already selected raw projections; do not re-derive skip rules
     // from the subset of indexes that happens to be replaced in this load.
     loading.set_prefer_field_data_when_index_has_raw_data(true);
-    auto* input = loading.mutable_segments(0);
+    auto* input = loading.add_segments();
+    input->set_storage_version(supplied_segment.storage_version());
+    input->set_external_collection(supplied_segment.external_collection());
     input->set_has_manifest(target.HasManifestPath());
-    if (input->external_lazy_load() &&
-        !ExternalLazyEstimateMatchesPlan(input->schema(), *fields)) {
-        input->set_external_lazy_load(false);
-    }
+    input->set_external_lazy_load(
+        supplied_segment.external_lazy_load() &&
+        ExternalLazyEstimateMatchesPlan(supplied_segment.schema(), *fields));
     // Use the captured layout, not a later Go collection schema snapshot.
     auto* schema = input->mutable_schema();
-    schema->Clear();
     schema->mutable_fields()->Reserve(fields->get_field_ids().size());
     for (const auto id : fields->get_field_ids()) {
         auto* field = schema->add_fields();
@@ -1018,8 +1020,6 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
             setting->set_value(mmap ? "true" : "false");
         }
     }
-    input->clear_indexes();
-    input->clear_fields();
     auto add_indexes = [&](const auto& indexes) {
         for (const auto& [id, entries] : indexes) {
             for (const auto& index : entries) {
@@ -1058,7 +1058,7 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
 
     // Column-group sizes remain metadata estimates. Charge the entire group
     // for each selected projection when per-field sizes are unavailable.
-    const auto& supplied = request.segments(0).fields();
+    const auto& supplied = supplied_segment.fields();
     std::unordered_map<int64_t, const proto::segcore::FieldBinlog*>
         groups_by_id;
     if (!diff.column_groups_to_load.empty() ||
@@ -1369,10 +1369,9 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
     }
     if (deferred_metadata_bytes != 0) {
         // Field names/type parameters are copied into lazy translator contexts.
-        deferred_metadata_bytes =
-            SaturatingAdd(deferred_metadata_bytes,
-                          SaturatingMultiply(
-                              request.segments(0).schema().ByteSizeLong(), 2u));
+        deferred_metadata_bytes = SaturatingAdd(
+            deferred_metadata_bytes,
+            SaturatingMultiply(supplied_segment.schema().ByteSizeLong(), 2u));
         profile.added_memory_bytes =
             SaturatingAdd(profile.added_memory_bytes, deferred_metadata_bytes);
         profile.profile.memory_base =
@@ -1380,7 +1379,7 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
         result.max_memory_bytes =
             SaturatingAdd(result.max_memory_bytes, deferred_metadata_bytes);
     }
-    EstimateTextIndexActions(request.segments(0),
+    EstimateTextIndexActions(supplied_segment,
                              target.GetNumOfRows(),
                              diff,
                              *fields,
