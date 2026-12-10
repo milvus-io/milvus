@@ -3830,6 +3830,7 @@ type queryNodeConfig struct {
 	RequeryPoolConcurrency       ParamItem `refreshable:"false"`
 	MaxQueueWaitRatio            ParamItem `refreshable:"true"`
 	MaxQueueWait                 ParamItem `refreshable:"true"`
+	QueueWaitSustainWindow       ParamItem `refreshable:"true"`
 	MaxReadConcurrency           ParamItem `refreshable:"true"`
 	MaxGpuReadConcurrency        ParamItem `refreshable:"false"`
 	MaxGroupNQ                   ParamItem `refreshable:"true"`
@@ -4898,7 +4899,7 @@ Max read concurrency must greater than or equal to 1, and less than or equal to 
 		Doc: `The share of the time a read task has left when it is queued that it may wait in the queue.
 A task that would wait longer is refused as too many requests when it is queued, so that the Proxy can turn to another replica.
 Once let in, a task runs even if it waits past this limit; it is dropped only after waiting four times the limit.
-Without another eligible replica, a refusal is returned to the caller. Delete-by-expression is exempt from this wait limit; queue capacity and deadlines still apply.
+Without another eligible replica, a refusal is returned to the caller. Tasks labeled DeleteQueryLabel or ReQueryLabel are exempt from this wait limit; queue capacity and deadlines still apply.
 0 disables the limit: a task waits until it is executed or its deadline passes.`,
 		Export: true,
 	}
@@ -4912,6 +4913,16 @@ Without another eligible replica, a refusal is returned to the caller. Delete-by
 		Export:       true,
 	}
 	p.MaxQueueWait.Init(base.mgr)
+
+	p.QueueWaitSustainWindow = ParamItem{
+		Key:          "queryNode.scheduler.queueWaitSustainWindow",
+		Version:      "2.6.28",
+		DefaultValue: "100ms",
+		Doc:          "How long the queue wait must stay above half of a read task's queue wait limit before the task is refused when it is queued. Admission judges by the shortest wait seen over this trailing window and the wait of the task at the head of the queue, so that a short burst that drains quickly does not refuse healthy requests. 0 judges by the wait of the task at the head of the queue alone. It supports duration strings such as 50ms and 100ms. A bare number is interpreted as milliseconds.",
+		Formatter:    formatDurationWithMillisecondFallback,
+		Export:       true,
+	}
+	p.QueueWaitSustainWindow.Init(base.mgr)
 
 	p.MaxGroupNQ = ParamItem{
 		Key:          "queryNode.grouping.maxNQ",

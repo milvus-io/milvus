@@ -21,6 +21,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus-proto/go-api/v2/commonpb"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/querynodev2/tasks"
 	"github.com/milvus-io/milvus/internal/util/searchutil/scheduler"
@@ -28,6 +29,8 @@ import (
 	"github.com/milvus-io/milvus/pkg/v2/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v2/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v2/util/contextutil"
+	"github.com/milvus-io/milvus/pkg/v2/util/lifetime"
+	"github.com/milvus-io/milvus/pkg/v2/util/merr"
 	"github.com/milvus-io/milvus/pkg/v2/util/paramtable"
 )
 
@@ -49,9 +52,9 @@ func (s *queueLabelScheduler) Add(task scheduler.Task) error {
 	return nil
 }
 
-func TestQueryStreamPreservesDeleteQueueLabel(t *testing.T) {
+func TestQueryStreamPreservesQueueLabel(t *testing.T) {
 	paramtable.Init()
-	for _, label := range []string{metrics.DeleteQueryLabel, metrics.QueryLabel, ""} {
+	for _, label := range []string{metrics.DeleteQueryLabel, metrics.ReQueryLabel, metrics.QueryLabel, ""} {
 		t.Run(label, func(t *testing.T) {
 			capture := &queueLabelScheduler{}
 			node := &QueryNode{manager: &segments.Manager{Collection: queueLabelCollections{}}, scheduler: capture}
@@ -60,6 +63,32 @@ func TestQueryStreamPreservesDeleteQueueLabel(t *testing.T) {
 			}, nil)
 			require.ErrorIs(t, err, context.Canceled)
 			require.IsType(t, &tasks.QueryStreamTask{}, capture.task)
+			want := label
+			if want == "" {
+				want = metrics.QueryLabel
+			}
+			require.Equal(t, want, contextutil.GetQueryLabel(capture.task.Context()))
+		})
+	}
+}
+
+func TestQuerySegmentsPreservesQueueLabel(t *testing.T) {
+	paramtable.Init()
+	for _, label := range []string{metrics.DeleteQueryLabel, metrics.ReQueryLabel, metrics.QueryLabel, ""} {
+		t.Run(label, func(t *testing.T) {
+			capture := &queueLabelScheduler{}
+			node := &QueryNode{
+				lifetime:  lifetime.NewLifetime(commonpb.StateCode_Healthy),
+				manager:   &segments.Manager{Collection: queueLabelCollections{}},
+				scheduler: capture,
+			}
+			resp, err := node.QuerySegments(t.Context(), &querypb.QueryRequest{
+				DmlChannels: []string{"ch"},
+				Req:         &internalpb.RetrieveRequest{Base: &commonpb.MsgBase{}, CollectionID: 1, QueryLabel: label},
+			})
+			require.NoError(t, err)
+			require.ErrorIs(t, merr.Error(resp.GetStatus()), context.Canceled)
+			require.IsType(t, &tasks.QueryTask{}, capture.task)
 			want := label
 			if want == "" {
 				want = metrics.QueryLabel
