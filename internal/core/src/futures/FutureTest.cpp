@@ -46,6 +46,47 @@
 
 using namespace milvus::futures;
 
+TEST(Futures, ExecutePriorityOrdersQueuedProducers) {
+    std::vector<int> order;
+    std::promise<void> started;
+    std::promise<void> unblock;
+    auto gate = unblock.get_future().share();
+    folly::CPUThreadPoolExecutor executor(
+        1, folly::CPUThreadPoolExecutor::makeDefaultPriorityQueue(3));
+    executor.add([&] {
+        started.set_value();
+        gate.wait();
+    });
+    auto release = folly::makeGuard([&] { unblock.set_value(); });
+    ASSERT_EQ(started.get_future().wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+
+    std::vector<std::unique_ptr<Future<int>>> tasks;
+    // Keep the worker occupied until all three priorities are queued.
+    for (const auto priority : {ExecutePriority::LOW,
+                                ExecutePriority::NORMAL,
+                                ExecutePriority::HIGH}) {
+        tasks.push_back(Future<int>::async(
+            &executor, priority, [&, priority](folly::CancellationToken) {
+                order.push_back(priority);
+                return new int(priority);
+            }));
+    }
+    unblock.set_value();
+    release.dismiss();
+    executor.join();
+    EXPECT_EQ(order,
+              (std::vector<int>{ExecutePriority::HIGH,
+                                ExecutePriority::NORMAL,
+                                ExecutePriority::LOW}));
+    for (const auto& task : tasks) {
+        auto [value, status] = task->leakyGet();
+        EXPECT_EQ(status.error_code, 0);
+        delete static_cast<int*>(value);
+        free(const_cast<char*>(status.error_msg));
+    }
+}
+
 TEST(Futures, JsonStatsBuildExecutor) {
     auto* executor = getJsonStatsBuildExecutor();
 

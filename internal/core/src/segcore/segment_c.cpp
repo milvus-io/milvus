@@ -380,7 +380,7 @@ AsyncPrepareSegmentLoadPlan(CSegmentInterface c_segment,
     }
     auto future = milvus::futures::Future<Plan>::async(
         milvus::futures::getLoadCPUExecutor(),
-        milvus::futures::ExecutePriority::NORMAL,
+        milvus::futures::ExecutePriority::HIGH,
         [c_segment,
          info = std::move(info),
          fields = std::move(fields),

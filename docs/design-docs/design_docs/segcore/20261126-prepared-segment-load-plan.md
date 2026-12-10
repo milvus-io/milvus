@@ -164,6 +164,8 @@ Cancellation uses the existing CFuture/OpContext mechanism. The native operation
 
 Prepare may read a fixed-version manifest and the field membership directory of legacy V2 column groups. It does not read field values or index payloads, construct runtime readers or indexes, or perform warmup.
 
+Native preparation is queued at HIGH priority on the existing load CPU executor; plan execution and legacy loading remain NORMAL. The priority aliases use Folly HI_PRI/MID_PRI/LO_PRI directly. This orders pending producers only: it does not preempt running loads or isolate preparation metadata I/O from the shared workers.
+
 `LoadPlanningMetadata()` explicitly indicates that metadata I/O may occur. `GetColumnGroups()` only accesses the prepared cache. Query threads do not trigger implicit reads of published metadata.
 
 A lazy projection in LoadDiff alone is not a guarantee of deferred payload reads. Preparation resolves effective warmup using the same helper as execution and records exact internal V3 projections that can defer payload reads. Execution preserves those decisions across warmup, lazy-load, and local-format configuration changes; subsequent queries materialize the lazy column with warmup disabled.
