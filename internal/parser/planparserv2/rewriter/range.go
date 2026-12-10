@@ -3,9 +3,12 @@ package rewriter
 import (
 	"fmt"
 	"math"
+	"slices"
+	"sort"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 type bound struct {
@@ -524,7 +527,8 @@ func cmpGeneric(dt schemapb.DataType, a, b *planpb.GenericValue) int {
 }
 
 // combineAndBinaryRanges merges BinaryRangeExpr nodes with AND semantics (intersection).
-// Also handles mixing BinaryRangeExpr with UnaryRangeExpr.
+// Also handles unary bounds and treats an equality on a supported scalar column
+// as a closed interval with the same lower and upper point.
 func (v *visitor) combineAndBinaryRanges(parts []*planpb.Expr) []*planpb.Expr {
 	type interval struct {
 		lower         *planpb.GenericValue
@@ -538,6 +542,8 @@ func (v *visitor) combineAndBinaryRanges(parts []*planpb.Expr) []*planpb.Expr {
 		col       *planpb.ColumnInfo
 		effDt     schemapb.DataType
 		intervals []interval
+		equality  *planpb.Expr
+		hasRange  bool
 	}
 	groups := map[string]*group{}
 	others := []int{}
@@ -569,15 +575,17 @@ func (v *visitor) combineAndBinaryRanges(parts []*planpb.Expr) []*planpb.Expr {
 				exprIndex:     idx,
 				isBinaryRange: true,
 			})
+			g.hasRange = true
 			continue
 		}
 
-		// Try UnaryRangeExpr (range ops only)
+		// Try a unary bound or supported equality.
 		if ure := e.GetUnaryRangeExpr(); ure != nil {
 			op := ure.GetOp()
-			if op == planpb.OpType_GreaterThan || op == planpb.OpType_GreaterEqual ||
+			col := ure.GetColumnInfo()
+			isEquality := op == planpb.OpType_Equal && supportsSetAndPointRangeRewrite(col)
+			if isEquality || op == planpb.OpType_GreaterThan || op == planpb.OpType_GreaterEqual ||
 				op == planpb.OpType_LessThan || op == planpb.OpType_LessEqual {
-				col := ure.GetColumnInfo()
 				if col == nil {
 					others = append(others, idx)
 					continue
@@ -601,6 +609,20 @@ func (v *visitor) combineAndBinaryRanges(parts []*planpb.Expr) []*planpb.Expr {
 					g = &group{col: col, effDt: effDt}
 					groups[key] = g
 				}
+				if isEquality {
+					g.equality = e
+					// Keep the original position if this point cannot be merged.
+					others = append(others, idx)
+					g.intervals = append(g.intervals, interval{
+						lower:     ure.GetValue(),
+						lowerInc:  true,
+						upper:     ure.GetValue(),
+						upperInc:  true,
+						exprIndex: idx,
+					})
+					continue
+				}
+				g.hasRange = true
 				isLower := op == planpb.OpType_GreaterThan || op == planpb.OpType_GreaterEqual
 				inc := op == planpb.OpType_GreaterEqual || op == planpb.OpType_LessEqual
 				if isLower {
@@ -631,13 +653,12 @@ func (v *visitor) combineAndBinaryRanges(parts []*planpb.Expr) []*planpb.Expr {
 	}
 
 	used := make([]bool, len(parts))
-	out := make([]*planpb.Expr, 0, len(parts))
-	for _, idx := range others {
-		out = append(out, parts[idx])
-		used[idx] = true
-	}
+	var merged []*planpb.Expr
 
 	for _, g := range groups {
+		if g.effDt == schemapb.DataType_VarChar && !g.hasRange {
+			continue
+		}
 		if len(g.intervals) == 0 {
 			continue
 		}
@@ -699,7 +720,7 @@ func (v *visitor) combineAndBinaryRanges(parts []*planpb.Expr) []*planpb.Expr {
 				for _, iv := range g.intervals {
 					used[iv.exprIndex] = true
 				}
-				out = append(out, newAlwaysFalseExpr())
+				merged = append(merged, newAlwaysFalseExpr())
 				continue
 			}
 		}
@@ -710,24 +731,33 @@ func (v *visitor) combineAndBinaryRanges(parts []*planpb.Expr) []*planpb.Expr {
 		}
 
 		// Emit the merged interval
-		if finalLower != nil && finalUpper != nil {
-			out = append(out, newBinaryRangeExpr(g.col, finalLowerInc, finalUpperInc, finalLower, finalUpper))
+		if g.equality != nil {
+			merged = append(merged, g.equality)
+		} else if finalLower != nil && finalUpper != nil {
+			merged = append(merged, newBinaryRangeExpr(g.col, finalLowerInc, finalUpperInc, finalLower, finalUpper))
 		} else if finalLower != nil {
 			op := planpb.OpType_GreaterThan
 			if finalLowerInc {
 				op = planpb.OpType_GreaterEqual
 			}
-			out = append(out, newUnaryRangeExpr(g.col, op, finalLower))
+			merged = append(merged, newUnaryRangeExpr(g.col, op, finalLower))
 		} else if finalUpper != nil {
 			op := planpb.OpType_LessThan
 			if finalUpperInc {
 				op = planpb.OpType_LessEqual
 			}
-			out = append(out, newUnaryRangeExpr(g.col, op, finalUpper))
+			merged = append(merged, newUnaryRangeExpr(g.col, op, finalUpper))
 		}
 	}
 
-	// Add unused parts
+	out := make([]*planpb.Expr, 0, len(parts))
+	for _, idx := range others {
+		if !used[idx] {
+			out = append(out, parts[idx])
+			used[idx] = true
+		}
+	}
+	out = append(out, merged...)
 	for i := range parts {
 		if !used[i] {
 			out = append(out, parts[i])
@@ -735,6 +765,173 @@ func (v *visitor) combineAndBinaryRanges(parts []*planpb.Expr) []*planpb.Expr {
 	}
 
 	return out
+}
+
+// combineOrPointRanges unions equality points with connected ranges on
+// the same ordinary column. The legacy range-only rules run separately.
+func combineOrPointRanges(parts []*planpb.Expr) []*planpb.Expr {
+	type interval struct {
+		lower, upper       *planpb.GenericValue
+		lowerInc, upperInc bool
+		index              int
+		point              bool
+	}
+	type group struct {
+		col       *planpb.ColumnInfo
+		intervals []interval
+	}
+	type column struct {
+		id       int64
+		dataType schemapb.DataType
+	}
+	groups := map[column]*group{}
+	for _, part := range parts {
+		point := part.GetUnaryRangeExpr()
+		col := point.GetColumnInfo()
+		if point.GetOp() != planpb.OpType_Equal || !supportsSetAndPointRangeRewrite(col) || !valueMatchesType(col.GetDataType(), point.GetValue()) {
+			continue
+		}
+		key := column{col.GetFieldId(), col.GetDataType()}
+		if groups[key] == nil {
+			groups[key] = &group{col: col}
+		}
+	}
+	if len(groups) == 0 {
+		return parts
+	}
+	hasRange := false
+	for i, part := range parts {
+		iv := interval{index: i}
+		var col *planpb.ColumnInfo
+		if rng := part.GetBinaryRangeExpr(); rng != nil {
+			col = rng.GetColumnInfo()
+			iv.lower, iv.upper = rng.GetLowerValue(), rng.GetUpperValue()
+			iv.lowerInc, iv.upperInc = rng.GetLowerInclusive(), rng.GetUpperInclusive()
+			if !supportsSetAndPointRangeRewrite(col) || !valueMatchesType(col.GetDataType(), iv.lower) || !valueMatchesType(col.GetDataType(), iv.upper) {
+				continue
+			}
+			c := cmpGeneric(col.GetDataType(), iv.lower, iv.upper)
+			if c > 0 || (c == 0 && (!iv.lowerInc || !iv.upperInc)) {
+				continue
+			}
+		} else {
+			rng := part.GetUnaryRangeExpr()
+			switch rng.GetOp() {
+			case planpb.OpType_GreaterThan, planpb.OpType_GreaterEqual:
+				iv.lower, iv.lowerInc = rng.GetValue(), rng.GetOp() == planpb.OpType_GreaterEqual
+			case planpb.OpType_LessThan, planpb.OpType_LessEqual:
+				iv.upper, iv.upperInc = rng.GetValue(), rng.GetOp() == planpb.OpType_LessEqual
+			default:
+				continue
+			}
+			col = rng.GetColumnInfo()
+			if !supportsSetAndPointRangeRewrite(col) || !valueMatchesType(col.GetDataType(), rng.GetValue()) {
+				continue
+			}
+		}
+		if g := groups[column{col.GetFieldId(), col.GetDataType()}]; g != nil {
+			g.intervals = append(g.intervals, iv)
+			hasRange = true
+		}
+	}
+	if !hasRange {
+		return parts
+	}
+	for i, part := range parts {
+		point := part.GetUnaryRangeExpr()
+		col := point.GetColumnInfo()
+		if point.GetOp() != planpb.OpType_Equal || !supportsSetAndPointRangeRewrite(col) || !valueMatchesType(col.GetDataType(), point.GetValue()) {
+			continue
+		}
+		if g := groups[column{col.GetFieldId(), col.GetDataType()}]; g != nil && len(g.intervals) > 0 {
+			value := point.GetValue()
+			g.intervals = append(g.intervals, interval{
+				lower: value, upper: value, lowerInc: true, upperInc: true, index: i, point: true,
+			})
+		}
+	}
+
+	var out []*planpb.Expr
+	for _, g := range groups {
+		if len(g.intervals) < 2 {
+			continue
+		}
+		dt := g.col.GetDataType()
+		integer := typeutil.IsIntegerType(dt)
+		sort.Slice(g.intervals, func(i, j int) bool {
+			left, right := g.intervals[i], g.intervals[j]
+			if left.lower == nil || right.lower == nil {
+				return left.lower == nil && right.lower != nil
+			}
+			c := cmpGeneric(dt, left.lower, right.lower)
+			return c < 0 || (c == 0 && left.lowerInc && !right.lowerInc)
+		})
+		for end := 0; end < len(g.intervals); {
+			start := end
+			merged := g.intervals[start]
+			anchor, hasPoint, hasRange := merged.index, merged.point, !merged.point
+			for end++; end < len(g.intervals); end++ {
+				iv := g.intervals[end]
+				if merged.upper != nil && iv.lower != nil {
+					c := cmpGeneric(dt, merged.upper, iv.lower)
+					upper := merged.upper.GetInt64Val()
+					adjacent := integer && merged.upperInc && iv.lowerInc &&
+						upper != math.MaxInt64 && upper+1 == iv.lower.GetInt64Val()
+					if (c < 0 && !adjacent) || (c == 0 && !merged.upperInc && !iv.lowerInc) {
+						break
+					}
+				}
+				if merged.upper != nil {
+					if iv.upper == nil {
+						merged.upper, merged.upperInc = nil, false
+					} else if c := cmpGeneric(dt, merged.upper, iv.upper); c < 0 {
+						merged.upper, merged.upperInc = iv.upper, iv.upperInc
+					} else if c == 0 {
+						merged.upperInc = merged.upperInc || iv.upperInc
+					}
+				}
+				anchor = min(anchor, iv.index)
+				hasPoint = hasPoint || iv.point
+				hasRange = hasRange || !iv.point
+			}
+			if !hasPoint || !hasRange {
+				continue
+			}
+			var replacement *planpb.Expr
+			switch {
+			case merged.lower != nil && merged.upper != nil:
+				replacement = newBinaryRangeExpr(g.col, merged.lowerInc, merged.upperInc, merged.lower, merged.upper)
+			case merged.lower != nil:
+				op := planpb.OpType_GreaterThan
+				if merged.lowerInc {
+					op = planpb.OpType_GreaterEqual
+				}
+				replacement = newUnaryRangeExpr(g.col, op, merged.lower)
+			case merged.upper != nil:
+				op := planpb.OpType_LessThan
+				if merged.upperInc {
+					op = planpb.OpType_LessEqual
+				}
+				replacement = newUnaryRangeExpr(g.col, op, merged.upper)
+			default:
+				if !canFoldPredicateToBoolConstant(g.col) {
+					continue
+				}
+				return []*planpb.Expr{newAlwaysTrueExpr()}
+			}
+			if out == nil {
+				out = slices.Clone(parts)
+			}
+			for _, iv := range g.intervals[start:end] {
+				out[iv.index] = nil
+			}
+			out[anchor] = replacement
+		}
+	}
+	if out == nil {
+		return parts
+	}
+	return slices.DeleteFunc(out, func(e *planpb.Expr) bool { return e == nil })
 }
 
 // combineOrBinaryRanges merges BinaryRangeExpr nodes with OR semantics (union if overlapping/adjacent).
