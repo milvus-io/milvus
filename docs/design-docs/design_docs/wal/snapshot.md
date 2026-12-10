@@ -51,52 +51,38 @@ GC acquires these existing DDL keys through the common
 [Broadcaster resource locker](broadcast_gc_assertion.md). The unfinished Task
 reserves its keys before capture starts, independently of individual shard ACKs.
 
-For each `(SnapshotID, VChannel)`, DataCoord returns `SnapshotShardCapture` with
-collection identity, local cut, source identity and immutable metadata path.
-Broadcaster stores it as `AckedCheckpoint.ack_once_meta` (protobuf Any), atomically
-with that shard's ACK in the same BroadcastTask KV. There is no independent
-capture catalog or capture recovery index. Only small identity/path metadata is
-stored in the Task; the descriptions themselves retain the existing object
-storage format.
+For each business VChannel, Broadcaster synchronously reconciles DataCoord's
+loadable projection and pins the resulting collection DataVersion. AckOnce takes
+one SegmentMeta snapshot for both loadable base selection and active L0 selection.
+It checks the selected segment IDs, manifest revisions and transform cursors against
+the pinned shard. A mismatch returns ErrServiceNotReady and releases the tentative
+pin. Retry reconciles again. Once Restore has published the collection, capture
+keeps pre-cut L0 segments with deltalogs whose effective start precedes the cut.
+When the shard coverage A and DML position are known, their effective end must
+exceed A. Sorted unique L0 IDs and the local DataVersion commit with the ACK.
 
-While the suffix Flush barrier is held, DataCoord captures a coherent sealed
-metadata frontier for that shard, including L0, and writes immutable snapshot
-descriptors using the existing Snapshot storage format. Shard descriptors do not
-sample mutable collection schema, partition or index definitions. The recipe names exact
-binlog/deltalog/manifest/index resources. It does not use a sampled latest
-collection DataVersion to infer the cut: local versions describe publication
-order, and may never have represented the required isolated prefix without a
-barrier. A direct coherent shard projection is the Snapshot-specific view.
+Pure StorageV3 shards use no capture objects. For a shard containing unversioned
+bases, AckOnce holds their index task slots and definitions stable across the
+SegmentMeta read. It writes their frozen file descriptions under the private
+capture path. This preserves the deltalogs visible before suffix Flush resumes.
 
-Normal compaction may change physical layout while the suffix is blocked. Its
-atomic metadata publication must leave a complete frontier: original inputs
-with their L0, or their replacement bases/deltas. Selection takes one metadata
-snapshot; descriptors and GC protection keep that frontier usable even after
-later compaction. Required-resource failures must not become successful empty
-captures. Future changes to L0 publication must preserve this invariant.
-
-AckOnce writes description objects first and returns its recipe. Broadcaster
-prepares the result and ACK together, persists the complete Task, then returns
-success. An uncertain save retains the prepared result for retries. After
-restart, a committed ACK necessarily includes its Any, so replay reuses that
-recipe without capturing a newer projection. An uncommitted attempt may be
-repeated while its WAL barrier and Task assertion remain active; descriptions
-from failed attempts are cleaned with the private SnapshotID prefix at completion.
-This is not a transaction between object storage and KV, nor a generic
-exactly-once guarantee for callback side effects.
+**Known limitation (#56601, Summary L0 Materializer).** Mix compaction may retire a parent
+while its replacement is awaiting index completion. Ordinary L0 compaction can
+apply a pre-cut delete to that replacement and retire the input L0. The loadable
+projection can still select the old parent with an unchanged manifest and cursor.
+Capture accepts that parent without waiting for the index. Restoring this snapshot
+can therefore expose a deleted row.
 
 ## Final callback and recovery
 
-The all-ACK callback verifies that every expected shard has a frozen recipe at
-the exact local broadcast cut. It reads those descriptors and produces the
-final Snapshot. Under global callback order it fills the collection schema,
-active partitions and index definitions, after earlier collection DDL and before
-later conflicting callbacks. Dropping partition tombstones are excluded. It never
-rescans live SegmentMeta or falls back to Latest().
-After final Snapshot metadata and GC references are installed, private capture
-descriptors can be cleaned. The assertion is released only after the Task is
-durably TOMBSTONE. Before that handoff resources remain protected indefinitely
-through transient failures; timeouts do not fabricate successful completion.
+AckAll reads each pinned shard at its own exact version. A frozen parent or L0
+can already be Dropped. A missing segment is an integrity failure. If a V3
+manifest advanced, resolve indexes and BuildIDs from the old manifest revision.
+For an unchanged revision use the catalog index summaries. Merge the frozen
+unversioned descriptions and L0 deltalogs, then populate the collection metadata
+in global callback order. Publish the snapshot and its durable references before
+removing private descriptors. Historical BARRIER captures containing a metadata
+path and no DataVersion retain their original whole-shard descriptor semantics.
 
 WAL replay rebuilds unacknowledged Flush barriers. Task ACK metadata and resource reservations are recovered
 before resource GC admission. Replay after a lost ACK reuses the frozen recipe;
