@@ -24,12 +24,16 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
+
+	"github.com/cockroachdb/errors"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -159,6 +163,13 @@ const (
 	VllmTruncateParamName string = "truncate_prompt_tokens"
 
 	TeiTruncateParamName string = "truncate"
+
+	// CredentialEndpointsConfKey is the provider configuration item (milvus.yaml)
+	// that lists the endpoints a function may use with a credential configured on
+	// the server, for providers whose endpoint is set in the function params.
+	// Only the endpoint the function calls is checked, not redirect targets.
+	// #nosec G101 -- configuration key name, not a credential.
+	CredentialEndpointsConfKey string = "credential_endpoints"
 )
 
 // zilliz
@@ -218,6 +229,88 @@ func ParseAKAndURL(credentials *credentials.Credentials, params []*commonpb.KeyV
 	}
 
 	return apiKey, url, nil
+}
+
+// ParseAKForEndpoint resolves the API key like ParseAKAndURL, for a provider
+// whose requests go to endpoint, an address taken from the function params.
+// The key is a named credential or the provider credential (both configured on
+// the server), an environment variable of the server, or an integration ID
+// taken from the function params and combined with the cluster ID and database
+// name. A key is returned only when endpoint is listed in the provider's
+// credential_endpoints configuration; otherwise the function is rejected.
+// Without a key nothing is checked. Only endpoint itself is checked: the HTTP
+// client still follows redirects that a listed endpoint returns. confPrefix is
+// the provider's configuration key, such as function.rerank.model.providers.tei,
+// used in the error message.
+func ParseAKForEndpoint(credentials *credentials.Credentials, params []*commonpb.KeyValuePair, confParams map[string]string, apiKeyEnv string, extraInfo *ModelExtraInfo, endpoint string, confPrefix string) (string, error) {
+	apiKey, _, err := ParseAKAndURL(credentials, params, confParams, apiKeyEnv, extraInfo)
+	if err != nil {
+		return "", err
+	}
+	if apiKey == "" {
+		return "", nil
+	}
+	if _, err := NewBaseURL(endpoint); err != nil {
+		if errors.Is(err, merr.ErrParameterInvalid) {
+			return "", err
+		}
+		// NewBaseURL returns url.Parse errors untyped; the endpoint comes from
+		// the function params, so report them as an invalid parameter.
+		return "", merr.WrapErrParameterInvalidErr(err, "invalid endpoint [%s]", endpoint)
+	}
+	if !IsEndpointListed(endpoint, confParams[CredentialEndpointsConfKey]) {
+		return "", merr.WrapErrParameterInvalidMsg("endpoint [%s] is not listed in %s.%s; a function can use a credential configured on the server only with an endpoint listed there", endpoint, confPrefix, CredentialEndpointsConfKey)
+	}
+	return apiKey, nil
+}
+
+// IsEndpointListed reports whether endpoint has the same scheme, host and port
+// as one of the comma-separated endpoints in listed. Paths are not compared:
+// the model clients replace the endpoint path with the API path. Host names
+// must be ASCII (use the punycode form): Unicode case mapping could make a
+// different host compare equal, while the HTTP client dials its IDNA form.
+func IsEndpointListed(endpoint string, listed string) bool {
+	target, ok := endpointOrigin(endpoint)
+	if !ok {
+		return false
+	}
+	for _, entry := range strings.Split(listed, ",") {
+		if origin, ok := endpointOrigin(strings.TrimSpace(entry)); ok && origin == target {
+			return true
+		}
+	}
+	return false
+}
+
+// endpointOrigin returns endpoint as scheme://host:port, with the default
+// port filled in, or false if endpoint is not an http(s) URL with an ASCII host.
+// IPv6 zones are rejected: lowercasing the host would also fold the zone, and
+// zone names are case sensitive.
+func endpointOrigin(endpoint string) (string, bool) {
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Hostname() == "" {
+		return "", false
+	}
+	for _, c := range []byte(u.Hostname()) {
+		if c >= utf8.RuneSelf || c == '%' {
+			return "", false
+		}
+	}
+	scheme := strings.ToLower(u.Scheme)
+	port := u.Port()
+	switch scheme {
+	case "http":
+		if port == "" {
+			port = "80"
+		}
+	case "https":
+		if port == "" {
+			port = "443"
+		}
+	default:
+		return "", false
+	}
+	return scheme + "://" + net.JoinHostPort(strings.ToLower(u.Hostname()), port), true
 }
 
 func ParseAndCheckFieldDim(dimStr string, fieldDim int64, fieldName string) (int64, error) {
