@@ -3,15 +3,16 @@ use std::ffi::c_char;
 use libc::c_void;
 use tantivy::tokenizer::{BoxTokenStream, TextAnalyzer, Token};
 
-use crate::string_c::c_str_to_str;
 use crate::{
-    string_c::create_string,
-    util::{create_binding, free_binding},
+    array::RustResult,
+    util::{create_binding, free_binding, input_text},
 };
 
 #[repr(C)]
 pub struct TantivyToken {
+    /// Borrowed until the token stream advances or is freed.
     pub token: *const c_char,
+    pub token_len: usize,
     pub start_offset: i64,
     pub end_offset: i64,
     pub position: i64,
@@ -21,7 +22,8 @@ pub struct TantivyToken {
 impl TantivyToken {
     pub fn from_token(token: &Token) -> Self {
         TantivyToken {
-            token: create_string(&token.text),
+            token: token.text.as_ptr().cast(),
+            token_len: token.text.len(),
             start_offset: token.offset_from as i64,
             end_offset: token.offset_to as i64,
             position: token.position as i64,
@@ -35,10 +37,14 @@ impl TantivyToken {
 pub extern "C" fn tantivy_create_token_stream(
     tokenizer: *mut c_void,
     text: *const c_char,
-) -> *mut c_void {
+    text_len: usize,
+) -> RustResult {
     let analyzer = tokenizer as *mut TextAnalyzer;
-    let token_stream = unsafe { (*analyzer).token_stream(c_str_to_str(text)) };
-    create_binding(token_stream)
+    unsafe {
+        input_text(text, text_len)
+            .map(|text| create_binding((*analyzer).token_stream(text)))
+            .into()
+    }
 }
 
 #[no_mangle]
@@ -52,18 +58,8 @@ pub extern "C" fn tantivy_token_stream_advance(token_stream: *mut c_void) -> boo
     unsafe { (*real).advance() }
 }
 
-// Note: the returned token should be released by calling `free_string` after use.
 #[no_mangle]
-pub extern "C" fn tantivy_token_stream_get_token(token_stream: *mut c_void) -> *const c_char {
-    let real = token_stream as *mut BoxTokenStream<'_>;
-    let token = unsafe { (*real).token().text.as_str() };
-    create_string(token)
-}
-
-#[no_mangle]
-pub extern "C" fn tantivy_token_stream_get_detailed_token(
-    token_stream: *mut c_void,
-) -> TantivyToken {
+pub extern "C" fn tantivy_token_stream_get_token_view(token_stream: *mut c_void) -> TantivyToken {
     let real = token_stream as *mut BoxTokenStream<'_>;
     TantivyToken::from_token(unsafe { (*real).token() })
 }
