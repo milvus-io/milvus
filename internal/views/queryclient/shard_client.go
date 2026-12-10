@@ -230,6 +230,11 @@ func (s *shardViewQueryClient) Search(ctx context.Context, req *ShardSearchReque
 			if err != nil {
 				return err
 			}
+			if req.Req.GetCollectSearchReadUsage() && merr.Ok(resp.GetLegacyResults().GetStatus()) {
+				if err := stage.mergeReadUsage(node, resp.GetLegacyResults()); err != nil {
+					return err
+				}
+			}
 			stage.mergeFeatures(node, resp)
 			return req.Reducer.Add(shardID, resp)
 		},
@@ -479,7 +484,7 @@ func (s *shardViewQueryClient) Query(ctx context.Context, req *ShardQueryRequest
 			if err != nil {
 				return err
 			}
-			if isEmptySuccessfulQueryResponse(resp) {
+			if !req.Req.GetCollectQueryReadUsage() && isEmptySuccessfulQueryResponse(resp) {
 				return nil
 			}
 			return req.Reducer.Add(shardID, resp)
@@ -914,9 +919,13 @@ func (s *shardViewQueryClient) executeReplica(ctx context.Context, targetShardID
 	shardID := qviews.FromProtoShardID(plan.ShardId)
 	workNodes := workNodesFromPlan(plan)
 	retained := &ShardPlan{
-		walReplica: source,
-		ShardID:    shardID, Version: plan.Version, Mvcc: plan.GetMvcc(),
-		WorkNodes: workNodes, Selections: plan.GetWorkNodes(), ExecutionSummary: response.GetExecutionSummary(),
+		walReplica:       source,
+		ShardID:          shardID,
+		Version:          plan.Version,
+		Mvcc:             plan.GetMvcc(),
+		WorkNodes:        workNodes,
+		Selections:       plan.GetWorkNodes(),
+		ExecutionSummary: response.GetExecutionSummary(),
 	}
 	fanoutTimer := clientFanout.Begin()
 	executionCtx := contextutil.WithQueryWALReplica(ctx, source)

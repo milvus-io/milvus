@@ -91,7 +91,7 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 	defer segments.DeleteCollection(collection)
 	var handles []qnview.SealedSegmentHandle
 	for i := int64(1); i <= 3; i++ {
-		native, err := collection.CreateCSegment(&segcore.CreateCSegmentRequest{SegmentID: i, SegmentType: segcore.SegmentTypeGrowing})
+		native, err := collection.CreateCSegment(t.Context(), &segcore.CreateCSegmentRequest{SegmentID: i, SegmentType: segcore.SegmentTypeGrowing})
 		require.NoError(t, err)
 		defer native.Release()
 		_, err = native.Insert(t.Context(), &segcore.InsertRequest{RowIDs: []int64{i}, Timestamps: []uint64{1}, Record: &segcorepb.InsertRecord{NumRows: 1, FieldsData: []*schemapb.FieldData{
@@ -267,6 +267,57 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 				require.Equal(t, []int64{id}, decoded[0].GetIds().GetIntId().GetData())
 			}
 			require.Zero(t, pins.Load())
+		})
+		t.Run("metering follows pinned reads and subquery nq", func(t *testing.T) {
+			req := makeRequest()
+			req.LegacyReq.CollectSearchReadUsage = true
+			req.LegacyReq.SearchReadFieldIds = []int64{100}
+			first := req.LegacyReq.SubReqs[0]
+			placeholders := &commonpb.PlaceholderGroup{}
+			require.NoError(t, proto.Unmarshal(first.PlaceholderGroup, placeholders))
+			vec := placeholders.Placeholders[0]
+			vec.Values = append(vec.Values, vec.Values[0])
+			first.PlaceholderGroup, err = proto.Marshal(placeholders)
+			require.NoError(t, err)
+			first.Nq = 2
+
+			result, err := server.SearchOnView(t.Context(), req)
+			require.NoError(t, err)
+			usage := result.GetLegacyResults().GetSearchReadUsage()
+			require.NotNil(t, usage)
+			require.EqualValues(t, 3*(2*4+8), usage.GetDataBytes())
+
+			helper, err := typeutil.CreateSchemaHelper(schema)
+			require.NoError(t, err)
+			queryPlan, err := planparserv2.CreateRetrievePlan(helper, "id > 100", nil)
+			require.NoError(t, err)
+			queryPlan.OutputFieldIds = []int64{100}
+			expr, err := proto.Marshal(queryPlan)
+			require.NoError(t, err)
+			query := &viewpb.QueryOnViewRequest{
+				ShardId: req.ShardId, Version: req.Version, Mvcc: mvcc,
+				LegacyReq: &internalpb.RetrieveRequest{CollectionID: 1, PartitionIDs: []int64{2}, SerializedExprPlan: expr, OutputFieldsId: queryPlan.OutputFieldIds, Limit: 2, CollectQueryReadUsage: true},
+			}
+			retrieved, err := server.QueryOnView(t.Context(), query)
+			require.NoError(t, err)
+			require.Empty(t, retrieved.GetLegacyResults().GetIds().GetIntId().GetData())
+			require.EqualValues(t, 8, retrieved.GetLegacyResults().GetCostAggregation().GetQueryReadUsage().GetDataBytes())
+
+			filter := schedulertest.FloatANN(t, 1)
+			filter.CollectSearchReadUsage = true
+			filter.PartitionIDs = []int64{2}
+			ann := &planpb.PlanNode{}
+			require.NoError(t, proto.Unmarshal(filter.SerializedExprPlan, ann))
+			ann.GetVectorAnns().Predicates = queryPlan.GetQuery().GetPredicates()
+			filter.SerializedExprPlan, err = proto.Marshal(ann)
+			require.NoError(t, err)
+			filtered, err := server.SearchOnView(t.Context(), &viewpb.SearchOnViewRequest{
+				ShardId: req.ShardId, Version: req.Version, Mvcc: mvcc, LegacyReq: filter,
+				ExecutionOptions: &viewpb.SearchExecutionOptions{FilterOnly: true},
+			})
+			require.NoError(t, err)
+			require.EqualValues(t, 8, filtered.GetLegacyResults().GetSearchReadUsage().GetDataBytes())
+			require.Equal(t, []int64{0}, filtered.GetLegacyResults().GetFilterValidCounts())
 		})
 	})
 	search := func(ctx context.Context, v float32, reverse bool) (*internalpb.SearchResults, error) {
@@ -657,8 +708,10 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 		sets := [][]int{{0}, {0, 1}, {0, 2}, {1, 2}, {2}}
 		selections := make([][]qnview.QNSearchSegmentTask, len(sets))
 		expected := make([]*schemapb.SearchResultData, len(sets))
+		expectedBytes := make([]uint64, len(sets))
 		for i, ids := range sets {
 			req := schedulertest.FloatANN(t, float32(i))
+			req.CollectSearchReadUsage = true
 			var plan planpb.PlanNode
 			require.NoError(t, proto.Unmarshal(req.SerializedExprPlan, &plan))
 			info := plan.GetVectorAnns().GetQueryInfo()
@@ -677,6 +730,7 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 			for _, id := range ids {
 				selections[i] = append(selections[i], qnview.QNSearchSegmentTask{Handle: allHandles[id], Request: req, MVCC: mvcc})
 			}
+			expectedBytes[i] = uint64(req.Nq) * uint64(len(ids)) * (2 * 4)
 			r, err := s.Search(t.Context(), selections[i])
 			require.NoError(t, err)
 			out, err := segments.DecodeSearchResults(t.Context(), []*internalpb.SearchResults{r})
@@ -713,6 +767,7 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 		for i, ch := range replies {
 			res := receive(t, ch)
 			require.NoError(t, res.err)
+			require.Equal(t, expectedBytes[i], res.value.GetSearchReadUsage().GetDataBytes())
 			out, err := segments.DecodeSearchResults(t.Context(), []*internalpb.SearchResults{res.value})
 			require.NoError(t, err)
 			require.True(t, proto.Equal(expected[i], out[0]), "group %d: %v vs %v", i, expected[i], out[0])

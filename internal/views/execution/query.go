@@ -13,6 +13,7 @@ import (
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/util/function/chain"
 	"github.com/milvus-io/milvus/internal/util/materialize"
+	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/internal/util/queryutil"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -33,6 +34,7 @@ type Query struct {
 	collection        *segments.Collection
 	plan              *planpb.PlanNode
 	queryChain        *chain.QueryChainPlan
+	readUsage         *internalpb.QueryReadUsage
 	tr                *timerecord.TimeRecorder
 	result            *internalpb.RetrieveResults
 	materialize       bool
@@ -109,6 +111,10 @@ func (t *Query) Execute(manager *segments.Manager, selected []segments.Segment) 
 		return err
 	}
 	defer retrievePlan.Delete()
+	t.readUsage, err = t.collectReadUsage(selected)
+	if err != nil {
+		return err
+	}
 	var results []segments.RetrieveSegmentResult
 	var pinnedSegments []segments.Segment
 	// A materialize task's segments take the Arrow path, its reply's format.
@@ -134,6 +140,17 @@ func (t *Query) Execute(manager *segments.Manager, selected []segments.Segment) 
 	}
 
 	return t.reduceRetrieved(manager, results, retrievePlan, tr)
+}
+
+func (t *Query) collectReadUsage(selected []segments.Segment) (*internalpb.QueryReadUsage, error) {
+	if selected == nil || !t.req.GetReq().GetCollectQueryReadUsage() {
+		return nil, nil
+	}
+	fields := append(querymeter.QueryFieldIDs(t.plan), t.req.GetReq().GetQueryReadFieldIds()...)
+	if t.queryChain != nil {
+		fields = append(fields, t.queryChain.InputPlan.Inputs[0].SourceFieldID)
+	}
+	return segments.CollectPlannedReadUsage(t.ctx, selected, fields)
 }
 
 func (t *Query) prepareRetrieve() (*segcore.RetrievePlan, error) {
@@ -205,7 +222,7 @@ func (t *Query) finishRetrieve(reducedResult *segcorepb.RetrieveResults, arrowSe
 	relatedDataSize := lo.Reduce(querySegments, func(acc int64, seg segments.Segment, _ int) int64 {
 		return acc + segments.GetSegmentRelatedDataSize(seg)
 	}, 0)
-	cost := &internalpb.CostAggregation{TotalRelatedDataSize: relatedDataSize}
+	cost := &internalpb.CostAggregation{TotalRelatedDataSize: relatedDataSize, QueryReadUsage: t.readUsage}
 
 	if t.materialize {
 		// ServiceTime covers building the batch, mirroring the Query path

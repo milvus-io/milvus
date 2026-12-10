@@ -69,9 +69,10 @@ func buildGrowingTaskInputs(collection *segcore.CCollection, selected []segcore.
 	qnSegments := make([]segments.Segment, 0, len(selected))
 	for _, segment := range selected {
 		qnSegments = append(qnSegments, segments.NewGrowingSegmentForViewQuery(segments.ViewQueryGrowingSegmentInfo{
-			CollectionID: collectionID,
-			PartitionID:  partitionID,
-			VChannel:     vchannel,
+			CollectionID:   collectionID,
+			PartitionID:    partitionID,
+			VChannel:       vchannel,
+			ReadCollection: collection,
 		}, segment))
 	}
 	return qnCollection, qnSegments, nil

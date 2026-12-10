@@ -6,6 +6,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/util/shallowcopy"
 	"github.com/milvus-io/milvus/internal/views/execution"
 	"github.com/milvus-io/milvus/internal/views/optimizer"
@@ -133,7 +134,11 @@ func (f *coordinator) search(ctx context.Context, req *viewpb.SearchOnViewReques
 		}
 		search.MvccTimestamp = reads.ReadTimestamp
 		plan := &querypb.SearchRequest{Req: search, SegmentIDs: reads.IDs(), DmlChannels: []string{reads.VChannel}, Scope: reads.Scope, FilterOnly: req.ExecutionOptions.GetFilterOnly(), EnableExprCache: req.ExecutionOptions.GetEnableExprCache()}
-		prepared, err := execution.PrepareViewSearch(ctx, reads.Collection, plan, f.scheduler.NodeID())
+		var selected []segments.Segment
+		if search.GetCollectSearchReadUsage() {
+			selected = reads.Selected()
+		}
+		prepared, err := execution.PrepareViewSearch(ctx, reads.Collection, plan, selected, f.scheduler.NodeID())
 		if err != nil {
 			reads.Release()
 			return nil, err
@@ -167,7 +172,7 @@ func (f *coordinator) search(ctx context.Context, req *viewpb.SearchOnViewReques
 		}
 	}
 	if input.IsAdvanced {
-		return assembleAdvancedSearchResults(results), nil
+		return finishAdvancedSearch(input, results)
 	}
 	return results[0], nil
 }
@@ -207,7 +212,7 @@ func (f *coordinator) query(ctx context.Context, req *viewpb.QueryOnViewRequest)
 	}
 	defer reads.Release()
 	if len(reads.Segments) == 0 {
-		return emptyQueryResults(), nil
+		return emptyQueryResults(in), nil
 	}
 	query.MvccTimestamp = reads.ReadTimestamp
 	plan := &querypb.QueryRequest{Req: query, SegmentIDs: reads.IDs(), DmlChannels: []string{reads.VChannel}, Scope: reads.Scope}

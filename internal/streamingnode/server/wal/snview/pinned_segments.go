@@ -82,7 +82,12 @@ func pinGrowing(ctx context.Context, scope viewquery.ReadScope, collectionID int
 				return nil, err
 			}
 		}
-		selected[i].Segment = segments.NewGrowingSegmentForViewQuery(segments.ViewQueryGrowingSegmentInfo{CollectionID: collectionID, PartitionID: handle.PartitionID(), VChannel: channel}, handle.Segment())
+		selected[i].Segment = segments.NewGrowingSegmentForViewQuery(segments.ViewQueryGrowingSegmentInfo{
+			CollectionID:   collectionID,
+			PartitionID:    handle.PartitionID(),
+			VChannel:       channel,
+			ReadCollection: handle.Collection(),
+		}, handle.Segment())
 		if pinned, ok := handle.(BorrowableGrowingSegmentHandle); ok {
 			selected[i].ReadIdentity = pinned.SearchIdentity()
 		}

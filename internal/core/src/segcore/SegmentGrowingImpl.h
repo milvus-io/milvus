@@ -40,6 +40,7 @@
 #include "cachinglayer/Manager.h"
 #include "cachinglayer/Utils.h"
 #include "common/Array.h"
+#include "common/type_c.h"
 #include "segcore/TextLobSpillover.h"
 #include "common/StructElementOffsets.h"
 #include "common/BitsetView.h"
@@ -140,6 +141,8 @@ class SegmentGrowingImpl : public SegmentGrowing {
     load_column_group_data_internal(const LoadFieldDataInfo& load_info,
                                     milvus::OpContext* op_ctx);
 
+    enum class FieldDataSource { Binlog, Manifest };
+
     void
     // `reserved_offset` is the logical offset PreInsert reserved for this
     // batch. Every structure this function writes -- column data, validity,
@@ -150,7 +153,15 @@ class SegmentGrowingImpl : public SegmentGrowing {
                            const std::vector<FieldDataPtr>& field_data,
                            FieldId primary_field_id,
                            size_t num_rows,
-                           bool text_is_remote_lob_ref = false);
+                           FieldDataSource source = FieldDataSource::Binlog);
+
+    void
+    SetLoadColumnGroups(
+        std::shared_ptr<milvus_storage::api::ColumnGroups> groups,
+        bool sizes_complete) {
+        load_column_groups_ = std::move(groups);
+        manifest_sizes_complete_ = sizes_complete;
+    }
 
     // Test-only: inject TEXT LOB base path.
     void
@@ -271,6 +282,12 @@ class SegmentGrowingImpl : public SegmentGrowing {
     GetMemoryUsageInBytes() const override {
         return stats_.mem_size.load() + deleted_record_.mem_size();
     }
+
+    // Returns the index of the first unknown field, or field_count.
+    int64_t
+    GetFieldLogicalSizes(const int64_t* fields,
+                         int64_t field_count,
+                         CFieldLogicalSize* sizes) const;
 
     int64_t
     get_row_count() const override {
@@ -798,6 +815,13 @@ class SegmentGrowingImpl : public SegmentGrowing {
     fill_empty_field(const FieldMeta& field_meta, int64_t total_row_num);
 
     void
+    FillEmptyFieldRange(const FieldMeta& field_meta,
+                        int64_t begin,
+                        int64_t end,
+                        int64_t backfill_end,
+                        bool record_size);
+
+    void
     EnsureStructElementOffsetsForField(const FieldMeta& field_meta,
                                        int64_t row_count);
 
@@ -985,6 +1009,33 @@ class SegmentGrowingImpl : public SegmentGrowing {
     int64_t id_;
 
     SegmentStats stats_{};
+
+    void
+    RecordFieldLogicalSize(FieldId field_id,
+                           int64_t begin,
+                           int64_t rows,
+                           std::optional<CFieldLogicalSize> size);
+
+    struct FieldLogicalUsage {
+        struct Range {
+            int64_t end;
+            std::optional<CFieldLogicalSize> size;
+        };
+        using Ranges = std::map<int64_t, Range>;
+        Range published{0, CFieldLogicalSize{}};
+        Ranges pending;
+
+        void
+        PublishThrough(int64_t visible_end);
+
+        int64_t
+        RecordedEnd() const;
+    };
+    mutable std::mutex field_usage_mutex_;
+    std::unordered_map<FieldId, FieldLogicalUsage> field_usage_;
+
+    std::shared_ptr<milvus_storage::api::ColumnGroups> load_column_groups_;
+    bool manifest_sizes_complete_{false};
 
     // milvus storage internal api reader instance
     std::unique_ptr<milvus_storage::api::Reader> reader_;

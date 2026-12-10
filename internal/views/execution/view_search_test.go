@@ -58,7 +58,7 @@ func TestViewSearchMergedScanErrors(t *testing.T) {
 	for i := range members {
 		req, err := mock_segcore.GenQueryRequest(ts.Collection.GetCCollection(), ts.SegmentIDs, 1, 1, ts.Collection.ID())
 		require.NoError(t, err)
-		prepared, err := PrepareViewSearch(ctx, ts.Collection, req, 1)
+		prepared, err := PrepareViewSearch(ctx, ts.Collection, req, nil, 1)
 		require.NoError(t, err)
 		defer prepared.Release()
 		members[i] = SegmentSearchMember{Context: ctx, Input: prepared, Part: &ViewSearchPart{}}
@@ -109,7 +109,7 @@ func TestViewSearchMergedFeaturesBelongToPhysicalScan(t *testing.T) {
 	defer empty.Release()
 	members := make([]SegmentSearchMember, 2)
 	for i := range members {
-		input, err := PrepareViewSearch(ctx, ts.Collection, req, 1)
+		input, err := PrepareViewSearch(ctx, ts.Collection, req, nil, 1)
 		require.NoError(t, err)
 		defer input.Release()
 		members[i] = SegmentSearchMember{Context: ctx, Input: input, Part: &ViewSearchPart{}}
@@ -322,7 +322,7 @@ func TestViewSearchMergedFilterAndGroupBy(t *testing.T) {
 					req.Req.SerializedExprPlan, err = proto.Marshal(&plan)
 					require.NoError(t, err)
 				}
-				in, err := PrepareViewSearch(ctx, ts.Collection, req, 1)
+				in, err := PrepareViewSearch(ctx, ts.Collection, req, nil, 1)
 				require.NoError(t, err)
 				defer in.Release()
 				part := &ViewSearchPart{}

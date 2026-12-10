@@ -91,11 +91,12 @@ func (t *Search) Execute(manager *segments.Manager, selected []segments.Segment)
 			covered += time.Since(prepareStart)
 		}
 	}()
-	searchReq, preparedChains, err := t.prepareSegmentSearch()
+	prepared, err := t.prepareSegmentSearch(selected)
 	if err != nil {
 		return err
 	}
-	defer searchReq.Delete()
+	defer prepared.Release()
+	searchReq, preparedChains := prepared.request, prepared.chains
 	prepareTimer.End(nil)
 	covered += time.Since(prepareStart)
 	prepareFinished = true
@@ -175,6 +176,7 @@ func (t *Search) Execute(manager *segments.Manager, selected []segments.Segment)
 			}
 		}
 		mlog.Debug(t.ctx, "filter-only search completed", mlog.Int("segments", len(segmentIDs)))
+		prepared.attachReadUsage()
 		return nil
 	}
 
@@ -205,6 +207,7 @@ func (t *Search) Execute(manager *segments.Manager, selected []segments.Segment)
 			}
 			task.result = searchResults
 		}
+		prepared.attachReadUsage()
 		return nil
 	}
 
@@ -343,6 +346,7 @@ func (t *Search) Execute(manager *segments.Manager, selected []segments.Segment)
 		}
 	}
 	t.attributeStorageCost(results, searchReq.FeatureBits())
+	prepared.attachReadUsage()
 
 	// Reduce metric covers the full Go-reduce pipeline (Arrow export +
 	// heap merge + Late Materialization + proto marshal), aligned with the
