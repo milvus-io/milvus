@@ -212,11 +212,6 @@ func (s *DataNodeServicesSuite) TestNotInUseAPIs() {
 		s.Assert().NoError(err)
 		s.Assert().True(merr.Ok(status))
 	})
-	s.Run("GetTimeTickChannel", func() {
-		_, err := s.node.GetTimeTickChannel(s.ctx, nil)
-		s.Assert().NoError(err)
-	})
-
 	s.Run("GetStatisticsChannel", func() {
 		_, err := s.node.GetStatisticsChannel(s.ctx, nil)
 		s.Assert().NoError(err)

@@ -2,85 +2,16 @@ package broker
 
 import (
 	"context"
-	"math"
-	"time"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
-	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
-	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
-	"github.com/milvus-io/milvus/pkg/v3/util/commonpbutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 type dataCoordBroker struct {
 	client   types.MixCoordClient
 	serverID int64
-}
-
-func (dc *dataCoordBroker) ReportTimeTick(ctx context.Context, msgs []*msgpb.DataNodeTtMsg) error {
-	req := &datapb.ReportDataNodeTtMsgsRequest{
-		Base: commonpbutil.NewMsgBase(
-			commonpbutil.WithMsgType(commonpb.MsgType_DataNodeTt),
-			commonpbutil.WithSourceID(dc.serverID),
-		),
-		Msgs: msgs,
-	}
-
-	resp, err := dc.client.ReportDataNodeTtMsgs(ctx, req)
-	if err := merr.CheckRPCCall(resp, err); err != nil {
-		mlog.Warn(ctx, "failed to report datanodeTtMsgs", mlog.Err(err))
-		return err
-	}
-	return nil
-}
-
-func (dc *dataCoordBroker) GetSegmentInfo(ctx context.Context, ids []int64) ([]*datapb.SegmentInfo, error) {
-	getSegmentInfo := func(ids []int64) (*datapb.GetSegmentInfoResponse, error) {
-		ctx, cancel := context.WithTimeout(ctx, paramtable.Get().DataCoordCfg.BrokerTimeout.GetAsDuration(time.Millisecond))
-		defer cancel()
-
-		infoResp, err := dc.client.GetSegmentInfo(ctx, &datapb.GetSegmentInfoRequest{
-			Base: commonpbutil.NewMsgBase(
-				commonpbutil.WithMsgType(commonpb.MsgType_SegmentInfo),
-				commonpbutil.WithSourceID(dc.serverID),
-			),
-			SegmentIDs:       ids,
-			IncludeUnHealthy: true,
-		})
-		if err := merr.CheckRPCCall(infoResp, err); err != nil {
-			mlog.Warn(ctx, "Fail to get SegmentInfo by ids from datacoord", mlog.Int64s("segments", ids), mlog.Err(err))
-			return nil, err
-		}
-
-		err = binlog.DecompressMultiBinLogs(infoResp.GetInfos())
-		if err != nil {
-			mlog.Warn(ctx, "Fail to DecompressMultiBinLogs", mlog.Int64s("segments", ids), mlog.Err(err))
-			return nil, err
-		}
-		return infoResp, nil
-	}
-
-	ret := make([]*datapb.SegmentInfo, 0, len(ids))
-	batchSize := 1000
-	startIdx := 0
-	for startIdx < len(ids) {
-		endIdx := int(math.Min(float64(startIdx+batchSize), float64(len(ids))))
-
-		resp, err := getSegmentInfo(ids[startIdx:endIdx])
-		if err != nil {
-			mlog.Warn(ctx, "Fail to get SegmentInfo", mlog.Int("total segment num", len(ids)), mlog.Int("returned num", startIdx))
-			return nil, err
-		}
-		ret = append(ret, resp.GetInfos()...)
-		startIdx += batchSize
-	}
-
-	return ret, nil
 }
 
 func (dc *dataCoordBroker) SaveBinlogPaths(ctx context.Context, req *datapb.SaveBinlogPathsRequest) error {
@@ -97,16 +28,6 @@ func (dc *dataCoordBroker) DropVirtualChannel(ctx context.Context, req *datapb.D
 	resp, err := dc.client.DropVirtualChannel(ctx, req)
 	if err := merr.CheckRPCCall(resp, err); err != nil {
 		mlog.Warn(ctx, "failed to DropVirtualChannel", mlog.Err(err))
-		return resp, err
-	}
-
-	return resp, nil
-}
-
-func (dc *dataCoordBroker) ImportV2(ctx context.Context, in *internalpb.ImportRequestInternal) (*internalpb.ImportResponse, error) {
-	resp, err := dc.client.ImportV2(ctx, in)
-	if err := merr.CheckRPCCall(resp, err); err != nil {
-		mlog.Warn(ctx, "failed to ImportV2", mlog.Err(err))
 		return resp, err
 	}
 

@@ -46,34 +46,8 @@ type Collection struct {
 	CreatedAt      time.Time
 	UpdatedAt      time.Time
 
-	mut             sync.RWMutex
-	refreshNotifier chan struct{}
-	LoadSpan        trace.Span
-}
-
-func (collection *Collection) setRefreshNotifier(notifier chan struct{}) {
-	collection.mut.Lock()
-	defer collection.mut.Unlock()
-
-	collection.refreshNotifier = notifier
-}
-
-func (collection *Collection) IsRefreshed() bool {
-	collection.mut.RLock()
-	notifier := collection.refreshNotifier
-	collection.mut.RUnlock()
-
-	if notifier == nil {
-		return true
-	}
-
-	select {
-	case <-notifier:
-		return true
-
-	default:
-	}
-	return false
+	mut      sync.RWMutex
+	LoadSpan trace.Span
 }
 
 func (collection *Collection) Clone() *Collection {
@@ -82,7 +56,6 @@ func (collection *Collection) Clone() *Collection {
 		LoadPercentage:     collection.LoadPercentage,
 		CreatedAt:          collection.CreatedAt,
 		UpdatedAt:          collection.UpdatedAt,
-		refreshNotifier:    collection.refreshNotifier,
 		LoadSpan:           collection.LoadSpan,
 	}
 }
@@ -677,22 +650,6 @@ func (m *CollectionManager) UpdateCollectionLoadPercent(ctx context.Context, col
 		eventlog.Record(eventlog.NewRawEvt(eventlog.Level_Info, fmt.Sprintf("Collection %d loaded", newCollection.CollectionID)))
 	}
 	return collectionPercent, m.putCollection(ctx, saveCollection, newCollection)
-}
-
-func (m *CollectionManager) UpdateCollection(ctx context.Context, collectionID int64, ops ...CollectionOperator) error {
-	m.rwmutex.Lock()
-	defer m.rwmutex.Unlock()
-
-	collection, ok := m.collections[collectionID]
-	if !ok {
-		return merr.WrapErrCollectionNotLoaded(collectionID)
-	}
-
-	for _, op := range ops {
-		op(collection)
-	}
-	m.collections[collectionID] = collection
-	return nil
 }
 
 // RemoveCollection removes collection and its partitions.
