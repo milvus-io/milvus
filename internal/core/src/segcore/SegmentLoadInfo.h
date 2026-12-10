@@ -1321,6 +1321,13 @@ class SegmentLoadInfo {
         }
     }
 
+    bool
+    IndexSkipsRawFieldData(FieldId field_id) const {
+        return FieldIndexHasRawData(field_id) ||
+               (field_index_id_cache_.count(field_id) != 0 &&
+                schema_->IsBM25FunctionOutput(field_id));
+    }
+
     void
     ComputeDiffIndexes(LoadDiff& diff, SegmentLoadInfo& new_info);
 

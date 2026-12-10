@@ -18,6 +18,9 @@
 
 #include <fmt/core.h>
 #include <memory>
+#include <mutex>
+#include <algorithm>
+#include "common/ExprCacheSignature.h"
 #include <string>
 #include <vector>
 
@@ -25,6 +28,7 @@
 #include "common/EasyAssert.h"
 #include "exec/expression/function/FunctionFactory.h"
 #include "common/Exception.h"
+#include "common/Json.h"
 #include "common/Schema.h"
 #include "common/Types.h"
 #include "common/Utils.h"
@@ -214,7 +218,7 @@ struct ColumnInfo {
             std::to_string(field_id_.get()),
             data_type_,
             element_type_,
-            milvus::Join<std::string>(nested_path_, ","),
+            milvus::Json::pointer(nested_path_),
             element_level_);
     }
 };
@@ -233,7 +237,28 @@ class ITypeExpr {
         : type_(type), inputs_{std::move(inputs)} {
     }
 
+    ITypeExpr(const ITypeExpr& other)
+        : type_(other.type_),
+          inputs_(other.inputs_),
+          result_cache_allowed_(other.result_cache_allowed_) {
+    }
+
     virtual ~ITypeExpr() = default;
+
+    // Plans are shared by segment executions. Build the identity once per
+    // logical expression, including when segments evaluate it concurrently.
+    ExprCacheSignature
+    CacheSignature() const {
+        std::call_once(signature_once_, [this] {
+            signature_ = ExprCacheSignature(BuildCacheSignature());
+        });
+        return signature_;
+    }
+
+    virtual std::string
+    BuildCacheSignature() const {
+        return ToString();
+    }
 
     const std::vector<std::shared_ptr<const ITypeExpr>>&
     inputs() const {
@@ -248,6 +273,19 @@ class ITypeExpr {
     virtual std::string
     ToString() const = 0;
 
+    // Per-node permission, independent of the global cache enablement switch.
+    // Set before the immutable expression is published.
+    // Unlike semantic cacheability, it does not propagate to parent/siblings.
+    void
+    SetResultCacheAllowed(bool allowed) {
+        result_cache_allowed_ = allowed;
+    }
+
+    bool
+    IsResultCacheAllowed() const {
+        return result_cache_allowed_;
+    }
+
     const std::vector<std::shared_ptr<const ITypeExpr>>&
     inputs() {
         return inputs_;
@@ -259,6 +297,9 @@ class ITypeExpr {
  protected:
     DataType type_;
     std::vector<std::shared_ptr<const ITypeExpr>> inputs_;
+    bool result_cache_allowed_{true};
+    mutable std::once_flag signature_once_;
+    mutable ExprCacheSignature signature_;
 };
 
 using TypedExprPtr = std::shared_ptr<const ITypeExpr>;
@@ -571,6 +612,27 @@ class TermFilterExpr : public ITypeFilterExpr {
            << ", Is In Field: " << (is_in_field_ ? "true" : "false") << "]";
 
         return ss.str();
+    }
+
+    std::string
+    BuildCacheSignature() const override {
+        // Serialize each typed value separately, then sort/dedupe only the
+        // signature input. Evaluation retains its original value ordering.
+        std::vector<std::string> values;
+        values.reserve(vals_.size());
+        for (const auto& value : vals_) {
+            values.push_back(value.SerializeAsString());
+        }
+        std::sort(values.begin(), values.end());
+        values.erase(std::unique(values.begin(), values.end()), values.end());
+        auto result =
+            fmt::format("Term:{}:{}:", column_.ToString(), is_in_field_);
+        for (const auto& value : values) {
+            result += std::to_string(value.size());
+            result += ':';
+            result += value;
+        }
+        return result;
     }
 
     void
@@ -933,10 +995,16 @@ class MatchExpr : public ITypeFilterExpr {
 
     std::string
     ToString() const override {
-        return fmt::format("MatchExpr(struct_name={}, match_type={}, count={})",
-                           struct_name_,
-                           proto::plan::MatchType_Name(match_type_),
-                           count_);
+        const auto predicate = inputs_[0]->ToString();
+        return fmt::format(
+            "MatchExpr(struct_name_length={}, struct_name={}, match_type={}, "
+            "count={}, predicate_length={}, predicate={})",
+            struct_name_.size(),
+            struct_name_,
+            proto::plan::MatchType_Name(match_type_),
+            count_,
+            predicate.size(),
+            predicate);
     }
 
     const std::string&

@@ -262,6 +262,19 @@ ProtoParser::ParseSearchInfo(const planpb::VectorANNS& anns_proto) {
             search_info.iterator_v2_info_->last_bound =
                 iterator_v2_info_proto.last_bound();
         }
+        if (iterator_v2_info_proto.has_last_primary_key()) {
+            search_info.iterator_v2_info_->last_primary_key =
+                iterator_v2_info_proto.last_primary_key();
+        }
+        if (iterator_v2_info_proto.has_primary_key_type()) {
+            search_info.iterator_v2_info_->primary_key_type =
+                static_cast<milvus::DataType>(
+                    iterator_v2_info_proto.primary_key_type());
+        }
+        if (iterator_v2_info_proto.has_last_element_index()) {
+            search_info.iterator_v2_info_->last_element_index =
+                iterator_v2_info_proto.last_element_index();
+        }
     }
 
     return search_info;
@@ -726,6 +739,12 @@ ProtoParser::PlanNodeFromProto(const planpb::PlanNode& plan_node_proto) {
             }
         }
 
+        if (is_element_level && !doc_expr &&
+            schema->get_ttl_field_id().has_value()) {
+            // CompileExpressions adds entity TTL in the parent-row scope.
+            doc_expr = std::make_shared<expr::AlwaysTrueExpr>();
+        }
+
         bool is_iterative =
             plan_node->search_info_.iterative_filter_execution &&
             !plan_node->search_info_.has_group_by();
@@ -893,6 +912,12 @@ ProtoParser::RetrievePlanNodeFromProto(
                 struct_name = ef.struct_name();
                 if (ef.has_predicate()) {
                     parse_expr_to_filter_node(ef.predicate());
+                } else if (schema->get_ttl_field_id().has_value()) {
+                    plannode = std::make_shared<plan::FilterBitsNode>(
+                        milvus::plan::GetNextPlanNodeId(),
+                        std::make_shared<expr::AlwaysTrueExpr>(),
+                        sources);
+                    sources = std::vector<milvus::plan::PlanNodePtr>{plannode};
                 }
             } else if (predicate_proto->expr_case() ==
                        proto::plan::Expr::kRandomSampleExpr) {

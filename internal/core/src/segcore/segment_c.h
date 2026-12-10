@@ -260,9 +260,6 @@ Delete(CSegmentInterface c_segment,
 void
 RemoveFieldFile(CSegmentInterface c_segment, int64_t field_id);
 
-CStatus
-ExprResCacheEraseSegment(int64_t segment_id);
-
 //////////////////////////////    interfaces for growing segment flush    //////////////////////////////
 
 /**

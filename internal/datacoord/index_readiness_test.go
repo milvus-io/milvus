@@ -232,7 +232,7 @@ func TestIndexReadinessCompactionLineage(t *testing.T) {
 			stats := s.selectSegmentIndexesStats(context.Background(), meta.WithCollection(1))
 			info := &indexpb.IndexInfo{IndexID: idx.IndexID}
 			s.completeIndexInfo(info, idx, stats, false, 100)
-			require.Equal(t, commonpb.IndexState_Finished, info.GetState(), "the recursive query frontier retains the finished grandparent")
+			require.Equal(t, state, info.GetState(), "an unready intermediate prevents fallback to the finished grandparent")
 			require.EqualValues(t, 80, info.GetTotalRows())
 			if state == commonpb.IndexState_InProgress {
 				require.EqualValues(t, 100, info.GetIndexedRows(), "completed ancestor coverage survives replacement")

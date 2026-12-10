@@ -33,7 +33,6 @@
 #include "folly/FBVector.h"
 #include "monitor/Monitor.h"
 #include "index/Index.h"
-#include "index/JsonFlatIndex.h"
 #include "index/JsonScalarIndexWrapper.h"
 #include "index/json_stats/JsonKeyStats.h"
 #include "index/json_stats/utils.h"
@@ -120,9 +119,12 @@ PhyExistsFilterExpr::EvalJsonExistsForIndex() {
         cached_index_chunk_id_ = 0;
 
         // Use ExprResCache for the full-segment bitset.
+        const ExprCacheFlightOptions flight_options{
+            op_ctx_ ? &op_ctx_->cancellation_token : nullptr};
         auto cached = ExprCacheHelper::GetOrCompute(
-            segment_,
-            this->ToString(),
+            IsResultCacheAllowed() ? segment_ : nullptr,
+            snapshot_,
+            [this]() { return CacheSignature(); },
             active_count_,
             [&]() -> ExprCacheHelper::ComputeResult {
                 auto pointer =
@@ -130,28 +132,22 @@ PhyExistsFilterExpr::EvalJsonExistsForIndex() {
                 auto* index = pinned_index_[cached_index_chunk_id_].get();
                 AssertInfo(index != nullptr,
                            "Cannot find json index with path: " + pointer);
-                TargetBitmap res;
-                if (index->GetCastType().data_type() ==
-                    JsonCastType::DataType::JSON) {
-                    // JsonFlatIndex needs special handling via executor.
-                    auto* json_flat_index = const_cast<index::JsonFlatIndex*>(
-                        dynamic_cast<const index::JsonFlatIndex*>(index));
-                    auto executor =
-                        json_flat_index->create_executor<double>(pointer);
-                    res = executor->Exists();
-                } else {
-                    // All other JSON path indexes (Inverted, Sort, Bitmap,
-                    // Hybrid) return a fresh clone from Exists().
-                    auto* mutable_index = const_cast<index::IndexBase*>(index);
-                    res = mutable_index->Exists();
-                }
+                auto* mutable_index = const_cast<index::IndexBase*>(index);
+                auto res = mutable_index->Exists();
                 TargetBitmap valid(res.size(), true);
                 return {std::move(res), std::move(valid)};
-            });
+            },
+            /*enable_cache_write=*/true,
+            !expr_->column_.element_level_ && !cached_is_nested_index_
+                ? &flight_options
+                : nullptr);
         cached_index_chunk_res_ = cached.result;
+        cached_index_chunk_valid_res_ = cached.valid;
     }
-    auto res = MoveOrSliceBitmap(
-        *cached_index_chunk_res_, current_index_chunk_pos_, real_batch_size);
+    auto res = MoveOrSliceBitmap(cached_index_chunk_res_,
+                                 cached_index_chunk_valid_res_,
+                                 current_index_chunk_pos_,
+                                 real_batch_size);
     current_index_chunk_pos_ += real_batch_size;
     return res;
 }
@@ -251,9 +247,12 @@ PhyExistsFilterExpr::EvalJsonExistsForDataSegmentByStats() {
         segment_->type() == SegmentType::Sealed) {
         cached_index_chunk_id_ = 0;
 
+        const ExprCacheFlightOptions flight_options{
+            op_ctx_ ? &op_ctx_->cancellation_token : nullptr};
         auto cached = ExprCacheHelper::GetOrCompute(
-            segment_,
-            this->ToString(),
+            IsResultCacheAllowed() ? segment_ : nullptr,
+            snapshot_,
+            [this]() { return CacheSignature(); },
             active_count_,
             [&]() -> ExprCacheHelper::ComputeResult {
                 auto segment =
@@ -335,12 +334,17 @@ PhyExistsFilterExpr::EvalJsonExistsForDataSegmentByStats() {
 
                 TargetBitmap valid(active_count_, true);
                 return {std::move(res), std::move(valid)};
-            });
+            },
+            /*enable_cache_write=*/true,
+            !expr_->column_.element_level_ ? &flight_options : nullptr);
         cached_index_chunk_res_ = cached.result;
+        cached_index_chunk_valid_res_ = cached.valid;
     }
 
-    auto res = MoveOrSliceBitmap(
-        *cached_index_chunk_res_, current_data_global_pos_, real_batch_size);
+    auto res = MoveOrSliceBitmap(cached_index_chunk_res_,
+                                 cached_index_chunk_valid_res_,
+                                 current_data_global_pos_,
+                                 real_batch_size);
     MoveCursor();
     return res;
 }

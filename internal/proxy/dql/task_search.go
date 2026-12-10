@@ -30,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/exprutil"
 	"github.com/milvus-io/milvus/internal/util/function/embedding"
 	"github.com/milvus-io/milvus/internal/util/function/models"
+	"github.com/milvus-io/milvus/internal/util/grpcclient"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/util/shallowcopy"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -617,6 +618,7 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 	t.hybridSubSearchInfos = make([]hybridSubSearchInfo, len(t.request.GetSubReqs()))
 	t.hybridElementLevel = false
 	queryFieldIDs := []int64{}
+	searchAllPartitions := false
 	for index, subReq := range t.request.GetSubReqs() {
 		l2Chains, querynodeFunctionChains, err := splitFunctionChainsByStage(subReq.GetFunctionChains())
 		if err != nil {
@@ -747,6 +749,9 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 			if len(partitionIDs) > 0 {
 				internalSubReq.PartitionIDs = partitionIDs
 				t.partitionIDsSet.Upsert(partitionIDs...)
+			} else {
+				// An unrestricted sub-search makes the union unrestricted too.
+				searchAllPartitions = true
 			}
 		} else {
 			internalSubReq.PartitionIDs = t.GetPartitionIDs()
@@ -821,6 +826,9 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 
 	if t.partitionKeyMode {
 		t.PartitionIDs = t.partitionIDsSet.Collect()
+		if searchAllPartitions {
+			t.PartitionIDs = nil
+		}
 	}
 
 	logSearchPlaceholders(ctx, log, t.request, t.queryInfos)
@@ -1391,6 +1399,9 @@ func (t *SearchTask) Execute(ctx context.Context) error {
 		CollectionName: t.collectionName,
 		Nq:             t.Nq,
 		Exec:           t.searchShard,
+		StatsClass:     "search/" + t.ConsistencyLevel.String(),
+		Hedgeable:      true,
+		ReadOnly:       true,
 	}
 	if NamespacePartitionKeyModeEnabled(t.schema.CollectionSchema) && t.request.Namespace != nil {
 		channelNames, err := t.chMgr.GetVChannels(t.CollectionID)
@@ -1576,9 +1587,18 @@ func (t *SearchTask) PostExecute(ctx context.Context) error {
 	t.result.Results.PrimaryFieldName = primaryFieldSchema.GetName()
 	if t.isIterator && len(t.queryInfos) == 1 && t.queryInfos[0] != nil {
 		if iterInfo := t.queryInfos[0].GetSearchIteratorV2Info(); iterInfo != nil {
+			bound := getLastBound(t.result, iterInfo.LastBound, getMetricType(toReduceResults))
+			hasPK, pkBytes, elemIdx := lastPageCursorState(t.result.Results)
 			t.result.Results.SearchIteratorV2Results = &schemapb.SearchIteratorV2Results{
 				Token:     iterInfo.GetToken(),
-				LastBound: getLastBound(t.result, iterInfo.LastBound, getMetricType(toReduceResults)),
+				LastBound: bound,
+				Cursor: encodeSearchIterCursor(
+					bound,
+					primaryFieldSchema.GetDataType(),
+					hasPK,
+					pkBytes,
+					elemIdx,
+				),
 			}
 		}
 	}
@@ -1665,7 +1685,9 @@ func (t *SearchTask) searchShard(ctx context.Context, nodeID int64, qn types.Que
 	result, err = qn.Search(ctx, req)
 	if err != nil {
 		log.Warn(ctx, "QueryNode search return error", mlog.Err(err))
-		t.shardClientMgr.InvalidateShardLeaderCache([]int64{t.GetCollectionID()})
+		if !errors.Is(ctx.Err(), context.Canceled) && !grpcclient.IsRequestNotDispatched(err) {
+			t.shardClientMgr.InvalidateShardLeaderCache([]int64{t.GetCollectionID()})
+		}
 		return err
 	}
 	if result.GetStatus().GetErrorCode() == commonpb.ErrorCode_NotShardLeader {
@@ -1681,6 +1703,9 @@ func (t *SearchTask) searchShard(ctx context.Context, nodeID int64, qn types.Que
 			t.shardClientMgr.InvalidateShardLeaderCache([]int64{t.GetCollectionID()})
 		}
 		return errors.Wrapf(statusErr, "fail to search on QueryNode %d", nodeID)
+	}
+	if !shardclient.CommitAttempt(ctx) {
+		return shardclient.ErrAttemptSuperseded
 	}
 	if t.resultBuf != nil {
 		t.resultBuf.Insert(result)

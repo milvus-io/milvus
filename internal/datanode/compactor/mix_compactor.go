@@ -170,6 +170,13 @@ func (t *mixCompactionTask) buildWriterOptions(ctx context.Context) []storage.Rw
 		storage.WithUseLoonFFI(t.compactionParams.UseLoonFFI),
 		storage.WithWriterFormat(t.compactionParams.GetStorageFormat()),
 	}
+	// Enable deferred sizing only when multiple outputs are expected to avoid hash caching overhead for single-output compactions.
+	// An inaccurate estimate affects memory usage, not correctness.
+	if t.compactionParams.EnableDeferredBloomFilter && t.estimatedOutputSegmentCount > 1 {
+		pkStatsConfig := storage.DefaultPkStatsConfig(t.maxRows)
+		pkStatsConfig.UseDeferredBloomFilter = true
+		writerOpts = append(writerOpts, storage.WithPkStatsConfig(pkStatsConfig))
+	}
 
 	if t.lobContext != nil && t.lobContext.ShouldRewriteAnyField() {
 		// LOB base path at partition level, sharing the manifest root rule so
@@ -446,7 +453,7 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 }
 
 func (t *mixCompactionTask) Compact() (*datapb.CompactionPlanResult, error) {
-	durInQueue := t.tr.RecordSpan()
+	t.tr.RecordSpan()
 	ctx, span := otel.Tracer(typeutil.DataNodeRole).Start(t.ctx, fmt.Sprintf("MixCompact-%d", t.GetPlanID()))
 	defer span.End()
 	compactStart := time.Now()
@@ -507,9 +514,6 @@ func (t *mixCompactionTask) Compact() (*datapb.CompactionPlanResult, error) {
 	}
 
 	mlog.Info(context.TODO(), "compact done", mlog.Duration("compact elapse", time.Since(compactStart)), mlog.Any("res", res))
-
-	metrics.DataNodeCompactionLatency.WithLabelValues(paramtable.GetStringNodeID(), t.plan.GetType().String()).Observe(float64(t.tr.ElapseSpan().Milliseconds()))
-	metrics.DataNodeCompactionLatencyInQueue.WithLabelValues(paramtable.GetStringNodeID()).Observe(float64(durInQueue.Milliseconds()))
 
 	// apply LOB compaction for TEXT columns (REUSE_ALL mode)
 	if err := t.applyLOBCompaction(ctx, res); err != nil {

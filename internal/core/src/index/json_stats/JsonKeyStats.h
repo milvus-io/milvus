@@ -86,7 +86,8 @@ class JsonKeyStats : public ScalarIndex<std::string> {
         int64_t json_stats_max_shredding_columns = 1024,
         double json_stats_shredding_ratio_threshold = 0.3,
         int64_t json_stats_write_batch_size = 81920,
-        uint32_t tantivy_index_version = TANTIVY_INDEX_LATEST_VERSION);
+        uint32_t tantivy_index_version = TANTIVY_INDEX_LATEST_VERSION,
+        size_t json_stats_max_batch_bytes = kJsonStatsMaxBatchBytes);
 
     ~JsonKeyStats() override;
 

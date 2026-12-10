@@ -151,7 +151,7 @@ func ResolveForeignStorage(
 	if err != nil {
 		return nil, err
 	}
-	var copier milvusstorage.CrossBucketCopier = foreignCM
+	targetStore := milvusstorage.NewObjectStore(foreignCM)
 	if resolvedCfg.hasSpec && (direction == DirectionRestore || direction == DirectionCopySource) {
 		var copyCfg *objectstorage.Config
 		if strings.TrimSpace(resolvedCfg.foreignCfg.AzureSourceSAS) != "" {
@@ -168,17 +168,18 @@ func ResolveForeignStorage(
 		if err != nil {
 			return nil, err
 		}
-		copier, err = milvusstorage.NewRemoteChunkManager(ctx, copyCfg)
+		copyCM, err := milvusstorage.NewRemoteChunkManager(ctx, copyCfg)
 		if err != nil {
 			return nil, err
 		}
+		targetStore = milvusstorage.NewObjectStore(copyCM)
 	}
 
 	return &ResolvedForeignStorage{
 		ForeignBucket:        resolvedCfg.foreignBucket,
 		ForeignCM:            foreignCM,
 		ForeignStorageConfig: storageConfigFromObjectConfig(resolvedCfg.foreignCfg, resolvedCfg.storageType),
-		Copier:               copier,
+		TargetStore:          targetStore,
 	}, nil
 }
 
@@ -525,4 +526,34 @@ func azureEndpointCloudSuffix(cfg *objectstorage.Config) string {
 		return endpoint[i+len(".blob."):]
 	}
 	return ""
+}
+
+// StorageConfigFromInstance captures the source configuration sent to export workers.
+func StorageConfigFromInstance(params *paramtable.ComponentParam) *indexpb.StorageConfig {
+	return storageConfigFromObjectConfig(InstanceConfigFromParamtable(params), params.CommonCfg.StorageType.GetValue())
+}
+
+func ObjectStorageConfigFromIndexConfig(config *indexpb.StorageConfig) *objectstorage.Config {
+	cfg := objectstorage.NewDefaultConfig()
+	if config == nil {
+		return cfg
+	}
+
+	cfg.Address = config.GetAddress()
+	cfg.BucketName = config.GetBucketName()
+	cfg.AccessKeyID = config.GetAccessKeyID()
+	cfg.SecretAccessKeyID = config.GetSecretAccessKey()
+	cfg.UseSSL = config.GetUseSSL()
+	cfg.SslCACert = config.GetSslCACert()
+	cfg.SslTLSMinVersion = config.GetSslTlsMinVersion()
+	cfg.CreateBucket = true
+	cfg.RootPath = config.GetRootPath()
+	cfg.UseIAM = config.GetUseIAM()
+	cfg.CloudProvider = config.GetCloudProvider()
+	cfg.IAMEndpoint = config.GetIAMEndpoint()
+	cfg.UseVirtualHost = config.GetUseVirtualHost()
+	cfg.Region = config.GetRegion()
+	cfg.RequestTimeoutMs = config.GetRequestTimeoutMs()
+	cfg.GcpCredentialJSON = config.GetGcpCredentialJSON()
+	return cfg
 }

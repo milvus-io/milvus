@@ -335,6 +335,7 @@ VectorMemIndex<T>::LoadWithoutAssemble(const BinarySet& binary_set,
         SetDim(empty_emb_list_state->dim);
         empty_emb_list_offsets_ = std::move(empty_emb_list_state->offsets);
         ImportValidData(index_, load_options);
+        NormalizeEmptyEmbListOffsets(empty_emb_list_offsets_);
     } else if (ContainsOnlyValidData(binary_set)) {
         if (config.contains(DIM_KEY)) {
             SetDim(GetDimFromConfig(config));
@@ -499,9 +500,6 @@ VectorMemIndex<T>::BuildWithDataset(const DatasetPtr& dataset,
         dataset,
         elem_type_ != DataType::NONE &&
             knowhere::get_el_metric_type(GetMetricType()).has_value());
-    if (id_map_only_build.empty_embedding_list) {
-        empty_emb_list_offsets_ = {0};
-    }
 
     knowhere::TimeRecorder rc("BuildWithoutIds", 1);
     LOG_INFO("start build memory index with KNOWHERE, build_id: {}",
@@ -516,6 +514,10 @@ VectorMemIndex<T>::BuildWithDataset(const DatasetPtr& dataset,
     LOG_INFO("build memory index with KNOWHERE done, build_id: {}",
              config.value("build_id", "unknown"));
     if (id_map_only_build.enabled) {
+        if (id_map_only_build.empty_embedding_list) {
+            empty_emb_list_offsets_.assign(
+                static_cast<size_t>(GetValidCount()) + 1, 0);
+        }
         return;
     }
     auto dim = index_.Dim();
@@ -1369,6 +1371,7 @@ VectorMemIndex<T>::LoadFromFile(const Config& config) {
         this->SetDim(empty_emb_list_state.dim);
         empty_emb_list_offsets_ = std::move(empty_emb_list_state.offsets);
         ImportValidData(index_, load_options);
+        NormalizeEmptyEmbListOffsets(empty_emb_list_offsets_);
     } else {
         LOG_INFO("load all-null nullable vector index valid data only...");
         AssertInfo(valid_data_count_codec && valid_data_codec,

@@ -17,6 +17,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
+	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -32,43 +33,27 @@ type CreateCCollectionRequest struct {
 
 // CreateCCollection creates a CCollection from a CreateCCollectionRequest.
 func CreateCCollection(req *CreateCCollectionRequest) (*CCollection, error) {
-	schemaBlob, err := proto.Marshal(req.Schema)
+	schemaBlob, err := schemautil.MarshalCollectionSchemaForNative(req.Schema)
 	if err != nil {
 		return nil, merr.WrapErrSegcoreMsg("marshal schema failed")
-	}
-	var indexMetaBlob []byte
-	if req.IndexMeta != nil {
-		indexMetaBlob, err = proto.Marshal(req.IndexMeta)
-		if err != nil {
-			return nil, merr.WrapErrSegcoreMsg("marshal index meta failed")
-		}
 	}
 	var ptr C.CCollection
 	status := C.NewCollection(unsafe.Pointer(&schemaBlob[0]), (C.int64_t)(len(schemaBlob)), &ptr)
 	if err := ConsumeCStatusIntoError(&status); err != nil {
 		return nil, err
 	}
-	if indexMetaBlob != nil {
-		status = C.SetIndexMeta(ptr, unsafe.Pointer(&indexMetaBlob[0]), (C.int64_t)(len(indexMetaBlob)))
-		if err := ConsumeCStatusIntoError(&status); err != nil {
-			C.DeleteCollection(ptr)
-			return nil, err
-		}
+	collection := &CCollection{collectionID: req.CollectionID, ptr: ptr, schema: req.Schema}
+	if err := collection.UpdateIndexMeta(req.IndexMeta); err != nil {
+		collection.Release()
+		return nil, err
 	}
 	if req.LoadFieldList != nil {
-		status = C.UpdateLoadFields(ptr, (*C.int64_t)(unsafe.Pointer(&req.LoadFieldList[0])),
-			C.int64_t(len(req.LoadFieldList)))
-		if err := ConsumeCStatusIntoError(&status); err != nil {
-			C.DeleteCollection(ptr)
+		if err := collection.UpdateLoadFields(req.LoadFieldList); err != nil {
+			collection.Release()
 			return nil, err
 		}
 	}
-	return &CCollection{
-		collectionID: req.CollectionID,
-		ptr:          ptr,
-		schema:       req.Schema,
-		indexMeta:    req.IndexMeta,
-	}, nil
+	return collection, nil
 }
 
 // CCollection is just a wrapper of the underlying C-structure CCollection.
@@ -108,7 +93,14 @@ func (c *CCollection) UpdateIndexMeta(meta *segcorepb.CollectionIndexMeta) error
 		return err
 	}
 
-	status := C.SetIndexMeta(c.ptr, unsafe.Pointer(&indexMetaBlob[0]), (C.int64_t)(len(indexMetaBlob)))
+	// A serialized empty definition is zero bytes. The C API requires a
+	// non-nil pointer even for an empty message.
+	var empty byte
+	data := &empty
+	if len(indexMetaBlob) > 0 {
+		data = &indexMetaBlob[0]
+	}
+	status := C.SetIndexMeta(c.ptr, unsafe.Pointer(data), C.int64_t(len(indexMetaBlob)))
 	if err := ConsumeCStatusIntoError(&status); err != nil {
 		return err
 	}
@@ -121,7 +113,7 @@ func (c *CCollection) UpdateSchema(sch *schemapb.CollectionSchema, version uint6
 		return merr.WrapErrServiceInternal("update collection schema with nil")
 	}
 
-	schemaBlob, err := proto.Marshal(sch)
+	schemaBlob, err := schemautil.MarshalCollectionSchemaForNative(sch)
 	if err != nil {
 		return err
 	}

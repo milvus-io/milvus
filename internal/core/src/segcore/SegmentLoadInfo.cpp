@@ -402,6 +402,8 @@ SegmentLoadInfo::ComputeDiffBinlogs(LoadDiff& diff, SegmentLoadInfo& new_info) {
             cur_field_binlog != nullptr &&
             !same_binlog_files(*cur_field_binlog, new_field_binlog);
 
+        bool can_drop_vector_group = !prefer_field_data;
+        bool gained_skippable_index = false;
         for (auto child_id : child_fields) {
             auto child_field_id = FieldId(child_id);
             if (!new_info.HasFieldInSchema(child_field_id)) {
@@ -421,6 +423,14 @@ SegmentLoadInfo::ComputeDiffBinlogs(LoadDiff& diff, SegmentLoadInfo& new_info) {
             bool group_mapping_differs =
                 iter == current_fields.end() ||
                 iter->second != new_field_binlog.fieldid();
+            const bool skipped_before = IndexSkipsRawFieldData(child_field_id);
+            const bool skips_now =
+                new_info.IndexSkipsRawFieldData(child_field_id);
+            can_drop_vector_group =
+                can_drop_vector_group && skips_now &&
+                (*new_info.schema_)[child_field_id].is_vector();
+            gained_skippable_index |=
+                iter != current_fields.end() && !skipped_before && skips_now;
             if (!group_mapping_differs && !group_files_changed) {
                 continue;
             }
@@ -440,6 +450,14 @@ SegmentLoadInfo::ComputeDiffBinlogs(LoadDiff& diff, SegmentLoadInfo& new_info) {
             diff.binlogs_to_replace.emplace_back(ids_to_replace,
                                                  new_field_binlog);
         }
+        // Release resident columns only when the whole vector group can go.
+        if (can_drop_vector_group && gained_skippable_index) {
+            for (auto child_id : child_fields) {
+                if (current_fields.contains(child_id)) {
+                    diff.field_data_to_drop.emplace(child_id);
+                }
+            }
+        }
     }
 
     // Find field data to drop: fields in current but not in new_info
@@ -450,8 +468,7 @@ SegmentLoadInfo::ComputeDiffBinlogs(LoadDiff& diff, SegmentLoadInfo& new_info) {
             continue;
         }
         if (new_binlog_fields.find(field_id) == new_binlog_fields.end()) {
-            if (prefer_field_data &&
-                new_info.field_index_has_raw_data_.count(fid) > 0) {
+            if (prefer_field_data && new_info.IndexSkipsRawFieldData(fid)) {
                 continue;
             }
             diff.field_data_to_drop.emplace(field_id);
@@ -540,40 +557,25 @@ SegmentLoadInfo::ComputeDiffColumnGroups(LoadDiff& diff,
             bool files_changed = cur_iter != cur_field_to_files.end() &&
                                  !same_files(*cur_iter->second, cg->files);
             bool is_replace_field = was_default_filled || files_changed;
-            bool index_has_raw_data =
-                new_info.field_index_has_raw_data_.count(fid) > 0;
+            bool skip_raw_field = new_info.IndexSkipsRawFieldData(fid);
             bool is_vector_field = IsVectorDataType(
                 new_info.schema_->operator[](fid).get_data_type());
-            // When a VECTOR field's index already carries the raw data
-            // (IVF_FLAT / DiskANN / HNSW-with-raw), the separate raw vector
-            // column is redundant and must NOT be made resident — neither eager
-            // nor "lazy" (the loon lazy path still materializes a
-            // ProxyChunkColumn and sets field_data_ready, so it stays on disk on
-            // top of the index, ~doubling the footprint). retrieve reconstructs
-            // the vector from the index (get_vector). Restricted to vector
-            // fields on purpose: scalar / JSON / ARRAY raw columns stay resident
-            // because their index-read paths do not cover every consumer
-            // (nullable Reverse_Lookup, column-scan-only exprs like TIMESTAMPTZ
-            // arith, etc.) — those are tracked separately. prefer_field_data is
-            // the explicit opt-in to keep both resident; system fields load.
+            // Indexed BM25 outputs and vectors retrievable from the index
+            // can omit the raw column. Scalar consumers still use the column.
             if (field_id >= START_USER_FIELDID && is_vector_field &&
-                index_has_raw_data && !prefer_field_data) {
-                // Free a stale resident copy on the no-raw-index -> raw-index
-                // reopen transition (the raw column was loaded because the
-                // current index had no raw data; now the index carries it).
-                // Steady state (already skipped, never resident) drops nothing.
+                skip_raw_field && !prefer_field_data) {
+                // Drop the old raw column when the new index makes it redundant.
                 if (cur_iter != cur_field_to_files.end() &&
-                    field_index_has_raw_data_.count(fid) == 0) {
+                    !IndexSkipsRawFieldData(fid)) {
                     diff.field_data_to_drop.emplace(field_id);
                 }
                 continue;
             }
             // Eager-load when: system field, OR schema says load AND
             // (we want to keep field data alongside index, OR index can't serve raw).
-            bool should_eager_load =
-                field_id < START_USER_FIELDID ||
-                (new_info.schema_->ShouldLoadField(fid) &&
-                 (prefer_field_data || !index_has_raw_data));
+            bool should_eager_load = field_id < START_USER_FIELDID ||
+                                     (new_info.schema_->ShouldLoadField(fid) &&
+                                      (prefer_field_data || !skip_raw_field));
             if (is_new_field) {
                 // Field not in current and not default-filled → new load
                 if (should_eager_load) {
@@ -625,8 +627,7 @@ SegmentLoadInfo::ComputeDiffColumnGroups(LoadDiff& diff,
             continue;
         }
         if (new_seen_field_ids.find(field_id) == new_seen_field_ids.end()) {
-            if (prefer_field_data &&
-                new_info.field_index_has_raw_data_.count(fid) > 0) {
+            if (prefer_field_data && new_info.IndexSkipsRawFieldData(fid)) {
                 continue;
             }
             diff.field_data_to_drop.emplace(field_id);
@@ -637,19 +638,18 @@ SegmentLoadInfo::ComputeDiffColumnGroups(LoadDiff& diff,
 void
 SegmentLoadInfo::ComputeDiffReloadFields(LoadDiff& diff,
                                          SegmentLoadInfo& new_info) {
-    // Find fields that were previously skipped (index had raw data)
-    // but now need loading (index no longer has raw data or was dropped).
-    // These fields need their raw data restored since the index no longer
-    // provides it. We put them into load paths (binlogs/column_groups) so
-    // that ApplyLoadDiff can rebuild the data from storage.
-    // Collect fields that need reload (index no longer has raw data)
+    const bool external_manifest =
+        new_info.HasManifestPath() && schema_->is_external_collection();
+    if (!external_manifest &&
+        SegcoreConfig::default_config()
+            .get_prefer_field_data_when_index_has_raw_data()) {
+        return;
+    }
     std::set<FieldId> fields_to_reload;
-    for (const auto& field_id : field_index_has_raw_data_) {
-        if (!new_info.HasFieldInSchema(field_id)) {
-            continue;
-        }
-        if (new_info.field_index_has_raw_data_.find(field_id) ==
-            new_info.field_index_has_raw_data_.end()) {
+    for (const auto& [field_id, _] : field_index_id_cache_) {
+        if (new_info.HasFieldInSchema(field_id) &&
+            IndexSkipsRawFieldData(field_id) &&
+            !new_info.IndexSkipsRawFieldData(field_id)) {
             fields_to_reload.emplace(field_id);
         }
     }
@@ -925,6 +925,10 @@ SegmentLoadInfo::ComputeDiffTextIndexes(LoadDiff& diff,
     for (const auto& [field_id, stats] : new_info.GetTextStatsLogs()) {
         auto fid = FieldId(field_id);
         if (!new_info.HasFieldInSchema(fid)) {
+            continue;
+        }
+        const auto& field_meta = (*new_info.schema_)[fid];
+        if (field_meta.is_array_text_field() && !field_meta.enable_match()) {
             continue;
         }
         auto it = new_text_indexed.find(fid);

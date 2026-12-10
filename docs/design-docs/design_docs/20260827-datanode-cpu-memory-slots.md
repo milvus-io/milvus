@@ -145,8 +145,28 @@ variable-width distributions are not a strict bound.
 | Import / preimport | File reader buffers and snapshot delete budgets; import includes importMemoryFactor |
 | Import V3 reshard / merge | Existing reshardmem working-set model |
 | Preimport V3 | Number of files x base buffer |
-| Copy segment | Memory floor for streaming copies |
+| Snapshot export / restore copy | copySegmentMemory |
 | External refresh | externalRefreshMemory |
+
+On 3.0, TEXT field input uses `max(recorded field/group bytes, rows * 64 KiB)`.
+Recorded bytes can contain only LOB references, so the estimate is not capped
+by the encoded group or segment size. Index and stats memory factors apply
+afterward. For 100,000 rows, the assumed input is about 6.1 GiB and the default
+2x factor reserves about 12.2 GiB. Larger recorded sizes are preserved. The
+64 KiB width is a fixed heuristic, not a schema limit or an RSS bound: longer
+average values can still be underpriced, while shorter values can be overpriced.
+
+This branch uses the fallback without per-field logical-size statistics.
+Estimation reads cached metadata only and adds no manifest, footer or LOB I/O.
+Unresolved schemas and index parameters retain the existing uncached segment
+fallback. Resolved estimates retain the existing per-task cache.
+
+Stats prices each requested TEXT field before applying column-group caps to
+other fields. Sums and memory scaling saturate rather than overflowing into a
+small reservation. A task larger than every worker waits for an idle worker and
+runs exclusively on that worker. Until it can be placed, the queue head blocks
+later worker dispatch; running tasks continue and different idle workers can
+execute oversized tasks concurrently.
 
 Field-width helpers live under internal/datacoord/fieldsize. Metadata size
 estimation reuses FixedFieldWidth, but legacy scalar-slot estimates remain in the
@@ -164,7 +184,7 @@ The fallback schema bound for a nullable fixed-dimension vector includes its
 validity bitmap and `4 * (rows + 1)` bytes for Arrow offsets. V2 file readers
 keep the whole-group estimate for fixed-width fields. The VarChar cap estimates
 field input, not the peak memory of decoding a whole group. Stats deduplicates
-shared column groups as logical input; parallel field readers and index-building
+shared groups for non-TEXT inputs; parallel field readers and index-building
 allocations are additional overhead represented by the stats factor, not a
 proven upper bound on RSS.
 
@@ -183,7 +203,7 @@ and TEXT LOBs can exceed this estimate and require measurement-based tuning.
 The existing refreshable `dataCoord.taskResource.*` settings remain: vectorIndexCPU
 8, analyzeCPU 8, clusteringCompactionCPU 8, defaultCPU 1; indexMemoryFactor,
 statsMemoryFactor, l0CompactionMemoryFactor, analyzeMemoryFactor and
-importMemoryFactor each 2; minTaskMemory 64MB; externalRefreshMemory 1GB.
+importMemoryFactor each 2; minTaskMemory 64MB; copySegmentMemory and externalRefreshMemory each 1GB.
 
 Regression tests cover exact selected-price propagation, memory-only admission,
 task bookings across scheduling rounds, exclusive progress and FIFO blocking, local
