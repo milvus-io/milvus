@@ -634,6 +634,7 @@ func TestExecuteDQLRejectsMissingSearchResult(t *testing.T) {
 
 type blockedFlushRecorder struct {
 	*httptest.ResponseRecorder
+	t           *testing.T
 	interrupted chan struct{}
 	skipFlushes int
 }
@@ -648,7 +649,11 @@ func (w *blockedFlushRecorder) FlushError() error {
 		w.skipFlushes--
 		return nil
 	}
-	<-w.interrupted
+	select {
+	case <-w.interrupted:
+	case <-time.After(5 * time.Second):
+		w.t.Error("transport did not set a write deadline on the blocked flush")
+	}
 	return context.DeadlineExceeded
 }
 
@@ -954,8 +959,16 @@ func TestExecuteDQLCompressionEndToEnd(t *testing.T) {
 		require.EqualValues(t, merr.Code(merr.ErrParameterTooLarge), res.body[HTTPReturnCode])
 	})
 
-	t.Run("compressed response transport deadline aborts flush", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
+	// The zstd pool reuses codecs with internal channels across requests.
+	// Run both deadlines on the real clock so those channels can be reused.
+	for _, tc := range []struct {
+		name        string
+		skipFlushes int
+	}{
+		{name: "compressed response transport deadline aborts flush"},
+		{name: "compressed response transport deadline aborts trailer finish", skipFlushes: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			stack := httpcompress.Handler(DQLStreamingHTTPHandler(engine))
 			req := httptest.NewRequest(http.MethodPost, versionalV2(EntityCategory, ExecuteDQLAction),
 				bytes.NewReader(zstdEncode(t, []byte(`{"requests":[{"search":{}}],"timeoutMs":0}`))))
@@ -964,33 +977,19 @@ func TestExecuteDQLCompressionEndToEnd(t *testing.T) {
 			req.Header.Set("Accept-Encoding", httpcompress.ContentEncodingZstd)
 			req.Header.Set(mhttp.HTTPHeaderRequestTimeout, "1")
 
-			rec := &blockedFlushRecorder{ResponseRecorder: httptest.NewRecorder(), interrupted: make(chan struct{})}
+			rec := &blockedFlushRecorder{
+				ResponseRecorder: httptest.NewRecorder(),
+				t:                t,
+				interrupted:      make(chan struct{}),
+				skipFlushes:      tc.skipFlushes,
+			}
 			require.PanicsWithValue(t, http.ErrAbortHandler, func() {
 				stack.ServeHTTP(rec, req)
 			})
 			require.Equal(t, http.StatusOK, rec.Code)
 			require.Equal(t, httpcompress.ContentEncodingZstd, rec.Header().Get("Content-Encoding"))
 		})
-	})
-
-	t.Run("compressed response transport deadline aborts trailer finish", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			stack := httpcompress.Handler(DQLStreamingHTTPHandler(engine))
-			req := httptest.NewRequest(http.MethodPost, versionalV2(EntityCategory, ExecuteDQLAction),
-				bytes.NewReader(zstdEncode(t, []byte(`{"requests":[{"search":{}}],"timeoutMs":0}`))))
-			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set("Content-Encoding", httpcompress.ContentEncodingZstd)
-			req.Header.Set("Accept-Encoding", httpcompress.ContentEncodingZstd)
-			req.Header.Set(mhttp.HTTPHeaderRequestTimeout, "1")
-
-			rec := &blockedFlushRecorder{ResponseRecorder: httptest.NewRecorder(), interrupted: make(chan struct{}), skipFlushes: 1}
-			require.PanicsWithValue(t, http.ErrAbortHandler, func() {
-				stack.ServeHTTP(rec, req)
-			})
-			require.Equal(t, http.StatusOK, rec.Code)
-			require.Equal(t, httpcompress.ContentEncodingZstd, rec.Header().Get("Content-Encoding"))
-		})
-	})
+	}
 
 	t.Run("compressed pre-commit transport timeout returns 408", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
