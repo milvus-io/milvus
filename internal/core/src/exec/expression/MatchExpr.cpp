@@ -129,6 +129,61 @@ MatchHitCount(MatchType match_type,
     return false;
 }
 
+bool
+IsMatchCountUndetermined(MatchType match_type,
+                         int64_t threshold,
+                         int64_t hits,
+                         int64_t unknowns,
+                         int64_t elements) {
+    if (unknowns == 0) {
+        return false;
+    }
+    switch (match_type) {
+        case MatchType::MatchAny:
+            return hits == 0;
+        case MatchType::MatchAll:
+            return hits < elements && hits + unknowns == elements;
+        case MatchType::MatchLeast:
+            return hits < threshold && hits + unknowns >= threshold;
+        case MatchType::MatchMost:
+            return hits <= threshold && hits + unknowns > threshold;
+        case MatchType::MatchExact:
+            return hits <= threshold && hits + unknowns >= threshold;
+        default:
+            ThrowInfo(UnexpectedError,
+                      "Unsupported match type: {}",
+                      static_cast<int>(match_type));
+    }
+    return false;
+}
+
+void
+CountRowHitsAndUnknowns(int64_t bitset_start,
+                        int64_t row_elem_count,
+                        const TargetBitmapView& match_bitset,
+                        const TargetBitmapView& valid_bitset,
+                        int64_t& hits,
+                        int64_t& unknowns) {
+    using word_t = TargetBitmapView::policy_type::data_type;
+    constexpr int64_t kWordBits = static_cast<int64_t>(8 * sizeof(word_t));
+
+    hits = 0;
+    unknowns = 0;
+    for (int64_t done = 0; done < row_elem_count; done += kWordBits) {
+        const size_t n =
+            static_cast<size_t>(std::min(kWordBits, row_elem_count - done));
+        const size_t pos = static_cast<size_t>(bitset_start + done);
+        const word_t full = (n == static_cast<size_t>(kWordBits))
+                                ? ~word_t(0)
+                                : ((word_t(1) << n) - 1);
+        const word_t v = valid_bitset.read(pos, n) & full;
+        const word_t m = match_bitset.read(pos, n) & v;
+        const word_t u = (~v) & full;
+        hits += __builtin_popcountll(m);
+        unknowns += __builtin_popcountll(u);
+    }
+}
+
 // One offset snapshot per batch: sequential batches retain their prefix
 // table; explicit offset batches retain requested row ranges, including repeats.
 struct MatchBatchOffsets {
@@ -259,6 +314,102 @@ DispatchMatchProcessing(bool use_offset_input,
                                                      valid_bitset,
                                                      result_bitset,
                                                      threshold);
+    }
+}
+
+void
+MaskUndeterminedGrowingRows(MatchType match_type,
+                            int64_t threshold,
+                            int64_t covered,
+                            bool use_offsets,
+                            bool has_offset_input,
+                            int64_t row_count,
+                            int64_t row_start,
+                            int64_t elem_start,
+                            const MatchBatchOffsets& batch_offsets,
+                            const OffsetVector* row_offsets,
+                            const OffsetVector* output_positions,
+                            bool has_candidates,
+                            const TargetBitmapView& candidates,
+                            const IStructElementOffsets* struct_element_offsets,
+                            const TargetBitmapView& match_bitset,
+                            const TargetBitmapView& match_valid_bitset,
+                            TargetBitmapView& result_bitset,
+                            TargetBitmapView& result_valid_view) {
+    if (use_offsets) {
+        const size_t n = output_positions != nullptr
+                             ? output_positions->size()
+                             : batch_offsets.ranges.size();
+        int64_t elem_cursor = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const auto position = output_positions ? (*output_positions)[i] : i;
+            const int64_t row_elem_count =
+                !batch_offsets.starts.empty()
+                    ? batch_offsets.starts[position + 1] -
+                          batch_offsets.starts[position]
+                    : batch_offsets.ranges[i].second -
+                          batch_offsets.ranges[i].first;
+            const int64_t row_id =
+                has_offset_input ? (*row_offsets)[i]
+                                 : row_start + static_cast<int64_t>(position);
+            if (row_id >= covered && result_valid_view[position] &&
+                row_elem_count > 0) {
+                int64_t hits = 0;
+                int64_t unknowns = 0;
+                CountRowHitsAndUnknowns(elem_cursor,
+                                        row_elem_count,
+                                        match_bitset,
+                                        match_valid_bitset,
+                                        hits,
+                                        unknowns);
+                if (IsMatchCountUndetermined(match_type,
+                                             threshold,
+                                             hits,
+                                             unknowns,
+                                             row_elem_count)) {
+                    result_bitset[position] = false;
+                    result_valid_view[position] = false;
+                }
+            }
+            elem_cursor += row_elem_count;
+        }
+        return;
+    }
+
+    if (row_start + row_count <= covered) {
+        return;
+    }
+    FixedVector<int32_t> copied_starts;
+    const int32_t* row_elem_starts = batch_offsets.starts.data();
+    if (batch_offsets.starts.empty()) {
+        copied_starts.resize(row_count + 1);
+        struct_element_offsets->CopyRowElementStarts(
+            row_start, row_count, copied_starts.data());
+        row_elem_starts = copied_starts.data();
+    }
+    const int64_t begin = std::max<int64_t>(0, covered - row_start);
+    for (int64_t i = begin; i < row_count; ++i) {
+        if (!result_valid_view[i] || (has_candidates && !candidates[i])) {
+            continue;
+        }
+        const int64_t row_elem_count =
+            row_elem_starts[i + 1] - row_elem_starts[i];
+        if (row_elem_count <= 0) {
+            continue;
+        }
+        int64_t hits = 0;
+        int64_t unknowns = 0;
+        CountRowHitsAndUnknowns(row_elem_starts[i] - elem_start,
+                                row_elem_count,
+                                match_bitset,
+                                match_valid_bitset,
+                                hits,
+                                unknowns);
+        if (IsMatchCountUndetermined(
+                match_type, threshold, hits, unknowns, row_elem_count)) {
+            result_bitset[i] = false;
+            result_valid_view[i] = false;
+        }
     }
 }
 
@@ -612,18 +763,30 @@ PhyMatchFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
 
     ApplyStructRowValidity(
         col_vec.get(), field_meta.get_id(), input, batch_rows);
-    if (segment_->type() == SegmentType::Growing) {
+    if (segment_->type() == SegmentType::Growing && !all_valid) {
         const auto covered = inputs_[0]->GrowingTextCoveredRowEnd();
         if (covered < active_count_) {
             TargetBitmapView valid_view(col_vec->GetValidRawData(),
                                         col_vec->size());
-            for (int64_t i = 0; i < batch_rows; ++i) {
-                const auto row_id = input ? (*input)[i] : current_pos_ + i;
-                if (row_id >= covered) {
-                    bitset_view[i] = false;
-                    valid_view[i] = false;
-                }
-            }
+            MaskUndeterminedGrowingRows(
+                match_type,
+                threshold,
+                covered,
+                use_offsets,
+                has_offset_input_,
+                batch_rows,
+                current_pos_,
+                elem_start,
+                batch_offsets,
+                row_offsets,
+                select_rows ? &output_positions : nullptr,
+                has_candidates,
+                candidates,
+                struct_element_offsets.get(),
+                match_result_bitset_view,
+                match_result_valid_view,
+                bitset_view,
+                valid_view);
         }
     }
     if (!has_offset_input_) {
