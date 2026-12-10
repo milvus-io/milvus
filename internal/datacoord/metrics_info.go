@@ -26,9 +26,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/json"
-	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
-	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
@@ -73,38 +71,6 @@ func (s *Server) getChannelsJSON(ctx context.Context, req *milvuspb.GetMetricsRe
 		}
 	}
 	return metricsinfo.MarshalGetMetricsValues(channels, err)
-}
-
-// mergeChannels merges the channel metrics from data nodes and channel watch infos from channel manager
-// dnChannels: a slice of Channel metrics from data nodes
-// dcChannels: a map of channel watch infos from the channel manager, keyed by node ID and channel name
-func mergeChannels(dnChannels []*metricsinfo.Channel, dcChannels map[int64]map[string]*datapb.ChannelWatchInfo) []*metricsinfo.Channel {
-	mergedChannels := make([]*metricsinfo.Channel, 0)
-
-	// Add or update channels from data nodes
-	for _, dnChannel := range dnChannels {
-		if dcChannelMap, ok := dcChannels[dnChannel.NodeID]; ok {
-			if dcChannel, ok := dcChannelMap[dnChannel.Name]; ok {
-				dnChannel.WatchState = dcChannel.State.String()
-				delete(dcChannelMap, dnChannel.Name)
-			}
-		}
-		mergedChannels = append(mergedChannels, dnChannel)
-	}
-
-	// Add remaining channels from channel manager
-	for nodeID, dcChannelMap := range dcChannels {
-		for _, dcChannel := range dcChannelMap {
-			mergedChannels = append(mergedChannels, &metricsinfo.Channel{
-				Name:         dcChannel.Vchan.ChannelName,
-				CollectionID: dcChannel.Vchan.CollectionID,
-				WatchState:   dcChannel.State.String(),
-				NodeID:       nodeID,
-			})
-		}
-	}
-
-	return mergedChannels
 }
 
 func (s *Server) getSegmentsJSON(ctx context.Context, req *milvuspb.GetMetricsRequest, jsonReq gjson.Result) (string, error) {
@@ -278,46 +244,6 @@ func (s *Server) getDataNodeMetrics(ctx context.Context, req *milvuspb.GetMetric
 	metrics, err := cli.GetMetrics(ctx, req)
 	if err != nil {
 		mlog.Warn(ctx, "invalid metrics of DataNode was found",
-			mlog.Err(err))
-		infos.ErrorReason = err.Error()
-		// err handled, returns nil
-		return infos, nil
-	}
-	infos.Name = metrics.GetComponentName()
-
-	if metrics.GetStatus().GetErrorCode() != commonpb.ErrorCode_Success {
-		mlog.Warn(ctx, "invalid metrics of DataNode was found",
-			mlog.Any("error_code", metrics.GetStatus().GetErrorCode()),
-			mlog.Any("error_reason", metrics.GetStatus().GetReason()))
-		infos.ErrorReason = metrics.GetStatus().GetReason()
-		return infos, nil
-	}
-
-	err = metricsinfo.UnmarshalComponentInfos(metrics.GetResponse(), &infos)
-	if err != nil {
-		mlog.Warn(ctx, "invalid metrics of DataNode found",
-			mlog.Err(err))
-		infos.ErrorReason = err.Error()
-		return infos, nil
-	}
-	infos.HasError = false
-	return infos, nil
-}
-
-func (s *Server) getIndexNodeMetrics(ctx context.Context, req *milvuspb.GetMetricsRequest, node types.DataNodeClient) (metricsinfo.DataNodeInfos, error) {
-	infos := metricsinfo.DataNodeInfos{
-		BaseComponentInfos: metricsinfo.BaseComponentInfos{
-			HasError: true,
-			ID:       int64(uniquegenerator.GetUniqueIntGeneratorIns().GetInt()),
-		},
-	}
-	if node == nil {
-		return infos, merr.WrapErrServiceInternalMsg("index node is nil")
-	}
-
-	metrics, err := node.GetMetrics(ctx, req)
-	if err != nil {
-		mlog.Warn(ctx, "invalid metrics of IndexNode was found",
 			mlog.Err(err))
 		infos.ErrorReason = err.Error()
 		// err handled, returns nil

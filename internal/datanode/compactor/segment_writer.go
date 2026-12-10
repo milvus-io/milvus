@@ -31,7 +31,6 @@ import (
 	"github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/compaction"
 	"github.com/milvus-io/milvus/internal/flushcommon/io"
-	"github.com/milvus-io/milvus/internal/flushcommon/writebuffer"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -523,11 +522,32 @@ func (w *SegmentWriter) FlushAndIsEmpty() bool {
 	return w.writer.GetWrittenUncompressed() == 0
 }
 
-func (w *SegmentWriter) GetTimeRange() *writebuffer.TimeRange {
-	return writebuffer.NewTimeRange(w.tsFrom, w.tsTo)
+// TimeRange is a range of timestamp contains the min-timestamp and max-timestamp
+type TimeRange struct {
+	timestampMin typeutil.Timestamp
+	timestampMax typeutil.Timestamp
 }
 
-func (w *SegmentWriter) SerializeYield() ([]*storage.Blob, *writebuffer.TimeRange, error) {
+func NewTimeRange(min, max typeutil.Timestamp) *TimeRange {
+	return &TimeRange{
+		timestampMin: min,
+		timestampMax: max,
+	}
+}
+
+func (tr *TimeRange) GetMinTimestamp() typeutil.Timestamp {
+	return tr.timestampMin
+}
+
+func (tr *TimeRange) GetMaxTimestamp() typeutil.Timestamp {
+	return tr.timestampMax
+}
+
+func (w *SegmentWriter) GetTimeRange() *TimeRange {
+	return NewTimeRange(w.tsFrom, w.tsTo)
+}
+
+func (w *SegmentWriter) SerializeYield() ([]*storage.Blob, *TimeRange, error) {
 	w.writer.Flush()
 	w.writer.Close()
 

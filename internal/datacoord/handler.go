@@ -255,7 +255,7 @@ func retrieveQuerySegments(validSegmentInfos map[int64]*meta.SegmentInfo,
 ) (typeutil.UniqueSet, typeutil.UniqueSet) {
 	segmentIndexed := func(segID UniqueID) bool {
 		segment := validSegmentInfos[segID]
-		return indexed.Contain(segID) || (segment != nil && (segment.GetIsSorted() || segment.GetIsSortedByNamespace()) && segment.GetNumOfRows() < Params.DataCoordCfg.MinSegmentNumRowsToEnableIndex.GetAsInt64())
+		return indexed.Contain(segID) || (segment != nil && segment.GetIsSorted() && segment.GetNumOfRows() < Params.DataCoordCfg.MinSegmentNumRowsToEnableIndex.GetAsInt64())
 	}
 	fallbackParentReady := func(segID UniqueID) bool { return indexed.Contain(segID) }
 	return meta.RetrieveSegment(validSegmentInfos, flushedIDs, droppedIDs, segmentIndexed, fallbackParentReady)

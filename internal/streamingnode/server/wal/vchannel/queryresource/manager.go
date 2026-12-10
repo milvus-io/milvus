@@ -12,27 +12,43 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walview"
+	streamingstatus "github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
+	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 )
 
 type ViewBuilder func(meta *viewpb.QueryViewMeta) (walview.VChannelWALView, bool)
 
+// CaptureView prepares durable metadata outside the dispatcher lock, then calls
+// install while ordered WAL event delivery is paused at the captured frontier.
+type CaptureView func(context.Context, *viewpb.QueryViewMeta, func(walview.VChannelWALView)) error
+
+// A registration retains the same publication check across scheduler retries.
+type assignmentCheckFactory func(*viewpb.QueryViewMeta) func(context.Context) error
+
 type Config struct {
-	ChunkManager     storage.ChunkManager
-	Builders         []QueryRuntimeModuleBuilder
-	Scheduler        nodescheduler.Scheduler
-	Dispatcher       *Dispatcher
-	LoadInfoProvider LoadInfoProvider
+	NewAssignmentCheck assignmentCheckFactory
+	// RetryFailedPreparation keeps replica-local failures pending while following a writer.
+	RetryFailedPreparation func() bool
+	CaptureView            CaptureView
+	ChunkManager           storage.ChunkManager
+	Builders               []QueryRuntimeModuleBuilder
+	Scheduler              nodescheduler.Scheduler
+	Dispatcher             *Dispatcher
+	LoadInfoProvider       LoadInfoProvider
 }
 
 type Manager struct {
-	chunkManager   storage.ChunkManager
-	partitionStats map[partitionStatsKey]*partitionStatsResource
-	mu             sync.Mutex
+	newAssignmentCheck     assignmentCheckFactory
+	retryFailedPreparation func() bool
+	captureView            CaptureView
+	chunkManager           storage.ChunkManager
+	partitionStats         map[partitionStatsKey]*partitionStatsResource
+	mu                     sync.Mutex
 	// Detached builds must stop before their resources can be closed.
 	releasing sync.WaitGroup
 
@@ -51,9 +67,10 @@ type Manager struct {
 }
 
 type queryViewRef struct {
-	resources      *viewResources
-	prepared       bool
-	statsResources []*partitionStatsResource
+	checkAssignments func(context.Context) error
+	resources        *viewResources
+	prepared         bool
+	statsResources   []*partitionStatsResource
 	// Published once after successful preparation; borrowed read-only by queries.
 	statsSnapshots  map[int64]*storage.PartitionStatsSnapshot
 	meta            *viewpb.QueryViewMeta
@@ -63,11 +80,14 @@ type queryViewRef struct {
 
 func NewManager(config Config) *Manager {
 	return &Manager{
-		chunkManager:     config.ChunkManager,
-		builders:         defaultQueryRuntimeModuleBuilders(config.Builders),
-		scheduler:        config.Scheduler,
-		dispatcher:       config.Dispatcher,
-		loadInfoProvider: config.LoadInfoProvider,
+		newAssignmentCheck:     config.NewAssignmentCheck,
+		retryFailedPreparation: config.RetryFailedPreparation,
+		captureView:            config.CaptureView,
+		chunkManager:           config.ChunkManager,
+		builders:               defaultQueryRuntimeModuleBuilders(config.Builders),
+		scheduler:              config.Scheduler,
+		dispatcher:             config.Dispatcher,
+		loadInfoProvider:       config.LoadInfoProvider,
 	}
 }
 
@@ -75,6 +95,15 @@ func NewManager(config Config) *Manager {
 // when needed. The caller should hold the owning VChannel state lock so build
 // observes a consistent DataView snapshot.
 func (m *Manager) AcquireLocked(req snview.AcquireResource, build ViewBuilder) {
+	if !m.TryAcquireLocked(req, build) {
+		m.Reject(req)
+	}
+}
+
+// TryAcquireLocked returns false without registering or notifying when the
+// retained runtime cannot admit this version. A follower can reconsider it
+// after the conflicting references have been released.
+func (m *Manager) TryAcquireLocked(req snview.AcquireResource, build ViewBuilder) bool {
 	if req.Meta == nil || req.Meta.GetVersion() == nil || req.Meta.GetVersion().GetDataVersion() == nil {
 		panic("query view meta version is nil")
 	}
@@ -83,36 +112,47 @@ func (m *Manager) AcquireLocked(req snview.AcquireResource, build ViewBuilder) {
 		m.mu.Unlock()
 		panic("vchannel query resource is closed")
 	}
-	if _, ok := m.refs[req.Key]; !ok {
+	ref, exists := m.refs[req.Key]
+	if !exists {
 		version := req.Key.QueryViewVersion.DataVersion
-		if m.err != nil || (len(m.refs) != 0 && m.latestDataVersion.GT(version) && !m.retainsReadBaseLocked(req.Meta)) {
+		if (m.err != nil && !m.retriesLocalFailures()) || (len(m.refs) != 0 && m.latestDataVersion.GT(version) && !m.retainsReadBaseLocked(req.Meta)) {
 			m.mu.Unlock()
-			m.Reject(req)
-			return
+			return false
 		}
-		if version.GT(m.latestDataVersion) {
+		if len(m.refs) == 0 || version.GT(m.latestDataVersion) {
 			m.latestDataVersion = version
 		}
 		if m.refs == nil {
 			m.refs = make(map[qviews.QueryViewKey]queryViewRef)
 		}
-		m.refs[req.Key] = queryViewRef{
-			statsResources:  m.acquirePartitionStatsLocked(snviewAcquireStats{req.Meta.GetCollectionId(), req.Meta.GetVchannel(), req.PartitionStats}),
-			meta:            proto.Clone(req.Meta).(*viewpb.QueryViewMeta),
-			onReady:         req.OnReady,
-			onUnrecoverable: req.OnUnrecoverable,
+		ref.meta = req.Meta
+		if m.newAssignmentCheck != nil {
+			ref.checkAssignments = m.newAssignmentCheck(req.Meta)
 		}
+		ref.statsResources = m.acquirePartitionStatsLocked(snviewAcquireStats{req.Meta.GetCollectionId(), req.Meta.GetVchannel(), req.PartitionStats})
+	}
+	if !exists || req.Retry {
+		// Each attempt owns a distinct metadata pointer so an old readiness
+		// task cannot complete the new registration. A retry retains the
+		// original read base, resources, priority and reclamation watermark.
+		ref.meta = proto.CloneOf(ref.meta)
+		ref.onReady = req.OnReady
+		ref.onUnrecoverable = req.OnUnrecoverable
+		ref.prepared = false
+		m.refs[req.Key] = ref
 		if m.runtime == nil && m.task == nil {
-			m.startBuildLocked(m.oldestQueryViewMetaLocked(), build)
+			m.startBuildLocked(m.oldestQueryViewLocked().meta, build)
 		} else if m.runtime != nil && m.task == nil && m.err == nil {
-			ref := m.refs[req.Key]
-			ref.resources = m.runtime.bindView(ref.meta)
-			m.refs[req.Key] = ref
+			if ref.resources == nil {
+				ref.resources = m.runtime.bindView(ref.meta)
+				m.refs[req.Key] = ref
+			}
 			m.submitReadyLocked(req.Key, ref)
 		}
 	}
 	m.updateBuildPriorityLocked()
 	m.mu.Unlock()
+	return true
 }
 
 // A published-schema placement repair may arrive after a newer schema. Its
@@ -140,7 +180,7 @@ func (m *Manager) TryBuildLocked(build ViewBuilder) {
 	if m.closed || m.err != nil || len(m.refs) == 0 || m.runtime != nil || m.task != nil {
 		return
 	}
-	m.startBuildLocked(m.oldestQueryViewMetaLocked(), build)
+	m.startBuildLocked(m.oldestQueryViewLocked().meta, build)
 }
 
 func (m *Manager) Release(req snview.ReleaseResource) {
@@ -190,6 +230,9 @@ func (m *Manager) Release(req snview.ReleaseResource) {
 	}
 	m.mu.Unlock()
 	cancelTask(task)
+	if runtime != nil {
+		runtime.stop()
+	}
 	if task != nil {
 		// Release can run under the shard/owner lock. Neither that caller nor
 		// a scheduler worker may wait for a build that needs the same lock/worker.
@@ -202,7 +245,6 @@ func (m *Manager) Release(req snview.ReleaseResource) {
 		return
 	}
 	if runtime != nil {
-		runtime.stop()
 		m.scheduler.Submit(resourceReleaseTask{runtime: runtime, resources: resources, closeRuntime: true, onDropped: func() {
 			defer m.releasing.Done()
 			if req.OnDropped != nil {
@@ -262,6 +304,14 @@ func (m *Manager) OldestDataVersion() (qviews.DataVersion, bool) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.captureView != nil {
+		// A preparing replica may still need any earlier seal to catch up.
+		for _, ref := range m.refs {
+			if !ref.prepared && ref.meta.GetRequiredStreamingVersion() > 0 {
+				return qviews.DataVersion{}, true
+			}
+		}
+	}
 	return minQueryViewDataVersion(m.refs)
 }
 
@@ -279,6 +329,9 @@ func (m *Manager) Close() {
 	m.mu.Unlock()
 
 	cancelTask(task)
+	if runtime != nil {
+		runtime.stop()
+	}
 	if task != nil {
 		_, _ = task.Result()
 	}
@@ -298,12 +351,15 @@ func (m *Manager) ObserveEvent(ctx context.Context, event walview.VChannelResour
 }
 
 func (m *Manager) startBuildLocked(meta *viewpb.QueryViewMeta, build ViewBuilder) bool {
-	if build == nil {
-		panic("query resource view builder is nil")
-	}
-	view, ok := build(meta)
-	if !ok {
-		return false
+	var view walview.VChannelWALView
+	var runtime *QueryRuntime
+	if m.captureView == nil {
+		var ok bool
+		if view, ok = build(meta); !ok {
+			return false
+		}
+		runtime = newQueryRuntime(m.dispatcher, m.newModules()...)
+		m.runtime = runtime
 	}
 	if m.scheduler == nil {
 		m.scheduler = nodescheduler.Get()
@@ -311,8 +367,7 @@ func (m *Manager) startBuildLocked(meta *viewpb.QueryViewMeta, build ViewBuilder
 	if m.dispatcher == nil {
 		panic("query resource dispatcher is nil")
 	}
-	runtime := newQueryRuntime(m.dispatcher, m.newModules()...)
-	m.runtime = runtime
+
 	withOwnerLock := view.WithResourceEventLock
 	var task *resourceBuildTask
 	task = newResourceBuildTask(func(ctx context.Context) (*QueryRuntime, error) {
@@ -323,26 +378,52 @@ func (m *Manager) startBuildLocked(meta *viewpb.QueryViewMeta, build ViewBuilder
 			// Each retry captures a fresh snapshot and installs its live observer in
 			// the same owner critical section. Never Prepare a partially built module.
 			var captureErr error
-			capture := func() {
+			install := func(captured walview.VChannelWALView) {
 				m.mu.Lock()
 				defer m.mu.Unlock()
 				if m.closed || m.task == nil || m.task.task != task || len(m.refs) == 0 {
 					captureErr = context.Canceled
 					return
 				}
-				var ok bool
-				view, ok = build(m.oldestQueryViewMetaLocked())
-				if !ok {
-					captureErr = nodescheduler.ErrDelay
-					return
-				}
+				view = captured
 				runtime = newQueryRuntime(m.dispatcher, m.newModules()...)
 				m.runtime = runtime
 			}
-			if withOwnerLock != nil {
-				withOwnerLock(capture)
+			m.mu.Lock()
+			if len(m.refs) == 0 || m.closed {
+				m.mu.Unlock()
+				return nil, context.Canceled
+			}
+			target := m.oldestQueryViewLocked()
+			m.mu.Unlock()
+			if m.captureView != nil {
+				if target.checkAssignments != nil {
+					if err := target.checkAssignments(ctx); err != nil {
+						return nil, err
+					}
+				}
+				if err := m.captureView(ctx, target.meta, install); err != nil {
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+					if !m.retriesLocalFailures() && isUnrecoverableCaptureError(err) {
+						return nil, err
+					}
+					return nil, errors.Mark(err, nodescheduler.ErrDelay)
+				}
 			} else {
-				capture()
+				capture := func() {
+					if snapshot, ok := build(target.meta); ok {
+						install(snapshot)
+					} else {
+						captureErr = nodescheduler.ErrDelay
+					}
+				}
+				if withOwnerLock != nil {
+					withOwnerLock(capture)
+				} else {
+					capture()
+				}
 			}
 			if captureErr != nil {
 				return nil, captureErr
@@ -367,7 +448,7 @@ func (m *Manager) startBuildLocked(meta *viewpb.QueryViewMeta, build ViewBuilder
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if !retryablePreparationError(err) {
+		if !m.retriesLocalFailures() && !retryablePreparationError(err) {
 			return nil, err
 		}
 		mlog.Warn(ctx, "retry query runtime preparation", mlog.FieldVChannel(view.VChannel), mlog.Err(err))
@@ -378,16 +459,16 @@ func (m *Manager) startBuildLocked(meta *viewpb.QueryViewMeta, build ViewBuilder
 	return true
 }
 
-func (m *Manager) oldestQueryViewMetaLocked() *viewpb.QueryViewMeta {
+func (m *Manager) oldestQueryViewLocked() queryViewRef {
 	var oldest qviews.QueryViewVersion
-	var meta *viewpb.QueryViewMeta
+	var selected queryViewRef
 	for key, ref := range m.refs {
-		if meta == nil || oldest.GT(key.QueryViewVersion) {
+		if selected.meta == nil || oldest.GT(key.QueryViewVersion) {
 			oldest = key.QueryViewVersion
-			meta = ref.meta
+			selected = ref
 		}
 	}
-	return meta
+	return selected
 }
 
 func (m *Manager) resolveLoadInfo(ctx context.Context, view walview.VChannelWALView) (walview.VChannelWALView, error) {
@@ -499,13 +580,24 @@ func (m *Manager) prepareViewRef(ctx context.Context, key qviews.QueryViewKey, r
 			return err
 		}
 		defer end()
+		if ref.checkAssignments != nil {
+			if err := ref.checkAssignments(ctx); err != nil {
+				return err
+			}
+		}
 		for _, resource := range ref.statsResources {
 			if err := resource.prepare(ctx, m.chunkManager); err != nil {
 				return err
 			}
 		}
-		if err := runtime.PrepareQueryView(ctx); err != nil {
-			return err
+		var prepareErr error
+		if ref.meta.RequiredStreamingVersion > 0 {
+			prepareErr = runtime.PrepareQueryViewForVersion(ctx, ref.meta.RequiredStreamingVersion)
+		} else {
+			prepareErr = runtime.PrepareQueryView(ctx)
+		}
+		if prepareErr != nil {
+			return prepareErr
 		}
 		if err := ref.resources.prepare(ctx, m.loadInfoProvider); err != nil {
 			return err
@@ -530,9 +622,9 @@ func (m *Manager) prepareViewRef(ctx context.Context, key qviews.QueryViewKey, r
 			if obsolete {
 				return nil
 			}
-			return err
+			return errors.Mark(err, nodescheduler.ErrDelay)
 		}
-		if !retryablePreparationError(err) {
+		if !m.retriesLocalFailures() && !retryablePreparationError(err) {
 			m.mu.Lock()
 			currentRef, ok := m.refs[key]
 			current := ok && currentRef.meta == ref.meta && m.runtime == runtime && m.task == nil && m.err == nil
@@ -565,12 +657,47 @@ func (m *Manager) prepareViewRef(ctx context.Context, key qviews.QueryViewKey, r
 	return nil
 }
 
+func (m *Manager) retriesLocalFailures() bool {
+	return m.retryFailedPreparation != nil && m.retryFailedPreparation()
+}
+
+func clientStreamingError(err error) *streamingstatus.StreamingError {
+	var st *streamingstatus.StreamingClientStatus
+	if errors.As(err, &st) {
+		return st.TryIntoStreamingError()
+	}
+	return nil
+}
+
+// Snapshot capture reads etcd and object storage, which can return unclassified transient errors.
+func isUnrecoverableCaptureError(err error) bool {
+	if !retry.IsRecoverable(err) {
+		return true
+	}
+	var sErr *streamingstatus.StreamingError
+	if errors.As(err, &sErr) && sErr.IsUnrecoverable() {
+		return true
+	}
+	sErr = clientStreamingError(err)
+	return sErr != nil && sErr.IsUnrecoverable()
+}
+
 func retryablePreparationError(err error) bool {
-	if errors.Is(err, nodescheduler.ErrDelay) || merr.IsRetryableErr(err) || errors.Is(err, context.DeadlineExceeded) {
+	if !retry.IsRecoverable(err) {
+		return false
+	}
+	var sErr *streamingstatus.StreamingError
+	if errors.As(err, &sErr) {
+		return !sErr.IsUnrecoverable()
+	}
+	if e := clientStreamingError(err); e != nil {
+		return !e.IsUnrecoverable()
+	}
+	if errors.Is(err, nodescheduler.ErrDelay) || merr.IsRetryableErr(err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return true
 	}
 	switch status.Code(err) {
-	case codes.Unavailable, codes.DeadlineExceeded, codes.ResourceExhausted:
+	case codes.Canceled, codes.Unavailable, codes.DeadlineExceeded, codes.ResourceExhausted:
 		return true
 	}
 	return false

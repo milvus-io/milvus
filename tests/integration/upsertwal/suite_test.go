@@ -40,6 +40,8 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/streamingnode/client/handler/producer"
 	walpoint "github.com/milvus-io/milvus/internal/streamingnode/server/wal/failpoint"
+	"github.com/milvus-io/milvus/internal/util/sessionutil"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/service/discoverer"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -47,6 +49,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 	"github.com/milvus-io/milvus/tests/integration"
 	"github.com/milvus-io/milvus/tests/integration/cluster"
 	"github.com/milvus-io/milvus/tests/integration/cluster/process"
@@ -249,23 +252,28 @@ func rawProducer(t *testing.T, ctx context.Context, c *cluster.MiniClusterV3, vc
 	pchannel := funcutil.ToPhysicalChannel(vchannel)
 	var cli producer.Producer
 	var conn *grpc.ClientConn
+	session := sessionutil.NewSessionWithEtcd(ctx, path.Join(c.RootPath(), "meta"), c.EtcdCli)
 	require.Eventually(t, func() bool {
-		var meta streamingpb.PChannelMeta
-		response, err := c.EtcdCli.Get(ctx, path.Join(c.RootPath(), "meta", "streamingcoord-meta", "pchannel", pchannel))
-		if err != nil || len(response.Kvs) != 1 || proto.Unmarshal(response.Kvs[0].Value, &meta) != nil ||
-			meta.GetChannel().GetTerm() <= 0 || meta.GetNode().GetAddress() == "" {
-			return false
-		}
-		probe, cancel := context.WithTimeout(ctx, time.Second)
-		defer cancel()
-		conn, err = process.DailGRPClient(probe, meta.GetNode().GetAddress(), c.RootPath(), meta.GetNode().GetServerId())
+		nodes, _, err := session.GetSessions(ctx, typeutil.StreamingNodeRole)
 		if err != nil {
 			return false
 		}
-		cli, err = producer.CreateProducer(ctx, &producer.ProducerOptions{Assignment: &types.PChannelInfoAssigned{
-			Channel: types.NewPChannelInfoFromProto(meta.GetChannel()),
-			Node:    types.NewStreamingNodeInfoFromProto(meta.GetNode()),
-		}}, streamingpb.NewStreamingNodeHandlerServiceClient(conn))
+		writers := make(discoverer.WALWriters)
+		for _, node := range nodes {
+			writers.Observe(&node.SessionRaw)
+		}
+		writer, ok := writers[pchannel]
+		if !ok || writer.Session == nil || writer.Session.Address == "" {
+			return false
+		}
+		assigned := writer.Assignment()
+		probe, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+		conn, err = process.DailGRPClient(probe, assigned.Node.Address, c.RootPath(), assigned.Node.ServerID)
+		if err != nil {
+			return false
+		}
+		cli, err = producer.CreateProducer(ctx, &producer.ProducerOptions{Assignment: &assigned}, streamingpb.NewStreamingNodeHandlerServiceClient(conn))
 		if err != nil {
 			_ = conn.Close()
 			return false

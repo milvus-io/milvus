@@ -39,6 +39,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/function/models"
 	"github.com/milvus-io/milvus/internal/util/function/rerank"
 	"github.com/milvus-io/milvus/internal/util/grpcclient"
+	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/segcore"
@@ -121,6 +122,12 @@ type SearchTask struct {
 	resultSizeInsufficient bool
 	isTopkReduce           bool
 	isRecallEvaluation     bool
+	// planOnly marks a task that runs PreExecute only, never Execute.
+	// PreExecute then skips embedding the query text through the
+	// collection's model provider; a new PreExecute step that calls a query
+	// node or a model provider must check it too. The hybrid path does not:
+	// ExplainSearch, the only setter, rejects sub-requests up front.
+	planOnly bool
 
 	translatedOutputFields []string
 	userOutputFields       []string
@@ -235,6 +242,14 @@ func NewSearchTask(ctx context.Context, node taskmodel.TaskNode, sched *schedule
 		mustUsePartitionKey:    paramtable.Get().ProxyCfg.MustUsePartitionKey.GetAsBool(),
 		chMgr:                  node.ChMgr(),
 	}
+}
+
+// ResultSchema returns the schema bound to this execution.
+func (t *SearchTask) ResultSchema() *schemapb.CollectionSchema {
+	if t.schema == nil {
+		return nil
+	}
+	return t.schema.CollectionSchema
 }
 
 // NewHybridSearchTask constructs a search task for a HybridSearchRequest. Unlike
@@ -427,12 +442,15 @@ func (t *SearchTask) PreExecute(ctx context.Context) (retErr error) {
 	t.resolvedCollectionName = collectionInfo.Schema.GetName()
 
 	t.partitionKeyMode = t.schema.IsPartitionKeyCollection()
-	partitionNames, namespaceAsPartition, err := resolveNamespacePartitionNames(t.schema.CollectionSchema, t.request.Namespace, t.request.GetPartitionNames())
-	if err != nil {
+	if err := common.CheckNamespaceUnsupported(t.request.Namespace); err != nil {
 		return err
 	}
-	if namespaceAsPartition {
-		t.request.PartitionNames = partitionNames
+	for _, subReq := range t.request.GetSubReqs() {
+		if subReq != nil {
+			if err := common.CheckNamespaceUnsupported(subReq.Namespace); err != nil {
+				return err
+			}
+		}
 	}
 	if t.partitionKeyMode && len(t.request.GetPartitionNames()) != 0 {
 		return merr.WrapErrParameterInvalidMsg("not support manually specifying the partition names if partition key mode is used")
@@ -590,6 +608,14 @@ func (t *SearchTask) PreExecute(ctx context.Context) (retErr error) {
 	}
 
 	t.resultBuf = typeutil.NewConcurrentSet[*internalpb.SearchResults]()
+	if t.GetCollectSearchReadUsage() {
+		if t.aggCtx != nil {
+			t.SearchReadFieldIds = append(t.SearchReadFieldIds, t.aggCtx.ReadFieldIDs()...)
+		}
+		for _, order := range t.orderByFields {
+			t.SearchReadFieldIds = append(t.SearchReadFieldIds, order.FieldID)
+		}
+	}
 
 	if err = ValidateTask(t); err != nil {
 		return err
@@ -788,9 +814,6 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 		t.needRequery = len(t.request.GetOutputFields()) > 0
 	}
 	t.needRequery = t.needRequery || (t.rerankMeta != nil && len(t.rerankMeta.GetInputFieldNames()) > 0)
-	if t.skipRequeryByNamespacePartitionMode() {
-		t.needRequery = false
-	}
 
 	t.SubReqs = make([]*internalpb.SubSearchRequest, len(t.request.GetSubReqs()))
 	t.queryInfos = make([]*planpb.QueryInfo, len(t.request.GetSubReqs()))
@@ -973,7 +996,6 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 			plan.DynamicFields = t.userDynamicFields
 		}
 		t.retainRerankDynamicFields(plan)
-		plan.Namespace = NamespaceForPlan(t.schema.CollectionSchema, t.request.Namespace)
 		plan.QuerynodeFunctionChains = querynodeFunctionChains
 
 		internalSubReq.SerializedExprPlan, filterPlanSize, err = MarshalPlanWithMembershipFilterSizeLimit(plan, filterPlanSize)
@@ -1291,9 +1313,6 @@ func (t *SearchTask) initSearchRequest(ctx context.Context) error {
 			t.needRequery = len(vectorOutputFields) > 0 || len(textOutputFields) > 0
 		}
 	}
-	if t.skipRequeryByNamespacePartitionMode() {
-		t.needRequery = false
-	}
 	var rerankInputFieldIDs []int64
 	if t.rerankMeta != nil {
 		rerankInputFieldIDs = t.rerankMeta.GetInputFieldIDs()
@@ -1321,7 +1340,6 @@ func (t *SearchTask) initSearchRequest(ctx context.Context) error {
 		}
 	}
 	t.retainRerankDynamicFields(plan)
-	plan.Namespace = NamespaceForPlan(t.schema.CollectionSchema, t.request.Namespace)
 	plan.QuerynodeFunctionChains = querynodeFunctionChains
 
 	// Propagate agg-path overrides into queryInfo BEFORE plan serialization so
@@ -1415,7 +1433,7 @@ func (t *SearchTask) initSearchRequest(ctx context.Context) error {
 	t.GroupByFieldId = queryInfo.GroupByFieldId
 	t.GroupByFieldIds = queryInfo.GroupByFieldIds
 	t.GroupSize = queryInfo.GroupSize
-	if embedding.HasNonBM25AndMinHashFunctions(t.schema.Functions, []int64{queryInfo.GetQueryFieldId()}) {
+	if !t.planOnly && embedding.HasNonBM25AndMinHashFunctions(t.schema.Functions, []int64{queryInfo.GetQueryFieldId()}) {
 		ctx, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "Proxy-Search-call-function-udf")
 		defer sp.End()
 		exec, err := embedding.NewFunctionExecutor(t.schema.CollectionSchema, nil, &models.ModelExtraInfo{ClusterID: paramtable.Get().CommonCfg.ClusterPrefix.GetValue(), DBName: t.request.GetDbName()})
@@ -1455,12 +1473,6 @@ func (t *SearchTask) retainRerankDynamicFields(plan *planpb.PlanNode) {
 		}
 	}
 	plan.DynamicFields = fields.Collect()
-}
-
-func (t *SearchTask) skipRequeryByNamespacePartitionMode() bool {
-	return t.schema != nil &&
-		t.schema.CollectionSchema != nil &&
-		NamespacePartitionModeEnabled(t.schema.CollectionSchema)
 }
 
 // convertPlaceholderIfNeeded converts fp32 vectors to fp16/bf16 if the target field uses lower precision.
@@ -1551,23 +1563,6 @@ func (t *SearchTask) tryGeneratePlan(
 }
 
 func (t *SearchTask) tryParsePartitionIDsFromPlan(plan *planpb.PlanNode) ([]int64, error) {
-	if NamespacePartitionKeyMode(t.schema.CollectionSchema) && t.request.Namespace != nil {
-		hashedPartitionNames, err := AssignNamespacePartitionKey(t.ctx, t.GetMetaCache(), t.request.GetDbName(), t.collectionName, t.schema.CollectionSchema, t.request.Namespace)
-		if err != nil {
-			mlog.Warn(t.ctx, "failed to assign namespace partition key", mlog.Err(err))
-			return nil, err
-		}
-		if len(hashedPartitionNames) > 0 {
-			PartitionIDs, err2 := GetPartitionIDs(t.ctx, t.GetMetaCache(), t.request.GetDbName(), t.collectionName, hashedPartitionNames)
-			if err2 != nil {
-				mlog.Warn(t.ctx, "failed to get namespace partition ids", mlog.Err(err2))
-				return nil, err2
-			}
-			return PartitionIDs, nil
-		}
-		return nil, nil
-	}
-
 	expr, err := exprutil.ParseExprFromPlan(plan)
 	if err != nil {
 		mlog.Warn(t.ctx, "failed to parse expr", mlog.Err(err))
@@ -1611,38 +1606,13 @@ func (t *SearchTask) Execute(ctx context.Context) error {
 			mlog.Int64s("partitionIDs", t.GetPartitionIDs()))
 		return nil
 	}
-	// Built once, ahead of the namespace fast path below, so that the fast
-	// path derives its single-channel workload from the same value Execute
-	// would fan out -- every collection-level field, the resource-group scope
-	// included, reaches both paths or neither.
 	workload := shardclient.CollectionWorkLoad{
 		Db:             t.request.GetDbName(),
 		CollectionID:   t.CollectionID,
 		CollectionName: t.collectionName,
 		Nq:             t.Nq,
 		Exec:           t.searchShard,
-	}
-	if NamespacePartitionKeyModeEnabled(t.schema.CollectionSchema) && t.request.Namespace != nil {
-		channelNames, err := t.chMgr.GetVChannels(t.CollectionID)
-		if err != nil {
-			log.Warn(ctx, "get vChannels failed", mlog.Int64("collectionID", t.CollectionID), mlog.Err(err))
-			return err
-		}
-		channelName, ok, err := NamespaceShardingChannel(t.schema.CollectionSchema, t.request.Namespace, channelNames)
-		if err != nil {
-			return err
-		}
-		if ok {
-			if err := t.lb.ExecuteWithRetry(ctx, workload.ForChannel(channelName, preferredNodeFromConcurrentMap(t.queryChannelsNode, channelName))); err != nil {
-				log.Warn(ctx, "search execute failed", mlog.Err(err))
-				return errors.Wrap(err, "failed to search")
-			}
-
-			log.Debug(ctx, "Search Execute done.",
-				mlog.Int64("collection", t.GetCollectionID()),
-				mlog.Int64s("partitionIDs", t.GetPartitionIDs()))
-			return nil
-		}
+		ReadOnly:       true,
 	}
 	err := t.lb.Execute(ctx, workload)
 	if err != nil {
@@ -1663,7 +1633,7 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 
 	legacy := t.viewQueryClient.Legacy()
 	// Refresh applies to new requests, not retries or Hybrid sub-searches.
-	enableReduceStream := paramtable.Get().ProxyCfg.EnableReduceStream.GetAsBool()
+	enableReduceStream := !t.GetCollectSearchReadUsage() && paramtable.Get().ProxyCfg.EnableReduceStream.GetAsBool()
 	reduceStreamChunkBytes := paramtable.Get().ProxyCfg.ReduceStreamChunkBytes.GetAsInt()
 	searchRequest := t.SearchRequest
 	if enableReduceStream && len(t.orderByFields) > 0 &&
@@ -2247,6 +2217,17 @@ func (t *SearchTask) PostExecute(ctx context.Context) error {
 		if err != nil {
 			log.Warn(ctx, "failed to collect search results", mlog.Err(err))
 			return err
+		}
+		if t.GetCollectSearchReadUsage() {
+			usage, err := querymeter.CollectSearchUsage(toReduceResults)
+			if err != nil {
+				return err
+			}
+			if meter := querymeter.SearchUsageFromContext(t.TraceCtx()); meter != nil {
+				if err := meter.AddRead(usage); err != nil {
+					return err
+				}
+			}
 		}
 		for _, r := range toReduceResults {
 			collectMetadata(r)

@@ -532,7 +532,6 @@ func (t *MixCompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, er
 			Field2StatslogPaths: segInfo.GetStatslogs(),
 			Deltalogs:           segInfo.GetDeltalogs(),
 			IsSorted:            segInfo.GetIsSorted(),
-			IsSortedByNamespace: segInfo.GetIsSortedByNamespace(),
 			StorageVersion:      segInfo.GetStorageVersion(),
 			Manifest:            segInfo.GetManifestPath(),
 			FieldLogicalSizes:   meta.SegmentFieldLogicalSizes(segInfo.SegmentInfo),
@@ -605,7 +604,7 @@ func mixCompactionInputs(compactionMeta meta.CompactionMeta, taskProto *datapb.C
 		inputSize += taskresource.EstimateSegmentSize(segment, schema)
 		readerBytes += taskresource.CompactionReaderMemory(segment, schema)
 		plan.SegmentBinlogs = append(plan.SegmentBinlogs, &datapb.CompactionSegmentBinlogs{
-			IsSorted: segment.GetIsSorted(), IsSortedByNamespace: segment.GetIsSortedByNamespace(),
+			IsSorted: segment.GetIsSorted(),
 		})
 		bytes := taskresource.DeleteMapBytes(segment, pk.GetDataType())
 		sum += bytes

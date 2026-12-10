@@ -49,20 +49,17 @@ func ReadInsertOrUpsertHeader(msg BasicMessage) (*InsertOrUpsertHeader, error) {
 	if !IsInsertOrUpsertMessage(msg) {
 		return nil, merr.WrapErrServiceInternalMsg("expected an Insert V2 or Upsert V2 message")
 	}
-	encoded, ok := msg.Properties().Get(messageHeader)
-	if !ok {
-		return nil, merr.WrapErrServiceInternalMsg("row-write message has no header")
-	}
+
 	switch msg.MessageType() {
 	case MessageTypeInsert:
 		header := &InsertMessageHeaderV2{}
-		if err := DecodeProto(encoded, header); err != nil {
+		if err := readMessageHeader(msg, header); err != nil {
 			return nil, err
 		}
 		return &InsertOrUpsertHeader{CollectionId: header.CollectionId, Partitions: header.Partitions, SchemaVersion: header.SchemaVersion}, nil
 	case MessageTypeUpsert:
 		header := &UpsertMessageHeader{}
-		if err := DecodeProto(encoded, header); err != nil {
+		if err := readMessageHeader(msg, header); err != nil {
 			return nil, err
 		}
 		return &InsertOrUpsertHeader{CollectionId: header.CollectionId, Partitions: header.Partitions, SchemaVersion: header.SchemaVersion, DeleteRows: header.DeleteRows}, nil

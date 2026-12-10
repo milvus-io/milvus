@@ -1088,7 +1088,6 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestApplyLOBCompactionNilContextN
 func (s *BumpSchemaVersionCompactionTaskSuite) TestFullRewriteDropsExpirQuantilesWhenTTLFieldRemoved() {
 	s.prepareBumpSchemaVersionCompactionWithDroppedField()
 	s.task.plan.GetSegmentBinlogs()[0].IsSorted = true
-	s.task.plan.GetSegmentBinlogs()[0].IsSortedByNamespace = true
 	s.task.plan.GetSegmentBinlogs()[0].ExpirQuantiles = []int64{100, 200, 300}
 
 	result, err := s.task.Compact()
@@ -1102,7 +1101,6 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestFullRewriteDropsExpirQuantile
 	s.NotEqual(inputSegmentID, segment.GetSegmentID())
 	s.Equal(newSegmentID, segment.GetSegmentID())
 	s.True(segment.GetIsSorted())
-	s.True(segment.GetIsSortedByNamespace())
 	s.EqualValues(3, segment.GetNumOfRows())
 	s.NotEmpty(segment.GetInsertLogs())
 	s.Empty(segment.GetBm25Logs())

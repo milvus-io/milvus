@@ -33,7 +33,6 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/querycoordv2/job"
 	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
-	"github.com/milvus-io/milvus/internal/querycoordv2/params"
 	"github.com/milvus-io/milvus/internal/querycoordv2/session"
 	"github.com/milvus-io/milvus/internal/querycoordv2/utils"
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr"
@@ -51,20 +50,18 @@ type admissionFixture struct {
 	meta    *meta.Meta
 	nodeMgr *session.NodeManager
 	broker  *meta.MockBroker
+	current *loadmgr.LoadConfig
 }
 
 func newAdmissionFixture(t *testing.T) *admissionFixture {
 	t.Helper()
 	paramtable.Init()
 	catalog := mocks.NewQueryCoordCatalog(t)
-	catalog.On("SaveReplica", mock.Anything, mock.Anything).Return(nil).Maybe()
-	catalog.On("SaveReplica", mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 	catalog.On("SaveResourceGroup", mock.Anything, mock.Anything).Return(nil).Maybe()
 
 	nodeMgr := session.NewNodeManager()
 	m := &meta.Meta{
-		CollectionManager: meta.NewCollectionManager(catalog, anyCollectionStore()),
-		ReplicaManager:    meta.NewReplicaManager(params.RandomIncrementIDAllocator(), catalog),
+		CollectionManager: meta.NewCollectionManager(anyCollectionStore()),
 		ResourceManager:   meta.NewResourceManager(catalog, nodeMgr),
 	}
 	return &admissionFixture{meta: m, nodeMgr: nodeMgr, broker: meta.NewMockBroker(t)}
@@ -86,7 +83,7 @@ func anyCollectionStore() metacache.MetaStore {
 
 // newViewMeta returns a Meta whose collection view holds colls.
 func newViewMeta(colls ...*metacache.CollectionInfo) *meta.Meta {
-	return &meta.Meta{CollectionManager: meta.NewCollectionManager(nil, metacachetest.NewMetaStore(colls...))}
+	return &meta.Meta{CollectionManager: meta.NewCollectionManager(metacachetest.NewMetaStore(colls...))}
 }
 
 // putResourceGroup registers rgName holding exactly the given regular query
@@ -119,22 +116,12 @@ func (f *admissionFixture) putResourceGroup(t *testing.T, rgName string, nodeIDs
 func (f *admissionFixture) loadedIn(t *testing.T, collectionID int64, rgNames ...string) {
 	t.Helper()
 	ctx := context.Background()
-	require.NoError(t, f.meta.PutCollectionWithoutSave(ctx, &meta.Collection{
-		CollectionLoadInfo: &querypb.CollectionLoadInfo{
-			CollectionID:  collectionID,
-			ReplicaNumber: int32(len(rgNames)),
-			Status:        querypb.LoadStatus_Loaded,
-		},
-	}))
+	f.current = &loadmgr.LoadConfig{CollectionID: collectionID, PartitionIDs: []int64{1}}
 	for i, rgName := range rgNames {
 		if !f.meta.ContainResourceGroup(ctx, rgName) {
 			f.putResourceGroup(t, rgName)
 		}
-		require.NoError(t, f.meta.Put(ctx, meta.NewReplica(&querypb.Replica{
-			ID:            collectionID*100 + int64(i+1),
-			CollectionID:  collectionID,
-			ResourceGroup: rgName,
-		})))
+		f.current.Replicas = append(f.current.Replicas, &loadmgr.ReplicaAssignment{ReplicaID: collectionID*100 + int64(i+1), ResourceGroup: rgName})
 	}
 }
 
@@ -164,10 +151,8 @@ func withStreamingQueryNodes(byRG map[string]typeutil.UniqueSet) func() {
 func (f *admissionFixture) loadCollection(t *testing.T, req *querypb.LoadCollectionRequest) (checkedNodeNum bool, err error) {
 	t.Helper()
 	s := &Server{meta: f.meta, broker: f.broker}
-	current := s.getCurrentLoadConfig(context.Background(), req.GetCollectionID())
 	s.qviewsRuntime = &qviewsRuntime{loadConfigStore: &loadmgr.LoadConfigStore{}}
-	currentConfig := mockey.Mock((*Server).getCurrentLoadConfig).Return(current).Build()
-	defer currentConfig.UnPatch()
+	defer mockey.Mock((*loadmgr.LoadConfigStore).GetConfig).Return(f.current).Build().UnPatch()
 	var origin func(context.Context, *meta.Meta, []string, int32, bool) (map[string]int, error)
 	broadcast := mockey.Mock((*Server).startBroadcastWithCollectionIDLock).Return(stubBroadcaster{}, nil).Build()
 	defer broadcast.UnPatch()
@@ -187,7 +172,8 @@ func (f *admissionFixture) loadCollection(t *testing.T, req *querypb.LoadCollect
 // checks node numbers on every request.
 func (f *admissionFixture) loadPartitions(t *testing.T, req *querypb.LoadPartitionsRequest) (checkedNodeNum bool, err error) {
 	t.Helper()
-	s := &Server{meta: f.meta, broker: f.broker}
+	s := &Server{meta: f.meta, broker: f.broker, qviewsRuntime: &qviewsRuntime{loadConfigStore: &loadmgr.LoadConfigStore{}}}
+	defer mockey.Mock((*loadmgr.LoadConfigStore).GetConfig).Return(f.current).Build().UnPatch()
 	var origin func(context.Context, *meta.Meta, []string, int32, bool) (map[string]int, error)
 	broadcast := mockey.Mock((*Server).startBroadcastWithCollectionIDLock).Return(stubBroadcaster{}, nil).Build()
 	defer broadcast.UnPatch()

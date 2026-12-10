@@ -489,7 +489,7 @@ func (suite *SearchReduceSuite) TestResult_SearchGroupByResult() {
 		res, err := searchReduce.ReduceSearchResultData(context.TODO(), dataArray, reduceInfo)
 		suite.Nil(err)
 		suite.Nil(res.GetIds().GetIdField())
-		suite.Equal(0, len(res.GetTopks()))
+		suite.Equal(make([]int64, nq), res.GetTopks())
 		suite.Equal(0, len(res.GetScores()))
 		suite.Equal(int64(nq), res.GetNumQueries())
 		suite.Equal(int64(topk), res.GetTopK())

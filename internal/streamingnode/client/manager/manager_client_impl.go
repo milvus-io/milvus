@@ -150,12 +150,12 @@ func (c *managerClientImpl) CollectAllStatus(ctx context.Context, resourceGroupH
 					return primaryResult, nil
 				}
 				if len(primaryResult) == 0 {
-					result, primaryLatestState, err = c.annotateLatestSessionState(ctx, latestState, result)
+					result, primaryLatestState, err = c.annotateLatestSessionState(ctx, result)
 					if err != nil {
 						return nil, err
 					}
 				} else {
-					result = applyLatestSessionState(latestState, primaryLatestState, result)
+					result = applyLatestSessionState(primaryLatestState, result)
 				}
 				if hasHealthyStreamingNode(result) {
 					return result, nil
@@ -188,12 +188,11 @@ func (c *managerClientImpl) probeAndAnnotateResourceGroup(
 	if len(result) == 0 {
 		return result, state, nil
 	}
-	return c.annotateLatestSessionState(ctx, state, result)
+	return c.annotateLatestSessionState(ctx, result)
 }
 
 func (c *managerClientImpl) annotateLatestSessionState(
 	ctx context.Context,
-	state discoverer.VersionedState,
 	result map[int64]*types.StreamingNodeStatus,
 ) (map[int64]*types.StreamingNodeStatus, discoverer.VersionedState, error) {
 	// Collect status may cost some time, so we need to check the lifetime again.
@@ -201,7 +200,7 @@ func (c *managerClientImpl) annotateLatestSessionState(
 	if err != nil {
 		return nil, discoverer.VersionedState{}, err
 	}
-	return applyLatestSessionState(state, newState, result), newState, nil
+	return applyLatestSessionState(newState, result), newState, nil
 }
 
 func hasNewerStateVersion(prevState, newState discoverer.VersionedState) bool {
@@ -212,11 +211,10 @@ func hasNewerStateVersion(prevState, newState discoverer.VersionedState) bool {
 }
 
 func applyLatestSessionState(
-	prevState discoverer.VersionedState,
 	newState discoverer.VersionedState,
 	result map[int64]*types.StreamingNodeStatus,
 ) map[int64]*types.StreamingNodeStatus {
-	if len(result) == 0 || !hasNewerStateVersion(prevState, newState) {
+	if len(result) == 0 {
 		return result
 	}
 	newSession := newState.Sessions()

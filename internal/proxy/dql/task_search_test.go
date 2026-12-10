@@ -457,6 +457,7 @@ func TestSearchTask_PostExecute(t *testing.T) {
 				Ids:        resultIDs,
 				Scores:     scores,
 				NumQueries: 1,
+				Topks:      []int64{int64(rows)},
 			}
 
 			qt := &SearchTask{
@@ -573,6 +574,7 @@ func TestSearchTask_PostExecute(t *testing.T) {
 					Ids:        &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{10, 20}}}},
 					Scores:     rawScores,
 					NumQueries: 1,
+					Topks:      []int64{2},
 				}
 				blob, err := proto.Marshal(resultData)
 				assert.NoError(t, err)
@@ -897,124 +899,6 @@ func TestSearchTask_PostExecute(t *testing.T) {
 				assert.True(t, len(field.GetScalars().GetLongData().Data) != 0)
 			}
 		}
-	})
-}
-
-func TestSearchTask_NamespacePartitionModeSkipsRequery(t *testing.T) {
-	paramtable.Init()
-	ctx := context.Background()
-
-	schema := &schemapb.CollectionSchema{
-		Name:            "test_collection",
-		EnableNamespace: true,
-		Properties: []*commonpb.KeyValuePair{
-			{Key: common.NamespaceModeKey, Value: common.NamespaceModePartition},
-		},
-		Fields: []*schemapb.FieldSchema{
-			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
-			{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector, TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "4"}}},
-		},
-	}
-	schemaInfo := mustNewSchemaInfo(schema)
-
-	t.Run("namespace disabled does not skip", func(t *testing.T) {
-		disabledSchema := proto.Clone(schema).(*schemapb.CollectionSchema)
-		disabledSchema.EnableNamespace = false
-		task := &SearchTask{schema: mustNewSchemaInfo(disabledSchema)}
-
-		require.False(t, task.skipRequeryByNamespacePartitionMode())
-	})
-
-	makePlaceholderGroup := func() []byte {
-		phg := &commonpb.PlaceholderGroup{
-			Placeholders: []*commonpb.PlaceholderValue{{
-				Tag:    "$0",
-				Type:   commonpb.PlaceholderType_FloatVector,
-				Values: [][]byte{{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
-			}},
-		}
-		bs, err := proto.Marshal(phg)
-		require.NoError(t, err)
-		return bs
-	}
-
-	t.Run("search", func(t *testing.T) {
-		paramtable.Get().Save(paramtable.Get().CommonCfg.SearchRequeryPolicy.Key, "Always")
-		defer paramtable.Get().Save(paramtable.Get().CommonCfg.SearchRequeryPolicy.Key, "OutputVector")
-
-		task := &SearchTask{
-			ctx:            ctx,
-			collectionName: "test_collection",
-			SearchRequest: &internalpb.SearchRequest{
-				CollectionID:   1,
-				PartitionIDs:   []int64{1},
-				DslType:        commonpb.DslType_BoolExprV1,
-				OutputFieldsId: []int64{101},
-			},
-			request: &milvuspb.SearchRequest{
-				CollectionName: "test_collection",
-				OutputFields:   []string{"vec"},
-				SearchParams: []*commonpb.KeyValuePair{
-					{Key: AnnsFieldKey, Value: "vec"},
-					{Key: TopKKey, Value: "10"},
-					{Key: common.MetricTypeKey, Value: metric.L2},
-					{Key: ParamsKey, Value: `{"nprobe": 10}`},
-				},
-				SearchInput: &milvuspb.SearchRequest_PlaceholderGroup{
-					PlaceholderGroup: nil,
-				},
-				ConsistencyLevel: commonpb.ConsistencyLevel_Session,
-			},
-			schema:                 schemaInfo,
-			translatedOutputFields: []string{"vec"},
-			tr:                     timerecord.NewTimeRecorder("test"),
-			queryInfos:             []*planpb.QueryInfo{{}},
-		}
-
-		err := task.initSearchRequest(ctx)
-		require.NoError(t, err)
-		require.False(t, task.needRequery)
-	})
-
-	t.Run("hybrid search", func(t *testing.T) {
-		paramtable.Get().Save(paramtable.Get().CommonCfg.HybridSearchRequeryPolicy.Key, "Always")
-		defer paramtable.Get().Save(paramtable.Get().CommonCfg.HybridSearchRequeryPolicy.Key, "OutputFields")
-
-		task := &SearchTask{
-			ctx:            ctx,
-			collectionName: "test_collection",
-			SearchRequest: &internalpb.SearchRequest{
-				CollectionID:   1,
-				PartitionIDs:   []int64{1},
-				OutputFieldsId: []int64{101},
-			},
-			request: &milvuspb.SearchRequest{
-				CollectionName: "test_collection",
-				OutputFields:   []string{"vec"},
-				SearchParams: []*commonpb.KeyValuePair{
-					{Key: LimitKey, Value: "10"},
-				},
-				SubReqs: []*milvuspb.SubSearchRequest{
-					{
-						Nq:               1,
-						PlaceholderGroup: makePlaceholderGroup(),
-						SearchParams: []*commonpb.KeyValuePair{
-							{Key: common.MetricTypeKey, Value: metric.L2},
-							{Key: ParamsKey, Value: `{"nprobe": 10}`},
-							{Key: AnnsFieldKey, Value: "vec"},
-							{Key: TopKKey, Value: "10"},
-						},
-					},
-				},
-			},
-			schema:                 schemaInfo,
-			translatedOutputFields: []string{"vec"},
-			tr:                     timerecord.NewTimeRecorder("test"),
-		}
-
-		err := task.initAdvancedSearchRequest(ctx)
-		require.NoError(t, err)
-		require.False(t, task.needRequery)
 	})
 }
 

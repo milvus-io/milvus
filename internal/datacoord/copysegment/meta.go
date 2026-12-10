@@ -619,6 +619,18 @@ func (m *Meta) updateJobStateAndReleaseRef(ctx context.Context, jobID int64, tar
 		mlog.String("snapshot", snapshotName),
 		mlog.String("previousState", previousState.String()),
 		mlog.String("newState", newState.String()))
+
+	// Early release starts retention now. A failed write leaves the original pin TTL plus retention.
+	m.mu.Lock()
+	if m.Jobs[jobID] != nil {
+		if _, _, err := m.updateJob(ctx, jobID, UpdateCopyJobCleanupTs()); err != nil {
+			mlog.Warn(ctx, "failed to update cleanup ts after unpinning source snapshot",
+				mlog.FieldJobID(jobID),
+				mlog.Int64("pinID", pinID),
+				mlog.Err(err))
+		}
+	}
+	m.mu.Unlock()
 	return nil
 }
 

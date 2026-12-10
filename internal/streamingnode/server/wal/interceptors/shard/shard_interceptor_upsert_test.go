@@ -52,9 +52,8 @@ func (m *upsertSchemaManager) RecordDelete(vchannel string, tick, rows, size uin
 	m.deleteBytes += size
 }
 
-func (m *upsertSchemaManager) AssignSegments(requests []*shards.AssignSegmentRequest, beforeCommit func([]int64) error) ([]*shards.AssignSegmentResult, error) {
+func (m *upsertSchemaManager) AssignSegments(requests []*shards.AssignSegmentRequest) ([]*shards.AssignSegmentResult, error) {
 	results := make([]*shards.AssignSegmentResult, 0, len(requests))
-	segmentIDs := make([]int64, 0, len(requests))
 	for _, request := range requests {
 		result, err := m.AssignSegment(request)
 		if err != nil {
@@ -64,15 +63,6 @@ func (m *upsertSchemaManager) AssignSegments(requests []*shards.AssignSegmentReq
 			return nil, err
 		}
 		results = append(results, result)
-		segmentIDs = append(segmentIDs, result.SegmentID)
-	}
-	if beforeCommit != nil {
-		if err := beforeCommit(segmentIDs); err != nil {
-			for _, assigned := range results {
-				assigned.Ack()
-			}
-			return nil, err
-		}
 	}
 	return results, nil
 }
@@ -159,7 +149,7 @@ func TestInsertOrUpsertColumnDecodeFailurePrecedesAccounting(t *testing.T) {
 	require.NoError(t, err)
 	payload = protowire.AppendTag(payload, 1, protowire.BytesType)
 	payload = protowire.AppendBytes(payload, rows)
-	msg := message.NewMutableMessageBeforeAppend(payload, original.IntoMessageProto().Properties).WithTimeTick(10)
+	msg := message.WithTestMessageBody(original, payload).WithTimeTick(10)
 	_, err = message.ReadInsertOrUpsertProjection(t.Context(), msg)
 	require.NoError(t, err)
 	manager := &upsertSchemaManager{MockShardManager: base, schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, DataType: schemapb.DataType_Int64, IsPrimaryKey: true}}}}

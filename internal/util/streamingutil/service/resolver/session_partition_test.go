@@ -67,14 +67,14 @@ func TestSessionResolverRecoversFromPartition(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, state.Sessions())
 	record := func(id, term int64) string {
-		return fmt.Sprintf(`{"ServerID":%d,"Version":"3.0.0","Address":"localhost:1234","WAL":{"WriterTerms":{"p":%d}}}`, id, term)
+		return fmt.Sprintf(`{"ServerID":%d,"Version":"3.0.0","Address":"localhost:1234","WALReplicas":[{"pchannel":"p","wal_replica_id":%d,"writer_term":%d}]}`, id, id, term)
 	}
 	expectOwner := func(id, term int64) {
 		t.Helper()
 		require.Eventually(t, func() bool {
 			state, err := b.Resolver().GetLatestState(ctx)
 			sessions := state.Sessions()
-			return err == nil && len(sessions) == 1 && sessions[id] != nil && sessions[id].WAL.WriterTerms["p"] == term
+			return err == nil && len(sessions) == 1 && sessions[id] != nil && sessions[id].WALReplicas[0].GetWriterTerm() == term
 		}, 15*time.Second, 20*time.Millisecond)
 	}
 	_, err = writer.Put(ctx, "sn/1", record(1, 7))

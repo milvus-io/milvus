@@ -24,6 +24,7 @@ import (
 	"github.com/samber/lo"
 	"google.golang.org/grpc"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/client/v3/column"
@@ -105,6 +106,24 @@ func (c *Client) handleSearchResult(schema *entity.Schema, outputFields []string
 		}
 	}
 
+	// highlight results are returned once per field, with one entry per hit
+	// across all queries of the response
+	var parsedHighlights []*entity.HighlightResult
+	if hls := results.GetHighlightResults(); len(hls) > 0 {
+		parsedHighlights = make([]*entity.HighlightResult, 0, len(hls))
+		for _, hl := range hls {
+			parsedHighlights = append(parsedHighlights, &entity.HighlightResult{
+				FieldName: hl.GetFieldName(),
+				Datas: lo.Map(hl.GetDatas(), func(data *commonpb.HighlightData, _ int) *entity.HighlightData {
+					return &entity.HighlightData{
+						Fragments: data.GetFragments(),
+						Scores:    data.GetScores(),
+					}
+				}),
+			})
+		}
+	}
+
 	var fields []column.Column
 	var fieldsErr error
 	var groupBy column.Column
@@ -136,8 +155,25 @@ func (c *Client) handleSearchResult(schema *entity.Schema, outputFields []string
 			}
 			rc = int(results.GetTopks()[i]) // result entry count for current query
 			entry.ResultCount = rc
+			entry.SessionTs = resp.GetSessionTs()
 			if rc == 0 && isAggregationResult {
 				return
+			}
+			if rc > 0 {
+				entry.HighlightResults = make([]*entity.HighlightResult, 0, len(parsedHighlights))
+				for _, hl := range parsedHighlights {
+					end := offset + rc
+					if end > len(hl.Datas) {
+						end = len(hl.Datas)
+					}
+					if offset > len(hl.Datas) {
+						continue
+					}
+					entry.HighlightResults = append(entry.HighlightResults, &entity.HighlightResult{
+						FieldName: hl.FieldName,
+						Datas:     hl.Datas[offset:end],
+					})
+				}
 			}
 			entry.Scores = results.GetScores()[offset : offset+rc]
 			if len(elementIndices) > 0 {
@@ -412,8 +448,9 @@ func (c *Client) parseQueryResult(sch *entity.Schema, outputFields []string, res
 		return ResultSet{}, err
 	}
 	resultSet := ResultSet{
-		sch:    sch,
-		Fields: columns,
+		sch:       sch,
+		Fields:    columns,
+		SessionTs: resp.GetSessionTs(),
 	}
 	if len(columns) > 0 {
 		resultSet.ResultCount = columns[0].Len()

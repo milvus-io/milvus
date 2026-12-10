@@ -53,16 +53,45 @@ const (
 	MaxBeamWidth  = 16
 )
 
-var configableIndexParams = typeutil.NewSet[string]()
+var (
+	configableIndexParams    = typeutil.NewSet[string]()
+	hotReloadableIndexParams = typeutil.NewSet[string]()
+)
 
 func init() {
 	configableIndexParams.Insert(common.MmapEnabledKey)
 	configableIndexParams.Insert(common.IndexOffsetCacheEnabledKey)
 	configableIndexParams.Insert(common.WarmupKey)
+	configableIndexParams.Insert(common.IndexVisibleKey)
+
+	hotReloadableIndexParams.Insert(common.IndexVisibleKey)
 }
 
 func IsConfigableIndexParam(key string) bool {
 	return configableIndexParams.Contain(key)
+}
+
+func IsHotReloadableIndexParam(key string) bool {
+	return hotReloadableIndexParams.Contain(key)
+}
+
+// OnlyHotReloadableIndexParams reports whether an AlterIndex request only modifies
+// or deletes hot-reloadable properties that do not require collection release.
+func OnlyHotReloadableIndexParams(extraParams []*commonpb.KeyValuePair, deleteKeys []string) bool {
+	if len(extraParams) == 0 && len(deleteKeys) == 0 {
+		return false
+	}
+	for _, kv := range extraParams {
+		if !IsHotReloadableIndexParam(kv.GetKey()) {
+			return false
+		}
+	}
+	for _, key := range deleteKeys {
+		if !IsHotReloadableIndexParam(key) {
+			return false
+		}
+	}
+	return true
 }
 
 func getRowDataSizeOfFloatVector(numRows int64, dim int64) int64 {

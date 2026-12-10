@@ -308,10 +308,6 @@ func (t *walMaterializeTask) Execute(ctx context.Context) error {
 			Entries: entries, MaxRows: m.maxRows, MaxBytes: m.maxBytes,
 			DeletePositions: positions,
 		}); err != nil {
-			if errors.Is(err, merr.ErrChannelMisrouted) {
-				t.poison(ctx, err)
-				return err
-			}
 			return errors.Mark(err, nodescheduler.ErrDelay)
 		}
 	}
@@ -334,8 +330,7 @@ func (t *walMaterializeTask) Execute(ctx context.Context) error {
 	return nil
 }
 
-// poison terminates this old owner's materializer without completing its WAL
-// prefix. A new owner replays those messages; poison is only local state.
+// poison stops this consumer at an unreadable WAL entry and retains its checkpoint.
 func (t *walMaterializeTask) poison(ctx context.Context, err error) {
 	m := t.owner
 	m.mu.Lock()
@@ -356,6 +351,6 @@ func (t *walMaterializeTask) poison(ctx context.Context, err error) {
 	for _, handle := range pending {
 		handle.PoisonedRelease()
 	}
-	mlog.Warn(ctx, "L0 materializer lost WAL ownership, poisoned pending messages",
+	mlog.Warn(ctx, "L0 materializer could not read WAL entry, poisoned pending messages",
 		mlog.String("vchannel", m.vchannel), mlog.Err(err))
 }

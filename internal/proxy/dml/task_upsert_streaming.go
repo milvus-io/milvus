@@ -26,7 +26,6 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
-	"github.com/milvus-io/milvus/internal/proxy/dql"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -300,20 +299,14 @@ func (ut *UpsertTask) preparePartialUpdateCASGroups(ctx context.Context) error {
 	}
 	if pkSchema.GetAutoID() {
 		// Newly allocated PKs may target any shard. Capture terms before the
-		// single Strong read; namespace routing still fixes one destination.
+		// single Strong read.
 		vchannels, err := ut.chMgr.GetVChannels(ut.collectionID)
 		if err != nil {
 			return err
 		}
-		_, fixedChannel, err := dql.NamespaceShardingChannelID(ut.schema.CollectionSchema, ut.req.Namespace, vchannels)
-		if err != nil {
-			return err
-		}
-		if !fixedChannel {
-			for _, channel := range vchannels {
-				if groups[channel] == nil {
-					groups[channel] = &messagespb.PartialUpdateCAS{}
-				}
+		for _, channel := range vchannels {
+			if groups[channel] == nil {
+				groups[channel] = &messagespb.PartialUpdateCAS{}
 			}
 		}
 	}
@@ -411,19 +404,7 @@ func (ut *UpsertTask) buildPartialUpdateCASGroups() (map[string]*messagespb.Part
 // partialUpdateCASChannelIndexes mirrors normal upsert routing so CAS proof
 // and the corresponding DML transaction target the same vchannel.
 func (ut *UpsertTask) partialUpdateCASChannelIndexes(ids *schemapb.IDs, vchannels []string) ([]uint32, error) {
-	channelID, ok, err := dql.NamespaceShardingChannelID(ut.schema.CollectionSchema, ut.req.Namespace, vchannels)
-	if err != nil {
-		return nil, err
-	}
-	if !ok {
-		return typeutil.HashPK2Channels(ids, vchannels)
-	}
-	size := typeutil.GetSizeOfIDs(ids)
-	channelIndexes := make([]uint32, size)
-	for offset := range channelIndexes {
-		channelIndexes[offset] = channelID
-	}
-	return channelIndexes, nil
+	return typeutil.HashPK2Channels(ids, vchannels)
 }
 
 // canRetryPartialUpdateCASConflict reports whether rebuilding the whole request

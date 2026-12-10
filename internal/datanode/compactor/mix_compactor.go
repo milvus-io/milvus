@@ -559,7 +559,7 @@ func (t *mixCompactionTask) Compact() (*datapb.CompactionPlanResult, error) {
 		if resultSegment.GetNumOfRows() == 0 {
 			continue
 		}
-		if !resultSegment.GetIsSorted() && !resultSegment.GetIsSortedByNamespace() {
+		if !resultSegment.GetIsSorted() {
 			continue
 		}
 		textStatsLogs, err := t.createTextIndex(ctx, resultSegment)
