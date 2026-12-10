@@ -8,6 +8,9 @@ use crate::{
     util::{create_binding, free_binding, input_text},
 };
 
+// Go's stack copier rejects the dangling data pointer of an empty Rust string.
+static EMPTY_TOKEN_BYTE: u8 = 0;
+
 #[repr(C)]
 pub struct TantivyToken {
     /// Borrowed until the token stream advances or is freed.
@@ -21,8 +24,13 @@ pub struct TantivyToken {
 
 impl TantivyToken {
     pub fn from_token(token: &Token) -> Self {
+        let ptr = if token.text.is_empty() {
+            std::ptr::from_ref(&EMPTY_TOKEN_BYTE)
+        } else {
+            token.text.as_ptr()
+        };
         TantivyToken {
-            token: token.text.as_ptr().cast(),
+            token: ptr.cast(),
             token_len: token.text.len(),
             start_offset: token.offset_from as i64,
             end_offset: token.offset_to as i64,
@@ -62,4 +70,20 @@ pub extern "C" fn tantivy_token_stream_advance(token_stream: *mut c_void) -> boo
 pub extern "C" fn tantivy_token_stream_get_token_view(token_stream: *mut c_void) -> TantivyToken {
     let real = token_stream as *mut BoxTokenStream<'_>;
     TantivyToken::from_token(unsafe { (*real).token() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_token_view_borrows_static_storage() {
+        let token = Token {
+            text: String::new(),
+            ..Token::default()
+        };
+        let view = TantivyToken::from_token(&token);
+        assert_eq!(view.token_len, 0);
+        assert_eq!(view.token, std::ptr::from_ref(&EMPTY_TOKEN_BYTE).cast());
+    }
 }
