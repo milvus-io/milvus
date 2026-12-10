@@ -19,8 +19,6 @@ package pkoracle
 import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/storage"
-	"github.com/milvus-io/milvus/pkg/v3/common"
-	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // Candidate is the interface for pk oracle candidate.
@@ -71,43 +69,4 @@ type Candidate interface {
 	// Refund releases memory resources previously charged by this candidate.
 	// No-op is valid for candidates without trackable resources.
 	Refund()
-}
-
-type candidateWithWorker struct {
-	Candidate
-	workerID int64
-}
-
-// CandidateFilter filter type for candidate.
-type CandidateFilter func(candidate candidateWithWorker) bool
-
-// WithSegmentType returns CandiateFilter with provided segment type.
-func WithSegmentType(typ commonpb.SegmentState) CandidateFilter {
-	return func(candidate candidateWithWorker) bool {
-		return candidate.Type() == typ
-	}
-}
-
-// WithWorkerID returns CandidateFilter with provided worker id.
-func WithWorkerID(workerID int64) CandidateFilter {
-	return func(candidate candidateWithWorker) bool {
-		return candidate.workerID == workerID ||
-			workerID == -1 // wildcard for offline node
-	}
-}
-
-// WithSegmentIDs returns CandidateFilter with provided segment ids.
-func WithSegmentIDs(segmentIDs ...int64) CandidateFilter {
-	set := typeutil.NewSet[int64]()
-	set.Insert(segmentIDs...)
-	return func(candidate candidateWithWorker) bool {
-		return set.Contain(candidate.ID())
-	}
-}
-
-// WithPartitionID returns CandidateFilter with provided partitionID.
-func WithPartitionID(partitionID int64) CandidateFilter {
-	return func(candidate candidateWithWorker) bool {
-		return candidate.Partition() == partitionID || partitionID == common.AllPartitionsID
-	}
 }

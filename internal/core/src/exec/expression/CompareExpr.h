@@ -43,10 +43,8 @@
 #include "exec/expression/ValueLookupSource.h"
 #include "expr/ITypeExpr.h"
 #include "index/contracts/query/IScalarValueReader.h"
-#include "mmap/ChunkedColumnInterface.h"
+#include "mmap/ColumnInterface.h"
 #include "pb/plan.pb.h"
-#include "segcore/SegcoreConfig.h"
-#include "segcore/SegmentChunkReader.h"
 #include "segcore/SegmentInterface.h"
 
 namespace milvus {
@@ -182,7 +180,6 @@ class PhyCompareFilterExpr : public Expr {
           right_field_(expr->right_field_id_),
           segment_(segment),
           active_count_(active_count),
-          segment_chunk_reader_(op_ctx, segment, active_count),
           batch_size_(batch_size),
           expr_(expr),
           left_value_lookup_(segment,
@@ -197,15 +194,6 @@ class PhyCompareFilterExpr : public Expr {
                               active_count) {
         is_left_indexed_ = left_value_lookup_.HasReader();
         is_right_indexed_ = right_value_lookup_.HasReader();
-        if (segment->type() == SegmentType::Growing && segment->is_chunked()) {
-            left_num_chunk_ =
-                upper_div(active_count_, segment_chunk_reader_.SizePerChunk());
-            right_num_chunk_ = left_num_chunk_;
-            num_chunk_ = left_num_chunk_;
-        } else if (segment->type() == SegmentType::Growing) {
-            num_chunk_ =
-                upper_div(active_count_, segment_chunk_reader_.SizePerChunk());
-        }
         AssertInfo(
             batch_size_ > 0,
             fmt::format("expr batch size should greater than zero, but now: {}",
@@ -225,42 +213,8 @@ class PhyCompareFilterExpr : public Expr {
         // Scan cursors receive the absolute segment position on every call.
         // A short-circuited compare window therefore advances only execution
         // state; the next evaluated call seeks both cursors forward.
-        current_data_global_pos_ += GetNextBatchSize();
-        if (left_data_scan_cursor_ == nullptr) {
-            MoveCursorInternal();
-        }
-    }
-
-    void
-    MoveCursorInternal() {
         if (!has_offset_input_) {
-            if (segment_->type() == SegmentType::Sealed || is_left_indexed_ ||
-                is_right_indexed_) {
-                // The value-lookup path addresses rows by absolute segment
-                // offset, so current_data_global_pos_ is its only cursor. An
-                // index-only field has no raw chunks to walk here.
-                return;
-            }
-            if (segment_->is_chunked()) {
-                segment_chunk_reader_.MoveCursorForMultipleChunk(
-                    left_current_chunk_id_,
-                    left_current_chunk_pos_,
-                    left_field_,
-                    left_num_chunk_,
-                    batch_size_);
-                segment_chunk_reader_.MoveCursorForMultipleChunk(
-                    right_current_chunk_id_,
-                    right_current_chunk_pos_,
-                    right_field_,
-                    right_num_chunk_,
-                    batch_size_);
-            } else {
-                segment_chunk_reader_.MoveCursorForSingleChunk(
-                    current_chunk_id_,
-                    current_chunk_pos_,
-                    num_chunk_,
-                    batch_size_);
-            }
+            current_data_global_pos_ += GetNextBatchSize();
         }
     }
 
@@ -294,14 +248,13 @@ class PhyCompareFilterExpr : public Expr {
     }
 
     // The published raw column generation of one side, preferring the bound
-    // request snapshot. Null when the field has no raw data (index-only) or
-    // for growing segments, which have no ChunkedColumn.
-    std::shared_ptr<ChunkedColumnInterface>
+    // request snapshot. Index-only fields have no raw column.
+    std::shared_ptr<ColumnInterface>
     CaptureDataColumn(FieldId field_id) const {
         if (snapshot_ != nullptr) {
             return snapshot_->GetDataScanResources(field_id).first;
         }
-        return segment_->GetChunkedColumn(field_id);
+        return segment_->GetColumn(field_id);
     }
 
     int64_t
@@ -311,26 +264,9 @@ class PhyCompareFilterExpr : public Expr {
     CanUseBothDataCompare();
 
     template <typename T>
-    static ChunkedColumnInterface::TargetType
+    static ColumnInterface::TargetType
     DataTargetType() {
         return milvus::TargetTypeOf<T>();
-    }
-
-    template <typename T, typename U, typename FUNC, typename... ValTypes>
-    int64_t
-    ProcessBothDataChunks(FUNC func,
-                          TargetBitmapView res,
-                          TargetBitmapView valid_res,
-                          const ValTypes&... values) {
-        if (segment_->is_chunked()) {
-            return ProcessBothDataChunksForMultipleChunk<T,
-                                                         U,
-                                                         FUNC,
-                                                         ValTypes...>(
-                func, res, valid_res, values...);
-        }
-        return ProcessBothDataChunksForSingleChunk<T, U, FUNC, ValTypes...>(
-            func, res, valid_res, values...);
     }
 
     // Finite offset input goes through one Take per column, preserving order,
@@ -348,16 +284,14 @@ class PhyCompareFilterExpr : public Expr {
             return -1;
         }
 
-        const auto offset_view = ChunkedColumnInterface::OffsetView::From(
+        const auto offset_view = ColumnInterface::OffsetView::From(
             input->data(), static_cast<int64_t>(input->size()));
-        auto left_take =
-            left_column->Take(op_ctx_,
-                              ChunkedColumnInterface::TakeOptions{
-                                  offset_view, DataTargetType<T>()});
-        auto right_take =
-            right_column->Take(op_ctx_,
-                               ChunkedColumnInterface::TakeOptions{
-                                   offset_view, DataTargetType<U>()});
+        auto left_take = left_column->Take(
+            op_ctx_,
+            ColumnInterface::TakeOptions{offset_view, DataTargetType<T>()});
+        auto right_take = right_column->Take(
+            op_ctx_,
+            ColumnInterface::TakeOptions{offset_view, DataTargetType<U>()});
         if (left_take == nullptr || right_take == nullptr) {
             return -1;
         }
@@ -423,309 +357,6 @@ class PhyCompareFilterExpr : public Expr {
 
     template <typename T, typename U, typename FUNC, typename... ValTypes>
     int64_t
-    ProcessBothDataByOffsetsByChunkFallback(FUNC func,
-                                            OffsetVector* input,
-                                            TargetBitmapView res,
-                                            TargetBitmapView valid_res,
-                                            const ValTypes&... values) {
-        int64_t size = input->size();
-        int64_t processed_size = 0;
-        if (segment_->is_chunked() ||
-            segment_->type() == SegmentType::Growing) {
-            auto get_chunk_id_and_offset =
-                [&](const FieldId field,
-                    int64_t offset) -> std::pair<int64_t, int64_t> {
-                if (segment_->type() == SegmentType::Growing) {
-                    auto size_per_chunk = segment_chunk_reader_.SizePerChunk();
-                    return {offset / size_per_chunk, offset % size_per_chunk};
-                } else {
-                    return segment_chunk_reader_.GetChunkByOffset(field,
-                                                                  offset);
-                }
-            };
-
-            // Consecutive offsets frequently fall in the same left/right chunk;
-            // keep both pinned chunks across iterations and only re-pin/resolve
-            // when a chunk id changes, avoiding a per-row GroupChunk pin +
-            // shared_ptr lookup for each of the two columns. Safe on both
-            // sealed and growing (data and the chunked validity storage have
-            // stable per-chunk buffers).
-            int64_t cached_left_chunk_id = -1;
-            int64_t cached_right_chunk_id = -1;
-            std::optional<PinWrapper<Span<T>>> pw_left;
-            std::optional<PinWrapper<Span<U>>> pw_right;
-            const T* left_base = nullptr;
-            ValidityView left_validity;
-            const U* right_base = nullptr;
-            ValidityView right_validity;
-            for (auto i = 0; i < size; ++i) {
-                auto offset = (*input)[i];
-                auto [left_chunk_id, left_chunk_offset] =
-                    get_chunk_id_and_offset(left_field_, offset);
-                auto [right_chunk_id, right_chunk_offset] =
-                    get_chunk_id_and_offset(right_field_, offset);
-
-                if (left_chunk_id != cached_left_chunk_id) {
-                    pw_left.emplace(segment_chunk_reader_.ChunkData<T>(
-                        left_field_, left_chunk_id));
-                    auto left_chunk = pw_left->get();
-                    left_base = left_chunk.data();
-                    left_validity = left_chunk.validity();
-                    cached_left_chunk_id = left_chunk_id;
-                }
-                if (right_chunk_id != cached_right_chunk_id) {
-                    pw_right.emplace(segment_chunk_reader_.ChunkData<U>(
-                        right_field_, right_chunk_id));
-                    auto right_chunk = pw_right->get();
-                    right_base = right_chunk.data();
-                    right_validity = right_chunk.validity();
-                    cached_right_chunk_id = right_chunk_id;
-                }
-                if (left_validity && !left_validity[left_chunk_offset]) {
-                    res[processed_size] = false;
-                    valid_res[processed_size] = false;
-                    processed_size++;
-                    continue;
-                }
-                if (right_validity && !right_validity[right_chunk_offset]) {
-                    res[processed_size] = false;
-                    valid_res[processed_size] = false;
-                    processed_size++;
-                    continue;
-                }
-                const T* left_data = left_base + left_chunk_offset;
-                const U* right_data = right_base + right_chunk_offset;
-                func.template operator()<FilterType::random>(
-                    left_data,
-                    right_data,
-                    nullptr,
-                    1,
-                    res + processed_size,
-                    values...);
-                processed_size++;
-            }
-            return processed_size;
-        } else {
-            auto pw_left = segment_->chunk_data<T>(op_ctx_, left_field_, 0);
-            auto left_chunk = pw_left.get();
-            auto pw_right = segment_->chunk_data<U>(op_ctx_, right_field_, 0);
-            auto right_chunk = pw_right.get();
-            const T* left_data = left_chunk.data();
-            const U* right_data = right_chunk.data();
-            const auto left_validity = left_chunk.validity();
-            const auto right_validity = right_chunk.validity();
-            if (left_validity || right_validity) {
-                for (int i = 0; i < size; ++i) {
-                    auto offset = (*input)[i];
-                    if (left_validity && !left_validity[offset]) {
-                        res[i] = false;
-                        valid_res[i] = false;
-                        continue;
-                    }
-                    if (right_validity && !right_validity[offset]) {
-                        res[i] = false;
-                        valid_res[i] = false;
-                        continue;
-                    }
-                    func.template operator()<FilterType::random>(
-                        left_data + offset,
-                        right_data + offset,
-                        nullptr,
-                        1,
-                        res + i,
-                        values...);
-                }
-                processed_size += size;
-                return processed_size;
-            }
-            func.template operator()<FilterType::random>(
-                left_data, right_data, input->data(), size, res, values...);
-            processed_size += size;
-            return processed_size;
-        }
-    }
-
-    template <typename T, typename U, typename FUNC, typename... ValTypes>
-    int64_t
-    ProcessBothDataByOffsets(FUNC func,
-                             OffsetVector* input,
-                             TargetBitmapView res,
-                             TargetBitmapView valid_res,
-                             const ValTypes&... values) {
-        const auto processed_size = ProcessBothDataByOffsetsByTake<T, U>(
-            func, input, res, valid_res, values...);
-        if (processed_size >= 0) {
-            return processed_size;
-        }
-        if constexpr (IsCompareStringViewType<T> ||
-                      IsCompareStringViewType<U>) {
-            ThrowInfo(UnexpectedError,
-                      "sealed string compare Column Take is unavailable for "
-                      "fields {} and {}",
-                      left_field_.get(),
-                      right_field_.get());
-        } else {
-            AssertInfo(segment_->type() == SegmentType::Growing,
-                       "sealed compare Column Take is unavailable for fields "
-                       "{} and {}",
-                       left_field_.get(),
-                       right_field_.get());
-            return ProcessBothDataByOffsetsByChunkFallback<T, U>(
-                func, input, res, valid_res, values...);
-        }
-    }
-
-    template <typename T, typename U, typename FUNC, typename... ValTypes>
-    int64_t
-    ProcessBothDataChunksForSingleChunk(FUNC func,
-                                        TargetBitmapView res,
-                                        TargetBitmapView valid_res,
-                                        const ValTypes&... values) {
-        int64_t processed_size = 0;
-
-        const auto active_count = active_count_;
-        for (size_t i = current_chunk_id_; i < num_chunk_; i++) {
-            auto pw_left = segment_chunk_reader_.ChunkData<T>(left_field_, i);
-            auto left_chunk = pw_left.get();
-            auto pw_right = segment_chunk_reader_.ChunkData<U>(right_field_, i);
-            auto right_chunk = pw_right.get();
-            auto data_pos = (i == current_chunk_id_) ? current_chunk_pos_ : 0;
-            auto size =
-                (i == (num_chunk_ - 1))
-                    ? (segment_->type() == SegmentType::Growing
-                           ? (active_count % segment_chunk_reader_
-                                                 .SizePerChunk() ==
-                                      0
-                                  ? segment_chunk_reader_.SizePerChunk() -
-                                        data_pos
-                                  : active_count % segment_chunk_reader_
-                                                       .SizePerChunk() -
-                                        data_pos)
-                           : active_count - data_pos)
-                    : segment_chunk_reader_.SizePerChunk() - data_pos;
-
-            if (processed_size + size >= batch_size_) {
-                size = batch_size_ - processed_size;
-            }
-
-            const T* left_data = left_chunk.data() + data_pos;
-            const U* right_data = right_chunk.data() + data_pos;
-            func(left_data,
-                 right_data,
-                 nullptr,
-                 size,
-                 res + processed_size,
-                 values...);
-            ApplyValidMask(left_chunk.validity().Subview(data_pos),
-                           res + processed_size,
-                           valid_res + processed_size,
-                           size);
-            ApplyValidMask(right_chunk.validity().Subview(data_pos),
-                           res + processed_size,
-                           valid_res + processed_size,
-                           size);
-            processed_size += size;
-
-            if (processed_size >= batch_size_) {
-                current_chunk_id_ = i;
-                current_chunk_pos_ = data_pos + size;
-                break;
-            }
-        }
-
-        return processed_size;
-    }
-
-    template <typename T, typename U, typename FUNC, typename... ValTypes>
-    int64_t
-    ProcessBothDataChunksForMultipleChunk(FUNC func,
-                                          TargetBitmapView res,
-                                          TargetBitmapView valid_res,
-                                          const ValTypes&... values) {
-        int64_t processed_size = 0;
-        // Left and right may publish different chunk layouts, so each side
-        // keeps its own cursor and the loop consumes the shortest common run.
-        while (processed_size < batch_size_ &&
-               left_current_chunk_id_ < left_num_chunk_ &&
-               right_current_chunk_id_ < right_num_chunk_) {
-            auto pw_left = segment_chunk_reader_.ChunkData<T>(
-                left_field_, left_current_chunk_id_);
-            auto left_chunk = pw_left.get();
-            auto pw_right = segment_chunk_reader_.ChunkData<U>(
-                right_field_, right_current_chunk_id_);
-            auto right_chunk = pw_right.get();
-            int64_t left_chunk_size = 0;
-            int64_t right_chunk_size = 0;
-            if (segment_->type() == SegmentType::Growing) {
-                const auto last_chunk_size =
-                    active_count_ % segment_chunk_reader_.SizePerChunk() == 0
-                        ? segment_chunk_reader_.SizePerChunk()
-                        : active_count_ % segment_chunk_reader_.SizePerChunk();
-                left_chunk_size = left_current_chunk_id_ == left_num_chunk_ - 1
-                                      ? last_chunk_size
-                                      : segment_chunk_reader_.SizePerChunk();
-                right_chunk_size =
-                    right_current_chunk_id_ == right_num_chunk_ - 1
-                        ? last_chunk_size
-                        : segment_chunk_reader_.SizePerChunk();
-            } else {
-                left_chunk_size = segment_chunk_reader_.ChunkSize(
-                    left_field_, left_current_chunk_id_);
-                right_chunk_size = segment_chunk_reader_.ChunkSize(
-                    right_field_, right_current_chunk_id_);
-            }
-            AssertInfo(left_current_chunk_pos_ < left_chunk_size &&
-                           right_current_chunk_pos_ < right_chunk_size,
-                       "compare chunk cursor out of range, left {}/{}, "
-                       "right {}/{}",
-                       left_current_chunk_pos_,
-                       left_chunk_size,
-                       right_current_chunk_pos_,
-                       right_chunk_size);
-            const auto size = std::min<int64_t>(
-                {batch_size_ - processed_size,
-                 left_chunk_size - left_current_chunk_pos_,
-                 right_chunk_size - right_current_chunk_pos_});
-
-            const T* left_data = left_chunk.data() + left_current_chunk_pos_;
-            const U* right_data = right_chunk.data() + right_current_chunk_pos_;
-            func(left_data,
-                 right_data,
-                 nullptr,
-                 size,
-                 res + processed_size,
-                 values...);
-            ApplyValidMask(
-                left_chunk.validity().Subview(left_current_chunk_pos_),
-                res + processed_size,
-                valid_res + processed_size,
-                size);
-            ApplyValidMask(
-                right_chunk.validity().Subview(right_current_chunk_pos_),
-                res + processed_size,
-                valid_res + processed_size,
-                size);
-            processed_size += size;
-            left_current_chunk_pos_ += size;
-            right_current_chunk_pos_ += size;
-            if (left_current_chunk_pos_ == left_chunk_size) {
-                ++left_current_chunk_id_;
-                left_current_chunk_pos_ = 0;
-            }
-            if (right_current_chunk_pos_ == right_chunk_size) {
-                ++right_current_chunk_id_;
-                right_current_chunk_pos_ = 0;
-            }
-        }
-
-        return processed_size;
-    }
-
-    // Sequential compare through two batched column Scan cursors. Returns -1
-    // when either side has no published raw column (growing segments and
-    // index-only fields), which is the signal to take the legacy Chunk path.
-    template <typename T, typename U, typename FUNC, typename... ValTypes>
-    int64_t
     TryProcessBothDataByScan(FUNC func,
                              int64_t real_batch_size,
                              TargetBitmapView res,
@@ -743,19 +374,14 @@ class PhyCompareFilterExpr : public Expr {
 
         const auto window_start = GetCurrentRows();
         if (left_data_scan_cursor_ == nullptr) {
-            const auto pin_policy =
-                segcore::SegcoreConfig::default_config()
-                        .get_scan_cursor_owns_pin()
-                    ? ChunkedColumnInterface::ScanPinPolicy::CursorOwned
-                    : ChunkedColumnInterface::ScanPinPolicy::ResultOwned;
-            auto left_cursor = left_data_column_->Scan(
-                op_ctx_,
-                ChunkedColumnInterface::ScanOptions::ForData(
-                    window_start, DataTargetType<T>(), pin_policy));
+            auto left_cursor =
+                left_data_column_->Scan(op_ctx_,
+                                        ColumnInterface::ScanOptions::ForData(
+                                            window_start, DataTargetType<T>()));
             auto right_cursor = right_data_column_->Scan(
                 op_ctx_,
-                ChunkedColumnInterface::ScanOptions::ForData(
-                    window_start, DataTargetType<U>(), pin_policy));
+                ColumnInterface::ScanOptions::ForData(window_start,
+                                                      DataTargetType<U>()));
             if (left_cursor == nullptr || right_cursor == nullptr) {
                 left_data_column_.reset();
                 right_data_column_.reset();
@@ -768,8 +394,8 @@ class PhyCompareFilterExpr : public Expr {
         AssertInfo(right_data_scan_cursor_ != nullptr,
                    "compare scan cursors are not initialized together");
         try {
-            ChunkedColumnInterface::ScanBatch left_data_batch;
-            ChunkedColumnInterface::ScanBatch right_data_batch;
+            ColumnInterface::ScanBatch left_data_batch;
+            ColumnInterface::ScanBatch right_data_batch;
             int64_t left_data_batch_pos = 0;
             int64_t right_data_batch_pos = 0;
             int64_t processed_size = 0;
@@ -782,7 +408,7 @@ class PhyCompareFilterExpr : public Expr {
                     }
                     const auto returned = left_data_scan_cursor_->Next(
                         remaining,
-                        ChunkedColumnInterface::ScanReadMode::DataAndValidity,
+                        ColumnInterface::ScanReadMode::DataAndValidity,
                         &left_data_batch);
                     AssertDataScanBatch(
                         returned, left_data_batch, expected_row, remaining);
@@ -794,7 +420,7 @@ class PhyCompareFilterExpr : public Expr {
                     }
                     const auto returned = right_data_scan_cursor_->Next(
                         remaining,
-                        ChunkedColumnInterface::ScanReadMode::DataAndValidity,
+                        ColumnInterface::ScanReadMode::DataAndValidity,
                         &right_data_batch);
                     AssertDataScanBatch(
                         returned, right_data_batch, expected_row, remaining);
@@ -893,10 +519,6 @@ class PhyCompareFilterExpr : public Expr {
 
     template <typename OpType>
     VectorPtr
-    ExecCompareExprDispatcher(OpType op, EvalCtx& context);
-
-    template <typename OpType>
-    VectorPtr
     ExecCompareWithValueLookup(OpType op, EvalCtx& context);
 
     ColumnVectorPtr
@@ -924,24 +546,11 @@ class PhyCompareFilterExpr : public Expr {
     const FieldId right_field_;
     bool is_left_indexed_;
     bool is_right_indexed_;
-    int64_t num_chunk_{0};
-    int64_t left_num_chunk_{0};
-    int64_t right_num_chunk_{0};
-    int64_t left_current_chunk_id_{0};
-    int64_t left_current_chunk_pos_{0};
-    int64_t right_current_chunk_id_{0};
-    int64_t right_current_chunk_pos_{0};
-    int64_t current_chunk_id_{0};
-    int64_t current_chunk_pos_{0};
-    // Chunk cursors remain for the legacy fallback. Scan position is always a
-    // segment offset so it does not depend on a later published chunk layout.
     int64_t current_data_global_pos_{0};
 
     const segcore::SegmentInternalInterface* segment_;
     const int64_t active_count_;
     const segcore::SegmentReadSnapshot* snapshot_{nullptr};
-    // Growing and remaining legacy operations alone use Chunk compatibility.
-    const segcore::SegmentChunkReader segment_chunk_reader_;
     int64_t batch_size_;
     std::shared_ptr<const milvus::expr::CompareExpr> expr_;
     ValueLookupSource left_value_lookup_;
@@ -950,14 +559,14 @@ class PhyCompareFilterExpr : public Expr {
     bool data_scan_initialized_{false};
     // Keep both published column generations and their forward-only cursors
     // alive for the expression lifetime.
-    std::shared_ptr<ChunkedColumnInterface> left_data_column_{nullptr};
-    std::shared_ptr<ChunkedColumnInterface> right_data_column_{nullptr};
-    std::unique_ptr<ChunkedColumnInterface::ScanCursor> left_data_scan_cursor_;
-    std::unique_ptr<ChunkedColumnInterface::ScanCursor> right_data_scan_cursor_;
+    std::shared_ptr<ColumnInterface> left_data_column_{nullptr};
+    std::shared_ptr<ColumnInterface> right_data_column_{nullptr};
+    std::unique_ptr<ColumnInterface::ScanCursor> left_data_scan_cursor_;
+    std::unique_ptr<ColumnInterface::ScanCursor> right_data_scan_cursor_;
 
     static void
     AssertDataScanBatch(bool returned,
-                        const ChunkedColumnInterface::ScanBatch& batch,
+                        const ColumnInterface::ScanBatch& batch,
                         int64_t expected_row,
                         int64_t max_rows) {
         AssertInfo(returned && !batch.values.empty() && batch.size > 0 &&

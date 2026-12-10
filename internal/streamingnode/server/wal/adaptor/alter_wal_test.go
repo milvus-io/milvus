@@ -16,7 +16,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/options"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/wp"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 func TestAlterWALConfirmsAndAbortsWithoutNextTimeTick(t *testing.T) {
@@ -202,7 +201,7 @@ func TestAlterWALBroadcastConfirmsCollectionScanner(t *testing.T) {
 					// A retry copy with another physical ID must not deliver another
 					// confirmation or consume data newer than the boundary.
 					require.NoError(t, s.handleUpstream(newScannerTestMessage(t, 120, "v1", message.MessageTypeInsert, true)))
-					duplicate := message.NewImmutableMesasge(walimplstest.NewTestMessageID(21), boundary.Payload(), boundary.Properties().ToRawMap())
+					duplicate := message.NewImmutableMesasge(walimplstest.NewTestMessageID(21), boundary.IntoMessageProto().Payload, boundary.Properties().ToRawMap())
 					require.NoError(t, s.handleUpstream(duplicate))
 					require.Zero(t, s.pendingQueue.Len())
 					require.Equal(t, 1, s.reorderBuffer.Len())
@@ -320,9 +319,6 @@ func TestAlterWALScannerDeduplicatesPhysicalCopies(t *testing.T) {
 
 func TestAlterWALIsOnePhysicalRecord(t *testing.T) {
 	resource.InitForTest(t)
-	cfg := &paramtable.Get().StreamingCfg.SplitChunkSN
-	old := cfg.SwapTempValue("true")
-	defer cfg.SwapTempValue(old)
 	calls := 0
 	w := &walAdaptorImpl{roWALAdaptorImpl: &roWALAdaptorImpl{}, rwWALImpls: newFirstTimeTickWALImpls(func(_ context.Context, m message.MutableMessage) (message.MessageID, error) {
 		calls++

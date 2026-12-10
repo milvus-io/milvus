@@ -89,26 +89,6 @@ class SegcoreConfig {
     }
 
     void
-    set_storage_v3_enabled(bool storage_v3_enabled) {
-        this->storage_v3_enabled_ = storage_v3_enabled;
-    }
-
-    bool
-    get_storage_v3_enabled() const {
-        return storage_v3_enabled_;
-    }
-
-    void
-    set_enable_growing_source_flush(bool enable_growing_source_flush) {
-        this->enable_growing_source_flush_ = enable_growing_source_flush;
-    }
-
-    bool
-    get_enable_growing_source_flush() const {
-        return enable_growing_source_flush_;
-    }
-
-    void
     set_sub_dim(int64_t sub_dim) {
         sub_dim_ = sub_dim;
     }
@@ -331,23 +311,12 @@ class SegcoreConfig {
         return enable_gis_split_fusion_;
     }
 
-    void
-    set_scan_cursor_owns_pin(bool value) {
-        scan_cursor_owns_pin_ = value;
-    }
-
-    bool
-    get_scan_cursor_owns_pin() const {
-        return scan_cursor_owns_pin_;
-    }
-
  private:
     inline static const std::unordered_set<std::string>
         valid_dense_vector_index_type = {
             knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC,
             knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR,
     };
-    inline static bool storage_v3_enabled_ = false;
     inline static const std::unordered_set<std::string>
         valid_sparse_index_algos_ = {"TAAT_NAIVE",
                                      "DAAT_WAND",
@@ -359,7 +328,6 @@ class SegcoreConfig {
     inline static std::string sparse_bm25_index_algo_;
     inline static bool enable_interim_segment_index_ = false;
     inline static int32_t interim_index_target_version_ = -1;
-    inline static bool enable_growing_source_flush_ = false;
     inline static int64_t chunk_rows_ = 32 * 1024;
     inline static int64_t nlist_ = 100;
     inline static int64_t nprobe_ = 4;
@@ -376,7 +344,6 @@ class SegcoreConfig {
     inline static bool refine_with_quant_flag_ = false;
     inline static bool enable_geometry_cache_ = false;
     inline static bool enable_gis_split_fusion_ = false;
-    inline static bool scan_cursor_owns_pin_ = false;
     inline static bool prefer_field_data_when_index_has_raw_data_ = false;
     inline static std::atomic<bool> lazy_index_slot_enabled_ = false;
     inline static std::atomic<bool> lazy_column_group_enabled_ = false;

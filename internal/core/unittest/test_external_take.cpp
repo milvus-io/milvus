@@ -1076,7 +1076,7 @@ CreateExternalSegment(SegmentSealedUPtr& holder,
     return dynamic_cast<ChunkedSegmentSealedImpl*>(holder.get());
 }
 
-std::shared_ptr<ChunkedColumnInterface>
+std::shared_ptr<ChunkStorage>
 BuildExternalTextColumn(const FieldMeta& field_meta) {
     arrow::BinaryBuilder builder;
     EXPECT_TRUE(builder.Append("external text 0").ok());

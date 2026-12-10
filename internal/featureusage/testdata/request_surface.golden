@@ -36,6 +36,7 @@ enum	milvus.proto.milvus.RowPolicyAction.Query
 enum	milvus.proto.milvus.RowPolicyAction.QueryIterator
 enum	milvus.proto.milvus.RowPolicyAction.Search
 enum	milvus.proto.milvus.RowPolicyAction.SearchIterator
+enum	milvus.proto.milvus.RowPolicyAction.Update
 enum	milvus.proto.milvus.RowPolicyAction.Upsert
 enum	milvus.proto.milvus.RowPolicyType.RowPolicyTypePermissive
 enum	milvus.proto.milvus.RowPolicyType.RowPolicyTypeRestrictive
@@ -50,7 +51,9 @@ enum	milvus.proto.milvus.WriteCondition.Op.GTE
 enum	milvus.proto.milvus.WriteCondition.Op.OP_UNSPECIFIED
 enum	milvus.proto.plan.AggregateOp.avg
 enum	milvus.proto.plan.AggregateOp.count
+enum	milvus.proto.plan.AggregateOp.m2
 enum	milvus.proto.plan.AggregateOp.max
+enum	milvus.proto.plan.AggregateOp.mean
 enum	milvus.proto.plan.AggregateOp.min
 enum	milvus.proto.plan.AggregateOp.sum
 enum	milvus.proto.plan.ArithOpType.Add
@@ -897,6 +900,8 @@ field	milvus.proto.milvus.TruncateCollectionRequest.collection_name
 field	milvus.proto.milvus.TruncateCollectionRequest.db_name
 field	milvus.proto.milvus.UnpinSnapshotDataRequest.base
 field	milvus.proto.milvus.UnpinSnapshotDataRequest.pin_id
+field	milvus.proto.milvus.UpdateAssignment.field_name
+field	milvus.proto.milvus.UpdateAssignment.literal
 field	milvus.proto.milvus.UpdateCredentialRequest.base
 field	milvus.proto.milvus.UpdateCredentialRequest.created_utc_timestamps
 field	milvus.proto.milvus.UpdateCredentialRequest.description
@@ -906,6 +911,14 @@ field	milvus.proto.milvus.UpdateCredentialRequest.oldPassword
 field	milvus.proto.milvus.UpdateCredentialRequest.username
 field	milvus.proto.milvus.UpdateReplicateConfigurationRequest.force_promote
 field	milvus.proto.milvus.UpdateReplicateConfigurationRequest.replicate_configuration
+field	milvus.proto.milvus.UpdateRequest.assignments
+field	milvus.proto.milvus.UpdateRequest.base
+field	milvus.proto.milvus.UpdateRequest.collection_name
+field	milvus.proto.milvus.UpdateRequest.db_name
+field	milvus.proto.milvus.UpdateRequest.partition_name
+field	milvus.proto.milvus.UpdateRequest.primary_keys
+field	milvus.proto.milvus.UpdateRequest.rls_principal
+field	milvus.proto.milvus.UpdateRequest.skip_rls
 field	milvus.proto.milvus.UpdateResourceGroupsRequest.base
 field	milvus.proto.milvus.UpdateResourceGroupsRequest.resource_groups
 field	milvus.proto.milvus.UpdateRowPolicyRequest.actions
@@ -1103,6 +1116,9 @@ field	milvus.proto.plan.ScoreOption.boost_mode
 field	milvus.proto.plan.ScoreOption.function_mode
 field	milvus.proto.plan.SearchIteratorV2Info.batch_size
 field	milvus.proto.plan.SearchIteratorV2Info.last_bound
+field	milvus.proto.plan.SearchIteratorV2Info.last_element_index
+field	milvus.proto.plan.SearchIteratorV2Info.last_primary_key
+field	milvus.proto.plan.SearchIteratorV2Info.primary_key_type
 field	milvus.proto.plan.SearchIteratorV2Info.token
 field	milvus.proto.plan.TermExpr.column_info
 field	milvus.proto.plan.TermExpr.is_in_field
@@ -1265,6 +1281,9 @@ field	milvus.proto.schema.TypeSchema.leaf_type
 field	milvus.proto.schema.TypeSchema.nullable
 field	milvus.proto.schema.TypeSchema.type_params
 field	milvus.proto.schema.UUIDArray.data
+field	milvus.proto.schema.UpdateLiteral.array_value
+field	milvus.proto.schema.UpdateLiteral.scalar_value
+field	milvus.proto.schema.UpdateLiteral.set_null
 field	milvus.proto.schema.ValueField.bool_data
 field	milvus.proto.schema.ValueField.bytes_data
 field	milvus.proto.schema.ValueField.date_data

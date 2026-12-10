@@ -110,7 +110,7 @@ type QueryNode struct {
 
 	// internal components
 	queryViewSegments   atomic.Pointer[qnview.SegmentResourceManager]
-	queryViewHandler    atomic.Pointer[qnview.QNQueryViewHandler]
+	queryViewServices   atomic.Pointer[queryViewServices]
 	manager             *segments.Manager
 	collectionMetricsMu sync.Mutex // serializes aggregate-mode entity gauge publications
 	clusterManager      cluster.Manager
@@ -151,9 +151,6 @@ type QueryNode struct {
 	distDeltaTracker *dataDistributionDeltaTracker
 
 	metricsRequest *metricsinfo.MetricsRequest
-
-	// binlogSaver for growing-source segment flush
-	binlogSaver segments.BinlogSaver
 }
 
 // NewQueryNode will return a QueryNode with abnormal state.
@@ -505,8 +502,8 @@ func (node *QueryNode) Start() error {
 // non-stopping query node, including one embedded in a streaming node. While one
 // exists the cluster is still serving, and the data can be migrated to it or to
 // a replacement node. An error means the answer is unknown.
-func (node *QueryNode) hasOtherActiveQueryNode() (bool, error) {
-	ctx, cancel := context.WithTimeout(node.ctx, paramtable.Get().EtcdCfg.RequestTimeout.GetAsDuration(time.Millisecond))
+func (node *QueryNode) hasOtherActiveQueryNode(ctx context.Context) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, paramtable.Get().EtcdCfg.RequestTimeout.GetAsDuration(time.Millisecond))
 	defer cancel()
 	sessions, _, err := node.session.GetSessions(ctx, typeutil.QueryNodeRole)
 	if err != nil {
@@ -521,6 +518,25 @@ func (node *QueryNode) hasOtherActiveQueryNode() (bool, error) {
 	return false, nil
 }
 
+// waitForNoActiveQueryNode returns when a successful lookup finds no peer or
+// when local migration no longer needs the result.
+func (node *QueryNode) waitForNoActiveQueryNode(ctx context.Context) {
+	for {
+		hasOther, err := node.hasOtherActiveQueryNode(ctx)
+		if ctx.Err() != nil || (err == nil && !hasOther) {
+			return
+		}
+		if err != nil {
+			mlog.Warn(ctx, "failed to check other active query node, keep migrating data", mlog.Err(err))
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Second):
+		}
+	}
+}
+
 // Stop mainly stop QueryNode's query service, historical loop and streaming loop.
 func (node *QueryNode) Stop() error {
 	node.stopOnce.Do(func() {
@@ -533,22 +549,27 @@ func (node *QueryNode) Stop() error {
 		if !canMigrate {
 			cancelMigration()
 		}
-		handler := node.queryViewHandler.Load()
-		queryViewClosed := make(chan struct{})
-		if handler == nil {
-			close(queryViewClosed)
+		views := node.queryViewServices.Load()
+		viewMigrationCtx, finishViews := context.WithCancel(migrationCtx)
+		var queryViews sync.WaitGroup
+		if views == nil {
+			finishViews()
 		} else {
 			// Share the migration deadline with the legacy path. The handler owns
 			// preparation rejection, migration waiting, and physical resource drain.
-			go func() {
-				defer close(queryViewClosed)
-				if err := handler.Close(migrationCtx); err != nil {
+			queryViews.Go(func() {
+				defer finishViews()
+				err := views.handler.Close(migrationCtx)
+				// Keep Ready views serviceable throughout migration. Once it ends,
+				// cancel queued work before waiting for its pinned reads to drain.
+				views.scheduler.Close()
+				if err != nil {
 					mlog.Info(node.ctx, "query view graceful close interrupted, waiting for local cleanup", mlog.Err(err))
 					// Cancellation ends migration, not native ownership. Join the
 					// same cleanup before allowing segcore to be destroyed.
-					_ = handler.Close(context.WithoutCancel(node.ctx))
+					_ = views.handler.Close(context.WithoutCancel(node.ctx))
 				}
-			}()
+			})
 		}
 		if err != nil {
 			mlog.Warn(node.ctx, "session fail to go stopping state", mlog.Err(err))
@@ -558,10 +579,10 @@ func (node *QueryNode) Stop() error {
 			// Integration test is still using it, Remove it in future.
 			migrateTimeout := paramtable.Get().QueryNodeCfg.MigrateDataTimeout.GetAsDurationByParse()
 			migrateDeadline := time.Now().Add(migrateTimeout)
+			var peerCheckDone chan struct{}
 
 		outer:
-			for (node.manager != nil && !node.manager.Segment.Empty()) ||
-				(node.pipelineManager != nil && node.pipelineManager.Num() != 0) {
+			for {
 				var (
 					sealedSegments  = []segments.Segment{}
 					growingSegments = []segments.Segment{}
@@ -574,19 +595,27 @@ func (node *QueryNode) Stop() error {
 				if node.pipelineManager != nil {
 					channelNum = node.pipelineManager.Num()
 				}
+				waitCtx := migrationCtx
 				if len(sealedSegments) == 0 && len(growingSegments) == 0 && channelNum == 0 {
+					// Only QueryViews remain. Wake as soon as the handler finishes.
+					waitCtx = viewMigrationCtx
+				}
+				if waitCtx.Err() != nil {
 					break outer
 				}
 
-				// After the migrate timeout, stop waiting once every other query node is
-				// stopping too, e.g. the whole cluster is stopping, since no node is left
-				// to take the data. A failed lookup keeps waiting, so a transient etcd
-				// error never skips migration.
-				if time.Now().After(migrateDeadline) {
-					hasOther, err := node.hasOtherActiveQueryNode()
-					if err != nil {
-						mlog.Warn(node.ctx, "failed to check other active query node, keep migrating data", mlog.Err(err))
-					} else if !hasOther {
+				// Keep observing local migration even if the session read stalls.
+				if peerCheckDone == nil && time.Now().After(migrateDeadline) {
+					peerCheckDone = make(chan struct{})
+					go func() {
+						defer close(peerCheckDone)
+						node.waitForNoActiveQueryNode(migrationCtx)
+					}()
+				}
+
+				select {
+				case <-peerCheckDone:
+					if migrationCtx.Err() == nil {
 						mlog.Warn(node.ctx, "migrate data stopped due to no active query node available to accept data",
 							mlog.FieldNodeID(node.GetNodeID()),
 							mlog.Duration("migrateTimeout", migrateTimeout),
@@ -598,13 +627,12 @@ func (node *QueryNode) Stop() error {
 							})),
 							mlog.Int("channelNum", channelNum),
 						)
-						cancelMigration()
+					}
+					break outer
+				case <-waitCtx.Done():
+					if migrationCtx.Err() == nil {
 						break outer
 					}
-				}
-
-				select {
-				case <-migrationCtx.Done():
 					mlog.Warn(node.ctx, "migrate data timed out", mlog.Int64("ServerID", node.GetNodeID()),
 						mlog.Int64s("sealedSegments", lo.Map(sealedSegments, func(s segments.Segment, i int) int64 {
 							return s.ID()
@@ -630,14 +658,18 @@ func (node *QueryNode) Stop() error {
 				}
 			}
 
+			cancelMigration()
+			if peerCheckDone != nil {
+				<-peerCheckDone
+			}
+
 			metrics.StoppingBalanceNodeNum.WithLabelValues().Set(0)
 			metrics.StoppingBalanceSegmentNum.WithLabelValues(fmt.Sprint(node.GetNodeID())).Set(0)
 			metrics.StoppingBalanceChannelNum.WithLabelValues(fmt.Sprint(node.GetNodeID())).Set(0)
 		}
 
-		// Legacy resources may be empty while QueryViews are still migrating.
-		// Let Close finish with the original deadline before stopping queries.
-		<-queryViewClosed
+		// Local drain can outlive migration while queries still hold resources.
+		queryViews.Wait()
 		node.UpdateStateCode(commonpb.StateCode_Abnormal)
 		node.lifetime.Wait()
 		if node.scheduler != nil {
@@ -673,11 +705,6 @@ func (node *QueryNode) UpdateStateCode(code commonpb.StateCode) {
 // SetEtcdClient assigns parameter client to its member etcdCli
 func (node *QueryNode) SetEtcdClient(client *clientv3.Client) {
 	node.etcdCli = client
-}
-
-// SetBinlogSaver sets the BinlogSaver for growing-source segment flush.
-func (node *QueryNode) SetBinlogSaver(saver segments.BinlogSaver) {
-	node.binlogSaver = saver
 }
 
 func (node *QueryNode) GetAddress() string {

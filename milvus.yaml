@@ -714,7 +714,6 @@ queryNode:
     multipleChunkedEnable: true # Deprecated. Enable multiple chunked search
     enableGeometryCache: false # Enable geometry cache for geometry data
     enableGISSplitFusion: true # Enable GIS filter coarse/refine split + same-column fusion optimization
-    scanCursorOwnsPin: false # Use cursor-owned rather than result-owned Cell pins for scalar Scan
     tieredStorage:
       warmup:
         # options: sync, async, disable.
@@ -1347,7 +1346,6 @@ common:
         enabled: true # enable split by average size policy in storage v2
         threshold: 1024 # split by average size policy threshold(in bytes) in storage v2
     useLoonFFI: true
-    enableGrowingSourceFlush: false # enable flushing growing segment payload from QueryNode growing source through StorageV3 manifest path
     iops:
       # Initial ObjectStore request rate used by the Lance AIMD limiter for External Table reads.
       # The value must be greater than 0. Values above a positive maxRate are reduced to maxRate.
@@ -1385,9 +1383,9 @@ common:
   diskWriteBufferSizeKb: 64
   # This parameter controls the number of dedicated local file I/O worker threads. The valid range is [0, hardware_concurrency].
   # Storage V3 async mmap load uses this pool for Arrow-to-local chunk materialization, file writes, and mmap finalization.
-  # The same value also limits concurrent synchronous FileWriter disk operations in legacy and index-loading paths.
-  # For example, set this parameter to 1 to serialize these local file writes.
-  # The default value is 0, which disables the dedicated pool and the concurrency limit; callers perform local file work directly.
+  # Synchronous FileWriter callers execute on their own threads and are not limited by this parameter.
+  # For example, set this parameter to 1 to serialize tasks in the dedicated local file I/O pool.
+  # Explicit 0 disables the dedicated pool; async local file work falls back to the async load executor.
   diskWriteNumThreads: 0
   diskWriteRateLimiter:
     refillPeriodUs: 100000 # refill period in microseconds if disk rate limiter is enabled, default is 100000us (100ms)
@@ -1457,11 +1455,6 @@ common:
   metrics:
     collectionLevelMode: full # controls collection/VChannel-scoped Prometheus metrics: full keeps collection and VChannel values, aggregate replaces them with all and suppresses gauges without a truthful aggregate
   locks:
-    metrics:
-      enable: false # whether gather statistics for metrics locks
-    threshold:
-      info: 500 # minimum milliseconds for printing durations in info level
-      warn: 1000 # minimum milliseconds for printing durations in warn level
     maxWLockConditionalWaitTime: 600 # seconds before logging a wlock conditional wait that is taking long; the wait itself is not bounded by this value
   traceLogMode: 0 # trace request info
   bloomFilterEnabled: true # whether to load and apply bloom filter/pk stats on querynode
@@ -1808,11 +1801,7 @@ streaming:
     # The timeout of wal balancer operation, 30m by default.
     # If the operation exceeds this timeout, it will be canceled.
     operationTimeout: 30m
-    # The wait time before assigning the pchannels of a streaming node that has left the session view to another streaming node, 5s by default.
-    # It's ok to set it into duration string, such as 30s or 1m30s, see time.ParseDuration
-    # It gives the old streaming node time to exit before another streaming node writes to the same wal.
-    # It lowers the chance of two writers on one wal but does not rule it out. 0 disables the wait.
-    nodeLostGracePeriod: 5s
+    nodeLostGracePeriod: 5s # Minimum wait before a successor activates its WAL writer after losing the previous writer's session without a confirmed seal. Recovery can run during the wait. Set to 0 to disable.
     balancePolicy:
       name: vchannelFair # The multiplier of balance task trigger backoff, 2 by default
       # Whether to allow rebalance, true by default.

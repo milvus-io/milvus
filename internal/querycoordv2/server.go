@@ -33,18 +33,18 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/allocator"
+	"github.com/milvus-io/milvus/internal/json"
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
 	"github.com/milvus-io/milvus/internal/kv/tikv"
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/querycoord"
+	"github.com/milvus-io/milvus/internal/metastore/kv/queryview"
 	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
 	"github.com/milvus-io/milvus/internal/querycoordv2/observers"
 	"github.com/milvus-io/milvus/internal/querycoordv2/params"
 	"github.com/milvus-io/milvus/internal/querycoordv2/session"
-	"github.com/milvus-io/milvus/internal/querycoordv2/utils"
 	"github.com/milvus-io/milvus/internal/types"
-	"github.com/milvus-io/milvus/internal/util/proxyutil"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/internal/util/tsoutil"
 	qvresource "github.com/milvus-io/milvus/internal/views/coord/resource"
@@ -69,6 +69,7 @@ type Server struct {
 	wg                  sync.WaitGroup
 	status              atomic.Int32
 	etcdCli             *clientv3.Client
+	metaPrefetch        *metaPrefetchKV
 	tikvCli             *txnkv.Client
 	address             string
 	session             sessionutil.SessionInterface
@@ -83,11 +84,9 @@ type Server struct {
 	mixCoord types.MixCoord
 
 	// Meta
-	store     metastore.QueryCoordCatalog
-	meta      *meta.Meta
-	dist      *meta.DistributionManager
-	targetMgr meta.TargetManagerInterface
-	broker    meta.Broker
+	store  metastore.QueryCoordCatalog
+	meta   *meta.Meta
+	broker meta.Broker
 
 	// metaView is the shared metacache.MetaView injected by MixCoord.
 	metaView metacache.MetaView
@@ -103,12 +102,6 @@ type Server struct {
 
 	// Active-standby
 	enableActiveStandBy bool
-	activateFunc        func() error
-
-	// proxy client manager
-	proxyCreator       proxyutil.ProxyCreator
-	proxyWatcher       proxyutil.ProxyWatcherInterface
-	proxyClientManager proxyutil.ProxyClientManagerInterface
 
 	metricsRequest *metricsinfo.MetricsRequest
 
@@ -183,26 +176,16 @@ func (s *Server) registerMetricsRequest() {
 	}
 
 	QueryDistAction := func(ctx context.Context, req *milvuspb.GetMetricsRequest, jsonReq gjson.Result) (string, error) {
-		collectionID := metricsinfo.GetCollectionIDFromRequest(jsonReq)
-		return s.dist.GetDistributionJSON(collectionID), nil
+		bs, err := json.Marshal(metricsinfo.QueryCoordDist{})
+		return string(bs), err
 	}
 
 	QueryTargetAction := func(ctx context.Context, req *milvuspb.GetMetricsRequest, jsonReq gjson.Result) (string, error) {
-		scope := meta.CurrentTarget
-		v := jsonReq.Get(metricsinfo.MetricRequestParamTargetScopeKey)
-		if v.Exists() {
-			scope = meta.TargetScope(v.Int())
-		}
-
-		collectionID := metricsinfo.GetCollectionIDFromRequest(jsonReq)
-		return s.targetMgr.GetTargetJSON(ctx, scope, collectionID), nil
+		return "[]", nil
 	}
 
 	QueryReplicasAction := func(ctx context.Context, req *milvuspb.GetMetricsRequest, jsonReq gjson.Result) (string, error) {
-		if s.qviewsRuntime != nil {
-			return s.qviewsReplicasJSON(ctx)
-		}
-		return s.meta.GetReplicasJSON(ctx, s.meta), nil
+		return s.qviewsReplicasJSON(ctx)
 	}
 
 	QueryResourceGroupsAction := func(ctx context.Context, req *milvuspb.GetMetricsRequest, jsonReq gjson.Result) (string, error) {
@@ -275,8 +258,11 @@ func (s *Server) initQueryCoord() error {
 			tikv.WithRequestTimeout(paramtable.Get().TiKVCfg.RequestTimeout.GetAsDuration(time.Millisecond)))
 		idAllocatorKV = tsoutil.NewTSOTiKVBase(s.tikvCli, Params.TiKVCfg.KvRootPath.GetValue(), "querycoord-id-allocator")
 	case util.MetaStoreTypeEtcd:
-		s.kv = etcdkv.NewEtcdKV(s.etcdCli, Params.EtcdCfg.MetaRootPath.GetValue(),
-			etcdkv.WithRequestTimeout(paramtable.Get().EtcdCfg.RequestTimeout.GetAsDuration(time.Millisecond)))
+		s.kv = s.newEtcdMetaKV()
+		if s.metaPrefetch != nil {
+			s.kv = s.metaPrefetch
+			defer s.metaPrefetch.release()
+		}
 		idAllocatorKV = tsoutil.NewTSOKVBase(s.etcdCli, Params.EtcdCfg.KvRootPath.GetValue(), "querycoord-id-allocator")
 	default:
 		return merr.WrapErrServiceInternalMsg("unsupported meta store: %s", metaType)
@@ -300,7 +286,9 @@ func (s *Server) initQueryCoord() error {
 
 	// Init meta
 	s.nodeMgr = session.NewNodeManager()
-	s.nodeMgr.Start(s.ctx)
+	// List QueryViews while the meta below recovers. Their only writer is the
+	// flush scheduler that registry recovery creates after consuming the list.
+	queryViewCatalog := newPrefetchedQueryViewCatalog(s.ctx, queryview.NewQueryViewCatalog(s.kv, "coord"))
 	err = s.initMeta()
 	if err != nil {
 		return err
@@ -309,33 +297,21 @@ func (s *Server) initQueryCoord() error {
 	mlog.Info(s.ctx, "init session")
 	s.cluster = session.NewCluster(s.nodeMgr, s.queryNodeCreator)
 
-	// init proxy client manager
-	s.proxyClientManager = proxyutil.NewProxyClientManager(proxyutil.DefaultProxyCreator)
-	s.proxyWatcher = proxyutil.NewProxyWatcher(
-		s.etcdCli,
-		s.proxyClientManager.SetProxyClients,
-	)
-	s.proxyWatcher.AddSessionFunc(s.proxyClientManager.AddProxyClient)
-	s.proxyWatcher.DelSessionFunc(s.proxyClientManager.DelProxyClient)
-	mlog.Info(s.ctx, "init proxy manager done")
-
 	// Init observers
 	s.initObserver()
 
-	// Init load status cache
-	meta.GlobalFailedLoadCache = meta.NewFailedLoadCache()
-
-	if err := s.initQViewsRuntime(); err != nil {
+	if err := s.initQViewsRuntime(queryViewCatalog); err != nil {
 		return err
 	}
 	mlog.Info(s.ctx, "init querycoord done", mlog.FieldNodeID(paramtable.GetNodeID()), mlog.String("Address", s.address))
 	return err
 }
 
-func (s *Server) initQViewsRuntime() error {
+func (s *Server) initQViewsRuntime(queryViewCatalog queryview.QueryViewCatalog) error {
 	mlog.Info(s.ctx, "init query view runtime")
 	deps := newDefaultQViewsRuntimeDependencies(
 		s.kv,
+		queryViewCatalog,
 		s.etcdCli,
 		s.meta.ResourceManager,
 		s.mixCoord,
@@ -363,7 +339,7 @@ func (s *Server) initMeta() error {
 		return merr.WrapErrServiceInternal("querycoord meta view is not set")
 	}
 	s.store = querycoord.NewCatalog(s.kv)
-	s.meta = meta.NewMeta(s.idAllocator, s.store, s.nodeMgr, s.metaView)
+	s.meta = meta.NewMeta(s.store, s.nodeMgr, s.metaView)
 
 	s.broker = meta.NewCoordinatorBroker(
 		s.mixCoord,
@@ -375,18 +351,10 @@ func (s *Server) initMeta() error {
 	metrics.QueryCoordNumCollections.WithLabelValues().Set(0)
 	metrics.QueryCoordNumPartitions.WithLabelValues().Set(0)
 
-	err := s.meta.ResourceManager.Recover(s.ctx)
+	err := s.meta.Recover(s.ctx)
 	if err != nil {
 		mlog.Warn(s.ctx, "failed to recover resource groups", mlog.Err(err))
 		return err
-	}
-
-	s.dist = meta.NewDistributionManager(s.nodeMgr)
-	targetMgr := meta.NewTargetManager(s.broker, s.meta, s.metaView)
-	s.targetMgr = targetMgr
-	err = s.targetMgr.Recover(s.ctx, s.store)
-	if err != nil {
-		mlog.Warn(s.ctx, "failed to recover collection targets", mlog.Err(err))
 	}
 
 	mlog.Info(s.ctx, "QueryCoord server initMeta done", mlog.Duration("duration", record.ElapseSpan()))
@@ -401,8 +369,6 @@ func (s *Server) initObserver() {
 		s.fileResourceObserver.InitQueryCoord(s.nodeMgr, s.cluster)
 	}
 }
-
-func (s *Server) afterStart() {}
 
 func (s *Server) Start() error {
 	if err := s.startQueryCoord(); err != nil {
@@ -430,7 +396,6 @@ func (s *Server) startQueryCoord() error {
 	go s.watchNodes(revision)
 
 	s.startServerLoop()
-	s.afterStart()
 	s.UpdateStateCode(commonpb.StateCode_Healthy)
 	sessionutil.SaveServerInfo(typeutil.MixCoordRole, s.session.GetServerID())
 	return nil
@@ -443,10 +408,8 @@ func (s *Server) startServerLoop() {
 	}
 
 	mlog.Info(s.ctx, "start query view runtime...")
-	if s.qviewsRuntime != nil {
-		s.qviewsRuntime.start(s.ctx)
-		s.watchLoadConfigChanges()
-	}
+	s.qviewsRuntime.start(s.ctx)
+	s.watchLoadConfigChanges()
 	if s.collectionUsage != nil {
 		s.collectionUsage.start(s.ctx)
 	}
@@ -469,11 +432,6 @@ func (s *Server) Stop() error {
 	}
 
 	mlog.Info(s.ctx, "stop observers...")
-
-	// save target to meta store, after querycoord restart, make it fast to recover current target
-	if s.targetMgr != nil {
-		s.targetMgr.SaveCurrentTarget(s.ctx, s.store)
-	}
 
 	if s.resourceObserver != nil {
 		s.resourceObserver.Stop()
@@ -515,7 +473,22 @@ func (s *Server) SetAddress(address string) {
 	s.address = address
 }
 
-// SetEtcdClient sets etcd's client
+// StartMetaPrefetch starts reading the metadata Init recovers, so that
+// MixCoord overlaps those cold etcd reads with DataCoord recovery. It only
+// reads; Init serves its walks of that metadata from it. Call it before Init.
+func (s *Server) StartMetaPrefetch() {
+	if Params.MetaStoreCfg.MetaStoreType.GetValue() != util.MetaStoreTypeEtcd || s.etcdCli == nil {
+		return
+	}
+	s.metaPrefetch = newMetaPrefetchKV(s.ctx, s.newEtcdMetaKV())
+}
+
+func (s *Server) newEtcdMetaKV() kv.MetaKv {
+	return etcdkv.NewEtcdKV(s.etcdCli, Params.EtcdCfg.MetaRootPath.GetValue(),
+		etcdkv.WithRequestTimeout(paramtable.Get().EtcdCfg.RequestTimeout.GetAsDuration(time.Millisecond)))
+}
+
+// SetEtcdClient sets the etcd client.
 func (s *Server) SetEtcdClient(etcdClient *clientv3.Client) {
 	s.etcdCli = etcdClient
 }
@@ -781,78 +754,14 @@ func (s *Server) watchLoadConfigChanges() {
 // GetInternalReplicasByCollection returns replicas for a collection from internal meta.
 // This method provides access to internal replica information including resource groups.
 func (s *Server) GetInternalReplicasByCollection(ctx context.Context, collectionID int64) []*meta.Replica {
-	if s.qviewsRuntime != nil {
-		return s.qviewsReplicaSnapshot(collectionID)
-	}
-	return s.meta.GetByCollection(ctx, collectionID)
+	return s.qviewsReplicaSnapshot(collectionID)
 }
 
 // IsCollectionUserSpecifiedReplicaMode returns whether the collection load config
 // was created from a request with an explicit replica number.
 func (s *Server) IsCollectionUserSpecifiedReplicaMode(ctx context.Context, collectionID int64) bool {
-	if s.qviewsRuntime != nil {
-		cfg := s.qviewsRuntime.loadConfigStore.GetConfig(collectionID)
-		return cfg != nil && cfg.UserSpecifiedReplicaMode
-	}
-	if s.meta == nil {
-		return false
-	}
-	collection := s.meta.GetCollection(ctx, collectionID)
-	return collection != nil && collection.UserSpecifiedReplicaMode
-}
-
-// CheckAllReplicasServiceable returns an error if any replica has a non-serviceable
-// shard leader for any channel in the collection's current target. Unlike
-// CalculateLoadPercentage (which reads the CollectionObserver's periodically-persisted
-// snapshot), this performs a live check against the distribution manager and so
-// reflects the real-time serviceability after scale-up / scale-down.
-func (s *Server) CheckAllReplicasServiceable(ctx context.Context, collectionID int64) error {
-	if s.qviewsRuntime != nil {
-		cfg, version := s.qviewsRuntime.loadConfigStore.GetConfigWithVersion(collectionID)
-		if cfg == nil || len(cfg.Replicas) == 0 {
-			return merr.WrapErrCollectionNotLoaded(collectionID)
-		}
-		for _, err := range s.qviewsReplicaErrors(ctx, collectionID) {
-			return err
-		}
-		current, currentVersion := s.qviewsRuntime.loadConfigStore.GetConfigWithVersion(collectionID)
-		if current != cfg || currentVersion != version {
-			return merr.WrapErrServiceNotReadyMsg("load configuration changed while reading replicas")
-		}
-		return nil
-	}
-	replicas := s.meta.GetByCollection(ctx, collectionID)
-	if len(replicas) == 0 {
-		return merr.WrapErrServiceInternalMsg("no replica found")
-	}
-	for _, replica := range replicas {
-		if err := s.checkReplicaServiceable(ctx, replica); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (s *Server) checkReplicaServiceable(ctx context.Context, replica *meta.Replica) error {
-	channels := s.targetMgr.GetDmChannelsByCollection(ctx, replica.GetCollectionID(), meta.CurrentTarget)
-	if len(channels) == 0 {
-		return merr.WrapErrServiceInternalMsg("no channels in current target")
-	}
-	for channelName := range channels {
-		leader := s.dist.ChannelDistManager.GetShardLeader(channelName, replica)
-		if leader == nil || leader.View == nil {
-			return merr.WrapErrServiceInternalMsg("replica %d (rg=%s): no leader for channel %s",
-				replica.GetID(), replica.GetResourceGroup(), channelName)
-		}
-		if err := utils.CheckDelegatorDataReady(s.nodeMgr, s.targetMgr, leader.View, meta.CurrentTarget); err != nil {
-			return merr.Wrapf(err, "replica %d (rg=%s) not serviceable", replica.GetID(), replica.GetResourceGroup())
-		}
-		if !leader.IsServiceable() {
-			err := merr.WrapErrChannelNotAvailable(channelName, "delegator reported not serviceable")
-			return merr.Wrapf(err, "replica %d (rg=%s) not serviceable", replica.GetID(), replica.GetResourceGroup())
-		}
-	}
-	return nil
+	cfg := s.qviewsRuntime.loadConfigStore.GetConfig(collectionID)
+	return cfg != nil && cfg.UserSpecifiedReplicaMode
 }
 
 // CheckReplicasServiceable checks every replica of the collection and returns a map of replica ID
@@ -860,72 +769,10 @@ func (s *Server) checkReplicaServiceable(ctx context.Context, replica *meta.Repl
 // allows per-resource-group compliance reporting to attribute each failure to the replica's own
 // resource group. An empty map with no error means every replica is serviceable.
 func (s *Server) CheckReplicasServiceable(ctx context.Context, collectionID int64) map[int64]error {
-	if s.qviewsRuntime != nil {
-		return s.qviewsReplicaErrors(ctx, collectionID)
-	}
-	replicas := s.meta.GetByCollection(ctx, collectionID)
-	errs := make(map[int64]error)
-	for _, replica := range replicas {
-		if err := s.checkReplicaServiceable(ctx, replica); err != nil {
-			errs[replica.GetID()] = err
-		}
-	}
-	return errs
+	return s.qviewsReplicaErrors(ctx, collectionID)
 }
 
-// GetLeakedResourcesByCollection returns the number of segments and channels still held by
-// querynodes that are NOT part of any current replica of the collection. A non-zero result
-// means physical resources have not been fully released yet (e.g., during scale-down a
-// decommissioned replica's querynode may still hold segments while release RPCs are in flight).
-func (s *Server) GetLeakedResourcesByCollection(ctx context.Context, collectionID int64) (leakedSegments, leakedChannels int) {
-	replicas := s.GetInternalReplicasByCollection(ctx, collectionID)
-	validNodes := typeutil.NewUniqueSet()
-	for _, r := range replicas {
-		validNodes.Insert(r.GetNodes()...)
-	}
-	for _, seg := range s.dist.SegmentDistManager.GetByFilter(meta.WithCollectionID(collectionID)) {
-		if !validNodes.Contain(seg.Node) {
-			leakedSegments++
-		}
-	}
-	for _, ch := range s.dist.ChannelDistManager.GetByFilter(meta.WithCollectionID2Channel(collectionID)) {
-		if !validNodes.Contain(ch.Node) {
-			leakedChannels++
-		}
-	}
-	return leakedSegments, leakedChannels
-}
-
-// GetLeakedResourcesByCollectionPerRG returns the number of segments and channels still held by
-// querynodes that are NOT part of any current replica of the collection, grouped by the resource
-// group of the holding querynode. Unlike GetLeakedResourcesByCollection, it preserves the per-RG
-// attribution so compliance reporting can mark exactly the resource groups that hold leaked
-// resources. Ordinary QueryNodes use the authoritative ResourceManager mapping.
-// Embedded QueryNodes are excluded from that manager, so their RGs are resolved
-// from the caller's complete StreamingNode snapshot, including frozen nodes.
-// Nodes absent from both mappings are attributed to the empty RG (global).
+// GetLeakedResourcesByCollectionPerRG retains the legacy empty distribution response.
 func (s *Server) GetLeakedResourcesByCollectionPerRG(ctx context.Context, collectionID int64, streamingNodeRGs map[int64]string) map[string]int {
-	replicas := s.GetInternalReplicasByCollection(ctx, collectionID)
-	validNodes := typeutil.NewUniqueSet()
-	for _, r := range replicas {
-		validNodes.Insert(r.GetNodes()...)
-	}
-	leaked := make(map[string]int)
-	rgOf := func(nodeID int64) string {
-		if rg := s.meta.GetResourceGroupByNodeID(nodeID); rg != "" {
-			return rg
-		}
-		return streamingNodeRGs[nodeID]
-	}
-	for _, seg := range s.dist.SegmentDistManager.GetByFilter(meta.WithCollectionID(collectionID)) {
-		if !validNodes.Contain(seg.Node) {
-			leaked[rgOf(seg.Node)]++
-		}
-	}
-	for _, ch := range s.dist.ChannelDistManager.GetByFilter(meta.WithCollectionID2Channel(collectionID)) {
-		if !validNodes.Contain(ch.Node) {
-			leaked[rgOf(ch.Node)]++
-		}
-	}
-	return leaked
+	return map[string]int{}
 }

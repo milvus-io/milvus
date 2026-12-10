@@ -22,11 +22,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cockroachdb/errors"
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 
 	"github.com/milvus-io/milvus/internal/json"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
@@ -120,11 +117,15 @@ func (p *ProxyWatcher) WatchProxy(ctx context.Context) error {
 
 func (p *ProxyWatcher) listAndWatch(ctx context.Context) (clientv3.WatchChan, error) {
 	interval := 200 * time.Millisecond
+	timeout := paramtable.Get().EtcdCfg.RequestTimeout.GetAsDuration(time.Millisecond)
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		requestCtx, cancel := context.WithTimeout(ctx, paramtable.Get().EtcdCfg.RequestTimeout.GetAsDuration(time.Millisecond))
+		requestCtx, cancel := context.WithTimeout(ctx, timeout)
 		sessions, rev, err := p.getSessionsOnEtcd(requestCtx)
 		cancel()
 		if err == nil {
@@ -146,8 +147,7 @@ func (p *ProxyWatcher) listAndWatch(ctx context.Context) (clientv3.WatchChan, er
 			return nil, ctx.Err()
 		}
 		// A snapshot request deadline does not end the watcher's lifetime.
-		// clientv3 may return a context error or a gRPC deadline status.
-		if !errors.Is(err, context.DeadlineExceeded) && status.Code(err) != codes.DeadlineExceeded && !etcd.IsRetriableWatchErr(err) {
+		if !etcd.IsRequestTimeout(err) && !etcd.IsRetriableWatchErr(err) {
 			return nil, err
 		}
 		mlog.Warn(ctx, "failed to list proxy sessions, retry", mlog.Err(err))

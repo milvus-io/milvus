@@ -17,7 +17,7 @@ func TestTxnBodyCountWireRoundTrip(t *testing.T) {
 		WithTimeTick(100).WithLastConfirmed(id).IntoImmutableMessage(id))
 	replicated := message.MustNewReplicateMessage("source", source.IntoImmutableMessageProto())
 	persisted := replicated.WithTimeTick(200).WithLastConfirmed(id).IntoImmutableMessage(walimplstest.NewTestMessageID(20))
-	reloaded := message.NewImmutableMesasge(persisted.MessageID(), persisted.Payload(), persisted.Properties().ToRawMap())
+	reloaded := message.NewImmutableMesasge(persisted.MessageID(), persisted.IntoMessageProto().Payload, persisted.Properties().ToRawMap())
 	require.EqualValues(t, 2, message.MustAsImmutableCommitTxnMessageV2(reloaded).Header().BodyCnt)
 	require.EqualValues(t, 100, reloaded.ReplicateHeader().TimeTick)
 }

@@ -213,6 +213,16 @@ after SegmentMeta committed is gone.
 
 ## Segment Flush publication binding
 
+Each DataView shard records the collection StreamingVersion of the most recent
+Flush that added a newly sealed Segment to that shard. The field is
+`required_streaming_version` and starts at zero. The Flush transaction persists
+it alongside the Segment's first seal. A Flush on another shard, a manifest
+refresh and a compaction preserve the shard's value.
+
+QueryCoord copies this value from the selected DataView shard into QueryViewMeta.
+Placement changes and repair of a retained QueryView preserve its original
+requirement, even when a newer collection DataView exists.
+
 The recovery-storage integration stores `SegmentInfo.sealed_at_data_version`
 in the same transaction as the Segment's first Flush DataView. If binlog writes
 exceed the transaction limit, they are written first; the Segment record with
@@ -494,10 +504,20 @@ reconcile keeps it converged. A per-Collection failure is logged and skipped so
 one anomalous Collection cannot brick Coordinator startup.
 
 DataCoord retries SegmentMeta loading, Collection detail loading, and DataView
-recovery independently. A failure in a later phase does not repeat a successful
-manifest scan. It publishes the recovered metadata only after all phases
-succeed. `RecoverManager` starts its async worker only after recovery succeeds,
+recovery independently. It reads completed index summaries from SegmentMeta
+and publishes the recovered metadata only after all phases succeed. `RecoverManager` starts its async worker only after recovery succeeds,
 so failed attempts do not retain workers or their metadata snapshots.
+
+The first DataView listing runs concurrently with the earlier phases: no
+DataView key can change before `RecoverManager`, because every writer goes
+through the manager it builds and the DDL callbacks and RPCs that reach it wait
+for the recovery barrier. A failed attempt may have deleted or written keys, so
+retries list again. `RecoverManager` runs its per-Collection passes on a
+worker pool bounded by `metastore.readConcurrency` and the CPU count, and each
+pass completes before the next starts: besides the validation rule below,
+every deletion and live-Collection validation completes before reconciliation
+persists a snapshot. A failed pass returns the error of the lowest failing
+Collection, as a serial pass would.
 
 Recovery validates every discovered Collection against CollectionMeta before
 deleting any stale prefix. This prevents a transient validation failure from

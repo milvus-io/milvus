@@ -30,7 +30,6 @@
 #include <vector>
 
 #include "cachinglayer/CacheSlot.h"
-#include "common/Chunk.h"
 #include "common/EasyAssert.h"
 #include "common/Json.h"
 #include "common/JsonCastType.h"
@@ -44,9 +43,7 @@
 #include "index/contracts/query/IJsonIndexReader.h"
 #include "index/contracts/query/IScalarValueReader.h"
 #include "knowhere/comp/index_param.h"
-#include "mmap/ChunkedColumnInterface.h"
-#include "segcore/ConcurrentVector.h"
-#include "segcore/InsertRecord.h"
+#include "mmap/ColumnInterface.h"
 #include "segcore/SegmentGrowingImpl.h"
 #include "segcore/SegmentInterface.h"
 #include "segcore/SegmentSealed.h"
@@ -134,11 +131,10 @@ class GrowingDataGetter : public DataGetter<OutputType> {
                       std::optional<std::string> json_path,
                       std::optional<DataType> json_type,
                       bool strict_cast) {
-        growing_raw_data_ =
-            segment.get_insert_record().get_data<InnerRawType>(fieldId);
-        valid_data_ = segment.get_insert_record().is_valid_data_exist(fieldId)
-                          ? segment.get_insert_record().get_valid_data(fieldId)
-                          : nullptr;
+        column_ = segment.GetColumn(fieldId);
+        AssertInfo(
+            column_, "growing group-by field {} has no data", fieldId.get());
+        getter_.emplace(column_->OpenGetter<ReadType>(op_ctx));
         this->json_path_ = json_path;
         this->specific_json_type_ = json_type.has_value();
         this->strict_cast_ = strict_cast;
@@ -146,43 +142,26 @@ class GrowingDataGetter : public DataGetter<OutputType> {
 
     std::optional<OutputType>
     Get(int64_t idx) const {
-        if (valid_data_ && !valid_data_->is_valid(idx)) {
-            return std::nullopt;
-        }
-        if constexpr (std::is_same_v<InnerRawType, std::string>) {
-            if (growing_raw_data_->is_mmap()) {
-                // when scalar data is mapped, it's needed to get the scalar data view and reconstruct string from the view
-                return std::optional<std::string>(
-                    growing_raw_data_->view_element(idx));
-            }
-            return growing_raw_data_->operator[](idx);
-        } else if constexpr (std::is_same_v<InnerRawType, milvus::Json>) {
-            auto parse_json_doc =
-                [&](milvus::Json& json_val) -> std::optional<OutputType> {
-                JSON_TYPE_CASES(OutputType)
-                JSON_STRING_CASE(OutputType)
+        if constexpr (std::is_same_v<InnerRawType, milvus::Json>) {
+            auto row = getter_->Get(idx);
+            if (!row)
                 return std::nullopt;
-            };
-            if (growing_raw_data_->is_mmap()) {
-                auto json_val_view = growing_raw_data_->view_element(idx);
-                milvus::Json json_val(json_val_view);
-                return parse_json_doc(json_val);
-            } else {
-                auto json_val = growing_raw_data_->operator[](idx);
-                return parse_json_doc(json_val);
-            }
+            const auto& json_val = *row;
+            JSON_TYPE_CASES(OutputType)
+            JSON_STRING_CASE(OutputType)
+            return std::nullopt;
         } else {
-            static_assert(std::is_same_v<OutputType, InnerRawType>,
-                          "OutputType and InnerRawType must be the same for "
-                          "non-json field group by");
-            return std::optional<OutputType>(
-                static_cast<OutputType>(growing_raw_data_->operator[](idx)));
+            return getter_->GetOwn(idx);
         }
     }
 
- protected:
-    const segcore::ConcurrentVector<InnerRawType>* growing_raw_data_;
-    segcore::ThreadSafeValidDataPtr valid_data_;
+ private:
+    using ReadType =
+        std::conditional_t<std::is_same_v<InnerRawType, std::string>,
+                           std::string_view,
+                           InnerRawType>;
+    std::shared_ptr<ColumnInterface> column_;
+    mutable std::optional<ColumnInterface::Getter<ReadType>> getter_;
 };
 
 template <typename OutputType, typename InnerRawType = OutputType>
@@ -197,17 +176,12 @@ class SealedDataGetter : public DataGetter<OutputType> {
     const segcore::SegmentSealed& segment_;
     const segcore::SegmentReadSnapshot* snapshot_{nullptr};
     const FieldId field_id_;
-    bool from_data_;
-    bool from_vortex_column_ = false;
-    std::shared_ptr<ChunkedColumnInterface> column_owner_;
-    const ChunkedColumnInterface* column_{nullptr};
-
-    // Thread-safety contract: these caches are mutable and accessed without
-    // locks inside Get(). Each getter belongs to one SearchGroupBy invocation
-    // on one segment and is used on a single Driver thread. Sharing a getter
-    // across threads would require synchronizing them.
-    mutable std::unordered_map<int64_t, PinWrapper<Chunk*>> string_chunk_pins_;
-    mutable std::unordered_map<int64_t, OwnedTakeData> vortex_file_data_;
+    using ReadType =
+        std::conditional_t<std::is_same_v<InnerRawType, std::string>,
+                           std::string_view,
+                           InnerRawType>;
+    std::shared_ptr<ColumnInterface> column_owner_;
+    mutable std::optional<ColumnInterface::Getter<ReadType>> getter_;
 
     // Keep the request reader alive longer than its resolved JSON view.
     // The typed value interface borrows from the reader or that view.
@@ -215,61 +189,6 @@ class SealedDataGetter : public DataGetter<OutputType> {
     index::JsonResolvedReader json_view_;
     const index::IScalarValueReader<IndexValueType>* value_reader_{nullptr};
     std::unique_ptr<index::JsonKeyStats::ShreddingReader> shredding_reader_;
-
-    template <typename T>
-    const OwnedTakeData&
-    GetVortexFile(int64_t chunk_id) const {
-        // TODO(local-format): This bounded compatibility path decodes each
-        // visited Vortex file at most once and retains it for the getter
-        // lifetime. Replace it with candidate batching or a bounded page cache
-        // only as a separate, measured group-by optimization.
-        auto cached = vortex_file_data_.find(chunk_id);
-        if (cached != vortex_file_data_.end()) {
-            return cached->second;
-        }
-
-        const auto start = column_->GetNumRowsUntilChunk(chunk_id);
-        const auto rows = column_->chunk_row_nums(chunk_id);
-        std::vector<int64_t> offsets(rows);
-        for (int64_t i = 0; i < rows; ++i) {
-            offsets[i] = start + i;
-        }
-        auto take = column_->Take(
-            op_ctx_,
-            TakeOptions{OffsetView::From(offsets.data(), offsets.size()),
-                        TargetTypeOf<T>()});
-        AssertInfo(take != nullptr,
-                   "Vortex group-by field {} does not support target {}",
-                   field_id_.get(),
-                   static_cast<int>(TargetTypeOf<T>()));
-        auto owned = take->GetOwn();
-        AssertInfo(owned.size == rows,
-                   "Vortex group-by field {} returned {} rows for file {}, "
-                   "expected {}",
-                   field_id_.get(),
-                   owned.size,
-                   chunk_id,
-                   rows);
-        return vortex_file_data_.emplace(chunk_id, std::move(owned))
-            .first->second;
-    }
-
-    // VARCHAR and raw JSON share StringChunk storage. Keep visited chunks
-    // pinned for the getter's lifetime and construct only the requested view.
-    // The returned view borrows from this cache and must not outlive the getter.
-    std::optional<std::string_view>
-    GetStringRow(int64_t chunk_id, int64_t inner_offset) const {
-        auto it = string_chunk_pins_.find(chunk_id);
-        if (it == string_chunk_pins_.end()) {
-            auto pin = column_->GetChunk(op_ctx_, chunk_id);
-            it = string_chunk_pins_.emplace(chunk_id, std::move(pin)).first;
-        }
-        const auto* chunk = static_cast<const StringChunk*>(it->second.get());
-        if (!chunk->isValid(inner_offset)) {
-            return std::nullopt;
-        }
-        return (*chunk)[inner_offset];
-    }
 
  public:
     SealedDataGetter(milvus::OpContext* op_ctx,
@@ -284,19 +203,24 @@ class SealedDataGetter : public DataGetter<OutputType> {
           segment_(segment),
           snapshot_(snapshot),
           field_id_(field_id) {
-        from_data_ = segment_.HasFieldData(field_id_);
-        if (from_data_) {
-            if (snapshot_) {
-                column_ = snapshot_->GetColumn(field_id_);
-            } else {
-                column_owner_ = segment_.GetChunkedColumn(field_id_);
-                column_ = column_owner_.get();
+        if (segment_.HasFieldData(field_id_)) {
+            if (!snapshot_) {
+                column_owner_ = segment_.GetColumn(field_id_);
             }
-            AssertInfo(column_ != nullptr,
+            const auto* column = snapshot_ ? snapshot_->GetColumn(field_id_)
+                                           : column_owner_.get();
+            AssertInfo(column,
                        "group-by field {} has no loaded column",
                        field_id_.get());
-            from_vortex_column_ = column_->GetLocalFormat() ==
-                                  ChunkedColumnInterface::LocalFormat::Vortex;
+            using Policy = ColumnInterface::GetterPinPolicy;
+            // Legacy Raw scalar Get copied one value under a temporary pin;
+            // string/JSON and decoded Vortex files are reused across candidates.
+            const auto policy = std::is_arithmetic_v<ReadType> &&
+                                        column->GetLocalFormat() ==
+                                            ColumnInterface::LocalFormat::Raw
+                                    ? Policy::Transient
+                                    : Policy::Cache;
+            getter_.emplace(column->OpenGetter<ReadType>(op_ctx_, policy));
         } else {
             if (!InitValueReader(json_path, json_type, strict_cast)) {
                 ThrowInfo(
@@ -323,7 +247,7 @@ class SealedDataGetter : public DataGetter<OutputType> {
                                       : index::JSONType::UNKNOWN;
             // Honor the query switch and reject unsupported paths/types before
             // fetching stats, which could trigger deferred initialization.
-            if (use_json_stats && from_data_ && json_path.has_value() &&
+            if (use_json_stats && getter_ && json_path.has_value() &&
                 json_type.has_value() &&
                 index::JsonKeyStats::IsShreddingReaderSupported(
                     json_path.value(), type)) {
@@ -333,7 +257,8 @@ class SealedDataGetter : public DataGetter<OutputType> {
                         json_path.value(),
                         type,
                         snapshot_ ? snapshot_->get_row_count()
-                                  : segment_.get_row_count());
+                                  : segment_.get_row_count(),
+                        op_ctx_);
                 }
             }
         }
@@ -343,7 +268,7 @@ class SealedDataGetter : public DataGetter<OutputType> {
     Get(int64_t idx) const {
         if constexpr (std::is_same_v<InnerRawType, milvus::Json>) {
             if (shredding_reader_) {
-                auto value = shredding_reader_->Get(op_ctx_, idx);
+                auto value = shredding_reader_->Get(idx);
                 if (value.has_value()) {
                     if constexpr (std::is_same_v<OutputType, std::string> ||
                                   std::is_same_v<OutputType, bool>) {
@@ -358,79 +283,18 @@ class SealedDataGetter : public DataGetter<OutputType> {
                 // and null semantics; real read failures are never swallowed.
             }
         }
-        if (from_data_) {
-            column_->Prepare(op_ctx_);
-            auto id_offset_pair = column_->GetChunkIDByOffset(idx);
-            auto chunk_id = id_offset_pair.first;
-            auto inner_offset = id_offset_pair.second;
-            if (from_vortex_column_) {
-                if constexpr (std::is_same_v<InnerRawType, std::string>) {
-                    const auto& data =
-                        GetVortexFile<std::string_view>(chunk_id);
-                    if (data.validity && !data.validity[inner_offset]) {
-                        return std::nullopt;
-                    }
-                    return std::string(data.values.template data_as<
-                                       std::string_view>()[inner_offset]);
-                } else if constexpr (std::is_same_v<InnerRawType,
-                                                    milvus::Json>) {
-                    const auto& data = GetVortexFile<milvus::Json>(chunk_id);
-                    if (data.validity && !data.validity[inner_offset]) {
-                        return std::nullopt;
-                    }
-                    const auto& json_val =
-                        data.values
-                            .template data_as<milvus::Json>()[inner_offset];
-                    JSON_TYPE_CASES(OutputType)
-                    JSON_STRING_CASE(OutputType)
-                    return std::nullopt;
-                } else {
-                    static_assert(
-                        std::is_same_v<OutputType, InnerRawType>,
-                        "OutputType and InnerRawType must be the same for "
-                        "non-json/string field group by");
-                    const auto& data = GetVortexFile<InnerRawType>(chunk_id);
-                    if (data.validity && !data.validity[inner_offset]) {
-                        return std::nullopt;
-                    }
-                    return data.values
-                        .template data_as<InnerRawType>()[inner_offset];
-                }
-            }
-            if constexpr (std::is_same_v<InnerRawType, std::string>) {
-                auto row = GetStringRow(chunk_id, inner_offset);
-                if (!row.has_value()) {
+        if (getter_) {
+            if constexpr (std::is_same_v<InnerRawType, milvus::Json>) {
+                auto row = getter_->Get(idx);
+                if (!row) {
                     return std::nullopt;
                 }
-                return std::string(*row);
-            } else if constexpr (std::is_same_v<InnerRawType, milvus::Json>) {
-                auto row = GetStringRow(chunk_id, inner_offset);
-                if (!row.has_value()) {
-                    return std::nullopt;
-                }
-                // JSONChunkWriter provides SIMDJSON_PADDING after the final
-                // row. The cached pin keeps both the bytes and padding alive.
-                milvus::Json json_val(*row);
+                const auto& json_val = *row;
                 JSON_TYPE_CASES(OutputType)
                 JSON_STRING_CASE(OutputType)
                 return std::nullopt;
             } else {
-                static_assert(
-                    std::is_same_v<OutputType, InnerRawType>,
-                    "OutputType and InnerRawType must be the same for "
-                    "non-json/string field group by");
-                auto pw = column_->Span(op_ctx_, chunk_id)
-                              .template transform<Span<InnerRawType>>(
-                                  [](SpanBase&& span_base) {
-                                      return static_cast<Span<InnerRawType>>(
-                                          span_base);
-                                  });
-                auto& span = pw.get();
-                if (!span.is_valid(inner_offset)) {
-                    return std::nullopt;
-                }
-                auto raw = span.operator[](inner_offset);
-                return raw;
+                return getter_->GetOwn(idx);
             }
         } else {
             AssertInfo(value_reader_ != nullptr,

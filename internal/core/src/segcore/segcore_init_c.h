@@ -33,19 +33,10 @@ CStatus
 SegcoreSetInterimIndexTargetVersion(const int64_t target_version);
 
 void
-SegcoreSetStorageV3Enabled(const bool);
-
-void
-SegcoreSetEnableGrowingSourceFlush(const bool);
-
-void
 SegcoreSetEnableGeometryCache(const bool);
 
 void
 SegcoreSetEnableGISSplitFusion(const bool);
-
-void
-SegcoreSetScanCursorOwnsPin(const bool);
 
 void
 SegcoreSetNlist(const int64_t);

@@ -22,13 +22,11 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/balancer/picker"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
-	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -61,10 +59,9 @@ func (s *shardViewQueryClient) searchWithReplicaSelection(ctx context.Context, r
 				collectionID: req.Req.CollectionID, consistencyLevel: req.Req.ConsistencyLevel,
 				mvcc: req.MVCC, barrierMVCC: req.BarrierMVCC,
 				buildPlanReq: func(shard qviews.ShardID) *viewpb.GetQueryPlanRequest {
-					request := proto.Clone(req.Req).(*internalpb.SearchRequest)
 					return &viewpb.GetQueryPlanRequest{
-						CollectionId: request.CollectionID, ShardId: shard.IntoProto(), PartitionIds: request.PartitionIDs,
-						Request: &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: request},
+						CollectionId: req.Req.CollectionID, ShardId: shard.IntoProto(), PartitionIds: req.Req.PartitionIDs,
+						Request: &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: req.Req},
 					}
 				},
 				beforeDispatch: func(ctx context.Context, response *viewpb.GetQueryPlanResponse, shard qviews.ShardID) error {
@@ -117,10 +114,9 @@ func (s *shardViewQueryClient) queryWithReplicaSelection(ctx context.Context, re
 				collectionID: req.Req.CollectionID, consistencyLevel: req.Req.ConsistencyLevel,
 				mvcc: req.MVCC, barrierMVCC: req.BarrierMVCC,
 				buildPlanReq: func(shard qviews.ShardID) *viewpb.GetQueryPlanRequest {
-					request := proto.Clone(req.Req).(*internalpb.RetrieveRequest)
 					return &viewpb.GetQueryPlanRequest{
-						CollectionId: request.CollectionID, ShardId: shard.IntoProto(), PartitionIds: request.PartitionIDs,
-						Request: &viewpb.GetQueryPlanRequest_LegacyRetrieveRequest{LegacyRetrieveRequest: request},
+						CollectionId: req.Req.CollectionID, ShardId: shard.IntoProto(), PartitionIds: req.Req.PartitionIDs,
+						Request: &viewpb.GetQueryPlanRequest_LegacyRetrieveRequest{LegacyRetrieveRequest: req.Req},
 					}
 				},
 				dispatchNode: func(ctx context.Context, node qviews.WorkNode, plan *viewpb.QueryPlan, shard qviews.ShardID) error {
@@ -186,6 +182,8 @@ type adaptiveReplicaResult struct {
 }
 
 func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key replicaPolicyKey, collectionID int64, cfg ReplicaSelectionConfig, newAttempt func(*replicaObservation) *adaptiveShardAttempt) (*ShardPlan, error) {
+	// Single-replica traffic can also reclaim state left by retired multi-replica channels.
+	s.selection.maybeCleanup(time.Now())
 	route, err := s.replicas.route(key.channel)
 	if err != nil {
 		return nil, err
@@ -246,13 +244,14 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 		if err != nil {
 			return nil, err
 		}
+		multiReplica := route.replicaCount() > 1
 		started := time.Now()
 		results := make(chan adaptiveReplicaResult, 2)
 		launch := func(candidate qviews.Replica) *replicaObservation {
 			tried[candidate] = false
 			attempts++
 			var observation *replicaObservation
-			if cfg.LatencyWeighted {
+			if cfg.LatencyWeighted && multiReplica {
 				observation = s.selection.begin(key, candidate.ReplicaID, cfg)
 			}
 			attempt := newAttempt(observation)
@@ -274,7 +273,7 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 		hedgeSent := false
 		var hedgeTimer *time.Timer
 		var hedgeReady <-chan time.Time
-		if cfg.HedgeEnabled && !extraUsed {
+		if cfg.HedgeEnabled && !extraUsed && route.hasAlternative(primary.ReplicaID, tried) {
 			hedgeTimer = time.NewTimer(s.selection.hedgeDelay(key, cfg))
 			hedgeReady = hedgeTimer.C
 		}
@@ -283,11 +282,16 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 				hedgeTimer.Stop()
 			}
 		}
+		recordCompleted := func(latency time.Duration, success, hedgeWon bool) {
+			if multiReplica || hedgeSent {
+				s.selection.completed(key, latency, success, hedgeSent, hedgeWon)
+			}
+		}
 		for pending > 0 {
 			select {
 			case <-ctx.Done():
 				stopTimer()
-				s.selection.completed(key, time.Since(started), false, hedgeSent, false)
+				recordCompleted(time.Since(started), false, false)
 				return nil, ctx.Err()
 			case <-hedgeReady:
 				hedgeReady = nil
@@ -313,7 +317,7 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 				if result.err == nil {
 					stopTimer()
 					if err := result.attempt.commit(result.plan.ShardID); err != nil {
-						s.selection.completed(key, time.Since(started), false, hedgeSent, false)
+						recordCompleted(time.Since(started), false, false)
 						return nil, err
 					}
 					hedgeWon := result.candidate.ReplicaID != primary.ReplicaID
@@ -321,7 +325,7 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 						metrics.ProxyReplicaHedgeCount.WithLabelValues(paramtable.GetStringNodeID(), "won").Inc()
 						primaryObservation.overtaken(ctx)
 					}
-					s.selection.completed(key, result.latency, true, hedgeSent, hedgeWon)
+					recordCompleted(result.latency, true, hedgeWon)
 					return result.plan, nil
 				}
 				lastErr = result.err
@@ -360,7 +364,7 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 			}
 		}
 		stopTimer()
-		s.selection.completed(key, time.Since(started), false, hedgeSent, false)
+		recordCompleted(time.Since(started), false, false)
 		if terminalErr != nil {
 			return nil, terminalErr
 		}

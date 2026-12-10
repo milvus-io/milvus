@@ -457,6 +457,7 @@ func TestSearchTask_PostExecute(t *testing.T) {
 				Ids:        resultIDs,
 				Scores:     scores,
 				NumQueries: 1,
+				Topks:      []int64{int64(rows)},
 			}
 
 			qt := &SearchTask{
@@ -503,10 +504,18 @@ func TestSearchTask_PostExecute(t *testing.T) {
 				err = qt.PostExecute(ctx)
 				assert.NoError(t, err)
 				assert.Equal(t, kToken, qt.result.Results.SearchIteratorV2Results.Token)
+				bound, pkType, hasPK, pkBytes, elemIdx, ok := decodeSearchIterCursor(qt.result.Results.SearchIteratorV2Results.Cursor)
+				assert.True(t, ok)
+				assert.True(t, hasPK)
+				assert.Equal(t, schemapb.DataType_Int64, pkType)
+				assert.Equal(t, int64ToBigEndianBytes(int64(kRows-1)), pkBytes)
+				assert.Nil(t, elemIdx)
 				if metric.PositivelyRelated(metricType) {
 					assert.Equal(t, float32(1), qt.result.Results.SearchIteratorV2Results.LastBound)
+					assert.Equal(t, float32(1), bound)
 				} else {
 					assert.Equal(t, float32(kRows), qt.result.Results.SearchIteratorV2Results.LastBound)
+					assert.Equal(t, float32(kRows), bound)
 				}
 			}
 		})
@@ -518,10 +527,17 @@ func TestSearchTask_PostExecute(t *testing.T) {
 				err = qt.PostExecute(ctx)
 				assert.NoError(t, err)
 				assert.Equal(t, kToken, qt.result.Results.SearchIteratorV2Results.Token)
+				bound, _, hasPK, pkBytes, elemIdx, ok := decodeSearchIterCursor(qt.result.Results.SearchIteratorV2Results.Cursor)
+				assert.True(t, ok)
+				assert.False(t, hasPK)
+				assert.Nil(t, pkBytes)
+				assert.Nil(t, elemIdx)
 				if metric.PositivelyRelated(metricType) {
 					assert.Equal(t, float32(math.MaxFloat32), qt.result.Results.SearchIteratorV2Results.LastBound)
+					assert.Equal(t, float32(math.MaxFloat32), bound)
 				} else {
 					assert.Equal(t, float32(-math.MaxFloat32), qt.result.Results.SearchIteratorV2Results.LastBound)
+					assert.Equal(t, float32(-math.MaxFloat32), bound)
 				}
 			}
 		})
@@ -535,7 +551,47 @@ func TestSearchTask_PostExecute(t *testing.T) {
 				err = qt.PostExecute(ctx)
 				assert.NoError(t, err)
 				assert.Equal(t, kToken, qt.result.Results.SearchIteratorV2Results.Token)
+				bound, _, hasPK, pkBytes, elemIdx, ok := decodeSearchIterCursor(qt.result.Results.SearchIteratorV2Results.Cursor)
+				assert.True(t, ok)
+				assert.False(t, hasPK)
+				assert.Nil(t, pkBytes)
+				assert.Nil(t, elemIdx)
 				assert.Equal(t, kLastBound, qt.result.Results.SearchIteratorV2Results.LastBound)
+				assert.Equal(t, kLastBound, bound)
+			}
+		})
+
+		t.Run("test search iterator v2 preserves unrounded boundary score with round_decimal", func(t *testing.T) {
+			for _, metricType := range []string{metric.L2, metric.COSINE} {
+				qt := createIteratorSearchTask(t, metricType, 2)
+				qt.queryInfos[0].RoundDecimal = 0
+				rawScores := []float32{-1.15, -1.25}
+				expectedRounded := []float32{1, 1}
+				if metric.PositivelyRelated(metricType) {
+					rawScores = []float32{2.35, 1.25}
+					expectedRounded = []float32{2, 1}
+				}
+				resultData := &schemapb.SearchResultData{
+					Ids:        &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{10, 20}}}},
+					Scores:     rawScores,
+					NumQueries: 1,
+					Topks:      []int64{2},
+				}
+				blob, err := proto.Marshal(resultData)
+				assert.NoError(t, err)
+				qt.resultBuf = typeutil.NewConcurrentSet[*internalpb.SearchResults]()
+				qt.resultBuf.Insert(&internalpb.SearchResults{MetricType: metricType, SlicedBlob: blob})
+
+				err = qt.PostExecute(ctx)
+				assert.NoError(t, err)
+				assert.Equal(t, expectedRounded, qt.result.GetResults().GetScores())
+				iterRes := qt.result.GetResults().GetSearchIteratorV2Results()
+				assert.Equal(t, float32(1.25), iterRes.GetLastBound())
+				bound, _, hasPK, pkBytes, _, ok := decodeSearchIterCursor(iterRes.GetCursor())
+				assert.True(t, ok)
+				assert.True(t, hasPK)
+				assert.Equal(t, float32(1.25), bound)
+				assert.Equal(t, int64ToBigEndianBytes(20), pkBytes)
 			}
 		})
 	})
@@ -844,124 +900,6 @@ func TestSearchTask_PostExecute(t *testing.T) {
 				assert.True(t, len(field.GetScalars().GetLongData().Data) != 0)
 			}
 		}
-	})
-}
-
-func TestSearchTask_NamespacePartitionModeSkipsRequery(t *testing.T) {
-	paramtable.Init()
-	ctx := context.Background()
-
-	schema := &schemapb.CollectionSchema{
-		Name:            "test_collection",
-		EnableNamespace: true,
-		Properties: []*commonpb.KeyValuePair{
-			{Key: common.NamespaceModeKey, Value: common.NamespaceModePartition},
-		},
-		Fields: []*schemapb.FieldSchema{
-			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
-			{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector, TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "4"}}},
-		},
-	}
-	schemaInfo := mustNewSchemaInfo(schema)
-
-	t.Run("namespace disabled does not skip", func(t *testing.T) {
-		disabledSchema := proto.Clone(schema).(*schemapb.CollectionSchema)
-		disabledSchema.EnableNamespace = false
-		task := &SearchTask{schema: mustNewSchemaInfo(disabledSchema)}
-
-		require.False(t, task.skipRequeryByNamespacePartitionMode())
-	})
-
-	makePlaceholderGroup := func() []byte {
-		phg := &commonpb.PlaceholderGroup{
-			Placeholders: []*commonpb.PlaceholderValue{{
-				Tag:    "$0",
-				Type:   commonpb.PlaceholderType_FloatVector,
-				Values: [][]byte{{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
-			}},
-		}
-		bs, err := proto.Marshal(phg)
-		require.NoError(t, err)
-		return bs
-	}
-
-	t.Run("search", func(t *testing.T) {
-		paramtable.Get().Save(paramtable.Get().CommonCfg.SearchRequeryPolicy.Key, "Always")
-		defer paramtable.Get().Save(paramtable.Get().CommonCfg.SearchRequeryPolicy.Key, "OutputVector")
-
-		task := &SearchTask{
-			ctx:            ctx,
-			collectionName: "test_collection",
-			SearchRequest: &internalpb.SearchRequest{
-				CollectionID:   1,
-				PartitionIDs:   []int64{1},
-				DslType:        commonpb.DslType_BoolExprV1,
-				OutputFieldsId: []int64{101},
-			},
-			request: &milvuspb.SearchRequest{
-				CollectionName: "test_collection",
-				OutputFields:   []string{"vec"},
-				SearchParams: []*commonpb.KeyValuePair{
-					{Key: AnnsFieldKey, Value: "vec"},
-					{Key: TopKKey, Value: "10"},
-					{Key: common.MetricTypeKey, Value: metric.L2},
-					{Key: ParamsKey, Value: `{"nprobe": 10}`},
-				},
-				SearchInput: &milvuspb.SearchRequest_PlaceholderGroup{
-					PlaceholderGroup: nil,
-				},
-				ConsistencyLevel: commonpb.ConsistencyLevel_Session,
-			},
-			schema:                 schemaInfo,
-			translatedOutputFields: []string{"vec"},
-			tr:                     timerecord.NewTimeRecorder("test"),
-			queryInfos:             []*planpb.QueryInfo{{}},
-		}
-
-		err := task.initSearchRequest(ctx)
-		require.NoError(t, err)
-		require.False(t, task.pipelineDef.hasRequery())
-	})
-
-	t.Run("hybrid search", func(t *testing.T) {
-		paramtable.Get().Save(paramtable.Get().CommonCfg.HybridSearchRequeryPolicy.Key, "Always")
-		defer paramtable.Get().Save(paramtable.Get().CommonCfg.HybridSearchRequeryPolicy.Key, "OutputFields")
-
-		task := &SearchTask{
-			ctx:            ctx,
-			collectionName: "test_collection",
-			SearchRequest: &internalpb.SearchRequest{
-				CollectionID:   1,
-				PartitionIDs:   []int64{1},
-				OutputFieldsId: []int64{101},
-			},
-			request: &milvuspb.SearchRequest{
-				CollectionName: "test_collection",
-				OutputFields:   []string{"vec"},
-				SearchParams: []*commonpb.KeyValuePair{
-					{Key: LimitKey, Value: "10"},
-				},
-				SubReqs: []*milvuspb.SubSearchRequest{
-					{
-						Nq:               1,
-						PlaceholderGroup: makePlaceholderGroup(),
-						SearchParams: []*commonpb.KeyValuePair{
-							{Key: common.MetricTypeKey, Value: metric.L2},
-							{Key: ParamsKey, Value: `{"nprobe": 10}`},
-							{Key: AnnsFieldKey, Value: "vec"},
-							{Key: TopKKey, Value: "10"},
-						},
-					},
-				},
-			},
-			schema:                 schemaInfo,
-			translatedOutputFields: []string{"vec"},
-			tr:                     timerecord.NewTimeRecorder("test"),
-		}
-
-		err := task.initAdvancedSearchRequest(ctx)
-		require.NoError(t, err)
-		require.False(t, task.pipelineDef.hasRequery())
 	})
 }
 
@@ -6336,6 +6274,19 @@ func TestSearchTask_AddHighlightTask(t *testing.T) {
 
 	placeholderBytes, err := proto.Marshal(placeholder)
 	require.NoError(t, err)
+
+	t.Run("ignore dormant analyzer selector for scalar highlighting", func(t *testing.T) {
+		scalar := proto.Clone(schema).(*schemapb.CollectionSchema)
+		scalar.Functions = nil
+		scalar.Fields[0].TypeParams = []*commonpb.KeyValuePair{
+			{Key: common.EnableAnalyzerKey, Value: "true"},
+			{Key: common.EnableMatchKey, Value: "true"},
+			{Key: "multi_analyzer_params", Value: "{}"},
+		}
+		id, err := mustNewSchemaInfo(scalar).GetMultiAnalyzerNameFieldID(100)
+		require.NoError(t, err)
+		require.Zero(t, id)
+	})
 
 	t.Run("lexical highlight success", func(t *testing.T) {
 		task := &SearchTask{

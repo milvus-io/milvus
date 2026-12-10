@@ -21,7 +21,7 @@
 #include "folly/ScopeGuard.h"
 #include "folly/coro/BlockingWait.h"
 #include "folly/coro/WithCancellation.h"
-#include "storage/AsyncLoadExecutor.h"
+#include "storage/LoadScheduling.h"
 #include "storage/LoadConfig.h"
 #include "index/Meta.h"
 #include "index/ParamUtils.h"
@@ -60,7 +60,6 @@ UsesV1DiskLayout(const index::IndexFamily& family) {
            family == index::families::kInverted ||
            family == index::families::kNgram ||
            family == index::families::kRTree ||
-           family == index::families::kJsonFlat ||
            family == index::families::kHybrid;
 }
 
@@ -82,12 +81,9 @@ MakeRemoteSource(const index::IndexFamily& requested_family,
             storage::ArtifactStorageNamespace::Index,
             layout);
     }
-    const auto priority =
-        options.op_ctx && options.op_ctx->runtime_load_priority.value_or(0) != 0
-            ? proto::common::LoadPriority::LOW
-            : proto::common::LoadPriority::HIGH;
+    const auto priority = milvus::ResolveLoadPriority(options.op_ctx);
     return folly::coro::blockingWait(folly::coro::co_withExecutor(
-        storage::ResolveAsyncLoadExecutor({}, priority),
+        storage::ResolveLoadExecutor({}, options.op_ctx, priority),
         storage::V1RemoteSource::OpenAsync(
             context,
             remote_paths,
@@ -155,10 +151,7 @@ SealedIndexLoader::SealedIndexLoader(
             .value_or(0));
     const auto& token = metadata_ctx.ctx.cancellation_token;
     storage::ThrowIfCancelled(token, "inspect sealed index metadata");
-    const auto priority =
-        metadata_ctx.ctx.runtime_load_priority.value_or(0) != 0
-            ? proto::common::LoadPriority::LOW
-            : proto::common::LoadPriority::HIGH;
+    const auto priority = milvus::ResolveLoadPriority(&metadata_ctx.ctx);
     file_manager_context_.use_async_load =
         file_manager_context_.use_async_load.value_or(
             milvus::storage::LoadAsyncReadEnabled());
@@ -229,12 +222,10 @@ SealedIndexLoader::SealedIndexLoader(
             &metadata_ctx.ctx);
         resolved_family = index::ResolvePackedLoadFamily(
             adapted.family, packed_source->Metadata(), config_);
-        if (adapted.family != index::families::kJsonFlat) {
-            config_ = index::AnnotateJsonProjectionCompleteness(
-                std::move(config_),
-                packed_source->Directory(),
-                packed_source->Metadata());
-        }
+        config_ = index::AnnotateJsonProjectionCompleteness(
+            std::move(config_),
+            packed_source->Directory(),
+            packed_source->Metadata());
     } else {
         prepared_legacy_source_ = MakeRemoteSource(adapted.family,
                                                    file_manager_context_,
@@ -244,17 +235,16 @@ SealedIndexLoader::SealedIndexLoader(
         if (*file_manager_context_.use_async_load) {
             resolved_family =
                 folly::coro::blockingWait(folly::coro::co_withExecutor(
-                    storage::ResolveAsyncLoadExecutor({}, priority),
+                    storage::ResolveLoadExecutor(
+                        {}, &metadata_ctx.ctx, priority),
                     index::ResolveLoadFamilyAsync(
                         adapted.family, *source, config_)));
         } else {
             resolved_family =
                 index::ResolveLoadFamily(adapted.family, *source, config_);
         }
-        if (adapted.family != index::families::kJsonFlat) {
-            config_ = index::AnnotateJsonProjectionCompleteness(
-                std::move(config_), *source);
-        }
+        config_ = index::AnnotateJsonProjectionCompleteness(std::move(config_),
+                                                            *source);
     }
     const auto loader_entry =
         index::LoaderRegistry::Instance().Lookup(resolved_family);
@@ -273,7 +263,8 @@ SealedIndexLoader::SealedIndexLoader(
         const bool is_compatible_nested =
             *file_manager_context_.use_async_load
                 ? folly::coro::blockingWait(folly::coro::co_withExecutor(
-                      storage::ResolveAsyncLoadExecutor({}, priority),
+                      storage::ResolveLoadExecutor(
+                          {}, &metadata_ctx.ctx, priority),
                       folly::coro::co_withCancellation(token,
                                                        std::move(check))))
                 : folly::coro::blockingWait(std::move(check));
@@ -317,8 +308,9 @@ SealedIndexLoader::SealedIndexLoader(
                    !index_load_info_.index_files.empty()) {
             resources.request =
                 folly::coro::blockingWait(folly::coro::co_withExecutor(
-                    storage::ResolveAsyncLoadExecutor(
+                    storage::ResolveLoadExecutor(
                         storage::LocalFileIOPool::GetInstance().GetExecutor(),
+                        &metadata_ctx.ctx,
                         priority),
                     index::LegacyScalarIndexLoadResourceAsync(
                         index_load_info_.field_type,
@@ -359,8 +351,9 @@ SealedIndexLoader::SealedIndexLoader(
         metadata_options.enable_mmap = index_load_info_.enable_mmap;
         load_resource_request_ =
             folly::coro::blockingWait(folly::coro::co_withExecutor(
-                storage::ResolveAsyncLoadExecutor(
+                storage::ResolveLoadExecutor(
                     storage::LocalFileIOPool::GetInstance().GetExecutor(),
+                    &metadata_ctx.ctx,
                     priority),
                 index::LegacyVectorFileLoadResourceAsync(
                     load_resource_request_,

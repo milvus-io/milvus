@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
+	"github.com/samber/lo"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -49,6 +50,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
+	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
@@ -357,7 +359,7 @@ func (t *Task) GetTaskState() taskcommon.State {
 
 // GetTaskResource: copy tasks stream objects and hold little of them.
 func (t *Task) GetTaskResource() taskcommon.Resource {
-	return taskresource.Lightweight()
+	return taskresource.CopySegment()
 }
 
 // GetTaskSlot returns the number of task slots this task consumes.
@@ -667,6 +669,7 @@ func (t *Task) resumeCopyPublication() bool {
 		t.markTaskAndJobFailed(g.FailReason)
 		return true
 	}
+	t.indexMeta.WakeManifestIndexBackfill()
 	if err := t.CopyMeta.UpdateTask(t.Ctx, t.GetTaskId(), UpdateCopyTaskState(datapb.CopySegmentTaskState_CopySegmentTaskCompleted), UpdateCopyTaskCleanup(false)); err != nil {
 		mlog.Warn(t.Ctx, "cannot resume copy publication", mlog.FieldTaskID(t.GetTaskId()), mlog.Err(err))
 		return true
@@ -869,6 +872,9 @@ func WrapCopySegmentTaskLog(task CopySegmentTask, fields ...mlog.Field) []mlog.F
 func AssembleCopySegmentRequest(task CopySegmentTask, job CopySegmentJob) (*datapb.CopySegmentRequest, error) {
 	t := task.(*Task)
 	ctx := t.Ctx
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if job == nil {
 		return nil, merr.WrapErrServiceInternalMsg(
 			"copy segment job %d not found while assembling task %d",
@@ -893,6 +899,8 @@ func AssembleCopySegmentRequest(task CopySegmentTask, job CopySegmentJob) (*data
 			return nil, err
 		}
 	}
+
+	snapshotData = snapshotstorage.WithoutJSONFlatIndexFiles(snapshotData)
 
 	// Build source segment map for quick lookup
 	sourceSegmentMap := make(map[int64]*datapb.SegmentDescription)
@@ -965,9 +973,9 @@ func AssembleCopySegmentRequest(task CopySegmentTask, job CopySegmentJob) (*data
 	}
 
 	snapshotIndexIDs := make(map[int64]struct{}, len(snapshotData.Indexes))
-	for _, idx := range snapshotData.Indexes {
-		if idx != nil {
-			snapshotIndexIDs[idx.GetIndexID()] = struct{}{}
+	for _, index := range snapshotData.Indexes {
+		if index != nil && !indexparams.IsJSONFlatIndex(typeutil.GetFieldByID(sourceSchema, index.GetFieldID()).GetDataType(), index.GetIndexParams()) {
+			snapshotIndexIDs[index.GetIndexID()] = struct{}{}
 		}
 	}
 	if len(manifestReadMappings) > 0 {
@@ -1024,6 +1032,12 @@ func AssembleCopySegmentRequest(task CopySegmentTask, job CopySegmentJob) (*data
 				source.IndexFiles = append(source.IndexFiles, info)
 			}
 		}
+		// The target index definition remains live. Its inspector can build a
+		// native element-domain index from the restored data. The copy result
+		// cannot represent the legacy row-domain marker.
+		source.IndexFiles = lo.Filter(source.GetIndexFiles(), func(index *indexpb.IndexFilePathInfo, _ int) bool {
+			return !hasLegacyRowDomain(index)
+		})
 		sources = append(sources, source)
 
 		// Collect all unique source build IDs from index files and allocate new ones
@@ -1095,6 +1109,12 @@ func AssembleCopySegmentRequest(task CopySegmentTask, job CopySegmentJob) (*data
 		TaskSlot:      task.GetTaskSlot(),
 		ExternalSpec:  job.GetExternalSpec(),
 	}, nil
+}
+
+func hasLegacyRowDomain(index *indexpb.IndexFilePathInfo) bool {
+	return slices.ContainsFunc(index.GetIndexParams(), func(param *commonpb.KeyValuePair) bool {
+		return param.GetKey() == common.LegacyRowDomainKey && param.GetValue() == "true"
+	})
 }
 
 // copyFieldIdentity includes only source columns whose schema definition and ID
@@ -1238,12 +1258,17 @@ func SyncCopySegmentTask(ctx context.Context, task CopySegmentTask, resp *datapb
 			// observe its outcome on the next poll without waiting on deletion.
 			return nil
 		}
-		defer locks.Unlock(task.GetTaskId())
+		taskID := task.GetTaskId()
+		wakeBackfill := false
+		defer func() {
+			locks.Unlock(taskID)
+			if wakeBackfill {
+				indexMeta.WakeManifestIndexBackfill()
+			}
+		}()
 		current := copyMeta.GetTask(ctx, task.GetTaskId())
 		if current != nil {
 			task = current
-		} else if meta.ManifestIndexRollbackEnabled() {
-			return nil
 		}
 		// Target finalization precedes both group staging and task completion.
 		// Compare known values before either fast path or cleanup admission.
@@ -1263,6 +1288,7 @@ func SyncCopySegmentTask(ctx context.Context, task CopySegmentTask, resp *datapb
 			if group.State == model.SegmentChangeStateFailed || group.State == model.SegmentChangeStateAborted {
 				return failCopySegmentSync(ctx, task, copyMeta, merr.WrapErrDataIntegrityMsg("copy publication group %d failed: %s", group.GroupID, group.FailReason))
 			}
+			wakeBackfill = true
 			return copyMeta.UpdateTask(ctx, task.GetTaskId(), UpdateCopyTaskState(datapb.CopySegmentTaskState_CopySegmentTaskCompleted), UpdateCopyTaskCleanup(false))
 		}
 		// Even a late result rejected below owns files that need durable cleanup.
@@ -1270,11 +1296,13 @@ func SyncCopySegmentTask(ctx context.Context, task CopySegmentTask, resp *datapb
 		if err := copyMeta.UpdateTask(ctx, task.GetTaskId(), UpdateCopyTaskCleanup(true)); err != nil {
 			return err
 		}
-		// A failed task with a cleanup plan may already have lost its files,
-		// including after restart when CleanupRequired has been cleared.
-		if task.GetState() == datapb.CopySegmentTaskState_CopySegmentTaskFailed &&
-			(len(task.GetCleanupPrefixes()) > 0 || meta.ManifestIndexRollbackEnabled()) {
-			return merr.WrapErrServiceInternalMsg("cannot publish a failed copy task after cleanup or during index rollback")
+		// A failed task may already have lost its files to GC, including
+		// a legacy task whose durable record has no cleanup plan.
+		if task.GetState() == datapb.CopySegmentTaskState_CopySegmentTaskFailed {
+			return merr.WrapErrServiceInternalMsg("cannot publish a failed copy task")
+		}
+		if err := validateV0CopyDestinations(task, resp.GetSegmentResults(), mt); err != nil {
+			return failCopySegmentSync(ctx, task, copyMeta, err)
 		}
 		if staging {
 			expected := make(map[int64]bool, len(task.GetIdMappings()))
@@ -1333,6 +1361,9 @@ func SyncCopySegmentTask(ctx context.Context, task CopySegmentTask, resp *datapb
 				if err != nil {
 					return err
 				}
+				// Staging durably clears IsImporting. Earlier wakes can
+				// have been consumed while the targets were still importing.
+				wakeBackfill = true
 			}
 		}
 
@@ -1357,6 +1388,50 @@ func SyncCopySegmentTask(ctx context.Context, task CopySegmentTask, resp *datapb
 		return copyMeta.UpdateTask(ctx, task.GetTaskId(),
 			UpdateCopyTaskState(datapb.CopySegmentTaskState_CopySegmentTaskFailed),
 			UpdateCopyTaskReason(resp.GetReason()))
+	}
+	return nil
+}
+
+func validateV0CopyDestinations(task CopySegmentTask, results []*datapb.CopySegmentResult, mt *meta.Meta) error {
+	// A pre-upgrade InProgress assignment has no saved directories. V0 GC
+	// protects those copies by target partition and segment until handoff.
+	prefixes := task.GetCleanupPrefixes()
+	if len(prefixes) == 0 {
+		return nil
+	}
+	root := storage.PersistentStorageRootPath(Params)
+	if mt.ChunkManager != nil {
+		root = mt.ChunkManager.RootPath()
+	}
+	planned := make(map[string]struct{}, len(prefixes))
+	for _, prefix := range prefixes {
+		planned[prefix] = struct{}{}
+	}
+	partitions := make(map[int64]int64, len(task.GetIdMappings()))
+	for _, mapping := range task.GetIdMappings() {
+		partitions[mapping.GetTargetSegmentId()] = mapping.GetPartitionId()
+	}
+	for _, result := range results {
+		segmentID := result.GetSegmentId()
+		partitionID, mapped := partitions[segmentID]
+		for _, info := range result.GetIndexInfos() {
+			layout := info.GetIndexStorePathVersion()
+			if layout != indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_BUILD_ROOTED || len(info.GetIndexFilePaths()) == 0 {
+				continue
+			}
+			// The worker returns file keys. Reconstruct the same directory
+			// the catalog row will use, including the target and index version.
+			builder := metautil.NewIndexPathBuilder(root, layout, task.GetCollectionId(), partitionID, segmentID, info.GetBuildId(), info.GetVersion())
+			prefix := builder.BuildPrefix() + "/"
+			if _, reserved := planned[prefix]; !mapped || !reserved {
+				return merr.WrapErrServiceInternalMsg("copy task %d returned unplanned V0 index destination %s; retry the restore", task.GetTaskId(), prefix)
+			}
+			for _, key := range info.GetIndexFilePaths() {
+				if !strings.HasPrefix(builder.BuildFilePath(key), prefix) {
+					return merr.WrapErrServiceInternalMsg("copy task %d returned V0 index file key %q outside %s; retry the restore", task.GetTaskId(), key, prefix)
+				}
+			}
+		}
 	}
 	return nil
 }
@@ -1437,8 +1512,14 @@ func installCopySegmentResult(ctx context.Context, result *datapb.CopySegmentRes
 
 	// Sync vector/scalar indexes
 	var summaries []*datapb.SegmentIndexSummary
-	summaryMode := indexMeta.UsesSegmentSummaries()
-	if err := syncVectorScalarIndexesWithSummary(ctx, result, task, mt, indexMeta, copyMeta, publishedBuilds, &summaries); err != nil {
+	writeToManifest, known := task.GetIndexWriteToManifest()
+	summaryMode := segment.GetStorageVersion() == storage.StorageV3 &&
+		((known && writeToManifest) || len(publishedBuilds) != 0)
+	var summaryTarget *[]*datapb.SegmentIndexSummary
+	if summaryMode {
+		summaryTarget = &summaries
+	}
+	if err := syncVectorScalarIndexesWithSummary(ctx, result, task, mt, indexMeta, copyMeta, publishedBuilds, summaryTarget); err != nil {
 		return err
 	}
 	if summaryMode {
@@ -1655,6 +1736,9 @@ func verifyCopiedManifestIndexOwnership(result *datapb.CopySegmentResult, task C
 			return nil, merr.WrapErrServiceInternalMsg("copied manifest contains unacknowledged indexes")
 		}
 	}
+	// A pre-upgrade copy may already have published flat artifacts. Install
+	// every verified build so GC retains its files before and after manifest
+	// recovery. Physical-load filtering must not remove artifact ownership.
 	return publishedBuilds, nil
 }
 
@@ -1686,9 +1770,9 @@ func validateCopiedManifestIndexPlacement(result *datapb.CopySegmentResult,
 		return nil
 	}
 	targetIndexNames := make(map[string]struct{})
-	for _, idx := range indexMeta.GetIndexesForCollection(task.GetCollectionId(), "") {
-		if idx != nil && !idx.IsDeleted {
-			targetIndexNames[idx.IndexName] = struct{}{}
+	for _, index := range indexMeta.GetPhysicalIndexesForCollection(task.GetCollectionId()) {
+		if index != nil && !index.IsDeleted {
+			targetIndexNames[index.IndexName] = struct{}{}
 		}
 	}
 	for _, indexInfo := range result.GetIndexInfos() {
@@ -1733,7 +1817,7 @@ func buildCopySegmentTargetIndexes(m *meta.Meta, indexMeta *index.IndexMeta, col
 	if m == nil || indexMeta == nil {
 		return nil
 	}
-	indexes := indexMeta.GetIndexesForCollection(collectionID, "")
+	indexes := indexMeta.GetPhysicalIndexesForCollection(collectionID)
 	if len(indexes) == 0 {
 		return nil
 	}
@@ -1819,11 +1903,7 @@ func syncVectorScalarIndexesWithSummary(ctx context.Context, result *datapb.Copy
 		return nil
 	}
 	var seenIndexIDs map[int64]struct{}
-	summaryMode := indexMeta.UsesSegmentSummaries()
-	if summaryMode {
-		if summaries == nil {
-			return merr.WrapErrServiceInternalMsg("copy summary publication is missing its target")
-		}
+	if summaries != nil {
 		seenIndexIDs = make(map[int64]struct{}, len(result.GetIndexInfos()))
 	}
 
@@ -1833,7 +1913,7 @@ func syncVectorScalarIndexesWithSummary(ctx context.Context, result *datapb.Copy
 	// so that segmentIndexes entries match the index definitions in indexes map.
 	// Using indexName (instead of fieldID) as key because a single JSON field can have
 	// multiple indexes on different paths, and indexName is preserved during RestoreIndexes.
-	targetIndexes := indexMeta.GetIndexesForCollection(task.GetCollectionId(), "")
+	targetIndexes := indexMeta.GetPhysicalIndexesForCollection(task.GetCollectionId())
 	indexNameToTargetID := make(map[string]int64, len(targetIndexes))
 	for _, idx := range targetIndexes {
 		indexNameToTargetID[idx.IndexName] = idx.IndexID
@@ -1887,9 +1967,9 @@ func syncVectorScalarIndexesWithSummary(ctx context.Context, result *datapb.Copy
 		hasArtifact := len(indexInfo.GetIndexFilePaths()) > 0
 		manifestResident := storageV3 && published && hasArtifact
 
-		if summaryMode {
+		if summaries != nil {
 			if hasArtifact && !manifestResident {
-				return merr.Wrap(merr.ErrServiceUnimplemented, "copied index is incompatible with segment summary mode")
+				return merr.Wrap(merr.ErrServiceUnimplemented, "copied index artifact is missing from the target manifest")
 			}
 			if _, exists := seenIndexIDs[targetIndexID]; exists {
 				return merr.WrapErrServiceInternalMsg("copied indexes contain a duplicate index ID")
@@ -1905,6 +1985,7 @@ func syncVectorScalarIndexesWithSummary(ctx context.Context, result *datapb.Copy
 				MemSize:             metautil.CopiedIndexMemSize(indexInfo),
 				VectorEngineVersion: indexInfo.GetCurrentIndexVersion(),
 				ScalarEngineVersion: indexInfo.GetCurrentScalarIndexVersion(),
+				EncryptionState:     indexInfo.GetEncryptionState(),
 				IndexType:           indexInfo.GetIndexType(),
 				NumRows:             &numRows,
 			})
@@ -1926,19 +2007,17 @@ func syncVectorScalarIndexesWithSummary(ctx context.Context, result *datapb.Copy
 			IndexVersion:              indexInfo.GetVersion(),
 			CurrentIndexVersion:       indexInfo.GetCurrentIndexVersion(),
 			CurrentScalarIndexVersion: indexInfo.GetCurrentScalarIndexVersion(),
+			EncryptionState:           indexInfo.GetEncryptionState(),
 			CreatedUTCTime:            uint64(now),
 			FinishedUTCTime:           uint64(now),
 			NumRows:                   numRows,
 			IndexStorePathVersion:     indexInfo.GetIndexStorePathVersion(),
 		}
 
-		var err error
 		if manifestResident {
-			err = indexMeta.AddSegmentIndexFromManifest(ctx, segIndex)
-		} else {
-			err = indexMeta.AddSegmentIndex(ctx, segIndex)
+			return merr.WrapErrServiceInternalMsg("published copy index %d requires a segment summary", segIndex.BuildID)
 		}
-		if err != nil {
+		if err := indexMeta.AddSegmentIndex(ctx, segIndex); err != nil {
 			mlog.Warn(ctx, "failed to add segment index",
 				WrapCopySegmentTaskLog(task,
 					mlog.FieldSegmentID(result.GetSegmentId()),

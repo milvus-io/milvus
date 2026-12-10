@@ -19,6 +19,7 @@ package rootcoord
 import (
 	"context"
 	"fmt"
+	"maps"
 	"strconv"
 
 	"google.golang.org/protobuf/proto"
@@ -39,6 +40,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -57,13 +59,12 @@ type createCollectionTask struct {
 	header          *message.CreateCollectionMessageHeader
 	body            *message.CreateCollectionRequest
 	preserveFieldID bool
-	// allowStructSubFieldOriginMarker accepts the internal origin marker on
-	// struct sub-fields. Only restore from a snapshot sets it: that restore
-	// copies segments as they are, so the sub-fields added after their struct
-	// still lack columns in old segments and must keep the marker. Every
-	// CreateCollection request, with or without preserve_field_ids, is rejected
-	// when it carries the marker.
-	allowStructSubFieldOriginMarker bool
+	// Set only for a snapshot stored by this cluster, never from request properties.
+	restoreAnalyzerDefinitions bool
+	// Only PrepareRestoreCollection sets fromSnapshot. CreateCollection can
+	// preserve field IDs but still has to validate a newly supplied schema.
+	fromSnapshot        bool
+	verifiedMilvusTable bool
 
 	// heldFileResourceIds tracks file resources whose refCnt was incremented
 	// during validation, to be released if the task fails before Broadcast.
@@ -161,8 +162,13 @@ func (t *createCollectionTask) checkMaxCollectionsPerDB(ctx context.Context, dbC
 	return check(maxColNumPerDB)
 }
 
-func checkGeometryDefaultValue(value string) error {
-	if _, err := common.ConvertWKTToWKB(value); err != nil {
+func checkGeometryDefaultValue(value *schemapb.ValueField, stored bool) error {
+	// Older versions could persist malformed WKT. Backfill reports it
+	// when a segment actually needs the stored default.
+	if _, isText := value.GetData().(*schemapb.ValueField_StringData); stored && isText {
+		return nil
+	}
+	if _, err := common.ConvertWKTToWKB(value.GetStringData()); err != nil {
 		mlog.Warn(context.TODO(), "invalid default value for geometry field", mlog.Err(err))
 		return merr.WrapErrParameterInvalidMsg("invalid default value for geometry field")
 	}
@@ -187,7 +193,7 @@ func (t *createCollectionTask) validateSchema(ctx context.Context, schema *schem
 		return merr.WrapErrParameterInvalid("collection name matches schema name", "don't match", msg)
 	}
 
-	if err := checkFieldSchema(schema.GetFields()); err != nil {
+	if err := validateFieldSchemas(schema.GetFields(), t.fromSnapshot, t.verifiedMilvusTable); err != nil {
 		return err
 	}
 
@@ -202,7 +208,7 @@ func (t *createCollectionTask) validateSchema(ctx context.Context, schema *schem
 		return err
 	}
 
-	if t.allowStructSubFieldOriginMarker {
+	if t.fromSnapshot {
 		if err := validateRestoredStructSubFieldOriginMarkers(schema.GetStructArrayFields()); err != nil {
 			return err
 		}
@@ -211,13 +217,14 @@ func (t *createCollectionTask) validateSchema(ctx context.Context, schema *schem
 			return err
 		}
 	}
-	// A restored collection (preserveFieldID) keeps its stored schema, whose
-	// sub-fields may carry enable_match or enable_analyzer from an earlier
-	// version, so only a new schema is checked for them.
-	if !t.preserveFieldID {
-		if err := schemautil.RejectStructSubFieldsTextMatch(schema.GetStructArrayFields()); err != nil {
+	if err := schemautil.ValidateStructSubFieldsTextMatchMarker(schema.GetStructArrayFields()); err != nil {
+		return err
+	}
+	if !t.fromSnapshot && !t.preserveFieldID {
+		if err := schemautil.ValidateStructSubFieldsTextMatch(schema.GetStructArrayFields()); err != nil {
 			return err
 		}
+		schemautil.MarkStructSubFieldsTextMatch(schema.GetStructArrayFields())
 	}
 	if err := checkStructArrayFieldSchema(schema.GetStructArrayFields()); err != nil {
 		return err
@@ -246,13 +253,12 @@ func (t *createCollectionTask) validateSchema(ctx context.Context, schema *schem
 		}
 	}
 
-	if hasSystemFields(schema, []string{RowIDFieldName, TimeStampFieldName, MetaFieldName, NamespaceFieldName}) {
+	if hasSystemFields(schema, []string{RowIDFieldName, TimeStampFieldName, MetaFieldName}) {
 		mlog.Error(ctx, "schema contains system field",
 			mlog.String("RowIDFieldName", RowIDFieldName),
 			mlog.String("TimeStampFieldName", TimeStampFieldName),
-			mlog.String("MetaFieldName", MetaFieldName),
-			mlog.String("NamespaceFieldName", NamespaceFieldName))
-		msg := fmt.Sprintf("schema contains system field: %s, %s, %s, %s", RowIDFieldName, TimeStampFieldName, MetaFieldName, NamespaceFieldName)
+			mlog.String("MetaFieldName", MetaFieldName))
+		msg := fmt.Sprintf("schema contains system field: %s, %s, %s", RowIDFieldName, TimeStampFieldName, MetaFieldName)
 		return merr.WrapErrParameterInvalid("schema don't contains system field", "contains", msg)
 	}
 
@@ -260,7 +266,23 @@ func (t *createCollectionTask) validateSchema(ctx context.Context, schema *schem
 		return err
 	}
 
-	fileResourceIds, err := t.validateSchemaAnalyzerFileResources(ctx, schema)
+	return validateFieldDataType(schema.GetFields())
+}
+
+func (t *createCollectionTask) admitCollectionAnalyzers(ctx context.Context, schema *schemapb.CollectionSchema) error {
+	var fileResourceIds []int64
+	var err error
+	if t.restoreAnalyzerDefinitions {
+		previous := &model.Collection{
+			Fields:            schema.GetFields(),
+			StructArrayFields: model.UnmarshalStructArrayFieldModels(schema.GetStructArrayFields()),
+			Functions:         model.UnmarshalFunctionModels(schema.GetFunctions()),
+			FileResourceIds:   schema.GetFileResourceIds(),
+		}
+		fileResourceIds, err = t.rebuildSchemaAnalyzers(ctx, previous, schema)
+	} else {
+		fileResourceIds, err = t.validateSchemaAnalyzerFileResources(ctx, schema)
+	}
 	if err != nil {
 		return err
 	}
@@ -275,27 +297,38 @@ func (t *createCollectionTask) validateSchema(ctx context.Context, schema *schem
 		t.heldFileResourceIds = schema.FileResourceIds
 	}
 
-	return validateFieldDataType(schema.GetFields())
+	return nil
 }
 
 func (c *Core) validateSchemaAnalyzerFileResources(ctx context.Context, schema *schemapb.CollectionSchema) ([]int64, error) {
+	if err := resolveSchemaAnalyzerPaths(schema, nil); err != nil {
+		return nil, err
+	}
 	analyzerInfos, err := collectAnalyzerInfos(schema)
 	if err != nil {
 		return nil, err
 	}
-	return c.validateAnalyzerInfos(ctx, analyzerInfos)
+	return c.validateAnalyzerInfos(ctx, analyzerInfos, nil, nil)
 }
 
-func (c *Core) validateAnalyzerInfos(ctx context.Context, analyzerInfos []*querypb.AnalyzerInfo) ([]int64, error) {
-	if len(analyzerInfos) == 0 {
+func (c *Core) validateAnalyzerInfos(ctx context.Context, changed, retained []*querypb.AnalyzerInfo, bindings []*internalpb.FileResourceInfo) ([]int64, error) {
+	if len(changed)+len(retained) == 0 {
 		return nil, nil
 	}
 
-	infos := make([]*streamingpb.StreamingAnalyzerInfo, 0, len(analyzerInfos))
-	for _, info := range analyzerInfos {
-		infos = append(infos, &streamingpb.StreamingAnalyzerInfo{Params: info.GetParams(), Field: info.GetField(), Name: info.GetName()})
+	infos := make([]*streamingpb.StreamingAnalyzerInfo, 0, len(changed)+len(retained))
+	appendInfos := func(group []*querypb.AnalyzerInfo, admitted bool) {
+		for _, info := range group {
+			infos = append(infos, &streamingpb.StreamingAnalyzerInfo{
+				Params: info.GetParams(), Field: info.GetField(), Name: info.GetName(), PreviouslyAdmitted: admitted,
+			})
+		}
 	}
-	resp, err := streaming.WAL().AnalyzerClient().ValidateAnalyzer(ctx, &streamingpb.StreamingNodeValidateAnalyzerRequest{AnalyzerInfos: infos})
+	appendInfos(changed, false)
+	appendInfos(retained, true)
+	resp, err := streaming.WAL().AnalyzerClient().ValidateAnalyzer(ctx, &streamingpb.StreamingNodeValidateAnalyzerRequest{
+		AnalyzerInfos: infos, AdmittedResources: bindings,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -399,87 +432,6 @@ func (t *createCollectionTask) appendConsistecyLevel() {
 	})
 }
 
-func (t *createCollectionTask) appendNamespaceShardingEnabled() error {
-	if err := common.ValidateNamespaceShardingEnabled(t.Req.Properties...); err != nil {
-		return err
-	}
-	if common.IsNamespaceShardingEnabledKeyExists(t.Req.Properties...) {
-		return nil
-	}
-	t.Req.Properties = append(t.Req.Properties, &commonpb.KeyValuePair{
-		Key:   common.NamespaceShardingEnabledKey,
-		Value: "false",
-	})
-	return nil
-}
-
-func (t *createCollectionTask) handleNamespaceField(ctx context.Context, schema *schemapb.CollectionSchema) error {
-	hasIsolation := hasIsolationProperty(t.Req.Properties...)
-	_, err := typeutil.GetPartitionKeyFieldSchema(schema)
-	hasPartitionKey := err == nil
-	if !schema.GetEnableNamespace() {
-		return nil
-	}
-
-	if common.IsNamespaceModePartition(t.Req.GetProperties()...) {
-		if hasPartitionKey {
-			return merr.WrapErrParameterInvalidMsg("namespace is not supported with partition key mode")
-		}
-		return nil
-	}
-
-	if typeutil.IsExternalCollection(schema) {
-		return merr.WrapErrParameterInvalidMsg("external collection does not support namespace field")
-	}
-
-	if hasIsolation {
-		iso, err := common.IsPartitionKeyIsolationKvEnabled(t.Req.Properties...)
-		if err != nil {
-			return err
-		}
-		if !iso {
-			return merr.WrapErrCollectionIllegalSchema(t.Req.CollectionName,
-				"isolation property is false when namespace enabled")
-		}
-	}
-
-	if hasPartitionKey {
-		return merr.WrapErrParameterInvalidMsg("namespace is not supported with partition key mode")
-	}
-
-	if common.IsNamespaceModePartition(t.Req.GetProperties()...) {
-		return nil
-	}
-
-	schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
-		Name:           common.NamespaceFieldName,
-		IsPartitionKey: true,
-		DataType:       schemapb.DataType_VarChar,
-		TypeParams: []*commonpb.KeyValuePair{
-			{Key: common.MaxLengthKey, Value: fmt.Sprintf("%d", paramtable.Get().ProxyCfg.MaxVarCharLength.GetAsInt())},
-		},
-	})
-	if !hasIsolation {
-		t.Req.Properties = append(t.Req.Properties, &commonpb.KeyValuePair{
-			Key:   common.PartitionKeyIsolationKey,
-			Value: "true",
-		})
-	}
-	mlog.Info(ctx, "added namespace field",
-		mlog.String("collectionName", t.Req.CollectionName),
-		mlog.String("fieldName", common.NamespaceFieldName))
-	return nil
-}
-
-func hasIsolationProperty(props ...*commonpb.KeyValuePair) bool {
-	for _, p := range props {
-		if p.GetKey() == common.PartitionKeyIsolationKey {
-			return true
-		}
-	}
-	return false
-}
-
 func (t *createCollectionTask) appendSysFields(schema *schemapb.CollectionSchema) {
 	schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
 		FieldID:      int64(RowIDField),
@@ -564,7 +516,7 @@ func (t *createCollectionTask) prepareMilvusTableSnapshotSchema(ctx context.Cont
 	if err := typeutil.ValidateMilvusTableSchemaIdentity(schema, sourceSchema); err != nil {
 		return merr.Wrap(err, "milvus-table target schema must match source snapshot schema")
 	}
-
+	t.verifiedMilvusTable = true
 	return nil
 }
 
@@ -627,7 +579,9 @@ func (t *createCollectionTask) prepareSchema(ctx context.Context) error {
 	// if schema comes from restore snapshot or preserve_field_ids=true
 	preservedDynamicFieldID := int64(-1)
 	var preservedMilvusTableDynamicField *schemapb.FieldSchema
-	preservedNamespaceFieldID := int64(-1)
+	if t.body.CollectionSchema.GetEnableNamespace() {
+		return merr.WrapErrParameterInvalidMsg("enable_namespace is not supported")
+	}
 	if !t.preserveFieldID && typeutil.NewStorageColumnResolver(t.body.CollectionSchema).IsMilvusTable() {
 		fields := make([]*schemapb.FieldSchema, 0, len(t.body.CollectionSchema.Fields))
 		for _, field := range t.body.CollectionSchema.Fields {
@@ -657,10 +611,6 @@ func (t *createCollectionTask) prepareSchema(ctx context.Context) error {
 				}
 				continue
 			}
-			if field.GetName() == NamespaceFieldName {
-				preservedNamespaceFieldID = field.GetFieldID()
-				continue
-			}
 			if field.GetName() == TimeStampFieldName || field.GetName() == RowIDFieldName {
 				continue
 			}
@@ -674,38 +624,20 @@ func (t *createCollectionTask) prepareSchema(ctx context.Context) error {
 	}
 
 	t.appendConsistecyLevel()
-	if err := t.appendNamespaceShardingEnabled(); err != nil {
-		return err
-	}
 	if preservedMilvusTableDynamicField != nil && t.body.CollectionSchema.GetEnableDynamicField() {
 		// Refresh compares the full source definition, including field parameters.
 		t.body.CollectionSchema.Fields = append(t.body.CollectionSchema.Fields, preservedMilvusTableDynamicField)
 	} else {
 		t.appendDynamicField(ctx, t.body.CollectionSchema)
 	}
-	if err := common.ValidateNamespaceMode(t.Req.GetProperties()...); err != nil {
-		return err
-	}
-	if err := t.handleNamespaceField(ctx, t.body.CollectionSchema); err != nil {
-		return err
-	}
 
 	if t.preserveFieldID {
 		// cause dynamic field is system field without internal id allocation
 		// we need to restore its field id here
-		namespaceCreated := false
 		for _, field := range t.body.CollectionSchema.Fields {
 			if field.GetName() == MetaFieldName {
 				field.FieldID = preservedDynamicFieldID
 			}
-
-			if field.GetName() == NamespaceFieldName {
-				namespaceCreated = true
-				field.FieldID = preservedNamespaceFieldID
-			}
-		}
-		if err := checkPreservedNamespaceFieldID(namespaceCreated, preservedNamespaceFieldID); err != nil {
-			return err
 		}
 		if err := resolvePreservedFunctionFieldIDs(t.body.CollectionSchema); err != nil {
 			return err
@@ -863,7 +795,10 @@ func (t *createCollectionTask) Prepare(ctx context.Context) error {
 		return err
 	}
 
-	return t.validateIfCollectionExists(ctx)
+	if err := t.validateIfCollectionExists(ctx); err != nil {
+		return err
+	}
+	return t.admitCollectionAnalyzers(ctx, t.body.CollectionSchema)
 }
 
 func (t *createCollectionTask) validateIfCollectionExists(ctx context.Context) error {
@@ -882,13 +817,36 @@ func (t *createCollectionTask) validateIfCollectionExists(ctx context.Context) e
 	// Check if the collection already exists.
 	existedCollInfo, err := t.meta.GetCollectionByName(ctx, t.Req.GetDbName(), t.Req.GetCollectionName(), typeutil.MaxTimestamp, false)
 	if err == nil {
+		// Compare legacy spellings and pinned paths without reopening an admitted file.
+		previous := existedCollInfo.ToCollectionSchemaPB()
+		if !maps.Equal(analyzerFunctionInputs(previous), analyzerFunctionInputs(t.body.CollectionSchema)) {
+			return merr.WrapErrParameterInvalidMsg("create duplicate collection with different analyzer function inputs, collection: %s", t.Req.GetCollectionName())
+		}
+		if err := resolveSchemaAnalyzerPaths(t.body.CollectionSchema, previous); err != nil {
+			return err
+		}
 		newCollInfo := newCollectionModel(t.header, t.body, 0)
-		if !existedCollInfo.Equal(*newCollInfo) && !t.matchesPreUpgradePreservedCollection(existedCollInfo, newCollInfo) && !t.matchesExistingMilvusTable(existedCollInfo, newCollInfo) {
+		existedColl := withoutInternalStructSubFieldParams(existedCollInfo)
+		newColl := withoutInternalStructSubFieldParams(newCollInfo)
+		if !existedColl.Equal(*newColl) && !t.matchesPreUpgradePreservedCollection(existedColl, newColl) && !t.matchesExistingMilvusTable(existedColl, newColl) {
 			return merr.WrapErrParameterInvalidMsg("create duplicate collection with different parameters, collection: %s", t.Req.GetCollectionName())
 		}
 		return errIgnoredCreateCollection
 	}
 	return nil
+}
+
+func withoutInternalStructSubFieldParams(coll *model.Collection) *model.Collection {
+	if coll == nil || len(coll.StructArrayFields) == 0 {
+		return coll
+	}
+	clone := coll.Clone()
+	for _, structField := range clone.StructArrayFields {
+		for _, field := range structField.Fields {
+			field.TypeParams = schemautil.StripStructSubFieldComparisonParams(field.TypeParams)
+		}
+	}
+	return clone
 }
 
 func (t *createCollectionTask) matchesExistingMilvusTable(existing, candidate *model.Collection) bool {
@@ -1000,7 +958,7 @@ func validateMultiAnalyzerParams(params string, coll *schemapb.CollectionSchema,
 
 func collectAnalyzerInfos(collSchema *schemapb.CollectionSchema) ([]*querypb.AnalyzerInfo, error) {
 	analyzerInfos := make([]*querypb.AnalyzerInfo, 0)
-	for _, field := range collSchema.GetFields() {
+	for _, field := range typeutil.GetAllFieldSchemas(collSchema) {
 		if err := validateAnalyzer(collSchema, field, &analyzerInfos); err != nil {
 			return nil, err
 		}
@@ -1008,20 +966,21 @@ func collectAnalyzerInfos(collSchema *schemapb.CollectionSchema) ([]*querypb.Ana
 	return analyzerInfos, nil
 }
 
-// validateAnalyzer validates active match/BM25 fields and fields with
-// enable_analyzer=true. Analyzer params are ignored while analyzer is disabled.
+// validateAnalyzer covers every consumed analyzer, including MinHash inputs
+// whose runner consumes analyzer_params without enable_analyzer.
 func validateAnalyzer(collSchema *schemapb.CollectionSchema, fieldSchema *schemapb.FieldSchema, analyzerInfos *[]*querypb.AnalyzerInfo) error {
 	h := typeutil.CreateFieldSchemaHelper(fieldSchema)
 	matchEnabled := typeutil.IsTextMatchEnabled(fieldSchema)
-	active := matchEnabled || typeutil.IsBm25FunctionInputField(collSchema, fieldSchema)
+	bm25 := typeutil.IsBm25FunctionInputField(collSchema, fieldSchema)
+	active := matchEnabled || bm25
 	if active && !h.EnableAnalyzer() {
 		return merr.WrapErrParameterInvalidMsg("field %s which has enable_match or is input of BM25 function must also enable_analyzer", fieldSchema.Name)
 	}
-	if !h.EnableAnalyzer() {
+	if !h.EnableAnalyzer() && !typeutil.IsMinHashFunctionInputField(collSchema, fieldSchema) {
 		return nil
 	}
 
-	if params, ok := h.GetMultiAnalyzerParams(); ok {
+	if params, ok := h.GetMultiAnalyzerParams(); ok && bm25 {
 		if matchEnabled {
 			return merr.WrapErrParameterInvalidMsg("multi analyzer now only support for bm25, but now field %s enable match", fieldSchema.Name)
 		}

@@ -287,7 +287,6 @@ func retrieveByPKsOnce(ctx context.Context, queryRunner taskmodel.QueryRunner, t
 		OutputFields:          outputFields,
 		UseDefaultConsistency: false,
 		GuaranteeTimestamp:    0,
-		Namespace:             t.req.Namespace,
 	}
 	pkField, err := typeutil.GetPrimaryFieldSchema(t.schema.CollectionSchema)
 	if err != nil {
@@ -318,7 +317,6 @@ func retrieveByPKsOnce(ctx context.Context, queryRunner taskmodel.QueryRunner, t
 	}
 
 	plan := planparserv2.CreateRequeryPlan(pkField, ids)
-	plan.Namespace = dql.NamespaceForPlan(t.schema.CollectionSchema, t.req.Namespace)
 	qt := dql.NewQueryTask(t.ctx, t.node, queryReq, plan, &internalpb.RetrieveRequest{
 		Base: commonpbutil.NewMsgBase(
 			commonpbutil.WithMsgType(commonpb.MsgType_Retrieve),
@@ -886,6 +884,12 @@ func (it *UpsertTask) queryPreExecute(ctx context.Context) ([]int, error) {
 				typeutil.SetFieldDataValidData(existField, validData)
 			}
 
+			if upsertField == nil && fieldSchema.GetElementNullable() && fieldSchema.GetDataType() == schemapb.DataType_Array {
+				existField = proto.Clone(existField).(*schemapb.FieldData)
+				if err := compactRetrievedStructChild(existField, fieldSchema); err != nil {
+					return nil, merr.Wrapf(err, "retrieved array field %q", fieldSchema.GetName())
+				}
+			}
 			isNullableVector := typeutil.IsCompactNullableVectorFieldData(existField)
 			existComputer := typeutil.NewFieldDataIdxComputer([]*schemapb.FieldData{existField})
 			existSrcIndices := make([]int64, len(updateIdxInUpsert))
@@ -929,9 +933,22 @@ func (it *UpsertTask) queryPreExecute(ctx context.Context) ([]int, error) {
 					if plan.isPathReplace() {
 						pathIndex = []int{plan.index}
 					}
-					if err := typeutil.UpdateArrayFieldByColumnWithOp(
-						dstField, upsertField, dstIndices, upsertSrcIndices, op, readMaxCapacity(fieldSchema), pathIndex...,
-					); err != nil {
+					var mergeErr error
+					if plan.isPathReplace() && fieldSchema.GetElementNullable() {
+						rows := dstField.GetScalars().GetArrayData().GetData()
+						updates := upsertField.GetScalars().GetArrayData().GetData()
+						for i, src := range upsertSrcIndices {
+							rows[i], mergeErr = replaceNullableArrayElement(rows[i], updates[src], fieldSchema, plan.index)
+							if mergeErr != nil {
+								break
+							}
+						}
+					} else {
+						mergeErr = typeutil.UpdateArrayFieldByColumnWithOp(
+							dstField, upsertField, dstIndices, upsertSrcIndices, op, readMaxCapacity(fieldSchema), pathIndex...,
+						)
+					}
+					if err := mergeErr; err != nil {
 						// PATH_REPLACE operands and existing targets were validated
 						// above; a merge failure now indicates an internal invariant
 						// violation. APPEND can still exceed max_capacity after merge,
@@ -1913,11 +1930,6 @@ func (it *UpsertTask) insertPreExecute(ctx context.Context) error {
 		}
 	}
 
-	err = addNamespaceData(it.schema.CollectionSchema, it.upsertMsg.InsertMsg)
-	if err != nil {
-		return err
-	}
-
 	if err = checkAndFlattenStructFieldData(it.schema.CollectionSchema, it.upsertMsg.InsertMsg); err != nil {
 		return err
 	}
@@ -2122,6 +2134,9 @@ func (it *UpsertTask) PreExecute(ctx context.Context) error {
 	}
 	it.schema = schema
 	it.schemaVersion = schema.Version
+	if err := common.CheckNamespaceUnsupported(it.req.Namespace); err != nil {
+		return err
+	}
 	if err := dql.ValidateTextStorageV3Enabled(schema.CollectionSchema); err != nil {
 		return err
 	}
@@ -2142,14 +2157,6 @@ func (it *UpsertTask) PreExecute(ctx context.Context) error {
 		return err
 	}
 	recordUpsertFeatures(it.req)
-
-	partitionName, namespaceAsPartition, err := resolveNamespacePartitionName(schema.CollectionSchema, it.req.Namespace, it.req.GetPartitionName())
-	if err != nil {
-		return err
-	}
-	if namespaceAsPartition {
-		it.req.PartitionName = partitionName
-	}
 
 	it.partitionKeyMode = schema.IsPartitionKeyCollection()
 	if it.partitionKeyMode {
@@ -2199,7 +2206,6 @@ func (it *UpsertTask) PreExecute(ctx context.Context) error {
 				NumRows:        uint64(it.req.NumRows),
 				Version:        msgpb.InsertDataVersion_ColumnBased,
 				DbName:         canonicalDBName,
-				Namespace:      it.req.Namespace,
 			},
 		},
 		DeleteMsg: &msgstream.DeleteMsg{

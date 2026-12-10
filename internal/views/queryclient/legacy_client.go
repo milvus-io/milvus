@@ -3,6 +3,7 @@ package queryclient
 import (
 	"context"
 	"sync"
+	"time"
 
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/proto"
@@ -10,6 +11,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
 	"github.com/milvus-io/milvus/internal/views/queryclient/resolver"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
@@ -180,13 +182,9 @@ func (c *legacyClient) MaxRetries() int {
 
 func (c *legacyClient) Search(ctx context.Context, req *LegacySearchRequest) (result *LegacySearchResult, err error) {
 	defer func() { err = ToMilvusError(err) }()
-	// Adaptive attempts buffer results until a winner is selected. Streaming
-	// does not yet implement the same selection and feedback lifecycle.
 	if req.AllowStreaming {
-		cfg := c.shardClient.replicaSelectionConfig()
-		if !cfg.LatencyWeighted && !cfg.HedgeEnabled {
-			return c.searchStream(ctx, req, req.ReduceStreamChunkBytes)
-		}
+		c.shardClient.selection.maybeCleanup(time.Now())
+		return c.searchStream(ctx, req, req.ReduceStreamChunkBytes)
 	}
 
 	vchannels, err := c.shardResolver.ResolveVChannels(ctx, req.Req.CollectionID)
@@ -347,10 +345,8 @@ func (c *legacyClient) Query(ctx context.Context, req *LegacyQueryRequest) (resu
 		return c.queryRetainedPlans(ctx, req)
 	}
 	if req.AllowStreaming {
-		cfg := c.shardClient.replicaSelectionConfig()
-		if !cfg.LatencyWeighted && !cfg.HedgeEnabled {
-			return c.queryStream(ctx, req, req.ReduceStreamChunkBytes)
-		}
+		c.shardClient.selection.maybeCleanup(time.Now())
+		return c.queryStream(ctx, req, req.ReduceStreamChunkBytes)
 	}
 	vchannels, err := c.shardResolver.ResolveVChannels(ctx, req.Req.CollectionID)
 	if err != nil {
@@ -510,11 +506,12 @@ func (c *legacyClient) queryRetainedPlans(ctx context.Context, req *LegacyQueryR
 	collector := newLegacyQueryCollector()
 	group, groupCtx := errgroup.WithContext(ctx)
 	for _, plan := range req.Plans {
+		executionCtx := contextutil.WithQueryWALReplica(groupCtx, plan.walReplica)
 		for _, node := range plan.WorkNodes {
 			group.Go(func() error {
 				request := proto.Clone(req.Req).(*internalpb.RetrieveRequest)
 				request.MvccTimestamp = legacyMVCCForNode(plan.Mvcc, node)
-				response, err := c.shardClient.queryServiceClient.QueryOnView(groupCtx, node, &viewpb.QueryOnViewRequest{
+				response, err := c.shardClient.queryServiceClient.QueryOnView(executionCtx, node, &viewpb.QueryOnViewRequest{
 					SegmentSelection: qviews.WorkNodeSelection(&viewpb.QueryPlan{WorkNodes: plan.Selections}, node).GetSegmentSelection(),
 					LegacyReq:        request, ShardId: plan.ShardID.IntoProto(), Version: plan.Version, Mvcc: plan.Mvcc,
 				})

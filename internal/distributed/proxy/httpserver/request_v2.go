@@ -17,12 +17,15 @@
 package httpserver
 
 import (
+	"bytes"
 	"context"
+	stdjson "encoding/json"
 	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/gin-gonic/gin/binding"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
@@ -645,6 +648,87 @@ type SearchReqV2 struct {
 func (req *SearchReqV2) GetDbName() string         { return req.DbName }
 func (req *SearchReqV2) GetCollectionName() string { return req.CollectionName }
 
+// ExplainDQLReq is the explain_dql envelope: an output format and exactly one
+// DQL operation keyed by its name. Only search is implemented.
+type ExplainDQLReq struct {
+	// Format is ExplainFormatJSON (default) or ExplainFormatText.
+	Format string `json:"format"`
+	// Search is bound by UnmarshalJSON, which also keeps the validation result.
+	Search *SearchReqV2 `json:"search" binding:"-"`
+	// operations are the top-level keys other than format, sorted.
+	operations []string
+	// searchBody is the raw search object; the query vectors are read from it.
+	searchBody []byte
+	// searchErr is the error from binding the search object.
+	searchErr error
+}
+
+// UnmarshalJSON records what was sent. It fails only for a body that is not a
+// JSON object, so that the handler can answer a malformed envelope with
+// ErrParameterInvalid before any error inside search. Struct decoding would
+// drop unknown keys, a second operation among them, and match the known ones
+// case-insensitively.
+func (req *ExplainDQLReq) UnmarshalJSON(data []byte) error {
+	// encoding/json copies each value, so searchBody outlives the request buffer
+	var fields map[string]stdjson.RawMessage
+	if err := stdjson.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	*req = ExplainDQLReq{}
+	for key, value := range fields {
+		if key == "format" {
+			// Only a JSON string is a format. Any other value, an explicit
+			// null included, is kept as sent, which is not a format.
+			if raw := bytes.TrimSpace(value); raw[0] != '"' || stdjson.Unmarshal(raw, &req.Format) != nil {
+				req.Format = string(raw)
+			}
+			continue
+		}
+		req.operations = append(req.operations, key)
+		// a search that is not an object stays nil
+		if body := bytes.TrimSpace(value); key == "search" && len(body) > 0 && body[0] == '{' {
+			req.Search, req.searchBody = &SearchReqV2{}, body
+			// the call that binds the body of /entities/search
+			req.searchErr = binding.JSON.BindBody(body, req.Search)
+		}
+	}
+	sort.Strings(req.operations)
+	return nil
+}
+
+// checkEnvelope enforces format plus exactly one operation, which must be a
+// search object.
+func (req *ExplainDQLReq) checkEnvelope() error {
+	if len(req.operations) != 1 || req.operations[0] != "search" {
+		return merr.WrapErrParameterInvalidMsg(
+			`explain_dql accepts "format" plus exactly one operation, and only "search" is supported; got operations [%s]`,
+			strings.Join(req.operations, ", "))
+	}
+	if req.Search == nil {
+		return merr.WrapErrParameterInvalidMsg(`explain_dql operation "search" must be a JSON object`)
+	}
+	if req.Format != "" && req.Format != ExplainFormatJSON && req.Format != ExplainFormatText {
+		return merr.WrapErrParameterInvalidMsg("format must be %q or %q, got %q", ExplainFormatJSON, ExplainFormatText, req.Format)
+	}
+	return nil
+}
+
+// The getters pick the database and collection for wrapperPost. Search is nil
+// when the envelope has no search object, which the handler then rejects.
+func (req *ExplainDQLReq) GetDbName() string {
+	if req.Search == nil {
+		return ""
+	}
+	return req.Search.GetDbName()
+}
+
+func (req *ExplainDQLReq) GetCollectionName() string {
+	if req.Search == nil {
+		return ""
+	}
+	return req.Search.GetCollectionName()
+}
+
 type SearchAggregationReq struct {
 	Fields         []string                        `json:"fields"`
 	Size           int64                           `json:"size"`
@@ -797,6 +881,20 @@ func (req *RoleReq) GetDescription() string {
 	return req.Description
 }
 
+// DropRoleReq is the body of roles/drop. Force mirrors DropRoleRequest.force_drop:
+// drop the role together with its privilege grants instead of rejecting it.
+type DropRoleReq struct {
+	DbName   string `json:"dbName"`
+	RoleName string `json:"roleName" binding:"required"`
+	Force    bool   `json:"force"`
+}
+
+func (req *DropRoleReq) GetDbName() string { return req.DbName }
+
+func (req *DropRoleReq) GetRoleName() string {
+	return req.RoleName
+}
+
 type PrivilegeGroupReq struct {
 	PrivilegeGroupName string   `json:"privilegeGroupName" binding:"required"`
 	Privileges         []string `json:"privileges"`
@@ -907,8 +1005,7 @@ type FieldSchema struct {
 	Fields            []FieldSchema          `json:"fields"`
 	Nullable          bool                   `json:"nullable"`
 	DefaultValue      interface{}            `json:"defaultValue"`
-	// ElementNullable lets an element of an Array / ArrayOfVector struct
-	// sub-field be null. For an Array<Array<T>> sub-field it is the nullability
+	// ElementNullable lets an element of an Array or ArrayOfVector field be null. For an Array<Array<T>> sub-field it is the nullability
 	// of an inner array.
 	ElementNullable bool `json:"elementNullable"`
 	// TypeSchema describes an Array<Array<T>> struct sub-field, which is

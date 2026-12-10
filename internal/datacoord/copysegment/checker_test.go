@@ -18,12 +18,15 @@ package copysegment
 
 import (
 	"context"
+	"fmt"
 	"sort"
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -33,6 +36,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore"
+	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
@@ -676,6 +680,189 @@ func (s *CopySegmentCheckerSuite) TestCheckGC_RemoveCompletedJob() {
 	s.Nil(removedTask)
 }
 
+func (s *CopySegmentCheckerSuite) TestTryTimeoutJob_SkipsWhenAllRestoreSegmentsCopied() {
+	s.catalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).Return(nil).Once()
+	s.catalog.EXPECT().SaveCopySegmentTask(mock.Anything, mock.Anything).Return(nil).Once()
+
+	unpinCalls := 0
+	src := &restoreSnapshotSource{}
+	mockUnpin := mockey.Mock((*restoreSnapshotSource).UnpinSnapshot).To(
+		func(_ *restoreSnapshotSource, _ context.Context, _ int64) (int64, string, int, error) {
+			unpinCalls++
+			return 0, "", 0, nil
+		}).Build()
+	defer mockUnpin.UnPatch()
+
+	s.copyMeta.(*Meta).SnapshotMeta = src
+	job := &Job{
+		CopySegmentJob: &datapb.CopySegmentJob{
+			JobId:              s.jobID,
+			CollectionId:       s.collectionID,
+			SourceCollectionId: 10,
+			SnapshotName:       "snap_race",
+			State:              datapb.CopySegmentJobState_CopySegmentJobExecuting,
+			TimeoutTs:          CopyJobTimeoutTs(-time.Minute),
+			PinId:              42,
+			CreatesCollection:  true,
+			IdMappings: []*datapb.CopySegmentIDMapping{
+				{SourceSegmentId: 1, TargetSegmentId: 2},
+			},
+		},
+		Tr: timerecord.NewTimeRecorder("test job"),
+	}
+	s.NoError(s.copyMeta.AddJob(context.TODO(), job))
+
+	task := &Task{
+		CopyMeta: s.copyMeta,
+		Tr:       timerecord.NewTimeRecorder("task"),
+		Times:    taskcommon.NewTimes(),
+	}
+	task.Task.Store(&datapb.CopySegmentTask{
+		TaskId:       1001,
+		JobId:        s.jobID,
+		CollectionId: s.collectionID,
+		State:        datapb.CopySegmentTaskState_CopySegmentTaskCompleted,
+		IdMappings: []*datapb.CopySegmentIDMapping{
+			{SourceSegmentId: 1, TargetSegmentId: 2},
+		},
+	})
+	s.NoError(s.copyMeta.AddTask(context.TODO(), task))
+
+	s.checker.tryTimeoutJob(job)
+
+	updatedJob := s.copyMeta.GetJob(context.TODO(), s.jobID)
+	s.Equal(datapb.CopySegmentJobState_CopySegmentJobExecuting, updatedJob.GetState())
+	s.Equal(0, unpinCalls, "completed restore segments must not be timed out or unpinned")
+}
+
+func (s *CopySegmentCheckerSuite) TestCheckGC_UnpinsTerminalJob() {
+	ctx := context.Background()
+	saveJob := mockey.Mock((*mocks.DataCoordCatalog).SaveCopySegmentJob).Return(nil).Build()
+	defer saveJob.UnPatch()
+	job := &Job{CopySegmentJob: &datapb.CopySegmentJob{JobId: s.jobID, PinId: 88}}
+	UpdateCopyJobState(datapb.CopySegmentJobState_CopySegmentJobCompleted)(job)
+	s.Require().NoError(s.copyMeta.AddJob(ctx, job))
+	s.checker.SnapshotSource = &restoreSnapshotSource{}
+	unpin := mockey.Mock((*restoreSnapshotSource).UnpinSnapshot).When(
+		func(_ *restoreSnapshotSource, _ context.Context, pinID int64) bool { return pinID == job.GetPinId() },
+	).Return(int64(10), "snap_gc", 0, nil).Build()
+	defer unpin.UnPatch()
+
+	retention := Params.DataCoordCfg.CopySegmentTaskRetention.GetAsDuration(time.Second)
+	before := time.Now().Truncate(time.Millisecond)
+	s.checker.checkGC(job)
+	updated := s.copyMeta.GetJob(ctx, s.jobID)
+	s.Require().NotNil(updated)
+	s.WithinRange(tsoutil.PhysicalTime(updated.GetCleanupTs()), before.Add(retention), time.Now().Add(retention))
+	s.Less(updated.GetCleanupTs(), job.GetCleanupTs())
+
+	unpin.Return(int64(0), "", 0, nil)
+	s.checker.checkGC(updated)
+	s.Equal(updated.GetCleanupTs(), s.copyMeta.GetJob(ctx, s.jobID).GetCleanupTs())
+	s.Equal(2, saveJob.Times(), "only AddJob and the successful unpin write the job")
+}
+
+func (s *CopySegmentCheckerSuite) TestCheckGC_NospaceDeletesExpiredJobWithoutSavingIt() {
+	ctx := context.Background()
+	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	s.Require().NoError(catalog.SaveCopySegmentJob(ctx, &datapb.CopySegmentJob{
+		JobId:     s.jobID,
+		PinId:     89,
+		State:     datapb.CopySegmentJobState_CopySegmentJobCompleted,
+		CleanupTs: tsoutil.ComposeTSByTime(time.Now().Add(-time.Hour)),
+	}))
+	s.Require().NoError(catalog.SaveCopySegmentTask(ctx, &datapb.CopySegmentTask{
+		TaskId: 2001,
+		JobId:  s.jobID,
+		NodeId: meta.NullNodeID,
+		State:  datapb.CopySegmentTaskState_CopySegmentTaskCompleted,
+	}))
+
+	nospace := errors.New("etcdserver: mvcc: database space exceeded")
+	unpin := mockey.Mock((*restoreSnapshotSource).UnpinSnapshot).Return(int64(0), "", 0, nospace).Build()
+	defer unpin.UnPatch()
+	saveJob := mockey.Mock((*kvdatacoord.Catalog).SaveCopySegmentJob).Return(nospace).Build()
+	defer saveJob.UnPatch()
+	active := mockey.Mock((*restoreSnapshotSource).IsPinActive).Return(true).Build()
+	defer active.UnPatch()
+
+	// Each tick uses a fresh checker and reloads the same catalog, as after a restart.
+	check := func() {
+		jobs, err := NewCopySegmentMeta(ctx, catalog, nil, nil, nil, nil)
+		s.Require().NoError(err)
+		checker := NewCopySegmentChecker(ctx, nil, nil, nil, jobs).(*Checker)
+		checker.SnapshotSource = &restoreSnapshotSource{}
+		job := jobs.GetJob(ctx, s.jobID)
+		s.Require().NotNil(job)
+		checker.checkGC(job)
+	}
+	check()
+	jobs, err := catalog.ListCopySegmentJobs(ctx)
+	s.Require().NoError(err)
+	s.Len(jobs, 1)
+	tasks, err := catalog.ListCopySegmentTasks(ctx)
+	s.Require().NoError(err)
+	s.Len(tasks, 1)
+
+	active.Return(false)
+	check()
+	jobs, err = catalog.ListCopySegmentJobs(ctx)
+	s.Require().NoError(err)
+	s.Empty(jobs)
+	tasks, err = catalog.ListCopySegmentTasks(ctx)
+	s.Require().NoError(err)
+	s.Empty(tasks)
+	s.Equal(2, unpin.Times())
+	s.Zero(saveJob.Times(), "GC must make progress using only DELETEs")
+}
+
+func (s *CopySegmentCheckerSuite) TestCheckGC_RefreshesElapsedCleanupTsAfterDelayedUnpin() {
+	for _, tc := range []struct {
+		name    string
+		jobID   int64
+		saveErr error
+	}{
+		{name: "deadline persisted", jobID: 100},
+		{name: "deadline write fails", jobID: 101, saveErr: errors.New("transient catalog error")},
+	} {
+		s.Run(tc.name, func() {
+			ctx := context.Background()
+			save := mockey.Mock((*mocks.DataCoordCatalog).SaveCopySegmentJob).Return(nil).Build()
+			defer save.UnPatch()
+			unpin := mockey.Mock((*restoreSnapshotSource).UnpinSnapshot).
+				Return(int64(0), "", 0, errors.New("transient etcd error")).Build()
+			defer unpin.UnPatch()
+			active := mockey.Mock((*restoreSnapshotSource).IsPinActive).Return(true).Build()
+			defer active.UnPatch()
+			s.checker.SnapshotSource = &restoreSnapshotSource{}
+
+			job := &Job{CopySegmentJob: &datapb.CopySegmentJob{
+				JobId:     tc.jobID,
+				PinId:     90,
+				State:     datapb.CopySegmentJobState_CopySegmentJobCompleted,
+				CleanupTs: tsoutil.ComposeTSByTime(time.Now().Add(-time.Hour)),
+			}}
+			s.Require().NoError(s.copyMeta.AddJob(ctx, job))
+			s.checker.checkGC(job)
+			s.Equal(job.GetCleanupTs(), s.copyMeta.GetJob(ctx, tc.jobID).GetCleanupTs())
+
+			unpin.Return(int64(10), "snap_delayed", 0, nil)
+			save.Return(tc.saveErr)
+			before := time.Now().Truncate(time.Millisecond)
+			s.checker.checkGC(job)
+			updated := s.copyMeta.GetJob(ctx, tc.jobID)
+			s.Require().NotNil(updated, "never delete the job in the tick that released the pin")
+			s.Equal(1, save.Times())
+			if tc.saveErr != nil {
+				s.Equal(job.GetCleanupTs(), updated.GetCleanupTs())
+				return
+			}
+			retention := Params.DataCoordCfg.CopySegmentTaskRetention.GetAsDuration(time.Second)
+			s.WithinRange(tsoutil.PhysicalTime(updated.GetCleanupTs()), before.Add(retention), time.Now().Add(retention))
+		})
+	}
+}
+
 func (s *CopySegmentCheckerSuite) TestLogJobStats() {
 	s.catalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).Return(nil).Times(3)
 
@@ -1143,4 +1330,68 @@ func (s *CopySegmentCheckerSuite) TestFinishJob_FlushFailure_FailsJob() {
 	s.Contains(updatedJob.GetReason(), "failed to flush")
 
 	// Verify: Ref count is released even on failure
+}
+
+type copyGroupingMetaTarget struct{ CopySegmentMeta }
+
+func TestCopySegmentChecker_TextUsesConfiguredGrouping(t *testing.T) {
+	cfg := &Params.DataCoordCfg.MaxSegmentsPerCopyTask
+	previous := cfg.GetValue()
+	defer cfg.SwapTempValue(previous)
+	for _, size := range []int{1000, 0, -1} {
+		for _, text := range []bool{false, true} {
+			t.Run(fmt.Sprintf("size=%d/text=%t", size, text), func(t *testing.T) {
+				cfg.SwapTempValue(fmt.Sprint(size))
+				slotKey := Params.DataCoordCfg.SnapshotTaskSlotUsage.Key
+				Params.Save(slotKey, "16")
+				defer Params.Reset(slotKey)
+				ctx := context.Background()
+				pb := &datapb.CopySegmentJob{JobId: 1, State: datapb.CopySegmentJobState_CopySegmentJobPending}
+				if text {
+					// Older persisted jobs must also use configured grouping for new tasks.
+					pb.Options = []*commonpb.KeyValuePair{{Key: "snapshot_has_text", Value: "true"}}
+				}
+				for id := int64(1); id <= 2001; id++ {
+					pb.IdMappings = append(pb.IdMappings, &datapb.CopySegmentIDMapping{SourceSegmentId: id})
+				}
+				job := &Job{CopySegmentJob: pb}
+				fake := &copyGroupingMetaTarget{}
+				defer mockey.Mock((*copyGroupingMetaTarget).GetJob).Return(job).Build().UnPatch()
+				var tasks []CopySegmentTask
+				defer mockey.Mock((*copyGroupingMetaTarget).GetTasksByJobID).To(func(context.Context, int64) []CopySegmentTask { return tasks }).Build().UnPatch()
+				defer mockey.Mock((*copyGroupingMetaTarget).AddTask).To(func(_ context.Context, task CopySegmentTask) error { tasks = append(tasks, task); return nil }).Build().UnPatch()
+				// Simulate a failed state transition after durable task creation.
+				defer mockey.Mock((*copyGroupingMetaTarget).UpdateJobInState).Return(false, errors.New("persist failed")).Build().UnPatch()
+				var next int64
+				defer mockey.Mock((*EmbeddedAllocator).AllocID).To(func(context.Context) (int64, error) { next++; return next, nil }).Build().UnPatch()
+				checker := &Checker{Ctx: ctx, CopyMeta: fake, alloc: &EmbeddedAllocator{}}
+				require.NotPanics(t, func() { checker.checkPendingJob(job) })
+				if size <= 0 {
+					require.Empty(t, tasks, "invalid configuration must not create tasks")
+					require.Zero(t, next, "invalid configuration must not allocate IDs")
+					require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobPending, job.GetState())
+					// Fixing the configuration resumes the same job's pending mappings.
+					cfg.SwapTempValue("1000")
+					checker.checkPendingJob(job)
+				}
+				require.Len(t, tasks, 3)
+				require.Len(t, tasks[0].GetIdMappings(), 1000)
+				require.Len(t, tasks[1].GetIdMappings(), 1000)
+				require.Len(t, tasks[2].GetIdMappings(), 1)
+				var count int
+				for _, task := range tasks {
+					count += len(task.GetIdMappings())
+					require.EqualValues(t, 16, task.GetTaskSlot())
+				}
+				require.Equal(t, 2001, count)
+				before := len(tasks)
+				Params.Save(slotKey, "32")
+				checker.checkPendingJob(job)
+				require.Len(t, tasks, before, "recovery must reuse the persisted task grouping")
+				for _, task := range tasks {
+					require.EqualValues(t, 16, task.GetTaskSlot())
+				}
+			})
+		}
+	}
 }

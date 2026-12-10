@@ -21,7 +21,7 @@
 #include "index/vector/VectorMemBuilder.h"
 #include "index/vector/VectorTypeUtils.h"
 #include "knowhere/operands.h"
-#include "mmap/ChunkedColumnInterface.h"
+#include "mmap/ChunkStorage.h"
 #include "segcore/Utils.h"
 
 namespace milvus::segcore {
@@ -114,7 +114,7 @@ BuildInterimEngine(
 }  // namespace
 
 InterimSealedIndexTranslator::InterimSealedIndexTranslator(
-    std::shared_ptr<ChunkedColumnInterface> vec_data,
+    std::shared_ptr<ChunkStorage> vec_data,
     int64_t segment_id,
     int64_t field_id,
     knowhere::IndexType index_type,

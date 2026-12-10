@@ -198,6 +198,7 @@ func TestCiper(t *testing.T) {
 	})
 	c.EXPECT().GetEncryptor(mock.Anything, mock.Anything).Return(e, []byte("123"), nil)
 	c.EXPECT().GetDecryptor(mock.Anything, mock.Anything, mock.Anything).Return(d, nil)
+	resetCipher(t)
 	RegisterCipher(c)
 
 	msg, _ := builder.WithCipher(&CipherConfig{
@@ -209,7 +210,7 @@ func TestCiper(t *testing.T) {
 	body, err := msg2.Body(context.Background())
 	assert.NoError(t, err)
 	assert.Equal(t, body.ShardName, "123123")
-	assert.Equal(t, msg2.EstimateSize(), 36)
+	assert.Equal(t, 42, msg2.EstimateSize())
 
 	msg2.OverwriteBody(&msgpb.InsertRequest{
 		ShardName: "overwritten",

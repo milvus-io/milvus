@@ -11,6 +11,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // TransformLogBuffer gates QueryView readiness on transform-log continuity and
@@ -128,6 +129,9 @@ type SegmentLoadInfoSnapshot struct {
 	SegmentID       int64
 	LoadInfo        *querypb.SegmentLoadInfo
 	ManifestIndexes *querypb.QueryViewManifestIndexes
+	// LiveIndexIDs comes from the same RPC as ManifestIndexes. An empty set
+	// means no index is eligible for local resolution.
+	LiveIndexIDs typeutil.UniqueSet
 }
 
 type PhysicalSegmentLoader interface {

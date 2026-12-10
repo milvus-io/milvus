@@ -22,7 +22,6 @@ package datanode
 import (
 	"context"
 	"fmt"
-	"io"
 	"math/rand"
 	"sync"
 	"time"
@@ -45,17 +44,11 @@ import (
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
-	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/lifetime"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
-)
-
-const (
-	// ConnectEtcdMaxRetryTime is used to limit the max retry time for connection etcd
-	ConnectEtcdMaxRetryTime = 100
 )
 
 // makes sure DataNode implements types.DataNode
@@ -79,11 +72,13 @@ type DataNode struct {
 	Role     string
 	lifetime lifetime.Lifetime[commonpb.StateCode]
 
-	syncMgr           syncmgr.SyncManager
-	importTaskMgr     importv2.TaskManager
-	importScheduler   importv2.Scheduler
-	importV3Scheduler *importv3.Scheduler
-	importV3Metrics   *importv3.Metrics
+	syncMgr                syncmgr.SyncManager
+	importTaskMgr          importv2.TaskManager
+	importScheduler        importv2.Scheduler
+	importV3Scheduler      *importv3.Scheduler
+	importV3Metrics        *importv3.Metrics
+	snapshotCopyPermits    chan struct{}
+	snapshotExportExecutor *snapshotExportExecutor
 
 	// indexnode related
 	storageFactory StorageFactory
@@ -104,11 +99,6 @@ type DataNode struct {
 	sessionMu sync.Mutex // to fix data race
 	session   *sessionutil.Session
 
-	closer io.Closer
-
-	reportImportRetryTimes uint // unitest set this value to 1 to save time, default is 10
-	pool                   *conc.Pool[any]
-
 	metricsRequest *metricsinfo.MetricsRequest
 }
 
@@ -117,13 +107,12 @@ func NewDataNode(ctx context.Context) *DataNode {
 	rand.Seed(time.Now().UnixNano())
 	ctx2, cancel2 := context.WithCancel(ctx)
 	node := &DataNode{
-		ctx:                    ctx2,
-		cancel:                 cancel2,
-		Role:                   typeutil.DataNodeRole,
-		lifetime:               lifetime.NewLifetime(commonpb.StateCode_Abnormal),
-		compactionExecutor:     compactor.NewExecutor(),
-		reportImportRetryTimes: 10,
-		metricsRequest:         metricsinfo.NewMetricsRequest(),
+		ctx:                ctx2,
+		cancel:             cancel2,
+		Role:               typeutil.DataNodeRole,
+		lifetime:           lifetime.NewLifetime(commonpb.StateCode_Abnormal),
+		compactionExecutor: compactor.NewExecutor(),
+		metricsRequest:     metricsinfo.NewMetricsRequest(),
 	}
 	sc := index.NewTaskScheduler(ctx2, nodeTaskCapacity)
 	node.storageFactory = NewChunkMgrFactory()
@@ -145,11 +134,6 @@ func (node *DataNode) GetAddress() string {
 // SetEtcdClient sets etcd client for DataNode
 func (node *DataNode) SetEtcdClient(etcdCli *clientv3.Client) {
 	node.etcdCli = etcdCli
-}
-
-// SetRootCoordClient sets RootCoord's grpc client, error is returned if repeatedly set.
-func (node *DataNode) SetMixCoordClient(mixc types.MixCoordClient) error {
-	return nil
 }
 
 // Register register datanode to etcd
@@ -220,6 +204,8 @@ func (node *DataNode) Init() error {
 			fileresource.InitManager(nil, fileMode)
 		}
 
+		node.snapshotCopyPermits = newNodeSnapshotCopyPermits()
+		node.snapshotExportExecutor = newSnapshotExportExecutor(node.ctx, node.snapshotCopyPermits)
 		node.importTaskMgr = importv2.NewTaskManager()
 		node.importScheduler = importv2.NewScheduler(node.importTaskMgr)
 		node.importV3Metrics = importv3.NewMetrics(serverID)
@@ -300,20 +286,15 @@ func (node *DataNode) isHealthy() bool {
 	return node.GetStateCode() == commonpb.StateCode_Healthy
 }
 
-// ReadyToFlush tells whether DataNode is ready for flushing
-func (node *DataNode) ReadyToFlush() error {
-	if !node.isHealthy() {
-		return merr.Wrap(merr.ErrServiceNotReady, "DataNode not in HEALTHY state")
-	}
-	return nil
-}
-
 // Stop will release DataNode resources and shutdown datanode
 func (node *DataNode) Stop() error {
 	node.stopOnce.Do(func() {
 		// https://github.com/milvus-io/milvus/issues/12282
 		node.UpdateStateCode(commonpb.StateCode_Abnormal)
 		node.lifetime.Wait()
+		if node.snapshotExportExecutor != nil {
+			node.snapshotExportExecutor.close()
+		}
 
 		if node.importV3Scheduler != nil {
 			node.importV3Scheduler.Close()
@@ -328,10 +309,6 @@ func (node *DataNode) Stop() error {
 			if err != nil {
 				mlog.Error(node.ctx, "sync manager close failed", mlog.Err(err))
 			}
-		}
-
-		if node.closer != nil {
-			node.closer.Close()
 		}
 
 		if node.session != nil {

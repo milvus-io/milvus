@@ -23,7 +23,6 @@
 #include "common/Types.h"
 #include "common/Vector.h"
 #include "exec/expression/Expr.h"
-#include "segcore/SegmentChunkReader.h"
 #include "segcore/SegmentInterface.h"
 
 namespace milvus {
@@ -42,10 +41,8 @@ class PhyMatchFilterExpr : public Expr {
         : Expr(DataType::BOOL, std::move(input), name, op_ctx),
           expr_(expr),
           segment_(segment),
-          segment_chunk_reader_(op_ctx, segment, active_count),
           active_count_(active_count),
           batch_size_(batch_size) {
-        size_per_chunk_ = segment_->size_per_chunk();
         // Every quantifier counts only definite TRUE elements. This is an
         // element-level consumption property even when MATCH is below NOT;
         // MarkNullRejecting still stops at NOT inside the element predicate.
@@ -81,7 +78,9 @@ class PhyMatchFilterExpr : public Expr {
 
     void
     SetSnapshot(const segcore::SegmentReadSnapshot* snapshot) override {
-        segment_chunk_reader_.SetSnapshot(snapshot);
+        row_validity_cursor_.reset();
+        row_validity_column_.reset();
+        snapshot_ = snapshot;
     }
 
     std::optional<milvus::expr::ColumnInfo>
@@ -104,14 +103,14 @@ class PhyMatchFilterExpr : public Expr {
  private:
     std::shared_ptr<const milvus::expr::MatchExpr> expr_;
     const segcore::SegmentInternalInterface* segment_;
-    // Wraps the request-scoped sealed read snapshot when pinned (see
-    // SegmentChunkReader::SetSnapshot); falls back to per-call segment access
-    // for growing segments / non-pinned paths.
-    segcore::SegmentChunkReader segment_chunk_reader_;
+    // Borrowed from QueryContext for the complete execution.
+    const segcore::SegmentReadSnapshot* snapshot_{nullptr};
+    // Retain cursor position, not a source pin, between expression windows.
+    std::shared_ptr<ColumnInterface> row_validity_column_;
+    ScanResult row_validity_cursor_;
     int64_t active_count_;
     int64_t current_pos_{0};
     int64_t batch_size_;
-    int64_t size_per_chunk_;
 };
 
 }  // namespace exec

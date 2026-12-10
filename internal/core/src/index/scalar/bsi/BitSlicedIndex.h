@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <span>
 #include <type_traits>
 #include <vector>
 
@@ -69,6 +70,11 @@ class BitSlicedIndex final : public IScalarPredicateReader<T>,
     // One slice per value bit at most.
     static constexpr size_t kMaxSlices = sizeof(T) * 8;
 
+    // The largest row count a TargetBitmap can be sized for: its allocator
+    // rounds the bit count up to whole words before dividing, and that sum
+    // must not wrap. FromState and the loader both reject more rows.
+    static constexpr size_t kMaxRows = std::numeric_limits<size_t>::max() - 63;
+
     // Builds from the complete input. The input is borrowed only for the
     // duration of the constructor and is not retained.
     // Precondition (ScalarBuildInput contract): a non-empty validity view
@@ -84,6 +90,49 @@ class BitSlicedIndex final : public IScalarPredicateReader<T>,
     BitSlicedIndex&
     operator=(BitSlicedIndex&&) = default;
     ~BitSlicedIndex() override = default;
+
+    // The complete state of an index, as BitSlicedIndexArtifact persists it.
+    // The valid count is not part of it: it is the popcount of `existence`.
+    // Every bitmap has num_rows bits, and the bits past num_rows in its last
+    // 64-bit word are 0: the kernel reads whole words, so a set tail bit
+    // would count as a row. Note that TargetBitmap(n, true) sets the whole
+    // last word; build an all-valid bitmap from TargetBitmap(n, false) and
+    // set().
+    struct State {
+        size_t num_rows{0};
+        // Bounds over valid rows; both 0 when there are none.
+        T min{0};
+        T max{0};
+        TargetBitmap existence;
+        // slices[i] holds bit i of (value - min) for every valid row.
+        std::vector<TargetBitmap> slices;
+    };
+
+    // Rebuilds an index from persisted state. The state must satisfy the
+    // encoding invariants (see the header comment): num_rows <= kMaxRows,
+    // every bitmap has num_rows bits and no bit past the last row; without
+    // valid rows
+    // min = max = 0 and there are no slices; otherwise
+    // slices.size() == bit_width(max - min), slice bits are set only on
+    // valid rows, no valid row encodes an offset above max - min, and some
+    // row holds min and some row holds max. A violation throws
+    // DataFormatBroken, so a corrupt artifact fails on load, not on query.
+    static BitSlicedIndex
+    FromState(State state);
+
+    // The words of the existence bitmap and of slice i (row r is bit r % 64
+    // of word r / 64), read-only, for serialization and tests. The bitmaps
+    // themselves are not exposed: a TargetBitmap's const view() can still
+    // write through it, and the index is immutable.
+    std::span<const uint64_t>
+    ExistenceWords() const {
+        return {existence_.data(), existence_.size_in_elements()};
+    }
+
+    std::span<const uint64_t>
+    SliceWords(size_t i) const {
+        return {slices_[i].data(), slices_[i].size_in_elements()};
+    }
 
     // In() strategy switch. Slice walks cost about one bitmap pass per run per
     // slice (O(runs * k)); decoding the row offsets costs a fixed transpose
@@ -159,6 +208,9 @@ class BitSlicedIndex final : public IScalarPredicateReader<T>,
     IsNotNull() const override;
 
  private:
+    // An index with no rows; FromState fills it in.
+    BitSlicedIndex() = default;
+
     // Bounds are int64_t so that exclusive bounds can be converted to
     // inclusive ones (value +/- 1) without overflow.
     TargetBitmap

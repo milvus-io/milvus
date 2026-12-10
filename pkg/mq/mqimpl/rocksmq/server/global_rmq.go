@@ -25,40 +25,51 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-// Rmq is global rocksmq instance that will be initialized only once
-var Rmq *rocksmq
+// Rmq is global rocksmq instance.
+var (
+	Rmq   *rocksmq
+	rmqMu sync.Mutex
+)
 
-// once is used to init global rocksmq
-var once sync.Once
-
-// InitRocksMQ init global rocksmq single instance
+// InitRocksMQ initializes the global rocksmq single instance.
+// Only a successful initialization is cached so transient failures can be retried.
 func InitRocksMQ(path string) error {
-	var finalErr error
-	once.Do(func() {
-		mlog.Debug(context.TODO(), "initializing global rmq", mlog.String("path", path))
-		var fi os.FileInfo
-		fi, finalErr = os.Stat(path)
-		if os.IsNotExist(finalErr) {
-			finalErr = os.MkdirAll(path, os.ModePerm)
-			if finalErr != nil {
-				return
-			}
-		} else {
-			if !fi.IsDir() {
-				errMsg := "can't create a directory because there exists a file with the same name"
-				finalErr = merr.WrapErrServiceInternal(errMsg)
-				return
-			}
+	rmqMu.Lock()
+	defer rmqMu.Unlock()
+	if Rmq != nil {
+		return nil
+	}
+
+	mlog.Debug(context.TODO(), "initializing global rmq", mlog.String("path", path))
+	fi, err := os.Stat(path)
+	if os.IsNotExist(err) {
+		if err = os.MkdirAll(path, os.ModePerm); err != nil {
+			return err
 		}
-		Rmq, finalErr = NewRocksMQ(path)
-	})
-	return finalErr
+	} else if err != nil {
+		return err
+	} else if !fi.IsDir() {
+		return merr.WrapErrServiceInternal("can't create a directory because there exists a file with the same name")
+	}
+
+	rmq, err := NewRocksMQ(path)
+	if err != nil {
+		return err
+	}
+	Rmq = rmq
+	return nil
 }
 
-// CloseRocksMQ is used to close global rocksmq
+// CloseRocksMQ is used to close global rocksmq.
 func CloseRocksMQ() {
+	rmqMu.Lock()
+	defer rmqMu.Unlock()
+
 	mlog.Debug(context.TODO(), "Close Rocksmq!")
-	if Rmq != nil && Rmq.store != nil {
-		Rmq.Close()
+	if Rmq != nil {
+		if Rmq.store != nil {
+			Rmq.Close()
+		}
+		Rmq = nil
 	}
 }

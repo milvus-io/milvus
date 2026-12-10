@@ -640,7 +640,7 @@ func TestCreateIndexWithOtherFieldName(t *testing.T) {
 	// create index in binary field with default name
 	idxBinary := index.NewBinFlatIndex(entity.JACCARD)
 	_, err = mc.CreateIndex(ctx, client.NewCreateIndexOption(schema.CollectionName, common.DefaultBinaryVecFieldName, idxBinary))
-	common.CheckErr(t, err, false, "at most one distinct index is allowed per field")
+	common.CheckErr(t, err, false, "is already used by an index with a different definition; specify index_name explicitly")
 }
 
 // create all scalar index on json field -> error
@@ -817,7 +817,7 @@ func TestCreateIndexDup(t *testing.T) {
 	common.CheckIndex(t, _index, expIndex, common.TNewCheckIndexOpt(common.DefaultNb))
 
 	_, err = mc.CreateIndex(ctx, client.NewCreateIndexOption(schema.CollectionName, common.DefaultFloatVecFieldName, idxIvfSq8))
-	common.CheckErr(t, err, false, "at most one distinct index is allowed per field")
+	common.CheckErr(t, err, false, "creating multiple indexes on a vector field is not supported")
 }
 
 func TestCreateIndexSparseVectorGeneric(t *testing.T) {
@@ -1205,12 +1205,12 @@ func TestIndexMultiVectorDupName(t *testing.T) {
 	common.CheckErr(t, err, true)
 
 	_, err = mc.CreateIndex(ctx, client.NewCreateIndexOption(schema.CollectionName, common.DefaultFloat16VecFieldName, idx).WithIndexName("index_1"))
-	common.CheckErr(t, err, false, "at most one distinct index is allowed per field")
+	common.CheckErr(t, err, false, "index name is already used by another index in this collection")
 
 	// create different index on same field
 	idxRe := index.NewIvfSQ8Index(entity.COSINE, 32)
 	_, errRe := mc.CreateIndex(ctx, client.NewCreateIndexOption(schema.CollectionName, common.DefaultFloatVecFieldName, idxRe).WithIndexName("index_2"))
-	common.CheckErr(t, errRe, false, "CreateIndex failed: creating multiple indexes on same field is not supported")
+	common.CheckErr(t, errRe, false, "creating multiple indexes on a vector field is not supported")
 }
 
 func TestDropIndex(t *testing.T) {

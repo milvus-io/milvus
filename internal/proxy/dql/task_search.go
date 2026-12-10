@@ -37,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/function/chain"
 	"github.com/milvus-io/milvus/internal/util/function/embedding"
 	"github.com/milvus-io/milvus/internal/util/function/models"
+	"github.com/milvus-io/milvus/internal/util/function/rerank"
 	"github.com/milvus-io/milvus/internal/util/grpcclient"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
@@ -123,6 +124,12 @@ type SearchTask struct {
 	resultSizeInsufficient bool
 	isTopkReduce           bool
 	isRecallEvaluation     bool
+	// planOnly marks a task that runs PreExecute only, never Execute.
+	// PreExecute then skips embedding the query text through the
+	// collection's model provider; a new PreExecute step that calls a query
+	// node or a model provider must check it too. The hybrid path does not:
+	// ExplainSearch, the only setter, rejects sub-requests up front.
+	planOnly bool
 
 	translatedOutputFields []string
 	userOutputFields       []string
@@ -172,6 +179,10 @@ type SearchTask struct {
 
 	hybridSubSearchInfos []hybridSubSearchInfo
 	hybridElementLevel   bool
+	// hybridSubSearches carries each HybridSearch sub-request's function_score
+	// next to the converted sub-search. Nil for tasks not built from a
+	// HybridSearchRequest.
+	hybridSubSearches []hybridSubSearch
 
 	chMgr channelmgr.ChannelsMgr
 }
@@ -233,6 +244,72 @@ func NewSearchTask(ctx context.Context, node taskmodel.TaskNode, sched *schedule
 		mustUsePartitionKey:    paramtable.Get().ProxyCfg.MustUsePartitionKey.GetAsBool(),
 		chMgr:                  node.ChMgr(),
 	}
+}
+
+// NewHybridSearchTask constructs a search task for a HybridSearchRequest. Unlike
+// ConvertHybridSearchToSearch followed by NewSearchTask, it keeps each
+// sub-request's function_score so the sub-search plan can apply it. It also
+// returns the converted SearchRequest the task runs.
+func NewHybridSearchTask(ctx context.Context, node taskmodel.TaskNode, sched *scheduler.TaskScheduler, request *milvuspb.HybridSearchRequest, optimizedSearch bool, tr *timerecord.TimeRecorder) (*SearchTask, *milvuspb.SearchRequest) {
+	searchRequest, subSearches := convertHybridSearch(request)
+	task := NewSearchTask(ctx, node, sched, searchRequest, optimizedSearch, false, tr)
+	task.hybridSubSearches = subSearches
+	return task, searchRequest
+}
+
+// hybridSubFunctionScore returns the function_score of the HybridSearch
+// sub-request that sub-search[index] was converted from.
+func (t *SearchTask) hybridSubFunctionScore(index int, subReq *milvuspb.SubSearchRequest) (*schemapb.FunctionScore, error) {
+	if t.hybridSubSearches == nil {
+		return nil, nil
+	}
+	if len(t.hybridSubSearches) != len(t.request.GetSubReqs()) || t.hybridSubSearches[index].request != subReq {
+		// Both come from one pass over HybridSearchRequest.requests; a mismatch
+		// means something rebuilt SubReqs after conversion.
+		return nil, merr.WrapErrServiceInternalMsg(
+			"sub-search[%d] is not paired with its hybrid search sub-request", index)
+	}
+	functionScore := t.hybridSubSearches[index].functionScore
+	if len(functionScore.GetFunctions()) == 0 {
+		// An empty function_score was a no-op before sub-request boost was
+		// supported. Keep it a no-op so clients that send an empty message
+		// instead of omitting the field keep working.
+		return nil, nil
+	}
+	return functionScore, nil
+}
+
+// validateHybridSubFunctionScore checks the function_score set on one
+// HybridSearch sub-request. Only boost is supported there: it is applied to the
+// sub-search hits on the QueryNode before fusion. Other rerankers would be
+// dropped, because the proxy reranks with the top-level ranker only.
+func validateHybridSubFunctionScore(index int, functionScore *schemapb.FunctionScore, subReq *milvuspb.SubSearchRequest, topLevel *schemapb.FunctionScore) error {
+	for i, function := range functionScore.GetFunctions() {
+		if function == nil {
+			return merr.WrapErrParameterInvalidMsg(
+				"sub-search[%d] function_score function[%d] is nil", index, i)
+		}
+		if name := rerank.GetRerankName(function); name != rerank.BoostName {
+			return merr.WrapErrParameterInvalidMsg(
+				"sub-search[%d] function_score only supports the boost reranker, got %q; set fusion and other rerankers in the top-level function_score", index, name)
+		}
+	}
+	// QueryNode requires boost scorers and querynode_function_chains to be
+	// mutually exclusive within one plan.
+	if len(subReq.GetFunctionChains()) > 0 {
+		return merr.WrapErrParameterInvalidMsg(
+			"sub-search[%d] function_score cannot be used with function_chains", index)
+	}
+	// A boost in the top-level function_score is applied to every sub-search.
+	// There is no defined order for applying it together with a sub-request's
+	// own boost, so reject the combination.
+	for _, function := range topLevel.GetFunctions() {
+		if function != nil && rerank.GetRerankName(function) == rerank.BoostName {
+			return merr.WrapErrParameterInvalidMsg(
+				"sub-search[%d] function_score cannot be used when the top-level function_score contains a boost function", index)
+		}
+	}
+	return nil
 }
 
 // Result returns the search result after execution.
@@ -359,12 +436,15 @@ func (t *SearchTask) PreExecute(ctx context.Context) (retErr error) {
 	t.resolvedCollectionName = collectionInfo.Schema.GetName()
 
 	t.partitionKeyMode = t.schema.IsPartitionKeyCollection()
-	partitionNames, namespaceAsPartition, err := resolveNamespacePartitionNames(t.schema.CollectionSchema, t.request.Namespace, t.request.GetPartitionNames())
-	if err != nil {
+	if err := common.CheckNamespaceUnsupported(t.request.Namespace); err != nil {
 		return err
 	}
-	if namespaceAsPartition {
-		t.request.PartitionNames = partitionNames
+	for _, subReq := range t.request.GetSubReqs() {
+		if subReq != nil {
+			if err := common.CheckNamespaceUnsupported(subReq.Namespace); err != nil {
+				return err
+			}
+		}
 	}
 	if t.partitionKeyMode && len(t.request.GetPartitionNames()) != 0 {
 		return merr.WrapErrParameterInvalidMsg("not support manually specifying the partition names if partition key mode is used")
@@ -721,9 +801,6 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 		needRequery = len(t.request.GetOutputFields()) > 0
 	}
 	needRequery = needRequery || (t.rerankMeta != nil && len(t.rerankMeta.GetInputFieldNames()) > 0)
-	if t.skipRequeryByNamespacePartitionMode() {
-		needRequery = false
-	}
 	t.pipelineDef = selectPipelineDef(t, needRequery)
 
 	t.SubReqs = make([]*internalpb.SubSearchRequest, len(t.request.GetSubReqs()))
@@ -747,13 +824,28 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 			return merr.WrapErrParameterInvalidMsg(
 				"sub-search[%d] function chains only support L0 and L1 stages", index)
 		}
+		// The sub-search plan takes its boost scorers from the sub-request's
+		// own function_score when set, otherwise from the top-level one.
+		planFunctionScore := t.request.GetFunctionScore()
+		subFunctionScore, err := t.hybridSubFunctionScore(index, subReq)
+		if err != nil {
+			return err
+		}
+		if subFunctionScore != nil {
+			if err := validateHybridSubFunctionScore(index, subFunctionScore, subReq, t.request.GetFunctionScore()); err != nil {
+				return err
+			}
+			collectFunctionScoreFeatures(subFunctionScore, t.featureSink())
+			planFunctionScore = subFunctionScore
+		}
 		// For hybrid search, order_by_fields comes from main search params, not sub-search params
 		plan, queryInfo, offset, subIsIterator, _, searchType, err := t.tryGeneratePlan(
 			subReq.GetSearchParams(),
 			subReq.GetDsl(),
 			subReq.GetExprTemplateValues(),
 			membershipPreflightBudget,
-			t.request.GetFunctionScore() != nil || len(querynodeFunctionChains) > 0,
+			planFunctionScore,
+			planFunctionScore != nil || len(querynodeFunctionChains) > 0,
 		)
 		if err != nil {
 			return err
@@ -893,7 +985,6 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 			plan.DynamicFields = t.userDynamicFields
 		}
 		t.retainRerankDynamicFields(plan)
-		plan.Namespace = NamespaceForPlan(t.schema.CollectionSchema, t.request.Namespace)
 		plan.QuerynodeFunctionChains = querynodeFunctionChains
 
 		internalSubReq.SerializedExprPlan, filterPlanSize, err = MarshalPlanWithMembershipFilterSizeLimit(plan, filterPlanSize)
@@ -1095,6 +1186,7 @@ func (t *SearchTask) initSearchRequest(ctx context.Context) error {
 		t.request.GetDsl(),
 		t.request.GetExprTemplateValues(),
 		nil,
+		t.request.GetFunctionScore(),
 		hasFunctionRerank(t.request),
 	)
 	if err != nil {
@@ -1209,9 +1301,6 @@ func (t *SearchTask) initSearchRequest(ctx context.Context) error {
 			needRequery = len(vectorOutputFields) > 0 || len(textOutputFields) > 0
 		}
 	}
-	if t.skipRequeryByNamespacePartitionMode() {
-		needRequery = false
-	}
 	t.pipelineDef = selectPipelineDef(t, needRequery)
 	var rerankInputFieldIDs []int64
 	if t.rerankMeta != nil {
@@ -1241,7 +1330,6 @@ func (t *SearchTask) initSearchRequest(ctx context.Context) error {
 		}
 	}
 	t.retainRerankDynamicFields(plan)
-	plan.Namespace = NamespaceForPlan(t.schema.CollectionSchema, t.request.Namespace)
 	plan.QuerynodeFunctionChains = querynodeFunctionChains
 
 	// Propagate agg-path overrides into queryInfo BEFORE plan serialization so
@@ -1335,7 +1423,7 @@ func (t *SearchTask) initSearchRequest(ctx context.Context) error {
 	t.GroupByFieldId = queryInfo.GroupByFieldId
 	t.GroupByFieldIds = queryInfo.GroupByFieldIds
 	t.GroupSize = queryInfo.GroupSize
-	if embedding.HasNonBM25AndMinHashFunctions(t.schema.Functions, []int64{queryInfo.GetQueryFieldId()}) {
+	if !t.planOnly && embedding.HasNonBM25AndMinHashFunctions(t.schema.Functions, []int64{queryInfo.GetQueryFieldId()}) {
 		ctx, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "Proxy-Search-call-function-udf")
 		defer sp.End()
 		exec, err := embedding.NewFunctionExecutor(t.schema.CollectionSchema, nil, &models.ModelExtraInfo{ClusterID: paramtable.Get().CommonCfg.ClusterPrefix.GetValue(), DBName: t.request.GetDbName()})
@@ -1377,12 +1465,6 @@ func (t *SearchTask) retainRerankDynamicFields(plan *planpb.PlanNode) {
 	plan.DynamicFields = fields.Collect()
 }
 
-func (t *SearchTask) skipRequeryByNamespacePartitionMode() bool {
-	return t.schema != nil &&
-		t.schema.CollectionSchema != nil &&
-		NamespacePartitionModeEnabled(t.schema.CollectionSchema)
-}
-
 // convertPlaceholderIfNeeded converts fp32 vectors to fp16/bf16 if the target field uses lower precision.
 // Returns converted bytes and the original placeholder type (before any conversion).
 func (t *SearchTask) convertPlaceholderIfNeeded(phgBytes []byte, fieldID int64) ([]byte, commonpb.PlaceholderType, error) {
@@ -1398,6 +1480,7 @@ func (t *SearchTask) tryGeneratePlan(
 	dsl string,
 	exprTemplateValues map[string]*schemapb.TemplateValue,
 	membershipBudget *planparserv2.MembershipPreflightBudget,
+	functionScore *schemapb.FunctionScore,
 	functionRerank bool,
 ) (*planpb.PlanNode, *planpb.QueryInfo, int64, bool, []OrderByField, internalpb.SearchType, error) {
 	annsFieldName, err := funcutil.GetAttrByKeyFromRepeatedKV(AnnsFieldKey, params)
@@ -1452,7 +1535,7 @@ func (t *SearchTask) tryGeneratePlan(
 	}
 
 	start := time.Now()
-	plan, planErr := planparserv2.CreateSearchPlanArgs(t.schema.SchemaHelper, dsl, annsFieldName, searchInfo.planInfo, exprTemplateValues, t.request.GetFunctionScore(), visitorArgs)
+	plan, planErr := planparserv2.CreateSearchPlanArgs(t.schema.SchemaHelper, dsl, annsFieldName, searchInfo.planInfo, exprTemplateValues, functionScore, visitorArgs)
 	if planErr != nil {
 		mlog.Warn(t.ctx, "failed to create query plan", mlog.Err(planErr),
 			mlog.Int("dsl_bytes", len(dsl)),
@@ -1470,23 +1553,6 @@ func (t *SearchTask) tryGeneratePlan(
 }
 
 func (t *SearchTask) tryParsePartitionIDsFromPlan(plan *planpb.PlanNode) ([]int64, error) {
-	if NamespacePartitionKeyMode(t.schema.CollectionSchema) && t.request.Namespace != nil {
-		hashedPartitionNames, err := AssignNamespacePartitionKey(t.ctx, t.GetMetaCache(), t.request.GetDbName(), t.collectionName, t.schema.CollectionSchema, t.request.Namespace)
-		if err != nil {
-			mlog.Warn(t.ctx, "failed to assign namespace partition key", mlog.Err(err))
-			return nil, err
-		}
-		if len(hashedPartitionNames) > 0 {
-			PartitionIDs, err2 := GetPartitionIDs(t.ctx, t.GetMetaCache(), t.request.GetDbName(), t.collectionName, hashedPartitionNames)
-			if err2 != nil {
-				mlog.Warn(t.ctx, "failed to get namespace partition ids", mlog.Err(err2))
-				return nil, err2
-			}
-			return PartitionIDs, nil
-		}
-		return nil, nil
-	}
-
 	expr, err := exprutil.ParseExprFromPlan(plan)
 	if err != nil {
 		mlog.Warn(t.ctx, "failed to parse expr", mlog.Err(err))
@@ -1530,38 +1596,13 @@ func (t *SearchTask) Execute(ctx context.Context) error {
 			mlog.Int64s("partitionIDs", t.GetPartitionIDs()))
 		return nil
 	}
-	// Built once, ahead of the namespace fast path below, so that the fast
-	// path derives its single-channel workload from the same value Execute
-	// would fan out -- every collection-level field, the resource-group scope
-	// included, reaches both paths or neither.
 	workload := shardclient.CollectionWorkLoad{
 		Db:             t.request.GetDbName(),
 		CollectionID:   t.CollectionID,
 		CollectionName: t.collectionName,
 		Nq:             t.Nq,
 		Exec:           t.searchShard,
-	}
-	if NamespacePartitionKeyModeEnabled(t.schema.CollectionSchema) && t.request.Namespace != nil {
-		channelNames, err := t.chMgr.GetVChannels(t.CollectionID)
-		if err != nil {
-			log.Warn(ctx, "get vChannels failed", mlog.Int64("collectionID", t.CollectionID), mlog.Err(err))
-			return err
-		}
-		channelName, ok, err := NamespaceShardingChannel(t.schema.CollectionSchema, t.request.Namespace, channelNames)
-		if err != nil {
-			return err
-		}
-		if ok {
-			if err := t.lb.ExecuteWithRetry(ctx, workload.ForChannel(channelName, preferredNodeFromConcurrentMap(t.queryChannelsNode, channelName))); err != nil {
-				log.Warn(ctx, "search execute failed", mlog.Err(err))
-				return errors.Wrap(err, "failed to search")
-			}
-
-			log.Debug(ctx, "Search Execute done.",
-				mlog.Int64("collection", t.GetCollectionID()),
-				mlog.Int64s("partitionIDs", t.GetPartitionIDs()))
-			return nil
-		}
+		ReadOnly:       true,
 	}
 	err := t.lb.Execute(ctx, workload)
 	if err != nil {
@@ -2248,11 +2289,23 @@ func (t *SearchTask) PostExecute(ctx context.Context) error {
 	t.result.Results.PrimaryFieldName = primaryFieldSchema.GetName()
 	if t.isIterator && len(t.queryInfos) == 1 && t.queryInfos[0] != nil {
 		if iterInfo := t.queryInfos[0].GetSearchIteratorV2Info(); iterInfo != nil {
+			bound := getLastBound(t.result, iterInfo.LastBound, metricType)
+			hasPK, pkBytes, elemIdx := lastPageCursorState(t.result.Results)
 			t.result.Results.SearchIteratorV2Results = &schemapb.SearchIteratorV2Results{
 				Token:     iterInfo.GetToken(),
-				LastBound: getLastBound(t.result, iterInfo.LastBound, metricType),
+				LastBound: bound,
+				Cursor: encodeSearchIterCursor(
+					bound,
+					primaryFieldSchema.GetDataType(),
+					hasPK,
+					pkBytes,
+					elemIdx,
+				),
 			}
 		}
+	}
+	if t.isIterator && !t.GetIsAdvanced() && len(t.queryInfos) > 0 && t.queryInfos[0] != nil {
+		roundSearchScores(t.result.GetResults(), t.queryInfos[0].GetRoundDecimal())
 	}
 
 	fieldsData := t.result.GetResults().GetFieldsData()

@@ -95,7 +95,6 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 	C.SegcoreSetMaxGroupByGroups(cMaxGroupByGroups)
 
 	SyncPreferFieldDataWhenIndexHasRawData(ctx, paramtable.Get())
-	SyncEnableGrowingSourceFlush(ctx, paramtable.Get())
 
 	cKnowhereThreadPoolSize := C.uint32_t(paramtable.Get().QueryNodeCfg.KnowhereThreadPoolSize.GetAsUint32())
 	C.SegcoreSetKnowhereSearchThreadPoolNum(cKnowhereThreadPoolSize)
@@ -169,12 +168,21 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 	cEnableConfigParamTypeCheck := C.bool(paramtable.Get().CommonCfg.EnableConfigParamTypeCheck.GetAsBool())
 	C.SetDefaultConfigParamTypeCheck(cEnableConfigParamTypeCheck)
 
-	cExprResCacheEnabled := C.bool(paramtable.Get().QueryNodeCfg.ExprResCacheEnabled.GetAsBool())
-	C.SetExprResCacheEnable(cExprResCacheEnabled)
-
 	if paramtable.Get().QueryNodeCfg.ExprResCacheEnabled.GetAsBool() {
+		// SetExprResCacheConfig enables the cache after successful setup.
 		UpdateExprResCacheConfig()
+	} else {
+		UpdateExprResCacheEnable(false)
 	}
+	if err := registerExprCacheFlightConfig(ctx, paramtable.Get(), applyExprCacheFlightConfig); err != nil {
+		return err
+	}
+
+	useSequenceQueue := paramtable.Get().QueryNodeCfg.LoadSequenceQueueEnabled.GetAsBool()
+	C.SetLoadSequenceQueueEnabled(C.bool(useSequenceQueue))
+	registerQueryNodeLoadSchedulingWeights(paramtable.Get(), updateLoadSchedulingWeights)
+	mlog.Info(ctx, "Load CPU queue configured (restart required)",
+		mlog.Bool("useSequenceQueue", useSequenceQueue))
 
 	cLoadFieldDataCellTargetSizeBytes := C.int64_t(paramtable.Get().QueryNodeCfg.LoadFieldDataCellTargetSizeBytes.GetAsInt64())
 	C.SetLoadFieldDataCellTargetSizeBytes(cLoadFieldDataCellTargetSizeBytes)
@@ -252,11 +260,6 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 		return err
 	}
 
-	err = InitScanPinPolicy(paramtable.Get())
-	if err != nil {
-		return err
-	}
-
 	InitTraceConfig(paramtable.Get())
 	C.InitExecExpressionFunctionFactory()
 
@@ -275,18 +278,5 @@ func SyncPreferFieldDataWhenIndexHasRawData(ctx context.Context, params *paramta
 	if v {
 		mlog.Info(ctx, "preferFieldDataWhenIndexHasRawData=true: sealed retrieve will read field data instead of index raw data; "+
 			"both will stay resident in memory, increasing the memory footprint for fields whose index also holds raw data")
-	}
-}
-
-// SyncEnableGrowingSourceFlush pushes the effective growing-source flush switch
-// into segcore so growing segments only retain raw chunks when the Go flush path
-// may later persist them through StorageV3 FlushGrowingSegmentData.
-func SyncEnableGrowingSourceFlush(ctx context.Context, params *paramtable.ComponentParam) {
-	storageV3Enabled := params.CommonCfg.UseLoonFFI.GetAsBool()
-	v := storageV3Enabled && params.CommonCfg.EnableGrowingSourceFlush.GetAsBool()
-	C.SegcoreSetStorageV3Enabled(C.bool(storageV3Enabled))
-	C.SegcoreSetEnableGrowingSourceFlush(C.bool(v))
-	if v {
-		mlog.Info(ctx, "enableGrowingSourceFlush=true: growing segments retain raw field chunks for StorageV3 growing-source flush")
 	}
 }

@@ -38,6 +38,9 @@ class VecIndexConfig {
                    const SegmentType& segment_type,
                    const bool is_sparse);
 
+    static int64_t
+    GetMinBuildRows(const SegcoreConfig& config) noexcept;
+
     int64_t
     GetBuildThreshold() const noexcept;
 

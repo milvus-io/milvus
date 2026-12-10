@@ -10,6 +10,7 @@ import pytest
 from base.client_v2_pyudf_base import PyUDFClientBase
 from common import common_func as cf
 from common.common_type import CaseLabel, CheckTasks
+from common.minio_comm import file_resource_path
 from google.protobuf.message import DecodeError
 from pymilvus import (
     AnnSearchRequest,
@@ -67,7 +68,7 @@ class TestMilvusClientPyUDF(PyUDFClientBase):
         package_name = cf.gen_unique_str("pyudf_e2e").lower()
         resource_name = cf.gen_unique_str("pyudf_resource")
         collection_name = cf.gen_unique_str(prefix)
-        remote_path = f"pyudf/{resource_name}.whl"
+        remote_path = file_resource_path(f"pyudf/{resource_name}.whl")
         wheel_path = self._build_wheel(tmp_path, package_name)
         minio_client = Minio(
             f"{minio_host}:9000",
@@ -199,7 +200,7 @@ class TestMilvusClientPyUDF(PyUDFClientBase):
         package_name = cf.gen_unique_str("pyudf_failure_e2e").lower()
         resource_name = cf.gen_unique_str("pyudf_failure_resource")
         collection_name = cf.gen_unique_str(prefix)
-        remote_path = f"pyudf/{resource_name}.whl"
+        remote_path = file_resource_path(f"pyudf/{resource_name}.whl")
         failure_message = "intentional user PyUDF failure"
         wheel_path = self._build_wheel(
             tmp_path,
@@ -524,7 +525,7 @@ def create_udf(context):
         package_name = cf.gen_unique_str("pyudf_decay_e2e").lower()
         resource_name = cf.gen_unique_str("pyudf_decay_resource")
         collection_name = cf.gen_unique_str(prefix)
-        remote_path = f"pyudf/{resource_name}.whl"
+        remote_path = file_resource_path(f"pyudf/{resource_name}.whl")
         wheel_path = self._build_wheel(tmp_path, package_name)
         minio_client = Minio(
             f"{minio_host}:9000",
@@ -674,12 +675,12 @@ def create_udf(context):
         resources = [
             (
                 first_resource,
-                f"pyudf/{first_resource}.whl",
+                file_resource_path(f"pyudf/{first_resource}.whl"),
                 self._build_wheel(tmp_path, first_package),
             ),
             (
                 second_resource,
-                f"pyudf/{second_resource}.whl",
+                file_resource_path(f"pyudf/{second_resource}.whl"),
                 self._build_wheel(tmp_path, second_package),
             ),
         ]
@@ -841,12 +842,12 @@ def create_udf(context):
         resources = [
             (
                 removed_resource,
-                f"pyudf/{removed_resource}.whl",
+                file_resource_path(f"pyudf/{removed_resource}.whl"),
                 self._build_wheel(tmp_path, removed_package),
             ),
             (
                 retained_resource,
-                f"pyudf/{retained_resource}.whl",
+                file_resource_path(f"pyudf/{retained_resource}.whl"),
                 self._build_wheel(tmp_path, retained_package),
             ),
         ]
@@ -1271,7 +1272,6 @@ def create_udf(context):
             segments = client.list_loaded_segments(name)
             assert segments and all(s.state == SegmentState.Sealed for s in segments), segments
             assert sum(s.num_rows for s in segments) == 1, segments
-            persistent_ids = {s.segment_id for s in client.list_persistent_segments(name)}
             chain = self._pyudf_chain(resource)
             control = self._search_with_synced_resource(client, name, chain)
             assert [h["id"] for h in control[0]] == [1]
@@ -1285,7 +1285,6 @@ def create_udf(context):
             assert [h["id"] for h in control[0]] == [2, 1]
             assert [h["distance"] for h in control[0]] == pytest.approx([40, 20])
             assert [self._hit_field(h, "ts") for h in control[0]] == [20, 10]
-            assert {s.segment_id for s in client.list_persistent_segments(name)} == persistent_ids
             plain, _ = self.search(
                 client,
                 name,
@@ -1300,6 +1299,8 @@ def create_udf(context):
             # Scalar-only output preserves the reduction path that loses PK metadata.
             empty = self._search_with_synced_resource(client, name, chain, filter="ts % 10 == 1")
             assert len(empty) == 1 and len(empty[0]) == 0
+            sealed = self._search_with_synced_resource(client, name, chain, ignore_growing=True)
+            assert [h["id"] for h in sealed[0]] == [1]
 
     @pytest.mark.tags(CaseLabel.L1)
     @pytest.mark.parametrize("output", ["$id", "$group_size"], ids=["id", "group_size"])

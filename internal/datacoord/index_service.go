@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"sort"
 	"strings"
 
 	"github.com/cockroachdb/errors"
@@ -45,8 +46,8 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -58,22 +59,6 @@ func (s *Server) serverID() int64 {
 	}
 	// return 0 if no session exist, only for UT
 	return 0
-}
-
-func (s *Server) defaultIndexNameByID(schema *schemapb.CollectionSchema, fieldID int64) (string, error) {
-	for _, field := range schema.GetFields() {
-		if field.FieldID == fieldID {
-			return field.Name, nil
-		}
-	}
-	for _, structField := range schema.GetStructArrayFields() {
-		for _, subField := range structField.GetFields() {
-			if subField.FieldID == fieldID {
-				return subField.Name, nil
-			}
-		}
-	}
-	return "", nil
 }
 
 func (s *Server) getSchema(ctx context.Context, collID int64) (*schemapb.CollectionSchema, error) {
@@ -95,15 +80,6 @@ func FieldExists(schema *schemapb.CollectionSchema, fieldID int64) bool {
 			if f.FieldID == fieldID {
 				return true
 			}
-		}
-	}
-	return false
-}
-
-func isJSONField(schema *schemapb.CollectionSchema, fieldID int64) bool {
-	for _, f := range schema.Fields {
-		if f.FieldID == fieldID {
-			return typeutil.IsJSONType(f.DataType)
 		}
 	}
 	return false
@@ -165,11 +141,22 @@ func (s *Server) CreateIndex(ctx context.Context, req *indexpb.CreateIndexReques
 	}
 	schema := coll.Schema
 
-	if !FieldExists(schema, req.GetFieldID()) {
+	field := typeutil.GetField(schema, req.GetFieldID())
+	if field == nil {
 		return merr.Status(merr.WrapErrFieldNotFound(req.GetFieldID())), nil
 	}
+	fieldType := field.GetDataType()
+	isVector := typeutil.IsVectorType(fieldType)
 
-	if err := index.CheckOrdinaryArraySortIndex(typeutil.GetField(schema, req.GetFieldID()), common.GetIndexType(req.GetIndexParams()), s.indexEngineVersionManager); err != nil {
+	if indexType := common.GetIndexType(req.GetIndexParams()); indexType != "" {
+		if _, err := indexparamcheck.GetIndexCheckerMgrInstance().GetChecker(indexType); err != nil {
+			mlog.Warn(ctx, "invalid index type in CreateIndex", mlog.String("indexType", indexType), mlog.Err(err))
+			metrics.IndexRequestCounter.WithLabelValues(metrics.FailLabel).Inc()
+			return merr.Status(err), nil
+		}
+	}
+
+	if err := index.CheckOrdinaryArraySortIndex(field, common.GetIndexType(req.GetIndexParams()), s.indexEngineVersionManager); err != nil {
 		if !req.GetIsAutoIndex() {
 			return merr.Status(err), nil
 		}
@@ -179,7 +166,7 @@ func (s *Server) CreateIndex(ctx context.Context, req *indexpb.CreateIndexReques
 		setIndexParam(req.GetIndexParams(), common.IndexTypeKey, indexparamcheck.IndexINVERTED)
 	}
 
-	isJSON := isJSONField(schema, req.GetFieldID())
+	isJSON := typeutil.IsJSONType(fieldType)
 	if isJSON {
 		// check json_path and json_cast_type exist
 		jsonPath, err := index.GetIndexParam(req.GetIndexParams(), common.JSONPathKey)
@@ -230,8 +217,7 @@ func (s *Server) CreateIndex(ctx context.Context, req *indexpb.CreateIndexReques
 						mlog.String("requestedType", indexType),
 						mlog.Int32("resolvedVersion", resolved),
 						mlog.Int32("requiredVersion", required))
-					setIndexParam(req.GetIndexParams(), common.IndexTypeKey,
-						indexparamcheck.IndexINVERTED)
+					setIndexParam(req.GetIndexParams(), common.IndexTypeKey, indexparamcheck.IndexINVERTED)
 				} else {
 					err := merr.WrapErrParameterInvalidMsg(
 						"JSON path index with %s requires scalar index engine version >= %d, current resolved version: %d",
@@ -254,87 +240,18 @@ func (s *Server) CreateIndex(ctx context.Context, req *indexpb.CreateIndexReques
 		}
 	}
 
-	if req.GetIndexName() == "" {
-		indexes := s.indexMeta.GetFieldIndexes(req.GetCollectionID(), req.GetFieldID(), req.GetIndexName())
-		fieldName, err := s.defaultIndexNameByID(schema, req.GetFieldID())
-		if err != nil {
-			mlog.Warn(ctx, "get field name from schema failed", mlog.Int64("fieldID", req.GetFieldID()))
-			return merr.Status(err), nil
-		}
-		defaultIndexName := fieldName
-		if isJSON {
-			// ignore error, because it's already checked in getIndexParam before
-			jsonPath, _ := index.GetIndexParam(req.GetIndexParams(), common.JSONPathKey)
-			// filter indexes by json path, the length of indexes should not be larger than 1
-			// this is guaranteed by CanCreateIndex
-			indexes = lo.Filter(indexes, func(idx *model.Index, i int) bool {
-				path, _ := index.GetIndexParam(idx.IndexParams, common.JSONPathKey)
-				return path == jsonPath
-			})
-
-			defaultIndexName += jsonPath
-		}
-		if len(indexes) == 0 {
-			req.IndexName = defaultIndexName
-		} else if len(indexes) == 1 {
-			req.IndexName = indexes[0].IndexName
-		}
+	if req.GetPreserveIndexId() && req.GetIndexId() <= 0 {
+		mlog.Warn(ctx, "invalid index ID provided for preserve",
+			mlog.Int64("indexID", req.GetIndexId()))
+		metrics.IndexRequestCounter.WithLabelValues(metrics.FailLabel).Inc()
+		return merr.Status(merr.WrapErrParameterInvalidMsg("index_id must be positive when preserve_index_id is true")), nil
 	}
 
-	// Allocate or use provided index ID
-	var indexID int64
-	if req.GetPreserveIndexId() {
-		// For snapshot restore: use provided index ID instead of allocating a new one
-		indexID = req.GetIndexId()
-		if indexID <= 0 {
-			mlog.Warn(ctx, "invalid index ID provided for preserve",
-				mlog.Int64("indexID", indexID))
-			metrics.IndexRequestCounter.WithLabelValues(metrics.FailLabel).Inc()
-			return merr.Status(merr.WrapErrParameterInvalidMsg("index_id must be positive when preserve_index_id is true")), nil
-		}
-		mlog.Info(ctx, "using preserved index ID for snapshot restore",
-			mlog.Int64("indexID", indexID))
-	} else {
-		// Normal path: allocate new index ID
-		var err error
-		_, err = s.allocator.AllocID(ctx)
-		if err != nil {
-			mlog.Warn(ctx, "failed to alloc indexID", mlog.Err(err))
-			metrics.IndexRequestCounter.WithLabelValues(metrics.FailLabel).Inc()
-			return merr.Status(err), nil
-		}
-
-		indexID, err = s.indexMeta.CanCreateIndex(req, isJSON)
-		if err != nil {
-			if errors.Is(err, index.ErrIndexOperationIgnored) {
-				mlog.Info(ctx, "index already exists",
-					mlog.Int64("collectionID", req.GetCollectionID()),
-					mlog.Int64("fieldID", req.GetFieldID()),
-					mlog.String("indexName", req.GetIndexName()))
-				metrics.IndexRequestCounter.WithLabelValues(metrics.SuccessLabel).Inc()
-				return merr.Success(), nil
-			}
-			mlog.Error(ctx, "Check CanCreateIndex fail", mlog.Err(err))
-			metrics.IndexRequestCounter.WithLabelValues(metrics.FailLabel).Inc()
-			return merr.Status(err), nil
-		}
-	}
-	if indexID == 0 {
-		if indexID, err = s.allocator.AllocID(ctx); err != nil {
-			mlog.Warn(ctx, "failed to alloc indexID", mlog.Err(err))
-			metrics.IndexRequestCounter.WithLabelValues(metrics.FailLabel).Inc()
-			return merr.Status(err), nil
-		}
-	}
-
-	// exclude the mmap.enable param, because it will be conflicted with the index's mmap.enable param
-	typeParams := index.DeleteParams(req.GetTypeParams(), []string{common.MmapEnabledKey})
-	// exclude the warmup policy param also, similar to mmap.enable param
-	typeParams = index.DeleteParams(typeParams, []string{common.WarmupKey})
+	// Exclude mmap.enabled and warmup from field typeParams because they conflict with index-level params.
+	typeParams := index.DeleteParams(req.GetTypeParams(), []string{common.MmapEnabledKey, common.WarmupKey})
 	idx := &model.Index{
 		CollectionID:    req.GetCollectionID(),
 		FieldID:         req.GetFieldID(),
-		IndexID:         indexID,
 		IndexName:       req.GetIndexName(),
 		TypeParams:      typeParams,
 		IndexParams:     req.GetIndexParams(),
@@ -342,10 +259,59 @@ func (s *Server) CreateIndex(ctx context.Context, req *indexpb.CreateIndexReques
 		IsAutoIndex:     req.GetIsAutoIndex(),
 		UserIndexParams: req.GetUserIndexParams(),
 	}
-	// Validate the index params.
-	if err := indexparamcheck.ValidateIndexParams(idx); err != nil {
-		return nil, err
+	// Validate index params before planning so idempotent retries cannot silently drop invalid params.
+	if err := indexparamcheck.ValidateIndexParams(idx, isVector); err != nil {
+		mlog.Warn(ctx, "invalid index params in CreateIndex", mlog.Err(err))
+		metrics.IndexRequestCounter.WithLabelValues(metrics.FailLabel).Inc()
+		return merr.Status(err), nil
 	}
+
+	defaultBaseName := field.GetName()
+	if isJSON {
+		jsonPath, _ := index.GetIndexParam(req.GetIndexParams(), common.JSONPathKey)
+		defaultBaseName += jsonPath
+	}
+
+	_, resolvedName, err := s.indexMeta.PlanCreateIndex(ctx, req, defaultBaseName, isVector, isJSON)
+	if err != nil {
+		if errors.Is(err, index.ErrIndexOperationIgnored) {
+			mlog.Info(ctx, "index already exists",
+				mlog.FieldCollectionID(req.GetCollectionID()),
+				mlog.FieldFieldID(req.GetFieldID()),
+				mlog.String("indexName", resolvedName))
+			metrics.IndexRequestCounter.WithLabelValues(metrics.SuccessLabel).Inc()
+			status := merr.Success()
+			if isJSON && indexparams.IsJSONFlatIndex(schemapb.DataType_JSON, req.GetIndexParams()) {
+				status.Reason = indexparams.JSONFlatIndexDeprecationReason
+			}
+			return status, nil
+		}
+		mlog.Warn(ctx, "plan create index failed",
+			mlog.FieldCollectionID(req.GetCollectionID()),
+			mlog.FieldFieldID(req.GetFieldID()),
+			mlog.String("indexName", req.GetIndexName()),
+			mlog.Err(err))
+		metrics.IndexRequestCounter.WithLabelValues(metrics.FailLabel).Inc()
+		return merr.Status(err), nil
+	}
+	req.IndexName = resolvedName
+	idx.IndexName = resolvedName
+
+	// Allocate or use provided index ID
+	var indexID int64
+	if req.GetPreserveIndexId() {
+		// For snapshot restore: use provided index ID instead of allocating a new one
+		indexID = req.GetIndexId()
+		mlog.Info(ctx, "using preserved index ID for snapshot restore",
+			mlog.Int64("indexID", indexID))
+	} else {
+		if indexID, err = s.allocator.AllocID(ctx); err != nil {
+			mlog.Warn(ctx, "failed to alloc indexID", mlog.Err(err))
+			metrics.IndexRequestCounter.WithLabelValues(metrics.FailLabel).Inc()
+			return merr.Status(err), nil
+		}
+	}
+	idx.IndexID = indexID
 
 	if _, err = broadcaster.Broadcast(ctx, message.NewCreateIndexMessageBuilderV2().
 		WithHeader(&message.CreateIndexMessageHeader{
@@ -369,12 +335,21 @@ func (s *Server) CreateIndex(ctx context.Context, req *indexpb.CreateIndexReques
 		mlog.String("IndexName", idx.IndexName), mlog.Int64("fieldID", idx.FieldID),
 		mlog.Int64("IndexID", idx.IndexID))
 	metrics.IndexRequestCounter.WithLabelValues(metrics.SuccessLabel).Inc()
-	return merr.Success(), nil
+	status := merr.Success()
+	if isJSON && indexparams.IsJSONFlatIndex(schemapb.DataType_JSON, req.GetIndexParams()) {
+		status.Reason = indexparams.JSONFlatIndexDeprecationReason
+	}
+	return status, nil
 }
 
 func UpdateParams(idx *model.Index, from []*commonpb.KeyValuePair, updates []*commonpb.KeyValuePair) []*commonpb.KeyValuePair {
-	params := make(map[string]string)
-	for _, param := range from {
+	updateKeys := make([]string, 0, len(updates))
+	for _, param := range updates {
+		updateKeys = append(updateKeys, param.GetKey())
+	}
+	cleaned := index.DeleteParams(from, updateKeys)
+	params := make(map[string]string, len(cleaned)+len(updates))
+	for _, param := range cleaned {
 		params[param.GetKey()] = param.GetValue()
 	}
 
@@ -452,13 +427,13 @@ func (s *Server) AlterIndex(ctx context.Context, req *indexpb.AlterIndexRequest)
 		c := *idx
 		idx = &c
 		indexes[i] = idx
+		fieldSchema, err := schemaHelper.GetFieldFromID(idx.FieldID)
+		if err != nil {
+			mlog.Warn(ctx, "failed to get field schema", mlog.Err(err))
+			return merr.Status(err), nil
+		}
+		isVecIndex := typeutil.IsVectorType(fieldSchema.DataType)
 		if len(req.GetParams()) > 0 {
-			fieldSchema, err := schemaHelper.GetFieldFromID(idx.FieldID)
-			if err != nil {
-				mlog.Warn(context.TODO(), "failed to get field schema", mlog.Err(err))
-				return merr.Status(err), nil
-			}
-			isVecIndex := typeutil.IsVectorType(fieldSchema.DataType)
 			err = common.ValidateAutoIndexMmapConfig(Params.AutoIndexConfig.Enable.GetAsBool(), isVecIndex, reqIndexParamMap)
 			if err != nil {
 				mlog.Warn(context.TODO(), "failed to validate auto index mmap config", mlog.Err(err))
@@ -500,7 +475,7 @@ func (s *Server) AlterIndex(ctx context.Context, req *indexpb.AlterIndexRequest)
 			sortParamsByKey(idx.UserIndexParams, idx.IndexParams)
 		}
 
-		if err := indexparamcheck.ValidateIndexParams(idx); err != nil {
+		if err := indexparamcheck.ValidateIndexParams(idx, isVecIndex); err != nil {
 			return merr.Status(err), nil
 		}
 	}
@@ -902,6 +877,20 @@ func newIndexCoverageChecker(indexID int64, segments map[int64]*indexStats) func
 // ancestry is served by the query frontier with finished indexes for this index.
 // Row counts retain their current collection-wide perspective.
 func (s *Server) completeIndexInfo(indexInfo *indexpb.IndexInfo, idx *model.Index, segments map[int64]*indexStats, realTime bool, ts Timestamp) {
+	if indexparams.IsJSONFlatIndex(schemapb.DataType_JSON, idx.IndexParams) && s.meta != nil && s.indexMeta != nil && s.indexMeta.JSONFlatIndexFilter(idx.CollectionID)(idx) {
+		var totalRows int64
+		for _, segment := range segments {
+			if segment.state == commonpb.SegmentState_Flushed || segment.state == commonpb.SegmentState_Flushing {
+				totalRows += segment.numRows
+			}
+		}
+		indexInfo.TotalRows = totalRows
+		indexInfo.IndexedRows = totalRows
+		indexInfo.PendingIndexRows = 0
+		indexInfo.State = commonpb.IndexState_Finished
+		indexInfo.IndexStateFailReason = ""
+		return
+	}
 	var (
 		cntNone          = 0
 		cntUnissued      = 0
@@ -1120,6 +1109,13 @@ func (s *Server) DescribeIndex(ctx context.Context, req *indexpb.DescribeIndexRe
 		s.completeIndexInfo(indexInfo, idx, segments, false, createTs)
 		indexInfos = append(indexInfos, indexInfo)
 	}
+	// Sort deterministically by (fieldID, indexID) since the index map iterates in random order.
+	sort.Slice(indexInfos, func(i, j int) bool {
+		if indexInfos[i].GetFieldID() != indexInfos[j].GetFieldID() {
+			return indexInfos[i].GetFieldID() < indexInfos[j].GetFieldID()
+		}
+		return indexInfos[i].GetIndexID() < indexInfos[j].GetIndexID()
+	})
 	return &indexpb.DescribeIndexResponse{
 		Status:     merr.Success(),
 		IndexInfos: indexInfos,
@@ -1229,6 +1225,11 @@ func (s *Server) DropIndex(ctx context.Context, req *indexpb.DropIndexRequest) (
 		mlog.Info(ctx, fmt.Sprintf("there is no index on collection: %d with the index name: %s", req.CollectionID, req.IndexName))
 		return merr.Success(), nil
 	}
+	if !req.GetDropAll() && len(indexes) > 1 {
+		mlog.Warn(ctx, msgAmbiguousIndexName())
+		err := merr.WrapErrIndexDuplicate(req.GetIndexName())
+		return merr.Status(err), nil
+	}
 	// we do not support drop vector index on loaded collection
 	loaded, err := isCollectionLoaded(ctx, s.mixCoord, req.GetCollectionID())
 	if err != nil {
@@ -1257,12 +1258,6 @@ func (s *Server) DropIndex(ctx context.Context, req *indexpb.DropIndexRequest) (
 				return merr.Status(merr.WrapErrParameterInvalidMsg("vector index cannot be dropped on loaded collection: %d", req.GetCollectionID())), nil
 			}
 		}
-	}
-
-	if !req.GetDropAll() && len(indexes) > 1 {
-		mlog.Warn(ctx, msgAmbiguousIndexName())
-		err := merr.WrapErrIndexDuplicate(req.GetIndexName())
-		return merr.Status(err), nil
 	}
 	indexIDs := make([]UniqueID, 0)
 	for _, idx := range indexes {
@@ -1301,41 +1296,34 @@ func (s *Server) GetIndexInfos(ctx context.Context, req *indexpb.GetIndexInfoReq
 	}
 
 	segmentIDs := lo.Uniq(req.GetSegmentIDs())
-	segmentsIndexes := s.indexMeta.GetSegmentsIndexTasks(req.GetCollectionID(), segmentIDs)
+	indexes, segmentsIndexes, segments := s.captureLoadIndexSnapshot(ctx, req.GetCollectionID(), segmentIDs)
+	definitions := lo.SliceToMap(packQueryViewCollectionIndexInfos(indexes), func(index *indexpb.IndexInfo) (int64, *indexpb.IndexInfo) {
+		return index.GetIndexID(), index
+	})
 	pinned := make([]*datapb.SegmentInfo, len(segmentIDs))
-	if s.indexMeta.UsesSegmentSummaries() {
-		live := typeutil.NewUniqueSet()
-		for _, index := range s.indexMeta.GetIndexesForCollection(req.GetCollectionID(), "") {
-			live.Insert(index.IndexID)
-		}
-		resolved := make([]map[int64]*model.SegmentIndex, len(segmentIDs))
-		group, readCtx := errgroup.WithContext(ctx)
-		group.SetLimit(meta.SegmentIndexManifestReadConcurrency())
-		for i, segID := range segmentIDs {
-			group.Go(func() error {
-				if err := readCtx.Err(); err != nil {
-					return err
-				}
-				segment := s.meta.GetSegment(readCtx, segID)
-				if segment == nil || segment.GetCollectionID() != req.GetCollectionID() {
-					return nil
-				}
-				pinned[i] = segment.SegmentInfo
-				var err error
-				resolved[i], err = s.meta.ResolveSegmentIndexes(readCtx, pinned[i], segmentsIndexes[segID], func(id int64) bool { return live.Contain(id) })
+	resolved := make([]map[int64]*model.SegmentIndex, len(segmentIDs))
+	group, readCtx := errgroup.WithContext(ctx)
+	group.SetLimit(meta.SegmentIndexManifestReadConcurrency())
+	for i, segID := range segmentIDs {
+		group.Go(func() error {
+			if err := readCtx.Err(); err != nil {
 				return err
-			})
-		}
-		if err := group.Wait(); err != nil {
-			return &indexpb.GetIndexInfoResponse{Status: merr.Status(err)}, nil
-		}
-		for i, segID := range segmentIDs {
-			segmentsIndexes[segID] = resolved[i]
-		}
+			}
+			segment := segments[segID]
+			if segment == nil || segment.GetCollectionID() != req.GetCollectionID() {
+				return nil
+			}
+			pinned[i] = segment.SegmentInfo
+			var err error
+			resolved[i], err = s.meta.ResolveSegmentIndexes(readCtx, pinned[i], segmentsIndexes[segID], definitions)
+			return err
+		})
+	}
+	if err := group.Wait(); err != nil {
+		return &indexpb.GetIndexInfoResponse{Status: merr.Status(err)}, nil
 	}
 	for i, segID := range segmentIDs {
-		segIdxes := segmentsIndexes[segID]
-		summarySegment := pinned[i]
+		segIdxes := resolved[i]
 		ret.SegmentInfo[segID] = &indexpb.SegmentInfo{
 			CollectionID: req.GetCollectionID(),
 			SegmentID:    segID,
@@ -1346,28 +1334,12 @@ func (s *Server) GetIndexInfos(ctx context.Context, req *indexpb.GetIndexInfoReq
 			ret.SegmentInfo[segID].EnableIndex = true
 			for _, segIdx := range segIdxes {
 				if segIdx.IndexState == commonpb.IndexState_Finished {
-					segmentInfo := summarySegment
-					if segmentInfo == nil && metautil.IsSegmentRooted(segIdx.IndexStorePathVersion) {
-						if segment := s.meta.GetSegment(ctx, segID); segment != nil {
-							segmentInfo = segment.SegmentInfo
-						}
-					}
-					indexFilePaths, err := meta.SegmentIndexFilePaths(s.meta.ChunkManager.RootPath(), segIdx, segmentInfo)
+					indexFilePaths, err := meta.SegmentIndexFilePaths(s.meta.ChunkManager.RootPath(), segIdx, pinned[i])
 					if err != nil {
 						return &indexpb.GetIndexInfoResponse{Status: merr.Status(err)}, nil
 					}
-					indexParams := segmentIndexParams(s.indexMeta.GetIndexParams(segIdx.CollectionID, segIdx.IndexID),
-						s.indexMeta.GetTypeParams(segIdx.CollectionID, segIdx.IndexID), segIdx.IndexType)
-					definition := &indexpb.IndexInfo{
-						FieldID:   s.indexMeta.GetFieldIDByIndexID(segIdx.CollectionID, segIdx.IndexID),
-						IndexName: s.indexMeta.GetIndexNameByID(segIdx.CollectionID, segIdx.IndexID),
-					}
-					if segIdx.LegacyRowDomain {
-						indexParams = append(indexParams, &commonpb.KeyValuePair{
-							Key:   common.LegacyRowDomainKey,
-							Value: "true",
-						})
-					}
+					definition := definitions[segIdx.IndexID]
+					indexParams := segmentIndexParams(definition.GetIndexParams(), definition.GetTypeParams(), segIdx.IndexType)
 					info := indexFilePathInfo(segID, segIdx, definition, indexParams)
 					info.IndexFilePaths = indexFilePaths
 					ret.SegmentInfo[segID].IndexInfos = append(ret.SegmentInfo[segID].IndexInfos, info)
@@ -1422,6 +1394,11 @@ func indexFilePathInfo(segmentID int64, record *model.SegmentIndex, definition *
 			break
 		}
 	}
+	if record.LegacyRowDomain {
+		params = append(params[:len(params):len(params)], &commonpb.KeyValuePair{
+			Key: common.LegacyRowDomainKey, Value: "true",
+		})
+	}
 	name := definition.GetIndexName()
 	if record.IndexType != "" {
 		name = record.IndexType
@@ -1440,6 +1417,7 @@ func indexFilePathInfo(segmentID int64, record *model.SegmentIndex, definition *
 		NumRows:                   record.NumRows,
 		CurrentIndexVersion:       record.CurrentIndexVersion,
 		CurrentScalarIndexVersion: record.CurrentScalarIndexVersion,
+		EncryptionState:           record.EncryptionState,
 		IndexStorePathVersion:     record.IndexStorePathVersion,
 	}
 }
@@ -1453,7 +1431,7 @@ func (s *Server) ListIndexes(ctx context.Context, req *indexpb.ListIndexesReques
 		}, nil
 	}
 
-	indexes := s.indexMeta.GetIndexesForCollection(req.GetCollectionID(), "")
+	indexes := s.indexMeta.GetPhysicalIndexesForCollection(req.GetCollectionID())
 
 	indexInfos := lo.Map(indexes, func(idx *model.Index, _ int) *indexpb.IndexInfo {
 		return &indexpb.IndexInfo{

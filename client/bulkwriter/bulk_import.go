@@ -50,10 +50,21 @@ type BulkImportOption struct {
 	PartitionName string `json:"partitionName,omitempty"`
 	APIKey        string `json:"-"`
 	// cloud extra params
-	ObjectURL string `json:"objectUrl,omitempty"`
-	ClusterID string `json:"clusterId,omitempty"`
-	AccessKey string `json:"accessKey,omitempty"`
-	SecretKey string `json:"secretKey,omitempty"`
+	ObjectURL  string     `json:"objectUrl,omitempty"` // deprecated, use ObjectUrls instead
+	ObjectUrls [][]string `json:"objectUrls,omitempty"`
+	ClusterID  string     `json:"clusterId,omitempty"`
+	AccessKey  string     `json:"accessKey,omitempty"`
+	SecretKey  string     `json:"secretKey,omitempty"`
+	// db name of the target database
+	DbName string `json:"dbName,omitempty"`
+	// Zilliz Cloud project database params
+	ProjectID string `json:"projectId,omitempty"`
+	RegionID  string `json:"regionId,omitempty"`
+	// token for short-term cloud credentials
+	Token string `json:"token,omitempty"`
+	// Zilliz Cloud volume import source
+	VolumeName string     `json:"volumeName,omitempty"`
+	DataPaths  [][]string `json:"dataPaths,omitempty"`
 
 	// reserved extra options
 	Options map[string]string `json:"options,omitempty"`
@@ -65,6 +76,40 @@ func (opt *BulkImportOption) GetRequest() ([]byte, error) {
 
 func (opt *BulkImportOption) WithPartition(partitionName string) *BulkImportOption {
 	opt.PartitionName = partitionName
+	return opt
+}
+
+// WithDbName sets the target database name.
+func (opt *BulkImportOption) WithDbName(dbName string) *BulkImportOption {
+	opt.DbName = dbName
+	return opt
+}
+
+// WithObjectUrls sets the object URLs that contain the data to import (cloud).
+// A sub-list contains a single object URL.
+func (opt *BulkImportOption) WithObjectUrls(objectUrls ...[]string) *BulkImportOption {
+	opt.ObjectUrls = objectUrls
+	return opt
+}
+
+// WithVolumeSource imports from a Zilliz Cloud volume. dataPaths is a list of
+// paths that contain the data to import; a sub-list contains a single path.
+func (opt *BulkImportOption) WithVolumeSource(volumeName string, dataPaths ...[]string) *BulkImportOption {
+	opt.VolumeName = volumeName
+	opt.DataPaths = dataPaths
+	return opt
+}
+
+// WithProjectDatabase sets the Zilliz Cloud project database routing fields.
+func (opt *BulkImportOption) WithProjectDatabase(projectID, regionID string) *BulkImportOption {
+	opt.ProjectID = projectID
+	opt.RegionID = regionID
+	return opt
+}
+
+// WithToken sets the short-term cloud credential token.
+func (opt *BulkImportOption) WithToken(token string) *BulkImportOption {
+	opt.Token = token
 	return opt
 }
 
@@ -102,6 +147,8 @@ func NewBulkImportOption(uri string,
 }
 
 // NewCloudBulkImportOption returns import option for cloud import API.
+// objectUrls (plural) is preferred; objectURL (singular) is kept for
+// backward compatibility and deprecated.
 func NewCloudBulkImportOption(uri string,
 	collectionName string,
 	apiKey string,
@@ -115,6 +162,27 @@ func NewCloudBulkImportOption(uri string,
 		CollectionName: collectionName,
 		APIKey:         apiKey,
 		ObjectURL:      objectURL,
+		ClusterID:      clusterID,
+		AccessKey:      accessKey,
+		SecretKey:      secretKey,
+	}
+}
+
+// NewCloudBulkImportOptionV2 returns import option for the cloud import API
+// with the plural object URLs form.
+func NewCloudBulkImportOptionV2(uri string,
+	collectionName string,
+	apiKey string,
+	objectUrls [][]string,
+	clusterID string,
+	accessKey string,
+	secretKey string,
+) *BulkImportOption {
+	return &BulkImportOption{
+		URL:            uri,
+		CollectionName: collectionName,
+		APIKey:         apiKey,
+		ObjectUrls:     objectUrls,
 		ClusterID:      clusterID,
 		AccessKey:      accessKey,
 		SecretKey:      secretKey,

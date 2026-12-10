@@ -31,6 +31,7 @@ import (
 	"github.com/milvus-io/milvus/internal/querycoordv2/utils"
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr"
 	"github.com/milvus-io/milvus/pkg/v3/extension"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -111,7 +112,7 @@ func (s *Server) broadcastAlterLoadConfigCollectionV2ForLoadCollection(ctx conte
 	expectedReplicasNumber = completePlacementForOutOfScopeResourceGroups(
 		ctx, req.GetCollectionID(), scopedResourceGroups, expectedReplicasNumber, legacyLoadConfig)
 	alterLoadConfigReq := &job.AlterLoadConfigRequest{
-		Meta:           s.meta,
+		IDAllocator:    s.idAllocator,
 		CollectionInfo: coll,
 		Current:        legacyLoadConfig,
 		Expected: job.ExpectedLoadConfig{
@@ -153,7 +154,7 @@ func (s *Server) broadcastAlterLoadConfigCollectionV2ForLoadCollection(ctx conte
 	if err != nil {
 		return err
 	}
-	recordLoadResourceDemand(requiredByRG)
+	recordLoadResourceDemand(metrics.LoadDemandSourceLoad, requiredByRG)
 	return nil
 }
 
@@ -346,25 +347,7 @@ func (s *Server) getDefaultResourceGroupsAndReplicaNumber(ctx context.Context, r
 }
 
 func (s *Server) getCurrentLoadConfig(ctx context.Context, collectionID int64) job.CurrentLoadConfig {
-	if s.qviewsRuntime != nil {
-		return qviewsCurrentLoadConfig(s.qviewsRuntime.loadConfigStore.GetConfig(collectionID))
-	}
-	partitionList := s.meta.GetPartitionsByCollection(ctx, collectionID)
-	loadedPartitions := make(map[int64]*meta.Partition)
-	for _, partitioin := range partitionList {
-		loadedPartitions[partitioin.PartitionID] = partitioin
-	}
-
-	replicas := s.meta.GetByCollection(ctx, collectionID)
-	loadedReplicas := make(map[int64]*meta.Replica)
-	for _, replica := range replicas {
-		loadedReplicas[replica.GetID()] = replica
-	}
-	return job.CurrentLoadConfig{
-		Collection: s.meta.GetCollection(ctx, collectionID),
-		Partitions: loadedPartitions,
-		Replicas:   loadedReplicas,
-	}
+	return qviewsCurrentLoadConfig(s.qviewsRuntime.loadConfigStore.GetConfig(collectionID))
 }
 
 // qviewsCurrentLoadConfig adapts desired placement to the existing admission

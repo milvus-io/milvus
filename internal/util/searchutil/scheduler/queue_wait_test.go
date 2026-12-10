@@ -8,7 +8,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
+	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -37,8 +39,11 @@ func taskWithTimeout(t *testing.T, now time.Time, timeout time.Duration) Task {
 func TestMaxQueueWait(t *testing.T) {
 	now := time.Now()
 
-	// Off by default: a task waits until it is executed or expires.
+	// By default, a task may spend 15% of its remaining time in the queue.
 	paramtable.Init()
+	assert.Equal(t, 300*time.Millisecond, maxQueueWait(taskWithTimeout(t, now, 2*time.Second), now))
+
+	setQueueWait(t, "0", "1s")
 	assert.Zero(t, maxQueueWait(taskWithTimeout(t, now, 2*time.Second), now))
 
 	setQueueWait(t, "0.1", "1s")
@@ -52,7 +57,10 @@ func TestMaxQueueWait(t *testing.T) {
 	assert.Positive(t, maxQueueWait(taskWithTimeout(t, now, time.Second), now.Add(2*time.Second)))
 }
 
-func TestSchedulerFailsTaskThatWaitedTooLong(t *testing.T) {
+// An admitted task is dropped when it leaves the queue only once it has waited
+// admittedWaitFactor times its limit; one that waited past its limit but not
+// that long still runs.
+func TestSchedulerFailsTaskThatWaitedPastBackstop(t *testing.T) {
 	setQueueWait(t, "0.1", "1s")
 	now := time.Now()
 	s := newScheduler(newFIFOPolicy()).(*scheduler)
@@ -63,12 +71,12 @@ func TestSchedulerFailsTaskThatWaitedTooLong(t *testing.T) {
 		s.handleAddTaskRequest(addTaskReq{task: task, err: errCh}, 0, at)
 		require.NoError(t, <-errCh)
 	}
-	// May wait 200ms and has waited 300ms.
-	late := taskWithTimeout(t, now.Add(-300*time.Millisecond), 2*time.Second)
-	add(late, now.Add(-300*time.Millisecond))
-	// May wait 200ms and has waited 100ms.
-	inTime := taskWithTimeout(t, now.Add(-100*time.Millisecond), 2*time.Second)
-	add(inTime, now.Add(-100*time.Millisecond))
+	// May wait 200ms, is dropped after 800ms and has waited 900ms.
+	late := taskWithTimeout(t, now.Add(-900*time.Millisecond), 2*time.Second)
+	add(late, now.Add(-900*time.Millisecond))
+	// May wait 200ms and has waited 300ms: past its limit, but it was let in.
+	inTime := taskWithTimeout(t, now.Add(-300*time.Millisecond), 2*time.Second)
+	add(inTime, now.Add(-300*time.Millisecond))
 	require.EqualValues(t, 2, s.GetWaitingTaskTotal())
 
 	next, _, execChan := s.setupExecListener(nil, now)
@@ -130,9 +138,13 @@ func TestSchedulerRefusesTaskBehindHeadThatWaitedLong(t *testing.T) {
 	at = now.Add(600 * time.Millisecond)
 	assert.ErrorIs(t, addAt(s, taskWithTimeout(t, at, time.Minute), at), merr.ErrServiceTooManyRequests)
 
-	// The head left for a worker and a task queued later is next: let in
-	// again. Nothing has to be learned back, the judgment is on the task
-	// that waits now.
+	// The head and the task let in at 80ms left for workers: an admitted
+	// task is not dropped for having waited past its limit. The task queued
+	// at 120ms is next, has waited 480ms, and a task with 1s may queue
+	// behind it: let in again. Nothing has to be learned back, the judgment
+	// is on the task that waits now.
+	head, _, _ = s.setupExecListener(nil, at)
+	require.True(t, head.valid())
 	head, _, _ = s.setupExecListener(nil, at)
 	require.True(t, head.valid())
 	assert.NoError(t, addAt(s, taskWithTimeout(t, at, time.Minute), at))
@@ -201,8 +213,11 @@ func TestSchedulerRunsTaskThatArrivesAfterIdleTime(t *testing.T) {
 	}
 }
 
-// A worker can become available after the task passed its dequeue check.
-func TestQueueBudgetCheckedAfterWorkerWait(t *testing.T) {
+// runAfterWorkerWait queues a task with a 20ms queue wait limit behind a
+// worker that stays busy for hold, and reports whether the task ran and how it
+// finished. The worker becomes available after the task passed its dequeue
+// check, so this exercises the check made when a worker picks the task up.
+func runAfterWorkerWait(t *testing.T, hold time.Duration) (bool, error) {
 	setQueueWait(t, "0.1", "20ms")
 	s := newScheduler(newFIFOPolicy()).(*scheduler)
 	s.pool.Release()
@@ -225,17 +240,33 @@ func TestQueueBudgetCheckedAfterWorkerWait(t *testing.T) {
 	queued := newQueuedTask(task, time.Now())
 	require.False(t, queued.overloaded(time.Now()))
 	s.execChan <- queued
-	// Hold the only worker until the task's budget has actually expired.
-	time.Sleep(30 * time.Millisecond)
+	time.Sleep(hold)
 	close(release)
 	_, err := blocker.Await()
 	require.NoError(t, err)
-	require.ErrorIs(t, task.Wait(), merr.ErrServiceTooManyRequests)
-	require.False(t, executed)
+	err = task.Wait()
 	close(s.execChan)
 	s.wg.Wait()
 	s.pool.Release()
 	s.gpuPool.Release()
+	return executed, err
+}
+
+// An admitted task that waited past its limit still runs: load is shed when
+// tasks are queued, and dropping one that was let in would throw away its
+// wait and the work of the other shards of its request.
+func TestAdmittedTaskRunsAfterWaitingPastLimit(t *testing.T) {
+	executed, err := runAfterWorkerWait(t, 30*time.Millisecond)
+	require.NoError(t, err)
+	require.True(t, executed)
+}
+
+// An admitted task is still dropped once it has waited admittedWaitFactor
+// times its limit, which bounds the queue when the node becomes much slower.
+func TestAdmittedTaskDroppedPastBackstop(t *testing.T) {
+	executed, err := runAfterWorkerWait(t, admittedWaitLimit(20*time.Millisecond)+50*time.Millisecond)
+	require.ErrorIs(t, err, merr.ErrServiceTooManyRequests)
+	require.False(t, executed)
 }
 
 func TestMergeAllowsDifferentQueueBudgets(t *testing.T) {
@@ -256,8 +287,9 @@ func TestMergeAllowsDifferentQueueBudgets(t *testing.T) {
 		q.push(owner)
 		require.Equal(t, budgets.merge, q.tryMerge(incoming, 100, 10, -1))
 		if budgets.merge && budgets.owner > 0 {
-			require.False(t, owner.overloaded(now.Add(99*time.Millisecond)))
-			require.True(t, owner.overloaded(now.Add(101*time.Millisecond)))
+			limit := admittedWaitLimit(budgets.owner)
+			require.False(t, owner.overloaded(now.Add(limit-time.Millisecond)))
+			require.True(t, owner.overloaded(now.Add(limit+time.Millisecond)))
 		}
 	}
 }
@@ -294,6 +326,62 @@ func TestQueueBudgetAfterCanceledOwnerPromotion(t *testing.T) {
 	require.Equal(t, survivor.QueueBudget().EnqueueTime, next.enqueueTime)
 	s.updateWaitingTaskCounter(-1, -nq)
 	require.Zero(t, s.GetWaitingTaskTotalNQ())
-	require.False(t, next.overloaded(now.Add(1100*time.Millisecond)), "owner expiry must not shorten survivor budget")
-	require.True(t, next.overloaded(now.Add(1300*time.Millisecond)), "promotion must not restart survivor wait")
+	// The owner, queued at now, would be dropped after admittedWaitLimit(1s);
+	// the survivor, queued 200ms later, only 200ms after that.
+	ownerDrop := now.Add(admittedWaitLimit(time.Second))
+	require.False(t, next.overloaded(ownerDrop.Add(100*time.Millisecond)), "owner expiry must not shorten survivor budget")
+	require.True(t, next.overloaded(ownerDrop.Add(300*time.Millisecond)), "promotion must not restart survivor wait")
+}
+
+func TestDeleteQueryQueueWaitExemption(t *testing.T) {
+	setQueueWait(t, "0.15", "1s")
+	now := time.Now()
+	newDelete := func(ctx context.Context) Task {
+		return newMockTask(mockTaskConfig{ctx: contextutil.WithQueryLabel(ctx, metrics.DeleteQueryLabel)})
+	}
+	s := newScheduler(newFIFOPolicy()).(*scheduler)
+	defer s.Stop()
+	deleteTask := newDelete(t.Context())
+	require.Zero(t, maxQueueWait(deleteTask, now))
+	// An old head rejects ordinary reads but admits delete queries.
+	s.head = newQueuedTask(taskWithTimeout(t, now, time.Hour), now.Add(-time.Minute))
+	require.ErrorIs(t, addAt(s, taskWithTimeout(t, now, time.Hour), now), merr.ErrServiceTooManyRequests)
+	require.NoError(t, addAt(s, deleteTask, now))
+	next, _, _ := s.setupExecListener(nil, now.Add(time.Minute))
+	require.True(t, next.valid())
+	require.Same(t, deleteTask, next.Task)
+	require.False(t, next.overloaded(now.Add(time.Hour)))
+
+	// Exemption does not lift capacity, cancellation, or deadlines.
+	require.ErrorIs(t, func() error {
+		errCh := make(chan error, 1)
+		s.handleAddTaskRequest(addTaskReq{task: newDelete(t.Context()), err: errCh}, 1, now)
+		return <-errCh
+	}(), merr.ErrServiceTooManyRequests)
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, addAt(s, newDelete(canceled), now), context.Canceled)
+	deadline, cancelDeadline := context.WithDeadline(t.Context(), now.Add(time.Minute))
+	defer cancelDeadline()
+	require.ErrorIs(t, addAt(s, newDelete(deadline), now.Add(2*time.Minute)), context.DeadlineExceeded)
+}
+
+func TestDeleteQueryRunsAfterWorkerWait(t *testing.T) {
+	setQueueWait(t, "0.15", "1ms")
+	s := newScheduler(newFIFOPolicy()).(*scheduler)
+	s.wg.Add(1)
+	go s.exec()
+	executed := false
+	task := newMockTask(mockTaskConfig{
+		ctx:       contextutil.WithQueryLabel(t.Context(), metrics.DeleteQueryLabel),
+		execution: func(context.Context) error { executed = true; return nil },
+	})
+	// The worker receives a task whose ordinary queue budget would be expired.
+	s.execChan <- newQueuedTask(task, time.Now().Add(-time.Minute))
+	require.NoError(t, task.Wait())
+	require.True(t, executed)
+	close(s.execChan)
+	s.wg.Wait()
+	s.pool.Release()
+	s.gpuPool.Release()
 }

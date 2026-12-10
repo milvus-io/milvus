@@ -6,11 +6,11 @@ import (
 
 	"github.com/apache/arrow/go/v17/arrow"
 
+	"github.com/milvus-io/milvus/internal/querynodev2/pkoracle"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // ReadState owns one immutable set of sealed columns/indexes and shares the
@@ -18,6 +18,7 @@ import (
 // reference; each query retains another reference until result reduction ends.
 type ReadState interface {
 	Segment
+	PKCandidate() pkoracle.Candidate
 	RetainReadState() func()
 	ReleaseReadState()
 }
@@ -27,6 +28,10 @@ type sealedReadState struct {
 	parent *LocalSegment
 	native segcore.CSegment
 	refs   atomic.Int64
+}
+
+func (s *sealedReadState) PKCandidate() pkoracle.Candidate {
+	return s.parent.pkCandidate
 }
 
 func (s *sealedReadState) RetainReadState() func() {
@@ -70,6 +75,7 @@ func (s *sealedReadState) RowNum() int64 {
 // The caller pins reuse and collection until this operation completes, including
 // waiting for native execution to finish after cancellation.
 func (s *LocalSegment) PrepareReadState(ctx context.Context, reuse ReadState, info *querypb.SegmentLoadInfo, collection *Collection) (ReadState, error) {
+	info = withoutJSONFlatIndexes(info, collection.Schema())
 	if err := s.PinIfNotReleased(); err != nil {
 		return nil, err
 	}
@@ -97,22 +103,17 @@ func (s *LocalSegment) PrepareReadState(ctx context.Context, reuse ReadState, in
 		read.ReleaseReadState()
 		return nil, err
 	}
-	for _, field := range typeutil.GetAllFieldSchemas(collection.Schema()) {
-		id := field.GetFieldID()
-		if !field.GetIsFunctionOutput() || !collection.loadFields.Contain(id) || native.HasFieldData(id) {
-			continue
-		}
-		indexed := false
+	err = s.validateQueryViewFields(collection, native.HasFieldData, func(id int64) bool {
 		for _, index := range info.GetIndexInfos() {
-			if index.GetFieldID() == id && index.GetEnableIndex() {
-				indexed = true
-				break
+			if queryViewHasIndexFiles(index, id) {
+				return true
 			}
 		}
-		if !indexed {
-			read.ReleaseReadState()
-			return nil, merr.WrapErrServiceNotReadyMsg("segment %d has not materialized function output field %d for query view schema %d", s.ID(), id, collection.Schema().GetVersion())
-		}
+		return false
+	})
+	if err != nil {
+		read.ReleaseReadState()
+		return nil, err
 	}
 	return read, nil
 }

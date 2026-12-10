@@ -95,7 +95,6 @@
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/SegcoreConfig.h"
 #include "storage/LoadConfig.h"
-#include "segcore/SegmentChunkReader.h"
 #include "segcore/SegmentSealed.h"
 #include "segcore/search_result_export_c.h"
 #include "segcore/Types.h"
@@ -127,7 +126,7 @@ UniqueManifestTestPath(const std::string& prefix) {
 }
 
 bool
-IsLazyColumnForTest(const std::shared_ptr<ChunkedColumnInterface>& column) {
+IsLazyColumnForTest(const std::shared_ptr<ChunkStorage>& column) {
     auto proxy = std::dynamic_pointer_cast<ProxyChunkColumn>(column);
     EXPECT_NE(proxy, nullptr);
     return proxy != nullptr && proxy->IsLazy();
@@ -1273,8 +1272,7 @@ TEST_P(TestLazyManifest, LazyManifestPreservesInitialMultiFieldTask) {
     ASSERT_NE(string_column, nullptr);
     auto snapshot = segment_impl->TestGetPublishedStateSnapshot();
 
-    const std::vector<
-        std::pair<FieldId, std::shared_ptr<ChunkedColumnInterface>>>
+    const std::vector<std::pair<FieldId, std::shared_ptr<ChunkStorage>>>
         lazy_columns = {
             {fields.at("int64"), int64_column},
             {fields.at("string1"), string_column},
@@ -1637,13 +1635,13 @@ TEST_P(TestLazyManifest,
     ASSERT_GT(column->num_chunks(), 0);
     EXPECT_FALSE(column->CellsLoaded(&first_offset, 1));
 
-    auto take = column->Take(
-        nullptr,
-        ChunkedColumnInterface::TakeOptions{
-            ChunkedColumnInterface::OffsetView::From(&first_offset, 1),
-            ChunkedColumnInterface::TargetType::Int64,
-            nullptr,
-            TakePinPolicy::Batch});
+    auto take =
+        column->Take(nullptr,
+                     ColumnInterface::TakeOptions{
+                         ColumnInterface::OffsetView::From(&first_offset, 1),
+                         ColumnInterface::TargetType::Int64,
+                         nullptr,
+                         TakePinPolicy::Batch});
     ASSERT_NE(take, nullptr);
     EXPECT_TRUE(take->Get<int64_t>(0).is_valid);
     EXPECT_TRUE(column->CellsLoaded(&first_offset, 1));
@@ -1850,7 +1848,7 @@ TEST_P(TestLazyManifest, UnsortedPkInPreservesQueryLoadPriority) {
             : public storagev2translator::PkIndexTranslator {
          public:
             CheckingPkTranslator(int64_t id,
-                                 std::shared_ptr<ChunkedColumnInterface> column,
+                                 std::shared_ptr<ChunkStorage> column,
                                  DataType type,
                                  bool query,
                                  bool& loaded)
@@ -1976,8 +1974,8 @@ TEST_P(TestLazyManifest, LazyManifestSystemFieldTaskUsesRegularLoad) {
         auto row_id_column = snapshot->runtime->fields.at(RowFieldID);
         auto pk_column = snapshot->runtime->fields.at(pk);
         auto timestamp_column = snapshot->runtime->fields.at(TimestampFieldID);
-        for (const auto& [field_id, column] : std::vector<
-                 std::pair<FieldId, std::shared_ptr<ChunkedColumnInterface>>>{
+        for (const auto& [field_id, column] :
+             std::vector<std::pair<FieldId, std::shared_ptr<ChunkStorage>>>{
                  {RowFieldID, row_id_column},
                  {pk, pk_column},
                  {TimestampFieldID, timestamp_column}}) {
@@ -2650,13 +2648,13 @@ TEST_P(TestLazyManifest, LazyManifestReopenRebindsGeneration) {
     EXPECT_NE(new_snapshot->runtime->timestamp_index_slot,
               old_snapshot->runtime->timestamp_index_slot);
 
-    auto read_value = [](const std::shared_ptr<ChunkedColumnInterface>& column,
+    auto read_value = [](const std::shared_ptr<ChunkStorage>& column,
                          int64_t offset) {
-        auto take = column->Take(
-            nullptr,
-            ChunkedColumnInterface::TakeOptions{
-                ChunkedColumnInterface::OffsetView::From(&offset, 1),
-                ChunkedColumnInterface::TargetType::Int64});
+        auto take =
+            column->Take(nullptr,
+                         ColumnInterface::TakeOptions{
+                             ColumnInterface::OffsetView::From(&offset, 1),
+                             ColumnInterface::TargetType::Int64});
         return *take->Get<int64_t>(0).value;
     };
     EXPECT_EQ(read_value(old_column, 40), 40);
@@ -2766,13 +2764,13 @@ TEST_P(TestLazyManifest, LazyManifestSchemaOnlyDropKeepsSurvivorTask) {
 
     // A schema-only drop removes the dropped facade from the new runtime but
     // keeps the unchanged physical Task for surviving fields.
-    auto read_int64 = [](const std::shared_ptr<ChunkedColumnInterface>& column,
+    auto read_int64 = [](const std::shared_ptr<ChunkStorage>& column,
                          int64_t offset) {
-        auto take = column->Take(
-            nullptr,
-            ChunkedColumnInterface::TakeOptions{
-                ChunkedColumnInterface::OffsetView::From(&offset, 1),
-                ChunkedColumnInterface::TargetType::Int64});
+        auto take =
+            column->Take(nullptr,
+                         ColumnInterface::TakeOptions{
+                             ColumnInterface::OffsetView::From(&offset, 1),
+                             ColumnInterface::TargetType::Int64});
         return *take->Get<int64_t>(0).value;
     };
 
@@ -3126,9 +3124,9 @@ TEST(LazyManifest, ExternalMappedColumnsStayColdUntilRead) {
         restore_file.dismiss();
         auto take = number_column->Take(
             nullptr,
-            ChunkedColumnInterface::TakeOptions{
-                ChunkedColumnInterface::OffsetView::From(offsets, 4),
-                ChunkedColumnInterface::TargetType::Int64,
+            ColumnInterface::TakeOptions{
+                ColumnInterface::OffsetView::From(offsets, 4),
+                ColumnInterface::TargetType::Int64,
                 nullptr,
                 TakePinPolicy::Batch});
         ASSERT_NE(take, nullptr);
@@ -3678,31 +3676,19 @@ TEST_P(TestChunkSegmentStorageV2,
     }
 }
 
-TEST_P(TestChunkSegmentStorageV2,
-       TestChunkDataAccessorFallsBackWhenPinnedIndexViewIsEmpty) {
-    SegmentChunkReader reader(nullptr, segment.get(), RowCount());
-
-    // The scalar-index fast path is gone from SegmentChunkReader, so the raw
-    // column is the only source; this pins that it still resolves.
-    auto accessor = reader.GetChunkDataAccessor(
-        milvus::DataType::INT64, fields.at("int64"), 0);
-
-    auto value = accessor(7);
-    ASSERT_TRUE(value.has_value());
-    ASSERT_EQ(7, segcore::get_from_variant<int64_t>(value));
+TEST_P(TestChunkSegmentStorageV2, ColumnGetterReadsRawFieldWithoutAnIndex) {
+    auto column = segment->GetColumn(fields.at("int64"));
+    ASSERT_NE(column, nullptr);
+    auto getter = column->OpenGetter<int64_t>(
+        nullptr, ColumnInterface::GetterPinPolicy::Transient);
+    EXPECT_EQ(getter.GetOwn(7), 7);
 }
 
-TEST_P(TestChunkSegmentStorageV2,
-       TestChunkDataAccessorThrowsWhenPinnedIndexAndRawDataAreUnavailable) {
+TEST_P(TestChunkSegmentStorageV2, IndexOnlyFieldDoesNotExposeRawColumn) {
     LoadString1ScalarIndex(index::INVERTED_INDEX_TYPE);
     segment->DropFieldData(fields.at("string1"));
     ASSERT_FALSE(segment->HasRawData(fields.at("string1").get()));
-    ASSERT_EQ(0, segment->num_chunk_data(fields.at("string1")));
-
-    SegmentChunkReader reader(nullptr, segment.get(), RowCount());
-    EXPECT_THROW(reader.GetChunkDataAccessor(
-                     milvus::DataType::VARCHAR, fields.at("string1"), 0),
-                 SegcoreError);
+    EXPECT_EQ(segment->GetColumn(fields.at("string1")), nullptr);
 }
 
 TEST_P(TestChunkSegmentStorageV2,
@@ -3825,6 +3811,80 @@ TEST_P(TestChunkSegmentStorageV2,
     BitsetType final(view);
     final.flip();
     ASSERT_EQ(RowCount() - threshold.int64_val(), final.count());
+}
+
+TEST_P(TestChunkSegmentStorageV2, IndexedBM25SkipsSeparateRawGroup) {
+    auto& config = SegcoreConfig::default_config();
+    auto lazy = config.get_lazy_index_slot_enabled();
+    auto prefer = config.get_prefer_field_data_when_index_has_raw_data();
+    auto restore = folly::makeGuard([&] {
+        config.set_lazy_index_slot_enabled(lazy);
+        config.set_prefer_field_data_when_index_has_raw_data(prefer);
+    });
+    config.set_lazy_index_slot_enabled(true);
+    config.set_prefer_field_data_when_index_has_raw_data(false);
+
+    auto schema_proto = schema_->ToProto();
+    for (auto& field : *schema_proto.mutable_fields()) {
+        if (field.fieldid() == TimestampFieldID.get()) {
+            field.set_name("Timestamp");
+        }
+    }
+    auto* sparse = schema_proto.add_fields();
+    const FieldId id(200);
+    sparse->set_fieldid(id.get());
+    sparse->set_name("sparse");
+    sparse->set_data_type(proto::schema::SparseFloatVector);
+    sparse->set_is_function_output(true);
+    auto* function = schema_proto.add_functions();
+    function->set_type(proto::schema::BM25);
+    function->add_output_field_ids(id.get());
+    auto schema = Schema::ParseFrom(schema_proto);
+    proto::segcore::SegmentLoadInfo target;
+    target.set_segmentid(100);
+    target.set_num_of_rows(RowCount());
+    target.set_storageversion(2);
+    for (const auto& [group_id, info] : load_info_.field_infos) {
+        auto* group = target.add_binlog_paths();
+        group->set_fieldid(group_id);
+        if (group_id == 0) {
+            group->add_child_fields(fields.at("int64").get());
+            group->add_child_fields(fields.at("pk").get());
+            group->add_child_fields(TimestampFieldID.get());
+        } else {
+            group->add_child_fields(group_id);
+        }
+        auto* log = group->add_binlogs();
+        log->set_log_path(info.insert_files.front());
+        log->set_entries_num(RowCount());
+        log->set_memory_size(info.memory_sizes.front());
+    }
+    auto* group = target.add_binlog_paths();
+    group->set_fieldid(id.get());
+    group->add_child_fields(id.get());
+    auto* log = group->add_binlogs();
+    log->set_log_path("/missing-bm25-raw.parquet");
+    log->set_entries_num(RowCount());
+    auto* index = target.add_index_infos();
+    index->set_fieldid(id.get());
+    index->set_indexid(8001);
+    index->add_index_file_paths("/unpinned-sparse-index");
+    for (const auto& [key, value] :
+         std::map<std::string, std::string>{{"index_type", "SPARSE_WAND"},
+                                            {"metric_type", "BM25"},
+                                            {"warmup", "disable"},
+                                            {milvus::LOAD_PRIORITY, "HIGH"}}) {
+        auto* param = index->add_index_params();
+        param->set_key(key);
+        param->set_value(value);
+    }
+
+    auto seg = CreateSegmentByLoadInfo(target, schema, true);
+    auto* sealed = static_cast<ChunkedSegmentSealedImpl*>(seg.get());
+    EXPECT_TRUE(sealed->HasIndex(id));
+    EXPECT_FALSE(sealed->IndexHasRawData(id));
+    EXPECT_FALSE(sealed->HasFieldData(id));
+    EXPECT_TRUE(sealed->HasFieldData(fields.at("pk")));
 }
 
 TEST_P(TestChunkSegmentStorageV2, LoadGroupedBinlogPreservesChildFieldIds) {
