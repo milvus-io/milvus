@@ -13,11 +13,13 @@ import (
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/json"
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/attributes"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -44,14 +46,14 @@ func TestMembershipWatchIgnoresOnlyWALRoutes(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, changed)
 		if eventType == mvccpb.PUT {
-			require.Nil(t, membership.peerSessions["sn/1"].WAL)
-			require.Equal(t, session.WAL, routes.peerSessions["sn/1"].WAL)
+			require.Nil(t, membership.peerSessions["sn/1"].WALReplicas)
+			require.Equal(t, session.WALReplicas, routes.peerSessions["sn/1"].WALReplicas)
 		}
 	}
 	update(mvccpb.PUT, true)
-	session.WAL = &sessionutil.WALRoutes{WriterTerms: map[string]int64{"p": 1}}
+	session.WALReplicas = []*streamingpb.WALAdvertisement{{Pchannel: "p", WalReplicaId: 1, WriterTerm: proto.Int64(1)}}
 	update(mvccpb.PUT, false)
-	session.WAL.WriterTerms["p"] = 2
+	session.WALReplicas[0].WriterTerm = proto.Int64(2)
 	update(mvccpb.PUT, false)
 	session.Address = "two"
 	update(mvccpb.PUT, true)
@@ -66,7 +68,7 @@ func TestSessionWatchVersionTracksAppliedEvents(t *testing.T) {
 	d := NewSessionDiscoverer(nil, OptSDPrefix("sn"), OptSDVersionRange(">=2.6.0-dev"))
 	put := func(id, term, rev int64) *clientv3.Event {
 		value, err := json.Marshal(sessionutil.SessionRaw{
-			ServerID: id, Version: "3.0.0", WAL: &sessionutil.WALRoutes{WriterTerms: map[string]int64{"p": term}},
+			ServerID: id, Version: "3.0.0", WALReplicas: []*streamingpb.WALAdvertisement{{Pchannel: "p", WalReplicaId: id, WriterTerm: &term}},
 		})
 		require.NoError(t, err)
 		return &clientv3.Event{Type: mvccpb.PUT, Kv: &mvccpb.KeyValue{Key: []byte(fmt.Sprintf("sn/%d", id)), Value: value, ModRevision: rev}}
@@ -84,7 +86,7 @@ func TestSessionWatchVersionTracksAppliedEvents(t *testing.T) {
 	last := apply(&clientv3.Event{Type: mvccpb.DELETE, Kv: &mvccpb.KeyValue{Key: []byte("sn/1"), ModRevision: 12}}, put(2, 8, 12))
 	require.True(t, last.Version.GT(first.Version))
 	require.NotContains(t, last.Sessions(), int64(1))
-	require.Equal(t, int64(8), last.Sessions()[2].WAL.WriterTerms["p"])
+	require.Equal(t, int64(8), last.Sessions()[2].WALReplicas[0].GetWriterTerm())
 }
 
 func TestMembershipWatchRemovesMalformedSession(t *testing.T) {
@@ -98,14 +100,14 @@ func TestMembershipWatchRemovesMalformedSession(t *testing.T) {
 		_, err := cli.Put(ctx, key, value)
 		require.NoError(t, err)
 	}
-	put(`{"ServerID":1,"Version":"3.0.0","WAL":{}}`)
+	put(`{"ServerID":1,"Version":"3.0.0"}`)
 	d := NewSessionDiscoverer(cli, OptSDPrefix(key), OptSDVersionRange(">=2.6.0-dev"), OptSDIgnoreWALRoutes())
 	updates := 0
 	err := d.Discover(ctx, func(state VersionedState) error {
 		updates++
 		if updates == 1 {
 			require.Contains(t, state.Sessions(), int64(1))
-			put(`{"ServerID":1,"Version":"3.0.0","WAL":{"WriterTerms":{"p":2}}}`)
+			put(`{"ServerID":1,"Version":"3.0.0","WALReplicas":[{"pchannel":"p","wal_replica_id":1,"writer_term":2}]}`)
 			put("malformed")
 			return nil
 		}

@@ -125,8 +125,8 @@ func (b *brokerMetaWriter) UpdateSync(ctx context.Context, pack *SyncTask) error
 	}
 	err := retry.Handle(ctx, func() (bool, error) {
 		err := b.broker.SaveBinlogPaths(ctx, req)
-		// This publisher has lost WAL ownership. Let the recovery task poison
-		// its handles; retrying this registration on the old node cannot help.
+		// Ownership may still be converging. The recovery task retries with
+		// scheduler backoff until registration succeeds or demotion cancels it.
 		if errors.Is(err, merr.ErrChannelMisrouted) {
 			return false, err
 		}

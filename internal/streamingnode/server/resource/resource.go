@@ -7,6 +7,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/storage"
+	clientmanager "github.com/milvus-io/milvus/internal/streamingnode/client/manager"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/stats"
 	tinspector "github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick/inspector"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchantempstore"
@@ -46,6 +47,11 @@ func OptMixCoordClient(mixCoordClient *syncutil.Future[types.MixCoordClient]) op
 	}
 }
 
+func (r *resourceImpl) ReplicaClient() *clientmanager.WALReplicaClient { return r.replicaClient }
+func OptReplicaClient(etcd *clientv3.Client) optResourceInit {
+	return func(r *resourceImpl) { r.replicaClient = clientmanager.NewWALReplicaClient(etcd) }
+}
+
 // OptStreamingNodeCatalog provides the streaming node catalog to the resource.
 func OptStreamingNodeCatalog(catalog metastore.StreamingNodeCataLog) optResourceInit {
 	return func(r *resourceImpl) {
@@ -82,6 +88,9 @@ func Init(opts ...optResourceInit) {
 
 // Release releases the singleton of resources.
 func Release() {
+	if r.replicaClient != nil {
+		r.replicaClient.Close()
+	}
 	r.timeTickInspector.Close()
 }
 
@@ -93,6 +102,7 @@ func Resource() *resourceImpl {
 // resourceImpl is a basic resource dependency for streamingnode server.
 // All utility on it is concurrent-safe and singleton.
 type resourceImpl struct {
+	replicaClient        *clientmanager.WALReplicaClient
 	logger               *mlog.Logger
 	timestampAllocator   idalloc.Allocator
 	idAllocator          idalloc.Allocator

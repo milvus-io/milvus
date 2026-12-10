@@ -21,9 +21,13 @@ import (
 var (
 	_ snview.QueryViewHandlerProvider = (*walAdaptorImpl)(nil)
 	_ viewquery.TaskProvider          = (*walAdaptorImpl)(nil)
+	_ viewquery.SegmentHandleProvider = (*walAdaptorImpl)(nil)
 )
 
 func (w *walAdaptorImpl) QueryViewHandler() worknodehandler.QueryViewHandler {
+	if w.replicaViews != nil {
+		return w.replicaViews
+	}
 	return w.queryViewHandler
 }
 
@@ -66,7 +70,7 @@ func (w *walAdaptorImpl) AcquireQuerySegmentTasks(
 }
 
 func (w *walAdaptorImpl) queryViewTaskHandler(shardID qviews.ShardID) (*snview.SNQueryViewHandler, error) {
-	if !w.IsAvailable() {
+	if !w.IsAvailable() || (w.writerCtx != nil && w.writerCtx.Err() != nil) {
 		return nil, viewerror.NewOnShutdownError("wal is on shutdown")
 	}
 	if funcutil.ToPhysicalChannel(shardID.VChannel) != w.Channel().Name {
@@ -87,7 +91,11 @@ func (w *walAdaptorImpl) OpenScope(ctx context.Context, scope viewquery.ReadScop
 		w.lifetime.Done()
 		return nil, err
 	}
-	opened, err := whileWALAvailable(ctx, w.availableCtx, func(ctx context.Context) (*viewquery.OpenedReadScope, error) {
+	available := w.availableCtx
+	if w.writerCtx != nil {
+		available = w.writerCtx
+	}
+	opened, err := whileWALAvailable(ctx, available, func(ctx context.Context) (*viewquery.OpenedReadScope, error) {
 		return h.OpenScope(ctx, scope)
 	})
 	if err != nil {
@@ -100,7 +108,7 @@ func (w *walAdaptorImpl) OpenScope(ctx context.Context, scope viewquery.ReadScop
 		w.lifetime.Done()
 	}
 	opened.Pin = func(ctx context.Context, selection *viewpb.SegmentSelection) (*sqscheduler.PinnedSegments, error) {
-		return whileWALAvailable(ctx, w.availableCtx, func(ctx context.Context) (*sqscheduler.PinnedSegments, error) {
+		return whileWALAvailable(ctx, available, func(ctx context.Context) (*sqscheduler.PinnedSegments, error) {
 			return pin(ctx, selection)
 		})
 	}

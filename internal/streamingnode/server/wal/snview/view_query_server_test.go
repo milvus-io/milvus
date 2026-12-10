@@ -9,6 +9,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/milvus-io/milvus/internal/streamingnode/server/queryplan/provider"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/views/optimizer"
 	"github.com/milvus-io/milvus/internal/views/qviews"
@@ -88,6 +89,10 @@ func (m *fakeViewQueryWALManager) GetAvailableWAL(channel types.PChannelInfo) (w
 	return m.wal, m.err
 }
 
+func (m *fakeViewQueryWALManager) GetAvailableRawWALByPChannel(string) (wal.WAL, error) {
+	return m.wal, m.err
+}
+
 type fakeViewQueryWAL struct {
 	wal.WAL
 	scope    viewquery.ReadScope
@@ -104,7 +109,7 @@ func (w *fakeViewQueryWAL) OpenScope(_ context.Context, scope viewquery.ReadScop
 func TestPChannelSegmentProviderUnavailable(t *testing.T) {
 	scope := viewquery.ReadScope{ShardID: qviews.ShardID{VChannel: "p0_100v0"}}
 	ctx := newIncomingViewSyncContext(types.PChannelInfo{Name: "p0", Term: 7, AccessMode: types.AccessModeRW})
-	for _, manager := range []pchannelWALProvider{nil, &fakeViewQueryWALManager{err: context.Canceled}} {
+	for _, manager := range []provider.WALManager{nil, &fakeViewQueryWALManager{err: context.Canceled}} {
 		_, err := NewPChannelSegmentProvider(manager).OpenScope(ctx, scope)
 		require.True(t, viewerror.AsViewError(err).IsOnShutdown())
 	}
