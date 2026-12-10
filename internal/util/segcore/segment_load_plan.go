@@ -134,7 +134,7 @@ func prepareSegmentLoadPlan(ctx context.Context, segment CSegment, schema *schem
 		return nil, err
 	}
 	var estimate C.CSegmentLoadEstimate
-	status := C.EstimatePreparedSegmentLoad(plan.handle, (*C.uint8_t)(unsafe.Pointer(&request[0])), C.uint64_t(len(request)), C.double(options.TextIndexExpansionFactor), &estimate)
+	status := C.EstimatePreparedSegmentLoad(plan.handle, (*C.uint8_t)(unsafe.Pointer(&request[0])), C.uint64_t(len(request)), C.double(options.TextIndexExpansionFactor), C.double(options.JSONKeyStatsExpansionFactor), &estimate)
 	if err := ConsumeCStatusIntoError(&status); err != nil {
 		plan.Close()
 		return nil, err

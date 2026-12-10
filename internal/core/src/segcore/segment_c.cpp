@@ -413,6 +413,7 @@ EstimatePreparedSegmentLoad(CSegmentLoadPlan handle,
                             const uint8_t* request,
                             uint64_t length,
                             double text_index_expansion,
+                            double json_stats_expansion,
                             CSegmentLoadEstimate* output) {
     try {
         AssertInfo(handle && output, "load plan or estimate output is null");
@@ -431,7 +432,8 @@ EstimatePreparedSegmentLoad(CSegmentLoadPlan handle,
                                                        plan.load_info,
                                                        plan.diff,
                                                        plan.fields,
-                                                       text_index_expansion);
+                                                       text_index_expansion,
+                                                       json_stats_expansion);
         const auto& result = profile.resources;
         // Clamp subtraction if an index estimate reports peak < final; never
         // reserve less than the new allocation.

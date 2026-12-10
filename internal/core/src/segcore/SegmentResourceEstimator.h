@@ -63,6 +63,7 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
                           const SegmentLoadInfo& target,
                           const LoadDiff& diff,
                           const SealedFieldLayoutPtr& fields,
-                          double text_index_expansion = 1);
+                          double text_index_expansion = 1,
+                          double json_stats_expansion = 1);
 
 }  // namespace milvus::segcore

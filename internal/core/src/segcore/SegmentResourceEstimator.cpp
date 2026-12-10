@@ -132,7 +132,7 @@ TextDocumentCount(const FieldMeta& field, int64_t rows) {
 }
 
 uint64_t
-ExpandTextBytes(uint64_t bytes, double expansion) {
+ExpandIndexBytes(uint64_t bytes, double expansion) {
     if (!std::isfinite(expansion) || expansion <= 0 || expansion == 1) {
         return bytes;
     }
@@ -143,8 +143,8 @@ ExpandTextBytes(uint64_t bytes, double expansion) {
 }
 
 void
-AddTextIndexCosts(LoadDiffResourceEstimate& estimate,
-                  const LoadResourceRequest& cost) {
+AddIndexCosts(LoadDiffResourceEstimate& estimate,
+              const LoadResourceRequest& cost) {
     auto& usage = estimate.resources;
     estimate.added_memory_bytes =
         SaturatingAdd(estimate.added_memory_bytes, cost.final_memory_cost);
@@ -158,6 +158,29 @@ AddTextIndexCosts(LoadDiffResourceEstimate& estimate,
         SaturatingAdd(usage.max_memory_bytes, cost.max_memory_cost);
     usage.max_disk_bytes =
         SaturatingAdd(usage.max_disk_bytes, cost.max_disk_cost);
+}
+
+// Preserve the JSON expansion policy using metadata captured with the plan.
+void
+EstimateJsonStatsActions(const SegmentLoadInfo& target,
+                         const LoadDiff& diff,
+                         double expansion,
+                         LoadDiffResourceEstimate& estimate) {
+    for (const auto* actions :
+         {&diff.json_stats_to_load, &diff.json_stats_to_replace}) {
+        for (const auto& [id, load] : *actions) {
+            const auto& stats = target.GetJsonKeyStatsLogs().at(id.get());
+            const auto bytes =
+                ExpandIndexBytes(Nonnegative(stats.memory_size()), expansion);
+            LoadResourceRequest cost{};
+            if (load->enable_mmap()) {
+                cost.final_disk_cost = cost.max_disk_cost = bytes;
+            } else {
+                cost.final_memory_cost = cost.max_memory_cost = bytes;
+            }
+            AddIndexCosts(estimate, cost);
+        }
+    }
 }
 
 void
@@ -183,11 +206,11 @@ EstimateTextIndexActions(const proto::cgo::SegmentLoadResources& input,
         const auto cost = index::ScalarIndexLoadResource(
             DataType::VARCHAR,
             IndexVersion(0),
-            ExpandTextBytes(Nonnegative(info->index_size()), expansion),
+            ExpandIndexBytes(Nonnegative(info->index_size()), expansion),
             packed ? packed_params : legacy_params,
             info->enable_mmap(),
             TextDocumentCount(fields[id], rows));
-        AddTextIndexCosts(estimate, cost);
+        AddIndexCosts(estimate, cost);
     }
     if (diff.text_indexes_to_create.empty()) {
         return;
@@ -258,7 +281,7 @@ EstimateTextIndexActions(const proto::cgo::SegmentLoadResources& input,
             payload = SaturatingMultiply(docs, field.get_sizeof());
         }
         // Keep document and reader overhead per index, even for shared sources.
-        const auto artifact_bytes = ExpandTextBytes(
+        const auto artifact_bytes = ExpandIndexBytes(
             SaturatingAdd(payload, SaturatingMultiply(docs, sizeof(uint32_t))),
             expansion);
         const auto bitmap_bytes = ((docs + 63) / 64) * sizeof(uint64_t);
@@ -273,7 +296,7 @@ EstimateTextIndexActions(const proto::cgo::SegmentLoadResources& input,
         }
         cost.max_disk_cost = cost.final_disk_cost;
         cost.max_memory_cost = cost.final_memory_cost;
-        AddTextIndexCosts(estimate, cost);
+        AddIndexCosts(estimate, cost);
 
         // Writers run one field at a time. Null offsets can coexist with the
         // writer and bitmap during finalization, before the cache owns the cell.
@@ -1078,7 +1101,8 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
                           const SegmentLoadInfo& target,
                           const LoadDiff& diff,
                           const SealedFieldLayoutPtr& fields,
-                          double text_index_expansion) {
+                          double text_index_expansion,
+                          double json_stats_expansion) {
     AssertInfo(request.segments_size() == 1,
                "load plan estimate requires exactly one segment");
     const auto& supplied_segment = request.segments(0);
@@ -1488,6 +1512,7 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
                              *fields,
                              text_index_expansion,
                              profile);
+    EstimateJsonStatsActions(target, diff, json_stats_expansion, profile);
     return profile;
 }
 
