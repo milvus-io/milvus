@@ -871,6 +871,96 @@ func (s *CollectionSuite) TestAlterCollectionSchemaErrors() {
 	})
 }
 
+func (s *CollectionSuite) TestBatchDescribeCollections() {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	s.Run("success", func() {
+		s.resetMock()
+		s.mock.EXPECT().BatchDescribeCollection(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, req *milvuspb.BatchDescribeCollectionRequest) (*milvuspb.BatchDescribeCollectionResponse, error) {
+			s.ElementsMatch([]string{"c1", "c2"}, req.GetCollectionName())
+			return &milvuspb.BatchDescribeCollectionResponse{
+				Status: merr.Success(),
+				Responses: []*milvuspb.DescribeCollectionResponse{
+					{Status: merr.Success(), CollectionID: 1, Schema: entity.NewSchema().WithName("c1").ProtoMessage()},
+					{Status: merr.Success(), CollectionID: 2, Schema: entity.NewSchema().WithName("c2").ProtoMessage()},
+				},
+			}, nil
+		})
+
+		cols, err := s.client.BatchDescribeCollections(ctx, NewBatchDescribeCollectionsOption("c1", "c2"))
+		s.NoError(err)
+		s.Len(cols, 2)
+		s.Equal("c1", cols[0].Name)
+		s.Equal("c2", cols[1].Name)
+	})
+
+	s.Run("partial failure", func() {
+		s.resetMock()
+		s.mock.EXPECT().BatchDescribeCollection(mock.Anything, mock.Anything).Return(&milvuspb.BatchDescribeCollectionResponse{
+			Status: merr.Success(),
+			Responses: []*milvuspb.DescribeCollectionResponse{
+				{Status: merr.Success(), CollectionID: 1, Schema: entity.NewSchema().WithName("c1").ProtoMessage()},
+				{Status: &commonpb.Status{Code: 100, ErrorCode: commonpb.ErrorCode_CollectionNotExists, Reason: "collection not found"}, CollectionID: 2},
+			},
+		}, nil).Once()
+		_, err := s.client.BatchDescribeCollections(ctx, NewBatchDescribeCollectionsOption("c1", "c2"))
+		s.Error(err)
+	})
+
+	s.Run("failure", func() {
+		s.resetMock()
+		s.mock.EXPECT().BatchDescribeCollection(mock.Anything, mock.Anything).Return(nil, merr.WrapErrServiceInternal("mocked")).Once()
+		_, err := s.client.BatchDescribeCollections(ctx, NewBatchDescribeCollectionsOption("c1"))
+		s.Error(err)
+	})
+}
+
+func (s *CollectionSuite) TestAlterCollectionFunction() {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	function := entity.NewFunction().WithName("fn")
+
+	s.Run("success", func() {
+		s.resetMock()
+		s.mock.EXPECT().AlterCollectionFunction(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, req *milvuspb.AlterCollectionFunctionRequest) (*commonpb.Status, error) {
+			s.Equal("fn", req.GetFunctionName())
+			return &commonpb.Status{ErrorCode: commonpb.ErrorCode_Success}, nil
+		})
+		s.NoError(s.client.AlterCollectionFunction(ctx, NewAlterCollectionFunctionOption("coll", function)))
+	})
+
+	s.Run("nil function", func() {
+		s.Error(s.client.AlterCollectionFunction(ctx, NewAlterCollectionFunctionOption("coll", nil)))
+	})
+	s.Run("failure", func() {
+		s.resetMock()
+		s.mock.EXPECT().AlterCollectionFunction(mock.Anything, mock.Anything).Return(nil, merr.WrapErrServiceInternal("mocked")).Once()
+		s.Error(s.client.AlterCollectionFunction(ctx, NewAlterCollectionFunctionOption("coll", function)))
+	})
+}
+
+func (s *CollectionSuite) TestDropCollectionFieldProperties() {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	s.Run("success", func() {
+		s.resetMock()
+		s.mock.EXPECT().AlterCollectionField(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, req *milvuspb.AlterCollectionFieldRequest) (*commonpb.Status, error) {
+			s.Equal("fld", req.GetFieldName())
+			s.ElementsMatch([]string{"max_length"}, req.GetDeleteKeys())
+			return &commonpb.Status{ErrorCode: commonpb.ErrorCode_Success}, nil
+		})
+		s.NoError(s.client.DropCollectionFieldProperties(ctx, NewDropCollectionFieldPropertiesOption("coll", "fld", "max_length")))
+	})
+
+	s.Run("failure", func() {
+		s.resetMock()
+		s.mock.EXPECT().AlterCollectionField(mock.Anything, mock.Anything).Return(nil, merr.WrapErrServiceInternal("mocked")).Once()
+		s.Error(s.client.DropCollectionFieldProperties(ctx, NewDropCollectionFieldPropertiesOption("coll", "fld", "max_length")))
+	})
+}
+
 func TestCollection(t *testing.T) {
 	suite.Run(t, new(CollectionSuite))
 }

@@ -115,6 +115,11 @@ func reduceDecodedSearchResults(ctx context.Context, results []*internalpb.Searc
 	mlog.Debug(ctx, "shard leader get valid search results", mlog.Int("numbers", len(searchResultData)))
 
 	for i, sData := range searchResultData {
+		normalized, err := reduce.NormalizeSearchResultTopks(sData, info.GetNq())
+		if err != nil {
+			return nil, merr.Wrapf(err, "decode worker search result %d", i)
+		}
+		searchResultData[i] = normalized
 		mlog.Debug(ctx, "reduceSearchResultData",
 			mlog.Int("result No.", i),
 			mlog.Int64("nq", sData.NumQueries),
@@ -276,9 +281,9 @@ func SelectSearchResultData(dataArray []*schemapb.SearchResultData, resultOffset
 				// A bad case happens where knowhere returns distance == +/-maxFloat32
 				// by mistake.
 				mlog.Warn(context.TODO(), "a bad distance is found, something is wrong here!", mlog.Float32("score", distance))
-			} else if typeutil.ComparePK(
-				typeutil.GetPK(dataArray[i].GetIds(), idx),
-				typeutil.GetPK(dataArray[sel].GetIds(), resultDataIdx)) {
+			} else if typeutil.CompareSearchResultTieKey(
+				dataArray[i], idx,
+				dataArray[sel], resultDataIdx) {
 				sel = i
 				maxDistance = distance
 				resultDataIdx = idx

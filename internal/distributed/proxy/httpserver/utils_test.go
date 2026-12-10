@@ -7096,10 +7096,11 @@ func TestFieldSchemaStructArrayHelpers(t *testing.T) {
 func TestPrintStructArrayFieldsV2QualifiedSubFields(t *testing.T) {
 	printed := printStructArrayFieldsV2([]*schemapb.StructArrayFieldSchema{
 		{
-			FieldID:     10,
-			Name:        "my_struct",
-			Description: "qualified names",
-			TypeParams:  []*commonpb.KeyValuePair{{Key: common.MaxCapacityKey, Value: "16"}},
+			FieldID:       10,
+			Name:          "my_struct",
+			ExternalField: "raw_struct",
+			Description:   "qualified names",
+			TypeParams:    []*commonpb.KeyValuePair{{Key: common.MaxCapacityKey, Value: "16"}},
 			Fields: []*schemapb.FieldSchema{
 				{
 					FieldID:     11,
@@ -10748,4 +10749,23 @@ func TestPrintFieldDetailElementNullable(t *testing.T) {
 	plain := printFieldDetail(buildStructArrayTestSchema().GetStructArrayFields()[0].GetFields()[0], false)
 	assert.NotContains(t, plain, HTTPReturnFieldElementNullable)
 	assert.NotContains(t, plain, HTTPReturnFieldTypeSchema)
+}
+
+func TestTopLevelNullableArrayREST(t *testing.T) {
+	field := &schemapb.FieldSchema{Name: "values", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64, ElementNullable: true}
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{field}}
+	params := paramtable.Get()
+	key := params.HTTPCfg.CompatibilityMode.Key
+	defer params.Reset(key)
+	for _, compatibilityMode := range []bool{true, false} {
+		require.NoError(t, params.Save(key, strconv.FormatBool(compatibilityMode)))
+		values, _, err := checkAndSetData([]byte(`{"data":[{"values":[null,"42",null]}]}`), schema, false)
+		require.NoError(t, err)
+		row := values[0]["values"].(*schemapb.ScalarField)
+		require.Equal(t, []bool{false, true, false}, row.GetValidData())
+		require.Equal(t, []int64{42}, row.GetLongData().GetData())
+		rendered, err := scalarFieldToRESTAny(row, false)
+		require.NoError(t, err)
+		require.Equal(t, []any{nil, "42", nil}, rendered)
+	}
 }

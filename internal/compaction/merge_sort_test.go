@@ -21,22 +21,17 @@ import (
 
 	"github.com/stretchr/testify/assert"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 )
 
 func TestCanMergeSort(t *testing.T) {
 	params := Params{UseMergeSort: true, MaxSegmentMergeSort: 30}
-	// EnableNamespace is false here, so the merge key is [pk] and IsSorted is
-	// the flag canMergeSort requires. TestCanMergeSortMatchesMergeKey covers
-	// the namespace-enabled half.
-	namespaceDisabledSchema := &schemapb.CollectionSchema{}
+	schema := &schemapb.CollectionSchema{}
 
 	t.Run("disabled by param", func(t *testing.T) {
 		plan := &datapb.CompactionPlan{
-			Schema:         namespaceDisabledSchema,
+			Schema:         schema,
 			SegmentBinlogs: []*datapb.CompactionSegmentBinlogs{{SegmentID: 1, IsSorted: true}},
 		}
 		assert.False(t, CanMergeSort(plan, Params{UseMergeSort: false, MaxSegmentMergeSort: 30}))
@@ -44,7 +39,7 @@ func TestCanMergeSort(t *testing.T) {
 
 	t.Run("unsorted segment rejected", func(t *testing.T) {
 		plan := &datapb.CompactionPlan{
-			Schema:         namespaceDisabledSchema,
+			Schema:         schema,
 			SegmentBinlogs: []*datapb.CompactionSegmentBinlogs{{SegmentID: 1}},
 		}
 		assert.False(t, CanMergeSort(plan, params))
@@ -52,7 +47,7 @@ func TestCanMergeSort(t *testing.T) {
 
 	t.Run("single sorted segment allowed", func(t *testing.T) {
 		plan := &datapb.CompactionPlan{
-			Schema:         namespaceDisabledSchema,
+			Schema:         schema,
 			SegmentBinlogs: []*datapb.CompactionSegmentBinlogs{{SegmentID: 1, IsSorted: true}},
 		}
 		assert.True(t, CanMergeSort(plan, params))
@@ -63,7 +58,7 @@ func TestCanMergeSort(t *testing.T) {
 		for i := range segs {
 			segs[i] = &datapb.CompactionSegmentBinlogs{SegmentID: int64(i), IsSorted: true}
 		}
-		plan := &datapb.CompactionPlan{Schema: namespaceDisabledSchema, SegmentBinlogs: segs}
+		plan := &datapb.CompactionPlan{Schema: schema, SegmentBinlogs: segs}
 		assert.False(t, CanMergeSort(plan, params))
 	})
 
@@ -72,51 +67,16 @@ func TestCanMergeSort(t *testing.T) {
 		for i := range segs {
 			segs[i] = &datapb.CompactionSegmentBinlogs{SegmentID: int64(i), IsSorted: true}
 		}
-		plan := &datapb.CompactionPlan{Schema: namespaceDisabledSchema, SegmentBinlogs: segs}
+		plan := &datapb.CompactionPlan{Schema: schema, SegmentBinlogs: segs}
 		assert.True(t, CanMergeSort(plan, params))
 	})
 
 	t.Run("later unsorted segment rejected", func(t *testing.T) {
 		plan := &datapb.CompactionPlan{
-			Schema: namespaceDisabledSchema,
+			Schema: schema,
 			SegmentBinlogs: []*datapb.CompactionSegmentBinlogs{
 				{SegmentID: 1, IsSorted: true},
 				{SegmentID: 2},
-			},
-		}
-		assert.False(t, CanMergeSort(plan, params))
-	})
-}
-
-func TestCanMergeSortMatchesMergeKey(t *testing.T) {
-	params := Params{UseMergeSort: true, MaxSegmentMergeSort: 30}
-
-	for _, tc := range []struct {
-		name            string
-		schema          *schemapb.CollectionSchema
-		namespaceSorted bool
-	}{
-		{"ordinary", &schemapb.CollectionSchema{}, false},
-		{"default namespace", &schemapb.CollectionSchema{EnableNamespace: true}, true},
-		{"partition namespace", &schemapb.CollectionSchema{
-			EnableNamespace: true,
-			Properties:      []*commonpb.KeyValuePair{{Key: common.NamespaceModeKey, Value: common.NamespaceModePartition}},
-		}, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			plan := &datapb.CompactionPlan{Schema: tc.schema, SegmentBinlogs: []*datapb.CompactionSegmentBinlogs{{IsSorted: true}}}
-			assert.Equal(t, !tc.namespaceSorted, CanMergeSort(plan, params))
-			plan.SegmentBinlogs[0] = &datapb.CompactionSegmentBinlogs{IsSortedByNamespace: true}
-			assert.Equal(t, tc.namespaceSorted, CanMergeSort(plan, params))
-		})
-	}
-
-	t.Run("mixed flags rejected when one does not match", func(t *testing.T) {
-		plan := &datapb.CompactionPlan{
-			Schema: &schemapb.CollectionSchema{EnableNamespace: true},
-			SegmentBinlogs: []*datapb.CompactionSegmentBinlogs{
-				{SegmentID: 1, IsSortedByNamespace: true},
-				{SegmentID: 2, IsSorted: true},
 			},
 		}
 		assert.False(t, CanMergeSort(plan, params))

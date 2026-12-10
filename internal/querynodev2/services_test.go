@@ -27,13 +27,16 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/apache/arrow/go/v17/arrow/ipc"
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/protobuf/proto"
@@ -50,12 +53,9 @@ import (
 	"github.com/milvus-io/milvus/internal/querynodev2/pipeline"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/storage"
-	"github.com/milvus-io/milvus/internal/streamingnode/client/handler"
-	"github.com/milvus-io/milvus/internal/streamingnode/client/handler/registry"
 	"github.com/milvus-io/milvus/internal/util/dependency"
 	"github.com/milvus-io/milvus/internal/util/materialize"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
-	streamingstatus "github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/util"
 	"github.com/milvus-io/milvus/internal/util/streamrpc"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -71,6 +71,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/etcd"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/lifetime"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
@@ -630,6 +631,10 @@ func (suite *ServiceSuite) TestUnsubDmChannels_Normal() {
 	}
 
 	status, err := suite.node.UnsubDmChannel(ctx, req)
+	suite.Require().NoError(merr.CheckRPCCall(status, err))
+	_, exists := suite.node.delegators.Get(suite.vchannel)
+	suite.False(exists)
+	status, err = suite.node.UnsubDmChannel(ctx, req)
 	suite.NoError(merr.CheckRPCCall(status, err))
 }
 
@@ -655,81 +660,6 @@ func (suite *ServiceSuite) TestUnsubDmChannels_Failed() {
 	status, err := suite.node.UnsubDmChannel(ctx, req)
 	suite.NoError(err)
 	suite.Equal(commonpb.ErrorCode_NotReadyServe, status.GetErrorCode())
-}
-
-func TestIsReleaseManualFlushPrepareUnavailable(t *testing.T) {
-	tests := []struct {
-		name string
-		err  error
-		want bool
-	}{
-		{
-			name: "nil",
-			err:  nil,
-			want: false,
-		},
-		{
-			name: "service unavailable",
-			err:  merr.WrapErrServiceUnavailable("streaming WAL is not initialized"),
-			want: true,
-		},
-		{
-			name: "channel not available",
-			err:  merr.WrapErrChannelNotAvailable("vchannel", "no local growing-source release handoff provider"),
-			want: true,
-		},
-		{
-			name: "handler client closed",
-			err:  handler.ErrClientClosed,
-			want: true,
-		},
-		{
-			name: "read only local wal",
-			err:  handler.ErrReadOnlyWAL,
-			want: true,
-		},
-		{
-			name: "no streaming node deployed",
-			err:  registry.ErrNoStreamingNodeDeployed,
-			want: true,
-		},
-		{
-			name: "no release manual flush preparer",
-			err:  registry.ErrNoReleaseManualFlushPreparer,
-			want: true,
-		},
-		{
-			name: "streaming on shutdown",
-			err:  streamingstatus.NewOnShutdownError("wal is on shutdown"),
-			want: true,
-		},
-		{
-			name: "local wal channel not exist",
-			err:  streamingstatus.NewChannelNotExist("pchannel"),
-			want: true,
-		},
-		{
-			name: "local wal channel term unmatched",
-			err:  streamingstatus.NewUnmatchedChannelTerm("pchannel", 1, 2),
-			want: true,
-		},
-		{
-			name: "generic prepare failure",
-			err:  errors.New("prepare failed"),
-			want: false,
-		},
-		{
-			name: "streaming inner failure",
-			err:  streamingstatus.NewInner("prepare failed"),
-			want: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, isReleaseManualFlushPrepareUnavailable(tt.err))
-		})
-	}
 }
 
 func (suite *ServiceSuite) genSegmentLoadInfos(schema *schemapb.CollectionSchema,
@@ -3116,6 +3046,52 @@ func (suite *ServiceSuite) TestSyncDistribution_RejectV25Message() {
 	suite.Equal(int64(0), shardDelegator.Version())
 }
 
+func TestDeleteBatchWaitsForAllSegments(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// Keep the worker goroutines inside the synctest bubble.
+		pool := conc.NewPool[struct{}](2)
+		defer pool.Release()
+		patch := mockey.Mock(segments.GetDeletePool).IncludeCurrentGoRoutine().Return(pool).Build()
+		defer patch.UnPatch()
+
+		first, second := segments.NewMockSegment(t), segments.NewMockSegment(t)
+		first.EXPECT().ID().Return(101)
+		second.EXPECT().ID().Return(102)
+		first.EXPECT().Delete(mock.Anything, mock.Anything, mock.Anything).Return(merr.ErrIoPermissionDenied).Once()
+		releaseSecond := make(chan struct{})
+		second.EXPECT().Delete(mock.Anything, mock.Anything, mock.Anything).
+			Run(func(context.Context, storage.PrimaryKeys, []uint64) { <-releaseSecond }).
+			Return(merr.ErrIoTooManyRequests).Once()
+
+		manager := segments.NewMockSegmentManager(t)
+		manager.EXPECT().GetBy(mock.Anything, mock.Anything).Return([]segments.Segment{first, second}).Once()
+		node := &QueryNode{
+			lifetime: lifetime.NewLifetime(commonpb.StateCode_Healthy),
+			manager:  &segments.Manager{Segment: manager},
+		}
+		go func() {
+			synctest.Wait() // The first segment has finished, the second is still in Delete.
+			close(releaseSecond)
+		}()
+		resp, err := node.DeleteBatch(t.Context(), &querypb.DeleteBatchRequest{
+			Scope:       querypb.DataScope_Historical,
+			SegmentIds:  []int64{101, 102},
+			PrimaryKeys: storage.ParsePrimaryKeys2IDs([]storage.PrimaryKey{storage.NewInt64PrimaryKey(7)}),
+			Timestamps:  []uint64{1},
+		})
+		<-releaseSecond
+		require.NoError(t, err)
+		require.NoError(t, merr.Error(resp.GetStatus()))
+		require.ElementsMatch(t, []int64{101, 102}, resp.GetFailedIds())
+		require.Len(t, resp.GetFailedStatuses(), len(resp.GetFailedIds()))
+		want := map[int64]error{101: merr.ErrIoPermissionDenied, 102: merr.ErrIoTooManyRequests}
+		for i, id := range resp.GetFailedIds() {
+			require.ErrorIs(t, merr.Error(resp.GetFailedStatuses()[i]), want[id])
+			require.Equal(t, merr.IsRetryableErr(want[id]), resp.GetFailedStatuses()[i].GetRetriable())
+		}
+	})
+}
+
 func (suite *ServiceSuite) TestDelete_Int64() {
 	ctx := context.Background()
 	// prepare
@@ -3480,7 +3456,6 @@ func TestQueryNodeService(t *testing.T) {
 	wal := mock_streaming.NewMockWALAccesser(t)
 	local := mock_streaming.NewMockLocal(t)
 	local.EXPECT().GetLatestMVCCTimestampIfLocal(mock.Anything, mock.Anything).Return(0, nil).Maybe()
-	local.EXPECT().PrepareReleaseManualFlushIfLocal(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(false, nil).Maybe()
 	local.EXPECT().GetMetricsIfLocal(mock.Anything).Return(&types.StreamingNodeMetrics{}, nil).Maybe()
 	wal.EXPECT().Local().Return(local).Maybe()
 	scanner := mock_streaming.NewMockScanner(t)

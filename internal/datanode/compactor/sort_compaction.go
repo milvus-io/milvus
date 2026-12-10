@@ -442,8 +442,6 @@ func (t *sortCompactionTask) sortSegment(ctx context.Context) (*datapb.Compactio
 	metrics.DataNodeCompactionStageLatency.WithLabelValues(nodeID, compType, "flush").Observe(float64(flushCost.Milliseconds()))
 	metrics.DataNodeCompactionStageLatency.WithLabelValues(nodeID, compType, "compress").Observe(float64(compressCost.Milliseconds()))
 
-	isNamespaceSorted := common.UsesNamespacePartitionKey(t.plan.GetSchema())
-	isSorted := !isNamespaceSorted
 	res := []*datapb.CompactionSegment{
 		{
 			PlanID:              t.GetPlanID(),
@@ -453,8 +451,7 @@ func (t *sortCompactionTask) sortSegment(ctx context.Context) (*datapb.Compactio
 			Field2StatslogPaths: statsLogs,
 			Bm25Logs:            bm25StatsLogs,
 			Channel:             t.GetChannelName(),
-			IsSorted:            isSorted,
-			IsSortedByNamespace: isNamespaceSorted,
+			IsSorted:            true,
 			StorageVersion:      t.storageVersion,
 			Manifest:            manifest,
 			ExpirQuantiles:      expirQuantiles,
@@ -591,7 +588,6 @@ func (t *sortCompactionTask) Compact() (*datapb.CompactionPlanResult, error) {
 	nodeID := fmt.Sprint(paramtable.GetNodeID())
 	compType := t.plan.GetType().String()
 	metrics.DataNodeCompactionStageLatency.WithLabelValues(nodeID, compType, "create_text_index").Observe(float64(createTextIndexCost.Milliseconds()))
-	metrics.DataNodeCompactionLatency.WithLabelValues(nodeID, compType).Observe(float64(totalCost.Milliseconds()))
 	return res, nil
 }
 

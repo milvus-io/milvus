@@ -56,7 +56,6 @@ type requestFeatureSource interface {
 	GetGuaranteeTimestamp() uint64
 	GetNotReturnAllMeta() bool
 	GetTravelTimestamp() uint64
-	GetNamespace() string
 }
 
 // collectCommonRequestFeatures marks the features present on every read
@@ -85,9 +84,6 @@ func collectCommonRequestFeatures(r requestFeatureSource, set *featureusage.Feat
 	// clients still send the removed field.
 	if r.GetTravelTimestamp() > 0 {
 		set.Set(featureusage.FeatureDeprecatedTravelTimestamp)
-	}
-	if r.GetNamespace() != "" {
-		set.Set(featureusage.FeatureNamespace)
 	}
 }
 
@@ -460,6 +456,15 @@ func outputHasVectorField(outputFields []string, fields []*schemapb.FieldSchema)
 func collectQueryIteratorFeature(isIterator bool, set *featureusage.FeatureSet) {
 	if isIterator && set != nil {
 		set.Set(featureusage.FeatureQueryIterator)
+	}
+}
+
+// collectQueryFunctionChainFeature marks a query that carries function_chains.
+// It is read from the request before the chains are validated, so a chain the
+// server then rejects still counts as asked for.
+func collectQueryFunctionChainFeature(chains []*schemapb.FunctionChain, set *featureusage.FeatureSet) {
+	if len(chains) > 0 && set != nil {
+		set.Set(featureusage.FeatureQueryFunctionChains)
 	}
 }
 

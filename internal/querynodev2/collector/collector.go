@@ -24,11 +24,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/ratelimitutil"
 )
 
-var Average *averageCollector
-
 var Rate *ratelimitutil.RateCollector
-
-var Counter *counter
 
 func RateMetrics() []string {
 	return []string{
@@ -43,8 +39,6 @@ func init() {
 	if err != nil {
 		mlog.Fatal(context.TODO(), "failed to initialize querynode rate collector", mlog.Err(err))
 	}
-	Average = newAverageCollector()
-	Counter = newCounter()
 
 	// init rate Metric
 	for _, label := range RateMetrics() {

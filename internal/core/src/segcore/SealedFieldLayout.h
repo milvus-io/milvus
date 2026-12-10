@@ -131,6 +131,10 @@ class SealedFieldLayout {
         return schema_->is_external_collection();
     }
     bool
+    IsBM25FunctionOutput(FieldId id) const {
+        return has_field(id) && schema_->IsBM25FunctionOutput(id);
+    }
+    bool
     is_function_output(FieldId id) const {
         return has_field(id) && schema_->is_function_output(id);
     }
@@ -145,6 +149,11 @@ class SealedFieldLayout {
         }
         return has_field(id) ? schema_->WarmupPolicy(id, vector, index)
                              : schema_->CollectionWarmupPolicy(vector, index);
+    }
+    bool
+    HasManifestBinding(FieldId id) const {
+        return !mapping_ || !schema_->IsExternalDataField(id) ||
+               mapping_->physical_columns.count(id.get()) != 0;
     }
     bool
     has_field(FieldId id) const {
@@ -227,6 +236,22 @@ class SealedFieldLayout {
         }
         return schema_->GetPhysicalColumnName(id);
     }
+    bool
+    IsOrdinaryExternalStruct(const std::string& parent_name) const {
+        return schema_->IsOrdinaryExternalStruct(parent_name);
+    }
+    OrdinaryStructProjections
+    GetOrdinaryStructProjections(
+        const std::vector<FieldId>& selected_fields) const {
+        std::vector<FieldId> selected;
+        selected.reserve(selected_fields.size());
+        for (const auto id : selected_fields) {
+            if (has_field(id)) {
+                selected.push_back(id);
+            }
+        }
+        return schema_->GetOrdinaryStructProjections(selected);
+    }
     std::vector<FieldId>
     ResolveColumnFieldIds(const std::string& name) const {
         if (mapping_) {
@@ -297,12 +322,6 @@ class SealedFieldLayout {
     }
 
  private:
-    bool
-    HasManifestBinding(FieldId id) const {
-        return !mapping_ || !schema_->IsExternalDataField(id) ||
-               mapping_->physical_columns.count(id.get()) != 0;
-    }
-
     std::shared_ptr<const Schema> schema_;
     IndexMetaPtr index_meta_;
     std::shared_ptr<const MilvusTableFieldIdMapping> mapping_;

@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 	"unsafe"
 
 	"github.com/cockroachdb/errors"
@@ -25,30 +26,25 @@ import (
 	"github.com/milvus-io/milvus/internal/storagev2"
 	_ "github.com/milvus-io/milvus/internal/util/cgo"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	snapshotformat "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
+	sharedstoragev2 "github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/util/externalspec/specutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-// ErrLoonTransient marks any failure surfaced by the loon FFI layer. Some
-// milvus-storage paths can still lose their structured error detail and fall
-// back to a generic error code, so callers cannot reliably distinguish a
-// transient failure from a permanent one. Treat all loon failures as retryable
-// for now and rely on a bounded retry budget plus outer error handling to keep
-// the worst case finite.
-//
-// TODO(storage v3): once every milvus-storage FFI path preserves explicit error
-// codes end-to-end, narrow this sentinel to the retryable cases and let other
-// errors propagate immediately as retry.Unrecoverable.
-var ErrLoonTransient = errors.New("loon FFI transient error")
+// Preserve sentinel identity for existing retry guards after snapshot extraction.
+var (
+	ErrLoonTransient = objectstorage.ErrLoonTransient
+	ErrLoonPermanent = objectstorage.ErrLoonPermanent
+)
 
-// ErrLoonPermanent marks a loon FFI failure whose err_code the producer
-// itself reports as non-retryable (loon_ffi_is_retryable_errcode == 0):
-// access denied, malformed input, corrupt data. Retrying cannot succeed;
-// callers' retry guards must terminate on it.
-var ErrLoonPermanent = errors.New("loon FFI permanent error")
+// ErrLoonCommitRetryable marks a native transaction commit failure eligible
+// for the StorageV3 manifest retry policy.
+var ErrLoonCommitRetryable = errors.New("loon transaction commit retryable")
 
 // Property keys exported by milvus-storage/ffi_c.h.
 var (
@@ -231,15 +227,6 @@ func MakePropertiesFromStorageConfig(storageConfig *indexpb.StorageConfig, extra
 	// Add integer fields
 	keys = append(keys, PropertyFSRequestTimeoutMS)
 	values = append(values, strconv.FormatInt(storageConfig.GetRequestTimeoutMs(), 10))
-	// 0 means "not set by the producer" — leave the key absent so
-	// milvus-storage applies its registered default (100). Emitting "0"
-	// instead would clobber that default: the registry only falls back when
-	// the key is missing, and s3_client_builder takes
-	// max(max(io_capacity, 25), max_connections), so an explicit 0 lowers the
-	// connection cap. It would also change ArrowFileSystemConfig's cache key
-	// and split the filesystem cache against producers that do set it. Same
-	// convention as ChunkManager.cpp / MinioChunkManager.cpp, which apply the
-	// value only when > 0.
 	if maxConns := storageConfig.GetMaxConnections(); maxConns > 0 {
 		keys = append(keys, PropertyFSMaxConnections)
 		values = append(values, strconv.FormatUint(uint64(maxConns), 10))
@@ -476,17 +463,10 @@ func HandleLoonFFIResult(ffiResult C.LoonFFIResult) error {
 	return nil
 }
 
-type ManifestJSON struct {
-	ManifestVersion int64  `json:"ver"`
-	BasePath        string `json:"base_path"`
-	// Size is the byte size of the manifest object of this revision, recorded
-	// when the revision was committed, or 0 when unknown. It lets a read skip
-	// asking storage for the size and is not part of the revision identity.
-	Size int64 `json:"size,omitempty"`
-}
+type ManifestJSON = sharedstoragev2.ManifestJSON
 
 func MarshalManifestPath(basePath string, version int64) string {
-	return marshalManifestPath(ManifestJSON{ManifestVersion: version, BasePath: basePath})
+	return sharedstoragev2.MarshalManifestPath(basePath, version)
 }
 
 func marshalManifestPath(manifest ManifestJSON) string {
@@ -496,19 +476,13 @@ func marshalManifestPath(manifest ManifestJSON) string {
 }
 
 func UnmarshalManifestPath(manifestPath string) (string, int64, error) {
-	manifest, err := ParseManifestPath(manifestPath)
-	if err != nil {
-		return "", 0, err
-	}
-	return manifest.BasePath, manifest.ManifestVersion, nil
+	return sharedstoragev2.UnmarshalManifestPath(manifestPath)
 }
 
 // ParseManifestPath decodes a manifest path together with the manifest size it
 // may record.
 func ParseManifestPath(manifestPath string) (ManifestJSON, error) {
-	var manifest ManifestJSON
-	err := json.Unmarshal([]byte(manifestPath), &manifest)
-	return manifest, err
+	return sharedstoragev2.ParseManifestPath(manifestPath)
 }
 
 // CommittedManifestPath returns the manifest path of a committed revision,
@@ -516,40 +490,54 @@ func ParseManifestPath(manifestPath string) (ManifestJSON, error) {
 // asking storage for it. Local storage records no size: a local read learns it
 // at no cost.
 func CommittedManifestPath(basePath string, version, size int64, storageType string) string {
-	manifest := ManifestJSON{ManifestVersion: version, BasePath: basePath}
-	if size > 0 && storageType != "local" {
-		manifest.Size = size
-	}
-	return marshalManifestPath(manifest)
+	return sharedstoragev2.CommittedManifestPath(basePath, version, size, storageType)
 }
 
 // openTransaction opens a loon transaction on the revision manifest names. A
 // recorded manifest size lets loon read the manifest without first asking
 // storage for its size. loon reads exactly that many bytes, so a size that does
 // not match the manifest object fails the read.
-func openTransaction(manifest ManifestJSON, cProperties *C.LoonProperties, resolveID C.int32_t, retryLimit C.uint32_t) (C.LoonTransactionHandle, error) {
+func openTransaction(ctx context.Context, manifest ManifestJSON, cProperties *C.LoonProperties, resolveID C.int32_t, retryLimit C.uint32_t) (C.LoonTransactionHandle, error) {
 	cBasePath := C.CString(manifest.BasePath)
 	defer C.free(unsafe.Pointer(cBasePath))
 	var handle C.LoonTransactionHandle
 	// The open reads the manifest revision from storage and blocks the calling
 	// goroutine's OS thread; bound it process-wide like every other blocking
 	// manifest FFI call so concurrent commits cannot explode thread count.
-	acquireManifestFFI(context.Background())
+	if err := acquireManifestFFI(ctx); err != nil {
+		return 0, err
+	}
 	defer releaseManifestFFI()
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	result := C.loon_transaction_open(cBasePath, cProperties, C.int64_t(manifest.ManifestVersion),
 		C.int64_t(manifest.Size), resolveID, retryLimit, &handle)
 	return handle, HandleLoonFFIResult(result)
 }
 
 // openManifest reads the manifest of the revision manifest names.
-func openManifest(manifest ManifestJSON, cProperties *C.LoonProperties) (*C.LoonManifest, error) {
-	handle, err := openTransaction(manifest, cProperties, C.LOON_TRANSACTION_RESOLVE_FAIL, C.uint32_t(1) /* retry_limit */)
+func openManifest(ctx context.Context, manifest ManifestJSON, cProperties *C.LoonProperties, timing *manifestReadTiming) (*C.LoonManifest, error) {
+	beginTimer := manifestBegin.Begin()
+	beginStartedAt := time.Now()
+	handle, err := openTransaction(ctx, manifest, cProperties, C.LOON_TRANSACTION_RESOLVE_FAIL, C.uint32_t(1) /* retry_limit */)
+	if timing != nil {
+		timing.durations[manifestReadBegin] = time.Since(beginStartedAt)
+	}
+	beginTimer.End(err)
 	if err != nil {
 		return nil, err
 	}
 	defer C.loon_transaction_destroy(handle)
 	var cManifest *C.LoonManifest
-	if err := HandleLoonFFIResult(C.loon_transaction_get_manifest(handle, &cManifest)); err != nil {
+	getTimer := manifestGet.Begin()
+	getStartedAt := time.Now()
+	err = HandleLoonFFIResult(C.loon_transaction_get_manifest(handle, &cManifest))
+	if timing != nil {
+		timing.durations[manifestReadGet] = time.Since(getStartedAt)
+	}
+	getTimer.End(err)
+	if err != nil {
 		return nil, err
 	}
 	return cManifest, nil
@@ -563,10 +551,19 @@ func commitTransaction(handle C.LoonTransactionHandle, basePath string, storageC
 	// goroutine's OS thread; bound it process-wide like openTransaction.
 	acquireManifestFFI(context.Background())
 	defer releaseManifestFFI()
-	if err := HandleLoonFFIResult(C.loon_transaction_commit(handle, &version, &size)); err != nil {
-		return "", err
+	result := C.loon_transaction_commit(handle, &version, &size)
+	if err := HandleLoonFFIResult(result); err != nil {
+		return "", markLoonCommitRetryable(int32(result.err_code), err)
 	}
 	return CommittedManifestPath(basePath, int64(version), int64(size), storageConfig.GetStorageType()), nil
+}
+
+func markLoonCommitRetryable(code int32, err error) error {
+	// Replaying the same updates cannot resolve a resolver rejection.
+	if code == int32(C.loon_errcode_txn_resolution_failed) {
+		return err
+	}
+	return merr.Mark(err, ErrLoonCommitRetryable)
 }
 
 // CompareManifestPath compares two manifest paths by their version.
@@ -623,13 +620,7 @@ func SameManifestPath(a, b string) bool {
 
 // LobFileInfo represents metadata for a LOB (Large Object) file.
 // used for TEXT column compaction strategy decision (hole ratio calculation)
-type LobFileInfo struct {
-	Path          string // relative path to the LOB file
-	FieldID       int64  // field ID this LOB file belongs to
-	TotalRows     int64  // total number of rows in the LOB file
-	ValidRows     int64  // number of valid (non-deleted) rows
-	FileSizeBytes int64  // size of the LOB file in bytes
-}
+type LobFileInfo = snapshotformat.LobFileInfo
 
 // AddLobFilesToTransaction adds multiple LOB files to the manifest at
 // manifestPath in a single commit and returns the manifest path of the new
@@ -650,7 +641,7 @@ func AddLobFilesToTransaction(manifestPath string, storageConfig *indexpb.Storag
 	}
 	defer C.loon_properties_free(cProperties)
 
-	cTransactionHandle, err := openTransaction(manifest, cProperties, C.LOON_TRANSACTION_RESOLVE_FAIL, C.uint32_t(1) /* retry_limit */)
+	cTransactionHandle, err := openTransaction(context.Background(), manifest, cProperties, C.LOON_TRANSACTION_RESOLVE_FAIL, C.uint32_t(1) /* retry_limit */)
 	if err != nil {
 		return "", merr.WrapErrStorage(err, "failed to begin transaction")
 	}

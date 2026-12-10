@@ -187,6 +187,101 @@ func TestCoordinatorRecoveryConcurrentReset(t *testing.T) {
 	require.Equal(t, 2, calls)
 }
 
+func TestCoordinatorRecoveryRetiredDial(t *testing.T) {
+	service, addr := newRecoveringCoordinator(t)
+	for _, tc := range []struct {
+		name        string
+		attempts    uint
+		closeClient bool
+		failFast    bool
+	}{
+		{name: "retry", attempts: 3},
+		{name: "single attempt", attempts: 1},
+		{name: "fail fast", attempts: 3, failFast: true},
+		{name: "closed", attempts: 3, closeClient: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var dials atomic.Int32
+			base := newRecoveringClient(t, addr, func() int64 {
+				dials.Add(1)
+				return service.serverID.Load()
+			})
+			base.InitialBackoff, base.MaxBackoff = 0.001, 0.001
+			pending := &connectionAttempt[rootcoordpb.RootCoordClient]{done: make(chan struct{})}
+			base.connecting = pending
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			ctx = retry.WithMaxAttemptsContext(ctx, tc.attempts)
+			if tc.failFast {
+				ctx = WithFailFastOnConnectionError(ctx)
+			}
+			done := make(chan error, 1)
+			calls := 0
+			go func() {
+				_, err := base.Call(ctx, func(client rootcoordpb.RootCoordClient) (any, error) {
+					calls++
+					return client.GetComponentStates(ctx, &milvuspb.GetComponentStatesRequest{})
+				})
+				done <- err
+			}()
+			// The first acquisition initializes closedCh under the state lock
+			// when it joins the shared dial.
+			require.Eventually(t, func() bool {
+				base.grpcClientMtx.RLock()
+				defer base.grpcClientMtx.RUnlock()
+				return base.closedCh != nil
+			}, time.Second, time.Millisecond)
+			require.NoError(t, base.connect(ctx))
+			base.grpcClientMtx.Lock()
+			pending.wrapper = base.grpcClient
+			base.connecting = nil
+			base.grpcClientMtx.Unlock()
+			if tc.closeClient {
+				require.NoError(t, base.Close())
+			} else {
+				base.resetConnection(pending.wrapper, true)
+			}
+			close(pending.done) // Wake the waiter before any replacement is installed.
+			err := <-done
+			require.NoError(t, ctx.Err())
+			switch {
+			case tc.closeClient:
+				require.True(t, IsConnectionClosingErr(err))
+			case tc.attempts == 1 || tc.failFast:
+				require.Equal(t, merr.Code(merr.ErrServiceUnavailable), merr.Status(err).GetCode())
+				require.True(t, merr.Status(err).GetRetriable())
+			default:
+				require.NoError(t, err)
+				require.EqualValues(t, 2, dials.Load(), "the second attempt must dial the replacement")
+				require.Equal(t, 1, calls)
+				return
+			}
+			require.EqualValues(t, 1, dials.Load(), "no further dial is allowed")
+			require.Zero(t, calls)
+		})
+	}
+}
+
+func TestConnectionRetiredBeforeDialResult(t *testing.T) {
+	service, addr := newRecoveringCoordinator(t)
+	base := newRecoveringClient(t, addr, service.serverID.Load)
+	// finishConnectionAttempt cancels its dial context after connect publishes
+	// the wrapper and before it records the result for waiters.
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	pending := &connectionAttempt[rootcoordpb.RootCoordClient]{
+		done: make(chan struct{}),
+		cancel: func() {
+			cancel()
+			base.resetConnection(base.grpcClient, true)
+		},
+	}
+	base.finishConnectionAttempt(ctx, pending)
+	require.Nil(t, pending.wrapper)
+	require.ErrorIs(t, pending.err, merr.ErrServiceUnavailable)
+	require.True(t, merr.Status(pending.err).GetRetriable())
+}
+
 func TestCoordinatorRecoveryCancellationAndClose(t *testing.T) {
 	for _, closeClient := range []bool{false, true} {
 		t.Run(map[bool]string{false: "cancel", true: "close"}[closeClient], func(t *testing.T) {

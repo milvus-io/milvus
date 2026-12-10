@@ -52,10 +52,102 @@
 #include "pb/plan.pb.h"
 #include "prometheus/histogram.h"
 #include "segcore/SegcoreConfig.h"
+#include "segcore/json_stats/JsonKeyStats.h"
 #include "segcore/Utils.h"
 
 namespace milvus {
 namespace exec {
+
+void
+Expr::WaitForPrefetches(const std::vector<ExprPtr>& exprs) {
+    std::exception_ptr first_error;
+    for (const auto& expr : exprs) {
+        try {
+            expr->WaitPrefetch();
+        } catch (...) {
+            // Other workers still borrow the request's OpContext.
+            if (!first_error) {
+                first_error = std::current_exception();
+            }
+        }
+    }
+    if (first_error) {
+        std::rethrow_exception(first_error);
+    }
+}
+
+void
+Expr::JoinPrefetch(std::optional<folly::Future<folly::Unit>>& pending) {
+    auto future = std::move(*pending);
+    pending.reset();
+    const auto start = std::chrono::steady_clock::now();
+    std::move(future).get();
+    prefetch_wait_us_ += std::chrono::duration<double, std::micro>(
+                             std::chrono::steady_clock::now() - start)
+                             .count();
+}
+
+double
+Expr::PrefetchWaitMicros() const {
+    double total = prefetch_wait_us_;
+    for (const auto& input : inputs_) {
+        total += input->PrefetchWaitMicros();
+    }
+    return total;
+}
+
+void
+SegmentExpr::PrefetchJsonStats() {
+    if (active_count_ == 0 || has_offset_input_ ||
+        segment_->type() != SegmentType::Sealed) {
+        return;
+    }
+    // Empty IN/CONTAINS has no typed value. EXISTS accepts any cast type.
+    if (value_type_ == DataType::NONE && !allow_any_json_cast_type_) {
+        return;
+    }
+    prefetched_json_stats_cache_ = LookupCachedIndexBitmaps();
+    if (prefetched_json_stats_cache_.result) {
+        return;
+    }
+    try {
+        auto stats = segment_->GetJsonStats(op_ctx_, field_id_);
+        if (stats) {
+            PrefetchJsonStatsPath(*stats, index::JsonPointer(nested_path_));
+        }
+    } catch (const std::exception& e) {
+        // This is speculative: a preceding predicate may short-circuit.
+        // The demand reader retries and reports its own error if used.
+        LOG_DEBUG("JSON stats prefetch for field {} failed: {}",
+                  field_id_.get(),
+                  e.what());
+    }
+}
+
+void
+SegmentExpr::PrefetchJsonStatsPath(index::JsonKeyStats& stats,
+                                   const std::string& pointer) const {
+    using index::JSONType;
+    switch (is_json_contains_ ? DataType::ARRAY : value_type_) {
+        case DataType::BOOL:
+            stats.PrefetchTypedColumns(op_ctx_, pointer, {JSONType::BOOL});
+            break;
+        case DataType::INT64:
+        case DataType::DOUBLE:
+            stats.PrefetchTypedColumns(
+                op_ctx_, pointer, {JSONType::INT64, JSONType::DOUBLE});
+            break;
+        case DataType::VARCHAR:
+        case DataType::STRING:
+            stats.PrefetchTypedColumns(op_ctx_, pointer, {JSONType::STRING});
+            break;
+        case DataType::ARRAY:
+            stats.PrefetchTypedColumns(op_ctx_, pointer, {JSONType::ARRAY});
+            break;
+        default:
+            break;
+    }
+}
 
 SegmentExpr::~SegmentExpr() {
     // record accumulated json filter latencies as segment-level metrics.
@@ -135,6 +227,12 @@ CreateTTLFieldFilterExpression(QueryContext* query_context) {
         ttl_is_null_expr,
         ttl_greater_expr);
 
+    // The comparison and its enclosing OR depend on the request's physical
+    // time. Skip their result-cache work, but leave the stable IS NULL child
+    // and the user filter under their normal cache policies.
+    ttl_greater_expr->SetResultCacheAllowed(false);
+    ttl_or_expr->SetResultCacheAllowed(false);
+
     return ttl_or_expr;
 }
 
@@ -142,13 +240,16 @@ std::vector<ExprPtr>
 CompileExpressions(const std::vector<expr::TypedExprPtr>& sources,
                    ExecContext* context,
                    const std::unordered_set<std::string>& flatten_candidate,
-                   bool enable_constant_folding) {
+                   bool enable_constant_folding,
+                   ExprScope scope) {
     std::vector<std::shared_ptr<Expr>> exprs;
     exprs.reserve(sources.size());
 
-    // Create TTL filter expression if schema has TTL field
+    // Entity TTL is a parent-row predicate, never an element predicate.
     auto ttl_expr =
-        CreateTTLFieldFilterExpression(context->get_query_context());
+        scope == ExprScope::Row
+            ? CreateTTLFieldFilterExpression(context->get_query_context())
+            : nullptr;
 
     // Merge TTL expression with the first source expression if TTL exists
     for (size_t i = 0; i < sources.size(); ++i) {
@@ -278,7 +379,6 @@ CompileExpression(const expr::TypedExprPtr& expr,
             call,
             "PhyCallExpr",
             op_ctx,
-            context->get_segment(),
             context->get_active_count(),
             context->query_config()->get_expr_batch_size());
     } else if (auto casted_expr = std::dynamic_pointer_cast<
@@ -498,6 +598,8 @@ CompileExpression(const expr::TypedExprPtr& expr,
     // non-pinned paths) to this expression. Runs for the whole compiled tree
     // because CompileExpression is recursive over inputs.
     result->SetSnapshot(context->get_read_snapshot().get());
+    result->SetResultCacheAllowed(expr->IsResultCacheAllowed());
+    result->SetLogicalExpression(expr);
     if (plan_options.feature_recorder) {
         result->SetFeatureRecorder(plan_options.feature_recorder.get(),
                                    *context->get_read_schema());
@@ -740,10 +842,6 @@ ReorderConjunctExpr(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
     // Rewrite same-column geometry predicates into Coarse + Refine nodes before
     // bucketing, so the buckets below schedule coarse early / refine last.
     SplitFuseGISConjunct(expr, context);
-    auto schema = segment->type() == SegmentType::Growing
-                      ? segment->get_schema_snapshot()
-                      : context->get_query_context()->get_read_schema();
-    auto namespace_field_id = schema->get_namespace_field_id();
     std::vector<size_t> reorder;
     std::vector<size_t> numeric_expr;
     std::vector<size_t> indexed_expr;
@@ -764,7 +862,6 @@ ReorderConjunctExpr(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
 
     const auto& inputs = expr->GetInputsRef();
     bool and_conjunction = expr->IsAnd();
-    std::optional<size_t> namespace_expr_idx;
     for (int i = 0; i < inputs.size(); i++) {
         const auto& input = inputs[i];
 
@@ -779,18 +876,6 @@ ReorderConjunctExpr(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
             heavy_conjunct_expr.push_back(i);
             has_heavy_operation = true;
             continue;
-        }
-
-        if (namespace_field_id.has_value() &&
-            input->name() == "PhyUnaryRangeFilterExpr") {
-            auto unary =
-                std::dynamic_pointer_cast<PhyUnaryRangeFilterExpr>(input);
-            if (unary && unary->GetColumnInfo().has_value() &&
-                unary->GetColumnInfo()->field_id_ ==
-                    namespace_field_id.value()) {
-                namespace_expr_idx = i;
-                continue;
-            }
         }
 
         // bloom_match's per-row cost is ~one hash + one 256-bit block probe —
@@ -903,26 +988,22 @@ ReorderConjunctExpr(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
     }
 
     reorder.reserve(inputs.size());
-    if (namespace_expr_idx.has_value()) {
-        reorder.push_back(*namespace_expr_idx);
-    }
     // Final reorder sequence:
-    // 1. Namespace column expression (if exists)
-    // 2. Numeric column expressions (fastest to evaluate)
-    // 3. Indexed column expressions (can use index for efficient filtering)
-    // 4. String column expressions
-    // 5. Membership probe expressions, bloom_match and roaring_match
+    // 1. Numeric column expressions (fastest to evaluate)
+    // 2. Indexed column expressions (can use index for efficient filtering)
+    // 3. String column expressions
+    // 4. Membership probe expressions, bloom_match and roaring_match
     //    (index-less; ~string-compare cost, run after numeric + indexed so
     //    their result already prunes the probe)
-    // 6. Light conjunct expressions (conjunctions without heavy operations)
-    // 7. Other expressions
-    // 8. Array column expression
-    // 9. String like expression
-    // 10. Array like expression
-    // 11. JSON column expressions (expensive to evaluate)
-    // 12. JSON like expression (more expensive than common json compare)
-    // 13. Heavy conjunct expressions (conjunctions with heavy operations)
-    // 14. Compare filter expressions (most expensive, comparing two columns)
+    // 5. Light conjunct expressions (conjunctions without heavy operations)
+    // 6. Other expressions
+    // 7. Array column expression
+    // 8. String like expression
+    // 9. Array like expression
+    // 10. JSON column expressions (expensive to evaluate)
+    // 11. JSON like expression (more expensive than common json compare)
+    // 12. Heavy conjunct expressions (conjunctions with heavy operations)
+    // 13. Compare filter expressions (most expensive, comparing two columns)
     reorder.insert(reorder.end(), numeric_expr.begin(), numeric_expr.end());
     reorder.insert(reorder.end(), indexed_expr.begin(), indexed_expr.end());
     reorder.insert(reorder.end(), string_expr.begin(), string_expr.end());

@@ -45,6 +45,7 @@ const (
 	StatusLabelName                       = statusLabelName
 	StreamingNodeLabelName                = "streaming_node"
 	NodeIDLabelName                       = nodeIDLabelName
+	pkIndexProbeResultLabelName           = "result"
 )
 
 var (
@@ -209,6 +210,28 @@ var (
 		Help: "Committed writes with primary keys omitted because the partial update version index budget was exhausted",
 	})
 
+	StreamingNodePKIndexProbedKeysTotal = newStreamingNodeCounterVec(prometheus.CounterOpts{
+		Name: "pkindex_probed_keys_total",
+		Help: "Primary keys of autocommit row writes probed in the primary key index on the write path, by result",
+	}, pkIndexProbeResultLabelName)
+
+	StreamingNodePKIndexCompanionDeleteKeysTotal = newStreamingNodeCounterVec(prometheus.CounterOpts{
+		Name: "pkindex_companion_delete_keys_total",
+		Help: "Primary keys added to all-partitions delete effects derived by the primary key index",
+	})
+
+	StreamingNodePKIndexDecideDurationSeconds = newStreamingNodeHistogramVec(prometheus.HistogramOpts{
+		Name:    "pkindex_decide_duration_seconds",
+		Help:    "Duration of one primary key index write path decision, lock wait included",
+		Buckets: secondsBuckets,
+	})
+
+	StreamingNodePKIndexLockWaitDurationSeconds = newStreamingNodeHistogramVec(prometheus.HistogramOpts{
+		Name:    "pkindex_lock_wait_duration_seconds",
+		Help:    "Time one primary key index decision waited for the earlier writes of the same keys",
+		Buckets: secondsBuckets,
+	})
+
 	// WAL WAL metrics
 	WALInfo = newWALGaugeVec(prometheus.GaugeOpts{
 		Name: "info",
@@ -268,20 +291,20 @@ var (
 		Buckets: secondsBuckets,
 	}, WALChannelLabelName, WALTxnStateLabelName)
 
-	// Rows level counter.
-	WALInsertRowsTotal = newWALGaugeVec(prometheus.GaugeOpts{
+	// DML counters are scoped to a WAL channel ownership interval.
+	WALInsertRowsTotal = newWALCounterVec(prometheus.CounterOpts{
 		Name: "insert_rows_total",
-		Help: "Rows of growing insert on wal",
+		Help: "Insert rows counted on successful segment assignment",
 	}, WALChannelLabelName)
 
-	WALInsertBytes = newWALGaugeVec(prometheus.GaugeOpts{
-		Name: "insert_bytes",
-		Help: "Bytes of growing insert on wal",
+	WALInsertBytesTotal = newWALCounterVec(prometheus.CounterOpts{
+		Name: "insert_bytes_total",
+		Help: "Insert payload bytes counted on successful segment assignment",
 	}, WALChannelLabelName)
 
-	WALDeleteRowsTotal = newWALGaugeVec(prometheus.GaugeOpts{
+	WALDeleteRowsTotal = newWALCounterVec(prometheus.CounterOpts{
 		Name: "delete_rows_total",
-		Help: "Rows of growing delete on wal",
+		Help: "Rows declared in delete messages processed by the WAL shard interceptor",
 	}, WALChannelLabelName)
 
 	// Segment related metrics
@@ -680,6 +703,7 @@ func registerStreamingCoord(registry *prometheus.Registry) {
 
 // RegisterStreamingNode registers streaming node metrics
 func RegisterStreamingNode(registry *prometheus.Registry) {
+	StreamingNodeSQScheduler.register(registry)
 	registry.MustRegister(StreamingNodeProducerTotal)
 	registry.MustRegister(StreamingNodeProduceInflightTotal)
 	registry.MustRegister(StreamingNodeConsumerTotal)
@@ -688,6 +712,10 @@ func RegisterStreamingNode(registry *prometheus.Registry) {
 	registry.MustRegister(StreamingNodePartialUpdateVersionIndexBytes)
 	registry.MustRegister(StreamingNodePartialUpdateVersionIndexMaxBytes)
 	registry.MustRegister(StreamingNodePartialUpdateVersionIndexMissedWrites)
+	registry.MustRegister(StreamingNodePKIndexProbedKeysTotal)
+	registry.MustRegister(StreamingNodePKIndexCompanionDeleteKeysTotal)
+	registry.MustRegister(StreamingNodePKIndexDecideDurationSeconds)
+	registry.MustRegister(StreamingNodePKIndexLockWaitDurationSeconds)
 
 	registerWAL(registry)
 	RegisterLoggingMetrics(registry)
@@ -711,7 +739,7 @@ func registerWAL(registry *prometheus.Registry) {
 	registry.MustRegister(WALInflightTxn)
 	registry.MustRegister(WALTxnDurationSeconds)
 	registry.MustRegister(WALInsertRowsTotal)
-	registry.MustRegister(WALInsertBytes)
+	registry.MustRegister(WALInsertBytesTotal)
 	registry.MustRegister(WALDeleteRowsTotal)
 	registry.MustRegister(WALGrowingSegmentBytes)
 	registry.MustRegister(WALGrowingSegmentFlushPressureBytes)

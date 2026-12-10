@@ -30,8 +30,10 @@ import (
 	storage "github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
@@ -154,7 +156,7 @@ func (bw *BulkPackWriterV3) loadPriorBM25Stats(ctx context.Context, fieldPaths m
 //     filesystem FFI — and assemble a single packed.ManifestUpdates payload
 //     describing every change the segment needs to register. SyncTask retries
 //     transient failures with a fresh writer, including failures in Write/Close.
-//  2. Phase 2 (fast, retried on transient loon errors): call
+//  2. Phase 2 (fast, retried on eligible commit failures): call
 //     packed.CommitManifestUpdates once. The loon transaction handle is
 //     opened, all changes are staged, and the transaction is committed in
 //     one shot, producing exactly one manifest version bump.
@@ -224,9 +226,8 @@ func (bw *BulkPackWriterV3) Write(ctx context.Context, pack *SyncPack) (
 
 	// Phase 2: commit the assembled updates. CommitManifestUpdates short-
 	// circuits to the unchanged manifest path when updates carry nothing.
-	// The outer retry.Do handles transient FFI errors classified as
-	// packed.ErrLoonTransient; loon's own optimistic retry covers
-	// manifest-version conflicts within a single attempt.
+	// retry.Do reuses the same base manifest and updates. Loon handles
+	// manifest-version conflicts within each attempt.
 	err = retry.Do(ctx, func() error {
 		newPath, commitErr := packed.CommitManifestUpdates(bw.initialManifestPath, bw.storageConfig, updates)
 		if commitErr != nil {
@@ -255,15 +256,13 @@ func (bw *BulkPackWriterV3) Write(ctx context.Context, pack *SyncPack) (
 	return
 }
 
-// classifyStorageV3Err retries explicitly transient failures. Loon FFI errors
-// carry ErrLoonTransient/ErrLoonPermanent; the older packed writer used for
-// deltalogs carries a retriable merr classification instead. Other failures
-// terminate the retry loop immediately.
+// classifyStorageV3Err allows retryable manifest commits and storage failures
+// classified as transient by Loon or merr.
 func classifyStorageV3Err(err error) error {
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, packed.ErrLoonTransient) || merr.IsRetryableErr(err) {
+	if errors.Is(err, packed.ErrLoonCommitRetryable) || errors.Is(err, packed.ErrLoonTransient) || merr.IsRetryableErr(err) {
 		return err
 	}
 	return retry.Unrecoverable(err)
@@ -285,9 +284,26 @@ func (bw *BulkPackWriterV3) writeInserts(ctx context.Context, pack *SyncPack, ba
 	defer rec.Release()
 
 	tsFrom, tsTo := bw.getTsRange(rec)
-	pluginContextPtr, err := bw.getPluginContext(pack.collectionID)
+	if pack.pluginContext == nil {
+		if ez := hookutil.GetEzByCollProperties(bw.schema.GetProperties(), pack.collectionID); ez != nil && !hookutil.IsClusterEncryptionEnabled() {
+			return nil, nil, nil, retry.Unrecoverable(merr.WrapErrServiceUnavailable(fmt.Sprintf("cipher plugin is not enabled for ezID=%d, collectionID=%d", ez.EzID, ez.CollectionID)))
+		}
+	}
+	var pluginContextPtr *indexcgopb.StoragePluginContext
+	err = retry.Do(ctx, func() error {
+		var getErr error
+		pluginContextPtr, getErr = bw.getPluginContext(pack)
+		if getErr != nil {
+			mlog.Warn(ctx, "failed to get plugin context for insert write",
+				mlog.FieldCollectionID(pack.collectionID),
+				mlog.FieldSegmentID(pack.segmentID),
+				mlog.Err(getErr))
+			return classifyStorageV3Err(getErr)
+		}
+		return nil
+	}, bw.writeRetryOpts...)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, retry.Unrecoverable(err)
 	}
 	writerFormat, schemaBasedFormats, err := bw.resolveInsertWriterFormats()
 	if err != nil {

@@ -79,6 +79,10 @@ type CollectionWorkLoad struct {
 	// than vanishing from the answer. See ChannelWorkload.ResourceGroup.
 	ResourceGroup  string
 	PreferredNodes map[string]int64
+	// ReadOnly tells that the channels only read. Once one channel of a
+	// read-only workload has failed, Execute cancels the others; a workload
+	// that writes keeps every channel running, see Execute.
+	ReadOnly bool
 }
 
 // ForChannel derives the ChannelWorkload for one shard of w, carrying every
@@ -129,8 +133,8 @@ func NewLBPolicyImpl(clientMgr ShardClientMgr) *LBPolicyImpl {
 	balancerMap[RefinedLookAside] = NewRefinedLookAsideBalancer(clientMgr)
 	balancerMap[RoundRobin] = NewRoundRobinBalancer()
 
-	balancePolicy := params.Params.ProxyCfg.ReplicaSelectionPolicy.GetValue()
 	getBalancer := func() LBBalancer {
+		balancePolicy := params.Params.ProxyCfg.ReplicaSelectionPolicy.GetValue()
 		if _, ok := balancerMap[balancePolicy]; !ok {
 			return balancerMap[LookAside]
 		}
@@ -548,10 +552,21 @@ func (lb *LBPolicyImpl) Execute(ctx context.Context, workload CollectionWorkLoad
 		return lb.ExecuteWithRetry(ctx, workload.ForChannel(channelList[0], preferredNodeID(workload, channelList[0])))
 	}
 
-	wg, _ := errgroup.WithContext(ctx)
+	// A read fails as soon as one channel has failed, so cancel the other
+	// channels then: otherwise they keep their QueryNodes busy with work whose
+	// result is discarded, and the error returns only after the slowest of
+	// them. A canceled attempt is neither retried nor held against its
+	// replica. A workload that writes keeps every channel on the caller's
+	// context: stopping a channel midway would leave its writes partly applied
+	// while the request reports another channel's error.
+	wg, gCtx := errgroup.WithContext(ctx)
+	channelCtx := ctx
+	if workload.ReadOnly {
+		channelCtx = gCtx
+	}
 	for _, channel := range channelList {
 		wg.Go(func() error {
-			return lb.ExecuteWithRetry(ctx, workload.ForChannel(channel, preferredNodeID(workload, channel)))
+			return lb.ExecuteWithRetry(channelCtx, workload.ForChannel(channel, preferredNodeID(workload, channel)))
 		})
 	}
 	return wg.Wait()

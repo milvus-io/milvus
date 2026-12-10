@@ -53,9 +53,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-// An immutable job/task source mismatch cannot be repaired by rescheduling.
-var errSnapshotTaskSource = errors.New("invalid snapshot task source")
-
 func WrapTaskLog(task ImportTask, fields ...mlog.Field) []mlog.Field {
 	res := []mlog.Field{
 		mlog.FieldTaskID(task.GetTaskID()),
@@ -101,6 +98,7 @@ func NewPreImportTasks(fileGroups [][]*internalpb.ImportFile,
 			JobID:        job.GetJobID(),
 			TaskID:       idStart + int64(i),
 			CollectionID: job.GetCollectionID(),
+			NodeID:       meta.NullNodeID,
 			State:        datapb.ImportTaskStateV2_Pending,
 			FileStats:    fileStats,
 			CreatedTime:  time.Now().Format(time.RFC3339),
@@ -427,7 +425,6 @@ func assemblePreImportRequest(task ImportTask, job ImportJob, importFiles []*int
 		Options:          job.GetOptions(),
 		TaskSlot:         task.GetTaskSlot(),
 		StorageConfig:    meta.CreateStorageConfig(),
-		PluginContext:    meta.GetReadPluginContext(job.GetOptions()),
 		SnapshotL0Source: l0Source,
 	}
 	if err := meta.WrapPluginContext(task.GetCollectionID(), job.GetSchema().GetProperties(), req); err != nil {
@@ -442,8 +439,33 @@ func AssembleImportRequest(task ImportTask, job ImportJob, mt *meta.Meta, alloc 
 	})
 	l0Source, err := importutilv2.SnapshotTaskL0Source(importFiles, job.GetSnapshotL0Sources())
 	if err != nil {
-		return nil, merr.Mark(err, errSnapshotTaskSource)
+		return nil, err
 	}
+	isL0Import := importutilv2.IsL0Import(job.GetOptions())
+	storageVersion := importStorageVersion(isL0Import)
+	useLoonFFI := importUseLoonFFI(isL0Import)
+
+	// Resolve source and target encryption contexts before allocating timestamps
+	// or ID ranges so dispatch retries do not consume allocator resources.
+	req := &datapb.ImportRequest{
+		ClusterID:        Params.CommonCfg.ClusterPrefix.GetValue(),
+		JobID:            task.GetJobID(),
+		TaskID:           task.GetTaskID(),
+		CollectionID:     task.GetCollectionID(),
+		PartitionIDs:     importTaskPartitionIDs(task, job),
+		Vchannels:        job.GetVchannels(),
+		Schema:           job.GetSchema(),
+		Files:            importFiles,
+		Options:          job.GetOptions(),
+		StorageConfig:    meta.CreateStorageConfig(),
+		StorageVersion:   storageVersion,
+		UseLoonFfi:       useLoonFFI,
+		SnapshotL0Source: l0Source,
+	}
+	if err := meta.WrapPluginContext(task.GetCollectionID(), job.GetSchema().GetProperties(), req); err != nil {
+		return nil, err
+	}
+
 	requestSegments := make([]*datapb.ImportRequestSegment, 0)
 	for _, segmentID := range task.(*Task).GetSegmentIDs() {
 		segment := mt.GetSegment(context.TODO(), segmentID)
@@ -462,7 +484,10 @@ func AssembleImportRequest(task ImportTask, job ImportJob, mt *meta.Meta, alloc 
 	if ts == 0 {
 		ts, err = alloc.AllocTimestamp(ctx)
 		if err != nil {
-			return nil, err
+			if !merr.IsMilvusError(err) && !merr.IsCanceledOrTimeout(err) {
+				return nil, merr.WrapErrServiceUnavailableErr(err, "allocate import timestamp")
+			}
+			return nil, merr.Wrap(err, "allocate import timestamp")
 		}
 	}
 
@@ -478,7 +503,10 @@ func AssembleImportRequest(task ImportTask, job ImportJob, mt *meta.Meta, alloc 
 	idRange, err := importid.ReserveLogIDs(job.GetSchema(), task.GetFileStats(),
 		alloc.AllocN, Params.CommonCfg.ClusterID.GetAsUint64())
 	if err != nil {
-		return nil, err
+		if !merr.IsMilvusError(err) && !merr.IsCanceledOrTimeout(err) {
+			return nil, merr.WrapErrServiceUnavailableErr(err, "reserve import log IDs")
+		}
+		return nil, merr.Wrap(err, "reserve import log IDs")
 	}
 
 	mlog.Info(context.TODO(), "pre-allocate ids and ts for import task", WrapTaskLog(task,
@@ -488,33 +516,10 @@ func AssembleImportRequest(task ImportTask, job ImportJob, mt *meta.Meta, alloc 
 		mlog.Uint64("ts", ts))...,
 	)
 
-	isL0Import := importutilv2.IsL0Import(job.GetOptions())
-	storageVersion := importStorageVersion(isL0Import)
-	useLoonFFI := importUseLoonFFI(isL0Import)
-
-	req := &datapb.ImportRequest{
-		ClusterID:        Params.CommonCfg.ClusterPrefix.GetValue(),
-		JobID:            task.GetJobID(),
-		TaskID:           task.GetTaskID(),
-		CollectionID:     task.GetCollectionID(),
-		PartitionIDs:     importTaskPartitionIDs(task, job),
-		Vchannels:        job.GetVchannels(),
-		Schema:           job.GetSchema(),
-		Files:            importFiles,
-		Options:          job.GetOptions(),
-		Ts:               ts,
-		IDRange:          idRange,
-		RequestSegments:  requestSegments,
-		StorageConfig:    meta.CreateStorageConfig(),
-		TaskSlot:         task.GetTaskSlot(),
-		StorageVersion:   storageVersion,
-		PluginContext:    meta.GetReadPluginContext(job.GetOptions()),
-		UseLoonFfi:       useLoonFFI,
-		SnapshotL0Source: l0Source,
-	}
-	if err := meta.WrapPluginContext(task.GetCollectionID(), job.GetSchema().GetProperties(), req); err != nil {
-		return nil, err
-	}
+	req.Ts = ts
+	req.IDRange = idRange
+	req.RequestSegments = requestSegments
+	req.TaskSlot = task.GetTaskSlot()
 	return req, nil
 }
 
@@ -1583,7 +1588,26 @@ func createSortCompactionTask(ctx context.Context,
 	return task, nil
 }
 
-// getImportSegmentIDsByVchannel returns all segment IDs (including sorted segments) belonging to
+// ImportTaskSegmentIDs returns the task's candidate outputs, including the V2
+// sort lineage. Publication determines which candidates can actually be loaded.
+func ImportTaskSegmentIDs(task ImportTask) []int64 {
+	switch t := task.(type) {
+	case *Task:
+		output := t.Task.Load()
+		original, sorted := output.GetSegmentIDs(), output.GetSortedSegmentIDs()
+		ids := make([]int64, 0, len(original)+len(sorted))
+		ids = append(ids, original...)
+		return append(ids, sorted...)
+	case *importTaskV3:
+		output := t.task.Load()
+		if output.GetState() == datapb.ImportTaskStateV2_Completed && output.GetSegmentId() != 0 {
+			return []int64{output.GetSegmentId()}
+		}
+	}
+	return nil
+}
+
+// GetImportSegmentIDsByVchannel returns all segment IDs (including sorted segments) belonging to
 // the given import job that are assigned to the given vchannel.
 // Called by the broadcast callback without holding importMeta's mutex.
 //
@@ -1595,15 +1619,7 @@ func GetImportSegmentIDsByVchannel(ctx context.Context, importMeta ImportMeta, m
 	tasks := importMeta.GetTaskByJob(ctx, jobID, WithType(ImportTaskType))
 	var segIDs []int64
 	for _, task := range tasks {
-		it, ok := task.(*Task)
-		if !ok {
-			continue
-		}
-		// Collect all candidate segment IDs from this task (safe copies).
-		candidates := make([]int64, 0, len(it.GetSegmentIDs())+len(it.GetSortedSegmentIDs()))
-		candidates = append(candidates, it.GetSegmentIDs()...)
-		candidates = append(candidates, it.GetSortedSegmentIDs()...)
-		for _, segID := range candidates {
+		for _, segID := range ImportTaskSegmentIDs(task) {
 			seg := mt.GetSegment(ctx, segID)
 			if seg == nil {
 				continue
@@ -1616,18 +1632,7 @@ func GetImportSegmentIDsByVchannel(ctx context.Context, importMeta ImportMeta, m
 	}
 	tasks = importMeta.GetTaskByJob(ctx, jobID, WithType(ImportTaskV3Type))
 	for _, task := range tasks {
-		it, ok := task.(*importTaskV3)
-		if !ok {
-			continue
-		}
-		if it.GetState() != datapb.ImportTaskStateV2_Completed {
-			continue
-		}
-		var candidates []int64
-		if segmentID := it.task.Load().GetSegmentId(); segmentID != 0 {
-			candidates = append(candidates, segmentID)
-		}
-		for _, segID := range candidates {
+		for _, segID := range ImportTaskSegmentIDs(task) {
 			seg := mt.GetSegment(ctx, segID)
 			if seg == nil {
 				continue

@@ -46,6 +46,10 @@ func (s *Server) Start(ctx context.Context) (err error) {
 
 // initBasicComponent initialize all underlying dependency for streamingcoord.
 func (s *Server) initBasicComponent(ctx context.Context) (err error) {
+	if err := resource.Resource().TopologyCatalog().MigrateLegacyPChannels(ctx); err != nil {
+		s.logger.Warn(ctx, "migrate legacy PChannels failed", mlog.Err(err))
+		return err
+	}
 	futures := make([]*conc.Future[struct{}], 0)
 	futures = append(futures, conc.Go(func() (struct{}, error) {
 		s.logger.Info(ctx, "start recovery balancer...")

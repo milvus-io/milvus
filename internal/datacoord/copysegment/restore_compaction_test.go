@@ -34,11 +34,11 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metacache"
 	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
-	"github.com/milvus-io/milvus/internal/snapshotio"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	snapshotio "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -362,7 +362,7 @@ func TestLoadCopySnapshotPreservesLegacyFingerprintAfterRestart(t *testing.T) {
 			require.NoError(t, err)
 			job := restored.GetJob(ctx, 100)
 			require.Nil(t, job.(*Job).SnapshotCache.data)
-			got, err := loadCopySnapshot(ctx, job, source)
+			got, err := loadCopySnapshot(ctx, job, source, nil)
 			require.NoError(t, err)
 			require.True(t, proto.Equal(legacySegment, got.Segments[0]))
 
@@ -372,7 +372,7 @@ func TestLoadCopySnapshotPreservesLegacyFingerprintAfterRestart(t *testing.T) {
 			require.NoError(t, err)
 			restored, err = NewCopySegmentMeta(ctx, catalog, nil, nil, source, nil)
 			require.NoError(t, err)
-			_, err = loadCopySnapshot(ctx, restored.GetJob(ctx, 100), source)
+			_, err = loadCopySnapshot(ctx, restored.GetJob(ctx, 100), source, nil)
 			require.ErrorContains(t, err, "external snapshot changed after restore job creation")
 		})
 	}

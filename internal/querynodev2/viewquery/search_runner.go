@@ -13,11 +13,11 @@ type SearchTaskRunner interface {
 	Search(ctx context.Context, collection *segments.Collection, selected []segments.Segment, req *querypb.SearchRequest, serverID int64) (*internalpb.SearchResults, error)
 }
 
-type searchTaskRunner struct{}
+type searchTaskRunner struct{ schedule ScheduleRead }
 
 func (r searchTaskRunner) Search(ctx context.Context, collection *segments.Collection, selected []segments.Segment, req *querypb.SearchRequest, serverID int64) (*internalpb.SearchResults, error) {
-	task := tasks.NewSearchTask(ctx, collection, nil, req, serverID)
-	if err := task.ExecuteOnSegments(selected); err != nil {
+	task := tasks.NewSearchTaskOnSegments(ctx, collection, selected, req, serverID)
+	if err := r.schedule(task); err != nil {
 		return nil, err
 	}
 	return task.SearchResult(), nil

@@ -1624,7 +1624,7 @@ TEST(SearchOnSealedColumnCancellation,
                     nullable ? "lazy-nullable-search-ctx" : "lazy-search-ctx",
                     std::move(chunks));
             });
-        std::shared_ptr<ChunkedColumnInterface> column =
+        std::shared_ptr<ChunkStorage> column =
             std::make_shared<ProxyChunkColumn>(
                 group, field_id, schema[field_id]);
         auto search_info = MakeNullableRawVectorSearchInfo(field_id, 2);

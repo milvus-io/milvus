@@ -65,7 +65,7 @@ func TestQueryNodeLoadConfigPublishesNativeLimits(t *testing.T) {
 	enabledKey := pt.QueryNodeCfg.LoadAsyncReadEnabled.Key
 	bytesKey := pt.QueryNodeCfg.LoadTransientBudgetBytes.Key
 	slotsKey := pt.QueryNodeCfg.LoadAdmissionSlots.Key
-	cpuSlots := int64(2 * hardware.GetCPUNum())
+	cpuSlots := int64(10 * hardware.GetCPUNum())
 	expect := func(wantBytes, wantSlots int64) {
 		t.Helper()
 		gotBytes, gotSlots := nativeLoadAdmissionLimits(t)
@@ -73,7 +73,9 @@ func TestQueryNodeLoadConfigPublishesNativeLimits(t *testing.T) {
 		assert.Equal(t, wantSlots, gotSlots)
 	}
 
-	registerQueryNodeLoadConfig(t.Context(), pt, applyQueryNodeLoadConfig)
+	require.NoError(t, registerQueryNodeLoadConfig(t.Context(), pt, applyQueryNodeLoadConfig))
+	expect(2*1024*1024*1024, cpuSlots)
+	require.NoError(t, pt.Save(enabledKey, "false"))
 	expect(0, 0)
 	// A value equal to ParamItem.DefaultValue is still explicit. It must take
 	// effect even though the legacy-mode effective default was unlimited.
@@ -100,8 +102,10 @@ func TestQueryNodeLoadConfigPublishesNativeLimits(t *testing.T) {
 	expect(1234, cpuSlots)
 	require.NoError(t, pt.Remove(bytesKey))
 	expect(2*1024*1024*1024, cpuSlots)
-	require.NoError(t, pt.Reset(enabledKey))
+	require.NoError(t, pt.Save(enabledKey, "false"))
 	expect(0, 0)
+	require.NoError(t, pt.Reset(enabledKey))
+	expect(2*1024*1024*1024, cpuSlots)
 }
 
 func TestCommonCoreCallbacksDoNotOwnLoadAdmission(t *testing.T) {
@@ -211,7 +215,7 @@ func TestQueryNodeLoadConfigInvalidLimitsStayBounded(t *testing.T) {
 		require.NoError(t, pt.Save(pt.QueryNodeCfg.LoadAsyncReadEnabled.Key, enabled))
 		bytes, slots := nativeLoadAdmissionLimits(t)
 		assert.EqualValues(t, paramtable.DefaultLoadTransientBudgetBytes, bytes)
-		assert.EqualValues(t, 2*hardware.GetCPUNum(), slots)
+		assert.EqualValues(t, 10*hardware.GetCPUNum(), slots)
 	}
 }
 
@@ -322,4 +326,35 @@ func TestQueryNodeLoadConfigReportsStartupFailureAndAllowsRefresh(t *testing.T) 
 	require.ErrorIs(t, err, failure)
 	require.NoError(t, pt.Save(pt.QueryNodeCfg.LoadAdmissionSlots.Key, "7"))
 	assert.Equal(t, 2, calls)
+}
+
+func TestQueryNodeLoadSchedulingWeightsRefresh(t *testing.T) {
+	pt := &paramtable.ComponentParam{}
+	pt.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true), paramtable.SkipEnv(true), paramtable.Files(nil)))
+	item := &pt.QueryNodeCfg.LoadSchedulingWeights
+	var got [3]int
+	registerQueryNodeLoadSchedulingWeights(pt, func(urgent, high, low int) {
+		got = [3]int{urgent, high, low}
+	})
+	require.Equal(t, [3]int{32, 8, 1}, got)
+	legacy := item.FallbackKeys[0]
+	for _, step := range []struct {
+		key, value string
+		remove     bool
+		want       [3]int
+	}{
+		{legacy, "4,2,1", false, [3]int{4, 2, 1}},
+		{item.Key, " 8, 4, 2 ", false, [3]int{8, 4, 2}},
+		{legacy, "3,2,1", false, [3]int{8, 4, 2}},
+		{item.Key, "0,1,1", false, [3]int{32, 8, 1}},
+		{item.Key, "", true, [3]int{3, 2, 1}},
+		{legacy, "", true, [3]int{32, 8, 1}},
+	} {
+		if step.remove {
+			require.NoError(t, pt.Remove(step.key))
+		} else {
+			require.NoError(t, pt.Save(step.key, step.value))
+		}
+		require.Equal(t, step.want, got, step.key)
+	}
 }

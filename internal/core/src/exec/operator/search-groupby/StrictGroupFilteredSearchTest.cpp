@@ -1242,8 +1242,8 @@ TEST(GroupMembershipTest, CancellationDuringRawScanStopsBeforeNextChunk) {
             column_ = std::make_shared<CancellingColumn>(
                 std::move(slot), (*schema)[field], source, pins);
         }
-        std::shared_ptr<ChunkedColumnInterface>
-        GetChunkedColumn(FieldId) const override {
+        std::shared_ptr<ColumnInterface>
+        GetColumn(FieldId) const override {
             return column_;
         }
         bool
@@ -1272,7 +1272,7 @@ TEST(GroupMembershipTest, CancellationDuringRawScanStopsBeforeNextChunk) {
 
      private:
         std::vector<int64_t> values_;
-        std::shared_ptr<ChunkedColumnInterface> column_;
+        std::shared_ptr<ChunkStorage> column_;
     };
     auto schema = std::make_shared<Schema>();
     auto field = schema->AddDebugField("group", DataType::INT64);

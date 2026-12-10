@@ -55,6 +55,7 @@
 #include "storage/AsyncIndexEntryReader.h"
 #include "index/IndexLoadPlan.h"
 #include "storage/IndexEntryFormat.h"
+#include "storage/LoadScheduling.h"
 #include "storage/AsyncLoadExecutor.h"
 #include "storage/LocalFileIOPool.h"
 #include "storage/IndexEntryTarget.h"
@@ -120,7 +121,7 @@ OpenAsyncReader(std::shared_ptr<milvus::InputStream> input) {
     return folly::coro::blockingWait(
         AsyncIndexEntryReader::Open(
             input, 0, milvus::proto::common::LoadPriority::HIGH, {})
-            .scheduleOn(milvus::storage::ResolveAsyncLoadExecutor(
+            .scheduleOn(milvus::storage::ResolveLoadExecutor(
                 {}, milvus::proto::common::LoadPriority::HIGH)));
 }
 }  // namespace
@@ -233,6 +234,21 @@ class MockCipherPlugin : public plugin::ICipherPlugin {
     std::shared_ptr<plugin::IDecryptor>
     GetDecryptor(int64_t, int64_t, const std::string&) const override {
         return std::make_shared<MockDecryptor>();
+    }
+
+    std::pair<std::shared_ptr<plugin::IEncryptor>, std::string>
+    GetEncryptorForKeyset(int64_t ez_id,
+                          int64_t coll_id,
+                          const std::string&) override {
+        return GetEncryptor(ez_id, coll_id);
+    }
+
+    std::shared_ptr<plugin::IDecryptor>
+    GetDecryptorForKeyset(int64_t ez_id,
+                          int64_t coll_id,
+                          const std::string&,
+                          const std::string& safe_key) const override {
+        return GetDecryptor(ez_id, coll_id, safe_key);
     }
 };
 
@@ -479,7 +495,7 @@ TEST_F(AsyncIndexEntryReaderTest,
     milvus::test::ScopedLoadTransientBudget budget_guard(1);
     auto& budget = LoadAdmissionController::GetInstance();
     auto held = folly::coro::blockingWait(
-        budget.AcquireAsync({1, 1}, LoadAdmissionPriority::High));
+        budget.AcquireAsync({1, 1}, LoadSchedulingPriority::High));
     auto direct_file = std::make_shared<milvus::test::ControlledDirectReadFile>(
         ReadLocalFileBytes(GetRootPath() + "/" + file_path));
     auto input = std::make_shared<RemoteInputStream>(direct_file);
@@ -492,7 +508,7 @@ TEST_F(AsyncIndexEntryReaderTest,
                     0,
                     milvus::proto::common::LoadPriority::HIGH,
                     cancel.getToken())
-                    .scheduleOn(milvus::storage::ResolveAsyncLoadExecutor(
+                    .scheduleOn(milvus::storage::ResolveLoadExecutor(
                         {}, milvus::proto::common::LoadPriority::HIGH)));
             return milvus::ErrorCode::Success;
         } catch (const milvus::SegcoreError& error) {
@@ -534,7 +550,7 @@ TEST_F(AsyncIndexEntryReaderTest,
                 0,
                 milvus::proto::common::LoadPriority::HIGH,
                 cancel.getToken())
-                .scheduleOn(ResolveAsyncLoadExecutor(
+                .scheduleOn(ResolveLoadExecutor(
                     {}, milvus::proto::common::LoadPriority::HIGH)));
     });
     auto drain = folly::makeGuard([&] {
@@ -552,7 +568,7 @@ TEST_F(AsyncIndexEntryReaderTest,
     EXPECT_GT(direct->DirectReadCalls()[2].nbytes, 64 * 1024);
     auto& admission = LoadAdmissionController::GetInstance();
     const bool acquired =
-        admission.TryAcquire({1024, 1}, LoadAdmissionPriority::High);
+        admission.TryAcquire({1024, 1}, LoadSchedulingPriority::High);
     if (acquired)
         admission.Release({1024, 1});
     EXPECT_TRUE(acquired);
@@ -698,7 +714,7 @@ TEST_F(AsyncIndexEntryReaderTest,
     auto pending = std::async(std::launch::async, [&] {
         return folly::coro::blockingWait(
             AsyncIndexEntryReader::Open(input, 0, priority, cancel.getToken())
-                .scheduleOn(ResolveAsyncLoadExecutor({}, priority)));
+                .scheduleOn(ResolveLoadExecutor({}, priority)));
     });
     auto cleanup = folly::makeGuard([&] {
         cancel.requestCancellation();
@@ -720,7 +736,7 @@ TEST_F(AsyncIndexEntryReaderTest,
     lease.Release();
     const auto opened = OpenAsyncReader(input);
     EXPECT_EQ(opened->IndexMeta().at("value").get<int>(), 17);
-    ASSERT_TRUE(admission.TryAcquire({0, 1}, LoadAdmissionPriority::High));
+    ASSERT_TRUE(admission.TryAcquire({0, 1}, LoadSchedulingPriority::High));
     admission.Release({0, 1});
 }
 
@@ -1069,7 +1085,7 @@ TEST_F(AsyncIndexEntryReaderTest,
     admission.SetCapacitySlots(2);
     // Another load consumes one slot without consuming any byte budget.
     auto held = folly::coro::blockingWait(
-        admission.AcquireAsync({0, 1}, LoadAdmissionPriority::High));
+        admission.AcquireAsync({0, 1}, LoadSchedulingPriority::High));
 
     auto target = std::make_shared<std::vector<uint8_t>>(data.size());
     std::vector<EntryLoadPlan> entries;
@@ -1117,7 +1133,7 @@ TEST_F(AsyncIndexEntryReaderTest,
     EXPECT_EQ(*target, data);
     EXPECT_LE(direct_file->PeakInflight(), 2);
     admission.SetCapacitySlots(2);
-    ASSERT_TRUE(admission.TryAcquire({0, 2}, LoadAdmissionPriority::High));
+    ASSERT_TRUE(admission.TryAcquire({0, 2}, LoadSchedulingPriority::High));
     admission.Release({0, 2});
 }
 
@@ -1257,7 +1273,7 @@ TEST_F(AsyncIndexEntryReaderTest, ReadEntriesAcceptsDisjointAndEmptyTargets) {
 }
 
 TEST_F(AsyncIndexEntryReaderTest,
-       FileSliceHoldsAdmissionUntilLimitedWriteCompletes) {
+       FileSliceHoldsAdmissionUntilQueuedWriteCompletes) {
     const auto data = GeneratePattern(kStreamSliceAlignment);
     milvus::test::ScopedLoadTransientBudget budget_guard(
         2 * data.size() + 2 * FileWriter::ALIGNMENT_MASK);
@@ -1285,7 +1301,9 @@ TEST_F(AsyncIndexEntryReaderTest,
     direct->SetAutoComplete(false);
     const auto local = GetRootPath() + "/limited_file_slice";
     auto staging = std::make_shared<IndexFileTarget>(local, data.size(), false);
-    auto permit = pool.AcquireWritePermit();
+    std::promise<void> release_worker;
+    auto worker_release = release_worker.get_future().share();
+    bool worker_released = false;
     auto load = std::async(std::launch::async, [&] {
         return folly::coro::blockingWait(ReadEntriesForTest(
             *reader,
@@ -1293,29 +1311,43 @@ TEST_F(AsyncIndexEntryReaderTest,
             milvus::proto::common::LoadPriority::LOW));
     });
     auto drain = folly::makeGuard([&] {
-        permit = {};
+        if (!worker_released) {
+            release_worker.set_value();
+        }
         direct->SetAutoComplete(true);
         for (size_t i = 0; i < direct->DirectReadCalls().size(); ++i)
             direct->Complete(i);
     });
     ASSERT_TRUE(direct->WaitForCallCount(1));
+    // Target preparation has finished; hold the sole worker before the read
+    // completes so its finalization waits in the local I/O queue.
+    std::promise<void> worker_started;
+    auto started = worker_started.get_future();
+    pool.GetExecutor()->add(
+        [worker_started = std::move(worker_started), worker_release]() mutable {
+            worker_started.set_value();
+            worker_release.wait();
+        });
+    ASSERT_EQ(started.wait_for(std::chrono::seconds(2)),
+              std::future_status::ready);
     direct->Complete(0);
     EXPECT_EQ(load.wait_for(std::chrono::milliseconds(100)),
               std::future_status::timeout);
     EXPECT_EQ(std::filesystem::file_size(local), 0);
     const bool admitted =
-        budget.TryAcquire({1, 1}, LoadAdmissionPriority::High);
+        budget.TryAcquire({1, 1}, LoadSchedulingPriority::High);
     EXPECT_FALSE(admitted);
     if (admitted)
         budget.Release({1, 1});
-    permit = {};
+    release_worker.set_value();
+    worker_released = true;
     ASSERT_EQ(load.wait_for(std::chrono::seconds(2)),
               std::future_status::ready);
     auto plan = load.get();
     EXPECT_EQ(ReadLocalFileBytes(local), data);
     EXPECT_THROW(staging->WriteAt(0, nullptr, 0), milvus::SegcoreError);
     const bool released =
-        budget.TryAcquire({1, 1}, LoadAdmissionPriority::High);
+        budget.TryAcquire({1, 1}, LoadSchedulingPriority::High);
     EXPECT_TRUE(released);
     if (released)
         budget.Release({1, 1});
@@ -1702,7 +1734,7 @@ TEST_F(AsyncIndexEntryReaderTest, EncryptedMaterializationUsesSharedExecutor) {
         auto reader = folly::coro::blockingWait(
             AsyncIndexEntryReader::Open(input, 100, priority)
                 .scheduleOn(
-                    milvus::storage::ResolveAsyncLoadExecutor({}, priority)));
+                    milvus::storage::ResolveLoadExecutor({}, priority)));
         auto target = std::make_shared<std::vector<uint8_t>>(data.size());
         auto other_target =
             std::make_shared<std::vector<uint8_t>>(other_data.size());
@@ -1746,7 +1778,7 @@ TEST_F(AsyncIndexEntryReaderTest, EncryptedMaterializationUsesSharedExecutor) {
         auto plan = folly::coro::blockingWait(
             ReadEntriesForTest(*reader, std::move(entries), priority)
                 .scheduleOn(
-                    milvus::storage::ResolveAsyncLoadExecutor({}, priority)));
+                    milvus::storage::ResolveLoadExecutor({}, priority)));
         EXPECT_EQ(*target, data);
         EXPECT_EQ(*other_target, other_data);
 
@@ -1755,7 +1787,7 @@ TEST_F(AsyncIndexEntryReaderTest, EncryptedMaterializationUsesSharedExecutor) {
                 << read.thread_name;
         }
         EXPECT_TRUE(budget.TryAcquire({kStreamSliceAlignment, 1},
-                                      LoadAdmissionPriority::High));
+                                      LoadSchedulingPriority::High));
         budget.Release({kStreamSliceAlignment, 1});
     }
 }

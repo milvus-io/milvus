@@ -225,16 +225,24 @@ func (suite *SimulationSuite) TestDispatchToVchannels() {
 
 func (suite *SimulationSuite) TestMerge() {
 	// Produce msgs.
+	var producers sync.WaitGroup
 	produceCtx, produceCancel := context.WithCancel(suite.ctx)
+	defer produceCancel()
 	for pchannel, producer := range suite.pchannel2Producer {
-		suite.wg.Add(1)
-		go produceMsgs(suite.T(), produceCtx, suite.wg, producer, suite.pchannel2Vchannels[pchannel])
+		producers.Add(1)
+		go produceMsgs(suite.T(), produceCtx, &producers, producer, suite.pchannel2Vchannels[pchannel])
 	}
 
 	// Get random msg positions to seek for each vchannel.
+	var seeks sync.WaitGroup
 	for pchannel, vchannels := range suite.pchannel2Vchannels {
-		getRandomSeekPositions(suite.T(), suite.ctx, suite.factory, pchannel, vchannels)
+		seeks.Go(func() {
+			getRandomSeekPositions(suite.T(), suite.ctx, suite.factory, pchannel, vchannels)
+		})
 	}
+	seeks.Wait()
+	produceCancel()
+	producers.Wait()
 
 	// Register vchannels.
 	for _, vchannels := range suite.pchannel2Vchannels {
@@ -248,16 +256,16 @@ func (suite *SimulationSuite) TestMerge() {
 			))
 			suite.NoError(err)
 			helper.output = output
-		}
-	}
-
-	// Mock pipelines consume messages.
-	for _, vchannels := range suite.pchannel2Vchannels {
-		for vchannel, helper := range vchannels {
+			// Drain each subscription as soon as it is registered. Replaying its
+			// backlog can fill the target while later registrations are in flight.
 			suite.wg.Add(1)
 			go consumeMsgsFromTargets(suite.T(), suite.ctx, suite.wg, vchannel, helper)
 		}
 	}
+
+	// Publish past every seek position so subscribers at the previous tail
+	// and subscribers replaying earlier packs converge on the same tick.
+	suite.produceFinalTick()
 
 	// Verify dispatchers merged.
 	suite.Eventually(func() bool {
@@ -272,8 +280,7 @@ func (suite *SimulationSuite) TestMerge() {
 		return true
 	}, 15*time.Second, 100*time.Millisecond)
 
-	// Stop produce and verify pub-sub messages number.
-	produceCancel()
+	// Verify pub-sub messages number.
 	suite.Eventually(func() bool {
 		for _, vchannels := range suite.pchannel2Vchannels {
 			for vchannel, helper := range vchannels {
@@ -311,10 +318,12 @@ func (suite *SimulationSuite) TestSplit() {
 	defer paramtable.Get().Reset(paramtable.Get().MQCfg.TargetBufSize.Key)
 
 	// Produce msgs.
+	var producers sync.WaitGroup
 	produceCtx, produceCancel := context.WithCancel(suite.ctx)
+	defer produceCancel()
 	for pchannel, producer := range suite.pchannel2Producer {
-		suite.wg.Add(1)
-		go produceMsgs(suite.T(), produceCtx, suite.wg, producer, suite.pchannel2Vchannels[pchannel])
+		producers.Add(1)
+		go produceMsgs(suite.T(), produceCtx, &producers, producer, suite.pchannel2Vchannels[pchannel])
 	}
 
 	// Register vchannels.
@@ -348,15 +357,14 @@ func (suite *SimulationSuite) TestSplit() {
 	}
 
 	// Inject additional messages into targets to trigger lag and split.
-	injectCtx, injectCancel := context.WithCancel(context.Background())
+	var injectors sync.WaitGroup
+	injectCtx, injectCancel := context.WithCancel(suite.ctx)
 	const splitNumPerPchannel = 3
 	for pchannel, vchannels := range suite.pchannel2Vchannels {
 		cnt := 0
 		for vchannel := range vchannels {
-			suite.wg.Add(1)
 			targetCh := getTargetChan(pchannel, vchannel)
-			go func() {
-				defer suite.wg.Done()
+			injectors.Go(func() {
 				for {
 					select {
 					case targetCh <- &MsgPack{}:
@@ -364,7 +372,7 @@ func (suite *SimulationSuite) TestSplit() {
 						return
 					}
 				}
-			}()
+			})
 			cnt++
 			if cnt == splitNumPerPchannel {
 				break
@@ -379,14 +387,19 @@ func (suite *SimulationSuite) TestSplit() {
 			suite.True(ok)
 			suite.T().Logf("verifing split, dispatcherNum = %d, splitNum+1 = %d, pchannel = %s\n",
 				manager.NumConsumer(), splitNumPerPchannel+1, pchannel)
-			if manager.NumConsumer() < 1 { // expected 1 mainDispatcher and 1 or more split deputyDispatchers
+			if manager.NumConsumer() < 2 { // expected 1 mainDispatcher and 1 or more split deputyDispatchers
 				return false
 			}
 		}
 		return true
 	}, 20*time.Second, 100*time.Millisecond)
 
+	// Fix the replay boundary before draining the delayed targets. A moving
+	// boundary need not coincide across dispatchers during a merge check.
+	produceCancel()
+	producers.Wait()
 	injectCancel()
+	injectors.Wait()
 
 	// Mock pipelines consume messages to trigger merged again.
 	for _, vchannels := range suite.pchannel2Vchannels {
@@ -409,8 +422,9 @@ func (suite *SimulationSuite) TestSplit() {
 		return true
 	}, 15*time.Second, 100*time.Millisecond)
 
-	// Stop produce and verify pub-sub messages number.
-	produceCancel()
+	// A new tick must reach every target through the merged dispatcher.
+	suite.produceFinalTick()
+	// Verify pub-sub message counts including the post-merge tick.
 	suite.Eventually(func() bool {
 		for _, vchannels := range suite.pchannel2Vchannels {
 			for vchannel, helper := range vchannels {
@@ -438,6 +452,16 @@ func (suite *SimulationSuite) TestSplit() {
 		}
 		return true
 	}, 15*time.Second, 100*time.Millisecond)
+}
+
+func (suite *SimulationSuite) produceFinalTick() {
+	for pchannel, producer := range suite.pchannel2Producer {
+		err := producer.Produce(suite.ctx, &msgstream.MsgPack{Msgs: []msgstream.TsMsg{genTimeTickMsg(typeutil.MaxTimestamp)}})
+		suite.Require().NoError(err)
+		for _, helper := range suite.pchannel2Vchannels[pchannel] {
+			helper.pubPackNum.Inc()
+		}
+	}
 }
 
 func (suite *SimulationSuite) TearDownTest() {

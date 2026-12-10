@@ -182,8 +182,9 @@ TextIndexReader::TextIndexReader(
                       nullptr) {
 }
 
-TextIndex::TextIndex(std::shared_ptr<const TextIndexStorage> storage)
-    : storage_(std::move(storage)) {
+TextIndex::TextIndex(std::shared_ptr<const TextIndexStorage> storage,
+                     Domain domain)
+    : storage_(std::move(storage)), domain_(domain) {
     AssertInfo(
         std::get<std::shared_ptr<const TextIndexStorage>>(storage_) != nullptr,
         "text index requires storage");
@@ -192,7 +193,8 @@ TextIndex::TextIndex(std::shared_ptr<const TextIndexStorage> storage)
 TextIndex::TextIndex(
     std::shared_ptr<cachinglayer::CacheSlot<TextIndexStorage>> slot,
     IndexMetadata metadata)
-    : storage_(CachedStorage{std::move(slot), metadata}) {
+    : storage_(CachedStorage{std::move(slot), metadata}),
+      domain_(metadata.domain) {
     AssertInfo(std::get<CachedStorage>(storage_).slot != nullptr,
                "text index requires a cache slot");
     AssertInfo(!metadata.count || *metadata.count >= 0,
@@ -234,10 +236,11 @@ TextIndex::Metadata() const {
         return cached->metadata;
     const auto& storage =
         *std::get<std::shared_ptr<const TextIndexStorage>>(storage_);
-    return {ReaderCaps{.text_match = true},
-            Domain::Row,
-            storage.value_type_,
-            storage.count_};
+    return {
+        ReaderCaps{.text_match = true, .nested = domain_ == Domain::Element},
+        domain_,
+        storage.value_type_,
+        storage.count_};
 }
 
 IIndexReaderBasePtr
@@ -304,7 +307,7 @@ TextIndexReader::Caps() const {
 
 Domain
 TextIndexReader::CoordDomain() const {
-    return Domain::Row;
+    return index_->Metadata().domain;
 }
 
 int64_t

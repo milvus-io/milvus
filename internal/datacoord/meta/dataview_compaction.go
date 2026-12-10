@@ -72,6 +72,7 @@ func (m *Meta) LoadableProjection(ctx context.Context, collectionID int64, previ
 
 	var indexes []*model.Index
 	if m.IndexCatalog != nil {
+		// Let the state check distinguish confirmed flat from a cold schema.
 		indexes = m.IndexCatalog.GetIndexesForCollection(collectionID, "")
 	}
 	collection := m.GetCollection(collectionID)
@@ -89,7 +90,7 @@ func (m *Meta) LoadableProjection(ctx context.Context, collectionID int64, previ
 			ready[id] = true // Ordinary Flush keeps its existing publication contract.
 			return true
 		}
-		if requireSorted && !segment.GetIsSorted() && !segment.GetIsSortedByNamespace() {
+		if requireSorted && !segment.GetIsSorted() {
 			ready[id] = false
 			return false
 		}

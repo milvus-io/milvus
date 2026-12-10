@@ -74,10 +74,9 @@ delivers AlterWAL(T) once, without a second confirmation at T. Reusing a backend
 after an intervening switch starts at the new S, never at its historical earliest
 or its moving latest position. An unreferenced prepared anchor is not a switch.
 
-Before the first hot switch, RecoveryStorage publishes recovery magic 4 through
-its normal owner-fenced checkpoint publisher, without advancing the data point.
-Older binaries reject this magic rather than interpreting a linked record as a
-legacy checkpoint-reset operation. A failed publication prevents the switch.
+Writer initialization publishes recovery magic 2 before admitting appends.
+Readers of that format follow linked WAL records, so the first hot switch uses
+the ordinary append path.
 
 Upgrade operations prohibit AlterWAL during the upgrade and enable hot switching
 only after all relevant nodes understand the linked format. Operations also
@@ -124,7 +123,6 @@ sequenceDiagram
     participant O as Old backend
     participant N as Target backend
     participant R as RecoveryStorage
-    Note over A,R: First switch only: publish reader capability magic 4
     Note over A,N: Sync exclusion + PChannel exclusive append lock
     A->>N: Persist anchor S at T
     A->>O: Persist AlterWAL(T, S)
@@ -257,9 +255,9 @@ live operation. There is no tail-query API or separate chain-discovery scan.
    local RecoveryBarrier through auto and rebuilds the recovery reader after S,
    with the new exact barrier as its startup pause point. Reallocate
    the barrier timestamp after acquiring that writer, and use target-local
-   LastConfirmed. Each leg's expected barrier is identified by its exact native
-   ID, WAL name and timestamp. The old leg stops at AlterWAL and does not consume
-   its later probe barrier. If the chain returns to that backend, the old probe
+   LastConfirmed. Each leg's expected RecoveryBarrier has its own TSO timestamp.
+   Physical retries keep its timestamp and may receive different native IDs.
+   The old leg stops at AlterWAL and does not consume its later probe barrier. If the chain returns to that backend, the old probe
    may appear after the return anchor; it is ordinary historical confirmation,
    never the new leg's completion marker.
 4. Repeat until the current leg reaches its own RecoveryBarrier. At an AlterWAL

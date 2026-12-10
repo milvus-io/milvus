@@ -21,7 +21,6 @@ import (
 	"testing"
 
 	"github.com/bytedance/mockey"
-	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -29,15 +28,9 @@ import (
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/querycoord"
-	"github.com/milvus-io/milvus/internal/querycoordv2/checkers"
-	"github.com/milvus-io/milvus/internal/querycoordv2/dist"
 	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
-	"github.com/milvus-io/milvus/internal/querycoordv2/observers"
 	"github.com/milvus-io/milvus/internal/querycoordv2/params"
 	"github.com/milvus-io/milvus/internal/querycoordv2/session"
-	"github.com/milvus-io/milvus/internal/querycoordv2/task"
-	"github.com/milvus-io/milvus/internal/querycoordv2/utils"
-	"github.com/milvus-io/milvus/internal/util/proxyutil"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/internal/views/coord/coordview"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
@@ -52,21 +45,12 @@ type OpsServiceSuite struct {
 	suite.Suite
 
 	// Dependencies
-	kv             kv.MetaKv
-	store          metastore.QueryCoordCatalog
-	dist           *meta.DistributionManager
-	meta           *meta.Meta
-	targetMgr      *meta.TargetManager
-	broker         *meta.MockBroker
-	targetObserver *observers.TargetObserver
-	cluster        *session.MockCluster
-	nodeMgr        *session.NodeManager
-	taskScheduler  *task.MockScheduler
-	proxyManager   *proxyutil.MockProxyClientManager
-
-	distMgr           *meta.DistributionManager
-	distController    *dist.MockController
-	checkerController *checkers.CheckerController
+	kv      kv.MetaKv
+	store   metastore.QueryCoordCatalog
+	meta    *meta.Meta
+	broker  *meta.MockBroker
+	cluster *session.MockCluster
+	nodeMgr *session.NodeManager
 
 	// Test object
 	server *Server
@@ -74,8 +58,6 @@ type OpsServiceSuite struct {
 
 func (suite *OpsServiceSuite) SetupSuite() {
 	paramtable.Init()
-	suite.proxyManager = proxyutil.NewMockProxyClientManager(suite.T())
-	suite.proxyManager.EXPECT().InvalidateCollectionMetaCache(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 }
 
 func (suite *OpsServiceSuite) SetupTest() {
@@ -92,62 +74,28 @@ func (suite *OpsServiceSuite) SetupTest() {
 	suite.kv = etcdkv.NewEtcdKV(cli, config.MetaRootPath.GetValue())
 
 	suite.store = querycoord.NewCatalog(suite.kv)
-	suite.dist = meta.NewDistributionManager(suite.nodeMgr)
 	suite.nodeMgr = session.NewNodeManager()
-	suite.meta = meta.NewMeta(params.RandomIncrementIDAllocator(), suite.store, suite.nodeMgr, metacache.NewMetaStore(nil))
+	suite.meta = meta.NewMeta(suite.store, suite.nodeMgr, metacache.NewMetaStore(nil))
 	suite.broker = meta.NewMockBroker(suite.T())
-	suite.targetMgr = meta.NewTargetManager(suite.broker, suite.meta, metacache.NewMetaStore(nil))
-	suite.targetObserver = observers.NewTargetObserver(
-		suite.meta,
-		suite.targetMgr,
-		suite.dist,
-		suite.broker,
-		suite.cluster,
-		suite.nodeMgr,
-	)
 	suite.cluster = session.NewMockCluster(suite.T())
-	suite.taskScheduler = task.NewMockScheduler(suite.T())
-	suite.taskScheduler.EXPECT().GetSegmentTaskDeltaSnapshot(mock.Anything, mock.Anything).Return(task.NewSegmentTaskDeltaSnapshot(nil, nil)).Maybe()
-	suite.taskScheduler.EXPECT().GetChannelTaskDelta(mock.Anything, mock.Anything).Return(0).Maybe()
-
-	meta.GlobalFailedLoadCache = meta.NewFailedLoadCache()
-	suite.distMgr = meta.NewDistributionManager(suite.nodeMgr)
-	suite.distController = dist.NewMockController(suite.T())
-
-	suite.checkerController = checkers.NewCheckerController(suite.meta, suite.distMgr,
-		suite.targetMgr, suite.nodeMgr, suite.taskScheduler, suite.broker)
 
 	suite.server = &Server{
 		kv:                  suite.kv,
 		store:               suite.store,
 		session:             sessionutil.NewSessionWithEtcd(context.Background(), Params.EtcdCfg.MetaRootPath.GetValue(), cli),
 		metricsCacheManager: metricsinfo.NewMetricsCacheManager(),
-		dist:                suite.dist,
 		meta:                suite.meta,
-		targetMgr:           suite.targetMgr,
 		broker:              suite.broker,
-		targetObserver:      suite.targetObserver,
 		nodeMgr:             suite.nodeMgr,
 		cluster:             suite.cluster,
-		taskScheduler:       suite.taskScheduler,
-		distController:      suite.distController,
 		ctx:                 context.Background(),
-		checkerController:   suite.checkerController,
 	}
-	suite.server.collectionObserver = observers.NewCollectionObserver(
-		suite.server.dist,
-		suite.server.meta,
-		suite.server.targetMgr,
-		suite.targetObserver,
-		suite.proxyManager,
-	)
 
 	suite.server.UpdateStateCode(commonpb.StateCode_Healthy)
 }
 
 func (suite *OpsServiceSuite) TestDeprecatedCheckers() {
-	// These compatibility endpoints must not touch the retired controller.
-	suite.server.checkerController = nil
+	// These compatibility endpoints keep their deprecated responses.
 	ctx := suite.T().Context()
 	for _, state := range []commonpb.StateCode{commonpb.StateCode_Healthy, commonpb.StateCode_Abnormal} {
 		suite.server.UpdateStateCode(state)
@@ -156,11 +104,11 @@ func (suite *OpsServiceSuite) TestDeprecatedCheckers() {
 		suite.ErrorIs(merr.Error(resp.GetStatus()), merr.ErrServiceUnimplemented)
 		suite.Contains(resp.GetStatus().GetReason(), "deprecated")
 		suite.Empty(resp.GetCheckerInfos())
-		status, err := suite.server.ActivateChecker(ctx, &querypb.ActivateCheckerRequest{CheckerID: int32(utils.BalanceChecker)})
+		status, err := suite.server.ActivateChecker(ctx, &querypb.ActivateCheckerRequest{CheckerID: 1})
 		suite.NoError(err)
 		suite.ErrorIs(merr.Error(status), merr.ErrServiceUnimplemented)
 		suite.Contains(status.GetReason(), "ResumeBalance")
-		status, err = suite.server.DeactivateChecker(ctx, &querypb.DeactivateCheckerRequest{CheckerID: int32(utils.BalanceChecker)})
+		status, err = suite.server.DeactivateChecker(ctx, &querypb.DeactivateCheckerRequest{CheckerID: 1})
 		suite.NoError(err)
 		suite.ErrorIs(merr.Error(status), merr.ErrServiceUnimplemented)
 		suite.Contains(status.GetReason(), "SuspendBalance")
@@ -232,8 +180,6 @@ func (suite *OpsServiceSuite) TestCheckQueryNodeDistributionDeprecated() {
 	// A deprecated endpoint must not read the retired distribution or Target,
 	// nor report success merely because the old resource sets are empty.
 	suite.server.nodeMgr = nil
-	suite.server.dist = nil
-	suite.server.targetMgr = nil
 	for _, state := range []commonpb.StateCode{commonpb.StateCode_Healthy, commonpb.StateCode_Abnormal} {
 		suite.server.UpdateStateCode(state)
 		for _, req := range []*querypb.CheckQueryNodeDistributionRequest{

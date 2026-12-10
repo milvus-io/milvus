@@ -39,9 +39,7 @@ import (
 // hasCreateCollectionPartitionKey reports whether schema uses partition-key
 // partitioning once RootCoord finishes preparing it. With preserve_field_ids=true,
 // system fields are recreated by RootCoord, so caller-supplied flags on them
-// are ignored and a namespace collection in partition_key mode gets its
-// partition-key role even when the minimal $namespace_id entry omits
-// IsPartitionKey=true.
+// are ignored.
 func hasCreateCollectionPartitionKey(schema *schemapb.CollectionSchema, properties []*commonpb.KeyValuePair, preserveFieldIDs bool) bool {
 	if !preserveFieldIDs {
 		_, err := typeutil.GetPartitionKeyFieldSchema(schema)
@@ -49,14 +47,14 @@ func hasCreateCollectionPartitionKey(schema *schemapb.CollectionSchema, properti
 	}
 	for _, field := range schema.GetFields() {
 		switch field.GetName() {
-		case RowIDFieldName, TimeStampFieldName, MetaFieldName, NamespaceFieldName:
+		case RowIDFieldName, TimeStampFieldName, MetaFieldName:
 			continue
 		}
 		if field.GetIsPartitionKey() {
 			return true
 		}
 	}
-	return schema.GetEnableNamespace() && !typeutil.IsExternalCollection(schema) && common.IsNamespaceModePartitionKey(properties...)
+	return false
 }
 
 // stripCreateOnlyProperties removes request-scoped CreateCollection directives
@@ -147,15 +145,13 @@ func validatePreservedFieldIDs(schema *schemapb.CollectionSchema) error {
 		return nil
 	}
 
-	metaFields, namespaceFields := 0, 0
+	metaFields := 0
 	for _, field := range schema.GetFields() {
 		switch field.GetName() {
 		case RowIDFieldName, TimeStampFieldName:
 			continue
 		case MetaFieldName:
 			metaFields++
-		case NamespaceFieldName:
-			namespaceFields++
 		}
 		if err := check(field.GetName(), field.GetFieldID()); err != nil {
 			return err
@@ -183,9 +179,6 @@ func validatePreservedFieldIDs(schema *schemapb.CollectionSchema) error {
 	if metaFields > 1 {
 		return merr.WrapErrParameterInvalidMsg("the schema contains more than one %s field", MetaFieldName)
 	}
-	if namespaceFields > 1 {
-		return merr.WrapErrParameterInvalidMsg("the schema contains more than one %s field", NamespaceFieldName)
-	}
 	if schema.GetEnableDynamicField() && metaFields == 0 {
 		return merr.WrapErrParameterInvalidMsg(
 			"collection %s enables the dynamic field, so with %s=true the schema fields must include the dynamic field: "+
@@ -197,25 +190,6 @@ func validatePreservedFieldIDs(schema *schemapb.CollectionSchema) error {
 		return merr.WrapErrParameterInvalidMsg(
 			"the schema contains the dynamic field %s but collection %s does not enable the dynamic field",
 			MetaFieldName, schema.GetName())
-	}
-	return nil
-}
-
-// checkPreservedNamespaceFieldID runs after RootCoord decided whether the
-// collection gets a namespace field: the request must carry its source ID
-// exactly when it does.
-func checkPreservedNamespaceFieldID(created bool, preservedID int64) error {
-	if created && preservedID < 0 {
-		return merr.WrapErrParameterInvalidMsg(
-			"the collection gets a namespace field, so with %s=true the schema fields must include it: "+
-				"name %s, data type VarChar, and the source field ID. Only its field ID is used; "+
-				"Milvus creates the field with its standard attributes",
-			util.PreserveFieldIdsKey, NamespaceFieldName)
-	}
-	if !created && preservedID >= 0 {
-		return merr.WrapErrParameterInvalidMsg(
-			"the schema contains the namespace field %s but the collection does not get a namespace field",
-			NamespaceFieldName)
 	}
 	return nil
 }

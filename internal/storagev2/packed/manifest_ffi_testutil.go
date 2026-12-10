@@ -29,10 +29,31 @@ import "C"
 
 import (
 	"runtime"
+	"testing"
 	"unsafe"
+
+	"github.com/bytedance/mockey"
+	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 )
+
+// HoldManifestFFIForTest occupies all manifest slots until cleanup and reports
+// the number of subsequent admission attempts. Run only in a nonparallel test.
+func HoldManifestFFIForTest(t *testing.T) func() int {
+	t.Helper()
+	require.NoError(t, acquireManifestFFI(t.Context()))
+	held := int64(1)
+	for manifestFFI.slots.TryAcquire(1) {
+		held++
+	}
+	admission := mockey.Mock(acquireManifestFFI).Build()
+	t.Cleanup(func() {
+		manifestFFI.slots.Release(held)
+		admission.UnPatch()
+	})
+	return admission.Times
+}
 
 func testManifestFieldIDsFromColumns(columnNames []*string, numColumns int) (map[int64]struct{}, error) {
 	var group C.LoonColumnGroup
@@ -86,4 +107,50 @@ func testManifestDeltaLogs(paths []*string, entries []uint32, count uint32) ([]*
 	runtime.KeepAlive(cPaths)
 	runtime.KeepAlive(entries)
 	return logs, err
+}
+
+// Exercise the borrowed-handle bridge, including malformed native metadata.
+// The returned Go values must survive freeing all native string storage.
+func testManifestIndexProjection(fault string) ([]ManifestIndexInfo, error) {
+	if fault == "nil" {
+		return manifestIndexInfos(nil, "test-manifest")
+	}
+	value := C.CString("value")
+	defer C.free(unsafe.Pointer(value))
+	fileKeys, propertyKeys, propertyValues := []*C.char{value}, []*C.char{value}, []*C.char{value}
+	index := C.LoonIndexInfo{
+		column_name: value, index_name: value, index_type: value, path: value,
+		index_file_keys: &fileKeys[0], num_index_file_keys: 1,
+		property_keys: &propertyKeys[0], property_values: &propertyValues[0], num_properties: 1,
+	}
+	manifest := C.LoonManifest{indexes: C.LoonIndexes{indexes: &index, num_indexes: 1}}
+	switch fault {
+	case "empty":
+		manifest.indexes.num_indexes = 0
+	case "indexes":
+		manifest.indexes.indexes = nil
+	case "column":
+		index.column_name = nil
+	case "type":
+		index.index_type = nil
+	case "path":
+		index.path = nil
+	case "file keys":
+		index.index_file_keys = nil
+	case "property keys":
+		index.property_keys = nil
+	case "property values":
+		index.property_values = nil
+	case "property key":
+		propertyKeys[0] = nil
+	case "property value":
+		propertyValues[0] = nil
+	case "file key":
+		fileKeys[0] = nil
+	case "minimal":
+		index.index_name, index.num_index_file_keys, index.num_properties = nil, 0, 0
+	}
+	result, err := manifestIndexInfos(&manifest, "test-manifest")
+	runtime.KeepAlive(&manifest)
+	return result, err
 }

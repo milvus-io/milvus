@@ -16,6 +16,7 @@
 package config
 
 import (
+	"slices"
 	"strings"
 	"sync"
 )
@@ -36,13 +37,12 @@ func NewEventDispatcher() *EventDispatcher {
 func (ed *EventDispatcher) Get(key string) []EventHandler {
 	ed.mut.RLock()
 	defer ed.mut.RUnlock()
-	return ed.registry[formatKey(key)]
+	return slices.Clone(ed.registry[formatKey(key)])
 }
 
 func (ed *EventDispatcher) Dispatch(event *Event) {
-	ed.mut.RLock()
-	defer ed.mut.RUnlock()
 	realKey := formatKey(event.Key)
+	ed.mut.RLock()
 	hs := append([]EventHandler(nil), ed.registry[realKey]...)
 	// Dispatch prefix handlers in addition to exact-key handlers.
 	for _, v := range ed.keyPrefix {
@@ -52,6 +52,9 @@ func (ed *EventDispatcher) Dispatch(event *Event) {
 			}
 		}
 	}
+	// OnEvent may call back into Register/Unregister, which need ed.mut.Lock,
+	// so it has to run after the read lock is released.
+	ed.mut.RUnlock()
 	for _, h := range hs {
 		h.OnEvent(event)
 	}
@@ -84,6 +87,8 @@ func (ed *EventDispatcher) RegisterForKeyPrefix(keyPrefix string, handler EventH
 	ed.keyPrefix = append(ed.keyPrefix, keyPrefix)
 }
 
+// Unregister removes the handler from future dispatch snapshots. A dispatch
+// that already copied the handler may still invoke it.
 func (ed *EventDispatcher) Unregister(key string, handler EventHandler) {
 	ed.mut.Lock()
 	defer ed.mut.Unlock()

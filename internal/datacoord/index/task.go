@@ -47,7 +47,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -174,8 +173,11 @@ func (it *indexBuildTask) GetTaskResource() taskcommon.Resource {
 		fieldID := it.indexMeta.GetFieldIDByIndexID(it.CollectionID, it.IndexID)
 		fieldSize := taskresource.EstimateFieldSize(segment, coll.Schema, fieldID)
 		if fieldSize <= 0 {
-			return taskresource.Default(), false
+			if _, known := meta.SegmentFieldLogicalSizes(segment.SegmentInfo).GetFields()[fieldID]; !known {
+				return taskresource.Default(), false
+			}
 		}
+		// A known zero still needs the index's CPU and FM-index row overhead.
 		if indexType == indexparamcheck.IndexFMINDEX {
 			return taskresource.FMIndex(EstimateFMIndexBuildPeakBytes(fieldSize, segment.GetNumOfRows(), indexParams)), true
 		}
@@ -218,7 +220,9 @@ func (it *indexBuildTask) UpdateStateWithMeta(state indexpb.JobState, failReason
 
 func (it *indexBuildTask) updateStateWithMeta(ctx context.Context, state indexpb.JobState, failReason string) error {
 	if it.indexMeta.UsesSegmentSummaries() && state == indexpb.JobState_JobStateFinished {
-		return it.finishUnpublishedTask(ctx, &workerpb.IndexTaskInfo{BuildID: it.BuildID, State: commonpb.IndexState_Finished})
+		return it.finishUnpublishedTask(ctx, &workerpb.IndexTaskInfo{
+			BuildID: it.BuildID, State: commonpb.IndexState_Finished, FailReason: failReason,
+		})
 	}
 	if err := it.indexMeta.UpdateIndexStateWithContext(ctx, it.BuildID, commonpb.IndexState(state), failReason); err != nil {
 		return err
@@ -240,6 +244,11 @@ func (it *indexBuildTask) UpdateTaskVersion(nodeID int64) error {
 }
 
 func (it *indexBuildTask) SetJobInfo(result *workerpb.IndexTaskInfo) error {
+	if it.indexMeta.isJSONFlatIndexByID(it.CollectionID, it.IndexID) {
+		// Ignore late results. The dispatch/poll guard cancels the worker and
+		// durably removes the existing task before removing it from scheduling.
+		return nil
+	}
 	published, err := it.publishIndexToManifest(result)
 	if err != nil {
 		return err
@@ -272,6 +281,12 @@ func (it *indexBuildTask) finishUnpublishedTask(ctx context.Context, result *wor
 // segment's current revision instead of the possibly-stale revision the build
 // was issued against.
 func (it *indexBuildTask) publishIndexToManifest(result *workerpb.IndexTaskInfo) (bool, error) {
+	switch it.indexMeta.indexKindByID(it.CollectionID, it.IndexID) {
+	case indexLogicalOnlyJSONFlat:
+		return false, nil
+	case indexUnknown:
+		return false, merr.Wrap(merr.ErrServiceUnavailable, "index field schema is not visible yet")
+	}
 	ctx := it.meta.Ctx
 	if result.GetState() != commonpb.IndexState_Finished {
 		return false, nil
@@ -325,12 +340,7 @@ func (it *indexBuildTask) publishIndexToManifest(result *workerpb.IndexTaskInfo)
 	if err != nil {
 		return false, err
 	}
-	// Backstop: never commit an entry the fail-closed readers would refuse.
-	// GC's retraction resolve and the startup reload both gate on
-	// manifestIndexFilePathInfo, so an entry it rejects could never be retired
-	// and, with the record manifest-resident, would abort every restart. Fail
-	// this publish attempt - do NOT fall back to legacy - so the retry
-	// surfaces the metadata bug instead of papering over it.
+	// Reject entries that artifact loading and GC cannot resolve.
 	if err := meta.ValidateManifestIndexPublishable(it.SegmentID, manifestIndex); err != nil {
 		return false, err
 	}
@@ -395,6 +405,12 @@ func (it *indexBuildTask) CanCompleteOnCoordinator() bool {
 	if _, dropped := it.droppedTargetReason(segment, segIndex); dropped {
 		return true
 	}
+	switch it.indexMeta.indexKindByID(segIndex.CollectionID, segIndex.IndexID) {
+	case indexLogicalOnlyJSONFlat:
+		return true
+	case indexUnknown:
+		return false
+	}
 	indexType := meta.GetIndexType(it.indexMeta.GetIndexParams(segIndex.CollectionID, segIndex.IndexID))
 	if isNoTrainIndex(indexType) {
 		return true
@@ -418,8 +434,10 @@ func (it *indexBuildTask) CanCompleteOnCoordinator() bool {
 	return false
 }
 
-func (it *indexBuildTask) CompleteOnCoordinator(ctx context.Context) globalTask.CoordinatorResult {
-	if it.prepareForWorker(ctx) != nil {
+func (it *indexBuildTask) CompleteOnCoordinator(ctx context.Context, cluster session.Cluster) globalTask.CoordinatorResult {
+	if it.indexMeta.isJSONFlatIndexByID(it.CollectionID, it.IndexID) {
+		it.retireJSONFlatTask(ctx, cluster)
+	} else if it.prepareForWorker(ctx) != nil {
 		return globalTask.LocalNeedsWorker
 	}
 	switch it.GetTaskState() {
@@ -431,7 +449,9 @@ func (it *indexBuildTask) CompleteOnCoordinator(ctx context.Context) globalTask.
 }
 
 // effectiveIndexRows applies the same nullable-vector rule during cached
-// classification and worker preparation. A missing NullCounts entry means the
+// classification and worker preparation. NullCounts carries an entry for every
+// nullable field present in the segment's data (zero included); the coord
+// drops only the entries of not-nullable fields. A missing entry means the
 // field was added after this segment was flushed, so every row reads as null.
 func effectiveIndexRows(segment *meta.SegmentInfo, rows int64, field *schemapb.FieldSchema) int64 {
 	if !field.GetNullable() || !typeutil.IsVectorType(field.GetDataType()) {
@@ -462,6 +482,13 @@ func (it *indexBuildTask) prepareForWorker(ctx context.Context) *indexBuildPrepa
 	if reason, dropped := it.droppedTargetReason(segment, segIndex); dropped {
 		log.Info(ctx, "task is no need to build index, marking it failed", mlog.String("reason", reason))
 		it.abortForDroppedTarget(ctx, reason)
+		return nil
+	}
+
+	// A recovered JSON-cast task must wait for local schema visibility before
+	// either physical dispatch or the small-segment completion path.
+	switch it.indexMeta.indexKindByID(segIndex.CollectionID, segIndex.IndexID) {
+	case indexLogicalOnlyJSONFlat, indexUnknown:
 		return nil
 	}
 
@@ -572,6 +599,10 @@ func (it *indexBuildTask) prepareForWorker(ctx context.Context) *indexBuildPrepa
 
 func (it *indexBuildTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resource taskcommon.Resource) {
 	ctx := context.TODO()
+	if it.indexMeta.isJSONFlatIndexByID(it.CollectionID, it.IndexID) {
+		it.retireJSONFlatTask(ctx, cluster)
+		return
+	}
 	prepared := it.prepareForWorker(ctx)
 	if prepared == nil {
 		return
@@ -791,7 +822,7 @@ func (it *indexBuildTask) prepareJobRequest(ctx context.Context, segment *meta.S
 	params := indexParams
 	if vecindexmgr.GetVecIndexMgrInstance().IsVecIndex(indexType) && Params.KnowhereConfig.Enable.GetAsBool() {
 		var err error
-		params, err = Params.KnowhereConfig.UpdateIndexParams(meta.GetIndexType(params), paramtable.BuildStage, params)
+		params, err = updateBuildIndexParams(meta.GetIndexType(params), params)
 		if err != nil {
 			return nil, merr.WrapErrServiceInternalErr(err, "failed to update index build params")
 		}
@@ -977,6 +1008,14 @@ func (it *indexBuildTask) QueryTaskOnWorker(cluster session.Cluster) {
 		return
 	}
 
+	switch it.indexMeta.indexKindByID(segIndex.CollectionID, segIndex.IndexID) {
+	case indexLogicalOnlyJSONFlat:
+		it.retireJSONFlatTask(ctx, cluster)
+		return
+	case indexUnknown:
+		return
+	}
+
 	results, err := cluster.QueryIndex(it.NodeID, &workerpb.QueryJobsRequest{
 		ClusterID: Params.CommonCfg.ClusterPrefix.GetValue(),
 		TaskIDs:   []UniqueID{it.BuildID},
@@ -1060,6 +1099,24 @@ func (it *indexBuildTask) abortForDroppedTarget(ctx context.Context, reason stri
 		mlog.Warn(ctx, "failed to persist aborted index task state, will retry",
 			mlog.Int64("taskID", it.BuildID), mlog.String("reason", reason), mlog.Err(err))
 	}
+}
+
+// retireJSONFlatTask cancels assigned work before removing its pending record.
+// Do not infer "never dispatched" from Unissued: retries may retain a NodeID.
+// Leave failures scheduled for retry; remove the scheduler entry only after
+// catalog deletion and in-memory cleanup succeed. Any unreported uploads are
+// reclaimed by the existing orphan-file GC, including its snapshot guards.
+func (it *indexBuildTask) retireJSONFlatTask(ctx context.Context, cluster session.Cluster) {
+	if it.NodeID != 0 {
+		if err := it.tryDropTaskOnWorker(cluster); err != nil {
+			return
+		}
+	}
+	if err := it.indexMeta.retireJSONFlatTask(ctx, it.BuildID); err != nil {
+		mlog.Warn(ctx, "failed to retire JSON flat task, will retry", mlog.FieldBuildID(it.BuildID), mlog.Err(err))
+		return
+	}
+	it.SetState(indexpb.JobState_JobStateNone, indexparams.JSONFlatIndexDeprecationReason)
 }
 
 func (it *indexBuildTask) tryDropTaskOnWorker(cluster session.Cluster) error {

@@ -437,6 +437,28 @@ func TestOrderedReduceStreamBreaksScoreTiesByPK(t *testing.T) {
 	assertSearchChunk(t, recvChunk(t, stream), []int64{2, 5}, []float32{0.9, 0.9}, []int64{2})
 }
 
+func TestOrderedReduceStreamBreaksScoreTiesByPKAndElementIndex(t *testing.T) {
+	newElemChunk := func(pk int64, elemIdx int64) *internalpb.SearchResults {
+		c := newSearchChunk(1, 2, []testHit{{id: pk, score: 0.9}})
+		c.ResultData.ElementIndices = &schemapb.LongArray{Data: []int64{elemIdx}}
+		return c
+	}
+
+	left := &fakeReduceStream{recv: []fakeStreamRecv{{chunk: newElemChunk(5, 2)}}}
+	right := &fakeReduceStream{recv: []fakeStreamRecv{{chunk: newElemChunk(5, 0)}}}
+
+	stream, err := NewReduceStream(
+		&internalpb.SearchRequest{Nq: 1, Topk: 2, MetricType: "IP", IsIterator: true},
+		[]ReduceStream{left, right},
+		searchChunkBytes(t, testHit{id: 5, score: 0.9}, testHit{id: 5, score: 0.9})+16,
+	)
+	require.NoError(t, err)
+
+	got := recvChunk(t, stream)
+	assertSearchChunk(t, got, []int64{5, 5}, []float32{0.9, 0.9}, []int64{2})
+	require.Equal(t, []int64{0, 2}, got.GetResultData().GetElementIndices().GetData())
+}
+
 func TestOrderedReduceStreamComposesReducedChildStreams(t *testing.T) {
 	request := &internalpb.SearchRequest{Nq: 1, Topk: 3, MetricType: "IP", IsIterator: true}
 	left, err := NewReduceStream(request, []ReduceStream{
@@ -655,6 +677,46 @@ func TestOrderedReduceStreamAcceptsEncodedChunk(t *testing.T) {
 	)
 	require.NoError(t, err)
 	assertSearchChunk(t, recvChunk(t, stream), []int64{1}, []float32{0.9}, []int64{1})
+}
+
+func TestOrderedReduceStreamAcceptsLegacyEmptyChunk(t *testing.T) {
+	for _, encoded := range []bool{false, true} {
+		t.Run(fmt.Sprintf("encoded=%t", encoded), func(t *testing.T) {
+			empty := newSearchChunk(2, 1)
+			data := empty.GetResultData()
+			data.Topks = nil
+			if encoded {
+				blob, err := proto.Marshal(data)
+				require.NoError(t, err)
+				empty.ResultData = nil
+				empty.SlicedBlob = blob
+			}
+			hits := newSearchChunk(2, 1, []testHit{{id: 1, score: 0.9}}, []testHit{{id: 2, score: 0.8}})
+			stream, err := NewReduceStream(
+				&internalpb.SearchRequest{Nq: 2, Topk: 1, MetricType: "IP", IsIterator: true},
+				[]ReduceStream{
+					&fakeReduceStream{recv: []fakeStreamRecv{{chunk: empty}}},
+					&fakeReduceStream{recv: []fakeStreamRecv{{chunk: hits}}},
+				},
+				1024,
+			)
+			require.NoError(t, err)
+			assertSearchChunk(t, recvChunk(t, stream), []int64{1, 2}, []float32{0.9, 0.8}, []int64{1, 1})
+			require.Empty(t, data.GetTopks())
+		})
+	}
+}
+
+func TestDecodeChunkRejectsMalformedTopks(t *testing.T) {
+	hits := newSearchChunk(2, 1, []testHit{{id: 1, score: 0.9}})
+	hits.ResultData.Topks = nil
+	_, err := decodeChunk(hits, 2, 1)
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
+
+	empty := newSearchChunk(2, 1)
+	empty.ResultData.Topks = []int64{0}
+	_, err = decodeChunk(empty, 2, 1)
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
 }
 
 func TestSplitSearchResultReusesSingleChunk(t *testing.T) {

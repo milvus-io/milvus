@@ -28,10 +28,12 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/util/searchutil/scheduler"
+	"github.com/milvus-io/milvus/internal/views/execution/executiontest"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 // newGroupMember builds a standalone search task compatible with every other
@@ -439,7 +441,7 @@ func TestFinishUnrunTellsEachRequestItsReasonAndCountsNothing(t *testing.T) {
 	member := newGroupMember(context.Background(), 2)
 	require.True(t, owner.Merge(member))
 	groupSize := metrics.QueryNodeSearchGroupSize.WithLabelValues(fmt.Sprint(owner.GetNodeID()))
-	before := histogramSampleCount(t, groupSize)
+	before := executiontest.HistogramSampleCount(t, groupSize)
 
 	cancelOwner()
 	cleared := errors.New("read task queue cleared by an administrator")
@@ -449,17 +451,76 @@ func TestFinishUnrunTellsEachRequestItsReasonAndCountsNothing(t *testing.T) {
 	assert.ErrorIs(t, waitResult(t, member), cleared, "the member is told the queue was cleared")
 	assertNotNotified(t, owner)
 	assertNotNotified(t, member)
-	assert.Equal(t, before, histogramSampleCount(t, groupSize), "a group that never ran is not counted")
+	assert.Equal(t, before, executiontest.HistogramSampleCount(t, groupSize), "a group that never ran is not counted")
 
 	// The same histogram does move when a group is finished by the executor,
 	// so the assertion above is not vacuous.
 	ran := newGroupMember(context.Background(), 1)
 	ran.Done(nil)
-	assert.Equal(t, before+1, histogramSampleCount(t, groupSize))
+	assert.Equal(t, before+1, executiontest.HistogramSampleCount(t, groupSize))
 }
 
 func TestSearchTaskCanBeFinishedUnrunThroughTheSchedulerInterface(t *testing.T) {
 	var asTask scheduler.Task = newGroupMember(context.Background(), 1)
 	_, ok := asTask.(scheduler.UnrunTask)
 	assert.True(t, ok, "clearing the queue must recognize a search group, or it would count it as run")
+}
+
+func TestPruneQueuedKeepsIndividualMemberBudgets(t *testing.T) {
+	for _, expireOwner := range []bool{false, true} {
+		t.Run(fmt.Sprint(expireOwner), func(t *testing.T) {
+			at := time.Now()
+			owner := newGroupMember(context.Background(), 2)
+			member := newGroupMember(context.Background(), 3)
+			owner.SetQueueBudget(scheduler.QueueBudget{EnqueueTime: at, MaxWait: 200 * time.Millisecond})
+			member.SetQueueBudget(scheduler.QueueBudget{EnqueueTime: at.Add(10 * time.Millisecond), MaxWait: 20 * time.Millisecond})
+			want, rejected := owner, member
+			if expireOwner {
+				owner.SetQueueBudget(scheduler.QueueBudget{EnqueueTime: at, MaxWait: 20 * time.Millisecond})
+				member.SetQueueBudget(scheduler.QueueBudget{EnqueueTime: at.Add(10 * time.Millisecond), MaxWait: 200 * time.Millisecond})
+				want, rejected = member, owner
+			}
+			budget := want.QueueBudget()
+			wantNQ := want.NQ()
+			require.True(t, owner.Merge(member))
+			pruned, dropped, cause := owner.PruneQueued(at.Add(100 * time.Millisecond))
+			require.Same(t, want, pruned)
+			require.Equal(t, 1, dropped)
+			require.ErrorIs(t, cause, merr.ErrServiceTooManyRequests)
+			require.ErrorIs(t, waitResult(t, rejected), merr.ErrServiceTooManyRequests)
+			require.Equal(t, budget, want.QueueBudget(), "promotion must not reset queue age")
+			require.Equal(t, wantNQ, want.NQ())
+			assertNotNotified(t, want)
+			pruned, dropped, cause = want.PruneQueued(at.Add(time.Second))
+			require.Nil(t, pruned)
+			require.Equal(t, 1, dropped)
+			require.ErrorIs(t, cause, merr.ErrServiceTooManyRequests)
+			require.ErrorIs(t, waitResult(t, want), merr.ErrServiceTooManyRequests)
+		})
+	}
+}
+
+func TestPruneQueuedCancellationDeadlineAndUnlimitedMember(t *testing.T) {
+	at := time.Now()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	owner := newGroupMember(ctx, 2)
+	deadlineCtx, stop := context.WithDeadline(context.Background(), at.Add(time.Hour))
+	defer stop()
+	expired := newGroupMember(deadlineCtx, 3)
+	unlimited := newGroupMember(context.Background(), 5)
+	for _, member := range []*SearchTask{owner, expired} {
+		member.SetQueueBudget(scheduler.QueueBudget{EnqueueTime: at, MaxWait: time.Minute})
+	}
+	unlimited.SetQueueBudget(scheduler.QueueBudget{EnqueueTime: at.Add(time.Second)})
+	require.True(t, owner.Merge(expired))
+	require.True(t, owner.Merge(unlimited))
+	cancel()
+	pruned, dropped, _ := owner.PruneQueued(at.Add(2 * time.Hour))
+	require.Same(t, unlimited, pruned)
+	require.Equal(t, 2, dropped)
+	require.ErrorIs(t, waitResult(t, owner), context.Canceled)
+	require.ErrorIs(t, waitResult(t, expired), context.DeadlineExceeded)
+	require.EqualValues(t, 5, unlimited.NQ())
+	assertNotNotified(t, unlimited)
 }

@@ -101,6 +101,17 @@ func createTextIndex(ctx context.Context,
 	if err != nil {
 		return nil, err
 	}
+	textFields := lo.Filter(typeutil.GetAllFieldSchemas(plan.GetSchema()), func(field *schemapb.FieldSchema, _ int) bool {
+		return typeutil.IsTextMatchEnabled(field)
+	})
+	structSources, err := util.StructTextIndexSources(ctx, plan.GetSchema(), util.TextIndexSource{
+		StorageVersion: storageVersion, Manifest: segment.GetManifest(), InsertLogs: segment.GetInsertLogs(),
+		StorageConfig: compactionParams.StorageConfig, CollectionID: collectionID, PartitionID: partitionID, SegmentID: segmentID,
+		PluginContext: pluginContext,
+	})
+	if err != nil {
+		return nil, err
+	}
 
 	var (
 		mu            sync.Mutex
@@ -122,17 +133,18 @@ func createTextIndex(ctx context.Context,
 		}
 	}
 
-	for _, field := range plan.GetSchema().GetFields() {
+	for _, field := range textFields {
 		field := field
-		if !typeutil.IsTextMatchEnabled(field) {
-			continue
-		}
 		log.Info(ctx, "field enable match, ready to create text index", mlog.Int64("field id", field.GetFieldID()))
 
 		eg.Go(func() error {
-			files, err := getInsertFiles(field.GetFieldID())
-			if err != nil {
-				return err
+			var files []string
+			if structSources[field.GetFieldID()] == nil {
+				var err error
+				files, err = getInsertFiles(field.GetFieldID())
+				if err != nil {
+					return err
+				}
 			}
 
 			statsBasePath := metautil.BuildTextIndexPrefix(compactionParams.StorageConfig.GetRootPath(),
@@ -160,6 +172,7 @@ func createTextIndex(ctx context.Context,
 				Manifest:                  segment.GetManifest(),
 				StatsBasePath:             statsBasePath,
 				StoragePluginContext:      pluginContext,
+				StructTextSource:          structSources[field.GetFieldID()],
 				IndexParams: []*commonpb.KeyValuePair{
 					{Key: "index_type", Value: "INVERTED"},
 					{Key: "is_text_match", Value: "true"},

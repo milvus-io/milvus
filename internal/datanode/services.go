@@ -76,42 +76,8 @@ func importStateV2ToCopySegmentTaskState(state datapb.ImportTaskStateV2) datapb.
 	}
 }
 
-type chunkManagerCopier struct {
-	cm storage.ChunkManager
-}
-
-func (c chunkManagerCopier) CopyCrossBucket(ctx context.Context, srcBucket, srcObject, dstBucket, dstObject string) error {
-	if c.cm == nil {
-		return merr.WrapErrServiceInternalMsg("chunk manager is nil")
-	}
-	// Same-bucket restore can use the normal ChunkManager copy path while still
-	// satisfying the CopySegment copier interface.
-	return c.cm.Copy(ctx, srcObject, dstObject)
-}
-
 func objectstorageConfigFromIndexConfig(config *indexpb.StorageConfig) *objectstorage.Config {
-	cfg := objectstorage.NewDefaultConfig()
-	if config == nil {
-		return cfg
-	}
-
-	cfg.Address = config.GetAddress()
-	cfg.BucketName = config.GetBucketName()
-	cfg.AccessKeyID = config.GetAccessKeyID()
-	cfg.SecretAccessKeyID = config.GetSecretAccessKey()
-	cfg.UseSSL = config.GetUseSSL()
-	cfg.SslCACert = config.GetSslCACert()
-	cfg.SslTLSMinVersion = config.GetSslTlsMinVersion()
-	cfg.CreateBucket = true
-	cfg.RootPath = config.GetRootPath()
-	cfg.UseIAM = config.GetUseIAM()
-	cfg.CloudProvider = config.GetCloudProvider()
-	cfg.IAMEndpoint = config.GetIAMEndpoint()
-	cfg.UseVirtualHost = config.GetUseVirtualHost()
-	cfg.Region = config.GetRegion()
-	cfg.RequestTimeoutMs = config.GetRequestTimeoutMs()
-	cfg.GcpCredentialJSON = config.GetGcpCredentialJSON()
-	return cfg
+	return snapshotstorage.ObjectStorageConfigFromIndexConfig(config)
 }
 
 func firstExternalSourceURI(sources []*datapb.CopySegmentSource) (string, error) {
@@ -180,13 +146,6 @@ func (node *DataNode) ResendSegmentStats(ctx context.Context, req *datapb.Resend
 	return &datapb.ResendSegmentStatsResponse{
 		Status:    merr.Success(),
 		SegResent: make([]int64, 0),
-	}, nil
-}
-
-// GetTimeTickChannel currently do nothing
-func (node *DataNode) GetTimeTickChannel(ctx context.Context, req *internalpb.GetTimeTickChannelRequest) (*milvuspb.StringResponse, error) {
-	return &milvuspb.StringResponse{
-		Status: merr.Success(),
 	}, nil
 }
 
@@ -325,20 +284,12 @@ func (node *DataNode) compactionV2(ctx context.Context, req *datapb.CompactionPl
 		if req.GetPreAllocatedSegmentIDs() == nil || req.GetPreAllocatedSegmentIDs().GetBegin() == 0 {
 			return merr.Status(merr.WrapErrServiceInternalMsg("invalid pre-allocated segmentID range")), nil
 		}
-		if common.UsesNamespacePartitionKey(req.GetSchema()) {
-			sortFields, err := importutilv2.SortFieldIDs(req.GetSchema())
-			if err != nil {
-				return merr.Status(err), err
-			}
-			task = compactor.NewNamespaceCompactor(taskCtx, req, binlogIO, cm, compactionParams, sortFields)
-		} else {
-			task = compactor.NewClusteringCompactionTask(
-				taskCtx,
-				binlogIO,
-				req,
-				compactionParams,
-			)
-		}
+		task = compactor.NewClusteringCompactionTask(
+			taskCtx,
+			binlogIO,
+			req,
+			compactionParams,
+		)
 	case datapb.CompactionType_SortCompaction:
 		if req.GetPreAllocatedSegmentIDs() == nil || req.GetPreAllocatedSegmentIDs().GetBegin() == 0 {
 			return merr.Status(merr.WrapErrServiceInternalMsg("invalid pre-allocated segmentID range")), nil
@@ -413,6 +364,11 @@ func (node *DataNode) FlushChannels(ctx context.Context, req *datapb.FlushChanne
 	return merr.Success(), nil
 }
 
+func prepareImportCipher(options, properties, entries []*commonpb.KeyValuePair, collectionID int64) (hookutil.ImportCipherContext, error) {
+	artifact, _ := importutilv2.GetEZK(options)
+	return hookutil.PrepareImportCipher(artifact, properties, entries, collectionID)
+}
+
 // PreImport is the pre-CreateTask entry point. A coordinator reaching it
 // directly carries no resource estimate, so the task books zero.
 func (node *DataNode) PreImport(ctx context.Context, req *datapb.PreImportRequest) (*commonpb.Status, error) {
@@ -426,6 +382,11 @@ func (node *DataNode) preImport(ctx context.Context, req *datapb.PreImportReques
 		return merr.Status(err), nil
 	}
 
+	cipher, err := prepareImportCipher(req.GetOptions(), req.GetSchema().GetProperties(), req.GetPluginContext(), req.GetCollectionID())
+	if err != nil {
+		return merr.Status(err), nil
+	}
+
 	cm, err := node.storageFactory.NewChunkManager(node.ctx, req.GetStorageConfig())
 	if err != nil {
 		mlog.Error(ctx, "create chunk manager failed", mlog.String("bucket", req.GetStorageConfig().GetBucketName()),
@@ -436,9 +397,9 @@ func (node *DataNode) preImport(ctx context.Context, req *datapb.PreImportReques
 
 	var task importv2.Task
 	if importutilv2.IsL0Import(req.GetOptions()) {
-		task = importv2.NewL0PreImportTask(req, node.importTaskMgr, cm, resource)
+		task = importv2.NewL0PreImportTask(req, node.importTaskMgr, cm, resource, cipher)
 	} else {
-		task = importv2.NewPreImportTask(req, node.importTaskMgr, cm, resource)
+		task = importv2.NewPreImportTask(req, node.importTaskMgr, cm, resource, cipher)
 	}
 	node.importTaskMgr.Add(task)
 
@@ -454,6 +415,10 @@ func (node *DataNode) preImportV3(ctx context.Context, req *datapb.PreImportRequ
 	mlog.Info(ctx, "datanode receive preimport v3 request")
 
 	if err := merr.CheckHealthy(node.GetStateCode()); err != nil {
+		return merr.Status(err), nil
+	}
+
+	if _, err := prepareImportCipher(req.GetOptions(), req.GetSchema().GetProperties(), req.GetPluginContext(), req.GetCollectionID()); err != nil {
 		return merr.Status(err), nil
 	}
 
@@ -481,6 +446,11 @@ func (node *DataNode) importV2(ctx context.Context, req *datapb.ImportRequest, r
 		return merr.Status(err), nil
 	}
 
+	cipher, err := prepareImportCipher(req.GetOptions(), req.GetSchema().GetProperties(), req.GetPluginContext(), req.GetCollectionID())
+	if err != nil {
+		return merr.Status(err), nil
+	}
+
 	cm, err := node.storageFactory.NewChunkManager(node.ctx, req.GetStorageConfig())
 	if err != nil {
 		mlog.Error(ctx, "create chunk manager failed", mlog.String("bucket", req.GetStorageConfig().GetBucketName()),
@@ -490,9 +460,9 @@ func (node *DataNode) importV2(ctx context.Context, req *datapb.ImportRequest, r
 	}
 	var task importv2.Task
 	if importutilv2.IsL0Import(req.GetOptions()) {
-		task = importv2.NewL0ImportTask(req, node.importTaskMgr, node.syncMgr, cm, resource)
+		task = importv2.NewL0ImportTask(req, node.importTaskMgr, node.syncMgr, cm, resource, cipher)
 	} else {
-		task = importv2.NewImportTask(req, node.importTaskMgr, node.syncMgr, cm, resource)
+		task = importv2.NewImportTask(req, node.importTaskMgr, node.syncMgr, cm, resource, cipher)
 	}
 	node.importTaskMgr.Add(task)
 
@@ -660,10 +630,7 @@ func (node *DataNode) copySegment(ctx context.Context, req *datapb.CopySegmentRe
 	sourceStorageConfig := req.GetStorageConfig()
 	targetBucket := req.GetStorageConfig().GetBucketName()
 	sourceBucket := targetBucket
-	copier, ok := targetCM.(storage.CrossBucketCopier)
-	if !ok {
-		copier = chunkManagerCopier{cm: targetCM}
-	}
+	targetStore := storage.NewObjectStore(targetCM)
 
 	if external {
 		// External copy tasks always carry a complete source root URI. Resolve it
@@ -689,19 +656,20 @@ func (node *DataNode) copySegment(ctx context.Context, req *datapb.CopySegmentRe
 
 		sourceCM = resolved.ForeignCM
 		sourceStorageConfig = resolved.ForeignStorageConfig
-		copier = resolved.Copier
+		targetStore = resolved.TargetStore
 		sourceBucket = resolved.ForeignBucket
 		targetBucket = req.GetStorageConfig().GetBucketName()
 	}
 
 	task := importv2.NewCopySegmentTask(
 		node.ctx,
+		node.getSnapshotCopyPermits(),
 		req,
 		node.importTaskMgr,
 		sourceCM,
 		targetCM,
 		sourceStorageConfig,
-		copier,
+		targetStore,
 		sourceBucket,
 		targetBucket,
 		resource,
@@ -804,7 +772,11 @@ func (node *DataNode) QuerySlot(ctx context.Context, req *datapb.QuerySlotReques
 	)
 	importUsed := importV2Used + importV3Used
 
-	availableSlots := totalSlots - indexStatsUsed - compactionUsed - importUsed - queueUsed
+	exportUsed := int64(0)
+	if node.snapshotExportExecutor != nil {
+		exportUsed = node.snapshotExportExecutor.slots()
+	}
+	availableSlots := totalSlots - indexStatsUsed - compactionUsed - importUsed - queueUsed - exportUsed
 	// Queue capacity limits new intake; it does not reserve execution resources
 	// or gate tasks that have already been dispatched.
 	availableSlots = min(availableSlots, totalSlots-indexStatsQueued)
@@ -818,6 +790,9 @@ func (node *DataNode) QuerySlot(ctx context.Context, req *datapb.QuerySlotReques
 		Add(node.importScheduler.Resource()).
 		Add(node.importV3Scheduler.Resource()).
 		Add(node.externalCollectionManager.Resource())
+	if node.snapshotExportExecutor != nil {
+		used = used.Add(node.snapshotExportExecutor.resource())
+	}
 	available := total.Sub(used)
 
 	mlog.Info(ctx, "query slots done",
@@ -832,6 +807,7 @@ func (node *DataNode) QuerySlot(ctx context.Context, req *datapb.QuerySlotReques
 		mlog.Stringer("totalResource", total),
 		mlog.Stringer("usedResource", used),
 		mlog.Stringer("availableResource", available),
+		mlog.Int64("exportUsed", exportUsed),
 	)
 
 	nodeID := fmt.Sprint(node.GetNodeID())
@@ -845,6 +821,7 @@ func (node *DataNode) QuerySlot(ctx context.Context, req *datapb.QuerySlotReques
 	metrics.DataNodeTaskResource.WithLabelValues(nodeID, "cpu", "available").Set(float64(available.CPU))
 	metrics.DataNodeTaskResource.WithLabelValues(nodeID, "memory", "total").Set(float64(total.Memory))
 	metrics.DataNodeTaskResource.WithLabelValues(nodeID, "memory", "available").Set(float64(available.Memory))
+	metrics.DataNodeSlot.WithLabelValues(nodeID, "exportUsed").Set(float64(exportUsed))
 
 	return &datapb.QuerySlotResponse{
 		Status:                   merr.Success(),
@@ -934,17 +911,11 @@ func (node *DataNode) CreateTask(ctx context.Context, request *workerpb.CreateTa
 		if err := proto.Unmarshal(request.GetPayload(), req); err != nil {
 			return invalidTaskPayload("PreImport", err), nil
 		}
-		if err := hookutil.RegisterEZsFromPluginContext(req.GetPluginContext()); err != nil {
-			return merr.Status(err), nil
-		}
 		return node.preImport(ctx, req, resource)
 	case taskcommon.PreImportV3:
 		req := &datapb.PreImportRequest{}
 		if err := proto.Unmarshal(request.GetPayload(), req); err != nil {
 			return invalidTaskPayload("PreImportV3", err), nil
-		}
-		if err := hookutil.RegisterEZsFromPluginContext(req.GetPluginContext()); err != nil {
-			return merr.Status(err), nil
 		}
 		return node.preImportV3(ctx, req, resource)
 	case taskcommon.Import:
@@ -952,26 +923,17 @@ func (node *DataNode) CreateTask(ctx context.Context, request *workerpb.CreateTa
 		if err := proto.Unmarshal(request.GetPayload(), req); err != nil {
 			return invalidTaskPayload("Import", err), nil
 		}
-		if err := hookutil.RegisterEZsFromPluginContext(req.GetPluginContext()); err != nil {
-			return merr.Status(err), nil
-		}
 		return node.importV2(ctx, req, resource)
 	case taskcommon.Reshard:
 		req := &datapb.ReshardTaskRequest{}
 		if err := proto.Unmarshal(request.GetPayload(), req); err != nil {
 			return invalidTaskPayload("Reshard", err), nil
 		}
-		if err := hookutil.RegisterEZsFromPluginContext(req.GetPluginContext()); err != nil {
-			return merr.Status(err), nil
-		}
 		return node.submitReshardTask(ctx, req, resource)
 	case taskcommon.ImportV3:
 		req := &datapb.ImportTaskV3Request{}
 		if err := proto.Unmarshal(request.GetPayload(), req); err != nil {
 			return invalidTaskPayload("ImportV3", err), nil
-		}
-		if err := hookutil.RegisterEZsFromPluginContext(req.GetPluginContext()); err != nil {
-			return merr.Status(err), nil
 		}
 		return node.submitImportTaskV3(ctx, req, resource)
 	case taskcommon.Compaction:
@@ -1025,6 +987,23 @@ func (node *DataNode) CreateTask(ctx context.Context, request *workerpb.CreateTa
 			req.ClusterID = clusterID
 		}
 		return node.createRefreshExternalCollectionTask(ctx, req, resource)
+	case taskcommon.SnapshotExportCopy:
+		req := &datapb.SnapshotExportCopyRequest{}
+		if err := proto.Unmarshal(request.GetPayload(), req); err != nil {
+			return merr.Status(err), nil
+		}
+		taskID, err := properties.GetTaskID()
+		if err != nil {
+			return merr.Status(err), nil
+		}
+		clusterID, err := properties.GetClusterID()
+		if err != nil {
+			return merr.Status(err), nil
+		}
+		if req.GetTaskId() != taskID || req.GetClusterId() != clusterID {
+			return merr.Status(merr.WrapErrServiceInternalMsg("snapshot export task identity mismatch")), nil
+		}
+		return node.createSnapshotExportCopy(ctx, req, resource)
 	case taskcommon.CopySegment, taskcommon.ExternalCopySegment:
 		req := &datapb.CopySegmentRequest{}
 		if err := proto.Unmarshal(request.GetPayload(), req); err != nil {
@@ -1201,6 +1180,12 @@ func (node *DataNode) QueryTask(ctx context.Context, request *workerpb.QueryTask
 		resProperties.AppendTaskState(info.State)
 		resProperties.AppendReason(info.FailReason)
 		return wrapQueryTaskResult(resp, resProperties)
+	case taskcommon.SnapshotExportCopy:
+		resp := node.querySnapshotExportCopy(clusterID, taskID)
+		resProperties := taskcommon.NewProperties(nil)
+		resProperties.AppendTaskState(taskcommon.FromImportState(resp.GetState()))
+		resProperties.AppendReason(resp.GetReason())
+		return wrapQueryTaskResult(resp, resProperties)
 	case taskcommon.CopySegment, taskcommon.ExternalCopySegment:
 		resp, err := node.QueryCopySegment(ctx, &datapb.QueryCopySegmentRequest{
 			ClusterID: clusterID,
@@ -1258,6 +1243,12 @@ func (node *DataNode) DropTask(ctx context.Context, request *workerpb.DropTaskRe
 		return node.dropPreImportTaskV3(taskID)
 	case taskcommon.Reshard, taskcommon.ImportV3:
 		return node.dropImportV3WorkerTask(taskID, properties.GetTaskVersion())
+	case taskcommon.SnapshotExportCopy:
+		clusterID, err := properties.GetClusterID()
+		if err != nil {
+			return merr.Status(err), nil
+		}
+		return node.dropSnapshotExportCopy(ctx, clusterID, taskID)
 	case taskcommon.CopySegment, taskcommon.ExternalCopySegment:
 		return node.DropCopySegment(ctx, &datapb.DropCopySegmentRequest{TaskID: taskID})
 	case taskcommon.Compaction:

@@ -58,11 +58,13 @@ func TestGarbageCollector_PhysicalCheckpoint(t *testing.T) {
 		name                                 string
 		tick                                 uint64
 		missing, corrupt, readError, removed bool
-		zeroDML                              bool
+		legacy, zeroDML                      bool
 		commitTick                           uint64
 		wantRetained                         bool
 	}{
 		{name: "behind despite newer control and historical checkpoints", tick: 119, wantRetained: true},
+		{name: "legacy checkpoint ahead of replay during migration", tick: 900, legacy: true, wantRetained: true},
+		{name: "newly migrated checkpoint before replay", tick: 0, wantRetained: true},
 		{name: "equal", tick: 120},
 		{name: "ahead", tick: 121},
 		{name: "missing", missing: true, wantRetained: true},
@@ -91,18 +93,22 @@ func TestGarbageCollector_PhysicalCheckpoint(t *testing.T) {
 			const pchannel = "gc-physical"
 			const checkpointKey = "streamingnode-meta/wal/" + pchannel + "/consume-checkpoint"
 			const healthyCheckpointKey = "streamingnode-meta/wal/healthy/consume-checkpoint"
-			saveCheckpoint := func(tick uint64) {
-				data, err := proto.Marshal(&streamingpb.WALCheckpoint{TimeTick: tick, ControlCheckpointTimeTick: 1000})
+			saveCheckpoint := func(magic int64, tick uint64) {
+				data, err := proto.Marshal(&streamingpb.WALCheckpoint{RecoveryMagic: magic, TimeTick: tick, ControlCheckpointTimeTick: 1000})
 				require.NoError(t, err)
 				require.NoError(t, kv.Save(ctx, checkpointKey, string(data)))
 			}
 			if !tc.missing {
-				saveCheckpoint(tc.tick)
+				magic := streamingpb.RecoveryMagicRecoveryStorageV2
+				if tc.legacy {
+					magic = streamingpb.RecoveryMagicStreamingInitialized
+				}
+				saveCheckpoint(magic, tc.tick)
 			}
 			if tc.corrupt {
 				require.NoError(t, kv.Save(ctx, checkpointKey, "invalid protobuf"))
 			}
-			healthyData, err := proto.Marshal(&streamingpb.WALCheckpoint{TimeTick: 130})
+			healthyData, err := proto.Marshal(&streamingpb.WALCheckpoint{RecoveryMagic: streamingpb.RecoveryMagicRecoveryStorageV2, TimeTick: 130})
 			require.NoError(t, err)
 			require.NoError(t, kv.Save(ctx, healthyCheckpointKey, string(healthyData)))
 			// Different VChannels on the same PChannel must share a single read.
@@ -154,7 +160,7 @@ func TestGarbageCollector_PhysicalCheckpoint(t *testing.T) {
 			if tc.wantRetained {
 				// A failed/old snapshot is never reused by the next sweep.
 				tc.readError = false
-				saveCheckpoint(130)
+				saveCheckpoint(streamingpb.RecoveryMagicRecoveryStorageV2, 130)
 				gc.RecycleDroppedSegments(ctx, nil)
 				require.Equal(t, map[string]int{checkpointKey: 2, healthyCheckpointKey: 1}, reads)
 				for i, file := range paths {
