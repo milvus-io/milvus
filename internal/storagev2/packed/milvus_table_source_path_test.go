@@ -17,6 +17,7 @@
 package packed
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -159,6 +160,60 @@ func TestExploreMilvusTableRejectsSnapshotPathsOutsideExternalSource(t *testing.
 			for _, read := range reads {
 				require.False(t, strings.HasPrefix(read, "/"), "read %s outside the external source", read)
 			}
+		})
+	}
+}
+
+// Only a self-contained snapshot has its paths rebased onto its current root.
+// Other snapshots are read as written, and an absolute path in them must still
+// not be read from this cluster's storage, even when the file is there.
+func TestExploreMilvusTableDoesNotReadSegmentManifestInClusterStorage(t *testing.T) {
+	config := manifestTestStorageConfig(t)
+	exploreDir := config.GetRootPath()
+	// This cluster's storage is the local filesystem rooted at "/", so it
+	// holds every absolute path.
+	config.RootPath = "/"
+	localManifest := filepath.Join(t.TempDir(), "10.avro")
+	require.NoError(t, os.WriteFile(localManifest, milvusTableTestSegment(t, &datapb.SegmentDescription{
+		SegmentId: 10, SegmentLevel: datapb.SegmentLevel_L1, NumOfRows: 4242,
+	}), 0o600))
+
+	for _, layout := range []datapb.SnapshotLayout{
+		datapb.SnapshotLayout_SnapshotLayoutUnknown,
+		datapb.SnapshotLayout_SnapshotLayoutReferenced,
+	} {
+		t.Run(layout.String(), func(t *testing.T) {
+			snapshot, err := protojson.MarshalOptions{UseProtoNames: true}.Marshal(&datapb.SnapshotMetadata{
+				FormatVersion: snapshotio.SnapshotFormatVersion,
+				Layout:        layout,
+				ManifestList:  []string{localManifest},
+				Storagev2ManifestList: []*datapb.StorageV2SegmentManifest{{
+					SegmentId: 10,
+					Manifest:  MarshalManifestPath("files/insert_log/1/2/10", 2),
+				}},
+			})
+			require.NoError(t, err)
+
+			var readFile func(*indexpb.StorageConfig, string, ExternalSpecContext, externalPathForm) ([]byte, error)
+			var otherReads []string
+			patch := mockey.Mock(readFileWithExternalSpec).Origin(&readFile).
+				To(func(storageConfig *indexpb.StorageConfig, path string, extfs ExternalSpecContext, form externalPathForm) ([]byte, error) {
+					// The external source serves the snapshot metadata; every
+					// other read goes to the real filesystem.
+					if path == milvusTableTestExtfs.Source {
+						return snapshot, nil
+					}
+					otherReads = append(otherReads, path)
+					return readFile(storageConfig, path, extfs, form)
+				}).Build()
+			defer patch.UnPatch()
+
+			infos, _, err := ExploreFilesReturnManifestPath(nil, "milvus-table", exploreDir,
+				milvusTableTestExtfs.Source, config, milvusTableTestExtfs)
+			require.ErrorIs(t, err, merr.ErrParameterInvalid, "explored %+v", infos)
+			require.ErrorContains(t, err, "external source storage: "+localManifest)
+			require.Nil(t, infos)
+			require.Empty(t, otherReads)
 		})
 	}
 }
