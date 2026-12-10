@@ -113,11 +113,27 @@ func PrivilegeInterceptorWithMetaCache(GetMetaCache func() Cache) PrivilegeFunc 
 		}
 		username, password, roleNames := subject.username, subject.password, subject.roleNames
 		ctx = SetRBACRolesToContext(ctx, roleNames)
+		// A name resolved from an ID is the canonical name of that collection; it
+		// is not looked up again as an alias, which could name another collection.
+		resolvedByID := false
 		if replicas, ok := req.(*milvuspb.GetReplicasRequest); ok && replicas.GetCollectionName() == "" {
 			privilegeReq, err = replicaPrivilegeRequestByID(ctx, GetMetaCache(), replicas)
 			if err != nil {
 				return ctx, err
 			}
+			resolvedByID = true
+		}
+		// Without a name, ManualCompaction works on the collection with this ID.
+		// Without an ID either, DataCoord selects segments across all databases.
+		if compaction, ok := req.(*milvuspb.ManualCompactionRequest); ok && compaction.GetCollectionName() == "" {
+			if compaction.GetCollectionID() <= 0 {
+				return ctx, authorizeClusterWideCompaction(ctx, subject)
+			}
+			privilegeReq, err = manualCompactionPrivilegeRequestByID(ctx, GetMetaCache(), compaction)
+			if err != nil {
+				return ctx, err
+			}
+			resolvedByID = true
 		}
 		objectType := privilegeExt.ObjectType.String()
 		objectNameIndex := privilegeExt.ObjectNameIndex
@@ -160,7 +176,7 @@ func PrivilegeInterceptorWithMetaCache(GetMetaCache func() Cache) PrivilegeFunc 
 		}
 
 		// Resolve alias to actual collection name for RBAC checks
-		if objectNameIndex != 0 {
+		if objectNameIndex != 0 && !resolvedByID {
 			objectName = resolveRBACObjectName(ctx, GetMetaCache(), dbName, objectType, objectName)
 		}
 
@@ -238,6 +254,9 @@ func PrivilegeInterceptorWithMetaCache(GetMetaCache func() Cache) PrivilegeFunc 
 
 		if replicas, ok := req.(*milvuspb.GetReplicasRequest); ok && replicas.GetCollectionName() == "" {
 			return ctx, replicaPrivilegeDenied()
+		}
+		if compaction, ok := req.(*milvuspb.ManualCompactionRequest); ok && compaction.GetCollectionName() == "" {
+			return ctx, manualCompactionPrivilegeDenied()
 		}
 
 		if password == util.PasswordHolder {
