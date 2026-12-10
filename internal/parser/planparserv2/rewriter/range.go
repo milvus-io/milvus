@@ -788,7 +788,7 @@ func combineOrPointRanges(parts []*planpb.Expr) []*planpb.Expr {
 	for _, part := range parts {
 		point := part.GetUnaryRangeExpr()
 		col := point.GetColumnInfo()
-		if point.GetOp() != planpb.OpType_Equal || !supportsSetAndPointRangeRewrite(col) || !valueMatchesType(col.GetDataType(), point.GetValue()) {
+		if point.GetOp() != planpb.OpType_Equal || !supportsSetAndPointRangeRewrite(col) || !valueMatchesType(col, col.GetDataType(), point.GetValue()) {
 			continue
 		}
 		key := column{col.GetFieldId(), col.GetDataType()}
@@ -807,7 +807,7 @@ func combineOrPointRanges(parts []*planpb.Expr) []*planpb.Expr {
 			col = rng.GetColumnInfo()
 			iv.lower, iv.upper = rng.GetLowerValue(), rng.GetUpperValue()
 			iv.lowerInc, iv.upperInc = rng.GetLowerInclusive(), rng.GetUpperInclusive()
-			if !supportsSetAndPointRangeRewrite(col) || !valueMatchesType(col.GetDataType(), iv.lower) || !valueMatchesType(col.GetDataType(), iv.upper) {
+			if !supportsSetAndPointRangeRewrite(col) || !valueMatchesType(col, col.GetDataType(), iv.lower) || !valueMatchesType(col, col.GetDataType(), iv.upper) {
 				continue
 			}
 			c := cmpGeneric(col.GetDataType(), iv.lower, iv.upper)
@@ -825,7 +825,7 @@ func combineOrPointRanges(parts []*planpb.Expr) []*planpb.Expr {
 				continue
 			}
 			col = rng.GetColumnInfo()
-			if !supportsSetAndPointRangeRewrite(col) || !valueMatchesType(col.GetDataType(), rng.GetValue()) {
+			if !supportsSetAndPointRangeRewrite(col) || !valueMatchesType(col, col.GetDataType(), rng.GetValue()) {
 				continue
 			}
 		}
@@ -840,7 +840,7 @@ func combineOrPointRanges(parts []*planpb.Expr) []*planpb.Expr {
 	for i, part := range parts {
 		point := part.GetUnaryRangeExpr()
 		col := point.GetColumnInfo()
-		if point.GetOp() != planpb.OpType_Equal || !supportsSetAndPointRangeRewrite(col) || !valueMatchesType(col.GetDataType(), point.GetValue()) {
+		if point.GetOp() != planpb.OpType_Equal || !supportsSetAndPointRangeRewrite(col) || !valueMatchesType(col, col.GetDataType(), point.GetValue()) {
 			continue
 		}
 		if g := groups[column{col.GetFieldId(), col.GetDataType()}]; g != nil && len(g.intervals) > 0 {
