@@ -17,6 +17,7 @@
 package initcore
 
 import (
+	"context"
 	"strconv"
 	"strings"
 	"sync"
@@ -574,4 +575,21 @@ func TestInitStorageV2FileSystem(t *testing.T) {
 
 	err = InitStorageV2FileSystem(paramtable.Get())
 	assert.NoError(t, err)
+}
+
+func TestSyncAsyncGrowingIndexBuild(t *testing.T) {
+	paramtable.Init()
+	pt := paramtable.Get()
+	t.Cleanup(func() {
+		pt.Reset(pt.QueryNodeCfg.InterimIndexAsyncBuild.Key)
+		pt.Reset(pt.QueryNodeCfg.InterimIndexAsyncFinalizeBudgetMs.Key)
+		pt.Reset(pt.QueryNodeCfg.InterimIndexAsyncCatchupDeadlineMs.Key)
+	})
+	assert.NotPanics(t, func() { SyncAsyncGrowingIndexBuild(context.Background(), pt) })
+	assert.NoError(t, pt.Save(pt.QueryNodeCfg.InterimIndexAsyncBuild.Key, "true"))
+	assert.True(t, pt.QueryNodeCfg.InterimIndexAsyncBuild.GetAsBool())
+	assert.NoError(t, pt.Save(pt.QueryNodeCfg.InterimIndexAsyncFinalizeBudgetMs.Key, "35"))
+	assert.EqualValues(t, 35, pt.QueryNodeCfg.InterimIndexAsyncFinalizeBudgetMs.GetAsInt64())
+	assert.NoError(t, pt.Save(pt.QueryNodeCfg.InterimIndexAsyncCatchupDeadlineMs.Key, "45000"))
+	assert.EqualValues(t, 45000, pt.QueryNodeCfg.InterimIndexAsyncCatchupDeadlineMs.GetAsInt64())
 }

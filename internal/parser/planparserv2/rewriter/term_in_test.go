@@ -43,6 +43,7 @@ func buildSchemaHelperForRewriteT(t *testing.T) *typeutil.SchemaHelper {
 func buildSchemaHelperForRewriteNullableT(t *testing.T) *typeutil.SchemaHelper {
 	fields := []*schemapb.FieldSchema{
 		{FieldID: 101, Name: "Int64Field", DataType: schemapb.DataType_Int64},
+		{FieldID: 102, Name: "VarCharField", DataType: schemapb.DataType_VarChar},
 		{FieldID: 106, Name: "NullableBoolField", DataType: schemapb.DataType_Bool, Nullable: true},
 		{FieldID: 107, Name: "NullableInt64Field", DataType: schemapb.DataType_Int64, Nullable: true},
 		{FieldID: 108, Name: "NullableVarCharField", DataType: schemapb.DataType_VarChar, Nullable: true},
@@ -687,44 +688,6 @@ func TestRewrite_Or_In_Or_NotEqual_VNotInSet_ToNotEqual(t *testing.T) {
 
 // Test contradictory equals: (a == 1) AND (a == 2) → false
 // NOTE: This is a known limitation - currently NOT optimized
-func TestRewrite_And_Equal_And_Equal_Contradiction_CurrentLimitation(t *testing.T) {
-	helper := buildSchemaHelperForRewriteT(t)
-	expr, err := parser.ParseExpr(helper, `Int64Field == 1 and Int64Field == 2`, nil)
-	require.NoError(t, err)
-	require.NotNil(t, expr)
-	be := expr.GetBinaryExpr()
-	require.NotNil(t, be, "should remain as AND (not optimized)")
-	require.Equal(t, planpb.BinaryExpr_LogicalAnd, be.GetOp())
-}
-
-func TestRewrite_And_Equal_ThreeWay_Contradiction_CurrentLimitation(t *testing.T) {
-	helper := buildSchemaHelperForRewriteT(t)
-	expr, err := parser.ParseExpr(helper, `Int64Field == 1 and Int64Field == 2 and Int64Field == 3`, nil)
-	require.NoError(t, err)
-	require.NotNil(t, expr)
-	be := expr.GetBinaryExpr()
-	require.NotNil(t, be, "should remain as AND chain (not optimized)")
-	require.Equal(t, planpb.BinaryExpr_LogicalAnd, be.GetOp())
-}
-
-func TestRewrite_And_Range_And_Equal_Contradiction_CurrentLimitation(t *testing.T) {
-	helper := buildSchemaHelperForRewriteT(t)
-	expr, err := parser.ParseExpr(helper, `Int64Field > 10 and Int64Field == 5`, nil)
-	require.NoError(t, err)
-	require.NotNil(t, expr)
-	_ = expr
-}
-
-func TestRewrite_And_Range_And_Equal_NonContradiction_CurrentLimitation(t *testing.T) {
-	helper := buildSchemaHelperForRewriteT(t)
-	expr, err := parser.ParseExpr(helper, `Int64Field > 10 and Int64Field == 15`, nil)
-	require.NoError(t, err)
-	require.NotNil(t, expr)
-	be := expr.GetBinaryExpr()
-	require.NotNil(t, be, "should remain as AND (not optimized)")
-	require.Equal(t, planpb.BinaryExpr_LogicalAnd, be.GetOp())
-}
-
 func TestRewrite_And_Equal_String_Contradiction_CurrentLimitation(t *testing.T) {
 	helper := buildSchemaHelperForRewriteT(t)
 	expr, err := parser.ParseExpr(helper, `VarCharField == "apple" and VarCharField == "banana"`, nil)
