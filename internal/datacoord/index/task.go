@@ -297,7 +297,7 @@ func (it *indexBuildTask) CanCompleteOnCoordinator() bool {
 		if typeutil.IsVectorArrayType(field.GetDataType()) {
 			return false
 		}
-		rows := effectiveIndexRows(segment, segIndex.NumRows, field)
+		rows := effectiveIndexRows(segment, segIndex.NumRows, field, collection.Schema)
 		return rows < Params.DataCoordCfg.MinSegmentNumRowsToEnableIndex.GetAsInt64()
 	}
 	return false
@@ -319,10 +319,12 @@ func (it *indexBuildTask) CompleteOnCoordinator(ctx context.Context, cluster ses
 }
 
 // effectiveIndexRows applies the same nullable-vector rule during cached
-// classification and worker preparation. A missing NullCounts entry means the
-// field was added after this segment was flushed, so every row reads as null.
-func effectiveIndexRows(segment *meta.SegmentInfo, rows int64, field *schemapb.FieldSchema) int64 {
-	if !field.GetNullable() || !typeutil.IsVectorType(field.GetDataType()) {
+// classification and worker preparation. A missing NullCounts entry on an
+// internally flushed segment means the field was added after this segment was
+// flushed, so every row reads as null. External segments have no flush-time
+// null counts.
+func effectiveIndexRows(segment *meta.SegmentInfo, rows int64, field *schemapb.FieldSchema, schema *schemapb.CollectionSchema) int64 {
+	if !field.GetNullable() || !typeutil.IsVectorType(field.GetDataType()) || typeutil.IsExternalCollection(schema) {
 		return rows
 	}
 	nullCount, exists := segment.EnsureStats().GetNullCounts()[field.GetFieldID()]
@@ -378,7 +380,7 @@ func (it *indexBuildTask) prepareForWorker(ctx context.Context) *indexBuildPrepa
 		}
 		for _, f := range typeutil.GetAllFieldSchemas(collectionInfo.Schema) {
 			if f.FieldID == fieldID {
-				effectiveRows = effectiveIndexRows(segment, segIndex.NumRows, f)
+				effectiveRows = effectiveIndexRows(segment, segIndex.NumRows, f, collectionInfo.Schema)
 				isVectorArrayIndex = typeutil.IsVectorArrayType(f.GetDataType())
 				isEmbeddingListIndex = isVectorArrayIndex && isEmbeddingListMetric(indexParams)
 				validElements, exact := exactVectorArrayValidElementCount(segment, f)
@@ -618,6 +620,11 @@ func estimateVectorArrayElementCount(segment *datapb.SegmentInfo, field *schemap
 
 func isMissingVectorArrayFieldOnStaleSchema(err error, segment *datapb.SegmentInfo, schema *schemapb.CollectionSchema, field *schemapb.FieldSchema) bool {
 	if !errors.Is(err, errVectorArrayFieldBinlogNotFound) || segment == nil || schema == nil || field == nil || segment.GetSchemaVersion() >= schema.GetVersion() {
+		return false
+	}
+	// External Struct bindings can be refreshed in place, and V3 recovery
+	// clears fake binlogs. Only the manifest can establish field presence.
+	if typeutil.IsExternalCollection(schema) {
 		return false
 	}
 	for _, structField := range schema.GetStructArrayFields() {

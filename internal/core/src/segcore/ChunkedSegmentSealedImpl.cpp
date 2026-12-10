@@ -2734,6 +2734,9 @@ ChunkedSegmentSealedImpl::LoadColumnGroups(
                     dropped_fields.push_back(field_id.get());
                     continue;
                 }
+                if (!segment_load_info.HasManifestBinding(field_id)) {
+                    continue;
+                }
                 if (!is_replace &&
                     committer.runtime()->fields.count(field_id) != 0) {
                     continue;
@@ -10410,6 +10413,10 @@ ChunkedSegmentSealedImpl::TryTakeForRetrieve(
         }
         has_vector_output =
             has_vector_output || IsVectorDataType(field_meta.get_data_type());
+        if (snapshot->load_info &&
+            !snapshot->load_info->HasManifestBinding(field_id)) {
+            return false;
+        }
         auto column_name =
             snapshot->load_info
                 ? snapshot->load_info->GetStorageColumnName(field_id)
@@ -10716,6 +10723,10 @@ ChunkedSegmentSealedImpl::TryTakeForSearch(
         }
         has_vector_output =
             has_vector_output || IsVectorDataType(field_meta.get_data_type());
+        if (snapshot->load_info &&
+            !snapshot->load_info->HasManifestBinding(field_id)) {
+            return false;
+        }
         auto column_name =
             snapshot->load_info
                 ? snapshot->load_info->GetStorageColumnName(field_id)
