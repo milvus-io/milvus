@@ -1438,6 +1438,9 @@ message CopySegmentResult {
   optional bool manifest_index_rewritten = 11;
   repeated int64 manifest_index_build_ids = 12;
   FieldLogicalSizes field_logical_sizes = 13;
+  // Physical statistics observed by the copy worker from the copied StorageV3
+  // manifest and copied object byte sizes. Absent on older workers or V1/V2.
+  Statistics stats = 14;
 }
 
 // CopySegmentTask represents a copy segment task that copies segment data and optionally indexes
@@ -2160,6 +2163,10 @@ message SegmentDescription {
   // manifest index reads when false; old snapshots leave it absent.
   optional bool manifest_has_index = 19;
   FieldLogicalSizes field_logical_sizes = 20;
+  // Aggregate statistics captured from the source segment.
+  // Preserves insert/stats/delta byte counts and resource metadata for
+  // manifest-backed StorageV3 segments whose FieldBinlog arrays are empty.
+  Statistics stats = 21;
 }
 
 message CollectionDescription {
