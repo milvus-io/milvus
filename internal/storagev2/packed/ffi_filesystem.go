@@ -147,6 +147,16 @@ func readFileWithExternalSpec(
 			return nil, err
 		}
 	}
+	return readFilesystemFile(cProperties, filesystemPath, normalizedFilePath)
+}
+
+// readFilesystemFile reads normalizedFilePath through the filesystem that
+// milvus-storage selects for filesystemPath.
+func readFilesystemFile(
+	cProperties *C.LoonProperties,
+	filesystemPath string,
+	normalizedFilePath string,
+) ([]byte, error) {
 	cPath := C.CString(normalizedFilePath)
 	defer C.free(unsafe.Pointer(cPath))
 	pathLen := C.uint32_t(len(normalizedFilePath))

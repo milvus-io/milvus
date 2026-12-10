@@ -643,6 +643,9 @@ func TestLoadDeltalogsExternalRealPKManifestRejectsSourceDeltasInClusterStorage(
 		"/files/insert_log/1/_delta/100",
 		// A URI that milvus-storage cannot parse.
 		"s3://source-bucket//files/insert_log/1/_delta/100",
+		// The same two forms of a legacy L0 deltalog.
+		"/files/delta_log/1/2/3/100",
+		"s3://source-bucket//files/delta_log/1/2/3/100",
 	} {
 		t.Run(deltaPath, func(t *testing.T) {
 			segment := &deltaLoadTestSegment{id: 3000, collectionID: collectionID}

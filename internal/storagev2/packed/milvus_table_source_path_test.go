@@ -485,6 +485,28 @@ func TestReadMilvusTableSourceMetadataRejectsClusterStoragePath(t *testing.T) {
 	require.Equal(t, []byte("{}"), data)
 }
 
+// A path that passes the check reaches the filesystem read below it.
+func TestReadMilvusTableSourceMetadataReadsExternalSourcePath(t *testing.T) {
+	config := manifestTestStorageConfig(t)
+	read := mockey.Mock(readFilesystemFile).Return([]byte("{}"), nil).Build()
+	defer read.UnPatch()
+
+	for _, path := range []string{
+		"metadata/v1.json",
+		"s3://snapshots/metadata/v1.json",
+		milvusTableTestExternalPrefix + "metadata/v1.json",
+	} {
+		data, err := readExternalSourceFile(config, path, milvusTableTestExtfs)
+		require.NoError(t, err, path)
+		require.Equal(t, []byte("{}"), data, path)
+	}
+	require.Equal(t, 3, read.Times())
+
+	_, err := readExternalSourceFile(config, "", milvusTableTestExtfs)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.Equal(t, 3, read.Times())
+}
+
 func TestCheckMilvusTableSourceFilePaths(t *testing.T) {
 	config := manifestTestStorageConfig(t)
 	check := func(path string) error {
