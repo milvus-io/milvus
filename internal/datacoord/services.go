@@ -363,83 +363,93 @@ func (s *Server) GetInsertBinlogPaths(ctx context.Context, req *datapb.GetInsert
 	return resp, nil
 }
 
-// GetCollectionStatistics returns statistics for collection
-// for now only row count is returned
+// GetCollectionStatistics returns the row count and schema backfill progress.
 func (s *Server) GetCollectionStatistics(ctx context.Context, req *datapb.GetCollectionStatisticsRequest) (*datapb.GetCollectionStatisticsResponse, error) {
-	mlog.Info(context.TODO(), "received request to get collection statistics")
+	mlog.Info(ctx, "received request to get collection statistics")
 	if err := merr.CheckHealthy(s.GetStateCode()); err != nil {
-		return &datapb.GetCollectionStatisticsResponse{
-			Status: merr.Status(err),
-		}, nil
+		return &datapb.GetCollectionStatisticsResponse{Status: merr.Status(err)}, nil
 	}
 
-	resp := &datapb.GetCollectionStatisticsResponse{
-		Status: merr.Success(),
-	}
+	resp := &datapb.GetCollectionStatisticsResponse{Status: merr.Success()}
 	nums := s.meta.GetNumRowsOfCollection(ctx, req.CollectionID)
 	resp.Stats = append(resp.Stats, &commonpb.KeyValuePair{Key: "row_count", Value: strconv.FormatInt(nums, 10)})
 
-	// Calculate schema version consistency proportion
-	// Only report when schema version > 0 (i.e., AlterCollectionSchema has been called)
-	collection := s.meta.GetCollection(req.CollectionID)
-	if collection != nil && collection.Schema != nil && collection.Schema.GetVersion() > 0 {
-		collectionSchemaVersion := collection.Schema.GetVersion()
-		// Growing segments are excluded from the consistency gate as a workaround until
-		// companion PR #48865 lands. Streaming-created growing segments currently carry
-		// SchemaVersion=0 because the propagation chain in segment_alloc_worker.go and
-		// msg_handler_impl.go does not yet pass SchemaVersion through. Including them
-		// would cause the gate to never reach 100% under any write traffic, permanently
-		// blocking subsequent schema-change DDLs.
-		//
-		// This is safe: growing segments will eventually be sealed/flushed, at which
-		// point the backfill policy picks them up and updates their SchemaVersion. The
-		// consistency gate only needs to prove that all data eligible for backfill has
-		// been backfilled — growing segments are not yet eligible.
-		//
-		// L0 segments are also excluded: they only contain delete logs, so there is no
-		// user data to backfill and no schema version consistency to track.
-		//
-		// TODO: remove the Growing exclusion once #48865 lands and streaming-created
-		// segments carry the correct SchemaVersion from creation.
-		segments := s.meta.SelectSegments(ctx, meta.WithCollection(req.CollectionID), meta.SegmentFilterFunc(func(si *meta.SegmentInfo) bool {
-			return meta.IsSegmentHealthy(si) &&
-				!si.GetIsImporting() &&
-				!si.GetIsInvisible() &&
-				si.GetLevel() != datapb.SegmentLevel_L0 &&
-				si.GetState() != commonpb.SegmentState_Growing
-		}))
-
-		// When there are no segments the collection is trivially consistent; emit nothing so the
-		// proxy treats the absent keys as "no backfill in progress" and allows the DDL through.
-		if len(segments) > 0 {
-			consistentCount := 0
-			for _, seg := range segments {
-				if seg.GetSchemaVersion() == collectionSchemaVersion {
-					consistentCount++
-				}
-			}
-			mlog.Info(context.TODO(), "calculated schema version consistency",
-				mlog.Int32("collectionSchemaVersion", collectionSchemaVersion),
-				mlog.Int("totalSegments", len(segments)),
-				mlog.Int("consistentSegments", consistentCount))
-			// Emit raw integer counts instead of a floating-point proportion to avoid the rounding
-			// hazard where e.g. 99999/100000 = 99.999% formats as "100.00" with "%.2f" and would
-			// falsely satisfy a 100% gate check.  Proxy compares these as exact integers.
+	if collection := s.meta.GetCollection(req.CollectionID); collection != nil && collection.Schema.GetVersion() > 0 {
+		schemaVersion := collection.Schema.GetVersion()
+		consistent, total, err := s.schemaVersionConsistencyCounts(ctx, req.CollectionID, schemaVersion)
+		if err != nil {
+			return &datapb.GetCollectionStatisticsResponse{Status: merr.Status(err)}, nil
+		}
+		// Proxy treats absent keys as complete and compares nonempty counts as exact integers.
+		if total > 0 {
+			mlog.Info(ctx, "calculated schema version consistency",
+				mlog.Int32("collectionSchemaVersion", schemaVersion),
+				mlog.Int("totalSegments", total), mlog.Int("consistentSegments", consistent))
 			resp.Stats = append(resp.Stats,
-				&commonpb.KeyValuePair{
-					Key:   common.SchemaVersionConsistentSegmentsKey,
-					Value: strconv.Itoa(consistentCount),
-				},
-				&commonpb.KeyValuePair{
-					Key:   common.SchemaVersionTotalSegmentsKey,
-					Value: strconv.Itoa(len(segments)),
-				},
-			)
+				&commonpb.KeyValuePair{Key: common.SchemaVersionConsistentSegmentsKey, Value: strconv.Itoa(consistent)},
+				&commonpb.KeyValuePair{Key: common.SchemaVersionTotalSegmentsKey, Value: strconv.Itoa(total)})
 		}
 	}
 
-	mlog.Info(context.TODO(), "success to get collection statistics", mlog.Any("response", resp))
+	mlog.Info(ctx, "success to get collection statistics", mlog.Any("response", resp))
 	return resp, nil
+}
+
+func (s *Server) schemaVersionConsistencyCounts(ctx context.Context, collectionID int64, schemaVersion int32) (int, int, error) {
+	if manager := s.meta.DataViewManager; manager != nil {
+		ref, err := manager.Latest(ctx, collectionID)
+		switch {
+		case err != nil && !errors.Is(err, merr.ErrCollectionNotFound):
+			return 0, 0, err
+		case err == nil && ref != nil:
+			defer ref.Deref()
+			consistent, total := s.publishedSchemaVersionCounts(ctx, ref.DataView(), schemaVersion)
+			return consistent, total, nil
+		}
+	}
+
+	// Before a DataView exists, count eligible sealed data. Growing segments
+	// lack the write schema version until #48865 and L0s contain only deletes.
+	segments := s.meta.SelectSegments(ctx, meta.WithCollection(collectionID), meta.SegmentFilterFunc(func(si *meta.SegmentInfo) bool {
+		return meta.IsSegmentHealthy(si) && !si.GetIsImporting() && !si.GetIsInvisible() &&
+			si.GetLevel() != datapb.SegmentLevel_L0 && si.GetState() != commonpb.SegmentState_Growing
+	}))
+	consistent := 0
+	for _, seg := range segments {
+		if seg.GetSchemaVersion() == schemaVersion {
+			consistent++
+		}
+	}
+	return consistent, len(segments), nil
+}
+
+func (s *Server) publishedSchemaVersionCounts(ctx context.Context, view *viewpb.DataViewOfCollection, schemaVersion int32) (consistent, total int) {
+	for _, shard := range view.GetShards() {
+		for _, partition := range shard.GetPartitions() {
+			// Include fallback parents even after their SegmentMeta was retired.
+			total += len(partition.GetSegmentIds())
+			for i, id := range partition.GetSegmentIds() {
+				seg := s.meta.GetSegment(ctx, id)
+				if seg == nil {
+					mlog.Warn(ctx, "published segment missing during schema backfill check",
+						mlog.FieldCollectionID(view.GetCollectionId()), mlog.FieldSegmentID(id))
+					continue
+				}
+				if seg.GetSchemaVersion() != schemaVersion {
+					continue
+				}
+				// In-place materialization advances SegmentMeta before DataView publishes its manifest.
+				if published := partition.GetSegmentManifestVersions()[i]; published > 0 {
+					_, current, err := packed.UnmarshalManifestPath(seg.GetManifestPath())
+					if err != nil || current != published {
+						continue
+					}
+				}
+				consistent++
+			}
+		}
+	}
+	return consistent, total
 }
 
 // GetPartitionStatistics returns statistics for partition
