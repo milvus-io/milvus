@@ -156,6 +156,7 @@ def wait_for_requests(operator, collection, calls, request_type="Search"):
             for row in management_records(operator, collection_name=collection)
             if row.type == request_type and row.expr in calls
         ]
+        assert all(row.collection_name == collection for row in matches), (collection, matches)
         if {row.expr for row in matches} == calls.keys():
             assert len(matches) == len(calls), matches
             return {row.expr: row for row in matches}

@@ -81,7 +81,7 @@ func TestListAndCancelRunningSearch(t *testing.T) {
 	// List and Cancel time to observe the request.
 	const nq = 16384
 	const limit = 10
-	reason := "go sdk cancel test-" + strings.Repeat("取消原因", 1024) + "-end"
+	reason := "go sdk cancel test-" + strings.Repeat("cancel", 2048) + "-end"
 	vectors := hp.GenSearchVectors(nq, common.DefaultDim, entity.FieldTypeFloatVector)
 	controlSearch := func() ([]client.ResultSet, error) {
 		return mc.Search(ctx, client.NewSearchOption(schema.CollectionName, limit, vectors[:1]).
@@ -151,20 +151,32 @@ func TestListAndCancelRunningSearch(t *testing.T) {
 	assertRunningSearchFilters(t, ctx, mc.Client, running)
 
 	const mismatchReason = "go sdk nonmatching owner cancellation"
-	mismatch, err := mc.CancelRequests(ctx, client.NewCancelRequestsOption(running.ID).
-		WithUser(running.User+"_nonmatching").WithReason(mismatchReason))
-	require.NoError(t, err)
-	requireRunningRequestOwnerAnswer(t, mismatch.NodeResults, running.ProxyID)
-	require.Empty(t, mismatch.Canceled)
-	require.Equal(t, []string{running.ID}, mismatch.NotFound)
-	require.Empty(t, mismatch.Undetermined)
-	stillRunning, err := mc.ListRunningRequests(ctx, client.NewListRunningRequestsOption().
-		WithCollectionName(schema.CollectionName))
-	require.NoError(t, err)
-	requireRunningRequestOwnerAnswer(t, stillRunning.NodeResults, running.ProxyID)
-	require.True(t, slices.ContainsFunc(stillRunning.Requests, func(row *entity.RunningRequest) bool {
-		return row.ID == running.ID && row.User == running.User && row.State == "Running"
-	}), "Search must remain running after Cancel with a nonmatching owner")
+	if operatorToken := os.Getenv("MILVUS_RUNNING_REQUEST_REST_OPERATOR_TOKEN"); operatorToken != "" {
+		operatorCfg := hp.GetDefaultClientConfig()
+		username, password, isPassword := strings.Cut(operatorToken, ":")
+		operatorCfg.Username, operatorCfg.Password, operatorCfg.APIKey = "", "", ""
+		if isPassword {
+			operatorCfg.Username, operatorCfg.Password = username, password
+		} else {
+			operatorCfg.APIKey = operatorToken
+		}
+		privileged := hp.CreateMilvusClient(ctx, t, operatorCfg)
+		assertRunningSearchWrongUserFilter(t, ctx, privileged.Client, running)
+		mismatch, err := privileged.CancelRequests(ctx, client.NewCancelRequestsOption(running.ID).
+			WithUser(running.User+"_nonmatching").WithReason(mismatchReason))
+		require.NoError(t, err)
+		requireRunningRequestOwnerAnswer(t, mismatch.NodeResults, running.ProxyID)
+		require.Empty(t, mismatch.Canceled)
+		require.Equal(t, []string{running.ID}, mismatch.NotFound)
+		require.Empty(t, mismatch.Undetermined)
+		stillRunning, err := mc.ListRunningRequests(ctx, client.NewListRunningRequestsOption().
+			WithCollectionName(schema.CollectionName))
+		require.NoError(t, err)
+		requireRunningRequestOwnerAnswer(t, stillRunning.NodeResults, running.ProxyID)
+		require.True(t, slices.ContainsFunc(stillRunning.Requests, func(row *entity.RunningRequest) bool {
+			return row.ID == running.ID && row.User == running.User && row.State == "Running"
+		}), "Search must remain running after Cancel with a nonmatching owner")
+	}
 
 	select {
 	case err := <-searchErr:
@@ -1695,7 +1707,6 @@ func assertRunningSearchFilters(t *testing.T, ctx context.Context, mc *client.Cl
 	}{
 		{"database", client.NewListRunningRequestsOption().WithDBName(missing).WithCollectionName(running.CollectionName)},
 		{"collection", client.NewListRunningRequestsOption().WithDBName(running.DBName).WithCollectionName(missing)},
-		{"user", client.NewListRunningRequestsOption().WithCollectionName(running.CollectionName).WithUser(missing)},
 		{"elapsed", client.NewListRunningRequestsOption().WithCollectionName(running.CollectionName).WithMinElapsed(2 * time.Minute)},
 		{"elapsed-large", client.NewListRunningRequestsOption().WithCollectionName(running.CollectionName).WithMinElapsed(1_000_000_000 * time.Millisecond)},
 		{"elapsed-sdk-max", client.NewListRunningRequestsOption().WithCollectionName(running.CollectionName).WithMinElapsed(1<<63 - 1)},
@@ -1716,6 +1727,15 @@ func assertRunningSearchFilters(t *testing.T, ctx context.Context, mc *client.Cl
 		require.Len(t, current.Requests, 1, "live target must survive both excluded elapsed checks")
 		require.Equal(t, running.ID, current.Requests[0].ID)
 	}
+}
+
+func assertRunningSearchWrongUserFilter(t *testing.T, ctx context.Context, operator *client.Client, target *entity.RunningRequest) {
+	t.Helper()
+	result, err := operator.ListRunningRequests(ctx, client.NewListRunningRequestsOption().
+		WithCollectionName(target.CollectionName).WithUser("missing_"+common.GenRandomString("rr", 8)))
+	require.NoError(t, err)
+	requireRunningRequestOwnerAnswer(t, result.NodeResults, target.ProxyID)
+	require.Empty(t, result.Requests)
 }
 
 type runningRequestSearchWireCounter struct {

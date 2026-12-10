@@ -5,6 +5,7 @@ import os
 import re
 from concurrent.futures import ThreadPoolExecutor
 from time import monotonic, sleep, time
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import numpy as np
@@ -261,6 +262,12 @@ def test_rest_search_cancel_lifecycle(rest, rest_search_workload, running_reques
                 "Queued",
                 "Running",
             ), still_running
+            assert isinstance(row["user"], str) and row["user"], row
+            visible = successful(operator, "requests/running/list", {**filters, "user": row["user"]})
+            assert single_node_id(visible) == node_id
+            (original,) = visible["requests"]
+            for field in ("requestId", "proxyId", "collectionName", "traceId", "user"):
+                assert original[field] == row[field], (field, original, row)
             cancel_payload["user"] = row["user"]
         assert not call.done(), "Search completed before Cancel"
         canceled = successful(operator, "requests/running/cancel", cancel_payload)
@@ -551,6 +558,10 @@ def test_rest_exact_running_id_and_task_id_wire_types(rest, rest_search_workload
 
         assert any(int(value) > 2**53 for value in snapshot["taskIds"]), snapshot
         endpoint, token = running_requests_connection
+        parsed = urlsplit(endpoint)
+        if parsed.port is None:
+            port = 443 if parsed.scheme == "https" else 80
+            endpoint = parsed._replace(netloc=f"{parsed.netloc}:{port}").geturl()
         sdk = MilvusClient(uri=endpoint, token=token, dedicated=True)
         try:
             sdk_result = sdk.list_running_requests(collection_name=filters["collectionName"], timeout=10)
@@ -598,7 +609,8 @@ def test_rest_exact_running_id_and_task_id_wire_types(rest, rest_search_workload
         assert isinstance(tasks, list) and all(
             type(value) is str and re.fullmatch(r"[1-9][0-9]*", value) for value in tasks
         ), canceled
-        assert set(snapshot["taskIds"]) <= set(tasks), canceled
+        assert set(snapshot["taskIds"]) <= set(still_running["taskIds"]), still_running
+        assert set(still_running["taskIds"]) <= set(tasks), canceled
         outcome = call.result(timeout=95)
         assert outcome["code"] == 3002 and reason in outcome["message"], outcome
     assert not records()
