@@ -72,8 +72,8 @@ func (r *redoAppendInterceptor) DoAppend(ctx context.Context, msg message.Mutabl
 
 func (r *redoAppendInterceptor) waitRequired(ctx context.Context, req *WaitRequiredError) error {
 	select {
-	case <-r.gracefulStop:
-		return status.NewOnShutdownError("redo interceptor is on shutdown")
+	case <-r.writerDone:
+		return status.NewOnShutdownError("WAL writer stopped while waiting outside append")
 	default:
 	}
 	if caller, ok := ctx.Value(callerContextKey{}).(context.Context); ok {
@@ -87,15 +87,15 @@ func (r *redoAppendInterceptor) waitRequired(ctx context.Context, req *WaitRequi
 	defer close(done)
 	go func() {
 		select {
-		case <-r.gracefulStop:
+		case <-r.writerDone:
 			cancel()
 		case <-done:
 		}
 	}()
 	err := req.Wait(waitCtx)
 	select {
-	case <-r.gracefulStop:
-		return status.NewOnShutdownError("redo interceptor is on shutdown")
+	case <-r.writerDone:
+		return status.NewOnShutdownError("WAL writer stopped while waiting outside append")
 	default:
 	}
 	if err != nil {
