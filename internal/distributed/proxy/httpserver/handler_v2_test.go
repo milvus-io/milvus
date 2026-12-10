@@ -2719,6 +2719,49 @@ func TestDescribeIndexWithWarmup(t *testing.T) {
 	assert.Equal(t, "sync", indexInfo["warmup"])
 }
 
+func TestIndexAPIsRequireIndexName(t *testing.T) {
+	paramtable.Init()
+	paramtable.Get().Save(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key, "false")
+	defer paramtable.Get().Reset(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key)
+
+	mp := mocks.NewMockProxy(t)
+	testEngine := initHTTPServerV2(mp, false)
+
+	postJSON := func(path, body string) map[string]any {
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader([]byte(body)))
+		w := httptest.NewRecorder()
+		testEngine.ServeHTTP(w, req)
+		assert.Equal(t, http.StatusOK, w.Code)
+		var out map[string]any
+		assert.NoError(t, json.Unmarshal(w.Body.Bytes(), &out))
+		return out
+	}
+
+	// REST v2 describe/drop/alter_properties/drop_properties all require explicit indexName.
+	for _, tc := range []struct {
+		action string
+		body   string
+	}{
+		{action: DescribeAction, body: `{"collectionName":"coll_a"}`},
+		{action: DropAction, body: `{"collectionName":"coll_a"}`},
+		{action: AlterPropertiesAction, body: `{"collectionName":"coll_a","properties":{"visible":false}}`},
+		{action: DropPropertiesAction, body: `{"collectionName":"coll_a","propertyKeys":["visible"]}`},
+	} {
+		resp := postJSON(versionalV2(IndexCategory, tc.action), tc.body)
+		assert.NotEqual(t, float64(0), resp["code"], "action=%s", tc.action)
+	}
+
+	// Explicit indexName succeeds for alter_properties with visible=false.
+	mp.EXPECT().AlterIndex(mock.Anything, mock.MatchedBy(func(req *milvuspb.AlterIndexRequest) bool {
+		return req.GetCollectionName() == "coll_a" && req.GetIndexName() == "idx_age" &&
+			len(req.GetExtraParams()) == 1 && req.GetExtraParams()[0].GetKey() == common.IndexVisibleKey &&
+			req.GetExtraParams()[0].GetValue() == "false"
+	})).Return(commonSuccessStatus, nil).Once()
+	alterResp := postJSON(versionalV2(IndexCategory, AlterPropertiesAction),
+		`{"collectionName":"coll_a","indexName":"idx_age","properties":{"visible":false}}`)
+	assert.Equal(t, float64(0), alterResp["code"])
+}
+
 func TestCollectionFieldProperties(t *testing.T) {
 	paramtable.Init()
 	// disable rate limit
@@ -4925,6 +4968,39 @@ func TestMethodDelete(t *testing.T) {
 				assert.Equal(t, testcase.errMsg, returnBody.Message)
 			}
 			fmt.Println(w.Body.String())
+		})
+	}
+}
+
+func TestDropRoleForce(t *testing.T) {
+	paramtable.Init()
+	// disable rate limit
+	paramtable.Get().Save(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key, "false")
+	defer paramtable.Get().Reset(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key)
+
+	testCases := []struct {
+		name      string
+		body      string
+		forceDrop bool
+	}{
+		{name: "default", body: `{"roleName": "r1"}`, forceDrop: false},
+		{name: "force false", body: `{"roleName": "r1", "force": false}`, forceDrop: false},
+		{name: "force true", body: `{"roleName": "r1", "force": true}`, forceDrop: true},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			mp := mocks.NewMockProxy(t)
+			mp.EXPECT().DropRole(mock.Anything, mock.MatchedBy(func(req *milvuspb.DropRoleRequest) bool {
+				return req.GetRoleName() == "r1" && req.GetForceDrop() == tc.forceDrop
+			})).Return(commonSuccessStatus, nil).Once()
+			testEngine := initHTTPServerV2(mp, false)
+			req := httptest.NewRequest(http.MethodPost, versionalV2(RoleCategory, DropAction), bytes.NewReader([]byte(tc.body)))
+			w := httptest.NewRecorder()
+			testEngine.ServeHTTP(w, req)
+			assert.Equal(t, http.StatusOK, w.Code)
+			returnBody := &ReturnErrMsg{}
+			assert.NoError(t, json.Unmarshal(w.Body.Bytes(), returnBody))
+			assert.EqualValues(t, 0, returnBody.Code)
 		})
 	}
 }

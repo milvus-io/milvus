@@ -32,9 +32,22 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
+	"github.com/milvus-io/milvus/pkg/v3/util/fips"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
+
+func TestStartupPasswordHashAlgorithm(t *testing.T) {
+	require.NoError(t, checkStartupPasswordHashAlgorithm("pbkdf2-sha512"))
+	for _, algorithm := range []string{"bcrypt", "pbkdf2-sha51", ""} {
+		err := checkStartupPasswordHashAlgorithm(algorithm)
+		if fips.Enabled {
+			require.ErrorContains(t, err, "common.security.passwordHashAlgorithm=pbkdf2-sha512")
+		} else {
+			require.NoError(t, err)
+		}
+	}
+}
 
 func TestRoles(t *testing.T) {
 	ss := strings.SplitN("abcdef", "=", 2)
@@ -251,4 +264,64 @@ func TestWaitForAllComponentsReadyLogsBeforeCancel(t *testing.T) {
 		assert.True(t, mr.startupCanceledBySignal.Load())
 		assert.Contains(t, loggedBeforeCancel, "components are not ready before closing")
 	})
+}
+
+func TestShouldInitCipherAtStartup(t *testing.T) {
+	testCases := []struct {
+		name  string
+		roles *MilvusRoles
+		want  bool
+	}{
+		{
+			name:  "standalone local",
+			roles: &MilvusRoles{Local: true, EnableMixCoord: true},
+			want:  true,
+		},
+		{
+			name:  "querynode",
+			roles: &MilvusRoles{EnableQueryNode: true},
+			want:  true,
+		},
+		{
+			name:  "streamingnode",
+			roles: &MilvusRoles{EnableStreamingNode: true},
+			want:  true,
+		},
+		{
+			name:  "proxy",
+			roles: &MilvusRoles{EnableProxy: true},
+			want:  true,
+		},
+		{
+			name:  "datanode",
+			roles: &MilvusRoles{EnableDataNode: true},
+			want:  true,
+		},
+		{
+			name:  "pure mixcoord stays lazy for standby",
+			roles: &MilvusRoles{EnableMixCoord: true},
+			want:  false,
+		},
+		{
+			name:  "coords only mixture stays lazy",
+			roles: &MilvusRoles{EnableRootCoord: true, EnableDataCoord: true, EnableQueryCoord: true},
+			want:  false,
+		},
+		{
+			name:  "cdc only stays lazy",
+			roles: &MilvusRoles{EnableCDC: true},
+			want:  false,
+		},
+		{
+			name:  "mixcoord with proxy initializes eagerly",
+			roles: &MilvusRoles{EnableMixCoord: true, EnableProxy: true},
+			want:  true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, tc.roles.shouldInitCipherAtStartup())
+		})
+	}
 }

@@ -26,6 +26,7 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/server/v3/embed"
 	"go.etcd.io/etcd/server/v3/etcdserver/api/v3client"
 	"google.golang.org/protobuf/proto"
@@ -102,22 +103,6 @@ func TestDDLCallbacksAlterCollectionProperties(t *testing.T) {
 	})
 	require.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrParameterInvalid)
 
-	// namespace.sharding.enabled is immutable after collection creation.
-	resp, err = core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
-		DbName:         dbName,
-		CollectionName: collectionName,
-		Properties:     []*commonpb.KeyValuePair{{Key: common.NamespaceShardingEnabledKey, Value: "true"}},
-	})
-	require.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrParameterInvalid)
-
-	// namespace.sharding.enabled cannot be deleted after collection creation.
-	resp, err = core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
-		DbName:         dbName,
-		CollectionName: collectionName,
-		DeleteKeys:     []string{common.NamespaceShardingEnabledKey},
-	})
-	require.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrParameterInvalid)
-
 	// Alter a database that does not exist should return error.
 	resp, err = core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
 		DbName:         dbName,
@@ -141,33 +126,6 @@ func TestDDLCallbacksAlterCollectionProperties(t *testing.T) {
 	// atler a property of a collection.
 	createCollectionAndAliasForTest(t, ctx, core, dbName, collectionName)
 	assertReplicaNumber(t, ctx, core, dbName, collectionName, 1)
-
-	for _, tc := range []struct {
-		name       string
-		properties []*commonpb.KeyValuePair
-		deleteKeys []string
-	}{
-		{
-			name:       "set namespace mode",
-			properties: []*commonpb.KeyValuePair{{Key: common.NamespaceModeKey, Value: common.NamespaceModePartition}},
-		},
-		{
-			name:       "delete namespace mode",
-			deleteKeys: []string{common.NamespaceModeKey},
-		},
-	} {
-		t.Run("reject "+tc.name, func(t *testing.T) {
-			resp, err = core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
-				DbName:         dbName,
-				CollectionName: collectionName,
-				Properties:     tc.properties,
-				DeleteKeys:     tc.deleteKeys,
-			})
-			alterErr := merr.CheckRPCCall(resp, err)
-			require.ErrorIs(t, alterErr, merr.ErrParameterInvalid)
-			require.ErrorContains(t, alterErr, common.NamespaceModeKey)
-		})
-	}
 
 	resp, err = core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
 		DbName:         dbName,
@@ -227,8 +185,8 @@ func TestDDLCallbacksAlterCollectionProperties(t *testing.T) {
 	require.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrParameterInvalid)
 }
 
-func TestCollectionAutoReleaseTTIPropertiesDDL(t *testing.T) {
-	// Keep the existing DDL fixture entirely on a private embedded etcd.
+func newIsolatedEtcdClient(t *testing.T) *clientv3.Client {
+	t.Helper()
 	endpoint := func() url.URL {
 		listener, err := net.Listen("tcp", "127.0.0.1:0")
 		require.NoError(t, err)
@@ -254,6 +212,11 @@ func TestCollectionAutoReleaseTTIPropertiesDDL(t *testing.T) {
 	}
 	client := v3client.New(server.Server)
 	t.Cleanup(func() { client.Close() })
+	return client
+}
+
+func TestCollectionAutoReleaseTTIPropertiesDDL(t *testing.T) {
+	client := newIsolatedEtcdClient(t)
 	getEtcd := mockey.Mock(kvfactory.GetEtcdAndPath).Return(client, "isolated-tti").Build()
 	t.Cleanup(func() { getEtcd.UnPatch() })
 	core := initStreamingSystemAndCore(t)
@@ -344,46 +307,6 @@ func TestAlterCollectionRejectsReservedMaxFieldIDProperty(t *testing.T) {
 			require.ErrorContains(t, err, common.MaxFieldIDKey)
 		})
 	}
-}
-
-func TestValidateNamespaceModeImmutable(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		properties []*commonpb.KeyValuePair
-		deleteKeys []string
-	}{
-		{
-			name:       "set namespace mode",
-			properties: []*commonpb.KeyValuePair{{Key: common.NamespaceModeKey, Value: common.NamespaceModePartition}},
-		},
-		{
-			name:       "set namespace mode with wrong case",
-			properties: []*commonpb.KeyValuePair{{Key: "Namespace.Mode", Value: common.NamespaceModePartition}},
-		},
-		{
-			name:       "delete namespace mode",
-			deleteKeys: []string{common.NamespaceModeKey},
-		},
-		{
-			name:       "delete namespace mode with wrong case",
-			deleteKeys: []string{"Namespace.Mode"},
-		},
-	} {
-		t.Run("reject "+tc.name, func(t *testing.T) {
-			err := validateNamespaceModeImmutable(tc.properties, tc.deleteKeys)
-			require.ErrorIs(t, err, merr.ErrParameterInvalid)
-			require.ErrorContains(t, err, common.NamespaceModeKey)
-		})
-	}
-
-	require.NoError(t, validateNamespaceModeImmutable(
-		[]*commonpb.KeyValuePair{{Key: common.CollectionReplicaNumber, Value: "2"}},
-		nil,
-	))
-	require.NoError(t, validateNamespaceModeImmutable(
-		nil,
-		[]string{common.CollectionReplicaNumber},
-	))
 }
 
 func TestDDLCallbacksAlterCollectionV2AckCallback_ApplyLoadConfigError(t *testing.T) {
@@ -676,7 +599,6 @@ func TestDDLCallbacksAlterCollectionPropertiesDisableDynamicFieldWaitsForSchemaD
 
 	barrierErr := errors.New("proxy version barrier")
 	b := mock_balancer.NewMockBalancer(t)
-	b.EXPECT().WaitUntilWALbasedDDLReady(mock.Anything).Return(nil).Maybe()
 	b.EXPECT().WaitUntilSchemaDropReady(mock.Anything).Return(barrierErr).Once()
 	b.EXPECT().Close().Return().Maybe()
 	balance.ResetBalancer()

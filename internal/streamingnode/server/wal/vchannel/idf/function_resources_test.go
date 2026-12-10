@@ -79,7 +79,7 @@ func TestOracleOwnsRemoteSynonymResources(t *testing.T) {
 	body.FieldsData[0].GetScalars().GetStringData().Data = []string{"search"}
 	raw := message.NewInsertMessageBuilderV1().WithVChannel("v1").WithHeader(original.Header()).WithBody(body).
 		MustBuildMutable().WithTimeTick(10).WithLastConfirmedUseMessageID().IntoImmutableMessage(rmq.NewRmqID(10))
-	second.ApplyLiveEvent(t.Context(), walview.VChannelResourceEvent{Message: raw})
+	require.NoError(t, second.ApplyLiveEvent(t.Context(), walview.VChannelResourceEvent{Message: raw}))
 	stats := second.growingStore.segments[20].stats[102]
 	require.EqualValues(t, 1, stats.NumRow())
 	require.EqualValues(t, 2, stats.GetAvgdl(), "synonym expansion contributes both tokens")

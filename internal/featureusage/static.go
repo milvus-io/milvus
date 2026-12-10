@@ -37,7 +37,6 @@ const (
 	DeclaredPartitionKey       = "is_partition_key"
 	DeclaredClusteringKey      = "is_clustering_key"
 	DeclaredEnableDynamicField = "enable_dynamic_field"
-	DeclaredEnableNamespace    = "enable_namespace"
 	DeclaredNullable           = "nullable"
 	// DeclaredNullableVector: at least one nullable vector field. nullable
 	// alone does not say which kind of field it is.
@@ -81,12 +80,6 @@ var (
 // from an encrypted database onto each of its collections, and cipher.enabled
 // on the database is the user's choice.
 var serverManagedKeys = set(common.MaxFieldIDKey, common.TimezoneKey, common.EncryptionEzIDKey)
-
-// serverDefaultProperties are key=value pairs the server writes on every new
-// collection as the default; only a different value is the user's.
-var serverDefaultProperties = map[string]string{
-	common.NamespaceShardingEnabledKey: "false",
-}
 
 const functionParamProvider = "provider"
 
@@ -177,7 +170,7 @@ func ComputeCollectionEntries(in CollectionInput) []*internalpb.FeatureEntry {
 	}
 	for _, name := range []string{
 		DeclaredPartitionKey, DeclaredClusteringKey, DeclaredEnableDynamicField,
-		DeclaredEnableNamespace, DeclaredNullable, DeclaredNullableVector, DeclaredElementNullable,
+		DeclaredNullable, DeclaredNullableVector, DeclaredElementNullable,
 		DeclaredDefaultValue, DeclaredAutoID,
 		DeclaredMultiVectorField, DeclaredStructArrayFields, DeclaredExternalCollection,
 	} {
@@ -277,11 +270,6 @@ func computeOneCollection(c *collector, col *model.Collection, db *model.Databas
 	if col.EnableDynamicField || boolProperty(col.Properties, common.EnableDynamicSchemaKey) {
 		c.addOnce(seen, GroupDeclared, DeclaredEnableDynamicField, "")
 	}
-	// namespace.sharding.enabled is a sub-option that only acts when the
-	// collection has namespaces, so the schema flag alone is the predicate.
-	if col.EnableNamespace {
-		c.addOnce(seen, GroupDeclared, DeclaredEnableNamespace, "")
-	}
 	if col.ExternalSource != "" {
 		c.addOnce(seen, GroupDeclared, DeclaredExternalCollection, "")
 	}
@@ -312,14 +300,6 @@ func computeOneCollection(c *collector, col *model.Collection, db *model.Databas
 
 	for _, kv := range col.Properties {
 		if _, managed := serverManagedKeys[kv.GetKey()]; managed {
-			continue
-		}
-		if v, ok := serverDefaultProperties[kv.GetKey()]; ok && strings.EqualFold(v, kv.GetValue()) {
-			continue
-		}
-		// Namespaces require partition key isolation; the server sets it when
-		// the namespace field is added.
-		if kv.GetKey() == common.PartitionKeyIsolationKey && col.EnableNamespace {
 			continue
 		}
 		c.addOnce(seen, GroupProperties, propertyEntryName(kv), "")
@@ -526,11 +506,10 @@ func (c *collector) entries() []*internalpb.FeatureEntry {
 }
 
 // isServerField reports the fields the server adds to every collection rather
-// than the user declaring them: RowID and Timestamp, and the namespace field
-// added when namespaces are enabled, and the virtual primary key the Proxy
-// adds to an external collection. Counting them would report every such
-// collection as an Int64 (and auto_id) user, and their existence is already
-// what the enable_namespace and external_collection predicates report.
+// than the user declaring them: RowID and Timestamp, and the virtual primary
+// key the Proxy adds to an external collection. Counting them would report
+// every such collection as an Int64 (and auto_id) user, and its existence is
+// already what the external_collection predicate reports.
 func isServerField(f *model.Field) bool {
-	return common.IsSystemField(f.FieldID) || f.Name == common.NamespaceFieldName || f.Name == common.VirtualPKFieldName
+	return common.IsSystemField(f.FieldID) || f.Name == common.VirtualPKFieldName
 }

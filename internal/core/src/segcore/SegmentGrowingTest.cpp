@@ -211,6 +211,112 @@ TEST(Growing, TextColumnOnlyExposesValidity) {
     EXPECT_FALSE(column->Take(nullptr, {rows, TargetType::StringView}));
 }
 
+TEST(Growing, FieldLogicalSizesFollowPublishedRows) {
+    constexpr int64_t prefix_rows = 100;
+    constexpr int64_t batch_rows = 20;
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    auto value = schema->AddDebugField("value", DataType::INT64);
+    auto owned = CreateGrowingSegment(schema, empty_index_meta);
+    auto* segment = dynamic_cast<SegmentGrowingImpl*>(owned.get());
+    ASSERT_NE(segment, nullptr);
+
+    const std::array<int64_t, 2> fields = {value.get(), pk.get()};
+    auto expect_sizes = [&](int64_t published_rows) {
+        ASSERT_EQ(segment->get_row_count(), published_rows);
+        std::array<CFieldLogicalSize, 2> sizes{};
+        ASSERT_EQ(segment->GetFieldLogicalSizes(
+                      fields.data(), fields.size(), sizes.data()),
+                  fields.size());
+        for (const auto& size : sizes) {
+            EXPECT_EQ(size.payload_bytes, published_rows * sizeof(int64_t));
+            EXPECT_EQ(size.validity_bits, 0);
+        }
+    };
+
+    auto prefix = DataGen(schema, prefix_rows);
+    const auto first = segment->PreInsert(prefix_rows);
+    segment->Insert(first,
+                    prefix_rows,
+                    prefix.row_ids_.data(),
+                    prefix.timestamps_.data(),
+                    prefix.SharedRaw());
+    expect_sizes(prefix_rows);
+
+    auto batch = DataGen(schema, batch_rows, 42, prefix_rows);
+    const auto offset = segment->PreInsert(batch_rows);
+    ASSERT_EQ(offset, prefix_rows);
+    auto field_data = CreateFieldDataFromDataArray(
+        batch_rows, batch.get_col(value).get(), (*schema)[value]);
+    segment->load_field_data_common(
+        value, offset, {field_data}, pk, batch_rows);
+    expect_sizes(prefix_rows);
+
+    segment->Insert(offset,
+                    batch_rows,
+                    batch.row_ids_.data(),
+                    batch.timestamps_.data(),
+                    batch.SharedRaw());
+    expect_sizes(prefix_rows + batch_rows);
+}
+
+TEST(Growing, RetriedTextBackfillMetersOnlyPublishedRows) {
+    class BackfillSegment : public SegmentGrowingImpl {
+     public:
+        using SegmentGrowingImpl::fill_empty_field;
+        using SegmentGrowingImpl::SegmentGrowingImpl;
+    };
+
+    auto schema = std::make_shared<Schema>();
+    schema->set_schema_version(1);
+    schema->set_primary_field_id(schema->AddDebugField("pk", DataType::INT64));
+    auto config = SegcoreConfig::default_config();
+    config.set_chunk_rows(4);
+    BackfillSegment segment(schema, empty_index_meta, config, 3);
+    auto insert = [&](int64_t offset, int64_t count) {
+        auto batch = DataGen(schema, count, 42, offset);
+        segment.Insert(offset,
+                       count,
+                       batch.row_ids_.data(),
+                       batch.timestamps_.data(),
+                       batch.SharedRaw());
+    };
+    insert(segment.PreInsert(3), 3);
+
+    auto evolved = std::make_shared<Schema>(*schema);
+    evolved->set_schema_version(2);
+    DefaultValueType default_text;
+    default_text.set_string_data("xy");
+    std::map<std::string, std::string> params;
+    const auto text = evolved->AddDebugVarcharField(FieldName("added"),
+                                                    DataType::TEXT,
+                                                    128,
+                                                    true,
+                                                    false,
+                                                    false,
+                                                    params,
+                                                    default_text);
+    segment.Reopen(evolved);
+
+    auto expect_size = [&](int64_t visible_rows) {
+        const auto id = text.get();
+        CFieldLogicalSize size{};
+        ASSERT_EQ(segment.get_row_count(), visible_rows);
+        ASSERT_EQ(segment.GetFieldLogicalSizes(&id, 1, &size), 1);
+        EXPECT_EQ(size.payload_bytes,
+                  visible_rows * default_text.string_data().size());
+        EXPECT_EQ(size.validity_bits, visible_rows);
+    };
+    const auto reserved = segment.PreInsert(11);
+    for (int64_t raw_rows : {10, 13, 14, 14}) {
+        segment.fill_empty_field((*evolved)[text], raw_rows);
+        expect_size(3);
+    }
+    insert(reserved, 11);
+    expect_size(14);
+}
+
 TEST(Growing, DeleteCount) {
     auto schema = std::make_shared<Schema>();
     auto pk = schema->AddDebugField("pk", DataType::INT64);
@@ -360,6 +466,7 @@ TEST_P(GrowingManifestLoadTest, LoadStorageV3ManifestCapsRowsAtCheckpoint) {
     load_info.set_partitionid(2);
     load_info.set_segmentid(3);
     load_info.set_storageversion(STORAGE_V3);
+    load_info.set_priority(proto::common::LoadPriority::LOW);
     load_info.set_num_of_rows(checkpoint_rows);
     load_info.set_manifest_path(test_data.ManifestPathJson());
     load_info.set_insert_channel("by-dev-rootcoord-dml_0_1v0");
@@ -383,10 +490,30 @@ TEST_P(GrowingManifestLoadTest, LoadStorageV3ManifestCapsRowsAtCheckpoint) {
         auto& admission = storage::LoadAdmissionController::GetInstance();
         admission.SetCapacitySlots(1);
         auto lease = folly::coro::blockingWait(admission.AcquireAsync(
-            {0, 1}, storage::LoadAdmissionPriority::High));
+            {0, 1}, storage::LoadSchedulingPriority::High));
         auto load = std::async(std::launch::async,
                                [&] { segment->Load(trace_ctx, nullptr); });
-        EXPECT_EQ(load.wait_for(std::chrono::milliseconds(100)),
+        auto release_lease = folly::makeGuard([&] { lease.Release(); });
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        double pending_low = 0;
+        double pending_high = 0;
+        do {
+            admission.UpdateMetrics();
+            pending_low =
+                milvus::monitor::internal_load_admission_pending_requests_low
+                    .Value();
+            pending_high =
+                milvus::monitor::internal_load_admission_pending_requests_high
+                    .Value();
+            if (pending_low + pending_high > 0) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        } while (std::chrono::steady_clock::now() < deadline);
+        EXPECT_GT(pending_low, 0);
+        EXPECT_EQ(pending_high, 0);
+        EXPECT_EQ(load.wait_for(std::chrono::milliseconds(0)),
                   std::future_status::timeout);
         lease.Release();
         load.get();
@@ -787,6 +914,41 @@ TEST(Growing, InsertRejectsTruncatedGeometryBeforeWritingSegmentData) {
     });
 }
 
+TEST(Growing, ReopenFillsMissingGeometryWithWkb) {
+    auto schema = std::make_shared<Schema>();
+    schema->set_schema_version(1);
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    auto segment = CreateGrowingSegment(schema, empty_index_meta);
+    constexpr int64_t rows = 2;
+    auto data = DataGen(schema, rows);
+    auto offset = segment->PreInsert(rows);
+    segment->Insert(offset,
+                    rows,
+                    data.row_ids_.data(),
+                    data.timestamps_.data(),
+                    data.SharedRaw());
+
+    auto next = std::make_shared<Schema>(*schema);
+    next->set_schema_version(2);
+    DefaultValueType value;
+    // Little-endian ISO WKB for MULTIPOINT Z EMPTY.
+    const std::string expected("\x01\xec\x03\x00\x00\x00\x00\x00\x00", 9);
+    value.set_bytes_data(expected);
+    auto geo =
+        next->AddDebugFieldWithDefaultValue("geo", DataType::GEOMETRY, value);
+    segment->Reopen(next);
+
+    const int64_t offsets[] = {0, 1};
+    auto result = segment->bulk_subscript(nullptr, geo, offsets, rows);
+    const auto& geometries = result->scalars().geometry_data().data();
+    ASSERT_EQ(geometries.size(), rows);
+    for (int i = 0; i < rows; ++i) {
+        EXPECT_TRUE(GetFieldDataRowValidData(*result).Get(i));
+        EXPECT_EQ(geometries[i], expected);
+    }
+}
+
 TEST(Growing, MissingStructElementOffsetsReturnsEmptyForOldRows) {
     auto old_schema = std::make_shared<Schema>();
     old_schema->set_schema_version(1);
@@ -923,7 +1085,18 @@ TEST(Growing, ReopenBackfillsStructChildBeforeInsertLengths) {
     append(1, 2);
     auto next = make_schema(2, true);
     segment->Reopen(next);
+    const auto* growing =
+        dynamic_cast<const SegmentGrowingImpl*>(segment.get());
+    ASSERT_NE(growing, nullptr);
+    const auto added_id = added.get();
+    CFieldLogicalSize size{};
+    ASSERT_EQ(growing->GetFieldLogicalSizes(&added_id, 1, &size), 1);
+    EXPECT_EQ(size.payload_bytes, 0);
+    EXPECT_EQ(size.validity_bits, 2);
     append(2, 3);
+    ASSERT_EQ(growing->GetFieldLogicalSizes(&added_id, 1, &size), 1);
+    EXPECT_EQ(size.payload_bytes, 0);
+    EXPECT_EQ(size.validity_bits, 5);
 
     auto offsets = segment->GetStructElementOffsets(added);
     ASSERT_NE(offsets, nullptr);

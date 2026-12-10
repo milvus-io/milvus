@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
@@ -418,6 +419,23 @@ func (s *SchedulerSuite) TestClearQueuedTasksRemovesPolicyAndCurrentTask() {
 	s.ErrorContains(currentTask.Task.(*MockTask).Wait(), "read task queue cleared by admin: test")
 	s.Equal(uint64(2), readTaskQueueDurationCount(readTaskQueueOutcomeCleared))
 	s.Same(keepTask, scheduler.policy.Pop(now).Task)
+}
+
+func (s *SchedulerSuite) TestExecPropagatesPreExecuteFailure() {
+	preExecuteErr := errors.New("pre-execute failed")
+	defer mockey.Mock((*MockTask).PreExecute).Return(preExecuteErr).Build().UnPatch()
+	scheduler := newScheduler(newFIFOPolicy())
+	scheduler.Start()
+	defer scheduler.Stop()
+
+	executed := false
+	task := newMockTask(mockTaskConfig{execution: func(context.Context) error {
+		executed = true
+		return nil
+	}}).(*MockTask)
+	s.Require().NoError(scheduler.Add(task))
+	s.ErrorIs(task.Wait(), preExecuteErr)
+	s.False(executed)
 }
 
 func (s *SchedulerSuite) TestExecRecordsReadTaskExecuteDuration() {

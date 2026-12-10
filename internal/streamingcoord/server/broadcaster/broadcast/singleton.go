@@ -51,19 +51,21 @@ func TryLockResourceKeys(ctx context.Context, resourceKeys ...message.ResourceKe
 	return singleton.Get().TryLockResourceKeys(ctx, resourceKeys...)
 }
 
+// The broadcaster and balancer recover concurrently. Wait for the balancer to
+// persist streaming enablement before admitting DDL on a fresh cluster.
+func readyBroadcaster(ctx context.Context) (broadcaster.Broadcaster, error) {
+	if _, err := balance.GetWithContext(ctx); err != nil {
+		return nil, err
+	}
+	return singleton.GetWithContext(ctx)
+}
+
 // StartBroadcastWithResourceKeys starts a broadcast with resource keys.
 // Return ErrNotPrimary if the cluster is not primary, so no DDL message can be broadcasted.
 func StartBroadcastWithResourceKeys(ctx context.Context, resourceKeys ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
-	broadcaster, err := singleton.GetWithContext(ctx)
+	broadcaster, err := readyBroadcaster(ctx)
 	if err != nil {
 		return nil, err
-	}
-	b, err := balance.GetWithContext(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if err := b.WaitUntilWALbasedDDLReady(ctx); err != nil {
-		return nil, merr.Wrap(err, "failed to wait until WAL based DDL ready")
 	}
 	return broadcaster.WithResourceKeys(ctx, resourceKeys...)
 }
@@ -71,16 +73,9 @@ func StartBroadcastWithResourceKeys(ctx context.Context, resourceKeys ...message
 // StartUnreplicableBroadcastWithResourceKeys starts a broadcast that stays in this cluster.
 // It is accepted on any replicate role. The message passed to Broadcast must be unreplicable.
 func StartUnreplicableBroadcastWithResourceKeys(ctx context.Context, resourceKeys ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
-	broadcaster, err := singleton.GetWithContext(ctx)
+	broadcaster, err := readyBroadcaster(ctx)
 	if err != nil {
 		return nil, err
-	}
-	b, err := balance.GetWithContext(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if err := b.WaitUntilWALbasedDDLReady(ctx); err != nil {
-		return nil, merr.Wrap(err, "failed to wait until WAL based DDL ready")
 	}
 	return broadcaster.WithUnreplicableResourceKeys(ctx, resourceKeys...)
 }
@@ -89,16 +84,9 @@ func StartUnreplicableBroadcastWithResourceKeys(ctx context.Context, resourceKey
 // and verifies the cluster is secondary. Returns error if the cluster is primary.
 // This is used for force promote operations that should only be executed on secondary clusters.
 func StartBroadcastWithSecondaryClusterResourceKey(ctx context.Context) (broadcaster.BroadcastAPI, error) {
-	broadcaster, err := singleton.GetWithContext(ctx)
+	broadcaster, err := readyBroadcaster(ctx)
 	if err != nil {
 		return nil, err
-	}
-	b, err := balance.GetWithContext(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if err := b.WaitUntilWALbasedDDLReady(ctx); err != nil {
-		return nil, merr.Wrap(err, "failed to wait until WAL based DDL ready")
 	}
 	return broadcaster.WithSecondaryClusterResourceKey(ctx)
 }

@@ -21,8 +21,8 @@ import (
 	streamingcoordclient "github.com/milvus-io/milvus/internal/streamingcoord/client"
 	streamingnodehandler "github.com/milvus-io/milvus/internal/streamingnode/client/handler"
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/cchannel"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
-	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
@@ -155,48 +155,43 @@ func TestWAL(t *testing.T) {
 	assert.Error(t, resp.UnwrapFirstError())
 }
 
-func TestReleaseWithBlockedControlChannelLoader(t *testing.T) {
-	store, closeStore, err := kvfactory.OpenMetaKV()
-	require.NoError(t, err)
-	entered, unblock, cleaned := make(chan struct{}), make(chan struct{}), make(chan struct{})
-	resume := sync.OnceFunc(func() { close(unblock) })
-	defer mockey.Mock(kvfactory.OpenMetaKV).To(func() (kv.MetaKv, func(), error) {
-		close(entered)
-		<-unblock // TiKV construction can outlive cancellation of the loader.
-		return store, func() {
-			closeStore()
-			close(cleaned)
-		}, nil
-	}).Build().UnPatch()
-	defer resume()
+func TestWALControlChannelCompatibility(t *testing.T) {
+	w := &walAccesserImpl{ctx: t.Context()}
+	patch := mockey.Mock(cchannel.Get).Return("p0_vcchan", nil).Build()
+	defer patch.UnPatch()
+	require.Equal(t, "p0_vcchan", w.ControlChannel())
+	patch.Return("", context.Canceled)
+	require.PanicsWithValue(t, context.Canceled, func() { w.ControlChannel() })
+}
 
+func TestReleaseWithBlockedControlChannelLoader(t *testing.T) {
+	// The node owns the catalog loader. Closing an accessor must release its
+	// in-flight replication request even while the node waits for the binding.
+	entered := make(chan struct{})
+	defer mockey.Mock(cchannel.Get).To(func(ctx context.Context) (string, error) {
+		close(entered)
+		<-ctx.Done()
+		return "", ctx.Err()
+	}).Build().UnPatch()
 	cli, _ := kvfactory.GetEtcdAndPath()
 	w := newWALAccesser(cli)
 	old := singleton
 	singleton = w
 	defer func() { singleton = old }()
-	select {
-	case <-entered:
-	case <-time.After(3 * time.Second):
-		t.Fatal("loader did not start opening the catalog")
-	}
-	// An in-flight replication request may be waiting on the loader while
-	// holding the accessor lifetime. It must also be released before Close waits.
 	require.True(t, w.lifetime.Add(typeutil.LifetimeStateWorking))
 	waiter := make(chan error, 1)
 	go func() {
-		_, err := w.controlChannel.Get(context.Background())
+		_, err := w.getControlChannel(context.Background())
 		w.lifetime.Done()
 		waiter <- err
 	}()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("replication request did not reach the control channel loader")
+	}
 	require.NoError(t, Release())
 	require.ErrorIs(t, <-waiter, context.Canceled)
-	resume()
-	select {
-	case <-cleaned:
-	case <-time.After(3 * time.Second):
-		t.Fatal("loader did not release its store after the backend returned")
-	}
 }
 
 func TestReleaseTimeout(t *testing.T) {
@@ -239,20 +234,6 @@ func TestReleaseTimeout(t *testing.T) {
 			return false
 		}
 	}, time.Second, 10*time.Millisecond)
-}
-
-func TestWALAccesserPrepareReleaseManualFlushIfLocal(t *testing.T) {
-	ctx := context.Background()
-	w, _, _, handler := createMockWAL(t)
-	defer w.Close()
-
-	handler.EXPECT().
-		PrepareReleaseManualFlushIfLocal(mock.Anything, int64(100), vChannel1, []int64{1001}).
-		Return(true, nil)
-
-	prepared, err := w.Local().PrepareReleaseManualFlushIfLocal(ctx, 100, vChannel1, []int64{1001})
-	assert.NoError(t, err)
-	assert.True(t, prepared)
 }
 
 type resolvePChannelInfoTestClient struct {

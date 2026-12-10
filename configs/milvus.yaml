@@ -340,12 +340,11 @@ pulsar:
   webaddress: 
   webport: 80 # Web port of of Pulsar service. If you connect direcly without proxy, should use 8080.
   # The maximum size of each message in Pulsar. Unit: Byte.
-  # By default, Pulsar can transmit at most 2MB of data in a single message. When streaming.splitChunkSN is enabled, the StreamingNode WAL layer splits larger payloads into multiple records that fit this limit.
+  # By default, Pulsar can transmit at most 2MB of data in a single message. The StreamingNode WAL layer splits larger payloads into multiple records that fit this limit.
   # Values below 256 KiB are clamped to 256 KiB. The Pulsar broker/proxy limit must be no smaller than this effective value; otherwise Pulsar can still reject records that Milvus considers valid. Invalid or out-of-range values fall back to the default 2 MiB limit.
   maxMessageSize: 2097152
-  # The headroom reserved out of the active WAL backend's message-size limit (pulsar.maxMessageSize, kafka.producer.message.max.bytes, or woodpecker.maxMessageSize) for message overhead outside the plaintext body. Unit: Byte.
-  # A produced record carries a streaming message header, properties added before WAL append, cipher metadata/expansion, and broker message metadata on top of the body, so the producer budgets only the active WAL backend's own message-size limit minus this value for the body itself.
-  # Must be a 32-bit integer of at least 1024 bytes and smaller than the active WAL backend's message-size limit: a smaller reserve cannot absorb one record's envelope, so a full-budget chunk would still be rejected by the backend. Invalid or out-of-range values fall back to the default reserve size.
+  # Headroom in bytes for WAL properties, chunk markers, and broker metadata under the active WAL backend's message-size limit. The remaining bytes hold a physical chunk of the framed body and header.
+  # The minimum reserve is 8192 bytes. At least 16384 bytes must remain for the chunk payload. Invalid values use the normalized fallback.
   messageReserveSize: 65536
   # Pulsar can be provisioned for specific tenants with appropriate capacity allocated to the tenant.
   # To share a Pulsar instance among multiple Milvus instances, you can change this to an Pulsar tenant rather than the default one for each Milvus instance before you start them. However, if you do not want Pulsar multi-tenancy, you are advised to change msgChannel.chanNamePrefix.cluster to the different value.
@@ -455,10 +454,6 @@ rootCoord:
 
 # Related configuration of proxy, used to validate client requests and reduce the returned results.
 proxy:
-  # Whether Proxy keeps the legacy row-based size packing before sending messages to StreamingNode.
-  # Keep this enabled until chunk writing is enabled and observed on every StreamingNode that can own a pchannel.
-  # For migration, enable streaming.splitChunkSN first, then disable proxy.splitChunk. Both parameters support live refresh.
-  splitChunk: true
   exprParseCache:
     enabled: true # Enable caching expression parse trees and parsing errors. These settings apply to all components using the expression parser, not only Proxy; each process maintains its own cache. Restart required; disabling the cache does not reject expressions.
     maxEntries: 1024 # Maximum number of cached expression parse trees and parsing errors per process. Non-positive or invalid values use 1024. Entries retain the existing 10-minute TTL. Restart required.
@@ -810,22 +805,19 @@ queryNode:
     maxDiskUsagePercentageForMmapAlloc: 50 # disk percentage used in mmap chunk manager
   indexOffsetCacheEnabled: false # enable index offset cache for some scalar indexes, now is just for bitmap index, enable this param can improve performance for retrieving raw data from index
   scheduler:
-    unsolvedQueueSize: 1024
+    unsolvedQueueSize: 1024 # Maximum pending legacy requests or concurrent Phase 2 QueryView RPCs per worker. Nonpositive disables the limit.
     # The share of the time a read task has left when it is queued that it may wait in the queue.
-    # A task that would wait longer is refused as too many requests, so that the Proxy can turn to another replica.
+    # A task that would wait longer is refused as too many requests when it is queued, so that the Proxy can turn to another replica.
+    # Once let in, a task runs even if it waits past this limit; it is dropped only after waiting four times the limit.
     # Without another eligible replica, the refusal reaches the caller. Tasks labeled DeleteQueryLabel are exempt from this wait limit; queue capacity and deadlines still apply.
     # 0 disables the limit: a task waits until it is executed or its deadline passes.
     maxQueueWaitRatio: 0.15
-    maxQueueWait: 1s # The longest a read task may wait in the queue when maxQueueWaitRatio is positive, whatever its deadline, and what a task without a deadline may wait. It supports duration strings such as 500ms and 1s.
-    # maxReadConcurrentRatio is the concurrency ratio of read task (search task and query task).
-    # Max read concurrency would be the value of hardware.GetCPUNum * maxReadConcurrentRatio.
-    # It defaults to 2.0, which means max read concurrency would be the value of hardware.GetCPUNum * 2.
-    # Max read concurrency must greater than or equal to 1, and less than or equal to hardware.GetCPUNum * 100.
-    # (0, 100]
-    maxReadConcurrentRatio: 1
+    maxQueueWait: 1s # The longest a read task may wait in the queue when maxQueueWaitRatio is positive, whatever its deadline, and what a task without a deadline may wait. It supports duration strings such as 500ms and 1s. A bare number is interpreted as milliseconds.
+    maxReadConcurrentRatio: 1 # Deprecated as a separate QueryView concurrency limit. This ratio still sets the legacy read concurrency used to size the search execution pools.
     cpuRatio: 10 # ratio used to estimate read task cpu usage.
     maxTimestampLag: 86400
     scheduleReadPolicy:
+      # Legacy policy. QueryView on QueryNode and StreamingNode dispatches ready work in handle admission order.
       # fifo: A FIFO queue support the schedule.
       # user-task-polling:
       # 	The user's tasks will be polled one by one and scheduled.
@@ -1047,6 +1039,9 @@ dataCoord:
       interval: 60 # Interval in seconds between manifest index backfill scans while work remains. Empty scans stop the timer; new catalog-backed finished index records wake the inspector.
       batchSize: 1000 # Target number of SegmentIndex catalog records migrated per scan. Whole segments are selected, so the last segment may exceed this budget; the pending gauge counts the full backlog.
       concurrency: 16 # Number of segments whose manifest index backfill may run in parallel. Each segment batches its indexes into one commit unless the etcd transaction operation limit requires splitting.
+    multiScalarIndex:
+      enable: auto # Whether one scalar field may carry several indexes. auto: enable once all registered online components reach 3.1.0 and the stability window elapses; false: disable outright; true: force enable and bypass the software-version gate (a QueryNode without multi-scalar load support asserts while loading a segment whose load config carries two indexes on one field).
+      maxNumPerField: 10 # Maximum number of scalar indexes allowed on a single scalar field or on a single JSON path.
   enableGarbageCollection: true # Switch value to control if to enable garbage collection to clear the discarded data in MinIO or S3 service.
   gc:
     interval: 3600 # The interval at which data coord performs garbage collection, unit: second.
@@ -1382,7 +1377,6 @@ common:
         enabled: true # enable split by average size policy in storage v2
         threshold: 1024 # split by average size policy threshold(in bytes) in storage v2
     useLoonFFI: true
-    enableGrowingSourceFlush: false # enable flushing growing segment payload from QueryNode growing source through StorageV3 manifest path
     iops:
       # Initial ObjectStore request rate used by the Lance AIMD limiter for External Table reads.
       # The value must be greater than 0. Values above a positive maxRate are reduced to maxRate.
@@ -1486,11 +1480,6 @@ common:
   metrics:
     collectionLevelMode: full # controls collection/VChannel-scoped Prometheus metrics: full keeps collection and VChannel values, aggregate replaces them with all and suppresses gauges without a truthful aggregate
   locks:
-    metrics:
-      enable: false # whether gather statistics for metrics locks
-    threshold:
-      info: 500 # minimum milliseconds for printing durations in info level
-      warn: 1000 # minimum milliseconds for printing durations in warn level
     maxWLockConditionalWaitTime: 600 # seconds before logging a wlock conditional wait that is taking long; the wait itself is not bounded by this value
   # Whether a collection may have no vector field: CreateCollection accepts such a schema, and the last
   # vector field of a collection may be dropped. Such a collection supports every operation except search;
@@ -1556,6 +1545,10 @@ quotaAndLimits:
   # collects metrics from Proxies, Query cluster and Data cluster.
   # seconds, (0 ~ 65536)
   quotaCenterCollectInterval: 3
+  collectionStatsCacheEnabled: false # DataCoord: cache per-collection quota statistics and recompute only changed collections; disable to use the full-scan reference.
+  localQuotaCalculationEnabled: false # MixCoord: recompute quota policies from changed local metadata and statistics. Requires collectionStatsCacheEnabled.
+  versionedRatesEnabled: false # Startup setting on coordinators and proxies: negotiate versioned quota snapshots and enforce their ordering. Enable everywhere before enabling deltas.
+  incrementalRatesEnabled: false # Send the latest quota delta when a proxy is at its base version, otherwise a full snapshot. Validate full snapshot capacity first.
   # FactorChangeThreshold defines the minimum relative change in factor to trigger an update.
   # If the factor change is less than this threshold (e.g., 5%), the update is skipped
   # to reduce unnecessary proxy updates. Range: (0, 1]
@@ -1576,9 +1569,10 @@ quotaAndLimits:
     maxInsertSize: 67108864
     # maximum protobuf size of each Proxy-side materialized delete message, in bytes,
     # for both delete and upsert tombstones; -1 means no limit. The check runs after
-    # primary keys and timestamps are materialized and routed to a vchannel. It does
-    # not include later streaming-message properties, encryption expansion, chunk
-    # markers, or the broker envelope.
+    # primary keys and Proxy timestamps are routed to a vchannel. Upsert splits delete
+    # effects within one logical message and checks their expanded DeleteRequest size
+    # before allInsertedKeys compaction. The limit excludes later streaming-message
+    # properties, encryption expansion, chunk markers, or the broker envelope.
     maxDeleteSize: 16777216
     maxResourceGroupNumOfQueryNode: 1024 # maximum number of resource groups of query nodes
     maxGroupSize: 10 # maximum size for one single group when doing search group by
@@ -1829,10 +1823,6 @@ streaming:
   schemaCacheTTL: 900 # Idle lifetime in seconds of cached schema bodies. Non-positive values disable schema body retention.
   queryView:
     liveEventDispatchConcurrencyRatioPerPChannel: 0.25 # QueryRuntime live-event worker count per PChannel is max(1, floor(CPU count * ratio)). Updates existing worker pools dynamically.
-  # Whether StreamingNode splits oversized logical messages into physical WAL records.
-  # Enable this on every StreamingNode and confirm the live update before disabling proxy.splitChunk.
-  # Once chunk records have been written, do not roll StreamingNode back to a version that cannot reassemble them. Both parameters support live refresh.
-  splitChunkSN: false
   walBalancer:
     # The interval of balance task trigger at background, 1 min by default.
     # It's ok to set it into duration string, such as 30s or 1m30s, see time.ParseDuration
@@ -1847,6 +1837,7 @@ streaming:
     # The timeout of wal balancer operation, 30m by default.
     # If the operation exceeds this timeout, it will be canceled.
     operationTimeout: 30m
+    nodeLostGracePeriod: 5s # Minimum wait before a successor activates its WAL writer after losing the previous writer's session without a confirmed seal. Recovery can run during the wait. Set to 0 to disable.
     balancePolicy:
       name: vchannelFair # The multiplier of balance task trigger backoff, 2 by default
       # Whether to allow rebalance, true by default.

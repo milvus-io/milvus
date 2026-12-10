@@ -348,6 +348,10 @@ func (s *SegmentView) markUnrecoverable(ctx context.Context, err error) {
 	// Store: the stored error is this very sweep, not a prior one.
 	reentrant := s.unrecoverableErr() != nil
 	s.unrecoverableError.Store(&err)
+	if s.publicationChanged != nil {
+		close(s.publicationChanged)
+		s.publicationChanged = nil
+	}
 	// Poison every retained message: mark it unrecoverable and release the
 	// handle so nothing is pinned in memory, yet nothing is silently dropped.
 	poisoned := s.collectAllPendingLocked()

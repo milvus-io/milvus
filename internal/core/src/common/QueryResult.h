@@ -420,6 +420,7 @@ struct SearchResult {
     // Execution features seen while producing this result, moved into the
     // request's FeatureRecorder by the operator that owns the query context.
     bool used_interim_index_{false};
+    uint64_t scan_feature_bits_{0};  // Execution features of this segment scan.
     bool strict_group_phase2_used_{false};
     std::vector<int32_t> element_indices_;
     std::optional<std::vector<std::shared_ptr<VectorIterator>>>

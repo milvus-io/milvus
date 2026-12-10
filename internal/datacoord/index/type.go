@@ -17,6 +17,10 @@
 package index
 
 import (
+	stdjson "encoding/json"
+	"io"
+	"strings"
+
 	"github.com/samber/lo"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -54,7 +58,7 @@ func isTypedJSONArrayIndex(indexType, castType string) bool {
 	if indexType != indexparamcheck.IndexHybrid && indexType != indexparamcheck.IndexSTLSORT {
 		return false
 	}
-	return indexparamcheck.IsJSONArrayCastType(castType)
+	return indexparamcheck.IsJSONArrayCastType(strings.ToUpper(strings.TrimSpace(castType)))
 }
 
 func CheckJSONArrayIndexEnabled(indexType, castType string) error {
@@ -68,13 +72,17 @@ func CheckJSONArrayIndexEnabled(indexType, castType string) error {
 // Explicit SORT on ordinary ARRAY is a new logical index type for old readers.
 // Nested ARRAY SORT retains its existing admission rules.
 func CheckOrdinaryArraySortIndex(field *schemapb.FieldSchema, indexType string, versions IndexEngineVersionManager) error {
-	if indexType != indexparamcheck.IndexSTLSORT || field.GetDataType() != schemapb.DataType_Array || typeutil.IsStructSubField(field.GetName()) {
+	if field == nil || indexType != indexparamcheck.IndexSTLSORT || field.GetDataType() != schemapb.DataType_Array || typeutil.IsStructSubField(field.GetName()) {
 		return nil
 	}
 	if !Params.DataCoordCfg.EnableArraySortIndex.GetAsBool() {
 		return merr.WrapErrServiceNotReadyMsg("ARRAY STL_SORT is disabled by the cluster software upgrade gate")
 	}
-	if versions.ResolveScalarIndexVersion() < 3 {
+	resolvedVersion := int32(0)
+	if versions != nil {
+		resolvedVersion = versions.ResolveScalarIndexVersion()
+	}
+	if resolvedVersion < 3 {
 		return merr.WrapErrParameterInvalidMsg("ARRAY STL_SORT requires the existing packed scalar index format (version >= 3)")
 	}
 	return nil
@@ -122,17 +130,54 @@ func updateBuildIndexParams(indexType string, params []*commonpb.KeyValuePair) (
 	return Params.KnowhereConfig.UpdateIndexParams(indexType, paramtable.BuildStage, common.CloneKeyValuePairs(params))
 }
 
+// filterIndexParams excludes matching entries from top-level KVs and nested
+// "params" JSON objects, re-encoding surviving JSON objects canonically.
+func filterIndexParams(params []*commonpb.KeyValuePair, exclude func(key string, val any) bool) []*commonpb.KeyValuePair {
+	out := make([]*commonpb.KeyValuePair, 0, len(params))
+	for _, p := range params {
+		k, v := p.GetKey(), p.GetValue()
+		if exclude(k, v) {
+			continue
+		}
+		if k == common.ParamsKey {
+			// Decode a single JSON object (UseNumber preserves numeric literals) and drop excluded keys.
+			dec := stdjson.NewDecoder(strings.NewReader(v))
+			dec.UseNumber()
+			var nested map[string]any
+			var trailing any
+			if err := dec.Decode(&nested); err == nil && nested != nil && dec.Decode(&trailing) == io.EOF {
+				for nk, nv := range nested {
+					if exclude(nk, nv) {
+						delete(nested, nk)
+					}
+				}
+				// Drop the whole "params" entry if no nested keys remain.
+				if len(nested) == 0 {
+					continue
+				}
+				if encoded, err := stdjson.Marshal(nested); err == nil {
+					out = append(out, &commonpb.KeyValuePair{Key: k, Value: string(encoded)})
+					continue
+				}
+			}
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
 func DeleteParams(from []*commonpb.KeyValuePair, deletes []string) []*commonpb.KeyValuePair {
-	params := make(map[string]string)
-	for _, param := range from {
+	filtered := from
+	if len(deletes) > 0 {
+		deleteSet := typeutil.NewSet(deletes...)
+		filtered = filterIndexParams(from, func(k string, _ any) bool {
+			return deleteSet.Contain(k)
+		})
+	}
+	params := make(map[string]string, len(filtered))
+	for _, param := range filtered {
 		params[param.GetKey()] = param.GetValue()
 	}
-
-	// delete the params
-	for _, key := range deletes {
-		delete(params, key)
-	}
-
 	return lo.MapToSlice(params, func(k string, v string) *commonpb.KeyValuePair {
 		return &commonpb.KeyValuePair{
 			Key:   k,

@@ -54,7 +54,7 @@ func MatchesSortCompaction(segment *meta.SegmentInfo) bool {
 	return meta.IsSegmentHealthy(segment) &&
 		segment.GetState() == commonpb.SegmentState_Flushed &&
 		segment.GetLevel() != datapb.SegmentLevel_L0 &&
-		!segment.GetIsSorted() && !segment.GetIsSortedByNamespace() &&
+		!segment.GetIsSorted() &&
 		!segment.GetIsImporting()
 }
 
@@ -278,5 +278,5 @@ func IsSharedCompactionSelectable(mt *meta.Meta, segment *meta.SegmentInfo) bool
 
 func IsMixCompactionSelectable(segment *meta.SegmentInfo) bool {
 	return !segment.GetIsInvisible() &&
-		(segment.GetIsSorted() || segment.GetIsSortedByNamespace())
+		segment.GetIsSorted()
 }

@@ -30,7 +30,6 @@ import (
 const (
 	SegmentStorageVersionPrefix = "storage_version="
 	SegmentIsSorted             = "is_sorted"
-	SegmentIsSortedByNamespace  = "is_sorted_by_namespace"
 	SegmentTextStats            = "text_match_index"
 	SegmentJSONKeyStats         = "json_shredding"
 	SegmentBM25Stats            = "full_text_search"
@@ -52,7 +51,7 @@ func StorageVersionName(v int64) string {
 // integer the server wrote, never a user string.
 func ComputeSegmentEntries(segments []*datapb.SegmentInfo, cc CollectionContext) []*internalpb.FeatureEntry {
 	c := newCollector()
-	for _, name := range []string{SegmentIsSorted, SegmentIsSortedByNamespace, SegmentTextStats, SegmentJSONKeyStats, SegmentBM25Stats} {
+	for _, name := range []string{SegmentIsSorted, SegmentTextStats, SegmentJSONKeyStats, SegmentBM25Stats} {
 		c.ensure(GroupSegment, name, "")
 	}
 
@@ -78,9 +77,6 @@ func ComputeSegmentEntries(segments []*datapb.SegmentInfo, cc CollectionContext)
 		}
 		if seg.GetIsSorted() {
 			c.addOnce(s, GroupSegment, SegmentIsSorted, "")
-		}
-		if seg.GetIsSortedByNamespace() {
-			c.addOnce(s, GroupSegment, SegmentIsSortedByNamespace, "")
 		}
 		if len(seg.GetTextStatsLogs()) > 0 {
 			c.addOnce(s, GroupSegment, SegmentTextStats, "")

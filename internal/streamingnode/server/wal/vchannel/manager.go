@@ -22,11 +22,20 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+// QueryRetention reads admitted local QueryView references. Writer admission and
+// cleanup both hold the VChannelRecoveryModule lock while using these references.
+type QueryRetention interface {
+	OldestDataVersion(vchannel string) (qviews.DataVersion, bool)
+}
+
 type PChannelManagerConfig struct {
+	QueryRetention             QueryRetention
+	QueryScheduler             nodescheduler.Scheduler
 	QueryStatsChunkManager     storage.ChunkManager
 	QueryRuntimeModuleBuilders []queryresource.QueryRuntimeModuleBuilder
 	QueryViewLoadInfoProvider  queryresource.LoadInfoProvider
@@ -73,14 +82,16 @@ func NewPChannelRecoveryManager(config PChannelManagerConfig) (*PChannelRecovery
 	}
 	segmentsByVChannel := groupSegmentsByVChannel(config.Segments)
 	manager := &PChannelRecoveryManager{
-		pchannel:                config.PChannel,
-		queryDispatcher:         queryresource.NewConfiguredDispatcher(),
-		queryTransformLogStream: walsummary.NewStream(config.SummaryManager),
-		modules:                 typeutil.NewConcurrentMap[string, *VChannelRecoveryModule](),
-		segmentsByVChannel:      segmentsByVChannel,
-		dirtyModules:            make(map[string]*VChannelRecoveryModule),
-		config:                  config,
-		closeCh:                 make(chan struct{}),
+		pchannel:           config.PChannel,
+		modules:            typeutil.NewConcurrentMap[string, *VChannelRecoveryModule](),
+		segmentsByVChannel: segmentsByVChannel,
+		dirtyModules:       make(map[string]*VChannelRecoveryModule),
+		config:             config,
+		closeCh:            make(chan struct{}),
+	}
+	if config.QueryRetention == nil {
+		manager.queryDispatcher = queryresource.NewConfiguredDispatcher()
+		manager.queryTransformLogStream = walsummary.NewStream(config.SummaryManager)
 	}
 	for _, vchannel := range manager.initialVChannels(config) {
 		module, err := manager.newModule(vchannel)
@@ -137,28 +148,31 @@ func (m *PChannelRecoveryManager) releaseInitialState() {
 func (m *PChannelRecoveryManager) ObserveMessage(
 	ctx context.Context,
 	retained message.RetainedImmutableMessage,
-) {
+) error {
 	if m == nil {
-		return
+		return nil
 	}
 	msg := retained.Message()
 	if funcutil.IsControlChannel(msg.VChannel()) && !msg.IsPChannelLevel() {
-		return
+		return nil
 	}
 	if m.shouldBroadcast(msg) {
-		m.observeBroadcastMessage(ctx, retained)
-		return
+		return m.observeBroadcastMessage(ctx, retained)
 	}
 	for {
 		module := m.moduleForMessage(msg)
 		if module == nil {
-			return
+			return nil
 		}
-		if !module.ObserveMessage(ctx, retained) {
+		observed, err := module.ObserveMessage(ctx, retained)
+		if err != nil {
+			return err
+		}
+		if !observed {
 			continue
 		}
 		m.markModuleUpdated(module)
-		return
+		return nil
 	}
 }
 
@@ -223,6 +237,14 @@ func (m *PChannelRecoveryManager) Module(vchannel string) *VChannelRecoveryModul
 	return module
 }
 
+// RequestPersistAllThrough drains replayed data before the first migration checkpoint.
+func (m *PChannelRecoveryManager) RequestPersistAllThrough(targetTimeTick uint64) {
+	m.modules.Range(func(_ string, module *VChannelRecoveryModule) bool {
+		module.RequestPersistThrough(targetTimeTick)
+		return true
+	})
+}
+
 // RequestPersistThrough schedules persistence for buffered data of one
 // VChannel through targetTimeTick.
 func (m *PChannelRecoveryManager) RequestPersistThrough(vchannel string, targetTimeTick uint64) {
@@ -269,9 +291,11 @@ func (m *PChannelRecoveryManager) Start() {
 
 func (m *PChannelRecoveryManager) Close() {
 	m.closeOnce.Do(func() {
-		m.modules.Range(func(_ string, module *VChannelRecoveryModule) bool { module.CloseQueryResources(); return true })
-		_ = m.queryTransformLogStream.Close()
-		m.queryDispatcher.Close()
+		if m.queryDispatcher != nil {
+			m.modules.Range(func(_ string, module *VChannelRecoveryModule) bool { module.CloseQueryResources(); return true })
+			_ = m.queryTransformLogStream.Close()
+			m.queryDispatcher.Close()
+		}
 		close(m.closeCh)
 	})
 	m.wg.Wait()
@@ -284,16 +308,22 @@ func (m *PChannelRecoveryManager) shouldBroadcast(msg message.ImmutableMessage) 
 func (m *PChannelRecoveryManager) observeBroadcastMessage(
 	ctx context.Context,
 	retained message.RetainedImmutableMessage,
-) {
+) error {
+	var observeErr error
 	m.modules.Range(func(_ string, module *VChannelRecoveryModule) bool {
 		dispatch := retained.Clone()
-		observed := module.ObserveMessage(ctx, dispatch)
+		observed, err := module.ObserveMessage(ctx, dispatch)
 		dispatch.Release()
+		if err != nil {
+			observeErr = err
+			return false
+		}
 		if observed {
 			m.markModuleUpdated(module)
 		}
 		return true
 	})
+	return observeErr
 }
 
 func (m *PChannelRecoveryManager) moduleForMessage(
@@ -326,6 +356,8 @@ func (m *PChannelRecoveryManager) newModule(vchannel string) (*VChannelRecoveryM
 		},
 	}
 	module, err := newModuleFromOwnedRecoveryState(ModuleConfig{
+		QueryRetention:             m.config.QueryRetention,
+		QueryScheduler:             m.config.QueryScheduler,
 		QueryRuntimeModuleBuilders: m.config.QueryRuntimeModuleBuilders,
 		QueryViewLoadInfoProvider:  m.config.QueryViewLoadInfoProvider,
 		QueryStatsChunkManager:     m.config.QueryStatsChunkManager,

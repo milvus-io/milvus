@@ -192,6 +192,31 @@ func NewTransferReplicaOption(collectionName, sourceGroup, targetGroup string, r
 	}
 }
 
+// TransferNodeOption is the option for Client.TransferNode.
+type TransferNodeOption interface {
+	Request() *milvuspb.TransferNodeRequest
+}
+
+type transferNodeOption struct {
+	sourceGroup string
+	targetGroup string
+	numNodes    int32
+}
+
+func (opt *transferNodeOption) Request() *milvuspb.TransferNodeRequest {
+	return &milvuspb.TransferNodeRequest{
+		SourceResourceGroup: opt.sourceGroup,
+		TargetResourceGroup: opt.targetGroup,
+		NumNode:             opt.numNodes,
+	}
+}
+
+// NewTransferNodeOption returns a TransferNodeOption transferring numNodes
+// nodes from sourceGroup to targetGroup, matching the C++ SDK's TransferNode.
+func NewTransferNodeOption(sourceGroup, targetGroup string, numNodes int32) *transferNodeOption {
+	return &transferNodeOption{sourceGroup: sourceGroup, targetGroup: targetGroup, numNodes: numNodes}
+}
+
 type DescribeReplicaOption interface {
 	Request() *milvuspb.GetReplicasRequest
 }

@@ -292,3 +292,37 @@ func TestReplicateBuilder(t *testing.T) {
 	assert.Equal(t, []string{"v11", "v12"}, replicateMsg.BroadcastHeader().VChannels)
 	assert.Equal(t, uint64(1), replicateMsg.BroadcastHeader().BroadcastID)
 }
+
+func BenchmarkWALFrame(b *testing.B) {
+	body := make([]byte, 4<<20)
+	encoder := &testBodyEncoder{encodedSize: func() (int, error) { return len(body), nil }, marshalTo: func(dst []byte) (int, error) { return copy(dst, body), nil }}
+	builder := message.NewInsertMessageBuilderV1().WithVChannel("v").WithHeader(&message.InsertMessageHeader{CollectionId: 1}).WithBodyEncoder(encoder)
+	b.Run("BuilderBodyEncoder", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			builder.MustBuildMutable()
+		}
+	})
+	raw := builder.MustBuildMutable()
+	msg := message.MustAsMutableInsertMessageV1(raw)
+	header := msg.Header()
+	b.Run("OverwriteHeader", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			msg.OverwriteHeader(header)
+		}
+	})
+	immutable := raw.IntoImmutableMessage(walimplstest.NewTestMessageID(1))
+	b.Run("AsSpecializedImmutableMessage", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			message.MustAsImmutableInsertMessageV1(immutable)
+		}
+	})
+	b.Run("SplitIntoChunks", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			message.SplitIntoChunks(raw, 1<<20)
+		}
+	})
+}

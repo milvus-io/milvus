@@ -31,8 +31,9 @@ func newRecoveryStreamBuilder(roWALImpls *roWALAdaptorImpl, buffer wab.ROWriteAh
 // recoveryStreamBuilerImpl is the implementation of RecoveryStreamBuilder.
 type recoveryStreamBuilderImpl struct {
 	*roWALAdaptorImpl
-	writeAheadBuffer wab.ROWriteAheadBuffer
-	liveReady        <-chan struct{}
+	writeAheadBuffer    wab.ROWriteAheadBuffer
+	liveReady           <-chan struct{}
+	flushLegacySegments bool
 }
 
 // Build builds a recovery stream.
@@ -73,13 +74,26 @@ func (b *recoveryStreamBuilderImpl) RWWALImpls() walimpls.WALImpls {
 	return b.roWALImpls.(walimpls.WALImpls)
 }
 
+// A v1 writer must replay FlushAll before constructing its allocation state.
+func (b *recoveryStreamBuilderImpl) appendRecoveryBarrier(ctx context.Context, confirmed message.MessageID) (message.ImmutableMessage, error) {
+	w := b.RWWALImpls()
+	if b.flushLegacySegments {
+		flush := message.NewFlushAllMessageBuilderV2().WithAllVChannel().WithUnreplicable().
+			WithHeader(&message.FlushAllMessageHeader{}).WithBody(&message.FlushAllMessageBody{}).MustBuildMutable()
+		if _, err := appendStartupMessage(ctx, w, flush, confirmed); err != nil {
+			return nil, err
+		}
+	}
+	return sendFirstTimeTick(ctx, w, confirmed)
+}
+
 // SwitchWAL is called only by RecoveryStorage after observing an AlterWAL.
 func (b *recoveryStreamBuilderImpl) SwitchWAL(ctx context.Context, start message.MessageID) (message.ImmutableMessage, error) {
 	w := b.roWALImpls.(*autowalimpls.WAL)
 	if err := w.SwitchWriterForRecovery(ctx, start.WALName()); err != nil {
 		return nil, err
 	}
-	return sendFirstTimeTick(ctx, w, start)
+	return b.appendRecoveryBarrier(ctx, start)
 }
 
 // recoveryStreamImpl is the implementation of RecoveryStream.

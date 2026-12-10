@@ -49,7 +49,6 @@ import (
 	"github.com/milvus-io/milvus/internal/util/adminauth"
 	"github.com/milvus-io/milvus/internal/util/dependency"
 	"github.com/milvus-io/milvus/internal/util/pathutil"
-	"github.com/milvus-io/milvus/internal/util/proxyutil"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/internal/views/coord/balancer"
 	qvresource "github.com/milvus-io/milvus/internal/views/coord/resource"
@@ -83,7 +82,6 @@ type mixCoordImpl struct {
 
 	ctx     context.Context
 	cancel  context.CancelFunc
-	wg      sync.WaitGroup
 	etcdCli *clientv3.Client
 	tikvCli *txnkv.Client
 	address string
@@ -91,12 +89,7 @@ type mixCoordImpl struct {
 	// stopTiKVGC stops the GC of a TiKV meta store, which runs on the active
 	// replica only; see startTiKVGCWorker.
 	stopTiKVGC func()
-
-	proxyCreator proxyutil.ProxyCreator
-	proxyWatcher *proxyutil.ProxyWatcher
-
-	metricsCacheManager *metricsinfo.MetricsCacheManager
-	stateCode           atomic.Int32
+	stateCode  atomic.Int32
 
 	// onActive holds callbacks to run once this replica becomes ACTIVE -
 	// after initInternal has built the sub-coordinators and the state moved
@@ -105,12 +98,9 @@ type mixCoordImpl struct {
 	onActive   []func()
 	activated  bool
 	initOnce   sync.Once
-	startOnce  sync.Once
 	session    *sessionutil.Session
 
 	factory dependency.Factory
-
-	metricsRequest *metricsinfo.MetricsRequest
 
 	metaKVCreator  func() kv.MetaKv
 	mixCoordClient types.MixCoordClient
@@ -142,7 +132,7 @@ type mixCoordImpl struct {
 
 func NewMixCoordServer(c context.Context, factory dependency.Factory) (*mixCoordImpl, error) {
 	ctx, cancel := context.WithCancel(c) //nolint:gosec // cancel is stored below and called in Stop
-	rootCoordServer, _ := rootcoord.NewCore(ctx, factory)
+	rootCoordServer, _ := rootcoord.NewCore(ctx)
 	queryCoordServer, _ := querycoordv2.NewQueryCoord(c)
 
 	recoveryBarrier := newRecoveryBarrier()
@@ -226,7 +216,7 @@ func (s *mixCoordImpl) initInternal() error {
 
 	// Create DC server with MetaStore injected via constructor option.
 	s.datacoordServer = datacoord.CreateServer(s.ctx, s.factory, datacoord.WithMetaStore(s.metaStore), datacoord.WithCatalog(catalog),
-		datacoord.WithPKIndexService(s.pkindexService))
+		datacoord.WithPKIndexService(s.pkindexService), datacoord.WithImportLoadDemandRecorder(s.queryCoordServer.GetImportLoadDemandRecorder))
 	s.datacoordServer.SetRestoreCollectionManager(s.rootcoordServer)
 	s.datacoordServer.SetDataViewCollectionRecoveryValidator(s.rootcoordServer.ValidateDataViewCollectionForRecovery)
 	s.datacoordServer.SetCollectionDroppedChecker(s.rootcoordServer.IsCollectionDropped)
@@ -1732,6 +1722,15 @@ func (s *mixCoordImpl) initDataAndQueryCoord() error {
 	}
 
 	return nil
+}
+
+// ReadQuotaSnapshot keeps large immutable control data on the in-process path.
+func (s *mixCoordImpl) ReadQuotaSnapshot(ctx context.Context, full bool) (*metricsinfo.QuotaSnapshot, error) {
+	return s.datacoordServer.ReadQuotaSnapshot(ctx, full)
+}
+
+func (s *mixCoordImpl) AcknowledgeQuotaSnapshot(snapshot *metricsinfo.QuotaSnapshot) {
+	s.datacoordServer.AcknowledgeQuotaSnapshot(snapshot)
 }
 
 func (s *mixCoordImpl) GetDataViewRetention(ctx context.Context, req *datapb.GetDataViewRetentionRequest) (*datapb.GetDataViewRetentionResponse, error) {

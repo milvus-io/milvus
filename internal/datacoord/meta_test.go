@@ -2770,21 +2770,17 @@ func (suite *MetaBasicSuite) TestCompleteBumpSchemaVersionCompactionMutation() {
 
 	suite.Run("replacement preserves input sort flags", func() {
 		for _, tc := range []struct {
-			name                      string
-			inputIsSorted             bool
-			inputIsSortedByNamespace  bool
-			resultIsSorted            bool
-			resultIsSortedByNamespace bool
+			name           string
+			inputIsSorted  bool
+			resultIsSorted bool
 		}{
 			{name: "sorted by pk", inputIsSorted: true},
-			{name: "sorted by namespace", inputIsSortedByNamespace: true},
-			{name: "ignores result-only flags", resultIsSorted: true, resultIsSortedByNamespace: true},
+			{name: "ignores result-only flags", resultIsSorted: true},
 		} {
 			suite.Run(tc.name, func() {
 				segs := makeSegments(1, commonpb.SegmentState_Flushed)
 				oldSegment := segs.GetSegment(1)
 				oldSegment.IsSorted = tc.inputIsSorted
-				oldSegment.IsSortedByNamespace = tc.inputIsSortedByNamespace
 				m := &meta.Meta{
 					Catalog:  &datacoord.Catalog{MetaKv: meta.NewMetaMemoryKV()},
 					Segments: segs,
@@ -2798,13 +2794,12 @@ func (suite *MetaBasicSuite) TestCompleteBumpSchemaVersionCompactionMutation() {
 				result := &datapb.CompactionPlanResult{
 					Segments: []*datapb.CompactionSegment{
 						{
-							SegmentID:           2,
-							NumOfRows:           5,
-							InsertLogs:          []*datapb.FieldBinlog{meta.GetFieldBinlogIDs(0, 10001)},
-							Manifest:            "manifest-new",
-							StorageVersion:      storage.StorageV3,
-							IsSorted:            tc.resultIsSorted,
-							IsSortedByNamespace: tc.resultIsSortedByNamespace,
+							SegmentID:      2,
+							NumOfRows:      5,
+							InsertLogs:     []*datapb.FieldBinlog{meta.GetFieldBinlogIDs(0, 10001)},
+							Manifest:       "manifest-new",
+							StorageVersion: storage.StorageV3,
+							IsSorted:       tc.resultIsSorted,
 						},
 					},
 				}
@@ -2813,12 +2808,10 @@ func (suite *MetaBasicSuite) TestCompleteBumpSchemaVersionCompactionMutation() {
 				suite.NoError(err)
 				suite.Require().Len(infos, 1)
 				suite.Equal(tc.inputIsSorted, infos[0].GetIsSorted())
-				suite.Equal(tc.inputIsSortedByNamespace, infos[0].GetIsSortedByNamespace())
 
 				created := m.Segments.GetSegment(2)
 				suite.Require().NotNil(created)
 				suite.Equal(tc.inputIsSorted, created.GetIsSorted())
-				suite.Equal(tc.inputIsSortedByNamespace, created.GetIsSortedByNamespace())
 			})
 		}
 	})

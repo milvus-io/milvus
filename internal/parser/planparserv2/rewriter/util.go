@@ -13,6 +13,18 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+// These rewrites compare plan literals directly. FLOAT execution narrows
+// literals to float32, so distinct plan values can compare equal in segcore.
+// Floating-point range unions also need to account for NaN before folding a
+// range that covers all ordered values to true. Keep both float types out.
+func supportsSetAndPointRangeRewrite(col *planpb.ColumnInfo) bool {
+	dt := col.GetDataType()
+	// Partition-key isolation validates the rewritten predicate. Keep these
+	// predicates visible so a constant or simpler predicate cannot hide them.
+	return (typeutil.IsIntegerType(dt) || dt == schemapb.DataType_VarChar) &&
+		!col.GetIsPartitionKey() && !col.GetIsElementLevel() && len(col.GetNestedPath()) == 0
+}
+
 func columnKey(c *planpb.ColumnInfo) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%d|%t|%d|",

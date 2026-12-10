@@ -184,6 +184,27 @@ func (s *UserSuite) TestDropUser() {
 	})
 }
 
+func (s *UserSuite) TestUpdateUser() {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	s.Run("success", func() {
+		s.resetMock()
+		s.mock.EXPECT().UpdateCredential(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, req *milvuspb.UpdateCredentialRequest) (*commonpb.Status, error) {
+			s.Equal("user1", req.GetUsername())
+			s.Equal("new-desc", req.GetDescription())
+			return &commonpb.Status{ErrorCode: commonpb.ErrorCode_Success}, nil
+		})
+		s.NoError(s.client.UpdateUser(ctx, NewUpdateUserOption("user1", "new-desc")))
+	})
+
+	s.Run("failure", func() {
+		s.resetMock()
+		s.mock.EXPECT().UpdateCredential(mock.Anything, mock.Anything).Return(nil, merr.WrapErrServiceInternal("mocked")).Once()
+		s.Error(s.client.UpdateUser(ctx, NewUpdateUserOption("user1", "new-desc")))
+	})
+}
+
 func TestUserRBAC(t *testing.T) {
 	suite.Run(t, new(UserSuite))
 }

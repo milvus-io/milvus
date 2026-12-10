@@ -131,6 +131,10 @@ class SealedFieldLayout {
         return schema_->is_external_collection();
     }
     bool
+    IsBM25FunctionOutput(FieldId id) const {
+        return has_field(id) && schema_->IsBM25FunctionOutput(id);
+    }
+    bool
     is_function_output(FieldId id) const {
         return has_field(id) && schema_->is_function_output(id);
     }

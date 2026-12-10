@@ -196,7 +196,7 @@ idempotent. Closing the writer leaves this key in place.
 
 Every catalog transaction checks the claimed term, including each chunk of a
 split snapshot, migration writes, QueryView publication and tombstone cleanup.
-An ownership conflict stops
+QueryView and GC retain their topology predicates. An ownership conflict stops
 catalog persistence for that handle. WAL and S3 retain their own admission and
 fencing rules. Component-only writes leave the checkpoint in place. A change
 in position or embedded control publishes the checkpoint last. Its term identifies

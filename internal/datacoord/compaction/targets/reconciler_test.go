@@ -891,13 +891,13 @@ func TestCompactionTargetReconcilerStandingSortWithAutoCompactionOff(t *testing.
 	l2 := targetSegmentWithDataTS(2, 1, 10, "ch-1", 0, 199, false)
 	l2.Level = datapb.SegmentLevel_L2
 	l2.IsInvisible = true
-	namespaceSorted := targetSegmentWithDataTS(3, 1, 10, "ch-1", 0, 199, false)
-	namespaceSorted.IsSortedByNamespace = true
+	sorted := targetSegmentWithDataTS(3, 1, 10, "ch-1", 0, 199, false)
+	sorted.IsSorted = true
 	importing := targetSegmentWithDataTS(4, 1, 10, "ch-1", 0, 199, false)
 	importing.IsImporting = true
 	busy := targetSegmentWithDataTS(5, 1, 10, "ch-1", 0, 199, true)
 
-	mt := newCompactionTargetReconcilerTestMeta(t, targetMeta, unsorted, l2, namespaceSorted, importing, busy)
+	mt := newCompactionTargetReconcilerTestMeta(t, targetMeta, unsorted, l2, sorted, importing, busy)
 	events, err := newCompactionTargetReconcilerForTest(mt).Reconcile(t.Context())
 	require.NoError(t, err)
 	var sorting, rewriting []int64

@@ -18,7 +18,9 @@ import (
 	lockinterceptor "github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/lock"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/txn"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/metricsutil"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls"
@@ -62,7 +64,62 @@ func TestReplicaOrFlushAppendStopsOnWALCancellation(t *testing.T) {
 	}
 }
 
-func TestOversizedAppendWithSNChunkingDisabledUsesLegacySingleRecordPath(t *testing.T) {
+func TestSealHandoffWaitsForPhysicalAppend(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	w := newFenceTestWAL(t, newFirstTimeTickWALImpls(func(ctx context.Context, _ message.MutableMessage) (message.MessageID, error) {
+		close(entered)
+		select {
+		case <-release:
+			return finishFenceTestAppend(ctx, 1), nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}))
+	w.writerCtx, w.cancelWriter = context.WithCancel(w.availableCtx)
+	w.replicaPublisher = replica.NewPublisher(nil)
+	appended := make(chan error, 1)
+	go func() {
+		_, err := w.Append(t.Context(), message.CreateTestEmptyInsertMesage(1, nil).WithTimeTick(1).WithLastConfirmedUseMessageID())
+		appended <- err
+	}()
+	waitFenceTestSignal(t, entered)
+	sealed := make(chan error, 1)
+	ctx, cancel := context.WithTimeout(t.Context(), fenceTestTimeout)
+	defer cancel()
+	go func() { sealed <- w.SealHandoff(ctx) }()
+	waitFenceTestSignal(t, w.writerCtx.Done())
+	select {
+	case err := <-sealed:
+		t.Fatalf("Seal finished before physical append returned: %v", err)
+	default:
+	}
+	close(release)
+	require.NoError(t, waitFenceTestError(t, appended))
+	require.NoError(t, waitFenceTestError(t, sealed))
+}
+
+func TestSealHandoffCancelsStalledPhysicalAppend(t *testing.T) {
+	entered := make(chan struct{})
+	w := newFenceTestWAL(t, newFirstTimeTickWALImpls(func(ctx context.Context, _ message.MutableMessage) (message.MessageID, error) {
+		close(entered)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}))
+	w.writerCtx, w.cancelWriter = context.WithCancel(w.availableCtx)
+	w.replicaPublisher = replica.NewPublisher(nil)
+	appended := make(chan error, 1)
+	go func() {
+		_, err := w.Append(t.Context(), message.CreateTestEmptyInsertMesage(1, nil).WithTimeTick(1).WithLastConfirmedUseMessageID())
+		appended <- err
+	}()
+	waitFenceTestSignal(t, entered)
+	ctx, cancel := context.WithTimeout(t.Context(), fenceTestTimeout)
+	defer cancel()
+	require.True(t, status.IsHandoffForced(w.SealHandoff(ctx)))
+	require.ErrorIs(t, waitFenceTestError(t, appended), context.Canceled)
+}
+
+func TestOversizedAppendChunksBelowInterceptorChain(t *testing.T) {
 	var persisted atomic.Int32
 	walImpls := &chunkRetryTestWALImpls{firstTimeTickWALImpls: newFirstTimeTickWALImpls(
 		func(ctx context.Context, _ message.MutableMessage) (message.MessageID, error) {
@@ -73,10 +130,9 @@ func TestOversizedAppendWithSNChunkingDisabledUsesLegacySingleRecordPath(t *test
 	observer := &countingAppendInterceptor{}
 	w := newFenceTestWAL(t, walImpls, observer)
 
-	const chunkBudget = 2048
+	const chunkBudget = paramtable.MinWALRecordBudget
 	params := paramtable.Get()
-	oldSplitChunkSN := params.StreamingCfg.SplitChunkSN.SwapTempValue("false")
-	t.Cleanup(func() { params.StreamingCfg.SplitChunkSN.SwapTempValue(oldSplitChunkSN) })
+
 	maxMessageSizeKey := params.PulsarCfg.MaxMessageSize.Key
 	reserveSizeKey := params.PulsarCfg.MessageReserveSize.Key
 	require.NoError(t, params.Save(maxMessageSizeKey, strconv.Itoa(testMinWALMessageSize)))
@@ -92,7 +148,7 @@ func TestOversizedAppendWithSNChunkingDisabledUsesLegacySingleRecordPath(t *test
 	_, err := w.Append(context.Background(), msg)
 	require.NoError(t, err)
 	assert.Equal(t, int32(1), observer.calls.Load())
-	assert.Equal(t, int32(1), persisted.Load())
+	assert.Greater(t, persisted.Load(), int32(1))
 }
 
 // The WAL detaches an append from its caller: client cancellation must not

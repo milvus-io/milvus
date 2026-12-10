@@ -4347,7 +4347,7 @@ class TestMilvusClientDescribeCollectionValid(TestMilvusClientV2Base):
             "aliases": [],
             "consistency_level": 0,
             "consistency_level_name": "Strong",
-            "properties": {"max_field_id": "102", "namespace.sharding.enabled": "false", "timezone": "UTC"},
+            "properties": {"max_field_id": "102", "timezone": "UTC"},
             "num_partitions": 1,
             "enable_dynamic_field": True,
             "enable_namespace": False,

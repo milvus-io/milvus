@@ -240,13 +240,16 @@ std::vector<ExprPtr>
 CompileExpressions(const std::vector<expr::TypedExprPtr>& sources,
                    ExecContext* context,
                    const std::unordered_set<std::string>& flatten_candidate,
-                   bool enable_constant_folding) {
+                   bool enable_constant_folding,
+                   ExprScope scope) {
     std::vector<std::shared_ptr<Expr>> exprs;
     exprs.reserve(sources.size());
 
-    // Create TTL filter expression if schema has TTL field
+    // Entity TTL is a parent-row predicate, never an element predicate.
     auto ttl_expr =
-        CreateTTLFieldFilterExpression(context->get_query_context());
+        scope == ExprScope::Row
+            ? CreateTTLFieldFilterExpression(context->get_query_context())
+            : nullptr;
 
     // Merge TTL expression with the first source expression if TTL exists
     for (size_t i = 0; i < sources.size(); ++i) {
@@ -839,10 +842,6 @@ ReorderConjunctExpr(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
     // Rewrite same-column geometry predicates into Coarse + Refine nodes before
     // bucketing, so the buckets below schedule coarse early / refine last.
     SplitFuseGISConjunct(expr, context);
-    auto schema = segment->type() == SegmentType::Growing
-                      ? segment->get_schema_snapshot()
-                      : context->get_query_context()->get_read_schema();
-    auto namespace_field_id = schema->get_namespace_field_id();
     std::vector<size_t> reorder;
     std::vector<size_t> numeric_expr;
     std::vector<size_t> indexed_expr;
@@ -863,7 +862,6 @@ ReorderConjunctExpr(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
 
     const auto& inputs = expr->GetInputsRef();
     bool and_conjunction = expr->IsAnd();
-    std::optional<size_t> namespace_expr_idx;
     for (int i = 0; i < inputs.size(); i++) {
         const auto& input = inputs[i];
 
@@ -878,18 +876,6 @@ ReorderConjunctExpr(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
             heavy_conjunct_expr.push_back(i);
             has_heavy_operation = true;
             continue;
-        }
-
-        if (namespace_field_id.has_value() &&
-            input->name() == "PhyUnaryRangeFilterExpr") {
-            auto unary =
-                std::dynamic_pointer_cast<PhyUnaryRangeFilterExpr>(input);
-            if (unary && unary->GetColumnInfo().has_value() &&
-                unary->GetColumnInfo()->field_id_ ==
-                    namespace_field_id.value()) {
-                namespace_expr_idx = i;
-                continue;
-            }
         }
 
         // bloom_match's per-row cost is ~one hash + one 256-bit block probe —
@@ -1002,26 +988,22 @@ ReorderConjunctExpr(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
     }
 
     reorder.reserve(inputs.size());
-    if (namespace_expr_idx.has_value()) {
-        reorder.push_back(*namespace_expr_idx);
-    }
     // Final reorder sequence:
-    // 1. Namespace column expression (if exists)
-    // 2. Numeric column expressions (fastest to evaluate)
-    // 3. Indexed column expressions (can use index for efficient filtering)
-    // 4. String column expressions
-    // 5. Membership probe expressions, bloom_match and roaring_match
+    // 1. Numeric column expressions (fastest to evaluate)
+    // 2. Indexed column expressions (can use index for efficient filtering)
+    // 3. String column expressions
+    // 4. Membership probe expressions, bloom_match and roaring_match
     //    (index-less; ~string-compare cost, run after numeric + indexed so
     //    their result already prunes the probe)
-    // 6. Light conjunct expressions (conjunctions without heavy operations)
-    // 7. Other expressions
-    // 8. Array column expression
-    // 9. String like expression
-    // 10. Array like expression
-    // 11. JSON column expressions (expensive to evaluate)
-    // 12. JSON like expression (more expensive than common json compare)
-    // 13. Heavy conjunct expressions (conjunctions with heavy operations)
-    // 14. Compare filter expressions (most expensive, comparing two columns)
+    // 5. Light conjunct expressions (conjunctions without heavy operations)
+    // 6. Other expressions
+    // 7. Array column expression
+    // 8. String like expression
+    // 9. Array like expression
+    // 10. JSON column expressions (expensive to evaluate)
+    // 11. JSON like expression (more expensive than common json compare)
+    // 12. Heavy conjunct expressions (conjunctions with heavy operations)
+    // 13. Compare filter expressions (most expensive, comparing two columns)
     reorder.insert(reorder.end(), numeric_expr.begin(), numeric_expr.end());
     reorder.insert(reorder.end(), indexed_expr.begin(), indexed_expr.end());
     reorder.insert(reorder.end(), string_expr.begin(), string_expr.end());

@@ -33,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func TestMalformedConfigRequestLogsDoNotContainPayload(t *testing.T) {
@@ -706,4 +707,21 @@ func TestHandleAlterConfigRefusesTheAdminAuthGate(t *testing.T) {
 			httptest.NewRequest(http.MethodPost, "/management/config/alter", bytes.NewReader(body)))
 		assert.Equal(t, http.StatusBadRequest, w.Code, spelling)
 	}
+}
+
+func TestHandleAlterWALRejectsRocksmqInClusterMode(t *testing.T) {
+	paramtable.Init()
+	prevRole := paramtable.GetRole()
+	paramtable.SetRole(typeutil.MixCoordRole)
+	t.Cleanup(func() {
+		paramtable.SetRole(prevRole)
+	})
+
+	coord := &mixCoordImpl{}
+	req := httptest.NewRequest(http.MethodPost, "/management/wal/alter", bytes.NewBufferString(`{"target_wal_name":"rocksmq"}`))
+	w := httptest.NewRecorder()
+	coord.HandleAlterWAL(w, req)
+
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+	assert.Contains(t, w.Body.String(), "standalone mode")
 }

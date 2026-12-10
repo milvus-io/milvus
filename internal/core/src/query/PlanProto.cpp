@@ -112,25 +112,6 @@ ProtoParser::PlanOptionsFromProto(
               plan_options.expr_use_json_stats);
 }
 
-expr::TypedExprPtr
-MergeExprWithNamespace(const SchemaPtr schema,
-                       const expr::TypedExprPtr& expr,
-                       const std::string& namespace_) {
-    auto namespace_field_id =
-        schema->get_field_id(FieldName(NAMESPACE_FIELD_NAME));
-    proto::plan::GenericValue namespace_value;
-    namespace_value.set_string_val(namespace_);
-
-    auto namespace_expr = std::make_shared<milvus::expr::UnaryRangeFilterExpr>(
-        expr::ColumnInfo(namespace_field_id, DataType::VARCHAR),
-        OpType::Equal,
-        namespace_value,
-        std::vector<proto::plan::GenericValue>{});
-    auto and_expr = std::make_shared<milvus::expr::LogicalBinaryExpr>(
-        milvus::expr::LogicalBinaryExpr::OpType::And, expr, namespace_expr);
-    return and_expr;
-}
-
 SearchInfo
 ProtoParser::ParseSearchInfo(const planpb::VectorANNS& anns_proto) {
     SearchInfo search_info;
@@ -733,18 +714,16 @@ ProtoParser::PlanNodeFromProto(const planpb::PlanNode& plan_node_proto) {
 
             if (element_filter_expr.has_predicate()) {
                 doc_expr = ParseExprs(element_filter_expr.predicate());
-                if (plan_node_proto.has_namespace_()) {
-                    doc_expr = MergeExprWithNamespace(
-                        schema, doc_expr, plan_node_proto.namespace_());
-                }
             }
         } else {
             // Document-level query: only doc expr
             doc_expr = ParseExprs(anns_proto.predicates());
-            if (plan_node_proto.has_namespace_()) {
-                doc_expr = MergeExprWithNamespace(
-                    schema, doc_expr, plan_node_proto.namespace_());
-            }
+        }
+
+        if (is_element_level && !doc_expr &&
+            schema->get_ttl_field_id().has_value()) {
+            // CompileExpressions adds entity TTL in the parent-row scope.
+            doc_expr = std::make_shared<expr::AlwaysTrueExpr>();
         }
 
         bool is_iterative =
@@ -872,10 +851,6 @@ ProtoParser::RetrievePlanNodeFromProto(
     if (plan_node_proto.has_predicates()) {  // version before 2023.03.30.
         auto& predicate_proto = plan_node_proto.predicates();
         auto expr = ParseExprs(predicate_proto);
-        if (plan_node_proto.has_namespace_()) {
-            expr = MergeExprWithNamespace(
-                schema, expr, plan_node_proto.namespace_());
-        }
         plannode = std::make_shared<plan::FilterBitsNode>(
             milvus::plan::GetNextPlanNodeId(), expr);
         sources = std::vector<milvus::plan::PlanNodePtr>{plannode};
@@ -895,10 +870,6 @@ ProtoParser::RetrievePlanNodeFromProto(
         auto parse_expr_to_filter_node =
             [&](const proto::plan::Expr& predicate_proto) {
                 auto expr = ParseExprs(predicate_proto);
-                if (plan_node_proto.has_namespace_()) {
-                    expr = MergeExprWithNamespace(
-                        schema, expr, plan_node_proto.namespace_());
-                }
                 plannode = std::make_shared<plan::FilterBitsNode>(
                     milvus::plan::GetNextPlanNodeId(), expr, sources);
                 sources = std::vector<milvus::plan::PlanNodePtr>{plannode};
@@ -914,6 +885,12 @@ ProtoParser::RetrievePlanNodeFromProto(
                 struct_name = ef.struct_name();
                 if (ef.has_predicate()) {
                     parse_expr_to_filter_node(ef.predicate());
+                } else if (schema->get_ttl_field_id().has_value()) {
+                    plannode = std::make_shared<plan::FilterBitsNode>(
+                        milvus::plan::GetNextPlanNodeId(),
+                        std::make_shared<expr::AlwaysTrueExpr>(),
+                        sources);
+                    sources = std::vector<milvus::plan::PlanNodePtr>{plannode};
                 }
             } else if (predicate_proto->expr_case() ==
                        proto::plan::Expr::kRandomSampleExpr) {

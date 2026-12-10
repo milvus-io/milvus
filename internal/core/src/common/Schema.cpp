@@ -39,7 +39,6 @@
 namespace milvus {
 
 using std::string;
-const std::string namespace_field_name = "$namespace_id";
 
 std::optional<FieldId>
 ParseFieldIdColumnName(const std::string& column_name) {
@@ -134,7 +133,6 @@ Schema::Schema(const Schema& other)
       id_names_(other.id_names_),
       primary_field_id_opt_(other.primary_field_id_opt_),
       dynamic_field_id_opt_(other.dynamic_field_id_opt_),
-      namespace_field_id_opt_(other.namespace_field_id_opt_),
       ttl_field_id_opt_(other.ttl_field_id_opt_),
       load_fields_(other.load_fields_),
       bm25_function_output_fields_(other.bm25_function_output_fields_),
@@ -172,7 +170,6 @@ Schema::operator=(const Schema& other) {
     std::swap(id_names_, copied.id_names_);
     std::swap(primary_field_id_opt_, copied.primary_field_id_opt_);
     std::swap(dynamic_field_id_opt_, copied.dynamic_field_id_opt_);
-    std::swap(namespace_field_id_opt_, copied.namespace_field_id_opt_);
     std::swap(ttl_field_id_opt_, copied.ttl_field_id_opt_);
     std::swap(load_fields_, copied.load_fields_);
     std::swap(bm25_function_output_fields_,
@@ -227,9 +224,6 @@ Schema::ParseFrom(const milvus::proto::schema::CollectionSchema& schema_proto) {
             AssertInfo(!schema->get_dynamic_field_id().has_value(),
                        "repetitive dynamic field");
             schema->set_dynamic_field_id(field_id);
-        }
-        if (child.name() == namespace_field_name) {
-            schema->set_namespace_field_id(field_id);
         }
 
         auto [has_setting, enabled] =

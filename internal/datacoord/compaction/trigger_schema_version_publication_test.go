@@ -135,7 +135,7 @@ func TestStandingSchemaVersionPublishesRealV3Results(t *testing.T) {
 		ID: inputID, CollectionID: collectionID, PartitionID: partitionID, InsertChannel: "ch",
 		State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L2, LastLevel: datapb.SegmentLevel_L1,
 		StorageVersion: storage.StorageV3, NumOfRows: 2, ManifestPath: manifest, CreateTs: originalTS,
-		IsSorted: true, IsSortedByNamespace: true, SchemaVersion: 1,
+		IsSorted: true, SchemaVersion: 1,
 		Stats:         storage.BuildStatsFromFieldBinlogs(storage.SortFieldBinlogs(logs), nil, nil, nil),
 		StartPosition: &msgpb.MsgPosition{Timestamp: oldTS}, DmlPosition: &msgpb.MsgPosition{Timestamp: newTS},
 	})))
@@ -186,7 +186,6 @@ func TestStandingSchemaVersionPublishesRealV3Results(t *testing.T) {
 		require.Equal(t, datapb.SegmentLevel_L2, segment.GetLevel())
 		require.Equal(t, datapb.SegmentLevel_L1, segment.GetLastLevel())
 		require.True(t, segment.GetIsSorted())
-		require.True(t, segment.GetIsSortedByNamespace())
 		return segment
 	}
 
