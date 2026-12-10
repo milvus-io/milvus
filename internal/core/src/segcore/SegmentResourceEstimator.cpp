@@ -1150,14 +1150,31 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
     const auto& supplied = supplied_segment.fields();
     std::unordered_map<int64_t, const proto::segcore::FieldBinlog*>
         groups_by_id;
+    std::unordered_map<int64_t, int64_t> group_by_field;
+    std::unordered_set<int64_t> aliased_fields;
     if (!diff.column_groups_to_load.empty() ||
         !diff.column_groups_to_replace.empty() ||
         !diff.column_groups_to_lazyload.empty() ||
         !diff.column_groups_to_lazyreplace.empty()) {
         groups_by_id.reserve(supplied.size());
+        group_by_field.reserve(fields->get_field_ids().size());
         for (const auto& group : supplied) {
             // Preserve the first matching descriptor for duplicate IDs.
             groups_by_id.try_emplace(group.fieldid(), &group);
+            const auto record = [&](int64_t id) {
+                const auto [it, inserted] =
+                    group_by_field.try_emplace(id, group.fieldid());
+                if (!inserted && it->second != group.fieldid()) {
+                    aliased_fields.insert(id);
+                }
+            };
+            if (group.child_fields().empty()) {
+                record(group.fieldid());
+            } else {
+                for (auto id : group.child_fields()) {
+                    record(id);
+                }
+            }
         }
     }
     std::unordered_map<int64_t, std::unordered_set<int64_t>> members_by_group;
@@ -1210,6 +1227,9 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
                     indexed_members = &it->second;
                 }
                 if (!std::all_of(ids.begin(), ids.end(), [&](FieldId id) {
+                        if (aliased_fields.contains(id.get())) {
+                            return false;
+                        }
                         return indexed_members
                                    ? indexed_members->contains(id.get())
                                    : source->fieldid() == id.get();
