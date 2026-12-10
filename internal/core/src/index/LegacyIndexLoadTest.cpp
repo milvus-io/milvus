@@ -69,6 +69,7 @@
 #include "storage/LocalFileIOPool.h"
 #include "storage/LegacyIndexFileIO.h"
 #include "storage/FileWriter.h"
+#include "storage/LoadConfig.h"
 #include "storage/Util.h"
 #include "storage/artifact/FileSink.h"
 #include "test_utils/AsyncLoadTestUtils.h"
@@ -85,6 +86,11 @@ class LegacyTestFileSystem final : public arrow::fs::SubTreeFileSystem {
         : SubTreeFileSystem("",
                             std::make_shared<arrow::fs::LocalFileSystem>()) {
     }
+    arrow::Result<std::shared_ptr<arrow::io::RandomAccessFile>>
+    OpenInputFile(const std::string& path) override {
+        ++sync_opens;
+        return SubTreeFileSystem::OpenInputFile(path);
+    }
     arrow::Future<std::shared_ptr<arrow::io::RandomAccessFile>>
     OpenInputFileAsync(const std::string& path) override {
         ++opens;
@@ -98,6 +104,7 @@ class LegacyTestFileSystem final : public arrow::fs::SubTreeFileSystem {
                 it->second));
     }
     std::map<std::string, std::shared_ptr<ControlledFile>> files;
+    std::atomic<size_t> sync_opens{0};
     std::atomic<size_t> opens{0};
 };
 
@@ -628,6 +635,93 @@ TEST_F(LegacyIndexLoadTest, SyncMaterializationWritesDirectlyToTarget) {
     }
 }
 
+TEST_F(LegacyIndexLoadTest, SyncVectorMaterializationUsesConfiguredBatchSize) {
+    context_.use_async_load = false;
+    const auto slice_bytes = 2 * storage::FileWriter::GetBufferSize();
+    FILE_SLICE_SIZE.store(slice_bytes);
+    const auto old_floor = storage::LoadVectorIndexMemoryEstimateFloorBytes();
+    auto restore = folly::makeGuard([&] {
+        storage::SetLoadVectorIndexMemoryEstimateFloorBytes(old_floor);
+    });
+    auto manager = std::make_shared<CountingLegacyChunkManager>(
+        context_.chunkManagerPtr->GetRootPath());
+    context_.chunkManagerPtr = manager;
+    storage::V1DiskSink sink(context_);
+    const std::vector<uint8_t> payload(2 * slice_bytes + 17, 17);
+    sink.WriteEntry("payload", payload.data(), payload.size());
+    std::vector<std::string> paths;
+    const auto stats = sink.Finish();
+    for (const auto& file : stats.Files()) paths.push_back(file.file_name);
+    sink.ReleaseLocalStaging();
+    storage::V1RemoteSource source(context_, paths, {});
+
+    enum class Target { ConcatenatedFile, SingleFile, Directory };
+    const std::vector<std::string> names{"payload"};
+    size_t case_number = 0;
+    for (const auto target_type :
+         {Target::ConcatenatedFile, Target::SingleFile, Target::Directory}) {
+        for (const auto [reader_slice_bytes, budget] :
+             {std::pair{slice_bytes, 2 * slice_bytes},
+              {slice_bytes, slice_bytes / 2},
+              {slice_bytes / 4, slice_bytes / 2}}) {
+            SCOPED_TRACE(::testing::Message()
+                         << "target=" << static_cast<int>(target_type)
+                         << " reader slice=" << reader_slice_bytes
+                         << " budget=" << budget);
+            FILE_SLICE_SIZE.store(reader_slice_bytes);
+            storage::SetLoadVectorIndexMemoryEstimateFloorBytes(budget);
+            const auto directory =
+                std::filesystem::path(staging_) / std::to_string(case_number++);
+            std::filesystem::create_directory(directory);
+            const auto target = (directory / "payload").string();
+            std::atomic<uintmax_t> staged_bytes_at_second_read{payload.size()};
+            std::atomic<uintmax_t> staged_bytes_at_third_read{0};
+            manager->range_bytes = 0;
+            manager->size_calls = 0;
+            manager->after_read = [&](const auto& path) {
+                const auto slice_name = std::filesystem::path(path).filename();
+                if (slice_name == "payload_1" || slice_name == "payload_2") {
+                    auto& staged_bytes = slice_name == "payload_1"
+                                             ? staged_bytes_at_second_read
+                                             : staged_bytes_at_third_read;
+                    staged_bytes =
+                        std::filesystem::directory_iterator(directory)
+                            ->file_size();
+                }
+            };
+            switch (target_type) {
+                case Target::ConcatenatedFile:
+                    source.ReadEntriesToLocalFile(names, target);
+                    break;
+                case Target::SingleFile:
+                    Run(source.ReadEntryToLocalFileAsync(
+                        names.front(), target, false, budget));
+                    break;
+                case Target::Directory:
+                    EXPECT_EQ(Run(source.ReadEntriesToLocalDirAsync(
+                                  names, directory.string(), false, budget)),
+                              std::vector<std::string>{target});
+                    break;
+            }
+            manager->after_read = {};
+
+            // The configured reader slice size determines the batch count.
+            if (budget < 2 * reader_slice_bytes) {
+                EXPECT_GE(staged_bytes_at_second_read.load(), slice_bytes);
+            } else {
+                EXPECT_EQ(staged_bytes_at_second_read.load(), 0);
+            }
+            EXPECT_GE(staged_bytes_at_third_read.load(), slice_bytes);
+            EXPECT_EQ(manager->range_bytes.load(), 0);
+            EXPECT_EQ(manager->size_calls.load(), 3);
+            std::ifstream input(target, std::ios::binary);
+            const std::vector<uint8_t> actual(
+                std::istreambuf_iterator<char>(input), {});
+            EXPECT_EQ(actual, payload);
+        }
+    }
+}
+
 TEST_F(LegacyIndexLoadTest, SyncMaterializationUsesDirectIO) {
     context_.use_async_load = false;
     FILE_SLICE_SIZE.store(128 * 1024);
@@ -977,6 +1071,39 @@ TEST_F(LegacyIndexLoadTest, SyncSizeReadsHeadersThroughRemoteFilesystem) {
     EXPECT_EQ(source.ReadEntry("payload"), payload);
     EXPECT_GT(manager->whole_reads.load(), 0);
     sink.ReleaseLocalStaging();
+}
+
+TEST_F(LegacyIndexLoadTest,
+       SyncMaterializationDownloadsRemoteSlicesWithoutHeaderReads) {
+    constexpr uint64_t slice_bytes = 128 * 1024;
+    FILE_SLICE_SIZE.store(slice_bytes);
+    context_.use_async_load = false;
+    auto manager = std::make_shared<WholeObjectLegacyChunkManager>(
+        context_.chunkManagerPtr->GetRootPath());
+    context_.chunkManagerPtr = manager;
+    storage::V1DiskSink sink(context_);
+    const std::vector<uint8_t> payload(2 * slice_bytes + 17, 23);
+    sink.WriteEntry("payload", payload.data(), payload.size());
+    const auto stats = sink.Finish();
+    std::vector<std::string> paths;
+    for (const auto& file : stats.Files()) paths.push_back(file.file_name);
+    sink.ReleaseLocalStaging();
+
+    auto fs = std::make_shared<LegacyTestFileSystem>();
+    context_.fs = fs;
+    ASSERT_FALSE(milvus_storage::IsLocalFileSystem(context_.fs));
+    storage::V1RemoteSource source(context_, paths, {});
+    manager->whole_reads = 0;
+    const std::vector<std::string> names{"payload"};
+    const auto files = Run(source.ReadEntriesToLocalDirAsync(
+        names, staging_, false, 2 * slice_bytes));
+    ASSERT_EQ(files.size(), 1);
+    EXPECT_EQ(manager->whole_reads.load(), 3);
+    EXPECT_EQ(fs->sync_opens.load(), 0);
+    std::ifstream input(files.front(), std::ios::binary);
+    const std::vector<uint8_t> actual(std::istreambuf_iterator<char>(input),
+                                      {});
+    EXPECT_EQ(actual, payload);
 }
 
 TEST_F(LegacyIndexLoadTest, ReturnsTypedStorageAfterCancellationChecks) {

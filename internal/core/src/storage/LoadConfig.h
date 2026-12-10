@@ -41,4 +41,10 @@ LoadFieldDataReadWindowSizeBytes();
 void
 SetLoadFieldDataReadWindowSizeBytes(int64_t bytes);
 
+[[nodiscard]] uint64_t
+LoadVectorIndexMemoryEstimateFloorBytes();
+
+void
+SetLoadVectorIndexMemoryEstimateFloorBytes(uint64_t bytes);
+
 }  // namespace milvus::storage

@@ -41,6 +41,7 @@
 #include "storage/LegacyIndexFileIO.h"
 #include "folly/coro/WithCancellation.h"
 #include "folly/coro/BlockingWait.h"
+#include "storage/LoadConfig.h"
 #include "storage/LocalFileIOPool.h"
 #include "storage/MemFileManagerImpl.h"
 #include "storage/ThreadPools.h"
@@ -381,7 +382,8 @@ FileSource::ReadEntryAsync(std::string_view name, bool use_async) {
 folly::coro::Task<void>
 FileSource::ReadEntryToLocalFileAsync(std::string_view name,
                                       const std::string& path,
-                                      bool use_async) {
+                                      bool use_async,
+                                      std::optional<uint64_t>) {
     if (!use_async) {
         ReadEntryToLocalFile(name, path);
         co_return;
@@ -405,7 +407,8 @@ FileSource::ReadEntriesToLocalFileAsync(const std::vector<std::string>& names,
 folly::coro::Task<std::vector<std::string>>
 FileSource::ReadEntriesToLocalDirAsync(const std::vector<std::string>& names,
                                        const std::string& directory,
-                                       bool use_async) {
+                                       bool use_async,
+                                       std::optional<uint64_t>) {
     if (!use_async) {
         co_return ReadEntriesToLocalDir(names, directory);
     }
@@ -834,17 +837,20 @@ class V1RemoteSource::Impl {
     // bounded batch instead of accumulating codecs for the whole entry.
     template <typename Consume>
     folly::coro::Task<size_t>
-    ReadPayload(std::string_view name, Consume consume) {
+    ReadPayload(std::string_view name,
+                Consume consume,
+                std::optional<uint64_t> sync_batch_bytes = std::nullopt) {
         const auto caller_token =
             co_await folly::coro::co_current_cancellation_token;
         const auto token =
             folly::cancellation_token_merge(cancellation_token, caller_token);
         ThrowIfCancelled(token, "V1/V2 artifact load");
         const auto& paths = Paths(name);
-        const auto batch_limit =
-            std::max<size_t>(1,
-                             DEFAULT_FIELD_MAX_MEMORY_LIMIT /
-                                 std::max<int64_t>(1, FILE_SLICE_SIZE.load()));
+        const auto slice_bytes = std::max<int64_t>(1, FILE_SLICE_SIZE.load());
+        const auto batch_limit = std::max<size_t>(
+            1,
+            sync_batch_bytes.value_or(DEFAULT_FIELD_MAX_MEMORY_LIMIT) /
+                slice_bytes);
         size_t total = 0;
         for (size_t begin = 0; begin < paths.size();) {
             const auto count = std::min(batch_limit, paths.size() - begin);
@@ -962,11 +968,15 @@ class V1RemoteSource::Impl {
 
     // Stream decoded physical slices into an already-open staged output.
     folly::coro::Task<void>
-    Append(std::string_view name, FileWriter& output) {
+    Append(std::string_view name,
+           FileWriter& output,
+           std::optional<uint64_t> sync_batch_bytes) {
         co_await ReadPayload(
-            name, [&](const uint8_t* data, size_t bytes, size_t) {
+            name,
+            [&](const uint8_t* data, size_t bytes, size_t) {
                 AppendMemory(data, bytes, output, cancellation_token);
-            });
+            },
+            sync_batch_bytes);
     }
 
     void
@@ -1081,9 +1091,11 @@ V1RemoteSource::ReadEntryAsync(std::string_view name, bool use_async) {
 }
 
 folly::coro::Task<void>
-V1RemoteSource::ReadEntryToLocalFileAsync(std::string_view name,
-                                          const std::string& path,
-                                          bool use_async) {
+V1RemoteSource::ReadEntryToLocalFileAsync(
+    std::string_view name,
+    const std::string& path,
+    bool use_async,
+    std::optional<uint64_t> sync_batch_bytes) {
     const auto caller_token =
         co_await folly::coro::co_current_cancellation_token;
     const auto token = folly::cancellation_token_merge(
@@ -1094,7 +1106,7 @@ V1RemoteSource::ReadEntryToLocalFileAsync(std::string_view name,
         FileWriter output(
             staged.Staging(),
             io::GetPriorityFromLoadPriority(impl_->load_priority));
-        co_await impl_->Append(name, output);
+        co_await impl_->Append(name, output, sync_batch_bytes);
         output.Finish();
         ThrowIfCancelled(token, "V1/V2 artifact file publication");
         staged.Commit();
@@ -1120,8 +1132,9 @@ V1RemoteSource::ReadEntriesToLocalFileAsync(
         FileWriter output(
             staged.Staging(),
             io::GetPriorityFromLoadPriority(impl_->load_priority));
+        const auto batch_bytes = LoadVectorIndexMemoryEstimateFloorBytes();
         for (const auto& name : names) {
-            co_await impl_->Append(name, output);
+            co_await impl_->Append(name, output, batch_bytes);
         }
         output.Finish();
         ThrowIfCancelled(token, "V1/V2 artifact file publication");
@@ -1138,7 +1151,8 @@ folly::coro::Task<std::vector<std::string>>
 V1RemoteSource::ReadEntriesToLocalDirAsync(
     const std::vector<std::string>& names,
     const std::string& directory,
-    bool use_async) {
+    bool use_async,
+    std::optional<uint64_t> sync_batch_bytes) {
     const auto caller_token =
         co_await folly::coro::co_current_cancellation_token;
     const auto token = folly::cancellation_token_merge(
@@ -1164,7 +1178,7 @@ V1RemoteSource::ReadEntriesToLocalDirAsync(
             FileWriter output(
                 staged.back().Staging(),
                 io::GetPriorityFromLoadPriority(impl_->load_priority));
-            co_await impl_->Append(name, output);
+            co_await impl_->Append(name, output, sync_batch_bytes);
             output.Finish();
         }
         ThrowIfCancelled(token, "V1/V2 artifact directory publication");

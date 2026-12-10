@@ -308,6 +308,11 @@ GetLoadFieldDataReadWindowSizeBytes() {
 }
 
 void
+SetLoadVectorIndexMemoryEstimateFloorBytes(const uint64_t bytes) {
+    milvus::storage::SetLoadVectorIndexMemoryEstimateFloorBytes(bytes);
+}
+
+void
 LogOpenSSLFIPSStatus() {
     std::call_once(fipsFlag, []() {
         LOG_INFO("Milvus FIPS in OpenSSL: {}",

@@ -98,23 +98,28 @@ class FileSource {
     // Async transports suspend during remote I/O and admission. The default
     // implementation supports local/test sources; remote sources override it.
     // use_async=false preserves synchronous transport for shared loader bodies.
+    // sync_batch_bytes controls batching for synchronous remote materialization.
     // Calls borrow their arguments until the returned task has completed.
     virtual folly::coro::Task<int64_t>
     EntrySizeAsync(std::string_view name, bool use_async = true);
     virtual folly::coro::Task<std::vector<uint8_t>>
     ReadEntryAsync(std::string_view name, bool use_async = true);
     virtual folly::coro::Task<void>
-    ReadEntryToLocalFileAsync(std::string_view name,
-                              const std::string& path,
-                              bool use_async = true);
+    ReadEntryToLocalFileAsync(
+        std::string_view name,
+        const std::string& path,
+        bool use_async = true,
+        std::optional<uint64_t> sync_batch_bytes = std::nullopt);
     virtual folly::coro::Task<void>
     ReadEntriesToLocalFileAsync(const std::vector<std::string>& names,
                                 const std::string& path,
                                 bool use_async = true);
     virtual folly::coro::Task<std::vector<std::string>>
-    ReadEntriesToLocalDirAsync(const std::vector<std::string>& names,
-                               const std::string& directory,
-                               bool use_async = true);
+    ReadEntriesToLocalDirAsync(
+        const std::vector<std::string>& names,
+        const std::string& directory,
+        bool use_async = true,
+        std::optional<uint64_t> sync_batch_bytes = std::nullopt);
 
     // Opens the storage backing required by a disk-vector engine. Sources that
     // do not represent V1/V2 index directory artifacts reject this capability.
@@ -151,17 +156,21 @@ class V1RemoteSource final : public FileSource {
     folly::coro::Task<std::vector<uint8_t>>
     ReadEntryAsync(std::string_view name, bool use_async = true) override;
     folly::coro::Task<void>
-    ReadEntryToLocalFileAsync(std::string_view name,
-                              const std::string& path,
-                              bool use_async = true) override;
+    ReadEntryToLocalFileAsync(
+        std::string_view name,
+        const std::string& path,
+        bool use_async = true,
+        std::optional<uint64_t> sync_batch_bytes = std::nullopt) override;
     folly::coro::Task<void>
     ReadEntriesToLocalFileAsync(const std::vector<std::string>& names,
                                 const std::string& path,
                                 bool use_async = true) override;
     folly::coro::Task<std::vector<std::string>>
-    ReadEntriesToLocalDirAsync(const std::vector<std::string>& names,
-                               const std::string& directory,
-                               bool use_async = true) override;
+    ReadEntriesToLocalDirAsync(
+        const std::vector<std::string>& names,
+        const std::string& directory,
+        bool use_async = true,
+        std::optional<uint64_t> sync_batch_bytes = std::nullopt) override;
 
     struct LoadBytes {
         uint64_t payload{0};
