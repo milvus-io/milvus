@@ -711,6 +711,33 @@ TEST_F(SegmentResourceEstimatorTest,
     }
 }
 
+TEST_F(SegmentResourceEstimatorTest,
+       NumericGroupMatchIncludesHistoricalAliases) {
+    proto::cgo::BatchLoadResourceRequest request;
+    auto* input = AddFieldSegment(request, proto::schema::Int64, 4096);
+    auto* pk = input->mutable_schema()->mutable_fields(0);
+    pk->set_name("pk");
+    pk->set_is_primary_key(true);
+    input->mutable_fields(0)->set_fieldid(0);
+    input->mutable_fields(0)->add_child_fields(100);
+    auto* alias = input->add_fields();
+    alias->set_fieldid(100);
+    alias->add_child_fields(100);
+    alias->add_binlogs()->set_memory_size(1024);
+    auto schema = Schema::ParseFrom(input->schema());
+    auto layout = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope::FromLegacySchema(*schema));
+    proto::segcore::SegmentLoadInfo info;
+    SegmentLoadInfo target(info, layout);
+    LoadDiff diff;
+    diff.column_groups_to_load.emplace_back(0,
+                                            std::vector<FieldId>{FieldId(100)});
+    const auto result =
+        EstimateLoadDiffResources(request, target, diff, layout);
+    EXPECT_EQ(result.added_memory_bytes, 5120);
+    EXPECT_EQ(result.resources.max_memory_bytes, 10240);
+}
+
 TEST_F(SegmentResourceEstimatorTest, NegativeIndexSizeRejectedAtCBoundary) {
     proto::cgo::BatchLoadResourceRequest request;
     auto* input = AddFieldSegment(request, proto::schema::Int64, 0);
