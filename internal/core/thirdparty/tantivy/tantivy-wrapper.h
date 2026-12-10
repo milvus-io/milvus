@@ -3,6 +3,7 @@
 #include <sstream>
 #include <fmt/format.h>
 #include <set>
+#include <string_view>
 #include <iostream>
 #include <limits>
 #include <map>
@@ -988,11 +989,11 @@ struct TantivyIndexWrapper {
     }
 
     uint32_t
-    match_query(const std::string& query,
+    match_query(std::string_view query,
                 uintptr_t min_should_match,
                 void* bitset) {
         auto array = tantivy_match_query(
-            reader_, query.c_str(), min_should_match, bitset);
+            reader_, query.data(), query.size(), min_should_match, bitset);
         auto res = RustResultWrapper(array);
         AssertInfo(res.result_->success,
                    "TantivyIndexWrapper.match_query: {}",
@@ -1003,9 +1004,9 @@ struct TantivyIndexWrapper {
     }
 
     uint32_t
-    phrase_match_query(const std::string& query, uint32_t slop, void* bitset) {
-        auto array =
-            tantivy_phrase_match_query(reader_, query.c_str(), slop, bitset);
+    phrase_match_query(std::string_view query, uint32_t slop, void* bitset) {
+        auto array = tantivy_phrase_match_query(
+            reader_, query.data(), query.size(), slop, bitset);
         auto res = RustResultWrapper(array);
         AssertInfo(res.result_->success,
                    "TantivyIndexWrapper.phrase_match_query: {}",
@@ -1017,11 +1018,11 @@ struct TantivyIndexWrapper {
     }
 
     uint32_t
-    fuzzy_match_query(const std::string& query,
+    fuzzy_match_query(std::string_view query,
                       uint32_t max_edit_distance,
                       void* bitset) {
         auto array = tantivy_fuzzy_match_query(
-            reader_, query.c_str(), max_edit_distance, bitset);
+            reader_, query.data(), query.size(), max_edit_distance, bitset);
         auto res = RustResultWrapper(array);
         AssertInfo(res.result_->success,
                    "TantivyIndexWrapper.fuzzy_match_query: {}",

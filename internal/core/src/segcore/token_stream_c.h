@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
 
@@ -21,6 +22,7 @@ extern "C" {
 typedef void* CTokenStream;
 typedef struct CToken {
     const char* token;
+    size_t token_len;
     int64_t start_offset;
     int64_t end_offset;
     int64_t position;
@@ -31,13 +33,8 @@ void free_token_stream(CTokenStream);
 
 bool token_stream_advance(CTokenStream);
 
-// Note: returned string must be freed by the caller.
-const char* token_stream_get_token(CTokenStream);
-
-CToken token_stream_get_detailed_token(CTokenStream);
-
-void
-free_token(void* token);
+// Token text is borrowed until the stream advances or is freed.
+CToken token_stream_get_token_view(CTokenStream);
 
 #ifdef __cplusplus
 }
