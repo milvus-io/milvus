@@ -14,13 +14,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package snapshotio serializes Milvus snapshot metadata and per-segment
-// manifests used by external milvus-table refresh.
-package snapshotio
+// Package format serializes Milvus snapshot metadata and per-segment
+// manifests used by snapshot export, restore, and external milvus-table refresh.
+package format
 
 import (
 	"bytes"
 	"cmp"
+	"encoding/json"
 	"io"
 	"slices"
 	"strings"
@@ -161,6 +162,25 @@ func ValidateFormatVersion(version int) error {
 	return nil
 }
 
+// MarshalSnapshotMetadata serializes a snapshot metadata message using the
+// canonical snake_case protojson format expected by Milvus and external tools.
+func MarshalSnapshotMetadata(metadata *datapb.SnapshotMetadata) ([]byte, error) {
+	if metadata == nil {
+		return nil, merr.WrapErrServiceInternalMsg("snapshot metadata cannot be nil")
+	}
+	opts := protojson.MarshalOptions{
+		Multiline:       true,
+		Indent:          "  ",
+		UseProtoNames:   true,
+		EmitUnpopulated: false,
+	}
+	data, err := opts.Marshal(metadata)
+	if err != nil {
+		return nil, merr.WrapErrServiceInternalErr(err, "failed to marshal metadata JSON")
+	}
+	return data, nil
+}
+
 // ParseSnapshotMetadata deserializes a snapshot metadata JSON file.
 func ParseSnapshotMetadata(data []byte) (*datapb.SnapshotMetadata, error) {
 	metadata := &datapb.SnapshotMetadata{}
@@ -174,6 +194,17 @@ func ParseSnapshotMetadata(data []byte) (*datapb.SnapshotMetadata, error) {
 		return nil, merr.Wrap(err, "invalid snapshot metadata")
 	}
 	return metadata, nil
+}
+
+// HasManifestIndexSummaryFlag reports whether raw snapshot metadata JSON sets
+// the newer index_files_from_manifest flag whose native-manifest index
+// inventory cannot be resolved by Milvus 3.0 snapshot copy/restore paths.
+func HasManifestIndexSummaryFlag(data []byte) bool {
+	var flags struct {
+		Snake bool `json:"index_files_from_manifest"`
+		Camel bool `json:"indexFilesFromManifest"`
+	}
+	return json.Unmarshal(data, &flags) == nil && (flags.Snake || flags.Camel)
 }
 
 // ManifestEntry represents a single segment record in a snapshot manifest Avro file.
