@@ -122,6 +122,33 @@ class ThreadPool {
     template <typename F, typename... Args>
     auto
     Submit(F&& f, Args&&... args) -> std::future<decltype(f(args...))> {
+        return SubmitImpl<false>(std::forward<F>(f),
+                                 std::forward<Args>(args)...);
+    }
+
+    // Propagate executor submission errors to callers that track admission.
+    // An error can occur after enqueue, so the callable may already be running.
+    template <typename F, typename... Args>
+    auto
+    SubmitOrThrow(F&& f, Args&&... args) -> std::future<decltype(f(args...))> {
+        return SubmitImpl<true>(std::forward<F>(f),
+                                std::forward<Args>(args)...);
+    }
+
+    enum class SubmitPhase { kBeforeEnqueue, kAfterEnqueue };
+
+    // The caller keeps the hook alive until it is cleared on this thread.
+    using SubmitHook = std::function<void(SubmitPhase)>;
+
+    static void
+    SetSubmitHookForTest(const SubmitHook* hook) {
+        submit_hook_for_test_ = hook;
+    }
+
+ private:
+    template <bool PropagateError, typename F, typename... Args>
+    auto
+    SubmitImpl(F&& f, Args&&... args) -> std::future<decltype(f(args...))> {
         std::function<decltype(f(args...))()> func =
             std::bind(std::forward<F>(f), std::forward<Args>(args)...);
         auto task_ptr =
@@ -131,29 +158,54 @@ class ThreadPool {
 
         auto future = task_ptr->get_future();
 
-        std::unique_lock<std::mutex> lock(mutex_);
-        work_queue_.enqueue(std::move(wrap_func));
+        auto enqueue = [&] {
+            const auto* hook = submit_hook_for_test_;
+            if (hook) {
+                (*hook)(SubmitPhase::kBeforeEnqueue);
+            }
 
-        if (idle_threads_size_ > 0) {
-            condition_lock_.notify_one();
-        }
-        if (work_queue_.size() > static_cast<size_t>(idle_threads_size_) &&
-            current_threads_size_ < max_threads_size_.load()) {
-            // Dynamic increase thread number
-            try {
-                if (worker_spawn_hook_for_test_) {
-                    worker_spawn_hook_for_test_();
+            std::unique_lock<std::mutex> lock(mutex_);
+            work_queue_.enqueue(std::move(wrap_func));
+
+            if (idle_threads_size_ > 0) {
+                condition_lock_.notify_one();
+            }
+            if (work_queue_.size() > static_cast<size_t>(idle_threads_size_) &&
+                current_threads_size_ < max_threads_size_.load()) {
+                // Dynamic increase thread number
+                try {
+                    if (worker_spawn_hook_for_test_) {
+                        worker_spawn_hook_for_test_();
+                    }
+                    threads_.emplace_back(&ThreadPool::Worker, this);
+                    current_threads_size_++;
+                } catch (const std::exception& e) {
+                    LOG_WARN(
+                        "Failed to expand thread pool {}: {}", name_, e.what());
+                } catch (...) {
+                    LOG_WARN("Failed to expand thread pool {}", name_);
                 }
-                threads_.emplace_back(&ThreadPool::Worker, this);
-                current_threads_size_++;
+            }
+            lock.unlock();
+
+            if (hook) {
+                (*hook)(SubmitPhase::kAfterEnqueue);
+            }
+        };
+
+        if constexpr (PropagateError) {
+            enqueue();
+        } else {
+            try {
+                enqueue();
             } catch (const std::exception& e) {
-                LOG_WARN(
-                    "Failed to expand thread pool {}: {}", name_, e.what());
+                LOG_WARN("Failed to submit task to thread pool {}: {}",
+                         name_,
+                         e.what());
             } catch (...) {
-                LOG_WARN("Failed to expand thread pool {}", name_);
+                LOG_WARN("Failed to submit task to thread pool {}", name_);
             }
         }
-        lock.unlock();
 
         try {
             if (metric_submitted_) {
@@ -173,6 +225,7 @@ class ThreadPool {
         return future;
     }
 
+ public:
     void
     Worker();
 
@@ -246,6 +299,8 @@ class ThreadPool {
 
  private:
     friend class ThreadPoolTest_WorkerSpawnFailureDoesNotFailQueuedTask_Test;
+
+    inline static thread_local const SubmitHook* submit_hook_for_test_{nullptr};
 
     // Deterministic test seam for worker-spawn failure coverage.
     std::function<void()> worker_spawn_hook_for_test_;

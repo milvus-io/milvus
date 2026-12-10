@@ -342,13 +342,17 @@ class SegmentGrowingImpl : public SegmentGrowing {
         : mmap_descriptor_(storage::MmapManager::GetInstance()
                                .GetMmapChunkManager()
                                ->Register()),
+          resource_refund_guard_{segment_id, &tracked_resource_},
           segcore_config_(segcore_config),
           schema_(std::move(schema)),
           index_meta_(indexMeta),
           insert_record_(
               *schema_, segcore_config.get_chunk_rows(), mmap_descriptor_),
-          indexing_record_(
-              *schema_, index_meta_, segcore_config_, &insert_record_),
+          indexing_record_(*schema_,
+                           index_meta_,
+                           segcore_config_,
+                           &insert_record_,
+                           &chunk_mutex_),
           id_(segment_id),
           deleted_record_(
               &insert_record_,
@@ -370,21 +374,6 @@ class SegmentGrowingImpl : public SegmentGrowing {
             milvus::exec::SimpleGeometryCacheManager::Instance();
         cache_manager.RemoveSegmentCaches(segment_instance_uid(),
                                           get_segment_id());
-
-        // Original mmap cleanup logic
-        if (mmap_descriptor_ != nullptr) {
-            auto mcm =
-                storage::MmapManager::GetInstance().GetMmapChunkManager();
-            mcm->UnRegister(mmap_descriptor_);
-        }
-
-        // Refund any tracked resources before destruction
-        // No lock needed - destructor implies exclusive access
-        if (tracked_resource_.AnyGTZero()) {
-            Manager::GetInstance().RefundLoadedResource(
-                tracked_resource_,
-                fmt::format("growing_segment_{}_destructor", id_));
-        }
     }
 
     void
@@ -473,23 +462,21 @@ class SegmentGrowingImpl : public SegmentGrowing {
     }
 
     bool
-    HasRawData(int64_t field_id) const override {
-        //growing index hold raw data when
-        // 1. growing index enabled and it holds raw data
-        // 2. growing index disabled then raw data held by chunk
-        // 3. growing index enabled and it not holds raw data, then raw data held by chunk
-        if (indexing_record_.is_in(FieldId(field_id))) {
-            if (indexing_record_.HasRawData(FieldId(field_id))) {
-                // 1. growing index enabled and it holds raw data
-                return true;
-            } else {
-                // 3. growing index enabled and it not holds raw data, then raw data held by chunk
-                return insert_record_.get_data_base(FieldId(field_id))
-                           ->num_chunk() > 0;
-            }
-        }
-        // 2. growing index disabled then raw data held by chunk
-        return true;
+    HasRawData(int64_t field_id) const override;
+
+    // Test-only synchronization point on the calling thread, after the
+    // interim index was found unavailable and before inspecting raw chunks.
+    static void
+    SetBeforeRawChunkCheckHookForTest(std::function<void()> hook);
+
+    const storage::MmapChunkDescriptorPtr&
+    get_mmap_descriptor() const {
+        return mmap_descriptor_;
+    }
+
+    bool
+    CanReadRawVectorFromIndex(FieldId field_id) const {
+        return indexing_record_.HasRawData(field_id);
     }
 
     std::pair<std::vector<OffsetMap::OffsetType>, bool>
@@ -686,7 +673,28 @@ class SegmentGrowingImpl : public SegmentGrowing {
         int64_t row_limit);
 
  private:
+    struct ResourceRefundGuard {
+        int64_t segment_id;
+        ResourceUsage* resource;
+
+        ~ResourceRefundGuard() {
+            if (resource != nullptr && resource->AnyGTZero()) {
+                Manager::GetInstance().RefundLoadedResource(
+                    *resource,
+                    fmt::format("growing_segment_{}_destructor", segment_id));
+            }
+        }
+    };
+
+    // Keep mmap_descriptor_ first so it is destroyed last. Its custom deleter
+    // unregisters the segment's mmap blocks only after indexing_record_ has
+    // joined any async build and insert_record_ has released all chunk objects.
     storage::MmapChunkDescriptorPtr mmap_descriptor_ = nullptr;
+    // Tracked resource usage for refund-then-charge pattern; refunded only
+    // after indexing_record_ joins in-flight builds and insert_record_ frees
+    // raw chunks.
+    ResourceUsage tracked_resource_{};
+    ResourceRefundGuard resource_refund_guard_;
     SegcoreConfig segcore_config_;
     SchemaPtr schema_;
     IndexMetaPtr index_meta_;
@@ -714,9 +722,6 @@ class SegmentGrowingImpl : public SegmentGrowing {
 
     std::unordered_set<FieldId> struct_representative_fields_;
 
-    // Tracked resource usage for refund-then-charge pattern
-    // This stores the last estimated resource usage that was charged to the cache manager
-    ResourceUsage tracked_resource_{};
     // Mutex to protect tracked_resource_ updates (refund-then-charge must be atomic)
     mutable std::mutex resource_tracking_mutex_;
 };
