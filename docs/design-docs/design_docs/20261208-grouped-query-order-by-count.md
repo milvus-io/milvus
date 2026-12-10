@@ -30,19 +30,19 @@ Send the following JSON to `POST /v2/vectordb/entities/query` to return the twen
 
 This request returns the two group keys. Adding `"count(*)"` to `outputFields` also returns the count. Explicit sort keys take precedence in declaration order. The existing group-key tie breaker appends unused grouping keys in declaration order, ascending with nulls last. At a fixed read timestamp, ties therefore yield stable page boundaries. A group with a null key counts all of its qualifying rows.
 
-For a latency dashboard, a client can give the projected average a name and use a hidden count to break ties:
+A latency dashboard can rank services by average latency and break ties using the number of non-null measurements.
 
 ```json
 {
   "collectionName": "logs",
   "groupByFields": ["service"],
-  "outputFields": ["service", "avg(latency_ms) AS mean_latency"],
-  "orderByFields": ["mean_latency:desc:nulls_last", "count(latency_ms):desc"],
+  "outputFields": ["service", "avg(latency_ms)"],
+  "orderByFields": ["avg(latency_ms):desc:nulls_last", "count(latency_ms):desc"],
   "limit": 20
 }
 ```
 
-The response contains `service` and `mean_latency`. A null latency contributes to `count(*)` and is excluded from `count(latency_ms)`. The sort uses the finalized metric's type and validity, including an undefined sample variance for a group with a single non-null measurement. A caller can order by the aggregate expression directly or reference its projected alias. Alias names are case-sensitive identifiers and must be unique. An alias that shadows a declared collection field is rejected. The supported expressions follow the scalar Query aggregate types and input-field rules.
+The response contains `service` and `avg(latency_ms)`. A null latency contributes to `count(*)` and is excluded from `count(latency_ms)`. The sort uses the finalized metric's type and validity, including an undefined sample variance for a group with a single non-null measurement. The supported expressions follow the scalar Query aggregate types and input-field rules.
 
 To paginate, supply `offset` together with `limit`, following the existing Query API. The Proxy reads `offset` only when it receives a limit. Omitting both requests every group when `proxy.http.queryDefaultLimit` is unset (the default). A deployment that configures a positive HTTP default applies that page size to REST requests that omit `limit`.
 
@@ -58,7 +58,7 @@ option := milvusclient.NewQueryOption("logs").
 
 ## Design details
 
-The Proxy binds each grouped sort specification to a grouping key or a logical aggregate output. A projected alias resolves to the aggregate it names. The planner includes unprojected sort aggregates in the physical request and keeps a separate mapping for the client projection. Bind by both aggregate function and input column so that `sum(latency_ms)`, `count(latency_ms)`, and `avg(latency_ms)` can coexist.
+The Proxy binds each grouped sort specification to a grouping key or a logical aggregate output. The planner includes unprojected sort aggregates in the physical request and keeps a separate mapping for the client projection. Bind by both aggregate function and input column so that `sum(latency_ms)`, `count(latency_ms)`, and `avg(latency_ms)` can coexist.
 
 Consider two shards and a request for the largest group:
 
@@ -78,7 +78,7 @@ Apply the sort keys in request order, then apply offset and limit once. Return t
 
 - Distribute the A/B/C example across segments and shards. Verify that descending order with limit one returns B with count 10. Ascending order returns A before C under the default key tie breaker.
 - Compare paginated results and the all-groups result against a reference computed from the input rows. Repeat with a projected and an unprojected count and assert identical group order and the exact requested response columns. Cover two grouping keys, null keys, explicit secondary sort direction, tied counts, an empty match, and a projection containing other aggregates.
-- Check a nullable input whose field count ranks groups differently from the row count. Check unequal shard weights, null final metrics, and direct, aliased, and unprojected metric ordering.
+- Check a nullable input whose field count ranks groups differently from the row count. Check unequal shard weights, null final metrics, and ordering by projected and unprojected metrics.
 - Exercise each supported grouped Query reduction path. Verify that a group-count or output-size limit yields an error and that existing key-only ordering and its limit validation retain their behavior.
 
 ## References
