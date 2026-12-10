@@ -203,6 +203,50 @@ TEST_F(SegmentResourceEstimatorTest, TextDiffChargesNewReaderAndElementBitmap) {
     }
 }
 
+TEST_F(SegmentResourceEstimatorTest, TextBuildSharesGroupPayloadOnly) {
+    for (bool mixed_mmap : {false, true}) {
+        proto::cgo::BatchLoadResourceRequest request;
+        auto* input = AddFieldSegment(request, proto::schema::Int64, 1000);
+        auto* pk = input->mutable_schema()->mutable_fields(0);
+        pk->set_name("pk");
+        pk->set_is_primary_key(true);
+        auto* group = input->add_fields();
+        group->add_binlogs()->set_memory_size(1000);
+        LoadDiff diff;
+        for (int64_t id : {101, 102}) {
+            auto* field = input->mutable_schema()->add_fields();
+            field->set_fieldid(id);
+            field->set_name("text_" + std::to_string(id));
+            field->set_data_type(proto::schema::VarChar);
+            auto* length = field->add_type_params();
+            length->set_key("max_length");
+            length->set_value("200");
+            auto* mmap = field->add_type_params();
+            mmap->set_key("mmap.enabled");
+            mmap->set_value(mixed_mmap && id == 102 ? "true" : "false");
+            group->add_child_fields(id);
+            diff.text_indexes_to_create.insert(FieldId(id));
+        }
+        auto schema = Schema::ParseFrom(input->schema());
+        auto layout = std::make_shared<const SealedFieldLayout>(
+            schema, LoadScope::FromLegacySchema(*schema));
+        proto::segcore::SegmentLoadInfo info;
+        info.set_num_of_rows(100);
+        SegmentLoadInfo target(info, layout);
+        auto estimate =
+            EstimateLoadDiffResources(request, target, diff, layout);
+        const auto resident = 2 * (index::kScalarIndexFixedResidentBytes + 16u);
+        EXPECT_EQ(estimate.added_memory_bytes,
+                  resident + (mixed_mmap ? 1400 : 1800));
+        EXPECT_EQ(estimate.added_disk_bytes, mixed_mmap ? 1400 : 0);
+        diff.fields_to_fill_default.push_back(FieldId(102));
+        estimate = EstimateLoadDiffResources(request, target, diff, layout);
+        EXPECT_EQ(estimate.added_memory_bytes,
+                  resident + (mixed_mmap ? 1400 : 1800));
+        EXPECT_EQ(estimate.added_disk_bytes, mixed_mmap ? 400 : 0);
+    }
+}
+
 TEST_F(SegmentResourceEstimatorTest,
        TextDiffReservesLocalBuildFromRetainedColumn) {
     proto::cgo::BatchLoadResourceRequest request;

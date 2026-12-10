@@ -195,8 +195,11 @@ EstimateTextIndexActions(const proto::cgo::SegmentLoadResources& input,
 
     // Reopen can build from a retained column. Use the supplied field or
     // group metadata even if this plan has no raw-data load for that field.
-    std::unordered_map<FieldId, uint64_t> source_bytes;
-    source_bytes.reserve(diff.text_indexes_to_create.size());
+    std::unordered_map<
+        FieldId,
+        std::vector<std::pair<const proto::segcore::FieldBinlog*, uint64_t>>>
+        sources;
+    sources.reserve(diff.text_indexes_to_create.size());
     for (const auto& group : input.fields()) {
         uint64_t bytes = 0;
         for (const auto& log : group.binlogs()) {
@@ -207,8 +210,7 @@ EstimateTextIndexActions(const proto::cgo::SegmentLoadResources& input,
         }
         const auto add_source = [&](FieldId id) {
             if (diff.text_indexes_to_create.contains(id)) {
-                auto& total = source_bytes[id];
-                total = SaturatingAdd(total, bytes);
+                sources[id].emplace_back(&group, bytes);
             }
         };
         if (group.child_fields().empty()) {
@@ -222,6 +224,7 @@ EstimateTextIndexActions(const proto::cgo::SegmentLoadResources& input,
 
     const auto& mmap_config =
         storage::MmapManager::GetInstance().GetMmapConfig();
+    std::unordered_set<const proto::segcore::FieldBinlog*> charged[2];
     for (const auto id : diff.text_indexes_to_create) {
         const auto& field = fields[id];
         const auto docs = static_cast<uint64_t>(TextDocumentCount(field, rows));
@@ -229,24 +232,35 @@ EstimateTextIndexActions(const proto::cgo::SegmentLoadResources& input,
             std::find(diff.fields_to_fill_default.begin(),
                       diff.fields_to_fill_default.end(),
                       id) != diff.fields_to_fill_default.end();
-        const auto source = source_bytes.find(id);
-        const auto payload =
-            defaulted
-                ? (field.has_default_value()
-                       ? SaturatingMultiply(
-                             docs, field.default_value()->string_data().size())
-                       : 0)
-            : source != source_bytes.end() && source->second > 0
-                ? source->second
-                : SaturatingMultiply(docs, field.get_sizeof());
-        // There are no artifact sizes before construction. Use source bytes
-        // plus a per-document allowance as a proxy for the new index payload.
-        const auto artifact_bytes = ExpandTextBytes(
-            SaturatingAdd(payload, SaturatingMultiply(docs, sizeof(uint32_t))),
-            expansion);
         const auto [has_mmap, mmap] = fields.MmapEnabled(id);
         const bool file_backed =
             has_mmap ? mmap : mmap_config.GetScalarIndexEnableMmap();
+        uint64_t payload = 0;
+        bool has_source = false;
+        if (!defaulted) {
+            if (const auto source = sources.find(id); source != sources.end()) {
+                for (const auto& [group, bytes] : source->second) {
+                    has_source |= bytes > 0;
+                    // A group size covers all its fields, once per storage mode.
+                    if (charged[file_backed].insert(group).second) {
+                        payload = SaturatingAdd(payload, bytes);
+                    }
+                }
+            }
+        }
+        if (defaulted) {
+            payload =
+                field.has_default_value()
+                    ? SaturatingMultiply(
+                          docs, field.default_value()->string_data().size())
+                    : 0;
+        } else if (!has_source) {
+            payload = SaturatingMultiply(docs, field.get_sizeof());
+        }
+        // Keep document and reader overhead per index, even for shared sources.
+        const auto artifact_bytes = ExpandTextBytes(
+            SaturatingAdd(payload, SaturatingMultiply(docs, sizeof(uint32_t))),
+            expansion);
         const auto bitmap_bytes = ((docs + 63) / 64) * sizeof(uint64_t);
         LoadResourceRequest cost{};
         cost.final_memory_cost =
