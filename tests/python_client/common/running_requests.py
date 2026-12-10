@@ -29,28 +29,30 @@ TOPK = 10
 
 
 @contextmanager
-def _drop_after_use(app, collection):
+def _drop_after_use(app, collection, *, timeout):
     """Keep the original failure visible if an unavailable server also prevents cleanup."""
     try:
         yield
     except BaseException:
         try:
-            app.drop_collection(collection, timeout=30)
+            app.drop_collection(collection, timeout=timeout)
         except Exception:
             test_log.warning("Collection cleanup also failed: %s", collection, exc_info=True)
         raise
     else:
-        app.drop_collection(collection, timeout=30)
+        app.drop_collection(collection, timeout=timeout)
 
 
 @contextmanager
-def search_collection(app, collection, *, fields=("vector",), index_type="FLAT", rows=ROWS, on_insert=None):
+def search_collection(
+    app, collection, *, fields=("vector",), index_type="FLAT", rows=ROWS, on_insert=None, drop_timeout=30
+):
     with ExitStack() as resources:
         schema = app.create_schema(auto_id=False, enable_dynamic_field=False)
         schema.add_field("id", DataType.INT64, is_primary=True)
         for field in fields:
             schema.add_field(field, DataType.FLOAT_VECTOR, dim=DIM)
-        resources.enter_context(_drop_after_use(app, collection))
+        resources.enter_context(_drop_after_use(app, collection, timeout=drop_timeout))
         app.create_collection(collection, schema=schema, consistency_level="Strong", timeout=120)
         generator = np.random.default_rng(1113)
         for start in range(0, rows, 5000):

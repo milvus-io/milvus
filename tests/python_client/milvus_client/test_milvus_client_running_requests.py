@@ -504,7 +504,12 @@ class TestRunningRequestsClientExit:
                 rpc_durations.append(monotonic() - started)
 
         rows = 150_000 if exit_kind == "deadline" else 30_000
-        with search_collection(operator, collection, rows=rows) as vectors, monkeypatch.context() as patch:
+        # The larger deadline workload can take longer to drop on distributed CI.
+        drop_timeout = 120 if exit_kind == "deadline" else 30
+        with (
+            search_collection(operator, collection, rows=rows, drop_timeout=drop_timeout) as vectors,
+            monkeypatch.context() as patch,
+        ):
             patch.setattr(handler._stub, "Search", capture)
             with ThreadPoolExecutor(max_workers=1) as pool:
                 search = pool.submit(search_for_management, app, collection, vectors, expr, client_request_id=trace_id)
