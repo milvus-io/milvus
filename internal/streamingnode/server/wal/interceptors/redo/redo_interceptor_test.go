@@ -104,7 +104,7 @@ func TestRedoInterceptorWaitUntilGrowingSegmentReadyReturnsUnrecoverableForDropp
 }
 
 func TestRedoInterceptorWaitRequiredRetriesOutsideAppend(t *testing.T) {
-	interceptor := &redoAppendInterceptor{gracefulStop: make(chan struct{})}
+	interceptor := &redoAppendInterceptor{writerDone: make(chan struct{})}
 	defer interceptor.Close()
 
 	suspended := 0
@@ -147,7 +147,7 @@ func TestRedoInterceptorWaitRequiredRespectsCallerCancelAndGracefulClose(t *test
 		MustBuildMutable()
 
 	t.Run("caller canceled", func(t *testing.T) {
-		interceptor := &redoAppendInterceptor{gracefulStop: make(chan struct{})}
+		interceptor := &redoAppendInterceptor{writerDone: make(chan struct{})}
 		defer interceptor.Close()
 
 		callerCtx, cancel := context.WithCancel(context.Background())
@@ -175,8 +175,9 @@ func TestRedoInterceptorWaitRequiredRespectsCallerCancelAndGracefulClose(t *test
 		require.ErrorIs(t, <-done, context.Canceled)
 	})
 
-	t.Run("graceful close", func(t *testing.T) {
-		interceptor := &redoAppendInterceptor{gracefulStop: make(chan struct{})}
+	t.Run("writer stopped", func(t *testing.T) {
+		writerDone := make(chan struct{})
+		interceptor := &redoAppendInterceptor{writerDone: writerDone}
 		defer interceptor.Close()
 
 		started := make(chan struct{})
@@ -194,14 +195,14 @@ func TestRedoInterceptorWaitRequiredRespectsCallerCancelAndGracefulClose(t *test
 			done <- err
 		}()
 		<-started
-		interceptor.GracefulClose()
+		close(writerDone)
 		err := <-done
 		require.Error(t, err)
 		require.True(t, status.AsStreamingError(err).IsOnShutdown())
 	})
 
 	t.Run("caller canceled even when Wait returns nil", func(t *testing.T) {
-		interceptor := &redoAppendInterceptor{gracefulStop: make(chan struct{})}
+		interceptor := &redoAppendInterceptor{writerDone: make(chan struct{})}
 		defer interceptor.Close()
 
 		callerCtx, cancel := context.WithCancel(context.Background())
@@ -220,8 +221,9 @@ func TestRedoInterceptorWaitRequiredRespectsCallerCancelAndGracefulClose(t *test
 		require.Equal(t, 1, attempts)
 	})
 
-	t.Run("graceful close even when Wait returns nil", func(t *testing.T) {
-		interceptor := &redoAppendInterceptor{gracefulStop: make(chan struct{})}
+	t.Run("writer stopped even when Wait returns nil", func(t *testing.T) {
+		writerDone := make(chan struct{})
+		interceptor := &redoAppendInterceptor{writerDone: writerDone}
 		defer interceptor.Close()
 
 		attempts := 0
@@ -229,7 +231,7 @@ func TestRedoInterceptorWaitRequiredRespectsCallerCancelAndGracefulClose(t *test
 			attempts++
 			return nil, &WaitRequiredError{
 				Wait: func(context.Context) error {
-					interceptor.GracefulClose()
+					close(writerDone)
 					return nil
 				},
 			}
@@ -237,5 +239,25 @@ func TestRedoInterceptorWaitRequiredRespectsCallerCancelAndGracefulClose(t *test
 		require.Error(t, err)
 		require.True(t, status.AsStreamingError(err).IsOnShutdown())
 		require.Equal(t, 1, attempts)
+	})
+
+	t.Run("writer already stopped before wait", func(t *testing.T) {
+		writerDone := make(chan struct{})
+		close(writerDone)
+		interceptor := &redoAppendInterceptor{writerDone: writerDone}
+		defer interceptor.Close()
+
+		waited := false
+		_, err := interceptor.DoAppend(context.Background(), msg, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+			return nil, &WaitRequiredError{
+				Wait: func(context.Context) error {
+					waited = true
+					return nil
+				},
+			}
+		})
+		require.Error(t, err)
+		require.True(t, status.AsStreamingError(err).IsOnShutdown())
+		require.False(t, waited)
 	})
 }
