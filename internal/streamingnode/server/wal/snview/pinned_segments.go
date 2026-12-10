@@ -54,12 +54,12 @@ func (h *SNQueryViewHandler) OpenScope(ctx context.Context, scope viewquery.Read
 	return &viewquery.OpenedReadScope{
 		Release: lease.Release,
 		Pin: func(ctx context.Context, _ *viewpb.SegmentSelection) (*sqscheduler.PinnedSegments, error) {
-			return pinGrowing(ctx, scope, lease.Meta.GetCollectionId(), runtime, partitions)
+			return h.pinGrowing(ctx, scope, lease.Meta.GetCollectionId(), runtime, partitions)
 		},
 	}, nil
 }
 
-func pinGrowing(ctx context.Context, scope viewquery.ReadScope, collectionID int64, runtime QueryRuntime, partitions []int64) (*sqscheduler.PinnedSegments, error) {
+func (h *SNQueryViewHandler) pinGrowing(ctx context.Context, scope viewquery.ReadScope, collectionID int64, runtime QueryRuntime, partitions []int64) (*sqscheduler.PinnedSegments, error) {
 	channel := scope.ShardID.VChannel
 	timer := queryHandles.Begin()
 	handles, err := runtime.AcquireGrowingSegmentHandles(ctx, scope.Version.DataVersion, partitions)
@@ -91,6 +91,9 @@ func pinGrowing(ctx context.Context, scope viewquery.ReadScope, collectionID int
 		if pinned, ok := handle.(BorrowableGrowingSegmentHandle); ok {
 			selected[i].ReadIdentity = pinned.SearchIdentity()
 		}
+	}
+	if scope.RetainHitLocations {
+		return sqscheduler.NewSearchHitReadSet(collection, querypb.DataScope_Streaming, scope.MVCC.GetGrowingTimetick(), channel, selected, handles, &h.hitPins), nil
 	}
 	return sqscheduler.NewPinnedSegments(collection, querypb.DataScope_Streaming, scope.MVCC.GetGrowingTimetick(), channel, selected, release), nil
 }

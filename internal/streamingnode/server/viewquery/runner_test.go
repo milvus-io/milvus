@@ -21,6 +21,8 @@ import (
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/sqscheduler"
+	"github.com/milvus-io/milvus/internal/views/viewquery/hitpin"
+	"github.com/milvus-io/milvus/internal/views/viewquery/viewquerytest"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -57,8 +59,13 @@ func TestSearchTaskRunnerUsesDirectExecutionPath(t *testing.T) {
 
 func TestScheduledGrowingSearchAppliesBoostScorers(t *testing.T) {
 	paramtable.Init()
+	initcore.InitTraceConfig(paramtable.Get())
 	initcore.InitExecExpressionFunctionFactory()
-	require.NoError(t, initcore.InitLocalChunkManager(t.TempDir()))
+	storagePath := &paramtable.Get().LocalStorageCfg.Path
+	previousPath := storagePath.GetValue()
+	t.Cleanup(func() { paramtable.Get().Save(storagePath.Key, previousPath) })
+	require.NoError(t, paramtable.Get().Save(storagePath.Key, t.TempDir()))
+	require.NoError(t, initcore.InitLocalChunkManager(storagePath.GetValue()))
 	require.NoError(t, initcore.InitMmapManager(paramtable.Get(), 1))
 	require.NoError(t, initcore.InitTieredStorage(paramtable.Get()))
 	schema := mock_segcore.GenTestCollectionSchema("sn_boost", schemapb.DataType_Int64, false)
@@ -91,12 +98,40 @@ func TestScheduledGrowingSearchAppliesBoostScorers(t *testing.T) {
 	plan.ScoreOption = &planpb.ScoreOption{BoostMode: planpb.BoostMode_BoostModeSum}
 	req.Req.SerializedExprPlan, err = proto.Marshal(plan)
 	require.NoError(t, err)
-	boosted, err := search()
+	pool := sqscheduler.NewSQScheduler(715, metrics.StreamingNodeSQScheduler)
+	defer pool.Close()
+	var store hitpin.Store
+	defer store.Close()
+	coll, segs, err := buildGrowingSearchTaskInputs(collection, []segcore.CSegment{segment}, req)
+	require.NoError(t, err)
+	handle := nativeGrowingHandle{fakeGrowingSegmentHandle: fakeGrowingSegmentHandle{id: 1}, collection: collection, segment: segment}
+	reads := sqscheduler.NewSearchHitReadSet(coll, req.Scope, req.Req.MvccTimestamp, "v1", []sqscheduler.PinnedSegment{{Segment: segs[0]}}, []nativeGrowingHandle{handle}, &store)
+	boosted, err := viewquerytest.Search(t.Context(), pool, reads, req, &viewpb.QueryPlanMVCC{GrowingTimetick: req.Req.MvccTimestamp})
 	require.NoError(t, err)
 	baseData, boostedData := &schemapb.SearchResultData{}, &schemapb.SearchResultData{}
 	require.NoError(t, proto.Unmarshal(base.GetSlicedBlob(), baseData))
 	require.NoError(t, proto.Unmarshal(boosted.GetSlicedBlob(), boostedData))
 	require.NotEmpty(t, baseData.Scores)
+	require.Nil(t, base.HitLocations)
+	require.NotEmpty(t, boosted.HitLocations.GetPinToken())
+	require.Len(t, boosted.HitLocations.SegmentOffsets, len(boostedData.Scores))
+	var pks []int64
+	for _, field := range collection.Schema().GetFields() {
+		if field.IsPrimaryKey {
+			for _, values := range insert.FieldsData {
+				if values.FieldId == field.FieldID {
+					pks = values.GetScalars().GetLongData().GetData()
+				}
+			}
+		}
+	}
+	require.NotEmpty(t, pks)
+	for i, off := range boosted.HitLocations.SegmentOffsets {
+		require.Equal(t, segment.ID(), boosted.HitLocations.SegmentIds[i])
+		require.GreaterOrEqual(t, off, int64(0))
+		require.Less(t, off, int64(len(pks)))
+		require.Equal(t, boostedData.GetIds().GetIntId().Data[i], pks[off])
+	}
 	require.True(t, proto.Equal(baseData.GetIds(), boostedData.GetIds()))
 	require.Len(t, boostedData.Scores, len(baseData.Scores))
 	for i, score := range baseData.Scores {

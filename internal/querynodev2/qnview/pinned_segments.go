@@ -42,12 +42,12 @@ func (h *QNQueryViewHandler) OpenScope(ctx context.Context, scope viewquery.Read
 		Local:   optimizer.LocalSegmentScope{Key: key, Partitions: view.GetPartitions()},
 		Release: lease.Release,
 		Pin: func(ctx context.Context, selection *viewpb.SegmentSelection) (*sqscheduler.PinnedSegments, error) {
-			return h.pinSealed(ctx, key, qviews.FilterSelectedSegments(view, selection), ts)
+			return h.pinSealed(ctx, key, qviews.FilterSelectedSegments(view, selection), ts, scope.RetainHitLocations)
 		},
 	}, nil
 }
 
-func (h *QNQueryViewHandler) pinSealed(ctx context.Context, key qviews.QueryViewKey, view *viewpb.QueryViewOfQueryNode, ts uint64) (*sqscheduler.PinnedSegments, error) {
+func (h *QNQueryViewHandler) pinSealed(ctx context.Context, key qviews.QueryViewKey, view *viewpb.QueryViewOfQueryNode, ts uint64, retain bool) (*sqscheduler.PinnedSegments, error) {
 	timer := queryHandles.Begin()
 	handles, err := h.segMgr.AcquireSealedSegmentHandles(ctx, key, view, ts)
 	timer.End(err)
@@ -74,6 +74,9 @@ func (h *QNQueryViewHandler) pinSealed(ctx context.Context, key qviews.QueryView
 		if id := SearchReadIdentity(handle); id != (SegmentReadIdentity{}) {
 			selected[i].ReadIdentity = id
 		}
+	}
+	if retain {
+		return sqscheduler.NewSearchHitReadSet(collection, querypb.DataScope_Historical, ts, key.ShardID.VChannel, selected, handles, &h.hitPins), nil
 	}
 	return sqscheduler.NewPinnedSegments(collection, querypb.DataScope_Historical, ts, key.ShardID.VChannel, selected, release), nil
 }
