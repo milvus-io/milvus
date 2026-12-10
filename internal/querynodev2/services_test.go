@@ -1557,6 +1557,28 @@ func (suite *ServiceSuite) TestSearchSegments_Failed() {
 	suite.Equal(commonpb.ErrorCode_UnexpectedError, rsp.GetStatus().GetErrorCode())
 }
 
+// A request with no DML channels must return an error status instead of
+// panicking, since a panic in a gRPC handler terminates the QueryNode. The
+// collection is loaded so that the request cannot return early for an
+// unrelated reason (collection not loaded).
+func (suite *ServiceSuite) TestSearchSegments_EmptyDmlChannels() {
+	ctx := context.Background()
+	suite.TestWatchDmChannelsInt64()
+
+	for _, req := range []*querypb.SearchRequest{
+		{DmlChannels: nil},
+		{DmlChannels: []string{}, Req: &internalpb.SearchRequest{CollectionID: suite.collectionID}},
+	} {
+		var rsp *internalpb.SearchResults
+		var err error
+		suite.NotPanics(func() {
+			rsp, err = suite.node.SearchSegments(ctx, req)
+		})
+		suite.NoError(err)
+		suite.Equal(merr.Code(merr.ErrServiceInternal), rsp.GetStatus().GetCode())
+	}
+}
+
 func (suite *ServiceSuite) TestSearchSegments_Normal() {
 	ctx := context.Background()
 	// pre
@@ -2219,6 +2241,40 @@ func (suite *ServiceSuite) TestQuerySegments_LegacyCount() {
 	expected := suite.countOf(querySegments(false))
 	suite.Require().Positive(expected)
 	suite.Equal(expected, suite.countOf(querySegments(true)))
+}
+
+// A request with no DML channels and no inner Req must return an error status
+// on the stream instead of panicking.
+func (suite *ServiceSuite) TestQueryStreamSegments_EmptyDmlChannels() {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	suite.TestWatchDmChannelsInt64()
+
+	req := &querypb.QueryRequest{}
+
+	client := streamrpc.NewLocalQueryClient(ctx)
+	server := client.CreateServer()
+
+	go func() {
+		var err error
+		suite.NotPanics(func() {
+			err = suite.node.QueryStreamSegments(req, server)
+		})
+		suite.NoError(err)
+		server.FinishSend(err)
+	}()
+
+	gotError := false
+	for {
+		result, err := client.Recv()
+		if err == io.EOF {
+			break
+		}
+		suite.NoError(err)
+		suite.Equal(merr.Code(merr.ErrServiceInternal), result.GetStatus().GetCode())
+		gotError = true
+	}
+	suite.True(gotError)
 }
 
 func (suite *ServiceSuite) TestQueryStreamSegments_Normal() {

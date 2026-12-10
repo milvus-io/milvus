@@ -762,6 +762,15 @@ func (node *QueryNode) GetSegmentInfo(ctx context.Context, in *querypb.GetSegmen
 // If req.FilterOnly is true, only executes filter and returns valid count per segment (Stage 1 of two-stage search).
 // If req.FilterOnly is false, performs normal vector search and returns search results.
 func (node *QueryNode) SearchSegments(ctx context.Context, req *querypb.SearchRequest) (*internalpb.SearchResults, error) {
+	// Reject before any [0] access: here and in SearchTask.MergeWith. A panic in
+	// a gRPC handler or the scheduler terminates the QueryNode process.
+	if len(req.GetDmlChannels()) == 0 {
+		// internal protocol assertion: the delegator always targets one
+		// channel per worker request, so a violation is a Milvus bug
+		err := merr.WrapErrServiceInternalMsg("no channel in search segments request, wrong code")
+		mlog.Warn(ctx, "got search segments request without channel", mlog.Err(err))
+		return &internalpb.SearchResults{Status: merr.Status(err)}, nil
+	}
 	channel := req.GetDmlChannels()[0]
 	log := mlog.With(
 		mlog.Int64("msgID", req.GetReq().GetBase().GetMsgID()),
@@ -1230,10 +1239,20 @@ func (node *QueryNode) QueryStream(req *querypb.QueryRequest, srv querypb.QueryN
 
 func (node *QueryNode) QueryStreamSegments(req *querypb.QueryRequest, srv querypb.QueryNode_QueryStreamSegmentsServer) error {
 	ctx := srv.Context()
-	msgID := req.Req.Base.GetMsgID()
+	msgID := req.GetReq().GetBase().GetMsgID()
 	traceID := trace.SpanFromContext(ctx).SpanContext().TraceID()
-	channel := req.GetDmlChannels()[0]
 	concurrentSrv := streamrpc.NewConcurrentQueryStreamServer(srv)
+	// Reject before any [0] access. A panic in a gRPC handler terminates the
+	// QueryNode process.
+	if len(req.GetDmlChannels()) == 0 {
+		// internal protocol assertion: the delegator always targets one
+		// channel per worker request, so a violation is a Milvus bug
+		err := merr.WrapErrServiceInternalMsg("no channel in query stream segments request, wrong code")
+		mlog.Warn(ctx, "got query stream segments request without channel", mlog.Err(err))
+		concurrentSrv.Send(&internalpb.RetrieveResults{Status: merr.Status(err)})
+		return nil
+	}
+	channel := req.GetDmlChannels()[0]
 
 	queryLabel := req.GetReq().GetQueryLabel()
 	if queryLabel == "" {
