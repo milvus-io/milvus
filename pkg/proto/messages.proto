@@ -995,6 +995,7 @@ message BroadcastHeader {
     // Retained for decoding historical WAL and for older consumers.
     bool ack_sync_up = 4 [deprecated = true];
     BroadcastAckMode ack_mode = 5;
+    int64 data_view_collection_id = 6; // Opt-in for per-shard local DataView pins.
 }
 
 // ReplicateHeader is the header of replicate message.
