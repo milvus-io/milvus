@@ -688,21 +688,19 @@ func TestAppendPrepareLoadParamsOverride(t *testing.T) {
 }
 
 func TestAppendPrepareLoadParamsCloudPrecedence(t *testing.T) {
-	t.Run("auto index load configuration", func(t *testing.T) {
+	t.Run("auto index load configuration without knowhere override", func(t *testing.T) {
 		var params paramtable.ComponentParam
 		params.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true)))
 		params.Save(params.AutoIndexConfig.Enable.Key, "true")
-		params.Save(params.KnowhereConfig.IndexParam.KeyPrefix+"GPU_CAGRA.load.adapt_for_cpu", "true")
 		for _, test := range []struct {
 			name     string
 			prepare  string
 			load     string
 			expected string
 		}{
-			{name: "load overrides prepare and Knowhere", prepare: `{"adapt_for_cpu":"true"}`, load: `{"adapt_for_cpu":"false"}`, expected: "false"},
-			{name: "prepare overrides Knowhere", prepare: `{"adapt_for_cpu":"false"}`, load: `{}`, expected: "false"},
+			{name: "load overrides prepare", prepare: `{"adapt_for_cpu":"true"}`, load: `{"adapt_for_cpu":"false"}`, expected: "false"},
+			{name: "prepare overrides stored", prepare: `{"adapt_for_cpu":"false"}`, load: `{}`, expected: "false"},
 			{name: "cloud enables CPU load", prepare: `{}`, load: `{"adapt_for_cpu":"true"}`, expected: "true"},
-			{name: "Knowhere fallback", prepare: `{}`, load: `{}`, expected: "true"},
 		} {
 			t.Run(test.name, func(t *testing.T) {
 				params.Save(params.AutoIndexConfig.PrepareParams.Key, test.prepare)
@@ -719,24 +717,110 @@ func TestAppendPrepareLoadParamsCloudPrecedence(t *testing.T) {
 		}
 	})
 
-	t.Run("load settings override stored parameters", func(t *testing.T) {
+	t.Run("knowhere overrides load settings and keeps unset autoindex params", func(t *testing.T) {
 		var params paramtable.ComponentParam
 		params.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true)))
 		params.Save(params.AutoIndexConfig.Enable.Key, "true")
-		params.Save(params.AutoIndexConfig.PrepareParams.Key, `{"cloud_key":"prepare"}`)
+		params.Save(params.AutoIndexConfig.PrepareParams.Key, `{"cloud_key":"prepare","autoindex_only_key":"prepare_only"}`)
 		params.Save(params.AutoIndexConfig.LoadAdaptParams.Key, `{"cloud_key":"load"}`)
 		prefix := params.KnowhereConfig.IndexParam.KeyPrefix + "HNSW.load."
-		params.Save(prefix+"cloud_key", "default")
-		params.Save(prefix+"explicit_key", "default")
-		params.Save(prefix+"missing_key", "default")
+		params.Save(prefix+"cloud_key", "knowhere_override")
+		params.Save(prefix+"explicit_key", "knowhere_override")
+		params.Save(prefix+"missing_key", "knowhere_override")
 		indexParams := map[string]string{
 			common.IndexTypeKey: "HNSW",
 			"cloud_key":         "index",
 			"explicit_key":      "index",
 		}
 		assert.NoError(t, AppendPrepareLoadParams(&params, indexParams))
-		assert.Equal(t, "load", indexParams["cloud_key"])
-		assert.Equal(t, "default", indexParams["explicit_key"])
-		assert.Equal(t, "default", indexParams["missing_key"])
+		assert.Equal(t, "knowhere_override", indexParams["cloud_key"])
+		assert.Equal(t, "prepare_only", indexParams["autoindex_only_key"])
+		assert.Equal(t, "knowhere_override", indexParams["explicit_key"])
+		assert.Equal(t, "knowhere_override", indexParams["missing_key"])
+	})
+
+	t.Run("AppendPrepareLoadParams respects knowhere.enable=false", func(t *testing.T) {
+		var params paramtable.ComponentParam
+		params.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true)))
+		params.Save(params.AutoIndexConfig.Enable.Key, "true")
+		params.Save(params.AutoIndexConfig.PrepareParams.Key, `{"cloud_key":"prepare"}`)
+		params.Save(params.AutoIndexConfig.LoadAdaptParams.Key, `{}`)
+		params.Save(params.KnowhereConfig.Enable.Key, "false")
+		params.Save(params.KnowhereConfig.IndexParam.KeyPrefix+"HNSW.load.cloud_key", "knowhere_override")
+		indexParams := map[string]string{common.IndexTypeKey: "HNSW"}
+		assert.NoError(t, AppendPrepareLoadParams(&params, indexParams))
+		assert.Equal(t, "prepare", indexParams["cloud_key"])
+	})
+
+	t.Run("AppendPrepareLoadParams ignores load-stage index_type and override_index_type", func(t *testing.T) {
+		var params paramtable.ComponentParam
+		params.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true)))
+		params.Save(params.AutoIndexConfig.Enable.Key, "true")
+		params.Save(params.AutoIndexConfig.PrepareParams.Key, `{"index_type":"DISKANN"}`)
+		params.Save(params.AutoIndexConfig.LoadAdaptParams.Key, `{}`)
+		params.Save(params.KnowhereConfig.Enable.Key, "true")
+		params.Save(params.KnowhereConfig.IndexParam.KeyPrefix+"HNSW.load.override_index_type", "DISKANN")
+		params.Save(params.KnowhereConfig.IndexParam.KeyPrefix+"HNSW.load.ef", "64")
+		indexParams := map[string]string{common.IndexTypeKey: "HNSW"}
+		assert.NoError(t, AppendPrepareLoadParams(&params, indexParams))
+		assert.Equal(t, "HNSW", indexParams[common.IndexTypeKey])
+		assert.Equal(t, "64", indexParams["ef"])
+		assert.NotContains(t, indexParams, paramtable.OverrideIndexTypeKey)
+	})
+
+	t.Run("FillMissingDiskIndexParams preserves knowhere overrides while filling missing ratios", func(t *testing.T) {
+		var params paramtable.ComponentParam
+		params.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true)))
+		params.Save(params.AutoIndexConfig.Enable.Key, "true")
+		params.Save(params.AutoIndexConfig.IndexParams.Key, `{"index_type":"DISKANN","max_degree":"56","search_list_size":"100"}`)
+		params.Save(params.AutoIndexConfig.ExtraParams.Key, `{"build_ratio":"{\"pq_code_budget_gb\":0.125,\"num_threads\":1}","prepare_ratio":"{\"search_cache_budget_gb\":0.1,\"num_threads\":8}"}`)
+		indexParams := map[string]string{
+			common.IndexTypeKey:       "DISKANN",
+			MaxDegreeKey:              "96",
+			SearchCacheBudgetRatioKey: "0.25",
+		}
+		assert.NoError(t, FillMissingDiskIndexParams(&params, indexParams))
+		assert.Equal(t, "96", indexParams[MaxDegreeKey])
+		assert.Equal(t, "0.25", indexParams[SearchCacheBudgetRatioKey])
+		assert.Equal(t, "100", indexParams[SearchListSizeKey])
+		assert.Equal(t, "0.125000", indexParams[PQCodeBudgetRatioKey])
+		assert.Equal(t, "1.000000", indexParams[NumBuildThreadRatioKey])
+	})
+
+	t.Run("FillMissingDiskIndexParams falls back to CommonCfg when AutoIndex config is non-DiskANN", func(t *testing.T) {
+		var params paramtable.ComponentParam
+		params.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true)))
+		params.Save(params.AutoIndexConfig.Enable.Key, "true")
+		params.Save(params.AutoIndexConfig.IndexParams.Key, `{"index_type":"HNSW","M":"16","efConstruction":"200"}`)
+		params.Save(params.AutoIndexConfig.ExtraParams.Key, `{}`)
+		indexParams := map[string]string{
+			common.IndexTypeKey: "DISKANN",
+			MaxDegreeKey:        "72",
+		}
+		assert.NoError(t, FillMissingDiskIndexParams(&params, indexParams))
+		assert.Equal(t, "72", indexParams[MaxDegreeKey])
+		assert.Equal(t, params.CommonCfg.SearchListSize.GetValue(), indexParams[SearchListSizeKey])
+		assert.Equal(t, params.CommonCfg.PQCodeBudgetGBRatio.GetValue(), indexParams[PQCodeBudgetRatioKey])
+		assert.Equal(t, params.CommonCfg.BuildNumThreadsRatio.GetValue(), indexParams[NumBuildThreadRatioKey])
+		assert.Equal(t, params.CommonCfg.SearchCacheBudgetGBRatio.GetValue(), indexParams[SearchCacheBudgetRatioKey])
+	})
+
+	t.Run("FillMissingDiskIndexBuildParams fills missing DiskANN keys without overwriting explicit values", func(t *testing.T) {
+		var params paramtable.ComponentParam
+		params.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true)))
+		params.Save(params.AutoIndexConfig.Enable.Key, "true")
+		params.Save(params.AutoIndexConfig.IndexParams.Key, `{"index_type":"HNSW","M":"16"}`)
+		params.Save(params.AutoIndexConfig.ExtraParams.Key, `{}`)
+		input := []*commonpb.KeyValuePair{
+			{Key: common.IndexTypeKey, Value: "DISKANN"},
+			{Key: SearchCacheBudgetRatioKey, Value: "0.35"},
+		}
+		updated, err := FillMissingDiskIndexBuildParams(&params, input)
+		assert.NoError(t, err)
+		assert.Equal(t, "0.35", GetIndexParams(updated, SearchCacheBudgetRatioKey))
+		assert.Equal(t, params.CommonCfg.MaxDegree.GetValue(), GetIndexParams(updated, MaxDegreeKey))
+		assert.Equal(t, params.CommonCfg.SearchListSize.GetValue(), GetIndexParams(updated, SearchListSizeKey))
+		assert.Equal(t, params.CommonCfg.PQCodeBudgetGBRatio.GetValue(), GetIndexParams(updated, PQCodeBudgetRatioKey))
+		assert.Equal(t, params.CommonCfg.BuildNumThreadsRatio.GetValue(), GetIndexParams(updated, NumBuildThreadRatioKey))
 	})
 }
