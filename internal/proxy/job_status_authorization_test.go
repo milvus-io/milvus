@@ -18,6 +18,7 @@ package proxy
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/bytedance/mockey"
@@ -56,6 +57,7 @@ type statusAuthzCoordinator struct {
 	restoreJobs     map[int64]*datapb.RestoreSnapshotInfo
 	refreshJobs     []*datapb.ExternalCollectionRefreshJob
 	compactions     map[int64]*milvuspb.GetCompactionPlansResponse
+	planLookups     int
 	segments        map[int64]*datapb.SegmentInfo
 	segmentRequests [][]int64
 }
@@ -80,7 +82,8 @@ type statusAuthzGrant struct {
 }
 
 // grant replaces the grants of metadata_reader. An empty db and collection
-// grant the privilege globally.
+// grant the privilege globally; "*" and "*" grant it on every collection of
+// every database.
 func (c *statusAuthzCoordinator) grant(t *testing.T, grants ...statusAuthzGrant) {
 	c.policies = nil
 	for _, g := range grants {
@@ -205,6 +208,7 @@ func (c *statusAuthzCoordinator) GetCompactionState(_ context.Context, req *milv
 }
 
 func (c *statusAuthzCoordinator) GetCompactionStateWithPlans(_ context.Context, req *milvuspb.GetCompactionPlansRequest, _ ...grpc.CallOption) (*milvuspb.GetCompactionPlansResponse, error) {
+	c.planLookups++
 	if req.GetCollectionId() == 0 {
 		return c.compactionPlans(req.GetCompactionID()), nil
 	}
@@ -281,6 +285,8 @@ func TestRestoreSnapshotStateAuthorization(t *testing.T) {
 		8: {JobId: 8, SnapshotName: "imported", CollectionId: 50, External: true, State: datapb.RestoreSnapshotState_RestoreSnapshotCompleted},
 		// Reported by a coordinator that predates the source identity.
 		9: {JobId: 9, SnapshotName: "nightly", CollectionId: 50, State: datapb.RestoreSnapshotState_RestoreSnapshotCompleted},
+		// Restored from tenant_b.records into a collection dropped since.
+		10: {JobId: 10, SnapshotName: "nightly", CollectionId: 70, SourceCollectionId: 41, State: datapb.RestoreSnapshotState_RestoreSnapshotFailed},
 	}
 	node := newStatusAuthzProxy(t, coord)
 	get := func(user string, jobID int64) *milvuspb.GetRestoreSnapshotStateResponse {
@@ -300,11 +306,13 @@ func TestRestoreSnapshotStateAuthorization(t *testing.T) {
 			{"same_name_other_database", "reader", []statusAuthzGrant{{"tenant_a", "records", restore}, {"tenant_a", "restored", restore}}},
 			{"other_privilege", "reader", []statusAuthzGrant{{"tenant_b", "records", commonpb.ObjectPrivilege_PrivilegeQuery}}},
 			{"source_grant_on_external_job", "reader", []statusAuthzGrant{{"tenant_b", "records", restore}}},
+			{"database_wide", "reader", []statusAuthzGrant{{"tenant_a", "*", restore}}},
+			{"all_collections_other_privilege", "reader", []statusAuthzGrant{{"*", "*", commonpb.ObjectPrivilege_PrivilegeQuery}}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				coord.grant(t, tc.grants...)
 				missing := get(tc.user, 404)
-				jobs := []int64{7, 8, 9}
+				jobs := []int64{7, 8, 9, 10}
 				if tc.name == "source_grant_on_external_job" {
 					jobs = []int64{8, 9}
 				}
@@ -323,27 +331,37 @@ func TestRestoreSnapshotStateAuthorization(t *testing.T) {
 			name    string
 			grants  []statusAuthzGrant
 			allowed []int64
+			// whether the caller may see the target collection's database and name
+			targetVisible bool
 		}{
 			// RestoreSnapshot itself is authorized on the source collection.
-			{"source", []statusAuthzGrant{{"tenant_b", "records", restore}}, []int64{7}},
-			{"target", []statusAuthzGrant{{"tenant_b", "restored", restore}}, []int64{7, 8, 9}},
-			{"collection_admin_group", builtinGroup("tenant_b", "records", util.CollectionAdminPrivileges), []int64{7}},
-			{"external_restore", []statusAuthzGrant{{"", "", commonpb.ObjectPrivilege_PrivilegeRestoreExternalSnapshot}}, []int64{8}},
+			{"source", []statusAuthzGrant{{"tenant_b", "records", restore}}, []int64{7, 10}, false},
+			{"target", []statusAuthzGrant{{"tenant_b", "restored", restore}}, []int64{7, 8, 9}, true},
+			{"collection_admin_group", builtinGroup("tenant_b", "records", util.CollectionAdminPrivileges), []int64{7, 10}, false},
+			{"external_restore", []statusAuthzGrant{{"", "", commonpb.ObjectPrivilege_PrivilegeRestoreExternalSnapshot}}, []int64{8}, false},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				coord.grant(t, tc.grants...)
-				for _, jobID := range []int64{7, 8, 9} {
+				for _, jobID := range []int64{7, 8, 9, 10} {
 					resp := get("reader", jobID)
 					allowed := false
 					for _, id := range tc.allowed {
 						allowed = allowed || id == jobID
 					}
-					if allowed {
-						require.NoError(t, merr.Error(resp.GetStatus()), "job %d", jobID)
-						assert.Equal(t, jobID, resp.GetInfo().GetJobId())
-						assert.Equal(t, "restored", resp.GetInfo().GetCollectionName())
-					} else {
+					if !allowed {
 						assert.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrPrivilegeNotPermitted, "job %d", jobID)
+						continue
+					}
+					require.NoError(t, merr.Error(resp.GetStatus()), "job %d", jobID)
+					info := resp.GetInfo()
+					assert.Equal(t, jobID, info.GetJobId())
+					assert.Equal(t, coord.restoreJobs[jobID].GetState().String(), info.GetState().String(), "job %d", jobID)
+					if tc.targetVisible {
+						assert.Equal(t, "tenant_b", info.GetDbName(), "job %d", jobID)
+						assert.Equal(t, "restored", info.GetCollectionName(), "job %d", jobID)
+					} else {
+						assert.Empty(t, info.GetDbName(), "job %d", jobID)
+						assert.Empty(t, info.GetCollectionName(), "job %d", jobID)
 					}
 				}
 			})
@@ -351,12 +369,23 @@ func TestRestoreSnapshotStateAuthorization(t *testing.T) {
 	})
 
 	t.Run("unrestricted_callers", func(t *testing.T) {
-		coord.grant(t)
-		for _, user := range []string{util.UserRoot, "operator"} {
-			resp := get(user, 8)
-			require.NoError(t, merr.Error(resp.GetStatus()), user)
-			assert.Equal(t, int64(8), resp.GetInfo().GetJobId())
+		// The built-in admin role and a RestoreSnapshot grant on every
+		// collection see every job, including one whose target was dropped.
+		check := func(user string) {
+			for _, jobID := range []int64{7, 8, 9, 10} {
+				resp := get(user, jobID)
+				require.NoError(t, merr.Error(resp.GetStatus()), "%s: job %d", user, jobID)
+				assert.Equal(t, jobID, resp.GetInfo().GetJobId())
+			}
+			assert.Equal(t, "restored", get(user, 8).GetInfo().GetCollectionName(), user)
+			// Such a caller learns nothing from absence and keeps DataCoord's error.
+			assert.ErrorIs(t, merr.Error(get(user, 404).GetStatus()), merr.ErrImportSysFailed, user)
 		}
+		coord.grant(t)
+		check(util.UserRoot)
+		check("operator")
+		coord.grant(t, statusAuthzGrant{"*", "*", restore})
+		check("reader")
 		disableAuthorizationForTest(t)
 		resp := get("no_roles", 7)
 		require.NoError(t, merr.Error(resp.GetStatus()))
@@ -432,15 +461,47 @@ func TestRefreshExternalCollectionJobAuthorization(t *testing.T) {
 		assert.ErrorIs(t, merr.Error(list("reader", "tenant_b", "records").GetStatus()), merr.ErrPrivilegeNotPermitted)
 	})
 
+	t.Run("dropped_collection", func(t *testing.T) {
+		// Only a RefreshExternalCollection grant on every collection reaches
+		// a job whose collection was dropped; a database-wide one does not.
+		missing := progress("reader", 404)
+		for _, tc := range []struct {
+			name    string
+			grants  []statusAuthzGrant
+			visible []int64
+		}{
+			{"all_collections", []statusAuthzGrant{{"*", "*", refresh}}, []int64{11, 12, 13}},
+			// A legacy All grant is not the instance-wide grant, as for
+			// import jobs.
+			{"all_collections_legacy_all", []statusAuthzGrant{{"*", "*", commonpb.ObjectPrivilege_PrivilegeAll}}, nil},
+			{"database_wide", []statusAuthzGrant{{"tenant_b", "*", refresh}}, []int64{11}},
+			{"all_collections_other_privilege", []statusAuthzGrant{{"*", "*", commonpb.ObjectPrivilege_PrivilegeQuery}}, nil},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				coord.grant(t, tc.grants...)
+				assert.Equal(t, tc.visible, jobIDs(list("reader", "tenant_a", "")))
+				for _, jobID := range []int64{11, 12, 13} {
+					got := progress("reader", jobID)
+					if slices.Contains(tc.visible, jobID) {
+						require.NoError(t, merr.Error(got.GetStatus()), "job %d", jobID)
+						assert.Equal(t, jobID, got.GetJobInfo().GetJobId())
+					} else {
+						assert.True(t, proto.Equal(got, missing), "job %d", jobID)
+					}
+				}
+			})
+		}
+	})
+
 	t.Run("unrestricted_callers", func(t *testing.T) {
 		coord.grant(t)
-		assert.Equal(t, []int64{11, 12, 13}, jobIDs(list(util.UserRoot, "tenant_a", "")))
-		// The admin role holds every privilege on every existing collection; a
-		// job whose collection was dropped has none left to authorize it.
-		assert.Equal(t, []int64{11, 12}, jobIDs(list("operator", "tenant_a", "")))
 		for _, user := range []string{util.UserRoot, "operator"} {
-			require.NoError(t, merr.Error(progress(user, 12).GetStatus()), user)
+			assert.Equal(t, []int64{11, 12, 13}, jobIDs(list(user, "tenant_a", "")), user)
+			require.NoError(t, merr.Error(progress(user, 13).GetStatus()), user)
+			assert.ErrorIs(t, merr.Error(progress(user, 404).GetStatus()), merr.ErrParameterInvalid, user)
 		}
+		coord.grant(t, statusAuthzGrant{"*", "*", refresh})
+		assert.ErrorIs(t, merr.Error(progress("reader", 404).GetStatus()), merr.ErrParameterInvalid)
 		disableAuthorizationForTest(t)
 		assert.Equal(t, []int64{11, 12, 13}, jobIDs(list("no_roles", "tenant_a", "")))
 		assert.ErrorIs(t, merr.Error(progress("no_roles", 404).GetStatus()), merr.ErrParameterInvalid,
@@ -459,6 +520,10 @@ func TestCompactionStateAuthorization(t *testing.T) {
 		// A manual compaction of tenant_c.other.
 		6: {Status: merr.Success(), State: commonpb.CompactionState_Completed, MergeInfos: []*milvuspb.CompactionMergeInfo{
 			{PlanId: 601, TriggerId: 6, CollectionId: 60, Sources: []int64{9}, FailureReason: "tenant_c detail", State: commonpb.CompactionTaskState_CompactionTaskStateFailed},
+		}},
+		// A compaction of a collection dropped since.
+		7: {Status: merr.Success(), State: commonpb.CompactionState_Completed, MergeInfos: []*milvuspb.CompactionMergeInfo{
+			{PlanId: 701, TriggerId: 7, CollectionId: 70, Sources: []int64{11}, State: commonpb.CompactionTaskState_CompactionTaskStateCompleted},
 		}},
 		// A manual rewrite whose tasks are not generated yet, and -1, which a
 		// manual compaction that planned nothing returns.
@@ -484,10 +549,12 @@ func TestCompactionStateAuthorization(t *testing.T) {
 			grants []statusAuthzGrant
 			hidden []int64
 		}{
-			{"no_roles", nil, []int64{5, 6}},
-			{"reader", []statusAuthzGrant{{"tenant_a", "records", compact}}, []int64{5, 6}},
-			{"reader", []statusAuthzGrant{{"tenant_b", "records", commonpb.ObjectPrivilege_PrivilegeQuery}}, []int64{5, 6}},
-			{"reader", []statusAuthzGrant{{"tenant_b", "records", compact}}, []int64{6}},
+			{"no_roles", nil, []int64{5, 6, 7}},
+			{"reader", []statusAuthzGrant{{"tenant_a", "records", compact}}, []int64{5, 6, 7}},
+			{"reader", []statusAuthzGrant{{"tenant_b", "records", commonpb.ObjectPrivilege_PrivilegeQuery}}, []int64{5, 6, 7}},
+			{"reader", []statusAuthzGrant{{"tenant_b", "records", compact}}, []int64{6, 7}},
+			{"reader", []statusAuthzGrant{{"tenant_b", "*", compact}}, []int64{6, 7}},
+			{"reader", []statusAuthzGrant{{"*", "*", commonpb.ObjectPrivilege_PrivilegeQuery}}, []int64{5, 6, 7}},
 		} {
 			coord.grant(t, tc.grants...)
 			unknownState := state(tc.user, 404)
@@ -538,13 +605,29 @@ func TestCompactionStateAuthorization(t *testing.T) {
 	})
 
 	t.Run("unrestricted_callers", func(t *testing.T) {
-		coord.grant(t)
-		for _, user := range []string{util.UserRoot, "operator"} {
-			assert.Len(t, plans(user, &milvuspb.GetCompactionPlansRequest{CompactionID: 6}).GetMergeInfos(), 1, user)
+		// The built-in admin role and a Compaction grant on every collection
+		// see every compaction, including one of a dropped collection, and
+		// GetCompactionState needs no task lookup for them.
+		check := func(user string) {
+			for _, id := range []int64{6, 7} {
+				assert.Len(t, plans(user, &milvuspb.GetCompactionPlansRequest{CompactionID: id}).GetMergeInfos(), 1, "%s: compaction %d", user, id)
+				before := coord.planLookups
+				assert.Equal(t, int64(1), state(user, id).GetCompletedPlanNo(), "%s: compaction %d", user, id)
+				assert.Equal(t, before, coord.planLookups, "%s: compaction %d", user, id)
+			}
 		}
+		coord.grant(t)
+		check(util.UserRoot)
+		check("operator")
+		coord.grant(t, statusAuthzGrant{"*", "*", compact})
+		check("reader")
+		// Anyone else needs the lookup.
+		coord.grant(t, statusAuthzGrant{"tenant_c", "other", compact})
+		before := coord.planLookups
+		assert.Equal(t, int64(1), state("reader", 6).GetCompletedPlanNo())
+		assert.Equal(t, before+1, coord.planLookups)
 		disableAuthorizationForTest(t)
-		assert.Equal(t, int64(1), state("no_roles", 6).GetCompletedPlanNo())
-		assert.Len(t, plans("no_roles", &milvuspb.GetCompactionPlansRequest{CompactionID: 6}).GetMergeInfos(), 1)
+		check("no_roles")
 	})
 
 	t.Run("unknown_owner_fails_closed", func(t *testing.T) {
@@ -618,9 +701,19 @@ func TestSegmentsInfoAuthorization(t *testing.T) {
 	resp = get(util.UserRoot, 1001, 1002, 1003)
 	require.NoError(t, merr.Error(resp.GetStatus()))
 	assert.Len(t, resp.GetSegmentInfos(), 3)
-	resp = get("operator", 1001, 1002)
+	// The built-in admin role and a GetStatistics grant on every collection
+	// read every segment, including one of a dropped collection.
+	resp = get("operator", 1001, 1002, 1003)
 	require.NoError(t, merr.Error(resp.GetStatus()))
-	assert.Len(t, resp.GetSegmentInfos(), 2)
-	assert.ErrorIs(t, merr.Error(get("operator", 1003).GetStatus()), merr.ErrSegmentNotFound,
-		"a segment whose collection was dropped has no collection left to authorize it")
+	assert.Len(t, resp.GetSegmentInfos(), 3)
+	coord.grant(t, statusAuthzGrant{"*", "*", commonpb.ObjectPrivilege_PrivilegeGetStatistics})
+	resp = get("reader", 1001, 1002, 1003)
+	require.NoError(t, merr.Error(resp.GetStatus()))
+	assert.Len(t, resp.GetSegmentInfos(), 3)
+
+	// A database-wide grant reads the segments of existing collections only.
+	coord.grant(t, statusAuthzGrant{"tenant_b", "*", commonpb.ObjectPrivilege_PrivilegeGetStatistics})
+	want = asMissing("reader", []int64{1002, 1003}, 1001, 1003)
+	coord.segments = segments
+	assert.True(t, proto.Equal(get("reader", 1001, 1003), want))
 }

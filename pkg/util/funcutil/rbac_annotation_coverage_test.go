@@ -56,8 +56,8 @@ var rbacAnnotationAllowlist = map[protoreflect.Name]string{
 	"ClientHeartbeat": "authenticated telemetry heartbeat and command polling",
 	// DeleteClientCommand is root-only in the proxy handler until proto carries a telemetry privilege.
 	"DeleteClientCommand": "root-only telemetry command deletion",
-	// DescribePrewarmTask only polls the state of an asynchronous prewarm job.
-	"DescribePrewarmTask": "async prewarm status polling",
+	// DescribePrewarmTask uses the unimplemented gRPC handler. Revisit authorization when implementing it.
+	"DescribePrewarmTask": "unimplemented endpoint with no object access",
 	// DescribeSegmentIndexData is an unimplemented feder endpoint that returns service-unavailable.
 	"DescribeSegmentIndexData": "unimplemented feder endpoint",
 	// Dummy is a legacy test/debug shim; query-mode dispatch is explicitly rejected.
