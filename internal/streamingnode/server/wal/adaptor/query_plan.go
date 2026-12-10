@@ -155,7 +155,9 @@ func (w *walAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQueryP
 	leaseTimer := planLease.Begin()
 	var lease *snview.QueryViewLease
 	if req.GetStatisticsRequest() != nil {
-		lease, err = views.AcquireUpViewForPlanning(ctx, shardID, nil, req.GetBypassHandoff())
+		// Statistics sums physical segment row counts, which layout-only
+		// compaction can change within a handoff window. Always use the latest View.
+		lease, err = views.AcquireUpViewForPlanning(ctx, shardID, nil, true)
 	} else {
 		lease, err = views.AcquireUpViewForPlanning(ctx, shardID, &schemaVersion, req.GetBypassHandoff() || requestIgnoresGrowing(req))
 	}

@@ -81,18 +81,26 @@ func (s *snShardView) startHandoffLocked(version qviews.QueryViewVersion, target
 		return
 	}
 	now := time.Now()
+	started := now
 	if source.handoff != nil && source.handoff.targetWeight(now) < 1 {
 		// Replace an in-progress target, retaining its source when still eligible.
-		// The new target starts a fresh window; never stack traffic distributions.
+		// Carry the original start time so repeated replacements cannot keep the
+		// source alive past one handoff window; never stack traffic distributions.
 		previousVersion := source.handoff.source
 		previousSource := s.views[previousVersion]
+		previousStarted := source.handoff.started
 		source.handoff = nil
 		metrics.QVHandoffWindows.WithLabelValues("superseded").Inc()
 		if previousVersion.DataVersion.GTE(minDV) && previousSource != nil && previousSource.servingView != nil && !previousSource.leaseDisabled && previousSource.sm.State() == qviews.QueryViewStateUp {
 			source = previousSource
+			started = previousStarted
 		}
 	}
-	target.handoff = &linearHandoff{source: source.View.QueryViewKey().QueryViewVersion, started: now, duration: duration, initial: initial}
+	handoff := &linearHandoff{source: source.View.QueryViewKey().QueryViewVersion, started: started, duration: duration, initial: initial}
+	if handoff.targetWeight(now) >= 1 {
+		return
+	}
+	target.handoff = handoff
 	metrics.QVHandoffWindows.WithLabelValues("started").Inc()
 	mlog.Info(s.ctx, "query view handoff started", mlog.String("shard", s.shardID.String()), mlog.String("source", target.handoff.source.String()), mlog.String("target", version.String()), mlog.Duration("duration", duration), mlog.Float64("initialRatio", initial))
 }

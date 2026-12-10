@@ -49,10 +49,11 @@ func TestQueryPlanForwardsHandoffRetryAndExactSchema(t *testing.T) {
 			unavailable := viewerror.NewViewNotFound("not ready")
 			patch := mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForPlanning).To(func(_ *snview.SNQueryViewHandler, _ context.Context, shard qviews.ShardID, schema *int32, actualBypass bool) (*snview.QueryViewLease, error) {
 				require.Equal(t, qviews.FromProtoShardID(req.ShardId), shard)
-				require.Equal(t, bypass, actualBypass)
 				if req.GetStatisticsRequest() != nil {
 					require.Nil(t, schema)
+					require.True(t, actualBypass, "statistics always bypasses linear handoff")
 				} else {
+					require.Equal(t, bypass, actualBypass)
 					require.NotNil(t, schema)
 					require.EqualValues(t, 7, *schema)
 				}

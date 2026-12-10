@@ -116,7 +116,7 @@ ending a handoff need not change the directory. These retries retain the existin
 of a whole-Proxy retry,
 `GetQueryPlanRequest.bypass_handoff` selects the newest eligible View, preserving
 exact schema, greatest already-Up LoadInfoVersion and MVCC constraints.
-Sealed-only requests also bypass linear handoff, including hybrid searches with
+Statistics and sealed-only requests also bypass linear handoff, including hybrid searches with
 a non-skipped sealed-only subrequest. During recovery a serving View may still
 be selected while a newer one recovers if it meets the generation’s handoff
 lower bound. The handoff window remains active for other queries. Older SNs

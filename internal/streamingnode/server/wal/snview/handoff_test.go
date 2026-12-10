@@ -288,18 +288,17 @@ func TestLinearHandoffReplacesTargetAndRetainsSource(t *testing.T) {
 	patch := mockey.Mock(rand.Float64).To(func() float64 { return random }).Build()
 	defer patch.UnPatch()
 	for _, version := range []int64{3, 4, 5} {
-		previous.handoff.started = time.Now().Add(-15 * time.Second)
-		before := time.Now()
+		originalStarted := time.Now().Add(-15 * time.Second)
+		previous.handoff.started = originalStarted
 		target := addHandoffView(t, h, version, schema, load)
 		require.Nil(t, previous.handoff, "superseded target cannot keep an active window")
 		require.NotNil(t, target.handoff)
 		require.Equal(t, versionA, target.handoff.source)
-		require.False(t, target.handoff.started.Before(before))
-		require.InDelta(t, .1, target.handoff.targetWeight(target.handoff.started), 1e-12)
+		require.Equal(t, originalStarted, target.handoff.started, "supersession must carry the original start time to bound source lifetime")
 		for _, sample := range []struct {
 			random float64
 			want   int64
-		}{{.5, 1}, {0, version}} {
+		}{{.9, 1}, {0, version}} {
 			random = sample.random
 			planned, err := h.AcquireUpViewAtSchema(t.Context(), shard.shardID, schema)
 			require.NoError(t, err)
@@ -311,6 +310,13 @@ func TestLinearHandoffReplacesTargetAndRetainsSource(t *testing.T) {
 		explicit.Release()
 		previous = target
 	}
+	// If the handoff duration is shortened so the carried start time already
+	// elapsed, the next replacement ends handoff immediately.
+	previous.handoff.started = time.Now().Add(-15 * time.Second)
+	require.NoError(t, paramtable.Get().Save("queryView.handoffPolicy.linear.duration", "10s"))
+	ended := addHandoffView(t, h, 6, schema, load)
+	require.Nil(t, previous.handoff)
+	require.Nil(t, ended.handoff)
 }
 
 func TestLinearHandoffReplacesUnavailableSource(t *testing.T) {
