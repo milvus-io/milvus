@@ -24,7 +24,9 @@
 #include "index/Families.h"
 #include "index/Meta.h"
 #include "index/contracts/Registry.h"
+#include "index/contracts/query/INullReader.h"
 #include "index/contracts/query/IPatternMatchReader.h"
+#include "index/scalar/fmindex/FmIndexBuilder.h"
 #include "index/test_utils/ArtifactTestUtils.h"
 #include "index/test_utils/ScalarTestData.h"
 
@@ -64,6 +66,69 @@ TEST(FmIndexBuilderTest, RejectsInvalidNumericParametersWithInputCode) {
                 StringBuilder::Instance().Create(families::kFmIndex, params));
         });
     }
+}
+
+TEST(FmIndexBuilderTest, ConstructorRejectsInvalidNumericParameters) {
+    for (const auto params : {FmIndexBuildParams{.sa_sample_rate = 3},
+                              FmIndexBuildParams{.sa_sample_rate = 257},
+                              FmIndexBuildParams{.block_bytes = 24},
+                              FmIndexBuildParams{.block_bytes = 256}}) {
+        ExpectSegcoreError(ErrorCode::InvalidParameter,
+                           [&] { static_cast<void>(FmIndexBuilder(params)); });
+    }
+}
+
+TEST(FmIndexBuilderTest, NonNullableRejectsNullInLaterBatch) {
+    ScalarTestData<std::string_view> data({"", "invalid"});
+    data.batch_sizes = {1, 1};
+    data.validity.reset(1);
+    const ScalarTestInput<std::string_view> input(data);
+    FmIndexBuilder builder({});
+    ExpectSegcoreError(ErrorCode::DataFormatBroken,
+                       [&] { std::move(builder).Build(input.View()); });
+}
+
+TEST(FmIndexBuilderTest, TextArtifactOwnsMultiBatchInputAfterBuild) {
+    BackendCatalog catalog;
+    catalog.Add<std::string_view>({.name = "FmIndexText",
+                                   .family = families::kFmIndex,
+                                   .nullable = true,
+                                   .field_type = DataType::TEXT,
+                                   .value_type = DataType::TEXT});
+    const auto& backend = catalog.Get<std::string_view>("FmIndexText");
+    auto artifact = [&] {
+        ScalarTestData<std::string_view> data({"",
+                                               "ignored",
+                                               std::string(64, 'a') + "雪",
+                                               std::string("x\0y", 3)});
+        data.batch_sizes = {1, 0, 3};
+        data.validity.reset(1);
+        const ScalarTestInput<std::string_view> input(data);
+        return backend.Build(input.View());
+    }();
+    const auto persisted = SerializeV3(*artifact);
+    artifact.reset();
+    const auto reader = OpenV3(backend, persisted, {.row_count = 4});
+    ASSERT_NE(reader, nullptr);
+    EXPECT_EQ(reader->ValueType(), DataType::TEXT);
+    const auto* nulls = dynamic_cast<const INullReader*>(reader.get());
+    ASSERT_NE(nulls, nullptr);
+    const auto bitmap = nulls->IsNull();
+    ASSERT_EQ(bitmap.size(), 4);
+    EXPECT_EQ(bitmap.count(), 1);
+    EXPECT_TRUE(bitmap[1]);
+    const auto* pattern =
+        dynamic_cast<const IPatternMatchReader*>(reader.get());
+    ASSERT_NE(pattern, nullptr);
+    const auto utf8 = pattern->PatternMatch("雪", PatternOp::PostfixMatch);
+    ASSERT_EQ(utf8.size(), 4);
+    EXPECT_EQ(utf8.count(), 1);
+    EXPECT_TRUE(utf8[2]);
+    const auto binary = pattern->PatternMatch(std::string_view("\0y", 2),
+                                              PatternOp::InnerMatch);
+    ASSERT_EQ(binary.size(), 4);
+    EXPECT_EQ(binary.count(), 1);
+    EXPECT_TRUE(binary[3]);
 }
 
 TEST(FmIndexBuilderTest, AcceptsBoundariesAndLeadingPlusThenBuilds) {

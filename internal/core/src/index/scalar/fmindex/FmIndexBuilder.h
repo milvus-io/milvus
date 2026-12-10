@@ -16,21 +16,16 @@
 
 #pragma once
 
-#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <vector>
 
 #include "common/Types.h"
 #include "index/ParamUtils.h"
 #include "index/contracts/build/IArtifactBuilder.h"
 #include "index/contracts/build/ScalarBuildInput.h"
 #include "storage/artifact/Artifact.h"
-
-// FM builder. Accumulates the document text required for suffix-array
-// construction; batched input still requires fully resident build state.
 
 namespace milvus::index {
 
@@ -70,17 +65,8 @@ class FmIndexBuilder final
         override;
 
  private:
-    void
-    AddBatch(const ScalarBuildBatch<std::string_view>& batch);
-
     FmIndexBuildParams params_;
-
-    // The FM engine requires one combined corpus plus row boundaries; the
-    // engine itself injects the out-of-alphabet separators.
-    std::vector<uint8_t> corpus_;
-    std::vector<size_t> document_offsets_{0};
     TargetBitmap null_bitmap_;
-    int64_t total_rows_{0};
 };
 
 }  // namespace milvus::index

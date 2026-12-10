@@ -26,9 +26,7 @@ const (
 	fmBlockBytesMax     = 128
 )
 
-// FMIndexChecker validates params for the FM-index scalar index, an exact
-// byte-level substring index for VARCHAR that accelerates LIKE
-// prefix/infix/suffix with no candidate recheck.
+// FMIndexChecker validates FM-index parameters for VARCHAR and TEXT fields.
 type FMIndexChecker struct {
 	scalarIndexChecker
 }
@@ -37,9 +35,13 @@ func newFMIndexChecker() *FMIndexChecker {
 	return &FMIndexChecker{}
 }
 
+func isFMIndexSupportedDataType(dataType schemapb.DataType) bool {
+	return dataType == schemapb.DataType_VarChar || dataType == schemapb.DataType_Text
+}
+
 func (c *FMIndexChecker) CheckTrain(dataType schemapb.DataType, elementType schemapb.DataType, params map[string]string) error {
-	if dataType != schemapb.DataType_VarChar {
-		return merr.WrapErrParameterInvalidMsg("FM-index can only be created on VARCHAR field")
+	if !isFMIndexSupportedDataType(dataType) {
+		return merr.WrapErrParameterInvalidMsg("FM-index can only be created on VARCHAR or TEXT field")
 	}
 
 	if rateStr, ok := params[FmSaSampleRateKey]; ok {
@@ -74,10 +76,8 @@ func (c *FMIndexChecker) CheckTrain(dataType schemapb.DataType, elementType sche
 }
 
 func (c *FMIndexChecker) CheckValidDataType(indexType IndexType, field *schemapb.FieldSchema) error {
-	// Keep this in lockstep with CheckTrain: VARCHAR only in this release.
-	// JSON / TEXT / ARRAY are separate follow-ups.
-	if field.GetDataType() != schemapb.DataType_VarChar {
-		return merr.WrapErrParameterInvalidMsg("FM-index can only be created on VARCHAR field")
+	if !isFMIndexSupportedDataType(field.GetDataType()) {
+		return merr.WrapErrParameterInvalidMsg("FM-index can only be created on VARCHAR or TEXT field")
 	}
 	return nil
 }

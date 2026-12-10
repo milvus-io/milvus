@@ -75,6 +75,8 @@ CheckReaderBackend(const IIndexReaderBasePtr& reader,
     EXPECT_EQ(caps.pattern_match, expected_caps.pattern_match);
     EXPECT_EQ(caps.text_match, expected_caps.text_match);
     EXPECT_EQ(caps.ngram_candidates, expected_caps.ngram_candidates);
+    EXPECT_EQ(caps.condition_tree_candidates,
+              expected_caps.condition_tree_candidates);
     EXPECT_EQ(caps.spatial, expected_caps.spatial);
     EXPECT_EQ(caps.nested, expected_caps.nested);
     EXPECT_EQ(caps.value_lookup, expected_caps.value_lookup);

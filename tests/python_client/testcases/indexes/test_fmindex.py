@@ -80,9 +80,8 @@ class TestFMIndexBuildParams(TestMilvusClientV2Base):
     )
     def test_fmindex_on_non_varchar_field_rejected(self, field_name, datatype):
         """
-        FMINDEX is VARCHAR-only in this release; building it on a numeric / bool
-        field (INT64/BOOL/FLOAT/DOUBLE, and JSON separately below) must be
-        rejected.
+        FMINDEX accepts only VARCHAR and TEXT fields. It rejects numeric and
+        boolean fields here and JSON in the next test.
         """
         client = self._client()
         collection_name = cf.gen_collection_name_by_testcase_name()
@@ -99,7 +98,7 @@ class TestFMIndexBuildParams(TestMilvusClientV2Base):
             collection_name,
             index_params,
             check_task=CheckTasks.err_res,
-            check_items={"err_code": 1100, "err_msg": "FM-index can only be created on VARCHAR field"},
+            check_items={"err_code": 1100, "err_msg": "FM-index can only be created on VARCHAR or TEXT field"},
         )
         assert error.code == 1100, error
 
@@ -129,15 +128,15 @@ class TestFMIndexBuildParams(TestMilvusClientV2Base):
             collection_name,
             index_params,
             check_task=CheckTasks.err_res,
-            check_items={"err_code": 1100, "err_msg": "FM-index can only be created on VARCHAR field"},
+            check_items={"err_code": 1100, "err_msg": "FM-index can only be created on VARCHAR or TEXT field"},
         )
 
     @pytest.mark.tags(CaseLabel.L1)
     def test_fmindex_on_struct_sub_field_rejected(self):
         """
         A struct-array sub-field (e.g. structA[str_val] / structA[int_val]) is an
-        ARRAY field to the checker regardless of the element type; FMINDEX is
-        VARCHAR-only, so building on it must be rejected.
+        ARRAY field to the checker regardless of the element type. FMINDEX
+        rejects ARRAY fields because it accepts only VARCHAR and TEXT fields.
         """
         client = self._client()
         collection_name = cf.gen_collection_name_by_testcase_name()
@@ -165,7 +164,7 @@ class TestFMIndexBuildParams(TestMilvusClientV2Base):
                 collection_name,
                 index_params,
                 check_task=CheckTasks.err_res,
-                check_items={"err_code": 1100, "err_msg": "FM-index can only be created on VARCHAR field"},
+                check_items={"err_code": 1100, "err_msg": "FM-index can only be created on VARCHAR or TEXT field"},
             )
             assert error.code == 1100, error
 

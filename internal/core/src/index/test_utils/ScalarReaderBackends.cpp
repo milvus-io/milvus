@@ -836,6 +836,44 @@ ScalarReaderBackends() {
             .enable_mmap = true,
             .pattern = fm_pattern,
         });
+        catalog.Add<std::string_view>({
+            .name = "FmIndexText",
+            .family = families::kFmIndex,
+            .nullable = true,
+            .build_params = {{FM_SA_SAMPLE_RATE, 32}},
+            .pattern = fm_pattern,
+            .field_type = DataType::TEXT,
+            .value_type = DataType::TEXT,
+        });
+        catalog.Add<std::string_view>({
+            .name = "FmIndexTextMmap",
+            .family = families::kFmIndex,
+            .nullable = true,
+            .build_params = {{FM_SA_SAMPLE_RATE, 32}},
+            .enable_mmap = true,
+            .pattern = fm_pattern,
+            .field_type = DataType::TEXT,
+            .value_type = DataType::TEXT,
+        });
+        catalog.Add<std::string_view>({
+            .name = "FmIndexTextNonNull",
+            .family = families::kFmIndex,
+            .nullable = false,
+            .build_params = {{FM_SA_SAMPLE_RATE, 32}},
+            .pattern = fm_pattern,
+            .field_type = DataType::TEXT,
+            .value_type = DataType::TEXT,
+        });
+        catalog.Add<std::string_view>({
+            .name = "FmIndexTextNonNullMmap",
+            .family = families::kFmIndex,
+            .nullable = false,
+            .build_params = {{FM_SA_SAMPLE_RATE, 32}},
+            .enable_mmap = true,
+            .pattern = fm_pattern,
+            .field_type = DataType::TEXT,
+            .value_type = DataType::TEXT,
+        });
 
         AddTextProfiles(catalog);
         AddNgramProfiles(catalog);

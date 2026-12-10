@@ -138,8 +138,10 @@ bool
 SameCaps(const index::ReaderCaps& a, const index::ReaderCaps& b) {
     return a.predicate == b.predicate && a.pattern_match == b.pattern_match &&
            a.text_match == b.text_match &&
-           a.ngram_candidates == b.ngram_candidates && a.spatial == b.spatial &&
-           a.nested == b.nested && a.value_lookup == b.value_lookup &&
+           a.ngram_candidates == b.ngram_candidates &&
+           a.condition_tree_candidates == b.condition_tree_candidates &&
+           a.spatial == b.spatial && a.nested == b.nested &&
+           a.value_lookup == b.value_lookup &&
            a.cheap_value_lookup == b.cheap_value_lookup &&
            a.json_paths == b.json_paths && a.exact == b.exact;
 }
@@ -154,6 +156,8 @@ RegistrationFromCapability(const IndexCapabilityEntry& entry) {
         kind = IndexKind::Text;
     } else if (entry.family == index::families::kNgram) {
         kind = IndexKind::Ngram;
+    } else if (entry.family == index::families::kFmIndex) {
+        kind = IndexKind::FmIndex;
     }
     return IndexRegistration{entry.key,
                              kind,

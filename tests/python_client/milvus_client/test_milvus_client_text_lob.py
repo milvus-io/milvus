@@ -59,6 +59,7 @@ TEXT_USER_DEFINED_INDEX_CASES = [
     pytest.param("BITMAP", {}, id="BITMAP"),
     pytest.param("TRIE", {}, id="TRIE"),
     pytest.param("STL_SORT", {}, id="STL_SORT"),
+    pytest.param("FMINDEX", {"params": {"fm_sa_sample_rate": 8, "fm_block_bytes": 64}}, id="FMINDEX"),
     pytest.param("NGRAM", {"params": {"min_gram": 2, "max_gram": 4}}, id="NGRAM"),
 ]
 SHARED_COLLECTION_NAME = "test_text_lob" + cf.gen_unique_str("_")
@@ -1254,9 +1255,9 @@ class TestMilvusClientTextLOBIndependent(TestMilvusClientV2Base):
     @pytest.mark.parametrize("index_type,index_kwargs", TEXT_USER_DEFINED_INDEX_CASES)
     def test_text_lob_user_defined_scalar_index_admission(self, index_type, index_kwargs):
         """
-        target: verify TEXT accepts explicit NGRAM and rejects other user-created scalar index types
+        target: verify TEXT accepts explicit NGRAM and FMINDEX and rejects other user-created scalar index types
         method: build a minimal TEXT collection and attempt to create each VARCHAR scalar index type on the TEXT field
-        expected: NGRAM parameters are preserved; other index types fail TEXT admission
+        expected: supported index parameters are preserved; other index types fail TEXT admission
         """
         client = self._client()
         collection_name = cf.gen_collection_name_by_testcase_name()
@@ -1275,12 +1276,12 @@ class TestMilvusClientTextLOBIndependent(TestMilvusClientV2Base):
 
         index_params = client.prepare_index_params()
         index_params.add_index(field_name=CONTENT_FIELD, index_type=index_type, **index_kwargs)
-        if index_type == "NGRAM":
+        if index_type in ("NGRAM", "FMINDEX"):
             self.create_index(client, collection_name, index_params=index_params)
             info, _ = self.describe_index(client, collection_name, index_name=CONTENT_FIELD)
-            assert info["index_type"] == "NGRAM"
-            assert str(info["min_gram"]) == "2"
-            assert str(info["max_gram"]) == "4"
+            assert info["index_type"] == index_type
+            for key, expected in index_kwargs["params"].items():
+                assert str(info[key]) == str(expected)
             return
         self.create_index(
             client,
@@ -1289,7 +1290,7 @@ class TestMilvusClientTextLOBIndependent(TestMilvusClientV2Base):
             check_task=CheckTasks.err_res,
             check_items={
                 ct.err_code: 1100,
-                ct.err_msg: "TEXT fields require an explicit NGRAM index",
+                ct.err_msg: "TEXT fields require an explicit NGRAM or FMINDEX index",
             },
         )
 

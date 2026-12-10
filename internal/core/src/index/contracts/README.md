@@ -83,7 +83,8 @@ iterators and borrowed storage views must retain their exact storage pin for the
 | `INullReader.h` | Null queries, independent of point queries; no separate caps bit |
 | `IPatternMatchReader.h` | String pattern matching and the adapter for typed readers; exactness and the per-call cost guard are expressed separately |
 | `ITextMatchReader.h` | Tokenized full-text queries; supporting text match does not imply supporting null queries |
-| `INgramReader.h` | ngram candidate superset; the consumer reads the raw values and verifies them exactly |
+| `INgramReader.h` | ngram candidate superset (extends `IConditionTreeReader`); the consumer reads the raw values and verifies them exactly |
+| `IConditionTreeReader.h` | necessary-condition-tree candidate superset (implemented by `INgramReader` and `FmIndexReader`); the consumer verifies matches against raw values |
 | `ISpatialReader.h` | MBR candidate superset; the consumer verifies the exact relation or distance against the raw geometry |
 | `IScalarValueReader.h` | Reverse lookup; `Lookup` returns owned data, and the `Gather` callback may briefly borrow views |
 | `IJsonIndexReader.h` | Routes a path/cast to an ordinary reader; defines no new predicate semantics |
@@ -105,13 +106,16 @@ template is an empty class; only the `T = std::string_view` specialization inher
 `IPatternMatchReader`. Numeric instantiations therefore do not expose the pattern-match capability,
 even when they appear in the same template inheritance list.
 
-Necessary-condition trees use `INgramReader::CanHandleConditionTree` and
+Necessary-condition trees use `IConditionTreeReader::CanHandleConditionTree` and
 `ConditionTreeCandidates`, independently of `PatternOp` and `IPatternMatchReader`.
-Both accept a validated `RegexLiteralCondition` by const reference. The caller
-owns transport decoding and exact predicate refinement; the reader only plans
-for its min_gram and generates candidate supersets. Unselective conditions
-return false from `CanHandleConditionTree`. For Grep, the C++ caller decodes the
-Rust protobuf once before either reader call; malformed payloads throw there.
+Both `INgramReader` (which extends `IConditionTreeReader`) and `FmIndexReader`
+implement this interface, advertised by `ReaderCaps::condition_tree_candidates`.
+Both methods accept a validated `RegexLiteralCondition` by const reference. The
+caller owns transport decoding and exact predicate refinement; the reader only
+plans/selects conditions for its index and generates candidate supersets.
+Unselective or cost-declined conditions return false from
+`CanHandleConditionTree`. For Grep, the C++ caller decodes the Rust protobuf
+once before either reader call; malformed payloads throw there.
 
 ## Bitmaps, NULL, and coverage boundaries
 

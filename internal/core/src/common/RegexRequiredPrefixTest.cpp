@@ -18,6 +18,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <limits>
 #include <unordered_map>
 #include <bitset>
 #include <memory>
@@ -307,6 +309,70 @@ TEST(RegexRequiredPrefix, ConditionBudgetsAndDeduplicatedCounts) {
     EXPECT_TRUE(PartialRegexMatcher(std::string(4097, 'a'))
                     .RequiredIndexCondition()
                     .IsTrue());
+}
+
+TEST(RegexRequiredPrefix, SelectFlattensWideOrAndRejectsEmptyNodes) {
+    using Op = RegexLiteralCondition::Op;
+    for (const size_t branch_count : {size_t{70}, size_t{126}}) {
+        SCOPED_TRACE(branch_count);
+        RegexLiteralCondition wide{Op::Or, {}, {}};
+        for (size_t i = 0; i < branch_count; ++i) {
+            wide.children.push_back(
+                {Op::Literal, "b" + std::to_string(i), {}});
+        }
+        ASSERT_EQ(wide.NodeCount(), branch_count + 1);
+        double cost = 0;
+        const auto selected = wide.Select(
+            [](const std::string& literal) -> size_t {
+                return literal == "b0" ? 2 : 3;
+            },
+            cost);
+        ASSERT_EQ(selected.op, Op::Or);
+        ASSERT_EQ(selected.children.size(), branch_count);
+        EXPECT_EQ(cost, 2.0 + 3.0 * static_cast<double>(branch_count - 1));
+        EXPECT_TRUE(ConditionMatches(selected, "b0"));
+        EXPECT_TRUE(ConditionMatches(selected, "b65"));
+        EXPECT_TRUE(
+            ConditionMatches(selected, "b" + std::to_string(branch_count - 1)));
+    }
+
+    // Shared literals across OR/AND branches are counted once and collapsed.
+    RegexLiteralCondition shared{
+        Op::Or,
+        {},
+        {{Op::And,
+          {},
+          {{Op::Literal, "common", {}}, {Op::Literal, "tail_a", {}}}},
+         {Op::And,
+          {},
+          {{Op::Literal, "common", {}}, {Op::Literal, "tail_b", {}}}}}};
+    std::unordered_map<std::string, int> calls;
+    double cost = 0;
+    const auto collapsed = shared.Select(
+        [&](const std::string& literal) -> size_t {
+            ++calls[literal];
+            return literal == "common" ? 1 : 100;
+        },
+        cost);
+    EXPECT_EQ(collapsed, (RegexLiteralCondition{Op::Literal, "common", {}}));
+    EXPECT_EQ(cost, 1.0);
+    EXPECT_EQ(calls.at("common"), 1);
+
+    // Empty literals and empty OR/AND nodes become True with infinite cost.
+    for (const auto& empty_node : {RegexLiteralCondition{Op::Literal, "", {}},
+                                   RegexLiteralCondition{Op::Or, {}, {}},
+                                   RegexLiteralCondition{Op::And, {}, {}},
+                                   RegexLiteralCondition{
+                                       Op::Or,
+                                       {},
+                                       {{Op::Literal, "valid", {}},
+                                        {Op::Literal, "", {}}}}}) {
+        double inf_cost = 0;
+        const auto res = empty_node.Select(
+            [](const std::string&) -> size_t { return 1; }, inf_cost);
+        EXPECT_TRUE(res.IsTrue());
+        EXPECT_TRUE(std::isinf(inf_cost));
+    }
 }
 
 TEST(RegexRequiredPrefix, CurrentIndexCountsChooseDifferentBranches) {

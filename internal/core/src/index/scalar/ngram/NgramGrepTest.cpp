@@ -23,6 +23,7 @@
 
 #include "grep/Grep.h"
 #include "grep/IndexCondition.h"
+#include "index/contracts/query/IConditionTreeReader.h"
 #include "index/contracts/query/INgramReader.h"
 #include "index/scalar/ngram/NgramRegex.h"
 #include "index/test_utils/AssertHelpers.h"
@@ -331,25 +332,32 @@ TEST(NgramGrepReaderTest, IneligibilityAndMalformedInputsRemainDistinct) {
 }
 
 void
-CheckNoNgramInterface(const IIndexReaderBase& reader) {
+CheckNoNgramInterface(const IIndexReaderBase& reader,
+                      bool expect_condition_tree) {
     const auto* pattern = dynamic_cast<const IPatternMatchReader*>(&reader);
     ASSERT_NE(pattern, nullptr);
     EXPECT_EQ(dynamic_cast<const INgramReader*>(&reader), nullptr);
+    EXPECT_EQ(dynamic_cast<const IConditionTreeReader*>(&reader) != nullptr,
+              expect_condition_tree);
 }
 
-TEST(NgramGrepReaderTest, OtherPatternReadersDoNotExposeNgramInterface) {
+TEST(NgramGrepReaderTest, OtherPatternReadersExposeExpectedGrepInterfaces) {
     ScalarTestData<std::string_view> data({"alpha", "beta"});
     const ScalarTestInput<std::string_view> input(data);
-    for (const auto* name : {"BitmapVarchar",
-                             "SortedVarchar",
-                             "InvertedVarchar",
-                             "MarisaVarchar",
-                             "FmIndexVarchar",
-                             "HybridVarchar"}) {
+    for (const auto& [name, expect_condition_tree] :
+         std::vector<std::pair<const char*, bool>>{
+             {"BitmapVarchar", false},
+             {"SortedVarchar", false},
+             {"InvertedVarchar", false},
+             {"MarisaVarchar", false},
+             {"FmIndexVarchar", true},
+             {"HybridVarchar", false},
+         }) {
         SCOPED_TRACE(name);
         auto reader = ScalarReaderBackends().Get<std::string_view>(name).Create(
             input.View());
-        ASSERT_NO_FATAL_FAILURE(CheckNoNgramInterface(*reader));
+        ASSERT_NO_FATAL_FAILURE(
+            CheckNoNgramInterface(*reader, expect_condition_tree));
     }
 }
 }  // namespace

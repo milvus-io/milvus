@@ -236,7 +236,9 @@ NgramIndex::Metadata() const {
         return cached->metadata;
     const auto& storage =
         *std::get<std::shared_ptr<const NgramIndexStorage>>(storage_);
-    return {ReaderCaps{.ngram_candidates = true, .exact = false},
+    return {ReaderCaps{.ngram_candidates = true,
+                       .condition_tree_candidates = true,
+                       .exact = false},
             Domain::Row,
             storage.value_type_,
             static_cast<int64_t>(storage.count_)};

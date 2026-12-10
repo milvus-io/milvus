@@ -399,8 +399,8 @@ func TestFMIndexBuildParamErrors(t *testing.T) {
 	common.CheckErr(t, err, false, "fm_block_bytes for FM-index must be a power of two in [8, 128]")
 }
 
-// TestFMIndexNonVarcharRejected verifies building FMINDEX on a non-VARCHAR field
-// is rejected (FMINDEX is VARCHAR-only in this release).
+// TestFMIndexNonVarcharRejected verifies FMINDEX rejects an INT64 field because
+// it supports only VARCHAR and TEXT fields.
 func TestFMIndexNonVarcharRejected(t *testing.T) {
 	ctx := hp.CreateContext(t, time.Second*common.DefaultTimeout)
 	mc := hp.CreateDefaultMilvusClient(ctx, t)
@@ -419,12 +419,12 @@ func TestFMIndexNonVarcharRejected(t *testing.T) {
 
 	_, err := mc.CreateIndex(ctx, client.NewCreateIndexOption(collectionName, "int_field",
 		index.NewFMIndex().WithIndexName("fm_bad_field")))
-	common.CheckErr(t, err, false, "FM-index can only be created on VARCHAR field")
+	common.CheckErr(t, err, false, "FM-index can only be created on VARCHAR or TEXT field")
 }
 
 // TestFMIndexStructSubFieldRejected verifies building FMINDEX on a struct-array
-// sub-field (e.g. structA[str_val]) is rejected: the sub-field is an ARRAY type
-// regardless of the element type, and FMINDEX is VARCHAR-only in this release.
+// sub-field is rejected. The checker sees an ARRAY regardless of the element
+// type, and FMINDEX accepts only VARCHAR and TEXT fields.
 func TestFMIndexStructSubFieldRejected(t *testing.T) {
 	ctx := hp.CreateContext(t, time.Second*common.DefaultTimeout)
 	mc := hp.CreateDefaultMilvusClient(ctx, t)
@@ -448,11 +448,11 @@ func TestFMIndexStructSubFieldRejected(t *testing.T) {
 	// Even a VARCHAR-typed struct sub-field is an ARRAY field to the checker.
 	_, err := mc.CreateIndex(ctx, client.NewCreateIndexOption(collectionName, "structA[str_val]",
 		index.NewFMIndex().WithIndexName("fm_struct_str")))
-	common.CheckErr(t, err, false, "FM-index can only be created on VARCHAR field")
+	common.CheckErr(t, err, false, "FM-index can only be created on VARCHAR or TEXT field")
 
 	_, err = mc.CreateIndex(ctx, client.NewCreateIndexOption(collectionName, "structA[int_val]",
 		index.NewFMIndex().WithIndexName("fm_struct_int")))
-	common.CheckErr(t, err, false, "FM-index can only be created on VARCHAR field")
+	common.CheckErr(t, err, false, "FM-index can only be created on VARCHAR or TEXT field")
 }
 
 // TestFMIndexNullRowsNotMatched verifies nullable VARCHAR NULL rows are treated
