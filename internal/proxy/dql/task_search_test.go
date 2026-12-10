@@ -6842,9 +6842,36 @@ func TestSearchTask_InitSearchRequestWithHighlighter(t *testing.T) {
 			{FieldID: 103, Name: "$meta", DataType: schemapb.DataType_JSON, IsDynamic: true},
 			{FieldID: 104, Name: "embedding", DataType: schemapb.DataType_FloatVector, TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "128"}}},
 		},
+		StructArrayFields: []*schemapb.StructArrayFieldSchema{{
+			FieldID: 105, Name: "reviews",
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 106, Name: "reviews[body]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_VarChar},
+			},
+		}},
 	}
 
 	schemaInfo := mustNewSchemaInfo(schema)
+
+	t.Run("validates lexical highlight fields before search", func(t *testing.T) {
+		planHighlight := func(field string) error {
+			task := &SearchTask{schema: schemaInfo}
+			highlighter := &commonpb.Highlighter{
+				Type: commonpb.HighlightType_Lexical,
+				Params: []*commonpb.KeyValuePair{
+					{Key: HighlightQueryKey, Value: fmt.Sprintf(`[{"type":"TextMatch","field":%q,"text":"harbor"}]`, field)},
+				},
+			}
+			return task.addHighlightTask(highlighter, metric.L2, 104, nil, "")
+		}
+		require.NoError(t, planHighlight("title"))
+		require.NoError(t, planHighlight("content"))
+		for _, field := range []string{"pk", "reviews[body]"} {
+			err := planHighlight(field)
+			require.Equal(t, int32(1100), merr.Status(err).GetCode(), field)
+			require.ErrorContains(t, err, "requires a VarChar or Text field")
+			require.ErrorContains(t, err, field)
+		}
+	})
 
 	t.Run("highlighter adds RequiredFieldIDs to OutputFieldsId", func(t *testing.T) {
 		task := &SearchTask{

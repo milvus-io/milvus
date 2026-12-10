@@ -154,11 +154,14 @@ func (h *LexicalHighlighter) addTaskWithQuery(collInfo *schemaInfo, fieldID int6
 func (h *LexicalHighlighter) initHighlightQueries(t *SearchTask, analyzerName string) error {
 	// add query to highlight tasks
 	for _, query := range h.queries {
-		fieldID, ok := t.schema.MapFieldID(query.fieldName)
-		if !ok {
-			return merr.WrapErrParameterInvalidMsg("highlight field not found in schema: %s", query.fieldName)
+		field, err := t.schema.SchemaHelper.GetUserFieldFromName(query.fieldName)
+		if err != nil {
+			return merr.Wrapf(err, "highlight field not found in schema: %s", query.fieldName)
 		}
-		if err := h.addTaskWithQuery(t.schema, fieldID, query, analyzerName); err != nil {
+		if field.GetDataType() != schemapb.DataType_VarChar && field.GetDataType() != schemapb.DataType_Text {
+			return merr.WrapErrParameterInvalidMsg("lexical highlighting requires a VarChar or Text field, got %s (%s)", query.fieldName, field.GetDataType())
+		}
+		if err := h.addTaskWithQuery(t.schema, field.GetFieldID(), query, analyzerName); err != nil {
 			return err
 		}
 	}
