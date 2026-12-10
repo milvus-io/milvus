@@ -512,10 +512,7 @@ func (b *balancerImpl) balanceWithTargets(ctx context.Context, requested map[typ
 		return false, err
 	}
 	live := make(map[int64]*types.StreamingNodeInfoWithResourceGroup, len(sessions))
-	capableLive := make(map[int64]*types.StreamingNodeInfoWithResourceGroup, len(sessions))
 	eligible := make(map[int64]*types.StreamingNodeInfoWithResourceGroup, len(sessions))
-	unsupported := b.peers.Unsupported()
-	reports := b.peers.Reports()
 	for _, s := range sessions {
 		rg := s.GetResourceGroupName()
 		if rg == "" {
@@ -523,15 +520,12 @@ func (b *balancerImpl) balanceWithTargets(ctx context.Context, requested map[typ
 		}
 		node := &types.StreamingNodeInfoWithResourceGroup{StreamingNodeInfo: types.StreamingNodeInfo{ServerID: s.ServerID, Address: s.Address}, ResourceGroup: rg}
 		live[s.ServerID] = node
-		if unsupported[s.ServerID] {
-			continue
-		}
-		capableLive[s.ServerID] = node
 		if !s.Stopping && !b.freezeNodes.Contain(s.ServerID) {
 			eligible[s.ServerID] = node
 		}
 	}
-	desired, confirmed := b.controller.Writers(capableLive, reports)
+	reports := b.peers.Reports()
+	desired, confirmed := b.controller.Writers(live, reports)
 	b.channelMetaManager.ObserveWriters(confirmed)
 	nodeStatus, err := b.fetchStreamingNodeStatus(ctx, paramtable.Get().StreamingCfg.PrimaryResourceGroup.GetValue())
 	if err != nil {
@@ -555,7 +549,7 @@ func (b *balancerImpl) balanceWithTargets(ctx context.Context, requested map[typ
 			}
 			targets[id.Name] = route.Node.ServerID
 		}
-		err = b.controller.Plan(ctx, targets, eligible, capableLive, reports)
+		err = b.controller.Plan(ctx, targets, eligible, live, reports)
 		b.publishDesiredWriters()
 		if err != nil {
 			return false, err

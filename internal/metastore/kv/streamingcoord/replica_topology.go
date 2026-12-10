@@ -24,8 +24,9 @@ func NewReplicaTopologyCatalog(meta kv.MetaKv) *ReplicaTopologyCatalog {
 	return &ReplicaTopologyCatalog{kv: meta}
 }
 
-// MigrateLegacyPChannels converts old assignments before recovery. Empty membership
-// requires a fresh inventory before granting a writer above the last allocated term.
+// MigrateLegacyPChannels converts old assignments during an offline upgrade.
+// Stop or upgrade all legacy StreamingNodes before opening v2 topologies.
+// Empty membership requires a fresh inventory before granting a writer above the last allocated term.
 func (c *ReplicaTopologyCatalog) MigrateLegacyPChannels(ctx context.Context) error {
 	keys, values, err := c.kv.LoadWithPrefix(ctx, PChannelMetaPrefix)
 	if err != nil {

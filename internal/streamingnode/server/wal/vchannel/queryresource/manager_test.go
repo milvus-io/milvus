@@ -537,6 +537,7 @@ func TestManagerClassifiesLoadInfoPreparationFailure(t *testing.T) {
 
 func TestManagerCaptureFailure(t *testing.T) {
 	permanent := merr.Wrap(streamingstatus.NewUnrecoverableError("schema reclaimed"), "capture view")
+	rpcStatus := streamingstatus.NewGRPCStatusFromStreamingError(streamingstatus.NewUnrecoverableError("schema reclaimed"))
 	for _, tc := range []struct {
 		name   string
 		reader bool
@@ -545,6 +546,11 @@ func TestManagerCaptureFailure(t *testing.T) {
 	}{
 		{"writer reclaimed schema", false, permanent, false},
 		{"writer transient failure", false, streamingstatus.NewInner("temporarily unavailable"), true},
+		{"writer snapshot read throttled", false, merr.WrapErrIoFailed("summary/snapshot", errors.New("503 SlowDown")), true},
+		{"writer etcd leader changed", false, errors.New("etcdserver: leader changed"), true},
+		{"writer corrupt snapshot", false, retry.Unrecoverable(errors.New("corrupt snapshot")), false},
+		{"writer unrecoverable RPC detail", false, streamingstatus.ConvertStreamingError("capture", rpcStatus.Err()), false},
+		{"writer RPC without streaming detail", false, streamingstatus.ConvertStreamingError("capture", status.Error(codes.Unknown, "capture failed")), true},
 		{"reader reclaimed schema", true, permanent, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -934,7 +940,6 @@ func TestFailedReplicaCaptureRetainsSealedAssignments(t *testing.T) {
 	defer dispatcher.Close()
 	manager := NewManager(Config{
 		Scheduler: scheduler, Dispatcher: dispatcher,
-		RetryFailedPreparation: func() bool { return true },
 		CaptureView: func(context.Context, *viewpb.QueryViewMeta, func(walview.VChannelWALView)) error {
 			return io.ErrUnexpectedEOF
 		},

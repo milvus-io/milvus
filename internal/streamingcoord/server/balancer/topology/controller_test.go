@@ -2,7 +2,6 @@ package topology
 
 import (
 	"context"
-	"io"
 	"path"
 	"testing"
 	"testing/synctest"
@@ -10,8 +9,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
@@ -20,7 +17,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/etcd"
-	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -320,91 +316,6 @@ func TestWriterReportsMatchTheGrant(t *testing.T) {
 				require.EqualValues(t, 101, writer.Channel.WALReplicaID)
 				require.EqualValues(t, 1, writer.Node.ServerID)
 			}
-		})
-	}
-}
-
-type inventoryStream struct {
-	streamingpb.StreamingNodeWALReplicaService_SyncWALReplicasClient
-	ctx      context.Context
-	requests chan *streamingpb.SyncWALReplicasRequest
-	reports  chan *streamingpb.SyncWALReplicasResponse
-	recvErr  error
-}
-
-func (s *inventoryStream) Send(req *streamingpb.SyncWALReplicasRequest) error {
-	if s.recvErr != nil {
-		return io.EOF
-	}
-	select {
-	case s.requests <- req:
-		return nil
-	case <-s.ctx.Done():
-		return s.ctx.Err()
-	}
-}
-
-func (s *inventoryStream) Recv() (*streamingpb.SyncWALReplicasResponse, error) {
-	select {
-	case r := <-s.reports:
-		return r, s.recvErr
-	case <-s.ctx.Done():
-		return nil, s.ctx.Err()
-	}
-}
-
-func TestLegacyPeerInventory(t *testing.T) {
-	paramtable.Init()
-	for _, phase := range []string{"open", "recv"} {
-		t.Run(phase, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				c := &Controller{desired: map[string]*streamingpb.WALReplicaTopology{"p": {
-					Pchannel: "p", Revision: 1, WriterReplicaId: 10, WriterTerm: 2,
-					Members: []*streamingpb.WALReplicaPlacement{{NodeId: 1, WalReplicaId: 10}},
-				}}}
-				requests := make(chan *streamingpb.SyncWALReplicasRequest, 1)
-				reports := make(chan *streamingpb.SyncWALReplicasResponse, 1)
-				legacyReply := make(chan *streamingpb.SyncWALReplicasResponse)
-				legacyOpens := 0
-				peers := NewPeers(func(ctx context.Context, id int64) (streamingpb.StreamingNodeWALReplicaService_SyncWALReplicasClient, error) {
-					if id == 1 {
-						return &inventoryStream{ctx: ctx, requests: requests, reports: reports}, nil
-					}
-					legacyOpens++
-					err := merr.Wrap(status.Error(codes.Unimplemented, "unknown service"), "sync replicas")
-					if phase == "open" {
-						return nil, err
-					}
-					return &inventoryStream{ctx: ctx, reports: legacyReply, recvErr: err}, nil
-				})
-				defer peers.Close()
-				live := map[int64]*types.StreamingNodeInfoWithResourceGroup{1: {}, 2: {}}
-				peers.Broadcast(t.Context(), live, c)
-				synctest.Wait()
-				require.Empty(t, (<-requests).ConfirmedQueryMemberships)
-				close(legacyReply)
-				synctest.Wait()
-				select {
-				case <-peers.Changed():
-				default:
-					t.Fatal("unsupported peer did not wake the balancer")
-				}
-				require.Equal(t, map[int64]bool{2: true}, peers.Unsupported())
-				clear(peers.Unsupported())
-				reports <- &streamingpb.SyncWALReplicasResponse{ObservedRevision: 1}
-				synctest.Wait()
-				peers.Broadcast(t.Context(), live, c)
-				synctest.Wait()
-				require.Equal(t, []string{"p"}, (<-requests).ConfirmedQueryMemberships)
-				require.Equal(t, 1, legacyOpens)
-				delete(live, 2)
-				peers.Broadcast(t.Context(), live, c)
-				require.Empty(t, peers.Unsupported())
-				live[2] = &types.StreamingNodeInfoWithResourceGroup{}
-				peers.Broadcast(t.Context(), live, c)
-				synctest.Wait()
-				require.Equal(t, 2, legacyOpens)
-			})
 		})
 	}
 }

@@ -406,7 +406,7 @@ func (m *Manager) startBuildLocked(meta *viewpb.QueryViewMeta, build ViewBuilder
 					if ctx.Err() != nil {
 						return nil, ctx.Err()
 					}
-					if !m.retriesLocalFailures() && !retryablePreparationError(err) {
+					if !m.retriesLocalFailures() && isUnrecoverableCaptureError(err) {
 						return nil, err
 					}
 					return nil, errors.Mark(err, nodescheduler.ErrDelay)
@@ -661,6 +661,27 @@ func (m *Manager) retriesLocalFailures() bool {
 	return m.retryFailedPreparation != nil && m.retryFailedPreparation()
 }
 
+func clientStreamingError(err error) *streamingstatus.StreamingError {
+	var st *streamingstatus.StreamingClientStatus
+	if errors.As(err, &st) {
+		return st.TryIntoStreamingError()
+	}
+	return nil
+}
+
+// Snapshot capture reads etcd and object storage, which can return unclassified transient errors.
+func isUnrecoverableCaptureError(err error) bool {
+	if !retry.IsRecoverable(err) {
+		return true
+	}
+	var sErr *streamingstatus.StreamingError
+	if errors.As(err, &sErr) && sErr.IsUnrecoverable() {
+		return true
+	}
+	sErr = clientStreamingError(err)
+	return sErr != nil && sErr.IsUnrecoverable()
+}
+
 func retryablePreparationError(err error) bool {
 	if !retry.IsRecoverable(err) {
 		return false
@@ -669,11 +690,8 @@ func retryablePreparationError(err error) bool {
 	if errors.As(err, &sErr) {
 		return !sErr.IsUnrecoverable()
 	}
-	var st *streamingstatus.StreamingClientStatus
-	if errors.As(err, &st) {
-		if e := st.TryIntoStreamingError(); e != nil {
-			return !e.IsUnrecoverable()
-		}
+	if e := clientStreamingError(err); e != nil {
+		return !e.IsUnrecoverable()
 	}
 	if errors.Is(err, nodescheduler.ErrDelay) || merr.IsRetryableErr(err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return true
