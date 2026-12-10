@@ -18,6 +18,7 @@ package parquet
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"math"
 	"os"
@@ -26,6 +27,8 @@ import (
 
 	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/apache/arrow/go/v17/arrow/array"
+	"github.com/apache/arrow/go/v17/arrow/bitutil"
+	"github.com/apache/arrow/go/v17/arrow/flight"
 	"github.com/apache/arrow/go/v17/arrow/memory"
 	"github.com/apache/arrow/go/v17/parquet"
 	"github.com/apache/arrow/go/v17/parquet/file"
@@ -43,6 +46,14 @@ const (
 	fixedSizeListPKFieldID   = int64(100)
 	fixedSizeListDataFieldID = int64(101)
 )
+
+var fixedSizeListTestEncodings = []struct {
+	name      string
+	canonical bool
+}{
+	{name: "pqarrow_fixed_size_list", canonical: false},
+	{name: "canonical_zero_element_null", canonical: true},
+}
 
 type fixedSizeInt32Row struct {
 	valid  bool
@@ -126,19 +137,232 @@ func TestImportFixedSizeList_FloatVectorRejectsNonFiniteValues(t *testing.T) {
 }
 
 func TestImportFixedSizeList_NullableFloatVector(t *testing.T) {
-	schema := fixedSizeListFloatVectorSchema(4, true)
-	rows := []fixedSizeFloat32Row{
-		{valid: true, values: float32Ptrs(1, 2, 3, 4)},
-		{valid: true, values: float32Ptrs(5, 6, 7, 8)},
-		{valid: false},
+	tests := []struct {
+		name                string
+		rows                []fixedSizeFloat32Row
+		supportsDirectWrite bool
+	}{
+		{
+			name: "trailing null",
+			rows: []fixedSizeFloat32Row{
+				{valid: true, values: float32Ptrs(1, 2, 3, 4)},
+				{valid: true, values: float32Ptrs(5, 6, 7, 8)},
+				{valid: false},
+			},
+			supportsDirectWrite: true,
+		},
+		{
+			name: "first row null",
+			rows: []fixedSizeFloat32Row{
+				{valid: false},
+				{valid: true, values: float32Ptrs(1, 2, 3, 4)},
+				{valid: true, values: float32Ptrs(5, 6, 7, 8)},
+			},
+			supportsDirectWrite: true,
+		},
+		{
+			name: "middle row null",
+			rows: []fixedSizeFloat32Row{
+				{valid: true, values: float32Ptrs(1, 2, 3, 4)},
+				{valid: false},
+				{valid: true, values: float32Ptrs(5, 6, 7, 8)},
+			},
+		},
+		{
+			name: "all null",
+			rows: []fixedSizeFloat32Row{
+				{valid: false},
+				{valid: false},
+				{valid: false},
+			},
+			supportsDirectWrite: true,
+		},
+		{
+			name: "mixed nulls",
+			rows: []fixedSizeFloat32Row{
+				{valid: false},
+				{valid: true, values: float32Ptrs(1, 2, 3, 4)},
+				{valid: false},
+				{valid: false},
+				{valid: true, values: float32Ptrs(5, 6, 7, 8)},
+				{valid: false},
+			},
+		},
 	}
 
-	insertData := readFixedSizeListParquet(t, schema, fixedSizeFloat32ListArray(t, 4, rows))
+	schema := fixedSizeListFloatVectorSchema(4, true)
+	for _, enc := range fixedSizeListTestEncodings {
+		for _, tt := range tests {
+			if !enc.canonical && !tt.supportsDirectWrite {
+				// Arrow Go v17's FixedSizeList writer rejects non-contiguous valid
+				// ranges ("lists with non-zero length null components are not
+				// supported"); those patterns are tested via canonical 0-element
+				// null Parquet encoding (matching Arrow >=18 / PyArrow / parquet-rs).
+				continue
+			}
+			t.Run(enc.name+"/"+tt.name, func(t *testing.T) {
+				arr := fixedSizeFloat32ListArray(t, 4, tt.rows)
+				insertData := readFixedSizeListParquetWithEncoding(t, schema, arr, enc.canonical)
 
-	require.Equal(t, 3, insertData.Data[fixedSizeListDataFieldID].RowNum())
-	require.EqualValues(t, []float32{1, 2, 3, 4}, insertData.Data[fixedSizeListDataFieldID].GetRow(0))
-	require.EqualValues(t, []float32{5, 6, 7, 8}, insertData.Data[fixedSizeListDataFieldID].GetRow(1))
-	require.Nil(t, insertData.Data[fixedSizeListDataFieldID].GetRow(2))
+				require.Equal(t, len(tt.rows), insertData.Data[fixedSizeListDataFieldID].RowNum())
+				for i, row := range tt.rows {
+					got := insertData.Data[fixedSizeListDataFieldID].GetRow(i)
+					if !row.valid {
+						require.Nil(t, got)
+						continue
+					}
+					expected := make([]float32, len(row.values))
+					for j, v := range row.values {
+						expected[j] = *v
+					}
+					require.EqualValues(t, expected, got)
+				}
+			})
+		}
+	}
+}
+
+func TestImportFixedSizeList_NullableInt32Array(t *testing.T) {
+	tests := []struct {
+		name                string
+		rows                []fixedSizeInt32Row
+		supportsDirectWrite bool
+	}{
+		{
+			name: "first row null",
+			rows: []fixedSizeInt32Row{
+				{valid: false},
+				{valid: true, values: int32Ptrs(1, 2, 3)},
+				{valid: true, values: int32Ptrs(4, 5, 6)},
+			},
+			supportsDirectWrite: true,
+		},
+		{
+			name: "middle row null",
+			rows: []fixedSizeInt32Row{
+				{valid: true, values: int32Ptrs(1, 2, 3)},
+				{valid: false},
+				{valid: true, values: int32Ptrs(4, 5, 6)},
+			},
+		},
+		{
+			name: "all null",
+			rows: []fixedSizeInt32Row{
+				{valid: false},
+				{valid: false},
+				{valid: false},
+			},
+			supportsDirectWrite: true,
+		},
+		{
+			name: "mixed nulls",
+			rows: []fixedSizeInt32Row{
+				{valid: false},
+				{valid: true, values: int32Ptrs(1, 2, 3)},
+				{valid: false},
+				{valid: true, values: int32Ptrs(4, 5, 6)},
+				{valid: false},
+			},
+		},
+	}
+
+	schema := fixedSizeListArraySchema(schemapb.DataType_Int32, 3, true)
+	for _, enc := range fixedSizeListTestEncodings {
+		for _, tt := range tests {
+			if !enc.canonical && !tt.supportsDirectWrite {
+				continue
+			}
+			t.Run(enc.name+"/"+tt.name, func(t *testing.T) {
+				arr := fixedSizeInt32ListArray(t, 3, tt.rows)
+				insertData := readFixedSizeListParquetWithEncoding(t, schema, arr, enc.canonical)
+
+				require.Equal(t, len(tt.rows), insertData.Data[fixedSizeListDataFieldID].RowNum())
+				for i, row := range tt.rows {
+					got := insertData.Data[fixedSizeListDataFieldID].GetRow(i)
+					if !row.valid {
+						require.Nil(t, got)
+						continue
+					}
+					expected := make([]int32, len(row.values))
+					for j, v := range row.values {
+						expected[j] = *v
+					}
+					require.EqualValues(t, expected, got.(*schemapb.ScalarField).GetIntData().GetData())
+				}
+			})
+		}
+	}
+}
+
+func TestImportFixedSizeList_NullableStringArray(t *testing.T) {
+	tests := []struct {
+		name                string
+		rows                []fixedSizeStringRow
+		supportsDirectWrite bool
+	}{
+		{
+			name: "first row null",
+			rows: []fixedSizeStringRow{
+				{valid: false},
+				{valid: true, values: stringPtrs("red", "green", "blue")},
+				{valid: true, values: stringPtrs("cyan", "magenta", "yellow")},
+			},
+			supportsDirectWrite: true,
+		},
+		{
+			name: "middle row null",
+			rows: []fixedSizeStringRow{
+				{valid: true, values: stringPtrs("red", "green", "blue")},
+				{valid: false},
+				{valid: true, values: stringPtrs("cyan", "magenta", "yellow")},
+			},
+		},
+		{
+			name: "all null",
+			rows: []fixedSizeStringRow{
+				{valid: false},
+				{valid: false},
+			},
+			supportsDirectWrite: true,
+		},
+		{
+			name: "mixed nulls",
+			rows: []fixedSizeStringRow{
+				{valid: false},
+				{valid: true, values: stringPtrs("alpha", "beta", "gamma")},
+				{valid: false},
+				{valid: true, values: stringPtrs("delta", "epsilon", "zeta")},
+				{valid: false},
+			},
+		},
+	}
+
+	schema := fixedSizeListArraySchema(schemapb.DataType_VarChar, 3, true)
+	for _, enc := range fixedSizeListTestEncodings {
+		for _, tt := range tests {
+			if !enc.canonical && !tt.supportsDirectWrite {
+				continue
+			}
+			t.Run(enc.name+"/"+tt.name, func(t *testing.T) {
+				arr := fixedSizeStringListArray(t, 3, tt.rows)
+				insertData := readFixedSizeListParquetWithEncoding(t, schema, arr, enc.canonical)
+
+				require.Equal(t, len(tt.rows), insertData.Data[fixedSizeListDataFieldID].RowNum())
+				for i, row := range tt.rows {
+					got := insertData.Data[fixedSizeListDataFieldID].GetRow(i)
+					if !row.valid {
+						require.Nil(t, got)
+						continue
+					}
+					expected := make([]string, len(row.values))
+					for j, v := range row.values {
+						expected[j] = *v
+					}
+					require.EqualValues(t, expected, got.(*schemapb.ScalarField).GetStringData().GetData())
+				}
+			})
+		}
+	}
 }
 
 func TestImportFixedSizeList_ArrayCapacityExceeded(t *testing.T) {
@@ -198,16 +422,47 @@ func TestImportFixedSizeList_WrongElementTypeRejected(t *testing.T) {
 }
 
 func TestImportFixedSizeList_NonNullableNullRowRejected(t *testing.T) {
-	schema := fixedSizeListFloatVectorSchema(4, false)
-	rows := []fixedSizeFloat32Row{
-		{valid: true, values: float32Ptrs(1, 2, 3, 4)},
-		{valid: false},
+	tests := []struct {
+		name      string
+		rows      []fixedSizeFloat32Row
+		canonical bool
+	}{
+		{
+			name: "trailing null",
+			rows: []fixedSizeFloat32Row{
+				{valid: true, values: float32Ptrs(1, 2, 3, 4)},
+				{valid: false},
+			},
+			canonical: false,
+		},
+		{
+			name: "first row null",
+			rows: []fixedSizeFloat32Row{
+				{valid: false},
+				{valid: true, values: float32Ptrs(1, 2, 3, 4)},
+			},
+			canonical: false,
+		},
+		{
+			name: "middle row null",
+			rows: []fixedSizeFloat32Row{
+				{valid: true, values: float32Ptrs(1, 2, 3, 4)},
+				{valid: false},
+				{valid: true, values: float32Ptrs(5, 6, 7, 8)},
+			},
+			canonical: true,
+		},
 	}
 
-	_, err := tryReadFixedSizeListParquet(t, schema, fixedSizeFloat32ListArray(t, 4, rows))
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "the field 'fsl_vector' is not nullable but the file contains null value")
-	require.NotContains(t, err.Error(), "array element is not allowed to be null")
+	schema := fixedSizeListFloatVectorSchema(4, false)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := tryReadFixedSizeListParquetWithEncoding(t, schema, fixedSizeFloat32ListArray(t, 4, tt.rows), tt.canonical)
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "the field 'fsl_vector' is not nullable but the file contains null value")
+			require.NotContains(t, err.Error(), "array element is not allowed to be null")
+		})
+	}
 }
 
 func TestCanBulkCopyUint8ListValues(t *testing.T) {
@@ -245,15 +500,51 @@ func TestCanBulkCopyUint8ListValues(t *testing.T) {
 }
 
 func readFixedSizeListParquet(t *testing.T, schema *schemapb.CollectionSchema, fixedSizeList arrow.Array) *storage.InsertData {
-	insertData, err := tryReadFixedSizeListParquet(t, schema, fixedSizeList)
+	return readFixedSizeListParquetWithEncoding(t, schema, fixedSizeList, false)
+}
+
+func readFixedSizeListParquetWithEncoding(t *testing.T, schema *schemapb.CollectionSchema, fixedSizeList arrow.Array, canonicalZeroElementNull bool) *storage.InsertData {
+	t.Helper()
+
+	var rowCount, nullCount, listSize int
+	if fsl, ok := fixedSizeList.(*array.FixedSizeList); ok {
+		rowCount = fsl.Len()
+		nullCount = fsl.NullN()
+		listSize = int(fsl.DataType().(*arrow.FixedSizeListType).Len())
+	}
+
+	var filePath string
+	if canonicalZeroElementNull {
+		filePath = writeCanonicalFixedSizeListParquet(t, schema, fixedSizeList)
+		assertDecodedFixedSizeListChildLength(t, filePath, rowCount, nullCount, listSize)
+	} else {
+		filePath = writeFixedSizeListParquet(t, schema, fixedSizeList)
+	}
+
+	insertData, err := readParquetFile(t, schema, filePath)
 	require.NoError(t, err)
 	return insertData
 }
 
 func tryReadFixedSizeListParquet(t *testing.T, schema *schemapb.CollectionSchema, fixedSizeList arrow.Array) (*storage.InsertData, error) {
+	return tryReadFixedSizeListParquetWithEncoding(t, schema, fixedSizeList, false)
+}
+
+func tryReadFixedSizeListParquetWithEncoding(t *testing.T, schema *schemapb.CollectionSchema, fixedSizeList arrow.Array, canonicalZeroElementNull bool) (*storage.InsertData, error) {
 	t.Helper()
 
-	filePath := writeFixedSizeListParquet(t, schema, fixedSizeList)
+	var filePath string
+	if canonicalZeroElementNull {
+		filePath = writeCanonicalFixedSizeListParquet(t, schema, fixedSizeList)
+	} else {
+		filePath = writeFixedSizeListParquet(t, schema, fixedSizeList)
+	}
+	return readParquetFile(t, schema, filePath)
+}
+
+func readParquetFile(t *testing.T, schema *schemapb.CollectionSchema, filePath string) (*storage.InsertData, error) {
+	t.Helper()
+
 	ctx := context.Background()
 	factory := storage.NewChunkManagerFactory("local", objectstorage.RootPath(testOutputPath))
 	cm, err := factory.NewPersistentStorageChunkManager(ctx)
@@ -266,6 +557,177 @@ func tryReadFixedSizeListParquet(t *testing.T, schema *schemapb.CollectionSchema
 	defer reader.Close()
 
 	return reader.Read()
+}
+
+func writeCanonicalFixedSizeListParquet(t *testing.T, schema *schemapb.CollectionSchema, fixedSizeList arrow.Array) string {
+	t.Helper()
+
+	fsl, ok := fixedSizeList.(*array.FixedSizeList)
+	require.True(t, ok)
+	defer fsl.Release()
+
+	f, err := os.CreateTemp(t.TempDir(), "canonical_fixed_size_list_*.parquet")
+	require.NoError(t, err)
+	defer f.Close()
+
+	rowCount := fsl.Len()
+	nullCount := fsl.NullN()
+	listSize := int(fsl.DataType().(*arrow.FixedSizeListType).Len())
+
+	pk := int64Array(t, rowCount)
+	defer pk.Release()
+
+	fslArrowSchema := arrow.NewSchema([]arrow.Field{
+		{Name: "pk", Type: arrow.PrimitiveTypes.Int64},
+		{
+			Name:     schema.Fields[1].GetName(),
+			Type:     fsl.DataType(),
+			Nullable: true,
+		},
+	}, nil)
+
+	// Encode the column as a canonical 3-level variable-length List where null
+	// FixedSizeList rows emit 0 child values (matching Arrow >=18 / PyArrow /
+	// parquet-rs) while carrying the original FixedSizeList schema in
+	// ARROW:schema metadata.
+	varList := fixedSizeListToCanonicalVarList(t, fsl)
+	defer varList.Release()
+
+	serialized := flight.SerializeSchema(fslArrowSchema, memory.DefaultAllocator)
+	md := arrow.NewMetadata([]string{"ARROW:schema"}, []string{base64.StdEncoding.EncodeToString(serialized)})
+	varListArrowSchema := arrow.NewSchema([]arrow.Field{
+		{Name: "pk", Type: arrow.PrimitiveTypes.Int64},
+		{
+			Name:     schema.Fields[1].GetName(),
+			Type:     varList.DataType(),
+			Nullable: true,
+		},
+	}, &md)
+
+	// Omit WithStoreSchema() so FileWriter preserves the custom ARROW:schema
+	// metadata carrying the FixedSizeList type.
+	writer, err := pqarrow.NewFileWriter(
+		varListArrowSchema,
+		f,
+		parquet.NewWriterProperties(parquet.WithMaxRowGroupLength(int64(rowCount))),
+		pqarrow.NewArrowWriterProperties(),
+	)
+	require.NoError(t, err)
+
+	record := array.NewRecord(varListArrowSchema, []arrow.Array{pk, varList}, int64(rowCount))
+	defer record.Release()
+	require.NoError(t, writer.Write(record))
+	require.NoError(t, writer.Close())
+
+	assertFixedSizeListParquetSchema(t, f.Name(), schema.Fields[1].GetName())
+	assertCanonicalZeroElementNullEncoding(t, f.Name(), rowCount, nullCount, listSize)
+
+	return f.Name()
+}
+
+func fixedSizeListToCanonicalVarList(t *testing.T, fsl *array.FixedSizeList) arrow.Array {
+	t.Helper()
+
+	mem := memory.DefaultAllocator
+	listType := fsl.DataType().(*arrow.FixedSizeListType)
+	listSize := int(listType.Len())
+	values := fsl.ListValues()
+	n := fsl.Len()
+
+	offsetsBuf := memory.NewResizableBuffer(mem)
+	defer offsetsBuf.Release()
+	offsetsBuf.Resize(arrow.Int32Traits.BytesRequired(n + 1))
+	offsets := arrow.Int32Traits.CastFromBytes(offsetsBuf.Bytes())
+
+	var validityBuf *memory.Buffer
+	if fsl.NullN() > 0 {
+		validityBuf = memory.NewResizableBuffer(mem)
+		defer validityBuf.Release()
+		validityBuf.Resize(int(bitutil.BytesForBits(int64(n))))
+		clear(validityBuf.Bytes())
+	}
+
+	pieces := make([]arrow.Array, 0, n)
+	defer func() {
+		for _, p := range pieces {
+			p.Release()
+		}
+	}()
+
+	var cur int32
+	offsets[0] = 0
+	for i := 0; i < n; i++ {
+		if fsl.IsValid(i) {
+			if validityBuf != nil {
+				bitutil.SetBit(validityBuf.Bytes(), i)
+			}
+			start := int64((fsl.Data().Offset() + i) * listSize)
+			pieces = append(pieces, array.NewSlice(values, start, start+int64(listSize)))
+			cur += int32(listSize)
+		}
+		offsets[i+1] = cur
+	}
+
+	var child arrow.Array
+	if len(pieces) == 0 {
+		child = array.MakeArrayOfNull(mem, values.DataType(), 0)
+	} else {
+		var err error
+		child, err = array.Concatenate(pieces, mem)
+		require.NoError(t, err)
+	}
+	defer child.Release()
+
+	varListType := arrow.ListOfField(listType.ElemField())
+	data := array.NewData(varListType, n, []*memory.Buffer{validityBuf, offsetsBuf}, []arrow.ArrayData{child.Data()}, fsl.NullN(), 0)
+	defer data.Release()
+	return array.MakeFromData(data)
+}
+
+func assertCanonicalZeroElementNullEncoding(t *testing.T, filePath string, rowCount, nullCount, listSize int) {
+	t.Helper()
+
+	rf, err := os.Open(filePath)
+	require.NoError(t, err)
+	defer rf.Close()
+
+	parquetReader, err := file.NewParquetReader(rf)
+	require.NoError(t, err)
+	defer parquetReader.Close()
+
+	// In canonical 3-level Parquet list encoding, each valid row writes listSize
+	// leaf values and each null row writes 1 sentinel def-level (0 child values).
+	colChunk, err := parquetReader.RowGroup(0).MetaData().ColumnChunk(1)
+	require.NoError(t, err)
+	expectedPhysicalValues := int64((rowCount-nullCount)*listSize + nullCount)
+	require.Equal(t, expectedPhysicalValues, colChunk.NumValues())
+}
+
+func assertDecodedFixedSizeListChildLength(t *testing.T, filePath string, rowCount, nullCount, listSize int) {
+	t.Helper()
+
+	rf, err := os.Open(filePath)
+	require.NoError(t, err)
+	defer rf.Close()
+
+	parquetReader, err := file.NewParquetReader(rf)
+	require.NoError(t, err)
+	defer parquetReader.Close()
+
+	arrowReader, err := pqarrow.NewFileReader(parquetReader, pqarrow.ArrowReadProperties{}, memory.DefaultAllocator)
+	require.NoError(t, err)
+
+	tbl, err := arrowReader.ReadTable(context.Background())
+	require.NoError(t, err)
+	defer tbl.Release()
+
+	col := tbl.Column(1).Data()
+	require.Equal(t, 1, len(col.Chunks()))
+	gotFSL, ok := col.Chunk(0).(*array.FixedSizeList)
+	require.True(t, ok)
+	require.Equal(t, rowCount, gotFSL.Len())
+	require.Equal(t, nullCount, gotFSL.NullN())
+	require.Equal(t, rowCount*listSize, gotFSL.ListValues().Len())
 }
 
 func writeFixedSizeListParquet(t *testing.T, schema *schemapb.CollectionSchema, fixedSizeList arrow.Array) string {
