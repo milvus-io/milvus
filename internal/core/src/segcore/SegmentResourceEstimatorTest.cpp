@@ -760,10 +760,111 @@ TEST_F(SegmentResourceEstimatorTest,
     diff.column_groups_to_load.emplace_back(7, ids);
     std::reverse(ids.begin(), ids.end());
     diff.column_groups_to_replace.emplace_back(7, ids);
-    const auto estimate =
-        EstimateLoadDiffResources(request, target, diff, layout);
+    auto estimate = EstimateLoadDiffResources(request, target, diff, layout);
     EXPECT_EQ(estimate.added_memory_bytes, 8192);
     EXPECT_EQ(estimate.resources.max_memory_bytes, 12288);
+    diff.column_groups_to_load.clear();
+    diff.column_groups_to_replace.clear();
+    for (const auto id : ids) {
+        diff.column_groups_to_lazyload.emplace_back(7,
+                                                    std::vector<FieldId>{id});
+    }
+    estimate = EstimateLoadDiffResources(request, target, diff, layout);
+    EXPECT_EQ(estimate.added_memory_bytes, 4096);
+    EXPECT_EQ(estimate.profile.read_bytes, 256 * 4096);
+}
+
+TEST_F(SegmentResourceEstimatorTest,
+       DisjointProjectionsShareResidencyNotScratch) {
+    for (const bool fallback : {false, true}) {
+        for (const int mmap_mode : {0, 1, 2}) {
+            const bool all_mmap = mmap_mode == 1;
+            const bool mixed_mmap = mmap_mode == 2;
+            proto::cgo::BatchLoadResourceRequest request;
+            request.set_mmap_scalar_field(all_mmap);
+            auto* input = AddFieldSegment(request, proto::schema::Int64, 4096);
+            auto* pk = input->mutable_schema()->mutable_fields(0);
+            pk->set_name("pk");
+            pk->set_is_primary_key(true);
+            auto* group = input->mutable_fields(0);
+            group->set_fieldid(fallback ? 70 : 7);
+            group->add_child_fields(100);
+            for (int64_t id : {101, 102}) {
+                auto* field = input->mutable_schema()->add_fields();
+                field->set_fieldid(id);
+                field->set_name(std::to_string(id));
+                field->set_data_type(proto::schema::Int64);
+                if (mixed_mmap && id == 102) {
+                    auto* mmap = field->add_type_params();
+                    mmap->set_key("mmap.enabled");
+                    mmap->set_value("true");
+                }
+                group->add_child_fields(id);
+            }
+            const auto schema = Schema::ParseFrom(input->schema());
+            const auto layout = std::make_shared<const SealedFieldLayout>(
+                schema, LoadScope::FromLegacySchema(*schema));
+            proto::segcore::SegmentLoadInfo info;
+            SegmentLoadInfo target(info, layout);
+            LoadDiff diff;
+            diff.column_groups_to_load.emplace_back(
+                7, std::vector<FieldId>{FieldId(100)});
+            diff.column_groups_to_lazyload.emplace_back(
+                7, std::vector<FieldId>{FieldId(101)});
+            diff.column_groups_to_lazyreplace.emplace_back(
+                7, std::vector<FieldId>{FieldId(102)});
+            auto estimate =
+                EstimateLoadDiffResources(request, target, diff, layout);
+            EXPECT_EQ(estimate.added_memory_bytes, all_mmap ? 0 : 4096);
+            EXPECT_EQ(estimate.added_disk_bytes, mmap_mode != 0 ? 4096 : 0);
+            EXPECT_EQ(estimate.profile.read_bytes, 3 * 4096);
+            EXPECT_EQ(estimate.profile.read_task_bytes, 4096);
+            EXPECT_EQ(estimate.profile.memory_base, all_mmap ? 0 : 4096);
+            EXPECT_EQ(estimate.profile.disk_base, mmap_mode != 0 ? 4096 : 0);
+            // A repeated field can require a second allocation, even in one descriptor.
+            diff.column_groups_to_replace.emplace_back(
+                7, std::vector<FieldId>{FieldId(101)});
+            estimate = EstimateLoadDiffResources(request, target, diff, layout);
+            EXPECT_EQ(estimate.added_memory_bytes, all_mmap ? 0 : 8192);
+            EXPECT_EQ(estimate.added_disk_bytes,
+                      all_mmap ? 8192 : (mixed_mmap ? 4096 : 0));
+            EXPECT_EQ(estimate.profile.read_bytes, 4 * 4096);
+        }
+    }
+}
+
+TEST_F(SegmentResourceEstimatorTest,
+       FallbackProjectionsShareOnlyCommonDescriptors) {
+    proto::cgo::BatchLoadResourceRequest request;
+    auto* input = AddFieldSegment(request, proto::schema::Int64, 4096);
+    auto* pk = input->mutable_schema()->mutable_fields(0);
+    pk->set_name("pk");
+    pk->set_is_primary_key(true);
+    input->mutable_fields(0)->add_child_fields(100);
+    input->mutable_fields(0)->add_child_fields(101);
+    for (int64_t id : {101, 102}) {
+        auto* field = input->mutable_schema()->add_fields();
+        field->set_fieldid(id);
+        field->set_name(std::to_string(id));
+        field->set_data_type(proto::schema::Int64);
+    }
+    auto* second = input->add_fields();
+    second->set_fieldid(102);
+    second->add_binlogs()->set_memory_size(2048);
+    const auto schema = Schema::ParseFrom(input->schema());
+    const auto layout = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope::FromLegacySchema(*schema));
+    proto::segcore::SegmentLoadInfo info;
+    SegmentLoadInfo target(info, layout);
+    LoadDiff diff;
+    diff.column_groups_to_load.emplace_back(
+        7, std::vector<FieldId>{FieldId(100), FieldId(102)});
+    diff.column_groups_to_lazyload.emplace_back(
+        8, std::vector<FieldId>{FieldId(101)});
+    const auto estimate =
+        EstimateLoadDiffResources(request, target, diff, layout);
+    EXPECT_EQ(estimate.added_memory_bytes, 4096 + 2048);
+    EXPECT_EQ(estimate.profile.read_bytes, 2 * 4096 + 2048);
 }
 
 TEST_F(SegmentResourceEstimatorTest, MissingGroupsShareWholeInputFallback) {

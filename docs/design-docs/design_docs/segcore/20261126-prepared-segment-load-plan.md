@@ -182,6 +182,8 @@ Only these prepared deferred projections omit payload costs from `loading`. They
 
 When supplied size metadata cannot identify a column group, field membership is used when available. Unmatched projections share one whole-input fallback instead of each copying every supplied binlog.
 
+For internal projections with resolved descriptor membership, disjoint fields share one whole-descriptor resident allowance per storage mode (heap or mmap). Repeated fields retain an additional allowance because separate operations can allocate again. Every projection keeps its reader, offset and writer scratch estimates. External and unresolved projections retain conservative accounting. Prepared estimates do not collect native GPU result arrays; the existing Go GPU admission check remains responsible for those requirements.
+
 Missing field sizes or encrypted-slice information retain conservative estimates. Unknown encryption status is not treated as unencrypted. This phase does not change persisted meta/loadinfo protobuf definitions.
 
 ## Go and C++ Responsibilities
