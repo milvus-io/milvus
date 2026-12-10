@@ -24,7 +24,6 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
-	"github.com/milvus-io/milvus/internal/proxy/privilege"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/commonpbutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -85,12 +84,7 @@ func (node *Proxy) authorizeImportMutation(ctx context.Context, jobID int64) err
 }
 
 func importSubject(ctx context.Context) (rbacSubject, error) {
-	subject, err := resourceSubject(ctx)
-	if err != nil || subject.bypass {
-		return subject, err
-	}
-	subject.bypass, err = privilege.HasGlobalCollectionPrivilege(subject.roleNames, commonpb.ObjectPrivilege_PrivilegeImport.String())
-	return subject, err
+	return resourceSubject(ctx, commonpb.ObjectPrivilege_PrivilegeImport.String())
 }
 
 func (node *Proxy) authorizeImportResource(ctx context.Context, collectionID int64, resource *collectionResource, subject rbacSubject) error {
