@@ -57,6 +57,9 @@ type listingCoordinator struct {
 	loadRequests  [][]int64
 	describeUsers []string // user of each DescribeCollection, "" for none
 	listUsers     []string // user of each ShowCollections, "" for none
+
+	// listErr, when set, fails every ShowCollections.
+	listErr error
 }
 
 // outgoingUser returns the user an RPC carries, or "" if it carries none.
@@ -112,6 +115,9 @@ func (c *listingCoordinator) ShowCollections(ctx context.Context, req *milvuspb.
 	c.listRequests = append(c.listRequests, proto.Clone(req).(*milvuspb.ShowCollectionsRequest))
 	user := outgoingUser(ctx)
 	c.listUsers = append(c.listUsers, user)
+	if c.listErr != nil {
+		return &milvuspb.ShowCollectionsResponse{Status: merr.Status(c.listErr)}, nil
+	}
 	selected := map[string]bool{}
 	for _, name := range req.GetCollectionNames() {
 		selected[name] = true
@@ -168,6 +174,49 @@ func showInMemory(t *testing.T, coord *listingCoordinator, cache Cache, names ..
 	return task.result, nil
 }
 
+// probeCoordinator lists "visible" for the caller and, if withProbe, also has
+// "probe", which the caller may not list.
+func probeCoordinator(withProbe bool) *listingCoordinator {
+	coord := &listingCoordinator{
+		collections: map[string]int64{"visible": 1},
+		aliases:     map[string]string{},
+		listable:    map[int64]bool{1: true},
+	}
+	if withProbe {
+		coord.collections["probe"] = 2
+	}
+	return coord
+}
+
+func newListingCache(t *testing.T, coord *listingCoordinator) *metacache.MetaCache {
+	cache, err := metacache.NewMetaCache(coord)
+	require.NoError(t, err)
+	t.Cleanup(cache.Close)
+	return cache
+}
+
+// notFoundStatus is the status of a name that resolves to no collection. It is
+// written out, not taken from the code under test, and it is what the
+// metadata cache itself returns for such a name, which
+// TestShowCollectionsInMemoryReportsFirstUnreturnableName checks.
+func notFoundStatus(collectionName string) *commonpb.Status {
+	reason := "collection not found[database=" + util.DefaultDBName + "][collection=" + collectionName + "]"
+	return &commonpb.Status{
+		ErrorCode: commonpb.ErrorCode_CollectionNotExists,
+		Reason:    reason,
+		Code:      100,
+		Retriable: false,
+		Detail:    reason,
+		ExtraInfo: map[string]string{merr.InputErrorFlagKey: "true"},
+	}
+}
+
+func assertNotFound(t *testing.T, err error, collectionName string) {
+	t.Helper()
+	assert.True(t, proto.Equal(notFoundStatus(collectionName), merr.Status(err)),
+		"want %v, got %v", notFoundStatus(collectionName), merr.Status(err))
+}
+
 // A collection the caller may not list must not become visible because the
 // shared metadata cache can resolve its name, whether or not another caller
 // has already warmed the cache.
@@ -221,6 +270,7 @@ func TestShowCollectionsInMemoryHidesUnlistedCollections(t *testing.T) {
 			require.Error(t, absentErr)
 			assert.True(t, proto.Equal(merr.Status(hiddenErr), merr.Status(absentErr)),
 				"warm=%v %s: an unlisted collection must look absent: %v / %v", warm, name, hiddenErr, absentErr)
+			assertNotFound(t, absentErr, name)
 		}
 	}
 
@@ -256,23 +306,9 @@ func TestShowCollectionsInMemoryHidesUnlistedCollections(t *testing.T) {
 func TestShowCollectionsInMemoryReportsFirstUnreturnableName(t *testing.T) {
 	paramtable.Init()
 	metacache.MockPublishedSchemaForTest(t)
-	newCoord := func(withProbe bool) *listingCoordinator {
-		coord := &listingCoordinator{
-			collections: map[string]int64{"visible": 1},
-			aliases:     map[string]string{},
-			listable:    map[int64]bool{1: true},
-		}
-		if withProbe {
-			coord.collections["probe"] = 2
-		}
-		return coord
-	}
-	newCache := func(coord *listingCoordinator) *metacache.MetaCache {
-		cache, err := metacache.NewMetaCache(coord)
-		require.NoError(t, err)
-		t.Cleanup(cache.Close)
-		return cache
-	}
+	// The metadata cache reports an absent name with notFoundStatus.
+	_, err := newListingCache(t, probeCoordinator(false)).GetCollectionInfo(context.Background(), util.DefaultDBName, "never_existed", 0)
+	assertNotFound(t, err, "never_existed")
 
 	for _, tc := range []struct {
 		names    []string
@@ -283,8 +319,8 @@ func TestShowCollectionsInMemoryReportsFirstUnreturnableName(t *testing.T) {
 		{[]string{"never_existed", "probe"}, "never_existed"},
 	} {
 		for _, warm := range []bool{false, true} {
-			hidden := newCoord(true)
-			cache := newCache(hidden)
+			hidden := probeCoordinator(true)
+			cache := newListingCache(t, hidden)
 			if warm {
 				_, err := cache.GetCollectionID(context.Background(), util.DefaultDBName, "probe")
 				require.NoError(t, err)
@@ -293,12 +329,12 @@ func TestShowCollectionsInMemoryReportsFirstUnreturnableName(t *testing.T) {
 			require.ErrorIs(t, hiddenErr, merr.ErrCollectionNotFound)
 			assert.Empty(t, hidden.loadRequests)
 
-			absent := newCoord(false)
-			_, absentErr := showInMemory(t, absent, newCache(absent), tc.names...)
+			absent := probeCoordinator(false)
+			_, absentErr := showInMemory(t, absent, newListingCache(t, absent), tc.names...)
 			require.ErrorIs(t, absentErr, merr.ErrCollectionNotFound)
 			assert.True(t, proto.Equal(merr.Status(hiddenErr), merr.Status(absentErr)),
 				"warm=%v %v: a hidden collection must look absent: %v / %v", warm, tc.names, hiddenErr, absentErr)
-			assert.Contains(t, hiddenErr.Error(), "[collection="+tc.reported+"]")
+			assertNotFound(t, absentErr, tc.reported)
 		}
 	}
 }
@@ -333,5 +369,53 @@ func TestShowCollectionsInMemoryDroppingCollectionLooksAbsent(t *testing.T) {
 		assert.True(t, proto.Equal(merr.Status(droppingErr), merr.Status(absentErr)),
 			"%v: %v / %v", names, droppingErr, absentErr)
 		assert.NotContains(t, droppingErr.Error(), "449000000000000123")
+		assertNotFound(t, absentErr, "gone")
+	}
+}
+
+// A cached name is checked by the collection ID it resolves to. When the name
+// has since passed to another collection, the cached collection is not the
+// one RootCoord lists under the name, and its load state is not read.
+func TestShowCollectionsInMemoryChecksCachedCollectionID(t *testing.T) {
+	paramtable.Init()
+	metacache.MockPublishedSchemaForTest(t)
+	for _, names := range [][]string{{"probe"}, {"visible", "probe"}} {
+		coord := probeCoordinator(true)
+		cache := newListingCache(t, coord)
+		_, err := cache.GetCollectionID(context.Background(), util.DefaultDBName, "probe")
+		require.NoError(t, err)
+
+		// Collection 2 is renamed, and a collection the caller may list
+		// takes its old name.
+		coord.collections["renamed"] = 2
+		coord.collections["probe"] = 5
+		coord.listable[5] = true
+
+		_, err = showInMemory(t, coord, cache, names...)
+		assertNotFound(t, err, "probe")
+		assert.Empty(t, coord.loadRequests, "%v: load state of the cached collection must not be read", names)
+	}
+}
+
+// RootCoord is asked whether or not the names resolve, so a failed listing
+// fails a request the same way whether a name is absent or only hidden, and
+// an absent name never selects every collection.
+func TestShowCollectionsInMemoryListingFailureLooksTheSame(t *testing.T) {
+	paramtable.Init()
+	metacache.MockPublishedSchemaForTest(t)
+	listErr := merr.WrapErrServiceUnavailable("listing failed")
+	for _, names := range [][]string{{"probe"}, {"never_existed", "probe"}, {"visible", "probe"}} {
+		hidden := probeCoordinator(true)
+		hidden.listErr = listErr
+		_, hiddenErr := showInMemory(t, hidden, newListingCache(t, hidden), names...)
+		require.ErrorIs(t, hiddenErr, merr.ErrServiceUnavailable)
+
+		absent := probeCoordinator(false)
+		absent.listErr = listErr
+		_, absentErr := showInMemory(t, absent, newListingCache(t, absent), names...)
+		assert.True(t, proto.Equal(merr.Status(hiddenErr), merr.Status(absentErr)),
+			"%v: %v / %v", names, hiddenErr, absentErr)
+		require.Len(t, absent.listRequests, 1)
+		assert.Equal(t, names, absent.listRequests[0].GetCollectionNames(), "an absent name is selected as given")
 	}
 }

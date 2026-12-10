@@ -1897,12 +1897,17 @@ func (t *ShowCollectionsTask) Execute(ctx context.Context) error {
 		// 0 marks a name that resolves to no collection. It is reported below,
 		// in request order, exactly like a collection RootCoord does not list,
 		// so the first name that cannot be returned is the same whether a
-		// name is absent or only hidden from the caller.
+		// name is absent or only hidden from the caller. RootCoord is asked
+		// in both cases, so a failed listing fails both the same way.
 		requestedIDs = make([]UniqueID, len(t.CollectionNames))
 		collectionNames := make([]string, 0, len(t.CollectionNames))
 		for offset, collectionName := range t.CollectionNames {
 			collectionInfo, err := t.GetMetaCache().GetCollectionInfo(metadataCtx, t.GetDbName(), collectionName, 0)
 			if errors.Is(err, merr.ErrCollectionNotFound) {
+				// Select the name as given, so that the selection is never
+				// empty: an empty one lists every collection. A collection
+				// listed under it still matches no requested ID.
+				collectionNames = append(collectionNames, collectionName)
 				continue
 			}
 			if err != nil {
@@ -1912,10 +1917,6 @@ func (t *ShowCollectionsTask) Execute(ctx context.Context) error {
 			}
 			requestedIDs[offset] = collectionInfo.CollID
 			collectionNames = append(collectionNames, collectionInfo.Schema.GetName())
-		}
-		if requestedIDs[0] == 0 {
-			// The first name cannot be returned, whatever RootCoord lists.
-			return collectionNotFoundByName(t.GetDbName(), t.CollectionNames[0])
 		}
 		// RootCoord selects by collection name, not by alias.
 		request = proto.Clone(request).(*milvuspb.ShowCollectionsRequest)
