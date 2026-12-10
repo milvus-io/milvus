@@ -84,8 +84,8 @@ RawExprCacheAdapter::EnsureLookup(bool on_prefetch_thread) {
             // Path selection publishes the reader inspected by SupportsRawExprCache().
             if (segment == nullptr ||
                 !manager.CanCacheSegment(segment->type()) ||
-                !input_->EnsureExecPathDetermined(on_prefetch_thread) ||
-                input_->GetExecPath() != ExprExecPath::RawData ||
+                input_->GetExecPath(on_prefetch_thread) !=
+                    ExprExecPath::RawData ||
                 !input_->SupportsRawExprCache()) {
                 return;
             }
@@ -455,6 +455,11 @@ RawExprCacheAdapter::IsSource() const {
 void
 RawExprCacheAdapter::MarkNullRejecting() {
     input_->MarkNullRejecting();
+}
+
+void
+RawExprCacheAdapter::SetFilterNegated(bool negated) {
+    input_->SetFilterNegated(negated);
 }
 
 bool

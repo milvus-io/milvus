@@ -36,6 +36,12 @@ class PhyLogicalUnaryExpr : public Expr {
         const std::string& name,
         milvus::OpContext* op_ctx)
         : Expr(DataType::BOOL, std::move(input), name, op_ctx), expr_(expr) {
+        SetFilterNegated(false);
+    }
+
+    void
+    SetFilterNegated(bool negated) override {
+        Expr::SetFilterNegated(!negated);
     }
 
     void

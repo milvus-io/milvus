@@ -254,7 +254,7 @@ PhyExistsFilterExpr::EvalJsonExistsForDataSegment(EvalCtx& context) {
 // need raw JSON, and EXISTS stays two-valued even for a null JSON field.
 void
 PhyExistsFilterExpr::RecheckLegacyJsonStatsExists(TargetBitmapView result) {
-    if (!recheck_legacy_json_stats_nulls_ || result.all()) {
+    if (result.all()) {
         return;
     }
     // Keep a bounded default batch even when batch_size_ is the full segment.
@@ -399,7 +399,11 @@ PhyExistsFilterExpr::EvalJsonExistsForDataSegmentByStats() {
                         });
                 }
 
-                RecheckLegacyJsonStatsExists(res_view);
+                if (filter_negated_ &&
+                    !index->CanUseForPath(pointer,
+                                          /*include_descendants=*/true)) {
+                    RecheckLegacyJsonStatsExists(res_view);
+                }
                 TargetBitmap valid(active_count_, true);
                 return {std::move(res), std::move(valid)};
             },

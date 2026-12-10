@@ -100,14 +100,18 @@ class PhyExistsFilterExpr : public SegmentExpr {
         return true;
     }
 
-    bool
-    JsonStatsRequiresDescendants() const override {
-        return true;
+    void
+    SetFilterNegated(bool negated) override {
+        filter_negated_ = negated;
     }
 
-    bool
-    SupportsLegacyJsonStatsRecheck() const override {
-        return true;
+    ExprCacheSignature
+    CacheSignature() const override {
+        // Positive EXISTS may retain legacy false negatives. Never reuse that
+        // bitmap beneath NOT, where those bits would become false positives.
+        auto signature = Expr::CacheSignature();
+        // Domains 1/2 are raw leaves; 3 is the excluded-row whole filter.
+        return filter_negated_ ? signature.Derive(4) : signature;
     }
 
     void
@@ -127,6 +131,7 @@ class PhyExistsFilterExpr : public SegmentExpr {
     RecheckLegacyJsonStatsExists(TargetBitmapView result);
 
  private:
+    bool filter_negated_{false};
     std::shared_ptr<const milvus::expr::ExistsExpr> expr_;
     PinWrapper<index::BsonInvertedIndex*> bson_index_{nullptr};
 };

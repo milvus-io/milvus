@@ -266,6 +266,12 @@ CompileExpressions(const std::vector<expr::TypedExprPtr>& sources,
         OptimizeCompiledExprs(context, exprs);
     }
 
+    // Apply polarity to the final tree before cache decoration or prefetch so
+    // every EXISTS leaf has its final cache identity.
+    for (const auto& expr : exprs) {
+        expr->SetFilterNegated(false);
+    }
+
     if (ExprResCacheManager::IsEnabled()) {
         auto* query_context = context->get_query_context();
         DecorateRawExprCache(exprs,

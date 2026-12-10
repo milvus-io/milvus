@@ -87,19 +87,6 @@ class PhyTermFilterExpr : public SegmentExpr {
     }
 
     bool
-    SupportsLegacyJsonStatsRecheck() const override {
-        return !expr_->is_in_field_ && !expr_->vals_.empty() &&
-               std::all_of(
-                   expr_->vals_.begin(),
-                   expr_->vals_.end(),
-                   [](const auto& value) {
-                       return value.val_case() ==
-                                  proto::plan::GenericValue::kStringVal &&
-                              !value.string_val().empty();
-                   });
-    }
-
-    bool
     CanUseOffsetsForSequentialBatch() override {
         EnsureExecPathDetermined();
         return expr_->column_.element_level_ &&

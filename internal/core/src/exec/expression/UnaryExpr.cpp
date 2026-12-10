@@ -1466,10 +1466,6 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJsonByStats() {
                 op_ctx_, bson_index_, pointer, shared_executor);
         }
 
-        if constexpr (std::is_same_v<ExprValueType, std::string>) {
-            RecheckLegacyJsonStatsValidity(valid_res_view);
-        }
-
         // for NotEqual: flip the result
         if (expr_->op_type_ == proto::plan::OpType::NotEqual) {
             cached_index_chunk_res_->flip();

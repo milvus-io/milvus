@@ -968,8 +968,8 @@ CheckStringPredicatePrefetch(StatsLoadFailure failure,
     if (failure == StatsLoadFailure::Persistent) {
         EXPECT_ANY_THROW(evaluated->Eval(context, rows));
         EXPECT_EQ(counted.translator->LoadCount(), 2);
-        // A failed demand selection stays terminal for cleanup and later calls.
-        EXPECT_ANY_THROW(evaluated->WaitPrefetch());
+        // Cleanup only joins prefetch; it does not retry a failed demand read.
+        EXPECT_NO_THROW(evaluated->WaitPrefetch());
         EXPECT_EQ(counted.translator->LoadCount(), 2);
         return;
     }
@@ -2929,7 +2929,7 @@ TEST(JsonStatsExistsTest, EmptyContainersMatchRawAfterReload) {
     }
 }
 
-TEST(JsonStatsEmptyStringTest, NewAndLegacyStatsAgreeWithRawFilters) {
+TEST(JsonStatsEmptyStringTest, LegacyFiltersKeepStatsWithoutFalsePositives) {
     const std::vector<std::string> pattern = {R"({"k":"","n":1})",
                                               R"({"k":"x","n":2})",
                                               R"({"k":"","n":3})",
@@ -3028,9 +3028,15 @@ TEST(JsonStatsEmptyStringTest, NewAndLegacyStatsAgreeWithRawFilters) {
             TargetBitmapView er(expected->GetRawData(), expected->size());
             TargetBitmapView ar(actual->GetRawData(), actual->size());
             for (size_t i = 0; i < raw.size(); ++i) {
-                EXPECT_EQ(av[i], ev[i]) << "validity, row " << i;
-                if (ev[i]) {
-                    EXPECT_EQ(ar[i], er[i]) << "result, row " << i;
+                if (legacy) {
+                    // Missing matches are accepted for legacy artifacts, but
+                    // no expression may select a row rejected by raw JSON.
+                    EXPECT_FALSE(ar[i] && av[i] && !(er[i] && ev[i])) << i;
+                } else {
+                    EXPECT_EQ(av[i], ev[i]) << "validity, row " << i;
+                    if (ev[i]) {
+                        EXPECT_EQ(ar[i], er[i]) << "result, row " << i;
+                    }
                 }
             }
         };
@@ -3051,9 +3057,7 @@ TEST(JsonStatsEmptyStringTest, NewAndLegacyStatsAgreeWithRawFilters) {
                                                raw.size(),
                                                raw.size(),
                                                0);
-        EXPECT_EQ(physical.GetExecPath(),
-                  legacy ? exec::ExprExecPath::RawData
-                         : exec::ExprExecPath::JsonStats);
+        EXPECT_EQ(physical.GetExecPath(), exec::ExprExecPath::JsonStats);
         proto::plan::GenericValue other;
         other.set_string_val("y");
         for (const auto* text : {"", "x"}) {
@@ -3078,11 +3082,8 @@ TEST(JsonStatsEmptyStringTest, NewAndLegacyStatsAgreeWithRawFilters) {
                                                        raw.size(),
                                                        raw.size(),
                                                        0);
-                const bool recheck = op == proto::plan::OpType::Equal &&
-                                     !value.string_val().empty();
                 EXPECT_EQ(physical.GetExecPath(),
-                          !legacy || recheck ? exec::ExprExecPath::JsonStats
-                                             : exec::ExprExecPath::RawData);
+                          exec::ExprExecPath::JsonStats);
                 check(unary);
                 check(std::make_shared<expr::LogicalUnaryExpr>(
                     expr::LogicalUnaryExpr::OpType::LogicalNot, unary));
@@ -3101,14 +3102,12 @@ TEST(JsonStatsEmptyStringTest, NewAndLegacyStatsAgreeWithRawFilters) {
                                                   raw.size(),
                                                   0);
             EXPECT_EQ(term_physical.GetExecPath(),
-                      !legacy || !value.string_val().empty()
-                          ? exec::ExprExecPath::JsonStats
-                          : exec::ExprExecPath::RawData);
+                      exec::ExprExecPath::JsonStats);
             check(term);
             check(std::make_shared<expr::LogicalUnaryExpr>(
                 expr::LogicalUnaryExpr::OpType::LogicalNot, term));
-            // A surrounding NOT must see the repaired validity even through
-            // another logical operator, not only when directly wrapping IN.
+            // Compound negation must not turn an EXISTS false negative into
+            // a selected row, even though scalar validity remains UNKNOWN.
             for (auto op : {expr::LogicalBinaryExpr::OpType::And,
                             expr::LogicalBinaryExpr::OpType::Or}) {
                 auto combined = std::make_shared<expr::LogicalBinaryExpr>(
@@ -3130,8 +3129,7 @@ TEST(JsonStatsEmptyStringTest, NewAndLegacyStatsAgreeWithRawFilters) {
                                                    raw.size(),
                                                    0);
             EXPECT_EQ(mixed_physical.GetExecPath(),
-                      legacy ? exec::ExprExecPath::RawData
-                             : exec::ExprExecPath::JsonStats);
+                      exec::ExprExecPath::JsonStats);
             check(mixed_term);
             check(std::make_shared<expr::BinaryRangeFilterExpr>(
                 column, value, value, true, true));
@@ -3297,7 +3295,8 @@ void
 CheckJsonStatsReads(JsonStatsReadFixture& fixture,
                     const expr::TypedExprPtr& filter,
                     const std::vector<int64_t>& expected_reads,
-                    bool null_rejecting = false) {
+                    bool null_rejecting = false,
+                    bool allow_false_negatives = false) {
     const auto rows = fixture.snapshot->get_row_count();
     milvus::test::ExprBatchSizeGuard batch_size(37);
     auto expected =
@@ -3330,7 +3329,12 @@ CheckJsonStatsReads(JsonStatsReadFixture& fixture,
         TargetBitmapView actual(column->GetRawData(), column->size());
         TargetBitmapView valid(column->GetValidRawData(), column->size());
         for (int64_t i = 0; i < column->size(); ++i) {
-            if (null_rejecting) {
+            if (allow_false_negatives) {
+                EXPECT_FALSE(
+                    actual[i] && valid[i] &&
+                    !(expected_res[seen + i] && expected_valid[seen + i]))
+                    << seen + i;
+            } else if (null_rejecting) {
                 EXPECT_EQ(actual[i] && valid[i],
                           expected_res[seen + i] && expected_valid[seen + i])
                     << seen + i;
@@ -3357,7 +3361,7 @@ CheckJsonStatsReads(JsonStatsReadFixture& fixture,
 
 }  // namespace
 
-TEST(JsonStatsEmptyStringTest, NullRejectingFiltersSkipValidityOnlyRechecks) {
+TEST(JsonStatsEmptyStringTest, LegacyScalarFiltersKeepCacheWithoutRawRechecks) {
     auto& cache = exec::ExprResCacheManager::Instance();
     const bool was_enabled = exec::ExprResCacheManager::IsEnabled();
     auto cleanup = folly::makeGuard([&] {
@@ -3384,7 +3388,6 @@ TEST(JsonStatsEmptyStringTest, NullRejectingFiltersSkipValidityOnlyRechecks) {
     constexpr int64_t n = 2 * DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE + 11;
     std::vector<std::string> raw, legacy;
     std::vector<uint8_t> valid((n + 7) / 8, 0);
-    std::vector<int64_t> unresolved, exists_unresolved;
     for (int64_t row = 0; row < n; ++row) {
         const auto kind = row % pattern.size();
         raw.push_back(pattern[kind]);
@@ -3393,16 +3396,7 @@ TEST(JsonStatsEmptyStringTest, NullRejectingFiltersSkipValidityOnlyRechecks) {
         if (kind != 8) {
             valid[row / 8] |= 1 << (row % 8);
         }
-        if (kind >= 4) {
-            unresolved.push_back(row);
-            // Shared numeric values already establish existence.
-            if (kind != 7) {
-                exists_unresolved.push_back(row);
-            }
-        }
     }
-    ASSERT_GT(unresolved.size(), DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE);
-    ASSERT_NE(unresolved.size() % DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE, 0);
     for (bool old : {false, true}) {
         auto fixture =
             MakeJsonStatsReadFixture(raw, old ? legacy : raw, valid, old);
@@ -3413,7 +3407,7 @@ TEST(JsonStatsEmptyStringTest, NullRejectingFiltersSkipValidityOnlyRechecks) {
         proto::plan::GenericValue foo, bar;
         foo.set_string_val("foo");
         bar.set_string_val("bar");
-        const std::vector<expr::TypedExprPtr> filters{
+        std::vector<expr::TypedExprPtr> filters{
             std::make_shared<expr::UnaryRangeFilterExpr>(
                 column,
                 proto::plan::OpType::Equal,
@@ -3423,6 +3417,24 @@ TEST(JsonStatsEmptyStringTest, NullRejectingFiltersSkipValidityOnlyRechecks) {
                 column,
                 std::vector<proto::plan::GenericValue>{foo, bar},
                 false)};
+        proto::plan::GenericValue empty;
+        empty.set_string_val("");
+        for (auto op : {proto::plan::OpType::Equal,
+                        proto::plan::OpType::NotEqual,
+                        proto::plan::OpType::LessThan,
+                        proto::plan::OpType::GreaterEqual,
+                        proto::plan::OpType::PrefixMatch,
+                        proto::plan::OpType::InnerMatch}) {
+            filters.push_back(std::make_shared<expr::UnaryRangeFilterExpr>(
+                column,
+                op,
+                op == proto::plan::OpType::Equal ? empty : foo,
+                std::vector<proto::plan::GenericValue>{}));
+        }
+        filters.push_back(std::make_shared<expr::TermFilterExpr>(
+            column, std::vector<proto::plan::GenericValue>{empty, foo}, false));
+        filters.push_back(std::make_shared<expr::BinaryRangeFilterExpr>(
+            column, empty, foo, true, true));
         for (bool cache_enabled : {false, true}) {
             exec::ExprResCacheManager::SetEnabled(cache_enabled);
             for (const auto& filter : filters) {
@@ -3439,40 +3451,159 @@ TEST(JsonStatsEmptyStringTest, NullRejectingFiltersSkipValidityOnlyRechecks) {
                                          filter->CacheSignature()),
                                      cached);
                 };
-                // A direct filter needs no raw JSON to recover FALSE vs UNKNOWN.
-                // Only complete new-format results may enter the shared cache.
-                CheckJsonStatsReads(fixture, filter, {}, true);
-                EXPECT_EQ(has_cached_leaf(), cache_enabled && !old);
-
-                // NOT must still repair empty-string validity after that filter.
-                // The null-rejecting mark stops at NOT, preserving its operand.
+                // Preserve legacy UNKNOWNs, including beneath NOT, and keep
+                // the shared result cache available in both consumer contexts.
+                CheckJsonStatsReads(fixture, filter, {}, true, old);
+                EXPECT_EQ(has_cached_leaf(), cache_enabled);
                 auto negated = std::make_shared<expr::LogicalUnaryExpr>(
                     expr::LogicalUnaryExpr::OpType::LogicalNot, filter);
-                const auto repairs = old ? unresolved : std::vector<int64_t>{};
-                CheckJsonStatsReads(fixture, negated, repairs, true);
+                CheckJsonStatsReads(fixture, negated, {}, true, old);
                 EXPECT_EQ(has_cached_leaf(), cache_enabled);
-
-                // Complete cached results are safe for both consumers, in either
-                // order. With caching disabled, NOT continues to repair validity.
-                CheckJsonStatsReads(fixture, filter, {}, true);
-                CheckJsonStatsReads(
-                    fixture,
-                    negated,
-                    cache_enabled ? std::vector<int64_t>{} : repairs,
-                    true);
-                CheckJsonStatsReads(
-                    fixture,
-                    filter,
-                    cache_enabled ? std::vector<int64_t>{} : repairs);
+                CheckJsonStatsReads(fixture, filter, {}, false, old);
+                CheckJsonStatsReads(fixture, negated, {}, false, old);
             }
-            // EXISTS repairs can change matches, so the mark must not skip them.
+            // Positive EXISTS also accepts legacy false negatives without raw reads.
             cache.Clear();
             auto exists = std::make_shared<expr::ExistsExpr>(column);
-            CheckJsonStatsReads(
-                fixture,
-                exists,
-                old ? exists_unresolved : std::vector<int64_t>{},
-                true);
+            CheckJsonStatsReads(fixture, exists, {}, true, old);
+        }
+    }
+}
+
+TEST(JsonStatsEmptyStringTest, NegatedExistsSeparatesCacheAndTracksPolarity) {
+    auto& cache = exec::ExprResCacheManager::Instance();
+    const bool was_enabled = exec::ExprResCacheManager::IsEnabled();
+    auto cleanup = folly::makeGuard([&] {
+        cache.Clear();
+        cache.SetConfig(exec::CacheConfig{});
+        exec::ExprResCacheManager::SetEnabled(was_enabled);
+    });
+    exec::CacheConfig config;
+    config.mode = exec::CacheMode::Memory;
+    config.admission_threshold = 1;
+    config.mem_min_eval_duration_us = 0;
+    ASSERT_TRUE(cache.SetConfig(config));
+
+    std::vector<std::string> raw(17, R"({"a":"foo","n":1})");
+    raw[12] = R"({"a":"","n":1})";
+    raw[13] = R"({"a":"bar","n":1})";
+    raw[14] = R"({"n":1})";
+    raw[15] = R"({"a":null,"n":1})";
+    auto legacy = raw;
+    legacy[12] = R"({"a":null,"n":1})";
+    auto negate = [](const expr::TypedExprPtr& input) {
+        return std::make_shared<expr::LogicalUnaryExpr>(
+            expr::LogicalUnaryExpr::OpType::LogicalNot, input);
+    };
+    for (bool old : {false, true}) {
+        auto fixture = MakeJsonStatsReadFixture(
+            raw, old ? legacy : raw, {0xff, 0xff, 0x00}, old);
+        auto exists = std::make_shared<expr::ExistsExpr>(
+            expr::ColumnInfo(fixture.fid, DataType::JSON, {"a"}));
+        auto negative = negate(exists);
+        const auto repairs =
+            old ? std::vector<int64_t>{12, 14, 15, 16} : std::vector<int64_t>{};
+        for (bool cache_enabled : {false, true}) {
+            exec::ExprResCacheManager::SetEnabled(cache_enabled);
+            for (bool negative_first : {false, true}) {
+                SCOPED_TRACE(::testing::Message()
+                             << "legacy=" << old << " cache=" << cache_enabled
+                             << " negative_first=" << negative_first);
+                cache.Clear();
+                if (negative_first) {
+                    CheckJsonStatsReads(fixture, negative, repairs);
+                    CheckJsonStatsReads(fixture, exists, {}, false, old);
+                } else {
+                    CheckJsonStatsReads(fixture, exists, {}, false, old);
+                    // A positive cached bitmap must never suppress this repair.
+                    CheckJsonStatsReads(fixture, negative, repairs);
+                }
+                CheckJsonStatsReads(fixture, exists, {}, false, old);
+                CheckJsonStatsReads(
+                    fixture,
+                    negative,
+                    cache_enabled ? std::vector<int64_t>{} : repairs);
+            }
+
+            if (cache_enabled) {
+                auto check_whole_exists = [&] {
+                    fixture.column->rows.clear();
+                    auto context = std::make_shared<exec::QueryContext>(
+                        DEAFULT_QUERY_ID,
+                        fixture.segment.get(),
+                        raw.size(),
+                        MAX_TIMESTAMP);
+                    context->set_read_snapshot(fixture.snapshot);
+                    context->set_enable_expr_cache(true);
+                    auto plan = std::make_shared<plan::FilterBitsNode>(
+                        DEFAULT_PLANNODE_ID, exists);
+                    auto fragment = plan::PlanFragment(plan);
+                    auto result = query::ExecPlanNodeVisitor::ExecuteTask(
+                        fragment, context);
+                    auto column = std::dynamic_pointer_cast<ColumnVector>(
+                        result->childrens()[0]);
+                    ASSERT_NE(column, nullptr);
+                    ASSERT_EQ(column->size(), raw.size());
+                    TargetBitmapView excluded(column->GetRawData(), raw.size());
+                    for (size_t row = 0; row < raw.size(); ++row) {
+                        EXPECT_EQ(!excluded[row],
+                                  row < 14 && (!old || row != 12));
+                    }
+                    EXPECT_TRUE(fixture.column->rows.empty());
+                    exec::ExprResCacheManager::Value cached;
+                    cached.active_count = raw.size();
+                    ASSERT_TRUE(
+                        cache.Get(exec::ExprCacheHelper::MakeKey(
+                                      fixture.segment.get(),
+                                      fixture.snapshot.get(),
+                                      exists->CacheSignature().Derive(3)),
+                                  cached));
+                };
+                // Whole-filter entries contain EXCLUDED rows. They must not
+                // alias the positive predicate bitmap needed beneath NOT.
+                for (bool negative_first : {false, true}) {
+                    cache.Clear();
+                    if (negative_first) {
+                        CheckJsonStatsReads(fixture, negative, repairs);
+                    }
+                    check_whole_exists();
+                    CheckJsonStatsReads(
+                        fixture,
+                        negative,
+                        negative_first ? std::vector<int64_t>{} : repairs);
+                    check_whole_exists();
+                }
+            }
+
+            // Exercise NOT through both AND and OR, and its cancellation by
+            // another NOT. No scalar repair or positive EXISTS repair is needed.
+            for (auto op : {expr::LogicalBinaryExpr::OpType::And,
+                            expr::LogicalBinaryExpr::OpType::Or}) {
+                proto::plan::GenericValue value;
+                value.set_int64_val(
+                    op == expr::LogicalBinaryExpr::OpType::And ? 1 : 2);
+                auto scalar = std::make_shared<expr::UnaryRangeFilterExpr>(
+                    expr::ColumnInfo(fixture.fid, DataType::JSON, {"n"}),
+                    proto::plan::OpType::Equal,
+                    value,
+                    std::vector<proto::plan::GenericValue>{});
+                auto combined = std::make_shared<expr::LogicalBinaryExpr>(
+                    op, exists, scalar);
+                cache.Clear();
+                CheckJsonStatsReads(fixture, combined, {}, false, old);
+                CheckJsonStatsReads(fixture, negate(combined), repairs);
+                cache.Clear();
+                CheckJsonStatsReads(
+                    fixture, negate(negate(combined)), {}, false, old);
+                CheckJsonStatsReads(fixture, negate(negate(negative)), repairs);
+
+                // The same logical leaf can occur in both polarities in one
+                // query. Its physical instances must use distinct cache keys.
+                cache.Clear();
+                auto mixed = std::make_shared<expr::LogicalBinaryExpr>(
+                    op, exists, negative);
+                CheckJsonStatsReads(fixture, mixed, repairs, false, old);
+            }
         }
     }
 }
@@ -3566,16 +3697,22 @@ TEST(JsonStatsEmptyStringTest, CachedFiltersDoNotLoadColdStats) {
                     TargetBitmapView valid(actual->GetValidRawData(),
                                            actual->size());
                     for (size_t i = 0; i < actual->size(); ++i) {
-                        EXPECT_EQ(valid[i], expected_valid[seen + i]);
-                        if (expected_valid[seen + i]) {
-                            EXPECT_EQ(res[i], expected_res[seen + i]);
+                        if (old) {
+                            EXPECT_FALSE(res[i] && valid[i] &&
+                                         !(expected_res[seen + i] &&
+                                           expected_valid[seen + i]));
+                        } else {
+                            EXPECT_EQ(valid[i], expected_valid[seen + i]);
+                            if (expected_valid[seen + i]) {
+                                EXPECT_EQ(res[i], expected_res[seen + i]);
+                            }
                         }
                     }
                     seen += actual->size();
                 }
             };
 
-            // A miss must load stats and, for legacy artifacts, repair results.
+            // A miss loads stats; legacy positive filters need no raw repair.
             counted.slot->ManualEvictAll();
             ASSERT_FALSE(counted.slot->IsCached(0));
             const auto loads_before = counted.translator->LoadCount();
@@ -3722,7 +3859,7 @@ TEST(JsonStatsEmptyStringTest, ExistsRechecksOnlyUnresolvedRows) {
             const auto expected =
                 old ? (leaf ? leaf_unresolved : parent_unresolved)
                     : std::vector<int64_t>{};
-            CheckJsonStatsReads(fixture, exists, expected);
+            CheckJsonStatsReads(fixture, exists, {}, false, old);
             CheckJsonStatsReads(
                 fixture,
                 std::make_shared<expr::LogicalUnaryExpr>(
