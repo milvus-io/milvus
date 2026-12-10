@@ -170,6 +170,8 @@ type Core struct {
 
 	fileResourceObserver FileResourceObserver
 
+	reportRecoveredCollectionIDs func([]int64)
+
 	// telemetry manager for client telemetry collection and command management
 	telemetryMgr *telemetry.TelemetryManager
 }
@@ -204,6 +206,11 @@ func NewCore(c context.Context) (*Core, error) {
 func (c *Core) UpdateStateCode(code commonpb.StateCode) {
 	c.stateCode.Store(int32(code))
 	mlog.Info(c.ctx, "update rootcoord state", mlog.String("state", code.String()))
+}
+
+// SetRecoveredCollectionIDsReporter registers a startup callback before Init.
+func (c *Core) SetRecoveredCollectionIDsReporter(report func(collectionIDs []int64)) {
+	c.reportRecoveredCollectionIDs = report
 }
 
 func (c *Core) SetFileResourceObserver(observer FileResourceObserver) {
@@ -393,13 +400,13 @@ func (c *Core) initMetaTable(initCtx context.Context) error {
 			metaKV := c.metaKVCreator()
 			kvmetastore.StartLegacySnapshotGC(c.ctx, metaKV)
 			kvmetastore.StartLegacyTombstoneGC(c.ctx, metaKV)
-			catalog = kvmetastore.NewCatalog(metaKV)
+			catalog = kvmetastore.NewCatalog(metaKV, kvmetastore.WithRecoveredCollectionIDs(c.reportRecoveredCollectionIDs))
 		case util.MetaStoreTypeTiKV:
 			mlog.Info(initCtx, "Using tikv as meta storage.")
 			metaKV := c.metaKVCreator()
 			kvmetastore.StartLegacySnapshotGC(c.ctx, metaKV)
 			kvmetastore.StartLegacyTombstoneGC(c.ctx, metaKV)
-			catalog = kvmetastore.NewCatalog(metaKV)
+			catalog = kvmetastore.NewCatalog(metaKV, kvmetastore.WithRecoveredCollectionIDs(c.reportRecoveredCollectionIDs))
 		default:
 			return retry.Unrecoverable(merr.WrapErrServiceInternalMsg("not supported meta store: %s", Params.MetaStoreCfg.MetaStoreType.GetValue()))
 		}

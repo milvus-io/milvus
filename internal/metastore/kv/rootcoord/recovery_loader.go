@@ -139,6 +139,15 @@ func (kc *Catalog) ListCollectionsForRecovery(
 			strings.Join(descriptions, ", "),
 		))
 	}
+	if kc.reportRecoveredCollectionIDs != nil {
+		ids := make([]int64, 0, numCollections)
+		for _, collections := range collectionsByDB {
+			for _, collection := range collections {
+				ids = append(ids, collection.CollectionID)
+			}
+		}
+		kc.reportRecoveredCollectionIDs(ids)
+	}
 	if len(targets) > 0 {
 		if err := attachRecoveryChildMetadata(ctx, walker, targets, duplicates); err != nil {
 			return nil, err

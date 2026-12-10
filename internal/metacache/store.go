@@ -198,6 +198,7 @@ type MetaStore interface {
 
 	// Loading
 	LoadFromCatalog(ctx context.Context, collectionIDs []int64, normalize SegmentNormalizer) error
+	LoadFromRecovery(ctx context.Context, normalize SegmentNormalizer, read *RecoveryRead) error
 }
 
 type metaStore struct {
@@ -649,85 +650,115 @@ type SegmentNormalizer func(segment *datapb.SegmentInfo) (*datapb.SegmentInfo, e
 // LoadFromCatalog loads segments and channel checkpoints. A non-nil normalize
 // runs on every segment first; if it fails, no segment is installed.
 func (s *metaStore) LoadFromCatalog(ctx context.Context, collectionIDs []int64, normalize SegmentNormalizer) error {
-	record := timerecord.NewTimeRecorder("metaStore")
+	return s.loadFromCatalog(ctx, collectionIDs, normalize, nil)
+}
 
-	// Recovery retries (newMeta is wrapped in retry.Do) reuse this store,
-	// because it is injected rather than rebuilt per attempt. Loading is
-	// otherwise purely additive, so a failed attempt would leave its segments
-	// behind -- and if the catalog's collection set shrank in between, those
-	// orphans stay resolvable to QueryCoord forever. Start from empty so each
-	// attempt reflects exactly what the catalog holds now.
+// LoadFromRecovery installs a single startup read after validation succeeds.
+func (s *metaStore) LoadFromRecovery(ctx context.Context, normalize SegmentNormalizer, read *RecoveryRead) error {
+	return s.loadFromCatalog(ctx, nil, normalize, read)
+}
+
+func (s *metaStore) loadFromCatalog(ctx context.Context, collectionIDs []int64, normalize SegmentNormalizer, read *RecoveryRead) error {
+	record := timerecord.NewTimeRecorder("metaStore")
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	// A failed startup attempt can be retried on this same MetaStore.
 	s.segments.Store(newSegmentTable())
 	s.mu.Lock()
 	s.checkpoints = make(map[string]*msgpb.MsgPosition)
 	s.mu.Unlock()
 
+	var collections []collectionSegmentRecords
+	if read == nil {
+		collections = make([]collectionSegmentRecords, len(collectionIDs))
+		for i, id := range collectionIDs {
+			collections[i].id = id
+		}
+	} else {
+		var err error
+		collections, err = read.segments.Await()
+		if err != nil {
+			return err
+		}
+	}
+
 	pool := conc.NewPool[any](paramtable.Get().MetaStoreCfg.ReadConcurrency.GetAsInt())
 	defer pool.Release()
-	collectionSegments := make([][]*datapb.SegmentInfo, len(collectionIDs))
-	futures := make([]*conc.Future[any], 0, len(collectionIDs))
-	for i, collID := range collectionIDs {
-		i := i
-		collID := collID
+	futures := make([]*conc.Future[any], 0, len(collections))
+	for i := range collections {
+		if ctx.Err() != nil {
+			break
+		}
 		futures = append(futures, pool.Submit(func() (any, error) {
-			segments, err := s.catalog.ListSegments(ctx, collID)
-			if err != nil {
+			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			if normalize != nil {
-				for j, segment := range segments {
-					if segments[j], err = normalize(segment); err != nil {
-						return nil, err
-					}
+			entry := &collections[i]
+			if read == nil {
+				segments, err := s.catalog.ListSegments(ctx, entry.id)
+				if err != nil {
+					return nil, err
 				}
+				entry.segments = segments
 			}
-			// Normalize here, in parallel and in place: the catalog
-			// decodes fresh protos for this load, and normalize must not
-			// return shared ones, so no one else sees these segments or
-			// their nested messages yet. The collection is looked up once,
-			// and its prunable fields on its first segment with null
-			// counts.
-			coll, _ := s.GetCollection(collID)
+			coll, _ := s.GetCollection(entry.id)
 			vchannels := vchannelsOf(coll)
 			var prunable map[int64]struct{}
 			prunableLoaded := false
-			for _, segment := range segments {
+			for j, segment := range entry.segments {
+				if normalize != nil {
+					normalized, err := normalize(segment)
+					if err != nil {
+						return nil, err
+					}
+					segment = normalized
+					entry.segments[j] = normalized
+				}
 				if !prunableLoaded && len(segment.GetStats().GetNullCounts()) > 0 {
-					prunable, prunableLoaded = s.prunableFieldsOf(collID, coll), true
+					prunable, prunableLoaded = s.prunableFieldsOf(entry.id, coll), true
 				}
 				normalizeWith(segment, vchannels, prunable, false)
 			}
-			collectionSegments[i] = segments
 			return nil, nil
 		}))
 	}
-	if err := conc.AwaitAll(futures...); err != nil {
+	if err := conc.BlockOnAll(futures...); err != nil {
 		return err
 	}
-	// Install without LoadSegments: the segments are normalized already.
-	for _, segments := range collectionSegments {
-		s.segments.Load().apply(segments, nil, nil, false)
+
+	var (
+		channelCPs map[string]*msgpb.MsgPosition
+		err        error
+	)
+	if read == nil {
+		channelCPs, err = s.catalog.ListChannelCheckpoint(ctx)
+	} else {
+		channelCPs, err = read.checkpoints.Await()
 	}
-
-	s.emitSegmentMetrics()
-
-	channelCPs, err := s.catalog.ListChannelCheckpoint(ctx)
 	if err != nil {
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	for _, entry := range collections {
+		s.segments.Load().apply(entry.segments, nil, nil, false)
+	}
+	s.emitSegmentMetrics()
+
 	s.mu.Lock()
 	for vChannel, pos := range channelCPs {
 		pos.ChannelName = vChannel
 		s.checkpoints[vChannel] = pos
 	}
 	s.mu.Unlock()
-
 	s.emitCheckpointMetrics()
 
-	numSegments := s.segments.Load().len()
-
 	mlog.Info(ctx, "metaStore LoadFromCatalog done",
-		mlog.Int("numSegments", numSegments),
+		mlog.Int("numSegments", s.segments.Load().len()),
 		mlog.Int("numCheckpoints", len(channelCPs)),
 		mlog.Duration("duration", record.ElapseSpan()))
 	return nil

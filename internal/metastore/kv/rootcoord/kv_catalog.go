@@ -41,12 +41,24 @@ import (
 type Catalog struct {
 	Txn kv.TxnKV
 
-	pool *conc.Pool[any]
+	pool                         *conc.Pool[any]
+	reportRecoveredCollectionIDs func([]int64)
 }
 
-func NewCatalog(metaKV kv.TxnKV) metastore.RootCoordCatalog {
+type CatalogOption func(*Catalog)
+
+// WithRecoveredCollectionIDs reports the collection IDs before child metadata is read.
+func WithRecoveredCollectionIDs(report func([]int64)) CatalogOption {
+	return func(c *Catalog) { c.reportRecoveredCollectionIDs = report }
+}
+
+func NewCatalog(metaKV kv.TxnKV, options ...CatalogOption) metastore.RootCoordCatalog {
 	ioPool := conc.NewPool[any](paramtable.Get().MetaStoreCfg.ReadConcurrency.GetAsInt())
-	return &Catalog{Txn: metaKV, pool: ioPool}
+	catalog := &Catalog{Txn: metaKV, pool: ioPool}
+	for _, option := range options {
+		option(catalog)
+	}
+	return catalog
 }
 
 func BuildCollectionKey(dbID typeutil.UniqueID, collectionID typeutil.UniqueID) string {

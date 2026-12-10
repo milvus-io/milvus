@@ -223,6 +223,8 @@ func (s *mixCoordImpl) initInternal() error {
 	}
 
 	s.rootcoordServer.SetFileResourceObserver(s.fileResourceObserver)
+	s.rootcoordServer.SetRecoveredCollectionIDsReporter(s.datacoordServer.StartMetaPrefetch)
+	defer s.datacoordServer.CloseMetaPrefetch()
 	if err := s.rootcoordServer.Init(); err != nil {
 		mlog.Error(s.ctx, "rootCoord init failed", mlog.Err(err))
 		return err
