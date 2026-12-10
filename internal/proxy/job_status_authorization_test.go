@@ -60,6 +60,10 @@ type statusAuthzCoordinator struct {
 	planLookups     int
 	segments        map[int64]*datapb.SegmentInfo
 	segmentRequests [][]int64
+
+	// afterState runs after each GetCompactionState, to change what the
+	// next read sees.
+	afterState func(compactionID int64)
 }
 
 func newStatusAuthzCoordinator(t *testing.T) *statusAuthzCoordinator {
@@ -203,6 +207,9 @@ func (c *statusAuthzCoordinator) GetCompactionState(_ context.Context, req *milv
 		} else {
 			resp.CompletedPlanNo++
 		}
+	}
+	if c.afterState != nil {
+		c.afterState(req.GetCompactionID())
 	}
 	return resp, nil
 }
@@ -525,9 +532,8 @@ func TestCompactionStateAuthorization(t *testing.T) {
 		7: {Status: merr.Success(), State: commonpb.CompactionState_Completed, MergeInfos: []*milvuspb.CompactionMergeInfo{
 			{PlanId: 701, TriggerId: 7, CollectionId: 70, Sources: []int64{11}, State: commonpb.CompactionTaskState_CompactionTaskStateCompleted},
 		}},
-		// A manual rewrite whose tasks are not generated yet, and -1, which a
-		// manual compaction that planned nothing returns.
-		8:  {Status: merr.Success(), State: commonpb.CompactionState_Executing},
+		// -1, which a manual compaction that planned nothing returns. Any
+		// other ID without tasks is unknown to DataCoord on this branch.
 		-1: {Status: merr.Success(), State: commonpb.CompactionState_Completed},
 	}
 	node := newStatusAuthzProxy(t, coord)
@@ -581,8 +587,7 @@ func TestCompactionStateAuthorization(t *testing.T) {
 		// working for the caller that started the compaction.
 		coord.grant(t)
 		assert.Equal(t, commonpb.CompactionState_Completed, state("no_roles", -1).GetState())
-		assert.Equal(t, commonpb.CompactionState_Executing, state("no_roles", 8).GetState())
-		assert.Equal(t, commonpb.CompactionState_Executing, plans("no_roles", &milvuspb.GetCompactionPlansRequest{CompactionID: 8}).GetState())
+		assert.Equal(t, commonpb.CompactionState_Completed, plans("no_roles", &milvuspb.GetCompactionPlansRequest{CompactionID: -1}).GetState())
 	})
 
 	t.Run("by_name", func(t *testing.T) {
@@ -638,6 +643,77 @@ func TestCompactionStateAuthorization(t *testing.T) {
 		}
 		resp := state("no_roles", 9)
 		assert.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrServiceUnavailable)
+	})
+	t.Run("by_id_across_collections", func(t *testing.T) {
+		// A manual compaction without a collection plans every collection
+		// under one compaction ID, grouped by collection. The caller needs
+		// Compaction on each of them, wherever their tasks are listed.
+		coord.compactions[10] = &milvuspb.GetCompactionPlansResponse{Status: merr.Success(), State: commonpb.CompactionState_Executing, MergeInfos: []*milvuspb.CompactionMergeInfo{
+			{PlanId: 1001, TriggerId: 10, CollectionId: 41, Sources: []int64{21}, State: commonpb.CompactionTaskState_CompactionTaskStateExecuting},
+			{PlanId: 1002, TriggerId: 10, CollectionId: 60, Sources: []int64{22}, State: commonpb.CompactionTaskState_CompactionTaskStateCompleted},
+		}}
+		coord.compactions[11] = &milvuspb.GetCompactionPlansResponse{Status: merr.Success(), State: commonpb.CompactionState_Executing, MergeInfos: []*milvuspb.CompactionMergeInfo{
+			{PlanId: 1101, TriggerId: 11, CollectionId: 60, Sources: []int64{23}, State: commonpb.CompactionTaskState_CompactionTaskStateCompleted},
+			{PlanId: 1102, TriggerId: 11, CollectionId: 41, Sources: []int64{24}, State: commonpb.CompactionTaskState_CompactionTaskStateExecuting},
+		}}
+		t.Cleanup(func() {
+			delete(coord.compactions, 10)
+			delete(coord.compactions, 11)
+		})
+
+		coord.grant(t, statusAuthzGrant{"tenant_b", "records", compact})
+		unknownState := state("reader", 404)
+		unknownPlans := plans("reader", &milvuspb.GetCompactionPlansRequest{CompactionID: 404})
+		for _, id := range []int64{10, 11} {
+			assert.True(t, proto.Equal(state("reader", id), unknownState), "compaction %d", id)
+			assert.True(t, proto.Equal(plans("reader", &milvuspb.GetCompactionPlansRequest{CompactionID: id}), unknownPlans), "compaction %d", id)
+		}
+
+		coord.grant(t, statusAuthzGrant{"tenant_b", "records", compact}, statusAuthzGrant{"tenant_c", "other", compact})
+		for _, id := range []int64{10, 11} {
+			assert.Equal(t, int64(1), state("reader", id).GetExecutingPlanNo(), "compaction %d", id)
+			assert.Len(t, plans("reader", &milvuspb.GetCompactionPlansRequest{CompactionID: id}).GetMergeInfos(), 2, "compaction %d", id)
+		}
+	})
+
+	t.Run("tasks_cleaned_between_reads", func(t *testing.T) {
+		// DataCoord cleans finished tasks up, so tasks that GetCompactionState
+		// counted can be gone when the plans are read; they were never checked.
+		install := func() {
+			// A compaction of tenant_c.other.
+			coord.compactions[12] = &milvuspb.GetCompactionPlansResponse{Status: merr.Success(), State: commonpb.CompactionState_Completed, MergeInfos: []*milvuspb.CompactionMergeInfo{
+				{PlanId: 1201, TriggerId: 12, CollectionId: 60, Sources: []int64{25}, State: commonpb.CompactionTaskState_CompactionTaskStateCompleted},
+			}}
+			// A compaction of tenant_b.records and tenant_c.other.
+			coord.compactions[13] = &milvuspb.GetCompactionPlansResponse{Status: merr.Success(), State: commonpb.CompactionState_Completed, MergeInfos: []*milvuspb.CompactionMergeInfo{
+				{PlanId: 1301, TriggerId: 13, CollectionId: 41, Sources: []int64{26}, State: commonpb.CompactionTaskState_CompactionTaskStateCompleted},
+				{PlanId: 1302, TriggerId: 13, CollectionId: 60, Sources: []int64{27}, State: commonpb.CompactionTaskState_CompactionTaskStateCompleted},
+			}}
+		}
+		// Between the two reads, every task of 12 and the tenant_c task of 13
+		// are cleaned up.
+		coord.afterState = func(id int64) {
+			switch id {
+			case 12:
+				delete(coord.compactions, 12)
+			case 13:
+				coord.compactions[13].MergeInfos = coord.compactions[13].MergeInfos[:1]
+			}
+		}
+		t.Cleanup(func() {
+			coord.afterState = nil
+			delete(coord.compactions, 12)
+			delete(coord.compactions, 13)
+		})
+
+		coord.grant(t, statusAuthzGrant{"tenant_b", "records", compact})
+		for _, user := range []string{"no_roles", "reader"} {
+			unknown := state(user, 404)
+			for _, id := range []int64{12, 13} {
+				install()
+				assert.True(t, proto.Equal(state(user, id), unknown), "%s: compaction %d", user, id)
+			}
+		}
 	})
 }
 
