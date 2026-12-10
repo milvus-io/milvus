@@ -144,16 +144,18 @@ physical format stored in the manifest.
 
 ### 2. Manifest persistence
 
-The manifest remains the authority for physical files, their ordered segment
-row ranges, columns, sizes, and format. `local_format` remains schema metadata.
+The manifest remains the authority for physical files, their file-local row
+ranges, columns, sizes, and format. `local_format` remains schema metadata.
 It propagates through the existing collection schema and AlterCollection path;
 no new WAL record, streaming message type, acknowledgement, or CDC contract is
 introduced.
 
-Vortex files in one group must form an ordered, gap-free partition of
-`[0, segment_row_count)`. This is validated when the segment is loaded. Each
-file is opened independently and may use a different Arrow representation as
-long as the field can be normalized to the caller-selected target type.
+Each Vortex entry selects `[start_index, end_index)` within its physical file.
+Segment rows concatenate these slices in manifest order. Two rolled files
+normally both start at file row zero. At load, each slice must be non-empty
+and within its file, and their lengths must sum to the segment row count.
+Each file may use a different Arrow representation as long as the field can
+be normalized to the caller-selected target type.
 
 ### 3. QueryNode load-time decision
 
@@ -173,6 +175,10 @@ field's preference from changing another field's representation.
 The Vortex path additionally requires Storage V3, scalar non-system fields,
 non-empty file metadata, compatible schemas, aligned Cells across fields, and a
 row count matching the segment manifest.
+For native-list scalar ARRAYs, the file schema must match the declared LIST
+depth and scalar leaf type, whether the column is stored directly or projected
+from a Struct parent. Row and element validity are checked when data is read.
+Legacy single-level ARRAYs still accept protobuf-encoded Binary rows.
 
 ### 4. Publication and replacement
 
@@ -215,7 +221,7 @@ unnecessary value construction, or forced offset sorting to the Raw hot path.
 `VortexColumnGroup` owns the state shared by all fields in one physical group.
 For every file it owns:
 
-- the validated absolute segment row range;
+- the physical slice start and its corresponding segment row range;
 - a sparse local filesystem view;
 - one footer reader;
 - immutable footer-backed planners for the projected fields;
@@ -445,7 +451,7 @@ the pushdown setting is read dynamically by execution.
 
 ## Failure, Concurrency, and Recovery
 
-Vortex initialization validates file ordering and coverage, manifest row count,
+Vortex initialization validates physical file bounds, manifest row count,
 field projection, schema compatibility, Cell geometry, and cross-field Cell
 alignment. Invalid storage data is reported as a data-format failure. File
 creation, remote reads, cache loading, cancellation, and memory failures retain
@@ -529,7 +535,7 @@ Correctness coverage must include:
 - schema create/alter validation and `FieldMeta` round-trip;
 - column-group splitting for absent, Raw, Vortex, primary-key, and mixed fields;
 - load-time decision-table cases for Raw and Vortex physical groups;
-- multiple ordered Vortex files, mixed per-file Arrow representations, empty
+- rolled Vortex files and nonzero file slices, mixed per-file Arrow representations, empty
   Cells, malformed ranges, row-count mismatch, and cross-field misalignment;
 - nullable and all-valid data, validity-only access, skipped valid rows, skipped
   NULL rows, and NOT/candidate-mask expression behavior;
@@ -584,8 +590,6 @@ Known follow-ups:
 Unless explicitly reassigned, the Feature DRI and Primary Approver own these
 follow-ups:
 
-- complete exact target validation for recursively represented ARRAY values
-  after the storage representation stabilizes;
 - avoid decoding Vortex Take positions that a filter has already skipped;
 - evaluate `CursorOwned` for individual scan paths where retaining pins
   across batches improves that workload;

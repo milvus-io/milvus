@@ -3614,7 +3614,6 @@ VortexColumn::FileInfo
 WriteArrowVortexFile(const std::filesystem::path& path,
                      FieldId field_id,
                      const std::shared_ptr<arrow::Array>& array,
-                     int64_t start_index,
                      const milvus_storage::api::Properties& properties) {
     auto schema = arrow::schema(
         {arrow::field(std::to_string(field_id.get()), array->type(), true)});
@@ -3640,8 +3639,8 @@ WriteArrowVortexFile(const std::filesystem::path& path,
     auto cg_file = close_result.ValueOrDie();
     VortexColumn::FileInfo info;
     info.path = path.string();
-    info.start_index = start_index;
-    info.end_index = start_index + array->length();
+    info.start_index = cg_file.start_index;
+    info.end_index = cg_file.end_index;
     info.file_size =
         cg_file.Get<uint64_t>(milvus_storage::api::kPropertyFileSize, 0);
     info.footer_size =
@@ -3653,13 +3652,9 @@ VortexColumn::FileInfo
 WriteInt64ListVortexFile(const std::filesystem::path& path,
                          FieldId field_id,
                          const std::vector<VortexInt64ListRow>& rows,
-                         int64_t start_index,
                          const milvus_storage::api::Properties& properties) {
-    return WriteArrowVortexFile(path,
-                                field_id,
-                                BuildVortexInt64ListArray(rows),
-                                start_index,
-                                properties);
+    return WriteArrowVortexFile(
+        path, field_id, BuildVortexInt64ListArray(rows), properties);
 }
 
 }  // namespace
@@ -3705,7 +3700,6 @@ TEST(test_chunk_segment, VortexElementNullableArrayOutput) {
         {std::vector<std::optional<int64_t>>{10, std::nullopt, 30},
          std::vector<std::optional<int64_t>>{std::nullopt},
          std::nullopt},
-        0,
         *properties);
     auto second = WriteInt64ListVortexFile(
         dir / "second.vx",
@@ -3713,7 +3707,6 @@ TEST(test_chunk_segment, VortexElementNullableArrayOutput) {
         {std::vector<std::optional<int64_t>>{50, std::nullopt},
          std::vector<std::optional<int64_t>>{},
          std::vector<std::optional<int64_t>>{60}},
-        3,
         *properties);
     std::vector<std::string> field_names{std::to_string(field.get())};
     auto column_group = std::make_shared<VortexColumnGroup>(
@@ -3850,14 +3843,12 @@ TEST(test_chunk_segment, VortexNestedArrayOutputMatchesSourceRows) {
         field,
         BuildVortexInt64NestedArray(
             {Row{Leaf{1, std::nullopt}, std::nullopt, Leaf{}}, std::nullopt}),
-        0,
         *properties);
     auto second = WriteArrowVortexFile(
         dir / "second.vx",
         field,
         BuildVortexInt64NestedArray(
             {Row{}, Row{Leaf{std::nullopt}, Leaf{4, 5}}, Row{Leaf{6}}}),
-        2,
         *properties);
     std::vector<std::string> field_names{std::to_string(field.get())};
     auto column_group = std::make_shared<VortexColumnGroup>(

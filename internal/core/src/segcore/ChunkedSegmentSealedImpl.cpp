@@ -10272,13 +10272,16 @@ ChunkedSegmentSealedImpl::LoadVortexColumnGroup(
         const auto data_byte_size =
             base_data_byte_size +
             (field_index < data_byte_size_remainder ? 1 : 0);
-        auto column = std::make_shared<VortexColumn>(
-            field_id,
-            field_meta,
-            schema_snapshot->get_storage_column_name(field_id),
-            properties,
-            vortex_column_group,
-            data_byte_size);
+        auto physical_name = schema_snapshot->get_storage_column_name(field_id);
+        const bool from_struct_parent =
+            schema_snapshot->IsOrdinaryExternalStruct(physical_name);
+        auto column = std::make_shared<VortexColumn>(field_id,
+                                                     field_meta,
+                                                     std::move(physical_name),
+                                                     properties,
+                                                     vortex_column_group,
+                                                     data_byte_size,
+                                                     from_struct_parent);
         load_field_data_common(field_id,
                                column,
                                expected_num_rows,

@@ -73,8 +73,8 @@ class VortexColumnGroup {
     struct FileState {
         std::string path;
         std::string sparse_path;
-        int64_t start_index = 0;
-        int64_t end_index = 0;
+        // Physical row corresponding to the first segment row of this entry.
+        int64_t file_row_start = 0;
         std::shared_ptr<arrow::fs::FileSystem> sparse_fs;
         std::shared_ptr<milvus_storage::vortex::VortexFooterReader>
             footer_reader;
