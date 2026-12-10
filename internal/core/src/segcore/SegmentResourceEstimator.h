@@ -16,6 +16,9 @@
 
 #pragma once
 
+#include <cstdint>
+#include <vector>
+
 #include "pb/cgo_msg.pb.h"
 #include "segcore/SegmentLoadInfo.h"
 #include "segcore/segment_resource_c.h"
@@ -27,10 +30,25 @@ namespace milvus::segcore {
 proto::cgo::BatchLoadResourceResponse
 EstimateSegmentResources(const proto::cgo::BatchLoadResourceRequest& request);
 
+// Native estimate; protobuf conversion belongs to the stateless API boundary.
+struct SegmentResourceUsage {
+    uint64_t max_memory_bytes{0};
+    uint64_t max_disk_bytes{0};
+    uint64_t final_memory_bytes{0};
+    uint64_t final_disk_bytes{0};
+    uint64_t timestamp_memory_bytes{0};
+    uint64_t interim_index_bytes{0};
+    uint64_t mmap_field_count{0};
+    std::vector<uint64_t> field_gpu_memory_bytes;
+
+    bool
+    operator==(const SegmentResourceUsage&) const = default;
+};
+
 // Metadata-only profile for one execution. Replacements count new allocations
 // without deducting old resources. resources.final_* are not part of this API.
 struct LoadDiffResourceEstimate {
-    proto::cgo::CoreResourceUsage resources;
+    SegmentResourceUsage resources;
     uint64_t added_memory_bytes{0};
     uint64_t added_disk_bytes{0};
     CLoadResourceProfile profile{};
