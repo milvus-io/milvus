@@ -140,7 +140,7 @@ func (s *snShardView) startHandoffLocked(version qviews.QueryViewVersion, target
 
 // Caller has advanced all pending Down entries under shard.mu.
 // Explicit-version execution bypasses this selector.
-func (s *snShardView) selectHandoffLocked(version qviews.QueryViewVersion, target *snViewEntry, opts PlanningOptions) (qviews.QueryViewVersion, *snViewEntry, qviews.QueryViewVersion, *snViewEntry) {
+func (s *snShardView) selectHandoffLocked(version qviews.QueryViewVersion, target *snViewEntry, opts PlanningOptions, exclusions *qviews.QueryRoutingExclusions) (qviews.QueryViewVersion, *snViewEntry, qviews.QueryViewVersion, *snViewEntry) {
 	w := target.handoff
 	if w == nil || opts.BypassHandoff {
 		return version, target, qviews.QueryViewVersion{}, nil
@@ -167,9 +167,13 @@ func (s *snShardView) selectHandoffLocked(version qviews.QueryViewVersion, targe
 		target.handoff = nil
 		return version, target, qviews.QueryViewVersion{}, nil
 	}
+	if exclusions.ExcludesView(source.View.QueryViewKey()) {
+		metrics.QVHandoffPlans.WithLabelValues("target").Inc()
+		return version, target, qviews.QueryViewVersion{}, nil
+	}
 	if elapsed < w.mirrorDuration {
 		metrics.QVHandoffPlans.WithLabelValues("source").Inc()
-		if !opts.PrimaryOnly && w.nextMirror() {
+		if !opts.PrimaryOnly && !exclusions.ExcludesView(target.View.QueryViewKey()) && w.nextMirror() {
 			return w.source, source, version, target
 		}
 		return w.source, source, qviews.QueryViewVersion{}, nil

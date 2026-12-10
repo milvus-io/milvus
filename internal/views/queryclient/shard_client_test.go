@@ -29,7 +29,6 @@ import (
 )
 
 func TestShardSearchReturnsQueryPlanMVCCForRequery(t *testing.T) {
-	setupTestReplicaRouting(t)
 	shardID := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
 	mvcc := &viewpb.QueryPlanMVCC{
 		GrowingTimetick:      100,
@@ -93,7 +92,6 @@ func TestShardSearchReturnsQueryPlanMVCCForRequery(t *testing.T) {
 }
 
 func TestSessionSearchPreservesGuaranteeForShardPlanning(t *testing.T) {
-	setupTestReplicaRouting(t)
 	shardID := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
 	planClient := &fakeQueryPlanClient{
 		plan: newTestSearchQueryPlan(shardID, &viewpb.QueryPlanMVCC{
@@ -129,7 +127,6 @@ func TestSessionSearchPreservesGuaranteeForShardPlanning(t *testing.T) {
 }
 
 func TestStrongSearchAlwaysTargetsPrimary(t *testing.T) {
-	setupTestReplicaRouting(t)
 	vchannel := "by-dev-rootcoord-dml_0_100v0"
 	primaryShardID := qviews.ShardID{ReplicaID: 1, VChannel: vchannel}
 	planClient := &fakeQueryPlanClient{plan: newTestSearchQueryPlan(primaryShardID, &viewpb.QueryPlanMVCC{
@@ -157,10 +154,9 @@ func TestStrongSearchAlwaysTargetsPrimary(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// The client always targets the primary replica: the plan request carries
-	// the primary shard ID and strong consistency is satisfied by the primary's
-	// WAL directly, without a cross-replica MVCC round trip.
-	require.Equal(t, primaryShardID.IntoProto(), planClient.planReq.GetShardId())
+	// Strong consistency targets the WAL owner, which selects the replica;
+	// it needs no cross-replica MVCC round trip.
+	require.Equal(t, vchannel, planClient.planReq.GetVchannel())
 	require.Equal(t, commonpb.ConsistencyLevel_Strong, planClient.planReq.GetConsistencyLevel())
 	require.Nil(t, planClient.planReq.GetQueryPlanMvcc())
 	require.Equal(t, 0, planClient.mvccReqCount)
@@ -177,7 +173,6 @@ func TestShardStreamsRejectCanceledContextBeforePlanning(t *testing.T) {
 }
 
 func TestShardSearchStreamReturnsPerVChannelReduceStream(t *testing.T) {
-	setupTestReplicaRouting(t)
 	shardID := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
 	leftNode := qviews.NewQueryNode(11)
 	rightNode := qviews.NewQueryNode(12)
@@ -248,7 +243,6 @@ func TestShardSearchStreamReturnsPerVChannelReduceStream(t *testing.T) {
 }
 
 func TestShardQueryStreamReturnsPerVChannelReduceStream(t *testing.T) {
-	setupTestReplicaRouting(t)
 	shardID := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
 	leftNode := qviews.NewQueryNode(11)
 	rightNode := qviews.NewQueryNode(12)
@@ -321,7 +315,6 @@ func TestShardQueryStreamReturnsPerVChannelReduceStream(t *testing.T) {
 }
 
 func TestShardSearchStreamCloseReleasesChildStream(t *testing.T) {
-	setupTestReplicaRouting(t)
 	shardID := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
 	request := newTestSearchRequest(1)
 	plan := newTestSearchQueryPlan(shardID, &viewpb.QueryPlanMVCC{})
@@ -346,7 +339,7 @@ func TestShardSearchStreamCloseReleasesChildStream(t *testing.T) {
 
 func TestShardSearchClosesOpenedStreamsOnSetupFailure(t *testing.T) {
 	logs := mlog.CaptureGlobalLogs(t, &mlog.Config{Level: "warn"})
-	setupTestReplicaRouting(t)
+
 	shardID := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
 	leftNode := qviews.NewQueryNode(11)
 	rightNode := qviews.NewQueryNode(12)
@@ -384,7 +377,7 @@ func TestShardStreamSetupCancelsBlockedWorker(t *testing.T) {
 	for _, mode := range []string{"query", "search", "hybrid"} {
 		t.Run(mode, func(t *testing.T) {
 			search := mode != "query"
-			setupTestReplicaRouting(t)
+
 			shardID := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
 			left, right := qviews.NewQueryNode(11), qviews.NewQueryNode(12)
 			searchReq := newTestSearchRequest(1)
@@ -445,7 +438,6 @@ func TestShardStreamSetupCancelsBlockedWorker(t *testing.T) {
 }
 
 func TestHybridSetupFailureCancelsOtherSubSearch(t *testing.T) {
-	setupTestReplicaRouting(t)
 	shardID := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
 	left, right := qviews.NewQueryNode(11), qviews.NewQueryNode(12)
 	request := hybridStreamRequest()
@@ -510,7 +502,6 @@ func TestShardStreamCloseFailureStopsRetryWithPrimaryError(t *testing.T) {
 }
 
 func TestShardSearchUsesBatchPathForUnsupportedSearch(t *testing.T) {
-	setupTestReplicaRouting(t)
 	shardID := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
 	request := newTestSearchRequest(1)
 	request.GroupByFieldId = 100
@@ -553,7 +544,7 @@ type fakeQueryPlanClient struct {
 	mvccReqCount          int
 }
 
-func (f *fakeQueryPlanClient) GetQueryPlan(ctx context.Context, _ qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+func (f *fakeQueryPlanClient) GetQueryPlan(ctx context.Context, _ string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 	contextutil.RecordQueryWALReplica(ctx, f.source)
 	f.planReqCount++
 	f.planReq = proto.Clone(req).(*viewpb.GetQueryPlanRequest)
@@ -578,6 +569,14 @@ type fakeViewQueryServiceClient struct {
 	searchCalls        int
 	searchStreamCalls  int
 	queryStreamCalls   int
+}
+
+func (*fakeViewQueryServiceClient) UnavailableQueryNodes() ([]int64, <-chan struct{}) {
+	return nil, nil
+}
+
+func (*fakeViewQueryServiceClient) StatisticsOnView(context.Context, qviews.WorkNode, *viewpb.StatisticsOnViewRequest) (*viewpb.StatisticsOnViewResponse, error) {
+	panic("unexpected StatisticsOnView")
 }
 
 func (f *fakeViewQueryServiceClient) SearchOnView(_ context.Context, _ qviews.WorkNode, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {

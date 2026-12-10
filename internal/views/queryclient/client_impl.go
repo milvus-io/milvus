@@ -18,13 +18,13 @@ const defaultMaxRetries = 3
 
 // ViewQueryClientConfig holds configuration for the ViewQueryClient.
 type ViewQueryClientConfig struct {
-	// ReplicaSelection supplies live settings; nil preserves round-robin routing.
-	ReplicaSelection func() ReplicaSelectionConfig
 	// QueryHook is initialized and owned by the hosting process.
 	QueryHook optimizers.QueryHook
-	// LoadInfoClient confirms current load state when an initialized directory is empty.
+	// LoadInfoClient confirms current load intent when no usable View exists.
 	LoadInfoClient LoadInfoClient
-	MaxRetries     int // Maximum per-shard attempts; zero defaults to 3. At least one full candidate pass is allowed.
+	MaxRetries     int // Maximum per-shard execution attempts; zero defaults to 3.
+	// CircuitBreaker can be shared by multiple clients in the same Proxy.
+	CircuitBreaker *QueryViewCircuitBreaker
 }
 
 // viewQueryClientImpl implements ViewQueryClient.
@@ -312,5 +312,5 @@ func (c *viewQueryClientImpl) queryAllShards(
 }
 
 func (c *viewQueryClientImpl) Close() {
-	c.shardClient.replicas.Close()
+	c.shardClient.Close()
 }

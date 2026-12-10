@@ -19,7 +19,6 @@ package grpcproxy
 import (
 	"context"
 	"testing"
-	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
@@ -101,10 +100,20 @@ type startupWAL struct{ streaming.WALAccesser }
 
 func (*startupWAL) QueryViewClient() streaming.QueryViewClient { return nil }
 
-type startupQueryNodeClient struct{}
+type startupQueryNodeClient struct {
+	viewClient querynodehandler.QueryViewClient
+}
 
-func (*startupQueryNodeClient) QueryViewClient() querynodehandler.QueryViewClient { return nil }
-func (*startupQueryNodeClient) Close()                                            {}
+func (c *startupQueryNodeClient) QueryViewClient() querynodehandler.QueryViewClient {
+	return c.viewClient
+}
+
+type startupQueryViewClient struct {
+	querynodehandler.QueryViewClient
+}
+
+func (*startupQueryViewClient) UnavailableNodes() ([]int64, <-chan struct{}) { return []int64{11}, nil }
+func (*startupQueryNodeClient) Close()                                       {}
 
 func TestDefaultProxyViewQueryClientHookInitFailure(t *testing.T) {
 	params := paramtable.Get()
@@ -118,9 +127,11 @@ func TestDefaultProxyViewQueryClientHookInitFailure(t *testing.T) {
 		mockey.Mock(optimizers.LoadQueryHook).Return(hook, nil).Build()
 		watch := mockey.Mock(optimizers.WatchQueryHook).Return(func() {}).Build()
 		mockey.Mock(streaming.WAL).Return(&startupWAL{}).Build()
-		mockey.Mock(querynodehandler.NewClient).Return(&startupQueryNodeClient{}).Build()
-		mockey.Mock(queryclient.NewLegacyViewQueryClient).To(func(cfg queryclient.ViewQueryClientConfig, _ queryclient.QueryPlanClient, _ queryclient.ViewQueryServiceClient, _ resolver.ShardResolver) queryclient.Client {
+		mockey.Mock(querynodehandler.NewClient).Return(&startupQueryNodeClient{viewClient: &startupQueryViewClient{}}).Build()
+		mockey.Mock(queryclient.NewLegacyViewQueryClient).To(func(cfg queryclient.ViewQueryClientConfig, _ queryclient.QueryPlanClient, service queryclient.ViewQueryServiceClient, _ resolver.ShardResolver) queryclient.Client {
 			require.Nil(t, cfg.QueryHook)
+			nodes, _ := service.UnavailableQueryNodes()
+			require.Equal(t, []int64{11}, nodes)
 			return &fakeViewQueryClient{}
 		}).Build()
 
@@ -135,46 +146,4 @@ func TestDefaultProxyViewQueryClientHookInitFailure(t *testing.T) {
 		require.ErrorIs(t, err, merr.ErrServiceInternal)
 		require.Zero(t, watch.Times())
 	})
-}
-
-func TestProxyReplicaSelectionConfiguration(t *testing.T) {
-	paramtable.Init()
-	params := paramtable.Get()
-	cfg := &params.ProxyCfg
-	for _, item := range []*paramtable.ParamItem{&cfg.ReplicaSelectionPolicy, &cfg.LatencyWeightedDecay, &cfg.LatencyWeightedMinShare, &cfg.HedgingEnabled, &cfg.HedgingMinDelay} {
-		key, value := item.Key, item.GetValue()
-		t.Cleanup(func() { require.NoError(t, params.Save(key, value)) })
-	}
-	provider := proxyReplicaSelectionConfig()
-	require.NotNil(t, provider)
-	defaults := provider()
-	require.True(t, defaults.LatencyWeighted)
-	require.True(t, defaults.HedgeEnabled)
-
-	require.NoError(t, params.Save(cfg.ReplicaSelectionPolicy.Key, "look_aside"))
-	require.NoError(t, params.Save(cfg.HedgingEnabled.Key, "false"))
-	disabled := provider()
-	require.False(t, disabled.LatencyWeighted, "explicit look_aside preserves the existing QueryView router")
-	require.False(t, disabled.HedgeEnabled, "hedging can be explicitly disabled")
-
-	// Hedging can be enabled independently while keeping round-robin/look_aside selection.
-	require.NoError(t, params.Save(cfg.HedgingEnabled.Key, "true"))
-	hedgedOnly := provider()
-	require.False(t, hedgedOnly.LatencyWeighted)
-	require.True(t, hedgedOnly.HedgeEnabled)
-
-	// Live policy switch to latency_weighted applies to new shard requests without restart.
-	require.NoError(t, params.Save(cfg.ReplicaSelectionPolicy.Key, "latency_weighted"))
-	for key, value := range map[string]string{cfg.LatencyWeightedDecay.Key: "10s", cfg.LatencyWeightedMinShare.Key: "0.001", cfg.HedgingMinDelay.Key: "200ms"} {
-		require.NoError(t, params.Save(key, value))
-	}
-	captured := provider()
-	require.True(t, captured.LatencyWeighted)
-	require.Equal(t, 10*time.Second, captured.Decay)
-	require.Equal(t, .001, captured.MinShare)
-	require.True(t, captured.HedgeEnabled)
-	require.Equal(t, 200*time.Millisecond, captured.HedgeMinDelay)
-	require.NoError(t, params.Save(cfg.ReplicaSelectionPolicy.Key, "look_aside"))
-	require.False(t, provider().LatencyWeighted)
-	require.True(t, captured.LatencyWeighted, "previous requests retain their captured mode")
 }

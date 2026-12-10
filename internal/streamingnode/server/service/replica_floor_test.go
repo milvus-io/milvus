@@ -16,11 +16,16 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/client/manager"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/walmanager"
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 )
+
+type replicaManager struct{ walmanager.Manager }
+
+func (*replicaManager) GetAvailableWAL(types.PChannelInfo) (wal.WAL, error) { panic("mockey") }
 
 type gcWriterWAL struct {
 	wal.WAL

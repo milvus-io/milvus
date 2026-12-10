@@ -34,7 +34,6 @@ import (
 )
 
 func TestLegacySearchStreamingSettings(t *testing.T) {
-	setupTestReplicaRouting(t)
 	shard := qviews.ShardID{ReplicaID: 1, VChannel: "stream-settings"}
 	input := newTestSearchChunk(3, []int64{1, 2, 3}, []float32{.9, .8, .7})
 	service := &legacyServiceClient{
@@ -57,7 +56,7 @@ func TestLegacySearchStreamingSettings(t *testing.T) {
 		},
 	}
 	client := newLegacyClient(ViewQueryClientConfig{},
-		&legacyPlanClient{getQueryPlan: func(_ context.Context, _ qviews.ShardID, request *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+		&legacyPlanClient{getQueryPlan: func(_ context.Context, vc string, request *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 			plan := legacySearchPlan(shard, qviews.NewQueryNode(11))
 			plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: proto.Clone(request.GetLegacySearchRequest()).(*internalpb.SearchRequest)}
 			return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}, nil
@@ -104,7 +103,6 @@ func TestLegacySearchStreamingSettings(t *testing.T) {
 }
 
 func TestHybridStreamingChunkBytes(t *testing.T) {
-	setupTestReplicaRouting(t)
 	request := hybridStreamRequest()
 	shard := qviews.ShardID{ReplicaID: 1, VChannel: "hybrid-settings"}
 	var calls int
@@ -122,7 +120,7 @@ func TestHybridStreamingChunkBytes(t *testing.T) {
 		return stream, nil
 	}}
 	client := newLegacyClient(ViewQueryClientConfig{},
-		&legacyPlanClient{getQueryPlan: func(_ context.Context, _ qviews.ShardID, request *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+		&legacyPlanClient{getQueryPlan: func(_ context.Context, vc string, request *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 			plan := legacySearchPlan(shard, qviews.NewQueryNode(11))
 			plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: proto.Clone(request.GetLegacySearchRequest()).(*internalpb.SearchRequest)}
 			return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}, nil
@@ -141,7 +139,6 @@ func TestHybridStreamingChunkBytes(t *testing.T) {
 }
 
 func TestLegacyQueryStreamingSettings(t *testing.T) {
-	setupTestReplicaRouting(t)
 	inputs := map[string]*internalpb.RetrieveResults{
 		"left": newTestQueryChunk([]int64{1, 3}), "right": newTestQueryChunk([]int64{2, 4}),
 	}
@@ -165,7 +162,8 @@ func TestLegacyQueryStreamingSettings(t *testing.T) {
 		},
 	}
 	client := newLegacyClient(ViewQueryClientConfig{},
-		&legacyPlanClient{getQueryPlan: func(_ context.Context, shard qviews.ShardID, request *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+		&legacyPlanClient{getQueryPlan: func(_ context.Context, vc string, request *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+			shard := qviews.ShardID{VChannel: vc, ReplicaID: 1}
 			plan := legacyQueryPlan(shard, qviews.NewQueryNode(11))
 			plan.Request = &viewpb.QueryPlan_LegacyRetrieveRequest{LegacyRetrieveRequest: proto.Clone(request.GetLegacyRetrieveRequest()).(*internalpb.RetrieveRequest)}
 			return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}, nil
@@ -217,10 +215,9 @@ func TestLegacyQueryStreamingSettings(t *testing.T) {
 }
 
 func TestLegacyQueryStreamingSettingsLeaveRetainedPlansOnBatch(t *testing.T) {
-	setupTestReplicaRouting(t)
 	for _, plans := range [][]ShardPlan{{}, {{
-		ShardID: qviews.ShardID{ReplicaID: 1, VChannel: "retained"},
-		Mvcc:    &viewpb.QueryPlanMVCC{GrowingTimetick: 100}, WorkNodes: []qviews.WorkNode{qviews.NewQueryNode(11)},
+		ShardID: qviews.ShardID{ReplicaID: 1, VChannel: "retained"}, Version: &viewpb.QueryViewVersion{QueryVersion: 1},
+		Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 100}, WorkNodes: []qviews.WorkNode{qviews.NewQueryNode(11)},
 	}}} {
 		service := &legacyServiceClient{queryOnView: func(context.Context, qviews.WorkNode, *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
 			return &viewpb.QueryOnViewResponse{LegacyResults: newTestQueryChunk([]int64{1})}, nil
