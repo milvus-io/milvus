@@ -2413,10 +2413,13 @@ func (s *Server) BatchUpdateManifest(ctx context.Context, req *datapb.BatchUpdat
 	}
 	defer broadcaster.Close()
 
-	// The caller is authorized against req.CollectionId only, so every item must
-	// name a segment of that collection. Reject the whole batch otherwise; the
-	// error is the same whether the segment is missing or belongs to another
-	// collection. The check runs under the shared collection lock taken above.
+	// Every item must name a segment of req.CollectionId, the collection the
+	// proxy resolved and authorized this request for. DataCoord cannot check
+	// which database or collection name the caller was authorized against; it
+	// only checks that each segment belongs to this collection ID. Reject the
+	// whole batch otherwise; the error is the same whether the segment is missing
+	// or belongs to another collection. The check runs under the shared
+	// collection lock taken above.
 	if err := checkBatchUpdateManifestSegments(ctx, s.meta, req); err != nil {
 		mlog.Warn(ctx, "BatchUpdateManifest rejected", mlog.FieldCollectionID(req.GetCollectionId()), mlog.Err(err))
 		return merr.Status(err), nil

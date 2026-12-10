@@ -3893,10 +3893,22 @@ func TestProxy_BatchUpdateManifest(t *testing.T) {
 // in production order before it reaches the proxy.
 func TestProxy_BatchUpdateManifestDatabase(t *testing.T) {
 	paramtable.Init()
-	Params.Save(Params.CommonCfg.AuthorizationEnabled.Key, "true")
-	defer Params.Reset(Params.CommonCfg.AuthorizationEnabled.Key)
+	// With alias resolution on, the privilege check resolves the collection
+	// name once, in the database it authorizes against.
+	for key, value := range map[string]string{
+		Params.CommonCfg.AuthorizationEnabled.Key:    "true",
+		Params.ProxyCfg.ResolveAliasForPrivilege.Key: "true",
+	} {
+		previous, err := paramtable.GetBaseTable().Load(key)
+		require.NoError(t, err)
+		require.NoError(t, Params.Save(key, value))
+		t.Cleanup(func() { Params.Save(key, previous) })
+	}
+	// initMetaCache below installs process-wide roles and policies. Drop them
+	// and the cached privilege results when the test ends.
 	privilege.CleanPrivilegeCache()
-	defer privilege.CleanPrivilegeCache()
+	t.Cleanup(privilege.ResetPrivilegeCacheForTest)
+	t.Cleanup(privilege.CleanPrivilegeCache)
 
 	// manifest_alice may insert into db1.col1 only, manifest_bob into default.col1 only.
 	client := &MockMixCoordClientInterface{}
@@ -3917,7 +3929,8 @@ func TestProxy_BatchUpdateManifestDatabase(t *testing.T) {
 	require.NoError(t, err)
 
 	mockey.PatchConvey("TestProxy_BatchUpdateManifestDatabase", t, func() {
-		collectionIDs := map[string]UniqueID{util.DefaultDBName: 100, "db1": 200}
+		type dbCollection struct{ db, name string }
+		collectionIDs := map[dbCollection]UniqueID{{util.DefaultDBName, "col1"}: 100, {"db1", "col1"}: 200}
 		var aliasDBs, lookupDBs []string
 		metaCache := &MetaCache{}
 		mockey.Mock((*MetaCache).ResolveCollectionAlias).To(func(m *MetaCache, ctx context.Context, dbName, nameOrAlias string) (string, error) {
@@ -3930,7 +3943,11 @@ func TestProxy_BatchUpdateManifestDatabase(t *testing.T) {
 				// RootCoord resolves an empty database name to the default database.
 				dbName = util.DefaultDBName
 			}
-			return collectionIDs[dbName], nil
+			id, ok := collectionIDs[dbCollection{dbName, collectionName}]
+			if !ok {
+				return 0, merr.WrapErrCollectionNotFound(collectionName)
+			}
+			return id, nil
 		}).Build()
 		mockey.Mock((*MetaCache).RemoveDatabase).To(func(m *MetaCache, ctx context.Context, dbName string) {}).Build()
 
@@ -3970,7 +3987,11 @@ func TestProxy_BatchUpdateManifestDatabase(t *testing.T) {
 			{"db_from_header_denied", "manifest_bob", "db1", "", "db1", false},
 			{"body_overrides_header", "manifest_bob", "db1", util.DefaultDBName, util.DefaultDBName, true},
 			{"body_overrides_header_denied", "manifest_alice", "db1", util.DefaultDBName, util.DefaultDBName, false},
+			{"body_overrides_default_header", "manifest_alice", util.DefaultDBName, "db1", "db1", true},
+			{"body_overrides_default_header_denied", "manifest_bob", util.DefaultDBName, "db1", "db1", false},
+			{"header_and_body_agree", "manifest_alice", "db1", "db1", "db1", true},
 			{"db_from_body", "manifest_alice", "", "db1", "db1", true},
+			{"db_from_body_denied", "manifest_bob", "", "db1", "db1", false},
 			{"no_database", "manifest_bob", "", "", util.DefaultDBName, true},
 			{"no_database_denied", "manifest_alice", "", "", util.DefaultDBName, false},
 		} {
@@ -3997,7 +4018,7 @@ func TestProxy_BatchUpdateManifestDatabase(t *testing.T) {
 			}
 			assert.True(t, merr.Ok(resp.(*commonpb.Status)), tc.name)
 			assert.Equal(t, []string{tc.db}, lookupDBs, tc.name)
-			assert.Equal(t, []int64{collectionIDs[tc.db]}, sentCollectionIDs, tc.name)
+			assert.Equal(t, []int64{collectionIDs[dbCollection{tc.db, "col1"}]}, sentCollectionIDs, tc.name)
 		}
 	})
 }

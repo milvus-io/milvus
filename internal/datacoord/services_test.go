@@ -6508,6 +6508,7 @@ func TestServer_BatchUpdateManifest(t *testing.T) {
 		})
 
 		assert.NoError(t, err)
+		require.Error(t, merr.Error(resp))
 		assert.Contains(t, resp.GetReason(), broadcast.ErrNotPrimary.Error())
 		assert.False(t, errors.Is(merr.Error(resp), merr.ErrSegmentNotFound))
 	})
