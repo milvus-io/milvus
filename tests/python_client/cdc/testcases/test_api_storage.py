@@ -14,7 +14,14 @@ from pymilvus.bulk_writer import bulk_import, get_import_progress
 from pymilvus.client.types import LoadState
 from pymilvus.grpc_gen import milvus_pb2
 
-from .contract_helpers import assert_index_sync, assert_restore_identity, logical_index, rows_equal, rpc, snapshot_identity
+from .contract_helpers import (
+    assert_index_sync,
+    assert_restore_identity,
+    logical_index,
+    rows_equal,
+    rpc,
+    snapshot_identity,
+)
 
 pytestmark = pytest.mark.tags(CaseLabel.CDC, CaseLabel.L3)
 
