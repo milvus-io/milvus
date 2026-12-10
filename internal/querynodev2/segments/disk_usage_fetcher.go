@@ -19,6 +19,7 @@ package segments
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	"go.uber.org/atomic"
@@ -31,10 +32,11 @@ import (
 )
 
 type diskUsageFetcher struct {
-	ctx   context.Context
-	path  string
-	usage *atomic.Int64
-	err   *atomic.Error
+	scanMu sync.Mutex // serializes periodic and failed-load scans
+	ctx    context.Context
+	path   string
+	usage  *atomic.Int64
+	err    *atomic.Error
 }
 
 func NewDiskUsageFetcher(ctx context.Context) *diskUsageFetcher {
@@ -50,9 +52,12 @@ func (d *diskUsageFetcher) GetDiskUsage() (int64, error) {
 	return d.usage.Load(), d.err.Load()
 }
 
-// The single sampler retires only reservations released before the scan began.
+// A scan retires only reservations released before it began.
 func (loader *segmentLoader) refreshDiskUsage(measure func(string) (int64, error)) {
 	d := loader.duf
+	d.scanMu.Lock()
+	defer d.scanMu.Unlock()
+
 	loader.mut.Lock()
 	covered := loader.pendingDiskReservationBytes
 	loader.mut.Unlock()

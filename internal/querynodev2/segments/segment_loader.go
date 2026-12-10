@@ -46,6 +46,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
+	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
 	"github.com/milvus-io/milvus/internal/util/vecindexmgr"
 	"github.com/milvus-io/milvus/pkg/v2/common"
@@ -248,7 +249,7 @@ func (loader *segmentLoader) Load(ctx context.Context,
 	segmentType SegmentType,
 	version int64,
 	segments ...*querypb.SegmentLoadInfo,
-) ([]Segment, error) {
+) (_ []Segment, err error) {
 	log := log.Ctx(ctx).With(
 		zap.Int64("collectionID", collectionID),
 		zap.String("segmentType", segmentType.String()),
@@ -275,7 +276,6 @@ func (loader *segmentLoader) Load(ctx context.Context,
 	// continue to wait other task done
 	log.Info("start loading...", zap.Int("segmentNum", len(segments)), zap.Int("afterFilter", len(infos)))
 
-	var err error
 	var requestResourceResult requestResourceResult
 
 	if !isLazyLoad(collection, segmentType) {
@@ -286,7 +286,7 @@ func (loader *segmentLoader) Load(ctx context.Context,
 			log.Warn("request resource failed", zap.Error(err))
 			return nil, err
 		}
-		defer loader.freeRequestResource(requestResourceResult)
+		defer func() { loader.freeRequestResource(requestResourceResult, err) }()
 	}
 	newSegments := typeutil.NewConcurrentMap[int64, Segment]()
 	loaded := typeutil.NewConcurrentMap[int64, Segment]()
@@ -548,11 +548,16 @@ func (loader *segmentLoader) requestResource(ctx context.Context, infos ...*quer
 }
 
 // freeRequestResource returns request memory & storage usage request.
-func (loader *segmentLoader) freeRequestResource(requestResourceResult requestResourceResult) {
+func (loader *segmentLoader) freeRequestResource(requestResourceResult requestResourceResult, loadErr error) {
+	resource := requestResourceResult.Resource
+	if loadErr != nil && resource.DiskSize > 0 {
+		// Keep the reservation in flight until the scan accounts for any files left
+		// behind. A scan error blocks admission until a later scan succeeds.
+		loader.refreshDiskUsage(segcore.GetLocalUsedSize)
+	}
 	loader.mut.Lock()
 	defer loader.mut.Unlock()
 
-	resource := requestResourceResult.Resource
 	// logicalResource := requestResourceResult.LogicalResource
 
 	if paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.GetAsBool() {
@@ -563,7 +568,9 @@ func (loader *segmentLoader) freeRequestResource(requestResourceResult requestRe
 	}
 
 	loader.committedResource.Sub(resource)
-	loader.pendingDiskReservationBytes += resource.DiskSize
+	if loadErr == nil {
+		loader.pendingDiskReservationBytes += resource.DiskSize
+	}
 	// loader.committedLogicalResource.Sub(logicalResource)
 	loader.committedResourceNotifier.NotifyAll()
 }
@@ -1054,7 +1061,7 @@ func (loader *segmentLoader) LoadLazySegment(ctx context.Context,
 		return err
 	}
 	// NOTE: logical resource is not used for lazy load, so set it to zero
-	defer loader.freeRequestResource(result)
+	defer func() { loader.freeRequestResource(result, err) }()
 
 	return loader.LoadSegment(ctx, segment, loadInfo)
 }
@@ -1411,7 +1418,7 @@ func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment,
 
 // LoadDeltaLogs load deltalog and write delta data into provided segment.
 // it also executes resource protection logic in case of OOM.
-func (loader *segmentLoader) LoadDeltaLogs(ctx context.Context, segment Segment, deltaLogs []*datapb.FieldBinlog) error {
+func (loader *segmentLoader) LoadDeltaLogs(ctx context.Context, segment Segment, deltaLogs []*datapb.FieldBinlog) (err error) {
 	loadInfo := &querypb.SegmentLoadInfo{
 		SegmentID:    segment.ID(),
 		CollectionID: segment.Collection(),
@@ -1423,7 +1430,7 @@ func (loader *segmentLoader) LoadDeltaLogs(ctx context.Context, segment Segment,
 		log.Warn("request resource failed", zap.Error(err))
 		return err
 	}
-	defer loader.freeRequestResource(requestResourceResult)
+	defer func() { loader.freeRequestResource(requestResourceResult, err) }()
 	return loader.loadDeltalogs(ctx, segment, deltaLogs)
 }
 
@@ -1808,7 +1815,7 @@ func (loader *segmentLoader) LoadIndex(ctx context.Context,
 	seg Segment,
 	loadInfo *querypb.SegmentLoadInfo,
 	version int64,
-) error {
+) (err error) {
 	segment, ok := seg.(*LocalSegment)
 	if !ok {
 		return merr.WrapErrParameterInvalid("LocalSegment", fmt.Sprintf("%T", seg))
@@ -1849,7 +1856,7 @@ func (loader *segmentLoader) LoadIndex(ctx context.Context,
 	if err != nil {
 		return err
 	}
-	defer loader.freeRequestResource(requestResourceResult)
+	defer func() { loader.freeRequestResource(requestResourceResult, err) }()
 
 	log.Info("segment loader start to load index", zap.Int("segmentNumAfterFilter", len(infos)))
 	metrics.QueryNodeLoadSegmentConcurrency.WithLabelValues(fmt.Sprint(paramtable.GetNodeID()), "LoadIndex").Inc()
@@ -1878,7 +1885,7 @@ func (loader *segmentLoader) LoadIndex(ctx context.Context,
 
 func (loader *segmentLoader) ReopenSegments(ctx context.Context,
 	loadInfos []*querypb.SegmentLoadInfo,
-) error {
+) (err error) {
 	// Reopen hands binlog paths to segcore the same way Load does, so storage
 	// v2 paths need the bucket name prefix here as well. Without it the
 	// column group reader resolves "<rootPath>/insert_log/..." with rootPath
@@ -1899,7 +1906,7 @@ func (loader *segmentLoader) ReopenSegments(ctx context.Context,
 		log.Warn("reopen segment request resource failed", zap.Error(err))
 		return err
 	}
-	defer loader.freeRequestResource(requestResourceResult)
+	defer func() { loader.freeRequestResource(requestResourceResult, err) }()
 
 	for _, info := range infos {
 		segment := loader.manager.Segment.GetSealed(info.GetSegmentID())

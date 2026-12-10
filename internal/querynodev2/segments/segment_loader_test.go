@@ -38,6 +38,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
 	"github.com/milvus-io/milvus/internal/util/initcore"
+	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
 	"github.com/milvus-io/milvus/pkg/v2/common"
 	"github.com/milvus-io/milvus/pkg/v2/objectstorage"
@@ -128,7 +129,8 @@ func TestIndexLoadExcludesTextAndJSONStats(t *testing.T) {
 	defer mockey.Mock(hardware.GetMemoryCount).Return(uint64(1024 * mib)).Build().UnPatch()
 	defer mockey.Mock(loadresource.EstimateIndexLoadResourceWithRunner).
 		Return(loadresource.IndexResourceUsage{MaxDiskBytes: indexBytes}, nil).Build().UnPatch()
-	defer mockey.Mock((*LocalSegment).LoadIndex).Return(nil).Build().UnPatch()
+	loadErr := errors.New("index load failed")
+	defer mockey.Mock((*LocalSegment).LoadIndex).Return(mockey.Sequence(loadErr).Then(nil)).Build().UnPatch()
 
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
 		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
@@ -146,6 +148,7 @@ func TestIndexLoadExcludesTextAndJSONStats(t *testing.T) {
 	// The disk budget has room for exactly one index.
 	limit := uint64(float64(cfg.DiskCapacityLimit.GetAsUint64()) * cfg.MaxDiskUsagePercentage.GetAsFloat())
 	loader.duf.usage.Store(int64(limit - indexBytes))
+	defer mockey.Mock(segcore.GetLocalUsedSize).Return(int64(limit-indexBytes), nil).Build().UnPatch()
 	info := &querypb.SegmentLoadInfo{
 		CollectionID: 1,
 		SegmentID:    3,
@@ -157,13 +160,15 @@ func TestIndexLoadExcludesTextAndJSONStats(t *testing.T) {
 		JsonKeyStatsLogs: map[int64]*datapb.JsonKeyStats{102: {MemorySize: mib}},
 	}
 	seg := &LocalSegment{baseSegment: baseSegment{loadInfo: atomic.NewPointer(info)}}
+	require.ErrorIs(t, loader.LoadIndex(ctx, seg, info, 0), loadErr)
+	require.Zero(t, loader.committedResource)
+	require.Zero(t, loader.pendingDiskReservationBytes)
 	require.NoError(t, loader.LoadIndex(ctx, seg, info, 0))
 	require.EqualValues(t, indexBytes, loader.pendingDiskReservationBytes)
 }
 
-func TestDiskReservationUntilSample(t *testing.T) {
-	ctx := context.Background()
-	const chunk = 128 << 20
+func newDiskReservationTestLoader(t *testing.T) *segmentLoader {
+	t.Helper()
 	paramtable.Init()
 	params := paramtable.Get()
 	for key, value := range map[string]string{
@@ -174,23 +179,38 @@ func TestDiskReservationUntilSample(t *testing.T) {
 		require.NoError(t, params.Save(key, value))
 		t.Cleanup(func() { params.Reset(key) })
 	}
-	defer mockey.Mock(hardware.GetUsedMemoryCount).Return(uint64(100)).Build().UnPatch()
-	defer mockey.Mock(hardware.GetMemoryCount).Return(uint64(1000)).Build().UnPatch()
+	usedMemory := mockey.Mock(hardware.GetUsedMemoryCount).Return(uint64(100)).Build()
+	totalMemory := mockey.Mock(hardware.GetMemoryCount).Return(uint64(1000)).Build()
+	t.Cleanup(func() {
+		totalMemory.UnPatch()
+		usedMemory.UnPatch()
+	})
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
 		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
 	}}
 	collections := NewMockCollectionManager(t)
 	collections.EXPECT().Get(int64(1)).Return(NewCollectionWithoutSegcoreForTest(1, schema))
-	loader := &segmentLoader{
-		manager:                   &Manager{Collection: collections},
-		duf:                       NewDiskUsageFetcher(ctx),
+	return &segmentLoader{
+		manager:                   &Manager{Collection: collections, Segment: NewSegmentManager()},
+		loadingSegments:           typeutil.NewConcurrentMap[int64, *loadResult](),
+		duf:                       NewDiskUsageFetcher(t.Context()),
 		committedResourceNotifier: syncutil.NewVersionedNotifier(),
 	}
+}
+
+func diskReservationTestInfo(segmentID int64, size uint64) *querypb.SegmentLoadInfo {
+	return &querypb.SegmentLoadInfo{
+		CollectionID: 1, SegmentID: segmentID,
+		BinlogPaths: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{MemorySize: int64(size)}}}},
+	}
+}
+
+func TestDiskReservationUntilSample(t *testing.T) {
+	ctx := t.Context()
+	const chunk = 128 << 20
+	loader := newDiskReservationTestLoader(t)
 	request := func(segmentID int64, size uint64) (requestResourceResult, error) {
-		return loader.requestResource(ctx, &querypb.SegmentLoadInfo{
-			CollectionID: 1, SegmentID: segmentID,
-			BinlogPaths: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{MemorySize: int64(size)}}}},
-		})
+		return loader.requestResource(ctx, diskReservationTestInfo(segmentID, size))
 	}
 
 	cfg := &paramtable.Get().QueryNodeCfg
@@ -205,7 +225,7 @@ func TestDiskReservationUntilSample(t *testing.T) {
 	_, err = request(3, 2*chunk)
 	require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
 
-	loader.freeRequestResource(first)
+	loader.freeRequestResource(first, nil)
 	_, err = request(3, 2*chunk)
 	require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed, "releasing a reservation must not create free space")
 	raw, err := loader.GetLocalDiskUsage()
@@ -220,7 +240,7 @@ func TestDiskReservationUntilSample(t *testing.T) {
 
 	// The scan covers the first load but has already visited the second load's directory.
 	loader.refreshDiskUsage(func(string) (int64, error) {
-		loader.freeRequestResource(second)
+		loader.freeRequestResource(second, nil)
 		return sampled + chunk, nil
 	})
 	_, err = request(3, 2*chunk)
@@ -231,6 +251,61 @@ func TestDiskReservationUntilSample(t *testing.T) {
 	retry, err := request(3, 2*chunk)
 	require.NoError(t, err)
 	require.EqualValues(t, 2*chunk, retry.Resource.DiskSize)
+}
+
+func TestFailedLoadRefreshesDiskUsage(t *testing.T) {
+	ctx := t.Context()
+	const chunk = 128 << 20
+	loader := newDiskReservationTestLoader(t)
+	cfg := &paramtable.Get().QueryNodeCfg
+	oldLazy := cfg.LazyLoadEnabled.SwapTempValue("false")
+	defer cfg.LazyLoadEnabled.SwapTempValue(oldLazy)
+	limit := int64(float64(cfg.DiskCapacityLimit.GetAsUint64()) * cfg.MaxDiskUsagePercentage.GetAsFloat())
+	sampled := limit - 2*chunk
+	loader.duf.usage.Store(sampled - chunk)
+
+	info := diskReservationTestInfo(1, chunk)
+	loadErr := errors.New("physical load failed")
+	defer mockey.Mock(NewSegment).Return(nil, loadErr).Build().UnPatch()
+	var scanErr error
+	scans := 0
+	defer mockey.Mock(segcore.GetLocalUsedSize).To(func(string) (int64, error) {
+		scans++
+		require.EqualValues(t, chunk, loader.committedResource.DiskSize)
+		return sampled, scanErr
+	}).Build().UnPatch()
+
+	for range 2 {
+		_, err := loader.Load(ctx, 1, SegmentTypeSealed, 1, info)
+		require.ErrorIs(t, err, loadErr)
+		require.Zero(t, loader.committedResource)
+		require.Zero(t, loader.pendingDiskReservationBytes)
+	}
+	raw, err := loader.GetLocalDiskUsage()
+	require.NoError(t, err)
+	require.Equal(t, sampled, raw)
+	other := diskReservationTestInfo(2, chunk)
+	result, err := loader.requestResource(ctx, other)
+	require.NoError(t, err)
+	loader.freeRequestResource(result, nil)
+	require.Equal(t, 2, scans)
+
+	// A failed lazy load also refreshes disk usage. Its scan error blocks
+	// admission without adding to the successful load's pending reservation.
+	scanErr = errors.New("disk scan failed")
+	defer mockey.Mock((*segmentLoader).LoadSegment).Return(loadErr).Build().UnPatch()
+	segment := &LocalSegment{baseSegment: baseSegment{loadInfo: atomic.NewPointer(info)}}
+	require.ErrorIs(t, loader.LoadLazySegment(ctx, segment, info), loadErr)
+	require.Zero(t, loader.committedResource)
+	require.EqualValues(t, chunk, loader.pendingDiskReservationBytes)
+	_, err = loader.Load(ctx, 1, SegmentTypeSealed, 1, info)
+	require.ErrorIs(t, err, scanErr)
+	require.Equal(t, 3, scans)
+
+	loader.refreshDiskUsage(func(string) (int64, error) { return limit - chunk/2, nil })
+	require.Zero(t, loader.pendingDiskReservationBytes)
+	_, err = loader.requestResource(ctx, other)
+	require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
 }
 
 func TestGetLocalDiskUsage(t *testing.T) {
