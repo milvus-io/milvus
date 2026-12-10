@@ -113,29 +113,50 @@ func sortGenericValues(values []*planpb.GenericValue) []*planpb.GenericValue {
 		return values
 	}
 	var kind string
+	var firstNil *planpb.GenericValue
+	hasNil := false
 	for _, v := range values {
 		if v == nil || v.GetVal() == nil {
+			if !hasNil {
+				hasNil = true
+				firstNil = v
+			}
 			continue
 		}
-		kind = valueCase(v)
-		if kind != "" && kind != "other" && kind != "array" {
-			break
+		if kind == "" {
+			k := valueCase(v)
+			if k != "" && k != "other" && k != "array" {
+				kind = k
+			}
+		}
+	}
+	if kind == "" {
+		return values
+	}
+	target := values
+	if hasNil {
+		target = make([]*planpb.GenericValue, 0, len(values))
+		for _, v := range values {
+			if v == nil || v.GetVal() == nil {
+				continue
+			}
+			target = append(target, v)
 		}
 	}
 	switch kind {
 	case "bool":
-		sort.Slice(values, func(i, j int) bool {
-			return !values[i].GetBoolVal() && values[j].GetBoolVal()
+		sort.Slice(target, func(i, j int) bool {
+			return !target[i].GetBoolVal() && target[j].GetBoolVal()
 		})
-		values = lo.UniqBy(values, func(v *planpb.GenericValue) bool { return v.GetBoolVal() })
+		target = lo.UniqBy(target, func(v *planpb.GenericValue) bool { return v.GetBoolVal() })
 	case "int64":
-		sort.Slice(values, func(i, j int) bool {
-			return values[i].GetInt64Val() < values[j].GetInt64Val()
+		sort.Slice(target, func(i, j int) bool {
+			return target[i].GetInt64Val() < target[j].GetInt64Val()
 		})
-		values = lo.UniqBy(values, func(v *planpb.GenericValue) int64 { return v.GetInt64Val() })
+		target = lo.UniqBy(target, func(v *planpb.GenericValue) int64 { return v.GetInt64Val() })
 	case "float":
-		sort.Slice(values, func(i, j int) bool {
-			a, b := values[i].GetFloatVal(), values[j].GetFloatVal()
+		sort.Slice(target, func(i, j int) bool {
+			a, b := target[i].GetFloatVal(), target[j].GetFloatVal()
 			// NaN sorts last to maintain strict weak ordering required by sort.Slice
 			if math.IsNaN(a) {
 				return false
@@ -145,14 +166,17 @@ func sortGenericValues(values []*planpb.GenericValue) []*planpb.GenericValue {
 			}
 			return a < b
 		})
-		values = lo.UniqBy(values, func(v *planpb.GenericValue) float64 { return v.GetFloatVal() })
+		target = lo.UniqBy(target, func(v *planpb.GenericValue) float64 { return v.GetFloatVal() })
 	case "string":
-		sort.Slice(values, func(i, j int) bool {
-			return values[i].GetStringVal() < values[j].GetStringVal()
+		sort.Slice(target, func(i, j int) bool {
+			return target[i].GetStringVal() < target[j].GetStringVal()
 		})
-		values = lo.UniqBy(values, func(v *planpb.GenericValue) string { return v.GetStringVal() })
+		target = lo.UniqBy(target, func(v *planpb.GenericValue) string { return v.GetStringVal() })
 	}
-	return values
+	if hasNil {
+		target = append(target, firstNil)
+	}
+	return target
 }
 
 func newTermExpr(col *planpb.ColumnInfo, values []*planpb.GenericValue) *planpb.Expr {

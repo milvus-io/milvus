@@ -2000,7 +2000,7 @@ func (v *ParserVisitor) VisitUnary(ctx *parser.UnaryContext) interface{} {
 				Expr: &planpb.Expr_UnaryExpr{
 					UnaryExpr: &planpb.UnaryExpr{
 						Op:    unaryLogicalOpMap[parser.PlanParserNOT],
-						Child: childExpr.expr,
+						Child: normalizeLogicalOperand(childExpr.expr),
 					},
 				},
 				IsTemplate: childExpr.expr.GetIsTemplate(),

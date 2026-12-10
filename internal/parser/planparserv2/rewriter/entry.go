@@ -43,13 +43,15 @@ func (v *visitor) visitExpr(expr *planpb.Expr) interface{} {
 		real.RandomSampleExpr.Predicate = v.visitExpr(real.RandomSampleExpr.GetPredicate()).(*planpb.Expr)
 		return expr
 	case *planpb.Expr_MatchExpr:
+		m := real.MatchExpr
 		if v.optimizeEnabled {
-			m := real.MatchExpr
 			// Keep MATCH_ANY(arr, FALSE). Both [] and [NULL] have zero hits,
 			// but a NULL array yields UNKNOWN. Folding the whole MATCH to FALSE
 			// would make NOT MATCH_ANY select NULL arrays. MATCH_ALL also needs
 			// the array length: with zero hits, only an empty array matches.
 			m.Predicate = v.rewriteMatchPredicate(m.GetPredicate(), true)
+		} else {
+			m.Predicate = v.normalizeMatchPredicateValueExprs(m.GetPredicate())
 		}
 		return expr
 	case *planpb.Expr_ElementFilterExpr:
@@ -129,7 +131,9 @@ func (v *visitor) visitBinaryExpr(expr *planpb.BinaryExpr) interface{} {
 // first, then common-factor extraction over the merged operands.
 func (v *visitor) mergeOrParts(parts []*planpb.Expr) *planpb.Expr {
 	parts = combineArrayContains(parts, planpb.JSONContainsExpr_ContainsAny)
-	parts = v.combineOrTextMatchToMerged(parts)
+	// Temporarily disabled: concatenating TEXT_MATCH queries can alter cross-boundary
+	// tokenization and cannot preserve per-branch minimum_should_match semantics.
+	// parts = v.combineOrTextMatchToMerged(parts)
 	parts = v.combineOrRangePredicates(parts)
 	parts = v.combineOrBinaryRanges(parts)
 	parts = v.combineOrEqualsToIn(parts)
@@ -253,7 +257,7 @@ func (v *visitor) visitUnaryExpr(expr *planpb.UnaryExpr) interface{} {
 	// Handle NOT(TermExpr) before visiting child.
 	// Skip bool types here — they are handled via visitTermExpr bool optimization + NOT simplification.
 	if expr.GetOp() == planpb.UnaryExpr_Not {
-		if te := expr.GetChild().GetTermExpr(); te != nil {
+		if te := expr.GetChild().GetTermExpr(); te != nil && !te.GetIsInField() {
 			sortTermValues(te)
 			col := te.GetColumnInfo()
 			if v.optimizeEnabled && effectiveDataType(col) == schemapb.DataType_Bool {
@@ -320,6 +324,9 @@ func (v *visitor) visitUnaryExpr(expr *planpb.UnaryExpr) interface{} {
 }
 
 func (v *visitor) visitTermExpr(expr *planpb.TermExpr) interface{} {
+	if expr.GetIsInField() {
+		return &planpb.Expr{Expr: &planpb.Expr_TermExpr{TermExpr: expr}}
+	}
 	sortTermValues(expr)
 	if !v.optimizeEnabled {
 		return &planpb.Expr{Expr: &planpb.Expr_TermExpr{TermExpr: expr}}
@@ -380,10 +387,9 @@ func allBoolVals(values []*planpb.GenericValue) bool {
 // visitValueExpr converts constant boolean ValueExpr to AlwaysTrueExpr/AlwaysFalseExpr.
 // This handles cases like "1==1" which the parser constant-folds into ValueExpr(bool=true),
 // normalizing them to the canonical AlwaysTrueExpr/AlwaysFalseExpr representation.
+// Normalization is mandatory even when optimizeEnabled is false because segcore has no
+// standalone ValueExpr predicate executor.
 func (v *visitor) visitValueExpr(expr *planpb.ValueExpr, original *planpb.Expr) interface{} {
-	if !v.optimizeEnabled {
-		return original
-	}
 	val := expr.GetValue()
 	if boolVal, ok := val.GetVal().(*planpb.GenericValue_BoolVal); ok {
 		if boolVal.BoolVal {
