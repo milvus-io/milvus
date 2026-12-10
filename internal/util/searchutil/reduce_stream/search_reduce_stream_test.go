@@ -1412,14 +1412,38 @@ func newSearchChunk(nq, topK int64, hitsByQuery ...[]testHit) *internalpb.Search
 }
 
 func TestSearchReduceStreamPropagatesAndMergesExplain(t *testing.T) {
+	makeDetailExplain := func(segID int64, growing bool, rows, outRows, ns int64) *explainpb.ExecutionExplain {
+		ops := []*explainpb.ExplainOpStats{{
+			Kind:     explainpb.ExplainOp_EXPLAIN_OP_VECTOR_SEARCH,
+			Segments: 1,
+			RowsIn:   rows,
+			RowsOut:  outRows,
+			Time:     &explainpb.ExplainTimeAccum{Count: 1, SumNs: ns, MinNs: ns, MaxNs: ns},
+		}}
+		g := &explainpb.ExplainSegmentGroup{
+			Segments:  1,
+			RowsTotal: rows,
+			Operators: ops,
+			SegmentStats: []*explainpb.ExplainSegmentStats{{
+				SegmentId: segID,
+				RowsTotal: rows,
+				IsGrowing: growing,
+				Operators: ops,
+			}},
+		}
+		if growing {
+			g.GrowingSegments = 1
+		} else {
+			g.SealedSegments = 1
+		}
+		return &explainpb.ExecutionExplain{Group: g}
+	}
 	w1 := newSearchChunk(1, 2, []testHit{{id: 1, score: 0.9}, {id: 2, score: 0.8}})
-	w1.Explain = &explainpb.ExecutionExplain{
-		Group: &explainpb.ExplainSegmentGroup{Segments: 1, SealedSegments: 1, RowsTotal: 50},
-	}
+	w1.Explain = makeDetailExplain(101, false, 50, 2, 1_000_000)
 	w2 := newSearchChunk(1, 2)
-	w2.Explain = &explainpb.ExecutionExplain{
-		Group: &explainpb.ExplainSegmentGroup{Segments: 1, GrowingSegments: 1, RowsTotal: 70},
-	}
+	w2.Explain = makeDetailExplain(102, true, 70, 0, 3_000_000)
+	w3 := newSearchChunk(1, 2, []testHit{{id: 3, score: 0.7}})
+	w3.Explain = makeDetailExplain(103, false, 30, 1, 2_000_000)
 
 	chunks1, err := SplitSearchResult(w1, 1)
 	require.NoError(t, err)
@@ -1432,10 +1456,17 @@ func TestSearchReduceStreamPropagatesAndMergesExplain(t *testing.T) {
 	require.Len(t, chunks2, 1)
 	require.NotNil(t, chunks2[0].GetExplain())
 
+	chunks3, err := SplitSearchResult(w3, 1)
+	require.NoError(t, err)
+	require.Len(t, chunks3, 1)
+	require.NotNil(t, chunks3[0].GetExplain())
+
 	s1 := &fakeReduceStream{recv: []fakeStreamRecv{{chunk: chunks1[0]}, {chunk: chunks1[1]}}}
 	s2 := &fakeReduceStream{recv: []fakeStreamRecv{{chunk: chunks2[0]}}}
-	shardStream, err := NewShardReduceStream(&internalpb.SearchRequest{Nq: 1, Topk: 2}, []ReduceStream{s1, s2}, 1)
+	s3 := &fakeReduceStream{recv: []fakeStreamRecv{{chunk: chunks3[0]}}}
+	shardStream, err := NewShardReduceStream(&internalpb.SearchRequest{Nq: 1, Topk: 2}, []ReduceStream{s1, s2, s3}, 1)
 	require.NoError(t, err)
+	// Single-child finalStream exercises the len(explains) == 1 passthrough path.
 	finalStream, err := NewReduceStream(&internalpb.SearchRequest{Nq: 1, Topk: 2}, []ReduceStream{shardStream}, 1)
 	require.NoError(t, err)
 	defer finalStream.Close()
@@ -1443,9 +1474,13 @@ func TestSearchReduceStreamPropagatesAndMergesExplain(t *testing.T) {
 	firstOut, err := finalStream.Recv()
 	require.NoError(t, err)
 	require.NotNil(t, firstOut.GetExplain())
-	summary := explain.Summarize([]*explainpb.ExecutionExplain{firstOut.GetExplain()}, nil, nil, nil, nil, nil)
-	require.Equal(t, 2, summary.Segments)
-	require.Equal(t, 1, summary.SealedSegments)
+	summary := explain.Summarize([]*explainpb.ExecutionExplain{firstOut.GetExplain()}, explain.SummarizeOptions{Detail: true})
+	require.Equal(t, 3, summary.Segments)
+	require.Equal(t, 2, summary.SealedSegments)
 	require.Equal(t, 1, summary.GrowingSegments)
-	require.Equal(t, int64(120), summary.RowsTotal)
+	require.Equal(t, int64(150), summary.RowsTotal)
+	require.Len(t, summary.SegmentDetails, 3)
+	require.Equal(t, int64(102), summary.SegmentDetails[0].SegmentID)
+	require.Equal(t, int64(103), summary.SegmentDetails[1].SegmentID)
+	require.Equal(t, int64(101), summary.SegmentDetails[2].SegmentID)
 }

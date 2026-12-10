@@ -1442,6 +1442,15 @@ func (s *TwoStageSearchSuite) TestTwoStageSearchExplainHistoricalScopeOnlyUnderP
 					RowsIn:   8000,
 					RowsOut:  40,
 				}},
+				SegmentStats: []*explainpb.ExplainSegmentStats{{
+					SegmentId: 8300,
+					Operators: []*explainpb.ExplainOpStats{{
+						Kind:     explainpb.ExplainOp_EXPLAIN_OP_STAGE1_FILTER,
+						Segments: 1,
+						RowsIn:   8000,
+						RowsOut:  40,
+					}},
+				}},
 			},
 		},
 	}, nil)
@@ -1458,6 +1467,15 @@ func (s *TwoStageSearchSuite) TestTwoStageSearchExplainHistoricalScopeOnlyUnderP
 					Segments: 1,
 					RowsIn:   20000,
 					RowsOut:  100,
+				}},
+				SegmentStats: []*explainpb.ExplainSegmentStats{{
+					SegmentId: 8301,
+					Operators: []*explainpb.ExplainOpStats{{
+						Kind:     explainpb.ExplainOp_EXPLAIN_OP_STAGE1_FILTER,
+						Segments: 1,
+						RowsIn:   20000,
+						RowsOut:  100,
+					}},
 				}},
 			},
 		},
@@ -1483,6 +1501,17 @@ func (s *TwoStageSearchSuite) TestTwoStageSearchExplainHistoricalScopeOnlyUnderP
 					Segments: 1,
 					RowsIn:   500,
 					RowsOut:  5,
+				}},
+				SegmentStats: []*explainpb.ExplainSegmentStats{{
+					SegmentId: 8302,
+					IsGrowing: true,
+					RowsTotal: 500,
+					Operators: []*explainpb.ExplainOpStats{{
+						Kind:     explainpb.ExplainOp_EXPLAIN_OP_VECTOR_SEARCH,
+						Segments: 1,
+						RowsIn:   500,
+						RowsOut:  5,
+					}},
 				}},
 			},
 		},
@@ -1512,6 +1541,25 @@ func (s *TwoStageSearchSuite) TestTwoStageSearchExplainHistoricalScopeOnlyUnderP
 						RowsOut:  10,
 					},
 				},
+				SegmentStats: []*explainpb.ExplainSegmentStats{{
+					SegmentId: 8301,
+					RowsTotal: 20000,
+					Operators: []*explainpb.ExplainOpStats{
+						{
+							Kind:           explainpb.ExplainOp_EXPLAIN_OP_FILTER,
+							Segments:       1,
+							CachedSegments: 1,
+							RowsIn:         20000,
+							RowsOut:        100,
+						},
+						{
+							Kind:     explainpb.ExplainOp_EXPLAIN_OP_VECTOR_SEARCH,
+							Segments: 1,
+							RowsIn:   100,
+							RowsOut:  10,
+						},
+					},
+				}},
 			},
 		},
 	}, nil)
@@ -1561,6 +1609,20 @@ func (s *TwoStageSearchSuite) TestTwoStageSearchExplainHistoricalScopeOnlyUnderP
 	s.Require().NotNil(stage1)
 	s.Equal(int64(1), stage1.GetSegments())
 	s.Equal(int64(20000), stage1.GetRowsIn())
+
+	// Detail mode must only contain surviving segments 8301 (paired with stage1_filter) and 8302, never failed 8300.
+	summary := explain.Summarize(explains, explain.SummarizeOptions{Detail: true})
+	s.Require().Len(summary.SegmentDetails, 2)
+	bySeg := make(map[int64]explain.SegmentDetail, len(summary.SegmentDetails))
+	for _, d := range summary.SegmentDetails {
+		bySeg[d.SegmentID] = d
+	}
+	s.NotContains(bySeg, int64(8300))
+	s.Require().Contains(bySeg, int64(8301))
+	s.Require().Len(bySeg[8301].Operators, 3)
+	s.Equal("stage1_filter", bySeg[8301].Operators[0].Operator)
+	s.Require().Contains(bySeg, int64(8302))
+	s.Require().Len(bySeg[8302].Operators, 1)
 }
 
 func TestTwoStageSearchSuite(t *testing.T) {

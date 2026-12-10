@@ -201,10 +201,12 @@ func ParseExplainConfig(params []*commonpb.KeyValuePair) (ExplainConfig, error) 
 			cfg.Level = planpb.ExplainLevel_ExplainLevelNone
 		case "true", "default", explain.LevelSummary:
 			cfg.Level = planpb.ExplainLevel_ExplainLevelSummary
+		case explain.LevelDetail:
+			cfg.Level = planpb.ExplainLevel_ExplainLevelDetail
 		default:
 			return ExplainConfig{}, merr.WrapErrParameterInvalidMsg(
-				"invalid %s %q: expected %q, %q or %q",
-				ExplainKey, rawSwitch, "false", "default", explain.LevelSummary)
+				"invalid %s %q: expected %q, %q, %q or %q",
+				ExplainKey, rawSwitch, "false", "default", explain.LevelSummary, explain.LevelDetail)
 		}
 	}
 	rawFormat, hasFormat, err := lookupStringParam(ExplainFormatKey, params)
@@ -292,7 +294,8 @@ func renderExplain(
 			fieldNames[fid] = "dynamic"
 		}
 	}
-	summary := explain.SummarizeWithOptions(explains, explain.SummarizeOptions{
+	summary := explain.Summarize(explains, explain.SummarizeOptions{
+		Detail:      cfg.Level == planpb.ExplainLevel_ExplainLevelDetail,
 		Leaves:      leaves,
 		SubSearches: subSearches,
 		ASTs:        asts,

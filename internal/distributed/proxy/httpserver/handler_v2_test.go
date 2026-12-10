@@ -8857,6 +8857,7 @@ func TestRESTfulV2ExplainPassthrough(t *testing.T) {
 	}, nil)
 
 	explainJSONStr := `{"level":"summary","segments":2,"rows_total":1000}`
+	explainDetailJSONStr := `{"level":"detail","segments":1,"rows_total":500,"segments_detail":[{"segment_id":42,"state":"sealed","rows_total":500}]}`
 	explainTextStr := "query (segments=2, rows_total=1000)\n"
 
 	mp.EXPECT().Query(mock.Anything, mock.MatchedBy(func(req *milvuspb.QueryRequest) bool {
@@ -8870,6 +8871,27 @@ func TestRESTfulV2ExplainPassthrough(t *testing.T) {
 		Explain: &milvuspb.ExplainResult{
 			Format: "json",
 			Text:   explainJSONStr,
+		},
+		OutputFields: []string{"id"},
+		FieldsData: []*schemapb.FieldData{{
+			FieldName: "id",
+			FieldId:   100,
+			Type:      schemapb.DataType_Int64,
+			Field:     &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{1}}}}},
+		}},
+	}, nil).Twice()
+
+	mp.EXPECT().Query(mock.Anything, mock.MatchedBy(func(req *milvuspb.QueryRequest) bool {
+		v, err := funcutil.GetAttrByKeyFromRepeatedKV("explain", req.GetQueryParams())
+		return err == nil && v == "detail"
+	})).Return(&milvuspb.QueryResults{
+		Status: &commonpb.Status{
+			ErrorCode: commonpb.ErrorCode_Success,
+			ExtraInfo: map[string]string{"report_value": "2"},
+		},
+		Explain: &milvuspb.ExplainResult{
+			Format: "json",
+			Text:   explainDetailJSONStr,
 		},
 		OutputFields: []string{"id"},
 		FieldsData: []*schemapb.FieldData{{
@@ -8900,6 +8922,27 @@ func TestRESTfulV2ExplainPassthrough(t *testing.T) {
 		},
 	}, nil).Twice()
 
+	mp.EXPECT().Search(mock.Anything, mock.MatchedBy(func(req *milvuspb.SearchRequest) bool {
+		v, err := funcutil.GetAttrByKeyFromRepeatedKV("explain", req.GetSearchParams())
+		fmtV, fmtErr := funcutil.GetAttrByKeyFromRepeatedKV("explain_format", req.GetSearchParams())
+		return err == nil && v == "detail" && fmtErr == nil && fmtV == "json"
+	})).Return(&milvuspb.SearchResults{
+		Status: &commonpb.Status{
+			ErrorCode: commonpb.ErrorCode_Success,
+			ExtraInfo: map[string]string{"report_value": "1"},
+		},
+		Explain: &milvuspb.ExplainResult{
+			Format: "json",
+			Text:   explainDetailJSONStr,
+		},
+		Results: &schemapb.SearchResultData{
+			NumQueries: 1,
+			TopK:       0,
+			Topks:      []int64{0},
+			Ids:        &schemapb.IDs{},
+		},
+	}, nil).Once()
+
 	mp.EXPECT().HybridSearch(mock.Anything, mock.MatchedBy(func(req *milvuspb.HybridSearchRequest) bool {
 		v, err := funcutil.GetAttrByKeyFromRepeatedKV("explain", req.GetRankParams())
 		fmtV, fmtErr := funcutil.GetAttrByKeyFromRepeatedKV("explain_format", req.GetRankParams())
@@ -8923,6 +8966,29 @@ func TestRESTfulV2ExplainPassthrough(t *testing.T) {
 		},
 	}, nil).Once()
 
+	mp.EXPECT().HybridSearch(mock.Anything, mock.MatchedBy(func(req *milvuspb.HybridSearchRequest) bool {
+		v, err := funcutil.GetAttrByKeyFromRepeatedKV("explain", req.GetRankParams())
+		fmtV, fmtErr := funcutil.GetAttrByKeyFromRepeatedKV("explain_format", req.GetRankParams())
+		return err == nil && v == "detail" && fmtErr == nil && fmtV == "json"
+	})).Return(&milvuspb.SearchResults{
+		Status: &commonpb.Status{
+			ErrorCode: commonpb.ErrorCode_Success,
+			ExtraInfo: map[string]string{"report_value": "3"},
+		},
+		Explain: &milvuspb.ExplainResult{
+			Format: "json",
+			Text:   explainDetailJSONStr,
+		},
+		Results: &schemapb.SearchResultData{
+			NumQueries:   1,
+			TopK:         1,
+			Topks:        []int64{1},
+			Ids:          &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{7}}}},
+			Scores:       []float32{0.9},
+			OutputFields: []string{},
+		},
+	}, nil).Once()
+
 	testEngine := initHTTPServerV2(mp, false)
 	send := func(action, body string) map[string]interface{} {
 		w := httptest.NewRecorder()
@@ -8933,7 +8999,7 @@ func TestRESTfulV2ExplainPassthrough(t *testing.T) {
 		return resp
 	}
 
-	// 1. query forwards top-level explain/explainFormat and embeds JSON explain as structured object.
+	// 1. query forwards top-level explain/explainFormat ("summary" and "detail") and embeds JSON explain as structured object.
 	qResp := send(QueryAction, `{"collectionName":"book","filter":"id > 0","outputFields":["id"],"explain":"summary","explainFormat":"json"}`)
 	assert.EqualValues(t, 0, qResp[HTTPReturnCode])
 	explainMap, ok := qResp[HTTPReturnExplain].(map[string]interface{})
@@ -8941,26 +9007,51 @@ func TestRESTfulV2ExplainPassthrough(t *testing.T) {
 	assert.Equal(t, "summary", explainMap["level"])
 	assert.EqualValues(t, 2, explainMap["segments"])
 
-	// 2. get forwards top-level explain/explainFormat and embeds JSON explain.
+	qDetailResp := send(QueryAction, `{"collectionName":"book","filter":"id > 0","outputFields":["id"],"explain":"detail","explainFormat":"json"}`)
+	assert.EqualValues(t, 0, qDetailResp[HTTPReturnCode])
+	detailMap, ok := qDetailResp[HTTPReturnExplain].(map[string]interface{})
+	require.True(t, ok)
+	assert.Equal(t, "detail", detailMap["level"])
+	assert.Len(t, detailMap["segments_detail"], 1)
+
+	// 2. get forwards top-level explain/explainFormat ("summary" and "detail") and embeds JSON explain.
 	gResp := send(GetAction, `{"collectionName":"book","id":[1],"outputFields":["id"],"explain":"summary","explainFormat":"json"}`)
 	assert.EqualValues(t, 0, gResp[HTTPReturnCode])
 	_, ok = gResp[HTTPReturnExplain].(map[string]interface{})
 	assert.True(t, ok)
+	gDetailResp := send(GetAction, `{"collectionName":"book","id":[1],"outputFields":["id"],"explain":"detail","explainFormat":"json"}`)
+	assert.EqualValues(t, 0, gDetailResp[HTTPReturnCode])
+	gDetailMap, ok := gDetailResp[HTTPReturnExplain].(map[string]interface{})
+	require.True(t, ok)
+	assert.Equal(t, "detail", gDetailMap["level"])
+	assert.Len(t, gDetailMap["segments_detail"], 1)
 
-	// 3. search forwards top-level string or boolean explain and embeds text explain.
+	// 3. search forwards top-level string or boolean explain ("default", true, "detail") and embeds text/JSON explain.
 	sResp := send(SearchAction, `{"collectionName":"book","data":[[0.1,0.2]],"annsField":"vec","limit":2,"explain":"default"}`)
 	assert.EqualValues(t, 0, sResp[HTTPReturnCode])
 	assert.Equal(t, explainTextStr, sResp[HTTPReturnExplain])
 	sBoolResp := send(SearchAction, `{"collectionName":"book","data":[[0.1,0.2]],"annsField":"vec","limit":2,"explain":true}`)
 	assert.EqualValues(t, 0, sBoolResp[HTTPReturnCode])
 	assert.Equal(t, explainTextStr, sBoolResp[HTTPReturnExplain])
+	sDetailResp := send(SearchAction, `{"collectionName":"book","data":[[0.1,0.2]],"annsField":"vec","limit":2,"explain":"detail","explainFormat":"json"}`)
+	assert.EqualValues(t, 0, sDetailResp[HTTPReturnCode])
+	sDetailMap, ok := sDetailResp[HTTPReturnExplain].(map[string]interface{})
+	require.True(t, ok)
+	assert.Equal(t, "detail", sDetailMap["level"])
+	assert.Len(t, sDetailMap["segments_detail"], 1)
 
-	// 4. hybrid_search forwards top-level explain/explainFormat onto RankParams and embeds JSON explain.
+	// 4. hybrid_search forwards top-level explain/explainFormat ("summary" and "detail") onto RankParams and embeds JSON explain.
 	hResp := send(HybridSearchAction, `{"collectionName":"book","search":[{"data":[[0.1,0.2]],"annsField":"vec","limit":2}],"rerank":{"strategy":"rrf","params":{"k":60}},"limit":2,"explain":"summary","explainFormat":"json"}`)
 	assert.EqualValues(t, 0, hResp[HTTPReturnCode])
 	hExplain, ok := hResp[HTTPReturnExplain].(map[string]interface{})
 	require.True(t, ok)
 	assert.EqualValues(t, 1000, hExplain["rows_total"])
+	hDetailResp := send(HybridSearchAction, `{"collectionName":"book","search":[{"data":[[0.1,0.2]],"annsField":"vec","limit":2}],"rerank":{"strategy":"rrf","params":{"k":60}},"limit":2,"explain":"detail","explainFormat":"json"}`)
+	assert.EqualValues(t, 0, hDetailResp[HTTPReturnCode])
+	hDetailMap, ok := hDetailResp[HTTPReturnExplain].(map[string]interface{})
+	require.True(t, ok)
+	assert.Equal(t, "detail", hDetailMap["level"])
+	assert.Len(t, hDetailMap["segments_detail"], 1)
 
 	// 5. Ambiguous top-level explain + searchParams.explain or rerank.params.explain is rejected.
 	ambResp := send(SearchAction, `{"collectionName":"book","data":[[0.1,0.2]],"annsField":"vec","limit":2,"explain":true,"searchParams":{"explain":"summary"}}`)

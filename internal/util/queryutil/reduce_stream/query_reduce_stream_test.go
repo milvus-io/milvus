@@ -993,14 +993,40 @@ func (s *queryTestStream) closeCount() int {
 }
 
 func TestQueryReduceStreamPropagatesAndMergesExplain(t *testing.T) {
+	makeSegExplain := func(segID int64, growing bool, rows, ns int64) *explainpb.ExecutionExplain {
+		ops := []*explainpb.ExplainOpStats{{
+			Kind:     explainpb.ExplainOp_EXPLAIN_OP_FILTER,
+			Segments: 1,
+			RowsIn:   rows,
+			RowsOut:  rows / 10,
+			Time:     &explainpb.ExplainTimeAccum{Count: 1, SumNs: ns, MinNs: ns, MaxNs: ns},
+		}}
+		g := &explainpb.ExplainSegmentGroup{
+			Segments:  1,
+			RowsTotal: rows,
+			Operators: ops,
+			SegmentStats: []*explainpb.ExplainSegmentStats{{
+				SegmentId: segID,
+				RowsTotal: rows,
+				IsGrowing: growing,
+				Operators: ops,
+			}},
+		}
+		if growing {
+			g.GrowingSegments = 1
+		} else {
+			g.SealedSegments = 1
+		}
+		return &explainpb.ExecutionExplain{Group: g}
+	}
+
+	// OrderedReduceStream: 3 children merged once at metadata emission + single-child passthrough.
 	w1 := newQueryTestChunk([]int64{1, 2}, []int64{10, 20})
-	w1.Explain = &explainpb.ExecutionExplain{
-		Group: &explainpb.ExplainSegmentGroup{Segments: 1, SealedSegments: 1, RowsTotal: 40},
-	}
+	w1.Explain = makeSegExplain(201, false, 40, 1_000_000)
 	w2 := newQueryTestChunk(nil, nil)
-	w2.Explain = &explainpb.ExecutionExplain{
-		Group: &explainpb.ExplainSegmentGroup{Segments: 1, GrowingSegments: 1, RowsTotal: 60},
-	}
+	w2.Explain = makeSegExplain(202, true, 60, 3_000_000)
+	w3 := newQueryTestChunk([]int64{3}, []int64{30})
+	w3.Explain = makeSegExplain(203, false, 20, 2_000_000)
 
 	chunks1, err := SplitRetrieveResult(w1, queryChunkBytes(t, w1, 1))
 	require.NoError(t, err)
@@ -1013,18 +1039,53 @@ func TestQueryReduceStreamPropagatesAndMergesExplain(t *testing.T) {
 	require.Len(t, chunks2, 1)
 	require.NotNil(t, chunks2[0].GetExplain())
 
+	chunks3, err := SplitRetrieveResult(w3, 64)
+	require.NoError(t, err)
+	require.Len(t, chunks3, 1)
+	require.NotNil(t, chunks3[0].GetExplain())
+
 	s1 := &queryTestStream{recv: []queryTestRecv{{chunk: chunks1[0]}, {chunk: chunks1[1]}}}
 	s2 := &queryTestStream{recv: []queryTestRecv{{chunk: chunks2[0]}}}
-	stream, err := NewShardReduceStream(&internalpb.RetrieveRequest{Limit: 1}, nil, []ReduceStream{s1, s2}, queryChunkBytes(t, w1, 1))
+	s3 := &queryTestStream{recv: []queryTestRecv{{chunk: chunks3[0]}}}
+	shardStream, err := NewShardReduceStream(&internalpb.RetrieveRequest{Limit: 3}, nil, []ReduceStream{s1, s2, s3}, queryChunkBytes(t, w1, 1))
 	require.NoError(t, err)
-	defer stream.Close()
+	finalStream, err := NewReduceStream(&internalpb.RetrieveRequest{Limit: 3}, nil, []ReduceStream{shardStream}, queryChunkBytes(t, w1, 1))
+	require.NoError(t, err)
+	defer finalStream.Close()
 
-	firstOut, err := stream.Recv()
+	firstOut, err := finalStream.Recv()
 	require.NoError(t, err)
 	require.NotNil(t, firstOut.GetExplain())
-	summary := explain.Summarize([]*explainpb.ExecutionExplain{firstOut.GetExplain()}, nil, nil, nil, nil, nil)
-	require.Equal(t, 2, summary.Segments)
-	require.Equal(t, 1, summary.SealedSegments)
+	summary := explain.Summarize([]*explainpb.ExecutionExplain{firstOut.GetExplain()}, explain.SummarizeOptions{Detail: true})
+	require.Equal(t, 3, summary.Segments)
+	require.Equal(t, 2, summary.SealedSegments)
 	require.Equal(t, 1, summary.GrowingSegments)
-	require.Equal(t, int64(100), summary.RowsTotal)
+	require.Equal(t, int64(120), summary.RowsTotal)
+	require.Len(t, summary.SegmentDetails, 3)
+	require.Equal(t, int64(202), summary.SegmentDetails[0].SegmentID)
+	require.Equal(t, int64(203), summary.SegmentDetails[1].SegmentID)
+	require.Equal(t, int64(201), summary.SegmentDetails[2].SegmentID)
+
+	// UnOrderedReduceStream: aggregates merge child SegmentDetails once on metadata attachment.
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 101, Name: "value", DataType: schemapb.DataType_Int64}}}
+	aggReq := &internalpb.RetrieveRequest{Aggregates: []*planpb.Aggregate{{Op: planpb.AggregateOp_sum, FieldId: 101}}}
+	aggPayload := func(val int64, ex *explainpb.ExecutionExplain) *internalpb.RetrieveResults {
+		res := newGroupQueryTestChunk(nil, []int64{val})
+		res.FieldsData = res.FieldsData[1:]
+		res.Explain = ex
+		return res
+	}
+	u1 := &queryTestStream{recv: []queryTestRecv{{chunk: aggPayload(10, makeSegExplain(301, false, 100, 500_000))}}}
+	u2 := &queryTestStream{recv: []queryTestRecv{{chunk: aggPayload(25, makeSegExplain(302, true, 50, 900_000))}}}
+	uStream, err := NewReduceStream(aggReq, schema, []ReduceStream{u1, u2}, 64)
+	require.NoError(t, err)
+	defer uStream.Close()
+
+	uOut, err := uStream.Recv()
+	require.NoError(t, err)
+	uSummary := explain.Summarize([]*explainpb.ExecutionExplain{uOut.GetExplain()}, explain.SummarizeOptions{Detail: true})
+	require.Equal(t, 2, uSummary.Segments)
+	require.Len(t, uSummary.SegmentDetails, 2)
+	require.Equal(t, int64(302), uSummary.SegmentDetails[0].SegmentID)
+	require.Equal(t, int64(301), uSummary.SegmentDetails[1].SegmentID)
 }
