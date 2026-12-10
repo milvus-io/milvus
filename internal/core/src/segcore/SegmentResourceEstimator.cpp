@@ -58,7 +58,7 @@ namespace milvus::segcore {
 namespace {
 
 using Field = proto::schema::FieldSchema;
-using Usage = proto::cgo::CoreResourceUsage;
+using Usage = SegmentResourceUsage;
 
 // A Go lazy shortcut is valid only for the metadata and policies captured by
 // this plan. On a mismatch retain the raw-data budget instead of guessing.
@@ -153,10 +153,10 @@ AddTextIndexCosts(LoadDiffResourceEstimate& estimate,
         SaturatingAdd(estimate.profile.memory_base, cost.max_memory_cost);
     estimate.profile.disk_base =
         SaturatingAdd(estimate.profile.disk_base, cost.max_disk_cost);
-    usage.set_max_memory_bytes(
-        SaturatingAdd(usage.max_memory_bytes(), cost.max_memory_cost));
-    usage.set_max_disk_bytes(
-        SaturatingAdd(usage.max_disk_bytes(), cost.max_disk_cost));
+    usage.max_memory_bytes =
+        SaturatingAdd(usage.max_memory_bytes, cost.max_memory_cost);
+    usage.max_disk_bytes =
+        SaturatingAdd(usage.max_disk_bytes, cost.max_disk_cost);
 }
 
 void
@@ -277,8 +277,7 @@ EstimateTextIndexActions(const proto::cgo::SegmentLoadResources& input,
     estimate.profile.memory_base =
         SaturatingAdd(estimate.profile.memory_base, scratch);
     auto& usage = estimate.resources;
-    usage.set_max_memory_bytes(
-        SaturatingAdd(usage.max_memory_bytes(), scratch));
+    usage.max_memory_bytes = SaturatingAdd(usage.max_memory_bytes, scratch);
 }
 
 bool
@@ -415,7 +414,7 @@ struct SegmentEstimate {
 
     uint64_t
     LoadingMemory(const RuntimeLimits& limits) const {
-        auto bytes = SaturatingAdd(usage.max_memory_bytes(),
+        auto bytes = SaturatingAdd(usage.max_memory_bytes,
                                    read_scratch.Peak(limits, true));
         // Admission charges Arrow/ARRAY overhead, not the complete chunk
         // writer scratch. These buffers live only during synchronous
@@ -541,16 +540,16 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
                                                   resource.final_memory_cost);
         result.added_disk_bytes =
             SaturatingAdd(result.added_disk_bytes, resource.final_disk_cost);
-        usage.set_final_memory_bytes(SaturatingAdd(usage.final_memory_bytes(),
-                                                   resource.final_memory_cost));
-        usage.set_final_disk_bytes(
-            SaturatingAdd(usage.final_disk_bytes(), resource.final_disk_cost));
-        usage.set_max_memory_bytes(SaturatingAdd(
-            usage.max_memory_bytes(),
-            std::max(resource.max_memory_cost, resource.final_memory_cost)));
-        usage.set_max_disk_bytes(SaturatingAdd(
-            usage.max_disk_bytes(),
-            std::max(resource.max_disk_cost, resource.final_disk_cost)));
+        usage.final_memory_bytes =
+            SaturatingAdd(usage.final_memory_bytes, resource.final_memory_cost);
+        usage.final_disk_bytes =
+            SaturatingAdd(usage.final_disk_bytes, resource.final_disk_cost);
+        usage.max_memory_bytes = SaturatingAdd(
+            usage.max_memory_bytes,
+            std::max(resource.max_memory_cost, resource.final_memory_cost));
+        usage.max_disk_bytes = SaturatingAdd(
+            usage.max_disk_bytes,
+            std::max(resource.max_disk_cost, resource.final_disk_cost));
         const auto field_id = info.field().fieldid();
         indexed_fields.insert(field_id);
         const std::string* index_type = nullptr;
@@ -566,7 +565,7 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
         AssertInfo(index_type != nullptr, "index type is missing");
         if (IsVector(info.field()) &&
             IndexRequiresGpu(*index_type, adapt_for_cpu)) {
-            usage.add_field_gpu_memory_bytes(resource.max_memory_cost);
+            usage.field_gpu_memory_bytes.push_back(resource.max_memory_cost);
         }
         if (resource.has_raw_data &&
             !request.prefer_field_data_when_index_has_raw_data() &&
@@ -705,12 +704,12 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
             continue;
         }
         if (has_timestamp) {
-            usage.set_timestamp_memory_bytes(SaturatingAdd(
-                usage.timestamp_memory_bytes(), SaturatingMultiply(rows, 8u)));
+            usage.timestamp_memory_bytes = SaturatingAdd(
+                usage.timestamp_memory_bytes, SaturatingMultiply(rows, 8u));
         }
         if (!all_indexed && supports_interim && !input.external_lazy_load()) {
-            usage.set_interim_index_bytes(
-                SaturatingAdd(usage.interim_index_bytes(), bytes));
+            usage.interim_index_bytes =
+                SaturatingAdd(usage.interim_index_bytes, bytes);
         }
         // Match the loader: one explicit true maps the whole column group.
         // With no explicit setting, any vector selects the vector default.
@@ -726,15 +725,14 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
         const auto resident = SaturatingMultiply(
             bytes, external && external_double_memory ? 2u : 1u);
         if (mmap) {
-            usage.set_final_disk_bytes(
-                SaturatingAdd(usage.final_disk_bytes(), bytes));
-            usage.set_mmap_field_count(
-                SaturatingAdd(usage.mmap_field_count(), 1u));
+            usage.final_disk_bytes =
+                SaturatingAdd(usage.final_disk_bytes, bytes);
+            usage.mmap_field_count = SaturatingAdd(usage.mmap_field_count, 1u);
         }
         // Unknown groups may contain heap fields even if another field uses mmap.
         if (!mmap || unknown_group_fields) {
-            usage.set_final_memory_bytes(
-                SaturatingAdd(usage.final_memory_bytes(), resident));
+            usage.final_memory_bytes =
+                SaturatingAdd(usage.final_memory_bytes, resident);
         }
         if (external && input.external_lazy_load()) {
             continue;
@@ -742,14 +740,13 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
         if (mmap) {
             result.added_disk_bytes =
                 SaturatingAdd(result.added_disk_bytes, bytes);
-            usage.set_max_disk_bytes(
-                SaturatingAdd(usage.max_disk_bytes(), bytes));
+            usage.max_disk_bytes = SaturatingAdd(usage.max_disk_bytes, bytes);
         }
         if (!mmap || unknown_group_fields) {
             result.added_memory_bytes =
                 SaturatingAdd(result.added_memory_bytes, resident);
-            usage.set_max_memory_bytes(
-                SaturatingAdd(usage.max_memory_bytes(), resident));
+            usage.max_memory_bytes =
+                SaturatingAdd(usage.max_memory_bytes, resident);
         }
         if (external || bytes == 0) {
             continue;
@@ -757,9 +754,9 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
         const auto version = input.storage_version();
         if (version != 2 && version != 3) {
             // V1 completed Arrow reads can queue outside the executor/budget.
-            usage.set_max_memory_bytes(
-                SaturatingAdd(usage.max_memory_bytes(),
-                              SaturatingMultiply(bytes, mmap ? 2u : 1u)));
+            usage.max_memory_bytes =
+                SaturatingAdd(usage.max_memory_bytes,
+                              SaturatingMultiply(bytes, mmap ? 2u : 1u));
             continue;
         }
         const auto overhead_factor = has_array ? 2u : 1u;
@@ -845,10 +842,10 @@ Accumulate(const SegmentEstimate& source, SegmentEstimate& total) {
     auto& target = total.usage;
     // Go consumes only batch peaks; final usage and ancillary costs are
     // consumed per segment. Do not duplicate them (especially GPU arrays).
-    target.set_max_memory_bytes(
-        SaturatingAdd(target.max_memory_bytes(), usage.max_memory_bytes()));
-    target.set_max_disk_bytes(
-        SaturatingAdd(target.max_disk_bytes(), usage.max_disk_bytes()));
+    target.max_memory_bytes =
+        SaturatingAdd(target.max_memory_bytes, usage.max_memory_bytes);
+    target.max_disk_bytes =
+        SaturatingAdd(target.max_disk_bytes, usage.max_disk_bytes);
     total.read_scratch.Include(source.read_scratch.total,
                                source.read_scratch.largest_task);
     total.offset_scratch.Include(source.offset_scratch.total,
@@ -859,13 +856,17 @@ Accumulate(const SegmentEstimate& source, SegmentEstimate& total) {
         total.async_mmap_writer_tasks, source.async_mmap_writer_tasks);
 }
 
-// Optionally retain the new allocations before the prepared estimate replaces
-// final occupancy with the whole target segment's footprint.
-proto::cgo::BatchLoadResourceResponse
+struct BatchResourceEstimate {
+    std::vector<Usage> segments;
+    Usage total;
+};
+
+// Optionally capture the execution profile for a single prepared segment.
+BatchResourceEstimate
 EstimateSegmentResourcesImpl(
     const proto::cgo::BatchLoadResourceRequest& request,
     LoadDiffResourceEstimate* profile = nullptr) {
-    proto::cgo::BatchLoadResourceResponse response;
+    BatchResourceEstimate response;
     if (request.segments().empty()) {
         return response;
     }
@@ -917,7 +918,7 @@ EstimateSegmentResourcesImpl(
         limits.field_batch_target =
             std::min(limits.field_batch_target, limits.budget);
     }
-    response.mutable_segments()->Reserve(request.segments_size());
+    response.segments.reserve(request.segments_size());
     SegmentEstimate total;
     for (const auto& input : request.segments()) {
         auto estimate = EstimateSegment(input, request, limits);
@@ -927,8 +928,8 @@ EstimateSegmentResourcesImpl(
                 profile->added_memory_bytes, estimate.added_memory_bytes);
             profile->added_disk_bytes = SaturatingAdd(
                 profile->added_disk_bytes, estimate.added_disk_bytes);
-            profile->profile = {estimate.usage.max_memory_bytes(),
-                                estimate.usage.max_disk_bytes(),
+            profile->profile = {estimate.usage.max_memory_bytes,
+                                estimate.usage.max_disk_bytes,
                                 estimate.read_scratch.total,
                                 estimate.read_scratch.largest_task,
                                 estimate.offset_scratch.total,
@@ -942,19 +943,43 @@ EstimateSegmentResourcesImpl(
                                 limits.async_writer_workers,
                                 limits.writer_buffer};
         }
-        estimate.usage.set_max_memory_bytes(estimate.LoadingMemory(limits));
-        *response.add_segments() = std::move(estimate.usage);
+        estimate.usage.max_memory_bytes = estimate.LoadingMemory(limits);
+        response.segments.push_back(std::move(estimate.usage));
     }
-    total.usage.set_max_memory_bytes(total.LoadingMemory(limits));
-    *response.mutable_total() = std::move(total.usage);
+    total.usage.max_memory_bytes = total.LoadingMemory(limits);
+    response.total = std::move(total.usage);
     return response;
+}
+
+void
+WriteResourceUsage(const Usage& source, proto::cgo::CoreResourceUsage& target) {
+    target.set_max_memory_bytes(source.max_memory_bytes);
+    target.set_max_disk_bytes(source.max_disk_bytes);
+    target.set_final_memory_bytes(source.final_memory_bytes);
+    target.set_final_disk_bytes(source.final_disk_bytes);
+    target.set_timestamp_memory_bytes(source.timestamp_memory_bytes);
+    target.set_interim_index_bytes(source.interim_index_bytes);
+    target.set_mmap_field_count(source.mmap_field_count);
+    target.mutable_field_gpu_memory_bytes()->Assign(
+        source.field_gpu_memory_bytes.begin(),
+        source.field_gpu_memory_bytes.end());
 }
 
 }  // namespace
 
 proto::cgo::BatchLoadResourceResponse
 EstimateSegmentResources(const proto::cgo::BatchLoadResourceRequest& request) {
-    return EstimateSegmentResourcesImpl(request);
+    const auto estimate = EstimateSegmentResourcesImpl(request);
+    proto::cgo::BatchLoadResourceResponse response;
+    if (estimate.segments.empty()) {
+        return response;
+    }
+    response.mutable_segments()->Reserve(estimate.segments.size());
+    for (const auto& segment : estimate.segments) {
+        WriteResourceUsage(segment, *response.add_segments());
+    }
+    WriteResourceUsage(estimate.total, *response.mutable_total());
+    return response;
 }
 
 LoadDiffResourceEstimate
@@ -1278,7 +1303,7 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
     }
     LoadDiffResourceEstimate profile;
     auto& result = profile.resources;
-    result = EstimateSegmentResourcesImpl(loading, &profile).segments(0);
+    result = EstimateSegmentResourcesImpl(loading, &profile).segments.front();
     // The plan already decided which interim indexes need construction.
     std::unordered_set<int64_t> interim_fields;
     for (const auto& ids : diff.interim_indexes_to_build) {
@@ -1304,16 +1329,16 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
             }
         }
     }
-    result.set_interim_index_bytes(interim_bytes);
+    result.interim_index_bytes = interim_bytes;
     if (!unknown_group_fields.empty()) {
         const bool aggregated_mmap =
             unknown_has_mmap_setting
                 ? unknown_explicit_mmap
                 : (unknown_vector ? request.mmap_vector_field()
                                   : request.mmap_scalar_field());
-        result.set_mmap_field_count(
-            SaturatingAdd(result.mmap_field_count(),
-                          unknown_mmap_count - (aggregated_mmap ? 1u : 0u)));
+        result.mmap_field_count =
+            SaturatingAdd(result.mmap_field_count,
+                          unknown_mmap_count - (aggregated_mmap ? 1u : 0u));
         if (unknown_heap && unknown_mmap_count != 0) {
             // The aggregated projection accounts for one storage mode; unknown
             // mixed projections need the same byte allowance in the other mode.
@@ -1322,15 +1347,15 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
                     SaturatingAdd(profile.added_memory_bytes, unknown_bytes);
                 profile.profile.memory_base =
                     SaturatingAdd(profile.profile.memory_base, unknown_bytes);
-                result.set_max_memory_bytes(
-                    SaturatingAdd(result.max_memory_bytes(), unknown_bytes));
+                result.max_memory_bytes =
+                    SaturatingAdd(result.max_memory_bytes, unknown_bytes);
             } else {
                 profile.added_disk_bytes =
                     SaturatingAdd(profile.added_disk_bytes, unknown_bytes);
                 profile.profile.disk_base =
                     SaturatingAdd(profile.profile.disk_base, unknown_bytes);
-                result.set_max_disk_bytes(
-                    SaturatingAdd(result.max_disk_bytes(), unknown_bytes));
+                result.max_disk_bytes =
+                    SaturatingAdd(result.max_disk_bytes, unknown_bytes);
             }
         }
     }
@@ -1344,8 +1369,8 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
             SaturatingAdd(profile.added_memory_bytes, deferred_metadata_bytes);
         profile.profile.memory_base =
             SaturatingAdd(profile.profile.memory_base, deferred_metadata_bytes);
-        result.set_max_memory_bytes(
-            SaturatingAdd(result.max_memory_bytes(), deferred_metadata_bytes));
+        result.max_memory_bytes =
+            SaturatingAdd(result.max_memory_bytes, deferred_metadata_bytes);
     }
     EstimateTextIndexActions(request.segments(0),
                              target.GetNumOfRows(),
@@ -1354,7 +1379,7 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
                              text_index_expansion,
                              profile);
     // GPU admission stays in Go; native plans do not own per-device budgets.
-    result.clear_field_gpu_memory_bytes();
+    result.field_gpu_memory_bytes.clear();
     return profile;
 }
 
@@ -1371,10 +1396,10 @@ AggregateSegmentLoadResources(const CLoadResourceProfile* profiles,
     uint64_t async_chunk_workers = 0;
     for (uint64_t i = 0; i < count; ++i) {
         const auto& p = profiles[i];
-        total.usage.set_max_memory_bytes(
-            SaturatingAdd(total.usage.max_memory_bytes(), p.memory_base));
-        total.usage.set_max_disk_bytes(
-            SaturatingAdd(total.usage.max_disk_bytes(), p.disk_base));
+        total.usage.max_memory_bytes =
+            SaturatingAdd(total.usage.max_memory_bytes, p.memory_base);
+        total.usage.max_disk_bytes =
+            SaturatingAdd(total.usage.max_disk_bytes, p.disk_base);
         total.read_scratch.Include(p.read_bytes, p.read_task_bytes);
         total.offset_scratch.Include(p.offset_bytes, p.offset_task_bytes);
         total.sync_mmap_writer_tasks =
@@ -1399,5 +1424,5 @@ AggregateSegmentLoadResources(const CLoadResourceProfile* profiles,
     }
     limits.chunk_workers =
         SaturatingAdd(limits.sync_workers, async_chunk_workers);
-    return {total.LoadingMemory(limits), total.usage.max_disk_bytes()};
+    return {total.LoadingMemory(limits), total.usage.max_disk_bytes};
 }
