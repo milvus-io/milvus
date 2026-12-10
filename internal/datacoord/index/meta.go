@@ -1639,36 +1639,33 @@ func (m *IndexMeta) GetIndexNameByID(collID, indexID UniqueID) string {
 	return ""
 }
 
-// GetIndexParams returns the stored IndexParams of the index.
-func (m *IndexMeta) GetIndexParams(collID, indexID UniqueID) []*commonpb.KeyValuePair {
+func (m *IndexMeta) getIndexFieldParams(collID, indexID UniqueID, selector func(*model.Index) []*commonpb.KeyValuePair) []*commonpb.KeyValuePair {
+	if m == nil {
+		return nil
+	}
 	m.fieldIndexLock.RLock()
 	defer m.fieldIndexLock.RUnlock()
 
-	fieldIndexes, ok := m.Indexes[collID]
+	index, ok := m.Indexes[collID][indexID]
 	if !ok {
 		return nil
 	}
-	index, ok := fieldIndexes[indexID]
-	if !ok {
-		return nil
-	}
-	return index.IndexParams
+	return selector(index)
+}
+
+// GetIndexParams returns the stored IndexParams of the index.
+func (m *IndexMeta) GetIndexParams(collID, indexID UniqueID) []*commonpb.KeyValuePair {
+	return m.getIndexFieldParams(collID, indexID, func(idx *model.Index) []*commonpb.KeyValuePair { return idx.IndexParams })
+}
+
+// GetUserIndexParams returns the stored UserIndexParams of the index.
+func (m *IndexMeta) GetUserIndexParams(collID, indexID UniqueID) []*commonpb.KeyValuePair {
+	return m.getIndexFieldParams(collID, indexID, func(idx *model.Index) []*commonpb.KeyValuePair { return idx.UserIndexParams })
 }
 
 // GetTypeParams returns the stored TypeParams of the index.
 func (m *IndexMeta) GetTypeParams(collID, indexID UniqueID) []*commonpb.KeyValuePair {
-	m.fieldIndexLock.RLock()
-	defer m.fieldIndexLock.RUnlock()
-
-	fieldIndexes, ok := m.Indexes[collID]
-	if !ok {
-		return nil
-	}
-	index, ok := fieldIndexes[indexID]
-	if !ok {
-		return nil
-	}
-	return index.TypeParams
+	return m.getIndexFieldParams(collID, indexID, func(idx *model.Index) []*commonpb.KeyValuePair { return idx.TypeParams })
 }
 
 func (m *IndexMeta) GetIndexJob(buildID UniqueID) (*model.SegmentIndex, bool) {

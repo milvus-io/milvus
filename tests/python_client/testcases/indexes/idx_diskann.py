@@ -20,17 +20,17 @@ class DISKANN:
             "expected": {"err_code": 1100, "err_msg": "param 'search_list_size'"},
         },
         {"description": "String Type Test", "params": {"search_list_size": "100"}, "expected": success},
-        {"description": "Float Type Test", "params": {"search_list_size": 100.0}, "expected": success},
+        {
+            "description": "Float Type Test",
+            "params": {"search_list_size": 100.0},
+            "expected": {"err_code": 1100, "err_msg": "wrong data type in json"},
+        },
         {
             "description": "Boolean Type Test",
             "params": {"search_list_size": True},
             "expected": {"err_code": 1100, "err_msg": "invalid integer value"},
         },
-        {
-            "description": "None Type Test",
-            "params": {"search_list_size": None},
-            "expected": {"err_code": 1100, "err_msg": "invalid integer value"},
-        },
+        {"description": "None Type Test", "params": {"search_list_size": None}, "expected": success},
         # search_cache_budget_gb_ratio
         # Type: Non-negative float (validated by Knowhere; 0.3 is not an upper limit)
         # Default value: 0.10
@@ -58,11 +58,7 @@ class DISKANN:
             "params": {"search_cache_budget_gb_ratio": True},
             "expected": {"err_code": 1100, "err_msg": "invalid float value"},
         },
-        {
-            "description": "None Type Test",
-            "params": {"search_cache_budget_gb_ratio": None},
-            "expected": {"err_code": 1100, "err_msg": "invalid float value"},
-        },
+        {"description": "None Type Test", "params": {"search_cache_budget_gb_ratio": None}, "expected": success},
         # pq_code_budget_gb_ratio
         # Type: Positive float (validated by Knowhere; 0.25 is not an upper limit)
         # Default value: 0.125
@@ -90,11 +86,7 @@ class DISKANN:
             "params": {"pq_code_budget_gb_ratio": True},
             "expected": {"err_code": 1100, "err_msg": "invalid float value"},
         },
-        {
-            "description": "None Type Test",
-            "params": {"pq_code_budget_gb_ratio": None},
-            "expected": {"err_code": 1100, "err_msg": "invalid float value"},
-        },
+        {"description": "None Type Test", "params": {"pq_code_budget_gb_ratio": None}, "expected": success},
         # max_degree
         # Type: Integer Range: [1, 512]
         # Default value: 56
@@ -108,17 +100,17 @@ class DISKANN:
             "expected": {"err_code": 1100, "err_msg": "param 'max_degree'"},
         },
         {"description": "String Type Test", "params": {"max_degree": "32"}, "expected": success},
-        {"description": "Float Type Test", "params": {"max_degree": 32.0}, "expected": success},
+        {
+            "description": "Float Type Test",
+            "params": {"max_degree": 32.0},
+            "expected": {"err_code": 1100, "err_msg": "wrong data type in json"},
+        },
         {
             "description": "Boolean Type Test",
             "params": {"max_degree": True},
             "expected": {"err_code": 1100, "err_msg": "invalid integer value"},
         },
-        {
-            "description": "None Type Test",
-            "params": {"max_degree": None},
-            "expected": {"err_code": 1100, "err_msg": "invalid integer value"},
-        },
+        {"description": "None Type Test", "params": {"max_degree": None}, "expected": success},
         # 组合参数
         {
             "description": "Optimal Performance Combination Test",

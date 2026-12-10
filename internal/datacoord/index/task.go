@@ -818,21 +818,23 @@ func (it *indexBuildTask) prepareJobRequest(ctx context.Context, segment *meta.S
 	binlogIDs := meta.GetBinLogIDs(segment, fieldID)
 	totalRows := meta.GetTotalBinlogRows(segment, fieldID)
 
-	// Update index parameters as needed
+	// Update index parameters as needed: resolve legacy DiskANN defaults/caps before
+	// generic Knowhere YAML defaults so common.DiskIndex.* retains precedence over knowhere.DISKANN.build.*.
 	params := indexParams
+	if isDiskANNIndex(meta.GetIndexType(params)) {
+		var err error
+		userParams := it.indexMeta.GetUserIndexParams(segIndex.CollectionID, segIndex.IndexID)
+		params, err = indexparams.UpdateDiskIndexBuildParams(Params, params, userParams)
+		if err != nil {
+			return nil, merr.WrapErrServiceInternalErr(err, "failed to append index build params")
+		}
+	}
+
 	if vecindexmgr.GetVecIndexMgrInstance().IsVecIndex(indexType) && Params.KnowhereConfig.Enable.GetAsBool() {
 		var err error
 		params, err = updateBuildIndexParams(meta.GetIndexType(params), params)
 		if err != nil {
 			return nil, merr.WrapErrServiceInternalErr(err, "failed to update index build params")
-		}
-	}
-
-	if isDiskANNIndex(meta.GetIndexType(params)) {
-		var err error
-		params, err = indexparams.UpdateDiskIndexBuildParams(Params, params)
-		if err != nil {
-			return nil, merr.WrapErrServiceInternalErr(err, "failed to append index build params")
 		}
 	}
 
