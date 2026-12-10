@@ -46,7 +46,7 @@ func TestDiskIndexParameterPrecedence(t *testing.T) {
 				`{"build_ratio":"{\"pq_code_budget_gb\":0.1875,\"num_threads\":1.25}","prepare_ratio":"{\"search_cache_budget_gb\":0.225}"}`))
 			input := map[string]string{
 				MaxDegreeKey: "32", SearchListSizeKey: "64", PQCodeBudgetRatioKey: "0.0625",
-				NumBuildThreadRatioKey: "0.5", SearchCacheBudgetRatioKey: "0.2", "quant_type": "PQ",
+				NumBuildThreadRatioKey: "0.5", SearchCacheBudgetRatioKey: "0.05", "quant_type": "PQ",
 			}
 			// Generic deployment defaults must not replace either SDK or legacy server values.
 			for _, key := range []string{MaxDegreeKey, SearchListSizeKey, PQCodeBudgetRatioKey, NumBuildThreadRatioKey, SearchCacheBudgetRatioKey} {
@@ -68,7 +68,8 @@ func TestDiskIndexParameterPrecedence(t *testing.T) {
 			for key, value := range input {
 				pairs = append(pairs, &commonpb.KeyValuePair{Key: key, Value: value})
 			}
-			pairs, err = UpdateDiskIndexBuildParams(&params, pairs)
+			userPairs := []*commonpb.KeyValuePair{{Key: SearchCacheBudgetRatioKey, Value: "0.05"}}
+			pairs, err = UpdateDiskIndexBuildParams(&params, pairs, userPairs)
 			require.NoError(t, err)
 			input = funcutil.KeyValuePair2Map(pairs)
 			assert.Equal(t, want, input)
@@ -85,7 +86,13 @@ func TestDiskIndexParameterPrecedence(t *testing.T) {
 			assert.InDelta(t, 4*pqRatio, pqBudget, 1e-6)
 			threadRatio, err := strconv.ParseFloat(want[NumBuildThreadRatioKey], 64)
 			require.NoError(t, err)
-			assert.Equal(t, strconv.Itoa(int(float32(hardware.GetCPUNum())*float32(threadRatio))), input[NumBuildThreadKey])
+			expectedThreads := int(float64(hardware.GetCPUNum()) * threadRatio)
+			if expectedThreads < 1 {
+				expectedThreads = 1
+			} else if expectedThreads > MaxBuildThread {
+				expectedThreads = MaxBuildThread
+			}
+			assert.Equal(t, strconv.Itoa(expectedThreads), input[NumBuildThreadKey])
 			assert.Equal(t, want[MaxDegreeKey], input[MaxDegreeKey])
 			assert.Equal(t, want[SearchListSizeKey], input[SearchListSizeKey])
 		})
@@ -105,12 +112,12 @@ func TestDiskIndexParameterPrecedence(t *testing.T) {
 	t.Run("zero and empty values are present", func(t *testing.T) {
 		var params paramtable.ComponentParam
 		params.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true)))
-		input := map[string]string{MaxDegreeKey: "", SearchListSizeKey: "0", PQCodeBudgetRatioKey: "0", NumBuildThreadRatioKey: "0", SearchCacheBudgetRatioKey: "0"}
+		input := map[string]string{MaxDegreeKey: "", SearchListSizeKey: "0", PQCodeBudgetRatioKey: "0", NumBuildThreadRatioKey: "0.1", SearchCacheBudgetRatioKey: "0"}
 		require.NoError(t, FillDiskIndexParams(&params, input))
 		assert.Equal(t, "", input[MaxDegreeKey])
 		assert.Equal(t, "0", input[SearchListSizeKey])
 		pairs := []*commonpb.KeyValuePair{{Key: SearchCacheBudgetRatioKey, Value: "0"}}
-		pairs, err := UpdateDiskIndexBuildParams(&params, pairs)
+		pairs, err := UpdateDiskIndexBuildParams(&params, pairs, pairs)
 		require.NoError(t, err)
 		assert.Equal(t, "0", GetIndexParams(pairs, SearchCacheBudgetRatioKey))
 	})
@@ -118,7 +125,7 @@ func TestDiskIndexParameterPrecedence(t *testing.T) {
 
 func TestDiskIndexRejectsMalformedRatios(t *testing.T) {
 	for _, key := range []string{PQCodeBudgetRatioKey, NumBuildThreadRatioKey, SearchCacheBudgetRatioKey} {
-		for _, value := range []string{"true", "<nil>", "abc", ""} {
+		for _, value := range []string{"true", "<nil>", "abc", "", "NaN", "nan", "+Inf", "-Inf", "Inf", "-0.1", "1e305"} {
 			t.Run(key+"/"+value, func(t *testing.T) {
 				var params paramtable.ComponentParam
 				params.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true)))
@@ -127,6 +134,88 @@ func TestDiskIndexRejectsMalformedRatios(t *testing.T) {
 				assert.Contains(t, err.Error(), key)
 			})
 		}
+	}
+	for _, value := range []string{"0", "65"} {
+		t.Run("num_build_thread_ratio/"+value, func(t *testing.T) {
+			var params paramtable.ComponentParam
+			params.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true)))
+			err := FillDiskIndexParams(&params, map[string]string{NumBuildThreadRatioKey: value, "quant_type": "RABITQ"})
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			assert.Contains(t, err.Error(), NumBuildThreadRatioKey)
+		})
+	}
+}
+
+func TestSetDiskIndexBuildParamsEdgeCases(t *testing.T) {
+	small := map[string]string{PQCodeBudgetRatioKey: "0.125", NumBuildThreadRatioKey: "0.0001"}
+	require.NoError(t, SetDiskIndexBuildParams(small, 4<<30))
+	assert.Equal(t, "1", small[NumBuildThreadKey])
+
+	large := map[string]string{PQCodeBudgetRatioKey: "0.125", NumBuildThreadRatioKey: strconv.Itoa(MaxBuildThreadRatio)}
+	require.NoError(t, SetDiskIndexBuildParams(large, 4<<30))
+	threads, err := strconv.Atoi(large[NumBuildThreadKey])
+	require.NoError(t, err)
+	assert.True(t, threads >= 1 && threads <= MaxBuildThread)
+
+	for _, invalid := range []string{"0", "-1", "NaN", "+Inf", "65", "1e305"} {
+		require.Error(t, SetDiskIndexBuildParams(map[string]string{PQCodeBudgetRatioKey: "0.125", NumBuildThreadRatioKey: invalid}, 4<<30))
+	}
+	require.Error(t, SetDiskIndexBuildParams(map[string]string{PQCodeBudgetRatioKey: "1e305", NumBuildThreadRatioKey: "1"}, 4<<30))
+
+	for _, tc := range []struct {
+		ratio, explicit string
+		size            int64
+		want            float64
+	}{
+		{"0", "0.25", 4 << 30, 0.25},
+		{"0.125", "0.25", 4 << 30, 0.5},
+		{"0.0001", "", 6000 * 128 * 4, float64(6000*128*4) * 0.0001 / (1 << 30)},
+	} {
+		p := map[string]string{PQCodeBudgetRatioKey: tc.ratio, NumBuildThreadRatioKey: "1.0", SearchCacheBudgetRatioKey: tc.ratio}
+		if tc.explicit != "" {
+			p[PQCodeBudgetKey] = tc.explicit
+		}
+		require.NoError(t, SetDiskIndexBuildParams(p, tc.size))
+		got, err := strconv.ParseFloat(p[PQCodeBudgetKey], 64)
+		require.NoError(t, err)
+		assert.InDelta(t, tc.want, got, 1e-12)
+	}
+}
+
+func TestUpdateDiskIndexBuildParamsPrecedenceAndCap(t *testing.T) {
+	jsonParam := &commonpb.KeyValuePair{Key: common.ParamsKey, Value: `{"search_cache_budget_gb_ratio":0.2}`}
+	topParam := &commonpb.KeyValuePair{Key: SearchCacheBudgetRatioKey, Value: "0.05"}
+	for _, tc := range []struct {
+		name      string
+		serverCap string
+		stored    []*commonpb.KeyValuePair
+		user      []*commonpb.KeyValuePair
+		want      string
+	}{
+		{"missing uses server default", "0.25", []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "DISKANN"}}, nil, "0.25"},
+		{"small server default keeps precision and deduplicates", "0.0001", []*commonpb.KeyValuePair{{Key: SearchCacheBudgetRatioKey, Value: ""}, {Key: SearchCacheBudgetRatioKey, Value: ""}}, nil, "0.0001"},
+		{"proxy-filled default refreshes", "0.25", []*commonpb.KeyValuePair{{Key: SearchCacheBudgetRatioKey, Value: "0.10"}}, []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "DISKANN"}}, "0.25"},
+		{"explicit JSON within cap preserved", "0.25", []*commonpb.KeyValuePair{{Key: SearchCacheBudgetRatioKey, Value: "0.2"}}, []*commonpb.KeyValuePair{jsonParam}, "0.2"},
+		{"explicit JSON above cap clamped", "0.05", []*commonpb.KeyValuePair{{Key: SearchCacheBudgetRatioKey, Value: "0.2"}}, []*commonpb.KeyValuePair{jsonParam}, "0.05"},
+		{"explicit JSON clamped to zero server cap", "0", []*commonpb.KeyValuePair{{Key: SearchCacheBudgetRatioKey, Value: "0.2"}}, []*commonpb.KeyValuePair{jsonParam}, "0"},
+		{"top-level KV wins over JSON (json first)", "0.25", nil, []*commonpb.KeyValuePair{jsonParam, topParam}, "0.05"},
+		{"top-level KV wins over JSON (top first)", "0.25", nil, []*commonpb.KeyValuePair{topParam, jsonParam}, "0.05"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var params paramtable.ComponentParam
+			params.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true)))
+			require.NoError(t, params.Save(params.CommonCfg.SearchCacheBudgetGBRatio.Key, tc.serverCap))
+			updated, err := UpdateDiskIndexBuildParams(&params, tc.stored, tc.user)
+			require.NoError(t, err)
+			count := 0
+			for _, kv := range updated {
+				if kv.GetKey() == SearchCacheBudgetRatioKey {
+					count++
+				}
+			}
+			assert.Equal(t, 1, count)
+			assert.Equal(t, tc.want, GetIndexParams(updated, SearchCacheBudgetRatioKey))
+		})
 	}
 }
 
@@ -249,7 +338,7 @@ func TestDiskIndexParams(t *testing.T) {
 				Value: "4.0",
 			})
 
-		indexParams, err := UpdateDiskIndexBuildParams(&params, indexParams)
+		indexParams, err := UpdateDiskIndexBuildParams(&params, indexParams, nil)
 		assert.NoError(t, err)
 		assert.True(t, len(indexParams) == 4)
 
@@ -291,7 +380,7 @@ func TestDiskIndexParams(t *testing.T) {
 				Value: "4.0",
 			})
 
-		autoParams, err = UpdateDiskIndexBuildParams(&params, autoParams)
+		autoParams, err = UpdateDiskIndexBuildParams(&params, autoParams, nil)
 		assert.NoError(t, err)
 		assert.True(t, len(autoParams) == 4)
 
@@ -308,7 +397,7 @@ func TestDiskIndexParams(t *testing.T) {
 				}
 			`
 		params.Save(params.AutoIndexConfig.ExtraParams.Key, newJSONStr)
-		autoParams, err = UpdateDiskIndexBuildParams(&params, autoParams)
+		autoParams, err = UpdateDiskIndexBuildParams(&params, autoParams, nil)
 
 		assert.NoError(t, err)
 		assert.True(t, len(autoParams) == 4)
