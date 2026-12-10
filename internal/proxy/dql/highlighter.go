@@ -161,6 +161,9 @@ func (h *LexicalHighlighter) initHighlightQueries(t *SearchTask, analyzerName st
 		if field.GetDataType() != schemapb.DataType_VarChar && field.GetDataType() != schemapb.DataType_Text {
 			return merr.WrapErrParameterInvalidMsg("lexical highlighting requires a VarChar or Text field, got %s (%s)", query.fieldName, field.GetDataType())
 		}
+		if !typeutil.CreateFieldSchemaHelper(field).EnableAnalyzer() && !typeutil.IsBm25FunctionInputField(t.schema.CollectionSchema, field) {
+			return merr.WrapErrParameterInvalidMsg("analyzer is not enabled for highlight field %s", query.fieldName)
+		}
 		if err := h.addTaskWithQuery(t.schema, field.GetFieldID(), query, analyzerName); err != nil {
 			return err
 		}

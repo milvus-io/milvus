@@ -4,6 +4,7 @@
 #include <sstream>
 #include <fmt/format.h>
 #include <set>
+#include <string_view>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -998,7 +999,7 @@ struct TantivyIndexWrapper {
     }
 
     void
-    match_query(const std::string& query,
+    match_query(std::string_view query,
                 uintptr_t min_should_match,
                 void* bitset) {
         auto array = tantivy_match_query(
@@ -1011,7 +1012,7 @@ struct TantivyIndexWrapper {
     }
 
     void
-    phrase_match_query(const std::string& query, uint32_t slop, void* bitset) {
+    phrase_match_query(std::string_view query, uint32_t slop, void* bitset) {
         auto array = tantivy_phrase_match_query(
             reader_, query.data(), query.size(), slop, bitset);
         auto res = RustResultWrapper(array);
@@ -1024,7 +1025,7 @@ struct TantivyIndexWrapper {
     }
 
     void
-    fuzzy_match_query(const std::string& query,
+    fuzzy_match_query(std::string_view query,
                       uint32_t max_edit_distance,
                       void* bitset) {
         auto array = tantivy_fuzzy_match_query(
