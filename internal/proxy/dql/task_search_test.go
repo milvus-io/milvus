@@ -6055,6 +6055,7 @@ func TestSearchTask_AddHighlightTask(t *testing.T) {
 
 		task := &SearchTask{
 			schema:                 mustNewSchemaInfo(multiAnalyzerSchema),
+			request:                &milvuspb.SearchRequest{},
 			SearchRequest:          &internalpb.SearchRequest{Base: &commonpb.MsgBase{}},
 			translatedOutputFields: []string{"id"},
 		}
