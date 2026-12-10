@@ -4,6 +4,8 @@ import (
 	"context"
 	"sync"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/pkindex/dedup"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/replicate/replicates"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/shards"
@@ -38,6 +40,31 @@ func WaitOutsideAppend(ctx context.Context, wait func() error) error {
 	return wait()
 }
 
+// WriteGuard coordinates writes under the shard lifecycle lock and before
+// TimeTick allocates the write timestamp, while passing the final append error
+// to its release callback so the guard can record the durable outcome.
+type WriteGuard interface {
+	Acquire(ctx context.Context, msg message.MutableMessage) (context.Context, func(err error), error)
+}
+
+// PKIndexTarget binds one vchannel's primary key index decider to its PK type.
+//
+// TODO(#54365): Remove PKIndexTarget and PKIndexLookup once RecoveryStorage
+// owns and exposes per-vchannel primary key index lookup directly.
+type PKIndexTarget struct {
+	Decider    dedup.Decider
+	PKDataType schemapb.DataType
+}
+
+// PKIndexLookup resolves the active primary key index target for a vchannel.
+// When nil on InterceptorBuildParam, primary key index write-path admission is disabled.
+//
+// TODO(#54365): Remove once RecoveryStorage exposes per-vchannel primary key
+// index lookup directly on InterceptorBuildParam.RecoveryStorage.
+type PKIndexLookup interface {
+	Lookup(vchannel string) (PKIndexTarget, bool)
+}
+
 // MessageRowLock coordinates writes before their visibility timestamp is
 // allocated. The lock interceptor calls it under the shard lifecycle lock for
 // every non-replicated message. The returned context may retain decoded write
@@ -53,6 +80,7 @@ type InterceptorBuildParam struct {
 	// TimeTickSyncMu orders complete Sync operations before the PChannel append lock.
 	TimeTickSyncMu         sync.Mutex
 	Context                context.Context // WAL-open context for bounded startup recovery; optional in tests.
+	WriterDone             <-chan struct{} // Closed when the writer seals or shuts down.
 	ChannelInfo            types.PChannelInfo
 	WAL                    *syncutil.Future[wal.WAL]    // The wal final object, can be used after interceptor is ready.
 	LastTimeTickMessage    message.ImmutableMessage     // The last time tick message in wal.
@@ -64,6 +92,8 @@ type InterceptorBuildParam struct {
 	TxnManager             *txn.TxnManager              // The transaction manager for the wal, used to manage the transactions.
 	ShardManager           shards.ShardManager          // The shard manager for the wal, used to manage the shards, segment assignment, partition.
 	ReplicateManager       replicates.ReplicatesManager // The replicates manager for the wal, used to manage the replicates.
+	PKIndexLookup          PKIndexLookup                // Optional per-vchannel primary key index lookup supplied at WAL open.
+	PKIndexGuard           WriteGuard                   // Optional primary-key-index write guard, installed by shard and taken by lock before RowLock.
 	RowLock                MessageRowLock               // Optional per-write row lock, taken by the lock interceptor.
 }
 

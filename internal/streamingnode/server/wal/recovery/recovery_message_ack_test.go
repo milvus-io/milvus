@@ -681,11 +681,8 @@ func TestDeletePinsGlobalCheckpointEvenAfterSummaryPersistence(t *testing.T) {
 }
 
 func TestPersistenceFailureNotifiesWALOwner(t *testing.T) {
-	for _, canceled := range []bool{false, true} {
-		name := "terminal_error"
-		if canceled {
-			name = "close"
-		}
+	for _, name := range []string{"terminal_error", "close", "writer_fenced"} {
+		canceled := name == "close"
 		t.Run(name, func(t *testing.T) {
 			checkpoint := &utility.WALCheckpoint{MessageID: walimplstest.NewTestMessageID(1), TimeTick: 10}
 			storage := newTestRecoveryStorage(t, checkpoint)
@@ -697,7 +694,10 @@ func TestPersistenceFailureNotifiesWALOwner(t *testing.T) {
 			next.TimeTick = 20
 			snapshot := &dirtyPersistSnapshot{Checkpoint: next, CheckpointDirty: true}
 			storage.pendingPersistSnapshot = snapshot
-			failure := merr.WrapErrServiceInternalMsg("publisher lost ownership")
+			failure := merr.WrapErrServiceInternalMsg("invalid snapshot")
+			if name == "writer_fenced" {
+				failure = metastore.ErrRecoveryWriterFenced
+			}
 			patch := mockey.Mock((*recoveryStorageImpl).saveRecoverySnapshot).To(func(_ *recoveryStorageImpl, ctx context.Context, _ *metastore.WALRecoverySnapshot) error {
 				if canceled {
 					storage.backgroundTaskNotifier.Cancel()
@@ -715,8 +715,8 @@ func TestPersistenceFailureNotifiesWALOwner(t *testing.T) {
 				storage.backgroundTaskNotifier.Cancel()
 				t.Fatal("persistence did not stop")
 			}
-			if canceled {
-				require.Empty(t, reported, "normal close must not report a fatal error")
+			if canceled || name == "writer_fenced" {
+				require.Empty(t, reported)
 			} else {
 				require.Len(t, reported, 1)
 				require.ErrorIs(t, <-reported, failure)

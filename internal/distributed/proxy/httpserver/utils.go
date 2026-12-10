@@ -393,7 +393,7 @@ func convertIDsToSchemapbIDs(ids []json.RawMessage, pkField *schemapb.FieldSchem
 func printFields(fields []*schemapb.FieldSchema) []gin.H {
 	res := make([]gin.H, 0, len(fields))
 	for _, field := range fields {
-		if field.Name == common.MetaFieldName || field.Name == common.NamespaceFieldName {
+		if field.Name == common.MetaFieldName {
 			continue
 		}
 		fieldDetail := printFieldDetail(field, true)
@@ -405,7 +405,7 @@ func printFields(fields []*schemapb.FieldSchema) []gin.H {
 func printFieldsV2(fields []*schemapb.FieldSchema) []gin.H {
 	res := make([]gin.H, 0, len(fields))
 	for _, field := range fields {
-		if field.Name == common.MetaFieldName || field.Name == common.NamespaceFieldName {
+		if field.Name == common.MetaFieldName {
 			continue
 		}
 		fieldDetail := printFieldDetail(field, false)

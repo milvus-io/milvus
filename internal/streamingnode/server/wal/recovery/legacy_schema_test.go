@@ -109,7 +109,7 @@ func TestLegacyMigrationPersistsResolvedSchemaVersion(t *testing.T) {
 			}
 			seek := &utility.WALCheckpoint{MessageID: walimplstest.NewTestMessageID(10), TimeTick: 100}
 			checkpointCalls, segmentCalls := 0, 0
-			checkpointPatch := mockey.Mock((*recoveryStorageImpl).getLegacyVChannelCheckpoint).To(func(_ *recoveryStorageImpl, _ context.Context, channel string) (*utility.WALCheckpoint, []int64, error) {
+			checkpointPatch := mockey.Mock((*recoveryStorageImpl).getLegacyChannelRecoveryInfo).To(func(_ *recoveryStorageImpl, _ context.Context, channel string) (*utility.WALCheckpoint, []int64, error) {
 				checkpointCalls++
 				require.Equal(t, "v1", channel)
 				return seek, []int64{1}, nil
@@ -133,7 +133,7 @@ func TestLegacyMigrationPersistsResolvedSchemaVersion(t *testing.T) {
 			saves := 0
 			catalogPatch := mockey.Mock((*legacyMigrationCatalog).SaveRecoverySnapshot).To(func(_ *legacyMigrationCatalog, _ context.Context, _ string, snapshot *metastore.WALRecoverySnapshot) error {
 				saves++
-				require.EqualValues(t, utility.RecoveryMagicRecoveryStorageV2, snapshot.ConsumeCheckpoint.GetRecoveryMagic())
+				require.EqualValues(t, utility.RecoveryMagicRecoveryStorageV2, snapshot.SegmentAssignments[1].GetRecoveryVersion())
 				var err error
 				persisted, err = proto.Marshal(snapshot.SegmentAssignments[1])
 				return err
@@ -168,7 +168,7 @@ func TestLegacyMigrationRetryKeepsResolvedSchemaVersion(t *testing.T) {
 	ctx := context.Background()
 	store := newTestRecoveryStorage(t, &utility.WALCheckpoint{MessageID: walimplstest.NewTestMessageID(90), TimeTick: 900, Magic: utility.RecoveryMagicStreamingInitialized})
 	seek := &utility.WALCheckpoint{MessageID: walimplstest.NewTestMessageID(10), TimeTick: 100}
-	checkpointPatch := mockey.Mock((*recoveryStorageImpl).getLegacyVChannelCheckpoint).Return(seek, []int64{1}, nil).Build()
+	checkpointPatch := mockey.Mock((*recoveryStorageImpl).getLegacyChannelRecoveryInfo).Return(seek, []int64{1}, nil).Build()
 	defer checkpointPatch.UnPatch()
 	durable := legacySchemaMigrationSegment(80, 0)
 	segmentPatch := mockey.Mock((*recoveryStorageImpl).getLegacySegmentInfo).Return(durable, nil).Build()
@@ -180,6 +180,11 @@ func TestLegacyMigrationRetryKeepsResolvedSchemaVersion(t *testing.T) {
 	saves := 0
 	catalogPatch := mockey.Mock((*legacyMigrationCatalog).SaveRecoverySnapshot).To(func(_ *legacyMigrationCatalog, _ context.Context, _ string, snapshot *metastore.WALRecoverySnapshot) error {
 		saves++
+		if saves == 2 {
+			require.Empty(t, snapshot.SegmentAssignments)
+			require.Nil(t, snapshot.ConsumeCheckpoint)
+			return nil
+		}
 		require.Contains(t, snapshot.SegmentAssignments, int64(1))
 		var err error
 		partial, err = proto.Marshal(snapshot.SegmentAssignments[1])

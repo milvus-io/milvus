@@ -34,6 +34,7 @@ var _ interceptors.InterceptorWithMetrics = (*shardInterceptor)(nil)
 // shardInterceptor is the implementation of shard management interceptor.
 type shardInterceptor struct {
 	shardManager shards.ShardManager
+	pkIndex      *pkIndexAdapter
 	ops          map[message.MessageType]interceptors.AppendInterceptorCall
 }
 
@@ -520,14 +521,22 @@ func (u mutableInsertOrUpsert) OverwriteBody(insert *msgpb.InsertRequest) {
 	u.overwriteColumns(columns)
 }
 
-func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg message.MutableMessage, appendOp interceptors.Append) (message.MessageID, error) {
+func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg message.MutableMessage, appendOp interceptors.Append) (msgID message.MessageID, err error) {
+	attempt := getPKIndexAttempt(ctx)
+	appendDispatched := false
+	defer func() {
+		if err != nil && !appendDispatched {
+			attempt.markRejectedBeforeAppend()
+		}
+	}()
+
 	// Hold one specialized wrapper through validation, materialization and assignment.
 	mutable := mutableInsertOrUpsert{ctx: ctx}
 	switch msg.MessageType() {
 	case message.MessageTypeInsert:
-		typed, err := message.AsMutableInsertMessageV2(msg)
-		if err != nil {
-			return nil, status.NewUnrecoverableError("invalid Insert V2 header: %v", err)
+		typed, convErr := message.AsMutableInsertMessageV2(msg)
+		if convErr != nil {
+			return nil, status.NewUnrecoverableError("invalid Insert V2 header: %v", convErr)
 		}
 		h := typed.Header()
 		mutable.header = &message.InsertOrUpsertHeader{CollectionId: h.CollectionId, Partitions: h.Partitions, SchemaVersion: h.SchemaVersion}
@@ -554,9 +563,9 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 		}
 		mutable.overwriteHeader = func() { typed.OverwriteHeader(h) }
 	case message.MessageTypeUpsert:
-		typed, err := message.AsMutableUpsertMessageV2(msg)
-		if err != nil {
-			return nil, status.NewUnrecoverableError("invalid Upsert header: %v", err)
+		typed, convErr := message.AsMutableUpsertMessageV2(msg)
+		if convErr != nil {
+			return nil, status.NewUnrecoverableError("invalid Upsert header: %v", convErr)
 		}
 		h := typed.Header()
 		mutable.header = &message.InsertOrUpsertHeader{CollectionId: h.CollectionId, Partitions: h.Partitions, SchemaVersion: h.SchemaVersion, DeleteRows: h.DeleteRows}
@@ -681,8 +690,23 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 			return nil, insertOrUpsertSizingError(err)
 		}
 	}
+	outMsg := msg
 	var deleteBytes uint64
-	if header.GetDeleteRows() > 0 {
+	rewritten, pkDeleteBytes, err := impl.pkIndex.buildUpsertWithCompanionDeletes(ctx, msg, readProjection)
+	if err != nil {
+		return nil, err
+	}
+	if rewritten != nil {
+		outMsg = rewritten
+		deleteBytes = pkDeleteBytes
+		upserted := message.MustAsMutableUpsertMessageV2(outMsg)
+		upsertedHeader := upserted.Header()
+		header.DeleteRows = upsertedHeader.DeleteRows
+		mutable.overwriteHeader = func() {
+			upsertedHeader.Partitions = header.Partitions
+			upserted.OverwriteHeader(upsertedHeader)
+		}
+	} else if header.GetDeleteRows() > 0 {
 		body, err := readProjection()
 		if err != nil {
 			return nil, insertOrUpsertBodyDecodeError(ctx, err)
@@ -714,7 +738,11 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 		impl.shardManager.RecordDelete(msg.VChannel(), msg.TimeTick(), header.GetDeleteRows(), deleteBytes)
 	}
 
-	return appendOp(ctx, msg)
+	if rewritten != nil {
+		utility.SetAppendResultMessage(ctx, outMsg)
+	}
+	appendDispatched = true
+	return appendOp(ctx, outMsg)
 }
 
 // Match legacy Insert's terminal metadata classification. Other failures keep

@@ -22,7 +22,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cockroachdb/errors"
 	grpc_middleware "github.com/grpc-ecosystem/go-grpc-middleware"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/atomic"
@@ -46,6 +45,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/tracer"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/interceptor"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/netutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/retry"
@@ -155,14 +155,14 @@ func (s *Server) initMixCoord() {
 			mlog.Info(s.ctx, "QueryNode connect to mixCoord...")
 			mixCoord, err := mix.NewClient(s.ctx)
 			if err != nil {
-				return errors.Wrap(err, "QueryNode try to new mixCoord client failed")
+				return merr.Wrap(err, "QueryNode try to new mixCoord client failed")
 			}
 
 			mlog.Info(s.ctx, "QueryNode try to wait for mixCoord ready")
-			err = componentutil.WaitForComponentHealthy(s.ctx, mixCoord, "mixCoord", 1000000, time.Millisecond*200)
-			if err != nil {
-				return errors.Wrap(err, "QueryNode wait for mixCoord ready failed")
+			if err := componentutil.WaitForComponentHealthy(s.ctx, mixCoord, "mixCoord", 1000000, time.Millisecond*200); err != nil {
+				return merr.Wrap(err, "QueryNode wait for mixCoord ready failed")
 			}
+
 			mlog.Info(s.ctx, "QueryNode mixCoord client ready")
 			s.mixCoord.Set(mixCoord)
 			return nil

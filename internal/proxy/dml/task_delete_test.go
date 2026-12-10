@@ -14,7 +14,6 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/client/v3/membership/roaringfilter"
@@ -132,13 +131,6 @@ func TestDeleteTask_GetChannels(t *testing.T) {
 	assert.Nil(t, dt.GetChannels())
 }
 
-func TestDeleteTask_PreExecuteSkipsNamespaceValidationWhenUnset(t *testing.T) {
-	dt := DeleteTask{
-		req: &milvuspb.DeleteRequest{},
-	}
-	assert.NoError(t, dt.PreExecute(context.Background()))
-}
-
 func TestDeleteTask_Execute(t *testing.T) {
 	collectionName := "test_delete"
 	collectionID := int64(111)
@@ -229,7 +221,7 @@ func TestDeleteTaskExecuteSplitsBeforeAppend(t *testing.T) {
 	})
 	keys := &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: []string{strings.Repeat("a", 64), strings.Repeat("b", 64), strings.Repeat("c", 64)}}}}
 	whole, _, err := repackDeleteMessages(t.Context(), keys, []string{"vchan-0"}, allocator.NewLocalAllocator(100, 200),
-		1000, 1, "collection", 2, "partition", "default", nil, nil)
+		1000, 1, "collection", 2, "partition", "default")
 	require.NoError(t, err)
 	single := whole[0]
 	single.PrimaryKeys.GetStrId().Data = single.PrimaryKeys.GetStrId().Data[:1]
@@ -395,34 +387,6 @@ func (s *DeleteRunnerSuite) TestInitSuccess() {
 		s.Require().Equal(0, len(dr.partitionIDs))
 	})
 
-	s.Run("namespace assigns partition", func() {
-		namespace := "ns-1"
-		partitionNames := []string{"_default_0", "_default_1"}
-		partitionIDs := map[string]int64{"_default_0": 100, "_default_1": 101}
-		schema := namespaceEnabledSchema(
-			&schemapb.FieldSchema{FieldID: common.StartOfUserFieldID, Name: "pk", IsPrimaryKey: true, DataType: schemapb.DataType_Int64},
-			&schemapb.FieldSchema{FieldID: common.StartOfUserFieldID + 1, Name: "non_pk", DataType: schemapb.DataType_Int64},
-		)
-		s.schema = mustNewSchemaInfo(schema)
-		dr := DeleteRunner{
-			req: &milvuspb.DeleteRequest{
-				CollectionName: s.collectionName,
-				Expr:           "pk == 1",
-				Namespace:      &namespace,
-			},
-		}
-		s.mockCache.EXPECT().GetDatabaseInfo(mock.Anything, mock.Anything).Return(&databaseInfo{DBID: 0}, nil)
-		s.mockCache.EXPECT().GetCollectionID(mock.Anything, mock.Anything, mock.Anything).Return(s.collectionID, nil)
-		s.mockCache.EXPECT().GetCollectionInfo(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(deleteCollectionInfo(s.schema), nil)
-		s.mockCache.EXPECT().GetPartitionsIndex(mock.Anything, mock.Anything, mock.Anything).Return(partitionNames, nil)
-		s.mockCache.EXPECT().GetPartitions(mock.Anything, mock.Anything, mock.Anything).Return(partitionIDs, nil)
-
-		dr.metaCache = s.mockCache
-		s.NoError(dr.Init(context.Background()))
-
-		s.Equal([]int64{expectedNamespacePartitionID(namespace, partitionNames, partitionIDs)}, dr.partitionIDs)
-	})
-
 	s.Run("pk == 1, no partition name", func() {
 		dr := DeleteRunner{
 			req: &milvuspb.DeleteRequest{
@@ -496,49 +460,6 @@ func (s *DeleteRunnerSuite) TestInitSuccess() {
 
 		s.Equal(1, len(dr.partitionIDs))
 		s.EqualValues(1000, dr.partitionIDs[0])
-	})
-
-	s.Run("namespace partition mode routes to namespace partition", func() {
-		namespace := "tenant_partition"
-		dr := DeleteRunner{
-			req: &milvuspb.DeleteRequest{
-				CollectionName: s.collectionName,
-				Namespace:      &namespace,
-				Expr:           "pk == 1",
-			},
-		}
-		s.mockCache.EXPECT().GetDatabaseInfo(mock.Anything, mock.Anything).Return(&databaseInfo{DBID: 0}, nil)
-		s.mockCache.EXPECT().GetCollectionID(mock.Anything, mock.Anything, mock.Anything).Return(s.collectionID, nil)
-		schema := &schemapb.CollectionSchema{
-			Name:            s.collectionName,
-			EnableNamespace: true,
-			Properties: []*commonpb.KeyValuePair{
-				{Key: common.NamespaceModeKey, Value: common.NamespaceModePartition},
-			},
-			Fields: []*schemapb.FieldSchema{
-				{
-					FieldID:      common.StartOfUserFieldID,
-					Name:         "pk",
-					IsPrimaryKey: true,
-					DataType:     schemapb.DataType_Int64,
-				},
-				{
-					FieldID:  common.StartOfUserFieldID + 1,
-					Name:     "non_pk",
-					DataType: schemapb.DataType_Int64,
-				},
-			},
-		}
-		schemaInfo := mustNewSchemaInfo(schema)
-		s.mockCache.EXPECT().GetCollectionInfo(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(deleteCollectionInfo(schemaInfo), nil)
-		s.mockCache.EXPECT().GetPartitionID(mock.Anything, mock.Anything, mock.Anything, namespace).Return(int64(1000), nil)
-
-		dr.metaCache = s.mockCache
-		s.NoError(dr.Init(context.Background()))
-
-		s.Equal(namespace, dr.req.GetPartitionName())
-		s.Equal([]UniqueID{1000}, dr.partitionIDs)
-		s.Nil(dr.plan.Namespace)
 	})
 }
 
@@ -1227,22 +1148,4 @@ func TestDeleteRunner_Run(t *testing.T) {
 		assert.NoError(t, dr.Run(ctx))
 		assert.Equal(t, int64(3), dr.result.DeleteCnt)
 	})
-}
-
-func namespaceEnabledSchema(fields ...*schemapb.FieldSchema) *schemapb.CollectionSchema {
-	return &schemapb.CollectionSchema{
-		Name: "test_collection",
-		Fields: append(fields, &schemapb.FieldSchema{
-			FieldID:        999,
-			Name:           common.NamespaceFieldName,
-			IsPartitionKey: true,
-			DataType:       schemapb.DataType_VarChar,
-		}),
-		EnableNamespace: true,
-	}
-}
-
-func expectedNamespacePartitionID(namespace string, partitionNames []string, partitionIDs map[string]int64) int64 {
-	idx := typeutil.HashString2Uint32(namespace) % uint32(len(partitionNames))
-	return partitionIDs[partitionNames[idx]]
 }

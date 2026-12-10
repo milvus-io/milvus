@@ -1397,49 +1397,6 @@ func checkDynamicFieldData(schema *schemapb.CollectionSchema, insertMsg *msgstre
 	return doCheckDynamicFieldData(schema, insertMsg, false)
 }
 
-func namespacePartitionModeEnabled(schema *schemapb.CollectionSchema) bool {
-	return schema != nil && schema.GetEnableNamespace() && common.IsNamespaceModePartition(schema.GetProperties()...)
-}
-
-func resolveNamespacePartitionName(schema *schemapb.CollectionSchema, namespace *string, partitionName string) (string, bool, error) {
-	if err := common.CheckNamespace(schema, namespace); err != nil {
-		return "", false, err
-	}
-	if !namespacePartitionModeEnabled(schema) {
-		return partitionName, false, nil
-	}
-
-	namespacePartitionName := *namespace
-	if err := validatePartitionTag(namespacePartitionName, true); err != nil {
-		return "", true, err
-	}
-	if partitionName != "" && partitionName != namespacePartitionName {
-		return "", true, merr.WrapErrParameterInvalidMsg("partition name %q mismatches namespace %q", partitionName, namespacePartitionName)
-	}
-	return namespacePartitionName, true, nil
-}
-
-func resolveNamespacePartitionNames(schema *schemapb.CollectionSchema, namespace *string, partitionNames []string) ([]string, bool, error) {
-	if err := common.CheckNamespace(schema, namespace); err != nil {
-		return nil, false, err
-	}
-	if !namespacePartitionModeEnabled(schema) {
-		return partitionNames, false, nil
-	}
-
-	namespacePartitionName := *namespace
-	if err := validatePartitionTag(namespacePartitionName, true); err != nil {
-		return nil, true, err
-	}
-	if len(partitionNames) == 0 {
-		return []string{namespacePartitionName}, true, nil
-	}
-	if len(partitionNames) == 1 && partitionNames[0] == namespacePartitionName {
-		return partitionNames, true, nil
-	}
-	return nil, true, merr.WrapErrParameterInvalidMsg("partition names %v mismatch namespace %q", partitionNames, namespacePartitionName)
-}
-
 func GetCachedCollectionSchema(ctx context.Context, metaCache Cache, dbName string, colName string) (*schemaInfo, error) {
 	if metaCache != nil {
 		return metaCache.GetCollectionSchema(ctx, dbName, colName)

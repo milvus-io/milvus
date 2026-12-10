@@ -1443,6 +1443,7 @@ func convertHybridSearch(req *milvuspb.HybridSearchRequest) (*milvuspb.SearchReq
 			SearchParams:       sub.GetSearchParams(),
 			Nq:                 sub.GetNq(),
 			ExprTemplateValues: sub.GetExprTemplateValues(),
+			Namespace:          sub.Namespace,
 			FunctionChains:     sub.GetFunctionChains(),
 		}
 		ret.SubReqs = append(ret.SubReqs, subReq)
