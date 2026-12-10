@@ -77,6 +77,16 @@ func (s *ChildStreams[T]) ReceiveUntilReady(
 	hasUnit func(childIndex int) bool,
 	acceptChunk func(childIndex int, chunk T) error,
 ) error {
+	return s.receiveBuffered(hasUnit, acceptChunk, false)
+}
+
+// ReceiveFirstReady prefetches from every active child but only waits for the
+// lowest-index active child. Buffered siblings remain available when it drains.
+func (s *ChildStreams[T]) ReceiveFirstReady(hasUnit func(int) bool, acceptChunk func(int, T) error) error {
+	return s.receiveBuffered(hasUnit, acceptChunk, true)
+}
+
+func (s *ChildStreams[T]) receiveBuffered(hasUnit func(int) bool, acceptChunk func(int, T) error, firstOnly bool) error {
 	for {
 		select {
 		case <-s.done:
@@ -85,8 +95,15 @@ func (s *ChildStreams[T]) ReceiveUntilReady(
 		}
 
 		allReady := true
+		first := -1
 		for i, stream := range s.streams {
-			if s.drained[i] || hasUnit(i) {
+			if s.drained[i] {
+				continue
+			}
+			if first < 0 {
+				first = i
+			}
+			if hasUnit(i) {
 				continue
 			}
 
@@ -108,7 +125,7 @@ func (s *ChildStreams[T]) ReceiveUntilReady(
 			}(i, stream)
 		}
 
-		if allReady {
+		if allReady || (firstOnly && first >= 0 && hasUnit(first)) {
 			return nil
 		}
 

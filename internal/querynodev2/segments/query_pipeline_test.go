@@ -294,6 +294,32 @@ func TestRunQNQueryPipeline(t *testing.T) {
 	})
 }
 
+func TestRunQNAggregateInSegmentOrder(t *testing.T) {
+	const valueFieldID = 300
+	schema := testQueryPipelineSchema()
+	schema.Fields = append(schema.Fields, &schemapb.FieldSchema{FieldID: valueFieldID, Name: "value", DataType: schemapb.DataType_Double})
+	req := buildQueryReqForDelegator(-1, nil, nil, []int64{100}, []*planpb.Aggregate{{Op: planpb.AggregateOp_sum, FieldId: valueFieldID}})
+	for _, completionOrder := range [][]int{{0, 1, 2}, {0, 2, 1}, {2, 1, 0}} {
+		var inputs []*segcorepb.RetrieveResults
+		var segments []Segment
+		for _, i := range completionOrder {
+			segment := NewMockSegment(t)
+			segment.EXPECT().ID().Return(int64(i + 1))
+			segments = append(segments, segment)
+			value := []float64{1e16, -1e16, 1}[i]
+			inputs = append(inputs, &segcorepb.RetrieveResults{FieldsData: []*schemapb.FieldData{
+				makeInt64Field(100, "pk", []int64{10}),
+				{Type: schemapb.DataType_Double, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+					Data: &schemapb.ScalarField_DoubleData{DoubleData: &schemapb.DoubleArray{Data: []float64{value}}},
+				}}},
+			}})
+		}
+		res, _, err := RunQNQueryPipeline(t.Context(), req, schema, nil, inputs, nil, segments, nil, &segcore.RetrievePlan{})
+		require.NoError(t, err)
+		require.Equal(t, []float64{1}, res.GetFieldsData()[1].GetScalars().GetDoubleData().GetData())
+	}
+}
+
 func TestEmptySegcoreResultAggregation(t *testing.T) {
 	schema := testQueryPipelineSchema()
 

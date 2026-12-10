@@ -3,6 +3,8 @@ package queryclient
 import (
 	"context"
 	"io"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -179,15 +181,16 @@ type ShardSearchRequest struct {
 
 // ShardQueryRequest contains the parameters for a shard-level query (retrieve) execution.
 type ShardQueryRequest struct {
-	VChannel       string
-	Req            *internalpb.RetrieveRequest
-	Schema         *schemapb.CollectionSchema
-	MVCC           *viewpb.QueryPlanMVCC
-	BarrierMVCC    uint64
-	Reducer        reducer.RetrieveResultReducer
-	retryErrors    []error
-	setupCtx       context.Context          // Cancels initial shard setup if another vchannel fails.
-	registerCancel func(context.CancelFunc) // Registers worker cancellation during initial setup only.
+	StableGroupOrder bool
+	VChannel         string
+	Req              *internalpb.RetrieveRequest
+	Schema           *schemapb.CollectionSchema
+	MVCC             *viewpb.QueryPlanMVCC
+	BarrierMVCC      uint64
+	Reducer          reducer.RetrieveResultReducer
+	retryErrors      []error
+	setupCtx         context.Context          // Cancels initial shard setup if another vchannel fails.
+	registerCancel   func(context.CancelFunc) // Registers worker cancellation during initial setup only.
 }
 
 // Search executes Phase 1 + Phase 2 for a single shard's search.
@@ -451,6 +454,15 @@ func (s *shardViewQueryClient) SearchStreams(
 	return streams, plan, nil
 }
 
+func (r *ShardQueryRequest) addWorker(shard qviews.ShardID, worker qviews.WorkNode, resp *viewpb.QueryOnViewResponse) error {
+	if r.StableGroupOrder {
+		if collector, ok := r.Reducer.(*legacyQueryCollector); ok {
+			return collector.addWorker(shard, worker.Key(), resp)
+		}
+	}
+	return r.Reducer.Add(shard, resp)
+}
+
 // Query executes Phase 1 + Phase 2 for a single shard's query (retrieve).
 // Replica resolution is handled internally. Results are fed into the provided reducer.
 // Returns the ShardPlan for potential requery.
@@ -487,7 +499,7 @@ func (s *shardViewQueryClient) Query(ctx context.Context, req *ShardQueryRequest
 			if !req.Req.GetCollectQueryReadUsage() && isEmptySuccessfulQueryResponse(resp) {
 				return nil
 			}
-			return req.Reducer.Add(shardID, resp)
+			return req.addWorker(shardID, node, resp)
 		},
 		resetShard: req.Reducer.ResetShard,
 	})
@@ -515,7 +527,7 @@ func (s *shardViewQueryClient) QueryStream(
 	ctx, cancel := context.WithCancel(ctx)
 	retry := &shardRetryState{}
 	open := func(planCtx context.Context, registerCancel func(context.CancelFunc)) (queryreducestream.ReduceStream, context.CancelFunc, *ShardPlan, error) {
-		var children []queryreducestream.ReduceStream
+		var children []*workerReduceStream[*internalpb.RetrieveResults]
 		var mu sync.Mutex
 		// The attempt's workers share this context, which the shard stream owns on success.
 		var workerCtx context.Context
@@ -574,7 +586,18 @@ func (s *shardViewQueryClient) QueryStream(
 		})
 		var reducedStream queryreducestream.ReduceStream
 		if err == nil {
-			reducedStream, err = queryreducestream.NewShardReduceStream(req.Req, req.Schema, children, chunkBytes)
+			newStream := queryreducestream.NewShardReduceStream
+			if req.StableGroupOrder {
+				slices.SortFunc(children, func(a, b *workerReduceStream[*internalpb.RetrieveResults]) int {
+					return strings.Compare(a.node.Key(), b.node.Key())
+				})
+				newStream = queryreducestream.NewStableGroupReduceStream
+			}
+			streams := make([]queryreducestream.ReduceStream, len(children))
+			for i, child := range children {
+				streams[i] = child
+			}
+			reducedStream, err = newStream(req.Req, req.Schema, streams, chunkBytes)
 		}
 		if err != nil {
 			cancelWorkers()

@@ -897,6 +897,91 @@ func TestQueryTask_all(t *testing.T) {
 			assert.Error(t, err, "non-aggregation with empty expr and no limit should fail")
 			assert.Contains(t, err.Error(), "empty expression should be used with limit")
 		}
+
+		t.Run("global count winner is second on both workers", func(t *testing.T) {
+			task := makeTask(expr, []string{testInt64Field, "count(*)"}, 1, testInt64Field)
+			task.request.QueryParams = append(task.request.QueryParams, &commonpb.KeyValuePair{
+				Key: OrderByFieldsKey, Value: "count(*):desc",
+			})
+			require.NoError(t, task.PreExecute(ctx))
+			require.EqualValues(t, typeutil.Unlimited, task.GetLimit())
+			require.EqualValues(t, typeutil.Unlimited, task.plan.GetQuery().GetLimit())
+			require.Empty(t, task.GetOrderByFields())
+			require.Empty(t, task.plan.GetQuery().GetOrderByFields())
+
+			groupID := task.GetGroupByFieldIds()[0]
+			countID := task.GetAggregates()[0].GetFieldId()
+			task.resultBuf = typeutil.NewConcurrentSet[*internalpb.RetrieveResults]()
+			for _, localWinner := range []int64{10, 20} {
+				task.resultBuf.Insert(&internalpb.RetrieveResults{FieldsData: []*schemapb.FieldData{
+					makeTestInt64Field(groupID, testInt64Field, []int64{localWinner, 30}),
+					makeTestInt64Field(countID, "count(*)", []int64{6, 5}),
+				}})
+			}
+			require.NoError(t, task.PostExecute(ctx))
+			require.Len(t, task.result.GetFieldsData(), 2)
+			require.Equal(t, []int64{30}, task.result.GetFieldsData()[0].GetScalars().GetLongData().GetData())
+			require.Equal(t, []int64{10}, task.result.GetFieldsData()[1].GetScalars().GetLongData().GetData())
+		})
+
+		t.Run("floating sum top group is stable across shard arrival orders", func(t *testing.T) {
+			metric := "sum(" + testDoubleField + ")"
+			// All partials have the same (unspecified) SourceID. Vchannels a,b,c
+			// contribute 1e16, -1e16, 1 to group 1; group 2 totals 0.5.
+			shards := []struct {
+				channel string
+				totals  []float64
+			}{
+				{"a", []float64{1e16, 0.5}}, {"b", []float64{-1e16, 0}}, {"c", []float64{1, 0}},
+			}
+			for _, arrival := range [][]int{{0, 1, 2}, {2, 1, 0}, {1, 2, 0}} {
+				task := makeTask(expr, []string{testInt32Field, metric}, 1, testInt32Field)
+				task.request.QueryParams = append(task.request.QueryParams, &commonpb.KeyValuePair{Key: OrderByFieldsKey, Value: metric + ":desc"})
+				require.NoError(t, task.PreExecute(ctx))
+				task.resultBuf = typeutil.NewConcurrentSet[*internalpb.RetrieveResults]()
+				for _, i := range arrival {
+					groups := testutils.NewInt32FieldDataWithValue(testInt32Field, []int32{1, 2})
+					groups.FieldId = task.GroupByFieldIds[0]
+					sums := testutils.NewDoubleFieldDataWithValue("sum", shards[i].totals)
+					sums.FieldId = task.Aggregates[0].GetFieldId()
+					task.addShardResult(shards[i].channel, &internalpb.RetrieveResults{FieldsData: []*schemapb.FieldData{groups, sums}})
+				}
+				require.NoError(t, task.PostExecute(ctx))
+				require.Equal(t, []int32{1}, task.result.GetFieldsData()[0].GetScalars().GetIntData().GetData())
+				require.Equal(t, []float64{1}, task.result.GetFieldsData()[1].GetScalars().GetDoubleData().GetData())
+			}
+		})
+
+		t.Run("order by finalized average across workers", func(t *testing.T) {
+			metric := "avg(" + testInt64Field + ")"
+			task := makeTask(expr, []string{testInt32Field, metric}, 1, testInt32Field)
+			task.request.QueryParams = append(task.request.QueryParams, &commonpb.KeyValuePair{
+				Key: OrderByFieldsKey, Value: metric + ":desc",
+			})
+			require.NoError(t, task.PreExecute(ctx))
+			// Group 1 has keys 6..14 on one worker and 100 on the other.
+			// Its sum (190) and its mean of worker averages (55) both exceed
+			// group 2's values, but its global average is only 19.
+			groupID := task.GetGroupByFieldIds()[0]
+			valueID := task.GetAggregates()[0].GetFieldId()
+			task.resultBuf = typeutil.NewConcurrentSet[*internalpb.RetrieveResults]()
+			for _, partial := range []struct{ sum, count []int64 }{
+				{[]int64{90, 19}, []int64{9, 1}},
+				{[]int64{100, 21}, []int64{1, 1}},
+			} {
+				groups := testutils.NewInt32FieldDataWithValue(testInt32Field, []int32{1, 2})
+				groups.FieldId = groupID
+				task.resultBuf.Insert(&internalpb.RetrieveResults{FieldsData: []*schemapb.FieldData{
+					groups,
+					makeTestInt64Field(valueID, "sum", partial.sum),
+					makeTestInt64Field(valueID, "count", partial.count),
+				}})
+			}
+			require.NoError(t, task.PostExecute(ctx))
+			require.Len(t, task.result.GetFieldsData(), 2)
+			require.Equal(t, []int32{2}, task.result.GetFieldsData()[0].GetScalars().GetIntData().GetData())
+			require.Equal(t, []float64{20}, task.result.GetFieldsData()[1].GetScalars().GetDoubleData().GetData())
+		})
 	})
 
 	t.Run("test order by without limit", func(t *testing.T) {

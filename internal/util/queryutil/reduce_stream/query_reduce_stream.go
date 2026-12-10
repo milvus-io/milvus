@@ -212,7 +212,7 @@ func NewReduceStream(
 		if schema == nil {
 			return nil, merr.WrapErrServiceInternalMsg("Query aggregation ReduceStream requires a collection schema")
 		}
-		return newUnOrderedReduceStream(request, schema, childStreams, chunkBytes)
+		return newUnOrderedReduceStream(request, schema, childStreams, chunkBytes, false)
 	}
 	if request.GetIsCount() {
 		return nil, merr.WrapErrServiceUnimplemented(status.Error(codes.Unimplemented, "Query ReduceStream requires an aggregate plan for count"))
@@ -524,12 +524,13 @@ func buildRetrieveChunk(units []queryReduceUnit) (*internalpb.RetrieveResults, e
 
 // UnOrderedReduceStream merges Query groups and aggregates without depending on child arrival order.
 type UnOrderedReduceStream struct {
-	recvMu       sync.Mutex                                        // Serializes Recv and cleanup after cancellation.
-	childStreams *reduce.ChildStreams[*internalpb.RetrieveResults] // Receives and closes child streams.
-	childBuffers []*internalpb.RetrieveResults                     // Holds available partial results, one Chunk per child.
-	reducer      *agg.GroupAggReducer                              // Decodes, merges and encodes aggregate partials.
-	outputBuffer *agg.GroupAggBuffer                               // Query Group By: accumulates partials by group; nil for global aggregation.
-	chunkBytes   int                                               // Reducible-payload byte threshold for output Chunks.
+	stableChildren bool                                              // Drain each logical child fully in order while prefetching its siblings.
+	recvMu         sync.Mutex                                        // Serializes Recv and cleanup after cancellation.
+	childStreams   *reduce.ChildStreams[*internalpb.RetrieveResults] // Receives and closes child streams.
+	childBuffers   []*internalpb.RetrieveResults                     // Holds available partial results, one Chunk per child.
+	reducer        *agg.GroupAggReducer                              // Decodes, merges and encodes aggregate partials.
+	outputBuffer   *agg.GroupAggBuffer                               // Query Group By: accumulates partials by group; nil for global aggregation.
+	chunkBytes     int                                               // Reducible-payload byte threshold for output Chunks.
 
 	outputChunks []*internalpb.RetrieveResults // Partial aggregate Chunks prepared after all children drain.
 	outputIndex  int                           // Index of the next prepared Chunk.
@@ -539,11 +540,21 @@ type UnOrderedReduceStream struct {
 	closeErr     error                         // Result of closing child streams.
 }
 
+// NewStableGroupReduceStream merges floating aggregate contributions in a fixed child
+// order. Callers supply children ordered by worker key or vchannel.
+func NewStableGroupReduceStream(req *internalpb.RetrieveRequest, schema *schemapb.CollectionSchema, children []ReduceStream, chunkBytes int) (ReduceStream, error) {
+	if schema == nil || len(req.GetGroupByFieldIds()) == 0 {
+		return nil, merr.WrapErrServiceInternalMsg("stable aggregate reduction requires grouped Query and schema")
+	}
+	return newUnOrderedReduceStream(req, schema, children, chunkBytes, true)
+}
+
 func newUnOrderedReduceStream(
 	request *internalpb.RetrieveRequest,
 	schema *schemapb.CollectionSchema,
 	childStreams []ReduceStream,
 	chunkBytes int,
+	stableChildren bool,
 ) (ReduceStream, error) {
 	if chunkBytes <= 0 {
 		return nil, merr.WrapErrServiceInternalMsg("Query ReduceStream requires positive Chunk bytes, got %d", chunkBytes)
@@ -559,15 +570,26 @@ func newUnOrderedReduceStream(
 		outputBuffer = reducer.NewBuffer()
 	}
 	return &UnOrderedReduceStream{
-		childStreams: reduce.NewChildStreams[*internalpb.RetrieveResults](childStreams),
-		childBuffers: make([]*internalpb.RetrieveResults, len(childStreams)),
-		reducer:      reducer,
-		outputBuffer: outputBuffer,
-		chunkBytes:   chunkBytes,
+		stableChildren: stableChildren,
+		childStreams:   reduce.NewChildStreams[*internalpb.RetrieveResults](childStreams),
+		childBuffers:   make([]*internalpb.RetrieveResults, len(childStreams)),
+		reducer:        reducer,
+		outputBuffer:   outputBuffer,
+		chunkBytes:     chunkBytes,
 	}, nil
 }
 
+// Materialize drains a fresh final reducer and returns the already merged
+// columns without splitting disjoint groups into transport-sized chunks.
+func (s *UnOrderedReduceStream) Materialize() (*internalpb.RetrieveResults, error) {
+	return s.recv(true)
+}
+
 func (s *UnOrderedReduceStream) Recv() (*internalpb.RetrieveResults, error) {
+	return s.recv(false)
+}
+
+func (s *UnOrderedReduceStream) recv(whole bool) (*internalpb.RetrieveResults, error) {
 	s.recvMu.Lock()
 	defer s.recvMu.Unlock()
 
@@ -578,6 +600,9 @@ func (s *UnOrderedReduceStream) Recv() (*internalpb.RetrieveResults, error) {
 		return nil, io.ErrClosedPipe
 	}
 
+	if whole && s.outputChunks != nil {
+		return nil, merr.WrapErrServiceInternalMsg("cannot materialize a partially consumed Query ReduceStream")
+	}
 	if s.outputChunks == nil {
 		// Global aggregation retains one mergeable partial, not a map of groups.
 		reduced := &agg.PartialAggregationResult{}
@@ -610,9 +635,6 @@ func (s *UnOrderedReduceStream) Recv() (*internalpb.RetrieveResults, error) {
 			if err != nil {
 				return nil, s.fail(err)
 			}
-			for i := range s.childBuffers {
-				s.childBuffers[i] = nil
-			}
 		}
 
 		if s.outputBuffer != nil {
@@ -628,6 +650,13 @@ func (s *UnOrderedReduceStream) Recv() (*internalpb.RetrieveResults, error) {
 		}
 		result.Status = merr.Success()
 		s.attachMetadata(result)
+		if whole {
+			s.finished = true
+			if err := s.closeChildren(); err != nil {
+				return nil, err
+			}
+			return result, nil
+		}
 		s.outputChunks, err = SplitRetrieveResult(result, s.chunkBytes)
 		if err != nil {
 			return nil, s.fail(err)
@@ -651,7 +680,11 @@ func (s *UnOrderedReduceStream) Recv() (*internalpb.RetrieveResults, error) {
 }
 
 func (s *UnOrderedReduceStream) getReadyBuffers() ([]*internalpb.RetrieveResults, error) {
-	err := s.childStreams.ReceiveAnyReady(
+	receive := s.childStreams.ReceiveAnyReady
+	if s.stableChildren {
+		receive = s.childStreams.ReceiveFirstReady
+	}
+	err := receive(
 		func(childIndex int) bool {
 			return s.childBuffers[childIndex] != nil
 		},
@@ -671,10 +704,20 @@ func (s *UnOrderedReduceStream) getReadyBuffers() ([]*internalpb.RetrieveResults
 		return nil, err
 	}
 
+	if s.stableChildren {
+		for i, chunk := range s.childBuffers {
+			if chunk != nil {
+				s.childBuffers[i] = nil
+				return []*internalpb.RetrieveResults{chunk}, nil
+			}
+		}
+		return nil, nil
+	}
 	ready := make([]*internalpb.RetrieveResults, 0, len(s.childBuffers))
-	for _, childBuffer := range s.childBuffers {
-		if childBuffer != nil {
-			ready = append(ready, childBuffer)
+	for i, chunk := range s.childBuffers {
+		if chunk != nil {
+			ready = append(ready, chunk)
+			s.childBuffers[i] = nil
 		}
 	}
 	return ready, nil

@@ -301,6 +301,23 @@ func (s *SearchOptionSuite) TestQueryOrderByFields() {
 	s.Equal("10", queryParams[spLimit])
 }
 
+func (s *SearchOptionSuite) TestQueryGroupByFields() {
+	opt := NewQueryOption("logs").
+		WithGroupByFields("region", "service").
+		WithOutputFields("region", "service", "avg(latency)").
+		WithOrderByFields("avg(latency):desc")
+	req, err := opt.Request()
+	s.Require().NoError(err)
+	params := entity.KvPairsMap(req.GetQueryParams())
+	s.Equal("region,service", params["group_by_fields"])
+	s.Equal("avg(latency):desc", params["order_by_fields"])
+	s.Equal([]string{"region", "service", "avg(latency)"}, req.GetOutputFields())
+
+	req, err = opt.WithGroupByFields().Request()
+	s.Require().NoError(err)
+	s.NotContains(entity.KvPairsMap(req.GetQueryParams()), "group_by_fields")
+}
+
 func (s *SearchOptionSuite) TestNewDQLParams() {
 	collName := "dql_params"
 

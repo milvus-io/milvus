@@ -17,7 +17,9 @@
 package segments
 
 import (
+	"cmp"
 	"context"
+	"slices"
 
 	"github.com/apache/arrow/go/v17/arrow"
 
@@ -80,7 +82,7 @@ func RunQNQueryPipeline(
 	if retrievePlan.IsIgnoreNonPk() {
 		pipeline, msg, err = buildIgnoreNonPkPipeline(req, schema, segcoreResults, segments, manager, retrievePlan)
 	} else {
-		pipeline, msg, err = buildStandardQNPipeline(req, schema, plan, segcoreResults, arrowRecords, selection)
+		pipeline, msg, err = buildStandardQNPipeline(req, schema, plan, segcoreResults, arrowRecords, selection, segments)
 	}
 	if err != nil {
 		return nil, nil, err
@@ -161,6 +163,7 @@ func buildStandardQNPipeline(
 	segcoreResults []*segcorepb.RetrieveResults,
 	arrowRecords []arrow.Record,
 	arrowOut *queryutil.ArrowSelection,
+	segments []Segment,
 ) (*queryutil.Pipeline, queryutil.OpMsg, error) {
 	topK := req.GetReq().GetLimit()
 
@@ -190,7 +193,25 @@ func buildStandardQNPipeline(
 		}
 		filteredRecords = make([]arrow.Record, 0, len(arrowRecords))
 	}
-	for i, res := range segcoreResults {
+	// A retrieve can return segments in task completion order. Fold floating
+	// aggregate states by segment ID on both the legacy and QueryView paths.
+	var segmentOrder []int
+	if len(segments) > 1 && agg.NeedsStableGroupMerge(req.GetReq().GetGroupByFieldIds(), req.GetReq().GetAggregates(), schema) {
+		if len(segments) != len(segcoreResults) {
+			return nil, nil, merr.WrapErrServiceInternalMsg("segment count (%d) does not match retrieve result count (%d)", len(segments), len(segcoreResults))
+		}
+		segmentOrder = make([]int, len(segments))
+		for i := range segmentOrder {
+			segmentOrder[i] = i
+		}
+		slices.SortFunc(segmentOrder, func(a, b int) int { return cmp.Compare(segments[a].ID(), segments[b].ID()) })
+	}
+	for slot := range segcoreResults {
+		i := slot
+		if segmentOrder != nil {
+			i = segmentOrder[slot]
+		}
+		res := segcoreResults[i]
 		if res == nil {
 			continue
 		}

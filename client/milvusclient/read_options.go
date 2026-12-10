@@ -937,6 +937,8 @@ func (opt *queryOption) Request() (*milvuspb.QueryRequest, error) {
 			opt.queryParams = make(map[string]string)
 		}
 		opt.queryParams[spGroupByFields] = strings.Join(opt.groupByFields, ",")
+	} else {
+		delete(opt.queryParams, spGroupByFields)
 	}
 	req := &milvuspb.QueryRequest{
 		FunctionChains: chains,
@@ -1001,9 +1003,10 @@ func (opt *queryOption) WithLimit(limit int) *queryOption {
 	return opt
 }
 
-// WithOrderByFields sorts query results by the given scalar fields.
-// Each spec is "fieldName" or "fieldName:asc" / "fieldName:desc" (default asc).
-// The server requires an explicit limit when order-by fields are set.
+// WithOrderByFields sorts query results by scalar fields. Grouped queries can
+// also sort by aggregate expressions such as "avg(latency):desc".
+// Directions default to ascending. Ordering by an aggregate allows an omitted
+// limit and does not require projecting the sort expression.
 func (opt *queryOption) WithOrderByFields(fields ...string) *queryOption {
 	if opt.queryParams == nil {
 		opt.queryParams = make(map[string]string)

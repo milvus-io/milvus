@@ -52,7 +52,7 @@ func (*cancelableChildStream) Interrupt() (int, error) {
 }
 
 func TestChildStreamsCancelAndClose(t *testing.T) {
-	for _, mode := range []string{"all", "any"} {
+	for _, mode := range []string{"all", "any", "first"} {
 		t.Run(mode, func(t *testing.T) {
 			releaseContext, release := context.WithCancel(context.Background())
 			defer release()
@@ -62,8 +62,11 @@ func TestChildStreamsCancelAndClose(t *testing.T) {
 			}
 			streams := NewChildStreams[int]([]ReduceStream[int]{child})
 			receive := streams.ReceiveUntilReady
-			if mode == "any" {
+			switch mode {
+			case "any":
 				receive = streams.ReceiveAnyReady
+			case "first":
+				receive = streams.ReceiveFirstReady
 			}
 			received := make(chan error, 1)
 			go func() {

@@ -151,6 +151,24 @@ func genEmptyFieldDataByType(dataType schemapb.DataType) (*schemapb.FieldData, e
 	}
 }
 
+// ResultType returns the scalar type of a finalized public aggregate, including
+// functions such as variance whose wire state has multiple columns.
+func ResultType(name string, input schemapb.DataType) (schemapb.DataType, error) {
+	if err := ValidateAggFieldType(name, input); err != nil {
+		return schemapb.DataType_None, err
+	}
+	switch name {
+	case kVarPop, kVarSamp, kStddevPop, kStddevSamp:
+		return schemapb.DataType_Double, nil
+	default:
+		op, ok := planpb.AggregateOp_value[name]
+		if !ok {
+			return schemapb.DataType_None, merr.WrapErrParameterInvalidMsg("unknown aggregate function %s", name)
+		}
+		return getAggregateResultType(planpb.AggregateOp(op), input)
+	}
+}
+
 // getAggregateResultType returns the expected result type for an aggregate operation
 // based on the aggregate operator type and the input field type.
 func getAggregateResultType(op planpb.AggregateOp, inputType schemapb.DataType) (schemapb.DataType, error) {

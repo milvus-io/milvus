@@ -2,6 +2,8 @@ package queryclient
 
 import (
 	"context"
+	"slices"
+	"strings"
 
 	"google.golang.org/protobuf/proto"
 
@@ -24,6 +26,11 @@ func (c *legacyQueryCollector) Reduce(ctx context.Context, req *LegacyQueryReque
 	results := make([]*internalpb.RetrieveResults, 0, len(plans))
 	for _, plan := range plans {
 		inputs := c.results[plan.ShardID.String()]
+		if req.StableGroupOrder {
+			slices.SortFunc(inputs, func(left, right *internalpb.RetrieveResults) int {
+				return strings.Compare(c.workerKeys[left], c.workerKeys[right])
+			})
+		}
 		var readUsage *internalpb.QueryReadUsage
 		if req.Req.GetCollectQueryReadUsage() {
 			readUsage = &internalpb.QueryReadUsage{}

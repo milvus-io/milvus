@@ -105,7 +105,7 @@ func NewOrderByField(fieldID int64, fieldName string, dataType schemapb.DataType
 // Format: ["field1:asc", "field2:desc:nulls_first"] or ["field1", "field2:desc"]
 // Default direction is ASC if not specified.
 // Default null handling follows PostgreSQL: ASC -> NULLS LAST, DESC -> NULLS FIRST
-func ParseOrderByFields(orderByStrs []string, schema *schemapb.CollectionSchema) ([]*OrderByField, error) {
+func ParseOrderByFields(orderByStrs []string, schema *schemapb.CollectionSchema, resultFields ...*schemapb.FieldSchema) ([]*OrderByField, error) {
 	if len(orderByStrs) == 0 {
 		return nil, nil
 	}
@@ -113,6 +113,9 @@ func ParseOrderByFields(orderByStrs []string, schema *schemapb.CollectionSchema)
 	// Build field name to schema map
 	fieldNameToSchema := make(map[string]*schemapb.FieldSchema)
 	for _, field := range schema.Fields {
+		fieldNameToSchema[field.Name] = field
+	}
+	for _, field := range resultFields {
 		fieldNameToSchema[field.Name] = field
 	}
 
@@ -166,7 +169,10 @@ func ParseOrderByFields(orderByStrs []string, schema *schemapb.CollectionSchema)
 		}
 
 		// Validate field type is sortable
-		if !IsSortableType(fieldSchema.DataType) {
+		// Finalized aggregate sorts run in the Proxy; its comparator also
+		// supports timestamps for min/max results and timestamp group keys.
+		proxyTimestamp := len(resultFields) > 0 && fieldSchema.DataType == schemapb.DataType_Timestamptz
+		if !IsSortableType(fieldSchema.DataType) && !proxyTimestamp {
 			return nil, merr.WrapErrParameterInvalidMsg("order_by field '%s' has type %s which is not sortable",
 				fieldName, fieldSchema.DataType.String())
 		}

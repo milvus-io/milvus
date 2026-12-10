@@ -36,7 +36,7 @@ func TestAggregateValidityAfterOrdering(t *testing.T) {
 					typeutil.SetFieldDataValidData(values, []bool{true, false})
 					input := &segcorepb.RetrieveResults{FieldsData: []*schemapb.FieldData{makeInt64Field(102, "g", []int64{2, 1}), values}}
 					before := proto.Clone(input)
-					pipeline, msg, err := buildStandardQNPipeline(req, schema, nil, []*segcorepb.RetrieveResults{input}, nil, nil)
+					pipeline, msg, err := buildStandardQNPipeline(req, schema, nil, []*segcorepb.RetrieveResults{input}, nil, nil, nil)
 					require.NoError(t, err)
 					output, err := pipeline.Run(t.Context(), nil, msg)
 					require.NoError(t, err)
