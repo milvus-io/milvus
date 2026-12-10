@@ -33,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -557,8 +558,9 @@ func (s *indexTaskSuite) TestExternalVectorIndexNeedsWorker() {
 	} {
 		s.Run(tc.name, func() {
 			ctx := s.T().Context()
-			mt, dm, err := NewMemoryMetaWithIndex(s.T())
-			s.Require().NoError(err)
+			catalog := catalogmocks.NewDataCoordCatalog(s.T())
+			catalog.EXPECT().AlterSegmentIndexes(mock.Anything, mock.Anything).Return(nil)
+
 			field := &schemapb.FieldSchema{
 				FieldID: 102, Name: "items[vec]", ExternalField: "source[vec]", Nullable: true,
 				DataType: schemapb.DataType_ArrayOfVector, ElementType: schemapb.DataType_FloatVector, ElementNullable: true,
@@ -572,24 +574,46 @@ func (s *indexTaskSuite) TestExternalVectorIndexNeedsWorker() {
 			} else {
 				schema.StructArrayFields = []*schemapb.StructArrayFieldSchema{{FieldID: 100, Name: "items", ExternalField: "source", Fields: []*schemapb.FieldSchema{field}}}
 			}
-			mt.AddCollection(&meta.CollectionInfo{ID: s.collID, Schema: schema})
-			s.Require().NoError(mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
-				ID: s.segID, CollectionID: s.collID, PartitionID: s.partID, NumOfRows: rows, Binlogs: tc.binlogs,
-				State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1, StorageVersion: storage.StorageV3,
-				SchemaVersion: tc.schemaVersion - 1, ManifestPath: packed.MarshalManifestPath("segment", 1),
-			})))
-			indexMeta := dm.IndexMeta
-			s.Require().NoError(indexMeta.CreateIndex(ctx, &model.Index{
-				CollectionID: s.collID, FieldID: field.FieldID, IndexID: s.indexID,
-				IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "HNSW"}, {Key: common.MetricTypeKey, Value: "COSINE"}},
-			}))
-			job := &model.SegmentIndex{CollectionID: s.collID, PartitionID: s.partID, SegmentID: s.segID, IndexID: s.indexID, BuildID: s.taskID, NumRows: rows}
-			s.Require().NoError(indexMeta.AddSegmentIndex(ctx, job))
-			build := NewIndexBuildTask(job, 1, mt, indexMeta, meta.NewMockHandlerWithMeta(mt), nil, NewIndexEngineVersionManager())
+
+			im := createIndexMetaWithSegment(catalog, s.collID, s.partID, s.segID, s.indexID, field.FieldID, s.taskID)
+			im.Indexes[s.collID][s.indexID].IndexParams = []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: "HNSW"},
+				{Key: common.MetricTypeKey, Value: "COSINE"},
+			}
+			segIndex, ok := im.SegmentBuildInfo.Get(s.taskID)
+			s.Require().True(ok)
+			segIndex.NumRows = rows
+
+			mt := &meta.Meta{
+				Collections: typeutil.NewConcurrentMap[int64, *meta.CollectionInfo](),
+				Segments: &meta.SegmentsInfo{
+					Segments: map[int64]*meta.SegmentInfo{
+						s.segID: meta.NewSegmentInfo(&datapb.SegmentInfo{
+							ID: s.segID, CollectionID: s.collID, PartitionID: s.partID, InsertChannel: "ch1",
+							NumOfRows: rows, MaxRowNum: rows, Binlogs: tc.binlogs,
+							State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1,
+							StorageVersion: storage.StorageV3, SchemaVersion: tc.schemaVersion - 1,
+							ManifestPath: packed.MarshalManifestPath("segment", 1),
+						}),
+					},
+				},
+				IndexCatalog: im,
+			}
+
+			handler := meta.NewNMockHandler(s.T())
+			handler.EXPECT().GetCollection(mock.Anything, s.collID).Return(&meta.CollectionInfo{
+				ID: s.collID, Schema: schema, Partitions: []int64{s.partID},
+			}, nil)
+			cm := mocks.NewChunkManager(s.T())
+			cm.EXPECT().RootPath().Return("root").Maybe()
+			cluster := session.NewMockCluster(s.T())
+			cluster.EXPECT().CreateIndex(mock.Anything, mock.Anything, mock.Anything).Return(nil)
+
+			build := newIndexBuildTask(segIndex, 1, mt, im, handler, cm, NewIndexEngineVersionManager())
 			s.Equal(rows, effectiveIndexRows(mt.GetSegment(ctx, s.segID), rows, field, schema))
-			s.False(build.CanCompleteOnCoordinator())
 			s.NotNil(build.prepareForWorker(ctx))
-			s.Equal(task.LocalNeedsWorker, build.CompleteOnCoordinator(ctx, nil))
+			build.CreateTaskOnWorker(1, cluster, taskcommon.Resource{CPU: 7, Memory: 77 << 20})
+			s.Equal(indexpb.JobState_JobStateInProgress, indexpb.JobState(build.IndexState))
 		})
 	}
 }

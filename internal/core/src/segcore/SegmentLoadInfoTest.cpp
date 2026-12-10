@@ -4287,7 +4287,7 @@ TEST(IndexFactoryRawDataTest, CanUseIndexRawDataForFieldExcludesJsonAndArray) {
         DataType::JSON, false));
 }
 
-TEST(SegmentLoadInfoTest, ExternalStructBindingUsesIdentityAndOrigin) {
+TEST_F(SegmentLoadInfoTest, ExternalStructBindingUsesIdentityAndOrigin) {
     proto::schema::FieldSchema field;
     field.set_fieldid(103);
     field.set_name("items[b]");

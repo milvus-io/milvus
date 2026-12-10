@@ -4329,6 +4329,7 @@ TEST(LazyManifest, OrdinaryStructAddedChildRequiresRefreshedManifest) {
     first->set_data_type(proto::schema::DataType::Array);
     first->set_element_type(proto::schema::DataType::Int64);
     auto original_schema = Schema::ParseFrom(source);
+    original_schema->set_schema_version(1);
     auto* added = parent->add_fields();
     added->CopyFrom(*first);
     added->set_name("items[b]");
@@ -4353,6 +4354,7 @@ TEST(LazyManifest, OrdinaryStructAddedChildRequiresRefreshedManifest) {
     vec_marker->set_value("true");
     source.set_version(2);
     auto new_schema = Schema::ParseFrom(source);
+    new_schema->set_schema_version(2);
 
     auto write_group = [&](const std::vector<std::string>& names,
                            bool include_vec) {
