@@ -37,7 +37,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
-	"github.com/milvus-io/milvus/pkg/v3/util/uniquegenerator"
 )
 
 // checkAnyReplicaAvailable checks if the collection has enough distinct available shards. These shards
@@ -254,15 +253,11 @@ func (s *Server) getQueryCoordTopology(
 func (s *Server) fillMetricsWithNodes(topo *metricsinfo.QueryClusterTopology, nodeMetrics []*metricResp) {
 	for _, metric := range nodeMetrics {
 		if metric.err != nil {
-			mlog.Warn(context.TODO(), "invalid metrics of query node was found",
-				mlog.Err(metric.err))
 			topo.ConnectedNodes = append(topo.ConnectedNodes, metricsinfo.QueryNodeInfos{
 				BaseComponentInfos: metricsinfo.BaseComponentInfos{
 					HasError:    true,
 					ErrorReason: metric.err.Error(),
-					// Name doesn't matter here because we can't get it when error occurs, using address as the Name?
-					Name: "",
-					ID:   int64(uniquegenerator.GetUniqueIntGeneratorIns().GetInt()),
+					ID:          metric.nodeID,
 				},
 			})
 			continue
@@ -276,15 +271,15 @@ func (s *Server) fillMetricsWithNodes(topo *metricsinfo.QueryClusterTopology, no
 				BaseComponentInfos: metricsinfo.BaseComponentInfos{
 					HasError:    true,
 					ErrorReason: metric.resp.GetStatus().GetReason(),
-					Name:        metric.resp.ComponentName,
-					ID:          int64(uniquegenerator.GetUniqueIntGeneratorIns().GetInt()),
+					Name:        metric.resp.GetComponentName(),
+					ID:          metric.nodeID,
 				},
 			})
 			continue
 		}
 
 		infos := metricsinfo.QueryNodeInfos{}
-		err := metricsinfo.UnmarshalComponentInfos(metric.resp.Response, &infos)
+		err := metricsinfo.UnmarshalComponentInfos(metric.resp.GetResponse(), &infos)
 		if err != nil {
 			mlog.Warn(context.TODO(), "invalid metrics of query node was found",
 				mlog.Err(err))
@@ -292,8 +287,8 @@ func (s *Server) fillMetricsWithNodes(topo *metricsinfo.QueryClusterTopology, no
 				BaseComponentInfos: metricsinfo.BaseComponentInfos{
 					HasError:    true,
 					ErrorReason: err.Error(),
-					Name:        metric.resp.ComponentName,
-					ID:          int64(uniquegenerator.GetUniqueIntGeneratorIns().GetInt()),
+					Name:        metric.resp.GetComponentName(),
+					ID:          metric.nodeID,
 				},
 			})
 			continue
@@ -308,8 +303,9 @@ func (s *Server) fillMetricsWithNodes(topo *metricsinfo.QueryClusterTopology, no
 }
 
 type metricResp struct {
-	resp *milvuspb.GetMetricsResponse
-	err  error
+	nodeID int64
+	resp   *milvuspb.GetMetricsResponse
+	err    error
 }
 
 func (s *Server) tryGetNodesMetrics(ctx context.Context, req *milvuspb.GetMetricsRequest, nodes ...*session.NodeInfo) []*metricResp {
@@ -324,13 +320,12 @@ func (s *Server) tryGetNodesMetrics(ctx context.Context, req *milvuspb.GetMetric
 
 			resp, err := s.cluster.GetMetrics(ctx, node.ID(), req)
 			if err != nil {
-				mlog.Warn(ctx, "failed to get metric from QueryNode",
-					mlog.Int64("nodeID", node.ID()))
-				return
+				mlog.Warn(ctx, "failed to get metric from QueryNode", mlog.FieldNodeID(node.ID()), mlog.Err(err))
 			}
 			retCh <- &metricResp{
-				resp: resp,
-				err:  err,
+				nodeID: node.ID(),
+				resp:   resp,
+				err:    err,
 			}
 		}()
 	}
