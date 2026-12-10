@@ -67,11 +67,11 @@ func (r *recordingInspector) GetCompactionInfo(context.Context, int64) *policy.C
 	return nil
 }
 
-func (r *recordingInspector) EnqueueCompaction(task *datapb.CompactionTask) error {
-	return r.EnqueueCompactionWithContext(context.Background(), task)
+func (r *recordingInspector) attemptLimit(_ context.Context, _ Producer, plans int) (int, string) {
+	return plans, ""
 }
-
-func (r *recordingInspector) EnqueueCompactionWithContext(ctx context.Context, task *datapb.CompactionTask) error {
+func (r *recordingInspector) recordAdmissionDeferral(Producer, string) {}
+func (r *recordingInspector) EnqueueCompaction(ctx context.Context, task *datapb.CompactionTask, _ AdmissionOptions) error {
 	r.mu.Lock()
 	cbCtx := r.onEnqueueCtx
 	cb := r.onEnqueue
@@ -1094,7 +1094,7 @@ func TestInspectorEnqueueCompactionWithContextAndRollback(t *testing.T) {
 
 		errCh := make(chan error, 1)
 		go func() {
-			errCh <- insp.EnqueueCompactionWithContext(ctx, newTestTask(3001, 2001, 1001, 5001))
+			errCh <- insp.EnqueueCompaction(ctx, newTestTask(3001, 2001, 1001, 5001), AdmissionOptions{Producer: ProducerLegacyTrigger})
 		}()
 
 		select {
@@ -1164,7 +1164,7 @@ func TestInspectorEnqueueCompactionWithContextAndRollback(t *testing.T) {
 
 		errCh := make(chan error, 1)
 		go func() {
-			errCh <- insp.EnqueueCompactionWithContext(ctx, newTestTask(3002, 2002, 1001, 5001))
+			errCh <- insp.EnqueueCompaction(ctx, newTestTask(3002, 2002, 1001, 5001), AdmissionOptions{Producer: ProducerLegacyTrigger})
 		}()
 
 		select {
@@ -1218,8 +1218,8 @@ func TestInspectorEnqueueCompactionWithContextAndRollback(t *testing.T) {
 		insp := NewCompactionInspector(m, taskMeta, nil, nil, nil, nil, nil, allocator.NewRootCoordAllocator(mc), nil, nil, nil, index.NewTestVersionManager())
 		insp.queueTasks = NewCompactionQueue(1, getPrioritizer())
 
-		require.NoError(t, insp.EnqueueCompactionWithContext(context.Background(), newTestTask(4001, 2101, 1001, 5001)))
-		err := insp.EnqueueCompactionWithContext(context.Background(), newTestTask(4002, 2102, 1002, 5002))
+		require.NoError(t, insp.EnqueueCompaction(context.Background(), newTestTask(4001, 2101, 1001, 5001), AdmissionOptions{Producer: ProducerLegacyTrigger}))
+		err := insp.EnqueueCompaction(context.Background(), newTestTask(4002, 2102, 1002, 5002), AdmissionOptions{Producer: ProducerLegacyTrigger})
 		require.ErrorIs(t, err, errFull)
 
 		require.Equal(t, []int64{4002}, droppedPlanIDs)

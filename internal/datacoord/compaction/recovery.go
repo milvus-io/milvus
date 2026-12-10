@@ -45,7 +45,7 @@ func (c *Inspector) recoverCompactionTask(t *datapb.CompactionTask) (ctask.Compa
 		// snapshot validation, including admission of unfinished inner sorts.
 		// Do not apply the new-task L0 exclusion here: executing L0 tasks must
 		// remain tracked, and schedule() handles stale queued L0 tasks.
-		if err := c.claimCompactionInputs(t); err != nil {
+		if err := c.claimCompactionInputs(context.TODO(), t); err != nil {
 			return nil, err
 		}
 		return task, nil

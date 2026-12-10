@@ -23,6 +23,8 @@ enum	milvus.proto.common.WALName.RocksMQ
 enum	milvus.proto.common.WALName.Test
 enum	milvus.proto.common.WALName.Unknown
 enum	milvus.proto.common.WALName.WoodPecker
+enum	milvus.proto.milvus.CompactionTargetState.COMPACTION_TARGET_STATE_ACTIVE
+enum	milvus.proto.milvus.CompactionTargetState.COMPACTION_TARGET_STATE_INACTIVE
 enum	milvus.proto.milvus.OperatePrivilegeGroupType.AddPrivilegesToGroup
 enum	milvus.proto.milvus.OperatePrivilegeGroupType.RemovePrivilegesFromGroup
 enum	milvus.proto.milvus.OperatePrivilegeType.Grant
@@ -341,6 +343,11 @@ field	milvus.proto.milvus.CreateCollectionRequest.num_partitions
 field	milvus.proto.milvus.CreateCollectionRequest.properties
 field	milvus.proto.milvus.CreateCollectionRequest.schema
 field	milvus.proto.milvus.CreateCollectionRequest.shards_num
+field	milvus.proto.milvus.CreateCompactionTargetRequest.base
+field	milvus.proto.milvus.CreateCompactionTargetRequest.collection_name
+field	milvus.proto.milvus.CreateCompactionTargetRequest.db_name
+field	milvus.proto.milvus.CreateCompactionTargetRequest.optimize
+field	milvus.proto.milvus.CreateCompactionTargetRequest.rewrite
 field	milvus.proto.milvus.CreateCredentialRequest.base
 field	milvus.proto.milvus.CreateCredentialRequest.created_utc_timestamps
 field	milvus.proto.milvus.CreateCredentialRequest.description
@@ -418,6 +425,8 @@ field	milvus.proto.milvus.DescribeCollectionRequest.collectionID
 field	milvus.proto.milvus.DescribeCollectionRequest.collection_name
 field	milvus.proto.milvus.DescribeCollectionRequest.db_name
 field	milvus.proto.milvus.DescribeCollectionRequest.time_stamp
+field	milvus.proto.milvus.DescribeCompactionTargetRequest.base
+field	milvus.proto.milvus.DescribeCompactionTargetRequest.target_id
 field	milvus.proto.milvus.DescribeDatabaseRequest.base
 field	milvus.proto.milvus.DescribeDatabaseRequest.db_name
 field	milvus.proto.milvus.DescribeIndexRequest.base
@@ -449,6 +458,8 @@ field	milvus.proto.milvus.DropCollectionFunctionRequest.function_name
 field	milvus.proto.milvus.DropCollectionRequest.base
 field	milvus.proto.milvus.DropCollectionRequest.collection_name
 field	milvus.proto.milvus.DropCollectionRequest.db_name
+field	milvus.proto.milvus.DropCompactionTargetRequest.base
+field	milvus.proto.milvus.DropCompactionTargetRequest.target_id
 field	milvus.proto.milvus.DropDatabaseRequest.base
 field	milvus.proto.milvus.DropDatabaseRequest.db_name
 field	milvus.proto.milvus.DropIndexRequest.base
@@ -639,6 +650,12 @@ field	milvus.proto.milvus.InsertRequest.skip_rls
 field	milvus.proto.milvus.ListAliasesRequest.base
 field	milvus.proto.milvus.ListAliasesRequest.collection_name
 field	milvus.proto.milvus.ListAliasesRequest.db_name
+field	milvus.proto.milvus.ListCompactionTargetsRequest.base
+field	milvus.proto.milvus.ListCompactionTargetsRequest.collection_id
+field	milvus.proto.milvus.ListCompactionTargetsRequest.collection_name
+field	milvus.proto.milvus.ListCompactionTargetsRequest.db_name
+field	milvus.proto.milvus.ListCompactionTargetsRequest.include_system
+field	milvus.proto.milvus.ListCompactionTargetsRequest.states
 field	milvus.proto.milvus.ListCredUsersRequest.base
 field	milvus.proto.milvus.ListDatabasesRequest.base
 field	milvus.proto.milvus.ListFileResourcesRequest.base
@@ -731,6 +748,7 @@ field	milvus.proto.milvus.OperateUserRoleRequest.base
 field	milvus.proto.milvus.OperateUserRoleRequest.role_name
 field	milvus.proto.milvus.OperateUserRoleRequest.type
 field	milvus.proto.milvus.OperateUserRoleRequest.username
+field	milvus.proto.milvus.OptimizeTargetSpec.input_target_size_bytes
 field	milvus.proto.milvus.PinSnapshotDataRequest.base
 field	milvus.proto.milvus.PinSnapshotDataRequest.collection_name
 field	milvus.proto.milvus.PinSnapshotDataRequest.db_name
@@ -816,6 +834,7 @@ field	milvus.proto.milvus.RestoreSnapshotRequest.rewrite_data
 field	milvus.proto.milvus.RestoreSnapshotRequest.skip_index
 field	milvus.proto.milvus.RestoreSnapshotRequest.target_collection_name
 field	milvus.proto.milvus.RestoreSnapshotRequest.target_db_name
+field	milvus.proto.milvus.RewriteTargetSpec.segment_ids
 field	milvus.proto.milvus.RoleEntity.description
 field	milvus.proto.milvus.RoleEntity.name
 field	milvus.proto.milvus.RunAnalyzerRequest.analyzer_names
