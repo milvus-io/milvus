@@ -247,7 +247,7 @@ func EstimateSegmentsLoadingResource(ctx context.Context, schemas []*schemapb.Co
 	perSegment := make([]SegmentResourceUsage, len(loadInfos))
 	for i, loadInfo := range loadInfos {
 		estimate := core.GetSegments()[i]
-		extra := estimateSegmentLoadingExtras(schemas[i], loadInfo, options, estimate.GetTimestampMemoryBytes(), estimate.GetInterimIndexBytes())
+		extra := estimateSegmentLoadingExtras(schemas[i], loadInfo, options, estimate.GetTimestampMemoryBytes(), estimate.GetInterimIndexBytes(), false)
 		total.MemoryBytes += extra.MemoryBytes
 		total.DiskBytes += extra.DiskBytes
 		usage := extra
@@ -266,7 +266,7 @@ func EstimateSegmentsLoadingResource(ctx context.Context, schemas []*schemapb.Co
 
 // Stats and policy margins are independent of segcore's
 // field/index allocation and shared streaming reservations.
-func estimateSegmentLoadingExtras(schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, options SegmentLoadingEstimateOptions, timestampBytes, interimIndexBytes uint64) SegmentResourceUsage {
+func estimateSegmentLoadingExtras(schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, options SegmentLoadingEstimateOptions, timestampBytes, interimIndexBytes uint64, prepared bool) SegmentResourceUsage {
 	usage := SegmentResourceUsage{MemoryBytes: timestampBytes}
 	if !options.TieredEvictionEnabled && options.EnableInterimSegmentIndex && !options.GrowingMmapEnabled {
 		usage.MemoryBytes += uint64(float64(interimIndexBytes) * options.TempSegmentIndexFactor)
@@ -307,6 +307,10 @@ func estimateSegmentLoadingExtras(schema *schemapb.CollectionSchema, loadInfo *q
 		} else {
 			usage.MemoryBytes += size
 		}
+	}
+	// The prepared native plan already accounts for text-index actions.
+	if prepared {
+		return usage
 	}
 	validityBitmapBytes := estimateTantivyValidityBitmapBytes(loadInfo.GetNumOfRows())
 	for _, stats := range loadInfo.GetTextStatsLogs() {
@@ -496,34 +500,41 @@ func gpuIndexRequiresGpu(indexParams []*commonpb.KeyValuePair) bool {
 	return true
 }
 
-// PreparedLoadingResource applies the existing Go policy and ancillary costs
-// to a native plan estimate. GPU checks are supplied separately by the loader.
-func PreparedLoadingResource(schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo, added, overhead SegmentResourceUsage, timestamp, interim uint64, mmapCount int, options SegmentLoadingEstimateOptions) SegmentResourceUsage {
-	usage := estimateSegmentLoadingExtras(schema, info, options, timestamp, interim)
-	if !options.TieredEvictionEnabled {
-		usage.MemoryBytes += added.MemoryBytes + overhead.MemoryBytes
-		usage.DiskBytes += added.DiskBytes + overhead.DiskBytes
-	}
-	usage.MmapFieldCount = mmapCount
+// PreparedLoadingResource includes the native plan and Go companion costs.
+func PreparedLoadingResource(schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo, native SegmentResourceUsage, options SegmentLoadingEstimateOptions) SegmentResourceUsage {
+	usage := estimateSegmentLoadingExtras(schema, info, options, 0, 0, true)
+	usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, native.MemoryBytes)
+	usage.DiskBytes = addPreparedLoadBytes(usage.DiskBytes, native.DiskBytes)
+	usage.MmapFieldCount = native.MmapFieldCount
 	return usage
 }
 
 // PreparedNativeLoadingResource reserves one plan's native costs. Go companion
 // work is reserved separately by the QV owner through the entire prepare call.
-func PreparedNativeLoadingResource(added, overhead SegmentResourceUsage, timestamp, interim uint64, mmapCount int, options SegmentLoadingEstimateOptions) SegmentResourceUsage {
+func PreparedNativeLoadingResource(added, overhead SegmentResourceUsage, timestamp, interim, localTextBuildMemory uint64, mmapCount int, options SegmentLoadingEstimateOptions) SegmentResourceUsage {
 	usage := SegmentResourceUsage{MemoryBytes: timestamp, MmapFieldCount: mmapCount}
-	if !options.TieredEvictionEnabled {
-		usage.MemoryBytes += added.MemoryBytes + overhead.MemoryBytes
-		usage.DiskBytes += added.DiskBytes + overhead.DiskBytes
-		if options.EnableInterimSegmentIndex && !options.GrowingMmapEnabled {
-			usage.MemoryBytes += uint64(float64(interim) * options.TempSegmentIndexFactor)
-		}
+	if options.TieredEvictionEnabled {
+		// The cache admits reader cells, but the local writer runs first.
+		usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, localTextBuildMemory)
+		return usage
+	}
+	usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, addPreparedLoadBytes(added.MemoryBytes, overhead.MemoryBytes))
+	usage.DiskBytes = addPreparedLoadBytes(added.DiskBytes, overhead.DiskBytes)
+	if options.EnableInterimSegmentIndex && !options.GrowingMmapEnabled {
+		usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, uint64(float64(interim)*options.TempSegmentIndexFactor))
 	}
 	return usage
+}
+
+func addPreparedLoadBytes(a, b uint64) uint64 {
+	if a > math.MaxUint64-b {
+		return math.MaxUint64
+	}
+	return a + b
 }
 
 // EstimateAncillaryLoadingResource excludes columns/indexes covered by a native
 // plan. Retain conservative stats, delta and policy margins for the whole attempt.
 func EstimateAncillaryLoadingResource(schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo) SegmentResourceUsage {
-	return estimateSegmentLoadingExtras(schema, info, DefaultSegmentLoadingEstimateOptions(), 0, 0)
+	return estimateSegmentLoadingExtras(schema, info, DefaultSegmentLoadingEstimateOptions(), 0, 0, true)
 }

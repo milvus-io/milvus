@@ -23,6 +23,8 @@
 
 #include "gtest/gtest.h"
 #include "common/ChunkWriter.h"
+#include "index/LoadResource.h"
+#include "tantivy-wrapper.h"
 #include "storage/Util.h"
 #include "segcore/memory_planner.h"
 #include "segcore/segment_resource_c.h"
@@ -140,6 +142,114 @@ TEST_F(SegmentResourceEstimatorTest, EmptyDiffHasNoLoadingCost) {
     EXPECT_EQ(profile.added_disk_bytes, 0);
     EXPECT_EQ(estimate.max_memory_bytes(), 0);
     EXPECT_EQ(estimate.max_disk_bytes(), 0);
+}
+
+TEST_F(SegmentResourceEstimatorTest, TextDiffChargesNewReaderAndElementBitmap) {
+    proto::cgo::BatchLoadResourceRequest request;
+    auto* input = AddFieldSegment(request, proto::schema::Int64, 1000);
+    auto* pk = input->mutable_schema()->mutable_fields(0);
+    pk->set_name("pk");
+    pk->set_is_primary_key(true);
+    auto* parent = input->mutable_schema()->add_struct_array_fields();
+    parent->set_fieldid(101);
+    parent->set_name("items");
+    auto* field = parent->add_fields();
+    field->set_fieldid(102);
+    field->set_name("items[description]");
+    field->set_data_type(proto::schema::Array);
+    field->set_element_type(proto::schema::VarChar);
+    auto* capacity = field->add_type_params();
+    capacity->set_key("max_capacity");
+    capacity->set_value("64");
+
+    auto schema = Schema::ParseFrom(input->schema());
+    auto layout = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope::FromLegacySchema(*schema));
+    proto::segcore::SegmentLoadInfo proto;
+    proto.set_num_of_rows(65);
+    auto& stats = (*proto.mutable_textstatslogs())[102];
+    stats.set_fieldid(102);
+    stats.set_memory_size(500);
+    SegmentLoadInfo target(proto, layout);
+
+    const auto retained =
+        EstimateLoadDiffResources(request, target, {}, layout);
+    EXPECT_EQ(retained.resources.max_memory_bytes(), 0);
+    EXPECT_EQ(retained.resources.max_disk_bytes(), 0);
+
+    LoadDiff diff;
+    auto load = std::make_shared<proto::indexcgo::LoadTextIndexInfo>();
+    load->set_index_size(1000);
+    diff.text_indexes_to_load.emplace(FieldId(102), load);
+    constexpr auto resident = index::kScalarIndexFixedResidentBytes + 520u;
+    for (const auto file : {"text-legacy", "text.v3"}) {
+        load->clear_files();
+        load->add_files(file);
+        for (bool mmap : {false, true}) {
+            load->set_enable_mmap(mmap);
+            const auto estimate =
+                EstimateLoadDiffResources(request, target, diff, layout, 1.5);
+            EXPECT_EQ(estimate.added_memory_bytes,
+                      resident + (mmap ? 0 : 1500));
+            EXPECT_EQ(estimate.added_disk_bytes, mmap ? 1500 : 0);
+            EXPECT_EQ(estimate.resources.max_disk_bytes(), 1500);
+            EXPECT_EQ(estimate.local_text_build_memory_bytes, 0);
+            const auto aggregated =
+                AggregateSegmentLoadResources(&estimate.profile, 1);
+            EXPECT_EQ(aggregated.memory_bytes,
+                      estimate.resources.max_memory_bytes());
+            EXPECT_EQ(aggregated.disk_bytes,
+                      estimate.resources.max_disk_bytes());
+        }
+    }
+}
+
+TEST_F(SegmentResourceEstimatorTest,
+       TextDiffReservesLocalBuildFromRetainedColumn) {
+    proto::cgo::BatchLoadResourceRequest request;
+    auto* input = AddFieldSegment(request, proto::schema::Int64, 1000);
+    auto* pk = input->mutable_schema()->mutable_fields(0);
+    pk->set_name("pk");
+    pk->set_is_primary_key(true);
+
+    LoadDiff diff;
+    for (const int64_t field_id : {101, 102}) {
+        auto* field = input->mutable_schema()->add_fields();
+        field->set_fieldid(field_id);
+        field->set_name("text_" + std::to_string(field_id));
+        field->set_data_type(proto::schema::VarChar);
+        auto* length = field->add_type_params();
+        length->set_key("max_length");
+        length->set_value("200");
+        auto* mmap = field->add_type_params();
+        mmap->set_key("mmap.enabled");
+        mmap->set_value(field_id == 101 ? "true" : "false");
+        auto* group = input->add_fields();
+        group->add_child_fields(field_id);
+        group->add_binlogs()->set_memory_size(1000);
+        diff.text_indexes_to_create.insert(FieldId(field_id));
+    }
+
+    auto schema = Schema::ParseFrom(input->schema());
+    auto layout = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope::FromLegacySchema(*schema));
+    proto::segcore::SegmentLoadInfo proto;
+    proto.set_num_of_rows(100);
+    SegmentLoadInfo target(proto, layout);
+    const auto estimate =
+        EstimateLoadDiffResources(request, target, diff, layout);
+    constexpr auto scratch = tantivy::DEFAULT_OVERALL_MEMORY_BUDGET_IN_BYTES;
+    constexpr auto payload = 1000u + 100u * sizeof(uint32_t);
+    constexpr auto resident = 2 * (index::kScalarIndexFixedResidentBytes + 16u);
+    EXPECT_EQ(estimate.local_text_build_memory_bytes, scratch);
+    EXPECT_EQ(estimate.added_memory_bytes, resident + payload);
+    EXPECT_EQ(estimate.added_disk_bytes, payload);
+    EXPECT_EQ(estimate.resources.max_memory_bytes(),
+              resident + payload + scratch);
+    EXPECT_EQ(estimate.resources.max_disk_bytes(), payload);
+    const auto aggregated = AggregateSegmentLoadResources(&estimate.profile, 1);
+    EXPECT_EQ(aggregated.memory_bytes, estimate.resources.max_memory_bytes());
+    EXPECT_EQ(aggregated.disk_bytes, estimate.resources.max_disk_bytes());
 }
 
 TEST_F(SegmentResourceEstimatorTest, DiffUsesCapturedSchemaAndMmap) {

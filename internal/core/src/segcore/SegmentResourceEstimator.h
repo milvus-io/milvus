@@ -34,6 +34,8 @@ struct LoadDiffResourceEstimate {
     uint64_t added_memory_bytes{0};
     uint64_t added_disk_bytes{0};
     CLoadResourceProfile profile{};
+    // Local build scratch is incurred before the tiered cache owns the reader.
+    uint64_t local_text_build_memory_bytes{0};
 };
 
 // Estimates only actions in diff, without estimating whole-target occupancy.
@@ -42,6 +44,7 @@ LoadDiffResourceEstimate
 EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
                           const SegmentLoadInfo& target,
                           const LoadDiff& diff,
-                          const SealedFieldLayoutPtr& fields);
+                          const SealedFieldLayoutPtr& fields,
+                          double text_index_expansion = 1);
 
 }  // namespace milvus::segcore

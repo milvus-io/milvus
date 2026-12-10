@@ -134,7 +134,7 @@ func prepareSegmentLoadPlan(ctx context.Context, segment CSegment, schema *schem
 		return nil, err
 	}
 	var estimate C.CSegmentLoadEstimate
-	status := C.EstimatePreparedSegmentLoad(plan.handle, (*C.uint8_t)(unsafe.Pointer(&request[0])), C.uint64_t(len(request)), &estimate)
+	status := C.EstimatePreparedSegmentLoad(plan.handle, (*C.uint8_t)(unsafe.Pointer(&request[0])), C.uint64_t(len(request)), C.double(options.TextIndexExpansionFactor), &estimate)
 	if err := ConsumeCStatusIntoError(&status); err != nil {
 		plan.Close()
 		return nil, err
@@ -159,10 +159,11 @@ func prepareSegmentLoadPlan(ctx context.Context, segment CSegment, schema *schem
 	plan.NativeCostsReserved = !options.TieredEvictionEnabled
 	plan.NativeAdded = loadresource.SegmentResourceUsage{MemoryBytes: uint64(estimate.added_memory_bytes), DiskBytes: uint64(estimate.added_disk_bytes)}
 	plan.NativeOverhead = loadresource.SegmentResourceUsage{MemoryBytes: uint64(estimate.overhead_memory_bytes), DiskBytes: uint64(estimate.overhead_disk_bytes)}
-	plan.Loading = loadresource.PreparedLoadingResource(schema, info,
+	plan.NativeLoading = loadresource.PreparedNativeLoadingResource(
 		plan.NativeAdded, plan.NativeOverhead,
-		uint64(estimate.timestamp_memory_bytes), uint64(estimate.interim_index_bytes), int(estimate.mmap_field_count), options)
-	plan.NativeLoading = loadresource.PreparedNativeLoadingResource(plan.NativeAdded, plan.NativeOverhead, uint64(estimate.timestamp_memory_bytes), uint64(estimate.interim_index_bytes), int(estimate.mmap_field_count), options)
+		uint64(estimate.timestamp_memory_bytes), uint64(estimate.interim_index_bytes),
+		uint64(estimate.local_text_build_memory_bytes), int(estimate.mmap_field_count), options)
+	plan.Loading = loadresource.PreparedLoadingResource(schema, info, plan.NativeLoading, options)
 	return plan, nil
 }
 
