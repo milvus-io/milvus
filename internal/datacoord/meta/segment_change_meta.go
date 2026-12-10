@@ -173,6 +173,9 @@ func (m *Meta) addSegmentChangeGroupLocked(ctx context.Context, group *model.Seg
 		return err
 	}
 	m.segmentChangeGroups[group.GroupID] = group.Clone()
+	if !group.IsTerminal() {
+		m.groupNotifications.add(group.GroupID)
+	}
 	m.changeGroupPredecessorReferenceLocked(group.PreviousGroupID, 1)
 	if group.State == model.SegmentChangeStateStaged || group.State == model.SegmentChangeStateReady {
 		for _, id := range group.NewSegmentIDs {
@@ -271,6 +274,9 @@ func (m *Meta) validateSegmentChangeGroupTransitionLocked(group *model.SegmentCh
 		return merr.WrapErrDataIntegrityMsg(
 			"segment change group %d collection mismatch during transition %s -> %s: current=%d supplied=%d",
 			group.GroupID, current.State, group.State, current.CollectionID, group.CollectionID)
+	}
+	if groupHasCommittedImportFence(current) && group.CommitTS != 0 && group.CommitTS != current.CommitTS {
+		return merr.WrapErrDataIntegrityMsg("import group %d has WAL commit timestamp %d, received %d", group.GroupID, current.CommitTS, group.CommitTS)
 	}
 	if !current.CanTransitionTo(group.State) {
 		return merr.WrapErrDataIntegrityMsg(
@@ -375,7 +381,10 @@ func mergeTransitionOntoRecord(current, group *model.SegmentChangeGroup) *model.
 	updated := current.Clone()
 	updated.State = group.State
 	updated.ReadyTS = group.ReadyTS
-	updated.CommitTS = group.CommitTS
+	// A readiness snapshot can predate the WAL callback that bound the fence.
+	if group.CommitTS != 0 {
+		updated.CommitTS = group.CommitTS
+	}
 	updated.PublishEpoch = group.PublishEpoch
 	updated.CommitTime = group.CommitTime
 	updated.FailReason = group.FailReason
@@ -391,6 +400,32 @@ func (m *Meta) GetSegmentChangeGroup(ctx context.Context, collectionID, groupID 
 		return nil
 	}
 	return group.Clone()
+}
+
+// RetainsGrowingSource protects source files still readable through a pre-seal view.
+func (m *Meta) RetainsGrowingSource(collectionID int64, seal *viewpb.DataVersion) bool {
+	if seal == nil {
+		return false
+	}
+	retention, ok := m.DataViewManager.(interface {
+		RetainsBefore(int64, *viewpb.DataVersion) bool
+	})
+	return !ok || retention.RetainsBefore(collectionID, seal)
+}
+
+// SelectSegmentsWithUnpublishedGroups snapshots segments and their change groups
+// together, including failed or aborted groups still awaiting reclamation.
+func (m *Meta) SelectSegmentsWithUnpublishedGroups(ctx context.Context, collectionID int64, filters ...SegmentFilter) ([]*SegmentInfo, []*model.SegmentChangeGroup) {
+	m.groupMu.RLock()
+	defer m.groupMu.RUnlock()
+	segments := m.SelectSegments(ctx, append([]SegmentFilter{WithCollection(collectionID)}, filters...)...)
+	groups := make([]*model.SegmentChangeGroup, 0)
+	for _, g := range m.segmentChangeGroups {
+		if g.CollectionID == collectionID && g.State != model.SegmentChangeStateCommitted {
+			groups = append(groups, g.Clone())
+		}
+	}
+	return segments, groups
 }
 
 // GetSegmentChangeGroupsByCollection returns clones of all groups of a
@@ -1220,6 +1255,17 @@ func (m *Meta) applySegmentChangeGroupActionMemoryLocked(action metastore.Update
 		}
 		m.dropGroupReferencesLocked(entry.GroupID)
 		m.segmentChangeGroups[entry.GroupID] = entry.Clone()
+		if !entry.IsTerminal() {
+			m.groupNotifications.add(entry.GroupID)
+		}
+		if entry.State == model.SegmentChangeStateCommitted && m.segmentChangeSuccessors[entry.GroupID] > 0 {
+			// A successor can already be READY but waiting for this commit.
+			for id, successor := range m.segmentChangeGroups {
+				if successor.PreviousGroupID == entry.GroupID && !successor.IsTerminal() {
+					m.groupNotifications.add(id)
+				}
+			}
+		}
 		if entry.State == model.SegmentChangeStateStaged || entry.State == model.SegmentChangeStateReady {
 			for _, id := range entry.NewSegmentIDs {
 				m.stagedSegmentToGroup[id] = entry.GroupID
