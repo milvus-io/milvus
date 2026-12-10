@@ -20,10 +20,10 @@ package spill
 import (
 	"bytes"
 	"encoding/binary"
-	"errors"
 	"path/filepath"
 	"sync"
 
+	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble"
 	"github.com/cockroachdb/pebble/bloom"
 	"google.golang.org/protobuf/proto"
