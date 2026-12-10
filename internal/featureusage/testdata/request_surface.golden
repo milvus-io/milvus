@@ -55,6 +55,7 @@ enum	milvus.proto.plan.AggregateOp.m2
 enum	milvus.proto.plan.AggregateOp.max
 enum	milvus.proto.plan.AggregateOp.mean
 enum	milvus.proto.plan.AggregateOp.min
+enum	milvus.proto.plan.AggregateOp.percentile
 enum	milvus.proto.plan.AggregateOp.sum
 enum	milvus.proto.plan.ArithOpType.Add
 enum	milvus.proto.plan.ArithOpType.ArrayLength
@@ -964,7 +965,9 @@ field	milvus.proto.msg.MsgPosition.msgGroup
 field	milvus.proto.msg.MsgPosition.msgID
 field	milvus.proto.msg.MsgPosition.timestamp
 field	milvus.proto.plan.Aggregate.field_id
+field	milvus.proto.plan.Aggregate.input_type
 field	milvus.proto.plan.Aggregate.op
+field	milvus.proto.plan.Aggregate.percentile
 field	milvus.proto.plan.Array.array
 field	milvus.proto.plan.Array.element_type
 field	milvus.proto.plan.Array.same_type
@@ -1063,6 +1066,11 @@ field	milvus.proto.plan.NullExpr.op
 field	milvus.proto.plan.OrderByField.ascending
 field	milvus.proto.plan.OrderByField.field_id
 field	milvus.proto.plan.OrderByField.nulls_first
+field	milvus.proto.plan.PercentileScan.buckets
+field	milvus.proto.plan.PercentileScan.targets
+field	milvus.proto.plan.PercentileTarget.collect_after
+field	milvus.proto.plan.PercentileTarget.edges
+field	milvus.proto.plan.PercentileTarget.group_key
 field	milvus.proto.plan.PlanNode.dynamic_fields
 field	milvus.proto.plan.PlanNode.namespace
 field	milvus.proto.plan.PlanNode.output_field_ids

@@ -14,6 +14,7 @@ import (
 
 	commonpb "github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/agg"
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
@@ -877,16 +878,25 @@ func (s *shardViewQueryClient) executeShard(
 		}
 
 		retry.attempt++
-		return &ShardPlan{
-			walReplica:       source,
-			ShardID:          shardID,
-			Version:          plan.Version,
-			Mvcc:             plan.GetMvcc(),
-			WorkNodes:        workNodes,
-			Selections:       plan.GetWorkNodes(),
-			ExecutionSummary: response.GetExecutionSummary(),
-		}, nil
+		return retainShardPlan(response, shardID, workNodes, source), nil
 	}
+}
+
+func retainShardPlan(response *viewpb.GetQueryPlanResponse, shardID qviews.ShardID, workNodes []qviews.WorkNode, walReplica *types.PChannelInfoAssigned) *ShardPlan {
+	plan := response.GetPlan()
+	retained := &ShardPlan{
+		walReplica:       walReplica,
+		ShardID:          shardID,
+		Version:          plan.Version,
+		Mvcc:             plan.GetMvcc(),
+		WorkNodes:        workNodes,
+		Selections:       plan.GetWorkNodes(),
+		ExecutionSummary: response.GetExecutionSummary(),
+	}
+	if request := plan.GetLegacyRetrieveRequest(); request != nil && agg.HasPercentile(request.GetAggregates()) {
+		retained.plannedRetrieve = request
+	}
+	return retained
 }
 
 // executeReplica completes one replica attempt. Only the caller decides whether
@@ -918,15 +928,7 @@ func (s *shardViewQueryClient) executeReplica(ctx context.Context, targetShardID
 	}
 	shardID := qviews.FromProtoShardID(plan.ShardId)
 	workNodes := workNodesFromPlan(plan)
-	retained := &ShardPlan{
-		walReplica:       source,
-		ShardID:          shardID,
-		Version:          plan.Version,
-		Mvcc:             plan.GetMvcc(),
-		WorkNodes:        workNodes,
-		Selections:       plan.GetWorkNodes(),
-		ExecutionSummary: response.GetExecutionSummary(),
-	}
+	retained := retainShardPlan(response, shardID, workNodes, source)
 	fanoutTimer := clientFanout.Begin()
 	executionCtx := contextutil.WithQueryWALReplica(ctx, source)
 	if params.beforeDispatch != nil {

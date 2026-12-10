@@ -47,9 +47,9 @@ must define its own population, such as ANN candidates or returned hits;
 percentiles over those populations must not be presented as percentiles over
 all records matching the scalar filter.
 
-The input types covered here are direct Int8, Int16, Int32, Int64, Float, and
-Double fields. This proposal does not add aggregation-result pagination through
-Query iterator.
+The input types covered here are direct Int8, Int16, Int32, Int64, Float,
+Double, and Timestamptz fields. This proposal does not add aggregation-result
+pagination through Query iterator.
 
 ## Public interface and result contract
 
@@ -65,16 +65,22 @@ client.query(
         "service",
         "percentile_cont(latency_ms, 0.95)",
         "percentile_disc(latency_ms, 0.95)",
-        "approx_percentile(latency_ms, 0.95)",
+        "approx_percentile(latency_ms, 0.95, 512)",
     ],
 )
 ```
 
 Omitting `group_by_fields` requests a global aggregate. SDK and REST Query
 entry points will expose the same expressions, grouping semantics, and result types.
-Each expression accepts one finite numeric constant `p` in `[0, 1]`. Multiple
-expressions can request different percentiles of the same field; arrays of
-percentiles and arbitrary input expressions are outside this interface.
+Each expression accepts one finite numeric constant `p` in `[0, 1]`, parsed
+as Double. Rank positions use double-precision arithmetic. Floating-point
+rounding can affect which rank is selected near an integer boundary.
+`approx_percentile(field, p[, buckets])` accepts an optional integer bucket
+count in `[1, 65536]`. All percentile expressions on the same input field
+share the explicitly specified count, or `common.percentile.defaultBuckets`
+(default `1024`) if none specifies one. Different explicit counts for the same
+field return a parameter error. Different fields can use different counts.
+Arrays of percentiles and arbitrary input expressions are outside this interface.
 
 If a request includes `percentile_cont` or `percentile_disc`, Proxy rejects
 a filter containing `random_sample()` with a parameter error before execution.
@@ -86,9 +92,9 @@ including duplicates. All ranks below are one-based.
 
 | Expression | Definition | Return type |
 |---|---|---|
-| `percentile_cont(field, p)` | R-7: `h = 1 + p * (N - 1)`, `i = floor(h)`, `j = ceil(h)`, `f = h - i`; return `(1 - f) * x[i] + f * x[j]`. | Double |
-| `percentile_disc(field, p)` | Return `x[max(1, ceil(p * N))]`. | Input numeric type |
-| `approx_percentile(field, p)` | Use the discrete target rank and return the first-round estimate defined below. | Input numeric type |
+| `percentile_cont(field, p)` | R-7: `h = p * (N - 1)`, `i = 1 + floor(h)`, `j = 1 + ceil(h)`, `f = h - floor(h)`. Return `(1 - f) * x[i] + f * x[j]`. | Double for numeric inputs, Timestamptz for Timestamptz inputs |
+| `percentile_disc(field, p)` | Return `x[max(1, ceil(p * N))]`. | Input type |
+| `approx_percentile(field, p[, buckets])` | Use the discrete target rank and return the first-round estimate defined below. | Input type |
 
 The result rules are:
 
@@ -97,12 +103,15 @@ The result rules are:
    target field contains no valid samples. A group must not disappear solely
    because its percentile input is all NULL.
 3. At `p = 0` and `p = 1`, use the exact minimum and maximum from the first
-   round. With one valid sample, all three expressions return that value,
-   converted to Double for `percentile_cont`.
+   round. With one valid sample, all three expressions return that value
+   using their declared return type.
 4. Preserve integer values for sorting, summary boundaries, and candidates.
-   Only the continuous result is converted to Double. All integers in
-   `[-2^53, 2^53]` are exactly representable as Double; larger integers can
-   round, for example `2^53 + 1` becomes `2^53`.
+   Numeric continuous results are converted to Double. All integers in
+   `[-2^53, 2^53]` are exactly representable as Double. Larger integers can
+   round, for example `2^53 + 1` becomes `2^53`. Timestamptz values are ordered
+   and interpolated as UTC microseconds. A continuous timestamp result rounds
+   to the nearest microsecond, with half-microsecond ties rounded toward the
+   later instant. Timestamp results use the query's time zone formatting.
 5. Preserve Milvus's finite-number constraint: NaN and positive or negative
    infinity cause an error, rather than being silently skipped.
 6. ORDER BY in an aggregate query can reference grouping columns, not
@@ -156,8 +165,8 @@ flowchart TD
 
 The unit of calculation is one **group and input field**. For this unit,
 segment `i` has `n_i` valid samples, `N = sum(n_i)`, and `M` is the number of
-nonempty segment summaries. `M` is not the number of QueryNodes. The server
-selects a positive bucket count `B` for the request.
+nonempty segment summaries. `M` is not the number of QueryNodes. The bucket
+count `B` is resolved per input field and applies to every group and segment.
 
 Each segment sorts its valid samples, then divides them by sorted position
 using cuts `e_j = ceil(j * n_i / B)`, for `j = 0, ..., B`. Each nonempty
@@ -225,12 +234,9 @@ most `Delta`. The normalized bound is:
 rank_error / N <= Delta / N <= 1 / B + M / N
 ```
 
-The same worst-case bound applies to every `p`; actual errors can differ.
-Relating the integer target rank back to the nominal discrete proportion `p` adds
-at most `1 / N` for rounding. This is a deterministic discrete-rank guarantee,
-not a relative numeric-value error guarantee or an approximation contract for
-R-7 interpolation. The estimate can undershoot the exact discrete value; it
-can also equal it.
+The same worst-case bound applies to every selected target rank `k`; actual
+errors can differ. This is a deterministic discrete-rank guarantee. The
+estimate can undershoot or equal the discrete value at `k`.
 
 Approximate-only requests finish after the first round. If a request also
 contains exact percentiles, keep its approximate results and return the whole
@@ -370,9 +376,10 @@ groups, fields, and requested intervals; many small groups can eliminate the
 summary's size advantage.
 
 Use the existing `quotaAndLimits.limits.maxOutputSize` threshold, whose
-default is 100 MiB, as an **output post-check**. The SN, Worker QNs and Proxy
-include summaries, candidates and counts when sizing their respective outputs.
-Construct the output, check its size, and fail the request explicitly on overflow.
+default is 100 MiB, as an **output post-check** in the SN query executor and
+Worker QNs. The existing checks count bucket summaries, candidate values, and
+counts in their output sizes. Each executor rejects oversized output before
+sending it, limiting memory pressure from retaining and transferring results.
 
 The threshold is not an execution-memory budget. It does not prevent the
 segment from allocating complete matching samples and sorting scratch space

@@ -142,6 +142,33 @@ class FieldData<Array> : public FieldDataArrayImpl {
                        const std::optional<Array>& default_value)
         : FieldDataArrayImpl(data_type, nullable, num_rows, default_value) {
     }
+
+    // The runtime ColumnVector tracks validity separately.
+    explicit FieldData(int64_t num_rows, DataType element_type)
+        : FieldDataArrayImpl(DataType::ARRAY, false, num_rows),
+          element_type_(element_type) {
+        length_ = num_rows;
+    }
+
+    DataType
+    get_element_type() const {
+        return element_type_;
+    }
+
+    void
+    resize_array_data(int64_t num_rows) {
+        AssertInfo(num_rows >= 0,
+                   "ARRAY FieldData size must be non-negative, got {}",
+                   num_rows);
+        std::lock_guard tell_lock(tell_mutex_);
+        std::lock_guard rows_lock(num_rows_mutex_);
+        data_.resize(num_rows);
+        num_rows_ = num_rows;
+        length_ = num_rows;
+    }
+
+ private:
+    DataType element_type_{DataType::NONE};
 };
 
 template <>

@@ -12,6 +12,7 @@
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -133,4 +134,46 @@ TEST_F(RowContainerTest, ExtractColumnVectorCopiesStringValues) {
     EXPECT_EQ(output->ValueAt<std::string>(0), "alpha");
     EXPECT_EQ(output->ValueAt<std::string>(1), "beta");
     EXPECT_EQ(output->ValueAt<std::string>(2), "gamma");
+}
+
+TEST_F(RowContainerTest, AlignsMixedKeySlotsAndRoundTripsArray) {
+    RowContainer rows(
+        {DataType::INT32, DataType::ARRAY, DataType::VARCHAR, DataType::INT64},
+        {},
+        {DataType::NONE, DataType::INT64, DataType::NONE, DataType::NONE});
+
+    EXPECT_EQ(rows.columnAt(0).offset() % alignof(int32_t), 0);
+    EXPECT_EQ(rows.columnAt(1).offset() % alignof(void*), 0);
+    EXPECT_EQ(rows.columnAt(2).offset() % alignof(void*), 0);
+    EXPECT_EQ(rows.columnAt(3).offset() % alignof(int64_t), 0);
+
+    auto int32_column = std::make_shared<ColumnVector>(DataType::INT32, 1);
+    int32_column->SetValueAt<int32_t>(0, 7);
+    auto array_column = std::make_shared<ColumnVector>(
+        DataType::ARRAY, 1, std::nullopt, DataType::INT64);
+    int64_t array_values[] = {11, 22};
+    array_column->SetValueAt<Array>(0,
+                                    Array(reinterpret_cast<char*>(array_values),
+                                          2,
+                                          sizeof(array_values),
+                                          DataType::INT64,
+                                          nullptr));
+    auto string_column = CreateStringColumn({"value"});
+    auto int64_column = CreateInt64Column({33});
+
+    auto* row = rows.newRow();
+    rows.store(int32_column, 0, row, 0);
+    rows.store(array_column, 0, row, 1);
+    rows.store(string_column, 0, row, 2);
+    rows.store(int64_column, 0, row, 3);
+
+    auto output = ExtractColumn(rows, 1);
+    rows.clear();
+
+    ASSERT_EQ(output->size(), 1);
+    ASSERT_TRUE(output->ValidAt(0));
+    const auto& array = output->ValueAtRef<Array>(0);
+    ASSERT_EQ(array.length(), 2);
+    EXPECT_EQ(array.get_data_unchecked<int64_t>(0), 11);
+    EXPECT_EQ(array.get_data_unchecked<int64_t>(1), 22);
 }

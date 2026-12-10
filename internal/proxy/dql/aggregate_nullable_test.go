@@ -49,7 +49,7 @@ func TestQueryPipelineNullableAvg(t *testing.T) {
 				if mode == "grouped-ordered" {
 					order = []*orderby.OrderByField{orderby.NewOrderByField(102, "g", schemapb.DataType_Int64)}
 				}
-				pipeline, err := NewQueryPipeline(schema, 10, 0, reduce.IReduceNoOrder, order, groupIDs, agg.AggregatesToPB(operators), outputMap, nil)
+				pipeline, err := NewQueryPipeline(schema, 10, 0, reduce.IReduceNoOrder, order, groupIDs, agg.AggregatesToPB(operators), outputMap, nil, nil)
 				require.NoError(t, err)
 				result, err := pipeline.Execute(t.Context(), inputs)
 				require.NoError(t, err)

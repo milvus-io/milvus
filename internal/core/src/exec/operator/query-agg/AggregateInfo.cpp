@@ -41,27 +41,34 @@ toAggregateInfo(const plan::AggregationNode& aggregationNode,
         const auto& aggregate = aggregationNode.aggregates()[i];
         AggregateInfo info;
         auto& inputColumnIdxes = info.input_column_idxes_;
+        std::string fieldName;
         for (const auto& inputExpr : aggregate.call_->inputs()) {
             if (auto fieldExpr = dynamic_cast<const expr::FieldAccessTypeExpr*>(
                     inputExpr.get())) {
-                const auto& fieldName = fieldExpr->name();
-                if (fieldName.empty()) {
+                const auto& name = fieldExpr->name();
+                if (fieldName.empty())
+                    fieldName = name;
+                if (name.empty()) {
                     ThrowInfo(UnexpectedError,
                               "Field name cannot be empty in aggregate input");
                 }
-                inputColumnIdxes.emplace_back(
-                    inputType->GetChildIndex(fieldName));
+                inputColumnIdxes.emplace_back(inputType->GetChildIndex(name));
             } else if (inputExpr != nullptr) {
                 ThrowInfo(UnexpectedError,
                           "Only support aggregation towards column for now");
             }
         }
-        auto index = numKeys + i;
+        auto* opContext = operatorCtx.get_exec_context()
+                              ->get_query_context()
+                              ->get_op_context();
+        AggregateFunctionContext context{std::move(fieldName),
+                                         opContext
+                                             ? opContext->cancellation_token
+                                             : folly::CancellationToken{},
+                                         aggregate.percentile_};
         info.function_ = Aggregate::create(
-            aggregate.call_->fun_name(),
-            aggregate.rawInputTypes_,
-            *(operatorCtx.get_exec_context()->get_query_config()));
-        info.output_ = index;
+            aggregate.call_->fun_name(), aggregate.rawInputTypes_, context);
+        info.output_ = numKeys + i;
         aggregates.emplace_back(std::move(info));
     }
     return aggregates;

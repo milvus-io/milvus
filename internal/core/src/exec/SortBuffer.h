@@ -83,6 +83,7 @@ class SortBuffer {
      *                  direction, nulls handling). Only these columns are used
      *                  for sorting; other columns are just stored and returned.
      * @param limit Maximum rows to output (-1 for unlimited)
+     * @param column_element_types Per-column element types for ARRAY payloads
      *
      * @note Offset is NOT supported at segment level. In distributed queries,
      *       offset must be applied at the proxy reduce level after k-way merge.
@@ -90,7 +91,8 @@ class SortBuffer {
      */
     SortBuffer(const std::vector<DataType>& column_types,
                const std::vector<SortKeyInfo>& sort_keys,
-               int64_t limit = -1);
+               int64_t limit = -1,
+               const std::vector<DataType>& column_element_types = {});
 
     ~SortBuffer() = default;
 

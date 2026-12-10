@@ -187,6 +187,7 @@ const (
 	FeatureQueryAggMin
 	FeatureQueryAggMax
 	FeatureQueryAggAvg
+	FeatureQueryAggPercentile
 	FeatureQueryOrderBy
 	FeatureSearchOrderBy
 	FeatureSearchAggregation
@@ -416,14 +417,15 @@ var featureNames = [numFeatures]string{
 	FeatureHybridSparseFullText:      "hybrid_search=sparse_vector+full_text_search",
 	FeatureHybridDenseSparseFullText: "hybrid_search=dense_vector+sparse_vector+full_text_search",
 
-	FeatureQueryAggCount:     "query_aggregation=count",
-	FeatureQueryAggSum:       "query_aggregation=sum",
-	FeatureQueryAggMin:       "query_aggregation=min",
-	FeatureQueryAggMax:       "query_aggregation=max",
-	FeatureQueryAggAvg:       "query_aggregation=avg",
-	FeatureQueryOrderBy:      "order_by",
-	FeatureSearchOrderBy:     "order_by_fields",
-	FeatureSearchAggregation: "search_aggregation",
+	FeatureQueryAggCount:      "query_aggregation=count",
+	FeatureQueryAggSum:        "query_aggregation=sum",
+	FeatureQueryAggMin:        "query_aggregation=min",
+	FeatureQueryAggMax:        "query_aggregation=max",
+	FeatureQueryAggAvg:        "query_aggregation=avg",
+	FeatureQueryAggPercentile: "query_aggregation=percentile",
+	FeatureQueryOrderBy:       "order_by",
+	FeatureSearchOrderBy:      "order_by_fields",
+	FeatureSearchAggregation:  "search_aggregation",
 
 	FeatureUpsertOverride:     "upsert_mode=override",
 	FeatureUpsertMerge:        "upsert_mode=merge",
