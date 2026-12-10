@@ -49,9 +49,8 @@ class FieldChunkMetricsProvider {
     // Optional fast path, resolved once per expression by
     // FieldSkipMetricsView::FromProvider so the hot path indexes by chunk_id
     // instead of repeating the field lookups. Three answers:
-    //   - std::nullopt: this provider does not expose lists; the view falls
-    //     back to GetSkipMetrics(chunk_id) per cell (the original contract,
-    //     which a minimal producer may still implement alone);
+    //   - std::nullopt: the provider has no list available yet or only supports
+    //     per-cell lookup. The view calls GetSkipMetrics(chunk_id) per cell;
     //   - a null pointer: lists are supported but this field has none, so the
     //     view never prunes and never calls back per cell;
     //   - a list: index it by chunk_id. It stays valid for the provider's

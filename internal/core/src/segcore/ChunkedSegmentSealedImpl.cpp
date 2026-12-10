@@ -42,6 +42,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <variant>
@@ -3251,28 +3252,6 @@ struct SkipStatsFieldSelection {
     std::vector<std::pair<FieldId, DataType>> fields_for_stats;
 };
 
-// Exactly the data types SkipIndexStatsBuilder::Build produces real (non-NONE)
-// metrics for. Kept in lock-step with that switch: a type outside this list
-// yields NONE metrics (never skips), so collecting it would add metadata
-// without pruning benefit. Notably STRING
-// and TEXT are string types that Build does NOT handle (only VARCHAR does), and
-// TIMESTAMPTZ has no case either.
-inline bool
-IsStatsSkippableType(DataType data_type) {
-    switch (data_type) {
-        case DataType::INT8:
-        case DataType::INT16:
-        case DataType::INT32:
-        case DataType::INT64:
-        case DataType::FLOAT:
-        case DataType::DOUBLE:
-        case DataType::VARCHAR:
-            return true;
-        default:
-            return false;
-    }
-}
-
 // Decide which fields get a footer-statistics skip index for this load. Only
 // when the flag is on, and only for types the stats skip index can actually
 // prune (IsStatsSkippableType) -- everything else would build NONE metrics.
@@ -3287,7 +3266,7 @@ CollectSkipStatsFields(
     }
     for (auto field_id : milvus_field_ids) {
         auto data_type = field_metas.at(field_id).get_data_type();
-        if (!IsStatsSkippableType(data_type)) {
+        if (!index::IsStatsSkippableType(data_type)) {
             continue;
         }
         selection.fields_for_stats.emplace_back(field_id, data_type);

@@ -868,7 +868,7 @@ This configuration is only used by querynode and indexnode, it selects CPU instr
 		Doc: "whether to force one row group per cache cell and build the sealed-segment chunk skip index from parquet footer statistics. " +
 			"When enabled, packing is 1:1 even without usable statistics; disabling allows target-size packing. " +
 			"Takes effect only at startup (not refreshable): the flag decides the segment cache cell layout, which must not change while queries are running. " +
-			"Storage v2 segments only; manifest-based (v3) segments do not build this index yet.",
+			"Applies only to Storage V2. Storage V3 manifest pruning uses chunk statistics from the storage reader.",
 		Export: true,
 	}
 	p.ParquetStatsSkipIndex.Init(base.mgr)

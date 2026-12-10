@@ -86,6 +86,7 @@
 #include "milvus-storage/format/parquet/file_reader.h"
 #include "milvus-storage/packed/writer.h"
 #include "milvus-storage/transaction/transaction.h"
+#include "mmap/ChunkedColumnFilter.h"
 #include "mmap/ChunkedColumnGroup.h"
 #include "pb/plan.pb.h"
 #include "pb/schema.pb.h"
@@ -2786,6 +2787,8 @@ TEST_P(TestLazyManifest, LazyManifestSchemaOnlyDropKeepsSurvivorTask) {
 
 TEST_P(TestLazyManifest, LazyManifestDisabledKeepsEagerColumnGroup) {
     LazyColumnGroupGuard lazy_group_guard(false);
+    StorageV2CellTargetGuard cell_target_guard(256LL * 1024 * 1024);
+    constexpr int64_t kRowsPerFile = 32;
     auto warmup_policies =
         milvus::cachinglayer::TieredStorageConfig::GetInstance()
             .warmup_policies();
@@ -2800,12 +2803,13 @@ TEST_P(TestLazyManifest, LazyManifestDisabledKeepsEagerColumnGroup) {
     StorageV2TempDirGuard dir_guard(fs, base_path);
     milvus::test::V3SegmentTestData test_data(
         schema_,
-        1,
-        32,
+        2,
+        kRowsPerFile,
         128,
         TestLocalPath,
         base_path,
-        LazyManifestTestGroupPattern(schema_));
+        LazyManifestTestGroupPattern(schema_),
+        /*file_per_batch=*/true);
     auto manifest_segment =
         CreateV3ManifestSegment(test_data, 3170 + (GetParam() ? 100 : 0));
     auto* segment_impl =
@@ -2826,6 +2830,37 @@ TEST_P(TestLazyManifest, LazyManifestDisabledKeepsEagerColumnGroup) {
     EXPECT_FALSE(IsLazyColumnForTest(int64_column));
     EXPECT_FALSE(IsLazyColumnForTest(pk_column));
 
+    // The ordinary load installs one metric covering both source chunks.
+    ASSERT_EQ(int64_column->num_chunks(), 1);
+    const auto field_id = fields.at("int64");
+    const auto skip = segment_impl->GetFieldSkipMetrics(field_id);
+    ASSERT_TRUE(skip.HasMetrics());
+    int64_t expected_max = std::numeric_limits<int64_t>::lowest();
+    size_t null_count = 0;
+    for (int seed : {42, 43}) {
+        auto data = DataGen(schema_, kRowsPerFile, seed);
+        const auto values = data.get_col<int64_t>(field_id);
+        const auto valid = data.get_col_valid(field_id);
+        ASSERT_EQ(values.size(), valid.size());
+        for (size_t i = 0; i < values.size(); ++i) {
+            if (valid[i]) {
+                expected_max = std::max(expected_max, values[i]);
+            } else {
+                ++null_count;
+            }
+        }
+    }
+    ASSERT_LT(null_count, 2 * kRowsPerFile);
+    EXPECT_TRUE(
+        skip.CanSkipUnaryRange<int64_t>(0, OpType::GreaterThan, expected_max));
+    EXPECT_FALSE(
+        skip.CanSkipUnaryRange<int64_t>(0, OpType::GreaterEqual, expected_max));
+    const auto* metric = int64_column->GetSkipMetrics(0);
+    ASSERT_NE(metric, nullptr);
+    using NullState = index::FieldChunkMetrics::NullState;
+    EXPECT_EQ(metric->GetNullState(),
+              null_count == 0 ? NullState::NoNulls : NullState::SomeNulls);
+
     auto& config = SegcoreConfig::default_config();
     config.set_lazy_column_group_enabled(true);
     auto lazy_segment =
@@ -2839,6 +2874,10 @@ TEST_P(TestLazyManifest, LazyManifestDisabledKeepsEagerColumnGroup) {
     ASSERT_NE(lazy_column, nullptr);
     EXPECT_TRUE(lazy_column->IsLazy());
     EXPECT_FALSE(lazy_column->IsMaterialized());
+    auto first_query_skip = lazy_impl->GetFieldSkipMetrics(field_id);
+    ASSERT_TRUE(first_query_skip.HasMetrics());
+    EXPECT_FALSE(first_query_skip.CanSkipUnaryRange<int64_t>(
+        0, OpType::GreaterThan, expected_max));
     EXPECT_FALSE(IsLazyColumnForTest(int64_column));
 
     config.set_lazy_column_group_enabled(false);
@@ -2852,6 +2891,29 @@ TEST_P(TestLazyManifest, LazyManifestDisabledKeepsEagerColumnGroup) {
             fields.at("int64"))));
     EXPECT_FALSE(lazy_column->IsMaterialized());
     EXPECT_TRUE(lazy_column->IsLazy());
+
+    // Bind the first query's filter before Scan() materializes the column.
+    OpContext query_ctx;
+    auto scan_options = ColumnInterface::ScanOptions::ForData(
+        0, ColumnInterface::TargetType::Int64);
+    scan_options.prefetch = true;
+    scan_options.filter = std::make_shared<const milvus::detail::ColumnFilter>(
+        milvus::detail::ColumnFilter::MetricsSource::PreloadedStatistics,
+        std::move(first_query_skip)
+            .Bind(FieldSkipMetricsView::UnaryRange<int64_t>(OpType::GreaterThan,
+                                                            expected_max)),
+        /*skipped_validity_required=*/false);
+    auto cursor = lazy_column->Scan(&query_ctx, scan_options);
+    ASSERT_NE(cursor, nullptr);
+    ColumnInterface::ScanBatch batch;
+    ASSERT_TRUE(cursor->Next(2 * kRowsPerFile,
+                             ColumnInterface::ScanReadMode::DataAndValidity,
+                             &batch));
+    EXPECT_TRUE(lazy_column->IsMaterialized());
+    EXPECT_TRUE(batch.data_skipped);
+    EXPECT_EQ(batch.size, 2 * kRowsPerFile);
+    const int64_t first_row = 0;
+    EXPECT_FALSE(lazy_column->CellsLoaded(&first_row, 1));
 }
 
 class MilvusTableManifestLoadTest : public testing::Test {
@@ -4877,6 +4939,66 @@ TEST(SkipIndexPr51441, StorageV2OneSidedVarcharFooterStatsFailOpen) {
     EXPECT_EQ(result.count(), 1);
 
     (void)fs->DeleteDir(root);
+}
+
+TEST(SkipIndexPr51441, StorageV3OneSidedVarcharFooterStatsFailOpen) {
+    FieldId val_fid, pk_fid, payload_fid;
+    auto schema = MakeSkipMeasureSchema(val_fid, pk_fid, &payload_fid);
+    const auto path = UniqueManifestTestPath("v3_one_sided_varchar");
+    StorageV2TempDirGuard dir_guard(GetDefaultArrowFileSystem(), path);
+
+    constexpr int64_t rows = 2;
+    constexpr int64_t segment_id = 51699;
+    const auto loon_schema = schema->ConvertToLoonArrowSchema();
+    arrow::Int64Builder integers;
+    ASSERT_TRUE(integers.AppendValues(std::vector<int64_t>{0, 1}).ok());
+    arrow::StringBuilder payloads;
+    // Arrow omits the maximum because it exceeds the footer statistics cap.
+    ASSERT_TRUE(
+        payloads
+            .AppendValues(std::vector<std::string>{"", std::string(4097, 'z')})
+            .ok());
+    const auto integer_array = integers.Finish().ValueOrDie();
+    const auto payload_array = payloads.Finish().ValueOrDie();
+    std::vector<std::shared_ptr<arrow::Array>> arrays;
+    for (const auto& field : loon_schema->fields()) {
+        arrays.push_back(field->type()->id() == arrow::Type::STRING
+                             ? payload_array
+                             : integer_array);
+    }
+    auto batch = arrow::RecordBatch::Make(loon_schema, rows, std::move(arrays));
+    const auto version =
+        milvus::test::WriteRecordBatchesToV3(schema, path, {batch});
+
+    proto::segcore::SegmentLoadInfo info;
+    info.set_segmentid(segment_id);
+    info.set_collectionid(1);
+    info.set_partitionid(1);
+    info.set_num_of_rows(rows);
+    info.set_storageversion(STORAGE_V3);
+    info.set_manifest_path(
+        nlohmann::json({{"base_path", path}, {"ver", version}}).dump());
+    ChunkedSegmentSealedImpl segment(
+        schema, nullptr, SegcoreConfig::default_config(), segment_id);
+    segment.SetLoadInfo(std::move(info));
+    milvus::tracer::TraceContext trace_ctx;
+    segment.Load(trace_ctx, nullptr);
+
+    ASSERT_TRUE(segment.GetFieldSkipMetrics(val_fid).HasMetrics());
+    EXPECT_FALSE(
+        segment.GetFieldSkipMetrics(payload_fid)
+            .CanSkipUnaryRange<std::string>(0, OpType::GreaterThan, "a"));
+
+    proto::plan::GenericValue value;
+    value.set_string_val("a");
+    auto expr = std::make_shared<expr::UnaryRangeFilterExpr>(
+        expr::ColumnInfo(payload_fid, DataType::VARCHAR),
+        proto::plan::OpType::GreaterThan,
+        value);
+    auto plan =
+        std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID, expr);
+    auto result = query::ExecuteQueryExpr(plan, &segment, rows, MAX_TIMESTAMP);
+    EXPECT_EQ(result.count(), 1);
 }
 
 TEST(SkipIndexPr51441, PrunedCellsAreNotPrefetchedOrPinned) {
