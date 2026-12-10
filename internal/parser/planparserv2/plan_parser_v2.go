@@ -204,6 +204,7 @@ func parseExprTemplateInner(schema *typeutil.SchemaHelper, exprStr string, visit
 		}
 	}
 
+	predicate.expr = normalizeLogicalOperand(predicate.expr)
 	return predicate.expr, nil
 }
 
