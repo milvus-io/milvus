@@ -10,12 +10,12 @@ contracts. QueryView placement, SegmentMeta, Balancer, snapshot I/O and physical
 Segment GC have separate owners; the publication and retention interfaces
 between those owners are described below.
 
-User CreateSnapshot uses a separate durable
-[shard-capture protocol](../wal/snapshot.md). Its AckOnce captures the exact
-sealed bases and L0 resources while the WAL's suffix Flush barrier is held;
-the final callback assembles those immutable recipes. A sampled latest
-DataView or collection DataVersion cannot substitute for this ordered cut,
-and local DataVersions need not match between replication peers.
+Unfinished BARRIER broadcasts retain exact DataView references per business shard.
+CreateSnapshot pins a synchronous LoadableProjection, verifies base IDs, revisions
+and cursors against the metadata read that freezes active L0 IDs, and holds the
+reference through durable TOMBSTONE. Coordinator recovery re-pins before version
+GC starts. Unversioned bases require frozen file descriptions. The Mix fallback
+limitation is recorded in [Snapshot shard capture](../wal/snapshot.md).
 
 ## Model
 

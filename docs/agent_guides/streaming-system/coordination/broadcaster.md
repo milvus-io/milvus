@@ -288,3 +288,20 @@ Same-shard duplicates serialize outside the task mutex during business IO; ACK
 and Any remain one durable Task write. Recovery uses independent control/shard
 ACK goroutines rather than NodeScheduler workers or a TryAck retry API. Snapshot
 captures only data in AckOnce, then fills collection metadata in AckAll.
+
+## DataView anchor lifecycle
+
+Use `OptBuildBroadcastDataViewAnchor(collectionID)` with
+`OptBuildBroadcastAckBarrier()` to expose the reconciled local DataVersion to
+each business AckOnce. Read each shard's `AckDataVersion` from its AckAll result.
+The WAL carries the collection ID and each cluster chooses its own versions.
+
+CreateSnapshot checks the pinned bases against the SegmentMeta read that selects
+pre-cut L0 IDs. A mismatch returns ErrServiceNotReady and releases the tentative
+reference. The checkpoint atomically stores the version and capture Any. Pure
+V3 shards need only the L0 IDs in the capture. For unversioned bases the capture
+also names frozen file descriptions. Retry reuses successful preparations after
+uncertain KV writes. MixCoord re-pins checkpoints before DataCoord starts GC,
+and durable TOMBSTONE releases the references.
+
+See [Snapshot shard capture](../../../design-docs/design_docs/wal/snapshot.md).

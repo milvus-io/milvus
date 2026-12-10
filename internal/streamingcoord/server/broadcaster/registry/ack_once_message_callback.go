@@ -8,6 +8,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
 
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
@@ -22,7 +23,7 @@ type (
 	// separate so callers can wait for component registration without holding
 	// task-local locks.
 	ResolvedMessageAckOnceCallback     func(ctx context.Context, msg message.ImmutableMessage) error
-	ResolvedMessageAckOnceMetaCallback func(context.Context, message.ImmutableMessage) (*anypb.Any, error)
+	ResolvedMessageAckOnceMetaCallback func(context.Context, message.ImmutableMessage, *viewpb.DataVersion) (*anypb.Any, error)
 	messageInnerAckOnceCallback        = ResolvedMessageAckOnceMetaCallback
 )
 
@@ -53,8 +54,8 @@ func registerMessageAckOnceMetaCallback[H proto.Message, B proto.Message](callba
 	if future.Ready() {
 		return
 	} // Test registrations may repeat.
-	future.Set(func(ctx context.Context, msg message.ImmutableMessage) (*anypb.Any, error) {
-		result, err := callback(ctx, message.AckResult[H, B]{Message: message.MustAsSpecializedImmutableMessage[H, B](msg)})
+	future.Set(func(ctx context.Context, msg message.ImmutableMessage, version *viewpb.DataVersion) (*anypb.Any, error) {
+		result, err := callback(ctx, message.AckResult[H, B]{AckDataVersion: version, Message: message.MustAsSpecializedImmutableMessage[H, B](msg)})
 		if err != nil || result == nil {
 			return nil, err
 		}
@@ -102,7 +103,7 @@ func ResolveMessageAckOnceCallback(ctx context.Context, typ message.MessageTypeW
 		return nil, err
 	}
 	return func(ctx context.Context, msg message.ImmutableMessage) error {
-		_, err := callback(ctx, msg)
+		_, err := callback(ctx, msg, nil)
 		return err
 	}, nil
 }

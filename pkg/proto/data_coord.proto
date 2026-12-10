@@ -2219,6 +2219,7 @@ message SnapshotShardCapture {
   string source_cluster_id = 5;
   uint64 source_time_tick = 6;
   string metadata_path = 7;
+  repeated int64 l0_segment_ids = 8;
 }
 
 // StorageV2SegmentManifest maps a segment ID to its plain manifest object path.

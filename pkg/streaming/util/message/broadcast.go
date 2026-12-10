@@ -5,6 +5,7 @@ import (
 	"google.golang.org/protobuf/types/known/anypb"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -17,18 +18,20 @@ func newBroadcastHeaderFromProto(pb *messagespb.BroadcastHeader) *BroadcastHeade
 		rks.Insert(NewResourceKeyFromProto(key))
 	}
 	return &BroadcastHeader{
-		BroadcastID:  pb.GetBroadcastId(),
-		VChannels:    pb.GetVchannels(),
-		ResourceKeys: rks,
-		AckMode:      decodeBroadcastAckMode(pb),
+		DataViewCollectionID: pb.GetDataViewCollectionId(),
+		BroadcastID:          pb.GetBroadcastId(),
+		VChannels:            pb.GetVchannels(),
+		ResourceKeys:         rks,
+		AckMode:              decodeBroadcastAckMode(pb),
 	}
 }
 
 type BroadcastHeader struct {
-	BroadcastID  uint64
-	VChannels    []string
-	ResourceKeys typeutil.Set[ResourceKey]
-	AckMode      BroadcastAckMode
+	DataViewCollectionID int64
+	BroadcastID          uint64
+	VChannels            []string
+	ResourceKeys         typeutil.Set[ResourceKey]
+	AckMode              BroadcastAckMode
 }
 
 // BroadcastAckMode is the ordering strength carried by every broadcast copy.
@@ -68,7 +71,8 @@ type BroadcastResult[H proto.Message, B proto.Message] struct {
 
 // AckResult is the result of ack operation.
 type AckResult[H proto.Message, B proto.Message] struct {
-	Message SpecializedImmutableMessage[H, B]
+	AckDataVersion *viewpb.DataVersion
+	Message        SpecializedImmutableMessage[H, B]
 }
 
 // GetMaxTimeTick returns the max time tick of the broadcast result.
@@ -106,6 +110,7 @@ func (br *BroadcastResult[H, B]) GetVChannelsWithoutControlChannel() []string {
 
 // AppendResult is the result of append operation.
 type AppendResult struct {
+	AckDataVersion *viewpb.DataVersion
 	// AckOnceMeta is local coordinator metadata persisted with this ACK.
 	AckOnceMeta            *anypb.Any
 	MessageID              MessageID
