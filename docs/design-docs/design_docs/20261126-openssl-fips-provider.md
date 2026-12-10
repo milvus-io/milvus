@@ -55,6 +55,14 @@ Go TLS continues to follow the Go FIPS module.
 Libraries that override the OpenSSL context policy or bring their own TLS
 implementation require separate verification.
 
+## Text analyzers in FIPS builds
+
+With `MILVUS_FIPS_ENABLED=ON`, Tantivy rejects the `grpc` tokenizer before
+connecting to an HTTP or HTTPS endpoint, including when reopening an existing
+analyzer. Lindera loads an embedded dictionary or prebuilt files under
+`function.analyzer.local_resource_path/lindera`. If the dictionary is missing,
+analyzer creation returns an error without attempting a download.
+
 ## Validation
 
 Verify the module and its generated integrity configuration together.

@@ -98,8 +98,7 @@ ifdef TANTIVY_FEATURES
 	tantivy_features = ${TANTIVY_FEATURES}
 endif
 
-# FIPS: set TANTIVY_ANALYZER_REMOTE_TLS=OFF to compile rustls/ring
-# out of tantivy-binding (Lindera HTTPS fetch + gRPC tokenizer TLS).
+# FIPS builds always use offline analyzers; this option controls other builds.
 tantivy_analyzer_remote_tls = ON
 ifdef TANTIVY_ANALYZER_REMOTE_TLS
 	tantivy_analyzer_remote_tls = ${TANTIVY_ANALYZER_REMOTE_TLS}
