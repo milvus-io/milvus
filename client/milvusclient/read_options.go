@@ -890,9 +890,11 @@ func (opt *queryOption) WithLimit(limit int) *queryOption {
 	return opt
 }
 
-// WithOrderByFields sorts query results by scalar fields or a grouped count(*).
-// Each spec accepts an optional :asc or :desc suffix (default asc).
-// A grouped query ordered by count(*) can omit the limit to return every group.
+// WithOrderByFields sorts query results by scalar fields. Grouped queries can
+// also sort by aggregate expressions or their output aliases, such as
+// "avg(latency):desc" or "avg_ms:desc" for "avg(latency) AS avg_ms".
+// Directions default to ascending. Ordering by an aggregate allows an omitted
+// limit and does not require projecting the sort expression.
 func (opt *queryOption) WithOrderByFields(fields ...string) *queryOption {
 	if opt.queryParams == nil {
 		opt.queryParams = make(map[string]string)

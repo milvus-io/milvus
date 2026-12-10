@@ -458,7 +458,7 @@ type QueryReqV2 struct {
 	Filter         string   `json:"filter"`
 	Limit          int32    `json:"limit"`
 	Offset         int32    `json:"offset"`
-	// OrderByFields sorts query results by scalar fields or a grouped count(*).
+	// OrderByFields sorts by scalar fields, grouped aggregates, or their output aliases.
 	// Each item accepts an optional :asc or :desc suffix (default asc).
 	OrderByFields []string `json:"orderByFields"`
 	// GroupByFields groups query results by scalar fields; used together with

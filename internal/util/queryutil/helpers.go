@@ -23,6 +23,9 @@
 package queryutil
 
 import (
+	"cmp"
+	"math"
+
 	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/apache/arrow/go/v17/arrow/array"
 	"google.golang.org/protobuf/proto"
@@ -1937,6 +1940,22 @@ func getRowCount(result *internalpb.RetrieveResults) int {
 	return 0
 }
 
+// Match segcore's comparePrimitiveAsc: every NaN sorts after +Inf in
+// ascending order, and two NaNs tie. Merged aggregates can produce NaN
+// even with finite inputs (e.g. partial sums that overflow with opposite signs).
+func compareOrderedFloats(a, b float64) int {
+	if math.IsNaN(a) {
+		if math.IsNaN(b) {
+			return 0
+		}
+		return 1
+	}
+	if math.IsNaN(b) {
+		return -1
+	}
+	return cmp.Compare(a, b)
+}
+
 // compareValues compares two non-null values of the given data type
 // Returns -1 if a < b, 0 if equal, 1 if a > b
 func compareValues(a, b any, dataType schemapb.DataType) int {
@@ -1975,26 +1994,10 @@ func compareValues(a, b any, dataType schemapb.DataType) int {
 		return 0
 
 	case schemapb.DataType_Float:
-		va := a.(float32)
-		vb := b.(float32)
-		if va < vb {
-			return -1
-		}
-		if va > vb {
-			return 1
-		}
-		return 0
+		return compareOrderedFloats(float64(a.(float32)), float64(b.(float32)))
 
 	case schemapb.DataType_Double:
-		va := a.(float64)
-		vb := b.(float64)
-		if va < vb {
-			return -1
-		}
-		if va > vb {
-			return 1
-		}
-		return 0
+		return compareOrderedFloats(a.(float64), b.(float64))
 
 	case schemapb.DataType_String, schemapb.DataType_VarChar:
 		va := a.(string)

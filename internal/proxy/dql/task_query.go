@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -129,9 +128,9 @@ type QueryTask struct {
 	resolvedTimezoneStr  string
 	storageCost          segcore.StorageCost
 	aggregationFieldMap  *agg.AggregationFieldMap
-	// groupCountOrder is applied after all partial group counts have been merged.
-	groupCountOrder []*orderby.OrderByField
-	chMgr           channelmgr.ChannelsMgr
+	aggregateOrder       *groupedAggregateOrder
+	aggregateAliases     *groupAggregateAliases
+	chMgr                channelmgr.ChannelsMgr
 }
 
 // NewQueryTask constructs a query task. The retrieve request carries the
@@ -298,34 +297,6 @@ func translateGroupByFieldIds(groupByFieldNames []string, schema *schemapb.Colle
 		groupByFieldIds = append(groupByFieldIds, fieldSchema.GetFieldID())
 	}
 	return groupByFieldIds, nil
-}
-
-// groupOrderResultFields validates grouping sort keys and binds aggregate result
-// columns by their requested spelling, including COUNT(*) with SQL whitespace.
-func groupOrderResultFields(specs, groupByFields []string, hasAggregates bool) ([]*schemapb.FieldSchema, error) {
-	if len(specs) == 0 || (len(groupByFields) == 0 && !hasAggregates) {
-		return nil, nil
-	}
-
-	var resultFields []*schemapb.FieldSchema
-	for _, spec := range specs {
-		name, _, _ := strings.Cut(spec, ":")
-		name = strings.TrimSpace(name)
-		if isAgg, op, arg := agg.MatchAggregationExpression(name); isAgg {
-			if len(groupByFields) > 0 && op == "count" && arg == "*" {
-				resultFields = append(resultFields, &schemapb.FieldSchema{
-					FieldID: orderby.GroupCountStarID, Name: name, DataType: schemapb.DataType_Int64,
-				})
-				continue
-			}
-			return nil, merr.WrapErrParameterInvalidMsg("ORDER BY on aggregate expression '%s' is not supported here", name)
-		}
-		if !slices.Contains(groupByFields, name) {
-			return nil, merr.WrapErrParameterInvalidMsg(
-				"ORDER BY field '%s' is not valid: ORDER BY can only reference GROUP BY columns or grouped count(*)", name)
-		}
-	}
-	return resultFields, nil
 }
 
 // translateOrderByFields converts ORDER BY field specifications to planpb.OrderByField messages.
@@ -649,17 +620,18 @@ func (t *QueryTask) createPlanArgs(ctx context.Context, visitorArgs *planparserv
 		metrics.ProxyParseExpressionLatency.WithLabelValues(strconv.FormatInt(paramtable.GetNodeID(), 10), metrics.QueryLabel, metrics.SuccessLabel).Observe(float64(time.Since(start).Microseconds()) / 1000.0)
 	}
 	// parse output fields names
-	originalOuputFields := t.request.GetOutputFields()
-	t.translatedOutputFields, t.userOutputFields, t.userDynamicFields, t.userAggregates, _, err = translateOutputFields(t.request.GetOutputFields(), t.schema, false)
+	t.aggregateAliases, err = parseGroupAggregateAliases(t.request.GetOutputFields(), t.queryParams.groupByFields, schema.CollectionSchema)
+	if err != nil {
+		return err
+	}
+	outputFields := t.aggregateAliases.expressions(t.request.GetOutputFields())
+	t.translatedOutputFields, t.userOutputFields, t.userDynamicFields, t.userAggregates, _, err = translateOutputFields(outputFields, t.schema, false)
 	collectOutputFieldFeatures(t.userDynamicFields, t.translatedOutputFields, t.schema, t.featureSink())
 	collectQueryAggregationFeatures(t.userAggregates, t.featureSink())
 	if err != nil {
 		return err
 	}
 
-	// parse aggregates
-	t.plan.GetQuery().Aggregates = agg.AggregatesToPB(t.userAggregates)
-	t.Aggregates = t.plan.GetQuery().GetAggregates()
 	// parse group by field ids
 	groupByFieldsIDs, err := translateGroupByFieldIds(t.queryParams.groupByFields, t.schema.CollectionSchema)
 	if err != nil {
@@ -668,37 +640,35 @@ func (t *QueryTask) createPlanArgs(ctx context.Context, visitorArgs *planparserv
 	t.plan.GetQuery().GroupByFieldIds = groupByFieldsIDs
 	t.GroupByFieldIds = groupByFieldsIDs
 
-	resultFields, err := groupOrderResultFields(t.queryParams.orderByFields, t.queryParams.groupByFields, len(t.userAggregates) > 0)
+	orderSpecs := t.aggregateAliases.orderBy(t.queryParams.orderByFields)
+	t.aggregateOrder, err = planGroupedAggregateOrder(orderSpecs, outputFields, t.queryParams.groupByFields,
+		groupByFieldsIDs, len(t.userAggregates) != 0, schema)
 	if err != nil {
 		return err
 	}
-	if len(resultFields) > 0 {
-		// A group can win globally without being in any shard's local top K.
-		// Send an unordered, unlimited GROUP BY request to every shard and
-		// keep ordering and pagination exclusively in the final Proxy pipeline.
-		parsed, err := orderby.ParseOrderByFields(t.queryParams.orderByFields, schema.CollectionSchema, resultFields...)
-		if err != nil {
-			return err
-		}
-		t.groupCountOrder, err = orderby.AppendGroupByTieBreakers(parsed, groupByFieldsIDs, schema.CollectionSchema)
-		if err != nil {
-			return err
-		}
-		if !t.hasCountStar() {
-			// Keep this hidden sort input after all projected aggregates so the
-			// existing output map continues to describe the user's projection.
-			t.Aggregates = append(t.Aggregates, &planpb.Aggregate{Op: planpb.AggregateOp_count, FieldId: 0})
-			t.plan.GetQuery().Aggregates = t.Aggregates
-		}
-		t.Limit = typeutil.Unlimited
+	aggregates := t.userAggregates
+	if t.aggregateOrder != nil {
+		// Final aggregate values can change order when shards are merged.
+		// No segment or intermediate reducer may apply the client ordering or limit.
 		t.OrderByFields = nil
+		t.Limit = typeutil.Unlimited
+		hidden := t.aggregateOrder.fields[len(outputFields):]
+		if len(hidden) > 0 {
+			_, _, _, hiddenAggregates, _, err := translateOutputFields(hidden, schema, false)
+			if err != nil {
+				return err
+			}
+			aggregates = append(aggregates, hiddenAggregates...)
+		}
+		outputFields = t.aggregateOrder.fields
 	} else {
-		t.groupCountOrder = nil
-		t.OrderByFields, err = translateOrderByFields(t.queryParams.orderByFields, groupByFieldsIDs, schema.CollectionSchema)
+		t.OrderByFields, err = translateOrderByFields(orderSpecs, groupByFieldsIDs, schema.CollectionSchema)
 		if err != nil {
 			return err
 		}
 	}
+	t.Aggregates = agg.AggregatesToPB(aggregates)
+	t.plan.GetQuery().Aggregates = t.Aggregates
 	t.plan.GetQuery().OrderByFields = t.OrderByFields
 
 	hasAgg := len(t.GroupByFieldIds) > 0 || len(t.Aggregates) > 0
@@ -707,7 +677,7 @@ func (t *QueryTask) createPlanArgs(ctx context.Context, visitorArgs *planparserv
 		emptyOutputFields := make([]UniqueID, 0)
 		t.OutputFieldsId = emptyOutputFields
 		t.plan.OutputFieldIds = emptyOutputFields
-		aggFieldMap, err := agg.NewAggregationFieldMap(originalOuputFields, t.queryParams.groupByFields, t.userAggregates)
+		aggFieldMap, err := agg.NewAggregationFieldMap(outputFields, t.queryParams.groupByFields, aggregates)
 		if err != nil {
 			return merr.WrapErrParameterInvalidMsg(err.Error())
 		}
@@ -911,7 +881,7 @@ func (t *QueryTask) PreExecute(ctx context.Context) error {
 		return err
 	}
 	// Segment ORDER BY materializes matching rows in its sort buffer. The
-	// grouped count order runs solely on the final Proxy aggregate rows.
+	// grouped aggregate order runs solely on the final Proxy aggregate rows.
 	if len(t.OrderByFields) > 0 && queryParams.limit == typeutil.Unlimited {
 		return merr.WrapErrParameterInvalidMsg("ORDER BY requires explicit limit")
 	}
@@ -1219,6 +1189,20 @@ func (t *QueryTask) executeByQueryView(ctx context.Context) error {
 	return QueryViewLoadError(ctx, t.node, t.GetCollectionID(), t.GetPartitionIDs(), lastErr)
 }
 
+func (t *QueryTask) resultPipeline() (*QueryPipeline, error) {
+	outputIDs := filterSystemFields(t.GetOutputFieldsId())
+	if t.aggregateOrder != nil {
+		return t.aggregateOrder.pipeline(t.schema.CollectionSchema, t.GetGroupByFieldIds(), t.GetAggregates(),
+			t.aggregationFieldMap, t.queryParams.limit, t.queryParams.offset), nil
+	}
+	order, err := orderby.ConvertFromPlanOrderByFields(t.OrderByFields, t.schema.CollectionSchema)
+	if err != nil {
+		return nil, err
+	}
+	return NewQueryPipeline(t.schema.CollectionSchema, t.queryParams.limit, t.queryParams.offset, t.queryParams.reduceType,
+		order, t.GetGroupByFieldIds(), t.GetAggregates(), t.aggregationFieldMap, outputIDs)
+}
+
 func (t *QueryTask) PostExecute(ctx context.Context) error {
 	tr := timerecord.NewTimeRecorder("queryTask PostExecute")
 	defer func() {
@@ -1261,15 +1245,6 @@ func (t *QueryTask) PostExecute(ctx context.Context) error {
 	metrics.ProxyDecodeResultLatency.WithLabelValues(strconv.FormatInt(paramtable.GetNodeID(), 10), t.getQueryLabel()).Observe(0.0)
 	tr.CtxRecord(ctx, "reduceResultStart")
 
-	orderByFields := t.groupCountOrder
-	if len(t.OrderByFields) > 0 {
-		orderByFields, err = orderby.ConvertFromPlanOrderByFields(t.OrderByFields, t.schema.CollectionSchema)
-		if err != nil {
-			log.Warn(ctx, "fail to convert order by fields", mlog.Err(err))
-			return err
-		}
-	}
-
 	primaryFieldSchema, err := t.schema.GetPkField()
 	if err != nil {
 		log.Warn(ctx, "failed to get primary field schema", mlog.Err(err))
@@ -1280,17 +1255,7 @@ func (t *QueryTask) PostExecute(ctx context.Context) error {
 	// final order (finishMaterialize); the plain pipeline's pk reduce passes a
 	// single result through untouched, so only complement_fields and the
 	// steps below act on it -- no cross-shard reduce runs.
-	pipeline, err := NewQueryPipeline(
-		t.schema.CollectionSchema,
-		t.queryParams.limit,
-		t.queryParams.offset,
-		t.queryParams.reduceType,
-		orderByFields,
-		t.GetGroupByFieldIds(),
-		t.GetAggregates(),
-		t.aggregationFieldMap,
-		filterSystemFields(t.GetOutputFieldsId()),
-	)
+	pipeline, err := t.resultPipeline()
 	if err != nil {
 		log.Warn(ctx, "fail to create query pipeline", mlog.Err(err))
 		return err
@@ -1301,10 +1266,12 @@ func (t *QueryTask) PostExecute(ctx context.Context) error {
 		return err
 	}
 
-	if len(t.groupCountOrder) > 0 {
+	if t.aggregateOrder != nil {
 		// Only the projected, paginated rows count towards the client output
 		// quota. Both transports can carry additional partial aggregate columns.
-		fields := t.result.GetFieldsData()
+		clear(t.result.FieldsData[t.aggregateOrder.visible:])
+		t.result.FieldsData = t.result.FieldsData[:t.aggregateOrder.visible]
+		fields := t.result.FieldsData
 		calculator := queryutil.NewOrderedRowSizeCalculator(fields, nil, nil)
 		maxSize := paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64()
 		var size int64
@@ -1328,6 +1295,7 @@ func (t *QueryTask) PostExecute(ctx context.Context) error {
 		}
 	}
 	t.result.OutputFields = t.userOutputFields
+	t.aggregateAliases.renameOutput(t.result)
 	if !t.reQuery {
 		reconstructStructFieldDataForQuery(t.result, t.schema.CollectionSchema)
 	}
@@ -1379,7 +1347,7 @@ func (t *QueryTask) formatTimeFields(ctx context.Context) error {
 }
 
 func (t *QueryTask) receiveQueryResults(stream queryreducestream.ReduceStream) ([]*internalpb.RetrieveResults, error) {
-	if len(t.groupCountOrder) == 0 {
+	if t.aggregateOrder == nil {
 		result, err := t.consumeQueryResultStream(stream)
 		if err != nil {
 			return nil, err

@@ -923,6 +923,37 @@ func TestQueryTask_all(t *testing.T) {
 			require.Equal(t, []int64{30}, task.result.GetFieldsData()[0].GetScalars().GetLongData().GetData())
 			require.Equal(t, []int64{10}, task.result.GetFieldsData()[1].GetScalars().GetLongData().GetData())
 		})
+
+		t.Run("order by finalized average across workers", func(t *testing.T) {
+			metric := "avg(" + testInt64Field + ")"
+			task := makeTask(expr, []string{testInt32Field, metric}, 1, testInt32Field)
+			task.request.QueryParams = append(task.request.QueryParams, &commonpb.KeyValuePair{
+				Key: OrderByFieldsKey, Value: metric + ":desc",
+			})
+			require.NoError(t, task.PreExecute(ctx))
+			// Group 1 has keys 6..14 on one worker and 100 on the other.
+			// Its sum (190) and its mean of worker averages (55) both exceed
+			// group 2's values, but its global average is only 19.
+			groupID := task.GetGroupByFieldIds()[0]
+			valueID := task.GetAggregates()[0].GetFieldId()
+			task.resultBuf = typeutil.NewConcurrentSet[*internalpb.RetrieveResults]()
+			for _, partial := range []struct{ sum, count []int64 }{
+				{[]int64{90, 19}, []int64{9, 1}},
+				{[]int64{100, 21}, []int64{1, 1}},
+			} {
+				groups := testutils.NewInt32FieldDataWithValue(testInt32Field, []int32{1, 2})
+				groups.FieldId = groupID
+				task.resultBuf.Insert(&internalpb.RetrieveResults{FieldsData: []*schemapb.FieldData{
+					groups,
+					makeTestInt64Field(valueID, "sum", partial.sum),
+					makeTestInt64Field(valueID, "count", partial.count),
+				}})
+			}
+			require.NoError(t, task.PostExecute(ctx))
+			require.Len(t, task.result.GetFieldsData(), 2)
+			require.Equal(t, []int32{2}, task.result.GetFieldsData()[0].GetScalars().GetIntData().GetData())
+			require.Equal(t, []float64{20}, task.result.GetFieldsData()[1].GetScalars().GetDoubleData().GetData())
+		})
 	})
 
 	t.Run("test order by without limit", func(t *testing.T) {

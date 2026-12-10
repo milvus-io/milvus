@@ -300,37 +300,97 @@ class TestQueryAggregation(TestBase):
         [
             (["count(*):desc"], {"limit": 1}, [("category_0", 3)]),
             (
-                ["count(*):asc"], {},
+                ["count(*):asc"],
+                {},
                 [("category_2", 2), ("category_3", 2), ("category_4", 2), ("category_0", 3), ("category_1", 3)],
             ),
             (
-                ["count(*):desc", "category:desc"], {"limit": 2, "offset": 1},
+                ["count(*):desc", "category:desc"],
+                {"limit": 2, "offset": 1},
                 [("category_0", 3), ("category_4", 2)],
             ),
         ],
     )
     def test_query_group_by_order_by_count(self, order, pagination, expected):
-        rows = self._query({
-            "collectionName": self.collection_name,
-            "filter": "id < 12",
-            "outputFields": ["category", "count(*)"],
-            "groupByFields": ["category"],
-            "orderByFields": order,
-            **pagination,
-        })
+        rows = self._query(
+            {
+                "collectionName": self.collection_name,
+                "filter": "id < 12",
+                "outputFields": ["category", "count(*)"],
+                "groupByFields": ["category"],
+                "orderByFields": order,
+                **pagination,
+            }
+        )
         assert [(row["category"], row["count(*)"]) for row in rows] == expected
 
     @pytest.mark.tags(CaseLabel.L1)
     def test_query_group_by_hidden_count(self):
-        rows = self._query({
-            "collectionName": self.collection_name,
-            "filter": "id < 12",
-            "outputFields": ["category"],
-            "groupByFields": ["category"],
-            "orderByFields": ["count(*):asc"],
-            "limit": 2,
-        })
+        rows = self._query(
+            {
+                "collectionName": self.collection_name,
+                "filter": "id < 12",
+                "outputFields": ["category"],
+                "groupByFields": ["category"],
+                "orderByFields": ["count(*):asc"],
+                "limit": 2,
+            }
+        )
         assert rows == [{"category": "category_2"}, {"category": "category_3"}]
+
+    @pytest.mark.tags(CaseLabel.L0)
+    def test_query_order_by_aliased_nullable_count(self):
+        rows = self._query(
+            {
+                "collectionName": self.collection_name,
+                "filter": "id < 12",
+                "groupByFields": ["category"],
+                "outputFields": ["category", "count(*) AS events", "count(nullable_value) AS present"],
+                "orderByFields": ["present:asc", "events:desc", "category:desc"],
+                "offset": 1,
+                "limit": 3,
+            }
+        )
+        assert rows == [
+            {"category": "category_3", "events": 2, "present": 1},
+            {"category": "category_0", "events": 3, "present": 2},
+            {"category": "category_2", "events": 2, "present": 2},
+        ]
+
+    @pytest.mark.tags(CaseLabel.L1)
+    @pytest.mark.parametrize(
+        "null_order, expected_categories",
+        [
+            ("nulls_first", [4, 3, 1, 2, 0]),
+            ("nulls_last", [1, 2, 0, 4, 3]),
+        ],
+    )
+    def test_query_order_by_hidden_sample_variance(self, null_order, expected_categories):
+        # Categories 3 and 4 each have just one non-NULL value, so their sample variance is NULL.
+        rows = self._query(
+            {
+                "collectionName": self.collection_name,
+                "filter": "id < 12",
+                "groupByFields": ["category"],
+                "outputFields": ["category"],
+                "orderByFields": [f"var_samp(nullable_value):desc:{null_order}", "category:desc"],
+            }
+        )
+        assert rows == [{"category": f"category_{i}"} for i in expected_categories]
+
+    @pytest.mark.tags(CaseLabel.L1)
+    def test_query_order_by_unsupported_count_distinct(self):
+        rsp = self.vector_client.vector_query(
+            {
+                "collectionName": self.collection_name,
+                "filter": "id < 12",
+                "groupByFields": ["category"],
+                "outputFields": ["category"],
+                "orderByFields": ["count(distinct nullable_value):desc"],
+                "limit": 2,
+            }
+        )
+        assert rsp["code"] == 1100, rsp
 
     @pytest.mark.tags(CaseLabel.L1)
     def test_query_global_count_star_keeps_legacy_limit_behavior(self):

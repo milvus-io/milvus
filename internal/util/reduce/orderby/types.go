@@ -27,10 +27,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-// GroupCountStarID identifies the grouped COUNT(*) result column in the final
-// Proxy sort. It is not a stored field and must never be sent to a segment.
-const GroupCountStarID int64 = -1
-
 // OrderByField defines a single sort key for ORDER BY operations.
 // This is the shared type used across proxy, delegator, and querynode levels.
 type OrderByField struct {
@@ -173,7 +169,10 @@ func ParseOrderByFields(orderByStrs []string, schema *schemapb.CollectionSchema,
 		}
 
 		// Validate field type is sortable
-		if !IsSortableType(fieldSchema.DataType) {
+		// Finalized aggregate sorts run in the Proxy; its comparator also
+		// supports timestamps for min/max results and timestamp group keys.
+		proxyTimestamp := len(resultFields) > 0 && fieldSchema.DataType == schemapb.DataType_Timestamptz
+		if !IsSortableType(fieldSchema.DataType) && !proxyTimestamp {
 			return nil, merr.WrapErrParameterInvalidMsg("order_by field '%s' has type %s which is not sortable",
 				fieldName, fieldSchema.DataType.String())
 		}
