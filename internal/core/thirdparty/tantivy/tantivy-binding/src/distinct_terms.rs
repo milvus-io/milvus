@@ -21,8 +21,9 @@
 
 use std::collections::HashSet;
 
+use tantivy::error::DataCorruption;
 use tantivy::schema::{FieldType, IndexRecordOption};
-use tantivy::SegmentReader;
+use tantivy::{SegmentReader, TantivyError};
 
 use crate::error::{Result, TantivyBindingError};
 use crate::index_reader::IndexReaderWrapper;
@@ -41,7 +42,7 @@ pub struct EffectiveRowSet<'a> {
 impl<'a> EffectiveRowSet<'a> {
     pub fn new(words: &'a [u64], num_rows: usize) -> Result<Self> {
         if (words.len() as u128) * 64 < num_rows as u128 {
-            return Err(TantivyBindingError::InternalError(format!(
+            return Err(TantivyBindingError::InvalidArgument(format!(
                 "effective row set has {} words, which cannot cover {} rows",
                 words.len(),
                 num_rows
@@ -86,12 +87,12 @@ impl IndexReaderWrapper {
         match schema.get_field_entry(self.field).field_type() {
             FieldType::Str(options) => match options.get_indexing_options() {
                 Some(indexing) if indexing.tokenizer() == "raw" => Ok(()),
-                _ => Err(TantivyBindingError::InternalError(format!(
+                _ => Err(TantivyBindingError::InvalidArgument(format!(
                     "distinct keyword terms requires an untokenized keyword field; `{}` is tokenized or not indexed",
                     self.field_name
                 ))),
             },
-            other => Err(TantivyBindingError::InternalError(format!(
+            other => Err(TantivyBindingError::InvalidArgument(format!(
                 "distinct keyword terms requires a keyword field; `{}` has type {:?}",
                 self.field_name,
                 other.value_type()
@@ -105,7 +106,7 @@ impl IndexReaderWrapper {
     /// instead of returning wrong rows (same assumption as `search`).
     fn ensure_row_offset_mapping(&self, num_segments: usize) -> Result<()> {
         if self.id_field.is_none() && !self.user_specified_doc_id && num_segments > 1 {
-            return Err(TantivyBindingError::InternalError(format!(
+            return Err(TantivyBindingError::InvalidArgument(format!(
                 "distinct keyword terms on `{}`: index has {} segments but neither a doc_id field nor user-specified doc ids, so segment-local doc ids cannot be mapped to row offsets",
                 self.field_name, num_segments
             )));
@@ -132,9 +133,14 @@ impl IndexReaderWrapper {
         let mut values = found
             .into_iter()
             .map(|bytes| {
+                // Keyword terms are written from UTF-8 strings, so invalid
+                // bytes mean the persisted index is corrupt.
                 String::from_utf8(bytes).map_err(|e| {
-                    TantivyBindingError::InternalError(format!(
-                        "keyword term is not valid UTF-8: {e}"
+                    TantivyBindingError::TantivyError(TantivyError::DataCorruption(
+                        DataCorruption::comment_only(format!(
+                            "keyword term of `{}` is not valid UTF-8: {e}",
+                            self.field_name
+                        )),
                     ))
                 })
             })
@@ -147,6 +153,14 @@ impl IndexReaderWrapper {
     /// so callers can union results from several readers themselves. Rejects
     /// fields that are not untokenized keywords, since tokenized terms are not
     /// whole field values.
+    ///
+    /// `rows` and the row-offset check apply to this reader only. A caller
+    /// that unions several readers into one `found` set must make sure their
+    /// rows share one row-offset space (for example a `doc_id` fast field or
+    /// user-specified doc ids that are globally unique). Two legacy
+    /// single-segment readers each pass the check here, yet both number their
+    /// rows from 0, so `rows` would select colliding rows. That cross-reader
+    /// case cannot be detected from a single reader.
     pub(crate) fn collect_segment_distinct_terms(
         &self,
         segment_reader: &SegmentReader,
@@ -234,6 +248,7 @@ mod tests {
 
     use super::{DistinctKeywordTerms, DistinctTermsStats, EffectiveRowSet};
     use crate::data_type::TantivyDataType;
+    use crate::error::TantivyBindingErrorCode;
     use crate::index_reader::IndexReaderWrapper;
     use crate::index_writer::IndexWriterWrapper;
     use crate::util::set_bitset;
@@ -455,6 +470,62 @@ mod tests {
     }
 
     #[test]
+    fn finds_value_whose_first_visible_posting_is_in_a_later_block() {
+        // Postings are read in blocks of 128 docs. "x" has 300 postings
+        // (rows 0..300) and only row 250, in the second block, is visible.
+        // "y" has 10 postings, none visible.
+        let dir = tempfile::tempdir().unwrap();
+        let mut batch: Vec<String> = vec!["x".into(); 300];
+        batch.extend(std::iter::repeat("y".to_string()).take(10));
+        let (reader, fixture) = build_milvus_keyword_index(dir.path(), false, &[batch]);
+        let words = bitmap(fixture.len(), |row| row == 250);
+        let set = EffectiveRowSet::new(&words, fixture.len()).unwrap();
+
+        let DistinctKeywordTerms { values, stats } = reader.distinct_keyword_terms(&set).unwrap();
+        assert_eq!(values, vec!["x".to_string()]);
+        assert_eq!(values, scan_oracle(&fixture, &set));
+        assert_eq!(stats.terms_checked, 2);
+        // "x" walks past the whole first block and stops at row 250;
+        // "y" is read to the end.
+        assert_eq!(stats.docs_checked, 251 + 10);
+
+        // Same shape, but the first block is dead (Tantivy-deleted) instead
+        // of outside the row set: every row is in the row set.
+        let mut builder = Schema::builder();
+        let kw = builder.add_text_field(
+            "kw",
+            TextOptions::default().set_indexing_options(
+                TextFieldIndexing::default()
+                    .set_tokenizer("raw")
+                    .set_fieldnorms(false)
+                    .set_index_option(IndexRecordOption::Basic),
+            ),
+        );
+        let doc_id = builder.add_i64_field("doc_id", FAST);
+        let pk = builder.add_i64_field("pk", INDEXED);
+        let index = Index::create_in_ram(builder.build());
+        let mut writer = index.writer_with_num_threads(1, MIN_MEMORY_BUDGET).unwrap();
+        writer.set_merge_policy(Box::new(NoMergePolicy));
+        for row in 0..300i64 {
+            writer
+                .add_document(doc!(kw => "x", doc_id => row, pk => row))
+                .unwrap();
+        }
+        writer.commit().unwrap();
+        for row in 0..200i64 {
+            writer.delete_term(Term::from_field_i64(pk, row));
+        }
+        writer.commit().unwrap();
+        let reader = IndexReaderWrapper::from_index(Arc::new(index), set_bitset).unwrap();
+        reader.reload().unwrap();
+        let words = bitmap(300, |_| true);
+        let set = EffectiveRowSet::new(&words, 300).unwrap();
+        let DistinctKeywordTerms { values, stats } = reader.distinct_keyword_terms(&set).unwrap();
+        assert_eq!(values, vec!["x".to_string()]);
+        assert_eq!(stats.docs_checked, 201);
+    }
+
+    #[test]
     fn handles_empty_and_unicode_values() {
         let dir = tempfile::tempdir().unwrap();
         let batch: Vec<String> = vec!["".into(), "向量".into(), "café".into(), "".into()];
@@ -477,7 +548,8 @@ mod tests {
         let reader = IndexReaderWrapper::from_index(Arc::new(index), set_bitset).unwrap();
         let words = [u64::MAX];
         let set = EffectiveRowSet::new(&words, 1).unwrap();
-        assert!(reader.distinct_keyword_terms(&set).is_err());
+        let err = reader.distinct_keyword_terms(&set).unwrap_err();
+        assert_eq!(err.code(), TantivyBindingErrorCode::InvalidArgument);
 
         let mut builder = Schema::builder();
         let number = builder.add_i64_field("number", INDEXED);
@@ -486,7 +558,8 @@ mod tests {
         writer.add_document(doc!(number => 1i64)).unwrap();
         writer.commit().unwrap();
         let reader = IndexReaderWrapper::from_index(Arc::new(index), set_bitset).unwrap();
-        assert!(reader.distinct_keyword_terms(&set).is_err());
+        let err = reader.distinct_keyword_terms(&set).unwrap_err();
+        assert_eq!(err.code(), TantivyBindingErrorCode::InvalidArgument);
     }
 
     #[test]
@@ -512,6 +585,7 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.to_string().contains("untokenized keyword"), "{err}");
+        assert_eq!(err.code(), TantivyBindingErrorCode::InvalidArgument);
         // Nothing was walked, so no tokens leak out as values.
         assert!(found.is_empty());
         assert_eq!(stats, DistinctTermsStats::default());
@@ -581,6 +655,7 @@ mod tests {
         let set = EffectiveRowSet::new(&words, 2).unwrap();
         let err = reader.distinct_keyword_terms(&set).unwrap_err();
         assert!(err.to_string().contains("2 segments"), "{err}");
+        assert_eq!(err.code(), TantivyBindingErrorCode::InvalidArgument);
 
         let mut found = HashSet::new();
         let mut stats = DistinctTermsStats::default();
@@ -607,7 +682,8 @@ mod tests {
 
     #[test]
     fn effective_row_set_bounds() {
-        assert!(EffectiveRowSet::new(&[0], 65).is_err());
+        let err = EffectiveRowSet::new(&[0], 65).unwrap_err();
+        assert_eq!(err.code(), TantivyBindingErrorCode::InvalidArgument);
         let words = [u64::MAX, 1];
         let set = EffectiveRowSet::new(&words, 65).unwrap();
         assert!(set.contains(0) && set.contains(63) && set.contains(64));
