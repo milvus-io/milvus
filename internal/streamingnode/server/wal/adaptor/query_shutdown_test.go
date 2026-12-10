@@ -161,11 +161,11 @@ func testWALCloseWakesRecoveryWaiters(t *testing.T, replicated bool) {
 
 		entered := make(chan struct{})
 		var enterOnce sync.Once
-		var orig func(*snview.SNQueryViewHandler, context.Context, qviews.ShardID, *int32, snview.PlanningOptions) (*snview.QueryViewLease, error)
-		mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForPlanning).Origin(&orig).To(
-			func(h *snview.SNQueryViewHandler, ctx context.Context, shardID qviews.ShardID, schema *int32, opts snview.PlanningOptions) (*snview.QueryViewLease, error) {
+		var orig func(*snview.SNQueryViewHandler, context.Context, string, *int32, snview.PlanningOptions, *qviews.QueryRoutingExclusions, map[int64]struct{}) (*snview.QueryViewLease, error)
+		mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForRouting).Origin(&orig).To(
+			func(h *snview.SNQueryViewHandler, ctx context.Context, vc string, schema *int32, opts snview.PlanningOptions, exclusions *qviews.QueryRoutingExclusions, skipped map[int64]struct{}) (*snview.QueryViewLease, error) {
 				enterOnce.Do(func() { close(entered) })
-				lease, err := orig(h, ctx, shardID, schema, opts)
+				lease, err := orig(h, ctx, vc, schema, opts, exclusions, skipped)
 				acquireExited.Store(true)
 				return lease, err
 			},
@@ -176,14 +176,14 @@ func testWALCloseWakesRecoveryWaiters(t *testing.T, replicated bool) {
 		planErr := make(chan error, 1)
 		go func() {
 			_, err := w.GetQueryPlan(ctx, &viewpb.GetQueryPlanRequest{
-				ShardId: qviews.NewShardIDFromQVMeta(recovered.GetMeta()).IntoProto(),
-				Mvcc:    &viewpb.GetQueryPlanRequest_QueryPlanMvcc{QueryPlanMvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 1}},
-				Request: &viewpb.GetQueryPlanRequest_LegacyRetrieveRequest{LegacyRetrieveRequest: &internalpb.RetrieveRequest{CollectionID: 1}},
+				Vchannel: recovered.GetMeta().GetVchannel(),
+				Mvcc:     &viewpb.GetQueryPlanRequest_QueryPlanMvcc{QueryPlanMvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 1}},
+				Request:  &viewpb.GetQueryPlanRequest_LegacyRetrieveRequest{LegacyRetrieveRequest: &internalpb.RetrieveRequest{CollectionID: 1}},
 			})
 			planErr <- err
 		}()
 		waitFenceTestSignal(t, entered)
-		// Let AcquireUpViewAtSchema park on the shard recovery channel.
+		// Let AcquireUpViewForRouting park on the shard recovery channel.
 		time.Sleep(20 * time.Millisecond)
 
 		start := time.Now()
@@ -256,11 +256,11 @@ func TestWALCloseArmsForceCancelBeforeWaitingForShardLocks(t *testing.T) {
 
 		entered := make(chan struct{})
 		var enterOnce sync.Once
-		var orig func(*snview.SNQueryViewHandler, context.Context, qviews.ShardID, *int32, snview.PlanningOptions) (*snview.QueryViewLease, error)
-		mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForPlanning).Origin(&orig).To(
-			func(h *snview.SNQueryViewHandler, ctx context.Context, shardID qviews.ShardID, schema *int32, opts snview.PlanningOptions) (*snview.QueryViewLease, error) {
+		var orig func(*snview.SNQueryViewHandler, context.Context, string, *int32, snview.PlanningOptions, *qviews.QueryRoutingExclusions, map[int64]struct{}) (*snview.QueryViewLease, error)
+		mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForRouting).Origin(&orig).To(
+			func(h *snview.SNQueryViewHandler, ctx context.Context, vc string, schema *int32, opts snview.PlanningOptions, exclusions *qviews.QueryRoutingExclusions, skipped map[int64]struct{}) (*snview.QueryViewLease, error) {
 				enterOnce.Do(func() { close(entered) })
-				return orig(h, ctx, shardID, schema, opts)
+				return orig(h, ctx, vc, schema, opts, exclusions, skipped)
 			},
 		).Build()
 
@@ -269,9 +269,9 @@ func TestWALCloseArmsForceCancelBeforeWaitingForShardLocks(t *testing.T) {
 		planErr := make(chan error, 1)
 		go func() {
 			_, err := w.GetQueryPlan(ctx, &viewpb.GetQueryPlanRequest{
-				ShardId: qviews.NewShardIDFromQVMeta(recovered.GetMeta()).IntoProto(),
-				Mvcc:    &viewpb.GetQueryPlanRequest_QueryPlanMvcc{QueryPlanMvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 1}},
-				Request: &viewpb.GetQueryPlanRequest_LegacyRetrieveRequest{LegacyRetrieveRequest: &internalpb.RetrieveRequest{CollectionID: 1}},
+				Vchannel: recovered.GetMeta().GetVchannel(),
+				Mvcc:     &viewpb.GetQueryPlanRequest_QueryPlanMvcc{QueryPlanMvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 1}},
+				Request:  &viewpb.GetQueryPlanRequest_LegacyRetrieveRequest{LegacyRetrieveRequest: &internalpb.RetrieveRequest{CollectionID: 1}},
 			})
 			planErr <- err
 		}()

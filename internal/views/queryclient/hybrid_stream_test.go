@@ -31,7 +31,6 @@ func hybridStreamRequest() *internalpb.SearchRequest {
 }
 
 func TestHybridStreamsShareOptimizedShardPlan(t *testing.T) {
-	setupTestReplicaRouting(t)
 	for _, skipped := range []bool{false, true} {
 		t.Run(map[bool]string{false: "both", true: "skipped"}[skipped], func(t *testing.T) {
 			request := hybridStreamRequest()
@@ -89,7 +88,6 @@ func TestHybridStreamsShareOptimizedShardPlan(t *testing.T) {
 }
 
 func TestHybridStreamSetupFailureClosesEarlierSubSearches(t *testing.T) {
-	setupTestReplicaRouting(t)
 	request := hybridStreamRequest()
 	shard := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
 	plan := legacySearchPlan(shard, qviews.NewQueryNode(11))
@@ -109,7 +107,6 @@ func TestHybridStreamSetupFailureClosesEarlierSubSearches(t *testing.T) {
 }
 
 func TestLegacyHybridClosingOneStreamKeepsSiblingAlive(t *testing.T) {
-	setupTestReplicaRouting(t)
 	request := hybridStreamRequest()
 	shard := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
 	plan := legacySearchPlan(shard, qviews.NewQueryNode(11))
@@ -139,7 +136,6 @@ func TestLegacyHybridClosingOneStreamKeepsSiblingAlive(t *testing.T) {
 }
 
 func TestHybridStreamsPreserveElementAndEmbeddingListRequests(t *testing.T) {
-	setupTestReplicaRouting(t)
 	request := hybridStreamRequest()
 	for index, kind := range []commonpb.PlaceholderType{commonpb.PlaceholderType_FloatVector, commonpb.PlaceholderType_EmbListFloatVector} {
 		var err error
@@ -169,7 +165,6 @@ func TestHybridStreamsPreserveElementAndEmbeddingListRequests(t *testing.T) {
 }
 
 func TestSearchStreamsPreserveRangeAndIterativeFilterPlans(t *testing.T) {
-	setupTestReplicaRouting(t)
 	for _, hybrid := range []bool{false, true} {
 		t.Run(map[bool]string{false: "ordinary", true: "hybrid"}[hybrid], func(t *testing.T) {
 			request := hybridStreamRequest()
@@ -212,7 +207,6 @@ func TestSearchStreamsPreserveRangeAndIterativeFilterPlans(t *testing.T) {
 }
 
 func TestLegacyHybridStreamsReduceEachSubSearchAcrossVChannels(t *testing.T) {
-	setupTestReplicaRouting(t)
 	request := hybridStreamRequest()
 	plans := make(map[string]*viewpb.QueryPlan)
 	channels := []string{"by-dev-rootcoord-dml_0_100v0", "by-dev-rootcoord-dml_1_100v1"}
@@ -277,7 +271,6 @@ func TestLegacyHybridStreamsReduceEachSubSearchAcrossVChannels(t *testing.T) {
 }
 
 func TestLegacyHybridGroupStreamsPreserveVChannelCandidates(t *testing.T) {
-	setupTestReplicaRouting(t)
 	request := hybridStreamRequest()
 	request.GroupByFieldIds = []int64{200}
 	for _, sub := range request.SubReqs {

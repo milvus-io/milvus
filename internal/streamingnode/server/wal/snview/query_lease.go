@@ -89,16 +89,18 @@ func (s *snShardView) acquireUpView(ctx context.Context, version qviews.QueryVie
 			s.mu.Unlock()
 			return nil, viewerror.NewViewInvalidated("query view %s is not serving", version.String())
 		}
-		lease := s.newQueryViewLeaseLocked(version, entry, withTopology)
+		lease := s.newQueryViewLeaseLocked(version, entry, withTopology, true)
 		s.mu.Unlock()
 		return lease, nil
 	}
 }
 
 // Caller holds the shard mutex.
-func (s *snShardView) newQueryViewLeaseLocked(version qviews.QueryViewVersion, entry *snViewEntry, withTopology bool) *QueryViewLease {
+func (s *snShardView) newQueryViewLeaseLocked(version qviews.QueryViewVersion, entry *snViewEntry, withTopology, renew bool) *QueryViewLease {
 	entry.queryRefs++
-	s.renewServingLeaseLocked(entry)
+	if renew {
+		s.renewServingLeaseLocked(entry)
+	}
 	meta := proto.CloneOf(entry.servingView.Meta)
 	var view *viewpb.QueryViewOfShard
 	if withTopology {

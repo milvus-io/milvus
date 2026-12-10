@@ -25,9 +25,6 @@ import (
 // contracts require that all callbacks are asynchronous, so this does not
 // cause deadlocks.
 type snShardView struct {
-	replicas        *replicaDirectory
-	maxUpVersion    *qviews.QueryViewVersion
-	preparingViews  int
 	mu              sync.Mutex
 	recoveryChanged chan struct{}
 	// queriesStopped fails acquisitions with a shutdown error; set by WAL
@@ -52,8 +49,7 @@ type snViewEntry struct {
 	handoff       *linearHandoff
 	recovered     bool                     // Reconstructed from a persisted Up, even if recovery fails.
 	leaseDisabled bool                     // Explicit Down control permanently closes this View's lease.
-	servingView   *viewpb.QueryViewOfShard // Published Up snapshot shared by lease admission and replica discovery.
-	preparing     bool
+	servingView   *viewpb.QueryViewOfShard // Snapshot admitted after successful persistence.
 	handler.ApplyView
 	sm             *snQueryViewStateMachine
 	queryRefs      int
@@ -155,10 +151,6 @@ func (s *snShardView) ApplyViews(views []handler.ApplyView) bool {
 func (s *snShardView) CloseForHandoff() {
 	s.mu.Lock()
 	s.closed = true
-	if s.replicas != nil {
-		s.replicas.Set(s.shardID.VChannel, s.shardID.ReplicaID, nil, false)
-	}
-	s.maxUpVersion = nil
 	s.notifyRecoveryChangedLocked()
 	s.detached = true
 	releases := make([]<-chan struct{}, 0, len(s.views))
@@ -226,7 +218,7 @@ func (s *snShardView) applyOneLocked(av *handler.ApplyView) {
 	entry.sm.UpdateView(av.View.IntoProto())
 	if pushedState == qviews.QueryViewStateDown && entry.servingView != nil && av.View.IntoProto().GetMeta().GetControl().GetPreemptServingLease() {
 		entry.disableServingLease()
-		s.publishReplicaLocked(entry)
+		entry.servingView = nil
 	}
 	if pushedState == qviews.QueryViewStateDown && entry.sm.State() == qviews.QueryViewStateUp {
 		entry.pendingDown = true
@@ -265,11 +257,9 @@ func (s *snShardView) startPreparingLocked(av *handler.ApplyView, failed *snView
 	entry := &snViewEntry{ApplyView: *av, sm: sm}
 	if failed != nil {
 		// Keep its DataVersion pinned even if a newer version is already ready.
-		entry.preparing = failed.preparing
 		s.notifyRecoveryChangedLocked()
 	}
 	s.views[key.QueryViewVersion] = entry
-	s.publishReplicaLocked(entry)
 	qvobserve.Observe(s.ctx, qvobserve.StreamingNodeAcquireResourceEvent{View: key})
 	s.consumeReport(entry)
 	s.resMgr.Acquire(AcquireResource{
@@ -405,7 +395,13 @@ func (s *snShardView) consumeReportPersistAndCleanup(version qviews.QueryViewVer
 	if !s.consumeAndPersist(entry) {
 		return
 	}
-	s.publishReplicaLocked(entry)
+	if entry.sm.State() == qviews.QueryViewStateUp && !entry.leaseDisabled {
+		if entry.servingView == nil {
+			entry.servingView = entry.sm.buildReport()
+		}
+	} else {
+		entry.servingView = nil
+	}
 	s.consumeReport(entry)
 	s.consumeAndRelease(version, entry)
 	s.cleanupIfDropped(version, entry)
@@ -497,10 +493,16 @@ func (s *snShardView) acquireLatestUpView(ctx context.Context) (*QueryViewLease,
 	return s.acquireUpViewForSchema(ctx, nil)
 }
 
-// tryAcquireUpViewForSchema returns a notification only when a matching view
-// is recovering and no matching Up view can serve. Inspecting state and taking
-// the notification under the same mutex prevents a lost recovery wakeup.
+// tryAcquireUpViewForSchema returns a state notification when no matching Up
+// view can serve. A nil error means a matching view is recovering. Other
+// replicas may become ready while that recovery is pending, so callers waiting
+// across replicas must watch every candidate. Taking the notification under the
+// same mutex as the state inspection prevents lost wakeups.
 func (s *snShardView) tryAcquireUpViewForSchema(ctx context.Context, schema *int32, opts PlanningOptions) (*QueryViewLease, <-chan struct{}, error) {
+	return s.tryAcquireUpViewWithExclusions(ctx, schema, opts, nil)
+}
+
+func (s *snShardView) tryAcquireUpViewWithExclusions(ctx context.Context, schema *int32, opts PlanningOptions, exclusions *qviews.QueryRoutingExclusions) (*QueryViewLease, <-chan struct{}, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
@@ -510,10 +512,14 @@ func (s *snShardView) tryAcquireUpViewForSchema(ctx context.Context, schema *int
 		return nil, nil, viewerror.NewOnShutdownError("query view %s is shutting down", s.shardID.String())
 	}
 
+	newerSchemaUp := false
 	var generation *snViewEntry
 	for version, entry := range s.views {
 		s.advancePendingDownLocked(version, entry)
 		if schema != nil && planningMeta(entry).GetSchemaVersion() != *schema {
+			if entry.servingView != nil && !entry.leaseDisabled && planningMeta(entry).GetSchemaVersion() > *schema {
+				newerSchemaUp = true
+			}
 			continue
 		}
 		// A fenced (unpersisted) Up transition has servingView == nil and must
@@ -554,10 +560,14 @@ func (s *snShardView) tryAcquireUpViewForSchema(ctx context.Context, schema *int
 		}
 	}
 	if selected != nil {
-		primaryVersion, primary, mirrorVersion, mirror := s.selectHandoffLocked(selectedVersion, selected, opts)
-		lease := s.newQueryViewLeaseLocked(primaryVersion, primary, true)
+		primaryVersion, primary, mirrorVersion, mirror := s.selectHandoffLocked(selectedVersion, selected, opts, exclusions)
+		if exclusions.ExcludesView(primary.View.QueryViewKey()) {
+			return nil, nil, viewerror.NewAllCandidatesExcluded()
+		}
+		renew := !exclusions.HasExcludedNodes()
+		lease := s.newQueryViewLeaseLocked(primaryVersion, primary, true, renew)
 		if mirror != nil {
-			shadow := s.newQueryViewLeaseLocked(mirrorVersion, mirror, true)
+			shadow := s.newQueryViewLeaseLocked(mirrorVersion, mirror, true, renew)
 			lease.Mirror = shadow
 			release := lease.Release
 			lease.Release = func() {
@@ -570,13 +580,16 @@ func (s *snShardView) tryAcquireUpViewForSchema(ctx context.Context, schema *int
 	if recovering {
 		return nil, s.recoveryChangedLocked(), nil
 	}
-	return nil, nil, viewerror.NewViewNotFound("latest up query view %s is not found", s.shardID.String())
+	if newerSchemaUp {
+		return nil, s.recoveryChangedLocked(), viewerror.NewSchemaMismatch("no serving view for schema %d on %s; a newer schema is serving", *schema, s.shardID.String())
+	}
+	return nil, s.recoveryChangedLocked(), viewerror.NewViewNotFound("latest up query view %s is not found", s.shardID.String())
 }
 
 func (s *snShardView) acquireUpViewForSchema(ctx context.Context, schema *int32) (*QueryViewLease, error) {
 	for {
 		lease, changed, err := s.tryAcquireUpViewForSchema(ctx, schema, PlanningOptions{})
-		if changed == nil {
+		if lease != nil || err != nil {
 			return lease, err
 		}
 		select {
@@ -625,49 +638,6 @@ func (s *snShardView) releaseQueryViewLease(version qviews.QueryViewVersion) {
 	if entry.queryRefs == 0 && entry.releasePending {
 		entry.releasePending = false
 		s.startReleaseLocked(version, entry)
-	}
-}
-
-// publishReplicaLocked advertises local serving eligibility. State transitions
-// publish after persistence; lease closure can withdraw admission while calls drain.
-func (s *snShardView) publishReplicaLocked(entry *snViewEntry) {
-	state := entry.sm.State()
-	preparing := state == qviews.QueryViewStatePreparing || state == qviews.QueryViewStateReady || state == qviews.QueryViewStateUpRecovering
-	preparingChanged := entry.preparing != preparing
-	if preparingChanged {
-		if preparing {
-			s.preparingViews++
-		} else {
-			s.preparingViews--
-		}
-		entry.preparing = preparing
-	}
-	up := state == qviews.QueryViewStateUp && !entry.leaseDisabled
-	wasUp := entry.servingView != nil
-	if wasUp == up && !preparingChanged {
-		return
-	}
-	if wasUp != up {
-		entry.servingView = nil
-		version := entry.View.QueryViewKey().QueryViewVersion
-		if up {
-			entry.servingView = entry.sm.buildReport()
-			if s.maxUpVersion == nil || version.GT(*s.maxUpVersion) {
-				s.maxUpVersion = &version
-			}
-		} else if s.maxUpVersion != nil && version.EQ(*s.maxUpVersion) {
-			s.maxUpVersion = nil
-			// Only retirement of the advertised maximum scans retained versions.
-			for candidate, other := range s.views {
-				if other.servingView != nil && (s.maxUpVersion == nil || candidate.GT(*s.maxUpVersion)) {
-					v := candidate
-					s.maxUpVersion = &v
-				}
-			}
-		}
-	}
-	if s.replicas != nil {
-		s.replicas.Set(s.shardID.VChannel, s.shardID.ReplicaID, s.maxUpVersion, s.preparingViews > 0)
 	}
 }
 

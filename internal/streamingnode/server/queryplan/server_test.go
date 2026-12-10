@@ -74,7 +74,7 @@ func TestServerGetQueryPlanDelegatesToLocalWALProvider(t *testing.T) {
 	server := NewServer(manager)
 
 	resp, err := server.GetQueryPlan(newIncomingPChannelContext("by-dev-rootcoord-dml_0"), &viewpb.GetQueryPlanRequest{
-		ShardId: &viewpb.ShardID{ReplicaId: 1, Vchannel: testVChannel},
+		Vchannel: testVChannel,
 	})
 
 	require.NoError(t, err)
@@ -94,7 +94,7 @@ func TestServerGetQueryPlanDelegatesToWrappedLocalWALProvider(t *testing.T) {
 	server := NewServer(manager)
 
 	resp, err := server.GetQueryPlan(newIncomingPChannelContext("by-dev-rootcoord-dml_0"), &viewpb.GetQueryPlanRequest{
-		ShardId: &viewpb.ShardID{ReplicaId: 1, Vchannel: testVChannel},
+		Vchannel: testVChannel,
 	})
 
 	require.NoError(t, err)
@@ -124,7 +124,7 @@ func TestServerGetQueryPlanPreservesViewError(t *testing.T) {
 	server := NewServer(manager)
 
 	_, err := server.GetQueryPlan(newIncomingPChannelContext("by-dev-rootcoord-dml_0"), &viewpb.GetQueryPlanRequest{
-		ShardId: &viewpb.ShardID{ReplicaId: 1, Vchannel: testVChannel},
+		Vchannel: testVChannel,
 	})
 
 	require.Error(t, err)
@@ -139,7 +139,7 @@ func TestServerGetQueryPlanProjectsReleasedLoadInfoAsViewInvalidated(t *testing.
 	server := NewServer(manager)
 
 	_, err := server.GetQueryPlan(newIncomingPChannelContext("by-dev-rootcoord-dml_0"), &viewpb.GetQueryPlanRequest{
-		ShardId: &viewpb.ShardID{ReplicaId: 1, Vchannel: testVChannel},
+		Vchannel: testVChannel,
 	})
 
 	require.Error(t, err)
@@ -161,7 +161,7 @@ func TestServerGetQueryPlanRejectsMismatchedPChannelMetadata(t *testing.T) {
 	server := NewServer(manager)
 
 	_, err := server.GetQueryPlan(newIncomingPChannelContext("other-pchannel"), &viewpb.GetQueryPlanRequest{
-		ShardId: &viewpb.ShardID{ReplicaId: 1, Vchannel: testVChannel},
+		Vchannel: testVChannel,
 	})
 
 	require.Error(t, err)
@@ -213,7 +213,7 @@ func TestQueryPlanReplicaTermAdmission(t *testing.T) {
 	out := worknodehandler.EncodeQueryViewPChannelToOutgoingContext(t.Context(), route)
 	md, _ := metadata.FromOutgoingContext(out)
 	ctx := metadata.NewIncomingContext(t.Context(), md)
-	req := &viewpb.GetQueryPlanRequest{ShardId: &viewpb.ShardID{ReplicaId: 1, Vchannel: testVChannel}}
+	req := &viewpb.GetQueryPlanRequest{Vchannel: testVChannel}
 	for _, level := range []commonpb.ConsistencyLevel{commonpb.ConsistencyLevel_Session, commonpb.ConsistencyLevel_Eventually, commonpb.ConsistencyLevel_Bounded, commonpb.ConsistencyLevel_Customized} {
 		req.Mvcc = &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: level}
 		_, err := server.GetQueryPlan(ctx, req)
@@ -235,7 +235,7 @@ func TestBarrierUsesAdvertisedWriterInstance(t *testing.T) {
 	out := worknodehandler.EncodeQueryViewPChannelToOutgoingContext(t.Context(), route)
 	md, _ := metadata.FromOutgoingContext(out)
 	ctx := metadata.NewIncomingContext(t.Context(), md)
-	req := &viewpb.GetQueryPlanRequest{ShardId: &viewpb.ShardID{Vchannel: testVChannel}, Mvcc: &viewpb.GetQueryPlanRequest_BarrierMvcc{BarrierMvcc: 100}}
+	req := &viewpb.GetQueryPlanRequest{Vchannel: testVChannel, Mvcc: &viewpb.GetQueryPlanRequest_BarrierMvcc{BarrierMvcc: 100}}
 	_, err := server.GetQueryPlan(ctx, req)
 	require.NoError(t, err)
 	require.Equal(t, route.Name, manager.pchannel)

@@ -26,7 +26,7 @@ func TestHandlerClientGetQueryPlanRoutesByShardPChannel(t *testing.T) {
 		ReplicaID: 1,
 		VChannel:  funcutil.GetVirtualChannel("p0", 100, 0),
 	}
-	planReq := &viewpb.GetQueryPlanRequest{ShardId: shardID.IntoProto()}
+	planReq := &viewpb.GetQueryPlanRequest{Vchannel: shardID.VChannel}
 	planResp := &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: &viewpb.QueryPlan{ShardId: shardID.IntoProto()}}}
 	queryPlanService := &fakeQueryPlanServiceClient{
 		getQueryPlan: func(ctx context.Context, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
@@ -46,7 +46,7 @@ func TestHandlerClientGetQueryPlanRoutesByShardPChannel(t *testing.T) {
 	}
 	client := newTestHandlerClient(queryPlanService, nil, nil)
 
-	resp, err := client.QueryViewClient().GetQueryPlan(context.Background(), shardID, planReq)
+	resp, err := client.QueryViewClient().GetQueryPlan(context.Background(), shardID.VChannel, planReq)
 
 	require.NoError(t, err)
 	require.Same(t, planResp, resp)
@@ -79,7 +79,7 @@ func TestQueryPlanExecutionKeepsMVCCSourceAcrossAssignmentChange(t *testing.T) {
 	client := newTestHandlerClient(planService, viewService, nil)
 	client.watcher = fakeAssignmentWatcher{assignment: &source}
 	var selected *types.PChannelInfoAssigned
-	_, err := client.QueryViewClient().GetQueryPlan(contextutil.WithQueryWALReplicaSink(t.Context(), &selected), shard,
+	_, err := client.QueryViewClient().GetQueryPlan(contextutil.WithQueryWALReplicaSink(t.Context(), &selected), shard.VChannel,
 		&viewpb.GetQueryPlanRequest{Mvcc: &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Bounded}})
 	require.NoError(t, err)
 	require.Equal(t, source.Node, selected.Node)

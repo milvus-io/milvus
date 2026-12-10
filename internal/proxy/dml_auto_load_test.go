@@ -193,7 +193,7 @@ func TestDMLReadLoadsUnloadedCollection(t *testing.T) {
 			require.NoError(t, merr.Error(resp.GetStatus()))
 			require.EqualValues(t, 1, env.client.loads.Load())
 			require.EqualValues(t, 1, env.client.checks.Load())
-			require.EqualValues(t, 1, env.client.server.plans.Load())
+			require.EqualValues(t, 2, env.client.server.plans.Load())
 			require.EqualValues(t, 1, env.client.server.queries.Load(), "the first read runs after the load finished")
 			require.Equal(t, 1, env.wal.calls)
 		})
@@ -231,7 +231,7 @@ func TestDMLWithoutReadDoesNotLoad(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env := newDMLAutoLoadEnv(t, "", false)
-			env.client.server.loaded.Store(false)
+			env.client.server.replicaID.Store(0)
 
 			resp := tc.write(t, env)
 
@@ -247,7 +247,7 @@ func TestDMLReadWithAutoLoadDisabled(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			env := newDMLAutoLoadEnv(t, "", tc.autoID)
 			require.NoError(t, Params.Save(Params.ProxyCfg.EnableAutoLoad.Key, "false"))
-			env.client.server.loaded.Store(false)
+			env.client.server.replicaID.Store(0)
 
 			resp := tc.write(t, env)
 
@@ -284,7 +284,8 @@ func TestDMLFailsWhenLoadCannotStart(t *testing.T) {
 			resp := tc.write(t, env)
 
 			require.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrIndexNotFound)
-			require.Zero(t, env.client.server.plans.Load())
+			require.EqualValues(t, 1, env.client.server.plans.Load())
+			require.Zero(t, env.client.server.queries.Load())
 			require.Zero(t, env.wal.calls)
 		})
 	}
@@ -303,7 +304,7 @@ func TestExpressionDeleteWritesTheRowsItRead(t *testing.T) {
 // An invalid expression fails before the read, so it must not load the tenant.
 func TestInvalidExpressionDeleteDoesNotLoad(t *testing.T) {
 	env := newDMLAutoLoadEnv(t, "", false)
-	env.client.server.loaded.Store(false)
+	env.client.server.replicaID.Store(0)
 
 	resp := env.delete(t, "no_such_field > 0")
 
@@ -370,8 +371,8 @@ func TestDMLReadinessWaitDoesNotBlockOtherCollection(t *testing.T) {
 							close(waiting)
 							select {
 							case <-release:
-								env.client.server.loaded.Store(true)
-								env.client.publishReplica()
+								env.client.server.replicaID.Store(2)
+
 								return merr.Success(), nil
 							case <-ctx.Done():
 								return nil, ctx.Err()

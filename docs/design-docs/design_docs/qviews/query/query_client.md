@@ -7,9 +7,8 @@
 not depend on the QueryCoord balancer or load manager. `NewLegacyViewQueryClient`
 accepts already planned internal requests and returns per-shard reduced results
 and retained `ShardPlan`s. The surrounding Proxy pipeline owns API rendering. A generic ViewQueryClient
-and its Legacy facade share one shard client and replica router; the owning client
-closes that router once. Independently constructed Legacy clients own independent
-routers.
+and its Legacy facade share one shard client and its cancellation scope.
+Independently constructed Legacy clients own independent shard clients.
 
 Proxy Search, Query, Delete, Upsert and Iterator use the legacy QueryView
 client. Coordinator publication and the SN/QN resources are wired in this
@@ -17,58 +16,54 @@ branch. The generic staged client API is not the production entry.
 
 The injected QN transport must opt into `contextutil.WithFailFastPick`, disable
 hidden same-node gRPC retries, and wrap a missing session with
-`viewerror.NodeSessionUnavailable`. Capture its `Changed` channel before dispatch
-so a racing resolver update cannot be lost. The QN session observer/transport
-implementation and Proxy ownership wiring remain in the parent integration;
-this branch supplies their contracts and verifies retry behavior through injection.
-Inject `streaming.WAL().QueryViewClient()` as QueryPlanClient: it combines
-owner-routed query RPCs with the streaming-owned resuming replica client.
-`HandlerClient.QueryViewClient()` provides only query RPCs and no longer satisfies
-the discovery contract by itself. The parent Proxy must adapt this injection
-when absorbing the extraction. Query clients close their logical subscriptions
-before the shared WALAccesser shuts down; they do not close that shared owner.
+`viewerror.NodeSessionUnavailable`. The QN handler captures the picker revision before
+dispatch. Proxy wires the same picker's availability snapshot into planning so
+a racing connectivity update can wake the shard.
+Inject `streaming.WAL().QueryViewClient()` as QueryPlanClient for owner-routed
+query RPCs. `HandlerClient.QueryViewClient()` implements the same planning
+contract. Clients own no replica discovery subscriptions and do not close the
+shared WALAccesser or HandlerClient.
 Both client constructors also require `ViewQueryClientConfig.LoadInfoClient`
 to be supplied by the Coordinator client. This is a separate dependency from
 the streaming transport; parent Proxy wiring must inject its MixCoord client.
 
 ## Planning, dispatch and retries
 
-For each resolved VChannel, the client retains one replica subscription from the
-primary StreamingNode. Its callback updates a local route snapshot and wakes
-queries without per-VChannel workers. The client round-robins explicit ReplicaIDs;
-there is no UnknownReplicaID fallback. Invalid/uninitialized directories wait
-for a valid snapshot from the current stream attempt; a subscription creation
-ACK or an invalid callback does not initialize the list. An initialized empty
-directory triggers `GetQueryViewLoadInfo(CollectionID, version=0)` to check the
-current Coordinator load configuration. Confirmed CollectionNotLoaded is
-returned to the caller, including Proxy's AutoLoad retry when enabled. Existing
-configuration means continue waiting, even before readiness reaches 100%.
-Coordinator errors retain their original identity; transport failure does not
-imply an unloaded collection. A racing directory revision supersedes the probe
-result and is re-evaluated before returning an error.
+For each resolved VChannel, the client sends `GetQueryPlan` with
+`vchannel` and a fresh `QueryRoutingConstraints` snapshot. The WAL owner chooses a replica and an eligible locally Up
+View matching the request's exact schema. The returned plan supplies the actual
+ShardID and full View version; these are the identities used for execution and
+reduction. There is no client-side replica directory or per-VChannel subscription.
+See [server-side replica selection](replica_discovery.md).
 
-Concurrent empty-directory requests share one probe per Collection. Successful
-checks are reused for one second while requests remain active, then checked
-again even without a Watch notification: a collection can be released before SN
-ever receives its first View. Negative results are not cached for future probes.
-Each probe uses its initiating query's context without an additional timeout;
-the one-second interval controls successful-result reuse and rechecks only.
-If that query is canceled, other live waiters retry independently of the RPC
-error's representation. While a probe is in flight, its initiating query
-rechecks Watch updates after the RPC returns or its context is canceled.
-The helper owns no background goroutines and releases its entry after the last
-active waiter exits; normal queries with available replicas do not acquire it.
-AutoLoad's pre-execution EnsureCollectionReady avoids the ordinary initial
-unloaded case, but cannot prevent a subsequent concurrent release.
-`Client.Close`
-unsubscribes and wakes waiters before the underlying handler clients shut down.
-TODO: reclaim idle route subscriptions together with Proxy metadata GC.
+An unbound Phase 1 ViewNotFound triggers `GetQueryViewLoadInfo(CollectionID, version=0)`
+to check current Coordinator load intent. Confirmed CollectionNotLoaded is
+returned to the caller, including Proxy's AutoLoad retry when enabled. A loaded
+collection may still be preparing; keep retrying planning under the caller's
+deadline. Coordinator errors retain their original identity; transport failure
+is not treated as an unloaded collection.
+
+If only a newer schema can serve and no replica is recovering the requested schema,
+SN returns ViewError with VIEW_CODE_STALE_QUERY_SCHEMA (6) as a FailedPrecondition
+gRPC status detail. QueryViewClient ends the shard attempt immediately and maps
+the ViewError to merr.ErrQueryViewSchemaMismatch (2203) at the collection boundary. Proxy refreshes the published schema and rebuilds the
+whole request up to three times. Iterators return the error with their binding intact.
+
+Concurrent requests share one load-info probe per collection. Successful checks
+are reused for one second while requests remain active; negative results are
+not cached. Each probe uses its initiating query's context. If that query is
+canceled, other live waiters retry independently. The helper owns no background
+goroutines and releases its entry after the last active waiter exits. Normal
+queries with usable plans do not acquire it. With AutoLoad enabled, a confirmed CollectionNotLoaded
+marks the request cold. Proxy calls EnsureCollectionReady before its next attempt
+and rebuilds the plan. Hot requests go directly to planning.
+`Client.Close` cancels outstanding shard planning, execution and retry waits.
 
 Phase 1 resolves the current writer through StreamingNode session discovery.
 Strong, Bounded, Session and Eventually sample completed writes on that writer.
 Strong also validates the advertised writer term. Customized queries with an
 effective timestamp B use the same fixed `barrier_mvcc=B` input as iterator
-snapshots. The writer selects the highest Up View matching the request schema
+snapshots. The writer applies the handoff policy to eligible Up Views matching the request schema
 and returns its exact version. RO replicas prepare QueryView resources for
 promotion. Serving queries from RO is a TODO.
 
@@ -118,17 +113,10 @@ planning sets `bypass_handoff`. Proxy executes only primary for unknown mirror m
 
 On dual failure the source error takes precedence, except when the source
 is overloaded and the target has a retryable non-overload error. Both
-branches contribute missing QN sessions to the exclusion set. A missing
-session blocks the advertised maximum until a directory or session change
-only if that View uses the missing worker. A transient failure on a disjoint
-target can retry on the normal timer even if the source lost a worker.
+branches contribute missing QN sessions to the exclusion set. A missing QN session excludes the affected worker until the picker changes
+or the exclusion expires. SN checks both plans against the request's routing
+constraints. An excluded optional target leaves the primary usable.
 
-Adaptive execution shares one speculative slot between a mirror and a
-cross-replica hedge. The first to claim it runs. A hedge can claim the slot
-while the initial planner is pending, in which case each replica runs its
-primary plan. Sending a hedge spends the one sequential overload failover.
-If both Views of one replica refuse admission, the client can still try one
-unvisited replica with handoff bypassed after both branches finish.
 Streaming Search and Query set `primary_only` on every planning attempt.
 SN keeps the handoff primary route and skips the mirror lease and plan.
 Statistics continues to bypass handoff.
@@ -159,39 +147,38 @@ ordinary WAL RPCs keep their existing picker behavior.
 the same caller deadline, rather than repeatedly generating plans.
 
 QN transport Unavailable and retryable View errors trigger shard replanning.
-Every current candidate is tried before repeating a temporarily failed one.
-The existing attempt budget defaults to three, extended to cover all untried
-current candidates; exhausting it converts the final failure to a business error
-for Proxy's outer recovery (including AutoLoad). Waiting for an empty/uninitialized directory does
-not consume attempts. After all temporary candidates fail, wait 100 ms or a
-route change before retrying. Request cancellation bounds all waits.
+The attempt budget defaults to three. Without a replica directory the client
+cannot extend the budget to guarantee one visit to every replica; server-side
+selection is shared by concurrent requests. Exhausting the budget preserves the
+last failure for Proxy's outer recovery. Waiting for a loaded collection with no
+usable plan does not consume attempts. Execution retries normally wait 100 ms. A picker update can wake a retry after an unconfirmed target miss. Request cancellation bounds all waits.
 
-A QN missing from the session resolver is not dispatched again on that timer.
-A QN ownership mismatch (including an address reused by a replacement NodeID)
-uses the same client-local session-unavailable signal. Record the node and the
-attempted replica/advertised version. When the failed plan selected the advertised
-maximum, try other replicas or wait for a new maximum Up version or QN
-session-directory revision. When the actual plan differs from that maximum,
-keep the candidate eligible for bounded planning retries: an old handoff source
-or exact-schema View cannot certify failure of the newer advertised View, and
-ending a handoff need not change the directory. These retries retain the existing
-100 ms backoff and attempt budget. On shard retries and from the first attempt
-of a whole-Proxy retry,
+A replacement QN can reuse the address of an old session. The handler
+maps NOT_PRIMARY to the same local session-unavailable signal as a missing
+picker target. Only confirmed session removal creates a shared exclusion.
+
+On shard retries and from the first attempt of a whole-Proxy retry,
 `GetQueryPlanRequest.bypass_handoff` selects the newest eligible View, preserving
 exact schema, greatest already-Up LoadInfoVersion and MVCC constraints.
 Statistics and sealed-only requests also bypass linear handoff, including hybrid searches with
 a non-skipped sealed-only subrequest. During recovery a serving View may still
 be selected while a newer one recovers if it meets the generation’s handoff
 lower bound. The handoff window remains active for other queries. Proxy and SN use the same GetQueryPlan protocol version.
-A newly planned
-View still containing a known missing QN is rejected before accepting inline SN
-results or dispatching workers. The parent QN client uses a single shared session observer to broadcast
-resolver revisions without copying topology or creating per-query watches.
-Capture its change channel before RPC dispatch; resolver changes racing with
-failure cannot be lost. On a revision, clear request-local exclusions and
-reconsider candidates: apparent absence may have been discovery lag, rather
-than permanent removal. Missing/temporarily disconnected nodes always fail
-promptly at the QN picker; no dead RPC is kept waiting for readiness.
+
+Batch execution, stream setup and a receive before the first output share one
+additional immediate planning attempt on overload. If the new plan selects the
+same refusing ReplicaID, Proxy returns the original overload before dispatch.
+An overload after the first output terminates the stream.
+
+QueryViewCircuitBreaker observes raw worker RPC results before reduction.
+The QN balancer supplies the unready server IDs and wakes routing when its picker changes. Confirmed session deletion and exact ViewNotFound/ViewInvalidated failures
+are TTL exclusions, without probes. Local picker absence alone does not confirm
+session deletion. Every retry carries a fresh bounded exclusion snapshot to SN;
+retained requery observes results but never substitutes a new plan.
+ALL_CANDIDATES_EXCLUDED does not trigger load-info/AutoLoad: admission retries
+poll at most once per second, wake on picker or breaker transitions, and have a separate
+five-second total wait budget in addition to the caller deadline.
+See [circuit breaker](query_view_circuit_breaker.md).
 
 Retries clear partial results only after canceled workers have joined. Statistics
 also clears its inline SN count. Explicit paired MVCC and BarrierMVCC remain
@@ -218,8 +205,8 @@ classification and retryability. Existing business errors are preserved. LocalWA
 protocol errors and remote protocol errors use the same mapping:
 
 - ViewNotFound/ViewInvalidated become retriable `merr.ErrQueryViewNotReady`.
-  Proxy uses that sentinel for whole-request replanning, retaining its existing
-  retry budget, AutoLoad and Iterator restrictions.
+  Phase 1 checks load intent on ViewNotFound before returning a collection-level
+  error. Proxy refreshes the read schema on ErrQueryViewSchemaMismatch.
 - Shutdown, ownership changes and unavailable transports become retriable
   `merr.ErrServiceUnavailable`. These do not establish that a collection is unloaded.
 - Cancellation/deadline keep the existing business codes and are marked with
@@ -238,9 +225,8 @@ If the name resolves to a replacement collection, the request fails before writi
 Upsert keeps its write schema and rebuilds the query task, read schema and
 channel snapshots. Partial upsert uses the successful read's snapshots for CAS.
 
-With AutoLoad enabled, the read waits until the collection is ready at its current
-load configuration. That includes a loaded collection during a load-requirement
-change, while its old Up view still serves. Delete waits on the request goroutine.
+DML reads use the same optimistic planning and confirmed-release retry as DQL.
+Delete waits on the request goroutine.
 Upsert releases its DML execution slot during readiness checks and retry backoff,
 then reacquires a slot for each read and before continuing the mutation. The same
 task retains its collection identity, allocated IDs and CAS state, including when
@@ -382,14 +368,11 @@ retain successful results. Empty and growing-only shards still retain the SN
 result even when there are no QN workers. Errors use existing View RPC status
 handling; the new response carries only a successful row count.
 
-## StreamingNode replica discovery
+## StreamingNode replica selection
 
-[Replica Discovery](replica_discovery.md) defines the resumable, PChannel-multiplexed
-VChannel subscriptions exposed by StreamingNodeHandlerService. It supplies each candidate ReplicaID
-and its maximum locally Up QueryViewVersion, including updates when only the
-version changes. These versions are routing hints, not pinned query versions;
-QueryViewClient uses this directory for explicit selection and failover as
-described above. Discovery itself does not choose or pin a query View.
+[Server-side replica selection](replica_discovery.md) describes the local
+VChannel index and selection ownership. The former SubscribeReplicas protocol,
+local/RPC watches and resumable subscription manager have been removed.
 
 ## Filter-first ANN search
 
