@@ -331,11 +331,9 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 	if lineage != nil {
 		lineage.sources[source].present = existingFields
 		write = func(r storage.Record) error {
-			if err := mWriter.Write(r); err != nil {
-				return err
-			}
-			lineage.recordRange(mWriter.currentSegmentID, source, r, 0, r.Len())
-			return nil
+			return mWriter.writeRanges(r, func(segmentID int64, start, end int) {
+				lineage.recordRange(segmentID, source, r, start, end)
+			})
 		}
 	}
 	hasTTLField := t.ttlFieldID >= common.StartOfUserFieldID
