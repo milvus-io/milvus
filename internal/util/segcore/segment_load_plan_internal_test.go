@@ -109,7 +109,6 @@ func TestPreparedPlanNativeResourceProfile(t *testing.T) {
 		require.Equal(t, tiered == "false", plan.NativeCostsReserved)
 		require.EqualValues(t, 80, plan.NativeAdded.MemoryBytes)
 		require.EqualValues(t, 80, plan.NativeOverhead.MemoryBytes)
-		require.EqualValues(t, 80, plan.Loaded.MemoryBytes)
 		if tiered == "false" {
 			require.EqualValues(t, 160, plan.Loading.MemoryBytes)
 		} else {

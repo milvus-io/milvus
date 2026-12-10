@@ -120,8 +120,6 @@ typedef struct {
     uint64_t added_disk_bytes;
     uint64_t overhead_memory_bytes;
     uint64_t overhead_disk_bytes;
-    uint64_t loaded_memory_bytes;
-    uint64_t loaded_disk_bytes;
     uint64_t timestamp_memory_bytes;
     uint64_t interim_index_bytes;
     uint64_t mmap_field_count;

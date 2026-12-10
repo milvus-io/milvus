@@ -54,8 +54,6 @@ type SegmentLoadPlan struct {
 	Loading          loadresource.SegmentResourceUsage
 	// NativeLoading applies tiered policy without Go ancillary costs.
 	NativeLoading loadresource.SegmentResourceUsage
-	// Loaded describes the whole target segment, not this plan's new resources.
-	Loaded loadresource.SegmentResourceUsage
 }
 
 // PrepareSegmentLoadPlan performs cancellable metadata I/O before admission.
@@ -165,7 +163,6 @@ func prepareSegmentLoadPlan(ctx context.Context, segment CSegment, schema *schem
 		plan.NativeAdded, plan.NativeOverhead,
 		uint64(estimate.timestamp_memory_bytes), uint64(estimate.interim_index_bytes), int(estimate.mmap_field_count), options)
 	plan.NativeLoading = loadresource.PreparedNativeLoadingResource(plan.NativeAdded, plan.NativeOverhead, uint64(estimate.timestamp_memory_bytes), uint64(estimate.interim_index_bytes), int(estimate.mmap_field_count), options)
-	plan.Loaded = loadresource.SegmentResourceUsage{MemoryBytes: uint64(estimate.loaded_memory_bytes), DiskBytes: uint64(estimate.loaded_disk_bytes)}
 	return plan, nil
 }
 

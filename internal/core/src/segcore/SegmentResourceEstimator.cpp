@@ -1037,7 +1037,6 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
     if (diff.load_external_manifest) {
         *input->mutable_fields() = supplied;
     }
-    const int default_fields_begin = input->fields_size();
     for (const auto id : diff.fields_to_fill_default) {
         const auto& field = (*fields)[id];
         auto* group = input->add_fields();
@@ -1167,36 +1166,6 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
         result.set_max_memory_bytes(
             SaturatingAdd(result.max_memory_bytes(), deferred_metadata_bytes));
     }
-    auto final_request = request;
-    final_request.mutable_segments(0)->set_has_manifest(input->has_manifest());
-    *final_request.mutable_segments(0)->mutable_schema() = input->schema();
-    if (!diff.fields_to_fill_default.empty()) {
-        auto* target_fields =
-            final_request.mutable_segments(0)->mutable_fields();
-        std::unordered_map<int64_t, int> default_positions;
-        default_positions.reserve(target_fields->size() +
-                                  diff.fields_to_fill_default.size());
-        for (int i = 0; i < target_fields->size(); ++i) {
-            const auto& group = target_fields->Get(i);
-            if (group.child_fields().empty()) {
-                default_positions.try_emplace(group.fieldid(), i);
-            }
-        }
-        for (int i = default_fields_begin; i < input->fields_size(); ++i) {
-            const auto& group = input->fields(i);
-            const auto [position, inserted] = default_positions.try_emplace(
-                group.fieldid(), target_fields->size());
-            if (inserted) {
-                *target_fields->Add() = group;
-            } else {
-                *target_fields->Mutable(position->second) = group;
-            }
-        }
-    }
-    final_request.set_final_only(true);
-    const auto final = EstimateSegmentResources(final_request).segments(0);
-    result.set_final_memory_bytes(final.final_memory_bytes());
-    result.set_final_disk_bytes(final.final_disk_bytes());
     // GPU admission stays in Go; native plans do not own per-device budgets.
     result.clear_field_gpu_memory_bytes();
     return profile;
