@@ -63,29 +63,31 @@ func restoreJobDenied() error {
 // itself is authorized on; the target is created by the job), or, for a job
 // restored from an external snapshot, the global RestoreExternalSnapshot.
 // targetVisible reports whether the caller may also see which collection the
-// job restores into: only a caller authorized on the target may.
-func (node *Proxy) authorizeRestoreSnapshotJob(ctx context.Context, info *datapb.RestoreSnapshotInfo) (targetVisible bool, err error) {
+// job restores into: only a caller authorized on the target may. target is
+// that collection as resolved for the check, nil for a caller that is not
+// checked per object.
+func (node *Proxy) authorizeRestoreSnapshotJob(ctx context.Context, info *datapb.RestoreSnapshotInfo) (targetVisible bool, target *collectionResource, err error) {
 	restore := commonpb.ObjectPrivilege_PrivilegeRestoreSnapshot.String()
 	subject, err := resourceSubject(ctx, restore)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	if subject.bypass {
-		return true, nil
+		return true, nil, nil
 	}
 	if info == nil {
-		return false, restoreJobDenied()
+		return false, nil, restoreJobDenied()
 	}
-	if target := info.GetCollectionId(); target > 0 {
-		_, allowed, err := node.authorizeCollectionID(ctx, target, subject, restore, "restore snapshot job")
+	if targetID := info.GetCollectionId(); targetID > 0 {
+		resource, allowed, err := node.authorizeCollectionID(ctx, targetID, subject, restore, "restore snapshot job")
 		if err != nil || allowed {
-			return allowed, err
+			return allowed, resource, err
 		}
 	}
 	if info.GetExternal() {
 		allowed, err := subject.permitsCluster(commonpb.ObjectPrivilege_PrivilegeRestoreExternalSnapshot.String())
 		if err != nil || allowed {
-			return false, err
+			return false, nil, err
 		}
 	}
 	// Coordinators that predate source_collection_id report zero; the job can
@@ -93,10 +95,10 @@ func (node *Proxy) authorizeRestoreSnapshotJob(ctx context.Context, info *datapb
 	if source := info.GetSourceCollectionId(); source > 0 {
 		_, allowed, err := node.authorizeCollectionID(ctx, source, subject, restore, "restore snapshot job")
 		if err != nil || allowed {
-			return false, err
+			return false, nil, err
 		}
 	}
-	return false, restoreJobDenied()
+	return false, nil, restoreJobDenied()
 }
 
 func refreshJobDenied() error {
