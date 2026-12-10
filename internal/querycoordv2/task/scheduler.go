@@ -1164,7 +1164,7 @@ func (scheduler *taskScheduler) preProcess(task Task) (shouldProcess bool) {
 	actions, step := task.Actions(), task.Step()
 	shouldProcess = true
 	for step < len(actions) {
-		finished, waitingDist := scheduler.checkActionFinish(actions[step])
+		finished, waitingDist := scheduler.checkActionFinish(task, actions[step])
 		if !finished {
 			if waitingDist {
 				shouldProcess = false
@@ -1212,10 +1212,56 @@ func (scheduler *taskScheduler) preProcess(task Task) (shouldProcess bool) {
 	return shouldProcess && task.Status() == TaskStatusStarted
 }
 
-func (scheduler *taskScheduler) checkActionFinish(action Action) (finished bool, waitingDist bool) {
+func (scheduler *taskScheduler) isOfflineMoveSourceReduce(task Task, action Action) bool {
+	segTask, ok := task.(*SegmentTask)
+	if !ok || GetTaskType(segTask) != TaskTypeMove {
+		return false
+	}
+	segAction, ok := action.(*SegmentAction)
+	if !ok || segAction.Type() != ActionTypeReduce {
+		return false
+	}
+	return scheduler.nodeMgr.Get(segAction.Node()) == nil && segAction.isDistMatched(scheduler.distMgr)
+}
+
+func (scheduler *taskScheduler) shouldKeepProcessingMoveOnSourceDown(entry scheduledTask, deadNode int64) bool {
+	if entry.stage != taskProcessing {
+		return false
+	}
+	segTask, ok := entry.task.(*SegmentTask)
+	if !ok || GetTaskType(segTask) != TaskTypeMove {
+		return false
+	}
+	if segTask.ShardLeaderID() == deadNode {
+		return false
+	}
+	hasDeadSourceReduce := false
+	for _, action := range segTask.Actions() {
+		segAction, ok := action.(*SegmentAction)
+		if !ok {
+			return false
+		}
+		if segAction.Type() == ActionTypeReduce && segAction.Node() == deadNode {
+			if !segAction.isDistMatched(scheduler.distMgr) {
+				return false
+			}
+			hasDeadSourceReduce = true
+			continue
+		}
+		if action.Node() == deadNode || actionExecutorNode(action) == deadNode {
+			return false
+		}
+	}
+	return hasDeadSourceReduce
+}
+
+func (scheduler *taskScheduler) checkActionFinish(task Task, action Action) (finished bool, waitingDist bool) {
 	segmentAction, ok := action.(*SegmentAction)
 	if !ok {
 		return action.IsFinished(scheduler.distMgr), false
+	}
+	if scheduler.isOfflineMoveSourceReduce(task, segmentAction) {
+		return true, false
 	}
 	if !segmentAction.rpcReturned.Load() {
 		return false, false
@@ -1270,6 +1316,18 @@ func (scheduler *taskScheduler) RemoveByNode(node int64) {
 		}
 		scheduler.collKeyLock.Lock(task.CollectionID())
 		defer scheduler.collKeyLock.Unlock(task.CollectionID())
+		currentEntry, ok := scheduler.tasks.Get(task.ID())
+		if !ok || currentEntry.task != task {
+			return true
+		}
+		if scheduler.shouldKeepProcessingMoveOnSourceDown(currentEntry, node) {
+			mlog.Info(task.Context(), "keep in-flight segment move task after source node down",
+				mlog.Int64("taskID", task.ID()),
+				mlog.Int64("collectionID", task.CollectionID()),
+				mlog.Int64("replicaID", task.ReplicaID()),
+				mlog.Int64("offlineSourceNode", node))
+			return true
+		}
 		// remove is a no-op for a task that was retired meanwhile.
 		scheduler.remove(task)
 		return true
@@ -1487,6 +1545,12 @@ func (scheduler *taskScheduler) checkNodeState(task Task) error {
 
 		nodeInfo := scheduler.nodeMgr.Get(targetNode)
 		if nodeInfo == nil {
+			if entry, ok := scheduler.tasks.Get(task.ID()); ok &&
+				entry.task == task &&
+				entry.stage == taskProcessing &&
+				scheduler.isOfflineMoveSourceReduce(task, action) {
+				continue
+			}
 			mlog.Warn(task.Context(), "task stale due to node not found", mlog.String("task", task.String()), mlog.Int64("nodeID", targetNode))
 			return merr.WrapErrNodeNotFound(targetNode)
 		}
