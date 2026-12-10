@@ -16,6 +16,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/txn"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/util/function"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
@@ -228,6 +229,9 @@ func (impl *shardInterceptor) handleLegacyInsert(ctx context.Context, msg messag
 	if header.SchemaVersion == nil {
 		schemaVersion = function.LatestFunctionRunnerVersion
 	}
+	if ctx, err = impl.prepareCipherForAppend(ctx, msg, collectionID, nil); err != nil {
+		return nil, err
+	}
 	// Write-before function materialization is version-gated: it only runs once
 	// the whole cluster has confirmed version >= GateVersion (config default
 	// "auto"); before that the write path keeps the legacy format. The gate is
@@ -313,9 +317,12 @@ func (impl *shardInterceptor) handleDeleteMessage(ctx context.Context, msg messa
 		// The collection can not be deleted at current shard, ignored
 		return nil, status.NewUnrecoverableError(err.Error())
 	}
-
-	impl.shardManager.RecordDelete(msg.VChannel(), msg.TimeTick(), header.GetRows(), uint64(msg.EstimateSize()))
-	return appendOp(ctx, msg)
+	if ctx, err := impl.prepareCipherForAppend(ctx, msg, header.GetCollectionId(), nil); err != nil {
+		return nil, err
+	} else {
+		impl.shardManager.RecordDelete(msg.VChannel(), msg.TimeTick(), header.GetRows(), uint64(msg.EstimateSize()))
+		return appendOp(ctx, msg)
+	}
 }
 
 // handleManualFlushMessage handles the manual flush message.
@@ -616,6 +623,9 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 		return nil, errors.Join(status.NewUnrecoverableError("row-write schema has no primary key"), err)
 	}
 	mutable.primary = primary
+	if ctx, err = impl.prepareCipherForAppend(ctx, msg, collectionID, schema); err != nil {
+		return nil, err
+	}
 	materialized := false
 	if paramtable.Get().FunctionCfg.EnableWriteBeforeMaterialization.GetAsBool() {
 		materialized, err = function.GetManager().Materialize(function.WithDeferredPreparation(ctx), collectionID, WALFunctionRunnerKey(msg.VChannel()), version, mutable)
@@ -765,4 +775,69 @@ func insertOrUpsertSizingError(err error) error {
 
 func insertOrUpsertBodyDecodeError(ctx context.Context, err error) error {
 	return status.RowWriteDecodeError(ctx, err)
+}
+
+// prepareCipherForAppend validates KMS access and acquires the encryptor before
+// any segment stats or delete accounting mutation, attaching it to ctx for
+// WAL-boundary encryption in wal_adaptor.
+func (impl *shardInterceptor) prepareCipherForAppend(
+	ctx context.Context,
+	msg message.MutableMessage,
+	collectionID int64,
+	schema *schemapb.CollectionSchema,
+) (context.Context, error) {
+	if message.HasCipherHeader(msg) {
+		if message.HasCipherExpected(msg) {
+			return nil, status.NewUnrecoverableError("message cannot carry both cipher header and cipher expected marker")
+		}
+		return ctx, nil
+	}
+
+	expectedEzID, hasExpected, err := message.CipherExpectedEzID(msg)
+	if err != nil {
+		return nil, errors.Join(status.NewUnrecoverableError("invalid cipher expected marker: %v", err), err)
+	}
+
+	if schema == nil {
+		schema = impl.shardManager.GetCollectionSchemaSnapshot(collectionID)
+	}
+	var schemaEZ *hookutil.EZ
+	if schema != nil {
+		schemaEZ = hookutil.GetEzByCollProperties(schema.GetProperties(), collectionID)
+	}
+
+	var ezID int64
+	switch {
+	case hasExpected:
+		if schemaEZ != nil && schemaEZ.EzID != expectedEzID {
+			return nil, status.NewUnrecoverableError(
+				"cipher expected ezID %d mismatches collection %d schema ezID %d",
+				expectedEzID, collectionID, schemaEZ.EzID,
+			)
+		}
+		ezID = expectedEzID
+	case schemaEZ != nil:
+		ezID = schemaEZ.EzID
+	default:
+		return ctx, nil
+	}
+
+	prepared, err := message.PrepareCipher(ezID, collectionID)
+	if err != nil {
+		return nil, classifyPrepareCipherError(ctx, err)
+	}
+	return utility.WithPreparedCipher(ctx, prepared), nil
+}
+
+func classifyPrepareCipherError(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if message.IsKmsKeyInvalidError(err) {
+		return errors.Join(status.NewUnrecoverableError("kms key invalid when preparing WAL cipher: %v", err), err)
+	}
+	if message.IsRetryableCipherError(err) {
+		return status.NewInner("transient cipher error when preparing WAL cipher: %v", err)
+	}
+	return errors.Join(status.NewUnrecoverableError("failed to prepare WAL cipher: %v", err), err)
 }

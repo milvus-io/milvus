@@ -10385,6 +10385,9 @@ type streamingConfig struct {
 	// logging
 	LoggingAppendSlowThreshold ParamItem `refreshable:"true"`
 
+	// wal cipher
+	WALCipherEncryptAtStorageBoundary ParamItem `refreshable:"true"`
+
 	// partial update
 	PartialUpdateEnableCAS             ParamItem `refreshable:"false"`
 	PartialUpdateVersionIndexMaxBytes  ParamItem `refreshable:"false"`
@@ -10788,6 +10791,15 @@ If the wal implementation is woodpecker, the minimum threshold is 3s`,
 		Export:       true,
 	}
 	p.LoggingAppendSlowThreshold.Init(base.mgr)
+
+	p.WALCipherEncryptAtStorageBoundary = ParamItem{
+		Key:          "streaming.walCipher.encryptAtStorageBoundary",
+		Version:      "3.1.0",
+		DefaultValue: "false",
+		Export:       false,
+		Doc:          "Whether Proxy defers WAL body encryption to the StreamingNode storage boundary (sending _ce instead of _ch). Enable only after all StreamingNodes (including CDC secondaries) support WAL-boundary encryption and inter-node gRPC TLS is active.",
+	}
+	p.WALCipherEncryptAtStorageBoundary.Init(base.mgr)
 
 	p.PartialUpdateEnableCAS = ParamItem{
 		Key:          "streaming.partialUpdate.enableCAS",
