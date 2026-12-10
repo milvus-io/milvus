@@ -96,3 +96,5 @@ decoded sizing. When decoding is needed, admission reuses one body within each
 attempt for function materialization, writeback and partition sizing. This is
 local ownership, not a mutable body cache: redo starts a fresh attempt. Header-only segment assignment
 does not change the rows. Function outputs are encoded only when changed.
+
+Segment sealing and allocation fences are selected by the message-specific append handler. Selecting BARRIER alone does not seal a segment or request an L1/L0 flush. It delays subsequent persistence in scope until the consuming ACK succeeds. See [Broadcast ACK ordering modes](../../../design-docs/design_docs/wal/broadcast_ack_mode.md).

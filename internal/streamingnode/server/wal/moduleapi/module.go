@@ -79,8 +79,9 @@ type DirtySnapshot interface {
 }
 
 type Runtime struct {
-	Scheduler AsyncTaskScheduler
-	Notifier  ModuleNotifier
+	Scheduler    AsyncTaskScheduler
+	Notifier     ModuleNotifier
+	FlushBarrier *FlushBarrier
 }
 
 type AsyncTaskScheduler interface {

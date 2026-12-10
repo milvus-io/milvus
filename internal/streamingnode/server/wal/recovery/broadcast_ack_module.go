@@ -14,32 +14,35 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/commonpbutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 )
 
-const broadcastAckAttemptTimeout = 100 * time.Millisecond
+const broadcastAckRetryInterval = 200 * time.Millisecond
 
 type broadcastAckModule struct {
-	runtime   moduleapi.Runtime
-	ctx       context.Context
-	cancel    context.CancelFunc
-	closeOnce sync.Once
-	workerWG  sync.WaitGroup
-	ackTaskMu sync.Mutex
-	ackTasks  []*broadcastAckTask
-	wakeup    chan struct{}
-	ack       func(context.Context, message.ImmutableMessage) error
+	runtime    moduleapi.Runtime
+	ctx        context.Context
+	cancel     context.CancelFunc
+	retryDelay time.Duration
+	closeOnce  sync.Once
+	workerMu   sync.Mutex
+	closed     bool
+	workerWG   sync.WaitGroup
+	ackTaskMu  sync.Mutex
+	ackTasks   []*broadcastAckTask
+	wakeup     chan struct{}
+	ack        func(context.Context, message.ImmutableMessage) error
 }
 
 func newBroadcastAckModule(runtime moduleapi.Runtime) *broadcastAckModule {
 	ctx, cancel := context.WithCancel(context.Background()) // #nosec G118 -- Close invokes the retained cancel function.
 	m := &broadcastAckModule{
-		runtime: runtime,
-		ctx:     ctx,
-		cancel:  cancel,
-		wakeup:  make(chan struct{}, 1),
+		runtime:    runtime,
+		ctx:        ctx,
+		cancel:     cancel,
+		retryDelay: broadcastAckRetryInterval,
+		wakeup:     make(chan struct{}, 1),
 		ack: func(ctx context.Context, msg message.ImmutableMessage) error {
 			return streaming.WAL().Broadcast().Ack(ctx, msg)
 		},
@@ -59,7 +62,8 @@ func (m *broadcastAckModule) Accept(
 	task := &broadcastAckTask{
 		module:       m,
 		owner:        owner,
-		resourceKeys: normalizeBroadcastAckResourceKeys(owner.Message().BroadcastHeader().ResourceKeys.Collect()),
+		vchannel:     owner.Message().VChannel(),
+		pchannelWide: owner.Message().IsPChannelLevel(),
 	}
 	m.ackTaskMu.Lock()
 	m.ackTasks = append(m.ackTasks, task)
@@ -67,7 +71,7 @@ func (m *broadcastAckModule) Accept(
 	owner.RegisterExclusiveCallback(func() {
 		task.poisoned = owner.IsPoisoned()
 		if task.poisoned {
-			// Release payload memory, but keep this task as a resource-ordering
+			// Release payload memory, but keep this task as a shard-ordering
 			// blocker. Failed local work must not be acknowledged to the coordinator.
 			owner.Release()
 		}
@@ -96,7 +100,7 @@ func (m *broadcastAckModule) wakeDispatcher() {
 }
 
 func (m *broadcastAckModule) dispatchReadyTasks() {
-	if m.runtime.Scheduler == nil || m.ctx.Err() != nil {
+	if m.ctx.Err() != nil {
 		return
 	}
 
@@ -116,15 +120,33 @@ func (m *broadcastAckModule) dispatchReadyTasks() {
 	m.ackTaskMu.Unlock()
 
 	for _, task := range readyTasks {
-		m.runtime.Scheduler.Submit(task, nodescheduler.WithPriority(20))
+		if m.beginWorker() {
+			go func() {
+				defer m.workerWG.Done()
+				task.execute(m.ctx)
+			}()
+		}
 	}
 }
 
 func (m *broadcastAckModule) Close() {
 	m.closeOnce.Do(func() {
+		m.workerMu.Lock()
+		m.closed = true
 		m.cancel()
+		m.workerMu.Unlock()
 		m.workerWG.Wait()
 	})
+}
+
+func (m *broadcastAckModule) beginWorker() bool {
+	m.workerMu.Lock()
+	defer m.workerMu.Unlock()
+	if m.closed {
+		return false
+	}
+	m.workerWG.Add(1)
+	return true
 }
 
 func (m *broadcastAckModule) finishTask(task *broadcastAckTask) {
@@ -149,71 +171,53 @@ func (m *broadcastAckModule) compactCompletedTasksLocked() {
 type broadcastAckTask struct {
 	module       *broadcastAckModule
 	owner        message.OwnedImmutableMessage
-	resourceKeys []message.ResourceKey
+	vchannel     string
+	pchannelWide bool
 	exclusive    atomic.Bool
 	poisoned     bool // Published by exclusive.Store after the last consumer releases.
 	inFlight     bool
 	completed    bool
 }
 
-func (t *broadcastAckTask) Execute(ctx context.Context) error {
-	// Legacy import completion has no additional deadline. Scheduler
-	// cancellation and module shutdown still stop an in-flight attempt.
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	stop := context.AfterFunc(t.module.ctx, cancel)
-	defer stop()
-	if t.module.ctx.Err() != nil {
-		return t.module.ctx.Err()
+// execute owns no NodeScheduler slot. The same shard stays queued through retry,
+// while CChannel and other shards can finish the prerequisites this ACK needs.
+func (t *broadcastAckTask) execute(ctx context.Context) {
+	err := retry.Do(ctx, func() error {
+		// Historical business-channel CommitImport owns a pre-ACK RPC.
+		// Retry it in this lane independently of the broadcast ACK mode.
+		if err := ackLegacyCommitImport(ctx, t.owner.Message()); err != nil {
+			return err
+		}
+		return t.module.ack(ctx, t.owner.Message())
+	}, retry.AttemptAlways(), retry.Sleep(t.module.retryDelay))
+	if err != nil || ctx.Err() != nil {
+		return
 	}
-	if err := ackLegacyCommitImport(ctx, t.owner.Message()); err != nil {
-		return nodescheduler.ErrDelay
-	}
-	ackCtx, ackCancel := context.WithTimeout(ctx, broadcastAckAttemptTimeout)
-	defer ackCancel()
-	if err := t.module.ack(ackCtx, t.owner.Message()); err != nil {
-		return nodescheduler.ErrDelay
+	if msg := t.owner.Message(); message.IsAckBarrier(msg) {
+		if t.pchannelWide {
+			t.module.runtime.FlushBarrier.ReleasePChannel(msg.TimeTick())
+		} else if !funcutil.IsControlChannel(t.vchannel) {
+			t.module.runtime.FlushBarrier.Release(t.vchannel, msg.TimeTick())
+		}
 	}
 	t.owner.Release()
 	t.module.finishTask(t)
-	return nil
-}
-
-func normalizeBroadcastAckResourceKeys(keys []message.ResourceKey) []message.ResourceKey {
-	if len(keys) == 0 {
-		return []message.ResourceKey{message.NewExclusiveClusterResourceKey()}
-	}
-	for _, key := range keys {
-		if key.Domain == message.NewSharedClusterResourceKey().Domain {
-			return keys
-		}
-	}
-	return append(keys, message.NewSharedClusterResourceKey())
 }
 
 func hasEarlierBroadcastAckConflict(earlier []*broadcastAckTask, task *broadcastAckTask) bool {
 	for _, candidate := range earlier {
-		if broadcastAckResourceKeysConflict(candidate.resourceKeys, task.resourceKeys) {
+		if candidate.completed {
+			continue
+		}
+		if candidate.pchannelWide || task.pchannelWide {
+			return true
+		}
+		if candidate.vchannel == task.vchannel {
 			return true
 		}
 	}
 	return false
 }
-
-func broadcastAckResourceKeysConflict(left, right []message.ResourceKey) bool {
-	for _, leftKey := range left {
-		for _, rightKey := range right {
-			if leftKey.Domain == rightKey.Domain &&
-				leftKey.Key == rightKey.Key &&
-				(!leftKey.Shared || !rightKey.Shared) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-var _ nodescheduler.Task = (*broadcastAckTask)(nil)
 
 // ackLegacyCommitImport preserves the old flusher's completion owner when a
 // new StreamingNode replays an old CommitImport. Keep the message owner until

@@ -331,8 +331,8 @@ func (impl *shardInterceptor) handleManualFlushMessage(ctx context.Context, msg 
 		// CreateCollection's business-channel ACKs. Its ID is never reused, so a
 		// missing shard here means Drop overtook the flush (including on retry
 		// after WAL recovery). Append an empty best-effort flush for the dropped
-		// collection. It follows normal consuming ACK/resource-key ordering without
-		// an additional dependency on Drop completion. Never synthesize an ACK or
+		// collection. Its consuming ACK follows Drop in the same VChannel lane,
+		// even when a rename changed the collection-name resource key. Never synthesize an ACK or
 		// apply this exception to historical/replicated flushes or other errors.
 		segmentIDs = nil
 	}

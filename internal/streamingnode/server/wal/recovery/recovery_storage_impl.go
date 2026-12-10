@@ -31,6 +31,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls"
+	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -250,9 +251,11 @@ func newRecoveryStorage(channel types.PChannelInfo, cp *utility.WALCheckpoint, o
 	}
 	rs.taskScheduler = newScopedTaskScheduler(rs.nodeScheduler)
 	rs.taskScheduler.admission = rs.persistence
+	rs.flushBarrier = &moduleapi.FlushBarrier{}
 	rs.broadcastAck = newBroadcastAckModule(moduleapi.Runtime{
-		Scheduler: rs.taskScheduler,
-		Notifier:  rs,
+		Scheduler:    rs.taskScheduler,
+		Notifier:     rs,
+		FlushBarrier: rs.flushBarrier,
 	})
 	return rs
 }
@@ -271,6 +274,7 @@ type recoveryStorageImpl struct {
 	cleanupChanged          <-chan struct{}
 	rejectedCleanupRevision int64
 	consumedThrough         func(uint64)
+	flushBarrier            *moduleapi.FlushBarrier
 	mlog.Binder
 	backgroundTaskNotifier  *syncutil.AsyncTaskNotifier[struct{}]
 	cfg                     *config
@@ -357,8 +361,9 @@ func (r *recoveryStorageImpl) initRecoveryModules(
 		return err
 	}
 	moduleRuntime := moduleapi.Runtime{
-		Scheduler: r.taskScheduler,
-		Notifier:  r,
+		Scheduler:    r.taskScheduler,
+		Notifier:     r,
+		FlushBarrier: r.flushBarrier,
 	}
 	l0Writer := l0materializer.NewSyncMaterializer(
 		resource.Resource().ChunkManager(),
@@ -684,6 +689,13 @@ func (r *recoveryStorageImpl) observeMessage(ctx context.Context, msg message.Im
 		return nil
 	}
 	owner := r.ackTracker.Track(msg)
+	if message.IsAckBarrier(msg) {
+		if msg.IsPChannelLevel() {
+			r.flushBarrier.BlockPChannelAfter(msg.TimeTick(), msg.TimeTick())
+		} else if !funcutil.IsControlChannel(msg.VChannel()) {
+			r.flushBarrier.BlockAfter(msg.VChannel(), msg.TimeTick(), msg.TimeTick())
+		}
+	}
 	r.refreshRecoveryTail()
 	r.metrics.ObserveObservedTimeTick(msg.TimeTick())
 	dispatch := owner.Clone()

@@ -110,41 +110,31 @@ func TestBroadcastDataMessageCompletesAfterConsumersAndCoordinatorAck(t *testing
 	t.Cleanup(storage.metrics.Close)
 	module := &retainingRecoveryModule{}
 	installRetainingManager(t, storage, module)
-	scheduler := &recordingAckTaskScheduler{}
-	storage.broadcastAck = newBroadcastAckModule(moduleapi.Runtime{Scheduler: scheduler})
-	attempts := 0
-	storage.broadcastAck.ack = func(context.Context, message.ImmutableMessage) error {
-		attempts++
-		if attempts == 1 {
-			return errors.New("coordinator unavailable")
+	t.Cleanup(storage.broadcastAck.Close)
+	events := make(chan uint64, 1)
+	release := make(chan struct{})
+	storage.broadcastAck.ack = func(ctx context.Context, msg message.ImmutableMessage) error {
+		events <- msg.TimeTick()
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
 		}
-		return nil
 	}
 	msg := newBroadcastAckMessage(t, message.NewCreateCollectionMessageBuilderV1().
 		WithBroadcast([]string{"test-vchannel"}).
 		WithHeader(&message.CreateCollectionMessageHeader{CollectionId: 1}).
 		WithBody(&msgpb.CreateCollectionRequest{}))
-
 	storage.observeMessage(context.Background(), msg)
-
 	require.NotNil(t, module.handle)
-	require.Empty(t, scheduler.snapshot())
+	require.Empty(t, events)
 	assert.Equal(t, uint64(10), storage.ackTracker.CompletedPoint().TimeTick)
-	assert.Zero(t, attempts)
-
 	module.handle.Release()
+	require.Equal(t, msg.TimeTick(), awaitAckEvent(t, events))
 	assert.Equal(t, uint64(10), storage.ackTracker.CompletedPoint().TimeTick)
-	first := scheduler.waitTask(t)
-	require.ErrorIs(t, first.Execute(context.Background()), nodescheduler.ErrDelay)
-	assert.Equal(t, 1, attempts)
-	assert.Equal(t, uint64(10), storage.ackTracker.CompletedPoint().TimeTick)
-
-	require.Len(t, scheduler.snapshot(), 1)
-	require.NoError(t, first.Execute(context.Background()))
-	assert.Equal(t, 2, attempts)
-	completed := storage.ackTracker.CompletedPoint()
-	assert.True(t, msg.LastConfirmedMessageID().EQ(completed.MessageID))
-	assert.Equal(t, msg.TimeTick(), completed.TimeTick)
+	close(release)
+	require.Eventually(t, func() bool { return storage.ackTracker.CompletedPoint().TimeTick == msg.TimeTick() }, time.Second, time.Millisecond)
 }
 
 func TestReplayDoesNotRegressCheckpoint(t *testing.T) {
@@ -542,8 +532,8 @@ func TestBroadcastFlushWaitsForL0AndCloseDoesNotCompleteIt(t *testing.T) {
 			require.NoError(t, err)
 			storage.vchannelManager = manager
 			storage.summaryManager = summary
-			acked := false
-			storage.broadcastAck.ack = func(context.Context, message.ImmutableMessage) error { acked = true; return nil }
+			acked := make(chan struct{})
+			storage.broadcastAck.ack = func(context.Context, message.ImmutableMessage) error { close(acked); return nil }
 			raw := newBroadcastAckMessageWith(t, message.NewManualFlushMessageBuilderV2().WithBroadcast([]string{"v1"}).
 				WithHeader(&message.ManualFlushMessageHeader{}).WithBody(&message.ManualFlushMessageBody{}), 1, 20)
 			storage.observeMessage(ctx, raw)
@@ -553,21 +543,23 @@ func TestBroadcastFlushWaitsForL0AndCloseDoesNotCompleteIt(t *testing.T) {
 			require.Equal(t, uint64(10), storage.ackTracker.CompletedPoint().TimeTick)
 			if closeBeforeOutput {
 				storage.closeRecoveryResources()
-				require.False(t, acked)
+				select {
+				case <-acked:
+					t.Fatal("unfinished L0 work was acknowledged")
+				default:
+				}
 				require.Equal(t, uint64(10), storage.ackTracker.CompletedPoint().TimeTick)
 				require.False(t, storage.broadcastAck.ackTasks[0].exclusive.Load(), "close cannot release the pending L0 handle as success")
 				return
 			}
 			require.NoError(t, l0Task.Execute(ctx))
-			require.False(t, acked)
-			require.Equal(t, uint64(10), storage.ackTracker.CompletedPoint().TimeTick, "Coordinator Ack is still required")
 			select {
-			case ackTask := <-tasks:
-				require.NoError(t, ackTask.Execute(ctx))
+			case <-acked:
 			case <-time.After(time.Second):
 				t.Fatal("L0 completion did not wake BroadcastAck")
 			}
-			require.True(t, acked)
+			require.Eventually(t, func() bool { return storage.ackTracker.CompletedPoint().TimeTick == 20 }, time.Second, time.Millisecond)
+
 			require.Equal(t, uint64(20), storage.ackTracker.CompletedPoint().TimeTick)
 		})
 	}
@@ -595,15 +587,15 @@ func TestBroadcastFlushAllWaitsForEveryVChannel(t *testing.T) {
 	require.NoError(t, err)
 	storage.vchannelManager = manager
 	storage.summaryManager = summary
-	acked := false
+	acked := make(chan struct{})
 	storage.broadcastAck.ack = func(context.Context, message.ImmutableMessage) error {
-		acked = true
+		close(acked)
 		return nil
 	}
 	raw := newBroadcastAckMessageWith(t, message.NewFlushAllMessageBuilderV2().
 		WithClusterLevelBroadcast(message.ClusterChannels{
 			Channels: []string{storage.channel.Name}, ControlChannel: funcutil.GetControlChannel(storage.channel.Name),
-		}, message.OptBuildBroadcastAckSyncUp()).
+		}, message.OptBuildBroadcastAckMode(message.BroadcastAckModeSyncUp)).
 		WithHeader(&message.FlushAllMessageHeader{}).WithBody(&message.FlushAllMessageBody{}), 1, 20)
 	storage.observeMessage(ctx, raw)
 	require.Len(t, tasks, 2, "the control-channel copy must flush every VChannel on its PChannel")
@@ -611,15 +603,19 @@ func TestBroadcastFlushAllWaitsForEveryVChannel(t *testing.T) {
 	require.NoError(t, first.Execute(ctx))
 	require.False(t, storage.broadcastAck.ackTasks[0].exclusive.Load(), "one unfinished VChannel must block Ack")
 	require.Empty(t, tasks)
-	require.False(t, acked)
+	select {
+	case <-acked:
+		t.Fatal("unfinished L0 work was acknowledged")
+	default:
+	}
 	require.NoError(t, second.Execute(ctx))
 	select {
-	case ackTask := <-tasks:
-		require.NoError(t, ackTask.Execute(ctx))
+	case <-acked:
 	case <-time.After(time.Second):
 		t.Fatal("all VChannel completions did not wake BroadcastAck")
 	}
-	require.True(t, acked)
+	require.Eventually(t, func() bool { return storage.ackTracker.CompletedPoint().TimeTick == 20 }, time.Second, time.Millisecond)
+
 	require.Equal(t, uint64(10), storage.GetCheckpoint(ctx).TimeTick, "Ack must not wait for global checkpoint publication")
 	batch := storage.consumeDirtySnapshot()
 	require.NotNil(t, batch)
@@ -764,6 +760,43 @@ func TestSummaryFailureNotifiesWALOwner(t *testing.T) {
 			}
 			require.Equal(t, uint64(10), recovery.summaryManager.LastAcked())
 			require.Equal(t, uint64(10), recovery.GetCheckpoint(ctx).TimeTick)
+		})
+	}
+}
+
+func TestObservedBroadcastBarrierScopes(t *testing.T) {
+	for _, tc := range []struct {
+		name, channel                    string
+		global, blocksFirst, blocksOther bool
+	}{
+		{"shard", "p_1v0", false, true, false},
+		{"control", funcutil.GetControlChannel("p"), false, false, false},
+		{"physical", funcutil.GetControlChannel("p"), true, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			storage := newTestRecoveryStorage(t, &utility.WALCheckpoint{MessageID: walimplstest.NewTestMessageID(1), TimeTick: 10})
+			t.Cleanup(storage.metrics.Close)
+			t.Cleanup(storage.broadcastAck.Close)
+			module := &retainingRecoveryModule{}
+			installRetainingManager(t, storage, module)
+			storage.broadcastAck.ack = func(context.Context, message.ImmutableMessage) error { return nil }
+			var msg message.ImmutableMessage
+			if tc.global {
+				msg = newBroadcastAckMessageWith(t, message.NewFlushAllMessageBuilderV2().
+					WithHeader(&message.FlushAllMessageHeader{}).WithBody(&message.FlushAllMessageBody{}).
+					WithClusterLevelBroadcast(message.ClusterChannels{Channels: []string{"p"}, ControlChannel: tc.channel}, message.OptBuildBroadcastAckBarrier()), 1, 20)
+			} else {
+				msg = ackLaneMessage(t, tc.channel, 20, message.OptBuildBroadcastAckBarrier())
+			}
+			require.NoError(t, storage.observeMessage(t.Context(), msg))
+			b := storage.flushBarrier
+			require.True(t, b.Allows("p_1v0", 20))
+			require.Equal(t, !tc.blocksFirst, b.Allows("p_1v0", 21))
+			require.Equal(t, !tc.blocksOther, b.Allows("p_2v0", 21))
+			module.handle.Release()
+			require.Eventually(t, func() bool { return storage.ackTracker.CompletedPoint().TimeTick == 20 }, time.Second, time.Millisecond)
+			require.True(t, b.Allows("p_1v0", 21))
+			require.True(t, b.Allows("p_2v0", 21))
 		})
 	}
 }

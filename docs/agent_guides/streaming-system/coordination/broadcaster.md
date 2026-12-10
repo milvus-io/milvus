@@ -235,7 +235,7 @@ PENDING → TOMBSTONE → DONE (removed from catalog)
 REPLICATED → TOMBSTONE → DONE (removed from catalog)
 ```
 
-- **PENDING**: Created, awaiting WAL append and ACK. After append, FastAck self-acks all VChannels immediately (unless `AckSyncUp` is set, in which case waits for consumer-side ACK).
+- **PENDING**: Created, awaiting WAL append and ACK. After append, FastAck self-acks all VChannels immediately in NONE mode. SYNC_UP and BARRIER wait for consuming-side ACK.
 - **REPLICATED**: Task created on secondary cluster from replicated ImmutableMessage (no resource lock held). Execution order guaranteed by CChannel TimeTick ordering in `ackCallbackScheduler`.
 - **TOMBSTONE**: All ACK callbacks complete, resource locks released. Awaiting GC.
 - **DONE**: Removed from catalog.
@@ -252,3 +252,11 @@ automatically includes CChannel; its copy has no data to flush. The business-cha
 waits for both L1 and L0 completion, without waiting for global recovery checkpoint
 publication. Flush returns an empty pending segment list and preserves the existing
 flushed-segment listing. See [Flush API completion](../../../design-docs/design_docs/wal/broadcast_ack_module.md#flush-api-completion).
+
+## Consuming ACK order
+
+StreamingNode preserves FIFO order within each VChannel and the CChannel.
+A PChannel-level copy orders every lane on its PChannel. BARRIER also fences
+later L1/L0 output in the copy's scope until its local ACK succeeds. Ordinary
+control copies have no data fence. Coordinator resource keys continue to order
+callback execution. See [Broadcast ACK ordering modes](../../../design-docs/design_docs/wal/broadcast_ack_mode.md).

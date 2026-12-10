@@ -5,7 +5,7 @@ existing resource keys. They abort incomplete transactions in their WAL lock sco
 instead of waiting for source replication. AckSyncUp still proves local L1/L0
 completion; this operation does not promise source catch-up. A local ManualFlush
 overtaken by collection Drop becomes an empty best-effort WAL operation. It follows
-normal resource-key ACK ordering and adds no dependency on Drop completion.
+the same VChannel ACK lane and waits for the preceding Drop, including after a rename.
 
 FlushAll returns per-PChannel `ImmutableMessage` copies without `_ur`, so Backup
 can explicitly replicate them to align positions on a secondary. Message IDs,
