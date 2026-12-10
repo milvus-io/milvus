@@ -22,9 +22,11 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <chrono>
 #include <exception>
 #include <memory>
 #include <string>
+#include <type_traits>
 
 #include "common/Common.h"
 #include "common/EasyAssert.h"
@@ -33,6 +35,7 @@
 #include "common/protobuf_utils.h"
 #include "exec/QueryContext.h"
 #include "exec/Task.h"
+#include "exec/ExplainRecorder.h"
 #include "exec/operator/AggregationNode.h"
 #include "exec/operator/CallbackSink.h"
 #include "exec/operator/ElementFilterBitsNode.h"
@@ -47,6 +50,7 @@
 #include "exec/operator/SearchGroupByNode.h"
 #include "exec/operator/VectorSearchNode.h"
 #include "exec/operator/QueryOrderByNode.h"
+#include "expr/ITypeExpr.h"
 #include "fmt/core.h"
 #include "folly/Executor.h"
 #include "folly/Unit.h"
@@ -57,6 +61,120 @@
 
 namespace milvus {
 namespace exec {
+
+namespace {
+
+const char*
+ExplainOpDomain(ExplainOp kind,
+                bool element_level_search,
+                bool has_element_filter,
+                bool has_aggregation) noexcept {
+    switch (kind) {
+        case proto::explain::EXPLAIN_OP_ELEMENT_FILTER:
+        case proto::explain::EXPLAIN_OP_ITERATIVE_ELEMENT_FILTER:
+            return "element";
+        case proto::explain::EXPLAIN_OP_VECTOR_SEARCH:
+        case proto::explain::EXPLAIN_OP_ITERATIVE_FILTER:
+        case proto::explain::EXPLAIN_OP_GROUP_BY:
+        case proto::explain::EXPLAIN_OP_RESCORE:
+            return element_level_search ? "element" : "";
+        case proto::explain::EXPLAIN_OP_PROJECT:
+            return (element_level_search || has_element_filter) ? "element"
+                                                                : "";
+        case proto::explain::EXPLAIN_OP_ORDER_BY:
+            return (element_level_search ||
+                    (has_element_filter && !has_aggregation))
+                       ? "element"
+                       : "";
+        default:
+            return "";
+    }
+}
+
+void
+RegisterOpsFromNodes(
+    const std::vector<std::shared_ptr<const ::milvus::plan::PlanNode>>&
+        plannodes,
+    bool element_level_search,
+    ExplainRecorder* explain,
+    const Schema* schema) {
+    if (explain == nullptr) {
+        return;
+    }
+    bool has_element_filter = false;
+    bool has_aggregation = false;
+    bool has_mvcc = false;
+    std::vector<ExplainOp> kinds(plannodes.size(),
+                                 proto::explain::EXPLAIN_OP_UNKNOWN);
+    for (size_t i = 0; i < plannodes.size(); ++i) {
+        const auto kind = plannodes[i] ? plannodes[i]->explain_op()
+                                       : proto::explain::EXPLAIN_OP_UNKNOWN;
+        kinds[i] = kind;
+        if (kind == proto::explain::EXPLAIN_OP_ELEMENT_FILTER) {
+            has_element_filter = true;
+        } else if (kind == proto::explain::EXPLAIN_OP_AGGREGATION) {
+            has_aggregation = true;
+        } else if (kind == proto::explain::EXPLAIN_OP_MVCC) {
+            has_mvcc = true;
+        }
+    }
+    for (size_t i = 0; i < plannodes.size(); ++i) {
+        const auto kind = kinds[i];
+        if (kind == proto::explain::EXPLAIN_OP_UNKNOWN) {
+            continue;
+        }
+        if (kind == proto::explain::EXPLAIN_OP_FILTER && has_mvcc) {
+            // Skip the parser-synthesized unfiltered AlwaysTrue placeholder
+            // (expr_id == 0) unless collection TTL injects a real filter
+            // predicate into FilterBitsNode at compilation time.
+            const auto* fb = static_cast<const ::milvus::plan::FilterBitsNode*>(
+                plannodes[i].get());
+            if (schema == nullptr || !schema->get_ttl_field_id().has_value()) {
+                const auto always_true =
+                    std::dynamic_pointer_cast<const expr::AlwaysTrueExpr>(
+                        fb->filter());
+                if (always_true != nullptr && always_true->expr_id() == 0) {
+                    continue;
+                }
+            }
+        }
+        explain->RegisterOp(static_cast<int32_t>(i),
+                            kind,
+                            ExplainOpDomain(kind,
+                                            element_level_search,
+                                            has_element_filter,
+                                            has_aggregation));
+    }
+}
+
+void
+LinearizePlanNodes(
+    const std::shared_ptr<const ::milvus::plan::PlanNode>& node,
+    std::vector<std::shared_ptr<const ::milvus::plan::PlanNode>>& out) {
+    if (!node) {
+        return;
+    }
+    const auto& sources = node->sources();
+    if (!sources.empty()) {
+        LinearizePlanNodes(sources[0], out);
+    }
+    out.push_back(node);
+}
+
+}  // namespace
+
+void
+RegisterPlanOps(const std::shared_ptr<const ::milvus::plan::PlanNode>& root,
+                bool element_level_search,
+                ExplainRecorder* explain,
+                const Schema* schema) {
+    if (explain == nullptr || !root) {
+        return;
+    }
+    std::vector<std::shared_ptr<const ::milvus::plan::PlanNode>> nodes;
+    LinearizePlanNodes(root, nodes);
+    RegisterOpsFromNodes(nodes, element_level_search, explain, schema);
+}
 
 std::atomic_uint64_t BlockingState::num_blocked_drivers_{0};
 
@@ -71,6 +189,18 @@ DriverFactory::CreateDriver(
     const std::function<int(int pipelineid)>& num_drivers) {
     auto driver = std::shared_ptr<Driver>(new Driver());
     ctx->driver_ = driver.get();
+    if (auto* qc = ctx->task_ ? ctx->task_->query_context().get() : nullptr;
+        qc != nullptr && qc->get_explain() != nullptr) {
+        driver->explain_ = qc->get_explain().get();
+        const auto* pg = qc->get_placeholder_group();
+        const bool element_level_search =
+            pg != nullptr && !pg->empty() && pg->at(0).element_level_;
+        const auto schema = qc->get_read_schema();
+        RegisterOpsFromNodes(plannodes_,
+                             element_level_search,
+                             qc->get_explain().get(),
+                             schema.get());
+    }
     std::vector<std::shared_ptr<Operator>> operators;
     operators.reserve(plannodes_.size());
 
@@ -200,6 +330,35 @@ Driver::Run(std::shared_ptr<Driver> self) {
     }
 }
 
+namespace {
+
+template <typename Fn>
+auto
+TimeOperator(ExplainRecorder* explain, Operator* op, Fn&& fn) {
+    if (explain == nullptr) {
+        return fn();
+    }
+    const auto start = std::chrono::steady_clock::now();
+    if constexpr (std::is_void_v<std::invoke_result_t<Fn>>) {
+        fn();
+        explain->AddOpTimeNs(
+            op->get_operator_id(),
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - start)
+                .count());
+    } else {
+        auto res = fn();
+        explain->AddOpTimeNs(
+            op->get_operator_id(),
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - start)
+                .count());
+        return res;
+    }
+}
+
+}  // namespace
+
 void
 Driver::initializeOperators() {
     // Atomically check and set: only the first thread to call this will
@@ -210,7 +369,7 @@ Driver::initializeOperators() {
     if (!operatorsInitialized_.exchange(true, std::memory_order_acq_rel)) {
         // This thread won the initialization race. Perform initialization.
         for (auto& op : operators_) {
-            op->initialize();
+            TimeOperator(explain_, op.get(), [&]() { op->initialize(); });
         }
         // Use release semantics to ensure all initialization writes are
         // visible to other threads before they see the flag as true.
@@ -257,6 +416,9 @@ Driver::Close() {
         [task = ctx_->task_, this]() { Task::RemoveDriver(task, this); });
     std::exception_ptr close_error;
     for (auto& op : operators_) {
+        const auto close_start = explain_ != nullptr
+                                     ? std::chrono::steady_clock::now()
+                                     : std::chrono::steady_clock::time_point{};
         try {
             op->WaitPrefetch();
         } catch (...) {
@@ -269,6 +431,15 @@ Driver::Close() {
         } catch (...) {
             if (close_error == nullptr) {
                 close_error = std::current_exception();
+            }
+        }
+        if (explain_ != nullptr) {
+            const auto ns =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - close_start)
+                    .count();
+            if (ns > 0) {
+                explain_->AddOpTimeNs(op->get_operator_id(), ns);
             }
         }
     }
@@ -384,7 +555,12 @@ Driver::RunInternal(std::shared_ptr<Driver>& self,
                         RowVectorPtr result;
                         {
                             CALL_OPERATOR(
-                                result = op->GetOutput(), op, "GetOutput");
+                                result = TimeOperator(
+                                    explain_,
+                                    op,
+                                    [&]() { return op->GetOutput(); }),
+                                op,
+                                "GetOutput");
                             if (result) {
                                 AssertInfo(
                                     result->size() > 0,
@@ -396,7 +572,12 @@ Driver::RunInternal(std::shared_ptr<Driver>& self,
                         }
                         if (result) {
                             CALL_OPERATOR(
-                                next_op->AddInput(result), next_op, "AddInput");
+                                TimeOperator(
+                                    explain_,
+                                    next_op,
+                                    [&]() { next_op->AddInput(result); }),
+                                next_op,
+                                "AddInput");
                             i += 2;
                             continue;
                         } else {
@@ -415,17 +596,25 @@ Driver::RunInternal(std::shared_ptr<Driver>& self,
                                 return StopReason::kBlock;
                             }
                             if (op->IsFinished()) {
-                                CALL_OPERATOR(next_op->NoMoreInput(),
-                                              next_op,
-                                              "NoMoreInput");
+                                CALL_OPERATOR(
+                                    TimeOperator(
+                                        explain_,
+                                        next_op,
+                                        [&]() { next_op->NoMoreInput(); }),
+                                    next_op,
+                                    "NoMoreInput");
                                 break;
                             }
                         }
                     }
                 } else {
                     {
-                        CALL_OPERATOR(
-                            result = op->GetOutput(), op, "GetOutput");
+                        CALL_OPERATOR(result = TimeOperator(
+                                          explain_,
+                                          op,
+                                          [&]() { return op->GetOutput(); }),
+                                      op,
+                                      "GetOutput");
                         if (result) {
                             AssertInfo(
                                 result->size() > 0,
@@ -454,7 +643,8 @@ void
 Driver::PrefetchAsync() {
     auto prefetch_pool = GetPrefetchThreadPool();
     for (auto& op : operators_) {
-        op->PrefetchAsync(prefetch_pool);
+        TimeOperator(
+            explain_, op.get(), [&]() { op->PrefetchAsync(prefetch_pool); });
     }
 }
 

@@ -1264,17 +1264,23 @@ func (sm *Manager) RestoreIndexes(
 		return err
 	}
 
+	// Prepare and validate every index before broadcasting any of them so a late
+	// validation failure does not leave earlier indexes committed to the DDL WAL.
+	prepared := make([]*model.Index, 0, len(snapshotData.Indexes))
 	for _, indexInfo := range snapshotData.Indexes {
 		idx, err := sm.prepareRestoredIndex(ctx, coll.Schema, collectionID, indexInfo)
 		if err != nil {
 			return err
 		}
+		prepared = append(prepared, idx)
+	}
 
+	for _, idx := range prepared {
 		// Create a new broadcaster for each index
 		// (each broadcaster can only be used once due to resource key lock consumption)
 		b, err := startBroadcaster(ctx, collectionID, snapshotName)
 		if err != nil {
-			return merr.Wrapf(err, "failed to start broadcaster for index %s", indexInfo.GetIndexName())
+			return merr.Wrapf(err, "failed to start broadcaster for index %s", idx.IndexName)
 		}
 
 		// Broadcast CreateIndex message directly to DDL WAL
@@ -1282,9 +1288,9 @@ func (sm *Manager) RestoreIndexes(
 			WithHeader(&message.CreateIndexMessageHeader{
 				DbId:         coll.DatabaseID,
 				CollectionId: collectionID,
-				FieldId:      indexInfo.GetFieldID(),
+				FieldId:      idx.FieldID,
 				IndexId:      idx.IndexID,
-				IndexName:    indexInfo.GetIndexName(),
+				IndexName:    idx.IndexName,
 			}).
 			WithBody(&message.CreateIndexMessageBody{
 				FieldIndex: model.MarshalIndexModel(idx),
@@ -1294,12 +1300,12 @@ func (sm *Manager) RestoreIndexes(
 		)
 		b.Close()
 		if err != nil {
-			return merr.Wrapf(err, "failed to broadcast create index %s", indexInfo.GetIndexName())
+			return merr.Wrapf(err, "failed to broadcast create index %s", idx.IndexName)
 		}
 
 		mlog.Info(ctx, "index restored via DDL WAL broadcast",
-			mlog.String("indexName", indexInfo.GetIndexName()),
-			mlog.Int64("fieldID", indexInfo.GetFieldID()),
+			mlog.String("indexName", idx.IndexName),
+			mlog.Int64("fieldID", idx.FieldID),
 			mlog.Int64("indexID", idx.IndexID))
 	}
 	return nil

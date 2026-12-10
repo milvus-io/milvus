@@ -30,6 +30,7 @@ import (
 	"unsafe"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -38,7 +39,8 @@ import (
 
 // SearchPlan is a wrapper of the underlying C-structure C.CSearchPlan
 type SearchPlan struct {
-	cSearchPlan C.CSearchPlan
+	cSearchPlan  C.CSearchPlan
+	explainLevel planpb.ExplainLevel
 }
 
 func deletePlaceholderGroup(group unsafe.Pointer) {
@@ -54,7 +56,10 @@ func createSearchPlanByExpr(col *CCollection, expr []byte) (*SearchPlan, error) 
 	if err := ConsumeCStatusIntoError(&status); err != nil {
 		return nil, merr.Wrap(err, "Create Plan by expr failed")
 	}
-	return &SearchPlan{cSearchPlan: cPlan}, nil
+	return &SearchPlan{
+		cSearchPlan:  cPlan,
+		explainLevel: planpb.ExplainLevel(C.GetSearchPlanExplainLevel(cPlan)),
+	}, nil
 }
 
 func (plan *SearchPlan) GetTopK() int64 {
@@ -94,6 +99,13 @@ func (plan *SearchPlan) HasTargetEntries() bool {
 // before the plan is deleted.
 func (plan *SearchPlan) FeatureBits() uint64 {
 	return uint64(C.GetSearchPlanFeatureBits(plan.cSearchPlan))
+}
+
+func (plan *SearchPlan) ExplainLevel() planpb.ExplainLevel {
+	if plan == nil {
+		return planpb.ExplainLevel_ExplainLevelNone
+	}
+	return plan.explainLevel
 }
 
 func (plan *SearchPlan) delete() {
@@ -223,6 +235,13 @@ func (req *SearchRequest) FeatureBits() uint64 {
 	return req.plan.FeatureBits()
 }
 
+func (req *SearchRequest) ExplainLevel() planpb.ExplainLevel {
+	if req == nil {
+		return planpb.ExplainLevel_ExplainLevelNone
+	}
+	return req.plan.ExplainLevel()
+}
+
 func (req *SearchRequest) Delete() {
 	if req.plan != nil {
 		req.plan.delete()
@@ -238,6 +257,7 @@ type RetrievePlan struct {
 	maxLimitSize          int64
 	ignoreNonPk           bool
 	candidateMode         bool
+	explainLevel          planpb.ExplainLevel
 	consistencyLevel      commonpb.ConsistencyLevel
 	collectionTTL         typeutil.Timestamp
 	entityTTLPhysicalTime typeutil.Timestamp
@@ -265,6 +285,7 @@ func NewRetrievePlan(col *CCollection,
 		Timestamp:             timestamp,
 		msgID:                 msgID,
 		maxLimitSize:          maxLimitSize,
+		explainLevel:          planpb.ExplainLevel(C.GetRetrievePlanExplainLevel(cPlan)),
 		consistencyLevel:      consistencylevel,
 		collectionTTL:         collectionTTL,
 		entityTTLPhysicalTime: entityTTLPhysicalTime,
@@ -310,6 +331,13 @@ func (plan *RetrievePlan) IsIgnoreNonPk() bool {
 // every segment it ran on, or 0 when the plan does not collect them.
 func (plan *RetrievePlan) FeatureBits() uint64 {
 	return uint64(C.GetRetrievePlanFeatureBits(plan.cRetrievePlan))
+}
+
+func (plan *RetrievePlan) ExplainLevel() planpb.ExplainLevel {
+	if plan == nil {
+		return planpb.ExplainLevel_ExplainLevelNone
+	}
+	return plan.explainLevel
 }
 
 func (plan *RetrievePlan) MsgID() int64 {

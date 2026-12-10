@@ -5958,6 +5958,132 @@ func TestSearchOrderByFields(t *testing.T) {
 	assert.Equal(t, []string{"word_count:desc,book_id:asc", "book_id:asc", "book_id:asc"}, orderByValues)
 }
 
+func TestIndexHintsRESTv2(t *testing.T) {
+	paramtable.Init()
+	paramtable.Get().Save(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key, "false")
+	defer paramtable.Get().Reset(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key)
+
+	mp := mocks.NewMockProxy(t)
+	mp.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(&milvuspb.DescribeCollectionResponse{
+		CollectionName: DefaultCollectionName,
+		Schema:         generateCollectionSchema(schemapb.DataType_Int64, false, true),
+		ShardsNum:      ShardNumDefault,
+		Status:         &StatusSuccess,
+	}, nil).Maybe()
+
+	var capturedQuery map[string]string
+	mp.EXPECT().Query(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, req *milvuspb.QueryRequest) (*milvuspb.QueryResults, error) {
+		capturedQuery = make(map[string]string)
+		for _, pair := range req.GetQueryParams() {
+			capturedQuery[pair.GetKey()] = pair.GetValue()
+		}
+		return &milvuspb.QueryResults{Status: commonSuccessStatus, OutputFields: []string{}, FieldsData: []*schemapb.FieldData{}}, nil
+	}).Once()
+
+	var capturedSearch map[string]string
+	mp.EXPECT().Search(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, req *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
+		capturedSearch = make(map[string]string)
+		for _, pair := range req.GetSearchParams() {
+			capturedSearch[pair.GetKey()] = pair.GetValue()
+		}
+		return &milvuspb.SearchResults{Status: commonSuccessStatus, Results: &schemapb.SearchResultData{TopK: int64(0)}}, nil
+	}).Times(2)
+
+	var capturedOuter, capturedSub map[string]string
+	mp.EXPECT().HybridSearch(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, req *milvuspb.HybridSearchRequest) (*milvuspb.SearchResults, error) {
+		capturedOuter = make(map[string]string)
+		for _, pair := range req.GetRankParams() {
+			capturedOuter[pair.GetKey()] = pair.GetValue()
+		}
+		capturedSub = make(map[string]string)
+		for _, pair := range req.GetRequests()[0].GetSearchParams() {
+			capturedSub[pair.GetKey()] = pair.GetValue()
+		}
+		return &milvuspb.SearchResults{Status: commonSuccessStatus, Results: &schemapb.SearchResultData{TopK: int64(0)}}, nil
+	}).Once()
+
+	testEngine := initHTTPServerV2(mp, false)
+	validateTestCases(t, testEngine, []requestBodyTestCase{
+		{
+			path:        QueryAction,
+			requestBody: []byte(`{"collectionName": "book", "filter": "book_id > 0", "limit": 10, "indexHints": ["idx_a", "idx_b"], "indexHintStrict": true}`),
+		},
+		{
+			path:        SearchAction,
+			requestBody: []byte(`{"collectionName": "book", "data": [[0.1, 0.2]], "annsField": "book_intro", "limit": 4, "indexHints": ["idx_s"], "indexHintStrict": false}`),
+		},
+		{
+			path:        HybridSearchAction,
+			requestBody: []byte(`{"collectionName": "book", "search": [{"data": [[0.1, 0.2]], "annsField": "book_intro", "limit": 4, "indexHints": ["idx_sub"]}], "rerank": {"strategy": "rrf", "params": {"k": 10}}, "limit": 4, "indexHints": ["idx_outer"], "indexHintStrict": true}`),
+		},
+		{
+			path:        SearchAction,
+			requestBody: []byte(`{"collectionName": "book", "data": [[0.1, 0.2]], "annsField": "book_intro", "limit": 4, "searchParams": {"index_hints": ["idx_dup"]}}`),
+			errCode:     1100,
+			errMsg:      "searchParams cannot contain",
+		},
+		{
+			path:        SearchAction,
+			requestBody: []byte(`{"collectionName": "book", "data": [[0.1, 0.2]], "annsField": "book_intro", "limit": 4, "searchParams": {"params": {"index_hint_strict": true}}}`),
+			errCode:     1100,
+			errMsg:      "searchParams cannot contain",
+		},
+		{
+			path:        HybridSearchAction,
+			requestBody: []byte(`{"collectionName": "book", "search": [{"data": [[0.1, 0.2]], "annsField": "book_intro", "limit": 4, "params": {"index_hints": ["idx_sub"]}}], "rerank": {"strategy": "rrf", "params": {"k": 10}}, "limit": 4}`),
+			errCode:     1100,
+			errMsg:      "search.params cannot contain",
+		},
+		{
+			path:        HybridSearchAction,
+			requestBody: []byte(`{"collectionName": "book", "search": [{"data": [[0.1, 0.2]], "annsField": "book_intro", "limit": 4}], "rerank": {"strategy": "rrf", "params": {"k": 10, "index_hints": ["idx_sneaky"]}}, "limit": 4}`),
+			errCode:     1100,
+			errMsg:      "rerank.params cannot contain",
+		},
+		{
+			path:        QueryAction,
+			requestBody: []byte(`{"collectionName": "book", "filter": "book_id > 0", "limit": 10, "indexHints": [null]}`),
+			errCode:     1100,
+			errMsg:      "indexHints elements must be strings",
+		},
+		{
+			path:        SearchAction,
+			requestBody: []byte(`{"collectionName": "book", "data": [[0.1, 0.2]], "annsField": "book_intro", "limit": 4, "indexHints": [123]}`),
+			errCode:     1100,
+			errMsg:      "indexHints elements must be strings",
+		},
+		{
+			path:        QueryAction,
+			requestBody: []byte(`{"collectionName": "book", "filter": "book_id > 0", "limit": 10, "indexHints": {"book_id": "idx_a"}}`),
+			errCode:     1801,
+			errMsg:      "cannot unmarshal",
+		},
+		{
+			path:        QueryAction,
+			requestBody: []byte(`{"collectionName": "book", "filter": "book_id > 0", "limit": 10, "indexHints": "idx_a"}`),
+			errCode:     1801,
+			errMsg:      "cannot unmarshal",
+		},
+	}, false)
+
+	assert.Equal(t, `["idx_a","idx_b"]`, capturedQuery[proxy.IndexHintsKey])
+	assert.Equal(t, "true", capturedQuery[proxy.IndexHintStrictKey])
+	assert.Equal(t, `["idx_s"]`, capturedSearch[proxy.IndexHintsKey])
+	assert.Equal(t, "false", capturedSearch[proxy.IndexHintStrictKey])
+	assert.Equal(t, `["idx_outer"]`, capturedOuter[proxy.IndexHintsKey])
+	assert.Equal(t, "true", capturedOuter[proxy.IndexHintStrictKey])
+	assert.Equal(t, `["idx_sub"]`, capturedSub[proxy.IndexHintsKey])
+
+	// Explicit empty indexHints array forwards "[]" so sub-requests can clear outer hints.
+	validateTestCases(t, testEngine, []requestBodyTestCase{
+		{
+			path:        SearchAction,
+			requestBody: []byte(`{"collectionName": "book", "data": [[0.1, 0.2]], "annsField": "book_intro", "limit": 4, "indexHints": []}`),
+		},
+	}, false)
+	assert.Equal(t, `[]`, capturedSearch[proxy.IndexHintsKey])
+}
+
 func TestAllowInt64(t *testing.T) {
 	paramtable.Init()
 	// disable rate limit
@@ -8715,4 +8841,233 @@ func TestConditionalUpsertAllSkippedResponse(t *testing.T) {
 	assert.EqualValues(t, 0, data["upsertCount"])
 	assert.Equal(t, []interface{}{}, data["upsertIds"])
 	assert.Equal(t, []interface{}{}, data["succIndex"])
+}
+
+func TestRESTfulV2ExplainPassthrough(t *testing.T) {
+	paramtable.Init()
+	paramtable.Get().Save(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key, "false")
+	defer paramtable.Get().Reset(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key)
+
+	mp := mocks.NewMockProxy(t)
+	mp.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(&milvuspb.DescribeCollectionResponse{
+		CollectionName: DefaultCollectionName,
+		Schema:         buildElementNullableStructTestSchema(false),
+		ShardsNum:      ShardNumDefault,
+		Status:         &StatusSuccess,
+	}, nil)
+
+	explainJSONStr := `{"level":"summary","segments":2,"rows_total":1000}`
+	explainDetailJSONStr := `{"level":"detail","segments":1,"rows_total":500,"segments_detail":[{"segment_id":42,"state":"sealed","rows_total":500}]}`
+	explainTextStr := "query (segments=2, rows_total=1000)\n"
+
+	mp.EXPECT().Query(mock.Anything, mock.MatchedBy(func(req *milvuspb.QueryRequest) bool {
+		v, err := funcutil.GetAttrByKeyFromRepeatedKV("explain", req.GetQueryParams())
+		return err == nil && v == "summary"
+	})).Return(&milvuspb.QueryResults{
+		Status: &commonpb.Status{
+			ErrorCode: commonpb.ErrorCode_Success,
+			ExtraInfo: map[string]string{"report_value": "2"},
+		},
+		Explain: &milvuspb.ExplainResult{
+			Format: "json",
+			Text:   explainJSONStr,
+		},
+		OutputFields: []string{"id"},
+		FieldsData: []*schemapb.FieldData{{
+			FieldName: "id",
+			FieldId:   100,
+			Type:      schemapb.DataType_Int64,
+			Field:     &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{1}}}}},
+		}},
+	}, nil).Twice()
+
+	mp.EXPECT().Query(mock.Anything, mock.MatchedBy(func(req *milvuspb.QueryRequest) bool {
+		v, err := funcutil.GetAttrByKeyFromRepeatedKV("explain", req.GetQueryParams())
+		return err == nil && v == "detail"
+	})).Return(&milvuspb.QueryResults{
+		Status: &commonpb.Status{
+			ErrorCode: commonpb.ErrorCode_Success,
+			ExtraInfo: map[string]string{"report_value": "2"},
+		},
+		Explain: &milvuspb.ExplainResult{
+			Format: "json",
+			Text:   explainDetailJSONStr,
+		},
+		OutputFields: []string{"id"},
+		FieldsData: []*schemapb.FieldData{{
+			FieldName: "id",
+			FieldId:   100,
+			Type:      schemapb.DataType_Int64,
+			Field:     &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{1}}}}},
+		}},
+	}, nil).Twice()
+
+	mp.EXPECT().Search(mock.Anything, mock.MatchedBy(func(req *milvuspb.SearchRequest) bool {
+		v, err := funcutil.GetAttrByKeyFromRepeatedKV("explain", req.GetSearchParams())
+		return err == nil && (v == "default" || v == "true")
+	})).Return(&milvuspb.SearchResults{
+		Status: &commonpb.Status{
+			ErrorCode: commonpb.ErrorCode_Success,
+			ExtraInfo: map[string]string{"report_value": "1"},
+		},
+		Explain: &milvuspb.ExplainResult{
+			Format: "text",
+			Text:   explainTextStr,
+		},
+		Results: &schemapb.SearchResultData{
+			NumQueries: 1,
+			TopK:       0,
+			Topks:      []int64{0},
+			Ids:        &schemapb.IDs{},
+		},
+	}, nil).Twice()
+
+	mp.EXPECT().Search(mock.Anything, mock.MatchedBy(func(req *milvuspb.SearchRequest) bool {
+		v, err := funcutil.GetAttrByKeyFromRepeatedKV("explain", req.GetSearchParams())
+		fmtV, fmtErr := funcutil.GetAttrByKeyFromRepeatedKV("explain_format", req.GetSearchParams())
+		return err == nil && v == "detail" && fmtErr == nil && fmtV == "json"
+	})).Return(&milvuspb.SearchResults{
+		Status: &commonpb.Status{
+			ErrorCode: commonpb.ErrorCode_Success,
+			ExtraInfo: map[string]string{"report_value": "1"},
+		},
+		Explain: &milvuspb.ExplainResult{
+			Format: "json",
+			Text:   explainDetailJSONStr,
+		},
+		Results: &schemapb.SearchResultData{
+			NumQueries: 1,
+			TopK:       0,
+			Topks:      []int64{0},
+			Ids:        &schemapb.IDs{},
+		},
+	}, nil).Once()
+
+	mp.EXPECT().HybridSearch(mock.Anything, mock.MatchedBy(func(req *milvuspb.HybridSearchRequest) bool {
+		v, err := funcutil.GetAttrByKeyFromRepeatedKV("explain", req.GetRankParams())
+		fmtV, fmtErr := funcutil.GetAttrByKeyFromRepeatedKV("explain_format", req.GetRankParams())
+		return err == nil && v == "summary" && fmtErr == nil && fmtV == "json"
+	})).Return(&milvuspb.SearchResults{
+		Status: &commonpb.Status{
+			ErrorCode: commonpb.ErrorCode_Success,
+			ExtraInfo: map[string]string{"report_value": "3"},
+		},
+		Explain: &milvuspb.ExplainResult{
+			Format: "json",
+			Text:   explainJSONStr,
+		},
+		Results: &schemapb.SearchResultData{
+			NumQueries:   1,
+			TopK:         1,
+			Topks:        []int64{1},
+			Ids:          &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{7}}}},
+			Scores:       []float32{0.9},
+			OutputFields: []string{},
+		},
+	}, nil).Once()
+
+	mp.EXPECT().HybridSearch(mock.Anything, mock.MatchedBy(func(req *milvuspb.HybridSearchRequest) bool {
+		v, err := funcutil.GetAttrByKeyFromRepeatedKV("explain", req.GetRankParams())
+		fmtV, fmtErr := funcutil.GetAttrByKeyFromRepeatedKV("explain_format", req.GetRankParams())
+		return err == nil && v == "detail" && fmtErr == nil && fmtV == "json"
+	})).Return(&milvuspb.SearchResults{
+		Status: &commonpb.Status{
+			ErrorCode: commonpb.ErrorCode_Success,
+			ExtraInfo: map[string]string{"report_value": "3"},
+		},
+		Explain: &milvuspb.ExplainResult{
+			Format: "json",
+			Text:   explainDetailJSONStr,
+		},
+		Results: &schemapb.SearchResultData{
+			NumQueries:   1,
+			TopK:         1,
+			Topks:        []int64{1},
+			Ids:          &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{7}}}},
+			Scores:       []float32{0.9},
+			OutputFields: []string{},
+		},
+	}, nil).Once()
+
+	testEngine := initHTTPServerV2(mp, false)
+	send := func(action, body string) map[string]interface{} {
+		w := httptest.NewRecorder()
+		testEngine.ServeHTTP(w, httptest.NewRequest(http.MethodPost, versionalV2(EntityCategory, action), strings.NewReader(body)))
+		require.Equal(t, http.StatusOK, w.Code)
+		resp := map[string]interface{}{}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+		return resp
+	}
+
+	// 1. query forwards top-level explain/explainFormat ("summary" and "detail") and embeds JSON explain as structured object.
+	qResp := send(QueryAction, `{"collectionName":"book","filter":"id > 0","outputFields":["id"],"explain":"summary","explainFormat":"json"}`)
+	assert.EqualValues(t, 0, qResp[HTTPReturnCode])
+	explainMap, ok := qResp[HTTPReturnExplain].(map[string]interface{})
+	require.True(t, ok)
+	assert.Equal(t, "summary", explainMap["level"])
+	assert.EqualValues(t, 2, explainMap["segments"])
+
+	qDetailResp := send(QueryAction, `{"collectionName":"book","filter":"id > 0","outputFields":["id"],"explain":"detail","explainFormat":"json"}`)
+	assert.EqualValues(t, 0, qDetailResp[HTTPReturnCode])
+	detailMap, ok := qDetailResp[HTTPReturnExplain].(map[string]interface{})
+	require.True(t, ok)
+	assert.Equal(t, "detail", detailMap["level"])
+	assert.Len(t, detailMap["segments_detail"], 1)
+
+	// 2. get forwards top-level explain/explainFormat ("summary" and "detail") and embeds JSON explain.
+	gResp := send(GetAction, `{"collectionName":"book","id":[1],"outputFields":["id"],"explain":"summary","explainFormat":"json"}`)
+	assert.EqualValues(t, 0, gResp[HTTPReturnCode])
+	_, ok = gResp[HTTPReturnExplain].(map[string]interface{})
+	assert.True(t, ok)
+	gDetailResp := send(GetAction, `{"collectionName":"book","id":[1],"outputFields":["id"],"explain":"detail","explainFormat":"json"}`)
+	assert.EqualValues(t, 0, gDetailResp[HTTPReturnCode])
+	gDetailMap, ok := gDetailResp[HTTPReturnExplain].(map[string]interface{})
+	require.True(t, ok)
+	assert.Equal(t, "detail", gDetailMap["level"])
+	assert.Len(t, gDetailMap["segments_detail"], 1)
+
+	// 3. search forwards top-level string or boolean explain ("default", true, "detail") and embeds text/JSON explain.
+	sResp := send(SearchAction, `{"collectionName":"book","data":[[0.1,0.2]],"annsField":"vec","limit":2,"explain":"default"}`)
+	assert.EqualValues(t, 0, sResp[HTTPReturnCode])
+	assert.Equal(t, explainTextStr, sResp[HTTPReturnExplain])
+	sBoolResp := send(SearchAction, `{"collectionName":"book","data":[[0.1,0.2]],"annsField":"vec","limit":2,"explain":true}`)
+	assert.EqualValues(t, 0, sBoolResp[HTTPReturnCode])
+	assert.Equal(t, explainTextStr, sBoolResp[HTTPReturnExplain])
+	sDetailResp := send(SearchAction, `{"collectionName":"book","data":[[0.1,0.2]],"annsField":"vec","limit":2,"explain":"detail","explainFormat":"json"}`)
+	assert.EqualValues(t, 0, sDetailResp[HTTPReturnCode])
+	sDetailMap, ok := sDetailResp[HTTPReturnExplain].(map[string]interface{})
+	require.True(t, ok)
+	assert.Equal(t, "detail", sDetailMap["level"])
+	assert.Len(t, sDetailMap["segments_detail"], 1)
+
+	// 4. hybrid_search forwards top-level explain/explainFormat ("summary" and "detail") onto RankParams and embeds JSON explain.
+	hResp := send(HybridSearchAction, `{"collectionName":"book","search":[{"data":[[0.1,0.2]],"annsField":"vec","limit":2}],"rerank":{"strategy":"rrf","params":{"k":60}},"limit":2,"explain":"summary","explainFormat":"json"}`)
+	assert.EqualValues(t, 0, hResp[HTTPReturnCode])
+	hExplain, ok := hResp[HTTPReturnExplain].(map[string]interface{})
+	require.True(t, ok)
+	assert.EqualValues(t, 1000, hExplain["rows_total"])
+	hDetailResp := send(HybridSearchAction, `{"collectionName":"book","search":[{"data":[[0.1,0.2]],"annsField":"vec","limit":2}],"rerank":{"strategy":"rrf","params":{"k":60}},"limit":2,"explain":"detail","explainFormat":"json"}`)
+	assert.EqualValues(t, 0, hDetailResp[HTTPReturnCode])
+	hDetailMap, ok := hDetailResp[HTTPReturnExplain].(map[string]interface{})
+	require.True(t, ok)
+	assert.Equal(t, "detail", hDetailMap["level"])
+	assert.Len(t, hDetailMap["segments_detail"], 1)
+
+	// 5. Ambiguous top-level explain + searchParams.explain or rerank.params.explain is rejected.
+	ambResp := send(SearchAction, `{"collectionName":"book","data":[[0.1,0.2]],"annsField":"vec","limit":2,"explain":true,"searchParams":{"explain":"summary"}}`)
+	assert.NotEqualValues(t, 0, ambResp[HTTPReturnCode])
+	assert.Contains(t, ambResp[HTTPReturnMessage], "ambiguous explain parameters")
+
+	ambHybridResp := send(HybridSearchAction, `{"collectionName":"book","search":[{"data":[[0.1,0.2]],"annsField":"vec","limit":2}],"rerank":{"strategy":"rrf","params":{"k":60,"explain":"summary"}},"limit":2,"explain":"summary"}`)
+	assert.NotEqualValues(t, 0, ambHybridResp[HTTPReturnCode])
+	assert.Contains(t, ambHybridResp[HTTPReturnMessage], "ambiguous explain parameters")
+
+	// 6. Top-level explain / explainFormat on hybrid_search sub-requests are rejected.
+	subExplainResp := send(HybridSearchAction, `{"collectionName":"book","search":[{"data":[[0.1,0.2]],"annsField":"vec","limit":2,"explain":"summary"}],"rerank":{"strategy":"rrf","params":{"k":60}},"limit":2}`)
+	assert.NotEqualValues(t, 0, subExplainResp[HTTPReturnCode])
+	assert.Contains(t, subExplainResp[HTTPReturnMessage], "only supported on top-level hybrid search request")
+
+	subExplainFmtResp := send(HybridSearchAction, `{"collectionName":"book","search":[{"data":[[0.1,0.2]],"annsField":"vec","limit":2,"explainFormat":"json"}],"rerank":{"strategy":"rrf","params":{"k":60}},"limit":2}`)
+	assert.NotEqualValues(t, 0, subExplainFmtResp[HTTPReturnCode])
+	assert.Contains(t, subExplainFmtResp[HTTPReturnMessage], "only supported on top-level hybrid search request")
 }

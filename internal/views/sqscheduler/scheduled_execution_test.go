@@ -82,4 +82,11 @@ func TestSQSearchMergeEligibility(t *testing.T) {
 	req.Req.Nq = 1
 	info.GroupSize = 1
 	checkPlan(true)
+
+	plan.PlanOptions = &planpb.PlanOption{ExplainLevel: planpb.ExplainLevel_ExplainLevelSummary}
+	checkPlan(false)
+	req.FilterOnly = true
+	checkPlan(false)
+	plan.PlanOptions = &planpb.PlanOption{ExplainLevel: planpb.ExplainLevel_ExplainLevelNone}
+	checkPlan(true)
 }

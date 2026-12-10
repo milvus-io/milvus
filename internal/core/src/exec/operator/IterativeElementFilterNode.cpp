@@ -120,11 +120,30 @@ PhyIterativeElementFilterNode::GetOutput() {
     wrapped_iterators.reserve(base_iterators.size());
 
     ExecContext* exec_context = operator_context_->get_exec_context();
+    auto explain = exec_context->get_explain();
+    if (explain != nullptr && element_exprs_ != nullptr &&
+        struct_element_offsets
+                ->ElementIDRangeOfRow(query_context_->get_active_count())
+                .first > 0) {
+        MarkExplainEvalEntered(element_exprs_->exprs(), explain.get());
+    }
+    const int32_t downstream_step = (has_doc_predicate_ && explain != nullptr)
+                                        ? explain->NextOpStep(get_operator_id())
+                                        : -1;
 
     for (auto& base_iter : base_iterators) {
         // Wrap each iterator with ElementFilterIterator
-        auto wrapped_iter = std::make_shared<ElementFilterIterator>(
-            base_iter, exec_context, element_exprs_.get());
+        std::shared_ptr<VectorIterator> wrapped_iter =
+            std::make_shared<ElementFilterIterator>(
+                base_iter, exec_context, element_exprs_.get());
+        if (explain != nullptr) {
+            wrapped_iter = std::make_shared<CountingVectorIterator>(
+                std::move(wrapped_iter),
+                explain,
+                get_operator_id(),
+                downstream_step,
+                IterTimingMode::kHasNext);
+        }
 
         wrapped_iterators.push_back(std::move(wrapped_iter));
     }

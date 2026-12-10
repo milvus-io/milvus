@@ -229,6 +229,24 @@ func collectSearchInfoFeatures(isIterator, isRangeSearch bool, groupByFieldID in
 	}
 }
 
+// collectIndexHintFeatures marks index-hint usage once plan options carry
+// resolved hints. Counting from the populated PlanOption guarantees invalid,
+// empty, or unresolvable hints are not miscounted, and marks a hybrid search
+// at most once across sub-requests via the shared FeatureSet.
+func collectIndexHintFeatures(plan *planpb.PlanNode, set *featureusage.FeatureSet) {
+	if set == nil || plan == nil {
+		return
+	}
+	opts := plan.GetPlanOptions()
+	if len(opts.GetIndexHints()) == 0 {
+		return
+	}
+	set.Set(featureusage.FeatureIndexHints)
+	if opts.GetIndexHintStrict() {
+		set.Set(featureusage.FeatureIndexHintStrict)
+	}
+}
+
 // collectLegacyRankStrategy marks the legacy hybrid-search rank_params
 // "strategy" (RRFRanker / WeightedRanker in the SDKs). The value is a raw user
 // string here, so unrecognized values fold into strategy=_other. Absent key:

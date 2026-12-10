@@ -30,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus/internal/featureusage"
 	"github.com/milvus-io/milvus/internal/mocks/util/mock_segcore"
 	"github.com/milvus-io/milvus/internal/util/reduce"
+	"github.com/milvus-io/milvus/pkg/v3/proto/explainpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
@@ -551,18 +552,59 @@ func (suite *ResultSuite) TestReduceSearchResults_FilterIncludesResultData() {
 	}
 
 	// Single result with ResultData only (no SlicedBlob) — should pass filter and use shortcut return
-	out, err := ReduceSearchResults(ctx, []*internalpb.SearchResults{
-		{
-			MetricType: metric.IP,
-			NumQueries: nq,
-			TopK:       topK,
-			ResultData: resultData,
+	hitInput := &internalpb.SearchResults{
+		MetricType: metric.IP,
+		NumQueries: nq,
+		TopK:       topK,
+		ResultData: resultData,
+		Explain: &explainpb.ExecutionExplain{
+			Group: &explainpb.ExplainSegmentGroup{
+				Segments:       1,
+				SealedSegments: 1,
+				RowsTotal:      100,
+				SegmentStats: []*explainpb.ExplainSegmentStats{{
+					SegmentId: 101,
+					RowsTotal: 100,
+					Operators: []*explainpb.ExplainOpStats{{Kind: explainpb.ExplainOp_EXPLAIN_OP_VECTOR_SEARCH, Segments: 1}},
+				}},
+			},
 		},
-		nil, // should be filtered out
-		{},  // no data — should be filtered out
+	}
+	emptyWithExplain := &internalpb.SearchResults{
+		Explain: &explainpb.ExecutionExplain{
+			Group: &explainpb.ExplainSegmentGroup{
+				Segments:        1,
+				GrowingSegments: 1,
+				RowsTotal:       80,
+				SegmentStats: []*explainpb.ExplainSegmentStats{{
+					SegmentId: 102,
+					IsGrowing: true,
+					RowsTotal: 80,
+					Operators: []*explainpb.ExplainOpStats{{Kind: explainpb.ExplainOp_EXPLAIN_OP_VECTOR_SEARCH, Segments: 1}},
+				}},
+			},
+		},
+	}
+	// Single worker shortcut preserves the exact Explain pointer without cloning.
+	singleOut, err := ReduceSearchResults(ctx, []*internalpb.SearchResults{hitInput},
+		reduce.NewReduceSearchResultInfo(nq, topK).WithMetricType(metric.IP).WithPkType(schemapb.DataType_Int64))
+	suite.NoError(err)
+	suite.Same(hitInput, singleOut)
+	suite.Same(hitInput.Explain, singleOut.GetExplain())
+
+	out, err := ReduceSearchResults(ctx, []*internalpb.SearchResults{
+		hitInput,
+		nil,              // should be filtered out
+		emptyWithExplain, // no data — filtered from topK reduction, but Explain must still be merged
 	}, reduce.NewReduceSearchResultInfo(nq, topK).WithMetricType(metric.IP).WithPkType(schemapb.DataType_Int64))
 	suite.NoError(err)
+	suite.Same(hitInput, out)
 	suite.Same(resultData, out.GetResultData())
+	suite.Equal(int64(2), out.GetExplain().GetGroup().GetSegments())
+	suite.Equal(int64(180), out.GetExplain().GetGroup().GetRowsTotal())
+	suite.Len(out.GetExplain().GetGroup().GetSegmentStats(), 2)
+	suite.Equal(int64(1), emptyWithExplain.GetExplain().GetGroup().GetSegments())
+	suite.Equal(int64(80), emptyWithExplain.GetExplain().GetGroup().GetRowsTotal())
 }
 
 func (suite *ResultSuite) TestEncodeSearchResultData_EmptyResult() {

@@ -2795,8 +2795,16 @@ func (node *Proxy) search(ctx context.Context, request *milvuspb.SearchRequest, 
 	}
 	// If all IDs have null vectors (Nq == 0), return empty results without executing search
 	if len(validData) > 0 && request.GetNq() == 0 {
+		var explainRes *milvuspb.ExplainResult
+		if !isRecallEvaluation {
+			explainRes, err = BuildEmptyExplain(request.GetSearchParams())
+			if err != nil {
+				return &milvuspb.SearchResults{Status: merr.Status(err)}, false, false, false, err
+			}
+		}
 		return &milvuspb.SearchResults{
-			Status: merr.Success(),
+			Status:  merr.Success(),
+			Explain: explainRes,
 			Results: &schemapb.SearchResultData{
 				NumQueries: int64(len(validData)),
 				TopK:       0,
@@ -3281,6 +3289,9 @@ func (node *Proxy) preflightSearchByPK(ctx context.Context, request *milvuspb.Se
 	}
 	if len(request.GetSubReqs()) > 0 {
 		return nil, merr.WrapErrParameterInvalidMsg("search by IDs is not supported for hybrid search")
+	}
+	if err := ValidateExplainParams(request.GetSearchParams()); err != nil {
+		return nil, err
 	}
 
 	// Pin collection identity before validating request-sized ID input.

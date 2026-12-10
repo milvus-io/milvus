@@ -26,17 +26,14 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/parser/planparserv2"
 	"github.com/milvus-io/milvus/internal/proxy/fieldvalidator"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
-	typeutil2 "github.com/milvus-io/milvus/internal/util/typeutil"
 	"github.com/milvus-io/milvus/internal/util/vecindexmgr"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/commonpbutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
@@ -971,67 +968,6 @@ func (dit *DescribeIndexTask) PostExecute(ctx context.Context) error {
 	return nil
 }
 
-func isSubscriptFieldExpr(fieldName string) bool {
-	if len(fieldName) < 3 || !strings.HasSuffix(fieldName, "]") || !strings.Contains(fieldName, "[") {
-		return false
-	}
-	c := fieldName[0]
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$'
-}
-
-func resolveTargetField(helper *typeutil.SchemaHelper, collectionName, fieldName string) (*schemapb.FieldSchema, string, error) {
-	if field, err := helper.GetUserFieldFromName(fieldName); err == nil {
-		return field, "", nil
-	}
-	// Only invoke the expression parser for subscript paths matching Plan.g4's
-	// JSONIdentifier/Struct*Identifier shape (e.g. meta["a"], dyn["b"], tags[0]).
-	// Passing arbitrary strings directly to ParseIdentifier allows expression
-	// syntax like "(price)" or "+meta[\"price\"]" to unwrap onto a declared
-	// field instead of resolving as a literal dynamic key.
-	if isSubscriptFieldExpr(fieldName) {
-		var identifierExpr *planpb.Expr
-		if err := planparserv2.ParseIdentifier(helper, fieldName, func(expr *planpb.Expr) error {
-			identifierExpr = expr
-			return nil
-		}); err == nil && identifierExpr != nil && identifierExpr.GetColumnExpr() != nil {
-			colInfo := identifierExpr.GetColumnExpr().GetInfo()
-			if colInfo != nil && !common.IsSystemField(colInfo.GetFieldId()) {
-				if field, err := helper.GetFieldFromID(colInfo.GetFieldId()); err == nil {
-					nestedPath := typeutil2.EncodeJSONPointer(colInfo.GetNestedPath())
-					if nestedPath != "" {
-						if !typeutil.IsJSONType(field.GetDataType()) {
-							return nil, "", merr.WrapErrParameterInvalidMsg(
-								"nested path %s is only supported on JSON fields", fieldName)
-						}
-						return field, nestedPath, nil
-					}
-				}
-			}
-		}
-	}
-	field, err := helper.GetUserFieldFromNameDefaultJSON(fieldName)
-	if err != nil {
-		return nil, "", merr.WrapErrParameterInvalidMsg(
-			"field %s not found in collection %s", fieldName, collectionName)
-	}
-	if field.GetIsDynamic() && fieldName != field.GetName() {
-		return field, "/" + typeutil2.EscapeJSONPointerToken(fieldName), nil
-	}
-	return field, "", nil
-}
-
-func dynamicIndexFieldName(defaultName string, indexParams []*commonpb.KeyValuePair) string {
-	jsonPath, err := funcutil.GetAttrByKeyFromRepeatedKV(common.JSONPathKey, indexParams)
-	if err != nil || jsonPath == "" {
-		return defaultName
-	}
-	trimmedPath := strings.TrimPrefix(jsonPath, "/")
-	if slashIndex := strings.Index(trimmedPath, "/"); slashIndex != -1 {
-		trimmedPath = trimmedPath[:slashIndex]
-	}
-	return typeutil2.UnescapeJSONPointerToken(trimmedPath)
-}
-
 type GetIndexStatisticsTask struct {
 	baseTask
 	Condition
@@ -1205,88 +1141,6 @@ func (dit *DropIndexTask) PreExecute(ctx context.Context) error {
 	return nil
 }
 
-func filterIndexInfosByField(
-	infos []*indexpb.IndexInfo,
-	targetField *schemapb.FieldSchema,
-	targetNestedPath string,
-	allowSubPaths bool,
-) []*indexpb.IndexInfo {
-	fieldID := targetField.GetFieldID()
-	isJSON := typeutil.IsJSONType(targetField.GetDataType())
-	if !isJSON && targetNestedPath != "" {
-		return nil
-	}
-	filtered := make([]*indexpb.IndexInfo, 0, len(infos))
-	for _, info := range infos {
-		if info.GetFieldID() != fieldID {
-			continue
-		}
-		if isJSON {
-			idxPath, _ := funcutil.GetAttrByKeyFromRepeatedKV(common.JSONPathKey, info.GetIndexParams())
-			if allowSubPaths {
-				if targetNestedPath != "" && idxPath != targetNestedPath && !strings.HasPrefix(idxPath, targetNestedPath+"/") {
-					continue
-				}
-			} else if idxPath != targetNestedPath {
-				continue
-			}
-		}
-		filtered = append(filtered, info)
-	}
-	return filtered
-}
-
-func resolveIndexNameByField(
-	ctx context.Context,
-	cache Cache,
-	mixCoord types.MixCoordClient,
-	dbName string,
-	collectionName string,
-	collectionID UniqueID,
-	fieldName string,
-	emptyIsNoop bool,
-) (string, bool, error) {
-	schema, err := cache.GetCollectionSchema(ctx, dbName, collectionName)
-	if err != nil {
-		mlog.Error(ctx, "failed to get collection schema", mlog.Err(err))
-		return "", false, merr.Wrap(err, "failed to get collection schema")
-	}
-	targetField, targetNestedPath, err := resolveTargetField(schema.SchemaHelper, collectionName, fieldName)
-	if err != nil {
-		return "", false, err
-	}
-
-	// Use DescribeIndex rather than ListIndexes so logical-only definitions
-	// (such as retired JSON flat indexes) are included in name resolution and
-	// ambiguity checks, matching DataCoord's DropIndex/GetIndexState/
-	// GetIndexBuildProgress semantics.
-	resp, err := mixCoord.DescribeIndex(ctx, &indexpb.DescribeIndexRequest{
-		CollectionID: collectionID,
-	})
-	if err = merr.CheckRPCCall(resp, err); err != nil {
-		if errors.Is(err, merr.ErrIndexNotFound) {
-			if emptyIsNoop {
-				return "", true, nil
-			}
-			return "", false, merr.WrapErrIndexNotFoundForCollection(collectionName)
-		}
-		return "", false, err
-	}
-
-	matched := filterIndexInfosByField(resp.GetIndexInfos(), targetField, targetNestedPath, false)
-	switch len(matched) {
-	case 0:
-		if emptyIsNoop {
-			return "", true, nil
-		}
-		return "", false, merr.WrapErrIndexNotFoundForCollection(collectionName)
-	case 1:
-		return matched[0].GetIndexName(), false, nil
-	default:
-		return "", false, merr.WrapErrIndexDuplicate(fieldName)
-	}
-}
-
 func (dit *DropIndexTask) Execute(ctx context.Context) error {
 	ctxLog := mlog.With()
 	ctxLog.Info(ctx, "proxy drop index", mlog.Int64("collID", dit.collectionID),
@@ -1295,25 +1149,20 @@ func (dit *DropIndexTask) Execute(ctx context.Context) error {
 		mlog.String("db_name", dit.DbName),
 	)
 
-	indexName := dit.GetIndexName()
-	if indexName == "" && dit.GetFieldName() != "" {
-		resolvedName, noop, err := resolveIndexNameByField(
-			ctx, dit.GetMetaCache(), dit.mixCoord,
-			dit.GetDbName(), dit.GetCollectionName(), dit.collectionID,
-			dit.GetFieldName(), true,
-		)
-		if err != nil {
-			dit.result = merr.Status(err)
-			return err
-		}
-		if noop {
-			dit.result = merr.Success()
-			return nil
-		}
-		indexName = resolvedName
+	indexName, noop, err := resolveIndexName(
+		ctx, dit.GetMetaCache(), dit.mixCoord,
+		dit.GetDbName(), dit.GetCollectionName(), dit.collectionID,
+		dit.GetIndexName(), dit.GetFieldName(), true,
+	)
+	if err != nil {
+		dit.result = merr.Status(err)
+		return err
+	}
+	if noop {
+		dit.result = merr.Success()
+		return nil
 	}
 
-	var err error
 	dit.result, err = dit.mixCoord.DropIndex(ctx, &indexpb.DropIndexRequest{
 		CollectionID: dit.collectionID,
 		PartitionIDs: nil,
@@ -1398,18 +1247,14 @@ func (gibpt *GetIndexBuildProgressTask) Execute(ctx context.Context) error {
 	}
 	gibpt.collectionID = collectionID
 
-	indexName := gibpt.GetIndexName()
-	if indexName == "" && gibpt.GetFieldName() != "" {
-		resolvedName, _, err := resolveIndexNameByField(
-			ctx, gibpt.GetMetaCache(), gibpt.mixCoord,
-			gibpt.GetDbName(), collectionName, collectionID,
-			gibpt.GetFieldName(), false,
-		)
-		if err != nil {
-			gibpt.result = &milvuspb.GetIndexBuildProgressResponse{Status: merr.Status(err)}
-			return err
-		}
-		indexName = resolvedName
+	indexName, _, err := resolveIndexName(
+		ctx, gibpt.GetMetaCache(), gibpt.mixCoord,
+		gibpt.GetDbName(), collectionName, collectionID,
+		gibpt.GetIndexName(), gibpt.GetFieldName(), false,
+	)
+	if err != nil {
+		gibpt.result = &milvuspb.GetIndexBuildProgressResponse{Status: merr.Status(err)}
+		return err
 	}
 
 	resp, err := gibpt.mixCoord.GetIndexBuildProgress(ctx, &indexpb.GetIndexBuildProgressRequest{
@@ -1498,18 +1343,14 @@ func (gist *GetIndexStateTask) Execute(ctx context.Context) error {
 		return err
 	}
 
-	indexName := gist.GetIndexName()
-	if indexName == "" && gist.GetFieldName() != "" {
-		resolvedName, _, err := resolveIndexNameByField(
-			ctx, gist.GetMetaCache(), gist.mixCoord,
-			gist.GetDbName(), gist.CollectionName, collectionID,
-			gist.GetFieldName(), false,
-		)
-		if err != nil {
-			gist.result = &milvuspb.GetIndexStateResponse{Status: merr.Status(err)}
-			return err
-		}
-		indexName = resolvedName
+	indexName, _, err := resolveIndexName(
+		ctx, gist.GetMetaCache(), gist.mixCoord,
+		gist.GetDbName(), gist.CollectionName, collectionID,
+		gist.GetIndexName(), gist.GetFieldName(), false,
+	)
+	if err != nil {
+		gist.result = &milvuspb.GetIndexStateResponse{Status: merr.Status(err)}
+		return err
 	}
 
 	state, err := gist.mixCoord.GetIndexState(ctx, &indexpb.GetIndexStateRequest{

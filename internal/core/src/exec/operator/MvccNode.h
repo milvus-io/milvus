@@ -17,6 +17,7 @@
 #pragma once
 
 #include <folly/futures/Future.h>
+#include <chrono>
 #include <memory>
 #include <optional>
 #include <string>
@@ -96,9 +97,13 @@ class PhyMvccNode : public Operator {
         if (prefetch_future_.has_value()) {
             auto future = std::move(*prefetch_future_);
             prefetch_future_.reset();
-            milvus::monitor::QueryStageTimer wait_timer(
-                milvus::monitor::QueryStage::MvccPrefetchWait);
-            std::move(future).get();
+            auto* qc =
+                operator_context_->get_exec_context()->get_query_context();
+            RecordPrefetchWait(qc, [&]() {
+                milvus::monitor::QueryStageTimer wait_timer(
+                    milvus::monitor::QueryStage::MvccPrefetchWait);
+                std::move(future).get();
+            });
         }
     }
 

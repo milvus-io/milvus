@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <memory>
 #include <string>
 #include <vector>
@@ -48,6 +49,7 @@ class OperatorContext {
         if (!exec_context_) {
             exec_context_ = std::make_unique<ExecContext>(
                 driver_context_->task_->query_context().get());
+            exec_context_->set_op_step(operator_id_);
         }
         return exec_context_.get();
     }
@@ -178,6 +180,23 @@ class Operator : public std::enable_shared_from_this<Operator> {
     }
 
  protected:
+    template <typename Fn>
+    void
+    RecordPrefetchWait(QueryContext* qc, Fn&& fn) {
+        auto* explain = qc != nullptr ? qc->get_explain().get() : nullptr;
+        if (explain == nullptr) {
+            fn();
+            return;
+        }
+        const auto start = std::chrono::steady_clock::now();
+        fn();
+        explain->AddOpPrefetchWaitNs(
+            get_operator_id(),
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - start)
+                .count());
+    }
+
     std::unique_ptr<OperatorContext> operator_context_;
 
     RowTypePtr output_type_;

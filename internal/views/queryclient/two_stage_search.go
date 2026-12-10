@@ -7,6 +7,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/featureusage"
+	"github.com/milvus-io/milvus/internal/util/explain"
 	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
 	"github.com/milvus-io/milvus/internal/views/qviews"
@@ -134,6 +135,9 @@ func (s *twoStageSearch) mergeFeatures(node qviews.WorkNode, response *viewpb.Se
 					result.CostAggregation = &internalpb.CostAggregation{}
 				}
 				result.CostAggregation.ServiceTime += cost.GetServiceTime()
+			}
+			if s.completed && filter.GetExplain() != nil {
+				result.Explain = explain.MergeTwoStage(filter.GetExplain(), result.GetExplain())
 			}
 		}
 	}

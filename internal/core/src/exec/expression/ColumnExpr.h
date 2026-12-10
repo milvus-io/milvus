@@ -72,6 +72,22 @@ class PhyColumnExpr : public Expr {
     Eval(EvalCtx& context, VectorPtr& result) override;
 
     void
+    CollectIndexAccesses(std::vector<IndexAccess>& out) const override {
+        if (index_hints_ != nullptr && !index_hints_->empty()) {
+            const auto& col = expr_->GetColumn();
+            const bool is_json = col.data_type_ == DataType::JSON;
+            out.push_back(IndexAccess{
+                .field_id = col.field_id_,
+                .is_json = is_json,
+                .json_path = is_json ? milvus::Json::pointer(col.nested_path_)
+                                     : std::string{},
+                .selector_checked = false,
+            });
+        }
+        Expr::CollectIndexAccesses(out);
+    }
+
+    void
     SetSnapshot(const segcore::SegmentReadSnapshot* snapshot) override {
         snapshot_ = snapshot;
     }
@@ -81,6 +97,27 @@ class PhyColumnExpr : public Expr {
         if (!has_offset_input_) {
             current_row_ += GetNextBatchSize();
         }
+    }
+
+    bool
+    HasValueReader() const {
+        return value_lookup_.HasReader();
+    }
+
+    bool
+    LastBatchUsedValueReader() const {
+        return last_batch_used_value_reader_;
+    }
+
+    int64_t
+    LastRawReadRows() const {
+        return last_raw_read_rows_;
+    }
+
+    IndexDecision
+    ResolveExplainInfo() const {
+        return value_lookup_.ResolveExplainDecision(
+            expr_->GetColumn().field_id_);
     }
 
  private:
@@ -96,11 +133,6 @@ class PhyColumnExpr : public Expr {
     template <typename T>
     VectorPtr
     DoEvalFromValueReader(OffsetVector* input);
-
-    bool
-    HasValueReader() const {
-        return value_lookup_.HasReader();
-    }
 
     template <typename T>
     bool
@@ -130,6 +162,8 @@ class PhyColumnExpr : public Expr {
     }
 
     int64_t current_row_{0};
+    int64_t last_raw_read_rows_{0};
+    bool last_batch_used_value_reader_{false};
     const segcore::SegmentInternalInterface* segment_;
     const int64_t active_count_;
     const segcore::SegmentReadSnapshot* snapshot_{nullptr};

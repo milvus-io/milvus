@@ -6,6 +6,7 @@ import (
 
 	"github.com/apache/arrow/go/v17/arrow"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/util/function/chain"
@@ -270,6 +271,9 @@ type viewHit struct {
 // ViewFilterResult assembles the segment counts while the scan stage still owns its reads.
 func ViewFilterResult(parts []*ViewSearchPart) *internalpb.SearchResults {
 	out := &internalpb.SearchResults{
+		Base: &commonpb.MsgBase{
+			SourceID: parts[0].search.serverID,
+		},
 		Status: merr.Success(), CostAggregation: &internalpb.CostAggregation{},
 		SealedSegmentIDsSearched: make([]int64, len(parts)), FilterValidCounts: make([]int64, len(parts)),
 	}
@@ -280,6 +284,15 @@ func ViewFilterResult(parts []*ViewSearchPart) *internalpb.SearchResults {
 		out.FeatureBits |= p.result.ScanFeatureBits() | p.sharedColdRead
 		remote += p.result.GetMetadata().StorageCost.ScannedRemoteBytes
 		out.CostAggregation.TotalRelatedDataSize += segments.GetSegmentRelatedDataSize(p.segment)
+	}
+	if level := parts[0].request.ExplainLevel(); level != planpb.ExplainLevel_ExplainLevelNone {
+		results := make([]*segments.SearchResult, len(parts))
+		segs := make([]segments.Segment, len(parts))
+		for i, p := range parts {
+			results[i] = p.result
+			segs[i] = p.segment
+		}
+		out.Explain = buildSearchExplain(parts[0].search.ctx, results, segs, true, level)
 	}
 	out.FeatureBits |= segments.ColdReadFeatureBit(remote)
 	out.CostAggregation.ServiceTime = parts[0].search.tr.ElapseSpan().Milliseconds()
@@ -512,16 +525,21 @@ func (h *ViewSearchHits) Results(ctx context.Context) ([]*internalpb.SearchResul
 	p := h.parts[0]
 	t := p.search
 	t.ctx = ctx
+	results := make([]*segments.SearchResult, len(h.parts))
+	segs := make([]segments.Segment, len(h.parts))
+	var bits uint64
+	for i, part := range h.parts {
+		results[i] = part.result
+		segs[i] = part.segment
+		bits |= part.result.ScanFeatureBits() | part.sharedColdRead
+	}
+	if level := p.request.ExplainLevel(); level != planpb.ExplainLevel_ExplainLevelNone {
+		t.explain = buildSearchExplain(ctx, results, segs, false, level)
+	}
 	for member, out := range h.outputs {
 		if err := t.encodeAndAssignReducedResult(member, out, p.request.Plan().GetMetricType(), t.tr, h.relatedDataSize); err != nil {
 			return nil, err
 		}
-	}
-	results := make([]*segments.SearchResult, len(h.parts))
-	var bits uint64
-	for i, part := range h.parts {
-		results[i] = part.result
-		bits |= part.result.ScanFeatureBits() | part.sharedColdRead
 	}
 	t.attributeStorageCost(results, bits)
 	p.attachReadUsage()
