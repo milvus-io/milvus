@@ -109,8 +109,10 @@ func ReadFileWithExternalSpec(
 	return readFileWithExternalSpec(storageConfig, filePath, extfs, externalPathResolved)
 }
 
-// readExternalSourceFile interprets a raw source metadata path before reading it.
-// Keep this distinction at source ingestion, not at downstream storage readers.
+// readExternalSourceFile interprets a raw milvus-table source metadata path
+// before reading it, and rejects it if it would be read through this cluster's
+// own storage. Keep this distinction at source ingestion, not at downstream
+// storage readers.
 func readExternalSourceFile(
 	storageConfig *indexpb.StorageConfig,
 	filePath string,
@@ -137,6 +139,13 @@ func readFileWithExternalSpec(
 	filesystemPath, normalizedFilePath, err := normalizeExternalPathForFilesystemForm(filePath, cProperties, extfs, pathForm)
 	if err != nil {
 		return nil, merr.WrapErrServiceInternalErr(err, "normalize external file path")
+	}
+	// Only milvus-table snapshot metadata is read in source form. Classify the
+	// path with the native parser before milvus-storage picks a filesystem.
+	if pathForm == externalPathSource && extfs.Source != "" {
+		if err := checkMilvusTableExternalPath(filesystemPath, filePath); err != nil {
+			return nil, err
+		}
 	}
 	cPath := C.CString(normalizedFilePath)
 	defer C.free(unsafe.Pointer(cPath))

@@ -606,6 +606,70 @@ func TestLoadDeltalogsExternalRealPKManifestRejectsTargetDeltas(t *testing.T) {
 	assert.EqualValues(t, 0, readerCalled.Load())
 }
 
+// Source deltalogs that a reader would open through this cluster's own storage
+// fail the load, including in a target manifest written before the import
+// checked them.
+func TestLoadDeltalogsExternalRealPKManifestRejectsSourceDeltasInClusterStorage(t *testing.T) {
+	paramtable.Init()
+	initcore.InitExecExpressionFunctionFactory()
+	ctx := context.Background()
+
+	collectionID := int64(1000)
+	schema := milvusTableCollectionSchema(false)
+	schema.ExternalSource = "s3://source-bucket/snapshots/100/metadata/200.json"
+
+	manager := NewManager()
+	err := manager.Collection.PutOrRef(collectionID, schema, nil, &querypb.LoadMetaInfo{
+		LoadType:     querypb.LoadType_LoadCollection,
+		CollectionID: collectionID,
+	})
+	if !assert.NoError(t, err) {
+		return
+	}
+	defer manager.Collection.Unref(collectionID, 1)
+
+	loader := &segmentLoader{manager: manager}
+	manifestPath := packed.MarshalManifestPath("files/insert_log/100/200/300", 1)
+
+	for _, deltaPath := range []string{
+		// A URI of the extfs bucket whose key starts with '/', as the manifest
+		// reader returns it after stripping the bucket.
+		"/files/insert_log/1/_delta/100",
+		// A URI that milvus-storage cannot parse.
+		"s3://source-bucket//files/insert_log/1/_delta/100",
+	} {
+		t.Run(deltaPath, func(t *testing.T) {
+			segment := &deltaLoadTestSegment{id: 3000, collectionID: collectionID}
+			patchSourceDeltalogs := mockey.Mock(packed.GetDeltaLogsFromManifestWithExtfs).
+				Return([]*datapb.FieldBinlog{{
+					Binlogs: []*datapb.Binlog{{LogPath: deltaPath, EntriesNum: 1}},
+				}}, nil).
+				Build()
+			defer patchSourceDeltalogs.UnPatch()
+
+			readerCalled := atomic.NewInt32(0)
+			patchReader := mockey.Mock(storage.NewDeltalogReader).To(
+				func(_ context.Context, pkType schemapb.DataType, paths []string, option ...storage.RwOption) (storage.RecordReader, error) {
+					readerCalled.Inc()
+					return eofRecordReader{}, nil
+				},
+			).Build()
+			defer patchReader.UnPatch()
+
+			err := loader.loadDeltalogs(ctx, segment, &querypb.SegmentLoadInfo{
+				SegmentID:    segment.id,
+				CollectionID: collectionID,
+				ManifestPath: manifestPath,
+			})
+
+			assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+			assert.ErrorContains(t, err, "external source storage: "+deltaPath)
+			assert.EqualValues(t, 0, readerCalled.Load())
+			assert.Nil(t, segment.deltaData)
+		})
+	}
+}
+
 func (suite *SegmentLoaderSuite) SetupSuite() {
 	paramtable.Init()
 	suite.rootPath = suite.T().Name()
