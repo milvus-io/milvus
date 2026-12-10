@@ -6410,20 +6410,21 @@ func DeregisterSubLabel(subLabel string) {
 func (node *Proxy) RegisterRestRouter(router gin.IRouter) {
 	// Routes that read coordinator metrics report cluster-wide data and can
 	// select other metrics actions through their query parameters, so all of
-	// them need the grant GetMetrics needs.
+	// them need the grant GetMetrics needs. The connected clients and slow
+	// query routes report every user's entries, so they need it as well.
 	diagnosticsAuth := ConsoleDiagnosticsAuthMiddleware()
 
 	// Cluster request that executed by proxy
 	router.GET(http.ClusterInfoPath, diagnosticsAuth, getClusterInfo(node))
 	router.GET(http.ClusterConfigsPath, getProjectedConfigs(paramtable.Get().GetConfigsView))
-	router.GET(http.ClusterClientsPath, getConnectedClients)
+	router.GET(http.ClusterClientsPath, diagnosticsAuth, getConnectedClients)
 	router.GET(http.ClusterDependenciesPath, getDependencies)
 
 	// Hook request that executed by proxy
 	router.GET(http.HookConfigsPath, getProjectedConfigs(paramtable.GetHookParams().GetAll))
 
 	// Slow query request that executed by proxy
-	router.GET(http.SlowQueryPath, getSlowQuery(node))
+	router.GET(http.SlowQueryPath, diagnosticsAuth, getSlowQuery(node))
 
 	// QueryCoord requests that are forwarded from proxy
 	router.GET(http.QCTargetPath, diagnosticsAuth, getQueryComponentMetrics(node, metricsinfo.TargetKey))
