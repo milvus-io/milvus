@@ -554,11 +554,6 @@ func TestDropCollectionAckRetriesCompactionTargetClosureAfterTombstone(t *testin
 	}
 
 	control := funcutil.GetControlChannel("by-dev-rootcoord-dml_0")
-	wal := mock_streaming.NewMockWALAccesser(t)
-	wal.EXPECT().ControlChannel().Return(control)
-	previousWAL := streaming.WAL()
-	streaming.SetWALForTest(wal)
-	t.Cleanup(func() { streaming.SetWALForTest(previousWAL) })
 	registry.ResetRegistration()
 	t.Cleanup(registry.ResetRegistration)
 	RegisterDDLCallbacks(core)
