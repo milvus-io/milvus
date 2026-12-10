@@ -13,6 +13,7 @@ import (
 	mock_segcore "github.com/milvus-io/milvus/internal/mocks/util/mock_segcore"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/util/function/chain"
+	"github.com/milvus-io/milvus/internal/util/searchprofile"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/execution/executiontest"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
@@ -84,6 +85,43 @@ func TestViewSearchMergedScanErrors(t *testing.T) {
 	require.NotNil(t, members[0].Part.result)
 	require.Nil(t, members[0].Part.frame)
 	require.NotNil(t, members[1].Part.frame)
+}
+
+// Each member waited for the whole merged scan, so each records it once; the
+// ctx the scan runs on, the first member's, does not record it a second time.
+func TestViewSearchMergedScanRecordsEveryMember(t *testing.T) {
+	ts := executiontest.NewSegments(t, 1, 10, executiontest.Options{NQ: 1, TopK: 1})
+	defer ts.Cleanup()
+	profiles := make([]*searchprofile.Recorder, 2)
+	members := make([]SegmentSearchMember, len(profiles))
+	for i := range members {
+		profiles[i] = searchprofile.NewRecorder(int64(i + 1))
+		ctx := searchprofile.WithRecorder(t.Context(), profiles[i])
+		req, err := mock_segcore.GenQueryRequest(ts.Collection.GetCCollection(), ts.SegmentIDs, 1, 1, ts.Collection.ID())
+		require.NoError(t, err)
+		prepared, err := PrepareViewSearch(ctx, ts.Collection, req, nil, 1)
+		require.NoError(t, err)
+		defer prepared.Release()
+		members[i] = SegmentSearchMember{Context: ctx, Input: prepared, Part: &ViewSearchPart{}}
+		defer members[i].Part.Release()
+	}
+
+	memberErrs, err := ScanMergedViewSegment(members[0].Context, ts.Segments[0], members)
+	require.NoError(t, err)
+	require.Empty(t, memberErrs)
+	segmentID := ts.Segments[0].ID()
+	for i, profile := range profiles {
+		stages := make(map[string]searchprofile.Stage)
+		for _, s := range profile.Stages() {
+			stages[s.Name] = s
+		}
+		search := stages[searchprofile.QNSegmentSearch]
+		require.EqualValues(t, 1, search.Count, "member %d", i)
+		require.Equal(t, segmentID, search.MaxID, "member %d", i)
+		require.EqualValues(t, i+1, search.MaxNodeID, "member %d", i)
+		require.Contains(t, stages, searchprofile.OperatorPrefix+"PhyVectorSearchNode", "member %d", i)
+	}
+	require.Equal(t, profiles[0].Stages()[0].SumUs, profiles[1].Stages()[0].SumUs, "both record the same scan")
 }
 
 func TestViewSearchMergedFeaturesBelongToPhysicalScan(t *testing.T) {
