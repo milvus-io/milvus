@@ -385,6 +385,7 @@ AsyncPrepareSegmentLoadPlan(CSegmentInterface c_segment,
          info = std::move(info),
          fields = std::move(fields),
          column_groups = std::move(column_groups),
+         inherit_index_meta = collection == nullptr,
          error](folly::CancellationToken token) -> Plan* {
             if (error) {
                 std::rethrow_exception(error);
@@ -395,8 +396,11 @@ AsyncPrepareSegmentLoadPlan(CSegmentInterface c_segment,
             AssertInfo(segment != nullptr, "load plan requires sealed segment");
             milvus::OpContext ctx(token);
             return segment
-                ->PrepareLoadPlan(
-                    &ctx, info ? &*info : nullptr, fields, column_groups)
+                ->PrepareLoadPlan(&ctx,
+                                  info ? &*info : nullptr,
+                                  fields,
+                                  column_groups,
+                                  inherit_index_meta)
                 .release();
         },
         milvus::futures::PoolType::kLoad);

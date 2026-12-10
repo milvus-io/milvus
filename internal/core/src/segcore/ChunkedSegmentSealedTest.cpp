@@ -4105,7 +4105,10 @@ TEST(PreparedSegmentLoadPlanTest, ReopenPreservesCapturedIndexMetadata) {
 
     auto layout = std::make_shared<const SealedFieldLayout>(
         schema, LoadScope::FromLegacySchema(*schema));
-    auto plan = sealed->PrepareLoadPlan(nullptr, &info, layout);
+    auto empty_plan = sealed->PrepareLoadPlan(nullptr, &info, layout);
+    EXPECT_EQ(empty_plan->fields->index_meta(), nullptr);
+
+    auto plan = sealed->PrepareLoadPlan(nullptr, &info, layout, nullptr, true);
     ASSERT_EQ(plan->fields->index_meta(), indexes);
     EXPECT_EQ(
         plan->fields->index_meta()->GetFieldIndexMeta(pk).GetIndexParams(),
