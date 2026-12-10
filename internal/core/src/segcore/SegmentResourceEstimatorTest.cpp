@@ -730,6 +730,42 @@ TEST_F(SegmentResourceEstimatorTest, GroupLookupKeepsFirstDescriptor) {
     }
 }
 
+TEST_F(SegmentResourceEstimatorTest,
+       WideGroupMembershipSupportsRepeatedProjections) {
+    proto::cgo::BatchLoadResourceRequest request;
+    auto* input = AddFieldSegment(request, proto::schema::Int64, 4096);
+    auto* pk = input->mutable_schema()->mutable_fields(0);
+    pk->set_name("pk");
+    pk->set_is_primary_key(true);
+    auto* group = input->mutable_fields(0);
+    group->set_fieldid(7);
+    std::vector<FieldId> ids;
+    ids.reserve(256);
+    for (int64_t id = 100; id < 356; ++id) {
+        if (id != 100) {
+            auto* field = input->mutable_schema()->add_fields();
+            field->set_fieldid(id);
+            field->set_name(std::to_string(id));
+            field->set_data_type(proto::schema::Int64);
+        }
+        group->add_child_fields(id);
+        ids.emplace_back(id);
+    }
+    const auto schema = Schema::ParseFrom(input->schema());
+    const auto layout = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope::FromLegacySchema(*schema));
+    proto::segcore::SegmentLoadInfo info;
+    SegmentLoadInfo target(info, layout);
+    LoadDiff diff;
+    diff.column_groups_to_load.emplace_back(7, ids);
+    std::reverse(ids.begin(), ids.end());
+    diff.column_groups_to_replace.emplace_back(7, ids);
+    const auto estimate =
+        EstimateLoadDiffResources(request, target, diff, layout);
+    EXPECT_EQ(estimate.added_memory_bytes, 8192);
+    EXPECT_EQ(estimate.resources.max_memory_bytes, 12288);
+}
+
 TEST_F(SegmentResourceEstimatorTest, MissingGroupsShareWholeInputFallback) {
     proto::cgo::BatchLoadResourceRequest request;
     auto* input = AddFieldSegment(request, proto::schema::Int64, 4096);
