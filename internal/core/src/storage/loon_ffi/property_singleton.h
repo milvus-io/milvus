@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <memory>
 #include <shared_mutex>
+#include <string>
 
 #include "common/type_c.h"
 #include "milvus-storage/properties.h"
@@ -63,6 +64,18 @@ class LoonFFIPropertiesSingleton {
     void
     SetArrowReaderConfig(int64_t hole_size_limit_bytes,
                          int64_t range_size_limit_bytes);
+
+    void
+    SetParquetBackend(std::string backend);
+
+    std::string
+    GetParquetBackend() const;
+
+    // Applies the configured V3 Parquet backend ("cpp" or "rust") to
+    // `properties`. Guarded by config_mutex_ so it stays callable while
+    // mutex_ is held; see ApplyArrowReaderConfig.
+    void
+    ApplyParquetBackend(milvus_storage::api::Properties& properties) const;
 
     // Ordinary readers share the immutable configuration snapshot (nullptr
     // before Init). Callers that need to modify it must make a private copy.
@@ -136,6 +149,7 @@ class LoonFFIPropertiesSingleton {
     // while mutex_ is held; see ApplyArrowReaderConfig.
     mutable std::shared_mutex config_mutex_;
     ArrowReaderLimits arrow_reader_limits_{};
+    std::string parquet_backend_ = "rust";
     uint32_t s3_crt_queue_sizes_ = 125;
     ExternalIopsConfig external_iops_config_{};
     std::atomic<int64_t> index_build_read_window_bytes_{0};

@@ -449,6 +449,7 @@ type commonConfig struct {
 	CredentialBrokerAllowedEndpoints    ParamItem `refreshable:"false"`
 	credentialBrokerPolicy              *specutil.BrokerPolicy
 	StoragePathPrefix                   ParamItem `refreshable:"false"`
+	StorageParquetBackend               ParamItem `refreshable:"false"`
 	StorageZstdConcurrency              ParamItem `refreshable:"false"`
 	StorageReadRetryAttempts            ParamItem `refreshable:"true"`
 	StorageIopsInitialRate              ParamItem `refreshable:"false"`
@@ -1577,6 +1578,15 @@ The default value is 1, which is enough for most cases.`,
 		Export:       false,
 	}
 	p.StorageReadRetryAttempts.Init(base.mgr)
+
+	p.StorageParquetBackend = ParamItem{
+		Key:          "common.storage.parquetBackend",
+		Version:      "3.1.0",
+		DefaultValue: "rust",
+		Doc:          "V3 Parquet reader and writer backend in milvus-storage, options: [cpp, rust]. Requires a restart.",
+		Export:       true,
+	}
+	p.StorageParquetBackend.Init(base.mgr)
 
 	p.ExternalVectorPartialNullPolicy = ParamItem{
 		Key:          "common.storage.externalVector.partialNullPolicy",

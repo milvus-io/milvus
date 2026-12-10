@@ -108,6 +108,7 @@ LoonFFIPropertiesSingleton::Init(CStorageConfig c_storage_config) {
                          c_storage_config.talon_enabled_stages,
                          c_storage_config.talon_enable_for_external_table};
         ApplyArrowReaderConfig(*properties);
+        ApplyParquetBackend(*properties);
         properties_ = std::move(properties);
     }
 }
@@ -133,6 +134,36 @@ LoonFFIPropertiesSingleton::SetArrowReaderConfig(
         properties_ = std::move(properties);
         properties_cache_->entries.clean();
     }
+}
+
+void
+LoonFFIPropertiesSingleton::SetParquetBackend(std::string backend) {
+    {
+        std::unique_lock cfg_lck(config_mutex_);
+        parquet_backend_ = std::move(backend);
+    }
+    std::unique_lock lck(mutex_);
+    if (properties_ != nullptr) {
+        auto properties =
+            std::make_shared<milvus_storage::api::Properties>(*properties_);
+        ApplyParquetBackend(*properties);
+        properties_ = std::move(properties);
+        properties_cache_->entries.clean();
+    }
+}
+
+std::string
+LoonFFIPropertiesSingleton::GetParquetBackend() const {
+    std::shared_lock cfg_lck(config_mutex_);
+    return parquet_backend_;
+}
+
+void
+LoonFFIPropertiesSingleton::ApplyParquetBackend(
+    milvus_storage::api::Properties& properties) const {
+    const auto backend = GetParquetBackend();
+    milvus_storage::api::SetValue(
+        properties, PROPERTY_PARQUET_BACKEND, backend.c_str());
 }
 
 std::shared_ptr<const milvus_storage::api::Properties>

@@ -109,6 +109,9 @@ func InitSegcore(nodeID int64) error {
 	if err := initcore.InitArrowReaderConfig(paramtable.Get()); err != nil {
 		return err
 	}
+	if err := initcore.InitParquetBackend(paramtable.Get()); err != nil {
+		return err
+	}
 	if err := initcore.InitExternalVectorNullPolicy(paramtable.Get()); err != nil {
 		return err
 	}

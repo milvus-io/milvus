@@ -192,14 +192,17 @@ TEST(StorageProperties, RemoteBoundaryPreservesOptionsAndOwnsStrings) {
         milvus::storage::LoonFFIPropertiesSingleton::GetInstance();
     const auto previous_queue_sizes = singleton.GetS3CrtQueueSizes();
     const auto previous_reader_limits = singleton.GetArrowReaderLimits();
+    const auto previous_parquet_backend = singleton.GetParquetBackend();
     const auto restore = folly::makeGuard([&] {
         singleton.SetS3CrtQueueSizes(previous_queue_sizes);
         singleton.SetArrowReaderConfig(
             previous_reader_limits.hole_size_limit_bytes,
             previous_reader_limits.range_size_limit_bytes);
+        singleton.SetParquetBackend(previous_parquet_backend);
     });
     singleton.SetS3CrtQueueSizes(250);
     singleton.SetArrowReaderConfig(1024, 4096);
+    singleton.SetParquetBackend("rust");
     config.address = "objects.example:9000";
     config.log_level = "warn";
     config.crt_queue_sizes = 0;
@@ -289,6 +292,8 @@ TEST(StorageProperties, RemoteBoundaryPreservesOptionsAndOwnsStrings) {
         EXPECT_EQ(std::get<int64_t>(defaults->at(
                       PROPERTY_READER_PARQUET_PREBUFFER_RANGE_SIZE_LIMIT)),
                   4096);
+        EXPECT_EQ(std::get<std::string>(defaults->at(PROPERTY_PARQUET_BACKEND)),
+                  "rust");
         EXPECT_EQ(
             std::get<std::string>(defaults->at("milvus.talon.external_mode")),
             "0");

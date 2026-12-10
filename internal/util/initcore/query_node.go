@@ -201,6 +201,9 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if err := InitParquetBackend(paramtable.Get()); err != nil {
+		return err
+	}
 	if err := InitExternalVectorNullPolicy(paramtable.Get()); err != nil {
 		return err
 	}

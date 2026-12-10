@@ -1063,6 +1063,11 @@ func TestComponentParam(t *testing.T) {
 		params.Save(Params.ExternalVectorPartialNullPolicy.Key, "null")
 		assert.Equal(t, "null", Params.ExternalVectorPartialNullPolicy.GetValue())
 
+		defer params.Reset(Params.StorageParquetBackend.Key)
+		assert.Equal(t, "rust", Params.StorageParquetBackend.GetValue())
+		params.Save(Params.StorageParquetBackend.Key, "cpp")
+		assert.Equal(t, "cpp", Params.StorageParquetBackend.GetValue())
+
 		defer params.Reset(Params.ExternalSparseConversionMemoryLimit.Key)
 		assert.Equal(t, int64(256<<20), Params.ExternalSparseConversionMemoryLimit.GetAsInt64())
 		params.Save(Params.ExternalSparseConversionMemoryLimit.Key, "536870912")
