@@ -27,7 +27,7 @@ import (
 )
 
 func TestTerminalFailureNotifiesOwnerAndStopsObservation(t *testing.T) {
-	for _, source := range []string{"chunk", "manifest", "same term", "generation"} {
+	for _, source := range []string{"chunk", "manifest", "same term", "generation", "pressure seal"} {
 		t.Run(source, func(t *testing.T) {
 			ctx := context.Background()
 			m, _ := newTestManagerWithStore(t)
@@ -61,6 +61,9 @@ func TestTerminalFailureNotifiesOwnerAndStopsObservation(t *testing.T) {
 			case "generation":
 				m.generationExhausted = true
 				m.RequestFlushThrough(100)
+			case "pressure seal":
+				m.generationExhausted = true
+				m.flushBacklog(ctx, 100)
 			}
 			require.Len(t, reported, 1)
 			require.ErrorIs(t, reported[0], ErrStoreCorrupted)

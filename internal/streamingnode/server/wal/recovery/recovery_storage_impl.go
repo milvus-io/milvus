@@ -535,13 +535,13 @@ func (r *recoveryStorageImpl) startSummaryWorkers() {
 	}()
 	go func() {
 		defer r.summaryWG.Done()
-		var shouldFlush func() bool
-		if r.tailController != nil {
-			shouldFlush = r.tailController.ShouldFlush
+		pressureTarget := func() uint64 {
+			if r.ackTracker == nil || r.tailController == nil || !r.tailController.ShouldFlush() {
+				return 0
+			}
+			return r.ackTracker.CompletedPoint().TimeTick
 		}
-		// Summary checks flush thresholds independently of AckTracker stalls. The
-		// current WAL L0 materializer owns its own consumption age policy.
-		r.summaryManager.Run(r.backgroundTaskNotifier.Context(), 0, shouldFlush)
+		r.summaryManager.Run(r.backgroundTaskNotifier.Context(), 0, pressureTarget)
 	}()
 }
 
