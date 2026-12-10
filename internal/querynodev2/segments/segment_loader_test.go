@@ -4234,15 +4234,17 @@ func TestLoadingResourceConcurrentCommit(t *testing.T) {
 func TestCheckLoadingResourceDistinguishesTransientReservationFromExhaustion(t *testing.T) {
 	ctx := context.Background()
 	cases := []struct {
-		name              string
-		memUsage          uint64
-		committedMem      uint64
-		diskUsageRatio    float64
-		committedDiskFrac float64
-		physicalDiskFrac  float64
-		wantErr           error
-		wantNotErr        error
-		wantRetriable     bool
+		name               string
+		memUsage           uint64
+		committedMem       uint64
+		diskUsageRatio     float64
+		committedDiskFrac  float64
+		physicalDiskFrac   float64
+		fieldGpuMemorySize []uint64
+		wantErr            error
+		wantNotErr         error
+		wantErrContains    string
+		wantRetriable      bool
 	}{
 		{
 			name:          "memory_transient_reservation_congestion",
@@ -4253,19 +4255,21 @@ func TestCheckLoadingResourceDistinguishesTransientReservationFromExhaustion(t *
 			wantRetriable: true,
 		},
 		{
-			name:          "memory_physical_exhaustion_without_committed",
-			memUsage:      850, // physical(100)+usage(850)=950 > 900
-			wantErr:       merr.ErrSegmentRequestResourceFailed,
-			wantNotErr:    merr.ErrServiceTooManyRequests,
-			wantRetriable: false,
+			name:            "memory_physical_exhaustion_without_committed",
+			memUsage:        850, // physical(100)+usage(850)=950 > 900
+			wantErr:         merr.ErrSegmentRequestResourceFailed,
+			wantNotErr:      merr.ErrServiceTooManyRequests,
+			wantErrContains: "Memory",
+			wantRetriable:   false,
 		},
 		{
-			name:          "memory_physical_exhaustion_even_with_committed",
-			memUsage:      850, // physical(100)+usage(850)=950 > 900
-			committedMem:  20,
-			wantErr:       merr.ErrSegmentRequestResourceFailed,
-			wantNotErr:    merr.ErrServiceTooManyRequests,
-			wantRetriable: false,
+			name:            "memory_physical_exhaustion_even_with_committed",
+			memUsage:        850, // physical(100)+usage(850)=950 > 900
+			committedMem:    20,
+			wantErr:         merr.ErrSegmentRequestResourceFailed,
+			wantNotErr:      merr.ErrServiceTooManyRequests,
+			wantErrContains: "Memory",
+			wantRetriable:   false,
 		},
 		{
 			name:              "disk_transient_reservation_congestion",
@@ -4285,13 +4289,50 @@ func TestCheckLoadingResourceDistinguishesTransientReservationFromExhaustion(t *
 			physicalDiskFrac:  0.1,
 			wantErr:           merr.ErrSegmentRequestResourceFailed,
 			wantNotErr:        merr.ErrServiceTooManyRequests,
+			wantErrContains:   "Disk",
 			wantRetriable:     false,
+		},
+		{
+			name:             "memory_reservation_congestion_does_not_mask_disk_physical_exhaustion",
+			memUsage:         400,
+			committedMem:     500,  // memory is only throttled by committedResource
+			diskUsageRatio:   0.95, // physical(10%)+usage(95%)=105% > disk threshold
+			physicalDiskFrac: 0.1,
+			wantErr:          merr.ErrSegmentRequestResourceFailed,
+			wantNotErr:       merr.ErrServiceTooManyRequests,
+			wantErrContains:  "Disk",
+			wantRetriable:    false,
+		},
+		{
+			name:               "memory_reservation_congestion_does_not_mask_gpu_physical_exhaustion",
+			memUsage:           400,
+			committedMem:       500,           // memory is only throttled by committedResource
+			fieldGpuMemorySize: []uint64{100}, // mocked GPU total=100, free=100; 100 >= 100*threshold
+			wantErr:            merr.ErrSegmentRequestResourceFailed,
+			wantNotErr:         merr.ErrServiceTooManyRequests,
+			wantErrContains:    "GPU",
+			wantRetriable:      false,
+		},
+		{
+			name:               "disk_reservation_congestion_does_not_mask_gpu_physical_exhaustion",
+			memUsage:           10,
+			diskUsageRatio:     0.5,
+			committedDiskFrac:  0.5, // disk is only throttled by committedResource
+			physicalDiskFrac:   0.1,
+			fieldGpuMemorySize: []uint64{100}, // mocked GPU total=100, free=100; 100 >= 100*threshold
+			wantErr:            merr.ErrSegmentRequestResourceFailed,
+			wantNotErr:         merr.ErrServiceTooManyRequests,
+			wantErrContains:    "GPU",
+			wantRetriable:      false,
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			usage := &ResourceUsage{MemorySize: tc.memUsage}
+			usage := &ResourceUsage{
+				MemorySize:         tc.memUsage,
+				FieldGpuMemorySize: tc.fieldGpuMemorySize,
+			}
 			loader := newResourceTestLoader(t, false, usage)
 			diskCap := float64(paramtable.Get().QueryNodeCfg.DiskCapacityLimit.GetAsUint64())
 			usage.DiskSize = uint64(diskCap * tc.diskUsageRatio)
@@ -4305,6 +4346,9 @@ func TestCheckLoadingResourceDistinguishesTransientReservationFromExhaustion(t *
 			result, err := loader.requestResourceWithSchema(ctx, nil, &querypb.SegmentLoadInfo{SegmentID: 1})
 			require.ErrorIs(t, err, tc.wantErr)
 			require.NotErrorIs(t, err, tc.wantNotErr)
+			if tc.wantErrContains != "" {
+				require.ErrorContains(t, err, tc.wantErrContains)
+			}
 			require.Equal(t, tc.wantRetriable, merr.IsRetryableErr(err))
 			require.Equal(t, merr.SystemError, merr.GetErrorType(err))
 			require.Zero(t, result.Resource)

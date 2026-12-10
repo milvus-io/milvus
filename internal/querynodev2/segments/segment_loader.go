@@ -1972,61 +1972,79 @@ func (loader *segmentLoader) checkLoadingResource(
 		mlog.Int("mmapFieldCount", loadingUsage.MmapFieldCount),
 	)
 
+	var memThrottled, diskThrottled bool
+	var memThresholdFactor, diskThresholdFactor float64
+	var diskLimit uint64
+
 	if !paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.GetAsBool() {
-		// fallback to original segment loading logic
-		memThresholdFactor := paramtable.Get().QueryNodeCfg.OverloadedMemoryThresholdPercentage.GetAsFloat()
+		// Check hard physical limits across Memory and Disk before reporting
+		// transient reservation congestion so an earlier dimension's
+		// committedResource never masks physical exhaustion on a later one.
+		memThresholdFactor = paramtable.Get().QueryNodeCfg.OverloadedMemoryThresholdPercentage.GetAsFloat()
 		memThreshold := uint64(float64(totalMem) * memThresholdFactor)
 		if predictMemUsage > memThreshold {
-			if physicalMemUsage+loadingUsage.MemorySize <= memThreshold {
-				mlog.Warn(ctx, "load segment throttled due to concurrent loading memory reservation",
+			if physicalMemUsage+loadingUsage.MemorySize > memThreshold {
+				mlog.Warn(ctx, "load segment failed, OOM if load",
 					mlog.String("resourceType", "Memory"),
 					mlog.Float64("maxSegmentSizeMB", logutil.ToMB(float64(maxSegmentSize))),
-					mlog.Float64("physicalMemUsageMB", logutil.ToMB(float64(physicalMemUsage))),
-					mlog.Float64("committedMemSizeMB", logutil.ToMB(float64(loader.committedResource.MemorySize))),
+					mlog.Float64("memUsageMB", logutil.ToMB(float64(memUsage))),
 					mlog.Float64("predictMemUsageMB", logutil.ToMB(float64(predictMemUsage))),
 					mlog.Float64("totalMemMB", logutil.ToMB(float64(totalMem))),
 					mlog.Float64("thresholdFactor", memThresholdFactor),
 				)
-				return merr.Wrap(merr.ErrServiceTooManyRequests, "concurrent segment loads reserve too much memory")
+				return merr.WrapErrSegmentRequestResourceFailed("Memory")
 			}
-			mlog.Warn(ctx, "load segment failed, OOM if load",
-				mlog.String("resourceType", "Memory"),
-				mlog.Float64("maxSegmentSizeMB", logutil.ToMB(float64(maxSegmentSize))),
-				mlog.Float64("memUsageMB", logutil.ToMB(float64(memUsage))),
-				mlog.Float64("predictMemUsageMB", logutil.ToMB(float64(predictMemUsage))),
-				mlog.Float64("totalMemMB", logutil.ToMB(float64(totalMem))),
-				mlog.Float64("thresholdFactor", memThresholdFactor),
-			)
-			return merr.WrapErrSegmentRequestResourceFailed("Memory")
+			memThrottled = true
 		}
 
-		diskLimit := uint64(paramtable.Get().QueryNodeCfg.DiskCapacityLimit.GetAsInt64())
-		diskThresholdFactor := paramtable.Get().QueryNodeCfg.MaxDiskUsagePercentage.GetAsFloat()
+		diskLimit = uint64(paramtable.Get().QueryNodeCfg.DiskCapacityLimit.GetAsInt64())
+		diskThresholdFactor = paramtable.Get().QueryNodeCfg.MaxDiskUsagePercentage.GetAsFloat()
 		diskThreshold := uint64(float64(diskLimit) * diskThresholdFactor)
 		if predictDiskUsage > diskThreshold {
-			if physicalDiskUsage+loadingUsage.DiskSize <= diskThreshold {
-				mlog.Warn(ctx, "load segment throttled due to concurrent loading disk reservation",
+			if physicalDiskUsage+loadingUsage.DiskSize > diskThreshold {
+				mlog.Warn(ctx, "load segment failed, disk space is not enough",
 					mlog.String("resourceType", "Disk"),
-					mlog.Float64("physicalDiskUsageMB", logutil.ToMB(float64(physicalDiskUsage))),
-					mlog.Float64("committedDiskSizeMB", logutil.ToMB(float64(loader.committedResource.DiskSize))),
+					mlog.Float64("diskUsageMB", logutil.ToMB(float64(diskUsage))),
 					mlog.Float64("predictDiskUsageMB", logutil.ToMB(float64(predictDiskUsage))),
 					mlog.Float64("totalDiskMB", logutil.ToMB(float64(diskLimit))),
 					mlog.Float64("thresholdFactor", diskThresholdFactor),
 				)
-				return merr.Wrap(merr.ErrServiceTooManyRequests, "concurrent segment loads reserve too much disk")
+				return merr.WrapErrSegmentRequestResourceFailed("Disk")
 			}
-			mlog.Warn(ctx, "load segment failed, disk space is not enough",
-				mlog.String("resourceType", "Disk"),
-				mlog.Float64("diskUsageMB", logutil.ToMB(float64(diskUsage))),
-				mlog.Float64("predictDiskUsageMB", logutil.ToMB(float64(predictDiskUsage))),
-				mlog.Float64("totalDiskMB", logutil.ToMB(float64(diskLimit))),
-				mlog.Float64("thresholdFactor", diskThresholdFactor),
-			)
-			return merr.WrapErrSegmentRequestResourceFailed("Disk")
+			diskThrottled = true
 		}
 	}
 
-	return checkSegmentGpuMemSize(loadingUsage.FieldGpuMemorySize, float32(paramtable.Get().GpuConfig.OverloadedMemoryThresholdPercentage.GetAsFloat()))
+	if err := checkSegmentGpuMemSize(loadingUsage.FieldGpuMemorySize, float32(paramtable.Get().GpuConfig.OverloadedMemoryThresholdPercentage.GetAsFloat())); err != nil {
+		return err
+	}
+
+	if memThrottled {
+		mlog.Warn(ctx, "load segment throttled due to concurrent loading memory reservation",
+			mlog.String("resourceType", "Memory"),
+			mlog.Float64("maxSegmentSizeMB", logutil.ToMB(float64(maxSegmentSize))),
+			mlog.Float64("physicalMemUsageMB", logutil.ToMB(float64(physicalMemUsage))),
+			mlog.Float64("committedMemSizeMB", logutil.ToMB(float64(loader.committedResource.MemorySize))),
+			mlog.Float64("predictMemUsageMB", logutil.ToMB(float64(predictMemUsage))),
+			mlog.Float64("totalMemMB", logutil.ToMB(float64(totalMem))),
+			mlog.Float64("thresholdFactor", memThresholdFactor),
+		)
+		return merr.Wrap(merr.ErrServiceTooManyRequests, "concurrent segment loads reserve too much memory")
+	}
+
+	if diskThrottled {
+		mlog.Warn(ctx, "load segment throttled due to concurrent loading disk reservation",
+			mlog.String("resourceType", "Disk"),
+			mlog.Float64("physicalDiskUsageMB", logutil.ToMB(float64(physicalDiskUsage))),
+			mlog.Float64("committedDiskSizeMB", logutil.ToMB(float64(loader.committedResource.DiskSize))),
+			mlog.Float64("predictDiskUsageMB", logutil.ToMB(float64(predictDiskUsage))),
+			mlog.Float64("totalDiskMB", logutil.ToMB(float64(diskLimit))),
+			mlog.Float64("thresholdFactor", diskThresholdFactor),
+		)
+		return merr.Wrap(merr.ErrServiceTooManyRequests, "concurrent segment loads reserve too much disk")
+	}
+
+	return nil
 }
 
 // this function is used to estimate the logical resource usage of a segment, which should only be used when tiered eviction is enabled
