@@ -6,7 +6,7 @@ use libc::c_char;
 use tantivy::query::{BooleanQuery, Query, RangeQuery, RegexQuery, TermQuery, TermSetQuery};
 use tantivy::schema::{Field, IndexRecordOption};
 use tantivy::tokenizer::{NgramTokenizer, TokenStream, Tokenizer};
-use tantivy::{Directory, HasLen, Index, IndexReader, ReloadPolicy, Term};
+use tantivy::{Directory, HasLen, Index, IndexReader, ReloadPolicy, Searcher, Term};
 
 use crate::bitset_wrapper::BitsetWrapper;
 use crate::docid_collector::{DocIdCollector, DocIdCollectorI64};
@@ -85,15 +85,16 @@ impl IndexReaderWrapper {
 
     pub fn count(&self) -> Result<u32> {
         let metas = self.index.searchable_segment_metas()?;
-        let mut sum: u32 = 0;
-        for meta in metas {
-            if self.user_specified_doc_id {
-                sum = std::cmp::max(sum, meta.max_doc());
-            } else {
-                sum += meta.max_doc();
-            }
+        Ok(self.doc_id_count(metas.iter().map(|meta| meta.max_doc())))
+    }
+
+    pub(crate) fn doc_id_count(&self, max_docs: impl Iterator<Item = u32>) -> u32 {
+        if self.user_specified_doc_id {
+            // User-specified IDs share one offset space across Tantivy segments.
+            max_docs.max().unwrap_or(0)
+        } else {
+            max_docs.sum()
         }
-        Ok(sum)
     }
 
     pub fn index_size_bytes(&self) -> Result<u64> {
@@ -115,7 +116,15 @@ impl IndexReaderWrapper {
     }
 
     pub(crate) fn search(&self, q: &dyn Query, bitset: *mut c_void) -> Result<()> {
-        let searcher = self.reader.searcher();
+        self.search_in(&self.reader.searcher(), q, bitset)
+    }
+
+    pub(crate) fn search_in(
+        &self,
+        searcher: &Searcher,
+        q: &dyn Query,
+        bitset: *mut c_void,
+    ) -> Result<()> {
         match self.id_field {
             Some(_) => {
                 // newer version with doc_id.

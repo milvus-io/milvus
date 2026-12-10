@@ -987,7 +987,7 @@ struct TantivyIndexWrapper {
             "TantivyIndexWrapper.regex_match_query: invalid result type");
     }
 
-    void
+    uint32_t
     match_query(const std::string& query,
                 uintptr_t min_should_match,
                 void* bitset) {
@@ -997,11 +997,12 @@ struct TantivyIndexWrapper {
         AssertInfo(res.result_->success,
                    "TantivyIndexWrapper.match_query: {}",
                    res.result_->error);
-        AssertInfo(res.result_->value.tag == Value::Tag::None,
+        AssertInfo(res.result_->value.tag == Value::Tag::U32,
                    "TantivyIndexWrapper.match_query: invalid result type");
+        return res.result_->value.u32._0;
     }
 
-    void
+    uint32_t
     phrase_match_query(const std::string& query, uint32_t slop, void* bitset) {
         auto array =
             tantivy_phrase_match_query(reader_, query.c_str(), slop, bitset);
@@ -1010,11 +1011,12 @@ struct TantivyIndexWrapper {
                    "TantivyIndexWrapper.phrase_match_query: {}",
                    res.result_->error);
         AssertInfo(
-            res.result_->value.tag == Value::Tag::None,
+            res.result_->value.tag == Value::Tag::U32,
             "TantivyIndexWrapper.phrase_match_query: invalid result type");
+        return res.result_->value.u32._0;
     }
 
-    void
+    uint32_t
     fuzzy_match_query(const std::string& query,
                       uint32_t max_edit_distance,
                       void* bitset) {
@@ -1025,8 +1027,9 @@ struct TantivyIndexWrapper {
                    "TantivyIndexWrapper.fuzzy_match_query: {}",
                    res.result_->error);
         AssertInfo(
-            res.result_->value.tag == Value::Tag::None,
+            res.result_->value.tag == Value::Tag::U32,
             "TantivyIndexWrapper.fuzzy_match_query: invalid result type");
+        return res.result_->value.u32._0;
     }
 
     void
