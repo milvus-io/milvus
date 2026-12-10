@@ -104,7 +104,7 @@ func (q *MetricsNodeMemoryQuerier) GetCollectionTopology(ctx context.Context, co
 	// Build QueryNode memory map: nodeID → memory size (exclude embedded nodes)
 	queryNodeMemory := make(map[int64]uint64)
 	for _, node := range topology.Cluster.ConnectedNodes {
-		if _, ok := embeddedNodeIDs[node.ID]; ok {
+		if _, embedded := embeddedNodeIDs[node.ID]; embedded || node.HasError {
 			continue
 		}
 		queryNodeMemory[node.ID] = node.HardwareInfos.Memory

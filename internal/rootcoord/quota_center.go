@@ -137,9 +137,10 @@ type LimiterRange struct {
 //
 // If necessary, user can also manually force to deny RW requests.
 type QuotaCenter struct {
-	entityMetrics          map[[3]string]int64
+	loadedEntityMetrics    map[[2]string]int64
+	totalEntityMetrics     map[[2]string]int64
 	indexedEntityMetrics   map[[4]string]int64
-	rateMetricFactors      map[int64]float64
+	rateMetricIDs          typeutil.UniqueSet
 	incompleteQuotaMetrics bool
 	ctx                    context.Context
 	cancel                 context.CancelFunc
@@ -206,6 +207,7 @@ func NewQuotaCenter(proxies proxyutil.ProxyClientManagerInterface, mixCoord type
 		collectionProps:      make(map[int64]map[string]string),
 		rateLimiter:          rlinternal.NewRateLimiterTree(initInfLimiter(internalpb.RateScope_Cluster, allOps)),
 		rateAllocateStrategy: DefaultRateAllocateStrategy,
+		rateMetricIDs:        typeutil.NewUniqueSet(),
 		prevRates:            make(map[string]float64),
 		stopChan:             make(chan struct{}),
 	}
@@ -415,40 +417,44 @@ func SplitCollectionKey(key string) (dbID int64, collectionName string) {
 	return dbID, collectionName
 }
 
-// publishEntityMetrics reconciles the label sets from one complete topology refresh.
-func (q *QuotaCenter) publishEntityMetrics(entities map[[3]string]int64, indexed map[[4]string]int64) {
-	for key, value := range entities {
-		metrics.RootCoordNumEntities.WithLabelValues(key[:]...).Set(float64(value))
+// Each status is refreshed only when its own source reports a complete snapshot.
+func publishEntityMetrics(status string, current, previous map[[2]string]int64) {
+	for key, value := range current {
+		metrics.RootCoordNumEntities.WithLabelValues(key[0], key[1], status).Set(float64(value))
 	}
+	for key := range previous {
+		if _, ok := current[key]; !ok {
+			metrics.RootCoordNumEntities.DeleteLabelValues(key[0], key[1], status)
+		}
+	}
+}
+
+func (q *QuotaCenter) publishIndexedEntityMetrics(indexed map[[4]string]int64) {
 	for key, value := range indexed {
 		metrics.RootCoordIndexedNumEntities.WithLabelValues(key[:]...).Set(float64(value))
-	}
-	for key := range q.entityMetrics {
-		if _, ok := entities[key]; !ok {
-			metrics.RootCoordNumEntities.DeleteLabelValues(key[:]...)
-		}
 	}
 	for key := range q.indexedEntityMetrics {
 		if _, ok := indexed[key]; !ok {
 			metrics.RootCoordIndexedNumEntities.DeleteLabelValues(key[:]...)
 		}
 	}
-	q.entityMetrics, q.indexedEntityMetrics = entities, indexed
+	q.indexedEntityMetrics = indexed
 }
 
-func (q *QuotaCenter) publishRateLimitRatios(factors map[int64]float64) {
-	if q.incompleteQuotaMetrics {
-		return
-	}
+func (q *QuotaCenter) publishRateLimitRatios(factors map[int64]float64, complete bool) {
 	for id, factor := range factors {
 		metrics.RootCoordRateLimitRatio.WithLabelValues(strconv.FormatInt(id, 10)).Set(1 - factor)
+		q.rateMetricIDs.Insert(id)
 	}
-	for id := range q.rateMetricFactors {
+	if !complete {
+		return
+	}
+	for id := range q.rateMetricIDs {
 		if _, ok := factors[id]; !ok {
 			metrics.RootCoordRateLimitRatio.DeleteLabelValues(strconv.FormatInt(id, 10))
+			q.rateMetricIDs.Remove(id)
 		}
 	}
-	q.rateMetricFactors = factors
 }
 
 // collectMetrics sends GetMetrics requests to DataCoord and QueryCoord to sync the metrics in DataNodes and QueryNodes.
@@ -465,10 +471,10 @@ func (q *QuotaCenter) collectMetrics() error {
 
 	group := &errgroup.Group{}
 	// Each worker owns its maps until Wait returns.
-	loaded := make(map[[3]string]int64)
-	totals := make(map[[3]string]int64)
+	loaded := make(map[[2]string]int64)
+	totals := make(map[[2]string]int64)
 	indexed := make(map[[4]string]int64)
-	queryComplete, dataComplete := true, true
+	var queryComplete, dataComplete bool
 	queryQuotaComplete, dataQuotaComplete := true, true
 	// get Query cluster metrics
 	group.Go(func() error {
@@ -478,6 +484,7 @@ func (q *QuotaCenter) collectMetrics() error {
 		}
 
 		collections := typeutil.NewUniqueSet()
+		queryComplete = !queryCoordTopology.Cluster.Self.HasError
 		numEntitiesLoaded := make(map[int64]int64)
 		for _, queryNodeMetric := range queryCoordTopology.Cluster.ConnectedNodes {
 			if queryNodeMetric.HasError || queryNodeMetric.QuotaMetrics == nil {
@@ -498,7 +505,6 @@ func (q *QuotaCenter) collectMetrics() error {
 
 		q.readableCollections = make(map[int64]map[int64][]int64, 0)
 		queryQuotaComplete = queryQuotaComplete && !queryCoordTopology.Cluster.Self.HasError
-		queryComplete = queryComplete && !queryCoordTopology.Cluster.Self.HasError
 		metricAndQuotaIDs := typeutil.NewUniqueSet(lo.Keys(numEntitiesLoaded)...)
 		metricAndQuotaIDs.Insert(collections.Collect()...)
 		metricAndQuotaIDs.Range(func(collectionID int64) bool {
@@ -510,9 +516,7 @@ func (q *QuotaCenter) collectMetrics() error {
 				return true
 			}
 			if count, ok := numEntitiesLoaded[collectionID]; ok {
-				name := coll.Name
-
-				loaded[[3]string{coll.DBName, name, metrics.LoadedLabel}] += count
+				loaded[[2]string{coll.DBName, coll.Name}] += count
 			}
 			if !collections.Contain(collectionID) {
 				return true
@@ -584,9 +588,7 @@ func (q *QuotaCenter) collectMetrics() error {
 				if info == nil {
 					dataComplete = false
 				} else {
-					name := coll.Name
-
-					totals[[3]string{coll.DBName, name, metrics.TotalLabel}] += info.NumEntitiesTotal
+					totals[[2]string{coll.DBName, coll.Name}] += info.NumEntitiesTotal
 					fields := lo.KeyBy(coll.Fields, func(v *model.Field) int64 { return v.FieldID })
 					for _, index := range info.IndexInfo {
 						if index == nil {
@@ -594,7 +596,7 @@ func (q *QuotaCenter) collectMetrics() error {
 							continue
 						}
 						if field, ok := fields[index.FieldID]; ok {
-							key := [4]string{coll.DBName, name, index.IndexName, strconv.FormatBool(typeutil.IsVectorType(field.DataType))}
+							key := [4]string{coll.DBName, coll.Name, index.IndexName, strconv.FormatBool(typeutil.IsVectorType(field.DataType))}
 							indexed[key] += index.NumEntitiesIndexed
 						}
 					}
@@ -653,14 +655,20 @@ func (q *QuotaCenter) collectMetrics() error {
 		return nil
 	})
 
-	if err := group.Wait(); err != nil {
+	err := group.Wait()
+	if queryComplete {
+		publishEntityMetrics(metrics.LoadedLabel, loaded, q.loadedEntityMetrics)
+		q.loadedEntityMetrics = loaded
+	}
+	if dataComplete {
+		publishEntityMetrics(metrics.TotalLabel, totals, q.totalEntityMetrics)
+		q.totalEntityMetrics = totals
+		q.publishIndexedEntityMetrics(indexed)
+	}
+	if err != nil {
 		return err
 	}
 	q.incompleteQuotaMetrics = !queryQuotaComplete || !dataQuotaComplete
-	if queryComplete && dataComplete {
-		maps.Copy(totals, loaded)
-		q.publishEntityMetrics(totals, indexed)
-	}
 
 	for oldDN := range oldDataNodes {
 		metrics.RootCoordTtDelay.DeleteLabelValues(typeutil.DataNodeRole, strconv.FormatInt(oldDN, 10))
@@ -953,7 +961,7 @@ func (q *QuotaCenter) calculateWriteRates() error {
 	if Params.QuotaConfig.ForceDenyWriting.GetAsBool() {
 		err := q.forceDenyWriting(commonpb.ErrorCode_ForceDeny, true, nil, nil, nil, "config force deny writing")
 		if err == nil {
-			q.publishRateLimitRatios(nil)
+			q.publishRateLimitRatios(nil, true)
 		}
 		return err
 	}
@@ -1075,7 +1083,7 @@ func (q *QuotaCenter) calculateWriteRates() error {
 		}
 	}
 
-	q.publishRateLimitRatios(collectionFactors)
+	q.publishRateLimitRatios(collectionFactors, !q.incompleteQuotaMetrics)
 	return nil
 }
 
