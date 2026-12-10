@@ -111,6 +111,10 @@ class IndexInventory {
     index::IIndexReaderBasePtr
     CreateIndexReader(milvus::OpContext* op_ctx, const IndexKey& key) const;
 
+    // Non-blocking, zero-IO cache residency checks.
+    index::IndexPtr
+    PeekIndex(const IndexKey& key) const;
+
  private:
     using FieldEntries =
         std::unordered_map<IndexKey, std::shared_ptr<Entry>, IndexKeyHash>;

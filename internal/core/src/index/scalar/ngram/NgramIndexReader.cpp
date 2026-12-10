@@ -230,6 +230,14 @@ NgramIndex::CancelWarmup() const {
         cached->slot->CancelWarmup();
 }
 
+bool
+NgramIndex::IsCached() const {
+    if (const auto* cached = std::get_if<CachedStorage>(&storage_)) {
+        return cached->slot->IsCached(0);
+    }
+    return true;
+}
+
 IndexMetadata
 NgramIndex::Metadata() const {
     if (const auto* cached = std::get_if<CachedStorage>(&storage_))
@@ -315,9 +323,10 @@ NgramIndexStorage::CellByteSize() const {
 }
 
 const std::shared_ptr<const NgramIndexStorage>&
-NgramIndexReader::GetStorage() const {
-    std::call_once(storage_once_,
-                   [this] { storage_ = index_->PinStorage(op_ctx_); });
+NgramIndexReader::GetStorage(milvus::OpContext* ctx) const {
+    std::call_once(storage_once_, [this, ctx] {
+        storage_ = index_->PinStorage(ctx ? ctx : op_ctx_);
+    });
     return storage_;
 }
 

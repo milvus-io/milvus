@@ -29,6 +29,7 @@
 #include "common/Vector.h"
 #include "common/protobuf_utils.h"
 #include "exec/Driver.h"
+#include "exec/PrefetchTask.h"
 #include "exec/QueryContext.h"
 #include "exec/operator/Operator.h"
 #include "monitor/QueryMetrics.h"
@@ -80,39 +81,13 @@ class PhyVectorSearchNode : public Operator {
     }
 
     void
-    PrefetchAsync(const std::shared_ptr<folly::CPUThreadPoolExecutor>
-                      prefetch_pool) override {
-        auto self =
-            std::static_pointer_cast<PhyVectorSearchNode>(shared_from_this());
-        const auto submit_time = std::chrono::steady_clock::now();
-        prefetch_future_.emplace(
-            folly::via(prefetch_pool.get(), [self, submit_time]() {
-                const auto started = milvus::monitor::QueryStageClock::now();
-                auto* op_ctx = self->query_context_->get_op_context();
-                milvus::monitor::ObserveQueryStage(
-                    milvus::monitor::QueryStage::VectorPrefetchQueue,
-                    started - submit_time);
-                if (op_ctx != nullptr &&
-                    op_ctx->cancellation_token.isCancellationRequested()) {
-                    return;
-                }
-                milvus::monitor::QueryStageTimer run_timer(
-                    milvus::monitor::QueryStage::VectorPrefetchRun);
-                self->segment_->prefetch_vector(op_ctx,
-                                                self->search_info_.field_id_);
-            }));
-    }
+    PrefetchAsync(const std::shared_ptr<folly::CPUThreadPoolExecutor> pool,
+                  const folly::CancellationToken& token = {}) override;
 
     void
-    WaitPrefetch() override {
-        if (prefetch_future_.has_value()) {
-            auto future = std::move(*prefetch_future_);
-            prefetch_future_.reset();
-            milvus::monitor::QueryStageTimer wait_timer(
-                milvus::monitor::QueryStage::VectorPrefetchWait);
-            std::move(future).get();
-        }
-    }
+    WaitPrefetch() override;
+    void
+    DrainPrefetch() override;
 
  private:
     const milvus::segcore::SegmentInternalInterface* segment_;
@@ -124,7 +99,7 @@ class PhyVectorSearchNode : public Operator {
     const milvus::query::PlaceholderGroup* placeholder_group_;
     milvus::SearchInfo search_info_;
 
-    std::optional<folly::Future<folly::Unit>> prefetch_future_;
+    BestEffortPrefetchTask prefetch_task_;
 };
 }  // namespace exec
 }  // namespace milvus

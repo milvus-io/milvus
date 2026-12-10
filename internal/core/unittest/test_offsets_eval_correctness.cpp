@@ -86,7 +86,7 @@ class NoOpPrefetchSegmentExpr final : public InspectableSegmentExpr {
 
  protected:
     void
-    PrefetchRawData() override {
+    PrefetchRawData(OpContext*) override {
         ++prefetch_calls_;
     }
 

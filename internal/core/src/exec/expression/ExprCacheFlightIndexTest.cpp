@@ -82,8 +82,8 @@ class GatedIntReader final : public index::IIndexReaderBase,
         return inner_->ValueType();
     }
     void
-    Prefetch() const override {
-        inner_->Prefetch();
+    Prefetch(milvus::OpContext* ctx = nullptr) const override {
+        inner_->Prefetch(ctx);
     }
     TargetBitmap
     In(size_t n, const int64_t* values) const override {

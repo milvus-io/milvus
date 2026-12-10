@@ -333,7 +333,7 @@ PhyGISRefineConjunctExpr::EvalPrepared(
 }
 
 void
-PhyGISRefineConjunctExpr::PrefetchRawData() {
+PhyGISRefineConjunctExpr::PrefetchRawData(OpContext* ctx) {
     // Refine reads only survivors -- through the geometry cache or a
     // bulk_subscript over their offsets -- never a sequential full-column scan,
     // so the base prefetch_chunks over EVERY chunk is mostly wasted. Warm the
@@ -352,7 +352,7 @@ PhyGISRefineConjunctExpr::PrefetchRawData() {
     }
     // No cache and no index: survivors are bounded only by the scalar mask and
     // may span the whole column, so the base full-column warm-up pays off.
-    SegmentExpr::PrefetchRawData();
+    SegmentExpr::PrefetchRawData(ctx);
 }
 
 void

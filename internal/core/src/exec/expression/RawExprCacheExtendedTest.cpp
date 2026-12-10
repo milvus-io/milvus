@@ -80,9 +80,9 @@ class ObservedRawExpr : public Base {
     }
 
     void
-    PrefetchRawData() override {
+    PrefetchRawData(OpContext* ctx) override {
         ++calls_->prefetch;
-        Base::PrefetchRawData();
+        Base::PrefetchRawData(ctx);
     }
 
  private:
