@@ -3215,7 +3215,7 @@ ChunkedSegmentSealedImpl::load_column_group_data_internal(
                 warmup_policy,
                 writeback_mode);
         auto chunked_column_group =
-            std::make_shared<ChunkedColumnGroup>(std::move(translator));
+            std::make_shared<ChunkedColumnGroup>(std::move(translator), op_ctx);
 
         for (const auto& field_id : milvus_field_ids) {
             const auto& field_meta = field_metas.at(field_id);
@@ -9307,7 +9307,7 @@ ChunkedSegmentSealedImpl::LoadColumnGroup(
             std::move(physical_column_to_field_id),
             std::move(struct_projections));
     auto chunked_column_group =
-        std::make_shared<ChunkedColumnGroup>(std::move(translator));
+        std::make_shared<ChunkedColumnGroup>(std::move(translator), op_ctx);
 
     for (const auto& field_id : milvus_field_ids) {
         const auto& field_meta = field_metas.at(field_id);
