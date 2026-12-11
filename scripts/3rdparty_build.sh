@@ -186,6 +186,13 @@ if [[ "${USE_TSAN:-OFF}" == "ON" ]]; then
     fi
     cp "${CPP_SRC_DIR}/milvus_tsan.py" "$CONAN_HOME_DIR/extensions/hooks/hook_milvus_tsan.py"
 fi
+if [[ "${WITH_SSL:-}" == system ]]; then
+    # Resolve the native installation independently of Conan and the output tree.
+    openssl_version=$(env -u PKG_CONFIG_PATH -u PKG_CONFIG_LIBDIR -u PKG_CONFIG_SYSROOT_DIR \
+        pkg-config --modversion libssl) || { echo 'WITH_SSL=system requires the OpenSSL 3 development package' >&2; exit 1; }
+    "$CONAN" export "$CPP_SRC_DIR/conan/system-openssl" --version="$openssl_version" --user=milvus --channel="system-$openssl_version" || exit 1
+    CONAN_PROFILE_ARGS+=(-c:h "user.milvus:system_openssl_version=$openssl_version")
+fi
 if [[ "${MILVUS_FIPS_ENABLED:-OFF}" == "ON" ]]; then
     # Keep Kafka TLS and built-in SASL mechanisms; disable the Cyrus GSSAPI provider.
     CONAN_PROFILE_ARGS+=(-o:h "librdkafka/*:sasl_cyrus=False")

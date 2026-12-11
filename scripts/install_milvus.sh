@@ -28,6 +28,17 @@ if [[ "${MILVUS_FIPS_ENABLED:-OFF}" == "ON" ]]; then
     fi
 fi
 
+if [[ "${WITH_SSL:-}" == system && -e "$LIBRARY_PATH/libcrypto.so.3" ]]; then
+    # LIBRARY_PATH names the staging directory here, but can also be inherited
+    # as a system linker path by callers that invoke this script directly.
+    system_libdir=$(env -u PKG_CONFIG_PATH -u PKG_CONFIG_LIBDIR -u PKG_CONFIG_SYSROOT_DIR \
+        pkg-config --variable=libdir libcrypto)
+    if [[ "$LIBRARY_PATH" -ef "$system_libdir" ]]; then
+        echo "Cannot stage Milvus over the system OpenSSL installation in $system_libdir" >&2
+        exit 1
+    fi
+fi
+
 mkdir -p "$GOPATH/bin" && cp -f "$PWD/bin/milvus" "$GOPATH/bin/milvus"
 mkdir -p "$LIBRARY_PATH"
 # Preserve linker and SONAME aliases instead of duplicating their library payloads.
@@ -68,6 +79,14 @@ shopt -u nullglob
 # internal/core/output/lib. Nothing at runtime loads them, so keep them out of
 # the runtime directory, including copies left there by an older installer.
 rm -f "$LIBRARY_PATH"/libmilvus-planparser*
+if [[ "${WITH_SSL:-}" == system ]]; then
+    # A reused staging directory may still contain the Conan libraries and providers.
+    rm -f -- "$LIBRARY_PATH"/libssl.so* "$LIBRARY_PATH"/libcrypto.so*
+    rm -rf -- "$LIBRARY_PATH/ossl-modules"
+    install -m 0644 "$(dirname "$0")/prepare_system_openssl_image.sh" "$LIBRARY_PATH/"
+else
+    rm -f -- "$LIBRARY_PATH/prepare_system_openssl_image.sh"
+fi
 if [[ "${MILVUS_FIPS_ENABLED:-OFF}" == "ON" ]]; then
     install -d "$LIBRARY_PATH/ossl-modules"
     install -m 0644 "$fips_provider_dir/fips.so" "$LIBRARY_PATH/ossl-modules/fips.so"
@@ -77,7 +96,9 @@ else
     if [[ -e "$fips_provider_config" ]]; then
         rm -f -- "$LIBRARY_PATH/ossl-modules/fips.so" "$fips_provider_config"
     fi
-    cp -r "$PWD/internal/core/output/lib/ossl-modules" "$LIBRARY_PATH" 2>/dev/null || true
+    if [[ "${WITH_SSL:-}" != system ]]; then
+        cp -r "$PWD/internal/core/output/lib/ossl-modules" "$LIBRARY_PATH" 2>/dev/null || true
+    fi
 fi
 for marker in "$PWD/internal/core/output/lib/milvus-sanitizer" "$PWD/internal/core/output/lib64/milvus-sanitizer"; do
     if [[ -f "$marker" ]]; then

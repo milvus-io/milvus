@@ -144,6 +144,11 @@ set( CMAKE_BUILD_RPATH "${CMAKE_BINARY_DIR}/lib" )
 # CMakeDeps generates <pkg>-config.cmake files for find_package()
 list( APPEND CMAKE_MODULE_PATH ${CMAKE_BINARY_DIR}/conan )
 
+set(WITH_SSL "${MILVUS_CONAN_WITH_SSL}" CACHE STRING "Use system OpenSSL or leave empty for Conan")
+if(NOT "${WITH_SSL}" STREQUAL "${MILVUS_CONAN_WITH_SSL}")
+    message(FATAL_ERROR "WITH_SSL must match the Conan graph. Build with make WITH_SSL=system in a fresh build tree.")
+endif()
+
 find_package(Protobuf REQUIRED)
 find_package(Boost REQUIRED)
 find_package(glog REQUIRED)

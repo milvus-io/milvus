@@ -17,7 +17,7 @@ ARG TARGETARCH
 
 RUN dnf install -y wget g++ gcc gcc-gfortran gdb libatomic libstdc++-static ninja-build git make zip unzip tar which \
     autoconf automake perl-FindBin texinfo \
-    pkg-config libuuid-devel libaio perl-IPC-Cmd perl-Digest-SHA libasan tzdata && \
+    pkg-config openssl-devel libuuid-devel libaio perl-IPC-Cmd perl-Digest-SHA libasan tzdata && \
     rm -rf /var/cache/yum/*
 
 COPY --from=uv /uv /usr/local/bin/uv
