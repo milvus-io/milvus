@@ -81,13 +81,17 @@ func (s *Server) validateNoRawDataFreeze(ctx context.Context, collectionID int64
 		}
 	}
 
-	return s.validateNoRawDataSegmentsReady(ctx, collection)
+	return s.validateNoRawDataSegmentsReady(ctx, collection, 0)
 }
 
 // ValidateNoRawDataSegmentsReady verifies that every visible flushed segment of
 // collectionID carries all required index and stats artifacts for serving
 // without raw Parquet files.
 func (s *Server) ValidateNoRawDataSegmentsReady(ctx context.Context, collectionID int64) error {
+	return s.ValidateNoRawDataRefreshReady(ctx, collectionID, 0)
+}
+
+func (s *Server) ValidateNoRawDataRefreshReady(ctx context.Context, collectionID, candidateJobID int64) error {
 	if s.meta == nil || s.indexMeta == nil || s.statsTaskMeta == nil {
 		return merr.WrapErrServiceNotReadyMsg("collection %d no-raw-data freeze metadata is unavailable", collectionID)
 	}
@@ -105,16 +109,22 @@ func (s *Server) ValidateNoRawDataSegmentsReady(ctx context.Context, collectionI
 	if !typeutil.IsExternalCollectionNoRawDataMode(collection.Schema) {
 		return merr.WrapErrParameterInvalidMsg("collection %d does not have no-raw-data mode enabled", collectionID)
 	}
-	return s.validateNoRawDataSegmentsReady(ctx, collection)
+	return s.validateNoRawDataSegmentsReady(ctx, collection, candidateJobID)
 }
 
-func (s *Server) validateNoRawDataSegmentsReady(ctx context.Context, collection *meta.CollectionInfo) error {
+func (s *Server) validateNoRawDataSegmentsReady(ctx context.Context, collection *meta.CollectionInfo, candidateJobID int64) error {
 	collectionID := collection.ID
 
 	segments := s.meta.GetSegmentsOfCollection(ctx, collectionID)
 	nonempty := make([]*meta.SegmentInfo, 0, len(segments))
 	for _, seg := range segments {
-		if seg == nil || !meta.IsFlushed(seg) || seg.GetLevel() == datapb.SegmentLevel_L0 || seg.GetIsInvisible() {
+		if seg == nil || !meta.IsFlushed(seg) {
+			continue
+		}
+		if owner := seg.GetPendingFrozenRefreshJobId(); candidateJobID != 0 && owner != 0 && owner != candidateJobID {
+			return merr.WrapErrDataIntegrityMsg("collection %d segment %d belongs to frozen refresh %d, expected %d", collectionID, seg.GetID(), owner, candidateJobID)
+		}
+		if seg.GetLevel() == datapb.SegmentLevel_L0 || !meta.InFrozenRefreshGeneration(seg, candidateJobID) {
 			continue
 		}
 		if seg.GetNumOfRows() <= 0 {

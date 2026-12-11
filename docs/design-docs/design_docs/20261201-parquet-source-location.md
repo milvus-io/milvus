@@ -59,13 +59,21 @@ control operations — `CreateIndex`, `DropIndex`, `AlterIndex`,
 `TruncateCollection`, `CreatePartition`, `DropPartition`,
 `BatchUpdateManifest`, and `CreateSnapshot` — are rejected, and background
 `IndexInspector` / `StatsInspector` skip frozen collections outside an active
-applied frozen refresh). `RefreshExternalCollection` remains supported on frozen
-Parquet collections via the direct-apply `BeginIndexWait` flow gated by the same
-`ValidateNoRawDataSegmentsReady` readiness check: surviving Parquet files reuse
-published row ranges without rereading footers (`FrozenParquetBaseline`),
-modified segments are repacked under fresh IDs, index/stats builds are permitted
-only while the applied refresh's updated schema is visible, and the job does not
-report `Finished` until all visible segments satisfy the freeze readiness gate.
+frozen refresh index wait). Frozen Parquet refresh reuses row ranges for
+surviving files and repacks modified segments under fresh IDs. DataCoord
+persists `FrozenRefreshPhase` before each change to the serving generation.
+
+| Phase | Segment metadata and recovery behavior |
+| --- | --- |
+| Preparing | Keep unchanged segments (K). Tag superseded segments (R) with the job ID while keeping them flushed and visible. Stage new segments (N) flushed, invisible and tagged. Cold loads and row statistics see K + R throughout prepare and replay. |
+| Waiting | Publish the refresh source/spec for builds. Once that schema is visible, validate ANN, TTL STL_SORT, scalar indexes, text and JSON stats on K + N. Serving continues on K + R. |
+| Committing | After readiness succeeds, persist the commit decision, reveal N, retire R with a fresh GC grace period and clear the tags. Publish the updated segment set under one metadata lock. Mark the job Finished after commit. |
+| Aborting | On terminal failure or timeout, persist the abort decision, retire N and clear the tags on R. Keep the job active until cleanup completes, then report Failed. The previous generation can still cold-load from its artifacts. |
+
+DataCoord completes an interrupted commit or abort from the catalog before
+accepting recovery requests. An interrupted prepare or wait already exposes
+K + R and resumes through the checker. Frozen jobs that entered the legacy
+direct-apply index wait before upgrade finish using the visible-segment check.
 Once frozen (and after any frozen refresh completes), the owner may safely
 delete the source Parquet objects and load the collection. QueryNode
 skips injecting external credentials and loading raw external data columns
@@ -346,7 +354,7 @@ publication of a complete ANN-serving generation, and
 `milvus_storage::api::Reader::create` performs no remote source I/O on cold
 load. DataCoord allows both `TextIndexJob` and `JsonKeyIndexJob` during the unfrozen
 Build Phase (gated at Freeze so active/required stats jobs finish before source
-deletion) and skips all background stats tasks once Frozen unless an applied
+deletion) and skips all background stats tasks once Frozen unless a waiting
 frozen refresh job is actively building artifacts for its visible schema, so
 deleted source objects never trigger retry loops. Prepare indexes and the source
 map independently; unindexed raw external reads fail fast with `Unsupported`. [43], [44]
@@ -358,10 +366,10 @@ drop/rebuild indexes while source Parquet files remain intact (and if source
 objects are deleted prematurely during the build phase, refresh or index builds
 fail cleanly with typed errors without crashing the service). Once frozen, all
 schema, index, partition, and manifest-patch DDLs are rejected as read-only and
-background inspectors skip the collection outside an active applied frozen
-refresh, so Milvus never attempts to reread deleted Parquet objects.
+background inspectors skip the collection outside a frozen refresh index
+wait, so Milvus never attempts to reread deleted Parquet objects.
 `RefreshExternalCollection` on a frozen Parquet collection re-enters the
-freeze-readiness gate (`ValidateNoRawDataSegmentsReady`) before reporting
+candidate-generation gate (`ValidateNoRawDataRefreshReady`) before reporting
 `Finished`. `DropCollection` keeps normal cleanup semantics. [58], [59]
 
 Treat missing source objects and unavailable required physical columns as request
@@ -454,26 +462,22 @@ Phase 2 — Serving (no_raw_data_mode=true, no_raw_data_frozen=true; schema/inde
          published row ranges (FrozenParquetBaseline) and skip Parquet footer reads so
          intact segments keep their IDs and existing indexes; removed files retire their
          segments; segments requiring manifest updates are repacked under fresh IDs
-       * applies segments directly, publishes updated external_source / external_spec,
-         enables index/stats builds via IsFrozenCollectionBuildAllowed only while the
-         applied refresh's schema is visible, retains failed stats tasks during the
-         active refresh, and waits in BeginIndexWait until ValidateNoRawDataSegmentsReady
-         succeeds (ANN, TTL STL_SORT, optional scalar, text, JSON key stats) or fails
-         fast on terminal build errors
-       * trade-offs: new segments may be unindexed briefly during the direct-apply wait,
-         and a failed mid-refresh index/stats build does not auto-rollback applied segments
+       * stage fresh segments invisibly and defer retiring superseded segments;
+         publish the source/spec for builds during Waiting, then validate all
+         required artifacts before committing the new generation
+       * on failure or timeout before commit, abort and preserve baseline serving
   -> All other mutating DDLs/control ops (CreateIndex, DropIndex, AlterIndex,
      AlterCollection*, RenameCollection, AddField, DropField, TruncateCollection,
      CreatePartition, DropPartition, BatchUpdateManifest) are rejected as read-only
      (Snapshot and CDC remain disabled throughout the collection lifetime);
-     outside an active applied frozen refresh, IndexInspector and StatsInspector never
+     outside an active frozen refresh index wait, IndexInspector and StatsInspector never
      read source Parquet objects again.
 ```
 
 DataCoord rebuilds the latest applied refresh per collection from persisted jobs,
 using the largest applied job ID. On 3.0 a finished job or a persisted
-index-wait start identifies an applied refresh. A failed index wait
-still owes its schema update. GC retains that job while publication is pending
+index-wait start identifies an applied refresh, except for a candidate-staged
+job that entered Aborting. A failed legacy direct-apply wait still owes its schema update. GC retains that job while publication is pending
 and retires superseded applied records before the newest one. Batch manifest
 updates check every segment against the locked collection before broadcasting.
 
@@ -500,8 +504,8 @@ restart, and replica scaling continue to work purely from retained manifests
 and persisted indexes, while schema/index/lifecycle DDLs remain permanently
 rejected as read-only. If the owner later refreshes a frozen Parquet collection
 with new or updated Parquet files, `RefreshExternalCollection` waits until all
-visible segments re-satisfy `ValidateNoRawDataSegmentsReady` before reporting
-`Finished`.
+kept and newly staged segments satisfy `ValidateNoRawDataRefreshReady`. It
+commits the generation before reporting `Finished`.
 
 #### Freeze Gate Rules, Post-Freeze Prohibitions, and Limitation Matrix
 
@@ -547,13 +551,13 @@ external Parquet files:
 | **Collection / Partition Lifecycle Mutation** | `RenameCollection`, `TruncateCollection`, `CreatePartition`, `DropPartition` | RootCoord (`ValidateNoRawDataNotFrozen`) | Rejected with `ErrParameterInvalid` (`InputError`): `"frozen no-raw-data collection is read-only and does not support <op>"`. |
 | **External Manifest Patch** | `BatchUpdateManifest` | Proxy + DataCoord (`ValidateNoRawDataNotFrozen`) | Rejected with `ErrParameterInvalid` (`InputError`): `"frozen no-raw-data collection is read-only and does not support batch update manifest"`. No manifest update is started. |
 | **Index Mutation** | `CreateIndex`, `AlterIndex`, `DropIndex` | Proxy + DataCoord (`ValidateNoRawDataNotFrozen`) | Rejected with `ErrParameterInvalid` (`InputError`): `"frozen no-raw-data collection is read-only and does not support <create\|alter\|drop> index"`. Existing persisted indexes remain intact. |
-| **Background Inspectors & Workers** | `IndexInspector`, `StatsInspector`, `StatsTask` | DataCoord (`IsFrozenCollectionBuildAllowed`) | **No-op / retire when idle; active only during applied frozen refresh**: outside an active applied frozen refresh whose updated schema is visible, `IndexInspector.CanCreateIndexForSegment` returns `false`, `StatsInspector` returns empty fields and skips `SubmitStatsTask`, and `StatsTask.shouldDropExternalStatsTask` retires pending/reloaded stats tasks without dispatching to workers. During an active applied frozen refresh, builds are allowed for the visible schema and failed stats tasks are retained until the refresh settles so readiness validation fails fast. |
+| **Background Inspectors & Workers** | `IndexInspector`, `StatsInspector`, `StatsTask` | DataCoord (`IsFrozenCollectionBuildAllowed`) | **No-op / retire when idle; active only during the frozen refresh index wait**: outside an active frozen refresh index wait whose updated schema is visible, `IndexInspector.CanCreateIndexForSegment` returns `false`, `StatsInspector` returns empty fields and skips `SubmitStatsTask`, and `StatsTask.shouldDropExternalStatsTask` retires pending/reloaded stats tasks without dispatching to workers. During an active frozen refresh index wait, builds are allowed for the visible schema and failed stats tasks are retained until the refresh settles so readiness validation fails fast. |
 
 **Operations explicitly allowed after Freeze:**
 
 - **Serving lifecycle (after source deletion)**: `LoadCollection`, `LoadPartitions`, `ReleaseCollection`, `ReleasePartitions`, replica scaling, QueryNode cold reload, and cluster/Pod restarts (reconstructing `SourceLocationMap` and loading persisted ANN/scalar/text indexes without accessing source Parquet).
 - **Read / Metadata APIs (after source deletion)**: `Search`, `HybridSearch`, `Query`, `Get`, `SearchIterator`, `QueryIterator` (within the output/filter contract in §4 below), plus read-only metadata calls (`DescribeCollection`, `DescribeIndex`, `GetLoadState`, `GetLoadingProgress`, `HasCollection`, `ListIndexes`, etc.).
-- **Frozen Parquet Refresh**: `RefreshExternalCollection` (validated via `ValidateNoRawDataRefresh` for Parquet-only sources, falling back to schema `external_source`/`external_spec` when omitted). Uses directory-diff semantics: surviving Parquet objects listed by Explore reuse published ranges (`FrozenParquetBaseline`) without rereading footers so intact segments keep their IDs and existing indexes; removed files retire their segments (delete-then-append without keeping old file paths listed is not an append-only mode); new/repacked segments receive fresh IDs and the job stays `InProgress` (`BeginIndexWait`) until `ValidateNoRawDataSegmentsReady` passes or fails fast on a terminal build error.
+- **Frozen Parquet Refresh**: `RefreshExternalCollection` (validated via `ValidateNoRawDataRefresh` for Parquet-only sources, falling back to schema `external_source`/`external_spec` when omitted). Uses directory-diff semantics: surviving Parquet objects listed by Explore reuse published ranges (`FrozenParquetBaseline`) without rereading footers so intact segments keep their IDs and existing indexes; removed files retire their segments (delete-then-append without keeping old file paths listed is not an append-only mode); new/repacked segments receive fresh IDs and remain invisible while the job waits. Successful readiness commits the new generation. A terminal build error aborts the candidates and retains the previous generation.
 - **Cleanup**: `DropCollection` retains normal cleanup semantics for Milvus metadata, manifests, and index artifacts.
 
 ##### 3. Operations Forbidden Throughout the Lifetime (Before and After Freeze)
@@ -1286,8 +1290,8 @@ from a successful build alone.
   unexpired) and all-NULL `ttl_field` segments filter accurately after Parquet
   deletion without raw reads. Never clear or skip TTL to pass checks.
 - Support `enable_match=true` (`TEXT_MATCH` / `PHRASE_MATCH`) by allowing
-  `TextIndexJob` during the unfrozen Build Phase (and during an active applied
-  frozen refresh), blocking Freeze / frozen refresh completion while any
+  `TextIndexJob` during the unfrozen Build Phase (and during an active frozen
+  refresh index wait), blocking Freeze / frozen refresh completion while any
   `TextIndexJob` is active/failed or any `enable_match` field lacks persisted
   `TextStatsLogs` files, and stopping idle stats scheduling once frozen. Build
   enabled JSON key stats for eligible V3 segments and retain them for serving. Verify QueryNode/Segcore reject missing text index artifacts with

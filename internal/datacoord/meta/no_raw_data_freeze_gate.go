@@ -49,11 +49,33 @@ func (g *NoRawDataFreezeGate) AcquireFreezeFence(collectionID int64) (release fu
 
 // IsFrozenCollectionBuildAllowed reports whether index and stats workers may
 // build artifacts for collectionID. Non-frozen collections are always allowed;
-// frozen collections are allowed only while an applied refresh job's updated
-// external source/spec is already visible in schema.
+// frozen collections require an active index wait and its source/spec in schema.
 func (m *Meta) IsFrozenCollectionBuildAllowed(collectionID int64, schema *schemapb.CollectionSchema) bool {
 	if !typeutil.IsExternalCollectionNoRawDataFrozen(schema) {
 		return true
 	}
 	return m != nil && m.FrozenRefreshBuildReady != nil && m.FrozenRefreshBuildReady(collectionID, schema)
+}
+
+// IsFrozenRefreshCandidate identifies staged segments independently of job metadata.
+func IsFrozenRefreshCandidate(seg *SegmentInfo) bool {
+	return seg != nil && seg.GetPendingFrozenRefreshJobId() != 0 && seg.GetIsInvisible()
+}
+
+func IsFrozenRefreshSuperseded(seg *SegmentInfo) bool {
+	return seg != nil && seg.GetPendingFrozenRefreshJobId() != 0 && !seg.GetIsInvisible()
+}
+
+func IsFrozenRefreshCandidateForJob(seg *SegmentInfo, jobID int64) bool {
+	return IsFrozenRefreshCandidate(seg) && seg.GetPendingFrozenRefreshJobId() == jobID
+}
+
+func IsFrozenRefreshSupersededForJob(seg *SegmentInfo, jobID int64) bool {
+	return IsFrozenRefreshSuperseded(seg) && seg.GetPendingFrozenRefreshJobId() == jobID
+}
+
+// InFrozenRefreshGeneration selects K + N for a staged refresh, or visible
+// unowned segments for an initial freeze or legacy direct-apply wait.
+func InFrozenRefreshGeneration(seg *SegmentInfo, jobID int64) bool {
+	return seg != nil && ((!seg.GetIsInvisible() && seg.GetPendingFrozenRefreshJobId() == 0) || IsFrozenRefreshCandidateForJob(seg, jobID))
 }
