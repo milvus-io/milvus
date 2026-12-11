@@ -189,8 +189,8 @@ func computeManifestInsertStats(
 			}
 			for _, field := range allPresentFields {
 				fID := field.GetFieldID()
-				col := rec.Column(fID)
-				if col == nil {
+				col, ok := TryRecordColumn(rec, fID)
+				if !ok || col == nil {
 					continue
 				}
 				nullCounts[fID] += int64(col.NullN())
@@ -207,23 +207,25 @@ func computeManifestInsertStats(
 				validElementCounts,
 				validElementUnknown,
 			)
-			if tsCol, ok := rec.Column(common.TimeStampField).(*array.Int64); ok && tsCol != nil {
-				for i := 0; i < tsCol.Len(); i++ {
-					if tsCol.IsNull(i) {
-						continue
+			if rawTS, ok := TryRecordColumn(rec, common.TimeStampField); ok {
+				if tsCol, ok := rawTS.(*array.Int64); ok && tsCol != nil {
+					for i := 0; i < tsCol.Len(); i++ {
+						if tsCol.IsNull(i) {
+							continue
+						}
+						v := tsCol.Value(i)
+						if v < 0 {
+							continue
+						}
+						u := uint64(v)
+						if u < tsFrom {
+							tsFrom = u
+						}
+						if u > tsTo {
+							tsTo = u
+						}
+						tsSketch.add(v)
 					}
-					v := tsCol.Value(i)
-					if v < 0 {
-						continue
-					}
-					u := uint64(v)
-					if u < tsFrom {
-						tsFrom = u
-					}
-					if u > tsTo {
-						tsTo = u
-					}
-					tsSketch.add(v)
 				}
 			}
 		}
@@ -433,7 +435,7 @@ func scanManifestDeltas(
 			return 0, 0, math.MaxUint64, 0, err
 		}
 		addSaturatedInt64(&deleteRows, int64(rec.Len()))
-		if pkCol := rec.Column(0); pkCol != nil {
+		if pkCol, ok := TryRecordColumn(rec, 0); ok && pkCol != nil {
 			n := calculateActualDataSize(pkCol)
 			if n > math.MaxInt64 {
 				deltaBytes = math.MaxInt64
@@ -441,7 +443,7 @@ func scanManifestDeltas(
 				addSaturatedInt64(&deltaBytes, int64(n))
 			}
 		}
-		if tsCol := rec.Column(common.TimeStampField); tsCol != nil {
+		if tsCol, ok := TryRecordColumn(rec, common.TimeStampField); ok && tsCol != nil {
 			n := calculateActualDataSize(tsCol)
 			if n > math.MaxInt64 {
 				deltaBytes = math.MaxInt64

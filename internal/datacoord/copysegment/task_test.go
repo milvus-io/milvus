@@ -54,6 +54,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	snapshotformat "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
@@ -3256,7 +3257,7 @@ func TestInstallCopySegmentResultPreservesV3Stats(t *testing.T) {
 		require.NotNil(t, gotSmall)
 		assert.Equal(t, int64(5_200_000), gotSmall.GetStats().GetInsertBinlogSize())
 		assert.Nil(t, gotSmall.GetStats().GetLoadResource(), "partial backfilled column group must not leak partial LoadResource")
-		assert.Zero(t, gotSmall.GetStats().GetInsertBinlogCount())
+		assert.Equal(t, int64(1), gotSmall.GetStats().GetInsertBinlogCount())
 
 		// When the single backfilled group is larger than the schema estimate (8 MB > 5.2 MB),
 		// keep the larger measured byte count.
@@ -3280,7 +3281,7 @@ func TestInstallCopySegmentResultPreservesV3Stats(t *testing.T) {
 		require.NotNil(t, gotLarge)
 		assert.Equal(t, int64(8_000_000), gotLarge.GetStats().GetInsertBinlogSize())
 		assert.Nil(t, gotLarge.GetStats().GetLoadResource())
-		assert.Zero(t, gotLarge.GetStats().GetInsertBinlogCount())
+		assert.Equal(t, int64(1), gotLarge.GetStats().GetInsertBinlogCount())
 
 		// Delete-only preserved Stats (InsertBinlogSize == 0) with positive partial backfilled group
 		// keeps delete counters while applying the schema estimate floor.
@@ -3378,7 +3379,7 @@ func TestInstallCopySegmentResultPreservesV3Stats(t *testing.T) {
 		assert.Nil(t, got.GetStats().GetNullCounts())
 	})
 
-	t.Run("rolling upgrade older DataNode preserves full-row NullCounts and timestamps", func(t *testing.T) {
+	t.Run("rolling upgrade older DataNode preserves full-row Avro binlog metadata", func(t *testing.T) {
 		nullableSchema := &schemapb.CollectionSchema{
 			Name: "v3_nullable_coll",
 			Fields: []*schemapb.FieldSchema{
@@ -3396,28 +3397,34 @@ func TestInstallCopySegmentResultPreservesV3Stats(t *testing.T) {
 		})
 		mt, copyMeta, task, im := newHarness(seg)
 		mt.AddCollection(&meta.CollectionInfo{ID: 1, Schema: nullableSchema})
+		rawBinlogs := []*datapb.FieldBinlog{
+			{
+				FieldID: 0, ChildFields: []int64{0, 1, 100}, Format: "vortex",
+				Binlogs: []*datapb.Binlog{{LogID: 1, EntriesNum: 10000, TimestampFrom: 100, TimestampTo: 200, MemorySize: 160000}},
+			},
+			{
+				FieldID: 101, ChildFields: []int64{101}, Format: "vortex",
+				Binlogs: []*datapb.Binlog{{LogID: 2, EntriesNum: 10000, TimestampFrom: 100, TimestampTo: 200, MemorySize: 320000}},
+			},
+		}
+		avroRoundTripped := make([]*datapb.FieldBinlog, 0, len(rawBinlogs))
+		for _, fb := range rawBinlogs {
+			avroRoundTripped = append(avroRoundTripped, snapshotformat.AvroToFieldBinlog(snapshotformat.FieldBinlogToAvro(fb)))
+		}
 		res := &datapb.CopySegmentResult{
 			SegmentId:    2014,
 			ImportedRows: 10000,
-			Binlogs: []*datapb.FieldBinlog{
-				{
-					FieldID: 0, ChildFields: []int64{0, 1, 100},
-					Binlogs: []*datapb.Binlog{{LogID: 1, EntriesNum: 10000, TimestampFrom: 100, TimestampTo: 200, MemorySize: 160000}},
-				},
-				{
-					FieldID: 101, ChildFields: []int64{101},
-					Binlogs: []*datapb.Binlog{{
-						LogID: 2, EntriesNum: 10000, TimestampFrom: 100, TimestampTo: 200, MemorySize: 320000,
-						FieldNullCounts: map[int64]int64{101: 42},
-					}},
-				},
-			},
+			Binlogs:      avroRoundTripped,
 			ManifestPath: packed.MarshalManifestPath("files/insert_log/1/10/2014", 2),
 		}
 		require.NoError(t, installCopySegmentResult(ctx, res, task, copyMeta, mt, im, nil, false))
 		got := mt.GetSegment(ctx, 2014)
 		require.NotNil(t, got)
-		assert.Equal(t, int64(42), got.GetStats().GetNullCounts()[101])
+		nullCount, hasVecNullCount := got.GetStats().GetNullCounts()[101]
+		assert.True(t, hasVecNullCount)
+		assert.Zero(t, nullCount)
+		assert.Equal(t, int64(2), got.GetStats().GetInsertBinlogCount())
+		assert.Equal(t, []string{"vortex"}, got.GetStats().GetFormats())
 		assert.Equal(t, uint64(100), got.GetStats().GetTimestampFrom())
 		assert.Equal(t, uint64(200), got.GetStats().GetTimestampTo())
 		assert.NotEmpty(t, got.GetStats().GetTimestampQuantiles())

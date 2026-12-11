@@ -18,6 +18,7 @@ package storage
 
 import (
 	"context"
+	"io"
 	"math"
 	"path"
 	"strings"
@@ -478,4 +479,65 @@ func TestTimestampQuantileSketch(t *testing.T) {
 	assert.InDelta(t, 120_000, q[2], 500)
 	assert.InDelta(t, 160_000, q[3], 500)
 	assert.Equal(t, total, q[4])
+}
+
+type singleBatchRecordReader struct {
+	rec  Record
+	done bool
+}
+
+func (r *singleBatchRecordReader) Next() (Record, error) {
+	if r.done {
+		return nil, io.EOF
+	}
+	r.done = true
+	return r.rec, nil
+}
+
+func (r *singleBatchRecordReader) Close() error {
+	if r.rec != nil {
+		r.rec.Release()
+		r.rec = nil
+	}
+	return nil
+}
+
+func TestComputeManifestSegmentStats_MissingTimestampColumnDoesNotPanic(t *testing.T) {
+	schema := &schemapb.CollectionSchema{
+		Name: "missing_ts_coll",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		},
+	}
+
+	arrowSchema := arrow.NewSchema([]arrow.Field{
+		{Name: "100", Type: arrow.PrimitiveTypes.Int64, Nullable: false},
+	}, nil)
+	rb := array.NewRecordBuilder(memory.DefaultAllocator, arrowSchema)
+	defer rb.Release()
+	rb.Field(0).(*array.Int64Builder).AppendValues([]int64{1, 2, 3}, nil)
+	rec := NewSimpleArrowRecord(rb.NewRecord(), map[FieldID]int{100: 0})
+	wantBytes := int64(calculateActualDataSize(rec.Column(100)))
+
+	defer mockey.Mock(NewRecordReaderFromManifest).To(func(
+		string, *schemapb.CollectionSchema, int64, *indexpb.StorageConfig, *indexcgopb.StoragePluginContext, ...RwOption,
+	) (RecordReader, error) {
+		return &singleBatchRecordReader{rec: rec}, nil
+	}).Build().UnPatch()
+
+	got, err := ComputeManifestSegmentStats(t.Context(), ManifestStatsInput{
+		ManifestPath: "manifest",
+		Schema:       schema,
+		ColumnGroups: []ManifestStatsColumnGroup{
+			{Format: "vortex", FieldIDs: []int64{100}, FallbackBytes: 64},
+		},
+		InsertFileCount: 1,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, wantBytes, got.GetInsertBinlogSize())
+	assert.Equal(t, int64(1), got.GetInsertBinlogCount())
+	assert.Equal(t, map[int64]int64{100: 0}, got.GetNullCounts())
+	assert.Zero(t, got.GetTimestampFrom())
+	assert.Zero(t, got.GetTimestampTo())
+	assert.Empty(t, got.GetTimestampQuantiles())
 }
