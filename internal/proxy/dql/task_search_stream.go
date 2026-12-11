@@ -100,7 +100,7 @@ func (t *SearchTask) executeSearchStreamAttempt(ctx context.Context, workload sh
 		result, err := searchreducestream.ReduceHybridSearchStreams(ctx, t.SearchRequest, streams, func(index int, inputs []searchreducestream.ReduceStream) (*internalpb.SubSearchResults, error) {
 			sub := t.GetSubReqs()[index]
 			req := &internalpb.SearchRequest{
-				Nq: sub.GetNq(), Topk: sub.GetTopk(), Offset: sub.GetOffset(),
+				Nq: sub.GetNq(), Topk: sub.GetTopk(), Offset: sub.GetOffset(), MetricType: sub.GetMetricType(),
 				GroupByFieldId: sub.GetGroupByFieldId(), GroupByFieldIds: t.GetGroupByFieldIds(), GroupSize: sub.GetGroupSize(),
 			}
 			newReducer := searchreducestream.NewReduceStream

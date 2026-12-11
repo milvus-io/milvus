@@ -39,6 +39,7 @@ type unorderedGroups struct {
 	template    []*schemapb.FieldData  // Zero-row column headers captured from the first non-empty group Chunk.
 	totalGroups int64                  // Distinct groups accumulated across all consumed Chunks.
 	maxGroups   int64                  // Enforced against totalGroups while accepting Chunks.
+	groupLimit  int64                  // Unordered GROUP BY without aggregates caps distinct groups at Limit.
 }
 
 func newUnorderedGroups(req *internalpb.RetrieveRequest, schema *schemapb.CollectionSchema) (*unorderedGroups, error) {
@@ -50,6 +51,9 @@ func newUnorderedGroups(req *internalpb.RetrieveRequest, schema *schemapb.Collec
 		reducer:   agg.NewGroupAggReducer(keys, req.GetAggregates(), typeutil.Unlimited, schema),
 		keys:      keys,
 		maxGroups: paramtable.Get().CommonCfg.GroupByMaxGroups.GetAsInt64(),
+	}
+	if len(keys) > 0 && len(req.GetAggregates()) == 0 && len(req.GetOrderByFields()) == 0 && req.GetLimit() > 0 {
+		g.groupLimit = req.GetLimit()
 	}
 	if len(keys) > 0 {
 		g.buckets = make(map[uint64]*agg.Bucket)
@@ -108,6 +112,9 @@ func (g *unorderedGroups) accept(chunk *internalpb.RetrieveResults) error {
 	if rowCount == 0 {
 		return nil
 	}
+	if g.groupLimit > 0 && g.totalGroups >= g.groupLimit {
+		return nil
+	}
 	if g.template == nil {
 		g.template = typeutil.PrepareResultFieldData(chunk.FieldsData, 0)
 	}
@@ -141,6 +148,9 @@ func (g *unorderedGroups) accept(chunk *internalpb.RetrieveResults) error {
 			bucket = agg.NewBucket()
 			bucket.AddRow(newRow)
 			g.buckets[hashVal] = bucket
+			if g.groupLimit > 0 && g.totalGroups >= g.groupLimit {
+				break
+			}
 		} else if rowIdx := bucket.Find(newRow, numKeys); rowIdx == agg.NONE {
 			g.totalGroups++
 			if g.totalGroups > g.maxGroups {
@@ -149,6 +159,9 @@ func (g *unorderedGroups) accept(chunk *internalpb.RetrieveResults) error {
 					g.totalGroups, g.maxGroups)
 			}
 			bucket.AddRow(newRow)
+			if g.groupLimit > 0 && g.totalGroups >= g.groupLimit {
+				break
+			}
 		} else if err := bucket.Accumulate(newRow, rowIdx, numKeys, g.ops); err != nil {
 			return err
 		}

@@ -20,6 +20,7 @@ import (
 	"context"
 	"io"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -337,4 +338,49 @@ func TestQueryReduceStreamWorkerClearsOnGRPCNotInMemory(t *testing.T) {
 	require.NoError(t, inMemStream.Close())
 	require.Equal(t, []string{"val-a", "val-b"}, gotInMem)
 	require.Equal(t, []string{"val-a", "val-b"}, current.GetFieldsData()[0].GetScalars().GetStringData().GetData())
+}
+
+func TestSearchStreamInMemoryDecodesPinnedBlobBeforeRelease(t *testing.T) {
+	searchData := &schemapb.SearchResultData{
+		NumQueries: 1, TopK: 2, Topks: []int64{2}, Scores: []float32{0.9, 0.5},
+		Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{7, 8}}}},
+	}
+	rawBlob, err := proto.Marshal(searchData)
+	require.NoError(t, err)
+
+	var released atomic.Int32
+	node := &QueryNode{}
+	patch := mockey.Mock((*QueryNode).SearchSegments).To(func(_ *QueryNode, _ context.Context, _ *querypb.SearchRequest) (*internalpb.SearchResults, error) {
+		pinnedBlob := append([]byte(nil), rawBlob...)
+		res := &internalpb.SearchResults{Status: merr.Success(), NumQueries: 1, TopK: 2, SlicedBlob: pinnedBlob, SlicedNumCount: 1}
+		resource.MsgPins.Pin(res, func() {
+			released.Add(1)
+			// Simulate C++ freeing the native memory backing SlicedBlob.
+			clear(pinnedBlob)
+		})
+		return res, nil
+	}).Build()
+	defer patch.UnPatch()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	client := wrappers.WrapQueryNodeServerAsClient(node)
+	stream, err := client.SearchSegmentsStream(ctx)
+	require.NoError(t, err)
+	require.NoError(t, stream.Send(&querypb.SearchStreamRequest{
+		ChunkBytes: 256 * 1024,
+		Request: &querypb.SearchRequest{
+			Req: &internalpb.SearchRequest{Nq: 1, Topk: 2}, DmlChannels: []string{"a"},
+		},
+	}))
+	require.NoError(t, stream.CloseSend())
+
+	chunk, err := stream.Recv()
+	require.NoError(t, err)
+	require.Empty(t, chunk.GetSlicedBlob(), "InMemoryStreamer must decode SlicedBlob before releasing pin")
+	require.Equal(t, []int64{7, 8}, chunk.GetResultData().GetIds().GetIntId().GetData())
+	_, err = stream.Recv()
+	require.ErrorIs(t, err, io.EOF)
+	require.EqualValues(t, 1, released.Load())
 }

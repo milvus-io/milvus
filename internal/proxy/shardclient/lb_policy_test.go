@@ -20,6 +20,7 @@ import (
 	"context"
 	"net"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -1342,6 +1343,40 @@ func (s *LBPolicySuite) testExecuteOnChannelFailure(readOnly bool) {
 	s.ErrorIs(err, merr.ErrParameterInvalid)
 	s.Equal(readOnly, canceled.Load())
 	s.EqualValues(1, siblingCalls.Load(), "a canceled channel is not retried")
+}
+
+func (s *LBPolicySuite) TestExecuteCancelOnFailureOutlivesSuccess() {
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+
+	s.mgr.EXPECT().GetShardLeaderList(mock.Anything, s.dbName, s.collectionName, s.collectionID, true).Return(s.channels, nil)
+	s.mgr.EXPECT().GetShard(mock.Anything, mock.Anything, s.dbName, s.collectionName, s.collectionID, mock.Anything).Return(s.nodes, nil)
+	s.mgr.EXPECT().GetClient(mock.Anything, mock.Anything).Return(s.qn, nil)
+	s.lbBalancer.EXPECT().RegisterNodeInfo(mock.Anything)
+	s.lbBalancer.EXPECT().SelectNode(mock.Anything, mock.Anything, mock.Anything).Return(int64(1), nil)
+	s.lbBalancer.EXPECT().CancelWorkload(mock.Anything, mock.Anything)
+
+	var mu sync.Mutex
+	var openCtxs []context.Context
+	err := s.lbPolicy.Execute(ctx, CollectionWorkLoad{
+		Db:              s.dbName,
+		CollectionName:  s.collectionName,
+		CollectionID:    s.collectionID,
+		Nq:              1,
+		ReadOnly:        true,
+		CancelOnFailure: cancel,
+		Exec: func(execCtx context.Context, _ UniqueID, _ types.QueryNodeClient, _ string) error {
+			mu.Lock()
+			openCtxs = append(openCtxs, execCtx)
+			mu.Unlock()
+			return nil
+		},
+	})
+	s.NoError(err)
+	s.Len(openCtxs, len(s.channels))
+	for _, openCtx := range openCtxs {
+		s.NoError(openCtx.Err(), "successful stream opens must outlive Execute even when ReadOnly is set")
+	}
 }
 
 func (s *LBPolicySuite) TestExecuteScopedFanOutCoversEveryShard() {

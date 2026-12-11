@@ -689,3 +689,57 @@ func BenchmarkSplitSearchResultAndMarshal(b *testing.B) {
 		}
 	}
 }
+
+func TestSearchReduceStreamNormalizesLegacyEmptyTopks(t *testing.T) {
+	legacyEmpty := &internalpb.SearchResults{
+		Status:     merr.Success(),
+		NumQueries: 2,
+		TopK:       5,
+		MetricType: "L2",
+		ResultData: &schemapb.SearchResultData{
+			NumQueries: 2,
+			TopK:       5,
+			Ids:        &schemapb.IDs{},
+		},
+	}
+	stream := NewReduceStream(&internalpb.SearchRequest{Nq: 2, Topk: 5, MetricType: "L2"}, []ReduceStream{
+		&testSearchStream{chunks: []*internalpb.SearchResults{legacyEmpty}},
+	}, schemapb.DataType_Int64, 1<<20, 1024)
+	defer stream.Close()
+
+	got, err := stream.Recv()
+	require.NoError(t, err)
+	require.Equal(t, []int64{0, 0}, got.GetResultData().GetTopks())
+	_, err = stream.Recv()
+	require.ErrorIs(t, err, io.EOF)
+
+	// Non-empty hits with missing Topks must still fail validation.
+	corrupt := &internalpb.SearchResults{
+		Status:     merr.Success(),
+		NumQueries: 2,
+		TopK:       5,
+		ResultData: &schemapb.SearchResultData{
+			NumQueries: 2,
+			TopK:       5,
+			Scores:     []float32{1.0},
+			Ids:        &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1}}}},
+		},
+	}
+	bad := NewReduceStream(&internalpb.SearchRequest{Nq: 2, Topk: 5}, []ReduceStream{
+		&testSearchStream{chunks: []*internalpb.SearchResults{corrupt}},
+	}, schemapb.DataType_Int64, 1<<20, 1024)
+	defer bad.Close()
+	_, err = bad.Recv()
+	require.Error(t, err)
+}
+
+func TestSearchReduceStreamZeroChildrenPreservesMetricType(t *testing.T) {
+	stream := NewShardReduceStream(&internalpb.SearchRequest{Nq: 1, Topk: 5, MetricType: "IP"}, nil, schemapb.DataType_Int64, 1<<20, 1024)
+	defer stream.Close()
+
+	got, err := stream.Recv()
+	require.NoError(t, err)
+	require.Equal(t, "IP", got.GetMetricType())
+	_, err = stream.Recv()
+	require.ErrorIs(t, err, io.EOF)
+}
