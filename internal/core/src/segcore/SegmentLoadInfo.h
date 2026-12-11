@@ -44,6 +44,22 @@ namespace milvus::segcore {
 
 struct PublishedSegmentState;
 
+struct TextIndexBuildInfo {
+    bool enable_mmap{false};
+    std::string mmap_dir_path;
+
+    static TextIndexBuildInfo
+    Prepare(const SealedFieldLayout& fields, FieldId field_id);
+};
+
+struct PreparedTextIndexLoad {
+    std::shared_ptr<const proto::indexcgo::LoadTextIndexInfo> info;
+    bool lazy{false};
+
+    static PreparedTextIndexLoad
+    Prepare(const proto::indexcgo::LoadTextIndexInfo& info);
+};
+
 // Both projections come from the same immutable manifest revision. A populated
 // groups pointer with null struct_bindings denotes a legacy manifest.
 struct ManifestFieldMetadata {
@@ -135,9 +151,7 @@ struct LoadDiff {
 
     // Text indexes that need to be loaded from pre-built files
     // (field_id -> converted LoadTextIndexInfo)
-    std::unordered_map<FieldId,
-                       std::shared_ptr<proto::indexcgo::LoadTextIndexInfo>>
-        text_indexes_to_load;
+    std::unordered_map<FieldId, PreparedTextIndexLoad> text_indexes_to_load;
 
     // JSON stats that need to be loaded from pre-built files
     std::unordered_map<FieldId,
@@ -154,7 +168,7 @@ struct LoadDiff {
 
     // Text builds scheduled from raw data. Defaults for any field here (and
     // other fields) are filled before these builds run.
-    std::unordered_set<FieldId> text_indexes_to_create;
+    std::unordered_map<FieldId, TextIndexBuildInfo> text_indexes_to_create;
 
     // External collections with manifest should bypass ComputeDiffColumnGroups
     // (their column names are parquet field names, not numeric field IDs)
@@ -407,7 +421,7 @@ struct LoadDiff {
         // text_indexes_to_create
         oss << "text_indexes_to_create=[";
         first = true;
-        for (const auto& field_id : text_indexes_to_create) {
+        for (const auto& [field_id, build] : text_indexes_to_create) {
             if (!first)
                 oss << ", ";
             first = false;

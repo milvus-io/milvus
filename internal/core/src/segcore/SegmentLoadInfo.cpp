@@ -952,6 +952,27 @@ JsonStatsLoadIdentityEqual(const proto::segcore::JsonKeyStats& lhs,
 
 }  // namespace
 
+TextIndexBuildInfo
+TextIndexBuildInfo::Prepare(const SealedFieldLayout& fields, FieldId field_id) {
+    auto& config = storage::MmapManager::GetInstance().GetMmapConfig();
+    const auto [has_setting, enabled] = fields.MmapEnabled(field_id);
+    const bool use_mmap =
+        has_setting ? enabled : config.GetScalarIndexEnableMmap();
+    return {use_mmap, use_mmap ? config.GetMmapPath() : std::string{}};
+}
+
+PreparedTextIndexLoad
+PreparedTextIndexLoad::Prepare(
+    const proto::indexcgo::LoadTextIndexInfo& source) {
+    auto info = std::make_shared<proto::indexcgo::LoadTextIndexInfo>(source);
+    const auto warmup =
+        getCacheWarmupPolicy(info->warmup_policy(), false, true);
+    info->set_warmup_policy(WarmupPolicyToString(warmup));
+    return {std::move(info),
+            SegcoreConfig::default_config().get_lazy_index_slot_enabled() &&
+                warmup == CacheWarmupPolicy::CacheWarmupPolicy_Disable};
+}
+
 void
 SegmentLoadInfo::ComputeDiffTextIndexes(LoadDiff& diff,
                                         SegmentLoadInfo& new_info,
@@ -969,9 +990,9 @@ SegmentLoadInfo::ComputeDiffTextIndexes(LoadDiff& diff,
             HasFieldInSchema(fid) ? GetTextStatsLog(field_id) : nullptr;
         if (current == nullptr || HasTextIndexCreated(fid) ||
             !TextStatsLoadIdentityEqual(*current, stats)) {
-            diff.text_indexes_to_load[fid] =
-                new_info.ConvertTextIndexStatsToLoadTextIndexInfo(
-                    stats, fid, fields);
+            diff.text_indexes_to_load[fid] = PreparedTextIndexLoad::Prepare(
+                *new_info.ConvertTextIndexStatsToLoadTextIndexInfo(
+                    stats, fid, fields));
         }
     }
 
@@ -991,7 +1012,8 @@ SegmentLoadInfo::ComputeDiffTextIndexes(LoadDiff& diff,
             created_text_indexes_.end()) {
             continue;
         }
-        diff.text_indexes_to_create.insert(field_id);
+        diff.text_indexes_to_create.emplace(
+            field_id, TextIndexBuildInfo::Prepare(*fields, field_id));
     }
 }
 

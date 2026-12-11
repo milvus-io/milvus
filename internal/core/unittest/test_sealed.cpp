@@ -1720,7 +1720,10 @@ TEST(SealedLazyIndexSlot, TextArtifactSupportsEagerAndLazySlots) {
         load_info.set_segmentid(3);
         load_info.set_num_of_rows(3);
         sealed->SetLoadInfo(load_info);
-        sealed->TestLoadTextIndexFromFiles(info);
+        const auto action = PreparedTextIndexLoad::Prepare(*info);
+        SegcoreConfig::default_config().set_lazy_index_slot_enabled(
+            !lazy_enabled);
+        sealed->TestLoadTextIndexFromFiles(action);
         info.reset();  // A lazy factory must own its load metadata.
 
         auto snapshot = sealed->TestGetPublishedStateSnapshot();
