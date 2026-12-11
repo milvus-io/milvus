@@ -1134,6 +1134,51 @@ func TestNoRawDataRootCoordPropertyPublication(t *testing.T) {
 			}
 		})
 	}
+
+	// Frozen no-raw-data collections still allow DataCoord's internal external
+	// source/spec publication for Parquet refreshes, while rejecting non-Parquet
+	// specs, mixed property updates, and deletes.
+	coll.Properties = append(coll.Properties, &commonpb.KeyValuePair{Key: common.ExternalCollectionNoRawDataFrozenKey, Value: "true"})
+	t.Run("frozen parquet source sync allowed", func(t *testing.T) {
+		sent = nil
+		err := core.broadcastAlterCollectionForAlterCollection(t.Context(), &milvuspb.AlterCollectionRequest{
+			DbName: coll.DBName, CollectionName: coll.Name,
+			Properties: []*commonpb.KeyValuePair{
+				{Key: common.CollectionExternalSource, Value: "s3://bucket/v2/"},
+				{Key: common.CollectionExternalSpec, Value: `{"format":"parquet"}`},
+			},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, sent)
+		require.Equal(t, "s3://bucket/v2/", sent.GetExternalSource())
+		require.Equal(t, `{"format":"parquet"}`, sent.GetExternalSpec())
+	})
+	t.Run("frozen non parquet source sync rejected", func(t *testing.T) {
+		sent = nil
+		err := core.broadcastAlterCollectionForAlterCollection(t.Context(), &milvuspb.AlterCollectionRequest{
+			DbName: coll.DBName, CollectionName: coll.Name,
+			Properties: []*commonpb.KeyValuePair{
+				{Key: common.CollectionExternalSource, Value: "s3://bucket/v2/"},
+				{Key: common.CollectionExternalSpec, Value: `{"format":"milvus-table"}`},
+			},
+		})
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, "Parquet")
+		require.Nil(t, sent)
+	})
+	t.Run("frozen mixed source and property rejected", func(t *testing.T) {
+		sent = nil
+		err := core.broadcastAlterCollectionForAlterCollection(t.Context(), &milvuspb.AlterCollectionRequest{
+			DbName: coll.DBName, CollectionName: coll.Name,
+			Properties: []*commonpb.KeyValuePair{
+				{Key: common.CollectionExternalSource, Value: "s3://bucket/v2/"},
+				{Key: common.CollectionDescription, Value: "nope"},
+			},
+		})
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, "read-only")
+		require.Nil(t, sent)
+	})
 }
 
 type noRawDataFreezeValidatorMixCoord struct {

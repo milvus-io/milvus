@@ -292,11 +292,20 @@ type statsFields struct {
 }
 
 func getStatsFields(collection *meta.CollectionInfo) statsFields {
+	return getStatsFieldsForCollection(collection, false)
+}
+
+func (si *Inspector) getStatsFields(collection *meta.CollectionInfo) statsFields {
+	allowFrozen := si.mt != nil && si.mt.IsFrozenCollectionBuildAllowed(collection.ID, collection.Schema)
+	return getStatsFieldsForCollection(collection, allowFrozen)
+}
+
+func getStatsFieldsForCollection(collection *meta.CollectionInfo, allowFrozenBuild bool) statsFields {
 	fields := statsFields{external: collection.IsExternal()}
-	if typeutil.IsExternalCollectionNoRawDataFrozen(collection.Schema) {
+	if typeutil.IsExternalCollectionNoRawDataFrozen(collection.Schema) && !allowFrozenBuild {
 		return fields
 	}
-	jsonEnabled := meta.IsJSONKeyStatsEnabledForCollection(collection.Schema)
+	jsonEnabled := meta.IsJSONKeyStatsEnabled()
 	for _, field := range typeutil.GetAllFieldSchemas(collection.Schema) {
 		switch {
 		case typeutil.IsTextMatchEnabled(field):
@@ -335,7 +344,7 @@ func (si *Inspector) needStatsTask(segment *meta.SegmentInfo, fields statsFields
 func (si *Inspector) getStatsCandidateSegments(ctx context.Context, collections ...*meta.CollectionInfo) []UniqueID {
 	var segIDs []UniqueID
 	for _, collection := range collections {
-		fields := getStatsFields(collection)
+		fields := si.getStatsFields(collection)
 		fields.staged = si.mt.StagedSegmentMembers(collection.ID)
 		// No field to build stats for means no candidate segment, so skip the
 		// collection before scanning all of its segments.
@@ -374,7 +383,7 @@ func (si *Inspector) processStatsSegments(ctx context.Context, withPending bool)
 		}
 		fields, ok := fieldsByCollection[collection.ID]
 		if !ok {
-			fields = getStatsFields(collection)
+			fields = si.getStatsFields(collection)
 			fields.staged = si.mt.StagedSegmentMembers(collection.ID)
 			fieldsByCollection[collection.ID] = fields
 		}
@@ -464,6 +473,13 @@ func (si *Inspector) cleanupStatsTasksLoop() {
 
 			taskIDs := si.statsTaskMeta.CanCleanedTasks()
 			for _, taskID := range taskIDs {
+				if si.mt != nil && si.mt.HasActiveExternalRefresh != nil {
+					if task := si.statsTaskMeta.GetStatsTask(taskID); task != nil &&
+						task.GetState() == indexpb.JobState_JobStateFailed &&
+						si.mt.HasActiveExternalRefresh(task.GetCollectionID()) {
+						continue
+					}
+				}
 				if err := si.statsTaskMeta.DropStatsTask(si.ctx, taskID); err != nil {
 					// ignore err, if remove failed, wait next GC
 					mlog.Warn(si.ctx, "clean up stats task failed", mlog.FieldTaskID(taskID), mlog.Err(err))
@@ -525,7 +541,7 @@ func (si *Inspector) submitStatsTask(originSegment *meta.SegmentInfo, targetSegm
 	}
 	defer leave()
 	coll := si.getCollection(originSegment.GetCollectionID())
-	if coll != nil && typeutil.IsExternalCollectionNoRawDataFrozen(coll.Schema) {
+	if coll != nil && !si.mt.IsFrozenCollectionBuildAllowed(coll.ID, coll.Schema) {
 		return nil
 	}
 	originSegmentID := originSegment.GetID()

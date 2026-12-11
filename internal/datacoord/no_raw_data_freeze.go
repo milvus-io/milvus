@@ -75,6 +75,36 @@ func (s *Server) validateNoRawDataFreeze(ctx context.Context, collectionID int64
 		}
 	}
 
+	return s.validateNoRawDataSegmentsReady(ctx, collection)
+}
+
+// ValidateNoRawDataSegmentsReady verifies that every visible flushed segment of
+// collectionID carries all required index and stats artifacts for serving
+// without raw Parquet files.
+func (s *Server) ValidateNoRawDataSegmentsReady(ctx context.Context, collectionID int64) error {
+	if s.meta == nil || s.indexMeta == nil {
+		return merr.WrapErrServiceNotReadyMsg("collection %d no-raw-data freeze metadata is unavailable", collectionID)
+	}
+	collection := s.meta.GetCollection(collectionID)
+	if (!collection.IsCreated() || collection.Schema == nil) && s.handler != nil {
+		var err error
+		collection, err = s.handler.GetCollection(ctx, collectionID)
+		if err != nil {
+			return merr.Wrapf(err, "failed to load collection %d schema for no-raw-data readiness check", collectionID)
+		}
+	}
+	if !collection.IsCreated() || collection.Schema == nil {
+		return merr.WrapErrCollectionNotFound(collectionID)
+	}
+	if !typeutil.IsExternalCollectionNoRawDataMode(collection.Schema) {
+		return merr.WrapErrParameterInvalidMsg("collection %d does not have no-raw-data mode enabled", collectionID)
+	}
+	return s.validateNoRawDataSegmentsReady(ctx, collection)
+}
+
+func (s *Server) validateNoRawDataSegmentsReady(ctx context.Context, collection *meta.CollectionInfo) error {
+	collectionID := collection.ID
+
 	segments := s.meta.GetSegmentsOfCollection(ctx, collectionID)
 	nonempty := make([]*meta.SegmentInfo, 0, len(segments))
 	var totalRows int64
@@ -148,7 +178,7 @@ func (s *Server) validateNoRawDataFreeze(ctx context.Context, collectionID int64
 	// enable_match text index, and enabled JSON key stats must finish on every
 	// live segment so workers never need to read deleted source Parquet files
 	// after freeze.
-	jsonStatsEnabled := meta.IsJSONKeyStatsEnabledForCollection(collection.Schema)
+	jsonStatsEnabled := meta.IsJSONKeyStatsEnabled()
 	for _, seg := range nonempty {
 		segmentID := seg.GetID()
 		newest := make(map[int64]*model.SegmentIndexSummary, len(activeIndexes))

@@ -233,8 +233,13 @@ func (r *segmentReadiness) SchemaReady(segment *SegmentInfo) bool {
 	return segment.GetSchemaVersion() >= r.SchemaVersion
 }
 
+// IsJSONKeyStatsEnabled reports whether global JSON key stats building is
+// enabled, independent of a collection's frozen state.
+func IsJSONKeyStatsEnabled() bool {
+	return Params.CommonCfg.EnabledJSONKeyStats.GetAsBool() && Params.DataCoordCfg.JSONStatsTriggerCount.GetAsInt() != 0
+}
+
 // IsJSONKeyStatsEnabledForCollection includes the legacy zero-count kill switch.
 func IsJSONKeyStatsEnabledForCollection(schema *schemapb.CollectionSchema) bool {
-	return Params.CommonCfg.EnabledJSONKeyStats.GetAsBool() && Params.DataCoordCfg.JSONStatsTriggerCount.GetAsInt() != 0 &&
-		!typeutil.IsExternalCollectionNoRawDataFrozen(schema)
+	return IsJSONKeyStatsEnabled() && !typeutil.IsExternalCollectionNoRawDataFrozen(schema)
 }

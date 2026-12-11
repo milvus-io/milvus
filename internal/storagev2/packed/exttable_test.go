@@ -4381,3 +4381,30 @@ func TestSampleExternalFieldSizesHistoricalStruct(t *testing.T) {
 		})
 	}
 }
+
+func TestFrozenRefreshReadsOnlyNewParquetFooter(t *testing.T) {
+	const old = "s3://endpoint/bucket/old.parquet"
+	const added = "s3://endpoint/bucket/new.parquet"
+	opts := ExternalFetchOptions{NoRawDataMode: true, RowLimit: 100, FrozenParquetBaseline: SegmentFragments{
+		22: {{FilePath: old, StartRow: 5, EndRow: 9, RowCount: 4}},
+		33: {{FilePath: old, EndRow: 5, RowCount: 5}},
+	}}
+	defer mockey.Mock(ReadFileInfosFromManifestPath).Return([]FileInfo{{FilePath: old, NumRows: -1}, {FilePath: added, NumRows: -1}}, nil).Build().UnPatch()
+	footer := mockey.Mock(GetFileInfo).To(func(_ string, path string, _ *indexpb.StorageConfig, _ ExternalSpecContext) (*FileInfo, error) {
+		if path != added {
+			return nil, merr.WrapErrDataIntegrityMsg("unexpected footer read")
+		}
+		return &FileInfo{NumRows: 2}, nil
+	}).Build()
+	defer footer.UnPatch()
+	fragments, err := FetchFragmentsFromExternalSourceWithRange(t.Context(), "parquet", nil, "s3://endpoint/bucket", &indexpb.StorageConfig{}, 0, 2, "manifest", opts)
+	require.NoError(t, err)
+	require.Equal(t, 1, footer.Times())
+	require.Len(t, fragments, 3)
+	require.Equal(t, added, fragments[0].FilePath)
+	require.Equal(t, int64(5), fragments[1].EndRow)
+	require.Equal(t, int64(9), fragments[2].EndRow)
+	opts.FrozenParquetBaseline[22][0].StartRow = 6
+	_, err = FetchFragmentsFromExternalSourceWithRange(t.Context(), "parquet", nil, "s3://endpoint/bucket", &indexpb.StorageConfig{}, 0, 2, "manifest", opts)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+}
