@@ -20,6 +20,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 
 	"github.com/milvus-io/milvus/internal/datacoord/index"
@@ -27,6 +28,8 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // externalCollectionRefreshChecker drives the external collection job state machine.
@@ -84,8 +87,9 @@ type externalCollectionRefreshChecker struct {
 	// GC so the manager can release any per-job bookkeeping (the publish and
 	// cleanup dedup entries). Keeps those maps bounded across DataCoord
 	// lifetime.
-	onJobGC  func(jobID int64)
-	canGCJob func(*datapb.ExternalCollectionRefreshJob) bool
+	onJobGC          func(jobID int64)
+	canGCJob         func(*datapb.ExternalCollectionRefreshJob) bool
+	collectionGetter func(ctx context.Context, collectionID int64) (*meta.CollectionInfo, error)
 	// onInitJobPending is fired for jobs still in Init state with no tasks
 	// yet. This is the retry hook for the two-phase submission scheme: the
 	// WAL ack callback persists the Job record in Init state and kicks off
@@ -404,6 +408,79 @@ func (c *externalCollectionRefreshChecker) refreshedSchemaVisible(job *datapb.Ex
 		collection.Schema.GetExternalSpec() == job.GetExternalSpec()
 }
 
+// resolveFrozenRefresh reports whether job targets a frozen no-raw-data
+// collection. On a cold cache it falls back to collectionGetter; if metadata is
+// transiently unavailable, known is false so the checker retries instead of
+// bypassing the freeze gate.
+func (c *externalCollectionRefreshChecker) resolveFrozenRefresh(job *datapb.ExternalCollectionRefreshJob) (frozen, known bool) {
+	if c.mt == nil || job == nil {
+		return false, true
+	}
+	coll := c.mt.GetCollection(job.GetCollectionId())
+	if (coll == nil || coll.Schema == nil) && c.collectionGetter != nil {
+		var err error
+		coll, err = c.collectionGetter(c.ctx, job.GetCollectionId())
+		if err != nil {
+			if errors.Is(err, merr.ErrCollectionNotFound) {
+				return false, true
+			}
+			mlog.Warn(c.ctx, "failed to resolve collection schema during refresh check, will retry",
+				mlog.FieldJobID(job.GetJobId()),
+				mlog.FieldCollectionID(job.GetCollectionId()),
+				mlog.Err(err))
+			return false, false
+		}
+	}
+	if coll == nil || coll.Schema == nil {
+		return false, c.collectionGetter == nil
+	}
+	return typeutil.IsExternalCollectionNoRawDataFrozen(coll.Schema), true
+}
+
+func isTerminalFrozenRefreshError(err error) bool {
+	return errors.Is(err, merr.ErrIndexBuildFailed) ||
+		errors.Is(err, merr.ErrIndexNotSupported) ||
+		errors.Is(err, merr.ErrDataIntegrity) ||
+		errors.Is(err, merr.ErrParameterInvalid) ||
+		errors.Is(err, merr.ErrCollectionNotFound)
+}
+
+func (c *externalCollectionRefreshChecker) failAppliedJob(job *datapb.ExternalCollectionRefreshJob, reason string) {
+	applied, err := c.refreshMeta.UpdateJobState(job.GetJobId(), indexpb.JobState_JobStateFailed, reason)
+	if err != nil {
+		mlog.Warn(c.ctx, "failed to persist frozen refresh failure",
+			mlog.FieldJobID(job.GetJobId()), mlog.Err(err))
+		return
+	}
+	if applied && c.onJobFailed != nil {
+		c.onJobFailed(job.GetJobId())
+	}
+}
+
+// waitForFrozenRefresh checks whether every live segment of a frozen
+// no-raw-data collection satisfies all required index and stats artifacts.
+func (c *externalCollectionRefreshChecker) waitForFrozenRefresh(job *datapb.ExternalCollectionRefreshJob) (bool, error) {
+	if c.mt != nil {
+		if coll := c.mt.GetCollection(job.GetCollectionId()); coll != nil && !c.refreshedSchemaVisible(job) {
+			return false, nil
+		}
+	}
+	if c.mt == nil || c.mt.ValidateNoRawDataSegmentsReady == nil {
+		return c.indexWaitDone(job), nil
+	}
+	err := c.mt.ValidateNoRawDataSegmentsReady(c.ctx, job.GetCollectionId())
+	if err == nil {
+		return true, nil
+	}
+	if isTerminalFrozenRefreshError(err) {
+		return false, err
+	}
+	if c.indexMeta != nil {
+		c.indexWaitDone(job)
+	}
+	return false, nil
+}
+
 // finishAfterIndexWait completes a job whose wait is over. No pre-apply: the
 // segments were applied when the wait began.
 func (c *externalCollectionRefreshChecker) finishAfterIndexWait(job *datapb.ExternalCollectionRefreshJob) {
@@ -473,8 +550,25 @@ func (c *externalCollectionRefreshChecker) AggregateJobState(job *datapb.Externa
 	// built during the very wait it was disabling. Off now simply means release
 	// the job: finish it at once without waiting, which is what an operator
 	// disabling the hold wants.
+	var frozen bool
+	if state == indexpb.JobState_JobStateFinished {
+		var known bool
+		frozen, known = c.resolveFrozenRefresh(job)
+		if !known {
+			return
+		}
+	}
 	if state == indexpb.JobState_JobStateFinished && job.GetIndexWaitStartedTime() != 0 {
-		if c.indexWaitEnabled() && !c.indexWaitDone(job) {
+		if frozen {
+			ready, err := c.waitForFrozenRefresh(job)
+			if err != nil {
+				c.failAppliedJob(job, err.Error())
+				return
+			}
+			if !ready {
+				return
+			}
+		} else if c.indexWaitEnabled() && !c.indexWaitDone(job) {
 			return
 		}
 		// Finish WITHOUT a pre-apply: the segments were applied by
@@ -483,7 +577,7 @@ func (c *externalCollectionRefreshChecker) AggregateJobState(job *datapb.Externa
 		c.finishAfterIndexWait(job)
 		return
 	}
-	if state == indexpb.JobState_JobStateFinished && c.indexWaitEnabled() {
+	if state == indexpb.JobState_JobStateFinished && (c.indexWaitEnabled() || frozen) {
 		if !c.beginIndexWait(job) {
 			return
 		}
@@ -498,7 +592,19 @@ func (c *externalCollectionRefreshChecker) AggregateJobState(job *datapb.Externa
 		// Re-read rather than reuse the snapshot: the snapshot predates the
 		// marker and still carries whatever progress the ingest last reported.
 		entered := c.refreshMeta.GetJob(job.GetJobId())
-		if entered == nil || !c.indexWaitDone(entered) {
+		if entered == nil {
+			return
+		}
+		if frozen {
+			ready, err := c.waitForFrozenRefresh(entered)
+			if err != nil {
+				c.failAppliedJob(entered, err.Error())
+				return
+			}
+			if !ready {
+				return
+			}
+		} else if !c.indexWaitDone(entered) {
 			return
 		}
 		c.finishAfterIndexWait(entered)

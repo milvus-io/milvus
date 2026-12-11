@@ -208,7 +208,7 @@ func (i *IndexInspector) CanCreateIndexForSegment(ctx context.Context, segment *
 	if index.IsDeleted || classifyIndex(collection.Schema, index) != indexPhysical {
 		return nil, false
 	}
-	if typeutil.IsExternalCollectionNoRawDataFrozen(collection.Schema) {
+	if !i.meta.IsFrozenCollectionBuildAllowed(collection.ID, collection.Schema) {
 		return nil, false
 	}
 	field := typeutil.GetFieldByID(collection.Schema, index.FieldID)

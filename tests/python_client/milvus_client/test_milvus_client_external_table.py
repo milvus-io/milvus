@@ -5550,8 +5550,7 @@ class TestExternalNoRawData(ExternalTableTestBase):
         self.load_collection(client, coll)
         after = self._ann_rows(self._ann(client, coll, queries, search_params), source, oracle, queries, exact_scores)
         self._assert_same_ann(after, before)
-        with pytest.raises(MilvusException, match=r"(?i)read-only|frozen"):
-            client.refresh_external_collection(coll)
+        self.refresh_and_expect_failed(client, coll)
         after_refresh = self._ann_rows(
             self._ann(client, coll, queries, search_params), source, oracle, queries, exact_scores
         )
@@ -6219,8 +6218,13 @@ class TestExternalNoRawData(ExternalTableTestBase):
             client.create_partition(coll, "p1")
         with pytest.raises(MilvusException, match=r"(?i)external|read-only|frozen|not supported"):
             client.drop_partition(coll, "_default")
-        with pytest.raises(MilvusException, match=r"(?i)read-only|frozen"):
-            client.refresh_external_collection(coll)
+        with pytest.raises(MilvusException, match=r"(?i)parquet"):
+            client.refresh_external_collection(
+                coll,
+                external_source=source,
+                external_spec=build_external_spec(minio_env[1], fmt="milvus-table"),
+            )
+        self.refresh_and_expect_failed(client, coll)
 
         # Serving state remains intact after rejected mutations.
         after_guards = self._ann_rows(
@@ -6445,3 +6449,197 @@ class TestExternalNoRawData(ExternalTableTestBase):
             timeout=30,
         )
         assert {self._physical_row(r[self.locator], source, oracle)[1] for r in q_rows} == expected_alive
+
+    @pytest.mark.tags(CaseLabel.L1)
+    def test_frozen_incremental_refresh_and_source_removal(self, minio_env, external_prefix):
+        minio_client, cfg = minio_env
+        client = self._client()
+        coll = cf.gen_collection_name_by_testcase_name()
+        source = external_prefix["url"]
+        rng = np.random.default_rng(77103)
+        now_us = int(time.time() * 1_000_000)
+        past_us = now_us - 3600 * 1_000_000
+        future_us = now_us + 24 * 3600 * 1_000_000
+
+        def write_batch(prefix_key, filename, start_id, count, token_a, token_b, include_expired=True):
+            key = f"{prefix_key}/{filename}"
+            ids = list(range(start_id, start_id + count))
+            vectors = rng.normal(size=(count, self.dim)).astype(np.float32).tolist()
+            captions = []
+            expire_vals = []
+            for offset, oid in enumerate(ids):
+                if offset % 6 == 0:
+                    captions.append(None)
+                elif offset % 2 == 1:
+                    captions.append(f"{token_a} record {oid}")
+                else:
+                    captions.append(f"{token_b} record {oid}")
+                if include_expired and offset % 3 == 0:
+                    expire_vals.append(past_us)
+                elif offset % 3 == 1:
+                    expire_vals.append(None)
+                else:
+                    expire_vals.append(future_us)
+            buf = io.BytesIO()
+            pq.write_table(
+                pa.table(
+                    {
+                        "oracle_id": pa.array(ids, type=pa.int64()),
+                        "embedding": pa.array(vectors, type=pa.list_(pa.float32())),
+                        "caption": pa.array(captions, type=pa.string()),
+                        "expire_at": pa.array(expire_vals, type=pa.timestamp("us", tz="UTC")),
+                    }
+                ),
+                buf,
+            )
+            upload_parquet(minio_client, cfg["bucket"], key, buf.getvalue())
+            rows = [
+                {"oracle_id": oid, "embedding": vec, "caption": cap, "expire_at": exp}
+                for oid, vec, cap, exp in zip(ids, vectors, captions, expire_vals)
+            ]
+            return key.encode(), rows
+
+        # Phase 1: initial build and Freeze on batch_a.parquet.
+        key_a, rows_a = write_batch(external_prefix["key"], "batch_a.parquet", 0, 60, "fox", "dog")
+        oracle = {key_a: rows_a}
+
+        schema = client.create_schema(external_source=source, external_spec=build_external_spec(cfg))
+        schema.add_field("oracle_id", DataType.INT64, external_field="oracle_id")
+        schema.add_field("embedding", DataType.FLOAT_VECTOR, dim=self.dim, nullable=True, external_field="embedding")
+        schema.add_field(
+            "caption",
+            DataType.VARCHAR,
+            max_length=128,
+            nullable=True,
+            enable_match=True,
+            enable_analyzer=True,
+            external_field="caption",
+        )
+        schema.add_field("expire_at", DataType.TIMESTAMPTZ, nullable=True, external_field="expire_at")
+        self.create_collection(client, coll, schema=schema, properties={self.mode: "true", "ttl_field": "expire_at"})
+        self.refresh_and_wait(client, coll)
+        self.add_vector_index(client, coll, index_type="HNSW", params={"M": 16, "efConstruction": 64})
+        self._add_scalar_index(client, coll, "oracle_id")
+        ttl_idx = client.prepare_index_params()
+        ttl_idx.add_index(field_name="expire_at", index_type="STL_SORT", index_name="expire_at_stl")
+        client.create_index(coll, ttl_idx)
+        self._freeze_collection(
+            client, coll, wait_indexes=("embedding", "oracle_id", "expire_at_stl"), retry_not_ready=True
+        )
+        self.load_collection(client, coll)
+
+        segs_before = client.list_loaded_segments(coll)
+        seg_ids_before = {s.segment_id for s in segs_before}
+        assert len(seg_ids_before) >= 1
+        assert sum(s.num_rows for s in segs_before) == len(rows_a)
+
+        # Phase 2: frozen incremental refresh — keep batch_a.parquet and add batch_b.parquet.
+        # Refresh must keep existing segment IDs unchanged and wait for ANN + scalar +
+        # TTL STL_SORT + TextIndexJob on the new segment before reporting RefreshCompleted.
+        key_b, rows_b = write_batch(external_prefix["key"], "batch_b.parquet", 60, 60, "lynx", "wolf")
+        oracle[key_b] = rows_b
+        self.refresh_and_wait(client, coll)
+
+        # Delete ALL Parquet objects immediately after RefreshCompleted and cold-reload to prove
+        # every required artifact for both kept and new segments is already persisted.
+        self._remove_source_and_cold_reload(client, coll, minio_env, external_prefix, oracle)
+
+        segs_after = client.list_loaded_segments(coll)
+        seg_ids_after = {s.segment_id for s in segs_after}
+        assert seg_ids_before.issubset(seg_ids_after), (seg_ids_before, seg_ids_after)
+        assert len(seg_ids_after) > len(seg_ids_before), (seg_ids_before, seg_ids_after)
+        assert sum(s.num_rows for s in segs_after) == len(rows_a) + len(rows_b)
+
+        expected_alive = {
+            (k, idx)
+            for k, rows in oracle.items()
+            for idx, r in enumerate(rows)
+            if r["expire_at"] is None or r["expire_at"] > now_us
+        }
+        assert len(expected_alive) == 80
+
+        hits = client.search(
+            coll,
+            data=[rows_a[1]["embedding"], rows_b[1]["embedding"]],
+            anns_field="embedding",
+            limit=len(rows_a) + len(rows_b),
+            output_fields=[self.locator],
+            search_params={"metric_type": "L2", "params": {"ef": 128}},
+            timeout=30,
+        )
+        for batch in hits:
+            returned = {self._physical_row(hit["entity"][self.locator], source, oracle) for hit in batch}
+            assert returned == expected_alive
+
+        expected_fox = {
+            (key_a, idx)
+            for idx, r in enumerate(rows_a)
+            if r["caption"] is not None
+            and "fox" in r["caption"]
+            and (r["expire_at"] is None or r["expire_at"] > now_us)
+        }
+        expected_lynx = {
+            (key_b, idx)
+            for idx, r in enumerate(rows_b)
+            if r["caption"] is not None
+            and "lynx" in r["caption"]
+            and (r["expire_at"] is None or r["expire_at"] > now_us)
+        }
+        fox_rows = client.query(
+            coll,
+            filter='TEXT_MATCH(caption, "fox")',
+            output_fields=[self.pk, self.locator],
+            limit=len(rows_a) + len(rows_b),
+            timeout=30,
+        )
+        lynx_rows = client.query(
+            coll,
+            filter='TEXT_MATCH(caption, "lynx")',
+            output_fields=[self.pk, self.locator],
+            limit=len(rows_a) + len(rows_b),
+            timeout=30,
+        )
+        assert {self._physical_row(r[self.locator], source, oracle) for r in fox_rows} == expected_fox
+        assert {self._physical_row(r[self.locator], source, oracle) for r in lynx_rows} == expected_lynx
+        self._bind_physical_row(client, coll, source, oracle, key_b, 1)
+
+        # Phase 3: frozen refresh switching external_source to a new Parquet directory.
+        v2_prefix = {
+            "key": f"{external_prefix['key']}/v2",
+            "url": build_external_source(cfg, f"{external_prefix['key']}/v2"),
+        }
+        key_c, rows_c = write_batch(
+            v2_prefix["key"], "batch_c.parquet", 200, 30, "otter", "seal", include_expired=False
+        )
+        oracle_v2 = {key_c: rows_c}
+        self.refresh_and_wait(client, coll, external_source=v2_prefix["url"], external_spec=build_external_spec(cfg))
+        self._remove_source_and_cold_reload(client, coll, minio_env, v2_prefix, oracle_v2)
+
+        segs_v2 = client.list_loaded_segments(coll)
+        seg_ids_v2 = {s.segment_id for s in segs_v2}
+        assert seg_ids_v2.isdisjoint(seg_ids_after), (seg_ids_after, seg_ids_v2)
+        assert sum(s.num_rows for s in segs_v2) == len(rows_c)
+
+        desc = client.describe_collection(coll)
+        assert desc["properties"][self.frozen] == "true"
+        assert desc.get("external_source") == v2_prefix["url"]
+
+        expected_otter = {
+            (key_c, idx) for idx, r in enumerate(rows_c) if r["caption"] is not None and "otter" in r["caption"]
+        }
+        otter_rows = client.query(
+            coll,
+            filter='TEXT_MATCH(caption, "otter")',
+            output_fields=[self.pk, self.locator],
+            limit=len(rows_c),
+            timeout=30,
+        )
+        assert {self._physical_row(r[self.locator], v2_prefix["url"], oracle_v2) for r in otter_rows} == expected_otter
+        assert (
+            client.query(
+                coll, filter='TEXT_MATCH(caption, "lynx")', output_fields=[self.pk, self.locator], limit=10, timeout=30
+            )
+            == []
+        )
+        with pytest.raises(MilvusException, match=r"(?i)read-only|frozen"):
+            client.rename_collection(coll, f"{coll}_renamed")

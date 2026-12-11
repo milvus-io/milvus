@@ -35,6 +35,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	globalIDAllocator "github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/analyze"
@@ -773,6 +774,24 @@ func (s *Server) initExternalCollectionInspector(storageCli storage.ChunkManager
 	if s.externalCollectionRefreshManager == nil {
 		s.externalCollectionRefreshManager = externalrefresh.NewExternalCollectionRefreshManager(
 			s.ctx, s.meta, s.indexMeta, s.globalScheduler, s.allocator, s.externalCollectionRefreshMeta, s.cluster2, s.handler.GetCollection, s.updateExternalSchemaViaWAL, storageCli)
+	}
+	if s.meta != nil {
+		s.meta.FrozenRefreshBuildReady = func(collectionID int64, schema *schemapb.CollectionSchema) bool {
+			if s.externalCollectionRefreshMeta == nil || schema == nil {
+				return false
+			}
+			active := s.externalCollectionRefreshMeta.GetActiveJobByCollectionID(collectionID)
+			if active == nil || active.GetIndexWaitStartedTime() == 0 {
+				return false
+			}
+			return schema.GetExternalSource() == active.GetExternalSource() &&
+				schema.GetExternalSpec() == active.GetExternalSpec()
+		}
+		s.meta.HasActiveExternalRefresh = func(collectionID int64) bool {
+			return s.externalCollectionRefreshMeta != nil &&
+				s.externalCollectionRefreshMeta.GetActiveJobByCollectionID(collectionID) != nil
+		}
+		s.meta.ValidateNoRawDataSegmentsReady = s.ValidateNoRawDataSegmentsReady
 	}
 }
 

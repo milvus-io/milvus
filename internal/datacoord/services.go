@@ -17,7 +17,6 @@
 package datacoord
 
 import (
-	"cmp"
 	"context"
 	"fmt"
 	"math"
@@ -3157,12 +3156,7 @@ func (s *Server) RefreshExternalCollection(ctx context.Context, req *datapb.Refr
 		return &datapb.RefreshExternalCollectionResponse{Status: merr.Status(err)}, nil
 	}
 	if typeutil.IsExternalCollectionNoRawDataMode(collection.Schema) {
-		if err := typeutil.ValidateNoRawDataNotFrozen(collection.Schema, "refresh external collection"); err != nil {
-			return &datapb.RefreshExternalCollectionResponse{Status: merr.Status(err)}, nil
-		}
-		source := cmp.Or(req.GetExternalSource(), collection.Schema.GetExternalSource())
-		spec := cmp.Or(req.GetExternalSpec(), collection.Schema.GetExternalSpec())
-		if err := typeutil.ValidateNoRawDataExternalSourceAndSpec(source, spec); err != nil {
+		if err := typeutil.ValidateNoRawDataRefresh(collection.Schema, req.GetExternalSource(), req.GetExternalSpec()); err != nil {
 			return &datapb.RefreshExternalCollectionResponse{Status: merr.Status(err)}, nil
 		}
 	}

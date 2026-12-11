@@ -7445,7 +7445,7 @@ func (node *Proxy) RefreshExternalCollection(ctx context.Context, req *milvuspb.
 			Status: merr.Status(merr.WrapErrParameterInvalidMsg("collection %s is not an external collection", req.GetCollectionName())),
 		}, nil
 	}
-	if err := typeutil.ValidateNoRawDataNotFrozen(collectionInfo.Schema.CollectionSchema, "refresh external collection"); err != nil {
+	if err := typeutil.ValidateNoRawDataRefresh(collectionInfo.Schema.CollectionSchema, req.GetExternalSource(), req.GetExternalSpec()); err != nil {
 		return &milvuspb.RefreshExternalCollectionResponse{
 			Status: merr.Status(err),
 		}, nil
