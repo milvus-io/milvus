@@ -46,6 +46,7 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/proxy"
 	"github.com/milvus-io/milvus/internal/proxy/accesslog"
+	"github.com/milvus-io/milvus/internal/proxy/dml"
 	"github.com/milvus-io/milvus/internal/proxy/privilege"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -56,6 +57,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/requestutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -337,12 +339,16 @@ func TestTraceLogRequestFieldRedactsRESTImportCredentials(t *testing.T) {
 			PartitionName:  "p1",
 			Files:          [][]string{{"s3://bucket/snapshot.json"}},
 			Options: map[string]string{
-				"backup":        "true",
-				"source_type":   "snapshot",
-				"external_spec": spec,
-				"EXTERNAL_SPEC": spec,
-				"ezk":           "IMPORT_EZK_SENTINEL",
-				"EzK":           "IMPORT_EZK_MIXED_SENTINEL",
+				"backup":                  "true",
+				"source_type":             "snapshot",
+				"external_spec":           spec,
+				"EXTERNAL_SPEC":           spec,
+				"ezk":                     "IMPORT_EZK_SENTINEL",
+				"storage.endpoint":        "ENDPOINT_SENTINEL",
+				"storage.accessKeyID":     "ACCESS_SENTINEL",
+				"storage.secretAccessKey": "SECRET_SENTINEL",
+				"STORAGE.secretAccessKey": "MIXED_SECRET_SENTINEL",
+				"EzK":                     "IMPORT_EZK_MIXED_SENTINEL",
 			},
 		}
 		before, err := json.Marshal(req)
@@ -354,12 +360,16 @@ func TestTraceLogRequestFieldRedactsRESTImportCredentials(t *testing.T) {
 		require.True(t, ok)
 		want := *req
 		want.Options = map[string]string{
-			"backup":        "true",
-			"source_type":   "snapshot",
-			"external_spec": "<redacted>",
-			"EXTERNAL_SPEC": "<redacted>",
-			"ezk":           "<redacted>",
-			"EzK":           "<redacted>",
+			"backup":                  "true",
+			"source_type":             "snapshot",
+			"external_spec":           "<redacted>",
+			"EXTERNAL_SPEC":           "<redacted>",
+			"ezk":                     "<redacted>",
+			"storage.endpoint":        "<redacted>",
+			"storage.accessKeyID":     "<redacted>",
+			"storage.secretAccessKey": "<redacted>",
+			"STORAGE.secretAccessKey": "<redacted>",
+			"EzK":                     "<redacted>",
 		}
 		assert.Equal(t, &want, redacted)
 		after, err := json.Marshal(req)
@@ -388,10 +398,14 @@ func TestCreateImportJobTraceLogRedactsCredentials(t *testing.T) {
 				require.NoError(t, params.Save(params.CommonCfg.TraceLogMode.Key, mode))
 				logs := captureHTTPServerLogs(t)
 				options := map[string]string{
-					"backup":        "true",
-					"source_type":   "snapshot",
-					"external_spec": `{"extfs":{"access_key_id":"IMPORT_ACCESS_SENTINEL","access_key_value":"IMPORT_SECRET_SENTINEL","future_password":"IMPORT_FUTURE_SENTINEL"}}`,
-					"ezk":           "IMPORT_EZK_SENTINEL",
+					"backup":                  "true",
+					"source_type":             "snapshot",
+					"external_spec":           `{"extfs":{"access_key_id":"IMPORT_ACCESS_SENTINEL","access_key_value":"IMPORT_SECRET_SENTINEL","future_password":"IMPORT_FUTURE_SENTINEL"}}`,
+					"ezk":                     "IMPORT_EZK_SENTINEL",
+					"storage.endpoint":        "ENDPOINT_SENTINEL",
+					"storage.accessKeyID":     "ACCESS_SENTINEL",
+					"storage.secretAccessKey": "SECRET_SENTINEL",
+					"STORAGE.secretAccessKey": "MIXED_SECRET_SENTINEL",
 				}
 				fakeProxy := &importProxy{}
 				called := false
@@ -422,7 +436,7 @@ func TestCreateImportJobTraceLogRedactsCredentials(t *testing.T) {
 				assert.Contains(t, output, "trace info:")
 				assert.Contains(t, output, "import_trace_target")
 				assert.Contains(t, output, "redacted")
-				for _, secret := range []string{"IMPORT_ACCESS_SENTINEL", "IMPORT_SECRET_SENTINEL", "IMPORT_FUTURE_SENTINEL", "IMPORT_EZK_SENTINEL"} {
+				for _, secret := range []string{"IMPORT_ACCESS_SENTINEL", "IMPORT_SECRET_SENTINEL", "IMPORT_FUTURE_SENTINEL", "IMPORT_EZK_SENTINEL", "ENDPOINT_SENTINEL", "ACCESS_SENTINEL", "SECRET_SENTINEL", "MIXED_SECRET_SENTINEL"} {
 					assert.NotContains(t, output, secret)
 				}
 			})
@@ -1049,6 +1063,7 @@ func TestTimeoutMiddlewareLateHandlerWritesUseCopiedContext(t *testing.T) {
 		c.Next()
 	})
 	ginHandler.POST(path, timeoutMiddleware(func(c *gin.Context) {
+		assert.Nil(t, requestutil.ConditionalWriteStateFromContext(c.Request.Context()))
 		handlerCtx <- c
 		<-c.Request.Context().Done()
 		HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: int32(12345), HTTPReturnMessage: "late write"})
@@ -1146,11 +1161,67 @@ func TestRestfulSizeMiddlewarePreservesRequestContextCancel(t *testing.T) {
 	assert.True(t, errors.Is(<-observed, context.Canceled))
 }
 
+func TestConditionalUpsertTimeoutResponse(t *testing.T) {
+	paramtable.Init()
+	for _, timerExit := range []bool{false, true} {
+		for _, submitted := range []bool{false, true} {
+			t.Run(fmt.Sprintf("timer=%t/submitted=%t", timerExit, submitted), func(t *testing.T) {
+				key := paramtable.Get().HTTPCfg.RequestTimeoutMs.Key
+				require.NoError(t, paramtable.Get().Save(key, "20"))
+				t.Cleanup(func() { paramtable.Get().Reset(key) })
+				timer := time.NewTimer(time.Hour)
+				defer timer.Stop()
+				patch := mockey.Mock(time.NewTimer).Return(timer).Build()
+				defer patch.UnPatch()
+				release, done := make(chan struct{}), make(chan struct{})
+				defer func() {
+					close(release)
+					<-done
+				}()
+				router := gin.New()
+				router.POST("/upsert", upsertTimeoutMiddleware(func(c *gin.Context) {
+					defer close(done)
+					state := requestutil.ConditionalWriteStateFromContext(c.Request.Context())
+					if submitted {
+						assert.True(t, state.TryAppend())
+					}
+					if timerExit {
+						timer.Reset(0)
+						<-release
+						assert.Equal(t, submitted, state.TryAppend(), "a pre-submission timeout must close the append gate")
+						return
+					}
+					task := dml.NewUpsertTask(c.Request.Context(), &proxy.Proxy{}, &milvuspb.UpsertRequest{
+						WriteCondition: &milvuspb.WriteCondition{Field: "version", Op: milvuspb.WriteCondition_GT},
+					}, nil)
+					err := task.WaitToFinish()
+					HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error()})
+				}))
+				response := httptest.NewRecorder()
+				router.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/upsert", nil))
+				var body ReturnErrMsg
+				require.NoError(t, json.Unmarshal(response.Body.Bytes(), &body))
+				want := merr.TimeoutCode
+				if submitted {
+					want = 112
+				}
+				require.Equal(t, want, body.Code)
+				if timerExit {
+					require.Equal(t, http.StatusRequestTimeout, response.Code)
+				} else {
+					require.Equal(t, http.StatusOK, response.Code)
+				}
+			})
+		}
+	}
+}
+
 func TestTimeoutMiddlewarePassesDeadline(t *testing.T) {
 	ginHandler := gin.Default()
 	app := ginHandler.Group("")
 	path := "/middleware/timeout/deadline"
 	app.POST(path, timeoutMiddleware(func(c *gin.Context) {
+		assert.Nil(t, requestutil.ConditionalWriteStateFromContext(c.Request.Context()))
 		deadline, ok := c.Request.Context().Deadline()
 		assert.True(t, ok)
 		assert.LessOrEqual(t, time.Until(deadline), 3*time.Second)
@@ -1982,6 +2053,57 @@ func TestCreateIndex(t *testing.T) {
 				assert.Equal(t, testcase.errMsg, returnBody.Message)
 			}
 		})
+	}
+}
+
+func TestCreateIndexSuccessHints(t *testing.T) {
+	paramtable.Init()
+	require.NoError(t, paramtable.Get().Save(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key, "false"))
+	t.Cleanup(func() { paramtable.Get().Reset(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key) })
+
+	for _, collectionCreate := range []bool{false, true} {
+		for _, withHints := range []bool{false, true} {
+			t.Run(fmt.Sprintf("collection=%t/hints=%t", collectionCreate, withHints), func(t *testing.T) {
+				mp := mocks.NewMockProxy(t)
+				mp.EXPECT().CreateIndex(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, req *milvuspb.CreateIndexRequest) (*commonpb.Status, error) {
+					if withHints {
+						return merr.Success("JSON flat index ignored"), nil
+					}
+					return merr.Success(), nil
+				}).Twice()
+				body := map[string]interface{}{
+					"collectionName": DefaultCollectionName,
+					"indexParams": []map[string]interface{}{
+						{"fieldName": "metadata", "indexName": "metadata_flat", "indexType": "INVERTED", "params": map[string]string{"json_cast_type": "JSON"}},
+						{"fieldName": "attributes", "indexName": "attributes_flat", "indexType": "INVERTED", "params": map[string]string{"json_cast_type": "JSON"}},
+					},
+				}
+				path := versionalV2(IndexCategory, CreateAction)
+				if collectionCreate {
+					path = versionalV2(CollectionCategory, CreateAction)
+					mp.EXPECT().CreateCollection(mock.Anything, mock.Anything).Return(merr.Success(), nil).Once()
+					mp.EXPECT().LoadCollection(mock.Anything, mock.Anything).Return(merr.Success(), nil).Once()
+					body["schema"] = map[string]interface{}{"fields": []map[string]interface{}{
+						{"fieldName": "id", "dataType": "Int64", "isPrimary": true},
+						{"fieldName": "vector", "dataType": "FloatVector", "elementTypeParams": map[string]int{"dim": 2}},
+						{"fieldName": "metadata", "dataType": "JSON"},
+						{"fieldName": "attributes", "dataType": "JSON"},
+					}}
+				}
+				payload, err := json.Marshal(body)
+				require.NoError(t, err)
+				w := httptest.NewRecorder()
+				initHTTPServerV2(mp, false).ServeHTTP(w, httptest.NewRequest(http.MethodPost, path, bytes.NewReader(payload)))
+				require.Equal(t, http.StatusOK, w.Code)
+				require.Equal(t, int64(0), gjson.GetBytes(w.Body.Bytes(), HTTPReturnCode).Int())
+				message := gjson.GetBytes(w.Body.Bytes(), HTTPReturnMessage)
+				if withHints {
+					assert.Equal(t, `field "metadata", index "metadata_flat": JSON flat index ignored; field "attributes", index "attributes_flat": JSON flat index ignored`, message.String())
+				} else {
+					assert.False(t, message.Exists())
+				}
+			})
+		}
 	}
 }
 
@@ -4966,11 +5088,11 @@ func TestRESTV2AliasRBAC(t *testing.T) {
 
 	privCache := privilege.GetPrivilegeCache()
 	require.NotNil(t, privCache)
-	require.NoError(t, privCache.RefreshPolicyInfo(typeutil.CacheOp{
+	require.NoError(t, privCache.RefreshPolicyInfo(context.Background(), typeutil.CacheOp{
 		OpType: typeutil.CacheGrantPrivilege,
 		OpKey:  funcutil.PolicyForPrivilege(role, commonpb.ObjectType_Collection.String(), realCol, commonpb.ObjectPrivilege_PrivilegeLoad.String(), util.DefaultDBName),
 	}))
-	require.NoError(t, privCache.RefreshPolicyInfo(typeutil.CacheOp{
+	require.NoError(t, privCache.RefreshPolicyInfo(context.Background(), typeutil.CacheOp{
 		OpType: typeutil.CacheAddUserToRole,
 		OpKey:  funcutil.EncodeUserRoleCache(username, role),
 	}))
@@ -5027,11 +5149,11 @@ func TestRESTV2AliasRBAC_GrantOnAliasStringDenied(t *testing.T) {
 
 	privCache := privilege.GetPrivilegeCache()
 	require.NotNil(t, privCache)
-	require.NoError(t, privCache.RefreshPolicyInfo(typeutil.CacheOp{
+	require.NoError(t, privCache.RefreshPolicyInfo(context.Background(), typeutil.CacheOp{
 		OpType: typeutil.CacheGrantPrivilege,
 		OpKey:  funcutil.PolicyForPrivilege(role, commonpb.ObjectType_Collection.String(), alias, commonpb.ObjectPrivilege_PrivilegeLoad.String(), util.DefaultDBName),
 	}))
-	require.NoError(t, privCache.RefreshPolicyInfo(typeutil.CacheOp{
+	require.NoError(t, privCache.RefreshPolicyInfo(context.Background(), typeutil.CacheOp{
 		OpType: typeutil.CacheAddUserToRole,
 		OpKey:  funcutil.EncodeUserRoleCache(username, role),
 	}))
@@ -6912,9 +7034,7 @@ func TestCommitImportJob(t *testing.T) {
 		defer paramtable.Get().Reset(proxy.Params.CommonCfg.AuthorizationEnabled.Key)
 
 		mp := mocks.NewMockProxy(t)
-		mp.EXPECT().GetImportProgress(mock.Anything, mock.Anything).Return(&internalpb.GetImportProgressResponse{
-			Status: merr.Status(merr.WrapErrPrivilegeNotPermitted("not allowed to access import job")),
-		}, nil).Once()
+		mp.EXPECT().CommitImport(mock.Anything, mock.Anything).Return(merr.Status(merr.WrapErrPrivilegeNotPermitted("not allowed to access import job")), nil).Once()
 		testEngine := initHTTPServerV2(mp, true)
 		req := httptest.NewRequest(http.MethodPost, versionalV2(ImportJobCategory, CommitAction), bytes.NewReader([]byte(`{"jobId": "123"}`)))
 		req.SetBasicAuth("test", "test")
@@ -6928,15 +7048,14 @@ func TestCommitImportJob(t *testing.T) {
 		assert.Nil(t, err)
 		assert.Equal(t, merr.Code(merr.ErrPrivilegeNotPermitted), returnBody.Code)
 		assert.Contains(t, returnBody.Message, "not allowed to access import job")
-		mp.AssertNotCalled(t, "CommitImport", mock.Anything, mock.Anything)
 	})
 
-	t.Run("authorization enabled returns get progress error", func(t *testing.T) {
+	t.Run("authorization enabled returns coordinator error", func(t *testing.T) {
 		paramtable.Get().Save(proxy.Params.CommonCfg.AuthorizationEnabled.Key, "true")
 		defer paramtable.Get().Reset(proxy.Params.CommonCfg.AuthorizationEnabled.Key)
 
 		mp := mocks.NewMockProxy(t)
-		mp.EXPECT().GetImportProgress(mock.Anything, mock.Anything).Return(nil, merr.ErrImportFailed).Once()
+		mp.EXPECT().CommitImport(mock.Anything, mock.Anything).Return(nil, merr.ErrImportFailed).Once()
 		testEngine := initHTTPServerV2(mp, true)
 		req := httptest.NewRequest(http.MethodPost, versionalV2(ImportJobCategory, CommitAction), bytes.NewReader([]byte(`{"jobId": "123"}`)))
 		req.SetBasicAuth(util.UserRoot, getDefaultRootPassword())
@@ -6949,7 +7068,6 @@ func TestCommitImportJob(t *testing.T) {
 		err := json.Unmarshal(w.Body.Bytes(), returnBody)
 		assert.Nil(t, err)
 		assert.Equal(t, merr.Code(merr.ErrImportFailed), returnBody.Code)
-		mp.AssertNotCalled(t, "CommitImport", mock.Anything, mock.Anything)
 	})
 
 	t.Run("authorization enabled allows root", func(t *testing.T) {
@@ -6957,11 +7075,10 @@ func TestCommitImportJob(t *testing.T) {
 		defer paramtable.Get().Reset(proxy.Params.CommonCfg.AuthorizationEnabled.Key)
 
 		mp := mocks.NewMockProxy(t)
-		mp.EXPECT().GetImportProgress(mock.Anything, mock.Anything).Return(&internalpb.GetImportProgressResponse{
-			Status:         &StatusSuccess,
-			CollectionName: DefaultCollectionName,
-		}, nil).Once()
-		mp.EXPECT().CommitImport(mock.Anything, mock.Anything).Return(commonSuccessStatus, nil).Once()
+		mp.EXPECT().CommitImport(mock.MatchedBy(func(ctx context.Context) bool {
+			user, err := proxy.GetCurUserFromContext(ctx)
+			return err == nil && user == util.UserRoot
+		}), mock.Anything).Return(commonSuccessStatus, nil).Once()
 		testEngine := initHTTPServerV2(mp, true)
 		req := httptest.NewRequest(http.MethodPost, versionalV2(ImportJobCategory, CommitAction), bytes.NewReader([]byte(`{"jobId": "123"}`)))
 		req.SetBasicAuth(util.UserRoot, getDefaultRootPassword())
@@ -7085,9 +7202,7 @@ func TestAbortImportJob(t *testing.T) {
 		defer paramtable.Get().Reset(proxy.Params.CommonCfg.AuthorizationEnabled.Key)
 
 		mp := mocks.NewMockProxy(t)
-		mp.EXPECT().GetImportProgress(mock.Anything, mock.Anything).Return(&internalpb.GetImportProgressResponse{
-			Status: merr.Status(merr.WrapErrPrivilegeNotPermitted("not allowed to access import job")),
-		}, nil).Once()
+		mp.EXPECT().AbortImport(mock.Anything, mock.Anything).Return(merr.Status(merr.WrapErrPrivilegeNotPermitted("not allowed to access import job")), nil).Once()
 		testEngine := initHTTPServerV2(mp, true)
 		req := httptest.NewRequest(http.MethodPost, versionalV2(ImportJobCategory, AbortAction), bytes.NewReader([]byte(`{"jobId": "123"}`)))
 		req.SetBasicAuth("test", "test")
@@ -7101,15 +7216,14 @@ func TestAbortImportJob(t *testing.T) {
 		assert.Nil(t, err)
 		assert.Equal(t, merr.Code(merr.ErrPrivilegeNotPermitted), returnBody.Code)
 		assert.Contains(t, returnBody.Message, "not allowed to access import job")
-		mp.AssertNotCalled(t, "AbortImport", mock.Anything, mock.Anything)
 	})
 
-	t.Run("authorization enabled returns get progress error", func(t *testing.T) {
+	t.Run("authorization enabled returns coordinator error", func(t *testing.T) {
 		paramtable.Get().Save(proxy.Params.CommonCfg.AuthorizationEnabled.Key, "true")
 		defer paramtable.Get().Reset(proxy.Params.CommonCfg.AuthorizationEnabled.Key)
 
 		mp := mocks.NewMockProxy(t)
-		mp.EXPECT().GetImportProgress(mock.Anything, mock.Anything).Return(nil, merr.ErrImportFailed).Once()
+		mp.EXPECT().AbortImport(mock.Anything, mock.Anything).Return(nil, merr.ErrImportFailed).Once()
 		testEngine := initHTTPServerV2(mp, true)
 		req := httptest.NewRequest(http.MethodPost, versionalV2(ImportJobCategory, AbortAction), bytes.NewReader([]byte(`{"jobId": "123"}`)))
 		req.SetBasicAuth(util.UserRoot, getDefaultRootPassword())
@@ -7122,7 +7236,6 @@ func TestAbortImportJob(t *testing.T) {
 		err := json.Unmarshal(w.Body.Bytes(), returnBody)
 		assert.Nil(t, err)
 		assert.Equal(t, merr.Code(merr.ErrImportFailed), returnBody.Code)
-		mp.AssertNotCalled(t, "AbortImport", mock.Anything, mock.Anything)
 	})
 
 	t.Run("authorization enabled allows root", func(t *testing.T) {
@@ -7130,11 +7243,10 @@ func TestAbortImportJob(t *testing.T) {
 		defer paramtable.Get().Reset(proxy.Params.CommonCfg.AuthorizationEnabled.Key)
 
 		mp := mocks.NewMockProxy(t)
-		mp.EXPECT().GetImportProgress(mock.Anything, mock.Anything).Return(&internalpb.GetImportProgressResponse{
-			Status:         &StatusSuccess,
-			CollectionName: DefaultCollectionName,
-		}, nil).Once()
-		mp.EXPECT().AbortImport(mock.Anything, mock.Anything).Return(commonSuccessStatus, nil).Once()
+		mp.EXPECT().AbortImport(mock.MatchedBy(func(ctx context.Context) bool {
+			user, err := proxy.GetCurUserFromContext(ctx)
+			return err == nil && user == util.UserRoot
+		}), mock.Anything).Return(commonSuccessStatus, nil).Once()
 		testEngine := initHTTPServerV2(mp, true)
 		req := httptest.NewRequest(http.MethodPost, versionalV2(ImportJobCategory, AbortAction), bytes.NewReader([]byte(`{"jobId": "123"}`)))
 		req.SetBasicAuth(util.UserRoot, getDefaultRootPassword())
@@ -7973,4 +8085,71 @@ func TestTopLevelResultShapeErrorResponse(t *testing.T) {
 	assert.EqualValues(t, merr.Code(merr.ErrInvalidSearchResult), resp[HTTPReturnCode])
 	assert.Equal(t, wantMessage, resp[HTTPReturnMessage])
 	assert.NotContains(t, resp, HTTPReturnData)
+}
+
+func TestInsertRejectsWriteCondition(t *testing.T) {
+	mp := &mockProxyComponent{}
+	testEngine := initHTTPServerV2(mp, false)
+
+	w := httptest.NewRecorder()
+	body := `{"collectionName": "book", "data": [{"id": 1, "version": 2}], "writeCondition": {"field": "version", "op": "gt"}}`
+	testEngine.ServeHTTP(w, httptest.NewRequest(http.MethodPost, versionalV2(EntityCategory, InsertAction), strings.NewReader(body)))
+	require.Equal(t, http.StatusOK, w.Code)
+
+	var resp ReturnErrMsg
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.Equal(t, merr.Code(merr.ErrParameterInvalid), resp.Code)
+	assert.Contains(t, resp.Message, "writeCondition is only supported for upsert")
+}
+
+func TestConditionalUpsertAllSkippedResponse(t *testing.T) {
+	paramtable.Init()
+	paramtable.Get().Save(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key, "false")
+	defer paramtable.Get().Reset(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key)
+
+	schema := &schemapb.CollectionSchema{
+		Name: DefaultCollectionName,
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{FieldID: 101, Name: "version", DataType: schemapb.DataType_Int64},
+		},
+	}
+
+	mp := &mockProxyComponent{}
+	describePatch := mockey.Mock((*mockProxyComponent).DescribeCollection).Return(&milvuspb.DescribeCollectionResponse{
+		CollectionName: DefaultCollectionName,
+		Schema:         schema,
+		ShardsNum:      ShardNumDefault,
+		Status:         &StatusSuccess,
+	}, nil).Build()
+	defer describePatch.UnPatch()
+	upsertPatch := mockey.Mock((*mockProxyComponent).Upsert).To(func(_ *mockProxyComponent, _ context.Context, req *milvuspb.UpsertRequest) (*milvuspb.MutationResult, error) {
+		require.True(t, req.GetPartialUpdate())
+		require.NotNil(t, req.GetWriteCondition())
+		assert.Equal(t, "version", req.GetWriteCondition().GetField())
+		assert.Equal(t, milvuspb.WriteCondition_GT, req.GetWriteCondition().GetOp())
+		return &milvuspb.MutationResult{
+			Status:    commonSuccessStatus,
+			UpsertCnt: 0,
+			IDs: &schemapb.IDs{
+				IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{}}},
+			},
+		}, nil
+	}).Build()
+	defer upsertPatch.UnPatch()
+	testEngine := initHTTPServerV2(mp, false)
+
+	w := httptest.NewRecorder()
+	body := `{"collectionName": "book", "data": [{"id": 1, "version": 2}], "writeCondition": {"field": "version", "op": "gt"}}`
+	testEngine.ServeHTTP(w, httptest.NewRequest(http.MethodPost, versionalV2(EntityCategory, UpsertAction), strings.NewReader(body)))
+	require.Equal(t, http.StatusOK, w.Code)
+
+	var resp map[string]interface{}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.EqualValues(t, merr.Code(nil), resp[HTTPReturnCode])
+	data, ok := resp[HTTPReturnData].(map[string]interface{})
+	require.True(t, ok)
+	assert.EqualValues(t, 0, data["upsertCount"])
+	assert.Equal(t, []interface{}{}, data["upsertIds"])
+	assert.Equal(t, []interface{}{}, data["succIndex"])
 }

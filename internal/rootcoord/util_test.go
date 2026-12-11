@@ -33,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mq/msgstream"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -685,7 +686,7 @@ func TestCheckStructArrayFieldSchema_NullableValidation(t *testing.T) {
 
 // checkStructArrayFieldSchema also runs on stored structs, whose sub-fields may
 // carry enable_match or enable_analyzer from an earlier version; the callers
-// check only user input with schemautil.RejectStructSubFieldTextMatch.
+// check only user input with schemautil.ValidateStructSubFieldTextMatch.
 func TestCheckStructArrayFieldSchemaAcceptsStoredTextMatch(t *testing.T) {
 	for _, key := range []string{common.EnableMatchKey, common.EnableAnalyzerKey} {
 		require.NoError(t, checkStructArrayFieldSchema([]*schemapb.StructArrayFieldSchema{{
@@ -938,7 +939,7 @@ func TestCheckStructArrayFieldSchemaNestedNullable(t *testing.T) {
 	field.Nullable = false
 	require.ErrorContains(t, check(true, field), "root nullable=true must match field nullable=false")
 
-	require.ErrorContains(t, checkFieldSchema([]*schemapb.FieldSchema{{Name: "top", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64, ElementNullable: true}}), "element_nullable is only supported")
+	require.NoError(t, checkFieldSchema([]*schemapb.FieldSchema{{Name: "top", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64, ElementNullable: true}}))
 	require.ErrorContains(t, checkFieldSchema([]*schemapb.FieldSchema{{Name: "top", DataType: schemapb.DataType_ArrayOfVector}}), "ArrayOfVector is only supported")
 	require.NoError(t, checkStructArrayFieldSchema([]*schemapb.StructArrayFieldSchema{{
 		Name: "items", Fields: []*schemapb.FieldSchema{{
@@ -947,4 +948,25 @@ func TestCheckStructArrayFieldSchemaNestedNullable(t *testing.T) {
 			TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxCapacityKey, Value: "32"}, {Key: common.DimKey, Value: "4"}},
 		}},
 	}}))
+}
+
+func TestCheckFieldSchemaValidatesEveryGeometryDefault(t *testing.T) {
+	field := func(name, wkt string) *schemapb.FieldSchema {
+		return &schemapb.FieldSchema{
+			Name: name, DataType: schemapb.DataType_Geometry, Nullable: true,
+			DefaultValue: &schemapb.ValueField{Data: &schemapb.ValueField_StringData{StringData: wkt}},
+		}
+	}
+	first := field("first", "POINT (1 1)")
+	require.NoError(t, checkFieldSchema([]*schemapb.FieldSchema{first, field("second", "MULTIPOINT Z EMPTY")}))
+	err := checkFieldSchema([]*schemapb.FieldSchema{first, field("second", "invalid WKT")})
+	require.ErrorContains(t, err, "invalid default value for geometry field")
+
+	emptyDefault := &schemapb.FieldSchema{
+		Name: "trailing_scalar", DataType: schemapb.DataType_Int32, Nullable: true,
+		DefaultValue: &schemapb.ValueField{},
+	}
+	err = checkFieldSchema([]*schemapb.FieldSchema{first, emptyDefault})
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.ErrorContains(t, err, "unsupported or empty default value for field trailing_scalar")
 }

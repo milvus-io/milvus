@@ -21,6 +21,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/CGoCatch.h"
 #include "common/Consts.h"
 #include "common/EasyAssert.h"
 #include "common/FieldMeta.h"
@@ -133,6 +134,16 @@ get_storage_config(const milvus::proto::indexcgo::StorageConfig& config) {
     storage_config.max_connections = config.max_connections();
     storage_config.tls_min_version = std::string(config.ssl_tls_min_version());
     storage_config.use_crc32c_checksum = config.use_crc32c_checksum();
+    storage_config.talon_mode = config.talon_mode();
+    storage_config.talon_enabled_stages = config.talon_enabled_stages();
+    storage_config.talon_small_read_threshold =
+        config.talon_small_read_threshold();
+    storage_config.talon_coordinator = config.talon_coordinator();
+    storage_config.talon_namespace = config.talon_namespace();
+    storage_config.talon_block_size = config.talon_block_size();
+    storage_config.talon_max_idle_per_addr = config.talon_max_idle_per_addr();
+    storage_config.talon_enable_for_external_table =
+        config.talon_enable_for_external_table();
     return storage_config;
 }
 
@@ -203,10 +214,24 @@ get_storage_column_mapping(
 }
 
 void
-configure_manifest_file_manager_context(
+configure_file_manager_context(
     milvus::storage::FileManagerContext& file_manager_context,
     const milvus::proto::indexcgo::BuildIndexInfo& build_index_info,
     const milvus::storage::StorageConfig& storage_config) {
+    if (build_index_info.has_struct_text_source()) {
+        const auto& source = build_index_info.struct_text_source();
+        milvus::storage::StructTextIndexSource native_source;
+        if (source.has_sibling_field_schema()) {
+            native_source.sibling_field_schema = source.sibling_field_schema();
+        }
+        native_source.sibling_insert_files.assign(
+            source.sibling_insert_files().begin(),
+            source.sibling_insert_files().end());
+        native_source.candidate_sibling_schemas.assign(
+            source.candidate_sibling_schemas().begin(),
+            source.candidate_sibling_schemas().end());
+        file_manager_context.struct_text_source = std::move(native_source);
+    }
     if (build_index_info.manifest().empty()) {
         return;
     }
@@ -285,9 +310,9 @@ get_config(std::unique_ptr<milvus::proto::indexcgo::BuildIndexInfo>& info) {
 }
 
 CStatus
-CreateIndex(CIndex* res_index,
-            const uint8_t* serialized_build_index_info,
-            const uint64_t len) {
+CreateIndexBuilder(CIndex* res_index,
+                   const uint8_t* serialized_build_index_info,
+                   const uint64_t len) {
     SCOPE_CGO_CALL_METRIC();
 
     try {
@@ -355,7 +380,7 @@ CreateIndex(CIndex* res_index,
             fileManagerContext.set_stats_base_path(
                 build_index_info->stats_base_path());
         }
-        configure_manifest_file_manager_context(
+        configure_file_manager_context(
             fileManagerContext, *build_index_info, storage_config);
 
         if (build_index_info->has_storage_plugin_context()) {
@@ -375,8 +400,6 @@ CreateIndex(CIndex* res_index,
                 field_type, config, fileManagerContext);
         LOG_INFO("create index instance success, build_id: {}",
                  build_index_info->buildid());
-        index->Build();
-        LOG_INFO("build index done, build_id: {}", build_index_info->buildid());
         *res_index = index.release();
         auto status = CStatus();
         status.error_code = Success;
@@ -398,6 +421,55 @@ CreateIndex(CIndex* res_index,
         status.error_msg = strdup(e.what());
         return status;
     }
+}
+
+CStatus
+CreateIndex(CIndex* res_index, const uint8_t* data, const uint64_t len) {
+    auto status = CreateIndexBuilder(res_index, data, len);
+    if (status.error_code != Success) {
+        return status;
+    }
+    status = LoadIndexData(*res_index);
+    if (status.error_code == Success) {
+        status = BuildIndex(*res_index);
+    }
+    if (status.error_code != Success) {
+        delete static_cast<milvus::indexbuilder::IndexCreatorBase*>(*res_index);
+        *res_index = nullptr;
+    }
+    return status;
+}
+
+CStatus
+LoadIndexData(CIndex index) {
+    try {
+        static_cast<milvus::indexbuilder::IndexCreatorBase*>(index)->LoadData();
+        return CStatus{Success, ""};
+    }
+    CGO_CATCH_AND_RETURN_CSTATUS
+}
+
+CStatus
+TryReserveIndexBuild(CIndex index, bool* admitted) {
+    try {
+        *admitted = static_cast<milvus::indexbuilder::IndexCreatorBase*>(index)
+                        ->TryReserveBuild();
+        return CStatus{Success, ""};
+    }
+    CGO_CATCH_AND_RETURN_CSTATUS
+}
+
+CStatus
+BuildIndex(CIndex index) {
+    try {
+        auto* builder =
+            static_cast<milvus::indexbuilder::IndexCreatorBase*>(index);
+        AssertInfo(builder != nullptr && builder->InputPrepared(),
+                   "index build requires prepared input");
+        builder->Build();
+        return CStatus{Success, ""};
+    }
+    CGO_CATCH_AND_RETURN_CSTATUS
 }
 
 CStatus
@@ -458,7 +530,7 @@ BuildJsonKeyIndex(ProtoLayoutInterface result,
         fileManagerContext.set_stats_base_path(
             build_index_info->stats_base_path());
 
-        configure_manifest_file_manager_context(
+        configure_file_manager_context(
             fileManagerContext, *build_index_info, storage_config);
 
         if (build_index_info->has_storage_plugin_context()) {
@@ -522,6 +594,7 @@ BuildTextIndex(ProtoLayoutInterface result,
         auto storage_config =
             get_storage_config(build_index_info->storage_config());
         auto config = get_config(build_index_info);
+        config["is_text_match"] = true;
 
         // init file manager
         milvus::storage::FieldDataMeta field_meta{
@@ -550,7 +623,7 @@ BuildTextIndex(ProtoLayoutInterface result,
         fileManagerContext.set_stats_base_path(
             build_index_info->stats_base_path());
 
-        configure_manifest_file_manager_context(
+        configure_file_manager_context(
             fileManagerContext, *build_index_info, storage_config);
 
         if (build_index_info->has_storage_plugin_context()) {

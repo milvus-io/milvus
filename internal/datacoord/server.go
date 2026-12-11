@@ -154,9 +154,10 @@ type Server struct {
 
 	metricsCacheManager *metricsinfo.MetricsCacheManager
 
-	flushCh         chan UniqueID
-	notifyIndexChan chan UniqueID
-	factory         dependency.Factory
+	flushCh                 chan UniqueID
+	notifyIndexChan         chan UniqueID
+	indexDefinitionsChanged func(int64)
+	factory                 dependency.Factory
 
 	session          sessionutil.SessionInterface
 	icSession        sessionutil.SessionInterface
@@ -177,6 +178,7 @@ type Server struct {
 	statsInspector                   *stats.Inspector
 	indexInspector                   *index.IndexInspector
 	analyzeInspector                 *analyze.AnalyzeInspector
+	talonPrewarmInspector            *TalonPrewarmInspector
 	externalCollectionRefreshManager externalrefresh.ExternalCollectionRefreshManager
 	globalScheduler                  task.GlobalScheduler
 
@@ -204,6 +206,10 @@ type CollectionNameInfo struct {
 
 // Option utility function signature to set DataCoord server attributes
 type Option func(svr *Server)
+
+func WithIndexDefinitionsChanged(notify func(int64)) Option {
+	return func(s *Server) { s.indexDefinitionsChanged = notify }
+}
 
 func WithMixCoordCreator(creator mixCoordCreatorFunc) Option {
 	return func(svr *Server) {
@@ -279,6 +285,10 @@ func (s *Server) ServerExist(serverID int64) bool {
 
 // Init change server state to Initializing
 func (s *Server) Init() error {
+	if item := &Params.DataCoordCfg.IndexTaskSlotUsage; item.GetValue() != item.DefaultValue {
+		mlog.Warn(s.ctx, "deprecated configuration has no effect; vector task slots are estimated from memory usage",
+			mlog.String("key", item.Key), mlog.String("value", item.GetValue()))
+	}
 	s.registerMetricsRequest()
 	s.factory.Init(Params)
 	if err := s.initSession(); err != nil {
@@ -409,6 +419,7 @@ func (s *Server) initDataCoord() error {
 		s.allocator,
 		s.copySegmentMeta,
 	)
+	s.copySegmentChecker.(*copysegment.Checker).SnapshotSource = snapshotSource
 	mlog.Info(s.ctx, "init copy segment inspector and checker done")
 
 	// Initialize snapshot manager
@@ -427,7 +438,8 @@ func (s *Server) initDataCoord() error {
 	if err != nil {
 		return err
 	}
-	s.snapshotExportManager = snapshot.NewSnapshotExportManager(s.ctx, snapshotExportMeta, snapshotManager)
+	exportCluster, _ := s.cluster2.(session.SnapshotExportCluster)
+	s.snapshotExportManager = snapshot.NewSnapshotExportManager(s.ctx, snapshotExportMeta, snapshotManager, s.globalScheduler, exportCluster)
 	snapshotManager.ExportManager = s.snapshotExportManager
 	mlog.Info(s.ctx, "init snapshot manager done")
 
@@ -435,6 +447,9 @@ func (s *Server) initDataCoord() error {
 	s.ddl = newDDLCallbacks(s)
 
 	s.serverLoopCtx, s.serverLoopCancel = context.WithCancel(s.ctx)
+	if err := s.initTalonPrewarm(); err != nil {
+		return err
+	}
 
 	RegisterDDLCallbacks(s)
 	mlog.Info(s.ctx, "init datacoord done", mlog.FieldNodeID(paramtable.GetNodeID()), mlog.String("Address", s.address))
@@ -466,6 +481,11 @@ func (s *Server) startDataCoord() {
 	s.startServerLoop()
 	s.afterStart()
 	s.UpdateStateCode(commonpb.StateCode_Healthy)
+	// The first prewarm round reads the recovered metadata through a healthy
+	// DataCoord; starting it earlier could skip that round as not ready.
+	if s.talonPrewarmInspector != nil {
+		s.talonPrewarmInspector.Start()
+	}
 	sessionutil.SaveServerInfo(typeutil.MixCoordRole, s.session.GetServerID())
 }
 
@@ -662,13 +682,16 @@ func (s *Server) initSegmentManager() error {
 func (s *Server) initSession() error {
 	if s.icSession == nil {
 		s.icSession = sessionutil.NewSession(s.ctx)
-		s.icSession.Init(typeutil.IndexCoordRole, s.address, true)
+		if err := s.icSession.Init(typeutil.IndexCoordRole, s.address, true); err != nil {
+			return err
+		}
 		s.icSession.SetEnableActiveStandBy(s.enableActiveStandBy)
 	}
 	if s.session == nil {
 		s.session = sessionutil.NewSession(s.ctx)
-
-		s.session.Init(typeutil.DataCoordRole, s.address, true)
+		if err := s.session.Init(typeutil.DataCoordRole, s.address, true); err != nil {
+			return err
+		}
 		s.session.SetEnableActiveStandBy(s.enableActiveStandBy)
 	}
 	return nil
@@ -1125,6 +1148,11 @@ func (s *Server) initMixCoord() error {
 //
 //	stop message stream client and stop server loops
 func (s *Server) Stop() error {
+	// Init can create the client without reaching Start. Release it even when
+	// the state guard below skips the rest of component shutdown.
+	if s.talonPrewarmInspector != nil {
+		s.talonPrewarmInspector.Stop()
+	}
 	if !s.stateCode.CompareAndSwap(commonpb.StateCode_Healthy, commonpb.StateCode_Abnormal) {
 		return nil
 	}

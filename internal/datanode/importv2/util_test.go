@@ -44,6 +44,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -812,6 +813,86 @@ func Test_CheckStructArrayConsistency(t *testing.T) {
 		assert.Error(t, err)
 		assert.ErrorIs(t, err, merr.ErrImportFailed)
 		assert.Contains(t, err.Error(), "partial sub-field set")
+	})
+}
+
+// Test_CheckStructArrayConsistency_CompactVectorArray pins how a binlog import
+// counts the elements of an element-nullable vector sub-field: the payload
+// holds only the valid vectors, so the element count is the length of the
+// element validity, and the payload must hold exactly one vector per valid
+// element. A count taken from the payload length would disagree with the
+// dense scalar sibling whenever an element is null.
+func Test_CheckStructArrayConsistency_CompactVectorArray(t *testing.T) {
+	const (
+		dim      = 2
+		scalarID = int64(201)
+		vectorID = int64(202)
+	)
+	schema := &schemapb.CollectionSchema{
+		Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}},
+		StructArrayFields: []*schemapb.StructArrayFieldSchema{{
+			FieldID: 200, Name: "s",
+			Fields: []*schemapb.FieldSchema{
+				{
+					FieldID: scalarID, Name: typeutil.ConcatStructFieldName("s", "id"),
+					DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64,
+				},
+				{
+					FieldID: vectorID, Name: typeutil.ConcatStructFieldName("s", "emb"),
+					DataType: schemapb.DataType_ArrayOfVector, ElementType: schemapb.DataType_FloatVector,
+					ElementNullable: true,
+					TypeParams:      []*commonpb.KeyValuePair{{Key: common.DimKey, Value: fmt.Sprintf("%d", dim)}},
+				},
+			},
+		}},
+	}
+	compact := func(valid []bool, vectors int) *schemapb.VectorField {
+		row := &schemapb.VectorField{
+			Dim:  dim,
+			Data: &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: make([]float32, vectors*dim)}},
+		}
+		typeutil.SetVectorArrayElementValidData(row, valid)
+		return row
+	}
+	build := func(vectorRows ...*schemapb.VectorField) *storage.InsertData {
+		return &storage.InsertData{Data: map[int64]storage.FieldData{
+			scalarID: &storage.ArrayFieldData{
+				ElementType: schemapb.DataType_Int64,
+				Data: []*schemapb.ScalarField{
+					{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{1, 2, 3}}}},
+					{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{}}}},
+				},
+			},
+			vectorID: &storage.VectorArrayFieldData{
+				Dim: dim, ElementType: schemapb.DataType_FloatVector, ElementNullable: true,
+				Data: vectorRows,
+			},
+		}}
+	}
+
+	t.Run("null elements counted by validity", func(t *testing.T) {
+		// three elements, the middle one null: two vectors in the payload
+		data := build(compact([]bool{true, false, true}, 2), compact([]bool{}, 0))
+		require.NoError(t, CheckStructArrayConsistency(schema, data))
+	})
+
+	t.Run("all elements null", func(t *testing.T) {
+		data := build(compact([]bool{false, false, false}, 0), compact([]bool{}, 0))
+		require.NoError(t, CheckStructArrayConsistency(schema, data))
+	})
+
+	t.Run("payload does not match valid count", func(t *testing.T) {
+		data := build(compact([]bool{true, false, true}, 3), compact([]bool{}, 0))
+		err := CheckStructArrayConsistency(schema, data)
+		require.ErrorIs(t, err, merr.ErrImportSysFailed)
+		require.ErrorContains(t, err, "expected 2 valid vectors")
+	})
+
+	t.Run("element count differs from sibling", func(t *testing.T) {
+		data := build(compact([]bool{true, false}, 1), compact([]bool{}, 0))
+		err := CheckStructArrayConsistency(schema, data)
+		require.ErrorIs(t, err, merr.ErrImportFailed)
+		require.ErrorContains(t, err, "inconsistent element count at row 0")
 	})
 }
 
@@ -1883,7 +1964,7 @@ func Test_ImportFlowFillsMissingStructSubFields(t *testing.T) {
 			JobID: 1, TaskID: 2, CollectionID: 3, PartitionIDs: []int64{4}, Vchannels: []string{"ch-0"},
 			Schema:      schema,
 			ImportFiles: []*internalpb.ImportFile{{Paths: []string{"dummy.parquet"}}},
-		}, NewTaskManager(), nil).(*PreImportTask)
+		}, NewTaskManager(), nil, taskcommon.Resource{}).(*PreImportTask)
 		require.NoError(t, task.readFileStat(newElementNullMockReader(t, data), 0))
 		assert.Equal(t, 3, data.Data[enTextID].RowNum())
 		assert.Equal(t, 3, data.Data[enNestedID].RowNum())
@@ -1912,7 +1993,7 @@ func Test_ImportFlowFillsMissingStructSubFields(t *testing.T) {
 			RequestSegments: []*datapb.ImportRequestSegment{
 				{SegmentID: 14, PartitionID: 13, Vchannel: "v0"},
 			},
-		}, NewTaskManager(), syncMgr, nil).(*ImportTask)
+		}, NewTaskManager(), syncMgr, nil, taskcommon.Resource{}).(*ImportTask)
 		require.NoError(t, task.importFile(newElementNullMockReader(t, data), nil))
 		assert.Equal(t, 3, data.Data[enTextID].RowNum())
 		assert.Equal(t, 3, data.Data[enNestedID].RowNum())

@@ -16,9 +16,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
-#include <cstring>
 #include <iosfwd>
-#include <memory>
 #include <random>
 #include <string>
 #include <vector>
@@ -145,14 +143,10 @@ HashNGramWindow(const char** texts,
             auto token_stream = tokenizer->CreateTokenStream(
                 std::string(texts[text_idx], text_lengths[text_idx]));
 
-            auto* ts = token_stream.get();
-            using RustToken =
-                std::unique_ptr<const char, decltype(&free_rust_string)>;
-            std::vector<RustToken> tokens;
+            std::vector<std::string> tokens;
             tokens.reserve(128);
-            while (ts->advance()) {
-                tokens.push_back(
-                    RustToken(ts->get_token_no_copy(), free_rust_string));
+            while (token_stream->advance()) {
+                tokens.push_back(token_stream->get_token());
             }
 
             int32_t token_count = static_cast<int32_t>(tokens.size());
@@ -165,10 +159,9 @@ HashNGramWindow(const char** texts,
             if (token_count < shingle_size) {
                 shingle_buffer.clear();
                 for (int32_t i = 0; i < token_count; i++) {
-                    const char* token = tokens[i].get();
-                    size_t len = std::strlen(token);
+                    const auto& token = tokens[i];
                     shingle_buffer.insert(
-                        shingle_buffer.end(), token, token + len);
+                        shingle_buffer.end(), token.begin(), token.end());
                 }
                 all_base_hashes.push_back(
                     hash_func(shingle_buffer.data(), shingle_buffer.size()));
@@ -180,10 +173,9 @@ HashNGramWindow(const char** texts,
                 for (int32_t i = 0; i < num_shingles; i++) {
                     shingle_buffer.clear();
                     for (int32_t j = 0; j < shingle_size; j++) {
-                        const char* token = tokens[i + j].get();
-                        size_t len = std::strlen(token);
+                        const auto& token = tokens[i + j];
                         shingle_buffer.insert(
-                            shingle_buffer.end(), token, token + len);
+                            shingle_buffer.end(), token.begin(), token.end());
                     }
                     all_base_hashes.push_back(hash_func(shingle_buffer.data(),
                                                         shingle_buffer.size()));

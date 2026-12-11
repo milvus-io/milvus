@@ -279,6 +279,7 @@ func TestSearchTask_PostExecute(t *testing.T) {
 				Ids:        resultIDs,
 				Scores:     scores,
 				NumQueries: 1,
+				Topks:      []int64{int64(rows)},
 			}
 
 			qt := &SearchTask{
@@ -324,10 +325,18 @@ func TestSearchTask_PostExecute(t *testing.T) {
 				err = qt.PostExecute(ctx)
 				assert.NoError(t, err)
 				assert.Equal(t, kToken, qt.result.Results.SearchIteratorV2Results.Token)
+				bound, pkType, hasPK, pkBytes, elemIdx, ok := decodeSearchIterCursor(qt.result.Results.SearchIteratorV2Results.Cursor)
+				assert.True(t, ok)
+				assert.True(t, hasPK)
+				assert.Equal(t, schemapb.DataType_Int64, pkType)
+				assert.Equal(t, int64ToBigEndianBytes(int64(kRows-1)), pkBytes)
+				assert.Nil(t, elemIdx)
 				if metric.PositivelyRelated(metricType) {
 					assert.Equal(t, float32(1), qt.result.Results.SearchIteratorV2Results.LastBound)
+					assert.Equal(t, float32(1), bound)
 				} else {
 					assert.Equal(t, float32(kRows), qt.result.Results.SearchIteratorV2Results.LastBound)
+					assert.Equal(t, float32(kRows), bound)
 				}
 			}
 		})
@@ -339,10 +348,17 @@ func TestSearchTask_PostExecute(t *testing.T) {
 				err = qt.PostExecute(ctx)
 				assert.NoError(t, err)
 				assert.Equal(t, kToken, qt.result.Results.SearchIteratorV2Results.Token)
+				bound, _, hasPK, pkBytes, elemIdx, ok := decodeSearchIterCursor(qt.result.Results.SearchIteratorV2Results.Cursor)
+				assert.True(t, ok)
+				assert.False(t, hasPK)
+				assert.Nil(t, pkBytes)
+				assert.Nil(t, elemIdx)
 				if metric.PositivelyRelated(metricType) {
 					assert.Equal(t, float32(math.MaxFloat32), qt.result.Results.SearchIteratorV2Results.LastBound)
+					assert.Equal(t, float32(math.MaxFloat32), bound)
 				} else {
 					assert.Equal(t, float32(-math.MaxFloat32), qt.result.Results.SearchIteratorV2Results.LastBound)
+					assert.Equal(t, float32(-math.MaxFloat32), bound)
 				}
 			}
 		})
@@ -356,7 +372,13 @@ func TestSearchTask_PostExecute(t *testing.T) {
 				err = qt.PostExecute(ctx)
 				assert.NoError(t, err)
 				assert.Equal(t, kToken, qt.result.Results.SearchIteratorV2Results.Token)
+				bound, _, hasPK, pkBytes, elemIdx, ok := decodeSearchIterCursor(qt.result.Results.SearchIteratorV2Results.Cursor)
+				assert.True(t, ok)
+				assert.False(t, hasPK)
+				assert.Nil(t, pkBytes)
+				assert.Nil(t, elemIdx)
 				assert.Equal(t, kLastBound, qt.result.Results.SearchIteratorV2Results.LastBound)
+				assert.Equal(t, kLastBound, bound)
 			}
 		})
 	})
@@ -4922,6 +4944,48 @@ func (s *MaterializedViewTestSuite) TestHybridSearchPartitionKeyIsolationWithout
 	}
 }
 
+func (s *MaterializedViewTestSuite) TestHybridSearchPartitionScope() {
+	schema := ConstructCollectionSchemaWithPartitionKey(s.colName, s.fieldName2Types, testInt64Field, testVarCharField, false)
+	s.collectionInfo.Schema = mustNewSchemaInfo(schema)
+	s.collectionInfo.PartitionKeyIsolation = false
+	s.mockCache(mockTest(s.T(), (*metacache.MetaCache).GetPartitionsIndex, []string{"partition_1", "partition_2"}, nil))
+	s.mockCache(mockTest(s.T(), (*metacache.MetaCache).GetPartitions, map[string]int64{"partition_1": 1, "partition_2": 2}, nil))
+
+	for _, tc := range []struct {
+		name string
+		dsls []string
+		all  bool
+	}{
+		{"restricted", []string{testVarCharField + ` == "a"`, testVarCharField + ` == "b"`}, false},
+		{"unrestricted last", []string{testVarCharField + ` == "a"`, ""}, true},
+		{"unrestricted first", []string{"", testVarCharField + ` == "a"`}, true},
+		{"all unrestricted", []string{"", ""}, true},
+		{"other field filter", []string{testVarCharField + ` == "a"`, testInt64Field + " > 0"}, true},
+	} {
+		s.Run(tc.name, func() {
+			task := s.getHybridSearchTask("")
+			for i, dsl := range tc.dsls {
+				task.request.SubReqs[i].Dsl = dsl
+			}
+			s.Require().NoError(task.PreExecute(s.ctx))
+			var union []int64
+			for i, sub := range task.SubReqs {
+				if tc.dsls[i] == "" || tc.dsls[i] == testInt64Field+" > 0" {
+					s.Empty(sub.PartitionIDs)
+				} else {
+					s.NotEmpty(sub.PartitionIDs)
+					union = append(union, sub.PartitionIDs...)
+				}
+			}
+			if tc.all {
+				s.Empty(task.PartitionIDs, "an unrestricted sub-search must pin all partitions")
+			} else {
+				s.ElementsMatch(lo.Uniq(union), task.PartitionIDs)
+			}
+		})
+	}
+}
+
 func (s *MaterializedViewTestSuite) TestMvEnabledPartitionKeyOnVarCharWithIsolationInvalidOr() {
 	schema := ConstructCollectionSchemaWithPartitionKey(s.colName, s.fieldName2Types, testInt64Field, testVarCharField, false)
 	schemaInfo := mustNewSchemaInfo(schema)
@@ -5889,6 +5953,19 @@ func TestSearchTask_AddHighlightTask(t *testing.T) {
 	placeholderBytes, err := proto.Marshal(placeholder)
 	require.NoError(t, err)
 
+	t.Run("ignore dormant analyzer selector for scalar highlighting", func(t *testing.T) {
+		scalar := proto.Clone(schema).(*schemapb.CollectionSchema)
+		scalar.Functions = nil
+		scalar.Fields[0].TypeParams = []*commonpb.KeyValuePair{
+			{Key: common.EnableAnalyzerKey, Value: "true"},
+			{Key: common.EnableMatchKey, Value: "true"},
+			{Key: "multi_analyzer_params", Value: "{}"},
+		}
+		id, err := mustNewSchemaInfo(scalar).GetMultiAnalyzerNameFieldID(100)
+		require.NoError(t, err)
+		require.Zero(t, id)
+	})
+
 	t.Run("lexical highlight success", func(t *testing.T) {
 		task := &SearchTask{
 			schema: info,
@@ -5972,10 +6049,15 @@ func TestSearchTask_AddHighlightTask(t *testing.T) {
 			Name:       "analyzer",
 			DataType:   schemapb.DataType_VarChar,
 			TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "256"}},
+		}, &schemapb.FieldSchema{
+			FieldID: 103, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true,
 		})
 
 		task := &SearchTask{
-			schema: mustNewSchemaInfo(multiAnalyzerSchema),
+			schema:                 mustNewSchemaInfo(multiAnalyzerSchema),
+			request:                &milvuspb.SearchRequest{},
+			SearchRequest:          &internalpb.SearchRequest{Base: &commonpb.MsgBase{}},
+			translatedOutputFields: []string{"id"},
 		}
 
 		highlighter := &commonpb.Highlighter{
@@ -5994,6 +6076,10 @@ func TestSearchTask_AddHighlightTask(t *testing.T) {
 		assert.Equal(t, []string{"extra query"}, h.tasks[100].Texts)
 		assert.Equal(t, []string{"default"}, h.tasks[100].AnalyzerNames)
 		assert.ElementsMatch(t, []int64{100, 102}, h.RequiredFieldIDs())
+		op, err := newRequeryOperator(task, nil)
+		require.NoError(t, err)
+		assert.ElementsMatch(t, []string{"id", "text_field", "analyzer"}, op.(*requeryOperator).outputFieldNames)
+		assert.Equal(t, []string{"id"}, task.translatedOutputFields)
 	})
 
 	t.Run("Lexical highlight with custom tags", func(t *testing.T) {
@@ -6479,14 +6565,45 @@ func TestSearchTask_InitSearchRequestWithHighlighter(t *testing.T) {
 		EnableDynamicField: true,
 		Fields: []*schemapb.FieldSchema{
 			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
-			{FieldID: 101, Name: "title", DataType: schemapb.DataType_VarChar},
-			{FieldID: 102, Name: "content", DataType: schemapb.DataType_Text},
+			{FieldID: 101, Name: "title", DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{{Key: common.EnableAnalyzerKey, Value: "true"}}},
+			{FieldID: 102, Name: "content", DataType: schemapb.DataType_Text, TypeParams: []*commonpb.KeyValuePair{{Key: common.EnableAnalyzerKey, Value: "true"}}},
 			{FieldID: 103, Name: "$meta", DataType: schemapb.DataType_JSON, IsDynamic: true},
 			{FieldID: 104, Name: "embedding", DataType: schemapb.DataType_FloatVector, TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "128"}}},
+			{FieldID: 107, Name: "plain", DataType: schemapb.DataType_VarChar},
 		},
+		StructArrayFields: []*schemapb.StructArrayFieldSchema{{
+			FieldID: 105, Name: "reviews",
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 106, Name: "reviews[body]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_VarChar},
+			},
+		}},
 	}
 
 	schemaInfo := mustNewSchemaInfo(schema)
+
+	t.Run("validates lexical highlight fields before search", func(t *testing.T) {
+		planHighlight := func(field string) error {
+			task := &SearchTask{schema: schemaInfo}
+			highlighter := &commonpb.Highlighter{
+				Type: commonpb.HighlightType_Lexical,
+				Params: []*commonpb.KeyValuePair{
+					{Key: HighlightQueryKey, Value: fmt.Sprintf(`[{"type":"TextMatch","field":%q,"text":"harbor"}]`, field)},
+				},
+			}
+			return task.addHighlightTask(highlighter, metric.L2, 104, nil, "")
+		}
+		require.NoError(t, planHighlight("title"))
+		require.NoError(t, planHighlight("content"))
+		err := planHighlight("plain")
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, "analyzer is not enabled for highlight field plain")
+		for _, field := range []string{"pk", "reviews[body]"} {
+			err := planHighlight(field)
+			require.Equal(t, int32(1100), merr.Status(err).GetCode(), field)
+			require.ErrorContains(t, err, "requires a VarChar or Text field")
+			require.ErrorContains(t, err, field)
+		}
+	})
 
 	t.Run("highlighter adds RequiredFieldIDs to OutputFieldsId", func(t *testing.T) {
 		task := &SearchTask{

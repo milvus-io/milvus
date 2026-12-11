@@ -15,20 +15,50 @@ import (
 	"fmt"
 	"path"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/apache/arrow/go/v17/arrow/memory"
 	"github.com/bytedance/mockey"
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/semaphore"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storagecommon"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
+
+func TestLoonCommitRetryClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		code      int32
+		retryable bool
+	}{
+		{name: "logical error", code: 4, retryable: true},
+		{name: "access denied", code: 105, retryable: true},
+		{name: "transaction retries exhausted", code: 111, retryable: true},
+		{name: "transaction resolution failed", code: 112},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ffiErr := merr.Wrapf(ErrLoonPermanent, "FFI operation failed (code=%d)", tc.code)
+			commitErr := markLoonCommitRetryable(tc.code, ffiErr)
+			require.EqualError(t, commitErr, ffiErr.Error())
+
+			err := merr.WrapErrStorage(commitErr, "commit manifest commit")
+			require.ErrorIs(t, err, ErrLoonPermanent)
+			require.Equal(t, tc.retryable, errors.Is(err, ErrLoonCommitRetryable))
+		})
+	}
+}
 
 // manifestTestStorageConfig returns a storage config wired to a per-test
 // temp dir for use with CommitManifestUpdates / FFIPackedWriter.
@@ -229,7 +259,7 @@ func TestColumnGroupEntriesFromCValidatesNativeArrays(t *testing.T) {
 
 func TestRefreshMilvusTableManifestErrorsReturnEmptyResult(t *testing.T) {
 	oldManifest := MarshalManifestPath("files/refresh_errors/seg1", 1)
-	for _, stage := range []string{"invalid path", "canceled", "columns", "stats", "transaction"} {
+	for _, stage := range []string{"invalid path", "canceled", "stats", "transaction"} {
 		t.Run(stage, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -241,14 +271,8 @@ func TestRefreshMilvusTableManifestErrorsReturnEmptyResult(t *testing.T) {
 				cancel()
 			}
 			failure := merr.WrapErrStorageMsg("injected %s failure", stage)
-			var columns []string
-			if stage == "columns" {
-				columns = []string{"101"}
-				patch := mockey.Mock(readManifestColumnGroupEntries).Return(nil, failure).Build()
-				defer patch.UnPatch()
-			}
 			readPatch := mockey.Mock(GetManifestStats).
-				To(func(_ string, _ *indexpb.StorageConfig) (map[string]ManifestStat, error) {
+				To(func(_ string, _ *indexpb.StorageConfig, _ ...uint32) (map[string]ManifestStat, error) {
 					if stage == "stats" {
 						return nil, failure
 					}
@@ -264,7 +288,7 @@ func TestRefreshMilvusTableManifestErrorsReturnEmptyResult(t *testing.T) {
 					return "", failure
 				}).Build()
 			defer commitPatch.UnPatch()
-			result, err := RefreshMilvusTableManifest(ctx, manifest, nil, nil, nil, ExternalSpecContext{}, columns, nil)
+			result, err := RefreshMilvusTableManifest(ctx, manifest, nil, nil, nil, ExternalSpecContext{}, nil)
 			switch stage {
 			case "invalid path":
 				require.ErrorIs(t, err, merr.ErrDataIntegrity)
@@ -317,7 +341,7 @@ func TestRefreshMilvusTableManifestSingleCommit(t *testing.T) {
 				// refresh. Fail any read other than the old, retained snapshot.
 				reads := 0
 				readPatch := mockey.Mock(GetManifestStats).
-					To(func(manifest string, _ *indexpb.StorageConfig) (map[string]ManifestStat, error) {
+					To(func(manifest string, _ *indexpb.StorageConfig, _ ...uint32) (map[string]ManifestStat, error) {
 						reads++
 						require.Equal(t, oldManifest, manifest)
 						if manifest != oldManifest {
@@ -329,7 +353,7 @@ func TestRefreshMilvusTableManifestSingleCommit(t *testing.T) {
 				newDelta := path.Join(base, "_delta/new")
 				result, err := RefreshMilvusTableManifest(context.Background(), oldManifest, []string{"pk", "ts"},
 					[]Fragment{{FilePath: source, EndRow: 1, RowCount: 1}}, cfg,
-					ExternalSpecContext{MilvusTablePKMode: mode}, nil, []DeltaLogEntry{{Path: newDelta, NumEntries: 3}})
+					ExternalSpecContext{MilvusTablePKMode: mode}, []DeltaLogEntry{{Path: newDelta, NumEntries: 3}})
 				require.NoError(t, err)
 				require.Equal(t, 1, reads)
 				readPatch.UnPatch()
@@ -367,8 +391,7 @@ func TestRefreshMilvusTableManifestSingleCommit(t *testing.T) {
 				groups, err := readManifestColumnGroupEntries(result.ManifestPath, cfg, []string{"pk", "ts"})
 				require.NoError(t, err)
 				require.Equal(t, source, groups[0].Files[0].Properties[milvusTableSourceManifestPathProperty])
-				// Read the physical Avro object, not the logical JSON manifest handle.
-				_, err = ReadFile(cfg, fmt.Sprintf("%s/_metadata/manifest-%d.avro", base, oldVersion))
+				_, err = ReadFile(cfg, storagev2.ManifestObjectPath(base, oldVersion))
 				require.NoError(t, err, "old published manifest must stay readable")
 			})
 		}
@@ -414,21 +437,21 @@ func TestRefreshMilvusTableManifestPreparationFailureDoesNotCommit(t *testing.T)
 				stats, err := GetManifestStats(oldManifest, cfg)
 				require.NoError(t, err)
 				readPatch := mockey.Mock(GetManifestStats).
-					To(func(_ string, _ *indexpb.StorageConfig) (map[string]ManifestStat, error) {
+					To(func(_ string, _ *indexpb.StorageConfig, _ ...uint32) (map[string]ManifestStat, error) {
 						cancel()
 						return stats, nil
 					}).Build()
 				defer readPatch.UnPatch()
 			}
 			result, err := RefreshMilvusTableManifest(ctx, oldManifest, []string{"pk", "ts"},
-				[]Fragment{{FilePath: source, EndRow: 1, RowCount: 1}}, cfg, ExternalSpecContext{}, nil, nil)
+				[]Fragment{{FilePath: source, EndRow: 1, RowCount: 1}}, cfg, ExternalSpecContext{}, nil)
 			require.Error(t, err)
 			require.Equal(t, MilvusTableRefreshResult{}, result)
 			_, oldVersion, err := UnmarshalManifestPath(oldManifest)
 			require.NoError(t, err)
-			_, err = ReadFile(cfg, fmt.Sprintf("%s/_metadata/manifest-%d.avro", base, oldVersion+1))
+			_, err = ReadFile(cfg, storagev2.ManifestObjectPath(base, oldVersion+1))
 			require.Error(t, err, "source preparation/cancellation must not write an intermediate manifest")
-			_, err = ReadFile(cfg, fmt.Sprintf("%s/_metadata/manifest-%d.avro", base, oldVersion))
+			_, err = ReadFile(cfg, storagev2.ManifestObjectPath(base, oldVersion))
 			require.NoError(t, err)
 		})
 	}
@@ -574,6 +597,14 @@ func TestCommitManifestUpdates_AllSections(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(1), version,
 		"inserts + delta + stats together must bump version exactly once")
+	inventory, err := ReadManifestFiles(context.Background(), got, cfg)
+	require.NoError(t, err)
+	require.NotEmpty(t, inventory.ColumnFiles)
+	require.Equal(t, []string{deltaPath}, inventory.DeltaFiles)
+	require.Equal(t, []string{statPath}, inventory.StatsFiles)
+	manifestFile, err := ManifestFilePath(got)
+	require.NoError(t, err)
+	require.Equal(t, manifestFile, inventory.ManifestFile)
 }
 
 // TestCommitManifestUpdates_AddNewColumnGroups exercises the
@@ -727,4 +758,391 @@ func TestFFIPackedWriter_DoubleCloseRejected(t *testing.T) {
 	_, err = w.Close()
 	require.Error(t, err, "second Close must return an error")
 	require.Contains(t, err.Error(), "already closed")
+}
+
+// TestCommitManifestUpdates_DropColumns exercises the loon_transaction_drop_column
+// branch of applyManifestUpdates: a column dropped from a manifest is removed
+// from the resulting field set, and a replace (drop + re-add of the same
+// column in one transaction) keeps the column while advancing one revision.
+func TestCommitManifestUpdates_DropColumns(t *testing.T) {
+	cfg := manifestTestStorageConfig(t)
+	basePath := path.Join(cfg.RootPath, "commit_drop_columns/seg1")
+
+	// Seed a manifest with two single-field column groups (100 and 101).
+	schema := arrow.NewSchema([]arrow.Field{
+		{
+			Name: "100", Type: arrow.PrimitiveTypes.Int64, Nullable: true,
+			Metadata: arrow.NewMetadata([]string{ArrowFieldIdMetadataKey}, []string{"100"}),
+		},
+		{
+			Name: "101", Type: arrow.PrimitiveTypes.Int64, Nullable: true,
+			Metadata: arrow.NewMetadata([]string{ArrowFieldIdMetadataKey}, []string{"101"}),
+		},
+	}, nil)
+	columnGroups := []storagecommon.ColumnGroup{
+		{Columns: []int{0}, Fields: []int64{100}, GroupID: 100},
+		{Columns: []int{1}, Fields: []int64{101}, GroupID: 101},
+	}
+	w, err := NewFFIPackedWriter(basePath, schema, columnGroups, cfg, nil)
+	require.NoError(t, err)
+	w.AsNewColumnGroups()
+	b := array.NewRecordBuilder(memory.DefaultAllocator, schema)
+	defer b.Release()
+	b.Field(0).(*array.Int64Builder).Append(int64(1))
+	b.Field(1).(*array.Int64Builder).Append(int64(2))
+	rec := b.NewRecord()
+	defer rec.Release()
+	require.NoError(t, w.WriteRecordBatch(rec))
+	out, err := w.Close()
+	require.NoError(t, err)
+	defer out.Destroy()
+	base, err := CommitManifestUpdates(basePath, ManifestEarliest, cfg, &ManifestUpdates{NewFiles: out})
+	require.NoError(t, err)
+	fields, err := GetManifestFieldIDs(base, cfg)
+	require.NoError(t, err)
+	require.Contains(t, fields, int64(100))
+	require.Contains(t, fields, int64(101))
+
+	// Replace: drop field 100 and re-register it in one transaction (the
+	// backfill "replace" shape) -> both fields survive, version advances once.
+	replaced, err := CommitManifestUpdates(basePath, 1, cfg, &ManifestUpdates{
+		DropColumns: []string{"100"},
+		ColumnGroups: []ColumnGroupEntry{{
+			Columns: []string{"100"},
+			Format:  "parquet",
+			Files: []ColumnGroupFileEntry{{
+				Path:       path.Join(basePath, "_data", "replacement.parquet"),
+				StartIndex: 0,
+				EndIndex:   1,
+			}},
+		}},
+	})
+	require.NoError(t, err)
+	_, version, err := UnmarshalManifestPath(replaced)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), version)
+	fields, err = GetManifestFieldIDs(replaced, cfg)
+	require.NoError(t, err)
+	require.Contains(t, fields, int64(100))
+	require.Contains(t, fields, int64(101))
+
+	// Drop: removing a column from the latest revision retracts it from the
+	// field set.
+	dropped, err := CommitManifestUpdates(basePath, 2, cfg, &ManifestUpdates{
+		DropColumns: []string{"100"},
+	})
+	require.NoError(t, err)
+	_, version, err = UnmarshalManifestPath(dropped)
+	require.NoError(t, err)
+	require.Equal(t, int64(3), version)
+	fields, err = GetManifestFieldIDs(dropped, cfg)
+	require.NoError(t, err)
+	require.NotContains(t, fields, int64(100))
+	require.Contains(t, fields, int64(101))
+}
+
+func TestCommitManifestUpdates_DropColumns_AbsentColumn(t *testing.T) {
+	cfg := manifestTestStorageConfig(t)
+	basePath := path.Join(cfg.RootPath, "commit_drop_columns_extra/seg1")
+
+	// Seed a manifest with a single column group (100).
+	schema := arrow.NewSchema([]arrow.Field{
+		{
+			Name: "100", Type: arrow.PrimitiveTypes.Int64, Nullable: true,
+			Metadata: arrow.NewMetadata([]string{ArrowFieldIdMetadataKey}, []string{"100"}),
+		},
+	}, nil)
+	columnGroups := []storagecommon.ColumnGroup{
+		{Columns: []int{0}, Fields: []int64{100}, GroupID: 100},
+	}
+	w, err := NewFFIPackedWriter(basePath, schema, columnGroups, cfg, nil)
+	require.NoError(t, err)
+	w.AsNewColumnGroups()
+	b := array.NewRecordBuilder(memory.DefaultAllocator, schema)
+	defer b.Release()
+	b.Field(0).(*array.Int64Builder).Append(int64(1))
+	rec := b.NewRecord()
+	defer rec.Release()
+	require.NoError(t, w.WriteRecordBatch(rec))
+	out, err := w.Close()
+	require.NoError(t, err)
+	defer out.Destroy()
+
+	base, err := CommitManifestUpdates(basePath, ManifestEarliest, cfg, &ManifestUpdates{NewFiles: out})
+	require.NoError(t, err)
+	_ = base
+
+	// Dropping an absent column alongside real work is tolerated (no-op drop);
+	// the real work here is registering a brand-new column group 102.
+	got, err := CommitManifestUpdates(basePath, 1, cfg, &ManifestUpdates{
+		DropColumns: []string{"999"},
+		ColumnGroups: []ColumnGroupEntry{{
+			Columns: []string{"102"},
+			Format:  "parquet",
+			Files: []ColumnGroupFileEntry{{
+				Path:       "_data/102_new.parquet",
+				StartIndex: 0,
+				EndIndex:   1,
+			}},
+		}},
+	})
+	require.NoError(t, err)
+	fields, err := GetManifestFieldIDs(got, cfg)
+	require.NoError(t, err)
+	require.Contains(t, fields, int64(100))
+	require.Contains(t, fields, int64(102))
+}
+
+// TestReadManifestColumnGroups round-trips column-group descriptors through the
+// real manifest FFI: a group written with absolute <base>/_data/<file> paths
+// must read back with those absolute paths, so pre-commit descriptor
+// comparison (backfill delta replay detection) can match op files exactly.
+func TestReadManifestColumnGroups(t *testing.T) {
+	cfg := manifestTestStorageConfig(t)
+	basePath := path.Join(cfg.RootPath, "read_column_groups/seg1")
+	dataPath := path.Join(basePath, "_data", "100_a.parquet")
+
+	committed, err := CommitManifestUpdates(basePath, ManifestEarliest, cfg, &ManifestUpdates{
+		ColumnGroups: []ColumnGroupEntry{{
+			Columns: []string{"100"},
+			Format:  "parquet",
+			Files:   []ColumnGroupFileEntry{{Path: dataPath, StartIndex: 0, EndIndex: 5}},
+		}},
+	})
+	require.NoError(t, err)
+
+	groups, err := ReadManifestColumnGroups(committed, cfg)
+	require.NoError(t, err)
+	require.Len(t, groups, 1)
+	require.Equal(t, []string{"100"}, groups[0].Columns)
+	require.Equal(t, "parquet", groups[0].Format)
+	require.Len(t, groups[0].Files, 1)
+	require.Equal(t, dataPath, groups[0].Files[0].Path)
+	require.Equal(t, int64(0), groups[0].Files[0].StartIndex)
+	require.Equal(t, int64(5), groups[0].Files[0].EndIndex)
+}
+
+func TestReadManifestFilesPinnedRevision(t *testing.T) {
+	cfg := manifestTestStorageConfig(t)
+	base := path.Join(cfg.RootPath, "insert_log/1/2/3")
+	firstStat := path.Join(base, "_stats/text/first")
+	first, err := CommitManifestUpdates(base, 0, cfg, &ManifestUpdates{
+		Stats: []StatEntry{{Key: "text.101", Files: []string{firstStat}}},
+	})
+	require.NoError(t, err)
+	_, version, err := UnmarshalManifestPath(first)
+	require.NoError(t, err)
+	_, err = CommitManifestUpdates(base, version, cfg, &ManifestUpdates{
+		Stats: []StatEntry{{Key: "text.101", Files: []string{path.Join(base, "_stats/text/second")}}},
+	})
+	require.NoError(t, err)
+	files, err := ReadManifestFiles(context.Background(), first, cfg)
+	require.NoError(t, err)
+	require.Equal(t, []string{firstStat}, files.StatsFiles)
+	for _, descriptor := range []string{"invalid", MarshalManifestPath("", 1), MarshalManifestPath(base, ManifestLatest), MarshalManifestPath(base, 999)} {
+		_, err := ReadManifestFiles(context.Background(), descriptor, cfg)
+		require.Error(t, err)
+	}
+	corruptPath, err := ManifestFilePath(MarshalManifestPath(base, 99))
+	require.NoError(t, err)
+	require.NoError(t, WriteFile(cfg, corruptPath, []byte("invalid avro")))
+	_, err = ReadManifestFiles(context.Background(), MarshalManifestPath(base, 99), cfg)
+	require.Error(t, err)
+	empty, err := ReadManifestFiles(context.Background(), MarshalManifestPath(base, ManifestEarliest), cfg)
+	require.NoError(t, err)
+	require.Empty(t, empty.ManifestFile)
+	require.Empty(t, empty.ColumnFiles)
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = ReadManifestFiles(canceledCtx, first, cfg)
+	require.ErrorIs(t, err, context.Canceled)
+
+	origLimit := manifestFFI
+	saturated := &manifestFFILimit{slots: semaphore.NewWeighted(1)}
+	saturated.once.Do(func() {})
+	require.NoError(t, saturated.acquire(context.Background()))
+	manifestFFI = saturated
+	defer func() {
+		manifestFFI = origLimit
+		saturated.release()
+	}()
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer waitCancel()
+	_, err = ReadManifestFiles(waitCtx, first, cfg)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
+func TestExternalStructManifestBindings(t *testing.T) {
+	cfg := manifestTestStorageConfig(t)
+	schema := &schemapb.CollectionSchema{ExternalSpec: `{"format":"parquet"}`, StructArrayFields: []*schemapb.StructArrayFieldSchema{{
+		Name: "items", ExternalField: "source", Fields: []*schemapb.FieldSchema{{FieldID: 101, ExternalField: "source[a]"}},
+	}}}
+	first := BuildExternalStructBindings(schema)
+	require.Equal(t, map[string]string{"101": "source[a]"}, first)
+	fragments := []Fragment{{FilePath: path.Join(cfg.RootPath, "input"), StartRow: 0, EndRow: 5, RowCount: 5}}
+	ctx := context.Background()
+	initial, err := CreateSegmentManifestWithBasePathAndExtfs(ctx, path.Join(cfg.RootPath, "segment"), "parquet", []string{"source"}, fragments, cfg, ExternalSpecContext{StructBindings: first})
+	require.NoError(t, err)
+	assertRevision := func(manifest string, version int64, bindings map[string]string) {
+		t.Helper()
+		_, actual, err := UnmarshalManifestPath(manifest)
+		require.NoError(t, err)
+		require.Equal(t, version, actual)
+		stats, err := GetManifestStats(manifest, cfg)
+		require.NoError(t, err)
+		stat := stats[ExternalStructBindingsStatKey]
+		require.Empty(t, stat.Paths)
+		require.Equal(t, bindings, stat.Metadata)
+		size, err := StatsBinlogSizeFromManifest(manifest, cfg)
+		require.NoError(t, err)
+		require.Zero(t, size)
+	}
+	assertRevision(initial, 1, first)
+	schema.StructArrayFields[0].Fields = append(schema.StructArrayFields[0].Fields, &schemapb.FieldSchema{FieldID: 102, ExternalField: "source[b]"})
+	both := BuildExternalStructBindings(schema)
+	for _, expected := range []map[string]string{both, {"101": "other[a]"}} {
+		_, missing, err := ManifestMissingColumnsAndStructBindings(ctx, initial, cfg, nil, expected, false)
+		require.NoError(t, err)
+		require.True(t, missing)
+	}
+	// Legacy manifest (no external.struct_bindings stat): original children are
+	// already bound; only an added child triggers binding refresh.
+	legacy, err := CreateManifestForSegment(path.Join(cfg.RootPath, "legacy"), []string{"source"}, "parquet", fragments, cfg)
+	require.NoError(t, err)
+	_, missing, err := ManifestMissingColumnsAndStructBindings(ctx, legacy, cfg, nil, first, false)
+	require.NoError(t, err)
+	require.False(t, missing)
+	_, missing, err = ManifestMissingColumnsAndStructBindings(ctx, legacy, cfg, nil, both, true)
+	require.NoError(t, err)
+	require.True(t, missing)
+	require.False(t, HasAddedExternalStructSubField(schema))
+	schema.StructArrayFields[0].Fields[1].TypeParams = []*commonpb.KeyValuePair{{Key: common.StructSubFieldAddedKey, Value: "true"}}
+	require.True(t, HasAddedExternalStructSubField(schema))
+	next, err := PatchExternalSegmentManifest(ctx, initial, "parquet", nil, nil, both, cfg)
+	require.NoError(t, err)
+	assertRevision(next, 2, both)
+	assertRevision(initial, 1, first)
+	_, missing, err = ManifestMissingColumnsAndStructBindings(ctx, next, cfg, nil, both, true)
+	require.NoError(t, err)
+	require.False(t, missing)
+	noop, err := PatchExternalSegmentManifest(ctx, next, "parquet", nil, nil, nil, cfg)
+	require.NoError(t, err)
+	require.Equal(t, next, noop)
+	all := map[string]string{"101": "source[a]", "102": "source[b]", "103": "other[c]"}
+	combined, err := PatchExternalSegmentManifest(ctx, next, "parquet", []string{"source", "other"}, fragments, all, cfg)
+	require.NoError(t, err)
+	assertRevision(combined, 3, all)
+	missingColumns, err := ManifestMissingColumns(combined, cfg, []string{"source", "other"})
+	require.NoError(t, err)
+	require.Empty(t, missingColumns)
+	missingColumns, err = ManifestMissingColumns(next, cfg, []string{"other"})
+	require.NoError(t, err)
+	require.Equal(t, []string{"other"}, missingColumns)
+	missingColumns, missingBindings, err := ManifestMissingColumnsAndStructBindings(ctx, next, cfg, []string{"source", "other"}, all, true)
+	require.NoError(t, err)
+	require.Equal(t, []string{"other"}, missingColumns)
+	require.True(t, missingBindings)
+	missingColumns, missingBindings, err = ManifestMissingColumnsAndStructBindings(ctx, combined, cfg, []string{"source", "other"}, all, true)
+	require.NoError(t, err)
+	require.Empty(t, missingColumns)
+	require.False(t, missingBindings)
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	_, _, err = ManifestMissingColumnsAndStructBindings(canceledCtx, next, cfg, []string{"source"}, all, true)
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, errors.Is(err, merr.ErrStorage))
+	_, err = createManifestForSegment(canceledCtx, path.Join(cfg.RootPath, "canceled"), []string{"source"}, "parquet", fragments, cfg, first)
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, errors.Is(err, merr.ErrStorage))
+	_, err = PatchExternalSegmentManifest(canceledCtx, next, "parquet", nil, nil, all, cfg)
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, errors.Is(err, merr.ErrStorage))
+	schema.ExternalSpec = `{"format":"milvus-table"}`
+	require.False(t, HasAddedExternalStructSubField(schema))
+	require.Nil(t, BuildExternalStructBindings(schema))
+	require.Nil(t, BuildExternalStructBindings(nil))
+	require.Nil(t, BuildExternalStructBindings(&schemapb.CollectionSchema{}))
+}
+
+func TestCreateManifestExternalBindingErrorCode(t *testing.T) {
+	cfg := manifestTestStorageConfig(t)
+	patch := mockey.Mock(UpdateTransactionStat).Return(ErrLoonPermanent).Build()
+	defer patch.UnPatch()
+	got, err := createManifestForSegment(t.Context(), path.Join(cfg.RootPath, "segment"), []string{"source"}, "parquet",
+		[]Fragment{{FilePath: path.Join(cfg.RootPath, "input"), EndRow: 1, RowCount: 1}}, cfg, map[string]string{"101": "source[a]"})
+	require.Empty(t, got)
+	require.ErrorIs(t, err, ErrLoonPermanent)
+	require.ErrorIs(t, err, merr.ErrStorage)
+	require.Equal(t, merr.Code(merr.ErrStorage), merr.Code(err))
+}
+
+func TestExternalPatchPreservesBaseAndSupersedesOrphans(t *testing.T) {
+	cfg := manifestTestStorageConfig(t)
+	for _, tc := range []struct {
+		name    string
+		updates ManifestUpdates
+	}{
+		{name: "delta", updates: ManifestUpdates{DeltaLogs: []DeltaLogEntry{{Path: "_delta/1", NumEntries: 1}}}},
+		{name: "stat", updates: ManifestUpdates{Stats: []StatEntry{{Key: "text.101", Metadata: map[string]string{"count": "7"}}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := t.TempDir()
+			fragments := []Fragment{{FilePath: path.Join(base, "input"), EndRow: 1, RowCount: 1}}
+			initial, err := CreateManifestForSegment(base, []string{"vec"}, "parquet", fragments, cfg)
+			require.NoError(t, err)
+			// An unpublished orphan revision on storage (e.g. an abandoned delta or stat commit)
+			// must NOT block patching from the catalog-authoritative initial base.
+			published, err := CommitManifestUpdates(base, 1, cfg, &tc.updates)
+			require.NoError(t, err)
+			bindings := map[string]string{"101": "vec[a]", "102": "vec[b]"}
+			fromInitial, err := PatchExternalSegmentManifest(t.Context(), initial, "parquet", nil, nil, bindings, cfg)
+			require.NoError(t, err)
+			_, ver, err := UnmarshalManifestPath(fromInitial)
+			require.NoError(t, err)
+			require.EqualValues(t, 3, ver)
+			stats, err := GetManifestStats(fromInitial, cfg)
+			require.NoError(t, err)
+			require.Equal(t, bindings, stats[ExternalStructBindingsStatKey].Metadata)
+
+			// Patching from the published revision preserves its deltas/stats.
+			next, err := PatchExternalSegmentManifest(t.Context(), published, "parquet", nil, nil, bindings, cfg)
+			require.NoError(t, err)
+			before, err := ReadManifestFiles(t.Context(), published, cfg)
+			require.NoError(t, err)
+			after, err := ReadManifestFiles(t.Context(), next, cfg)
+			require.NoError(t, err)
+			require.Equal(t, before.DeltaFiles, after.DeltaFiles)
+			stats, err = GetManifestStats(next, cfg)
+			require.NoError(t, err)
+			require.Equal(t, bindings, stats[ExternalStructBindingsStatKey].Metadata)
+			for _, stat := range tc.updates.Stats {
+				require.Equal(t, stat.Metadata, stats[stat.Key].Metadata)
+			}
+		})
+	}
+}
+
+func TestExternalPatchRetriesOrphanedColumns(t *testing.T) {
+	cfg := manifestTestStorageConfig(t)
+	base := path.Join(cfg.RootPath, "seg")
+	fragments := []Fragment{{FilePath: path.Join(cfg.RootPath, "input"), EndRow: 1, RowCount: 1}}
+	initial, err := CreateManifestForSegment(base, []string{"source"}, "parquet", fragments, cfg)
+	require.NoError(t, err)
+	// A failed sample of a newly added physical column left v2 on disk.
+	_, err = PatchExternalSegmentManifest(t.Context(), initial, "parquet", []string{"bad"}, fragments,
+		map[string]string{"103": "bad[c]"}, cfg)
+	require.NoError(t, err)
+	bindings := map[string]string{"101": "source[a]", "102": "source[b]"}
+	next, err := PatchExternalSegmentManifest(t.Context(), initial, "parquet", []string{"good"}, fragments, bindings, cfg)
+	require.NoError(t, err)
+	_, version, err := UnmarshalManifestPath(next)
+	require.NoError(t, err)
+	require.EqualValues(t, 3, version)
+	missing, err := ManifestMissingColumns(next, cfg, []string{"source", "bad", "good"})
+	require.NoError(t, err)
+	require.Equal(t, []string{"bad"}, missing)
+	stats, err := GetManifestStats(next, cfg)
+	require.NoError(t, err)
+	require.Equal(t, bindings, stats[ExternalStructBindingsStatKey].Metadata)
 }

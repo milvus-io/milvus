@@ -190,7 +190,8 @@ type sealedBm25Stats struct {
 	fieldList []int64 // bm25 field list
 	diskSize  int64   // total disk size of local files
 
-	// version changes whenever activation or the field list changes.
+	// version changes whenever what the segment contributes to current changes:
+	// activation and its field list. Written with the struct lock held.
 	version uint64
 }
 
@@ -289,7 +290,18 @@ func (s *sealedBm25Stats) FetchStats() (map[int64]*storage.BM25Stats, error) {
 	return s.fetchFieldsLocked(s.fieldList)
 }
 
-// fetchFieldsLocked reads the given fields while the caller holds the entry lock.
+// fetchSnapshot reads the stats together with the version and field list they belong to.
+func (s *sealedBm25Stats) fetchSnapshot() (bm25Stats, uint64, []int64, error) {
+	s.RLock()
+	defer s.RUnlock()
+	stats, err := s.fetchFieldsLocked(s.fieldList)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	return stats, s.version, slices.Clone(s.fieldList), nil
+}
+
+// fetchFieldsLocked reads the stats of the given fields. Caller must hold the lock (read or write).
 func (s *sealedBm25Stats) fetchFieldsLocked(fieldIDs []int64) (map[int64]*storage.BM25Stats, error) {
 	if s.removed {
 		return nil, merr.WrapErrServiceInternalMsg("sealed bm25 stats for segment %d already removed", s.segmentID)
@@ -366,6 +378,140 @@ func (s bm25Stats) RetainFields(fieldIDs map[int64]struct{}) {
 	}
 }
 
+// idfSyncParallelism bounds the goroutines that read sealed segment stats in SyncDistribution.
+const idfSyncParallelism = 8
+
+// idfSyncMaxAttempts bounds how often SyncDistribution restarts when the BM25 fields change while it reads stats.
+const idfSyncMaxAttempts = 3
+
+// syncDistributionAfterFetchHook runs in tests between reading stats outside the lock and applying them.
+var syncDistributionAfterFetchHook func()
+
+// statsTable is the shard-wide BM25 stats of each BM25 field. Merge and Minus are safe for
+// concurrent use, so loads holding only the oracle read lock can merge in parallel.
+// Changing the field set (SyncFunctions) needs the oracle write lock.
+type statsTable struct {
+	mu     sync.RWMutex // guards fields
+	fields map[int64]*storage.ConcurrentBM25Stats
+}
+
+func newStatsTable(functions []*schemapb.FunctionSchema) *statsTable {
+	t := &statsTable{fields: make(map[int64]*storage.ConcurrentBM25Stats)}
+	for _, function := range functions {
+		if function.GetType() == schemapb.FunctionType_BM25 {
+			t.fields[function.GetOutputFieldIds()[0]] = storage.NewConcurrentBM25Stats()
+		}
+	}
+	return t
+}
+
+func (t *statsTable) field(fieldID int64) *storage.ConcurrentBM25Stats {
+	t.mu.RLock()
+	stats, ok := t.fields[fieldID]
+	t.mu.RUnlock()
+	if ok {
+		return stats
+	}
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if stats, ok = t.fields[fieldID]; !ok {
+		stats = storage.NewConcurrentBM25Stats()
+		t.fields[fieldID] = stats
+	}
+	return stats
+}
+
+func (t *statsTable) Merge(stats bm25Stats) {
+	for fieldID, s := range stats {
+		if s != nil {
+			t.field(fieldID).Merge(s)
+		}
+	}
+}
+
+func (t *statsTable) Minus(stats bm25Stats) {
+	for fieldID, s := range stats {
+		if s != nil {
+			t.field(fieldID).Minus(s)
+		}
+	}
+}
+
+// MergeExclusive and MinusExclusive are Merge and Minus for callers holding the oracle write lock,
+// which keeps every other reader and writer of current out, so the shard locks are skipped.
+func (t *statsTable) MergeExclusive(stats bm25Stats) {
+	for fieldID, s := range stats {
+		if s != nil {
+			t.field(fieldID).MergeUnlocked(s)
+		}
+	}
+}
+
+func (t *statsTable) MinusExclusive(stats bm25Stats) {
+	for fieldID, s := range stats {
+		if s != nil {
+			t.field(fieldID).MinusUnlocked(s)
+		}
+	}
+}
+
+func (t *statsTable) GetStats(fieldID int64) (*storage.ConcurrentBM25Stats, error) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	stats, ok := t.fields[fieldID]
+	if !ok {
+		return nil, merr.WrapErrFieldNotFound(fieldID, "not in idf oracle BM25 stats")
+	}
+	return stats, nil
+}
+
+func (t *statsTable) NumRow() int64 {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	for _, stats := range t.fields {
+		return stats.NumRow()
+	}
+	return 0
+}
+
+func (t *statsTable) MemSize() int64 {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	size := int64(0)
+	for _, stats := range t.fields {
+		size += stats.MemSize()
+	}
+	return size
+}
+
+// SyncFunctions keeps the fields of the given BM25 functions, dropping the others and adding missing ones.
+func (t *statsTable) SyncFunctions(functions []*schemapb.FunctionSchema) map[int64]struct{} {
+	fieldIDs := bm25FunctionFieldIDs(functions)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for fieldID := range t.fields {
+		if _, ok := fieldIDs[fieldID]; !ok {
+			delete(t.fields, fieldID)
+		}
+	}
+	for fieldID := range fieldIDs {
+		if _, ok := t.fields[fieldID]; !ok {
+			t.fields[fieldID] = storage.NewConcurrentBM25Stats()
+		}
+	}
+	return fieldIDs
+}
+
+// MergeTable adds other into t. other must not be modified concurrently.
+func (t *statsTable) MergeTable(other *statsTable) {
+	other.mu.RLock()
+	defer other.mu.RUnlock()
+	for fieldID, stats := range other.fields {
+		t.field(fieldID).MergeFrom(stats)
+	}
+}
+
 type idfTarget struct {
 	sync.RWMutex
 	snapshot *snapshot
@@ -386,9 +532,11 @@ func (t *idfTarget) GetSnapshot() (*snapshot, time.Time) {
 }
 
 type idfOracle struct {
-	sync.RWMutex // protect current and growing segment stats
-	current      bm25Stats
-	growing      map[int64]bm25Stats
+	// protect growing segment stats and the target state. current is safe for concurrent use:
+	// preloads update it under the read lock, everything else that updates it holds the write lock.
+	sync.RWMutex
+	current *statsTable
+	growing map[int64]bm25Stats
 
 	// Record removal intent without waiting for the oracle lock held by stats merges.
 	growingDropVersions typeutil.ConcurrentMap[int64, int64]
@@ -414,8 +562,10 @@ type idfOracle struct {
 	chargedMemory int64
 	chargedDisk   int64
 
-	// Serialize target syncs through physical cleanup outside the oracle lock.
+	// syncMu serializes SyncDistribution, which SetNext and the sync loop can both call.
 	syncMu sync.Mutex
+	// schemaEpoch changes whenever SyncFunctions changes the BM25 fields; written with the write lock held.
+	schemaEpoch *atomic.Uint64
 }
 
 // now only used for test
@@ -428,13 +578,14 @@ func (o *idfOracle) DirPath() string {
 }
 
 func (o *idfOracle) registerSealedStats(segmentID int64, stats *sealedBm25Stats, memoryStats bm25Stats) {
-	// Keep registration, disk accounting and optional preload atomic with target sync.
-	// The 3.0 aggregate needs the write lock for merges.
-	o.Lock()
-	defer o.Unlock()
+	// Read lock only, so loads of different segments merge into current in parallel.
+	// SyncDistribution sets the target version under the write lock, so the check below
+	// and the merge are atomic with respect to it.
+	o.RLock()
+	defer o.RUnlock()
 
 	// Publish the disk charge with the entry: sync may detach and remove it as
-	// soon as the oracle lock is released, without waiting for the loader.
+	// soon as this read lock is released, without waiting for the loader.
 	o.sealedDiskSize.Add(stats.diskSize)
 	// Skip preload if disabled or the first target was already loaded.
 	if memoryStats == nil || o.targetVersion.Load() != 0 {
@@ -450,7 +601,7 @@ func (o *idfOracle) activateSealedStatsLocked(segStats *sealedBm25Stats, stats b
 	if segStats.activate.Load() {
 		return false
 	}
-	o.current.Merge(stats)
+	o.current.MergeExclusive(stats)
 	segStats.activate.Store(true)
 	segStats.version++
 	return true
@@ -530,14 +681,21 @@ func (o *idfOracle) RegisterGrowing(segmentID int64, stats bm25Stats) {
 		return
 	}
 	o.growing[segmentID] = clonedStats
-	o.current.Merge(clonedStats)
+	o.current.MergeExclusive(clonedStats)
 	o.Unlock()
 	o.syncResource()
 }
 
+// syncFunctionsBeforeRetainHook runs in tests inside SyncFunctions, under the oracle lock, before the
+// segments drop their removed fields.
+var syncFunctionsBeforeRetainHook func()
+
 func (o *idfOracle) SyncFunctions(functions []*schemapb.FunctionSchema) error {
 	o.Lock()
 	fieldIDs := o.current.SyncFunctions(functions)
+	if syncFunctionsBeforeRetainHook != nil {
+		syncFunctionsBeforeRetainHook()
+	}
 	for _, stats := range o.growing {
 		stats.RetainFields(fieldIDs)
 	}
@@ -549,6 +707,9 @@ func (o *idfOracle) SyncFunctions(functions []*schemapb.FunctionSchema) error {
 	if removedDiskSize > 0 {
 		o.sealedDiskSize.Add(-removedDiskSize)
 	}
+	// only after every segment dropped its removed fields: a sync that reads the new epoch outside
+	// the lock then reads those segments without the dropped fields
+	o.schemaEpoch.Inc()
 	o.Unlock()
 	o.syncResource()
 	return nil
@@ -721,7 +882,7 @@ func (o *idfOracle) LoadSealedForReopen(ctx context.Context, segmentID int64, lo
 			segStats.diskSize += result.diskSize
 			switch {
 			case view.active:
-				o.current.Merge(installedStats)
+				o.current.MergeExclusive(installedStats)
 			case activateIfReadable:
 				// Inactive entries have not contributed any field to current, so activation must merge the
 				// full segment: the existing fields read with the view, which are unchanged since, and the new ones.
@@ -754,7 +915,8 @@ func (o *idfOracle) LoadSealedForReopen(ctx context.Context, segmentID int64, lo
 	return err
 }
 
-// Install only unpublished fields, under the oracle and entry write locks.
+// installReopenedFields runs under the oracle and entry write locks, after the
+// entry view has been validated. None of these destinations is in fieldList yet.
 func installReopenedFields(ctx context.Context, localDir, stagingDir string, fieldIDs []int64) error {
 	moved := make([]string, 0, len(fieldIDs))
 	installed := false
@@ -941,7 +1103,7 @@ func (o *idfOracle) UpdateGrowing(segmentID int64, stats bm25Stats) {
 	}
 
 	old.Merge(stats)
-	o.current.Merge(stats)
+	o.current.MergeExclusive(stats)
 	o.checkMemoryResource()
 	o.Unlock()
 }
@@ -961,7 +1123,7 @@ func (o *idfOracle) removeDroppedGrowings(targetVersion int64) {
 	o.growingDropVersions.Range(func(segmentID, droppedVersion int64) bool {
 		if droppedVersion <= targetVersion {
 			if stats, ok := o.growing[segmentID]; ok {
-				o.current.Minus(stats)
+				o.current.MinusExclusive(stats)
 				delete(o.growing, segmentID)
 			}
 			o.growingDropVersions.Remove(segmentID)
@@ -973,10 +1135,7 @@ func (o *idfOracle) removeDroppedGrowings(targetVersion int64) {
 // memSize estimates total in-memory size of current + all growing stats.
 // Caller must hold RLock or Lock.
 func (o *idfOracle) memSize() int64 {
-	size := int64(0)
-	for _, stats := range o.current {
-		size += stats.MemSize()
-	}
+	size := o.current.MemSize()
 	for _, g := range o.growing {
 		for _, stats := range g {
 			size += stats.MemSize()
@@ -1124,13 +1283,47 @@ func (o *idfOracle) syncloop() {
 	}
 }
 
-// SyncDistribution sync current target to idf oracle.
+// SyncDistribution syncs current to the latest target: it activates the sealed segments that joined
+// the target and deactivates the ones that left it.
+//
+// The stats of those segments are read from disk outside the oracle lock and folded into one diff,
+// so this does not keep a copy of every segment's stats. A reopen or SyncFunctions may change a
+// segment while its stats are read; each segment's version tells which ones changed, and only
+// those are re-read under the lock to correct the diff before it is applied.
 func (o *idfOracle) SyncDistribution() error {
 	o.syncMu.Lock()
 	defer o.syncMu.Unlock()
+
+	for attempt := 1; ; attempt++ {
+		retry, err := o.syncDistributionOnce()
+		if err != nil || !retry {
+			return err
+		}
+		if attempt >= idfSyncMaxAttempts {
+			return merr.WrapErrServiceInternalMsg("idf oracle sync distribution conflicted with BM25 field changes %d times", attempt)
+		}
+	}
+}
+
+// statsCandidate is a sealed segment to activate (or deactivate, if minus) in this sync.
+type statsCandidate struct {
+	seg   *sealedBm25Stats
+	minus bool
+
+	// what was folded into the diff outside the lock: the version and fields the stats were read at
+	version uint64
+	fields  []int64
+
+	// decided under the lock: whether the activation change still applies
+	apply bool
+}
+
+// syncDistributionOnce runs one sync. It returns retry when the BM25 fields changed while stats were
+// read, in which case nothing has been changed and the sync must start over.
+func (o *idfOracle) syncDistributionOnce() (retry bool, err error) {
 	snapshot, snapshotTs := o.next.GetSnapshot()
 	if snapshot.targetVersion <= o.targetVersion.Load() {
-		return nil
+		return false, nil
 	}
 
 	sealed, _ := snapshot.Peek()
@@ -1159,68 +1352,141 @@ func (o *idfOracle) SyncDistribution() error {
 		}
 	}
 
-	activateStats := make(map[int64]bm25Stats)
-	deactivateStats := make(map[int64]bm25Stats)
-
-	var rangeErr error
+	schemaEpoch := o.schemaEpoch.Load()
+	candidates := make(map[int64]*statsCandidate)
 	o.sealed.Range(func(segmentID int64, stats *sealedBm25Stats) bool {
 		intarget := targetMap.Contain(segmentID)
 
 		activate := stats.activate.Load()
 		// activate segment if segment in target
 		if intarget && !activate {
-			stats, err := stats.FetchStats()
-			if err != nil {
-				rangeErr = merr.Wrap(err, "fetch stats failed")
-				return false
-			}
-			activateStats[segmentID] = stats
+			candidates[segmentID] = &statsCandidate{seg: stats}
 		} else
 		// deactivate segment if segment not in target.
 		if !intarget && activate {
-			stats, err := stats.FetchStats()
-			if err != nil {
-				rangeErr = merr.Wrap(err, "fetch stats failed")
-				return false
-			}
-			deactivateStats[segmentID] = stats
+			candidates[segmentID] = &statsCandidate{seg: stats, minus: true}
 		}
 		return true
 	})
 
-	if rangeErr != nil {
-		return rangeErr
+	diff, err := fetchStatsDiff(candidates)
+	if err != nil {
+		return false, err
+	}
+
+	if syncDistributionAfterFetchHook != nil {
+		syncDistributionAfterFetchHook()
 	}
 
 	o.Lock()
+	// fields dropped or re-added by SyncFunctions cannot be corrected from disk, start over
+	if o.schemaEpoch.Load() != schemaEpoch {
+		o.Unlock()
+		return true, nil
+	}
+
+	// Settle every segment against its state now, correcting the diff where it changed since its stats
+	// were read. Nothing is changed until all corrections succeed, so an error leaves the oracle as it was.
+	settled := 0
+	toDeactivate := make([]*sealedBm25Stats, 0)
+	var settleErr error
+	o.sealed.Range(func(segmentID int64, stats *sealedBm25Stats) bool {
+		stats.RLock()
+		defer stats.RUnlock()
+
+		c, ok := candidates[segmentID]
+		if !ok {
+			// A segment activated after the unlocked read (by a reopen) that this sync removes would
+			// leave its stats in current forever, so deactivate it here.
+			intarget := targetMap.Contain(segmentID)
+			remove := !intarget && !reserveMap.Contain(segmentID) && stats.ts.Before(snapshotTs)
+			if remove && stats.activate.Load() {
+				contributed, err := stats.fetchFieldsLocked(stats.fieldList)
+				if err != nil {
+					settleErr = err
+					return false
+				}
+				diff.Minus(contributed)
+				toDeactivate = append(toDeactivate, stats)
+			}
+			return true
+		}
+		if c.seg != stats {
+			settleErr = merr.WrapErrServiceInternalMsg("sealed bm25 stats for segment %d replaced during sync", segmentID)
+			return false
+		}
+		settled++
+
+		// the change still applies if the segment's activation is what it was when picked
+		c.apply = stats.activate.Load() == c.minus
+		changed := stats.version != c.version
+		if !c.apply || changed {
+			// take back what was folded in for this segment; its fields read then are unchanged on disk
+			// (reopen only adds fields, and dropping fields restarts the sync)
+			taken, err := stats.fetchFieldsLocked(c.fields)
+			if err != nil {
+				settleErr = err
+				return false
+			}
+			if c.minus {
+				diff.Merge(taken)
+			} else {
+				diff.Minus(taken)
+			}
+		}
+		if c.apply && changed {
+			latest, err := stats.fetchFieldsLocked(stats.fieldList)
+			if err != nil {
+				settleErr = err
+				return false
+			}
+			if c.minus {
+				diff.Minus(latest)
+			} else {
+				diff.Merge(latest)
+			}
+		}
+		return true
+	})
+	if settleErr == nil && settled != len(candidates) {
+		settleErr = merr.WrapErrServiceInternalMsg("%d sealed bm25 stats removed during sync", len(candidates)-settled)
+	}
+	if settleErr != nil {
+		o.Unlock()
+		return false, merr.Wrap(settleErr, "settle sealed bm25 stats failed")
+	}
 
 	o.removeDroppedGrowings(snapshot.targetVersion)
 
-	// Detach obsolete entries under the oracle lock; remove their files after publication.
+	for _, c := range candidates {
+		if c.apply {
+			c.seg.Lock()
+			c.seg.activate.Store(!c.minus)
+			c.seg.version++
+			c.seg.Unlock()
+		}
+	}
+	for _, stats := range toDeactivate {
+		stats.Lock()
+		stats.activate.Store(false)
+		stats.version++
+		stats.Unlock()
+	}
+
+	// Detach obsolete entries while publishing the target. In particular,
+	// SyncFunctions must not find an entry whose physical cleanup may be blocked.
 	toRemove := make([]*sealedBm25Stats, 0)
 	o.sealed.Range(func(segmentID int64, stats *sealedBm25Stats) bool {
+		reserve := reserveMap.Contain(segmentID)
 		intarget := targetMap.Contain(segmentID)
-		activate := stats.activate.Load()
-		if intarget && !activate {
-			if segmentStats, ok := activateStats[segmentID]; ok {
-				stats.Lock()
-				o.activateSealedStatsLocked(stats, segmentStats)
-				stats.Unlock()
-			}
-		}
-		if !intarget && activate {
-			if segmentStats, ok := deactivateStats[segmentID]; ok {
-				stats.Lock()
-				o.current.Minus(segmentStats)
-				stats.activate.Store(false)
-				stats.version++
-				stats.Unlock()
-			}
-		}
 
+		// remove
+		// if segment not in target and not in reserve list
+		// (means segment target version was old version or segment not in snapshot)
+		// and add before snapshot Ts
+		// (forbid remove some new segment register after current snapshot)
 		stats.RLock()
-		// Preserve unreadable entries and loads registered after this snapshot.
-		remove := !intarget && !reserveMap.Contain(segmentID) && stats.ts.Before(snapshotTs)
+		remove := !intarget && !reserve && stats.ts.Before(snapshotTs)
 		stats.RUnlock()
 		if remove {
 			o.sealed.Remove(segmentID)
@@ -1229,20 +1495,73 @@ func (o *idfOracle) SyncDistribution() error {
 		return true
 	})
 
+	// still under the write lock, so no reader sees current between the activation changes and this merge
+	o.current.MergeTable(diff)
+
 	o.targetVersion.Store(snapshot.targetVersion)
 	numRow := o.current.NumRow()
 	growingLen := len(o.growing)
 	sealedLen := o.sealed.Len()
 	o.Unlock()
 
-	// Each detached entry owns its directory; replacement downloads are independent.
+	// Each detached entry owns its directory. Wait only for its local readers,
+	// never for a replacement load or reopen's remote download.
 	for _, stats := range toRemove {
 		stats.Remove()
 		o.sealedDiskSize.Add(-stats.diskSize)
 	}
 	o.syncResource()
 	mlog.Info(context.TODO(), "sync idf distribution finished", mlog.Int64("version", snapshot.targetVersion), mlog.Int64("numrow", numRow), mlog.Int("growing", growingLen), mlog.Int("sealed", sealedLen))
-	return nil
+	return false, nil
+}
+
+// fetchStatsDiff reads the stats of all candidates from local disk on up to idfSyncParallelism goroutines,
+// adding the ones to activate and subtracting the ones to deactivate into one diff, and records the
+// version and fields each candidate was read at.
+func fetchStatsDiff(candidates map[int64]*statsCandidate) (*statsTable, error) {
+	diff := newStatsTable(nil)
+	all := make([]*statsCandidate, 0, len(candidates))
+	for _, c := range candidates {
+		all = append(all, c)
+	}
+	workers := min(idfSyncParallelism, len(all))
+	errs := make([]error, workers)
+	next := atomic.NewInt64(-1)
+	failed := atomic.NewBool(false)
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for !failed.Load() {
+				i := int(next.Inc())
+				if i >= len(all) {
+					return
+				}
+				c := all[i]
+				stats, version, fields, err := c.seg.fetchSnapshot()
+				if err != nil {
+					errs[w] = merr.Wrap(err, "fetch stats failed")
+					failed.Store(true)
+					return
+				}
+				c.version, c.fields = version, fields
+				if c.minus {
+					diff.Minus(stats)
+				} else {
+					diff.Merge(stats)
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+
+	for _, err := range errs {
+		if err != nil {
+			return nil, err
+		}
+	}
+	return diff, nil
 }
 
 func (o *idfOracle) BuildIDF(fieldID int64, tfs *schemapb.SparseFloatArray) ([][]byte, float64, error) {
@@ -1254,10 +1573,16 @@ func (o *idfOracle) BuildIDF(fieldID int64, tfs *schemapb.SparseFloatArray) ([][
 		return nil, 0, err
 	}
 
+	// Preloads merge into current under the read lock only before the first target is synced, and the
+	// target version changes only under the write lock. Past that point every writer holds the write
+	// lock, so the shard locks can be skipped on this per-search path.
+	buildIDF := stats.BuildIDFUnlocked
+	if o.targetVersion.Load() == 0 {
+		buildIDF = stats.BuildIDF
+	}
 	idfBytes := make([][]byte, len(tfs.GetContents()))
 	for i, tf := range tfs.GetContents() {
-		idf := stats.BuildIDF(tf)
-		idfBytes[i] = idf
+		idfBytes[i] = buildIDF(tf)
 	}
 	return idfBytes, stats.GetAvgdl(), nil
 }
@@ -1266,7 +1591,7 @@ func NewIDFOracle(channel string, functions []*schemapb.FunctionSchema) IDFOracl
 	return &idfOracle{
 		channel:        channel,
 		targetVersion:  atomic.NewInt64(0),
-		current:        newBm25Stats(functions),
+		current:        newStatsTable(functions),
 		growing:        make(map[int64]bm25Stats),
 		sealed:         typeutil.ConcurrentMap[int64, *sealedBm25Stats]{},
 		sealedDiskSize: atomic.NewInt64(0),
@@ -1274,5 +1599,6 @@ func NewIDFOracle(channel string, functions []*schemapb.FunctionSchema) IDFOracl
 		syncNotify:     make(chan struct{}, 1),
 		closeCh:        make(chan struct{}),
 		sf:             conc.Singleflight[any]{},
+		schemaEpoch:    atomic.NewUint64(0),
 	}
 }

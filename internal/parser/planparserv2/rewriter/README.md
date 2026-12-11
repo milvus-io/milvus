@@ -36,6 +36,9 @@ The rewriter can be configured via the following parameter (refreshable at runti
 - IN with IN union:
   - OR: `(a ∈ S1) OR (a ∈ S2)` → `a ∈ (S1 ∪ S2)` with sorting/dedup
   - AND: `(a ∈ S1) AND (a ∈ S2)` → `a ∈ (S1 ∩ S2)`; empty intersection → constant `false`
+- On an ordinary integer column, `IN A AND NOT IN B` → `IN (A \ B)`, including a singleton inclusion represented by `==`.
+- `NOT IN A AND NOT IN B` unions the exclusion lists and can absorb same-column `!=`.
+- `IN A OR NOT IN B` → `NOT IN (B \ A)`, including a singleton inclusion represented by `==`. `NOT IN A OR NOT IN B` intersects the exclusion lists.
 - Sort and deduplicate `IN` / `NOT IN` value lists (supported types: bool, int64, float64, string).
 
 2) TEXT_MATCH OR merge (`text_match.go`)
@@ -93,6 +96,8 @@ The rewriter can be configured via the following parameter (refreshable at runti
     - Empty intersection → constant `false`
   - AND with UnaryRangeExpr: Update appropriate bound of `BinaryRangeExpr`
     - `(10 < x < 50) AND (x > 30)` → `(30 < x < 50)`
+  - AND with equality on an ordinary integer column: treat `x == v` as the closed interval `[v, v]` and keep the original equality when the intersection is nonempty. An empty intersection can fold to `false` only when the column is non-nullable.
+  - OR with equality on an ordinary integer column: union `[v, v]` with a containing or adjacent range, including a one-sided range. For example, `x == 7 OR x > 7` becomes `x >= 7`, and `x == 7 OR (8 <= x <= 10)` becomes `7 <= x <= 10`.
   - OR: Merge overlapping or adjacent `BinaryRangeExpr` nodes into wider interval
     - `(10 < x < 25) OR (20 < x < 40)` → `(10 < x < 40)` (overlapping)
     - `(10 < x <= 20) OR (20 <= x < 30)` → `(10 < x < 30)` (adjacent with inclusive)
@@ -102,21 +107,21 @@ The rewriter can be configured via the following parameter (refreshable at runti
 ### General Notes
 - All merges require operands to target the same column (same `ColumnInfo`, including nested path/element type).
 - Rewrite runs after template value filling; template placeholders do not appear here.
-- Optional visitor rewrites do not descend into `MatchExpr` predicates.
+- Each `MatchExpr` rewrites same-element OR equalities to IN and tightens AND bounds. Both MATCH and ELEMENT_FILTER can fold conflicting equalities or empty intervals at the element predicate root to FALSE because only TRUE contributes a hit. ELEMENT_FILTER keeps its document predicate and returns the positions of matching elements. The quantifier retains parent validity and empty-array semantics. Both operators accept explicit TRUE and FALSE predicates. Queries using those literals require QueryNodes that support element-sized constant predicates.
 - Sorting/dedup for IN/NOT IN is deterministic; duplicates are removed post-sort.
 - Numeric-threshold for OR→IN / AND≠→NOT IN is defined in `util.go` (`defaultConvertOrToInNumericLimit`, default 150).
 - Nullable fields keep contradiction/tautology predicates instead of folding to valid `true`/`false`, because NULL must remain unknown under outer logical operators such as `NOT`. Fixed JSON/array paths also avoid domain-wide folds that assume every path/index exists.
 
 ### Pass Ordering (current)
 - OR branch:
-  1. Flatten
+  1. Merge connected integer equality and range predicates before a nested OR can turn its equalities into IN. Otherwise use the existing bottom-up traversal.
   2. ARRAY `Contains` / `ContainsAny` → `ContainsAny`
   3. OR `==` → IN
   4. TEXT_MATCH merge (no options)
   5. Range weaken (same-direction bounds)
   6. BinaryRangeExpr merge (overlapping/adjacent intervals)
-  7. IN with `!=` short-circuiting
-  8. IN ∪ IN union
+  7. IN ∪ IN union
+  8. IN and NOT IN simplification
   9. IN vs Equal redundancy elimination
   10. Fold back to BinaryExpr
 - AND branch:
@@ -145,7 +150,7 @@ Each construction of IN will be normalized (sorted and deduplicated). TEXT_MATCH
 - More IN-range algebra (e.g., `IN` vs exact equality propagation across subtrees).
 - Merging phrase_match or other string ops with clearly-defined token rules.
 - More algebraic simplifications around equality and null checks:
-  - Contradiction detection: `(a == 1) AND (a == 2)` → `false`; `(a > 10) AND (a == 5)` → `false`
+  - Extend equality contradiction detection beyond ordinary integer columns.
   - Tautology detection: `(a > 10) OR (a <= 10)` → `true` (for non-NULL values)
   - Absorption laws: `(a > 10) OR ((a > 10) AND (b > 20))` → `a > 10`
 - Advanced BinaryRangeExpr merging:

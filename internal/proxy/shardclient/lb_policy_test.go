@@ -109,7 +109,7 @@ func (s *LBPolicySuite) TestSelectNode() {
 	s.lbBalancer.EXPECT().RegisterNodeInfo(mock.Anything)
 	s.lbBalancer.EXPECT().SelectNode(mock.Anything, mock.Anything, mock.Anything).Return(int64(5), nil)
 	excludeNodes := typeutil.NewUniqueSet()
-	targetNode, _, err := s.lbPolicy.selectNode(ctx, s.lbBalancer, ChannelWorkload{
+	targetNode, _, _, err := s.lbPolicy.selectNode(ctx, s.lbBalancer, ChannelWorkload{
 		Db:             s.dbName,
 		CollectionName: s.collectionName,
 		CollectionID:   s.collectionID,
@@ -131,7 +131,7 @@ func (s *LBPolicySuite) TestSelectNode() {
 	s.lbBalancer.EXPECT().RegisterNodeInfo(mock.Anything)
 	s.lbBalancer.EXPECT().SelectNode(mock.Anything, mock.Anything, mock.Anything).Return(int64(3), nil).Once()
 	excludeNodes = typeutil.NewUniqueSet()
-	targetNode, _, err = s.lbPolicy.selectNode(ctx, s.lbBalancer, ChannelWorkload{
+	targetNode, _, _, err = s.lbPolicy.selectNode(ctx, s.lbBalancer, ChannelWorkload{
 		Db:             s.dbName,
 		CollectionName: s.collectionName,
 		CollectionID:   s.collectionID,
@@ -149,7 +149,7 @@ func (s *LBPolicySuite) TestSelectNode() {
 	s.lbBalancer.EXPECT().RegisterNodeInfo(mock.Anything)
 	s.lbBalancer.EXPECT().SelectNode(mock.Anything, mock.Anything, mock.Anything).Return(int64(-1), merr.ErrNodeNotAvailable)
 	excludeNodes = typeutil.NewUniqueSet()
-	targetNode, _, err = s.lbPolicy.selectNode(ctx, s.lbBalancer, ChannelWorkload{
+	targetNode, _, _, err = s.lbPolicy.selectNode(ctx, s.lbBalancer, ChannelWorkload{
 		Db:             s.dbName,
 		CollectionName: s.collectionName,
 		CollectionID:   s.collectionID,
@@ -166,7 +166,7 @@ func (s *LBPolicySuite) TestSelectNode() {
 	s.mgr.EXPECT().GetShard(mock.Anything, false, s.dbName, s.collectionName, s.collectionID, s.channels[0]).Return(s.nodes, nil).Once()
 	s.lbBalancer.EXPECT().RegisterNodeInfo(mock.Anything)
 	s.lbBalancer.EXPECT().SelectNode(mock.Anything, mock.Anything, mock.Anything).Return(int64(-1), merr.ErrNodeNotAvailable)
-	targetNode, _, err = s.lbPolicy.selectNode(ctx, s.lbBalancer, ChannelWorkload{
+	targetNode, _, _, err = s.lbPolicy.selectNode(ctx, s.lbBalancer, ChannelWorkload{
 		Db:             s.dbName,
 		CollectionName: s.collectionName,
 		CollectionID:   s.collectionID,
@@ -181,7 +181,7 @@ func (s *LBPolicySuite) TestSelectNode() {
 	s.mgr.EXPECT().GetShard(mock.Anything, true, s.dbName, s.collectionName, s.collectionID, s.channels[0]).Return(nil, merr.ErrCollectionNotLoaded).Once()
 	s.mgr.EXPECT().GetShard(mock.Anything, false, s.dbName, s.collectionName, s.collectionID, s.channels[0]).Return(nil, merr.ErrCollectionNotLoaded).Once()
 	excludeNodes = typeutil.NewUniqueSet()
-	targetNode, _, err = s.lbPolicy.selectNode(ctx, s.lbBalancer, ChannelWorkload{
+	targetNode, _, _, err = s.lbPolicy.selectNode(ctx, s.lbBalancer, ChannelWorkload{
 		Db:             s.dbName,
 		CollectionName: s.collectionName,
 		CollectionID:   s.collectionID,
@@ -196,7 +196,7 @@ func (s *LBPolicySuite) TestPreferredNodeHint() {
 
 	s.mgr.EXPECT().GetShard(mock.Anything, true, s.dbName, s.collectionName, s.collectionID, s.channels[0]).Return(s.nodes, nil)
 	excludeNodes := typeutil.NewUniqueSet()
-	targetNode, selectedByBalancer, err := s.lbPolicy.selectNode(ctx, s.lbBalancer, ChannelWorkload{
+	targetNode, selectedByBalancer, _, err := s.lbPolicy.selectNode(ctx, s.lbBalancer, ChannelWorkload{
 		Db:              s.dbName,
 		CollectionName:  s.collectionName,
 		CollectionID:    s.collectionID,
@@ -223,7 +223,7 @@ func (s *LBPolicySuite) TestPreferredNodeHintFallback() {
 		return !lo.Contains(nodes, int64(2)) && lo.Contains(nodes, int64(1)) && lo.Contains(nodes, int64(3))
 	}), int64(1)).Return(int64(1), nil)
 	excludeNodes := typeutil.NewUniqueSet()
-	targetNode, selectedByBalancer, err := s.lbPolicy.selectNode(ctx, s.lbBalancer, ChannelWorkload{
+	targetNode, selectedByBalancer, _, err := s.lbPolicy.selectNode(ctx, s.lbBalancer, ChannelWorkload{
 		Db:              s.dbName,
 		CollectionName:  s.collectionName,
 		CollectionID:    s.collectionID,
@@ -271,7 +271,7 @@ func (s *LBPolicySuite) TestPreferredNodeHintMetrics() {
 
 	s.mgr.EXPECT().GetShard(mock.Anything, true, s.dbName, s.collectionName, collectionID, channel).Return(s.nodes, nil)
 	excludeNodes := typeutil.NewUniqueSet()
-	targetNode, selectedByBalancer, err := s.lbPolicy.selectNode(ctx, s.lbBalancer, ChannelWorkload{
+	targetNode, selectedByBalancer, _, err := s.lbPolicy.selectNode(ctx, s.lbBalancer, ChannelWorkload{
 		Db:              s.dbName,
 		CollectionName:  s.collectionName,
 		CollectionID:    collectionID,
@@ -301,7 +301,7 @@ func (s *LBPolicySuite) TestPreferredNodeHintMetricsDisabledForNormalWorkload() 
 	s.lbBalancer.EXPECT().RegisterNodeInfo(mock.Anything)
 	s.lbBalancer.EXPECT().SelectNode(mock.Anything, mock.Anything, int64(1)).Return(int64(1), nil)
 	excludeNodes := typeutil.NewUniqueSet()
-	targetNode, _, err := s.lbPolicy.selectNode(ctx, s.lbBalancer, ChannelWorkload{
+	targetNode, _, _, err := s.lbPolicy.selectNode(ctx, s.lbBalancer, ChannelWorkload{
 		Db:             s.dbName,
 		CollectionName: s.collectionName,
 		CollectionID:   collectionID,
@@ -553,6 +553,43 @@ func (s *LBPolicySuite) TestExecuteWithRetryFieldNotLoadedUsesRequestLevelRetry(
 	s.Empty(s.lbPolicy.blacklist.GetBlacklistedNodes(channel))
 }
 
+func (s *LBPolicySuite) TestExecuteWithRetryUnavailableSegmentsAvoidBlacklist() {
+	ctx := context.Background()
+	channel := s.channels[0]
+	nodes := []NodeInfo{
+		{NodeID: 1, Address: "localhost:9000", Serviceable: true},
+		{NodeID: 2, Address: "localhost:9001", Serviceable: true},
+	}
+	s.mgr.ExpectedCalls = nil
+	s.lbBalancer.ExpectedCalls = nil
+	s.mgr.EXPECT().GetShard(mock.Anything, true, s.dbName, s.collectionName, s.collectionID, channel).Return(nodes, nil)
+	s.mgr.EXPECT().GetClient(mock.Anything, mock.Anything).Return(s.qn, nil)
+	s.lbBalancer.EXPECT().RegisterNodeInfo(mock.Anything)
+	s.lbBalancer.EXPECT().SelectNode(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
+		func(ctx context.Context, availableNodes []int64, nq int64) (int64, error) {
+			return availableNodes[0], nil
+		})
+	s.lbBalancer.EXPECT().CancelWorkload(mock.Anything, mock.Anything)
+
+	// The delegator's unavailable-segment error reaches Proxy through Status.
+	unavailable := merr.Status(merr.WrapErrServiceUnavailableMsg("segments not ready for query: [5]"))
+	s.qn.EXPECT().Search(mock.Anything, mock.Anything).Return(&internalpb.SearchResults{Status: unavailable}, nil).Once()
+	s.qn.EXPECT().Search(mock.Anything, mock.Anything).Return(&internalpb.SearchResults{Status: merr.Success()}, nil).Once()
+	var executedNodes []int64
+	err := s.lbPolicy.ExecuteWithRetry(ctx, ChannelWorkload{
+		Db: s.dbName, CollectionName: s.collectionName, CollectionID: s.collectionID, Channel: channel, Nq: 1,
+		Exec: func(ctx context.Context, nodeID UniqueID, qn types.QueryNodeClient, channel string) error {
+			executedNodes = append(executedNodes, nodeID)
+			resp, err := qn.Search(ctx, nil)
+			return merr.CheckRPCCall(resp, err)
+		},
+	})
+	s.NoError(err)
+	s.Require().Len(executedNodes, 2)
+	s.NotEqual(executedNodes[0], executedNodes[1])
+	s.Empty(s.lbPolicy.blacklist.GetBlacklistedNodes(channel))
+}
+
 func (s *LBPolicySuite) TestExecuteWithRetryRetriableErrorRetriesAfterAllReplicasFail() {
 	ctx := context.Background()
 	channel := s.channels[0]
@@ -718,7 +755,8 @@ func (s *LBPolicySuite) TestExecuteWithRetryInputErrorSkipsBlacklist() {
 }
 
 // TestExecuteWithRetryCallerTermination distinguishes caller cancellation from
-// deadline expiry and errors returned while the caller context remains active.
+// deadline expiry after dispatch and errors returned with an active caller.
+// Local expiry during GetClient must not blacklist a node that received no RPC.
 func (s *LBPolicySuite) TestExecuteWithRetryCallerTermination() {
 	for _, stage := range []string{"GetClient", "Exec"} {
 		for _, tc := range []struct {
@@ -783,7 +821,7 @@ func (s *LBPolicySuite) TestExecuteWithRetryCallerTermination() {
 				s.Error(err)
 				s.ErrorIs(err, tc.resultErr)
 				s.Equal(tc.contextErr, ctx.Err())
-				if tc.contextErr == context.Canceled {
+				if tc.contextErr == context.Canceled || (stage == "GetClient" && tc.contextErr == context.DeadlineExceeded) {
 					s.Equal(1, clientCount)
 					if stage == "Exec" {
 						s.Equal(1, execCount)
@@ -922,10 +960,11 @@ func (s *LBPolicySuite) TestUpdateCostMetrics() {
 func (s *LBPolicySuite) TestNewLBPolicy() {
 	mgr := NewMockShardClientManager(s.T())
 	policy := NewLBPolicyImpl(mgr)
-	s.Equal(reflect.TypeOf(policy.getBalancer()).String(), "*shardclient.LookAsideBalancer")
+	s.Equal(reflect.TypeOf(policy.getBalancer()).String(), "*shardclient.LatencyWeightedBalancer")
 	policy.Close()
 
 	params := paramtable.Get()
+	s.T().Cleanup(func() { params.Reset(params.ProxyCfg.ReplicaSelectionPolicy.Key) })
 
 	params.Save(params.ProxyCfg.ReplicaSelectionPolicy.Key, "round_robin")
 	policy = NewLBPolicyImpl(mgr)
@@ -971,7 +1010,7 @@ func (s *LBPolicySuite) TestSelectNodeEdgeCases() {
 	s.mgr.EXPECT().GetShard(mock.Anything, false, s.dbName, s.collectionName, s.collectionID, s.channels[0]).Return([]NodeInfo{}, nil).Once()
 
 	excludeNodes := typeutil.NewUniqueSet(s.nodeIDs...)
-	_, _, err := s.lbPolicy.selectNode(ctx, s.lbBalancer, ChannelWorkload{
+	_, _, _, err := s.lbPolicy.selectNode(ctx, s.lbBalancer, ChannelWorkload{
 		Db:             s.dbName,
 		CollectionName: s.collectionName,
 		CollectionID:   s.collectionID,
@@ -990,7 +1029,7 @@ func (s *LBPolicySuite) TestSelectNodeEdgeCases() {
 	s.lbBalancer.EXPECT().SelectNode(mock.Anything, mock.Anything, mock.Anything).Return(int64(1), nil).Once()
 
 	excludeNodes = typeutil.NewUniqueSet(int64(1)) // Exclude the single node
-	targetNode, _, err := s.lbPolicy.selectNode(ctx, s.lbBalancer, ChannelWorkload{
+	targetNode, _, _, err := s.lbPolicy.selectNode(ctx, s.lbBalancer, ChannelWorkload{
 		Db:             s.dbName,
 		CollectionName: s.collectionName,
 		CollectionID:   s.collectionID,
@@ -1017,7 +1056,7 @@ func (s *LBPolicySuite) TestSelectNodeEdgeCases() {
 	}), mock.Anything).Return(int64(3), nil).Once()
 
 	excludeNodes = typeutil.NewUniqueSet(int64(1)) // Exclude node 1, node 3 should be available
-	targetNode, _, err = s.lbPolicy.selectNode(ctx, s.lbBalancer, ChannelWorkload{
+	targetNode, _, _, err = s.lbPolicy.selectNode(ctx, s.lbBalancer, ChannelWorkload{
 		Db:             s.dbName,
 		CollectionName: s.collectionName,
 		CollectionID:   s.collectionID,
@@ -1078,7 +1117,7 @@ func (s *LBPolicySuite) TestSelectNodeWithExcludeClearing() {
 	s.lbBalancer.EXPECT().SelectNode(mock.Anything, mock.Anything, mock.Anything).Return(int64(1), nil).Once()
 
 	excludeNodes := typeutil.NewUniqueSet(int64(1), int64(2)) // Exclude all available nodes
-	targetNode, _, err := s.lbPolicy.selectNode(ctx, s.lbBalancer, ChannelWorkload{
+	targetNode, _, _, err := s.lbPolicy.selectNode(ctx, s.lbBalancer, ChannelWorkload{
 		Db:             s.dbName,
 		CollectionName: s.collectionName,
 		CollectionID:   s.collectionID,
@@ -1103,7 +1142,7 @@ func (s *LBPolicySuite) TestSelectNodeWithExcludeClearing() {
 	s.lbBalancer.EXPECT().SelectNode(mock.Anything, mock.Anything, mock.Anything).Return(int64(2), nil).Once()
 
 	excludeNodes = typeutil.NewUniqueSet(int64(1)) // Only exclude node 1
-	targetNode, _, err = s.lbPolicy.selectNode(ctx, s.lbBalancer, ChannelWorkload{
+	targetNode, _, _, err = s.lbPolicy.selectNode(ctx, s.lbBalancer, ChannelWorkload{
 		Db:             s.dbName,
 		CollectionName: s.collectionName,
 		CollectionID:   s.collectionID,
@@ -1122,7 +1161,7 @@ func (s *LBPolicySuite) TestSelectNodeWithExcludeClearing() {
 	s.mgr.EXPECT().GetShard(mock.Anything, false, s.dbName, s.collectionName, s.collectionID, s.channels[0]).Return([]NodeInfo{}, nil).Once()
 
 	excludeNodes = typeutil.NewUniqueSet(int64(1))
-	_, _, err = s.lbPolicy.selectNode(ctx, s.lbBalancer, ChannelWorkload{
+	_, _, _, err = s.lbPolicy.selectNode(ctx, s.lbBalancer, ChannelWorkload{
 		Db:             s.dbName,
 		CollectionName: s.collectionName,
 		CollectionID:   s.collectionID,
@@ -1168,7 +1207,7 @@ func (s *LBPolicySuite) TestSelectNodeScopedToResourceGroup() {
 	}), mock.Anything).Return(int64(3), nil).Once()
 
 	excludeNodes := typeutil.NewUniqueSet()
-	targetNode, _, err := s.lbPolicy.selectNode(ctx, s.lbBalancer, ChannelWorkload{
+	targetNode, _, _, err := s.lbPolicy.selectNode(ctx, s.lbBalancer, ChannelWorkload{
 		Db:             s.dbName,
 		CollectionName: s.collectionName,
 		CollectionID:   s.collectionID,
@@ -1183,7 +1222,7 @@ func (s *LBPolicySuite) TestSelectNodeScopedToResourceGroup() {
 	// Unscoped: the same leaders, all five are candidates.
 	s.lbBalancer.EXPECT().RegisterNodeInfo(mock.MatchedBy(func(nodes []NodeInfo) bool { return len(nodes) == 5 })).Once()
 	s.lbBalancer.EXPECT().SelectNode(mock.Anything, mock.MatchedBy(func(ids []int64) bool { return len(ids) == 5 }), mock.Anything).Return(int64(4), nil).Once()
-	targetNode, _, err = s.lbPolicy.selectNode(ctx, s.lbBalancer, ChannelWorkload{
+	targetNode, _, _, err = s.lbPolicy.selectNode(ctx, s.lbBalancer, ChannelWorkload{
 		Db:             s.dbName,
 		CollectionName: s.collectionName,
 		CollectionID:   s.collectionID,
@@ -1209,7 +1248,7 @@ func (s *LBPolicySuite) TestSelectNodeScopedWithoutLeaderIsRetriable() {
 	s.mgr.EXPECT().GetShard(mock.Anything, false, s.dbName, s.collectionName, s.collectionID, s.channels[0]).Return(onlyRGA, nil).Once()
 
 	excludeNodes := typeutil.NewUniqueSet()
-	_, _, err := s.lbPolicy.selectNode(ctx, s.lbBalancer, ChannelWorkload{
+	_, _, _, err := s.lbPolicy.selectNode(ctx, s.lbBalancer, ChannelWorkload{
 		Db:             s.dbName,
 		CollectionName: s.collectionName,
 		CollectionID:   s.collectionID,
@@ -1226,7 +1265,7 @@ func (s *LBPolicySuite) TestSelectNodeScopedWithoutLeaderIsRetriable() {
 	untagged := lo.Map(rgNodes(), func(n NodeInfo, _ int) NodeInfo { n.ResourceGroup = ""; return n })
 	s.mgr.EXPECT().GetShard(mock.Anything, true, s.dbName, s.collectionName, s.collectionID, s.channels[0]).Return(untagged, nil).Once()
 	s.mgr.EXPECT().GetShard(mock.Anything, false, s.dbName, s.collectionName, s.collectionID, s.channels[0]).Return(untagged, nil).Once()
-	_, _, err = s.lbPolicy.selectNode(ctx, s.lbBalancer, ChannelWorkload{
+	_, _, _, err = s.lbPolicy.selectNode(ctx, s.lbBalancer, ChannelWorkload{
 		Db:             s.dbName,
 		CollectionName: s.collectionName,
 		CollectionID:   s.collectionID,
@@ -1244,6 +1283,67 @@ func (s *LBPolicySuite) TestSelectNodeScopedWithoutLeaderIsRetriable() {
 // successful query over a subset of the shards -- Execute never cross-checks
 // the channel count against the collection's shard number, so nothing would
 // report it. Here rg-b leads channel1 only; channel2 must fail, not vanish.
+// Once one channel of a read has failed, the read fails, so the other
+// channels are canceled instead of being left to run to completion; the
+// caller gets the failed channel's error, not the cancellation. A workload
+// that writes keeps its other channels running.
+func (s *LBPolicySuite) TestExecuteCancelsOtherChannelsOnFailure() {
+	s.Run("read only", func() { s.testExecuteOnChannelFailure(true) })
+	s.Run("writes", func() { s.testExecuteOnChannelFailure(false) })
+}
+
+func (s *LBPolicySuite) testExecuteOnChannelFailure(readOnly bool) {
+	ctx := context.Background()
+	s.mgr.ExpectedCalls = nil
+	s.lbBalancer.ExpectedCalls = nil
+	s.mgr.EXPECT().GetShardLeaderList(mock.Anything, s.dbName, s.collectionName, s.collectionID, true).Return(s.channels, nil)
+	s.mgr.EXPECT().GetShard(mock.Anything, true, s.dbName, s.collectionName, s.collectionID, mock.Anything).Return(s.nodes, nil)
+	s.mgr.EXPECT().GetShard(mock.Anything, false, s.dbName, s.collectionName, s.collectionID, mock.Anything).Return(s.nodes, nil).Maybe()
+	s.mgr.EXPECT().GetClient(mock.Anything, mock.Anything).Return(s.qn, nil)
+	s.lbBalancer.EXPECT().RegisterNodeInfo(mock.Anything)
+	s.lbBalancer.EXPECT().CancelWorkload(mock.Anything, mock.Anything).Maybe()
+	s.lbBalancer.EXPECT().SelectNode(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, availableNodes []int64, nq int64) (int64, error) {
+		return availableNodes[0], nil
+	})
+
+	failed := merr.WrapErrParameterInvalidMsg("mock input error")
+	started := make(chan struct{})
+	canceled := atomic.NewBool(false)
+	siblingCalls := atomic.NewInt64(0)
+	// A read is canceled well before this; a write runs to its end.
+	wait := 200 * time.Millisecond
+	if readOnly {
+		wait = 10 * time.Second
+	}
+	err := s.lbPolicy.Execute(ctx, CollectionWorkLoad{
+		Db:             s.dbName,
+		CollectionName: s.collectionName,
+		CollectionID:   s.collectionID,
+		Nq:             1,
+		Exec: func(ctx context.Context, _ UniqueID, _ types.QueryNodeClient, channel string) error {
+			if channel == s.channels[0] {
+				// Fail only once the other channel is running.
+				<-started
+				return failed
+			}
+			if siblingCalls.Inc() == 1 {
+				close(started)
+			}
+			select {
+			case <-ctx.Done():
+				canceled.Store(true)
+				return ctx.Err()
+			case <-time.After(wait):
+				return nil
+			}
+		},
+		ReadOnly: readOnly,
+	})
+	s.ErrorIs(err, merr.ErrParameterInvalid)
+	s.Equal(readOnly, canceled.Load())
+	s.EqualValues(1, siblingCalls.Load(), "a canceled channel is not retried")
+}
+
 func (s *LBPolicySuite) TestExecuteScopedFanOutCoversEveryShard() {
 	ctx := context.Background()
 	s.lbPolicy.retryOnReplica = 1 // keep the doomed channel's retry budget short

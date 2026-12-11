@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
 
@@ -32,7 +33,9 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/copysegment"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
@@ -1174,4 +1177,79 @@ func (s *CopySegmentCheckerSuite) TestTryTimeoutJob_DoesNotOverwriteTerminalJob(
 	s.Equal(datapb.CopySegmentJobState_CopySegmentJobCompleted, updatedJob.GetState())
 	s.NotEqual("timeout", updatedJob.GetReason())
 	s.Equal(int64(123), updatedJob.GetTotalRows())
+}
+
+func (s *CopySegmentCheckerSuite) TestSnapshotRestoreLatencyMetrics_AfterReload() {
+	ctx := context.Background()
+	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	copies, err := copysegment.NewCopySegmentMeta(ctx, catalog, s.meta, s.dm.IndexMeta, nil, nil)
+	s.Require().NoError(err)
+	job := &copysegment.Job{
+		CopySegmentJob: &datapb.CopySegmentJob{
+			JobId:        100,
+			CollectionId: s.collectionID,
+			State:        datapb.CopySegmentJobState_CopySegmentJobExecuting,
+			StartTs:      uint64(time.Now().Add(-time.Hour).UnixNano()),
+		},
+		Tr: timerecord.NewTimeRecorder("copy segment job"),
+	}
+	s.Require().NoError(copies.AddJob(ctx, job))
+
+	recovered, err := copysegment.NewCopySegmentMeta(ctx, catalog, s.meta, s.dm.IndexMeta, nil, nil)
+	s.Require().NoError(err)
+	before := &dto.Metric{}
+	s.Require().NoError(metrics.CopySegmentJobLatency.Write(before))
+
+	checker := copysegment.NewCopySegmentChecker(ctx, s.meta, s.broker, s.alloc, recovered).(*copysegment.Checker)
+	defer checker.Close()
+	checker.FinishJob(recovered.GetJob(ctx, 100), 10)
+
+	completed := recovered.GetJob(ctx, 100)
+	s.Require().Equal(datapb.CopySegmentJobState_CopySegmentJobCompleted, completed.GetState())
+	after := &dto.Metric{}
+	s.Require().NoError(metrics.CopySegmentJobLatency.Write(after))
+	s.Require().Equal(before.GetHistogram().GetSampleCount()+1, after.GetHistogram().GetSampleCount())
+	want := time.Duration(completed.GetCompleteTs() - job.GetStartTs()).Milliseconds()
+	s.Require().Equal(float64(want), after.GetHistogram().GetSampleSum()-before.GetHistogram().GetSampleSum())
+}
+
+func (s *CopySegmentCheckerSuite) TestSnapshotRestoreLatencyMetrics_InvalidStartTime() {
+	for _, tc := range []struct {
+		name    string
+		startTs uint64
+	}{
+		{name: "missing"},
+		{name: "future", startTs: uint64(time.Now().Add(time.Hour).UnixNano())},
+	} {
+		s.Run(tc.name, func() {
+			ctx := context.Background()
+			catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+			copies, err := copysegment.NewCopySegmentMeta(ctx, catalog, s.meta, s.dm.IndexMeta, nil, nil)
+			s.Require().NoError(err)
+			started := time.Now()
+			job := &copysegment.Job{
+				CopySegmentJob: &datapb.CopySegmentJob{
+					JobId:        100,
+					CollectionId: s.collectionID,
+					State:        datapb.CopySegmentJobState_CopySegmentJobExecuting,
+					StartTs:      tc.startTs,
+				},
+				Tr: timerecord.NewTimeRecorder("copy segment job"),
+			}
+			s.Require().NoError(copies.AddJob(ctx, job))
+			before := &dto.Metric{}
+			s.Require().NoError(metrics.CopySegmentJobLatency.Write(before))
+
+			checker := copysegment.NewCopySegmentChecker(ctx, s.meta, s.broker, s.alloc, copies).(*copysegment.Checker)
+			defer checker.Close()
+			checker.FinishJob(job, 10)
+
+			after := &dto.Metric{}
+			s.Require().NoError(metrics.CopySegmentJobLatency.Write(after))
+			s.Require().Equal(before.GetHistogram().GetSampleCount()+1, after.GetHistogram().GetSampleCount())
+			elapsed := after.GetHistogram().GetSampleSum() - before.GetHistogram().GetSampleSum()
+			s.Require().GreaterOrEqual(elapsed, float64(0))
+			s.Require().LessOrEqual(elapsed, float64(time.Since(started).Milliseconds()))
+		})
+	}
 }

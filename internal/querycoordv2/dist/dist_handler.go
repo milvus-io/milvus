@@ -57,6 +57,7 @@ type distHandler struct {
 	scheduler    task.Scheduler
 	dist         *meta.DistributionManager
 	target       meta.TargetManagerInterface
+	broker       meta.Broker
 	mu           sync.Mutex // held while a distribution is fetched and handled, by the pull loop and SyncAll
 	stopOnce     sync.Once
 	lastUpdateTs int64
@@ -209,6 +210,7 @@ func (dh *distHandler) SetNotifyFunc(notifyFunc NotifyDelegatorChanges) {
 
 func (dh *distHandler) updateSegmentsDistribution(ctx context.Context, resp *querypb.GetDataDistributionResponse) {
 	updates := make([]*meta.Segment, 0, len(resp.GetSegments()))
+	var missingRows []*datapb.SegmentInfo
 	for _, s := range resp.GetSegments() {
 		// To maintain compatibility with older versions of QueryNode,
 		// QueryCoord should neither process nor interact with L0 segments.
@@ -224,6 +226,10 @@ func (dh *distHandler) updateSegmentsDistribution(ctx context.Context, resp *que
 				InsertChannel: s.GetChannel(),
 				Level:         s.GetLevel(),
 				IsSorted:      s.GetIsSorted(),
+				NumOfRows:     s.GetNumRows(),
+			}
+			if s.NumRows == nil {
+				missingRows = append(missingRows, segmentInfo)
 			}
 		}
 		updates = append(updates, &meta.Segment{
@@ -238,6 +244,18 @@ func (dh *distHandler) updateSegmentsDistribution(ctx context.Context, resp *que
 		})
 	}
 
+	if len(missingRows) > 0 {
+		ids := lo.Map(missingRows, func(segment *datapb.SegmentInfo, _ int) int64 { return segment.GetID() })
+		infos, err := dh.broker.GetSegmentInfo(ctx, ids...)
+		if err == nil {
+			rows := lo.SliceToMap(infos, func(info *datapb.SegmentInfo) (int64, int64) {
+				return info.GetID(), info.GetNumOfRows()
+			})
+			for _, segment := range missingRows {
+				segment.NumOfRows = rows[segment.GetID()]
+			}
+		}
+	}
 	if resp.GetIsDelta() {
 		dh.dist.SegmentDistManager.Patch(resp.GetNodeID(), updates, resp.GetRemovedSegmentIds())
 		return
@@ -446,6 +464,7 @@ func newDistHandler(
 	scheduler task.Scheduler,
 	dist *meta.DistributionManager,
 	targetMgr meta.TargetManagerInterface,
+	broker meta.Broker,
 	notifyFunc NotifyDelegatorChanges,
 	triggerTargetCheck TriggerUpdateTargetVersion,
 ) *distHandler {
@@ -457,6 +476,7 @@ func newDistHandler(
 		scheduler:   scheduler,
 		dist:        dist,
 		target:      targetMgr,
+		broker:      broker,
 		notifyFunc:  notifyFunc,
 
 		triggerTargetCheck: triggerTargetCheck,

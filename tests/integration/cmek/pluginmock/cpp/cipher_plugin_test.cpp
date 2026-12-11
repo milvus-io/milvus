@@ -133,6 +133,16 @@ main() {
         first->Update(17, 23, expected_ezk);
         auto second = newPlugin();
         second->Update(17, 23, expected_ezk);
+        auto [encryptor, payload_edek] = first->GetEncryptor(17, 23);
+        const std::string plaintext = "FMINDEX fixture payload";
+        auto ciphertext =
+            encryptor->Encrypt(plaintext.data(), plaintext.size());
+        require(ciphertext != plaintext,
+                "fixture encryption returned plaintext");
+        require(second->GetDecryptor(17, 23, payload_edek)
+                        ->Decrypt(ciphertext.data(), ciphertext.size()) ==
+                    plaintext,
+                "independent fixture instance could not decrypt the payload");
         auto first_edek = first->GetEncryptor(17, 23).second;
         auto second_edek = second->GetEncryptor(17, 23).second;
         require(first_edek != second_edek,
@@ -177,6 +187,42 @@ main() {
         }
         require(source_writer_rejected,
                 "import source context authorized a target writer");
+        auto imported = newPlugin();
+        require(
+            hexEncode(
+                imported->GetDecryptorForKeyset(17, 23, expected_ezk, edek)
+                    ->GetKey()) == expected_dek,
+            "stateless GetDecryptorForKeyset did not open the historical EDEK");
+        bool cache_unpopulated = false;
+        try {
+            static_cast<void>(imported->GetDecryptor(17, 23, edek));
+        } catch (const std::exception&) {
+            cache_unpopulated = true;
+        }
+        require(
+            cache_unpopulated,
+            "stateless GetDecryptorForKeyset populated ordinary read cache");
+        bool read_only = false;
+        try {
+            static_cast<void>(imported->GetEncryptor(17, 23));
+        } catch (const std::exception&) {
+            read_only = true;
+        }
+        require(read_only, "stateless decrypt enabled ordinary writes");
+        bool wrong_keyset_rejected = false;
+        try {
+            static_cast<void>(
+                imported->GetDecryptorForKeyset(17, 23, "wrong-key", edek));
+        } catch (const std::exception&) {
+            wrong_keyset_rejected = true;
+        }
+        require(wrong_keyset_rejected,
+                "GetDecryptorForKeyset accepted wrong keyset");
+        auto [pinned_writer, pinned_edek] =
+            imported->GetEncryptorForKeyset(17, 23, expected_ezk);
+        require(pinned_writer->GetKey() ==
+                    second->GetDecryptor(17, 23, pinned_edek)->GetKey(),
+                "target keyset failed to open the import writer's EDEK");
     } catch (const std::exception& error) {
         std::cerr << error.what() << std::endl;
         return 1;

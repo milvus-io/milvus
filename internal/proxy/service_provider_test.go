@@ -410,12 +410,17 @@ func TestProjectDescribeCollectionSchema_CopyOnWriteAndFinalization(t *testing.T
 // The struct sub-field origin marker is internal and never reaches users.
 func TestProjectDescribeCollectionSchemaStripsStructSubFieldOriginMarker(t *testing.T) {
 	added := &schemapb.FieldSchema{
-		FieldID:    common.StartOfUserFieldID + 2,
-		Name:       "profile[added]",
-		DataType:   schemapb.DataType_Array,
-		TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxCapacityKey, Value: "16"}},
+		FieldID:  common.StartOfUserFieldID + 2,
+		Name:     "profile[added]",
+		DataType: schemapb.DataType_Array,
+		TypeParams: []*commonpb.KeyValuePair{
+			{Key: common.MaxCapacityKey, Value: "16"},
+			{Key: common.EnableAnalyzerKey, Value: "true"},
+		},
 	}
 	schemautil.MarkAddedStructSubField(added)
+	added.ElementType = schemapb.DataType_VarChar
+	schemautil.MarkStructSubFieldTextMatch(added)
 	source := &schemapb.CollectionSchema{
 		Name: "collection",
 		StructArrayFields: []*schemapb.StructArrayFieldSchema{{
@@ -432,11 +437,18 @@ func TestProjectDescribeCollectionSchemaStripsStructSubFieldOriginMarker(t *test
 
 	projected, err := ProjectDescribeCollectionSchema(source, true)
 	assert.NoError(t, err)
-	for _, field := range projected.GetStructArrayFields()[0].GetFields() {
+	projectedFields := projected.GetStructArrayFields()[0].GetFields()
+	for _, field := range projectedFields {
 		assert.False(t, schemautil.IsAddedStructSubField(field), field.GetName())
-		assert.Equal(t, []*commonpb.KeyValuePair{{Key: common.MaxCapacityKey, Value: "16"}}, field.GetTypeParams())
 	}
+	assert.Equal(t, []*commonpb.KeyValuePair{{Key: common.MaxCapacityKey, Value: "16"}}, projectedFields[0].GetTypeParams())
+	assert.Equal(t, []*commonpb.KeyValuePair{
+		{Key: common.MaxCapacityKey, Value: "16"},
+		{Key: common.EnableAnalyzerKey, Value: "true"},
+		{Key: common.ArrayTextMatchKey, Value: "true"},
+	}, projectedFields[1].GetTypeParams())
 	assert.True(t, schemautil.IsAddedStructSubField(added), "the cached schema keeps the marker")
+	assert.Len(t, added.GetTypeParams(), 4, "the cached schema keeps both internal markers")
 }
 
 func TestDescribeCollectionCachedAndRemoteProjectionEquivalent(t *testing.T) {

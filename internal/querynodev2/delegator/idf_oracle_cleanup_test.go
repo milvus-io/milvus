@@ -19,8 +19,6 @@ package delegator
 import (
 	"bytes"
 	"context"
-	"fmt"
-	"math/rand"
 	"os"
 	"path"
 	"sync"
@@ -35,87 +33,9 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/storage"
-	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
-
-type syncTestSegment struct {
-	id    int64
-	stats map[int64]*storage.BM25Stats
-	cm    *mocks.ChunkManager
-}
-
-func syncCleanupTarget(t *testing.T, o *idfOracle, target *snapshot) {
-	t.Helper()
-	o.next.SetSnapshot(target)
-	require.NoError(t, o.SyncDistribution())
-	require.Equal(t, target.targetVersion, o.TargetVersion())
-}
-
-func syncTestFunctions(fieldIDs ...int64) []*schemapb.FunctionSchema {
-	functions := make([]*schemapb.FunctionSchema, 0, len(fieldIDs))
-	for _, fieldID := range fieldIDs {
-		functions = append(functions, &schemapb.FunctionSchema{
-			Type:           schemapb.FunctionType_BM25,
-			InputFieldIds:  []int64{fieldID - 1},
-			OutputFieldIds: []int64{fieldID},
-		})
-	}
-	return functions
-}
-
-func newSyncTestSegment(t *testing.T, id int64, stats map[int64]*storage.BM25Stats) *syncTestSegment {
-	seg := &syncTestSegment{id: id, stats: stats, cm: mocks.NewChunkManager(t)}
-	for fieldID, s := range stats {
-		data, err := s.Serialize()
-		require.NoError(t, err)
-		seg.cm.EXPECT().Reader(mock.Anything, seg.remotePath(fieldID)).RunAndReturn(
-			func(context.Context, string) (storage.FileReader, error) {
-				return &bytesFileReader{bytes.NewReader(data)}, nil
-			}).Maybe()
-	}
-	return seg
-}
-
-func (s *syncTestSegment) remotePath(fieldID int64) string {
-	return fmt.Sprintf("bm25stats/seg_%d/field_%d/0", s.id, fieldID)
-}
-
-func (s *syncTestSegment) loadInfo(fieldIDs ...int64) *querypb.SegmentLoadInfo {
-	logs := make([]*datapb.FieldBinlog, 0, len(fieldIDs))
-	for _, fieldID := range fieldIDs {
-		logs = append(logs, bm25LogsForField(fieldID, s.remotePath(fieldID))...)
-	}
-	return &querypb.SegmentLoadInfo{Bm25Logs: logs}
-}
-
-func (s *syncTestSegment) load(t *testing.T, o *idfOracle, fieldIDs ...int64) {
-	require.NoError(t, o.LoadSealed(context.Background(), s.id, s.loadInfo(fieldIDs...), s.cm))
-}
-
-func syncTestSnapshotUnreadable(version int64, readable []int64, unreadable ...int64) *snapshot {
-	snap := syncTestSnapshot(version, readable...)
-	for _, segID := range unreadable {
-		snap.dist[0].Segments = append(snap.dist[0].Segments, SegmentEntry{NodeID: 1, SegmentID: segID, TargetVersion: unreadableTargetVersion})
-	}
-	return snap
-}
-
-func reopenWithRetry(t *testing.T, o *idfOracle, seg *syncTestSegment, readable func() bool, hook func(), fieldIDs ...int64) {
-	t.Helper()
-	var once sync.Once
-	reopenBeforeLockHook = func() { once.Do(hook) }
-	defer func() { reopenBeforeLockHook = nil }()
-	var err error
-	for attempt := 0; attempt < 3; attempt++ {
-		err = o.LoadSealedForReopen(context.Background(), seg.id, seg.loadInfo(fieldIDs...), seg.cm, readable())
-		if err == nil || !merr.IsRetryableErr(err) {
-			break
-		}
-	}
-	require.NoError(t, err)
-}
 
 type idfCleanupCall struct {
 	done chan struct{}
@@ -170,7 +90,7 @@ func TestIDFCleanupDoesNotBlockReadersOrSchemaSync(t *testing.T) {
 	kept.load(t, o, 102)
 	// Keep the obsolete entry inactive: this isolates physical cleanup from
 	// the separate activation-state reconciliation performed under the lock.
-	syncCleanupTarget(t, o, syncTestSnapshotUnreadable(2, []int64{2}, 1))
+	syncWithHook(t, o, syncTestSnapshotUnreadable(2, []int64{2}, 1), func() {})
 	diskBefore := o.diskSize()
 	old, release, cleanup := blockIDFCleanup(t, o, 1, syncTestSnapshot(3, 2))
 
@@ -237,7 +157,7 @@ func TestIDFReloadDoesNotWaitForCleanup(t *testing.T) {
 			assert.Equal(t, fresh.stats[102].NumRow(), stats[102].NumRow())
 			assert.Equal(t, entry.diskSize, o.diskSize())
 			assertCurrentField(t, o, 102, storage.NewBM25Stats())
-			syncCleanupTarget(t, o, syncTestSnapshot(3, 1))
+			syncWithHook(t, o, syncTestSnapshot(3, 1), func() {})
 			assertCurrentField(t, o, 102, fresh.stats[102])
 		})
 	}
@@ -306,7 +226,7 @@ func TestIDFCleanupDoesNotWaitForReopenDownload(t *testing.T) {
 			assert.ElementsMatch(t, []int64{102, 104}, entry.FieldList())
 			assert.Equal(t, entry.diskSize, o.diskSize())
 			assertCurrentField(t, o, 102, storage.NewBM25Stats())
-			syncCleanupTarget(t, o, syncTestSnapshot(4, 1))
+			syncWithHook(t, o, syncTestSnapshot(4, 1), func() {})
 			assertCurrentField(t, o, 102, stats[102])
 			assertCurrentField(t, o, 104, stats[104])
 		})
@@ -381,7 +301,7 @@ func TestIDFObserveRemovedEntryIsRetryable(t *testing.T) {
 	require.True(t, ok)
 	view, err := observeForReopen(old, true)
 	require.NoError(t, err)
-	syncCleanupTarget(t, o, syncTestSnapshot(1))
+	syncWithHook(t, o, syncTestSnapshot(1), func() {})
 	for _, activate := range []bool{false, true} {
 		_, err := observeForReopen(old, activate)
 		require.True(t, merr.IsRetryableErr(err))
@@ -475,46 +395,6 @@ func TestIDFLoadCrossesFirstTargetSkipsPreload(t *testing.T) {
 	assert.False(t, entry.activate.Load())
 	assertCurrentField(t, o, 102, storage.NewBM25Stats())
 
-	syncCleanupTarget(t, o, syncTestSnapshot(2, 1))
+	syncWithHook(t, o, syncTestSnapshot(2, 1), func() {})
 	assertCurrentField(t, o, 102, stats)
-}
-
-func TestReopenAddsFieldWhileSyncDeactivatesSegment(t *testing.T) {
-	r := rand.New(rand.NewSource(10))
-	o := newSyncTestOracle(t, 102, 104)
-	seg := newSyncTestSegment(t, 1, map[int64]*storage.BM25Stats{
-		102: randomSyncTestStats(r, 3),
-		104: randomSyncTestStats(r, 4),
-	})
-	seg.load(t, o, 102) // preloaded, active
-	syncCleanupTarget(t, o, syncTestSnapshot(1, 1))
-
-	readable := true
-	reopenWithRetry(t, o, seg, func() bool { return readable }, func() {
-		syncCleanupTarget(t, o, syncTestSnapshotUnreadable(2, nil, 1))
-		readable = false
-	}, 102, 104)
-
-	syncCleanupTarget(t, o, syncTestSnapshot(3, 1))
-	assertCurrentField(t, o, 102, seg.stats[102])
-	assertCurrentField(t, o, 104, seg.stats[104])
-}
-
-func TestReopenActivatesWhileSyncFunctionsDropsField(t *testing.T) {
-	r := rand.New(rand.NewSource(11))
-	o := newSyncTestOracle(t, 102, 104)
-	o.targetVersion.Store(1)
-	seg := newSyncTestSegment(t, 1, map[int64]*storage.BM25Stats{
-		102: randomSyncTestStats(r, 3),
-		104: randomSyncTestStats(r, 4),
-	})
-	seg.load(t, o, 102, 104) // inactive
-
-	reopenWithRetry(t, o, seg, func() bool { return true }, func() {
-		require.NoError(t, o.SyncFunctions(syncTestFunctions(104)))
-	}, 104)
-
-	_, err := o.current.GetStats(102)
-	assert.Error(t, err)
-	assertCurrentField(t, o, 104, seg.stats[104])
 }

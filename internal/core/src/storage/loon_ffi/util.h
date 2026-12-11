@@ -13,8 +13,12 @@
 
 #include <memory>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 
+#include "common/FieldMeta.h"
 #include "common/type_c.h"
+#include "milvus-storage/column_groups.h"
 #include "milvus-storage/ffi_c.h"
 #include "milvus-storage/manifest.h"
 #include "milvus-storage/properties.h"
@@ -77,7 +81,58 @@ ToCStorageConfig(const milvus::storage::StorageConfig& config);
 std::shared_ptr<milvus_storage::api::Manifest>
 GetLoonManifest(
     const std::string& path,
-    const std::shared_ptr<milvus_storage::api::Properties>& properties);
+    const std::shared_ptr<const milvus_storage::api::Properties>& properties);
+
+inline constexpr const char* kExternalStructBindingsStatKey =
+    "external.struct_bindings";
+
+struct ExternalStructBindings {
+    std::unordered_map<int64_t, std::string> field_bindings;
+};
+
+std::shared_ptr<const ExternalStructBindings>
+ReadExternalStructBindings(const milvus_storage::api::Manifest& manifest);
+std::shared_ptr<const ExternalStructBindings>
+ReadExternalStructBindings(const LoonManifest& manifest);
+
+bool
+IsOrdinaryExternalStructChildBound(const milvus::FieldMeta& field,
+                                   bool ordinary_child,
+                                   const ExternalStructBindings* bindings);
+
+// Immutable source-to-target column bindings persisted by milvus-table.
+struct MilvusTableFieldIdMapping {
+    std::unordered_map<int64_t, std::string> physical_columns;
+    std::unordered_map<std::string, int64_t> target_fields;
+};
+
+inline constexpr const char* kMilvusTableFieldIdMappingProperty =
+    "milvus_table.field_id_mapping";
+
+// Parse a canonical nonnegative int64 field ID string (no sign or leading
+// zeros except "0"). Returns std::nullopt on any non-canonical or invalid text.
+std::optional<int64_t>
+TryParseCanonicalFieldID(std::string_view value);
+
+// The shared JSON contract is {canonical nonnegative int64 target ID string:
+// canonical nonnegative int64 source ID string}, with unique IDs on both sides.
+// Invalid metadata throws DataFormatBroken; import adapters translate that at
+// their input boundary. Coverage and cross-file checks belong to the caller.
+MilvusTableFieldIdMapping
+ParseMilvusTableFieldIdMapping(const std::string& encoded);
+
+// Milvus-table only: resolve explicit bindings or validate numeric legacy
+// column names and construct identity bindings. Never use this fallback for
+// other external formats, whose physical column names need not be numeric.
+std::shared_ptr<const MilvusTableFieldIdMapping>
+ResolveMilvusTableFieldIdMapping(
+    const milvus_storage::api::ColumnGroups& column_groups);
+
+// Returns nullptr only for a fully legacy column-group set with no mapping
+// property. Corrupt or inconsistent persisted metadata is rejected.
+std::shared_ptr<const MilvusTableFieldIdMapping>
+ReadMilvusTableFieldIdMapping(
+    const milvus_storage::api::ColumnGroups& column_groups);
 
 /**
  * @brief Inject every external_spec-derived property for external collections.

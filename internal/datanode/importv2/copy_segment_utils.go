@@ -25,6 +25,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
@@ -33,19 +34,22 @@ import (
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	objectstore "github.com/milvus-io/milvus/pkg/v3/objectstorage/store"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	sharedsnapshot "github.com/milvus-io/milvus/pkg/v3/snapshotio"
+	snapshotformat "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 // SegmentFiles organizes source files by type for copy operations.
-// InsertBinlogs come from manifest (when storage_version >= StorageV3) or PB
-// (otherwise). V3 text/JSON physical files are also manifest-owned; the PB
-// fields remain metadata only.
+// InsertBinlogs holds manifest-owned physical files for ordinary StorageV3,
+// including External Collections after excluding external references, or PB paths for V1/V2.
+// V3 TEXT/JSON PB fields remain metadata only.
 type SegmentFiles struct {
-	// From manifest (when storage_version >= StorageV3) or pb (when < StorageV3)
+	// Includes the pinned manifest and its column/delta/stats files for V3.
 	InsertBinlogs []string
 
 	// LOB files at partition level (only for StorageV3+ with TEXT fields)
@@ -63,21 +67,39 @@ type SegmentFiles struct {
 	JSONStats    []string
 }
 
+type segmentCopyPlan struct {
+	mappings map[string]string
+}
+
 // copyObjectWithTimeout bounds one provider-managed copy operation. Retrying
 // the whole call here is unsafe for asynchronous providers such as Azure.
 func copyObjectWithTimeout(
 	ctx context.Context,
-	copier storage.CrossBucketCopier,
+	targetStore objectstore.ObjectStore,
 	sourceBucket string,
 	sourceObject string,
 	targetBucket string,
 	targetObject string,
+	completed func(int64),
 ) error {
 	timeout := paramtable.Get().DataNodeCfg.ImportCopyObjectTimeout.GetAsDuration(time.Second)
 	copyCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	err := copier.CopyCrossBucket(copyCtx, sourceBucket, sourceObject, targetBucket, targetObject)
+	size, err := targetStore.Copy(copyCtx, objectstore.CopyRequest{
+		Source:      objectstore.Object{Bucket: sourceBucket, Key: sourceObject},
+		Destination: objectstore.Object{Bucket: targetBucket, Key: targetObject},
+	})
+	// Record confirmed writes before reporting size or cancellation errors.
+	// A failed size lookup must not hide a destination from failure cleanup.
+	if completed != nil {
+		var sizeErr *objectstore.CopySizeError
+		if err == nil {
+			completed(size)
+		} else if errors.As(err, &sizeErr) {
+			completed(-1)
+		}
+	}
 	if ctxErr := copyCtx.Err(); ctxErr != nil {
 		return ctxErr
 	}
@@ -115,24 +137,6 @@ func transformManifestPath(
 	return targetManifestPath, nil
 }
 
-// listAllFiles recursively lists all files under the given path using WalkWithPrefix.
-// Returns (nil, error) if the walk fails.
-func listAllFiles(ctx context.Context, cm storage.ChunkManager, basePath string) ([]string, error) {
-	var files []string
-	walkPrefix := basePath
-	if !strings.HasSuffix(walkPrefix, "/") {
-		walkPrefix += "/"
-	}
-	err := cm.WalkWithPrefix(ctx, walkPrefix, true, func(info *storage.ChunkObjectInfo) bool {
-		files = append(files, info.FilePath)
-		return true
-	})
-	if err != nil {
-		return nil, err
-	}
-	return files, nil
-}
-
 // extractFromPb extracts file paths from FieldBinlog list (insert/delta/stats/bm25).
 func extractFromPb(fieldBinlogs []*datapb.FieldBinlog) []string {
 	var paths []string
@@ -142,15 +146,6 @@ func extractFromPb(fieldBinlogs []*datapb.FieldBinlog) []string {
 				paths = append(paths, path)
 			}
 		}
-	}
-	return paths
-}
-
-// extractIndexFiles extracts vector/scalar index file paths.
-func extractIndexFiles(indexInfos []*indexpb.IndexFilePathInfo) []string {
-	var paths []string
-	for _, info := range indexInfos {
-		paths = append(paths, info.GetIndexFilePaths()...)
 	}
 	return paths
 }
@@ -165,123 +160,71 @@ func buildIndexPathVersionByFile(source *datapb.CopySegmentSource) map[string]in
 	return versions
 }
 
-// extractTextIndexFiles extracts text index file paths.
-func extractTextIndexFiles(textIndexInfos map[int64]*datapb.TextIndexStats) []string {
-	var paths []string
-	for _, info := range textIndexInfos {
-		paths = append(paths, info.GetFiles()...)
-	}
-	return paths
-}
-
-// extractJSONFiles extracts JSON index files, separated by data format version.
-// Returns (jsonKeyFiles, jsonStatsFiles).
-func extractJSONFiles(jsonIndexInfos map[int64]*datapb.JsonKeyStats) ([]string, []string) {
-	var jsonKeyFiles []string
-	var jsonStatsFiles []string
-
-	for _, info := range jsonIndexInfos {
-		dataFormat := info.GetJsonKeyStatsDataFormat()
-		files := info.GetFiles()
-
-		if dataFormat < 2 {
-			// Legacy format (< v2) -> JSON Key Index
-			jsonKeyFiles = append(jsonKeyFiles, files...)
-		} else {
-			// New format (>= v2) -> JSON Stats
-			jsonStatsFiles = append(jsonStatsFiles, files...)
-		}
-	}
-
-	return jsonKeyFiles, jsonStatsFiles
-}
-
-// collectSegmentFiles collects all files to copy, organized by type.
-//
-// For InsertBinlogs, the decision is based on storage_version:
-//   - storage_version >= StorageV3 (3): MUST resolve from manifest_path.
-//     manifest_path missing → error. Listing fails → error. Empty file list → OK (no binlogs).
-//   - storage_version < StorageV3: use pb paths (traditional non-packed format).
-//
-// Delta/stats/BM25 and vector/scalar indexes still come from PB. Text/JSON
-// physical files come from PB only before StorageV3.
-func collectSegmentFiles(
-	ctx context.Context,
-	sourceCM storage.ChunkManager,
-	sourceStorageConfig *indexpb.StorageConfig,
-	source *datapb.CopySegmentSource,
+// collectSegmentFiles selects Restore copy inputs from the shared raw inventory.
+// External native references retain their URI in the copied manifest, not a copy task.
+func collectSegmentFiles(ctx context.Context, sourceCM storage.ChunkManager,
+	sourceStorageConfig *indexpb.StorageConfig, source *datapb.CopySegmentSource,
 ) (*SegmentFiles, error) {
+	inventory, err := sharedsnapshot.EnumerateSegmentFiles(ctx, &datapb.SegmentDescription{
+		SegmentId: source.GetSegmentId(), NumOfRows: source.GetNumOfRows(),
+		StorageVersion: source.GetStorageVersion(), ManifestPath: source.GetManifestPath(),
+		Binlogs: source.GetInsertBinlogs(), Deltalogs: source.GetDeltaBinlogs(),
+		Statslogs: source.GetStatsBinlogs(), Bm25Statslogs: source.GetBm25Binlogs(),
+		IndexFiles: source.GetIndexFiles(), TextIndexFiles: source.GetTextIndexFiles(),
+		JsonKeyIndexFiles: source.GetJsonKeyIndexFiles(),
+	}, func(ctx context.Context, descriptor string) (*snapshotformat.NativeManifestFiles, error) {
+		return packed.ReadManifestFiles(ctx, descriptor, sourceStorageConfig)
+	})
+	if err != nil {
+		return nil, merr.Wrap(err, "failed to enumerate segment files")
+	}
 	files := &SegmentFiles{}
-
-	if source.GetStorageVersion() >= storage.StorageV3 {
-		// StorageV3+: binlog paths MUST come from manifest
-		manifestPath := source.GetManifestPath()
-		if manifestPath == "" {
-			return nil, merr.WrapErrParameterInvalidMsg("storage_version=%d requires manifest_path but it is empty (segmentID=%d)",
-				source.GetStorageVersion(), source.GetSegmentId())
+	for _, ref := range inventory.Files {
+		nativeReference := ref.Type == snapshotstorage.SnapshotFileTypeStorageV3ManifestObject || ref.Type == snapshotstorage.SnapshotFileTypeStorageV3LOBFile
+		if source.GetIsExternalCollection() && nativeReference && strings.Contains(ref.Path, "://") {
+			uri, err := url.Parse(ref.Path)
+			if err != nil {
+				return nil, merr.WrapErrDataIntegrityMsg("invalid external manifest reference")
+			}
+			if uri.Scheme != "" {
+				// Only native references are external. The manifest object and
+				// snapshot-selected indexes must still be copied, even as URIs.
+				if uri.Host == "" || uri.User != nil {
+					return nil, merr.WrapErrDataIntegrityMsg("invalid external manifest URI")
+				}
+				continue
+			}
 		}
-
-		basePath, _, err := packed.UnmarshalManifestPath(manifestPath)
-		if err != nil {
-			return nil, merr.Wrapf(err, "failed to unmarshal manifest path %q for segment %d", manifestPath, source.GetSegmentId())
+		// Check original paths before normalization/deduplication can hide aliases.
+		if source.GetSourceRootPath() != "" {
+			if _, err := remapSourceRootPath(ref.Path, source, &datapb.CopySegmentTarget{}); err != nil {
+				return nil, err
+			}
 		}
-		// The manifest base is the complete ChunkManager key on every backend;
-		// only foreign snapshot URIs need their object key extracted.
-		walkBasePath := snapshotstorage.NormalizeSnapshotObjectPath(basePath)
-		if strings.TrimSpace(walkBasePath) == "" {
-			return nil, merr.WrapErrDataIntegrityMsg("storage v3 segment %d has an empty manifest base path", source.GetSegmentId())
+		if err := snapshotstorage.ValidateSnapshotObjectPathForBucket(sourceCM, "restore source", ref.Path, sourceStorageConfig.GetBucketName()); err != nil {
+			return nil, err
 		}
-
-		allFiles, listErr := listAllFiles(ctx, sourceCM, walkBasePath)
-		if listErr != nil {
-			return nil, merr.Wrapf(listErr, "failed to list files from manifest base path %q for segment %d", basePath, source.GetSegmentId())
+		switch ref.Type {
+		case snapshotstorage.SnapshotFileTypeStorageV3LOBFile:
+			files.LobFiles = append(files.LobFiles, ref.Path)
+		case snapshotstorage.SnapshotFileTypeDeltaBinlog:
+			files.DeltaBinlogs = append(files.DeltaBinlogs, ref.Path)
+		case snapshotstorage.SnapshotFileTypeStatsBinlog:
+			files.StatsBinlogs = append(files.StatsBinlogs, ref.Path)
+		case snapshotstorage.SnapshotFileTypeBM25StatsBinlog:
+			files.Bm25Binlogs = append(files.Bm25Binlogs, ref.Path)
+		case snapshotstorage.SnapshotFileTypeIndexFile:
+			files.VectorScalarIndex = append(files.VectorScalarIndex, ref.Path)
+		case snapshotstorage.SnapshotFileTypeTextIndexFile:
+			files.TextIndex = append(files.TextIndex, ref.Path)
+		case snapshotstorage.SnapshotFileTypeJSONKeyIndexFile:
+			files.JSONKeyIndex = append(files.JSONKeyIndex, ref.Path)
+		case snapshotstorage.SnapshotFileTypeJSONStatsFile:
+			files.JSONStats = append(files.JSONStats, ref.Path)
+		default:
+			files.InsertBinlogs = append(files.InsertBinlogs, ref.Path)
 		}
-
-		// Empty file list is OK for V3 — segment may have only deltas and no insert binlogs
-		files.InsertBinlogs = allFiles
-		mlog.Info(context.TODO(), "collected InsertBinlogs from manifest",
-			mlog.String("basePath", basePath),
-			mlog.Int("fileCount", len(allFiles)),
-			mlog.Int64("storageVersion", source.GetStorageVersion()))
-
-		// Collect LOB files owned by THIS segment from the manifest.
-		// LOB files live at partition level ({root}/insert_log/{coll}/{part}/lobs/),
-		// but multiple segments share that directory. We must only copy the files
-		// referenced by this segment's manifest to preserve the invariant that
-		// each LOB file belongs to exactly one segment.
-		lobFileInfos, lobErr := packed.GetManifestLobFiles(manifestPath, sourceStorageConfig)
-		if lobErr != nil {
-			return nil, merr.Wrapf(lobErr, "failed to collect LOB files from manifest for segment %d", source.GetSegmentId())
-		} else if len(lobFileInfos) > 0 {
-			// Manifest::ToAbsolutePaths expands entries against the manifest
-			// base, which is already the complete ChunkManager key.
-			files.LobFiles = lobFileInfosToPaths(lobFileInfos)
-			mlog.Info(context.TODO(), "collected LOB files from segment manifest",
-				mlog.String("manifestPath", manifestPath),
-				mlog.Int("lobFileCount", len(files.LobFiles)))
-		}
-	} else {
-		// StorageV1/V2: use pb paths (traditional non-packed format)
-		files.InsertBinlogs = extractFromPb(source.GetInsertBinlogs())
-		mlog.Info(context.TODO(), "using InsertBinlogs from pb",
-			mlog.Int("fileCount", len(files.InsertBinlogs)),
-			mlog.Int64("storageVersion", source.GetStorageVersion()))
 	}
-
-	// Other types from pb
-	files.DeltaBinlogs = extractFromPb(source.GetDeltaBinlogs())
-	files.StatsBinlogs = extractFromPb(source.GetStatsBinlogs())
-	files.Bm25Binlogs = extractFromPb(source.GetBm25Binlogs())
-	files.VectorScalarIndex = extractIndexFiles(source.GetIndexFiles())
-
-	// For V3, text/json stats files live under basePath/_stats/ and are already
-	// included in InsertBinlogs via listAllFiles(). Skip pb extraction to avoid
-	// using potentially stale or wrong-format paths from etcd metadata.
-	if source.GetStorageVersion() < storage.StorageV3 {
-		files.TextIndex = extractTextIndexFiles(source.GetTextIndexFiles())
-		files.JSONKeyIndex, files.JSONStats = extractJSONFiles(source.GetJsonKeyIndexFiles())
-	}
-
 	return files, nil
 }
 
@@ -349,73 +292,95 @@ func generateMappingsFromFiles(
 	if err := addMappings(files.LobFiles, FileTypeLOB); err != nil {
 		return nil, err
 	}
-	if source.GetStorageVersion() == storage.StorageV2 && source.GetManifestPath() != "" {
-		if err := addMappings([]string{source.GetManifestPath()}, BinlogTypeInsert); err != nil {
-			return nil, err
-		}
-	}
 
 	return mappings, nil
 }
 
-// CopySegmentAndIndexFiles copies all segment files and index files sequentially.
-func CopySegmentAndIndexFiles(
-	ctx context.Context,
-	sourceCM storage.ChunkManager,
-	sourceStorageConfig *indexpb.StorageConfig,
-	copier storage.CrossBucketCopier,
-	sourceBucket string,
-	targetBucket string,
-	source *datapb.CopySegmentSource,
-	target *datapb.CopySegmentTarget,
-	logFields []mlog.Field,
-) (*datapb.CopySegmentResult, []string, error) {
-	if copier == nil {
-		return nil, nil, merr.WrapErrServiceInternalMsg("cross-bucket copier is nil")
+// prepareSegmentCopy enumerates physical files and resolves target IDs without writing.
+// Logical PB summary paths are added only during completion, never to the copy plan.
+func prepareSegmentCopy(ctx context.Context, sourceCM storage.ChunkManager, config *indexpb.StorageConfig,
+	source *datapb.CopySegmentSource, target *datapb.CopySegmentTarget,
+) (*segmentCopyPlan, error) {
+	// Validate the native manifest entry before opening it. Physical references
+	// are checked by collection/mapping below before this segment writes files or
+	// commits metadata. Other segment workers may already have written outputs;
+	// on failure, the task joins all workers and retains confirmed writes for cleanup.
+	if source.GetStorageVersion() >= storage.StorageV3 && source.GetSourceRootPath() != "" {
+		base, _, err := packed.UnmarshalManifestPath(source.GetManifestPath())
+		if err != nil {
+			return nil, merr.Wrap(err, "invalid source manifest path")
+		}
+		if _, err := remapSourceRootPath(base, source, target); err != nil {
+			return nil, err
+		}
 	}
-
-	segmentID := source.GetSegmentId()
-	useManifest := source.GetStorageVersion() >= storage.StorageV3
-
-	mlog.Info(context.TODO(), "start copying segment and index files",
-		mlog.Int64("sourceSegmentID", segmentID),
-		mlog.Int64("storageVersion", source.GetStorageVersion()),
-		mlog.Bool("useManifest", useManifest),
-		mlog.Bool("isExternalCollection", source.GetIsExternalCollection()))
-
-	// Step 1: Collect all files to copy
-	files, err := collectSegmentFiles(ctx, sourceCM, sourceStorageConfig, source)
+	files, err := collectSegmentFiles(ctx, sourceCM, config, source)
 	if err != nil {
-		return nil, nil, merr.Wrap(err, "failed to collect segment files")
+		return nil, merr.Wrap(err, "failed to collect segment files")
 	}
-
-	// Step 2: Generate src->dst mappings for file copying
 	mappings, err := generateMappingsFromFiles(files, source, target)
 	if err != nil {
-		return nil, nil, merr.Wrap(err, "failed to generate file mappings")
+		return nil, merr.Wrap(err, "failed to generate file mappings")
 	}
-	// Step 3: Execute all copy operations
-	copiedFiles := make([]string, 0, len(mappings))
-	for src, dst := range mappings {
-		copySource := snapshotstorage.NormalizeSnapshotObjectPath(src)
-		mlog.Debug(context.TODO(), "copying file",
-			mlog.String("src", snapshotstorage.RedactSnapshotObjectPath(src)),
-			mlog.String("dst", dst))
+	// Validate index metadata and destination layout before any physical copy.
+	// Completion rebuilds the result after adding logical-only binlog paths.
+	if _, _, _, err := buildIndexInfoFromSource(source, target, mappings); err != nil {
+		return nil, merr.Wrap(err, "failed to build index info")
+	}
+	return &segmentCopyPlan{mappings: mappings}, nil
+}
 
-		if err := copyObjectWithTimeout(ctx, copier, sourceBucket, copySource, targetBucket, dst); err != nil {
+// segmentCopyFiles validates and deduplicates physical copies within a segment.
+// Different segments can copy shared immutable LOBs independently.
+func segmentCopyFiles(plan *segmentCopyPlan) ([]snapshotstorage.FileCopy, error) {
+	sources := make([]string, 0, len(plan.mappings))
+	for source := range plan.mappings {
+		sources = append(sources, source)
+	}
+	return sharedsnapshot.PlanFileCopies(sources, func(source string) (snapshotstorage.FileCopy, error) {
+		return snapshotstorage.FileCopy{SourcePath: source, DestinationPath: plan.mappings[source]}, nil
+	})
+}
+
+// copySegmentFiles records confirmed writes before reporting cancellation. CopyFiles
+// drains every active callback before this cleanup list can be consumed.
+func copySegmentFiles(ctx context.Context, permits chan struct{}, items []snapshotstorage.FileCopy,
+	targetStore objectstore.ObjectStore, sourceBucket, targetBucket string, logFields []mlog.Field,
+) ([]string, error) {
+	if targetStore == nil {
+		return nil, merr.WrapErrServiceInternalMsg("snapshot target store is nil")
+	}
+	report, err := sharedsnapshot.ExecuteFileCopies(ctx, items, permits, func(copyCtx context.Context, file snapshotstorage.FileCopy) (sharedsnapshot.FileCopyOutcome, error) {
+		var outcome sharedsnapshot.FileCopyOutcome
+		src, dst := file.SourcePath, file.DestinationPath
+		copySource := snapshotstorage.NormalizeSnapshotObjectPath(src)
+		mlog.Debug(copyCtx, "copying file",
+			mlog.String("src", snapshotstorage.RedactSnapshotObjectPath(src)), mlog.String("dst", dst))
+		if err := copyObjectWithTimeout(copyCtx, targetStore, sourceBucket, copySource, targetBucket, dst, func(size int64) {
+			outcome.Confirmed = true
+			outcome.Bytes = size
+		}); err != nil {
 			fields := make([]mlog.Field, 0, len(logFields)+3)
 			fields = append(fields, logFields...)
 			fields = append(fields, mlog.String("src", snapshotstorage.RedactSnapshotObjectPath(src)), mlog.String("dst", dst), mlog.Err(err))
-			mlog.Warn(context.TODO(), "failed to copy file", fields...)
-			return nil, copiedFiles, merr.Wrapf(err, "failed to copy file from %s to %s", snapshotstorage.RedactSnapshotObjectPath(src), dst)
+			mlog.Warn(copyCtx, "failed to copy file", fields...)
+			return outcome, merr.Wrapf(err, "failed to copy file from %s to %s", snapshotstorage.RedactSnapshotObjectPath(src), dst)
 		}
-		copiedFiles = append(copiedFiles, dst)
+		return outcome, nil
+	}, nil)
+	return report.CopiedPaths, err
+}
+
+// completeSegmentCopy builds Restore metadata only after all physical copies finish.
+func completeSegmentCopy(ctx context.Context,
+	source *datapb.CopySegmentSource, target *datapb.CopySegmentTarget, plan *segmentCopyPlan,
+) (*datapb.CopySegmentResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-
-	mlog.Info(context.TODO(), "all files copied successfully",
-		mlog.Int("fileCount", len(mappings)))
-
-	// Step 3.5: When manifest is used (StorageV3+), physical paths were
+	mappings := plan.mappings
+	useManifest := source.GetStorageVersion() >= storage.StorageV3
+	// Step 1: When manifest is used (StorageV3+), physical paths were
 	// collected from the manifest, but generateSegmentInfoFromSource still
 	// needs mappings for the protobuf paths (which for V3 are summaries whose
 	// LogPath may be empty or a manifest-internal key). Add those "logical-only"
@@ -433,7 +398,7 @@ func CopySegmentAndIndexFiles(
 			for _, srcPath := range logicalPaths {
 				dstPath, pathErr := generateTargetPath(srcPath, source, target)
 				if pathErr != nil {
-					return nil, copiedFiles, merr.Wrapf(pathErr, "failed to generate target path for protobuf binlog %s", srcPath)
+					return nil, merr.Wrapf(pathErr, "failed to generate target path for protobuf binlog %s", srcPath)
 				}
 				mappings[srcPath] = dstPath
 			}
@@ -442,37 +407,38 @@ func CopySegmentAndIndexFiles(
 			mlog.Int("pbPathCount", logicalPathCount))
 	}
 
-	// Step 4: Build index metadata from source
+	// Step 2: Build index metadata from source
 	indexInfos, textIndexInfos, jsonKeyIndexInfos, err := buildIndexInfoFromSource(source, target, mappings)
 	if err != nil {
-		return nil, copiedFiles, merr.Wrap(err, "failed to build index info")
+		return nil, merr.Wrap(err, "failed to build index info")
 	}
 
-	// Step 5: Generate segment metadata with path mappings
+	// Step 3: Generate segment metadata with path mappings
 	segmentInfo, err := generateSegmentInfoFromSource(source, target, mappings)
 	if err != nil {
-		return nil, copiedFiles, merr.Wrap(err, "failed to generate segment info")
+		return nil, merr.Wrap(err, "failed to generate segment info")
 	}
 
-	// Step 6: Compress paths
+	// Step 4: Compress paths
 	err = binlog.CompressBinLogs(segmentInfo.GetBinlogs(), segmentInfo.GetStatslogs(),
 		segmentInfo.GetDeltalogs(), segmentInfo.GetBm25Logs())
 	if err != nil {
-		return nil, copiedFiles, merr.Wrap(err, "failed to compress binlog paths")
+		return nil, merr.Wrap(err, "failed to compress binlog paths")
 	}
 
+	// Step 5: Shorten index and JSON stats paths for the DataCoord-facing result.
 	for _, indexInfo := range indexInfos {
 		indexInfo.IndexFilePaths = shortenIndexFilePaths(indexInfo.IndexFilePaths)
 	}
 
 	jsonKeyIndexInfos = shortenJSONStatsPath(jsonKeyIndexInfos)
 
-	mlog.Info(context.TODO(), "path compression completed",
+	mlog.Info(ctx, "path compression completed",
 		mlog.Int("binlogFields", len(segmentInfo.GetBinlogs())),
 		mlog.Int("indexCount", len(indexInfos)),
 		mlog.Int("jsonStatsCount", len(jsonKeyIndexInfos)))
 
-	// Step 7: Build result
+	// Step 6: Build result
 	result := &datapb.CopySegmentResult{
 		SegmentId:         segmentInfo.GetSegmentID(),
 		ImportedRows:      segmentInfo.GetImportedRows(),
@@ -485,17 +451,17 @@ func CopySegmentAndIndexFiles(
 		JsonKeyIndexInfos: jsonKeyIndexInfos,
 	}
 
-	// Step 8: Transform and propagate manifest_path.
+	// Step 7: Transform and propagate manifest_path.
 	if useManifest {
 		targetManifestPath, err := transformManifestPath(source.GetManifestPath(), source, target)
 		if err != nil {
-			return nil, copiedFiles, merr.Wrap(err, "failed to transform manifest path")
+			return nil, merr.Wrap(err, "failed to transform manifest path")
 		}
 		result.ManifestPath = targetManifestPath
 	} else if source.GetStorageVersion() == storage.StorageV2 && source.GetManifestPath() != "" {
 		targetManifestPath, ok := mappings[source.GetManifestPath()]
 		if !ok {
-			return nil, copiedFiles, merr.WrapErrDataIntegrityMsg(
+			return nil, merr.WrapErrDataIntegrityMsg(
 				"missing copied StorageV2 manifest mapping for segment %d",
 				source.GetSegmentId(),
 			)
@@ -503,10 +469,10 @@ func CopySegmentAndIndexFiles(
 		result.ManifestPath = targetManifestPath
 	}
 
-	mlog.Info(context.TODO(), "copy segment and index files completed successfully",
+	mlog.Info(ctx, "copy segment and index files completed successfully",
 		mlog.Int64("importedRows", result.ImportedRows))
 
-	return result, copiedFiles, nil
+	return result, nil
 }
 
 // transformFieldBinlogs transforms source FieldBinlog list to destination by replacing paths
@@ -859,6 +825,7 @@ func buildIndexInfoFromSource(
 			IndexSize:                 int64(srcIndex.GetSerializedSize()),
 			CurrentIndexVersion:       srcIndex.GetCurrentIndexVersion(),
 			CurrentScalarIndexVersion: srcIndex.GetCurrentScalarIndexVersion(),
+			EncryptionState:           srcIndex.GetEncryptionState(),
 			IndexName:                 srcIndex.GetIndexName(),
 			IndexType:                 srcIndex.GetIndexType(),
 			IndexStorePathVersion:     srcIndex.GetIndexStorePathVersion(),
@@ -936,18 +903,6 @@ func buildIndexInfoFromSource(
 // ============================================================================
 // File Type Constants
 // ============================================================================
-
-// lobFileInfosToPaths extracts manifest-expanded paths from LobFileInfo structs.
-// The manifest deserializer (Manifest::ToAbsolutePaths) expands entries against
-// the manifest base, which is the complete ChunkManager key on every backend,
-// so the paths are used as-is.
-func lobFileInfosToPaths(infos []packed.LobFileInfo) []string {
-	paths := make([]string, 0, len(infos))
-	for _, info := range infos {
-		paths = append(paths, info.Path)
-	}
-	return paths
-}
 
 // File type constants used for path identification and generation.
 // These constants match the directory names in Milvus storage paths.
@@ -1190,4 +1145,37 @@ func shortenJSONStatsFilePath(fullPath string, stats *datapb.JsonKeyStats) strin
 
 	// If already shortened or no json_stats found, return as-is
 	return fullPath
+}
+
+// CopySegmentAndIndexFiles executes the Restore preparation, copy, and manifest
+// completion stages for a single segment.
+func CopySegmentAndIndexFiles(
+	ctx context.Context,
+	permits chan struct{},
+	sourceCM storage.ChunkManager,
+	sourceStorageConfig *indexpb.StorageConfig,
+	targetStore objectstore.ObjectStore,
+	sourceBucket string,
+	targetBucket string,
+	source *datapb.CopySegmentSource,
+	target *datapb.CopySegmentTarget,
+	logFields []mlog.Field,
+) (*datapb.CopySegmentResult, []string, error) {
+	if targetStore == nil {
+		return nil, nil, merr.WrapErrServiceInternalMsg("cross-bucket targetStore is nil")
+	}
+	plan, err := prepareSegmentCopy(ctx, sourceCM, sourceStorageConfig, source, target)
+	if err != nil {
+		return nil, nil, err
+	}
+	items, err := segmentCopyFiles(plan)
+	if err != nil {
+		return nil, nil, err
+	}
+	copied, err := copySegmentFiles(ctx, permits, items, targetStore, sourceBucket, targetBucket, logFields)
+	if err != nil {
+		return nil, copied, err
+	}
+	result, err := completeSegmentCopy(ctx, source, target, plan)
+	return result, copied, err
 }

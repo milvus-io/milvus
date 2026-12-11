@@ -33,6 +33,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -49,12 +50,16 @@
 #include "common/Vector.h"
 #include "common/protobuf_utils.h"
 #include "exec/QueryContext.h"
+#include "exec/expression/ConjunctExpr.h"
 #include "exec/expression/EvalCtx.h"
+#include "exec/expression/ExprCacheFlight.h"
 #include "exec/expression/MatchExpr.h"
+#include "exec/expression/LogicalUnaryExpr.h"
 #include "expr/ITypeExpr.h"
 #include "gtest/gtest.h"
 #include "index/Index.h"
 #include "index/InvertedIndexTantivy.h"
+#include "index/TextMatchIndex.h"
 #include "knowhere/comp/index_param.h"
 #include "pb/common.pb.h"
 #include "pb/schema.pb.h"
@@ -455,6 +460,54 @@ TEST_F(MatchExprTest, MatchExactZero) {
         });
 }
 
+TEST_F(MatchExprTest, ElementFilterConstantRangePredicates) {
+    ScopedSchemaHandle handle(*schema_);
+    for (bool constant : {false, true}) {
+        for (bool offset_mode : {false, true}) {
+            const auto expression =
+                std::string(offset_mode ? "id == 0 && " : "") +
+                "element_filter(struct_array, " + (constant ? "not (" : "(") +
+                "$[sub_int] > 5 && $[sub_int] < 3))";
+            SCOPED_TRACE(expression);
+            const auto bytes = handle.Parse(expression);
+            proto::plan::PlanNode node;
+            ASSERT_TRUE(node.ParseFromArray(bytes.data(), bytes.size()));
+            const auto& predicate = node.query().predicates();
+            ASSERT_TRUE(predicate.has_element_filter_expr());
+            const auto& element =
+                predicate.element_filter_expr().element_expr();
+            if (constant) {
+                ASSERT_TRUE(element.has_always_true_expr());
+            } else {
+                ASSERT_TRUE(element.has_unary_expr());
+                ASSERT_EQ(element.unary_expr().op(),
+                          proto::plan::UnaryExpr::Not);
+                ASSERT_TRUE(
+                    element.unary_expr().child().has_always_true_expr());
+            }
+
+            auto plan =
+                CreateRetrievePlanByExpr(schema_, bytes.data(), bytes.size());
+            auto result = seg_->Retrieve(nullptr,
+                                         plan.get(),
+                                         MAX_TIMESTAMP,
+                                         DEFAULT_MAX_OUTPUT_SIZE,
+                                         false);
+            ASSERT_NE(result, nullptr);
+            const int64_t expected_rows = constant ? (offset_mode ? 1 : N_) : 0;
+            ASSERT_EQ(result->offset_size(), expected_rows);
+            for (int64_t row = 0; row < expected_rows; ++row) {
+                EXPECT_EQ(result->offset(row), row);
+                ASSERT_EQ(result->element_indices(row).indices_size(),
+                          array_len_);
+                for (int j = 0; j < array_len_; ++j) {
+                    EXPECT_EQ(result->element_indices(row).indices(j), j);
+                }
+            }
+        }
+    }
+}
+
 namespace {
 
 class FixedBitmapExpr : public exec::Expr {
@@ -684,6 +737,1402 @@ TEST(MatchExprWordFoldTest, OffsetRowsMatchPerBitReference) {
         }
     }
 }
+
+namespace {
+
+// Observe work at the MATCH boundary as well as the final row values. Element
+// UNKNOWNs deliberately include set data bits: only data & validity is a hit.
+class RecordingMatchElementExpr : public exec::Expr {
+ public:
+    RecordingMatchElementExpr(const std::vector<int64_t>& starts,
+                              const TargetBitmap& data,
+                              const TargetBitmap& valid,
+                              int64_t batch_size)
+        : Expr(DataType::BOOL, {}, "RecordingMatchElementExpr", nullptr),
+          starts_(starts),
+          data_(data),
+          valid_(valid),
+          batch_size_(batch_size) {
+    }
+
+    void
+    Eval(exec::EvalCtx& context, VectorPtr& result) override {
+        exec::OffsetVector elements;
+        if (auto* input = context.get_offset_input()) {
+            elements = *input;
+        } else {
+            const auto end_row =
+                std::min<int64_t>(row_ + batch_size_, starts_.size() - 1);
+            for (auto i = starts_[row_]; i < starts_[end_row]; ++i) {
+                elements.push_back(i);
+            }
+            row_ = end_row;
+        }
+        offset_calls.push_back(context.get_offset_input() != nullptr);
+        exec::OffsetVector active;
+        const auto mask = context.get_bitmap_input();
+        for (size_t i = 0; i < elements.size(); ++i) {
+            if (mask.empty() || mask[i]) {
+                active.push_back(elements[i]);
+            }
+        }
+        calls.push_back(std::move(active));
+        TargetBitmap data(elements.size(), false);
+        TargetBitmap valid(elements.size(), true);
+        for (size_t i = 0; i < elements.size(); ++i) {
+            if (!mask.empty() && !mask[i]) {
+                continue;
+            }
+            data[i] = data_[elements[i]];
+            valid[i] = valid_[elements[i]];
+        }
+        result =
+            std::make_shared<ColumnVector>(std::move(data), std::move(valid));
+    }
+
+    void
+    MoveCursor() override {
+        ++moves;
+        row_ = std::min<int64_t>(row_ + batch_size_, starts_.size() - 1);
+    }
+
+    bool
+    CanUseOffsetsForSequentialBatch() override {
+        return SupportOffsetInput();
+    }
+
+    void
+    AdvanceSequentialBatch() override {
+        MoveCursor();
+    }
+
+    std::vector<exec::OffsetVector> calls;
+    std::vector<bool> offset_calls;
+    int moves = 0;
+
+ private:
+    const std::vector<int64_t>& starts_;
+    const TargetBitmap& data_;
+    const TargetBitmap& valid_;
+    int64_t batch_size_;
+    int64_t row_ = 0;
+};
+
+// Models an index-only/sequential predicate: evaluating it or waiting for
+// its prefetch when selected rows have no elements is observable wasted work.
+class IndexLikeMatchElementExpr : public RecordingMatchElementExpr {
+ public:
+    using RecordingMatchElementExpr::RecordingMatchElementExpr;
+    bool
+    CanUseOffsetsForSequentialBatch() override {
+        return false;
+    }
+    void
+    WaitPrefetch() override {
+        ++waits;
+    }
+    int waits = 0;
+};
+
+class MatchExprCandidateTest : public ::testing::TestWithParam<bool> {
+ protected:
+    void
+    SetUp() override {
+        saved_batch_size_ = EXEC_EVAL_EXPR_BATCH_SIZE.exchange(2);
+        schema_ = std::make_shared<Schema>();
+        const auto pk = schema_->AddDebugField("id", DataType::INT64);
+        schema_->set_primary_field_id(pk);
+        const auto sub = schema_->AddDebugArrayField(
+            "struct_array[sub_int]", DataType::INT32, true);
+        const std::vector<int64_t> lengths = {
+            2, 0, 65, 1, 0, 2, 0, 4, 0, 2, 2, 0, 1};
+        bool row_valid[kRows];
+        std::vector<int64_t> ids(kRows);
+        std::vector<proto::schema::ScalarField> arrays(kRows);
+        starts_ = {0};
+        for (int64_t row = 0; row < kRows; ++row) {
+            ids[row] = row;
+            row_valid[row] = RowValid(row);
+            for (int64_t i = 0; i < lengths[row]; ++i) {
+                arrays[row].mutable_int_data()->add_data(starts_.back() + i);
+            }
+            starts_.push_back(starts_.back() + lengths[row]);
+        }
+        data_ = TargetBitmap(starts_.back(), false);
+        valid_ = TargetBitmap(starts_.back(), true);
+        for (int64_t i = 0; i < starts_.back(); ++i) {
+            data_[i] = i % 3 != 1;
+            valid_[i] = i % 5 != 2;
+        }
+        auto insert = std::make_unique<InsertRecordProto>();
+        auto id_data =
+            CreateDataArrayFrom(ids.data(), nullptr, kRows, (*schema_)[pk]);
+        insert->mutable_fields_data()->AddAllocated(id_data.release());
+        auto array_data = CreateDataArrayFrom(
+            arrays.data(), row_valid, kRows, (*schema_)[sub]);
+        insert->mutable_fields_data()->AddAllocated(array_data.release());
+        insert->set_num_rows(kRows);
+        generated_.schema_ = schema_;
+        generated_.raw_ = insert.release();
+        for (int64_t row = 0; row < kRows; ++row) {
+            generated_.row_ids_.push_back(row);
+            generated_.timestamps_.push_back(row);
+        }
+        if (GetParam()) {
+            segment_ = CreateSealedWithFieldDataLoaded(schema_, generated_);
+        } else {
+            auto growing = CreateGrowingSegment(schema_, empty_index_meta);
+            growing->PreInsert(kRows);
+            growing->Insert(0,
+                            kRows,
+                            generated_.row_ids_.data(),
+                            generated_.timestamps_.data(),
+                            generated_.raw_);
+            segment_ = std::move(growing);
+        }
+    }
+
+    void
+    TearDown() override {
+        EXEC_EVAL_EXPR_BATCH_SIZE.store(saved_batch_size_);
+    }
+
+    static bool
+    RowValid(int64_t row) {
+        return row != 6 && row != 11;
+    }
+
+    std::shared_ptr<exec::PhyMatchFilterExpr>
+    MakeMatch(expr::MatchType type,
+              int64_t threshold,
+              int64_t batch_size,
+              std::shared_ptr<RecordingMatchElementExpr>& child) {
+        child = std::make_shared<RecordingMatchElementExpr>(
+            starts_, data_, valid_, batch_size);
+        auto logical = std::make_shared<expr::MatchExpr>(
+            "struct_array", type, threshold, expr::TypedExprPtr{});
+        return std::make_shared<exec::PhyMatchFilterExpr>(
+            std::vector<std::shared_ptr<exec::Expr>>{child},
+            logical,
+            "candidate_match",
+            nullptr,
+            segment_.get(),
+            kRows,
+            batch_size);
+    }
+
+    exec::OffsetVector
+    Elements(const exec::OffsetVector& rows) {
+        exec::OffsetVector elements;
+        for (auto row : rows) {
+            for (auto i = starts_[row]; i < starts_[row + 1]; ++i) {
+                elements.push_back(i);
+            }
+        }
+        return elements;
+    }
+
+    void
+    Check(const VectorPtr& result,
+          const exec::OffsetVector& rows,
+          const TargetBitmap& candidates,
+          expr::MatchType type,
+          int64_t threshold) {
+        auto output = std::dynamic_pointer_cast<ColumnVector>(result);
+        ASSERT_NE(output, nullptr);
+        ASSERT_EQ(output->size(), rows.size());
+        TargetBitmapView data(output->GetRawData(), output->size());
+        TargetBitmapView valid(output->GetValidRawData(), output->size());
+        for (size_t i = 0; i < rows.size(); ++i) {
+            EXPECT_EQ(valid[i], RowValid(rows[i]));
+            if (!candidates.empty() && !candidates[i]) {
+                continue;
+            }
+            const bool expected =
+                RowValid(rows[i]) &&
+                MatchSingleRowReference(starts_[rows[i]],
+                                        starts_[rows[i] + 1] - starts_[rows[i]],
+                                        data_,
+                                        valid_,
+                                        type,
+                                        threshold);
+            EXPECT_EQ(data[i], expected)
+                << "position=" << i << ", row=" << rows[i];
+        }
+    }
+
+    static constexpr int64_t kRows = 13;
+    const std::vector<expr::MatchType> types_ = {expr::MatchType::MatchAny,
+                                                 expr::MatchType::MatchAll,
+                                                 expr::MatchType::MatchLeast,
+                                                 expr::MatchType::MatchMost,
+                                                 expr::MatchType::MatchExact};
+    std::shared_ptr<Schema> schema_;
+    GeneratedData generated_;
+    std::unique_ptr<SegmentInternalInterface> segment_;
+    std::vector<int64_t> starts_;
+    TargetBitmap data_;
+    TargetBitmap valid_;
+    int64_t saved_batch_size_;
+};
+
+TEST_P(MatchExprCandidateTest, ConstantPredicatesSkipElementEvaluation) {
+    exec::QueryContext query(
+        "constant_match", segment_.get(), kRows, MAX_TIMESTAMP);
+    exec::ExecContext exec(&query);
+    for (bool value : {false, true}) {
+        expr::TypedExprPtr predicate = std::make_shared<expr::AlwaysTrueExpr>();
+        if (!value) {
+            predicate = std::make_shared<expr::LogicalUnaryExpr>(
+                expr::LogicalUnaryExpr::OpType::LogicalNot, predicate);
+        }
+        data_ = TargetBitmap(starts_.back(), value);
+        valid_.set();
+        for (auto type : types_) {
+            for (int threshold : {0, 1, 2}) {
+                auto child = std::make_shared<IndexLikeMatchElementExpr>(
+                    starts_, data_, valid_, 5);
+                auto logical = std::make_shared<expr::MatchExpr>(
+                    "struct_array", type, threshold, predicate);
+                exec::PhyMatchFilterExpr match({child},
+                                               logical,
+                                               "constant_match",
+                                               nullptr,
+                                               segment_.get(),
+                                               kRows,
+                                               5);
+                exec::EvalCtx ctx(&exec);
+                exec::OffsetVector offsets{6, 2, 1, 2, 0};
+                ctx.set_offset_input(&offsets);
+                TargetBitmap mask(offsets.size(), true);
+                mask[1] = false;
+                ctx.set_bitmap_input(mask.clone());
+                VectorPtr output;
+                match.Eval(ctx, output);
+                Check(output, offsets, mask, type, threshold);
+                EXPECT_FALSE(bool(TargetBitmapView(
+                    std::static_pointer_cast<ColumnVector>(output)
+                        ->GetRawData(),
+                    offsets.size())[1]));
+                ctx.set_offset_input(nullptr);
+                ctx.set_bitmap_input(TargetBitmap{});
+                for (int64_t start = 0; start < kRows; start += 5) {
+                    exec::OffsetVector rows(
+                        std::min<int64_t>(5, kRows - start));
+                    std::iota(rows.begin(), rows.end(), start);
+                    match.Eval(ctx, output);
+                    Check(output, rows, {}, type, threshold);
+                }
+                match.Eval(ctx, output);
+                EXPECT_EQ(output, nullptr);
+                EXPECT_TRUE(child->calls.empty());
+                EXPECT_EQ(child->waits, 0);
+            }
+        }
+    }
+}
+
+TEST_P(MatchExprCandidateTest, OuterNotPreservesNullParentsOnZeroHits) {
+    ScopedSchemaHandle handle(*schema_);
+    auto bytes = handle.Parse(
+        "not match_any(struct_array, $[sub_int] == 2 && $[sub_int] == 3)");
+    auto plan = CreateRetrievePlanByExpr(schema_, bytes.data(), bytes.size());
+    auto node = plan->plan_node_->plannodes_->sources().front();
+    exec::OffsetVector rows{6, 2, 1, 11, 0, 6};
+    auto output = test::gen_filter_res(
+        node.get(), segment_.get(), kRows, MAX_TIMESTAMP, &rows);
+    ASSERT_EQ(output->size(), rows.size());
+    TargetBitmapView hits(output->GetRawData(), output->size());
+    TargetBitmapView valid(output->GetValidRawData(), output->size());
+    for (size_t i = 0; i < rows.size(); ++i) {
+        EXPECT_EQ(bool(valid[i]), RowValid(rows[i]));
+        if (valid[i])
+            EXPECT_TRUE(hits[i]);
+    }
+}
+
+TEST_P(MatchExprCandidateTest, SequentialEmptySkippedAndDenseBatches) {
+    for (auto type : types_) {
+        for (int64_t threshold : {0, 1, 2, 4}) {
+            SCOPED_TRACE(::testing::Message() << "type=" << int(type)
+                                              << ", threshold=" << threshold);
+            std::shared_ptr<RecordingMatchElementExpr> child;
+            auto match = MakeMatch(type, threshold, 2, child);
+            exec::QueryContext query(
+                "candidates", segment_.get(), kRows, MAX_TIMESTAMP);
+            exec::ExecContext exec(&query);
+            exec::EvalCtx ctx(&exec);
+            for (int64_t start = 0; start < kRows; start += 2) {
+                if (start == 4) {
+                    // A whole batch can be skipped after sparse evaluation.
+                    match->MoveCursor();
+                    continue;
+                }
+                const auto size = std::min<int64_t>(2, kRows - start);
+                TargetBitmap candidates;
+                if (start == 2 || start == 8) {
+                    candidates = TargetBitmap(size, false);
+                    candidates[start == 2 ? 1 : 0] = true;
+                } else if (start == 6) {
+                    candidates = TargetBitmap(size, false);
+                } else if (start == 10) {
+                    candidates = TargetBitmap(size, true);
+                }
+                ctx.set_bitmap_input(candidates.clone());
+                exec::OffsetVector rows;
+                exec::OffsetVector active_rows;
+                for (int64_t i = 0; i < size; ++i) {
+                    rows.push_back(start + i);
+                    if (candidates.empty() || candidates[i]) {
+                        active_rows.push_back(start + i);
+                    }
+                }
+                const auto expected_elements = Elements(active_rows);
+                const auto call_count = child->calls.size();
+                VectorPtr result;
+                match->Eval(ctx, result);
+                Check(result, rows, candidates, type, threshold);
+                EXPECT_EQ(child->calls.size(),
+                          call_count + !expected_elements.empty());
+                if (!expected_elements.empty()) {
+                    EXPECT_EQ(child->calls.back(), expected_elements);
+                }
+                EXPECT_TRUE(candidates == ctx.get_bitmap_input());
+            }
+            // These two-row batches exceed the row-selectivity cutoff even
+            // when their selected elements are sparse.
+            EXPECT_EQ(child->moves, 3);
+            ASSERT_EQ(child->offset_calls.size(), 4);
+            EXPECT_EQ(child->offset_calls,
+                      (std::vector<bool>{false, false, false, false}));
+            VectorPtr exhausted;
+            match->Eval(ctx, exhausted);
+            EXPECT_EQ(exhausted, nullptr);
+        }
+    }
+}
+
+TEST_P(MatchExprCandidateTest, EmptyCandidatesSkipIndexEvaluationAndPrefetch) {
+    for (auto type : types_) {
+        for (int threshold : {0, 1, 2, 4}) {
+            auto child = std::make_shared<IndexLikeMatchElementExpr>(
+                starts_, data_, valid_, 6);
+            auto logical = std::make_shared<expr::MatchExpr>(
+                "struct_array", type, threshold, expr::TypedExprPtr{});
+            exec::PhyMatchFilterExpr match({child},
+                                           logical,
+                                           "empty_candidates",
+                                           nullptr,
+                                           segment_.get(),
+                                           kRows,
+                                           6);
+            exec::QueryContext query(
+                "empty_candidates", segment_.get(), kRows, MAX_TIMESTAMP);
+            exec::ExecContext exec(&query);
+            exec::EvalCtx ctx(&exec);
+            for (int64_t start : {0, 6, 12}) {
+                const auto count = std::min<int64_t>(6, kRows - start);
+                TargetBitmap mask(count, false);
+                if (start == 0) {
+                    mask[1] = mask[4] = true;
+                }
+                if (start == 6) {
+                    mask[0] = mask[2] = mask[5] = true;
+                }  // NULL / empty
+                if (start == 12)
+                    mask.set();
+                ctx.set_bitmap_input(mask.view());
+                VectorPtr result;
+                match.Eval(ctx, result);
+                exec::OffsetVector rows;
+                for (int64_t i = 0; i < count; ++i) rows.push_back(start + i);
+                Check(result, rows, mask, type, threshold);
+                EXPECT_EQ(child->calls.size(), start == 12 ? 1 : 0);
+                EXPECT_EQ(child->waits, 0);
+            }
+            EXPECT_EQ(child->moves, 2);
+        }
+    }
+}
+
+TEST_P(MatchExprCandidateTest,
+       DenseCandidateRowsStaySequentialDespiteSparseElements) {
+    for (bool select_long_row : {false, true}) {
+        std::shared_ptr<RecordingMatchElementExpr> child;
+        auto match = MakeMatch(expr::MatchType::MatchAny, 0, 2, child);
+        match
+            ->MoveCursor();  // Start at rows 2 and 3: 65 elements and 1 element.
+        exec::QueryContext query(
+            "element_selectivity", segment_.get(), kRows, MAX_TIMESTAMP);
+        exec::ExecContext exec(&query);
+        exec::EvalCtx ctx(&exec);
+        TargetBitmap mask(2, false);
+        mask[select_long_row ? 0 : 1] = true;
+        ctx.set_bitmap_input(mask.view());
+        VectorPtr result;
+        match->Eval(ctx, result);
+        Check(result,
+              exec::OffsetVector{2, 3},
+              mask,
+              expr::MatchType::MatchAny,
+              0);
+        ASSERT_EQ(child->offset_calls.size(), 1);
+        EXPECT_FALSE(child->offset_calls.back());
+        ctx.clear_bitmap_input();
+        match->Eval(ctx, result);
+        Check(result,
+              exec::OffsetVector{4, 5},
+              TargetBitmap{},
+              expr::MatchType::MatchAny,
+              0);
+        ASSERT_EQ(child->offset_calls.size(), 2);
+        EXPECT_FALSE(child->offset_calls.back());
+    }
+}
+
+TEST_P(MatchExprCandidateTest,
+       OffsetMaskUsesInputPositionsAndPreservesDuplicates) {
+    exec::OffsetVector rows = {12, 2, 0, 2, 6, 8, 9, 3};
+    for (auto type : types_) {
+        for (int64_t threshold : {0, 1, 2, 4}) {
+            for (int mask_case = 0; mask_case < 6; ++mask_case) {
+                TargetBitmap candidates;
+                if (mask_case != 0) {
+                    candidates = TargetBitmap(rows.size(), mask_case == 1);
+                    for (size_t i = 0; i < rows.size(); ++i) {
+                        if (mask_case == 3) {
+                            candidates[i] = i != 0 && i != 2 && i != 6;
+                        } else if (mask_case == 4) {
+                            candidates[i] = rows[i] == 8;  // valid empty row
+                        } else if (mask_case == 5) {
+                            candidates[i] = rows[i] == 6;  // NULL parent
+                        }
+                    }
+                }
+                std::shared_ptr<RecordingMatchElementExpr> child;
+                auto match = MakeMatch(type, threshold, 2, child);
+                exec::QueryContext query(
+                    "offset_candidates", segment_.get(), kRows, MAX_TIMESTAMP);
+                exec::ExecContext exec(&query);
+                exec::EvalCtx ctx(&exec);
+                ctx.set_offset_input(&rows);
+                ctx.set_bitmap_input(candidates.clone());
+                exec::OffsetVector active_rows;
+                for (size_t i = 0; i < rows.size(); ++i) {
+                    if (candidates.empty() || candidates[i]) {
+                        active_rows.push_back(rows[i]);
+                    }
+                }
+                const auto expected = Elements(active_rows);
+                VectorPtr result;
+                match->Eval(ctx, result);
+                Check(result, rows, candidates, type, threshold);
+                ASSERT_EQ(child->calls.size(), expected.empty() ? 0 : 1);
+                if (!expected.empty()) {
+                    EXPECT_EQ(child->calls.back(), expected);
+                }
+                EXPECT_EQ(ctx.get_offset_input(), &rows);
+                EXPECT_TRUE(candidates == ctx.get_bitmap_input());
+            }
+        }
+    }
+}
+
+TEST_P(MatchExprCandidateTest, AndOrPropagateCandidatesIncludingUnknown) {
+    for (bool is_and : {true, false}) {
+        for (bool offset_mode : {false, true}) {
+            for (auto type : types_) {
+                std::shared_ptr<RecordingMatchElementExpr> child;
+                auto match = MakeMatch(type, 1, 4, child);
+                // TRUE, FALSE, UNKNOWN(data=1), UNKNOWN(data=0).
+                TargetBitmap parent_data(4, false);
+                parent_data[0] = parent_data[2] = true;
+                TargetBitmap parent_valid(4, true);
+                parent_valid[2] = parent_valid[3] = false;
+                auto parent = std::make_shared<FixedBitmapExpr>(
+                    parent_data.clone(), parent_valid.clone());
+                exec::PhyConjunctFilterExpr conjunction(
+                    {parent, match}, is_and, nullptr);
+                exec::QueryContext query("conjunct_candidates",
+                                         segment_.get(),
+                                         kRows,
+                                         MAX_TIMESTAMP);
+                exec::ExecContext exec(&query);
+                exec::EvalCtx ctx(&exec);
+                exec::OffsetVector rows = offset_mode
+                                              ? exec::OffsetVector{12, 2, 10, 0}
+                                              : exec::OffsetVector{0, 1, 2, 3};
+                if (offset_mode) {
+                    ctx.set_offset_input(&rows);
+                }
+                TargetBitmap inherited(4, true);
+                inherited[1] = false;
+                ctx.set_bitmap_input(inherited.clone());
+                exec::OffsetVector active_rows;
+                for (size_t i = 0; i < rows.size(); ++i) {
+                    const bool active =
+                        is_and ? (parent_data[i] || !parent_valid[i])
+                               : !(parent_data[i] && parent_valid[i]);
+                    if (inherited[i] && active) {
+                        active_rows.push_back(rows[i]);
+                    }
+                }
+                VectorPtr result;
+                conjunction.Eval(ctx, result);
+                ASSERT_EQ(child->calls.size(), 1);
+                EXPECT_EQ(child->calls.back(), Elements(active_rows));
+                EXPECT_TRUE(inherited == ctx.get_bitmap_input());
+                auto output = std::dynamic_pointer_cast<ColumnVector>(result);
+                ASSERT_NE(output, nullptr);
+                TargetBitmapView data(output->GetRawData(), 4);
+                TargetBitmapView valid(output->GetValidRawData(), 4);
+                for (size_t i = 0; i < rows.size(); ++i) {
+                    if (!inherited[i]) {
+                        continue;
+                    }
+                    const bool hit = MatchSingleRowReference(
+                        starts_[rows[i]],
+                        starts_[rows[i] + 1] - starts_[rows[i]],
+                        data_,
+                        valid_,
+                        type,
+                        1);
+                    const bool p_true = parent_valid[i] && parent_data[i];
+                    const bool p_false = parent_valid[i] && !parent_data[i];
+                    const bool expected_true =
+                        is_and ? (p_true && hit) : (p_true || hit);
+                    const bool expected_false =
+                        is_and ? (p_false || !hit) : (p_false && !hit);
+                    EXPECT_EQ(valid[i], expected_true || expected_false);
+                    if (valid[i]) {
+                        EXPECT_EQ(data[i], expected_true);
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST_P(MatchExprCandidateTest,
+       ShortCircuitThenDenseKeepsAllLeafCursorsAligned) {
+    ScopedSchemaHandle handle(*schema_);
+    // The masked batch contains only row 3 (one of 66 elements). Its first
+    // element term is FALSE, so the second leaf can be short-circuited.
+    // The following dense batch must still start both leaves at parent row 4.
+    const auto bytes = handle.Parse(
+        "id != 2 && match_any(struct_array, $[sub_int] != 67 && $[sub_int] >= "
+        "0)");
+    auto plan = CreateRetrievePlanByExpr(schema_, bytes.data(), bytes.size());
+    auto result = segment_->Retrieve(
+        nullptr, plan.get(), MAX_TIMESTAMP, DEFAULT_MAX_OUTPUT_SIZE, false);
+    ASSERT_NE(result, nullptr);
+    std::vector<int64_t> expected;
+    for (int64_t row = 0; row < kRows; ++row) {
+        if (RowValid(row) && row != 2 && row != 3 &&
+            starts_[row] < starts_[row + 1]) {
+            expected.push_back(row);
+        }
+    }
+    EXPECT_EQ(
+        std::vector<int64_t>(result->offset().begin(), result->offset().end()),
+        expected);
+}
+
+TEST_P(MatchExprCandidateTest, RealElementPredicatesThroughAndOrAndNot) {
+    const std::vector<std::pair<std::string, expr::MatchType>> quantifiers = {
+        {"match_any", expr::MatchType::MatchAny},
+        {"match_all", expr::MatchType::MatchAll},
+        {"match_least", expr::MatchType::MatchLeast},
+        {"match_most", expr::MatchType::MatchMost},
+        {"match_exact", expr::MatchType::MatchExact}};
+    TargetBitmap hits(starts_.back(), false);
+    TargetBitmap valid(starts_.back(), true);
+    for (int64_t i = 0; i < starts_.back(); ++i) {
+        hits[i] = i >= 10 && i < 15;
+    }
+    ScopedSchemaHandle handle(*schema_);
+    for (const auto& [name, type] : quantifiers) {
+        const bool counted = type != expr::MatchType::MatchAny &&
+                             type != expr::MatchType::MatchAll;
+        const auto predicate =
+            name + "(struct_array, $[sub_int] >= 10 && $[sub_int] < 15" +
+            (counted ? ", threshold=1)" : ")");
+        for (bool is_and : {true, false}) {
+            for (bool negate : {false, true}) {
+                auto expression = "id in [0, 3, 8, 10, 12]" +
+                                  std::string(is_and ? " && " : " || ") +
+                                  predicate;
+                if (negate) {
+                    expression = "not (" + expression + ")";
+                }
+                SCOPED_TRACE(expression);
+                const auto bytes = handle.Parse(expression);
+                auto plan = CreateRetrievePlanByExpr(
+                    schema_, bytes.data(), bytes.size());
+                ASSERT_NE(plan, nullptr);
+                auto expected = [&](int64_t row) {
+                    const bool parent = row == 0 || row == 3 || row == 8 ||
+                                        row == 10 || row == 12;
+                    const bool match =
+                        RowValid(row) &&
+                        MatchSingleRowReference(starts_[row],
+                                                starts_[row + 1] - starts_[row],
+                                                hits,
+                                                valid,
+                                                type,
+                                                1);
+                    const bool definite_true =
+                        is_and ? (parent && match) : (parent || match);
+                    const bool definite_false =
+                        is_and ? (!parent || (RowValid(row) && !match))
+                               : (!parent && RowValid(row) && !match);
+                    return negate ? definite_false : definite_true;
+                };
+                std::vector<int64_t> expected_rows;
+                for (int64_t row = 0; row < kRows; ++row) {
+                    if (expected(row)) {
+                        expected_rows.push_back(row);
+                    }
+                }
+                auto result = segment_->Retrieve(nullptr,
+                                                 plan.get(),
+                                                 MAX_TIMESTAMP,
+                                                 DEFAULT_MAX_OUTPUT_SIZE,
+                                                 false);
+                ASSERT_NE(result, nullptr);
+                EXPECT_EQ(std::vector<int64_t>(result->offset().begin(),
+                                               result->offset().end()),
+                          expected_rows);
+
+                // Exercise compiled element leaves with non-monotonic input,
+                // duplicate row IDs, and an offset-position candidate bitmap.
+                exec::OffsetVector offsets = {12, 2, 0, 2, 6, 8, 9, 3};
+                const auto& sources = plan->plan_node_->plannodes_->sources();
+                ASSERT_EQ(sources.size(), 1);
+                auto output = test::gen_filter_res(sources.front().get(),
+                                                   segment_.get(),
+                                                   kRows,
+                                                   MAX_TIMESTAMP,
+                                                   &offsets);
+                ASSERT_NE(output, nullptr);
+                ASSERT_EQ(output->size(), offsets.size());
+                TargetBitmapView data(output->GetRawData(), output->size());
+                TargetBitmapView validity(output->GetValidRawData(),
+                                          output->size());
+                for (size_t i = 0; i < offsets.size(); ++i) {
+                    EXPECT_EQ(bool(data[i] && validity[i]),
+                              expected(offsets[i]));
+                }
+            }
+        }
+    }
+}
+
+TEST_P(MatchExprCandidateTest,
+       ElementFilterFullModeHonorsParentsAcrossBatches) {
+    ScopedSchemaHandle handle(*schema_);
+    const auto bytes = handle.Parse(
+        "id in [2, 3, 8, 10, 12] && "
+        "element_filter(struct_array, $[sub_int] >= 0 && $[sub_int] < 15)");
+    auto plan = CreateRetrievePlanByExpr(schema_, bytes.data(), bytes.size());
+    ASSERT_NE(plan, nullptr);
+    auto result = segment_->Retrieve(
+        nullptr, plan.get(), MAX_TIMESTAMP, DEFAULT_MAX_OUTPUT_SIZE, false);
+    ASSERT_NE(result, nullptr);
+    ASSERT_TRUE(result->element_level());
+    std::vector<int64_t> expected_rows;
+    for (int64_t row : {2, 3, 8, 10, 12}) {
+        if (starts_[row] < starts_[row + 1] && starts_[row] < 15) {
+            expected_rows.push_back(row);
+        }
+    }
+    ASSERT_EQ(result->offset_size(), expected_rows.size());
+    for (size_t i = 0; i < expected_rows.size(); ++i) {
+        const auto row = expected_rows[i];
+        EXPECT_EQ(result->offset(i), row);
+        const auto count =
+            std::min<int64_t>(starts_[row + 1], 15) - starts_[row];
+        ASSERT_EQ(result->element_indices(i).indices_size(), count);
+        for (int64_t j = 0; j < count; ++j) {
+            EXPECT_EQ(result->element_indices(i).indices(j), j);
+        }
+    }
+}
+
+TEST_P(MatchExprCandidateTest, ElementFilterConstantPredicates) {
+    ScopedSchemaHandle handle(*schema_);
+    for (int64_t batch_size : {1, 2, 5, 20}) {
+        EXEC_EVAL_EXPR_BATCH_SIZE.store(batch_size);
+        for (bool constant : {false, true}) {
+            for (bool select_all : {false, true}) {
+                const auto expression =
+                    std::string(select_all ? ""
+                                           : "id in [2, 3, 8, 10, 12] && ") +
+                    "element_filter(struct_array, $[sub_int] >= 0)";
+                SCOPED_TRACE(::testing::Message()
+                             << "constant=" << constant
+                             << ", expression=" << expression);
+                const auto bytes = handle.Parse(expression);
+                proto::plan::PlanNode node;
+                ASSERT_TRUE(node.ParseFromArray(bytes.data(), bytes.size()));
+                auto* filter = node.mutable_query()
+                                   ->mutable_predicates()
+                                   ->mutable_element_filter_expr();
+                ASSERT_EQ(filter->struct_name(), "struct_array");
+                // Exercise constant plans independently of nullable-field folding.
+                auto* element = filter->mutable_element_expr();
+                element->Clear();
+                if (constant) {
+                    element->mutable_always_true_expr();
+                } else {
+                    auto* negation = element->mutable_unary_expr();
+                    negation->set_op(proto::plan::UnaryExpr::Not);
+                    negation->mutable_child()->mutable_always_true_expr();
+                }
+                const auto serialized = node.SerializeAsString();
+                auto plan = CreateRetrievePlanByExpr(
+                    schema_, serialized.data(), serialized.size());
+                auto result = segment_->Retrieve(nullptr,
+                                                 plan.get(),
+                                                 MAX_TIMESTAMP,
+                                                 DEFAULT_MAX_OUTPUT_SIZE,
+                                                 false);
+                ASSERT_NE(result, nullptr);
+                std::vector<int64_t> expected_rows;
+                for (int64_t row = 0; row < kRows; ++row) {
+                    const bool selected = select_all || row == 2 || row == 3 ||
+                                          row == 8 || row == 10 || row == 12;
+                    if (constant && selected &&
+                        starts_[row] < starts_[row + 1]) {
+                        expected_rows.push_back(row);
+                    }
+                }
+                ASSERT_EQ(result->offset_size(), expected_rows.size());
+                for (size_t i = 0; i < expected_rows.size(); ++i) {
+                    const auto row = expected_rows[i];
+                    EXPECT_EQ(result->offset(i), row);
+                    const auto count = starts_[row + 1] - starts_[row];
+                    ASSERT_EQ(result->element_indices(i).indices_size(), count);
+                    for (int64_t j = 0; j < count; ++j) {
+                        EXPECT_EQ(result->element_indices(i).indices(j), j);
+                    }
+                }
+            }
+        }
+    }
+}
+
+class ElementFilterTTLTest : public ::testing::TestWithParam<bool> {
+ protected:
+    void
+    SetUp() override {
+        saved_batch_size_ = EXEC_EVAL_EXPR_BATCH_SIZE.exchange(2);
+        schema_ = std::make_shared<Schema>();
+        auto pk = schema_->AddDebugField("id", DataType::INT64);
+        auto ttl = schema_->AddDebugField("ttl", DataType::TIMESTAMPTZ, true);
+        auto value = schema_->AddDebugArrayField(
+            "struct_array[value]", DataType::INT32, false);
+        auto vec = schema_->AddDebugVectorArrayField("struct_array[vec]",
+                                                     DataType::VECTOR_FLOAT,
+                                                     4,
+                                                     knowhere::metric::L2);
+        schema_->set_primary_field_id(pk);
+        schema_->set_ttl_field_id(ttl);
+        auto insert = std::make_unique<InsertRecordProto>();
+        insert->set_num_rows(lengths_.size());
+        auto* ids = insert->add_fields_data();
+        ids->set_field_id(pk.get());
+        ids->set_type(proto::schema::Int64);
+        auto* ttls = insert->add_fields_data();
+        ttls->set_field_id(ttl.get());
+        ttls->set_type(proto::schema::Timestamptz);
+        auto* values = insert->add_fields_data();
+        values->set_field_id(value.get());
+        values->set_type(proto::schema::Array);
+        auto* arrays = values->mutable_scalars()->mutable_array_data();
+        arrays->set_element_type(proto::schema::Int32);
+        auto* vectors = insert->add_fields_data();
+        vectors->set_field_id(vec.get());
+        vectors->set_type(proto::schema::ArrayOfVector);
+        vectors->mutable_vectors()->set_dim(4);
+        auto* vector_arrays =
+            vectors->mutable_vectors()->mutable_vector_array();
+        vector_arrays->set_dim(4);
+        vector_arrays->set_element_type(proto::schema::FloatVector);
+        for (size_t row = 0; row < lengths_.size(); ++row) {
+            ids->mutable_scalars()->mutable_long_data()->add_data(row);
+            ttls->mutable_scalars()->add_valid_data(row != 3 && row != 4);
+            ttls->mutable_scalars()->mutable_timestamptz_data()->add_data(
+                row < 2 ? kNow + 1 : (row == 5 ? kNow : kNow - 1));
+            auto* array = arrays->add_data()->mutable_int_data();
+            auto* vector = vector_arrays->add_data();
+            vector->set_dim(4);
+            vector->mutable_float_vector();
+            for (int i = 0; i < lengths_[row]; ++i) {
+                array->add_data(i);
+                for (int dim = 0; dim < 4; ++dim) {
+                    vector->mutable_float_vector()->add_data(row + i);
+                }
+            }
+            generated_.row_ids_.push_back(row);
+            generated_.timestamps_.push_back(row);
+        }
+        generated_.schema_ = schema_;
+        generated_.raw_ = insert.release();
+        if (GetParam()) {
+            segment_ = CreateSealedWithFieldDataLoaded(schema_, generated_);
+        } else {
+            auto growing = CreateGrowingSegment(schema_, empty_index_meta);
+            growing->PreInsert(lengths_.size());
+            growing->Insert(0,
+                            lengths_.size(),
+                            generated_.row_ids_.data(),
+                            generated_.timestamps_.data(),
+                            generated_.raw_);
+            segment_ = std::move(growing);
+        }
+    }
+
+    void
+    TearDown() override {
+        EXEC_EVAL_EXPR_BATCH_SIZE.store(saved_batch_size_);
+    }
+
+    static constexpr int64_t kNow = 2000;
+    const std::vector<int64_t> lengths_ = {1, 2, 3, 1, 0, 2};
+    std::shared_ptr<Schema> schema_;
+    GeneratedData generated_;
+    std::unique_ptr<SegmentInternalInterface> segment_;
+    int64_t saved_batch_size_;
+};
+
+TEST_P(ElementFilterTTLTest, RetrieveFiltersRowsBeforeElements) {
+    ScopedSchemaHandle handle(*schema_);
+    for (int64_t batch_size : {1, 2, 4, 20}) {
+        EXEC_EVAL_EXPR_BATCH_SIZE.store(batch_size);
+        for (bool row_predicate : {false, true}) {
+            for (int element_predicate : {0, 1, 2}) {
+                SCOPED_TRACE(::testing::Message()
+                             << batch_size << ", " << row_predicate << ", "
+                             << element_predicate);
+                const auto bytes = handle.Parse(
+                    std::string(row_predicate ? "id != 1 && " : "") +
+                    "element_filter(struct_array, $[value] >= 1)");
+                proto::plan::PlanNode node;
+                ASSERT_TRUE(node.ParseFromArray(bytes.data(), bytes.size()));
+                if (element_predicate != 2) {
+                    auto* element = node.mutable_query()
+                                        ->mutable_predicates()
+                                        ->mutable_element_filter_expr()
+                                        ->mutable_element_expr();
+                    element->Clear();
+                    if (element_predicate == 1) {
+                        element->mutable_always_true_expr();
+                    } else {
+                        auto* negation = element->mutable_unary_expr();
+                        negation->set_op(proto::plan::UnaryExpr::Not);
+                        negation->mutable_child()->mutable_always_true_expr();
+                    }
+                }
+                const auto serialized = node.SerializeAsString();
+                auto plan = CreateRetrievePlanByExpr(
+                    schema_, serialized.data(), serialized.size());
+                auto result = segment_->Retrieve(nullptr,
+                                                 plan.get(),
+                                                 MAX_TIMESTAMP,
+                                                 DEFAULT_MAX_OUTPUT_SIZE,
+                                                 false,
+                                                 folly::CancellationToken(),
+                                                 0,
+                                                 0,
+                                                 kNow);
+                std::vector<int64_t> expected;
+                for (int64_t row : {0, 1, 3}) {
+                    if ((!row_predicate || row != 1) &&
+                        (element_predicate == 1 ||
+                         (element_predicate == 2 && lengths_[row] > 1))) {
+                        expected.push_back(row);
+                    }
+                }
+                ASSERT_EQ(result->offset_size(), expected.size());
+                for (size_t i = 0; i < expected.size(); ++i) {
+                    const auto row = expected[i];
+                    EXPECT_EQ(result->offset(i), row);
+                    const int first = element_predicate == 2 ? 1 : 0;
+                    ASSERT_EQ(result->element_indices(i).indices_size(),
+                              lengths_[row] - first);
+                    for (int j = first; j < lengths_[row]; ++j) {
+                        EXPECT_EQ(result->element_indices(i).indices(j - first),
+                                  j);
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST_P(ElementFilterTTLTest, SearchFiltersRowsBeforeElements) {
+    ScopedSchemaHandle handle(*schema_);
+    for (const std::string hints : {"", "iterative_filter"}) {
+        for (bool row_predicate : {false, true}) {
+            SCOPED_TRACE(hints + std::to_string(row_predicate));
+            auto bytes = handle.ParseSearch(
+                std::string(row_predicate ? "id != 1 && " : "") +
+                    "element_filter(struct_array, $[value] >= 0)",
+                "struct_array[vec]",
+                10,
+                knowhere::metric::L2,
+                "{}",
+                -1,
+                hints);
+            auto plan =
+                CreateSearchPlanByExpr(schema_, bytes.data(), bytes.size());
+            ASSERT_EQ(plan->plan_node_->search_info_.iterative_filter_execution,
+                      !hints.empty());
+            auto raw = CreatePlaceholderGroup(1, 4, 42, true);
+            auto placeholders =
+                ParsePlaceholderGroup(plan.get(), raw.SerializeAsString());
+            auto result = segment_->Search(plan.get(),
+                                           placeholders.get(),
+                                           MAX_TIMESTAMP,
+                                           folly::CancellationToken(),
+                                           0,
+                                           0,
+                                           kNow);
+            std::multiset<int64_t> rows;
+            for (auto row : result->seg_offsets_) {
+                if (row != INVALID_SEG_OFFSET)
+                    rows.insert(row);
+            }
+            EXPECT_EQ(rows,
+                      row_predicate ? (std::multiset<int64_t>{0, 3})
+                                    : (std::multiset<int64_t>{0, 1, 1, 3}));
+        }
+    }
+}
+
+TEST_P(ElementFilterTTLTest, MatchRetainsRowTTLFiltering) {
+    ScopedSchemaHandle handle(*schema_);
+    const auto bytes = handle.Parse("match_any(struct_array, $[value] >= 0)");
+    auto plan = CreateRetrievePlanByExpr(schema_, bytes.data(), bytes.size());
+    auto result = segment_->Retrieve(nullptr,
+                                     plan.get(),
+                                     MAX_TIMESTAMP,
+                                     DEFAULT_MAX_OUTPUT_SIZE,
+                                     false,
+                                     folly::CancellationToken(),
+                                     0,
+                                     0,
+                                     kNow);
+    ASSERT_EQ(result->offset_size(), 3);
+    EXPECT_EQ(result->offset(0), 0);
+    EXPECT_EQ(result->offset(1), 1);
+    EXPECT_EQ(result->offset(2), 3);
+}
+
+INSTANTIATE_TEST_SUITE_P(GrowingAndSealed,
+                         ElementFilterTTLTest,
+                         ::testing::Bool());
+
+TEST_P(MatchExprCandidateTest, QueryBatchSizeSurvivesDefaultUpdate) {
+    EXEC_EVAL_EXPR_BATCH_SIZE.store(1);
+    exec::QueryContext query(
+        "batch_snapshot", segment_.get(), 2, MAX_TIMESTAMP);
+    const auto row_batch_size = query.query_config()->get_expr_batch_size();
+    ASSERT_EQ(row_batch_size, 1);
+    EXEC_EVAL_EXPR_BATCH_SIZE.store(2);
+    exec::ExecContext exec(&query);
+    exec::ExprSet expressions({std::make_shared<expr::AlwaysTrueExpr>()},
+                              &exec);
+    exec::EvalCtx ctx(&exec);
+    ctx.set_input_batch_size(row_batch_size);
+    std::vector<VectorPtr> results;
+    for (int row = 0; row < 2; ++row) {
+        expressions.Eval(ctx, results);
+        auto output = std::dynamic_pointer_cast<ColumnVector>(results[0]);
+        ASSERT_NE(output, nullptr) << "row=" << row;
+        EXPECT_EQ(output->size(), 1);
+    }
+    expressions.Eval(ctx, results);
+    EXPECT_EQ(results[0], nullptr);
+    EXPECT_EQ(query.query_config()->get_expr_batch_size(), 1);
+    EXPECT_EQ(exec::QueryConfig().get_expr_batch_size(), 2);
+    auto explicit_config = std::make_shared<exec::QueryConfig>(
+        std::unordered_map<std::string, std::string>{
+            {exec::QueryConfig::kExprEvalBatchSize, "3"}});
+    EXEC_EVAL_EXPR_BATCH_SIZE.store(4);
+    EXPECT_EQ(explicit_config->get_expr_batch_size(), 3);
+}
+
+class RecordingBitmapInputExpr : public exec::Expr {
+ public:
+    explicit RecordingBitmapInputExpr(int64_t size)
+        : Expr(DataType::BOOL, {}, "RecordingBitmapInputExpr", nullptr),
+          size_(size) {
+    }
+    void
+    Eval(exec::EvalCtx& context, VectorPtr& result) override {
+        masks.push_back(TargetBitmap(context.get_bitmap_input()));
+        result = std::make_shared<ColumnVector>(TargetBitmap(size_, false),
+                                                TargetBitmap(size_, true));
+    }
+    void
+    MoveCursor() override {
+        ++moves;
+    }
+    std::vector<TargetBitmap> masks;
+    int moves = 0;
+
+ private:
+    int64_t size_;
+};
+
+TEST_P(MatchExprCandidateTest, ElementNullRejectionStopsAtInnerNot) {
+    auto make_not = [](std::shared_ptr<exec::Expr> child) {
+        auto logical = std::make_shared<expr::LogicalUnaryExpr>(
+            expr::LogicalUnaryExpr::OpType::LogicalNot,
+            std::make_shared<expr::AlwaysTrueExpr>());
+        return std::make_shared<exec::PhyLogicalUnaryExpr>(
+            std::vector<std::shared_ptr<exec::Expr>>{std::move(child)},
+            logical,
+            "test_not",
+            nullptr);
+    };
+    for (auto type : types_) {
+        for (bool inner_not : {false, true}) {
+            for (bool outer_not : {false, true}) {
+                TargetBitmap data(2, true);
+                TargetBitmap valid(2, true);
+                valid[0] = false;  // UNKNOWN with a set data bit, then TRUE.
+                auto first = std::make_shared<FixedBitmapExpr>(
+                    std::move(data), std::move(valid));
+                auto later = std::make_shared<RecordingBitmapInputExpr>(2);
+                auto conjunction =
+                    std::make_shared<exec::PhyConjunctFilterExpr>(
+                        std::vector<std::shared_ptr<exec::Expr>>{first, later},
+                        true,
+                        nullptr);
+                std::shared_ptr<exec::Expr> element = conjunction;
+                if (inner_not)
+                    element = make_not(element);
+                auto logical = std::make_shared<expr::MatchExpr>(
+                    "struct_array", type, 1, expr::TypedExprPtr{});
+                std::shared_ptr<exec::Expr> root =
+                    std::make_shared<exec::PhyMatchFilterExpr>(
+                        std::vector<std::shared_ptr<exec::Expr>>{element},
+                        logical,
+                        "null_rejecting_match",
+                        nullptr,
+                        segment_.get(),
+                        kRows,
+                        2);
+                if (outer_not)
+                    root = make_not(root);
+                EXPECT_EQ(conjunction->IsNullRejecting(), !inner_not);
+                exec::QueryContext query("match_null_rejection",
+                                         segment_.get(),
+                                         kRows,
+                                         MAX_TIMESTAMP);
+                exec::ExecContext exec(&query);
+                exec::EvalCtx ctx(&exec);
+                VectorPtr result;
+                root->Eval(ctx, result);
+                ASSERT_EQ(later->masks.size(), 1);
+                ASSERT_EQ(later->masks[0].size(), 2);
+                EXPECT_EQ(later->masks[0][0], inner_not);
+                EXPECT_TRUE(later->masks[0][1]);
+                auto output = std::dynamic_pointer_cast<ColumnVector>(result);
+                ASSERT_NE(output, nullptr);
+                TargetBitmapView values(output->GetRawData(), 2);
+                TargetBitmapView validity(output->GetValidRawData(), 2);
+                TargetBitmap expected_data(2, inner_not);
+                TargetBitmap expected_valid(2, true);
+                for (int row = 0; row < 2; ++row) {
+                    // NOT(UNKNOWN AND FALSE) is TRUE. The NOT inside MATCH
+                    // must therefore retain strict three-valued evaluation.
+                    bool expected = MatchSingleRowReference(0,
+                                                            row == 0 ? 2 : 0,
+                                                            expected_data,
+                                                            expected_valid,
+                                                            type,
+                                                            1);
+                    EXPECT_EQ(values[row], outer_not ? !expected : expected);
+                    EXPECT_TRUE(validity[row]);
+                }
+            }
+        }
+    }
+}
+
+TEST_P(MatchExprCandidateTest, AllUnknownElementsSkipLaterAndTerms) {
+    for (bool unknown_data : {false, true}) {
+        auto first = std::make_shared<FixedBitmapExpr>(
+            TargetBitmap(2, unknown_data), TargetBitmap(2, false));
+        auto later = std::make_shared<RecordingBitmapInputExpr>(2);
+        auto conjunction = std::make_shared<exec::PhyConjunctFilterExpr>(
+            std::vector<std::shared_ptr<exec::Expr>>{first, later},
+            true,
+            nullptr);
+        auto logical = std::make_shared<expr::MatchExpr>(
+            "struct_array", expr::MatchType::MatchAny, 0, expr::TypedExprPtr{});
+        exec::PhyMatchFilterExpr match({conjunction},
+                                       logical,
+                                       "unknown_match",
+                                       nullptr,
+                                       segment_.get(),
+                                       kRows,
+                                       2);
+        exec::QueryContext query(
+            "unknown_match", segment_.get(), kRows, MAX_TIMESTAMP);
+        exec::ExecContext exec(&query);
+        exec::EvalCtx ctx(&exec);
+        VectorPtr result;
+        match.Eval(ctx, result);
+        EXPECT_TRUE(later->masks.empty());
+        EXPECT_EQ(later->moves, 1);
+        auto output = std::dynamic_pointer_cast<ColumnVector>(result);
+        ASSERT_NE(output, nullptr);
+        EXPECT_TRUE(TargetBitmapView(output->GetRawData(), 2).none());
+        EXPECT_TRUE(TargetBitmapView(output->GetValidRawData(), 2).all());
+    }
+}
+
+class SequentialOnlyMatchElementExpr : public RecordingMatchElementExpr {
+ public:
+    using RecordingMatchElementExpr::RecordingMatchElementExpr;
+    bool
+    SupportOffsetInput() override {
+        return false;
+    }
+    void
+    Eval(exec::EvalCtx& context, VectorPtr& result) override {
+        EXPECT_EQ(context.get_offset_input(), nullptr);
+        masks.push_back(TargetBitmap(context.get_bitmap_input()));
+        RecordingMatchElementExpr::Eval(context, result);
+        if (!context.get_bitmap_input().empty()) {
+            auto column = std::dynamic_pointer_cast<ColumnVector>(result);
+            ASSERT_NE(column, nullptr);
+            ASSERT_EQ(context.get_bitmap_input().size(), column->size());
+            TargetBitmapView data(column->GetRawData(), column->size());
+            data.inplace_and(context.get_bitmap_input(), column->size());
+        }
+    }
+    std::vector<TargetBitmap> masks;
+};
+
+TEST_P(MatchExprCandidateTest, SequentialOnlyChildReceivesElementCandidates) {
+    auto child = std::make_shared<SequentialOnlyMatchElementExpr>(
+        starts_, data_, valid_, 2);
+    auto logical = std::make_shared<expr::MatchExpr>(
+        "struct_array", expr::MatchType::MatchAny, 0, expr::TypedExprPtr{});
+    exec::PhyMatchFilterExpr match({child},
+                                   logical,
+                                   "sequential_only_match",
+                                   nullptr,
+                                   segment_.get(),
+                                   kRows,
+                                   2);
+    exec::QueryContext query(
+        "sequential_only", segment_.get(), kRows, MAX_TIMESTAMP);
+    exec::ExecContext exec(&query);
+    exec::EvalCtx context(&exec);
+    for (int64_t start = 0; start < kRows; start += 2) {
+        if (start == 4) {
+            match.MoveCursor();
+            continue;
+        }
+        const auto count = std::min<int64_t>(2, kRows - start);
+        TargetBitmap candidates(count, start != 6);
+        if (start == 0 || start == 10) {
+            candidates[0] = false;  // Only an empty/NULL parent is active.
+        }
+        if (start == 2)
+            candidates[1] = false;
+        context.set_bitmap_input(candidates.clone());
+        const auto calls = child->calls.size();
+        VectorPtr result;
+        match.Eval(context, result);
+        exec::OffsetVector rows;
+        for (int64_t i = 0; i < count; ++i) rows.push_back(start + i);
+        Check(result, rows, candidates, expr::MatchType::MatchAny, 0);
+        int64_t selected_elements = 0;
+        for (int64_t i = 0; i < count; ++i) {
+            if (candidates[i])
+                selected_elements +=
+                    starts_[start + i + 1] - starts_[start + i];
+        }
+        if (selected_elements > 0) {
+            ASSERT_EQ(child->calls.size(), calls + 1);
+            const auto& mask = child->masks.back();
+            if (!candidates.all()) {
+                ASSERT_EQ(mask.size(), starts_[start + count] - starts_[start]);
+                for (int64_t row = start; row < start + count; ++row) {
+                    for (auto element = starts_[row];
+                         element < starts_[row + 1];
+                         ++element) {
+                        EXPECT_EQ(mask[element - starts_[start]],
+                                  candidates[row - start]);
+                    }
+                }
+            } else
+                EXPECT_TRUE(mask.empty());
+        } else {
+            EXPECT_EQ(child->calls.size(), calls);
+        }
+    }
+    EXPECT_EQ(child->moves, 4);
+}
+
+TEST(MatchExprRouting, BothRowAndElementSelectivityGateSparseBatches) {
+    constexpr int64_t batch_rows = 40;
+    constexpr int64_t row_count = 6 * batch_rows;
+    const auto saved_batch_size =
+        EXEC_EVAL_EXPR_BATCH_SIZE.exchange(batch_rows);
+    auto batch_guard = folly::makeGuard([saved_batch_size] {
+        EXEC_EVAL_EXPR_BATCH_SIZE.store(saved_batch_size);
+    });
+    auto schema = std::make_shared<Schema>();
+    const auto pk = schema->AddDebugField("id", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    const auto field = schema->AddDebugArrayField(
+        "struct_array[sub_int]", DataType::INT32, false);
+    std::vector<int64_t> ids(row_count);
+    std::iota(ids.begin(), ids.end(), 0);
+    std::vector<proto::schema::ScalarField> arrays(row_count);
+    std::vector<int64_t> starts{0};
+    for (int64_t row = 0; row < row_count; ++row) {
+        const auto length = row % batch_rows == 0 ? 3000 : 1;
+        for (int64_t i = 0; i < length; ++i) {
+            arrays[row].mutable_int_data()->add_data(starts.back() + i);
+        }
+        starts.push_back(starts.back() + length);
+    }
+    auto insert = std::make_unique<InsertRecordProto>();
+    auto id_data =
+        CreateDataArrayFrom(ids.data(), nullptr, row_count, (*schema)[pk]);
+    insert->mutable_fields_data()->AddAllocated(id_data.release());
+    auto array_data = CreateDataArrayFrom(
+        arrays.data(), nullptr, row_count, (*schema)[field]);
+    insert->mutable_fields_data()->AddAllocated(array_data.release());
+    insert->set_num_rows(row_count);
+    GeneratedData generated;
+    generated.raw_ = insert.release();
+    generated.schema_ = schema;
+    generated.row_ids_ = ids;
+    generated.timestamps_.assign(ids.begin(), ids.end());
+    TargetBitmap data(starts.back(), true);
+    TargetBitmap valid(starts.back(), true);
+    for (int64_t i = 0; i < starts.back(); ++i) {
+        data[i] = i % 3 != 0;
+        valid[i] = i % 5 != 0;
+    }
+    for (bool sealed : {false, true}) {
+        SCOPED_TRACE(sealed);
+        std::unique_ptr<SegmentInternalInterface> segment;
+        if (sealed) {
+            segment = CreateSealedWithFieldDataLoaded(schema, generated);
+        } else {
+            auto growing = CreateGrowingSegment(schema, empty_index_meta);
+            growing->PreInsert(row_count);
+            growing->Insert(0,
+                            row_count,
+                            ids.data(),
+                            generated.timestamps_.data(),
+                            generated.raw_);
+            segment = std::move(growing);
+        }
+        exec::QueryContext query(
+            "row_selectivity", segment.get(), row_count, MAX_TIMESTAMP);
+        exec::ExecContext exec(&query);
+        for (const auto type : {expr::MatchType::MatchAny,
+                                expr::MatchType::MatchAll,
+                                expr::MatchType::MatchLeast,
+                                expr::MatchType::MatchMost,
+                                expr::MatchType::MatchExact}) {
+            auto child = std::make_shared<RecordingMatchElementExpr>(
+                starts, data, valid, batch_rows);
+            auto logical = std::make_shared<expr::MatchExpr>(
+                "struct_array", type, 1, expr::TypedExprPtr{});
+            exec::PhyMatchFilterExpr match({child},
+                                           logical,
+                                           "row_gate",
+                                           nullptr,
+                                           segment.get(),
+                                           row_count,
+                                           batch_rows);
+            exec::EvalCtx ctx(&exec);
+            for (int batch = 0; batch < 6; ++batch) {
+                TargetBitmap candidates(batch_rows, false);
+                // 2.5%, exactly 5%, 7.5%, 97.5% short rows; then one long
+                // row (2.5% rows but >98% elements), followed by a full batch.
+                const int short_rows = batch < 3 ? batch + 1 : 39;
+                for (int i = 1; i <= short_rows; ++i) candidates[i] = true;
+                if (batch == 4) {
+                    candidates.reset();
+                    candidates[0] = true;
+                }
+                if (batch == 5)
+                    candidates.set();
+                ctx.set_bitmap_input(candidates.view());
+                VectorPtr result;
+                match.Eval(ctx, result);
+                auto output = std::dynamic_pointer_cast<ColumnVector>(result);
+                ASSERT_NE(output, nullptr);
+                TargetBitmapView hits(output->GetRawData(), output->size());
+                for (int i = 0; i < batch_rows; ++i) {
+                    if (!candidates[i])
+                        continue;
+                    const auto row = batch * batch_rows + i;
+                    EXPECT_EQ(
+                        hits[i],
+                        MatchSingleRowReference(starts[row],
+                                                starts[row + 1] - starts[row],
+                                                data,
+                                                valid,
+                                                type,
+                                                1));
+                }
+            }
+            EXPECT_EQ(
+                child->offset_calls,
+                (std::vector<bool>{true, true, false, false, false, false}));
+            EXPECT_EQ(child->moves, 2);
+        }
+        // A short-circuited offset batch must advance both real AND leaves
+        // before the next batch resumes sequential evaluation.
+        ScopedSchemaHandle handle(*schema);
+        const auto bytes = handle.Parse(
+            "match_any(struct_array, $[sub_int] >= 3090 && $[sub_int] >= "
+            "6000)");
+        auto plan =
+            CreateRetrievePlanByExpr(schema, bytes.data(), bytes.size());
+        auto filter = std::dynamic_pointer_cast<const plan::FilterBitsNode>(
+            plan->plan_node_->plannodes_->sources().front());
+        ASSERT_NE(filter, nullptr);
+        exec::ExprSet expressions({filter->filter()}, &exec);
+        exec::EvalCtx ctx(&exec);
+        TargetBitmap candidates(batch_rows, false);
+        candidates[1] = true;
+        ctx.set_bitmap_input(candidates.view());
+        std::vector<VectorPtr> result;
+        expressions.Eval(ctx, result);
+        auto first = std::dynamic_pointer_cast<ColumnVector>(result[0]);
+        ASSERT_NE(first, nullptr);
+        EXPECT_FALSE(TargetBitmapView(first->GetRawData(), first->size())[1]);
+        ctx.clear_bitmap_input();
+        expressions.Eval(ctx, result);
+        auto second = std::dynamic_pointer_cast<ColumnVector>(result[0]);
+        ASSERT_NE(second, nullptr);
+        EXPECT_TRUE(
+            TargetBitmapView(second->GetRawData(), second->size()).all());
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(GrowingAndSealed,
+                         MatchExprCandidateTest,
+                         ::testing::Bool());
+
+}  // namespace
 
 // C18: element predicates are three-valued; an UNKNOWN element is a miss and
 // MATCH_* yields only TRUE/FALSE. Element-level predicates on element-nullable
@@ -2411,6 +3860,128 @@ TEST_F(SealedMatchExprTest, MatchAnyWithNestedIndex) {
         });
 }
 
+namespace {
+class SequentialIndexGuard : public exec::Expr {
+ public:
+    explicit SequentialIndexGuard(exec::ExprPtr input)
+        : Expr(DataType::BOOL, {std::move(input)}, "index_guard", nullptr) {
+    }
+    void
+    Eval(exec::EvalCtx& ctx, VectorPtr& result) override {
+        EXPECT_EQ(ctx.get_offset_input(), nullptr);
+        ++calls;
+        inputs_[0]->Eval(ctx, result);
+    }
+    void
+    MoveCursor() override {
+        ++moves;
+        inputs_[0]->MoveCursor();
+    }
+    // Delegate the actual path decision: every indexed child must decline.
+    bool
+    CanUseOffsetsForSequentialBatch() override {
+        return inputs_[0]->CanUseOffsetsForSequentialBatch();
+    }
+    void
+    WaitPrefetch() override {
+        ++waits;
+        inputs_[0]->WaitPrefetch();
+    }
+    int calls = 0;
+    int moves = 0;
+    int waits = 0;
+};
+}  // namespace
+
+TEST_F(SealedMatchExprTest, ParentCandidatesPreserveNestedIndexExecution) {
+    ScopedSchemaHandle handle(*schema_);
+    const auto bytes = handle.Parse(
+        "match_any(struct_array, $[sub_str] == \"aaa\" && $[sub_int] > 100)");
+    auto plan = CreateRetrievePlanByExpr(schema_, bytes.data(), bytes.size());
+    auto filter = std::dynamic_pointer_cast<const plan::FilterBitsNode>(
+        plan->plan_node_->plannodes_->sources().front());
+    ASSERT_NE(filter, nullptr);
+    exec::QueryContext query(
+        "indexed_candidates", seg_.get(), N_, MAX_TIMESTAMP);
+    exec::ExecContext exec(&query);
+    exec::ExprSet exprs({filter->filter()}, &exec);
+    auto match = exprs.expr(0);
+    auto child = match->GetInputsRef().front();
+    ASSERT_FALSE(child->GetInputsRef().empty());
+    for (const auto& leaf : child->GetInputsRef()) {
+        ASSERT_TRUE(leaf->CanUseNestedIndex());
+        ASSERT_TRUE(leaf->SupportOffsetInput());
+    }
+    auto guard = std::make_shared<SequentialIndexGuard>(child);
+    match->GetInputsRef()[0] = guard;
+    exec::EvalCtx ctx(&exec);
+    for (size_t start = 0; start < N_; start += 100) {
+        TargetBitmap parent(100, true);
+        switch ((start / 100) % 4) {
+            case 0:
+                parent[0] = false;
+                break;  // 99% selected
+            case 1:
+                parent.reset();
+                parent[17] = true;
+                break;  // 1%
+            case 2:
+                break;  // all selected after a sparse batch
+            case 3:
+                parent.reset();
+                break;
+        }
+        ctx.set_bitmap_input(parent.view());
+        VectorPtr result;
+        match->Eval(ctx, result);
+        const auto col = std::dynamic_pointer_cast<ColumnVector>(result);
+        ASSERT_NE(col, nullptr);
+        TargetBitmapView data(col->GetRawData(), col->size());
+        for (size_t i = 0; i < 100; ++i) {
+            if (parent[i]) {
+                EXPECT_EQ(bool(data[i]),
+                          CountMatchingElements(start + i, "aaa", 100) > 0);
+            }
+        }
+    }
+    EXPECT_EQ(guard->calls, N_ / 100 - N_ / 400);
+    EXPECT_EQ(guard->moves, N_ / 400);
+}
+
+TEST_F(SealedMatchExprTest, NoCandidatesSkipRealNestedIndexThenResume) {
+    ScopedSchemaHandle handle(*schema_);
+    const auto bytes = handle.Parse(
+        "match_any(struct_array, $[sub_str] == \"aaa\" && $[sub_int] > 100)");
+    auto plan = CreateRetrievePlanByExpr(schema_, bytes.data(), bytes.size());
+    auto filter = std::dynamic_pointer_cast<const plan::FilterBitsNode>(
+        plan->plan_node_->plannodes_->sources().front());
+    exec::QueryContext query("skip_index", seg_.get(), N_, MAX_TIMESTAMP);
+    exec::ExecContext exec(&query);
+    exec::ExprSet exprs({filter->filter()}, &exec);
+    auto match = exprs.expr(0);
+    auto child = match->GetInputsRef()[0];
+    auto guard = std::make_shared<SequentialIndexGuard>(child);
+    match->GetInputsRef()[0] = guard;
+    exec::EvalCtx ctx(&exec);
+    ctx.set_bitmap_input(TargetBitmap(100, false));
+    VectorPtr result;
+    match->Eval(ctx, result);
+    EXPECT_EQ(guard->calls, 0);
+    EXPECT_EQ(guard->waits, 0);
+    EXPECT_EQ(guard->moves, 1);
+    ctx.clear_bitmap_input();
+    match->Eval(ctx, result);
+    auto col = std::dynamic_pointer_cast<ColumnVector>(result);
+    ASSERT_NE(col, nullptr);
+    ASSERT_EQ(col->size(), 100);
+    TargetBitmapView bits(col->GetRawData(), 100);
+    for (int i = 0; i < 100; ++i) {
+        EXPECT_EQ(bool(bits[i]),
+                  CountMatchingElements(100 + i, "aaa", 100) > 0);
+    }
+    EXPECT_EQ(guard->calls, 1);
+}
+
 TEST_F(SealedMatchExprTest, MatchAllWithNestedIndex) {
     std::string target_str = "aaa";
     int32_t target_int = 100;
@@ -3558,6 +5129,69 @@ TEST_P(SealedMatchExprIntTypeTest, MatchLeastBruteForce) {
     std::cout << "==============================" << std::endl;
 }
 
+TEST_F(SealedMatchExprTest, SkippedAndRowDomainLegacyIndexFallsBackToRawData) {
+    const std::string target_str = "aaa";
+    std::set<int64_t> expected_rows;
+    for (size_t i = 0; i < N_; ++i) {
+        if (std::find(sub_str_arrays_[i].begin(),
+                      sub_str_arrays_[i].end(),
+                      target_str) != sub_str_arrays_[i].end()) {
+            expected_rows.insert(static_cast<int64_t>(i));
+        }
+    }
+
+    const std::string filter_expr =
+        "match_any(struct_array, $[sub_str] == \"aaa\")";
+
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(seg_.get());
+    ASSERT_NE(sealed, nullptr);
+
+    // 1. Replace with a skipped LoadIndexInfo drops the old index and executes
+    // accurately via RawData.
+    {
+        LoadIndexInfo skipped_info{};
+        skipped_info.field_id = sub_str_fid_.get();
+        skipped_info.skipped = true;
+        sealed->TestLoadIndex(skipped_info, true, nullptr);
+        EXPECT_FALSE(seg_->HasIndex(sub_str_fid_));
+
+        auto result = ExecuteRetrieve(filter_expr);
+        ASSERT_NE(result, nullptr);
+        std::set<int64_t> actual_rows;
+        for (const auto& offset : result->offset()) {
+            actual_rows.insert(offset);
+        }
+        EXPECT_EQ(actual_rows, expected_rows);
+    }
+
+    // 2. Direct load of a non-nested (row-domain) index declines ScalarIndex
+    // execution for element-level expressions and falls back to RawData.
+    {
+        auto row_domain_index =
+            std::make_unique<index::InvertedIndexTantivy<std::string>>();
+        Config cfg;
+        cfg["is_array"] = true;
+        row_domain_index->BuildWithRawDataForUT(
+            N_, sub_str_arrays_.data(), cfg);
+        ASSERT_FALSE(row_domain_index->IsNestedIndex());
+
+        LoadIndexInfo row_info{};
+        row_info.field_id = sub_str_fid_.get();
+        row_info.index_params = GenIndexParams(row_domain_index.get());
+        row_info.cache_index = CreateTestCacheIndex(
+            "sub_str_row_domain", std::move(row_domain_index));
+        sealed->TestLoadIndex(row_info, true, nullptr);
+
+        auto result = ExecuteRetrieve(filter_expr);
+        ASSERT_NE(result, nullptr);
+        std::set<int64_t> actual_rows;
+        for (const auto& offset : result->offset()) {
+            actual_rows.insert(offset);
+        }
+        EXPECT_EQ(actual_rows, expected_rows);
+    }
+}
+
 INSTANTIATE_TEST_SUITE_P(
     IntTypes,
     SealedMatchExprIntTypeTest,
@@ -3567,3 +5201,842 @@ INSTANTIATE_TEST_SUITE_P(
     [](const ::testing::TestParamInfo<IntTypeTestParam>& info) {
         return info.param.type_name;
     });
+
+TEST_F(MatchExprTest, WholeFilterCacheDistinguishesInnerPredicates) {
+    using exec::ExprResCacheManager;
+    auto& cache = ExprResCacheManager::Instance();
+    auto reset = folly::makeGuard([&] {
+        cache.Clear();
+        ExprResCacheManager::SetEnabled(false);
+        EXPECT_TRUE(cache.SetConfig(exec::CacheConfig{}));
+    });
+    auto data = DataGen(schema_, N_);
+    *data.raw_ = *insert_data_;
+    auto sealed = CreateSealedWithFieldDataLoaded(schema_, data);
+    const auto path =
+        (std::filesystem::temp_directory_path() /
+         ("match-generation-" +
+          std::to_string(
+              std::chrono::steady_clock::now().time_since_epoch().count())))
+            .string();
+    auto cleanup = folly::makeGuard([&] {
+        cache.Clear();
+        std::filesystem::remove_all(path);
+    });
+    for (auto mode : {exec::CacheMode::Memory, exec::CacheMode::Disk}) {
+        exec::CacheConfig config;
+        config.mode = mode;
+        config.disk_base_path = path;
+        config.disk_max_file_size = 1 << 20;
+        config.admission_threshold = 1;
+        config.mem_min_eval_duration_us = config.disk_min_eval_duration_us = 0;
+        ASSERT_TRUE(cache.SetConfig(config));
+        ExprResCacheManager::SetEnabled(true);
+        for (auto type : {expr::MatchType::MatchAny,
+                          expr::MatchType::MatchAll,
+                          expr::MatchType::MatchLeast,
+                          expr::MatchType::MatchMost,
+                          expr::MatchType::MatchExact}) {
+            cache.Clear();
+            const int64_t count = type == expr::MatchType::MatchExact
+                                      ? array_len_
+                                  : type == expr::MatchType::MatchLeast ? 1
+                                                                        : 0;
+            std::vector<std::shared_ptr<plan::FilterBitsNode>> plans;
+            for (int threshold : {0, 1000}) {
+                auto column = expr::ColumnInfo(sub_int_fid_, DataType::ARRAY);
+                column.element_type_ = DataType::INT32;
+                column.element_level_ = true;
+                proto::plan::GenericValue value;
+                value.set_int64_val(threshold);
+                auto predicate = std::make_shared<expr::UnaryRangeFilterExpr>(
+                    column, proto::plan::OpType::GreaterThan, value);
+                auto match = std::make_shared<expr::MatchExpr>(
+                    "struct_array", type, count, predicate);
+                plans.push_back(std::make_shared<plan::FilterBitsNode>(
+                    DEFAULT_PLANNODE_ID, match));
+            }
+            ASSERT_NE(plans[0]->ToString(), plans[1]->ToString());
+            for (int pass = 0; pass < 3; ++pass) {
+                for (size_t i = 0; i < plans.size(); ++i) {
+                    auto context = std::make_shared<exec::QueryContext>(
+                        DEAFULT_QUERY_ID, sealed.get(), N_, MAX_TIMESTAMP);
+                    context->set_read_snapshot(sealed->CaptureReadSnapshot());
+                    context->set_enable_expr_cache(true);
+                    context->set_enable_sub_expr_cache_write(false);
+                    auto fragment = plan::PlanFragment(plans[i]);
+                    auto result = query::ExecPlanNodeVisitor::ExecuteTask(
+                        fragment, context);
+                    auto column = std::dynamic_pointer_cast<ColumnVector>(
+                        result->childrens()[0]);
+                    ASSERT_NE(column, nullptr);
+                    BitsetTypeView excluded(column->GetRawData(),
+                                            column->size());
+                    const bool matches =
+                        type == expr::MatchType::MatchMost ? i == 1 : i == 0;
+                    EXPECT_EQ(excluded.count(), matches ? 0 : N_);
+                }
+            }
+            EXPECT_EQ(cache.GetEntryCount(), 2);
+        }
+    }
+}
+
+// Exercise the upstream element-text semantics with the new cache/flight
+// layer both disabled and enabled. Element-domain results must stay private.
+class MatchExprStructText
+    : public ::testing::TestWithParam<std::tuple<bool, bool>> {
+ protected:
+    void
+    SetUp() override {
+        auto& cache = exec::ExprResCacheManager::Instance();
+        exec::ExprResCacheManager::SetEnabled(false);
+        cache.Clear();
+        exec::CacheConfig config;
+        config.admission_threshold = 1;
+        config.mem_min_eval_duration_us = 0;
+        ASSERT_TRUE(cache.SetConfig(config));
+        exec::ExprCacheFlightConfig flights;
+        flights.enabled = std::get<1>(GetParam());
+        ASSERT_TRUE(cache.Flights().Configure(flights));
+        exec::ExprResCacheManager::SetEnabled(std::get<1>(GetParam()));
+    }
+
+    void
+    TearDown() override {
+        auto& cache = exec::ExprResCacheManager::Instance();
+        EXPECT_EQ(cache.GetEntryCount(), 0);
+        EXPECT_EQ(cache.Flights().GetStats().waiters, 0);
+        EXPECT_EQ(cache.Flights().GetStats().flights, 0);
+        exec::ExprResCacheManager::SetEnabled(false);
+        cache.Clear();
+        EXPECT_TRUE(cache.Flights().Configure({}));
+        EXPECT_TRUE(cache.SetConfig(exec::CacheConfig{}));
+    }
+};
+
+TEST_P(MatchExprStructText, QuantifiesTextDocumentsOnGrowingAndSealed) {
+    const auto previous = EXEC_EVAL_EXPR_BATCH_SIZE.exchange(2);
+    auto restore =
+        folly::makeGuard([&] { EXEC_EVAL_EXPR_BATCH_SIZE.store(previous); });
+    auto schema = std::make_shared<Schema>();
+    const auto pk = schema->AddDebugField("id", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    const auto score =
+        schema->AddDebugArrayField("reviews[score]", DataType::INT32, false);
+    const FieldId body(220);
+    proto::schema::FieldSchema field;
+    field.set_fieldid(body.get());
+    field.set_name("reviews[body]");
+    field.set_data_type(proto::schema::DataType::Array);
+    field.set_element_type(proto::schema::DataType::VarChar);
+    field.set_element_nullable(std::get<0>(GetParam()));
+    for (const char* key :
+         {"enable_match", "enable_analyzer", "__array_text_match__"}) {
+        auto* param = field.add_type_params();
+        param->set_key(key);
+        param->set_value("true");
+    }
+    schema->AddField(FieldMeta::ParseFrom(field));
+    const std::vector<std::vector<std::string>> texts = {
+        {"new", "york"}, {"new york", "new york"}, {}, {"new york", "x"}, {}};
+    const int64_t n = texts.size();
+    std::vector<int64_t> ids(n);
+    std::iota(ids.begin(), ids.end(), 0);
+    std::vector<proto::schema::ScalarField> bodies(n), scores(n);
+    for (int64_t i = 0; i < n; ++i) {
+        auto* strings = bodies[i].mutable_string_data();
+        auto* integers = scores[i].mutable_int_data();
+        for (size_t j = 0; j < texts[i].size(); ++j) {
+            if (std::get<0>(GetParam())) {
+                bodies[i].add_valid_data(!(i == 3 && j == 1));
+            }
+            strings->add_data(texts[i][j]);
+            integers->add_data(i == 3 && j == 0 ? 0 : 1);
+        }
+    }
+    auto insert = std::make_unique<InsertRecordProto>();
+    insert->set_num_rows(n);
+    auto* fields = insert->mutable_fields_data();
+    fields->AddAllocated(
+        CreateDataArrayFrom(ids.data(), nullptr, n, (*schema)[pk]).release());
+    fields->AddAllocated(
+        CreateDataArrayFrom(bodies.data(), nullptr, n, (*schema)[body])
+            .release());
+    fields->AddAllocated(
+        CreateDataArrayFrom(scores.data(), nullptr, n, (*schema)[score])
+            .release());
+    GeneratedData generated;
+    generated.raw_ = insert.release();
+    generated.schema_ = schema;
+    generated.row_ids_ = ids;
+    generated.timestamps_.assign(ids.begin(), ids.end());
+    ScopedSchemaHandle handle(*schema);
+    // Each parameter combination needs a fresh manifest: the writer appends
+    // files when the base path already contains a committed version.
+    const auto path =
+        (std::filesystem::temp_directory_path() /
+         ("milvus_match_struct_text_" +
+          std::to_string(
+              std::chrono::steady_clock::now().time_since_epoch().count())))
+            .string();
+    auto directory_guard =
+        folly::makeGuard([&] { std::filesystem::remove_all(path); });
+    for (bool sealed : {false, true}) {
+        SCOPED_TRACE(sealed);
+        std::unique_ptr<SegmentInternalInterface> segment;
+        if (sealed) {
+            if (std::get<0>(GetParam())) {
+                // Element-nullable arrays are written as native lists in Storage V3.
+                auto storage_proto = schema->ToProto();
+                for (auto [id, name] :
+                     {std::pair{RowFieldID, "RowID"},
+                      std::pair{TimestampFieldID, "Timestamp"}}) {
+                    auto* system = storage_proto.add_fields();
+                    system->set_fieldid(id.get());
+                    system->set_name(name);
+                    system->set_data_type(proto::schema::DataType::Int64);
+                }
+                auto storage_schema = Schema::ParseFrom(storage_proto);
+                arrow::Int64Builder id_builder;
+                ASSERT_TRUE(id_builder.AppendValues(ids).ok());
+                auto ids_column = id_builder.Finish().ValueOrDie();
+                auto strings = std::make_shared<arrow::StringBuilder>();
+                arrow::ListBuilder list(arrow::default_memory_pool(),
+                                        strings,
+                                        GetArrowDataType((*schema)[body]));
+                arrow::BinaryBuilder score_builder;
+                for (int64_t i = 0; i < n; ++i) {
+                    ASSERT_TRUE(list.Append().ok());
+                    for (size_t j = 0; j < texts[i].size(); ++j) {
+                        ASSERT_TRUE((bodies[i].valid_data(j)
+                                         ? strings->Append(texts[i][j])
+                                         : strings->AppendNull())
+                                        .ok());
+                    }
+                    ASSERT_TRUE(
+                        score_builder.Append(scores[i].SerializeAsString())
+                            .ok());
+                }
+                auto body_column = list.Finish().ValueOrDie();
+                auto score_column = score_builder.Finish().ValueOrDie();
+                arrow::ArrayVector columns;
+                for (const auto id : storage_schema->get_field_ids()) {
+                    columns.push_back(
+                        id == body ? body_column
+                                   : (id == score ? score_column : ids_column));
+                }
+                auto batch = arrow::RecordBatch::Make(
+                    storage_schema->ConvertToLoonArrowSchema(),
+                    n,
+                    std::move(columns));
+                auto version = test::WriteRecordBatchesToV3(
+                    storage_schema,
+                    path,
+                    {batch},
+                    test::GenerateColumnGroupPattern(storage_schema));
+                proto::segcore::SegmentLoadInfo info;
+                info.set_collectionid(1);
+                info.set_partitionid(2);
+                info.set_segmentid(3);
+                info.set_storageversion(STORAGE_V3);
+                info.set_num_of_rows(n);
+                info.set_manifest_path(nlohmann::json{
+                    {"base_path", path},
+                    {"ver", version}}.dump());
+                auto loaded =
+                    CreateSealedSegment(storage_schema, empty_index_meta, 3);
+                loaded->SetLoadInfo(info);
+                tracer::TraceContext trace;
+                loaded->Load(trace, nullptr);
+                segment = std::move(loaded);
+            } else {
+                auto loaded =
+                    CreateSealedWithFieldDataLoaded(schema, generated);
+                loaded->CreateTextIndex(body);
+                segment = std::move(loaded);
+            }
+        } else {
+            auto growing = CreateGrowingSegment(schema, empty_index_meta);
+            growing->PreInsert(n);
+            growing->Insert(
+                0, n, ids.data(), generated.timestamps_.data(), generated.raw_);
+            auto idx = growing->GetTextIndex(nullptr, body);
+            idx.get()->Commit();
+            idx.get()->Reload();
+            segment = std::move(growing);
+        }
+        const std::vector<std::pair<std::string, std::vector<bool>>> cases{
+            {R"(match_any(reviews, $[body] == "new" && $[body] == "york"))",
+             {false, false, false, false, false}},
+            {R"(match_any(reviews, $[body] == "new" || $[body] == "york"))",
+             {true, false, false, false, false}},
+            {R"(match_all(reviews, $[body] >= "new" && $[body] < "z"))",
+             {true, true, true, !std::get<0>(GetParam()), true}},
+            {R"(match_all(reviews, not ($[body] == "new" && $[body] == "york")))",
+             {true, true, true, !std::get<0>(GetParam()), true}},
+            {R"(match_any(reviews, phrase_match($[body], "new york", 99)))",
+             {false, true, false, true, false}},
+            {R"(match_all(reviews, text_match($[body], "new")))",
+             {false, true, true, false, true}},
+            {R"(match_exact(reviews, phrase_match($[body], "new york"), threshold=2))",
+             {false, true, false, false, false}},
+            {R"(match_least(reviews, text_match($[body], "new york", minimum_should_match=2), threshold=1))",
+             {false, true, false, true, false}},
+            {R"(match_most(reviews, text_match($[body], "york"), threshold=0))",
+             {false, false, true, false, true}},
+            {R"(match_any(reviews, not text_match($[body], "new")))",
+             {true, false, false, !std::get<0>(GetParam()), false}},
+            {R"(match_any(reviews, $[score] == 1 && phrase_match($[body], "new york")))",
+             {false, true, false, false, false}},
+            {R"(match_any(reviews, text_match_fuzzy($[body], "yorl", max_edit_distance=1)))",
+             {true, true, false, true, false}},
+            {R"(match_any(reviews, text_match_fuzzy($[body], "yorl", max_edit_distance=0)))",
+             {false, false, false, false, false}},
+        };
+        for (const auto& [query, expected] : cases) {
+            SCOPED_TRACE(query);
+            auto bytes = handle.Parse(query);
+            auto plan =
+                CreateRetrievePlanByExpr(schema, bytes.data(), bytes.size());
+            auto node = plan->plan_node_->plannodes_->sources().front();
+            auto hits = ExecuteQueryExpr(node, segment.get(), n, MAX_TIMESTAMP);
+            ASSERT_EQ(hits.size(), n);
+            for (int64_t i = 0; i < n; ++i)
+                EXPECT_EQ(bool(hits[i]), expected[i]);
+
+            exec::OffsetVector offsets{3, 1, 3, 2, 0};
+            auto batch = test::gen_filter_res(
+                node.get(), segment.get(), n, MAX_TIMESTAMP, &offsets);
+            ASSERT_EQ(batch->size(), offsets.size());
+            TargetBitmapView selected(batch->GetRawData(), batch->size());
+            for (size_t i = 0; i < offsets.size(); ++i)
+                EXPECT_EQ(bool(selected[i]), expected[offsets[i]]);
+        }
+    }
+}
+
+namespace {
+
+// Growing text indexes commit inserted rows on a wall-clock interval, which a
+// slow build can exceed at any point. Tests of uncommitted rows use an interval
+// longer than any test run and commit explicitly.
+constexpr int64_t kTextCommitAfterTestMs = 60 * 60 * 1000;
+
+SegmentGrowingPtr
+CreateGrowingSegmentWithTextCommitInterval(const SchemaPtr& schema,
+                                           int64_t interval_ms) {
+    ScopedSegcoreConfigRestore restore;
+    SegcoreConfig::default_config().set_growing_text_commit_interval_ms(
+        interval_ms);
+    return CreateGrowingSegment(schema, empty_index_meta);
+}
+
+}  // namespace
+
+TEST_P(MatchExprStructText, UncommittedGrowingTextRowsStayUnknownUnderMatch) {
+    const auto previous = EXEC_EVAL_EXPR_BATCH_SIZE.exchange(2);
+    auto restore =
+        folly::makeGuard([&] { EXEC_EVAL_EXPR_BATCH_SIZE.store(previous); });
+    auto schema = std::make_shared<Schema>();
+    const auto pk = schema->AddDebugField("id", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    const auto score =
+        schema->AddDebugArrayField("reviews[score]", DataType::INT32, false);
+    const FieldId body(220);
+    proto::schema::FieldSchema field;
+    field.set_fieldid(body.get());
+    field.set_name("reviews[body]");
+    field.set_data_type(proto::schema::DataType::Array);
+    field.set_element_type(proto::schema::DataType::VarChar);
+    field.set_element_nullable(std::get<0>(GetParam()));
+    for (const char* key :
+         {"enable_match", "enable_analyzer", "__array_text_match__"}) {
+        auto* param = field.add_type_params();
+        param->set_key(key);
+        param->set_value("true");
+    }
+    schema->AddField(FieldMeta::ParseFrom(field));
+
+    auto make_insert = [&](const std::vector<int64_t>& ids,
+                           const std::vector<std::vector<std::string>>& texts,
+                           const std::vector<std::vector<int32_t>>& scores_in) {
+        const auto count = static_cast<int64_t>(ids.size());
+        std::vector<proto::schema::ScalarField> bodies(count), scores(count);
+        for (int64_t i = 0; i < count; ++i) {
+            auto* strings = bodies[i].mutable_string_data();
+            auto* integers = scores[i].mutable_int_data();
+            for (size_t j = 0; j < texts[i].size(); ++j) {
+                if (std::get<0>(GetParam())) {
+                    bodies[i].add_valid_data(true);
+                }
+                strings->add_data(texts[i][j]);
+                integers->add_data(scores_in[i][j]);
+            }
+        }
+        auto insert = std::make_unique<InsertRecordProto>();
+        insert->set_num_rows(count);
+        auto* fields = insert->mutable_fields_data();
+        fields->AddAllocated(
+            CreateDataArrayFrom(ids.data(), nullptr, count, (*schema)[pk])
+                .release());
+        fields->AddAllocated(
+            CreateDataArrayFrom(bodies.data(), nullptr, count, (*schema)[body])
+                .release());
+        fields->AddAllocated(
+            CreateDataArrayFrom(scores.data(), nullptr, count, (*schema)[score])
+                .release());
+        return insert;
+    };
+
+    auto growing = CreateGrowingSegmentWithTextCommitInterval(
+        schema, kTextCommitAfterTestMs);
+
+    // Batch 1 (2 rows, 2 elements): committed explicitly. The commit interval
+    // keeps the next batch uncommitted until Phase B commits it.
+    std::vector<int64_t> ids1{0, 1};
+    std::vector<Timestamp> ts1{0, 1};
+    auto insert1 = make_insert(ids1, {{"alpha"}, {"new york"}}, {{1}, {1}});
+    growing->PreInsert(2);
+    growing->Insert(0, 2, ids1.data(), ts1.data(), insert1.get());
+    {
+        auto idx = growing->GetTextIndex(nullptr, body);
+        idx.get()->Commit();
+        idx.get()->Reload();
+        ASSERT_EQ(idx.get()->Count(), 2);
+    }
+
+    // Batch 2 (2 rows, 3 elements): visible in active_count (4), uncommitted.
+    std::vector<int64_t> ids2{2, 3};
+    std::vector<Timestamp> ts2{2, 3};
+    auto insert2 =
+        make_insert(ids2, {{"new york"}, {"new york", "x"}}, {{1}, {1, 1}});
+    growing->PreInsert(2);
+    growing->Insert(2, 2, ids2.data(), ts2.data(), insert2.get());
+    ASSERT_EQ(growing->GetTextIndex(nullptr, body).get()->Count(), 2);
+
+    const std::vector<std::pair<std::string, std::vector<bool>>> cases{
+        {R"(not match_any(reviews, text_match($[body], "new")))",
+         {true, false, false, false}},
+        {R"(match_most(reviews, text_match($[body], "new"), threshold=0))",
+         {true, false, false, false}},
+        {R"(match_exact(reviews, text_match($[body], "new"), threshold=0))",
+         {true, false, false, false}},
+        {R"(not match_all(reviews, text_match($[body], "new")))",
+         {true, false, false, true}},
+        {R"(match_any(reviews, text_match($[body], "new")))",
+         {false, true, true, true}},
+        {R"(match_any(reviews, $[score] == 1 && text_match($[body], "new")))",
+         {false, true, true, true}},
+        {R"(match_any(reviews, not text_match($[body], "new")))",
+         {true, false, false, true}},
+    };
+
+    ScopedSchemaHandle handle(*schema);
+    // Phase A: uncommitted rows 2 & 3 must stay UNKNOWN (value=false,
+    // valid=false) and never false-positive.
+    for (const auto& [query, expected] : cases) {
+        SCOPED_TRACE("uncommitted: " + query);
+        auto bytes = handle.Parse(query);
+        auto plan =
+            CreateRetrievePlanByExpr(schema, bytes.data(), bytes.size());
+        auto node = plan->plan_node_->plannodes_->sources().front();
+        auto hits = ExecuteQueryExpr(node, growing.get(), 4, MAX_TIMESTAMP);
+        ASSERT_EQ(hits.size(), 4);
+        EXPECT_EQ(bool(hits[0]), expected[0]);
+        EXPECT_EQ(bool(hits[1]), expected[1]);
+        EXPECT_FALSE(bool(hits[2]));
+        EXPECT_FALSE(bool(hits[3]));
+
+        exec::OffsetVector offsets{3, 1, 2, 0};
+        auto batch = test::gen_filter_res(
+            node.get(), growing.get(), 4, MAX_TIMESTAMP, &offsets);
+        ASSERT_EQ(batch->size(), offsets.size());
+        TargetBitmapView data(batch->GetRawData(), batch->size());
+        TargetBitmapView valid(batch->GetValidRawData(), batch->size());
+        for (size_t i = 0; i < offsets.size(); ++i) {
+            if (offsets[i] < 2) {
+                EXPECT_TRUE(bool(valid[i]));
+                EXPECT_EQ(bool(data[i]), expected[offsets[i]]);
+            } else {
+                EXPECT_FALSE(bool(valid[i]));
+                EXPECT_FALSE(bool(data[i]));
+            }
+        }
+    }
+    ASSERT_EQ(growing->GetTextIndex(nullptr, body).get()->Count(), 2);
+
+    // Phase B: commit/reload makes all 5 elements visible and all rows
+    // definite.
+    {
+        auto idx = growing->GetTextIndex(nullptr, body);
+        idx.get()->Commit();
+        idx.get()->Reload();
+    }
+    for (size_t idx_case = 0; idx_case < cases.size(); ++idx_case) {
+        const auto& [query, expected] = cases[idx_case];
+        SCOPED_TRACE("committed: " + query);
+        auto bytes = handle.Parse(query);
+        auto plan =
+            CreateRetrievePlanByExpr(schema, bytes.data(), bytes.size());
+        auto node = plan->plan_node_->plannodes_->sources().front();
+        auto hits = ExecuteQueryExpr(node, growing.get(), 4, MAX_TIMESTAMP);
+        if (idx_case == 0) {
+            ASSERT_EQ(growing->GetTextIndex(nullptr, body).get()->Count(), 5);
+        }
+        ASSERT_EQ(hits.size(), 4);
+        for (int64_t i = 0; i < 4; ++i) {
+            EXPECT_EQ(bool(hits[i]), expected[i]);
+        }
+
+        exec::OffsetVector offsets{3, 1, 2, 0};
+        auto batch = test::gen_filter_res(
+            node.get(), growing.get(), 4, MAX_TIMESTAMP, &offsets);
+        ASSERT_EQ(batch->size(), offsets.size());
+        TargetBitmapView data(batch->GetRawData(), batch->size());
+        TargetBitmapView valid(batch->GetValidRawData(), batch->size());
+        for (size_t i = 0; i < offsets.size(); ++i) {
+            EXPECT_TRUE(bool(valid[i]));
+            EXPECT_EQ(bool(data[i]), expected[offsets[i]]);
+        }
+    }
+}
+
+TEST_P(MatchExprStructText,
+       UncommittedGrowingEmptyArraysAndCompoundPredicates) {
+    const auto previous = EXEC_EVAL_EXPR_BATCH_SIZE.exchange(16);
+    auto restore =
+        folly::makeGuard([&] { EXEC_EVAL_EXPR_BATCH_SIZE.store(previous); });
+    auto schema = std::make_shared<Schema>();
+    const auto pk = schema->AddDebugField("id", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    const auto score =
+        schema->AddDebugArrayField("reviews[score]", DataType::INT32, false);
+    const FieldId body(220);
+    proto::schema::FieldSchema field;
+    field.set_fieldid(body.get());
+    field.set_name("reviews[body]");
+    field.set_data_type(proto::schema::DataType::Array);
+    field.set_element_type(proto::schema::DataType::VarChar);
+    field.set_element_nullable(std::get<0>(GetParam()));
+    for (const char* key :
+         {"enable_match", "enable_analyzer", "__array_text_match__"}) {
+        auto* param = field.add_type_params();
+        param->set_key(key);
+        param->set_value("true");
+    }
+    schema->AddField(FieldMeta::ParseFrom(field));
+
+    auto make_insert = [&](const std::vector<int64_t>& ids,
+                           const std::vector<std::vector<std::string>>& texts,
+                           const std::vector<std::vector<int32_t>>& scores_in) {
+        const auto count = static_cast<int64_t>(ids.size());
+        std::vector<proto::schema::ScalarField> bodies(count), scores(count);
+        for (int64_t i = 0; i < count; ++i) {
+            auto* strings = bodies[i].mutable_string_data();
+            auto* integers = scores[i].mutable_int_data();
+            for (size_t j = 0; j < texts[i].size(); ++j) {
+                if (std::get<0>(GetParam())) {
+                    bodies[i].add_valid_data(true);
+                }
+                strings->add_data(texts[i][j]);
+                integers->add_data(scores_in[i][j]);
+            }
+        }
+        auto insert = std::make_unique<InsertRecordProto>();
+        insert->set_num_rows(count);
+        auto* fields = insert->mutable_fields_data();
+        fields->AddAllocated(
+            CreateDataArrayFrom(ids.data(), nullptr, count, (*schema)[pk])
+                .release());
+        fields->AddAllocated(
+            CreateDataArrayFrom(bodies.data(), nullptr, count, (*schema)[body])
+                .release());
+        fields->AddAllocated(
+            CreateDataArrayFrom(scores.data(), nullptr, count, (*schema)[score])
+                .release());
+        return insert;
+    };
+
+    // Each uncommitted sub-phase uses a fresh segment. Rows 2-4 stay
+    // uncommitted until the test commits them.
+    auto make_uncommitted_growing = [&]() {
+        auto seg = CreateGrowingSegmentWithTextCommitInterval(
+            schema, kTextCommitAfterTestMs);
+        std::vector<int64_t> ids1{0, 1};
+        std::vector<Timestamp> ts1{0, 1};
+        auto insert1 = make_insert(ids1, {{"alpha"}, {"needle"}}, {{0}, {1}});
+        seg->PreInsert(2);
+        seg->Insert(0, 2, ids1.data(), ts1.data(), insert1.get());
+        {
+            auto idx = seg->GetTextIndex(nullptr, body);
+            idx.get()->Commit();
+            idx.get()->Reload();
+            EXPECT_EQ(idx.get()->Count(), 2);
+        }
+
+        // Uncommitted tail rows:
+        // row 2: reviews=[] (empty non-null array)
+        // row 3: reviews=[{body:"needle", score:1}] (1 element, all score=1)
+        // row 4: reviews=[{body:"other", score:0}, {body:"needle", score:1}]
+        std::vector<int64_t> ids2{2, 3, 4};
+        std::vector<Timestamp> ts2{2, 3, 4};
+        auto insert2 = make_insert(
+            ids2, {{}, {"needle"}, {"other", "needle"}}, {{}, {1}, {0, 1}});
+        seg->PreInsert(3);
+        seg->Insert(2, 3, ids2.data(), ts2.data(), insert2.get());
+        EXPECT_EQ(seg->GetTextIndex(nullptr, body).get()->Count(), 2);
+        return seg;
+    };
+
+    ScopedSchemaHandle handle(*schema);
+    const exec::OffsetVector single_empty{2};
+    const exec::OffsetVector tail_offsets{2, 3, 4};
+
+    // 1. Empty array row 2 must evaluate identically whether alone or alongside
+    // non-empty uncommitted rows across sequential, candidate-filtered, and
+    // offset-input paths.
+    struct EmptyPeerCase {
+        std::string solo_query;
+        std::string pair_query;
+        std::string raw_query;
+        bool expected;
+    };
+    const std::vector<EmptyPeerCase> empty_cases{
+        {R"(id == 2 && match_exact(reviews, text_match($[body], "needle"), threshold=0))",
+         R"(id in [2, 3] && match_exact(reviews, text_match($[body], "needle"), threshold=0))",
+         R"(match_exact(reviews, text_match($[body], "needle"), threshold=0))",
+         true},
+        {R"(id == 2 && match_all(reviews, text_match($[body], "needle")))",
+         R"(id in [2, 3] && match_all(reviews, text_match($[body], "needle")))",
+         R"(match_all(reviews, text_match($[body], "needle")))",
+         true},
+        {R"(id == 2 && not match_any(reviews, text_match($[body], "needle")))",
+         R"(id in [2, 3] && not match_any(reviews, text_match($[body], "needle")))",
+         R"(not match_any(reviews, text_match($[body], "needle")))",
+         true},
+        {R"(id == 2 && match_most(reviews, text_match($[body], "needle"), threshold=0))",
+         R"(id in [2, 3] && match_most(reviews, text_match($[body], "needle"), threshold=0))",
+         R"(match_most(reviews, text_match($[body], "needle"), threshold=0))",
+         true},
+        {R"(id == 2 && match_any(reviews, text_match($[body], "needle")))",
+         R"(id in [2, 3] && match_any(reviews, text_match($[body], "needle")))",
+         R"(match_any(reviews, text_match($[body], "needle")))",
+         false},
+    };
+    auto empty_growing = make_uncommitted_growing();
+    ASSERT_EQ(empty_growing->GetTextIndex(nullptr, body).get()->Count(), 2);
+    for (const auto& ec : empty_cases) {
+        SCOPED_TRACE(ec.raw_query);
+        auto solo_bytes = handle.Parse(ec.solo_query);
+        auto solo_plan = CreateRetrievePlanByExpr(
+            schema, solo_bytes.data(), solo_bytes.size());
+        auto solo_hits = ExecuteQueryExpr(
+            solo_plan->plan_node_->plannodes_->sources().front(),
+            empty_growing.get(),
+            5,
+            MAX_TIMESTAMP);
+        ASSERT_EQ(solo_hits.size(), 5);
+        EXPECT_EQ(bool(solo_hits[2]), ec.expected);
+
+        auto pair_bytes = handle.Parse(ec.pair_query);
+        auto pair_plan = CreateRetrievePlanByExpr(
+            schema, pair_bytes.data(), pair_bytes.size());
+        auto pair_hits = ExecuteQueryExpr(
+            pair_plan->plan_node_->plannodes_->sources().front(),
+            empty_growing.get(),
+            5,
+            MAX_TIMESTAMP);
+        ASSERT_EQ(pair_hits.size(), 5);
+        EXPECT_EQ(bool(pair_hits[2]), ec.expected);
+
+        auto raw_bytes = handle.Parse(ec.raw_query);
+        auto raw_plan = CreateRetrievePlanByExpr(
+            schema, raw_bytes.data(), raw_bytes.size());
+        auto raw_node = raw_plan->plan_node_->plannodes_->sources().front();
+
+        auto solo_offset_vec = test::gen_filter_res(
+            raw_node.get(),
+            empty_growing.get(),
+            5,
+            MAX_TIMESTAMP,
+            const_cast<exec::OffsetVector*>(&single_empty));
+        ASSERT_EQ(solo_offset_vec->size(), 1);
+        TargetBitmapView solo_vals(solo_offset_vec->GetRawData(), 1);
+        TargetBitmapView solo_valid(solo_offset_vec->GetValidRawData(), 1);
+        EXPECT_EQ(bool(solo_vals[0]), ec.expected);
+        EXPECT_TRUE(bool(solo_valid[0]));
+
+        auto batch_offset_vec = test::gen_filter_res(
+            raw_node.get(),
+            empty_growing.get(),
+            5,
+            MAX_TIMESTAMP,
+            const_cast<exec::OffsetVector*>(&tail_offsets));
+        ASSERT_EQ(batch_offset_vec->size(), tail_offsets.size());
+        TargetBitmapView batch_vals(batch_offset_vec->GetRawData(),
+                                    tail_offsets.size());
+        TargetBitmapView batch_valid(batch_offset_vec->GetValidRawData(),
+                                     tail_offsets.size());
+        EXPECT_EQ(bool(batch_vals[0]), ec.expected);
+        EXPECT_TRUE(bool(batch_valid[0]));
+    }
+    ASSERT_EQ(empty_growing->GetTextIndex(nullptr, body).get()->Count(), 2);
+
+    // 2. Compound OR/AND and pure-text three-valued semantics across all 5
+    // quantifiers (for both sequential and offset execution, across small and
+    // full batch sizes).
+    struct Expectation {
+        std::string query;
+        std::vector<bool> uncommitted;
+        std::vector<bool> uncommitted_valid;
+        std::vector<bool> committed;
+    };
+    const std::vector<Expectation> compound_cases{
+        {R"(match_any(reviews, text_match($[body], "nonexistent") || $[score] == 1))",
+         {false, true, false, true, true},
+         {true, true, true, true, true},
+         {false, true, false, true, true}},
+        {R"(match_any(reviews, $[score] == 1 || text_match($[body], "nonexistent")))",
+         {false, true, false, true, true},
+         {true, true, true, true, true},
+         {false, true, false, true, true}},
+        {R"(match_all(reviews, text_match($[body], "nonexistent") || $[score] == 1))",
+         {false, true, true, true, false},
+         {true, true, true, true, false},
+         {false, true, true, true, false}},
+        {R"(match_exact(reviews, text_match($[body], "nonexistent") || $[score] == 1, threshold=1))",
+         {false, true, false, true, false},
+         {true, true, true, true, false},
+         {false, true, false, true, true}},
+        {R"(match_least(reviews, text_match($[body], "nonexistent") || $[score] == 1, threshold=1))",
+         {false, true, false, true, true},
+         {true, true, true, true, true},
+         {false, true, false, true, true}},
+        {R"(match_least(reviews, text_match($[body], "nonexistent") || $[score] == 1, threshold=2))",
+         {false, false, false, false, false},
+         {true, true, true, true, false},
+         {false, false, false, false, false}},
+        {R"(match_most(reviews, text_match($[body], "nonexistent") || $[score] == 1, threshold=0))",
+         {true, false, true, false, false},
+         {true, true, true, true, true},
+         {true, false, true, false, false}},
+        {R"(match_any(reviews, $[score] == 999 && text_match($[body], "needle")))",
+         {false, false, false, false, false},
+         {true, true, true, true, true},
+         {false, false, false, false, false}},
+        {R"(not match_any(reviews, $[score] == 999 && text_match($[body], "needle")))",
+         {true, true, true, true, true},
+         {true, true, true, true, true},
+         {true, true, true, true, true}},
+        {R"(match_all(reviews, $[score] == 999 && text_match($[body], "needle")))",
+         {false, false, true, false, false},
+         {true, true, true, true, true},
+         {false, false, true, false, false}},
+        {R"(match_exact(reviews, $[score] == 999 && text_match($[body], "needle"), threshold=0))",
+         {true, true, true, true, true},
+         {true, true, true, true, true},
+         {true, true, true, true, true}},
+        {R"(match_any(reviews, text_match($[body], "needle")))",
+         {false, true, false, false, false},
+         {true, true, true, false, false},
+         {false, true, false, true, true}},
+        {R"(not match_any(reviews, text_match($[body], "needle")))",
+         {true, false, true, false, false},
+         {true, true, true, false, false},
+         {true, false, true, false, false}},
+        {R"(match_exact(reviews, text_match($[body], "needle"), threshold=2))",
+         {false, false, false, false, false},
+         {true, true, true, true, false},
+         {false, false, false, false, false}},
+        {R"(match_most(reviews, text_match($[body], "needle"), threshold=1))",
+         {true, true, true, true, false},
+         {true, true, true, true, false},
+         {true, true, true, true, true}},
+    };
+
+    const exec::OffsetVector all_offsets{4, 3, 2, 1, 0};
+    SegmentGrowingPtr growing;
+    for (const int64_t batch_sz : {int64_t(16), int64_t(2)}) {
+        growing = make_uncommitted_growing();
+        const auto saved_bs = EXEC_EVAL_EXPR_BATCH_SIZE.exchange(batch_sz);
+        auto bs_guard = folly::makeGuard(
+            [&] { EXEC_EVAL_EXPR_BATCH_SIZE.store(saved_bs); });
+        for (const auto& tc : compound_cases) {
+            SCOPED_TRACE(
+                fmt::format("batch_sz={} query={}", batch_sz, tc.query));
+            auto bytes = handle.Parse(tc.query);
+            auto plan =
+                CreateRetrievePlanByExpr(schema, bytes.data(), bytes.size());
+            auto node = plan->plan_node_->plannodes_->sources().front();
+            auto hits = ExecuteQueryExpr(node, growing.get(), 5, MAX_TIMESTAMP);
+            ASSERT_EQ(hits.size(), 5);
+            for (int64_t i = 0; i < 5; ++i) {
+                EXPECT_EQ(bool(hits[i]), tc.uncommitted[i]);
+            }
+
+            auto offset_batch = test::gen_filter_res(
+                node.get(),
+                growing.get(),
+                5,
+                MAX_TIMESTAMP,
+                const_cast<exec::OffsetVector*>(&all_offsets));
+            ASSERT_EQ(offset_batch->size(), all_offsets.size());
+            TargetBitmapView values(offset_batch->GetRawData(),
+                                    offset_batch->size());
+            TargetBitmapView valid(offset_batch->GetValidRawData(),
+                                   offset_batch->size());
+            for (size_t i = 0; i < all_offsets.size(); ++i) {
+                const auto row = all_offsets[i];
+                EXPECT_EQ(bool(values[i]), tc.uncommitted[row]);
+                EXPECT_EQ(bool(valid[i]), tc.uncommitted_valid[row]);
+            }
+        }
+        ASSERT_EQ(growing->GetTextIndex(nullptr, body).get()->Count(), 2);
+    }
+
+    {
+        auto idx = growing->GetTextIndex(nullptr, body);
+        idx.get()->Commit();
+        idx.get()->Reload();
+    }
+
+    for (size_t idx_case = 0; idx_case < compound_cases.size(); ++idx_case) {
+        const auto& tc = compound_cases[idx_case];
+        SCOPED_TRACE(tc.query);
+        auto bytes = handle.Parse(tc.query);
+        auto plan =
+            CreateRetrievePlanByExpr(schema, bytes.data(), bytes.size());
+        auto node = plan->plan_node_->plannodes_->sources().front();
+        auto hits = ExecuteQueryExpr(node, growing.get(), 5, MAX_TIMESTAMP);
+        if (idx_case == 0) {
+            ASSERT_EQ(growing->GetTextIndex(nullptr, body).get()->Count(), 5);
+        }
+        ASSERT_EQ(hits.size(), 5);
+        for (int64_t i = 0; i < 5; ++i) {
+            EXPECT_EQ(bool(hits[i]), tc.committed[i]);
+        }
+
+        auto offset_batch =
+            test::gen_filter_res(node.get(),
+                                 growing.get(),
+                                 5,
+                                 MAX_TIMESTAMP,
+                                 const_cast<exec::OffsetVector*>(&all_offsets));
+        ASSERT_EQ(offset_batch->size(), all_offsets.size());
+        TargetBitmapView values(offset_batch->GetRawData(),
+                                offset_batch->size());
+        TargetBitmapView valid(offset_batch->GetValidRawData(),
+                               offset_batch->size());
+        for (size_t i = 0; i < all_offsets.size(); ++i) {
+            const auto row = all_offsets[i];
+            EXPECT_EQ(bool(values[i]), tc.committed[row]);
+            EXPECT_TRUE(bool(valid[i]));
+        }
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(StorageFormats,
+                         MatchExprStructText,
+                         ::testing::Combine(::testing::Bool(),
+                                            ::testing::Bool()));

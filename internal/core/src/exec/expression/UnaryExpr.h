@@ -154,7 +154,7 @@ struct UnaryElementFuncForMatch {
                size_t size,
                const IndexInnerType& val,
                TargetBitmapView res,
-               const TargetBitmap& bitmap_input,
+               const TargetBitmapView& bitmap_input,
                int start_cursor,
                const int32_t* offsets = nullptr) {
         if constexpr (std::is_same_v<T, std::string> ||
@@ -234,7 +234,7 @@ struct UnaryElementFuncForRegexMatch {
                size_t size,
                const IndexInnerType& val,
                TargetBitmapView res,
-               const TargetBitmap& bitmap_input,
+               const TargetBitmapView& bitmap_input,
                int start_cursor,
                const int32_t* offsets = nullptr) {
         if constexpr (std::is_same_v<T, std::string> ||
@@ -359,7 +359,7 @@ struct UnaryElementFunc {
                size_t size,
                const IndexInnerType& val,
                TargetBitmapView res,
-               const TargetBitmap& bitmap_input,
+               const TargetBitmapView& bitmap_input,
                size_t start_cursor,
                const int32_t* offsets = nullptr) {
         bool has_bitmap_input = !bitmap_input.empty();
@@ -531,7 +531,7 @@ struct UnaryElementFuncForArray {
                int index,
                TargetBitmapView res,
                TargetBitmapView valid_res,
-               const TargetBitmap& bitmap_input,
+               const TargetBitmapView& bitmap_input,
                size_t start_cursor,
                const int32_t* offsets = nullptr) {
         bool has_bitmap_input = !bitmap_input.empty();
@@ -1048,13 +1048,26 @@ class PhyUnaryRangeFilterExpr : public SegmentExpr {
         return true;
     }
 
+    bool
+    CanUseOffsetsForSequentialBatch() override {
+        EnsureExecPathDetermined();
+        return expr_->column_.element_level_ &&
+               exec_path_ == ExprExecPath::RawData && SupportOffsetInput();
+    }
+
     void
     DetermineExecPath() override;
 
     bool
+    SupportsRawExprCache() const override {
+        return !expr_->column_.element_level_ &&
+               !IsTextIndexOpType(expr_->op_type_) && !CanUseNgramIndex();
+    }
+
+    bool
     SupportOffsetInput() override {
         if (IsTextIndexOpType(expr_->op_type_)) {
-            return false;
+            return expr_->column_.element_level_;
         }
         return true;
     }
@@ -1075,18 +1088,24 @@ class PhyUnaryRangeFilterExpr : public SegmentExpr {
     }
 
     bool
+    RequiresRawArrayElements() const override {
+        return IsElementLevelExpression() &&
+               !IsTextIndexOpType(expr_->op_type_);
+    }
+
+    bool
     IsSource() const override {
         return true;
+    }
+
+    int64_t
+    GrowingTextCoveredRowEnd() const override {
+        return growing_text_covered_row_end_;
     }
 
     std::shared_ptr<const milvus::expr::UnaryRangeFilterExpr>
     GetLogicalExpr() {
         return expr_;
-    }
-
-    int64_t
-    GetActiveCount() const {
-        return active_count_;
     }
 
     // The concrete string literal to hand to a scalar index's ShouldUseOp cost
@@ -1169,7 +1188,7 @@ class PhyUnaryRangeFilterExpr : public SegmentExpr {
     CanUseIndexForArray();
 
     VectorPtr
-    ExecTextMatch();
+    ExecTextMatch(const OffsetVector* offsets);
 
     std::optional<VectorPtr>
     ExecNgramMatch(EvalCtx& context);
@@ -1184,9 +1203,6 @@ class PhyUnaryRangeFilterExpr : public SegmentExpr {
 
     std::optional<VectorPtr>
     ExecFMPatternCandidates(EvalCtx& context);
-
-    static std::pair<std::string, std::string>
-    SplitAtFirstSlashDigit(std::string input);
 
     void
     PrefetchRawData() override;
@@ -1244,6 +1260,7 @@ class PhyUnaryRangeFilterExpr : public SegmentExpr {
     // across batches (the pattern is an expression constant).
     bool like_cache_inited_{false};
     std::unique_ptr<LikePatternMatcher> cached_like_matcher_;
+    int64_t growing_text_covered_row_end_{std::numeric_limits<int64_t>::max()};
 
     void
     EnsureLikeMatcherCache() {

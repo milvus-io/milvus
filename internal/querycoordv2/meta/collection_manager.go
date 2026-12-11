@@ -155,7 +155,7 @@ func (m *CollectionManager) Recover(ctx context.Context, broker Broker) error {
 				mlog.Info(ctx, "recover loading collection times reach limit, release collection",
 					mlog.FieldCollectionID(collection.CollectionID),
 					mlog.Int32("recoverTimes", collection.RecoverTimes))
-				break
+				continue
 			}
 			// update recoverTimes meta in etcd
 			collection.RecoverTimes += 1
@@ -269,6 +269,15 @@ func (m *CollectionManager) GetCollection(ctx context.Context, collectionID type
 	defer m.rwmutex.RUnlock()
 
 	return m.collections[collectionID]
+}
+
+// GetCollectionWithLoadPercentage reads the collection and its partition progress
+// under the same lock so a concurrent load or release cannot split the reads.
+func (m *CollectionManager) GetCollectionWithLoadPercentage(ctx context.Context, collectionID typeutil.UniqueID) (*Collection, int32) {
+	m.rwmutex.RLock()
+	defer m.rwmutex.RUnlock()
+
+	return m.collections[collectionID], m.calculateLoadPercentage(collectionID)
 }
 
 func (m *CollectionManager) GetCollectionSchema(ctx context.Context, collectionID typeutil.UniqueID) *schemapb.CollectionSchema {

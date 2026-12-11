@@ -89,8 +89,10 @@ when **any** of the following holds:
 - any selected data segment uses StorageV2 (section 21);
 - a selected data segment has an applicable captured L0 segment;
 - any selected data segment has a nonzero source commit timestamp;
-- the request supplies `external_spec`; or
-- the request supplies `partition_mapping`.
+- the request supplies `external_spec`;
+- the request supplies `partition_mapping`; or
+- the request supplies `snapshot_pch_end_ts`, the per-PChannel source bound of
+  section 12.3.1.
 
 Only an admitted job with none of these conditions keeps one exact manifest
 in each file's `paths[0]`, with no descriptor. L0 applicability is defined by
@@ -101,10 +103,11 @@ returns records or whether those records survive the requested timestamp range.
 |---|---|
 | Ordinary file Import or legacy V1/V2 backup Import | Existing path, unchanged |
 | Legacy `l0_import=true` outside snapshot-source Import | Existing delete-import path, unchanged |
-| Snapshot satisfying none of the four activation conditions | Existing one-manifest-per-file path |
+| Snapshot satisfying none of the six activation conditions | Existing one-manifest-per-file path |
 | Snapshot with any nonzero source commit timestamp | Job-wide descriptors preserve commit-time delete semantics, including without L0 |
 | Snapshot with `external_spec` | Job-wide descriptors select source storage, including without L0 |
 | Snapshot with `partition_mapping` | Job-wide descriptors bind files to target partitions, including without L0 |
+| Snapshot with `snapshot_pch_end_ts` | Bounded descriptors name each file's source channel; no inventory unless the job also has applicable L0 |
 | Snapshot with applicable L0 | New descriptors and bounded read-time folding using captured timestamps |
 | Snapshot with omitted commit timestamps | Accepted with the same activation rules; omitted commit times remain zero, with the historical limitation in section 12.2 |
 | Snapshot with invalid applicable L0 input | Explicit failure, never fallback to the baseline path |
@@ -125,8 +128,21 @@ partition-mapping options, and whether applicable L0 requires a shared inventory
 | Instance storage | Present | 3 | 7 |
 | Request-scoped external storage | Present | 4 | 8 |
 
-Versions 3/4/7/8 require a positive `target_partition_id`; the others leave it
-unset. Versions 5-8 require source channel/partition. All versions prohibit
+Jobs with StorageV2 or mixed V2/V3 data segments map the same 8 combinations to
+versions 10-17 (section 21.1). A job carrying `snapshot_pch_end_ts` uses the
+bounded version family starting at version 18: versions 18-25 for V3 (mapping to
+the 1-8 combinations above) and versions 26-33 for V2/mixed (mapping to 10-17).
+That separate family ensures a worker without per-PChannel bound support rejects
+the job instead of importing the bundle past the point replication resumes.
+Bounded descriptors require source channel/partition like 5-8, but do **not**
+imply a shared L0 inventory: 18-21 and 26-29 carry no inventory at all, and only
+22-25 and 30-33 enable the shared-L0 bit when applicable L0 exists. The bounded
+capability and `snapshot_pch_end_ts` must coexist: either one without the other
+fails validation, so losing the option cannot silently restore an unbounded read.
+
+Versions 3/4/7/8 and their V2/bounded counterparts require a positive
+`target_partition_id`; the others leave it unset. Versions 5-8, 14-17, and 18-33
+require source channel/partition. All versions prohibit
 inline L0 lists, including persisted tasks from development versions. All versions
 preserve the source manifest, applicable deletes, and
 source commit timestamp. Unsupported versions fail closed rather than losing
@@ -318,14 +334,19 @@ configuration used by external RestoreSnapshot, for example
 `{"extfs":{"access_key_id":"...","access_key_value":"..."}}`.
 It is accepted only with `source_type=snapshot`, must be nonempty and at most
 64 KiB, and requires a complete metadata URI identifying the source bucket.
-Without this option reads still use the instance storage, and the metadata URI
-must match its provider, bucket, effective endpoint and transport. A URI naming
+Without this option reads still use the instance storage: callers may pass
+either a complete metadata URI matching the instance provider, bucket,
+effective endpoint and transport, or a bucket-relative object key ending with
+`snapshots/{collectionID}/metadata/{snapshotID}.json` (without URI scheme,
+leading slash, empty path segments, traversal, query or fragment) so that
+multi-cluster CDC topologies with per-cluster buckets can resolve the same
+replicated `ImportMsg` against each cluster's own bucket. A URI naming
 another endpoint is rejected even if that endpoint is permitted by the snapshot
-cross-storage policy. URI validation occurs before metadata IO. This admission
-rule only applies to new snapshot Import requests: shared snapshot readers,
-bare object references inside snapshots and already-expanded persisted tasks
-keep their existing representation. Callers that used bare metadata keys must
-switch to complete URIs, such as the location returned by DescribeSnapshot.
+cross-storage policy, and bare metadata keys reject non-relocated internal
+snapshot references carrying any URI scheme. URI/key validation occurs before
+metadata IO. This admission rule only applies to new snapshot Import requests:
+shared snapshot readers, bare object references inside snapshots and
+already-expanded persisted tasks keep their existing representation.
 The coordinator-owned `_snapshot_source_uri` and
 `_snapshot_layout` options are rejected in public requests; after validation
 DataCoord persists the original URI and layout with the job.
@@ -534,8 +555,8 @@ It adds option validation for the snapshot-source contract:
   rejecting a simultaneous partition name or a partition-key target; and
 - forward the request through the normal Import broadcast path.
 
-Proxy does not read snapshot objects. DataCoord enforces complete URI and
-storage-identity validation before metadata I/O. Explicit mapping adds a
+Proxy does not read snapshot objects. DataCoord enforces metadata URI /
+bucket-relative key and storage-identity validation before metadata I/O. Explicit mapping adds a
 target-resolution branch to the existing Import API; automatic L0 folding adds
 no public toggle.
 
@@ -544,7 +565,9 @@ no public toggle.
 DataCoord extends the existing snapshot expansion without introducing another
 public source kind:
 
-1. Require a complete metadata URI and validate its storage identity. Resolve
+1. Require a complete metadata URI when `external_spec` is set, or either a
+   matching complete metadata URI or a canonical bucket-relative metadata key
+   when `external_spec` is absent. Resolve
    source storage using `external_spec` when supplied; otherwise reuse the
    instance ChunkManager. Open metadata through that source reader.
 2. Call `SnapshotReader.ReadMetadata` once. Validate the metadata with
@@ -1223,6 +1246,69 @@ per-row cutoff for Import. This design consumes the snapshot's immutable file
 inventory, matched by source channel/partition, under the existing Import
 timestamp range. It does not add global as-of snapshot semantics.
 
+### 12.3.1 Per-PChannel Bound (`snapshot_pch_end_ts`)
+
+A bundle frozen after the source's flush can hold rows past the position the
+caller anchored replication at. Those rows are both in the bundle and replayed
+by CDC from the flush checkpoint, so a restore that imports the whole bundle
+duplicates its tail. A single `end_ts` cannot express the cut: a `FlushAll`
+broadcast appends one message per PChannel and each append takes its own
+time-tick, so every PChannel has its own boundary.
+
+The Add Secondary caller must quiesce source imports around snapshot creation.
+Before issuing the source `FlushAll`, it must wait until no import job is
+unfinished. It must then prevent new source imports until every collection
+snapshot in the backup has been created and its cut is fixed. Ordinary DML may
+continue, and the target's restore import is not a source import. Once a
+collection's snapshot cut is fixed, later source imports are outside its bundle
+and CDC can replay their complete jobs from the flush checkpoint.
+
+This precondition is part of the bounded-restore contract, not a server-side
+admission check. An import-produced segment can retain raw row timestamps from
+before the flush even when its Import or CommitImport message is after it. With
+`B < Import < CommitImport`, importing those rows and replaying the job would
+duplicate them. With `Import <= B < CommitImport`, CDC resumes after the Import
+and cannot reconstruct the job from the later CommitImport. The reader therefore
+keeps the raw row-range rule and never infers job replayability or silently drops
+a segment from `SourceCommitTimestamp`.
+
+`snapshot_pch_end_ts` is a snapshot-only JSON **string** mapping source PChannel
+to hybrid timestamp, e.g. `"{\"by-dev-rootcoord-dml_0\":\"4611686018427387904\"}"`.
+It is bounded to 64 KiB like `partition_mapping`. Keys are trimmed and must be
+PChannels; VChannel keys are rejected rather than normalized. Each PChannel may
+appear only once (including after whitespace trimming). Malformed values, an
+empty map and a non-snapshot job are rejected at admission.
+
+Unlike `_snapshot_source_uri` and `_snapshot_layout`, which the coordinator
+injects and public requests may not supply, this option is **client-supplied**:
+only the caller that saw the source's flush messages can name those positions.
+A job that carries it without `source_type=snapshot` is rejected.
+
+Each source file is read up to the smaller of its source PChannel's bound and
+the job's `end_ts`, for both the data read and the pre-import row count. A source
+segment may name a VChannel; the reader normalizes it only to look up the PCH
+key. A file whose PChannel the map does not name fails the job at expansion:
+importing it uncut is exactly the duplication the option exists to prevent, so
+silence is not an option. Bounds that leave a data segment's PChannel unnamed,
+or a data segment with no source channel, fail expansion as well.
+
+The bound is an **inclusive** upper bound, matching the secondary's
+`TimeTick <= checkpoint` deduplication: rows at exactly the bound are imported
+and are not replayed. That makes the map's values load-bearing in both
+directions — a bound below the checkpoint silently loses the gap, and a bound
+above it duplicates the overlap — and the server can verify coverage, not
+accuracy. A caller must derive both the map and the replication checkpoint from
+the same flush response.
+
+Deletes use the same per-PChannel bound as data rows, before any delete bitmap is
+built. A worker task never mixes source channel/partition scopes, so its shared
+L0 inventory has one source channel from which to resolve the bound. Bitmap
+preparation intersects the job's `end_ts` with that bound for both shared L0 and
+each data manifest's segment-local deltalogs (for both V2 and V3 sources).
+Deletes past the bound are not applied early; they are left to the replayed
+stream. The rule is unchanged when L0 compaction has already moved a delete
+into a data segment's manifest.
+
 ### 12.4 Empty, Missing, and Fully Deleted Inputs
 
 - A valid V3 zero-entry marker contributes no delete object. Keep the existing
@@ -1289,7 +1375,8 @@ defined by the snapshot layout. Logs and user-visible errors must redact
 credentials and signed URL query strings.
 
 Without `external_spec`, source reads use the configured target Milvus storage;
-the complete metadata URI must match that storage identity before reading.
+the metadata reference must be either a complete metadata URI matching that
+storage identity or a canonical bucket-relative object key before reading.
 With it, source reads use the request-scoped foreign storage; target writes
 always use the target instance configuration. Ordinary file and legacy backup
 imports reject this option. External jobs use empty legacy paths and select
@@ -1453,7 +1540,8 @@ ignore that metadata and succeed without applying L0 deletes.
 ### 18.1 Unit Tests
 
 - Parse and validate `source_type=snapshot` option combinations.
-- Require exactly one complete metadata URI, reject bare metadata keys and
+- Require a complete metadata URI when `external_spec` is set, accept canonical
+  bucket-relative metadata keys when `external_spec` is absent, reject
   `storage_version`, and reject URI/instance identity mismatches without extfs
   before metadata IO.
 - Read both referenced and self-contained snapshot layouts.
@@ -1794,8 +1882,9 @@ filtering L0 and sorting. A V2 `SnapshotImportSource.v2_reference` contains:
   root; absent means no rebase. The current prefix comes from `snapshot_source_uri`.
 
 V3 continues to use `manifest_path`. The two payloads are exclusive. If any data
-segment is V2, **all** files in the job use descriptor versions 10-17, preserving
-respectively the external/mapping/shared-L0 capabilities of versions 1-8.
+segment is V2, **all** files in the job use descriptor versions 10-17 (or 26-33
+when `snapshot_pch_end_ts` is set), preserving respectively the
+external/mapping/shared-L0 capabilities of versions 1-8 (and bounded 18-25).
 Version 9 remains coordinator-only Pending. Legacy `ImportFile.paths` stays empty
 for typed descriptors, so old workers fail closed. Pure V3 selection is unchanged.
 The 256 KiB durable-plan limit counts references rather than expanded binlogs.

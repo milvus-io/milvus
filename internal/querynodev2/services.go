@@ -221,6 +221,11 @@ func (node *QueryNode) WatchDmChannels(ctx context.Context, req *querypb.WatchDm
 		// Replica reassignment does not require rebuilding a channel subscription.
 		// Only advance its generation and preserve live data and the query view;
 		// QueryCoord reconciles worker routes and target partitions separately.
+		if version := req.GetLoadMeta().GetIndexInfoVersion(); version > 0 {
+			if err := existing.SyncIndexMeta(ctx, req.GetIndexInfoList(), version); err != nil {
+				return merr.Status(err), nil
+			}
+		}
 		if existing.UpdateVersion(req.GetVersion()) {
 			node.distDeltaTracker.markChannelUpsert(channel.GetChannelName())
 		}
@@ -262,6 +267,8 @@ func (node *QueryNode) WatchDmChannels(ctx context.Context, req *querypb.WatchDm
 		queryView,
 		node.binlogSaver,
 		delegator.WithLeaderViewUpdatedCallback(node.markLeaderViewUpdated),
+		delegator.WithGrowingTombstones(node.ctx, node.allocateTimestamp, channel.GetFlushedSegmentIds(), channel.GetDroppedSegmentIds()),
+		delegator.WithInitialIndexMeta(req.GetIndexInfoList(), req.GetLoadMeta().GetIndexInfoVersion()),
 	)
 	if err != nil {
 		log.Warn(ctx, "failed to create shard delegator", mlog.Err(err))
@@ -293,16 +300,6 @@ func (node *QueryNode) WatchDmChannels(ctx context.Context, req *querypb.WatchDm
 		return id, info.GetDmlPosition().GetTimestamp()
 	})
 	delegator.AddExcludedSegments(growingInfo)
-
-	flushedInfo := lo.SliceToMap(channel.GetFlushedSegmentIds(), func(id int64) (int64, uint64) {
-		return id, typeutil.MaxTimestamp
-	})
-	delegator.AddExcludedSegments(flushedInfo)
-
-	droppedInfo := lo.SliceToMap(channel.GetDroppedSegmentIds(), func(id int64) (int64, uint64) {
-		return id, typeutil.MaxTimestamp
-	})
-	delegator.AddExcludedSegments(droppedInfo)
 
 	defer func() {
 		if err != nil {
@@ -643,6 +640,22 @@ func (node *QueryNode) UpdateSchema(ctx context.Context, req *querypb.UpdateSche
 		log.Warn(ctx, "failed to update schema", mlog.Err(err))
 	}
 
+	return merr.Status(err), nil
+}
+
+// SyncIndexMeta applies the collection index list a delegator publishes to its
+// workers. A stopping node still serves its remaining segments, so it accepts it.
+func (node *QueryNode) SyncIndexMeta(ctx context.Context, req *querypb.SyncIndexMetaRequest) (*commonpb.Status, error) {
+	if err := node.lifetime.Add(merr.IsHealthyOrStopping); err != nil {
+		return merr.Status(err), nil
+	}
+	defer node.lifetime.Done()
+
+	err := node.manager.Collection.UpdateIndexMeta(ctx, req.GetCollectionID(), req.GetIndexInfoList(), req.GetIndexInfoVersion())
+	if err != nil {
+		mlog.Warn(ctx, "failed to sync index meta", mlog.Int64("collectionID", req.GetCollectionID()),
+			mlog.Int64("indexInfoVersion", req.GetIndexInfoVersion()), mlog.Err(err))
+	}
 	return merr.Status(err), nil
 }
 
@@ -1578,21 +1591,20 @@ func (node *QueryNode) SyncDistribution(ctx context.Context, req *querypb.SyncDi
 				mlog.Time("checkPoint", tsoutil.PhysicalTime(action.GetCheckpoint().GetTimestamp())),
 				mlog.Time("deleteCP", tsoutil.PhysicalTime(action.GetDeleteCP().GetTimestamp())),
 				mlog.Int64s("partitions", req.GetLoadMeta().GetPartitionIDs()))
-			droppedInfos := lo.SliceToMap(action.GetDroppedInTarget(), func(id int64) (int64, uint64) {
-				if action.GetCheckpoint() == nil {
-					return id, typeutil.MaxTimestamp
+			// QueryCoord makes the new target readable once this call succeeds, so
+			// the workers must have the index list first: a search plan on a field
+			// missing from it fails. A request without a version carries no list.
+			if version := req.GetLoadMeta().GetIndexInfoVersion(); version > 0 {
+				if err := shardDelegator.SyncIndexMeta(ctx, req.GetIndexInfoList(), version); err != nil {
+					log.Warn(ctx, "failed to sync index meta to workers", mlog.Err(err))
+					return merr.Status(err), nil
 				}
-				return id, action.GetCheckpoint().Timestamp
-			})
-			shardDelegator.AddExcludedSegments(droppedInfos)
-			flushedInfo := lo.SliceToMap(action.GetSealedInTarget(), func(id int64) (int64, uint64) {
-				if action.GetCheckpoint() == nil {
-					return id, typeutil.MaxTimestamp
-				}
-				return id, action.GetCheckpoint().Timestamp
-			})
-			shardDelegator.AddExcludedSegments(flushedInfo)
+			}
 			shardDelegator.SyncTargetVersion(action, req.GetLoadMeta().GetPartitionIDs())
+		case querypb.SyncType_UpdateIndexMeta:
+			if err := shardDelegator.SyncIndexMeta(ctx, req.GetIndexInfoList(), req.GetLoadMeta().GetIndexInfoVersion()); err != nil {
+				return merr.Status(err), nil
+			}
 		case querypb.SyncType_UpdatePartitionStats:
 			log.Info(ctx, "sync update partition stats versions")
 			shardDelegator.SyncPartitionStats(ctx, action.PartitionStatsVersions)
@@ -1745,8 +1757,8 @@ func (node *QueryNode) DeleteBatch(ctx context.Context, req *querypb.DeleteBatch
 		}))
 	}
 
-	// ignore error returned, since error segment is recorded into error set
-	_ = conc.AwaitAll(futures...)
+	// Wait for every segment to record its result before returning FailedIds.
+	_ = conc.BlockOnAll(futures...)
 
 	// return merr.Success(), nil
 	return &querypb.DeleteBatchResponse{
@@ -1756,7 +1768,7 @@ func (node *QueryNode) DeleteBatch(ctx context.Context, req *querypb.DeleteBatch
 }
 
 func (node *QueryNode) runAnalyzer(req *querypb.RunAnalyzerRequest) ([]*milvuspb.AnalyzerResult, error) {
-	tokenizer, err := analyzer.NewAnalyzer(req.GetAnalyzerParams(), "")
+	tokenizer, err := analyzer.NewAnalyzer(req.GetAnalyzerParams(), `{"check_file_access":true}`)
 	if err != nil {
 		return nil, err
 	}
@@ -1765,7 +1777,10 @@ func (node *QueryNode) runAnalyzer(req *querypb.RunAnalyzerRequest) ([]*milvuspb
 
 	results := make([]*milvuspb.AnalyzerResult, len(req.GetPlaceholder()))
 	for i, text := range req.GetPlaceholder() {
-		stream := tokenizer.NewTokenStream(string(text))
+		stream, err := tokenizer.NewTokenStream(string(text))
+		if err != nil {
+			return nil, err
+		}
 
 		results[i] = &milvuspb.AnalyzerResult{
 			Tokens: make([]*milvuspb.AnalyzerToken, 0),
@@ -1842,8 +1857,20 @@ func (node *QueryNode) ValidateAnalyzer(ctx context.Context, req *querypb.Valida
 
 	resourceSet := typeutil.NewSet[int64]()
 
+	var storedOptions string
+	if lo.ContainsBy(req.GetAnalyzerInfos(), (*querypb.AnalyzerInfo).GetPreviouslyAdmitted) {
+		var err error
+		storedOptions, err = analyzer.BuildExtraResourceInfo("", req.GetAdmittedResources())
+		if err != nil {
+			return &querypb.ValidateAnalyzerResponse{Status: merr.Status(err)}, nil
+		}
+	}
 	for _, info := range req.AnalyzerInfos {
-		ids, err := analyzer.ValidateAnalyzer(info.GetParams(), "")
+		extra := ""
+		if info.GetPreviouslyAdmitted() {
+			extra = storedOptions
+		}
+		ids, err := analyzer.ValidateAnalyzer(info.GetParams(), extra)
 		if err != nil {
 			if info.GetName() != "" {
 				return &querypb.ValidateAnalyzerResponse{Status: merr.Status(merr.WrapErrParameterInvalidMsg("validate analyzer failed for field: %s, name: %s, error: %v", info.GetField(), info.GetName(), err))}, nil

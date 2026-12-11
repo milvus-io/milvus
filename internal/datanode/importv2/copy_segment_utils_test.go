@@ -21,6 +21,9 @@ import (
 	"fmt"
 	"path"
 	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,53 +32,119 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/milvus-io/milvus/internal/compaction"
-	"github.com/milvus-io/milvus/internal/mocks"
+	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
+	objectstore "github.com/milvus-io/milvus/pkg/v3/objectstorage/store"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	snapshotformat "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
+	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
+	"github.com/milvus-io/milvus/pkg/v3/util/conc"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-type copySegmentCopierTarget struct {
-	storage.CrossBucketCopier
+type copySegmentExportStoreTarget struct{ objectstore.ObjectStore }
+
+type copySegmentStoreTarget struct {
+	objectstore.ObjectStore
 }
 
-func newCopySegmentCopierMock(
+func newCopySegmentStoreMock(
 	t *testing.T,
 	copyFn func(context.Context, string, string, string, string) error,
-) storage.CrossBucketCopier {
+) objectstore.ObjectStore {
 	t.Helper()
-	target := &copySegmentCopierTarget{}
-	mockCopy := mockey.Mock((*copySegmentCopierTarget).CopyCrossBucket).To(
-		func(ctx context.Context, srcBucket, srcObject, dstBucket, dstObject string) error {
+	target := &copySegmentStoreTarget{}
+	mockCopy := mockey.Mock((*copySegmentStoreTarget).Copy).To(
+		func(ctx context.Context, req objectstore.CopyRequest) (int64, error) {
+			srcBucket := req.Source.Bucket
+			srcObject := req.Source.Key
+			dstBucket := req.Destination.Bucket
+			dstObject := req.Destination.Key
 			if copyFn == nil {
-				return nil
+				return 0, nil
 			}
-			return copyFn(ctx, srcBucket, srcObject, dstBucket, dstObject)
+			return 0, copyFn(ctx, srcBucket, srcObject, dstBucket, dstObject)
 		},
 	).Build()
 	t.Cleanup(func() { mockCopy.UnPatch() })
 	return target
 }
 
-func mockNoManifestLobFiles(t *testing.T) {
-	t.Helper()
-	mock := mockey.Mock(packed.GetManifestLobFiles).Return([]packed.LobFileInfo{}, nil).Build()
-	t.Cleanup(func() { mock.UnPatch() })
+// manifestInventoryForTest adapts opaque physical-file fixtures to the native
+// reader boundary. Tests still execute the real shared inventory and copy path.
+func manifestInventoryForTest(paths []string, lobs []packed.LobFileInfo) *snapshotformat.NativeManifestFiles {
+	files := &snapshotformat.NativeManifestFiles{LobFiles: lobs}
+	for _, file := range paths {
+		switch {
+		case strings.Contains(file, "/_metadata/"), strings.Contains(file, "/_manifest/"):
+			files.ManifestFile = file
+		case strings.Contains(file, "/_stats/"):
+			files.StatsFiles = append(files.StatsFiles, file)
+		case strings.Contains(file, "/_delta/"):
+			files.DeltaFiles = append(files.DeltaFiles, file)
+		default:
+			files.ColumnFiles = append(files.ColumnFiles, file)
+		}
+	}
+	return files
 }
 
 func TestCopyObjectWithTimeout(t *testing.T) {
+	for _, canceled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("size failure retains destination canceled=%t", canceled), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			target := &copySegmentStoreTarget{}
+			defer mockey.Mock((*copySegmentStoreTarget).Copy).To(func(context.Context, objectstore.CopyRequest) (int64, error) {
+				if canceled {
+					cancel()
+				}
+				return 0, merr.Wrap(&objectstore.CopySizeError{Err: merr.ErrIoPermissionDenied}, "target stat")
+			}).Build().UnPatch()
+			files, err := copySegmentFiles(ctx, make(chan struct{}, 1),
+				[]snapshotstorage.FileCopy{{SourcePath: "src", DestinationPath: "dst"}},
+				target, "source", "target", nil)
+			if canceled {
+				require.ErrorIs(t, err, context.Canceled)
+			} else {
+				require.ErrorIs(t, err, merr.ErrIoPermissionDenied)
+			}
+			require.Equal(t, []string{"dst"}, files)
+		})
+	}
+	for _, canceled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("confirmed size canceled=%t", canceled), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			target := &copySegmentStoreTarget{}
+			defer mockey.Mock((*copySegmentStoreTarget).Copy).To(func(context.Context, objectstore.CopyRequest) (int64, error) {
+				if canceled {
+					cancel()
+				}
+				return 17, nil
+			}).Build().UnPatch()
+			var bytes int64
+			err := copyObjectWithTimeout(ctx, target, "source", "object", "target", "object", func(size int64) { bytes = size })
+			require.EqualValues(t, 17, bytes)
+			if canceled {
+				require.ErrorIs(t, err, context.Canceled)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
 	t.Run("calls provider once", func(t *testing.T) {
 		attempts := 0
-		copier := newCopySegmentCopierMock(t, func(context.Context, string, string, string, string) error {
+		targetStore := newCopySegmentStoreMock(t, func(context.Context, string, string, string, string) error {
 			attempts++
 			return errors.New("copy failed")
 		})
 
-		err := copyObjectWithTimeout(context.Background(), copier, "source", "object", "target", "object")
+		err := copyObjectWithTimeout(context.Background(), targetStore, "source", "object", "target", "object", nil)
 
 		require.Error(t, err)
 		assert.Equal(t, 1, attempts)
@@ -88,14 +157,14 @@ func TestCopyObjectWithTimeout(t *testing.T) {
 		t.Cleanup(func() { require.NoError(t, params.Reset(key)) })
 
 		attempts := 0
-		copier := newCopySegmentCopierMock(t, func(ctx context.Context, _, _, _, _ string) error {
+		targetStore := newCopySegmentStoreMock(t, func(ctx context.Context, _, _, _, _ string) error {
 			attempts++
 			<-ctx.Done()
 			return errors.New("provider hid context error")
 		})
 		start := time.Now()
 
-		err := copyObjectWithTimeout(context.Background(), copier, "source", "object", "target", "object")
+		err := copyObjectWithTimeout(context.Background(), targetStore, "source", "object", "target", "object", nil)
 
 		require.Error(t, err)
 		assert.ErrorIs(t, err, context.DeadlineExceeded)
@@ -225,142 +294,45 @@ func TestGenerateMappingsFromFiles_ExternalTable(t *testing.T) {
 }
 
 func TestCollectSegmentFiles_UsesSourceStorageConfigForV3(t *testing.T) {
-	sourceCM := &struct{ storage.ChunkManager }{}
-	sourceCfg := &indexpb.StorageConfig{
-		BucketName: "foreign-source",
-		RootPath:   "foreign-root",
+	for _, prefix := range []string{"", "s3://foreign-source/"} {
+		t.Run(prefix, func(t *testing.T) {
+			cfg := &indexpb.StorageConfig{BucketName: "foreign-source", RootPath: "foreign-root"}
+			manifest := packed.MarshalManifestPath(prefix+"foreign-root/files/insert_log/100/1/10", 2)
+			calls := 0
+			defer mockey.Mock(packed.ReadManifestFiles).To(func(_ context.Context, got string, gotCfg *indexpb.StorageConfig) (*snapshotformat.NativeManifestFiles, error) {
+				calls++
+				require.Equal(t, manifest, got)
+				require.Same(t, cfg, gotCfg)
+				return manifestInventoryForTest([]string{"foreign-root/files/insert_log/100/1/10/_data/0"}, []packed.LobFileInfo{{Path: "foreign-root/files/insert_log/100/1/lobs/101/_data/0", FieldID: 101}}), nil
+			}).Build().UnPatch()
+			files, err := collectSegmentFiles(context.Background(), nil, cfg, &datapb.CopySegmentSource{SegmentId: 10, StorageVersion: storage.StorageV3, ManifestPath: manifest})
+			require.NoError(t, err)
+			require.Equal(t, 1, calls)
+			require.Equal(t, []string{"foreign-root/files/insert_log/100/1/10/_data/0"}, files.InsertBinlogs)
+			require.Equal(t, []string{"foreign-root/files/insert_log/100/1/lobs/101/_data/0"}, files.LobFiles)
+		})
 	}
-	manifestPath := packed.MarshalManifestPath("foreign-root/files/insert_log/100/1/10", 2)
-	source := &datapb.CopySegmentSource{
-		CollectionId:   100,
-		PartitionId:    1,
-		SegmentId:      10,
-		StorageVersion: storage.StorageV3,
-		ManifestPath:   manifestPath,
-		SourceRootPath: "s3://foreign-source/foreign-root",
-		InsertBinlogs:  []*datapb.FieldBinlog{},
-	}
-
-	mList := mockey.Mock(listAllFiles).To(
-		func(_ context.Context, cm storage.ChunkManager, basePath string) ([]string, error) {
-			assert.Same(t, sourceCM, cm)
-			assert.Equal(t, "foreign-root/files/insert_log/100/1/10", basePath)
-			return []string{"foreign-root/files/insert_log/100/1/10/_data/0"}, nil
-		}).Build()
-	defer mList.UnPatch()
-
-	mLob := mockey.Mock(packed.GetManifestLobFiles).To(
-		func(path string, cfg *indexpb.StorageConfig) ([]packed.LobFileInfo, error) {
-			assert.Equal(t, manifestPath, path)
-			assert.Equal(t, "foreign-source", cfg.GetBucketName())
-			assert.Equal(t, "foreign-root", cfg.GetRootPath())
-			return []packed.LobFileInfo{{
-				Path: "foreign-root/files/insert_log/100/1/lobs/101/_data/0",
-			}}, nil
-		}).Build()
-	defer mLob.UnPatch()
-
-	files, err := collectSegmentFiles(context.Background(), sourceCM, sourceCfg, source)
-	assert.NoError(t, err)
-	assert.Equal(t, []string{"foreign-root/files/insert_log/100/1/10/_data/0"}, files.InsertBinlogs)
-	assert.Equal(t, []string{"foreign-root/files/insert_log/100/1/lobs/101/_data/0"}, files.LobFiles)
 }
 
-// On local storage the manifest base, the LOB paths the manifest expands and
-// the protobuf paths are all complete filesystem paths; they are walked and
-// copied as-is, with no root joined anywhere.
 func TestCollectSegmentFiles_LocalV3ManifestKeysAreCompletePaths(t *testing.T) {
 	root := t.TempDir()
-	sourceCM := storage.NewLocalChunkManager(objectstorage.RootPath(root))
-	sourceCfg := &indexpb.StorageConfig{
-		StorageType: "local",
-		RootPath:    root,
-	}
-	basePath := path.Join(root, "insert_log/100/1/10")
-	manifestPath := packed.MarshalManifestPath(basePath, 2)
-	source := &datapb.CopySegmentSource{
-		CollectionId:   100,
-		PartitionId:    1,
-		SegmentId:      10,
-		StorageVersion: storage.StorageV3,
-		ManifestPath:   manifestPath,
-		DeltaBinlogs: []*datapb.FieldBinlog{{
-			Binlogs: []*datapb.Binlog{{LogPath: path.Join(basePath, "_delta/7")}},
-		}},
-	}
-
-	mList := mockey.Mock(listAllFiles).To(
-		func(_ context.Context, cm storage.ChunkManager, gotBasePath string) ([]string, error) {
-			assert.Same(t, sourceCM, cm)
-			assert.Equal(t, basePath, gotBasePath)
-			return []string{path.Join(basePath, "_data/0")}, nil
-		}).Build()
-	defer mList.UnPatch()
-
-	mLob := mockey.Mock(packed.GetManifestLobFiles).To(
-		func(gotManifestPath string, cfg *indexpb.StorageConfig) ([]packed.LobFileInfo, error) {
-			assert.Equal(t, manifestPath, gotManifestPath)
-			assert.Equal(t, root, cfg.GetRootPath())
-			return []packed.LobFileInfo{{
-				Path: path.Join(root, "insert_log/100/1/lobs/101/_data/0"),
-			}}, nil
-		}).Build()
-	defer mLob.UnPatch()
-
-	files, err := collectSegmentFiles(context.Background(), sourceCM, sourceCfg, source)
+	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: root}
+	base := path.Join(root, "insert_log/100/1/10")
+	manifest := packed.MarshalManifestPath(base, 2)
+	data, delta, lob := path.Join(base, "_data/0"), path.Join(base, "_delta/7"), path.Join(root, "insert_log/100/1/lobs/101/_data/0")
+	defer mockey.Mock(packed.ReadManifestFiles).To(func(_ context.Context, got string, gotCfg *indexpb.StorageConfig) (*snapshotformat.NativeManifestFiles, error) {
+		require.Equal(t, manifest, got)
+		require.Same(t, cfg, gotCfg)
+		return manifestInventoryForTest([]string{data}, []packed.LobFileInfo{{Path: lob, FieldID: 101}}), nil
+	}).Build().UnPatch()
+	files, err := collectSegmentFiles(context.Background(), nil, cfg, &datapb.CopySegmentSource{
+		SegmentId: 10, StorageVersion: storage.StorageV3, ManifestPath: manifest,
+		DeltaBinlogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogPath: delta}}}},
+	})
 	require.NoError(t, err)
-	assert.Equal(t, []string{path.Join(basePath, "_data/0")}, files.InsertBinlogs)
-	assert.Equal(t, []string{path.Join(root, "insert_log/100/1/lobs/101/_data/0")}, files.LobFiles)
-	assert.Equal(t, []string{path.Join(basePath, "_delta/7")}, files.DeltaBinlogs)
-}
-
-func TestCollectSegmentFiles_LocalV3RejectsEmptyManifestBase(t *testing.T) {
-	root := t.TempDir()
-	_, err := collectSegmentFiles(
-		context.Background(),
-		storage.NewLocalChunkManager(objectstorage.RootPath(root)),
-		&indexpb.StorageConfig{StorageType: "local", RootPath: root},
-		&datapb.CopySegmentSource{
-			SegmentId:      10,
-			StorageVersion: storage.StorageV3,
-			ManifestPath:   packed.MarshalManifestPath("", 1),
-		},
-	)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "empty manifest base path")
-}
-
-func TestCollectSegmentFiles_NormalizesV3ManifestURIForListing(t *testing.T) {
-	sourceCM := &struct{ storage.ChunkManager }{}
-	basePath := "s3://foreign-source/foreign-root/files/insert_log/100/1/10"
-	manifestPath := packed.MarshalManifestPath(basePath, 2)
-	source := &datapb.CopySegmentSource{
-		CollectionId:   100,
-		PartitionId:    1,
-		SegmentId:      10,
-		StorageVersion: storage.StorageV3,
-		ManifestPath:   manifestPath,
-	}
-
-	mList := mockey.Mock(listAllFiles).To(
-		func(_ context.Context, cm storage.ChunkManager, gotBasePath string) ([]string, error) {
-			assert.Same(t, sourceCM, cm)
-			assert.Equal(t, "foreign-root/files/insert_log/100/1/10", gotBasePath)
-			return []string{"foreign-root/files/insert_log/100/1/10/_data/0"}, nil
-		}).Build()
-	defer mList.UnPatch()
-	mLob := mockey.Mock(packed.GetManifestLobFiles).Return([]packed.LobFileInfo{}, nil).Build()
-	defer mLob.UnPatch()
-
-	files, err := collectSegmentFiles(
-		context.Background(),
-		sourceCM,
-		&indexpb.StorageConfig{BucketName: "foreign-source", RootPath: "foreign-root"},
-		source,
-	)
-
-	require.NoError(t, err)
-	assert.Equal(t, []string{"foreign-root/files/insert_log/100/1/10/_data/0"}, files.InsertBinlogs)
+	require.Equal(t, []string{data}, files.InsertBinlogs)
+	require.Equal(t, []string{delta}, files.DeltaBinlogs)
+	require.Equal(t, []string{lob}, files.LobFiles)
 }
 
 func TestGenerateTargetPath_RemapExternalRoot(t *testing.T) {
@@ -781,102 +753,6 @@ func TestGenerateTargetLOBPath_RemapExternalRoot(t *testing.T) {
 	assert.Equal(t, "target-cluster-root/insert_log/444/555/lobs/100/_data/abc123.vx", gotPath)
 }
 
-func TestLobFileInfosToPaths(t *testing.T) {
-	tests := []struct {
-		name     string
-		infos    []packed.LobFileInfo
-		expected []string
-	}{
-		{
-			name:     "empty input",
-			infos:    nil,
-			expected: []string{},
-		},
-		{
-			name: "single LOB file - absolute path preserved",
-			infos: []packed.LobFileInfo{
-				{Path: "root/insert_log/100/200/lobs/300/_data/abc.vx", FieldID: 300, TotalRows: 1000, ValidRows: 900},
-			},
-			expected: []string{"root/insert_log/100/200/lobs/300/_data/abc.vx"},
-		},
-		{
-			name: "multiple LOB files from same segment",
-			infos: []packed.LobFileInfo{
-				{Path: "root/insert_log/100/200/lobs/300/_data/file1.vx", FieldID: 300, TotalRows: 500, ValidRows: 500},
-				{Path: "root/insert_log/100/200/lobs/300/_data/file2.vx", FieldID: 300, TotalRows: 500, ValidRows: 400},
-				{Path: "root/insert_log/100/200/lobs/301/_data/file3.vx", FieldID: 301, TotalRows: 200, ValidRows: 200},
-			},
-			expected: []string{
-				"root/insert_log/100/200/lobs/300/_data/file1.vx",
-				"root/insert_log/100/200/lobs/300/_data/file2.vx",
-				"root/insert_log/100/200/lobs/301/_data/file3.vx",
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := lobFileInfosToPaths(tt.infos)
-			if len(tt.expected) == 0 {
-				assert.Empty(t, result)
-			} else {
-				assert.Equal(t, tt.expected, result)
-			}
-		})
-	}
-}
-
-// TestCollectSegmentFiles_LOBFromManifest verifies that LOB file collection
-// reads from the segment manifest (not the partition directory), ensuring
-// only this segment's LOB files are collected.
-func TestCollectSegmentFiles_LOBFromManifest(t *testing.T) {
-	// This segment owns only 2 LOB files
-	segmentLobFiles := []packed.LobFileInfo{
-		{Path: "root/insert_log/100/200/lobs/300/_data/seg1_file1.vx", FieldID: 300, TotalRows: 1000, ValidRows: 1000},
-		{Path: "root/insert_log/100/200/lobs/300/_data/seg1_file2.vx", FieldID: 300, TotalRows: 500, ValidRows: 500},
-	}
-
-	// Mock CreateStorageConfig to avoid paramtable dependency
-	mocker0 := mockey.Mock(compaction.CreateStorageConfig).Return(&indexpb.StorageConfig{}).Build()
-	defer mocker0.UnPatch()
-
-	// Mock GetManifestLobFiles to return only this segment's LOB files
-	mocker1 := mockey.Mock(packed.GetManifestLobFiles).Return(segmentLobFiles, nil).Build()
-	defer mocker1.UnPatch()
-
-	// Mock UnmarshalManifestPath
-	mocker2 := mockey.Mock(packed.UnmarshalManifestPath).Return("root/insert_log/100/200/1001", int64(1), nil).Build()
-	defer mocker2.UnPatch()
-
-	// Mock listAllFiles for insert binlogs (via WalkWithPrefix)
-	mocker3 := mockey.Mock(listAllFiles).Return(
-		[]string{"root/insert_log/100/200/1001/_data/cg0.parquet"}, nil).Build()
-	defer mocker3.UnPatch()
-
-	source := &datapb.CopySegmentSource{
-		SegmentId:      1001,
-		CollectionId:   100,
-		PartitionId:    200,
-		StorageVersion: storage.StorageV3,
-		ManifestPath:   `{"basePath":"root/insert_log/100/200/1001","version":1}`,
-	}
-
-	files, err := collectSegmentFiles(context.Background(), nil, &indexpb.StorageConfig{BucketName: "test-bucket"}, source)
-	assert.NoError(t, err)
-	assert.NotNil(t, files)
-
-	// Verify LOB files come from manifest, not from directory listing.
-	// The remote manifest base already contains its object root, so the
-	// manifest-expanded LOB paths are complete remote object keys.
-	assert.Equal(t, 2, len(files.LobFiles))
-	assert.Equal(t, "root/insert_log/100/200/lobs/300/_data/seg1_file1.vx", files.LobFiles[0])
-	assert.Equal(t, "root/insert_log/100/200/lobs/300/_data/seg1_file2.vx", files.LobFiles[1])
-
-	// Key invariant: only this segment's files are returned.
-	// The old code used listAllFiles(partition/lobs/) which would have also
-	// returned seg2_file3.vx, seg2_file4.vx from other segments.
-}
-
 func TestGenerateTargetIndexPath(t *testing.T) {
 	source := &datapb.CopySegmentSource{
 		CollectionId: 111,
@@ -1217,85 +1093,6 @@ func TestTransformFieldBinlogs(t *testing.T) {
 	})
 }
 
-func TestCopySegmentAndIndexFiles(t *testing.T) {
-	source := &datapb.CopySegmentSource{
-		CollectionId: 111,
-		PartitionId:  222,
-		SegmentId:    333,
-		InsertBinlogs: []*datapb.FieldBinlog{
-			{
-				FieldID: 100,
-				Binlogs: []*datapb.Binlog{
-					{
-						EntriesNum: 1000,
-						LogPath:    "files/insert_log/111/222/333/100/12345",
-						LogSize:    1024,
-					},
-				},
-			},
-		},
-		IndexFiles: []*indexpb.IndexFilePathInfo{
-			{
-				FieldID:        100,
-				IndexID:        1001,
-				BuildID:        1002,
-				IndexFilePaths: []string{"files/index_files/1002/1/222/333/index1"},
-			},
-		},
-	}
-
-	target := &datapb.CopySegmentTarget{
-		CollectionId: 444,
-		PartitionId:  555,
-		SegmentId:    666,
-	}
-
-	t.Run("successful copy", func(t *testing.T) {
-		cm := &struct{ storage.ChunkManager }{}
-		result, copiedFiles, err := CopySegmentAndIndexFiles(
-			context.Background(),
-			cm,
-			&indexpb.StorageConfig{BucketName: "test-bucket"},
-			newCopySegmentCopierMock(t, nil),
-			"test-bucket",
-			"test-bucket",
-			source,
-			target,
-			nil,
-		)
-
-		assert.NoError(t, err)
-		assert.NotNil(t, result)
-		assert.Equal(t, int64(666), result.SegmentId)
-		assert.Equal(t, int64(1000), result.ImportedRows)
-		assert.Equal(t, 1, len(result.Binlogs))
-		assert.Equal(t, 1, len(result.IndexInfos))
-		assert.Len(t, copiedFiles, 2)
-	})
-
-	t.Run("copy failure", func(t *testing.T) {
-		cm := &struct{ storage.ChunkManager }{}
-		result, copiedFiles, err := CopySegmentAndIndexFiles(
-			context.Background(),
-			cm,
-			&indexpb.StorageConfig{BucketName: "test-bucket"},
-			newCopySegmentCopierMock(t, func(context.Context, string, string, string, string) error {
-				return errors.New("copy failed")
-			}),
-			"test-bucket",
-			"test-bucket",
-			source,
-			target,
-			nil,
-		)
-
-		assert.Error(t, err)
-		assert.Nil(t, result)
-		assert.Contains(t, err.Error(), "failed to copy file")
-		assert.Empty(t, copiedFiles)
-	})
-}
-
 func TestGenerateSegmentInfoFromSource(t *testing.T) {
 	source := &datapb.CopySegmentSource{
 		CollectionId: 111,
@@ -1527,104 +1324,10 @@ func TestBuildIndexInfoFromSource_PreservesIndexStorePathVersion(t *testing.T) {
 	assert.Empty(t, indexInfos[2002].GetIndexType())
 }
 
-func TestCopySegmentAndIndexFiles_ReturnsFileList(t *testing.T) {
-	t.Run("success returns all copied files", func(t *testing.T) {
-		cm := &struct{ storage.ChunkManager }{}
-
-		source := &datapb.CopySegmentSource{
-			CollectionId: 111,
-			PartitionId:  222,
-			SegmentId:    333,
-			InsertBinlogs: []*datapb.FieldBinlog{
-				{
-					FieldID: 1,
-					Binlogs: []*datapb.Binlog{
-						{LogPath: "files/insert_log/111/222/333/1/10001", LogSize: 100},
-						{LogPath: "files/insert_log/111/222/333/1/10002", LogSize: 200},
-					},
-				},
-			},
-		}
-		target := &datapb.CopySegmentTarget{
-			TargetRootPath: "files",
-			CollectionId:   444,
-			PartitionId:    555,
-			SegmentId:      666,
-		}
-
-		result, copiedFiles, err := CopySegmentAndIndexFiles(
-			context.Background(),
-			cm,
-			&indexpb.StorageConfig{BucketName: "test-bucket"},
-			newCopySegmentCopierMock(t, nil),
-			"test-bucket",
-			"test-bucket",
-			source,
-			target,
-			nil,
-		)
-
-		assert.NoError(t, err)
-		assert.NotNil(t, result)
-		assert.Len(t, copiedFiles, 2)
-		assert.Contains(t, copiedFiles, "files/insert_log/444/555/666/1/10001")
-		assert.Contains(t, copiedFiles, "files/insert_log/444/555/666/1/10002")
-	})
-
-	t.Run("failure returns partial file list", func(t *testing.T) {
-		callCount := 0
-		copier := newCopySegmentCopierMock(t, func(_ context.Context, _, _, _, _ string) error {
-			callCount++
-			if callCount > 1 {
-				return errors.New("copy failed")
-			}
-			return nil
-		})
-		cm := &struct{ storage.ChunkManager }{}
-
-		source := &datapb.CopySegmentSource{
-			CollectionId: 111,
-			PartitionId:  222,
-			SegmentId:    333,
-			InsertBinlogs: []*datapb.FieldBinlog{
-				{
-					FieldID: 1,
-					Binlogs: []*datapb.Binlog{
-						{LogPath: "files/insert_log/111/222/333/1/10001", LogSize: 100},
-						{LogPath: "files/insert_log/111/222/333/1/10002", LogSize: 200},
-					},
-				},
-			},
-		}
-		target := &datapb.CopySegmentTarget{
-			TargetRootPath: "files",
-			CollectionId:   444,
-			PartitionId:    555,
-			SegmentId:      666,
-		}
-
-		result, copiedFiles, err := CopySegmentAndIndexFiles(
-			context.Background(),
-			cm,
-			&indexpb.StorageConfig{BucketName: "test-bucket"},
-			copier,
-			"test-bucket",
-			"test-bucket",
-			source,
-			target,
-			nil,
-		)
-
-		assert.Error(t, err)
-		assert.Nil(t, result)
-		assert.True(t, len(copiedFiles) <= 1, "should return files copied before failure")
-	})
-}
-
 func TestCopySegmentAndIndexFiles_NormalizesProviderSourceURI(t *testing.T) {
 	const sourceURI = "s3://source-bucket/source-root/files/insert_log/111/222/333/1/10001"
 	var copiedSource string
-	copier := newCopySegmentCopierMock(t, func(_ context.Context, srcBucket, srcObject, dstBucket, dstObject string) error {
+	targetStore := newCopySegmentStoreMock(t, func(_ context.Context, srcBucket, srcObject, dstBucket, dstObject string) error {
 		assert.Equal(t, "source-bucket", srcBucket)
 		assert.Equal(t, "target-bucket", dstBucket)
 		assert.Equal(t, "target-root/insert_log/444/555/666/1/10001", dstObject)
@@ -1653,9 +1356,10 @@ func TestCopySegmentAndIndexFiles_NormalizesProviderSourceURI(t *testing.T) {
 
 	result, _, err := CopySegmentAndIndexFiles(
 		context.Background(),
+		make(chan struct{}, 2),
 		&struct{ storage.ChunkManager }{},
 		&indexpb.StorageConfig{BucketName: "source-bucket"},
-		copier,
+		targetStore,
 		"source-bucket",
 		"target-bucket",
 		source,
@@ -2045,42 +1749,6 @@ func TestTransformFieldBinlogs_UnmappedPath(t *testing.T) {
 	_, _, err := transformFieldBinlogs(srcFieldBinlogs, mappings, transformFieldBinlogOptions{countRows: true})
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "no mapping found for source path")
-}
-
-func TestCopySegmentAndIndexFiles_CreateFileMappingsError(t *testing.T) {
-	mockCM := mocks.NewChunkManager(t)
-	// Source with invalid path that will cause generateMappingsFromFiles to fail
-	source := &datapb.CopySegmentSource{
-		InsertBinlogs: []*datapb.FieldBinlog{
-			{
-				FieldID: 100,
-				Binlogs: []*datapb.Binlog{
-					{LogPath: "invalid/path/without/log/type"},
-				},
-			},
-		},
-	}
-	target := &datapb.CopySegmentTarget{
-		CollectionId: 444,
-		PartitionId:  555,
-		SegmentId:    666,
-	}
-
-	result, copiedFiles, err := CopySegmentAndIndexFiles(
-		context.Background(),
-		mockCM,
-		&indexpb.StorageConfig{BucketName: "test-bucket"},
-		newCopySegmentCopierMock(t, nil),
-		"test-bucket",
-		"test-bucket",
-		source,
-		target,
-		nil,
-	)
-	assert.Error(t, err)
-	assert.Nil(t, result)
-	assert.Nil(t, copiedFiles)
-	assert.Contains(t, err.Error(), "failed to generate file mappings")
 }
 
 func TestShortenIndexFilePaths(t *testing.T) {
@@ -2617,16 +2285,20 @@ func TestCopySegmentAndIndexFiles_StorageV2CopiesManifest(t *testing.T) {
 		SegmentId:      666,
 	}
 	copied := make(map[string]string)
-	copier := newCopySegmentCopierMock(t, func(_ context.Context, _, src, _, dst string) error {
+	var copyMu sync.Mutex
+	targetStore := newCopySegmentStoreMock(t, func(_ context.Context, _, src, _, dst string) error {
+		copyMu.Lock()
+		defer copyMu.Unlock()
 		copied[src] = dst
 		return nil
 	})
 
 	result, copiedFiles, err := CopySegmentAndIndexFiles(
 		context.Background(),
+		make(chan struct{}, 2),
 		&struct{ storage.ChunkManager }{},
 		&indexpb.StorageConfig{BucketName: "test-bucket"},
-		copier,
+		targetStore,
 		"test-bucket",
 		"test-bucket",
 		source,
@@ -2644,8 +2316,6 @@ func TestCopySegmentAndIndexFiles_StorageV2CopiesManifest(t *testing.T) {
 }
 
 func TestCopySegmentAndIndexFiles_ExternalTable(t *testing.T) {
-	mockNoManifestLobFiles(t)
-
 	source := &datapb.CopySegmentSource{
 		CollectionId:         111,
 		PartitionId:          222,
@@ -2670,14 +2340,16 @@ func TestCopySegmentAndIndexFiles_ExternalTable(t *testing.T) {
 		SegmentId:      666,
 	}
 
-	mList := mockey.Mock(listAllFiles).Return([]string{
+	defer mockey.Mock(packed.ReadManifestFiles).Return(manifestInventoryForTest([]string{
 		"files/insert_log/111/222/333/_data/0",
 		"files/insert_log/111/222/333/_metadata/manifest.json",
-	}, nil).Build()
-	defer mList.UnPatch()
+	}, nil), nil).Build().UnPatch()
 
 	copied := make(map[string]string)
-	copier := newCopySegmentCopierMock(t, func(_ context.Context, _, src, _, dst string) error {
+	var copyMu sync.Mutex
+	targetStore := newCopySegmentStoreMock(t, func(_ context.Context, _, src, _, dst string) error {
+		copyMu.Lock()
+		defer copyMu.Unlock()
 		copied[src] = dst
 		return nil
 	})
@@ -2685,9 +2357,10 @@ func TestCopySegmentAndIndexFiles_ExternalTable(t *testing.T) {
 	cm := &struct{ storage.ChunkManager }{}
 	result, copiedFiles, err := CopySegmentAndIndexFiles(
 		context.Background(),
+		make(chan struct{}, 2),
 		cm,
 		&indexpb.StorageConfig{BucketName: "test-bucket"},
-		copier,
+		targetStore,
 		"test-bucket",
 		"test-bucket",
 		source,
@@ -2708,156 +2381,28 @@ func TestCopySegmentAndIndexFiles_ExternalTable(t *testing.T) {
 }
 
 func TestCollectSegmentFiles_WithManifest(t *testing.T) {
-	mockNoManifestLobFiles(t)
-
-	ctx := context.Background()
-
-	manifestPath := packed.MarshalManifestPath("files/insert_log/111/222/333", 2)
-
-	mList := mockey.Mock(listAllFiles).Return([]string{
+	paths := []string{
 		"files/insert_log/111/222/333/_data/100/file1.log",
 		"files/insert_log/111/222/333/_data/101/file2.log",
 		"files/insert_log/111/222/333/_metadata/manifest.json",
-	}, nil).Build()
-	defer mList.UnPatch()
-
-	cm := &struct{ storage.ChunkManager }{}
-	source := &datapb.CopySegmentSource{
-		CollectionId:   111,
-		PartitionId:    222,
-		SegmentId:      333,
-		StorageVersion: storage.StorageV3,
-		ManifestPath:   manifestPath,
-		InsertBinlogs:  []*datapb.FieldBinlog{},
 	}
-
-	files, err := collectSegmentFiles(ctx, cm, &indexpb.StorageConfig{BucketName: "test-bucket"}, source)
-
-	assert.NoError(t, err)
-	assert.Len(t, files.InsertBinlogs, 3)
-	assert.Contains(t, files.InsertBinlogs, "files/insert_log/111/222/333/_data/100/file1.log")
-	assert.Contains(t, files.InsertBinlogs, "files/insert_log/111/222/333/_data/101/file2.log")
-	assert.Contains(t, files.InsertBinlogs, "files/insert_log/111/222/333/_metadata/manifest.json")
-}
-
-func TestCollectSegmentFiles_V3MissingManifestPath(t *testing.T) {
-	ctx := context.Background()
-
-	cm := &struct{ storage.ChunkManager }{}
-
-	source := &datapb.CopySegmentSource{
-		CollectionId:   111,
-		PartitionId:    222,
-		SegmentId:      333,
-		StorageVersion: storage.StorageV3,
-		ManifestPath:   "", // V3 but no manifest
+	for _, empty := range []bool{false, true} {
+		t.Run(fmt.Sprintf("empty-%t", empty), func(t *testing.T) {
+			physical := paths
+			if empty {
+				physical = nil
+			}
+			defer mockey.Mock(packed.ReadManifestFiles).Return(manifestInventoryForTest(physical, nil), nil).Build().UnPatch()
+			files, err := collectSegmentFiles(context.Background(), nil, &indexpb.StorageConfig{BucketName: "test-bucket"},
+				&datapb.CopySegmentSource{
+					SegmentId: 333, StorageVersion: storage.StorageV3,
+					ManifestPath: packed.MarshalManifestPath("files/insert_log/111/222/333", 2),
+				})
+			require.NoError(t, err)
+			require.NotNil(t, files)
+			require.ElementsMatch(t, physical, files.InsertBinlogs)
+		})
 	}
-
-	files, err := collectSegmentFiles(ctx, cm, &indexpb.StorageConfig{BucketName: "test-bucket"}, source)
-
-	assert.Error(t, err)
-	assert.Nil(t, files)
-	assert.Contains(t, err.Error(), "requires manifest_path but it is empty")
-}
-
-func TestCollectSegmentFiles_ManifestUnmarshalFailure(t *testing.T) {
-	ctx := context.Background()
-
-	cm := &struct{ storage.ChunkManager }{}
-
-	source := &datapb.CopySegmentSource{
-		CollectionId:   111,
-		PartitionId:    222,
-		SegmentId:      333,
-		StorageVersion: storage.StorageV3,
-		ManifestPath:   "invalid-json-not-a-manifest",
-	}
-
-	files, err := collectSegmentFiles(ctx, cm, &indexpb.StorageConfig{BucketName: "test-bucket"}, source)
-
-	assert.Error(t, err)
-	assert.Nil(t, files)
-	assert.Contains(t, err.Error(), "failed to unmarshal manifest path")
-}
-
-func TestCollectSegmentFiles_ManifestListFailure(t *testing.T) {
-	ctx := context.Background()
-
-	manifestPath := packed.MarshalManifestPath("files/insert_log/111/222/333", 2)
-
-	mList := mockey.Mock(listAllFiles).Return(nil, errors.New("storage unavailable")).Build()
-	defer mList.UnPatch()
-
-	cm := &struct{ storage.ChunkManager }{}
-	source := &datapb.CopySegmentSource{
-		CollectionId:   111,
-		PartitionId:    222,
-		SegmentId:      333,
-		StorageVersion: storage.StorageV3,
-		ManifestPath:   manifestPath,
-	}
-
-	files, err := collectSegmentFiles(ctx, cm, &indexpb.StorageConfig{BucketName: "test-bucket"}, source)
-
-	assert.Error(t, err)
-	assert.Nil(t, files)
-	assert.Contains(t, err.Error(), "failed to list files from manifest base path")
-}
-
-func TestCollectSegmentFiles_ManifestLobFailure(t *testing.T) {
-	manifestPath := packed.MarshalManifestPath("files/insert_log/111/222/333", 2)
-	mList := mockey.Mock(listAllFiles).Return([]string{
-		"files/insert_log/111/222/333/_metadata/manifest.json",
-	}, nil).Build()
-	defer mList.UnPatch()
-	mLob := mockey.Mock(packed.GetManifestLobFiles).Return(nil, errors.New("lob manifest unavailable")).Build()
-	defer mLob.UnPatch()
-
-	files, err := collectSegmentFiles(
-		context.Background(),
-		&struct{ storage.ChunkManager }{},
-		&indexpb.StorageConfig{BucketName: "test-bucket"},
-		&datapb.CopySegmentSource{
-			CollectionId:   111,
-			PartitionId:    222,
-			SegmentId:      333,
-			StorageVersion: storage.StorageV3,
-			ManifestPath:   manifestPath,
-		},
-	)
-
-	require.Error(t, err)
-	assert.Nil(t, files)
-	assert.Contains(t, err.Error(), "failed to collect LOB files")
-	assert.Contains(t, err.Error(), "lob manifest unavailable")
-}
-
-func TestCollectSegmentFiles_ManifestEmptyFiles(t *testing.T) {
-	mockNoManifestLobFiles(t)
-
-	ctx := context.Background()
-
-	manifestPath := packed.MarshalManifestPath("files/insert_log/111/222/333", 2)
-
-	mList := mockey.Mock(listAllFiles).Return([]string{}, nil).Build()
-	defer mList.UnPatch()
-
-	cm := &struct{ storage.ChunkManager }{}
-	source := &datapb.CopySegmentSource{
-		CollectionId:   111,
-		PartitionId:    222,
-		SegmentId:      333,
-		StorageVersion: storage.StorageV3,
-		ManifestPath:   manifestPath,
-		InsertBinlogs:  []*datapb.FieldBinlog{}, // empty pb — should NOT be used
-	}
-
-	// Empty file list is OK for V3 — segment may have only deltas
-	files, err := collectSegmentFiles(ctx, cm, &indexpb.StorageConfig{BucketName: "test-bucket"}, source)
-
-	assert.NoError(t, err)
-	assert.NotNil(t, files)
-	assert.Empty(t, files.InsertBinlogs)
 }
 
 func TestCollectSegmentFiles_NoManifest(t *testing.T) {
@@ -2881,9 +2426,11 @@ func TestCollectSegmentFiles_NoManifest(t *testing.T) {
 		},
 	}
 
+	source.JsonKeyIndexFiles = map[int64]*datapb.JsonKeyStats{100: {Files: []string{"files/json_stats/test"}, JsonKeyStatsDataFormat: 2}}
 	files, err := collectSegmentFiles(ctx, cm, &indexpb.StorageConfig{BucketName: "test-bucket"}, source)
 
 	assert.NoError(t, err)
+	assert.Equal(t, []string{"files/json_stats/test"}, files.JSONStats)
 	assert.Len(t, files.InsertBinlogs, 2)
 	assert.Contains(t, files.InsertBinlogs, "files/insert_log/111/222/333/100/file1.log")
 	assert.Contains(t, files.InsertBinlogs, "files/insert_log/111/222/333/100/file2.log")
@@ -2927,61 +2474,6 @@ func TestExtractFromPb(t *testing.T) {
 	t.Run("empty input", func(t *testing.T) {
 		paths := extractFromPb(nil)
 		assert.Empty(t, paths)
-	})
-}
-
-func TestExtractIndexFiles(t *testing.T) {
-	t.Run("extract index file paths", func(t *testing.T) {
-		indexInfos := []*indexpb.IndexFilePathInfo{
-			{IndexFilePaths: []string{"idx/a", "idx/b"}},
-			{IndexFilePaths: []string{"idx/c"}},
-		}
-		paths := extractIndexFiles(indexInfos)
-		assert.Equal(t, []string{"idx/a", "idx/b", "idx/c"}, paths)
-	})
-
-	t.Run("empty input", func(t *testing.T) {
-		paths := extractIndexFiles(nil)
-		assert.Empty(t, paths)
-	})
-}
-
-func TestExtractTextIndexFiles(t *testing.T) {
-	t.Run("extract text index file paths", func(t *testing.T) {
-		textInfos := map[int64]*datapb.TextIndexStats{
-			100: {Files: []string{"text/a", "text/b"}},
-		}
-		paths := extractTextIndexFiles(textInfos)
-		assert.Equal(t, []string{"text/a", "text/b"}, paths)
-	})
-
-	t.Run("empty input", func(t *testing.T) {
-		paths := extractTextIndexFiles(nil)
-		assert.Empty(t, paths)
-	})
-}
-
-func TestExtractJsonFiles(t *testing.T) {
-	t.Run("separate by data format", func(t *testing.T) {
-		jsonInfos := map[int64]*datapb.JsonKeyStats{
-			100: {
-				JsonKeyStatsDataFormat: 1,
-				Files:                  []string{"legacy/a"},
-			},
-			101: {
-				JsonKeyStatsDataFormat: 2,
-				Files:                  []string{"new/b", "new/c"},
-			},
-		}
-		jsonKeyFiles, jsonStatsFiles := extractJSONFiles(jsonInfos)
-		assert.Equal(t, []string{"legacy/a"}, jsonKeyFiles)
-		assert.ElementsMatch(t, []string{"new/b", "new/c"}, jsonStatsFiles)
-	})
-
-	t.Run("empty input", func(t *testing.T) {
-		jsonKeyFiles, jsonStatsFiles := extractJSONFiles(nil)
-		assert.Empty(t, jsonKeyFiles)
-		assert.Empty(t, jsonStatsFiles)
 	})
 }
 
@@ -3045,314 +2537,73 @@ func TestGenerateMappingsFromFiles(t *testing.T) {
 // Physical files (under _data/_metadata) differ from logical paths in protobuf.
 // Step 3.5 must add logical pb path mappings AFTER file copying for metadata generation.
 func TestCopySegmentAndIndexFiles_WithManifest(t *testing.T) {
-	manifestPath := packed.MarshalManifestPath("files/insert_log/111/222/333", 2)
-
-	source := &datapb.CopySegmentSource{
-		CollectionId:   111,
-		PartitionId:    222,
-		SegmentId:      333,
-		StorageVersion: storage.StorageV3,
-		ManifestPath:   manifestPath,
-		InsertBinlogs: []*datapb.FieldBinlog{
-			{
-				FieldID: 100,
-				Binlogs: []*datapb.Binlog{
-					{EntriesNum: 500, LogPath: "files/insert_log/111/222/333/100/10001", LogSize: 1024},
-				},
-			},
-			{
-				FieldID: 101,
-				Binlogs: []*datapb.Binlog{
-					{EntriesNum: 500, LogPath: "files/insert_log/111/222/333/101/10002", LogSize: 2048},
-				},
-			},
-		},
-		StatsBinlogs: []*datapb.FieldBinlog{
-			{
-				FieldID: 100,
-				Binlogs: []*datapb.Binlog{
-					{LogPath: "files/stats_log/111/222/333/100/20001"},
-				},
-			},
-		},
-		DeltaBinlogs: []*datapb.FieldBinlog{
-			{
-				FieldID: 0,
-				Binlogs: []*datapb.Binlog{
-					{LogPath: "files/delta_log/111/222/333/0/30001"},
-				},
-			},
-		},
-	}
-
-	target := &datapb.CopySegmentTarget{
-		TargetRootPath: "files",
-		CollectionId:   444,
-		PartitionId:    555,
-		SegmentId:      666,
-	}
-
-	t.Run("successful copy with manifest", func(t *testing.T) {
-		mockNoManifestLobFiles(t)
-
-		mList := mockey.Mock(listAllFiles).To(func(_ context.Context, _ storage.ChunkManager, basePath string) ([]string, error) {
-			return []string{
-				"files/insert_log/111/222/333/_data/0",
-				"files/insert_log/111/222/333/_metadata/manifest.json",
-			}, nil
-		}).Build()
-		defer mList.UnPatch()
-
-		copiedSrcPaths := make([]string, 0)
-		copier := newCopySegmentCopierMock(t, func(_ context.Context, _, src, _, _ string) error {
-			copiedSrcPaths = append(copiedSrcPaths, src)
-			return nil
-		})
-
-		cm := &struct{ storage.ChunkManager }{}
-
-		result, copiedFiles, err := CopySegmentAndIndexFiles(
-			context.Background(),
-			cm,
-			&indexpb.StorageConfig{BucketName: "test-bucket"},
-			copier,
-			"test-bucket",
-			"test-bucket",
-			source,
-			target,
-			nil,
-		)
-
-		assert.NoError(t, err)
-		assert.NotNil(t, result)
-
-		assert.Equal(t, int64(666), result.SegmentId)
-		assert.Equal(t, int64(1000), result.ImportedRows)
-
-		assert.Equal(t, 2, len(result.Binlogs))
-		assert.Equal(t, 1, len(result.Statslogs))
-		assert.Equal(t, 1, len(result.Deltalogs))
-
-		expectedManifestPath := packed.MarshalManifestPath("files/insert_log/444/555/666", 2)
-		assert.Equal(t, expectedManifestPath, result.ManifestPath)
-
-		assert.Len(t, copiedFiles, 4)
-
-		for _, src := range copiedSrcPaths {
-			assert.NotEqual(t, "files/insert_log/111/222/333/100/10001", src)
-			assert.NotEqual(t, "files/insert_log/111/222/333/101/10002", src)
-		}
-
-		assert.Contains(t, copiedSrcPaths, "files/insert_log/111/222/333/_data/0")
-		assert.Contains(t, copiedSrcPaths, "files/insert_log/111/222/333/_metadata/manifest.json")
-		assert.Contains(t, copiedSrcPaths, "files/stats_log/111/222/333/100/20001")
-		assert.Contains(t, copiedSrcPaths, "files/delta_log/111/222/333/0/30001")
-	})
-
-	t.Run("copy failure on physical file", func(t *testing.T) {
-		mockNoManifestLobFiles(t)
-
-		mList := mockey.Mock(listAllFiles).To(func(_ context.Context, _ storage.ChunkManager, basePath string) ([]string, error) {
-			return []string{"files/insert_log/111/222/333/_data/0"}, nil
-		}).Build()
-		defer mList.UnPatch()
-
-		cm := &struct{ storage.ChunkManager }{}
-		result, copiedFiles, err := CopySegmentAndIndexFiles(
-			context.Background(),
-			cm,
-			&indexpb.StorageConfig{BucketName: "test-bucket"},
-			newCopySegmentCopierMock(t, func(context.Context, string, string, string, string) error {
-				return errors.New("storage unavailable")
-			}),
-			"test-bucket",
-			"test-bucket",
-			source,
-			target,
-			nil,
-		)
-
-		assert.Error(t, err)
-		assert.Nil(t, result)
-		assert.Contains(t, err.Error(), "failed to copy file")
-		assert.Empty(t, copiedFiles)
-	})
-
-	t.Run("step 3.5 fails on invalid pb path format", func(t *testing.T) {
-		mockNoManifestLobFiles(t)
-
-		badPbSource := &datapb.CopySegmentSource{
-			CollectionId:   111,
-			PartitionId:    222,
-			SegmentId:      333,
-			StorageVersion: storage.StorageV3,
-			ManifestPath:   manifestPath,
-			InsertBinlogs: []*datapb.FieldBinlog{
-				{
-					FieldID: 100,
-					Binlogs: []*datapb.Binlog{
-						{EntriesNum: 500, LogPath: "invalid/path/no/log_type/10001", LogSize: 1024},
-					},
-				},
-			},
-		}
-
-		mList := mockey.Mock(listAllFiles).Return([]string{"files/insert_log/111/222/333/_data/0"}, nil).Build()
-		defer mList.UnPatch()
-
-		cm := &struct{ storage.ChunkManager }{}
-		result, _, err := CopySegmentAndIndexFiles(
-			context.Background(),
-			cm,
-			&indexpb.StorageConfig{BucketName: "test-bucket"},
-			newCopySegmentCopierMock(t, nil),
-			"test-bucket",
-			"test-bucket",
-			badPbSource,
-			target,
-			nil,
-		)
-
-		assert.Error(t, err)
-		assert.Nil(t, result)
-		assert.Contains(t, err.Error(), "failed to generate target path for protobuf binlog")
-	})
-}
-
-// TestCopySegmentAndIndexFiles_WithManifest_NoPbBinlogs tests StorageV3 segment with no pb insert binlogs.
-// When InsertBinlogs in pb is empty but manifest has files, Step 3.5 has nothing to add (no logical paths).
-func TestCopySegmentAndIndexFiles_WithManifest_NoPbBinlogs(t *testing.T) {
-	mockNoManifestLobFiles(t)
-
-	manifestPath := packed.MarshalManifestPath("files/insert_log/111/222/333", 2)
-
-	source := &datapb.CopySegmentSource{
-		CollectionId:   111,
-		PartitionId:    222,
-		SegmentId:      333,
-		StorageVersion: storage.StorageV3,
-		ManifestPath:   manifestPath,
-		InsertBinlogs:  []*datapb.FieldBinlog{},
-	}
-
-	target := &datapb.CopySegmentTarget{
-		CollectionId: 444,
-		PartitionId:  555,
-		SegmentId:    666,
-	}
-
-	mList := mockey.Mock(listAllFiles).Return([]string{"files/insert_log/111/222/333/_data/0"}, nil).Build()
-	defer mList.UnPatch()
-
-	cm := &struct{ storage.ChunkManager }{}
-	result, copiedFiles, err := CopySegmentAndIndexFiles(
-		context.Background(),
-		cm,
-		&indexpb.StorageConfig{BucketName: "test-bucket"},
-		newCopySegmentCopierMock(t, nil),
-		"test-bucket",
-		"test-bucket",
-		source,
-		target,
-		nil,
-	)
-
-	assert.NoError(t, err)
-	assert.NotNil(t, result)
-	assert.Equal(t, int64(0), result.ImportedRows)
-	assert.Len(t, copiedFiles, 1)
-	assert.NotEmpty(t, result.ManifestPath)
-}
-
-// TestCopySegmentAndIndexFiles_WithoutManifest_Unchanged verifies that StorageV1 segments
-// use pb paths and do NOT trigger manifest-related logic (Step 3.5, Step 8).
-func TestCopySegmentAndIndexFiles_WithoutManifest_Unchanged(t *testing.T) {
-	source := &datapb.CopySegmentSource{
-		CollectionId:   111,
-		PartitionId:    222,
-		SegmentId:      333,
-		StorageVersion: storage.StorageV1,
-		InsertBinlogs: []*datapb.FieldBinlog{
-			{
-				FieldID: 100,
-				Binlogs: []*datapb.Binlog{
-					{EntriesNum: 1000, LogPath: "files/insert_log/111/222/333/100/10001", LogSize: 1024},
-				},
-			},
-		},
-	}
-
-	target := &datapb.CopySegmentTarget{
-		CollectionId: 444,
-		PartitionId:  555,
-		SegmentId:    666,
-	}
-
-	cm := &struct{ storage.ChunkManager }{}
-	result, copiedFiles, err := CopySegmentAndIndexFiles(
-		context.Background(),
-		cm,
-		&indexpb.StorageConfig{BucketName: "test-bucket"},
-		newCopySegmentCopierMock(t, nil),
-		"test-bucket",
-		"test-bucket",
-		source,
-		target,
-		nil,
-	)
-
-	assert.NoError(t, err)
-	assert.NotNil(t, result)
-	assert.Equal(t, int64(1000), result.ImportedRows)
-	assert.Equal(t, int64(666), result.SegmentId)
-	assert.Len(t, copiedFiles, 1)
-	assert.Empty(t, result.ManifestPath)
-}
-
-func TestListAllFiles(t *testing.T) {
-	t.Run("does not match sibling prefixes", func(t *testing.T) {
-		ctx := context.Background()
-		cm := storage.NewLocalChunkManager()
-		basePath := path.Join(t.TempDir(), "base")
-		expectedPath := path.Join(basePath, "333/manifest")
-		require.NoError(t, cm.Write(ctx, expectedPath, []byte("expected")))
-		require.NoError(t, cm.Write(ctx, path.Join(basePath, "3330/manifest"), []byte("sibling")))
-
-		files, err := listAllFiles(ctx, cm, path.Join(basePath, "333"))
-		require.NoError(t, err)
-		assert.Equal(t, []string{expectedPath}, files)
-	})
-
-	t.Run("list files successfully", func(t *testing.T) {
-		mWalk := mockey.Mock((*storage.LocalChunkManager).WalkWithPrefix).
-			To(func(_ *storage.LocalChunkManager, _ context.Context, prefix string, recursive bool, walkFunc storage.ChunkObjectWalkFunc) error {
-				walkFunc(&storage.ChunkObjectInfo{FilePath: "base/path/file1"})
-				walkFunc(&storage.ChunkObjectInfo{FilePath: "base/path/file2"})
+	for _, mode := range []string{"success", "no PB binlogs", "copy failure", "invalid PB path"} {
+		t.Run(mode, func(t *testing.T) {
+			base := "files/insert_log/111/222/333"
+			binlog := func(field, rows int64, key string) *datapb.FieldBinlog {
+				return &datapb.FieldBinlog{FieldID: field, Binlogs: []*datapb.Binlog{{EntriesNum: rows, LogPath: key}}}
+			}
+			source := &datapb.CopySegmentSource{
+				CollectionId: 111, PartitionId: 222, SegmentId: 333,
+				StorageVersion: storage.StorageV3, ManifestPath: packed.MarshalManifestPath(base, 2),
+				InsertBinlogs: []*datapb.FieldBinlog{binlog(100, 500, base+"/100/10001"), binlog(101, 500, base+"/101/10002")},
+				StatsBinlogs:  []*datapb.FieldBinlog{binlog(100, 0, "files/stats_log/111/222/333/100/20001")},
+				DeltaBinlogs:  []*datapb.FieldBinlog{binlog(0, 0, "files/delta_log/111/222/333/0/30001")},
+			}
+			inventory := manifestInventoryForTest([]string{base + "/_data/0", base + "/_metadata/manifest.json"}, nil)
+			if mode == "no PB binlogs" {
+				source.InsertBinlogs, source.StatsBinlogs, source.DeltaBinlogs = nil, nil, nil
+				inventory = manifestInventoryForTest([]string{base + "/_data/0"}, nil)
+			}
+			if mode == "invalid PB path" {
+				source.InsertBinlogs[0].Binlogs[0].LogPath = "invalid/path/no/log_type/10001"
+			}
+			defer mockey.Mock(packed.ReadManifestFiles).Return(inventory, nil).Build().UnPatch()
+			var mu sync.Mutex
+			var copiedSources []string
+			store := newCopySegmentStoreMock(t, func(_ context.Context, _, src, _, _ string) error {
+				if mode == "copy failure" {
+					return errors.New("storage unavailable")
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				copiedSources = append(copiedSources, src)
 				return nil
-			}).Build()
-		defer mWalk.UnPatch()
-
-		cm := &storage.LocalChunkManager{}
-		files, err := listAllFiles(context.Background(), cm, "base/path")
-		assert.NoError(t, err)
-		assert.Equal(t, []string{"base/path/file1", "base/path/file2"}, files)
-	})
-
-	t.Run("walk error returns error", func(t *testing.T) {
-		mWalk := mockey.Mock((*storage.LocalChunkManager).WalkWithPrefix).
-			Return(errors.New("walk failed")).Build()
-		defer mWalk.UnPatch()
-
-		cm := &storage.LocalChunkManager{}
-		files, err := listAllFiles(context.Background(), cm, "bad/path")
-		assert.Error(t, err)
-		assert.Nil(t, files)
-	})
+			})
+			cfg := &indexpb.StorageConfig{BucketName: "test-bucket"}
+			target := &datapb.CopySegmentTarget{TargetRootPath: "files", CollectionId: 444, PartitionId: 555, SegmentId: 666}
+			result, copied, err := CopySegmentAndIndexFiles(context.Background(), make(chan struct{}, 2), &struct{ storage.ChunkManager }{},
+				cfg, store, cfg.BucketName, cfg.BucketName, source, target, nil)
+			if mode == "copy failure" || mode == "invalid PB path" {
+				require.Error(t, err)
+				require.Nil(t, result)
+				if mode == "copy failure" {
+					require.ErrorContains(t, err, "failed to copy file")
+					require.Empty(t, copied)
+				} else {
+					require.ErrorContains(t, err, "failed to generate target path for protobuf binlog")
+				}
+				return
+			}
+			require.NoError(t, err)
+			require.EqualValues(t, 666, result.SegmentId)
+			if mode == "no PB binlogs" {
+				require.Zero(t, result.ImportedRows)
+				require.Len(t, copied, 1)
+			} else {
+				require.EqualValues(t, 1000, result.ImportedRows)
+				require.Len(t, result.Binlogs, 2)
+				require.Len(t, result.Statslogs, 1)
+				require.Len(t, result.Deltalogs, 1)
+				require.ElementsMatch(t, []string{base + "/_data/0", base + "/_metadata/manifest.json", "files/stats_log/111/222/333/100/20001", "files/delta_log/111/222/333/0/30001"}, copiedSources)
+				require.Len(t, copied, 4)
+			}
+			require.Equal(t, packed.MarshalManifestPath("files/insert_log/444/555/666", 2), result.ManifestPath)
+		})
+	}
 }
 
 func TestCopySegmentAndIndexFiles_LocalStorageV3UsesCompletePaths(t *testing.T) {
-	mockNoManifestLobFiles(t)
-
 	ctx := context.Background()
 	root := filepath.Join(t.TempDir(), "local", "root")
 	cm := storage.NewLocalChunkManager(objectstorage.RootPath(root))
@@ -3368,6 +2619,8 @@ func TestCopySegmentAndIndexFiles_LocalStorageV3UsesCompletePaths(t *testing.T) 
 	require.NoError(t, cm.Write(ctx, sourcePath, []byte("segment-data")))
 	require.NoError(t, cm.Write(ctx, sourceDeltaPath, []byte("delta-data")))
 	require.NoError(t, cm.Write(ctx, sourcePathlessDeltaPath, []byte("pathless-delta-data")))
+
+	defer mockey.Mock(packed.ReadManifestFiles).Return(manifestInventoryForTest([]string{sourcePath, sourceDeltaPath, sourcePathlessDeltaPath}, nil), nil).Build().UnPatch()
 
 	source := &datapb.CopySegmentSource{
 		CollectionId:   111,
@@ -3410,7 +2663,10 @@ func TestCopySegmentAndIndexFiles_LocalStorageV3UsesCompletePaths(t *testing.T) 
 	}
 	storageConfig := &indexpb.StorageConfig{StorageType: "local", RootPath: root}
 	copySources := make(map[string]string)
-	copier := newCopySegmentCopierMock(t, func(ctx context.Context, _, src, _, dst string) error {
+	var copyMu sync.Mutex
+	targetStore := newCopySegmentStoreMock(t, func(ctx context.Context, _, src, _, dst string) error {
+		copyMu.Lock()
+		defer copyMu.Unlock()
 		copySources[src] = dst
 		assert.True(t, path.IsAbs(src))
 		assert.True(t, path.IsAbs(dst))
@@ -3418,10 +2674,10 @@ func TestCopySegmentAndIndexFiles_LocalStorageV3UsesCompletePaths(t *testing.T) 
 	})
 
 	result, copiedFiles, err := CopySegmentAndIndexFiles(
-		ctx,
+		ctx, make(chan struct{}, 2),
 		cm,
 		storageConfig,
-		copier,
+		targetStore,
 		"",
 		"",
 		source,
@@ -3481,16 +2737,18 @@ func TestCopySegmentAndIndexFiles_ExternalSourceToLocalCanonicalLayout(t *testin
 	// Mock the foreign provider's enumeration, but perform every destination
 	// write through a real LocalChunkManager. Manifest contents are opaque here;
 	// this test checks copy destinations, not native manifest deserialization.
-	mList := mockey.Mock(listAllFiles).To(func(_ context.Context, _ storage.ChunkManager, base string) ([]string, error) {
+	mInventory := mockey.Mock(packed.ReadManifestFiles).To(func(_ context.Context, manifest string, _ *indexpb.StorageConfig) (*snapshotformat.NativeManifestFiles, error) {
+		base, _, err := packed.UnmarshalManifestPath(manifest)
+		require.NoError(t, err)
+		_ = base
+
 		require.Equal(t, sourceBase, base)
-		return []string{
+		return manifestInventoryForTest([]string{
 			sourceBase + "/_data/10001", sourceBase + "/_manifest/17.avro",
 			sourceBase + "/_stats/text_index.100/idx", sourceBase + "/_stats/json_stats.101/meta.json",
-		}, nil
+		}, []packed.LobFileInfo{{Path: sourceLob, FieldID: 100}}), nil
 	}).Build()
-	defer mList.UnPatch()
-	mLob := mockey.Mock(packed.GetManifestLobFiles).Return([]packed.LobFileInfo{{Path: sourceLob, FieldID: 100}}, nil).Build()
-	defer mLob.UnPatch()
+	defer mInventory.UnPatch()
 	binlog := func(file string) []*datapb.FieldBinlog {
 		return []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{LogPath: file, EntriesNum: 1}}}}
 	}
@@ -3509,7 +2767,10 @@ func TestCopySegmentAndIndexFiles_ExternalSourceToLocalCanonicalLayout(t *testin
 		TargetRootPath: root, NewBuildIds: map[int64]int64{7000: 7777},
 	}
 	copied := make(map[string]string)
-	copier := newCopySegmentCopierMock(t, func(ctx context.Context, srcBucket, src, dstBucket, dst string) error {
+	var copyMu sync.Mutex
+	targetStore := newCopySegmentStoreMock(t, func(ctx context.Context, srcBucket, src, dstBucket, dst string) error {
+		copyMu.Lock()
+		defer copyMu.Unlock()
 		assert.Equal(t, "source-bucket", srcBucket)
 		assert.Empty(t, dstBucket)
 		suffix, ok := mappings[src]
@@ -3518,9 +2779,9 @@ func TestCopySegmentAndIndexFiles_ExternalSourceToLocalCanonicalLayout(t *testin
 		copied[src] = dst
 		return cm.Write(ctx, dst, []byte(src))
 	})
-	result, copiedFiles, err := CopySegmentAndIndexFiles(ctx, &struct{ storage.ChunkManager }{},
+	result, copiedFiles, err := CopySegmentAndIndexFiles(ctx, make(chan struct{}, 2), &struct{ storage.ChunkManager }{},
 		&indexpb.StorageConfig{StorageType: "remote", RootPath: "source-root", BucketName: "source-bucket"},
-		copier, "source-bucket", "", source, target, nil)
+		targetStore, "source-bucket", "", source, target, nil)
 	require.NoError(t, err)
 	require.Len(t, copiedFiles, len(mappings))
 	require.Len(t, copied, len(mappings))
@@ -3589,8 +2850,6 @@ func TestGenerateMappingsFromFiles_RemoteCanonicalTargetRoot(t *testing.T) {
 // The fix skips pb path extraction for V3 (files already copied via manifest
 // basePath/_stats/) and passes metadata as placeholders.
 func TestCopySegmentAndIndexFiles_V3WithTextAndJsonStats(t *testing.T) {
-	mockNoManifestLobFiles(t)
-
 	manifestPath := packed.MarshalManifestPath("files/insert_log/111/222/333", 2)
 
 	source := &datapb.CopySegmentSource{
@@ -3636,25 +2895,26 @@ func TestCopySegmentAndIndexFiles_V3WithTextAndJsonStats(t *testing.T) {
 		NewBuildIds:    map[int64]int64{7000: 7777, 8000: 9000},
 	}
 
-	mList := mockey.Mock(listAllFiles).To(func(_ context.Context, _ storage.ChunkManager, basePath string) ([]string, error) {
-		// Simulate listing all files under basePath including _stats/
-		return []string{
+	mInventory := mockey.Mock(packed.ReadManifestFiles).To(func(_ context.Context, _ string, _ *indexpb.StorageConfig) (*snapshotformat.NativeManifestFiles, error) {
+		// The native manifest lists the physical TEXT/JSON files under _stats/.
+		return manifestInventoryForTest([]string{
 			"files/insert_log/111/222/333/_data/0",
 			"files/insert_log/111/222/333/_metadata/manifest.json",
 			"files/insert_log/111/222/333/_stats/text_index.101/tokenizer.json",
 			"files/insert_log/111/222/333/_stats/text_index.101/index.data",
 			"files/insert_log/111/222/333/_stats/json_stats.102/shared_key_index/.managed.json_0",
 			"files/insert_log/111/222/333/_stats/json_stats.102/shared_key_index/.managed.json_1",
-		}, nil
+		}, nil), nil
 	}).Build()
-	defer mList.UnPatch()
+	defer mInventory.UnPatch()
 
 	cm := &struct{ storage.ChunkManager }{}
 	result, copiedFiles, err := CopySegmentAndIndexFiles(
 		context.Background(),
+		make(chan struct{}, 2),
 		cm,
 		&indexpb.StorageConfig{BucketName: "test-bucket"},
-		newCopySegmentCopierMock(t, nil),
+		newCopySegmentStoreMock(t, nil),
 		"test-bucket",
 		"test-bucket",
 		source,
@@ -3685,6 +2945,490 @@ func TestCopySegmentAndIndexFiles_V3WithTextAndJsonStats(t *testing.T) {
 	expectedManifestPath := packed.MarshalManifestPath("files/insert_log/444/555/666", 2)
 	assert.Equal(t, expectedManifestPath, result.ManifestPath)
 
-	// Verify _stats files are included in the copy (from listAllFiles, part of InsertBinlogs)
+	// Verify _stats files are included in the copy (from the pinned inventory, part of InsertBinlogs)
 	assert.True(t, len(copiedFiles) >= 6, "should copy all files including _stats/")
+}
+
+func TestCopySegmentAndIndexFiles_PinnedDataInventoryMatchesExport(t *testing.T) {
+	paramtable.Init()
+	ctx := context.Background()
+	root := t.TempDir()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(root))
+	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: root}
+	base := path.Join(root, "insert_log/100/10/1")
+	data, delta := path.Join(base, "_data/1.parquet"), path.Join(base, "_delta/2")
+	text, jsonFile := path.Join(base, "_stats/text_index.100/index"), path.Join(base, "_stats/json_stats.101/keys")
+	stats, bm25 := path.Join(root, "stats_log/100/10/1/100/3"), path.Join(root, "bm25_stats/100/10/1/100/4")
+	orphan := path.Join(base, "_data/unreferenced")
+	for _, file := range []string{data, delta, text, jsonFile, stats, bm25, orphan} {
+		require.NoError(t, cm.Write(ctx, file, []byte(file)))
+	}
+	manifest, err := packed.CommitManifestUpdates(base, 0, cfg, &packed.ManifestUpdates{
+		ColumnGroups: []packed.ColumnGroupEntry{{Columns: []string{"100"}, Format: "parquet", Files: []packed.ColumnGroupFileEntry{{Path: data, EndIndex: 1}}}},
+		DeltaLogs:    []packed.DeltaLogEntry{{Path: delta, NumEntries: 1}},
+		Stats:        []packed.StatEntry{{Key: "text_index.100", Files: []string{text}}, {Key: "json_stats.101", Files: []string{jsonFile}}},
+	})
+	require.NoError(t, err)
+	_, revision, err := packed.UnmarshalManifestPath(manifest)
+	require.NoError(t, err)
+	_, err = packed.CommitManifestUpdates(base, revision, cfg, &packed.ManifestUpdates{Stats: []packed.StatEntry{{Key: "text_index.100", Files: []string{orphan}}}})
+	require.NoError(t, err)
+	logs := func(file string) []*datapb.FieldBinlog {
+		return []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{LogPath: file, EntriesNum: 1}}}}
+	}
+	segment := &datapb.SegmentDescription{
+		SegmentId: 1, PartitionId: 10, StorageVersion: storage.StorageV3,
+		NumOfRows: 1, ManifestPath: manifest,
+		Deltalogs: logs(delta), Statslogs: logs(stats), Bm25Statslogs: logs(bm25),
+	}
+	// Keep a pathless logical summary alongside an already-referenced physical delta.
+	segment.Deltalogs[0].Binlogs = append(segment.Deltalogs[0].Binlogs, &datapb.Binlog{LogID: 9, EntriesNum: 1})
+	snapshot := &snapshotstorage.SnapshotData{
+		SnapshotInfo: &datapb.SnapshotInfo{Id: 1, CollectionId: 100},
+		Collection:   &datapb.CollectionDescription{}, Segments: []*datapb.SegmentDescription{segment},
+	}
+	metadata, _, err := snapshotstorage.NewSnapshotWriter(cm).SaveToRootWithSize(ctx, snapshot, root, datapb.SnapshotLayout_SnapshotLayoutReferenced)
+	require.NoError(t, err)
+	loaded, err := snapshotstorage.NewSnapshotReader(cm).ReadSnapshot(ctx, metadata, true)
+	require.NoError(t, err)
+	// Both ordinary V3 paths must succeed without directory listing or a second
+	// manifest read just for LOBs. All manifest reads and commits here are real.
+	defer mockey.Mock((*storage.LocalChunkManager).WalkWithPrefix).Return(merr.ErrServiceInternal).Build().UnPatch()
+	defer mockey.Mock(packed.GetManifestLobFiles).Return(nil, merr.ErrServiceInternal).Build().UnPatch()
+	var exportFiles []string
+	exportStore := &copySegmentExportStoreTarget{}
+	recordExport := func(_ context.Context, _, src, _, dst string) error {
+		if src != loaded.ManifestPaths[0] {
+			exportFiles = append(exportFiles, src)
+		}
+		return nil
+	}
+	defer mockey.Mock((*copySegmentExportStoreTarget).Copy).To(
+		func(ctx context.Context, req objectstore.CopyRequest) (int64, error) {
+			srcBucket := req.Source.Bucket
+			src := req.Source.Key
+			dstBucket := req.Destination.Bucket
+			dst := req.Destination.Key
+			return 0, recordExport(ctx, srcBucket, src, dstBucket, dst)
+		}).Build().UnPatch()
+	_, err = snapshotstorage.ExecuteSnapshotExport(ctx, &datapb.SnapshotExportCopyRequest{
+		TaskId: 1, SegmentEnd: 1,
+		SnapshotId: 1, CollectionId: 100, SnapshotMetadataPath: metadata, SourceStorageConfig: cfg,
+		TargetUri: path.Join(root, "export"),
+	}, cm, &snapshotstorage.ResolvedForeignStorage{ForeignCM: cm, ForeignStorageConfig: cfg, TargetStore: exportStore}, make(chan struct{}, 1), nil)
+	require.NoError(t, err)
+	manifestObject, err := packed.ManifestFilePath(manifest)
+	require.NoError(t, err)
+	expected := []string{manifestObject, data, delta, text, jsonFile, stats, bm25}
+	require.ElementsMatch(t, expected, exportFiles)
+	source := &datapb.CopySegmentSource{
+		CollectionId: 100, PartitionId: 10, SegmentId: 1, StorageVersion: storage.StorageV3,
+		ManifestPath: manifest, NumOfRows: 1,
+		DeltaBinlogs: segment.Deltalogs, StatsBinlogs: segment.Statslogs, Bm25Binlogs: segment.Bm25Statslogs,
+	}
+	target := &datapb.CopySegmentTarget{CollectionId: 200, PartitionId: 20, SegmentId: 2, TargetRootPath: root}
+	var restoreFiles []string
+	var copyMu sync.Mutex
+	targetStore := newCopySegmentStoreMock(t, func(ctx context.Context, _, src, _, dst string) error {
+		copyMu.Lock()
+		defer copyMu.Unlock()
+		restoreFiles = append(restoreFiles, src)
+		return cm.Copy(ctx, src, dst)
+	})
+	result, _, err := CopySegmentAndIndexFiles(ctx, make(chan struct{}, 2), cm, cfg, targetStore, "", "", source, target, nil)
+	require.NoError(t, err)
+	require.ElementsMatch(t, exportFiles, restoreFiles)
+	require.Equal(t, int64(1), result.GetImportedRows())
+	require.Len(t, result.GetDeltalogs()[0].GetBinlogs(), 2)
+	require.Empty(t, result.GetDeltalogs()[0].GetBinlogs()[1].GetLogPath())
+	targetInventory, err := packed.ReadManifestFiles(ctx, result.GetManifestPath(), cfg)
+	require.NoError(t, err)
+	for _, file := range append(append(targetInventory.ColumnFiles, targetInventory.DeltaFiles...), targetInventory.StatsFiles...) {
+		_, err := cm.Read(ctx, file)
+		require.NoError(t, err, file)
+	}
+	// Missing referenced objects remain in the inventory. Copy must fail rather
+	// than silently omitting the object as a directory listing would.
+	require.NoError(t, cm.Remove(ctx, data))
+	target.SegmentId = 3
+	result, _, err = CopySegmentAndIndexFiles(ctx, make(chan struct{}, 2), cm, cfg, targetStore, "", "", source, target, nil)
+	require.Error(t, err)
+	require.Nil(t, result)
+}
+
+func TestCopySegmentAndIndexFiles_DrainsAndTracksLateSuccess(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	started, canceled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	targetStore := newCopySegmentStoreMock(t, func(ctx context.Context, _, src, _, _ string) error {
+		if strings.HasSuffix(src, "/10002") {
+			<-started
+			return merr.ErrIoTooManyRequests
+		}
+		close(started)
+		<-ctx.Done()
+		close(canceled)
+		<-release
+		// The provider confirmed the write even though another file canceled the plan.
+		return nil
+	})
+	source := &datapb.CopySegmentSource{
+		CollectionId: 111, PartitionId: 222, SegmentId: 333,
+		InsertBinlogs: []*datapb.FieldBinlog{{FieldID: 1, Binlogs: []*datapb.Binlog{
+			{LogPath: "files/insert_log/111/222/333/1/10001"}, {LogPath: "files/insert_log/111/222/333/1/10002"},
+		}}},
+	}
+	target := &datapb.CopySegmentTarget{CollectionId: 444, PartitionId: 555, SegmentId: 666, TargetRootPath: "files"}
+	permits := make(chan struct{}, 2)
+	type outcome struct {
+		result *datapb.CopySegmentResult
+		files  []string
+		err    error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		result, files, err := CopySegmentAndIndexFiles(ctx, permits, &struct{ storage.ChunkManager }{}, nil, targetStore, "source", "target", source, target, nil)
+		done <- outcome{result, files, err}
+	}()
+	select {
+	case <-canceled:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	select {
+	case <-done:
+		t.Error("returned before the active copy exited")
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(release)
+	got := <-done
+	require.ErrorIs(t, got.err, merr.ErrIoTooManyRequests)
+	require.Nil(t, got.result)
+	require.Equal(t, []string{"files/insert_log/444/555/666/1/10001"}, got.files)
+	require.Empty(t, permits)
+}
+
+func TestCopySegmentTask_SharedLOB(t *testing.T) {
+	paramtable.Init()
+	ctx := context.Background()
+	root := t.TempDir()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(root))
+	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: root}
+	lob := path.Join(root, "insert_log/100/10/lobs/shared.bin")
+	require.NoError(t, cm.Write(ctx, lob, []byte("shared text")))
+	req := &datapb.CopySegmentRequest{JobID: 1, TaskID: 1, StorageConfig: cfg}
+	inventory := make(map[string]*snapshotformat.NativeManifestFiles)
+	for id := int64(1); id <= 2; id++ {
+		base := path.Join(root, fmt.Sprintf("insert_log/100/10/%d", id))
+		data := path.Join(base, "_data/1.parquet")
+		require.NoError(t, cm.Write(ctx, data, []byte("data")))
+		manifest, err := packed.CommitManifestUpdates(base, 0, cfg, &packed.ManifestUpdates{ColumnGroups: []packed.ColumnGroupEntry{{Columns: []string{"100"}, Format: "parquet", Files: []packed.ColumnGroupFileEntry{{Path: data, EndIndex: 1}}}}})
+		require.NoError(t, err)
+		files, err := packed.ReadManifestFiles(ctx, manifest, cfg)
+		require.NoError(t, err)
+		files.LobFiles = []packed.LobFileInfo{{Path: lob}}
+		inventory[manifest] = files
+		req.Sources = append(req.Sources, &datapb.CopySegmentSource{CollectionId: 100, PartitionId: 10, SegmentId: id, StorageVersion: storage.StorageV3, ManifestPath: manifest, NumOfRows: 1})
+		req.Targets = append(req.Targets, &datapb.CopySegmentTarget{CollectionId: 200, PartitionId: 20, SegmentId: id + 10, TargetRootPath: root})
+	}
+	var prepared atomic.Int64
+	defer mockey.Mock(packed.ReadManifestFiles).To(func(_ context.Context, manifest string, _ *indexpb.StorageConfig) (*snapshotformat.NativeManifestFiles, error) {
+		prepared.Add(1)
+		return inventory[manifest], nil
+	}).Build().UnPatch()
+	var lobCopies atomic.Int64
+	targetStore := newCopySegmentStoreMock(t, func(ctx context.Context, _, src, _, dst string) error {
+		assert.GreaterOrEqual(t, prepared.Load(), int64(1))
+		if src == lob {
+			lobCopies.Add(1)
+		}
+		return cm.Copy(ctx, src, dst)
+	})
+	manager := NewTaskManager()
+	task := NewCopySegmentTask(ctx, make(chan struct{}, 4), req, manager, cm, cm, cfg, targetStore, "", "", taskcommon.Resource{}).(*CopySegmentTask)
+	defer task.cancel()
+	manager.Add(task)
+	require.NoError(t, conc.BlockOnAll(task.Execute()...))
+	latest := manager.Get(1).(*CopySegmentTask)
+	require.NotEqual(t, datapb.ImportTaskStateV2_Failed, latest.GetState(), latest.GetReason())
+	for _, result := range latest.segmentResults {
+		require.EqualValues(t, 1, result.GetImportedRows())
+	}
+	require.EqualValues(t, 2, lobCopies.Load(), "shared LOB copies are idempotent across segment workers")
+	require.Len(t, latest.segmentResults, 2)
+	bytes, err := cm.Read(ctx, path.Join(root, "insert_log/200/20/lobs/shared.bin"))
+	require.NoError(t, err)
+	require.Equal(t, "shared text", string(bytes))
+	var removed []string
+	defer mockey.Mock((*storage.LocalChunkManager).MultiRemove).To(func(_ context.Context, paths []string) error { removed = paths; return nil }).Build().UnPatch()
+	latest.CleanupCopiedFiles()
+	// Other tasks may reference this partition-level LOB. Clean up only the
+	// two segments' private data and manifest objects; LOB GC owns the shared file.
+	require.Len(t, removed, 4)
+	require.NotContains(t, removed, path.Join(root, "insert_log/200/20/lobs/shared.bin"))
+}
+
+// Exercise the real segment pipeline: an invalid native reference prevents
+// writes for that segment. Valid peers may already have copied files, which
+// must remain tracked for cleanup after all workers drain.
+func TestCopySegmentTask_NativeReferenceValidationBeforeWrites(t *testing.T) {
+	for _, kind := range []string{"valid", "valid lob", "bucket root", "column", "delta", "stats", "lob", "bucket alias", "endpoint", "scheme", "credentials", "entry", "read failure", "external read failure", "empty entry", "malformed entry", "empty base", "missing manifest"} {
+		t.Run(kind, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			req := copyBatchRequestForTest()
+			for _, source := range req.Sources {
+				source.StorageVersion = storage.StorageV3
+				source.NumOfRows = 1
+				source.SourceRootPath = "s3://source/bundle/files"
+				source.ManifestPath = packed.MarshalManifestPath(fmt.Sprintf("bundle/files/insert_log/100/10/%d", source.SegmentId), 1)
+			}
+			if kind == "bucket root" {
+				for _, source := range req.Sources {
+					source.SourceRootPath = "s3://source"
+				}
+			}
+			if kind == "entry" {
+				req.Sources[1].ManifestPath = packed.MarshalManifestPath("outside/insert_log/100/10/444", 1)
+			}
+			switch kind {
+			case "external read failure":
+				req.Sources[1].IsExternalCollection = true
+			case "empty entry":
+				req.Sources[1].ManifestPath = ""
+			case "malformed entry":
+				req.Sources[1].ManifestPath = "invalid-json-not-a-manifest"
+			case "empty base":
+				req.Sources[1].ManifestPath = packed.MarshalManifestPath("", 1)
+			}
+			var reads, copies, commits, invalidCopies, invalidCommits atomic.Int64
+			defer mockey.Mock(packed.ReadManifestFiles).To(func(_ context.Context, manifest string, _ *indexpb.StorageConfig) (*snapshotformat.NativeManifestFiles, error) {
+				reads.Add(1)
+				base, _, err := packed.UnmarshalManifestPath(manifest)
+				if err != nil {
+					return nil, err
+				}
+				files := &snapshotformat.NativeManifestFiles{ManifestFile: base + "/_manifest/manifest-1", ColumnFiles: []string{base + "/_data/1.parquet"}}
+				if strings.HasSuffix(base, "/444") {
+					switch kind {
+					case "valid lob":
+						files.LobFiles = []packed.LobFileInfo{{Path: "bundle/files/insert_log/100/10/lobs/1/_data/a"}}
+					case "column":
+						files.ColumnFiles = []string{"outside/insert_log/100/10/444/_data/1.parquet"}
+					case "delta":
+						files.DeltaFiles = []string{"outside/insert_log/100/10/444/_delta/1"}
+					case "stats":
+						files.StatsFiles = []string{"outside/insert_log/100/10/444/_stats/text_index.1/a"}
+					case "lob":
+						files.LobFiles = []packed.LobFileInfo{{Path: "outside/lob/100/10/1"}}
+					case "bucket alias":
+						files.ColumnFiles = append(files.ColumnFiles, "s3://other/"+files.ColumnFiles[0])
+					case "endpoint":
+						files.ColumnFiles = []string{"https://other.example/source/" + files.ColumnFiles[0]}
+					case "scheme":
+						files.ColumnFiles = []string{"gs://source/" + files.ColumnFiles[0]}
+					case "credentials":
+						files.ColumnFiles = []string{"s3://user:secret@source/" + files.ColumnFiles[0]}
+					case "read failure", "external read failure":
+						return nil, merr.ErrIoKeyNotFound
+					case "missing manifest":
+						files.ManifestFile = ""
+					}
+				}
+				return files, nil
+			}).Build().UnPatch()
+			defer mockey.Mock(completeSegmentCopy).To(func(_ context.Context, source *datapb.CopySegmentSource, target *datapb.CopySegmentTarget, _ *segmentCopyPlan) (*datapb.CopySegmentResult, error) {
+				commits.Add(1)
+				if source.SegmentId == 444 {
+					invalidCommits.Add(1)
+				}
+				return &datapb.CopySegmentResult{SegmentId: target.SegmentId}, nil
+			}).Build().UnPatch()
+			targetStore := newCopySegmentStoreMock(t, func(_ context.Context, _, source, _, _ string) error {
+				copies.Add(1)
+				if !strings.Contains(source, "/333/") {
+					invalidCopies.Add(1)
+				}
+				return nil
+			})
+			// A nil source manager also forbids falling back to directory listing.
+			manager := NewTaskManager()
+			task := NewCopySegmentTask(ctx, make(chan struct{}, 2), req, manager, nil, nil, nil, targetStore, "source", "target", taskcommon.Resource{})
+			manager.Add(task)
+			err := conc.BlockOnAll(task.Execute()...)
+			if kind == "valid" || kind == "valid lob" || kind == "bucket root" {
+				require.NoError(t, err)
+				require.EqualValues(t, 2, reads.Load(), "one native read per segment")
+				expected := int64(4)
+				if kind == "valid lob" {
+					expected++
+				}
+				require.Equal(t, expected, copies.Load())
+				require.EqualValues(t, 2, commits.Load())
+			} else {
+				require.Error(t, err)
+				require.Zero(t, invalidCopies.Load())
+				require.Zero(t, invalidCommits.Load())
+				latest := manager.Get(1).(*CopySegmentTask)
+				require.Equal(t, datapb.ImportTaskStateV2_Failed, latest.GetState())
+				require.Len(t, latest.copiedFiles, int(copies.Load()), "retain every confirmed peer write for cleanup")
+			}
+		})
+	}
+}
+
+func TestPrepareSegmentCopy_ExternalCollectionValidation(t *testing.T) {
+	for _, kind := range []string{"valid", "outside lob", "missing objects", "empty segment"} {
+		t.Run(kind, func(t *testing.T) {
+			source := &datapb.CopySegmentSource{
+				CollectionId: 100, PartitionId: 10, SegmentId: 1,
+				StorageVersion: storage.StorageV3, IsExternalCollection: true, NumOfRows: 1,
+				SourceRootPath: "s3://source/bundle/files", ManifestPath: packed.MarshalManifestPath("bundle/files/insert_log/100/10/1", 1),
+			}
+			target := &datapb.CopySegmentTarget{CollectionId: 200, PartitionId: 20, SegmentId: 2, TargetRootPath: "files"}
+			manifest, err := packed.ManifestFilePath(source.ManifestPath)
+			require.NoError(t, err)
+			paths := []string{manifest}
+			lobs := []packed.LobFileInfo{{Path: "bundle/files/insert_log/100/10/lobs/1/_data/a"}}
+			if kind == "outside lob" {
+				lobs[0].Path = "outside/insert_log/100/10/lobs/1/_data/a"
+			}
+			if kind == "missing objects" || kind == "empty segment" {
+				paths = nil
+				lobs = nil
+			}
+			if kind == "empty segment" {
+				source.NumOfRows = 0
+			}
+			inventory := manifestInventoryForTest(paths, nil)
+			inventory.LobFiles = lobs
+			defer mockey.Mock(packed.ReadManifestFiles).Return(inventory, nil).Build().UnPatch()
+
+			plan, err := prepareSegmentCopy(context.Background(), nil, nil, source, target)
+			switch kind {
+			case "valid":
+				require.NoError(t, err)
+				require.Len(t, plan.mappings, 2)
+			case "empty segment":
+				require.NoError(t, err)
+				require.Empty(t, plan.mappings)
+			default:
+				require.ErrorIs(t, err, merr.ErrDataIntegrity)
+				require.Empty(t, plan)
+			}
+		})
+	}
+}
+
+func TestCollectSegmentFilesExternalReferences(t *testing.T) {
+	for _, mode := range []string{"external", "ordinary", "invalid-uri", "missing-host", "credentials", "foreign-index", "foreign-manifest", "wrong-native-root", "invalid-owned-path"} {
+		t.Run(mode, func(t *testing.T) {
+			base := "files/insert_log/1/2/3"
+			native := &snapshotformat.NativeManifestFiles{
+				ManifestFile: "s3://source/" + base + "/_metadata/manifest-1.avro",
+				ColumnFiles:  []string{"s3://source/" + base + "/_data/a", base + "/_data/a", "s3://lake/table/data"},
+				DeltaFiles:   []string{"s3://lake/table/delete", base + "/_delta/d"},
+				StatsFiles:   []string{"s3://lake/table/stats", base + "/_stats/s"},
+				LobFiles:     []packed.LobFileInfo{{Path: "s3://lake/lob"}, {Path: "files/insert_log/1/2/lobs/100/_data/l"}},
+			}
+			source := &datapb.CopySegmentSource{
+				StorageVersion: storage.StorageV3, SegmentId: 3, NumOfRows: 1,
+				IsExternalCollection: mode != "ordinary", SourceRootPath: "s3://source/files",
+				ManifestPath: packed.MarshalManifestPath(base, 1),
+				IndexFiles:   []*indexpb.IndexFilePathInfo{{IndexFilePaths: []string{"s3://source/files/index_files/i"}}},
+			}
+			switch mode {
+			case "invalid-uri":
+				native.ColumnFiles[0] = "s3://%zz/path"
+			case "missing-host":
+				native.ColumnFiles[0] = "s3:///path"
+			case "credentials":
+				native.ColumnFiles[0] = "s3://user:password@lake/path"
+			case "foreign-index":
+				source.IndexFiles[0].IndexFilePaths[0] = "s3://lake/files/index_files/i"
+			case "foreign-manifest":
+				native.ManifestFile = "s3://lake/" + base + "/_metadata/manifest-1.avro"
+			case "wrong-native-root":
+				native.StatsFiles[1] = "outside/stats"
+			case "invalid-owned-path":
+				source.SourceRootPath = ""
+				native.StatsFiles[1] = "files/../escape"
+			}
+			before := append([]string(nil), native.ColumnFiles...)
+			calls := 0
+			defer mockey.Mock(packed.ReadManifestFiles).To(func(context.Context, string, *indexpb.StorageConfig) (*snapshotformat.NativeManifestFiles, error) {
+				calls++
+				return native, nil
+			}).Build().UnPatch()
+			files, err := collectSegmentFiles(context.Background(), nil, &indexpb.StorageConfig{BucketName: "source"}, source)
+			require.Equal(t, 1, calls)
+			require.Equal(t, before, native.ColumnFiles)
+			if mode != "external" {
+				require.Error(t, err)
+				require.Nil(t, files)
+				return
+			}
+			require.NoError(t, err)
+			require.ElementsMatch(t, []string{native.ManifestFile, base + "/_data/a", base + "/_delta/d", base + "/_stats/s"}, files.InsertBinlogs)
+			require.Equal(t, []string{"files/insert_log/1/2/lobs/100/_data/l"}, files.LobFiles)
+			require.Equal(t, []string{"s3://source/files/index_files/i"}, files.VectorScalarIndex)
+		})
+	}
+}
+
+func TestCopySegmentExternalPinnedManifest(t *testing.T) {
+	paramtable.Init()
+	ctx := context.Background()
+	root := t.TempDir()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(root))
+	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: root}
+	base := path.Join(root, "insert_log/100/10/1")
+	owned := path.Join(base, "_stats/text_index.100/data")
+	orphan := path.Join(base, "_stats/unreferenced")
+	require.NoError(t, cm.Write(ctx, owned, []byte("owned-stats")))
+	require.NoError(t, cm.Write(ctx, orphan, []byte("not-in-snapshot")))
+	externalData, externalDelta, externalStats := "s3://lake/table/data", "s3://lake/table/delete", "s3://lake/table/bloom"
+	manifest, err := packed.CommitManifestUpdates(base, 0, cfg, &packed.ManifestUpdates{
+		ColumnGroups: []packed.ColumnGroupEntry{{Columns: []string{"100"}, Format: "parquet", Files: []packed.ColumnGroupFileEntry{{Path: externalData, EndIndex: 1}}}},
+		DeltaLogs:    []packed.DeltaLogEntry{{Path: externalDelta, NumEntries: 1}},
+		Stats:        []packed.StatEntry{{Key: "text_index.100", Files: []string{owned}}, {Key: "pk.100", Files: []string{externalStats}}},
+	})
+	require.NoError(t, err)
+	original, err := packed.ReadManifestFiles(ctx, manifest, cfg)
+	require.NoError(t, err)
+	originalBytes, err := cm.Read(ctx, original.ManifestFile)
+	require.NoError(t, err)
+	_, revision, err := packed.UnmarshalManifestPath(manifest)
+	require.NoError(t, err)
+	_, err = packed.CommitManifestUpdates(base, revision, cfg, &packed.ManifestUpdates{Stats: []packed.StatEntry{{Key: "text_index.100", Files: []string{orphan}}}})
+	require.NoError(t, err)
+	defer mockey.Mock((*storage.LocalChunkManager).WalkWithPrefix).Return(merr.ErrServiceInternal).Build().UnPatch()
+	targetStore := newCopySegmentStoreMock(t, func(ctx context.Context, _, src, _, dst string) error {
+		data, err := cm.Read(ctx, src)
+		if err != nil {
+			return err
+		}
+		return cm.Write(ctx, dst, data)
+	})
+	source := &datapb.CopySegmentSource{
+		CollectionId: 100, PartitionId: 10, SegmentId: 1,
+		StorageVersion: storage.StorageV3, ManifestPath: manifest, IsExternalCollection: true, NumOfRows: 1,
+		InsertBinlogs: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{EntriesNum: 1}}}},
+	}
+	target := &datapb.CopySegmentTarget{CollectionId: 200, PartitionId: 20, SegmentId: 2, TargetRootPath: root}
+	result, copied, err := CopySegmentAndIndexFiles(ctx, make(chan struct{}, 2), cm, cfg, targetStore, "", "", source, target, nil)
+	require.NoError(t, err)
+	restored, err := packed.ReadManifestFiles(ctx, result.ManifestPath, cfg)
+	require.NoError(t, err)
+	targetBytes, err := cm.Read(ctx, restored.ManifestFile)
+	require.NoError(t, err)
+	require.Equal(t, originalBytes, targetBytes)
+	require.Equal(t, []string{externalData}, restored.ColumnFiles)
+	require.Equal(t, []string{externalDelta}, restored.DeltaFiles)
+	targetStat := path.Join(root, "insert_log/200/20/2/_stats/text_index.100/data")
+	require.ElementsMatch(t, []string{externalStats, targetStat}, restored.StatsFiles)
+	require.ElementsMatch(t, []string{restored.ManifestFile, targetStat}, copied)
+	content, err := cm.Read(ctx, targetStat)
+	require.NoError(t, err)
+	require.Equal(t, "owned-stats", string(content))
 }

@@ -100,9 +100,10 @@ func TestResolveIndexBuildReadWindowBytes(t *testing.T) {
 	ioKey := pt.CommonCfg.ArrowIOThreadPoolCoefficient.Key
 	ioMaxKey := pt.CommonCfg.ArrowIOThreadPoolMaxCapacity.Key
 
-	ioThreads := arrowIOThreadsForReadWindow(pt)
-	autoDefaultRange := min(ioThreads*2*arrowDefaultRangeSizeLimitBytes, int64(maxIndexBuildReadWindowBytes))
-	autoConfiguredRange := min(ioThreads*2*(8<<20), int64(maxIndexBuildReadWindowBytes))
+	ioThreads, err := resolveArrowIOThreadPoolCapacity(pt)
+	require.NoError(t, err)
+	autoDefaultRange := min(int64(ioThreads)*2*arrowDefaultRangeSizeLimitBytes, int64(maxIndexBuildReadWindowBytes))
+	autoConfiguredRange := min(int64(ioThreads)*2*(8<<20), int64(maxIndexBuildReadWindowBytes))
 
 	for _, tc := range []struct {
 		name, role, value, rangeSize string
@@ -151,7 +152,7 @@ func TestResolveIndexBuildReadWindowBytes(t *testing.T) {
 		defer pt.Reset(ioKey)
 		got, err := ResolveIndexBuildReadWindowBytes(pt)
 		require.NoError(t, err)
-		assert.Equal(t, int64(arrowDefaultIOThreadPoolCapacity)*2*arrowDefaultRangeSizeLimitBytes, got)
+		assert.Equal(t, int64(defaultArrowIOThreadPoolCapacity)*2*arrowDefaultRangeSizeLimitBytes, got)
 	})
 
 	t.Run("auto follows a capped IO pool of the passed table", func(t *testing.T) {
@@ -227,13 +228,15 @@ func TestInitLoonReaderConfigAutoWindowOnDataNode(t *testing.T) {
 	})
 	window, err := ResolveIndexBuildReadWindowBytes(pt)
 	require.NoError(t, err)
-	assert.Equal(t, min(arrowIOThreadsForReadWindow(pt)*2*(16<<20), int64(maxIndexBuildReadWindowBytes)), window)
+	ioThreads, err := resolveArrowIOThreadPoolCapacity(pt)
+	require.NoError(t, err)
+	assert.Equal(t, min(int64(ioThreads)*2*(16<<20), int64(maxIndexBuildReadWindowBytes)), window)
 	assert.LessOrEqual(t, EffectiveLoonReaderThreadPoolSize(), int32(1))
 }
 
 // TestLoonReaderAutoWindowWatchersSkipExplicitWindow pins that a change of
-// the arrow read range size or IO pool size only reconfigures the loon reader
-// while the window is automatic: an explicit window does not depend on them.
+// the Arrow read range size only reconfigures the loon reader while the
+// window is automatic.
 func TestLoonReaderAutoWindowWatchersSkipExplicitWindow(t *testing.T) {
 	paramtable.Init()
 	pt := newIsolatedParams()
@@ -247,23 +250,14 @@ func TestLoonReaderAutoWindowWatchersSkipExplicitWindow(t *testing.T) {
 	require.NoError(t, pt.Save(pt.CommonCfg.IndexBuildReadWindowBytes.Key, "536870912"))
 	RegisterLoonReaderConfigWatchers(pt, "test")
 
-	changes := []struct{ key, value string }{
-		{pt.CommonCfg.ArrowReaderRangeSizeLimitBytes.Key, "16777216"},
-		{pt.CommonCfg.ArrowIOThreadPoolCoefficient.Key, "2"},
-		{pt.CommonCfg.ArrowIOThreadPoolMaxCapacity.Key, "4"},
-	}
-	calls = 0
-	for _, c := range changes {
-		require.NoError(t, pt.Save(c.key, c.value))
-	}
-	assert.Equal(t, 0, calls, "an explicit window must not be reconfigured on a range or IO pool size change")
+	rangeKey := pt.CommonCfg.ArrowReaderRangeSizeLimitBytes.Key
+	require.NoError(t, pt.Save(rangeKey, "16777216"))
+	assert.Zero(t, calls, "an explicit window must not be reconfigured on a range size change")
 
 	require.NoError(t, pt.Save(pt.CommonCfg.IndexBuildReadWindowBytes.Key, "-1"))
 	calls = 0
-	for _, c := range changes {
-		require.NoError(t, pt.Reset(c.key))
-	}
-	assert.Equal(t, len(changes), calls, "an automatic window is re-resolved on a range or IO pool size change")
+	require.NoError(t, pt.Reset(rangeKey))
+	assert.Equal(t, 1, calls, "an automatic window is re-resolved on a range size change")
 }
 
 // TestLoonReaderWatcherReportsSurvivingPool covers the warning for a disable

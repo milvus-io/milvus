@@ -156,7 +156,7 @@ BitmapIndex<T>::BuildWithFieldData(
         return;
     }
 
-    int total_num_rows = 0;
+    size_t total_num_rows = 0;
     for (auto& field_data : field_datas) {
         total_num_rows += field_data->get_num_rows();
     }
@@ -230,6 +230,7 @@ BitmapIndex<T>::BuildArrayFieldNested(
             auto* array =
                 reinterpret_cast<const milvus::Array*>(data->RawValue(i));
             auto length = array->length();
+            CheckNestedIndexElementCount(offset + length, "BitmapIndex");
             for (size_t j = 0; j < length; ++j) {
                 auto val = array->get_data_unchecked<T>(j);
                 data_[val].add(offset++);
@@ -248,7 +249,7 @@ BitmapIndex<T>::BuildArrayFieldNested(
 template <typename T>
 size_t
 BitmapIndex<T>::GetIndexDataSize() {
-    auto index_data_size = 0;
+    size_t index_data_size = 0;
     for (auto& pair : data_) {
         index_data_size += pair.second.getSizeInBytes() + sizeof(T);
     }
@@ -258,7 +259,7 @@ BitmapIndex<T>::GetIndexDataSize() {
 template <>
 size_t
 BitmapIndex<std::string>::GetIndexDataSize() {
-    auto index_data_size = 0;
+    size_t index_data_size = 0;
     for (auto& pair : data_) {
         index_data_size +=
             pair.second.getSizeInBytes() + pair.first.size() + sizeof(size_t);
@@ -416,18 +417,16 @@ BitmapIndex<T>::DeserializeIndexMeta(const uint8_t* data_ptr,
         auto j = nlohmann::json::parse(meta_str);
         auto index_length = j[BITMAP_INDEX_LENGTH].get<size_t>();
         auto index_num_rows = j[BITMAP_INDEX_NUM_ROWS].get<size_t>();
-        if (j.contains(BITMAP_INDEX_IS_NESTED)) {
-            is_nested_index_ = j[BITMAP_INDEX_IS_NESTED].get<bool>();
-        }
+        is_nested_index_ = j.contains(BITMAP_INDEX_IS_NESTED) &&
+                           j[BITMAP_INDEX_IS_NESTED].get<bool>();
         return std::make_pair(index_length, index_num_rows);
     } catch (const nlohmann::json::parse_error&) {
         // Fall back to YAML for backward compatibility with V2
         YAML::Node node = YAML::Load(meta_str);
         auto index_length = node[BITMAP_INDEX_LENGTH].as<size_t>();
         auto index_num_rows = node[BITMAP_INDEX_NUM_ROWS].as<size_t>();
-        if (node[BITMAP_INDEX_IS_NESTED]) {
-            is_nested_index_ = node[BITMAP_INDEX_IS_NESTED].as<bool>();
-        }
+        is_nested_index_ = node[BITMAP_INDEX_IS_NESTED] &&
+                           node[BITMAP_INDEX_IS_NESTED].as<bool>();
         return std::make_pair(index_length, index_num_rows);
     }
 }
@@ -495,7 +494,7 @@ BitmapIndex<T>::BuildOffsetCache() {
             bitsets_offsets_cache_.resize(total_num_rows_);
             for (auto it = bitsets_.begin(); it != bitsets_.end(); it++) {
                 const auto& bits = it->second;
-                for (int i = 0; i < bits.size(); i++) {
+                for (size_t i = 0; i < bits.size(); i++) {
                     if (bits[i]) {
                         bitsets_offsets_cache_[i] = it;
                     }
@@ -573,8 +572,8 @@ BitmapIndex<T>::MMapIndexData(const std::string& file_name,
     std::filesystem::create_directories(
         std::filesystem::path(file_name).parent_path());
 
-    auto file_offset = 0;
-    std::map<T, std::pair<int32_t, int32_t>> bitmaps;
+    size_t file_offset = 0;
+    std::map<T, std::pair<size_t, size_t>> bitmaps;
     {
         auto file_writer = storage::FileWriter(
             file_name, storage::io::GetPriorityFromLoadPriority(priority));
@@ -591,7 +590,7 @@ BitmapIndex<T>::MMapIndexData(const std::string& file_name,
             }
 
             // convert roaring vaule to frozen mode
-            int32_t frozen_size = value.getFrozenSizeInBytes();
+            size_t frozen_size = value.getFrozenSizeInBytes();
             auto aligned_size = ((frozen_size + BITMAP_INDEX_ALIGNMENT - 1) /
                                  BITMAP_INDEX_ALIGNMENT) *
                                 BITMAP_INDEX_ALIGNMENT;
@@ -1441,8 +1440,7 @@ BitmapIndex<T>::LoadEntries(storage::IndexEntryReader& reader,
     // V3 format: meta is in __meta__ entry
     auto index_length = reader.GetMeta<size_t>(BITMAP_INDEX_LENGTH);
     total_num_rows_ = reader.GetMeta<size_t>(BITMAP_INDEX_NUM_ROWS);
-    is_nested_index_ =
-        reader.GetMeta<bool>(BITMAP_INDEX_IS_NESTED_META, is_nested_index_);
+    is_nested_index_ = reader.GetMeta<bool>(BITMAP_INDEX_IS_NESTED_META, false);
     valid_bitset_ =
         TargetBitmap(total_num_rows_, is_nested_index_ || !schema_.nullable());
     bool rebuild_validity_from_postings =

@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-if(MILVUS_GPU_VERSION STREQUAL "ON")
+if(WITH_GPU AND NOT INDEX_ENGINE STREQUAL "cardinal")
     project(core CXX C CUDA)
 else()
     project(core CXX C)
@@ -72,7 +72,7 @@ set(CONAN_TARGETS
     abseil::abseil
     mongo::bson_shared
     simde::simde
-    milvus-common::milvus-common
+    milvus-common
     LibLZMA::LibLZMA
     RdKafka::rdkafka++
     googleapis::googleapis

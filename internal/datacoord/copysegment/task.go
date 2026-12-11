@@ -36,6 +36,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/datacoord/task"
+	"github.com/milvus-io/milvus/internal/datacoord/taskresource"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -250,6 +251,11 @@ func (t *Task) GetTaskState() taskcommon.State {
 	return taskcommon.FromCopySegmentState(t.GetState())
 }
 
+// GetTaskResource: copy tasks stream objects and hold little of them.
+func (t *Task) GetTaskResource() taskcommon.Resource {
+	return taskresource.CopySegment()
+}
+
 // GetTaskSlot returns the number of task slots this task consumes.
 //
 // Used for resource quota enforcement across different task types.
@@ -297,7 +303,7 @@ func (t *Task) GetTaskVersion() int64 {
 // - Snapshot data contains full binlog paths needed for copy
 // - The first task for a job reads it from storage to populate CopySegmentRequest
 // - Tasks in the same job share a cache to avoid redundant remote reads
-func (t *Task) CreateTaskOnWorker(nodeID int64, cluster session.Cluster) {
+func (t *Task) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resource taskcommon.Resource) {
 	ctx := t.Ctx
 	mlog.Info(ctx, "processing pending copy segment task...", WrapCopySegmentTaskLog(t)...)
 	job := t.CopyMeta.GetJob(ctx, t.GetJobId())
@@ -310,7 +316,7 @@ func (t *Task) CreateTaskOnWorker(nodeID int64, cluster session.Cluster) {
 		}
 		return
 	}
-	err = cluster.CreateCopySegment(nodeID, req, t.GetCollectionId(), job.GetExternal())
+	err = cluster.CreateCopySegment(nodeID, req, t.GetCollectionId(), job.GetExternal(), resource)
 	if err != nil {
 		mlog.Warn(ctx, "failed to create copy segment task on datanode",
 			WrapCopySegmentTaskLog(t, mlog.FieldNodeID(nodeID), mlog.Err(err))...)
@@ -480,6 +486,24 @@ func (t *Task) QueryTaskOnWorker(cluster session.Cluster) {
 		return
 	}
 
+	// Startup's asynchronous schema reload can exhaust its retries. Resolve a
+	// cold candidate's collection here; a failed lookup leaves the completed
+	// worker result and task state intact so the next poll can retry it.
+	if t.Meta != nil && t.IndexMeta != nil && !t.IndexMeta.JSONFlatSchemaReady(t.GetCollectionId()) {
+		ctx := t.Ctx
+		if ctx == nil {
+			ctx = context.TODO()
+		}
+		if err := t.Meta.ReloadCollectionFromRootcoord(ctx, t.Meta.Broker, t.GetCollectionId()); err != nil {
+			mlog.Warn(ctx, "failed to resolve collection schema before syncing copied indexes, will retry", WrapCopySegmentTaskLog(t, mlog.Err(err))...)
+			return
+		}
+		if !t.IndexMeta.JSONFlatSchemaReady(t.GetCollectionId()) {
+			mlog.Info(ctx, "collection schema is not ready for copied indexes, will retry", WrapCopySegmentTaskLog(t)...)
+			return
+		}
+	}
+
 	// Sync task state and binlog info
 	err = SyncCopySegmentTask(t, resp, t.CopyMeta, t.Meta, t.IndexMeta)
 	if err != nil {
@@ -569,6 +593,11 @@ func WrapCopySegmentTaskLog(task CopySegmentTask, fields ...mlog.Field) []mlog.F
 func AssembleCopySegmentRequest(task CopySegmentTask, job CopySegmentJob) (*datapb.CopySegmentRequest, error) {
 	t := task.(*Task)
 	ctx := t.Ctx
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	if job == nil {
 		return nil, merr.WrapErrServiceInternalMsg(
 			"copy segment job %d not found while assembling task %d",
@@ -640,6 +669,8 @@ func AssembleCopySegmentRequest(task CopySegmentTask, job CopySegmentJob) (*data
 			return nil, err
 		}
 	}
+
+	snapshotData = snapshotstorage.WithoutJSONFlatIndexFiles(snapshotData)
 
 	// Build source segment map for quick lookup
 	sourceSegmentMap := make(map[int64]*datapb.SegmentDescription)
@@ -953,7 +984,7 @@ func syncVectorScalarIndexes(ctx context.Context, result *datapb.CopySegmentResu
 	// so that segmentIndexes entries match the index definitions in indexes map.
 	// Using indexName (instead of fieldID) as key because a single JSON field can have
 	// multiple indexes on different paths, and indexName is preserved during RestoreIndexes.
-	targetIndexes := indexMeta.GetIndexesForCollection(task.GetCollectionId(), "")
+	targetIndexes := indexMeta.GetPhysicalIndexesForCollection(task.GetCollectionId())
 	indexNameToTargetID := make(map[string]int64, len(targetIndexes))
 	for _, idx := range targetIndexes {
 		indexNameToTargetID[idx.IndexName] = idx.IndexID
@@ -1006,6 +1037,7 @@ func syncVectorScalarIndexes(ctx context.Context, result *datapb.CopySegmentResu
 			IndexVersion:              indexInfo.GetVersion(),
 			CurrentIndexVersion:       indexInfo.GetCurrentIndexVersion(),
 			CurrentScalarIndexVersion: indexInfo.GetCurrentScalarIndexVersion(),
+			EncryptionState:           indexInfo.GetEncryptionState(),
 			CreatedUTCTime:            uint64(now),
 			FinishedUTCTime:           uint64(now),
 			NumRows:                   numRows,

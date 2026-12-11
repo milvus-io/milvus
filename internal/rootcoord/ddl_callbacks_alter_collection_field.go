@@ -60,8 +60,7 @@ func validateAlterCollectionFieldAnalyzerMutation(schema *schemapb.CollectionSch
 	if !typeutil.IsStringType(field.GetDataType()) {
 		return merr.WrapErrParameterInvalidMsg("can not alter analyzer params for non-string field %s", fieldName)
 	}
-	fieldHelper := typeutil.CreateFieldSchemaHelper(field)
-	if fieldHelper.EnableMatch() ||
+	if typeutil.IsTextMatchEnabled(field) ||
 		typeutil.IsBm25FunctionInputField(schema, field) ||
 		typeutil.IsMinHashFunctionInputField(schema, field) {
 		return merr.WrapErrParameterInvalidMsg(
@@ -137,7 +136,7 @@ func (c *Core) broadcastAlterCollectionV2ForAlterCollectionField(ctx context.Con
 		propertyKeys = append(propertyKeys, prop.GetKey())
 	}
 	propertyKeys = append(propertyKeys, req.GetDeleteKeys()...)
-	if err := schemautil.RejectStructSubFieldOriginMarkerKeys(req.GetFieldName(), propertyKeys...); err != nil {
+	if err := schemautil.RejectInternalFieldTypeParamKeys(req.GetFieldName(), propertyKeys...); err != nil {
 		return err
 	}
 	// Check struct targets before the no-change shortcut below, so a rejected

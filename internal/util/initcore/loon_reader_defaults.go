@@ -35,11 +35,6 @@ const loonReaderAuto = -1
 // range_size_limit, used when common.arrow.reader.rangeSizeLimitBytes is 0.
 const arrowDefaultRangeSizeLimitBytes = 32 << 20
 
-// arrowDefaultIOThreadPoolCapacity is arrow's built-in IO pool size
-// (kDefaultNumIoThreads), which the pool keeps when
-// common.arrow.ioThreadPoolCoefficient is 0.
-const arrowDefaultIOThreadPoolCapacity = 8
-
 // autoIndexBuildReadWindowRangesPerIOThread is how many coalesced read
 // ranges one automatically sized read window holds per arrow IO thread. One
 // round feeds every IO thread one range; the second one keeps them busy while
@@ -90,11 +85,15 @@ func ResolveIndexBuildReadWindowBytes(params *paramtable.ComponentParam) (int64,
 		if !loonReaderAutoApplies() {
 			return 0, nil
 		}
+		ioThreads, err := resolveArrowIOThreadPoolCapacity(params)
+		if err != nil {
+			return 0, err
+		}
 		rangeSize := params.CommonCfg.ArrowReaderRangeSizeLimitBytes.GetAsInt64()
 		if rangeSize <= 0 {
 			rangeSize = arrowDefaultRangeSizeLimitBytes
 		}
-		return autoIndexBuildReadWindowBytes(arrowIOThreadsForReadWindow(params), rangeSize), nil
+		return autoIndexBuildReadWindowBytes(int64(ioThreads), rangeSize), nil
 	}
 	if window < 0 || window > maxIndexBuildReadWindowBytes {
 		return 0, merr.WrapErrParameterInvalidMsg(
@@ -102,17 +101,6 @@ func ResolveIndexBuildReadWindowBytes(params *paramtable.ComponentParam) (int64,
 			params.CommonCfg.IndexBuildReadWindowBytes.Key, maxIndexBuildReadWindowBytes, window)
 	}
 	return window, nil
-}
-
-// arrowIOThreadsForReadWindow returns the arrow IO pool size the automatic
-// read window is sized for, resolved from params: the configured capacity, or
-// arrow's built-in default when the coefficient is 0 and the pool keeps
-// arrow's size.
-func arrowIOThreadsForReadWindow(params *paramtable.ComponentParam) int64 {
-	if threads := resolveArrowIOThreadPoolCapacity(params); threads > 0 {
-		return int64(threads)
-	}
-	return arrowDefaultIOThreadPoolCapacity
 }
 
 // autoIndexBuildReadWindowBytes sizes the window for ioThreads arrow IO

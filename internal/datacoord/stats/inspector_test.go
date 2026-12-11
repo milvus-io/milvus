@@ -38,6 +38,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -863,4 +864,20 @@ func (s *statsInspectorSuite) TestEnableBM25() {
 	// Test if BM25 is enabled
 	result := s.inspector.enableBM25()
 	s.False(result, "BM25 should be disabled by default")
+}
+
+func (s *statsInspectorSuite) TestStructTextStatsUseChildFieldID() {
+	child := &schemapb.FieldSchema{
+		FieldID: 303, Name: "reviews[body]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_VarChar,
+		TypeParams: []*commonpb.KeyValuePair{
+			{Key: common.EnableMatchKey, Value: "true"},
+			{Key: common.EnableAnalyzerKey, Value: "true"},
+			{Key: common.ArrayTextMatchKey, Value: "true"},
+			{Key: common.StructSubFieldAddedKey, Value: "true"},
+		},
+	}
+	schema := &schemapb.CollectionSchema{StructArrayFields: []*schemapb.StructArrayFieldSchema{
+		{Name: "reviews", FieldID: 302, Fields: []*schemapb.FieldSchema{child}},
+	}}
+	s.Equal([]int64{303}, statsTaskFieldIDs(schema, indexpb.StatsSubJob_TextIndexJob))
 }

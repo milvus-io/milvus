@@ -25,6 +25,8 @@
 #include <folly/ScopeGuard.h>
 #include <fmt/core.h>
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
+#include "storage/EntryStreamUtils.h"
 #include "storage/Util.h"
 #include "milvus-storage/common/extend_status.h"
 #include "common/Utils.h"
@@ -43,6 +45,7 @@
 #include <cstring>
 #include <exception>
 #include <functional>
+#include <future>
 #include <map>
 #include <memory>
 #include <numeric>
@@ -53,6 +56,7 @@
 #include <utility>
 #include <vector>
 #include "segcore/default_fs.h"
+#include "segcore/external_utils_c.h"
 
 #include "NamedType/named_type_impl.hpp"
 #include "cachinglayer/Manager.h"
@@ -65,6 +69,7 @@
 #include "common/Span.h"
 #include "common/SystemProperty.h"
 #include "common/Types.h"
+#include "common/VirtualPK.h"
 #include "common/protobuf_utils.h"
 #include "exec/QueryContext.h"
 #include "exec/Task.h"
@@ -76,12 +81,12 @@
 #include "index/Index.h"
 #include "index/IndexFactory.h"
 #include "index/IndexInfo.h"
-#include "index/JsonFlatIndex.h"
 #include "index/Meta.h"
 #include "index/ScalarIndex.h"
 #include "milvus-storage/common/config.h"
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/packed/writer.h"
+#include "milvus-storage/transaction/transaction.h"
 #include "mmap/ChunkedColumnGroup.h"
 #include "pb/plan.pb.h"
 #include "pb/schema.pb.h"
@@ -100,6 +105,7 @@
 #include "storage/FileManager.h"
 #include "storage/Types.h"
 #include "storage/loon_ffi/property_singleton.h"
+#include "storage/loon_ffi/util.h"
 #include "test_utils/Constants.h"
 #include "test_utils/DataGen.h"
 #include "test_utils/GenExprProto.h"
@@ -2189,6 +2195,100 @@ TEST_P(TestLazyManifest, LazyManifestPkTasksUseRegularLoad) {
     }
 }
 
+TEST_P(TestLazyManifest, LazyManifestReopenInvalidatesExpressionCache) {
+    LazyColumnGroupGuard lazy_group_guard(true);
+    const auto base_a = UniqueManifestTestPath("expr_cache_manifest_a");
+    const auto base_b = UniqueManifestTestPath("expr_cache_manifest_b");
+    auto fs = GetDefaultArrowFileSystem();
+    StorageV2TempDirGuard dir_a(fs, base_a);
+    StorageV2TempDirGuard dir_b(fs, base_b);
+    milvus::test::V3SegmentTestData data_a(
+        schema_,
+        1,
+        64,
+        128,
+        TestLocalPath,
+        base_a,
+        LazyManifestTestGroupPattern(schema_));
+    milvus::test::V3SegmentTestData data_b(
+        schema_,
+        2,
+        32,
+        128,
+        TestLocalPath,
+        base_b,
+        LazyManifestTestGroupPattern(schema_));
+    auto& cache = exec::ExprResCacheManager::Instance();
+    const auto cache_path = UniqueManifestTestPath("expr_cache_files");
+    auto cleanup = folly::makeGuard([&] {
+        cache.Clear();
+        exec::ExprResCacheManager::SetEnabled(false);
+        EXPECT_TRUE(cache.SetConfig(exec::CacheConfig{}));
+        boost::filesystem::remove_all(cache_path);
+    });
+    for (auto mode : {exec::CacheMode::Memory, exec::CacheMode::Disk}) {
+        exec::CacheConfig config;
+        config.mode = mode;
+        config.disk_base_path = cache_path;
+        config.disk_max_file_size = 1 << 20;
+        config.admission_threshold = 1;
+        config.mem_min_eval_duration_us = config.disk_min_eval_duration_us = 0;
+        ASSERT_TRUE(cache.SetConfig(config));
+        exec::ExprResCacheManager::SetEnabled(true);
+        auto segment = CreateV3ManifestSegment(data_a, 73999);
+        auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+        ASSERT_NE(sealed, nullptr);
+        proto::plan::GenericValue value;
+        value.set_int64_val(31);
+        auto predicate = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(fields.at("int64"), DataType::INT64),
+            proto::plan::OpType::GreaterThan,
+            value);
+        auto filter = std::make_shared<plan::FilterBitsNode>(
+            DEFAULT_PLANNODE_ID, predicate);
+        auto evaluate = [&] {
+            auto lease = sealed->AcquireReadLease(folly::CancellationToken());
+            auto context = std::make_shared<exec::QueryContext>(
+                "manifest-cache", sealed, 64, MAX_TIMESTAMP);
+            context->set_read_snapshot(sealed->CaptureReadSnapshot());
+            context->set_enable_expr_cache(true);
+            context->set_enable_sub_expr_cache_write(false);
+            auto fragment = plan::PlanFragment(filter);
+            auto result =
+                query::ExecPlanNodeVisitor::ExecuteTask(fragment, context);
+            auto column =
+                std::dynamic_pointer_cast<ColumnVector>(result->childrens()[0]);
+            return TargetBitmapView(column->GetRawData(), column->size())
+                .count();
+        };
+        // DataGen marks only even rows valid. Of values 0..63, only the
+        // 16 even values above 31 match, leaving 48 excluded rows.
+        ASSERT_EQ(evaluate(), 48);
+        ASSERT_EQ(cache.GetEntryCount(), 1);
+        ASSERT_EQ(evaluate(), 48);
+        auto generation =
+            sealed->CaptureReadSnapshot()->GetExprCacheGeneration();
+        OpContext context;
+        folly::CancellationSource source;
+        source.requestCancellation();
+        context.cancellation_token = source.getToken();
+        EXPECT_ANY_THROW(
+            sealed->Reopen(&context, MakeV3ManifestLoadInfo(data_b, 73999)));
+        EXPECT_EQ(sealed->CaptureReadSnapshot()->GetExprCacheGeneration(),
+                  generation);
+        EXPECT_EQ(cache.GetEntryCount(), 1);
+        EXPECT_EQ(evaluate(), 48);
+        OpContext active_context;
+        sealed->Reopen(&active_context, MakeV3ManifestLoadInfo(data_b, 73999));
+        EXPECT_NE(sealed->CaptureReadSnapshot()->GetExprCacheGeneration(),
+                  generation);
+        EXPECT_EQ(cache.GetEntryCount(), 0);
+        EXPECT_EQ(evaluate(), 64);
+        EXPECT_EQ(cache.GetEntryCount(), 1);
+        EXPECT_EQ(evaluate(), 64);
+    }
+}
+
 TEST_P(TestLazyManifest, LazyManifestReopenRebindsGeneration) {
     LazyColumnGroupGuard lazy_group_guard(true);
     auto warmup_policies =
@@ -2479,6 +2579,292 @@ TEST_P(TestLazyManifest, LazyManifestDisabledKeepsEagerColumnGroup) {
             fields.at("int64"))));
     EXPECT_FALSE(lazy_column->IsMaterialized());
     EXPECT_TRUE(lazy_column->IsLazy());
+}
+
+TEST_P(TestLazyManifest, EagerManifestSyncWarmupHonorsInFlightCancellation) {
+    LazyColumnGroupGuard lazy_group_guard(false);
+    auto warmup_policies =
+        milvus::cachinglayer::TieredStorageConfig::GetInstance()
+            .warmup_policies();
+    warmup_policies.scalarFieldCacheWarmupPolicy =
+        CacheWarmupPolicy::CacheWarmupPolicy_Sync;
+    warmup_policies.vectorFieldCacheWarmupPolicy =
+        CacheWarmupPolicy::CacheWarmupPolicy_Sync;
+    CacheWarmupPolicyGuard warmup_guard(warmup_policies);
+
+    const auto base_path = UniqueManifestTestPath(
+        std::string("eager_manifest_sync_warmup_cancel_") +
+        (GetParam() ? "varchar" : "int64"));
+    auto fs = milvus::segcore::GetDefaultArrowFileSystem();
+    StorageV2TempDirGuard dir_guard(fs, base_path);
+    milvus::test::V3SegmentTestData test_data(
+        schema_,
+        1,
+        32,
+        128,
+        TestLocalPath,
+        base_path,
+        LazyManifestTestGroupPattern(schema_));
+
+    auto load_info =
+        MakeV3ManifestLoadInfo(test_data, 3175 + (GetParam() ? 100 : 0));
+    auto seg = segcore::CreateSealedSegment(schema_,
+                                            nullptr,
+                                            load_info.segmentid(),
+                                            SegcoreConfig::default_config(),
+                                            false);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(seg.get());
+    ASSERT_NE(sealed, nullptr);
+    sealed->SetLoadInfo(std::move(load_info));
+
+    auto& budget =
+        milvus::storage::TransientMemoryBudget::GetLoadTransientBudget();
+    auto old_capacity = budget.CapacityBytes();
+    budget.SetCapacityBytes(1);
+    budget.Acquire(1);
+    bool budget_released = false;
+    auto release_budget = [&]() {
+        if (!budget_released) {
+            budget_released = true;
+            budget.Release(1);
+            budget.SetCapacityBytes(old_capacity);
+        }
+    };
+    auto budget_cleanup = folly::makeGuard([&]() { release_budget(); });
+
+    folly::CancellationSource source;
+    milvus::OpContext op_ctx(source.getToken());
+    auto load_future = std::async(std::launch::async, [&]() {
+        milvus::tracer::TraceContext trace_ctx;
+        sealed->Load(trace_ctx, &op_ctx);
+    });
+
+    // Wait until Load is blocked inside sync warmup's LoadCellBatchAsync.
+    ASSERT_EQ(load_future.wait_for(std::chrono::milliseconds(150)),
+              std::future_status::timeout);
+
+    source.requestCancellation();
+    auto status = load_future.wait_for(std::chrono::seconds(3));
+    if (status != std::future_status::ready) {
+        release_budget();
+        load_future.wait();
+        FAIL() << "Load remained blocked in sync warmup after cancellation";
+    }
+
+    try {
+        load_future.get();
+        FAIL() << "expected FollyCancel from Load";
+    } catch (const SegcoreError& err) {
+        EXPECT_EQ(err.get_error_code(), ErrorCode::FollyCancel);
+    }
+}
+
+class MilvusTableManifestLoadTest : public testing::Test {
+ protected:
+    static constexpr int64_t kSegmentId = 3193;
+    const FieldId number_{100};
+    const FieldId extra_{101};
+
+    SchemaPtr
+    TargetSchema() {
+        auto schema = std::make_shared<Schema>();
+        schema->AddField(FieldMeta(FieldName("number"),
+                                   number_,
+                                   DataType::INT64,
+                                   false,
+                                   std::nullopt,
+                                   "number"));
+        schema->AddField(FieldMeta(FieldName("extra"),
+                                   extra_,
+                                   DataType::VARCHAR,
+                                   64,
+                                   true,
+                                   std::nullopt,
+                                   "extra"));
+        const FieldId pk(102);
+        schema->AddField(FieldName(VIRTUAL_PK_FIELD_NAME),
+                         pk,
+                         DataType::INT64,
+                         false,
+                         std::nullopt);
+        schema->AddField(FieldName("RowID"),
+                         RowFieldID,
+                         DataType::INT64,
+                         false,
+                         std::nullopt);
+        schema->AddField(FieldName("Timestamp"),
+                         TimestampFieldID,
+                         DataType::INT64,
+                         false,
+                         std::nullopt);
+        schema->set_primary_field_id(pk);
+        schema->set_external_source("s3://test-bucket/snapshot");
+        schema->set_external_spec(R"({"format":"milvus-table"})");
+        return schema;
+    }
+
+    proto::segcore::SegmentLoadInfo
+    WriteManifest(const std::string& path, bool include_extra) {
+        auto source_schema = std::make_shared<Schema>();
+        source_schema->AddField(
+            FieldName("number"), number_, DataType::INT64, false, std::nullopt);
+        arrow::Int64Builder number;
+        EXPECT_TRUE(number.Append(42).ok());
+        std::vector<std::shared_ptr<arrow::Array>> columns{
+            number.Finish().ValueOrDie()};
+        if (include_extra) {
+            source_schema->AddField(FieldMeta(FieldName("extra"),
+                                              FieldId(110),
+                                              DataType::VARCHAR,
+                                              64,
+                                              true,
+                                              std::nullopt));
+            arrow::StringBuilder extra;
+            EXPECT_TRUE(extra.Append("refreshed").ok());
+            columns.push_back(extra.Finish().ValueOrDie());
+        }
+
+        const auto source_path = path + "/source";
+        const auto target_path = path + "/target";
+        auto batch = arrow::RecordBatch::Make(
+            source_schema->ConvertToLoonArrowSchema(), 1, std::move(columns));
+        const auto source_version = milvus::test::WriteRecordBatchesToV3(
+            source_schema,
+            source_path,
+            {batch},
+            include_extra ? "100|110" : "100");
+        auto properties =
+            storage::LoonFFIPropertiesSingleton::GetInstance().GetProperties();
+        auto source =
+            GetLoonManifest(nlohmann::json({{"base_path", source_path},
+                                            {"ver", source_version}})
+                                .dump(),
+                            properties);
+        auto groups = source->columnGroups();
+        for (auto& group : groups) {
+            group = std::make_shared<milvus_storage::api::ColumnGroup>(*group);
+            for (auto& file : group->files) {
+                file.properties[kMilvusTableFieldIdMappingProperty] =
+                    include_extra ? R"({"100":"100","101":"110"})"
+                                  : R"({"100":"100"})";
+            }
+        }
+        auto transaction = milvus_storage::api::transaction::Transaction::Open(
+                               GetDefaultArrowFileSystem(), target_path)
+                               .ValueOrDie();
+        transaction->AppendFiles(groups);
+        auto version = transaction->Commit().ValueOrDie();
+
+        proto::segcore::SegmentLoadInfo info;
+        info.set_segmentid(kSegmentId);
+        info.set_collectionid(1);
+        info.set_partitionid(1);
+        info.set_num_of_rows(1);
+        info.set_storageversion(STORAGE_V3);
+        info.set_manifest_path(
+            nlohmann::json({{"base_path", target_path}, {"ver", version}})
+                .dump());
+        return info;
+    }
+};
+
+TEST_F(MilvusTableManifestLoadTest, LoadSkipsStatsForAnUnboundField) {
+    const auto path = UniqueManifestTestPath("milvus_table_load");
+    StorageV2TempDirGuard dir_guard(GetDefaultArrowFileSystem(), path);
+    ChunkedSegmentSealedImpl segment(
+        TargetSchema(), nullptr, SegcoreConfig::default_config(), kSegmentId);
+    auto info = WriteManifest(path, false);
+    auto& stale_stats = (*info.mutable_textstatslogs())[extra_.get()];
+    stale_stats.set_fieldid(extra_.get());
+    stale_stats.add_files("stale-text-index");
+    segment.SetLoadInfo(std::move(info));
+
+    milvus::tracer::TraceContext trace_ctx;
+    ASSERT_NO_THROW(segment.Load(trace_ctx, nullptr));
+    auto state = segment.TestGetPublishedStateSnapshot();
+    EXPECT_FALSE(state->load_info->HasFieldInLoadedManifest(extra_));
+    EXPECT_FALSE(state->load_info->HasFieldInSchema(extra_));
+    int64_t offset = 0;
+    auto values = segment.bulk_subscript(nullptr, number_, &offset, 1);
+    ASSERT_EQ(values->scalars().long_data().data_size(), 1);
+    EXPECT_EQ(values->scalars().long_data().data(0), 42);
+}
+
+TEST_F(MilvusTableManifestLoadTest, ReopenLoadsNewlyBoundField) {
+    const auto path = UniqueManifestTestPath("milvus_table_reopen");
+    StorageV2TempDirGuard dir_guard(GetDefaultArrowFileSystem(), path);
+    ChunkedSegmentSealedImpl segment(
+        TargetSchema(), nullptr, SegcoreConfig::default_config(), kSegmentId);
+    segment.SetLoadInfo(WriteManifest(path + "/old", false));
+    milvus::tracer::TraceContext trace_ctx;
+    segment.Load(trace_ctx, nullptr);
+    auto before = segment.TestGetPublishedStateSnapshot();
+    ASSERT_FALSE(before->load_info->HasFieldInLoadedManifest(extra_));
+
+    milvus::OpContext op_ctx;
+    segment.Reopen(&op_ctx, WriteManifest(path + "/new", true));
+
+    auto after = segment.TestGetPublishedStateSnapshot();
+    EXPECT_TRUE(after->load_info->HasFieldInLoadedManifest(extra_));
+    EXPECT_FALSE(before->load_info->HasFieldInLoadedManifest(extra_));
+    ASSERT_TRUE(after->load_info->HasFieldInSchema(extra_));
+    int64_t offset = 0;
+    auto values = segment.bulk_subscript(nullptr, extra_, &offset, 1);
+    ASSERT_EQ(values->scalars().string_data().data_size(), 1);
+    EXPECT_EQ(values->scalars().string_data().data(0), "refreshed");
+}
+
+TEST(ExternalParquetManifestLoad, SchemaOnlyReopenReusesLoadedColumns) {
+    const FieldId number(100), extra(101), pk(102);
+    auto source_schema = std::make_shared<Schema>();
+    source_schema->AddField(FieldMeta(FieldName("number"),
+                                      number,
+                                      DataType::INT64,
+                                      false,
+                                      std::nullopt,
+                                      "number"));
+    source_schema->set_external_source("s3://test-bucket/data");
+    source_schema->set_external_spec(R"({"format":"parquet"})");
+    const auto path = UniqueManifestTestPath("external_parquet_schema_reopen");
+    StorageV2TempDirGuard dir_guard(GetDefaultArrowFileSystem(), path);
+    milvus::test::V3SegmentTestData data(
+        source_schema, 1, 8, 1, TestLocalPath, path, "number");
+
+    auto schema = std::make_shared<Schema>(*source_schema);
+    schema->AddField(
+        FieldName("virtual_pk"), pk, DataType::INT64, false, std::nullopt);
+    schema->set_primary_field_id(pk);
+    schema->set_schema_version(1);
+    constexpr int64_t segment_id = 3194;
+    ChunkedSegmentSealedImpl segment(
+        schema, nullptr, SegcoreConfig::default_config(), segment_id);
+    proto::segcore::SegmentLoadInfo info;
+    info.set_segmentid(segment_id);
+    info.set_collectionid(1);
+    info.set_partitionid(1);
+    info.set_num_of_rows(8);
+    info.set_storageversion(STORAGE_V3);
+    info.set_manifest_path(data.ManifestPathJson());
+    segment.SetLoadInfo(info);
+    milvus::tracer::TraceContext trace_ctx;
+    segment.Load(trace_ctx, nullptr);
+    auto before = segment.TestGetPublishedStateSnapshot();
+    auto loaded_column = before->runtime->fields.at(number);
+
+    auto new_schema = std::make_shared<Schema>(*schema);
+    new_schema->AddField(FieldMeta(FieldName("extra"),
+                                   extra,
+                                   DataType::INT64,
+                                   true,
+                                   std::nullopt,
+                                   "extra"));
+    new_schema->set_schema_version(2);
+
+    ASSERT_NO_THROW(segment.Reopen(new_schema));
+    auto after = segment.TestGetPublishedStateSnapshot();
+    EXPECT_TRUE(after->schema->has_field(extra));
+    EXPECT_FALSE(after->load_info->HasFieldInLoadedManifest(extra));
+    EXPECT_EQ(after->runtime->fields.at(number), loaded_column);
 }
 
 TEST(LazyManifest, ExternalMappedColumnsStayColdUntilRead) {
@@ -3225,6 +3611,76 @@ TEST_P(TestChunkSegmentStorageV2,
     ASSERT_EQ(RowCount() - threshold.int64_val(), final.count());
 }
 
+TEST_P(TestChunkSegmentStorageV2, IndexedBM25SkipsSeparateRawGroup) {
+    auto& config = SegcoreConfig::default_config();
+    auto prefer = config.get_prefer_field_data_when_index_has_raw_data();
+    auto restore = folly::makeGuard(
+        [&] { config.set_prefer_field_data_when_index_has_raw_data(prefer); });
+    config.set_prefer_field_data_when_index_has_raw_data(false);
+
+    auto schema_proto = schema_->ToProto();
+    for (auto& field : *schema_proto.mutable_fields()) {
+        if (field.fieldid() == TimestampFieldID.get()) {
+            field.set_name("Timestamp");
+        }
+    }
+    auto* sparse = schema_proto.add_fields();
+    const FieldId id(200);
+    sparse->set_fieldid(id.get());
+    sparse->set_name("sparse");
+    sparse->set_data_type(proto::schema::SparseFloatVector);
+    sparse->set_is_function_output(true);
+    auto* function = schema_proto.add_functions();
+    function->set_type(proto::schema::BM25);
+    function->add_output_field_ids(id.get());
+    auto schema = Schema::ParseFrom(schema_proto);
+    proto::segcore::SegmentLoadInfo target;
+    target.set_segmentid(100);
+    target.set_num_of_rows(RowCount());
+    target.set_storageversion(2);
+    for (const auto& [group_id, info] : load_info_.field_infos) {
+        auto* group = target.add_binlog_paths();
+        group->set_fieldid(group_id);
+        if (group_id == 0) {
+            group->add_child_fields(fields.at("int64").get());
+            group->add_child_fields(fields.at("pk").get());
+            group->add_child_fields(TimestampFieldID.get());
+        } else {
+            group->add_child_fields(group_id);
+        }
+        auto* log = group->add_binlogs();
+        log->set_log_path(info.insert_files.front());
+        log->set_entries_num(RowCount());
+        log->set_memory_size(info.memory_sizes.front());
+    }
+    auto* group = target.add_binlog_paths();
+    group->set_fieldid(id.get());
+    group->add_child_fields(id.get());
+    auto* log = group->add_binlogs();
+    log->set_log_path("/missing-bm25-raw.parquet");
+    log->set_entries_num(RowCount());
+    auto* index = target.add_index_infos();
+    index->set_fieldid(id.get());
+    index->set_indexid(8001);
+    index->add_index_file_paths("/unpinned-sparse-index");
+    for (const auto& [key, value] :
+         std::map<std::string, std::string>{{"index_type", "SPARSE_WAND"},
+                                            {"metric_type", "BM25"},
+                                            {"warmup", "disable"},
+                                            {milvus::LOAD_PRIORITY, "HIGH"}}) {
+        auto* param = index->add_index_params();
+        param->set_key(key);
+        param->set_value(value);
+    }
+
+    auto seg = CreateSegmentByLoadInfo(target, schema, true);
+    auto* sealed = static_cast<ChunkedSegmentSealedImpl*>(seg.get());
+    EXPECT_TRUE(sealed->HasIndex(id));
+    EXPECT_FALSE(sealed->IndexHasRawData(id));
+    EXPECT_FALSE(sealed->HasFieldData(id));
+    EXPECT_TRUE(sealed->HasFieldData(fields.at("pk")));
+}
+
 TEST_P(TestChunkSegmentStorageV2, LoadGroupedBinlogPreservesChildFieldIds) {
     auto segment_load_info = proto::segcore::SegmentLoadInfo();
     segment_load_info.set_segmentid(100);
@@ -3927,4 +4383,523 @@ TEST(ChunkedSegmentSealedStorageV2, PackedFooterFieldIDReadErrorsKeepClass) {
                     .ok());
     ASSERT_TRUE(sink->Close().ok());
     EXPECT_EQ(FooterReadErrorCode(fs, path), ErrorCode::DataFormatBroken);
+}
+
+TEST(LazyManifest, OrdinaryStructAddedChildRequiresRefreshedManifest) {
+    auto fs = GetDefaultArrowFileSystem();
+    const auto path = UniqueManifestTestPath("ordinary_struct_reopen");
+    StorageV2TempDirGuard guard(fs, path);
+    ASSERT_TRUE(fs->CreateDir(path).ok());
+    proto::schema::CollectionSchema source;
+    source.set_external_source("s3://test-bucket/data");
+    source.set_external_spec(R"({"format":"parquet"})");
+    auto* pk = source.add_fields();
+    pk->set_fieldid(100);
+    pk->set_name(VIRTUAL_PK_FIELD_NAME);
+    pk->set_data_type(proto::schema::DataType::Int64);
+    pk->set_is_primary_key(true);
+    auto* parent = source.add_struct_array_fields();
+    parent->set_name("items");
+    parent->set_external_field("physical");
+    parent->set_fieldid(200);
+    auto* first = parent->add_fields();
+    first->set_fieldid(201);
+    first->set_name("items[a]");
+    first->set_external_field("physical[a]");
+    first->set_data_type(proto::schema::DataType::Array);
+    first->set_element_type(proto::schema::DataType::Int64);
+    auto original_schema = Schema::ParseFrom(source);
+    original_schema->set_schema_version(1);
+    auto* added = parent->add_fields();
+    added->CopyFrom(*first);
+    added->set_name("items[b]");
+    added->set_external_field("physical[b]");
+    added->set_fieldid(202);
+    added->set_element_nullable(true);
+    auto marker = added->add_type_params();
+    marker->set_key("__struct_sub_field_added__");
+    marker->set_value("true");
+    auto* added_vec = parent->add_fields();
+    added_vec->set_fieldid(203);
+    added_vec->set_name("items[vec]");
+    added_vec->set_external_field("physical[vec]");
+    added_vec->set_data_type(proto::schema::DataType::ArrayOfVector);
+    added_vec->set_element_type(proto::schema::DataType::FloatVector);
+    added_vec->set_element_nullable(true);
+    auto vec_dim = added_vec->add_type_params();
+    vec_dim->set_key("dim");
+    vec_dim->set_value("2");
+    auto vec_marker = added_vec->add_type_params();
+    vec_marker->set_key("__struct_sub_field_added__");
+    vec_marker->set_value("true");
+    source.set_version(2);
+    auto new_schema = Schema::ParseFrom(source);
+    new_schema->set_schema_version(2);
+
+    auto write_group = [&](const std::vector<std::string>& names,
+                           bool include_vec) {
+        arrow::ArrayVector values;
+        std::vector<std::string> field_names = names;
+        for (size_t i = 0; i < names.size(); ++i) {
+            arrow::Int64Builder builder;
+            EXPECT_TRUE(builder.Append(11 + i).ok());
+            values.push_back(builder.Finish().ValueOrDie());
+        }
+        if (include_vec) {
+            field_names.push_back("vec");
+            arrow::FixedSizeBinaryBuilder vec_builder(
+                arrow::fixed_size_binary(2 * sizeof(float)));
+            const float vec[2] = {1.5f, 2.5f};
+            EXPECT_TRUE(
+                vec_builder.Append(reinterpret_cast<const uint8_t*>(vec)).ok());
+            values.push_back(vec_builder.Finish().ValueOrDie());
+        }
+        auto items = arrow::StructArray::Make(values, field_names).ValueOrDie();
+        auto table = arrow::Table::Make(
+            arrow::schema({arrow::field("physical", items->type())}), {items});
+        const auto file = path + "/" + field_names.back() +
+                          (include_vec ? "_v" : "") + ".parquet";
+        auto sink = fs->OpenOutputStream(file).ValueOrDie();
+        EXPECT_TRUE(parquet::arrow::WriteTable(
+                        *table, arrow::default_memory_pool(), sink, 1)
+                        .ok());
+        EXPECT_TRUE(sink->Close().ok());
+        auto group = std::make_shared<milvus_storage::api::ColumnGroup>();
+        group->format = "parquet";
+        group->columns = {"physical"};
+        milvus_storage::api::ColumnGroupFile fragment;
+        fragment.path = file;
+        fragment.start_index = 0;
+        fragment.end_index = 1;
+        group->files.push_back(fragment);
+        return group;
+    };
+    auto txn = milvus_storage::api::transaction::Transaction::Open(fs, path)
+                   .ValueOrDie();
+    txn->AddColumnGroup(write_group({"a"}, false));
+    const auto initial = txn->Commit().ValueOrDie();
+    proto::segcore::SegmentLoadInfo info;
+    info.set_segmentid(3198);
+    info.set_collectionid(1);
+    info.set_partitionid(1);
+    info.set_num_of_rows(1);
+    info.set_storageversion(STORAGE_V3);
+    auto manifest_path = [&](int64_t version) {
+        return nlohmann::json({{"base_path", path}, {"ver", version}}).dump();
+    };
+    info.set_manifest_path(manifest_path(initial));
+    ChunkedSegmentSealedImpl segment(
+        original_schema, nullptr, SegcoreConfig::default_config(), 3198);
+    segment.SetLoadInfo(info);
+    milvus::tracer::TraceContext trace_ctx;
+    segment.Load(trace_ctx, nullptr);
+    segment.Reopen(new_schema);
+    ASSERT_TRUE(segment.HasFieldInLoadedManifest(FieldId(201)));
+    ASSERT_FALSE(segment.HasFieldInLoadedManifest(FieldId(202)));
+    ASSERT_FALSE(segment.HasFieldInLoadedManifest(FieldId(203)));
+    auto expect_child = [&](int64_t id, int64_t expected) {
+        int64_t offset = 0;
+        auto result = segment.bulk_subscript(nullptr, FieldId(id), &offset, 1);
+        const auto& rows = result->scalars().array_data();
+        ASSERT_EQ(rows.data_size(), 1);
+        const auto& values = rows.data(0).long_data();
+        ASSERT_EQ(values.data_size(), 1);
+        EXPECT_EQ(values.data(0), expected);
+    };
+    expect_child(201, 11);
+
+    auto props =
+        storage::LoonFFIPropertiesSingleton::GetInstance().GetProperties();
+    storage::FieldDataMeta meta{1, 1, 3198, 202, *added};
+    storage::FieldDataMeta vec_meta{1, 1, 3198, 203, *added_vec};
+    try {
+        storage::IterateFieldDataFromManifest(info.manifest_path(),
+                                              props,
+                                              meta,
+                                              DataType::ARRAY,
+                                              1,
+                                              DataType::INT64,
+                                              std::nullopt,
+                                              [](FieldDataPtr) {});
+        FAIL() << "indexed an unbound Struct child";
+    } catch (const SegcoreError& err) {
+        EXPECT_EQ(err.get_error_code(), FieldNotLoaded);
+    }
+    try {
+        storage::IterateFieldDataFromManifest(info.manifest_path(),
+                                              props,
+                                              vec_meta,
+                                              DataType::VECTOR_ARRAY,
+                                              2,
+                                              DataType::VECTOR_FLOAT,
+                                              std::nullopt,
+                                              [](FieldDataPtr) {});
+        FAIL() << "indexed an unbound Struct vector child";
+    } catch (const SegcoreError& err) {
+        EXPECT_EQ(err.get_error_code(), FieldNotLoaded);
+    }
+    txn = milvus_storage::api::transaction::Transaction::Open(fs, path, initial)
+              .ValueOrDie();
+    txn->DropColumn("physical");
+    txn->AddColumnGroup(write_group({"a", "b"}, true));
+    milvus_storage::api::Statistics bindings;
+    bindings.metadata = {{"201", "physical[a]"},
+                         {"202", "physical[b]"},
+                         {"203", "physical[vec]"}};
+    txn->UpdateStat(kExternalStructBindingsStatKey, bindings);
+    auto next = txn->Commit().ValueOrDie();
+    ASSERT_EQ(next, initial + 1);
+    info.set_manifest_path(manifest_path(next));
+    OpContext ctx;
+    segment.Reopen(&ctx, info);
+    EXPECT_TRUE(segment.HasFieldInLoadedManifest(FieldId(202)));
+    EXPECT_TRUE(segment.HasFieldInLoadedManifest(FieldId(203)));
+    expect_child(201, 11);
+    expect_child(202, 12);
+
+    try {
+        storage::IterateFieldDataFromManifest(info.manifest_path(),
+                                              props,
+                                              meta,
+                                              DataType::ARRAY,
+                                              1,
+                                              DataType::INT64,
+                                              std::nullopt,
+                                              [](FieldDataPtr) {});
+        FAIL() << "expected native-list ARRAY index guard";
+    } catch (const SegcoreError& err) {
+        EXPECT_EQ(err.get_error_code(), NotImplemented);
+    }
+
+    storage::FieldDataMeta orig_meta{1, 1, 3198, 201, *first};
+    int64_t visited_orig = 0;
+    storage::IterateFieldDataFromManifest(
+        info.manifest_path(),
+        props,
+        orig_meta,
+        DataType::ARRAY,
+        1,
+        DataType::INT64,
+        std::nullopt,
+        [&](FieldDataPtr data) {
+            EXPECT_EQ(data->get_num_rows(), 1);
+            const auto* arr =
+                static_cast<const milvus::Array*>(data->RawValue(0));
+            EXPECT_EQ(arr->length(), 1);
+            const auto proto_arr = arr->output_data();
+            EXPECT_EQ(proto_arr.long_data().data_size(), 1);
+            visited_orig = proto_arr.long_data().data(0);
+        });
+    EXPECT_EQ(visited_orig, 11);
+
+    std::vector<float> visited_vec;
+    storage::IterateFieldDataFromManifest(
+        info.manifest_path(),
+        props,
+        vec_meta,
+        DataType::VECTOR_ARRAY,
+        2,
+        DataType::VECTOR_FLOAT,
+        std::nullopt,
+        [&](FieldDataPtr data) {
+            EXPECT_EQ(data->get_num_rows(), 1);
+            const auto* vec_arr =
+                static_cast<const milvus::VectorArray*>(data->RawValue(0));
+            EXPECT_EQ(vec_arr->length(), 1);
+            const auto proto_vec = vec_arr->output_data();
+            visited_vec.assign(proto_vec.float_vector().data().begin(),
+                               proto_vec.float_vector().data().end());
+        });
+    EXPECT_EQ(visited_vec, (std::vector<float>{1.5f, 2.5f}));
+}
+
+TEST(LazyManifest, ValidateExternalStructFooterSchemaAndZeroRowVectors) {
+    auto fs = GetDefaultArrowFileSystem();
+    const auto path = UniqueManifestTestPath("ordinary_struct_footer_validate");
+    StorageV2TempDirGuard guard(fs, path);
+    ASSERT_TRUE(fs->CreateDir(path).ok());
+
+    proto::schema::CollectionSchema schema;
+    schema.set_external_source(path);
+    schema.set_external_spec(R"({"format":"parquet"})");
+    auto* parent = schema.add_struct_array_fields();
+    parent->set_name("items");
+    parent->set_external_field("physical");
+    parent->set_fieldid(200);
+    auto* child_a = parent->add_fields();
+    child_a->set_fieldid(201);
+    child_a->set_name("items[a]");
+    child_a->set_external_field("physical[a]");
+    child_a->set_data_type(proto::schema::DataType::Array);
+    child_a->set_element_type(proto::schema::DataType::Int64);
+    auto* child_b = parent->add_fields();
+    child_b->set_fieldid(202);
+    child_b->set_name("items[b]");
+    child_b->set_external_field("physical[b]");
+    child_b->set_data_type(proto::schema::DataType::Array);
+    child_b->set_element_type(proto::schema::DataType::Int64);
+    child_b->set_element_nullable(true);
+    auto* child_vec = parent->add_fields();
+    child_vec->set_fieldid(203);
+    child_vec->set_name("items[vec]");
+    child_vec->set_external_field("physical[vec]");
+    child_vec->set_data_type(proto::schema::DataType::ArrayOfVector);
+    child_vec->set_element_type(proto::schema::DataType::FloatVector);
+    child_vec->set_element_nullable(true);
+    auto* dim = child_vec->add_type_params();
+    dim->set_key("dim");
+    dim->set_value("2");
+
+    auto vec_meta = FieldMeta::ParseFrom(*child_vec);
+    auto null_buf_floats = arrow::MakeArray(
+        arrow::ArrayData::Make(arrow::float32(), 0, {nullptr, nullptr}, 0));
+    const std::vector<int32_t> empty_offset_values{0};
+    auto empty_offsets = arrow::Buffer::Wrap(empty_offset_values);
+    auto empty_var_list_vec = std::make_shared<arrow::ListArray>(
+        arrow::list(arrow::float32()), 0, empty_offsets, null_buf_floats);
+    auto empty_struct_var =
+        arrow::StructArray::Make({empty_var_list_vec},
+                                 std::vector<std::string>{"vec"})
+            .ValueOrDie();
+    EXPECT_NO_THROW(storage::NormalizeExternalArrow(
+        empty_struct_var, vec_meta, "physical"));
+
+    auto bad_fsl_vec = std::make_shared<arrow::FixedSizeListArray>(
+        arrow::fixed_size_list(arrow::float32(), 3), 0, null_buf_floats);
+    auto bad_struct_fsl =
+        arrow::StructArray::Make({bad_fsl_vec}, std::vector<std::string>{"vec"})
+            .ValueOrDie();
+    EXPECT_THROW(
+        storage::NormalizeExternalArrow(bad_struct_fsl, vec_meta, "physical"),
+        SegcoreError);
+
+    auto write_parquet = [&](const std::string& name,
+                             const std::vector<std::string>& ints,
+                             int vec_dim) {
+        arrow::ArrayVector cols;
+        std::vector<std::string> names = ints;
+        for (size_t i = 0; i < ints.size(); ++i) {
+            arrow::Int64Builder b;
+            EXPECT_TRUE(b.Append(static_cast<int64_t>(i + 1)).ok());
+            cols.push_back(b.Finish().ValueOrDie());
+        }
+        if (vec_dim > 0) {
+            names.push_back("vec");
+            arrow::FloatBuilder fb;
+            for (int d = 0; d < vec_dim; ++d) {
+                EXPECT_TRUE(fb.Append(1.0f).ok());
+            }
+            auto floats = fb.Finish().ValueOrDie();
+            auto fsl = arrow::FixedSizeListArray::FromArrays(floats, vec_dim)
+                           .ValueOrDie();
+            cols.push_back(fsl);
+        }
+        auto st = arrow::StructArray::Make(cols, names).ValueOrDie();
+        auto tbl = arrow::Table::Make(
+            arrow::schema({arrow::field("physical", st->type())}), {st});
+        const auto file = path + "/" + name;
+        auto sink = fs->OpenOutputStream(file).ValueOrDie();
+        EXPECT_TRUE(::parquet::arrow::WriteTable(
+                        *tbl,
+                        arrow::default_memory_pool(),
+                        sink,
+                        1,
+                        ::parquet::default_writer_properties(),
+                        ::parquet::ArrowWriterProperties::Builder()
+                            .store_schema()
+                            ->build())
+                        .ok());
+        EXPECT_TRUE(sink->Close().ok());
+        return file;
+    };
+
+    const auto f_ok = write_parquet("ok.parquet", {"a", "b"}, 2);
+    const auto f_extra = write_parquet("extra.parquet", {"a", "b", "c"}, 2);
+    const auto f_missing = write_parquet("missing.parquet", {"a"}, 2);
+    const auto f_baddim = write_parquet("baddim.parquet", {"a", "b"}, 3);
+
+    std::string serialized;
+    ASSERT_TRUE(schema.SerializeToString(&serialized));
+    CProto c_schema{serialized.data(), static_cast<int64_t>(serialized.size())};
+    const char* prop_keys[] = {loon_properties_fs_storage_type,
+                               loon_properties_fs_root_path};
+    const char* prop_values[] = {"local", "/"};
+    LoonProperties props{};
+    auto props_res = loon_properties_create(prop_keys, prop_values, 2, &props);
+    ASSERT_NE(loon_ffi_is_success(&props_res), 0);
+    loon_ffi_free_result(&props_res);
+    SCOPE_EXIT {
+        loon_properties_free(&props);
+    };
+
+    auto free_cstatus = [](CStatus& s) {
+        if (s.error_code != Success && s.error_msg != nullptr) {
+            free(const_cast<char*>(s.error_msg));
+            s.error_msg = nullptr;
+        }
+    };
+
+    auto run_validate = [&](const std::vector<std::string>& files) -> CStatus {
+        const char* col = "physical";
+        std::vector<const char*> c_paths;
+        std::vector<int64_t> starts(files.size(), 0);
+        std::vector<int64_t> ends(files.size(), 1);
+        std::vector<LoonProperties> file_props(files.size(),
+                                               LoonProperties{nullptr, 0});
+        for (const auto& f : files) {
+            c_paths.push_back(f.c_str());
+        }
+        LoonColumnGroups* cgs = nullptr;
+        auto res = loon_column_groups_create(&col,
+                                             1,
+                                             const_cast<char*>("parquet"),
+                                             const_cast<char**>(c_paths.data()),
+                                             starts.data(),
+                                             ends.data(),
+                                             file_props.data(),
+                                             files.size(),
+                                             &cgs);
+        EXPECT_NE(loon_ffi_is_success(&res), 0);
+        loon_ffi_free_result(&res);
+        auto status = ValidateExternalStructColumnGroups(cgs, &props, c_schema);
+        loon_column_groups_destroy(cgs);
+        return status;
+    };
+
+    auto ok_status = run_validate({f_ok, f_extra});
+    EXPECT_EQ(ok_status.error_code, Success)
+        << (ok_status.error_msg ? ok_status.error_msg : "");
+    free_cstatus(ok_status);
+
+    auto miss_status = run_validate({f_ok, f_missing});
+    EXPECT_EQ(miss_status.error_code, DataFormatBroken);
+    ASSERT_NE(miss_status.error_msg, nullptr);
+    EXPECT_NE(std::string(miss_status.error_msg).find("child 'b' not found"),
+              std::string::npos);
+    free_cstatus(miss_status);
+
+    auto dim_status = run_validate({f_ok, f_baddim});
+    EXPECT_EQ(dim_status.error_code, DataFormatBroken);
+    ASSERT_NE(dim_status.error_msg, nullptr);
+    EXPECT_NE(std::string(dim_status.error_msg).find("length mismatch"),
+              std::string::npos);
+    free_cstatus(dim_status);
+}
+
+TEST(LazyManifest, MilvusTableMappedRefreshUsesManifestLocalBindings) {
+    LazyColumnGroupGuard lazy_group_guard(true);
+    auto fs = GetDefaultArrowFileSystem();
+    auto root = UniqueManifestTestPath("mapped_refresh");
+    StorageV2TempDirGuard cleanup(fs, root);
+    auto source = std::make_shared<Schema>();
+    source->AddField(
+        FieldName("first"), FieldId(101), DataType::INT64, false, std::nullopt);
+    source->AddField(FieldName("second"),
+                     FieldId(103),
+                     DataType::INT64,
+                     false,
+                     std::nullopt);
+    arrow::Int64Builder first_builder, second_builder;
+    ASSERT_TRUE(first_builder.AppendValues({11, 12}).ok());
+    ASSERT_TRUE(second_builder.AppendValues({31, 32}).ok());
+    auto batch =
+        arrow::RecordBatch::Make(source->ConvertToLoonArrowSchema(),
+                                 2,
+                                 {first_builder.Finish().ValueOrDie(),
+                                  second_builder.Finish().ValueOrDie()});
+    auto source_path = root + "/source";
+    auto version = milvus::test::WriteRecordBatchesToV3(
+        source, source_path, {batch}, "101,103");
+    auto properties =
+        storage::LoonFFIPropertiesSingleton::GetInstance().GetProperties();
+    auto make_manifest = [&](bool expanded) {
+        auto manifest = GetLoonManifest(
+            nlohmann::json({{"base_path", source_path}, {"ver", version}})
+                .dump(),
+            properties);
+        milvus_storage::api::ColumnGroups groups;
+        for (const auto& group : manifest->columnGroups()) {
+            if (!expanded && group->columns.front() != "103") {
+                continue;
+            }
+            EXPECT_EQ(group->columns.size(), 1);
+            for (auto& file : group->files) {
+                file.properties["milvus_table.field_id_mapping"] =
+                    group->columns.front() == "103" ? R"({"101":"103"})"
+                                                    : R"({"103":"101"})";
+            }
+            groups.push_back(group);
+        }
+        EXPECT_EQ(groups.size(), expanded ? 2 : 1);
+        auto path = root + (expanded ? "/new" : "/old");
+        auto transaction =
+            milvus_storage::api::transaction::Transaction::Open(fs, path)
+                .ValueOrDie();
+        transaction->AppendFiles(groups);
+        return nlohmann::json({{"base_path", path},
+                               {"ver", transaction->Commit().ValueOrDie()}})
+            .dump();
+    };
+    auto old_manifest = make_manifest(false),
+         new_manifest = make_manifest(true);
+    auto target = std::make_shared<Schema>(*source);
+    target->set_external_source("s3://bucket/snapshot");
+    target->set_external_spec(R"({"format":"milvus-table"})");
+    target->AddField(FieldName("__virtual_pk__"),
+                     FieldId(102),
+                     DataType::INT64,
+                     false,
+                     std::nullopt);
+    target->set_primary_field_id(FieldId(102));
+    target->AddField(
+        FieldName("RowID"), RowFieldID, DataType::INT64, false, std::nullopt);
+    target->AddField(FieldName("Timestamp"),
+                     TimestampFieldID,
+                     DataType::INT64,
+                     false,
+                     std::nullopt);
+    for (bool lazy : {false, true}) {
+        SCOPED_TRACE(lazy);
+        auto policies =
+            cachinglayer::TieredStorageConfig::GetInstance().warmup_policies();
+        policies.scalarFieldCacheWarmupPolicy =
+            lazy ? CacheWarmupPolicy::CacheWarmupPolicy_Disable
+                 : CacheWarmupPolicy::CacheWarmupPolicy_Sync;
+        CacheWarmupPolicyGuard warmup_guard(policies);
+        auto segment_id = lazy ? 9102 : 9101;
+        auto segment = CreateSealedSegment(target, nullptr, segment_id);
+        proto::segcore::SegmentLoadInfo info;
+        info.set_segmentid(segment_id);
+        info.set_collectionid(1);
+        info.set_partitionid(1);
+        info.set_num_of_rows(2);
+        info.set_storageversion(STORAGE_V3);
+        info.set_manifest_path(old_manifest);
+        segment->SetLoadInfo(info);
+        milvus::tracer::TraceContext trace;
+        ASSERT_NO_THROW(segment->Load(trace, nullptr));
+        auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+        ASSERT_NE(sealed, nullptr);
+        EXPECT_TRUE(sealed->HasFieldInLoadedManifest(FieldId(101)));
+        // Physical column 103 belongs to target 101; target 103 is still unbound.
+        EXPECT_FALSE(sealed->HasFieldInLoadedManifest(FieldId(103)));
+        int64_t offsets[] = {0, 1};
+        auto old_values =
+            segment->bulk_subscript(nullptr, FieldId(101), offsets, 2);
+        ASSERT_EQ(old_values->scalars().long_data().data_size(), 2);
+        EXPECT_EQ(old_values->scalars().long_data().data(0), 31);
+        info.set_manifest_path(new_manifest);
+        milvus::OpContext ctx;
+        ASSERT_NO_THROW(sealed->Reopen(&ctx, info));
+        EXPECT_TRUE(sealed->HasFieldInLoadedManifest(FieldId(103)));
+        auto values =
+            segment->bulk_subscript(nullptr, FieldId(103), offsets, 2);
+        ASSERT_EQ(values->scalars().long_data().data_size(), 2);
+        EXPECT_EQ(values->scalars().long_data().data(0), 11);
+        EXPECT_EQ(values->scalars().long_data().data(1), 12);
+        auto retained =
+            segment->bulk_subscript(nullptr, FieldId(101), offsets, 2);
+        EXPECT_EQ(retained->scalars().long_data().data(0), 31);
+        EXPECT_EQ(retained->scalars().long_data().data(1), 32);
+    }
 }

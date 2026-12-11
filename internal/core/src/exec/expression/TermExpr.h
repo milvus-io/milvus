@@ -86,8 +86,20 @@ class PhyTermFilterExpr : public SegmentExpr {
         return !expr_->is_in_field_;
     }
 
+    bool
+    CanUseOffsetsForSequentialBatch() override {
+        EnsureExecPathDetermined();
+        return expr_->column_.element_level_ &&
+               exec_path_ == ExprExecPath::RawData && SupportOffsetInput();
+    }
+
     void
     DetermineExecPath() override;
+
+    bool
+    SupportsRawExprCache() const override {
+        return !expr_->column_.element_level_;
+    }
 
     bool
     IsSource() const override {

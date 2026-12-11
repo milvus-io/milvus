@@ -48,6 +48,8 @@ type CopySegmentChecker interface {
 // This runs as a background service in DataCoord, checking all copy segment jobs
 // periodically and progressing them through their state machine.
 type Checker struct {
+	SnapshotSource SnapshotSource
+
 	ctx      context.Context     // Context for lifecycle management
 	meta     *meta.Meta          // Segment metadata for state updates
 	broker   broker.Broker       // Broker for coordinator communication
@@ -297,6 +299,16 @@ func (c *Checker) CheckPendingJob(job CopySegmentJob) {
 
 	// Step 3: Split uncovered mappings into groups (max segments per task)
 	maxSegmentsPerTask := Params.DataCoordCfg.MaxSegmentsPerCopyTask.GetAsInt()
+	// lo.Chunk panics on non-positive sizes. Leave the job Pending so a
+	// corrected configuration can resume without allocating duplicate tasks.
+	if maxSegmentsPerTask <= 0 {
+		log.Error(c.ctx, "copy task segment limit must be positive",
+			mlog.String("configKey", Params.DataCoordCfg.MaxSegmentsPerCopyTask.Key),
+			mlog.Int("value", maxSegmentsPerTask))
+		return
+	}
+	// TEXT segments can share partition-level LOBs across these groups.
+	// DataNode failure cleanup excludes them; reference-aware LOB GC owns them.
 	groups := lo.Chunk(pendingMappings, maxSegmentsPerTask)
 
 	// Step 4: Create task for each group
@@ -317,9 +329,9 @@ func (c *Checker) CheckPendingJob(job CopySegmentJob) {
 			TaskId:       taskID,
 			JobId:        job.GetJobId(),
 			CollectionId: job.GetCollectionId(),
-			NodeId:       meta.NullNodeID,                                    // Not assigned yet
-			TaskVersion:  0,                                                  // Initial version
-			TaskSlot:     1,                                                  // Each copy task uses 1 slot
+			NodeId:       meta.NullNodeID, // Not assigned yet
+			TaskVersion:  0,               // Initial version
+			TaskSlot:     Params.DataCoordCfg.SnapshotTaskSlotUsage.GetAsInt64(),
 			State:        datapb.CopySegmentTaskState_CopySegmentTaskPending, // Initial state
 			Reason:       "",
 			IdMappings:   group, // Lightweight: only source→target segment IDs
@@ -548,6 +560,10 @@ func (c *Checker) FinishJob(job CopySegmentJob, totalRows int64) {
 
 	// Step 4: Record metrics
 	totalDuration := job.GetTR().ElapseSpan()
+	// The in-memory recorder restarts when a persisted job is reloaded.
+	if startTs := job.GetStartTs(); startTs > 0 && startTs <= completeTs {
+		totalDuration = time.Duration(completeTs - startTs)
+	}
 	metrics.CopySegmentJobLatency.Observe(float64(totalDuration.Milliseconds()))
 	log.Info(c.ctx, "copy segment job completed",
 		mlog.Int64("totalRows", totalRows),
@@ -659,6 +675,44 @@ func (c *Checker) CheckGC(job CopySegmentJob) {
 	if job.GetState() != datapb.CopySegmentJobState_CopySegmentJobCompleted &&
 		job.GetState() != datapb.CopySegmentJobState_CopySegmentJobFailed {
 		return
+	}
+	// Retry releasing any lingering snapshot pin if the initial unpin failed
+	// or DataCoord restarted after persisting the terminal state. Already-released
+	// pins fast-path out in memory without writing to catalog.
+	if job.GetPinId() > 0 && c.SnapshotSource != nil {
+		if unpinCollID, unpinName, remaining, err := c.SnapshotSource.UnpinSnapshot(c.ctx, job.GetPinId()); err != nil {
+			if c.SnapshotSource.IsPinActive(job.GetPinId()) {
+				mlog.Warn(c.ctx, "failed to unpin active source snapshot pin for terminal job, will retry on next tick",
+					mlog.FieldJobID(job.GetJobId()),
+					mlog.Int64("pinID", job.GetPinId()),
+					mlog.Int64("sourceCollectionID", job.GetSourceCollectionId()),
+					mlog.String("snapshot", job.GetSnapshotName()),
+					mlog.Err(err))
+				return
+			}
+			mlog.Warn(c.ctx, "failed to unpin expired or missing source snapshot pin for terminal job, continuing GC",
+				mlog.FieldJobID(job.GetJobId()),
+				mlog.Int64("pinID", job.GetPinId()),
+				mlog.Int64("sourceCollectionID", job.GetSourceCollectionId()),
+				mlog.String("snapshot", job.GetSnapshotName()),
+				mlog.Err(err))
+		} else if unpinName != "" {
+			SetSnapshotActivePinsGauge(unpinCollID, unpinName, remaining)
+			mlog.Info(c.ctx, "unpinned source snapshot for terminal job on checker retry",
+				mlog.FieldJobID(job.GetJobId()),
+				mlog.Int64("pinID", job.GetPinId()),
+				mlog.Int64("sourceCollectionID", job.GetSourceCollectionId()),
+				mlog.String("snapshot", job.GetSnapshotName()),
+				mlog.Int("remainingPins", remaining))
+			// Older jobs may already be past their deadline when the pin is released.
+			if c.copyMeta != nil {
+				if err := c.copyMeta.UpdateJob(c.ctx, job.GetJobId(), UpdateCopyJobCleanupTs()); err != nil {
+					mlog.Warn(c.ctx, "failed to update cleanup ts after unpinning source snapshot",
+						mlog.FieldJobID(job.GetJobId()), mlog.Err(err))
+				}
+			}
+			return
+		}
 	}
 
 	cleanupTime := tsoutil.PhysicalTime(job.GetCleanupTs())

@@ -248,7 +248,7 @@ TEST_F(ChunkedColumnGroupTest, DeferredGroupKeepsStateProbesCold) {
         auto translator = MakeGroupTranslator("deferred-state-probes");
         auto meta = static_cast<segcore::storagev2translator::GroupCTMeta*>(
             translator->meta());
-        meta->chunk_memory_size_ = {static_cast<size_t>(*params)};
+        meta->chunk_memory_size_ = {*params};
         return translator;
     };
     { auto unused = std::make_shared<ChunkedColumnGroup>(5, 2, factory); }
@@ -499,4 +499,89 @@ TEST_F(ChunkedColumnGroupTest, ProxyChunkColumn) {
     EXPECT_EQ(proxy_string->NumRows(), 5);
     EXPECT_EQ(proxy_string->num_chunks(), 1);
     EXPECT_FALSE(proxy_string->IsNullable());
+}
+
+TEST_F(ChunkedColumnGroupTest, EagerConstructionForwardsOpContextToSyncWarmup) {
+    class ContextObservingGroupTranslator : public TestGroupChunkTranslator {
+     public:
+        ContextObservingGroupTranslator(
+            size_t num_fields,
+            std::vector<int64_t> num_rows_per_chunk,
+            std::string key,
+            std::vector<std::unique_ptr<GroupChunk>>&& chunks,
+            OpContext** observed_ctx,
+            int* get_cells_calls)
+            : TestGroupChunkTranslator(num_fields,
+                                       std::move(num_rows_per_chunk),
+                                       std::move(key),
+                                       std::move(chunks)),
+              observed_ctx_(observed_ctx),
+              get_cells_calls_(get_cells_calls) {
+            meta()->cache_warmup_policy =
+                CacheWarmupPolicy::CacheWarmupPolicy_Sync;
+        }
+
+        std::vector<std::pair<cid_t, std::unique_ptr<GroupChunk>>>
+        get_cells(OpContext* ctx, const std::vector<cid_t>& cids) override {
+            *observed_ctx_ = ctx;
+            ++(*get_cells_calls_);
+            segcore::CheckCancellation(
+                ctx, 1, "ContextObservingGroupTranslator::get_cells");
+            return TestGroupChunkTranslator::get_cells(ctx, cids);
+        }
+
+     private:
+        OpContext** observed_ctx_;
+        int* get_cells_calls_;
+    };
+
+    auto make_translator = [&](const std::string& key,
+                               OpContext** observed_ctx,
+                               int* get_cells_calls) {
+        std::unordered_map<FieldId, std::shared_ptr<Chunk>> chunks;
+        chunks[FieldId(1)] = int64_chunk;
+        chunks[FieldId(2)] = string_chunk;
+        std::vector<std::unique_ptr<GroupChunk>> group_chunks;
+        group_chunks.push_back(std::make_unique<GroupChunk>(chunks));
+        return std::make_unique<ContextObservingGroupTranslator>(
+            2,
+            std::vector<int64_t>{5},
+            key,
+            std::move(group_chunks),
+            observed_ctx,
+            get_cells_calls);
+    };
+
+    // 1. Live OpContext is forwarded into sync warmup's get_cells().
+    {
+        OpContext* observed_ctx = nullptr;
+        int get_cells_calls = 0;
+        OpContext live_ctx;
+        auto group = std::make_shared<ChunkedColumnGroup>(
+            make_translator(
+                "eager-opctx-live", &observed_ctx, &get_cells_calls),
+            &live_ctx);
+        EXPECT_EQ(group->NumRows(), 5);
+        EXPECT_EQ(observed_ctx, &live_ctx);
+        EXPECT_EQ(get_cells_calls, 1);
+    }
+
+    // 2. Pre-cancelled OpContext aborts CreateCacheSlot before get_cells().
+    {
+        OpContext* observed_ctx = nullptr;
+        int get_cells_calls = 0;
+        folly::CancellationSource source;
+        source.requestCancellation();
+        OpContext cancelled_ctx(source.getToken());
+        try {
+            (void)std::make_shared<ChunkedColumnGroup>(
+                make_translator(
+                    "eager-opctx-cancelled", &observed_ctx, &get_cells_calls),
+                &cancelled_ctx);
+            FAIL() << "expected FollyCancel during eager CreateCacheSlot";
+        } catch (const SegcoreError& err) {
+            EXPECT_EQ(err.get_error_code(), ErrorCode::FollyCancel);
+        }
+        EXPECT_EQ(get_cells_calls, 0);
+    }
 }

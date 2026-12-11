@@ -43,6 +43,7 @@ import (
 	_ "github.com/milvus-io/milvus/internal/util/cgo"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/pathutil"
+	"github.com/milvus-io/milvus/pkg/v3/config"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -146,12 +147,28 @@ func callWithTimeout(fn func(), timeoutHandler func(), timeout time.Duration) {
 	}
 }
 
+// InitS3CrtQueueSizes publishes node-local tuning for per-job storage configurations.
+func InitS3CrtQueueSizes(params *paramtable.ComponentParam) error {
+	status := C.InitS3CrtQueueSizes(C.uint32_t(params.MinioCfg.CRTQueueSizes.GetAsUint32()))
+	return HandleCStatus(&status, "InitS3CrtQueueSizes failed")
+}
+
+// InitAzureForceFlatNamespace publishes minio.azure.forceFlatNamespace to C++.
+// Like the CRT queue sizes, it is node-local: job messages do not carry it, so
+// it must be published before the node builds any storage properties.
+func InitAzureForceFlatNamespace(params *paramtable.ComponentParam) error {
+	status := C.InitAzureForceFlatNamespace(C.bool(params.MinioCfg.AzureForceFlatNamespace.GetAsBool()))
+	return HandleCStatus(&status, "InitAzureForceFlatNamespace failed")
+}
+
+// InitStorageV2FileSystem preserves QueryNode's Talon mode and stage mask for
+// reader-open metadata. The native filesystem routes ordinary IO separately.
 func InitStorageV2FileSystem(params *paramtable.ComponentParam) error {
 	if err := InitCredentialBrokerPolicy(params); err != nil {
 		return err
 	}
 	if params.CommonCfg.StorageType.GetValue() == "local" {
-		return InitLocalArrowFileSystem(params.LocalStorageCfg.Path.GetValue())
+		return initLocalArrowFileSystem(params.LocalStorageCfg.Path.GetValue(), params)
 	}
 	return InitRemoteArrowFileSystem(params)
 }
@@ -167,13 +184,29 @@ func InitExternalIopsConfig(params *paramtable.ComponentParam) error {
 }
 
 func InitLocalArrowFileSystem(path string) error {
+	return initLocalArrowFileSystem(path, paramtable.Get())
+}
+
+func initLocalArrowFileSystem(path string, params *paramtable.ComponentParam) error {
 	cRootPath := C.CString(path)
 	cStorageType := C.CString("local")
+	cTalonCoordinator := C.CString(params.CommonCfg.StorageTalonCoordinator.GetValue())
+	defer C.free(unsafe.Pointer(cTalonCoordinator))
+	cTalonNamespace := C.CString(params.CommonCfg.TalonNamespace())
+	defer C.free(unsafe.Pointer(cTalonNamespace))
 	defer C.free(unsafe.Pointer(cRootPath))
 	defer C.free(unsafe.Pointer(cStorageType))
 	storageConfig := C.CStorageConfig{
-		root_path:    cRootPath,
-		storage_type: cStorageType,
+		root_path:                       cRootPath,
+		storage_type:                    cStorageType,
+		talon_mode:                      C.uint32_t(params.CommonCfg.StorageTalonMode.GetAsUint32()),
+		talon_enabled_stages:            C.uint32_t(params.CommonCfg.StorageTalonEnabledStages.GetAsUint32()),
+		talon_small_read_threshold:      C.uint32_t(params.CommonCfg.StorageTalonSmallReadThreshold.GetAsUint32()),
+		talon_coordinator:               cTalonCoordinator,
+		talon_namespace:                 cTalonNamespace,
+		talon_block_size:                C.uint32_t(params.CommonCfg.StorageTalonBlockSize.GetAsUint32()),
+		talon_max_idle_per_addr:         C.uint32_t(params.CommonCfg.StorageTalonMaxIdlePerAddr.GetAsUint32()),
+		talon_enable_for_external_table: C.bool(params.CommonCfg.StorageTalonEnableForExternalTable.GetAsBool()),
 	}
 	status := C.InitArrowFileSystem(storageConfig)
 	return HandleCStatus(&status, "InitArrowFileSystem failed")
@@ -193,6 +226,10 @@ func InitRemoteArrowFileSystem(params *paramtable.ComponentParam) error {
 	cSslCACert := C.CString(params.MinioCfg.SslCACert.GetValue())
 	cGcpCredentialJSON := C.CString(params.MinioCfg.GcpCredentialJSON.GetValue())
 	cTLSMinVersion := C.CString(tlsMinVersionForStorage(params.MinioCfg.SslTLSMinVersion.GetValue()))
+	cTalonCoordinator := C.CString(params.CommonCfg.StorageTalonCoordinator.GetValue())
+	defer C.free(unsafe.Pointer(cTalonCoordinator))
+	cTalonNamespace := C.CString(params.CommonCfg.TalonNamespace())
+	defer C.free(unsafe.Pointer(cTalonNamespace))
 	defer C.free(unsafe.Pointer(cAddress))
 	defer C.free(unsafe.Pointer(cBucketName))
 	defer C.free(unsafe.Pointer(cAccessKey))
@@ -207,32 +244,42 @@ func InitRemoteArrowFileSystem(params *paramtable.ComponentParam) error {
 	defer C.free(unsafe.Pointer(cGcpCredentialJSON))
 	defer C.free(unsafe.Pointer(cTLSMinVersion))
 	storageConfig := C.CStorageConfig{
-		address:                cAddress,
-		bucket_name:            cBucketName,
-		access_key_id:          cAccessKey,
-		access_key_value:       cAccessValue,
-		root_path:              cRootPath,
-		storage_type:           cStorageType,
-		iam_endpoint:           cIamEndPoint,
-		cloud_provider:         cCloudProvider,
-		useSSL:                 C.bool(params.MinioCfg.UseSSL.GetAsBool()),
-		sslCACert:              cSslCACert,
-		useIAM:                 C.bool(params.MinioCfg.UseIAM.GetAsBool()),
-		log_level:              cLogLevel,
-		region:                 cRegion,
-		useVirtualHost:         C.bool(params.MinioCfg.UseVirtualHost.GetAsBool()),
-		requestTimeoutMs:       C.int64_t(params.MinioCfg.RequestTimeoutMs.GetAsInt64()),
-		gcp_credential_json:    cGcpCredentialJSON,
-		use_custom_part_upload: true,
-		max_connections:        C.uint32_t(params.MinioCfg.MaxConnections.GetAsInt()),
-		tls_min_version:        cTLSMinVersion,
-		use_crc32c_checksum:    C.bool(params.MinioCfg.UseCRC32C.GetAsBool()),
+		address:                         cAddress,
+		bucket_name:                     cBucketName,
+		access_key_id:                   cAccessKey,
+		access_key_value:                cAccessValue,
+		root_path:                       cRootPath,
+		storage_type:                    cStorageType,
+		iam_endpoint:                    cIamEndPoint,
+		cloud_provider:                  cCloudProvider,
+		useSSL:                          C.bool(params.MinioCfg.UseSSL.GetAsBool()),
+		sslCACert:                       cSslCACert,
+		useIAM:                          C.bool(params.MinioCfg.UseIAM.GetAsBool()),
+		log_level:                       cLogLevel,
+		region:                          cRegion,
+		useVirtualHost:                  C.bool(params.MinioCfg.UseVirtualHost.GetAsBool()),
+		requestTimeoutMs:                C.int64_t(params.MinioCfg.RequestTimeoutMs.GetAsInt64()),
+		gcp_credential_json:             cGcpCredentialJSON,
+		use_custom_part_upload:          true,
+		max_connections:                 C.uint32_t(params.MinioCfg.MaxConnections.GetAsInt()),
+		tls_min_version:                 cTLSMinVersion,
+		use_crc32c_checksum:             C.bool(params.MinioCfg.UseCRC32C.GetAsBool()),
+		crt_queue_sizes:                 C.uint32_t(params.MinioCfg.CRTQueueSizes.GetAsUint32()),
+		talon_mode:                      C.uint32_t(params.CommonCfg.StorageTalonMode.GetAsUint32()),
+		talon_enabled_stages:            C.uint32_t(params.CommonCfg.StorageTalonEnabledStages.GetAsUint32()),
+		talon_small_read_threshold:      C.uint32_t(params.CommonCfg.StorageTalonSmallReadThreshold.GetAsUint32()),
+		talon_coordinator:               cTalonCoordinator,
+		talon_namespace:                 cTalonNamespace,
+		talon_block_size:                C.uint32_t(params.CommonCfg.StorageTalonBlockSize.GetAsUint32()),
+		talon_max_idle_per_addr:         C.uint32_t(params.CommonCfg.StorageTalonMaxIdlePerAddr.GetAsUint32()),
+		talon_enable_for_external_table: C.bool(params.CommonCfg.StorageTalonEnableForExternalTable.GetAsBool()),
 	}
 
 	status := C.InitArrowFileSystem(storageConfig)
 	return HandleCStatus(&status, "InitArrowFileSystem failed")
 }
 
+// InitRemoteChunkManager initializes the singleton used for ordinary QueryNode IO.
 func InitRemoteChunkManager(params *paramtable.ComponentParam) error {
 	cAddress := C.CString(params.MinioCfg.Address.GetValue())
 	cBucketName := C.CString(params.MinioCfg.BucketName.GetValue())
@@ -252,6 +299,10 @@ func InitRemoteChunkManager(params *paramtable.ComponentParam) error {
 	cSslCACert := C.CString(params.MinioCfg.SslCACert.GetValue())
 	cGcpCredentialJSON := C.CString(params.MinioCfg.GcpCredentialJSON.GetValue())
 	cTLSMinVersion := C.CString(tlsMinVersionForStorage(params.MinioCfg.SslTLSMinVersion.GetValue()))
+	cTalonCoordinator := C.CString(params.CommonCfg.StorageTalonCoordinator.GetValue())
+	defer C.free(unsafe.Pointer(cTalonCoordinator))
+	cTalonNamespace := C.CString(params.CommonCfg.TalonNamespace())
+	defer C.free(unsafe.Pointer(cTalonNamespace))
 	defer C.free(unsafe.Pointer(cAddress))
 	defer C.free(unsafe.Pointer(cBucketName))
 	defer C.free(unsafe.Pointer(cAccessKey))
@@ -266,25 +317,34 @@ func InitRemoteChunkManager(params *paramtable.ComponentParam) error {
 	defer C.free(unsafe.Pointer(cGcpCredentialJSON))
 	defer C.free(unsafe.Pointer(cTLSMinVersion))
 	storageConfig := C.CStorageConfig{
-		address:             cAddress,
-		bucket_name:         cBucketName,
-		access_key_id:       cAccessKey,
-		access_key_value:    cAccessValue,
-		root_path:           cRootPath,
-		storage_type:        cStorageType,
-		iam_endpoint:        cIamEndPoint,
-		cloud_provider:      cCloudProvider,
-		useSSL:              C.bool(params.MinioCfg.UseSSL.GetAsBool()),
-		sslCACert:           cSslCACert,
-		useIAM:              C.bool(params.MinioCfg.UseIAM.GetAsBool()),
-		log_level:           cLogLevel,
-		region:              cRegion,
-		useVirtualHost:      C.bool(params.MinioCfg.UseVirtualHost.GetAsBool()),
-		requestTimeoutMs:    C.int64_t(params.MinioCfg.RequestTimeoutMs.GetAsInt64()),
-		gcp_credential_json: cGcpCredentialJSON,
-		max_connections:     C.uint32_t(params.MinioCfg.MaxConnections.GetAsInt()),
-		tls_min_version:     cTLSMinVersion,
-		use_crc32c_checksum: C.bool(params.MinioCfg.UseCRC32C.GetAsBool()),
+		address:                         cAddress,
+		bucket_name:                     cBucketName,
+		access_key_id:                   cAccessKey,
+		access_key_value:                cAccessValue,
+		root_path:                       cRootPath,
+		storage_type:                    cStorageType,
+		iam_endpoint:                    cIamEndPoint,
+		cloud_provider:                  cCloudProvider,
+		useSSL:                          C.bool(params.MinioCfg.UseSSL.GetAsBool()),
+		sslCACert:                       cSslCACert,
+		useIAM:                          C.bool(params.MinioCfg.UseIAM.GetAsBool()),
+		log_level:                       cLogLevel,
+		region:                          cRegion,
+		useVirtualHost:                  C.bool(params.MinioCfg.UseVirtualHost.GetAsBool()),
+		requestTimeoutMs:                C.int64_t(params.MinioCfg.RequestTimeoutMs.GetAsInt64()),
+		gcp_credential_json:             cGcpCredentialJSON,
+		max_connections:                 C.uint32_t(params.MinioCfg.MaxConnections.GetAsInt()),
+		tls_min_version:                 cTLSMinVersion,
+		use_crc32c_checksum:             C.bool(params.MinioCfg.UseCRC32C.GetAsBool()),
+		crt_queue_sizes:                 C.uint32_t(params.MinioCfg.CRTQueueSizes.GetAsUint32()),
+		talon_mode:                      C.uint32_t(params.CommonCfg.StorageTalonMode.GetAsUint32()),
+		talon_enabled_stages:            C.uint32_t(params.CommonCfg.StorageTalonEnabledStages.GetAsUint32()),
+		talon_small_read_threshold:      C.uint32_t(params.CommonCfg.StorageTalonSmallReadThreshold.GetAsUint32()),
+		talon_coordinator:               cTalonCoordinator,
+		talon_namespace:                 cTalonNamespace,
+		talon_block_size:                C.uint32_t(params.CommonCfg.StorageTalonBlockSize.GetAsUint32()),
+		talon_max_idle_per_addr:         C.uint32_t(params.CommonCfg.StorageTalonMaxIdlePerAddr.GetAsUint32()),
+		talon_enable_for_external_table: C.bool(params.CommonCfg.StorageTalonEnableForExternalTable.GetAsBool()),
 	}
 
 	status := C.InitRemoteChunkManagerSingleton(storageConfig)
@@ -413,8 +473,6 @@ func InitTieredStorage(params *paramtable.ComponentParam) error {
 	rejectRemoteVectorOutput := C.bool(params.QueryNodeCfg.TieredRejectRemoteVectorOutput.GetAsBool())
 	overloadedMemoryThresholdPercentage := C.float(memoryMaxRatio)
 	maxDiskUsagePercentage := C.float(diskMaxRatio)
-	diskPath := C.CString(params.LocalStorageCfg.Path.GetValue())
-	defer C.free(unsafe.Pointer(diskPath))
 
 	prefetchPoolThreads := C.uint32_t(hardware.GetCPUNum() * params.CommonCfg.LowPriorityThreadCoreCoefficient.GetAsInt())
 
@@ -428,7 +486,7 @@ func InitTieredStorage(params *paramtable.ComponentParam) error {
 		storageUsageTrackingEnabled,
 		evictionEnabled, cacheTouchWindowMs,
 		backgroundEvictionEnabled, evictionIntervalMs, cacheCellUnaccessedSurvivalTime,
-		overloadedMemoryThresholdPercentage, loadingResourceFactor, maxDiskUsagePercentage, diskPath,
+		overloadedMemoryThresholdPercentage, loadingResourceFactor, maxDiskUsagePercentage,
 		loadingTimeoutMs, warmupLoadingTimeoutMs, rejectRemoteVectorOutput, prefetchPoolThreads)
 
 	tieredEvictableMemoryCacheRatio := params.QueryNodeCfg.TieredEvictableMemoryCacheRatio.GetAsFloat()
@@ -719,6 +777,13 @@ func SetupCoreConfigChangelCallback() {
 			return nil
 		})
 
+		fanoutRatio := &paramtable.Get().QueryNodeCfg.SearchFanoutPoolSizeRatio
+		paramtable.Get().Watch(fanoutRatio.Key, config.NewHandler("querynode.searchfanout.poolsize", func(event *config.Event) {
+			if event.HasUpdated {
+				UpdateSearchFanoutThreadCoreCoefficient(fanoutRatio.GetAsFloat())
+			}
+		}))
+
 		paramtable.Get().CommonCfg.ThreadPoolMaxThreadsSize.RegisterCallback(func(ctx context.Context, key, oldValue, newValue string) error {
 			size, err := strconv.Atoi(newValue)
 			if err != nil {
@@ -824,9 +889,11 @@ func SetupCoreConfigChangelCallback() {
 			if err != nil {
 				return err
 			}
-			UpdateExprResCacheEnable(enable)
 			if enable {
+				// Applying the configuration enables the cache only on success.
 				UpdateExprResCacheConfig()
+			} else {
+				UpdateExprResCacheEnable(false)
 			}
 			return nil
 		})
@@ -840,6 +907,8 @@ func SetupCoreConfigChangelCallback() {
 		paramtable.Get().QueryNodeCfg.ExprResCacheMode.RegisterCallback(updateExprResCacheConfigCallback)
 		paramtable.Get().QueryNodeCfg.ExprResCacheMinEvalDurationUs.RegisterCallback(updateExprResCacheConfigCallback)
 		paramtable.Get().QueryNodeCfg.ExprResCacheAdmissionThreshold.RegisterCallback(updateExprResCacheConfigCallback)
+		paramtable.Get().QueryNodeCfg.ExprResCacheAdmissionDecayInterval.RegisterCallback(updateExprResCacheConfigCallback)
+		paramtable.Get().QueryNodeCfg.ExprResCacheMaterializationMaxBytes.RegisterCallback(updateExprResCacheConfigCallback)
 		paramtable.Get().QueryNodeCfg.ExprResCacheMemMaxBytes.RegisterCallback(updateExprResCacheConfigCallback)
 		paramtable.Get().QueryNodeCfg.ExprResCacheMemCompressionEnabled.RegisterCallback(updateExprResCacheConfigCallback)
 		paramtable.Get().QueryNodeCfg.ExprResCacheDiskMaxBytes.RegisterCallback(updateExprResCacheConfigCallback)

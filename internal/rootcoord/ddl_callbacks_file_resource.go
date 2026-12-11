@@ -19,9 +19,14 @@ package rootcoord
 import (
 	"context"
 	"fmt"
+	"io"
+	"math"
+
+	"github.com/cockroachdb/errors"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
+	"github.com/milvus-io/milvus/internal/util/fileresource"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -33,11 +38,6 @@ func (c *Core) broadcastAddFileResource(ctx context.Context, req *milvuspb.AddFi
 	}
 	if req.GetPath() == "" {
 		return merr.WrapErrParameterMissing("file resource path")
-	}
-	if exist, err := c.storage.Exist(ctx, req.GetPath()); err != nil {
-		return err
-	} else if !exist {
-		return merr.WrapErrParameterInvalidMsg("file resource path not exist")
 	}
 
 	// Resource changes conflict with schema DDL, which reserves resource refs.
@@ -51,30 +51,41 @@ func (c *Core) broadcastAddFileResource(ctx context.Context, req *milvuspb.AddFi
 		}
 	}()
 
+	// Keep the read bound and its final check consistent across the unlocked I/O.
+	// One extra byte distinguishes a complete read from truncation.
+	maxFileSize := min(Params.CommonCfg.FileResourceMaxFileSize.GetAsSize(), int64(math.MaxInt64-1))
 	var size int64
 	sizeChecked := false
 	for {
 		resource := c.meta.FindFileResource(ctx, req.GetName())
+		// An unchanged registration was already admitted under its original policy.
+		if resource == nil || resource.GetPath() != req.GetPath() {
+			resolvedPath, resolveErr := fileresource.RestrictSource(c.storage).ResolvePath(req.GetPath())
+			if resolveErr != nil {
+				return resolveErr
+			}
+			req.Path = resolvedPath
+		}
 		if resource != nil && resource.GetPath() != req.GetPath() {
 			return merr.WrapErrParameterInvalidMsg("file resource %s already exists", req.GetName())
 		}
 		if resource == nil {
-			if maxFileSize := Params.CommonCfg.FileResourceMaxFileSize.GetAsSize(); maxFileSize > 0 {
-				if !sizeChecked {
-					// Storage admission must not block unrelated DDL.
-					broadcaster.Close()
-					broadcaster = nil
-					size, err = c.storage.Size(ctx, req.GetPath())
-					if err != nil {
-						return err
-					}
-					broadcaster, err = broadcast.StartBroadcastWithResourceKeys(ctx, message.NewExclusiveClusterResourceKey())
-					if err != nil {
-						return err
-					}
-					sizeChecked = true
-					continue
+			if !sizeChecked {
+				// Storage admission must not block unrelated DDL.
+				broadcaster.Close()
+				broadcaster = nil
+				size, err = c.fileResourceAdmissionSize(ctx, req.GetPath(), maxFileSize)
+				if err != nil {
+					return err
 				}
+				broadcaster, err = broadcast.StartBroadcastWithResourceKeys(ctx, message.NewExclusiveClusterResourceKey())
+				if err != nil {
+					return err
+				}
+				sizeChecked = true
+				continue
+			}
+			if maxFileSize > 0 {
 				if size < 0 {
 					return merr.WrapErrIoFailedMsg("file resource %s reports negative size %d", req.GetPath(), size)
 				}
@@ -98,6 +109,35 @@ func (c *Core) broadcastAddFileResource(ctx context.Context, req *milvuspb.AddFi
 		_, err = broadcaster.Broadcast(ctx, msg)
 		return err
 	}
+}
+
+func (c *Core) fileResourceAdmissionSize(ctx context.Context, path string, limit int64) (int64, error) {
+	ctx, cancel := context.WithTimeout(ctx, Params.CommonCfg.FileResourceDownloadTimeout.GetAsDurationByParse())
+	defer cancel()
+	source := fileresource.RestrictSource(c.storage)
+	size, err := source.Size(ctx, path)
+	if errors.Is(err, merr.ErrIoKeyNotFound) {
+		return 0, merr.WrapErrParameterInvalidMsg("file resource path not exist")
+	}
+	if err != nil {
+		return 0, err
+	}
+	if limit <= 0 || size < 0 || size > limit {
+		return size, ctx.Err()
+	}
+	reader, err := source.Reader(ctx, path)
+	if err != nil {
+		return 0, err
+	}
+	size, err = io.Copy(io.Discard, io.LimitReader(reader, limit+1))
+	closeErr := reader.Close()
+	if err != nil {
+		return 0, merr.Wrap(err, "validate file resource")
+	}
+	if closeErr != nil {
+		return 0, merr.Wrap(closeErr, "close file resource")
+	}
+	return size, ctx.Err()
 }
 
 func (c *Core) broadcastRemoveFileResource(ctx context.Context, req *milvuspb.RemoveFileResourceRequest) (bool, error) {

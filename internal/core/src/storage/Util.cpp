@@ -14,6 +14,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <numeric>
+#include "milvus-storage/thread_pool.h"
+#include <folly/ScopeGuard.h>
 #include <algorithm>
 #include <atomic>
 #include <string_view>
@@ -27,6 +30,7 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <unordered_set>
 #include "common/FastMem.h"
 
 #include "arrow/array/builder_binary.h"
@@ -68,6 +72,7 @@
 #include "storage/RecordBatchSize.h"
 #include "storage/Types.h"
 #include "storage/Util.h"
+#include "storage/StatusToErrorCode.h"
 #include "common/Common.h"
 #include "common/Types.h"
 #include "common/VectorArray.h"
@@ -143,7 +148,8 @@ NormalizeExternalArrowByType(const std::shared_ptr<arrow::Array>& array,
                              int64_t dim,
                              bool nullable,
                              DataType element_type,
-                             const FieldMeta& field_meta);
+                             const FieldMeta& field_meta,
+                             std::string_view physical_column_name = {});
 
 enum class CloudProviderType : int8_t {
     UNKNOWN = 0,
@@ -516,7 +522,10 @@ AddOneBinaryToArrowBuilder(std::shared_ptr<arrow::ArrayBuilder> builder,
     auto binary_builder =
         std::dynamic_pointer_cast<arrow::BinaryBuilder>(builder);
     arrow::Status ast;
-    if (data == nullptr || length < 0) {
+    if (length == 0) {
+        // A valid sparse row with zero entries can have a null data pointer.
+        ast = binary_builder->AppendEmptyValue();
+    } else if (data == nullptr || length < 0) {
         ast = binary_builder->AppendNull();
     } else {
         ast = binary_builder->Append(data, length);
@@ -691,6 +700,16 @@ CreateArrowBuilder(DataType data_type,
     }
 }
 
+const std::string&
+GetGeometryDefaultWkb(const DefaultValueType& value) {
+    if (!value.has_bytes_data()) {
+        ThrowInfo(
+            ErrorCode::DataFormatBroken,
+            "cannot backfill GEOMETRY field with an invalid stored default");
+    }
+    return value.bytes_data();
+}
+
 std::shared_ptr<arrow::Scalar>
 CreateArrowScalarFromDefaultValue(const FieldMeta& field_meta) {
     const auto& default_var = field_meta.default_value();
@@ -730,6 +749,9 @@ CreateArrowScalarFromDefaultValue(const FieldMeta& field_meta) {
         case DataType::JSON:
             return std::make_shared<arrow::BinaryScalar>(
                 default_value.bytes_data());
+        case DataType::GEOMETRY:
+            return std::make_shared<arrow::BinaryScalar>(
+                GetGeometryDefaultWkb(default_value));
         default:
             ThrowInfo(DataTypeInvalid,
                       "unsupported default value data type {}",
@@ -1279,6 +1301,8 @@ CreateChunkManager(const StorageConfig& storage_config) {
 milvus_storage::ArrowFileSystemPtr
 InitArrowFileSystem(milvus::storage::StorageConfig storage_config) {
     StorageV2FSCache::Key conf;
+    conf.talon_mode = storage_config.talon_mode;
+    conf.talon_enabled_stages = storage_config.talon_enabled_stages;
     if (storage_config.storage_type == "local") {
         std::string path(storage_config.root_path);
         conf.root_path = path;
@@ -1305,6 +1329,12 @@ InitArrowFileSystem(milvus::storage::StorageConfig storage_config) {
         conf.max_connections = storage_config.max_connections;
         conf.tls_min_version = storage_config.tls_min_version;
         conf.use_crc32c_checksum = storage_config.use_crc32c_checksum;
+        conf.talon_small_read_threshold =
+            storage_config.talon_small_read_threshold;
+        conf.talon_coordinator = storage_config.talon_coordinator;
+        conf.talon_namespace = storage_config.talon_namespace;
+        conf.talon_block_size = storage_config.talon_block_size;
+        conf.talon_max_idle_per_addr = storage_config.talon_max_idle_per_addr;
     }
     return StorageV2FSCache::Instance().Get(conf);
 }
@@ -1489,9 +1519,8 @@ CreateFieldDataFromDefaultValue(
                 type,
                 nullable,
                 element_count,
-                GetTypedDefaultValue<std::string>(
-                    default_value,
-                    [](const auto& value) { return value.string_data(); }));
+                GetTypedDefaultValue<std::string>(default_value,
+                                                  GetGeometryDefaultWkb));
         case DataType::ARRAY:
             AssertInfo(!default_value.has_value(),
                        "ARRAY default values are not supported");
@@ -1598,12 +1627,14 @@ FetchFieldData(ChunkManager* cm, const std::vector<std::string>& remote_files) {
 }
 
 std::vector<FieldDataPtr>
-GetFieldDatasFromStorageV2(std::vector<std::vector<std::string>>& remote_files,
-                           int64_t field_id,
-                           DataType data_type,
-                           DataType element_type,
-                           int64_t dim,
-                           milvus_storage::ArrowFileSystemPtr fs) {
+GetFieldDatasFromStorageV2(
+    std::vector<std::vector<std::string>>& remote_files,
+    int64_t field_id,
+    DataType data_type,
+    DataType element_type,
+    int64_t dim,
+    milvus_storage::ArrowFileSystemPtr fs,
+    std::optional<proto::schema::TypeSchema> array_type) {
     AssertInfo(remote_files.size() > 0, "[StorageV2] remote files size is 0");
     std::vector<FieldDataPtr> field_data_list;
 
@@ -1718,7 +1749,7 @@ GetFieldDatasFromStorageV2(std::vector<std::vector<std::string>>& remote_files,
 
         // create a schema with only the field id
         auto field_schema = reader->schema()->field(col_offset)->Copy();
-        if (data_type == DataType::ARRAY &&
+        if (!array_type.has_value() && data_type == DataType::ARRAY &&
             field_schema->type()->id() == arrow::Type::LIST) {
             const auto outer =
                 std::static_pointer_cast<arrow::ListType>(field_schema->type());
@@ -1773,7 +1804,8 @@ GetFieldDatasFromStorageV2(std::vector<std::vector<std::string>>& remote_files,
                                              element_type,
                                              field_schema->nullable(),
                                              dim,
-                                             num_rows);
+                                             num_rows,
+                                             array_type);
                 for (const auto& chunked_array : chunked_arrays) {
                     field_data->FillFieldData(chunked_array);
                 }
@@ -1798,6 +1830,209 @@ GetFieldDatasFromStorageV2(std::vector<std::vector<std::string>>& remote_files,
     return field_data_list;
 }
 
+std::optional<size_t>
+ReadFieldDataFromManifestInto(const std::string& manifest_path,
+                              const FileManagerContext& context,
+                              size_t expected_rows,
+                              const std::function<uint8_t*()>& allocate) {
+    const auto& schema = context.fieldDataMeta.field_schema;
+    const auto type = static_cast<DataType>(schema.data_type());
+    const auto mapping =
+        context.storage_column_mappings.find(context.fieldDataMeta.field_id);
+    if (schema.nullable() || !IsVectorDataType(type) ||
+        type == DataType::VECTOR_ARRAY || IsSparseFloatVectorDataType(type) ||
+        !schema.external_field().empty() ||
+        (mapping != context.storage_column_mappings.end() &&
+         mapping->second.is_external_column)) {
+        return std::nullopt;
+    }
+    const auto& properties = context.loon_ffi_properties;
+    AssertInfo(properties != nullptr, "manifest reader properties are missing");
+    auto column = mapping != context.storage_column_mappings.end()
+                      ? mapping->second.storage_column_name
+                      : std::string{};
+    if (column.empty()) {
+        column = std::to_string(context.fieldDataMeta.field_id);
+    }
+    auto column_groups = std::make_shared<milvus_storage::api::ColumnGroups>(
+        GetLoonManifest(manifest_path, properties)->columnGroups());
+    for (size_t i = 0; i < column_groups->size(); ++i) {
+        const auto& group = column_groups->at(i);
+        if (std::find(group->columns.begin(), group->columns.end(), column) ==
+            group->columns.end()) {
+            continue;
+        }
+        if (group->format != LOON_FORMAT_PARQUET) {
+            return std::nullopt;
+        }
+        uint64_t source_rows = 0;
+        for (const auto& file : group->files) {
+            source_rows += file.end_index - file.start_index;
+        }
+        if (source_rows != expected_rows) {
+            return std::nullopt;
+        }
+        auto read = [&]() -> arrow::Result<size_t> {
+            auto columns = std::make_shared<std::vector<std::string>>(
+                std::vector<std::string>{column});
+            auto reader_properties = *properties;
+            const auto error = milvus_storage::api::SetValue(
+                reader_properties,
+                PROPERTY_READER_ASYNC_TASK_SPLIT_STRATEGY,
+                "bytes");
+            if (error.has_value()) {
+                return arrow::Status::Invalid(
+                    PROPERTY_READER_ASYNC_TASK_SPLIT_STRATEGY, ": ", *error);
+            }
+            auto reader = milvus_storage::api::Reader::create(
+                column_groups, nullptr, columns, reader_properties);
+            if (PluginLoader::GetInstance().getCipherPlugin()) {
+                reader->set_keyretriever([](const std::string& key_metadata) {
+                    return KeyRetriever().GetKey(key_metadata);
+                });
+            }
+            const auto parallelism =
+                milvus_storage::ThreadPoolHolder::GetParallelism();
+            auto pool =
+                milvus_storage::ThreadPoolHolder::GetThreadPool(parallelism);
+            ARROW_ASSIGN_OR_RAISE(auto chunks,
+                                  reader->get_chunk_reader_async(i, columns)
+                                      .via(pool.get())
+                                      .get());
+            std::vector<int64_t> chunk_indices(
+                chunks->total_number_of_chunks());
+            std::iota(chunk_indices.begin(), chunk_indices.end(), 0);
+            auto batches_future =
+                chunks->get_chunks_async(chunk_indices, parallelism)
+                    .via(pool.get());
+            // Keep the reader alive if allocation fails while I/O is in flight.
+            auto wait_for_read = folly::makeGuard([&] {
+                if (batches_future.valid()) {
+                    batches_future.wait();
+                }
+            });
+            const auto row_bytes =
+                vector_bytes_per_element(type, context.indexMeta.dim);
+            auto* destination = allocate();
+            // The parallel copies establish destination pages after decoding.
+            ARROW_ASSIGN_OR_RAISE(auto batches,
+                                  std::move(batches_future).get());
+            std::vector<folly::Future<arrow::Status>> copies;
+            copies.reserve(std::min(batches.size(), parallelism));
+            std::vector<size_t> offsets;
+            offsets.reserve(batches.size());
+            // An input error or submission failure must not release the
+            // destination while previously submitted copies are still writing.
+            auto wait_for_copies = folly::makeGuard([&] {
+                for (auto& copy : copies) {
+                    if (copy.valid()) {
+                        copy.wait();
+                    }
+                }
+            });
+            size_t rows = 0;
+            // Storage restores chunk order after asynchronous completion.
+            // Assign disjoint destinations in that order; copies can then run
+            // independently on the existing read pool.
+            for (auto& batch : batches) {
+                if (batch->num_columns() != 1) {
+                    return arrow::Status::Invalid(
+                        "Vector input requires a single projected column");
+                }
+                if (rows > expected_rows ||
+                    batch->num_rows() > expected_rows - rows) {
+                    return arrow::Status::Invalid(
+                        "Vector input does not match its destination");
+                }
+                offsets.push_back(rows * row_bytes);
+                rows += batch->num_rows();
+            }
+            if (rows != expected_rows) {
+                return arrow::Status::Invalid(
+                    "Vector input returned an unexpected row count");
+            }
+            // Group adjacent batches into a bounded number of copy tasks.
+            // Each task still starts only after every read/decode completed.
+            const auto copy_tasks = std::min(batches.size(), parallelism);
+            for (size_t task = 0; task < copy_tasks; ++task) {
+                const auto first = task * batches.size() / copy_tasks;
+                const auto last = (task + 1) * batches.size() / copy_tasks;
+                copies.push_back(
+                    folly::via(pool.get(), [&, first, last]() -> arrow::Status {
+                        for (size_t index = first; index < last; ++index) {
+                            const auto& batch = batches[index];
+                            auto values = batch->column(0);
+                            if (values->type_id() !=
+                                    arrow::Type::FIXED_SIZE_BINARY ||
+                                values->null_count() != 0) {
+                                return arrow::Status::Invalid(
+                                    "Vector input requires non-null fixed-size "
+                                    "binary values");
+                            }
+                            auto binary = std::static_pointer_cast<
+                                arrow::FixedSizeBinaryArray>(values);
+                            if (binary->byte_width() != row_bytes) {
+                                return arrow::Status::Invalid(
+                                    "Vector input does not match its "
+                                    "destination");
+                            }
+                            std::memcpy(destination + offsets[index],
+                                        binary->raw_values(),
+                                        batch->num_rows() * row_bytes);
+                            batches[index].reset();
+                        }
+                        return arrow::Status::OK();
+                    }));
+            }
+            for (auto& copy : copies) {
+                ARROW_RETURN_NOT_OK(std::move(copy).get());
+            }
+            return rows;
+        }();
+        if (!read.ok()) {
+            ThrowInfo(ArrowStatusToErrorCode(read.status()),
+                      "failed to read manifest input: {}",
+                      read.status().ToString());
+        }
+        return read.ValueOrDie();
+    }
+    return std::nullopt;
+}
+
+struct ResolvedManifestColumn {
+    std::string column_name;
+    bool is_external = false;
+    bool is_ordinary_external_struct_child = false;
+};
+
+static ResolvedManifestColumn
+ResolveNonMilvusTableManifestColumn(
+    const proto::schema::FieldSchema& field_schema,
+    int64_t field_id,
+    const std::optional<StorageColumnMapping>& storage_column_mapping) {
+    ResolvedManifestColumn resolved;
+    const auto& ext_field = field_schema.external_field();
+    const auto physical = ResolvePhysicalColumnMapping(false, field_schema);
+    if (storage_column_mapping.has_value() &&
+        !storage_column_mapping->storage_column_name.empty()) {
+        resolved.column_name = storage_column_mapping->storage_column_name;
+        resolved.is_external = storage_column_mapping->is_external_column;
+    } else if (!ext_field.empty()) {
+        resolved.column_name = physical.storage_column_name;
+        resolved.is_external = true;
+    } else {
+        resolved.column_name = std::to_string(field_id);
+        if (storage_column_mapping.has_value()) {
+            resolved.is_external = storage_column_mapping->is_external_column;
+        }
+    }
+    resolved.is_ordinary_external_struct_child =
+        !ext_field.empty() &&
+        resolved.column_name == physical.storage_column_name &&
+        resolved.column_name != ext_field;
+    return resolved;
+}
+
 void
 IterateFieldDataFromManifest(
     const std::string& manifest_path,
@@ -1808,31 +2043,49 @@ IterateFieldDataFromManifest(
     std::optional<DataType> element_type,
     std::optional<StorageColumnMapping> storage_column_mapping,
     const std::function<void(FieldDataPtr)>& consumer,
-    int64_t max_inflight_bytes) {
+    int64_t max_inflight_bytes,
+    std::optional<proto::schema::TypeSchema> array_type) {
     AssertInfo(max_inflight_bytes > 0,
                "max_inflight_bytes must be positive, got {}",
                max_inflight_bytes);
     auto loon_manifest = GetLoonManifest(manifest_path, loon_ffi_properties);
     auto column_groups = std::make_shared<milvus_storage::api::ColumnGroups>(
         loon_manifest->columnGroups());
+    const auto field_id_mapping = ReadMilvusTableFieldIdMapping(*column_groups);
 
     // Determine the column name to use. New index-build callers pass the
     // storage column mapping through FileManagerContext. The fallback keeps
     // direct test callers and older internal paths on the existing behavior.
-    std::string column_name;
     const auto& ext_field = field_meta.field_schema.external_field();
-    bool is_external = false;
-    if (storage_column_mapping.has_value()) {
-        column_name = storage_column_mapping->storage_column_name;
-        is_external = storage_column_mapping->is_external_column;
-    } else if (!ext_field.empty()) {
-        column_name = ext_field;
+    const auto resolved = ResolveNonMilvusTableManifestColumn(
+        field_meta.field_schema, field_meta.field_id, storage_column_mapping);
+    std::string column_name = resolved.column_name;
+    bool is_external = resolved.is_external;
+
+    const auto missing_field = [&]() {
+        // External mappings become readable only after explicit refresh.
+        // Silent empty return allows index builders to synthesize NULL/default
+        // rows; report a retriable error instead so they retry the refreshed
+        // manifest.
+        if (is_external) {
+            ThrowInfo(FieldNotLoaded,
+                      "mapped external field {} ({}) is not available in the "
+                      "current segment manifest; run RefreshExternalCollection "
+                      "before accessing this field",
+                      field_meta.field_id,
+                      ext_field);
+        }
+    };
+
+    if (field_id_mapping != nullptr) {
         is_external = true;
-    } else {
-        column_name = std::to_string(field_meta.field_id);
-    }
-    if (column_name.empty()) {
-        column_name = std::to_string(field_meta.field_id);
+        const auto mapped =
+            field_id_mapping->physical_columns.find(field_meta.field_id);
+        if (mapped == field_id_mapping->physical_columns.end()) {
+            missing_field();
+            return;
+        }
+        column_name = mapped->second;
     }
 
     // TODO remove manual check after loon support read null for non-exists field
@@ -1848,6 +2101,7 @@ IterateFieldDataFromManifest(
     };
     bool field_exists = column_exists(column_name);
     if (!field_exists) {
+        missing_field();
         return;
     }
 
@@ -1862,6 +2116,14 @@ IterateFieldDataFromManifest(
         }
         normalize_field_meta =
             std::make_shared<const FieldMeta>(FieldMeta::ParseFrom(schema));
+        if (!field_id_mapping && resolved.is_ordinary_external_struct_child &&
+            !IsOrdinaryExternalStructChildBound(
+                *normalize_field_meta,
+                true,
+                ReadExternalStructBindings(*loon_manifest).get())) {
+            missing_field();
+            return;
+        }
     }
 
     // External tables: schemaless reader - let the reader derive types from
@@ -2076,21 +2338,26 @@ IterateFieldDataFromManifest(
                                           dim,
                                           nullable,
                                           normalize_field_meta,
+                                          array_type,
                                           num_rows]() -> FieldDataPtr {
             auto raw_column = batch->GetColumnByName(column_name);
             if (is_external) {
-                raw_column =
-                    NormalizeExternalArrowByType(raw_column,
-                                                 data_type_v,
-                                                 dim,
-                                                 nullable,
-                                                 element_type_v,
-                                                 *normalize_field_meta);
+                raw_column = NormalizeExternalArrowByType(raw_column,
+                                                          data_type_v,
+                                                          dim,
+                                                          nullable,
+                                                          element_type_v,
+                                                          *normalize_field_meta,
+                                                          column_name);
             }
             auto chunked_array =
                 std::make_shared<arrow::ChunkedArray>(raw_column);
-            auto field_data = CreateFieldData(
-                data_type_v, element_type_v, nullable, dim, num_rows);
+            auto field_data = CreateFieldData(data_type_v,
+                                              element_type_v,
+                                              nullable,
+                                              dim,
+                                              num_rows,
+                                              array_type);
             field_data->FillFieldData(chunked_array);
             return field_data;
         });
@@ -2147,7 +2414,8 @@ GetFieldDatasFromManifest(
     std::optional<DataType> data_type,
     int64_t dim,
     std::optional<DataType> element_type,
-    std::optional<StorageColumnMapping> storage_column_mapping) {
+    std::optional<StorageColumnMapping> storage_column_mapping,
+    std::optional<proto::schema::TypeSchema> array_type) {
     std::vector<FieldDataPtr> field_datas;
     IterateFieldDataFromManifest(
         manifest_path,
@@ -2164,7 +2432,8 @@ GetFieldDatasFromManifest(
         // would only pin extra source arrow batches on top of the full
         // column. Keep it small; overlap still happens, the peak does not
         // grow by half a gigabyte per concurrent build.
-        kAccumulatingInflightBytes);
+        kAccumulatingInflightBytes,
+        std::move(array_type));
     return field_datas;
 }
 
@@ -2346,6 +2615,133 @@ GetTextFieldDatasFromManifest(
     return field_datas;
 }
 
+int64_t
+CountMissingStructTextElements(const FieldMeta& meta,
+                               const FieldDataPtr& sibling) {
+    AssertInfo(
+        meta.is_struct_varchar() && meta.is_element_nullable(),
+        "missing text elements require an element-nullable struct child");
+    AssertInfo(sibling != nullptr, "missing struct text sibling batch is null");
+    const int64_t rows = sibling->Length();
+    if (rows == 0) {
+        return 0;
+    }
+    const auto sibling_type = sibling->get_data_type();
+    const bool native_array =
+        sibling_type == DataType::ARRAY &&
+        dynamic_cast<const FieldData<ArrayValue>*>(sibling.get()) != nullptr;
+    const ArrayValue* array_values =
+        native_array ? static_cast<const ArrayValue*>(sibling->Data())
+                     : nullptr;
+    const Array* legacy_arrays =
+        (sibling_type == DataType::ARRAY && !native_array)
+            ? static_cast<const Array*>(sibling->Data())
+            : nullptr;
+    const FieldData<VectorArray>* vector_array = nullptr;
+    const VectorArray* vec_arrays = nullptr;
+    int64_t valid_rows = 0;
+    if (sibling_type == DataType::ARRAY) {
+    } else if (sibling_type == DataType::VECTOR_ARRAY) {
+        vector_array =
+            dynamic_cast<const FieldData<VectorArray>*>(sibling.get());
+        AssertInfo(vector_array != nullptr,
+                   "struct text shape source has incompatible vector array "
+                   "field data");
+        valid_rows = vector_array->get_valid_rows();
+        vec_arrays = static_cast<const VectorArray*>(sibling->Data());
+    } else {
+        ThrowInfo(DataFormatBroken,
+                  "struct text shape source has incompatible type {}",
+                  sibling_type);
+    }
+
+    const uint8_t* valid_data =
+        sibling->IsNullable() ? sibling->ValidData() : nullptr;
+    AssertInfo(!sibling->IsNullable() || valid_data != nullptr,
+               "nullable struct text sibling batch has no validity bitmap");
+
+    int64_t elements = 0;
+    for (int64_t row = 0, physical_row = 0; row < rows; ++row) {
+        if (valid_data != nullptr &&
+            ((valid_data[row >> 3] >> (row & 0x07)) & 1) == 0) {
+            if (!meta.is_nullable()) {
+                ThrowInfo(DataFormatBroken,
+                          "non-nullable struct text field {} has null sibling "
+                          "row {}",
+                          meta.get_id().get(),
+                          row);
+            }
+            continue;
+        }
+        if (sibling_type == DataType::ARRAY) {
+            elements += native_array ? array_values[row].size()
+                                     : legacy_arrays[row].length();
+        } else {
+            // FieldDataVectorArrayImpl compacts valid rows in data_ without
+            // overriding RawValue, so read via physical valid-row index.
+            AssertInfo(physical_row < valid_rows,
+                       "vector array sibling valid row count mismatch");
+            elements += vec_arrays[physical_row++].length();
+        }
+    }
+    return elements;
+}
+
+std::optional<proto::schema::FieldSchema>
+SelectPresentManifestField(
+    const std::string& manifest_path,
+    const std::shared_ptr<const milvus_storage::api::Properties>&
+        loon_ffi_properties,
+    const std::vector<proto::schema::FieldSchema>& candidates,
+    const std::unordered_map<int64_t, StorageColumnMapping>&
+        storage_column_mappings) {
+    AssertInfo(loon_ffi_properties != nullptr,
+               "manifest reader properties are missing");
+    auto loon_manifest = GetLoonManifest(manifest_path, loon_ffi_properties);
+    const auto& column_groups = loon_manifest->columnGroups();
+    std::unordered_set<std::string> present_columns;
+    for (size_t i = 0; i < column_groups.size(); ++i) {
+        const auto& group = column_groups[i];
+        present_columns.insert(group->columns.begin(), group->columns.end());
+    }
+    if (present_columns.empty()) {
+        ThrowInfo(
+            DataFormatBroken,
+            "struct text-index source manifest contains no physical fields");
+    }
+    const auto field_id_mapping = ReadMilvusTableFieldIdMapping(column_groups);
+    const auto bindings = ReadExternalStructBindings(*loon_manifest);
+    for (const auto& candidate : candidates) {
+        std::string column_name;
+        if (field_id_mapping != nullptr) {
+            const auto mapped =
+                field_id_mapping->physical_columns.find(candidate.fieldid());
+            if (mapped == field_id_mapping->physical_columns.end()) {
+                continue;
+            }
+            column_name = mapped->second;
+        } else {
+            const auto it = storage_column_mappings.find(candidate.fieldid());
+            const auto mapping =
+                it != storage_column_mappings.end()
+                    ? std::optional<StorageColumnMapping>(it->second)
+                    : std::nullopt;
+            const auto resolved = ResolveNonMilvusTableManifestColumn(
+                candidate, candidate.fieldid(), mapping);
+            column_name = resolved.column_name;
+            if (resolved.is_ordinary_external_struct_child &&
+                !IsOrdinaryExternalStructChildBound(
+                    FieldMeta::ParseFrom(candidate), true, bindings.get())) {
+                continue;
+            }
+        }
+        if (present_columns.count(column_name) > 0) {
+            return candidate;
+        }
+    }
+    return std::nullopt;
+}
+
 std::vector<FieldDataPtr>
 CacheRawDataAndFillMissing(const MemFileManagerImplPtr& file_manager,
                            const Config& config) {
@@ -2357,6 +2753,17 @@ CacheRawDataAndFillMissing(const MemFileManagerImplPtr& file_manager,
             .value_or(0);
     for (auto& field_data : field_datas) {
         lack_binlog_rows -= field_data->get_num_rows();
+    }
+
+    const auto& field_schema = file_manager->GetFieldDataMeta().field_schema;
+    if (index::GetValueFromConfig<bool>(config, "is_text_match")
+            .value_or(false) &&
+        field_schema.data_type() == proto::schema::DataType::Array &&
+        IsStructSubField(field_schema.name()) && lack_binlog_rows != 0) {
+        ThrowInfo(DataFormatBroken,
+                  "struct text field {} does not cover every segment row; "
+                  "missing row positions are unknown",
+                  field_schema.fieldid());
     }
 
     if (lack_binlog_rows > 0) {
@@ -2425,9 +2832,17 @@ GetFieldIDList(FieldId column_group_id,
 std::vector<int64_t>
 GetPackedFileColumnFieldIDs(const milvus_storage::ArrowFileSystemPtr& fs,
                             const std::string& filepath) {
+    return GetPackedFileColumnFieldIDs(fs, filepath, GetReaderProperties());
+}
+
+std::vector<int64_t>
+GetPackedFileColumnFieldIDs(
+    const milvus_storage::ArrowFileSystemPtr& fs,
+    const std::string& filepath,
+    const parquet::ReaderProperties& reader_properties) {
     // Opening the reader reads the footer only; no column data is fetched.
     auto reader_result = milvus_storage::MakeArrowFileReader(
-        *fs, filepath, GetReaderProperties(), GetArrowReaderProperties());
+        *fs, filepath, reader_properties, GetArrowReaderProperties());
     if (!reader_result.ok()) {
         // Keep the classification the filesystem attached (a transient
         // storage failure stays retriable, a missing object stays permanent).
@@ -2774,26 +3189,30 @@ NormalizeVectorArraysToFixedSizeBinary(const arrow::ArrayVector& arrays,
                        FieldErrorSuffix(field_meta),
                        elem_bit_width);
             int elem_byte_size = elem_bit_width / 8;
-            auto raw = reinterpret_cast<const uint8_t*>(
-                values->data()->buffers[1]->data());
-            for (int64_t i = 0; i < num_rows; i++) {
-                if (array->IsValid(i)) {
-                    auto offset = list_array->value_offset(i);
-                    auto actual_length =
-                        list_array->value_offset(i + 1) - offset;
-                    AssertInfo(actual_length == expected_list_length,
-                               "vector list length mismatch{}, expected {}, "
-                               "actual {} at row {}",
-                               FieldErrorSuffix(field_meta),
-                               expected_list_length,
-                               actual_length,
-                               i);
-                    if (should_copy_row(
-                            values, offset, offset + actual_length, i)) {
-                        milvus::fastmem::FastMemcpy(
-                            dst + i * byte_width,
-                            raw + offset * elem_byte_size,
-                            byte_width);
+            if (num_rows > 0) {
+                auto raw = reinterpret_cast<const uint8_t*>(
+                    values->data()->buffers[1]->data());
+                for (int64_t i = 0; i < num_rows; i++) {
+                    if (array->IsValid(i)) {
+                        auto offset = list_array->value_offset(i);
+                        auto actual_length =
+                            list_array->value_offset(i + 1) - offset;
+                        if (!(actual_length == expected_list_length)) {
+                            ThrowInfo(ErrorCode::DataFormatBroken,
+                                      "vector list length mismatch{}, "
+                                      "expected {}, actual {} at row {}",
+                                      FieldErrorSuffix(field_meta),
+                                      expected_list_length,
+                                      actual_length,
+                                      i);
+                        }
+                        if (should_copy_row(
+                                values, offset, offset + actual_length, i)) {
+                            milvus::fastmem::FastMemcpy(
+                                dst + i * byte_width,
+                                raw + offset * elem_byte_size,
+                                byte_width);
+                        }
                     }
                 }
             }
@@ -2815,22 +3234,29 @@ NormalizeVectorArraysToFixedSizeBinary(const arrow::ArrayVector& arrays,
                        FieldErrorSuffix(field_meta),
                        elem_bit_width);
             int elem_byte_size = elem_bit_width / 8;
-            AssertInfo(fsl_array->value_length() == expected_list_length,
-                       "vector list length mismatch{}, expected {}, actual {}",
-                       FieldErrorSuffix(field_meta),
-                       expected_list_length,
-                       fsl_array->value_length());
-            auto raw = reinterpret_cast<const uint8_t*>(
-                values->data()->buffers[1]->data());
-            for (int64_t i = 0; i < num_rows; i++) {
-                if (array->IsValid(i)) {
-                    auto offset = fsl_array->value_offset(i);
-                    if (should_copy_row(
-                            values, offset, offset + expected_list_length, i)) {
-                        milvus::fastmem::FastMemcpy(
-                            dst + i * byte_width,
-                            raw + offset * elem_byte_size,
-                            byte_width);
+            if (!(fsl_array->value_length() == expected_list_length)) {
+                ThrowInfo(
+                    ErrorCode::DataFormatBroken,
+                    "vector list length mismatch{}, expected {}, actual {}",
+                    FieldErrorSuffix(field_meta),
+                    expected_list_length,
+                    fsl_array->value_length());
+            }
+            if (num_rows > 0) {
+                auto raw = reinterpret_cast<const uint8_t*>(
+                    values->data()->buffers[1]->data());
+                for (int64_t i = 0; i < num_rows; i++) {
+                    if (array->IsValid(i)) {
+                        auto offset = fsl_array->value_offset(i);
+                        if (should_copy_row(values,
+                                            offset,
+                                            offset + expected_list_length,
+                                            i)) {
+                            milvus::fastmem::FastMemcpy(
+                                dst + i * byte_width,
+                                raw + offset * elem_byte_size,
+                                byte_width);
+                        }
                     }
                 }
             }
@@ -2873,6 +3299,10 @@ NormalizeVectorArraysToFixedSizeBinary(const arrow::ArrayVector& arrays,
 // Arrow type normalization helpers for external table loading
 // ============================================================
 
+// Forward decl: defined alongside CanonicalizeArrowVariants below.
+static std::shared_ptr<arrow::Buffer>
+RebuildNullBitmap(const std::shared_ptr<arrow::Array>& array);
+
 arrow::ArrayVector
 ConvertFixedSizeBinaryToBinary(const arrow::ArrayVector& arrays) {
     arrow::ArrayVector result;
@@ -2910,10 +3340,10 @@ ConvertFixedSizeBinaryToBinary(const arrow::ArrayVector& arrays) {
             }
         }
 
-        // Reuse the original null bitmap
+        // The new buffers start at zero, even when the input is sliced.
         auto bin_data = arrow::ArrayData::Make(arrow::binary(),
                                                n,
-                                               {fsb->data()->buffers[0],
+                                               {RebuildNullBitmap(fsb),
                                                 std::move(offsets_buf),
                                                 std::move(data_buf)},
                                                fsb->null_count(),
@@ -2940,10 +3370,6 @@ ConvertStringArrayToBinary(const arrow::ArrayVector& arrays) {
     }
     return result;
 }
-
-// Forward decl: defined alongside CanonicalizeArrowVariants below.
-static std::shared_ptr<arrow::Buffer>
-RebuildNullBitmap(const std::shared_ptr<arrow::Array>& array);
 
 // Rebuild null bitmap as a fresh buffer at offset=0.
 // Required when constructing a new arrow::Array that does not share the
@@ -2982,7 +3408,8 @@ RebuildNullBitmap(const std::shared_ptr<arrow::Array>& array) {
 //   FIXED_SIZE_LIST            -> FIXED_SIZE_LIST (recurses into inner values)
 //   anything else              -> unchanged
 std::shared_ptr<arrow::Array>
-CanonicalizeArrowVariants(const std::shared_ptr<arrow::Array>& array) {
+CanonicalizeArrowVariants(const std::shared_ptr<arrow::Array>& array,
+                          bool discard_null_list_payload) {
     const auto tid = array->type_id();
 
     // Variable-length string variants -> STRING
@@ -3130,7 +3557,7 @@ CanonicalizeArrowVariants(const std::shared_ptr<arrow::Array>& array) {
                           "child values",
                           i);
             }
-            if (array->IsNull(i) && length != 0) {
+            if (!discard_null_list_payload && array->IsNull(i) && length != 0) {
                 ThrowInfo(ErrorCode::DataFormatBroken,
                           "CanonicalizeArrowVariants: null list row {} has "
                           "a non-empty child range",
@@ -3180,10 +3607,42 @@ CanonicalizeArrowVariants(const std::shared_ptr<arrow::Array>& array) {
                       "CanonicalizeArrowVariants: list has no child values");
         }
 
-        auto canonical_values = CanonicalizeArrowVariants(values);
+        // External Arrow null lists may own hidden child ranges. Remove them
+        // before recursion: invisible nested values must not affect validation.
+        bool compacted = false;
+        if (discard_null_list_payload) {
+            int64_t next = 0;
+            arrow::ArrayVector visible;
+            for (int64_t i = 0; i < array->length(); ++i) {
+                auto [start, end] = ranges[i];
+                const int64_t length = array->IsNull(i) ? 0 : end - start;
+                compacted |= start != next || end != next + length;
+                if (length > 0) {
+                    visible.push_back(values->Slice(start, length));
+                }
+                ranges[i] = {next, next + length};
+                next += length;
+            }
+            compacted |= next != values->length();
+            if (compacted) {
+                if (visible.empty()) {
+                    values = values->Slice(0, 0);
+                } else {
+                    auto result = arrow::Concatenate(visible);
+                    if (!result.ok()) {
+                        ThrowInfo(ArrowStatusToErrorCode(result.status()),
+                                  "compact external list: {}",
+                                  result.status().ToString());
+                    }
+                    values = result.ValueOrDie();
+                }
+            }
+        }
+        auto canonical_values =
+            CanonicalizeArrowVariants(values, discard_null_list_payload);
 
         // Fast path: already canonical LIST and inner unchanged -> return as-is
-        if (tid == arrow::Type::LIST &&
+        if (tid == arrow::Type::LIST && !compacted &&
             canonical_values.get() == values.get()) {
             return array;
         }
@@ -3240,7 +3699,8 @@ CanonicalizeArrowVariants(const std::shared_ptr<arrow::Array>& array) {
     if (tid == arrow::Type::FIXED_SIZE_LIST) {
         auto fsl = std::static_pointer_cast<arrow::FixedSizeListArray>(array);
         auto inner = fsl->values();
-        auto canonical_inner = CanonicalizeArrowVariants(inner);
+        auto canonical_inner =
+            CanonicalizeArrowVariants(inner, discard_null_list_payload);
         if (canonical_inner.get() == inner.get()) {
             return array;
         }
@@ -3522,7 +3982,8 @@ NormalizeVectorArrayInner(const arrow::ArrayVector& arrays,
 // FieldMeta overload: extracts parameters and delegates.
 std::shared_ptr<arrow::Array>
 NormalizeExternalArrow(const std::shared_ptr<arrow::Array>& array,
-                       const FieldMeta& field_meta) {
+                       const FieldMeta& field_meta,
+                       std::string_view physical_column_name) {
     auto dt = field_meta.get_data_type();
     int64_t dim = (IsVectorDataType(dt) && !IsSparseFloatVectorDataType(dt))
                       ? field_meta.get_dim()
@@ -3530,21 +3991,28 @@ NormalizeExternalArrow(const std::shared_ptr<arrow::Array>& array,
     auto element_type = IsVectorArrayDataType(dt) || IsArrayDataType(dt)
                             ? field_meta.get_element_type()
                             : DataType::NONE;
-    return NormalizeExternalArrowByType(
-        array, dt, dim, field_meta.is_nullable(), element_type, field_meta);
+    return NormalizeExternalArrowByType(array,
+                                        dt,
+                                        dim,
+                                        field_meta.is_nullable(),
+                                        element_type,
+                                        field_meta,
+                                        physical_column_name);
 }
 
 // Load path: batch wrapper.
 arrow::ArrayVector
 NormalizeArrowForChunkWriter(const arrow::ArrayVector& arrays,
-                             const FieldMeta& field_meta) {
+                             const FieldMeta& field_meta,
+                             std::string_view physical_column_name) {
     if (arrays.empty()) {
         return arrays;
     }
     arrow::ArrayVector result;
     result.reserve(arrays.size());
     for (const auto& arr : arrays) {
-        result.push_back(NormalizeExternalArrow(arr, field_meta));
+        result.push_back(
+            NormalizeExternalArrow(arr, field_meta, physical_column_name));
     }
     return result;
 }
@@ -3932,13 +4400,219 @@ NormalizeExternalSparseVector(const std::shared_ptr<arrow::Array>& array,
     return result;
 }
 
+// Validate untrusted native-list projections without materializing a second
+// copy just for refresh sampling. Chunk builders still validate their buffers.
+static void
+ValidateProjectedArray(const std::shared_ptr<arrow::Array>& array,
+                       const proto::schema::TypeSchema& type,
+                       const FieldMeta& field_meta) {
+    if (!type.nullable() && array->null_count() != 0) {
+        ThrowInfo(ErrorCode::DataFormatBroken,
+                  "non-nullable Struct child contains null values{}",
+                  FieldErrorSuffix(field_meta));
+    }
+    if (type.has_array_element()) {
+        auto list = std::dynamic_pointer_cast<arrow::ListArray>(array);
+        if (!list) {
+            AssertExternalArrowType(array, "list", field_meta);
+        }
+        ValidateProjectedArray(
+            list->values(), type.array_element(), field_meta);
+    } else {
+        auto expected = GetArrowDataType(DataType(type.leaf_type()));
+        if (!array->type()->Equals(expected)) {
+            AssertExternalArrowType(array, expected->ToString(), field_meta);
+        }
+    }
+}
+
+// Ordinary Struct parents project to the existing per-child List layout.
+// Numeric snapshot columns already contain flat leaves. Physical identity lets
+// us reject malformed ordinary parents without rejecting those snapshot leaves.
+static std::shared_ptr<arrow::Array>
+ProjectExternalStructColumn(const std::shared_ptr<arrow::Array>& input,
+                            const FieldMeta& field_meta,
+                            std::string_view physical_column_name) {
+    auto logical_parent = GetStructNameForArrayField(field_meta);
+    if (!field_meta.is_external_field() || !logical_parent.has_value()) {
+        return input;
+    }
+    auto external_path =
+        ParseStructSubFieldPath(field_meta.get_external_field());
+    const std::string parent_name = external_path.has_value()
+                                        ? external_path->first
+                                        : logical_parent.value();
+    const std::string child_name =
+        external_path.has_value() ? external_path->second
+                                  : field_meta.get_name().get().substr(
+                                        logical_parent->size() + 1,
+                                        field_meta.get_name().get().size() -
+                                            logical_parent->size() - 2);
+    if (!input) {
+        ThrowInfo(ErrorCode::DataFormatBroken,
+                  "missing Struct column {}",
+                  parent_name);
+    }
+    const auto tid = input->type_id();
+    const auto& children = input->data()->child_data;
+    const bool list_of_struct =
+        (tid == arrow::Type::LIST || tid == arrow::Type::LARGE_LIST ||
+         tid == arrow::Type::LIST_VIEW ||
+         tid == arrow::Type::FIXED_SIZE_LIST) &&
+        children.size() == 1 && children.front() &&
+        children.front()->type->id() == arrow::Type::STRUCT;
+    if (physical_column_name != parent_name && tid != arrow::Type::STRUCT &&
+        !list_of_struct) {
+        return input;
+    }
+    auto valid = input->ValidateFull();
+    if (!valid.ok()) {
+        ThrowInfo(ErrorCode::DataFormatBroken,
+                  "invalid Struct source{}: {}",
+                  FieldErrorSuffix(field_meta),
+                  valid.ToString());
+    }
+    std::shared_ptr<arrow::StructArray> objects;
+    std::vector<std::pair<int64_t, int64_t>> ranges;
+    auto collect = [&](const auto& list) {
+        objects = std::dynamic_pointer_cast<arrow::StructArray>(list->values());
+        if (objects) {
+            ranges.reserve(list->length());
+            for (int64_t row = 0; row < list->length(); ++row) {
+                ranges.emplace_back(
+                    list->value_offset(row),
+                    list->IsNull(row) ? 0 : list->value_length(row));
+            }
+        }
+    };
+    switch (input->type_id()) {
+        case arrow::Type::STRUCT:
+            objects = std::static_pointer_cast<arrow::StructArray>(input);
+            ranges.reserve(input->length());
+            for (int64_t row = 0; row < input->length(); ++row) {
+                ranges.emplace_back(row, input->IsNull(row) ? 0 : 1);
+            }
+            break;
+        case arrow::Type::LIST:
+            collect(std::static_pointer_cast<arrow::ListArray>(input));
+            break;
+        case arrow::Type::LARGE_LIST:
+            collect(std::static_pointer_cast<arrow::LargeListArray>(input));
+            break;
+        case arrow::Type::LIST_VIEW:
+            collect(std::static_pointer_cast<arrow::ListViewArray>(input));
+            break;
+        case arrow::Type::FIXED_SIZE_LIST:
+            collect(std::static_pointer_cast<arrow::FixedSizeListArray>(input));
+            break;
+        default:
+            break;
+    }
+    if (!objects) {
+        if (physical_column_name == parent_name) {
+            AssertExternalArrowType(
+                input, "struct or list<struct>", field_meta);
+        }
+        return input;
+    }
+    auto child = objects->GetFieldByName(child_name);
+    if (!child) {
+        ThrowInfo(ErrorCode::DataFormatBroken,
+                  "Struct {} child '{}' not found",
+                  parent_name,
+                  child_name);
+    }
+    auto check = [](const arrow::Status& status) {
+        if (!status.ok()) {
+            ThrowInfo(ArrowStatusToErrorCode(status),
+                      "projecting external Struct: {}",
+                      status.ToString());
+        }
+    };
+    arrow::Int32Builder offsets;
+    check(offsets.Reserve(input->length() + 1));
+    check(offsets.Append(0));
+    int64_t count = 0;
+    // Coalesce contiguous ranges so ordinary non-null batches are zero-copy.
+    std::vector<std::pair<int64_t, int64_t>> selected;
+    for (int64_t row = 0; row < input->length(); ++row) {
+        const auto [start, length] = ranges[row];
+        if (input->IsNull(row) && !field_meta.is_nullable()) {
+            ThrowInfo(ErrorCode::DataFormatBroken,
+                      "non-nullable Struct {} contains null row {}",
+                      parent_name,
+                      row);
+        }
+        if (length > 0) {
+            ValidateNoNullValuesInRange(
+                objects, start, start + length, "Struct array");
+            if (length > std::numeric_limits<int32_t>::max() - count) {
+                ThrowInfo(ErrorCode::DataFormatBroken,
+                          "Struct projection exceeds int32 offsets{}",
+                          FieldErrorSuffix(field_meta));
+            }
+            if (!selected.empty() &&
+                selected.back().first + selected.back().second == start) {
+                selected.back().second += length;
+            } else {
+                selected.emplace_back(start, length);
+            }
+            count += length;
+        }
+        check(offsets.Append(static_cast<int32_t>(count)));
+    }
+    arrow::ArrayVector slices;
+    slices.reserve(selected.size());
+    for (const auto& [start, length] : selected) {
+        slices.push_back(child->Slice(start, length));
+    }
+    std::shared_ptr<arrow::Array> values;
+    if (slices.empty()) {
+        values = child->Slice(0, 0);
+    } else if (slices.size() == 1) {
+        values = slices.front();
+    } else {
+        auto result = arrow::Concatenate(slices);
+        check(result.status());
+        values = result.ValueOrDie();
+    }
+    values = CanonicalizeArrowVariants(values, true);
+    if (field_meta.get_data_type() == DataType::VECTOR_ARRAY) {
+        values = NormalizeVectorArrays({values},
+                                       field_meta.get_element_type(),
+                                       field_meta.get_dim(),
+                                       field_meta.is_element_nullable(),
+                                       field_meta)
+                     .front();
+    } else if (!field_meta.is_element_nullable()) {
+        ValidateNoNullValuesInRange(
+            values, 0, values->length(), "Struct child");
+    }
+    std::shared_ptr<arrow::Array> offsets_array;
+    check(offsets.Finish(&offsets_array));
+    auto result = arrow::ListArray::FromArrays(*offsets_array,
+                                               *values,
+                                               arrow::default_memory_pool(),
+                                               RebuildNullBitmap(input),
+                                               input->null_count());
+    check(result.status());
+    auto projected = result.ValueOrDie();
+    if (field_meta.get_data_type() == DataType::ARRAY &&
+        field_meta.is_native_list_array()) {
+        ValidateProjectedArray(
+            projected, field_meta.get_array_type_schema(), field_meta);
+    }
+    return projected;
+}
+
 static std::shared_ptr<arrow::Array>
 NormalizeExternalArrowByType(const std::shared_ptr<arrow::Array>& array_in,
                              DataType data_type,
                              int64_t dim,
                              bool nullable,
                              DataType element_type,
-                             const FieldMeta& field_meta) {
+                             const FieldMeta& field_meta,
+                             std::string_view physical_column_name) {
     // Sparse conversion must inspect the original buffers before allocating:
     // canonicalizing BinaryView/LargeBinary here would bypass its budget.
     if (IsSparseFloatVectorDataType(data_type)) {
@@ -3949,7 +4623,9 @@ NormalizeExternalArrowByType(const std::shared_ptr<arrow::Array>& array_in,
     // BINARY_VIEW/LARGE_BINARY -> BINARY, LARGE_LIST/LIST_VIEW -> LIST
     // (recursive into list inner). Downstream branches only need to dispatch
     // on canonical type_ids.
-    auto array = CanonicalizeArrowVariants(array_in);
+    auto projected =
+        ProjectExternalStructColumn(array_in, field_meta, physical_column_name);
+    auto array = CanonicalizeArrowVariants(projected);
     auto type_id = array->type_id();
 
     if (data_type == DataType::TIMESTAMPTZ) {
