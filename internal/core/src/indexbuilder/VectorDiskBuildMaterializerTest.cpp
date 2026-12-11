@@ -39,7 +39,8 @@ constexpr const char* kFamily = "test_disk_input_options";
 class InspectingBuilder
     : public index::IArtifactBuilder<index::PreparedVectorBuildFiles<float>> {
  public:
-    explicit InspectingBuilder(bool use_memory) : use_memory_(use_memory) {
+    explicit InspectingBuilder(bool use_memory, bool resident)
+        : use_memory_(use_memory), resident_(resident) {
     }
 
     index::BuilderInputSpec
@@ -57,7 +58,7 @@ class InspectingBuilder
         EXPECT_EQ(header[0], kRows);
         EXPECT_EQ(header[1], kDim);
         std::array<float, kRows * kDim> values{};
-        EXPECT_EQ(input.dataset != nullptr, use_memory_);
+        EXPECT_EQ(input.dataset != nullptr, resident_);
         if (input.dataset) {
             const auto* data = input.dataset->GetTensor();
             auto tensor = input.dataset->TakeBuildTensor();
@@ -80,6 +81,7 @@ class InspectingBuilder
 
  private:
     bool use_memory_;
+    bool resident_;
 };
 
 class VectorDiskBuildMaterializerTest : public ::testing::Test {
@@ -91,7 +93,8 @@ class VectorDiskBuildMaterializerTest : public ::testing::Test {
                 index::PreparedVectorBuildFiles<float>>::Instance()
                 .Register(kFamily, [](const index::BuildParams& params) {
                     return std::make_unique<InspectingBuilder>(
-                        params.value("use_memory", false));
+                        params.value("use_memory", false),
+                        params.value("resident", false));
                 });
             return true;
         }();
@@ -101,16 +104,21 @@ class VectorDiskBuildMaterializerTest : public ::testing::Test {
     }
 
     VectorDiskBuildMaterializer
-    Materializer(bool use_memory = false) {
+    Materializer(bool use_memory = false,
+                 bool nullable = false,
+                 int64_t segment_size = 0) {
         return {files_->Path(),
                 DataType::VECTOR_FLOAT,
                 DataType::VECTOR_FLOAT,
                 kDim,
+                nullable,
                 false,
-                false,
-                kRows,
+                nullable ? 10 : kRows,
                 kFamily,
-                {{"use_memory", use_memory}}};
+                {{"use_memory", use_memory},
+                 {"resident", use_memory && (!nullable || segment_size > 0)}},
+                nullptr,
+                segment_size};
     }
 
     void
@@ -165,6 +173,116 @@ TEST_F(VectorDiskBuildMaterializerTest, DirectInputRemainsResident) {
     materializer.FinishPrimary();
     EXPECT_EQ(RawFileSize(), 2 * sizeof(uint32_t));
     EXPECT_NO_THROW(std::move(materializer).Build());
+}
+
+TEST_F(VectorDiskBuildMaterializerTest, NullableInputUsesSegmentCapacity) {
+    // Include absent legacy metadata and an underestimate requiring growth.
+    for (const int64_t bytes : {0, 8, 32, 128}) {
+        auto materializer = Materializer(true, true, bytes);
+        for (size_t offset : {0, 2}) {
+            auto batch = std::make_shared<FieldData<FloatVector>>(
+                kDim, DataType::VECTOR_FLOAT, true);
+            const uint8_t validity = 0b01010;
+            batch->FillFieldData(
+                kValues.data() + offset * kDim, &validity, 5, 0);
+            materializer.Add(batch);
+        }
+        materializer.FinishPrimary();
+        EXPECT_NO_THROW(std::move(materializer).Build());
+    }
+}
+
+TEST(VectorBuildBufferTest, TransferExactCapacityWithoutCopy) {
+    VectorBuildBuffer buffer;
+    auto* data = buffer.Reserve(sizeof(kValues));
+    std::memcpy(data, kValues.data(), sizeof(kValues));
+    auto tensor = buffer.Take(sizeof(kValues));
+    EXPECT_EQ(tensor.get(), data);
+    EXPECT_EQ(std::memcmp(tensor.get(), kValues.data(), sizeof(kValues)), 0);
+    EXPECT_EQ(buffer.Data(), nullptr);
+}
+
+TEST(VectorBuildBufferTest, CompactValidPrefixBeforeTransfer) {
+    VectorBuildBuffer buffer;
+    auto* data = buffer.Reserve(10 * sizeof(kValues));
+    std::memcpy(data, kValues.data(), sizeof(kValues));
+    auto tensor = buffer.Take(sizeof(kValues));
+    EXPECT_NE(tensor.get(), data);
+    EXPECT_EQ(std::memcmp(tensor.get(), kValues.data(), sizeof(kValues)), 0);
+    EXPECT_EQ(buffer.Data(), nullptr);
+}
+
+TEST(VectorBuildBufferTest, GrowthPreservesPreviousBatches) {
+    VectorBuildBuffer buffer;
+    constexpr auto half = sizeof(kValues) / 2;
+    std::memcpy(buffer.Reserve(half), kValues.data(), half);
+    auto* data = buffer.Reserve(sizeof(kValues), half);
+    std::memcpy(data + half,
+                reinterpret_cast<const uint8_t*>(kValues.data()) + half,
+                half);
+    auto tensor = buffer.Take(sizeof(kValues));
+    EXPECT_EQ(tensor.get(), data);
+    EXPECT_EQ(std::memcmp(tensor.get(), kValues.data(), sizeof(kValues)), 0);
+}
+
+TEST(VectorBuildBufferTest, AllNullReleasesAllocation) {
+    VectorBuildBuffer buffer;
+    buffer.Reserve(1024);
+    EXPECT_FALSE(buffer.Take(0));
+    EXPECT_EQ(buffer.Data(), nullptr);
+}
+
+class InspectingResidentBuilder
+    : public index::IArtifactBuilder<index::VectorBuildInput<float>> {
+ public:
+    storage::ArtifactPtr
+        Build(index::VectorBuildInput<float>&& input) &&
+        override {
+        EXPECT_EQ(input.logical_rows, 10);
+        EXPECT_EQ(input.physical_rows, kRows);
+        EXPECT_EQ(input.physical_values.size_bytes(), sizeof(kValues));
+        EXPECT_EQ(input.physical_values.data(),
+                  reinterpret_cast<const float*>(input.owned_tensor.get()));
+        EXPECT_EQ(
+            std::memcmp(
+                input.physical_values.data(), kValues.data(), sizeof(kValues)),
+            0);
+        for (size_t row = 0; row < 10; ++row) {
+            EXPECT_EQ(input.parent_validity[row], row % 5 == 1 || row % 5 == 3);
+        }
+        auto tensor = std::move(input).TakeOwnedTensor();
+        EXPECT_TRUE(input.physical_values.empty());
+        EXPECT_NE(tensor, nullptr);
+        return nullptr;
+    }
+};
+
+TEST(VectorBuildMaterializerTest, NullableInputUsesSegmentCapacity) {
+    constexpr const char* family = "test_nullable_resident_capacity";
+    index::BuilderRegistry<index::VectorBuildInput<float>>::Instance().Register(
+        family, [](const index::BuildParams&) {
+            return std::make_unique<InspectingResidentBuilder>();
+        });
+    for (const int64_t bytes : {0, 8, 32, 128}) {
+        VectorBuildMaterializer materializer(DataType::VECTOR_FLOAT,
+                                             DataType::VECTOR_FLOAT,
+                                             kDim,
+                                             false,
+                                             10,
+                                             family,
+                                             {},
+                                             nullptr,
+                                             bytes);
+        for (size_t offset : {0, 2}) {
+            auto batch = std::make_shared<FieldData<FloatVector>>(
+                kDim, DataType::VECTOR_FLOAT, true);
+            const uint8_t validity = 0b01010;
+            batch->FillFieldData(
+                kValues.data() + offset * kDim, &validity, 5, 0);
+            materializer.Add(batch);
+        }
+        EXPECT_NO_THROW(std::move(materializer).Build());
+    }
 }
 
 }  // namespace

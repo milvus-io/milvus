@@ -420,6 +420,7 @@ AdaptBuildIndexInfo(const proto::indexcgo::BuildIndexInfo& info,
         // rows it decodes.
         .expected_rows = info.num_rows(),
         .min_effective_rows = info.min_effective_rows(),
+        .segment_size = info.segment_size(),
         .staging_parent = staging_parent,
         .output = std::move(output),
         .json_path = json_path,

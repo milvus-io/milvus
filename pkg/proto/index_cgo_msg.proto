@@ -135,6 +135,8 @@ message BuildIndexInfo {
   StructTextIndexSource struct_text_source = 35;
   // Minimum decoded non-null rows for an ordinary vector build. Zero disables the check.
   int64 min_effective_rows = 36;
+  // Initial capacity for nullable dense or vector-array input, not a memory limit.
+  int64 segment_size = 37;
 }
 
 message StoragePluginContext {
