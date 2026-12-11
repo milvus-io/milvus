@@ -142,6 +142,7 @@
 #include "segcore/TextColumnCache.h"
 #include "storage/FileManager.h"
 #include "storage/KeyRetriever.h"
+#include "storage/LoadSequence.h"
 #include "storage/PluginLoader.h"
 #include "storage/LocalChunkManager.h"
 #include "storage/LocalChunkManagerSingleton.h"
@@ -641,7 +642,7 @@ ChunkedSegmentSealedImpl::BuildPkIndexSlot(
         translator = std::make_unique<storagev2translator::PkIndexTranslator>(
             id_, column, data_type, is_sorted_by_pk_);
     auto slot = cachinglayer::Manager::GetInstance().CreateCacheSlot(
-        std::move(translator));
+        std::move(translator), op_ctx);
     if (eager) {
         auto cell_holder =
             cachinglayer::SemiInlineGet(slot->PinCells(op_ctx, {0}));
@@ -1019,6 +1020,7 @@ ChunkedSegmentSealedImpl::LoadScalarIndex(LoadIndexInfo& info,
 void
 ChunkedSegmentSealedImpl::LoadFieldData(const LoadFieldDataInfo& load_info,
                                         milvus::OpContext* op_ctx) {
+    storage::ScopedLoadSequence load_sequence(op_ctx);
     LoadFieldData(load_info, op_ctx, false);
 }
 
@@ -3280,9 +3282,9 @@ ChunkedSegmentSealedImpl::load_column_group_data_internal(
                             id_, column, num_rows, info.warmup_policy);
                     auto slot =
                         cachinglayer::Manager::GetInstance().CreateCacheSlot(
-                            std::move(translator));
+                            std::move(translator), op_ctx);
                     auto cell_holder = cachinglayer::SemiInlineGet(
-                        slot->PinCells(nullptr, {0}));
+                        slot->PinCells(op_ctx, {0}));
                     auto* cell = cell_holder->get_cell_of(0);
                     AssertInfo(cell != nullptr,
                                "timestamp index cache is corrupted, segment {}",
@@ -6444,11 +6446,13 @@ ChunkedSegmentSealedImpl::FillPrimaryKeys(const query::Plan* plan,
 
                 segcore::CheckCancellation(
                     op_ctx, get_segment_id(), "FillPrimaryKeys");
-                milvus::OpContext local_ctx;
+                milvus::OpContext local_ctx(
+                    op_ctx ? op_ctx->cancellation_token
+                           : folly::CancellationToken{},
+                    op_ctx ? std::optional(op_ctx->sequence_id) : std::nullopt);
                 local_ctx.runtime_load_priority =
                     milvus::proto::common::LoadPriority::HIGH;
                 if (op_ctx != nullptr) {
-                    local_ctx.cancellation_token = op_ctx->cancellation_token;
                     local_ctx.runtime_load_priority =
                         op_ctx->runtime_load_priority.value_or(
                             milvus::proto::common::LoadPriority::HIGH);
@@ -8390,6 +8394,7 @@ ChunkedSegmentSealedImpl::Reopen(SchemaPtr sch) {
 
 void
 ChunkedSegmentSealedImpl::Reopen(milvus::OpContext* op_ctx, SchemaPtr sch) {
+    storage::ScopedLoadSequence load_sequence(op_ctx);
     if (!sch) {
         return;
     }
@@ -8478,6 +8483,7 @@ ChunkedSegmentSealedImpl::Reopen(
     milvus::OpContext* op_ctx,
     const milvus::proto::segcore::SegmentLoadInfo& new_load_info,
     SchemaPtr new_schema) {
+    storage::ScopedLoadSequence load_sequence(op_ctx);
     std::lock_guard<std::mutex> reopen_guard(reopen_mutex_);
 
     auto current = CapturePublishedState();
@@ -9392,9 +9398,9 @@ ChunkedSegmentSealedImpl::LoadColumnGroup(
                         id_, column, num_rows, "");
                 auto slot =
                     cachinglayer::Manager::GetInstance().CreateCacheSlot(
-                        std::move(translator));
+                        std::move(translator), op_ctx);
                 auto cell_holder =
-                    cachinglayer::SemiInlineGet(slot->PinCells(nullptr, {0}));
+                    cachinglayer::SemiInlineGet(slot->PinCells(op_ctx, {0}));
                 auto* cell = cell_holder->get_cell_of(0);
                 AssertInfo(cell != nullptr,
                            "timestamp index cache is corrupted, segment {}",
@@ -9710,6 +9716,7 @@ ChunkedSegmentSealedImpl::LoadBatchFieldData(
 void
 ChunkedSegmentSealedImpl::Load(milvus::tracer::TraceContext& trace_ctx,
                                milvus::OpContext* op_ctx) {
+    storage::ScopedLoadSequence load_sequence(op_ctx);
     // Serialize with Reopen(pb)/SetLoadInfo. Runtime-only updates produced by
     // ApplyLoadDiff are committed through COW helpers after the data is loaded.
     std::lock_guard<std::mutex> reopen_guard(reopen_mutex_);
