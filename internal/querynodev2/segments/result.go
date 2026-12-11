@@ -19,6 +19,8 @@ package segments
 import (
 	"context"
 	"math"
+	"slices"
+	"time"
 
 	"github.com/samber/lo"
 	"go.opentelemetry.io/otel"
@@ -28,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus/internal/featureusage"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/util/segcore"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
@@ -49,9 +52,7 @@ func ReduceSearchOnQueryNode(ctx context.Context, results []*internalpb.SearchRe
 }
 
 func ReduceSearchResults(ctx context.Context, results []*internalpb.SearchResults, info *reduce.ResultInfo) (*internalpb.SearchResults, error) {
-	results = lo.Filter(results, func(result *internalpb.SearchResults, _ int) bool {
-		return result != nil && (result.GetSlicedBlob() != nil || result.GetResultData() != nil)
-	})
+	results = prepareSearchResults(results, info)
 
 	if len(results) == 1 {
 		mlog.Debug(ctx, "Shortcut return ReduceSearchResults", mlog.Any("result info", info))
@@ -61,30 +62,56 @@ func ReduceSearchResults(ctx context.Context, results []*internalpb.SearchResult
 	ctx, sp := otel.Tracer(typeutil.QueryNodeRole).Start(ctx, "ReduceSearchResults")
 	defer sp.End()
 
-	channelsMvcc := make(map[string]uint64)
-	isTopkReduce := false
-	isRecallEvaluation := false
-	for _, r := range results {
-		for ch, ts := range r.GetChannelsMvcc() {
-			channelsMvcc[ch] = ts
-		}
-		if r.GetIsTopkReduce() {
-			isTopkReduce = true
-		}
-		if r.GetIsRecallEvaluation() {
-			isRecallEvaluation = true
-		}
-		// shouldn't let new SearchResults.MetricType to be empty, though the req.MetricType is empty
-		if info.GetMetricType() == "" {
-			info.SetMetricType(r.MetricType)
-		}
-	}
-
 	searchResultData, err := DecodeSearchResults(ctx, results)
 	if err != nil {
 		mlog.Warn(ctx, "shard leader decode search results errors", mlog.Err(err))
 		return nil, err
 	}
+	return reduceDecodedSearchResults(ctx, results, searchResultData, info)
+}
+
+// ReduceSearchResultsOnProxy reduces a worker result batch for one shard or HybridSearch sub-search.
+func ReduceSearchResultsOnProxy(ctx context.Context, results []*internalpb.SearchResults, info *reduce.ResultInfo) (*internalpb.SearchResults, error) {
+	results = prepareSearchResults(results, info)
+	if len(results) == 1 {
+		mlog.Debug(ctx, "Shortcut return ReduceSearchResults", mlog.Any("result info", info))
+		return results[0], nil
+	}
+
+	ctx, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "ReduceSearchResults")
+	defer sp.End()
+	start := time.Now()
+	decoded, err := DecodeSearchResults(ctx, results)
+	if err != nil {
+		mlog.Warn(ctx, "failed to decode shard search results", mlog.Err(err))
+		return nil, err
+	}
+	elapsed := time.Since(start)
+	if slices.ContainsFunc(results, func(r *internalpb.SearchResults) bool {
+		return r.GetResultData() == nil && r.GetSlicedBlob() != nil
+	}) {
+		metrics.ProxyDecodeResultLatency.WithLabelValues(paramtable.GetStringNodeID(), metrics.SearchLabel).Observe(float64(elapsed) / float64(time.Millisecond))
+	}
+	return reduceDecodedSearchResults(ctx, results, decoded, info)
+}
+
+func prepareSearchResults(results []*internalpb.SearchResults, info *reduce.ResultInfo) []*internalpb.SearchResults {
+	results = lo.Filter(results, func(result *internalpb.SearchResults, _ int) bool {
+		return result != nil && (result.GetSlicedBlob() != nil || result.GetResultData() != nil)
+	})
+	// Single results pass through unchanged. Multi-worker requests can inherit their metric type.
+	if len(results) > 1 && info.GetMetricType() == "" {
+		for _, result := range results {
+			if metricType := result.GetMetricType(); metricType != "" {
+				info.SetMetricType(metricType)
+				break
+			}
+		}
+	}
+	return results
+}
+
+func reduceDecodedSearchResults(ctx context.Context, results []*internalpb.SearchResults, searchResultData []*schemapb.SearchResultData, info *reduce.ResultInfo) (*internalpb.SearchResults, error) {
 	mlog.Debug(ctx, "shard leader get valid search results", mlog.Int("numbers", len(searchResultData)))
 
 	for i, sData := range searchResultData {
@@ -111,6 +138,21 @@ func ReduceSearchResults(ctx context.Context, results []*internalpb.SearchResult
 	if err != nil {
 		mlog.Warn(ctx, "shard leader encode search result errors", mlog.Err(err))
 		return nil, err
+	}
+
+	channelsMvcc := make(map[string]uint64)
+	isTopkReduce := false
+	isRecallEvaluation := false
+	for _, r := range results {
+		for ch, ts := range r.GetChannelsMvcc() {
+			channelsMvcc[ch] = ts
+		}
+		if r.GetIsTopkReduce() {
+			isTopkReduce = true
+		}
+		if r.GetIsRecallEvaluation() {
+			isRecallEvaluation = true
+		}
 	}
 
 	requestCosts := lo.FilterMap(results, func(result *internalpb.SearchResults, _ int) (*internalpb.CostAggregation, bool) {
