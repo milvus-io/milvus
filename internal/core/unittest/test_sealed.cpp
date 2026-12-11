@@ -250,6 +250,7 @@ MakeLazyLoadInfo(const SchemaPtr& schema,
     info.num_rows = row_count;
     info.dim = dim;
     info.warmup_policy = "disable";
+    info.use_lazy_slot = CanLazyCreateSealedIndexSlot(info);
     return info;
 }
 
@@ -986,6 +987,8 @@ TEST(SealedLazyIndexSlot, ScalarArtifactStaysColdUntilPinAndRetriesCancel) {
     ASSERT_NE(sealed, nullptr);
     std::unordered_map<FieldId, std::vector<LoadIndexInfo>> indexes;
     indexes[scalar].push_back(std::move(info));
+    // The prepared action keeps its policy across a config refresh.
+    SegcoreConfig::default_config().set_lazy_index_slot_enabled(false);
     sealed->TestLoadBatchIndexes(indexes);
     indexes.clear();  // The factory owns its load metadata.
 
@@ -1116,6 +1119,7 @@ TEST(SealedLazyIndexSlot, DisabledFlagOrSyncWarmupCreatesSlotBeforePin) {
         ASSERT_NE(sealed, nullptr);
         auto info = artifact;
         info.warmup_policy = warmup;
+        info.use_lazy_slot = CanLazyCreateSealedIndexSlot(info);
         std::unordered_map<FieldId, std::vector<LoadIndexInfo>> indexes;
         indexes[scalar].push_back(std::move(info));
         sealed->TestLoadBatchIndexes(indexes);
@@ -1455,6 +1459,7 @@ TEST_P(SealedCardinalWarmupTest, WarmupAndFirstSearch) {
     // Mirror the C load adapter: both layers receive the index warmup setting.
     info.index_params["warmup"] = warmup;
     info.warmup_policy = warmup;
+    info.use_lazy_slot = CanLazyCreateSealedIndexSlot(info);
     auto segment = CreateSealedSegment(schema, empty_index_meta, 3);
     auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
     ASSERT_NE(sealed, nullptr);

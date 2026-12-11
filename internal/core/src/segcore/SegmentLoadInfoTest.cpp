@@ -1733,6 +1733,43 @@ CreateSchemaWithTextMatchField() {
     return schema;
 }
 
+TEST_F(SegmentLoadInfoTest, IndexLoadPoliciesStayCaptured) {
+    proto_.clear_manifest_path();
+    auto& config = SegcoreConfig::default_config();
+    auto& cache = cachinglayer::TieredStorageConfig::GetInstance();
+    const auto saved_lazy = config.get_lazy_index_slot_enabled();
+    const auto saved_warmup = cache.warmup_policies();
+    auto restore = folly::makeGuard([&] {
+        config.set_lazy_index_slot_enabled(saved_lazy);
+        cache.SetWarmupPolicies(saved_warmup);
+    });
+    config.set_lazy_index_slot_enabled(true);
+    auto policies = saved_warmup;
+    policies.vectorIndexCacheWarmupPolicy = CacheWarmupPolicy_Disable;
+    cache.SetWarmupPolicies(policies);
+    const auto fields = LoadFieldsFor(schema_);
+    SegmentLoadInfo info(proto_, fields);
+    const auto diff = info.GetLoadDiff(fields);
+    const auto& action = diff.indexes_to_load.at(FieldId(101)).front();
+    EXPECT_TRUE(action.use_lazy_slot);
+    EXPECT_EQ(action.warmup_policy, "disable");
+    auto copy = action;
+    LoadIndexInfo assigned;
+    assigned = action;
+    EXPECT_TRUE(copy.use_lazy_slot);
+    EXPECT_TRUE(assigned.use_lazy_slot);
+
+    config.set_lazy_index_slot_enabled(false);
+    policies.vectorIndexCacheWarmupPolicy = CacheWarmupPolicy_Sync;
+    cache.SetWarmupPolicies(policies);
+    EXPECT_TRUE(action.use_lazy_slot);
+    EXPECT_EQ(action.warmup_policy, "disable");
+    const auto next = info.GetLoadDiff(fields);
+    const auto& next_action = next.indexes_to_load.at(FieldId(101)).front();
+    EXPECT_FALSE(next_action.use_lazy_slot);
+    EXPECT_EQ(next_action.warmup_policy, "sync");
+}
+
 TEST_F(SegmentLoadInfoTest, TextIndexPoliciesStayCaptured) {
     auto schema = CreateSchemaWithTextMatchField();
     const auto fields = LoadFieldsFor(schema);

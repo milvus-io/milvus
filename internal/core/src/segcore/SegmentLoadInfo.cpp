@@ -393,14 +393,15 @@ SegmentLoadInfo::ComputeDiffIndexes(LoadDiff& diff, SegmentLoadInfo& new_info) {
         for (const auto& load_index_info : load_index_infos) {
             if (current_index_ids.find(load_index_info.index_id) ==
                 current_index_ids.end()) {
-                // New index_id: check if field already has an index loaded
-                if (current_indexed_fields.find(field_id) !=
-                    current_indexed_fields.end()) {
-                    diff.indexes_to_replace[field_id].push_back(
-                        load_index_info);
-                } else {
-                    diff.indexes_to_load[field_id].push_back(load_index_info);
-                }
+                auto& actions = current_indexed_fields.contains(field_id)
+                                    ? diff.indexes_to_replace[field_id]
+                                    : diff.indexes_to_load[field_id];
+                auto& action = actions.emplace_back(load_index_info);
+                action.warmup_policy = WarmupPolicyToString(
+                    getCacheWarmupPolicy(action.warmup_policy,
+                                         IsVectorDataType(action.field_type),
+                                         true));
+                action.use_lazy_slot = CanLazyCreateSealedIndexSlot(action);
             }
         }
     }
