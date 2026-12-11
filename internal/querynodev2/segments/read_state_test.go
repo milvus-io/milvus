@@ -1,6 +1,7 @@
 package segments
 
 import (
+	"context"
 	"strconv"
 	"sync"
 
@@ -22,7 +23,14 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-// Exercise the production preparation path instead of a pin-only Go API.
+// prepareReadStateForTest exercises the private state lifecycle without admission.
+func prepareReadStateForTest(ctx context.Context, local *LocalSegment, reuse ReadState, info *querypb.SegmentLoadInfo, collection *Collection) (ReadState, error) {
+	return local.prepareReadState(ctx, reuse, info, collection, func(native segcore.CSegment, prepared *querypb.SegmentLoadInfo) error {
+		return native.Reopen(ctx, &segcore.ReopenRequest{LoadInfo: prepared, Collection: collection.GetCCollection(), LoadFields: collection.loadFields.Collect(), FieldHints: collection.fieldHints})
+	})
+}
+
+// Exercise private state preparation instead of a pin-only Go API.
 func (suite *SegmentSuite) prepareReadState(local *LocalSegment) (ReadState, error) {
 	var fields []int64
 	for _, field := range typeutil.GetAllFieldSchemas(suite.collection.Schema()) {
@@ -30,7 +38,7 @@ func (suite *SegmentSuite) prepareReadState(local *LocalSegment) (ReadState, err
 	}
 	collection := suite.collection.WithLoadScope([]int64{suite.partitionID}, fields, fields)
 	info := proto.Clone(local.LoadInfo()).(*querypb.SegmentLoadInfo)
-	return local.PrepareReadState(suite.T().Context(), nil, info, collection)
+	return prepareReadStateForTest(suite.T().Context(), local, nil, info, collection)
 }
 
 func (suite *SegmentSuite) TestViewReadStatePKCandidate() {

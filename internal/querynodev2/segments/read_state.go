@@ -72,17 +72,9 @@ func (s *sealedReadState) RowNum() int64 {
 	return s.native.RowNum()
 }
 
-// PrepareReadState builds a private successor, sharing unchanged native resources.
-// Neither the source read state nor the Collection Schema is modified.
+// prepareReadState retains and validates the private state around its physical operation.
 // The caller pins reuse and collection until this operation completes, including
 // waiting for native execution to finish after cancellation.
-func (s *LocalSegment) PrepareReadState(ctx context.Context, reuse ReadState, info *querypb.SegmentLoadInfo, collection *Collection) (ReadState, error) {
-	return s.prepareReadState(ctx, reuse, info, collection, func(native segcore.CSegment, prepared *querypb.SegmentLoadInfo) error {
-		return native.Reopen(ctx, &segcore.ReopenRequest{LoadInfo: prepared, Collection: collection.GetCCollection(), LoadFields: collection.loadFields.Collect(), FieldHints: collection.fieldHints})
-	})
-}
-
-// prepareReadState retains and validates the private state around its physical operation.
 func (s *LocalSegment) prepareReadState(ctx context.Context, reuse ReadState, info *querypb.SegmentLoadInfo, collection *Collection, execute func(segcore.CSegment, *querypb.SegmentLoadInfo) error) (ReadState, error) {
 	info = withoutJSONFlatIndexes(info, collection.Schema())
 	if err := s.PinIfNotReleased(); err != nil {
