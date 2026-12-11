@@ -475,3 +475,60 @@ func TestFrozenRefreshAmbiguousAbortBlocksWaiting(t *testing.T) {
 	require.Equal(t, indexpb.JobState_JobStateFailed, f.job().GetState())
 	f.checkVisible(10, 20)
 }
+
+func TestFrozenRefreshAmbiguousDecisionBlocksProgressOverwrite(t *testing.T) {
+	t.Run("waiting abort timeout blocks progress write and restart commits abort", func(t *testing.T) {
+		f := newFrozenRefreshFixture(t, []int64{10}, []int64{30})
+		f.tick()
+		require.Equal(t, frozenWaiting, f.job().GetFrozenRefreshPhase())
+
+		// Simulate an ambiguous etcd timeout on Waiting -> Aborting:
+		// lock Aborting in memory via failed save, and persist Aborting in catalog.
+		saveErr := mockey.Mock((*catalog.Catalog).SaveExternalCollectionRefreshJob).Return(merr.WrapErrServiceUnavailable("etcd timeout")).Build()
+		applied, err := f.refreshMeta.BeginFrozenRefreshAbort(frozenTestJobID, "timeout")
+		saveErr.UnPatch()
+		require.Error(t, err)
+		require.False(t, applied)
+		require.Equal(t, frozenWaiting, f.job().GetFrozenRefreshPhase())
+
+		durable := f.job()
+		durable.FrozenRefreshPhase = frozenAborting
+		durable.FailReason = "timeout"
+		require.NoError(t, f.catalog.SaveExternalCollectionRefreshJob(t.Context(), durable))
+
+		// Progress update and readiness tick must NOT overwrite durable Aborting.
+		require.NoError(t, f.refreshMeta.UpdateJobProgress(frozenTestJobID, 95))
+		f.readiness = nil
+		f.tick()
+
+		persisted, err := f.catalog.ListExternalCollectionRefreshJobs(t.Context())
+		require.NoError(t, err)
+		require.Len(t, persisted, 1)
+		require.Equal(t, frozenAborting, persisted[0].GetFrozenRefreshPhase())
+		require.NotEqual(t, int64(95), persisted[0].GetProgress())
+	})
+
+	t.Run("waiting commit timeout blocks progress write", func(t *testing.T) {
+		f := newFrozenRefreshFixture(t, []int64{10}, []int64{30})
+		f.tick()
+		require.Equal(t, frozenWaiting, f.job().GetFrozenRefreshPhase())
+
+		f.readiness = nil
+		saveErr := mockey.Mock((*catalog.Catalog).SaveExternalCollectionRefreshJob).Return(merr.WrapErrServiceUnavailable("etcd timeout")).Build()
+		f.tick()
+		saveErr.UnPatch()
+		require.Equal(t, frozenWaiting, f.job().GetFrozenRefreshPhase())
+
+		durable := f.job()
+		durable.FrozenRefreshPhase = frozenCommitting
+		require.NoError(t, f.catalog.SaveExternalCollectionRefreshJob(t.Context(), durable))
+
+		require.NoError(t, f.refreshMeta.UpdateJobProgress(frozenTestJobID, 95))
+
+		persisted, err := f.catalog.ListExternalCollectionRefreshJobs(t.Context())
+		require.NoError(t, err)
+		require.Len(t, persisted, 1)
+		require.Equal(t, frozenCommitting, persisted[0].GetFrozenRefreshPhase())
+		require.NotEqual(t, int64(95), persisted[0].GetProgress())
+	})
+}
