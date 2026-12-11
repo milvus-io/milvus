@@ -436,7 +436,7 @@ class JsonKeyStats {
     // negatives, but EXISTS beneath an odd number of NOTs must recheck raw
     // JSON to avoid false positives. Shared BSON strings are lossless.
     bool
-    CanUseForPath(const std::string& pointer, bool include_descendants) {
+    CanUseForPath(const std::string& pointer, bool include_descendants) const {
         if (preserves_empty_strings_) {
             return true;
         }
@@ -454,10 +454,11 @@ class JsonKeyStats {
     }
 
     std::set<std::string>
-    GetShreddingFields(const std::string& pointer) {
+    GetShreddingFields(const std::string& pointer) const {
         std::set<std::string> fields;
-        if (key_field_map_.find(pointer) != key_field_map_.end()) {
-            for (const auto& field : key_field_map_[pointer]) {
+        const auto it = key_field_map_.find(pointer);
+        if (it != key_field_map_.end()) {
+            for (const auto& field : it->second) {
                 if (shred_field_data_type_map_.find(field) !=
                     shred_field_data_type_map_.end()) {
                     fields.insert(field);

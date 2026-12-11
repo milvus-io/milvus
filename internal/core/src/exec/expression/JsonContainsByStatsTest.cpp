@@ -928,7 +928,7 @@ CheckStringPredicatePrefetch(StatsLoadFailure failure,
         ASSERT_NO_THROW(predicate->WaitPrefetch());
     } else {
         // Finish the speculative read without consuming its future. Eval must
-        // retry path selection even when it joins that future itself.
+        // retry a failed stats read even when it joins that future itself.
         // A live Future keeps its executor alive, so joining the pool here
         // would wait for the very future Eval still needs to consume.
         folly::via(workers.get(), [] {}).get();
@@ -3135,6 +3135,13 @@ class JsonStatsRawReadColumn : public ChunkedVariableColumn<Json> {
         for (int64_t i = 0; i < options.offsets.size; ++i) {
             rows.push_back(options.offsets[i]);
         }
+        if (cancel_on_take != nullptr) {
+            // Keep the storage read uncancelled so the test exercises the
+            // recheck loop's own cancellation check between raw batches.
+            auto result = source_->Take(nullptr, options);
+            cancel_on_take->requestCancellation();
+            return result;
+        }
         return source_->Take(ctx, options);
     }
 
@@ -3147,6 +3154,7 @@ class JsonStatsRawReadColumn : public ChunkedVariableColumn<Json> {
     mutable std::vector<int64_t> rows;
     mutable std::vector<int64_t> batch_sizes;
     mutable int64_t scans = 0;
+    folly::CancellationSource* cancel_on_take = nullptr;
 
  private:
     std::shared_ptr<ColumnInterface> source_;
@@ -3458,6 +3466,44 @@ TEST(JsonStatsEmptyStringTest, NegatedExistsTracksPolarity) {
             CheckJsonStatsReads(fixture, mixed, repairs, false, old);
         }
     }
+}
+
+TEST(JsonStatsEmptyStringTest, LegacyExistsStopsRecheckingAfterCancellation) {
+    DisableExprCache disable_cache;
+    constexpr int64_t batch = DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE;
+    // Keep enough nonempty strings to create a legacy shredded string column.
+    // The unresolved suffix requires one full raw batch and a tail.
+    constexpr int64_t rows = 5 * batch + 1;
+    std::vector<std::string> raw(rows, R"({"a":"hit"})");
+    auto legacy = raw;
+    for (int64_t row = 4 * batch; row < rows; ++row) {
+        raw[row] = R"({"a":""})";
+        legacy[row] = R"({"a":null})";
+    }
+    auto fixture = MakeJsonStatsReadFixture(
+        raw, legacy, std::vector<uint8_t>((rows + 7) / 8, 0xff), true);
+    auto exists = std::make_shared<expr::ExistsExpr>(
+        expr::ColumnInfo(fixture.fid, DataType::JSON, {"a"}));
+    auto negated = std::make_shared<expr::LogicalUnaryExpr>(
+        expr::LogicalUnaryExpr::OpType::LogicalNot, exists);
+    folly::CancellationSource cancel;
+    OpContext op_context;
+    op_context.cancellation_token = cancel.getToken();
+    fixture.column->cancel_on_take = &cancel;
+    exec::QueryContext query(
+        DEAFULT_QUERY_ID, fixture.segment.get(), rows, MAX_TIMESTAMP);
+    query.set_op_context(&op_context);
+    query.set_read_snapshot(fixture.snapshot);
+    exec::ExecContext exec_context(&query);
+    auto compiled =
+        exec::CompileExpressions({negated}, &exec_context, {}, false);
+    exec::EvalCtx eval_context(&exec_context);
+    VectorPtr result;
+    EXPECT_THROW(compiled[0]->Eval(eval_context, result),
+                 folly::FutureCancellation);
+    EXPECT_EQ(fixture.column->batch_sizes, std::vector<int64_t>{batch});
+    EXPECT_EQ(fixture.column->rows.size(), batch);
+    EXPECT_EQ(fixture.column->scans, 0);
 }
 
 TEST(JsonStatsEmptyStringTest, ScalarParentIgnoresLegacyStringDescendants) {

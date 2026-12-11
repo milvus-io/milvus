@@ -17,7 +17,6 @@
 #pragma once
 
 #include <functional>
-#include <algorithm>
 #include <mutex>
 #include <typeinfo>
 #include <fmt/core.h>

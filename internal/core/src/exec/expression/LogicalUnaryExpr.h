@@ -41,7 +41,9 @@ class PhyLogicalUnaryExpr : public Expr {
 
     void
     SetFilterNegated(bool negated) override {
-        Expr::SetFilterNegated(!negated);
+        const bool is_not = expr_->op_type_ ==
+                            milvus::expr::LogicalUnaryExpr::OpType::LogicalNot;
+        Expr::SetFilterNegated(is_not ? !negated : negated);
     }
 
     void

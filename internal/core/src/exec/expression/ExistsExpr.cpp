@@ -100,7 +100,6 @@ PhyExistsFilterExpr::DetermineExecPath() {
 void
 PhyExistsFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
     WaitPrefetch();
-    EnsureExecPathDetermined();
     tracer::AutoSpan span(
         "PhyExistsFilterExpr::Eval", tracer::GetRootSpan(), true);
     span.SetAttribute("data_type", static_cast<int>(expr_->column_.data_type_));
@@ -276,6 +275,10 @@ PhyExistsFilterExpr::RecheckLegacyJsonStatsExists(TargetBitmapView result) {
         }
     };
     auto recheck = [&] {
+        if (op_ctx_ != nullptr &&
+            op_ctx_->cancellation_token.isCancellationRequested()) {
+            throw folly::FutureCancellation();
+        }
         TargetBitmap res(offsets.size(), false);
         TargetBitmap valid(offsets.size(), true);
         ProcessDataByOffsets<milvus::Json>(evaluate,
