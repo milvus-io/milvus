@@ -1938,22 +1938,31 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     HasRawDataFromState(const PublishedSegmentState& state,
                         FieldId field_id) const;
 
-    bool
+    static bool
     IndexHasRawDataFromState(const PublishedSegmentState& state,
-                             FieldId field_id) const;
+                             FieldId field_id);
 
-    index::IIndexReaderBasePtr
+    // The value-source rule of sealed reads: read the index when it carries
+    // raw values, unless preferFieldDataWhenIndexHasRawData is on and the
+    // column is present.
+    static bool
+    ReadsValuesFromIndexFromState(const PublishedSegmentState& state,
+                                  FieldId field_id);
+
+    // The index reader that serves a scalar field's values under that rule, or
+    // nullptr when the column serves them. Retrieve, projection and search
+    // group-by (through SealedReadSnapshot) all select the reader here.
+    static index::IIndexReaderBasePtr
     CreateScalarValueReaderFromState(const PublishedSegmentState& state,
                                      milvus::OpContext* op_ctx,
-                                     FieldId field_id) const;
+                                     FieldId field_id);
 
     // State-parameterized twins of the public result-fill helpers below
     // (Phase 4): the per-field fill chain reads one pinned snapshot end to end
     // instead of re-capturing the published state per helper. Public entry
     // points keep their frozen signatures and delegate with a fresh capture.
-    bool
-    HasFieldDataFromState(const PublishedSegmentState& state,
-                          FieldId field_id) const;
+    static bool
+    HasFieldDataFromState(const PublishedSegmentState& state, FieldId field_id);
 
     void
     RecordDefaultFieldsFilledLocked(const std::vector<FieldId>& field_ids);

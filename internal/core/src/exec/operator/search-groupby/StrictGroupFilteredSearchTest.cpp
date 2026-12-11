@@ -43,8 +43,10 @@
 #include "query/Utils.h"
 #include "mmap/ChunkedColumn.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
+#include "segcore/SegcoreConfig.h"
 #include "segcore/test_utils/ConsumerIndexTestUtils.h"
 #include "test_utils/DataGen.h"
+#include "test_utils/SegcoreConfigUtils.h"
 #include "test_utils/cachinglayer_test_utils.h"
 #include "test_utils/storage_test_utils.h"
 
@@ -87,6 +89,8 @@ struct ScalarReadCounts {
     size_t in_calls = 0;
     size_t in_values = 0;
     size_t null_calls = 0;
+    size_t lookup_calls = 0;
+    size_t readers = 0;
     size_t gather_calls = 0;
     size_t gather_values = 0;
     size_t gather_nulls = 0;
@@ -112,6 +116,7 @@ class CountingScalarReader final
             predicates_ != nullptr && nulls_ != nullptr && values_ != nullptr,
             "group membership fixture needs scalar predicate, null and value "
             "readers");
+        ++counts_->readers;
     }
 
     void
@@ -174,6 +179,7 @@ class CountingScalarReader final
 
     std::optional<int64_t>
     Lookup(int64_t offset) const override {
+        ++counts_->lookup_calls;
         return values_->Lookup(offset);
     }
 
@@ -353,7 +359,7 @@ MakeSequenceVectorIterator(
     return iterator;
 }
 
-// Test adapter: compare a single raw classification with row-wise expectations.
+// Test adapter: compare a single classification with row-wise expectations.
 template <typename T>
 std::optional<TargetBitmap>
 BuildOffsetsBitmap(milvus::OpContext* ctx,
@@ -361,14 +367,15 @@ BuildOffsetsBitmap(milvus::OpContext* ctx,
                    FieldId field,
                    int64_t rows,
                    const std::vector<std::optional<T>>& groups,
-                   const TargetBitmap* base) {
+                   const TargetBitmap* base,
+                   const index::IIndexReaderBase* key_index = nullptr) {
     std::vector<std::optional<T>> unique;
     for (const auto& group : groups) {
         if (std::find(unique.begin(), unique.end(), group) == unique.end())
             unique.push_back(group);
     }
-    auto offsets =
-        BuildGroupOffsets<T>(ctx, segment, field, rows, unique, base);
+    auto offsets = BuildGroupOffsets<T>(
+        ctx, segment, field, rows, unique, base, key_index);
     if (!offsets)
         return std::nullopt;
     TargetBitmap result(rows, false);
@@ -1168,8 +1175,13 @@ TEST(GroupMembershipTest, RawScansHonorCancellation) {
           dynamic_cast<const segcore::SegmentInternalInterface*>(
               growing.get())}) {
         ASSERT_NE(segment, nullptr);
-        EXPECT_THROW(BuildGroupOffsets<int64_t>(
-                         &ctx, *segment, field, rows, {int64_t(1)}, nullptr),
+        EXPECT_THROW(BuildGroupOffsets<int64_t>(&ctx,
+                                                *segment,
+                                                field,
+                                                rows,
+                                                {int64_t(1)},
+                                                nullptr,
+                                                /*key_index=*/nullptr),
                      SegcoreError);
         try {
             BuildOffsetsBitmap<int64_t>(
@@ -1388,7 +1400,7 @@ TEST(GroupMembershipTest, GrowingMmapStringUsesElementView) {
     auto membership = BuildOffsetsBitmap<std::string>(
         nullptr, *growing, field, 100, groups, nullptr);
     auto classified = BuildGroupOffsets<std::string>(
-        nullptr, *growing, field, 100, groups, nullptr);
+        nullptr, *growing, field, 100, groups, nullptr, /*key_index=*/nullptr);
     ASSERT_TRUE(classified);
     std::vector<int64_t> expected;
     for (size_t i = 0; i < values.size(); ++i) {
@@ -1404,7 +1416,67 @@ TEST(GroupMembershipTest, GrowingMmapStringUsesElementView) {
     }
 }
 
-TEST(GroupMembershipTest, RawClassificationAndIndexOnlyFallback) {
+// Loads an STL_SORT index over an INT64 group field and counts its reads.
+// With raw_data, load derives the resource request, so the index reports raw
+// values as STL_SORT does in production.
+void
+LoadCountingSortIndex(segcore::SegmentSealed& segment,
+                      FieldId field,
+                      int64_t rows,
+                      const int64_t* values,
+                      const bool* valid,
+                      const std::shared_ptr<ScalarReadCounts>& counters,
+                      bool raw_data = true) {
+    auto opened = test::consumer::BuildScalarReader<int64_t>(
+        field, DataType::INT64, index::ASCENDING_SORT, rows, values, valid);
+    test::expr_index::DecorateIndex(
+        opened, [counters](index::IIndexReaderBasePtr reader) {
+            return std::make_unique<CountingScalarReader>(std::move(reader),
+                                                          counters);
+        });
+    auto load_info = test::consumer::MakeLoadIndexInfo(
+        std::move(opened), DataType::INT64, field.get());
+    if (raw_data) {
+        load_info.load_resource_request.reset();
+    }
+    segment.LoadIndex(load_info);
+}
+
+template <typename Values, typename Valid>
+void
+ExpectGroupKeys(const DataGetter<int64_t>& getter,
+                const Values& values,
+                const Valid& valid) {
+    for (size_t row = 0; row < values.size(); ++row) {
+        auto key = getter.Get(row);
+        if (valid[row]) {
+            ASSERT_TRUE(key.has_value()) << "row " << row;
+            EXPECT_EQ(*key, values[row]) << "row " << row;
+        } else {
+            EXPECT_FALSE(key.has_value()) << "row " << row;
+        }
+    }
+}
+
+// The rows of each group; NULL rows form the nullopt group.
+template <typename Values, typename Valid>
+std::vector<std::vector<int64_t>>
+ExpectedGroupOffsets(const std::vector<std::optional<int64_t>>& groups,
+                     const Values& values,
+                     const Valid& valid) {
+    std::vector<std::vector<int64_t>> offsets(groups.size());
+    for (size_t row = 0; row < values.size(); ++row) {
+        std::optional<int64_t> key =
+            valid[row] ? std::optional<int64_t>(values[row]) : std::nullopt;
+        auto it = std::find(groups.begin(), groups.end(), key);
+        if (it != groups.end()) {
+            offsets[it - groups.begin()].push_back(row);
+        }
+    }
+    return offsets;
+}
+
+TEST(GroupMembershipTest, RawAndIndexClassificationAgree) {
     constexpr int64_t kRowCount = 120;
     auto schema = std::make_shared<Schema>();
     auto pk_field = schema->AddDebugField("pk", DataType::INT64);
@@ -1425,22 +1497,17 @@ TEST(GroupMembershipTest, RawClassificationAndIndexOnlyFallback) {
 
     auto values = data.get_col<int64_t>(group_field);
     auto valid = data.get_col_valid(group_field);
-    auto opened =
-        test::consumer::BuildScalarReader<int64_t>(group_field,
-                                                   DataType::INT64,
-                                                   index::ASCENDING_SORT,
-                                                   kRowCount,
-                                                   values.data(),
-                                                   valid.data());
     auto counters = std::make_shared<ScalarReadCounts>();
-    test::expr_index::DecorateIndex(
-        opened, [counters](index::IIndexReaderBasePtr reader) {
-            return std::make_unique<CountingScalarReader>(std::move(reader),
-                                                          counters);
-        });
-    auto load_info = test::consumer::MakeLoadIndexInfo(
-        std::move(opened), DataType::INT64, group_field.get());
-    index_segment->LoadIndex(load_info);
+    LoadCountingSortIndex(*index_segment,
+                          group_field,
+                          kRowCount,
+                          values.data(),
+                          valid.data(),
+                          counters);
+    // Phase one reads the keys from the index; membership reuses its reader.
+    auto getter = GetDataGetter<int64_t>(nullptr, *index_segment, group_field);
+    const auto* key_index = getter->IndexReader();
+    ASSERT_NE(key_index, nullptr);
 
     TargetBitmap base_filter(kRowCount, false);
     base_filter[1] = true;  // filtered null
@@ -1451,9 +1518,15 @@ TEST(GroupMembershipTest, RawClassificationAndIndexOnlyFallback) {
 
     auto raw = BuildOffsetsBitmap<int64_t>(
         nullptr, *raw_segment, group_field, kRowCount, groups, &base_filter);
-    auto indexed = BuildOffsetsBitmap<int64_t>(
-        nullptr, *index_segment, group_field, kRowCount, groups, &base_filter);
-    // Raw classification is one pass; index-only retains the original iterator.
+    auto indexed = BuildOffsetsBitmap<int64_t>(nullptr,
+                                               *index_segment,
+                                               group_field,
+                                               kRowCount,
+                                               groups,
+                                               &base_filter,
+                                               key_index);
+    // Raw classification is one pass over the column; the index answers one
+    // lookup per group.
     std::vector<std::optional<int64_t>> unique_groups;
     for (const auto& group : groups) {
         if (std::find(unique_groups.begin(), unique_groups.end(), group) ==
@@ -1465,7 +1538,8 @@ TEST(GroupMembershipTest, RawClassificationAndIndexOnlyFallback) {
                                                  group_field,
                                                  kRowCount,
                                                  unique_groups,
-                                                 &base_filter);
+                                                 &base_filter,
+                                                 /*key_index=*/nullptr);
     ASSERT_TRUE(classified);
     for (size_t i = 0; i < unique_groups.size(); ++i) {
         std::vector<int64_t> expected;
@@ -1477,24 +1551,65 @@ TEST(GroupMembershipTest, RawClassificationAndIndexOnlyFallback) {
         }
         EXPECT_EQ((*classified)[i], expected);
     }
+    // One In per value group and one IsNull for the NULL group, on the
+    // getter's reader.
+    const auto value_groups = static_cast<size_t>(std::count_if(
+        unique_groups.begin(), unique_groups.end(), [](const auto& group) {
+            return group.has_value();
+        }));
+    counters->in_calls = 0;
+    counters->in_values = 0;
+    counters->null_calls = 0;
+    counters->readers = 0;
+    auto indexed_classified = BuildGroupOffsets<int64_t>(nullptr,
+                                                         *index_segment,
+                                                         group_field,
+                                                         kRowCount,
+                                                         unique_groups,
+                                                         &base_filter,
+                                                         key_index);
+    ASSERT_TRUE(indexed_classified);
+    EXPECT_EQ(*indexed_classified, *classified);
+    EXPECT_EQ(counters->in_calls, value_groups);
+    EXPECT_EQ(counters->in_values, value_groups);
+    EXPECT_EQ(counters->null_calls, 1);
+    EXPECT_EQ(counters->readers, 0);
+    // BuildGroupOffsets contract: without a key reader it scans the raw
+    // column, and this segment has none.
+    counters->in_calls = 0;
+    counters->null_calls = 0;
     EXPECT_FALSE(BuildGroupOffsets<int64_t>(nullptr,
                                             *index_segment,
                                             group_field,
                                             kRowCount,
                                             unique_groups,
-                                            &base_filter));
-    ASSERT_TRUE(raw.has_value());
-    EXPECT_FALSE(indexed.has_value());
+                                            &base_filter,
+                                            /*key_index=*/nullptr));
     EXPECT_EQ(counters->in_calls, 0);
-    EXPECT_EQ(counters->in_values, 0);
     EXPECT_EQ(counters->null_calls, 0);
-    // Both sources present: phase two must use raw data, like phase one.
+    // A key index whose row count differs from the search is not trusted.
+    EXPECT_FALSE(BuildGroupOffsets<int64_t>(nullptr,
+                                            *index_segment,
+                                            group_field,
+                                            kRowCount + 8,
+                                            unique_groups,
+                                            nullptr,
+                                            key_index));
+    ASSERT_TRUE(raw.has_value());
+    ASSERT_TRUE(indexed.has_value());
+    ASSERT_EQ(indexed->size(), raw->size());
+    for (size_t i = 0; i < raw->size(); ++i) {
+        EXPECT_EQ((*indexed)[i], (*raw)[i]) << "offset " << i;
+    }
+    // Both sources present: without a key reader, membership scans the column.
     LoadGeneratedDataIntoSegment(
         data,
         index_segment.get(),
         false,
         {pk_field.get(), RowFieldID.get(), TimestampFieldID.get()});
     ASSERT_TRUE(index_segment->HasFieldData(group_field));
+    counters->in_calls = 0;
+    counters->null_calls = 0;
     auto both = BuildOffsetsBitmap<int64_t>(
         nullptr, *index_segment, group_field, kRowCount, groups, &base_filter);
     ASSERT_TRUE(both.has_value());
@@ -1510,6 +1625,400 @@ TEST(GroupMembershipTest, RawClassificationAndIndexOnlyFallback) {
             EXPECT_FALSE((*raw_bitmap)[i]);
         }
     }
+}
+
+TEST(GroupMembershipTest, IndexRawDataServesGroupKeysAndMembership) {
+    constexpr int64_t kRowCount = 120;
+    auto schema = std::make_shared<Schema>();
+    auto pk_field = schema->AddDebugField("pk", DataType::INT64);
+    auto group_field =
+        schema->AddDebugField("nullable_group", DataType::INT64, true);
+    schema->set_primary_field_id(pk_field);
+    auto data = segcore::DataGen(schema,
+                                 kRowCount,
+                                 /*seed=*/7,
+                                 /*ts_offset=*/0,
+                                 /*repeat_count=*/4);
+    auto segment = segcore::CreateSealedSegment(schema, empty_index_meta, 7002);
+    LoadGeneratedDataIntoSegment(
+        data, segment.get(), false, {group_field.get()});
+    auto values = data.get_col<int64_t>(group_field);
+    auto valid = data.get_col_valid(group_field);
+    auto counters = std::make_shared<ScalarReadCounts>();
+    LoadCountingSortIndex(*segment,
+                          group_field,
+                          kRowCount,
+                          values.data(),
+                          valid.data(),
+                          counters);
+    // The column is present too.
+    LoadGeneratedDataIntoSegment(
+        data,
+        segment.get(),
+        false,
+        {pk_field.get(), RowFieldID.get(), TimestampFieldID.get()});
+    ASSERT_TRUE(segment->HasFieldData(group_field));
+
+    segcore::ScopedSegcoreConfigRestore restore;
+    auto& config = segcore::SegcoreConfig::default_config();
+    std::vector<std::optional<int64_t>> groups{std::nullopt};
+    for (auto value : {values[0], values[4]}) {
+        if (std::find(groups.begin(), groups.end(), value) == groups.end()) {
+            groups.emplace_back(value);
+        }
+    }
+    const auto expected_offsets = ExpectedGroupOffsets(groups, values, valid);
+
+    // Default: phase-one keys and membership both come from the index, and
+    // membership reuses the getter's reader.
+    config.set_prefer_field_data_when_index_has_raw_data(false);
+    auto indexed_getter =
+        GetDataGetter<int64_t>(nullptr, *segment, group_field);
+    ASSERT_NE(indexed_getter->IndexReader(), nullptr);
+    ExpectGroupKeys(*indexed_getter, values, valid);
+    EXPECT_EQ(counters->lookup_calls, static_cast<size_t>(kRowCount));
+    const auto readers = counters->readers;
+    auto indexed_offsets =
+        BuildGroupOffsets<int64_t>(nullptr,
+                                   *segment,
+                                   group_field,
+                                   kRowCount,
+                                   groups,
+                                   nullptr,
+                                   indexed_getter->IndexReader());
+    ASSERT_TRUE(indexed_offsets.has_value());
+    EXPECT_EQ(*indexed_offsets, expected_offsets);
+    EXPECT_EQ(counters->in_calls, groups.size() - 1);
+    EXPECT_EQ(counters->null_calls, 1);
+    EXPECT_EQ(counters->readers, readers);
+
+    // Preferring field data reads keys and membership from the column.
+    config.set_prefer_field_data_when_index_has_raw_data(true);
+    counters->lookup_calls = 0;
+    counters->in_calls = 0;
+    counters->null_calls = 0;
+    auto column_getter = GetDataGetter<int64_t>(nullptr, *segment, group_field);
+    EXPECT_EQ(column_getter->IndexReader(), nullptr);
+    ExpectGroupKeys(*column_getter, values, valid);
+    EXPECT_EQ(counters->lookup_calls, 0);
+    auto column_offsets =
+        BuildGroupOffsets<int64_t>(nullptr,
+                                   *segment,
+                                   group_field,
+                                   kRowCount,
+                                   groups,
+                                   nullptr,
+                                   column_getter->IndexReader());
+    ASSERT_TRUE(column_offsets.has_value());
+    EXPECT_EQ(*column_offsets, expected_offsets);
+    EXPECT_EQ(counters->in_calls, 0);
+    EXPECT_EQ(counters->null_calls, 0);
+}
+
+TEST(GroupMembershipTest, GroupKeysFollowTheRequestSnapshot) {
+    constexpr int64_t kRowCount = 120;
+    auto schema = std::make_shared<Schema>();
+    auto pk_field = schema->AddDebugField("pk", DataType::INT64);
+    auto group_field =
+        schema->AddDebugField("nullable_group", DataType::INT64, true);
+    schema->set_primary_field_id(pk_field);
+    auto data = segcore::DataGen(schema,
+                                 kRowCount,
+                                 /*seed=*/11,
+                                 /*ts_offset=*/0,
+                                 /*repeat_count=*/4);
+    auto values = data.get_col<int64_t>(group_field);
+    auto valid = data.get_col_valid(group_field);
+    segcore::ScopedSegcoreConfigRestore restore;
+    segcore::SegcoreConfig::default_config()
+        .set_prefer_field_data_when_index_has_raw_data(false);
+
+    // A request pins the state before the index arrives.
+    auto segment = CreateSealedWithFieldDataLoaded(schema, data);
+    auto before = segment->CaptureReadSnapshot();
+    ASSERT_NE(before, nullptr);
+    auto counters = std::make_shared<ScalarReadCounts>();
+    LoadCountingSortIndex(*segment,
+                          group_field,
+                          kRowCount,
+                          values.data(),
+                          valid.data(),
+                          counters);
+    auto after = segment->CaptureReadSnapshot();
+    std::vector<std::optional<int64_t>> groups{std::nullopt, values[0]};
+    const auto expected_offsets = ExpectedGroupOffsets(groups, values, valid);
+
+    // The pinned state has no index: keys and membership read its column.
+    counters->readers = 0;
+    auto pinned = GetDataGetter<int64_t>(nullptr,
+                                         *segment,
+                                         group_field,
+                                         std::nullopt,
+                                         std::nullopt,
+                                         false,
+                                         before.get());
+    EXPECT_EQ(pinned->IndexReader(), nullptr);
+    ExpectGroupKeys(*pinned, values, valid);
+    auto pinned_offsets = BuildGroupOffsets<int64_t>(nullptr,
+                                                     *segment,
+                                                     group_field,
+                                                     kRowCount,
+                                                     groups,
+                                                     nullptr,
+                                                     pinned->IndexReader(),
+                                                     before.get());
+    ASSERT_TRUE(pinned_offsets.has_value());
+    EXPECT_EQ(*pinned_offsets, expected_offsets);
+    EXPECT_EQ(counters->readers, 0);
+    EXPECT_EQ(counters->lookup_calls, 0);
+    EXPECT_EQ(counters->in_calls, 0);
+    EXPECT_EQ(counters->null_calls, 0);
+
+    // The current state serves the values from the index.
+    auto current = GetDataGetter<int64_t>(nullptr,
+                                          *segment,
+                                          group_field,
+                                          std::nullopt,
+                                          std::nullopt,
+                                          false,
+                                          after.get());
+    ASSERT_NE(current->IndexReader(), nullptr);
+    ExpectGroupKeys(*current, values, valid);
+    EXPECT_EQ(counters->lookup_calls, static_cast<size_t>(kRowCount));
+    // Without a request snapshot the getter reads the current state.
+    EXPECT_NE(
+        GetDataGetter<int64_t>(nullptr, *segment, group_field)->IndexReader(),
+        nullptr);
+}
+
+TEST(GroupMembershipTest, IndexWithoutRawDataServesKeysWithoutColumn) {
+    constexpr int64_t kRowCount = 120;
+    auto schema = std::make_shared<Schema>();
+    auto pk_field = schema->AddDebugField("pk", DataType::INT64);
+    auto group_field =
+        schema->AddDebugField("nullable_group", DataType::INT64, true);
+    schema->set_primary_field_id(pk_field);
+    auto data = segcore::DataGen(schema,
+                                 kRowCount,
+                                 /*seed=*/13,
+                                 /*ts_offset=*/0,
+                                 /*repeat_count=*/4);
+    auto segment = segcore::CreateSealedSegment(schema, empty_index_meta, 7003);
+    LoadGeneratedDataIntoSegment(
+        data, segment.get(), false, {group_field.get()});
+    auto values = data.get_col<int64_t>(group_field);
+    auto valid = data.get_col_valid(group_field);
+    auto counters = std::make_shared<ScalarReadCounts>();
+    LoadCountingSortIndex(*segment,
+                          group_field,
+                          kRowCount,
+                          values.data(),
+                          valid.data(),
+                          counters,
+                          /*raw_data=*/false);
+
+    // No column and no raw data: the getter falls back to any index with a
+    // value reader, and membership reads that same index.
+    auto getter = GetDataGetter<int64_t>(nullptr, *segment, group_field);
+    ASSERT_NE(getter->IndexReader(), nullptr);
+    ExpectGroupKeys(*getter, values, valid);
+    std::vector<std::optional<int64_t>> groups{std::nullopt, values[0]};
+    auto offsets = BuildGroupOffsets<int64_t>(nullptr,
+                                              *segment,
+                                              group_field,
+                                              kRowCount,
+                                              groups,
+                                              nullptr,
+                                              getter->IndexReader());
+    ASSERT_TRUE(offsets.has_value());
+    EXPECT_EQ(*offsets, ExpectedGroupOffsets(groups, values, valid));
+    EXPECT_EQ(counters->in_calls, 1);
+    EXPECT_EQ(counters->null_calls, 1);
+}
+
+// Loads a nullable group field together with an index that carries raw
+// values, then reads every key and one membership through that index.
+template <typename Key, typename Stored = Key>
+void
+ExpectIndexServesGroupKeys(const char* label,
+                           DataType type,
+                           const std::string& index_type) {
+    SCOPED_TRACE(label);
+    constexpr int64_t kRowCount = 64;
+    auto schema = std::make_shared<Schema>();
+    auto pk_field = schema->AddDebugField("pk", DataType::INT64);
+    auto field = schema->AddDebugField("group", type, true);
+    schema->set_primary_field_id(pk_field);
+    auto data = segcore::DataGen(schema,
+                                 kRowCount,
+                                 /*seed=*/5,
+                                 /*ts_offset=*/0,
+                                 /*repeat_count=*/4);
+    auto values = data.get_col<Stored>(field);
+    auto valid = data.get_col_valid(field);
+    auto segment = segcore::CreateSealedSegment(schema, empty_index_meta, 7100);
+    LoadGeneratedDataIntoSegment(data, segment.get(), false, {field.get()});
+    auto opened = test::consumer::BuildScalarReader<Stored>(
+        field, type, index_type, kRowCount, values.data(), valid.data());
+    auto load_info =
+        test::consumer::MakeLoadIndexInfo(std::move(opened), type, field.get());
+    load_info.load_resource_request.reset();
+    segment->LoadIndex(load_info);
+    // With the column present, only the snapshot's value reader can serve the
+    // keys from the index.
+    LoadGeneratedDataIntoSegment(
+        data,
+        segment.get(),
+        false,
+        {pk_field.get(), RowFieldID.get(), TimestampFieldID.get()});
+    segcore::ScopedSegcoreConfigRestore restore;
+    segcore::SegcoreConfig::default_config()
+        .set_prefer_field_data_when_index_has_raw_data(false);
+
+    auto getter = GetDataGetter<Key>(nullptr, *segment, field);
+    ASSERT_NE(getter->IndexReader(), nullptr);
+    std::optional<Key> first;
+    for (int64_t row = 0; row < kRowCount; ++row) {
+        auto key = getter->Get(row);
+        if (valid[row]) {
+            ASSERT_TRUE(key.has_value()) << "row " << row;
+            EXPECT_EQ(*key, Key(values[row])) << "row " << row;
+            if (!first.has_value()) {
+                first = Key(values[row]);
+            }
+        } else {
+            EXPECT_FALSE(key.has_value()) << "row " << row;
+        }
+    }
+    ASSERT_TRUE(first.has_value());
+    std::vector<std::optional<Key>> groups{std::nullopt, first};
+    std::vector<std::vector<int64_t>> expected(groups.size());
+    for (int64_t row = 0; row < kRowCount; ++row) {
+        if (!valid[row]) {
+            expected[0].push_back(row);
+        } else if (Key(values[row]) == *first) {
+            expected[1].push_back(row);
+        }
+    }
+    auto offsets = BuildGroupOffsets<Key>(nullptr,
+                                          *segment,
+                                          field,
+                                          kRowCount,
+                                          groups,
+                                          nullptr,
+                                          getter->IndexReader());
+    ASSERT_TRUE(offsets.has_value());
+    EXPECT_EQ(*offsets, expected);
+}
+
+TEST(GroupMembershipTest, IndexValueReadersMatchGroupKeyTypes) {
+    ASSERT_NO_FATAL_FAILURE(ExpectIndexServesGroupKeys<int8_t>(
+        "INT8", DataType::INT8, index::ASCENDING_SORT));
+    ASSERT_NO_FATAL_FAILURE(ExpectIndexServesGroupKeys<int16_t>(
+        "INT16", DataType::INT16, index::ASCENDING_SORT));
+    ASSERT_NO_FATAL_FAILURE(ExpectIndexServesGroupKeys<int32_t>(
+        "INT32", DataType::INT32, index::ASCENDING_SORT));
+    ASSERT_NO_FATAL_FAILURE(ExpectIndexServesGroupKeys<int64_t>(
+        "INT64", DataType::INT64, index::ASCENDING_SORT));
+    ASSERT_NO_FATAL_FAILURE(ExpectIndexServesGroupKeys<int64_t>(
+        "TIMESTAMPTZ", DataType::TIMESTAMPTZ, index::ASCENDING_SORT));
+    ASSERT_NO_FATAL_FAILURE(ExpectIndexServesGroupKeys<std::string>(
+        "VARCHAR STL_SORT", DataType::VARCHAR, index::ASCENDING_SORT));
+    ASSERT_NO_FATAL_FAILURE(ExpectIndexServesGroupKeys<std::string>(
+        "VARCHAR Trie", DataType::VARCHAR, index::MARISA_TRIE));
+}
+
+// Strict per-group search on a group field served by its index: the column is
+// registered but never loaded, as with a lazy load. Labels follow
+// IsolatedFiltersReuseStorageAndKeepShortResults: group 10 fills in phase
+// one, group 20 needs phase two, and group 30 is never locked.
+TEST(StrictGroupPerGroupTest, IndexServedGroupFieldLeavesColumnUnloaded) {
+    const std::vector<int64_t> labels{10, 10, 10, 20, 99, 20, 20, 30, 30};
+    const auto rows = static_cast<int64_t>(labels.size());
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    auto field = schema->AddDebugField("group", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    auto data = segcore::DataGen(schema, rows);
+    for (auto& column : *data.raw_->mutable_fields_data()) {
+        if (column.field_id() == field.get()) {
+            auto* values = column.mutable_scalars()->mutable_long_data();
+            for (int64_t i = 0; i < rows; ++i) {
+                values->set_data(i, labels[i]);
+            }
+        }
+    }
+    auto cm = storage::RemoteChunkManagerSingleton::GetInstance()
+                  .GetRemoteChunkManager();
+    auto load_info =
+        PrepareInsertBinlog(kCollectionID, kPartitionID, kSegmentID, data, cm);
+    load_info.field_infos.at(field.get()).warmup_policy = "disable";
+    auto segment = segcore::CreateSealedSegment(schema);
+    segment->LoadFieldData(load_info);
+    auto counters = std::make_shared<ScalarReadCounts>();
+    LoadCountingSortIndex(
+        *segment, field, rows, labels.data(), nullptr, counters);
+    auto* sealed =
+        dynamic_cast<segcore::ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    const int64_t first_row = 0;
+    auto column_loaded = [&] {
+        return sealed->TestGetPublishedStateSnapshot()
+            ->runtime->fields.at(field)
+            ->CellsLoaded(&first_row, 1);
+    };
+    ASSERT_TRUE(segment->HasFieldData(field));
+    ASSERT_FALSE(column_loaded());
+
+    std::vector<std::pair<int64_t, float>> candidates;
+    for (int64_t i = 0; i < rows; ++i) {
+        candidates.emplace_back(i, static_cast<float>(i));
+    }
+    SearchResult result;
+    result.total_nq_ = 1;
+    result.total_data_cnt_ = rows;
+    result.vector_iterators_ = std::vector<std::shared_ptr<VectorIterator>>{
+        MakeSequenceVectorIterator(candidates)};
+    int batches = 0;
+    result.SetVectorSearchProvider(
+        {}, [&](const BitsetView& invalid, int64_t topk, SearchResult& batch) {
+            ++batches;
+            EXPECT_EQ(topk, 2);
+            // Membership of group 20 without the already accepted row 3.
+            for (int64_t i = 0; i < rows; ++i) {
+                EXPECT_EQ(invalid.test(i), i != 5 && i != 6) << "row " << i;
+            }
+            batch.seg_offsets_ = {5, 6};
+            batch.distances_ = {5.0F, 6.0F};
+        });
+    SearchInfo info;
+    info.topk_ = 2;
+    info.group_size_ = 3;
+    info.strict_group_size_ = true;
+    info.group_by_field_ids_ = {field};
+    info.metric_type_ = knowhere::metric::L2;
+    info.strict_group_strategy_ = StrictGroupStrategy::PerGroup;
+    std::vector<GroupByValueType> groups;
+    std::vector<int64_t> offsets;
+    std::vector<float> distances;
+    std::vector<size_t> prefix;
+    SearchSingleGroup(nullptr,
+                      *result.vector_iterators_,
+                      info,
+                      groups,
+                      *segment,
+                      offsets,
+                      distances,
+                      prefix,
+                      &result);
+    // Phase one read the keys from the index, and phase two built group 20
+    // from it, so the per-group search ran.
+    EXPECT_EQ(batches, 1);
+    EXPECT_GT(counters->lookup_calls, 0);
+    EXPECT_EQ(counters->in_calls, 1);
+    EXPECT_EQ(std::unordered_set<int64_t>(offsets.begin(), offsets.end()),
+              (std::unordered_set<int64_t>{0, 1, 2, 3, 5, 6}));
+    EXPECT_FALSE(column_loaded());
 }
 
 TEST(GroupMembershipTest, RawStringBoolAndNullGroupsRespectBaseFilter) {

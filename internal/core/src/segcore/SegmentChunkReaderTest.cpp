@@ -701,7 +701,8 @@ TYPED_TEST(SegmentChunkReaderScalarTest,
             field,
             17,
             {TestFixture::Value(0), std::nullopt},
-            nullptr);
+            nullptr,
+            /*key_index=*/nullptr);
         ASSERT_TRUE(groups.has_value());
         EXPECT_EQ((*groups)[1], (std::vector<int64_t>{6, 14}));
     }
