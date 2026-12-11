@@ -38,40 +38,61 @@ DefaultTextLobReaderFactory(
                                                              config);
 }
 
-// Drive unbound continuations on the synchronous caller without imposing a
-// background executor. The reader retains native scans until fan-in.
-std::vector<std::string>
-ReadLobBatch(const std::shared_ptr<CachedTextLobReader>& cached_reader,
-             const std::vector<milvus_storage::lob_column::EncodedRef>& refs,
-             const std::string& lob_base_path) {
-    try {
-        auto result = cachinglayer::SemiInlineGet(
-            cached_reader->reader->ReadBatchAsync(refs));
-        if (!result.ok()) {
-            auto error = milvus_storage::ToSegcoreError(result.status());
-            ThrowInfo(error.get_error_code(),
-                      "Failed to read text batch from {}: {}",
-                      lob_base_path,
-                      error.what());
-        }
-        return std::move(result).ValueOrDie();
-    } catch (const std::bad_alloc& error) {
-        throw SegcoreError(ErrorCode::MemAllocateFailed, error.what());
-    } catch (const folly::OperationCancelled& error) {
-        throw SegcoreError(ErrorCode::FollyCancel, error.what());
-    } catch (const folly::FutureCancellation& error) {
-        throw SegcoreError(ErrorCode::FollyCancel, error.what());
-    } catch (const folly::FutureException& error) {
-        throw SegcoreError(ErrorCode::FollyOtherException, error.what());
-    } catch (const std::exception&) {
-        // Preserve typed errors and let the caller's boundary classify other
-        // standard exceptions. Keep allocation/cancellation codes above.
-        throw;
-    } catch (...) {
-        // Async callers do not all have a non-standard exception catch tail.
-        throw SegcoreError(ErrorCode::UnexpectedError,
-                           "Unknown async load exception");
-    }
+// The caller chooses how to drive deferred work. Retain the reader until
+// fan-in and preserve the synchronous API's exception classification.
+template <bool Views = false>
+auto
+ReadLobBatchAsync(
+    const std::shared_ptr<CachedTextLobReader>& cached_reader,
+    const std::vector<milvus_storage::lob_column::EncodedRef>& refs,
+    const std::string& lob_base_path) {
+    const size_t expected_count = refs.size();
+    return folly::makeSemiFutureWith([&] {
+               if constexpr (Views)
+                   return cached_reader->reader->ReadBatchViewsAsync(refs);
+               else
+                   return cached_reader->reader->ReadBatchAsync(refs);
+           })
+        .defer([cached_reader, lob_base_path, expected_count](
+                   auto&& completed) {
+            try {
+                auto result = std::move(completed).value();
+                if (!result.ok()) {
+                    auto error =
+                        milvus_storage::ToSegcoreError(result.status());
+                    ThrowInfo(error.get_error_code(),
+                              "Failed to read text batch from {}: {}",
+                              lob_base_path,
+                              error.what());
+                }
+                auto batch = std::move(result).ValueOrDie();
+                if constexpr (Views) {
+                    AssertInfo(batch.values.size() == expected_count,
+                               "LOB batch returned an unexpected row count");
+                } else {
+                    AssertInfo(batch.size() == expected_count,
+                               "LOB batch returned an unexpected row count");
+                }
+                return batch;
+            } catch (const std::bad_alloc& error) {
+                throw SegcoreError(ErrorCode::MemAllocateFailed, error.what());
+            } catch (const folly::OperationCancelled& error) {
+                throw SegcoreError(ErrorCode::FollyCancel, error.what());
+            } catch (const folly::FutureCancellation& error) {
+                throw SegcoreError(ErrorCode::FollyCancel, error.what());
+            } catch (const folly::FutureException& error) {
+                throw SegcoreError(ErrorCode::FollyOtherException,
+                                   error.what());
+            } catch (const std::exception&) {
+                // Preserve typed errors and let the caller's boundary classify other
+                // standard exceptions. Keep allocation/cancellation codes above.
+                throw;
+            } catch (...) {
+                // Async callers do not all have a non-standard exception catch tail.
+                throw SegcoreError(ErrorCode::UnexpectedError,
+                                   "Unknown async load exception");
+            }
+        });
 }
 
 }  // namespace
@@ -137,6 +158,73 @@ TextColumnCache::GetOrCreateReader(
     return cached_reader;
 }
 
+folly::SemiFuture<milvus_storage::lob_column::LobBatchViews>
+TextColumnCache::ReadBatchViewsAsync(
+    const std::string& lob_base_path,
+    std::shared_ptr<arrow::fs::FileSystem> fs,
+    const std::shared_ptr<const milvus_storage::api::Properties>& properties,
+    const std::vector<milvus_storage::lob_column::EncodedRef>& encoded_refs) {
+    if (encoded_refs.empty()) {
+        return folly::makeSemiFuture(
+            milvus_storage::lob_column::LobBatchViews{});
+    }
+
+    std::vector<std::string> results;
+    std::vector<size_t>
+        pending_indices;  // Indices that need to be read from file
+    std::vector<milvus_storage::lob_column::EncodedRef> pending_refs;
+
+    for (size_t i = 0; i < encoded_refs.size(); i++) {
+        const auto& ref = encoded_refs[i];
+
+        if (ref.data == nullptr || ref.size == 0) {
+            if (results.empty()) {
+                results.resize(encoded_refs.size());
+            }
+            continue;
+        }
+
+        if (milvus_storage::lob_column::IsInlineData(ref.data)) {
+            if (results.empty()) {
+                results.resize(encoded_refs.size());
+            }
+            results[i] = milvus_storage::lob_column::DecodeInlineText(ref.data,
+                                                                      ref.size);
+            continue;
+        }
+
+        pending_indices.push_back(i);
+        pending_refs.push_back(ref);
+    }
+
+    if (!pending_refs.empty()) {
+        auto cached_reader = GetOrCreateReader(lob_base_path, fs, properties);
+        auto future =
+            ReadLobBatchAsync<true>(cached_reader, pending_refs, lob_base_path);
+        if (pending_refs.size() == encoded_refs.size()) {
+            return future;
+        }
+
+        return std::move(future).deferValue(
+            [results = milvus_storage::lob_column::LobBatchViews::FromStrings(
+                 std::move(results)),
+             pending_indices = std::move(pending_indices)](
+                milvus_storage::lob_column::LobBatchViews&& texts) mutable {
+                for (size_t i = 0; i < pending_indices.size(); ++i) {
+                    results.values[pending_indices[i]] = texts.values[i];
+                }
+                results.owners.insert(
+                    results.owners.end(),
+                    std::make_move_iterator(texts.owners.begin()),
+                    std::make_move_iterator(texts.owners.end()));
+                return std::move(results);
+            });
+    }
+    return folly::makeSemiFuture(
+        milvus_storage::lob_column::LobBatchViews::FromStrings(
+            std::move(results)));
+}
+
 std::vector<std::string>
 TextColumnCache::ReadBatch(
     const std::string& lob_base_path,
@@ -173,12 +261,10 @@ TextColumnCache::ReadBatch(
     if (!pending_refs.empty()) {
         auto cached_reader = GetOrCreateReader(lob_base_path, fs, properties);
 
-        auto texts = ReadLobBatch(cached_reader, pending_refs, lob_base_path);
-
-        for (size_t i = 0; i < pending_indices.size() && i < texts.size();
-             i++) {
-            size_t original_idx = pending_indices[i];
-            results[original_idx] = std::move(texts[i]);
+        auto texts = cachinglayer::SemiInlineGet(
+            ReadLobBatchAsync(cached_reader, pending_refs, lob_base_path));
+        for (size_t i = 0; i < pending_indices.size(); ++i) {
+            results[pending_indices[i]] = std::move(texts[i]);
         }
     }
 
@@ -220,10 +306,10 @@ TextColumnCache::ReadBatchInto(
     if (!pending_refs.empty()) {
         auto cached_reader = GetOrCreateReader(lob_base_path, fs, properties);
 
-        auto texts = ReadLobBatch(cached_reader, pending_refs, lob_base_path);
+        auto texts = cachinglayer::SemiInlineGet(
+            ReadLobBatchAsync(cached_reader, pending_refs, lob_base_path));
 
-        for (size_t i = 0; i < pending_indices.size() && i < texts.size();
-             i++) {
+        for (size_t i = 0; i < pending_indices.size(); ++i) {
             *dst->Mutable(pending_indices[i]) = std::move(texts[i]);
         }
     }

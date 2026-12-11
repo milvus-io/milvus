@@ -78,8 +78,10 @@ Tantivy index objects.
 
 ## 2. Goals and Scope
 
-Grep searches independent UTF-8 VarChar/Text values in memory and returns
-matching lines with content-relative byte spans. Each non-NULL value is one
+Grep searches each VarChar/Text value as bytes. Details mode validates the
+complete matching and context lines it retains and returns their original text
+with byte spans. Invalid UTF-8 in a retained line fails the batch with
+`DataFormatBroken`. Count and existence modes do not materialize lines. Each non-NULL value is one
 input; values are never concatenated across records. C++ skips database NULLs
 and retains the mapping from batch positions to segment offsets.
 
@@ -278,7 +280,7 @@ This example illustrates FunctionChain fields, not SDK invocation syntax:
 
 Grep accepts only `arguments`. `QueryScanBuildContext.QueryLimit` supplies the worker Query limit, including the offset allowance prepared by Proxy, as the per-segment native match cap. The example uses a worker cap of 25; Proxy applies offset=5 and limit=20. Unlimited (-1) maps to MaxInt64. In document mode the cap counts matching documents, not lines or spans; element mode counts selected elements and retains complete document results until final trimming (Section 13). Cross-segment deduplication and final paging can still return fewer results than requested.
 
-Candidate retrieval retains all filter/MVCC candidates subject to its byte budget, without truncating at the Query limit. `function.grep.maxScanRows` is a soft threshold for text rows scanned per segment, checked between read batches; the last batch may exceed it. Zero disables the threshold. NGRAM-rejected rows and NULLs do not count; Probe scans count toward the same threshold. The threshold is an internal scan-loop guard; it does not add result metadata or change HasMoreResult. Stopping with unread candidates can produce incomplete results. No extra probe is performed to determine whether unread candidates actually match.
+Candidate retrieval retains all filter/MVCC candidates subject to its byte budget, without truncating at the Query limit. `function.grep.maxScanRows` is a soft threshold for text rows scanned per segment, checked between matching groups; the last group may exceed it. Matching groups are bounded by the read batch, `function.grep.batchSize`, and the remaining match quota. The threshold can therefore stop matching within an already-read batch. Zero disables the threshold. NGRAM-rejected rows and NULLs do not count; Probe scans count toward the same threshold. The threshold is an internal scan-loop guard; it does not add result metadata or change HasMoreResult. Stopping with unread candidates can produce incomplete results. No extra probe is performed to determine whether unread candidates actually match.
 
 Public computed output uses `QueryResults.fields_data`, identified by field name and aligned with ordinary result rows. Internal retrieve results keep computed columns in `computed_results`. Span endpoints use Int64.
 
@@ -315,7 +317,7 @@ positions: Int64[M]
 details: Binary[M]  // milvus.data_type = JSON
 ```
 
-Positions are strictly increasing indices into the immediate input offset array, not physical offsets. Each Binary details row encodes a JSON object with an `items` array of matching and requested context lines. Every line has an explicit `type`: `"match"` or `"context"`. Matching lines always include paired `starts`/`ends` arrays (possibly empty); context lines carry two empty arrays. Overlapping context windows share lines, which appear once in original order with no per-match ownership. Each `text` is one complete original line including its terminator, not necessarily the whole document. Paired starts/ends describe `[start, end)` UTF-8 byte ranges relative to that line, not character indices. Each line also includes `line_number` (one-based within the original field) and `absolute_offset` (zero-based UTF-8 byte offset within that field). Preceding unmatched lines, empty lines and newline bytes count toward these coordinates. LF separates lines; CR is preserved, and a terminal LF does not create an extra line. Add `absolute_offset` to a span endpoint to obtain its field-relative byte offset. Coordinates reset for each field value.
+Positions are strictly increasing indices into the immediate input offset array, not physical offsets. Each Binary details row encodes a JSON object with an `items` array of matching and requested context lines. Every line has an explicit `type`: `"match"` or `"context"`. Matching lines always include paired `starts`/`ends` arrays (possibly empty); context lines carry two empty arrays. Overlapping context windows share lines, which appear once in original order with no per-match ownership. Each `text` is one complete original line including its terminator, not necessarily the whole document. Paired starts/ends describe `[start, end)` UTF-8 byte ranges relative to that line, not character indices. Each line also includes `line_number` (one-based within the original field) and `absolute_offset` (zero-based byte offset within the original field). Preceding unmatched lines, empty lines and newline bytes count toward these coordinates. LF separates lines; CR is preserved, and a terminal LF does not create an extra line. Add `absolute_offset` to a span endpoint to obtain its field-relative byte offset. Coordinates reset for each field value.
 
 ```text
 input offsets = [12, 37, 90]
@@ -510,6 +512,34 @@ and keeps segments pinned through reads and conversion. Each sealed native Grep 
 captures a snapshot for that call; candidate, identity and output reads do not
 share a request-owned snapshot. GrepOp retains no matcher/session across calls.
 Text batches use pinned views or owned data and skip NULL values.
+
+Internal TEXT uses the standard batch reader; there is no inline-only
+Grep probe. `GrepBatchReader` provides up to five batches of lookahead for
+loaded sealed internal TEXT across Scan and NGRAM Index modes (including
+limited, element-level, and `maxScanRows > 0` queries). The existing
+`function.grep.batchSize` controls per-batch LOB row limits and regex
+matching groups; there is no separate prefetch configuration.
+`TextReadWindow` adaptively widens logical read windows up to
+`min(batchSize * 8, 8192)` rows (bounded per batch by `batchSize` LOB rows
+and 8 MiB of inline bytes). NGRAM first materializes its complete candidate
+offsets and an original-input position map. Scan borrows the original offsets;
+both paths then use the same read and matching loops. Candidate selection
+preserves input order and duplicates, and releases the bitmap before reads.
+`bulk_subscript_text_views_async_from_state` short-circuits all-NULL and
+all-inline batches locally by borrowing zero-copy views from the pinned or
+owned column take (`TakeResult` / `GetOwn().owner`), and marks them so
+`GrepBatchReader` does not launch multi-batch lookahead for synchronous
+all-inline reads. Batches containing LOB references use
+`TextColumnCache::ReadBatchViewsAsync`, which consumes reference buffers
+before returning, retains readers through completion, and returns owned
+Arrow-backed `LobBatchViews`. Scan and NGRAM use the same adaptive read
+windows regardless of the result limit. Small remaining quotas
+(`remaining_quota <= batchSize`) use one lookahead batch and
+expand to five after a zero-hit batch; when `maxScanRows > 0`, lookahead is
+capped at `(remaining_scan - 1) / batchSize` batches. Early termination drains
+speculative reads before
+releasing the native call. This bounds resident batches to six per segment scan;
+aggregate byte budgeting awaits LOB metadata payload-size support.
 
 [Resource limits](#71-resource-limits) define candidate, matching and output
 budgets. [Arrow ownership](#arrow-boundary-ownership) defines row-buffer lifetime;
@@ -808,10 +838,9 @@ Without `-m`, all matching lines are returned as before. Context is emitted arou
 The count is matching configuration, not a service resource budget. Rust stops
 opening new context windows once the cap is reached, but emits pending after-context and highlights any matches there without extending the window; retained output still
 has to fit the existing byte budget, and errors never become partial success.
-The memory-only API continues to validate all supplied input UTF-8 before any
-matching, including bytes beyond the matching-line cap, and cancellation remains
-observable. This cap does not promise to avoid UTF-8 validation or LOB reads
-already performed by the segment adapter.
+UTF-8 is checked on matching and context lines retained for details. Unreturned
+lines, including lines beyond the cap, do not trigger encoding errors.
+Cancellation remains observable; a cap may still require LOB reads.
 
 `-m 0` still parses arguments, but the segment adapter returns a typed empty
 result before regex compilation, without querying NGRAM or reading field values.
@@ -867,8 +896,7 @@ Unicode is enabled by default. Regex inline flags, including scoped or global
 character but cannot enable cross-line scanning. Engine validation and execution
 use the same compiled matcher.
 
-`MgGrepBytes` is length-delimited, not a C string. Patterns and field values
-must be valid UTF-8. Normalized patterns cannot contain literal NUL (consistent
+`MgGrepBytes` is length-delimited, not a C string. Patterns and returned detail lines must be valid UTF-8. Field values are searched as bytes. Normalized patterns cannot contain literal NUL (consistent
 with the argument grammar); a regex escape such as `\x00` can match NUL in
 text. Field text may contain NUL and BOM bytes, which remain unchanged.
 
@@ -880,7 +908,7 @@ has exactly one entry per input, including inputs without matches.
 
 Validate pointer/length combinations, counts, checked arithmetic (including
 Rust slice length constraints) and result metadata budgets before allocating.
-Validate all text UTF-8 before matching; validation checks cancellation. Actual non-NULL pointer validity and
+Check cancellation during matching and validate each retained detail line before copying it into the result. Actual non-NULL pointer validity and
 memory extent are caller obligations, not something the ABI can safely probe.
 
 ### 5.3 Matching Line Results
@@ -1008,7 +1036,7 @@ expansion. Compare results only for the same input values and effective options.
 | Supported options | Except for the summary-mode differences below, match rg's pattern combination, case modes, word/line modes, matching-line cap and context windows. The last `-i`/`-s`, `-w`/`-x`, or repeated `-m` wins. Explicit `-A`/`-B` override their side of `-C`; counts accept one optional leading `+`. |
 | Zero matching-line cap | After argument and request validation, a final `-m 0` returns an empty result without regex compilation. Thus `-m 0 -e '['` succeeds with no matches, while `-m 0 -m 1 -e '['` reports an invalid regex. Cancellation and service validation remain Milvus concerns. |
 | Matching and byte offsets | Follow the pinned rg matcher, including Unicode-disabling inline flags and empty/nonempty matches inside UTF-8 characters. Forward upstream search hints so rg chooses its own anchor-aware fallback. |
-| Text input | Patterns and stored field values must be valid UTF-8. Preserve BOM and NUL in field content; do not sniff encodings, transcode, or apply binary-file detection. LF separates lines; retain CR. Byte-mode matching does not relax input UTF-8 validation. |
+| Text input | Patterns must be valid UTF-8. Invalid UTF-8 in a returned match or context line fails Details; Count and Exists do not validate text. Preserve BOM and NUL in field content; do not sniff encodings, transcode, or apply binary-file detection. LF separates lines; retain CR. Byte-mode matches use the same detail-line validation. |
 | Result representation | Return explicit match/context types and original line coordinates. Enumerate spans on the line content without terminal LF, retaining zero-length matches at its end. Returned text retains its terminator; context lines carry empty span arrays. |
 | Database execution | Apply filter/MVCC, Query limit/offset, element pagination and configured resource limits according to the Milvus query contract. These are outside rg CLI equivalence. A configured soft text-scan threshold can make results incomplete; see [request and row limits](#request-and-row-limits). |
 
@@ -1032,7 +1060,7 @@ Intentional differences from rg option semantics and JSON output:
   offsets. `(?-u:\xA9)` on `é` continues to return `[1,2)`. Empty-match
   enumeration may also visit byte positions inside a UTF-8 character; this
   change does not add a Unicode-boundary filter.
-- Milvus preserves BOM/NUL and requires valid UTF-8 input. Compare rg using the
+- Milvus preserves BOM/NUL and requires valid UTF-8 in returned lines. Compare rg using the
   explicit text/encoding settings above, not its default file handling.
 
 Validation separates line selection/context/coordinates from span semantics.
@@ -1152,11 +1180,11 @@ failure propagates as `std::bad_alloc` to the existing cgo OOM handler.
 | function.grep.maxRegexBytes | Native regex compilation budget | 10485760 |
 | function.grep.maxDFACacheBytes | Native DFA cache budget | 8388608 |
 | function.grep.batchSize | Candidate rows per text read batch | 128 |
-| function.grep.maxScanRows | Soft text rows scanned per segment, checked between batches; 0 is uncapped | 0 |
+| function.grep.maxScanRows | Soft text rows scanned per segment, checked between matching groups; 0 is uncapped | 0 |
 | QuotaConfig.MaxOutputSize | Native matching-result byte budget; separately used for combined ordinary and computed output checks | Shared configuration |
 | Request context | Execution deadline and cancellation | Request-defined |
 
-The function settings are refreshable and fall back to defaults for invalid or out-of-range values. Operators snapshot Grep settings at preparation. Ordinary scan/index read batches are independent of remaining match quota; Probe may use smaller reads bounded by that quota. Native matching stops at input exhaustion, its record cap, or the soft scan threshold between batches. See [function_param.go](../../../pkg/util/paramtable/function_param.go), [operator_grep.go](../../../internal/util/function/chain/operator_grep.go) and [SegmentGrep.cpp](../../../internal/core/src/grep/SegmentGrep.cpp).
+The function settings are refreshable and fall back to defaults for invalid or out-of-range values. Operators snapshot Grep settings at preparation. Ordinary scan/index read batches are independent of remaining match quota; VARCHAR Probe may use smaller reads bounded by that quota. Native matching stops at input exhaustion, its record cap, or the soft scan threshold between matching groups. Materialized NGRAM candidates from distant input positions can share a matching group, including after a VARCHAR Probe, so soft-threshold results can differ from per-original-window grouping. See [function_param.go](../../../pkg/util/paramtable/function_param.go), [operator_grep.go](../../../internal/util/function/chain/operator_grep.go) and [SegmentGrep.cpp](../../../internal/core/src/grep/SegmentGrep.cpp).
 
 The NGRAM-specific eligibility rules, bounded VARCHAR prefix scanning with row
 and byte budgets, and candidate ownership are maintained in the
@@ -1193,7 +1221,8 @@ budget to each Rust batch. These are not one shared cross-segment byte budget.
 The batch API has **whole-batch success or failure**. The C++ runner stops
 between calls when the Query match cap is reached; it never turns a budget or
 execution failure into partial success. Resource exhaustion,
-invalid input and cancellation discard that call's output and return
+invalid input descriptors, invalid UTF-8 in retained detail lines and
+cancellation discard that call's output and return
 `*out_result=NULL`. No details are silently truncated to fit a budget. Success
 returns the requested matching/context windows, including line-local spans on lines
 reported as matches by rg/Searcher in trailing context even after `-m` is reached.
@@ -1249,7 +1278,7 @@ errors respectively:
 | Malformed argument string, unsupported option, or invalid option combination from the request | Request-input failure at the execution entry, propagated to Proxy |
 | Malformed user pattern or unsupported user pattern syntax | Request-input failure |
 | Invalid user pattern UTF-8 | Request-input failure |
-| Invalid UTF-8 in a persisted field | Data-integrity/system failure; do not blame the current request |
+| Invalid UTF-8 in a returned match or context line | Data-integrity/system failure; do not blame the current request |
 | Invalid descriptor, enum, output pointer, or internally supplied configuration | Internal adapter/plan contract failure unless proven to originate from request input |
 | Pattern/result policy limit or regex engine build rejection | Request-input failure (`InvalidParameter`); no cross-replica retry or delegator blacklisting |
 | Request cancellation or deadline | Preserve cancellation/deadline semantics; do not translate to success or empty results |
@@ -1415,12 +1444,12 @@ paths, unreadable LOB avoidance for zero, and failure/cancellation preservation.
 | Area | Required cases |
 |---|---|
 | Argument parsing | Every short/long alias; grouped flags; attached/separated values; literal backslashes; single/double quotes; empty token; Unicode; repeated patterns; last-wins case mode; `--`; all rejected examples in Section 5.1 |
-| Rejection | Unsupported flags including no-op values, positional paths, missing values, malformed quotes, invalid UTF-8/NUL; invalid regex when compilation is required; no execution Plan published on compilation failure |
+| Rejection | Unsupported flags including no-op values, positional paths, missing values, malformed quotes, invalid UTF-8 or literal NUL in the argument string; invalid regex when compilation is required; no execution Plan published on compilation failure |
 | Pattern semantics | Regex/literal, ordered OR, case modes, word/line boundaries, Unicode/byte-mode inline flags, literal LF rejected unless the final `-m` is zero, line/absolute anchors |
-| Text/results | Empty field, blank line, trailing LF, retained CR, unterminated final line, NUL/BOM, invalid UTF-8 input, all occurrences, empty and nonempty matches inside UTF-8 characters, identical lines retained, exact content-relative byte spans |
+| Text/results | Empty field, blank line, trailing LF, retained CR, unterminated final line, NUL/BOM, invalid UTF-8 in unselected lines, matching lines and context lines across Details/Count/Exists, all occurrences, empty and nonempty matches inside UTF-8 characters, identical lines retained, exact content-relative byte spans |
 | Limits | Arguments byte limit, configurable compile/cache limits, metadata-only batches, result bytes, checked arithmetic, cancellation at native entry and during execution |
 | Lifecycle | Compile retains no caller pointers; Plan release before Session; inputs/Session released before Result view; independent Sessions; synchronized cancellation/free |
-| Failure | Whole-batch failure on any invalid input, budget, cancel or deadline; sticky cancellation; panic poisoning; no unwind across ABI; no partial result publication |
+| Failure | Whole-batch failure on invalid input descriptors, invalid UTF-8 in retained detail lines, budget exhaustion, cancellation or deadline; sticky cancellation; panic poisoning; no unwind across ABI; no partial result publication |
 | Query integration | Raw arguments survive transport unchanged; shared grammar with per-segment operator construction and native compilation; Filter polarity, snapshot and NULL handling; selection before limit; row/detail alignment through reduction; compatible server/client deployment |
 | Error propagation | Remote parse failures retain input classification through Proxy; execution failures through C++/executor/cgo to Go; input/system origin and retry classification audited end to end |
 | Build | Execution-adapter symbol retention/export; header coexistence and C/Rust layout; clean parallel generation; merged graph; Linux Release/LTO; existing Tantivy regression |
@@ -1757,7 +1786,7 @@ Each item always has all six fields:
 | `type` | string | `match` or `context` |
 | `text` | string | Original UTF-8 text block, including its original line terminators |
 | `line_number` | integer | One-based number of the first line of the block |
-| `absolute_offset` | integer | Zero-based UTF-8 byte offset of the block within the input |
+| `absolute_offset` | integer | Zero-based byte offset of the block within the original input |
 | `starts` | integer array | Inclusive match starts relative to the block |
 | `ends` | integer array | Exclusive match ends relative to the block |
 
@@ -1841,7 +1870,7 @@ from a matching input with no details. The JSON value itself contains no ID.
 
 Stop matching each input on its first matching line, unless a final `-m 0`
 disables selection. Do not collect spans or copy line content. Early matcher
-exit does not guarantee avoidance of prior full-text reads or UTF-8 validation.
+exit does not guarantee avoidance of prior full-text reads.
 
 Quiet/existence querying uses this mode with a caller-level result limit of
 one; no separate `-q` matcher or JSON shape is needed. This does not promise
