@@ -298,10 +298,11 @@ func (t *mixCompactionTask) mergeSplit(
 // implementation is fixed to STL_SORT (fixed-type decision 2026-12-08); false
 // (the zero value) means "do not build": the plan's outputs are data_sorted or
 // carry no lookup index, and the legacy path stays untouched. A nil builder
-// leaves the output with no readiness signal; pk_index_ready is set only once
-// the artifact is persisted — it is the DataNode -> DataCoord handshake
-// (design R3). The artifact build integration is a follow-up (design Open
-// question 1).
+// leaves the output with no artifact; the pk_indexed fact is the Finished
+// system SegmentIndex row DataCoord registers from the artifact identity the
+// builder returns (design R1/R3 — the DataNode -> DataCoord direction carries
+// no handshake bit). The artifact build integration is a follow-up (design
+// Open question 1).
 func (t *mixCompactionTask) rebuildPKLookupIndex(
 	ctx context.Context,
 	res []*datapb.CompactionSegment,
@@ -318,9 +319,11 @@ func (t *mixCompactionTask) rebuildPKLookupIndex(
 		if err != nil {
 			return err
 		}
-		if artifact != nil {
-			seg.PkIndexReady = true
-		}
+		// The artifact identity (PKIndexArtifact.FileKeys) is carried back to
+		// DataCoord by the follow-up wire field, which registers the Finished
+		// system SegmentIndex row the readiness gate reads (design R1/R3).
+		// Until that wire lands the build is a no-op seam.
+		_ = artifact
 	}
 	return nil
 }
@@ -576,8 +579,8 @@ func (t *mixCompactionTask) Compact() (*datapb.CompactionPlanResult, error) {
 	// data_sorted outputs (merge sort path, and the default plan) need no
 	// artifact — the PK column is the access path. The build integration lands
 	// with the in-repo indexbuild scalar channel (design Open question 1); until
-	// then a pk_indexed output keeps pk_index_ready unset and never satisfies
-	// the readiness gate.
+	// then a pk_indexed output carries no artifact (and no Finished system
+	// SegmentIndex row) and never satisfies the readiness gate.
 	if err := t.rebuildPKLookupIndex(ctx, res); err != nil {
 		return nil, err
 	}

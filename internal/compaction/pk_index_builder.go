@@ -35,7 +35,7 @@ type PKIndexBuilder interface {
 	// segment and returns its identity, which the receiver registers on the
 	// segment (an etcd SegmentIndex row on the default track; a manifest
 	// _index/ entry on the manifest track). A nil artifact means no artifact
-	// was produced; the caller must leave pk_index_ready unset.
+	// was produced.
 	Build(ctx context.Context, seg *datapb.CompactionSegment) (*PKIndexArtifact, error)
 }
 
@@ -52,8 +52,9 @@ type PKIndexArtifact struct {
 // fixed to STL_SORT (fixed-type decision 2026-12-08). The STL_SORT build wires
 // the in-repo indexbuild scalar channel into compaction; that integration
 // lands with the scalar-pipeline phase (design Open question 1). Until then the
-// factory has no wired implementation, so compaction marks a pk_indexed output
-// but leaves pk_index_ready unset until an artifact exists.
+// factory has no wired implementation, so a pk_indexed output carries no
+// artifact (and no Finished system SegmentIndex row) and never satisfies the
+// readiness gate.
 func NewPKIndexBuilder() PKIndexBuilder {
 	// Contract defined; artifact-build integration is a follow-up.
 	return nil
