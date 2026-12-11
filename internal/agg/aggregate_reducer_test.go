@@ -442,6 +442,35 @@ func TestGroupAggReducer_MaxGroupByGroupsJustOverLimit(t *testing.T) {
 	assert.True(t, strings.Contains(err.Error(), "too many groups"))
 }
 
+func TestOrderedGroupAggReducer_BoundedTopKRespectsMaxGroups(t *testing.T) {
+	maxGroups := int64(2)
+	paramtable.Get().Save(paramtable.Get().CommonCfg.GroupByMaxGroups.Key, fmt.Sprintf("%d", maxGroups))
+	defer paramtable.Get().Reset(paramtable.Get().CommonCfg.GroupByMaxGroups.Key)
+
+	schema := buildTestSchema()
+	aggs := []*planpb.Aggregate{{Op: planpb.AggregateOp_sum, FieldId: 101}}
+	order := []GroupKeyOrder{{ColIndex: 0, DataType: schemapb.DataType_Int64, Ascending: true, NullsFirst: false}}
+	reducer := NewOrderedGroupAggReducer([]int64{100}, aggs, 2, schema, order)
+
+	// 4 distinct keys across two partials (keys 5, 3, 1, 2) with maxGroups=2.
+	// Key 1 appears in both partials so aggregate updates on retained keys are verified.
+	p1 := buildAggResult(5, 1)
+	p2 := buildAggResult(3, 1)
+	p3 := buildAggResult(1, 2)
+	p4 := buildAggResult(1, 1)
+	merged, err := reducer.Merge(context.Background(), []*PartialAggregationResult{p1, p2, p3, p4})
+	require.NoError(t, err)
+	require.Equal(t, []int64{1, 2}, merged.GetFieldDatas()[0].GetScalars().GetLongData().GetData())
+	require.Equal(t, []int64{2, 1}, merged.GetFieldDatas()[1].GetScalars().GetLongData().GetData())
+
+	// Descending order keeps largest 2 keys (5 and 3) without tripping maxGroups=2.
+	descOrder := []GroupKeyOrder{{ColIndex: 0, DataType: schemapb.DataType_Int64, Ascending: false, NullsFirst: false}}
+	descReducer := NewOrderedGroupAggReducer([]int64{100}, aggs, 2, schema, descOrder)
+	descMerged, err := descReducer.Merge(context.Background(), []*PartialAggregationResult{p3, p2, p1})
+	require.NoError(t, err)
+	require.Equal(t, []int64{5, 3}, descMerged.GetFieldDatas()[0].GetScalars().GetLongData().GetData())
+}
+
 // segmentState returns the (mean, count, m2) state segcore reports for vals,
 // from a 2-pass over deviations from the first value.
 func segmentState(vals []float64) (float64, int64, float64) {
@@ -775,4 +804,30 @@ func TestRowMergeReturnsUpdateError(t *testing.T) {
 	target := NewRow([]*FieldValue{NewFieldValue(int64(1))})
 	err := target.Merge(NewRow([]*FieldValue{NewFieldValue(1.0)}), 0, []AggregateBase{&SumAggregate{}})
 	require.ErrorContains(t, err, "type mismatch")
+}
+
+func TestOrderedGroupAggReducer_MergesVarianceStateWithTopK(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 1, Name: "category", DataType: schemapb.DataType_VarChar},
+		{FieldID: 2, Name: "value", DataType: schemapb.DataType_Double, Nullable: true},
+	}}
+	aggs := []*planpb.Aggregate{
+		{Op: planpb.AggregateOp_mean, FieldId: 2},
+		{Op: planpb.AggregateOp_count, FieldId: 2},
+		{Op: planpb.AggregateOp_m2, FieldId: 2},
+	}
+	order := []GroupKeyOrder{{ColIndex: 0, DataType: schemapb.DataType_VarChar, Ascending: true, NullsFirst: false}}
+	reducer := NewOrderedGroupAggReducer([]int64{1}, aggs, 2, schema, order)
+
+	partA, err := reducer.DecodePartial(varianceResult([]string{"b", "a"}, [][]float64{{10, 20}, {1, 2}}), 1)
+	require.NoError(t, err)
+	partB, err := reducer.DecodePartial(varianceResult([]string{"c", "a"}, [][]float64{{30}, {3, 4}}), 1)
+	require.NoError(t, err)
+
+	merged, err := reducer.Merge(context.Background(), []*PartialAggregationResult{partA, partB})
+	require.NoError(t, err)
+	require.Equal(t, []string{"a", "b"}, merged.GetFieldDatas()[0].GetScalars().GetStringData().GetData())
+	varPop, err := ComputeVarianceFromCountAndM2("var_pop", merged.GetFieldDatas()[2], merged.GetFieldDatas()[3])
+	require.NoError(t, err)
+	require.InDeltaSlice(t, []float64{1.25, 25}, varPop.GetScalars().GetDoubleData().GetData(), 1e-12)
 }

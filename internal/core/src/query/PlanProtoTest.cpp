@@ -734,6 +734,68 @@ TEST(PlanProto, GroupByOrderLimitRequiresEveryGroupingKey) {
     }
 }
 
+TEST(PlanProto, GroupByDefaultOrderByAppliesLimitWhenBounded) {
+    namespace planpb = milvus::proto::plan;
+
+    auto schema = BuildSchema();
+    auto age = schema->get_field_id(milvus::FieldName("age"));
+    auto score = schema->get_field_id(milvus::FieldName("score"));
+
+    // Bounded GROUP BY without explicit ORDER BY attaches OrderByNode with
+    // ascending group-key order (NULLs last) and query.limit().
+    {
+        planpb::PlanNode plan_node;
+        plan_node.add_output_field_ids(age.get());
+        auto* query = plan_node.mutable_query();
+        query->set_limit(2);
+        query->add_group_by_field_ids(age.get());
+        query->add_group_by_field_ids(score.get());
+        auto* aggregate = query->add_aggregates();
+        aggregate->set_op(planpb::count);
+        aggregate->set_field_id(0);
+
+        auto plan = milvus::query::CreateRetrievePlanByExpr(
+            schema,
+            plan_node.SerializeAsString().data(),
+            plan_node.ByteSizeLong());
+        auto order_by = std::dynamic_pointer_cast<milvus::plan::OrderByNode>(
+            plan->plan_node_->plannodes_);
+        ASSERT_NE(order_by, nullptr);
+        EXPECT_TRUE(plan->plan_node_->has_order_by_);
+        EXPECT_EQ(order_by->Limit(), 2);
+        ASSERT_EQ(order_by->SortingKeys().size(), 2);
+        EXPECT_EQ(order_by->SortingKeys()[0]->name(), "age");
+        EXPECT_EQ(order_by->SortingKeys()[1]->name(), "score");
+        ASSERT_EQ(order_by->SortingOrders().size(), 2);
+        EXPECT_TRUE(order_by->SortingOrders()[0].ascending);
+        EXPECT_FALSE(order_by->SortingOrders()[0].nulls_first);
+        EXPECT_TRUE(order_by->SortingOrders()[1].ascending);
+        EXPECT_FALSE(order_by->SortingOrders()[1].nulls_first);
+    }
+
+    // Unbounded GROUP BY without explicit ORDER BY skips segcore OrderByNode.
+    {
+        planpb::PlanNode plan_node;
+        plan_node.add_output_field_ids(age.get());
+        auto* query = plan_node.mutable_query();
+        query->set_limit(-1);
+        query->add_group_by_field_ids(age.get());
+        auto* aggregate = query->add_aggregates();
+        aggregate->set_op(planpb::count);
+        aggregate->set_field_id(0);
+
+        auto plan = milvus::query::CreateRetrievePlanByExpr(
+            schema,
+            plan_node.SerializeAsString().data(),
+            plan_node.ByteSizeLong());
+        auto agg_node =
+            std::dynamic_pointer_cast<milvus::plan::AggregationNode>(
+                plan->plan_node_->plannodes_);
+        ASSERT_NE(agg_node, nullptr);
+        EXPECT_FALSE(plan->plan_node_->has_order_by_);
+    }
+}
+
 TEST(PlanProto, StrictGroupSettings) {
     using namespace milvus;
     auto schema = std::make_shared<Schema>();

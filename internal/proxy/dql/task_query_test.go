@@ -638,7 +638,7 @@ func TestQueryTask_all(t *testing.T) {
 			return task
 		}
 
-		// Case 1: count(*) + GROUP BY + limit → should PASS
+		// Case 1: count(*) + GROUP BY + limit → should PASS without adding implicit OrderByFields
 		{
 			task := makeTask(
 				expr,
@@ -648,9 +648,11 @@ func TestQueryTask_all(t *testing.T) {
 			)
 			err := task.PreExecute(ctx)
 			assert.NoError(t, err, "count(*) with GROUP BY and limit should be allowed")
+			assert.Empty(t, task.OrderByFields)
+			assert.Empty(t, task.plan.GetQuery().GetOrderByFields())
 		}
 
-		// Case 2: count(*) + GROUP BY + no limit → should PASS
+		// Case 2: count(*) + GROUP BY + no limit → should PASS without adding implicit OrderByFields
 		{
 			task := makeTask(
 				expr,
@@ -660,6 +662,8 @@ func TestQueryTask_all(t *testing.T) {
 			)
 			err := task.PreExecute(ctx)
 			assert.NoError(t, err, "count(*) with GROUP BY and no limit should be allowed")
+			assert.Empty(t, task.OrderByFields)
+			assert.Empty(t, task.plan.GetQuery().GetOrderByFields())
 		}
 
 		// Case 3: count(*) + no GROUP BY + limit → should FAIL
