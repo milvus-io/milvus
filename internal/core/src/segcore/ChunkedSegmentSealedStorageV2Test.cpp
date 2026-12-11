@@ -26,6 +26,7 @@
 #include <fmt/core.h>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
+#include "storage/EntryStreamUtils.h"
 #include "storage/Util.h"
 #include "milvus-storage/common/extend_status.h"
 #include "common/Utils.h"
@@ -44,6 +45,7 @@
 #include <cstring>
 #include <exception>
 #include <functional>
+#include <future>
 #include <map>
 #include <memory>
 #include <numeric>
@@ -2577,6 +2579,84 @@ TEST_P(TestLazyManifest, LazyManifestDisabledKeepsEagerColumnGroup) {
             fields.at("int64"))));
     EXPECT_FALSE(lazy_column->IsMaterialized());
     EXPECT_TRUE(lazy_column->IsLazy());
+}
+
+TEST_P(TestLazyManifest, EagerManifestSyncWarmupHonorsInFlightCancellation) {
+    LazyColumnGroupGuard lazy_group_guard(false);
+    auto warmup_policies =
+        milvus::cachinglayer::TieredStorageConfig::GetInstance()
+            .warmup_policies();
+    warmup_policies.scalarFieldCacheWarmupPolicy =
+        CacheWarmupPolicy::CacheWarmupPolicy_Sync;
+    warmup_policies.vectorFieldCacheWarmupPolicy =
+        CacheWarmupPolicy::CacheWarmupPolicy_Sync;
+    CacheWarmupPolicyGuard warmup_guard(warmup_policies);
+
+    const auto base_path = UniqueManifestTestPath(
+        std::string("eager_manifest_sync_warmup_cancel_") +
+        (GetParam() ? "varchar" : "int64"));
+    auto fs = milvus::segcore::GetDefaultArrowFileSystem();
+    StorageV2TempDirGuard dir_guard(fs, base_path);
+    milvus::test::V3SegmentTestData test_data(
+        schema_,
+        1,
+        32,
+        128,
+        TestLocalPath,
+        base_path,
+        LazyManifestTestGroupPattern(schema_));
+
+    auto load_info =
+        MakeV3ManifestLoadInfo(test_data, 3175 + (GetParam() ? 100 : 0));
+    auto seg = segcore::CreateSealedSegment(schema_,
+                                            nullptr,
+                                            load_info.segmentid(),
+                                            SegcoreConfig::default_config(),
+                                            false);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(seg.get());
+    ASSERT_NE(sealed, nullptr);
+    sealed->SetLoadInfo(std::move(load_info));
+
+    auto& budget =
+        milvus::storage::TransientMemoryBudget::GetLoadTransientBudget();
+    auto old_capacity = budget.CapacityBytes();
+    budget.SetCapacityBytes(1);
+    budget.Acquire(1);
+    bool budget_released = false;
+    auto release_budget = [&]() {
+        if (!budget_released) {
+            budget_released = true;
+            budget.Release(1);
+            budget.SetCapacityBytes(old_capacity);
+        }
+    };
+    auto budget_cleanup = folly::makeGuard([&]() { release_budget(); });
+
+    folly::CancellationSource source;
+    milvus::OpContext op_ctx(source.getToken());
+    auto load_future = std::async(std::launch::async, [&]() {
+        milvus::tracer::TraceContext trace_ctx;
+        sealed->Load(trace_ctx, &op_ctx);
+    });
+
+    // Wait until Load is blocked inside sync warmup's LoadCellBatchAsync.
+    ASSERT_EQ(load_future.wait_for(std::chrono::milliseconds(150)),
+              std::future_status::timeout);
+
+    source.requestCancellation();
+    auto status = load_future.wait_for(std::chrono::seconds(3));
+    if (status != std::future_status::ready) {
+        release_budget();
+        load_future.wait();
+        FAIL() << "Load remained blocked in sync warmup after cancellation";
+    }
+
+    try {
+        load_future.get();
+        FAIL() << "expected FollyCancel from Load";
+    } catch (const SegcoreError& err) {
+        EXPECT_EQ(err.get_error_code(), ErrorCode::FollyCancel);
+    }
 }
 
 class MilvusTableManifestLoadTest : public testing::Test {
