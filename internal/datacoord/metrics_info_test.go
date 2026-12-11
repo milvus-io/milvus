@@ -278,7 +278,7 @@ func TestGetSyncTaskMetrics(t *testing.T) {
 		assert.Equal(t, expectedJSON, actualJSON)
 	})
 
-	t.Run("ReturnsErrorOnRequestFailure", func(t *testing.T) {
+	t.Run("SkipsFailedNodeAndReturnsNull", func(t *testing.T) {
 		req := &milvuspb.GetMetricsRequest{}
 		ctx := context.Background()
 
@@ -291,11 +291,11 @@ func TestGetSyncTaskMetrics(t *testing.T) {
 		svr.nodeManager = nodeManager
 
 		actualJSON, err := svr.getSyncTaskJSON(ctx, req)
-		assert.Error(t, err)
-		assert.Equal(t, "", actualJSON)
+		assert.NoError(t, err)
+		assert.Equal(t, "null", actualJSON)
 	})
 
-	t.Run("ReturnsErrorOnUnmarshalFailure", func(t *testing.T) {
+	t.Run("SkipsUnmarshalFailureAndReturnsNull", func(t *testing.T) {
 		req := &milvuspb.GetMetricsRequest{}
 		ctx := context.Background()
 
@@ -313,8 +313,8 @@ func TestGetSyncTaskMetrics(t *testing.T) {
 		svr.nodeManager = nodeManager
 
 		actualJSON, err := svr.getSyncTaskJSON(ctx, req)
-		assert.Error(t, err)
-		assert.Equal(t, "", actualJSON)
+		assert.NoError(t, err)
+		assert.Equal(t, "null", actualJSON)
 	})
 
 	t.Run("ReturnsEmptyJSONWhenNoTasks", func(t *testing.T) {
@@ -378,7 +378,7 @@ func TestGetSegmentsJSON(t *testing.T) {
 		assert.Equal(t, expectedJSON, actualJSON)
 	})
 
-	t.Run("ReturnsErrorOnRequestFailure", func(t *testing.T) {
+	t.Run("SkipsFailedNodeAndReturnsNull", func(t *testing.T) {
 		req := &milvuspb.GetMetricsRequest{}
 		ctx := context.Background()
 
@@ -391,11 +391,11 @@ func TestGetSegmentsJSON(t *testing.T) {
 		svr.nodeManager = nodeManager
 
 		actualJSON, err := svr.getDataNodeSegmentsJSON(ctx, req)
-		assert.Error(t, err)
-		assert.Equal(t, "", actualJSON)
+		assert.NoError(t, err)
+		assert.Equal(t, "null", actualJSON)
 	})
 
-	t.Run("ReturnsErrorOnUnmarshalFailure", func(t *testing.T) {
+	t.Run("SkipsUnmarshalFailureAndReturnsNull", func(t *testing.T) {
 		req := &milvuspb.GetMetricsRequest{}
 		ctx := context.Background()
 
@@ -413,8 +413,8 @@ func TestGetSegmentsJSON(t *testing.T) {
 		svr.nodeManager = nodeManager
 
 		actualJSON, err := svr.getDataNodeSegmentsJSON(ctx, req)
-		assert.Error(t, err)
-		assert.Equal(t, "", actualJSON)
+		assert.NoError(t, err)
+		assert.Equal(t, "null", actualJSON)
 	})
 
 	t.Run("ReturnsEmptyJSONWhenNoSegments", func(t *testing.T) {
@@ -492,7 +492,7 @@ func TestGetChannelsJSON(t *testing.T) {
 		assert.Equal(t, expectedJSON, actualJSON)
 	})
 
-	t.Run("ReturnsErrorOnRequestFailure", func(t *testing.T) {
+	t.Run("SkipsFailedNodeAndReturnsNull", func(t *testing.T) {
 		req := &milvuspb.GetMetricsRequest{}
 		ctx := context.Background()
 
@@ -507,11 +507,11 @@ func TestGetChannelsJSON(t *testing.T) {
 		svr.meta = meta.NewEmptyTestMeta()
 
 		actualJSON, err := svr.getChannelsJSON(ctx, req)
-		assert.Error(t, err)
-		assert.Equal(t, "", actualJSON)
+		assert.NoError(t, err)
+		assert.Equal(t, "null", actualJSON)
 	})
 
-	t.Run("ReturnsErrorOnUnmarshalFailure", func(t *testing.T) {
+	t.Run("SkipsUnmarshalFailureAndReturnsNull", func(t *testing.T) {
 		req := &milvuspb.GetMetricsRequest{}
 		ctx := context.Background()
 
@@ -531,8 +531,8 @@ func TestGetChannelsJSON(t *testing.T) {
 		svr.meta = meta.NewEmptyTestMeta()
 
 		actualJSON, err := svr.getChannelsJSON(ctx, req)
-		assert.Error(t, err)
-		assert.Equal(t, "", actualJSON)
+		assert.NoError(t, err)
+		assert.Equal(t, "null", actualJSON)
 	})
 
 	t.Run("ReturnsEmptyJSONWhenNoChannels", func(t *testing.T) {
@@ -724,4 +724,57 @@ func TestServer_getSegmentsJSON(t *testing.T) {
 		assert.NoError(t, err)
 		assert.NotEmpty(t, result)
 	})
+}
+
+func TestGetMetrics_PreservesHealthyNodesWhenOneFails(t *testing.T) {
+	svr := Server{}
+	req := &milvuspb.GetMetricsRequest{}
+	ctx := context.Background()
+
+	// Node 1 and 3 return valid segment metrics; node 2 fails.
+	seg1 := []*metricsinfo.Segment{{SegmentID: 1, CollectionID: 100, NodeID: 1}}
+	seg3 := []*metricsinfo.Segment{{SegmentID: 3, CollectionID: 300, NodeID: 3}}
+	seg1Bytes, _ := json.Marshal(seg1)
+	seg3Bytes, _ := json.Marshal(seg3)
+
+	dn1 := mocks.NewMockDataNodeClient(t)
+	dn1.EXPECT().GetMetrics(mock.Anything, mock.Anything).Return(&milvuspb.GetMetricsResponse{
+		Status:   merr.Success(),
+		Response: string(seg1Bytes),
+	}, nil)
+
+	dn2 := mocks.NewMockDataNodeClient(t)
+	dn2.EXPECT().GetMetrics(mock.Anything, mock.Anything).Return(nil, errors.New("connection refused"))
+
+	dn3 := mocks.NewMockDataNodeClient(t)
+	dn3.EXPECT().GetMetrics(mock.Anything, mock.Anything).Return(&milvuspb.GetMetricsResponse{
+		Status:   merr.Success(),
+		Response: string(seg3Bytes),
+	}, nil)
+
+	nodeManager := session.NewMockNodeManager(t)
+	nodeManager.EXPECT().GetClientIDs().Return([]int64{1, 2, 3})
+	nodeManager.EXPECT().GetClient(int64(1)).Return(dn1, nil)
+	nodeManager.EXPECT().GetClient(int64(2)).Return(dn2, nil)
+	nodeManager.EXPECT().GetClient(int64(3)).Return(dn3, nil)
+	svr.nodeManager = nodeManager
+
+	// getMetrics must return nil error and the 2 healthy nodes' segments.
+	result, err := getMetrics[*metricsinfo.Segment](ctx, &svr, req)
+	assert.NoError(t, err)
+	assert.Len(t, result, 2)
+
+	// Verify both healthy nodes' segments are present.
+	nodeIDs := make(map[int64]bool)
+	for _, seg := range result {
+		nodeIDs[seg.NodeID] = true
+	}
+	assert.True(t, nodeIDs[1], "node 1 metrics must be present")
+	assert.True(t, nodeIDs[3], "node 3 metrics must be present")
+	assert.False(t, nodeIDs[2], "failed node 2 must not have metrics")
+
+	// Verify the downstream consumer returns valid JSON, not empty.
+	jsonStr, err := metricsinfo.MarshalGetMetricsValues(result, err)
+	assert.NoError(t, err)
+	assert.NotEmpty(t, jsonStr, "metrics must not be lost when one node fails")
 }
