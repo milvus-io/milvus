@@ -3142,6 +3142,7 @@ func TestProxy_Search_SearchByPKCopiesRequestPerAttempt(t *testing.T) {
 		assert.NotSame(t, first, second)
 		assert.NotSame(t, request, first)
 		assert.NotSame(t, request, second)
+		first.GetIds().GetIntId().Data[0] = 99
 		first.SearchInput = &milvuspb.SearchRequest_PlaceholderGroup{PlaceholderGroup: []byte("rewritten")}
 		assert.Equal(t, []int64{3, 1, 2}, request.GetIds().GetIntId().GetData())
 		assert.Equal(t, []int64{3, 1, 2}, second.GetIds().GetIntId().GetData())
