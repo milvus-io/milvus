@@ -18,12 +18,12 @@ package loadresource
 
 import (
 	"context"
-	"errors"
 	"math"
 	"strconv"
 	"testing"
 
 	"github.com/bytedance/mockey"
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
