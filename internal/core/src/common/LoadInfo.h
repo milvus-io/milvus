@@ -17,10 +17,21 @@
 #pragma once
 
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "Types.h"
+
+// Resolved field-loading settings owned by a prepared action.
+struct FieldLoadPolicy {
+    bool enable_mmap{false};
+    bool mmap_populate{false};
+    bool mmap_writeback{false};
+    std::string mmap_dir_path;
+    std::string warmup_policy;
+    std::string timestamp_warmup_policy;
+};
 
 // NOTE: field_id can be system field
 // NOTE: Refer to common/SystemProperty.cpp for details
@@ -35,6 +46,7 @@ struct FieldBinlogInfo {
     std::string warmup_policy;
     std::vector<std::string> insert_files;
     std::vector<int64_t> child_field_ids;
+    std::optional<FieldLoadPolicy> load_policy;
 };
 
 struct LoadFieldDataInfo {

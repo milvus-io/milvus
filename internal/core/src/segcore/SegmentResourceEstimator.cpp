@@ -1109,10 +1109,16 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
                           double json_stats_expansion) {
     AssertInfo(request.segments_size() == 1,
                "load plan estimate requires exactly one segment");
+    const bool scalar_mmap = diff.field_mmap_defaults
+                                 ? diff.field_mmap_defaults->first
+                                 : request.mmap_scalar_field();
+    const bool vector_mmap = diff.field_mmap_defaults
+                                 ? diff.field_mmap_defaults->second
+                                 : request.mmap_vector_field();
     const auto& supplied_segment = request.segments(0);
     proto::cgo::BatchLoadResourceRequest loading;
-    loading.set_mmap_vector_field(request.mmap_vector_field());
-    loading.set_mmap_scalar_field(request.mmap_scalar_field());
+    loading.set_mmap_vector_field(vector_mmap);
+    loading.set_mmap_scalar_field(scalar_mmap);
     // The diff already selected raw projections; do not re-derive skip rules
     // from the subset of indexes that happens to be replaced in this load.
     loading.set_prefer_field_data_when_index_has_raw_data(true);
@@ -1122,6 +1128,7 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
     input->set_has_manifest(target.HasManifestPath());
     input->set_external_lazy_load(
         supplied_segment.external_lazy_load() &&
+        (!diff.load_external_manifest || diff.column_groups_to_load.empty()) &&
         ExternalLazyEstimateMatchesPlan(supplied_segment.schema(), *fields));
     // Use the captured layout, not a later Go collection schema snapshot.
     auto* schema = input->mutable_schema();
@@ -1307,8 +1314,7 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
                     }
                     const bool mmap =
                         has_setting ? enabled
-                                    : (vector ? request.mmap_vector_field()
-                                              : request.mmap_scalar_field());
+                                    : (vector ? vector_mmap : scalar_mmap);
                     unknown_mmap_count += mmap;
                     unknown_heap = unknown_heap || !mmap;
                     unknown_has_mmap_setting =
@@ -1350,11 +1356,13 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
             }
         }
     };
-    add_groups(diff.column_groups_to_load);
-    add_groups(diff.column_groups_to_replace);
-    // Only preparation can guarantee that payload reads are deferred.
-    add_groups(diff.column_groups_to_lazyload);
-    add_groups(diff.column_groups_to_lazyreplace);
+    if (!diff.load_external_manifest) {
+        add_groups(diff.column_groups_to_load);
+        add_groups(diff.column_groups_to_replace);
+        // Only preparation can guarantee that payload reads are deferred.
+        add_groups(diff.column_groups_to_lazyload);
+        add_groups(diff.column_groups_to_lazyreplace);
+    }
     if (!unknown_group_fields.empty()) {
         // Unknown group membership shares one conservative whole-input fallback,
         // rather than charging every supplied binlog for every missing group.
@@ -1488,8 +1496,7 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
         const bool aggregated_mmap =
             unknown_has_mmap_setting
                 ? unknown_explicit_mmap
-                : (unknown_vector ? request.mmap_vector_field()
-                                  : request.mmap_scalar_field());
+                : (unknown_vector ? vector_mmap : scalar_mmap);
         result.mmap_field_count =
             SaturatingAdd(result.mmap_field_count,
                           unknown_mmap_count - (aggregated_mmap ? 1u : 0u));

@@ -383,6 +383,28 @@ TEST_F(SegmentResourceEstimatorTest, DiffUsesCapturedSchemaAndMmap) {
     EXPECT_EQ(profile.added_disk_bytes, 1000);
 }
 
+TEST_F(SegmentResourceEstimatorTest, DiffUsesCapturedNodeMmapDefault) {
+    proto::cgo::BatchLoadResourceRequest request;
+    auto* input = AddFieldSegment(request, proto::schema::Int64, 1000);
+    input->mutable_schema()->mutable_fields(0)->set_name("pk");
+    input->mutable_schema()->mutable_fields(0)->set_is_primary_key(true);
+    const auto schema = Schema::ParseFrom(input->schema());
+    const auto layout = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope::FromLegacySchema(*schema));
+    SegmentLoadInfo target(proto::segcore::SegmentLoadInfo{}, layout);
+    LoadDiff diff;
+    diff.binlogs_to_load.emplace_back(std::vector<FieldId>{FieldId(100)},
+                                      input->fields(0));
+    for (const bool mmap : {false, true}) {
+        diff.field_mmap_defaults = {mmap, false};
+        request.set_mmap_scalar_field(!mmap);
+        const auto estimate =
+            EstimateLoadDiffResources(request, target, diff, layout);
+        EXPECT_EQ(estimate.added_memory_bytes, mmap ? 0 : 1000);
+        EXPECT_EQ(estimate.added_disk_bytes, mmap ? 1000 : 0);
+    }
+}
+
 TEST_F(SegmentResourceEstimatorTest, ExternalLazyRequiresCapturedPolicies) {
     for (const bool mmap : {false, true}) {
         for (const bool collection_policy : {false, true}) {
