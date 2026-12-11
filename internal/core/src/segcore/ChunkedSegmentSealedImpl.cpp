@@ -8692,23 +8692,31 @@ ChunkedSegmentSealedImpl::BuildStructElementOffsets(
     }
 }
 
-ChunkedSegmentSealedImpl::ColumnGroupLoadPlan
+void
 ChunkedSegmentSealedImpl::PrepareColumnGroupLoads(
     const SegmentLoadInfo& segment_load_info,
-    const LoadDiff& diff,
+    LoadDiff& diff,
     const SealedFieldLayoutPtr& schema_snapshot) const {
     if (diff.load_external_manifest ||
         (diff.column_groups_to_load.empty() &&
          diff.column_groups_to_lazyload.empty() &&
          diff.column_groups_to_replace.empty() &&
          diff.column_groups_to_lazyreplace.empty())) {
-        return {};
+        return;
+    }
+    for (const auto* groups : {&diff.column_groups_to_load,
+                               &diff.column_groups_to_lazyload,
+                               &diff.column_groups_to_replace,
+                               &diff.column_groups_to_lazyreplace}) {
+        for (const auto& [group, ids] : *groups) {
+            diff.loaded_column_fields.insert(ids.begin(), ids.end());
+        }
     }
     const auto column_groups = segment_load_info.GetColumnGroups();
-    auto column_groups_to_load = diff.column_groups_to_load;
-    auto column_groups_to_lazyload = diff.column_groups_to_lazyload;
-    auto column_groups_to_replace = diff.column_groups_to_replace;
-    auto column_groups_to_lazyreplace = diff.column_groups_to_lazyreplace;
+    auto& column_groups_to_load = diff.column_groups_to_load;
+    auto& column_groups_to_lazyload = diff.column_groups_to_lazyload;
+    auto& column_groups_to_replace = diff.column_groups_to_replace;
+    auto& column_groups_to_lazyreplace = diff.column_groups_to_lazyreplace;
     auto local_formats =
         ResolveVortexColumnGroupLocalFormats(column_groups, schema_snapshot);
     for (const auto& [group, ids] : diff.deferred_column_groups) {
@@ -8779,11 +8787,23 @@ ChunkedSegmentSealedImpl::PrepareColumnGroupLoads(
         target.emplace_back(cg_index, std::move(all_fields));
     }
 
-    return {std::move(column_groups_to_load),
-            std::move(column_groups_to_lazyload),
-            std::move(column_groups_to_replace),
-            std::move(column_groups_to_lazyreplace),
-            std::move(local_formats)};
+    diff.column_group_formats = std::move(local_formats);
+    // Whole-group loading may materialize fields outside this View's scope.
+    std::unordered_set<FieldId> excluded(diff.schema_fields_to_drop.begin(),
+                                         diff.schema_fields_to_drop.end());
+    for (const auto* groups : {&column_groups_to_load,
+                               &column_groups_to_lazyload,
+                               &column_groups_to_replace,
+                               &column_groups_to_lazyreplace}) {
+        for (const auto& [group, ids] : *groups) {
+            for (const auto field : ids) {
+                if (!segment_load_info.HasFieldInSchema(field) &&
+                    excluded.insert(field).second) {
+                    diff.schema_fields_to_drop.push_back(field);
+                }
+            }
+        }
+    }
 }
 
 void
@@ -8792,7 +8812,6 @@ ChunkedSegmentSealedImpl::StageLoadDiff(
     SegmentLoadInfo& segment_load_info,
     LoadDiff& diff,
     const SealedFieldLayoutPtr& schema_snapshot,
-    const ColumnGroupLoadPlan& column_plan,
     StagedStateCommitter& committer,
     milvus::monitor::SegmentLoadTiming* timing) {
     milvus::tracer::TraceContext trace_ctx;
@@ -8889,11 +8908,14 @@ ChunkedSegmentSealedImpl::StageLoadDiff(
                     runtime.reader = std::move(reader);
                 });
 
-            const auto& column_groups_to_load = column_plan.load;
-            const auto& column_groups_to_lazyload = column_plan.lazyload;
-            const auto& column_groups_to_replace = column_plan.replace;
-            const auto& column_groups_to_lazyreplace = column_plan.lazyreplace;
-            const auto& local_formats = column_plan.formats;
+            const auto& column_groups_to_load = diff.column_groups_to_load;
+            const auto& column_groups_to_lazyload =
+                diff.column_groups_to_lazyload;
+            const auto& column_groups_to_replace =
+                diff.column_groups_to_replace;
+            const auto& column_groups_to_lazyreplace =
+                diff.column_groups_to_lazyreplace;
+            const auto& local_formats = diff.column_group_formats;
 
             // New fields are either eager or lazy, never both (the Vortex
             // regrouping above keeps each Vortex group in exactly one list),
@@ -8976,20 +8998,8 @@ ChunkedSegmentSealedImpl::StageLoadDiff(
                            skip_raw_fields);
     }
 
-    std::unordered_set<FieldId> affected_fields;
-    std::unordered_set<FieldId> loaded_fields;
-    auto mark_loaded = [&](const auto& groups) {
-        for (const auto& [_, field_ids] : groups) {
-            for (auto field_id : field_ids) {
-                affected_fields.insert(field_id);
-                loaded_fields.insert(field_id);
-            }
-        }
-    };
-    mark_loaded(diff.column_groups_to_load);
-    mark_loaded(diff.column_groups_to_replace);
-    mark_loaded(diff.column_groups_to_lazyload);
-    mark_loaded(diff.column_groups_to_lazyreplace);
+    auto affected_fields = diff.loaded_column_fields;
+    auto loaded_fields = diff.loaded_column_fields;
     for (const auto& [field_ids, _] : diff.binlogs_to_load) {
         affected_fields.insert(field_ids.begin(), field_ids.end());
         loaded_fields.insert(field_ids.begin(), field_ids.end());
@@ -9095,30 +9105,8 @@ ChunkedSegmentSealedImpl::FinalizeLoadDiff(
         }
     }
 
-    // TODO(plan): Plan retirement of interim indexes bound to replaced columns from captured inventory.
-    // A replaced column invalidates a retained interim index, whose
-    // translator binds the old column. Retire it here; an interim rebuild
-    // planned for the replace group re-registers a fresh index afterwards.
-    // A lazy nullable replacement skips the rebuild; queries then fall back
-    // to scanning the new column.
-    std::unordered_set<FieldId> replaced_fields;
-    for (const auto& [field_ids, _] : diff.binlogs_to_replace) {
-        replaced_fields.insert(field_ids.begin(), field_ids.end());
-    }
-    for (const auto* groups :
-         {&diff.column_groups_to_replace, &diff.column_groups_to_lazyreplace}) {
-        for (const auto& [_, field_ids] : *groups) {
-            replaced_fields.insert(field_ids.begin(), field_ids.end());
-        }
-    }
-    if (diff.load_external_manifest && diff.manifest_updated) {
-        // The external manifest path loads every column again.
-        for (const auto& [field_id, _] :
-             committer.runtime()->vec_binlog_config) {
-            replaced_fields.insert(field_id);
-        }
-    }
-    for (const auto field_id : replaced_fields) {
+    // Retire old column bindings before installing planned interim indexes.
+    for (const auto field_id : diff.interim_indexes_to_retire) {
         committer.Commit(
             [&committer, field_id](RuntimeResourceState& runtime,
                                    PublishedSegmentState& staged_state) {
@@ -9191,25 +9179,12 @@ ChunkedSegmentSealedImpl::FinalizeLoadDiff(
     }
     committer.Commit([&](RuntimeResourceState& runtime,
                          PublishedSegmentState& staged_state) {
-        // TODO(plan): Include inventory-only fields and text indexes in planned schema-removal actions.
-        // Loaded/default columns may no longer appear in compacted load-info
-        // metadata. Reconcile the actual inventory as well as the file diff.
-        std::vector<FieldId> excluded;
-        for (const auto& [field_id, column] : runtime.fields) {
-            if (!segment_load_info.HasFieldInSchema(field_id)) {
-                excluded.push_back(field_id);
-            }
-        }
-        for (auto field_id : excluded) {
+        for (const auto field_id : diff.schema_fields_to_drop) {
             DropFieldData(field_id, schema_snapshot, &runtime);
             DropFieldFromState(staged_state, field_id);
         }
-        for (const auto& entry : runtime.indexes.Entries()) {
-            if (is_text_registration(entry) &&
-                !segment_load_info.HasFieldInSchema(entry.key.field_id)) {
-                committer.RetireCacheIndexingLocked(
-                    runtime.indexes.Drop(entry.key));
-            }
+        for (const auto& key : diff.schema_text_indexes_to_drop) {
+            committer.RetireCacheIndexingLocked(runtime.indexes.Drop(key));
         }
     });
     BuildInterimIndexes(
@@ -9303,8 +9278,8 @@ ChunkedSegmentSealedImpl::ReopenSchemaLocked(milvus::OpContext* op_ctx,
     staged->commit_ts = current->commit_ts;
     NormalizePublishedState(*staged);
     StagedStateCommitter committer(*this, next_runtime.get(), staged.get());
-    const auto column_plan = PrepareColumnGroupLoads(new_local, diff, sch);
-    StageLoadDiff(op_ctx, new_local, diff, sch, column_plan, committer);
+    PrepareColumnGroupLoads(new_local, diff, sch);
+    StageLoadDiff(op_ctx, new_local, diff, sch, committer);
     FinalizeLoadDiff(op_ctx, new_local, diff, sch, committer);
     new_local.CompactRuntimeInfoForManifest();
     auto published = std::make_shared<const SegmentLoadInfo>(new_local);
@@ -9400,10 +9375,8 @@ ChunkedSegmentSealedImpl::Reopen(
     staged->commit_ts = current->commit_ts;
     NormalizePublishedState(*staged);
     StagedStateCommitter committer(*this, next_runtime.get(), staged.get());
-    const auto column_plan =
-        PrepareColumnGroupLoads(new_local, diff, target_schema);
-    StageLoadDiff(
-        op_ctx, new_local, diff, target_schema, column_plan, committer);
+    PrepareColumnGroupLoads(new_local, diff, target_schema);
+    StageLoadDiff(op_ctx, new_local, diff, target_schema, committer);
     FinalizeLoadDiff(op_ctx, new_local, diff, target_schema, committer);
     new_local.CompactRuntimeInfoForManifest();
     auto published = std::make_shared<const SegmentLoadInfo>(new_local);
@@ -9519,15 +9492,14 @@ ChunkedSegmentSealedImpl::PrepareLoadPlan(
         prepare_groups(diff.column_groups_to_lazyload, false);
         prepare_groups(diff.column_groups_to_lazyreplace, false);
     }
-    auto column_plan = PrepareColumnGroupLoads(next, diff, layout);
+    PrepareColumnGroupLoads(next, diff, layout);
     CheckCancellation(op_ctx, id_, "PrepareLoadPlan");
     return std::make_unique<PreparedLoadPlan>(
         PreparedLoadPlan{this,
                          std::move(base),
                          std::move(next),
                          std::move(layout),
-                         std::move(diff),
-                         std::move(column_plan)});
+                         std::move(diff)});
 }
 
 bool
@@ -9546,12 +9518,7 @@ ChunkedSegmentSealedImpl::ExecuteLoadPlan(milvus::OpContext* op_ctx,
         timing.End(true);
         return false;
     }
-    ApplyLoadDiff(op_ctx,
-                  plan.load_info,
-                  plan.diff,
-                  plan.fields,
-                  plan.column_groups,
-                  &timing);
+    ApplyLoadDiff(op_ctx, plan.load_info, plan.diff, plan.fields, &timing);
     return true;
 }
 
@@ -9561,7 +9528,6 @@ ChunkedSegmentSealedImpl::ApplyLoadDiff(
     SegmentLoadInfo& segment_load_info,
     LoadDiff& diff,
     const SealedFieldLayoutPtr& schema_snapshot,
-    const ColumnGroupLoadPlan& column_plan,
     milvus::monitor::SegmentLoadTiming* timing) {
     milvus::monitor::SegmentLoadTiming::SwitchTo(
         timing, milvus::monitor::SegmentLoadPhase::CloneState);
@@ -9577,13 +9543,8 @@ ChunkedSegmentSealedImpl::ApplyLoadDiff(
     staged->commit_ts = current->commit_ts;
     NormalizePublishedState(*staged);
     StagedStateCommitter committer(*this, next_runtime.get(), staged.get());
-    StageLoadDiff(op_ctx,
-                  segment_load_info,
-                  diff,
-                  schema_snapshot,
-                  column_plan,
-                  committer,
-                  timing);
+    StageLoadDiff(
+        op_ctx, segment_load_info, diff, schema_snapshot, committer, timing);
     milvus::monitor::SegmentLoadTiming::SwitchTo(
         timing, milvus::monitor::SegmentLoadPhase::Finalize);
     FinalizeLoadDiff(
@@ -11040,9 +11001,8 @@ ChunkedSegmentSealedImpl::Load(milvus::tracer::TraceContext& trace_ctx,
     auto diff = mutable_copy.GetLoadDiff(fields, snapshot);
     LOG_DEBUG("Load segment {} with diff {}", id_, diff.ToString());
 
-    const auto column_plan =
-        PrepareColumnGroupLoads(mutable_copy, diff, fields);
-    ApplyLoadDiff(op_ctx, mutable_copy, diff, fields, column_plan, &timing);
+    PrepareColumnGroupLoads(mutable_copy, diff, fields);
+    ApplyLoadDiff(op_ctx, mutable_copy, diff, fields, &timing);
 
     LOG_DEBUG("Successfully loaded segment {} with {} rows", id_, num_rows);
 }

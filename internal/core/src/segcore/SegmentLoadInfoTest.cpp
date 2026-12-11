@@ -5069,6 +5069,7 @@ TEST_F(SegmentLoadInfoTest, InterimPlanRebuildsRetainedIndexOnlyOnReplace) {
     auto unchanged = current.ComputeDiff(current, fields, snapshot);
     EXPECT_TRUE(unchanged.binlogs_to_replace.empty());
     EXPECT_TRUE(unchanged.interim_indexes_to_build.empty());
+    EXPECT_TRUE(unchanged.interim_indexes_to_retire.empty());
     // Changed binlogs replace the column, so the retained interim index is
     // re-planned and rebuilt from the new column.
     proto_.mutable_binlog_paths(0)->mutable_binlogs(0)->set_log_path(
@@ -5076,6 +5077,8 @@ TEST_F(SegmentLoadInfoTest, InterimPlanRebuildsRetainedIndexOnlyOnReplace) {
     SegmentLoadInfo target(proto_, fields);
     auto replaced = current.ComputeDiff(target, fields, snapshot);
     ASSERT_EQ(replaced.binlogs_to_replace.size(), 1);
+    EXPECT_EQ(replaced.interim_indexes_to_retire,
+              (std::unordered_set<FieldId>{FieldId(101)}));
     EXPECT_EQ(replaced.interim_indexes_to_build,
               (std::vector<std::vector<FieldId>>{{FieldId(101)}}));
 }
@@ -5382,4 +5385,25 @@ TEST_F(SegmentLoadInfoTest, ExternalInterimGroupsFollowVectorIndexWarmup) {
             EXPECT_EQ(group.size(), 1);
         }
     }
+}
+
+TEST_F(SegmentLoadInfoTest, PlansInventoryOnlySchemaRemovals) {
+    proto_.clear_manifest_path();
+    const auto fields = LoadFieldsFor(schema_);
+    SegmentLoadInfo current(proto_, fields);
+    LoadDiffInputState existing;
+    existing.fields = fields;
+    existing.stored_fields = {FieldId(101), FieldId(999)};
+    const IndexKey retained{FieldId(101), IndexIdentity::SegmentLocal(1)};
+    const IndexKey removed{FieldId(999), IndexIdentity::SegmentLocal(2)};
+    existing.text_indexes = {retained, removed};
+    const auto diff = current.ComputeDiffFromState(current, fields, existing);
+    EXPECT_EQ(diff.schema_fields_to_drop, (std::vector<FieldId>{FieldId(999)}));
+    EXPECT_EQ(diff.schema_text_indexes_to_drop,
+              (std::vector<IndexKey>{removed}));
+    EXPECT_TRUE(diff.HasChanges());
+    existing.stored_fields.clear();
+    existing.text_indexes.clear();
+    EXPECT_EQ(diff.schema_text_indexes_to_drop,
+              (std::vector<IndexKey>{removed}));
 }

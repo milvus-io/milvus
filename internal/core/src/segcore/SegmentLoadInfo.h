@@ -37,12 +37,19 @@
 #include "pb/index_cgo_msg.pb.h"
 #include "pb/segcore.pb.h"
 #include "segcore/Types.h"
+#include "segcore/indexing/FieldIndexCapability.h"
 
 #include "segcore/SealedFieldLayout.h"
 
 namespace milvus::segcore {
 
 struct PublishedSegmentState;
+
+enum class VortexColumnGroupLocalFormat {
+    Vortex,
+    Default,
+    Raw,
+};
 
 struct TextIndexBuildInfo {
     bool enable_mmap{false};
@@ -73,6 +80,8 @@ struct LoadDiffInputState {
     SealedFieldLayoutPtr fields;
     std::unordered_set<FieldId> raw_ready_fields;
     std::unordered_set<FieldId> interim_index_fields;
+    std::unordered_set<FieldId> stored_fields;
+    std::vector<IndexKey> text_indexes;
 
     static LoadDiffInputState
     Capture(const PublishedSegmentState* snapshot);
@@ -122,6 +131,10 @@ struct LoadDiff {
     std::vector<std::pair<int, std::vector<FieldId>>>
         column_groups_to_lazyreplace;
 
+    // Final physical formats and logical fields used by struct-offset updates.
+    std::vector<VortexColumnGroupLocalFormat> column_group_formats;
+    std::unordered_set<FieldId> loaded_column_fields;
+
     // Prepared plans fix these projections to lazy materialization even if
     // warmup/local-format configuration changes before execution.
     DeferredColumnGroups deferred_column_groups;
@@ -131,6 +144,11 @@ struct LoadDiff {
     // are excluded before any load task starts; data/config checks remain local.
     // A group builds serially, preserving the field loader's peak concurrency.
     std::vector<std::vector<FieldId>> interim_indexes_to_build;
+
+    // Retirement actions captured before physical column-group expansion.
+    std::unordered_set<FieldId> interim_indexes_to_retire;
+    std::vector<FieldId> schema_fields_to_drop;
+    std::vector<IndexKey> schema_text_indexes_to_drop;
 
     // Indexes that need to be dropped (field_id set)
     std::set<FieldId> indexes_to_drop;
@@ -189,9 +207,12 @@ struct LoadDiff {
                !column_groups_to_replace.empty() ||
                !column_groups_to_lazyload.empty() ||
                !column_groups_to_lazyreplace.empty() ||
-               !interim_indexes_to_build.empty() || !indexes_to_drop.empty() ||
-               !json_indexes_to_drop.empty() || !field_data_to_drop.empty() ||
-               !fields_to_fill_default.empty() ||
+               !interim_indexes_to_build.empty() ||
+               !interim_indexes_to_retire.empty() ||
+               !schema_fields_to_drop.empty() ||
+               !schema_text_indexes_to_drop.empty() ||
+               !indexes_to_drop.empty() || !json_indexes_to_drop.empty() ||
+               !field_data_to_drop.empty() || !fields_to_fill_default.empty() ||
                !text_indexes_to_load.empty() || !json_stats_to_load.empty() ||
                !json_stats_to_replace.empty() || !json_stats_to_drop.empty() ||
                !text_indexes_to_create.empty() || manifest_updated ||
@@ -1415,6 +1436,11 @@ class SegmentLoadInfo {
                             const SealedFieldLayoutPtr& fields);
 
     // Plan construction from the target index identities and raw-field actions.
+    // Resolve retirement against the captured generation, before execution.
+    void
+    ComputeRetirements(LoadDiff& diff,
+                       const LoadDiffInputState& existing) const;
+
     void
     ComputeInterimIndexes(LoadDiff& diff,
                           const SealedFieldLayoutPtr& fields,

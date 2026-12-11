@@ -108,12 +108,6 @@ using namespace milvus::cachinglayer;
 // internal/core/unittest/test_commit_timestamp.cpp.
 class CommitTimestampV2TestAccess;
 
-enum class VortexColumnGroupLocalFormat {
-    Vortex,
-    Default,
-    Raw,
-};
-
 // Rejects building struct offsets for a segment that stores none of the
 // struct's current sub-fields but does store fields written after the struct
 // was created; see the definition for the rule.
@@ -412,14 +406,6 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     using RuntimeResourceState = milvus::segcore::RuntimeResourceState;
     using PublishedSegmentState = milvus::segcore::PublishedSegmentState;
 
-    struct ColumnGroupLoadPlan {
-        std::vector<std::pair<int, std::vector<FieldId>>> load;
-        std::vector<std::pair<int, std::vector<FieldId>>> lazyload;
-        std::vector<std::pair<int, std::vector<FieldId>>> replace;
-        std::vector<std::pair<int, std::vector<FieldId>>> lazyreplace;
-        std::vector<VortexColumnGroupLocalFormat> formats;
-    };
-
     /**
      * @brief Single-use load plan owning metadata, never loaded resources.
      * The segment must outlive the plan and all executing native tasks.
@@ -430,8 +416,6 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         SegmentLoadInfo load_info;
         SealedFieldLayoutPtr fields;
         LoadDiff diff;
-        // Physical grouping is separate from the logical diff used for retirement.
-        ColumnGroupLoadPlan column_groups;
         bool consumed{false};  // Protected by the owner's reopen_mutex_.
     };
 
@@ -2325,7 +2309,6 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                   SegmentLoadInfo& segment_load_info,
                   LoadDiff& load_diff,
                   const SealedFieldLayoutPtr& schema_snapshot,
-                  const ColumnGroupLoadPlan& column_plan,
                   StagedStateCommitter& committer,
                   milvus::monitor::SegmentLoadTiming* timing = nullptr);
 
@@ -2341,12 +2324,11 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                   SegmentLoadInfo& segment_load_info,
                   LoadDiff& load_diff,
                   const SealedFieldLayoutPtr& schema_snapshot,
-                  const ColumnGroupLoadPlan& column_plan,
                   milvus::monitor::SegmentLoadTiming* timing = nullptr);
 
-    ColumnGroupLoadPlan
+    void
     PrepareColumnGroupLoads(const SegmentLoadInfo& info,
-                            const LoadDiff& diff,
+                            LoadDiff& diff,
                             const SealedFieldLayoutPtr& fields) const;
 
     void
@@ -2731,11 +2713,13 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
             .front();
     }
 
-    ColumnGroupLoadPlan
+    LoadDiff
     TestPrepareColumnGroupLoads(const SegmentLoadInfo& info,
-                                const LoadDiff& diff,
+                                LoadDiff& diff,
                                 const TestFieldLayout& fields) const {
-        return PrepareColumnGroupLoads(info, diff, fields);
+        auto prepared = diff;
+        PrepareColumnGroupLoads(info, prepared, fields);
+        return prepared;
     }
 
     std::vector<VortexColumnGroupLocalFormat>

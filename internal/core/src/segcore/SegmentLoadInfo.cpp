@@ -58,6 +58,14 @@ LoadDiffInputState::Capture(const PublishedSegmentState* snapshot) {
         }
     }
     if (snapshot->runtime) {
+        for (const auto& [field, column] : snapshot->runtime->fields) {
+            input.stored_fields.insert(field);
+        }
+        for (const auto& entry : snapshot->runtime->indexes.Entries()) {
+            if (entry.kind == IndexKind::Text) {
+                input.text_indexes.push_back(entry.key);
+            }
+        }
         for (const auto& [field, config] :
              snapshot->runtime->vec_binlog_config) {
             input.interim_index_fields.insert(field);
@@ -1115,6 +1123,41 @@ SegmentLoadInfo::ComputeDiffJsonKeyStats(LoadDiff& diff,
 
 // std::unique_ptr<typename Tp>
 
+// Preserve logical replacement scope even when execution expands a Vortex group.
+void
+SegmentLoadInfo::ComputeRetirements(LoadDiff& diff,
+                                    const LoadDiffInputState& existing) const {
+    auto retire = [&](const auto& ids) {
+        for (const auto field : ids) {
+            if (existing.interim_index_fields.contains(field)) {
+                diff.interim_indexes_to_retire.insert(field);
+            }
+        }
+    };
+    for (const auto& [ids, binlog] : diff.binlogs_to_replace) {
+        retire(ids);
+    }
+    for (const auto* groups :
+         {&diff.column_groups_to_replace, &diff.column_groups_to_lazyreplace}) {
+        for (const auto& [group, ids] : *groups) {
+            retire(ids);
+        }
+    }
+    if (diff.load_external_manifest && diff.manifest_updated) {
+        retire(existing.interim_index_fields);
+    }
+    for (const auto field : existing.stored_fields) {
+        if (!HasFieldInSchema(field)) {
+            diff.schema_fields_to_drop.push_back(field);
+        }
+    }
+    for (const auto& key : existing.text_indexes) {
+        if (!HasFieldInSchema(key.field_id)) {
+            diff.schema_text_indexes_to_drop.push_back(key);
+        }
+    }
+}
+
 // Select from the target state, never from the progress of in-flight index loads.
 void
 SegmentLoadInfo::ComputeInterimIndexes(
@@ -1291,6 +1334,7 @@ SegmentLoadInfo::ComputeDiffFromState(SegmentLoadInfo& new_info,
 
     ComputeDiffTextIndexes(diff, new_info, fields);
     new_info.ComputeInterimIndexes(diff, fields, existing);
+    new_info.ComputeRetirements(diff, existing);
     return diff;
 }
 
@@ -1355,6 +1399,7 @@ SegmentLoadInfo::GetLoadDiffFromState(const SealedFieldLayoutPtr& fields,
 
     empty_info.ComputeDiffTextIndexes(diff, *this, fields);
     ComputeInterimIndexes(diff, fields, existing);
+    ComputeRetirements(diff, existing);
     return diff;
 }
 
