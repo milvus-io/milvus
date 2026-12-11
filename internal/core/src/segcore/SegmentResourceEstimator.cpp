@@ -185,6 +185,9 @@ EstimateJsonStatsActions(const SegmentLoadInfo& target,
 
 void
 EstimateTextIndexActions(const proto::cgo::SegmentLoadResources& input,
+                         const proto::cgo::SegmentLoadResources& loading,
+                         bool scalar_mmap,
+                         bool vector_mmap,
                          int64_t rows,
                          const LoadDiff& diff,
                          const SealedFieldLayout& fields,
@@ -246,6 +249,56 @@ EstimateTextIndexActions(const proto::cgo::SegmentLoadResources& input,
         }
     }
 
+    // Raw-load estimates already cover the complete source descriptor.
+    std::unordered_set<FieldId> loaded_heap_fields;
+    for (const auto& group : loading.fields()) {
+        if (loading.external_lazy_load()) {
+            continue;
+        }
+        bool has_setting = false;
+        bool enabled = false;
+        bool vector = false;
+        const auto inspect = [&](FieldId id) {
+            const auto [has, mmap] = fields.MmapEnabled(id);
+            has_setting |= has;
+            enabled |= mmap;
+            vector |= fields.has_field(id) &&
+                      IsVectorDataType(fields[id].get_data_type());
+        };
+        if (group.child_fields().empty()) {
+            inspect(FieldId(group.fieldid()));
+        } else {
+            for (const auto id : group.child_fields()) {
+                inspect(FieldId(id));
+            }
+        }
+        if (has_setting ? enabled : (vector ? vector_mmap : scalar_mmap)) {
+            continue;
+        }
+        if (group.child_fields().empty()) {
+            loaded_heap_fields.insert(FieldId(group.fieldid()));
+        } else {
+            for (const auto id : group.child_fields()) {
+                loaded_heap_fields.insert(FieldId(id));
+            }
+        }
+    }
+    std::unordered_set<const proto::segcore::FieldBinlog*> charged_sources;
+    for (const auto& group : input.fields()) {
+        const bool covered =
+            group.child_fields().empty()
+                ? loaded_heap_fields.contains(FieldId(group.fieldid()))
+                : std::any_of(
+                      group.child_fields().begin(),
+                      group.child_fields().end(),
+                      [&](int64_t id) {
+                          return loaded_heap_fields.contains(FieldId(id));
+                      });
+        if (covered) {
+            charged_sources.insert(&group);
+        }
+    }
+    uint64_t retained_source_memory = 0;
     std::unordered_set<const proto::segcore::FieldBinlog*> charged[2];
     for (const auto& [id, build] : diff.text_indexes_to_create) {
         const auto& field = fields[id];
@@ -255,12 +308,21 @@ EstimateTextIndexActions(const proto::cgo::SegmentLoadResources& input,
                       diff.fields_to_fill_default.end(),
                       id) != diff.fields_to_fill_default.end();
         const bool file_backed = build.enable_mmap;
+        // The retained column may predate current mmap settings. Reserve its
+        // materialization independently of the destination index's mmap mode.
+        const bool retained_source =
+            !defaulted && !loaded_heap_fields.contains(id);
         uint64_t payload = 0;
         bool has_source = false;
         if (!defaulted) {
             if (const auto source = sources.find(id); source != sources.end()) {
                 for (const auto& [group, bytes] : source->second) {
                     has_source |= bytes > 0;
+                    if (retained_source &&
+                        charged_sources.insert(group).second) {
+                        retained_source_memory =
+                            SaturatingAdd(retained_source_memory, bytes);
+                    }
                     // A group size covers all its fields, once per storage mode.
                     if (charged[file_backed].insert(group).second) {
                         payload = SaturatingAdd(payload, bytes);
@@ -276,6 +338,10 @@ EstimateTextIndexActions(const proto::cgo::SegmentLoadResources& input,
                     : 0;
         } else if (!has_source) {
             payload = SaturatingMultiply(docs, field.get_sizeof());
+            if (retained_source) {
+                retained_source_memory =
+                    SaturatingAdd(retained_source_memory, payload);
+            }
         }
         // Keep document and reader overhead per index, even for shared sources.
         const auto artifact_bytes = ExpandIndexBytes(
@@ -308,7 +374,8 @@ EstimateTextIndexActions(const proto::cgo::SegmentLoadResources& input,
                           null_offsets));
     }
 
-    const auto scratch = estimate.local_text_build_memory_bytes;
+    const auto scratch = SaturatingAdd(estimate.local_text_build_memory_bytes,
+                                       retained_source_memory);
     estimate.profile.memory_base =
         SaturatingAdd(estimate.profile.memory_base, scratch);
     auto& usage = estimate.resources;
@@ -1533,6 +1600,9 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
             SaturatingAdd(result.max_memory_bytes, deferred_metadata_bytes);
     }
     EstimateTextIndexActions(supplied_segment,
+                             *input,
+                             scalar_mmap,
+                             vector_mmap,
                              target.GetNumOfRows(),
                              diff,
                              *fields,
