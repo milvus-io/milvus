@@ -111,6 +111,8 @@ type Meta struct {
 	// ValidateNoRawDataSegmentsReady checks whether every visible flushed segment
 	// of a no-raw-data collection satisfies all required index and stats artifacts.
 	ValidateNoRawDataSegmentsReady func(ctx context.Context, collectionID int64) error
+	ValidateNoRawDataRefreshReady  func(ctx context.Context, collectionID, jobID int64) error
+	RecomputeFrozenDataView        func(ctx context.Context, collectionID int64) error
 	// NotifyFrozenStatsBuild wakes the stats inspector for collectionID during a
 	// frozen refresh wait.
 	NotifyFrozenStatsBuild func(collectionID int64)
@@ -500,7 +502,9 @@ func (m *Meta) getQuotaInfoByScan() *metricsinfo.DataCoordQuotaMetrics {
 				if ok {
 					key := dbSegmentStateKey{dbName: coll.DatabaseName, state: segment.GetState()}
 					storedBinlogSizeByDB[key] += segmentSize
-					storedRowsByDB[key] += segment.GetNumOfRows()
+					if !IsFrozenRefreshCandidate(segment) {
+						storedRowsByDB[key] += segment.GetNumOfRows()
+					}
 					totalBinlogFileCount += int64(getBinlogFileCount(segment.SegmentInfo))
 				}
 				return true
@@ -523,10 +527,12 @@ func (m *Meta) getQuotaInfoByScan() *metricsinfo.DataCoordQuotaMetrics {
 				agg.observe(segment)
 			}
 
-			if _, ok := collectionRowsNum[segment.GetCollectionID()]; !ok {
-				collectionRowsNum[segment.GetCollectionID()] = make(map[commonpb.SegmentState]int64)
+			if !IsFrozenRefreshCandidate(segment) {
+				if _, ok := collectionRowsNum[segment.GetCollectionID()]; !ok {
+					collectionRowsNum[segment.GetCollectionID()] = make(map[commonpb.SegmentState]int64)
+				}
+				collectionRowsNum[segment.GetCollectionID()][segment.GetState()] += segment.GetNumOfRows()
 			}
-			collectionRowsNum[segment.GetCollectionID()][segment.GetState()] += segment.GetNumOfRows()
 		}
 		return true
 	})
@@ -610,7 +616,7 @@ func (m *Meta) getQuotaInfoByScan() *metricsinfo.DataCoordQuotaMetrics {
 func (m *Meta) getAllCollectionNumRowsByScan() map[int64]int64 {
 	ret := make(map[int64]int64)
 	m.Segments.RangeReused(func(segment *SegmentInfo) bool {
-		if IsSegmentHealthy(segment) {
+		if IsSegmentHealthy(segment) && !IsFrozenRefreshCandidate(segment) {
 			ret[segment.GetCollectionID()] += segment.GetNumOfRows()
 		}
 		return true
@@ -2079,16 +2085,24 @@ func (m *Meta) UpdateSegmentsInfo(ctx context.Context, operators ...UpdateOperat
 // UpdateSegmentsInfoWithoutNotify returns committed segment changes for the caller to notify
 // after releasing any manifest locks it owns.
 func (m *Meta) UpdateSegmentsInfoWithoutNotify(ctx context.Context, operators ...UpdateOperator) ([]*SegmentInfo, error) {
+	updates, _, err := m.PersistSegmentUpdates(ctx, operators...)
+	return updates, err
+}
+
+// PersistSegmentUpdates publishes the batch in memory only after the catalog
+// succeeds. It reports whether a catalog write was attempted, even if only
+// some keys reached KV. The caller owns view notification after publication.
+func (m *Meta) PersistSegmentUpdates(ctx context.Context, operators ...UpdateOperator) (updates []*SegmentInfo, writeAttempted bool, err error) {
 	locks, updatePack, err := m.buildUpdateSegmentPack(ctx, operators)
 	defer locks.release()
 	if errors.Is(err, errIgnoredSegmentMetaOperation) {
-		return nil, nil
+		return nil, false, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if updatePack == nil {
-		return nil, nil
+		return nil, false, nil
 	}
 
 	segments := lo.MapToSlice(updatePack.Segments, func(_ int64, segment *SegmentInfo) *datapb.SegmentInfo { return segment.SegmentInfo })
@@ -2097,13 +2111,13 @@ func (m *Meta) UpdateSegmentsInfoWithoutNotify(ctx context.Context, operators ..
 	if err := m.Catalog.AlterSegments(ctx, segments, increments...); err != nil {
 		mlog.Error(ctx, "meta update: update flush segments info - failed to store flush segment info into Etcd",
 			mlog.Err(err))
-		return nil, err
+		return nil, true, err
 	}
 	// update memory status
 	committedUpdates := lo.Values(updatePack.Segments)
 	m.publishUpdatedSegments(committedUpdates)
 	mlog.Info(ctx, "meta update: update flush segments info - update flush segments info successfully")
-	return committedUpdates, nil
+	return committedUpdates, true, nil
 }
 
 // publishUpdatedSegments installs a durable update under the segment writer
@@ -2486,7 +2500,7 @@ func (m *Meta) countPublishedRows(collectionID UniqueID, partitionID *UniqueID) 
 	unpublished := m.segmentChangeExclusionsLocked(collectionID, false)
 	var ret int64
 	segments := m.Segments.GetSegmentsBySelector(WithCollection(collectionID), SegmentFilterFunc(func(si *SegmentInfo) bool {
-		return IsSegmentHealthy(si) && !unpublished.Contain(si.GetID()) && (partitionID == nil || si.GetPartitionID() == *partitionID)
+		return IsSegmentHealthy(si) && !IsFrozenRefreshCandidate(si) && !unpublished.Contain(si.GetID()) && (partitionID == nil || si.GetPartitionID() == *partitionID)
 	}))
 	for _, segment := range segments {
 		ret += segment.NumOfRows

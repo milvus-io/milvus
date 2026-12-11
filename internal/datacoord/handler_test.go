@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -3365,4 +3366,48 @@ func TestIndexLoadCaptureAcrossColumnReplacement(t *testing.T) {
 			require.Empty(t, results[0].GetLoadInfo().GetIndexInfos())
 		})
 	}
+}
+
+func TestFrozenRefreshServingViews(t *testing.T) {
+	ctx := t.Context()
+	svr := &Server{ctx: ctx, meta: meta.NewEmptyTestMeta(), domainMetas: domainMetas{indexMeta: newReadinessIndexMeta(1, nil, nil), partitionStatsMeta: &partitionstats.PartitionStatsMeta{}}}
+	handler := newServerHandler(svr)
+	svr.meta.AddCollection(&meta.CollectionInfo{ID: 1, Partitions: []int64{1}, Schema: meta.NewTestSchema()})
+	channel := &meta.ChannelMeta{Name: "v1", CollectionID: 1}
+	// A sealed, awaiting-sort segment still takes its ordinary recovery path.
+	// Even a candidate with that same seal must stay private.
+	for _, entry := range []struct {
+		id, owner int64
+		invisible bool
+	}{
+		{1, 0, false}, {2, 99, false}, {3, 99, true}, {4, 0, true},
+	} {
+		seg := admissionSegment(entry.id)
+		seg.NumOfRows = entry.id
+		seg.IsInvisible = entry.invisible
+		seg.PendingFrozenRefreshJobId = entry.owner
+		seg.SealedAtDataVersion = &viewpb.DataVersion{}
+		seg.DmlPosition = &msgpb.MsgPosition{ChannelName: "v1", Timestamp: uint64(10 + entry.id)}
+		if entry.id == 3 {
+			seg.DmlPosition.Timestamp = 1
+		}
+		svr.meta.Segments.SetSegment(entry.id, seg)
+	}
+	current := handler.GetCurrentSegmentsView(ctx, channel)
+	require.ElementsMatch(t, []int64{1, 2, 4}, current.FlushedSegmentIDs)
+	require.Empty(t, current.GrowingSegmentIDs)
+	positions := handler.GetQueryVChanPositions(channel)
+	require.ElementsMatch(t, []int64{1, 2}, positions.GetFlushedSegmentIds())
+	require.ElementsMatch(t, []int64{4}, positions.GetUnflushedSegmentIds())
+	require.Empty(t, positions.GetDroppedSegmentIds())
+	require.EqualValues(t, 11, handler.getEarliestSegmentDMLPos("v1").GetTimestamp())
+	projection, err := svr.meta.LoadableProjection(ctx, 1, nil)
+	require.NoError(t, err)
+	var ids []int64
+	for _, s := range projection {
+		ids = append(ids, s.SegmentID)
+	}
+	require.ElementsMatch(t, []int64{1, 2, 4}, ids)
+	require.EqualValues(t, 7, svr.meta.GetNumRowsOfCollection(ctx, 1))
+	require.EqualValues(t, 7, svr.meta.GetNumRowsOfPartition(ctx, 1, 1))
 }
