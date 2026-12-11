@@ -524,6 +524,40 @@ func (d *distribution) MarkOfflineSegments(nodeID int64, segmentIDs []int64) {
 	d.markOfflineSegmentsByNode(map[int64][]int64{nodeID: segmentIDs})
 }
 
+// MarkOfflineNode marks every sealed segment currently owned by nodeID offline.
+// Segments already reassigned to another worker are untouched.
+func (d *distribution) MarkOfflineNode(nodeID int64) {
+	d.mut.Lock()
+	defer d.mut.Unlock()
+	if d.closed {
+		return
+	}
+
+	var marked []int64
+	for segmentID, entry := range d.sealedSegments {
+		if entry.NodeID != nodeID || entry.Offline {
+			continue
+		}
+		entry.Offline = true
+		entry.Version = unreadableTargetVersion
+		entry.NodeID = -1
+		d.sealedSegments[segmentID] = entry
+		marked = append(marked, segmentID)
+	}
+	if len(marked) > 0 {
+		mlog.Info(context.TODO(), "mark sealed segments offline for dead worker",
+			mlog.String("channelName", d.channelName),
+			mlog.FieldNodeID(nodeID),
+			mlog.Int64s("segmentIDs", marked))
+		oldServiceable := d.queryView.Serviceable()
+		d.genSnapshot()
+		d.updateServiceable("MarkOfflineNode")
+		if d.queryView.Serviceable() == oldServiceable && d.leaderViewUpdatedCallback != nil {
+			d.leaderViewUpdatedCallback(d.channelName)
+		}
+	}
+}
+
 // Publish all failures from a delete batch in the same snapshot.
 func (d *distribution) markOfflineSegmentsByNode(segmentsByNode map[int64][]int64) {
 	if len(segmentsByNode) == 0 {
@@ -531,6 +565,9 @@ func (d *distribution) markOfflineSegmentsByNode(segmentsByNode map[int64][]int6
 	}
 	d.mut.Lock()
 	defer d.mut.Unlock()
+	if d.closed {
+		return
+	}
 
 	updated := false
 	for nodeID, segmentIDs := range segmentsByNode {
