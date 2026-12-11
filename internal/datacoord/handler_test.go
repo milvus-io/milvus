@@ -2988,3 +2988,10 @@ func TestServerHandler_GetCollectionRetry(t *testing.T) {
 		assert.Nil(t, coll)
 	})
 }
+
+func TestGenSnapshotDuringActiveRestore(t *testing.T) {
+	h := newServerHandler(&Server{meta: &meta.Meta{HasActiveCopySegmentJob: func(id int64) bool { return id == 100 }}})
+	data, err := h.GenSnapshot(t.Context(), 100)
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+	require.Nil(t, data)
+}

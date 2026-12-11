@@ -312,7 +312,8 @@ func (t *Task) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resourc
 		mlog.Warn(ctx, "failed to assemble copy segment request",
 			WrapCopySegmentTaskLog(t, mlog.FieldNodeID(nodeID), mlog.Err(err))...)
 		if IsPermanentSnapshotError(err) {
-			t.markTaskAndJobFailed(merr.Wrap(err, "failed to assemble copy segment request").Error())
+			t.markTaskAndJobFailed(datapb.CopySegmentTaskState_CopySegmentTaskPending,
+				merr.Wrap(err, "failed to assemble copy segment request").Error())
 		}
 		return
 	}
@@ -321,8 +322,8 @@ func (t *Task) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resourc
 		mlog.Warn(ctx, "failed to create copy segment task on datanode",
 			WrapCopySegmentTaskLog(t, mlog.FieldNodeID(nodeID), mlog.Err(err))...)
 		if job.GetExternal() && errors.Is(err, merr.ErrServiceUnimplemented) {
-			t.markTaskAndJobFailed(merr.Wrap(err,
-				"datanode does not support external copy segment tasks").Error())
+			t.markTaskAndJobFailed(datapb.CopySegmentTaskState_CopySegmentTaskPending,
+				merr.Wrap(err, "datanode does not support external copy segment tasks").Error())
 		}
 		return
 	}
@@ -344,30 +345,40 @@ func (t *Task) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resourc
 			mlog.Duration("taskTimeCost/pending", pendingDuration))...)
 }
 
-// markTaskAndJobFailed marks both task and job as failed with the given reason.
-// This implements fail-fast design: user should know immediately if restore is failing.
-func (t *Task) markTaskAndJobFailed(reason string) {
-	updateErr := t.CopyMeta.UpdateTask(context.TODO(), t.GetTaskId(),
+// markTaskAndJobFailed marks both task and job as failed with the given reason
+// only while the task is still in expectedState and its job is still active.
+func (t *Task) markTaskAndJobFailed(expectedState datapb.CopySegmentTaskState, reason string) {
+	ctx := t.Ctx
+	if ctx == nil {
+		ctx = context.TODO()
+	}
+	applied, updateErr := t.CopyMeta.UpdateTaskInStateIfJobActive(ctx, t.GetTaskId(),
+		expectedState,
 		UpdateCopyTaskState(datapb.CopySegmentTaskState_CopySegmentTaskFailed),
 		UpdateCopyTaskReason(reason))
 	if updateErr != nil {
-		mlog.Warn(context.TODO(), "failed to update copy segment task state to failed",
+		mlog.Warn(ctx, "failed to update copy segment task state to failed",
 			WrapCopySegmentTaskLog(t, mlog.Err(updateErr))...)
+		return
+	}
+	if !applied {
+		mlog.Info(ctx, "skip failing non-active copy segment task",
+			WrapCopySegmentTaskLog(t, mlog.String("reason", reason))...)
 		return
 	}
 
 	// Sync job state immediately (fail-fast)
-	job := t.CopyMeta.GetJob(context.TODO(), t.GetJobId())
-	if job != nil && job.GetState() != datapb.CopySegmentJobState_CopySegmentJobFailed {
-		updateErr = t.CopyMeta.UpdateJobStateAndReleaseRef(context.TODO(), t.GetJobId(),
+	job := t.CopyMeta.GetJob(ctx, t.GetJobId())
+	if job != nil && !isTerminalCopyJobState(job.GetState()) {
+		updateErr = t.CopyMeta.UpdateJobStateAndReleaseRef(ctx, t.GetJobId(),
 			UpdateCopyJobState(datapb.CopySegmentJobState_CopySegmentJobFailed),
 			UpdateCopyJobReason(reason))
 		if updateErr != nil {
-			mlog.Warn(context.TODO(), "failed to update job state to Failed",
+			mlog.Warn(ctx, "failed to update job state to Failed",
 				mlog.FieldJobID(t.GetJobId()), mlog.Err(updateErr))
 		}
 	}
-	mlog.Warn(context.TODO(), "copy segment task failed",
+	mlog.Warn(ctx, "copy segment task failed",
 		WrapCopySegmentTaskLog(t, mlog.String("reason", reason))...)
 }
 
@@ -478,7 +489,7 @@ func (t *Task) QueryTaskOnWorker(cluster session.Cluster) {
 
 	// Handle task execution failure (resp is guaranteed non-nil here)
 	if resp.GetState() == datapb.CopySegmentTaskState_CopySegmentTaskFailed {
-		t.markTaskAndJobFailed(resp.GetReason())
+		t.markTaskAndJobFailed(datapb.CopySegmentTaskState_CopySegmentTaskInProgress, resp.GetReason())
 		return
 	}
 
@@ -507,7 +518,8 @@ func (t *Task) QueryTaskOnWorker(cluster session.Cluster) {
 	// Sync task state and binlog info
 	err = SyncCopySegmentTask(t, resp, t.CopyMeta, t.Meta, t.IndexMeta)
 	if err != nil {
-		t.markTaskAndJobFailed(fmt.Sprintf("failed to sync segment metadata: %v", err))
+		t.markTaskAndJobFailed(datapb.CopySegmentTaskState_CopySegmentTaskInProgress,
+			fmt.Sprintf("failed to sync segment metadata: %v", err))
 		return
 	}
 
@@ -823,7 +835,7 @@ func deriveSnapshotSourceRootURI(snapshotS3Location string, layout datapb.Snapsh
 //  1. For each segment result from DataNode:
 //     a. Compress binlog paths and fill logID
 //     b. Update segment binlogs (insert/stats/delta/BM25)
-//     c. Mark segment as Flushed
+//     c. Keep the target importing until its job publishes all segments
 //     d. Sync vector/scalar indexes to indexMeta
 //     e. Sync text indexes to segment metadata
 //     f. Sync JSON key indexes to segment metadata
@@ -854,65 +866,111 @@ func deriveSnapshotSourceRootURI(snapshotS3Location string, layout datapb.Snapsh
 // - Any error during sync marks both task and job as failed
 // - Ensures data integrity (no partial restore)
 // - Provides clear error messages for troubleshooting
+// isCopyTaskActive reports whether the task is still present and InProgress
+// under a present, non-terminal owning job (fail-closed against GC'd or terminal metadata).
+func isCopyTaskActive(ctx context.Context, copyMeta CopySegmentMeta, task CopySegmentTask) bool {
+	currentTask := copyMeta.GetTask(ctx, task.GetTaskId())
+	if currentTask == nil || currentTask.GetState() != datapb.CopySegmentTaskState_CopySegmentTaskInProgress {
+		return false
+	}
+	job := copyMeta.GetJob(ctx, task.GetJobId())
+	return job != nil && !isTerminalCopyJobState(job.GetState())
+}
+
+// isUnpublishedTarget reports whether a segment still belongs exclusively to an
+// active restore flow (not Dropped, and still Importing or IsImporting).
+func isUnpublishedTarget(segment *meta.SegmentInfo) bool {
+	return segment != nil && segment.GetState() != commonpb.SegmentState_Dropped &&
+		(segment.GetState() == commonpb.SegmentState_Importing || segment.GetIsImporting())
+}
+
+func failActiveCopyTaskAndJob(ctx context.Context, copyMeta CopySegmentMeta, task CopySegmentTask, cause error) {
+	applied, updateErr := copyMeta.UpdateTaskInStateIfJobActive(ctx, task.GetTaskId(),
+		datapb.CopySegmentTaskState_CopySegmentTaskInProgress,
+		UpdateCopyTaskState(datapb.CopySegmentTaskState_CopySegmentTaskFailed),
+		UpdateCopyTaskReason(cause.Error()))
+	if updateErr != nil {
+		mlog.Warn(ctx, "failed to update task state to Failed",
+			mlog.FieldTaskID(task.GetTaskId()), mlog.Err(updateErr))
+	}
+	if !applied {
+		return
+	}
+	if updateErr := copyMeta.UpdateJobStateAndReleaseRef(ctx, task.GetJobId(),
+		UpdateCopyJobState(datapb.CopySegmentJobState_CopySegmentJobFailed),
+		UpdateCopyJobReason(cause.Error())); updateErr != nil {
+		mlog.Warn(ctx, "failed to update job state to Failed",
+			mlog.FieldJobID(task.GetJobId()), mlog.Err(updateErr))
+	}
+}
+
 func SyncCopySegmentTask(task CopySegmentTask, resp *datapb.QueryCopySegmentResponse, copyMeta CopySegmentMeta, mt *meta.Meta, indexMeta *index.IndexMeta) error {
 	ctx := context.TODO()
 
 	// Update task state based on response
 	switch resp.GetState() {
 	case datapb.CopySegmentTaskState_CopySegmentTaskCompleted:
-		// Update binlog information for all segments
+		if !isCopyTaskActive(ctx, copyMeta, task) {
+			mlog.Info(ctx, "ignoring stale copy task completion",
+				mlog.FieldTaskID(task.GetTaskId()), mlog.FieldJobID(task.GetJobId()))
+			return nil
+		}
+
+		// Update binlog, manifest, and inline index metadata for all segments atomically per segment.
 		for _, result := range resp.GetSegmentResults() {
-			// Update binlog info and segment state to Flushed
-			// For StorageV3+ segments, also update manifest_path
-			var err error
-			op1 := meta.UpdateBinlogsOperator(result.GetSegmentId(), result.GetBinlogs(),
-				result.GetStatslogs(), result.GetDeltalogs(), result.GetBm25Logs())
-			op2 := meta.UpdateStatusOperator(result.GetSegmentId(), commonpb.SegmentState_Flushed)
-			op3 := meta.UpdateIsImporting(result.GetSegmentId(), false)
-			operators := []meta.UpdateOperator{op1, op2, op3}
-			if manifestPath := result.GetManifestPath(); manifestPath != "" {
-				operators = append(operators, meta.UpdateManifest(result.GetSegmentId(), manifestPath))
+			if !isCopyTaskActive(ctx, copyMeta, task) {
+				mlog.Info(ctx, "ignoring stale copy task completion mid-sync",
+					mlog.FieldTaskID(task.GetTaskId()), mlog.FieldJobID(task.GetJobId()))
+				return nil
 			}
-			err = mt.UpdateSegmentsInfo(ctx, operators...)
+			segID := result.GetSegmentId()
+			// FinishJob publishes the segments after all copy tasks complete.
+			// Require the target to still be unpublished under SegMu so stale
+			// completions cannot mutate Dropped, GC'd, or already-published segments.
+			requireUnpublishedTarget := func(pack *meta.UpdateSegmentPack) bool {
+				current := pack.Meta.Segments.GetSegment(segID)
+				if !isUnpublishedTarget(current) {
+					return pack.Fail(merr.WrapErrSegmentNotFound(segID, "copy segment target is missing, dropped, or already published"))
+				}
+				return true
+			}
+			operators := []meta.UpdateOperator{
+				requireUnpublishedTarget,
+				meta.UpdateBinlogsOperator(segID, result.GetBinlogs(),
+					result.GetStatslogs(), result.GetDeltalogs(), result.GetBm25Logs()),
+			}
+			if manifestPath := result.GetManifestPath(); manifestPath != "" {
+				operators = append(operators, meta.UpdateManifest(segID, manifestPath))
+			}
+			if textInfos := result.GetTextIndexInfos(); len(textInfos) > 0 {
+				operators = append(operators, func(pack *meta.UpdateSegmentPack) bool {
+					return meta.SetTextIndexLogs(textInfos)(pack.Get(segID))
+				})
+			}
+			if jsonKeyInfos := result.GetJsonKeyIndexInfos(); len(jsonKeyInfos) > 0 {
+				operators = append(operators, func(pack *meta.UpdateSegmentPack) bool {
+					return meta.SetJSONKeyIndexLogs(jsonKeyInfos)(pack.Get(segID))
+				})
+			}
+			err := mt.UpdateSegmentsInfo(ctx, operators...)
 			if err != nil {
-				// On error, mark task and job as failed
-				updateErr := copyMeta.UpdateTask(ctx, task.GetTaskId(),
-					UpdateCopyTaskState(datapb.CopySegmentTaskState_CopySegmentTaskFailed),
-					UpdateCopyTaskReason(err.Error()))
-				if updateErr != nil {
-					mlog.Warn(context.TODO(), "failed to update task state to Failed",
-						mlog.FieldTaskID(task.GetTaskId()), mlog.Err(updateErr))
+				if !isCopyTaskActive(ctx, copyMeta, task) {
+					mlog.Info(ctx, "ignoring stale copy segment metadata update error",
+						WrapCopySegmentTaskLog(task, mlog.FieldSegmentID(segID), mlog.Err(err))...)
+					return nil
 				}
-
-				updateErr = copyMeta.UpdateJobStateAndReleaseRef(ctx, task.GetJobId(),
-					UpdateCopyJobState(datapb.CopySegmentJobState_CopySegmentJobFailed),
-					UpdateCopyJobReason(err.Error()))
-				if updateErr != nil {
-					mlog.Warn(context.TODO(), "failed to update job state to Failed",
-						mlog.FieldJobID(task.GetJobId()), mlog.Err(updateErr))
-				}
-
-				mlog.Warn(context.TODO(), "update copy segment binlogs failed",
-					WrapCopySegmentTaskLog(task, mlog.String("err", err.Error()))...)
+				failActiveCopyTaskAndJob(ctx, copyMeta, task, err)
+				mlog.Warn(ctx, "update copy segment metadata failed",
+					WrapCopySegmentTaskLog(task, mlog.FieldSegmentID(segID), mlog.Err(err))...)
 				return err
 			}
 
-			// Sync vector/scalar indexes
+			// Sync vector/scalar indexes (re-checks active task and unpublished target before each insert)
 			if err = syncVectorScalarIndexes(ctx, result, task, mt, copyMeta, indexMeta); err != nil {
 				return err
 			}
 
-			// Sync text indexes
-			if err = syncTextIndexes(ctx, result, task, mt, copyMeta); err != nil {
-				return err
-			}
-
-			// Sync JSON key indexes
-			if err = syncJSONKeyIndexes(ctx, result, task, mt, copyMeta); err != nil {
-				return err
-			}
-
-			mlog.Info(context.TODO(), "update copy segment info done",
+			mlog.Info(ctx, "update copy segment info done",
 				WrapCopySegmentTaskLog(task, mlog.Int64("segmentID", result.GetSegmentId()),
 					mlog.Int64("importedRows", result.GetImportedRows()),
 					mlog.Int("binlogFields", len(result.GetBinlogs())),
@@ -920,25 +978,33 @@ func SyncCopySegmentTask(task CopySegmentTask, resp *datapb.QueryCopySegmentResp
 		}
 
 		// Mark task as completed and record copying duration
-		completeTs := uint64(time.Now().UnixNano())
+		applied, err := copyMeta.UpdateTaskInStateIfJobActive(ctx, task.GetTaskId(), datapb.CopySegmentTaskState_CopySegmentTaskInProgress,
+			UpdateCopyTaskState(datapb.CopySegmentTaskState_CopySegmentTaskCompleted), UpdateCopyTaskCompleteTs(uint64(time.Now().UnixNano())))
+		if err != nil {
+			return err
+		}
+		if !applied {
+			mlog.Info(ctx, "ignoring stale copy task completion", mlog.FieldTaskID(task.GetTaskId()))
+			return nil
+		}
 		copyingDuration := task.GetTR().RecordSpan()
 		metrics.CopySegmentTaskLatency.WithLabelValues(metrics.Executing).Observe(float64(copyingDuration.Milliseconds()))
 		// Record total latency (from task creation to completion)
 		totalDuration := task.GetTR().ElapseSpan()
 		metrics.CopySegmentTaskLatency.WithLabelValues(metrics.Done).Observe(float64(totalDuration.Milliseconds()))
-		mlog.Info(context.TODO(), "copy segment task completed",
+		mlog.Info(ctx, "copy segment task completed",
 			WrapCopySegmentTaskLog(task,
 				mlog.Duration("taskTimeCost/copying", copyingDuration),
 				mlog.Duration("taskTimeCost/total", totalDuration))...)
 
-		return copyMeta.UpdateTask(ctx, task.GetTaskId(),
-			UpdateCopyTaskState(datapb.CopySegmentTaskState_CopySegmentTaskCompleted),
-			UpdateCopyTaskCompleteTs(completeTs))
+		return nil
 
 	case datapb.CopySegmentTaskState_CopySegmentTaskFailed:
-		return copyMeta.UpdateTask(ctx, task.GetTaskId(),
+		_, err := copyMeta.UpdateTaskInStateIfJobActive(ctx, task.GetTaskId(),
+			datapb.CopySegmentTaskState_CopySegmentTaskInProgress,
 			UpdateCopyTaskState(datapb.CopySegmentTaskState_CopySegmentTaskFailed),
 			UpdateCopyTaskReason(resp.GetReason()))
+		return err
 	}
 	return nil
 }
@@ -1044,6 +1110,19 @@ func syncVectorScalarIndexes(ctx context.Context, result *datapb.CopySegmentResu
 			IndexStorePathVersion:     indexInfo.GetIndexStorePathVersion(),
 		}
 
+		if copyMeta != nil {
+			if !isCopyTaskActive(ctx, copyMeta, task) {
+				mlog.Info(ctx, "ignoring stale vector/scalar index sync for inactive copy task",
+					WrapCopySegmentTaskLog(task, mlog.FieldSegmentID(result.GetSegmentId()))...)
+				return nil
+			}
+			if mt.Segments != nil && !isUnpublishedTarget(mt.GetSegment(ctx, result.GetSegmentId())) {
+				mlog.Info(ctx, "ignoring stale vector/scalar index sync for non-importing segment",
+					WrapCopySegmentTaskLog(task, mlog.FieldSegmentID(result.GetSegmentId()))...)
+				return nil
+			}
+		}
+
 		err := indexMeta.AddSegmentIndex(ctx, segIndex)
 		if err != nil {
 			mlog.Warn(ctx, "failed to add segment index",
@@ -1053,21 +1132,8 @@ func syncVectorScalarIndexes(ctx context.Context, result *datapb.CopySegmentResu
 					mlog.FieldIndexID(targetIndexID),
 					mlog.Err(err))...)
 
-			// Mark task and job as failed
-			updateErr := copyMeta.UpdateTask(ctx, task.GetTaskId(),
-				UpdateCopyTaskState(datapb.CopySegmentTaskState_CopySegmentTaskFailed),
-				UpdateCopyTaskReason(err.Error()))
-			if updateErr != nil {
-				mlog.Warn(ctx, "failed to update task state to Failed",
-					mlog.FieldTaskID(task.GetTaskId()), mlog.Err(updateErr))
-			}
-
-			updateErr = copyMeta.UpdateJobStateAndReleaseRef(ctx, task.GetJobId(),
-				UpdateCopyJobState(datapb.CopySegmentJobState_CopySegmentJobFailed),
-				UpdateCopyJobReason(err.Error()))
-			if updateErr != nil {
-				mlog.Warn(ctx, "failed to update job state to Failed",
-					mlog.FieldJobID(task.GetJobId()), mlog.Err(updateErr))
+			if copyMeta != nil {
+				failActiveCopyTaskAndJob(ctx, copyMeta, task, err)
 			}
 			return err
 		}
@@ -1081,129 +1147,5 @@ func syncVectorScalarIndexes(ctx context.Context, result *datapb.CopySegmentResu
 				mlog.Int64("sourceIndexID", indexInfo.GetIndexId()),
 				mlog.FieldBuildID(indexInfo.GetBuildId()))...)
 	}
-	return nil
-}
-
-// syncTextIndexes synchronizes text index metadata to segment.
-//
-// Process flow:
-//  1. Update segment with text index logs
-//  2. Log success or mark task/job as failed
-//
-// Parameters:
-//   - ctx: Context for cancellation
-//   - result: Segment copy result from DataNode
-//   - task: Copy segment task
-//   - meta: Metadata manager for updating segment
-//   - copyMeta: For marking task/job as failed on error
-//
-// Returns:
-//   - nil on success
-//   - error on failure (task and job will be marked as failed)
-//
-// Text indexes:
-// - Full-text search indexes for VARCHAR fields
-// - Stored inline with segment metadata (not in indexMeta)
-// - Enables text search queries on restored collection
-func syncTextIndexes(ctx context.Context, result *datapb.CopySegmentResult,
-	task CopySegmentTask, mt *meta.Meta, copyMeta CopySegmentMeta,
-) error {
-	if len(result.GetTextIndexInfos()) == 0 {
-		return nil
-	}
-
-	err := mt.UpdateSegment(result.GetSegmentId(),
-		meta.SetTextIndexLogs(result.GetTextIndexInfos()))
-	if err != nil {
-		mlog.Warn(ctx, "failed to update text index",
-			WrapCopySegmentTaskLog(task,
-				mlog.FieldSegmentID(result.GetSegmentId()),
-				mlog.Err(err))...)
-
-		// Mark task and job as failed
-		updateErr := copyMeta.UpdateTask(ctx, task.GetTaskId(),
-			UpdateCopyTaskState(datapb.CopySegmentTaskState_CopySegmentTaskFailed),
-			UpdateCopyTaskReason(err.Error()))
-		if updateErr != nil {
-			mlog.Warn(ctx, "failed to update task state to Failed",
-				mlog.FieldTaskID(task.GetTaskId()), mlog.Err(updateErr))
-		}
-
-		updateErr = copyMeta.UpdateJobStateAndReleaseRef(ctx, task.GetJobId(),
-			UpdateCopyJobState(datapb.CopySegmentJobState_CopySegmentJobFailed),
-			UpdateCopyJobReason(err.Error()))
-		if updateErr != nil {
-			mlog.Warn(ctx, "failed to update job state to Failed",
-				mlog.FieldJobID(task.GetJobId()), mlog.Err(updateErr))
-		}
-		return err
-	}
-
-	mlog.Info(ctx, "synced text indexes",
-		WrapCopySegmentTaskLog(task,
-			mlog.FieldSegmentID(result.GetSegmentId()),
-			mlog.Int("count", len(result.GetTextIndexInfos())))...)
-	return nil
-}
-
-// syncJSONKeyIndexes synchronizes JSON key index metadata to segment.
-//
-// Process flow:
-//  1. Update segment with JSON key index logs
-//  2. Log success or mark task/job as failed
-//
-// Parameters:
-//   - ctx: Context for cancellation
-//   - result: Segment copy result from DataNode
-//   - task: Copy segment task
-//   - meta: Metadata manager for updating segment
-//   - copyMeta: For marking task/job as failed on error
-//
-// Returns:
-//   - nil on success
-//   - error on failure (task and job will be marked as failed)
-//
-// JSON key indexes:
-// - Indexes on keys within JSON fields
-// - Stored inline with segment metadata (not in indexMeta)
-// - Enables efficient queries on JSON field contents
-func syncJSONKeyIndexes(ctx context.Context, result *datapb.CopySegmentResult,
-	task CopySegmentTask, mt *meta.Meta, copyMeta CopySegmentMeta,
-) error {
-	if len(result.GetJsonKeyIndexInfos()) == 0 {
-		return nil
-	}
-
-	err := mt.UpdateSegment(result.GetSegmentId(),
-		meta.SetJSONKeyIndexLogs(result.GetJsonKeyIndexInfos()))
-	if err != nil {
-		mlog.Warn(ctx, "failed to update json key index",
-			WrapCopySegmentTaskLog(task,
-				mlog.FieldSegmentID(result.GetSegmentId()),
-				mlog.Err(err))...)
-
-		// Mark task and job as failed
-		updateErr := copyMeta.UpdateTask(ctx, task.GetTaskId(),
-			UpdateCopyTaskState(datapb.CopySegmentTaskState_CopySegmentTaskFailed),
-			UpdateCopyTaskReason(err.Error()))
-		if updateErr != nil {
-			mlog.Warn(ctx, "failed to update task state to Failed",
-				mlog.FieldTaskID(task.GetTaskId()), mlog.Err(updateErr))
-		}
-
-		updateErr = copyMeta.UpdateJobStateAndReleaseRef(ctx, task.GetJobId(),
-			UpdateCopyJobState(datapb.CopySegmentJobState_CopySegmentJobFailed),
-			UpdateCopyJobReason(err.Error()))
-		if updateErr != nil {
-			mlog.Warn(ctx, "failed to update job state to Failed",
-				mlog.FieldJobID(task.GetJobId()), mlog.Err(updateErr))
-		}
-		return err
-	}
-
-	mlog.Info(ctx, "synced json key indexes",
-		WrapCopySegmentTaskLog(task,
-			mlog.FieldSegmentID(result.GetSegmentId()),
-			mlog.Int("count", len(result.GetJsonKeyIndexInfos())))...)
 	return nil
 }

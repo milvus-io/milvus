@@ -72,6 +72,7 @@ func newCopySegmentTaskTestMeta(t *testing.T, task *Task) (CopySegmentMeta, *met
 	}
 	copyMeta, err := NewCopySegmentMeta(ctx, catalog, m, nil, nil, nil)
 	assert.NoError(t, err)
+	assert.NoError(t, copyMeta.AddJob(ctx, newTestCopyJob(task.GetJobId(), datapb.CopySegmentJobState_CopySegmentJobExecuting)))
 	assert.NoError(t, copyMeta.AddTask(ctx, task))
 	return copyMeta, m
 }
@@ -82,6 +83,7 @@ func newTestCopySegment(segmentID int64) *meta.SegmentInfo {
 		CollectionID:  100,
 		PartitionID:   10,
 		State:         commonpb.SegmentState_Importing,
+		IsImporting:   true,
 		NumOfRows:     100,
 		InsertChannel: "ch1",
 	})

@@ -2452,6 +2452,12 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 		}
 	}()
 
+	if s.meta != nil && s.meta.IsCollectionRestoring(req.GetCollectionId()) {
+		recordDuration = false
+		mlog.Warn(ctx, "CreateSnapshot rejected: collection has an active restore job", mlog.FieldCollectionID(req.GetCollectionId()))
+		return merr.Status(merr.WrapErrServiceNotReadyMsg("collection %d has an active restore job, snapshot cannot be created until restore completes", req.GetCollectionId())), nil
+	}
+
 	broadcaster, err := broadcast.StartBroadcastWithResourceKeys(ctx,
 		message.NewSharedDBNameResourceKey(dbName),
 		message.NewExclusiveCollectionNameResourceKey(dbName, collectionName),
@@ -2477,6 +2483,12 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 		recordDuration = false
 		mlog.Warn(context.TODO(), "CreateSnapshot: collection not found after lock")
 		return merr.Status(merr.WrapErrCollectionNotFound(req.GetCollectionId())), nil
+	}
+
+	if s.meta != nil && s.meta.IsCollectionRestoring(req.GetCollectionId()) {
+		recordDuration = false
+		mlog.Warn(ctx, "CreateSnapshot rejected after lock: collection has an active restore job", mlog.FieldCollectionID(req.GetCollectionId()))
+		return merr.Status(merr.WrapErrServiceNotReadyMsg("collection %d has an active restore job, snapshot cannot be created until restore completes", req.GetCollectionId())), nil
 	}
 
 	// Double-check after acquiring lock — another goroutine may have created it.

@@ -1051,6 +1051,10 @@ func (gc *GarbageCollector) RecycleDroppedSegments(ctx context.Context, signal <
 		}
 
 		log := mlog.With(mlog.Int64("segmentID", segmentID))
+		if gc.Meta.IsCollectionRestoring(segment.GetCollectionID()) {
+			log.Info(ctx, "skip GC of dropped segment during snapshot restore", mlog.FieldCollectionID(segment.GetCollectionID()))
+			continue
+		}
 		segInsertChannel := segment.GetInsertChannel()
 		if loadedSegments.Contain(segmentID) {
 			log.Info(ctx, "skip GC segment since it is loaded", mlog.Int64("segmentID", segmentID))
