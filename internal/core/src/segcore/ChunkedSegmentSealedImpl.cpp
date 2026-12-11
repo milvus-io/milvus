@@ -8020,8 +8020,12 @@ ChunkedSegmentSealedImpl::PlanDirectInterimIndexes(
     auto& selected = planned.front();
     selected.reserve(fields.size());
     for (const auto field : fields) {
-        if (!layout->has_field(field) ||
-            !IsVectorDataType((*layout)[field].get_data_type())) {
+        const auto& index_meta = layout->index_meta();
+        if (!layout->has_field(field) || !index_meta ||
+            !index_meta->HasField(field) ||
+            !VecIndexConfig::SupportsInterimIndex(
+                (*layout)[field].get_data_type(),
+                index_meta->GetFieldIndexMeta(field))) {
             continue;
         }
         // A retained segment-local interim index binds the column it was
@@ -8121,13 +8125,10 @@ ChunkedSegmentSealedImpl::generate_interim_index(
     StagedStateCommitter* committer) {
     const auto field_id = field_meta.get_id();
     const auto& index_meta = layout->index_meta();
-    if (index_meta == nullptr || !index_meta->HasField(field_id)) {
-        return false;
-    }
+    // Static eligibility was checked by the planner using this target layout.
     // Reopen may be preparing a field absent from the published layout. Its
     // metadata belongs to the target state supplied by the loading operation.
     auto& field_index_meta = index_meta->GetFieldIndexMeta(field_id);
-    auto& index_params = field_index_meta.GetIndexParams();
 
     bool is_sparse =
         field_meta.get_data_type() == DataType::VECTOR_SPARSE_U32_F32;
@@ -8137,25 +8138,8 @@ ChunkedSegmentSealedImpl::generate_interim_index(
                                    .GetEnableGrowingMmap();
 
     auto enable_binlog_index = [&]() {
-        // check milvus config
-        if (!segcore_config_.get_enable_interim_segment_index() ||
-            enable_growing_mmap) {
-            return false;
-        }
-        // check data type
-        if (field_meta.get_data_type() != DataType::VECTOR_FLOAT &&
-            field_meta.get_data_type() != DataType::VECTOR_FLOAT16 &&
-            field_meta.get_data_type() != DataType::VECTOR_BFLOAT16 &&
-            !is_sparse) {
-            return false;
-        }
-        // check index type
-        if (index_params.find(knowhere::meta::INDEX_TYPE) ==
-                index_params.end() ||
-            field_index_meta.IsFlatIndex()) {
-            return false;
-        }
-        return true;
+        return segcore_config_.get_enable_interim_segment_index() &&
+               !enable_growing_mmap;
     };
     if (!enable_binlog_index() ||
         num_rows < VecIndexConfig::GetMinBuildRows(segcore_config_)) {

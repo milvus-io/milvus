@@ -93,6 +93,23 @@ LoadFieldsFor(const SchemaPtr& schema) {
     return std::make_shared<const SealedFieldLayout>(
         schema, LoadScope::FromLegacySchema(*schema));
 }
+// These tests plan real interim builds, so provide collection index definitions
+// independently of the per-segment persisted index artifacts.
+SealedFieldLayoutPtr
+WithInterimIndexDefinitions(const SealedFieldLayoutPtr& fields) {
+    std::map<FieldId, FieldIndexMeta> definitions;
+    for (const auto id : fields->get_field_ids()) {
+        if (IsVectorDataType((*fields)[id].get_data_type())) {
+            definitions.emplace(
+                id,
+                FieldIndexMeta(
+                    id, {{"index_type", "HNSW"}, {"metric_type", "L2"}}, {}));
+        }
+    }
+    return fields->WithIndexMeta(
+        std::make_shared<CollectionIndexMeta>(1024, std::move(definitions)));
+}
+
 std::shared_ptr<const PublishedSegmentState>
 ExistingSnapshot(const SealedFieldLayoutPtr& fields,
                  std::initializer_list<FieldId> raw_fields = {},
@@ -4858,9 +4875,39 @@ TEST(SealedFieldLayoutTest, OrdinaryStructProjectionRespectsLoadScope) {
               (std::vector<FieldId>{FieldId(201), FieldId(202)}));
 }
 
+TEST_F(SegmentLoadInfoTest,
+       InterimPlanRequiresUsableCollectionIndexDefinition) {
+    proto_.clear_manifest_path();
+    proto_.clear_index_infos();
+    const auto original = LoadFieldsFor(schema_);
+    const auto vector = FieldId(101);
+    auto expect_plan = [&](const SealedFieldLayoutPtr& fields, bool expected) {
+        SegmentLoadInfo target(proto_, fields);
+        const auto diff = target.GetLoadDiff(fields);
+        ASSERT_FALSE(diff.binlogs_to_load.empty());
+        EXPECT_EQ(!diff.interim_indexes_to_build.empty(), expected);
+    };
+    expect_plan(original, false);
+    expect_plan(original->WithIndexMeta(empty_index_meta), false);
+    for (const std::string type : {"", "FLAT", "HNSW"}) {
+        SCOPED_TRACE(type);
+        std::map<std::string, std::string> params{{"metric_type", "L2"}};
+        if (!type.empty()) {
+            params.emplace("index_type", type);
+        }
+        std::map<FieldId, FieldIndexMeta> definitions;
+        definitions.emplace(vector,
+                            FieldIndexMeta(vector, std::move(params), {}));
+        auto fields =
+            original->WithIndexMeta(std::make_shared<CollectionIndexMeta>(
+                1024, std::move(definitions)));
+        expect_plan(fields, type == "HNSW");
+    }
+}
+
 TEST_F(SegmentLoadInfoTest, InterimPlanUsesTargetIndexBeforeLoading) {
     proto_.clear_manifest_path();
-    auto fields = LoadFieldsFor(schema_);
+    auto fields = WithInterimIndexDefinitions(LoadFieldsFor(schema_));
     SegmentLoadInfo indexed(proto_, fields);
     auto with_index = indexed.GetLoadDiff(fields);
     ASSERT_TRUE(with_index.indexes_to_load.contains(FieldId(101)));
@@ -4881,7 +4928,7 @@ TEST_F(SegmentLoadInfoTest, InterimPlanUsesTargetIndexBeforeLoading) {
 
 TEST_F(SegmentLoadInfoTest, InterimPlanExcludesRetainedAndReplacedIndexes) {
     proto_.clear_manifest_path();
-    auto fields = LoadFieldsFor(schema_);
+    auto fields = WithInterimIndexDefinitions(LoadFieldsFor(schema_));
     SegmentLoadInfo current(proto_, fields);
     proto_.mutable_binlog_paths(0)->mutable_binlogs(0)->set_log_path(
         "/path/to/new_binlog");
@@ -4910,7 +4957,7 @@ TEST_F(SegmentLoadInfoTest, InterimPlanDeduplicatesRawReloadActions) {
     proto_.clear_manifest_path();
     proto_.mutable_index_infos(0)->mutable_index_params(0)->set_value(
         knowhere::IndexEnum::INDEX_FAISS_IVFFLAT);
-    auto fields = LoadFieldsFor(schema_);
+    auto fields = WithInterimIndexDefinitions(LoadFieldsFor(schema_));
     SegmentLoadInfo current(proto_, fields);
     proto_.clear_index_infos();
     proto_.mutable_binlog_paths(0)->mutable_binlogs(0)->set_log_path(
@@ -4935,7 +4982,7 @@ TEST_F(SegmentLoadInfoTest, InterimPlanDeduplicatesRawReloadActions) {
 TEST_F(SegmentLoadInfoTest, InterimPlanRebuildsRetainedIndexOnlyOnReplace) {
     proto_.clear_manifest_path();
     proto_.clear_index_infos();
-    auto fields = LoadFieldsFor(schema_);
+    auto fields = WithInterimIndexDefinitions(LoadFieldsFor(schema_));
     SegmentLoadInfo current(proto_, fields);
     const auto snapshot = ExistingSnapshot(fields, {}, {FieldId(101)});
     // Unchanged binlogs keep the retained interim index; no rebuild planned.
@@ -4954,7 +5001,7 @@ TEST_F(SegmentLoadInfoTest, InterimPlanRebuildsRetainedIndexOnlyOnReplace) {
 }
 
 TEST_F(SegmentLoadInfoTest, InterimPlanKeepsCompactedManifestIndexIdentity) {
-    auto fields = LoadFieldsFor(schema_);
+    auto fields = WithInterimIndexDefinitions(LoadFieldsFor(schema_));
     auto groups = MakeExternalColumnGroups({{{"101"}, {"old.parquet"}}});
     SegmentLoadInfo current(proto_, fields);
     current.SetColumnGroupsForTesting(groups);
@@ -4974,7 +5021,7 @@ TEST_F(SegmentLoadInfoTest, InterimPlanKeepsCompactedManifestIndexIdentity) {
 TEST_F(SegmentLoadInfoTest, InterimPlanRetainsUnchangedExternalRawFields) {
     schema_->set_external_source("s3://external-bucket/table");
     proto_.clear_index_infos();
-    auto fields = LoadFieldsFor(schema_);
+    auto fields = WithInterimIndexDefinitions(LoadFieldsFor(schema_));
     SegmentLoadInfo initial(proto_, fields);
     auto groups = MakeExternalColumnGroups({{{"101"}, {"vec.parquet"}}});
     initial.SetColumnGroupsForTesting(groups);
@@ -5180,16 +5227,19 @@ TEST_F(SegmentLoadInfoTest, InterimPlanPreservesGroupBuildConcurrency) {
     proto_.clear_index_infos();
     const auto groups = MakeExternalColumnGroups(
         {{{"101", std::to_string(other_vec.get())}, {"vectors.parquet"}}});
-    const auto eager = std::make_shared<const SealedFieldLayout>(
-        schema_,
-        LoadScope({vec.get(), other_vec.get()}, {vec.get(), other_vec.get()}));
+    const auto eager =
+        WithInterimIndexDefinitions(std::make_shared<const SealedFieldLayout>(
+            schema_,
+            LoadScope({vec.get(), other_vec.get()},
+                      {vec.get(), other_vec.get()})));
     SegmentLoadInfo together(proto_, eager);
     together.SetColumnGroupsForTesting(groups);
     EXPECT_EQ(together.GetLoadDiff(eager).interim_indexes_to_build,
               (std::vector<std::vector<FieldId>>{{vec, other_vec}}));
 
-    const auto mixed = std::make_shared<const SealedFieldLayout>(
-        schema_, LoadScope({vec.get(), other_vec.get()}, {vec.get()}));
+    const auto mixed =
+        WithInterimIndexDefinitions(std::make_shared<const SealedFieldLayout>(
+            schema_, LoadScope({vec.get(), other_vec.get()}, {vec.get()})));
     SegmentLoadInfo separate(proto_, mixed);
     separate.SetColumnGroupsForTesting(groups);
     const auto split_plan = separate.GetLoadDiff(mixed);
@@ -5225,8 +5275,9 @@ TEST_F(SegmentLoadInfoTest, ExternalInterimGroupsFollowVectorIndexWarmup) {
         warmup->set_value(policy);
         auto schema = Schema::ParseFrom(schema_proto);
         schema->set_external_source("s3://bucket/table");
-        const auto fields = std::make_shared<const SealedFieldLayout>(
-            schema, LoadScope({101, 111}, {101, 111}));
+        const auto fields = WithInterimIndexDefinitions(
+            std::make_shared<const SealedFieldLayout>(
+                schema, LoadScope({101, 111}, {101, 111})));
         SegmentLoadInfo info(proto_, fields);
         info.SetColumnGroupsForTesting(groups);
         const auto plan = info.GetLoadDiff(fields);
@@ -5240,8 +5291,9 @@ TEST_F(SegmentLoadInfoTest, ExternalInterimGroupsFollowVectorIndexWarmup) {
                 EXPECT_EQ(group.size(), 1);
             }
         }
-        const auto mixed = std::make_shared<const SealedFieldLayout>(
-            schema, LoadScope({101, 111}, {101}));
+        const auto mixed = WithInterimIndexDefinitions(
+            std::make_shared<const SealedFieldLayout>(
+                schema, LoadScope({101, 111}, {101})));
         SegmentLoadInfo separate(proto_, mixed);
         separate.SetColumnGroupsForTesting(groups);
         const auto split_plan = separate.GetLoadDiff(mixed);

@@ -24,6 +24,18 @@
 #include "segcore/SegcoreConfig.h"
 
 namespace milvus::segcore {
+bool
+VecIndexConfig::SupportsInterimIndex(DataType type,
+                                     const FieldIndexMeta& index_meta) {
+    const bool supported = type == DataType::VECTOR_FLOAT ||
+                           type == DataType::VECTOR_FLOAT16 ||
+                           type == DataType::VECTOR_BFLOAT16 ||
+                           type == DataType::VECTOR_SPARSE_U32_F32;
+    return supported &&
+           index_meta.GetIndexParams().contains(knowhere::meta::INDEX_TYPE) &&
+           !index_meta.IsFlatIndex();
+}
+
 VecIndexConfig::VecIndexConfig(const int64_t max_index_row_cout,
                                const FieldIndexMeta& index_meta_,
                                const SegcoreConfig& config,

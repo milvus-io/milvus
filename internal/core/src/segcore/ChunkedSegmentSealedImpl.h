@@ -2894,8 +2894,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                              milvus::OpContext* op_ctx = nullptr) {
         auto current = CapturePublishedState();
         auto layout = current->fields;
-        if (!layout->has_field(field_id) ||
-            RuntimeVectorIndexReady(current->runtime.get(), field_id)) {
+        if (RuntimeVectorIndexReady(current->runtime.get(), field_id) ||
+            PlanDirectInterimIndexes(*current, layout, {field_id}).empty()) {
             return false;
         }
         return generate_interim_index((*layout)[field_id],
