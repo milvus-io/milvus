@@ -383,13 +383,13 @@ func (c *Client) Flush(ctx context.Context, option FlushOption, callOptions ...g
 		// fabricating a flush guarantee for data that was never flushed. Fail
 		// fast instead of silently degrading the wait.
 		if _, ok := resp.GetCollSegIDs()[collectionName]; !ok {
-			return merr.WrapErrServiceInternal("flush response missing segment IDs entry for collection %s", collectionName)
+			return merr.WrapErrServiceInternalMsg("flush response missing segment IDs entry for collection %s", collectionName)
 		}
 		if _, ok := resp.GetFlushCollSegIDs()[collectionName]; !ok {
-			return merr.WrapErrServiceInternal("flush response missing flushed segment IDs entry for collection %s", collectionName)
+			return merr.WrapErrServiceInternalMsg("flush response missing flushed segment IDs entry for collection %s", collectionName)
 		}
 		if _, ok := resp.GetCollFlushTs()[collectionName]; !ok {
-			return merr.WrapErrServiceInternal("flush response missing flush timestamp entry for collection %s", collectionName)
+			return merr.WrapErrServiceInternalMsg("flush response missing flush timestamp entry for collection %s", collectionName)
 		}
 
 		task = &FlushTask{

@@ -312,6 +312,12 @@ func WrapErrServiceInternal(reason string, messages ...string) error {
 	return cloneWithMessage(ErrServiceInternal, message)
 }
 
+// WrapErrServiceInternalMsg formats the reason with fmt.Sprintf, unlike
+// WrapErrServiceInternal which appends the reason verbatim.
+func WrapErrServiceInternalMsg(format string, args ...any) error {
+	return cloneWithMessage(ErrServiceInternal, fmt.Sprintf(ErrServiceInternal.message+": "+format, args...))
+}
+
 func WrapErrServiceUnimplemented(reason string, messages ...string) error {
 	return withDetails(ErrServiceUnimplemented, "reason", reason, messages...)
 }
