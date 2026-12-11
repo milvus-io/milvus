@@ -30,6 +30,11 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
+func TestMain(m *testing.M) {
+	setupMilvus()
+	os.Exit(m.Run())
+}
+
 // runWith runs the CLI with c's dependencies, capturing its output and using
 // the default rule engine when c has none.
 func runWith(c *cli, args ...string) (string, string, error) {

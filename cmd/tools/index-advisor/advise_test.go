@@ -293,21 +293,21 @@ func TestAdviseRESTQueryString(t *testing.T) {
 	assert.Equal(t, map[string]int{"/v2/vectordb/entities/query": 1}, rep.Fingerprints[0].Methods)
 }
 
-// An index with json_cast_type JSON serves the paths beneath it: a filtered
-// path is reviewed against it, and the index is not reported as unused.
-func TestAdviseJSONCastIndex(t *testing.T) {
-	jsonIndex := indexSnapshot{IndexName: "meta_all", FieldName: "meta", IndexType: indexInverted, Params: map[string]any{"json_cast_type": "json"}}
+// A JSON flat index (json_cast_type JSON) serves no filter in Milvus 3.0: a
+// filtered path beneath it gets its own candidates, and the index is reviewed
+// on its own column with a note.
+func TestAdviseJSONFlatIndex(t *testing.T) {
+	flat := indexSnapshot{IndexName: "meta_all", FieldName: "meta", IndexType: indexInverted, Params: map[string]any{"json_cast_type": "json"}}
 	rep := adviseRecords(nil, []accessRecord{queryRecord("Query", "Successful", "t", `meta["brand"] == "x"`, time.Millisecond)},
-		skipCounts{}, adviseTestMeta(t, map[string][]indexSnapshot{"meta": {jsonIndex}}), nil, defaultRuleEngine())
-	require.Len(t, rep.Recommendations, 1, "the indexed field is not reported separately")
-	brand := rep.Recommendations[0]
-	assert.Equal(t, `meta["brand"]`, brand.Column)
-	assert.Equal(t, actionReviewExisting, brand.Action)
-	assert.Equal(t, []existingIndex{{IndexName: "meta_all", IndexType: indexInverted}}, brand.ExistingIndexes)
-	assert.Equal(t, []string{indexAuto}, candidateTypes(brand), "a VARCHAR-cast candidate is compared with the JSON-cast index")
+		skipCounts{}, adviseTestMeta(t, map[string][]indexSnapshot{"meta": {flat}}), nil, defaultRuleEngine())
+	brand := recFor(t, rep, `meta["brand"]`)
+	assert.Equal(t, actionValidate, brand.Action)
+	assert.Empty(t, brand.ExistingIndexes)
+	assert.Equal(t, []string{indexAuto}, candidateTypes(brand))
 
-	rep = adviseRecords(nil, nil, skipCounts{}, adviseTestMeta(t, map[string][]indexSnapshot{"meta": {jsonIndex}}), nil, defaultRuleEngine())
-	assert.Equal(t, "meta", recFor(t, rep, "meta").Column, "with no filtered path beneath it, the index is reviewed on its own")
+	meta := recFor(t, rep, "meta")
+	assert.Equal(t, actionReviewExisting, meta.Action)
+	assert.Contains(t, meta.Notes, "Index meta_all has json_cast_type JSON: Milvus 3.0 retired physical JSON flat indexes and keeps only its definition, so no filter uses it.")
 }
 
 // advise groups each request's predicates by column and gives every column its

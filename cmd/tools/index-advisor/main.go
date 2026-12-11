@@ -30,7 +30,9 @@ import (
 
 	"github.com/cockroachdb/errors"
 
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 const usage = `Usage:
@@ -40,11 +42,26 @@ See README.md for the input formats.
 `
 
 func main() {
+	setupMilvus()
 	c := &cli{stdout: os.Stdout, stderr: os.Stderr, engine: defaultRuleEngine()}
 	if err := c.run(os.Args[1:]); err != nil {
 		fmt.Fprintf(os.Stderr, "index-advisor: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+// setupMilvus prepares the Milvus packages the tool uses for an offline run.
+// Their logs go to stderr, errors only, so that stdout carries only the
+// advice. The parameter table, which the expression parser reads its cache
+// settings from, gets defaults only: the default initialization would read
+// milvus.yaml, connect to its etcd and create the local storage path.
+func setupMilvus() {
+	if lg, props, err := mlog.InitLoggerWithWriteSyncer(&mlog.Config{Level: "error"}, os.Stderr, mlog.AddCallerSkip(1)); err == nil {
+		mlog.ReplaceGlobals(lg, props)
+	}
+	bt := paramtable.NewBaseTable(paramtable.Files(nil), paramtable.SkipRemote(true), paramtable.SkipEnv(true))
+	_ = bt.Save("localStorage.path", os.TempDir())
+	paramtable.InitWithBaseTable(bt)
 }
 
 // cli holds what a command depends on. main wires the real dependencies;

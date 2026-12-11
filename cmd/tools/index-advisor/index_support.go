@@ -238,3 +238,17 @@ var unservedOps = map[opClass]string{
 	opTextMatch:    "text_match, which uses the field's analyzer and match index (enable_match), not a scalar index",
 	opOther:        "filters this tool does not classify",
 }
+
+// autoIndexSkippedOps are the op classes AUTOINDEX is not counted as serving.
+// The index it builds is INVERTED in a segment with at least
+// bitmap_cardinality_limit distinct values when HYBRID's high-cardinality type
+// is INVERTED (dataCoord.index.hybridIndex.highCardinalityIndexType), and in
+// every segment when a JSON path index is downgraded to INVERTED
+// (jsonPathVersionGated). INVERTED leaves these filters to the raw data (InvertedIndexReader::ShouldUseForOpImpl in
+// internal/core/src/index/scalar/inverted/InvertedIndexReader.cpp).
+var autoIndexSkippedOps = []opClass{opLikeInfix, opLikeSuffix, opRegex}
+
+// pkLookupOps are the op classes segcore serves on the primary key through its
+// built-in primary-key lookup, before it considers a scalar index (the PkIndex
+// execution path in internal/core/src/exec/expression).
+var pkLookupOps = []opClass{opEq, opNe, opRange, opIn}

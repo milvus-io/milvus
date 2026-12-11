@@ -18,11 +18,8 @@ package main
 
 import (
 	"os"
-	"slices"
 	"sort"
 	"strings"
-
-	"github.com/samber/lo"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -106,37 +103,18 @@ func (c *collectionInfo) addIndex(col column, idx indexSnapshot) {
 	c.indexedColumns[col.String()] = col
 }
 
-// indexesOn returns the existing indexes that serve col, sorted by name: those
-// on col itself and, for a JSON path, those with json_cast_type JSON on a path
-// above it.
+// indexesOn returns the existing indexes on col, sorted by name.
 func (c *collectionInfo) indexesOn(col column) []indexSnapshot {
-	out := append([]indexSnapshot(nil), c.indexes[col.String()]...)
-	for key, indexed := range c.indexedColumns {
-		if key != col.String() && coversPath(indexed, col) {
-			out = append(out, lo.Filter(c.indexes[key], func(idx indexSnapshot, _ int) bool { return isJSONCast(idx) })...)
-		}
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].IndexName < out[j].IndexName })
-	return out
+	return c.indexes[col.String()]
 }
 
-// isJSONCast reports whether idx was created with json_cast_type JSON, which
-// Milvus uses for every path beneath the indexed one.
-func isJSONCast(idx indexSnapshot) bool {
+// isJSONFlat reports whether idx was created with json_cast_type JSON, a JSON
+// flat index. Milvus 3.0 keeps its definition but builds no physical index
+// for it, so no filter uses it
+// (docs/design-docs/design_docs/20261104-json-flat-index-deprecation.md).
+func isJSONFlat(idx indexSnapshot) bool {
 	cast, _ := idx.Params[common.JSONCastTypeKey].(string)
 	return strings.EqualFold(strings.TrimSpace(cast), "JSON")
-}
-
-// coversPath reports whether path lies beneath prefix in the same JSON field
-// with no array position in between, which is where Milvus uses an index with
-// json_cast_type JSON on prefix (IsPathPrefix and RelativePathContainsInteger
-// in internal/core/src/exec/expression/IndexPathSelection.h).
-func coversPath(prefix, path column) bool {
-	if prefix.field != path.field || !typeutil.IsJSONType(prefix.dataType) || len(prefix.jsonPath) >= len(path.jsonPath) ||
-		!slices.Equal(prefix.jsonPath, path.jsonPath[:len(prefix.jsonPath)]) {
-		return false
-	}
-	return !lo.ContainsBy(path.jsonPath[len(prefix.jsonPath):], isArrayPosition)
 }
 
 // snapshotSet holds the loaded collections, reachable by name and by alias.

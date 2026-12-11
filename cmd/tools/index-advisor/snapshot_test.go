@@ -153,16 +153,6 @@ func TestParseSnapshotErrors(t *testing.T) {
 	assert.ErrorContains(t, err, "listed twice")
 }
 
-func TestIndexesOnJSONCast(t *testing.T) {
-	info := newCollectionInfo("default", "t", testSchemaHelper(t))
-	info.addIndex(mustColumn(t, info, `meta["a"]`), indexSnapshot{IndexName: "a_json", IndexType: indexInverted, Params: map[string]any{"json_cast_type": " JSON "}})
-	info.addIndex(mustColumn(t, info, `meta["a"]`), indexSnapshot{IndexName: "a_str", IndexType: indexInverted, Params: map[string]any{"json_cast_type": "VARCHAR"}})
-	assert.Equal(t, []string{"a_json:INVERTED", "a_str:INVERTED"}, indexNames(info.indexesOn(mustColumn(t, info, `meta["a"]`))))
-	assert.Equal(t, []string{"a_json:INVERTED"}, indexNames(info.indexesOn(mustColumn(t, info, `meta["a"]["b"]`))), "only the JSON cast serves paths beneath")
-	assert.Empty(t, info.indexesOn(mustColumn(t, info, `meta["a"][0]`)), "not across an array position")
-	assert.Empty(t, info.indexesOn(mustColumn(t, info, `meta["ab"]`)))
-}
-
 // An alias reaches its collection, which is listed once.
 func TestParseSnapshotAliases(t *testing.T) {
 	m, _, err := parseSnapshot([]byte(`{"format_version": 1, "collections": [{"db": "shop", "name": "orders_v2", "aliases": ["orders"],

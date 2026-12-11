@@ -43,6 +43,7 @@ const (
 var analyzedMethods = map[string]bool{
 	"Query": true, "Search": true,
 	"/query": true, "/search": true,
+	"/v1/vector/query": true, "/v1/vector/search": true,
 	"/v2/vectordb/entities/query": true, "/v2/vectordb/entities/search": true,
 }
 
@@ -87,8 +88,8 @@ type fieldWorkload struct {
 	opRequests     map[opClass]int // requests per op class
 	opSets         map[string]int  // sorted op classes of one request -> requests
 	valueKinds     map[string]bool
-	minLiteral     int  // shortest known fixed part of a LIKE filter; -1 when none seen
-	unknownLiteral bool // a LIKE operand was a template variable, or a regex was used
+	minLiteral     int  // shortest known fixed part of a LIKE filter NGRAM targets; -1 when none seen
+	unknownLiteral bool // the operand of such a LIKE filter was a template variable
 	fingerprints   map[string]int
 	costs          []time.Duration
 }
@@ -183,15 +184,13 @@ func (w *fieldWorkload) add(preds []predicate, fingerprint string, cost time.Dur
 		if p.valueKind != "" {
 			w.valueKinds[p.valueKind] = true
 		}
-		switch p.op {
-		case opLikePrefix, opLikeSuffix, opLikeInfix, opLikePattern:
-			if p.literalLen == literalLenUnknown {
-				w.unknownLiteral = true
-			} else if w.minLiteral < 0 || p.literalLen < w.minLiteral {
-				w.minLiteral = p.literalLen
-			}
-		case opRegex:
-			w.unknownLiteral = true // literal substrings of a regex are not extracted
+		if !lo.Contains(ngramOps, p.op) {
+			continue
+		}
+		if p.literalLen == literalLenUnknown {
+			w.unknownLiteral = true
+		} else if w.minLiteral < 0 || p.literalLen < w.minLiteral {
+			w.minLiteral = p.literalLen
 		}
 	}
 	names := make([]string, 0, len(ops))

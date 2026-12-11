@@ -30,7 +30,7 @@ const reportFormatVersion = 1
 var fixedNotes = []string{
 	"Advisory only: this tool never creates, alters or drops an index.",
 	"Candidates are for validation, not changes to apply: no speedup is promised. Keep an index only if its validation plan shows a measured improvement.",
-	"AUTOINDEX is the baseline candidate wherever Milvus accepts it; a specific index type is listed only with evidence from the access log or --field-stats.",
+	"AUTOINDEX is the baseline candidate wherever Milvus accepts it and it serves an observed filter; a specific index type is listed only with evidence from the access log or --field-stats.",
 	"Existing indexes are listed from the snapshot; this report does not show whether any query used them.",
 	`Statistics shown as "unknown" were not provided with --field-stats; alternatives that need them are not evaluated.`,
 	"Fingerprints replace every literal with ?; raw expressions, user names, client addresses and trace IDs are not reported.",

@@ -23,6 +23,8 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/samber/lo"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
@@ -119,6 +121,19 @@ func (w *exprWalker) add(p predicate) {
 	}
 }
 
+// addKinds records one predicate on col for each distinct kind among the
+// literals, so that each literal's type counts toward the json_cast_type; a
+// single predicate with no kind when every literal is a template variable.
+func (w *exprWalker) addKinds(col column, op opClass, kinds ...string) {
+	kinds = lo.Uniq(lo.Compact(kinds))
+	if len(kinds) == 0 {
+		kinds = []string{""}
+	}
+	for _, k := range kinds {
+		w.add(predicate{column: col, op: op, valueKind: k})
+	}
+}
+
 // walk records the predicates under e and returns e's fingerprint.
 func (w *exprWalker) walk(e *planpb.Expr) string {
 	switch x := e.GetExpr().(type) {
@@ -167,7 +182,7 @@ func (w *exprWalker) walk(e *planpb.Expr) string {
 	case *planpb.Expr_BinaryRangeExpr:
 		r := x.BinaryRangeExpr
 		col := w.column(r.GetColumnInfo())
-		w.add(predicate{column: col, op: opRange, valueKind: valueKind(r.GetLowerValue(), r.GetLowerTemplateVariableName())})
+		w.addKinds(col, opRange, valueKind(r.GetLowerValue(), r.GetLowerTemplateVariableName()), valueKind(r.GetUpperValue(), r.GetUpperTemplateVariableName()))
 		lower, upper := "<", "<"
 		if r.GetLowerInclusive() {
 			lower = "<="
@@ -180,11 +195,7 @@ func (w *exprWalker) walk(e *planpb.Expr) string {
 	case *planpb.Expr_TermExpr:
 		t := x.TermExpr
 		col := w.column(t.GetColumnInfo())
-		kind := ""
-		if len(t.GetValues()) > 0 {
-			kind = valueKind(t.GetValues()[0], "")
-		}
-		w.add(predicate{column: col, op: opIn, valueKind: kind})
+		w.addKinds(col, opIn, lo.Map(t.GetValues(), func(v *planpb.GenericValue, _ int) string { return valueKind(v, "") })...)
 		return col.String() + " in [?]"
 
 	case *planpb.Expr_JsonContainsExpr:

@@ -68,7 +68,7 @@ func TestDefaultEngine(t *testing.T) {
 
 	adv := e.evaluate(testField(t, "id", "id in [1]"))
 	assert.Equal(t, actionNoAction, adv.action)
-	assert.Equal(t, []string{"Primary key: Milvus serves ==, IN and range filters on it through its built-in primary-key lookup, and this tool proposes no index for it."}, adv.notes)
+	assert.Equal(t, []string{"Primary key: Milvus serves ==, !=, IN and range filters on it through its built-in primary-key lookup, and this tool proposes no index for it."}, adv.notes)
 
 	adv = e.evaluate(testField(t, `dyn["a"]`, `dyn["a"] == 1`))
 	assert.Equal(t, actionValidate, adv.action, "a nested dynamic-field path gets candidates")

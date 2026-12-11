@@ -87,6 +87,11 @@ func TestAnalyzeExpr(t *testing.T) {
 		{"price > 1\nand price < 10", "price < ? and price > ?", []string{"price range int"}},
 		{"100 <= price < 200", "? <= price < ?", []string{"price range int"}},
 		{"price > {p}", "price > ?", []string{"price range"}},
+		// Each literal's type counts, so a template bound or a mixed list
+		// still shows the concrete types.
+		{`{lo} < meta["p"] < 100`, `? < meta["p"] < ?`, []string{`meta["p"] range int`}},
+		{`1 < meta["p"] < 2.5`, `? < meta["p"] < ?`, []string{`meta["p"] range float`, `meta["p"] range int`}},
+		{`meta["k"] in [1, "a"]`, `meta["k"] in [?]`, []string{`meta["k"] in int`, `meta["k"] in string`}},
 		{`city == "SF"`, "city == ?", []string{"city eq string"}},
 		{`city != "SF"`, "city != ?", []string{"city ne string"}},
 		{`city in ["SF", "LA"]`, "city in [?]", []string{"city in string"}},

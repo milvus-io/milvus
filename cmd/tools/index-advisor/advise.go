@@ -59,9 +59,7 @@ func advise(logFiles []string, w *workload, stats *statsSet, engine *ruleEngine)
 
 // fieldContexts returns a context for every column the rules evaluate: each
 // filtered column, indexed or not, and each indexed scalar column that no
-// analyzed request filters on, so an existing index is never taken as used. An
-// index with json_cast_type JSON that serves a filtered path beneath it is
-// reviewed with that path instead.
+// analyzed request filters on, so an existing index is never taken as used.
 func fieldContexts(w *workload, stats *statsSet) []*fieldContext {
 	var out []*fieldContext
 	for _, f := range w.fields {
@@ -70,20 +68,13 @@ func fieldContexts(w *workload, stats *statsSet) []*fieldContext {
 	for _, info := range w.snap.collections {
 		for key, col := range info.indexedColumns {
 			_, filtered := w.fields[collectionKey(info.db, info.name)+"|"+key]
-			if filtered || typeutil.IsVectorType(col.dataType) || servesFilteredPath(w, info, col) {
+			if filtered || typeutil.IsVectorType(col.dataType) {
 				continue
 			}
 			out = append(out, newFieldContext(info, col, newFieldWorkload(), stats))
 		}
 	}
 	return out
-}
-
-// servesFilteredPath reports whether an index on col with json_cast_type JSON
-// serves a filtered path beneath col.
-func servesFilteredPath(w *workload, info *collectionInfo, col column) bool {
-	return lo.SomeBy(info.indexes[col.String()], isJSONCast) &&
-		lo.SomeBy(lo.Values(w.fields), func(f *filteredField) bool { return f.info == info && coversPath(col, f.col) })
 }
 
 func newFieldContext(info *collectionInfo, col column, wl *fieldWorkload, stats *statsSet) *fieldContext {

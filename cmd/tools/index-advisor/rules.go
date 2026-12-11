@@ -28,16 +28,33 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 )
 
-// primaryKeyRule stops at the primary key, whose ==, IN and range filters
-// segcore serves with its built-in primary-key lookup.
+// primaryKeyRule notes that segcore serves ==, !=, IN and range filters on the
+// primary key with its built-in primary-key lookup, and stops when the
+// primary key has no other filter.
 type primaryKeyRule struct{}
 
 func (primaryKeyRule) apply(fc *fieldContext, adv *advice) verdict {
 	if !fc.col.isPrimaryKey {
 		return proceed
 	}
-	adv.note("Primary key: Milvus serves ==, IN and range filters on it through its built-in primary-key lookup, and this tool proposes no index for it.")
+	const lookup = "Primary key: Milvus serves ==, !=, IN and range filters on it through its built-in primary-key lookup"
+	if len(fc.indexOps()) > 0 {
+		adv.note(lookup + ", so candidates here serve only its other filters.")
+		return proceed
+	}
+	adv.note(lookup + ", and this tool proposes no index for it.")
 	return stop
+}
+
+// jsonFlatIndexRule notes each existing JSON flat index on the column, which
+// Milvus 3.0 keeps only as a definition (isJSONFlat).
+type jsonFlatIndexRule struct{}
+
+func (jsonFlatIndexRule) apply(fc *fieldContext, adv *advice) verdict {
+	for _, idx := range lo.Filter(fc.existing, func(idx indexSnapshot, _ int) bool { return isJSONFlat(idx) }) {
+		adv.note(fmt.Sprintf("Index %s has json_cast_type JSON: Milvus 3.0 retired physical JSON flat indexes and keeps only its definition, so no filter uses it.", idx.IndexName))
+	}
+	return proceed
 }
 
 // unfilteredColumnRule stops at an indexed column that no analyzed request
@@ -82,8 +99,8 @@ func (indexableOperatorRule) apply(fc *fieldContext, adv *advice) verdict {
 }
 
 // baselineAutoIndexRule proposes AUTOINDEX, which lets Milvus choose the index
-// type, for every column a scalar index can serve, and notes the columns on
-// which Milvus does not accept it.
+// type, for every column with a filter it serves, and notes the columns on
+// which Milvus does not accept it and the filters it is not counted as serving.
 type baselineAutoIndexRule struct{}
 
 func (baselineAutoIndexRule) apply(fc *fieldContext, adv *advice) verdict {
@@ -96,11 +113,20 @@ func (baselineAutoIndexRule) apply(fc *fieldContext, adv *advice) verdict {
 		}
 		return proceed
 	}
+	ops := fc.indexOps()
+	if skipped := lo.Intersect(ops, autoIndexSkippedOps); len(skipped) > 0 {
+		adv.note(fmt.Sprintf("AUTOINDEX is not counted as serving %s: depending on the deployment, the index it builds is INVERTED in a segment with at least bitmap_cardinality_limit (default %d) distinct values, and INVERTED does not serve infix LIKE, suffix LIKE or regex.",
+			strings.Join(lo.Map(skipped, func(op opClass, _ int) string { return string(op) }), ", "), hybridBitmapLimit))
+		ops = lo.Without(ops, autoIndexSkippedOps...)
+	}
+	if len(ops) == 0 {
+		return proceed
+	}
 	builds := fmt.Sprintf("AUTOINDEX lets Milvus pick the index type; with the default scalarAutoIndex.params.build it builds %s for %s", resolved, fc.col.typeName())
 	if fc.kind == kindJSONPath && jsonPathVersionGated(resolved) {
 		builds += fmt.Sprintf(", or INVERTED on a cluster whose scalar index engine version is below %d", common.MinScalarIndexVersionForJsonPathMultiType)
 	}
-	c := newCandidate(fc, indexAuto, roleBaseline, fc.workload.servedOps(), []string{
+	c := newCandidate(fc, indexAuto, roleBaseline, ops, []string{
 		fmt.Sprintf("this column is filtered by %s", plural(fc.workload.requests, "analyzed request")),
 		builds,
 	}, docScalarIndex)
@@ -177,15 +203,18 @@ func (r bitmapRule) apply(fc *fieldContext, adv *advice) verdict {
 	return proceed
 }
 
+// ngramOps are the LIKE filters ngramRule proposes NGRAM for.
+var ngramOps = []opClass{opLikeInfix, opLikeSuffix, opLikePattern}
+
 // ngramRule proposes NGRAM for infix, suffix and pattern LIKE filters when
-// every fixed part of every observed LIKE filter is at least min_gram long, so
-// all of them can use the index.
+// every fixed part of every such filter is at least min_gram long, so all of
+// them can use the index.
 type ngramRule struct{}
 
 func (ngramRule) alternative() alternative {
 	return alternative{
 		indexType: indexNgram,
-		ops:       []opClass{opLikeInfix, opLikeSuffix, opLikePattern},
+		ops:       ngramOps,
 		kinds:     []columnKind{kindString, kindJSONPath},
 		source:    docNgram,
 	}
@@ -199,7 +228,7 @@ func (r ngramRule) apply(fc *fieldContext, adv *advice) verdict {
 	case len(serves) == 0:
 		return proceed
 	case w.unknownLiteral || w.minLiteral < 0:
-		adv.note("NGRAM was not evaluated: some LIKE literal lengths are unknown (template variables or regex).")
+		adv.note("NGRAM was not evaluated: some infix, suffix or pattern LIKE filters use a template variable, so their literal lengths are unknown.")
 		return proceed
 	case w.minLiteral < ngramMinGram:
 		adv.note(fmt.Sprintf("NGRAM was not evaluated: a LIKE filter has a fixed part of %d characters, below min_gram %d, so that filter could not use the index.", w.minLiteral, ngramMinGram))
@@ -207,7 +236,7 @@ func (r ngramRule) apply(fc *fieldContext, adv *advice) verdict {
 	}
 	c := newCandidate(fc, alt.indexType, roleAlternative, serves, []string{
 		fmt.Sprintf("infix, suffix or pattern LIKE, which NGRAM is documented for, is used by %s", plural(w.requestsServing(serves), "request")),
-		fmt.Sprintf("every fixed part of the observed LIKE filters has at least %d characters (shortest: %d)", ngramMinGram, w.minLiteral),
+		fmt.Sprintf("every fixed part of these LIKE filters has at least %d characters (shortest: %d)", ngramMinGram, w.minLiteral),
 	}, alt.source)
 	c.setParam("min_gram", fmt.Sprint(ngramMinGram))
 	c.setParam("max_gram", fmt.Sprint(ngramMaxGram))
@@ -244,15 +273,16 @@ func (r jsonArrayRule) apply(fc *fieldContext, adv *advice) verdict {
 }
 
 // jsonShreddingRule notes, for a JSON path with candidates or existing indexes,
-// that JSON shredding takes precedence: on segments with JSON statistics,
-// Milvus filters the path through them before it considers a JSON path index,
-// unless the path holds an array position (CanUseJsonStatsAtInit in
+// what a filter falls back to without a JSON path index: Milvus prefers a JSON
+// path index that serves the filter, and otherwise filters the path through
+// JSON statistics on segments that have them, unless the path holds an array
+// position (FallbackToJsonStatsIfEligible and CanUseJsonStatsAtInit in
 // internal/core/src/exec/expression/Expr.h).
 type jsonShreddingRule struct{}
 
 func (jsonShreddingRule) apply(fc *fieldContext, adv *advice) verdict {
 	if fc.kind == kindJSONPath && !lo.ContainsBy(fc.col.jsonPath, isArrayPosition) && (len(adv.candidates) > 0 || len(fc.existing) > 0) {
-		adv.note("Where JSON shredding is enabled (common.enabledJSONShredding and common.usingJSONShreddingForQuery), Milvus filters this path through JSON statistics on segments that have them, before it considers a JSON path index; measure with the deployment's settings.")
+		adv.note("Where JSON shredding is enabled (common.enabledJSONShredding and common.usingJSONShreddingForQuery), Milvus uses a JSON path index that serves the filter first, and JSON statistics on segments that have them otherwise. A measurement without the index therefore reflects JSON statistics, not a raw scan. Measure with the deployment's settings.")
 	}
 	return proceed
 }

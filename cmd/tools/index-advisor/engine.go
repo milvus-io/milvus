@@ -39,12 +39,13 @@ type ruleEngine struct {
 }
 
 // defaultRuleEngine returns the rules this tool applies, in priority order:
-// the rules that exclude a column, then the AUTOINDEX baseline, then the
-// evidence-gated alternatives, then the check against existing indexes and
-// the JSON shredding note.
+// the rules that exclude a column or note a retired index, then the AUTOINDEX
+// baseline, then the evidence-gated alternatives, then the check against
+// existing indexes and the JSON shredding note.
 func defaultRuleEngine() *ruleEngine {
 	return &ruleEngine{rules: []rule{
 		primaryKeyRule{},
+		jsonFlatIndexRule{},
 		unfilteredColumnRule{},
 		jsonCastTypeRule{},
 		indexableOperatorRule{},

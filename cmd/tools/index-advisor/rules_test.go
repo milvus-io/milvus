@@ -56,6 +56,28 @@ func TestPrimaryKeyRule(t *testing.T) {
 
 	v, _ = applyRule(primaryKeyRule{}, testField(t, "price", "price > 1"))
 	assert.Equal(t, proceed, v)
+
+	// LIKE on a VARCHAR primary key is not served by the primary-key lookup,
+	// so the chain goes on, and candidates serve only that filter.
+	pk := testField(t, "sku", `sku == "a"`, `sku like "ab%"`, `sku like "%abc%"`)
+	pk.col.isPrimaryKey = true
+	v, adv = applyRule(primaryKeyRule{}, pk)
+	assert.Equal(t, proceed, v)
+	assert.Equal(t, []string{"Primary key: Milvus serves ==, !=, IN and range filters on it through its built-in primary-key lookup, so candidates here serve only its other filters."}, adv.notes)
+	adv = defaultRuleEngine().evaluate(pk)
+	assert.Equal(t, map[string][]string{indexAuto: {"like_prefix"}, indexNgram: {"like_infix"}},
+		lo.SliceToMap(adv.candidates, func(c candidate) (string, []string) { return c.IndexType, c.Serves }))
+}
+
+func TestJSONFlatIndexRule(t *testing.T) {
+	fc := testField(t, `meta["a"]`, `meta["a"] == "x"`)
+	fc.existing = []indexSnapshot{
+		{IndexName: "a_flat", IndexType: indexInverted, Params: map[string]any{"json_cast_type": " json "}},
+		{IndexName: "a_str", IndexType: indexInverted, Params: map[string]any{"json_cast_type": "VARCHAR"}},
+	}
+	v, adv := applyRule(jsonFlatIndexRule{}, fc)
+	assert.Equal(t, proceed, v)
+	assert.Equal(t, []string{"Index a_flat has json_cast_type JSON: Milvus 3.0 retired physical JSON flat indexes and keeps only its definition, so no filter uses it."}, adv.notes)
 }
 
 func TestUnfilteredColumnRule(t *testing.T) {
@@ -73,6 +95,7 @@ func TestJSONCastTypeRule(t *testing.T) {
 		{`meta["k"] == {v}`},
 		{`exists meta["k"]`},
 		{`json_contains(meta["k"], "x")`, `meta["k"] == "x"`},
+		{`meta["k"] in [1, "a"]`},
 	} {
 		v, adv := applyRule(jsonCastTypeRule{}, testField(t, `meta["k"]`, exprs...))
 		assert.Equal(t, stop, v, exprs)
@@ -81,6 +104,7 @@ func TestJSONCastTypeRule(t *testing.T) {
 
 	fc := testField(t, `meta["k"]`, `meta["k"] == 1`, `meta["k"] > 2.5`)
 	assert.Equal(t, "DOUBLE", fc.castType, "ints and floats share DOUBLE")
+	assert.Equal(t, "DOUBLE", testField(t, `meta["k"]`, `{lo} < meta["k"] < 100`).castType, "a template bound leaves the other")
 	v, _ := applyRule(jsonCastTypeRule{}, fc)
 	assert.Equal(t, proceed, v)
 	v, _ = applyRule(jsonCastTypeRule{}, testField(t, "price", "price == {v}"))
@@ -138,6 +162,16 @@ func TestBaselineAutoIndexRule(t *testing.T) {
 		assert.Equal(t, want.FieldName, adv.candidates[0].FieldName, identifier)
 		assert.Equal(t, want.Params, adv.candidates[0].Params, identifier)
 	}
+
+	// AUTOINDEX is not counted as serving infix LIKE, suffix LIKE or regex.
+	_, adv = applyRule(baselineAutoIndexRule{}, testField(t, "sku", `sku == "a"`, `sku like "%ab%"`, `sku =~ "a.*"`))
+	require.Len(t, adv.candidates, 1)
+	assert.Equal(t, []string{"eq"}, adv.candidates[0].Serves)
+	assert.Equal(t, 1, adv.candidates[0].Predicates)
+	assert.Equal(t, []string{"AUTOINDEX is not counted as serving like_infix, regex: depending on the deployment, the index it builds is INVERTED in a segment with at least bitmap_cardinality_limit (default 100) distinct values, and INVERTED does not serve infix LIKE, suffix LIKE or regex."}, adv.notes)
+	_, adv = applyRule(baselineAutoIndexRule{}, testField(t, `meta["s"]`, `meta["s"] like "%ab"`))
+	assert.Empty(t, adv.candidates, "no other filter for AUTOINDEX to serve")
+	assert.Contains(t, adv.notes[0], "not counted as serving like_suffix")
 
 	whole := &fieldContext{col: column{field: "meta", dataType: schemapb.DataType_JSON}, kind: kindOther, workload: newFieldWorkload()}
 	v, adv = applyRule(baselineAutoIndexRule{}, whole)
@@ -269,16 +303,21 @@ func TestNgramRule(t *testing.T) {
 	assert.Equal(t, map[string]string{"min_gram": "2", "max_gram": "3"}, c.Params)
 	assert.Equal(t, []string{"like_infix", "like_suffix"}, c.Serves)
 	assert.Equal(t, 2, c.Predicates, "the prefix LIKE is not served by NGRAM here")
-	assert.Equal(t, "every fixed part of the observed LIKE filters has at least 2 characters (shortest: 2)", c.Evidence[1])
+	assert.Equal(t, "every fixed part of these LIKE filters has at least 2 characters (shortest: 2)", c.Evidence[1])
 
 	_, adv = applyRule(ngramRule{}, testField(t, "sku", `sku like "ab_c%de"`))
 	assert.Empty(t, adv.candidates, "NGRAM needs every fixed part of a pattern to reach min_gram")
 	assert.Contains(t, adv.notes[0], "a fixed part of 1 characters")
 
-	for _, unknown := range []string{"sku like {p}", `sku =~ "a.*"`} {
-		_, adv = applyRule(ngramRule{}, testField(t, "sku", `sku like "%ab%"`, unknown))
-		assert.Empty(t, adv.candidates, unknown)
-		assert.Contains(t, adv.notes[0], "literal lengths are unknown", unknown)
+	_, adv = applyRule(ngramRule{}, testField(t, "sku", `sku like "%ab%"`, "sku like {p}"))
+	assert.Empty(t, adv.candidates)
+	assert.Contains(t, adv.notes[0], "literal lengths are unknown")
+
+	// Only the LIKE filters NGRAM is proposed for decide its evidence.
+	for _, other := range []string{`sku like "a%"`, `sku =~ "a.*"`} {
+		_, adv = applyRule(ngramRule{}, testField(t, "sku", `sku like "%abc%"`, other))
+		require.Len(t, adv.candidates, 1, other)
+		assert.Equal(t, []string{"like_infix"}, adv.candidates[0].Serves, other)
 	}
 
 	_, adv = applyRule(ngramRule{}, testField(t, "sku", `sku like "ab%"`))

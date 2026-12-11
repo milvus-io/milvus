@@ -86,8 +86,10 @@ a misnamed key is read as absent.
 
 The advisor reads logs written with the default formatters of
 `configs/milvus.yaml`. If your deployment changes `proxy.accessLog.formatters`,
-pass its `milvus.yaml` or `user.yaml` with `--milvus-config`. A custom format is
-supported when:
+pass its `milvus.yaml` or `user.yaml` with `--milvus-config`. Do the same with
+that release's `milvus.yaml` for logs from an earlier release whose defaults
+differ, such as 3.0.x, whose records do not end with `[is_cold_search: ...]`.
+A custom format is supported when:
 
 - each record starts with `[$time_now] [ACCESS] `, as in the defaults. The
   rest of the format can be reordered, and placeholders can be added or
@@ -329,17 +331,19 @@ top-level key, with `json_path` written as `$meta["key"]`.
 
 | Candidate | When it is listed |
 |---|---|
-| AUTOINDEX | The baseline for any field on which Milvus accepts it |
+| AUTOINDEX | The baseline for any field on which Milvus accepts it, for the filters it serves. It is not counted as serving infix or suffix `LIKE` or regex, since, depending on the deployment, the index it builds can be INVERTED, which does not serve them |
 | BITMAP | `distinct_count` below 500, on an integer or VARCHAR field, or an array of them, filtered by `==`, `in` or `array_contains` |
-| NGRAM | Infix, suffix or pattern `LIKE`, when every fixed part of every observed `LIKE` filter is at least `min_gram` characters long |
+| NGRAM | Infix, suffix or pattern `LIKE`, when every fixed part of every such filter is at least `min_gram` characters long |
 | INVERTED | `json_contains` on a JSON path that holds an array, with the array `json_cast_type` (`ARRAY_VARCHAR`, `ARRAY_DOUBLE` or `ARRAY_BOOL`) its literals give. AUTOINDEX does not accept array casts |
 
-A field gets no candidate when it is the primary key, when a JSON path is
+A field gets no candidate when it is the primary key filtered only by `==`,
+`!=`, `in` and ranges, which its built-in lookup serves, when a JSON path is
 compared with literals of several types, or when no scalar index serves any
 filter on it, as with field-to-field comparisons, arithmetic, comparisons on
 one array element and `text_match`. An existing index type is not proposed
-again. An existing index with `json_cast_type` `JSON` counts for the paths
-beneath its own. When an alternative cannot be evaluated, for example because
+again. An existing index with `json_cast_type` `JSON` is noted as a JSON flat
+index, which Milvus 3.0 keeps only as a definition. When an alternative cannot
+be evaluated, for example because
 `distinct_count` is unknown, a note says so.
 
 ## Privacy

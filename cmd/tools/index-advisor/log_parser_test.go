@@ -131,7 +131,7 @@ func TestReadRecordsLongExpr(t *testing.T) {
 		values[i] = "1234567"
 	}
 	expr := "id in [" + strings.Join(values, ", ") + "]"
-	line := "[2026/10/15 02:41:30.674 +00:00] [ACCESS] <Unknown: tcp-127.0.0.1:50000> Query [status: Successful] [code: 0] [sdk: Python-3.0.2] [msg: ] [traceID: 1] [timeCost: 1ms] [database: default] [collection: c] [partitions: []] [expr: " + expr + "] [params: {}] [error_type: ]\n"
+	line := "[2026/10/15 02:41:30.674 +00:00] [ACCESS] <Unknown: tcp-127.0.0.1:50000> Query [status: Successful] [code: 0] [sdk: Python-3.0.2] [msg: ] [traceID: 1] [timeCost: 1ms] [database: default] [collection: c] [partitions: []] [expr: " + expr + "] [params: {}] [error_type: ] [is_cold_search: false]\n"
 
 	var records []accessRecord
 	_, err := readRecords(strings.NewReader(line), "in.log", defaultFormatterSet(t), skipCounts{}, appendTo(&records))
@@ -174,7 +174,7 @@ func TestParseTimeCost(t *testing.T) {
 // Milvus logs a RESTful method with its query string and picks the formatter
 // by the path.
 func TestReadRecordsRESTQueryString(t *testing.T) {
-	line := "[2026/10/15 02:41:30.674 +00:00] [ACCESS] <root: 127.0.0.1> /v2/vectordb/entities/query?timeout=5 [status: Successful] [code: 0] [sdk: Restful] [msg: ] [traceID: 1] [timeCost: 1ms] [database: default] [collection: c] [partitions: []] [expr: a > 1] [params: {}] [error_type: ]\n"
+	line := "[2026/10/15 02:41:30.674 +00:00] [ACCESS] <root: 127.0.0.1> /v2/vectordb/entities/query?timeout=5 [status: Successful] [code: 0] [sdk: Restful] [msg: ] [traceID: 1] [timeCost: 1ms] [database: default] [collection: c] [partitions: []] [expr: a > 1] [params: {}] [error_type: ] [is_cold_search: false]\n"
 	var records []accessRecord
 	_, err := readRecords(strings.NewReader(line), "in.log", defaultFormatterSet(t), skipCounts{}, appendTo(&records))
 	require.NoError(t, err)

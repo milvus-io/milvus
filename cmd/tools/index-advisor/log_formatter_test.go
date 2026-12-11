@@ -112,7 +112,7 @@ func TestFormatterSetMatch(t *testing.T) {
 	const prefix = "[2026/10/15 02:41:30.674 +00:00] [ACCESS] <Unknown: tcp-127.0.0.1:50000> "
 	const tail = " [status: Successful] [code: 0] [sdk: Python-3.0.2] [msg: ] [traceID: 1] [timeCost: 1ms]"
 
-	values, ok := set.match(prefix + "Query" + tail + " [database: default] [collection: c] [partitions: []] [expr: a > 1] [params: {}] [error_type: ]")
+	values, ok := set.match(prefix + "Query" + tail + " [database: default] [collection: c] [partitions: []] [expr: a > 1] [params: {}] [error_type: ] [is_cold_search: false]")
 	require.True(t, ok)
 	assert.Equal(t, "a > 1", values[fieldExpr])
 
@@ -138,7 +138,7 @@ func TestFormatterSetAnalysisWarnings(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{
 		`access log formatter "search" has no $method_expr, so its Search requests are not analyzed`,
-		`access log formatter "base" has no $method_expr, so its /search, /v2/vectordb/entities/search requests are not analyzed`,
-		`access log formatter "base" has no $collection_name, so its /search, /v2/vectordb/entities/search requests are not analyzed`,
+		`access log formatter "base" has no $method_expr, so its /search, /v1/vector/search, /v2/vectordb/entities/search requests are not analyzed`,
+		`access log formatter "base" has no $collection_name, so its /search, /v1/vector/search, /v2/vectordb/entities/search requests are not analyzed`,
 	}, set.analysisWarnings(), "search methods the config leaves out fall back to base")
 }

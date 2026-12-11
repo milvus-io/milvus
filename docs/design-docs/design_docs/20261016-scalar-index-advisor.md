@@ -17,7 +17,7 @@ candidate, and a before/after validation plan.
 
 The tool is advisory only. It never creates, alters or drops an index, and the
 report does not promise a speedup. AUTOINDEX is the baseline candidate wherever
-Milvus accepts it. A specific index type is listed only when the access log or
+Milvus accepts it and it serves an observed filter. A specific index type is listed only when the access log or
 the statistics give evidence for it.
 
 ## Motivation
@@ -162,8 +162,9 @@ that `text_match` filters parse. Whether a request succeeded is taken from its
 logged status. Each existing index is resolved with the parser to the column it
 covers, from its `json_path` param when it has one and from its field name
 otherwise. Existing indexes and predicates therefore refer to the same columns.
-An index with `json_cast_type` `JSON` also serves the paths beneath its own,
-except across an array position, as segcore selects it. The access log records
+An index with `json_cast_type` `JSON` is a JSON flat index. Milvus 3.0 keeps
+only its definition and builds no physical index, so it serves no path and is
+reported with a note. The access log records
 the name a request used, so each alias leads to its collection.
 
 Struct array fields cannot be described in the snapshot, so filters on them
@@ -200,8 +201,7 @@ the shortest fixed LIKE part, top fingerprints and latencies.
 
 Contexts are built for every filtered column and for every indexed scalar
 column that no analyzed request filters on, so an index with no observed use
-is reported. An index with `json_cast_type` `JSON` that serves a filtered path
-beneath it is reviewed with that path.
+is reported.
 
 ### Rule engine
 
@@ -220,16 +220,17 @@ out. Every stopping rule adds a note that says why.
 
 | # | Rule | Effect |
 |---|---|---|
-| 1 | `primaryKeyRule` | **Stops** at the primary key, whose `==`, `in` and range filters segcore serves with its built-in primary-key lookup |
-| 2 | `unfilteredColumnRule` | **Stops** at an indexed column that no analyzed request filters on |
-| 3 | `jsonCastTypeRule` | **Stops** at a JSON path whose literals give no single `json_cast_type` |
-| 4 | `indexableOperatorRule` | **Stops** when no single-column scalar index serves any operator on the column, as with field-to-field comparisons, arithmetic, comparisons on one array element and `text_match` |
-| 5 | `baselineAutoIndexRule` | Proposes AUTOINDEX, or notes that Milvus does not accept it on the column |
-| 6 | `bitmapRule` | Proposes BITMAP when its evidence check passes |
-| 7 | `ngramRule` | Proposes NGRAM when its evidence check passes |
-| 8 | `jsonArrayRule` | Proposes INVERTED with an array `json_cast_type` when its evidence check passes |
-| 9 | `existingIndexRule` | Drops candidates the column already has, including AUTOINDEX when it would build the existing type. On a JSON path, an index with another `json_cast_type` does not count |
-| 10 | `jsonShreddingRule` | Notes, on a JSON path with candidates or existing indexes and no array position, that JSON shredding is evaluated before JSON path indexes |
+| 1 | `primaryKeyRule` | Notes that segcore serves `==`, `!=`, `in` and range filters on the primary key with its built-in primary-key lookup. **Stops** when the primary key has no other filter. Otherwise its candidates serve only the other filters |
+| 2 | `jsonFlatIndexRule` | Notes each existing index with `json_cast_type` `JSON`, which Milvus 3.0 keeps only as a definition |
+| 3 | `unfilteredColumnRule` | **Stops** at an indexed column that no analyzed request filters on |
+| 4 | `jsonCastTypeRule` | **Stops** at a JSON path whose literals give no single `json_cast_type` |
+| 5 | `indexableOperatorRule` | **Stops** when no single-column scalar index serves any operator on the column, as with field-to-field comparisons, arithmetic, comparisons on one array element and `text_match` |
+| 6 | `baselineAutoIndexRule` | Proposes AUTOINDEX for the filters it serves, or notes that Milvus does not accept it on the column |
+| 7 | `bitmapRule` | Proposes BITMAP when its evidence check passes |
+| 8 | `ngramRule` | Proposes NGRAM when its evidence check passes |
+| 9 | `jsonArrayRule` | Proposes INVERTED with an array `json_cast_type` when its evidence check passes |
+| 10 | `existingIndexRule` | Drops candidates the column already has, including AUTOINDEX when it would build the existing type. On a JSON path, an index with another `json_cast_type` does not count |
+| 11 | `jsonShreddingRule` | Notes, on a JSON path with candidates or existing indexes and no array position, that Milvus falls back to JSON shredding where no JSON path index serves the filter, so a measurement without the index reflects it |
 
 The action is `review_existing` for any column with an existing index.
 Otherwise it is `validate_candidates` when the column has a candidate, and
@@ -252,7 +253,12 @@ column and which type AUTOINDEX builds under the default
 when the cluster's scalar index engine version is at least 4
 (`common.MinScalarIndexVersionForJsonPathMultiType`), and INVERTED otherwise.
 The snapshot does not carry that version, so the evidence states both
-outcomes.
+outcomes. AUTOINDEX is not counted as serving infix LIKE, suffix LIKE or regex.
+The index it builds is INVERTED in segments with at least
+`bitmap_cardinality_limit` distinct values when HYBRID's high-cardinality type
+is configured so, and in every segment when a JSON path index is built as
+INVERTED. INVERTED does not serve these filters. A column filtered only
+this way gets no AUTOINDEX candidate.
 
 **Alternatives.** A specific index type is proposed only when its evidence
 check passes. The operator alone is never enough.
@@ -260,7 +266,7 @@ check passes. The operator alone is never enough.
 | Alternative | Evidence required | Source |
 |---|---|---|
 | BITMAP | `distinct_count` below 500 on an integer, VARCHAR or array column filtered by `==`, `in` or `array_contains`. The evidence notes that HYBRID already uses a bitmap below `bitmap_cardinality_limit` (default 100), so the two should be compared. Not proposed where AUTOINDEX already builds BITMAP | https://milvus.io/docs/bitmap.md |
-| NGRAM (`min_gram=2`, `max_gram=3`) | Infix, suffix or pattern LIKE on the column, with every fixed part of every observed LIKE filter at least `min_gram` long, which NGRAM requires to serve a pattern | https://milvus.io/docs/ngram.md |
+| NGRAM (`min_gram=2`, `max_gram=3`) | Infix, suffix or pattern LIKE on the column, with every fixed part of every such filter at least `min_gram` long, which NGRAM requires to serve a pattern | https://milvus.io/docs/ngram.md |
 | INVERTED with `ARRAY_VARCHAR`, `ARRAY_DOUBLE` or `ARRAY_BOOL` | `json_contains` on a JSON path that holds an array. A JSON path index serves `json_contains` only with an array `json_cast_type`, and INVERTED is the only index type that accepts one. The cast follows the element type of the literals | https://milvus.io/docs/json-indexing.md |
 
 An alternative the column already has, with the same `json_cast_type` on a
@@ -327,7 +333,9 @@ module dependencies. A breaking change to an input or output format bumps its
 `format_version`. A test keeps the copied default formatters in sync with
 `configs/milvus.yaml`, so a change to the defaults in a future release fails
 the test and the copy is updated. Deployments with custom formatters pass
-their config with `--milvus-config`.
+their config with `--milvus-config`, and so do logs from an earlier release
+whose default formatters differ, such as 3.0.x logs without
+`[is_cold_search: ...]`.
 
 ## Test Plan
 

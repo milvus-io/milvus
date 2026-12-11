@@ -428,10 +428,9 @@
           "role": "baseline",
           "field_name": "sku",
           "serves": [
-            "like_infix",
             "like_prefix"
           ],
-          "predicates": 6,
+          "predicates": 4,
           "evidence": [
             "this column is filtered by 6 analyzed requests",
             "AUTOINDEX lets Milvus pick the index type; with the default scalarAutoIndex.params.build it builds HYBRID for VarChar"
@@ -452,7 +451,7 @@
           "predicates": 2,
           "evidence": [
             "infix, suffix or pattern LIKE, which NGRAM is documented for, is used by 2 requests",
-            "every fixed part of the observed LIKE filters has at least 2 characters (shortest: 3)"
+            "every fixed part of these LIKE filters has at least 2 characters (shortest: 3)"
           ],
           "source": "https://milvus.io/docs/ngram.md"
         }
@@ -462,6 +461,9 @@
         "distinct_count": 4878,
         "null_fraction": "unknown"
       },
+      "notes": [
+        "AUTOINDEX is not counted as serving like_infix: depending on the deployment, the index it builds is INVERTED in a segment with at least bitmap_cardinality_limit (default 100) distinct values, and INVERTED does not serve infix LIKE, suffix LIKE or regex."
+      ],
       "validation_plan": [
         "Before: on a non-production copy of default.products with production-like data, replay `sku like ?%`, `sku like %?%` with representative values and record p50/p95 latency without an index on sku (for reference, the access log shows p50 0.260 ms, p95 1.915 ms over 6 requests).",
         "After (baseline): on a copy with no other index on sku, create index_type AUTOINDEX on field \"sku\"; this tool does not create it. Wait until the index is built, replay the same requests, and record p50/p95 latency, build time, memory and disk use, and insert latency.",
@@ -518,7 +520,7 @@
         "null_fraction": "unknown"
       },
       "notes": [
-        "Where JSON shredding is enabled (common.enabledJSONShredding and common.usingJSONShreddingForQuery), Milvus filters this path through JSON statistics on segments that have them, before it considers a JSON path index; measure with the deployment's settings."
+        "Where JSON shredding is enabled (common.enabledJSONShredding and common.usingJSONShreddingForQuery), Milvus uses a JSON path index that serves the filter first, and JSON statistics on segments that have them otherwise. A measurement without the index therefore reflects JSON statistics, not a raw scan. Measure with the deployment's settings."
       ],
       "validation_plan": [
         "Before: on a non-production copy of default.products with production-like data, replay `meta[\"brand\"] == ?` with representative values and record p50/p95 latency without an index on meta[\"brand\"] (for reference, the access log shows p50 0.496 ms, p95 2.112 ms over 4 requests).",
@@ -640,7 +642,7 @@
         "null_fraction": "unknown"
       },
       "notes": [
-        "Where JSON shredding is enabled (common.enabledJSONShredding and common.usingJSONShreddingForQuery), Milvus filters this path through JSON statistics on segments that have them, before it considers a JSON path index; measure with the deployment's settings."
+        "Where JSON shredding is enabled (common.enabledJSONShredding and common.usingJSONShreddingForQuery), Milvus uses a JSON path index that serves the filter first, and JSON statistics on segments that have them otherwise. A measurement without the index therefore reflects JSON statistics, not a raw scan. Measure with the deployment's settings."
       ],
       "validation_plan": [
         "Before: on a non-production copy of default.products with production-like data, replay `$meta[\"color\"] == ?` with representative values and record p50/p95 latency without an index on $meta[\"color\"] (for reference, the access log shows p50 0.452 ms, p95 1.790 ms over 2 requests).",
@@ -697,7 +699,7 @@
         "null_fraction": "unknown"
       },
       "notes": [
-        "Where JSON shredding is enabled (common.enabledJSONShredding and common.usingJSONShreddingForQuery), Milvus filters this path through JSON statistics on segments that have them, before it considers a JSON path index; measure with the deployment's settings."
+        "Where JSON shredding is enabled (common.enabledJSONShredding and common.usingJSONShreddingForQuery), Milvus uses a JSON path index that serves the filter first, and JSON statistics on segments that have them otherwise. A measurement without the index therefore reflects JSON statistics, not a raw scan. Measure with the deployment's settings."
       ],
       "validation_plan": [
         "Before: on a non-production copy of default.products with production-like data, replay `meta[\"score\"] > ?` with representative values and record p50/p95 latency without an index on meta[\"score\"] (for reference, the access log shows p50 0.455 ms, p95 1.809 ms over 2 requests).",
@@ -937,14 +939,14 @@
         "null_fraction": "unknown"
       },
       "notes": [
-        "Primary key: Milvus serves ==, IN and range filters on it through its built-in primary-key lookup, and this tool proposes no index for it."
+        "Primary key: Milvus serves ==, !=, IN and range filters on it through its built-in primary-key lookup, and this tool proposes no index for it."
       ]
     }
   ],
   "notes": [
     "Advisory only: this tool never creates, alters or drops an index.",
     "Candidates are for validation, not changes to apply: no speedup is promised. Keep an index only if its validation plan shows a measured improvement.",
-    "AUTOINDEX is the baseline candidate wherever Milvus accepts it; a specific index type is listed only with evidence from the access log or --field-stats.",
+    "AUTOINDEX is the baseline candidate wherever Milvus accepts it and it serves an observed filter; a specific index type is listed only with evidence from the access log or --field-stats.",
     "Existing indexes are listed from the snapshot; this report does not show whether any query used them.",
     "Statistics shown as \"unknown\" were not provided with --field-stats; alternatives that need them are not evaluated.",
     "Fingerprints replace every literal with ?; raw expressions, user names, client addresses and trace IDs are not reported."

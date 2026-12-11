@@ -25,6 +25,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/samber/lo"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -94,6 +96,17 @@ type fieldContext struct {
 	workload *fieldWorkload
 	stats    fieldStatistics
 	existing []indexSnapshot // from the snapshot; not evidence that any request used them
+}
+
+// indexOps returns the observed op classes a scalar index on the column can
+// serve, sorted. On the primary key, those served by its built-in lookup are
+// left out.
+func (fc *fieldContext) indexOps() []opClass {
+	ops := fc.workload.servedOps()
+	if fc.col.isPrimaryKey {
+		ops = lo.Without(ops, pkLookupOps...)
+	}
+	return ops
 }
 
 // fieldStatistics are the --field-stats numbers for a column; nil is unknown.
