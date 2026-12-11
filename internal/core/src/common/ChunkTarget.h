@@ -122,6 +122,12 @@ class MmapChunkTarget : public ChunkTarget {
     tell() override;
 
  private:
+    friend class ArrayChunkWriter;
+
+    // Borrows the prepared ARRAY writer, retained by keep_alive().
+    void
+    write_array_payload(const ArrayChunkWriter& writer, size_t size);
+
     void
     CheckWrite(size_t size) const;
 

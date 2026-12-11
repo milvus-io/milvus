@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -290,6 +291,12 @@ class ArrayChunkWriter : public ChunkWriterBase {
                     const std::shared_ptr<ChunkTarget>& target) override;
 
  private:
+    friend class ChunkWritePlan;
+
+    // Copies a range of the prepared payload, relative to its first row.
+    void
+    CopyPayload(size_t offset, std::span<uint8_t> output) const;
+
     const milvus::DataType element_type_;
     // Parsed protobufs cached by calculate_size so write_to_target does not
     // pay a second ScalarFieldProto parse per row.

@@ -18,6 +18,7 @@
 #include <limits>
 #include <type_traits>
 
+#include "common/ChunkWriter.h"
 #include "common/EasyAssert.h"
 #include "folly/coro/Collect.h"
 #include "folly/coro/WithCancellation.h"
@@ -68,6 +69,16 @@ ChunkWritePlan::AppendView(const void* data, size_t size) {
         }
     }
     pieces_.push_back({size_, size, std::span(bytes, size)});
+    size_ += size;
+}
+
+void
+ChunkWritePlan::AppendArrayPayload(const ArrayChunkWriter& writer,
+                                   size_t size) {
+    if (size == 0)
+        return;
+    CheckAppend(size);
+    pieces_.push_back({size_, size, &writer});
     size_ += size;
 }
 
@@ -130,6 +141,9 @@ ChunkWritePlan::CopyTo(size_t offset, void* data, size_t size) const {
                     std::memcpy(out, copied_.data() + source + within, count);
                 } else if constexpr (std::is_same_v<T, std::monostate>) {
                     std::memset(out, 0, count);
+                } else if constexpr (std::is_same_v<T,
+                                                    const ArrayChunkWriter*>) {
+                    source->CopyPayload(within, {out, count});
                 } else {
                     for (size_t i = 0; i < count; ++i) {
                         const auto bit = source.offset + within + i;

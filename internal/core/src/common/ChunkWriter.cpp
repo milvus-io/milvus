@@ -11,9 +11,12 @@
 
 #include "common/ChunkWriter.h"
 
+#include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
+#include <ranges>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -238,12 +241,12 @@ ArrayChunkWriter::calculate_size(const arrow::ArrayVector& array_vec) {
         row_nums_ += data->length();
     }
 
+    const size_t header_entries = row_nums_ * 2 + 1;
     cached_arrays_.clear();
     cached_arrays_.reserve(row_nums_);
     header_.clear();
-    header_.reserve(row_nums_ * 2 + 1);
+    header_.reserve(header_entries);
 
-    const int header_entries = row_nums_ * 2 + 1;
     const size_t null_bitmap_bytes = nullable_ ? (row_nums_ + 7) / 8 : 0;
     size_t cursor = null_bitmap_bytes + sizeof(uint32_t) * header_entries;
 
@@ -267,6 +270,9 @@ ArrayChunkWriter::calculate_size(const arrow::ArrayVector& array_vec) {
             cursor += arr.byte_size();
         }
     }
+    AssertInfo(cursor <= std::numeric_limits<uint32_t>::max(),
+               "Array chunk payload end exceeds 32-bit offsets: {}",
+               cursor);
     header_.push_back(static_cast<uint32_t>(cursor));  // off_N (sentinel)
 
     size_t size = cursor + MMAP_ARRAY_PADDING;
@@ -291,15 +297,55 @@ ArrayChunkWriter::write_to_target(const arrow::ArrayVector& array_vec,
     // Header: interleaved [off0, len0, off1, len1, ..., offN-1, lenN-1, offN]
     target->write_view(header_.data(), header_.size() * sizeof(uint32_t));
 
-    for (auto& arr : cached_arrays_) {
-        if (is_string) {
-            target->write_view(arr.get_offsets_data(),
-                               arr.length() * sizeof(uint32_t));
+    if (auto* mmap_target = dynamic_cast<MmapChunkTarget*>(target.get())) {
+        mmap_target->write_array_payload(*this,
+                                         header_.back() - header_.front());
+    } else {
+        for (const auto& arr : cached_arrays_) {
+            if (is_string) {
+                target->write_view(arr.get_offsets_data(),
+                                   arr.length() * sizeof(uint32_t));
+            }
+            target->write_view(arr.data(), arr.byte_size());
         }
-        target->write_view(arr.data(), arr.byte_size());
     }
 
     target->write_zeros(MMAP_ARRAY_PADDING);
+}
+
+void
+ArrayChunkWriter::CopyPayload(size_t offset, std::span<uint8_t> output) const {
+    const auto position = header_.front() + offset;
+    const auto rows = std::views::iota(size_t{0}, cached_arrays_.size());
+    const auto next_row = std::ranges::upper_bound(
+        rows, position, {}, [this](size_t row) { return header_[2 * row]; });
+    // Several empty rows can share an offset. upper_bound skips all of them.
+    auto row = *(next_row - 1);
+    size_t within = position - header_[2 * row];
+
+    const auto copy_part = [&](const void* data, size_t bytes) {
+        if (within >= bytes) {
+            within -= bytes;
+            return;
+        }
+        const auto count = std::min(bytes - within, output.size());
+        if (count != 0) {
+            std::memcpy(output.data(),
+                        static_cast<const uint8_t*>(data) + within,
+                        count);
+            output = output.subspan(count);
+        }
+        within = 0;
+    };
+    const bool is_string = IsStringDataType(element_type_);
+    for (; !output.empty(); ++row) {
+        const auto& array = cached_arrays_[row];
+        if (is_string) {
+            copy_part(array.get_offsets_data(),
+                      array.length() * sizeof(uint32_t));
+        }
+        copy_part(array.data(), array.byte_size());
+    }
 }
 
 std::pair<size_t, size_t>
