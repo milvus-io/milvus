@@ -85,7 +85,7 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
 
     // Ordinary submission counts identify accepted SQEs; no SQPOLL/deferred work.
     int
-    Init() {
+    Init(int (*register_eventfd)(io_uring*, int)) {
         const int result = io_uring_queue_init(2 * kMaxRequests, &ring, 0);
         if (result < 0)
             return result;
@@ -96,12 +96,11 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
                       "Cannot create io_uring notification fd: {}",
                       strerror(errno));
         }
-        const int registered = io_uring_register_eventfd(&ring, completion_fd);
-        if (registered < 0) {
-            ThrowInfo(ErrorCode::FileWriteFailed,
-                      "Cannot register io_uring notification fd: {}",
-                      strerror(-registered));
-        }
+        const int registered =
+            (register_eventfd ? register_eventfd : io_uring_register_eventfd)(
+                &ring, completion_fd);
+        if (registered < 0)
+            return registered;
         try {
             worker =
                 std::make_unique<folly::ScopedEventBaseThread>("MILVUS_URING");
@@ -219,8 +218,8 @@ IoUringExecutor::IoUringExecutor(int (*submit)(io_uring*))
 IoUringExecutor::~IoUringExecutor() = default;
 
 int
-IoUringExecutor::Init() {
-    return impl_->Init();
+IoUringExecutor::Init(int (*register_eventfd)(io_uring*, int)) {
+    return impl_->Init(register_eventfd);
 }
 
 folly::coro::Task<int>

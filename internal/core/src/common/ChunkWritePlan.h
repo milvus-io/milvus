@@ -26,6 +26,9 @@ class PositionedFileWriter;
 
 namespace milvus {
 
+class ArrayChunkWriter;
+class MmapChunkTarget;
+
 /** @brief Owns temporary serialization bytes and retains borrowed sources until
  * positioned writes complete. Build once, then execute without modifying it.
  */
@@ -62,13 +65,22 @@ class ChunkWritePlan {
     WriteAsync(storage::PositionedFileWriter& writer) const;
 
  private:
+    friend class MmapChunkTarget;
+
+    // Borrows an ARRAY payload as one range, using the writer's row offsets.
+    void
+    AppendArrayPayload(const ArrayChunkWriter& writer, size_t size);
+
     struct Booleans {
         const uint8_t* bits;
         size_t offset;
     };
     // size_t refers into copied_; monostate represents zero-fill.
-    using Source = std::
-        variant<std::span<const uint8_t>, size_t, std::monostate, Booleans>;
+    using Source = std::variant<std::span<const uint8_t>,
+                                size_t,
+                                std::monostate,
+                                Booleans,
+                                const ArrayChunkWriter*>;
     struct Piece {
         size_t offset;
         size_t size;

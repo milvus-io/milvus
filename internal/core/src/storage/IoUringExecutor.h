@@ -33,10 +33,10 @@ class IoUringExecutor {
     explicit IoUringExecutor(int (*submit)(io_uring*) = nullptr);
     ~IoUringExecutor();
 
-    // Initialize once before Submit; returns negative errno for queue-init failure.
+    // Initialize once before Submit; returns negative errno from ring setup or eventfd registration.
     // Other initialization failures throw typed errors and are cleaned up by RAII.
     int
-    Init();
+    Init(int (*register_eventfd)(io_uring*, int) = nullptr);
 
     /** @brief Submit one operation and return its CQE result, including negative errno.
      * The SQE is copied; user_data is reserved for completion tracking. Only
