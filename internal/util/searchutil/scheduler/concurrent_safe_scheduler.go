@@ -86,12 +86,11 @@ type scheduler struct {
 
 	regularCounter schedulerCounter
 
-	requeryPolicy     schedulePolicy
-	requeryExecChan   chan *queuedTask
-	requeryPool       *conc.Pool[any]
-	requeryHead       *queuedTask
-	requeryWaitWindow queueWaitWindow
-	requeryCounter    schedulerCounter
+	requeryPolicy   schedulePolicy
+	requeryExecChan chan *queuedTask
+	requeryPool     *conc.Pool[any]
+	requeryHead     *queuedTask
+	requeryCounter  schedulerCounter
 }
 
 // Add a new task into scheduler,
@@ -183,13 +182,9 @@ func (s *scheduler) schedule() {
 		}
 		var requeryChan chan *queuedTask
 		var requeryNQ int64
-		var requeryEnqueueTime time.Time
 		if s.requeryPool != nil {
 			requeryTask, requeryNQ, requeryChan = s.setupExecListener(requeryTask, now,
 				s.requeryPolicy, &s.requeryCounter, &s.requeryHead, s.requeryExecChan)
-			if requeryTask.valid() {
-				requeryEnqueueTime = requeryTask.enqueueTime
-			}
 		}
 		// Closing admission drains both queues through the same multiplexed
 		// select: a saturated regular pool must not hold up Requery shutdown.
@@ -225,10 +220,8 @@ func (s *scheduler) schedule() {
 			task = s.produceExecChan(dispatchNow, s.policy, &s.regularCounter, &s.head, s.execChan)
 		case requeryChan <- requeryTask:
 			s.requeryHead = nil
-			dispatchNow := time.Now()
-			s.requeryWaitWindow.record(dispatchNow, queueDurationSince(requeryEnqueueTime, dispatchNow))
 			s.requeryCounter.updateWaitingTaskCounter(-1, -requeryNQ)
-			requeryTask = s.produceExecChan(dispatchNow, s.requeryPolicy, &s.requeryCounter, &s.requeryHead, s.requeryExecChan)
+			requeryTask = s.produceExecChan(time.Now(), s.requeryPolicy, &s.requeryCounter, &s.requeryHead, s.requeryExecChan)
 		}
 	}
 }
@@ -270,7 +263,8 @@ func (s *scheduler) handleAddRegularTaskRequest(req addTaskReq, maxWaitTaskNum i
 }
 
 func (s *scheduler) handleAddRequeryTaskRequest(req addTaskReq, maxWaitTaskNum int64, now time.Time) bool {
-	return s.handleAddTaskRequest(req, maxWaitTaskNum, now, s.requeryPolicy, &s.requeryCounter, s.requeryHead, &s.requeryWaitWindow)
+	// ReQuery tasks are exempt from maxQueueWaitRatio, so the requery queue does not track a wait window.
+	return s.handleAddTaskRequest(req, maxWaitTaskNum, now, s.requeryPolicy, &s.requeryCounter, s.requeryHead, nil)
 }
 
 // HandleAddTaskRequest handle a add task request.
@@ -301,7 +295,7 @@ func (s *scheduler) handleAddTaskRequest(req addTaskReq, maxWaitTaskNum int64, n
 		s.recordReadTaskQueueDuration(queued, now, readTaskQueueOutcomeOverloaded)
 		req.err <- refusedError(queued, sustained, window, head.queueDuration(now))
 	} else {
-		if !head.valid() {
+		if waitWindow != nil && !head.valid() {
 			waitWindow.record(now, 0)
 		}
 		// Push the task into the policy to schedule and update the counter of the ready queue.
@@ -336,7 +330,9 @@ func (s *scheduler) produceExecChan(now time.Time, policy schedulePolicy, counte
 			// Task sent, drop ownership before recording: exec() now owns
 			// execTask and may mutate it concurrently.
 			*head = nil
-			s.waitWindowForHead(head).record(now, queueDurationSince(execEnqueueTime, now))
+			if head == &s.head {
+				s.waitWindow.record(now, queueDurationSince(execEnqueueTime, now))
+			}
 			// Update waiting task counter.
 			counter.updateWaitingTaskCounter(-1, -nq)
 			task = nil
@@ -519,22 +515,15 @@ func (s *scheduler) setupExecListener(lastWaitingTask *queuedTask, now time.Time
 		execChan = readyChan
 		nq = lastWaitingTask.countedNQ()
 		*head = lastWaitingTask
-	} else {
-		s.waitWindowForHead(head).record(now, 0)
+	} else if head == &s.head {
+		s.waitWindow.record(now, 0)
 	}
 
 	return lastWaitingTask, nq, execChan
 }
 
-func (s *scheduler) waitWindowForHead(head **queuedTask) *queueWaitWindow {
-	if head == &s.requeryHead {
-		return &s.requeryWaitWindow
-	}
-	return &s.waitWindow
-}
-
 func sustainedQueueWait(head *queuedTask, waitWindow *queueWaitWindow, now time.Time) (sustained, window time.Duration) {
-	if !head.valid() {
+	if waitWindow == nil || !head.valid() {
 		return 0, 0
 	}
 	window = queueWaitSustainWindow()
