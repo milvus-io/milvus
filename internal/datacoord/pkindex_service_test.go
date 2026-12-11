@@ -260,13 +260,16 @@ func TestInitPKIndexGCDisabled(t *testing.T) {
 func TestInitPKIndexWiresCompaction(t *testing.T) {
 	ctx := context.Background()
 	const pchannel, vchannel = "by-dev-rootcoord-dml_0", "by-dev-rootcoord-dml_0_1v0"
-	pchannelMeta, err := proto.Marshal(&streamingpb.PChannelMeta{
-		Channel: &streamingpb.PChannelInfo{Name: pchannel, Term: 1},
-		State:   streamingpb.PChannelMetaState_PCHANNEL_META_STATE_ASSIGNED,
+	topology, err := proto.Marshal(&streamingpb.WALReplicaTopology{
+		Pchannel:        pchannel,
+		Revision:        1,
+		Members:         []*streamingpb.WALReplicaPlacement{{WalReplicaId: 1, NodeId: 10}},
+		WriterReplicaId: 1,
+		WriterTerm:      1,
 	})
 	require.NoError(t, err)
 	var mu sync.Mutex
-	stored := map[string]string{streamingcoord.BuildPChannelInfoPath(pchannel): string(pchannelMeta)}
+	stored := map[string]string{streamingcoord.TopologyKey(pchannel): string(topology)}
 	metaKV := mocks.NewMetaKv(t)
 	metaKV.EXPECT().Load(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, key string) (string, error) {
 		mu.Lock()
