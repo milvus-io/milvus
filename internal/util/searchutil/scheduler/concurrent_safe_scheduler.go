@@ -171,11 +171,13 @@ func (s *scheduler) schedule() {
 
 		var execChan chan *queuedTask
 		var execTask *queuedTask
+		var execEnqueueTime time.Time
 		nq := int64(0)
 		now := time.Now()
 		task, nq, execChan = s.setupExecListener(task, now)
 		if task.valid() {
 			execTask = task
+			execEnqueueTime = task.enqueueTime
 		}
 
 		select {
@@ -204,11 +206,12 @@ func (s *scheduler) schedule() {
 			result, task = s.clearQueuedTasks(req.filter, req.reason, task, now)
 			req.resp <- clearQueuedResp{result: result}
 		case execChan <- execTask:
-			// The select may have blocked for long: take the time again and
-			// record how long the dispatched task waited in the queue.
+			// Task sent, drop ownership before touching anything else: exec()
+			// may now mutate execTask concurrently. Use the enqueueTime
+			// captured before send to record how long it waited in the queue.
+			s.head = nil
 			dispatchNow := time.Now()
-			s.waitWindow.record(dispatchNow, execTask.queueDuration(dispatchNow))
-			// Task sent, drop the ownership of sent task.
+			s.waitWindow.record(dispatchNow, queueDurationSince(execEnqueueTime, dispatchNow))
 			// Update waiting task counter.
 			s.updateWaitingTaskCounter(-1, -nq)
 			// And produce new task into execChan as much as possible.
@@ -291,18 +294,22 @@ func (s *scheduler) produceExecChan(now time.Time) *queuedTask {
 	for {
 		var execChan chan *queuedTask
 		var execTask *queuedTask
+		var execEnqueueTime time.Time
 		nq := int64(0)
 		task, nq, execChan = s.setupExecListener(task, now)
 		if task.valid() {
 			execTask = task
+			execEnqueueTime = task.enqueueTime
 		}
 
 		select {
 		case execChan <- execTask:
-			s.waitWindow.record(now, execTask.queueDuration(now))
+			// Task sent, drop ownership before recording: exec() now owns
+			// execTask and may mutate it concurrently.
+			s.head = nil
+			s.waitWindow.record(now, queueDurationSince(execEnqueueTime, now))
 			// Update waiting task counter.
 			s.updateWaitingTaskCounter(-1, -nq)
-			// Task sent, drop the ownership of sent task.
 			task = nil
 		default:
 			return task
