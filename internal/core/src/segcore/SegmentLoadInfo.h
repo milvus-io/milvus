@@ -1056,6 +1056,11 @@ class SegmentLoadInfo {
         created_text_indexes_.insert(field_id);
     }
 
+    void
+    ClearTextIndexCreated(FieldId field_id) {
+        created_text_indexes_.erase(field_id);
+    }
+
     [[nodiscard]] bool
     HasTextIndexCreated(FieldId field_id) const {
         return created_text_indexes_.find(field_id) !=
