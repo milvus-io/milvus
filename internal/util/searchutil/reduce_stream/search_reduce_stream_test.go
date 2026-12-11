@@ -1502,3 +1502,94 @@ func TestOrderedReduceStreamMultiQuerySkipsSatisfiedQueries(t *testing.T) {
 	require.Equal(t, []int64{1, 2}, c1.skippedTo)
 	require.Equal(t, []int64{1, 2}, c2.skippedTo)
 }
+
+func TestOrderedReduceStreamPreservesIncrementalStorageCostsAfterFirstChunk(t *testing.T) {
+	t.Run("subsequent data chunks carry incremental scan bytes and feature bits", func(t *testing.T) {
+		c0Chunk1 := newSearchChunk(1, 4, []testHit{{1, 0.9}, {2, 0.7}})
+		c0Chunk1.ScannedRemoteBytes = 100
+		c0Chunk1.ScannedTotalBytes = 200
+		c0Chunk1.FeatureBits = 0x1
+
+		c0Chunk2 := newSearchChunk(1, 4, []testHit{{3, 0.5}, {4, 0.3}})
+		c0Chunk2.ScannedRemoteBytes = 300
+		c0Chunk2.ScannedTotalBytes = 500
+		c0Chunk2.FeatureBits = 0x4
+
+		c1Chunk1 := newSearchChunk(1, 4, []testHit{{10, 0.8}, {11, 0.4}})
+		c1Chunk1.ScannedRemoteBytes = 50
+		c1Chunk1.ScannedTotalBytes = 80
+		c1Chunk1.FeatureBits = 0x2
+
+		// chunkBytes = 12 emits 1 hit per output Chunk so c0Chunk2 arrives after metadataEmitted.
+		stream, err := NewShardReduceStream(
+			&internalpb.SearchRequest{Nq: 1, Topk: 4, MetricType: "IP"},
+			[]ReduceStream{
+				&fakeReduceStream{recv: []fakeStreamRecv{{chunk: c0Chunk1}, {chunk: c0Chunk2}}},
+				&fakeReduceStream{recv: []fakeStreamRecv{{chunk: c1Chunk1}}},
+			},
+			12,
+		)
+		require.NoError(t, err)
+		defer stream.Close()
+
+		var remoteSum, totalSum int64
+		var featureBits uint64
+		var gotIDs []int64
+		for {
+			chunk, recvErr := stream.Recv()
+			if errors.Is(recvErr, io.EOF) {
+				break
+			}
+			require.NoError(t, recvErr)
+			remoteSum += chunk.GetScannedRemoteBytes()
+			totalSum += chunk.GetScannedTotalBytes()
+			featureBits |= chunk.GetFeatureBits()
+			gotIDs = append(gotIDs, chunk.GetResultData().GetIds().GetIntId().GetData()...)
+			if len(gotIDs) >= 4 {
+				break
+			}
+		}
+		require.Equal(t, []int64{1, 10, 2, 3}, gotIDs)
+		require.Equal(t, int64(450), remoteSum)
+		require.Equal(t, int64(780), totalSum)
+		require.Equal(t, uint64(0x7), featureBits)
+	})
+
+	t.Run("trailing empty chunk with scan bytes flushes before EOF", func(t *testing.T) {
+		c0Chunk1 := newSearchChunk(1, 4, []testHit{{1, 0.9}})
+		c0Chunk1.ScannedRemoteBytes = 10
+		c0Chunk1.ScannedTotalBytes = 20
+
+		c0Chunk2 := newSearchChunk(1, 4, nil)
+		c0Chunk2.ScannedRemoteBytes = 75
+		c0Chunk2.ScannedTotalBytes = 125
+		c0Chunk2.FeatureBits = 0x8
+
+		stream, err := NewShardReduceStream(
+			&internalpb.SearchRequest{Nq: 1, Topk: 4, MetricType: "IP"},
+			[]ReduceStream{&fakeReduceStream{recv: []fakeStreamRecv{{chunk: c0Chunk1}, {chunk: c0Chunk2}}}},
+			12,
+		)
+		require.NoError(t, err)
+		defer stream.Close()
+
+		var remoteSum, totalSum int64
+		var featureBits uint64
+		var gotIDs []int64
+		for {
+			chunk, recvErr := stream.Recv()
+			if errors.Is(recvErr, io.EOF) {
+				break
+			}
+			require.NoError(t, recvErr)
+			remoteSum += chunk.GetScannedRemoteBytes()
+			totalSum += chunk.GetScannedTotalBytes()
+			featureBits |= chunk.GetFeatureBits()
+			gotIDs = append(gotIDs, chunk.GetResultData().GetIds().GetIntId().GetData()...)
+		}
+		require.Equal(t, []int64{1}, gotIDs)
+		require.Equal(t, int64(85), remoteSum)
+		require.Equal(t, int64(145), totalSum)
+		require.Equal(t, uint64(0x8), featureBits)
+	})
+}

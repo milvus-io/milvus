@@ -188,12 +188,17 @@ func (s *Server) SearchOnViewStream(stream viewpb.ViewQueryService_SearchOnViewS
 			tasks = &SearchTasksWithOptions{SearchSegmentTasks: tasks, Options: request.GetExecutionOptions()}
 		}
 
+		executeTimer := workerQueryExecute.Begin()
 		rs, usedStream, err := streamScheduler.OpenSearchStream(stream.Context(), tasks, chunkBytes)
 		if err != nil {
+			executeTimer.End(err)
 			retErr = err
 			return err
 		}
 		if usedStream {
+			defer func() {
+				executeTimer.End(retErr)
+			}()
 			// Registered after defer tasks.Release() so LIFO closes all native
 			// segment iterators before tasks.Release() runs.
 			defer rs.Close()
@@ -235,7 +240,6 @@ func (s *Server) SearchOnViewStream(stream viewpb.ViewQueryService_SearchOnViewS
 			}
 		}
 
-		executeTimer := workerQueryExecute.Begin()
 		result, err := s.scheduler.Search(stream.Context(), tasks)
 		executeTimer.End(err)
 		if err != nil {

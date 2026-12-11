@@ -19,6 +19,7 @@ package viewquery
 import (
 	"context"
 	"io"
+	"sync"
 	"sync/atomic"
 
 	"github.com/cockroachdb/errors"
@@ -31,10 +32,12 @@ import (
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/segcore"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 )
 
 type searchSegmentIteratorOpener interface {
@@ -56,6 +59,31 @@ func (s *searchSegmentIteratorStream) SkipToQuery(queryIndex int64) {
 			return
 		}
 	}
+}
+
+type observedSearchReduceStream struct {
+	searchreducestream.ReduceStream
+	emittedChunks atomic.Int64
+	logOnce       sync.Once
+	onClose       func(emittedChunks int64)
+}
+
+func (s *observedSearchReduceStream) Recv() (*internalpb.SearchResults, error) {
+	chunk, err := s.ReduceStream.Recv()
+	if err == nil {
+		s.emittedChunks.Add(1)
+	}
+	return chunk, err
+}
+
+func (s *observedSearchReduceStream) Close() error {
+	err := s.ReduceStream.Close()
+	s.logOnce.Do(func() {
+		if s.onClose != nil {
+			s.onClose(s.emittedChunks.Load())
+		}
+	})
+	return err
 }
 
 func parseEligiblePlainANNSegmentIteratorPlanTopK(task qnview.QNSearchSegmentTask) (int64, bool) {
@@ -214,8 +242,11 @@ func (e *DirectSegmentTaskExecutor) OpenSearchStream(
 		return nil, false, err
 	}
 
+	tr := timerecord.NewTimeRecorder("plainANNSearchStream")
 	children := make([]searchreducestream.ReduceStream, len(selected))
+	var pullCalls, pulledCandidates, eofSegments atomic.Int64
 	reqID := req.GetBase().GetMsgID()
+	collID := req.GetCollectionID()
 	nq := req.GetNq()
 	serverID := e.serverID
 	for i := range selected {
@@ -232,13 +263,16 @@ func (e *DirectSegmentTaskExecutor) OpenSearchStream(
 			SegmentIterator: reduce.NewSegmentIterator(
 				ctx,
 				func(pullCtx context.Context) (*internalpb.SearchResults, error) {
+					pullCalls.Add(1)
 					chunk, nextErr := leaf.iter.Next(pullCtx, minQueryIdx.Load())
 					if nextErr != nil {
 						if errors.Is(nextErr, io.EOF) {
+							eofSegments.Add(1)
 							return nil, io.EOF
 						}
 						return nil, nextErr
 					}
+					pulledCandidates.Add(chunk.PulledCount)
 					res := &internalpb.SearchResults{
 						Status:             merr.Success(),
 						Base:               &commonpb.MsgBase{SourceID: serverID},
@@ -285,5 +319,23 @@ func (e *DirectSegmentTaskExecutor) OpenSearchStream(
 		closeOpened()
 		return nil, false, err
 	}
-	return stream, true, nil
+	return &observedSearchReduceStream{
+		ReduceStream: stream,
+		onClose: func(emittedChunks int64) {
+			mlog.Debug(ctx, "plain ANN segment iterator stream done",
+				mlog.Int64("collectionID", collID),
+				mlog.Int64("msgID", reqID),
+				mlog.Int("segments", len(selected)),
+				mlog.Int64("nq", nq),
+				mlog.Int64("fullTopK", fullTopK),
+				mlog.Int64("batchSize", batchSize),
+				mlog.Float64("scaleFactor", scaleFactor),
+				mlog.Int64("pullCalls", pullCalls.Load()),
+				mlog.Int64("pulledCandidates", pulledCandidates.Load()),
+				mlog.Int64("eofSegments", eofSegments.Load()),
+				mlog.Int64("emittedChunks", emittedChunks),
+				mlog.Int64("elapsedMs", tr.ElapseSpan().Milliseconds()),
+			)
+		},
+	}, true, nil
 }

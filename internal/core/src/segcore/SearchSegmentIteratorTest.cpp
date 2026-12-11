@@ -611,9 +611,16 @@ TEST(SearchSegmentIteratorTest, ProgressiveScaleFactorAndEfBump) {
         return pulls;
     };
 
-    // scale_factor = 2.0: 5 -> 10 -> 18, then remaining 3 served from pending_.
+    // Without output fields, already-computed pending hits are emitted in full
+    // without extra cached CGO round-trips:
+    // scale_factor = 2.0: 5 -> 10 -> 18.
+    EXPECT_EQ(run_with_scale(2.0), (std::vector<int64_t>{5, 10, 18}));
+    // scale_factor = 1.0: 2-step collapse 5 -> 18.
+    EXPECT_EQ(run_with_scale(1.0), (std::vector<int64_t>{5, 18}));
+
+    // With an output field, lazy FillTargetEntry keeps chunks bounded by batch_size.
+    plan->target_entries_.push_back(schema->get_field_id(FieldName("tag")));
     EXPECT_EQ(run_with_scale(2.0), (std::vector<int64_t>{5, 10, 18, 0}));
-    // scale_factor = 1.0: 2-step collapse 5 -> 18, then two cached chunks.
     EXPECT_EQ(run_with_scale(1.0), (std::vector<int64_t>{5, 18, 0, 0}));
 }
 

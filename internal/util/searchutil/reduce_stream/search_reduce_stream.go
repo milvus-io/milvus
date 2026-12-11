@@ -332,23 +332,26 @@ type OrderedReduceStream struct {
 	childBuffers  []orderedChildBuffer                            // Holds each child's current Chunk and Unit cursor.
 	querySkippers []querySkipper                                  // Optional local children notified when advancing past a satisfied query.
 
-	nq                 int64                     // Number of query vectors in the request.
-	topK               int64                     // Requested candidate window, or group count for Search Group By.
-	chunkBytes         int                       // Reducible-payload byte threshold for output Chunks.
-	metricType         string                    // Search metric carried by child and output Chunks.
-	currentQuery       int64                     // Query vector currently being reduced.
-	emittedPerQuery    []int64                   // Number of Units emitted for each query vector.
-	seenPKs            map[any]struct{}          // Per-vchannel Search: deduplicate PKs, including element indexes when present.
-	groupByFieldIDs    []int64                   // Search Group By: field IDs identifying a group.
-	groupSize          int64                     // Search Group By: maximum accepted members per group.
-	groupOffset        int64                     // Search Group By: number of leading groups skipped.
-	groups             map[uint64][]*searchGroup // Search Group By: accepted and skipped groups for the current vector.
-	groupCount         int64                     // Search Group By: number of groups encountered for the current vector.
-	preserveCandidates bool                      // Forward all vchannel candidates in order for Hybrid Group By fusion.
-	isTopKReduce       bool                      // OR of the IsTopkReduce flags received from children.
-	isRecallEval       bool                      // OR of the IsRecallEvaluation flags received from children.
-	metadata           *internalpb.SearchResults // Metadata accumulated from child Chunks.
-	metadataEmitted    bool                      // Metadata has already been attached to an output Chunk.
+	nq                        int64                     // Number of query vectors in the request.
+	topK                      int64                     // Requested candidate window, or group count for Search Group By.
+	chunkBytes                int                       // Reducible-payload byte threshold for output Chunks.
+	metricType                string                    // Search metric carried by child and output Chunks.
+	currentQuery              int64                     // Query vector currently being reduced.
+	emittedPerQuery           []int64                   // Number of Units emitted for each query vector.
+	seenPKs                   map[any]struct{}          // Per-vchannel Search: deduplicate PKs, including element indexes when present.
+	groupByFieldIDs           []int64                   // Search Group By: field IDs identifying a group.
+	groupSize                 int64                     // Search Group By: maximum accepted members per group.
+	groupOffset               int64                     // Search Group By: number of leading groups skipped.
+	groups                    map[uint64][]*searchGroup // Search Group By: accepted and skipped groups for the current vector.
+	groupCount                int64                     // Search Group By: number of groups encountered for the current vector.
+	preserveCandidates        bool                      // Forward all vchannel candidates in order for Hybrid Group By fusion.
+	isTopKReduce              bool                      // OR of the IsTopkReduce flags received from children.
+	isRecallEval              bool                      // OR of the IsRecallEvaluation flags received from children.
+	metadata                  *internalpb.SearchResults // Metadata accumulated from child Chunks.
+	metadataEmitted           bool                      // Metadata has already been attached to an output Chunk.
+	pendingScannedRemoteBytes int64                     // Incremental remote scan bytes received after metadataEmitted.
+	pendingScannedTotalBytes  int64                     // Incremental total scan bytes received after metadataEmitted.
+	pendingFeatureBits        uint64                    // Incremental feature bits received after metadataEmitted.
 
 	closed   bool  // Child streams have been closed and buffers released.
 	finished bool  // Reduction reached EOF; subsequent Recv calls return EOF.
@@ -461,7 +464,8 @@ func (s *OrderedReduceStream) Recv() (*internalpb.SearchResults, error) {
 
 	if outputBuffer.isEmpty() {
 		s.finished = true
-		if s.metadata != nil && !s.metadataEmitted {
+		if (s.metadata != nil && !s.metadataEmitted) ||
+			s.pendingScannedRemoteBytes != 0 || s.pendingScannedTotalBytes != 0 || s.pendingFeatureBits != 0 {
 			chunk, err := s.createOutputChunk(outputBuffer)
 			if err != nil {
 				return nil, s.fail(err)
@@ -556,6 +560,11 @@ func (s *OrderedReduceStream) getReadyBuffers() ([]*orderedChildBuffer, error) {
 
 func (s *OrderedReduceStream) acceptMetadata(chunk *internalpb.SearchResults, data *schemapb.SearchResultData) {
 	if s.metadataEmitted {
+		// Subsequent Chunks from lazy SegmentIterators or multi-Chunk remote
+		// streams carry incremental storage scan costs and feature bits.
+		s.pendingScannedRemoteBytes += chunk.GetScannedRemoteBytes()
+		s.pendingScannedTotalBytes += chunk.GetScannedTotalBytes()
+		s.pendingFeatureBits |= chunk.GetFeatureBits()
 		return
 	}
 	if s.metadata == nil {
@@ -807,7 +816,18 @@ func (s *OrderedReduceStream) createOutputChunk(outputBuffer *orderedOutputBuffe
 }
 
 func (s *OrderedReduceStream) attachMetadata(chunk *internalpb.SearchResults) {
-	if s.metadata == nil || s.metadataEmitted {
+	if s.metadataEmitted {
+		if s.pendingScannedRemoteBytes != 0 || s.pendingScannedTotalBytes != 0 || s.pendingFeatureBits != 0 {
+			chunk.ScannedRemoteBytes += s.pendingScannedRemoteBytes
+			chunk.ScannedTotalBytes += s.pendingScannedTotalBytes
+			chunk.FeatureBits |= s.pendingFeatureBits
+			s.pendingScannedRemoteBytes = 0
+			s.pendingScannedTotalBytes = 0
+			s.pendingFeatureBits = 0
+		}
+		return
+	}
+	if s.metadata == nil {
 		return
 	}
 
@@ -961,6 +981,9 @@ func (s *OrderedReduceStream) closeChildren() error {
 		s.childBuffers[i] = orderedChildBuffer{}
 	}
 	s.metadata = nil
+	s.pendingScannedRemoteBytes = 0
+	s.pendingScannedTotalBytes = 0
+	s.pendingFeatureBits = 0
 	s.seenPKs = nil
 	s.groups = nil
 	return s.closeErr

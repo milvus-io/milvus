@@ -585,7 +585,11 @@ class SearchSegmentIterator {
         const int64_t remaining = full_topk_ - qs.emitted;
         const int64_t available =
             static_cast<int64_t>(qs.pending.size() - qs.pending_pos);
-        const int64_t emit_n = std::min({batch_size_, remaining, available});
+        // Emit all already-computed hits when no output fields need lazy
+        // FillTargetEntry hydration, avoiding redundant CGO round-trips.
+        const int64_t emit_cap =
+            output_plan_->target_entries_.empty() ? available : batch_size_;
+        const int64_t emit_n = std::min({emit_cap, remaining, available});
 
         milvus::proto::schema::SearchResultData result_data;
         result_data.set_num_queries(nq_);
@@ -651,10 +655,13 @@ class SearchSegmentIterator {
             }
         }
 
-        qs.emitted_offsets.reserve(qs.emitted_offsets.size() +
-                                   static_cast<size_t>(emit_n));
-        for (int64_t i = 0; i < emit_n; ++i) {
-            qs.emitted_offsets.insert(qs.pending[qs.pending_pos + i].offset);
+        if (!qs.exhausted) {
+            qs.emitted_offsets.reserve(qs.emitted_offsets.size() +
+                                       static_cast<size_t>(emit_n));
+            for (int64_t i = 0; i < emit_n; ++i) {
+                qs.emitted_offsets.insert(
+                    qs.pending[qs.pending_pos + i].offset);
+            }
         }
         qs.pending_pos += static_cast<size_t>(emit_n);
         qs.emitted += emit_n;
