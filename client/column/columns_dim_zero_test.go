@@ -113,10 +113,21 @@ func TestFieldDataColumnZeroDimNonEmptyPayload(t *testing.T) {
 	fixtures["Int8Vector"].GetVectors().Data = &schemapb.VectorField_Int8Vector{Int8Vector: []byte{1, 2, 3}}
 
 	for name, fd := range fixtures {
-		t.Run(name, func(t *testing.T) {
+		t.Run(name+"/full_range", func(t *testing.T) {
 			_, err := FieldDataColumn(fd, 0, -1)
 			if err == nil {
 				t.Fatal("expected error for non-empty payload with Dim == 0, got nil")
+			}
+			if !strings.Contains(err.Error(), "non-positive row size") {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+		// The row-size validation must apply to explicit ranges too: an
+		// end >= 0 request must not silently drop a non-empty payload.
+		t.Run(name+"/explicit_range", func(t *testing.T) {
+			_, err := FieldDataColumn(fd, 0, 2)
+			if err == nil {
+				t.Fatal("expected error for non-empty payload with Dim == 0 and explicit range, got nil")
 			}
 			if !strings.Contains(err.Error(), "non-positive row size") {
 				t.Fatalf("unexpected error: %v", err)
