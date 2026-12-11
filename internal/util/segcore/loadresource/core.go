@@ -111,10 +111,6 @@ func marshalResourceEstimateRequest(ctx context.Context, schemas []*schemapb.Col
 		if loadInfo == nil {
 			return nil, merr.WrapErrServiceInternalMsg("segment load info is nil")
 		}
-		helper, err := typeutil.CreateSchemaHelper(schema)
-		if err != nil {
-			return nil, err
-		}
 		fields, _ := ResolveSegmentEstimateLogs(schema, loadInfo)
 		segment := &cgopb.SegmentLoadResources{
 			Schema:             schema,
@@ -133,6 +129,10 @@ func marshalResourceEstimateRequest(ctx context.Context, schemas []*schemapb.Col
 
 		segment.ExternalLazyLoad = segment.ExternalCollection && externalRawDataLoadingCanBeSkipped(schema, loadInfo, options)
 		if includeIndexes {
+			helper, err := typeutil.CreateSchemaHelper(schema)
+			if err != nil {
+				return nil, err
+			}
 			segment.Indexes = make([]*cgopb.LoadIndexInfo, 0, len(loadInfo.GetIndexInfos()))
 			for _, index := range loadInfo.GetIndexInfos() {
 				if !hasIndexArtifact(index) {
