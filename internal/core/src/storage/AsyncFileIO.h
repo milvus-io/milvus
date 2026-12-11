@@ -72,7 +72,8 @@ class AsyncFileIO {
  private:
     friend class AsyncFileIOTestAccessor;
     explicit AsyncFileIO(bool enable_io_uring,
-                         int (*submit)(io_uring*) = nullptr);
+                         int (*submit)(io_uring*) = nullptr,
+                         int (*register_eventfd)(io_uring*, int) = nullptr);
 
     static constexpr size_t kMaxRequests = 64;
     // Includes queued, submitted and not-yet-resumed requests.

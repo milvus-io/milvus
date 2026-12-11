@@ -676,8 +676,19 @@ TEST(ChunkWriterPlanTest, MatchesImmediateSerializationAcrossWriterTypes) {
     ASSERT_TRUE(binary_builder.Append("tail").ok());
     std::shared_ptr<arrow::Array> binary;
     ASSERT_TRUE(binary_builder.Finish(&binary).ok());
+    struct CountingMmapTarget : MmapChunkTarget {
+        using MmapChunkTarget::MmapChunkTarget;
+        size_t views{0};
+
+        void
+        write_view(const void* data, size_t size) override {
+            ++views;
+            MmapChunkTarget::write_view(data, size);
+        }
+    };
     auto check = [&](std::shared_ptr<ChunkWriterBase> writer,
-                     arrow::ArrayVector arrays) {
+                     arrow::ArrayVector arrays,
+                     bool single_array_payload = false) {
         const auto [size, rows] = writer->calculate_size(arrays);
         const auto cap = (size + 4095) & ~size_t{4095};
         auto memory = std::make_shared<MemChunkTarget>(cap, false);
@@ -690,7 +701,7 @@ TEST(ChunkWriterPlanTest, MatchesImmediateSerializationAcrossWriterTypes) {
             for (auto mode : {FileWriter::WriteMode::BUFFERED,
                               FileWriter::WriteMode::DIRECT}) {
                 FileWriter::SetMode(mode);
-                auto target = std::make_shared<MmapChunkTarget>(
+                auto target = std::make_shared<CountingMmapTarget>(
                     std::string(directory) + "/data",
                     false,
                     cap,
@@ -698,6 +709,9 @@ TEST(ChunkWriterPlanTest, MatchesImmediateSerializationAcrossWriterTypes) {
                 target->keep_alive(writer);
                 for (const auto& array : arrays) target->keep_alive(array);
                 writer->write_to_target(arrays, target);
+                if (single_array_payload) {
+                    EXPECT_EQ(target->views, 1);  // Only the serialized header.
+                }
                 EXPECT_EQ(target->tell(), size);
                 EXPECT_EQ(std::string(target->release(), size), expected);
             }
@@ -728,17 +742,35 @@ TEST(ChunkWriterPlanTest, MatchesImmediateSerializationAcrossWriterTypes) {
     check(std::make_shared<ChunkWriter<arrow::Int32Array, int32_t>>(1, true),
           {numbers->Slice(1, 3)});
 
-    arrow::BinaryBuilder array_builder;
-    proto::schema::ScalarField row;
-    row.mutable_string_data()->add_data("one");
-    row.mutable_string_data()->add_data("two");
-    ASSERT_TRUE(array_builder.Append(row.SerializeAsString()).ok());
-    row.mutable_string_data()->add_data("three");
-    ASSERT_TRUE(array_builder.Append(row.SerializeAsString()).ok());
-    std::shared_ptr<arrow::Array> arrays;
-    ASSERT_TRUE(array_builder.Finish(&arrays).ok());
-    check(std::make_shared<ArrayChunkWriter>(DataType::VARCHAR, false),
-          {arrays});
+    for (const auto element_type : {DataType::VARCHAR, DataType::INT32}) {
+        arrow::BinaryBuilder array_builder;
+        proto::schema::ScalarField row;
+        if (element_type == DataType::VARCHAR) {
+            // With five rows, the second payload's offsets straddle a block.
+            row.mutable_string_data()->add_data(
+                std::string(ChunkWritePlan::kBlockBytes - 51, 'x'));
+        } else {
+            row.mutable_int_data()->mutable_data()->Resize(
+                ChunkWritePlan::kBlockBytes / sizeof(int32_t) + 3, 123);
+        }
+        ASSERT_TRUE(array_builder.Append(row.SerializeAsString()).ok());
+        ASSERT_TRUE(array_builder.AppendNull().ok());
+        ASSERT_TRUE(array_builder.Append("").ok());
+        row.Clear();
+        if (element_type == DataType::VARCHAR) {
+            row.mutable_string_data()->add_data("one");
+            row.mutable_string_data()->add_data("two");
+        } else {
+            row.mutable_int_data()->add_data(456);
+        }
+        ASSERT_TRUE(array_builder.Append(row.SerializeAsString()).ok());
+        ASSERT_TRUE(array_builder.Append("").ok());
+        std::shared_ptr<arrow::Array> arrays;
+        ASSERT_TRUE(array_builder.Finish(&arrays).ok());
+        check(std::make_shared<ArrayChunkWriter>(element_type, true),
+              {arrays},
+              true);
+    }
 
     auto child = std::make_shared<arrow::Int32Builder>();
     arrow::ListBuilder lists(arrow::default_memory_pool(), child);

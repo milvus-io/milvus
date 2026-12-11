@@ -107,6 +107,13 @@ MmapChunkTarget::write_view(const void* data, size_t size) {
 }
 
 void
+MmapChunkTarget::write_array_payload(const ArrayChunkWriter& writer,
+                                     size_t size) {
+    CheckWrite(size);
+    plan_->AppendArrayPayload(writer, size);
+}
+
+void
 MmapChunkTarget::keep_alive(std::shared_ptr<const void> owner) {
     CheckWrite(0);
     plan_->KeepAlive(std::move(owner));
