@@ -26,6 +26,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 	"go.opentelemetry.io/otel"
 	"go.uber.org/atomic"
@@ -168,10 +169,9 @@ type shardDelegator struct {
 	deleteMut    sync.RWMutex
 	deleteBuffer deletebuffer.DeleteBuffer[*deletebuffer.Item]
 
-	sf          conc.Singleflight[struct{}]
-	loader      segments.Loader
-	tsCond      *syncutil.ContextCond
-	latestTsafe *atomic.Uint64
+	sf            conc.Singleflight[struct{}]
+	loader        segments.Loader
+	tsafeNotifier syncutil.WatermarkNotifier
 	// queryHook
 	queryHook      optimizers.QueryHook
 	partitionStats map[UniqueID]*storage.PartitionStatsSnapshot
@@ -1315,13 +1315,13 @@ func (sd *shardDelegator) waitTSafe(ctx context.Context, ts uint64) (uint64, err
 	log := sd.getLogger(ctx)
 
 	// Fast path: tSafe already meets the guarantee timestamp.
-	latestTSafe := sd.latestTsafe.Load()
+	latestTSafe := sd.tsafeNotifier.Current()
 	if latestTSafe >= ts {
 		return latestTSafe, nil
 	}
 
 	// Slow path: tSafe has not yet reached the guarantee timestamp,
-	// need to wait for tSafe to advance via condition variable.
+	// wait for tSafe to advance.
 
 	// check whether tsafe downgraded
 	if paramtable.Get().QueryNodeCfg.DowngradeTsafe.GetAsBool() {
@@ -1349,32 +1349,32 @@ func (sd *shardDelegator) waitTSafe(ctx context.Context, ts uint64) (uint64, err
 	// (e.g. forward delete retrying against a dead QueryNode).
 	stallTimeout := paramtable.Get().QueryNodeCfg.WaitTsafeStallTimeout.GetAsDurationByParse()
 
-	// Standard condition variable pattern: Lock → for !condition { Wait } → Unlock
-	sd.tsCond.L.Lock()
-	for sd.latestTsafe.Load() < ts && sd.Serviceable() {
-		stallCtx, stallCancel := context.WithTimeout(ctx, stallTimeout)
-		err := sd.tsCond.Wait(stallCtx)
-		stallCancel()
-		if err != nil {
-			// Wait returned without holding the lock.
-			if ctx.Err() != nil {
-				return 0, ctx.Err()
-			}
-			// No broadcast within stallTimeout — tSafe is stalled.
-			log.Warn(ctx, "tsafe stall detected, fast-fail to allow proxy failover",
-				mlog.Uint64("currentTsafe", sd.latestTsafe.Load()),
-				mlog.Uint64("targetTs", ts),
-				mlog.Duration("stallTimeout", stallTimeout),
-			)
-			return 0, WrapErrTsLagTooLarge(sd.vchannelName, gt.Sub(st), stallTimeout)
-		}
-		// Woken by broadcast with lock re-acquired, loop back to re-check condition.
+	if !sd.Serviceable() {
+		return 0, merr.WrapErrChannelNotAvailable(sd.vchannelName, "delegator closed during wait tsafe")
 	}
-	current := sd.latestTsafe.Load()
-	serviceable := sd.Serviceable()
-	sd.tsCond.L.Unlock()
-
-	if !serviceable {
+	var err error
+	current := sd.tsafeNotifier.Current()
+	if stallTimeout <= 0 && current < ts {
+		// The legacy configuration treats a nonpositive timeout as already expired.
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		err = syncutil.ErrWatermarkStalled
+	} else {
+		current, err = sd.tsafeNotifier.WaitWithStallTimeout(ctx, ts, stallTimeout)
+	}
+	if errors.Is(err, syncutil.ErrWatermarkStalled) {
+		log.Warn(ctx, "tsafe stall detected, fast-fail to allow proxy failover",
+			mlog.Uint64("currentTsafe", current),
+			mlog.Uint64("targetTs", ts),
+			mlog.Duration("stallTimeout", stallTimeout),
+		)
+		return 0, WrapErrTsLagTooLarge(sd.vchannelName, gt.Sub(st), stallTimeout)
+	}
+	if err != nil {
+		return 0, err
+	}
+	if !sd.Serviceable() {
 		return 0, merr.WrapErrChannelNotAvailable(sd.vchannelName, "delegator closed during wait tsafe")
 	}
 	return current, nil
@@ -1419,17 +1419,10 @@ func (sd *shardDelegator) UpdateTSafe(tsafe uint64) {
 		mlog.Int64("collectionID", sd.collectionID),
 		mlog.String("vchannel", sd.vchannelName),
 		mlog.Time("tsafe", tsoutil.PhysicalTime(tsafe)),
-		mlog.Time("latestTSafe", tsoutil.PhysicalTime(sd.latestTsafe.Load())))
-	if tsafe <= sd.latestTsafe.Load() {
+		mlog.Time("latestTSafe", tsoutil.PhysicalTime(sd.tsafeNotifier.Current())))
+	if !sd.tsafeNotifier.Advance(tsafe) {
 		return
 	}
-
-	// Store and broadcast under lock to prevent lost wakeups:
-	// without the lock, a waiter could observe the old tSafe, then enter
-	// Wait() after the broadcast has already fired, missing the notification.
-	sd.tsCond.LockAndBroadcast()
-	sd.latestTsafe.Store(tsafe)
-	sd.tsCond.L.Unlock()
 
 	// Check if caught up with streaming data (all fields are atomic, no lock needed)
 	if sd.catchingUpStreamingData.Load() {
@@ -1452,7 +1445,7 @@ func (sd *shardDelegator) UpdateTSafe(tsafe uint64) {
 }
 
 func (sd *shardDelegator) GetTSafe() uint64 {
-	return sd.latestTsafe.Load()
+	return sd.tsafeNotifier.Current()
 }
 
 // CatchingUpStreamingData returns true if delegator is still catching up with streaming data.
@@ -1573,9 +1566,7 @@ func (w *StatusWrapper) GetStatus() *commonpb.Status {
 func (sd *shardDelegator) Close() {
 	sd.lifetime.SetState(lifetime.Stopped)
 	sd.lifetime.Close()
-	// broadcast to all waitTsafe to quit
-	sd.tsCond.LockAndBroadcast()
-	sd.tsCond.L.Unlock()
+	sd.tsafeNotifier.Close(merr.WrapErrChannelNotAvailable(sd.vchannelName, "delegator closed during wait tsafe"))
 	sd.lifetime.Wait()
 
 	sd.distribution.Close()
@@ -1706,7 +1697,6 @@ func NewShardDelegator(ctx context.Context, collectionID UniqueID, replicaID Uni
 		distribution:      NewDistribution(channel, queryView),
 		deleteBuffer: deletebuffer.NewListDeleteBuffer[*deletebuffer.Item](startTs, sizePerBlock,
 			[]string{paramtable.GetStringNodeID(), channel}),
-		latestTsafe:                   atomic.NewUint64(startTs),
 		loader:                        loader,
 		queryHook:                     queryHook,
 		chunkManager:                  chunkManager,
@@ -1734,7 +1724,7 @@ func NewShardDelegator(ctx context.Context, collectionID UniqueID, replicaID Uni
 	}
 	sd.collectionVersion.Store(schemaVersion)
 
-	sd.tsCond = syncutil.NewContextCond(&sync.Mutex{})
+	sd.tsafeNotifier.Advance(startTs)
 	paramtable.Get().Watch(paramtable.Get().QueryNodeCfg.DelegatorPostLoadConcurrencyFactor.Key, postLoadConfigHandler)
 	log.Info(ctx, "finish build new shardDelegator")
 	return sd, nil

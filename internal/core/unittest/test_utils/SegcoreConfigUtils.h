@@ -58,7 +58,15 @@ class ScopedSegcoreConfigRestore {
               RefineTypeToConfigStringForTest(config.get_refine_quant_type())),
           refine_with_quant_flag_(config.get_refine_with_quant_flag()),
           growing_index_build_thread_rate_(
-              config.get_growing_index_build_thread_rate()) {
+              config.get_growing_index_build_thread_rate()),
+          enable_async_growing_index_build_(
+              config.get_enable_async_growing_index_build()),
+          async_growing_index_finalize_budget_ms_(
+              config.get_async_growing_index_finalize_budget_ms()),
+          async_growing_index_catchup_deadline_ms_(
+              config.get_async_growing_index_catchup_deadline_ms()),
+          growing_index_build_pool_ratio_(
+              config.get_growing_index_build_pool_ratio()) {
     }
 
     ~ScopedSegcoreConfigRestore() {
@@ -77,6 +85,14 @@ class ScopedSegcoreConfigRestore {
         config_.set_refine_with_quant_flag(refine_with_quant_flag_);
         config_.set_growing_index_build_thread_rate(
             growing_index_build_thread_rate_);
+        config_.set_enable_async_growing_index_build(
+            enable_async_growing_index_build_);
+        config_.set_async_growing_index_finalize_budget_ms(
+            async_growing_index_finalize_budget_ms_);
+        config_.set_async_growing_index_catchup_deadline_ms(
+            async_growing_index_catchup_deadline_ms_);
+        config_.set_growing_index_build_pool_ratio(
+            growing_index_build_pool_ratio_);
     }
 
     ScopedSegcoreConfigRestore(const ScopedSegcoreConfigRestore&) = delete;
@@ -98,6 +114,10 @@ class ScopedSegcoreConfigRestore {
     std::string refine_quant_type_;
     bool refine_with_quant_flag_;
     float growing_index_build_thread_rate_;
+    bool enable_async_growing_index_build_;
+    int64_t async_growing_index_finalize_budget_ms_;
+    int64_t async_growing_index_catchup_deadline_ms_;
+    float growing_index_build_pool_ratio_;
 };
 
 struct InterimIndexConfigForTest {

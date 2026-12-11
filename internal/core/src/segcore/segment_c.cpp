@@ -247,6 +247,16 @@ ImportLoadColumnGroups(const void* manifest) {
     return groups;
 }
 
+static milvus::segcore::ManifestFieldMetadata
+ImportManifestFieldMetadata(const void* manifest) {
+    if (manifest == nullptr) {
+        return {};
+    }
+    return {ImportLoadColumnGroups(manifest),
+            ReadExternalStructBindings(
+                *static_cast<const LoonManifest*>(manifest))};
+}
+
 CStatus
 NewSealedSegmentWithCollection(CCollection collection,
                                int64_t segment_id,
@@ -298,7 +308,8 @@ NewSealedSegmentWithManifest(CCollection collection,
                 milvus::segcore::SegcoreConfig::default_config(),
                 segment_id,
                 sorted);
-        segment->SetLoadInfo(std::move(info), ImportLoadColumnGroups(manifest));
+        segment->SetLoadInfo(std::move(info),
+                             ImportManifestFieldMetadata(manifest));
         *output = segment.release();
         return milvus::SuccessCStatus();
     }
@@ -362,12 +373,12 @@ AsyncReopenSealedSegmentWithManifest(CTraceContext trace,
                 static_cast<milvus::segcore::SegmentInterface*>(c_segment));
         AssertInfo(segment != nullptr,
                    "borrowed schema reopen requires a sealed segment");
-        std::shared_ptr<milvus_storage::api::ColumnGroups> column_groups;
+        milvus::segcore::ManifestFieldMetadata metadata;
         if (manifest != nullptr) {
-            column_groups =
-                segment->GetCachedColumnGroupsForManifest(info.manifest_path());
-            if (column_groups == nullptr) {
-                column_groups = ImportLoadColumnGroups(manifest);
+            metadata =
+                segment->GetCachedMetadataForManifest(info.manifest_path());
+            if (!metadata.groups) {
+                metadata = ImportManifestFieldMetadata(manifest);
             }
         }
         auto layout =
@@ -386,10 +397,10 @@ AsyncReopenSealedSegmentWithManifest(CTraceContext trace,
              sequence_id,
              info = std::move(info),
              layout = std::move(layout),
-             column_groups = std::move(column_groups)](
-                folly::CancellationToken token) -> bool* {
+             metadata =
+                 std::move(metadata)](folly::CancellationToken token) -> bool* {
                 milvus::OpContext ctx(token, sequence_id);
-                segment->Reopen(&ctx, info, layout, column_groups);
+                segment->Reopen(&ctx, info, layout, metadata);
                 return nullptr;
             },
             milvus::futures::PoolType::kLoad);

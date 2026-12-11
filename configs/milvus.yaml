@@ -725,6 +725,17 @@ queryNode:
       subDim: 4 # interim index sub dim, recommend to (subDim % vector dim == 0)
       refineRatio: 4.5 # interim index parameters, should set to be >= 1.0
       indexBuildRatio: 0.1 # the ratio of building interim index rows count with max row count of a flush segment, should set to be < 1.0
+      # build the first growing interim index in a background pool instead of on the insert path.
+      # Hot-updatable; a change only affects growing segments created afterwards.
+      # Set true to enable the asynchronous build; false keeps the legacy synchronous build.
+      asyncGrowingBuild: false
+      # maximum estimated time in milliseconds allowed for the final locked catch-up of an async growing interim index.
+      # Hot-updatable; a change only affects growing segments created afterwards.
+      asyncGrowingFinalizeBudgetMs: 20
+      # maximum total time in milliseconds for async growing interim-index catch-up after the first build.
+      # When the deadline expires before the final gap fits the finalize budget, the unpublished index is discarded and the segment permanently falls back to raw search.
+      # Hot-updatable; a change only affects growing segments created afterwards.
+      asyncGrowingCatchupDeadlineMs: 30000
       refineQuantType: NONE # Data representation of SCANN_DVR index, options: 'NONE', 'FLOAT16', 'BFLOAT16' and 'UINT8'
       refineWithQuant: true # whether to use refineQuantType to refine for faster but loss a little precision
       denseVectorIndexType: IVF_FLAT_CC # Dense vector intermin index type
@@ -1070,7 +1081,8 @@ dataCoord:
   taskRetryBackoffMaxInterval: 60 # Maximum backoff in seconds between re-dispatches of a task that keeps failing on workers.
   brokerTimeout: 5000 # 5000ms, dataCoord broker rpc timeout
   segmentChange:
-    enabled: false # Experimental opt-in for staged segment membership publication. Do not enable in production until L0 and clustering fairness is implemented: continuous Flush-to-Sort groups can starve L0 delete and clustering compaction. Existing groups finish after disabling this switch. Flush keeps its synchronous version handshake; content-only updates retain their existing protocol.
+    enabled: false # Stage segment membership changes until outputs are ready for queries. Leave disabled in production until L0 and clustering compaction have bounded admission. Existing groups finish after this switch is disabled.
+    checkInterval: 1 # Retry interval in seconds for pending segment change publication. Notifications drive immediate checks; dataCoord.taskCheckInterval controls full reconciliation and cleanup. Requires restart.
     stagingTimeout: 3600 # The maximum duration in seconds that eligible compaction segment change groups may wait for readiness before aborting. Import, clustering, copy and external refresh use their producer lifecycle instead.
     maxMembersPerGroup: 512 # The maximum number of output segments one segment change group may carry before oversized task outputs are split into sequentially published subgroups.
   autoBalance: true # Enable auto balance

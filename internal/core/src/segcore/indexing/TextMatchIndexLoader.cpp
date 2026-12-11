@@ -18,9 +18,12 @@
 #include "common/Utils.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <string>
+#include <string_view>
 #include <utility>
 #include "folly/ScopeGuard.h"
 #include "folly/coro/BlockingWait.h"
@@ -61,6 +64,32 @@ IsPackedV3(const std::vector<std::string>& paths) {
 
 namespace {
 
+// Bound the element document count using the capacity validated in the schema.
+int64_t
+EstimateElementDocumentCount(const proto::schema::FieldSchema& schema,
+                             int64_t num_rows) {
+    int64_t capacity = 1;
+    for (const auto& param : schema.type_params()) {
+        if (param.key() != "max_capacity") {
+            continue;
+        }
+        std::string_view value = param.value();
+        if (value.starts_with('+')) {
+            value.remove_prefix(1);
+        }
+        int64_t parsed = 0;
+        const auto* end = value.data() + value.size();
+        const auto [ptr, ec] = std::from_chars(value.data(), end, parsed);
+        if (ec == std::errc{} && ptr == end) {
+            capacity = std::max(capacity, parsed);
+        }
+    }
+    const auto max = std::numeric_limits<int64_t>::max();
+    return num_rows > max / capacity
+               ? max
+               : std::max<int64_t>(num_rows, 0) * capacity;
+}
+
 int64_t
 EstimateValidityBitmapBytes(int64_t num_rows) {
     constexpr int64_t kWordBytes = sizeof(uint64_t);
@@ -80,6 +109,7 @@ TextMatchIndexLoader::TextMatchIndexLoader(
     milvus::OpContext* op_ctx)
     : load_info_(std::move(load_info)),
       file_manager_context_(std::move(file_manager_context)),
+      estimated_document_count_(load_info_.num_rows),
       config_(std::move(config)),
       key_(fmt::format(
           "seg_{}_textindex_{}", load_info_.segment_id, load_info_.field_id)),
@@ -108,6 +138,8 @@ TextMatchIndexLoader::TextMatchIndexLoader(
     // The segment row count cannot validate the cardinality of an element index.
     // Its reader obtains the document count from the persisted Tantivy index.
     if (elements) {
+        estimated_document_count_ =
+            EstimateElementDocumentCount(schema, load_info_.num_rows);
         config_.erase(INDEX_NUM_ROWS_KEY);
     } else {
         config_[INDEX_NUM_ROWS_KEY] = load_info_.num_rows;
@@ -142,7 +174,7 @@ TextMatchIndexLoader::TextMatchIndexLoader(
             {{index::INDEX_TYPE, index::INVERTED_INDEX_TYPE},
              {index::SCALAR_INDEX_ENGINE_VERSION, "3"}},
             load_info_.enable_mmap,
-            load_info_.num_rows,
+            estimated_document_count_,
             *files,
             file_manager_context_,
             storage::ArtifactStorageNamespace::TextLog,
@@ -172,7 +204,7 @@ TextMatchIndexLoader::TextMatchIndexLoader(
                 load_info_.index_size,
                 params,
                 load_info_.enable_mmap,
-                load_info_.num_rows,
+                estimated_document_count_,
                 *prepared_source_);
         };
         file_load_resource_request_ =
@@ -203,7 +235,7 @@ TextMatchIndexLoader::EstimatedResources() const {
     }
     // ignore the cid checking, because there is only one cell
     // Sync legacy files are decoded directly into one staging directory.
-    auto bitmap_bytes = EstimateValidityBitmapBytes(load_info_.num_rows);
+    auto bitmap_bytes = EstimateValidityBitmapBytes(estimated_document_count_);
     auto resident_bytes =
         bitmap_bytes +
         static_cast<int64_t>(index::kScalarIndexFixedResidentBytes);

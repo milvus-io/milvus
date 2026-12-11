@@ -197,6 +197,7 @@ func TestImportUtil_NewImportTasks(t *testing.T) {
 			JobID:        1,
 			CollectionID: 2,
 			Schema: &schemapb.CollectionSchema{
+				Version: 3,
 				Fields: []*schemapb.FieldSchema{
 					{
 						FieldID:      100,
@@ -213,7 +214,11 @@ func TestImportUtil_NewImportTasks(t *testing.T) {
 		id := rand.Int63()
 		return id, id + n, nil
 	})
-	alloc.EXPECT().AllocID(mock.Anything).Return(rand.Int63(), nil)
+	var segmentID int64
+	alloc.EXPECT().AllocID(mock.Anything).RunAndReturn(func(context.Context) (int64, error) {
+		segmentID++
+		return segmentID, nil
+	})
 	alloc.EXPECT().AllocTimestamp(mock.Anything).Return(rand.Uint64(), nil)
 
 	catalog := mocks.NewDataCoordCatalog(t)
@@ -242,6 +247,9 @@ func TestImportUtil_NewImportTasks(t *testing.T) {
 	for _, task := range tasks {
 		segmentIDs := task.(*Task).GetSegmentIDs()
 		assert.Equal(t, 3, len(segmentIDs))
+		for _, id := range segmentIDs {
+			assert.Equal(t, job.GetSchema().GetVersion(), mt.GetSegment(t.Context(), id).GetSchemaVersion())
+		}
 	}
 }
 

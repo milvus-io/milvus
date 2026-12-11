@@ -110,8 +110,7 @@ func (r *Runtime) prepareSegments(ctx context.Context, view walview.VChannelWALV
 			return err
 		}
 	}
-	r.markGrowingTimeTick(view.BaseGrowingTimeTick)
-	r.markTransformTimeTick(view.BaseTransformTimeTick)
+	r.markTimeTicks(view.BaseGrowingTimeTick, view.BaseTransformTimeTick)
 	return nil
 }
 

@@ -255,6 +255,11 @@ behavior.
 
 ## GC coverage and limits
 
+- A dropped segment with a seal version remains protected while a retained
+  pre-seal DataView can still read it as growing. The independent TEXT LOB
+  sweep also retains files referenced by the manifests of these segments and
+  of segments protected by retained sealed views or their compaction lineage.
+
 - V1/V2: delete recorded files and periodically scan standard layouts for
   orphans, including independent `bm25_stats` files.
 - Dropped V3 segments: remove the manifest base directory, including data and

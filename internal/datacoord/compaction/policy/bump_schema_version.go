@@ -29,6 +29,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/compaction/view"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/views/coord/resource"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -87,6 +88,15 @@ func (policy *BumpSchemaVersionPolicy) staleFlushedSegments(collectionID int64, 
 }
 
 func (policy *BumpSchemaVersionPolicy) Trigger(ctx context.Context) (map[CompactionTriggerType][]view.CompactionView, error) {
+	return policy.trigger(ctx, false)
+}
+
+// TriggerRequired selects only outstanding schema changes that need stored data rewritten.
+func (policy *BumpSchemaVersionPolicy) TriggerRequired(ctx context.Context) (map[CompactionTriggerType][]view.CompactionView, error) {
+	return policy.trigger(ctx, true)
+}
+
+func (policy *BumpSchemaVersionPolicy) trigger(ctx context.Context, requiredOnly bool) (map[CompactionTriggerType][]view.CompactionView, error) {
 	collections := policy.meta.CollectionsForPreparation(ctx)
 	events := make(map[CompactionTriggerType][]view.CompactionView)
 
@@ -107,6 +117,13 @@ func (policy *BumpSchemaVersionPolicy) Trigger(ctx context.Context) (map[Compact
 			continue
 		}
 		collectionID := collection.ID
+		if requiredOnly {
+			published := policy.meta.GetCollection(collectionID)
+			if published == nil || collection.Schema.GetVersion() <= published.Schema.GetVersion() ||
+				!resource.SchemaRequiresMaterialization(published.Schema, collection.Schema) {
+				continue
+			}
+		}
 		// The collection cache publishes replacements. Keep this schema reference
 		// so candidate selection and the task snapshot use the same version.
 		schema := collection.Schema

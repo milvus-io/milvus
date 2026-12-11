@@ -508,6 +508,10 @@ message SegmentInfo {
   // Canonical manifest identity at which DataCoord last verified stats.field_logical_sizes.
   // Older coordinators may retain unknown stats fields when replacing a manifest at the same row count.
   string field_logical_sizes_manifest = 44;
+  // Job ID of the last external collection refresh patch committed to this segment.
+  // Persisted atomically with manifest_path so crash recovery recognizes an applied
+  // refresh patch even if a subsequent index or stats commit advances manifest_path.
+  int64 last_external_refresh_job_id = 45;
 }
 
 // Completed index inventory. File ownership remains in the pinned manifest.
@@ -1438,6 +1442,9 @@ message CopySegmentResult {
   optional bool manifest_index_rewritten = 11;
   repeated int64 manifest_index_build_ids = 12;
   FieldLogicalSizes field_logical_sizes = 13;
+  // Physical statistics observed by the copy worker from the copied StorageV3
+  // manifest and copied object byte sizes. Absent on older workers or V1/V2.
+  Statistics stats = 14;
 }
 
 // CopySegmentTask represents a copy segment task that copies segment data and optionally indexes
@@ -2073,6 +2080,9 @@ message ExternalCollectionRefreshTask {
   string result_path = 22;
   // SHA-256 checksum of the serialized task result payload.
   bytes result_checksum = 23;
+  // Catalog manifest paths of owned baseline segments captured when the task
+  // was dispatched to a worker, used for exact-base CAS on same-ID patches.
+  map<int64, string> owned_segment_base_manifests = 24;
 }
 
 message GetRefreshExternalCollectionProgressResponse {
@@ -2160,6 +2170,10 @@ message SegmentDescription {
   // manifest index reads when false; old snapshots leave it absent.
   optional bool manifest_has_index = 19;
   FieldLogicalSizes field_logical_sizes = 20;
+  // Aggregate statistics captured from the source segment.
+  // Preserves insert/stats/delta byte counts and resource metadata for
+  // manifest-backed StorageV3 segments whose FieldBinlog arrays are empty.
+  Statistics stats = 21;
 }
 
 message CollectionDescription {

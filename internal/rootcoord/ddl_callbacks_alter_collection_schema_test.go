@@ -2537,7 +2537,7 @@ func TestAlterCollectionV2AckCallbackCascadesDroppedStructSubFieldIndex(t *testi
 	require.Equal(t, []int64{201}, droppedIndexIDs)
 }
 
-func TestDDLCallbacksOrdinaryExternalRejectsAddStructSubField(t *testing.T) {
+func TestDDLCallbacksOrdinaryExternalAddStructSubField(t *testing.T) {
 	core := initStreamingSystemAndCore(t)
 	ctx := context.Background()
 	dbName := "testDB" + funcutil.RandomString(10)
@@ -2545,7 +2545,7 @@ func TestDDLCallbacksOrdinaryExternalRejectsAddStructSubField(t *testing.T) {
 	status, err := core.CreateDatabase(ctx, &milvuspb.CreateDatabaseRequest{DbName: dbName})
 	require.NoError(t, merr.CheckRPCCall(status, err))
 	profileStruct := newRootAddStructFieldSchema("profile")
-	profileStruct.ExternalField = "profile"
+	profileStruct.ExternalField = "source"
 	schema := &schemapb.CollectionSchema{
 		Name:           name,
 		ExternalSource: "s3://bucket/data", ExternalSpec: `{"format":"parquet","extfs":{"anonymous":"true","region":"us-east-1","cloud_provider":"aws"}}`,
@@ -2560,14 +2560,19 @@ func TestDDLCallbacksOrdinaryExternalRejectsAddStructSubField(t *testing.T) {
 	require.NoError(t, merr.CheckRPCCall(status, err))
 	before, err := core.meta.GetCollectionByName(ctx, dbName, name, typeutil.MaxTimestamp, false)
 	require.NoError(t, err)
-	beforeSchema := before.ToCollectionSchemaPB()
+	beforeCount := len(before.StructArrayFields[0].Fields)
 	field := &schemapb.FieldSchema{
-		Name: "profile[new_scalar]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64,
+		ExternalField: "new_scalar", Name: "profile[new_scalar]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64,
 		ElementNullable: true, TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxCapacityKey, Value: "16"}},
 	}
 	response, err := core.AlterCollectionSchema(ctx, buildAlterSchemaAddFieldSchemaReq(dbName, name, field, false))
-	require.ErrorIs(t, merr.CheckRPCCall(response.GetAlterStatus(), err), merr.ErrParameterInvalid)
+	require.NoError(t, merr.CheckRPCCall(response.GetAlterStatus(), err))
 	after, err := core.meta.GetCollectionByName(ctx, dbName, name, typeutil.MaxTimestamp, false)
 	require.NoError(t, err)
-	require.True(t, proto.Equal(beforeSchema, after.ToCollectionSchemaPB()), "rejected child addition must not change collection metadata")
+	children := after.ToCollectionSchemaPB().GetStructArrayFields()[0].GetFields()
+	require.Len(t, children, beforeCount+1)
+	added := children[beforeCount]
+	require.Equal(t, "source[new_scalar]", added.GetExternalField())
+	require.Greater(t, added.GetFieldID(), children[beforeCount-1].GetFieldID())
+	require.True(t, schemautil.IsAddedStructSubField(added))
 }

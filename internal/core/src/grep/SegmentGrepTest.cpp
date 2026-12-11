@@ -7,6 +7,7 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 
 #include <gtest/gtest.h>
+#include <folly/ScopeGuard.h>
 #include <numeric>
 #include <limits>
 #include <nlohmann/json.hpp>
@@ -15,6 +16,7 @@
 #include <arrow/c/bridge.h>
 #include <arrow/c/abi.h>
 #include "grep/segment_grep_c.h"
+#include "grep/SegmentGrepTestHooks.h"
 #include "index/contracts/query/INgramReader.h"
 #include "index/contracts/query/INullReader.h"
 #include "exec/expression/ExprIndexIntegrationTestUtils.h"
@@ -1909,6 +1911,26 @@ TEST_P(GrepScanTest, CumulativeResultBudget) {
     options.limit = 100;
     options.max_result_bytes = 1024;
     Scan(std::vector<int64_t>(100, 2), "timeout", InvalidParameter);
+}
+
+TEST_P(GrepScanTest, CancellationDuringExecution) {
+    Load(std::vector<std::string>(20000, std::string(512, 'x')),
+         std::vector<bool>(20000, true));
+    std::vector<int64_t> offsets(20000);
+    std::iota(offsets.begin(), offsets.end(), 0);
+    folly::CancellationSource source;
+    int batches = 0;
+    auto previous = milvus::grep::SetSegmentGrepBatchObserverForTesting([&] {
+        if (++batches == 2) {
+            source.requestCancellation();
+        }
+    });
+    auto restore = folly::makeGuard([&] {
+        milvus::grep::SetSegmentGrepBatchObserverForTesting(
+            std::move(previous));
+    });
+    Scan(offsets, "timeout", FollyCancel, &source);
+    EXPECT_EQ(batches, 2);
 }
 
 TEST_P(GrepScanTest, PersistedInvalidUtf8IsSystemError) {

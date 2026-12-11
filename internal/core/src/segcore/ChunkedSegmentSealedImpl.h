@@ -388,7 +388,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     Reopen(milvus::OpContext* op_ctx,
            const milvus::proto::segcore::SegmentLoadInfo& new_load_info,
            SealedFieldLayoutPtr fields,
-           std::shared_ptr<milvus_storage::api::ColumnGroups> groups);
+           ManifestFieldMetadata metadata);
 
     void
     LazyCheckSchema(SchemaPtr sch, milvus::OpContext* op_ctx) override;
@@ -398,10 +398,10 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
 
     void
     SetLoadInfo(milvus::proto::segcore::SegmentLoadInfo load_info,
-                std::shared_ptr<milvus_storage::api::ColumnGroups> groups);
+                ManifestFieldMetadata metadata);
 
-    [[nodiscard]] std::shared_ptr<milvus_storage::api::ColumnGroups>
-    GetCachedColumnGroupsForManifest(const std::string& manifest_path) const;
+    [[nodiscard]] ManifestFieldMetadata
+    GetCachedMetadataForManifest(const std::string& manifest_path) const;
 
     void
     SetCommitTimestamp(uint64_t ts) override;
@@ -1725,6 +1725,10 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         void
         StageVectorIndexMutationLocked(
             std::shared_ptr<IndexInventory::Entry> entry, bool drop_existing);
+
+        // Detach text readers from the staged runtime. Retire them on publish.
+        void
+        StageTextIndexDropLocked(FieldId field_id);
 
         void
         StageVectorIndexDropLocked(FieldId field_id) {

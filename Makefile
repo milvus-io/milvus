@@ -98,8 +98,7 @@ ifdef TANTIVY_FEATURES
 	tantivy_features = ${TANTIVY_FEATURES}
 endif
 
-# FIPS: set TANTIVY_ANALYZER_REMOTE_TLS=OFF to compile rustls/ring
-# out of tantivy-binding (Lindera HTTPS fetch + gRPC tokenizer TLS).
+# FIPS builds always use offline analyzers; this option controls other builds.
 tantivy_analyzer_remote_tls = ON
 ifdef TANTIVY_ANALYZER_REMOTE_TLS
 	tantivy_analyzer_remote_tls = ${TANTIVY_ANALYZER_REMOTE_TLS}
@@ -170,13 +169,12 @@ $(error FIPS build tags must not contain literal quote characters)
 endif
 	override GOFIPS140 := $(GO_FIPS_SNAPSHOT)
 	export GOFIPS140
-	# Go accepts whitespace-separated or comma-separated tags. Normalize custom
-	# lists before adding a required tag so the Go tool sees it as its own tag.
+	# Normalize custom tags and use Conan's librdkafka in FIPS builds.
 	empty :=
 	space := $(empty) $(empty)
 	comma := ,
 	fips_go_tags := $(subst $(comma), ,$(MILVUS_GO_BUILD_TAGS)$(asan_go_tag)$(cuda_go_tag))
-	override MILVUS_GO_BUILD_TAGS := $(subst $(space),$(comma),$(strip $(filter-out milvus_fips,$(fips_go_tags)) milvus_fips))
+	override MILVUS_GO_BUILD_TAGS := $(subst $(space),$(comma),$(strip dynamic $(filter-out dynamic milvus_fips,$(fips_go_tags)) milvus_fips))
 else
 	MILVUS_GO_BUILD_TAGS := $(MILVUS_GO_BUILD_TAGS)$(asan_go_tag)$(cuda_go_tag)
 endif

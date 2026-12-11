@@ -350,11 +350,12 @@ func (t *CopySegmentTask) copySegments() error {
 		if err != nil {
 			return err
 		}
-		copied, err := copySegmentFiles(ctx, t.copyPermits, items, t.targetStore, t.sourceBucket, t.targetBucket, WrapLogFields(t))
+		copied, copiedSizes, err := copySegmentFilesWithSizes(ctx, t.copyPermits, items, t.targetStore, t.sourceBucket, t.targetBucket, WrapLogFields(t))
 		createdFiles[i] = copied // Retain confirmed writes, including cancellation races.
 		if err != nil {
 			return err
 		}
+		plan.copiedSizes = copiedSizes
 		result, created, err := completeSegmentCopy(ctx, t.req.GetStorageConfig(), source, targets[i], plan)
 		createdFiles[i] = append(createdFiles[i], created...)
 		if err == nil {

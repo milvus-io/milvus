@@ -25,6 +25,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
 	"github.com/milvus-io/milvus/pkg/v3/storagev2"
@@ -188,6 +189,33 @@ func copySnapshotExportSegment(
 		return err
 	}
 	// Encode under the same task permit; do not reread source Avro or mutate it.
+	if segment.GetStorageVersion() >= storageV3 &&
+		segment.GetStats().GetInsertBinlogSize() <= 0 &&
+		len(segment.GetBinlogs()) > 0 {
+		var schema *schemapb.CollectionSchema
+		if snapshot.Collection != nil {
+			schema = snapshot.Collection.GetSchema()
+		}
+		derived, _ := format.DeriveSegmentStatsFromBinlogs(
+			segment.GetBinlogs(),
+			segment.GetStatslogs(),
+			segment.GetBm25Statslogs(),
+			segment.GetDeltalogs(),
+			schema,
+			segment.GetNumOfRows(),
+		)
+		if format.HasNonEmptySegmentStats(derived) {
+			segment = proto.Clone(segment).(*datapb.SegmentDescription)
+			if format.HasNonEmptySegmentStats(segment.GetStats()) {
+				format.MergeMissingSegmentStats(segment.Stats, derived)
+				if segment.Stats.GetInsertBinlogSize() <= 0 && derived.GetInsertBinlogSize() > 0 {
+					segment.Stats.InsertBinlogSize = format.CapInsertBinlogSize(segment.Stats, derived.GetInsertBinlogSize())
+				}
+			} else {
+				segment.Stats = derived
+			}
+		}
+	}
 	if err := CopyFiles(ctx, []FileCopy{manifest}, permits, func(writeCtx context.Context, file FileCopy) error {
 		data, err := marshalSnapshotExportManifest(segment, sourceRoot, targetRoot)
 		if err != nil {
@@ -361,6 +389,12 @@ func snapshotExportSourceRoot(snapshot *snapshotData, sourceRoot string) (string
 // unchanged; native manifests retain their relative references and copied bytes.
 func marshalSnapshotExportManifest(source *datapb.SegmentDescription, sourceRoot, targetRoot string) ([]byte, error) {
 	segment := proto.Clone(source).(*datapb.SegmentDescription)
+	if segment.Stats != nil {
+		segment.Stats.FieldLogicalSizes = nil
+		if !format.HasNonEmptySegmentStats(segment.Stats) {
+			segment.Stats = nil
+		}
+	}
 	includeManifestOwned := segment.GetStorageVersion() < storageV3
 	if !includeManifestOwned {
 		segment.Binlogs = nil // V3 insert paths are legacy placeholders, not files.

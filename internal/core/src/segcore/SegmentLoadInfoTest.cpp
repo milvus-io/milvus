@@ -1940,6 +1940,64 @@ TEST_F(SegmentLoadInfoTest, ComputeDiffTextIndexCreatedFromRawData) {
     EXPECT_TRUE(diff.text_indexes_to_load.empty());
 }
 
+TEST_F(SegmentLoadInfoTest, ComputeDiffTextIndexReplacesLocalReader) {
+    auto schema = CreateSchemaWithTextMatchField();
+    const FieldId field_id(102);
+    proto::segcore::SegmentLoadInfo proto;
+    proto.set_segmentid(100);
+    proto.set_num_of_rows(1000);
+    SegmentLoadInfo current(proto, schema);
+    current.SetTextIndexCreated(field_id);
+
+    auto& stats = (*proto.mutable_textstatslogs())[field_id.get()];
+    stats.set_fieldid(field_id.get());
+    stats.set_buildid(5001);
+    stats.add_files("/path/to/text_index");
+    SegmentLoadInfo target(proto, schema);
+    const auto diff = current.ComputeDiff(target, LoadFieldsFor(schema));
+
+    ASSERT_EQ(diff.text_indexes_to_load.count(field_id), 1);
+    EXPECT_EQ(diff.text_indexes_to_load.at(field_id)->buildid(), 5001);
+    EXPECT_TRUE(diff.text_indexes_to_create.empty());
+}
+
+TEST_F(SegmentLoadInfoTest, ComputeDiffReloadsChangedTextStats) {
+    auto schema = CreateSchemaWithTextMatchField();
+    const FieldId field_id(102);
+    proto::segcore::SegmentLoadInfo proto;
+    proto.set_segmentid(100);
+    proto.set_num_of_rows(1000);
+    auto& stats = (*proto.mutable_textstatslogs())[field_id.get()];
+    stats.set_fieldid(field_id.get());
+    stats.set_buildid(5001);
+    stats.set_version(1);
+    stats.set_base_path("/path/to/old");
+    stats.add_files("text_index");
+    SegmentLoadInfo current(proto, schema);
+
+    for (const auto replacement : {
+             +[](proto::segcore::TextIndexStats& stats) {
+                 stats.set_buildid(5002);
+             },
+             +[](proto::segcore::TextIndexStats& stats) {
+                 stats.set_version(2);
+             },
+             +[](proto::segcore::TextIndexStats& stats) {
+                 stats.set_files(0, "new");
+             },
+             +[](proto::segcore::TextIndexStats& stats) {
+                 stats.set_base_path("/new");
+             },
+         }) {
+        auto target_proto = proto;
+        replacement((*target_proto.mutable_textstatslogs())[field_id.get()]);
+        SegmentLoadInfo target(target_proto, schema);
+        const auto diff = current.ComputeDiff(target, LoadFieldsFor(schema));
+        EXPECT_EQ(diff.text_indexes_to_load.count(field_id), 1);
+        EXPECT_TRUE(diff.text_indexes_to_create.empty());
+    }
+}
+
 TEST_F(SegmentLoadInfoTest, ComputeDiffTextIndexCreateForUnindexed) {
     // ComputeDiff: enable_match field without pre-built index and not yet
     // created -> should be in text_indexes_to_create
@@ -4644,6 +4702,49 @@ TEST(SealedFieldLayoutTest, EmptyPreloadsKeepSelectedFieldsOnDemand) {
     EXPECT_EQ(lazy.WarmupPolicy(id, false, false).second, "disable");
     SealedFieldLayout legacy(schema, LoadScope::FromLegacySchema(*schema));
     EXPECT_TRUE(legacy.ShouldLoadField(id));
+}
+
+TEST(SealedFieldLayoutTest, ExternalStructBindingUsesIdentityAndOrigin) {
+    proto::schema::FieldSchema field;
+    field.set_fieldid(103);
+    field.set_name("items[b]");
+    field.set_external_field("source[b]");
+    field.set_data_type(proto::schema::DataType::ArrayOfVector);
+    field.set_element_type(proto::schema::DataType::FloatVector);
+    auto dim = field.add_type_params();
+    dim->set_key("dim");
+    dim->set_value("2");
+    auto original = FieldMeta::ParseFrom(field);
+    EXPECT_TRUE(IsOrdinaryExternalStructChildBound(original, true, nullptr));
+    auto marker = field.add_type_params();
+    marker->set_key("__struct_sub_field_added__");
+    marker->set_value("true");
+    auto added = FieldMeta::ParseFrom(field);
+    EXPECT_TRUE(
+        FieldMeta::ParseFrom(added.ToProto()).is_added_struct_sub_field());
+    EXPECT_FALSE(IsOrdinaryExternalStructChildBound(added, true, nullptr));
+    EXPECT_TRUE(IsOrdinaryExternalStructChildBound(added, false, nullptr));
+
+    milvus_storage::api::Manifest manifest;
+    EXPECT_FALSE(ReadExternalStructBindings(manifest));
+    auto& entries = manifest.stats()[kExternalStructBindingsStatKey].metadata;
+    entries["103"] = "source[a]";
+    EXPECT_FALSE(IsOrdinaryExternalStructChildBound(
+        added, true, ReadExternalStructBindings(manifest).get()));
+    entries["103"] = "source[b]";
+    EXPECT_TRUE(IsOrdinaryExternalStructChildBound(
+        added, true, ReadExternalStructBindings(manifest).get()));
+    for (const auto& key :
+         {"-1", "103x", "0103", "9223372036854775808", "104"}) {
+        entries[key] = std::string_view(key) == "104" ? "" : "source[b]";
+        try {
+            (void)ReadExternalStructBindings(manifest);
+            FAIL() << "accepted invalid binding " << key;
+        } catch (const SegcoreError& err) {
+            EXPECT_EQ(err.get_error_code(), DataFormatBroken);
+        }
+        entries.erase(key);
+    }
 }
 
 TEST(SealedFieldLayoutTest, OrdinaryStructProjectionRespectsLoadScope) {

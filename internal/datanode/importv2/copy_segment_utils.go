@@ -18,11 +18,13 @@ package importv2
 
 import (
 	"context"
+	"math"
 	"net/url"
 	"path"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -65,10 +67,15 @@ type SegmentFiles struct {
 	TextIndex    []string
 	JSONKeyIndex []string
 	JSONStats    []string
+
+	// Parsed StorageV3 manifest inventory (non-nil when enumerated from a native manifest).
+	Manifest *snapshotformat.NativeManifestFiles
 }
 
 type segmentCopyPlan struct {
-	mappings map[string]string
+	mappings    map[string]string
+	manifest    *snapshotformat.NativeManifestFiles
+	copiedSizes map[string]int64
 }
 
 // copyObjectWithTimeout bounds one provider-managed copy operation. Retrying
@@ -178,7 +185,7 @@ func collectSegmentFiles(ctx context.Context, sourceCM storage.ChunkManager,
 	if err != nil {
 		return nil, merr.Wrap(err, "failed to enumerate segment files")
 	}
-	files := &SegmentFiles{}
+	files := &SegmentFiles{Manifest: inventory.Manifest}
 	for _, ref := range inventory.Files {
 		nativeReference := ref.Type == snapshotstorage.SnapshotFileTypeStorageV3ManifestObject || ref.Type == snapshotstorage.SnapshotFileTypeStorageV3LOBFile
 		if source.GetIsExternalCollection() && nativeReference && strings.Contains(ref.Path, "://") {
@@ -329,15 +336,15 @@ func prepareSegmentCopy(ctx context.Context, sourceCM storage.ChunkManager, conf
 		return nil, merr.Wrap(err, "failed to build index info")
 	}
 	if source.GetStorageVersion() >= storage.StorageV3 && len(target.GetTargetIndexes()) > 0 {
-		manifest, err := transformManifestPath(source.GetManifestPath(), source, target)
+		manifestPath, err := transformManifestPath(source.GetManifestPath(), source, target)
 		if err != nil {
 			return nil, err
 		}
-		if _, err := buildTargetManifestIndexes(ctx, manifest, target, source.GetNumOfRows(), indexInfos); err != nil {
+		if _, err := buildTargetManifestIndexes(ctx, manifestPath, target, source.GetNumOfRows(), indexInfos); err != nil {
 			return nil, err
 		}
 	}
-	return &segmentCopyPlan{mappings: mappings}, nil
+	return &segmentCopyPlan{mappings: mappings, manifest: files.Manifest}, nil
 }
 
 // segmentCopyFiles validates and deduplicates physical copies within a segment.
@@ -357,9 +364,18 @@ func segmentCopyFiles(plan *segmentCopyPlan) ([]snapshotstorage.FileCopy, error)
 func copySegmentFiles(ctx context.Context, permits chan struct{}, items []snapshotstorage.FileCopy,
 	targetStore objectstore.ObjectStore, sourceBucket, targetBucket string, logFields []mlog.Field,
 ) ([]string, error) {
+	paths, _, err := copySegmentFilesWithSizes(ctx, permits, items, targetStore, sourceBucket, targetBucket, logFields)
+	return paths, err
+}
+
+func copySegmentFilesWithSizes(ctx context.Context, permits chan struct{}, items []snapshotstorage.FileCopy,
+	targetStore objectstore.ObjectStore, sourceBucket, targetBucket string, logFields []mlog.Field,
+) ([]string, map[string]int64, error) {
 	if targetStore == nil {
-		return nil, merr.WrapErrServiceInternalMsg("snapshot target store is nil")
+		return nil, nil, merr.WrapErrServiceInternalMsg("snapshot target store is nil")
 	}
+	var sizesMu sync.Mutex
+	copiedSizes := make(map[string]int64, len(items))
 	report, err := sharedsnapshot.ExecuteFileCopies(ctx, items, permits, func(copyCtx context.Context, file snapshotstorage.FileCopy) (sharedsnapshot.FileCopyOutcome, error) {
 		var outcome sharedsnapshot.FileCopyOutcome
 		src, dst := file.SourcePath, file.DestinationPath
@@ -369,6 +385,14 @@ func copySegmentFiles(ctx context.Context, permits chan struct{}, items []snapsh
 		if err := copyObjectWithTimeout(copyCtx, targetStore, sourceBucket, copySource, targetBucket, dst, func(size int64) {
 			outcome.Confirmed = true
 			outcome.Bytes = size
+			if size > 0 {
+				sizesMu.Lock()
+				copiedSizes[src] = size
+				if copySource != src {
+					copiedSizes[copySource] = size
+				}
+				sizesMu.Unlock()
+			}
 		}); err != nil {
 			fields := make([]mlog.Field, 0, len(logFields)+3)
 			fields = append(fields, logFields...)
@@ -378,7 +402,7 @@ func copySegmentFiles(ctx context.Context, permits chan struct{}, items []snapsh
 		}
 		return outcome, nil
 	}, nil)
-	return report.CopiedPaths, err
+	return report.CopiedPaths, copiedSizes, err
 }
 
 // completeSegmentCopy builds Restore metadata only after all physical copies finish.
@@ -508,6 +532,9 @@ func completeSegmentCopy(ctx context.Context, targetStorageConfig *indexpb.Stora
 		if sizes := source.GetFieldLogicalSizes(); !source.GetIsExternalCollection() && source.GetStorageVersion() == storage.StorageV3 &&
 			storage.FieldLogicalSizesCover(sizes, source.GetNumOfRows()) && result.GetImportedRows() == source.GetNumOfRows() {
 			result.FieldLogicalSizes = proto.Clone(sizes).(*datapb.FieldLogicalSizes)
+		}
+		if !source.GetIsExternalCollection() && plan.manifest != nil {
+			result.Stats = buildCopiedV3SegmentStats(plan.manifest, plan.copiedSizes)
 		}
 	} else if source.GetStorageVersion() == storage.StorageV2 && source.GetManifestPath() != "" {
 		targetManifestPath, ok := mappings[source.GetManifestPath()]
@@ -1469,10 +1496,126 @@ func CopySegmentAndIndexFiles(
 	if err != nil {
 		return nil, nil, err
 	}
-	copied, err := copySegmentFiles(ctx, permits, items, targetStore, sourceBucket, targetBucket, logFields)
+	copied, copiedSizes, err := copySegmentFilesWithSizes(ctx, permits, items, targetStore, sourceBucket, targetBucket, logFields)
 	if err != nil {
 		return nil, copied, err
 	}
+	plan.copiedSizes = copiedSizes
 	result, created, err := completeSegmentCopy(ctx, targetStorageConfig, source, target, plan)
 	return result, append(copied, created...), err
+}
+
+func lookupCopiedFileSize(copiedSizes map[string]int64, filePath string) int64 {
+	if len(copiedSizes) == 0 || filePath == "" {
+		return 0
+	}
+	if size, ok := copiedSizes[filePath]; ok && size > 0 {
+		return size
+	}
+	if normalized := snapshotstorage.NormalizeSnapshotObjectPath(filePath); normalized != "" && normalized != filePath {
+		if size, ok := copiedSizes[normalized]; ok && size > 0 {
+			return size
+		}
+	}
+	return 0
+}
+
+func sumCopiedFileSizes(paths []string, copiedSizes map[string]int64) (total int64, allMeasured bool) {
+	if len(paths) == 0 {
+		return 0, false
+	}
+	allMeasured = true
+	seen := make(map[string]struct{}, len(paths))
+	for _, p := range paths {
+		key := snapshotstorage.NormalizeSnapshotObjectPath(p)
+		if key == "" {
+			key = p
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		size := lookupCopiedFileSize(copiedSizes, p)
+		if size <= 0 {
+			allMeasured = false
+			continue
+		}
+		if total > math.MaxInt64-size {
+			total = math.MaxInt64
+		} else {
+			total += size
+		}
+	}
+	return total, allMeasured
+}
+
+// buildCopiedV3SegmentStats constructs physical segment statistics from the
+// copied StorageV3 manifest and confirmed copied object sizes without extra I/O.
+func buildCopiedV3SegmentStats(manifest *snapshotformat.NativeManifestFiles, copiedSizes map[string]int64) *datapb.Statistics {
+	if manifest == nil {
+		return nil
+	}
+	stats := &datapb.Statistics{}
+
+	if len(manifest.ColumnFiles) > 0 {
+		stats.InsertBinlogCount = int64(len(manifest.ColumnFiles))
+		if insertBytes, allMeasured := sumCopiedFileSizes(manifest.ColumnFiles, copiedSizes); allMeasured && insertBytes > 0 {
+			stats.InsertBinlogSize = snapshotstorage.CapSegmentStatsSize(0, 0, insertBytes)
+		}
+	}
+
+	if manifest.StatsBlobSize > 0 {
+		stats.StatsBinlogSize = snapshotstorage.CapSegmentStatsSize(stats.GetInsertBinlogSize(), 0, manifest.StatsBlobSize)
+	}
+
+	if len(manifest.DeltaFiles) > 0 {
+		stats.DeltaBinlogCount = int64(len(manifest.DeltaFiles))
+		if manifest.DeltaNumRows > 0 {
+			stats.DeleteNumRows = manifest.DeltaNumRows
+		}
+		if deltaBytes, _ := sumCopiedFileSizes(manifest.DeltaFiles, copiedSizes); deltaBytes > 0 {
+			stats.DeltaBinlogSize = snapshotstorage.CapSegmentStatsSize(stats.GetInsertBinlogSize(), stats.GetStatsBinlogSize(), deltaBytes)
+		}
+	}
+
+	if len(manifest.ColumnGroups) > 0 {
+		formatSet := make(map[string]struct{}, len(manifest.ColumnGroups))
+		groups := make([]*datapb.ColumnGroupStatistics, 0, len(manifest.ColumnGroups))
+		allGroupsComplete := true
+		for i, cg := range manifest.ColumnGroups {
+			if f := strings.TrimSpace(cg.Format); f != "" {
+				formatSet[f] = struct{}{}
+			}
+			if len(cg.FieldIDs) == 0 || len(cg.Files) == 0 {
+				allGroupsComplete = false
+				continue
+			}
+			groupBytes, measured := sumCopiedFileSizes(cg.Files, copiedSizes)
+			if !measured || groupBytes <= 0 {
+				allGroupsComplete = false
+				continue
+			}
+			groups = append(groups, &datapb.ColumnGroupStatistics{
+				GroupId:    int64(i),
+				FieldIds:   slices.Clone(cg.FieldIDs),
+				MemorySize: groupBytes,
+			})
+		}
+		if len(formatSet) > 0 {
+			formats := make([]string, 0, len(formatSet))
+			for f := range formatSet {
+				formats = append(formats, f)
+			}
+			slices.Sort(formats)
+			stats.Formats = formats
+		}
+		if allGroupsComplete && len(groups) == len(manifest.ColumnGroups) {
+			stats.LoadResource = &datapb.LoadResourceStatistics{ColumnGroups: groups}
+		}
+	}
+
+	if !snapshotstorage.HasNonEmptySegmentStats(stats) {
+		return nil
+	}
+	return stats
 }

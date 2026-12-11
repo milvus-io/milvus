@@ -186,6 +186,10 @@ if [[ "${USE_TSAN:-OFF}" == "ON" ]]; then
     fi
     cp "${CPP_SRC_DIR}/milvus_tsan.py" "$CONAN_HOME_DIR/extensions/hooks/hook_milvus_tsan.py"
 fi
+if [[ "${MILVUS_FIPS_ENABLED:-OFF}" == "ON" ]]; then
+    # Keep Kafka TLS and built-in SASL mechanisms; disable the Cyrus GSSAPI provider.
+    CONAN_PROFILE_ARGS+=(-o:h "librdkafka/*:sasl_cyrus=False")
+fi
 cat > "$CONAN_HOME_DIR/extensions/hooks/hook_fix_shared_lib_env.py" << 'HOOK_EOF'
 import os, platform
 

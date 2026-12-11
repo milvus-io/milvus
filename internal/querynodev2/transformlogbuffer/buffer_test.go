@@ -857,7 +857,7 @@ func TestTrimReleasesPayloadsButRetainsViewRange(t *testing.T) {
 	}
 	backing := b.entries[:cap(b.entries)]
 	b.trimLocked()
-	require.Equal(t, uint64(2), b.retentionStart)
+	require.Equal(t, uint64(2), b.retentionStart.Load())
 	require.Len(t, b.entries, 6)
 	for _, entry := range backing[len(b.entries):] {
 		require.Nil(t, entry, "expired payload must not remain in unused capacity")
@@ -867,11 +867,11 @@ func TestTrimReleasesPayloadsButRetainsViewRange(t *testing.T) {
 	b.pending[reg] = reg
 	delete(b.guards, 2)
 	b.trimLocked()
-	require.Equal(t, uint64(3), b.retentionStart)
+	require.Equal(t, uint64(3), b.retentionStart.Load())
 	require.Len(t, b.entries, 5)
 	delete(b.pending, reg)
 	b.trimLocked()
-	require.Equal(t, uint64(6), b.retentionStart)
+	require.Equal(t, uint64(6), b.retentionStart.Load())
 	require.Len(t, b.entries, 2)
 	require.Equal(t, uint64(7), b.entries[0].GetTimeTick())
 	for _, entry := range backing[len(b.entries):] {
