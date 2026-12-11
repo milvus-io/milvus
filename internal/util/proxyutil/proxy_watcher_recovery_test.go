@@ -386,12 +386,14 @@ func TestProxyWatcher_SnapshotTimeoutRecovery(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		timeoutCall int32
-		grpcTimeout bool
+		serverErr   error
 	}{
 		{name: "initial", timeoutCall: 1},
 		{name: "recovery", timeoutCall: 2},
-		{name: "initial_grpc_deadline", timeoutCall: 1, grpcTimeout: true},
-		{name: "recovery_grpc_deadline", timeoutCall: 2, grpcTimeout: true},
+		{name: "initial_grpc_deadline", timeoutCall: 1, serverErr: status.Error(codes.DeadlineExceeded, "snapshot request timed out")},
+		{name: "recovery_grpc_deadline", timeoutCall: 2, serverErr: status.Error(codes.DeadlineExceeded, "snapshot request timed out")},
+		{name: "initial_grpc_unknown_deadline", timeoutCall: 1, serverErr: status.Error(codes.Unknown, context.DeadlineExceeded.Error())},
+		{name: "recovery_grpc_unknown_deadline", timeoutCall: 2, serverErr: status.Error(codes.Unknown, context.DeadlineExceeded.Error())},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -400,11 +402,12 @@ func TestProxyWatcher_SnapshotTimeoutRecovery(t *testing.T) {
 			retryStarted := make(chan time.Time, 1)
 			cli, service := newProxyRecoveryClient(t, func(ctx context.Context, call int32) (*etcdserverpb.RangeResponse, error) {
 				if call == tc.timeoutCall {
-					if tc.grpcTimeout {
-						// A server deadline can arrive before the local request
+					if tc.serverErr != nil {
+						// A server deadline (including etcd <= 3.5.9's codes.Unknown
+						// deadline status) can arrive before the local request
 						// context expires, leaving a raw gRPC status in clientv3.
 						requestDeadline <- time.Now()
-						return nil, status.Error(codes.DeadlineExceeded, "snapshot request timed out")
+						return nil, tc.serverErr
 					}
 					deadline, _ := ctx.Deadline()
 					requestDeadline <- deadline
@@ -552,6 +555,24 @@ func TestProxyWatcher_RecoveryPermissionDenied(t *testing.T) {
 	events <- clientv3.WatchResponse{CompactRevision: 1}
 	require.Panics(t, func() { p.startWatchEtcd(context.Background(), events) })
 	require.EqualValues(t, 2, service.rangeCalls.Load(), "permission denial must not be retried")
+}
+
+func TestProxyWatcher_RecoveryUnknownNonTimeoutAborts(t *testing.T) {
+	paramtable.Init()
+	cli, service := newProxyRecoveryClient(t, func(context.Context, int32) (*etcdserverpb.RangeResponse, error) {
+		return nil, status.Error(codes.Unknown, "unexpected server error")
+	})
+	p := NewProxyWatcher(cli)
+	t.Cleanup(p.Stop)
+	err := p.WatchProxy(context.Background())
+	require.Error(t, err)
+	require.Equal(t, codes.Unknown, status.Code(err))
+	require.EqualValues(t, 1, service.rangeCalls.Load(), "unmatched codes.Unknown must return without retry")
+
+	events := make(chan clientv3.WatchResponse, 1)
+	events <- clientv3.WatchResponse{CompactRevision: 1}
+	require.Panics(t, func() { p.startWatchEtcd(context.Background(), events) })
+	require.EqualValues(t, 2, service.rangeCalls.Load(), "unmatched codes.Unknown must not be retried")
 }
 
 func TestProxyWatcher_CanceledClosedWatch(t *testing.T) {
