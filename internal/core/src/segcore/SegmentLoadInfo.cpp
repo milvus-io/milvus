@@ -422,7 +422,11 @@ SegmentLoadInfo::ComputeDiffIndexes(LoadDiff& diff, SegmentLoadInfo& new_info) {
                         continue;
                     }
                 }
-                diff.indexes_to_drop.insert(field_id);
+                // Replacement retires the old index; do not drop its new value.
+                if (!diff.indexes_to_replace.contains(field_id) &&
+                    !diff.indexes_to_load.contains(field_id)) {
+                    diff.indexes_to_drop.insert(field_id);
+                }
             }
         }
     }
