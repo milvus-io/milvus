@@ -794,3 +794,32 @@ func TestFreezeFenceSerializesStatsSubmission(t *testing.T) {
 	require.True(t, ok)
 	leave()
 }
+
+func TestValidateNoRawDataSegmentsReady_FrozenRefresh(t *testing.T) {
+	paramtable.Init()
+	s, im := noRawDataFreezeFixture(t)
+	coll := s.meta.GetCollection(1)
+	coll.Schema.Properties = append(coll.Schema.Properties, &commonpb.KeyValuePair{
+		Key: common.ExternalCollectionNoRawDataFrozenKey, Value: "true",
+	})
+	coll.Schema.Fields = append(coll.Schema.Fields, &schemapb.FieldSchema{
+		FieldID: 103, Name: "meta", DataType: schemapb.DataType_JSON, ExternalField: "meta",
+	})
+	s.meta.AddCollection(coll)
+	seg := admissionSegment(1)
+	seg.StorageVersion = storage.StorageV3
+	seg.ManifestPath = "base/1"
+	s.meta.Segments.SetSegment(1, seg)
+	require.NoError(t, im.AddSegmentIndex(t.Context(), noRawDataFreezeBuild(1, 10, 101, commonpb.IndexState_Finished, "HNSW", true, false)))
+
+	// On a frozen collection, JSON key stats are still required during frozen refresh when enabled globally.
+	paramtable.Get().Save(paramtable.Get().CommonCfg.EnabledJSONKeyStats.Key, "true")
+	defer paramtable.Get().Reset(paramtable.Get().CommonCfg.EnabledJSONKeyStats.Key)
+	err := s.ValidateNoRawDataSegmentsReady(t.Context(), 1)
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+	require.ErrorContains(t, err, "json key stats")
+
+	// Missing collection returns ErrCollectionNotFound so frozen refresh fails fast.
+	err = s.ValidateNoRawDataSegmentsReady(t.Context(), 999)
+	require.ErrorIs(t, err, merr.ErrCollectionNotFound)
+}

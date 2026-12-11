@@ -39,6 +39,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // refreshExternalCollectionTask wraps ExternalCollectionRefreshTask for scheduling.
@@ -358,6 +359,11 @@ func applyExternalCollectionSegmentUpdateWithBaseAtFence(ctx context.Context, mt
 	// segments; new ones would never be dropped and would stall its GC.
 	if !collInfo.IsCreated() {
 		return merr.WrapErrCollectionNotFound(collectionID)
+	}
+	// Frozen no-raw-data refreshes apply segments directly and block in the
+	// checker's freeze-readiness wait rather than staging a SegmentChangeGroup.
+	if typeutil.IsExternalCollectionNoRawDataFrozen(collInfo.Schema) {
+		staging = false
 	}
 	// External collections are single-shard, single-partition (enforced at creation).
 	// Assert exactly-one here to catch any invariant violation from data corruption or legacy data.
