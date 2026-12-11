@@ -504,6 +504,13 @@ func (sd *shardDelegator) markNodeOffline(nodeID int64) {
 	sd.distribution.MarkOfflineNode(nodeID)
 }
 
+func (sd *shardDelegator) evictWorker(nodeID int64) {
+	sd.markNodeOffline(nodeID)
+	if notifier, ok := sd.workerManager.(cluster.WorkerOfflineNotifier); ok {
+		notifier.RemoveWorker(nodeID)
+	}
+}
+
 // handleWorkerReadError marks segments offline immediately on ServerID mismatch,
 // and triggers a non-blocking async session probe on transport/timeout errors so
 // dead workers do not remain cached and serviceable after their etcd lease expires.
@@ -512,10 +519,7 @@ func (sd *shardDelegator) handleWorkerReadError(ctx context.Context, scope query
 		return
 	}
 	if grpcclient.IsServerIDMismatchErr(err) {
-		sd.markNodeOffline(targetID)
-		if notifier, ok := sd.workerManager.(cluster.WorkerOfflineNotifier); ok {
-			notifier.RemoveWorker(targetID)
-		}
+		sd.evictWorker(targetID)
 		return
 	}
 	if shouldProbeWorkerOffline(ctx, err) {
@@ -1494,12 +1498,34 @@ func (sd *shardDelegator) UpdateSchema(ctx context.Context, schema *schemapb.Col
 	})
 
 	_, err = executeSubTasks(ctx, tasks, nil, func(ctx context.Context, req *querypb.UpdateSchemaRequest, worker cluster.Worker) (*StatusWrapper, error) {
+		targetID := req.GetBase().GetTargetID()
 		var status *commonpb.Status
 		err := retry.Do(ctx, func() error {
 			rpcCtx := retry.WithMaxAttemptsContext(ctx, 1)
 			var err error
 			status, err = worker.UpdateSchema(rpcCtx, req)
-			return merr.CheckRPCCall(status, err)
+			err = merr.CheckRPCCall(status, err)
+			if err == nil || targetID == paramtable.GetNodeID() {
+				return err
+			}
+			if grpcclient.IsConnectionClosingErr(err) && ctx.Err() == nil {
+				freshWorker, getErr := sd.workerManager.GetWorker(ctx, targetID)
+				if getErr == nil {
+					worker = freshWorker
+					return err
+				}
+				err = getErr
+			}
+			switch {
+			case grpcclient.IsServerIDMismatchErr(err):
+				sd.evictWorker(targetID)
+			case errors.Is(err, merr.ErrNodeNotFound):
+				sd.markNodeOffline(targetID)
+			default:
+				return err
+			}
+			status = merr.Success()
+			return nil
 		},
 			retry.Attempts(updateSchemaWorkerRetryCount+1),
 			retry.Sleep(updateSchemaWorkerRetryInitialBackoff),
@@ -1610,6 +1636,11 @@ func (sd *shardDelegator) SyncIndexMeta(ctx context.Context, indexInfos []*index
 				case errors.Is(err, merr.ErrNodeNotFound) || grpcclient.IsServerIDMismatchErr(err):
 					gone[i] = true
 					return nil
+				case grpcclient.IsConnectionClosingErr(err) && gctx.Err() == nil:
+					if _, getErr := sd.workerManager.GetWorker(gctx, nodeID); errors.Is(getErr, merr.ErrNodeNotFound) {
+						gone[i] = true
+						return nil
+					}
 				}
 				return merr.Wrapf(err, "failed to sync index meta to node %d", nodeID)
 			}

@@ -28,6 +28,7 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	ubatomic "go.uber.org/atomic"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -507,4 +508,163 @@ func TestUpdateSchema_SkipsGoneWorkerOnErrNodeNotFound(t *testing.T) {
 		err := sd.UpdateSchema(context.Background(), newSchema, 100)
 		require.Error(t, err)
 	})
+
+	t.Run("evicted_during_retry_returns_closing_and_skips_gone_worker", func(t *testing.T) {
+		var deadStopped atomic.Bool
+		var deadRemoved atomic.Bool
+		var mgr cluster.Manager
+
+		deadWorker := cluster.NewMockWorker(t)
+		deadWorker.EXPECT().IsHealthy().Return(true)
+		deadWorker.EXPECT().Stop().Run(func() { deadStopped.Store(true) }).Once()
+		deadWorker.EXPECT().UpdateSchema(mock.Anything, mock.AnythingOfType("*querypb.UpdateSchemaRequest")).RunAndReturn(func(_ context.Context, _ *querypb.UpdateSchemaRequest) (*commonpb.Status, error) {
+			// Simulate another shard evicting dead worker 84 while UpdateSchema holds the cached handle.
+			deadRemoved.Store(true)
+			mgr.(cluster.WorkerOfflineNotifier).RemoveWorker(84)
+			return nil, grpc.ErrClientConnClosing
+		}).Once()
+
+		liveWorker := cluster.NewMockWorker(t)
+		liveWorker.EXPECT().IsHealthy().Return(true)
+		liveWorker.EXPECT().UpdateSchema(mock.Anything, mock.AnythingOfType("*querypb.UpdateSchemaRequest")).Return(merr.Success(), nil).Once()
+
+		localWorker := cluster.NewMockWorker(t)
+		localWorker.EXPECT().IsHealthy().Return(true)
+		localWorker.EXPECT().UpdateSchema(mock.Anything, mock.AnythingOfType("*querypb.UpdateSchemaRequest")).Return(merr.Success(), nil).Once()
+
+		mgr = cluster.NewWorkerManager(func(_ context.Context, nodeID int64) (cluster.Worker, error) {
+			switch nodeID {
+			case 75:
+				return localWorker, nil
+			case 84:
+				if deadRemoved.Load() {
+					return nil, merr.WrapErrNodeNotFound(nodeID, "querynode session not found")
+				}
+				return deadWorker, nil
+			case 85:
+				return liveWorker, nil
+			default:
+				return nil, merr.WrapErrNodeNotFound(nodeID, "querynode session not found")
+			}
+		})
+
+		sd, dist, newSchema := newTestDelegator(t, mgr)
+		collectionManager := segments.NewMockCollectionManager(t)
+		collectionManager.EXPECT().UpdateSchema(int64(1000), newSchema, uint64(100)).Run(func(int64, *schemapb.CollectionSchema, uint64) {
+			sd.collection = segments.NewCollectionWithoutSegcoreForTest(1000, newSchema)
+		}).Return(nil).Once()
+		sd.collectionManager = collectionManager
+
+		err := sd.UpdateSchema(context.Background(), newSchema, 100)
+		require.NoError(t, err)
+		assert.False(t, dist.Serviceable())
+		assert.True(t, dist.sealedSegments[1].Offline)
+		assert.False(t, dist.sealedSegments[2].Offline)
+		require.Eventually(t, deadStopped.Load, time.Second, time.Millisecond)
+	})
+
+	t.Run("server_id_mismatch_evicts_and_skips_worker", func(t *testing.T) {
+		var deadStopped atomic.Bool
+
+		deadWorker := cluster.NewMockWorker(t)
+		deadWorker.EXPECT().IsHealthy().Return(true)
+		deadWorker.EXPECT().Stop().Run(func() { deadStopped.Store(true) }).Once()
+		deadWorker.EXPECT().UpdateSchema(mock.Anything, mock.AnythingOfType("*querypb.UpdateSchemaRequest")).Return(nil, merr.WrapErrNodeNotMatch(84, 99)).Once()
+
+		liveWorker := cluster.NewMockWorker(t)
+		liveWorker.EXPECT().IsHealthy().Return(true)
+		liveWorker.EXPECT().UpdateSchema(mock.Anything, mock.AnythingOfType("*querypb.UpdateSchemaRequest")).Return(merr.Success(), nil).Once()
+
+		localWorker := cluster.NewMockWorker(t)
+		localWorker.EXPECT().IsHealthy().Return(true)
+		localWorker.EXPECT().UpdateSchema(mock.Anything, mock.AnythingOfType("*querypb.UpdateSchemaRequest")).Return(merr.Success(), nil).Once()
+
+		mgr := cluster.NewWorkerManager(func(_ context.Context, nodeID int64) (cluster.Worker, error) {
+			switch nodeID {
+			case 75:
+				return localWorker, nil
+			case 84:
+				return deadWorker, nil
+			case 85:
+				return liveWorker, nil
+			default:
+				return nil, merr.WrapErrNodeNotFound(nodeID, "querynode session not found")
+			}
+		})
+
+		sd, dist, newSchema := newTestDelegator(t, mgr)
+		collectionManager := segments.NewMockCollectionManager(t)
+		collectionManager.EXPECT().UpdateSchema(int64(1000), newSchema, uint64(100)).Run(func(int64, *schemapb.CollectionSchema, uint64) {
+			sd.collection = segments.NewCollectionWithoutSegcoreForTest(1000, newSchema)
+		}).Return(nil).Once()
+		sd.collectionManager = collectionManager
+
+		err := sd.UpdateSchema(context.Background(), newSchema, 100)
+		require.NoError(t, err)
+		assert.False(t, dist.Serviceable())
+		assert.True(t, dist.sealedSegments[1].Offline)
+		assert.False(t, dist.sealedSegments[2].Offline)
+		require.Eventually(t, deadStopped.Load, time.Second, time.Millisecond)
+	})
+}
+
+func TestSyncIndexMeta_SkipsWorkerEvictedMidCall(t *testing.T) {
+	paramtable.Init()
+	paramtable.SetNodeID(75)
+
+	var deadStopped atomic.Bool
+	var deadRemoved atomic.Bool
+	var mgr cluster.Manager
+
+	deadWorker := cluster.NewMockWorker(t)
+	deadWorker.EXPECT().IsHealthy().Return(true)
+	deadWorker.EXPECT().Stop().Run(func() { deadStopped.Store(true) }).Once()
+	deadWorker.EXPECT().SyncIndexMeta(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, _ *querypb.SyncIndexMetaRequest) (*commonpb.Status, error) {
+		deadRemoved.Store(true)
+		mgr.(cluster.WorkerOfflineNotifier).RemoveWorker(84)
+		return nil, grpc.ErrClientConnClosing
+	}).Once()
+
+	liveWorker := cluster.NewMockWorker(t)
+	liveWorker.EXPECT().IsHealthy().Return(true)
+	liveWorker.EXPECT().SyncIndexMeta(mock.Anything, mock.Anything).Return(merr.Success(), nil).Once()
+
+	mgr = cluster.NewWorkerManager(func(_ context.Context, nodeID int64) (cluster.Worker, error) {
+		switch nodeID {
+		case 84:
+			if deadRemoved.Load() {
+				return nil, merr.WrapErrNodeNotFound(nodeID, "querynode session not found")
+			}
+			return deadWorker, nil
+		case 85:
+			return liveWorker, nil
+		default:
+			return nil, merr.WrapErrNodeNotFound(nodeID, "querynode session not found")
+		}
+	})
+
+	qv := NewChannelQueryView(nil, map[int64]int64{1: 100, 2: 100}, []int64{10}, 100)
+	dist := NewDistribution("ch-sync-index-evicted", qv)
+	dist.AddDistributions(
+		SegmentEntry{SegmentID: 1, PartitionID: 10, NodeID: 84, Version: 1},
+		SegmentEntry{SegmentID: 2, PartitionID: 10, NodeID: 85, Version: 1},
+	)
+	dist.SyncTargetVersion(&querypb.SyncAction{
+		TargetVersion:         100,
+		SealedInTarget:        []int64{1, 2},
+		SealedSegmentRowCount: map[int64]int64{1: 100, 2: 100},
+	}, []int64{10})
+
+	sd := &shardDelegator{
+		collectionID:  1000,
+		vchannelName:  "ch-sync-index-evicted",
+		distribution:  dist,
+		workerManager: mgr,
+		lifetime:      lifetime.NewLifetime(lifetime.Working),
+	}
+
+	infos := []*indexpb.IndexInfo{{CollectionID: 1000, FieldID: 101, IndexID: 1}}
+	err := sd.SyncIndexMeta(context.Background(), infos, 10)
+	require.NoError(t, err)
+	require.Eventually(t, deadStopped.Load, time.Second, time.Millisecond)
 }
