@@ -10823,9 +10823,7 @@ ChunkedSegmentSealedImpl::LoadBatchIndexes(
                             field_id.get(),
                             load_index_info_ptr->index_files.size());
 
-                        // TODO(plan): Resolve lazy index-slot eligibility in Prepare using captured config and index metadata.
-                        if (CanLazyCreateSealedIndexSlot(
-                                *load_index_info_ptr)) {
+                        if (load_index_info_ptr->use_lazy_slot) {
                             PrepareLazySealedIndexSlot(*load_index_info_ptr);
                         } else {
                             LoadIndexData(

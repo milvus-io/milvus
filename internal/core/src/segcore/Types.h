@@ -56,6 +56,8 @@ struct LoadIndexInfo {
     index::IndexPtr index;
     // Pending factory, moved into the inventory entry during registration.
     IndexInventory::Factory lazy_index_factory;
+    // LoadDiff captures this decision before admission; direct C loads decide at entry.
+    bool use_lazy_slot{false};
     // Query metadata captured when the Index is created.
     std::string index_family;
     DataType index_value_type{DataType::NONE};
@@ -108,6 +110,7 @@ struct LoadIndexInfo {
           index_files(other.index_files),
           index(nullptr),
           lazy_index_factory(nullptr),
+          use_lazy_slot(other.use_lazy_slot),
           index_family(other.index_family),
           index_value_type(other.index_value_type),
           index_caps(other.index_caps),
@@ -144,6 +147,7 @@ struct LoadIndexInfo {
             index_files = other.index_files;
             index = nullptr;
             lazy_index_factory = nullptr;
+            use_lazy_slot = other.use_lazy_slot;
             index_family = other.index_family;
             index_value_type = other.index_value_type;
             index_caps = other.index_caps;
