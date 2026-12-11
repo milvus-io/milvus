@@ -29,8 +29,8 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/proxy/reqregistry"
 	"github.com/milvus-io/milvus/internal/proxy/scheduler"
-	"github.com/milvus-io/milvus/internal/proxy/shardclient"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
+	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
 
@@ -63,10 +63,10 @@ func (a *executeDQLTestTSO) AllocOne(context.Context) (taskmodel.Timestamp, erro
 	return tsoutil.ComposeTSByTimeWithLogical(time.Now(), a.logical.Add(1)), nil
 }
 
-// SetExecuteDQLSearchDependenciesForTest supplies metadata and shard routing
+// SetExecuteDQLSearchDependenciesForTest supplies metadata and a QueryView client
 // to ordinary Search on the same scheduler as the outer batch.
-func SetExecuteDQLSearchDependenciesForTest(p *Proxy, cache Cache, policy shardclient.LBPolicy) *scheduler.TaskScheduler {
+func SetExecuteDQLSearchDependenciesForTest(p *Proxy, cache Cache, client queryclient.Client) *scheduler.TaskScheduler {
 	p.setMetaCache(&executeDQLTestCache{Cache: cache})
-	p.lbPolicy = policy
+	p.SetViewQueryClient(client)
 	return p.sched
 }

@@ -38,7 +38,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -52,14 +51,13 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/accesslog"
 	"github.com/milvus-io/milvus/internal/proxy/dql"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
-	"github.com/milvus-io/milvus/internal/proxy/shardclient"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
+	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/pkg/v3/extension"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
@@ -1227,32 +1225,27 @@ func TestExecuteDQLRESTRequestMetricsRecordRefusals(t *testing.T) {
 	}
 }
 
-type executeDQLTestShardPolicy struct {
-	shardclient.LBPolicy
-	node types.QueryNodeClient
+type executeDQLTestViewClient struct {
+	queryclient.LegacyClient
+	searched chan *internalpb.SearchRequest
 }
 
-func (p executeDQLTestShardPolicy) Execute(ctx context.Context, workload shardclient.CollectionWorkLoad) error {
-	return workload.Exec(ctx, 1, p.node, "channel")
-}
+func (executeDQLTestViewClient) Close() {}
 
-func (executeDQLTestShardPolicy) UpdateCostMetrics(int64, *internalpb.CostAggregation) {}
+func (c executeDQLTestViewClient) Legacy() queryclient.LegacyClient { return c }
 
-type executeDQLTestQueryNode struct {
-	types.QueryNodeClient
-	searched chan *querypb.SearchRequest
-}
+func (executeDQLTestViewClient) MaxRetries() int { return 1 }
 
-func (p executeDQLTestQueryNode) Search(_ context.Context, req *querypb.SearchRequest, _ ...grpc.CallOption) (*internalpb.SearchResults, error) {
-	p.searched <- req
-	return &internalpb.SearchResults{
+func (c executeDQLTestViewClient) Search(_ context.Context, req *queryclient.LegacySearchRequest) (*queryclient.LegacySearchResult, error) {
+	c.searched <- req.Req
+	return &queryclient.LegacySearchResult{Results: []*internalpb.SearchResults{{
 		Status:     merr.Success(),
 		MetricType: "L2",
 		ResultData: &schemapb.SearchResultData{
 			NumQueries: 2, TopK: 1, Topks: []int64{1, 1}, Scores: []float32{-0.5, -0.6},
 			Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{17, 18}}}},
 		},
-	}, nil
+	}}}, nil
 }
 
 type pendingExecuteDQLTestQuery struct {
@@ -1314,8 +1307,8 @@ func TestExecuteDQLRESTRetriesFullDQLQueue(t *testing.T) {
 		cache.SeedPartitionCacheForTest(11, []*metacache.PartitionInfo{{Name: "east", PartitionID: 12}}, false)
 
 		p := proxy.NewExecuteDQLTestProxy(t, 1, 1)
-		searched := make(chan *querypb.SearchRequest, 2)
-		sched := proxy.SetExecuteDQLSearchDependenciesForTest(p, cache, executeDQLTestShardPolicy{node: executeDQLTestQueryNode{searched: searched}})
+		searched := make(chan *internalpb.SearchRequest, 2)
+		sched := proxy.SetExecuteDQLSearchDependenciesForTest(p, cache, executeDQLTestViewClient{searched: searched})
 		started := make(chan struct{})
 		release := make(chan struct{})
 		releaseQueries := sync.OnceFunc(func() { close(release) })
@@ -1372,7 +1365,7 @@ func TestExecuteDQLRESTRetriesFullDQLQueue(t *testing.T) {
 		require.Equal(t, 200*time.Millisecond, time.Since(start))
 		require.Equal(t, []executeDQLQuotaCall{charge, charge}, limiter.snapshot())
 		require.Len(t, searched, 1)
-		search := (<-searched).GetReq()
+		search := <-searched
 		require.Equal(t, int64(11), search.GetCollectionID())
 		require.Equal(t, []int64{12}, search.GetPartitionIDs())
 		require.Equal(t, int64(2), search.GetNq())
