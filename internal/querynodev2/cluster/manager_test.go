@@ -124,8 +124,10 @@ func TestRemoveWorker(t *testing.T) {
 		// Remote node is evicted and stopped once; repeat removal is a no-op.
 		notifier.RemoveWorker(84)
 		notifier.RemoveWorker(84)
-		assert.Equal(t, int32(1), stopCount.Load())
 		assert.Len(t, manager.GetAllWorkers(), 1)
+		require.Eventually(t, func() bool {
+			return stopCount.Load() == 1
+		}, time.Second, time.Millisecond)
 		assert.Equal(t, int32(1), remoteBuilds.Load())
 	})
 
@@ -224,8 +226,8 @@ func TestProbeWorkerOffline(t *testing.T) {
 		assert.Equal(t, int32(1), checkCount.Load())
 		assert.Equal(t, int32(1), cb1Count.Load())
 		assert.Equal(t, int32(1), cb2Count.Load())
-		assert.True(t, stopped.Load())
 		assert.Empty(t, manager.GetAllWorkers())
+		require.Eventually(t, stopped.Load, time.Second, time.Millisecond)
 	})
 
 	t.Run("alive_session_respects_cooldown_and_keeps_worker", func(t *testing.T) {
@@ -316,7 +318,8 @@ func TestProbeWorkerOffline(t *testing.T) {
 	t.Run("confirmed_offline_notifies_later_caller_during_cooldown", func(t *testing.T) {
 		remoteW := &MockWorker{}
 		remoteW.EXPECT().IsHealthy().Return(true)
-		remoteW.EXPECT().Stop().Once()
+		var stopped atomic.Bool
+		remoteW.EXPECT().Stop().Run(func() { stopped.Store(true) }).Once()
 
 		var checkCount atomic.Int32
 		manager := NewWorkerManager(
@@ -338,5 +341,44 @@ func TestProbeWorkerOffline(t *testing.T) {
 		gm.ProbeWorkerOffline(84, "d2", func(id int64) { d2Notified.Store(id) })
 		assert.Equal(t, int64(84), d2Notified.Load())
 		assert.Equal(t, int32(1), checkCount.Load())
+		require.Eventually(t, stopped.Load, time.Second, time.Millisecond)
+	})
+
+	t.Run("blocking_stop_does_not_block_remove_or_probe_callbacks", func(t *testing.T) {
+		stopStarted := make(chan struct{})
+		releaseStop := make(chan struct{})
+		stopDone := make(chan struct{})
+		remoteW := &MockWorker{}
+		remoteW.EXPECT().IsHealthy().Return(true)
+		remoteW.EXPECT().Stop().Run(func() {
+			close(stopStarted)
+			<-releaseStop
+			close(stopDone)
+		}).Once()
+
+		manager := NewWorkerManager(
+			func(_ context.Context, _ int64) (Worker, error) { return remoteW, nil },
+			WithSessionChecker(ctx, func(_ context.Context, _ int64) (bool, error) {
+				return false, nil
+			}, time.Second, time.Second),
+		)
+		_, err := manager.GetWorker(ctx, 84)
+		require.NoError(t, err)
+
+		gm := manager.(*grpcWorkerManager)
+		notified := make(chan int64, 1)
+		gm.ProbeWorkerOffline(84, "d1", func(id int64) { notified <- id })
+
+		// Offline callback must fire promptly even while worker.Stop() is still blocked on in-flight RPCs.
+		select {
+		case id := <-notified:
+			assert.Equal(t, int64(84), id)
+		case <-time.After(2 * time.Second):
+			t.Fatal("probe callback blocked on worker.Stop()")
+		}
+		assert.Empty(t, manager.GetAllWorkers())
+		<-stopStarted
+		close(releaseStop)
+		<-stopDone
 	})
 }

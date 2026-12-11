@@ -177,7 +177,7 @@ func (m *grpcWorkerManager) RemoveWorker(nodeID int64) {
 	worker, ok := m.workers.GetAndRemove(nodeID)
 	m.stateMu.Unlock()
 	if ok {
-		worker.Stop()
+		go worker.Stop()
 	}
 }
 

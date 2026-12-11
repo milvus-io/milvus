@@ -30,8 +30,10 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/querynodev2/cluster"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/util/lifetime"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -261,12 +263,12 @@ func TestHandleWorkerReadError_ServerIDMismatchMarksAllOwnedSegmentsOfflineAndEv
 
 	sd.handleWorkerReadError(context.Background(), querypb.DataScope_Historical, 84, merr.WrapErrNodeNotMatch(84, 99))
 
-	assert.True(t, deadStopped.Load())
 	assert.Empty(t, mgr.GetAllWorkers())
 	assert.False(t, dist.Serviceable())
 	assert.True(t, dist.sealedSegments[1].Offline)
 	assert.True(t, dist.sealedSegments[2].Offline)
 	assert.False(t, dist.sealedSegments[3].Offline)
+	require.Eventually(t, deadStopped.Load, time.Second, time.Millisecond)
 }
 
 func TestOrganizeSubTask_MarksNodeOfflineOnErrNodeNotFound(t *testing.T) {
@@ -301,4 +303,47 @@ func TestOrganizeSubTask_MarksNodeOfflineOnErrNodeNotFound(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, dist.Serviceable())
 	assert.True(t, dist.sealedSegments[1].Offline)
+}
+
+func TestSyncIndexMeta_SkipsGoneWorkerOnGetWorkerNodeNotFound(t *testing.T) {
+	paramtable.Init()
+	paramtable.SetNodeID(75)
+
+	liveWorker := cluster.NewMockWorker(t)
+	liveWorker.EXPECT().IsHealthy().Return(true)
+	liveWorker.EXPECT().SyncIndexMeta(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, req *querypb.SyncIndexMetaRequest) (*commonpb.Status, error) {
+		assert.Equal(t, int64(85), req.GetBase().GetTargetID())
+		return merr.Success(), nil
+	}).Once()
+
+	mgr := cluster.NewWorkerManager(func(_ context.Context, nodeID int64) (cluster.Worker, error) {
+		if nodeID == 85 {
+			return liveWorker, nil
+		}
+		return nil, merr.WrapErrNodeNotFound(nodeID, "querynode session not found")
+	})
+
+	qv := NewChannelQueryView(nil, map[int64]int64{1: 100, 2: 100}, []int64{10}, 100)
+	dist := NewDistribution("ch-sync-index", qv)
+	dist.AddDistributions(
+		SegmentEntry{SegmentID: 1, PartitionID: 10, NodeID: 84, Version: 1},
+		SegmentEntry{SegmentID: 2, PartitionID: 10, NodeID: 85, Version: 1},
+	)
+	dist.SyncTargetVersion(&querypb.SyncAction{
+		TargetVersion:         100,
+		SealedInTarget:        []int64{1, 2},
+		SealedSegmentRowCount: map[int64]int64{1: 100, 2: 100},
+	}, []int64{10})
+
+	sd := &shardDelegator{
+		collectionID:  1000,
+		vchannelName:  "ch-sync-index",
+		distribution:  dist,
+		workerManager: mgr,
+		lifetime:      lifetime.NewLifetime(lifetime.Working),
+	}
+
+	infos := []*indexpb.IndexInfo{{CollectionID: 1000, FieldID: 101, IndexID: 1}}
+	err := sd.SyncIndexMeta(context.Background(), infos, 10)
+	require.NoError(t, err)
 }

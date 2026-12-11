@@ -1585,6 +1585,10 @@ func (sd *shardDelegator) SyncIndexMeta(ctx context.Context, indexInfos []*index
 		group.Go(func() error {
 			worker, err := sd.workerManager.GetWorker(gctx, nodeID)
 			if err != nil {
+				if errors.Is(err, merr.ErrNodeNotFound) {
+					gone[i] = true
+					return nil
+				}
 				return err
 			}
 			nodeReq := typeutil.Clone(req)
