@@ -285,7 +285,7 @@ func (st *StatsTask) shouldDropExternalStatsTask(segment *meta.SegmentInfo) bool
 		return false
 	}
 	if typeutil.IsExternalCollectionNoRawDataMode(collection.Schema) {
-		if typeutil.IsExternalCollectionNoRawDataFrozen(collection.Schema) {
+		if !st.Meta.IsFrozenCollectionBuildAllowed(collection.ID, collection.Schema) {
 			return true
 		}
 		if st.GetSubJobType() != indexpb.StatsSubJob_TextIndexJob &&

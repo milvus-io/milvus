@@ -17,6 +17,7 @@
 package typeutil
 
 import (
+	"cmp"
 	"net/netip"
 	"net/url"
 	"slices"
@@ -129,6 +130,17 @@ func IsSourceLocationField(schema *schemapb.CollectionSchema, field *schemapb.Fi
 // IsSourceLocationField identifies the builtin using this helper's schema.
 func (helper *SchemaHelper) IsSourceLocationField(field *schemapb.FieldSchema) bool {
 	return IsSourceLocationField(helper.schema, field)
+}
+
+// ValidateNoRawDataRefresh validates the effective source tuple the job will
+// read, falling back to the collection schema when omitted.
+func ValidateNoRawDataRefresh(schema *schemapb.CollectionSchema, source, spec string) error {
+	if !IsExternalCollectionNoRawDataMode(schema) {
+		return nil
+	}
+	source = cmp.Or(source, schema.GetExternalSource())
+	spec = cmp.Or(spec, schema.GetExternalSpec())
+	return ValidateNoRawDataExternalSourceAndSpec(source, spec)
 }
 
 // ValidateNoRawDataExternalSourceAndSpec checks the effective source tuple for

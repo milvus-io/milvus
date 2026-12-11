@@ -3658,10 +3658,12 @@ func TestExploreExternalFiles_PropagatesNoRawDataMode(t *testing.T) {
 	}
 }
 
-func TestHandleJobFinished_SkipsFrozenCollection(t *testing.T) {
+func TestHandleJobFinished_UpdatesFrozenCollectionSchema(t *testing.T) {
 	calls := 0
-	mgr := newManagerForPublish(t, "", func(context.Context, int64, string, string) error {
+	var gotSource, gotSpec string
+	mgr := newManagerForPublish(t, "", func(_ context.Context, _ int64, source, spec string) error {
 		calls++
+		gotSource, gotSpec = source, spec
 		return nil
 	})
 	mgr.collectionGetter = func(context.Context, int64) (*meta.CollectionInfo, error) {
@@ -3679,13 +3681,151 @@ func TestHandleJobFinished_SkipsFrozenCollection(t *testing.T) {
 		}, nil
 	}
 	job := publishJob()
-	job.State = indexpb.JobState_JobStateFailed
+	job.State = indexpb.JobState_JobStateInProgress
 	job.SegmentsApplied = true
 	mgr.handleJobFinished(context.Background(), job)
 	mgr.handleJobFinished(context.Background(), job)
-	assert.Zero(t, calls, "frozen collection must not broadcast late schema update")
-	_, notified := mgr.notifiedJobs[job.GetJobId()]
-	assert.True(t, notified, "frozen collection must mark dedup key to stop checker retry loop")
+	assert.Equal(t, 1, calls, "frozen collection refresh must publish updated schema once")
+	assert.Equal(t, job.GetExternalSource(), gotSource)
+	assert.Equal(t, job.GetExternalSpec(), gotSpec)
+	assert.True(t, mgr.notifiedJobs[job.GetJobId()])
+}
+
+func TestChecker_FrozenRefreshWaitFlow(t *testing.T) {
+	paramtable.Init()
+	const (
+		collID = int64(200)
+		jobID  = int64(2001)
+		taskID = int64(2002)
+	)
+	frozenSchema := &schemapb.CollectionSchema{
+		Name:           "frozen_coll",
+		ExternalSource: "s3://bucket/new/",
+		ExternalSpec:   `{"format":"parquet"}`,
+		Properties: []*commonpb.KeyValuePair{
+			{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"},
+			{Key: common.ExternalCollectionNoRawDataFrozenKey, Value: "true"},
+		},
+	}
+
+	newEnv := func(schemaSource string, withTimeticks bool) (*externalCollectionRefreshChecker, *ExternalCollectionRefreshMeta, *meta.Meta, *int, *int, *int) {
+		refreshMeta := createTestRefreshMeta(t)
+
+		schema := proto.Clone(frozenSchema).(*schemapb.CollectionSchema)
+		schema.ExternalSource = schemaSource
+		mt := &meta.Meta{MetaStore: metacache.NewMetaStore(nil)}
+		mt.AddCollection(&meta.CollectionInfo{ID: collID, Schema: schema})
+
+		job := &datapb.ExternalCollectionRefreshJob{
+			JobId:          jobID,
+			CollectionId:   collID,
+			CollectionName: "frozen_coll",
+			ExternalSource: frozenSchema.GetExternalSource(),
+			ExternalSpec:   frozenSchema.GetExternalSpec(),
+			State:          indexpb.JobState_JobStateInProgress,
+			TaskIds:        []int64{taskID},
+			StartTime:      time.Now().UnixMilli(),
+		}
+		if withTimeticks {
+			job.TransformStartAfterTimeticks = map[string]uint64{"ch-0": 100}
+		}
+		require.NoError(t, refreshMeta.AddJob(job))
+		require.NoError(t, refreshMeta.AddTask(&datapb.ExternalCollectionRefreshTask{
+			TaskId:       taskID,
+			JobId:        jobID,
+			CollectionId: collID,
+			State:        indexpb.JobState_JobStateFinished,
+		}))
+
+		applyCalls, publishCalls, failCalls := 0, 0, 0
+		checker := NewRefreshChecker(
+			context.Background(),
+			mt,
+			nil,
+			refreshMeta,
+			make(chan struct{}),
+			nil,
+			func(context.Context, *datapb.ExternalCollectionRefreshJob) error {
+				applyCalls++
+				return nil
+			},
+			func(int64) { failCalls++ },
+			nil,
+			nil,
+		)
+		checker.publishJobInfo = func(context.Context, *datapb.ExternalCollectionRefreshJob) error {
+			publishCalls++
+			return nil
+		}
+		return checker, refreshMeta, mt, &applyCalls, &publishCalls, &failCalls
+	}
+
+	t.Run("waits_until_schema_visible_and_freeze_ready", func(t *testing.T) {
+		for _, withTimeticks := range []bool{false, true} {
+			checker, refreshMeta, mt, applyCalls, publishCalls, failCalls := newEnv("s3://bucket/old/", withTimeticks)
+			validateCalls := 0
+			statsNudges := 0
+			mt.NotifyFrozenStatsBuild = func(int64) { statsNudges++ }
+			mt.ValidateNoRawDataSegmentsReady = func(context.Context, int64) error {
+				validateCalls++
+				if validateCalls == 1 {
+					return merr.WrapErrServiceNotReadyMsg("index still building")
+				}
+				return nil
+			}
+
+			// First tick applies segments and holds while schema still has old source.
+			checker.AggregateJobState(refreshMeta.GetJob(jobID))
+			assert.Equal(t, 1, *applyCalls)
+			assert.Zero(t, validateCalls)
+			assert.Zero(t, *publishCalls)
+			assert.Equal(t, indexpb.JobState_JobStateInProgress, refreshMeta.GetJob(jobID).GetState())
+			assert.NotZero(t, refreshMeta.GetJob(jobID).GetIndexWaitStartedTime())
+
+			// Schema catches up; first validation reports pending and nudges stats.
+			mt.AddCollection(&meta.CollectionInfo{ID: collID, Schema: proto.Clone(frozenSchema).(*schemapb.CollectionSchema)})
+			checker.AggregateJobState(refreshMeta.GetJob(jobID))
+			assert.Equal(t, 1, validateCalls)
+			assert.Equal(t, 1, statsNudges)
+			assert.Zero(t, *publishCalls)
+			assert.Equal(t, indexpb.JobState_JobStateInProgress, refreshMeta.GetJob(jobID).GetState())
+
+			// Next validation succeeds; job transitions to Finished without re-applying.
+			checker.AggregateJobState(refreshMeta.GetJob(jobID))
+			assert.Equal(t, 1, *applyCalls)
+			assert.Equal(t, 2, validateCalls)
+			if withTimeticks {
+				assert.Equal(t, 1, *publishCalls)
+			}
+			assert.Zero(t, *failCalls)
+			assert.Equal(t, indexpb.JobState_JobStateFinished, refreshMeta.GetJob(jobID).GetState())
+		}
+	})
+
+	t.Run("fails_fast_on_terminal_build_error", func(t *testing.T) {
+		checker, refreshMeta, mt, _, _, failCalls := newEnv(frozenSchema.GetExternalSource(), true)
+		mt.ValidateNoRawDataSegmentsReady = func(context.Context, int64) error {
+			return merr.WrapErrIndexBuildFailedMsg("corrupt parquet")
+		}
+
+		checker.AggregateJobState(refreshMeta.GetJob(jobID))
+		job := refreshMeta.GetJob(jobID)
+		assert.Equal(t, indexpb.JobState_JobStateFailed, job.GetState())
+		assert.Contains(t, job.GetFailReason(), "corrupt parquet")
+		assert.Equal(t, 1, *failCalls)
+	})
+
+	t.Run("cold_cache_defers_instead_of_bypassing_freeze_gate", func(t *testing.T) {
+		checker, refreshMeta, mt, applyCalls, _, _ := newEnv(frozenSchema.GetExternalSource(), false)
+		mt.MetaStore = metacache.NewMetaStore(nil)
+		checker.collectionGetter = func(context.Context, int64) (*meta.CollectionInfo, error) {
+			return nil, merr.WrapErrServiceUnavailableMsg("rootcoord unavailable")
+		}
+
+		checker.AggregateJobState(refreshMeta.GetJob(jobID))
+		assert.Zero(t, *applyCalls)
+		assert.Equal(t, indexpb.JobState_JobStateInProgress, refreshMeta.GetJob(jobID).GetState())
+	})
 }
 
 func TestHandleJobFinished_RestartPublishesOnlyLatestAppliedJob(t *testing.T) {

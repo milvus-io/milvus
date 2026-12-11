@@ -1259,4 +1259,18 @@ func (s *statsInspectorSuite) TestNoRawDataSkipsStatsTasks() {
 	s.NoError(s.inspector.SubmitStatsTask(frozenSegID, frozenSegID, indexpb.StatsSubJob_JsonKeyIndexJob, true, nil))
 	s.Nil(s.stm.GetStatsTaskBySegmentID(frozenSegID, indexpb.StatsSubJob_TextIndexJob))
 	s.Nil(s.stm.GetStatsTaskBySegmentID(frozenSegID, indexpb.StatsSubJob_JsonKeyIndexJob))
+
+	// During an active applied frozen refresh whose schema matches, text and JSON
+	// stats discovery and submission are permitted again.
+	s.mt.FrozenRefreshBuildReady = func(collectionID int64, _ *schemapb.CollectionSchema) bool {
+		return collectionID == frozenCollID
+	}
+	defer func() { s.mt.FrozenRefreshBuildReady = nil }()
+
+	activeFields := s.inspector.getStatsFields(frozenColl)
+	s.Equal([]UniqueID{101}, activeFields.text)
+	s.Equal([]UniqueID{102}, activeFields.json)
+	s.Equal([]UniqueID{frozenSegID}, s.inspector.getStatsCandidateSegments(s.ctx, frozenColl))
+	s.NoError(s.inspector.SubmitStatsTask(frozenSegID, frozenSegID, indexpb.StatsSubJob_TextIndexJob, true, nil))
+	s.NotNil(s.stm.GetStatsTaskBySegmentID(frozenSegID, indexpb.StatsSubJob_TextIndexJob))
 }

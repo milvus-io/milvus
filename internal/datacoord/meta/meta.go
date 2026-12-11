@@ -103,6 +103,17 @@ type Meta struct {
 	PreparationSchema func(context.Context, int64, *schemapb.CollectionSchema) (*schemapb.CollectionSchema, error)
 
 	FreezeGate NoRawDataFreezeGate
+	// FrozenRefreshBuildReady reports whether a frozen no-raw-data collection
+	// has an applied refresh job whose source/spec is already visible in schema.
+	FrozenRefreshBuildReady func(collectionID int64, schema *schemapb.CollectionSchema) bool
+	// HasActiveExternalRefresh reports whether collectionID has an active refresh job.
+	HasActiveExternalRefresh func(collectionID int64) bool
+	// ValidateNoRawDataSegmentsReady checks whether every visible flushed segment
+	// of a no-raw-data collection satisfies all required index and stats artifacts.
+	ValidateNoRawDataSegmentsReady func(ctx context.Context, collectionID int64) error
+	// NotifyFrozenStatsBuild wakes the stats inspector for collectionID during a
+	// frozen refresh wait.
+	NotifyFrozenStatsBuild func(collectionID int64)
 
 	Segments *SegmentsInfo // segment id to segment info
 	// segmentLocks are the segment writer locks (see segment_locks.go). The
