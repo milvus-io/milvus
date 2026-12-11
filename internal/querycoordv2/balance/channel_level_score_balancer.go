@@ -84,15 +84,6 @@ func (b *ChannelLevelScoreBalancer) BalanceReplica(ctx context.Context, replica 
 	}()
 
 	streamingEnabled := streamingutil.IsStreamingServiceEnabled()
-	if streamingEnabled {
-		// Make a plan to rebalance the channel first.
-		// The Streaming QueryNode doesn't make the channel level score, so just fallback to the ScoreBasedBalancer.
-		channelPlan := b.balanceChannels(ctx, br, replica)
-		// If the channelPlan is not empty, do it directly, don't do the segment balance.
-		if len(channelPlan) > 0 {
-			return nil, channelPlan
-		}
-	}
 
 	exclusiveMode := true
 	channels := b.targetMgr.GetDmChannelsByCollection(ctx, replica.GetCollectionID(), meta.CurrentTarget)
@@ -168,6 +159,10 @@ func (b *ChannelLevelScoreBalancer) BalanceReplica(ctx context.Context, replica 
 		if len(channelPlans) == 0 {
 			segmentPlans = append(segmentPlans, b.genSegmentPlan(ctx, br, replica, channelName, channelRwNodes)...)
 		}
+	}
+
+	if streamingEnabled && len(segmentPlans) == 0 && paramtable.Get().QueryCoordCfg.AutoBalanceChannel.GetAsBool() {
+		channelPlans = b.balanceChannels(ctx, br, replica)
 	}
 
 	return segmentPlans, channelPlans

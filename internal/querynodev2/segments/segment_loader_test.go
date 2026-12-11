@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -43,6 +44,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v2/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v2/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v2/util/funcutil"
+	"github.com/milvus-io/milvus/pkg/v2/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v2/util/merr"
 	"github.com/milvus-io/milvus/pkg/v2/util/metric"
 	"github.com/milvus-io/milvus/pkg/v2/util/paramtable"
@@ -567,6 +569,117 @@ func (suite *SegmentLoaderSuite) TestLoadDupDeltaLogs() {
 		err := suite.loader.LoadDeltaLogs(ctx, seg, loadInfos[i].GetDeltalogs())
 		suite.NoError(err)
 	}
+}
+
+func (suite *SegmentLoaderSuite) writeSingleDeleteBinlog(ctx context.Context, segID int64, suffix string, pk int64, ts uint64, timestampTo uint64) *datapb.Binlog {
+	writer := storage.NewDeleteBinlogWriter(schemapb.DataType_String, suite.collectionID, suite.partitionID, segID)
+	defer writer.Close()
+	eventWriter, err := writer.NextDeleteEventWriter()
+	suite.Require().NoError(err)
+	suite.Require().NoError(eventWriter.AddOneStringToPayload(fmt.Sprintf("%d,%d", pk, ts), true))
+	eventWriter.SetEventTimestamp(ts, ts)
+	writer.SetEventTimeStamp(ts, ts)
+	writer.AddExtra("original_size", "16")
+	suite.Require().NoError(writer.Finish())
+	buf, err := writer.GetBuffer()
+	suite.Require().NoError(err)
+
+	keyPath := path.Join(suite.chunkManager.RootPath(), "delta-log", fmt.Sprintf("%d-%s", segID, suffix))
+	suite.Require().NoError(suite.chunkManager.Write(ctx, keyPath, buf))
+	return &datapb.Binlog{
+		LogPath:       keyPath,
+		EntriesNum:    1,
+		TimestampFrom: timestampTo,
+		TimestampTo:   timestampTo,
+		MemorySize:    16,
+	}
+}
+
+func (suite *SegmentLoaderSuite) TestLoadDeltaLogsHighDiskAndBoundaryTimestamps() {
+	ctx := context.Background()
+
+	segID := suite.segmentID
+	msgLength := 10
+	binlogs, statsLogs, err := mock_segcore.SaveBinLog(ctx,
+		suite.collectionID,
+		suite.partitionID,
+		segID,
+		msgLength,
+		suite.schema,
+		suite.chunkManager,
+	)
+	suite.Require().NoError(err)
+
+	segs, err := suite.loader.Load(ctx, suite.collectionID, SegmentTypeSealed, 0, &querypb.SegmentLoadInfo{
+		SegmentID:     segID,
+		PartitionID:   suite.partitionID,
+		CollectionID:  suite.collectionID,
+		BinlogPaths:   binlogs,
+		Statslogs:     statsLogs,
+		NumOfRows:     int64(msgLength),
+		InsertChannel: fmt.Sprintf("by-dev-rootcoord-dml_0_%dv0", suite.collectionID),
+	})
+	suite.Require().NoError(err)
+	suite.Require().Len(segs, 1)
+	seg := segs[0]
+
+	// Seed LastDeltaTimestamp = 100 by deleting PK 0 at ts 100.
+	seedBinlog := suite.writeSingleDeleteBinlog(ctx, segID, "seed", 0, 100, 100)
+	suite.Require().NoError(suite.loader.LoadDeltaLogs(ctx, seg, []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{seedBinlog}}}))
+	suite.Require().Equal(uint64(100), seg.LastDeltaTimestamp())
+	suite.Require().Equal(int64(9), seg.RowNum())
+
+	applied := suite.writeSingleDeleteBinlog(ctx, segID, "applied", 1, 99, 99)
+	equalTs := suite.writeSingleDeleteBinlog(ctx, segID, "equal", 2, 100, 100)
+	zeroTs := suite.writeSingleDeleteBinlog(ctx, segID, "zero", 3, 101, 0)
+
+	// Simulate >90% disk usage with real requestResource (no mock on requestResource or loadDeltalogs).
+	params := paramtable.Get()
+	suite.Require().NoError(params.Save(params.QueryNodeCfg.TieredEvictionEnabled.Key, "false"))
+	defer params.Reset(params.QueryNodeCfg.TieredEvictionEnabled.Key)
+	suite.Require().NoError(params.Save(params.QueryNodeCfg.DiskCapacityLimit.Key, "1")) // 1 GiB
+	defer params.Reset(params.QueryNodeCfg.DiskCapacityLimit.Key)
+	suite.Require().NoError(params.Save(params.QueryNodeCfg.MaxDiskUsagePercentage.Key, "90"))
+	defer params.Reset(params.QueryNodeCfg.MaxDiskUsagePercentage.Key)
+
+	diskCap := params.QueryNodeCfg.DiskCapacityLimit.GetAsInt64()
+	diskUsage := atomic.NewInt64(int64(float64(diskCap) * 0.95)) // 95% > 90%
+	patchDiskUsage := mockey.Mock((*diskUsageFetcher).GetDiskUsage).To(
+		func(*diskUsageFetcher) (int64, error) {
+			return diskUsage.Load(), nil
+		},
+	).Build()
+	defer patchDiskUsage.UnPatch()
+
+	patchMemTotal := mockey.Mock(hardware.GetMemoryCount).Return(uint64(1 << 30)).Build()
+	defer patchMemTotal.UnPatch()
+	patchMemUsed := mockey.Mock(hardware.GetUsedMemoryCount).Return(uint64(100 << 20)).Build()
+	defer patchMemUsed.UnPatch()
+
+	// Empty deltalogs and already-applied deltalogs bypass requestResource and succeed above 90% disk.
+	suite.NoError(suite.loader.LoadDeltaLogs(ctx, seg, nil))
+	suite.NoError(suite.loader.LoadDeltaLogs(ctx, seg, []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{}}}))
+
+	appliedInput := []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{applied}}}
+	suite.NoError(suite.loader.LoadDeltaLogs(ctx, seg, appliedInput))
+	suite.Len(appliedInput[0].Binlogs, 1, "input deltalogs slice must not be mutated")
+	suite.Equal(int64(9), seg.RowNum())
+
+	// Real pending deltalogs above 90% disk must still be rejected before applying deletes.
+	mixedInput := []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{applied, equalTs, zeroTs}}}
+	err = suite.loader.LoadDeltaLogs(ctx, seg, mixedInput)
+	suite.ErrorIs(err, merr.ErrSegmentRequestResourceFailed)
+	suite.Len(mixedInput[0].Binlogs, 3, "input deltalogs slice must not be mutated")
+	suite.Equal(int64(9), seg.RowNum())
+
+	// Restore disk headroom and verify real end-to-end replay:
+	// applied (ts=99, PK 1) is skipped; equalTs (ts=100, PK 2) and zeroTs (ts=0, PK 3) are both applied.
+	diskUsage.Store(0)
+	suite.Require().NoError(suite.loader.LoadDeltaLogs(ctx, seg, mixedInput))
+	suite.Len(mixedInput[0].Binlogs, 3, "input deltalogs slice must not be mutated")
+	suite.Equal(applied, mixedInput[0].Binlogs[0])
+	suite.Equal(int64(7), seg.RowNum())
+	suite.Equal(uint64(101), seg.LastDeltaTimestamp())
 }
 
 func (suite *SegmentLoaderSuite) TestLoadIndex() {

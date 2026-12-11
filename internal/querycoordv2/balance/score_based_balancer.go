@@ -73,9 +73,9 @@ func (b *ScoreBasedBalancer) GetAssignPolicy() assign.AssignPolicy {
 }
 
 // BalanceReplica balances segments and channels across nodes within a replica based on node scores.
-// It first attempts to balance channels if AutoBalanceChannel is enabled, then balances segments
-// if no channel plans were generated. The balancing considers both collection-specific and global
-// workload through score calculation.
+// In streaming mode, it balances segments first and only balances channels when no segment plans
+// are generated and AutoBalanceChannel is enabled. In legacy mode, it preserves channel-first
+// ordering when AutoBalanceChannel is enabled.
 func (b *ScoreBasedBalancer) BalanceReplica(ctx context.Context, replica *meta.Replica) (segmentPlans []assign.SegmentAssignPlan, channelPlans []assign.ChannelAssignPlan) {
 	log := log.With(
 		zap.Int64("collection", replica.GetCollectionID()),
@@ -91,6 +91,14 @@ func (b *ScoreBasedBalancer) BalanceReplica(ctx context.Context, replica *meta.R
 			log.Info("balance plan generated", zap.Stringers("nodesInfo", br.NodesInfo()), zap.Stringers("report details", br.records))
 		}
 	}()
+
+	if streamingutil.IsStreamingServiceEnabled() {
+		segmentPlans = b.balanceSegments(ctx, br, replica)
+		if len(segmentPlans) == 0 && paramtable.Get().QueryCoordCfg.AutoBalanceChannel.GetAsBool() {
+			channelPlans = b.balanceChannels(ctx, br, replica)
+		}
+		return segmentPlans, channelPlans
+	}
 
 	if replica.NodesCount() < 2 {
 		br.AddRecord(StrRecord("replica has less than 2 querynodes"))
