@@ -319,6 +319,18 @@ TEST(TextMatch, Index) {
     index->Reload();
 
     {
+        using namespace std::string_literals;
+        auto matches = index->MatchQuery("football\0swimming"s, 2);
+        ASSERT_EQ(matches.count(), 1);
+        EXPECT_TRUE(matches[2]);
+        EXPECT_EQ(index->PhraseMatchQuery("football\0swimming"s, 0).count(), 0);
+        auto fuzzy = index->FuzzyMatchQuery("\0footbal"s, 1);
+        ASSERT_EQ(fuzzy.count(), 2);
+        EXPECT_TRUE(fuzzy[0]);
+        EXPECT_TRUE(fuzzy[2]);
+    }
+
+    {
         auto res = index->MatchQuery("football", 1);
         ASSERT_EQ(res.size(), 3);
         ASSERT_TRUE(res[0]);
@@ -421,6 +433,28 @@ TEST(TextMatch, FuzzyIndex) {
         ASSERT_TRUE(hit[0]);
         ASSERT_FALSE(hit[1]);
         ASSERT_TRUE(hit[2]);
+    }
+}
+
+TEST(TextMatch, WhitespaceDistinguishesNulFromPrefixAndEscape) {
+    using namespace std::string_literals;
+    milvus::tantivy::TantivyIndexWrapper index(
+        "text",
+        true,
+        "",
+        milvus::index::TANTIVY_INDEX_LATEST_VERSION,
+        "milvus_tokenizer",
+        R"({"tokenizer":"whitespace"})");
+    const std::vector<std::string> docs = {
+        "alpha\0gamma"s, "alpha", R"(alpha\0gamma)"};
+    index.add_data(docs.data(), docs.size(), 0);
+    index.commit();
+    index.create_reader(milvus::index::SetBitsetSealed);
+    for (size_t i = 0; i < docs.size(); ++i) {
+        TargetBitmap hits(docs.size());
+        index.match_query(docs[i], 1, &hits);
+        ASSERT_EQ(hits.count(), 1);
+        EXPECT_TRUE(hits[i]);
     }
 }
 
