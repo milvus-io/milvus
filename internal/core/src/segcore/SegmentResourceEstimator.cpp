@@ -565,7 +565,9 @@ struct DescriptorResidency {
     }
 
     uint64_t
-    Charge(const proto::segcore::FieldBinlog& projection, bool mmap) {
+    Charge(const proto::segcore::FieldBinlog& projection,
+           bool mmap,
+           const std::unordered_set<int64_t>* selected_fields = nullptr) {
         auto& charged = charged_fields[mmap ? 1 : 0];
         const bool first = charged.empty();
         if (first) {
@@ -574,10 +576,15 @@ struct DescriptorResidency {
         bool overlaps = false;
         bool matched = false;
         for (const auto id : projection.child_fields()) {
-            if (members.contains(id)) {
+            if (members.contains(id) &&
+                (!selected_fields || selected_fields->contains(id))) {
                 matched = true;
                 overlaps |= !charged.insert(id).second;
             }
+        }
+        // A source used only by non-interim fields contributes no interim cost.
+        if (selected_fields && !matched) {
+            return 0;
         }
         // Disjoint columns share the descriptor's whole-group allowance.
         // Repeated fields may allocate again; do not discount those operations.
@@ -1447,6 +1454,9 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
         }
     }
     uint64_t interim_bytes = 0;
+    std::unordered_map<const proto::segcore::FieldBinlog*, DescriptorResidency>
+        interim_sources;
+    interim_sources.reserve(projection_sources.size());
     for (const auto& group : input->fields()) {
         const bool builds_interim =
             group.child_fields().empty()
@@ -1456,6 +1466,18 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
                       group.child_fields().end(),
                       [&](int64_t id) { return interim_fields.contains(id); });
         if (builds_interim) {
+            if (const auto sources = projection_sources.find(&group);
+                sources != projection_sources.end()) {
+                for (const auto* source : sources->second) {
+                    auto [it, inserted] =
+                        interim_sources.try_emplace(source, *source);
+                    interim_bytes = SaturatingAdd(
+                        interim_bytes,
+                        it->second.Charge(group, false, &interim_fields));
+                }
+                continue;
+            }
+            // Direct binlogs and synthetic fallbacks have no shared identity.
             for (const auto& log : group.binlogs()) {
                 interim_bytes = SaturatingAdd(
                     interim_bytes,
