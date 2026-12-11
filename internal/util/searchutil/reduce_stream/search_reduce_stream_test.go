@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1591,5 +1592,147 @@ func TestOrderedReduceStreamPreservesIncrementalStorageCostsAfterFirstChunk(t *t
 		require.Equal(t, int64(85), remoteSum)
 		require.Equal(t, int64(145), totalSum)
 		require.Equal(t, uint64(0x8), featureBits)
+	})
+}
+
+type hookedSearchStream struct {
+	mu     sync.Mutex
+	chunks []*internalpb.SearchResults
+	calls  atomic.Int32
+	onCall func(call int)
+}
+
+func (s *hookedSearchStream) Recv() (*internalpb.SearchResults, error) {
+	n := int(s.calls.Add(1))
+	if s.onCall != nil {
+		s.onCall(n)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.chunks) == 0 {
+		return nil, io.EOF
+	}
+	chunk := s.chunks[0]
+	s.chunks = s.chunks[1:]
+	return chunk, nil
+}
+
+func (*hookedSearchStream) Close() error { return nil }
+
+func (*hookedSearchStream) Interrupt() (*internalpb.SearchResults, error) {
+	return nil, errors.New("not implemented")
+}
+
+func TestOrderedReduceStreamPlainANNDemandPrefill(t *testing.T) {
+	t.Run("prefills hot sibling at <=25% remaining and skips mid and cold siblings", func(t *testing.T) {
+		// topK=16, queryLen=4 per child.
+		// Child 0 empties all 4 hits (0.99, 0.97, 0.95, 0.93).
+		// Child 1 (hot): 3 of 4 consumed (0.98, 0.96, 0.94), remaining=1 <= 4/4 -> MUST prefill!
+		// Child 2 (mid): 2 of 4 consumed (0.985, 0.965), remaining=2 > 4/4 -> must NOT prefill!
+		// Child 3 (cold): 0 of 4 consumed (0.10..0.07), remaining=4 -> must NOT prefill!
+		// When child 0 empties, emitted=9 so remainingNeeded=7 > queryLen=4 (guard passes).
+		ch0Pull2 := make(chan struct{})
+		ch1Pull2 := make(chan struct{})
+		release := make(chan struct{})
+
+		s0 := &hookedSearchStream{
+			chunks: []*internalpb.SearchResults{
+				newSearchChunk(1, 16, []testHit{{1, 0.99}, {2, 0.97}, {3, 0.95}, {4, 0.93}}),
+				newSearchChunk(1, 16, []testHit{{5, 0.89}, {6, 0.87}, {7, 0.85}, {8, 0.83}}),
+				newSearchChunk(1, 16, []testHit{{9, 0.79}, {10, 0.77}, {11, 0.75}, {12, 0.73}}),
+			},
+			onCall: func(call int) {
+				if call == 2 {
+					close(ch0Pull2)
+					<-release
+				}
+			},
+		}
+		s1 := &hookedSearchStream{
+			chunks: []*internalpb.SearchResults{
+				newSearchChunk(1, 16, []testHit{{101, 0.98}, {102, 0.96}, {103, 0.94}, {104, 0.88}}),
+				newSearchChunk(1, 16, []testHit{{105, 0.86}, {106, 0.84}, {107, 0.82}, {108, 0.80}}),
+			},
+			onCall: func(call int) {
+				if call == 2 {
+					close(ch1Pull2)
+					<-release
+				}
+			},
+		}
+		s2 := &hookedSearchStream{
+			chunks: []*internalpb.SearchResults{
+				newSearchChunk(1, 16, []testHit{{201, 0.985}, {202, 0.965}, {203, 0.50}, {204, 0.40}}),
+				newSearchChunk(1, 16, []testHit{{205, 0.30}, {206, 0.29}, {207, 0.28}, {208, 0.27}}),
+			},
+		}
+		s3 := &hookedSearchStream{
+			chunks: []*internalpb.SearchResults{
+				newSearchChunk(1, 16, []testHit{{301, 0.10}, {302, 0.09}, {303, 0.08}, {304, 0.07}}),
+				newSearchChunk(1, 16, []testHit{{305, 0.06}, {306, 0.05}, {307, 0.04}, {308, 0.03}}),
+			},
+		}
+
+		stream, err := NewShardReduceStream(
+			&internalpb.SearchRequest{Nq: 1, Topk: 16, MetricType: "IP"},
+			[]ReduceStream{s0, s1, s2, s3},
+			1<<20,
+		)
+		require.NoError(t, err)
+		defer stream.Close()
+
+		done := make(chan error, 1)
+		var out *internalpb.SearchResults
+		go func() {
+			var recvErr error
+			out, recvErr = stream.Recv()
+			done <- recvErr
+		}()
+
+		select {
+		case <-ch0Pull2:
+		case <-time.After(time.Second):
+			t.Fatal("child 0 pull #2 did not start")
+		}
+		select {
+		case <-ch1Pull2:
+		case <-time.After(time.Second):
+			t.Fatal("hot sibling 1 did not prefill concurrently at <= 25% remaining")
+		}
+		close(release)
+		require.NoError(t, <-done)
+		require.Equal(t, int64(16), out.GetResultData().GetTopks()[0])
+		require.Equal(t, int32(1), s2.calls.Load(), "50%-consumed sibling must not prefill under 25% watermark")
+		require.Equal(t, int32(1), s3.calls.Load(), "cold sibling must stay at 1 pull")
+	})
+
+	t.Run("final batch guard suppresses prefill near topK", func(t *testing.T) {
+		// topK=10, queryLen=4. When child 0 empties (4 hits) and child 1 has 1 left
+		// (3 consumed), emitted=7 -> remainingNeeded=3 <= queryLen=4 -> no prefill!
+		s0 := &hookedSearchStream{
+			chunks: []*internalpb.SearchResults{
+				newSearchChunk(1, 10, []testHit{{1, 0.99}, {2, 0.97}, {3, 0.95}, {4, 0.93}}),
+				newSearchChunk(1, 10, []testHit{{5, 0.91}, {6, 0.90}, {7, 0.89}, {8, 0.88}}),
+			},
+		}
+		s1 := &hookedSearchStream{
+			chunks: []*internalpb.SearchResults{
+				newSearchChunk(1, 10, []testHit{{101, 0.98}, {102, 0.96}, {103, 0.94}, {104, 0.80}}),
+				newSearchChunk(1, 10, []testHit{{105, 0.70}, {106, 0.60}, {107, 0.50}, {108, 0.40}}),
+			},
+		}
+
+		stream, err := NewShardReduceStream(
+			&internalpb.SearchRequest{Nq: 1, Topk: 10, MetricType: "IP"},
+			[]ReduceStream{s0, s1},
+			1<<20,
+		)
+		require.NoError(t, err)
+		defer stream.Close()
+
+		out, err := stream.Recv()
+		require.NoError(t, err)
+		require.Equal(t, int64(10), out.GetResultData().GetTopks()[0])
+		require.Equal(t, int32(1), s1.calls.Load(), "final-batch guard must prevent speculative prefill on sibling 1")
 	})
 }

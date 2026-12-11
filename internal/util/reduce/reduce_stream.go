@@ -48,6 +48,8 @@ type ChildStreams[T any] struct {
 	streams     []ReduceStream[T]           // Child streams owned by this manager.
 	receiving   []bool                      // Whether each child has a Recv in progress.
 	drained     []bool                      // Whether each child has returned EOF.
+	prefilled   []bool                      // Whether prefetched[i] holds a completed Recv.
+	prefetched  []childRecvCompletion[T]    // At most one prefetched completion per child.
 	completions chan childRecvCompletion[T] // Delivers asynchronous Recv results to the owner.
 	done        chan struct{}               // Signals cancellation to waiting receive calls.
 	cancelOnce  sync.Once                   // Ensures the cancellation signal is closed once.
@@ -67,15 +69,57 @@ func NewChildStreams[T any, S ReduceStream[T]](streams []S) *ChildStreams[T] {
 		streams:     children,
 		receiving:   make([]bool, len(children)),
 		drained:     make([]bool, len(children)),
+		prefilled:   make([]bool, len(children)),
+		prefetched:  make([]childRecvCompletion[T], len(children)),
 		completions: make(chan childRecvCompletion[T], max(1, len(children))),
 		done:        make(chan struct{}),
 	}
+}
+
+func (s *ChildStreams[T]) startRecv(i int) {
+	s.receiving[i] = true
+	s.pending.Add(1)
+	go func(childIndex int, childStream ReduceStream[T]) {
+		defer s.pending.Done()
+		chunk, err := childStream.Recv()
+		s.completions <- childRecvCompletion[T]{
+			childIndex: childIndex,
+			chunk:      chunk,
+			err:        err,
+		}
+	}(i, s.streams[i])
+}
+
+func (s *ChildStreams[T]) applyCompletion(
+	received childRecvCompletion[T],
+	acceptChunk func(childIndex int, chunk T) error,
+) error {
+	if errors.Is(received.err, io.EOF) {
+		s.drained[received.childIndex] = true
+		return nil
+	}
+	if received.err != nil {
+		return merr.Wrapf(received.err, "child stream %d Recv failed", received.childIndex)
+	}
+	return acceptChunk(received.childIndex, received.chunk)
 }
 
 // ReceiveUntilReady receives until each active child's Buffer has a Unit.
 func (s *ChildStreams[T]) ReceiveUntilReady(
 	hasUnit func(childIndex int) bool,
 	acceptChunk func(childIndex int, chunk T) error,
+) error {
+	return s.ReceiveUntilReadyWithPrefill(hasUnit, acceptChunk, nil)
+}
+
+// ReceiveUntilReadyWithPrefill receives until each active child's Buffer has a
+// Unit. When blocking on at least one empty child, it optionally starts a
+// 1-deep background Recv for ready siblings selected by shouldPrefill so
+// multi-pull refills overlap concurrently without eagerly prefetching Pull #1.
+func (s *ChildStreams[T]) ReceiveUntilReadyWithPrefill(
+	hasUnit func(childIndex int) bool,
+	acceptChunk func(childIndex int, chunk T) error,
+	shouldPrefill func(childIndex int) bool,
 ) error {
 	for {
 		select {
@@ -85,8 +129,20 @@ func (s *ChildStreams[T]) ReceiveUntilReady(
 		}
 
 		allReady := true
-		for i, stream := range s.streams {
+		progressed := false
+		for i := range s.streams {
 			if s.drained[i] || hasUnit(i) {
+				continue
+			}
+
+			if s.prefilled[i] {
+				prefetched := s.prefetched[i]
+				s.prefetched[i] = childRecvCompletion[T]{}
+				s.prefilled[i] = false
+				if err := s.applyCompletion(prefetched, acceptChunk); err != nil {
+					return err
+				}
+				progressed = true
 				continue
 			}
 
@@ -94,22 +150,25 @@ func (s *ChildStreams[T]) ReceiveUntilReady(
 			if s.receiving[i] {
 				continue
 			}
-
-			s.receiving[i] = true
-			s.pending.Add(1)
-			go func(childIndex int, childStream ReduceStream[T]) {
-				defer s.pending.Done()
-				chunk, err := childStream.Recv()
-				s.completions <- childRecvCompletion[T]{
-					childIndex: childIndex,
-					chunk:      chunk,
-					err:        err,
-				}
-			}(i, stream)
+			s.startRecv(i)
 		}
 
+		if progressed {
+			continue
+		}
 		if allReady {
 			return nil
+		}
+
+		if shouldPrefill != nil {
+			for j := range s.streams {
+				if s.drained[j] || s.receiving[j] || s.prefilled[j] || !hasUnit(j) {
+					continue
+				}
+				if shouldPrefill(j) {
+					s.startRecv(j)
+				}
+			}
 		}
 
 		var received childRecvCompletion[T]
@@ -119,14 +178,12 @@ func (s *ChildStreams[T]) ReceiveUntilReady(
 		case received = <-s.completions:
 		}
 		s.receiving[received.childIndex] = false
-		if errors.Is(received.err, io.EOF) {
-			s.drained[received.childIndex] = true
+		if !s.drained[received.childIndex] && hasUnit(received.childIndex) {
+			s.prefetched[received.childIndex] = received
+			s.prefilled[received.childIndex] = true
 			continue
 		}
-		if received.err != nil {
-			return merr.Wrapf(received.err, "child stream %d Recv failed", received.childIndex)
-		}
-		if err := acceptChunk(received.childIndex, received.chunk); err != nil {
+		if err := s.applyCompletion(received, acceptChunk); err != nil {
 			return err
 		}
 	}
@@ -225,6 +282,8 @@ func (s *ChildStreams[T]) Close() error {
 		<-s.completions
 	}
 	clear(s.receiving)
+	clear(s.prefilled)
+	clear(s.prefetched)
 	if len(closeErrors) == 1 {
 		s.closeErr = closeErrors[0]
 	} else {

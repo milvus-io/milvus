@@ -66,6 +66,7 @@ func (b *orderedOutputBuffer) isEmpty() bool {
 type orderedChildBuffer struct {
 	units    []searchReduceUnit
 	cursor   int
+	queryEnd int // Exclusive end index in units for the query at cursor.
 	groupKey func(int) (uint64, []any)
 	sizeRow  func(int64) int64 // Sizes fields and group keys in the current source Chunk.
 }
@@ -104,8 +105,12 @@ func (b *orderedChildBuffer) pop() searchReduceUnit {
 	if !b.hasUnit() {
 		b.units = nil
 		b.cursor = 0
+		b.queryEnd = 0
 		b.groupKey = nil
 		b.sizeRow = nil
+	} else if b.cursor == b.queryEnd {
+		next := b.units[b.cursor]
+		b.queryEnd += int(next.data.GetTopks()[next.queryIndex])
 	}
 	return unit
 }
@@ -134,6 +139,7 @@ func (b *orderedChildBuffer) accept(chunk *internalpb.SearchResults, nq, topK in
 
 	b.units = make([]searchReduceUnit, 0, hitCount)
 	b.cursor = 0
+	b.queryEnd = 0
 	if hitCount == 0 {
 		return data, nil
 	}
@@ -154,6 +160,7 @@ func (b *orderedChildBuffer) accept(chunk *internalpb.SearchResults, nq, topK in
 			rowIndex++
 		}
 	}
+	b.queryEnd = int(data.GetTopks()[b.units[0].queryIndex])
 	return data, nil
 }
 
@@ -499,7 +506,31 @@ func (s *OrderedReduceStream) isChunkReady(outputBuffer *orderedOutputBuffer) bo
 }
 
 func (s *OrderedReduceStream) getReadyBuffers() ([]*orderedChildBuffer, error) {
-	err := s.childStreams.ReceiveUntilReady(
+	var shouldPrefill func(int) bool
+	if len(s.groupByFieldIDs) == 0 && !s.preserveCandidates && s.currentQuery < s.nq {
+		remainingNeeded := s.topK - s.emittedPerQuery[s.currentQuery]
+		shouldPrefill = func(j int) bool {
+			b := &s.childBuffers[j]
+			if !b.hasUnit() {
+				return false
+			}
+			front := b.front()
+			if front.queryIndex != s.currentQuery {
+				return false
+			}
+			queryLen := front.data.GetTopks()[s.currentQuery]
+			// Final-batch guard: avoid speculative pulls within one batch of topK.
+			if queryLen <= 0 || remainingNeeded <= queryLen {
+				return false
+			}
+			// Plain-ANN active watermark (<= 25% remaining, >= 1 hit consumed):
+			// tighter than 50% so siblings near binomial planTopK means do not
+			// trigger wasted progressive vector_search(scale_factor * k) calls.
+			remaining := int64(b.queryEnd - b.cursor)
+			return remaining < queryLen && remaining <= queryLen/4
+		}
+	}
+	err := s.childStreams.ReceiveUntilReadyWithPrefill(
 		func(childIndex int) bool {
 			return s.childBuffers[childIndex].hasUnit()
 		},
@@ -544,6 +575,7 @@ func (s *OrderedReduceStream) getReadyBuffers() ([]*orderedChildBuffer, error) {
 			s.acceptMetadata(chunk, data)
 			return nil
 		},
+		shouldPrefill,
 	)
 	if err != nil {
 		return nil, err
