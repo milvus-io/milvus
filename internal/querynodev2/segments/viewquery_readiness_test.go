@@ -42,7 +42,7 @@ func TestQueryViewRequiresMaterializedFunctionOutputs(t *testing.T) {
 					info.IndexInfos = append(info.IndexInfos, index.IndexInfo)
 				}
 				require.ErrorIs(t, physical.ValidateQueryViewFields(collection), want)
-				read, err := physical.PrepareReadState(t.Context(), nil, info, collection)
+				read, err := prepareReadStateForTest(t.Context(), physical, nil, info, collection)
 				require.ErrorIs(t, err, want)
 				if read != nil {
 					read.ReleaseReadState()

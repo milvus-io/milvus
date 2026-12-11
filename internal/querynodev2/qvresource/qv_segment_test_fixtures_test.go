@@ -270,5 +270,5 @@ func (s *fakeQVSegment) BatchPkExist(*storage.BatchLocationsCache) []bool {
 func (r fakeQVCollectionRuntime) IndexInfos() []*indexpb.IndexInfo { return nil }
 
 func (l *fakeQVLoader) PrepareReadState(ctx context.Context, segment *segments.LocalSegment, reuse segments.ReadState, info *querypb.SegmentLoadInfo, collection *segments.Collection) (segments.ReadState, error) {
-	return segment.PrepareReadState(ctx, reuse, info, collection)
+	return nil, l.err
 }
