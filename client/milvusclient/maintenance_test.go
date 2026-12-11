@@ -327,12 +327,15 @@ func (s *MaintenanceSuite) TestFlush() {
 		}).Once()
 
 		// GetFlushState must never be reached: register an expectation that
-		// fails the test if Await polls it.
+		// fails the test if Await polls it. The deferred Unset scopes the
+		// expectation to this subtest — s.mock is shared across the suite, so
+		// a lingering fail-if-invoked expectation would break later tests.
 		s.mock.EXPECT().GetFlushState(mock.Anything, mock.Anything).
 			RunAndReturn(func(ctx context.Context, gfsr *milvuspb.GetFlushStateRequest) (*milvuspb.GetFlushStateResponse, error) {
 				s.FailNow("GetFlushState should not be called when Flush response misses the collection map entries")
 				return nil, nil
 			}).Maybe()
+		defer s.mock.EXPECT().GetFlushState(mock.Anything, mock.Anything).Unset()
 
 		_, err := s.client.Flush(ctx, NewFlushOption(collectionName))
 		s.Error(err)
