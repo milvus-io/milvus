@@ -86,13 +86,15 @@ type Meta struct {
 
 	FreezeGate NoRawDataFreezeGate
 	// FrozenRefreshBuildReady reports whether a frozen no-raw-data collection
-	// has an applied refresh job whose source/spec is already visible in schema.
+	// is waiting for builds and its refresh source/spec is visible in schema.
 	FrozenRefreshBuildReady func(collectionID int64, schema *schemapb.CollectionSchema) bool
 	// HasActiveExternalRefresh reports whether collectionID has an active refresh job.
 	HasActiveExternalRefresh func(collectionID int64) bool
 	// ValidateNoRawDataSegmentsReady checks whether every visible flushed segment
 	// of a no-raw-data collection satisfies all required index and stats artifacts.
 	ValidateNoRawDataSegmentsReady func(ctx context.Context, collectionID int64) error
+	// ValidateNoRawDataRefreshReady checks kept and staged segments owned by the wait.
+	ValidateNoRawDataRefreshReady func(ctx context.Context, collectionID, jobID int64) error
 
 	SegMu    lock.RWMutex
 	Segments *SegmentsInfo // segment id to segment info
@@ -520,7 +522,9 @@ func GetSegmentsChanPart(m *Meta, collectionID int64, filters ...SegmentFilter) 
 // GetNumRowsOfCollection returns total rows count of segments belongs to provided collection
 func (m *Meta) GetNumRowsOfCollection(ctx context.Context, collectionID UniqueID) int64 {
 	var ret int64
-	segments := m.SelectSegments(ctx, WithCollection(collectionID), SegmentFilterFunc(IsSegmentHealthy))
+	segments := m.SelectSegments(ctx, WithCollection(collectionID), SegmentFilterFunc(func(si *SegmentInfo) bool {
+		return IsSegmentHealthy(si) && !IsFrozenRefreshCandidate(si)
+	}))
 	for _, segment := range segments {
 		ret += segment.GetNumOfRows()
 	}
@@ -579,10 +583,12 @@ func (m *Meta) GetQuotaInfo() *metricsinfo.DataCoordQuotaMetrics {
 				binlogFileCount[collIDStr] += int64(getBinlogFileCount(segment.SegmentInfo))
 			}
 
-			if _, ok := collectionRowsNum[segment.GetCollectionID()]; !ok {
-				collectionRowsNum[segment.GetCollectionID()] = make(map[commonpb.SegmentState]int64)
+			if !IsFrozenRefreshCandidate(segment) {
+				if _, ok := collectionRowsNum[segment.GetCollectionID()]; !ok {
+					collectionRowsNum[segment.GetCollectionID()] = make(map[commonpb.SegmentState]int64)
+				}
+				collectionRowsNum[segment.GetCollectionID()][segment.GetState()] += segment.GetNumOfRows()
 			}
-			collectionRowsNum[segment.GetCollectionID()][segment.GetState()] += segment.GetNumOfRows()
 
 			if segment.GetLevel() == datapb.SegmentLevel_L0 {
 				collectionL0RowCounts[segment.GetCollectionID()] += segment.GetDeltaCount()
@@ -635,7 +641,7 @@ func (m *Meta) GetAllCollectionNumRows() map[int64]int64 {
 	ret := make(map[int64]int64, m.Collections.Len())
 	segments := m.Segments.GetSegments()
 	for _, segment := range segments {
-		if IsSegmentHealthy(segment) {
+		if IsSegmentHealthy(segment) && !IsFrozenRefreshCandidate(segment) {
 			ret[segment.GetCollectionID()] += segment.GetNumOfRows()
 		}
 	}
@@ -2236,7 +2242,7 @@ func (m *Meta) GetSegmentsIDOfPartitionWithDropped(ctx context.Context, collecti
 func (m *Meta) GetNumRowsOfPartition(ctx context.Context, collectionID UniqueID, partitionID UniqueID) int64 {
 	var ret int64
 	segments := m.SelectSegments(ctx, WithCollection(collectionID), SegmentFilterFunc(func(si *SegmentInfo) bool {
-		return IsSegmentHealthy(si) && si.GetPartitionID() == partitionID
+		return IsSegmentHealthy(si) && !IsFrozenRefreshCandidate(si) && si.GetPartitionID() == partitionID
 	}))
 	for _, segment := range segments {
 		ret += segment.NumOfRows

@@ -157,7 +157,7 @@ func (h *ServerHandler) GetQueryVChanPositions(channel meta.RWChannel, partition
 		if filterWithPartition && !validPartitionsMap[s.GetPartitionID()] {
 			continue
 		}
-		if aliveStaged.Contain(s.GetID()) {
+		if aliveStaged.Contain(s.GetID()) || meta.IsFrozenRefreshCandidate(s) {
 			continue
 		}
 		recoverable, err := isQueryRecoverableSegment(s)
@@ -526,7 +526,7 @@ func (h *ServerHandler) GetCurrentSegmentsView(ctx context.Context, channel meta
 		if !committed && s.GetStartPosition() == nil && s.GetDmlPosition() == nil && len(s.GetBinlogs()) == 0 {
 			continue
 		}
-		if aliveStaged.Contain(s.GetID()) {
+		if aliveStaged.Contain(s.GetID()) || meta.IsFrozenRefreshCandidate(s) {
 			continue
 		}
 
@@ -605,7 +605,7 @@ func (h *ServerHandler) getEarliestSegmentDMLPos(channel string, partitionIDs ..
 			// Skip bulk insert segments.
 			continue
 		}
-		if aliveStaged.Contain(s.GetID()) {
+		if aliveStaged.Contain(s.GetID()) || meta.IsFrozenRefreshCandidate(s) {
 			continue
 		}
 		if s.GetState() == commonpb.SegmentState_Dropped {

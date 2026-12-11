@@ -55,6 +55,11 @@ type ExternalCollectionRefreshMeta struct {
 	catalog     metastore.DataCoordCatalog
 	resultStore *externalCollectionRefreshResultStore
 
+	// Serialize segment side effects with timeout and concurrent checker passes.
+	frozenDriver *lock.KeyLock[int64]
+	// A failed catalog batch can be ahead of segment memory. Reload restores
+	// memory from that catalog, so these exact write keys are process-local.
+	partialPrepares *typeutil.ConcurrentMap[int64, *frozenPrepareWriteError]
 	// Job lock (by collectionID)
 	jobLock *lock.KeyLock[UniqueID]
 	// Task lock (by jobID)
@@ -89,14 +94,16 @@ func NewExternalCollectionRefreshMeta(
 	options ...externalCollectionRefreshMetaOption,
 ) (*ExternalCollectionRefreshMeta, error) {
 	m := &ExternalCollectionRefreshMeta{
-		ctx:            ctx,
-		catalog:        catalog,
-		jobLock:        lock.NewKeyLock[UniqueID](),
-		taskLock:       lock.NewKeyLock[int64](),
-		jobs:           typeutil.NewConcurrentMap[int64, *datapb.ExternalCollectionRefreshJob](),
-		collectionJobs: typeutil.NewConcurrentMap[UniqueID, *collectionRefreshJobs](),
-		tasks:          typeutil.NewConcurrentMap[int64, *datapb.ExternalCollectionRefreshTask](),
-		jobTasks:       typeutil.NewConcurrentMap[int64, *typeutil.ConcurrentMap[int64, *datapb.ExternalCollectionRefreshTask]](),
+		ctx:             ctx,
+		catalog:         catalog,
+		jobLock:         lock.NewKeyLock[UniqueID](),
+		frozenDriver:    lock.NewKeyLock[int64](),
+		partialPrepares: typeutil.NewConcurrentMap[int64, *frozenPrepareWriteError](),
+		taskLock:        lock.NewKeyLock[int64](),
+		jobs:            typeutil.NewConcurrentMap[int64, *datapb.ExternalCollectionRefreshJob](),
+		collectionJobs:  typeutil.NewConcurrentMap[UniqueID, *collectionRefreshJobs](),
+		tasks:           typeutil.NewConcurrentMap[int64, *datapb.ExternalCollectionRefreshTask](),
+		jobTasks:        typeutil.NewConcurrentMap[int64, *typeutil.ConcurrentMap[int64, *datapb.ExternalCollectionRefreshTask]](),
 	}
 	for _, option := range options {
 		option(m)
@@ -146,6 +153,21 @@ type collectionRefreshJobs struct {
 	jobs         map[int64]*datapb.ExternalCollectionRefreshJob
 	latest       *datapb.ExternalCollectionRefreshJob
 	appliedCount int
+	// decisions locks the first attempted Committing/Aborting write per jobID so
+	// an ambiguous catalog write error cannot be overturned by the opposite phase.
+	decisions map[int64]datapb.FrozenRefreshPhase
+}
+
+const (
+	frozenNone       = datapb.FrozenRefreshPhase_FrozenRefreshPhaseNone
+	frozenPreparing  = datapb.FrozenRefreshPhase_FrozenRefreshPhasePreparing
+	frozenWaiting    = datapb.FrozenRefreshPhase_FrozenRefreshPhaseWaiting
+	frozenCommitting = datapb.FrozenRefreshPhase_FrozenRefreshPhaseCommitting
+	frozenAborting   = datapb.FrozenRefreshPhase_FrozenRefreshPhaseAborting
+)
+
+func frozenJobTerminal(job *datapb.ExternalCollectionRefreshJob) bool {
+	return job.GetState() == indexpb.JobState_JobStateFinished || job.GetState() == indexpb.JobState_JobStateFailed
 }
 
 func refreshJobApplied(job *datapb.ExternalCollectionRefreshJob) bool {
@@ -192,6 +214,7 @@ func (m *ExternalCollectionRefreshMeta) removeFromCollectionJobs(collectionID, j
 	group, _ := m.collectionJobs.Get(collectionID)
 	job := group.jobs[jobID]
 	delete(group.jobs, jobID)
+	delete(group.decisions, jobID)
 	if refreshJobApplied(job) {
 		group.removeApplied(job)
 	}
@@ -423,6 +446,88 @@ func (m *ExternalCollectionRefreshMeta) mutateJob(
 	return true, nil
 }
 
+func (m *ExternalCollectionRefreshMeta) transitionFrozenRefresh(jobID int64, target datapb.FrozenRefreshPhase, reason string) (bool, error) {
+	return m.mutateJob(jobID, "transition frozen refresh", func(job *datapb.ExternalCollectionRefreshJob) (bool, error) {
+		if frozenJobTerminal(job) {
+			return true, nil
+		}
+		phase := job.GetFrozenRefreshPhase()
+		switch target {
+		case frozenPreparing:
+			if jobID == 0 {
+				return false, merr.WrapErrServiceInternalMsg("cannot prepare frozen refresh with zero job ID")
+			}
+			if phase != frozenNone || job.GetIndexWaitStartedTime() != 0 {
+				return true, nil
+			}
+			job.State = indexpb.JobState_JobStateInProgress
+			job.Progress = min(job.Progress, int64(99))
+		case frozenWaiting:
+			if phase != frozenPreparing {
+				return true, nil
+			}
+			job.IndexWaitStartedTime = time.Now().UnixMilli()
+			job.Progress = indexWaitProgressFloor
+		case frozenCommitting:
+			if phase != frozenWaiting {
+				return true, nil
+			}
+			if group, ok := m.collectionJobs.Get(job.GetCollectionId()); ok {
+				if locked := group.decisions[jobID]; locked != frozenNone && locked != frozenCommitting {
+					return true, nil
+				}
+				if group.decisions == nil {
+					group.decisions = make(map[int64]datapb.FrozenRefreshPhase)
+				}
+				group.decisions[jobID] = frozenCommitting
+			}
+		case frozenAborting:
+			if phase != frozenPreparing && phase != frozenWaiting {
+				return true, nil
+			}
+			if group, ok := m.collectionJobs.Get(job.GetCollectionId()); ok {
+				if locked := group.decisions[jobID]; locked != frozenNone && locked != frozenAborting {
+					return true, nil
+				}
+				if group.decisions == nil {
+					group.decisions = make(map[int64]datapb.FrozenRefreshPhase)
+				}
+				group.decisions[jobID] = frozenAborting
+			}
+			job.FailReason = reason
+		}
+		job.FrozenRefreshPhase = target
+		return false, nil
+	})
+}
+
+func (m *ExternalCollectionRefreshMeta) BeginFrozenRefreshPrepare(jobID int64) (bool, error) {
+	return m.transitionFrozenRefresh(jobID, frozenPreparing, "")
+}
+
+func (m *ExternalCollectionRefreshMeta) MarkFrozenRefreshWaiting(jobID int64) (bool, error) {
+	return m.transitionFrozenRefresh(jobID, frozenWaiting, "")
+}
+
+func (m *ExternalCollectionRefreshMeta) BeginFrozenRefreshCommit(jobID int64) (bool, error) {
+	return m.transitionFrozenRefresh(jobID, frozenCommitting, "")
+}
+
+func (m *ExternalCollectionRefreshMeta) BeginFrozenRefreshAbort(jobID int64, reason string) (bool, error) {
+	return m.transitionFrozenRefresh(jobID, frozenAborting, reason)
+}
+
+func (m *ExternalCollectionRefreshMeta) FinishFrozenRefreshAbort(jobID int64) (bool, error) {
+	return m.mutateJob(jobID, "finish frozen refresh abort", func(job *datapb.ExternalCollectionRefreshJob) (bool, error) {
+		if frozenJobTerminal(job) || job.GetFrozenRefreshPhase() != frozenAborting {
+			return true, nil
+		}
+		job.State = indexpb.JobState_JobStateFailed
+		job.EndTime = time.Now().UnixMilli()
+		return false, nil
+	})
+}
+
 // UpdateJobState updates job state.
 //
 // Returns (applied, err):
@@ -446,6 +551,9 @@ func (m *ExternalCollectionRefreshMeta) UpdateJobState(jobID int64, state indexp
 			return true, nil
 		}
 
+		if job.GetFrozenRefreshPhase() != frozenNone && !(job.GetFrozenRefreshPhase() == frozenCommitting && state == indexpb.JobState_JobStateFinished) {
+			return true, nil
+		}
 		job.State = state
 		job.FailReason = failReason
 		if state == indexpb.JobState_JobStateFinished || state == indexpb.JobState_JobStateFailed {
@@ -569,7 +677,7 @@ func (m *ExternalCollectionRefreshMeta) updateJobStateWithPreApply(
 			mlog.String("requestedState", state.String()))
 		return false, nil
 	}
-	if opts.skip != nil && opts.skip(job) {
+	if job.GetFrozenRefreshPhase() != frozenNone || (opts.skip != nil && opts.skip(job)) {
 		mlog.Info(m.ctx, "skip update job state with pre-apply, transition already performed",
 			mlog.Int64("jobID", jobID),
 			mlog.String("currentState", job.GetState().String()),
@@ -642,6 +750,9 @@ func (m *ExternalCollectionRefreshMeta) UpdateJobProgress(jobID int64, progress 
 		// against their own snapshot, which can be a tick stale; this is the
 		// authoritative check, and it keeps a job that sits in the index wait
 		// from rewriting the same number every tick.
+		if job.GetFrozenRefreshPhase() != frozenNone {
+			progress = min(progress, int64(99))
+		}
 		if job.GetProgress() == progress {
 			return true, nil
 		}

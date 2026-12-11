@@ -733,6 +733,9 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 		if err != nil {
 			return err
 		}
+		if err := externalrefresh.ReconcileFrozenRefreshJobs(s.ctx, s.meta, s.domainMetas.externalCollectionRefreshMeta); err != nil {
+			return err
+		}
 		// Load collection information asynchronously
 		// HINT: please make sure this is the last step in the `reloadEtcdFn` function !!!
 		go func() {
@@ -781,7 +784,9 @@ func (s *Server) initExternalCollectionInspector(storageCli storage.ChunkManager
 				return false
 			}
 			active := s.externalCollectionRefreshMeta.GetActiveJobByCollectionID(collectionID)
-			if active == nil || active.GetIndexWaitStartedTime() == 0 {
+			phase := active.GetFrozenRefreshPhase()
+			legacyWait := phase == datapb.FrozenRefreshPhase_FrozenRefreshPhaseNone && active.GetIndexWaitStartedTime() != 0
+			if phase != datapb.FrozenRefreshPhase_FrozenRefreshPhaseWaiting && !legacyWait {
 				return false
 			}
 			return schema.GetExternalSource() == active.GetExternalSource() &&
@@ -792,6 +797,7 @@ func (s *Server) initExternalCollectionInspector(storageCli storage.ChunkManager
 				s.externalCollectionRefreshMeta.GetActiveJobByCollectionID(collectionID) != nil
 		}
 		s.meta.ValidateNoRawDataSegmentsReady = s.ValidateNoRawDataSegmentsReady
+		s.meta.ValidateNoRawDataRefreshReady = s.ValidateNoRawDataRefreshReady
 	}
 }
 

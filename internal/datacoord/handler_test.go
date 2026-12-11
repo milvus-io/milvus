@@ -14,6 +14,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/datacoord/broker"
+	"github.com/milvus-io/milvus/internal/datacoord/externalrefresh"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/partitionstats"
@@ -1587,6 +1588,58 @@ func TestGetCurrentSegmentsView(t *testing.T) {
 	assert.ElementsMatch(t, []int64{1}, view.DroppedSegmentIDs)
 	assert.ElementsMatch(t, []int64{7}, view.L0SegmentIDs)
 	assert.ElementsMatch(t, []int64{9}, view.ImportingSegmentIDs)
+}
+
+func TestFrozenRefreshServingGeneration(t *testing.T) {
+	ctx := t.Context()
+	svr := &Server{ctx: ctx, meta: noRawDataMeta(t)}
+	svr.meta.ChannelCPs = meta.NewChannelCps()
+	handler := newServerHandler(svr)
+	svr.handler = handler
+	svr.partitionStatsMeta = &partitionstats.PartitionStatsMeta{}
+	const collectionID = 81
+	svr.indexMeta = newReadinessIndexMeta(collectionID, nil, nil)
+	ch := &meta.ChannelMeta{Name: "frozen-ch", CollectionID: collectionID}
+	svr.meta.AddCollection(&meta.CollectionInfo{ID: collectionID, Partitions: []int64{1}, Schema: meta.NewTestSchema()})
+	put := func(id int64, owner int64, invisible bool, state commonpb.SegmentState) {
+		svr.meta.Segments.SetSegment(id, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: id, CollectionID: collectionID, PartitionID: 1, InsertChannel: ch.Name, State: state, NumOfRows: id,
+			DmlPosition: &msgpb.MsgPosition{ChannelName: ch.Name, Timestamp: uint64(id)},
+			IsInvisible: invisible, PendingFrozenRefreshJobId: owner,
+		}))
+	}
+	check := func(flushed, ordinaryInvisible []int64, rows int64) {
+		t.Helper()
+		recovery := svr.handler.GetQueryVChanPositions(ch, 1)
+		require.ElementsMatch(t, flushed, recovery.GetFlushedSegmentIds())
+		require.ElementsMatch(t, ordinaryInvisible, recovery.GetUnflushedSegmentIds())
+		current := svr.handler.GetCurrentSegmentsView(ctx, ch, 1)
+		require.ElementsMatch(t, append(append([]int64(nil), flushed...), ordinaryInvisible...), current.FlushedSegmentIDs)
+		require.Empty(t, current.GrowingSegmentIDs)
+		require.Equal(t, rows, svr.meta.GetNumRowsOfCollection(ctx, collectionID))
+		require.Equal(t, rows, svr.meta.GetNumRowsOfPartition(ctx, collectionID, 1))
+		require.Equal(t, rows, svr.meta.GetAllCollectionNumRows()[collectionID])
+	}
+	put(10, 0, false, commonpb.SegmentState_Flushed) // K
+	put(20, 0, false, commonpb.SegmentState_Flushed) // R before prepare batch reaches it
+	put(1, 99, true, commonpb.SegmentState_Flushed)  // N already persisted
+	put(30, 0, true, commonpb.SegmentState_Flushed)  // ordinary invisible sort input
+	check([]int64{10, 20}, []int64{30}, 60)
+	put(20, 99, false, commonpb.SegmentState_Flushed)
+	check([]int64{10, 20}, []int64{30}, 60)
+	require.Equal(t, uint64(10), handler.getEarliestSegmentDMLPos(ch.Name, 1).GetTimestamp())
+	jobs, err := externalrefresh.NewExternalCollectionRefreshMeta(ctx, svr.meta.Catalog)
+	require.NoError(t, err)
+	require.NoError(t, jobs.AddJob(&datapb.ExternalCollectionRefreshJob{
+		JobId: 99, CollectionId: collectionID, State: indexpb.JobState_JobStateInProgress,
+		FrozenRefreshPhase: datapb.FrozenRefreshPhase_FrozenRefreshPhaseCommitting,
+	}))
+	// On reload the first KV batch has revealed one N, but R and the
+	// second N still carry their prepare markers. Startup must finish both.
+	put(1, 0, false, commonpb.SegmentState_Flushed)
+	put(2, 99, true, commonpb.SegmentState_Flushed)
+	require.NoError(t, externalrefresh.ReconcileFrozenRefreshJobs(ctx, svr.meta, jobs))
+	check([]int64{10, 1, 2}, []int64{30}, 43)
 }
 
 func TestGetCurrentSegmentsViewExternalCollection(t *testing.T) {

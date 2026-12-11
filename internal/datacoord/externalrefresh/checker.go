@@ -307,7 +307,8 @@ func (c *externalCollectionRefreshChecker) indexWaitDone(job *datapb.ExternalCol
 			// Flushed only, and never L0: createIndexesForSegment skips L0
 			// outright, so an L0 segment never acquires an index record and
 			// would read as unindexed for as long as the wait lasts.
-			return meta.IsFlushed(s) && s.GetLevel() != datapb.SegmentLevel_L0
+			return meta.IsFlushed(s) && s.GetLevel() != datapb.SegmentLevel_L0 &&
+				(job.GetFrozenRefreshPhase() != frozenWaiting || meta.InFrozenRefreshGeneration(s, job.GetJobId()))
 		}))
 	segmentIDs := lo.Map(segments, func(s *meta.SegmentInfo, _ int) int64 { return s.GetID() })
 	if len(segmentIDs) == 0 {
@@ -316,6 +317,12 @@ func (c *externalCollectionRefreshChecker) indexWaitDone(job *datapb.ExternalCol
 
 	unindexed := c.indexMeta.GetUnindexedSegments(job.GetCollectionId(), segmentIDs)
 	if len(unindexed) == 0 {
+		if job.GetFrozenRefreshPhase() == frozenWaiting {
+			// ANN and scalar builds finished, but text or JSON stats may still be pending.
+			if err := c.refreshMeta.UpdateJobProgress(job.GetJobId(), 99); err != nil {
+				mlog.Warn(c.ctx, "failed to update frozen refresh progress", mlog.FieldJobID(job.GetJobId()), mlog.Err(err))
+			}
+		}
 		return true
 	}
 
@@ -511,6 +518,11 @@ func (c *externalCollectionRefreshChecker) AggregateJobState(job *datapb.Externa
 		return
 	}
 
+	if job.GetFrozenRefreshPhase() != frozenNone {
+		c.driveFrozenRefresh(job.GetJobId())
+		return
+	}
+
 	// Get aggregated state from tasks
 	state, progress, err := c.refreshMeta.AggregateJobStateFromTasks(job.GetJobId())
 	if err != nil {
@@ -558,6 +570,10 @@ func (c *externalCollectionRefreshChecker) AggregateJobState(job *datapb.Externa
 			return
 		}
 	}
+	if frozen && job.GetIndexWaitStartedTime() == 0 {
+		c.driveFrozenRefresh(job.GetJobId())
+		return
+	}
 	if state == indexpb.JobState_JobStateFinished && job.GetIndexWaitStartedTime() != 0 {
 		if frozen {
 			ready, err := c.waitForFrozenRefresh(job)
@@ -577,7 +593,7 @@ func (c *externalCollectionRefreshChecker) AggregateJobState(job *datapb.Externa
 		c.finishAfterIndexWait(job)
 		return
 	}
-	if state == indexpb.JobState_JobStateFinished && (c.indexWaitEnabled() || frozen) {
+	if state == indexpb.JobState_JobStateFinished && c.indexWaitEnabled() {
 		if !c.beginIndexWait(job) {
 			return
 		}
@@ -595,16 +611,7 @@ func (c *externalCollectionRefreshChecker) AggregateJobState(job *datapb.Externa
 		if entered == nil {
 			return
 		}
-		if frozen {
-			ready, err := c.waitForFrozenRefresh(entered)
-			if err != nil {
-				c.failAppliedJob(entered, err.Error())
-				return
-			}
-			if !ready {
-				return
-			}
-		} else if !c.indexWaitDone(entered) {
+		if !c.indexWaitDone(entered) {
 			return
 		}
 		c.finishAfterIndexWait(entered)
@@ -749,7 +756,7 @@ func (c *externalCollectionRefreshChecker) ensureJobFinishedNotified(job *datapb
 	// schema must describe them - Failed only says the wait did not finish in
 	// budget. That is why the Failed path may not claim the publish dedup key;
 	// see handleJobFailed.
-	if !refreshJobApplied(latestJob) {
+	if latestJob.GetFrozenRefreshPhase() == frozenPreparing || latestJob.GetFrozenRefreshPhase() == frozenAborting || !refreshJobApplied(latestJob) {
 		return
 	}
 	c.onJobFinished(c.ctx, latestJob)
@@ -816,7 +823,7 @@ func timeoutFailReason(job *datapb.ExternalCollectionRefreshJob) string {
 // tryTimeoutJob checks if job has exceeded timeout and marks it as failed.
 func (c *externalCollectionRefreshChecker) TryTimeoutJob(job *datapb.ExternalCollectionRefreshJob) {
 	// Skip if StartTime is not set
-	if job.GetStartTime() == 0 {
+	if job.GetStartTime() == 0 || job.GetFrozenRefreshPhase() == frozenCommitting || job.GetFrozenRefreshPhase() == frozenAborting {
 		return
 	}
 
@@ -834,6 +841,19 @@ func (c *externalCollectionRefreshChecker) TryTimeoutJob(job *datapb.ExternalCol
 			mlog.Duration("age", age),
 			mlog.Duration("timeout", timeout))
 
+		if job.GetFrozenRefreshPhase() == frozenPreparing || job.GetFrozenRefreshPhase() == frozenWaiting {
+			id := job.GetJobId()
+			c.refreshMeta.frozenDriver.Lock(id)
+			defer c.refreshMeta.frozenDriver.Unlock(id)
+			changed, err := c.refreshMeta.BeginFrozenRefreshAbort(id, "frozen refresh timed out; the previous frozen generation remains intact and serving")
+			if err == nil && changed {
+				err = c.advanceFrozenRefresh(id)
+			}
+			if err != nil {
+				mlog.Warn(c.ctx, "failed to abort timed out frozen refresh", mlog.FieldJobID(id), mlog.Err(err))
+			}
+			return
+		}
 		applied, err := c.refreshMeta.UpdateJobState(
 			job.GetJobId(),
 			indexpb.JobState_JobStateFailed,

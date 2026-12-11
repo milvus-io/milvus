@@ -6450,6 +6450,140 @@ class TestExternalNoRawData(ExternalTableTestBase):
         )
         assert {self._physical_row(r[self.locator], source, oracle)[1] for r in q_rows} == expected_alive
 
+    def _build_frozen_generation(self, client, coll, source, spec):
+        schema = client.create_schema(external_source=source, external_spec=spec)
+        schema.add_field("oracle_id", DataType.INT64, external_field="oracle_id")
+        schema.add_field("embedding", DataType.FLOAT_VECTOR, dim=self.dim, nullable=True, external_field="embedding")
+        schema.add_field(
+            "caption",
+            DataType.VARCHAR,
+            max_length=128,
+            nullable=True,
+            enable_match=True,
+            enable_analyzer=True,
+            external_field="caption",
+        )
+        schema.add_field("expire_at", DataType.TIMESTAMPTZ, nullable=True, external_field="expire_at")
+        self.create_collection(client, coll, schema=schema, properties={self.mode: "true", "ttl_field": "expire_at"})
+        self.refresh_and_wait(client, coll)
+        self.add_vector_index(client, coll, index_type="HNSW", params={"M": 16, "efConstruction": 64})
+        self._add_scalar_index(client, coll, "oracle_id")
+        ttl_idx = client.prepare_index_params()
+        ttl_idx.add_index(field_name="expire_at", index_type="STL_SORT", index_name="expire_at_stl")
+        client.create_index(coll, ttl_idx)
+        self._freeze_collection(
+            client, coll, wait_indexes=("embedding", "oracle_id", "expire_at_stl"), retry_not_ready=True
+        )
+        self.load_collection(client, coll)
+
+    def _write_frozen_generation(self, minio_env, root, version, files, rows, wrong_dimension=False):
+        store, cfg = minio_env
+        prefix_key = f"{root['key']}/{version}"
+        prefix = {"key": prefix_key, "url": build_external_source(cfg, prefix_key)}
+        oracle = {}
+        rng = np.random.default_rng(1049)
+        future_us = int((time.time() + 86400) * 1_000_000)
+        for file_id in range(files):
+            key = f"{prefix_key}/{version}-{file_id}.parquet"
+            vectors = rng.normal(size=(rows, self.dim)).astype(np.float32).tolist()
+            if wrong_dimension:
+                # DataNode normalizes the sampled prefix (100 rows by default).
+                # Put the bad vector in a later row group read by the ANN builder.
+                vectors[-1] = vectors[-1][: self.dim // 2]
+            table = pa.table(
+                {
+                    "oracle_id": pa.array(range(file_id * rows, (file_id + 1) * rows), type=pa.int64()),
+                    "embedding": pa.array(vectors, type=pa.list_(pa.float32())),
+                    "caption": pa.array(["record"] * rows),
+                    "expire_at": pa.array([future_us] * rows, type=pa.timestamp("us", tz="UTC")),
+                }
+            )
+            buf = io.BytesIO()
+            pq.write_table(table, buf, row_group_size=128)
+            upload_parquet(store, cfg["bucket"], key, buf.getvalue())
+            oracle[key.encode()] = range(rows)
+        return prefix, oracle
+
+    def _assert_frozen_generation(self, client, coll, source, *generations):
+        # Each RPC may straddle a commit with the preceding RPC. Validate the
+        # complete physical row set of each response independently.
+        oracle = {key: rows for generation in generations for key, rows in generation.items()}
+        expected = [{(key, row) for key, rows in generation.items() for row in rows} for generation in generations]
+        limit = max(map(len, expected))
+        assert int(client.get_collection_stats(coll)["row_count"]) in {len(rows) for rows in expected}
+
+        def check(locators):
+            actual = [self._physical_row(locator, source, oracle) for locator in locators]
+            assert len(actual) == len(set(actual))
+            assert set(actual) in expected
+
+        for predicate in ("oracle_id >= 0", 'TEXT_MATCH(caption, "record")'):
+            rows = client.query(coll, filter=predicate, output_fields=[self.locator], limit=limit + 1, timeout=60)
+            check(row[self.locator] for row in rows)
+
+        hits = client.search(
+            coll,
+            data=[[0.0] * self.dim],
+            anns_field="embedding",
+            limit=limit + 1,
+            search_params={"metric_type": "L2", "params": {"ef": max(1024, limit + 2)}},
+            output_fields=[self.locator],
+            timeout=60,
+        )
+        check(hit["entity"][self.locator] for hit in hits[0])
+
+    @pytest.mark.tags(CaseLabel.L1)
+    def test_frozen_refresh_failed_build_preserves_cold_load(self, minio_env, external_prefix):
+        client = self._client()
+        coll = cf.gen_collection_name_by_testcase_name()
+        spec = build_external_spec(minio_env[1])
+        v1, old = self._write_frozen_generation(minio_env, external_prefix, "v1", 1, 60)
+        self._build_frozen_generation(client, coll, v1["url"], spec)
+        self._assert_frozen_generation(client, coll, v1["url"], old)
+        self._remove_source_and_cold_reload(client, coll, minio_env, v1, old)
+
+        bad, _ = self._write_frozen_generation(minio_env, external_prefix, "v2", 1, 4097, wrong_dimension=True)
+        _, progress = self.refresh_and_poll_terminal(
+            client, coll, timeout=REFRESH_TIMEOUT, external_source=bad["url"], external_spec=spec
+        )
+        assert progress.state == "RefreshFailed", progress
+        assert 90 <= progress.progress < 100, progress
+        assert re.search(r"index.*build.*failed", progress.reason, re.I), progress.reason
+        client.release_collection(coll)
+        client.load_collection(coll)
+        self._assert_frozen_generation(client, coll, v1["url"], old)
+
+        v3, new = self._write_frozen_generation(minio_env, external_prefix, "v3", 1, 100)
+        self.refresh_and_wait(client, coll, external_source=v3["url"], external_spec=spec)
+        self._remove_source_and_cold_reload(client, coll, minio_env, v3, new)
+        self._assert_frozen_generation(client, coll, v3["url"], new)
+
+    @pytest.mark.tags(CaseLabel.L1)
+    def test_frozen_refresh_concurrent_cold_load_consistency(self, minio_env, external_prefix):
+        client = self._client()
+        coll = cf.gen_collection_name_by_testcase_name()
+        spec = build_external_spec(minio_env[1])
+        v1, old = self._write_frozen_generation(minio_env, external_prefix, "v1", 1, 60)
+        self._build_frozen_generation(client, coll, v1["url"], spec)
+        self._assert_frozen_generation(client, coll, v1["url"], old)
+        v2, new = self._write_frozen_generation(minio_env, external_prefix, "v2", 4, 120)
+        job = self.refresh_external_collection(
+            client, collection_name=coll, external_source=v2["url"], external_spec=spec
+        )[0]
+        deadline = time.monotonic() + REFRESH_TIMEOUT
+        while time.monotonic() < deadline:
+            progress = self.get_refresh_external_collection_progress(client, job_id=job)[0]
+            assert progress.state != "RefreshFailed", progress.reason
+            if progress.state == "RefreshCompleted":
+                break
+            client.release_collection(coll)
+            client.load_collection(coll)
+            self._assert_frozen_generation(client, coll, v1["url"], old, new)
+        else:
+            pytest.fail(f"Frozen refresh {job} did not complete")
+        self._remove_source_and_cold_reload(client, coll, minio_env, v2, new)
+        self._assert_frozen_generation(client, coll, v2["url"], new)
+
     @pytest.mark.tags(CaseLabel.L1)
     def test_frozen_incremental_refresh_and_source_removal(self, minio_env, external_prefix):
         minio_client, cfg = minio_env
@@ -6503,30 +6637,7 @@ class TestExternalNoRawData(ExternalTableTestBase):
         key_a, rows_a = write_batch(external_prefix["key"], "batch_a.parquet", 0, 60, "fox", "dog")
         oracle = {key_a: rows_a}
 
-        schema = client.create_schema(external_source=source, external_spec=build_external_spec(cfg))
-        schema.add_field("oracle_id", DataType.INT64, external_field="oracle_id")
-        schema.add_field("embedding", DataType.FLOAT_VECTOR, dim=self.dim, nullable=True, external_field="embedding")
-        schema.add_field(
-            "caption",
-            DataType.VARCHAR,
-            max_length=128,
-            nullable=True,
-            enable_match=True,
-            enable_analyzer=True,
-            external_field="caption",
-        )
-        schema.add_field("expire_at", DataType.TIMESTAMPTZ, nullable=True, external_field="expire_at")
-        self.create_collection(client, coll, schema=schema, properties={self.mode: "true", "ttl_field": "expire_at"})
-        self.refresh_and_wait(client, coll)
-        self.add_vector_index(client, coll, index_type="HNSW", params={"M": 16, "efConstruction": 64})
-        self._add_scalar_index(client, coll, "oracle_id")
-        ttl_idx = client.prepare_index_params()
-        ttl_idx.add_index(field_name="expire_at", index_type="STL_SORT", index_name="expire_at_stl")
-        client.create_index(coll, ttl_idx)
-        self._freeze_collection(
-            client, coll, wait_indexes=("embedding", "oracle_id", "expire_at_stl"), retry_not_ready=True
-        )
-        self.load_collection(client, coll)
+        self._build_frozen_generation(client, coll, source, build_external_spec(cfg))
 
         segs_before = client.list_loaded_segments(coll)
         seg_ids_before = {s.segment_id for s in segs_before}

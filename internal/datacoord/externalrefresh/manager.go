@@ -495,7 +495,7 @@ func (m *Manager) applyFinishedJobSegments(ctx context.Context, job *datapb.Exte
 	// self-heals them. Segment-level validation still rejects schema-version
 	// rollback, but drop, rename, or type changes need a schema gate or lock
 	// before they are supported.
-	return applyExternalCollectionSegmentUpdateWithBase(
+	return updateExternalRefreshSegments(
 		ctx,
 		m.mt,
 		job.GetCollectionId(),
@@ -504,6 +504,7 @@ func (m *Manager) applyFinishedJobSegments(ctx context.Context, job *datapb.Exte
 		keptSegments,
 		updatedSegments,
 		baseManifests,
+		job.GetFrozenRefreshPhase() == frozenPreparing,
 		mlog.FieldJobID(job.GetJobId()),
 	)
 }
@@ -956,7 +957,9 @@ func (m *Manager) createTasksForJob(
 	currentSegments := m.mt.SelectSegments(
 		ctx,
 		meta.CollectionFilter(job.GetCollectionId()),
-		meta.SegmentFilterFunc(meta.IsSegmentHealthy),
+		meta.SegmentFilterFunc(func(s *meta.SegmentInfo) bool {
+			return meta.IsSegmentHealthy(s) && !meta.IsFrozenRefreshCandidate(s)
+		}),
 	)
 	baselineSegments := make([]*datapb.SegmentInfo, 0, len(currentSegments))
 	baselineManifestSegments := 0
@@ -1188,7 +1191,7 @@ func (m *Manager) canGCJob(job *datapb.ExternalCollectionRefreshJob) bool {
 // an update to the collection's external source or spec.
 func (m *Manager) HasPendingSchemaPublish(collectionID int64, currentSource, currentSpec string) (int64, bool) {
 	job, _ := m.refreshMeta.latestApplied(collectionID)
-	if job == nil || (job.GetExternalSource() == currentSource && job.GetExternalSpec() == currentSpec) {
+	if job == nil || job.GetFrozenRefreshPhase() == frozenAborting || (job.GetExternalSource() == currentSource && job.GetExternalSpec() == currentSpec) {
 		return 0, false
 	}
 	m.notifiedMu.Lock()
