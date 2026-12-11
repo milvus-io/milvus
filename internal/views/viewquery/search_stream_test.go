@@ -612,7 +612,6 @@ func TestQueryOnViewStreamAcceptsOrderByQuery(t *testing.T) {
 
 func TestQueryOnViewStreamAcceptsGroupByQuery(t *testing.T) {
 	for _, orderBy := range [][]*planpb.OrderByField{nil, {{FieldId: 100, Ascending: true}}} {
-
 		worker := &streamWorker{queryResult: &internalpb.RetrieveResults{
 			Status: merr.Success(),
 			FieldsData: []*schemapb.FieldData{
@@ -667,7 +666,6 @@ func TestQueryOnViewStreamAcceptsGroupByQuery(t *testing.T) {
 		}
 		require.Equal(t, []int64{1, 2}, groups)
 		require.NoError(t, stream.Close())
-
 	}
 }
 
