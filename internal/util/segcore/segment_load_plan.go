@@ -41,17 +41,16 @@ import (
 // SegmentLoadPlan owns native planning metadata. The caller must keep the
 // segment pinned through Execute and Close; these methods are not concurrent.
 type SegmentLoadPlan struct {
-	handle C.CSegmentLoadPlan
+	handle          C.CSegmentLoadPlan
+	estimateOptions loadresource.SegmentLoadingEstimateOptions
 	// HasIndexLoads includes new and replacement indexes, not retained indexes.
 	HasIndexLoads bool
-	// NativeCostsReserved captures whether Loading/NativeLoading include the native profile.
+	// NativeCostsReserved captures whether NativeLoading includes the native profile.
 	NativeCostsReserved bool
-	// NativeAdded and NativeOverhead are unfiltered execution costs. Loading
-	// applies Go ancillary costs and the existing tiered reservation policy.
+	// NativeAdded and NativeOverhead are unfiltered execution costs.
 	ResourceEstimate loadresource.LoadResourceEstimate
 	NativeAdded      loadresource.SegmentResourceUsage
 	NativeOverhead   loadresource.SegmentResourceUsage
-	Loading          loadresource.SegmentResourceUsage
 	// NativeLoading applies tiered policy without Go ancillary costs.
 	NativeLoading loadresource.SegmentResourceUsage
 }
@@ -163,8 +162,14 @@ func prepareSegmentLoadPlan(ctx context.Context, segment CSegment, schema *schem
 		plan.NativeAdded, plan.NativeOverhead,
 		uint64(estimate.timestamp_memory_bytes), uint64(estimate.interim_index_bytes),
 		uint64(estimate.local_text_build_memory_bytes), int(estimate.mmap_field_count), options)
-	plan.Loading = loadresource.PreparedLoadingResource(schema, info, plan.NativeLoading, options)
+	plan.estimateOptions = options
 	return plan, nil
+}
+
+// EstimateLoadingResource adds Go companion costs only for callers that reserve them
+// together with the native plan, using the configuration captured during preparation.
+func (p *SegmentLoadPlan) EstimateLoadingResource(schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo) loadresource.SegmentResourceUsage {
+	return loadresource.PreparedLoadingResource(schema, info, p.NativeLoading, p.estimateOptions)
 }
 
 // Execute returns a retriable error if another update invalidated this plan.

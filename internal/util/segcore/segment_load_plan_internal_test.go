@@ -112,9 +112,9 @@ func TestPreparedPlanNativeResourceProfile(t *testing.T) {
 		require.EqualValues(t, 80, plan.NativeAdded.MemoryBytes)
 		require.EqualValues(t, 80, plan.NativeOverhead.MemoryBytes)
 		if tiered == "false" {
-			require.EqualValues(t, 160, plan.Loading.MemoryBytes)
+			require.EqualValues(t, 160, plan.EstimateLoadingResource(schema, info).MemoryBytes)
 		} else {
-			require.Zero(t, plan.Loading.MemoryBytes)
+			require.Zero(t, plan.EstimateLoadingResource(schema, info).MemoryBytes)
 		}
 		estimate := plan.ResourceEstimate
 		plan.Close()
@@ -122,6 +122,23 @@ func TestPreparedPlanNativeResourceProfile(t *testing.T) {
 		require.EqualValues(t, 160, peak.MemoryBytes)
 		require.Zero(t, peak.DiskBytes)
 	}
+	t.Run("companion costs are deferred and use captured options", func(t *testing.T) {
+		calls := 0
+		patch := mockey.Mock(loadresource.PreparedLoadingResource).To(func(_ *schemapb.CollectionSchema, _ *querypb.SegmentLoadInfo, native loadresource.SegmentResourceUsage, options loadresource.SegmentLoadingEstimateOptions) loadresource.SegmentResourceUsage {
+			calls++
+			require.False(t, options.TieredEvictionEnabled)
+			return native
+		}).Build()
+		defer patch.UnPatch()
+		require.NoError(t, params.Save(key, "false"))
+		plan, err := PrepareSegmentLoadPlan(t.Context(), segment, schema, 0, info, true)
+		require.NoError(t, err)
+		defer plan.Close()
+		require.Zero(t, calls, "native preparation must not scan companion metadata")
+		require.NoError(t, params.Save(key, "true"))
+		require.Equal(t, plan.NativeLoading, plan.EstimateLoadingResource(schema, info))
+		require.Equal(t, 1, calls)
+	})
 	info.IndexInfos = []*querypb.FieldIndexInfo{{
 		FieldID: 100, IndexID: 1, BuildID: 1, NumRows: 10, IndexSize: 80,
 		IndexFilePaths: []string{"/must/not/read/index"},
