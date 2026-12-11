@@ -3,6 +3,7 @@ package objectstorage
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -79,15 +80,6 @@ func NewMinioClient(ctx context.Context, c *Config) (*minio.Client, error) {
 		var err error
 		minVer, err = parseTLSMinVersion(c.SslTLSMinVersion)
 		if err != nil {
-			return nil, err
-		}
-	}
-
-	// We must set the cert path by os environment variable "SSL_CERT_FILE",
-	// because the minio.DefaultTransport() need this path to read the file content,
-	// we shouldn't read this file by ourself.
-	if c.UseSSL && len(c.SslCACert) > 0 {
-		if err := os.Setenv("SSL_CERT_FILE", c.SslCACert); err != nil {
 			return nil, err
 		}
 	}
@@ -234,7 +226,33 @@ func buildMinioClient(c *Config, provider string, minVer uint16) (*minio.Client,
 	if err != nil {
 		return nil, nil, err
 	}
+	if c.UseSSL && len(c.SslCACert) > 0 {
+		caPEM, err := os.ReadFile(c.SslCACert)
+		if err != nil {
+			tr.CloseIdleConnections()
+			return nil, nil, err
+		}
+		if tr.TLSClientConfig == nil {
+			tr.TLSClientConfig = &tls.Config{}
+		}
+		var rootCAs *x509.CertPool
+		if tr.TLSClientConfig.RootCAs != nil {
+			rootCAs = tr.TLSClientConfig.RootCAs.Clone()
+		} else if sysPool, sysErr := x509.SystemCertPool(); sysErr == nil && sysPool != nil {
+			rootCAs = sysPool
+		} else {
+			rootCAs = x509.NewCertPool()
+		}
+		if !rootCAs.AppendCertsFromPEM(caPEM) {
+			tr.CloseIdleConnections()
+			return nil, nil, merr.WrapErrParameterInvalidMsg("failed to parse SSL CA certificate from %s", c.SslCACert)
+		}
+		tr.TLSClientConfig.RootCAs = rootCAs
+	}
 	if minVer != 0 {
+		if tr.TLSClientConfig == nil {
+			tr.TLSClientConfig = &tls.Config{}
+		}
 		tr.TLSClientConfig.MinVersion = minVer
 	}
 

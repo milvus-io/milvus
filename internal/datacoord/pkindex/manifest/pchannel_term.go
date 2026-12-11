@@ -38,7 +38,7 @@ func checkPChannelTerm(ctx context.Context, meta MetaStore, pchannel string, ter
 	case errors.Is(err, merr.ErrDataIntegrity):
 		return nil, errors.Mark(err, pkindex.ErrCorrupted)
 	case err != nil:
-		return nil, markUnavailable(err, "load writer term for %s", pchannel)
+		return nil, pkindex.MarkRemote(err, "load writer term for %s", pchannel)
 	case cur == 0:
 		return nil, merr.Wrapf(ErrTermNotAssigned, "pchannel %s has no assigned writer, term %d", pchannel, term)
 	case term < cur:

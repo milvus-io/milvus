@@ -25,6 +25,8 @@ import (
 
 	"github.com/cockroachdb/errors"
 
+	"github.com/milvus-io/milvus/internal/datacoord/allocator"
+	pkcompaction "github.com/milvus-io/milvus/internal/datacoord/pkindex/compaction"
 	pkindexgc "github.com/milvus-io/milvus/internal/datacoord/pkindex/gc"
 	"github.com/milvus-io/milvus/internal/datacoord/pkindex/manifest"
 	"github.com/milvus-io/milvus/internal/pkindex"
@@ -126,22 +128,29 @@ func (s chunkManagerStore) MultiRemove(ctx context.Context, keys []string) error
 	return s.cm.MultiRemove(ctx, keys)
 }
 
-// initPKIndex builds the primary key index manifest manager and GC on the meta
-// kv and cm, and gives the manager to the service. The GC exists only when
-// dataCoord.enableGarbageCollection is true, and it follows the pauses of the
-// garbage collector of the segments (GcControl). An invalid GC configuration
-// leaves s.pkindexGC nil and does not stop the manager.
+// initPKIndex builds the primary key index manifest manager, the compaction
+// inspector and the GC on the meta kv and cm, and gives the manager to the
+// service. The manager reports each manifest change to the inspector, and the
+// GC keeps the outputs of the in-flight compactions. An invalid GC
+// configuration leaves s.pkindexGC nil and does not stop the manager.
+// GC follows enableGarbageCollection and collection pauses.
 func (s *Server) initPKIndex(cm storage.ChunkManager) {
 	meta := metaKVStore{kv: s.kv}
 	store := chunkManagerStore{cm: cm}
 	rootPath := cm.RootPath()
+	mgr := manifest.New(meta, store, rootPath)
+	inspector := pkcompaction.New(s.ctx, func() pkcompaction.Config { return pkcompaction.ConfigFromParams(s.ctx) },
+		func(ctx context.Context, n int64) (int64, int64, error) {
+			return allocator.AllocNWithContext(ctx, s.allocator, n)
+		}, mgr, s.globalScheduler)
+	mgr.SetObserver(inspector)
 	cfg := pkindexgc.Config{
 		Interval:       Params.DataCoordCfg.PKIndexGCInterval.GetAsDuration(time.Second),
 		Grace:          Params.DataCoordCfg.PKIndexGCGrace.GetAsDuration(time.Second),
 		RetainVersions: Params.DataCoordCfg.PKIndexManifestRetainVersions.GetAsInt(),
 		RetainDuration: Params.DataCoordCfg.PKIndexManifestRetainDuration.GetAsDuration(time.Second),
 	}
-	mgr := manifest.New(meta, store, rootPath)
+	s.pkindexCompaction = inspector
 	s.pkindexService.SetManager(mgr)
 	if !Params.DataCoordCfg.EnableGarbageCollection.GetAsBool() {
 		mlog.Info(s.ctx, "garbage collection is disabled, the primary key index gc does not start")
@@ -152,14 +161,13 @@ func (s *Server) initPKIndex(cm storage.ChunkManager) {
 		paused = s.garbageCollector.IsPaused
 	}
 	gc, err := pkindexgc.New(meta, store, rootPath, cfg, mgr,
-		// TODO: pass the outputs of the in-flight compactions of the primary
-		// key index SSTs when that compaction exists.
 		// TODO: add to the live set the tables that a streaming node still
 		// reads on demand from object storage.
-		nil, paused)
+		inspector.InFlightOutputs, paused)
 	if err != nil {
 		mlog.Error(s.ctx, "init primary key index gc failed, the gc is disabled", mlog.Err(err))
 	} else {
+		gc.SetObserver(inspector)
 		s.pkindexGC = gc
 	}
 }

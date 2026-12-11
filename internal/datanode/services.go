@@ -50,6 +50,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/pkindexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/tracer"
@@ -769,6 +770,7 @@ func (node *DataNode) QuerySlot(ctx context.Context, req *datapb.QuerySlotReques
 		importV2Used                     = node.importScheduler.Slots()
 		importV3Used                     = node.importV3Scheduler.Slots()
 		queueUsed                        = node.importV3Scheduler.QueuedSlots()
+		pkindexCompactUsed               = node.pkindexCompactionSlots()
 	)
 	importUsed := importV2Used + importV3Used
 
@@ -776,7 +778,7 @@ func (node *DataNode) QuerySlot(ctx context.Context, req *datapb.QuerySlotReques
 	if node.snapshotExportExecutor != nil {
 		exportUsed = node.snapshotExportExecutor.slots()
 	}
-	availableSlots := totalSlots - indexStatsUsed - compactionUsed - importUsed - queueUsed - exportUsed
+	availableSlots := totalSlots - indexStatsUsed - compactionUsed - importUsed - queueUsed - pkindexCompactUsed - exportUsed
 	// Queue capacity limits new intake; it does not reserve execution resources
 	// or gate tasks that have already been dispatched.
 	availableSlots = min(availableSlots, totalSlots-indexStatsQueued)
@@ -789,7 +791,8 @@ func (node *DataNode) QuerySlot(ctx context.Context, req *datapb.QuerySlotReques
 		Add(node.compactionExecutor.Resource()).
 		Add(node.importScheduler.Resource()).
 		Add(node.importV3Scheduler.Resource()).
-		Add(node.externalCollectionManager.Resource())
+		Add(node.externalCollectionManager.Resource()).
+		Add(node.pkindexCompactionResource())
 	if node.snapshotExportExecutor != nil {
 		used = used.Add(node.snapshotExportExecutor.resource())
 	}
@@ -804,6 +807,7 @@ func (node *DataNode) QuerySlot(ctx context.Context, req *datapb.QuerySlotReques
 		mlog.Int64("importUsed", importUsed),
 		mlog.Int64("importV3Used", importV3Used),
 		mlog.Int64("importV3QueuedSlots", queueUsed),
+		mlog.Int64("pkindexCompactionUsed", pkindexCompactUsed),
 		mlog.Stringer("totalResource", total),
 		mlog.Stringer("usedResource", used),
 		mlog.Stringer("availableResource", available),
@@ -817,6 +821,7 @@ func (node *DataNode) QuerySlot(ctx context.Context, req *datapb.QuerySlotReques
 	metrics.DataNodeSlot.WithLabelValues(nodeID, "indexStatsQueued").Set(float64(indexStatsQueued))
 	metrics.DataNodeSlot.WithLabelValues(nodeID, "compactionUsed").Set(float64(compactionUsed))
 	metrics.DataNodeSlot.WithLabelValues(nodeID, "importUsed").Set(float64(importUsed))
+	metrics.DataNodeSlot.WithLabelValues(nodeID, "pkindexCompactionUsed").Set(float64(pkindexCompactUsed))
 	metrics.DataNodeTaskResource.WithLabelValues(nodeID, "cpu", "total").Set(float64(total.CPU))
 	metrics.DataNodeTaskResource.WithLabelValues(nodeID, "cpu", "available").Set(float64(available.CPU))
 	metrics.DataNodeTaskResource.WithLabelValues(nodeID, "memory", "total").Set(float64(total.Memory))
@@ -1015,6 +1020,23 @@ func (node *DataNode) CreateTask(ctx context.Context, request *workerpb.CreateTa
 		external := taskType == taskcommon.ExternalCopySegment ||
 			req.GetExternalSpec() != "" || hasExternalSourceRoot(req.GetSources())
 		return node.copySegment(ctx, req, external, resource)
+	case taskcommon.PKIndexCompaction:
+		req := &pkindexpb.CompactionRequest{}
+		if err := proto.Unmarshal(request.GetPayload(), req); err != nil {
+			return merr.Status(merr.WrapErrServiceInternalErr(err, "decode pkindex compaction request")), nil
+		}
+		clusterID, err := properties.GetClusterID()
+		if err != nil {
+			return merr.Status(merr.Wrap(err, "read pkindex compaction cluster ID")), nil
+		}
+		var slot int64
+		if parsed, slotErr := properties.GetTaskSlot(); slotErr == nil {
+			slot = parsed
+		} else if _, hasSlot := properties[taskcommon.SlotKey]; hasSlot {
+			return merr.Status(merr.WrapErrServiceInternalErr(slotErr, "invalid pkindex compaction task slot")), nil
+		}
+		return node.createPKIndexCompaction(ctx, clusterID, req, slot, resource)
+
 	default:
 		err := merr.Wrapf(merr.ErrServiceUnimplemented,
 			"unrecognized task type '%s', properties=%v", taskType, request.GetProperties())
@@ -1198,6 +1220,8 @@ func (node *DataNode) QueryTask(ctx context.Context, request *workerpb.QueryTask
 		resProperties.AppendTaskState(taskcommon.FromCopySegmentState(resp.GetState()))
 		resProperties.AppendReason(resp.GetReason())
 		return wrapQueryTaskResult(resp, resProperties)
+	case taskcommon.PKIndexCompaction:
+		return node.queryPKIndexCompaction(ctx, clusterID, taskID)
 	default:
 		err := merr.Wrapf(merr.ErrServiceUnimplemented,
 			"unrecognized task type '%s', properties=%v", taskType, request.GetProperties())
@@ -1282,6 +1306,12 @@ func (node *DataNode) DropTask(ctx context.Context, request *workerpb.DropTaskRe
 			mlog.Int64("taskID", taskID),
 			mlog.String("clusterID", clusterID))
 		return merr.Success(), nil
+	case taskcommon.PKIndexCompaction:
+		clusterID, err := properties.GetClusterID()
+		if err != nil {
+			return merr.Status(merr.Wrap(err, "read pkindex compaction cluster ID")), nil
+		}
+		return node.dropPKIndexCompaction(ctx, clusterID, taskID)
 	default:
 		err := merr.Wrapf(merr.ErrServiceUnimplemented,
 			"unrecognized task type '%s', properties=%v", taskType, request.GetProperties())
