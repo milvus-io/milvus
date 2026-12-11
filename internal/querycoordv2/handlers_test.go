@@ -17,6 +17,7 @@ package querycoordv2
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -313,4 +314,61 @@ func TestFillMetricsWithNodes_StreamingNodeRelabel(t *testing.T) {
 		assert.Len(t, topo.ConnectedNodes, 1)
 		assert.Equal(t, typeutil.QueryNodeRole, topo.ConnectedNodes[0].Type)
 	})
+}
+
+func TestTryGetNodesMetrics_IncludesFailedNodes(t *testing.T) {
+	mockCluster := session.NewMockCluster(t)
+	nodeManager := session.NewNodeManager()
+	nodeManager.Add(session.NewNodeInfo(session.ImmutableNodeInfo{NodeID: 1}))
+	nodeManager.Add(session.NewNodeInfo(session.ImmutableNodeInfo{NodeID: 2}))
+	nodeManager.Add(session.NewNodeInfo(session.ImmutableNodeInfo{NodeID: 3}))
+	server := &Server{cluster: mockCluster, nodeMgr: nodeManager}
+	req := &milvuspb.GetMetricsRequest{}
+
+	// Node 1 and 3 return success; node 2 returns error.
+	mockCluster.EXPECT().GetMetrics(mock.Anything, int64(1), req).Return(
+		&milvuspb.GetMetricsResponse{
+			Status: &commonpb.Status{ErrorCode: commonpb.ErrorCode_Success},
+		}, nil).Once()
+	mockCluster.EXPECT().GetMetrics(mock.Anything, int64(2), req).Return(
+		nil, errors.New("connection refused")).Once()
+	mockCluster.EXPECT().GetMetrics(mock.Anything, int64(3), req).Return(
+		&milvuspb.GetMetricsResponse{
+			Status: &commonpb.Status{ErrorCode: commonpb.ErrorCode_Success},
+		}, nil).Once()
+
+	results := server.tryGetNodesMetrics(context.Background(), req, nodeManager.GetAll()...)
+
+	// All 3 nodes must be present in the result, including the failed one.
+	assert.Len(t, results, 3)
+
+	// Verify that the failed node's error is preserved, not swallowed.
+	errorCount := 0
+	successCount := 0
+	for _, r := range results {
+		if r.err != nil {
+			errorCount++
+			assert.Nil(t, r.resp)
+		} else {
+			successCount++
+			assert.NotNil(t, r.resp)
+		}
+	}
+	assert.Equal(t, 1, errorCount, "failed node must be present with its error")
+	assert.Equal(t, 2, successCount)
+
+	// Verify the downstream consumer generates HasError entries for failed nodes.
+	topo := &metricsinfo.QueryClusterTopology{
+		ConnectedNodes: make([]metricsinfo.QueryNodeInfos, 0),
+	}
+	server.fillMetricsWithNodes(topo, results)
+	assert.Len(t, topo.ConnectedNodes, 3, "topology must include all nodes, including failed ones")
+
+	hasErrorCount := 0
+	for _, n := range topo.ConnectedNodes {
+		if n.HasError {
+			hasErrorCount++
+		}
+	}
+	assert.Equal(t, 1, hasErrorCount, "failed node must appear as HasError in topology")
 }
