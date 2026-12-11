@@ -632,6 +632,9 @@ func (s *Server) selectSegmentIndexesStats(ctx context.Context, filters ...meta.
 		segments = s.meta.SelectSegments(ctx, filters...)
 	}
 	for _, info := range segments {
+		if meta.IsFrozenRefreshCandidate(info) {
+			continue
+		}
 		hasCompactionLineage = hasCompactionLineage || len(info.GetCompactionFrom()) > 0
 		is := &indexStats{
 			ID:                  info.GetID(),

@@ -857,3 +857,39 @@ func TestValidateNoRawDataSegmentsReady_FrozenRefresh(t *testing.T) {
 	err = s.ValidateNoRawDataSegmentsReady(t.Context(), 999)
 	require.ErrorIs(t, err, merr.ErrCollectionNotFound)
 }
+
+func TestFrozenRefreshReadinessChecksCandidateGeneration(t *testing.T) {
+	paramtable.Init()
+	s, im := noRawDataFreezeFixture(t)
+	ctx := t.Context()
+	const jobID = 42
+	kept, removed, added, unrelated := noRawDataSegment(1), noRawDataSegment(2), noRawDataSegment(3), noRawDataSegment(4)
+	removed.PendingFrozenRefreshJobId = jobID
+	added.PendingFrozenRefreshJobId, added.IsInvisible = jobID, true
+	unrelated.IsInvisible = true
+	for _, seg := range []*meta.SegmentInfo{kept, removed, added, unrelated} {
+		s.meta.Segments.SetSegment(seg.GetID(), seg)
+	}
+	for _, seg := range []*meta.SegmentInfo{kept, added} {
+		require.ErrorIs(t, s.ValidateNoRawDataRefreshReady(ctx, 1, jobID), merr.ErrServiceNotReady)
+		require.NoError(t, im.AddSegmentIndex(ctx, noRawDataFreezeBuild(seg.GetID(), 10, 100+seg.GetID(), commonpb.IndexState_Finished, "HNSW", true, false)))
+	}
+	require.NoError(t, s.ValidateNoRawDataRefreshReady(ctx, 1, jobID))
+	require.NoError(t, s.ValidateNoRawDataSegmentsReady(ctx, 1))
+	im.Indexes[1][20] = &model.Index{CollectionID: 1, FieldID: 102, IndexID: 20, IndexName: "tag_idx", IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "INVERTED"}}}
+	require.NoError(t, im.AddSegmentIndex(ctx, noRawDataFreezeBuild(kept.GetID(), 20, 201, commonpb.IndexState_Finished, "INVERTED", true, false)))
+	require.NoError(t, im.AddSegmentIndex(ctx, noRawDataFreezeBuild(added.GetID(), 20, 202, commonpb.IndexState_InProgress, "INVERTED", false, false)))
+	require.ErrorIs(t, s.ValidateNoRawDataRefreshReady(ctx, 1, jobID), merr.ErrServiceNotReady)
+	require.NoError(t, im.AddSegmentIndex(ctx, noRawDataFreezeBuild(added.GetID(), 20, 203, commonpb.IndexState_Failed, "INVERTED", false, false)))
+	require.ErrorIs(t, s.ValidateNoRawDataRefreshReady(ctx, 1, jobID), merr.ErrIndexBuildFailed)
+	require.NoError(t, im.AddSegmentIndex(ctx, noRawDataFreezeBuild(added.GetID(), 20, 204, commonpb.IndexState_Finished, "INVERTED", false, false)))
+	require.NoError(t, s.ValidateNoRawDataRefreshReady(ctx, 1, jobID))
+	require.NoError(t, im.AddSegmentIndex(ctx, noRawDataFreezeBuild(added.GetID(), 10, 303, commonpb.IndexState_Finished, "HNSW", false, false)))
+	require.ErrorIs(t, s.ValidateNoRawDataRefreshReady(ctx, 1, jobID), merr.ErrDataIntegrity)
+	require.NoError(t, im.AddSegmentIndex(ctx, noRawDataFreezeBuild(added.GetID(), 10, 304, commonpb.IndexState_Finished, "HNSW", true, false)))
+	require.NoError(t, s.ValidateNoRawDataRefreshReady(ctx, 1, jobID))
+	conflicting := unrelated.Clone()
+	conflicting.PendingFrozenRefreshJobId = jobID + 1
+	s.meta.Segments.SetSegment(conflicting.GetID(), conflicting)
+	require.ErrorIs(t, s.ValidateNoRawDataRefreshReady(ctx, 1, jobID), merr.ErrDataIntegrity)
+}

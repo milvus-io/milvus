@@ -3053,7 +3053,7 @@ func TestChecker_FrozenRefreshWaitFlow(t *testing.T) {
 
 		schema := proto.Clone(frozenSchema).(*schemapb.CollectionSchema)
 		schema.ExternalSource = schemaSource
-		mt := &meta.Meta{Collections: typeutil.NewConcurrentMap[int64, *meta.CollectionInfo]()}
+		mt := &meta.Meta{Segments: meta.NewSegmentsInfo(), Collections: typeutil.NewConcurrentMap[int64, *meta.CollectionInfo]()}
 		mt.AddCollection(&meta.CollectionInfo{ID: collID, Schema: schema})
 
 		require.NoError(t, refreshMeta.AddJob(&datapb.ExternalCollectionRefreshJob{
@@ -3095,7 +3095,7 @@ func TestChecker_FrozenRefreshWaitFlow(t *testing.T) {
 	t.Run("waits_until_schema_visible_and_freeze_ready", func(t *testing.T) {
 		checker, refreshMeta, mt, applyCalls, failCalls := newEnv("s3://bucket/old/")
 		validateCalls := 0
-		mt.ValidateNoRawDataSegmentsReady = func(context.Context, int64) error {
+		mt.ValidateNoRawDataRefreshReady = func(context.Context, int64, int64) error {
 			validateCalls++
 			if validateCalls == 1 {
 				return merr.WrapErrServiceNotReadyMsg("index still building")
@@ -3126,7 +3126,7 @@ func TestChecker_FrozenRefreshWaitFlow(t *testing.T) {
 
 	t.Run("fails_fast_on_terminal_build_error", func(t *testing.T) {
 		checker, refreshMeta, mt, _, failCalls := newEnv(frozenSchema.GetExternalSource())
-		mt.ValidateNoRawDataSegmentsReady = func(context.Context, int64) error {
+		mt.ValidateNoRawDataRefreshReady = func(context.Context, int64, int64) error {
 			return merr.WrapErrIndexBuildFailedMsg("corrupt parquet")
 		}
 
