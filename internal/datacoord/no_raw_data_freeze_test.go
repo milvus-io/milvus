@@ -823,3 +823,31 @@ func TestValidateNoRawDataSegmentsReady_FrozenRefresh(t *testing.T) {
 	err = s.ValidateNoRawDataSegmentsReady(t.Context(), 999)
 	require.ErrorIs(t, err, merr.ErrCollectionNotFound)
 }
+
+func TestFrozenRefreshCandidateReadiness(t *testing.T) {
+	s, indexes := noRawDataFreezeFixture(t)
+	// A synchronous recompute would return an uninitialized view and fail.
+	s.dataViewManager = &nilDataViewManager{}
+	for _, entry := range []struct {
+		id, owner int64
+		invisible bool
+	}{
+		{1, 0, false}, {2, 99, false}, {3, 99, true}, {4, 0, true},
+	} {
+		seg := admissionSegment(entry.id)
+		seg.PendingFrozenRefreshJobId = entry.owner
+		seg.IsInvisible = entry.invisible
+		s.meta.Segments.SetSegment(entry.id, seg)
+	}
+	ctx := t.Context()
+	for _, id := range []int64{1, 3} {
+		err := s.ValidateNoRawDataRefreshReady(ctx, 1, 99)
+		require.ErrorIs(t, err, merr.ErrServiceNotReady)
+		require.NoError(t, indexes.AddSegmentIndex(ctx, noRawDataFreezeBuild(id, 10, 100+id, commonpb.IndexState_Finished, "HNSW", true, false)))
+	}
+	require.NoError(t, s.ValidateNoRawDataRefreshReady(ctx, 1, 99))
+	foreign := admissionSegment(5)
+	foreign.PendingFrozenRefreshJobId = 100
+	s.meta.Segments.SetSegment(5, foreign)
+	require.ErrorIs(t, s.ValidateNoRawDataRefreshReady(ctx, 1, 99), merr.ErrDataIntegrity)
+}
