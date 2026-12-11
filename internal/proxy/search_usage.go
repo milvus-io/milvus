@@ -23,11 +23,8 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/proxy/reqregistry"
 	"github.com/milvus-io/milvus/internal/storage"
-	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/querymeter"
-	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 func finishSearchRequest(ctx context.Context, entry *reqregistry.Entry, result *milvuspb.SearchResults, reporter hook.Extension, usage *querymeter.SearchUsage, op, db string) {
@@ -35,7 +32,7 @@ func finishSearchRequest(ctx context.Context, entry *reqregistry.Entry, result *
 		finishRequest(ctx, entry, nil)
 		return
 	}
-	var bytes int64
+	var bytes querymeter.ReadBytes
 	if usage != nil && merr.Ok(result.GetStatus()) {
 		var err error
 		bytes, err = searchUsageBytes(ctx, usage, result)
@@ -48,28 +45,20 @@ func finishSearchRequest(ctx context.Context, entry *reqregistry.Entry, result *
 	if usage == nil || !merr.Ok(result.GetStatus()) {
 		return
 	}
-	user := GetCurUserFromContextOrDefault(ctx)
 	if err := ctx.Err(); err != nil {
 		result.Status = merr.Status(err)
 		return
 	}
-	value := reporter.Report(map[string]any{
-		hookutil.OpTypeKey:   op,
-		hookutil.DatabaseKey: db,
-		hookutil.UsernameKey: user,
-		hookutil.BytesKey:    bytes,
-	})
-	SetReportValue(result.GetStatus(), value)
-	metrics.ProxyReportValue.WithLabelValues(paramtable.GetStringNodeID(), op, db, user).Add(float64(value))
+	reportReadUsage(ctx, result.GetStatus(), reporter, op, db, bytes)
 }
 
-func searchUsageBytes(ctx context.Context, usage *querymeter.SearchUsage, result *milvuspb.SearchResults) (int64, error) {
+func searchUsageBytes(ctx context.Context, usage *querymeter.SearchUsage, result *milvuspb.SearchResults) (querymeter.ReadBytes, error) {
 	if err := ctx.Err(); err != nil {
-		return 0, err
+		return querymeter.ReadBytes{}, err
 	}
 	returned, err := storage.LogicalSearchResultBytes(result.GetResults(), usage.ResultSchema())
 	if err != nil {
-		return 0, err
+		return querymeter.ReadBytes{}, err
 	}
 	return usage.Bytes(returned)
 }

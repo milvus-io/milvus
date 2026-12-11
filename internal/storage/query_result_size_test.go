@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -33,7 +34,8 @@ func TestLogicalQueryResultBytes(t *testing.T) {
 			Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: make([]int64, 100)}},
 		}},
 	}
-	bytes, err := LogicalQueryResultBytes([]*schemapb.FieldData{column}, nil)
+	result := &milvuspb.QueryResults{FieldsData: []*schemapb.FieldData{column}}
+	bytes, err := LogicalQueryResultBytes(result, nil)
 	require.NoError(t, err)
 	require.EqualValues(t, 800, bytes)
 
@@ -46,13 +48,15 @@ func TestLogicalQueryResultBytes(t *testing.T) {
 			Data: &schemapb.ScalarField_StringData{StringData: &schemapb.StringArray{Data: []string{"hello", "雪"}}},
 		}},
 	}
-	bytes, err = LogicalQueryResultBytes([]*schemapb.FieldData{column, text}, nil)
+	result.FieldsData = []*schemapb.FieldData{column, text}
+	result.ElementIndices = []*milvuspb.ElementIndices{{Indices: &schemapb.LongArray{Data: []int64{0, 2}}}}
+	bytes, err = LogicalQueryResultBytes(result, nil)
 	require.NoError(t, err)
-	require.EqualValues(t, 24, bytes)
+	require.EqualValues(t, 40, bytes)
 
 	text.Type = schemapb.DataType_Timestamptz
 	text.GetScalars().GetStringData().Data = []string{"2026-11-24T21:01:00+08:00", "2026-11-24T21:01:00.123456+08:00"}
-	bytes, err = LogicalQueryResultBytes([]*schemapb.FieldData{text}, nil)
+	bytes, err = LogicalQueryResultBytes(&milvuspb.QueryResults{FieldsData: []*schemapb.FieldData{text}}, nil)
 	require.NoError(t, err)
 	require.EqualValues(t, 16, bytes)
 }

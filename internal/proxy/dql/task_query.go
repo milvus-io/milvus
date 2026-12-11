@@ -115,7 +115,7 @@ type QueryTask struct {
 	resolvedTimezoneStr  string
 	storageCost          segcore.StorageCost
 	readUsage            *internalpb.QueryReadUsage
-	usageBytes           int64
+	usageBytes           querymeter.ReadBytes
 	aggregationFieldMap  *agg.AggregationFieldMap
 }
 
@@ -192,8 +192,8 @@ func (t *QueryTask) StorageCost() segcore.StorageCost {
 	return t.storageCost
 }
 
-// UsageBytes returns the chargeable bytes for the completed Query.
-func (t *QueryTask) UsageBytes() int64 {
+// UsageBytes returns the queried and returned bytes for the completed Query.
+func (t *QueryTask) UsageBytes() querymeter.ReadBytes {
 	return t.usageBytes
 }
 
@@ -1290,17 +1290,11 @@ func (t *QueryTask) PostExecute(ctx context.Context) error {
 	}
 	t.readUsage = readUsage
 	if readUsage != nil && !t.internalTask {
-		returnedBytes, err := storage.LogicalQueryResultBytes(t.result.GetFieldsData(), t.schema.CollectionSchema)
+		returnedBytes, err := storage.LogicalQueryResultBytes(t.result, t.schema.CollectionSchema)
 		if err != nil {
 			return err
 		}
-		// The element offsets are returned INT64 values alongside the fields.
-		for _, indices := range t.result.GetElementIndices() {
-			if err := querymeter.AddDataBytes(readUsage, 8*uint64(len(indices.GetIndices().GetData()))); err != nil {
-				return err
-			}
-		}
-		t.usageBytes, err = querymeter.BillableBytes(readUsage, returnedBytes)
+		t.usageBytes, err = querymeter.SplitReadBytes(readUsage, returnedBytes)
 		if err != nil {
 			return err
 		}

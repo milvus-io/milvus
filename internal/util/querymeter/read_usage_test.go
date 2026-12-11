@@ -35,8 +35,12 @@ func TestBillableBytes(t *testing.T) {
 	size, err := BillableBytes(first, 5)
 	require.NoError(t, err)
 	require.EqualValues(t, 41, size)
+	split, err := SplitReadBytes(first, 5)
+	require.NoError(t, err)
+	require.Equal(t, ReadBytes{Queried: 36, Returned: 5}, split)
+	require.Equal(t, size, split.Total())
 	require.Error(t, AddReadUsage(first, nil))
-	_, err = BillableBytes(&internalpb.QueryReadUsage{DataBytes: math.MaxInt64}, 1)
+	_, err = SplitReadBytes(&internalpb.QueryReadUsage{DataBytes: math.MaxInt64}, 1)
 	require.Error(t, err)
 }
 

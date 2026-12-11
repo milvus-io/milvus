@@ -2385,10 +2385,7 @@ func (node *Proxy) Insert(ctx context.Context, request *milvuspb.InsertRequest) 
 		hookutil.SuccessCntKey:      successCnt,
 		hookutil.FailCntKey:         len(it.Result().ErrIndex),
 	}
-	if usageReporter != nil {
-		report[hookutil.WriteBytesKey] = it.WriteBytes()
-	}
-	reportMutationUsage(ctx, it.Result().GetStatus(), usageReporter, hookutil.OpTypeInsert, dbName, report)
+	reportMutationUsage(ctx, it.Result().GetStatus(), usageReporter, hookutil.OpTypeInsert, dbName, report, mutationUsage{writeBytes: it.WriteBytes()})
 	metrics.ProxyInsertVectors.
 		WithLabelValues(nodeID, dbName, collectionName).
 		Add(float64(successCnt))
@@ -2471,15 +2468,14 @@ func (node *Proxy) Delete(ctx context.Context, request *milvuspb.DeleteRequest) 
 
 	collectionName := request.CollectionName
 	report := map[string]any{hookutil.SuccessCntKey: successCnt}
+	var usage mutationUsage
 	if usageReporter != nil {
-		report[hookutil.WriteBytesKey] = dr.WriteBytes()
-		if readBytes, metered := dr.QueryReadBytes(); metered {
-			report[hookutil.BytesKey] = readBytes
-		}
+		usage.writeBytes = dr.WriteBytes()
+		usage.queryBytes, usage.hasQuery = dr.QueryReadBytes()
 	} else {
 		report[hookutil.RelatedCntKey] = dr.AllQueryCnt()
 	}
-	reportMutationUsage(ctx, dr.Result().GetStatus(), usageReporter, hookutil.OpTypeDelete, dbName, report)
+	reportMutationUsage(ctx, dr.Result().GetStatus(), usageReporter, hookutil.OpTypeDelete, dbName, report, usage)
 
 	if Params.QueryNodeCfg.StorageUsageTrackingEnabled.GetAsBool() {
 		metrics.ProxyScannedRemoteMB.WithLabelValues(nodeID, metrics.DeleteLabel, dbName, collectionName).Add(float64(dr.ScannedRemoteBytes()) / 1024 / 1024)
@@ -2602,13 +2598,12 @@ func (node *Proxy) Upsert(ctx context.Context, request *milvuspb.UpsertRequest) 
 		hookutil.SuccessCntKey:      it.Result().UpsertCnt,
 		hookutil.FailCntKey:         len(it.Result().ErrIndex),
 	}
+	var usage mutationUsage
 	if usageReporter != nil {
-		report[hookutil.WriteBytesKey] = it.WriteBytes()
-		if readBytes, metered := it.QueryReadBytes(); metered {
-			report[hookutil.BytesKey] = readBytes
-		}
+		usage.writeBytes = it.WriteBytes()
+		usage.queryBytes, usage.hasQuery = it.QueryReadBytes()
 	}
-	reportMutationUsage(ctx, it.Result().GetStatus(), usageReporter, hookutil.OpTypeUpsert, dbName, report)
+	reportMutationUsage(ctx, it.Result().GetStatus(), usageReporter, hookutil.OpTypeUpsert, dbName, report, usage)
 	SetStorageCost(it.Result().GetStatus(), it.StorageCost())
 	if Params.QueryNodeCfg.StorageUsageTrackingEnabled.GetAsBool() {
 		metrics.ProxyScannedRemoteMB.WithLabelValues(nodeID, metrics.UpsertLabel, dbName, collectionName).Add(float64(it.StorageCost().ScannedRemoteBytes) / 1024 / 1024)
@@ -3700,7 +3695,7 @@ func (node *Proxy) Query(ctx context.Context, request *milvuspb.QueryRequest) (r
 	reporter := extension.RequestUsageReporter()
 	collectUsage := reporter != nil && node.viewQueryClient != nil
 	var result *milvuspb.QueryResults
-	var usageBytes int64
+	var usageBytes querymeter.ReadBytes
 	err := node.retryDQL(ctx, request.GetDbName(), request.GetCollectionName(), request.GetQueryParams(), func(ctx context.Context) (bool, error) {
 		var err error
 		result, usageBytes, err = node.executeQuery(ctx, request, collectUsage)
@@ -3720,20 +3715,12 @@ func (node *Proxy) Query(ctx context.Context, request *milvuspb.QueryRequest) (r
 		if err := ctx.Err(); err != nil {
 			return &milvuspb.QueryResults{Status: merr.Status(err)}, nil
 		}
-		username := GetCurUserFromContextOrDefault(ctx)
-		value := reporter.Report(map[string]any{
-			hookutil.OpTypeKey:   hookutil.OpTypeQuery,
-			hookutil.DatabaseKey: request.GetDbName(),
-			hookutil.UsernameKey: username,
-			hookutil.BytesKey:    usageBytes,
-		})
-		SetReportValue(result.GetStatus(), value)
-		metrics.ProxyReportValue.WithLabelValues(paramtable.GetStringNodeID(), hookutil.OpTypeQuery, request.GetDbName(), username).Add(float64(value))
+		reportReadUsage(ctx, result.GetStatus(), reporter, hookutil.OpTypeQuery, request.GetDbName(), usageBytes)
 	}
 	return result, nil
 }
 
-func (node *Proxy) executeQuery(ctx context.Context, request *milvuspb.QueryRequest, collectUsage bool) (*milvuspb.QueryResults, int64, error) {
+func (node *Proxy) executeQuery(ctx context.Context, request *milvuspb.QueryRequest, collectUsage bool) (*milvuspb.QueryResults, querymeter.ReadBytes, error) {
 	ctx, finishAttempt := extension.BeginDQLAttempt(ctx)
 	defer finishAttempt()
 	qt := NewQueryTask(ctx, node, request, nil, &internalpb.RetrieveRequest{
@@ -3750,7 +3737,7 @@ func (node *Proxy) executeQuery(ctx context.Context, request *milvuspb.QueryRequ
 	if err := merr.CheckHealthy(node.GetStateCode()); err != nil {
 		return &milvuspb.QueryResults{
 			Status: merr.Status(err),
-		}, 0, nil
+		}, querymeter.ReadBytes{}, nil
 	}
 
 	ctx, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "Proxy-Query")
@@ -3776,7 +3763,7 @@ func (node *Proxy) executeQuery(ctx context.Context, request *milvuspb.QueryRequ
 	}
 
 	if err != nil || !merr.Ok(res.Status) {
-		return res, 0, err
+		return res, querymeter.ReadBytes{}, err
 	}
 
 	mlog.Debug(ctx, rpcDone(method))
@@ -3803,7 +3790,7 @@ func (node *Proxy) executeQuery(ctx context.Context, request *milvuspb.QueryRequ
 		r, _ := protojson.Marshal(res)
 		mlog.Debug(ctx, "Count result", mlog.String("result", string(r)))
 	}
-	return res, 0, nil
+	return res, querymeter.ReadBytes{}, nil
 }
 
 // CreateAlias create alias for collection, then you can search the collection with alias.
