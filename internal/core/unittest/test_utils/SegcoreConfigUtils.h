@@ -48,9 +48,6 @@ class ScopedSegcoreConfigRestore {
               config.get_enable_interim_segment_index()),
           interim_index_target_version_(
               config.get_interim_index_target_version()),
-          storage_v3_enabled_(config.get_storage_v3_enabled()),
-          enable_growing_source_flush_(
-              config.get_enable_growing_source_flush()),
           sub_dim_(config.get_sub_dim()),
           refine_ratio_(config.get_refine_ratio()),
           dense_vector_interim_index_type_(
@@ -61,7 +58,15 @@ class ScopedSegcoreConfigRestore {
               RefineTypeToConfigStringForTest(config.get_refine_quant_type())),
           refine_with_quant_flag_(config.get_refine_with_quant_flag()),
           growing_index_build_thread_rate_(
-              config.get_growing_index_build_thread_rate()) {
+              config.get_growing_index_build_thread_rate()),
+          enable_async_growing_index_build_(
+              config.get_enable_async_growing_index_build()),
+          async_growing_index_finalize_budget_ms_(
+              config.get_async_growing_index_finalize_budget_ms()),
+          async_growing_index_catchup_deadline_ms_(
+              config.get_async_growing_index_catchup_deadline_ms()),
+          growing_index_build_pool_ratio_(
+              config.get_growing_index_build_pool_ratio()) {
     }
 
     ~ScopedSegcoreConfigRestore() {
@@ -72,8 +77,6 @@ class ScopedSegcoreConfigRestore {
         config_.set_interim_index_target_version(interim_index_target_version_);
         config_.set_sparse_interim_index_algos(sparse_ip_index_algo_,
                                                sparse_bm25_index_algo_);
-        config_.set_storage_v3_enabled(storage_v3_enabled_);
-        config_.set_enable_growing_source_flush(enable_growing_source_flush_);
         config_.set_sub_dim(sub_dim_);
         config_.set_refine_ratio(refine_ratio_);
         config_.set_dense_vector_intermin_index_type(
@@ -82,6 +85,14 @@ class ScopedSegcoreConfigRestore {
         config_.set_refine_with_quant_flag(refine_with_quant_flag_);
         config_.set_growing_index_build_thread_rate(
             growing_index_build_thread_rate_);
+        config_.set_enable_async_growing_index_build(
+            enable_async_growing_index_build_);
+        config_.set_async_growing_index_finalize_budget_ms(
+            async_growing_index_finalize_budget_ms_);
+        config_.set_async_growing_index_catchup_deadline_ms(
+            async_growing_index_catchup_deadline_ms_);
+        config_.set_growing_index_build_pool_ratio(
+            growing_index_build_pool_ratio_);
     }
 
     ScopedSegcoreConfigRestore(const ScopedSegcoreConfigRestore&) = delete;
@@ -95,8 +106,6 @@ class ScopedSegcoreConfigRestore {
     int64_t nprobe_;
     bool enable_interim_segment_index_;
     int32_t interim_index_target_version_;
-    bool storage_v3_enabled_;
-    bool enable_growing_source_flush_;
     int64_t sub_dim_;
     float refine_ratio_;
     std::string dense_vector_interim_index_type_;
@@ -105,6 +114,10 @@ class ScopedSegcoreConfigRestore {
     std::string refine_quant_type_;
     bool refine_with_quant_flag_;
     float growing_index_build_thread_rate_;
+    bool enable_async_growing_index_build_;
+    int64_t async_growing_index_finalize_budget_ms_;
+    int64_t async_growing_index_catchup_deadline_ms_;
+    float growing_index_build_pool_ratio_;
 };
 
 struct InterimIndexConfigForTest {

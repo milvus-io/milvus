@@ -159,8 +159,7 @@ func TestCompactRowsAndDeleteReferenceAcrossReaders(t *testing.T) {
 		t.Run(map[bool]string{false: "plain", true: "encrypted"}[encrypted], func(t *testing.T) {
 			var config *CipherConfig
 			if encrypted {
-				original := cipher
-				t.Cleanup(func() { cipher = original })
+				resetCipher(t)
 				c := mock_hook.NewMockCipher(t)
 				e := mock_hook.NewMockEncryptor(t)
 				d := mock_hook.NewMockDecryptor(t)
@@ -168,7 +167,7 @@ func TestCompactRowsAndDeleteReferenceAcrossReaders(t *testing.T) {
 				d.EXPECT().Decrypt(mock.Anything).RunAndReturn(func(b []byte) ([]byte, error) { return b[3:], nil })
 				c.EXPECT().GetEncryptor(mock.Anything, mock.Anything).Return(e, []byte("key"), nil)
 				c.EXPECT().GetDecryptor(mock.Anything, mock.Anything, mock.Anything).Return(d, nil)
-				cipher = c
+				RegisterCipher(c)
 				config = &CipherConfig{EzID: 1}
 			}
 
@@ -204,7 +203,10 @@ func TestCompactRowsAndDeleteReferenceAcrossReaders(t *testing.T) {
 			require.True(t, proto.Equal(source, decoded))
 			mutable.OverwriteBody(decoded)
 			assertWire()
-			require.NoError(t, ReplaceUpsertDeleteEffects(t.Context(), mutable, source.DeleteEffects))
+			rawMessage, _, err = WithUpsertDeleteEffects(t.Context(), rawMessage, source.DeleteEffects)
+			require.NoError(t, err)
+			mutable, err = AsMutableUpsertMessageV2(rawMessage)
+			require.NoError(t, err)
 			assertWire()
 			projection, err = ReadInsertOrUpsertProjection(t.Context(), mutable)
 			require.NoError(t, err)
@@ -235,4 +237,232 @@ func TestOverflowingDeltaRowsDoNotPublishBodyOrRetryResult(t *testing.T) {
 		require.Nil(t, result)
 		require.Error(t, err)
 	}
+}
+
+func TestWithUpsertDeleteEffectsOnInsertV2(t *testing.T) {
+	for _, encrypted := range []bool{false, true} {
+		t.Run(map[bool]string{false: "plain", true: "encrypted"}[encrypted], func(t *testing.T) {
+			var config *CipherConfig
+			if encrypted {
+				resetCipher(t)
+				c := mock_hook.NewMockCipher(t)
+				e := mock_hook.NewMockEncryptor(t)
+				d := mock_hook.NewMockDecryptor(t)
+				e.EXPECT().Encrypt(mock.Anything).RunAndReturn(func(b []byte) ([]byte, error) { return append([]byte("enc"), b...), nil })
+				d.EXPECT().Decrypt(mock.Anything).RunAndReturn(func(b []byte) ([]byte, error) { return b[3:], nil })
+				c.EXPECT().GetEncryptor(mock.Anything, mock.Anything).Return(e, []byte("key"), nil)
+				c.EXPECT().GetDecryptor(mock.Anything, mock.Anything, mock.Anything).Return(d, nil)
+				RegisterCipher(c)
+				config = &CipherConfig{EzID: 1}
+			}
+
+			schemaVersion := int32(3)
+			keys := &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{10, 20, 30}}}}
+			rows := &InsertRows{
+				PrimaryKeys:    keys,
+				RowIdsEncoding: &InsertRows_RowIds{RowIds: &schemapb.LongArray{Data: []int64{100, 101, 102}}},
+				Columns: []*schemapb.FieldData{{
+					FieldId: 101,
+					Type:    schemapb.DataType_Int64,
+					Field:   &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{1, 2, 3}}}}},
+				}},
+			}
+			rawMsg := NewInsertMessageBuilderV2().
+				WithVChannel("p_1v0").
+				WithHeader(&InsertMessageHeaderV2{
+					CollectionId:  42,
+					Partitions:    []*PartitionSegmentAssignment{{PartitionId: 10, Rows: 3}},
+					SchemaVersion: &schemaVersion,
+				}).
+				WithBody(&InsertMessageBody{Rows: rows}).
+				WithCipher(config).
+				MustBuildMutable()
+
+			origPayload := append([]byte(nil), rawMsg.IntoMessageProto().Payload...)
+			origProps := rawMsg.(*messageImpl).properties.Clone()
+
+			// Warm projection cache before promotion so WithUpsertDeleteEffects reuses it without mutating rawMsg.
+			beforeProj, err := ReadInsertOrUpsertProjection(t.Context(), rawMsg)
+			require.NoError(t, err)
+			require.Empty(t, beforeProj.GetDeleteEffects())
+
+			// Promote with all inserted keys so fastpb compacts to AllInsertedKeys.
+			effect := &messagespb.UpsertDeleteEffect{
+				Scope:     &messagespb.UpsertDeleteEffect_AllPartitions{AllPartitions: &messagespb.UpsertAllPartitions{}},
+				KeySource: &messagespb.UpsertDeleteEffect_PrimaryKeys{PrimaryKeys: keys},
+			}
+			promotedMsg, deleteBytes, err := WithUpsertDeleteEffects(t.Context(), rawMsg, []*messagespb.UpsertDeleteEffect{effect})
+			require.NoError(t, err)
+			require.NoError(t, ValidateMessageFrame(promotedMsg))
+			require.Equal(t, MessageTypeUpsert, promotedMsg.MessageType())
+			require.Equal(t, VersionV2, promotedMsg.Version())
+			promoted := MustAsMutableUpsertMessageV2(promotedMsg)
+			require.Equal(t, uint64(3), promoted.Header().DeleteRows)
+			require.Equal(t, int64(42), promoted.Header().CollectionId)
+			require.Equal(t, int32(3), promoted.Header().GetSchemaVersion())
+
+			// Verify wire compaction (AllInsertedKeys), normalized deleteBytes, and decoded body preservation.
+			plainPayload, err := promotedMsg.(*messageImpl).decodePayload(t.Context())
+			require.NoError(t, err)
+			wireBody := &UpsertMessageBody{}
+			require.NoError(t, proto.Unmarshal(plainPayload, wireBody))
+			require.Len(t, wireBody.DeleteEffects, 1)
+			require.NotNil(t, wireBody.DeleteEffects[0].GetAllInsertedKeys())
+
+			afterProj, err := ReadInsertOrUpsertProjection(t.Context(), promotedMsg)
+			require.NoError(t, err)
+			require.Len(t, afterProj.GetDeleteEffects(), 1)
+			require.Equal(t, []int64{10, 20, 30}, afterProj.GetDeleteEffects()[0].GetPrimaryKeys().GetIntId().GetData())
+			require.Equal(t, uint64(proto.Size(&UpsertMessageBody{DeleteEffects: afterProj.GetDeleteEffects()})), deleteBytes)
+
+			decodedBody, err := promoted.Body(t.Context())
+			require.NoError(t, err)
+			require.Equal(t, []int64{1, 2, 3}, decodedBody.Rows.Columns[0].GetScalars().GetLongData().GetData())
+
+			// Original Insert V2 message and its projection cache remain completely untouched.
+			require.Equal(t, MessageTypeInsert, rawMsg.MessageType())
+			require.Equal(t, origPayload, rawMsg.IntoMessageProto().Payload)
+			require.Equal(t, origProps.ToRawMap(), rawMsg.Properties().ToRawMap())
+
+			origProjAfter, err := ReadInsertOrUpsertProjection(t.Context(), rawMsg)
+			require.NoError(t, err)
+			require.Same(t, beforeProj, origProjAfter)
+			require.Empty(t, origProjAfter.GetDeleteEffects())
+			origInsertAfter, err := AsMutableInsertMessageV2(rawMsg)
+			require.NoError(t, err)
+			require.Equal(t, int64(42), origInsertAfter.Header().CollectionId)
+		})
+	}
+}
+
+func TestWithUpsertDeleteEffectsOnUpsertPreservesCAS(t *testing.T) {
+	schemaVersion := int32(2)
+	keys := &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 2}}}}
+	cas := &messagespb.PartialUpdateCAS{
+		ReadTs:               10,
+		ObservedPchannelTerm: 2,
+	}
+	origEffect := &messagespb.UpsertDeleteEffect{
+		Scope:     &messagespb.UpsertDeleteEffect_PartitionId{PartitionId: 99},
+		KeySource: &messagespb.UpsertDeleteEffect_PrimaryKeys{PrimaryKeys: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1}}}}},
+	}
+	rawMsg := NewUpsertMessageBuilderV2().
+		WithVChannel("p_1v0").
+		WithHeader(&UpsertMessageHeader{
+			CollectionId:  7,
+			Partitions:    []*PartitionSegmentAssignment{{PartitionId: 99, Rows: 2}},
+			SchemaVersion: &schemaVersion,
+			DeleteRows:    1,
+		}).
+		WithBody(&UpsertMessageBody{
+			Rows: &InsertRows{
+				PrimaryKeys:    keys,
+				RowIdsEncoding: &InsertRows_RowIds{RowIds: &schemapb.LongArray{Data: []int64{50, 51}}},
+			},
+			DeleteEffects:    []*messagespb.UpsertDeleteEffect{origEffect},
+			PartialUpdateCas: cas,
+		}).
+		MustBuildMutable()
+
+	origPayload := append([]byte(nil), rawMsg.IntoMessageProto().Payload...)
+	origProps := rawMsg.(*messageImpl).properties.Clone()
+
+	typed := MustAsMutableUpsertMessageV2(rawMsg)
+	addedEffect := &messagespb.UpsertDeleteEffect{
+		Scope:     &messagespb.UpsertDeleteEffect_AllPartitions{AllPartitions: &messagespb.UpsertAllPartitions{}},
+		KeySource: &messagespb.UpsertDeleteEffect_PrimaryKeys{PrimaryKeys: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{2}}}}},
+	}
+	derivedMsg, deleteBytes, err := WithUpsertDeleteEffects(t.Context(), rawMsg, []*messagespb.UpsertDeleteEffect{origEffect, addedEffect})
+	require.NoError(t, err)
+	require.NoError(t, ValidateMessageFrame(derivedMsg))
+	derived := MustAsMutableUpsertMessageV2(derivedMsg)
+	require.Equal(t, uint64(2), derived.Header().DeleteRows)
+
+	proj, err := ReadInsertOrUpsertProjection(t.Context(), derivedMsg)
+	require.NoError(t, err)
+	require.Len(t, proj.GetDeleteEffects(), 2)
+	require.True(t, proto.Equal(cas, proj.GetPartialUpdateCas()))
+	require.Equal(t, uint64(proto.Size(&UpsertMessageBody{DeleteEffects: proj.GetDeleteEffects()})), deleteBytes)
+
+	// Original Upsert V2 message stays completely untouched.
+	require.Equal(t, uint64(1), typed.Header().DeleteRows)
+	require.Equal(t, origPayload, rawMsg.IntoMessageProto().Payload)
+	require.Equal(t, origProps.ToRawMap(), rawMsg.Properties().ToRawMap())
+
+	origProj, err := ReadInsertOrUpsertProjection(t.Context(), rawMsg)
+	require.NoError(t, err)
+	require.Len(t, origProj.GetDeleteEffects(), 1)
+	require.True(t, proto.Equal(cas, origProj.GetPartialUpdateCas()))
+}
+
+func TestWithUpsertDeleteEffectsForwardCompatInsertField3AndUnknownHeaderFields(t *testing.T) {
+	t.Run("Insert V2 extra field 3 is not reinterpreted as PartialUpdateCas", func(t *testing.T) {
+		keys := &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 2}}}}
+		rawMsg := NewInsertMessageBuilderV2().
+			WithVChannel("p_1v0").
+			WithHeader(&InsertMessageHeaderV2{
+				CollectionId: 7,
+				Partitions:   []*PartitionSegmentAssignment{{PartitionId: 99, Rows: 2}},
+			}).
+			WithBody(&InsertMessageBody{
+				Rows: &InsertRows{
+					PrimaryKeys:    keys,
+					RowIdsEncoding: &InsertRows_RowIds{RowIds: &schemapb.LongArray{Data: []int64{50, 51}}},
+				},
+			}).
+			MustBuildMutable()
+
+		// Simulate a future InsertMessageBody field with tag 3 carrying wire bytes
+		// that would parse as a valid PartialUpdateCAS on UpsertMessageBody.
+		fakeCAS, err := proto.Marshal(&messagespb.PartialUpdateCAS{ReadTs: 99, ObservedPchannelTerm: 3})
+		require.NoError(t, err)
+		extraField3 := protowire.AppendTag(nil, 3, protowire.BytesType)
+		extraField3 = protowire.AppendBytes(extraField3, fakeCAS)
+		impl := rawMsg.(*messageImpl)
+		impl.bodyBytes = append(append([]byte(nil), impl.bodyBytes...), extraField3...)
+		impl.wirePayload = nil
+
+		effect := &messagespb.UpsertDeleteEffect{
+			Scope:     &messagespb.UpsertDeleteEffect_AllPartitions{AllPartitions: &messagespb.UpsertAllPartitions{}},
+			KeySource: &messagespb.UpsertDeleteEffect_PrimaryKeys{PrimaryKeys: keys},
+		}
+		promoted, _, err := WithUpsertDeleteEffects(t.Context(), rawMsg, []*messagespb.UpsertDeleteEffect{effect})
+		require.NoError(t, err)
+
+		proj, err := ReadInsertOrUpsertProjection(t.Context(), promoted)
+		require.NoError(t, err)
+		require.Nil(t, proj.GetPartialUpdateCas(), "Insert V2 field 3 must not be copied into UpsertMessageBody")
+	})
+
+	t.Run("Upsert V2 preserves unknown header fields", func(t *testing.T) {
+		keys := &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1}}}}
+		header := &UpsertMessageHeader{
+			CollectionId: 7,
+			Partitions:   []*PartitionSegmentAssignment{{PartitionId: 99, Rows: 1}},
+		}
+		unknownField := protowire.AppendTag(nil, 99, protowire.VarintType)
+		unknownField = protowire.AppendVarint(unknownField, 12345)
+		header.ProtoReflect().SetUnknown(unknownField)
+
+		rawMsg := NewUpsertMessageBuilderV2().
+			WithVChannel("p_1v0").
+			WithHeader(header).
+			WithBody(&UpsertMessageBody{
+				Rows: &InsertRows{
+					PrimaryKeys:    keys,
+					RowIdsEncoding: &InsertRows_RowIds{RowIds: &schemapb.LongArray{Data: []int64{50}}},
+				},
+			}).
+			MustBuildMutable()
+
+		effect := &messagespb.UpsertDeleteEffect{
+			Scope:     &messagespb.UpsertDeleteEffect_AllPartitions{AllPartitions: &messagespb.UpsertAllPartitions{}},
+			KeySource: &messagespb.UpsertDeleteEffect_PrimaryKeys{PrimaryKeys: keys},
+		}
+		derived, _, err := WithUpsertDeleteEffects(t.Context(), rawMsg, []*messagespb.UpsertDeleteEffect{effect})
+		require.NoError(t, err)
+		gotHeader := MustAsMutableUpsertMessageV2(derived).Header()
+		require.Equal(t, uint64(1), gotHeader.GetDeleteRows())
+		require.Equal(t, unknownField, []byte(gotHeader.ProtoReflect().GetUnknown()))
+	})
 }

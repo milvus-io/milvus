@@ -1412,15 +1412,31 @@ func (sm *Manager) restoreData(
 	}
 	actualSnapshotFingerprint := ""
 	if external {
-		actualSnapshotFingerprint, err = snapshotstorage.SnapshotFingerprint(snapshotData)
-		if err != nil {
-			return handleExternalError("failed to fingerprint external snapshot", err)
+		if expectedSnapshotFingerprint != "" {
+			matched, verifyErr := snapshotstorage.VerifySnapshotFingerprint(snapshotData, expectedSnapshotFingerprint)
+			if verifyErr != nil {
+				return handleExternalError("failed to fingerprint external snapshot", verifyErr)
+			}
+			if !matched {
+				fingerprintErr := merr.WrapErrDataIntegrityMsg(
+					"external snapshot changed after preflight validation",
+				)
+				return handleExternalError("snapshot fingerprint mismatch", fingerprintErr)
+			}
+			if snapshotstorage.IsLegacySnapshotFingerprint(expectedSnapshotFingerprint) {
+				snapshotData = snapshotstorage.StripSegmentStats(snapshotData)
+			}
+			// Keep the verified fingerprint verbatim (including legacy v1) so
+			// subsequent loadCopySnapshot reloads of the unmodified object verify
+			// and strip Stats under the same rule instead of hashing Stats != nil
+			// against a stripped-Stats v2 digest.
+			actualSnapshotFingerprint = expectedSnapshotFingerprint
 		}
-		if expectedSnapshotFingerprint != "" && actualSnapshotFingerprint != expectedSnapshotFingerprint {
-			fingerprintErr := merr.WrapErrDataIntegrityMsg(
-				"external snapshot changed after preflight validation",
-			)
-			return handleExternalError("snapshot fingerprint mismatch", fingerprintErr)
+		if actualSnapshotFingerprint == "" {
+			actualSnapshotFingerprint, err = snapshotstorage.SnapshotFingerprint(snapshotData)
+			if err != nil {
+				return handleExternalError("failed to fingerprint external snapshot", err)
+			}
 		}
 	}
 
@@ -1664,8 +1680,7 @@ func (sm *Manager) createRestoreJob(
 	for _, segDesc := range snapshotData.Segments {
 		sourceSegmentID := segDesc.GetSegmentId()
 		if !external && !createsCollection {
-			segInfo := sm.meta.GetSegment(ctx, sourceSegmentID)
-			if segInfo == nil {
+			if sm.meta.GetSegment(ctx, sourceSegmentID) == nil {
 				mlog.Warn(ctx, "source segment not found in meta, skipping",
 					mlog.Int64("sourceSegmentID", sourceSegmentID))
 				continue
@@ -1726,7 +1741,16 @@ func (sm *Manager) createRestoreJob(
 		}
 
 		if !createsCollection {
-			targetSegments[targetSegmentID] = copysegment.RestoredSegmentInfo(segDesc, targetCollection, targetPartitionID, targetSegmentID, targetChannelName, starts[targetChannelName])
+			resolvedStats := copysegment.ResolveRestoreSegmentStats(segDesc)
+			targetSegments[targetSegmentID] = copysegment.RestoredSegmentInfo(
+				segDesc,
+				targetCollection,
+				targetPartitionID,
+				targetSegmentID,
+				targetChannelName,
+				starts[targetChannelName],
+				resolvedStats,
+			)
 		}
 	}
 
@@ -1925,15 +1949,28 @@ func (sm *Manager) getDBCollectionIDs(dbID int64) map[int64]struct{} {
 // buildRestoreInfo constructs a RestoreSnapshotInfo from a CopySegmentJob.
 // This centralizes the conversion logic to eliminate code duplication.
 func (sm *Manager) buildRestoreInfo(job copysegment.CopySegmentJob) *datapb.RestoreSnapshotInfo {
+	state := sm.convertJobState(job.GetState())
+	timeCost := sm.calculateTimeCost(job)
+	reason := job.GetReason()
+	// Hide terminal restore state from external callers until the source
+	// snapshot pin is released (or expires), so an immediate DropSnapshot
+	// after observing Completed/Failed never hits ErrSnapshotPinned.
+	if (state == datapb.RestoreSnapshotState_RestoreSnapshotCompleted ||
+		state == datapb.RestoreSnapshotState_RestoreSnapshotFailed) &&
+		job.GetPinId() > 0 && sm.snapshotMeta != nil && sm.snapshotMeta.IsPinActive(job.GetPinId()) {
+		state = datapb.RestoreSnapshotState_RestoreSnapshotExecuting
+		timeCost = 0
+		reason = ""
+	}
 	return &datapb.RestoreSnapshotInfo{
 		JobId:        job.GetJobId(),
 		SnapshotName: job.GetSnapshotName(),
 		CollectionId: job.GetCollectionId(),
 		DbId:         job.GetDbId(),
-		State:        sm.convertJobState(job.GetState()),
+		State:        state,
 		Progress:     sm.calculateProgress(job),
-		Reason:       job.GetReason(),
-		TimeCost:     sm.calculateTimeCost(job),
+		Reason:       reason,
+		TimeCost:     timeCost,
 		StartTime:    job.GetStartTs() / 1e6, // Convert nanoseconds to milliseconds
 	}
 }

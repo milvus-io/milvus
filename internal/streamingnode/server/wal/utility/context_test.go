@@ -95,6 +95,28 @@ func TestReplaceAppendResultLastConfirmedMessageID(t *testing.T) {
 	assert.True(t, retrievedResult.LastConfirmedMessageID.EQ(newLastConfirmedMessageID))
 }
 
+func TestSetAndTakeAppendResultMessage(t *testing.T) {
+	// Missing ExtraAppendResult is a safe no-op.
+	emptyCtx := context.Background()
+	msg := message.NewMutableMessageBeforeAppend([]byte("payload"), map[string]string{"k": "v"})
+	SetAppendResultMessage(emptyCtx, msg)
+	assert.Nil(t, TakeAppendResultMessage(emptyCtx))
+
+	result := &ExtraAppendResult{}
+	ctx := WithExtraAppendResult(context.Background(), result)
+	assert.Nil(t, TakeAppendResultMessage(ctx))
+
+	SetAppendResultMessage(ctx, msg)
+	assert.Same(t, msg, result.Message)
+	assert.Same(t, msg, TakeAppendResultMessage(ctx))
+	assert.Nil(t, result.Message)
+	assert.Nil(t, TakeAppendResultMessage(ctx))
+}
+
+func TestGetAppendMetrics(t *testing.T) {
+	assert.Nil(t, GetAppendMetrics(context.Background()))
+}
+
 func TestWithFlushFromOldArch(t *testing.T) {
 	ctx := context.Background()
 	assert.False(t, GetFlushFromOldArch(ctx))

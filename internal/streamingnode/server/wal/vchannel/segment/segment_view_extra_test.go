@@ -19,6 +19,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
+	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
 
@@ -173,7 +174,7 @@ func TestSegmentViewFromCreateSegmentMessage(t *testing.T) {
 		IntoImmutableMessage(walimplstest.NewTestMessageID(11))
 	msg := message.MustAsImmutableCreateSegmentMessageV2(raw)
 
-	meta := newSegmentAssignmentMetaFromCreateSegmentMessage(msg)
+	meta := NewSegmentAssignmentMetaFromCreateSegmentMessage(msg)
 	assert.Equal(t, int64(1), meta.GetCollectionId())
 	assert.Equal(t, int64(1), meta.GetPartitionId())
 	assert.Equal(t, int64(1), meta.GetSegmentId())
@@ -634,4 +635,65 @@ func TestWriteOnlyFlushPolicy(t *testing.T) {
 	old.appendMessage(retainedOld, 10, 10)
 	old.fromTimeTick = tsoutil.ComposeTSByTime(time.Now().Add(-time.Hour))
 	assert.True(t, newWriteOnlyFlushPolicy(0, 0, time.Millisecond).ShouldFlush(old, start), "age threshold reached")
+}
+
+func TestPublicationWaitEndsAtCatalogCommit(t *testing.T) {
+	meta := &streamingpb.SegmentAssignmentMeta{SegmentId: 101, State: streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_GROWING}
+	s := newSegmentView(meta, 0, false, writeOnlyInsertBuffer{}, nil, runtimeConfig{})
+	wait, err := s.PublicationWait(10)
+	require.NoError(t, err)
+	require.Nil(t, wait)
+	s.closingTimeTick = 20
+	wait, err = s.PublicationWait(10)
+	require.NoError(t, err)
+	require.NotNil(t, wait)
+	// An earlier in-flight save can finish after the final commit response.
+	stale := proto.CloneOf(s.durableMeta)
+	s.finalCommitDone.Store(true)
+	s.meta.State = streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_TOMBSTONED
+	s.meta.SealedAtDataVersion = &viewpb.DataVersion{StreamingVersion: 8}
+	s.durableMeta = proto.CloneOf(s.meta)
+	s.dirty = true
+	s.MarkSnapshotPersisted(stale)
+	select {
+	case <-wait:
+		t.Fatal("nonterminal save released the writer")
+	default:
+	}
+	older, err := s.PublicationWait(7)
+	require.NoError(t, err)
+	require.Nil(t, older)
+	s.MarkSnapshotPersisted(s.ConsumeDirtyAndGetSnapshot())
+	<-wait
+	wait, err = s.PublicationWait(10)
+	require.NoError(t, err)
+	require.Nil(t, wait)
+}
+
+func TestPublicationWaitPermanentFailure(t *testing.T) {
+	for _, order := range []string{"reject before wait", "reject after wait"} {
+		t.Run(order, func(t *testing.T) {
+			s := newSegmentView(&streamingpb.SegmentAssignmentMeta{SegmentId: 101}, 0, false, writeOnlyInsertBuffer{}, nil, runtimeConfig{})
+			s.closingTimeTick = 20
+			var wait <-chan struct{}
+			if order == "reject after wait" {
+				var err error
+				wait, err = s.PublicationWait(10)
+				require.NoError(t, err)
+				require.NotNil(t, wait)
+			}
+			rejected := retry.Unrecoverable(errors.New("final commit rejected"))
+			s.markUnrecoverable(t.Context(), rejected)
+			if wait != nil {
+				select {
+				case <-wait:
+				default:
+					t.Fatal("permanent failure did not wake the waiter")
+				}
+			}
+			wait, err := s.PublicationWait(10)
+			require.ErrorIs(t, err, rejected)
+			require.Nil(t, wait)
+		})
+	}
 }

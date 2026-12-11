@@ -74,17 +74,40 @@ func (req *CreateCSegmentRequest) getCSegmentType() C.SegmentType {
 
 // CreateCSegment creates a segment from a CreateCSegmentRequest.
 func CreateCSegment(req *CreateCSegmentRequest) (CSegment, error) {
+	return CreateCSegmentWithContext(context.Background(), req)
+}
+
+// CreateCSegmentWithContext reuses the pinned manifest for growing recovery.
+func CreateCSegmentWithContext(ctx context.Context, req *CreateCSegmentRequest) (CSegment, error) {
 	var ptr C.CSegmentInterface
 	var status C.CStatus
 	var createTimer stage.Timer
 	if req.LoadInfo != nil {
+		path := req.LoadInfo.GetManifestPath()
+		manifest := req.LoadManifest
+		growingManifest := req.SegmentType == SegmentTypeGrowing && req.LoadInfo.GetStorageVersion() == storage.StorageV3 && path != ""
+		if growingManifest && !manifest.Matches(path) {
+			manifest = packed.LoadManifestFromContext(ctx, path)
+			if manifest == nil {
+				var err error
+				manifest, err = packed.OpenLoadManifest(ctx, path, packed.CreateStorageConfig())
+				if err != nil {
+					return nil, merr.Wrapf(err, "open manifest for growing segment %d", req.SegmentID)
+				}
+				defer manifest.Close()
+			}
+		}
 		convertTimer := segmentConvert.Begin()
-		segLoadInfo, err := convertToSegcoreSegmentLoadInfo(req.LoadInfo, req.LoadManifest, packed.ManifestReadCreate)
+		segLoadInfo, err := convertToSegcoreSegmentLoadInfo(req.LoadInfo, manifest, packed.ManifestReadCreate)
 		convertTimer.End(err)
 		if err != nil {
 			return nil, merr.Wrap(err, "failed to convert segment load info")
 		}
 		segLoadInfo.FieldHints = req.FieldHints
+		var manifestSizesComplete bool
+		if growingManifest {
+			segLoadInfo.FieldUncompressedSizes, manifestSizesComplete = manifest.FieldUncompressedSizes(req.Collection.Schema(), req.LoadInfo.GetNumOfRows())
+		}
 		marshalTimer := segmentMarshal.Begin()
 		loadInfoBlob, err := proto.Marshal(segLoadInfo)
 		marshalTimer.End(err)
@@ -99,6 +122,8 @@ func CreateCSegment(req *CreateCSegmentRequest) (CSegment, error) {
 		createTimer = segmentCgoCreate.Begin()
 		if req.ExplicitLoadScope && req.SegmentType == SegmentTypeSealed {
 			status = C.NewSealedSegmentWithManifest(req.Collection.rawPointer(), C.int64_t(req.SegmentID), &ptr, C.bool(req.IsSorted), (*C.uint8_t)(unsafe.Pointer(&loadInfoBlob[0])), C.int64_t(len(loadInfoBlob)), fields, C.int64_t(len(req.LoadFields)), req.LoadManifest.Native())
+		} else if growingManifest {
+			status = C.NewGrowingSegmentWithManifest(req.Collection.rawPointer(), C.int64_t(req.SegmentID), &ptr, (*C.uint8_t)(unsafe.Pointer(&loadInfoBlob[0])), C.int64_t(len(loadInfoBlob)), manifest.Native(), C.bool(manifestSizesComplete))
 		} else {
 			// Legacy load fields control preloading; they are not an immutable
 			// QueryView field selection. Preserve lazy loading and schema evolution.
@@ -165,6 +190,38 @@ func (s *cSegmentImpl) RowNum() int64 {
 func (s *cSegmentImpl) MemSize() int64 {
 	cMemSize := C.GetMemoryUsageInBytes(s.ptr)
 	return int64(cMemSize)
+}
+
+// GrowingFieldLogicalSizes reads a single snapshot for all requested fields.
+func GrowingFieldLogicalSizes(segment CSegment, readCollection *CCollection, fields []int64) (payloadBytes, validityBits map[int64]uint64, err error) {
+	s, ok := segment.(*cSegmentImpl)
+	if !ok || s == nil || len(fields) == 0 {
+		return nil, nil, nil
+	}
+	var collection C.CCollection
+	if readCollection != nil {
+		collection = readCollection.rawPointer()
+	}
+	sizes := make([]C.CFieldLogicalSize, len(fields))
+	var read C.int64_t
+	status := C.GetGrowingFieldLogicalSizes(
+		s.ptr, collection, (*C.int64_t)(unsafe.Pointer(&fields[0])), C.int64_t(len(fields)), &sizes[0], &read,
+	)
+	if err := ConsumeCStatusIntoError(&status); err != nil {
+		return nil, nil, err
+	}
+	payloadBytes = make(map[int64]uint64, int(read))
+	for i, size := range sizes[:read] {
+		fieldID := fields[i]
+		payloadBytes[fieldID] = uint64(size.payload_bytes)
+		if size.validity_bits != 0 {
+			if validityBits == nil {
+				validityBits = make(map[int64]uint64)
+			}
+			validityBits[fieldID] = uint64(size.validity_bits)
+		}
+	}
+	return payloadBytes, validityBits, nil
 }
 
 // HasRawData checks if the segment has raw data.

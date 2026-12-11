@@ -96,7 +96,7 @@ func TestSummarySnapshotExportRetiredJSONFlat(t *testing.T) {
 	}
 	sourceURI, err := sm.writer.Save(ctx, data)
 	require.NoError(t, err)
-	copier := newSnapshotExporterCopierMock(t, func(ctx context.Context, _, source, _, target string) error {
+	targetStore := newSnapshotExporterStoreMock(t, func(ctx context.Context, _, source, _, target string) error {
 		return cm.Copy(ctx, source, target)
 	})
 	exportRoot := filepath.Join(cm.RootPath(), "exported")
@@ -105,7 +105,7 @@ func TestSummarySnapshotExportRetiredJSONFlat(t *testing.T) {
 		SnapshotMetadataPath: sourceURI, TargetUri: exportRoot,
 		SourceStorageConfig: cfg,
 	}
-	resolved := &snapshotstorage.ResolvedForeignStorage{ForeignCM: cm, Copier: copier, ForeignStorageConfig: cfg}
+	resolved := &snapshotstorage.ResolvedForeignStorage{ForeignCM: cm, TargetStore: targetStore, ForeignStorageConfig: cfg}
 	copied, err := snapshotstorage.ExecuteSnapshotExport(ctx, req, cm, resolved, make(chan struct{}, 2), nil)
 	require.NoError(t, err)
 	final, err := snapshotstorage.FinalizeSnapshotExport(ctx, req,
@@ -139,7 +139,7 @@ func TestSummarySnapshotExportRetiredJSONFlat(t *testing.T) {
 			FieldId: 100, ColumnName: "100", IndexId: 1000, IndexName: "vector", IndexType: "FLAT",
 		}},
 	}
-	result, _, err := importv2.CopySegmentAndIndexFiles(ctx, make(chan struct{}, 2), cm, cfg, cfg, copier, "", "",
+	result, _, err := importv2.CopySegmentAndIndexFiles(ctx, make(chan struct{}, 2), cm, cfg, cfg, targetStore, "", "",
 		&datapb.CopySegmentSource{
 			CollectionId: 1, PartitionId: 2, SegmentId: 3, StorageVersion: storage.StorageV3,
 			ManifestPath: segment.GetManifestPath(), ManifestHasIndex: segment.ManifestHasIndex,
@@ -327,7 +327,7 @@ func TestSummarySnapshotResolvesPinnedIndexesForRestoreAndExport(t *testing.T) {
 	require.Empty(t, loaded.Segments[0].GetIndexFiles()[0].GetIndexFilePaths())
 	require.Equal(t, []string{buildPath}, loaded.Segments[0].GetIndexFiles()[1].GetIndexFilePaths())
 
-	copier := newSnapshotExporterCopierMock(t, func(ctx context.Context, _, source, _, target string) error {
+	targetStore := newSnapshotExporterStoreMock(t, func(ctx context.Context, _, source, _, target string) error {
 		return cm.Copy(ctx, source, target)
 	})
 	targetRoot := filepath.Join(cm.RootPath(), "exported")
@@ -336,7 +336,7 @@ func TestSummarySnapshotResolvesPinnedIndexesForRestoreAndExport(t *testing.T) {
 		SnapshotMetadataPath: data.SnapshotInfo.GetS3Location(), TargetUri: targetRoot,
 		SourceStorageConfig: config,
 	}
-	resolved := &snapshotstorage.ResolvedForeignStorage{ForeignCM: cm, Copier: copier, ForeignStorageConfig: config}
+	resolved := &snapshotstorage.ResolvedForeignStorage{ForeignCM: cm, TargetStore: targetStore, ForeignStorageConfig: config}
 	copied, err := snapshotstorage.ExecuteSnapshotExport(ctx, req, cm, resolved, make(chan struct{}, 2), nil)
 	require.NoError(t, err)
 	final, err := snapshotstorage.FinalizeSnapshotExport(ctx, req,

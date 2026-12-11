@@ -67,6 +67,7 @@ const (
 	AdvancedSearchAction = "advanced_search"
 	CancelAction         = "cancel"
 	HybridSearchAction   = "hybrid_search"
+	ExplainDQLAction     = "explain_dql"
 
 	UpdatePasswordAction            = "update_password"
 	GrantRoleAction                 = "grant_role"
@@ -144,6 +145,8 @@ const (
 	HTTPAliasName           = "aliasName"
 	HTTPRequestData         = "data"
 	HTTPRequestDefaultValue = "defaultValue"
+	ExplainFormatJSON       = "json"
+	ExplainFormatText       = "text"
 	DefaultDbName           = "default"
 	DefaultIndexName        = "vector_idx"
 	DefaultAliasName        = "the_alias"

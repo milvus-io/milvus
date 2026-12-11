@@ -67,7 +67,7 @@ func TestUpsertProjectionSkipsColumnsAndSharesDecode(t *testing.T) {
 	payload := protowire.AppendTag(nil, 1, protowire.BytesType)
 	payload = protowire.AppendBytes(payload, rows)
 	template := message.NewUpsertMessageBuilderV2().WithVChannel("p_1v0").WithHeader(h).WithBody(b).MustBuildMutable()
-	raw := message.NewImmutableMesasge(walimplstest.NewTestMessageID(1), payload, template.IntoMessageProto().Properties)
+	raw := message.NewImmutableMesasge(walimplstest.NewTestMessageID(1), append(payload, template.IntoMessageProto().Payload[len(template.Payload()):]...), template.IntoMessageProto().Properties)
 	first, err := message.ReadInsertOrUpsertProjection(t.Context(), raw)
 	require.NoError(t, err)
 	second, err := message.ReadInsertOrUpsertProjection(t.Context(), message.MustAsImmutableUpsertMessageV2(raw))
@@ -81,21 +81,23 @@ func TestUpsertProjectionSkipsColumnsAndSharesDecode(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestUpsertReplacementInvalidatesProjection(t *testing.T) {
+func TestWithUpsertDeleteEffectsLeavesOriginalUntouched(t *testing.T) {
 	h, b, _ := upsertFixture()
-	msg := message.MustAsMutableUpsertMessageV2(message.NewUpsertMessageBuilderV2().WithVChannel("p_1v0").WithHeader(h).WithBody(b).MustBuildMutable())
-	before, err := message.ReadInsertOrUpsertProjection(t.Context(), msg)
+	raw := message.NewUpsertMessageBuilderV2().WithVChannel("p_1v0").WithHeader(h).WithBody(b).MustBuildMutable()
+	before, err := message.ReadInsertOrUpsertProjection(t.Context(), raw)
 	require.NoError(t, err)
-	encoded := msg.IntoMessageProto().Payload
+	encoded := raw.Payload()
 	effect := &messagespb.UpsertDeleteEffect{Scope: &messagespb.UpsertDeleteEffect_AllPartitions{AllPartitions: &messagespb.UpsertAllPartitions{}}, KeySource: &messagespb.UpsertDeleteEffect_PrimaryKeys{PrimaryKeys: b.Rows.PrimaryKeys}}
-	require.NoError(t, message.ReplaceUpsertDeleteEffects(t.Context(), msg, []*messagespb.UpsertDeleteEffect{effect}))
-	after, err := message.ReadInsertOrUpsertProjection(t.Context(), msg)
+	derived, _, err := message.WithUpsertDeleteEffects(t.Context(), raw, []*messagespb.UpsertDeleteEffect{effect})
+	require.NoError(t, err)
+	after, err := message.ReadInsertOrUpsertProjection(t.Context(), derived)
 	require.NoError(t, err)
 	require.NotSame(t, before, after)
 	require.Empty(t, before.DeleteEffects)
 	require.Len(t, after.DeleteEffects, 1)
-	require.Equal(t, uint64(3), msg.Header().DeleteRows)
-	require.Equal(t, encoded, msg.IntoMessageProto().Payload[:len(encoded)])
+	require.Equal(t, uint64(3), message.MustAsMutableUpsertMessageV2(derived).Header().DeleteRows)
+	require.Equal(t, encoded, derived.Payload()[:len(encoded)])
+	require.Equal(t, uint64(0), message.MustAsMutableUpsertMessageV2(raw).Header().DeleteRows)
 }
 
 func TestUpsertProjectionConcurrentReadersAndBodyReplacement(t *testing.T) {

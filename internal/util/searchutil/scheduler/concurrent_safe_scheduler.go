@@ -9,13 +9,11 @@ import (
 	"github.com/cockroachdb/errors"
 	"go.uber.org/atomic"
 
-	"github.com/milvus-io/milvus/internal/querynodev2/collector"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/lifetime"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -337,7 +335,7 @@ func (s *scheduler) exec() {
 			}
 			if queued.overloaded(now) {
 				s.recordReadTaskQueueDuration(queued, now, readTaskQueueOutcomeOverloaded)
-				finishUnrunTask(queued, overloadedError(queued, queued.queueDuration(now)))
+				finishUnrunTask(queued, droppedError(queued, now))
 				return nil, nil
 			}
 			s.recordReadTaskQueueDuration(queued, now, readTaskQueueOutcomeScheduled)
@@ -349,7 +347,6 @@ func (s *scheduler) exec() {
 
 			// Update concurrency metric and notify task done.
 			metrics.QueryNodeReadTaskConcurrency.WithLabelValues(paramtable.GetStringNodeID()).Inc()
-			collector.Counter.Inc(metricsinfo.ExecuteQueueType)
 
 			executeStart := time.Now()
 			err := t.Execute()
@@ -360,7 +357,6 @@ func (s *scheduler) exec() {
 
 			// Update all metric after task finished.
 			metrics.QueryNodeReadTaskConcurrency.WithLabelValues(paramtable.GetStringNodeID()).Dec()
-			collector.Counter.Dec(metricsinfo.ExecuteQueueType)
 
 			// Notify task done.
 			t.Done(err)
@@ -432,13 +428,13 @@ func (s *scheduler) setupExecListener(lastWaitingTask *queuedTask, now time.Time
 				continue
 			}
 			if lastWaitingTask.overloaded(now) {
-				// The queue holds more than the node gets done in the time
-				// the task may wait. Executing it would make the tasks behind
-				// it wait as long: fail it now, so that the Proxy can turn to
-				// another replica while the request still has time.
+				// Backstop only: the task was let in, but it has waited for
+				// several times its limit, so the node has become much slower
+				// than when it was admitted. Fail it now rather than make the
+				// tasks behind it wait as long.
 				s.updateWaitingTaskCounter(-1, -lastWaitingTask.countedNQ())
 				s.recordReadTaskQueueDuration(lastWaitingTask, now, readTaskQueueOutcomeOverloaded)
-				finishUnrunTask(lastWaitingTask, overloadedError(lastWaitingTask, lastWaitingTask.queueDuration(now)))
+				finishUnrunTask(lastWaitingTask, droppedError(lastWaitingTask, now))
 				lastWaitingTask = nil
 				continue
 			}
@@ -484,6 +480,12 @@ func finishUnrunTask(task *queuedTask, err error) {
 // next has waited: the refused task itself, or the one it would queue behind.
 func overloadedError(task *queuedTask, waited time.Duration) error {
 	return queueOverloadedError(task.maxWait, waited)
+}
+
+// droppedError is what an admitted task fails with that has waited in the
+// queue for longer than an admitted task may, see admittedWaitFactor.
+func droppedError(task *queuedTask, now time.Time) error {
+	return queueOverloadedError(admittedWaitLimit(task.maxWait), task.queueDuration(now))
 }
 
 func queueOverloadedError(maxWait, waited time.Duration) error {
@@ -554,7 +556,6 @@ func (s *scheduler) setupReadyLenMetric() {
 	waitingTaskCount := s.GetWaitingTaskTotal()
 
 	// Update the ReadyQueue counter for quota.
-	collector.Counter.Set(metricsinfo.ReadyQueueType, waitingTaskCount)
 	// Record the waiting task length of policy as ready task metric.
 	metrics.QueryNodeReadTaskReadyLen.WithLabelValues(paramtable.GetStringNodeID()).Set(float64(waitingTaskCount))
 	metrics.QueryNodeReadTaskReadyNQ.WithLabelValues(paramtable.GetStringNodeID()).Set(float64(s.GetWaitingTaskTotalNQ()))

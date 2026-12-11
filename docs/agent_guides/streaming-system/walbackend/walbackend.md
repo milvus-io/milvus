@@ -142,7 +142,7 @@ Exclusive test remains applicable to brokers such as Pulsar 2.8.2.
 
 ## Physical payload chunking
 
-SN always splits oversized encoded payloads below the interceptor chain when
+The message package frames the plaintext protobuf header after the optionally encrypted body. SN splits oversized framed payloads below the interceptor chain when
 its backend has a configured record budget. There is no `streaming.splitChunkSN`
 setting in 3.1. Insert V2/Upsert producers send one logical message per nonempty
 VChannel group. Standalone Delete can emit multiple logical messages per VChannel

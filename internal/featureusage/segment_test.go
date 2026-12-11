@@ -38,11 +38,11 @@ func TestComputeSegmentEntries(t *testing.T) {
 			Bm25Statslogs: []*datapb.FieldBinlog{{FieldID: 102}},
 		},
 		// collection 1: dropped and invisible segments carry traits that must not count
-		{ID: 3, CollectionID: 1, State: commonpb.SegmentState_Dropped, StorageVersion: 9, IsSortedByNamespace: true},
+		{ID: 3, CollectionID: 1, State: commonpb.SegmentState_Dropped, StorageVersion: 9},
 		{ID: 4, CollectionID: 1, State: commonpb.SegmentState_Flushed, IsInvisible: true, StorageVersion: 9, JsonKeyStats: map[int64]*datapb.JsonKeyStats{103: {}}},
-		// collection 2: growing, v2, json key stats, sorted by namespace
+		// collection 2: growing, v2, json key stats
 		{
-			ID: 5, CollectionID: 2, State: commonpb.SegmentState_Growing, StorageVersion: 2, IsSortedByNamespace: true,
+			ID: 5, CollectionID: 2, State: commonpb.SegmentState_Growing, StorageVersion: 2,
 			JsonKeyStats: map[int64]*datapb.JsonKeyStats{103: {}},
 		},
 		nil,
@@ -54,7 +54,6 @@ func TestComputeSegmentEntries(t *testing.T) {
 	assert.NotContains(t, entries, "storage_version=V0", "the legacy format is named V1, not by its stored value")
 	assert.NotContains(t, entries, "storage_version=V9", "dropped / invisible segments are skipped")
 	assert.EqualValues(t, 1, entries[SegmentIsSorted].Value)
-	assert.EqualValues(t, 1, entries[SegmentIsSortedByNamespace].Value)
 	assert.EqualValues(t, 1, entries[SegmentTextStats].Value)
 	assert.EqualValues(t, 1, entries[SegmentJSONKeyStats].Value)
 	assert.EqualValues(t, 1, entries[SegmentBM25Stats].Value)
@@ -77,7 +76,7 @@ func TestComputeSegmentEntries(t *testing.T) {
 
 	// Empty input still emits the boolean traits at zero, no storage_version rows.
 	empty := indexGroup(ComputeSegmentEntries(nil, CollectionContext{}), GroupSegment)
-	assert.Len(t, empty, 5)
+	assert.Len(t, empty, 4)
 	for _, e := range empty {
 		assert.Zero(t, e.Value)
 	}

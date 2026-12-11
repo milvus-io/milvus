@@ -22,7 +22,9 @@ import (
 )
 
 // QueueBudget belongs to one original request, even after its task is merged.
-// Zero MaxWait disables overload rejection, but not context/deadline expiry.
+// MaxWait is the request's queue wait limit; once queued, the request is
+// dropped only after waiting admittedWaitFactor times as long. Zero MaxWait
+// disables overload rejection, but not context/deadline expiry.
 type QueueBudget struct {
 	EnqueueTime time.Time
 	MaxWait     time.Duration
@@ -37,8 +39,8 @@ func (b QueueBudget) ExpiryError(ctx context.Context, now time.Time) error {
 			return context.DeadlineExceeded
 		}
 	}
-	if b.MaxWait > 0 && now.Sub(b.EnqueueTime) > b.MaxWait {
-		return queueOverloadedError(b.MaxWait, now.Sub(b.EnqueueTime))
+	if limit := admittedWaitLimit(b.MaxWait); limit > 0 && now.Sub(b.EnqueueTime) > limit {
+		return queueOverloadedError(limit, now.Sub(b.EnqueueTime))
 	}
 	return nil
 }

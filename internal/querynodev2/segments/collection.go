@@ -417,7 +417,7 @@ func (c *Collection) NewRetrievePlan(req *querypb.QueryRequest) (*segcore.Retrie
 	)
 }
 
-func (c *Collection) CreateCSegment(req *segcore.CreateCSegmentRequest) (segcore.CSegment, error) {
+func (c *Collection) CreateCSegment(ctx context.Context, req *segcore.CreateCSegmentRequest) (segcore.CSegment, error) {
 	lockTimer := createCollectionLock.Begin()
 	c.mu.RLock()
 	lockTimer.End(nil)
@@ -432,7 +432,7 @@ func (c *Collection) CreateCSegment(req *segcore.CreateCSegmentRequest) (segcore
 	req.LoadFields = c.loadFields.Collect()
 	req.FieldHints = c.fieldHints
 	req.ExplicitLoadScope = c.schemaOwner != nil
-	return segcore.CreateCSegment(req)
+	return segcore.CreateCSegmentWithContext(ctx, req)
 }
 
 func (c *Collection) updateIndexMeta(meta *segcorepb.CollectionIndexMeta) error {

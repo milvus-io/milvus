@@ -1,6 +1,6 @@
 # Per-field logical sizes in Storage V3 segments
 
-This design uses commit `163abc5e40` on `milvus-io/milvus` `master` as its baseline. Go V3 flush, Import V3, and compaction record the size of persisted insert values by `FieldID` for each output segment. DataCoord publishes the counters in `SegmentInfo.stats` together with the segment's manifest and row count. Query metering can use these counters to measure the size of the fields a query touches. Query pricing, QueryNode direct flush, and V1/V2 writes are outside the scope of this design.
+This design uses commit `163abc5e40` on `milvus-io/milvus` `master` as its baseline. Go V3 flush, Import V3, and compaction record the size of persisted insert values by `FieldID` for each output segment. DataCoord publishes the counters in `SegmentInfo.stats` together with the segment's manifest and row count. DataCoord uses these counters to estimate task memory. QueryView uses the loaded manifest for [query usage metering](20261124-query-usage-metering.md). Query pricing, QueryNode direct flush, and V1/V2 writes are outside the scope of this design.
 
 A delete log leaves the values in the original segment, so its field sizes still include them. When compaction removes deleted rows or rows whose time to live (TTL) has expired, each output counts only the rows it retains. The same values must produce the same totals across compression codecs, column groups, and batch boundaries. **For the same inputs, routing, and LOB policy, metering must add zero LOB body read requests and zero bytes read.**
 

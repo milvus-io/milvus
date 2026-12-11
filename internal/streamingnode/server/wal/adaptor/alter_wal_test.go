@@ -201,7 +201,7 @@ func TestAlterWALBroadcastConfirmsCollectionScanner(t *testing.T) {
 					// A retry copy with another physical ID must not deliver another
 					// confirmation or consume data newer than the boundary.
 					require.NoError(t, s.handleUpstream(newScannerTestMessage(t, 120, "v1", message.MessageTypeInsert, true)))
-					duplicate := message.NewImmutableMesasge(walimplstest.NewTestMessageID(21), boundary.Payload(), boundary.Properties().ToRawMap())
+					duplicate := message.NewImmutableMesasge(walimplstest.NewTestMessageID(21), boundary.IntoMessageProto().Payload, boundary.Properties().ToRawMap())
 					require.NoError(t, s.handleUpstream(duplicate))
 					require.Zero(t, s.pendingQueue.Len())
 					require.Equal(t, 1, s.reorderBuffer.Len())
@@ -330,7 +330,7 @@ func TestAlterWALIsOnePhysicalRecord(t *testing.T) {
 	w.chunkPayloadSizeAt.Store(time.Now().UnixNano())
 	w.chunkPayloadSizeValue.Store(1)
 	m := message.NewAlterWALMessageBuilderV2().WithHeader(&message.AlterWALMessageHeader{TargetWalName: commonpb.WALName_WoodPecker}).WithBody(&message.AlterWALMessageBody{}).WithAllVChannel().MustBuildMutable().WithTimeTick(20).WithLastConfirmedUseMessageID()
-	_, err := w.appendWithOptionalChunking(context.Background(), m, w.chunkPayloadSize())
+	_, err := w.appendWithOptionalChunking(context.Background(), m)
 	require.NoError(t, err)
 	require.Equal(t, 1, calls)
 }

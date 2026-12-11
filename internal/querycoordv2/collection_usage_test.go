@@ -913,7 +913,7 @@ func TestAutoReleaseMemoryUsageUsesRawWeightedWorkerMemory(t *testing.T) {
 			nodes := session.NewNodeManager()
 			catalog := metastoremocks.NewQueryCoordCatalog(t)
 			catalog.EXPECT().SaveResourceGroup(mock.Anything, mock.Anything).Return(nil).Maybe()
-			manager := meta.NewMeta(nil, catalog, nodes, metacache.NewMetaStore(nil))
+			manager := meta.NewMeta(catalog, nodes, metacache.NewMetaStore(nil))
 			const healthyRG = "healthy"
 			for id := int64(1); id <= 7; id++ {
 				labels := map[string]string{}
@@ -976,7 +976,7 @@ func TestAutoReleaseMemoryUsageQueuedNodeGetsFullTimeout(t *testing.T) {
 	nodes := session.NewNodeManager()
 	catalog := metastoremocks.NewQueryCoordCatalog(t)
 	catalog.EXPECT().SaveResourceGroup(mock.Anything, mock.Anything).Return(nil).Maybe()
-	manager := meta.NewMeta(nil, catalog, nodes, metacache.NewMetaStore(nil))
+	manager := meta.NewMeta(catalog, nodes, metacache.NewMetaStore(nil))
 	for id := int64(1); id <= nodeCount; id++ {
 		nodes.Add(session.NewNodeInfo(session.ImmutableNodeInfo{NodeID: id}))
 		manager.HandleNodeUp(context.Background(), id)

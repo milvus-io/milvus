@@ -31,9 +31,8 @@ class PlanNodeVisitor;
 
 struct PlanOptions {
     bool expr_use_json_stats = true;
-    // Non-null only when the plan collects execution feature bits. Shared by
-    // every copy of the options (query contexts, compiled expressions) so all
-    // segments of the request record into one set.
+    // Non-null when execution features are requested. Operators share their
+    // query context's recorder. Segment scans merge theirs into the plan recorder.
     std::shared_ptr<FeatureRecorder> feature_recorder;
 };
 

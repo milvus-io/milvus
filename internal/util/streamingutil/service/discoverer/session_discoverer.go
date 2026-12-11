@@ -2,9 +2,7 @@ package discoverer
 
 import (
 	"context"
-	"net"
 	"reflect"
-	"strconv"
 
 	"github.com/blang/semver/v4"
 	"github.com/cockroachdb/errors"
@@ -52,7 +50,6 @@ type sessionDiscoverer struct {
 	versionRangeStr string
 	revision        int64
 	peerSessions    map[string]*sessionutil.SessionRaw // map[Key]SessionRaw, map the key path of session to session.
-	forcePort       int                                // force the port to use when resolving.
 	sessionFilter   func(*sessionutil.SessionRaw) bool
 	ignoreWALRoutes bool
 }
@@ -60,13 +57,6 @@ type sessionDiscoverer struct {
 // OptSDIgnoreWALRoutes keeps writer announcements out of node membership watches.
 func OptSDIgnoreWALRoutes() SessionDiscovererOption {
 	return func(sw *sessionDiscoverer) { sw.ignoreWALRoutes = true }
-}
-
-// OptSDForcePort forces the port to use when resolving.
-func OptSDForcePort(port int) SessionDiscovererOption {
-	return func(sw *sessionDiscoverer) {
-		sw.forcePort = port
-	}
 }
 
 // OptSDPrefix sets the prefix to use when resolving.
@@ -225,7 +215,7 @@ func (sw *sessionDiscoverer) parseSession(value []byte) (*sessionutil.SessionRaw
 		return nil, err
 	}
 	if sw.ignoreWALRoutes {
-		session.WAL = nil
+		session.WALReplicas = nil
 	}
 	return session, nil
 }
@@ -251,18 +241,8 @@ func (sw *sessionDiscoverer) parseState() VersionedState {
 			sw.Logger().Info(context.TODO(), "skip filtered session", mlog.Int64("serverID", session.ServerID))
 			continue
 		}
-		address := session.Address
-		if sw.forcePort != 0 {
-			// replace the port with the force port in session address.
-			host, _, err := net.SplitHostPort(address)
-			if err != nil {
-				sw.Logger().Error(context.TODO(), "failed to split host and port for session", mlog.Int64("serverID", session.ServerID), mlog.String("address", address), mlog.Err(err))
-				continue
-			}
-			address = net.JoinHostPort(host, strconv.Itoa(sw.forcePort))
-		}
 		addrs = append(addrs, resolver.Address{
-			Addr: address,
+			Addr: session.Address,
 			// resolverAttributes is important to use when resolving, server id to make resolver.Address with same adresss different.
 			Attributes: attributes.WithServerID(new(attributes.Attributes), session.ServerID),
 			// balancerAttributes can be seen by picker of grpc balancer.

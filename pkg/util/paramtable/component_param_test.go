@@ -94,16 +94,16 @@ func TestSearchFanoutPoolSizeRatioValidation(t *testing.T) {
 	}
 }
 
-func TestSegmentChangeOptInDefault(t *testing.T) {
+func TestSegmentChangeEnabledDefault(t *testing.T) {
 	params := &ComponentParam{}
 	params.Init(NewBaseTable(SkipRemote(true)))
 	item := &params.DataCoordCfg.SegmentChangeEnabled
 	require.Equal(t, "false", item.DefaultValue)
 	require.False(t, item.GetAsBool())
-	require.NoError(t, params.Save(item.Key, "true"))
-	require.True(t, item.GetAsBool())
 	require.NoError(t, params.Save(item.Key, "false"))
 	require.False(t, item.GetAsBool())
+	require.NoError(t, params.Save(item.Key, "true"))
+	require.True(t, item.GetAsBool())
 }
 
 func TestDataNodeConcurrencyAndImportMemoryFallbacks(t *testing.T) {
@@ -1654,6 +1654,13 @@ func TestComponentParam(t *testing.T) {
 
 		nprobe = Params.InterimIndexNProbe.GetAsInt64()
 		assert.Equal(t, int64(16), nprobe)
+
+		assert.Equal(t, false, Params.InterimIndexAsyncBuild.GetAsBool())
+		assert.Equal(t, "queryNode.segcore.interimIndex.asyncGrowingBuild", Params.InterimIndexAsyncBuild.Key)
+		assert.Equal(t, int64(20), Params.InterimIndexAsyncFinalizeBudgetMs.GetAsInt64())
+		assert.Equal(t, "queryNode.segcore.interimIndex.asyncGrowingFinalizeBudgetMs", Params.InterimIndexAsyncFinalizeBudgetMs.Key)
+		assert.Equal(t, int64(30000), Params.InterimIndexAsyncCatchupDeadlineMs.GetAsInt64())
+		assert.Equal(t, "queryNode.segcore.interimIndex.asyncGrowingCatchupDeadlineMs", Params.InterimIndexAsyncCatchupDeadlineMs.Key)
 
 		params.Remove("queryNode.segcore.growing.nlist")
 		params.Remove("queryNode.segcore.growing.nprobe")

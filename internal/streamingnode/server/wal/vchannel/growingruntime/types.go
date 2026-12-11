@@ -8,7 +8,9 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walview"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 )
 
 func loadFieldIDs(fields []*viewpb.LoadFieldConfig) []int64 {
@@ -37,21 +39,21 @@ type Runtime struct {
 	view      walview.VChannelWALView
 
 	mu         sync.RWMutex
-	mvccCond   *sync.Cond
 	closed     bool
 	collection *segcore.CCollection
 	// Each replay owns its ordered write schema, even when partition refresh
 	// borrows a collection whose serving dispatcher has already advanced.
-	writeSchema              *schemapb.CollectionSchema
-	loadedPartitions         map[int64]struct{} // nil: unrestricted; empty: none
-	segments                 map[int64]*growingSegment
-	segmentIDs               []int64
-	truncateDataVersion      qviews.DataVersion
-	hasTruncateDataVersion   bool
-	closeOnce                sync.Once
-	queryRefs                int
-	appliedGrowingTimeTick   atomic.Uint64
-	appliedTransformTimeTick atomic.Uint64
+	writeSchema            *schemapb.CollectionSchema
+	loadedPartitions       map[int64]struct{} // nil: unrestricted; empty: none
+	segments               map[int64]*growingSegment
+	segmentIDs             []int64
+	truncateDataVersion    qviews.DataVersion
+	hasTruncateDataVersion bool
+	closeOnce              sync.Once
+	queryRefs              int
+	growingWatermark       syncutil.WatermarkNotifier
+	transformWatermark     syncutil.WatermarkNotifier
+	hasPendingRelease      atomic.Bool
 }
 
 func newRuntime() *Runtime {
@@ -59,7 +61,6 @@ func newRuntime() *Runtime {
 		segments: make(map[int64]*growingSegment),
 	}
 	runtime.eventCond = sync.NewCond(&runtime.eventMu)
-	runtime.mvccCond = sync.NewCond(&runtime.mu)
 	return runtime
 }
 
@@ -67,14 +68,14 @@ func (r *Runtime) AppliedGrowingTimeTick() uint64 {
 	if r == nil {
 		return 0
 	}
-	return r.appliedGrowingTimeTick.Load()
+	return r.growingWatermark.Current()
 }
 
 func (r *Runtime) AppliedTransformTimeTick() uint64 {
 	if r == nil {
 		return 0
 	}
-	return r.appliedTransformTimeTick.Load()
+	return r.transformWatermark.Current()
 }
 
 func (r *Runtime) Segment(segmentID int64) (segcore.CSegment, bool) {
@@ -144,13 +145,20 @@ func (r *Runtime) collectSegmentsToReleaseLocked() []*growingSegment {
 		return nil
 	}
 	var segmentsToRelease []*growingSegment
-	appliedGrowingTimeTick := r.appliedGrowingTimeTick.Load()
+	// Publish interest before reading the frontier so a concurrent advance
+	// either enters collection or is observed by this scan.
+	r.hasPendingRelease.Store(true)
+	appliedGrowingTimeTick := r.growingWatermark.Current()
+	pending := false
 	for segmentID, segment := range r.segments {
-		if segment.shouldReleaseAt(r.truncateDataVersion, appliedGrowingTimeTick) {
+		release, wait := segment.releaseAt(r.truncateDataVersion, appliedGrowingTimeTick)
+		pending = pending || wait
+		if release {
 			segmentsToRelease = append(segmentsToRelease, segment)
 			r.removeSegmentMetadataLocked(segmentID)
 		}
 	}
+	r.hasPendingRelease.Store(pending)
 	return segmentsToRelease
 }
 
@@ -161,7 +169,7 @@ func (r *Runtime) Close() {
 	r.closeOnce.Do(func() {
 		r.mu.Lock()
 		r.closed = true
-		r.mvccCond.Broadcast()
+		r.hasPendingRelease.Store(false)
 		segments := make([]*growingSegment, 0, len(r.segments))
 		for _, segment := range r.segments {
 			segments = append(segments, segment)
@@ -170,6 +178,9 @@ func (r *Runtime) Close() {
 		r.segmentIDs = nil
 		collection := r.releaseCollectionIfIdleLocked()
 		r.mu.Unlock()
+		err := viewerror.NewViewInvalidated("growing runtime is closed")
+		r.growingWatermark.Close(err)
+		r.transformWatermark.Close(err)
 		for _, segment := range segments {
 			segment.release()
 		}

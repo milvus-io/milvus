@@ -53,17 +53,12 @@ func TestMain(m *testing.M) {
 	os.Exit(exitCode)
 }
 
-func newMockFactory() msgstream.Factory {
-	return msgstream.NewPmsFactory(&Params.ServiceParam)
-}
-
 func newMockProducer(factory msgstream.Factory, pchannel string) (msgstream.MsgStream, error) {
 	stream, err := factory.NewMsgStream(context.Background())
 	if err != nil {
 		return nil, err
 	}
 	stream.AsProducer(context.Background(), []string{pchannel})
-	stream.SetRepackFunc(defaultInsertRepackFunc)
 	return stream, nil
 }
 
@@ -180,35 +175,6 @@ func genTimeTickMsg(ts typeutil.Timestamp) *msgstream.TimeTickMsg {
 			},
 		},
 	}
-}
-
-// defaultInsertRepackFunc repacks the dml messages.
-func defaultInsertRepackFunc(
-	tsMsgs []msgstream.TsMsg,
-	hashKeys [][]int32,
-) (map[int32]*msgstream.MsgPack, error) {
-	if len(hashKeys) < len(tsMsgs) {
-		return nil, fmt.Errorf(
-			"the length of hash keys (%d) is less than the length of messages (%d)",
-			len(hashKeys),
-			len(tsMsgs),
-		)
-	}
-
-	// after assigning segment id to msg, tsMsgs was already re-bucketed
-	pack := make(map[int32]*msgstream.MsgPack)
-	for idx, msg := range tsMsgs {
-		if len(hashKeys[idx]) <= 0 {
-			return nil, fmt.Errorf("no hash key for %dth message", idx)
-		}
-		key := hashKeys[idx][0]
-		_, ok := pack[key]
-		if !ok {
-			pack[key] = &msgstream.MsgPack{}
-		}
-		pack[key].Msgs = append(pack[key].Msgs, msg)
-	}
-	return pack, nil
 }
 
 type vchannelHelper struct {
