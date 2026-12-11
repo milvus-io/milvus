@@ -1236,7 +1236,7 @@ message CopySegmentRequest {
   index.StorageConfig storage_config = 6;
   int64 task_slot = 7;
   string external_spec = 8;
-  // Target collection schema, populated when any source requests recompute_stats.
+  // Collection schema (preferring source snapshot schema) used when any source requests recompute_stats.
   schema.CollectionSchema schema = 10;
   repeated common.KeyValuePair plugin_context = 11;
 }
