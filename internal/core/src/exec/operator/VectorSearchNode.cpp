@@ -33,7 +33,9 @@
 #include "exec/QueryContext.h"
 #include "exec/expression/Utils.h"
 #include "exec/operator/Utils.h"
+#include "log/Log.h"
 #include "monitor/Monitor.h"
+#include "query/FilterMapView.h"
 #include "query/Utils.h"
 #include "opentelemetry/trace/span.h"
 #include "plan/PlanNode.h"
@@ -173,20 +175,47 @@ PhyVectorSearchNode::GetOutput() {
         }
 
         auto col_input = GetColumnVector(input_);
-        TargetBitmapView view(col_input->GetRawData(), col_input->size());
+        if (!ph.element_level_ && col_input->IsBitmap() &&
+            col_input->GetBitmap().is_enumerable_filtered()) {
+            const auto& bitmap = col_input->GetBitmap();
+            if (bitmap.all()) {
+                LOG_DEBUG(
+                    "[SparseFilter] VectorSearchNode short-circuit empty "
+                    "result on all-excluded sparse bitset: segment_id={} "
+                    "rows={}",
+                    segment_->get_segment_id(),
+                    bitmap.size());
+                auto search_result = empty_search_result(num_queries);
+                search_result.total_data_cnt_ = data_cnt;
+                search_result.element_level_ = ph.element_level_;
+                query_context_->set_search_result(std::move(search_result));
+                return input_;
+            }
+            LOG_DEBUG(
+                "[SparseFilter] VectorSearchNode dispatch enumerable bitset "
+                "(force BF in Cardinal): segment_id={} rows={} candidates={}",
+                segment_->get_segment_id(),
+                bitmap.size(),
+                bitmap.size() - bitmap.count());
+            search_view = milvus::BitsetView(
+                query::MakeFilterMapView(col_input->GetBitmapPtr()));
+            data_cnt = search_view.size();
+        } else {
+            TargetBitmapView view(col_input->GetRawData(), col_input->size());
 
-        if (view.all()) {
-            auto search_result = empty_search_result(num_queries);
-            search_result.total_data_cnt_ = data_cnt;
-            search_result.element_level_ = ph.element_level_;
-            query_context_->set_search_result(std::move(search_result));
-            return input_;
+            if (view.all()) {
+                auto search_result = empty_search_result(num_queries);
+                search_result.total_data_cnt_ = data_cnt;
+                search_result.element_level_ = ph.element_level_;
+                query_context_->set_search_result(std::move(search_result));
+                return input_;
+            }
+
+            // TODO: uniform knowhere BitsetView and milvus BitsetView
+            search_view = milvus::BitsetView((uint8_t*)col_input->GetRawData(),
+                                             col_input->size());
+            data_cnt = search_view.size();
         }
-
-        // TODO: uniform knowhere BitsetView and milvus BitsetView
-        search_view = milvus::BitsetView((uint8_t*)col_input->GetRawData(),
-                                         col_input->size());
-        data_cnt = search_view.size();
     }
 
     // Single search + metrics path
