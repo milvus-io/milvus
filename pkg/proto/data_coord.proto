@@ -480,6 +480,11 @@ message SegmentInfo {
   // instead of iterating Binlogs/Statslogs/Deltalogs for scheduling
   // decisions (compaction, load balancing, GC). See message Statistics.
   Statistics stats = 38;
+  // Job ID of the last external collection refresh patch committed to this segment.
+  // Persisted atomically with manifest_path so crash recovery recognizes an applied
+  // refresh patch even if a subsequent index or stats commit advances manifest_path.
+  // Tag 45 matches master SegmentInfo wire numbering.
+  int64 last_external_refresh_job_id = 45;
 }
 
 // Statistics carries aggregate metrics for a segment so DataCoord can make
@@ -1866,6 +1871,9 @@ message ExternalCollectionRefreshTask {
   string result_path = 22;
   // SHA-256 checksum of the serialized task result payload.
   bytes result_checksum = 23;
+  // Catalog manifest paths of owned baseline segments captured when the task
+  // was dispatched to a worker, used for exact-base CAS on same-ID patches.
+  map<int64, string> owned_segment_base_manifests = 24;
 }
 
 message GetRefreshExternalCollectionProgressResponse {

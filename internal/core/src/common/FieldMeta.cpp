@@ -266,6 +266,9 @@ FieldMeta::ToProto() const {
     };
 
     if (type_ == DataType::VECTOR_ARRAY) {
+        if (is_added_struct_sub_field()) {
+            add_type_param(kAddedStructSubFieldKey, "true");
+        }
         add_type_param("dim", std::to_string(get_dim()));
         if (auto metric = get_metric_type(); metric.has_value()) {
             add_index_param("metric_type", metric.value());
@@ -356,7 +359,8 @@ FieldMeta::ParseFrom(const milvus::proto::schema::FieldSchema& schema_proto) {
                          std::nullopt,
                          nullable,
                          schema_proto.element_nullable(),
-                         external_field_mapping};
+                         external_field_mapping,
+                         type_map.count(kAddedStructSubFieldKey) != 0};
     }
 
     if (IsVectorDataType(data_type)) {

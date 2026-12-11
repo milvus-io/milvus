@@ -1101,9 +1101,25 @@ func (m *ExternalCollectionRefreshMeta) ClearTaskResultsByJobID(jobID int64) err
 
 // UpdateTaskVersion updates task version and nodeID
 func (m *ExternalCollectionRefreshMeta) UpdateTaskVersion(taskID, nodeID int64) error {
+	return m.UpdateTaskDispatchMeta(taskID, nodeID, nil)
+}
+
+// UpdateTaskDispatchMeta atomically advances task version, assigns nodeID, and
+// persists the dispatched baseline segment manifest paths used for exact-base
+// CAS when applying same-ID refresh patches.
+func (m *ExternalCollectionRefreshMeta) UpdateTaskDispatchMeta(taskID, nodeID int64, baseManifests map[int64]string) error {
 	applied, cloned, err := m.mutateTask(taskID, "update task version", func(task *datapb.ExternalCollectionRefreshTask) (bool, error) {
 		task.Version++
 		task.NodeId = nodeID
+		if len(baseManifests) > 0 {
+			copied := make(map[int64]string, len(baseManifests))
+			for segID, manifestPath := range baseManifests {
+				copied[segID] = manifestPath
+			}
+			task.OwnedSegmentBaseManifests = copied
+		} else {
+			task.OwnedSegmentBaseManifests = nil
+		}
 		return false, nil
 	})
 	if applied {

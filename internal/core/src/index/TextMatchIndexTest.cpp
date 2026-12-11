@@ -1130,6 +1130,31 @@ TEST(TextMatch, V2LoadSlicedNullOffsets) {
     }
 }
 
+TEST(TextMatch, TranslatorBudgetsStructArrayValidityByElementCount) {
+    auto ctx =
+        CreateTextMatchTestFileManagerContext(1005, proto::schema::Array);
+    auto& schema = ctx.fieldDataMeta.field_schema;
+    schema.set_name("reviews[body]");
+    schema.set_element_type(proto::schema::VarChar);
+    auto* capacity = schema.add_type_params();
+    capacity->set_key("max_capacity");
+    capacity->set_value("64");
+
+    const storagev1translator::TextMatchIndexLoadInfo load_info{
+        .enable_mmap = true,
+        .segment_id = 3,
+        .field_id = 101,
+        .analyzer_params = "{}",
+        .index_size = 1024,
+        .num_rows = 64,
+        .warmup_policy = "disable",
+    };
+    storagev1translator::TextMatchIndexTranslator translator(
+        load_info, ctx, {});
+    EXPECT_EQ(translator.estimated_loading_usage({0}).resident.memory_bytes,
+              64 * 64 / 8);
+}
+
 TEST(TextMatch, TranslatorResourceAccountsForValidityBitmap) {
     auto ctx = CreateTextMatchTestFileManagerContext(1005);
     auto builder = std::make_unique<index::TextMatchIndex>(

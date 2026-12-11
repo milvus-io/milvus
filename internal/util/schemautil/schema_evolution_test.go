@@ -181,12 +181,13 @@ func TestValidateSchemaEvolutionAllowed(t *testing.T) {
 	}
 }
 
-func TestValidateSchemaEvolutionMilvusTableStructAddition(t *testing.T) {
+func TestValidateSchemaEvolutionExternalStructAddition(t *testing.T) {
 	for _, wholeStruct := range []bool{true, false} {
 		for _, format := range []string{"milvus-table", "parquet", ""} {
 			t.Run(strconv.FormatBool(wholeStruct)+"/"+format, func(t *testing.T) {
 				oldSchema := evolutionSchemaWithStruct()
 				if format != "" {
+					oldSchema.StructArrayFields[0].ExternalField = "profile"
 					oldSchema.ExternalSource = "s3://bucket/snapshot"
 					oldSchema.ExternalSpec = `{"format":"` + format + `"}`
 				}
@@ -209,7 +210,7 @@ func TestValidateSchemaEvolutionMilvusTableStructAddition(t *testing.T) {
 				child.ExternalField = child.Name
 				setMaxFieldID(newSchema, 109)
 				err := ValidateSchemaEvolution(oldSchema, newSchema)
-				if format == "milvus-table" {
+				if format == "milvus-table" || (format == "parquet" && !wholeStruct) {
 					require.NoError(t, err)
 					child.ExternalField = "other[note]"
 					require.ErrorIs(t, ValidateSchemaEvolution(oldSchema, newSchema), merr.ErrParameterInvalid)
