@@ -5,7 +5,7 @@ use crate::{
     convert_to_rust_slice, cstr_to_str,
     index_reader::IndexReaderWrapper,
     ptr_to_str,
-    util::{create_binding, free_binding},
+    util::{create_binding, free_binding, input_text},
     util_c::tantivy_index_exist,
 };
 
@@ -138,22 +138,8 @@ unsafe fn keyword_spans<'a>(
     terms
         .iter()
         .zip(lengths)
-        .map(|(&term, &length)| keyword_span(term, length))
+        .map(|(&term, &length)| input_text(term, length))
         .collect()
-}
-
-unsafe fn keyword_span<'a>(term: *const c_char, length: usize) -> crate::error::Result<&'a str> {
-    use crate::error::TantivyBindingError;
-    if length == 0 {
-        return Ok("");
-    }
-    if term.is_null() {
-        return Err(TantivyBindingError::InvalidArgument(
-            "null keyword span".into(),
-        ));
-    }
-    std::str::from_utf8(std::slice::from_raw_parts(term as *const u8, length))
-        .map_err(|error| TantivyBindingError::InvalidArgument(error.to_string()))
 }
 
 #[no_mangle]
@@ -173,7 +159,7 @@ pub extern "C" fn tantivy_term_query_keyword_i64_with_len(
     term_len: usize,
 ) -> RustResult {
     let real = ptr as *mut IndexReaderWrapper;
-    let term = match unsafe { keyword_span(term, term_len) } {
+    let term = match unsafe { input_text(term, term_len) } {
         Ok(value) => value,
         Err(error) => return RustResult::from_binding_error(&error),
     };
@@ -346,7 +332,7 @@ pub extern "C" fn tantivy_lower_bound_range_query_keyword_with_len(
     bitset: *mut c_void,
 ) -> RustResult {
     let real = ptr as *mut IndexReaderWrapper;
-    let lower_bound = match unsafe { keyword_span(lower_bound, lower_bound_len) } {
+    let lower_bound = match unsafe { input_text(lower_bound, lower_bound_len) } {
         Ok(value) => value,
         Err(error) => return RustResult::from_binding_error(&error),
     };
@@ -382,7 +368,7 @@ pub extern "C" fn tantivy_upper_bound_range_query_keyword_with_len(
     bitset: *mut c_void,
 ) -> RustResult {
     let real = ptr as *mut IndexReaderWrapper;
-    let upper_bound = match unsafe { keyword_span(upper_bound, upper_bound_len) } {
+    let upper_bound = match unsafe { input_text(upper_bound, upper_bound_len) } {
         Ok(value) => value,
         Err(error) => return RustResult::from_binding_error(&error),
     };
@@ -424,11 +410,11 @@ pub extern "C" fn tantivy_range_query_keyword_with_len(
     bitset: *mut c_void,
 ) -> RustResult {
     let real = ptr as *mut IndexReaderWrapper;
-    let lower_bound = match unsafe { keyword_span(lower_bound, lower_bound_len) } {
+    let lower_bound = match unsafe { input_text(lower_bound, lower_bound_len) } {
         Ok(value) => value,
         Err(error) => return RustResult::from_binding_error(&error),
     };
-    let upper_bound = match unsafe { keyword_span(upper_bound, upper_bound_len) } {
+    let upper_bound = match unsafe { input_text(upper_bound, upper_bound_len) } {
         Ok(value) => value,
         Err(error) => return RustResult::from_binding_error(&error),
     };
@@ -539,7 +525,7 @@ pub extern "C" fn tantivy_ngram_term_posting_list(
 
 #[cfg(test)]
 mod keyword_span_tests {
-    use super::{keyword_span, keyword_spans};
+    use super::{input_text, keyword_spans};
     use crate::error::TantivyBindingError;
 
     #[test]
@@ -559,12 +545,12 @@ mod keyword_span_tests {
     #[test]
     fn keyword_spans_reject_invalid_arguments() {
         assert!(matches!(
-            unsafe { keyword_span(std::ptr::null(), 1) },
+            unsafe { input_text(std::ptr::null(), 1) },
             Err(TantivyBindingError::InvalidArgument(_))
         ));
         let invalid_utf8 = [0xffu8];
         assert!(matches!(
-            unsafe { keyword_span(invalid_utf8.as_ptr().cast(), 1) },
+            unsafe { input_text(invalid_utf8.as_ptr().cast(), 1) },
             Err(TantivyBindingError::InvalidArgument(_))
         ));
         assert!(matches!(

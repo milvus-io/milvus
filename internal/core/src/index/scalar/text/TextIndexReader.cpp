@@ -18,7 +18,7 @@
 
 #include <algorithm>
 #include <limits>
-#include <string>
+#include <string_view>
 #include <utility>
 
 #include "common/EasyAssert.h"
@@ -54,12 +54,6 @@ SealedValidity(const std::shared_ptr<const std::vector<size_t>>& null_offsets,
                count);
     return SharedValidityBitmap::FromValidatedNullOffsets(
         static_cast<size_t>(count), *null_offsets);
-}
-
-std::string
-OwnString(std::string_view value) {
-    return value.empty() ? std::string{}
-                         : std::string(value.data(), value.size());
 }
 
 }  // namespace
@@ -327,7 +321,7 @@ TextIndexReader::MatchQuery(std::string_view query,
                             uint32_t min_should_match) const {
     const auto& storage = GetStorage();
     TargetBitmap bitset(static_cast<size_t>(storage->count_));
-    storage->engine_->match_query(OwnString(query), min_should_match, &bitset);
+    storage->engine_->match_query(query, min_should_match, &bitset);
     return bitset;
 }
 
@@ -335,7 +329,7 @@ TargetBitmap
 TextIndexReader::PhraseMatchQuery(std::string_view query, uint32_t slop) const {
     const auto& storage = GetStorage();
     TargetBitmap bitset(static_cast<size_t>(storage->count_));
-    storage->engine_->phrase_match_query(OwnString(query), slop, &bitset);
+    storage->engine_->phrase_match_query(query, slop, &bitset);
     return bitset;
 }
 
@@ -344,8 +338,7 @@ TextIndexReader::FuzzyMatchQuery(std::string_view query,
                                  uint32_t max_edit_distance) const {
     const auto& storage = GetStorage();
     TargetBitmap bitset(static_cast<size_t>(storage->count_));
-    storage->engine_->fuzzy_match_query(
-        OwnString(query), max_edit_distance, &bitset);
+    storage->engine_->fuzzy_match_query(query, max_edit_distance, &bitset);
     return bitset;
 }
 

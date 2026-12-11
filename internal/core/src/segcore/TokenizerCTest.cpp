@@ -44,27 +44,9 @@ TEST(CTokenizer, Default) {
     std::vector<std::int64_t> offsets{0, 10, 22};
     for (int i = 0; i < 3; i++) {
         ASSERT_TRUE(token_stream_advance(token_stream));
-        auto token = token_stream_get_token(token_stream);
-        ASSERT_EQ(refs[i], std::string(token));
-        free_token(const_cast<char*>(token));
-    }
-    ASSERT_FALSE(token_stream_advance(token_stream));
-
-    free_token_stream(token_stream);
-
-    {
-        auto status = create_token_stream(
-            tokenizer, text.c_str(), text.length(), &token_stream);
-        ASSERT_EQ(milvus::ErrorCode::Success, status.error_code);
-    }
-
-    for (int i = 0; i < 3; i++) {
-        ASSERT_TRUE(token_stream_advance(token_stream));
-        auto token = token_stream_get_detailed_token(token_stream);
-        ASSERT_EQ(refs[i], std::string(token.token));
+        auto token = token_stream_get_token_view(token_stream);
+        ASSERT_EQ(refs[i], std::string(token.token, token.token_len));
         ASSERT_EQ(offsets[i], token.start_offset);
-
-        free_token(const_cast<char*>(token.token));
     }
     ASSERT_FALSE(token_stream_advance(token_stream));
     free_token_stream(token_stream);
