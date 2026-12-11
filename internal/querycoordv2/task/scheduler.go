@@ -1212,7 +1212,7 @@ func (scheduler *taskScheduler) preProcess(task Task) (shouldProcess bool) {
 	return shouldProcess && task.Status() == TaskStatusStarted
 }
 
-func (scheduler *taskScheduler) isOfflineMoveSourceReduce(task Task, action Action) bool {
+func (scheduler *taskScheduler) isOfflineMoveSourceReduceAction(task Task, action Action, requireDistCleared bool) bool {
 	segTask, ok := task.(*SegmentTask)
 	if !ok || GetTaskType(segTask) != TaskTypeMove {
 		return false
@@ -1221,22 +1221,29 @@ func (scheduler *taskScheduler) isOfflineMoveSourceReduce(task Task, action Acti
 	if !ok || segAction.Type() != ActionTypeReduce {
 		return false
 	}
-	return scheduler.nodeMgr.Get(segAction.Node()) == nil && segAction.isDistMatched(scheduler.distMgr)
+	if scheduler.nodeMgr.Get(segAction.Node()) != nil {
+		return false
+	}
+	return !requireDistCleared || segAction.isDistMatched(scheduler.distMgr)
 }
 
-func (scheduler *taskScheduler) shouldKeepProcessingMoveOnGrowPreempt(old, incoming Task) bool {
-	if _, ok := incoming.(*SegmentTask); !ok || GetTaskType(incoming) != TaskTypeGrow {
+func (scheduler *taskScheduler) hasOnlineMoveShardLeader(segTask *SegmentTask, excludeNode int64) bool {
+	leaderID := segTask.ShardLeaderID()
+	if leaderID < 0 || (excludeNode >= 0 && leaderID == excludeNode) {
 		return false
 	}
-	entry, ok := scheduler.tasks.Get(old.ID())
-	if !ok || entry.task != old || entry.stage != taskProcessing {
+	return scheduler.nodeMgr.Get(leaderID) != nil
+}
+
+func (scheduler *taskScheduler) canPreserveProcessingMove(entry scheduledTask, deadNode int64, requireDistCleared bool) bool {
+	if entry.stage != taskProcessing {
 		return false
 	}
-	segTask, ok := old.(*SegmentTask)
+	segTask, ok := entry.task.(*SegmentTask)
 	if !ok || GetTaskType(segTask) != TaskTypeMove {
 		return false
 	}
-	if leaderID := segTask.ShardLeaderID(); leaderID >= 0 && scheduler.nodeMgr.Get(leaderID) == nil {
+	if !scheduler.hasOnlineMoveShardLeader(segTask, deadNode) {
 		return false
 	}
 	hasOfflineSourceReduce := false
@@ -1246,48 +1253,33 @@ func (scheduler *taskScheduler) shouldKeepProcessingMoveOnGrowPreempt(old, incom
 			return false
 		}
 		if segAction.Type() == ActionTypeReduce {
-			if scheduler.isOfflineMoveSourceReduce(segTask, segAction) {
-				hasOfflineSourceReduce = true
-				continue
+			if deadNode >= 0 && segAction.Node() != deadNode {
+				return false
 			}
-			return false
+			if !scheduler.isOfflineMoveSourceReduceAction(segTask, segAction, requireDistCleared) {
+				return false
+			}
+			hasOfflineSourceReduce = true
+			continue
 		}
-		if scheduler.nodeMgr.Get(action.Node()) == nil || scheduler.nodeMgr.Get(actionExecutorNode(action)) == nil {
+		if (deadNode >= 0 && (action.Node() == deadNode || actionExecutorNode(action) == deadNode)) ||
+			scheduler.nodeMgr.Get(action.Node()) == nil ||
+			scheduler.nodeMgr.Get(actionExecutorNode(action)) == nil {
 			return false
 		}
 	}
 	return hasOfflineSourceReduce
 }
 
-func (scheduler *taskScheduler) shouldKeepProcessingMoveOnSourceDown(entry scheduledTask, deadNode int64) bool {
-	if entry.stage != taskProcessing {
+func (scheduler *taskScheduler) shouldKeepProcessingMoveOnGrowPreempt(old, incoming Task) bool {
+	if _, ok := incoming.(*SegmentTask); !ok || GetTaskType(incoming) != TaskTypeGrow {
 		return false
 	}
-	segTask, ok := entry.task.(*SegmentTask)
-	if !ok || GetTaskType(segTask) != TaskTypeMove {
+	entry, ok := scheduler.tasks.Get(old.ID())
+	if !ok || entry.task != old {
 		return false
 	}
-	if segTask.ShardLeaderID() == deadNode {
-		return false
-	}
-	hasDeadSourceReduce := false
-	for _, action := range segTask.Actions() {
-		segAction, ok := action.(*SegmentAction)
-		if !ok {
-			return false
-		}
-		if segAction.Type() == ActionTypeReduce && segAction.Node() == deadNode {
-			if !segAction.isDistMatched(scheduler.distMgr) {
-				return false
-			}
-			hasDeadSourceReduce = true
-			continue
-		}
-		if action.Node() == deadNode || actionExecutorNode(action) == deadNode {
-			return false
-		}
-	}
-	return hasDeadSourceReduce
+	return scheduler.canPreserveProcessingMove(entry, -1, true)
 }
 
 func (scheduler *taskScheduler) checkActionFinish(task Task, action Action) (finished bool, waitingDist bool) {
@@ -1295,7 +1287,7 @@ func (scheduler *taskScheduler) checkActionFinish(task Task, action Action) (fin
 	if !ok {
 		return action.IsFinished(scheduler.distMgr), false
 	}
-	if scheduler.isOfflineMoveSourceReduce(task, segmentAction) {
+	if scheduler.isOfflineMoveSourceReduceAction(task, segmentAction, true) {
 		return true, false
 	}
 	if !segmentAction.rpcReturned.Load() {
@@ -1355,7 +1347,7 @@ func (scheduler *taskScheduler) RemoveByNode(node int64) {
 		if !ok || currentEntry.task != task {
 			return true
 		}
-		if scheduler.shouldKeepProcessingMoveOnSourceDown(currentEntry, node) {
+		if scheduler.canPreserveProcessingMove(currentEntry, node, true) {
 			mlog.Info(task.Context(), "keep in-flight segment move task after source node down",
 				mlog.Int64("taskID", task.ID()),
 				mlog.Int64("collectionID", task.CollectionID()),
@@ -1582,8 +1574,8 @@ func (scheduler *taskScheduler) checkNodeState(task Task) error {
 		if nodeInfo == nil {
 			if entry, ok := scheduler.tasks.Get(task.ID()); ok &&
 				entry.task == task &&
-				entry.stage == taskProcessing &&
-				scheduler.isOfflineMoveSourceReduce(task, action) {
+				scheduler.isOfflineMoveSourceReduceAction(task, action, false) &&
+				scheduler.canPreserveProcessingMove(entry, targetNode, false) {
 				continue
 			}
 			mlog.Warn(task.Context(), "task stale due to node not found", mlog.String("task", task.String()), mlog.Int64("nodeID", targetNode))

@@ -257,6 +257,7 @@ func TestShardLeaderIDConcurrentReadWriteWithRemoveByNode(t *testing.T) {
 		NewSegmentActionWithScope(12, ActionTypeGrow, membershipChannel, segID, querypb.DataScope_Historical, 50),
 		NewSegmentActionWithScope(1, ActionTypeReduce, membershipChannel, segID, querypb.DataScope_Historical, 50),
 	)
+	moveTask.SetShardLeaderID(14)
 	require.NoError(t, scheduler.Add(moveTask))
 	scheduler.tryPromoteAll()
 	require.True(t, scheduler.isCurrent(moveTask, taskProcessing))
@@ -282,4 +283,74 @@ func TestShardLeaderIDConcurrentReadWriteWithRemoveByNode(t *testing.T) {
 
 	require.Equal(t, int64(14), moveTask.ShardLeaderID())
 	require.True(t, scheduler.isCurrent(moveTask, taskProcessing))
+}
+
+func TestProcessingSegmentMoveSurvivesDispatchBeforeDistCleared(t *testing.T) {
+	replica := membershipReplica([]int64{12}, []int64{1}, []int64{14}, nil)
+	scheduler := newChannelMembershipScheduler(t, replica)
+	scheduler.nodeMgr.Stopping(1)
+
+	const segID int64 = 107
+	scheduler.distMgr.ChannelDistManager.Update(14, membershipChannelOn(14, 1))
+	scheduler.distMgr.SegmentDistManager.Update(1, utils.CreateTestSegment(membershipCollectionID, 1, segID, 1, 1, membershipChannel))
+
+	growAction := NewSegmentActionWithScope(12, ActionTypeGrow, membershipChannel, segID, querypb.DataScope_Historical, 50)
+	reduceAction := NewSegmentActionWithScope(1, ActionTypeReduce, membershipChannel, segID, querypb.DataScope_Historical, 50)
+	moveTask := newTestSegmentTask(t, replica, growAction, reduceAction)
+	moveTask.SetPriority(TaskPriorityLow)
+	moveTask.SetShardLeaderID(14)
+
+	require.NoError(t, scheduler.Add(moveTask))
+	scheduler.tryPromoteAll()
+	require.True(t, scheduler.isCurrent(moveTask, taskProcessing))
+
+	// Production crash window: SessionDelEvent removes node 1 from nodeMgr BEFORE
+	// handleNodeDown finishes dh.stop() and clears SegmentDistManager.
+	scheduler.nodeMgr.Remove(1)
+	scheduler.RemoveExecutor(1)
+
+	// Periodic Dispatch(dst) during this window must NOT cancel the in-flight Move.
+	scheduler.Dispatch(12)
+	require.Equal(t, TaskStatusStarted, moveTask.Status())
+	require.NoError(t, moveTask.Context().Err())
+	require.True(t, scheduler.isCurrent(moveTask, taskProcessing))
+
+	// Even if Grow completes before source dist is cleared, Reduce does not advance prematurely
+	// and does not dispatch to the removed executor.
+	growAction.rpcReturned.Store(true)
+	scheduler.distMgr.SegmentDistManager.Update(12, utils.CreateTestSegment(membershipCollectionID, 1, segID, 12, 2, membershipChannel))
+	scheduler.Dispatch(12)
+	require.Equal(t, TaskStatusStarted, moveTask.Status())
+	require.Equal(t, 1, moveTask.Step())
+
+	// Once handleNodeDown clears source dist and runs RemoveByNode, the next Dispatch completes the Move.
+	scheduler.distMgr.SegmentDistManager.Update(1)
+	scheduler.RemoveByNode(1)
+	require.True(t, scheduler.isCurrent(moveTask, taskProcessing))
+	scheduler.Dispatch(12)
+	require.Equal(t, TaskStatusSucceeded, moveTask.Status())
+}
+
+func TestProcessingSegmentMoveCanceledWhenShardLeaderUnset(t *testing.T) {
+	replica := membershipReplica([]int64{12}, []int64{1}, []int64{1}, nil)
+	scheduler := newChannelMembershipScheduler(t, replica)
+	scheduler.nodeMgr.Stopping(1)
+
+	const segID int64 = 108
+	scheduler.distMgr.ChannelDistManager.Update(1, membershipChannelOn(1, 1))
+	scheduler.distMgr.SegmentDistManager.Update(1, utils.CreateTestSegment(membershipCollectionID, 1, segID, 1, 1, membershipChannel))
+
+	// ShardLeaderID remains -1 (executor has not started LoadSegments yet).
+	moveTask := newTestSegmentTask(t, replica,
+		NewSegmentActionWithScope(12, ActionTypeGrow, membershipChannel, segID, querypb.DataScope_Historical, 50),
+		NewSegmentActionWithScope(1, ActionTypeReduce, membershipChannel, segID, querypb.DataScope_Historical, 50),
+	)
+	require.NoError(t, scheduler.Add(moveTask))
+	scheduler.tryPromoteAll()
+	require.True(t, scheduler.isCurrent(moveTask, taskProcessing))
+
+	scheduler.nodeMgr.Remove(1)
+	scheduler.distMgr.SegmentDistManager.Update(1)
+	scheduler.RemoveByNode(1)
+	requireReplicaUpdateTaskRetired(t, scheduler, moveTask)
 }
