@@ -112,7 +112,7 @@ func TestGetRowsStatsMissingPrimaryKey(t *testing.T) {
 	}, nil, nil, taskcommon.Resource{})
 	defer task.Cancel()
 
-	stats, err := GetRowsStats(task, &storage.InsertData{})
+	stats, _, err := GetRowsStats(task, &storage.InsertData{})
 	require.Error(t, err)
 	require.Nil(t, stats)
 }
@@ -139,7 +139,7 @@ func TestSnapshotImportPartitionKeyRoutingBothPhases(t *testing.T) {
 	for i := int64(0); i < 100; i++ {
 		require.NoError(t, rows.Append(map[int64]interface{}{0: i, 1: int64(100), 100: i, 101: i / 3}))
 	}
-	stats, err := GetRowsStats(pre, rows)
+	stats, _, err := GetRowsStats(pre, rows)
 	require.NoError(t, err)
 	hashed, err := collectTaskRows(imp, rows)
 	require.NoError(t, err)
@@ -227,7 +227,7 @@ func TestSnapshotImportPartitionKeyDefaultBothPhases(t *testing.T) {
 					// Import re-reads its input. Do not let PreImport's mutations
 					// accidentally provide the defaults for the second phase.
 					preRows, importRows := newInput(), newInput()
-					stats, err := GetRowsStats(pre, preRows)
+					stats, _, err := GetRowsStats(pre, preRows)
 					require.NoError(t, err)
 					require.NotContains(t, preRows.Data, optionalID, "statistics must not materialize unrelated defaults")
 					if len(partitions) == 1 && source == "absent" {
@@ -283,7 +283,7 @@ func TestGetRowsStatsPartitionKeyDefaultError(t *testing.T) {
 	wantErr := errors.New("cannot create partition key field data")
 	fieldData := mockey.Mock((*storage.FieldDataBuilder).Build).Return(nil, wantErr).Build()
 	defer fieldData.UnPatch()
-	stats, err := GetRowsStats(pre, rows)
+	stats, _, err := GetRowsStats(pre, rows)
 	require.ErrorIs(t, err, wantErr)
 	require.Nil(t, stats)
 }
@@ -441,6 +441,29 @@ func TestHashDeleteData(t *testing.T) {
 	}
 }
 
+func TestGetRowsStatsGeneratedVector(t *testing.T) {
+	schema := hashSchemaWithVector()
+	schema.Fields[2].IsFunctionOutput = true
+	pre := NewPreImportTask(&datapb.PreImportRequest{
+		Schema: schema, PartitionIDs: []int64{10}, Vchannels: []string{"v1"},
+	}, nil, nil, taskcommon.Resource{}).(*PreImportTask)
+	defer pre.cancel()
+	rows := &storage.InsertData{Data: map[int64]storage.FieldData{
+		100: &storage.Int64FieldData{Data: []int64{1, 2}},
+		101: &storage.Int64FieldData{Data: []int64{10, 10}},
+	}}
+	stats, size, err := GetRowsStats(pre, rows)
+	require.NoError(t, err)
+	require.Equal(t, rows.GetMemorySize()+2*32*4, size)
+	require.EqualValues(t, 2*(8+8+32*4), stats["v1"].PartitionDataSize[10])
+
+	rows.Data[102] = &storage.FloatVectorFieldData{Data: make([]float32, 2*32), Dim: 32}
+	supplied, size, err := GetRowsStats(pre, rows)
+	require.NoError(t, err)
+	require.Equal(t, rows.GetMemorySize(), size)
+	require.Equal(t, stats, supplied)
+}
+
 func TestGetRowsStats(t *testing.T) {
 	t.Run("test non-autoID", func(t *testing.T) {
 		schema := &schemapb.CollectionSchema{
@@ -480,7 +503,7 @@ func TestGetRowsStats(t *testing.T) {
 			})
 		}
 
-		got, err := GetRowsStats(mockTask, rows)
+		got, _, err := GetRowsStats(mockTask, rows)
 		assert.NoError(t, err)
 		assert.Equal(t, 2, len(got))
 
@@ -536,7 +559,7 @@ func TestGetRowsStats(t *testing.T) {
 			})
 		}
 
-		got, err := GetRowsStats(mockTask, rows)
+		got, _, err := GetRowsStats(mockTask, rows)
 		assert.NoError(t, err)
 		assert.Equal(t, 2, len(got))
 

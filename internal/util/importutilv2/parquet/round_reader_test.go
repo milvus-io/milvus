@@ -31,6 +31,7 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/util/importutilv2/common"
 )
@@ -129,11 +130,39 @@ func TestRoundReaderCrossesBudgetAndBypassesOversizedGroup(t *testing.T) {
 	require.Empty(t, rr.roundBufs)
 }
 
+func TestRoundReaderUsesSeekEndForFileSize(t *testing.T) {
+	const path = "source.parquet"
+	data := writePlainParquetInt64(t, 32)
+	cm := cmServingBytes(t, path, data)
+	// Like Azure BlobReader before a sequential read, Size reports zero
+	// even though SeekEnd and ReadAt work.
+	base := common.CustomMockReader(bytes.NewReader(data))
+	cm.EXPECT().Reader(mock.Anything, path).Return(base, nil).Once()
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "v", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+	}}
+	r, err := NewReader(t.Context(), cm, schema, path, 1<<20)
+	require.NoError(t, err)
+	defer r.Close()
+	require.Equal(t, []int64{32}, r.roundRows)
+	rows, err := r.Read()
+	require.NoError(t, err)
+	require.Equal(t, 32, rows.GetRowNum())
+	require.Equal(t, int64(0), rows.Data[100].GetRow(31))
+	size, err := r.Size()
+	require.NoError(t, err)
+	require.Equal(t, int64(len(data)), size)
+	cm.AssertNumberOfCalls(t, "ReadAt", 1)
+	cm.AssertNumberOfCalls(t, "Size", 0)
+}
+
 func TestRoundReaderInvalidMetadataFallsBackToBase(t *testing.T) {
 	data := writePlainParquetInt64(t, 32)
 	for _, tc := range []string{"negative", "overflow", "overlap", "past EOF"} {
 		t.Run(tc, func(t *testing.T) {
-			pr, err := file.NewParquetReader(bytes.NewReader(data))
+			var reads atomic.Int64
+			rr := newTestRoundReader(t, &roundCountingReader{Reader: bytes.NewReader(data), reads: &reads})
+			pr, err := file.NewParquetReader(rr)
 			require.NoError(t, err)
 			defer pr.Close()
 			meta := pr.MetaData()
@@ -149,9 +178,7 @@ func TestRoundReaderInvalidMetadataFallsBackToBase(t *testing.T) {
 			case "past EOF":
 				column.TotalCompressedSize = int64(len(data))
 			}
-			var reads atomic.Int64
-			rr := newTestRoundReader(t, &roundCountingReader{Reader: bytes.NewReader(data), reads: &reads})
-			defer rr.Close()
+			reads.Store(0)
 			rr.setParquetReader(pr, int64(len(data)))
 			require.Empty(t, rr.ranges)
 			buf := make([]byte, 4)

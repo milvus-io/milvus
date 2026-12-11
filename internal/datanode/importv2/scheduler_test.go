@@ -249,7 +249,8 @@ func TestSnapshotSharedTaskLifecycle(t *testing.T) {
 			defer memoryPatch.UnPatch()
 			manager := NewTaskManager()
 			task := NewPreImportTask(&datapb.PreImportRequest{
-				TaskID: 1, SnapshotL0Source: &internalpb.SnapshotImportL0Source{},
+				ReadBasisBytes: 64 << 20,
+				TaskID:         1, SnapshotL0Source: &internalpb.SnapshotImportL0Source{},
 			}, manager, nil, taskcommon.Resource{})
 			defer task.Cancel()
 			manager.Add(task)

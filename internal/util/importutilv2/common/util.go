@@ -43,9 +43,9 @@ func CheckArrayCapacity(arrLength int, maxCapacity int64, field *schemapb.FieldS
 	return nil
 }
 
-// functionOutputBytes estimates the columns that will be generated after
+// FunctionOutputBytesPerRow estimates the width of columns generated after
 // decoding. A supplied output already counts towards the decoded batch.
-func functionOutputBytes(schema *schemapb.CollectionSchema, data *storage.InsertData) (int, error) {
+func FunctionOutputBytesPerRow(schema *schemapb.CollectionSchema, data *storage.InsertData) (int, error) {
 	var outputs []*schemapb.FieldSchema
 	for _, field := range schema.GetFields() {
 		if !field.GetIsFunctionOutput() {
@@ -65,7 +65,7 @@ func functionOutputBytes(schema *schemapb.CollectionSchema, data *storage.Insert
 // ReadBatchFull counts decoded columns once, including the output fields
 // generated from this batch. Temporary copies use the task's existing headroom.
 func ReadBatchFull(schema *schemapb.CollectionSchema, data *storage.InsertData, bufferSize int) bool {
-	width, err := functionOutputBytes(schema, data)
+	width, err := FunctionOutputBytesPerRow(schema, data)
 	return err != nil || data.GetMemorySize()+width*data.GetRowNum() >= bufferSize
 }
 

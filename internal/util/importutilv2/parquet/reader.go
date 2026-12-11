@@ -24,7 +24,6 @@ import (
 	"github.com/apache/arrow/go/v17/parquet"
 	"github.com/apache/arrow/go/v17/parquet/file"
 	"github.com/apache/arrow/go/v17/parquet/pqarrow"
-	"go.uber.org/atomic"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -35,13 +34,10 @@ import (
 
 type reader struct {
 	ctx    context.Context
-	cm     storage.ChunkManager
 	schema *schemapb.CollectionSchema
+	r      *file.Reader
 
-	path string
-	r    *file.Reader
-
-	fileSize      *atomic.Int64
+	fileSize      int64
 	bufferSize    int
 	count         int64
 	roundRows     []int64
@@ -149,10 +145,8 @@ func NewReader(ctx context.Context, cm storage.ChunkManager, schema *schemapb.Co
 	}
 	return &reader{
 		ctx:           ctx,
-		cm:            cm,
 		schema:        schema,
-		fileSize:      atomic.NewInt64(0),
-		path:          path,
+		fileSize:      retryableReader.fileSize,
 		r:             r,
 		bufferSize:    bufferSize,
 		count:         count,
@@ -220,15 +214,7 @@ OUTER:
 }
 
 func (r *reader) Size() (int64, error) {
-	if size := r.fileSize.Load(); size != 0 {
-		return size, nil
-	}
-	size, err := r.cm.Size(r.ctx, r.path)
-	if err != nil {
-		return 0, err
-	}
-	r.fileSize.Store(size)
-	return size, nil
+	return r.fileSize, nil
 }
 
 func (r *reader) Close() {

@@ -428,7 +428,7 @@ func (suite *ReaderSuite) TestReadLinesBoundsGeneratedVectors() {
 	cm.EXPECT().Reader(mock.Anything, mock.Anything).Return(importcommon.NewMockReader(`{"pk":1,"text":"a"}
 {"pk":2,"text":"b"}
 {"pk":3,"text":"c"}`), nil)
-	reader, err := NewLinesReader(context.Background(), cm, schema, "vectors.jsonl", 32<<10)
+	reader, err := NewLinesReader(context.Background(), cm, schema, "vectors.jsonl", 10<<10)
 	suite.Require().NoError(err)
 	defer reader.Close()
 	for _, keys := range [][]int64{{1, 2}, {3}} {

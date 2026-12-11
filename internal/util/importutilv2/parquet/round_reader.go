@@ -50,6 +50,7 @@ type roundRangeReaderAt struct {
 	cm   storage.ChunkManager
 	path string
 
+	fileSize        int64
 	effectiveBudget int64
 
 	mu          sync.Mutex
@@ -70,13 +71,9 @@ func (r *roundRangeReaderAt) setParquetReader(pr *file.Reader, budget int64) []i
 	if n == 0 || budget <= 0 {
 		return nil
 	}
-	size, err := r.base.Size()
-	if err != nil || size <= 0 {
-		return nil
-	}
 	ranges := make([]rgByteRange, n)
 	for i := 0; i < n; i++ {
-		s, e, ok := rowGroupByteRange(pr, i, size)
+		s, e, ok := rowGroupByteRange(pr, i, r.fileSize)
 		if !ok || (i > 0 && s < ranges[i-1].end) {
 			// Binary search requires ordered, non-overlapping groups. Fall back to ReadAt.
 			return nil
@@ -125,10 +122,6 @@ func partitionRowGroupsByBudget(ranges []rgByteRange, budget int64) ([]rgRoundBo
 	return bounds, rgRound
 }
 
-func (r *roundRangeReaderAt) Size() (int64, error) {
-	return r.base.Size()
-}
-
 func (r *roundRangeReaderAt) Read(p []byte) (int, error) {
 	n, err := r.ReadAt(p, r.pos)
 	r.pos += int64(n)
@@ -147,6 +140,9 @@ func (r *roundRangeReaderAt) Seek(offset int64, whence int) (int64, error) {
 		if err != nil {
 			return 0, err
 		}
+		// Arrow seeks to the end before reading the footer via ReadAt. Some
+		// object readers only populate Size after a sequential read.
+		r.fileSize = next - offset
 		r.pos = next
 		return next, nil
 	default:

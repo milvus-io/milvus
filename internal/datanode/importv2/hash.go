@@ -25,6 +25,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
+	importcommon "github.com/milvus-io/milvus/internal/util/importutilv2/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -275,7 +276,7 @@ func routingValue(column storage.FieldData, row int) any {
 	return column.GetRow(row)
 }
 
-// PreImport counts only fields present in the source.
+// Skip unpopulated optional columns. GetRowsStats adds generated columns separately.
 func getRowSizeFromInsertData(rows *storage.InsertData, i int) int {
 	size := 0
 	for _, data := range rows.Data {
@@ -286,7 +287,9 @@ func getRowSizeFromInsertData(rows *storage.InsertData, i int) int {
 	return size
 }
 
-func GetRowsStats(task Task, rows *storage.InsertData) (map[string]*datapb.PartitionImportStats, error) {
+// GetRowsStats uses the same decoded columns for segment planning and the
+// task's I/O basis, including function outputs generated during import.
+func GetRowsStats(task Task, rows *storage.InsertData) (map[string]*datapb.PartitionImportStats, int, error) {
 	var (
 		schema       = task.GetSchema()
 		channelNum   = len(task.GetVchannels())
@@ -295,7 +298,11 @@ func GetRowsStats(task Task, rows *storage.InsertData) (map[string]*datapb.Parti
 
 	pkField, err := typeutil.GetPrimaryFieldSchema(schema)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
+	}
+	generated, err := importcommon.FunctionOutputBytesPerRow(schema, rows)
+	if err != nil {
+		return nil, 0, err
 	}
 	partKeyField, _ := typeutil.GetPartitionKeyFieldSchema(schema)
 
@@ -317,7 +324,7 @@ func GetRowsStats(task Task, rows *storage.InsertData) (map[string]*datapb.Parti
 		// single-partition imports and unrelated optional columns stay unchanged.
 		partitionSchema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{partKeyField}}
 		if err := AppendNullableDefaultFieldsData(partitionSchema, rows, rowNum); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	}
 	partColumn := rows.Data[id2]
@@ -331,7 +338,7 @@ func GetRowsStats(task Task, rows *storage.InsertData) (map[string]*datapb.Parti
 		for i := 0; i < rowNum; i++ {
 			p := fn(routingValue(partColumn, i))
 			hashByPartRowsCount[p]++
-			hashByPartDataSize[p] += getRowSizeFromInsertData(rows, i)
+			hashByPartDataSize[p] += getRowSizeFromInsertData(rows, i) + generated
 		}
 		// When autoID is enabled, the generated IDs will be evenly hashed across all channels.
 		// Therefore, here we just assign an average number of rows to each channel.
@@ -348,7 +355,7 @@ func GetRowsStats(task Task, rows *storage.InsertData) (map[string]*datapb.Parti
 		for i := 0; i < rowNum; i++ {
 			p1, p2 := f1(routingValue(pkColumn, i)), f2(routingValue(partColumn, i))
 			hashRowsCount[p1][p2]++
-			hashDataSize[p1][p2] += getRowSizeFromInsertData(rows, i)
+			hashDataSize[p1][p2] += getRowSizeFromInsertData(rows, i) + generated
 		}
 	}
 
@@ -367,7 +374,7 @@ func GetRowsStats(task Task, rows *storage.InsertData) (map[string]*datapb.Parti
 			res[channel].PartitionDataSize[partition] = int64(hashDataSize[i][j])
 		}
 	}
-	return res, nil
+	return res, rows.GetMemorySize() + rowNum*generated, nil
 }
 
 func GetDeleteStats(task Task, delData *storage.DeleteData) (map[string]*datapb.PartitionImportStats, error) {
