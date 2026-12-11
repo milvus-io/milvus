@@ -96,21 +96,31 @@ func TestLegacyShardSearchReduction(t *testing.T) {
 			for i, ids := range [][]int64{{1, 2}, {1, 3}} {
 				data := &schemapb.SearchResultData{NumQueries: 1, TopK: 3, Topks: []int64{2}, Ids: shardTestIDs(ids...), Scores: []float32{1, 0.5}}
 				r := &internalpb.SearchResults{Status: merr.Success(), NumQueries: 1, TopK: 3, MetricType: "IP", ResultData: data, FeatureBits: uint64(1) << uint(i+1), ScannedTotalBytes: 10, IsRecallEvaluation: i == 1, CostAggregation: &internalpb.CostAggregation{ResponseTime: int64(i + 1), TotalRelatedDataSize: 10}}
+				loc := &internalpb.SearchHitLocations{PinToken: []byte{byte(i + 1)}, SegmentIds: []int64{int64(i + 10), int64(i + 10)}, SegmentOffsets: []int64{0, 1}}
+				r.HitLocations = loc
 				if advanced {
+					r.HitLocations = nil
 					r.ResultData = nil
 					r.IsAdvanced = true
 					for j := int64(0); j < 2; j++ {
-						r.SubResults = append(r.SubResults, &internalpb.SubSearchResults{ReqIndex: j, NumQueries: 1, TopK: 3, MetricType: "IP", ResultData: data})
+						r.SubResults = append(r.SubResults, &internalpb.SubSearchResults{HitLocations: loc, ReqIndex: j, NumQueries: 1, TopK: 3, MetricType: "IP", ResultData: data})
 					}
 				}
 				inputs = append(inputs, r)
 			}
 			result, err := reduceLegacyShardSearch(t.Context(), req, inputs)
 			require.NoError(t, err)
+			checkLocations := func(loc *internalpb.SearchHitLocations) {
+				require.NotNil(t, loc)
+				require.Equal(t, []int64{10, 10, 11}, loc.SegmentIds)
+				require.Equal(t, []int64{0, 1, 1}, loc.SegmentOffsets)
+				require.Equal(t, []uint32{0, 0, 1}, loc.PinIndices)
+			}
 			var data []*schemapb.SearchResultData
 			if advanced {
 				require.Len(t, result.SubResults, 2)
 				for i, sub := range result.SubResults {
+					checkLocations(sub.HitLocations)
 					require.EqualValues(t, i, sub.ReqIndex)
 					decoded := &schemapb.SearchResultData{}
 					if sub.ResultData != nil {
@@ -121,6 +131,7 @@ func TestLegacyShardSearchReduction(t *testing.T) {
 					data = append(data, decoded)
 				}
 			} else {
+				checkLocations(result.HitLocations)
 				decoded := result.ResultData
 				if decoded == nil {
 					decoded = &schemapb.SearchResultData{}
