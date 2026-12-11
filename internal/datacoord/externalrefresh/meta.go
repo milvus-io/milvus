@@ -438,11 +438,11 @@ func (m *ExternalCollectionRefreshMeta) transitionFrozenRefresh(jobID int64, to 
 		if terminalRefreshJob(job) || !slices.Contains(from, job.GetFrozenRefreshPhase()) {
 			return true, nil
 		}
-		if to == phaseCommitting || to == phaseAborting {
-			if group, ok := m.collectionJobs.Get(job.GetCollectionId()); ok {
-				if locked := group.decisions[jobID]; locked != phaseNone && locked != to {
-					return true, nil
-				}
+		if group, ok := m.collectionJobs.Get(job.GetCollectionId()); ok {
+			if locked := group.decisions[jobID]; locked != phaseNone && locked != to {
+				return true, nil
+			}
+			if to == phaseCommitting || to == phaseAborting {
 				if group.decisions == nil {
 					group.decisions = make(map[int64]datapb.FrozenRefreshPhase)
 				}
