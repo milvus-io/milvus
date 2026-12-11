@@ -8349,3 +8349,32 @@ func TestNoRawDataFreezePropertyAndGuards(t *testing.T) {
 	require.NoError(t, common.ValidateNoRawDataFieldMutation(unfrozenProps, "caption"))
 	require.ErrorIs(t, common.ValidateNoRawDataFieldMutation(frozenProps, "caption"), merr.ErrParameterInvalid)
 }
+
+func TestFrozenRefreshFallsBackToSchemaAndChecksParquetSpec(t *testing.T) {
+	schema := &schemapb.CollectionSchema{ExternalSource: "s3://old/data", ExternalSpec: `{"format":"parquet"}`, Properties: []*commonpb.KeyValuePair{
+		{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"},
+		{Key: common.ExternalCollectionNoRawDataFrozenKey, Value: "true"},
+	}}
+	for _, tc := range []struct {
+		source, spec string
+		wantErr      bool
+	}{
+		{"", "", false},
+		{schema.ExternalSource, "", false},
+		{"", schema.ExternalSpec, false},
+		{"s3://new/data", `{"format":"milvus-table"}`, true},
+		{"s3://new/data?bad=1", "", true},
+		{"s3://new/data", schema.ExternalSpec, false},
+	} {
+		err := ValidateNoRawDataRefresh(schema, tc.source, tc.spec)
+		if tc.wantErr {
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		} else {
+			require.NoError(t, err)
+		}
+	}
+	emptySchema := &schemapb.CollectionSchema{Properties: schema.Properties}
+	require.ErrorIs(t, ValidateNoRawDataRefresh(emptySchema, "", ""), merr.ErrParameterInvalid)
+	schema.Properties = schema.Properties[:1]
+	require.NoError(t, ValidateNoRawDataRefresh(schema, "", ""))
+}
