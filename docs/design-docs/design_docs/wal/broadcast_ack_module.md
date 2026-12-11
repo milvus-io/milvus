@@ -58,6 +58,10 @@ resource keys still govern broadcast admission and callback scheduling.
 
 ## 4. ACK execution and retry
 
+Preparing a frozen snapshot queues ready ACKs through bounded replay. Activation
+wakes the dispatcher after the writer installs its persistence admission gate.
+Discarding the staged snapshot leaves those messages for replay.
+
 The dispatcher starts each ready RPC in its own goroutine. An in-flight
 attempt and its retries occupy the same lane without using a NodeScheduler
 data worker. A stalled shard therefore leaves capacity for the local work and
@@ -70,8 +74,13 @@ and shutdown context. Coordinator-owned imports and CChannel copies skip it.
 Its presence depends on the historical CommitImport header, independently of
 ACK mode. See [Import commit ownership](#8-import-commit-ownership).
 
-A successful consuming ACK releases the local BARRIER fence, then releases
-the message owner and wakes later tasks. Business copies release their own
+Each attempt enters writer persistence admission before either RPC. Every RPC
+error retries while the attempt context is live. Drain closes admission to new
+attempts and waits for admitted work. If the grace period cancels the attempt,
+even a late successful response leaves the fence and owner for replay.
+
+Before leaving admission, a successful consuming ACK releases the local BARRIER
+fence, releases the message owner and wakes later tasks. Business copies release their own
 VChannel fence, PChannel-level copies release their PChannel fence, and ordinary
 control copies have no flush fence. Cancellation leaves unfinished work for
 replay. An ACK can repeat after a lost response or a crash before checkpoint

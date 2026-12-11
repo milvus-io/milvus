@@ -9,6 +9,7 @@ import (
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/commonpbutil"
@@ -22,6 +23,8 @@ const broadcastAckRetryInterval = 200 * time.Millisecond
 
 type broadcastAckModule struct {
 	runtime    moduleapi.Runtime
+	staging    atomic.Bool
+	admission  atomic.Pointer[replica.PersistenceAdmission]
 	ctx        context.Context
 	cancel     context.CancelFunc
 	retryDelay time.Duration
@@ -99,8 +102,22 @@ func (m *broadcastAckModule) wakeDispatcher() {
 	}
 }
 
+func (m *broadcastAckModule) setStaging(staging bool) {
+	if m.staging.Swap(staging) && !staging {
+		m.wakeDispatcher()
+	}
+}
+
+func (m *broadcastAckModule) setAdmission(admission *replica.PersistenceAdmission) {
+	m.admission.Store(admission)
+}
+
+func (m *broadcastAckModule) beginPersistence(ctx context.Context) (context.Context, func(), bool) {
+	return m.admission.Load().Begin(ctx)
+}
+
 func (m *broadcastAckModule) dispatchReadyTasks() {
-	if m.ctx.Err() != nil {
+	if m.ctx.Err() != nil || m.staging.Load() {
 		return
 	}
 
@@ -182,26 +199,38 @@ type broadcastAckTask struct {
 // execute owns no NodeScheduler slot. The same shard stays queued through retry,
 // while CChannel and other shards can finish the prerequisites this ACK needs.
 func (t *broadcastAckTask) execute(ctx context.Context) {
-	err := retry.Do(ctx, func() error {
-		// Historical business-channel CommitImport owns a pre-ACK RPC.
-		// Retry it in this lane independently of the broadcast ACK mode.
-		if err := ackLegacyCommitImport(ctx, t.owner.Message()); err != nil {
-			return err
+	_ = retry.Handle(ctx, func() (bool, error) {
+		runCtx, done, admitted := t.module.beginPersistence(ctx)
+		if !admitted {
+			return false, context.Canceled
 		}
-		return t.module.ack(ctx, t.owner.Message())
+		defer done()
+
+		// Historical business-channel CommitImport must finish its RPC before ACK.
+		msg := t.owner.Message()
+		err := ackLegacyCommitImport(runCtx, msg)
+		if err == nil {
+			err = t.module.ack(runCtx, msg)
+		}
+		if canceled := runCtx.Err(); canceled != nil {
+			return false, canceled
+		}
+		if err != nil {
+			return true, err
+		}
+
+		// Drain must observe the fence and owner release before this attempt leaves admission.
+		if message.IsAckBarrier(msg) {
+			if t.pchannelWide {
+				t.module.runtime.FlushBarrier.ReleasePChannel(msg.TimeTick())
+			} else if !funcutil.IsControlChannel(t.vchannel) {
+				t.module.runtime.FlushBarrier.Release(t.vchannel, msg.TimeTick())
+			}
+		}
+		t.owner.Release()
+		t.module.finishTask(t)
+		return false, nil
 	}, retry.AttemptAlways(), retry.Sleep(t.module.retryDelay))
-	if err != nil || ctx.Err() != nil {
-		return
-	}
-	if msg := t.owner.Message(); message.IsAckBarrier(msg) {
-		if t.pchannelWide {
-			t.module.runtime.FlushBarrier.ReleasePChannel(msg.TimeTick())
-		} else if !funcutil.IsControlChannel(t.vchannel) {
-			t.module.runtime.FlushBarrier.Release(t.vchannel, msg.TimeTick())
-		}
-	}
-	t.owner.Release()
-	t.module.finishTask(t)
 }
 
 func hasEarlierBroadcastAckConflict(earlier []*broadcastAckTask, task *broadcastAckTask) bool {

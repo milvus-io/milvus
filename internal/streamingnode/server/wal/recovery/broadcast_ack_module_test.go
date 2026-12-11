@@ -2,8 +2,10 @@ package recovery
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bytedance/mockey"
@@ -12,13 +14,16 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/messageack"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
+	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 )
 
 func newBroadcastAckMessageWith(t *testing.T, builder interface {
@@ -209,7 +214,7 @@ func TestBroadcastAckLegacyImport(t *testing.T) {
 			return merr.ErrDataIntegrity
 		}
 		if calls.Add(1) == 1 {
-			return merr.ErrServiceNotReady
+			return retry.Unrecoverable(merr.ErrServiceNotReady)
 		}
 		return nil
 	}).Build()
@@ -292,4 +297,109 @@ func TestPChannelAckOrdersControlAndBusinessLanes(t *testing.T) {
 	require.EqualValues(t, 20, awaitAckEvent(t, events))
 	require.ElementsMatch(t, []uint64{30, 40}, []uint64{awaitAckEvent(t, events), awaitAckEvent(t, events)})
 	require.True(t, barrier.Allows("p_1v0", 30))
+}
+
+func TestBroadcastAckStagedRetryOrder(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		barrier := &moduleapi.FlushBarrier{}
+		m := newBroadcastAckModule(moduleapi.Runtime{FlushBarrier: barrier})
+		defer m.Close()
+		m.setStaging(true)
+		m.retryDelay = time.Millisecond
+		tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
+		calls := make(chan uint64, 8)
+		var attempts int
+		m.ack = func(_ context.Context, msg message.ImmutableMessage) error {
+			calls <- msg.TimeTick()
+			attempts++
+			switch attempts {
+			case 1:
+				return merr.WrapErrParameterInvalidMsg("invalid ACK response")
+			case 2:
+				return retry.Unrecoverable(merr.ErrServiceNotReady)
+			}
+			return nil
+		}
+		barrier.BlockAfter("v1", 10, 10)
+		m.Accept(tracker.Track(ackLaneMessage(t, "v1", 10, message.OptBuildBroadcastAckBarrier())))
+		m.Accept(tracker.Track(ackLaneMessage(t, "v1", 20)))
+		synctest.Wait()
+		require.Empty(t, calls)
+		require.False(t, barrier.Allows("v1", 20))
+		m.setStaging(false)
+		synctest.Wait()
+		require.EqualValues(t, 10, awaitAckEvent(t, calls))
+		require.False(t, barrier.Allows("v1", 20))
+		require.Zero(t, tracker.CompletedPoint().TimeTick)
+		time.Sleep(time.Second)
+		synctest.Wait()
+		require.Equal(t, []uint64{10, 10, 20}, []uint64{awaitAckEvent(t, calls), awaitAckEvent(t, calls), awaitAckEvent(t, calls)})
+		require.Empty(t, calls)
+		require.EqualValues(t, 20, tracker.CompletedPoint().TimeTick)
+		require.True(t, barrier.Allows("v1", 20))
+	})
+}
+
+func TestBroadcastAckPersistenceDrain(t *testing.T) {
+	for _, outcome := range []string{"success", "retry", "forced late success"} {
+		t.Run(outcome, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				gate := replica.NewPersistenceAdmission(t.Context())
+				barrier := &moduleapi.FlushBarrier{}
+				m := newBroadcastAckModule(moduleapi.Runtime{FlushBarrier: barrier})
+				defer m.Close()
+				m.setAdmission(gate)
+				m.retryDelay = time.Millisecond
+				tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
+				calls := make(chan context.Context, 4)
+				reply := make(chan struct{})
+				finish := sync.OnceFunc(func() { close(reply) })
+				defer finish()
+				m.ack = func(ctx context.Context, _ message.ImmutableMessage) error {
+					calls <- ctx
+					<-reply
+					if outcome == "retry" {
+						return merr.ErrServiceNotReady
+					}
+					return nil
+				}
+				barrier.BlockAfter("v1", 10, 10)
+				m.Accept(tracker.Track(ackLaneMessage(t, "v1", 10, message.OptBuildBroadcastAckBarrier())))
+				synctest.Wait()
+				require.Len(t, calls, 1)
+				runCtx := <-calls
+
+				drained := make(chan error, 1)
+				go func() { drained <- gate.Drain(t.Context(), time.Second) }()
+				synctest.Wait()
+				require.Empty(t, drained)
+				if outcome == "forced late success" {
+					time.Sleep(2 * time.Second)
+					synctest.Wait()
+					require.ErrorIs(t, runCtx.Err(), context.Canceled)
+					require.Empty(t, drained)
+				}
+				finish()
+				err := <-drained
+				if outcome == "forced late success" {
+					require.True(t, status.IsHandoffForced(err))
+				} else {
+					require.NoError(t, err)
+				}
+				require.Equal(t, outcome == "success", barrier.Allows("v1", 11))
+				if outcome == "success" {
+					require.EqualValues(t, 10, tracker.CompletedPoint().TimeTick)
+				} else {
+					require.Zero(t, tracker.CompletedPoint().TimeTick)
+				}
+
+				barrier.BlockAfter("v2", 20, 20)
+				m.Accept(tracker.Track(ackLaneMessage(t, "v2", 20, message.OptBuildBroadcastAckBarrier())))
+				time.Sleep(time.Second)
+				synctest.Wait()
+				require.Empty(t, calls)
+				require.False(t, barrier.Allows("v2", 21))
+			})
+		})
+	}
 }

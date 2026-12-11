@@ -82,7 +82,7 @@ func (rs *recoveryStorageImpl) activate(ctx context.Context, recoveryStreamBuild
 	if rs.recoveryComplete != nil {
 		rs.recoveryComplete(snapshot)
 	}
-	rs.taskScheduler.staging.Store(false)
+	rs.setStaging(false)
 	// Register recovered QueryView references before background cleanup can
 	// advance the segment-version floor or reclaim their bootstrap resources.
 	if rs.recoverQueryViews != nil {
@@ -250,14 +250,23 @@ func newRecoveryStorage(channel types.PChannelInfo, cp *utility.WALCheckpoint, o
 		rs.nodeScheduler = nodescheduler.Get()
 	}
 	rs.taskScheduler = newScopedTaskScheduler(rs.nodeScheduler)
-	rs.taskScheduler.admission = rs.persistence
 	rs.flushBarrier = &moduleapi.FlushBarrier{}
 	rs.broadcastAck = newBroadcastAckModule(moduleapi.Runtime{
-		Scheduler:    rs.taskScheduler,
 		Notifier:     rs,
 		FlushBarrier: rs.flushBarrier,
 	})
+	rs.setPersistenceAdmission(rs.persistence)
 	return rs
+}
+
+func (rs *recoveryStorageImpl) setStaging(staging bool) {
+	rs.taskScheduler.staging.Store(staging)
+	rs.broadcastAck.setStaging(staging)
+}
+
+func (rs *recoveryStorageImpl) setPersistenceAdmission(admission *replica.PersistenceAdmission) {
+	rs.taskScheduler.admission = admission
+	rs.broadcastAck.setAdmission(admission)
 }
 
 // recoveryStorageImpl is a component that manages the recovery info for the streaming service.
