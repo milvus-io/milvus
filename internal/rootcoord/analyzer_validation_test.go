@@ -143,7 +143,11 @@ func TestAdmitCollectionAnalyzersSnapshotMultiAnalyzerAdmission(t *testing.T) {
 func TestRebuildSchemaAnalyzersMultiAnalyzerAdmissionForNewStructChild(t *testing.T) {
 	paramtable.Init()
 	sibling := &schemapb.FieldSchema{FieldID: 101, Name: "items[id]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64}
-	child := &schemapb.FieldSchema{FieldID: 102, Name: "items[body]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_VarChar,
+	child := &schemapb.FieldSchema{
+		FieldID:     102,
+		Name:        "items[body]",
+		DataType:    schemapb.DataType_Array,
+		ElementType: schemapb.DataType_VarChar,
 		TypeParams: []*commonpb.KeyValuePair{
 			{Key: common.EnableAnalyzerKey, Value: "true"},
 			{Key: common.ArrayTextMatchKey, Value: "true"},
