@@ -1031,12 +1031,6 @@ message CompactionSegment {
   SegmentManifestDelta manifest_delta = 17;
   // All fields materialized in place. Clear the old size for each ID without a new entry.
   repeated int64 field_logical_size_update_ids = 18;
-  // pk_index_ready is the DataNode -> DataCoord handshake: set once the
-  // PKIndexBuilder has persisted the lookup index artifact for a pk_indexed
-  // output (plan.pk_index_type != UNKNOWN). Only the builder knows whether the
-  // artifact actually landed, so DataCoord trusts this bit for the output's
-  // post-compaction readiness; it is not a mirror of segment index meta.
-  bool pk_index_ready = 21;
 }
 
 message CompactionPlanResult {

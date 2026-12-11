@@ -124,7 +124,10 @@ PK index fact — segment index meta is the ONLY authoritative carrier (R1):
 
 Wire contract (R3 — only irreducible cross-component signals):
   CompactionPlan.build_pk_index     // DataCoord -> DataNode: whether to build the fixed STL_SORT index; false = do not build
-  CompactionSegment.pk_index_ready  // DataNode -> DataCoord handshake: artifact persisted
+  // The DataNode -> DataCoord direction carries no handshake bit: the
+  // pk_indexed fact is the Finished system SegmentIndex row DataCoord itself
+  // registers (R1). The inline-build follow-up adds an artifact-location field
+  // when the build lands (Open question 1).
 
 segmentReadiness.PKLookupReady(segment):  // dispatch shell over the old SortReady
   DataSorted           -> segment.GetIsSorted() || segment.GetIsSortedByNamespace()   // legacy logic, unchanged
@@ -369,13 +372,15 @@ inherits a memory saving that only `data_sorted` had.
 - `pk_indexed` outputs (physically unsorted) → `mergeSplit` (data merged
   without reorder) + **rebuild the PK lookup index** on the merged segment.
   DataNode learns the strategy from the plan-level directive
-  `CompactionPlan.build_pk_index` (it has no catalog access) and reports
-  persistence through the only handshake bit, `CompactionSegment.pk_index_ready`.
+  `CompactionPlan.build_pk_index` (it has no catalog access); the pk_indexed
+  fact is the Finished system SegmentIndex row DataCoord registers (R1), and
+  the inline-build follow-up carries the artifact location back on
+  `CompactionSegment` (Open question 1).
 - **Default** (decision 2026-12-03): new collections resolve to `pk_indexed` —
   `mergeSplit` + rebuild. This branch's dispatch flip ships with the artifact
   build (Open question 1): today `NewPKIndexBuilder` has no wired
-  implementation, so a pk_indexed output would report `pk_index_ready` unset and
-  never satisfy the gate.
+  implementation, so a pk_indexed output would carry no Finished system
+  SegmentIndex row and never satisfy the gate.
 
 Introduce the **`PKIndexBuilder`** abstraction (needed only by `pk_indexed`):
 
