@@ -1611,11 +1611,10 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         const SegmentLoadInfo& segment_load_info,
         const milvus::OpContext* op_ctx,
         const bool enable_async_load,
-        std::vector<ManifestLoadTask> tasks,
-        const DeferredColumnGroups& deferred = {});
+        std::vector<ManifestLoadTask> tasks);
 
     void
-    LoadLazyColumnGroup(
+    AttachLazyColumnGroup(
         const std::shared_ptr<milvus_storage::api::Reader>& reader,
         int64_t index,
         const std::shared_ptr<const std::vector<std::string>>&
@@ -1626,7 +1625,6 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         const SealedFieldLayoutPtr& schema_snapshot,
         bool enable_async_load,
         bool is_replace,
-        milvus::OpContext* op_ctx,
         StagedStateCommitter& committer,
         const std::shared_ptr<ColumnSizeEstimateState>& size_estimate_state,
         const FieldLoadPolicy& policy);
@@ -2209,7 +2207,6 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         milvus::OpContext* op_ctx,
         bool is_replace,
         StagedStateCommitter& committer,
-        const DeferredColumnGroups& deferred = {},
         const ColumnGroupLoadPolicies* policies = nullptr);
 
     // Load external collection column groups from staged segment load info.
