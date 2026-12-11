@@ -128,8 +128,8 @@ rejects incomplete direct input.
   empty array is not a null field. A nested ARRAY outputs element coordinates and is not aggregated
   into parent rows inside the index.
 - The in-memory vector materializer assembles source batches into a complete physical tensor.
-  Logical parent validity and physical vector row numbers are passed separately, and the Builder
-  borrows the materializer-held input during the synchronous build.
+  It transfers an owned dense tensor to the builder and passes logical parent validity and
+  physical vector row counts separately. Sparse rows and side inputs remain borrowed.
 - A disk vector's input generation is separate from the index output staging. Input borrows end
   before the synchronous Build finishes, and output files are retained by the actual backing owner
   of the Artifact/Reader.

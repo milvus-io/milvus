@@ -45,7 +45,7 @@ class InspectMaterializedInput final : public index::IArtifactBuilder<Input> {
         : inspect_(std::move(inspect)) {
     }
     storage::ArtifactPtr
-        Build(const Input& input) &&
+        Build(typename index::BuildArgument<Input>::type input) &&
         override {
         inspect_(input);
         return nullptr;

@@ -57,9 +57,15 @@ class InspectingBuilder
         EXPECT_EQ(header[0], kRows);
         EXPECT_EQ(header[1], kDim);
         std::array<float, kRows * kDim> values{};
-        if (input.tensor) {
-            EXPECT_TRUE(use_memory_);
-            std::memcpy(values.data(), input.tensor, sizeof(values));
+        EXPECT_EQ(input.dataset != nullptr, use_memory_);
+        if (input.dataset) {
+            const auto* data = input.dataset->GetTensor();
+            auto tensor = input.dataset->TakeBuildTensor();
+            EXPECT_EQ(tensor.get(), data);
+            EXPECT_EQ(input.dataset->GetTensor(), nullptr);
+            if (tensor) {
+                std::memcpy(values.data(), tensor.get(), sizeof(values));
+            }
         } else {
             EXPECT_TRUE(input.raw_file_complete);
             file.read(reinterpret_cast<char*>(values.data()), sizeof(values));
