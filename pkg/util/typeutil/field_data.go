@@ -135,6 +135,14 @@ func normalizeFieldDataValidData(fieldData *schemapb.FieldData) {
 			},
 		}
 	}
+	// Same for an all-null BLOB batch sent without its bytes_data payload.
+	if fieldData.Field == nil && fieldData.GetType() == schemapb.DataType_Blob && len(fieldData.GetValidData()) > 0 {
+		fieldData.Field = &schemapb.FieldData_Scalars{
+			Scalars: &schemapb.ScalarField{
+				Data: &schemapb.ScalarField_BytesData{BytesData: &schemapb.BytesArray{}},
+			},
+		}
+	}
 
 	switch fieldData.Field.(type) {
 	case *schemapb.FieldData_Scalars, *schemapb.FieldData_Vectors:

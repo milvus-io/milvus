@@ -7444,7 +7444,7 @@ func TestPartialUpdateRetryPreparationErrorsDoNotAppend(t *testing.T) {
 // Rejected request preparation must not reach the new Strong read or publish DML.
 func TestUpdateTaskPreExecuteStopsRejectedRequestsBeforeWriting(t *testing.T) {
 	metacache.MockWriteSchemaForTest(t)
-	for _, stage := range []string{"valid_data", "collection_info", "text_storage", "field_ops", "partition_info", "primary_key", "pk_parse", "duplicate_pk", "insert", "delete", "implicit_partial"} {
+	for _, stage := range []string{"valid_data", "collection_info", "text_storage", "blob_write", "field_ops", "partition_info", "primary_key", "pk_parse", "duplicate_pk", "insert", "delete", "implicit_partial"} {
 		t.Run(stage, func(t *testing.T) {
 			task := createTestUpdateTask()
 			task.req.PartialUpdate = true
@@ -7466,6 +7466,7 @@ func TestUpdateTaskPreExecuteStopsRejectedRequestsBeforeWriting(t *testing.T) {
 			patch((*metacache.MetaCache).GetCollectionInfo, &collectionInfo{Schema: task.schema}, failure("collection_info"))
 			patch((*metacache.MetaCache).GetCollectionSchema, task.schema, failure("schema"))
 			patch(dql.ValidateTextStorageV3Enabled, failure("text_storage"))
+			patch(dql.ValidateNoBlobField, failure("blob_write"))
 			implicit := stage == "implicit_partial"
 			if implicit {
 				task.req.PartialUpdate = false

@@ -421,6 +421,9 @@ func (t *SearchTask) PreExecute(ctx context.Context) (retErr error) {
 	if err := ValidateTextStorageV3Enabled(t.schema.CollectionSchema); err != nil {
 		return err
 	}
+	if err := ValidateNoBlobField(t.schema.CollectionSchema); err != nil {
+		return err
+	}
 	t.largeTopKEnabled = collectionInfo.QueryMode == common.QueryModeLargeTopK
 	t.partitionKeyIsolation = collectionInfo.PartitionKeyIsolation
 	t.resolvedDBName = collectionInfo.DBName

@@ -237,6 +237,9 @@ func (it *InsertTask) PreExecute(ctx context.Context) error {
 	if err := dql.ValidateTextStorageV3Enabled(it.schema); err != nil {
 		return err
 	}
+	if err := dql.ValidateNoBlobField(it.schema); err != nil {
+		return err
+	}
 
 	primaryFieldSchema, err := typeutil.GetPrimaryFieldSchema(it.schema)
 	if err != nil {

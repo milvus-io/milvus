@@ -101,6 +101,36 @@ func validateTextStorageV3Enabled(schema *schemapb.CollectionSchema) error {
 	return nil
 }
 
+// validateNoBlobField rejects requests on a collection with a BLOB field.
+// Storage and segcore cannot write or load BLOB yet (#53859), so writes,
+// loads, searches, queries and deletes fail here instead of further down.
+func validateNoBlobField(schema *schemapb.CollectionSchema) error {
+	if typeutil.HasBlobField(schema) {
+		return merr.WrapErrParameterInvalidMsg("collection %s has a BLOB field; BLOB is experimental and collections with it cannot be written, loaded, searched, queried or deleted from yet", schema.GetName())
+	}
+	return nil
+}
+
+// rejectBlobFieldOnLoadedCollection rejects adding a BLOB field to a loaded
+// collection, because query nodes cannot load BLOB yet (#53859).
+func rejectBlobFieldOnLoadedCollection(ctx context.Context, metaCache Cache, mc types.MixCoordClient, dbName string, collectionName string, field *schemapb.FieldSchema) error {
+	if !typeutil.IsBlobType(field.GetDataType()) {
+		return nil
+	}
+	collID, err := metaCache.GetCollectionID(ctx, dbName, collectionName)
+	if err != nil {
+		return err
+	}
+	loaded, err := isCollectionLoaded(ctx, mc, collID)
+	if err != nil {
+		return err
+	}
+	if loaded {
+		return merr.WrapErrCollectionLoaded(collectionName, "cannot add BLOB field %s to a loaded collection", field.GetName())
+	}
+	return nil
+}
+
 type CreateCollectionTask struct {
 	baseTask
 	Condition
@@ -627,6 +657,9 @@ func (t *AddCollectionFieldTask) PreExecute(ctx context.Context) error {
 	if err := ValidateField(t.fieldSchema, t.oldSchema); err != nil {
 		return err
 	}
+	if err := rejectBlobFieldOnLoadedCollection(ctx, t.GetMetaCache(), t.mixCoord, t.GetDbName(), t.GetCollectionName(), t.fieldSchema); err != nil {
+		return err
+	}
 	mlog.Info(context.TODO(), "PreExecute addField task done", mlog.Any("field schema", t.fieldSchema))
 	return nil
 }
@@ -1059,7 +1092,7 @@ func (t *AlterCollectionSchemaTask) preExecuteAdd(ctx context.Context) error {
 			if !plan.Field.GetNullable() {
 				return merr.WrapErrParameterInvalidMsg(fmt.Sprintf("added field must be nullable, please check it, field name = %s", plan.Field.GetName()))
 			}
-			return nil
+			return rejectBlobFieldOnLoadedCollection(ctx, t.GetMetaCache(), t.mixCoord, t.GetDbName(), t.GetCollectionName(), plan.Field)
 		}
 	}
 	if plan.HasFunction() {
@@ -3248,6 +3281,9 @@ func (t *LoadCollectionTask) Execute(ctx context.Context) (err error) {
 	if err := validateTextStorageV3Enabled(collSchema.CollectionSchema); err != nil {
 		return err
 	}
+	if err := validateNoBlobField(collSchema.CollectionSchema); err != nil {
+		return err
+	}
 	// prepare load field list
 	loadFields, err := collSchema.GetLoadFieldIDs(t.GetLoadFields(), t.GetSkipLoadDynamicField())
 	if err != nil {
@@ -3514,6 +3550,9 @@ func (t *LoadPartitionsTask) Execute(ctx context.Context) error {
 		return err
 	}
 	if err := validateTextStorageV3Enabled(collSchema.CollectionSchema); err != nil {
+		return err
+	}
+	if err := validateNoBlobField(collSchema.CollectionSchema); err != nil {
 		return err
 	}
 	// prepare load field list
