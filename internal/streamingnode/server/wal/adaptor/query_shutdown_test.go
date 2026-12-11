@@ -159,11 +159,11 @@ func testWALCloseWakesRecoveryWaiters(t *testing.T, replicated bool) {
 
 		entered := make(chan struct{})
 		var enterOnce sync.Once
-		var orig func(*snview.SNQueryViewHandler, context.Context, qviews.ShardID, int32) (*snview.QueryViewLease, error)
-		mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewAtSchema).Origin(&orig).To(
-			func(h *snview.SNQueryViewHandler, ctx context.Context, shardID qviews.ShardID, schema int32) (*snview.QueryViewLease, error) {
+		var orig func(*snview.SNQueryViewHandler, context.Context, qviews.ShardID, *int32, bool) (*snview.QueryViewLease, error)
+		mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForPlanning).Origin(&orig).To(
+			func(h *snview.SNQueryViewHandler, ctx context.Context, shardID qviews.ShardID, schema *int32, bypassHandoff bool) (*snview.QueryViewLease, error) {
 				enterOnce.Do(func() { close(entered) })
-				lease, err := orig(h, ctx, shardID, schema)
+				lease, err := orig(h, ctx, shardID, schema, bypassHandoff)
 				acquireExited.Store(true)
 				return lease, err
 			},
@@ -254,11 +254,11 @@ func TestWALCloseArmsForceCancelBeforeWaitingForShardLocks(t *testing.T) {
 
 		entered := make(chan struct{})
 		var enterOnce sync.Once
-		var orig func(*snview.SNQueryViewHandler, context.Context, qviews.ShardID, int32) (*snview.QueryViewLease, error)
-		mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewAtSchema).Origin(&orig).To(
-			func(h *snview.SNQueryViewHandler, ctx context.Context, shardID qviews.ShardID, schema int32) (*snview.QueryViewLease, error) {
+		var orig func(*snview.SNQueryViewHandler, context.Context, qviews.ShardID, *int32, bool) (*snview.QueryViewLease, error)
+		mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForPlanning).Origin(&orig).To(
+			func(h *snview.SNQueryViewHandler, ctx context.Context, shardID qviews.ShardID, schema *int32, bypassHandoff bool) (*snview.QueryViewLease, error) {
 				enterOnce.Do(func() { close(entered) })
-				return orig(h, ctx, shardID, schema)
+				return orig(h, ctx, shardID, schema, bypassHandoff)
 			},
 		).Build()
 

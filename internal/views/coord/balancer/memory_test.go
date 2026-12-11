@@ -85,7 +85,7 @@ func TestMemoryNativeBuilderMatchesProto(t *testing.T) {
 	// metadata pinned by this planning context.
 	c.PublishDataView(1, cacheData(1, id.VChannel, 999))
 	builder := result.materialize(p, id)
-	expectedData := syntheticDataView(p.ConfigForShard(id), data.DataVersion, shard)
+	expectedData := syntheticDataView(data, shard)
 	expectedData.SchemaVersion = data.SchemaVersion
 	expected := qviews.NewQueryViewAtCoordBuilder(10, expectedData, id.VChannel).SetLoadInfoVersion(7).SetAssignments(builder.Assignments()).SetPreparationPriority(p.preparationPriority(id)).Build()
 	require.True(t, proto.Equal(expected, builder.Build()))
