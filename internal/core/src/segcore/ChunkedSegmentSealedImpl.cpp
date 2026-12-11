@@ -8577,20 +8577,11 @@ ChunkedSegmentSealedImpl::PrepareExternalColumnGroups(
         cg_field_ids.emplace_back(static_cast<int>(i), std::move(field_ids));
     }
 
-    const auto local_formats =
+    diff.column_group_formats =
         ResolveVortexColumnGroupLocalFormats(column_groups, schema_snapshot);
-    size_t task_capacity = 0;
-    for (const auto& [_, field_ids] : cg_field_ids) {
-        task_capacity += field_ids.size();
-    }
-    std::vector<ManifestLoadTask> tasks;
-    tasks.reserve(task_capacity);
-    std::vector<ManifestLoadTask> vortex_tasks;
-    vortex_tasks.reserve(column_groups->size());
-    for (const auto& pair : cg_field_ids) {
-        const auto cg_index = pair.first;
-        const auto& all_fields = pair.second;
-
+    diff.column_groups_to_load.reserve(column_groups->size());
+    diff.column_groups_to_lazyload.reserve(column_groups->size());
+    for (auto& [cg_index, all_fields] : cg_field_ids) {
         std::vector<FieldId> eager_fields;
         std::vector<FieldId> lazy_fields;
 
@@ -8618,29 +8609,6 @@ ChunkedSegmentSealedImpl::PrepareExternalColumnGroups(
             }
         }
 
-        const bool is_vortex_group =
-            local_formats[cg_index] == VortexColumnGroupLocalFormat::Vortex;
-        if (is_vortex_group) {
-            // Vortex resources are owned by the physical column group. Keep
-            // all field proxies on one VortexColumnGroup even when field
-            // warmup policies differ; the aggregated group policy controls
-            // whether its shared cells are warmed.
-            if (!all_fields.empty()) {
-                vortex_tasks.push_back({cg_index,
-                                        all_fields,
-                                        !eager_fields.empty(),
-                                        true,
-                                        {},
-                                        {}});
-            }
-        } else {
-            if (!eager_fields.empty()) {
-                tasks.push_back({cg_index, eager_fields, true, false, {}, {}});
-            }
-            for (const auto& fid : lazy_fields) {
-                tasks.push_back({cg_index, {fid}, false, false, {}, {}});
-            }
-        }
         LOG_INFO(
             "[LoadColumnGroups] segment {} cg {} fields={} eager_fields={} "
             "lazy_fields={}",
@@ -8649,16 +8617,30 @@ ChunkedSegmentSealedImpl::PrepareExternalColumnGroups(
             FormatFieldIds(all_fields),
             FormatFieldIds(eager_fields),
             FormatFieldIds(lazy_fields));
-    }
 
-    diff.column_group_formats = local_formats;
-    for (auto& task : vortex_tasks) {
-        tasks.push_back(std::move(task));
-    }
-    for (auto& task : tasks) {
-        auto& target = task.eager_load ? diff.column_groups_to_load
-                                       : diff.column_groups_to_lazyload;
-        target.emplace_back(task.column_group_index, std::move(task.field_ids));
+        const bool is_vortex_group = diff.column_group_formats[cg_index] ==
+                                     VortexColumnGroupLocalFormat::Vortex;
+        if (is_vortex_group) {
+            // Vortex resources are owned by the physical column group. Keep
+            // all field proxies on one VortexColumnGroup even when field
+            // warmup policies differ; the aggregated group policy controls
+            // whether its shared cells are warmed.
+            if (!all_fields.empty()) {
+                auto& target = eager_fields.empty()
+                                   ? diff.column_groups_to_lazyload
+                                   : diff.column_groups_to_load;
+                target.emplace_back(cg_index, std::move(all_fields));
+            }
+        } else {
+            if (!eager_fields.empty()) {
+                diff.column_groups_to_load.emplace_back(
+                    cg_index, std::move(eager_fields));
+            }
+            for (const auto& fid : lazy_fields) {
+                diff.column_groups_to_lazyload.emplace_back(
+                    cg_index, std::vector<FieldId>{fid});
+            }
+        }
     }
 }
 
