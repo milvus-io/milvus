@@ -4916,7 +4916,7 @@ Without another eligible replica, a refusal is returned to the caller. Tasks lab
 
 	p.QueueWaitSustainWindow = ParamItem{
 		Key:          "queryNode.scheduler.queueWaitSustainWindow",
-		Version:      "2.6.28",
+		Version:      "2.6.29",
 		DefaultValue: "100ms",
 		Doc:          "How long the queue wait must stay above half of a read task's queue wait limit before the task is refused when it is queued. Admission judges by the shortest wait seen over this trailing window and the wait of the task at the head of the queue, so that a short burst that drains quickly does not refuse healthy requests. 0 judges by the wait of the task at the head of the queue alone. It supports duration strings such as 50ms and 100ms. A bare number is interpreted as milliseconds.",
 		Formatter:    formatDurationWithMillisecondFallback,
