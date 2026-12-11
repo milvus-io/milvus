@@ -32,6 +32,7 @@ import (
 	"go.uber.org/atomic"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/time/rate"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -483,6 +484,47 @@ func workerReadContext(ctx context.Context) context.Context {
 	return grpcclient.WithFailFastOnOverload(grpcclient.WithFailFastOnConnectionError(retry.WithMaxAttemptsContext(ctx, 2)))
 }
 
+// shouldProbeWorkerOffline reports whether err is a transport/timeout/missing-node
+// failure that warrants an asynchronous session check for the target worker.
+// Caller cancellation and worker-returned Milvus application errors (such as
+// overload refusals or InputError) mean the worker is alive or the RPC was aborted
+// locally, so they never trigger a session probe.
+func shouldProbeWorkerOffline(ctx context.Context, err error) bool {
+	if err == nil || errors.Is(ctx.Err(), context.Canceled) {
+		return false
+	}
+	return errors.Is(err, grpcclient.ErrConnect) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, merr.ErrNodeNotFound) ||
+		grpcclient.IsConnectionClosingErr(err) ||
+		funcutil.IsGrpcErr(err, codes.Unavailable, codes.DeadlineExceeded)
+}
+
+func (sd *shardDelegator) markNodeOffline(nodeID int64) {
+	sd.distribution.MarkOfflineNode(nodeID)
+}
+
+// handleWorkerReadError marks segments offline immediately on ServerID mismatch,
+// and triggers a non-blocking async session probe on transport/timeout errors so
+// dead workers do not remain cached and serviceable after their etcd lease expires.
+func (sd *shardDelegator) handleWorkerReadError(ctx context.Context, scope querypb.DataScope, targetID int64, err error) {
+	if err == nil || scope != querypb.DataScope_Historical || targetID == paramtable.GetNodeID() {
+		return
+	}
+	if grpcclient.IsServerIDMismatchErr(err) {
+		sd.markNodeOffline(targetID)
+		if notifier, ok := sd.workerManager.(cluster.WorkerOfflineNotifier); ok {
+			notifier.RemoveWorker(targetID)
+		}
+		return
+	}
+	if shouldProbeWorkerOffline(ctx, err) {
+		if notifier, ok := sd.workerManager.(cluster.WorkerOfflineNotifier); ok {
+			notifier.ProbeWorkerOffline(targetID, sd, sd.markNodeOffline)
+		}
+	}
+}
+
 // executeSearchSubTasks is a helper that encapsulates the common pattern of
 // organizeSubTask + executeSubTasks for search operations.
 // Used by both normal search and two-stage search to reduce code duplication.
@@ -519,9 +561,7 @@ func (sd *shardDelegator) executeSearchSubTasks(
 		func(ctx context.Context, req *querypb.SearchRequest, worker cluster.Worker) (*internalpb.SearchResults, error) {
 			ctx = workerReadContext(ctx)
 			resp, err := worker.SearchSegments(ctx, req)
-			if grpcclient.IsServerIDMismatchErr(err) && req.GetScope() == querypb.DataScope_Historical {
-				sd.distribution.MarkOfflineSegments(req.GetReq().GetBase().GetTargetID(), req.GetSegmentIDs())
-			}
+			sd.handleWorkerReadError(ctx, req.GetScope(), req.GetReq().GetBase().GetTargetID(), err)
 			return resp, err
 		}, "Search", log)
 	if err != nil {
@@ -836,9 +876,7 @@ func (sd *shardDelegator) QueryStream(ctx context.Context, req *querypb.QueryReq
 		// ClientBase only retries stream creation; it never replays received data.
 		ctx = workerReadContext(ctx)
 		err := worker.QueryStreamSegments(ctx, req, srv)
-		if grpcclient.IsServerIDMismatchErr(err) && req.GetScope() == querypb.DataScope_Historical {
-			sd.distribution.MarkOfflineSegments(req.GetReq().GetBase().GetTargetID(), req.GetSegmentIDs())
-		}
+		sd.handleWorkerReadError(ctx, req.GetScope(), req.GetReq().GetBase().GetTargetID(), err)
 		return nil, err
 	}, "QueryStream", log)
 	if err != nil {
@@ -936,9 +974,7 @@ func (sd *shardDelegator) Query(ctx context.Context, req *querypb.QueryRequest) 
 	results, err := executeSubTasks(ctx, tasks, NewRowCountBasedEvaluator(sealedRowCount), func(ctx context.Context, req *querypb.QueryRequest, worker cluster.Worker) (*internalpb.RetrieveResults, error) {
 		ctx = workerReadContext(ctx)
 		resp, err := worker.QuerySegments(ctx, req)
-		if grpcclient.IsServerIDMismatchErr(err) && req.GetScope() == querypb.DataScope_Historical {
-			sd.distribution.MarkOfflineSegments(req.GetReq().GetBase().GetTargetID(), req.GetSegmentIDs())
-		}
+		sd.handleWorkerReadError(ctx, req.GetScope(), req.GetReq().GetBase().GetTargetID(), err)
 		return resp, err
 	}, "Query", log)
 	if err != nil {
@@ -1076,6 +1112,9 @@ func organizeSubTask[T any](ctx context.Context,
 					mlog.Int64s("segments", segmentIDs),
 					mlog.Err(err),
 				)
+				if scope == querypb.DataScope_Historical && errors.Is(err, merr.ErrNodeNotFound) {
+					sd.markNodeOffline(workerID)
+				}
 			}
 		}
 

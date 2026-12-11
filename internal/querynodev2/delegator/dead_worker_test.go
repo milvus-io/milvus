@@ -1,0 +1,304 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package delegator
+
+import (
+	"context"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus/internal/querynodev2/cluster"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+)
+
+func TestDistribution_MarkOfflineNode(t *testing.T) {
+	qv := NewChannelQueryView(nil, map[int64]int64{1: 100, 2: 100, 3: 100}, []int64{10}, 100)
+	dist := NewDistribution("ch-1", qv)
+	dist.AddDistributions(
+		SegmentEntry{SegmentID: 1, PartitionID: 10, NodeID: 84, Version: 1},
+		SegmentEntry{SegmentID: 2, PartitionID: 10, NodeID: 84, Version: 1},
+		SegmentEntry{SegmentID: 3, PartitionID: 10, NodeID: 85, Version: 1},
+	)
+	dist.SyncTargetVersion(&querypb.SyncAction{
+		TargetVersion:         100,
+		SealedInTarget:        []int64{1, 2, 3},
+		SealedSegmentRowCount: map[int64]int64{1: 100, 2: 100, 3: 100},
+	}, []int64{10})
+
+	var notified atomic.Int32
+	dist.leaderViewUpdatedCallback = func(string) {
+		notified.Add(1)
+	}
+	require.True(t, dist.Serviceable())
+
+	// Segment 2 moved to replacement node 86 before dead-worker callback runs.
+	dist.AddDistributions(SegmentEntry{SegmentID: 2, PartitionID: 10, NodeID: 86, Version: 2})
+
+	dist.MarkOfflineNode(84)
+
+	assert.False(t, dist.Serviceable())
+	assert.Equal(t, int32(1), notified.Load())
+	assert.True(t, dist.sealedSegments[1].Offline)
+	assert.Equal(t, int64(-1), dist.sealedSegments[1].NodeID)
+	assert.Equal(t, int64(100), dist.sealedSegments[1].TargetVersion)
+	// Moved segment 2 and live node 85 segment 3 stay untouched.
+	assert.False(t, dist.sealedSegments[2].Offline)
+	assert.Equal(t, int64(86), dist.sealedSegments[2].NodeID)
+	assert.False(t, dist.sealedSegments[3].Offline)
+	assert.Equal(t, int64(85), dist.sealedSegments[3].NodeID)
+
+	// Marking a second dead worker while Serviceable is already false must still notify delta tracking.
+	dist.MarkOfflineNode(85)
+	assert.Equal(t, int32(2), notified.Load())
+	assert.True(t, dist.sealedSegments[3].Offline)
+
+	// Reloading segments 1 and 3 on replacement node 86 preserves TargetVersion and restores serviceability.
+	dist.AddDistributions(
+		SegmentEntry{SegmentID: 1, PartitionID: 10, NodeID: 86, Version: 2},
+		SegmentEntry{SegmentID: 3, PartitionID: 10, NodeID: 86, Version: 2},
+	)
+	assert.True(t, dist.Serviceable())
+	assert.Equal(t, int64(100), dist.sealedSegments[1].TargetVersion)
+	sealed, _, _, ver, err := dist.PinReadableSegments(1.0, 10)
+	require.NoError(t, err)
+	defer dist.Unpin(ver)
+	var readableIDs []int64
+	for _, item := range sealed {
+		for _, seg := range item.Segments {
+			readableIDs = append(readableIDs, seg.SegmentID)
+		}
+	}
+	assert.ElementsMatch(t, []int64{1, 2, 3}, readableIDs)
+
+	// MarkOfflineNode is a no-op after Close.
+	dist.Close()
+	dist.MarkOfflineNode(86)
+	assert.False(t, dist.sealedSegments[2].Offline)
+}
+
+func TestHandleWorkerReadError_AsyncProbeEvictsDeadWorker(t *testing.T) {
+	paramtable.Init()
+	paramtable.SetNodeID(75)
+
+	qv := NewChannelQueryView(nil, map[int64]int64{1: 100, 2: 100}, []int64{10}, 100)
+	dist := NewDistribution("ch-dead-worker", qv)
+	dist.AddDistributions(
+		SegmentEntry{SegmentID: 1, PartitionID: 10, NodeID: 84, Version: 1},
+		SegmentEntry{SegmentID: 2, PartitionID: 10, NodeID: 85, Version: 1},
+	)
+	dist.SyncTargetVersion(&querypb.SyncAction{
+		TargetVersion:         100,
+		SealedInTarget:        []int64{1, 2},
+		SealedSegmentRowCount: map[int64]int64{1: 100, 2: 100},
+	}, []int64{10})
+
+	deadW := cluster.NewMockWorker(t)
+	deadW.EXPECT().IsHealthy().Return(true)
+	var deadStopped atomic.Bool
+	deadW.EXPECT().Stop().Run(func() { deadStopped.Store(true) }).Once()
+	deadW.EXPECT().SearchSegments(mock.Anything, mock.Anything).Return(
+		nil,
+		status.Error(codes.Unavailable, "connection reset by peer"),
+	).Once()
+
+	liveW := cluster.NewMockWorker(t)
+	liveW.EXPECT().IsHealthy().Return(true)
+	liveW.EXPECT().SearchSegments(mock.Anything, mock.Anything).Return(
+		&internalpb.SearchResults{Status: merr.Success()},
+		nil,
+	).Maybe()
+
+	probeStarted := make(chan struct{})
+	releaseProbe := make(chan struct{})
+	var probedNode atomic.Int64
+
+	mgr := cluster.NewWorkerManager(
+		func(_ context.Context, nodeID int64) (cluster.Worker, error) {
+			if nodeID == 84 {
+				return deadW, nil
+			}
+			return liveW, nil
+		},
+		cluster.WithLocalNodeID(75),
+		cluster.WithSessionChecker(context.Background(), func(_ context.Context, nodeID int64) (bool, error) {
+			probedNode.Store(nodeID)
+			close(probeStarted)
+			<-releaseProbe
+			return false, nil
+		}, time.Second, time.Second),
+	)
+
+	sd := &shardDelegator{
+		vchannelName:  "ch-dead-worker",
+		distribution:  dist,
+		workerManager: mgr,
+	}
+
+	sealed, growing, sealedRowCount, ver, err := dist.PinReadableSegments(1.0, 10)
+	require.NoError(t, err)
+	defer dist.Unpin(ver)
+
+	req := &querypb.SearchRequest{
+		Req: &internalpb.SearchRequest{
+			Base: &commonpb.MsgBase{},
+		},
+	}
+
+	// Hot path must fail fast without waiting for releaseProbe.
+	_, err = sd.executeSearchSubTasks(context.Background(), req, sealed, growing, sealedRowCount)
+	require.Error(t, err)
+	<-probeStarted
+	assert.Equal(t, int64(84), probedNode.Load())
+
+	close(releaseProbe)
+	require.Eventually(t, func() bool {
+		return deadStopped.Load() && !dist.Serviceable()
+	}, 2*time.Second, 5*time.Millisecond)
+	assert.True(t, dist.sealedSegments[1].Offline)
+	assert.False(t, dist.sealedSegments[2].Offline)
+}
+
+func TestHandleWorkerReadError_SkipsNonTransportErrors(t *testing.T) {
+	paramtable.Init()
+	paramtable.SetNodeID(75)
+
+	var probeCount atomic.Int32
+	mgr := cluster.NewWorkerManager(
+		func(_ context.Context, _ int64) (cluster.Worker, error) { return nil, nil },
+		cluster.WithLocalNodeID(75),
+		cluster.WithSessionChecker(context.Background(), func(_ context.Context, _ int64) (bool, error) {
+			probeCount.Add(1)
+			return false, nil
+		}, time.Millisecond, time.Second),
+	)
+	dist := NewDistribution("ch-skip", NewChannelQueryView(nil, map[int64]int64{1: 100}, []int64{10}, 100))
+	dist.AddDistributions(SegmentEntry{SegmentID: 1, PartitionID: 10, NodeID: 84, Version: 1})
+	sd := &shardDelegator{
+		vchannelName:  "ch-skip",
+		distribution:  dist,
+		workerManager: mgr,
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	sd.handleWorkerReadError(canceledCtx, querypb.DataScope_Historical, 84, context.Canceled)
+	sd.handleWorkerReadError(context.Background(), querypb.DataScope_Historical, 84, merr.ErrServiceTooManyRequests)
+	sd.handleWorkerReadError(context.Background(), querypb.DataScope_Historical, 84, merr.ErrParameterInvalid)
+	sd.handleWorkerReadError(context.Background(), querypb.DataScope_Historical, 84, merr.ErrSegmentNotLoaded)
+	sd.handleWorkerReadError(context.Background(), querypb.DataScope_Streaming, 84, status.Error(codes.Unavailable, "connection refused"))
+	sd.handleWorkerReadError(context.Background(), querypb.DataScope_Historical, 75, status.Error(codes.Unavailable, "connection refused"))
+
+	assert.Equal(t, int32(0), probeCount.Load())
+	assert.False(t, dist.sealedSegments[1].Offline)
+}
+
+func TestHandleWorkerReadError_ServerIDMismatchMarksAllOwnedSegmentsOfflineAndEvictsWorker(t *testing.T) {
+	paramtable.Init()
+	paramtable.SetNodeID(75)
+
+	var deadStopped atomic.Bool
+	deadWorker := cluster.NewMockWorker(t)
+	deadWorker.EXPECT().IsHealthy().Return(true)
+	deadWorker.EXPECT().Stop().Run(func() { deadStopped.Store(true) }).Once()
+
+	mgr := cluster.NewWorkerManager(
+		func(_ context.Context, nodeID int64) (cluster.Worker, error) {
+			if nodeID == 84 {
+				return deadWorker, nil
+			}
+			return nil, merr.WrapErrNodeNotFound(nodeID)
+		},
+		cluster.WithLocalNodeID(75),
+	)
+	_, err := mgr.GetWorker(context.Background(), 84)
+	require.NoError(t, err)
+
+	qv := NewChannelQueryView(nil, map[int64]int64{1: 100, 2: 100, 3: 100}, []int64{10, 20}, 100)
+	dist := NewDistribution("ch-mismatch", qv)
+	dist.AddDistributions(
+		SegmentEntry{SegmentID: 1, PartitionID: 10, NodeID: 84, Version: 1},
+		SegmentEntry{SegmentID: 2, PartitionID: 20, NodeID: 84, Version: 1},
+		SegmentEntry{SegmentID: 3, PartitionID: 10, NodeID: 86, Version: 2},
+	)
+	dist.SyncTargetVersion(&querypb.SyncAction{
+		TargetVersion:         100,
+		SealedInTarget:        []int64{1, 2, 3},
+		SealedSegmentRowCount: map[int64]int64{1: 100, 2: 100, 3: 100},
+	}, []int64{10, 20})
+	require.True(t, dist.Serviceable())
+
+	sd := &shardDelegator{
+		vchannelName:  "ch-mismatch",
+		distribution:  dist,
+		workerManager: mgr,
+	}
+
+	sd.handleWorkerReadError(context.Background(), querypb.DataScope_Historical, 84, merr.WrapErrNodeNotMatch(84, 99))
+
+	assert.True(t, deadStopped.Load())
+	assert.Empty(t, mgr.GetAllWorkers())
+	assert.False(t, dist.Serviceable())
+	assert.True(t, dist.sealedSegments[1].Offline)
+	assert.True(t, dist.sealedSegments[2].Offline)
+	assert.False(t, dist.sealedSegments[3].Offline)
+}
+
+func TestOrganizeSubTask_MarksNodeOfflineOnErrNodeNotFound(t *testing.T) {
+	paramtable.Init()
+	paramtable.SetNodeID(75)
+
+	qv := NewChannelQueryView(nil, map[int64]int64{1: 100}, []int64{10}, 100)
+	dist := NewDistribution("ch-notfound", qv)
+	dist.AddDistributions(SegmentEntry{SegmentID: 1, PartitionID: 10, NodeID: 84, Version: 1})
+	dist.SyncTargetVersion(&querypb.SyncAction{
+		TargetVersion:         100,
+		SealedInTarget:        []int64{1},
+		SealedSegmentRowCount: map[int64]int64{1: 100},
+	}, []int64{10})
+	require.True(t, dist.Serviceable())
+
+	mgr := cluster.NewWorkerManager(func(_ context.Context, nodeID int64) (cluster.Worker, error) {
+		return nil, merr.WrapErrNodeNotFound(nodeID, "querynode session not found")
+	})
+	sd := &shardDelegator{
+		vchannelName:  "ch-notfound",
+		distribution:  dist,
+		workerManager: mgr,
+	}
+
+	sealed, growing, _, ver, err := dist.PinReadableSegments(1.0, 10)
+	require.NoError(t, err)
+	defer dist.Unpin(ver)
+
+	req := &querypb.SearchRequest{Req: &internalpb.SearchRequest{Base: &commonpb.MsgBase{}}}
+	_, err = organizeSubTask(context.Background(), req, sealed, growing, sd, true, sd.modifySearchRequest)
+	require.NoError(t, err)
+	assert.False(t, dist.Serviceable())
+	assert.True(t, dist.sealedSegments[1].Offline)
+}
