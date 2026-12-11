@@ -446,3 +446,32 @@ func TestFrozenRefreshAmbiguousCommitBlocksTimeoutAbort(t *testing.T) {
 	require.Equal(t, indexpb.JobState_JobStateFinished, f.job().GetState())
 	f.checkVisible(10, 30)
 }
+
+func TestFrozenRefreshAmbiguousAbortBlocksWaiting(t *testing.T) {
+	f := newFrozenRefreshFixture(t, []int64{10}, []int64{30})
+	applied, err := f.refreshMeta.BeginFrozenRefreshPrepare(frozenTestJobID)
+	require.NoError(t, err)
+	require.True(t, applied)
+
+	// Simulate an ambiguous etcd timeout on Preparing -> Aborting.
+	saveErr := mockey.Mock((*catalog.Catalog).SaveExternalCollectionRefreshJob).Return(merr.WrapErrServiceUnavailable("etcd timeout")).Build()
+	applied, err = f.refreshMeta.BeginFrozenRefreshAbort(frozenTestJobID, "timeout")
+	saveErr.UnPatch()
+	require.Error(t, err)
+	require.False(t, applied)
+	require.Equal(t, frozenPreparing, f.job().GetFrozenRefreshPhase())
+
+	// Preparing -> Waiting must NOT overturn the locked Aborting decision.
+	applied, err = f.refreshMeta.MarkFrozenRefreshWaiting(frozenTestJobID)
+	require.NoError(t, err)
+	require.False(t, applied)
+	require.Equal(t, frozenPreparing, f.job().GetFrozenRefreshPhase())
+
+	// Retrying Aborting converges cleanly to Failed while keeping baseline intact.
+	applied, err = f.refreshMeta.BeginFrozenRefreshAbort(frozenTestJobID, "timeout")
+	require.NoError(t, err)
+	require.True(t, applied)
+	f.tick()
+	require.Equal(t, indexpb.JobState_JobStateFailed, f.job().GetState())
+	f.checkVisible(10, 20)
+}
