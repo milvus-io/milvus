@@ -191,10 +191,17 @@ func (t *queuedTask) overloaded(now time.Time) bool {
 }
 
 func (t *queuedTask) queueDuration(now time.Time) time.Duration {
-	if !t.valid() || t.enqueueTime.IsZero() {
+	if !t.valid() {
 		return 0
 	}
-	return now.Sub(t.enqueueTime)
+	return queueDurationSince(t.enqueueTime, now)
+}
+
+func queueDurationSince(enqueueTime, now time.Time) time.Duration {
+	if enqueueTime.IsZero() {
+		return 0
+	}
+	return now.Sub(enqueueTime)
 }
 
 func (t *queuedTask) valid() bool {

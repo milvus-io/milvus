@@ -173,17 +173,23 @@ func (s *scheduler) schedule() {
 
 		var execChan chan *queuedTask
 		var execTask *queuedTask
+		var execEnqueueTime time.Time
 		nq := int64(0)
 		now := time.Now()
 		task, nq, execChan = s.setupExecListener(task, now, s.policy, &s.regularCounter, &s.head, s.execChan)
 		if task.valid() {
 			execTask = task
+			execEnqueueTime = task.enqueueTime
 		}
 		var requeryChan chan *queuedTask
 		var requeryNQ int64
+		var requeryEnqueueTime time.Time
 		if s.requeryPool != nil {
 			requeryTask, requeryNQ, requeryChan = s.setupExecListener(requeryTask, now,
 				s.requeryPolicy, &s.requeryCounter, &s.requeryHead, s.requeryExecChan)
+			if requeryTask.valid() {
+				requeryEnqueueTime = requeryTask.enqueueTime
+			}
 		}
 		// Closing admission drains both queues through the same multiplexed
 		// select: a saturated regular pool must not hold up Requery shutdown.
@@ -207,18 +213,20 @@ func (s *scheduler) schedule() {
 			// And consume recv chan as much as possible.
 			s.consumeRecvChan(req, maxReceiveChanBatchConsumeNum, now)
 		case execChan <- execTask:
-			// The select may have blocked for long: take the time again and
-			// record how long the dispatched task waited in the queue.
+			// Task sent, drop ownership before touching anything else: exec()
+			// may now mutate execTask concurrently. Use the enqueueTime
+			// captured before send to record how long it waited in the queue.
+			s.head = nil
 			dispatchNow := time.Now()
-			s.waitWindow.record(dispatchNow, execTask.queueDuration(dispatchNow))
-			// Task sent, drop the ownership of sent task.
+			s.waitWindow.record(dispatchNow, queueDurationSince(execEnqueueTime, dispatchNow))
 			// Update waiting task counter.
 			s.regularCounter.updateWaitingTaskCounter(-1, -nq)
 			// And produce new task into execChan as much as possible.
 			task = s.produceExecChan(dispatchNow, s.policy, &s.regularCounter, &s.head, s.execChan)
 		case requeryChan <- requeryTask:
+			s.requeryHead = nil
 			dispatchNow := time.Now()
-			s.requeryWaitWindow.record(dispatchNow, requeryTask.queueDuration(dispatchNow))
+			s.requeryWaitWindow.record(dispatchNow, queueDurationSince(requeryEnqueueTime, dispatchNow))
 			s.requeryCounter.updateWaitingTaskCounter(-1, -requeryNQ)
 			requeryTask = s.produceExecChan(dispatchNow, s.requeryPolicy, &s.requeryCounter, &s.requeryHead, s.requeryExecChan)
 		}
@@ -315,18 +323,22 @@ func (s *scheduler) produceExecChan(now time.Time, policy schedulePolicy, counte
 	for {
 		var execChan chan *queuedTask
 		var execTask *queuedTask
+		var execEnqueueTime time.Time
 		nq := int64(0)
 		task, nq, execChan = s.setupExecListener(task, now, policy, counter, head, readyChan)
 		if task.valid() {
 			execTask = task
+			execEnqueueTime = task.enqueueTime
 		}
 
 		select {
 		case execChan <- execTask:
-			s.waitWindowForHead(head).record(now, execTask.queueDuration(now))
+			// Task sent, drop ownership before recording: exec() now owns
+			// execTask and may mutate it concurrently.
+			*head = nil
+			s.waitWindowForHead(head).record(now, queueDurationSince(execEnqueueTime, now))
 			// Update waiting task counter.
 			counter.updateWaitingTaskCounter(-1, -nq)
-			// Task sent, drop the ownership of sent task.
 			task = nil
 		default:
 			return task
