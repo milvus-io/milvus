@@ -871,11 +871,11 @@ func FieldDataColumn(fd *schemapb.FieldData, begin, end int) (Column, error) {
 			return col, nil
 		}
 
+		logicalLen, err := vectorRows(fd.GetFieldName(), len(data), dim)
+		if err != nil {
+			return nil, err
+		}
 		if end < 0 {
-			logicalLen, err := vectorRows(fd.GetFieldName(), len(data), dim)
-			if err != nil {
-				return nil, err
-			}
 			begin, end, err = normalizeFieldDataRange(fd.GetFieldName(), begin, end, logicalLen)
 			if err != nil {
 				return nil, err
@@ -930,11 +930,11 @@ func FieldDataColumn(fd *schemapb.FieldData, begin, end int) (Column, error) {
 			return col, nil
 		}
 
+		logicalLen, err := vectorRows(fd.GetFieldName(), len(data), blen)
+		if err != nil {
+			return nil, err
+		}
 		if end < 0 {
-			logicalLen, err := vectorRows(fd.GetFieldName(), len(data), blen)
-			if err != nil {
-				return nil, err
-			}
 			begin, end, err = normalizeFieldDataRange(fd.GetFieldName(), begin, end, logicalLen)
 			if err != nil {
 				return nil, err
@@ -986,11 +986,11 @@ func FieldDataColumn(fd *schemapb.FieldData, begin, end int) (Column, error) {
 			return col, nil
 		}
 
+		logicalLen, err := vectorRows(fd.GetFieldName(), len(data), bytePerRow)
+		if err != nil {
+			return nil, err
+		}
 		if end < 0 {
-			logicalLen, err := vectorRows(fd.GetFieldName(), len(data), bytePerRow)
-			if err != nil {
-				return nil, err
-			}
 			begin, end, err = normalizeFieldDataRange(fd.GetFieldName(), begin, end, logicalLen)
 			if err != nil {
 				return nil, err
@@ -1042,11 +1042,11 @@ func FieldDataColumn(fd *schemapb.FieldData, begin, end int) (Column, error) {
 			return col, nil
 		}
 
+		logicalLen, err := vectorRows(fd.GetFieldName(), len(data), bytePerRow)
+		if err != nil {
+			return nil, err
+		}
 		if end < 0 {
-			logicalLen, err := vectorRows(fd.GetFieldName(), len(data), bytePerRow)
-			if err != nil {
-				return nil, err
-			}
 			begin, end, err = normalizeFieldDataRange(fd.GetFieldName(), begin, end, logicalLen)
 			if err != nil {
 				return nil, err
@@ -1150,11 +1150,11 @@ func FieldDataColumn(fd *schemapb.FieldData, begin, end int) (Column, error) {
 			return col, nil
 		}
 
+		logicalLen, err := vectorRows(fd.GetFieldName(), len(data), dim)
+		if err != nil {
+			return nil, err
+		}
 		if end < 0 {
-			logicalLen, err := vectorRows(fd.GetFieldName(), len(data), dim)
-			if err != nil {
-				return nil, err
-			}
 			begin, end, err = normalizeFieldDataRange(fd.GetFieldName(), begin, end, logicalLen)
 			if err != nil {
 				return nil, err
