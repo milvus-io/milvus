@@ -195,32 +195,23 @@ func inventory(manifestPath string, manifest *C.LoonManifest) (*ManifestFiles, e
 		}
 	}
 	stats := manifest.stats
-	if stats.num_stats > 0 && (stats.stat_files == nil || stats.stat_file_counts == nil) {
+	if stats.num_stats > 0 && (stats.stat_files == nil || stats.stat_file_counts == nil || stats.stat_keys == nil) {
 		return nil, merr.WrapErrDataIntegrityMsg("manifest has missing stats files")
 	}
 	numStats := int(stats.num_stats)
 	counts := unsafe.Slice(stats.stat_file_counts, numStats)
 	hasStatMetadata := numStats > 0 &&
-		stats.stat_keys != nil &&
 		stats.stat_metadata_keys != nil &&
 		stats.stat_metadata_values != nil &&
 		stats.stat_metadata_counts != nil
 	var statKeys []*C.char
-	var statMetaKeys, statMetaValues [][]*C.char
+	var rawMetaKeys, rawMetaValues []**C.char
+	var rawMetaCounts []C.uint32_t
 	if hasStatMetadata {
 		statKeys = unsafe.Slice(stats.stat_keys, numStats)
-		rawMetaKeys := unsafe.Slice(stats.stat_metadata_keys, numStats)
-		rawMetaValues := unsafe.Slice(stats.stat_metadata_values, numStats)
-		rawMetaCounts := unsafe.Slice(stats.stat_metadata_counts, numStats)
-		statMetaKeys = make([][]*C.char, numStats)
-		statMetaValues = make([][]*C.char, numStats)
-		for i := 0; i < numStats; i++ {
-			mCount := int(rawMetaCounts[i])
-			if mCount > 0 && rawMetaKeys[i] != nil && rawMetaValues[i] != nil {
-				statMetaKeys[i] = unsafe.Slice(rawMetaKeys[i], mCount)
-				statMetaValues[i] = unsafe.Slice(rawMetaValues[i], mCount)
-			}
-		}
+		rawMetaKeys = unsafe.Slice(stats.stat_metadata_keys, numStats)
+		rawMetaValues = unsafe.Slice(stats.stat_metadata_values, numStats)
+		rawMetaCounts = unsafe.Slice(stats.stat_metadata_counts, numStats)
 	}
 	for i, paths := range unsafe.Slice(stats.stat_files, numStats) {
 		values, err := manifestFilePaths(paths, int(counts[i]))
@@ -229,15 +220,18 @@ func inventory(manifestPath string, manifest *C.LoonManifest) (*ManifestFiles, e
 		}
 		files.StatsFiles = append(files.StatsFiles, values...)
 		if hasStatMetadata && statKeys[i] != nil && isStatsBinlogKey(C.GoString(statKeys[i])) {
-			mKeys := statMetaKeys[i]
-			mVals := statMetaValues[i]
-			for j := range mKeys {
-				if mKeys[j] != nil && mVals[j] != nil && C.GoString(mKeys[j]) == "memory_size" {
-					if n, parseErr := strconv.ParseInt(C.GoString(mVals[j]), 10, 64); parseErr == nil && n > 0 {
-						if n > math.MaxInt64-files.StatsBlobSize {
-							files.StatsBlobSize = math.MaxInt64
-						} else {
-							files.StatsBlobSize += n
+			mCount := int(rawMetaCounts[i])
+			if mCount > 0 && rawMetaKeys[i] != nil && rawMetaValues[i] != nil {
+				mKeys := unsafe.Slice(rawMetaKeys[i], mCount)
+				mVals := unsafe.Slice(rawMetaValues[i], mCount)
+				for j := range mKeys {
+					if mKeys[j] != nil && mVals[j] != nil && C.GoString(mKeys[j]) == "memory_size" {
+						if n, parseErr := strconv.ParseInt(C.GoString(mVals[j]), 10, 64); parseErr == nil && n > 0 {
+							if n > math.MaxInt64-files.StatsBlobSize {
+								files.StatsBlobSize = math.MaxInt64
+							} else {
+								files.StatsBlobSize += n
+							}
 						}
 					}
 				}

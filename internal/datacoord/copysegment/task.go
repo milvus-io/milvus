@@ -953,7 +953,7 @@ func AssembleCopySegmentRequest(task CopySegmentTask, job CopySegmentJob) (*data
 			sourceSegDesc.GetManifestPath() != "" &&
 			(!snapshotstorage.HasNonEmptySegmentStats(sourceSegDesc.GetStats()) ||
 				(requiresRestoreInsertStats(sourceSegDesc.GetStorageVersion(), sourceSegDesc.GetSegmentLevel(), sourceSegDesc.GetNumOfRows()) &&
-					sourceSegDesc.GetStats().GetInsertBinlogSize() <= 0))
+					isIncompleteInsertStats(sourceSegDesc.GetStats(), sourceSchema)))
 		if recomputeStats {
 			anyRecomputeStats = true
 		}
@@ -1595,22 +1595,29 @@ func applyInstalledV3Stats(
 
 	if preserved != nil {
 		target := preserved
-		if target.GetInsertBinlogSize() <= 0 {
+		if requiresInsert && isIncompleteInsertStats(target, schema) {
 			if workerStats.GetInsertBinlogSize() > 0 {
-				target.InsertBinlogSize = snapshotstorage.CapInsertBinlogSize(target, workerStats.GetInsertBinlogSize())
-				fillMissingInsertMetadata(target, workerStats)
-			} else if requiresInsert {
-				target.InsertBinlogSize = snapshotstorage.CapInsertBinlogSize(target, max(sumFieldBinlogMemorySize(result.GetBinlogs()), estimateRestoreInsertSize(schema, seg.GetNumOfRows())))
+				replaceInsertMetadata(target, workerStats)
+			} else {
+				target.InsertBinlogSize = snapshotstorage.CapInsertBinlogSize(target, max(target.GetInsertBinlogSize(), sumFieldBinlogMemorySize(result.GetBinlogs()), estimateRestoreInsertSize(schema, seg.GetNumOfRows())))
 			}
+		} else if target.GetInsertBinlogSize() <= 0 && workerStats.GetInsertBinlogSize() > 0 {
+			replaceInsertMetadata(target, workerStats)
 		}
 		if target.GetStatsBinlogSize() == 0 && workerStats.GetStatsBinlogSize() > 0 {
 			target.StatsBinlogSize = snapshotstorage.CapSegmentStatsSize(target.GetInsertBinlogSize(), target.GetDeltaBinlogSize(), workerStats.GetStatsBinlogSize())
 		}
+		fillMissingPBStatsBinlogSize(target, result)
 		if len(target.GetFormats()) == 0 && len(workerStats.GetFormats()) > 0 {
 			target.Formats = append([]string(nil), workerStats.GetFormats()...)
 		}
 		if !snapshotstorage.HasDeltaSegmentStats(target) {
-			reconcileDeltaStats(target, workerStats, pbDeltaStats)
+			if snapshotstorage.HasDeltaSegmentStats(workerStats) {
+				reconcileDeltaStats(target, workerStats, nil)
+				fillMissingDeltaTimestamps(target, pbDeltaStats)
+			} else {
+				reconcileDeltaStats(target, workerStats, pbDeltaStats)
+			}
 		}
 		seg.Stats = target
 		return true
@@ -1621,8 +1628,13 @@ func applyInstalledV3Stats(
 		if target.GetInsertBinlogSize() <= 0 && requiresInsert {
 			target.InsertBinlogSize = snapshotstorage.CapInsertBinlogSize(target, max(sumFieldBinlogMemorySize(result.GetBinlogs()), estimateRestoreInsertSize(schema, seg.GetNumOfRows())))
 		}
-		if pbDeltaStats != nil {
+		fillMissingPBStatsBinlogSize(target, result)
+		// Worker stats already deduplicate manifest deltas against disjoint PB
+		// compactTo deltalogs; avoid letting raw PB sums overwrite them.
+		if !snapshotstorage.HasDeltaSegmentStats(target) {
 			reconcileDeltaStats(target, nil, pbDeltaStats)
+		} else {
+			fillMissingDeltaTimestamps(target, pbDeltaStats)
 		}
 		seg.Stats = target
 		return true
@@ -1646,16 +1658,34 @@ func applyInstalledV3Stats(
 	if requiresInsert {
 		target.InsertBinlogSize = snapshotstorage.CapInsertBinlogSize(target, max(sumFieldBinlogMemorySize(result.GetBinlogs()), estimateRestoreInsertSize(schema, seg.GetNumOfRows())))
 	}
-	if len(result.GetStatslogs()) > 0 || len(result.GetBm25Logs()) > 0 {
-		if pbStats := storage.BuildStatsFromFieldBinlogs(nil, result.GetStatslogs(), result.GetBm25Logs(), nil); pbStats.GetStatsBinlogSize() > 0 {
-			target.StatsBinlogSize = snapshotstorage.CapSegmentStatsSize(target.GetInsertBinlogSize(), target.GetDeltaBinlogSize(), pbStats.GetStatsBinlogSize())
-		}
-	}
+	fillMissingPBStatsBinlogSize(target, result)
 	if pbDeltaStats != nil {
 		reconcileDeltaStats(target, nil, pbDeltaStats)
 	}
 	seg.Stats = target
 	return true
+}
+
+func fillMissingDeltaTimestamps(dst, src *datapb.Statistics) {
+	if dst == nil || src == nil {
+		return
+	}
+	if dst.GetDeltaTimestampFrom() == 0 && dst.GetDeltaTimestampTo() == 0 {
+		dst.DeltaTimestampFrom = src.GetDeltaTimestampFrom()
+		dst.DeltaTimestampTo = src.GetDeltaTimestampTo()
+	}
+}
+
+func fillMissingPBStatsBinlogSize(dst *datapb.Statistics, result *datapb.CopySegmentResult) {
+	if dst == nil || dst.GetStatsBinlogSize() > 0 || result == nil {
+		return
+	}
+	if len(result.GetStatslogs()) == 0 && len(result.GetBm25Logs()) == 0 {
+		return
+	}
+	if pbStats := storage.BuildStatsFromFieldBinlogs(nil, result.GetStatslogs(), result.GetBm25Logs(), nil); pbStats.GetStatsBinlogSize() > 0 {
+		dst.StatsBinlogSize = snapshotstorage.CapSegmentStatsSize(dst.GetInsertBinlogSize(), dst.GetDeltaBinlogSize(), pbStats.GetStatsBinlogSize())
+	}
 }
 
 func fullRowFieldBinlogs(binlogs []*datapb.FieldBinlog, numOfRows int64) []*datapb.FieldBinlog {
@@ -1677,36 +1707,40 @@ func fullRowFieldBinlogs(binlogs []*datapb.FieldBinlog, numOfRows int64) []*data
 	return full
 }
 
-func fillMissingInsertMetadata(dst, src *datapb.Statistics) {
+func replaceInsertMetadata(dst, src *datapb.Statistics) {
 	if dst == nil || src == nil {
 		return
 	}
-	if dst.InsertBinlogCount == 0 && src.GetInsertBinlogCount() > 0 {
+	dst.InsertBinlogSize = snapshotstorage.CapInsertBinlogSize(dst, src.GetInsertBinlogSize())
+	if src.GetInsertBinlogCount() > 0 {
 		dst.InsertBinlogCount = src.GetInsertBinlogCount()
 	}
-	if dst.TimestampFrom == 0 && src.GetTimestampFrom() > 0 {
+	if src.GetTimestampFrom() > 0 {
 		dst.TimestampFrom = src.GetTimestampFrom()
 	}
-	if dst.TimestampTo == 0 && src.GetTimestampTo() > 0 {
+	if src.GetTimestampTo() > 0 {
 		dst.TimestampTo = src.GetTimestampTo()
 	}
-	if len(dst.TimestampQuantiles) == 0 && len(src.GetTimestampQuantiles()) > 0 {
+	if len(src.GetTimestampQuantiles()) > 0 {
 		dst.TimestampQuantiles = append([]int64(nil), src.GetTimestampQuantiles()...)
 	}
-	if len(dst.NullCounts) == 0 && len(src.GetNullCounts()) > 0 {
+	if len(src.GetNullCounts()) > 0 {
 		dst.NullCounts = make(map[int64]int64, len(src.GetNullCounts()))
 		for fID, count := range src.GetNullCounts() {
 			dst.NullCounts[fID] = count
 		}
 	}
-	if len(dst.ValidElementCounts) == 0 && len(src.GetValidElementCounts()) > 0 {
+	if len(src.GetValidElementCounts()) > 0 {
 		dst.ValidElementCounts = make(map[int64]int64, len(src.GetValidElementCounts()))
 		for fID, count := range src.GetValidElementCounts() {
 			dst.ValidElementCounts[fID] = count
 		}
 	}
-	if len(dst.GetLoadResource().GetColumnGroups()) == 0 && len(src.GetLoadResource().GetColumnGroups()) > 0 {
+	if len(src.GetLoadResource().GetColumnGroups()) > 0 {
 		dst.LoadResource = proto.Clone(src.GetLoadResource()).(*datapb.LoadResourceStatistics)
+	}
+	if len(src.GetFormats()) > 0 {
+		dst.Formats = append([]string(nil), src.GetFormats()...)
 	}
 }
 
