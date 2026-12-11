@@ -10,6 +10,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/sqscheduler"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
+	"github.com/milvus-io/milvus/internal/views/viewquery/hitpin"
 	worknodehandler "github.com/milvus-io/milvus/internal/views/worknode/handler"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -29,6 +30,14 @@ func (w *walAdaptorImpl) QueryViewHandler() worknodehandler.QueryViewHandler {
 		return w.replicaViews
 	}
 	return w.queryViewHandler
+}
+
+func (w *walAdaptorImpl) SearchHitPins(shard qviews.ShardID) (*hitpin.Store, error) {
+	h, err := w.queryViewTaskHandler(shard)
+	if err != nil {
+		return nil, err
+	}
+	return h.SearchHitPins(shard)
 }
 
 func (w *walAdaptorImpl) Statistics(ctx context.Context, req *viewpb.StatisticsOnViewRequest) (int64, error) {

@@ -96,6 +96,20 @@ func (h *mockSealedSegmentHandle) Release() {
 	h.releaseCount++
 }
 
+func TestQNTransferOnlySearchHitHandles(t *testing.T) {
+	hit := &mockSealedSegmentHandle{id: 7}
+	miss := &mockSealedSegmentHandle{id: 9}
+	tasks := NewQNSearchSegmentTasks([]QNSearchSegmentTask{{Handle: hit}, {Handle: miss}})
+	owned := tasks.TakeHitHandles(map[int64]struct{}{7: {}})
+	require.Len(t, owned, 1)
+	tasks.Release()
+	tasks.Release()
+	require.Zero(t, hit.releaseCount)
+	require.Equal(t, 1, miss.releaseCount)
+	owned[0].Release()
+	require.Equal(t, 1, hit.releaseCount)
+}
+
 func TestQNHandler_AcquireQuerySegmentTasksReleasesViewRefAfterHandles(t *testing.T) {
 	mgr := newMockSegmentManager()
 	handles := []*mockSealedSegmentHandle{{id: 1000, partitionID: 10}}
