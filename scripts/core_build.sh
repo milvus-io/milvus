@@ -231,7 +231,7 @@ case "${USE_SERVER_COVERAGE}" in
   *) echo "ERROR: USE_SERVER_COVERAGE must be ON or OFF" >&2; exit 1 ;;
 esac
 if [[ "${USE_SERVER_COVERAGE}" == "ON" ]]; then
-  if [[ "${USE_TSAN}" == "ON" || "${WITH_GPU}" == "ON" ]]; then
+  if [[ "${USE_TSAN}" == "ON" || "${WITH_GPU}" =~ ^(ON|on|TRUE|True|true|1)$ ]]; then
     echo "ERROR: USE_SERVER_COVERAGE cannot be combined with ThreadSanitizer or GPU builds" >&2
     exit 1
   fi

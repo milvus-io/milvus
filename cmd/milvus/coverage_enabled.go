@@ -26,8 +26,8 @@ import (
 )
 
 func startServerCoverage() {
-	// Invoked from run.execute after CLI flag and role validation, so only an
-	// actual server process owns the coverage output directory.
+	// Invoked from run.executeWithError after CLI flag and role validation, so
+	// only an actual server process owns the coverage output directory.
 	ctx := context.TODO()
 	if err := coverage.Start(ctx); err != nil {
 		mlog.Fatal(ctx, "initialize server coverage", mlog.Err(err))
