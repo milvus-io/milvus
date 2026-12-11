@@ -475,6 +475,7 @@ ChunkedSegmentSealedImpl::StageManifestLoadTasks(
             state = std::make_shared<ColumnSizeEstimateState>();
         }
         task.size_estimate_state = state;
+        // TODO(plan): Capture deferred materialization and its config in Prepare, including external groups.
         task.lazy_materialization =
             deferred.contains(
                 {static_cast<int>(task.column_group_index), task.field_ids}) ||
@@ -2765,6 +2766,7 @@ ChunkedSegmentSealedImpl::LoadLazyColumnGroup(
             ->GetRootPath();
     const auto& mmap_config =
         storage::MmapManager::GetInstance().GetMmapConfig();
+    // TODO(plan): Capture lazy-group mmap population and writeback settings in Prepare.
     ColumnGroupMaterializationParams build_context{
         .segment_id = id_,
         .original_column_group_index = index,
@@ -2987,6 +2989,7 @@ ChunkedSegmentSealedImpl::LoadColumnGroups(
                 eager_fields.push_back(field_id);
                 continue;
             }
+            // TODO(plan): Plan external field warmup and eager/lazy grouping before Execute.
             const auto warmup_str = resolve_field_data_warmup_policy(
                 field_id, segment_load_info, schema_snapshot);
             const auto resolved = getCacheWarmupPolicy(warmup_str,
@@ -3509,6 +3512,7 @@ ChunkedSegmentSealedImpl::load_column_group_data_internal(
     bool is_replace,
     StagedStateCommitter& committer) {
     size_t num_rows = storage::GetNumRowsForLoadInfo(load_info);
+    // TODO(plan): Capture V2 group mmap population and writeback policies before execution.
     ArrowSchemaPtr arrow_schema = schema_snapshot->ConvertToArrowSchema();
     auto& mmap_config = storage::MmapManager::GetInstance().GetMmapConfig();
     auto writeback_mode = CreateMmapChunkWritebackMode(mmap_config);
@@ -3693,6 +3697,7 @@ ChunkedSegmentSealedImpl::load_field_data_internal(
     milvus::OpContext* op_ctx,
     bool is_replace,
     StagedStateCommitter& committer) {
+    // TODO(plan): Capture V1 field mmap population and writeback policies before execution.
     SCOPE_CGO_CALL_METRIC();
 
     auto& mmap_config = storage::MmapManager::GetInstance().GetMmapConfig();
@@ -6241,6 +6246,7 @@ ChunkedSegmentSealedImpl::CreateTextIndexWithSchema(
     build_guard.Register();
 
     const auto& field_meta = schema_snapshot->operator[](field_id);
+    // TODO(plan): Capture text-index mmap mode in the plan instead of reading live defaults.
     auto& cfg = storage::MmapManager::GetInstance().GetMmapConfig();
     const auto [has_mmap_setting, mmap_enabled] =
         schema_snapshot->MmapEnabled(field_id);
@@ -6268,6 +6274,7 @@ ChunkedSegmentSealedImpl::CreateTextIndexWithSchema(
         auto it = target_runtime->fields.find(field_id);
         std::shared_ptr<ChunkStorage> column =
             it != target_runtime->fields.end() ? it->second : nullptr;
+        // TODO(plan): Plan the text-index source (raw column or scalar index) from target capabilities.
         if (column) {
             // Preserve V1's former bulk pin set; grouped Raw and Vortex keep
             // their current-source pins. Neither policy retains old batches.
@@ -6771,6 +6778,7 @@ ChunkedSegmentSealedImpl::BuildTextIndexFromFiles(
                        IndexIdentity::PreBuiltIndex(info_proto->buildid())};
     const auto num_rows = segment_load_info.GetNumOfRows();
     const auto& shard = segment_load_info.GetInsertChannel();
+    // TODO(plan): Capture text-index lazy-slot eligibility and resolved warmup in Prepare.
     const bool lazy =
         SegcoreConfig::default_config().get_lazy_index_slot_enabled() &&
         getCacheWarmupPolicy(info_proto->warmup_policy(),
@@ -8076,6 +8084,7 @@ ChunkedSegmentSealedImpl::BuildInterimIndexes(
                 AssertInfo(it != committer.runtime()->fields.end(),
                            "planned interim index field {} is not loaded",
                            field.get());
+                // TODO(plan): Plan nullable interim eligibility from the chosen column materialization mode.
                 // Nullable interim preparation scans valid rows and opens lazy columns.
                 if (!IsLazyColumn(it->second) ||
                     !(*layout)[field].is_nullable()) {
@@ -8133,6 +8142,7 @@ ChunkedSegmentSealedImpl::generate_interim_index(
     bool is_sparse =
         field_meta.get_data_type() == DataType::VECTOR_SPARSE_U32_F32;
 
+    // TODO(plan): Snapshot interim enablement and mmap policy in Prepare; define config-change semantics.
     bool enable_growing_mmap = storage::MmapManager::GetInstance()
                                    .GetMmapConfig()
                                    .GetEnableGrowingMmap();
@@ -8141,6 +8151,7 @@ ChunkedSegmentSealedImpl::generate_interim_index(
         return segcore_config_.get_enable_interim_segment_index() &&
                !enable_growing_mmap;
     };
+    // TODO(plan): Use trustworthy planned row counts to decide the initial build threshold.
     if (!enable_binlog_index() ||
         num_rows < VecIndexConfig::GetMinBuildRows(segcore_config_)) {
         return false;
@@ -8150,6 +8161,7 @@ ChunkedSegmentSealedImpl::generate_interim_index(
         AssertInfo(
             vec_data != nullptr, "vector field {} not loaded", field_id.get());
         int64_t row_count = num_rows;
+        // TODO(plan): Provide per-field non-null counts in planning metadata to decide interim eligibility.
         if (field_meta.is_nullable()) {
             vec_data->BuildValidRowIds(op_ctx);
             const auto& offset_mapping = vec_data->GetOffsetMapping();
@@ -8166,6 +8178,7 @@ ChunkedSegmentSealedImpl::generate_interim_index(
                                segcore_config_,
                                SegmentType::Sealed,
                                is_sparse));
+        // TODO(plan): Freeze the threshold/config and valid-row decision in the plan once metadata is available.
         if (row_count < field_binlog_config->GetBuildThreshold()) {
             return false;
         }
@@ -8178,6 +8191,7 @@ ChunkedSegmentSealedImpl::generate_interim_index(
         build_config[knowhere::meta::NUM_BUILD_THREAD] = std::to_string(1);
         auto index_metric = field_binlog_config->GetMetricType();
 
+        // TODO(plan): Remove this live-config recheck once the plan owns interim policy snapshots.
         if (enable_binlog_index()) {
             const auto index_version =
                 segcore_config_.get_interim_index_version();
@@ -8386,6 +8400,7 @@ ChunkedSegmentSealedImpl::load_field_data_common(
     // column), then stage it in the same immutable runtime snapshot as the
     // column. Publishing the snapshot makes both visible with one atomic state
     // swap; a cancelled/failed reopen simply discards the staged pair.
+    // TODO(plan): Record geometry-cache creation and its materialization cost in the plan.
     std::shared_ptr<milvus::exec::SimpleGeometryCache> staged_geometry_cache;
     if (!SystemProperty::Instance().IsSystem(field_id) &&
         data_type == DataType::GEOMETRY &&
@@ -8609,6 +8624,7 @@ ChunkedSegmentSealedImpl::BuildStructElementOffsets(
     const std::unordered_set<FieldId>& newly_loaded_fields,
     const std::unordered_set<FieldId>& excluded_fields,
     bool rebuild_all) {
+    // TODO(plan): Plan struct-offset rebuilds and source fields from captured inventory and target metadata.
     std::unordered_map<std::string, std::vector<FieldId>> struct_fields;
     std::unordered_set<std::string> affected_structs;
     for (auto field_id : schema_snapshot->get_field_ids()) {
@@ -8716,6 +8732,7 @@ ChunkedSegmentSealedImpl::StageLoadDiff(
                          committer);
     }
 
+    // TODO(plan): Resolve target index raw-data capabilities in Prepare and finalize raw-field load actions.
     // Index batches have resolved capabilities, including prepared requests.
     std::unordered_set<FieldId> skip_raw_fields;
     if (!diff.binlogs_to_load.empty() || !diff.binlogs_to_replace.empty()) {
@@ -8726,9 +8743,7 @@ ChunkedSegmentSealedImpl::StageLoadDiff(
         const auto& staged = *committer.staged_state();
         skip_raw_fields.reserve(schema_snapshot->get_field_ids().size());
         for (const auto field : schema_snapshot->get_field_ids()) {
-            const bool pending_drop = diff.indexes_to_drop.contains(field) &&
-                                      !diff.indexes_to_load.contains(field) &&
-                                      !diff.indexes_to_replace.contains(field);
+            const bool pending_drop = diff.indexes_to_drop.contains(field);
             const bool has_bm25_index =
                 get_bit_if_present(staged.index_ready_bitset, field) &&
                 schema_snapshot->IsBM25FunctionOutput(field);
@@ -8792,6 +8807,7 @@ ChunkedSegmentSealedImpl::StageLoadDiff(
             auto column_groups_to_replace = diff.column_groups_to_replace;
             auto column_groups_to_lazyreplace =
                 diff.column_groups_to_lazyreplace;
+            // TODO(plan): Plan local formats and whole-Vortex-group projections instead of regrouping at Execute.
             auto local_formats = ResolveVortexColumnGroupLocalFormats(
                 column_groups, schema_snapshot);
             for (const auto& [group, ids] : diff.deferred_column_groups) {
@@ -9056,10 +9072,6 @@ ChunkedSegmentSealedImpl::FinalizeLoadDiff(
     CheckCancellation(op_ctx, id_, "ChunkedSegmentSealedImpl::ApplyLoadDiff()");
     if (!diff.indexes_to_drop.empty()) {
         for (auto field_id : diff.indexes_to_drop) {
-            if (diff.indexes_to_replace.count(field_id) > 0 ||
-                diff.indexes_to_load.count(field_id) > 0) {
-                continue;
-            }
             committer.Commit([&](RuntimeResourceState& runtime,
                                  PublishedSegmentState& staged_state) {
                 DropIndex(
@@ -9069,6 +9081,7 @@ ChunkedSegmentSealedImpl::FinalizeLoadDiff(
         }
     }
 
+    // TODO(plan): Plan retirement of interim indexes bound to replaced columns from captured inventory.
     // A replaced column invalidates a retained interim index, whose
     // translator binds the old column. Retire it here; an interim rebuild
     // planned for the replace group re-registers a fresh index afterwards.
@@ -9130,15 +9143,6 @@ ChunkedSegmentSealedImpl::FinalizeLoadDiff(
     CheckCancellation(op_ctx, id_, "ChunkedSegmentSealedImpl::ApplyLoadDiff()");
     if (!diff.json_stats_to_drop.empty()) {
         for (auto field_id : diff.json_stats_to_drop) {
-            if (diff.json_stats_to_load.count(field_id) > 0 ||
-                diff.json_stats_to_replace.count(field_id) > 0) {
-                LOG_INFO(
-                    "skip drop json key stats because replacement is loaded, "
-                    "segment:{}, field:{}",
-                    id_,
-                    field_id.get());
-                continue;
-            }
             LOG_INFO("drop json key stats, segment:{}, field:{}",
                      id_,
                      field_id.get());
@@ -9173,6 +9177,7 @@ ChunkedSegmentSealedImpl::FinalizeLoadDiff(
     }
     committer.Commit([&](RuntimeResourceState& runtime,
                          PublishedSegmentState& staged_state) {
+        // TODO(plan): Include inventory-only fields and text indexes in planned schema-removal actions.
         // Loaded/default columns may no longer appear in compacted load-info
         // metadata. Reconcile the actual inventory as well as the file diff.
         std::vector<FieldId> excluded;
@@ -9587,6 +9592,7 @@ ChunkedSegmentSealedImpl::fill_empty_field(
         data_type,
         field_id.get(),
         id_);
+    // TODO(plan): Capture default-field mmap and warmup policies during preparation.
     auto [field_has_setting, field_mmap_enabled] =
         schema_snapshot->MmapEnabled(field_id);
     auto is_vector = IsVectorDataType(field_meta.get_data_type());
@@ -9730,6 +9736,7 @@ ChunkedSegmentSealedImpl::FillDefaultValueFields(
                               {},
                               fields_to_fill);
 
+    // TODO(plan): Filter default fills using target readiness and index capabilities before execution.
     std::vector<FieldId> filled_fields;
     for (const auto& field_id : field_ids) {
         if (get_bit_if_present(visible_state.field_data_ready_bitset,
@@ -9783,6 +9790,7 @@ ChunkedSegmentSealedImpl::FillDefaultValueFields(
     StagedStateCommitter& committer) {
     const auto* staged_state = committer.staged_state();
 
+    // TODO(plan): Finalize default-fill actions and mmap/warmup policies in Prepare, including post-index readiness.
     std::vector<std::pair<FieldMeta, std::shared_ptr<ChunkStorage>>>
         fields_to_commit;
     for (const auto& field_id : field_ids) {
@@ -10350,6 +10358,7 @@ ChunkedSegmentSealedImpl::LoadVortexColumnGroup(
             file.Get<uint64_t>(milvus_storage::api::kPropertyFooterSize, 0)});
     }
 
+    // TODO(plan): Capture the resolved Vortex group warmup policy in the plan.
     auto group_cache_warmup_policy =
         getCacheWarmupPolicy(aggregated_warmup_policy,
                              /*is_vector=*/false,
@@ -10466,6 +10475,7 @@ ChunkedSegmentSealedImpl::LoadColumnGroup(
     }
 
     auto field_metas = schema_snapshot->get_field_metas(milvus_field_ids);
+    // TODO(plan): Capture group warmup, mmap and writeback policies in Prepare.
     const auto aggregated_warmup_policy =
         resolve_field_data_group_warmup_policy(
             field_metas, segment_load_info, schema_snapshot);
@@ -10789,6 +10799,7 @@ ChunkedSegmentSealedImpl::LoadBatchIndexes(
                             field_id.get(),
                             load_index_info_ptr->index_files.size());
 
+                        // TODO(plan): Resolve lazy index-slot eligibility in Prepare using captured config and index metadata.
                         if (CanLazyCreateSealedIndexSlot(
                                 *load_index_info_ptr)) {
                             PrepareLazySealedIndexSlot(*load_index_info_ptr);
@@ -10860,6 +10871,7 @@ ChunkedSegmentSealedImpl::LoadBatchFieldData(
                        field_id.get());
         }
 
+        // TODO(plan): Consume planned group raw-data actions and mmap/warmup settings instead of deciding again.
         bool skip_group_raw_data = true;
         bool has_mmap_setting = false;
         bool mmap_enabled = false;

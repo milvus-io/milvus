@@ -579,8 +579,7 @@ TEST_F(SegmentLoadInfoTest,
     ASSERT_TRUE(diff.indexes_to_replace.count(FieldId(101)) > 0);
     ASSERT_EQ(diff.indexes_to_replace[FieldId(101)].size(), 1);
     EXPECT_EQ(diff.indexes_to_replace[FieldId(101)][0].index_id, 2001);
-    EXPECT_EQ(diff.indexes_to_drop.size(), 1);
-    EXPECT_TRUE(diff.indexes_to_drop.count(FieldId(101)) > 0);
+    EXPECT_TRUE(diff.indexes_to_drop.empty());
 }
 
 TEST_F(SegmentLoadInfoTest,
@@ -2335,6 +2334,7 @@ TEST_F(SegmentLoadInfoTest, ComputeDiffJsonStatsNewSameReplaceDropAndSkip) {
     auto new_diff = current_info.ComputeDiff(new_info, LoadFieldsFor(schema_));
     EXPECT_EQ(new_diff.json_stats_to_load.size(), 1);
     EXPECT_TRUE(new_diff.json_stats_to_load.count(FieldId(103)) > 0);
+    EXPECT_TRUE(new_diff.json_stats_to_drop.empty());
 
     (*new_proto.mutable_jsonkeystatslogs())[102].set_version(2);
     SegmentLoadInfo replace_info(new_proto, schema_);
@@ -2342,6 +2342,7 @@ TEST_F(SegmentLoadInfoTest, ComputeDiffJsonStatsNewSameReplaceDropAndSkip) {
         current_info.ComputeDiff(replace_info, LoadFieldsFor(schema_));
     EXPECT_EQ(replace_diff.json_stats_to_replace.size(), 1);
     EXPECT_TRUE(replace_diff.json_stats_to_replace.count(FieldId(102)) > 0);
+    EXPECT_TRUE(replace_diff.json_stats_to_drop.empty());
 
     proto::segcore::SegmentLoadInfo drop_proto;
     drop_proto.set_segmentid(100);
@@ -2484,9 +2485,8 @@ TEST_F(SegmentLoadInfoTest, ComputeDiffIndexReplace) {
 
     // Not in indexes_to_load
     EXPECT_TRUE(diff.indexes_to_load.empty());
-    // Old index should be dropped
-    EXPECT_EQ(diff.indexes_to_drop.size(), 1);
-    EXPECT_TRUE(diff.indexes_to_drop.count(FieldId(101)) > 0);
+    // Replacement retires the old index without a separate field drop.
+    EXPECT_TRUE(diff.indexes_to_drop.empty());
 }
 
 TEST_F(SegmentLoadInfoTest, ComputeDiffIndexReplaceMixed) {
@@ -2561,16 +2561,12 @@ TEST_F(SegmentLoadInfoTest, ComputeDiffIndexReplaceMixed) {
     EXPECT_TRUE(diff.indexes_to_load.count(FieldId(102)) == 0);
     EXPECT_TRUE(diff.indexes_to_replace.count(FieldId(102)) == 0);
 
-    // Old index_id=1001 for field 101 should be dropped
-    EXPECT_EQ(diff.indexes_to_drop.size(), 1);
-    EXPECT_TRUE(diff.indexes_to_drop.count(FieldId(101)) > 0);
+    // Replacement retires the old index without a separate field drop.
+    EXPECT_TRUE(diff.indexes_to_drop.empty());
 }
 
 TEST_F(SegmentLoadInfoTest, ComputeDiffIndexReplaceDropConflict) {
-    // Verify that when a field has both indexes_to_replace and indexes_to_drop,
-    // the drop should be skipped during ApplyLoadDiff to avoid dropping the
-    // just-loaded replacement index. ComputeDiff correctly produces both entries;
-    // ApplyLoadDiff filters the drop.
+    // Planning must exclude the drop of a replacement before Execute runs.
 
     // Current: field 101 has index 1001
     proto::segcore::SegmentLoadInfo current_proto;
@@ -2600,25 +2596,11 @@ TEST_F(SegmentLoadInfoTest, ComputeDiffIndexReplaceDropConflict) {
     SegmentLoadInfo new_info(new_proto, schema_);
     auto diff = current_info.ComputeDiff(new_info, LoadFieldsFor(schema_));
 
-    // ComputeDiff should produce BOTH replace and drop for field 101
     EXPECT_TRUE(diff.indexes_to_replace.count(FieldId(101)) > 0);
-    EXPECT_TRUE(diff.indexes_to_drop.count(FieldId(101)) > 0);
+    EXPECT_TRUE(diff.indexes_to_drop.empty());
 
     // Verify the replacement has the correct new index_id
     EXPECT_EQ(diff.indexes_to_replace[FieldId(101)][0].index_id, 2001);
-
-    // Simulate the ApplyLoadDiff filter: fields with replace should be skipped
-    // in the drop loop
-    std::vector<FieldId> actually_dropped;
-    for (auto field_id : diff.indexes_to_drop) {
-        if (diff.indexes_to_replace.count(field_id) > 0 ||
-            diff.indexes_to_load.count(field_id) > 0) {
-            continue;
-        }
-        actually_dropped.push_back(field_id);
-    }
-    // Field 101 has a replacement, so it should NOT be dropped
-    EXPECT_TRUE(actually_dropped.empty());
 }
 
 TEST_F(SegmentLoadInfoTest, ComputeDiffDropsJsonIndexByNestedPath) {
