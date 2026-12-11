@@ -33,12 +33,9 @@ import (
 	"github.com/milvus-io/milvus/internal/json"
 	"github.com/milvus-io/milvus/internal/mocks/distributed/mock_streaming"
 	"github.com/milvus-io/milvus/internal/mocks/util/mock_segcore"
-	"github.com/milvus-io/milvus/internal/querynodev2/delegator"
-	"github.com/milvus-io/milvus/internal/querynodev2/pipeline"
 	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
-	"github.com/milvus-io/milvus/pkg/v3/mq/msgdispatcher"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
@@ -47,53 +44,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/testutils"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
-	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
-
-func TestGetPipelineJSON(t *testing.T) {
-	paramtable.Init()
-
-	ch := "ch"
-	delegators := typeutil.NewConcurrentMap[string, delegator.ShardDelegator]()
-	d := delegator.NewMockShardDelegator(t)
-	d.EXPECT().GetTSafe().Return(0)
-	delegators.Insert(ch, d)
-	msgDispatcher := msgdispatcher.NewMockClient(t)
-
-	collectionManager := segments.NewMockCollectionManager(t)
-	segmentManager := segments.NewMockSegmentManager(t)
-	collectionManager.EXPECT().Get(mock.Anything).Return(segments.NewTestCollection(1, querypb.LoadType_UnKnownType, &schemapb.CollectionSchema{}))
-	manager := &segments.Manager{
-		Collection: collectionManager,
-		Segment:    segmentManager,
-	}
-
-	pipelineManager := pipeline.NewManager(manager, msgDispatcher, delegators)
-
-	_, err := pipelineManager.Add(1, ch)
-	assert.NoError(t, err)
-	assert.Equal(t, 1, pipelineManager.Num())
-
-	stats := pipelineManager.GetChannelStats(0)
-	expectedStats := []*metricsinfo.Channel{
-		{
-			Name:           ch,
-			WatchState:     "Healthy",
-			LatestTimeTick: tsoutil.PhysicalTimeFormat(0),
-			NodeID:         paramtable.GetNodeID(),
-			CollectionID:   1,
-		},
-	}
-	assert.Equal(t, expectedStats, stats)
-
-	JSONStr := getChannelJSON(&QueryNode{pipelineManager: pipelineManager}, 0)
-	assert.NotEmpty(t, JSONStr)
-
-	var actualStats []*metricsinfo.Channel
-	err = json.Unmarshal([]byte(JSONStr), &actualStats)
-	assert.NoError(t, err)
-	assert.Equal(t, expectedStats, actualStats)
-}
 
 func TestGetSegmentJSON(t *testing.T) {
 	segment := segments.NewMockSegment(t)
@@ -263,12 +214,9 @@ func newEntityMetricsTestNode(t *testing.T, afterSealedScan func()) *QueryNode {
 		Collection: collectionManager,
 		Segment:    segmentManager,
 	}
-	delegators := typeutil.NewConcurrentMap[string, delegator.ShardDelegator]()
 	return &QueryNode{
-		manager:         manager,
-		pipelineManager: pipeline.NewManager(manager, nil, delegators),
-		delegators:      delegators,
-		serverID:        7,
+		manager:  manager,
+		serverID: 7,
 	}
 }
 
@@ -388,12 +336,9 @@ func TestGetQuotaMetricsReportsQueryViewCollections(t *testing.T) {
 		Collection: collectionManager,
 		Segment:    segmentManager,
 	}
-	delegators := typeutil.NewConcurrentMap[string, delegator.ShardDelegator]()
 	node := &QueryNode{
-		manager:         manager,
-		pipelineManager: pipeline.NewManager(manager, nil, delegators),
-		delegators:      delegators,
-		serverID:        7,
+		manager:  manager,
+		serverID: 7,
 	}
 
 	wal := mock_streaming.NewMockWALAccesser(t)

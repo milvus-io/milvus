@@ -31,10 +31,8 @@ import (
 )
 
 var (
-	_                           HandlerClient = (*handlerClientImpl)(nil)
-	ErrClientClosed                           = errors.New("handler client is closed")
-	ErrClientAssignmentNotReady               = errors.New("handler client assignment not ready")
-	ErrReadOnlyWAL                            = errors.New("wal is read only")
+	_               HandlerClient = (*handlerClientImpl)(nil)
+	ErrClientClosed               = errors.New("handler client is closed")
 )
 
 type (
@@ -84,10 +82,6 @@ type HandlerClient interface {
 
 	// ValidateAnalyzer prepares file resources and validates configs without a collection.
 	ValidateAnalyzer(context.Context, *streamingpb.StreamingNodeValidateAnalyzerRequest) (*streamingpb.StreamingNodeValidateAnalyzerResponse, error)
-
-	// GetLatestMVCCTimestampIfLocal gets the latest mvcc timestamp of the vchannel.
-	// If the wal is located at remote, it will return 0, error.
-	GetLatestMVCCTimestampIfLocal(ctx context.Context, vchannel string) (uint64, error)
 
 	// GetReplicateCheckpoint returns the WAL checkpoint that will be used to create scanner.
 	GetReplicateCheckpoint(ctx context.Context, channelName string) (*wal.ReplicateCheckpoint, error)

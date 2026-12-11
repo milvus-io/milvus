@@ -23,9 +23,7 @@ its own package without dragging every task implementation along.
 1. **`Task`** — the contract every proxy task implements (lifecycle:
    `PreExecute`/`Execute`/`PostExecute`, timing bookkeeping, `GetMetaCache`,
    `WaitToFinish`/`Notify`).
-2. **`DMLTask`** — the `Task` variant for insert/delete/upsert tasks, which
-   resolve their physical channels (`SetChannels`/`GetChannels`) before
-   enqueueing.
+2. **`DMLTask`** names the task contract for the DML queue.
 3. **`BaseTask`** — embedded by concrete tasks to provide the shared meta-cache
    accessor and queue/execute timing fields.
 4. **`Condition` / `TaskCondition`** — the notification primitive tasks embed to
@@ -78,11 +76,7 @@ type Task interface {
     GetDurationInExecuting() time.Duration
 }
 
-type DMLTask interface {
-    Task
-    SetChannels() error
-    GetChannels() []PChan
-}
+type DMLTask = Task
 
 type TsoAllocator interface {
     AllocOne(ctx context.Context) (Timestamp, error)

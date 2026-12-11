@@ -96,13 +96,8 @@ func (bt *BaseTask) GetDurationInExecuting() time.Duration {
 	return time.Since(bt.executingTime)
 }
 
-// DMLTask is the interface implemented by DML tasks (insert/delete/upsert)
-// whose physical channels are resolved before enqueueing.
-type DMLTask interface {
-	Task
-	SetChannels() error
-	GetChannels() []PChan
-}
+// DMLTask is a task scheduled on the DML queue.
+type DMLTask = Task
 
 // BaseInsertTask is an alias of msgstream.InsertMsg.
 type BaseInsertTask = msgstream.InsertMsg

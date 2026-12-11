@@ -5,13 +5,10 @@ import (
 	"fmt"
 	"strconv"
 
-	"github.com/cockroachdb/errors"
 	"go.opentelemetry.io/otel"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
-	"github.com/milvus-io/milvus/internal/proxy/shardclient"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
@@ -57,9 +54,6 @@ type GetStatisticsTask struct {
 	// if query from shard
 	*internalpb.GetStatisticsRequest
 	resultBuf *typeutil.ConcurrentSet[*internalpb.GetStatisticsResponse]
-
-	shardclientMgr shardclient.ShardClientMgr
-	lb             shardclient.LBPolicy
 }
 
 // NewGetStatisticsTask constructs a statistics task. Host-node dependencies are
@@ -73,8 +67,6 @@ func NewGetStatisticsTask(ctx context.Context, node taskmodel.TaskNode, request 
 		ctx:             ctx,
 		tr:              tr,
 		mixc:            node.MixCoord(),
-		lb:              node.LBPolicy(),
-		shardclientMgr:  node.ShardMgr(),
 	}
 }
 
@@ -280,71 +272,20 @@ func (g *GetStatisticsTask) getStatisticsFromDataCoord(ctx context.Context) erro
 }
 
 func (g *GetStatisticsTask) getStatisticsFromQueryNode(ctx context.Context) error {
+	if g.viewQueryClient == nil {
+		return merr.WrapErrServiceInternalMsg("view query client is not initialized")
+	}
 	g.PartitionIDs = g.loadedPartitionIDs
 	if g.resultBuf == nil {
 		g.resultBuf = typeutil.NewConcurrentSet[*internalpb.GetStatisticsResponse]()
 	}
-	if g.viewQueryClient != nil {
-		rows, err := g.viewQueryClient.Legacy().Statistics(ctx, g.CollectionID, &viewpb.StatisticsRequest{
-			PartitionIds: g.loadedPartitionIDs,
-		}, g.GuaranteeTimestamp)
-		if err != nil {
-			return err
-		}
-		g.resultBuf.Insert(&internalpb.GetStatisticsResponse{Status: merr.Success(), Stats: []*commonpb.KeyValuePair{{Key: "row_count", Value: strconv.FormatInt(rows, 10)}}})
-		return nil
-	}
-	err := g.lb.Execute(ctx, shardclient.CollectionWorkLoad{
-		Db:             g.request.GetDbName(),
-		CollectionID:   g.CollectionID,
-		CollectionName: g.collectionName,
-		Nq:             1,
-		Exec:           g.getStatisticsShard,
-		ReadOnly:       true,
-	})
+	rows, err := g.viewQueryClient.Legacy().Statistics(ctx, g.CollectionID, &viewpb.StatisticsRequest{
+		PartitionIds: g.loadedPartitionIDs,
+	}, g.GuaranteeTimestamp)
 	if err != nil {
-		return errors.Wrap(err, "failed to statistic")
-	}
-
-	return nil
-}
-
-func (g *GetStatisticsTask) getStatisticsShard(ctx context.Context, nodeID int64, qn types.QueryNodeClient, channel string) error {
-	nodeReq := proto.Clone(g.GetStatisticsRequest).(*internalpb.GetStatisticsRequest)
-	nodeReq.Base.TargetID = nodeID
-	req := &querypb.GetStatisticsRequest{
-		Req:         nodeReq,
-		DmlChannels: []string{channel},
-		Scope:       querypb.DataScope_All,
-	}
-	result, err := qn.GetStatistics(ctx, req)
-	if err != nil {
-		mlog.Warn(ctx, "QueryNode statistic return error",
-			mlog.Int64("nodeID", nodeID),
-			mlog.String("channel", channel),
-			mlog.Err(err))
-		g.shardclientMgr.InvalidateShardLeaderCache([]int64{g.CollectionID})
 		return err
 	}
-	if result.GetStatus().GetErrorCode() == commonpb.ErrorCode_NotShardLeader {
-		mlog.Warn(ctx, "QueryNode is not shardLeader",
-			mlog.Int64("nodeID", nodeID),
-			mlog.String("channel", channel))
-		g.shardclientMgr.InvalidateShardLeaderCache([]int64{g.CollectionID})
-		return merr.Error(result.GetStatus())
-	}
-	if result.GetStatus().GetErrorCode() != commonpb.ErrorCode_Success {
-		mlog.Warn(ctx, "QueryNode statistic result error",
-			mlog.Int64("nodeID", nodeID),
-			mlog.String("reason", result.GetStatus().GetReason()))
-		statusErr := merr.Error(result.GetStatus())
-		if errors.Is(statusErr, merr.ErrCollectionNotLoaded) {
-			g.shardclientMgr.InvalidateShardLeaderCache([]int64{g.CollectionID})
-		}
-		return errors.Wrapf(statusErr, "fail to get statistic on QueryNode ID=%d", nodeID)
-	}
-	g.resultBuf.Insert(result)
-
+	g.resultBuf.Insert(&internalpb.GetStatisticsResponse{Status: merr.Success(), Stats: []*commonpb.KeyValuePair{{Key: "row_count", Value: strconv.FormatInt(rows, 10)}}})
 	return nil
 }
 

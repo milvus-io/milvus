@@ -348,6 +348,7 @@ func (s *Server) initMeta() error {
 	// QueryView load intent is recovered by initQViewsRuntime's versioned catalog.
 	// Legacy load metadata is independent and is not used by this runtime.
 	// TODO: integrate legacy migration and crash recovery in a separate change.
+	// TODO(3.0->3.1 upgrade): clean up legacy etcd keys under prefix "queryCoord-Collection-Target".
 	metrics.QueryCoordNumCollections.WithLabelValues().Set(0)
 	metrics.QueryCoordNumPartitions.WithLabelValues().Set(0)
 

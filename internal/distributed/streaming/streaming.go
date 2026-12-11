@@ -222,10 +222,6 @@ type WALAccesser interface {
 }
 
 type Local interface {
-	// GetLatestMVCCTimestampIfLocal gets the latest mvcc timestamp of the vchannel.
-	// If the wal is located at remote, it will return 0, error.
-	GetLatestMVCCTimestampIfLocal(ctx context.Context, vchannel string) (uint64, error)
-
 	// GetMetricsIfLocal gets the metrics of the local wal.
 	// It will only return the metrics of the local wal but not the remote wal.
 	GetMetricsIfLocal(ctx context.Context) (*types.StreamingNodeMetrics, error)

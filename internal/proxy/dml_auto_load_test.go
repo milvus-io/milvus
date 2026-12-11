@@ -104,7 +104,6 @@ func newDMLAutoLoadEnv(t *testing.T, phase string, autoID bool) *dmlAutoLoadEnv 
 	cache.EXPECT().GetPartitionID(mock.Anything, "db", "collection", "_default").Return(int64(11), nil).Maybe()
 	chMgr := channelmgr.NewMockChannelsMgr(t)
 	chMgr.EXPECT().GetVChannels(int64(100)).Return([]string{"v0"}, nil).Maybe()
-	chMgr.EXPECT().GetChannels(int64(100)).Return([]string{"p0"}, nil).Maybe()
 	node.chMgr = chMgr
 
 	node.rowIDAllocator = &allocator.IDAllocator{}
@@ -336,7 +335,6 @@ func addReadyDMLCollection(t *testing.T, env *dmlAutoLoadEnv) {
 	cache.EXPECT().GetPartitionID(mock.Anything, "db", "ready", "_default").Return(int64(21), nil).Maybe()
 	chMgr := env.node.chMgr.(*channelmgr.MockChannelsMgr)
 	chMgr.EXPECT().GetVChannels(int64(200)).Return([]string{"v1"}, nil).Maybe()
-	chMgr.EXPECT().GetChannels(int64(200)).Return([]string{"p1"}, nil).Maybe()
 }
 
 func startDMLUpsert(ctx context.Context, env *dmlAutoLoadEnv, collection string, partial bool) <-chan *commonpb.Status {

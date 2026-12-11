@@ -1642,16 +1642,6 @@ func TestMetaCache_GetPartitionError(t *testing.T) {
 	assert.Equal(t, id, typeutil.UniqueID(0))
 }
 
-func TestMetaCache_GetShard(t *testing.T) {
-	t.Skip("GetShard has been moved to ShardClientMgr in shardclient package")
-	// Test body removed - functionality moved to shardclient package
-}
-
-func TestMetaCache_ClearShards(t *testing.T) {
-	t.Skip("DeprecateShardCache has been moved to ShardClientMgr in shardclient package")
-	// Test body removed - functionality moved to shardclient package
-}
-
 func TestMetaCache_PolicyInfo(t *testing.T) {
 	metacache.MockPublishedSchemaForTest(t)
 	client := &MockMixCoordClientInterface{}
@@ -1815,11 +1805,6 @@ func TestMetaCache_RemoveCollection(t *testing.T) {
 	assert.NoError(t, err)
 	// no collectionInfo of collection1, should access RootCoord
 	assert.Equal(t, rootCoord.GetAccessCount(), 4)
-}
-
-func TestGlobalMetaCache_ShuffleShardLeaders(t *testing.T) {
-	t.Skip("shardLeaders and nodeInfo have been moved to shardclient package")
-	// Test body removed - functionality moved to shardclient package
 }
 
 func TestMetaCache_Database(t *testing.T) {
@@ -2062,11 +2047,6 @@ func TestMetaCache_AllocID(t *testing.T) {
 		assert.Error(t, err)
 		assert.Equal(t, id, int64(0))
 	})
-}
-
-func TestMetaCache_InvalidateShardLeaderCache(t *testing.T) {
-	t.Skip("GetShard and InvalidateShardLeaderCache have been moved to ShardClientMgr in shardclient package")
-	// Test body removed - functionality moved to shardclient package
 }
 
 func TestSchemaInfo_GetLoadFieldIDs(t *testing.T) {
@@ -2488,11 +2468,6 @@ func TestMetaCache_FillInvalidateOrdering(t *testing.T) {
 	assert.Nil(t, cachedEntryLocked(cache, dbName, "collection1"), "the drained fill's pre-DDL write-back must not survive the eviction")
 	assert.Nil(t, collByIDLive(cache, 111))
 	assertMetaCacheByIDConsistent(t, cache)
-}
-
-func TestMetaCache_GetShardLeaderList(t *testing.T) {
-	t.Skip("GetShardLeaderList has been moved to ShardClientMgr in shardclient package")
-	// Test body removed - functionality moved to shardclient package
 }
 
 func TestMetaCache_GetPartitionInfo_CacheHit(t *testing.T) {

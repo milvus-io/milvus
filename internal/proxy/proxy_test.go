@@ -57,7 +57,6 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/proxy/privilege"
 	"github.com/milvus-io/milvus/internal/proxy/scheduler"
-	"github.com/milvus-io/milvus/internal/proxy/shardclient"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	querynodehandler "github.com/milvus-io/milvus/internal/querynodev2/client/handler"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -1034,13 +1033,6 @@ func TestProxy(t *testing.T) {
 	assert.NoError(t, err)
 	proxy.SetMixCoordClient(rootCoordClient)
 	mlog.Info(context.TODO(), "Proxy set mix coordinator client")
-
-	mockShardMgr := shardclient.NewMockShardClientManager(t)
-	mockShardMgr.EXPECT().SetClientCreatorFunc(mock.Anything).Return().Maybe()
-	proxy.shardMgr = mockShardMgr
-
-	proxy.SetQueryNodeCreator(shardclient.DefaultQueryNodeClientCreator)
-	mlog.Info(context.TODO(), "Proxy set query coordinator client")
 
 	proxy.UpdateStateCode(commonpb.StateCode_Initializing)
 	err = proxy.Init()

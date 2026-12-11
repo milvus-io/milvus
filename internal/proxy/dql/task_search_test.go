@@ -31,11 +31,9 @@ import (
 	"github.com/google/uuid"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"go.opentelemetry.io/otel/trace"
-	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -44,7 +42,6 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/proxy/search_agg"
-	"github.com/milvus-io/milvus/internal/proxy/shardclient"
 	"github.com/milvus-io/milvus/internal/types"
 	chaintypes "github.com/milvus-io/milvus/internal/util/function/chain/types"
 	"github.com/milvus-io/milvus/internal/util/function/embedding"
@@ -57,7 +54,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
@@ -420,6 +416,27 @@ func TestSearchTask_PostExecute(t *testing.T) {
 		assert.Equal(t, qt.result.GetStatus().GetErrorCode(), commonpb.ErrorCode_Success)
 		assert.Equal(t, qt.resultSizeInsufficient, true)
 		assert.Equal(t, qt.isTopkReduce, false)
+	})
+
+	t.Run("canceled before reduce", func(t *testing.T) {
+		task := getSearchTask(t, "collection")
+		canceledCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		task.ctx = canceledCtx
+		require.ErrorIs(t, task.PostExecute(ctx), context.Canceled)
+	})
+
+	t.Run("result metadata and timestamp formatting", func(t *testing.T) {
+		const name = "test_result_metadata"
+		registerColl(name, createColl(t, name, nil))
+		task := getSearchTask(t, name)
+		task.request.UseDefaultConsistency = true
+		require.NoError(t, task.PreExecute(ctx))
+		task.resultBuf.Insert(&internalpb.SearchResults{IsTopkReduce: true, IsRecallEvaluation: true})
+		task.request.SearchParams = append(task.request.SearchParams, &commonpb.KeyValuePair{Key: TimefieldsKey, Value: "year"})
+		require.NoError(t, task.PostExecute(ctx))
+		require.True(t, task.isTopkReduce)
+		require.True(t, task.isRecallEvaluation)
 	})
 
 	t.Run("test search iterator v2", func(t *testing.T) {
@@ -1088,6 +1105,22 @@ func TestSearchTask_PreExecute(t *testing.T) {
 		return task
 	}
 
+	t.Run("reject aggregate projection", func(t *testing.T) {
+		const name = "test_aggregate_projection"
+		registerColl(name, createColl(t, name, nil))
+		task := getSearchTask(t, name)
+		task.request.OutputFields = []string{"count(*)"}
+		require.ErrorContains(t, task.PreExecute(ctx), "aggregates are not supported")
+	})
+
+	t.Run("reject excess subrequests", func(t *testing.T) {
+		const name = "test_subrequest_limit"
+		registerColl(name, createColl(t, name, nil))
+		task := getSearchTask(t, name)
+		task.request.SubReqs = make([]*milvuspb.SubSearchRequest, defaultMaxSearchRequest+1)
+		require.ErrorContains(t, task.PreExecute(ctx), "maximum of ann search requests")
+	})
+
 	t.Run("collection without vector field", func(t *testing.T) {
 		collName := "test_no_vector_field" + funcutil.GenRandomStr()
 		registerColl(collName, constructCollectionSchemaByDataType(collName, map[string]schemapb.DataType{
@@ -1294,10 +1327,10 @@ func TestSearchTask_PreExecute(t *testing.T) {
 		st.SetTs(enqueueTs)
 		assert.NoError(t, st.PreExecute(ctx))
 		assert.True(t, st.isIterator)
-		assert.True(t, st.GetMvccTimestamp() == 0)
+		assert.Equal(t, enqueueTs, st.GetMvccTimestamp())
 		st.resultBuf.Insert(&internalpb.SearchResults{})
-		st.PostExecute(context.TODO())
-		assert.Equal(t, st.result.GetSessionTs(), enqueueTs)
+		require.NoError(t, st.PostExecute(context.TODO()))
+		assert.Equal(t, enqueueTs, st.result.GetSessionTs())
 	})
 
 	t.Run("search inconsistent collection_id", func(t *testing.T) {
@@ -1858,12 +1891,6 @@ func getMixCoord() *mocks.MixCoord {
 
 func getQueryNode() *mocks.MockQueryNode {
 	qn := &mocks.MockQueryNode{}
-
-	return qn
-}
-
-func getQueryNodeClient() *mocks.MockQueryNodeClient {
-	qn := &mocks.MockQueryNodeClient{}
 
 	return qn
 }
@@ -4559,73 +4586,6 @@ func getSearchResultData(nq, topk int64) *schemapb.SearchResultData {
 		Topks:      []int64{},
 	}
 	return &result
-}
-
-// TestSearchShardCanceledContextKeepsShardLeaderCache: a QueryNode error
-// observed after the request's own ctx is done is a consequence of the
-// cancellation, so the shard leader cache must stay intact. The mock manager
-// has no expectation for InvalidateShardLeaderCache; a call would fail the test.
-func TestSearchShardCanceledContextKeepsShardLeaderCache(t *testing.T) {
-	const nodeID int64 = 101
-	channel := "ch-canceled"
-
-	ctx, cancel := context.WithCancel(context.Background())
-	qn := mocks.NewMockQueryNodeClient(t)
-	qn.EXPECT().Search(mock.Anything, mock.Anything).RunAndReturn(
-		func(ctx context.Context, req *querypb.SearchRequest, opts ...grpc.CallOption) (*internalpb.SearchResults, error) {
-			cancel()
-			return nil, context.Canceled
-		})
-
-	task := &SearchTask{
-		ctx: ctx,
-		SearchRequest: &internalpb.SearchRequest{
-			Base: &commonpb.MsgBase{MsgType: commonpb.MsgType_Search},
-		},
-		request:           &milvuspb.SearchRequest{DbName: "default", CollectionName: "c"},
-		Condition:         NewTaskCondition(ctx),
-		shardClientMgr:    shardclient.NewMockShardClientManager(t),
-		resultBuf:         typeutil.NewConcurrentSet[*internalpb.SearchResults](),
-		queryChannelsNode: typeutil.NewConcurrentMap[string, int64](),
-	}
-
-	err := task.searchShard(ctx, nodeID, qn, channel)
-	require.ErrorIs(t, err, context.Canceled)
-}
-
-// TestSearchShardTimedOutContextInvalidatesShardLeaderCache pins the boundary
-// of the test above: a deadline is not a cancellation, and the cache is
-// invalidated as before.
-func TestSearchShardTimedOutContextInvalidatesShardLeaderCache(t *testing.T) {
-	const nodeID int64 = 101
-	channel := "ch-timed-out"
-
-	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(20*time.Millisecond))
-	defer cancel()
-	qn := mocks.NewMockQueryNodeClient(t)
-	qn.EXPECT().Search(mock.Anything, mock.Anything).RunAndReturn(
-		func(ctx context.Context, req *querypb.SearchRequest, opts ...grpc.CallOption) (*internalpb.SearchResults, error) {
-			<-ctx.Done()
-			return nil, ctx.Err()
-		})
-	mgr := shardclient.NewMockShardClientManager(t)
-	mgr.EXPECT().InvalidateShardLeaderCache([]int64{7}).Return().Once()
-
-	task := &SearchTask{
-		ctx: ctx,
-		SearchRequest: &internalpb.SearchRequest{
-			Base:         &commonpb.MsgBase{MsgType: commonpb.MsgType_Search},
-			CollectionID: 7,
-		},
-		request:           &milvuspb.SearchRequest{DbName: "default", CollectionName: "c"},
-		Condition:         NewTaskCondition(ctx),
-		shardClientMgr:    mgr,
-		resultBuf:         typeutil.NewConcurrentSet[*internalpb.SearchResults](),
-		queryChannelsNode: typeutil.NewConcurrentMap[string, int64](),
-	}
-
-	err := task.searchShard(ctx, nodeID, qn, channel)
-	require.ErrorIs(t, err, context.DeadlineExceeded)
 }
 
 type GetPartitionIDsSuite struct {

@@ -24,7 +24,6 @@ import (
 	"github.com/apache/pulsar-client-go/pulsaradmin/pkg/admin"
 	"github.com/apache/pulsar-client-go/pulsaradmin/pkg/admin/config"
 	"github.com/confluentinc/confluent-kafka-go/kafka"
-	"github.com/samber/lo"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	pcommon "github.com/milvus-io/milvus/pkg/v3/common"
@@ -126,18 +125,6 @@ func GetPorperties(msg TsMsg) map[string]string {
 	}
 
 	return properties
-}
-
-func BuildConsumeMsgPack(pack *MsgPack) *ConsumeMsgPack {
-	return &ConsumeMsgPack{
-		BeginTs: pack.BeginTs,
-		EndTs:   pack.EndTs,
-		Msgs: lo.Map(pack.Msgs, func(msg TsMsg, _ int) ConsumeMsg {
-			return &UnmarshaledMsg{msg: msg}
-		}),
-		StartPositions: pack.StartPositions,
-		EndPositions:   pack.EndPositions,
-	}
 }
 
 func kafkaHealthConfig(config *paramtable.KafkaConfig) kafka.ConfigMap {

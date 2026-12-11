@@ -26,24 +26,19 @@ import (
 	"github.com/milvus-io/milvus/internal/featureusage"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
 	"github.com/milvus-io/milvus/internal/proxy/accesslog"
-	"github.com/milvus-io/milvus/internal/proxy/channelmgr"
 	"github.com/milvus-io/milvus/internal/proxy/fieldvalidator"
 	"github.com/milvus-io/milvus/internal/proxy/scheduler"
 	"github.com/milvus-io/milvus/internal/proxy/search_agg"
-	"github.com/milvus-io/milvus/internal/proxy/shardclient"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
-	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/exprutil"
 	"github.com/milvus-io/milvus/internal/util/function/chain"
 	"github.com/milvus-io/milvus/internal/util/function/embedding"
 	"github.com/milvus-io/milvus/internal/util/function/models"
 	"github.com/milvus-io/milvus/internal/util/function/rerank"
-	"github.com/milvus-io/milvus/internal/util/grpcclient"
 	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/segcore"
-	"github.com/milvus-io/milvus/internal/util/shallowcopy"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
@@ -52,13 +47,11 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/commonpbutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
-	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -142,16 +135,13 @@ type SearchTask struct {
 
 	partitionIDsSet *typeutil.ConcurrentSet[UniqueID]
 
-	node              taskmodel.TaskNode
-	sched             *scheduler.TaskScheduler
-	lb                shardclient.LBPolicy
-	shardClientMgr    shardclient.ShardClientMgr
-	viewQueryClient   queryclient.Client
-	queryViewPlans    []queryclient.ShardPlan
-	queryChannelsTs   map[string]Timestamp
-	queryChannelsNode *typeutil.ConcurrentMap[string, int64]
-	queryInfos        []*planpb.QueryInfo
-	relatedDataSize   int64
+	node            taskmodel.TaskNode
+	sched           *scheduler.TaskScheduler
+	viewQueryClient queryclient.Client
+	queryViewPlans  []queryclient.ShardPlan
+	queryChannelsTs map[string]Timestamp
+	queryInfos      []*planpb.QueryInfo
+	relatedDataSize int64
 
 	// Rerank configuration metadata (nil means no rerank)
 	rerankMeta rerankMeta
@@ -181,8 +171,6 @@ type SearchTask struct {
 	// next to the converted sub-search. Nil for tasks not built from a
 	// HybridSearchRequest.
 	hybridSubSearches []hybridSubSearch
-
-	chMgr channelmgr.ChannelsMgr
 }
 
 // NewSearchTask constructs a search task. Only request-specific inputs are
@@ -236,11 +224,8 @@ func NewSearchTask(ctx context.Context, node taskmodel.TaskNode, sched *schedule
 		tr:                     tr,
 		node:                   node,
 		sched:                  sched,
-		lb:                     node.LBPolicy(),
-		shardClientMgr:         node.ShardMgr(),
 		enableMaterializedView: paramtable.Get().CommonCfg.EnableMaterializedView.GetAsBool(),
 		mustUsePartitionKey:    paramtable.Get().ProxyCfg.MustUsePartitionKey.GetAsBool(),
-		chMgr:                  node.ChMgr(),
 	}
 }
 
@@ -571,7 +556,7 @@ func (t *SearchTask) PreExecute(ctx context.Context) (retErr error) {
 	if t.isIterator {
 		if t.request.GetGuaranteeTimestamp() > 0 {
 			t.MvccTimestamp = t.request.GetGuaranteeTimestamp()
-		} else if t.viewQueryClient != nil {
+		} else {
 			// Choose one snapshot before any shard executes, including the
 			// first page. Every retry and subsequent page retains this value.
 			t.MvccTimestamp = t.BeginTs()
@@ -1588,6 +1573,9 @@ func (t *SearchTask) tryParsePartitionIDsFromPlan(plan *planpb.PlanNode) ([]int6
 }
 
 func (t *SearchTask) Execute(ctx context.Context) error {
+	if t.viewQueryClient == nil {
+		return merr.WrapErrServiceInternalMsg("view query client is not initialized")
+	}
 	ctx, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "Proxy-Search-Execute")
 	defer sp.End()
 	log := mlog.WithLazy(mlog.Int64("nq", t.GetNq()))
@@ -1595,34 +1583,11 @@ func (t *SearchTask) Execute(ctx context.Context) error {
 	tr := timerecord.NewTimeRecorder(fmt.Sprintf("proxy execute search %d", t.ID()))
 	defer tr.CtxElapse(ctx, "done")
 
-	t.queryChannelsNode = typeutil.NewConcurrentMap[string, int64]()
-	if t.viewQueryClient != nil {
-		if err := t.executeByQueryView(ctx); err != nil {
-			log.Warn(ctx, "search execute by query view failed", mlog.Err(err))
-			return err
-		}
-		log.Debug(ctx, "Search Execute done.",
-			mlog.Int64("collection", t.GetCollectionID()),
-			mlog.Int64s("partitionIDs", t.GetPartitionIDs()))
-		return nil
+	if err := t.executeByQueryView(ctx); err != nil {
+		log.Warn(ctx, "search execute by query view failed", mlog.Err(err))
+		return err
 	}
-	workload := shardclient.CollectionWorkLoad{
-		Db:             t.request.GetDbName(),
-		CollectionID:   t.CollectionID,
-		CollectionName: t.collectionName,
-		Nq:             t.Nq,
-		Exec:           t.searchShard,
-		ReadOnly:       true,
-	}
-	err := t.lb.Execute(ctx, workload)
-	if err != nil {
-		log.Warn(ctx, "search execute failed", mlog.Err(err))
-		return errors.Wrap(err, "failed to search")
-	}
-
-	log.Debug(ctx, "Search Execute done.",
-		mlog.Int64("collection", t.GetCollectionID()),
-		mlog.Int64s("partitionIDs", t.GetPartitionIDs()))
+	log.Debug(ctx, "Search Execute done.", mlog.Int64("collection", t.GetCollectionID()), mlog.Int64s("partitionIDs", t.GetPartitionIDs()))
 	return nil
 }
 
@@ -2351,11 +2316,7 @@ func (t *SearchTask) PostExecute(ctx context.Context) error {
 
 	if t.isIterator && t.request.GetGuaranteeTimestamp() == 0 {
 		// first page for iteration, need to set up sessionTs for iterator
-		if t.viewQueryClient != nil {
-			t.result.SessionTs = t.MvccTimestamp
-		} else {
-			t.result.SessionTs = getMaxMvccTsFromChannels(t.queryChannelsTs, t.BeginTs())
-		}
+		t.result.SessionTs = t.MvccTimestamp
 	}
 
 	metrics.ProxyReduceResultLatency.WithLabelValues(strconv.FormatInt(paramtable.GetNodeID(), 10), metrics.SearchLabel).Observe(float64(tr.RecordSpan().Microseconds()) / 1000.0)
@@ -2391,60 +2352,6 @@ func (t *SearchTask) PostExecute(ctx context.Context) error {
 	log.Debug(ctx, "Search post execute done",
 		mlog.Int64("collection", t.GetCollectionID()),
 		mlog.Int64s("partitionIDs", t.GetPartitionIDs()))
-	return nil
-}
-
-func (t *SearchTask) searchShard(ctx context.Context, nodeID int64, qn types.QueryNodeClient, channel string) error {
-	ctx = grpcclient.WithFailFastOnOverload(retry.WithMaxAttemptsContext(ctx, 1))
-	searchReq := shallowcopy.ShallowCopySearchRequest(t.SearchRequest, nodeID)
-	req := &querypb.SearchRequest{
-		Req:             searchReq,
-		DmlChannels:     []string{channel},
-		Scope:           querypb.DataScope_All,
-		TotalChannelNum: int32(1),
-	}
-
-	log := mlog.With(mlog.Int64("collection", t.GetCollectionID()),
-		mlog.Int64s("partitionIDs", t.GetPartitionIDs()),
-		mlog.Int64("nodeID", nodeID),
-		mlog.String("channel", channel))
-
-	var result *internalpb.SearchResults
-	var err error
-
-	result, err = qn.Search(ctx, req)
-	if err != nil {
-		log.Warn(ctx, "QueryNode search return error", mlog.Err(err))
-		// A request that was canceled fails here for that reason alone; the
-		// shard leader cache is still valid. A timed-out request keeps the
-		// previous behavior and invalidates it.
-		if !merr.IsCanceled(ctx.Err()) {
-			t.shardClientMgr.InvalidateShardLeaderCache([]int64{t.GetCollectionID()})
-		}
-		return err
-	}
-	if result.GetStatus().GetErrorCode() == commonpb.ErrorCode_NotShardLeader {
-		log.Warn(ctx, "QueryNode is not shardLeader")
-		t.shardClientMgr.InvalidateShardLeaderCache([]int64{t.GetCollectionID()})
-		return merr.Error(result.GetStatus())
-	}
-	if result.GetStatus().GetErrorCode() != commonpb.ErrorCode_Success {
-		log.Warn(ctx, "QueryNode search result error",
-			mlog.String("reason", result.GetStatus().GetReason()))
-		statusErr := merr.Error(result.GetStatus())
-		if errors.Is(statusErr, merr.ErrCollectionNotLoaded) {
-			t.shardClientMgr.InvalidateShardLeaderCache([]int64{t.GetCollectionID()})
-		}
-		return errors.Wrapf(statusErr, "fail to search on QueryNode %d", nodeID)
-	}
-	if t.resultBuf != nil {
-		t.resultBuf.Insert(result)
-	}
-	if t.queryChannelsNode != nil {
-		t.queryChannelsNode.Insert(channel, nodeID)
-	}
-	t.lb.UpdateCostMetrics(nodeID, result.CostAggregation)
-
 	return nil
 }
 

@@ -70,7 +70,6 @@ type UpsertTask struct {
 	chMgr          channelmgr.ChannelsMgr
 
 	vChannels        []vChan
-	pChannels        []pChan
 	schema           *schemaInfo
 	partitionKeyMode bool
 	partitionKeys    *schemapb.FieldData
@@ -243,23 +242,6 @@ func (it *UpsertTask) refreshMutationResultCounts() {
 	it.result.DeleteCnt = it.upsertMsg.DeleteMsg.NumRows
 	it.result.InsertCnt = int64(it.upsertMsg.InsertMsg.NumRows)
 	it.result.UpsertCnt = it.result.InsertCnt
-}
-
-func (it *UpsertTask) SetChannels() error {
-	collID, err := it.GetMetaCache().GetCollectionID(it.ctx, it.req.GetDbName(), it.req.CollectionName)
-	if err != nil {
-		return err
-	}
-	channels, err := it.chMgr.GetChannels(collID)
-	if err != nil {
-		return err
-	}
-	it.pChannels = channels
-	return nil
-}
-
-func (it *UpsertTask) GetChannels() []pChan {
-	return it.pChannels
 }
 
 func (it *UpsertTask) OnEnqueue() error {

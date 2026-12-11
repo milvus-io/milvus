@@ -68,7 +68,7 @@ func TestSearchTaskGlobalRefineRatiosPassThrough(t *testing.T) {
 
 	task := NewSearchTask(context.Background(), ts.Collection, ts.Manager, queryReq, 1)
 	require.NoError(t, task.PreExecute())
-	require.NoError(t, task.Execute(),
+	require.NoError(t, task.ExecuteOnSegments(ts.Segments),
 		"Execute should succeed end-to-end with refine ratios in QueryInfo")
 
 	result := task.SearchResult()
@@ -114,7 +114,7 @@ func TestSearchTaskGlobalRefineDisabled(t *testing.T) {
 
 	task := NewSearchTask(context.Background(), ts.Collection, ts.Manager, queryReq, 1)
 	require.NoError(t, task.PreExecute())
-	require.NoError(t, task.Execute())
+	require.NoError(t, task.ExecuteOnSegments(ts.Segments))
 
 	result := task.SearchResult()
 	require.NotNil(t, result)
@@ -147,7 +147,7 @@ func TestSearchTaskGlobalRefineInvalidRatio(t *testing.T) {
 
 	task := NewSearchTask(context.Background(), ts.Collection, ts.Manager, queryReq, 1)
 	require.NoError(t, task.PreExecute())
-	err = task.Execute()
+	err = task.ExecuteOnSegments(ts.Segments)
 	require.Error(t, err, "invalid search_topk_ratio must be rejected")
 	assert.Contains(t, err.Error(), "search_topk_ratio")
 }
@@ -178,7 +178,7 @@ func TestSearchTaskGlobalRefineInvalidRefineRatio(t *testing.T) {
 
 	task := NewSearchTask(context.Background(), ts.Collection, ts.Manager, queryReq, 1)
 	require.NoError(t, task.PreExecute())
-	err = task.Execute()
+	err = task.ExecuteOnSegments(ts.Segments)
 	require.Error(t, err, "invalid refine_topk_ratio must be rejected")
 	assert.Contains(t, err.Error(), "refine_topk_ratio")
 }

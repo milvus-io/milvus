@@ -34,7 +34,6 @@ import (
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
 	"github.com/milvus-io/milvus/internal/proxy/channelmgr"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
-	"github.com/milvus-io/milvus/internal/proxy/shardclient"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -55,8 +54,6 @@ type explainTestNode struct {
 
 func (n *explainTestNode) GetMetaCache() metacache.Cache        { return n.cache }
 func (n *explainTestNode) MixCoord() types.MixCoordClient       { return nil }
-func (n *explainTestNode) LBPolicy() shardclient.LBPolicy       { return nil }
-func (n *explainTestNode) ShardMgr() shardclient.ShardClientMgr { return nil }
 func (n *explainTestNode) ChMgr() channelmgr.ChannelsMgr        { return nil }
 func (n *explainTestNode) TsoAllocator() taskmodel.TsoAllocator { return nil }
 

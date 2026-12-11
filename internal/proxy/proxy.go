@@ -36,7 +36,6 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/connection"
 	"github.com/milvus-io/milvus/internal/proxy/reqregistry"
 	"github.com/milvus-io/milvus/internal/proxy/scheduler"
-	"github.com/milvus-io/milvus/internal/proxy/shardclient"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/adminauth"
@@ -108,15 +107,11 @@ type Proxy struct {
 
 	metricsCacheManager *metricsinfo.MetricsCacheManager
 
-	session  *sessionutil.Session
-	shardMgr shardclient.ShardClientMgr
+	session *sessionutil.Session
 
 	// Add callback functions at different stages
 	startCallbacks []func()
 	closeCallbacks []func()
-
-	// for load balance in replicas
-	lbPolicy shardclient.LBPolicy
 
 	// resource manager
 	resourceManager resource.Manager
@@ -147,12 +142,10 @@ func NewProxy(ctx context.Context, factory dependency.Factory) (*Proxy, error) {
 	ctx1, cancel := context.WithCancel(ctx) //nolint:gosec // cancel is stored below and called in Stop
 	resourceManager := resource.NewManager(10*time.Second, 20*time.Second, make(map[string]time.Duration))
 	node := &Proxy{
-		ctx:    ctx1,
-		cancel: cancel,
-		// shardMgr:        mgr,
-		factory:       factory,
-		simpleLimiter: NewSimpleLimiter(Params.QuotaConfig.AllocWaitInterval.GetAsDuration(time.Millisecond), Params.QuotaConfig.AllocRetryTimes.GetAsUint()),
-		// lbPolicy:        lbPolicy,
+		ctx:             ctx1,
+		cancel:          cancel,
+		factory:         factory,
+		simpleLimiter:   NewSimpleLimiter(Params.QuotaConfig.AllocWaitInterval.GetAsDuration(time.Millisecond), Params.QuotaConfig.AllocRetryTimes.GetAsUint()),
 		resourceManager: resourceManager,
 		slowQueries:     expirable.NewLRU[Timestamp, *metricsinfo.SlowQuery](20, nil, time.Minute*15),
 		requests:        reqregistry.New(),
@@ -196,18 +189,6 @@ func (node *Proxy) GetMetaCache() Cache {
 // taskmodel.TaskNode contract.
 func (node *Proxy) MixCoord() types.MixCoordClient {
 	return node.mixCoord
-}
-
-// LBPolicy returns the replica load-balance policy consumed by concrete tasks
-// through the taskmodel.TaskNode contract.
-func (node *Proxy) LBPolicy() shardclient.LBPolicy {
-	return node.lbPolicy
-}
-
-// ShardMgr returns the shard client manager consumed by concrete tasks through
-// the taskmodel.TaskNode contract.
-func (node *Proxy) ShardMgr() shardclient.ShardClientMgr {
-	return node.shardMgr
 }
 
 // ChMgr returns the channel manager consumed by concrete tasks through the
@@ -376,9 +357,6 @@ func (node *Proxy) Init() error {
 	node.managementRootVerifier = newManagementRootVerifier(node.mixCoord)
 	internalhttp.RegisterManagementVerifier(internalhttp.VerifierSlotProxy, node.managementRootVerifier.Verify)
 
-	node.shardMgr = shardclient.NewShardClientMgr(node.mixCoord)
-	node.lbPolicy = shardclient.NewLBPolicyImpl(node.shardMgr)
-
 	// Enable internal rand pool for UUIDv4 generation
 	// This is NOT thread-safe and should only be called before the service starts and
 	// there is no possibility that New or any other UUID V4 generation function will be called concurrently
@@ -396,11 +374,6 @@ func (node *Proxy) Init() error {
 
 // Start starts a proxy node.
 func (node *Proxy) Start() error {
-	node.shardMgr.Start()
-	mlog.Debug(node.ctx, "start shard client manager done", mlog.String("role", typeutil.ProxyRole))
-
-	node.lbPolicy.Start(node.ctx)
-
 	if err := node.sched.Start(); err != nil {
 		mlog.Warn(node.ctx, "failed to start task scheduler", mlog.String("role", typeutil.ProxyRole), mlog.Err(err))
 		return err
@@ -477,14 +450,6 @@ func (node *Proxy) Stop() error {
 		node.session.Stop()
 	}
 
-	if node.shardMgr != nil {
-		node.shardMgr.Close()
-	}
-
-	if node.lbPolicy != nil {
-		node.lbPolicy.Close()
-	}
-
 	if node.resourceManager != nil {
 		node.resourceManager.Close()
 	}
@@ -524,10 +489,6 @@ func (node *Proxy) GetAddress() string {
 // SetMixCoordClient sets MixCoord client for proxy.
 func (node *Proxy) SetMixCoordClient(cli types.MixCoordClient) {
 	node.mixCoord = cli
-}
-
-func (node *Proxy) SetQueryNodeCreator(f func(ctx context.Context, addr string, nodeID int64) (types.QueryNodeClient, error)) {
-	node.shardMgr.SetClientCreatorFunc(f)
 }
 
 func (node *Proxy) SetViewQueryClient(client queryclient.Client) {

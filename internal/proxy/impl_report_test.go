@@ -98,11 +98,11 @@ func TestProxy_Upsert_ReportValue(t *testing.T) {
 			cache.EXPECT().GetCollectionSchema(mock.Anything, dbName, "collection").Return(nil, nil).Twice()
 			node := &Proxy{
 				metaCache: cache,
-				sched:     &scheduler.TaskScheduler{DmQueue: &scheduler.DmTaskQueue{}},
+				sched:     &scheduler.TaskScheduler{DmQueue: &scheduler.DmTaskQueue{BaseTaskQueue: &scheduler.BaseTaskQueue{}}},
 			}
 			node.UpdateStateCode(commonpb.StateCode_Healthy)
 
-			enqueue := mockey.Mock((*scheduler.DmTaskQueue).Enqueue).To(func(_ *scheduler.DmTaskQueue, queued taskmodel.Task) error {
+			enqueue := mockey.Mock((*scheduler.BaseTaskQueue).Enqueue).To(func(_ *scheduler.BaseTaskQueue, queued taskmodel.Task) error {
 				if tc.enqueueErr != nil {
 					return tc.enqueueErr
 				}

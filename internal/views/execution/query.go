@@ -115,19 +115,12 @@ func (t *Query) Execute(manager *segments.Manager, selected []segments.Segment) 
 	if err != nil {
 		return err
 	}
-	var results []segments.RetrieveSegmentResult
-	var pinnedSegments []segments.Segment
 	// A materialize task's segments take the Arrow path, its reply's format.
 	var opts []segments.RetrieveOption
 	if t.materialize {
 		opts = append(opts, segments.WithArrowTransport())
 	}
-	if selected != nil {
-		results, err = segments.RetrieveSelectedSegments(t.ctx, retrievePlan, t.req, selected, opts...)
-	} else {
-		results, pinnedSegments, err = segments.Retrieve(t.ctx, manager, retrievePlan, t.req, opts...)
-		defer manager.Segment.Unpin(pinnedSegments)
-	}
+	results, err := segments.RetrieveSelectedSegments(t.ctx, retrievePlan, t.req, selected, opts...)
 	// The Arrow transport hands back records that MaterializeArrowSelection
 	// reads below -- the reduce only records which rows won. They are
 	// owned here, not by the pipeline, and must be released on every path --

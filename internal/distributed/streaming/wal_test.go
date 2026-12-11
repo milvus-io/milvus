@@ -148,7 +148,6 @@ func TestWAL(t *testing.T) {
 
 	w.Close()
 
-	w.Local().GetLatestMVCCTimestampIfLocal(ctx, vChannel1)
 	w.Local().GetMetricsIfLocal(ctx)
 
 	resp = w.AppendMessages(ctx, newInsertMessage(vChannel1))
