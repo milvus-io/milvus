@@ -16,6 +16,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 )
 
 func TestFrameworkOptimizerOwnsPrivateRequest(t *testing.T) {
@@ -120,6 +121,36 @@ func TestFrameworkShutdownWakesFirstViewAcquisition(t *testing.T) {
 			<-entered
 			scheduler.Close()
 			require.True(t, viewerror.AsViewError(<-done).IsOnShutdown())
+		})
+	}
+}
+
+func TestFrameworkQueryPropagatesQueryLabel(t *testing.T) {
+	for _, label := range []string{metrics.DeleteQueryLabel, metrics.ReQueryLabel, metrics.QueryLabel, ""} {
+		t.Run(label, func(t *testing.T) {
+			scheduler := sq.NewSQScheduler(0, metrics.QueryNodeSQScheduler)
+			defer scheduler.Close()
+			provider := &snview.SNQueryViewHandler{}
+			server := viewquery.NewFramework(provider, optimizer.NewNoopLocalOptimizer(), scheduler)
+			var gotLabel string
+			defer mockey.Mock((*snview.SNQueryViewHandler).OpenScope).To(func(_ *snview.SNQueryViewHandler, ctx context.Context, scope viewquery.ReadScope) (*viewquery.OpenedReadScope, error) {
+				gotLabel = contextutil.GetQueryLabel(ctx)
+				return &viewquery.OpenedReadScope{Release: func() {}, Pin: func(context.Context, *viewpb.SegmentSelection) (*sq.PinnedSegments, error) {
+					return sq.NewPinnedSegments(nil, 0, 0, scope.ShardID.VChannel, nil, nil), nil
+				}}, nil
+			}).Build().UnPatch()
+			_, err := server.QueryOnView(t.Context(), &viewpb.QueryOnViewRequest{
+				ShardId:   &viewpb.ShardID{Vchannel: "p0_1v0"},
+				Version:   &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{}},
+				Mvcc:      &viewpb.QueryPlanMVCC{},
+				LegacyReq: &internalpb.RetrieveRequest{QueryLabel: label},
+			})
+			require.NoError(t, err)
+			want := label
+			if want == "" {
+				want = metrics.QueryLabel
+			}
+			require.Equal(t, want, gotLabel)
 		})
 	}
 }
