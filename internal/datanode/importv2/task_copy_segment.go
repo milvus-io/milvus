@@ -29,6 +29,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	objectstore "github.com/milvus-io/milvus/pkg/v3/objectstorage/store"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -346,6 +347,10 @@ func (t *CopySegmentTask) copySegments() error {
 		if err != nil {
 			return err
 		}
+		pluginContext, err := hookutil.GetCPluginContext(t.req.GetPluginContext(), targets[i].GetCollectionId())
+		if err != nil {
+			return err
+		}
 		items, err := segmentCopyFiles(plan)
 		if err != nil {
 			return err
@@ -357,6 +362,7 @@ func (t *CopySegmentTask) copySegments() error {
 		}
 		plan.copiedSizes = copiedSizes
 		plan.schema = t.req.GetSchema()
+		plan.pluginContext = pluginContext
 		result, created, err := completeSegmentCopy(ctx, t.req.GetStorageConfig(), source, targets[i], plan)
 		createdFiles[i] = append(createdFiles[i], created...)
 		if err == nil {

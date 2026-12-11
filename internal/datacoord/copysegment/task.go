@@ -44,6 +44,7 @@ import (
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -1112,16 +1113,7 @@ func AssembleCopySegmentRequest(task CopySegmentTask, job CopySegmentJob) (*data
 		targets = append(targets, target)
 	}
 
-	var reqSchema *schemapb.CollectionSchema
-	if anyRecomputeStats {
-		if targetCollection != nil && targetCollection.Schema != nil {
-			reqSchema = targetCollection.Schema
-		} else {
-			reqSchema = sourceSchema
-		}
-	}
-
-	return &datapb.CopySegmentRequest{
+	req := &datapb.CopySegmentRequest{
 		TargetIndexes: targetIndexes,
 		ClusterID:     Params.CommonCfg.ClusterPrefix.GetValue(),
 		JobID:         task.GetJobId(),
@@ -1131,8 +1123,24 @@ func AssembleCopySegmentRequest(task CopySegmentTask, job CopySegmentJob) (*data
 		StorageConfig: storageConfig,
 		TaskSlot:      task.GetTaskSlot(),
 		ExternalSpec:  job.GetExternalSpec(),
-		Schema:        reqSchema,
-	}, nil
+	}
+	if anyRecomputeStats {
+		req.Schema = sourceSchema
+		if req.Schema == nil && targetCollection != nil {
+			req.Schema = targetCollection.Schema
+		}
+		var pluginProps []*commonpb.KeyValuePair
+		if targetCollection != nil && targetCollection.Schema != nil &&
+			hookutil.GetEzByCollProperties(targetCollection.Schema.GetProperties(), job.GetCollectionId()) != nil {
+			pluginProps = targetCollection.Schema.GetProperties()
+		} else if sourceSchema != nil {
+			pluginProps = sourceSchema.GetProperties()
+		}
+		if err := meta.WrapPluginContext(job.GetCollectionId(), pluginProps, req); err != nil {
+			return nil, err
+		}
+	}
+	return req, nil
 }
 
 func hasLegacyRowDomain(index *indexpb.IndexFilePathInfo) bool {
@@ -1614,16 +1622,25 @@ func applyInstalledV3Stats(
 			target.InsertBinlogSize = snapshotstorage.CapInsertBinlogSize(target, max(sumFieldBinlogMemorySize(result.GetBinlogs()), estimateRestoreInsertSize(schema, seg.GetNumOfRows())))
 		}
 		if pbDeltaStats != nil {
-			reconcileDeltaStats(target, workerStats, pbDeltaStats)
+			reconcileDeltaStats(target, nil, pbDeltaStats)
 		}
 		seg.Stats = target
 		return true
 	}
 
 	// Rolling-upgrade fallback: older DataNode did not report result.Stats.
-	// Avoid leaking unfiltered partial PB binlog metadata; use max of PB bytes
-	// and schema estimate for InsertBinlogSize while retaining delta/stats logs.
+	// Retain row-level metadata only for FieldBinlogs that cover all segment rows
+	// (preventing partial post-restart binlogs from leaking incomplete counts),
+	// while using max(PB bytes, schema estimate) for InsertBinlogSize.
 	target := &datapb.Statistics{}
+	if fullBinlogs := fullRowFieldBinlogs(result.GetBinlogs(), seg.GetNumOfRows()); len(fullBinlogs) > 0 {
+		fullStats := storage.BuildStatsFromFieldBinlogs(fullBinlogs, nil, nil, nil)
+		target.TimestampFrom = fullStats.GetTimestampFrom()
+		target.TimestampTo = fullStats.GetTimestampTo()
+		target.TimestampQuantiles = fullStats.GetTimestampQuantiles()
+		target.NullCounts = fullStats.GetNullCounts()
+		target.ValidElementCounts = fullStats.GetValidElementCounts()
+	}
 	if requiresInsert {
 		target.InsertBinlogSize = snapshotstorage.CapInsertBinlogSize(target, max(sumFieldBinlogMemorySize(result.GetBinlogs()), estimateRestoreInsertSize(schema, seg.GetNumOfRows())))
 	}
@@ -1637,6 +1654,25 @@ func applyInstalledV3Stats(
 	}
 	seg.Stats = target
 	return true
+}
+
+func fullRowFieldBinlogs(binlogs []*datapb.FieldBinlog, numOfRows int64) []*datapb.FieldBinlog {
+	if numOfRows <= 0 || len(binlogs) == 0 {
+		return nil
+	}
+	var full []*datapb.FieldBinlog
+	for _, fb := range binlogs {
+		var rows int64
+		for _, b := range fb.GetBinlogs() {
+			if n := b.GetEntriesNum(); n > 0 {
+				rows += n
+			}
+		}
+		if rows >= numOfRows {
+			full = append(full, fb)
+		}
+	}
+	return full
 }
 
 func fillMissingInsertMetadata(dst, src *datapb.Statistics) {

@@ -47,6 +47,7 @@ import (
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
@@ -1760,6 +1761,65 @@ func TestAssembleCopySegmentRequest_RecomputeStatsFlag(t *testing.T) {
 	assert.Nil(t, reqL0WithStats.GetSchema())
 }
 
+func TestAssembleCopySegmentRequest_RecomputePluginContext(t *testing.T) {
+	t.Cleanup(hookutil.SetTestCipher(nil))
+	hookutil.InitTestCipher()
+	for _, tc := range []struct {
+		name           string
+		omitSource     bool
+		targetEZ       string
+		stats          *datapb.Statistics
+		wantSchemaName string
+		wantEZ         int64
+		wantErr        error
+	}{
+		{name: "source EZ", wantSchemaName: "source", wantEZ: 17},
+		{name: "target EZ takes precedence while keeping source schema", targetEZ: "23", wantSchemaName: "source", wantEZ: 23},
+		{name: "target schema fallback when source schema absent", omitSource: true, targetEZ: "23", wantSchemaName: "target", wantEZ: 23},
+		{name: "authoritative stats", stats: &datapb.Statistics{InsertBinlogSize: 100}},
+		{name: "invalid target EZ", targetEZ: "invalid", wantErr: merr.ErrParameterInvalid},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task, job := newAvroAssembleFixture(context.Background(), 1)
+			snapshot := job.SnapshotCache.data
+			if tc.omitSource {
+				snapshot.Collection = nil
+			} else {
+				snapshot.Collection = &datapb.CollectionDescription{Schema: &schemapb.CollectionSchema{
+					Name:       "source",
+					Properties: []*commonpb.KeyValuePair{{Key: common.EncryptionEzIDKey, Value: "17"}},
+				}}
+			}
+			snapshot.Segments[0].ManifestHasIndex = proto.Bool(false)
+			snapshot.Segments[0].Stats = tc.stats
+			mt, err := meta.NewMemoryMeta(t)
+			require.NoError(t, err)
+			target := &schemapb.CollectionSchema{Name: "target"}
+			if tc.targetEZ != "" {
+				target.Properties = []*commonpb.KeyValuePair{{Key: common.EncryptionEzIDKey, Value: tc.targetEZ}}
+			}
+			mt.AddCollection(&meta.CollectionInfo{ID: job.GetCollectionId(), Schema: target})
+			task.Meta = mt
+			req, err := AssembleCopySegmentRequest(task, job)
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+				require.Nil(t, req)
+				return
+			}
+			require.NoError(t, err)
+			if tc.wantEZ == 0 {
+				require.Empty(t, req.GetPluginContext())
+				return
+			}
+			require.Equal(t, tc.wantSchemaName, req.GetSchema().GetName())
+			pluginContext, err := hookutil.GetCPluginContext(req.GetPluginContext(), job.GetCollectionId())
+			require.NoError(t, err)
+			require.Equal(t, tc.wantEZ, pluginContext.GetEncryptionZoneId())
+			require.NotEmpty(t, pluginContext.GetEncryptionKey())
+		})
+	}
+}
+
 func TestDeriveSnapshotSourceRootURI_ByLayout(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -3316,6 +3376,53 @@ func TestInstallCopySegmentResultPreservesV3Stats(t *testing.T) {
 		assert.Zero(t, got.GetStats().GetInsertBinlogCount())
 		assert.Nil(t, got.GetStats().GetLoadResource())
 		assert.Nil(t, got.GetStats().GetNullCounts())
+	})
+
+	t.Run("rolling upgrade older DataNode preserves full-row NullCounts and timestamps", func(t *testing.T) {
+		nullableSchema := &schemapb.CollectionSchema{
+			Name: "v3_nullable_coll",
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+				{
+					FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector, Nullable: true,
+					TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "128"}},
+				},
+			},
+		}
+		seg := meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 2014, CollectionID: 1, PartitionID: 10, InsertChannel: "ch1",
+			NumOfRows: 10000, State: commonpb.SegmentState_Importing, IsImporting: true,
+			Level: datapb.SegmentLevel_L1, StorageVersion: storage.StorageV3,
+		})
+		mt, copyMeta, task, im := newHarness(seg)
+		mt.AddCollection(&meta.CollectionInfo{ID: 1, Schema: nullableSchema})
+		res := &datapb.CopySegmentResult{
+			SegmentId:    2014,
+			ImportedRows: 10000,
+			Binlogs: []*datapb.FieldBinlog{
+				{
+					FieldID: 0, ChildFields: []int64{0, 1, 100},
+					Binlogs: []*datapb.Binlog{{LogID: 1, EntriesNum: 10000, TimestampFrom: 100, TimestampTo: 200, MemorySize: 160000}},
+				},
+				{
+					FieldID: 101, ChildFields: []int64{101},
+					Binlogs: []*datapb.Binlog{{
+						LogID: 2, EntriesNum: 10000, TimestampFrom: 100, TimestampTo: 200, MemorySize: 320000,
+						FieldNullCounts: map[int64]int64{101: 42},
+					}},
+				},
+			},
+			ManifestPath: packed.MarshalManifestPath("files/insert_log/1/10/2014", 2),
+		}
+		require.NoError(t, installCopySegmentResult(ctx, res, task, copyMeta, mt, im, nil, false))
+		got := mt.GetSegment(ctx, 2014)
+		require.NotNil(t, got)
+		assert.Equal(t, int64(42), got.GetStats().GetNullCounts()[101])
+		assert.Equal(t, uint64(100), got.GetStats().GetTimestampFrom())
+		assert.Equal(t, uint64(200), got.GetStats().GetTimestampTo())
+		assert.NotEmpty(t, got.GetStats().GetTimestampQuantiles())
+		assert.Nil(t, got.GetStats().GetLoadResource())
+		assert.Greater(t, got.GetStats().GetInsertBinlogSize(), int64(0))
 	})
 
 	t.Run("V3 post-restart partial deltalogs and statslogs with non-empty binlogs do not overwrite cumulative Stats", func(t *testing.T) {

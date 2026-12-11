@@ -41,10 +41,12 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	objectstore "github.com/milvus-io/milvus/pkg/v3/objectstorage/store"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	snapshotformat "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
@@ -134,7 +136,7 @@ func TestCopyObjectWithTimeout(t *testing.T) {
 				}
 				return 0, merr.Wrap(&objectstore.CopySizeError{Err: merr.ErrIoPermissionDenied}, "target stat")
 			}).Build().UnPatch()
-			files, err := copySegmentFiles(ctx, make(chan struct{}, 1),
+			files, _, err := copySegmentFilesWithSizes(ctx, make(chan struct{}, 1),
 				[]snapshotstorage.FileCopy{{SourcePath: "src", DestinationPath: "dst"}},
 				target, "source", "target", nil)
 			if canceled {
@@ -4182,6 +4184,51 @@ func TestCopySegmentAndIndexFiles_V3ManifestStats(t *testing.T) {
 	assert.Equal(t, int64(1200), result.GetStats().GetLoadResource().GetColumnGroups()[0].GetMemorySize())
 	assert.Equal(t, []int64{101}, result.GetStats().GetLoadResource().GetColumnGroups()[1].GetFieldIds())
 	assert.Equal(t, int64(3800), result.GetStats().GetLoadResource().GetColumnGroups()[1].GetMemorySize())
+}
+
+func TestCopySegmentTask_RecomputePluginContext(t *testing.T) {
+	source := &datapb.CopySegmentSource{
+		CollectionId: 1, PartitionId: 2, SegmentId: 3, SourceRootPath: "files",
+		StorageVersion: storage.StorageV3, ManifestPath: packed.MarshalManifestPath("files/insert_log/1/2/3", 1),
+		ManifestHasIndex: proto.Bool(false), RecomputeStats: true,
+	}
+	target := &datapb.CopySegmentTarget{CollectionId: 4, PartitionId: 5, SegmentId: 6, TargetRootPath: "files"}
+	defer mockey.Mock(prepareSegmentCopy).Return(&segmentCopyPlan{manifest: &snapshotformat.NativeManifestFiles{}}, nil).Build().UnPatch()
+	for _, tc := range []struct {
+		name         string
+		contextValue string
+		wantErr      error
+	}{
+		{name: "target collection context", contextValue: "17:dGVzdA=="},
+		{name: "invalid context", contextValue: "invalid", wantErr: merr.ErrParameterInvalid},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &datapb.CopySegmentRequest{
+				TaskID: 1, Schema: &schemapb.CollectionSchema{},
+				Sources: []*datapb.CopySegmentSource{source}, Targets: []*datapb.CopySegmentTarget{target},
+				PluginContext: []*commonpb.KeyValuePair{{Key: hookutil.CipherConfigUnsafeEZK, Value: tc.contextValue}},
+			}
+			var got *indexcgopb.StoragePluginContext
+			defer mockey.Mock(storage.ComputeManifestSegmentStats).To(func(_ context.Context, input storage.ManifestStatsInput) (*datapb.Statistics, error) {
+				got = input.PluginContext
+				return &datapb.Statistics{}, nil
+			}).Build().UnPatch()
+			manager := NewTaskManager()
+			task := NewCopySegmentTask(context.Background(), make(chan struct{}, 1), req, manager, nil, nil, nil,
+				newCopySegmentStoreMock(t, nil), "", "", taskcommon.Resource{})
+			manager.Add(task)
+			err := conc.BlockOnAll(task.Execute()...)
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+				require.Nil(t, got)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, &indexcgopb.StoragePluginContext{
+				CollectionId: 4, EncryptionZoneId: 17, EncryptionKey: "dGVzdA==",
+			}, got)
+		})
+	}
 }
 
 func TestCompleteSegmentCopy_V3RecomputeStatsFromCopiedData(t *testing.T) {

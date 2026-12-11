@@ -39,6 +39,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	objectstore "github.com/milvus-io/milvus/pkg/v3/objectstorage/store"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	sharedsnapshot "github.com/milvus-io/milvus/pkg/v3/snapshotio"
 	snapshotformat "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
@@ -74,10 +75,11 @@ type SegmentFiles struct {
 }
 
 type segmentCopyPlan struct {
-	mappings    map[string]string
-	manifest    *snapshotformat.NativeManifestFiles
-	copiedSizes map[string]int64
-	schema      *schemapb.CollectionSchema
+	mappings      map[string]string
+	manifest      *snapshotformat.NativeManifestFiles
+	copiedSizes   map[string]int64
+	schema        *schemapb.CollectionSchema
+	pluginContext *indexcgopb.StoragePluginContext
 }
 
 // copyObjectWithTimeout bounds one provider-managed copy operation. Retrying
@@ -359,15 +361,6 @@ func segmentCopyFiles(plan *segmentCopyPlan) ([]snapshotstorage.FileCopy, error)
 	return sharedsnapshot.PlanFileCopies(sources, func(source string) (snapshotstorage.FileCopy, error) {
 		return snapshotstorage.FileCopy{SourcePath: source, DestinationPath: plan.mappings[source]}, nil
 	})
-}
-
-// copySegmentFiles records confirmed writes before reporting cancellation. CopyFiles
-// drains every active callback before this cleanup list can be consumed.
-func copySegmentFiles(ctx context.Context, permits chan struct{}, items []snapshotstorage.FileCopy,
-	targetStore objectstore.ObjectStore, sourceBucket, targetBucket string, logFields []mlog.Field,
-) ([]string, error) {
-	paths, _, err := copySegmentFilesWithSizes(ctx, permits, items, targetStore, sourceBucket, targetBucket, logFields)
-	return paths, err
 }
 
 func copySegmentFilesWithSizes(ctx context.Context, permits chan struct{}, items []snapshotstorage.FileCopy,
@@ -1555,8 +1548,11 @@ func sumCopiedFileSizes(paths []string, copiedSizes map[string]int64) (total int
 	return total, allMeasured
 }
 
-// buildCopiedV3SegmentStats constructs physical segment statistics from the
-// copied StorageV3 manifest and confirmed copied object sizes without extra I/O.
+// buildCopiedV3SegmentStats constructs zero-I/O manifest metadata (formats,
+// stats-blob size, delta counts) and compressed copied-object sizes. It acts as
+// a lightweight metadata supplement for new snapshots and a compressed-byte
+// fallback when full manifest scanning is unsupported, not authoritative
+// uncompressed insert sizes.
 func buildCopiedV3SegmentStats(manifest *snapshotformat.NativeManifestFiles, copiedSizes map[string]int64) *datapb.Statistics {
 	if manifest == nil {
 		return nil
@@ -1676,6 +1672,7 @@ func resolveCopiedV3SegmentStats(
 	stats, err := storage.ComputeManifestSegmentStats(ctx, storage.ManifestStatsInput{
 		ManifestPath:       targetManifestPath,
 		Schema:             plan.schema,
+		PluginContext:      plan.pluginContext,
 		StorageConfig:      targetStorageConfig,
 		CollectionID:       target.GetCollectionId(),
 		ColumnGroups:       columnGroups,
