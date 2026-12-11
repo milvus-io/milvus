@@ -405,5 +405,133 @@ TEST(InvertedIndexArtifactTest,
     }
 }
 
+TEST(InvertedIndexArtifactTest, NestedElementNullableRoundTripAndAllNull) {
+    for (const bool all_null : {false, true}) {
+        for (const bool mmap : {false, true}) {
+            SCOPED_TRACE(::testing::Message()
+                         << "all_null=" << all_null << " mmap=" << mmap);
+            const auto& backend =
+                ScalarReaderBackends().Get<int64_t>("InvertedInt64Nested");
+            auto build_params = backend.BuildParams();
+            build_params[ELEMENT_NULLABLE] = true;
+
+            ScalarTestData<int64_t> data =
+                all_null ? ScalarTestData<int64_t>({0, 0, 0})
+                         : ScalarTestData<int64_t>({10, 0, 20});
+            data.domain = Domain::Element;
+            data.validity_present = true;
+            if (all_null) {
+                data.validity.reset();
+            } else {
+                data.validity.reset(1);
+            }
+
+            const ScalarTestInput<int64_t> input(data);
+            auto builder =
+                BuilderRegistry<ScalarBuildInput<int64_t>>::Instance().Create(
+                    families::kInverted, build_params);
+            ASSERT_NE(builder, nullptr);
+            auto artifact = std::move(*builder).Build(input.View());
+            const auto persisted = SerializeV3(*artifact);
+            EXPECT_EQ(persisted.metadata.at("is_nested"), true);
+            EXPECT_EQ(persisted.metadata.at(HAS_NULL), true);
+            EXPECT_TRUE(persisted.entries.contains(INDEX_NULL_OFFSET));
+
+            auto input_stream = std::make_shared<storage::RemoteInputStream>(
+                std::make_shared<arrow::io::BufferReader>(
+                    MakePackedArtifactBuffer(persisted)));
+            auto source = storage::IndexEntryReader::Open(input_stream,
+                                                          input_stream->Size());
+            storage::LoadOptions options;
+            options.enable_mmap = mmap;
+            options.mmap_dir_path = "/tmp";
+            options.params = backend.LoadParams({.row_count = 3});
+            options.params[ELEMENT_NULLABLE] = true;
+
+            auto index =
+                LoaderRegistry::Instance()
+                    .Lookup(families::kInverted)
+                    .Load({OpenedIndexSource{PackedIndexSource{
+                               std::shared_ptr<storage::IndexEntryReader>(
+                                   std::move(source))}},
+                           options,
+                           TestIndexCacheConfig()});
+            auto reader = index->CreateReader(nullptr);
+            ASSERT_NE(reader, nullptr);
+            EXPECT_EQ(reader->Count(), 3);
+            const auto* null_reader =
+                dynamic_cast<const INullReader*>(reader.get());
+            const auto* pred_reader =
+                dynamic_cast<const IScalarPredicateReader<int64_t>*>(
+                    reader.get());
+            ASSERT_NE(null_reader, nullptr);
+            ASSERT_NE(pred_reader, nullptr);
+
+            const auto is_null = null_reader->IsNull();
+            const int64_t key = 10;
+            const auto eq = pred_reader->In(1, &key);
+            const auto neq = pred_reader->NotIn(1, &key);
+            for (size_t i = 0; i < 3; ++i) {
+                EXPECT_EQ(is_null[i], all_null || i == 1) << i;
+                EXPECT_EQ(eq[i], !all_null && i == 0) << i;
+                EXPECT_EQ(neq[i], !all_null && i == 2) << i;
+            }
+        }
+    }
+}
+
+TEST(InvertedIndexArtifactTest,
+     NestedNullOffsetHandlingDependsOnElementNullable) {
+    const auto& backend =
+        ScalarReaderBackends().Get<int64_t>("InvertedInt64Nested");
+    ScalarTestData<int64_t> data({10, 20});
+    data.domain = Domain::Element;
+    data.validity_present = false;
+    const ScalarTestInput<int64_t> input(data);
+    auto artifact = backend.Build(input.View(), {.row_count = 2});
+    auto persisted = SerializeV3(*artifact);
+
+    // Inject an out-of-range row-domain null offset (offset == 5 >= count 2),
+    // which legacy nested indexes could persist before element-nullable support.
+    const size_t row_null_offset = 5;
+    std::vector<uint8_t> encoded_nulls(sizeof(row_null_offset));
+    std::memcpy(
+        encoded_nulls.data(), &row_null_offset, sizeof(row_null_offset));
+    persisted.metadata[HAS_NULL] = true;
+    persisted.entries[INDEX_NULL_OFFSET] = std::move(encoded_nulls);
+
+    auto open_with_elem_nullable = [&](bool element_nullable) {
+        auto stream = std::make_shared<storage::RemoteInputStream>(
+            std::make_shared<arrow::io::BufferReader>(
+                MakePackedArtifactBuffer(persisted)));
+        auto source = storage::IndexEntryReader::Open(stream, stream->Size());
+        storage::LoadOptions options;
+        options.params = backend.LoadParams({.row_count = 2});
+        options.params[ELEMENT_NULLABLE] = element_nullable;
+        return LoaderRegistry::Instance()
+            .Lookup(families::kInverted)
+            .Load({OpenedIndexSource{PackedIndexSource{
+                       std::shared_ptr<storage::IndexEntryReader>(
+                           std::move(source))}},
+                   options,
+                   TestIndexCacheConfig()});
+    };
+
+    // Legacy nested (element_nullable=false) ignores row-domain null offsets.
+    auto legacy_index = open_with_elem_nullable(false);
+    ASSERT_NE(legacy_index, nullptr);
+    auto legacy_reader = legacy_index->CreateReader(nullptr);
+    const auto* null_reader =
+        dynamic_cast<const INullReader*>(legacy_reader.get());
+    ASSERT_NE(null_reader, nullptr);
+    EXPECT_EQ(null_reader->IsNull().count(), 0);
+
+    // element_nullable=true enforces element-domain null offsets and rejects
+    // out-of-range offsets.
+    ExpectSegcoreError(ErrorCode::DataFormatBroken, [&] {
+        static_cast<void>(open_with_elem_nullable(true));
+    });
+}
+
 }  // namespace
 }  // namespace milvus::index::test

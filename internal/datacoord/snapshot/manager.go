@@ -1243,6 +1243,9 @@ func (sm *Manager) prepareRestoredIndex(
 	if err := index.CheckFMIndexEngineVersion(idx.IndexParams, resolvedScalarVersion); err != nil {
 		return nil, merr.Wrapf(err, "failed to validate index %s", indexInfo.GetIndexName())
 	}
+	if err := index.CheckElementNullableScalarIndexEngineVersion(restoredField, resolvedScalarVersion); err != nil {
+		return nil, merr.Wrapf(err, "failed to validate index %s", indexInfo.GetIndexName())
+	}
 	return idx, nil
 }
 

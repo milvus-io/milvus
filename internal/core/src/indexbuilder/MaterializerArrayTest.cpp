@@ -14,6 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <arrow/builder.h>
 #include <gtest/gtest.h>
 #include <array>
 #include <cstddef>
@@ -35,6 +36,7 @@
 #include "indexbuilder/VectorBuildMaterializer.h"
 #include "indexbuilder/VectorDiskBuildMaterializer.h"
 #include "index/contracts/build/ScalarBuildInput.h"
+#include "storage/Util.h"
 
 namespace milvus::indexbuilder {
 namespace {
@@ -407,6 +409,166 @@ TEST(MaterializerArrayTest, DiskElementLevelWritesElementValidity) {
     EXPECT_TRUE(materializer.RequiresEngineBuild());
     std::move(materializer).Build();
     EXPECT_TRUE(inspected);
+}
+
+TEST(MaterializerArrayTest, NestedElementNullableNativeListArrayMaterializes) {
+    // Rows: [10, null, 20], null, [], [null, 30] -> elements [0..4]
+    // validity: {true, false, true, false, true}
+    {
+        proto::schema::TypeSchema schema;
+        schema.set_nullable(true);
+        auto* elem = schema.mutable_array_element();
+        elem->set_nullable(true);
+        elem->set_leaf_type(proto::schema::DataType::Int64);
+
+        auto child = std::make_shared<arrow::Int64Builder>();
+        arrow::ListBuilder list(arrow::default_memory_pool(), child);
+        ASSERT_TRUE(list.Append().ok());
+        ASSERT_TRUE(child->Append(10).ok());
+        ASSERT_TRUE(child->AppendNull().ok());
+        ASSERT_TRUE(child->Append(20).ok());
+        ASSERT_TRUE(list.AppendNull().ok());
+        ASSERT_TRUE(list.Append().ok());
+        ASSERT_TRUE(list.Append().ok());
+        ASSERT_TRUE(child->AppendNull().ok());
+        ASSERT_TRUE(child->Append(30).ok());
+        std::shared_ptr<arrow::Array> arr;
+        ASSERT_TRUE(list.Finish(&arr).ok());
+
+        auto field_data = storage::CreateFieldData(
+            DataType::ARRAY, DataType::NONE, true, 1, 0, schema);
+        field_data->FillFieldData(arr);
+
+        using Input = index::ScalarBuildInput<int64_t>;
+        bool inspected = false;
+        RegisterInspector<Input>(
+            "test_nested_elem_null_i64", [&](const Input& input) {
+                inspected = true;
+                ASSERT_EQ(input.batches.size(), 1);
+                const auto& batch = input.batches[0];
+                ASSERT_EQ(batch.values.size(), 5);
+                ASSERT_TRUE(static_cast<bool>(batch.validity));
+                EXPECT_EQ(batch.values[0], 10);
+                EXPECT_EQ(batch.values[2], 20);
+                EXPECT_EQ(batch.values[4], 30);
+                const std::vector<bool> expected_valid{
+                    true, false, true, false, true};
+                for (size_t i = 0; i < 5; ++i) {
+                    EXPECT_EQ(batch.validity[i], expected_valid[i]) << i;
+                }
+            });
+        auto materializer = MakeScalarBuildInputMaterializer(
+            DataType::ARRAY,
+            DataType::INT64,
+            4,
+            "test_nested_elem_null_i64",
+            {{"nested", true},
+             {"array_element_type", static_cast<int>(DataType::INT64)},
+             {index::ELEMENT_NULLABLE, true}});
+        materializer->Add(field_data);
+        std::move(*materializer).Build();
+        EXPECT_TRUE(inspected);
+    }
+
+    // Bool native list with element nulls.
+    {
+        proto::schema::TypeSchema schema;
+        schema.set_nullable(false);
+        auto* elem = schema.mutable_array_element();
+        elem->set_nullable(true);
+        elem->set_leaf_type(proto::schema::DataType::Bool);
+
+        auto child = std::make_shared<arrow::BooleanBuilder>();
+        arrow::ListBuilder list(arrow::default_memory_pool(), child);
+        ASSERT_TRUE(list.Append().ok());
+        ASSERT_TRUE(child->Append(true).ok());
+        ASSERT_TRUE(child->AppendNull().ok());
+        ASSERT_TRUE(child->Append(false).ok());
+        std::shared_ptr<arrow::Array> arr;
+        ASSERT_TRUE(list.Finish(&arr).ok());
+
+        auto field_data = storage::CreateFieldData(
+            DataType::ARRAY, DataType::NONE, false, 1, 0, schema);
+        field_data->FillFieldData(arr);
+
+        using Input = index::ScalarBuildInput<bool>;
+        bool inspected = false;
+        RegisterInspector<Input>(
+            "test_nested_elem_null_bool", [&](const Input& input) {
+                inspected = true;
+                ASSERT_EQ(input.batches.size(), 1);
+                const auto& batch = input.batches[0];
+                ASSERT_EQ(batch.values.size(), 3);
+                ASSERT_TRUE(static_cast<bool>(batch.validity));
+                EXPECT_TRUE(batch.validity[0]);
+                EXPECT_TRUE(batch.values[0]);
+                EXPECT_FALSE(batch.validity[1]);
+                EXPECT_TRUE(batch.validity[2]);
+                EXPECT_FALSE(batch.values[2]);
+            });
+        auto materializer = MakeScalarBuildInputMaterializer(
+            DataType::ARRAY,
+            DataType::BOOL,
+            1,
+            "test_nested_elem_null_bool",
+            {{"nested", true},
+             {"array_element_type", static_cast<int>(DataType::BOOL)},
+             {index::ELEMENT_NULLABLE, true}});
+        materializer->Add(field_data);
+        std::move(*materializer).Build();
+        EXPECT_TRUE(inspected);
+    }
+
+    // VarChar native list with element nulls + null parent row.
+    {
+        proto::schema::TypeSchema schema;
+        schema.set_nullable(true);
+        auto* elem = schema.mutable_array_element();
+        elem->set_nullable(true);
+        elem->set_leaf_type(proto::schema::DataType::VarChar);
+
+        auto child = std::make_shared<arrow::StringBuilder>();
+        arrow::ListBuilder list(arrow::default_memory_pool(), child);
+        ASSERT_TRUE(list.Append().ok());
+        ASSERT_TRUE(child->Append("alpha").ok());
+        ASSERT_TRUE(child->AppendNull().ok());
+        ASSERT_TRUE(list.AppendNull().ok());
+        ASSERT_TRUE(list.Append().ok());
+        ASSERT_TRUE(child->Append("beta").ok());
+        std::shared_ptr<arrow::Array> arr;
+        ASSERT_TRUE(list.Finish(&arr).ok());
+
+        auto field_data = storage::CreateFieldData(
+            DataType::ARRAY, DataType::NONE, true, 1, 0, schema);
+        field_data->FillFieldData(arr);
+
+        using Input = index::ScalarBuildInput<std::string_view>;
+        bool inspected = false;
+        RegisterInspector<Input>(
+            "test_nested_elem_null_str", [&](const Input& input) {
+                inspected = true;
+                ASSERT_EQ(input.batches.size(), 1);
+                const auto& batch = input.batches[0];
+                ASSERT_EQ(batch.values.size(), 3);
+                ASSERT_TRUE(static_cast<bool>(batch.validity));
+                EXPECT_TRUE(batch.validity[0]);
+                EXPECT_EQ(batch.values[0], "alpha");
+                EXPECT_FALSE(batch.validity[1]);
+                EXPECT_TRUE(batch.validity[2]);
+                EXPECT_EQ(batch.values[2], "beta");
+            });
+        auto materializer = MakeScalarBuildInputMaterializer(
+            DataType::ARRAY,
+            DataType::VARCHAR,
+            3,
+            "test_nested_elem_null_str",
+            {{"nested", true},
+             {"array_element_type", static_cast<int>(DataType::VARCHAR)},
+             {index::ELEMENT_NULLABLE, true}});
+        materializer->Add(field_data);
+        std::move(*materializer).Build();
+        EXPECT_TRUE(inspected);
+    }
 }
 }  // namespace
 }  // namespace milvus::indexbuilder

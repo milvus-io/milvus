@@ -118,6 +118,7 @@ struct RuntimeParams {
     DataType field_type{DataType::NONE};
     DataType value_type{DataType::NONE};
     bool nested{false};
+    bool element_nullable{false};
 };
 
 // Resolve scalar, array-element or JSON-cast types and reject incompatible
@@ -132,6 +133,8 @@ ParseRuntimeParams(const Config& params) {
     const auto configured =
         ReadDataTypeParam(params, "value_type").value_or(DataType::NONE);
     result.nested = ReadRequiredNestedParam(params, "inverted loader");
+    result.element_nullable =
+        GetValueFromConfigOrFallback<bool>(params, ELEMENT_NULLABLE, false);
 
     if (result.field_type == DataType::ARRAY) {
         if (configured != DataType::NONE && configured != DataType::ARRAY &&
@@ -443,6 +446,7 @@ LoadState(bool use_async,
         }
     }
 
+    const bool ignore_null_offsets = params.nested && !params.element_nullable;
     auto null_offsets =
         (co_await ReadNullOffsets(use_async,
                                   opts,
@@ -450,7 +454,7 @@ LoadState(bool use_async,
                                   entries.has_null,
                                   effective.directory_parent,
                                   static_cast<size_t>(engine->count()),
-                                  params.nested));
+                                  ignore_null_offsets));
 
     InvertedLoadState result;
     result.directory = directory;
@@ -511,7 +515,8 @@ MakeStorage(const InvertedLoadState& state, const storage::LoadOptions& opts) {
         state.params.nested,
         state.mmap,
         state.engine_bytes,
-        state.directory->PathHeapBytes());
+        state.directory->PathHeapBytes(),
+        state.params.element_nullable);
     if (!state.params.nested) {
         const auto rows =
             GetValueFromConfig<int64_t>(opts.params, INDEX_NUM_ROWS_KEY);
@@ -564,10 +569,12 @@ FinishPackedState(IndexLoadPlan& plan,
     } else {
         local_io();
     }
+    const bool ignore_null_offsets =
+        state->runtime.nested && !state->runtime.element_nullable;
     auto null_offsets =
         FinishPackedNullOffsets(state->targets,
                                 static_cast<size_t>(engine->count()),
-                                state->runtime.nested);
+                                ignore_null_offsets);
     InvertedLoadState loaded;
     loaded.directory = directory;
     loaded.engine = engine;

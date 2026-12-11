@@ -736,6 +736,8 @@ BuildSession::NormalizeAndValidateRequest() {
                                "element_type",
                                static_cast<int64_t>(element_type));
         }
+        ValidateOrSetBool(
+            req_.params, index::ELEMENT_NULLABLE, field_spec_.element_nullable);
     } else if (field_type == DataType::VECTOR_ARRAY) {
         ValidateOrSetInt64(
             req_.params, "element_type", static_cast<int64_t>(element_type));
@@ -810,18 +812,23 @@ BuildSession::Materialize() {
             IsStructSubField(
                 file_manager_context_.fieldDataMeta.field_schema.name());
 
-        // Native-list ARRAY<VarChar> stores null elements in Arrow's value
-        // validity bitmap. Text builds need the typed list decoder so those
-        // positions reach the text materializer along with the strings.
-        std::optional<proto::schema::TypeSchema> text_array_type;
-        if (req_.family == index::families::kText &&
+        const bool is_element_nullable_struct_scalar =
+            req_.family != index::families::kText &&
             field_spec_.field_type == DataType::ARRAY &&
-            field_spec_.element_type == DataType::VARCHAR &&
+            field_spec_.element_nullable &&
+            IsStructSubField(
+                file_manager_context_.fieldDataMeta.field_schema.name());
+
+        // Native-list ARRAY<T> with element_nullable stores element validity in
+        // Arrow's value validity bitmap. Text and scalar index builds need the
+        // typed list decoder so null elements reach the materializer along
+        // with their element coordinates.
+        std::optional<proto::schema::TypeSchema> array_type;
+        if (field_spec_.field_type == DataType::ARRAY &&
             field_spec_.element_nullable) {
-            text_array_type =
-                FieldMeta::ParseFrom(
-                    file_manager_context_.fieldDataMeta.field_schema)
-                    .get_array_type_schema();
+            array_type = FieldMeta::ParseFrom(
+                             file_manager_context_.fieldDataMeta.field_schema)
+                             .get_array_type_schema();
         }
 
         // Visits the primary field, hands each batch to consume, and returns
@@ -860,7 +867,7 @@ BuildSession::Materialize() {
                                 file_manager_context_,
                                 consume_batch,
                                 manifest_inflight_bytes,
-                                text_array_type);
+                                array_type);
             AssertInfo(outcome != storage::VisitOutcome::Stopped,
                        "always-continue {} visitor stopped early",
                        label);
@@ -1014,6 +1021,20 @@ BuildSession::Materialize() {
                 if (decoded_rows == req_.expected_rows) {
                     return;
                 }
+                if (is_element_nullable_struct_scalar) {
+                    if (decoded_rows == 0) {
+                        ThrowInfo(DataIsEmpty,
+                                  "element-nullable struct sub-field {} has no "
+                                  "rows in source; skipping index build",
+                                  req_.field_id.get());
+                    }
+                    ThrowInfo(DataFormatBroken,
+                              "element-nullable struct sub-field {} decoded "
+                              "{} of {} segment rows",
+                              req_.field_id.get(),
+                              decoded_rows,
+                              req_.expected_rows);
+                }
                 materializer = make_materializer();
                 add_missing_rows(*materializer,
                                  req_.expected_rows - decoded_rows);
@@ -1044,6 +1065,21 @@ BuildSession::Materialize() {
                     batches.push_back(std::move(batch));
                 },
                 noop_missing);
+            if (is_element_nullable_struct_scalar &&
+                decoded_rows < req_.expected_rows) {
+                if (decoded_rows == 0) {
+                    ThrowInfo(DataIsEmpty,
+                              "element-nullable struct sub-field {} has no "
+                              "rows in source; skipping index build",
+                              req_.field_id.get());
+                }
+                ThrowInfo(DataFormatBroken,
+                          "element-nullable struct sub-field {} decoded {} of "
+                          "{} segment rows",
+                          req_.field_id.get(),
+                          decoded_rows,
+                          req_.expected_rows);
+            }
             add_missing_rows(*materializer, req_.expected_rows - decoded_rows);
             for (auto& batch : batches) {
                 materializer->Add(batch);

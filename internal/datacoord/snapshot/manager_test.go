@@ -2415,6 +2415,68 @@ func TestSnapshotManager_RestoreIndexes_FMINDEXNilVersionManager(t *testing.T) {
 	assert.False(t, broadcasterCalled)
 }
 
+func TestSnapshotManager_RestoreIndexes_ElementNullableNilVersionManager(t *testing.T) {
+	ctx := context.Background()
+	const collectionID = int64(100)
+
+	mockAllocator := allocator.NewMockAllocator(t)
+	mockAllocator.EXPECT().AllocID(mock.Anything).Return(int64(1001), nil).Once()
+
+	mockBroker := broker.NewMockBroker(t)
+
+	sm := NewSnapshotManager(
+		meta.NewMetaWithCollections(&meta.CollectionInfo{
+			ID:           collectionID,
+			DatabaseName: "default",
+			Schema: &schemapb.CollectionSchema{
+				StructArrayFields: []*schemapb.StructArrayFieldSchema{
+					{
+						FieldID: 100,
+						Name:    "items",
+						Fields: []*schemapb.FieldSchema{
+							{
+								FieldID:         101,
+								Name:            "items[scores]",
+								DataType:        schemapb.DataType_Array,
+								ElementType:     schemapb.DataType_Int64,
+								ElementNullable: true,
+							},
+						},
+					},
+				},
+			},
+		}),
+		nil,
+		nil,
+		mockAllocator,
+		nil,
+		mockBroker,
+		nil,
+		nil, // indexEngineVersionManager
+	)
+
+	broadcasterCalled := false
+	startBroadcaster := func(context.Context, int64, string) (broadcaster.BroadcastAPI, error) {
+		broadcasterCalled = true
+		return nil, nil
+	}
+
+	err := sm.RestoreIndexes(ctx, &snapshotstorage.SnapshotData{
+		Indexes: []*indexpb.IndexInfo{
+			{
+				IndexName: "scores_idx",
+				FieldID:   101,
+				IndexParams: []*commonpb.KeyValuePair{
+					{Key: common.IndexTypeKey, Value: "INVERTED"},
+				},
+			},
+		},
+	}, collectionID, startBroadcaster, "snapshot")
+
+	assert.ErrorIs(t, err, merr.ErrServiceNotReady)
+	assert.False(t, broadcasterCalled)
+}
+
 func TestSnapshotManager_RestoreIndexes_MultiIndexPerFieldGate(t *testing.T) {
 	ctx := context.Background()
 	const collectionID = int64(100)

@@ -122,6 +122,21 @@ func CheckFMIndexEngineVersion(indexParams []*commonpb.KeyValuePair, resolvedSca
 	return nil
 }
 
+// CheckElementNullableScalarIndexEngineVersion rejects scalar index creation on
+// element_nullable StructArray sub-fields while any cluster node reports a
+// scalar index engine version older than MinScalarIndexVersionForElementNullable.
+func CheckElementNullableScalarIndexEngineVersion(field *schemapb.FieldSchema, resolvedScalarVersion int32) error {
+	if field == nil || field.GetDataType() != schemapb.DataType_Array || !field.GetElementNullable() {
+		return nil
+	}
+	if resolvedScalarVersion < common.MinScalarIndexVersionForElementNullable {
+		return merr.WrapErrServiceNotReadyMsg(
+			"scalar index on element-nullable field %s requires scalar index engine version >= %d, current resolved version: %d (a rolling upgrade may still be in progress)",
+			field.GetName(), common.MinScalarIndexVersionForElementNullable, resolvedScalarVersion)
+	}
+	return nil
+}
+
 // updateBuildIndexParams applies the knowhere build-stage params for
 // indexType to params. KnowhereConfig.UpdateIndexParams writes the elements
 // of its input in place, and params usually are IndexMeta's shared,

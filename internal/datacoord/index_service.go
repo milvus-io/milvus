@@ -240,6 +240,15 @@ func (s *Server) CreateIndex(ctx context.Context, req *indexpb.CreateIndexReques
 		}
 	}
 
+	if field.GetDataType() == schemapb.DataType_Array && field.GetElementNullable() {
+		resolved := s.indexEngineVersionManager.ResolveScalarIndexVersion()
+		if err := index.CheckElementNullableScalarIndexEngineVersion(field, resolved); err != nil {
+			mlog.Warn(ctx, "scalar index engine version too low for element-nullable ARRAY field",
+				mlog.String("fieldName", field.GetName()), mlog.Err(err))
+			return merr.Status(err), nil
+		}
+	}
+
 	if req.GetPreserveIndexId() && req.GetIndexId() <= 0 {
 		mlog.Warn(ctx, "invalid index ID provided for preserve",
 			mlog.Int64("indexID", req.GetIndexId()))

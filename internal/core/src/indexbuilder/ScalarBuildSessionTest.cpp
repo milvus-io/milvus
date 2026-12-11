@@ -709,5 +709,25 @@ TEST_F(ScalarBuildSessionTest, JsonIndexBuildsWithEmptyValidDocument) {
     }
 }
 
+TEST_F(ScalarBuildSessionTest,
+       MissingHistoricalElementNullableStructSubFieldSkipsEmpty) {
+    auto info = Info(DataType::ARRAY, index::BITMAP_INDEX_TYPE);
+    info.set_num_rows(5);
+    info.set_current_scalar_index_version(6);
+    auto* field = info.mutable_field_schema();
+    field->set_name("items[scores]");
+    field->set_nullable(true);
+    field->set_element_type(proto::schema::DataType::Int64);
+    field->set_element_nullable(true);
+
+    // No insert files -> decoded_rows == 0 while expected_rows == 5.
+    auto prepared = AdaptBuildIndexInfo(info, BuildPurpose::ScalarIndex);
+    BuildSession session(std::move(prepared.request),
+                         prepared.file_manager_context);
+    session.BuildFromSource();
+    const auto stats = session.Publish();
+    EXPECT_TRUE(stats.Files().empty());
+}
+
 }  // namespace
 }  // namespace milvus::indexbuilder

@@ -1539,6 +1539,9 @@ PrepareSealedIndexLoadConfig(const LoadIndexInfo& load_index_info) {
             config[milvus::index::ELEMENT_NULLABLE] =
                 load_index_info.schema.element_nullable();
         }
+    } else if (field_type == DataType::ARRAY) {
+        config[milvus::index::ELEMENT_NULLABLE] =
+            load_index_info.schema.element_nullable();
     }
 
     if (index_type == milvus::index::NGRAM_INDEX_TYPE) {

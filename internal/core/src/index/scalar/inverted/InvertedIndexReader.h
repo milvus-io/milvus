@@ -63,7 +63,8 @@ struct InvertedIndexStorage {
         bool nested,
         bool mmap,
         size_t engine_bytes,
-        size_t engine_path_bytes);
+        size_t engine_path_bytes,
+        bool element_nullable = false);
     int64_t
     MemoryUsage() const;
     cachinglayer::ResourceUsage
@@ -119,7 +120,8 @@ class InvertedIndex final
                   bool nested,
                   bool mmap,
                   size_t engine_bytes,
-                  size_t engine_path_bytes);
+                  size_t engine_path_bytes,
+                  bool element_nullable = false);
     explicit InvertedIndex(
         std::shared_ptr<const InvertedIndexStorage<T>> storage);
     InvertedIndex(
@@ -160,7 +162,8 @@ class InvertedIndexReader final
         bool nested,
         bool mmap,
         size_t engine_bytes,
-        size_t engine_path_bytes);
+        size_t engine_path_bytes,
+        bool element_nullable = false);
 
     ~InvertedIndexReader() override;
 

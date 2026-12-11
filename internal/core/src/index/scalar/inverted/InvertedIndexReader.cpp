@@ -94,7 +94,8 @@ InvertedIndexStorage<T>::InvertedIndexStorage(
     bool nested,
     bool mmap,
     size_t engine_bytes,
-    size_t engine_path_bytes)
+    size_t engine_path_bytes,
+    bool element_nullable)
     : directory_(std::move(directory)),
       engine_(std::move(engine)),
       value_type_(value_type),
@@ -111,10 +112,12 @@ InvertedIndexStorage<T>::InvertedIndexStorage(
     AssertInfo(!mmap_ || directory_ != nullptr,
                "mmap inverted reader requires a directory owner");
     count_ = engine_->count();
+    const bool ignore_null_offsets = nested_ && !element_nullable;
     size_t previous = 0;
     bool first = true;
     for (const auto offset : *null_offsets) {
-        if ((!first && offset <= previous) || (!nested_ && offset >= count_)) {
+        if ((!first && offset <= previous) ||
+            (!ignore_null_offsets && offset >= count_)) {
             ThrowInfo(DataFormatBroken,
                       "invalid inverted null offset {} for count {}",
                       offset,
@@ -126,7 +129,7 @@ InvertedIndexStorage<T>::InvertedIndexStorage(
 
     // See the valid_bitmap_ declaration: materialize validity once here so no
     // query replays the offsets, and keep the all-valid case allocation-free.
-    if (nested_ || null_offsets->empty()) {
+    if (ignore_null_offsets || null_offsets->empty()) {
         all_valid_ = true;
     } else {
         valid_bitmap_ = TargetBitmap(count_, true);
@@ -145,7 +148,8 @@ InvertedIndex<T>::InvertedIndex(
     bool nested,
     bool mmap,
     size_t engine_bytes,
-    size_t engine_path_bytes)
+    size_t engine_path_bytes,
+    bool element_nullable)
     : InvertedIndex(
           std::make_shared<InvertedIndexStorage<T>>(std::move(directory),
                                                     std::move(engine),
@@ -154,7 +158,8 @@ InvertedIndex<T>::InvertedIndex(
                                                     nested,
                                                     mmap,
                                                     engine_bytes,
-                                                    engine_path_bytes)) {
+                                                    engine_path_bytes,
+                                                    element_nullable)) {
 }
 
 template <typename T>
@@ -244,7 +249,8 @@ InvertedIndexReader<T>::InvertedIndexReader(
     bool nested,
     bool mmap,
     size_t engine_bytes,
-    size_t engine_path_bytes)
+    size_t engine_path_bytes,
+    bool element_nullable)
     : InvertedIndexReader(
           std::make_shared<InvertedIndex<T>>(std::move(directory),
                                              std::move(engine),
@@ -253,7 +259,8 @@ InvertedIndexReader<T>::InvertedIndexReader(
                                              nested,
                                              mmap,
                                              engine_bytes,
-                                             engine_path_bytes),
+                                             engine_path_bytes,
+                                             element_nullable),
           nullptr) {
 }
 
