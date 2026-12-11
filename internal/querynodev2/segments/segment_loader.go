@@ -345,11 +345,12 @@ func (loader *segmentLoader) Load(ctx context.Context,
 			if gpuErr != nil {
 				return nil, gpuErr
 			}
-			total := addLoadResources(LoadResource{MemorySize: usage.MemorySize, DiskSize: usage.DiskSize}, LoadResource{MemorySize: plan.Loading.MemoryBytes, DiskSize: plan.Loading.DiskBytes})
+			loading := plan.EstimateLoadingResource(schema, info)
+			total := addLoadResources(LoadResource{MemorySize: usage.MemorySize, DiskSize: usage.DiskSize}, LoadResource{MemorySize: loading.MemoryBytes, DiskSize: loading.DiskBytes})
 			usage.MemorySize, usage.DiskSize = total.MemorySize, total.DiskSize
-			usage.MmapFieldCount += plan.Loading.MmapFieldCount
+			usage.MmapFieldCount += loading.MmapFieldCount
 			usage.FieldGpuMemorySize = append(usage.FieldGpuMemorySize, gpu...)
-			maxSegmentSize = max(maxSegmentSize, plan.Loading.MemoryBytes)
+			maxSegmentSize = max(maxSegmentSize, loading.MemoryBytes)
 		}
 		requestResourceResult, err = loader.admitEstimatedLoad(ctx, usage, maxSegmentSize, infos...)
 	}
@@ -2229,7 +2230,8 @@ func (loader *segmentLoader) reopenWithPreparedPlan(ctx context.Context, local *
 	if err != nil {
 		return err
 	}
-	usage := &ResourceUsage{MemorySize: plan.Loading.MemoryBytes, DiskSize: plan.Loading.DiskBytes, MmapFieldCount: plan.Loading.MmapFieldCount, FieldGpuMemorySize: gpu}
+	loading := plan.EstimateLoadingResource(schema, info)
+	usage := &ResourceUsage{MemorySize: loading.MemoryBytes, DiskSize: loading.DiskBytes, MmapFieldCount: loading.MmapFieldCount, FieldGpuMemorySize: gpu}
 	if plan.NativeCostsReserved {
 		usage.NativeProfiles = []loadresource.LoadResourceEstimate{plan.ResourceEstimate}
 	}
