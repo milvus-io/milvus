@@ -203,7 +203,7 @@ func (c *PChannelIndexManager) DropCollection(ctx context.Context, vchannel stri
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
 	c.closeIndex(ctx, vchannel)
-	dir := indexDir(c.m.cfg.Root, vchannel)
+	dir := IndexDir(c.m.cfg.Root, vchannel)
 	if err := os.RemoveAll(dir); err != nil {
 		return pkroot.MarkIO(err, "remove dir %s", dir)
 	}
@@ -268,6 +268,13 @@ func (c *PChannelIndexManager) get(vchannel string) *Index {
 
 // LastObserved returns lastObserved, see the field.
 func (c *PChannelIndexManager) LastObserved() uint64 { return c.lastObserved.Load() }
+
+// Closed reports whether Close ran, also for a PChannelIndexManager that
+// Manager.New returned closed because the Manager had stopped.
+func (c *PChannelIndexManager) Closed() bool { return c.ctx.Err() != nil }
+
+// Info returns the pchannel of the PChannelIndexManager.
+func (c *PChannelIndexManager) Info() types.PChannelInfo { return c.info }
 
 // Apply writes w, the change of one WAL message, into the Index of vchannel
 // and adds the Index to the LastAcked heap when the write made it dirty.
@@ -393,6 +400,15 @@ func (c *PChannelIndexManager) deleteMetrics() {
 	metrics.StreamingNodePKIndexActiveBytes.DeleteLabelValues(nodeID, ch)
 	metrics.StreamingNodePKIndexCheckpointStallSeconds.DeleteLabelValues(nodeID, ch)
 	metrics.StreamingNodePKIndexCheckpointLagSeconds.DeleteLabelValues(nodeID, ch)
+}
+
+// ObserveVolatileTimeTick passes a non-persisted TimeTick to the Decider of
+// every vchannel so writes waiting on WaitUntil(T) can wake up, without moving
+// lastObserved, updating tail or waking the handover driver.
+func (c *PChannelIndexManager) ObserveVolatileTimeTick(tt uint64) {
+	for _, idx := range c.list() {
+		idx.Decider().Observe(tt, nil)
+	}
 }
 
 // trackStall starts the stall clock at tt when the index holds the WAL

@@ -160,14 +160,14 @@ type PChannelConfig struct {
 }
 
 // New creates the primary key index of a pchannel and registers it, so that
-// Get finds it until it closes. It does not start the handover driver.
+// Close closes it with the node. It does not start the handover driver.
 //
 // The owner, the WAL recovery, creates the indexes of the existing
 // collections with CreateCollection, recovers them, and then calls Start.
 // It closes the PChannelIndexManager when the WAL closes.
 //
-// After Close, New returns a closed PChannelIndexManager that Get does not
-// find: CreateCollection on it fails.
+// After Close, New returns a closed PChannelIndexManager, see
+// PChannelIndexManager.Closed: CreateCollection on it fails.
 func (m *Manager) New(cfg PChannelConfig) *PChannelIndexManager {
 	c := newPChannelIndexManager(m, cfg)
 	if !m.lifetime.Add(typeutil.LifetimeStateWorking) {
@@ -181,13 +181,18 @@ func (m *Manager) New(cfg PChannelConfig) *PChannelIndexManager {
 	return c
 }
 
-// Get returns the primary key index of a pchannel, nil when none is open.
-// The WAL interceptor borrows it from here; it does not own it.
-func (m *Manager) Get(pchannel string) *PChannelIndexManager {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.channels[pchannel]
-}
+// Root returns the local root directory of the indexes of the node.
+func (m *Manager) Root() string { return m.cfg.Root }
+
+// Committer returns the Committer of the node.
+func (m *Manager) Committer() Committer { return m.cfg.Committer }
+
+// Scheduler returns the node scheduler that runs the tasks of the indexes.
+func (m *Manager) Scheduler() nodescheduler.Scheduler { return m.cfg.Sched }
+
+// Params reads the params now. The config field is a function that the
+// Manager calls on every use.
+func (m *Manager) Params() Params { return m.cfg.Params() }
 
 // forget removes a closed PChannelIndexManager from the Manager.
 func (m *Manager) forget(c *PChannelIndexManager) {

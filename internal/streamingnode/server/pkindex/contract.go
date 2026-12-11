@@ -76,12 +76,49 @@ type FlushArgs struct {
 	CheckpointTimeTick uint64
 }
 
-// Committer commits primary key index flushes to the manifest service.
+// MaxRecoveryManifests is the largest number of refs in one
+// GetRecoveryManifests call.
+const MaxRecoveryManifests = 1000
+
+// VChannelRef names a vchannel for GetRecoveryManifests.
+type VChannelRef struct {
+	CollectionID int64
+	VChannel     string
+}
+
+// RecoveryManifest is one item of a GetRecoveryManifests answer.
+type RecoveryManifest struct {
+	Found   bool
+	Version int64
+	// BodyKey is the object key of the manifest body at Version, empty when
+	// Found is false.
+	BodyKey string
+	// Err is the per-vchannel error, nil when the lookup of this item succeeded.
+	Err error
+}
+
+// ManifestReader reads the manifest pointers and bodies of a pchannel at the
+// WAL open. A lookup carries no term and is not fenced: the manifest service
+// fences a flush through the pchannel meta of the streaming coordinator.
+type ManifestReader interface {
+	// GetRecoveryManifests returns the manifest pointer of every vchannel in
+	// refs, in the same order as refs. An item that fails has its own Err. The
+	// caller sends at most MaxRecoveryManifests refs in one call.
+	GetRecoveryManifests(ctx context.Context, refs []VChannelRef) ([]RecoveryManifest, error)
+	// ReadManifest reads the manifest body at bodyKey, the BodyKey of a
+	// RecoveryManifest. A body that does not exist or does not decode returns
+	// an error marked pkroot.ErrCorrupted.
+	ReadManifest(ctx context.Context, bodyKey string) (ManifestView, error)
+}
+
+// Committer talks to the manifest service for the primary key indexes of a
+// node: it reads manifests at WAL open and commits flushes.
 //
-// The call returns an error that matches ErrFenced when the pchannel is
+// CommitFlush returns an error that matches ErrFenced when the pchannel is
 // assigned to a higher term, ErrSSTReclaimed when the tables need new IDs, and
 // ErrRejected when a retry cannot fix the error.
 type Committer interface {
+	ManifestReader
 	// CommitFlush applies a flush and returns the complete manifest after
 	// it. A retry with the same arguments after a lost response returns the
 	// manifest that the first call committed.

@@ -2518,6 +2518,7 @@ func TestPKIndexEnabledConfig(t *testing.T) {
 	assert.Equal(t, int64(64*1024*1024), params.StreamingCfg.PKIndexHandoverActiveBytes.GetAsSize())
 	assert.Equal(t, int64(2*1024*1024*1024), params.StreamingCfg.PKIndexHandoverTailBytes.GetAsSize())
 	assert.Equal(t, 60*time.Second, params.StreamingCfg.PKIndexHandoverMaxBackoff.GetAsDurationByParse())
+	assert.Equal(t, 64, params.StreamingCfg.PKIndexRecoveryManifestReadConcurrency.GetAsInt())
 	assert.NoError(t, params.Save(item.Key, "true"))
 	assert.True(t, item.GetAsBool())
 	assert.NoError(t, params.Reset(item.Key))

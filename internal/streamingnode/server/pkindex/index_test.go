@@ -47,29 +47,27 @@ func TestReopenedIndexStartsEmpty(t *testing.T) {
 	idx.reopen(t)
 	require.Empty(t, idx.committer.manifest(testVChannel).SSTs)
 
-	assert.Empty(t, idx.eng.FrozenGenerations())
-	assert.NoDirExists(t, idx.sstStore.dir)
+	assert.Empty(t, idx.eng.FrozenGenerations(), "the engine directory is wiped at the open")
+	assert.DirExists(t, idx.sstStore.dir, "the sst directory stays for warm start")
 	assert.Zero(t, idx.segmentOf(t, 1), "the old key is gone")
 
 	idx.insert(t, 20, 3)
 	assert.EqualValues(t, 20, idx.segmentOf(t, 3))
 }
 
-// TestLeftoverInSSTDirOnlyIsRemovedAtOpen checks that a file left in the
-// sst directory alone, such as a download that did not finish, is removed
-// at open, and the Index starts empty.
-func TestLeftoverInSSTDirOnlyIsRemovedAtOpen(t *testing.T) {
+// TestOpenKeepsSSTDirForInstall checks that openIndex preserves the local sst
+// directory (warm start); stale files are removed when Install reconciles it.
+func TestOpenKeepsSSTDirForInstall(t *testing.T) {
 	idx := openTestIndex(t)
 	idx.Close(context.Background())
-	require.NoError(t, os.RemoveAll(indexDir(idx.root, testVChannel)))
-	sstDir := filepath.Join(indexDir(idx.root, testVChannel), "sst")
+	require.NoError(t, os.RemoveAll(IndexDir(idx.root, testVChannel)))
+	sstDir := filepath.Join(IndexDir(idx.root, testVChannel), "sst")
 	require.NoError(t, os.MkdirAll(sstDir, 0o755))
-	// A download that did not finish, and no engine directory.
 	leftover := filepath.Join(sstDir, "1001.sst.download-123")
 	require.NoError(t, os.WriteFile(leftover, []byte("partial"), 0o600))
 
 	idx.open(t)
-	assert.NoDirExists(t, sstDir)
+	assert.FileExists(t, leftover, "open keeps sst/ until Install reconciles it")
 	assert.Empty(t, idx.eng.FrozenGenerations())
 	assert.Zero(t, idx.segmentOf(t, 1))
 }

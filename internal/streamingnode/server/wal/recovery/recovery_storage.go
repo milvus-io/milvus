@@ -5,6 +5,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	snpkindex "github.com/milvus-io/milvus/internal/streamingnode/server/pkindex"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/idempotencyview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
@@ -37,6 +38,10 @@ type RecoverySnapshot struct {
 	// SummaryRecovery preserves ordered chunk boundaries for the startup fast path.
 	// SummarySnapshots remains the compatibility view of the same Records.
 	SummaryRecovery *idempotencyview.RecoverySnapshot
+	// PKIndex is the primary key index of the pchannel, nil when the node has
+	// no index. RecoveryStorage owns it and closes it with the WAL; the write
+	// path only borrows it through InterceptorBuildParam.PKIndexLookup.
+	PKIndex *snpkindex.PChannelIndexManager
 }
 
 type dirtyPersistSnapshot struct {

@@ -293,6 +293,15 @@ var (
 		Help: "Total logical active bytes across dirty vchannel primary key indexes on a pchannel",
 	}, WALChannelLabelName)
 
+	// StreamingNodePKIndexFatalTotal counts the failures of the primary key
+	// index that make a WAL unavailable, by the class of the error: io,
+	// corrupted, unavailable or other. The log line of the failure names the
+	// pchannel and the vchannel.
+	StreamingNodePKIndexFatalTotal = newStreamingNodeCounterVec(prometheus.CounterOpts{
+		Name: "pkindex_fatal_total",
+		Help: "Primary key index failures that made the WAL unavailable, by error class",
+	}, "class")
+
 	// WAL WAL metrics
 	WALInfo = newWALGaugeVec(prometheus.GaugeOpts{
 		Name: "info",
@@ -788,6 +797,7 @@ func RegisterStreamingNode(registry *prometheus.Registry) {
 	registry.MustRegister(StreamingNodePKIndexPendingHandovers)
 	registry.MustRegister(StreamingNodePKIndexFrozenGenerations)
 	registry.MustRegister(StreamingNodePKIndexActiveBytes)
+	registry.MustRegister(StreamingNodePKIndexFatalTotal)
 
 	registerWAL(registry)
 	RegisterLoggingMetrics(registry)

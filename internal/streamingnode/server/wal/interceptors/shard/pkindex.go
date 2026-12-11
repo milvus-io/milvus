@@ -33,11 +33,13 @@ import (
 	"github.com/milvus-io/milvus/internal/util/function"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 var _ interceptors.WriteGuard = (*pkIndexAdapter)(nil)
@@ -122,7 +124,13 @@ func (a *pkIndexAdapter) Acquire(ctx context.Context, msg message.MutableMessage
 	if a.replicateRole != nil && a.replicateRole() == replicateutil.RoleSecondary {
 		return ctx, noopPKIndexRelease, nil
 	}
-	target, ok := a.lookup.Lookup(msg.VChannel())
+	target, ok, err := a.lookup.Lookup(msg.VChannel())
+	if err != nil {
+		if errors.Is(err, pkindex.ErrUnavailable) {
+			return ctx, nil, status.NewInner("primary key index unavailable on vchannel %s: %v", msg.VChannel(), err)
+		}
+		return ctx, nil, status.NewUnrecoverableError("primary key index lookup failed on vchannel %s: %v", msg.VChannel(), err)
+	}
 	if !ok || target.Decider == nil {
 		return ctx, noopPKIndexRelease, nil
 	}
@@ -210,6 +218,42 @@ func (a *pkIndexAdapter) Acquire(ctx context.Context, msg message.MutableMessage
 		intent.InDoubt(newTT)
 	}
 	return context.WithValue(ctx, pkIndexAttemptKey{}, attempt), release, nil
+}
+
+// pkIndexCollectionOpener is an optional extension of interceptors.PKIndexLookup
+// implemented by the WAL opener adapter to open a newly created collection's
+// index synchronously while holding the vchannel exclusive lock.
+type pkIndexCollectionOpener interface {
+	OpenCollection(ctx context.Context, vchannel string, collectionID int64, pkDataType schemapb.DataType) error
+}
+
+// onCreateCollection opens the primary key index of a newly created collection
+// after CreateCollection append succeeds (still under the vchannel exclusive
+// lock), so subsequent writes see the index before RecoveryStorage observes the
+// CreateCollection message.
+//
+// TODO: switch enabling from CreateCollection to CreateIndex(PRIMARY_KEY) when
+// M1/M11 lands.
+func (a *pkIndexAdapter) onCreateCollection(ctx context.Context, vchannel string, collectionID int64, schema *schemapb.CollectionSchema) {
+	if a == nil || schema == nil {
+		return
+	}
+	opener, ok := a.lookup.(pkIndexCollectionOpener)
+	if !ok {
+		return
+	}
+	pkField, err := typeutil.GetPrimaryFieldSchema(schema)
+	if err != nil || pkField.GetAutoID() {
+		return
+	}
+	dt := pkField.GetDataType()
+	if dt != schemapb.DataType_Int64 && dt != schemapb.DataType_VarChar {
+		return
+	}
+	if err := opener.OpenCollection(ctx, vchannel, collectionID, dt); err != nil {
+		mlog.Error(ctx, "failed to open primary key index on CreateCollection",
+			mlog.FieldVChannel(vchannel), mlog.FieldCollectionID(collectionID), mlog.Err(err))
+	}
 }
 
 // buildUpsertWithCompanionDeletes returns a new Upsert V2 message with
