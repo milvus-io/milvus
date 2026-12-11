@@ -452,6 +452,11 @@ func (m *ExternalCollectionRefreshMeta) transitionFrozenRefresh(jobID int64, tar
 			return true, nil
 		}
 		phase := job.GetFrozenRefreshPhase()
+		if group, ok := m.collectionJobs.Get(job.GetCollectionId()); ok {
+			if locked := group.decisions[jobID]; locked != frozenNone && locked != target {
+				return true, nil
+			}
+		}
 		switch target {
 		case frozenPreparing:
 			if jobID == 0 {
@@ -473,9 +478,6 @@ func (m *ExternalCollectionRefreshMeta) transitionFrozenRefresh(jobID int64, tar
 				return true, nil
 			}
 			if group, ok := m.collectionJobs.Get(job.GetCollectionId()); ok {
-				if locked := group.decisions[jobID]; locked != frozenNone && locked != frozenCommitting {
-					return true, nil
-				}
 				if group.decisions == nil {
 					group.decisions = make(map[int64]datapb.FrozenRefreshPhase)
 				}
@@ -486,9 +488,6 @@ func (m *ExternalCollectionRefreshMeta) transitionFrozenRefresh(jobID int64, tar
 				return true, nil
 			}
 			if group, ok := m.collectionJobs.Get(job.GetCollectionId()); ok {
-				if locked := group.decisions[jobID]; locked != frozenNone && locked != frozenAborting {
-					return true, nil
-				}
 				if group.decisions == nil {
 					group.decisions = make(map[int64]datapb.FrozenRefreshPhase)
 				}

@@ -6571,6 +6571,8 @@ class TestExternalNoRawData(ExternalTableTestBase):
             client, collection_name=coll, external_source=v2["url"], external_spec=spec
         )[0]
         deadline = time.monotonic() + REFRESH_TIMEOUT
+        attempts = 0
+        observed_in_flight = []
         while time.monotonic() < deadline:
             progress = self.get_refresh_external_collection_progress(client, job_id=job)[0]
             assert progress.state != "RefreshFailed", progress.reason
@@ -6578,9 +6580,14 @@ class TestExternalNoRawData(ExternalTableTestBase):
                 break
             client.release_collection(coll)
             client.load_collection(coll)
+            stats_rows = int(client.get_collection_stats(coll)["row_count"])
             self._assert_frozen_generation(client, coll, v1["url"], old, new)
+            attempts += 1
+            observed_in_flight.append((progress.state, progress.progress, stats_rows))
         else:
             pytest.fail(f"Frozen refresh {job} did not complete")
+        log.info(f"concurrent cold-load summary: attempts={attempts}, observed={observed_in_flight}")
+        assert attempts > 0, "refresh finished before any concurrent cold load ran"
         self._remove_source_and_cold_reload(client, coll, minio_env, v2, new)
         self._assert_frozen_generation(client, coll, v2["url"], new)
 
