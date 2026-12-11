@@ -480,6 +480,11 @@ message SegmentInfo {
   // instead of iterating Binlogs/Statslogs/Deltalogs for scheduling
   // decisions (compaction, load balancing, GC). See message Statistics.
   Statistics stats = 38;
+  // Job ID of the last external collection refresh patch committed to this segment.
+  // Persisted atomically with manifest_path so crash recovery recognizes an applied
+  // refresh patch even if a subsequent index or stats commit advances manifest_path.
+  // Tag 45 matches master SegmentInfo wire numbering.
+  int64 last_external_refresh_job_id = 45;
 }
 
 // Statistics carries aggregate metrics for a segment so DataCoord can make
@@ -1264,6 +1269,7 @@ message VectorScalarIndexInfo {
   string index_name = 9;                   // Index name for multi-index-per-field lookup
   index.IndexStorePathVersion index_store_path_version = 10;
   string index_type = 11;
+  index.IndexEncryptionState encryption_state = 13;
 }
 
 // CopySegmentResult contains the complete result of a copy segment operation
@@ -1668,6 +1674,18 @@ message QuerySlotResponse {
   common.Status status = 1;
   int64 available_slots = 2;
   string version = 3; // Kept for wire compatibility; new schedulers do not use it
+  // Master uses tag 4 for shared-index copies and reserves the retired tag 5.
+  reserved 4, 5;
+  // Two-dimensional report. A worker that predates it leaves total_* at zero,
+  // and a coordinator that sees total_memory == 0 places on available_slots.
+  // available_cpu = total_cpu - sum(cpu of accepted, unfinished tasks).
+  // available_memory = max(total_memory - sum(memory of accepted, unfinished tasks), 0).
+  int64 total_cpu = 6;
+  int64 available_cpu = 7;
+  int64 total_memory = 8;   // bytes
+  int64 available_memory = 9; // bytes
+  // No accepted background work.
+  bool idle = 10;
 }
 
 enum CompactionTaskState {
@@ -1853,6 +1871,9 @@ message ExternalCollectionRefreshTask {
   string result_path = 22;
   // SHA-256 checksum of the serialized task result payload.
   bytes result_checksum = 23;
+  // Catalog manifest paths of owned baseline segments captured when the task
+  // was dispatched to a worker, used for exact-base CAS on same-ID patches.
+  map<int64, string> owned_segment_base_manifests = 24;
 }
 
 message GetRefreshExternalCollectionProgressResponse {
@@ -2173,7 +2194,7 @@ enum ExportSnapshotJobState {
   ExportSnapshotJobPublishing = 5;
 }
 
-// ExportSnapshotJob is the constant-size durable record owned by DataCoord.
+// ExportSnapshotJob stores frozen inputs and publication state, never file lists.
 // external_spec is retained only while the job is non-terminal.
 message ExportSnapshotJob {
   int64 job_id = 1;
@@ -2198,6 +2219,10 @@ message ExportSnapshotJob {
   string snapshot_metadata_uri = 20;
   int64 pin_id = 21;
   int64 total_bytes = 22;
+  SnapshotExportCopyRequest copy_request = 23;
+  bool copy_plan_complete = 24;
+  int64 copy_segment_count = 25;
+  int64 copy_segments_per_task = 26;
 }
 
 message ExportSnapshotJobInfo {
@@ -2232,4 +2257,45 @@ message SnapshotSummary {
   // Same Milvus timestamp and semantics as DescribeSnapshot.create_ts.
   int64 create_ts = 2;
   string description = 3;
+}
+
+// One durable segment-range copy task. Results persist only at completion.
+message SnapshotExportCopyTask {
+  int64 task_id = 1;
+  int64 node_id = 2;
+  int64 segment_start = 3;
+  int64 segment_end = 4;
+  SnapshotExportCopyResponse result = 5;
+  bool retired = 6;
+}
+
+message SnapshotExportCopyRequest {
+  string cluster_id = 1;
+  int64 job_id = 2;
+  int64 task_id = 3;
+  uint64 deadline_time = 4;
+  index.StorageConfig source_storage_config = 5;
+  string target_uri = 6; // UUID-namespaced job root, shared by all range tasks.
+  string external_spec = 7;
+  string snapshot_metadata_path = 8;
+  int64 snapshot_id = 9;
+  int64 collection_id = 10;
+  int64 segment_start = 11;
+  int64 segment_end = 12;
+  // Scheduler weight frozen by DataCoord; zero defaults to one slot.
+  int64 task_slot = 13;
+}
+
+message SnapshotExportCopyResponse {
+  common.Status status = 1;
+  int64 task_id = 2;
+  ImportTaskStateV2 state = 3;
+  string reason = 4;
+  int64 copied_files = 5;
+  int64 copied_bytes = 6;
+  int64 total_files = 7;
+  // Master uses tag 8 for summary-mode snapshot resolved_build_ids.
+  reserved 8;
+  // BuildIDs excluded from exported segment artifacts (e.g. retired JSON flat indexes).
+  repeated int64 retired_build_ids = 9;
 }

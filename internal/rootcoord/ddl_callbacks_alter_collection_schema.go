@@ -88,6 +88,9 @@ func (c *Core) broadcastAlterCollectionSchemaAdd(ctx context.Context, broadcaste
 	}
 	if plan.HasField() {
 		if plan.Kind == schemautil.AlterSchemaAddStructSubField {
+			// Admission markers belong to the prepared WAL schema. Keep the
+			// request reusable when later validation or broadcasting fails.
+			plan.Field = proto.Clone(plan.Field).(*schemapb.FieldSchema)
 			if err := prepareAlterSchemaAddStructSubField(coll, plan); err != nil {
 				return err
 			}
@@ -128,6 +131,13 @@ func (c *Core) broadcastAlterCollectionSchemaAdd(ctx context.Context, broadcaste
 	schema, properties, err := buildAlterSchemaAddSchema(coll, plan)
 	if err != nil {
 		return err
+	}
+	if plan.Kind == schemautil.AlterSchemaAddStructSubField {
+		if err := alignMilvusTableAddedStructFields(ctx, coll, schema); err != nil {
+			return err
+		}
+		properties = updateMaxFieldIDProperty(properties, maxAssignedFieldIDFromSchema(schema))
+		schema.Properties = properties
 	}
 	if err := validateSchemaEvolution(coll, schema); err != nil {
 		return err
@@ -346,20 +356,34 @@ func prepareAlterSchemaAddStructSubField(coll *model.Collection, plan *schemauti
 	if !field.GetElementNullable() {
 		return merr.WrapErrParameterInvalidMsg("added sub-field %q of struct field %q must set element_nullable=true", originalName, parent.Name)
 	}
-	if err := schemautil.FillAddedStructSubFieldMaxCapacity(model.MarshalStructArrayFieldModel(parent), field); err != nil {
+	parentSchema := model.MarshalStructArrayFieldModel(parent)
+	if err := schemautil.FillAddedStructSubFieldMaxCapacity(parentSchema, field); err != nil {
 		return err
 	}
-	if err := validateAddedStructSubFieldProperties(originalName, field); err != nil {
+	validationField := field
+	schemaPB := coll.ToCollectionSchemaPB()
+	if typeutil.IsExternalCollection(schemaPB) {
+		allowShortName := !typeutil.NewStorageColumnResolver(schemaPB).IsMilvusTable()
+		mapping, err := schemautil.NormalizeExternalStructSubFieldMapping(parentSchema, originalName, field.GetExternalField(), allowShortName)
+		if err != nil {
+			return err
+		}
+		field.ExternalField = mapping
+		validationField = typeutil.Clone(field)
+		validationField.ExternalField = ""
+	}
+	if err := validateAddedStructSubFieldProperties(originalName, validationField); err != nil {
 		return err
 	}
-	if err := schemautil.RejectStructSubFieldOriginMarker(field); err != nil {
+	if err := schemautil.RejectInternalFieldTypeParams(field); err != nil {
 		return err
 	}
 	// Only the added sub-field: stored siblings may carry these params from an
 	// earlier version, so the merged struct below is not checked for them.
-	if err := schemautil.RejectStructSubFieldTextMatch(field); err != nil {
+	if err := schemautil.ValidateStructSubFieldTextMatch(field); err != nil {
 		return err
 	}
+	schemautil.MarkStructSubFieldTextMatch(field)
 	// Segments written before this add have no column for the new sub-field;
 	// the marker keeps it from becoming the only remaining sub-field, which
 	// would leave those segments without a stored sibling (see
@@ -370,7 +394,7 @@ func prepareAlterSchemaAddStructSubField(coll *model.Collection, plan *schemauti
 	if typeutil.IsNestedArrayTypeSchema(field.GetTypeSchema()) {
 		field.TypeSchema.Nullable = parent.Nullable
 	}
-	merged := proto.Clone(model.MarshalStructArrayFieldModel(parent)).(*schemapb.StructArrayFieldSchema)
+	merged := proto.Clone(parentSchema).(*schemapb.StructArrayFieldSchema)
 	merged.Fields = append(merged.Fields, proto.Clone(field).(*schemapb.FieldSchema))
 	if err := checkStructArrayFieldSchema([]*schemapb.StructArrayFieldSchema{merged}); err != nil {
 		return err
@@ -457,6 +481,9 @@ func buildAlterSchemaAddSchema(coll *model.Collection, plan *schemautil.AlterSch
 
 // broadcastAlterCollectionSchemaDrop handles DropRequest: dropping fields or functions.
 func (c *Core) broadcastAlterCollectionSchemaDrop(ctx context.Context, broadcaster broadcaster.BroadcastAPI, coll *model.Collection, req *milvuspb.AlterCollectionSchemaRequest) error {
+	if typeutil.IsExternalCollection(coll.ToCollectionSchemaPB()) {
+		return merr.WrapErrOperationNotSupportedMsg("external collections do not support dropping fields or functions")
+	}
 	dropReq := req.GetAction().GetDropRequest()
 	if dropReq == nil {
 		return merr.WrapErrParameterInvalidMsg("drop_request is nil")

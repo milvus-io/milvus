@@ -149,6 +149,9 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     bool
     HasColumnInLoadedManifest(const std::string& column_name) const override;
 
+    bool
+    HasFieldInLoadedManifest(FieldId field_id) const override;
+
     std::vector<PinWrapper<const index::IndexBase*>>
     PinIndex(milvus::OpContext* op_ctx,
              FieldId field_id,
@@ -179,10 +182,6 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                  DataType data_type,
                  bool any_type,
                  bool is_array) const override;
-
-    std::string
-    GetJsonFlatIndexNestedPath(FieldId field_id,
-                               std::string_view query_path) const override;
 
     bool
     Contain(const PkType& pk) const override;
@@ -379,6 +378,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     };
 
     struct PublishedSegmentState {
+        exec::ExprCacheGenerationPtr expr_cache_generation =
+            std::make_shared<exec::ExprCacheGeneration>();
         SchemaPtr schema;
         std::shared_ptr<const SegmentLoadInfo> load_info;
         std::shared_ptr<const RuntimeResourceState> runtime;
@@ -574,6 +575,18 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         const int64_t* seg_offsets,
         int64_t count,
         const std::vector<std::string>& dynamic_field_names) const;
+
+    void
+    bulk_subscript_from_state(
+        const std::shared_ptr<const PublishedSegmentState>& snapshot,
+        milvus::OpContext* op_ctx,
+        FieldId field_id,
+        DataType data_type,
+        const int64_t* seg_offsets,
+        int64_t count,
+        void* data,
+        TargetBitmap& valid_map,
+        bool small_int_raw_type) const;
 
     // Rebind a request-scoped SegmentReadSnapshot to the concrete published
     // state, sharing the snapshot's shared_ptr ownership (one ref-count bump)
@@ -1392,6 +1405,11 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                  const int64_t* seg_offsets,
                  int64_t count) const;
 
+    cachinglayer::PinWrapper<const index::IndexBase*>
+    PinScalarValueIndexFromState(const PublishedSegmentState& state,
+                                 milvus::OpContext* op_ctx,
+                                 FieldId field_id) const;
+
     // State-parameterized twins of get_raw_data / get_vector / get_emb_list
     // (Phase 4): the per-field fill chain reads one pinned snapshot end to
     // end. The public entry points below keep their frozen signatures and
@@ -2112,7 +2130,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     void
     LoadColumnGroups(
         const std::shared_ptr<milvus_storage::api::ColumnGroups>& column_groups,
-        const std::shared_ptr<milvus_storage::api::Properties>& properties,
+        const std::shared_ptr<const milvus_storage::api::Properties>&
+            properties,
         std::vector<std::pair<int, std::vector<FieldId>>>& cg_field_ids,
         const SegmentLoadInfo& segment_load_info,
         const SchemaPtr& schema_snapshot,
@@ -2132,7 +2151,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     void
     LoadColumnGroup(
         const std::shared_ptr<milvus_storage::api::ColumnGroups>& column_groups,
-        const std::shared_ptr<milvus_storage::api::Properties>& properties,
+        const std::shared_ptr<const milvus_storage::api::Properties>&
+            properties,
         int64_t index,
         const std::vector<FieldId>& milvus_field_ids,
         const SegmentLoadInfo& segment_load_info,
@@ -2411,6 +2431,12 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         CheckStructProviderNotDropped(schema, load_info, struct_name, 0);
     }
 
+    // Holds the shared side of mutex_, as Search and Retrieve do.
+    std::shared_lock<std::shared_mutex>
+    TestAcquireSharedLock() const {
+        return std::shared_lock<std::shared_mutex>(mutex_);
+    }
+
     bool
     TestReadGateWriterPending() const {
         return operation_gate_.WriterPending();
@@ -2447,7 +2473,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     std::shared_ptr<ChunkedColumnInterface>
     TestStageLoadColumnGroupWithReader(
         const std::shared_ptr<milvus_storage::api::ColumnGroups>& column_groups,
-        const std::shared_ptr<milvus_storage::api::Properties>& properties,
+        const std::shared_ptr<const milvus_storage::api::Properties>&
+            properties,
         int64_t index,
         const std::vector<FieldId>& field_ids,
         const SegmentLoadInfo& segment_load_info,
@@ -2487,7 +2514,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     std::vector<std::shared_ptr<ChunkedColumnInterface>>
     TestStageLoadColumnGroupsWithReader(
         const std::shared_ptr<milvus_storage::api::ColumnGroups>& column_groups,
-        const std::shared_ptr<milvus_storage::api::Properties>& properties,
+        const std::shared_ptr<const milvus_storage::api::Properties>&
+            properties,
         std::vector<std::pair<int, std::vector<FieldId>>> cg_field_ids,
         const SegmentLoadInfo& segment_load_info,
         const SchemaPtr& schema_snapshot,
@@ -2637,7 +2665,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         PublishedSegmentState* staged_state,
         const std::shared_ptr<const PublishedSegmentState>& current,
         StateDelta& final_delta,
-        Verifier&& verifier) {
+        Verifier&& verifier,
+        bool is_proxy_column = false) {
         std::lock_guard<std::mutex> reopen_guard(reopen_mutex_);
         StagedStateCommitter committer(*this, runtime.get(), staged_state);
         load_field_data_common(field_id,
@@ -2645,7 +2674,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                                num_rows,
                                data_type,
                                /*enable_mmap=*/false,
-                               /*is_proxy_column=*/false,
+                               is_proxy_column,
                                *current->load_info,
                                schema_snapshot,
                                std::nullopt,

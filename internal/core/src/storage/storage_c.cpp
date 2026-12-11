@@ -21,7 +21,9 @@
 #include <string>
 
 #include "PluginInterface.h"
+#include "common/CGoCatch.h"
 #include "common/EasyAssert.h"
+#include "common/init_c.h"
 #include "monitor/scope_metric.h"
 #include "storage/FileWriter.h"
 #include "storage/LocalChunkManager.h"
@@ -34,6 +36,7 @@
 #include "storage/Types.h"
 #include "storage/Util.h"
 #include "storage/loon_ffi/property_singleton.h"
+#include "storage/loon_ffi/util.h"
 #include "milvus-storage/thread_pool.h"
 
 CStatus
@@ -103,9 +106,48 @@ InitRemoteChunkManagerSingleton(CStorageConfig c_storage_config) {
         }
         storage_config.use_crc32c_checksum =
             c_storage_config.use_crc32c_checksum;
+        storage_config.talon_mode = c_storage_config.talon_mode;
+        storage_config.talon_enabled_stages =
+            c_storage_config.talon_enabled_stages;
+        storage_config.talon_small_read_threshold =
+            c_storage_config.talon_small_read_threshold;
+        storage_config.talon_coordinator =
+            c_storage_config.talon_coordinator != nullptr
+                ? c_storage_config.talon_coordinator
+                : "";
+        storage_config.talon_block_size = c_storage_config.talon_block_size;
+        if (c_storage_config.talon_namespace != nullptr) {
+            storage_config.talon_namespace = c_storage_config.talon_namespace;
+        }
+        storage_config.talon_max_idle_per_addr =
+            c_storage_config.talon_max_idle_per_addr;
+        storage_config.talon_enable_for_external_table =
+            c_storage_config.talon_enable_for_external_table;
         milvus::storage::RemoteChunkManagerSingleton::GetInstance().Init(
             storage_config);
 
+        return milvus::SuccessCStatus();
+    } catch (std::exception& e) {
+        return milvus::FailureCStatus(&e);
+    }
+}
+
+CStatus
+InitS3CrtQueueSizes(uint32_t crt_queue_sizes) {
+    try {
+        milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
+            .SetS3CrtQueueSizes(crt_queue_sizes);
+        return milvus::SuccessCStatus();
+    } catch (std::exception& e) {
+        return milvus::FailureCStatus(&e);
+    }
+}
+
+CStatus
+InitAzureForceFlatNamespace(bool enabled) {
+    try {
+        milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
+            .SetAzureForceFlatNamespace(enabled);
         return milvus::SuccessCStatus();
     } catch (std::exception& e) {
         return milvus::FailureCStatus(&e);
@@ -175,6 +217,29 @@ InitDiskFileWriterConfig(CDiskWriteConfig c_disk_write_config) {
     } catch (std::exception& e) {
         return milvus::FailureCStatus(&e);
     }
+}
+
+CStatus
+InitStorageRuntime(const int cpu_threads, const int io_threads) {
+    try {
+        if (cpu_threads <= 0 || io_threads <= 0) {
+            return milvus::FailureCStatus(
+                milvus::ConfigInvalid,
+                "storage runtime thread counts must be positive");
+        }
+        const auto status = milvus_storage::ConfigureStorageRuntime(
+            static_cast<uint32_t>(cpu_threads),
+            static_cast<uint32_t>(io_threads));
+        if (!status.ok()) {
+            // Storage reports late/duplicate Tokio initialization as Invalid.
+            // With validated counts this is a runtime setup failure, not bad input.
+            return milvus::FailureCStatus(milvus::UnexpectedError,
+                                          status.ToString());
+        }
+        UpdateArrowIOThreadPoolMetrics();
+        return milvus::SuccessCStatus();
+    }
+    CGO_CATCH_AND_RETURN_CSTATUS
 }
 
 CStatus
@@ -339,29 +404,47 @@ InitPluginLoader(const char* plugin_path) {
 
 CStatus
 PutOrRefPluginContext(CPluginContext c_plugin_context) {
-    auto cipherPluginPtr =
-        milvus::storage::PluginLoader::GetInstance().getCipherPlugin();
-    if (!cipherPluginPtr) {
+    try {
+        if (!c_plugin_context.key || !*c_plugin_context.key) {
+            return milvus::FailureCStatus(milvus::InvalidParameter,
+                                          "missing plugin context key");
+        }
+        auto cipherPluginPtr =
+            milvus::storage::PluginLoader::GetInstance().getCipherPlugin();
+        if (!cipherPluginPtr) {
+            return milvus::FailureCStatus(milvus::UnexpectedError,
+                                          "cipher plugin not loaded");
+        }
+        cipherPluginPtr->Update(c_plugin_context.ez_id,
+                                c_plugin_context.collection_id,
+                                std::string(c_plugin_context.key));
+        return milvus::SuccessCStatus();
+    } catch (const std::exception& e) {
+        return milvus::FailureCStatus(&e);
+    } catch (...) {
         return milvus::FailureCStatus(milvus::UnexpectedError,
-                                      "cipher plugin not loaded");
+                                      "unknown exception");
     }
-    cipherPluginPtr->Update(c_plugin_context.ez_id,
-                            c_plugin_context.collection_id,
-                            std::string(c_plugin_context.key));
-    return milvus::SuccessCStatus();
 }
 
 CStatus
 UnRefPluginContext(CPluginContext c_plugin_context) {
-    auto cipherPluginPtr =
-        milvus::storage::PluginLoader::GetInstance().getCipherPlugin();
-    if (!cipherPluginPtr) {
+    try {
+        auto cipherPluginPtr =
+            milvus::storage::PluginLoader::GetInstance().getCipherPlugin();
+        if (!cipherPluginPtr) {
+            return milvus::FailureCStatus(milvus::UnexpectedError,
+                                          "cipher plugin not loaded");
+        }
+        cipherPluginPtr->Update(
+            c_plugin_context.ez_id, c_plugin_context.collection_id, "");
+        return milvus::SuccessCStatus();
+    } catch (const std::exception& e) {
+        return milvus::FailureCStatus(&e);
+    } catch (...) {
         return milvus::FailureCStatus(milvus::UnexpectedError,
-                                      "cipher plugin not loaded");
+                                      "unknown exception");
     }
-    cipherPluginPtr->Update(
-        c_plugin_context.ez_id, c_plugin_context.collection_id, "");
-    return milvus::SuccessCStatus();
 }
 
 CStatus

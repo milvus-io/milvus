@@ -104,6 +104,9 @@ CreateArrowBuilder(DataType data_type,
                    int dim,
                    bool nullable = false);
 
+const std::string&
+GetGeometryDefaultWkb(const DefaultValueType& value);
+
 /// \brief Utility function to create arrow:Scalar from FieldMeta.default_value
 ///
 /// Construct a arrow::Scalar based on input field meta
@@ -337,12 +340,14 @@ DrainFuture(std::future<T>& future) noexcept {
 }
 
 std::vector<FieldDataPtr>
-GetFieldDatasFromStorageV2(std::vector<std::vector<std::string>>& remote_files,
-                           int64_t field_id,
-                           DataType data_type,
-                           DataType element_type,
-                           int64_t dim,
-                           milvus_storage::ArrowFileSystemPtr fs);
+GetFieldDatasFromStorageV2(
+    std::vector<std::vector<std::string>>& remote_files,
+    int64_t field_id,
+    DataType data_type,
+    DataType element_type,
+    int64_t dim,
+    milvus_storage::ArrowFileSystemPtr fs,
+    std::optional<proto::schema::TypeSchema> array_type = std::nullopt);
 
 // Streams the field's data out of a storage-v3 manifest batch by batch,
 // invoking `consumer` on the calling thread in batch order. Batch decoding
@@ -371,6 +376,12 @@ constexpr int64_t kStreamingInflightBytes = 512LL << 20;
 // are enough to keep fetch and decode overlapped.
 constexpr int64_t kAccumulatingInflightBytes = 64LL << 20;
 
+std::optional<size_t>
+ReadFieldDataFromManifestInto(const std::string& manifest_path,
+                              const FileManagerContext& context,
+                              size_t expected_rows,
+                              const std::function<uint8_t*()>& allocate);
+
 void
 IterateFieldDataFromManifest(
     const std::string& manifest_path,
@@ -381,7 +392,8 @@ IterateFieldDataFromManifest(
     std::optional<DataType> element_type,
     std::optional<StorageColumnMapping> storage_column_mapping,
     const std::function<void(FieldDataPtr)>& consumer,
-    int64_t max_inflight_bytes = kStreamingInflightBytes);
+    int64_t max_inflight_bytes = kStreamingInflightBytes,
+    std::optional<proto::schema::TypeSchema> array_type = std::nullopt);
 
 std::vector<FieldDataPtr>
 GetFieldDatasFromManifest(
@@ -391,7 +403,8 @@ GetFieldDatasFromManifest(
     std::optional<DataType> data_type,
     int64_t dim,
     std::optional<DataType> element_type,
-    std::optional<StorageColumnMapping> storage_column_mapping = std::nullopt);
+    std::optional<StorageColumnMapping> storage_column_mapping = std::nullopt,
+    std::optional<proto::schema::TypeSchema> array_type = std::nullopt);
 
 std::vector<FieldDataPtr>
 GetTextFieldDatasFromManifest(
@@ -438,6 +451,23 @@ CreateFieldDataFromDefaultValue(
     bool nullable,
     int64_t element_count,
     const std::optional<DefaultValueType>& default_value);
+
+// Count total elements across a sibling batch for a physically absent struct
+// text child while validating non-nullable row compatibility.
+int64_t
+CountMissingStructTextElements(const FieldMeta& meta,
+                               const FieldDataPtr& sibling);
+
+// Open a manifest once and return the first candidate field physically
+// present in its column groups, preserving candidate priority order.
+std::optional<proto::schema::FieldSchema>
+SelectPresentManifestField(
+    const std::string& manifest_path,
+    const std::shared_ptr<const milvus_storage::api::Properties>&
+        loon_ffi_properties,
+    const std::vector<proto::schema::FieldSchema>& candidates,
+    const std::unordered_map<int64_t, StorageColumnMapping>&
+        storage_column_mappings);
 
 int64_t
 GetByteSizeOfFieldDatas(const std::vector<FieldDataPtr>& field_datas);
@@ -543,6 +573,11 @@ std::vector<int64_t>
 GetPackedFileColumnFieldIDs(const milvus_storage::ArrowFileSystemPtr& fs,
                             const std::string& filepath);
 
+std::vector<int64_t>
+GetPackedFileColumnFieldIDs(const milvus_storage::ArrowFileSystemPtr& fs,
+                            const std::string& filepath,
+                            const parquet::ReaderProperties& reader_properties);
+
 // Convert a single row of an Arrow ListArray to a protobuf ScalarField.
 // The element type is inferred from the ListArray's value type.
 // Supported value types: BOOL, INT8, INT16, INT32, INT64, FLOAT, DOUBLE, STRING.
@@ -607,12 +642,14 @@ ConvertTimestampToInt64(const arrow::ArrayVector& arrays);
 //
 std::shared_ptr<arrow::Array>
 NormalizeExternalArrow(const std::shared_ptr<arrow::Array>& array,
-                       const FieldMeta& field_meta);
+                       const FieldMeta& field_meta,
+                       std::string_view physical_column_name = {});
 
 // Load path: batch wrapper around NormalizeExternalArrow.
 arrow::ArrayVector
 NormalizeArrowForChunkWriter(const arrow::ArrayVector& arrays,
-                             const FieldMeta& field_meta);
+                             const FieldMeta& field_meta,
+                             std::string_view physical_column_name = {});
 
 // Single source of truth for view/large-variant elimination.
 // STRING_VIEW/LARGE_STRING -> STRING, BINARY_VIEW/LARGE_BINARY -> BINARY,
@@ -621,6 +658,7 @@ NormalizeArrowForChunkWriter(const arrow::ArrayVector& arrays,
 // schemaless readers (vortex) should route arrays through this helper before
 // any type-id dispatch (refresh / load / sample / etc).
 std::shared_ptr<arrow::Array>
-CanonicalizeArrowVariants(const std::shared_ptr<arrow::Array>& array);
+CanonicalizeArrowVariants(const std::shared_ptr<arrow::Array>& array,
+                          bool discard_null_list_payload = false);
 
 }  // namespace milvus::storage

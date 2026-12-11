@@ -212,13 +212,8 @@ func (sd *shardDelegator) ProcessInsert(insertRecords map[int64]*InsertData) {
 
 		if newGrowingSegment {
 			sd.growingSegmentLock.Lock()
-			// Forbid create growing segment in excluded segment
-			// 	(Now excluded ts may not worked for growing segment with multiple partition.
-			//	Because use checkpoint ts as excluded ts when add excluded, but it may less than last message ts.
-			//	And cause some invalid message not filtered out and create growing again.
-			//	So we forbid all segment in excluded segment create here.)
-			// TODO:
-			//	Use right ts when add excluded segment. And Verify with insert ts here.
+			// Recheck under the same lock as retirement: an insert can already
+			// be queued downstream when the target changes.
 			if ok := sd.VerifyExcludedSegments(segmentID, 0); !ok {
 				log.Warn(context.TODO(), "try to insert data into released segment, skip it", mlog.FieldSegmentID(segmentID))
 				sd.growingSegmentLock.Unlock()
@@ -429,7 +424,7 @@ func (sd *shardDelegator) applyDelete(ctx context.Context,
 					return false, nil
 				}, retry.Attempts(10))
 				if err != nil {
-					log.Warn(ctx, "apply delete for segment failed, marking it offline")
+					log.Warn(ctx, "failed to apply delete to segment", mlog.Stringer("scope", scope), mlog.Err(err))
 					offlineSegments.Insert(segmentEntry.SegmentID)
 				}
 				return struct{}{}, err
@@ -437,13 +432,8 @@ func (sd *shardDelegator) applyDelete(ctx context.Context,
 			futures = append(futures, future)
 		}
 	}
-	conc.AwaitAll(futures...)
+	_ = conc.BlockOnAll(futures...)
 	return offlineSegments.Collect()
-}
-
-// markSegmentOffline makes segment go offline and waits for QueryCoord to fix.
-func (sd *shardDelegator) markSegmentOffline(segmentIDs ...int64) {
-	sd.distribution.MarkOfflineSegments(segmentIDs...)
 }
 
 // addGrowing add growing segment record for delegator.
@@ -668,6 +658,19 @@ func (sd *shardDelegator) LoadSegments(ctx context.Context, req *querypb.LoadSeg
 		return err
 	}
 
+	// Reuse the forwarded load to bring a joining worker up to the shard's
+	// desired version, including loads that were scheduled before the DDL.
+	sd.indexMetaMu.Lock()
+	version, infos := sd.indexMeta.version, sd.indexMeta.infos
+	sd.indexMetaMu.Unlock()
+	if req.GetLoadMeta().GetIndexInfoVersion() < version {
+		req = typeutil.Clone(req)
+		if req.LoadMeta == nil {
+			req.LoadMeta = &querypb.LoadMetaInfo{}
+		}
+		req.LoadMeta.IndexInfoVersion = version
+		req.IndexInfoList = infos
+	}
 	req.Base.TargetID = targetNodeID
 	log.Debug(ctx, "worker loads segments...")
 
@@ -677,9 +680,12 @@ func (sd *shardDelegator) LoadSegments(ctx context.Context, req *querypb.LoadSeg
 		// Join any identical in-flight load, but stop waiting when this
 		// caller's ctx ends; the shared load keeps running for its initiator.
 		select {
-		case res := <-sd.sf.DoChan(fmt.Sprintf("%d-%d", nodeID, segmentID), func() (struct{}, error) {
-			return struct{}{}, worker.LoadSegments(ctx, req)
+		case res := <-sd.sf.DoChan(fmt.Sprintf("%d-%d", nodeID, segmentID), func() (int64, error) {
+			return req.GetLoadMeta().GetIndexInfoVersion(), worker.LoadSegments(ctx, req)
 		}):
+			if res.Err == nil && res.Val < req.GetLoadMeta().GetIndexInfoVersion() {
+				return merr.WrapErrServiceNotReadyMsg("shared load installed index version %d, need %d", res.Val, req.GetLoadMeta().GetIndexInfoVersion())
+			}
 			return res.Err
 		case <-ctx.Done():
 			return ctx.Err()
@@ -712,6 +718,10 @@ func (sd *shardDelegator) LoadSegments(ctx context.Context, req *querypb.LoadSeg
 		return err
 	}
 	log.Debug(ctx, "work loads segments done")
+	// The load may have created the collection on the node with an older index
+	// list. WatchDmChannels can do the same without coming here; see the
+	// comment at its PutOrRef for how the published set covers that.
+	sd.forgetIndexMetaWorker(targetNodeID, req.GetIndexInfoList(), req.GetLoadMeta().GetIndexInfoVersion())
 
 	if err := sd.syncCollectionMeta(ctx, req); err != nil {
 		log.Warn(ctx, "failed to sync collection metadata on delegator", mlog.Err(err))
@@ -795,7 +805,7 @@ func (sd *shardDelegator) withPostLoadLimit(ctx context.Context, fn func() error
 	return fn()
 }
 
-func (sd *shardDelegator) addDistributionIfSchemaConsistent(schema *schemapb.CollectionSchema, entries ...SegmentEntry) error {
+func (sd *shardDelegator) addDistributionIfSchemaConsistent(schema *schemapb.CollectionSchema, indexVersion int64, entries ...SegmentEntry) error {
 	sd.schemaChangeMutex.RLock()
 	defer sd.schemaChangeMutex.RUnlock()
 	currentSchema, currentVersion, _ := sd.collection.SchemaSnapshot()
@@ -826,7 +836,14 @@ func (sd *shardDelegator) addDistributionIfSchemaConsistent(schema *schemapb.Col
 			hasTTLField, ttlField, currentHasTTLField, currentTTLField, currentVersion)
 	}
 
-	// alter distribution
+	// Order membership publication with the snapshot used for index fan-out.
+	// A later DDL will see this worker. If a DDL raced this load, QueryCoord
+	// retries the load with the newer definitions before the segment is visible.
+	sd.indexMetaMu.Lock()
+	defer sd.indexMetaMu.Unlock()
+	if len(entries) > 0 && indexVersion < sd.indexMeta.version {
+		return merr.WrapErrServiceNotReadyMsg("load index version %d is behind shard version %d", indexVersion, sd.indexMeta.version)
+	}
 	sd.distribution.AddDistributions(entries...)
 	return nil
 }
@@ -1167,7 +1184,7 @@ func (sd *shardDelegator) loadStreamDelete(ctx context.Context,
 			// Atomically add to distribution while still holding RLock, so no
 			// ProcessDelete can run between "deletes applied" and "segment
 			// visible".
-			if err := sd.addDistributionIfSchemaConsistent(req.GetSchema(), entries...); err != nil {
+			if err := sd.addDistributionIfSchemaConsistent(req.GetSchema(), req.GetLoadMeta().GetIndexInfoVersion(), entries...); err != nil {
 				sd.deleteMut.RUnlock()
 				return err
 			}
@@ -1203,7 +1220,7 @@ func (sd *shardDelegator) loadStreamDelete(ctx context.Context,
 					mlog.Int64("bfCost", time.Since(start).Milliseconds()),
 				)
 			}
-			if err := sd.addDistributionIfSchemaConsistent(req.GetSchema(), entries...); err != nil {
+			if err := sd.addDistributionIfSchemaConsistent(req.GetSchema(), req.GetLoadMeta().GetIndexInfoVersion(), entries...); err != nil {
 				sd.deleteMut.RUnlock()
 				return err
 			}
@@ -1289,6 +1306,11 @@ func (sd *shardDelegator) ReleaseSegments(ctx context.Context, req *querypb.Rele
 		sealed = lo.Map(req.GetSegmentIDs(), convertSealed)
 	}
 
+	if len(growing) > 0 {
+		sd.growingSegmentLock.Lock()
+		sd.tombstones.retire(req.GetSegmentIDs())
+		sd.growingSegmentLock.Unlock()
+	}
 	signal := sd.distribution.RemoveDistributions(sealed, growing)
 	// wait cleared signal
 	<-signal
@@ -1296,17 +1318,6 @@ func (sd *shardDelegator) ReleaseSegments(ctx context.Context, req *querypb.Rele
 	if len(growing) > 0 {
 		sd.growingSegmentLock.Lock()
 	}
-	// when we try to release a segment, add it to pipeline's exclude list first
-	// in case of consumed it's growing segment again
-	droppedInfos := lo.SliceToMap(req.GetSegmentIDs(), func(id int64) (int64, uint64) {
-		if req.GetCheckpoint() == nil {
-			return id, typeutil.MaxTimestamp
-		}
-
-		return id, req.GetCheckpoint().GetTimestamp()
-	})
-	sd.AddExcludedSegments(droppedInfos)
-
 	var releaseErr error
 	if !force {
 		worker, err := sd.workerManager.GetWorker(ctx, targetNodeID)
@@ -1337,7 +1348,10 @@ func (sd *shardDelegator) ReleaseSegments(ctx context.Context, req *querypb.Rele
 }
 
 func (sd *shardDelegator) SyncTargetVersion(action *querypb.SyncAction, partitions []int64) {
+	sd.growingSegmentLock.Lock()
 	sd.distribution.SyncTargetVersion(action, partitions)
+	sd.tombstones.retireTarget(action.GetSealedInTarget(), action.GetDroppedInTarget())
+	sd.growingSegmentLock.Unlock()
 	// clean delete buffer after distribution becomes serviceable
 	if sd.distribution.queryView.Serviceable() {
 		checkpoint := action.GetCheckpoint()
@@ -1382,7 +1396,7 @@ func (sd *shardDelegator) AddExcludedSegments(excludeInfo map[int64]uint64) {
 }
 
 func (sd *shardDelegator) VerifyExcludedSegments(segmentID int64, ts uint64) bool {
-	return sd.excludedSegments.Verify(segmentID, ts)
+	return !sd.tombstones.contains(segmentID) && sd.excludedSegments.Verify(segmentID, ts)
 }
 
 func (sd *shardDelegator) TryCleanExcludedSegments(ts uint64) {

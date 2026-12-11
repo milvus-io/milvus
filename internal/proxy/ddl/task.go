@@ -213,12 +213,12 @@ func (t *CreateCollectionTask) OnEnqueue() error {
 	return nil
 }
 
-func (t *CreateCollectionTask) validatePartitionKey(ctx context.Context) error {
+func (t *CreateCollectionTask) validatePartitionKey(ctx context.Context, schema *schemapb.CollectionSchema) error {
 	idx := -1
-	for i, field := range t.schema.Fields {
+	for i, field := range schema.Fields {
 		if field.GetIsPartitionKey() {
 			if idx != -1 {
-				return merr.WrapErrParameterInvalidMsg("there are more than one partition key, field name = %s, %s", t.schema.Fields[idx].Name, field.Name)
+				return merr.WrapErrParameterInvalidMsg("there are more than one partition key, field name = %s, %s", schema.Fields[idx].Name, field.Name)
 			}
 
 			if field.GetIsPrimaryKey() {
@@ -258,7 +258,7 @@ func (t *CreateCollectionTask) validatePartitionKey(ctx context.Context) error {
 	}
 
 	// Fields in StructArrayFields should not be partition key
-	for _, field := range t.schema.StructArrayFields {
+	for _, field := range schema.StructArrayFields {
 		for _, subField := range field.Fields {
 			if subField.GetIsPartitionKey() {
 				return merr.WrapErrCollectionIllegalSchema(t.CollectionName,
@@ -386,6 +386,17 @@ func (t *CreateCollectionTask) PreExecute(ctx context.Context) error {
 	t.schema.AutoID = false
 	t.schema.DbName = t.GetDbName()
 
+	// With preserve_field_ids the schema may carry the dynamic and namespace
+	// fields, only for their source field IDs. They are not user fields.
+	preserveFieldIDs := isPreserveFieldIDs(t.GetProperties())
+	var preservedSystemFields []*schemapb.FieldSchema
+	if preserveFieldIDs {
+		preservedSystemFields, err = takePreservedSystemFields(t.schema, t.GetProperties())
+		if err != nil {
+			return err
+		}
+	}
+
 	disableCheck, err := common.IsDisableFuncRuntimeCheck(t.GetProperties()...)
 	if err != nil {
 		return err
@@ -487,12 +498,24 @@ func (t *CreateCollectionTask) PreExecute(ctx context.Context) error {
 		return err
 	}
 
-	// validate partition key mode
-	if err := t.validatePartitionKey(ctx); err != nil {
+	// RootCoord recreates a preserved namespace field as a partition key.
+	// Validate that role using the canonicalized stub from takePreservedSystemFields
+	// without exposing the hidden field to user-field checks.
+	partitionKeySchema := t.schema
+	for _, field := range preservedSystemFields {
+		if field.GetName() == common.NamespaceFieldName {
+			partitionKeySchema = &schemapb.CollectionSchema{
+				Fields:            append(append([]*schemapb.FieldSchema{}, t.schema.GetFields()...), field),
+				StructArrayFields: t.schema.GetStructArrayFields(),
+			}
+			break
+		}
+	}
+	if err := t.validatePartitionKey(ctx, partitionKeySchema); err != nil {
 		return err
 	}
 
-	hasPartitionKey := hasPartitionKeyModeField(t.schema)
+	hasPartitionKey := hasPartitionKeyModeField(partitionKeySchema)
 	if _, err := validatePartitionKeyIsolation(ctx, t.CollectionName, hasPartitionKey, t.GetProperties()...); err != nil {
 		return err
 	}
@@ -545,14 +568,24 @@ func (t *CreateCollectionTask) PreExecute(ctx context.Context) error {
 	}
 
 	for _, structArrayField := range t.schema.StructArrayFields {
+		for _, field := range structArrayField.GetFields() {
+			if err := schemautil.RejectStructSubFieldOriginParams(field); err != nil {
+				return err
+			}
+			if err := schemautil.ValidateStructSubFieldTextMatchMarker(field); err != nil {
+				return err
+			}
+		}
 		if err := ValidateStructArrayField(structArrayField, t.schema); err != nil {
 			return err
 		}
 	}
-	// RootCoord skips this check when preserve_field_ids is set, as for a
-	// snapshot restore, which does not go through proxy.
-	if err := schemautil.RejectStructSubFieldsTextMatch(t.schema.GetStructArrayFields()); err != nil {
-		return err
+	// Legacy backups restored via preserve_field_ids=true retain only the
+	// marker state present in the schema; marked children were validated above.
+	if !preserveFieldIDs {
+		if err := schemautil.ValidateStructSubFieldsTextMatch(t.schema.GetStructArrayFields()); err != nil {
+			return err
+		}
 	}
 	if err := validateNativeListArrayGrowingSourceFlush(t.schema, typeutil.GetAllFieldSchemas(t.schema)...); err != nil {
 		return err
@@ -582,6 +615,7 @@ func (t *CreateCollectionTask) PreExecute(ctx context.Context) error {
 		return err
 	}
 
+	t.schema.Fields = append(t.schema.Fields, preservedSystemFields...)
 	t.Schema, err = proto.Marshal(t.schema)
 	if err != nil {
 		return err
@@ -785,6 +819,13 @@ func validateAddStructFieldRequest(schema *schemapb.CollectionSchema, structFiel
 	if funcutil.SliceContain([]string{common.RowIDFieldName, common.TimeStampFieldName, common.MetaFieldName, common.NamespaceFieldName, common.VirtualPKFieldName}, structFieldSchema.GetName()) {
 		return merr.WrapErrParameterInvalidMsg("not support to add system field, field name = %s", structFieldSchema.GetName())
 	}
+	if typeutil.NewStorageColumnResolver(schema).IsMilvusTable() {
+		if structFieldSchema.GetExternalField() == "" {
+			return merr.WrapErrParameterInvalidMsg("struct field '%s' in external collection %s must have external_field mapping", structFieldSchema.GetName(), schema.GetName())
+		}
+	} else if structFieldSchema.GetExternalField() != "" {
+		return merr.WrapErrParameterInvalidMsg("external_field is not supported for struct field in non-external collection %s", schema.GetName())
+	}
 	if err := validateStructArrayField(structFieldSchema, schema); err != nil {
 		return err
 	}
@@ -815,6 +856,9 @@ func validateAddStructFieldRequest(schema *schemapb.CollectionSchema, structFiel
 
 func validateAddStructSubFieldProperties(structFieldSchema *schemapb.StructArrayFieldSchema) error {
 	for _, subField := range structFieldSchema.GetFields() {
+		if err := schemautil.RejectInternalFieldTypeParams(subField); err != nil {
+			return err
+		}
 		if funcutil.SliceContain([]string{common.RowIDFieldName, common.TimeStampFieldName, common.MetaFieldName, common.NamespaceFieldName, common.VirtualPKFieldName}, subField.GetName()) {
 			return merr.WrapErrParameterInvalidMsg("not support to add system field, field name = %s", subField.GetName())
 		}
@@ -838,6 +882,9 @@ func validateAddStructSubFieldProperties(structFieldSchema *schemapb.StructArray
 		}
 		if subField.GetExternalField() != "" {
 			return merr.WrapErrParameterInvalidMsg("add struct field operation does not support external field mapping, field name = %s", subField.GetName())
+		}
+		if err := schemautil.ValidateStructSubFieldTextMatch(subField); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -1093,7 +1140,7 @@ func (t *AlterCollectionSchemaTask) preExecuteAdd(ctx context.Context) error {
 			if !plan.Field.GetNullable() {
 				return merr.WrapErrParameterInvalidMsg(fmt.Sprintf("added field must be nullable, please check it, field name = %s", plan.Field.GetName()))
 			}
-			return nil
+			return validateNativeListArrayGrowingSourceFlush(t.oldSchema, plan.Field)
 		}
 	}
 	if plan.HasFunction() {
@@ -1203,6 +1250,15 @@ func validateAddStructSubFieldRequest(schema *schemapb.CollectionSchema, plan *s
 	}
 	newField := proto.Clone(field).(*schemapb.FieldSchema)
 	newField.Name = rawName
+	if typeutil.IsExternalCollection(schema) {
+		allowShortName := !typeutil.NewStorageColumnResolver(schema).IsMilvusTable()
+		mapping, err := schemautil.NormalizeExternalStructSubFieldMapping(parent, rawName, field.GetExternalField(), allowShortName)
+		if err != nil {
+			return err
+		}
+		field.ExternalField = mapping
+		newField.ExternalField = ""
+	}
 	if err := validateAddStructSubFieldProperties(&schemapb.StructArrayFieldSchema{Fields: []*schemapb.FieldSchema{newField}}); err != nil {
 		return err
 	}
@@ -1236,6 +1292,9 @@ func validateAddStructSubFieldRequest(schema *schemapb.CollectionSchema, plan *s
 			mergedSchema.StructArrayFields[i].Fields = append(mergedSchema.StructArrayFields[i].Fields, proto.Clone(field).(*schemapb.FieldSchema))
 			break
 		}
+	}
+	if err := typeutil.ValidateExternalCollectionResolvedSchema(mergedSchema); err != nil {
+		return err
 	}
 	return validateTextStorageV3Enabled(mergedSchema)
 }
@@ -2567,7 +2626,7 @@ func validateAlterAnalyzerFieldParam(collSchema *schemapb.CollectionSchema, fiel
 		return merr.WrapErrParameterInvalidMsg("can not alter analyzer params for non-string field %s", fieldName)
 	}
 
-	if typeutil.CreateFieldSchemaHelper(field).EnableMatch() ||
+	if typeutil.IsTextMatchEnabled(field) ||
 		typeutil.IsBm25FunctionInputField(collSchema, field) ||
 		typeutil.IsMinHashFunctionInputField(collSchema, field) {
 		return merr.WrapErrParameterInvalidMsg(
@@ -2597,14 +2656,17 @@ func (t *AlterCollectionFieldTask) PreExecute(ctx context.Context) error {
 	}
 
 	t.Properties = updatePropertiesKeys(t.Properties)
+	keys := make([]string, 0, len(t.Properties)+len(t.DeleteKeys))
+	for _, prop := range t.Properties {
+		keys = append(keys, prop.GetKey())
+	}
+	for _, key := range t.DeleteKeys {
+		keys = append(keys, updateKey(key))
+	}
+	if err := schemautil.RejectInternalFieldTypeParamKeys(t.FieldName, keys...); err != nil {
+		return err
+	}
 	if target := schemautil.StructAlterTarget(collSchema.CollectionSchema, t.FieldName); target != "" {
-		keys := make([]string, 0, len(t.Properties)+len(t.DeleteKeys))
-		for _, prop := range t.Properties {
-			keys = append(keys, prop.GetKey())
-		}
-		for _, key := range t.DeleteKeys {
-			keys = append(keys, updateKey(key))
-		}
 		if err := schemautil.ValidateStructFieldAlterKeys(target, t.FieldName, keys); err != nil {
 			return err
 		}
@@ -4334,11 +4396,12 @@ func (t *RunAnalyzerTask) runAnalyzerOnShardleader(ctx context.Context, nodeID i
 
 func (t *RunAnalyzerTask) Execute(ctx context.Context) error {
 	err := t.lb.ExecuteOneChannel(ctx, shardclient.CollectionWorkLoad{
-		Db:             t.dbName,
-		CollectionName: t.GetCollectionName(),
-		CollectionID:   t.collectionID,
-		Nq:             int64(len(t.GetPlaceholder())),
-		Exec:           t.runAnalyzerOnShardleader,
+		OverloadRetryable: true,
+		Db:                t.dbName,
+		CollectionName:    t.GetCollectionName(),
+		CollectionID:      t.collectionID,
+		Nq:                int64(len(t.GetPlaceholder())),
+		Exec:              t.runAnalyzerOnShardleader,
 	})
 
 	return err

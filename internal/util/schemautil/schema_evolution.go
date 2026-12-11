@@ -153,6 +153,9 @@ func validateKeptEvolutionFields(oldFields, newFields *evolutionFieldMaps) error
 		if oldField.GetName() != newField.GetName() {
 			return merr.WrapErrParameterInvalidMsg("cannot rename struct field id %d from %q to %q", id, oldField.GetName(), newField.GetName())
 		}
+		if oldField.GetExternalField() != newField.GetExternalField() {
+			return merr.WrapErrParameterInvalidMsg("cannot change the external_field of struct field %q in place", oldField.GetName())
+		}
 		if oldField.GetNullable() != newField.GetNullable() {
 			return merr.WrapErrParameterInvalidMsg("cannot change the nullability of struct field %q in place", oldField.GetName())
 		}
@@ -255,10 +258,22 @@ func validateAddedEvolutionFields(oldFields, newFields *evolutionFieldMaps, newS
 		if _, isSubField := newFields.structSubFields[id]; isSubField {
 			parentID := newFields.structParents[id]
 			parent := newFields.structFields[parentID]
-			if field.GetIsPrimaryKey() || field.GetAutoID() || field.GetIsPartitionKey() || field.GetIsClusteringKey() || field.GetIsFunctionOutput() || field.GetIsDynamic() || field.GetExternalField() != "" {
+			parentExt := parent.GetExternalField()
+			if parentExt == "" {
+				parentExt = parent.GetName()
+			}
+			shortName, err := typeutil.ExtractStructFieldName(field.GetName())
+			expectedExt := field.GetName()
+			if err == nil {
+				expectedExt = typeutil.ConcatStructFieldName(parentExt, shortName)
+			}
+			oldParent, parentExisted := oldFields.structFields[parentID]
+			mappingAllowed := oldParent.GetExternalField() != "" || typeutil.NewStorageColumnResolver(newSchema).IsMilvusTable()
+			mappedStructChild := mappingAllowed && field.GetExternalField() == expectedExt
+			if field.GetIsPrimaryKey() || field.GetAutoID() || field.GetIsPartitionKey() || field.GetIsClusteringKey() || field.GetIsFunctionOutput() || field.GetIsDynamic() || (field.GetExternalField() != "" && !mappedStructChild) {
 				return merr.WrapErrParameterInvalidMsg("cannot add struct sub-field %q with a protected role", field.GetName())
 			}
-			if _, parentExisted := oldFields.structFields[parentID]; parentExisted {
+			if parentExisted {
 				if err := validateAddedEvolutionStructSubField(field, parent); err != nil {
 					return err
 				}
@@ -357,6 +372,9 @@ func validateAddedEvolutionField(field *schemapb.FieldSchema, newSchema *schemap
 	}
 	if field.GetIsDynamic() {
 		return nil
+	}
+	if field.GetExternalField() == "" && typeutil.IsExternalCollection(newSchema) {
+		return merr.WrapErrParameterInvalidMsg("add field operation on external collection requires external_field mapping, field name = %s", name)
 	}
 	if !field.GetNullable() && field.GetDefaultValue() == nil {
 		return merr.WrapErrParameterInvalidMsg("cannot add non-nullable field %q without a default value", name)

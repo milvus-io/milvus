@@ -27,6 +27,8 @@ import (
 	"strings"
 	"time"
 
+	clientv3 "go.etcd.io/etcd/client/v3"
+
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util"
@@ -46,6 +48,7 @@ const (
 
 // ServiceParam is used to quickly and easily access all basic service configurations.
 type ServiceParam struct {
+	TLSAllowedPath  ParamItem `refreshable:"false"`
 	LocalStorageCfg LocalStorageConfig
 	MetaStoreCfg    MetaStoreConfig
 	EtcdCfg         EtcdConfig
@@ -61,6 +64,25 @@ type ServiceParam struct {
 
 func (p *ServiceParam) init(bt *BaseTable) {
 	p.LocalStorageCfg.Init(bt)
+	localStoragePath := p.LocalStorageCfg.Path.GetValue()
+	p.TLSAllowedPath = ParamItem{
+		Key:          "tls.allowedPath",
+		Version:      "2.6.0",
+		DefaultValue: "",
+		Forbidden:    true,
+		Export:       true,
+		Doc:          "Admission base for request-selected TLS files, used by the gRPC tokenizer. Empty uses localStorage.path/tls. Existing schemas retain their paths. Keep separate from dictionary and file-resource directories. Restart required.",
+		Formatter: func(value string) string {
+			if value == "" {
+				value = filepath.Join(localStoragePath, "tls")
+			}
+			if !filepath.IsAbs(value) || filepath.Clean(value) == "/" {
+				panic(merr.WrapErrParameterInvalidMsg("tls.allowedPath must be an absolute non-root directory"))
+			}
+			return filepath.Clean(value)
+		},
+	}
+	p.TLSAllowedPath.Init(bt.mgr)
 	p.MetaStoreCfg.Init(bt)
 	p.EtcdCfg.Init(bt)
 	p.TiKVCfg.Init(bt)
@@ -70,7 +92,7 @@ func (p *ServiceParam) init(bt *BaseTable) {
 	p.KafkaCfg.Init(bt)
 	p.RocksmqCfg.Init(bt)
 	p.MinioCfg.Init(bt)
-	p.ProfileCfg.init(bt, p.LocalStorageCfg.Path.GetValue())
+	p.ProfileCfg.init(bt, &p.LocalStorageCfg)
 }
 
 func (p *ServiceParam) RocksmqEnable() bool {
@@ -389,6 +411,26 @@ func (p *EtcdConfig) GetAll() map[string]string {
 	}
 }
 
+// NewClient opens a client owned by the caller. For remote etcd, ctx bounds the client's lifetime.
+func (p *EtcdConfig) NewClient(ctx context.Context) (*clientv3.Client, error) {
+	opts := append(p.ClientOptions(), func(cfg *clientv3.Config) { cfg.Context = ctx })
+	return etcd.CreateEtcdClient(p.UseEmbedEtcd.GetAsBool(), p.EtcdEnableAuth.GetAsBool(),
+		p.EtcdAuthUserName.GetValue(), p.EtcdAuthPassword.GetValue(), p.EtcdUseSSL.GetAsBool(),
+		p.Endpoints.GetAsStrings(), p.EtcdTLSCert.GetValue(), p.EtcdTLSKey.GetValue(),
+		p.EtcdTLSCACert.GetValue(), p.EtcdTLSMinVersion.GetValue(), opts...)
+}
+
+// NewClientAtStartup retries temporary dial and authentication-service failures.
+func (p *EtcdConfig) NewClientAtStartup(ctx context.Context) (*clientv3.Client, error) {
+	var client *clientv3.Client
+	err := etcd.RetryAtStartup(ctx, func() error {
+		var err error
+		client, err = p.NewClient(ctx)
+		return err
+	})
+	return client, err
+}
+
 func (p *EtcdConfig) ClientOptions() []etcd.ClientOption {
 	dialTimeout := p.DialTimeout.GetAsDuration(time.Millisecond)
 	dialKeepAliveTime := p.DialKeepAliveTime.GetAsDuration(time.Millisecond)
@@ -557,6 +599,12 @@ It is recommended to change this parameter before starting Milvus for the first 
 		Export:    true,
 	}
 	p.Path.Init(base.mgr)
+}
+
+// startupPath is the canonical root shared by all derived storage paths.
+// Runtime overrides of other settings cannot move existing local files.
+func (p *LocalStorageConfig) startupPath() string {
+	return *p.Path.frozenValue.Load()
 }
 
 func formatLocalStoragePath(value string) string {
@@ -1352,7 +1400,7 @@ Valid values: [auto, enable, disable]`,
 		Key:          "woodpecker.storage.rootPath",
 		Version:      "2.6.0",
 		DefaultValue: "default",
-		Doc:          "The root path of the storage provider. If set to 'default', uses localStorage.path as base directory and creates a woodpecker subdirectory. Otherwise, specifies a custom woodpecker data storage directory.",
+		Doc:          "With 'default', the root is localStorage.path/wp. For embedded local storage, provision localStorage.path and Milvus creates its wp subdirectory. Provision an explicitly configured local root before startup.",
 		Export:       true,
 		Sensitivity:  Sensitive,
 	}
@@ -1856,10 +1904,14 @@ type MinioConfig struct {
 	UseVirtualHost     ParamItem `refreshable:"false"`
 	RequestTimeoutMs   ParamItem `refreshable:"false"`
 	MaxConnections     ParamItem `refreshable:"false"`
+	CRTQueueSizes      ParamItem `refreshable:"false"`
 	ListObjectsMaxKeys ParamItem `refreshable:"true"`
 	UseCRC32C          ParamItem `refreshable:"false"`
 
+	AzureForceFlatNamespace ParamItem `refreshable:"false"`
+
 	MultipartCopyThreshold    ParamItem `refreshable:"true"`
+	MultipartCopyPartSize     ParamItem `refreshable:"true"`
 	DisableAWSChunkedEncoding ParamItem `refreshable:"false"`
 }
 
@@ -2110,6 +2162,15 @@ Leave it empty if you want to use AWS default endpoint`,
 	}
 	p.MaxConnections.Init(base.mgr)
 
+	p.CRTQueueSizes = ParamItem{
+		Key:          "minio.crt_queue_sizes",
+		Version:      "3.0.0",
+		DefaultValue: "125",
+		Doc:          "S3 CRT queue sizes, converted to the SDK throughput target as value * 0.4 Gbps. Requires restart.",
+		Export:       true,
+	}
+	p.CRTQueueSizes.Init(base.mgr)
+
 	p.ListObjectsMaxKeys = ParamItem{
 		Key:          "minio.listObjectsMaxKeys",
 		Version:      "2.4.1",
@@ -2125,7 +2186,7 @@ Leave it empty if you want to use AWS default endpoint`,
 		Version:      "3.0.3",
 		DefaultValue: "1073741824",
 		Doc: "Object size threshold in bytes for switching from a single CopyObject request to multipart copy. " +
-			"Larger objects use multipart copy. Default is 1 GiB (1073741824 bytes). " +
+			"Objects at or above the threshold use multipart copy (minimum 10 MiB). Default is 1 GiB (1073741824 bytes). " +
 			"Must be a positive integer; invalid values fall back to the default. " +
 			"Single CopyObject requests remain capped at 5 GiB regardless of this threshold. " +
 			"Changes apply to subsequent copies, not copies already in progress. " +
@@ -2141,6 +2202,25 @@ Leave it empty if you want to use AWS default endpoint`,
 	}
 	p.MultipartCopyThreshold.Init(base.mgr)
 
+	p.MultipartCopyPartSize = ParamItem{
+		Key:          "minio.multipartCopyPartSize",
+		Version:      "3.0.7",
+		DefaultValue: "10485760",
+		Doc: "Target part size in bytes for S3 multipart copy. Default is 10 MiB (10485760 bytes). " +
+			"Valid range is 10 MiB to 5 GiB; invalid values fall back to the default. " +
+			"Larger objects automatically use larger parts to stay within 10000 parts. " +
+			"Changes apply to subsequent copies, not copies already in progress. Does not apply to GCP or Azure.",
+		Formatter: func(v string) string {
+			size, err := strconv.ParseInt(v, 10, 64)
+			if err != nil || size < 10*1024*1024 || size > 5*1024*1024*1024 {
+				return "10485760"
+			}
+			return v
+		},
+		Export: false,
+	}
+	p.MultipartCopyPartSize.Init(base.mgr)
+
 	p.UseCRC32C = ParamItem{
 		Key:          "minio.ssl.useCRC32C",
 		Version:      "2.6.11",
@@ -2149,6 +2229,23 @@ Leave it empty if you want to use AWS default endpoint`,
 		Export:       true,
 	}
 	p.UseCRC32C.Init(base.mgr)
+
+	p.AzureForceFlatNamespace = ParamItem{
+		Key:          "minio.azure.forceFlatNamespace",
+		Version:      "3.0.8",
+		DefaultValue: "false",
+		Doc: "Azure only. Treat storage accounts as flat namespace accounts (Hierarchical Namespace disabled) " +
+			"without checking, so Milvus uses only the Blob endpoint and never calls the DFS endpoint " +
+			"(<account>.dfs.core.windows.net). It applies to every Azure account Milvus accesses, including " +
+			"external tables. Enable it when the DFS endpoint is not reachable, for example with a private " +
+			"endpoint only for blob. Do not enable it for storage accounts with Hierarchical Namespace. " +
+			"Requires restart.",
+		// C++ reads it once at startup (InitAzureForceFlatNamespace); freeze it so
+		// the Go builders cannot see a different runtime value.
+		Forbidden: true,
+		Export:    true,
+	}
+	p.AzureForceFlatNamespace.Init(base.mgr)
 }
 
 // profile config
@@ -2157,10 +2254,12 @@ type ProfileConfig struct {
 }
 
 func (p *ProfileConfig) Init(base *BaseTable) {
-	p.init(base, formatLocalStoragePath(base.GetWithDefault("localStorage.path", defaultLocalStoragePath)))
+	var storage LocalStorageConfig
+	storage.Init(base)
+	p.init(base, &storage)
 }
 
-func (p *ProfileConfig) init(base *BaseTable, localStoragePath string) {
+func (p *ProfileConfig) init(base *BaseTable, storage *LocalStorageConfig) {
 	p.PprofPath = ParamItem{
 		Key:          "profile.pprof.path",
 		Version:      "2.5.5",
@@ -2168,7 +2267,7 @@ func (p *ProfileConfig) init(base *BaseTable, localStoragePath string) {
 		Doc:          "The folder that storing pprof files, by default will use localStoragePath/pprof",
 		Formatter: func(v string) string {
 			if len(v) == 0 {
-				return path.Join(localStoragePath, "pprof")
+				return path.Join(storage.startupPath(), "pprof")
 			}
 			return v
 		},

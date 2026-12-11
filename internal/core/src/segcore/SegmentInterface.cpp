@@ -54,6 +54,7 @@
 #include "query/PlanNode.h"
 #include "segcore/ConcurrentVector.h"
 #include "segcore/OutputFields.h"
+#include "storage/Util.h"
 
 namespace milvus::segcore {
 
@@ -1132,9 +1133,10 @@ SegmentInternalInterface::bulk_subscript_not_exist_field(
                 auto data_ptr = result->mutable_scalars()
                                     ->mutable_geometry_data()
                                     ->mutable_data();
-
+                const auto& wkb =
+                    storage::GetGeometryDefaultWkb(*field_meta.default_value());
                 for (int64_t i = 0; i < count; ++i) {
-                    data_ptr->at(i) = field_meta.default_value()->bytes_data();
+                    data_ptr->at(i) = wkb;
                 }
                 break;
             }

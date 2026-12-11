@@ -9,6 +9,7 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
+#include <folly/ScopeGuard.h>
 #include <gtest/gtest.h>
 #include <stdint.h>
 #include <algorithm>
@@ -38,6 +39,7 @@
 #include "pb/index_cgo_msg.pb.h"
 #include "pb/index_coord.pb.h"
 #include "pb/segcore.pb.h"
+#include "segcore/SegcoreConfig.h"
 #include "segcore/SegmentLoadInfo.h"
 #include "segcore/Types.h"
 
@@ -1792,6 +1794,64 @@ TEST_F(SegmentLoadInfoTest, ComputeDiffTextIndexCreatedFromRawData) {
     EXPECT_TRUE(diff.text_indexes_to_load.empty());
 }
 
+TEST_F(SegmentLoadInfoTest, ComputeDiffTextIndexReplacesLocalReader) {
+    auto schema = CreateSchemaWithTextMatchField();
+    const FieldId field_id(102);
+    proto::segcore::SegmentLoadInfo proto;
+    proto.set_segmentid(100);
+    proto.set_num_of_rows(1000);
+    SegmentLoadInfo current(proto, schema);
+    current.SetTextIndexCreated(field_id);
+
+    auto& stats = (*proto.mutable_textstatslogs())[field_id.get()];
+    stats.set_fieldid(field_id.get());
+    stats.set_buildid(5001);
+    stats.add_files("/path/to/text_index");
+    SegmentLoadInfo target(proto, schema);
+    const auto diff = current.ComputeDiff(target);
+
+    ASSERT_EQ(diff.text_indexes_to_load.count(field_id), 1);
+    EXPECT_EQ(diff.text_indexes_to_load.at(field_id)->buildid(), 5001);
+    EXPECT_TRUE(diff.text_indexes_to_create.empty());
+}
+
+TEST_F(SegmentLoadInfoTest, ComputeDiffReloadsChangedTextStats) {
+    auto schema = CreateSchemaWithTextMatchField();
+    const FieldId field_id(102);
+    proto::segcore::SegmentLoadInfo proto;
+    proto.set_segmentid(100);
+    proto.set_num_of_rows(1000);
+    auto& stats = (*proto.mutable_textstatslogs())[field_id.get()];
+    stats.set_fieldid(field_id.get());
+    stats.set_buildid(5001);
+    stats.set_version(1);
+    stats.set_base_path("/path/to/old");
+    stats.add_files("text_index");
+    SegmentLoadInfo current(proto, schema);
+
+    for (const auto replacement : {
+             +[](proto::segcore::TextIndexStats& stats) {
+                 stats.set_buildid(5002);
+             },
+             +[](proto::segcore::TextIndexStats& stats) {
+                 stats.set_version(2);
+             },
+             +[](proto::segcore::TextIndexStats& stats) {
+                 stats.set_files(0, "new");
+             },
+             +[](proto::segcore::TextIndexStats& stats) {
+                 stats.set_base_path("/new");
+             },
+         }) {
+        auto target_proto = proto;
+        replacement((*target_proto.mutable_textstatslogs())[field_id.get()]);
+        SegmentLoadInfo target(target_proto, schema);
+        const auto diff = current.ComputeDiff(target);
+        EXPECT_EQ(diff.text_indexes_to_load.count(field_id), 1);
+        EXPECT_TRUE(diff.text_indexes_to_create.empty());
+    }
+}
+
 TEST_F(SegmentLoadInfoTest, ComputeDiffTextIndexCreateForUnindexed) {
     // ComputeDiff: enable_match field without pre-built index and not yet
     // created -> should be in text_indexes_to_create
@@ -3187,6 +3247,155 @@ MakeSchemaWithFieldIds(std::initializer_list<int64_t> field_ids) {
 
 }  // namespace
 
+TEST(SegmentLoadInfoManifestBindingTest,
+     ManifestBindingIsIndependentOfSchemaAndOldRevisions) {
+    auto schema = MakeSchemaWithFieldIds({101, 103});
+    schema->set_external_source("s3://bucket/snapshot");
+    schema->set_external_spec(R"({"format":"milvus-table"})");
+    auto groups =
+        MakeExternalColumnGroups({{{"101", "103"}, {"file.parquet"}}});
+    groups->front()->files.front().properties["milvus_table.field_id_mapping"] =
+        R"({"101":"103","103":"101"})";
+    SegmentLoadInfo first(
+        MakeManifestProto(R"({"base_path":"target","ver":1})"), schema);
+    first.SetColumnGroupsForTesting(groups);
+    first.BindManifestFields();
+    EXPECT_EQ(first.GetStorageColumnName(FieldId(101)), "103");
+    EXPECT_EQ(first.ResolveColumnFieldId("101"), FieldId(103));
+    EXPECT_EQ(first.GetStorageColumnName(FieldId(103)), "101");
+    EXPECT_EQ(schema->get_storage_column_name(FieldId(101)), "101");
+
+    SegmentLoadInfo recovered(first);
+    recovered.BindManifestFields();
+    EXPECT_EQ(recovered.GetStorageColumnName(FieldId(101)), "103");
+
+    auto next_groups =
+        MakeExternalColumnGroups({{{"101", "103"}, {"next.parquet"}}});
+    next_groups->front()
+        ->files.front()
+        .properties["milvus_table.field_id_mapping"] =
+        R"({"101":"101","103":"103"})";
+    SegmentLoadInfo next(MakeManifestProto(R"({"base_path":"target","ver":2})"),
+                         schema);
+    next.SetColumnGroupsForTesting(next_groups);
+    next.InheritCachedColumnGroupsFrom(first);
+    next.BindManifestFields();
+    EXPECT_EQ(next.GetStorageColumnName(FieldId(101)), "101");
+    EXPECT_EQ(first.GetStorageColumnName(FieldId(101)), "103");
+
+    auto expanded = MakeSchemaWithFieldIds({101, 103, 104});
+    expanded->set_external_source("s3://bucket/snapshot");
+    expanded->set_external_spec(R"({"format":"milvus-table"})");
+    SegmentLoadInfo before_refresh(first);
+    before_refresh.ReplaceSchemaForReopen(expanded);
+    before_refresh.BindManifestFields();
+    EXPECT_FALSE(before_refresh.HasFieldInLoadedManifest(FieldId(104)));
+    EXPECT_FALSE(before_refresh.HasManifestBinding(FieldId(104)));
+    EXPECT_THROW(before_refresh.GetStorageColumnName(FieldId(104)),
+                 SegcoreError);
+
+    auto refreshed_groups =
+        MakeExternalColumnGroups({{{"101", "103", "105"}, {"next.parquet"}}});
+    refreshed_groups->front()
+        ->files.front()
+        .properties["milvus_table.field_id_mapping"] =
+        R"({"101":"103","103":"101","104":"105"})";
+    SegmentLoadInfo refreshed(
+        MakeManifestProto(R"({"base_path":"target","ver":3})"), expanded);
+    refreshed.SetColumnGroupsForTesting(refreshed_groups);
+    refreshed.BindManifestFields();
+    EXPECT_TRUE(refreshed.HasFieldInLoadedManifest(FieldId(104)));
+    EXPECT_TRUE(refreshed.HasManifestBinding(FieldId(104)));
+    EXPECT_EQ(refreshed.GetStorageColumnName(FieldId(104)), "105");
+    EXPECT_FALSE(before_refresh.HasFieldInLoadedManifest(FieldId(104)));
+    EXPECT_EQ(first.GetStorageColumnName(FieldId(101)), "103");
+}
+
+TEST(SegmentLoadInfoManifestBindingTest,
+     LegacyManifestKeepsAddedFieldsUnavailable) {
+    auto schema = MakeSchemaWithFieldIds({101, 103, 104});
+    schema->set_external_source("s3://bucket/snapshot");
+    schema->set_external_spec(R"({"format":"milvus-table"})");
+    SegmentLoadInfo info(MakeManifestProto(R"({"base_path":"target","ver":1})"),
+                         schema);
+    info.SetColumnGroupsForTesting(MakeExternalColumnGroups(
+        {{{"101", "103", "0", "9223372036854775807"}, {"legacy.parquet"}}}));
+    info.BindManifestFields();
+    EXPECT_EQ(info.GetStorageColumnName(FieldId(101)), "101");
+    EXPECT_TRUE(info.HasFieldInLoadedManifest(FieldId(103)));
+    EXPECT_FALSE(info.HasFieldInLoadedManifest(FieldId(104)));
+    EXPECT_FALSE(info.HasManifestBinding(FieldId(104)));
+    EXPECT_THROW(info.GetStorageColumnName(FieldId(104)), SegcoreError);
+    for (const auto& invalid :
+         {"not-an-id", "01", "-1", "+101", "", "9223372036854775808"}) {
+        SegmentLoadInfo malformed(
+            MakeManifestProto(R"({"base_path":"target","ver":2})"), schema);
+        malformed.SetColumnGroupsForTesting(
+            MakeExternalColumnGroups({{{invalid}, {"legacy.parquet"}}}));
+        try {
+            malformed.BindManifestFields();
+            FAIL() << "accepted invalid legacy field ID " << invalid;
+        } catch (const SegcoreError& err) {
+            EXPECT_EQ(err.get_error_code(), DataFormatBroken);
+        }
+    }
+}
+
+TEST(SegmentLoadInfoManifestBindingTest,
+     NamedExternalColumnsDoNotUseLegacyIdentity) {
+    auto schema = MakeSchemaWithFieldIds({101});
+    schema->set_external_source("s3://bucket/data.parquet");
+    schema->set_external_spec(R"({"format":"parquet"})");
+    SegmentLoadInfo info(MakeManifestProto(R"({"base_path":"target","ver":1})"),
+                         schema);
+    info.SetColumnGroupsForTesting(
+        MakeExternalColumnGroups({{{"named_column"}, {"data.parquet"}}}));
+    EXPECT_NO_THROW(info.BindManifestFields());
+    EXPECT_TRUE(info.HasManifestBinding(FieldId(101)));
+}
+
+TEST(SegmentLoadInfoManifestBindingTest,
+     BindManifestFieldsPrunesUnboundAndKeepsNewlyBoundFieldIndex) {
+    auto schema = MakeSchemaWithFieldIds({101, 104});
+    schema->set_external_source("s3://bucket/snapshot");
+    schema->set_external_spec(R"({"format":"milvus-table"})");
+    const FieldId added(104);
+
+    auto old_proto = MakeManifestProto(R"({"base_path":"target","ver":1})");
+    auto* old_index = old_proto.add_index_infos();
+    old_index->set_fieldid(added.get());
+    old_index->set_indexid(200);
+    old_index->add_index_file_paths("index/200");
+    auto* old_type = old_index->add_index_params();
+    old_type->set_key(milvus::index::INDEX_TYPE);
+    old_type->set_value(milvus::index::ASCENDING_SORT);
+
+    SegmentLoadInfo previous(old_proto, schema);
+    previous.SetColumnGroupsForTesting(
+        MakeExternalColumnGroups({{{"101"}, {"old.parquet"}}}));
+    previous.BindManifestFields();
+    ASSERT_FALSE(previous.HasFieldInSchema(added));
+    EXPECT_TRUE(previous.GetFieldIndexInfos(added).empty());
+
+    auto next_proto = MakeManifestProto(R"({"base_path":"target","ver":2})");
+    auto* index = next_proto.add_index_infos();
+    index->set_fieldid(added.get());
+    index->set_indexid(201);
+    index->add_index_file_paths("index/201");
+    auto* type = index->add_index_params();
+    type->set_key(milvus::index::INDEX_TYPE);
+    type->set_value(milvus::index::ASCENDING_SORT);
+
+    SegmentLoadInfo prepared(next_proto, schema);
+    prepared.SetColumnGroupsForTesting(
+        MakeExternalColumnGroups({{{"101", "104"}, {"new.parquet"}}}));
+    prepared.BindManifestFields();
+    EXPECT_TRUE(prepared.HasFieldInSchema(added));
+    auto indexes = prepared.GetFieldIndexInfos(added);
+    ASSERT_EQ(indexes.size(), 1);
+    EXPECT_EQ(indexes.front().index_id, 201);
+}
+
 TEST_F(SegmentLoadInfoTest, ConstructSkipsIndexInfoForDroppedField) {
     proto::segcore::SegmentLoadInfo p;
     p.set_segmentid(100);
@@ -3427,6 +3636,77 @@ TEST_F(SegmentLoadInfoTest, HasManifestColumnUsesManifestColumnNames) {
     EXPECT_TRUE(info.HasManifestColumn("tenant"));
     EXPECT_FALSE(info.HasManifestColumn("missing"));
     EXPECT_FALSE(info.HasManifestColumn("101"));
+}
+
+TEST_F(SegmentLoadInfoTest, MilvusTableMissingStructColumnsDoNotFillDefaults) {
+    proto::schema::CollectionSchema pb;
+    pb.set_external_source("s3://bucket/snapshot");
+    pb.set_external_spec(R"({"format":"milvus-table"})");
+    auto* pk = pb.add_fields();
+    pk->set_fieldid(100);
+    pk->set_name("id");
+    pk->set_data_type(proto::schema::Int64);
+    pk->set_is_primary_key(true);
+    pk->set_external_field("id");
+    auto* parent = pb.add_struct_array_fields();
+    parent->set_fieldid(101);
+    parent->set_name("clips");
+    parent->set_nullable(true);
+    auto* capacity = parent->add_type_params();
+    capacity->set_key("max_capacity");
+    capacity->set_value("4");
+    for (int64_t id : {102, 103}) {
+        auto* child = parent->add_fields();
+        child->set_fieldid(id);
+        child->set_name(id == 102 ? "clips[base]" : "clips[note]");
+        child->set_external_field(child->name());
+        child->set_data_type(proto::schema::Array);
+        child->set_element_type(proto::schema::Int64);
+        child->set_nullable(true);
+        child->set_element_nullable(id == 103);
+        *child->add_type_params() = *capacity;
+    }
+    auto schema = Schema::ParseFrom(pb);
+    for (const bool has_sibling : {false, true}) {
+        SCOPED_TRACE(has_sibling);
+        auto groups =
+            MakeExternalColumnGroups({{{"100"}, {"/external/id.parquet"}}});
+        if (has_sibling) {
+            auto sibling = MakeExternalColumnGroups(
+                {{{"102"}, {"/external/base.parquet"}}});
+            groups->push_back(sibling->at(0));
+        }
+        auto load_proto = MakeManifestProto("/manifest/v1");
+        auto* fake = load_proto.add_binlog_paths();
+        fake->set_fieldid(100);
+        for (auto id : {100, 102, 103}) {
+            fake->add_child_fields(id);
+        }
+        SegmentLoadInfo info(load_proto, schema);
+        info.SetColumnGroupsForTesting(groups);
+        const auto diff = info.GetLoadDiff();
+        const std::set<FieldId> filled(diff.fields_to_fill_default.begin(),
+                                       diff.fields_to_fill_default.end());
+        const std::set<FieldId> expected;
+        EXPECT_TRUE(filled.empty());
+        EXPECT_TRUE(diff.load_external_manifest);
+        SegmentLoadInfo copied(info);
+        EXPECT_EQ(copied.GetDefaultFilledFieldsForNewInfo(info), expected);
+        auto repeated = copied.ComputeDiff(info);
+        EXPECT_TRUE(repeated.fields_to_fill_default.empty());
+        auto schema_copy = std::make_shared<Schema>(*schema);
+        Schema assigned;
+        assigned = *schema;
+        EXPECT_EQ(schema_copy->GetStructFieldId("clips"), FieldId(101));
+        EXPECT_EQ(assigned.GetStructFieldId("clips"), FieldId(101));
+        // A later physical column does not change the strict external policy.
+        auto newer =
+            MakeExternalColumnGroups({{{"104"}, {"/external/newer.parquet"}}});
+        groups->push_back(newer->at(0));
+        SegmentLoadInfo corrupt(load_proto, schema);
+        corrupt.SetColumnGroupsForTesting(groups);
+        EXPECT_TRUE(corrupt.GetLoadDiff().fields_to_fill_default.empty());
+    }
 }
 
 TEST_F(SegmentLoadInfoTest, CachedManifestColumnsCanBeInherited) {
@@ -3877,6 +4157,122 @@ AddScalarIndex(proto::segcore::SegmentLoadInfo& proto,
 
 }  // namespace
 
+TEST_F(SegmentLoadInfoTest, SparseColumnRequiresRawDataUntilBM25IndexExists) {
+    const auto ordinary =
+        schema_->AddDebugField("ordinary_sparse",
+                               DataType::VECTOR_SPARSE_U32_F32,
+                               0,
+                               knowhere::metric::BM25);
+    auto collection = schema_->ToProto();
+    const FieldId sparse(200);
+    auto* output = collection.add_fields();
+    output->set_fieldid(sparse.get());
+    output->set_name("bm25_output");
+    output->set_data_type(proto::schema::SparseFloatVector);
+    output->set_is_function_output(true);
+    auto* function = collection.add_functions();
+    function->set_type(proto::schema::BM25);
+    function->add_output_field_ids(sparse.get());
+    schema_ = Schema::ParseFrom(collection);
+    const auto group = MakeColumnGroups({{{sparse.get()}, {"/cg/sparse"}},
+                                         {{ordinary.get()}, {"/cg/ordinary"}}});
+    auto proto = MakeManifestProto("/manifest/new");
+    auto* index = proto.add_index_infos();
+    index->set_fieldid(sparse.get());
+    index->set_indexid(6001);
+    auto* type = index->add_index_params();
+    type->set_key("index_type");
+    type->set_value("SPARSE_WAND");
+    auto* metric = index->add_index_params();
+    metric->set_key("metric_type");
+    metric->set_value("BM25");
+
+    SegmentLoadInfo empty(MakeManifestProto("/manifest/old"), schema_);
+    empty.SetColumnGroupsForTesting(MakeColumnGroups({}));
+    SegmentLoadInfo unbuilt(proto, schema_);
+    unbuilt.SetColumnGroupsForTesting(group);
+    auto cold = empty.ComputeDiff(unbuilt);
+    EXPECT_TRUE(
+        ColumnGroupFieldPresent(cold.column_groups_to_load, sparse.get()));
+
+    index->add_index_file_paths("/idx/sparse");
+    auto* other = proto.add_index_infos();
+    other->CopyFrom(*index);
+    other->set_fieldid(ordinary.get());
+    other->set_indexid(6002);
+    SegmentLoadInfo indexed(proto, schema_);
+    indexed.SetColumnGroupsForTesting(group);
+    EXPECT_FALSE(indexed.FieldIndexHasRawData(sparse));
+    auto with_index = empty.ComputeDiff(indexed);
+    EXPECT_FALSE(ColumnGroupFieldPresent(with_index.column_groups_to_load,
+                                         sparse.get()));
+    EXPECT_FALSE(ColumnGroupFieldPresent(with_index.column_groups_to_lazyload,
+                                         sparse.get()));
+
+    EXPECT_TRUE(ColumnGroupFieldPresent(with_index.column_groups_to_load,
+                                        ordinary.get()));
+
+    index->clear_index_file_paths();
+    SegmentLoadInfo without_index(proto, schema_);
+    without_index.SetColumnGroupsForTesting(group);
+    indexed.CompactRuntimeInfoForManifest();
+    auto restore = indexed.ComputeDiff(without_index);
+    EXPECT_TRUE(ColumnGroupFieldPresent(restore.column_groups_to_replace,
+                                        sparse.get()));
+
+    proto.clear_manifest_path();
+    proto.set_storageversion(2);
+    auto* binlog = proto.add_binlog_paths();
+    binlog->set_fieldid(7);
+    binlog->add_child_fields(sparse.get());
+    binlog->add_binlogs()->set_log_path("/binlog/sparse");
+    for (bool shared : {false, true}) {
+        if (shared) {
+            binlog->add_child_fields(ordinary.get());
+        }
+        SegmentLoadInfo raw(proto, schema_);
+        auto built_proto = proto;
+        built_proto.mutable_index_infos(0)->add_index_file_paths("/idx/sparse");
+        SegmentLoadInfo built(built_proto, schema_);
+        const auto diff = raw.ComputeDiff(built);
+        EXPECT_EQ(diff.field_data_to_drop.contains(sparse), !shared);
+        EXPECT_FALSE(diff.field_data_to_drop.contains(ordinary));
+    }
+}
+
+TEST_F(SegmentLoadInfoTest,
+       RemovingIndexKeepsPreferredRawColumnInBinlogAndManifest) {
+    auto& config = SegcoreConfig::default_config();
+    const auto prefer = config.get_prefer_field_data_when_index_has_raw_data();
+    auto restore = folly::makeGuard(
+        [&] { config.set_prefer_field_data_when_index_has_raw_data(prefer); });
+    config.set_prefer_field_data_when_index_has_raw_data(true);
+
+    const auto vec = FieldId(101);
+    proto_.mutable_index_infos(0)->mutable_index_params(0)->set_value(
+        knowhere::IndexEnum::INDEX_FAISS_IVFFLAT);
+    for (bool manifest : {true, false}) {
+        if (!manifest) {
+            proto_.clear_manifest_path();
+        }
+        auto next = proto_;
+        next.clear_index_infos();
+        SegmentLoadInfo current(proto_, schema_);
+        SegmentLoadInfo target(next, schema_);
+        ASSERT_TRUE(current.FieldIndexHasRawData(vec));
+        if (manifest) {
+            auto groups = MakeColumnGroups({{{vec.get()}, {"/cg/vector"}}});
+            current.SetColumnGroupsForTesting(groups);
+            target.SetColumnGroupsForTesting(groups);
+        }
+        const auto diff = current.ComputeDiff(target);
+        EXPECT_TRUE(diff.indexes_to_drop.contains(vec));
+        EXPECT_TRUE(diff.binlogs_to_replace.empty());
+        EXPECT_TRUE(diff.column_groups_to_replace.empty());
+        EXPECT_TRUE(diff.column_groups_to_lazyreplace.empty());
+    }
+}
+
 TEST_F(SegmentLoadInfoTest,
        ComputeDiffColumnGroupDoesNotSkipScalarRawDataIndex) {
     // The skip is vector-only. A scalar field (108, INT64) with a raw-data
@@ -3947,4 +4343,82 @@ TEST(IndexFactoryRawDataTest, CanUseIndexRawDataForFieldExcludesJsonAndArray) {
         DataType::INT64, false));
     EXPECT_FALSE(milvus::index::IndexFactory::CanUseIndexRawDataForField(
         DataType::JSON, false));
+}
+
+TEST_F(SegmentLoadInfoTest, ExternalStructBindingUsesIdentityAndOrigin) {
+    proto::schema::FieldSchema field;
+    field.set_fieldid(103);
+    field.set_name("items[b]");
+    field.set_external_field("source[b]");
+    field.set_data_type(proto::schema::DataType::ArrayOfVector);
+    field.set_element_type(proto::schema::DataType::FloatVector);
+    auto dim = field.add_type_params();
+    dim->set_key("dim");
+    dim->set_value("2");
+    auto original = FieldMeta::ParseFrom(field);
+    EXPECT_TRUE(IsOrdinaryExternalStructChildBound(original, true, nullptr));
+    auto marker = field.add_type_params();
+    marker->set_key("__struct_sub_field_added__");
+    marker->set_value("true");
+    auto added = FieldMeta::ParseFrom(field);
+    EXPECT_TRUE(
+        FieldMeta::ParseFrom(added.ToProto()).is_added_struct_sub_field());
+    EXPECT_FALSE(IsOrdinaryExternalStructChildBound(added, true, nullptr));
+    EXPECT_TRUE(IsOrdinaryExternalStructChildBound(added, false, nullptr));
+
+    milvus_storage::api::Manifest manifest;
+    EXPECT_FALSE(ReadExternalStructBindings(manifest));
+    auto& entries = manifest.stats()[kExternalStructBindingsStatKey].metadata;
+    entries["103"] = "source[a]";
+    EXPECT_FALSE(IsOrdinaryExternalStructChildBound(
+        added, true, ReadExternalStructBindings(manifest).get()));
+    entries["103"] = "source[b]";
+    EXPECT_TRUE(IsOrdinaryExternalStructChildBound(
+        added, true, ReadExternalStructBindings(manifest).get()));
+    for (const auto& key :
+         {"-1", "103x", "0103", "9223372036854775808", "104"}) {
+        entries[key] = std::string_view(key) == "104" ? "" : "source[b]";
+        try {
+            (void)ReadExternalStructBindings(manifest);
+            FAIL() << "accepted invalid binding " << key;
+        } catch (const SegcoreError& err) {
+            EXPECT_EQ(err.get_error_code(), DataFormatBroken);
+        }
+        entries.erase(key);
+    }
+}
+
+TEST(SchemaProjectionTest, OrdinaryStructProjectionRespectsSelectedFields) {
+    milvus::proto::schema::CollectionSchema source;
+    source.set_external_source("s3://bucket/path");
+    source.set_external_spec(R"({"format":"parquet"})");
+    auto* pk = source.add_fields();
+    pk->set_fieldid(100);
+    pk->set_name("pk");
+    pk->set_data_type(milvus::proto::schema::DataType::Int64);
+    pk->set_is_primary_key(true);
+    pk->set_external_field("id_col");
+    auto* parent = source.add_struct_array_fields();
+    parent->set_name("items");
+    parent->set_fieldid(200);
+    for (int64_t id : {201, 202}) {
+        auto* child = parent->add_fields();
+        child->set_fieldid(id);
+        child->set_name(id == 201 ? "items[a]" : "items[b]");
+        child->set_external_field(child->name());
+        child->set_data_type(milvus::proto::schema::DataType::Array);
+        child->set_element_type(milvus::proto::schema::DataType::Int64);
+    }
+    auto schema = Schema::ParseFrom(source);
+    auto projection = schema->GetOrdinaryStructProjections({FieldId(202)});
+    ASSERT_EQ(projection.size(), 1);
+    EXPECT_EQ(projection.at("items").parent_field_id, FieldId(200));
+    EXPECT_EQ(projection.at("items").child_field_ids,
+              std::vector<FieldId>{FieldId(202)});
+    EXPECT_TRUE(schema->GetOrdinaryStructProjections({}).empty());
+    auto all_projection =
+        schema->GetOrdinaryStructProjections(schema->get_field_ids());
+    ASSERT_EQ(all_projection.size(), 1);
+    EXPECT_EQ(all_projection.at("items").child_field_ids,
+              (std::vector<FieldId>{FieldId(201), FieldId(202)}));
 }

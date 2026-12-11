@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -15,34 +16,38 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-// cipher is a global variable that is used to encrypt and decrypt messages.
-// It should be initialized at initialization stage.
-var (
-	cipher   hook.Cipher
-	initOnce sync.Once
-)
+var cipherProvider atomic.Pointer[func() hook.Cipher]
 
 // RegisterCipher registers a cipher to be used for encrypting and decrypting messages.
-// It should be called only once when the program starts and initialization stage.
 func RegisterCipher(c hook.Cipher) {
-	initOnce.Do(func() {
-		cipher = c
-	})
+	RegisterCipherProvider(func() hook.Cipher { return c })
+}
+
+// RegisterCipherProvider registers a provider that runs once, on the first cipher lookup.
+// The first registration wins, including a provider that resolves to nil.
+func RegisterCipherProvider(provider func() hook.Cipher) {
+	if provider != nil {
+		resolve := sync.OnceValue(provider)
+		cipherProvider.CompareAndSwap(nil, &resolve)
+	}
 }
 
 // mustGetCipher returns the registered cipher.
 func mustGetCipher() hook.Cipher {
-	if cipher == nil {
+	c, err := getCipher()
+	if err != nil {
 		panic("cipher not registered")
 	}
-	return cipher
+	return c
 }
 
 func getCipher() (hook.Cipher, error) {
-	if cipher == nil {
-		return nil, merr.WrapErrServiceInternalMsg("cipher not registered")
+	if provider := cipherProvider.Load(); provider != nil {
+		if c := (*provider)(); c != nil {
+			return c, nil
+		}
 	}
-	return cipher, nil
+	return nil, merr.WrapErrServiceInternalMsg("cipher not registered")
 }
 
 // ErrKmsKeyInvalid is the error returned when a KMS key is invalid or revoked.

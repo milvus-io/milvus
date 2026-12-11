@@ -27,11 +27,13 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/internal/util/importutilv2/binlog"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -39,12 +41,14 @@ import (
 
 type L0PreImportTask struct {
 	*datapb.PreImportTask
+	importCipher hookutil.ImportCipherContext
 	ctx          context.Context
 	cancel       context.CancelFunc
 	partitionIDs []int64
 	vchannels    []string
 	schema       *schemapb.CollectionSchema
 	req          *datapb.PreImportRequest
+	resource     taskcommon.Resource
 
 	manager TaskManager
 	cm      storage.ChunkManager
@@ -53,6 +57,8 @@ type L0PreImportTask struct {
 func NewL0PreImportTask(req *datapb.PreImportRequest,
 	manager TaskManager,
 	cm storage.ChunkManager,
+	resource taskcommon.Resource,
+	cipher ...hookutil.ImportCipherContext,
 ) Task {
 	fileStats := lo.Map(req.GetImportFiles(), func(file *internalpb.ImportFile, _ int) *datapb.ImportFileStats {
 		return &datapb.ImportFileStats{
@@ -68,12 +74,14 @@ func NewL0PreImportTask(req *datapb.PreImportRequest,
 			State:        datapb.ImportTaskStateV2_Pending,
 			FileStats:    fileStats,
 		},
+		importCipher: lo.FirstOrEmpty(cipher),
 		ctx:          ctx,
 		cancel:       cancel,
 		partitionIDs: req.GetPartitionIDs(),
 		vchannels:    req.GetVchannels(),
 		schema:       req.GetSchema(),
 		req:          req,
+		resource:     resource,
 		manager:      manager,
 		cm:           cm,
 	}
@@ -99,6 +107,10 @@ func (t *L0PreImportTask) GetSlots() int64 {
 	return t.req.GetTaskSlot()
 }
 
+func (t *L0PreImportTask) GetResource() taskcommon.Resource {
+	return t.resource
+}
+
 // L0 preimport task buffer size is fixed
 func (t *L0PreImportTask) GetBufferSize() int64 {
 	return paramtable.Get().DataNodeCfg.ImportBaseBufferSize.GetAsInt64()
@@ -115,12 +127,14 @@ func (t *L0PreImportTask) Clone() Task {
 	// that cancellation a no-op on the work actually in flight.
 	return &L0PreImportTask{
 		PreImportTask: typeutil.Clone(t.PreImportTask),
+		importCipher:  t.importCipher,
 		ctx:           t.ctx,
 		cancel:        t.cancel,
 		partitionIDs:  t.GetPartitionIDs(),
 		vchannels:     t.GetVchannels(),
 		schema:        t.GetSchema(),
 		req:           t.req,
+		resource:      t.resource,
 		manager:       t.manager,
 		cm:            t.cm,
 	}
@@ -162,7 +176,8 @@ func (t *L0PreImportTask) Execute() []*conc.Future[any] {
 			return err
 		}
 
-		reader, err := binlog.NewL0Reader(t.ctx, t.cm, t.req.GetStorageConfig(), pkField, file, bufferSize, tsStart, tsEnd)
+		reader, err := binlog.NewL0Reader(t.ctx, t.cm, t.req.GetStorageConfig(), pkField, file, bufferSize, tsStart, tsEnd,
+			storage.WithPluginContext(t.importCipher.Source))
 		if err != nil {
 			return err
 		}
