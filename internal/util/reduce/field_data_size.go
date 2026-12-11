@@ -77,6 +77,11 @@ func FieldDataRowSize(field *schemapb.FieldData, row, dataRow int64) (int, error
 			size += n
 		}
 		return size, nil
+	case nil:
+		if null && typeutil.IsVectorType(field.GetType()) {
+			return 0, nil
+		}
+		return 0, merr.WrapErrServiceInternalMsg("unsupported Unit field representation %T", data)
 	default:
 		return 0, merr.WrapErrServiceInternalMsg("unsupported Unit field representation %T", data)
 	}

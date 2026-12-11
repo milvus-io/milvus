@@ -493,6 +493,15 @@ func (s *OrderedReduceStream) produceNextUnit() (queryReduceUnit, error) {
 		if s.maxOutputBytes > 0 && s.outputBytes > s.maxOutputBytes {
 			return queryReduceUnit{}, merr.WrapErrParameterInvalidMsg("query results exceed the maxOutputSize Limit %d", s.maxOutputBytes)
 		}
+	} else if s.seenPKs == nil {
+		// Plain cross-vchannel Query: verify no sibling shard head carries the
+		// same PK before emitting, even if chunkBytes cuts right after the
+		// LIMIT-th row and the caller closes the stream immediately.
+		for j := range s.buffers {
+			if s.buffers[j].timestampedResult != nil && typeutil.GetPK(s.buffers[j].result.GetIds(), s.buffers[j].pos) == pk {
+				return queryReduceUnit{}, merr.WrapErrDataIntegrityMsg("duplicate PK %v found across shards", pk)
+			}
+		}
 	}
 	s.lastPK = pk
 	bytes, err := sizes.unitSize(row)

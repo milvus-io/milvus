@@ -901,6 +901,18 @@ func PrepareResultFieldData(sample []*schemapb.FieldData, topK int64) []*schemap
 						Data: make([]string, 0, topK),
 					},
 				}
+			case *schemapb.ScalarField_BytesData:
+				scalar.Scalars.Data = &schemapb.ScalarField_BytesData{
+					BytesData: &schemapb.BytesArray{
+						Data: make([][]byte, 0, topK),
+					},
+				}
+			case *schemapb.ScalarField_MolData:
+				scalar.Scalars.Data = &schemapb.ScalarField_MolData{
+					MolData: &schemapb.MolArray{
+						Data: make([][]byte, 0, topK),
+					},
+				}
 			case *schemapb.ScalarField_ArrayData:
 				scalar.Scalars.Data = &schemapb.ScalarField_ArrayData{
 					ArrayData: &schemapb.ArrayArray{
@@ -1218,6 +1230,30 @@ func AppendFieldData(dst, src []*schemapb.FieldData, idx int64, fieldIdxs ...int
 				} else {
 					dstScalar.GetGeometryWktData().Data = append(dstScalar.GetGeometryWktData().Data, srcScalar.GeometryWktData.Data[idx])
 				}
+			case *schemapb.ScalarField_BytesData:
+				if dstScalar.GetBytesData() == nil {
+					dstScalar.Data = &schemapb.ScalarField_BytesData{
+						BytesData: &schemapb.BytesArray{
+							Data: [][]byte{srcScalar.BytesData.Data[idx]},
+						},
+					}
+				} else {
+					dstScalar.GetBytesData().Data = append(dstScalar.GetBytesData().Data, srcScalar.BytesData.Data[idx])
+				}
+				/* #nosec G103 */
+				appendSize += int64(unsafe.Sizeof(srcScalar.BytesData.Data[idx]))
+			case *schemapb.ScalarField_MolData:
+				if dstScalar.GetMolData() == nil {
+					dstScalar.Data = &schemapb.ScalarField_MolData{
+						MolData: &schemapb.MolArray{
+							Data: [][]byte{srcScalar.MolData.Data[idx]},
+						},
+					}
+				} else {
+					dstScalar.GetMolData().Data = append(dstScalar.GetMolData().Data, srcScalar.MolData.Data[idx])
+				}
+				/* #nosec G103 */
+				appendSize += int64(unsafe.Sizeof(srcScalar.MolData.Data[idx]))
 			}
 		case *schemapb.FieldData_Vectors:
 			dim := fieldType.Vectors.Dim

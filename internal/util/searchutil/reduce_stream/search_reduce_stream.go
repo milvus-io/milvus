@@ -94,8 +94,12 @@ func decodeChunk(chunk *internalpb.SearchResults, nq, topK int64) (*schemapb.Sea
 	if data == nil {
 		return nil, nil
 	}
-	if data.GetNumQueries() != nq || data.GetTopK() != topK || len(data.GetTopks()) != int(nq) {
+	if data.GetNumQueries() != nq || data.GetTopK() != topK {
 		return nil, merr.WrapErrServiceInternalMsg("Search Chunk does not match request nq=%d topK=%d", nq, topK)
+	}
+	data, err := reduce.NormalizeSearchResultTopks(data, nq)
+	if err != nil {
+		return nil, err
 	}
 	hits := int64(typeutil.GetSizeOfIDs(data.GetIds()))
 	remaining := hits
@@ -325,6 +329,7 @@ type OrderedReduceStream struct {
 	groups                map[uint64][]*searchGroup                       // Per-vector group counts across Chunks; check key equality on hash collisions.
 	groupCount            int64                                           // Number of distinct groups accepted for this vector.
 	offset                int64                                           // Proxy pagination; leading hits do not count against the response quota.
+	metricType            string                                          // Request metric type fallback when no child Chunk carries one.
 	pkType                schemapb.DataType                               // Preserves typed IDs for empty Batch results.
 	maxOutputBytes        int64                                           // Limit on cumulative output field bytes, independent of Chunk size.
 	dedupByPK             bool                                            // Vchannel merge only: deduplicate PKs or (PK, element index).
@@ -382,7 +387,7 @@ func (s *OrderedReduceStream) WindowFull(hits int64) bool {
 func NewReduceStream(request *internalpb.SearchRequest, streams []ReduceStream, pkType schemapb.DataType, maxOutputBytes int64, chunkBytes int) *OrderedReduceStream {
 	s := &OrderedReduceStream{
 		childStreams: reduce.NewChildStreams(streams), childBuffers: make([]orderedChildBuffer, len(streams)),
-		nq: request.GetNq(), topK: request.GetTopk(), offset: request.GetOffset(), chunkBytes: chunkBytes, pkType: pkType, maxOutputBytes: maxOutputBytes, groupSize: 1,
+		nq: request.GetNq(), topK: request.GetTopk(), offset: request.GetOffset(), metricType: request.GetMetricType(), chunkBytes: chunkBytes, pkType: pkType, maxOutputBytes: maxOutputBytes, groupSize: 1,
 	}
 	info := reduce.NewReduceSearchResultInfo(s.nq, s.topK).WithGroupByFieldIdsFromProto(request.GetGroupByFieldId(), request.GetGroupByFieldIds())
 	if s.groupByFieldIDs = info.GetGroupByFieldIds(); len(s.groupByFieldIDs) > 0 {
@@ -638,6 +643,9 @@ merge:
 			// if it contains no hits and no typed ID list.
 			out.ResultData = emptyResult
 		}
+	}
+	if out.MetricType == "" {
+		out.MetricType = s.metricType
 	}
 	return out, nil
 }

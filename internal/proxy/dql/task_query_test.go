@@ -2156,7 +2156,7 @@ func TestConsumeQueryStreamQuota(t *testing.T) {
 					}})
 				}
 				stream := queryutil.NewOrderedReduceStream(req, nil, channels, false, chunkBytes)
-				got, err := consumeQueryResultStream(t.Context(), stream, req)
+				got, err := consumeQueryResultStream(t.Context(), stream, req, 0)
 				if cap < 16 {
 					require.ErrorIs(t, err, merr.ErrParameterInvalid)
 					require.Equal(t, merr.Code(merr.ErrParameterInvalid), merr.Code(err))
@@ -2180,7 +2180,7 @@ func TestConsumeQueryStreamQuota(t *testing.T) {
 			Ids: ids, ElementLevel: true, ElementIndices: []*internalpb.ElementIndices{{Indices: []int32{1}}},
 			FieldsData: []*schemapb.FieldData{getFieldData("value", 100, schemapb.DataType_Int64, []int64{1}, 1)},
 		}}
-		got, err := consumeQueryResultStream(t.Context(), s, req)
+		got, err := consumeQueryResultStream(t.Context(), s, req, 0)
 		require.ErrorIs(t, err, merr.ErrParameterInvalid)
 		require.Nil(t, got)
 	})
@@ -2197,7 +2197,7 @@ func TestConsumeQueryStreamQuota(t *testing.T) {
 						getFieldData("max", 100, schemapb.DataType_Int64, []int64{7}, 1),
 					},
 				}}
-				got, err := consumeQueryResultStream(t.Context(), s, req)
+				got, err := consumeQueryResultStream(t.Context(), s, req, 0)
 				if cap < 16 {
 					require.ErrorIs(t, err, merr.ErrParameterInvalid)
 					require.Nil(t, got)
@@ -2223,7 +2223,7 @@ func TestConsumeOrderByStreamPastWindow(t *testing.T) {
 				Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{10, 15}}}},
 			}}},
 		}}
-		result, err := consumeQueryResultStream(t.Context(), s, req)
+		result, err := consumeQueryResultStream(t.Context(), s, req, 0)
 		require.True(t, s.drained)
 		require.True(t, s.closed)
 		if end != io.EOF {
@@ -2253,7 +2253,7 @@ func TestConsumeQueryGroupByRetainsAllGroupsForOrderBy(t *testing.T) {
 			OrderByFields:   []*planpb.OrderByField{{FieldId: 100, Ascending: true}},
 		}
 		s := &orderByTestStream{end: io.EOF, first: makeChunk()}
-		got, err := consumeQueryResultStream(t.Context(), s, req)
+		got, err := consumeQueryResultStream(t.Context(), s, req, 0)
 		require.NoError(t, err)
 		require.True(t, s.drained)
 		require.Equal(t, []int64{30, 10, 20}, got.GetFieldsData()[0].GetScalars().GetLongData().GetData())
@@ -2264,7 +2264,7 @@ func TestConsumeQueryGroupByRetainsAllGroupsForOrderBy(t *testing.T) {
 			GroupByFieldIds: []int64{100},
 		}
 		s := &orderByTestStream{end: io.EOF, first: makeChunk()}
-		got, err := consumeQueryResultStream(t.Context(), s, req)
+		got, err := consumeQueryResultStream(t.Context(), s, req, 0)
 		require.NoError(t, err)
 		require.Equal(t, []int64{30, 10}, got.GetFieldsData()[0].GetScalars().GetLongData().GetData())
 	})
@@ -2300,7 +2300,7 @@ func TestConsumeQueryStreamReusesSingleChunkAndDetachesMultiChunk(t *testing.T) 
 			},
 		}
 		s := &multiChunkQueryStream{chunks: []*internalpb.RetrieveResults{chunk}}
-		got, err := consumeQueryResultStream(t.Context(), s, &internalpb.RetrieveRequest{Limit: 4})
+		got, err := consumeQueryResultStream(t.Context(), s, &internalpb.RetrieveRequest{Limit: 4}, 0)
 		require.NoError(t, err)
 		require.Same(t, chunk, got)
 		require.Same(t, chunk.FieldsData[0], got.FieldsData[0])
@@ -2317,7 +2317,7 @@ func TestConsumeQueryStreamReusesSingleChunkAndDetachesMultiChunk(t *testing.T) 
 			},
 		}
 		s := &multiChunkQueryStream{chunks: []*internalpb.RetrieveResults{meta, data}}
-		got, err := consumeQueryResultStream(t.Context(), s, &internalpb.RetrieveRequest{Limit: 4})
+		got, err := consumeQueryResultStream(t.Context(), s, &internalpb.RetrieveRequest{Limit: 4}, 0)
 		require.NoError(t, err)
 		require.Same(t, meta, got)
 		require.Same(t, data.FieldsData[0], got.FieldsData[0])
@@ -2349,7 +2349,7 @@ func TestConsumeQueryStreamReusesSingleChunkAndDetachesMultiChunk(t *testing.T) 
 			}},
 		}
 		s := &multiChunkQueryStream{chunks: []*internalpb.RetrieveResults{chunk0, chunk1}}
-		got, err := consumeQueryResultStream(t.Context(), s, &internalpb.RetrieveRequest{Limit: 4})
+		got, err := consumeQueryResultStream(t.Context(), s, &internalpb.RetrieveRequest{Limit: 4}, 0)
 		require.NoError(t, err)
 		require.Equal(t, []int64{1, 2, 3, 4}, got.GetIds().GetIntId().GetData())
 		require.Equal(t, []int64{10, 20, 30, 40}, got.GetFieldsData()[0].GetScalars().GetLongData().GetData())
@@ -2379,14 +2379,100 @@ func TestConsumeQueryStreamReusesSingleChunkAndDetachesMultiChunk(t *testing.T) 
 						Data:      &schemapb.VectorField_SparseFloatVector{SparseFloatVector: &schemapb.SparseFloatArray{Contents: [][]byte{sparseRow}}},
 					}},
 				},
+				{
+					FieldId: 104, Type: schemapb.DataType_Mol,
+					Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+						Data: &schemapb.ScalarField_MolData{MolData: &schemapb.MolArray{Data: [][]byte{{0x01}, {0x02}}}},
+					}},
+				},
+				{
+					FieldId: 105, Type: schemapb.DataType_BinaryVector,
+					Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+						Data: &schemapb.ScalarField_BytesData{BytesData: &schemapb.BytesArray{Data: [][]byte{{0x0a}, {0x0b}}}},
+					}},
+				},
 			},
 		}
 		dst := &internalpb.RetrieveResults{
 			Ids:        &schemapb.IDs{},
 			FieldsData: typeutil.PrepareResultFieldData(chunk.FieldsData, 2),
 		}
-		_, appendBytes, err := appendQueryChunkRows(dst, chunk, 2, false, typeutil.Unlimited, 0, 0, 1<<30)
+		_, appendBytes, err := appendQueryChunkRows(dst, chunk, 2, false, typeutil.Unlimited, 0, 0, 0, 1<<30, false)
 		require.NoError(t, err)
-		require.Equal(t, appendBytes, queryChunkQuotaBytes(chunk, 2))
+		require.Equal(t, appendBytes, queryChunkQuotaBytes(chunk, 0, 2))
+	})
+
+	t.Run("offset_prefix_and_group_by_order_by_skip_quota", func(t *testing.T) {
+		quota := &paramtable.Get().QuotaConfig.MaxOutputSize
+		defer quota.SwapTempValue(quota.SwapTempValue("8")) // Fits 1 int64 row, not 3.
+
+		// Single-Chunk reuse with offset=2, limit=3 (only 1 row past offset is charged).
+		single := &internalpb.RetrieveResults{
+			Status: merr.Success(),
+			Ids:    &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 2, 3}}}},
+			FieldsData: []*schemapb.FieldData{
+				getFieldData("v", 100, schemapb.DataType_Int64, []int64{10, 20, 30}, 1),
+			},
+		}
+		got, err := consumeQueryResultStream(t.Context(), &multiChunkQueryStream{chunks: []*internalpb.RetrieveResults{single}}, &internalpb.RetrieveRequest{Limit: 3}, 2)
+		require.NoError(t, err)
+		require.Equal(t, []int64{1, 2, 3}, got.GetIds().GetIntId().GetData())
+
+		// Multi-Chunk with offset=2, limit=3 (first 2 rows skipped, 3rd row fits in 8 bytes).
+		c0 := &internalpb.RetrieveResults{
+			Status:     merr.Success(),
+			Ids:        &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 2}}}},
+			FieldsData: []*schemapb.FieldData{getFieldData("v", 100, schemapb.DataType_Int64, []int64{10, 20}, 1)},
+		}
+		c1 := &internalpb.RetrieveResults{
+			Status:     merr.Success(),
+			Ids:        &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{3}}}},
+			FieldsData: []*schemapb.FieldData{getFieldData("v", 100, schemapb.DataType_Int64, []int64{30}, 1)},
+		}
+		got, err = consumeQueryResultStream(t.Context(), &multiChunkQueryStream{chunks: []*internalpb.RetrieveResults{c0, c1}}, &internalpb.RetrieveRequest{Limit: 3}, 2)
+		require.NoError(t, err)
+		require.Equal(t, []int64{1, 2, 3}, got.GetIds().GetIntId().GetData())
+
+		// GROUP BY + ORDER BY retains all unordered groups before PostExecute sorts/slices.
+		groupReq := &internalpb.RetrieveRequest{
+			Limit:           1,
+			GroupByFieldIds: []int64{100},
+			OrderByFields:   []*planpb.OrderByField{{FieldId: 100, Ascending: true}},
+		}
+		groupChunk := &internalpb.RetrieveResults{
+			Status:     merr.Success(),
+			FieldsData: []*schemapb.FieldData{getFieldData("g", 100, schemapb.DataType_Int64, []int64{30, 10, 20}, 1)},
+		}
+		got, err = consumeQueryResultStream(t.Context(), &multiChunkQueryStream{chunks: []*internalpb.RetrieveResults{groupChunk}}, groupReq, 0)
+		require.NoError(t, err)
+		require.Equal(t, []int64{30, 10, 20}, got.GetFieldsData()[0].GetScalars().GetLongData().GetData())
+	})
+
+	t.Run("multi_chunk_preserves_mol_and_bytes_data", func(t *testing.T) {
+		mk := func(id int64, mol, raw []byte) *internalpb.RetrieveResults {
+			return &internalpb.RetrieveResults{
+				Status: merr.Success(),
+				Ids:    &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{id}}}},
+				FieldsData: []*schemapb.FieldData{
+					{
+						FieldId: 100, Type: schemapb.DataType_Mol,
+						Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+							Data: &schemapb.ScalarField_MolData{MolData: &schemapb.MolArray{Data: [][]byte{mol}}},
+						}},
+					},
+					{
+						FieldId: 101, Type: schemapb.DataType_VarChar,
+						Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+							Data: &schemapb.ScalarField_BytesData{BytesData: &schemapb.BytesArray{Data: [][]byte{raw}}},
+						}},
+					},
+				},
+			}
+		}
+		s := &multiChunkQueryStream{chunks: []*internalpb.RetrieveResults{mk(1, []byte("m1"), []byte("b1")), mk(2, []byte("m2"), []byte("b2"))}}
+		got, err := consumeQueryResultStream(t.Context(), s, &internalpb.RetrieveRequest{Limit: 4}, 0)
+		require.NoError(t, err)
+		require.Equal(t, [][]byte{[]byte("m1"), []byte("m2")}, got.GetFieldsData()[0].GetScalars().GetMolData().GetData())
+		require.Equal(t, [][]byte{[]byte("b1"), []byte("b2")}, got.GetFieldsData()[1].GetScalars().GetBytesData().GetData())
 	})
 }

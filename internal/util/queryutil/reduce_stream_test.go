@@ -341,11 +341,13 @@ func TestUnorderedGroupMaxGroupsAndMultiChunk(t *testing.T) {
 		{FieldID: 100, Name: "key", DataType: schemapb.DataType_Int64},
 		{FieldID: 101, Name: "val", DataType: schemapb.DataType_Int64},
 	}}
-	// Unordered GROUP BY retains all groups regardless of req.Limit (so Proxy
-	// PostExecute can sort GROUP BY + ORDER BY) and enforces common.groupBy.maxGroups.
+	// Unlimited GROUP BY and GROUP BY + ORDER BY retain all groups and enforce
+	// common.groupBy.maxGroups (while unordered GROUP BY without aggregates caps at Limit).
 	t.Run("max_groups_enforced", func(t *testing.T) {
-		for _, limit := range []int64{2, -1} {
-			req := &internalpb.RetrieveRequest{GroupByFieldIds: []int64{100}, Limit: limit}
+		for _, req := range []*internalpb.RetrieveRequest{
+			{GroupByFieldIds: []int64{100}, Limit: -1},
+			{GroupByFieldIds: []int64{100}, Limit: 2, OrderByFields: []*planpb.OrderByField{{FieldId: 100}}},
+		} {
 			input := &internalpb.RetrieveResults{FieldsData: []*schemapb.FieldData{makeInt64Field(100, "key", []int64{1, 2, 3})}}
 			s := NewOrderedReduceStream(req, schema, []ReduceStream{splitTestQuery(t, input)}, true, 128)
 			s.groups.maxGroups = 2
@@ -795,4 +797,107 @@ func TestClearRetrieveResultsPointersPreservesUnsentSuffix(t *testing.T) {
 	require.Equal(t, []string{"pk0", "pk1", "pk2", "pk3"}, receivedPKs)
 	require.Equal(t, []string{"s0", "s1", "s2", "s3"}, receivedStrs)
 	require.Equal(t, []string{"", "", "", ""}, src.GetIds().GetStrId().GetData())
+}
+
+func TestGroupByStreamEnforcesLimitWithoutAggregates(t *testing.T) {
+	paramtable.Init()
+	maxGroups := &paramtable.Get().CommonCfg.GroupByMaxGroups
+	defer maxGroups.SwapTempValue(maxGroups.SwapTempValue("3"))
+
+	schema := &schemapb.CollectionSchema{
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{FieldID: 101, Name: "grp", DataType: schemapb.DataType_Int64},
+		},
+	}
+	makeChunk := func(vals ...int64) *internalpb.RetrieveResults {
+		return &internalpb.RetrieveResults{
+			Status: merr.Success(),
+			FieldsData: []*schemapb.FieldData{{
+				FieldId: 101, FieldName: "grp", Type: schemapb.DataType_Int64,
+				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+					Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: vals}},
+				}},
+			}},
+		}
+	}
+
+	// Unordered GROUP BY without aggregates caps at Limit=2, never hitting maxGroups=3.
+	req := &internalpb.RetrieveRequest{GroupByFieldIds: []int64{101}, Limit: 2}
+	stream := NewOrderedReduceStream(req, schema, []ReduceStream{
+		&testQueryChunks{chunks: []*internalpb.RetrieveResults{makeChunk(1, 2, 3), makeChunk(4, 5)}},
+	}, false, 1024)
+	defer stream.Close()
+
+	got, err := stream.Recv()
+	require.NoError(t, err)
+	require.Len(t, got.GetFieldsData()[0].GetScalars().GetLongData().GetData(), 2)
+	_, err = stream.Recv()
+	require.ErrorIs(t, err, io.EOF)
+
+	// With an aggregate, all distinct groups are still tracked and maxGroups is enforced.
+	aggReq := &internalpb.RetrieveRequest{
+		GroupByFieldIds: []int64{101},
+		Aggregates:      []*planpb.Aggregate{{Op: planpb.AggregateOp_count, FieldId: 101}},
+		Limit:           2,
+	}
+	makeAggChunk := func(vals ...int64) *internalpb.RetrieveResults {
+		counts := make([]int64, len(vals))
+		for i := range counts {
+			counts[i] = 1
+		}
+		return &internalpb.RetrieveResults{
+			Status: merr.Success(),
+			FieldsData: []*schemapb.FieldData{
+				{
+					FieldId: 101, FieldName: "grp", Type: schemapb.DataType_Int64,
+					Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+						Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: vals}},
+					}},
+				},
+				{
+					FieldId: 101, FieldName: "count", Type: schemapb.DataType_Int64,
+					Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+						Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: counts}},
+					}},
+				},
+			},
+		}
+	}
+	aggStream := NewOrderedReduceStream(aggReq, schema, []ReduceStream{
+		&testQueryChunks{chunks: []*internalpb.RetrieveResults{makeAggChunk(1, 2, 3, 4)}},
+	}, false, 1024)
+	defer aggStream.Close()
+	_, err = aggStream.Recv()
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+}
+
+func TestOrderedReduceStreamDetectsDuplicatePKOnLimitBoundary(t *testing.T) {
+	mk := func(pks ...int64) *internalpb.RetrieveResults {
+		return &internalpb.RetrieveResults{
+			Status: merr.Success(),
+			Ids:    &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: pks}}},
+			FieldsData: []*schemapb.FieldData{{
+				FieldId: 100, Type: schemapb.DataType_Int64,
+				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+					Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: pks}},
+				}},
+			}},
+		}
+	}
+	// PK=2 appears at the head of shard 1 while shard 0 emits PK=2 as the 2nd row.
+	// With chunkBytes=16 (one 16-byte row per Chunk), Recv for row 2 must still
+	// detect the duplicate before returning Chunk 1 to a LIMIT=2 caller.
+	stream := NewOrderedReduceStream(&internalpb.RetrieveRequest{Limit: 2}, nil, []ReduceStream{
+		&testQueryChunks{chunks: []*internalpb.RetrieveResults{mk(1, 2)}},
+		&testQueryChunks{chunks: []*internalpb.RetrieveResults{mk(2, 3)}},
+	}, false, 16)
+	defer stream.Close()
+
+	chunk0, err := stream.Recv()
+	require.NoError(t, err)
+	require.Equal(t, []int64{1}, chunk0.GetIds().GetIntId().GetData())
+
+	_, err = stream.Recv()
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
 }

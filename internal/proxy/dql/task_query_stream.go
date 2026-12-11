@@ -108,7 +108,11 @@ func (t *QueryTask) executeQueryStreamAttempt(ctx context.Context, workload shar
 		return true, nil
 	}
 	stream := queryutil.NewOrderedReduceStream(t.RetrieveRequest, t.schema.CollectionSchema, streams, false, chunkBytes)
-	result, err := consumeQueryResultStream(ctx, stream, t.RetrieveRequest)
+	var offset int64
+	if t.queryParams != nil {
+		offset = t.queryParams.offset
+	}
+	result, err := consumeQueryResultStream(ctx, stream, t.RetrieveRequest, offset)
 	if err != nil {
 		return true, err
 	}
@@ -119,7 +123,7 @@ func (t *QueryTask) executeQueryStreamAttempt(ctx context.Context, workload shar
 
 // The final SDK result is unary. Append selected rows immediately so consumed
 // source Chunks are not kept alive by the final merge.
-func consumeQueryResultStream(ctx context.Context, stream queryutil.ReduceStream, req *internalpb.RetrieveRequest) (_ *internalpb.RetrieveResults, err error) {
+func consumeQueryResultStream(ctx context.Context, stream queryutil.ReduceStream, req *internalpb.RetrieveRequest, offset int64) (_ *internalpb.RetrieveResults, err error) {
 	defer func() {
 		if closeErr := stream.Close(); closeErr != nil {
 			if err == nil {
@@ -135,9 +139,12 @@ func consumeQueryResultStream(ctx context.Context, stream queryutil.ReduceStream
 	maxOutputBytes := paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64()
 	positional := len(req.GetGroupByFieldIds()) != 0 || len(req.GetAggregates()) != 0
 	limit := req.GetLimit()
+	skipQuota := false
 	if len(req.GetGroupByFieldIds()) > 0 && len(req.GetOrderByFields()) > 0 {
-		// Grouped Chunks are unordered. Retain every group for final ordering and pagination.
+		// Grouped Chunks are unordered. Retain every group for final ordering and pagination
+		// without charging the unsliced full group set against maxOutputBytes.
 		limit = typeutil.Unlimited
+		skipQuota = true
 	}
 	// ORDER BY keys need not follow PK order. A later candidate can still
 	// reveal a cross-vchannel duplicate after the client window is full.
@@ -168,9 +175,13 @@ func consumeQueryResultStream(ctx context.Context, stream queryutil.ReduceStream
 			}
 		}
 		if units == 0 && (limit <= 0 || chunkUnits <= limit) {
-			chunkBytes := queryChunkQuotaBytes(chunk, rows)
-			if chunkBytes > maxOutputBytes {
-				return nil, merr.WrapErrParameterInvalidMsg("query results exceed the maxOutputSize Limit %d", maxOutputBytes)
+			var chunkBytes int64
+			if !skipQuota {
+				startRow := queryChunkQuotaStartRow(chunk, rows, offset)
+				chunkBytes = queryChunkQuotaBytes(chunk, startRow, rows)
+				if chunkBytes > maxOutputBytes {
+					return nil, merr.WrapErrParameterInvalidMsg("query results exceed the maxOutputSize Limit %d", maxOutputBytes)
+				}
 			}
 			if result == nil {
 				result = chunk
@@ -203,7 +214,7 @@ func consumeQueryResultStream(ctx context.Context, stream queryutil.ReduceStream
 			if first.ElementLevel {
 				result.ElementIndices = make([]*internalpb.ElementIndices, 0, firstRows+rows)
 			}
-			if _, _, err := appendQueryChunkRows(result, first, firstRows, positional, typeutil.Unlimited, 0, 0, math.MaxInt64); err != nil {
+			if _, _, err := appendQueryChunkRows(result, first, firstRows, positional, typeutil.Unlimited, 0, 0, 0, math.MaxInt64, true); err != nil {
 				return nil, err
 			}
 			reused = false
@@ -229,7 +240,7 @@ func consumeQueryResultStream(ctx context.Context, stream queryutil.ReduceStream
 		if src.GetIds() != nil && result.Ids == nil {
 			result.Ids = &schemapb.IDs{}
 		}
-		units, outputBytes, err = appendQueryChunkRows(result, src, rows, positional, limit, units, outputBytes, maxOutputBytes)
+		units, outputBytes, err = appendQueryChunkRows(result, src, rows, positional, limit, offset, units, outputBytes, maxOutputBytes, skipQuota)
 		if err != nil {
 			return nil, err
 		}
@@ -252,7 +263,8 @@ func appendQueryChunkRows(
 	dst, src *internalpb.RetrieveResults,
 	rows int,
 	positional bool,
-	limit, units, outputBytes, maxOutputBytes int64,
+	limit, offset, units, outputBytes, maxOutputBytes int64,
+	skipQuota bool,
 ) (int64, int64, error) {
 	ids, columns, elements := src.GetIds(), src.GetFieldsData(), src.GetElementIndices()
 	fields := typeutil.NewFieldDataIdxComputer(columns)
@@ -261,32 +273,60 @@ func appendQueryChunkRows(
 			typeutil.AppendIDs(dst.Ids, ids, row)
 		}
 		idx := int64(row)
+		var rowBytes int64
 		if positional {
 			// Aggregates on the same field can have the same ID but distinct columns.
 			for i := range columns {
-				outputBytes += typeutil.AppendFieldData(dst.FieldsData[i:i+1], columns[i:i+1], idx)
+				rowBytes += typeutil.AppendFieldData(dst.FieldsData[i:i+1], columns[i:i+1], idx)
 			}
 		} else {
-			outputBytes += typeutil.AppendFieldData(dst.FieldsData, columns, idx, fields.Compute(idx)...)
+			rowBytes += typeutil.AppendFieldData(dst.FieldsData, columns, idx, fields.Compute(idx)...)
 		}
 		if src.GetElementLevel() {
 			indices := elements[row]
 			dst.ElementIndices = append(dst.ElementIndices, indices)
-			outputBytes += int64(proto.Size(indices))
+			rowBytes += int64(proto.Size(indices))
 			units += int64(len(indices.GetIndices()))
 		} else {
 			units++
 		}
-		if outputBytes > maxOutputBytes {
-			return units, outputBytes, merr.WrapErrParameterInvalidMsg("query results exceed the maxOutputSize Limit %d", maxOutputBytes)
+		if !skipQuota && units > offset {
+			outputBytes += rowBytes
+			if outputBytes > maxOutputBytes {
+				return units, outputBytes, merr.WrapErrParameterInvalidMsg("query results exceed the maxOutputSize Limit %d", maxOutputBytes)
+			}
 		}
 	}
 	return units, outputBytes, nil
 }
 
+func queryChunkQuotaStartRow(chunk *internalpb.RetrieveResults, rows int, offset int64) int {
+	if offset <= 0 {
+		return 0
+	}
+	if !chunk.GetElementLevel() {
+		return min(rows, int(offset))
+	}
+	var seen int64
+	start := 0
+	for start < rows {
+		n := int64(len(chunk.GetElementIndices()[start].GetIndices()))
+		if seen+n > offset {
+			break
+		}
+		seen += n
+		start++
+	}
+	return start
+}
+
 // queryChunkQuotaBytes matches the quota byte accounting of AppendFieldData
-// plus ElementIndices proto sizes without copying Chunk 0 row-by-row.
-func queryChunkQuotaBytes(chunk *internalpb.RetrieveResults, rows int) int64 {
+// plus ElementIndices proto sizes for rows [startRow, rows) without copying Chunk 0 row-by-row.
+func queryChunkQuotaBytes(chunk *internalpb.RetrieveResults, startRow, rows int) int64 {
+	if startRow >= rows {
+		return 0
+	}
+	chargedRows := int64(rows - startRow)
 	var total int64
 	columns := chunk.GetFieldsData()
 	for _, col := range columns {
@@ -294,32 +334,43 @@ func queryChunkQuotaBytes(chunk *internalpb.RetrieveResults, rows int) int64 {
 		case *schemapb.FieldData_Scalars:
 			switch field.Scalars.GetData().(type) {
 			case *schemapb.ScalarField_BoolData:
-				total += int64(rows) * int64(unsafe.Sizeof(bool(false)))
+				total += chargedRows * int64(unsafe.Sizeof(bool(false)))
 			case *schemapb.ScalarField_IntData:
-				total += int64(rows) * int64(unsafe.Sizeof(int32(0)))
+				total += chargedRows * int64(unsafe.Sizeof(int32(0)))
 			case *schemapb.ScalarField_LongData:
-				total += int64(rows) * int64(unsafe.Sizeof(int64(0)))
+				total += chargedRows * int64(unsafe.Sizeof(int64(0)))
 			case *schemapb.ScalarField_FloatData:
-				total += int64(rows) * int64(unsafe.Sizeof(float32(0)))
+				total += chargedRows * int64(unsafe.Sizeof(float32(0)))
 			case *schemapb.ScalarField_DoubleData:
-				total += int64(rows) * int64(unsafe.Sizeof(float64(0)))
+				total += chargedRows * int64(unsafe.Sizeof(float64(0)))
 			case *schemapb.ScalarField_StringData:
-				total += int64(rows) * int64(unsafe.Sizeof(""))
+				total += chargedRows * int64(unsafe.Sizeof(""))
+			case *schemapb.ScalarField_BytesData:
+				total += chargedRows * int64(unsafe.Sizeof([]byte(nil)))
 			case *schemapb.ScalarField_ArrayData:
-				total += int64(rows) * int64(unsafe.Sizeof((*schemapb.ScalarField)(nil)))
+				total += chargedRows * int64(unsafe.Sizeof((*schemapb.ScalarField)(nil)))
 			case *schemapb.ScalarField_JsonData:
-				total += int64(rows) * int64(unsafe.Sizeof([]byte(nil)))
+				total += chargedRows * int64(unsafe.Sizeof([]byte(nil)))
 			case *schemapb.ScalarField_TimestamptzData:
-				total += int64(rows) * int64(unsafe.Sizeof(int64(0)))
+				total += chargedRows * int64(unsafe.Sizeof(int64(0)))
 			case *schemapb.ScalarField_GeometryData:
-				total += int64(rows) * int64(unsafe.Sizeof([]byte(nil)))
+				total += chargedRows * int64(unsafe.Sizeof([]byte(nil)))
+			case *schemapb.ScalarField_MolData:
+				total += chargedRows * int64(unsafe.Sizeof([]byte(nil)))
 			}
 		case *schemapb.FieldData_Vectors:
 			valid := typeutil.GetFieldDataValidData(col)
-			nonNull := int64(rows)
+			priorValid := int64(startRow)
+			nonNull := chargedRows
 			if len(valid) > 0 {
+				priorValid = 0
+				for _, v := range valid[:startRow] {
+					if v {
+						priorValid++
+					}
+				}
 				nonNull = 0
-				for _, v := range valid[:rows] {
+				for _, v := range valid[startRow:rows] {
 					if v {
 						nonNull++
 					}
@@ -336,14 +387,15 @@ func queryChunkQuotaBytes(chunk *internalpb.RetrieveResults, rows int) int64 {
 			case *schemapb.VectorField_SparseFloatVector:
 				contents := vec.SparseFloatVector.GetContents()
 				if len(valid) == 0 || typeutil.IsCompactNullableVectorFieldData(col) {
-					limit := min(int(nonNull), len(contents))
-					for _, row := range contents[:limit] {
+					from := min(int(priorValid), len(contents))
+					to := min(int(priorValid+nonNull), len(contents))
+					for _, row := range contents[from:to] {
 						if typeutil.SparseFloatRowDim(row) > 0 {
 							total += int64(len(row))
 						}
 					}
 				} else {
-					for i := 0; i < rows && i < len(contents); i++ {
+					for i := startRow; i < rows && i < len(contents); i++ {
 						if valid[i] && typeutil.SparseFloatRowDim(contents[i]) > 0 {
 							total += int64(len(contents[i]))
 						}
@@ -353,7 +405,7 @@ func queryChunkQuotaBytes(chunk *internalpb.RetrieveResults, rows int) int64 {
 		}
 	}
 	if chunk.GetElementLevel() {
-		for _, indices := range chunk.GetElementIndices()[:rows] {
+		for _, indices := range chunk.GetElementIndices()[startRow:rows] {
 			total += int64(proto.Size(indices))
 		}
 	}

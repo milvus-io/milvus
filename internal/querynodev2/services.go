@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/flushcommon/syncmgr"
 	"github.com/milvus-io/milvus/internal/querynodev2/delegator"
@@ -1070,6 +1071,29 @@ func (node *QueryNode) searchStream(stream querypb.QueryNode_SearchStreamServer,
 	// Worker SearchSegments can return a pinned native blob. Splitting
 	// decodes it into owned Go data without invoking the unary codec.
 	defer resource.MsgPins.Release(result)
+	if _, inMemory := stream.(interface{ IsInMemory() bool }); inMemory {
+		// InMemoryStreamer passes message pointers in-process without marshaling;
+		// decode pinned blobs before Release can free their native backing memory.
+		if len(result.GetSlicedBlob()) > 0 {
+			data := &schemapb.SearchResultData{}
+			if err := resource.UnmarshalSearchResultData(result.GetSlicedBlob(), data); err != nil {
+				return stream.Send(&internalpb.SearchResults{Status: merr.Status(err)})
+			}
+			result.ResultData = data
+			result.SlicedBlob = nil
+		}
+		for _, sub := range result.GetSubResults() {
+			if len(sub.GetSlicedBlob()) > 0 {
+				data := &schemapb.SearchResultData{}
+				if err := resource.UnmarshalSearchResultData(sub.GetSlicedBlob(), data); err != nil {
+					return stream.Send(&internalpb.SearchResults{Status: merr.Status(err)})
+				}
+				sub.ResultData = data
+				sub.SlicedBlob = nil
+			}
+		}
+		resource.MsgPins.Release(result)
+	}
 	if req.GetReq().GetIsAdvanced() {
 		err = searchreducestream.SplitHybridSearchResult(result, int(request.GetChunkBytes()), stream.Send)
 	} else {
