@@ -325,17 +325,27 @@ func TestTryGetNodesMetrics_IncludesFailedNodes(t *testing.T) {
 	server := &Server{cluster: mockCluster, nodeMgr: nodeManager}
 	req := &milvuspb.GetMetricsRequest{}
 
+	// Helper to create a valid success response with marshaled QueryNodeInfos.
+	makeSuccessResp := func(nodeID int64) *milvuspb.GetMetricsResponse {
+		infos := metricsinfo.QueryNodeInfos{
+			BaseComponentInfos: metricsinfo.BaseComponentInfos{
+				Name: metricsinfo.ConstructComponentName(typeutil.QueryNodeRole, nodeID),
+				Type: typeutil.QueryNodeRole,
+				ID:   nodeID,
+			},
+		}
+		resp, _ := metricsinfo.MarshalComponentInfos(infos)
+		return &milvuspb.GetMetricsResponse{
+			Status:   &commonpb.Status{ErrorCode: commonpb.ErrorCode_Success},
+			Response: resp,
+		}
+	}
+
 	// Node 1 and 3 return success; node 2 returns error.
-	mockCluster.EXPECT().GetMetrics(mock.Anything, int64(1), req).Return(
-		&milvuspb.GetMetricsResponse{
-			Status: &commonpb.Status{ErrorCode: commonpb.ErrorCode_Success},
-		}, nil).Once()
+	mockCluster.EXPECT().GetMetrics(mock.Anything, int64(1), req).Return(makeSuccessResp(1), nil).Once()
 	mockCluster.EXPECT().GetMetrics(mock.Anything, int64(2), req).Return(
 		nil, errors.New("connection refused")).Once()
-	mockCluster.EXPECT().GetMetrics(mock.Anything, int64(3), req).Return(
-		&milvuspb.GetMetricsResponse{
-			Status: &commonpb.Status{ErrorCode: commonpb.ErrorCode_Success},
-		}, nil).Once()
+	mockCluster.EXPECT().GetMetrics(mock.Anything, int64(3), req).Return(makeSuccessResp(3), nil).Once()
 
 	results := server.tryGetNodesMetrics(context.Background(), req, nodeManager.GetAll()...)
 
