@@ -31,6 +31,7 @@ from chaos.checker import (
     ResultAnalyzer,
     SearchChecker,
     SnapshotRestoreChecker,
+    StructArrayTextMatchChecker,
     TensorSearchChecker,
     TextMatchChecker,
     UpsertChecker,
@@ -127,6 +128,9 @@ class TestOperations(TestBase):
             Op.restore_snapshot: SnapshotRestoreChecker(collection_name=c_name),
             Op.entity_ttl: EntityTTLChecker(),
         }
+        stm_checker = StructArrayTextMatchChecker()
+        if stm_checker.supported:
+            checkers[Op.struct_array_text_match] = stm_checker
         if bool(self.enable_import):
             checkers[Op.bulk_insert] = BulkInsertChecker(
                 collection_name=c_name, bucket_name=self.bucket_name, minio_endpoint=self.minio_endpoint

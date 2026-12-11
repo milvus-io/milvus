@@ -316,6 +316,7 @@ class Op(Enum):
     snapshot = "snapshot"
     restore_snapshot = "restore_snapshot"
     entity_ttl = "entity_ttl"
+    struct_array_text_match = "struct_array_text_match"
     external_table = "external_table"
     unknown = "unknown"
 
@@ -4595,6 +4596,176 @@ class EntityTTLChecker(Checker):
                 self.run_task()
                 last_verify = now
 
+            sleep(constants.WAIT_PER_OP / 10)
+
+
+class StructArrayTextMatchChecker(Checker):
+    """Check StructArray VarChar TEXT_MATCH / PHRASE_MATCH / FUZZY / ELEMENT_FILTER operations.
+
+    Gracefully disables itself (supported=False) on pre-feature clusters (e.g. v2.6 or
+    pre-#55993 rolling-upgrade baselines) so cross-version upgrade jobs stay compatible.
+    """
+
+    DIM = 16
+    MAX_CAPACITY = 8
+
+    @classmethod
+    def _det_vec(cls, seed: int):
+        return [float((seed + i) % 7 + 1) * 0.1 for i in range(cls.DIM)]
+
+    def __init__(self, collection_name=None, shards_num=2, replica_number=0, **kwargs):
+        if collection_name is None:
+            collection_name = cf.gen_unique_str("StructArrayTextMatchChecker_")
+        self.supported = False
+        self._op_idx = 0
+
+        schema = MilvusClient.create_schema(auto_id=False, enable_dynamic_field=False)
+        schema.add_field("pk", DataType.INT64, is_primary=True)
+        schema.add_field("embedding", DataType.FLOAT_VECTOR, dim=self.DIM)
+        struct_schema = MilvusClient.create_struct_field_schema()
+        struct_schema.add_field(
+            "body",
+            DataType.VARCHAR,
+            max_length=256,
+            nullable=True,
+            enable_analyzer=True,
+            enable_match=True,
+            analyzer_params={"type": "standard"},
+        )
+        struct_schema.add_field("lang", DataType.VARCHAR, max_length=16, nullable=False)
+        schema.add_field(
+            "reviews",
+            datatype=DataType.ARRAY,
+            element_type=DataType.STRUCT,
+            struct_schema=struct_schema,
+            max_capacity=self.MAX_CAPACITY,
+            nullable=True,
+        )
+
+        try:
+            super().__init__(
+                collection_name=collection_name,
+                shards_num=shards_num,
+                replica_number=replica_number,
+                schema=schema,
+                insert_data=False,
+                dim=self.DIM,
+                **kwargs,
+            )
+        except Exception as e:
+            msg = str(e).lower()
+            if "not supported" in msg or "enable_match" in msg or "enable_analyzer" in msg:
+                log.warning(f"StructArrayTextMatchChecker disabled on pre-feature server ({collection_name}): {e}")
+                return
+            raise
+
+        # Verify __array_text_match__ marker is active (absent on real 2.6 legacy servers)
+        desc = self.milvus_client.describe_collection(self.c_name)
+        marker_active = False
+        for sf in desc.get("struct_array_fields", []):
+            if sf.get("name") == "reviews":
+                for f in sf.get("fields", []):
+                    if f.get("name") == "body" and f.get("params", {}).get("__array_text_match__") == "true":
+                        marker_active = True
+        if not marker_active:
+            log.warning(
+                f"StructArrayTextMatchChecker disabled: __array_text_match__ absent on {self.c_name} (legacy server)"
+            )
+            try:
+                self.milvus_client.drop_collection(self.c_name)
+            except Exception:
+                pass
+            return
+
+        seed_rows = [
+            {
+                "pk": 1,
+                "embedding": self._det_vec(1),
+                "reviews": [
+                    {"body": "visiting new york harbor", "lang": "en"},
+                    {"body": "sunny paris cafe", "lang": "fr"},
+                ],
+            },
+            {
+                "pk": 2,
+                "embedding": self._det_vec(2),
+                "reviews": [
+                    {"body": "brand new release", "lang": "en"},
+                    {"body": "old york tower", "lang": "en"},
+                ],
+            },
+            {
+                "pk": 3,
+                "embedding": self._det_vec(3),
+                "reviews": [
+                    {"body": None, "lang": "en"},
+                    {"body": "new big york skyline", "lang": "en"},
+                ],
+            },
+            {
+                "pk": 4,
+                "embedding": self._det_vec(4),
+                "reviews": [
+                    {"body": "milvus tantivy vector engine", "lang": "en"},
+                ],
+            },
+            {"pk": 5, "embedding": self._det_vec(5), "reviews": []},
+            {"pk": 6, "embedding": self._det_vec(6), "reviews": None},
+        ]
+        self.milvus_client.insert(collection_name=self.c_name, data=seed_rows, timeout=timeout)
+        self.milvus_client.flush(collection_name=self.c_name, timeout=timeout)
+        self.supported = True
+        log.info(f"StructArrayTextMatchChecker initialized: collection={self.c_name}")
+
+    @trace()
+    def struct_array_text_match(self):
+        cases = [
+            ("query", 'MATCH_ANY(reviews, TEXT_MATCH($[body], "york"))', {1, 2, 3}),
+            ("query", 'MATCH_ANY(reviews, PHRASE_MATCH($[body], "new york"))', {1}),
+            ("query", 'MATCH_ANY(reviews, PHRASE_MATCH($[body], "new york", 1))', {1, 3}),
+            ("query", 'MATCH_ANY(reviews, TEXT_MATCH_FUZZY($[body], "mlivus", max_edit_distance=1))', {4}),
+            ("query", 'ELEMENT_FILTER(reviews, PHRASE_MATCH($[body], "new york", 1) && $[lang] == "en")', {1, 3}),
+            ("search", 'MATCH_ANY(reviews, PHRASE_MATCH($[body], "new york", 1))', {1, 3}),
+        ]
+        kind, expr, expected_pks = cases[self._op_idx % len(cases)]
+        self._op_idx += 1
+        try:
+            if kind == "query":
+                res = self.milvus_client.query(
+                    collection_name=self.c_name,
+                    filter=expr,
+                    output_fields=["pk"],
+                    limit=20,
+                    timeout=query_timeout,
+                )
+                got_pks = {r["pk"] for r in res}
+                if got_pks != expected_pks:
+                    return f"expr={expr} mismatch: got={sorted(got_pks)} expected={sorted(expected_pks)}", False
+                return res, True
+            res = self.milvus_client.search(
+                collection_name=self.c_name,
+                data=[self._det_vec(1)],
+                anns_field="embedding",
+                search_params=constants.DEFAULT_SEARCH_PARAM,
+                filter=expr,
+                limit=5,
+                output_fields=["pk"],
+                timeout=search_timeout,
+            )
+            got_pks = {hit["entity"]["pk"] for hit in res[0]} if res and res[0] else set()
+            if got_pks != expected_pks:
+                return f"filtered search {expr} mismatch: got={sorted(got_pks)} expected={sorted(expected_pks)}", False
+            return res, True
+        except Exception as e:
+            return str(e), False
+
+    @exception_handler()
+    def run_task(self):
+        return self.struct_array_text_match()
+
+    def keep_running(self):
+        while self._keep_running:
+            self.run_task()
             sleep(constants.WAIT_PER_OP / 10)
 
 
