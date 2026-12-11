@@ -607,7 +607,14 @@ TEST_F(StorageV2IndexRawDataTest, BuildDenseIndexWithoutManifest) {
     auto index_meta =
         gen_index_meta(segment_id, vector.get(), index_build_id, index_version);
     storage::FileManagerContext context(field_meta, index_meta, cm_, fs_);
-    index::VectorMemIndex<float> index(
+    struct PreparedDenseIndex : index::VectorMemIndex<float> {
+        using VectorMemIndex::VectorMemIndex;
+        const DatasetPtr&
+        PreparedDataset() const {
+            return build_input_->dataset;
+        }
+    };
+    PreparedDenseIndex index(
         DataType::NONE,
         knowhere::IndexEnum::INDEX_FAISS_IDMAP,
         knowhere::metric::L2,
@@ -624,6 +631,13 @@ TEST_F(StorageV2IndexRawDataTest, BuildDenseIndexWithoutManifest) {
                   {INDEX_NUM_ROWS_KEY, rows},
                   {knowhere::meta::METRIC_TYPE, knowhere::metric::L2}};
     ASSERT_NO_THROW(index.Prepare(config));
+    const auto& dataset = index.PreparedDataset();
+    const auto* values = dataset->GetTensor();
+    auto owned = dataset->TakeBuildTensor();
+    ASSERT_NE(owned, nullptr);
+    EXPECT_EQ(owned.get(), values);
+    EXPECT_EQ(dataset->GetTensor(), nullptr);
+    dataset->SetTensor(std::move(owned));
     ASSERT_NO_THROW(index.Build(config));
     EXPECT_EQ(index.Count(), rows);
 }
