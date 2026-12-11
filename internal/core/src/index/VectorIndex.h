@@ -50,7 +50,6 @@ struct PreparedVectorInput {
     // File-input shape for admission when dataset is null.
     int64_t rows = 0;
     int64_t dim = 0;
-    std::shared_ptr<uint8_t[]> data;
     std::vector<uint8_t> validity;
     std::unique_ptr<bool[]> valid_data;
     std::vector<size_t> offsets;
