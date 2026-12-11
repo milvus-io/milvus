@@ -2257,18 +2257,17 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         const SealedFieldLayoutPtr& schema_snapshot) const;
 
     void
-    LoadBatchTextIndexes(
-        milvus::OpContext* op_ctx,
-        std::unordered_map<FieldId,
-                           std::shared_ptr<proto::indexcgo::LoadTextIndexInfo>>&
-            text_indexes_to_load,
-        const SealedFieldLayoutPtr& schema_snapshot,
-        const SegmentLoadInfo& segment_load_info,
-        StagedStateCommitter& committer);
+    LoadBatchTextIndexes(milvus::OpContext* op_ctx,
+                         std::unordered_map<FieldId, PreparedTextIndexLoad>&
+                             text_indexes_to_load,
+                         const SealedFieldLayoutPtr& schema_snapshot,
+                         const SegmentLoadInfo& segment_load_info,
+                         StagedStateCommitter& committer);
 
     void
     CreateTextIndexWithSchema(FieldId field_id,
                               const SealedFieldLayoutPtr& schema_snapshot,
+                              const TextIndexBuildInfo& build,
                               milvus::OpContext* op_ctx = nullptr,
                               bool publish_marker = true,
                               RuntimeResourceState* runtime = nullptr);
@@ -2276,6 +2275,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     void
     CreateTextIndexWithSchema(FieldId field_id,
                               const SealedFieldLayoutPtr& schema_snapshot,
+                              const TextIndexBuildInfo& build,
                               milvus::OpContext* op_ctx,
                               StagedStateCommitter& committer);
 
@@ -2302,10 +2302,9 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     };
 
     std::shared_ptr<IndexInventory::Entry>
-    BuildTextIndexFromFiles(
-        milvus::OpContext* op_ctx,
-        const std::shared_ptr<proto::indexcgo::LoadTextIndexInfo>& info_proto,
-        const SegmentLoadInfo& segment_load_info);
+    BuildTextIndexFromFiles(milvus::OpContext* op_ctx,
+                            const PreparedTextIndexLoad& action,
+                            const SegmentLoadInfo& segment_load_info);
 
     void
     RecordTextIndexCreated(SegmentLoadInfo& segment_load_info,
@@ -2522,18 +2521,16 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     }
 
     void
-    TestLoadTextIndexFromFiles(
-        const std::shared_ptr<proto::indexcgo::LoadTextIndexInfo>& info,
-        milvus::OpContext* op_ctx = nullptr) {
+    TestLoadTextIndexFromFiles(const PreparedTextIndexLoad& action,
+                               milvus::OpContext* op_ctx = nullptr) {
         std::lock_guard<std::mutex> guard(reopen_mutex_);
         auto current = CapturePublishedState();
         auto runtime = CloneRuntimeResourceState(current->runtime);
         auto staged = ClonePublishedState(current);
         staged->runtime = runtime;
         StagedStateCommitter committer(*this, runtime.get(), staged.get());
-        std::unordered_map<FieldId,
-                           std::shared_ptr<proto::indexcgo::LoadTextIndexInfo>>
-            indexes{{FieldId(info->fieldid()), info}};
+        std::unordered_map<FieldId, PreparedTextIndexLoad> indexes{
+            {FieldId(action.info->fieldid()), action}};
         LoadBatchTextIndexes(
             op_ctx, indexes, current->fields, *current->load_info, committer);
         auto delta = MakeStateDelta(current->fields,
@@ -3008,7 +3005,12 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                                   bool publish_marker = true,
                                   RuntimeResourceState* runtime = nullptr) {
         CreateTextIndexWithSchema(
-            field_id, schema_snapshot, op_ctx, publish_marker, runtime);
+            field_id,
+            schema_snapshot,
+            TextIndexBuildInfo::Prepare(*schema_snapshot, field_id),
+            op_ctx,
+            publish_marker,
+            runtime);
     }
 
     void

@@ -233,13 +233,14 @@ TEST_F(SegmentResourceEstimatorTest, TextDiffChargesNewReaderAndElementBitmap) {
     LoadDiff diff;
     auto load = std::make_shared<proto::indexcgo::LoadTextIndexInfo>();
     load->set_index_size(1000);
-    diff.text_indexes_to_load.emplace(FieldId(102), load);
     constexpr auto resident = index::kScalarIndexFixedResidentBytes + 520u;
     for (const auto file : {"text-legacy", "text.v3"}) {
         load->clear_files();
         load->add_files(file);
         for (bool mmap : {false, true}) {
             load->set_enable_mmap(mmap);
+            diff.text_indexes_to_load[FieldId(102)] =
+                PreparedTextIndexLoad::Prepare(*load);
             const auto estimate =
                 EstimateLoadDiffResources(request, target, diff, layout, 1.5);
             EXPECT_EQ(estimate.added_memory_bytes,
@@ -278,7 +279,8 @@ TEST_F(SegmentResourceEstimatorTest, TextBuildSharesGroupPayloadOnly) {
             mmap->set_key("mmap.enabled");
             mmap->set_value(mixed_mmap && id == 102 ? "true" : "false");
             group->add_child_fields(id);
-            diff.text_indexes_to_create.insert(FieldId(id));
+            diff.text_indexes_to_create.emplace(
+                FieldId(id), TextIndexBuildInfo{mixed_mmap && id == 102, {}});
         }
         auto schema = Schema::ParseFrom(input->schema());
         auto layout = std::make_shared<const SealedFieldLayout>(
@@ -328,7 +330,8 @@ TEST_F(SegmentResourceEstimatorTest,
         auto* group = input->add_fields();
         group->add_child_fields(field_id);
         group->add_binlogs()->set_memory_size(1000);
-        diff.text_indexes_to_create.insert(FieldId(field_id));
+        diff.text_indexes_to_create.emplace(
+            FieldId(field_id), TextIndexBuildInfo{field_id == 101, {}});
     }
 
     auto schema = Schema::ParseFrom(input->schema());

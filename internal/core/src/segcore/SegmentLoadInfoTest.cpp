@@ -26,6 +26,8 @@
 
 #include "NamedType/underlying_functionalities.hpp"
 #include "common/Common.h"
+#include "cachinglayer/TieredStorageConfig.h"
+#include "storage/MmapManager.h"
 #include "common/Consts.h"
 #include "common/Schema.h"
 #include "common/Types.h"
@@ -1731,6 +1733,65 @@ CreateSchemaWithTextMatchField() {
     return schema;
 }
 
+TEST_F(SegmentLoadInfoTest, TextIndexPoliciesStayCaptured) {
+    auto schema = CreateSchemaWithTextMatchField();
+    const auto fields = LoadFieldsFor(schema);
+    auto& mmap = storage::MmapManager::GetInstance().GetMmapConfig();
+    auto& config = SegcoreConfig::default_config();
+    auto& cache = cachinglayer::TieredStorageConfig::GetInstance();
+    const auto saved_mmap = mmap.scalar_index_enable_mmap;
+    const auto saved_path = mmap.mmap_path;
+    const auto saved_lazy = config.get_lazy_index_slot_enabled();
+    const auto saved_warmup = cache.warmup_policies();
+    auto restore = folly::makeGuard([&] {
+        mmap.scalar_index_enable_mmap = saved_mmap;
+        mmap.mmap_path = saved_path;
+        config.set_lazy_index_slot_enabled(saved_lazy);
+        cache.SetWarmupPolicies(saved_warmup);
+    });
+    mmap.scalar_index_enable_mmap = true;
+    mmap.mmap_path = "/tmp/planned-text-index";
+    config.set_lazy_index_slot_enabled(true);
+    auto warmup = saved_warmup;
+    warmup.scalarIndexCacheWarmupPolicy = CacheWarmupPolicy_Disable;
+    cache.SetWarmupPolicies(warmup);
+
+    proto::segcore::SegmentLoadInfo proto;
+    proto.set_segmentid(100);
+    proto.set_num_of_rows(100);
+    proto.add_binlog_paths()->set_fieldid(100);
+    SegmentLoadInfo info(proto, fields);
+    const auto builds = info.GetLoadDiff(fields);
+    const auto& build = builds.text_indexes_to_create.at(FieldId(102));
+    EXPECT_TRUE(build.enable_mmap);
+    EXPECT_EQ(build.mmap_dir_path, mmap.mmap_path);
+
+    (*proto.mutable_textstatslogs())[102].set_fieldid(102);
+    SegmentLoadInfo indexed(proto, fields);
+    const auto loads = indexed.GetLoadDiff(fields);
+    const auto& load = loads.text_indexes_to_load.at(FieldId(102));
+    EXPECT_TRUE(load.lazy);
+    EXPECT_EQ(load.info->warmup_policy(), "disable");
+
+    mmap.scalar_index_enable_mmap = false;
+    mmap.mmap_path = "/tmp/changed-text-index";
+    config.set_lazy_index_slot_enabled(false);
+    warmup.scalarIndexCacheWarmupPolicy = CacheWarmupPolicy_Sync;
+    cache.SetWarmupPolicies(warmup);
+    EXPECT_TRUE(build.enable_mmap);
+    EXPECT_EQ(build.mmap_dir_path, "/tmp/planned-text-index");
+    EXPECT_TRUE(load.lazy);
+    EXPECT_EQ(load.info->warmup_policy(), "disable");
+    const auto new_builds = info.GetLoadDiff(fields);
+    EXPECT_FALSE(
+        new_builds.text_indexes_to_create.at(FieldId(102)).enable_mmap);
+    const auto new_loads = indexed.GetLoadDiff(fields);
+    EXPECT_FALSE(new_loads.text_indexes_to_load.at(FieldId(102)).lazy);
+    EXPECT_EQ(
+        new_loads.text_indexes_to_load.at(FieldId(102)).info->warmup_policy(),
+        "sync");
+}
+
 TEST_F(SegmentLoadInfoTest, SetTextIndexCreatedAndHas) {
     // Test SetTextIndexCreated/HasTextIndexCreated tracking
     proto::segcore::SegmentLoadInfo proto;
@@ -1844,7 +1905,7 @@ TEST_F(SegmentLoadInfoTest, GetLoadDiffTextIndexesFromStats) {
     EXPECT_TRUE(diff.text_indexes_to_load.count(FieldId(101)) > 0);
 
     // Verify the converted LoadTextIndexInfo
-    auto& load_info = diff.text_indexes_to_load[FieldId(101)];
+    auto& load_info = diff.text_indexes_to_load[FieldId(101)].info;
     EXPECT_NE(load_info, nullptr);
     EXPECT_EQ(load_info->fieldid(), 101);
     EXPECT_EQ(load_info->version(), 1);
@@ -2029,7 +2090,7 @@ TEST_F(SegmentLoadInfoTest, ComputeDiffTextIndexReplacesLocalReader) {
     const auto diff = current.ComputeDiff(target, LoadFieldsFor(schema));
 
     ASSERT_EQ(diff.text_indexes_to_load.count(field_id), 1);
-    EXPECT_EQ(diff.text_indexes_to_load.at(field_id)->buildid(), 5001);
+    EXPECT_EQ(diff.text_indexes_to_load.at(field_id).info->buildid(), 5001);
     EXPECT_TRUE(diff.text_indexes_to_create.empty());
 }
 
@@ -2163,7 +2224,7 @@ TEST_F(SegmentLoadInfoTest, LoadDiffHasChangesWithTextIndexesToLoad) {
     EXPECT_FALSE(diff.HasChanges());
 
     diff.text_indexes_to_load[FieldId(101)] =
-        std::make_shared<proto::indexcgo::LoadTextIndexInfo>();
+        PreparedTextIndexLoad::Prepare(proto::indexcgo::LoadTextIndexInfo{});
     EXPECT_TRUE(diff.HasChanges());
 }
 
@@ -2172,7 +2233,7 @@ TEST_F(SegmentLoadInfoTest, LoadDiffHasChangesWithTextIndexesToCreate) {
     LoadDiff diff;
     EXPECT_FALSE(diff.HasChanges());
 
-    diff.text_indexes_to_create.insert(FieldId(102));
+    diff.text_indexes_to_create.emplace(FieldId(102), TextIndexBuildInfo{});
     EXPECT_TRUE(diff.HasChanges());
 }
 
@@ -2180,8 +2241,8 @@ TEST_F(SegmentLoadInfoTest, LoadDiffToStringIncludesTextIndexes) {
     // Test that ToString includes text index fields
     LoadDiff diff;
     diff.text_indexes_to_load[FieldId(101)] =
-        std::make_shared<proto::indexcgo::LoadTextIndexInfo>();
-    diff.text_indexes_to_create.insert(FieldId(102));
+        PreparedTextIndexLoad::Prepare(proto::indexcgo::LoadTextIndexInfo{});
+    diff.text_indexes_to_create.emplace(FieldId(102), TextIndexBuildInfo{});
 
     std::string str = diff.ToString();
     EXPECT_TRUE(str.find("text_indexes_to_load") != std::string::npos);

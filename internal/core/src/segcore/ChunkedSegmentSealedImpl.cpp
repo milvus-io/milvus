@@ -6181,8 +6181,13 @@ void
 ChunkedSegmentSealedImpl::CreateTextIndex(FieldId field_id,
                                           milvus::OpContext* op_ctx) {
     std::lock_guard<std::mutex> reopen_guard(reopen_mutex_);
-    CreateTextIndexWithSchema(
-        field_id, CaptureFieldLayout(), op_ctx, true, nullptr);
+    const auto fields = CaptureFieldLayout();
+    CreateTextIndexWithSchema(field_id,
+                              fields,
+                              TextIndexBuildInfo::Prepare(*fields, field_id),
+                              op_ctx,
+                              true,
+                              nullptr);
 }
 
 void
@@ -6222,6 +6227,7 @@ void
 ChunkedSegmentSealedImpl::CreateTextIndexWithSchema(
     FieldId field_id,
     const SealedFieldLayoutPtr& schema_snapshot,
+    const TextIndexBuildInfo& build,
     milvus::OpContext* op_ctx,
     bool publish_marker,
     RuntimeResourceState* runtime) {
@@ -6246,12 +6252,6 @@ ChunkedSegmentSealedImpl::CreateTextIndexWithSchema(
     build_guard.Register();
 
     const auto& field_meta = schema_snapshot->operator[](field_id);
-    // TODO(plan): Capture text-index mmap mode in the plan instead of reading live defaults.
-    auto& cfg = storage::MmapManager::GetInstance().GetMmapConfig();
-    const auto [has_mmap_setting, mmap_enabled] =
-        schema_snapshot->MmapEnabled(field_id);
-    const bool use_mmap =
-        has_mmap_setting ? mmap_enabled : cfg.GetScalarIndexEnableMmap();
     std::string unique_id = GetUniqueFieldId(field_meta.get_id().get());
     const auto row_count = target_runtime->row_count;
     AssertInfo(row_count >= 0,
@@ -6267,7 +6267,7 @@ ChunkedSegmentSealedImpl::CreateTextIndexWithSchema(
         .analyzer_params = field_meta.get_analyzer_params(),
         .tantivy_index_version = index::TANTIVY_INDEX_LATEST_VERSION,
         .unique_id = unique_id,
-        .local_dir = use_mmap ? cfg.GetMmapPath() : std::string{}};
+        .local_dir = build.mmap_dir_path};
     index::TextIndexBuilder builder(std::move(params));
     // Release source cursors and pins before finalizing the index.
     {
@@ -6615,7 +6615,7 @@ ChunkedSegmentSealedImpl::CreateTextIndexWithSchema(
         std::move(storage),
         fmt::format("seg_{}_local_text_{}", id_, field_id.get()),
         id_,
-        use_mmap,
+        build.enable_mmap,
         load_info != nullptr ? load_info->GetInsertChannel() : std::string{});
     auto slot = cachinglayer::Manager::GetInstance()
                     .CreateCacheSlot<index::TextIndexStorage>(
@@ -6654,6 +6654,7 @@ void
 ChunkedSegmentSealedImpl::CreateTextIndexWithSchema(
     FieldId field_id,
     const SealedFieldLayoutPtr& schema_snapshot,
+    const TextIndexBuildInfo& build,
     milvus::OpContext* op_ctx,
     StagedStateCommitter& committer) {
     // Removed stats can leave a persisted reader in the cloned runtime.
@@ -6661,7 +6662,7 @@ ChunkedSegmentSealedImpl::CreateTextIndexWithSchema(
         committer.StageTextIndexDropLocked(field_id);
     });
     CreateTextIndexWithSchema(
-        field_id, schema_snapshot, op_ctx, false, committer.runtime());
+        field_id, schema_snapshot, build, op_ctx, false, committer.runtime());
 }
 
 void
@@ -6765,8 +6766,9 @@ CreateTextIndexCacheSlot(milvus::OpContext* op_ctx,
 std::shared_ptr<IndexInventory::Entry>
 ChunkedSegmentSealedImpl::BuildTextIndexFromFiles(
     milvus::OpContext* op_ctx,
-    const std::shared_ptr<proto::indexcgo::LoadTextIndexInfo>& info_proto,
+    const PreparedTextIndexLoad& action,
     const SegmentLoadInfo& segment_load_info) {
+    const auto& info_proto = action.info;
     CheckCancellation(
         op_ctx, id_, "ChunkedSegmentSealedImpl::BuildTextIndexFromFiles()");
     auto field_meta = FieldMeta::ParseFrom(info_proto->schema());
@@ -6778,14 +6780,7 @@ ChunkedSegmentSealedImpl::BuildTextIndexFromFiles(
                        IndexIdentity::PreBuiltIndex(info_proto->buildid())};
     const auto num_rows = segment_load_info.GetNumOfRows();
     const auto& shard = segment_load_info.GetInsertChannel();
-    // TODO(plan): Capture text-index lazy-slot eligibility and resolved warmup in Prepare.
-    const bool lazy =
-        SegcoreConfig::default_config().get_lazy_index_slot_enabled() &&
-        getCacheWarmupPolicy(info_proto->warmup_policy(),
-                             /*is_vector=*/false,
-                             /*is_index=*/true) ==
-            CacheWarmupPolicy::CacheWarmupPolicy_Disable;
-    if (!lazy) {
+    if (!action.lazy) {
         auto resolved =
             CreateTextIndexCacheSlot(op_ctx, *info_proto, id_, num_rows, shard);
         IndexCapabilityEntry meta{key};
@@ -6795,11 +6790,8 @@ ChunkedSegmentSealedImpl::BuildTextIndexFromFiles(
         return std::make_shared<IndexInventory::Entry>(
             std::move(meta), std::move(resolved.index));
     }
-    auto metadata =
-        std::make_shared<proto::indexcgo::LoadTextIndexInfo>(*info_proto);
-    metadata->set_warmup_policy("disable");
     IndexRegistration registration{key, IndexKind::Text};
-    IndexInventory::Factory factory = [metadata = std::move(metadata),
+    IndexInventory::Factory factory = [metadata = info_proto,
                                        segment_id = id_,
                                        num_rows,
                                        shard](milvus::OpContext* ctx) {
@@ -9049,9 +9041,9 @@ ChunkedSegmentSealedImpl::StageLoadDiff(
         timing, milvus::monitor::SegmentLoadPhase::CreateTextIndexes);
     CheckCancellation(op_ctx, id_, "ChunkedSegmentSealedImpl::ApplyLoadDiff()");
     if (!diff.text_indexes_to_create.empty()) {
-        for (const auto& field_id : diff.text_indexes_to_create) {
+        for (const auto& [field_id, build] : diff.text_indexes_to_create) {
             CreateTextIndexWithSchema(
-                field_id, schema_snapshot, op_ctx, committer);
+                field_id, schema_snapshot, build, op_ctx, committer);
             RecordTextIndexCreated(segment_load_info, field_id);
             committer.Commit([&](RuntimeResourceState&,
                                  PublishedSegmentState& staged_state) {
@@ -9471,8 +9463,10 @@ ChunkedSegmentSealedImpl::PrepareLoadPlan(
         next.GetStorageVersion() == STORAGE_V3 && next.HasManifestPath()) {
         const auto formats = ResolveVortexColumnGroupLocalFormats(
             next.GetColumnGroups(), layout);
-        std::unordered_set<FieldId> consumed_fields =
-            diff.text_indexes_to_create;
+        std::unordered_set<FieldId> consumed_fields;
+        for (const auto& [field, build] : diff.text_indexes_to_create) {
+            consumed_fields.insert(field);
+        }
         for (const auto& ids : diff.interim_indexes_to_build) {
             consumed_fields.insert(ids.begin(), ids.end());
         }
@@ -10682,9 +10676,7 @@ ChunkedSegmentSealedImpl::StagedStateCommitter::StageTextIndexDropLocked(
 void
 ChunkedSegmentSealedImpl::LoadBatchTextIndexes(
     milvus::OpContext* op_ctx,
-    std::unordered_map<FieldId,
-                       std::shared_ptr<proto::indexcgo::LoadTextIndexInfo>>&
-        text_indexes_to_load,
+    std::unordered_map<FieldId, PreparedTextIndexLoad>& text_indexes_to_load,
     const SealedFieldLayoutPtr& schema_snapshot,
     const SegmentLoadInfo& segment_load_info,
     StagedStateCommitter& committer) {

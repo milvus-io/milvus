@@ -200,7 +200,8 @@ EstimateTextIndexActions(const proto::cgo::SegmentLoadResources& input,
     const std::map<std::string, std::string> packed_params{
         {index::INDEX_TYPE, index::INVERTED_INDEX_TYPE},
         {index::SCALAR_INDEX_ENGINE_VERSION, "3"}};
-    for (const auto& [id, info] : diff.text_indexes_to_load) {
+    for (const auto& [id, action] : diff.text_indexes_to_load) {
+        const auto& info = action.info;
         const bool packed =
             info->files_size() == 1 && info->files(0).ends_with(".v3");
         const auto cost = index::ScalarIndexLoadResource(
@@ -245,19 +246,15 @@ EstimateTextIndexActions(const proto::cgo::SegmentLoadResources& input,
         }
     }
 
-    const auto& mmap_config =
-        storage::MmapManager::GetInstance().GetMmapConfig();
     std::unordered_set<const proto::segcore::FieldBinlog*> charged[2];
-    for (const auto id : diff.text_indexes_to_create) {
+    for (const auto& [id, build] : diff.text_indexes_to_create) {
         const auto& field = fields[id];
         const auto docs = static_cast<uint64_t>(TextDocumentCount(field, rows));
         const bool defaulted =
             std::find(diff.fields_to_fill_default.begin(),
                       diff.fields_to_fill_default.end(),
                       id) != diff.fields_to_fill_default.end();
-        const auto [has_mmap, mmap] = fields.MmapEnabled(id);
-        const bool file_backed =
-            has_mmap ? mmap : mmap_config.GetScalarIndexEnableMmap();
+        const bool file_backed = build.enable_mmap;
         uint64_t payload = 0;
         bool has_source = false;
         if (!defaulted) {
