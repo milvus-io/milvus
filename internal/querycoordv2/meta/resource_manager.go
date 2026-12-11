@@ -19,6 +19,7 @@ package meta
 import (
 	"context"
 	"fmt"
+	"maps"
 	"sort"
 	"strconv"
 	"sync"
@@ -53,15 +54,18 @@ type ResourceManager struct {
 	qviewListeners    map[uint64]func(string, []int64)
 	nextQViewListener uint64
 
-	incomingNode typeutil.UniqueSet // incomingNode is a temporary set for incoming hangup node,
-	// after node is assigned to resource group, it will be removed from this set.
-	groups    map[string]*ResourceGroup // primary index from resource group name to resource group
-	nodeIDMap map[int64]string          // secondary index from node id to resource group
+	// A suspension lasts for this QueryNode session. A newly discovered
+	// session with the same ID is independently eligible for assignment.
+	suspended map[int64]*session.NodeInfo
+	// Keep the proposed members after a missing reply, so an unconfirmed join
+	// keeps its placement until we have resolved the catalog write.
+	unconfirmed   map[string]typeutil.UniqueSet
+	sessionsReady bool                      // Restored members are checked only after initial service discovery.
+	groups        map[string]*ResourceGroup // primary index from resource group name to resource group
+	nodeIDMap     map[int64]string          // secondary index from node id to resource group
 
 	catalog metastore.QueryCoordCatalog
-	nodeMgr *session.NodeManager // TODO: ResourceManager is watch node status with service discovery, so it can handle node up and down as fast as possible.
-	// All function can get latest online node without checking with node manager.
-	// so node manager is a redundant type here.
+	nodeMgr *session.NodeManager
 
 	rwmutex           sync.RWMutex
 	rgChangedNotifier *syncutil.VersionedNotifier // used to notify that resource group has been changed.
@@ -74,11 +78,12 @@ func NewResourceManager(catalog metastore.QueryCoordCatalog, nodeMgr *session.No
 	// Always create a default resource group to keep compatibility.
 	groups[DefaultResourceGroupName] = NewResourceGroup(DefaultResourceGroupName, newResourceGroupConfig(0, defaultResourceGroupCapacity), nodeMgr)
 	return &ResourceManager{
-		incomingNode: typeutil.NewUniqueSet(),
-		groups:       groups,
-		nodeIDMap:    make(map[int64]string),
-		catalog:      catalog,
-		nodeMgr:      nodeMgr,
+		suspended:   make(map[int64]*session.NodeInfo),
+		unconfirmed: make(map[string]typeutil.UniqueSet),
+		groups:      groups,
+		nodeIDMap:   make(map[int64]string),
+		catalog:     catalog,
+		nodeMgr:     nodeMgr,
 
 		rwmutex:           sync.RWMutex{},
 		rgChangedNotifier: syncutil.NewVersionedNotifier(),
@@ -201,7 +206,7 @@ func (rm *ResourceManager) CheckIfResourceGroupsUpdatable(ctx context.Context, r
 // updateResourceGroups update resource group configuration.
 func (rm *ResourceManager) updateResourceGroups(ctx context.Context, rgs map[string]*rgpb.ResourceGroupConfig) error {
 	modifiedRG := make([]*ResourceGroup, 0, len(rgs))
-	updates := make([]*querypb.ResourceGroup, 0, len(rgs))
+
 	for rgName, cfg := range rgs {
 		// redundant check for safety, it will always be checked by CheckIfResourceGroupsUpdatable and CheckIfResourceGroupAddable.
 		if err := rm.validateResourceGroupConfig(rgName, cfg); err != nil {
@@ -211,7 +216,6 @@ func (rm *ResourceManager) updateResourceGroups(ctx context.Context, rgs map[str
 			// create new resource group
 			newRG := NewResourceGroup(rgName, cfg, rm.nodeMgr)
 			modifiedRG = append(modifiedRG, newRG)
-			updates = append(updates, newRG.GetMeta())
 			continue
 		}
 		// Update with copy on write.
@@ -219,7 +223,6 @@ func (rm *ResourceManager) updateResourceGroups(ctx context.Context, rgs map[str
 		mrg.UpdateConfig(cfg)
 		rg := mrg.ToResourceGroup()
 
-		updates = append(updates, rg.GetMeta())
 		modifiedRG = append(modifiedRG, rg)
 	}
 
@@ -228,13 +231,7 @@ func (rm *ResourceManager) updateResourceGroups(ctx context.Context, rgs map[str
 	// nodes to rgB. This preserves node assignment stability during RG transitions.
 	rm.transferNodesOnRGSwap(modifiedRG)
 
-	// Rebuild updates slice since node lists may have changed.
-	updates = updates[:0]
-	for _, rg := range modifiedRG {
-		updates = append(updates, rg.GetMeta())
-	}
-
-	if err := rm.catalog.SaveResourceGroup(ctx, updates...); err != nil {
+	if err := rm.saveGroups(ctx, modifiedRG...); err != nil {
 		for rgName, cfg := range rgs {
 			mlog.Warn(context.TODO(), "failed to update resource group",
 				mlog.String("rgName", rgName),
@@ -243,15 +240,6 @@ func (rm *ResourceManager) updateResourceGroups(ctx context.Context, rgs map[str
 			)
 		}
 		return merr.WrapErrResourceGroupServiceUnAvailable()
-	}
-
-	// Commit updates to memory.
-	for _, rg := range modifiedRG {
-		mlog.Info(context.TODO(), "update resource group",
-			mlog.String("rgName", rg.GetName()),
-			mlog.Any("config", rg.GetConfig()),
-		)
-		rm.setupInMemResourceGroup(rg)
 	}
 
 	// notify that resource group config has been changed.
@@ -403,6 +391,8 @@ func (rm *ResourceManager) RemoveResourceGroup(ctx context.Context, rgName strin
 // Returns ignored=true if the resource group doesn't exist (idempotent
 // no-op for callers to translate to success).
 func (rm *ResourceManager) CheckIfResourceGroupDropable(ctx context.Context, rgName string) (ignored bool, err error) {
+	rm.rwmutex.Lock()
+	defer rm.rwmutex.Unlock()
 	if rm.groups[rgName] == nil {
 		// Idempotent promise: delete a non-exist rg should be ok
 		return true, nil
@@ -431,7 +421,8 @@ func (rm *ResourceManager) CheckIfResourceGroupDropable(ctx context.Context, rgN
 func (rm *ResourceManager) DropResourceGroup(ctx context.Context, rgName string) error {
 	rm.rwmutex.Lock()
 	defer rm.rwmutex.Unlock()
-	if _, ok := rm.groups[rgName]; !ok {
+	rg := rm.groups[rgName]
+	if rg == nil {
 		// Idempotent promise: delete a non-exist rg should be ok
 		return nil
 	}
@@ -445,8 +436,11 @@ func (rm *ResourceManager) DropResourceGroup(ctx context.Context, rgName string)
 		return merr.WrapErrResourceGroupServiceUnAvailable()
 	}
 
-	// After recovering, all node assigned to these rg has been removed.
-	// no secondary index need to be removed.
+	// A label filter may have hidden physical members during removal.
+	for node := range rg.nodes {
+		delete(rm.nodeIDMap, node)
+	}
+	delete(rm.unconfirmed, rgName)
 	delete(rm.groups, rgName)
 	rm.publishResourceGroupLocked(rgName, nil)
 	metrics.QueryCoordResourceGroupInfo.DeletePartialMatch(prometheus.Labels{
@@ -560,77 +554,10 @@ func (rm *ResourceManager) MeetRequirement(ctx context.Context, rgName string) e
 	return rm.groups[rgName].MeetRequirement()
 }
 
-// CheckIncomingNodeNum return incoming node num.
-func (rm *ResourceManager) CheckIncomingNodeNum(ctx context.Context) int {
-	rm.rwmutex.RLock()
-	defer rm.rwmutex.RUnlock()
-	return rm.incomingNode.Len()
-}
-
-// HandleNodeUp handle node when new node is incoming.
-func (rm *ResourceManager) HandleNodeUp(ctx context.Context, node int64) {
-	rm.rwmutex.Lock()
-	defer rm.rwmutex.Unlock()
-
-	rm.handleNodeUp(ctx, node)
-}
-
-func (rm *ResourceManager) handleNodeUp(ctx context.Context, node int64) {
-	nodeInfo := rm.nodeMgr.Get(node)
-	if nodeInfo == nil || nodeInfo.IsEmbeddedQueryNodeInStreamingNode() {
-		return
-	}
-	if nodeInfo.IsStoppingState() {
-		mlog.Warn(context.TODO(), "node is stopping, skip handle node up in resource manager", mlog.Int64("node", node))
-		return
-	}
-	rm.incomingNode.Insert(node)
-	// Trigger assign incoming node right away.
-	// error can be ignored here, because `AssignPendingIncomingNode`` will retry assign node.
-	rgName, err := rm.assignIncomingNodeWithNodeCheck(ctx, node)
-	mlog.Info(context.TODO(), "HandleNodeUp: add node to resource group",
-		mlog.String("rgName", rgName),
-		mlog.Int64("node", node),
-		mlog.Err(err),
-	)
-}
-
-// HandleNodeDown handle the node when node is leave.
-func (rm *ResourceManager) HandleNodeDown(ctx context.Context, node int64) {
-	rm.rwmutex.Lock()
-	defer rm.rwmutex.Unlock()
-	rm.handleNodeDown(ctx, node)
-}
-
-func (rm *ResourceManager) handleNodeDown(ctx context.Context, node int64) {
-	rm.incomingNode.Remove(node)
-
-	// for stopping query node becomes offline, node change won't be triggered,
-	// cause when it becomes stopping, it already remove from resource manager
-	// then `unassignNode` will do nothing
-	rgName, err := rm.unassignNode(ctx, node)
-
-	mlog.Info(context.TODO(), "HandleNodeDown: remove node from resource group",
-		mlog.String("rgName", rgName),
-		mlog.Int64("node", node),
-		mlog.Err(err),
-	)
-}
-
-func (rm *ResourceManager) HandleNodeStopping(ctx context.Context, node int64) {
-	rm.rwmutex.Lock()
-	defer rm.rwmutex.Unlock()
-	rm.handleNodeStopping(ctx, node)
-}
-
-func (rm *ResourceManager) handleNodeStopping(ctx context.Context, node int64) {
-	rm.incomingNode.Remove(node)
-	rgName, err := rm.unassignNode(ctx, node)
-	mlog.Info(context.TODO(), "HandleNodeStopping: remove node from resource group",
-		mlog.String("rgName", rgName),
-		mlog.Int64("node", node),
-		mlog.Err(err),
-	)
+// NotifyNodeChange wakes the observer after service discovery updates NodeManager.
+// It must not acquire the resource-group lock: a catalog write can be in flight.
+func (rm *ResourceManager) NotifyNodeChange() {
+	rm.rgChangedNotifier.NotifyAll()
 }
 
 // ListenResourceGroupChanged return a listener for resource group changed.
@@ -638,19 +565,160 @@ func (rm *ResourceManager) ListenResourceGroupChanged(ctx context.Context) *sync
 	return rm.rgChangedNotifier.Listen(syncutil.VersionedListenAtEarliest)
 }
 
-// AssignPendingIncomingNode assign incoming node to resource group.
-func (rm *ResourceManager) AssignPendingIncomingNode(ctx context.Context) {
+// ReconcileNodes recomputes membership from the latest service-discovery snapshot.
+func (rm *ResourceManager) ReconcileNodes(ctx context.Context) error {
 	rm.rwmutex.Lock()
 	defer rm.rwmutex.Unlock()
-
-	for node := range rm.incomingNode {
-		rgName, err := rm.assignIncomingNodeWithNodeCheck(ctx, node)
-		mlog.Info(context.TODO(), "Pending HandleNodeUp: add node to resource group",
-			mlog.String("rgName", rgName),
-			mlog.Int64("node", node),
-			mlog.Err(err),
-		)
+	rm.sessionsReady = true
+	for id, info := range rm.suspended {
+		if rm.nodeMgr.Get(id) != info {
+			delete(rm.suspended, id)
+		}
 	}
+	return rm.reconcileNodes(ctx, nil)
+}
+
+// SetNodeSuspended applies an operator request in the observer. Restore the
+// previous intent on failure; an uncertain write will be repaired on the next pass.
+func (rm *ResourceManager) SetNodeSuspended(ctx context.Context, node int64, suspend bool) error {
+	rm.rwmutex.Lock()
+	defer rm.rwmutex.Unlock()
+	info := rm.nodeMgr.Get(node)
+	if info == nil {
+		return merr.WrapErrNodeNotFound(node)
+	}
+	if !suspend && (info.IsStoppingState() || info.IsEmbeddedQueryNodeInStreamingNode()) {
+		return merr.WrapErrServiceUnavailableMsg("query node %d cannot resume membership", node)
+	}
+	rm.sessionsReady = true
+	previous := rm.suspended[node]
+	if suspend {
+		rm.suspended[node] = info
+	} else {
+		delete(rm.suspended, node)
+	}
+	err := rm.reconcileNodes(ctx, info)
+	if err == nil && (rm.nodeMgr.Get(node) != info || (rm.nodeIDMap[node] == "") != suspend) {
+		err = merr.WrapErrServiceUnavailableMsg("query node %d changed during membership reconciliation", node)
+	}
+	if err != nil {
+		if previous == nil {
+			delete(rm.suspended, node)
+		} else {
+			rm.suspended[node] = previous
+		}
+		return err
+	}
+	return nil
+}
+
+// Reconcile from current sessions and confirmed suspension intent. Build each
+// changed group once, accounting for earlier placements in this pass. A lost
+// reply reserves a potential join's group until the next acknowledged write.
+func (rm *ResourceManager) reconcileNodes(ctx context.Context, requested *session.NodeInfo) error {
+	groups := maps.Clone(rm.groups)
+	for name, group := range groups {
+		groups[name] = rm.eligibleMembers(group)
+	}
+	possibleOwner := make(map[int64]string)
+	for name, members := range rm.unconfirmed {
+		for id := range members {
+			possibleOwner[id] = name
+		}
+	}
+	// An RPC waits only for the group containing its requested membership.
+	var requestedGroup string
+	if requested != nil {
+		requestedGroup = rm.nodeIDMap[requested.ID()]
+		if requestedGroup == "" {
+			requestedGroup = possibleOwner[requested.ID()]
+		}
+	}
+	for _, info := range rm.nodeMgr.GetAll() {
+		id := info.ID()
+		if !rm.eligible(info) || rm.nodeIDMap[id] != "" {
+			continue
+		}
+		name := possibleOwner[id]
+		if name == "" {
+			if requested != nil && requested != info {
+				continue
+			}
+			if name = info.ResourceGroupName(); name != "" && groups[name] == nil {
+				if err := rm.createResourceGroupIfNotExists(ctx, info); err != nil {
+					return err
+				}
+				groups[name] = rm.groups[name]
+			}
+			name = selectIncomingNodeGroup(groups, info).name
+		}
+		if groups[name] == rm.groups[name] {
+			groups[name] = groups[name].Snapshot()
+		}
+		groups[name].nodes.Insert(id)
+		if info == requested {
+			requestedGroup = name
+		}
+	}
+
+	for name, group := range groups {
+		if requested != nil && name != requestedGroup {
+			continue
+		}
+		if _, uncertain := rm.unconfirmed[name]; group == rm.groups[name] && !uncertain {
+			continue
+		}
+		if err := retry.Do(ctx, func() error {
+			return rm.saveGroups(ctx, group)
+		}, retry.RetryErr(etcd.IsRetriableEtcdErr)); err != nil {
+			rm.unconfirmed[name] = group.nodes
+			return err
+		}
+	}
+	return nil
+}
+
+func (rm *ResourceManager) eligible(info *session.NodeInfo) bool {
+	return info != nil && !info.IsStoppingState() && !info.IsEmbeddedQueryNodeInStreamingNode() && rm.suspended[info.ID()] != info
+}
+
+// eligibleMembers also checks physical members hidden by RG label filters.
+func (rm *ResourceManager) eligibleMembers(group *ResourceGroup) *ResourceGroup {
+	var update *mutableResourceGroup
+	for node := range group.nodes {
+		if !rm.eligible(rm.nodeMgr.Get(node)) {
+			if update == nil {
+				update = group.CopyForWrite()
+			}
+			update.UnassignNode(node)
+		}
+	}
+	if update == nil {
+		return group
+	}
+	return update.ToResourceGroup()
+}
+
+// Configuration changes, transfers and node reconciliation all save whole
+// groups. Filter physical members against the latest sessions at this boundary
+// so another writer cannot restore a departed node after a lost reply.
+func (rm *ResourceManager) saveGroups(ctx context.Context, groups ...*ResourceGroup) error {
+	updates := make([]*querypb.ResourceGroup, 0, len(groups))
+	for i, group := range groups {
+		if rm.sessionsReady {
+			group = rm.eligibleMembers(group)
+		}
+		groups[i] = group
+		updates = append(updates, group.GetMeta())
+	}
+	if err := rm.catalog.SaveResourceGroup(ctx, updates...); err != nil {
+		return err
+	}
+	for _, group := range groups {
+		delete(rm.unconfirmed, group.name)
+		rm.setupInMemResourceGroup(group)
+	}
+	return nil
 }
 
 // AutoRecoverResourceGroup auto recover rg, return recover used node num
@@ -831,55 +899,6 @@ func (rm *ResourceManager) selectNodeForRedundantRecover(sourceRG *ResourceGroup
 	return candidateNode, targetRG
 }
 
-// assignIncomingNodeWithNodeCheck assign node to resource group with node status check.
-func (rm *ResourceManager) assignIncomingNodeWithNodeCheck(ctx context.Context, node int64) (string, error) {
-	// node is on stopping or stopped, remove it from incoming node set.
-	nodeInfo := rm.nodeMgr.Get(node)
-	if nodeInfo == nil {
-		rm.incomingNode.Remove(node)
-		return "", merr.WrapErrServiceInternalMsg("node is not online")
-	}
-
-	if nodeInfo.IsStoppingState() {
-		rm.incomingNode.Remove(node)
-		return "", merr.WrapErrServiceInternalMsg("node has been stopped")
-	}
-
-	rgName, err := rm.assignIncomingNode(ctx, nodeInfo)
-	if err != nil {
-		return "", err
-	}
-	// node assignment is finished, remove the node from incoming node set.
-	rm.incomingNode.Remove(node)
-	return rgName, nil
-}
-
-// assignIncomingNode assign node to resource group.
-func (rm *ResourceManager) assignIncomingNode(ctx context.Context, nodeInfo *session.NodeInfo) (string, error) {
-	node := nodeInfo.ID()
-
-	// If node already assign to rg.
-	rg := rm.getResourceGroupByNodeID(node)
-	if rg != nil {
-		mlog.Info(context.TODO(), "HandleNodeUp: node already assign to resource group",
-			mlog.String("rgName", rg.GetName()),
-			mlog.Int64("node", node),
-		)
-		return rg.GetName(), nil
-	}
-
-	if err := rm.createResourceGroupIfNotExists(ctx, nodeInfo); err != nil {
-		return "", err
-	}
-
-	// select a resource group to assign incoming node.
-	rg = rm.mustSelectAssignIncomingNodeTargetRG(nodeInfo)
-	if err := rm.transferNode(ctx, rg.GetName(), node); err != nil {
-		return "", merr.Wrap(err, "at finally assign to default resource group")
-	}
-	return rg.GetName(), nil
-}
-
 // createResourceGroupIfNotExists create resource group if not exists.
 func (rm *ResourceManager) createResourceGroupIfNotExists(ctx context.Context, nodeInfo *session.NodeInfo) error {
 	rgName := nodeInfo.ResourceGroupName()
@@ -907,16 +926,16 @@ func (rm *ResourceManager) createResourceGroupIfNotExists(ctx context.Context, n
 	return nil
 }
 
-// mustSelectAssignIncomingNodeTargetRG select resource group for assign incoming node.
-func (rm *ResourceManager) mustSelectAssignIncomingNodeTargetRG(nodeInfo *session.NodeInfo) *ResourceGroup {
+// selectIncomingNodeGroup uses projected group sizes for this reconciliation pass.
+func selectIncomingNodeGroup(groups map[string]*ResourceGroup, nodeInfo *session.NodeInfo) *ResourceGroup {
 	if nodeInfo.ResourceGroupName() != "" {
 		// rg will be created if not exists by createResourceGroupIfNotExists
-		return rm.groups[nodeInfo.ResourceGroupName()]
+		return groups[nodeInfo.ResourceGroupName()]
 	}
 
 	nodeID := nodeInfo.ID()
 	// First, Assign it to rg with the most missing nodes at high priority.
-	if rg := rm.findMaxRGWithGivenFilter(
+	if rg := findMaxRGWithGivenFilter(groups,
 		func(rg *ResourceGroup) bool {
 			return rg.MissingNumOfNodes() > 0 && rg.AcceptNode(nodeID)
 		},
@@ -928,7 +947,7 @@ func (rm *ResourceManager) mustSelectAssignIncomingNodeTargetRG(nodeInfo *sessio
 	}
 
 	// Second, assign it to rg do not reach limit.
-	if rg := rm.findMaxRGWithGivenFilter(
+	if rg := findMaxRGWithGivenFilter(groups,
 		func(rg *ResourceGroup) bool {
 			return rg.ReachLimitNumOfNodes() > 0 && rg.AcceptNode(nodeID)
 		},
@@ -940,15 +959,15 @@ func (rm *ResourceManager) mustSelectAssignIncomingNodeTargetRG(nodeInfo *sessio
 	}
 
 	// Finally, add node to default rg.
-	return rm.groups[DefaultResourceGroupName]
+	return groups[DefaultResourceGroupName]
 }
 
 // findMaxRGWithGivenFilter find resource group with given filter and return the max one.
 // not efficient, but it's ok for low nodes and low resource group.
-func (rm *ResourceManager) findMaxRGWithGivenFilter(filter func(rg *ResourceGroup) bool, attr func(rg *ResourceGroup) int) *ResourceGroup {
+func findMaxRGWithGivenFilter(groups map[string]*ResourceGroup, filter func(rg *ResourceGroup) bool, attr func(rg *ResourceGroup) int) *ResourceGroup {
 	var maxRG *ResourceGroup
-	for _, rg := range rm.groups {
-		if filter == nil || filter(rg) {
+	for _, rg := range groups {
+		if filter(rg) {
 			if maxRG == nil || attr(rg) > attr(maxRG) {
 				maxRG = rg
 			}
@@ -965,7 +984,6 @@ func (rm *ResourceManager) transferNode(ctx context.Context, rgName string, node
 		return merr.WrapErrResourceGroupNotFound(rgName)
 	}
 
-	updates := make([]*querypb.ResourceGroup, 0, 2)
 	modifiedRG := make([]*ResourceGroup, 0, 2)
 	originalRG := "_"
 	// Check if node is already assign to rg.
@@ -983,7 +1001,6 @@ func (rm *ResourceManager) transferNode(ctx context.Context, rgName string, node
 		mrg.UnassignNode(node)
 		rg := mrg.ToResourceGroup()
 
-		updates = append(updates, rg.GetMeta())
 		modifiedRG = append(modifiedRG, rg)
 		originalRG = rg.GetName()
 	}
@@ -992,11 +1009,10 @@ func (rm *ResourceManager) transferNode(ctx context.Context, rgName string, node
 	mrg := rm.groups[rgName].CopyForWrite()
 	mrg.AssignNode(node)
 	rg := mrg.ToResourceGroup()
-	updates = append(updates, rg.GetMeta())
 	modifiedRG = append(modifiedRG, rg)
 
 	// Commit updates to meta storage.
-	if err := rm.catalog.SaveResourceGroup(ctx, updates...); err != nil {
+	if err := rm.saveGroups(ctx, modifiedRG...); err != nil {
 		mlog.Warn(context.TODO(), "failed to transfer node to resource group",
 			mlog.String("rgName", rgName),
 			mlog.String("originalRG", originalRG),
@@ -1006,10 +1022,6 @@ func (rm *ResourceManager) transferNode(ctx context.Context, rgName string, node
 		return merr.WrapErrResourceGroupServiceUnAvailable()
 	}
 
-	// Commit updates to memory.
-	for _, rg := range modifiedRG {
-		rm.setupInMemResourceGroup(rg)
-	}
 	mlog.Info(context.TODO(), "transfer node to resource group",
 		mlog.String("rgName", rgName),
 		mlog.String("originalRG", originalRG),
@@ -1017,48 +1029,6 @@ func (rm *ResourceManager) transferNode(ctx context.Context, rgName string, node
 	)
 
 	return nil
-}
-
-// unassignNode remove a node from resource group where it belongs to.
-func (rm *ResourceManager) unassignNode(ctx context.Context, node int64) (string, error) {
-	if rg := rm.getResourceGroupByNodeID(node); rg != nil {
-		mrg := rg.CopyForWrite()
-		mrg.UnassignNode(node)
-		rg := mrg.ToResourceGroup()
-
-		// Saving the whole resource group is an unconditional overwrite, so it is
-		// safe to retry a transient etcd error (e.g. leader changed during an etcd
-		// restart) even if the failed attempt was applied. The retry is bounded
-		// because rm.rwmutex is held; a persistent failure still exits to reload
-		// a consistent state.
-		//
-		// A failed save exits the process, so the caller (e.g. a SuspendNode RPC
-		// whose client went away) must not decide it by canceling ctx. Each save
-		// keeps the metastore's own request timeout, which still aborts.
-		saveCtx := context.WithoutCancel(ctx)
-		err := retry.Do(saveCtx, func() error {
-			return rm.catalog.SaveResourceGroup(saveCtx, rg.GetMeta())
-		}, retry.RetryErr(etcd.IsRetriableEtcdErr))
-		if err != nil {
-			mlog.Fatal(context.TODO(), "unassign node from resource group",
-				mlog.String("rgName", rg.GetName()),
-				mlog.Int64("node", node),
-				mlog.Err(err),
-			)
-			return "", err
-		}
-
-		// Commit updates to memory.
-		rm.setupInMemResourceGroup(rg)
-		mlog.Info(context.TODO(), "unassign node from resource group",
-			mlog.String("rgName", rg.GetName()),
-			mlog.Int64("node", node),
-		)
-
-		return rg.GetName(), nil
-	}
-
-	return "", merr.WrapErrNodeNotFound(node, "not found in any resource group")
 }
 
 // validateResourceGroupConfig validate resource group config.
@@ -1140,7 +1110,10 @@ func (rm *ResourceManager) setupInMemResourceGroup(r *ResourceGroup) {
 				metrics.ResourceGroupLabelName: r.GetName(),
 				metrics.NodeIDLabelName:        strconv.FormatInt(nodeID, 10),
 			})
-			delete(rm.nodeIDMap, nodeID)
+			// A batch swap may have already published the new owner.
+			if rm.nodeIDMap[nodeID] == r.GetName() {
+				delete(rm.nodeIDMap, nodeID)
+			}
 		}
 	}
 	// add new metrics and nodeIDMap entries.
@@ -1173,38 +1146,6 @@ func (rm *ResourceManager) GetResourceGroupsJSON(ctx context.Context) string {
 	}
 
 	return string(ret)
-}
-
-func (rm *ResourceManager) CheckNodesInResourceGroup(ctx context.Context) {
-	rm.rwmutex.Lock()
-	defer rm.rwmutex.Unlock()
-
-	// clean stopping/offline nodes
-	// Use GetAllNodes (bypasses NodeFilter) so offline nodes absent from nodeMgr
-	// are not hidden by AcceptNode and still get unassigned from the RG.
-	assignedNodes := typeutil.NewUniqueSet()
-	for _, rg := range rm.groups {
-		for _, node := range rg.GetAllNodes() {
-			assignedNodes.Insert(node)
-			info := rm.nodeMgr.Get(node)
-			if info == nil {
-				rm.handleNodeDown(ctx, node)
-			} else if info.GetState() == session.NodeStateStopping {
-				mlog.Warn(context.TODO(), "node is stopping", mlog.Int64("node", node))
-				rm.handleNodeStopping(ctx, node)
-			} else if info.IsEmbeddedQueryNodeInStreamingNode() {
-				mlog.Warn(context.TODO(), "unreachable code, but just for dirty meta clean up", mlog.Int64("node", node))
-				rm.handleNodeStopping(ctx, node)
-			}
-		}
-	}
-
-	// add new nodes
-	for _, node := range rm.nodeMgr.GetAll() {
-		if !assignedNodes.Contain(node.ID()) {
-			rm.handleNodeUp(context.Background(), node.ID())
-		}
-	}
 }
 
 // RegisterResourceGroupListener atomically replays membership and subscribes to
