@@ -18,11 +18,17 @@ package storage
 
 import (
 	"context"
+	"math"
 	"path"
+	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
+	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/apache/arrow/go/v17/arrow/memory"
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -33,7 +39,9 @@ import (
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -215,7 +223,7 @@ func TestComputeManifestSegmentStats_UnmaterializedAndBackfilledNullableVector(t
 	}}
 	expectedBackfillBytes := int64(calculateActualDataSize(backfillRec.Column(102)))
 
-	// Write a real V3 delta file with 3 deletes at timestamps 500, 700, 900.
+	// Write a real V3 delta file with 3 deletes, including a negative timestamp encoded in the signed Arrow column.
 	deltaPath := metautil.BuildDeltaLogPathV3(basePath, 5001)
 	deltaWriter, err := NewDeltalogWriter(
 		ctx, collID, partID, segID, 5001, schemapb.DataType_Int64, deltaPath,
@@ -225,7 +233,7 @@ func TestComputeManifestSegmentStats_UnmaterializedAndBackfilledNullableVector(t
 	require.NoError(t, err)
 	deltaRec, _, _, err := BuildDeleteRecord(
 		[]PrimaryKey{NewInt64PrimaryKey(1), NewInt64PrimaryKey(2), NewInt64PrimaryKey(3)},
-		[]uint64{500, 700, 900},
+		[]uint64{500, math.MaxUint64, 900},
 	)
 	require.NoError(t, err)
 	require.NoError(t, deltaWriter.Write(deltaRec))
@@ -336,4 +344,164 @@ func TestTimestampQuantileSketch(t *testing.T) {
 	assert.InDelta(t, 120_000, q[2], 500)
 	assert.InDelta(t, 160_000, q[3], 500)
 	assert.Equal(t, total, q[4])
+}
+
+func TestComputeManifestSegmentStats_TextLob(t *testing.T) {
+	paramtable.Init()
+	root := t.TempDir()
+	config := &indexpb.StorageConfig{StorageType: "local", RootPath: root}
+	segmentPath := SegmentManifestBasePath(root, 1, 2, 3)
+	lobPath := path.Join(SegmentPartitionBasePath(root, 1, 2), "lobs", "101")
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: common.RowIDField, Name: common.RowIDFieldName, DataType: schemapb.DataType_Int64},
+		{FieldID: common.TimeStampField, Name: common.TimeStampFieldName, DataType: schemapb.DataType_Int64},
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 101, Name: "text", DataType: schemapb.DataType_Text, Nullable: true},
+	}}
+	columnGroups := []storagecommon.ColumnGroup{
+		{GroupID: 0, Columns: []int{0, 1, 2}, Fields: []int64{0, 1, 100}},
+		{GroupID: 1, Columns: []int{3}, Fields: []int64{101}},
+	}
+	w, err := NewPackedTextBatchWriter("", segmentPath, schema, 1<<20, 0, columnGroups, config,
+		[]packed.TextColumnConfig{{
+			FieldID:             101,
+			LobBasePath:         lobPath,
+			InlineThreshold:     1,
+			MaxLobFileBytes:     1 << 20,
+			FlushThresholdBytes: 1,
+		}}, nil, "parquet", []string{"parquet", "parquet"})
+	require.NoError(t, err)
+	first, second := strings.Repeat("a", 1<<17), strings.Repeat("b", 1<<17)
+	arrowSchema, err := ConvertToArrowSchema(schema, true)
+	require.NoError(t, err)
+	b := array.NewRecordBuilder(memory.DefaultAllocator, arrowSchema)
+	defer b.Release()
+	for i := range 3 {
+		b.Field(i).(*array.Int64Builder).AppendValues([]int64{1, 2, 3}, nil)
+	}
+	b.Field(3).(*array.StringBuilder).AppendValues([]string{first, "", second}, []bool{true, false, true})
+	record := NewSimpleArrowRecord(b.NewRecord(), map[FieldID]int{0: 0, 1: 1, 100: 2, 101: 3})
+	defer record.Release()
+	require.NoError(t, w.Write(record))
+	output, err := w.Close()
+	require.NoError(t, err)
+	defer output.Destroy()
+	manifest, err := packed.CommitManifestUpdates(segmentPath, packed.ManifestEarliest, config,
+		&packed.ManifestUpdates{NewFiles: output})
+	require.NoError(t, err)
+	lobs, err := filepath.Glob(filepath.Join(lobPath, "_data", "*.vx"))
+	require.NoError(t, err)
+	require.NotEmpty(t, lobs)
+
+	files, err := packed.ReadManifestFiles(t.Context(), manifest, config)
+	require.NoError(t, err)
+	var groups []ManifestStatsColumnGroup
+	for _, group := range files.ColumnGroups {
+		groups = append(groups, ManifestStatsColumnGroup{Format: group.Format, FieldIDs: group.FieldIDs})
+	}
+	stats, err := ComputeManifestSegmentStats(t.Context(), ManifestStatsInput{
+		ManifestPath: manifest, Schema: schema, StorageConfig: config, ColumnGroups: groups,
+	})
+	require.NoError(t, err)
+	// The nullable UTF8 column contains four offsets and one validity byte.
+	textBytes := int64(len(first) + len(second) + 4*4 + 1)
+	const intGroupBytes = int64(3 * 3 * 8)
+	assert.Equal(t, intGroupBytes+textBytes, stats.GetInsertBinlogSize())
+	gotGroups := stats.GetLoadResource().GetColumnGroups()
+	require.Len(t, gotGroups, 2)
+	for _, group := range gotGroups {
+		switch {
+		case slices.Equal(group.GetFieldIds(), []int64{0, 1, 100}):
+			assert.Equal(t, intGroupBytes, group.GetMemorySize())
+		case slices.Equal(group.GetFieldIds(), []int64{101}):
+			assert.Equal(t, textBytes, group.GetMemorySize())
+		default:
+			t.Fatalf("unexpected column group %v", group.GetFieldIds())
+		}
+	}
+	assert.Equal(t, map[int64]int64{0: 0, 1: 0, 100: 0, 101: 1}, stats.GetNullCounts())
+}
+
+func TestComputeManifestSegmentStats_ExplicitPluginContext(t *testing.T) {
+	key := &indexcgopb.StoragePluginContext{CollectionId: 23, EncryptionZoneId: 17, EncryptionKey: "a2V5"}
+	var received *indexcgopb.StoragePluginContext
+	defer mockey.Mock(packed.NewFFIPackedReader).To(func(_ string, _ *arrow.Schema, _ []string, _ int64,
+		_ *indexpb.StorageConfig, plugin *indexcgopb.StoragePluginContext, _ packed.ExternalReaderContext,
+	) (*packed.FFIPackedReader, error) {
+		received = plugin
+		return nil, merr.ErrIoKeyNotFound
+	}).Build().UnPatch()
+	_, err := ComputeManifestSegmentStats(t.Context(), ManifestStatsInput{
+		ManifestPath: "manifest", PluginContext: key,
+		Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{FieldID: 101, Name: "text", DataType: schemapb.DataType_Text},
+		}},
+		ColumnGroups: []ManifestStatsColumnGroup{{FieldIDs: []int64{100, 101}}},
+	})
+	require.ErrorIs(t, err, merr.ErrIoKeyNotFound)
+	require.Same(t, key, received)
+}
+
+func TestComputeManifestSegmentStats_DeltaTransientVsFallback(t *testing.T) {
+	input := ManifestStatsInput{
+		ManifestPath: packed.MarshalManifestPath("files/insert_log/1/2/3", 1),
+		Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		}},
+		DeltaFiles:         []string{"files/insert_log/1/2/3/_delta/1.parquet"},
+		FallbackDeltaRows:  7,
+		FallbackDeltaBytes: 128,
+	}
+
+	t.Run("transient error succeeds on retry", func(t *testing.T) {
+		attempts := 0
+		defer mockey.Mock(scanManifestDeltas).To(func(context.Context, ManifestStatsInput, schemapb.DataType, int64, *indexcgopb.StoragePluginContext) (int64, int64, uint64, uint64, error) {
+			attempts++
+			if attempts == 1 {
+				return 0, 0, math.MaxUint64, 0, packed.ErrLoonTransient
+			}
+			return 5, 256, 400, 800, nil
+		}).Build().UnPatch()
+		got, err := ComputeManifestSegmentStats(t.Context(), input)
+		require.NoError(t, err)
+		assert.Equal(t, 2, attempts)
+		assert.Equal(t, int64(5), got.GetDeleteNumRows())
+		assert.Equal(t, int64(256), got.GetDeltaBinlogSize())
+		assert.Equal(t, uint64(400), got.GetDeltaTimestampFrom())
+		assert.Equal(t, uint64(800), got.GetDeltaTimestampTo())
+	})
+
+	t.Run("exhausted transient error propagates", func(t *testing.T) {
+		attempts := 0
+		defer mockey.Mock(NewDeltalogReader).To(func(context.Context, schemapb.DataType, []string, ...RwOption) (RecordReader, error) {
+			attempts++
+			return nil, packed.ErrLoonTransient
+		}).Build().UnPatch()
+		got, err := ComputeManifestSegmentStats(t.Context(), input)
+		require.ErrorIs(t, err, packed.ErrLoonTransient)
+		assert.Equal(t, 3, attempts)
+		require.Nil(t, got)
+	})
+
+	t.Run("corrupt delta propagates instead of falling back", func(t *testing.T) {
+		attempts := 0
+		defer mockey.Mock(NewDeltalogReader).To(func(context.Context, schemapb.DataType, []string, ...RwOption) (RecordReader, error) {
+			attempts++
+			return nil, merr.ErrDataIntegrity
+		}).Build().UnPatch()
+		got, err := ComputeManifestSegmentStats(t.Context(), input)
+		require.ErrorIs(t, err, merr.ErrDataIntegrity)
+		assert.Equal(t, 1, attempts)
+		require.Nil(t, got)
+	})
+
+	t.Run("unsupported delta format falls back to manifest metadata", func(t *testing.T) {
+		defer mockey.Mock(NewDeltalogReader).Return(nil, merr.ErrOperationNotSupported).Build().UnPatch()
+		got, err := ComputeManifestSegmentStats(t.Context(), input)
+		require.NoError(t, err)
+		assert.Equal(t, int64(1), got.GetDeltaBinlogCount())
+		assert.Equal(t, int64(7), got.GetDeleteNumRows())
+		assert.Equal(t, int64(128), got.GetDeltaBinlogSize())
+	})
 }

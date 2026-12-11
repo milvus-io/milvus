@@ -28,7 +28,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-func clonePortableStats(stats *datapb.Statistics) *datapb.Statistics {
+func cloneStats(stats *datapb.Statistics) *datapb.Statistics {
 	if stats == nil {
 		return nil
 	}
@@ -47,7 +47,7 @@ func requiresRestoreInsertStats(storageVersion int64, level datapb.SegmentLevel,
 // from the worker's manifest copy (falling back to binlogs or a schema estimate
 // only when unavailable).
 func ResolveRestoreSegmentStats(source *datapb.SegmentDescription) *datapb.Statistics {
-	srcStats := clonePortableStats(source.GetStats())
+	srcStats := cloneStats(source.GetStats())
 	if !snapshotstorage.HasNonEmptySegmentStats(srcStats) {
 		return nil
 	}

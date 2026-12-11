@@ -1411,10 +1411,16 @@ func TestSnapshotFingerprintVersionsAndStatsSensitivity(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, matched, "v2 fingerprint must reject TimestampFrom mutation")
 
-	// Legacy v1 fingerprints exclude Stats so in-flight pre-upgrade jobs still verify.
+	// Legacy v1 fingerprints exclude Stats so in-flight pre-upgrade jobs still verify,
+	// and stats-less snapshots keep emitting bare v1 fingerprints for DataCoord rollback safety.
 	legacyWithoutStats, err := snapshotstorage.LegacySnapshotFingerprint(withoutStats)
 	require.NoError(t, err)
+	assert.Equal(t, legacyWithoutStats, fpWithoutStats)
+	assert.True(t, snapshotstorage.IsLegacySnapshotFingerprint(fpWithoutStats))
 	assert.True(t, snapshotstorage.IsLegacySnapshotFingerprint(legacyWithoutStats))
+	matched, err = snapshotstorage.VerifySnapshotFingerprint(withoutStats, fpWithStats)
+	require.NoError(t, err)
+	assert.False(t, matched, "v2 fingerprint must reject stripping Stats")
 	matched, err = snapshotstorage.VerifySnapshotFingerprint(withStats, legacyWithoutStats)
 	require.NoError(t, err)
 	assert.True(t, matched)

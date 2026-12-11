@@ -341,7 +341,7 @@ func TestSnapshotExporter_V3StatsPreservedInExportedOCF(t *testing.T) {
 	}
 
 	assert.Empty(t, byID[1001].GetBinlogs(), "exported V3 snapshot strips Binlogs")
-	assert.True(t, proto.Equal(expectedStats1, byID[1001].GetStats()), "exported V3 snapshot preserves Stats without FieldLogicalSizes")
+	assert.True(t, proto.Equal(expectedStats1, byID[1001].GetStats()), "exported V3 snapshot preserves Stats")
 
 	// Legacy pre-Stats V3 snapshots (including segments whose PB Binlogs may be stale after
 	// Spark backfill) must NOT bake PB-derived Stats into exported manifests; restore recomputes

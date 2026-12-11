@@ -1238,6 +1238,7 @@ message CopySegmentRequest {
   string external_spec = 8;
   // Target collection schema, populated when any source requests recompute_stats.
   schema.CollectionSchema schema = 10;
+  repeated common.KeyValuePair plugin_context = 11;
 }
 
 message QueryCopySegmentRequest {

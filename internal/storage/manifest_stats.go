@@ -24,6 +24,7 @@ import (
 	"strings"
 
 	"github.com/apache/arrow/go/v17/arrow/array"
+	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -34,6 +35,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -51,6 +53,7 @@ type ManifestStatsInput struct {
 	ManifestPath       string
 	Schema             *schemapb.CollectionSchema
 	StorageConfig      *indexpb.StorageConfig
+	PluginContext      *indexcgopb.StoragePluginContext
 	CollectionID       int64
 	BufferSize         int64
 	ColumnGroups       []ManifestStatsColumnGroup
@@ -84,7 +87,10 @@ func ComputeManifestSegmentStats(ctx context.Context, input ManifestStatsInput) 
 		bufferSize = packed.DefaultReadBufferSize
 	}
 
-	_, pluginContext := binlogReaderEncryption(input.Schema, &rwOptions{collectionID: input.CollectionID})
+	pluginContext := input.PluginContext
+	if pluginContext == nil {
+		_, pluginContext = binlogReaderEncryption(input.Schema, &rwOptions{collectionID: input.CollectionID})
+	}
 	stats := &datapb.Statistics{}
 
 	if len(input.ColumnGroups) > 0 || input.InsertFileCount > 0 {
@@ -143,12 +149,22 @@ func computeManifestInsertStats(
 	)
 
 	if len(allPresentFields) > 0 {
+		var opts []RwOption
+		// Native SegmentReader does not accept StoragePluginContext and rejects
+		// CMEK keys with ErrOperationNotSupported, so only resolve TEXT LOBs
+		// when no encryption context is active.
+		if pluginContext == nil && slices.ContainsFunc(allPresentFields, func(field *schemapb.FieldSchema) bool {
+			return field.GetDataType() == schemapb.DataType_Text
+		}) {
+			opts = append(opts, WithResolveTextLob())
+		}
 		reader, err := NewRecordReaderFromManifest(
 			input.ManifestPath,
 			presentSchema,
 			bufferSize,
 			input.StorageConfig,
 			pluginContext,
+			opts...,
 		)
 		if err != nil {
 			return merr.Wrap(err, "failed to open manifest reader for stats recomputation")
@@ -327,9 +343,68 @@ func computeManifestDeltaStats(
 		return nil
 	}
 
+	var (
+		deleteRows  int64
+		deltaBytes  int64
+		deltaTsFrom uint64
+		deltaTsTo   uint64
+	)
+
+	err = retry.Do(ctx, func() error {
+		var scanErr error
+		deleteRows, deltaBytes, deltaTsFrom, deltaTsTo, scanErr = scanManifestDeltas(
+			ctx, input, pkField.GetDataType(), bufferSize, pluginContext,
+		)
+		if scanErr == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return retry.Unrecoverable(ctx.Err())
+		}
+		if isRetryableDeltaStatsErr(scanErr) {
+			return scanErr
+		}
+		return retry.Unrecoverable(scanErr)
+	}, retry.Attempts(3))
+	if err != nil {
+		if errors.Is(err, merr.ErrOperationNotSupported) || errors.Is(err, merr.ErrServiceUnimplemented) {
+			mlog.Warn(ctx, "delta reader unsupported for stats recomputation, falling back to manifest delta metadata",
+				mlog.String("manifestPath", input.ManifestPath),
+				mlog.Err(err))
+			fallback()
+			return nil
+		}
+		return err
+	}
+
+	if deleteRows > 0 {
+		stats.DeleteNumRows = deleteRows
+	} else if input.FallbackDeltaRows > 0 {
+		stats.DeleteNumRows = input.FallbackDeltaRows
+	}
+	if deltaBytes > 0 {
+		stats.DeltaBinlogSize = capStatsSize(stats.GetInsertBinlogSize(), stats.GetStatsBinlogSize(), deltaBytes)
+	} else if input.FallbackDeltaBytes > 0 {
+		stats.DeltaBinlogSize = capStatsSize(stats.GetInsertBinlogSize(), stats.GetStatsBinlogSize(), input.FallbackDeltaBytes)
+	}
+	if deltaTsFrom != math.MaxUint64 {
+		stats.DeltaTimestampFrom = deltaTsFrom
+	}
+	stats.DeltaTimestampTo = deltaTsTo
+	return nil
+}
+
+func scanManifestDeltas(
+	ctx context.Context,
+	input ManifestStatsInput,
+	pkType schemapb.DataType,
+	bufferSize int64,
+	pluginContext *indexcgopb.StoragePluginContext,
+) (deleteRows, deltaBytes int64, deltaTsFrom, deltaTsTo uint64, err error) {
+	deltaTsFrom = math.MaxUint64
 	reader, err := NewDeltalogReader(
 		ctx,
-		pkField.GetDataType(),
+		pkType,
 		input.DeltaFiles,
 		WithVersion(StorageV3),
 		WithStorageConfig(input.StorageConfig),
@@ -337,14 +412,7 @@ func computeManifestDeltaStats(
 		WithPluginContext(pluginContext),
 	)
 	if err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		mlog.Warn(ctx, "failed to open delta reader for stats recomputation, falling back to manifest delta metadata",
-			mlog.String("manifestPath", input.ManifestPath),
-			mlog.Err(err))
-		fallback()
-		return nil
+		return 0, 0, math.MaxUint64, 0, err
 	}
 	closed := false
 	defer func() {
@@ -353,30 +421,16 @@ func computeManifestDeltaStats(
 		}
 	}()
 
-	var (
-		deleteRows  int64
-		deltaBytes  int64
-		deltaTsFrom uint64 = math.MaxUint64
-		deltaTsTo   uint64
-	)
-
 	for {
 		if err := ctx.Err(); err != nil {
-			return err
+			return 0, 0, math.MaxUint64, 0, err
 		}
 		rec, err := reader.Next()
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			mlog.Warn(ctx, "failed to read delta batch for stats recomputation, falling back to manifest delta metadata",
-				mlog.String("manifestPath", input.ManifestPath),
-				mlog.Err(err))
-			fallback()
-			return nil
+			return 0, 0, math.MaxUint64, 0, err
 		}
 		addSaturatedInt64(&deleteRows, int64(rec.Len()))
 		if pkCol := rec.Column(0); pkCol != nil {
@@ -399,7 +453,11 @@ func computeManifestDeltaStats(
 					if tsArr.IsNull(i) {
 						continue
 					}
-					u := uint64(tsArr.Value(i))
+					v := tsArr.Value(i)
+					if v < 0 {
+						continue
+					}
+					u := uint64(v)
 					if u < deltaTsFrom {
 						deltaTsFrom = u
 					}
@@ -413,31 +471,15 @@ func computeManifestDeltaStats(
 
 	closed = true
 	if err := reader.Close(); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		mlog.Warn(ctx, "failed to close delta reader after stats recomputation, falling back to manifest delta metadata",
-			mlog.String("manifestPath", input.ManifestPath),
-			mlog.Err(err))
-		fallback()
-		return nil
+		return 0, 0, math.MaxUint64, 0, err
 	}
+	return deleteRows, deltaBytes, deltaTsFrom, deltaTsTo, nil
+}
 
-	if deleteRows > 0 {
-		stats.DeleteNumRows = deleteRows
-	} else if input.FallbackDeltaRows > 0 {
-		stats.DeleteNumRows = input.FallbackDeltaRows
-	}
-	if deltaBytes > 0 {
-		stats.DeltaBinlogSize = capStatsSize(stats.GetInsertBinlogSize(), stats.GetStatsBinlogSize(), deltaBytes)
-	} else if input.FallbackDeltaBytes > 0 {
-		stats.DeltaBinlogSize = capStatsSize(stats.GetInsertBinlogSize(), stats.GetStatsBinlogSize(), input.FallbackDeltaBytes)
-	}
-	if deltaTsFrom != math.MaxUint64 {
-		stats.DeltaTimestampFrom = deltaTsFrom
-	}
-	stats.DeltaTimestampTo = deltaTsTo
-	return nil
+func isRetryableDeltaStatsErr(err error) bool {
+	return merr.IsRetryableErr(err) ||
+		merr.IsCanceledOrTimeout(err) ||
+		errors.Is(err, packed.ErrLoonTransient)
 }
 
 func resolveManifestPresentFields(input ManifestStatsInput) (map[FieldID]struct{}, error) {

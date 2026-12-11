@@ -125,7 +125,7 @@ func TestCopyObjectWithTimeout(t *testing.T) {
 				}
 				return 0, merr.Wrap(&objectstore.CopySizeError{Err: merr.ErrIoPermissionDenied}, "target stat")
 			}).Build().UnPatch()
-			files, err := copySegmentFiles(ctx, make(chan struct{}, 1),
+			files, _, err := copySegmentFilesWithSizes(ctx, make(chan struct{}, 1),
 				[]snapshotstorage.FileCopy{{SourcePath: "src", DestinationPath: "dst"}},
 				target, "source", "target", nil)
 			if canceled {

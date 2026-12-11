@@ -40,8 +40,10 @@ import (
 	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -1880,4 +1882,99 @@ func TestSyncCopySegmentTaskPreservesV3Stats(t *testing.T) {
 		assert.Equal(t, int64(500), got2.GetStats().GetInsertBinlogSize())
 		assert.Equal(t, int64(math.MaxInt64), got2.GetSegmentSize())
 	})
+
+	t.Run("rolling upgrade older DataNode preserves full-row NullCounts and timestamps", func(t *testing.T) {
+		seg := meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 2027, CollectionID: 1, PartitionID: 10, InsertChannel: "ch1",
+			NumOfRows: 10000, State: commonpb.SegmentState_Importing, IsImporting: true,
+			Level: datapb.SegmentLevel_L1, StorageVersion: storage.StorageV3,
+		})
+		mt, copyMeta, task, im := newHarness(seg, schema)
+		syncOne(t, mt, copyMeta, task, im, &datapb.CopySegmentResult{
+			SegmentId:    2027,
+			ImportedRows: 10000,
+			Binlogs: []*datapb.FieldBinlog{
+				{
+					FieldID: 0, ChildFields: []int64{0, 1, 100},
+					Binlogs: []*datapb.Binlog{{LogID: 1, EntriesNum: 10000, TimestampFrom: 100, TimestampTo: 200, MemorySize: 160000}},
+				},
+				{
+					FieldID: 101, ChildFields: []int64{101},
+					Binlogs: []*datapb.Binlog{{
+						LogID: 2, EntriesNum: 10000, TimestampFrom: 100, TimestampTo: 200, MemorySize: 320000,
+						FieldNullCounts: map[int64]int64{101: 42},
+					}},
+				},
+			},
+			ManifestPath: packed.MarshalManifestPath("files/insert_log/1/10/2027", 2),
+		})
+		got := mt.GetSegment(ctx, 2027)
+		require.NotNil(t, got)
+		assert.Equal(t, map[int64]int64{0: 0, 1: 0, 100: 0, 101: 42}, got.GetStats().GetNullCounts())
+		assert.Equal(t, uint64(100), got.GetStats().GetTimestampFrom())
+		assert.Equal(t, uint64(200), got.GetStats().GetTimestampTo())
+		assert.NotEmpty(t, got.GetStats().GetTimestampQuantiles())
+		assert.Nil(t, got.GetStats().GetLoadResource())
+		assert.Greater(t, got.GetStats().GetInsertBinlogSize(), int64(0))
+	})
+}
+
+func TestAssembleCopySegmentRequestPluginContext(t *testing.T) {
+	t.Cleanup(hookutil.SetTestCipher(nil))
+	hookutil.InitTestCipher()
+	srcSchema := &schemapb.CollectionSchema{Properties: []*commonpb.KeyValuePair{{Key: common.EncryptionEzIDKey, Value: "17"}}}
+	targetSchema := &schemapb.CollectionSchema{Properties: []*commonpb.KeyValuePair{{Key: common.EncryptionEzIDKey, Value: "19"}}}
+	segment := &datapb.SegmentDescription{SegmentId: 1, StorageVersion: storage.StorageV3, ManifestPath: "manifest"}
+	job := &Job{
+		CopySegmentJob: &datapb.CopySegmentJob{CollectionId: 23},
+		SnapshotCache: &CopySegmentSnapshotCache{data: &snapshotstorage.SnapshotData{
+			Collection: &datapb.CollectionDescription{Schema: srcSchema},
+			Segments:   []*datapb.SegmentDescription{segment},
+		}},
+	}
+	task := CreateTestCopyTask(23, 2).(*Task)
+	task.Meta = &meta.Meta{Collections: typeutil.NewConcurrentMap[int64, *meta.CollectionInfo]()}
+	task.Meta.Collections.Insert(23, &meta.CollectionInfo{Schema: targetSchema})
+
+	for _, tc := range []struct {
+		name        string
+		omitSource  bool
+		targetProps []*commonpb.KeyValuePair
+		stats       *datapb.Statistics
+		wantSchema  *schemapb.CollectionSchema
+		expectedEZ  int64
+	}{
+		{"target zone with source schema", false, targetSchema.GetProperties(), nil, srcSchema, 19},
+		{"source zone fallback", false, nil, nil, srcSchema, 17},
+		{"target schema fallback when source schema absent", true, targetSchema.GetProperties(), nil, targetSchema, 19},
+		{"authoritative stats", false, nil, &datapb.Statistics{InsertBinlogSize: 32}, nil, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.omitSource {
+				job.SnapshotCache.data.Collection = nil
+			} else {
+				job.SnapshotCache.data.Collection = &datapb.CollectionDescription{Schema: srcSchema}
+			}
+			targetSchema.Properties = tc.targetProps
+			segment.Stats = tc.stats
+			req, err := AssembleCopySegmentRequest(task, job)
+			require.NoError(t, err)
+			require.Equal(t, tc.stats == nil, req.GetSources()[0].GetRecomputeStats())
+			if tc.expectedEZ == 0 {
+				require.Empty(t, req.GetPluginContext())
+				return
+			}
+			require.Same(t, tc.wantSchema, req.GetSchema())
+			key, err := hookutil.GetCPluginContext(req.GetPluginContext(), 23)
+			require.NoError(t, err)
+			require.Equal(t, tc.expectedEZ, key.GetEncryptionZoneId())
+			require.NotEmpty(t, key.GetEncryptionKey())
+		})
+	}
+	job.SnapshotCache.data.Collection = &datapb.CollectionDescription{Schema: srcSchema}
+	segment.Stats = nil
+	t.Cleanup(hookutil.SetTestCipher(nil))
+	req, err := AssembleCopySegmentRequest(task, job)
+	require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+	require.Nil(t, req)
 }
