@@ -109,9 +109,9 @@ SegmentLoadInfo::LoadPlanningMetadata() const {
 
 std::shared_ptr<milvus_storage::api::ColumnGroups>
 SegmentLoadInfo::GetColumnGroups() const {
-    AssertInfo(!HasManifestPath() || column_groups_ != nullptr,
+    AssertInfo(!HasManifestPath() || manifest_metadata_.groups != nullptr,
                "manifest metadata must be prepared before accessing groups");
-    return column_groups_;
+    return manifest_metadata_.groups;
 }
 
 SealedFieldLayoutPtr

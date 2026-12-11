@@ -4108,7 +4108,7 @@ TEST(PreparedSegmentLoadPlanTest, ReopenPreservesCapturedIndexMetadata) {
     auto empty_plan = sealed->PrepareLoadPlan(nullptr, &info, layout);
     EXPECT_EQ(empty_plan->fields->index_meta(), nullptr);
 
-    auto plan = sealed->PrepareLoadPlan(nullptr, &info, layout, nullptr, true);
+    auto plan = sealed->PrepareLoadPlan(nullptr, &info, layout, {}, true);
     ASSERT_EQ(plan->fields->index_meta(), indexes);
     EXPECT_EQ(
         plan->fields->index_meta()->GetFieldIndexMeta(pk).GetIndexParams(),

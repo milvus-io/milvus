@@ -52,6 +52,9 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include "milvus-storage/ffi_internal/bridge.h"
+#include "futures/future_c.h"
+#include "segcore/segment_c.h"
 #include "segcore/default_fs.h"
 #include "segcore/external_utils_c.h"
 #include "segcore/retrieve_result_export_c.h"
@@ -5941,6 +5944,44 @@ TEST(LazyManifest, OrdinaryStructAddedChildRequiresRefreshedManifest) {
     ASSERT_EQ(next, initial + 1);
     info.set_manifest_path(manifest_path(next));
     OpContext ctx;
+    // Exercise the prepared C boundary with the already opened manifest: both
+    // column groups and child bindings must survive the asynchronous handoff.
+    const auto manifest = GetLoonManifest(info.manifest_path(), props);
+    LoonManifest* c_manifest = nullptr;
+    ASSERT_TRUE(milvus_storage::manifest_export(manifest, &c_manifest).ok());
+    auto manifest_guard =
+        folly::makeGuard([&] { loon_manifest_destroy(c_manifest); });
+    const auto load_blob = info.SerializeAsString();
+    const auto schema_blob = source.SerializeAsString();
+    auto* future = AsyncPrepareSegmentLoadPlan(
+        &segment,
+        reinterpret_cast<const uint8_t*>(load_blob.data()),
+        load_blob.size(),
+        schema_blob.data(),
+        schema_blob.size(),
+        source.version(),
+        c_manifest,
+        nullptr,
+        nullptr,
+        0);
+    auto future_guard = folly::makeGuard([&] { future_destroy(future); });
+    while (!future_is_ready(future)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    void* result = nullptr;
+    auto status = future_leak_and_get(future, &result);
+    auto status_guard = folly::makeGuard([&] {
+        if (status.error_code != 0) {
+            free(const_cast<char*>(status.error_msg));
+        }
+    });
+    ASSERT_EQ(status.error_code, 0) << status.error_msg;
+    auto plan = std::unique_ptr<ChunkedSegmentSealedImpl::PreparedLoadPlan>(
+        static_cast<ChunkedSegmentSealedImpl::PreparedLoadPlan*>(result));
+    ASSERT_TRUE(plan->load_info.GetCachedManifestMetadata().struct_bindings);
+    EXPECT_TRUE(plan->fields->HasManifestBinding(FieldId(202)));
+    EXPECT_TRUE(plan->fields->HasManifestBinding(FieldId(203)));
+    ASSERT_TRUE(segment.ExecuteLoadPlan(&ctx, *plan));
     segment.Reopen(&ctx, info);
     EXPECT_TRUE(segment.HasFieldInLoadedManifest(FieldId(202)));
     EXPECT_TRUE(segment.HasFieldInLoadedManifest(FieldId(203)));

@@ -347,7 +347,7 @@ AsyncPrepareSegmentLoadPlan(CSegmentInterface c_segment,
     std::exception_ptr error;
     std::optional<milvus::proto::segcore::SegmentLoadInfo> info;
     milvus::segcore::SealedFieldLayoutPtr fields;
-    std::shared_ptr<milvus_storage::api::ColumnGroups> column_groups;
+    milvus::segcore::ManifestFieldMetadata metadata;
     try {
         if (load_blob != nullptr) {
             info.emplace();
@@ -373,7 +373,7 @@ AsyncPrepareSegmentLoadPlan(CSegmentInterface c_segment,
                         schema,
                         milvus::segcore::LoadScope::FromLegacySchema(*schema));
             }
-            column_groups = ImportLoadColumnGroups(manifest);
+            metadata = ImportManifestFieldMetadata(manifest);
         }
     } catch (...) {
         error = std::current_exception();
@@ -384,7 +384,7 @@ AsyncPrepareSegmentLoadPlan(CSegmentInterface c_segment,
         [c_segment,
          info = std::move(info),
          fields = std::move(fields),
-         column_groups = std::move(column_groups),
+         metadata = std::move(metadata),
          inherit_index_meta = collection == nullptr,
          error](folly::CancellationToken token) -> Plan* {
             if (error) {
@@ -399,7 +399,7 @@ AsyncPrepareSegmentLoadPlan(CSegmentInterface c_segment,
                 ->PrepareLoadPlan(&ctx,
                                   info ? &*info : nullptr,
                                   fields,
-                                  column_groups,
+                                  metadata,
                                   inherit_index_meta)
                 .release();
         },
