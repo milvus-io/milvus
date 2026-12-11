@@ -410,7 +410,7 @@ ChunkedSegmentSealedImpl::load_column_group_data_internal(
                 warmup_policy);
 
         auto chunked_column_group =
-            std::make_shared<ChunkedColumnGroup>(std::move(translator));
+            std::make_shared<ChunkedColumnGroup>(std::move(translator), op_ctx);
 
         // Create ProxyChunkColumn for each field in this column group
         for (const auto& field_id : milvus_field_ids) {
@@ -3399,7 +3399,7 @@ ChunkedSegmentSealedImpl::LoadColumnGroup(
             eager_load,
             warmup_policy);
     auto chunked_column_group =
-        std::make_shared<ChunkedColumnGroup>(std::move(translator));
+        std::make_shared<ChunkedColumnGroup>(std::move(translator), op_ctx);
 
     // Create ProxyChunkColumn for each field
     for (const auto& field_id : milvus_field_ids) {
