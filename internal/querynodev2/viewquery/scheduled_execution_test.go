@@ -42,6 +42,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -252,6 +253,15 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 			receive(t, started)
 			require.Eventually(t, func() bool { return executiontest.HistogramSampleCount(t, reduce) > before }, 5*time.Second, time.Millisecond)
 		})
+		t.Run("hybrid FilterOnly status fails the handle", func(t *testing.T) {
+			failure := merr.WrapErrServiceInternalMsg("filter result failed")
+			defer mockey.Mock(execution.ViewFilterResult).Return(&internalpb.SearchResults{Status: merr.Status(failure)}).Build().UnPatch()
+			req := makeRequest()
+			req.ExecutionOptions = &viewpb.SearchExecutionOptions{FilterOnly: true}
+			out, err := server.SearchOnView(t.Context(), req)
+			require.Nil(t, out)
+			require.ErrorContains(t, err, "filter result failed")
+		})
 		t.Run("subresults preserve indices across skipped search", func(t *testing.T) {
 			res, err := server.SearchOnView(t.Context(), makeRequest())
 			require.NoError(t, err)
@@ -359,10 +369,10 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 				require.Equal(t, before, executiontest.HistogramSampleCount(t, encodes))
 			})
 		}
-		// The original request reads a field and must still encode after the fetch.
+		// The final fetch worker assembles and encodes before returning its slot.
 		_, err = search(t.Context(), 1, false)
 		require.NoError(t, err)
-		require.Equal(t, before+1, executiontest.HistogramSampleCount(t, encodes))
+		require.Equal(t, before, executiontest.HistogramSampleCount(t, encodes))
 
 		t.Run("canceled between reduce and encode", func(t *testing.T) {
 			ctx, cancel := context.WithCancelCause(t.Context())
@@ -382,12 +392,29 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 			require.Zero(t, encode.Times())
 		})
 
+		t.Run("canceled after field assembly", func(t *testing.T) {
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			cause := viewerror.NewViewInvalidated("canceled after assembly")
+			defer mockey.Mock((*execution.ViewSearchHits).AssembleFields).To(func(*execution.ViewSearchHits, context.Context) error { cancel(cause); return nil }).Build().UnPatch()
+			encode := mockey.Mock((*execution.ViewSearchHits).Results).Return(nil, cause).Build()
+			defer encode.UnPatch()
+			local := sqscheduler.NewSQScheduler(707, metrics.QueryNodeSQScheduler)
+			out, err := NewSegmentTaskExecutor(local).Search(ctx, []qnview.QNSearchSegmentTask{
+				{Handle: handles[0], Request: schedulertest.FloatANN(t, 1), MVCC: mvcc},
+			})
+			local.Close()
+			require.Same(t, cause, err)
+			require.Nil(t, out)
+			require.Zero(t, encode.Times())
+		})
+
 		cause := viewerror.NewViewInvalidated("encode interrupted")
 		defer mockey.Mock((*execution.ViewSearchHits).Results).Return(nil, cause).Build().UnPatch()
 		out, err := s.Search(t.Context(), tasks)
 		require.Same(t, cause, err)
 		require.Nil(t, out)
-		require.Equal(t, before+1, executiontest.HistogramSampleCount(t, encodes))
+		require.Equal(t, before, executiontest.HistogramSampleCount(t, encodes))
 	})
 	t.Run("locally pruned FilterOnly", func(t *testing.T) { testPKPrunedFilterOnly(t, collection, handles, scheduler) })
 	t.Run("filter only returns per segment counts", func(t *testing.T) {
@@ -495,6 +522,18 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 		require.NoError(t, proto.Unmarshal(result.SlicedBlob, data))
 		require.Equal(t, []int64{1}, data.GetIds().GetIntId().GetData())
 		require.Equal(t, before, executiontest.HistogramSampleCount(t, inputStages))
+
+		plan.OutputFieldIds = nil
+		req.OutputFieldsId = nil
+		req.SerializedExprPlan, err = proto.Marshal(&plan)
+		require.NoError(t, err)
+		encodes := metrics.QueryNodeSQScheduler.TaskQueueWait.WithLabelValues("705", "search_encode", "dispatched")
+		before = executiontest.HistogramSampleCount(t, encodes)
+		result, err = s.Search(t.Context(), []qnview.QNSearchSegmentTask{{Handle: handles[0], Request: req, MVCC: mvcc}, {Handle: handles[1], Request: req, MVCC: mvcc}})
+		require.NoError(t, err)
+		require.NoError(t, proto.Unmarshal(result.SlicedBlob, data))
+		require.Equal(t, []int64{1}, data.GetIds().GetIntId().GetData())
+		require.Equal(t, before+1, executiontest.HistogramSampleCount(t, encodes))
 	})
 	refinedSearch := func(t *testing.T, selected []qnview.SealedSegmentHandle) (*internalpb.SearchResults, error) {
 		t.Helper()

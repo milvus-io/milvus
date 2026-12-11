@@ -1,6 +1,7 @@
 package sqscheduler
 
 import (
+	"container/list"
 	"time"
 
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -20,85 +21,193 @@ type stageTask struct {
 // Each stage is admitted atomically. Its entries share a rank and resource
 // class, so the ready heap only needs its first pending entry.
 type queuePosition struct {
-	rank, sequence   uint64
-	first, heapIndex int
+	rank, sequence uint64
+	first          int
+	element        *list.Element
 }
 
 func earlierStage(a, b *stageRequest) bool {
 	return a.rank < b.rank || (a.rank == b.rank && a.sequence < b.sequence)
 }
 
+// A lane contains one handle's runnable stages of one resource class, in
+// submission order. A wide scan and a narrow scan each occupy one list entry.
+type handleLane struct {
+	stages list.List
+	index  int
+	owner  *SQHandle
+}
+
+func (l *handleLane) head() *stageRequest { return l.stages.Front().Value.(*stageRequest) }
+
 type pendingQueue interface {
 	push(*stageRequest)
-	refresh(*stageRequest)
 	peek(gpuAvailable bool) *stageTask
+	charge(*stageTask)
+	service(*SQHandle, bool)
+	release(*SQHandle)
 	remove(*stageTask) bool
-	visitMatches(*stageTask, int, func(*stageTask) bool) int
+	batch(*stageTask, int, func(*stageRequest)) ([]*stageTask, int, int64)
 	len() int
 }
 
+const startedBurst = 4
+
+type resourceQueue struct {
+	waiting, started typeutil.IndexedHeap[*handleLane]
+	bypasses         int
+}
+
+func earlierLane(a, b *handleLane) bool {
+	if a.owner.primarySlots != b.owner.primarySlots {
+		return a.owner.primarySlots < b.owner.primarySlots
+	}
+	if a.owner.lastService != b.owner.lastService {
+		return a.owner.lastService < b.owner.lastService
+	}
+	return earlierStage(a.head(), b.head())
+}
+
+func newResourceQueue() resourceQueue {
+	setIndex := func(l *handleLane, i int) { l.index = i }
+	return resourceQueue{
+		waiting: typeutil.NewIndexedHeap(func(a, b *handleLane) bool { return earlierStage(a.head(), b.head()) }, setIndex),
+		started: typeutil.NewIndexedHeap(earlierLane, setIndex),
+	}
+}
+
 type handlePendingQueue struct {
-	cpu, gpu typeutil.IndexedHeap[*stageRequest]
+	resources [2]resourceQueue
+	turn      uint64
 	nqMergeIndex
-	depth int // logical tasks still waiting for dispatch
+	depth int
 }
 
 func newHandlePendingQueue() *handlePendingQueue {
-	setIndex := func(r *stageRequest, i int) { r.heapIndex = i }
-	return &handlePendingQueue{
-		cpu:          typeutil.NewIndexedHeap(earlierStage, setIndex),
-		gpu:          typeutil.NewIndexedHeap(earlierStage, setIndex),
-		nqMergeIndex: make(nqMergeIndex),
-	}
+	return &handlePendingQueue{resources: [2]resourceQueue{newResourceQueue(), newResourceQueue()}, nqMergeIndex: make(nqMergeIndex)}
 }
 
-func (q *handlePendingQueue) heap(r *stageRequest) typeutil.IndexedHeap[*stageRequest] {
-	if r.gpu {
-		return q.gpu
+func resourceClass(gpu bool) int {
+	if gpu {
+		return 1
 	}
-	return q.cpu
+	return 0
+}
+
+func (q *resourceQueue) heap(started bool) typeutil.IndexedHeap[*handleLane] {
+	if started {
+		return q.started
+	}
+	return q.waiting
 }
 
 func (q *handlePendingQueue) len() int { return q.depth }
 
 func (q *handlePendingQueue) push(r *stageRequest) {
-	r.heapIndex = -1
+	if len(r.entries) == 0 {
+		return
+	}
+	class := resourceClass(r.gpu)
+	lane := &r.owner.lanes[class]
+	lane.owner = r.owner
+	r.element = lane.stages.PushBack(r)
+	if lane.stages.Len() == 1 {
+		q.resources[class].heap(r.owner.started).Push(lane)
+	}
 	q.depth += len(r.entries)
-	for _, task := range r.entries {
-		task.queued = true
-	}
 	q.add(r)
-	q.refresh(r)
-}
-
-// Reconcile one stage after admission, a priority change or drain.
-func (q *handlePendingQueue) refresh(r *stageRequest) {
-	h := q.heap(r)
-	ready := r.first < len(r.entries)
-	switch {
-	case ready && r.heapIndex < 0:
-		h.Push(r)
-	case ready:
-		h.Fix(r.heapIndex)
-	case r.heapIndex >= 0:
-		h.Remove(r.heapIndex)
-	}
 }
 
 func (q *handlePendingQueue) peek(gpuAvailable bool) *stageTask {
-	var r *stageRequest
-	if q.cpu.Len() > 0 {
-		r = q.cpu.Peek()
-	}
-	if gpuAvailable && q.gpu.Len() > 0 {
-		if gpu := q.gpu.Peek(); r == nil || earlierStage(gpu, r) {
-			r = gpu
+	var waiting, started *handleLane
+	waitingDue := false
+	for i := 0; i <= resourceClass(gpuAvailable); i++ {
+		res := &q.resources[i]
+		if res.waiting.Len() > 0 {
+			l := res.waiting.Peek()
+			if waiting == nil || earlierStage(l.head(), waiting.head()) {
+				waiting = l
+			}
+			waitingDue = waitingDue || res.bypasses >= startedBurst
+		}
+		if res.started.Len() > 0 {
+			l := res.started.Peek()
+			if started == nil || earlierLane(l, started) {
+				started = l
+			}
 		}
 	}
-	if r == nil {
+	var lane *handleLane
+	switch {
+	case waitingDue:
+		lane = waiting
+	case started != nil:
+		lane = started
+	case waiting != nil:
+		lane = waiting
+	default:
 		return nil
 	}
+	r := lane.head()
 	return r.entries[r.first]
+}
+
+// Account once per physical reservation. CPU dispatch while the GPU is full
+// can accumulate GPU waiting credit, but cannot spend it.
+func (q *handlePendingQueue) charge(head *stageTask) {
+	q.turn++
+	primary := head.request.owner
+	for i := range q.resources {
+		res := &q.resources[i]
+		if res.waiting.Len() == 0 {
+			res.bypasses = 0
+		} else if !primary.started && i == resourceClass(head.request.gpu) {
+			res.bypasses = 0
+		} else {
+			res.bypasses = min(startedBurst, res.bypasses+1)
+		}
+	}
+}
+
+func (q *handlePendingQueue) service(owner *SQHandle, primary bool) {
+	if owner.started && !primary {
+		return
+	}
+	// Only primaries consume a turn. A newly started follower enters rotation
+	// behind handles that have not yet received a physical slot.
+	if primary {
+		owner.primarySlots++
+	}
+	owner.lastService = q.turn
+	for i := range owner.lanes {
+		l := &owner.lanes[i]
+		if l.stages.Len() == 0 {
+			continue
+		}
+		res := &q.resources[i]
+		if owner.started {
+			res.started.Fix(l.index)
+		} else {
+			res.waiting.Remove(l.index)
+			if res.waiting.Len() == 0 {
+				res.bypasses = 0
+			}
+			res.started.Push(l)
+		}
+	}
+	owner.started = true
+}
+
+// A canceled representative still owns its physical slot until the batch
+// returns. Only resident lanes need reordering on release.
+func (q *handlePendingQueue) release(h *SQHandle) {
+	h.primarySlots--
+	for i := range h.lanes {
+		lane := &h.lanes[i]
+		if lane.stages.Len() > 0 {
+			q.resources[i].started.Fix(lane.index)
+		}
+	}
 }
 
 func (q *handlePendingQueue) remove(task *stageTask) bool {
@@ -113,7 +222,19 @@ func (q *handlePendingQueue) remove(task *stageTask) bool {
 			r.first++
 		}
 		if r.first == len(r.entries) {
-			q.refresh(r)
+			class := resourceClass(r.gpu)
+			lane := &r.owner.lanes[class]
+			lane.stages.Remove(r.element)
+			r.element = nil
+			heap := q.resources[class].heap(r.owner.started)
+			if lane.stages.Len() == 0 {
+				heap.Remove(lane.index)
+			} else {
+				heap.Fix(lane.index)
+			}
+			if q.resources[class].waiting.Len() == 0 {
+				q.resources[class].bypasses = 0
+			}
 		}
 	}
 	if s := r.search; s != nil && s.bucket != nil && s.reads.Segments[task.index].ReadIdentity != nil {

@@ -343,11 +343,11 @@ func TestSQSchedulerHandleDispatch(t *testing.T) {
 	require.Equal(t, first.rank, fetch.rank)
 	release <- struct{}{} // B0 finishes. Both A's fetch and B1 are ready.
 	require.Equal(t, 1, receive(t, started))
-	// B1 holds the only slot: both fetches must already have finished.
-	require.Len(t, fetchStarted, 2)
+	// Both started handles get a turn. B1 follows A0 and precedes A1.
+	require.Len(t, fetchStarted, 1)
 	require.Equal(t, 0, <-fetchStarted)
-	require.Equal(t, 1, <-fetchStarted)
 	unblock()
+	require.Equal(t, 1, receive(t, fetchStarted))
 	receive(t, wide.done)
 }
 
@@ -502,7 +502,7 @@ func TestClosedSQHandleRejectsUnacceptedStages(t *testing.T) {
 	_, err = h.SubmitQuerySegments(SQInput[QuerySegmentsInput]{})
 	require.ErrorContains(t, err, "invalid query stage input")
 	firstCause := err
-	_, err = h.SubmitSearchSegments(SQInput[SearchSegmentsInput]{})
+	_, err = h.SubmitSearches([]SearchSegmentsInput{{}}, false)
 	require.ErrorContains(t, err, "invalid query stage input")
 	h.Close()
 	_, err = h.SubmitQuerySegments(SQInput[QuerySegmentsInput]{})
@@ -560,4 +560,34 @@ func TestSQShutdownWaitsForHandleOwner(t *testing.T) {
 	h.Close()
 	receive(t, released)
 	receive(t, stopped)
+}
+
+// submitWork enqueues an already executable batch. The release callback owns
+// the stage inputs through physical completion (including cancellation).
+func submitWork[T any](r *stageRequest, s *SQScheduler, h *SQHandle, continuation, gpu bool, visit func(context.Context, int) error, result func() T, release func()) (*Future[T], error) {
+	r.gpu, r.continuation, r.release = gpu, continuation, release
+	r.visit = visit
+	stages, err := s.submitBatch(h, []*stageRequest{r})
+	if err != nil {
+		if release != nil {
+			release()
+		}
+		return nil, err
+	}
+	return &Future[T]{execution: stages[0], result: result}, nil
+}
+
+func emptyValue() struct{} { return struct{}{} }
+
+// Individual subscriptions let tests inspect partial batch failures while
+// exercising the same admission, dispatch and completion as RPC chains.
+func (s *SQScheduler) submitBatch(h *SQHandle, requests []*stageRequest) ([]*handleExecution, error) {
+	results := make([]*handleExecution, len(requests))
+	for i, r := range requests {
+		r.execution = newExecution(1)
+		results[i] = r.execution
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return results, s.enqueueBatchLocked(h, requests)
 }

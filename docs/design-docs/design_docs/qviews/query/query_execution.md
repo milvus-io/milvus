@@ -512,7 +512,8 @@ Scheduler non-responsibilities:
 - segment handle acquisition.
 
 In production, SN and QN provide their own pinned segment handles to a shared
-Framework. The RPC goroutine coordinates ready stages through one SQHandle.
+Framework. The RPC submits prepared inputs through one SQHandle and awaits the final outcome.
+The scheduler advances ready successors independently for each Hybrid subquery.
 Each worker runs a node-local SQScheduler for segment execution and local
 reduction. See the [SQScheduler design](sq_scheduler.md) for the stage APIs,
 admission limits, handle-ordered dispatch, batching and cancellation contracts.

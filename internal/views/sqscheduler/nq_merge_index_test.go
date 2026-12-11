@@ -39,6 +39,7 @@ func indexedSearch(t *testing.T, ids ...int64) *stageRequest {
 		reads.Segments = append(reads.Segments, PinnedSegment{Segment: indexedSegment{id: id}, ReadIdentity: id})
 	}
 	r := newStageRequest(t.Context(), "search", len(ids))
+	r.owner = &SQHandle{}
 	r.search = &scheduledSearch{req: plan, reads: reads}
 	r.search.prepare()
 	return r
@@ -132,7 +133,7 @@ func TestSQMergedExportFailsOnlyItsHandle(t *testing.T) {
 	failure := viewerror.NewViewInvalidated("member export failed")
 	patch := mockey.Mock(scanMergedSegment).Return([]error{failure, nil}, nil).Build()
 	defer patch.UnPatch()
-	var results []*stageRequest
+	var results []*handleExecution
 	for range 2 {
 		h, err := s.BeginSQ(t.Context(), SQInput[SQMeta]{})
 		require.NoError(t, err)
@@ -179,7 +180,7 @@ func TestSQMergedFollowerQueueBudget(t *testing.T) {
 	}).Build().UnPatch()
 	defer release()
 
-	submit := func(requests ...*stageRequest) (*SQHandle, []*stageRequest) {
+	submit := func(requests ...*stageRequest) (*SQHandle, []*handleExecution) {
 		begin, err := s.BeginSQ(t.Context(), SQInput[SQMeta]{})
 		require.NoError(t, err)
 		h := begin.Payload
@@ -201,7 +202,7 @@ func TestSQMergedFollowerQueueBudget(t *testing.T) {
 	expired.queueExpires = time.Now()
 	s.mu.Unlock()
 
-	temporaryConfig(t, &cfg.MaxQueueWait, "300ms")
+	// Drive expiry under the lock once the physical scan is held.
 	full, partial := indexedSearch(t, 1), indexedSearch(t, 1, 2)
 	fullOwner, fullStage := submit(full)
 	defer fullOwner.Close()
@@ -219,17 +220,34 @@ func TestSQMergedFollowerQueueBudget(t *testing.T) {
 		require.ErrorIs(t, stage.err, merr.ErrServiceTooManyRequests)
 	}
 
+	s.mu.Lock()
+	_, partialStarted := s.started[partialOwner]
+	_, fullStarted := s.started[fullOwner]
+	_, primaryStarted := s.started[owner]
+	primarySlots, fullSlots, partialSlots := owner.primarySlots, fullOwner.primarySlots, partialOwner.primarySlots
+	deadline := partialOwner.queueExpires
+	s.expireQueueBudget(partialOwner, deadline)
+	_, partialAfterExpiry := s.started[partialOwner]
+	_, partialResident := s.handles[partialOwner]
+	s.mu.Unlock()
+	require.True(t, partialStarted && fullStarted && primaryStarted)
+	require.Equal(t, 1, primarySlots)
+	require.Zero(t, fullSlots)
+	require.Zero(t, partialSlots)
+	require.False(t, deadline.IsZero())
+	require.False(t, partialAfterExpiry)
+	require.True(t, partialResident)
 	receive(t, partialStage[0].done)
 	require.ErrorIs(t, partialStage[0].err, merr.ErrServiceTooManyRequests)
 	s.mu.Lock()
-	dispatched, timer := fullOwner.dispatched, fullOwner.queueTimer
+	dispatched, timer := fullOwner.started, fullOwner.queueTimer
 	live := members[0].running.live
 	s.mu.Unlock()
-	require.False(t, dispatched)
+	require.True(t, dispatched)
 	require.Nil(t, timer)
 	require.Equal(t, 2, live)
 	release()
-	for _, stage := range []*stageRequest{primaryStage[0], fullStage[0]} {
+	for _, stage := range []*handleExecution{primaryStage[0], fullStage[0]} {
 		receive(t, stage.done)
 		require.NoError(t, stage.err)
 	}
@@ -277,7 +295,7 @@ func TestSQMergedScanCancellation(t *testing.T) {
 				}
 			}).Build()
 			defer patch.UnPatch()
-			var logical [2]*stageRequest
+			var logical [2]*handleExecution
 			var physical [2]*stageRequest
 			for i, h := range []*SQHandle{a.Payload, b.Payload} {
 				r := indexedSearch(t, 1, 2)
