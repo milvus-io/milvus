@@ -3160,9 +3160,28 @@ func TestMakePropertiesFromStorageConfig_AllFields(t *testing.T) {
 		PropertyFSTLSMinVersion: "1.3", PropertyFSUseCRC32CChecksum: "true",
 		PropertyFSS3UseCRT:            "false",
 		PropertyFSUseCustomPartUpload: "true", PropertyFSLogLevel: "warn",
+		PropertyFSAzureForceFlatNamespace: "false",
 	} {
 		assert.Equal(t, want, loonPropertyString(props, key), key)
 	}
+}
+
+func TestMakePropertiesFromStorageConfig_AzureForceFlatNamespace(t *testing.T) {
+	params := paramtable.Get()
+	params.Save(params.MinioCfg.AzureForceFlatNamespace.Key, "true")
+	defer params.Reset(params.MinioCfg.AzureForceFlatNamespace.Key)
+
+	props, err := MakePropertiesFromStorageConfig(&indexpb.StorageConfig{
+		Address:       "core.windows.net",
+		AccessKeyID:   "account",
+		BucketName:    "container",
+		RootPath:      "files",
+		StorageType:   "remote",
+		CloudProvider: "azure",
+	}, nil)
+	require.NoError(t, err)
+	defer FreeProperties(props)
+	assert.Equal(t, "true", loonPropertyString(props, PropertyFSAzureForceFlatNamespace))
 }
 
 // An unset MaxConnections must leave the key absent, not emit "0".
