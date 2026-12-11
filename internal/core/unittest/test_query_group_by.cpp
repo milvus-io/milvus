@@ -878,6 +878,145 @@ TEST_P(QueryAggTest, CountStarOnlyGlobalWithProjectNode) {
     EXPECT_EQ(num_rows_, actual_count);
 }
 
+// count(field) reads validity only, so it works for field types the typed
+// value projection does not support, and for an index-only field without
+// touching its column. A field that is also a group key keeps its values.
+TEST(QueryAggValidityOnly, CountFieldCountsNonNullRowsForEveryType) {
+    milvus::exec::expression::FunctionFactory::Instance().Initialize();
+    for (bool nullable : {true, false}) {
+        SCOPED_TRACE(nullable ? "nullable" : "not nullable");
+        auto schema = std::make_shared<Schema>();
+        auto pk_fid = schema->AddDebugField("pk", DataType::INT64);
+        schema->set_primary_field_id(pk_fid);
+        auto vec_fid = schema->AddDebugField(
+            "vec", DataType::VECTOR_FLOAT, 4, knowhere::metric::L2);
+        auto json_fid = schema->AddDebugField("json", DataType::JSON, nullable);
+        auto array_fid =
+            schema->AddDebugArrayField("arr", DataType::INT32, nullable);
+        auto indexed_fid =
+            schema->AddDebugField("indexed", DataType::INT64, nullable);
+        auto key_fid = schema->AddDebugField("key", DataType::INT64, nullable);
+        constexpr int64_t kRows = 64;
+        auto data = DataGen(schema, kRows, 7, 0, 4, 10, false, false, false);
+        auto segment = CreateSealedWithFieldDataLoaded(schema, data);
+
+        // Leave only the STL_SORT index for "indexed".
+        auto indexed_values = data.get_col<int64_t>(indexed_fid);
+        FixedVector<bool> indexed_valid;
+        if (nullable) {
+            indexed_valid = data.get_col_valid(indexed_fid);
+        }
+        auto opened = test::consumer::BuildScalarReader(
+            indexed_fid,
+            DataType::INT64,
+            "STL_SORT",
+            kRows,
+            indexed_values.data(),
+            nullable ? indexed_valid.data() : nullptr);
+        auto info = test::consumer::MakeLoadIndexInfo(
+            std::move(opened), DataType::INT64, indexed_fid.get());
+        info.load_resource_request.reset();
+        segment->LoadIndex(info);
+        segment->DropFieldData(indexed_fid);
+        ASSERT_FALSE(segment->HasFieldData(indexed_fid));
+
+        auto valid_rows = [&](FieldId field) {
+            if (!nullable) {
+                return kRows;
+            }
+            auto valid = data.get_col_valid(field);
+            return static_cast<int64_t>(
+                std::count(valid.begin(), valid.end(), true));
+        };
+
+        // Global: count(json), count(arr), count(vec), count(indexed),
+        // count(*).
+        {
+            proto::plan::PlanNode plan_node;
+            auto* query = plan_node.mutable_query();
+            query->set_limit(100);
+            for (auto field : {json_fid, array_fid, vec_fid, indexed_fid}) {
+                auto* aggregate = query->add_aggregates();
+                aggregate->set_op(proto::plan::count);
+                aggregate->set_field_id(field.get());
+            }
+            auto* count_star = query->add_aggregates();
+            count_star->set_op(proto::plan::count);
+            count_star->set_field_id(0);
+            auto plan = milvus::query::ProtoParser(schema).CreateRetrievePlan(
+                plan_node);
+            auto result = segment->Retrieve(nullptr,
+                                            plan.get(),
+                                            MAX_TIMESTAMP,
+                                            DEFAULT_MAX_OUTPUT_SIZE,
+                                            false);
+            ASSERT_EQ(result->fields_data_size(), 5);
+            std::vector<int64_t> expected{valid_rows(json_fid),
+                                          valid_rows(array_fid),
+                                          kRows,
+                                          valid_rows(indexed_fid),
+                                          kRows};
+            for (int i = 0; i < 5; ++i) {
+                const auto& counts =
+                    result->fields_data(i).scalars().long_data();
+                ASSERT_EQ(counts.data_size(), 1) << "aggregate " << i;
+                EXPECT_EQ(counts.data(0), expected[i]) << "aggregate " << i;
+            }
+        }
+
+        // Grouped: group by key, count(key) and count(json). count(key) must
+        // still see key values; count(json) reads validity only.
+        {
+            proto::plan::PlanNode plan_node;
+            auto* query = plan_node.mutable_query();
+            query->set_limit(100);
+            query->add_group_by_field_ids(key_fid.get());
+            for (auto field : {key_fid, json_fid}) {
+                auto* aggregate = query->add_aggregates();
+                aggregate->set_op(proto::plan::count);
+                aggregate->set_field_id(field.get());
+            }
+            auto plan = milvus::query::ProtoParser(schema).CreateRetrievePlan(
+                plan_node);
+            auto result = segment->Retrieve(nullptr,
+                                            plan.get(),
+                                            MAX_TIMESTAMP,
+                                            DEFAULT_MAX_OUTPUT_SIZE,
+                                            false);
+            ASSERT_EQ(result->fields_data_size(), 3);
+
+            auto keys = data.get_col<int64_t>(key_fid);
+            FixedVector<bool> key_valid(kRows, true);
+            FixedVector<bool> json_valid(kRows, true);
+            if (nullable) {
+                key_valid = data.get_col_valid(key_fid);
+                json_valid = data.get_col_valid(json_fid);
+            }
+            using Key = std::optional<int64_t>;
+            std::map<Key, std::pair<int64_t, int64_t>> expected, actual;
+            for (int64_t row = 0; row < kRows; ++row) {
+                Key key = key_valid[row] ? Key(keys[row]) : std::nullopt;
+                auto& counts = expected[key];
+                counts.first += key_valid[row] ? 1 : 0;
+                counts.second += json_valid[row] ? 1 : 0;
+            }
+            const auto& key_data = result->fields_data(0);
+            const auto key_rows = key_data.scalars().long_data().data_size();
+            const auto key_validity = GetFieldDataRowValidData(key_data);
+            for (int64_t i = 0; i < key_rows; ++i) {
+                Key key = !nullable || key_validity[i]
+                              ? Key(key_data.scalars().long_data().data(i))
+                              : std::nullopt;
+                ASSERT_EQ(actual.count(key), 0);
+                actual[key] = {
+                    result->fields_data(1).scalars().long_data().data(i),
+                    result->fields_data(2).scalars().long_data().data(i)};
+            }
+            EXPECT_EQ(actual, expected);
+        }
+    }
+}
+
 TEST(QueryAggElementLevel, CountStarUsesMatchingElements) {
     auto schema = std::make_shared<Schema>();
     schema->AddDebugVectorArrayField(

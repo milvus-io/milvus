@@ -621,6 +621,17 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         int64_t count,
         const std::vector<std::string>& dynamic_field_names) const;
 
+    // ApplyFieldValidDataByOffsets against one pinned snapshot. Scalar fields
+    // whose index carries raw data answer from the index's null reader, so a
+    // validity-only read never fetches a column registered for lazy load.
+    void
+    ApplyFieldValidDataByOffsetsFromState(const PublishedSegmentState& state,
+                                          milvus::OpContext* op_ctx,
+                                          FieldId field_id,
+                                          const int64_t* offsets,
+                                          int64_t count,
+                                          TargetBitmapView valid_result) const;
+
     // Rebind a request-scoped SegmentReadSnapshot to the concrete published
     // state, sharing the snapshot's shared_ptr ownership (one ref-count bump)
     // and avoiding a second reference to the published state. Returns nullptr

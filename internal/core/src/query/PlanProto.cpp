@@ -26,6 +26,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <unordered_set>
 #include <tuple>
 #include <type_traits>
 #include <vector>
@@ -496,6 +497,22 @@ BuildProjectAndAggregationNodes(
     std::vector<milvus::DataType> project_type_list) {
     plan::PlanNodePtr plannode = sources.empty() ? nullptr : sources[0];
 
+    // count(field) reads only validity. A field projects validity alone when
+    // no group key or value aggregate needs its values, so count works for
+    // every field type and never materializes values it ignores.
+    std::unordered_set<int64_t> value_field_ids(
+        query.group_by_field_ids().begin(), query.group_by_field_ids().end());
+    for (const auto& aggregate : query.aggregates()) {
+        if (aggregate.op() != planpb::count && aggregate.field_id() != 0) {
+            value_field_ids.insert(aggregate.field_id());
+        }
+    }
+    std::vector<bool> validity_only;
+    validity_only.reserve(project_id_list.size());
+    for (const auto& field_id : project_id_list) {
+        validity_only.push_back(value_field_ids.count(field_id.get()) == 0);
+    }
+
     // Always build ProjectNode when aggregation is present.
     // ProjectNode consumes the MVCC bitmap from upstream and materializes
     // filtered rows, so AggregationNode always receives input where
@@ -506,7 +523,8 @@ BuildProjectAndAggregationNodes(
             std::move(project_id_list),
             std::move(project_name_list),
             std::move(project_type_list),
-            sources);
+            sources,
+            std::move(validity_only));
     }
 
     // Build AggregationNode

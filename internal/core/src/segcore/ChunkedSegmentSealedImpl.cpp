@@ -99,6 +99,7 @@
 #include "index/Meta.h"
 #include "index/skipindex_stats/SkipIndexStats.h"
 #include "index/contracts/build/ScalarBuildInput.h"
+#include "index/contracts/query/INullReader.h"
 #include "index/contracts/query/IScalarValueReader.h"
 #include "segcore/json_stats/JsonKeyStats.h"
 #include "index/scalar/text/TextIndexBuilder.h"
@@ -1852,16 +1853,56 @@ BulkSubscriptWithSnapshot(
             break;
         }
         default: {
-            // The only caller is ProjectNode. dataType comes from the
-            // internally constructed projection schema, so reaching an
-            // unsupported type here is an execution capability / plan
-            // contract failure, not invalid caller data.
+            // ProjectNode projects count(field) inputs through
+            // BulkValidityWithSnapshot, so count never reaches this switch;
+            // other projected fields (group keys, value aggregates, ORDER BY)
+            // are expected to have one of the types above.
             ThrowInfo(UnexpectedError,
                       fmt::format("unsupported data type {}", dataType));
         }
     }
 
     return ret;
+}
+
+void
+BulkValidityWithSnapshot(
+    const SegmentInternalInterface* segment,
+    const std::shared_ptr<const SegmentReadSnapshot>& read_snapshot,
+    milvus::OpContext* op_ctx,
+    FieldId fieldId,
+    const int64_t* seg_offsets,
+    int64_t count,
+    TargetBitmap& valid_view) {
+    AssertInfo(valid_view.size() == static_cast<size_t>(count),
+               "validity bitmap size {} must match row count {}",
+               valid_view.size(),
+               count);
+    auto* sealed = dynamic_cast<const ChunkedSegmentSealedImpl*>(segment);
+    auto state = sealed
+                     ? ChunkedSegmentSealedImpl::ToPublishedState(read_snapshot)
+                     : nullptr;
+    bool field_exists = state ? state->fields->has_field(fieldId)
+                              : segment->is_field_exist(fieldId);
+    // A field the segment does not have reads as all NULL, matching the
+    // value projection.
+    if (!field_exists) {
+        valid_view.reset();
+        return;
+    }
+    valid_view.set();
+    if (state) {
+        sealed->ApplyFieldValidDataByOffsetsFromState(
+            *state,
+            op_ctx,
+            fieldId,
+            seg_offsets,
+            count,
+            TargetBitmapView(valid_view));
+    } else {
+        segment->ApplyFieldValidDataByOffsets(
+            op_ctx, fieldId, seg_offsets, count, TargetBitmapView(valid_view));
+    }
 }
 
 std::shared_ptr<const ChunkedSegmentSealedImpl::RuntimeResourceState>
@@ -4079,19 +4120,59 @@ ChunkedSegmentSealedImpl::ApplyFieldValidDataByOffsets(
     const int64_t* offsets,
     int64_t count,
     TargetBitmapView valid_result) const {
+    ApplyFieldValidDataByOffsetsFromState(*CapturePublishedState(),
+                                          op_ctx,
+                                          field_id,
+                                          offsets,
+                                          count,
+                                          valid_result);
+}
+
+void
+ChunkedSegmentSealedImpl::ApplyFieldValidDataByOffsetsFromState(
+    const PublishedSegmentState& state,
+    milvus::OpContext* op_ctx,
+    FieldId field_id,
+    const int64_t* offsets,
+    int64_t count,
+    TargetBitmapView valid_result) const {
     if (count == 0) {
         return;
     }
 
-    auto snapshot = CapturePublishedState();
-    auto& field_meta = snapshot->fields->operator[](field_id);
+    auto& field_meta = state.fields->operator[](field_id);
     if (!field_meta.is_nullable()) {
         return;
     }
 
+    // Same source rule as the value projection: when the index carries the
+    // raw values, its null reader answers validity and the column, possibly
+    // only registered for lazy load, stays untouched.
+    if (!IsVectorDataType(field_meta.get_data_type()) &&
+        !(SegcoreConfig::default_config()
+              .get_prefer_field_data_when_index_has_raw_data() &&
+          HasFieldDataFromState(state, field_id))) {
+        auto reader = CreateScalarValueReaderFromState(state, op_ctx, field_id);
+        const auto* nulls =
+            dynamic_cast<const index::INullReader*>(reader.get());
+        if (nulls != nullptr) {
+            const auto not_null = nulls->IsNotNull();
+            for (int64_t i = 0; i < count; ++i) {
+                AssertInfo(offsets[i] >= 0 && static_cast<size_t>(offsets[i]) <
+                                                  not_null.size(),
+                           "validity offset {} is outside index rows [0, {})",
+                           offsets[i],
+                           not_null.size());
+                if (!not_null[offsets[i]]) {
+                    valid_result[i] = false;
+                }
+            }
+            return;
+        }
+    }
+
     if (IsOrdinaryVectorDataType(field_meta.get_data_type())) {
-        auto index_reader =
-            CreateIndexReader(op_ctx, snapshot->runtime, field_id);
+        auto index_reader = CreateIndexReader(op_ctx, state.runtime, field_id);
         if (index_reader) {
             const auto* vec_index =
                 dynamic_cast<const index::IVectorReader*>(index_reader.get());
@@ -4105,9 +4186,9 @@ ChunkedSegmentSealedImpl::ApplyFieldValidDataByOffsets(
     }
 
     std::shared_ptr<ChunkStorage> column;
-    AssertInfo(get_bit(snapshot->field_data_ready_bitset, field_id),
+    AssertInfo(get_bit(state.field_data_ready_bitset, field_id),
                "Can't get bitset element at " + std::to_string(field_id.get()));
-    column = get_column(snapshot->runtime, field_id);
+    column = get_column(state.runtime, field_id);
     AssertInfo(column != nullptr,
                "field {} column must exist when validity is requested",
                field_id.get());

@@ -118,6 +118,7 @@ PhyProjectNode::PhyProjectNode(
                projectNode->id(),
                "Project"),
       fields_to_project_(projectNode->FieldsToProject()),
+      validity_only_(projectNode->ValidityOnlyFields()),
       query_context_(nullptr),
       op_context_(nullptr) {
     auto exec_context = operator_context_->get_exec_context();
@@ -189,6 +190,27 @@ PhyProjectNode::GetOutput() {
                        selected_count);
             column_vectors.emplace_back(
                 MakeElementIndexColumn(selected_element_indices));
+            continue;
+        }
+
+        if (i < validity_only_.size() && validity_only_[i]) {
+            // count(field) reads validity only; skip the values so any field
+            // type works and a lazily registered column is not fetched. The
+            // BOOL placeholder only carries the row count.
+            TargetBitmap valid_map(selected_count);
+            segcore::BulkValidityWithSnapshot(
+                segment_,
+                query_context_->get_read_snapshot(),
+                op_context_,
+                field_id,
+                selected_offsets.data(),
+                static_cast<int64_t>(selected_count),
+                valid_map);
+            auto null_count = selected_count - valid_map.count();
+            column_vectors.emplace_back(std::make_shared<ColumnVector>(
+                InitScalarFieldDataWithLength(DataType::BOOL, selected_count),
+                std::move(valid_map),
+                null_count));
             continue;
         }
 

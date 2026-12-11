@@ -1053,6 +1053,19 @@ BulkSubscriptWithSnapshot(
     int64_t count,
     milvus::TargetBitmap& valid_map);
 
+// Validity-only projection for consumers that never read values, such as
+// count(field). Fills valid_map (count bits) through the same snapshot and
+// field-existence rules as the typed projection above, for every field type.
+void
+BulkValidityWithSnapshot(
+    const SegmentInternalInterface* segment,
+    const std::shared_ptr<const SegmentReadSnapshot>& snapshot,
+    milvus::OpContext* op_ctx,
+    FieldId field_id,
+    const int64_t* seg_offsets,
+    int64_t count,
+    milvus::TargetBitmap& valid_map);
+
 }  // namespace milvus::segcore
 
 #endif  // MILVUS_SEGCORE_SEGMENT_INTERFACE_H_
