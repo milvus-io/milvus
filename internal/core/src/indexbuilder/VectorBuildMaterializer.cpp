@@ -38,6 +38,40 @@
 
 namespace milvus::indexbuilder {
 
+uint8_t*
+VectorBuildBuffer::Reserve(size_t capacity, size_t used) {
+    AssertInfo(used <= capacity_ && used <= capacity,
+               "vector buffer used bytes exceed capacity");
+    if (!data_ || capacity > capacity_) {
+        // Historical size metadata can underestimate decoded bytes. Use normal
+        // amortized growth rather than copying the prefix for every new row.
+        if (capacity_ <= std::numeric_limits<size_t>::max() / 2) {
+            capacity = std::max(capacity, capacity_ * 2);
+        }
+        auto data = knowhere::DataSet::AllocateTensor(capacity);
+        if (used != 0) {
+            std::memcpy(data.get(), data_.get(), used);
+        }
+        data_ = std::move(data);
+        capacity_ = capacity;
+    }
+    return data_.get();
+}
+
+index::OwnedVectorTensor
+VectorBuildBuffer::Take(size_t used) {
+    AssertInfo(used <= capacity_, "vector buffer used bytes exceed capacity");
+    if (used == 0) {
+        data_.reset();
+    } else if (used != capacity_) {
+        auto data = knowhere::DataSet::AllocateTensor(used);
+        std::memcpy(data.get(), data_.get(), used);
+        data_ = std::move(data);
+    }
+    capacity_ = 0;
+    return std::move(data_);
+}
+
 bool
 VectorPrimaryLayout::IsValid(size_t logical_row) const {
     AssertInfo(logical_row < logical_rows_,
@@ -354,12 +388,14 @@ VectorBuildMaterializer::VectorBuildMaterializer(
     int64_t expected_rows,
     const index::IndexFamily& family,
     const index::BuildParams& params,
-    milvus::OpContext* op_context)
+    milvus::OpContext* op_context,
+    int64_t segment_size)
     : field_type_(field_type),
       value_type_(value_type),
       dim_(dim),
       observed_dim_(dim),
       expected_rows_(expected_rows),
+      segment_size_(segment_size),
       embedding_list_(IsEmbeddingListBuild(field_type, params)),
       element_nullable_(element_nullable),
       op_context_(op_context) {
@@ -395,6 +431,7 @@ VectorBuildMaterializer::VectorBuildMaterializer(
       dim_(other.dim_),
       observed_dim_(other.observed_dim_),
       expected_rows_(other.expected_rows_),
+      segment_size_(other.segment_size_),
       spec_(std::move(other.spec_)),
       layout_(std::move(other.layout_)),
       embedding_list_(other.embedding_list_),
@@ -423,6 +460,7 @@ VectorBuildMaterializer::operator=(VectorBuildMaterializer&& other) noexcept {
     dim_ = other.dim_;
     observed_dim_ = other.observed_dim_;
     expected_rows_ = other.expected_rows_;
+    segment_size_ = other.segment_size_;
     spec_ = std::move(other.spec_);
     layout_ = std::move(other.layout_);
     embedding_list_ = other.embedding_list_;
@@ -569,16 +607,13 @@ VectorBuildMaterializer::AllocateInput() {
     AssertInfo(
         row_bytes > 0 && rows <= std::numeric_limits<size_t>::max() / row_bytes,
         "vector input size overflows size_t");
-    if (!input_) {
-        input_ = knowhere::DataSet::AllocateTensor(rows * row_bytes);
-    }
-    return input_.get();
+    return input_.Reserve(rows * row_bytes);
 }
 
 void
 VectorBuildMaterializer::FinishInput(size_t rows) {
     AssertOpen("finish input for");
-    AssertInfo(input_ && rows == static_cast<size_t>(expected_rows_) &&
+    AssertInfo(input_.Data() && rows == static_cast<size_t>(expected_rows_) &&
                    layout_.LogicalRows() == 0,
                "direct vector input has {} rows, expected {}",
                rows,
@@ -616,11 +651,25 @@ VectorBuildMaterializer::BuildTyped(
                        ? ValidityView::FromPacked(element_validity_.data())
                        : ValidityView{};
     }
+    index::OwnedVectorTensor tensor;
+    if constexpr (!std::is_same_v<T, sparse_u32_f32>) {
+        const auto bytes =
+            physical_rows * vector_bytes_per_element(value_type_, dim_);
+        if (input_.Data()) {
+            tensor = input_.Take(bytes);
+        } else if (!state.values.empty()) {
+            // Legacy variable-size requests have no segment-size hint. Their
+            // growing vector is copied once into the transferable allocation.
+            tensor = knowhere::DataSet::AllocateTensor(bytes);
+            std::memcpy(tensor.get(), state.values.data(), bytes);
+            std::vector<ValueType>().swap(state.values);
+        }
+    }
     index::VectorBuildInput<T> input{
         .physical_values =
-            input_ ? std::span<const ValueType>(
-                         reinterpret_cast<const ValueType*>(input_.get()),
-                         layout_.PhysicalRows() *
+            tensor ? std::span<const ValueType>(
+                         reinterpret_cast<const ValueType*>(tensor.get()),
+                         physical_rows *
                              vector_bytes_per_element(value_type_, dim_) /
                              sizeof(ValueType))
                    : std::span<const ValueType>(state.values),
@@ -631,7 +680,7 @@ VectorBuildMaterializer::BuildTyped(
         .embedding_offsets = offsets,
         .scalar_fields = field_views,
         .op_context = op_context_,
-        .owned_tensor = std::move(input_),
+        .owned_tensor = std::move(tensor),
     };
     auto builder = std::move(state.builder);
     try {
@@ -796,7 +845,24 @@ VectorBuildMaterializer::AppendBatch(TypedState<T>& state,
                        "VECTOR_ARRAY value {} has null data",
                        row);
             if (count != 0) {
-                state.values.insert(state.values.end(), begin, begin + count);
+                if (segment_size_ > 0) {
+                    const auto vectors = embedding_list_
+                                             ? embedding_offsets_.back()
+                                             : physical_elements_;
+                    const auto offset = vectors * row_bytes;
+                    AssertInfo(value.byte_size() <=
+                                   std::numeric_limits<size_t>::max() - offset,
+                               "VECTOR_ARRAY input size overflows size_t");
+                    if (!input_.Data()) {
+                        input_.Reserve(size_t(segment_size_));
+                    }
+                    auto* data =
+                        input_.Reserve(offset + value.byte_size(), offset);
+                    std::memcpy(data + offset, begin, value.byte_size());
+                } else {
+                    state.values.insert(
+                        state.values.end(), begin, begin + count);
+                }
             }
             if (embedding_list_) {
                 AssertInfo(vector_count <= std::numeric_limits<size_t>::max() -
@@ -844,23 +910,40 @@ VectorBuildMaterializer::AppendBatch(TypedState<T>& state,
                    batch->get_dim(),
                    dim_);
         const auto elements = BatchElementCount<T>(*batch, valid_rows);
-        if (!input_) {
-            AllocateInput();
-        }
         const auto* begin = static_cast<const ValueType*>(batch->Data());
         AssertInfo(begin != nullptr || elements == 0,
                    "vector batch has null physical data");
-        if (elements != 0) {
-            const auto offset = layout_.PhysicalRows() *
-                                vector_bytes_per_element(value_type_, dim_);
-            std::memcpy(
-                input_.get() + offset, begin, elements * sizeof(ValueType));
+        if (batch->IsNullable() && segment_size_ <= 0) {
+            // Older requests lack a byte-size hint. Accumulate actual values
+            // instead of allocating for logical rows that may all be null.
+            if (elements != 0) {
+                state.values.insert(
+                    state.values.end(), begin, begin + elements);
+            }
+        } else {
+            const auto row_bytes = vector_bytes_per_element(value_type_, dim_);
+            const auto offset = layout_.PhysicalRows() * row_bytes;
+            const auto bytes = elements * sizeof(ValueType);
+            AssertInfo(bytes <= std::numeric_limits<size_t>::max() - offset,
+                       "vector input size overflows size_t");
+            if (!input_.Data()) {
+                if (batch->IsNullable()) {
+                    input_.Reserve(
+                        std::max(size_t(segment_size_), offset + bytes));
+                } else {
+                    AllocateInput();
+                }
+            }
+            input_.Reserve(offset + bytes, offset);
+            if (bytes != 0) {
+                std::memcpy(input_.Data() + offset, begin, bytes);
+            }
         }
     }
     layout_.Append(batch->Length(), validity);
     if (layout_.LogicalRows() == static_cast<size_t>(expected_rows_) &&
         layout_.PhysicalRows() == 0) {
-        input_.reset();
+        input_.Take(0);
     }
 }
 

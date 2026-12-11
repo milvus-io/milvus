@@ -18,6 +18,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <functional>
 #include <initializer_list>
@@ -41,9 +42,15 @@ namespace {
 template <typename Input>
 class InspectMaterializedInput final : public index::IArtifactBuilder<Input> {
  public:
-    explicit InspectMaterializedInput(std::function<void(const Input&)> inspect)
-        : inspect_(std::move(inspect)) {
+    explicit InspectMaterializedInput(std::function<void(const Input&)> inspect,
+                                      bool use_memory)
+        : inspect_(std::move(inspect)), use_memory_(use_memory) {
     }
+    index::BuilderInputSpec
+    InputSpec() const override {
+        return {.use_memory = use_memory_};
+    }
+
     storage::ArtifactPtr
         Build(typename index::BuildArgument<Input>::type input) &&
         override {
@@ -53,15 +60,18 @@ class InspectMaterializedInput final : public index::IArtifactBuilder<Input> {
 
  private:
     std::function<void(const Input&)> inspect_;
+    bool use_memory_;
 };
 
 template <typename Input>
 void
 RegisterInspector(const std::string& family,
-                  std::function<void(const Input&)> inspect) {
+                  std::function<void(const Input&)> inspect,
+                  bool use_memory = false) {
     index::BuilderRegistry<Input>::Instance().Register(
-        family, [inspect](const index::BuildParams&) {
-            return std::make_unique<InspectMaterializedInput<Input>>(inspect);
+        family, [inspect, use_memory](const index::BuildParams&) {
+            return std::make_unique<InspectMaterializedInput<Input>>(
+                inspect, use_memory);
         });
 }
 
@@ -264,6 +274,9 @@ CompactEmbeddingLists() {
 TEST(MaterializerArrayTest, ResidentEmbeddingListsUsePhysicalElements) {
     using Input = index::VectorBuildInput<float>;
     RegisterInspector<Input>("test_compact_vectors", [](const Input& input) {
+        ASSERT_NE(input.owned_tensor, nullptr);
+        EXPECT_EQ(reinterpret_cast<const float*>(input.owned_tensor.get()),
+                  input.physical_values.data());
         EXPECT_EQ(input.logical_rows, 2);
         EXPECT_EQ(input.physical_rows, 2);
         EXPECT_EQ((std::vector<float>(input.physical_values.begin(),
@@ -274,29 +287,95 @@ TEST(MaterializerArrayTest, ResidentEmbeddingListsUsePhysicalElements) {
                                        input.embedding_offsets->end())),
                   (std::vector<size_t>{0, 2, 2}));
     });
-    VectorBuildMaterializer materializer(DataType::VECTOR_ARRAY,
-                                         DataType::VECTOR_FLOAT,
-                                         2,
-                                         false,
-                                         2,
-                                         "test_compact_vectors",
-                                         EmbeddingListParams());
-    materializer.Add(CompactEmbeddingLists());
-    std::move(materializer).Build();
+    for (const int64_t bytes : {0, 8, 16, 64}) {
+        VectorBuildMaterializer materializer(DataType::VECTOR_ARRAY,
+                                             DataType::VECTOR_FLOAT,
+                                             2,
+                                             false,
+                                             2,
+                                             "test_compact_vectors",
+                                             EmbeddingListParams(),
+                                             nullptr,
+                                             bytes);
+        materializer.Add(CompactEmbeddingLists());
+        std::move(materializer).Build();
+    }
+}
+
+TEST(MaterializerArrayTest,
+     NullableEmbeddingListsKeepLogicalRowsAcrossBatches) {
+    using Input = index::VectorBuildInput<float>;
+    for (const bool all_null : {false, true}) {
+        const auto family = std::string("test_nullable_embedding_lists_") +
+                            (all_null ? "null" : "mixed");
+        RegisterInspector<Input>(family, [all_null](const Input& input) {
+            EXPECT_EQ(input.logical_rows, 4);
+            EXPECT_EQ(input.physical_rows, all_null ? 0 : 2);
+            EXPECT_EQ(input.owned_tensor != nullptr, !all_null);
+            EXPECT_EQ(input.physical_values.size(), all_null ? 0 : 4);
+            ASSERT_TRUE(input.embedding_offsets.has_value());
+            const std::vector<size_t> offsets(input.embedding_offsets->begin(),
+                                              input.embedding_offsets->end());
+            const auto expected = all_null ? std::vector<size_t>{0}
+                                           : std::vector<size_t>{0, 0, 2};
+            EXPECT_EQ(offsets, expected);
+            for (size_t row = 0; row < 4; ++row) {
+                EXPECT_EQ(input.parent_validity[row],
+                          !all_null && (row == 1 || row == 2));
+            }
+            if (!all_null) {
+                EXPECT_EQ((std::vector<float>(input.physical_values.begin(),
+                                              input.physical_values.end())),
+                          (std::vector<float>{1, 2, 3, 4}));
+            }
+        });
+        for (const int64_t bytes : {0, 64}) {
+            VectorBuildMaterializer materializer(DataType::VECTOR_ARRAY,
+                                                 DataType::VECTOR_FLOAT,
+                                                 2,
+                                                 false,
+                                                 4,
+                                                 family,
+                                                 EmbeddingListParams(),
+                                                 nullptr,
+                                                 bytes);
+            const float values[] = {1, 2, 3, 4};
+            VectorArray lists[] = {
+                VectorArray(nullptr, 0, 2, DataType::VECTOR_FLOAT),
+                VectorArray(values, 2, 2, DataType::VECTOR_FLOAT)};
+            for (size_t i = 0; i < 2; ++i) {
+                auto batch = std::make_shared<FieldData<VectorArray>>(
+                    2, DataType::VECTOR_FLOAT, true);
+                const uint8_t validity = all_null ? 0 : (i == 0 ? 2 : 1);
+                batch->FillFieldData(lists + i, &validity, 2, 0);
+                materializer.Add(batch);
+            }
+            std::move(materializer).Build();
+        }
+    }
 }
 
 TEST(MaterializerArrayTest, DiskEmbeddingListsUsePhysicalElements) {
     using Input = index::PreparedVectorBuildFiles<float>;
     RegisterInspector<Input>(
-        "test_compact_disk_vectors", [](const Input& input) {
+        "test_compact_disk_vectors",
+        [](const Input& input) {
             std::ifstream raw(input.raw_path, std::ios::binary);
             uint32_t header[2]{};
             raw.read(reinterpret_cast<char*>(header), sizeof(header));
             EXPECT_EQ(header[0], 2);
             EXPECT_EQ(header[1], 2);
             float values[4]{};
-            raw.read(reinterpret_cast<char*>(values), sizeof(values));
-            ASSERT_TRUE(raw.good());
+            if (input.dataset) {
+                EXPECT_FALSE(input.raw_file_complete);
+                auto tensor = input.dataset->TakeBuildTensor();
+                ASSERT_NE(tensor, nullptr);
+                std::memcpy(values, tensor.get(), sizeof(values));
+            } else {
+                EXPECT_TRUE(input.raw_file_complete);
+                raw.read(reinterpret_cast<char*>(values), sizeof(values));
+                ASSERT_TRUE(raw.good());
+            }
             EXPECT_EQ((std::vector<float>(values, values + 4)),
                       (std::vector<float>{1, 2, 3, 4}));
             EXPECT_EQ(raw.peek(), std::char_traits<char>::eof());
@@ -312,19 +391,24 @@ TEST(MaterializerArrayTest, DiskEmbeddingListsUsePhysicalElements) {
             ASSERT_TRUE(offsets.good());
             EXPECT_EQ((std::vector<size_t>(values_offsets, values_offsets + 3)),
                       (std::vector<size_t>{0, 2, 2}));
-        });
-    VectorDiskBuildMaterializer materializer("/tmp",
-                                             DataType::VECTOR_ARRAY,
-                                             DataType::VECTOR_FLOAT,
-                                             2,
-                                             false,
-                                             false,
-                                             2,
-                                             "test_compact_disk_vectors",
-                                             EmbeddingListParams());
-    materializer.Add(CompactEmbeddingLists());
-    materializer.FinishPrimary();
-    std::move(materializer).Build();
+        },
+        true);
+    for (const int64_t bytes : {0, 8, 16, 64}) {
+        VectorDiskBuildMaterializer materializer("/tmp",
+                                                 DataType::VECTOR_ARRAY,
+                                                 DataType::VECTOR_FLOAT,
+                                                 2,
+                                                 false,
+                                                 false,
+                                                 2,
+                                                 "test_compact_disk_vectors",
+                                                 EmbeddingListParams(),
+                                                 nullptr,
+                                                 bytes);
+        materializer.Add(CompactEmbeddingLists());
+        materializer.FinishPrimary();
+        std::move(materializer).Build();
+    }
 }
 
 // An element-level metric turns VECTOR_ARRAY into ordinary input in the

@@ -133,6 +133,8 @@ message BuildIndexInfo {
   string external_source = 33;
   string external_spec = 34;
   StructTextIndexSource struct_text_source = 35;
+  // Initial capacity for nullable dense or vector-array input, not a memory limit.
+  int64 segment_size = 37;
 }
 
 message StoragePluginContext {

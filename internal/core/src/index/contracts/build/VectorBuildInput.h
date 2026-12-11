@@ -32,6 +32,8 @@
 
 namespace milvus::index {
 
+using OwnedVectorTensor = knowhere::DataSet::TensorPtr;
+
 // One optional-field category in physical vector coordinates. Category values
 // are deliberately absent: the engine only consumes the grouping of physical
 // row ids produced by the materializer.
@@ -87,10 +89,10 @@ struct VectorBuildInput {
     std::optional<std::span<const size_t>> embedding_offsets;
     std::span<const VectorScalarFieldGroups> scalar_fields;
     milvus::OpContext* op_context{nullptr};
-    knowhere::DataSet::TensorPtr owned_tensor{};
+    OwnedVectorTensor owned_tensor{};
 
     // Transferring ownership also invalidates the view into the allocation.
-    knowhere::DataSet::TensorPtr
+    OwnedVectorTensor
     TakeOwnedTensor() && {
         if (owned_tensor) {
             physical_values = {};
@@ -125,6 +127,8 @@ struct PreparedVectorBuildFiles {
     milvus::OpContext* op_context{nullptr};
     // A resident tensor replaces only the raw-file payload. Sidecar files and
     // the raw header keep the same row, dimension and optional-field contract.
+    // Build may consume an owned tensor, but never attaches its temporary
+    // validity or other borrowed metadata to this caller-owned DataSet.
     knowhere::DataSetPtr dataset;
     bool raw_file_complete{true};
 };

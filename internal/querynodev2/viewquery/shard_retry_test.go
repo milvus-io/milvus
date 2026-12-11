@@ -5,6 +5,7 @@ package viewquery
 import (
 	"context"
 	"net"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -106,6 +107,9 @@ func testScheduledShardRetry(t *testing.T, scheduler SegmentTaskExecutor, handle
 	ids := make(chan int64, 4)
 	business := merr.SegcoreError(2042, "invalid ef")
 	scan := mockey.Mock(segments.SearchSelectedSegments).Origin(&origin).To(func(ctx context.Context, req *segments.SearchRequest, selected []segments.Segment) ([]*segments.SearchResult, error) {
+		// Mockey calls through reflection, which can grow the caller stack.
+		// Own the selection across blocking and Origin calls.
+		selected = slices.Clone(selected)
 		id := selected[0].ID()
 		ids <- id
 		switch plans.calls.Load() {

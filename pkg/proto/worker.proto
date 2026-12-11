@@ -117,6 +117,8 @@ message CreateJobRequest {
   // Path format version for index files on object storage.
   // See milvus.proto.index.IndexStorePathVersion for value semantics.
   index.IndexStorePathVersion index_store_path_version = 36;
+  // Uncompressed segment size; zero for requests from older coordinators.
+  int64 segment_size = 38;
 }
 
 message QueryJobsRequest {

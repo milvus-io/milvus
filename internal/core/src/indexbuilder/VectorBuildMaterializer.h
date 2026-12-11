@@ -39,6 +39,26 @@ namespace milvus::indexbuilder {
 using VectorScalarInfo =
     std::unordered_map<int64_t, std::vector<std::vector<uint32_t>>>;
 
+// A contiguous dense build tensor. Capacity is an allocation hint, not a task
+// memory limit. Compact before transfer so the engine retains only valid data.
+class VectorBuildBuffer {
+ public:
+    uint8_t*
+    Reserve(size_t capacity, size_t used = 0);
+
+    uint8_t*
+    Data() const {
+        return data_.get();
+    }
+
+    index::OwnedVectorTensor
+    Take(size_t used);
+
+ private:
+    index::OwnedVectorTensor data_;
+    size_t capacity_{0};
+};
+
 class VectorPrimaryLayout {
  public:
     struct Row {
@@ -145,7 +165,8 @@ class VectorBuildMaterializer final : public BuildInputMaterializer {
                             int64_t expected_rows,
                             const index::IndexFamily& family,
                             const index::BuildParams& params,
-                            milvus::OpContext* op_context = nullptr);
+                            milvus::OpContext* op_context = nullptr,
+                            int64_t segment_size = 0);
     ~VectorBuildMaterializer() override;
 
     VectorBuildMaterializer(VectorBuildMaterializer&&) noexcept;
@@ -235,6 +256,7 @@ class VectorBuildMaterializer final : public BuildInputMaterializer {
     int64_t dim_{0};
     int64_t observed_dim_{0};
     int64_t expected_rows_{0};
+    int64_t segment_size_{0};
     index::BuilderInputSpec spec_;
     VectorPrimaryLayout layout_;
     // VECTOR_ARRAY only: offsets for an embedding-list build; otherwise the
@@ -250,7 +272,7 @@ class VectorBuildMaterializer final : public BuildInputMaterializer {
     bool consumed_{false};
     State state_;
     milvus::OpContext* op_context_{nullptr};
-    knowhere::DataSet::TensorPtr input_;
+    VectorBuildBuffer input_;
 };
 
 }  // namespace milvus::indexbuilder
