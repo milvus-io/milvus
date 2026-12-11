@@ -71,7 +71,11 @@ func TestIsEligiblePlainANNSegmentIteratorRequest(t *testing.T) {
 
 	multiQuery := baseReq()
 	multiQuery.Nq = 2
-	assert.False(t, isEligiblePlainANNSegmentIteratorRequest(qnview.QNSearchSegmentTask{Request: multiQuery}))
+	assert.True(t, isEligiblePlainANNSegmentIteratorRequest(qnview.QNSearchSegmentTask{Request: multiQuery}))
+
+	zeroQuery := baseReq()
+	zeroQuery.Nq = 0
+	assert.False(t, isEligiblePlainANNSegmentIteratorRequest(qnview.QNSearchSegmentTask{Request: zeroQuery}))
 
 	offsetReq := baseReq()
 	offsetReq.Offset = 5

@@ -129,10 +129,12 @@ func OpenSearchSegmentIterator(
 	return &SearchSegmentIterator{ptr: (C.CSearchSegmentIterator)(ptr)}, nil
 }
 
-// Next pulls the next ordered batch of hits from the native iterator, returning
-// io.EOF once drained. future.Release waits for the C++ worker even when ctx is
-// canceled, so no native code accesses ptr after Next returns.
-func (it *SearchSegmentIterator) Next(ctx context.Context) (*SearchSegmentIteratorChunk, error) {
+// Next pulls the next ordered batch of hits for the current query from the
+// native iterator, returning io.EOF once all queries are drained. Queries with
+// index < minQueryIndex are skipped without triggering follow-up vector_search
+// pulls. future.Release waits for the C++ worker even when ctx is canceled, so
+// no native code accesses ptr after Next returns.
+func (it *SearchSegmentIterator) Next(ctx context.Context, minQueryIndex int64) (*SearchSegmentIteratorChunk, error) {
 	if it == nil || it.ptr == nil {
 		return nil, context.Canceled
 	}
@@ -144,6 +146,7 @@ func (it *SearchSegmentIterator) Next(ctx context.Context) (*SearchSegmentIterat
 			return (cgo.CFuturePtr)(C.AsyncNextSearchSegmentIterator(
 				traceCtx.ctx,
 				it.ptr,
+				C.int64_t(minQueryIndex),
 			))
 		},
 		cgo.WithName("next_search_segment_iterator"),

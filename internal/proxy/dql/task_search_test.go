@@ -354,6 +354,44 @@ func TestConsumeSearchResultStreamSortsRescuedHits(t *testing.T) {
 		out := sortFinalSearchResultIfNeeded(in, true)
 		require.Same(t, in, out)
 	})
+
+	t.Run("multi-query sorts each query slice independently", func(t *testing.T) {
+		c1 := &internalpb.SearchResults{
+			Status:     merr.Success(),
+			MetricType: metric.L2,
+			ResultData: &schemapb.SearchResultData{
+				NumQueries: 2,
+				TopK:       3,
+				Topks:      []int64{3, 1},
+				Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{
+					IntId: &schemapb.LongArray{Data: []int64{1, 2, 3, 20}},
+				}},
+				Scores: []float32{-0.1, -0.2, -0.3, -0.5},
+			},
+		}
+		c2 := &internalpb.SearchResults{
+			Status:     merr.Success(),
+			MetricType: metric.L2,
+			ResultData: &schemapb.SearchResultData{
+				NumQueries: 2,
+				TopK:       3,
+				Topks:      []int64{0, 2},
+				Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{
+					IntId: &schemapb.LongArray{Data: []int64{10, 30}},
+				}},
+				Scores: []float32{-0.25, -0.6},
+			},
+		}
+		stream := &searchTaskReduceStream{chunks: []*internalpb.SearchResults{c1, c2}}
+		request := &internalpb.SearchRequest{Nq: 2, Topk: 3}
+		res, _, err := (&SearchTask{}).consumeSearchResultStream(
+			stream, request, newSearchScoreInfo(metric.L2, false), func(*internalpb.SearchResults) {})
+		require.NoError(t, err)
+		data := res.GetResults()
+		require.Equal(t, []int64{3, 3}, data.GetTopks())
+		require.Equal(t, []int64{1, 2, 3, 10, 20, 30}, data.GetIds().GetIntId().GetData())
+		require.Equal(t, []float32{0.1, 0.2, 0.3, 0.25, 0.5, 0.6}, data.GetScores())
+	})
 }
 
 func TestSearchTaskFillResultSkipsTopksInsufficientForSearchAggregation(t *testing.T) {

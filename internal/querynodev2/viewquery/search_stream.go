@@ -19,6 +19,7 @@ package viewquery
 import (
 	"context"
 	"io"
+	"sync/atomic"
 
 	"github.com/cockroachdb/errors"
 	"golang.org/x/sync/errgroup"
@@ -40,6 +41,23 @@ type searchSegmentIteratorOpener interface {
 	OpenSearchSegmentIterator(ctx context.Context, req *segcore.SearchRequest, fullTopK int64, batchSize int64, scaleFactor float64) (*segcore.SearchSegmentIterator, func(), error)
 }
 
+type searchSegmentIteratorStream struct {
+	*reduce.SegmentIterator[*internalpb.SearchResults]
+	minQueryIdx *atomic.Int64
+}
+
+func (s *searchSegmentIteratorStream) SkipToQuery(queryIndex int64) {
+	for {
+		cur := s.minQueryIdx.Load()
+		if queryIndex <= cur {
+			return
+		}
+		if s.minQueryIdx.CompareAndSwap(cur, queryIndex) {
+			return
+		}
+	}
+}
+
 func parseEligiblePlainANNSegmentIteratorPlanTopK(task qnview.QNSearchSegmentTask) (int64, bool) {
 	if task.Options.GetFilterOnly() {
 		return 0, false
@@ -48,7 +66,7 @@ func parseEligiblePlainANNSegmentIteratorPlanTopK(task qnview.QNSearchSegmentTas
 	if req == nil || req.GetIsAdvanced() || len(req.GetSubReqs()) > 0 {
 		return 0, false
 	}
-	if req.GetNq() != 1 || req.GetTopk() <= 0 || req.GetOffset() > 0 || len(req.GetPlaceholderGroup()) == 0 {
+	if req.GetNq() <= 0 || req.GetTopk() <= 0 || req.GetOffset() > 0 || len(req.GetPlaceholderGroup()) == 0 {
 		return 0, false
 	}
 	if req.GetGroupByFieldId() > 0 || len(req.GetGroupByFieldIds()) > 0 {
@@ -198,6 +216,7 @@ func (e *DirectSegmentTaskExecutor) OpenSearchStream(
 
 	children := make([]searchreducestream.ReduceStream, len(selected))
 	reqID := req.GetBase().GetMsgID()
+	nq := req.GetNq()
 	serverID := e.serverID
 	for i := range selected {
 		segIdx := i
@@ -207,53 +226,57 @@ func (e *DirectSegmentTaskExecutor) OpenSearchStream(
 		segID := handle.ID()
 		vchannel := handle.Segment().VChannel()
 		relatedDataSize := segments.GetSegmentRelatedDataSize(seg)
+		minQueryIdx := &atomic.Int64{}
 
-		children[i] = reduce.NewSegmentIterator(
-			ctx,
-			func(pullCtx context.Context) (*internalpb.SearchResults, error) {
-				chunk, nextErr := leaf.iter.Next(pullCtx)
-				if nextErr != nil {
-					if errors.Is(nextErr, io.EOF) {
-						return nil, io.EOF
+		children[i] = &searchSegmentIteratorStream{
+			SegmentIterator: reduce.NewSegmentIterator(
+				ctx,
+				func(pullCtx context.Context) (*internalpb.SearchResults, error) {
+					chunk, nextErr := leaf.iter.Next(pullCtx, minQueryIdx.Load())
+					if nextErr != nil {
+						if errors.Is(nextErr, io.EOF) {
+							return nil, io.EOF
+						}
+						return nil, nextErr
 					}
-					return nil, nextErr
-				}
-				res := &internalpb.SearchResults{
-					Status:             merr.Success(),
-					Base:               &commonpb.MsgBase{SourceID: serverID},
-					ReqID:              reqID,
-					MetricType:         metricType,
-					NumQueries:         1,
-					TopK:               fullTopK,
-					ResultData:         chunk.ResultData,
-					ScannedRemoteBytes: chunk.ScannedRemoteBytes,
-					ScannedTotalBytes:  chunk.ScannedTotalBytes,
-					FeatureBits:        segments.ColdReadFeatureBit(chunk.ScannedRemoteBytes),
-				}
-				if chunk.IsFirstChunk {
-					res.SealedSegmentIDsSearched = []int64{segID}
-					if segIdx == 0 && vchannel != "" {
-						res.ChannelIDsSearched = []string{vchannel}
+					res := &internalpb.SearchResults{
+						Status:             merr.Success(),
+						Base:               &commonpb.MsgBase{SourceID: serverID},
+						ReqID:              reqID,
+						MetricType:         metricType,
+						NumQueries:         nq,
+						TopK:               fullTopK,
+						ResultData:         chunk.ResultData,
+						ScannedRemoteBytes: chunk.ScannedRemoteBytes,
+						ScannedTotalBytes:  chunk.ScannedTotalBytes,
+						FeatureBits:        segments.ColdReadFeatureBit(chunk.ScannedRemoteBytes),
 					}
-					res.CostAggregation = &internalpb.CostAggregation{
-						TotalRelatedDataSize: relatedDataSize,
+					if chunk.IsFirstChunk {
+						res.SealedSegmentIDsSearched = []int64{segID}
+						if segIdx == 0 && vchannel != "" {
+							res.ChannelIDsSearched = []string{vchannel}
+						}
+						res.CostAggregation = &internalpb.CostAggregation{
+							TotalRelatedDataSize: relatedDataSize,
+						}
 					}
-				}
-				return res, nil
-			},
-			func() error {
-				closeErr := leaf.iter.Close()
-				if leaf.unpin != nil {
-					leaf.unpin()
-				}
-				return closeErr
-			},
-			handle.Release,
-		)
+					return res, nil
+				},
+				func() error {
+					closeErr := leaf.iter.Close()
+					if leaf.unpin != nil {
+						leaf.unpin()
+					}
+					return closeErr
+				},
+				handle.Release,
+			),
+			minQueryIdx: minQueryIdx,
+		}
 	}
 
 	reduceReq := &internalpb.SearchRequest{
-		Nq:         1,
+		Nq:         nq,
 		Topk:       fullTopK,
 		MetricType: metricType,
 	}

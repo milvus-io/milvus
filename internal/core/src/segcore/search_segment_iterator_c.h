@@ -43,13 +43,13 @@ typedef struct CSearchSegmentIteratorChunk {
 
 // Asynchronously opens a sealed plain ANN search iterator on one segment,
 // backed by progressive plain vector_search pulls starting at batch_size and
-// scaling by scale_factor up to full_topk. Caller must keep c_segment alive
-// (via segment handle / ReadState) until DeleteSearchSegmentIterator completes.
-// c_plan and c_placeholder_group are copied/cloned during open and may be
-// deleted once this future finishes.
+// scaling by scale_factor up to full_topk (supporting nq >= 1). Caller must
+// keep c_segment alive (via segment handle / ReadState) until
+// DeleteSearchSegmentIterator completes. c_plan and c_placeholder_group are
+// copied/cloned during open and may be deleted once this future finishes.
 // Fails with ErrorCode::Unsupported when the segment or plan shape is not
-// eligible (e.g., growing, nq != 1, group-by, range, iterator v2,
-// element-level, sparse, or vector array).
+// eligible (e.g., growing, group-by, range, iterator v2, element-level,
+// sparse, or vector array).
 CFuture*  // Future<CSearchSegmentIterator>
 AsyncOpenSearchSegmentIterator(CTraceContext c_trace,
                                CSegmentInterface c_segment,
@@ -64,13 +64,17 @@ AsyncOpenSearchSegmentIterator(CTraceContext c_trace,
                                int64_t batch_size,
                                double scale_factor);
 
-// Asynchronously pulls up to batch_size (passed at open) ordered hits from the
-// segment iterator, acquiring a SegmentReadLease only for the duration of this
-// pull. Calls must be serialized by the caller. Returns a chunk with eof=true
-// once drained. Free the returned pointer with DeleteSearchSegmentIteratorChunk.
+// Asynchronously pulls up to batch_size (passed at open) ordered hits for the
+// current query from the segment iterator, acquiring a SegmentReadLease only
+// for the duration of this pull. Calls must be serialized by the caller.
+// Queries with index < min_query_index are skipped without triggering
+// follow-up vector_search pulls (pass 0 when not skipping). Returns a chunk
+// with eof=true once all queries are drained. Free the returned pointer with
+// DeleteSearchSegmentIteratorChunk.
 CFuture*  // Future<CSearchSegmentIteratorChunk>
 AsyncNextSearchSegmentIterator(CTraceContext c_trace,
-                               CSearchSegmentIterator c_iter);
+                               CSearchSegmentIterator c_iter,
+                               int64_t min_query_index);
 
 void
 DeleteSearchSegmentIteratorChunk(CSearchSegmentIteratorChunk* chunk);

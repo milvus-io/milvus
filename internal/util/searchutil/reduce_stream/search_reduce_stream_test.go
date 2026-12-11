@@ -1368,3 +1368,137 @@ func newSearchChunk(nq, topK int64, hitsByQuery ...[]testHit) *internalpb.Search
 		},
 	}
 }
+
+type mockMultiQuerySegmentStream struct {
+	mu         sync.Mutex
+	nq         int64
+	topK       int64
+	curQ       int64
+	minQ       int64
+	queryPulls []int // number of Recv pulls executed for each query
+	pull1ByQ   [][]testHit
+	pull2ByQ   [][]testHit
+	skippedTo  []int64
+}
+
+func (m *mockMultiQuerySegmentStream) SkipToQuery(queryIndex int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if queryIndex > m.minQ {
+		m.minQ = queryIndex
+		m.skippedTo = append(m.skippedTo, queryIndex)
+	}
+}
+
+func (m *mockMultiQuerySegmentStream) Recv() (*internalpb.SearchResults, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.curQ < m.minQ {
+		m.curQ = m.minQ
+	}
+	for m.curQ < m.nq {
+		q := m.curQ
+		pulls := m.queryPulls[q]
+		var hits []testHit
+		if pulls == 0 {
+			hits = m.pull1ByQ[q]
+		} else if pulls == 1 {
+			hits = m.pull2ByQ[q]
+		} else {
+			m.curQ++
+			continue
+		}
+		m.queryPulls[q]++
+		if len(hits) == 0 {
+			m.curQ++
+			continue
+		}
+		hitsByQ := make([][]testHit, m.nq)
+		hitsByQ[q] = hits
+		return newSearchChunk(m.nq, m.topK, hitsByQ...), nil
+	}
+	return nil, io.EOF
+}
+
+func (m *mockMultiQuerySegmentStream) Close() error { return nil }
+
+func (m *mockMultiQuerySegmentStream) Interrupt() (*internalpb.SearchResults, error) {
+	return nil, errors.New("not implemented")
+}
+
+func TestOrderedReduceStreamMultiQuerySkipsSatisfiedQueries(t *testing.T) {
+	const (
+		nq   = int64(3)
+		topK = int64(4)
+	)
+	// q0: uniform across 3 children (Pull 1 yields 6 hits >= 4 -> zero Pull 2s).
+	// q1: skewed on child 0 (child 0 holds all top-4 -> only child 0 runs Pull 2).
+	// q2: uniform across 3 children (caller stops at topK=4 -> zero Pull 2s).
+	c0 := &mockMultiQuerySegmentStream{
+		nq: nq, topK: topK, queryPulls: make([]int, nq),
+		pull1ByQ: [][]testHit{
+			{{1, 0.90}, {2, 0.70}},
+			{{11, 0.99}, {12, 0.98}},
+			{{21, 0.85}, {22, 0.65}},
+		},
+		pull2ByQ: [][]testHit{
+			{{101, 0.50}, {102, 0.40}},
+			{{13, 0.97}, {14, 0.96}},
+			{{121, 0.30}, {122, 0.20}},
+		},
+	}
+	c1 := &mockMultiQuerySegmentStream{
+		nq: nq, topK: topK, queryPulls: make([]int, nq),
+		pull1ByQ: [][]testHit{
+			{{3, 0.85}, {4, 0.60}},
+			{{15, 0.50}, {16, 0.40}},
+			{{23, 0.95}, {24, 0.75}},
+		},
+		pull2ByQ: [][]testHit{
+			{{103, 0.30}, {104, 0.20}},
+			{{115, 0.30}, {116, 0.20}},
+			{{123, 0.15}, {124, 0.10}},
+		},
+	}
+	c2 := &mockMultiQuerySegmentStream{
+		nq: nq, topK: topK, queryPulls: make([]int, nq),
+		pull1ByQ: [][]testHit{
+			{{5, 0.80}, {6, 0.55}},
+			{{17, 0.45}, {18, 0.35}},
+			{{25, 0.90}, {26, 0.70}},
+		},
+		pull2ByQ: [][]testHit{
+			{{105, 0.10}, {106, 0.05}},
+			{{117, 0.10}, {118, 0.05}},
+			{{125, 0.05}, {126, 0.01}},
+		},
+	}
+
+	stream, err := NewShardReduceStream(
+		&internalpb.SearchRequest{Nq: nq, Topk: topK, MetricType: "IP"},
+		[]ReduceStream{c0, c1, c2},
+		1024*1024,
+	)
+	require.NoError(t, err)
+	defer stream.Close()
+
+	// Large chunkBytes packs all 3 queries into one output chunk before caller stops.
+	chunk := recvChunk(t, stream)
+	assertSearchChunk(
+		t,
+		chunk,
+		[]int64{1, 3, 5, 2, 11, 12, 13, 14, 23, 25, 21, 24},
+		[]float32{0.90, 0.85, 0.80, 0.70, 0.99, 0.98, 0.97, 0.96, 0.95, 0.90, 0.85, 0.75},
+		[]int64{4, 4, 4},
+	)
+
+	// q0: 1 pull each (no Pull 2 on any child).
+	// q1: 2 pulls on skewed child 0, 1 pull each on children 1 & 2 (SkipToQuery(2) avoided Pull 2!).
+	// q2: 1 pull each (caller stopped at topK=4).
+	require.Equal(t, []int{1, 2, 1}, c0.queryPulls)
+	require.Equal(t, []int{1, 1, 1}, c1.queryPulls)
+	require.Equal(t, []int{1, 1, 1}, c2.queryPulls)
+	require.Equal(t, []int64{1, 2}, c0.skippedTo)
+	require.Equal(t, []int64{1, 2}, c1.skippedTo)
+	require.Equal(t, []int64{1, 2}, c2.skippedTo)
+}

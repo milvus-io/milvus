@@ -321,11 +321,16 @@ type searchGroup struct {
 	skipped bool
 }
 
+type querySkipper interface {
+	SkipToQuery(queryIndex int64)
+}
+
 // OrderedReduceStream merges ANN Search child Chunks by score, with optional group limits.
 type OrderedReduceStream struct {
-	recvMu       sync.Mutex                                      // Serializes Recv and cleanup after cancellation.
-	childStreams *reduce.ChildStreams[*internalpb.SearchResults] // Receives and closes child streams.
-	childBuffers []orderedChildBuffer                            // Holds each child's current Chunk and Unit cursor.
+	recvMu        sync.Mutex                                      // Serializes Recv and cleanup after cancellation.
+	childStreams  *reduce.ChildStreams[*internalpb.SearchResults] // Receives and closes child streams.
+	childBuffers  []orderedChildBuffer                            // Holds each child's current Chunk and Unit cursor.
+	querySkippers []querySkipper                                  // Optional local children notified when advancing past a satisfied query.
 
 	nq                 int64                     // Number of query vectors in the request.
 	topK               int64                     // Requested candidate window, or group count for Search Group By.
@@ -367,15 +372,20 @@ func NewReduceStream(request *internalpb.SearchRequest, childStreams []ReduceStr
 	if chunkBytes <= 0 {
 		return nil, merr.WrapErrServiceInternalMsg("NewReduceStream requires positive Chunk bytes, got %d", chunkBytes)
 	}
+	var querySkippers []querySkipper
 	for i, childStream := range childStreams {
 		if childStream == nil {
 			return nil, merr.WrapErrServiceInternalMsg("NewReduceStream child stream %d is nil", i)
+		}
+		if skipper, ok := childStream.(querySkipper); ok {
+			querySkippers = append(querySkippers, skipper)
 		}
 	}
 
 	stream := &OrderedReduceStream{
 		childStreams:    reduce.NewChildStreams[*internalpb.SearchResults](childStreams),
 		childBuffers:    make([]orderedChildBuffer, len(childStreams)),
+		querySkippers:   querySkippers,
 		nq:              request.GetNq(),
 		topK:            request.GetTopk(),
 		chunkBytes:      chunkBytes,
@@ -735,6 +745,11 @@ func (s *OrderedReduceStream) produceNextUnit(readyBuffers []*orderedChildBuffer
 			group.count++
 		}
 		s.emittedPerQuery[s.currentQuery]++
+		if !s.preserveCandidates && s.currentQuery < s.nq-1 && s.emittedPerQuery[s.currentQuery] >= hitLimit {
+			for _, skipper := range s.querySkippers {
+				skipper.SkipToQuery(s.currentQuery + 1)
+			}
+		}
 		// Yield the last vector's window before fetching more input. Only the caller ends the pull.
 		chunkReady := !s.preserveCandidates && s.currentQuery == s.nq-1 && s.emittedPerQuery[s.currentQuery] == hitLimit
 		return &oneReduceResult, chunkReady, nil
