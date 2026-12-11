@@ -21,7 +21,6 @@ counter	proxy	search_iterator=v1
 counter	proxy	search_iterator=v2
 counter	proxy	range_search
 counter	proxy	primary_key_search
-counter	proxy	namespace
 counter	proxy	not_return_all_meta
 counter	proxy	deprecated_travel_timestamp
 counter	proxy	group_size
@@ -166,7 +165,6 @@ counter	proxy	scalar_index_type=Trie
 counter	proxy	scalar_index_type=INVERTED
 counter	proxy	scalar_index_type=RTREE
 counter	proxy	scalar_index_type=NGRAM
-counter	proxy	scalar_index_type=json_flat
 counter	proxy	scalar_index_type=FMINDEX
 counter	proxy	filter_index_declined
 counter	proxy	expr_cache_hit

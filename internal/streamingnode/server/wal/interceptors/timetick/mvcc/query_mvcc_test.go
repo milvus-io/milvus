@@ -4,6 +4,7 @@ import (
 	"context"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -18,10 +19,24 @@ func createQueryTestMessage(t *testing.T, tt uint64, vc string, typ message.Mess
 		properties["_np"] = ""
 	}
 	msg := message.NewMutableMessageBeforeAppend(nil, properties).WithTimeTick(tt)
+	if typ == message.MessageTypeUpsert {
+		msg = message.NewUpsertMessageBuilderV2().WithVChannel(vc).WithHeader(&message.UpsertMessageHeader{DeleteRows: 1}).WithBody(&message.UpsertMessageBody{}).MustBuildMutable().WithTimeTick(tt)
+	}
 	if txn {
 		msg = msg.WithTxnContext(message.TxnContext{})
 	}
 	return msg
+}
+
+func TestUpsertPublishesGrowingAndTransformTogether(t *testing.T) {
+	cm := NewQueryMVCCManager(10)
+	cm.ApplyRecoveryBarrier("v", 10)
+	upsert := createQueryTestMessage(t, 20, "v", message.MessageTypeUpsert, false, true)
+	cm.ObserveAppend(upsert)
+	publishQueryTestPrefix(t, cm, 20, upsert)
+	actual, ready := cm.Snapshot("v", 20)
+	require.True(t, ready)
+	require.Equal(t, QueryVChannelMVCC{20, 20}, actual)
 }
 
 func publishQueryTestPrefix(t *testing.T, cm *QueryMVCCManager, through uint64, msgs ...message.MutableMessage) {
@@ -314,4 +329,46 @@ func TestQueryMVCCRetainedACKsDoNotRegressPublishedBarrier(t *testing.T) {
 	got, ready = cm.Snapshot("v", 80)
 	require.True(t, ready)
 	require.Zero(t, got)
+}
+
+func TestPureUpsertPublishesOnlyGrowing(t *testing.T) {
+	cm := NewQueryMVCCManager(10)
+	cm.ApplyRecoveryBarrier("v", 10)
+	msg := message.NewUpsertMessageBuilderV2().WithVChannel("v").WithHeader(&message.UpsertMessageHeader{}).WithBody(&message.UpsertMessageBody{}).MustBuildMutable().WithTimeTick(20)
+	cm.ObserveAppend(msg)
+	require.EqualValues(t, 20, cm.Minimum("v", true))
+	publishQueryTestPrefix(t, cm, 20, msg)
+	actual, ready := cm.Snapshot("v", 20)
+	require.True(t, ready)
+	require.Equal(t, QueryVChannelMVCC{20, 10}, actual)
+}
+
+func TestWaitSnapshotTargetedPublication(t *testing.T) {
+	cm := NewQueryMVCCManager(5)
+	cm.ApplyRecoveryBarrier("v", 5)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	const readers = 128
+	near, far := make(chan error, readers), make(chan error, readers)
+	func() {
+		cm.mu.Lock()
+		defer cm.mu.Unlock()
+		for range readers {
+			go func() { _, err := cm.WaitSnapshot(ctx, "v", 20); near <- err }()
+			go func() { _, err := cm.WaitSnapshot(ctx, "v", 40); far <- err }()
+		}
+		require.Eventually(t, func() bool { return cm.throughNotifier.WaiterCount() == 2*readers }, time.Second, time.Millisecond)
+	}()
+	for tick := uint64(6); tick <= 20; tick++ {
+		cm.Publish(nil, tick, []string{"v"})
+	}
+	for range readers {
+		require.NoError(t, <-near)
+	}
+	require.EqualValues(t, readers, cm.throughNotifier.WaiterCount())
+	cm.ApplyRecoveryBarrier("v", 40)
+	for range readers {
+		require.NoError(t, <-far)
+	}
+	require.Zero(t, cm.throughNotifier.WaiterCount())
 }

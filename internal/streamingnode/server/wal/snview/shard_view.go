@@ -5,6 +5,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cockroachdb/errors"
+
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	qvobserve "github.com/milvus-io/milvus/internal/views/qviews/observe"
@@ -12,6 +14,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/worknode/handler"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/stage"
 )
 
 // snShardView manages all query view state machines for a single shard on a StreamingNode.
@@ -46,8 +49,8 @@ type snShardView struct {
 
 // snViewEntry pairs an ApplyView (carrying the OnReport callback) with its state machine.
 type snViewEntry struct {
-	leaseDisabled bool // Explicit Down control permanently closes this View's lease.
-	advertisedUp  bool
+	leaseDisabled bool                     // Explicit Down control permanently closes this View's lease.
+	servingView   *viewpb.QueryViewOfShard // Published Up snapshot shared by lease admission and replica discovery.
 	preparing     bool
 	handler.ApplyView
 	sm             *snQueryViewStateMachine
@@ -107,17 +110,16 @@ func (s *snShardView) startRecoveryVersions(versions []qviews.QueryViewVersion) 
 	for _, version := range versions {
 		key := qviews.QueryViewKey{ShardID: s.shardID, QueryViewVersion: version}
 		entry := s.views[version]
-		v := version // capture loop variable
 		qvobserve.Observe(s.ctx, qvobserve.StreamingNodeRecoverAcquireResourceEvent{View: key})
 		s.resMgr.Acquire(AcquireResource{
 			Key:            key,
 			Meta:           entry.sm.Meta(),
 			PartitionStats: entry.sm.SNView().GetPartitionStats(),
 			OnReady: func() {
-				s.notifyRecoveringDone(v)
+				s.notifyRecoveringDone(version, entry)
 			},
 			OnUnrecoverable: func() {
-				s.notifyUnrecoverable(v)
+				s.notifyUnrecoverable(version, entry)
 			},
 		})
 	}
@@ -157,8 +159,10 @@ func (s *snShardView) CloseForHandoff() {
 	s.notifyRecoveryChangedLocked()
 	s.detached = true
 	releases := make([]<-chan struct{}, 0, len(s.views))
+	canceled := make([]qviews.QueryViewKey, 0, len(s.views))
 	for version, entry := range s.views {
 		entry.cancelPendingDown()
+		canceled = append(canceled, entry.View.QueryViewKey())
 		releases = append(releases, s.startReleaseLocked(version, entry))
 	}
 	s.views = make(map[qviews.QueryViewVersion]*snViewEntry)
@@ -167,6 +171,9 @@ func (s *snShardView) CloseForHandoff() {
 	}
 	s.mu.Unlock()
 
+	for _, key := range canceled {
+		qvobserve.CancelView("streamingNode", key)
+	}
 	for _, releaseDone := range releases {
 		<-releaseDone
 	}
@@ -179,33 +186,17 @@ func (s *snShardView) applyOneLocked(av *handler.ApplyView) {
 	entry, exists := s.views[key.QueryViewVersion]
 	pushedState := av.View.State()
 
+	if exists && pushedState == qviews.QueryViewStatePreparing &&
+		entry.sm.State() == qviews.QueryViewStateUnrecoverable && s.retryFailedPreparation() {
+		// The current writer still needs the version that failed on this node
+		// during its previous term.
+		s.startPreparingLocked(av, entry)
+		return
+	}
 	if !exists {
 		switch pushedState {
 		case qviews.QueryViewStatePreparing:
-			// New Preparing view: create SM and acquire resources.
-			snView := av.View.(*qviews.QueryViewAtStreamingNode)
-			pb := snView.IntoProto()
-			sm := newSNQueryViewStateMachine(pb.Meta, pb.StreamingNode, pb.QueryNode)
-			entry = &snViewEntry{ApplyView: *av, sm: sm}
-			s.views[key.QueryViewVersion] = entry
-			s.publishReplicaLocked(entry)
-			qvobserve.Observe(s.ctx, qvobserve.StreamingNodeAcquireResourceEvent{View: key})
-			// SN SM constructor generates a Preparing report.
-			s.consumeReport(entry)
-
-			// Tell ResourceManager to prepare resources. Callbacks will drive SM progress.
-			version := key.QueryViewVersion
-			s.resMgr.Acquire(AcquireResource{
-				Key:            key,
-				Meta:           sm.Meta(),
-				PartitionStats: sm.SNView().GetPartitionStats(),
-				OnReady: func() {
-					s.notifyReady(version)
-				},
-				OnUnrecoverable: func() {
-					s.notifyUnrecoverable(version)
-				},
-			})
+			s.startPreparingLocked(av, nil)
 		case qviews.QueryViewStateDown, qviews.QueryViewStateDropped:
 			// A missing teardown view means the SN has already lost its local
 			// state and resources. Report Dropped so Coord can finish cleanup
@@ -230,11 +221,11 @@ func (s *snShardView) applyOneLocked(av *handler.ApplyView) {
 	// Existing view: replace callback and deliver coord push.
 	entry.ApplyView = *av
 	entry.sm.UpdateView(av.View.IntoProto())
+	if pushedState == qviews.QueryViewStateDown && entry.servingView != nil && av.View.IntoProto().GetMeta().GetControl().GetPreemptServingLease() {
+		entry.disableServingLease()
+		s.publishReplicaLocked(entry)
+	}
 	if pushedState == qviews.QueryViewStateDown && entry.sm.State() == qviews.QueryViewStateUp {
-		if av.View.IntoProto().GetMeta().GetControl().GetPreemptServingLease() {
-			entry.disableServingLease()
-			s.publishReplicaLocked(entry)
-		}
 		entry.pendingDown = true
 		s.advancePendingDownLocked(key.QueryViewVersion, entry)
 		return
@@ -255,6 +246,36 @@ func (s *snShardView) applyOneLocked(av *handler.ApplyView) {
 	s.consumeReportPersistAndCleanup(key.QueryViewVersion, entry)
 }
 
+// A replica's resource manager owns the local retry policy across role changes.
+func (s *snShardView) retryFailedPreparation() bool {
+	manager, ok := s.resMgr.(interface{ RetryFailedPreparation() bool })
+	return ok && manager.RetryFailedPreparation()
+}
+
+func (s *snShardView) startPreparingLocked(av *handler.ApplyView, failed *snViewEntry) {
+	key := av.View.QueryViewKey()
+	pb := av.View.IntoProto()
+	sm := newSNQueryViewStateMachine(pb.Meta, pb.StreamingNode, pb.QueryNode)
+	entry := &snViewEntry{ApplyView: *av, sm: sm}
+	if failed != nil {
+		// Keep its DataVersion pinned even if a newer version is already ready.
+		entry.preparing = failed.preparing
+		s.notifyRecoveryChangedLocked()
+	}
+	s.views[key.QueryViewVersion] = entry
+	s.publishReplicaLocked(entry)
+	qvobserve.Observe(s.ctx, qvobserve.StreamingNodeAcquireResourceEvent{View: key})
+	s.consumeReport(entry)
+	s.resMgr.Acquire(AcquireResource{
+		Retry:           failed != nil,
+		Key:             key,
+		Meta:            sm.Meta(),
+		PartitionStats:  sm.SNView().GetPartitionStats(),
+		OnReady:         func() { s.notifyReady(key.QueryViewVersion, entry) },
+		OnUnrecoverable: func() { s.notifyUnrecoverable(key.QueryViewVersion, entry) },
+	})
+}
+
 func (s *snShardView) setCollectionIDLocked(collectionID int64) {
 	if collectionID == 0 {
 		return
@@ -268,12 +289,11 @@ func (s *snShardView) setCollectionIDLocked(collectionID int64) {
 
 // notifyReady is called by ResourceManager callback when resource preparation
 // completes. Drives the SM from Preparing → Ready.
-func (s *snShardView) notifyReady(version qviews.QueryViewVersion) {
+func (s *snShardView) notifyReady(version qviews.QueryViewVersion, entry *snViewEntry) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	entry, exists := s.views[version]
-	if !exists {
+	if s.views[version] != entry {
 		return
 	}
 
@@ -293,26 +313,30 @@ func (s *snShardView) notifyReady(version qviews.QueryViewVersion) {
 
 // notifyUnrecoverable is called by ResourceManager when the requested
 // resources can no longer be reconstructed at the QueryView DataVersion.
-func (s *snShardView) notifyUnrecoverable(version qviews.QueryViewVersion) {
+func (s *snShardView) notifyUnrecoverable(version qviews.QueryViewVersion, entry *snViewEntry) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	entry, exists := s.views[version]
-	if !exists {
+	if s.views[version] != entry {
 		return
 	}
 	entry.sm.OnUnrecoverable()
+	if entry.sm.State() == qviews.QueryViewStateUnrecoverable && entry.View.State() == qviews.QueryViewStatePreparing && s.retryFailedPreparation() {
+		// An asynchronous failure classified under the old writer can arrive
+		// after demotion. Continue preparing against the current intent.
+		s.startPreparingLocked(&entry.ApplyView, entry)
+		return
+	}
 	s.consumeReportPersistAndCleanup(version, entry)
 }
 
 // notifyRecoveringDone is called by ResourceManager callback when WAL catch-up
 // completes. Drives the SM from UpRecovering → Up.
-func (s *snShardView) notifyRecoveringDone(version qviews.QueryViewVersion) {
+func (s *snShardView) notifyRecoveringDone(version qviews.QueryViewVersion, entry *snViewEntry) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	entry, exists := s.views[version]
-	if !exists {
+	if s.views[version] != entry {
 		return
 	}
 
@@ -403,17 +427,26 @@ func (s *snShardView) detachIfEmptyLocked() {
 // The catalog handles save vs delete based on the view's state.
 // Caller must hold s.mu.
 func (s *snShardView) consumeAndPersist(entry *snViewEntry) bool {
-	persist := entry.sm.ConsumePersist()
+	persist := entry.sm.pendingPersist
 	if persist == nil {
 		return true
 	}
+	if s.catalog == nil {
+		entry.sm.ConsumePersist()
+		return true
+	}
 	qvobserve.Observe(s.ctx, qvobserve.StreamingNodePersistViewEvent{View: entry.View.QueryViewKey(), State: qviews.QueryViewState(persist.Meta.State)})
-	if err := s.catalog.SaveQueryViews(s.ctx, s.pchannel, []*viewpb.QueryViewOfShard{persist}); err != nil {
-		if s.ctx.Err() != nil {
+	persistTimer := snCatalogSave.Begin()
+	persistErr := s.catalog.SaveQueryViews(s.ctx, s.pchannel, []*viewpb.QueryViewOfShard{persist})
+	persistTimer.End(persistErr)
+	if err := persistErr; err != nil {
+		if s.ctx.Err() != nil || errors.Is(err, metastore.ErrRecoveryWriterFenced) {
 			return false
 		}
 		panic(merr.Wrapf(err, "persist query view %s failed", persist.GetMeta().GetVchannel()))
 	}
+	// A re-push must pass the same persistence gate before it can report or release.
+	entry.sm.ConsumePersist()
 	return true
 }
 
@@ -476,13 +509,10 @@ func (s *snShardView) tryAcquireUpViewForSchema(ctx context.Context, schema *int
 	recovering := false
 	for version, entry := range s.views {
 		s.advancePendingDownLocked(version, entry)
-		if schema != nil && entry.sm.Meta().GetSchemaVersion() != *schema {
-			continue
-		}
-		if entry.sm.IsRecovering() {
+		if entry.sm.IsRecovering() && (schema == nil || entry.sm.meta.GetSchemaVersion() == *schema) {
 			recovering = true
 		}
-		if entry.leaseDisabled || entry.sm.State() != qviews.QueryViewStateUp {
+		if entry.servingView == nil || (schema != nil && entry.servingView.Meta.GetSchemaVersion() != *schema) {
 			continue
 		}
 		if selected == nil || version.GT(selectedVersion) {
@@ -569,13 +599,15 @@ func (s *snShardView) publishReplicaLocked(entry *snViewEntry) {
 		entry.preparing = preparing
 	}
 	up := state == qviews.QueryViewStateUp && !entry.leaseDisabled
-	if entry.advertisedUp == up && !preparingChanged {
+	wasUp := entry.servingView != nil
+	if wasUp == up && !preparingChanged {
 		return
 	}
-	if entry.advertisedUp != up {
-		entry.advertisedUp = up
+	if wasUp != up {
+		entry.servingView = nil
 		version := entry.View.QueryViewKey().QueryViewVersion
 		if up {
+			entry.servingView = entry.sm.buildReport()
 			if s.maxUpVersion == nil || version.GT(*s.maxUpVersion) {
 				s.maxUpVersion = &version
 			}
@@ -583,7 +615,7 @@ func (s *snShardView) publishReplicaLocked(entry *snViewEntry) {
 			s.maxUpVersion = nil
 			// Only retirement of the advertised maximum scans retained versions.
 			for candidate, other := range s.views {
-				if other.advertisedUp && (s.maxUpVersion == nil || candidate.GT(*s.maxUpVersion)) {
+				if other.servingView != nil && (s.maxUpVersion == nil || candidate.GT(*s.maxUpVersion)) {
 					v := candidate
 					s.maxUpVersion = &v
 				}
@@ -598,3 +630,5 @@ func (s *snShardView) publishReplicaLocked(entry *snViewEntry) {
 func collectionIDForEntry(entry *snViewEntry) int64 {
 	return entry.sm.Meta().GetCollectionId()
 }
+
+var snCatalogSave = stage.New("streamingNode", "view_load", "catalog_save")

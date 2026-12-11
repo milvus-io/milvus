@@ -23,15 +23,19 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // registerRestoreSegments resumes registration from the durable Job, before
 // dispatching any copy tasks. AddSegment preserves already-registered records.
 func (c *Checker) registerRestoreSegments(job CopySegmentJob) error {
-	snapshot, err := loadCopySnapshot(c.Ctx, job, c.SnapshotSource)
+	snapshot, err := loadCopySnapshot(c.Ctx, job, c.SnapshotSource, c.Meta.ReadManifestIndexesWithIO)
 	if err != nil {
 		return err
 	}
@@ -49,7 +53,16 @@ func (c *Checker) registerRestoreSegments(job CopySegmentJob) error {
 		if !ok {
 			return merr.WrapErrDataIntegrityMsg("restore job has no mapping for source channel %s", source.GetChannelName())
 		}
-		segment := RestoredSegmentInfo(source, job.GetCollectionId(), mapping.GetPartitionId(), mapping.GetTargetSegmentId(), channel, recipe.GetTransformStartAfterTimeticks()[channel])
+		resolvedStats := ResolveRestoreSegmentStats(source)
+		segment := RestoredSegmentInfo(
+			source,
+			job.GetCollectionId(),
+			mapping.GetPartitionId(),
+			mapping.GetTargetSegmentId(),
+			channel,
+			recipe.GetTransformStartAfterTimeticks()[channel],
+			resolvedStats,
+		)
 		if err := c.Meta.AddSegment(c.Ctx, segment); err != nil {
 			return err
 		}
@@ -57,7 +70,7 @@ func (c *Checker) registerRestoreSegments(job CopySegmentJob) error {
 	return nil
 }
 
-func RestoredSegmentInfo(source *datapb.SegmentDescription, collectionID, partitionID, segmentID int64, channel string, start uint64) *meta.SegmentInfo {
+func RestoredSegmentInfo(source *datapb.SegmentDescription, collectionID, partitionID, segmentID int64, channel string, start uint64, stats *datapb.Statistics) *meta.SegmentInfo {
 	startPos := proto.Clone(source.GetStartPosition()).(*msgpb.MsgPosition)
 	dmlPos := proto.Clone(source.GetDmlPosition()).(*msgpb.MsgPosition)
 	if startPos != nil {
@@ -75,5 +88,64 @@ func RestoredSegmentInfo(source *datapb.SegmentDescription, collectionID, partit
 		StartPosition: startPos, DmlPosition: dmlPos,
 		StorageVersion: source.GetStorageVersion(), IsSorted: source.GetIsSorted(),
 		CommitTimestamp: source.GetCommitTimestamp(), TransformStartAfterTimetick: start,
+		Stats: clonePortableStats(stats),
 	})
+}
+
+func clonePortableStats(stats *datapb.Statistics) *datapb.Statistics {
+	if stats == nil {
+		return nil
+	}
+	cloned := proto.Clone(stats).(*datapb.Statistics)
+	cloned.FieldLogicalSizes = nil
+	return cloned
+}
+
+// requiresRestoreInsertStats reports whether a restored segment needs
+// insert-byte statistics preserved or reconstructed beyond FieldBinlog arrays.
+func requiresRestoreInsertStats(storageVersion int64, level datapb.SegmentLevel, numOfRows int64) bool {
+	return storageVersion >= storage.StorageV3 && level != datapb.SegmentLevel_L0 && numOfRows > 0
+}
+
+// ResolveRestoreSegmentStats returns portable authoritative Statistics from
+// SegmentDescription.Stats when present. Legacy snapshots without Stats stay
+// nil at registration so installCopySegmentResult can populate exact physical
+// stats from the worker's manifest copy (falling back to binlogs or a schema
+// estimate only when unavailable).
+func ResolveRestoreSegmentStats(source *datapb.SegmentDescription) *datapb.Statistics {
+	srcStats := clonePortableStats(source.GetStats())
+	if !snapshotstorage.HasNonEmptySegmentStats(srcStats) {
+		return nil
+	}
+	return srcStats
+}
+
+func sumFieldBinlogMemorySize(binlogs []*datapb.FieldBinlog) int64 {
+	var total int64
+	for _, fb := range binlogs {
+		for _, b := range fb.GetBinlogs() {
+			if size := b.GetMemorySize(); size > 0 {
+				if total > math.MaxInt64-size {
+					return math.MaxInt64
+				}
+				total += size
+			}
+		}
+	}
+	return total
+}
+
+func estimateRestoreInsertSize(schema *schemapb.CollectionSchema, numOfRows int64) int64 {
+	if schema == nil || numOfRows <= 0 {
+		return 0
+	}
+	bytesPerRow, err := typeutil.EstimateSizePerRecord(schema)
+	if err != nil || bytesPerRow <= 0 {
+		return 0
+	}
+	perRow := int64(bytesPerRow)
+	if numOfRows > math.MaxInt64/perRow {
+		return math.MaxInt64
+	}
+	return perRow * numOfRows
 }

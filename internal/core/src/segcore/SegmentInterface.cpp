@@ -44,6 +44,7 @@
 #include "futures/Future.h"
 #include "segcore/json_stats/JsonKeyStats.h"
 #include "monitor/Monitor.h"
+#include "monitor/QueryMetrics.h"
 #include "pb/schema.pb.h"
 #include "plan/PlanNode.h"
 #include "plan/PlanNodeIdGenerator.h"
@@ -53,6 +54,7 @@
 #include "query/PlanNode.h"
 #include "segcore/ConcurrentVector.h"
 #include "segcore/OutputFields.h"
+#include "storage/Util.h"
 
 namespace milvus::segcore {
 
@@ -116,6 +118,8 @@ void
 SegmentInternalInterface::FillPrimaryKeys(const query::Plan* plan,
                                           SearchResult& results,
                                           milvus::OpContext* op_ctx) const {
+    milvus::monitor::QueryStageTimer timer(
+        milvus::monitor::QueryStage::FillPrimaryKeys);
     std::shared_lock lck(mutex_);
     AssertInfo(plan, "empty plan");
     auto size = results.distances_.size();
@@ -207,7 +211,8 @@ SegmentInternalInterface::Search(
     int64_t entity_ttl_physical_time_us,
     bool filter_only,
     bool enable_expr_cache,
-    milvus::tracer::SpanPtr trace_span) const {
+    milvus::tracer::SpanPtr trace_span,
+    const tracer::TraceContext* trace_ctx) const {
     std::shared_lock lck(mutex_);
     milvus::tracer::AddEvent("obtained_segment_lock_mutex");
 
@@ -219,7 +224,8 @@ SegmentInternalInterface::Search(
                                        consistency_level,
                                        collection_ttl,
                                        entity_ttl_physical_time_us,
-                                       std::move(trace_span));
+                                       std::move(trace_span),
+                                       trace_ctx);
     visitor.SetReadSchema(plan->schema_);
     visitor.SetFilterOnly(filter_only);
     visitor.SetEnableExprCache(enable_expr_cache);
@@ -1168,9 +1174,10 @@ SegmentInternalInterface::bulk_subscript_not_exist_field(
                 auto data_ptr = result->mutable_scalars()
                                     ->mutable_geometry_data()
                                     ->mutable_data();
-
+                const auto& wkb =
+                    storage::GetGeometryDefaultWkb(*field_meta.default_value());
                 for (int64_t i = 0; i < count; ++i) {
-                    data_ptr->at(i) = field_meta.default_value()->bytes_data();
+                    data_ptr->at(i) = wkb;
                 }
                 break;
             }

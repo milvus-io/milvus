@@ -20,6 +20,7 @@ import (
 	"context"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -36,6 +37,9 @@ type PartitionStatsPublication interface {
 // SegmentIndexCatalog is what the manifest commit path and the segment
 // readiness predicate need from the index meta. indexMeta implements it.
 type SegmentIndexCatalog interface {
+	// SetCollectionSchemaGetter binds the local schema cache before recovery.
+	SetCollectionSchemaGetter(func(UniqueID) *schemapb.CollectionSchema)
+
 	UsesSegmentSummaries() bool
 	IsIndexExist(collID, indexID UniqueID) bool
 	FinishTask(result *workerpb.IndexTaskInfo) error
@@ -53,6 +57,7 @@ type SegmentIndexCatalog interface {
 	HasBuildInfo(buildID int64) bool
 	GetIndexJob(buildID UniqueID) (*model.SegmentIndex, bool)
 	NotifyManifestIndexMigration(record *model.SegmentIndex)
+	WakeManifestIndexBackfill()
 	// LockBuildIDs takes the write lock of each build ID, in ascending order
 	// after removing duplicates, so overlapping callers cannot deadlock.
 	// Callers must not hold a segment writer lock. Lock order: segment manifest
@@ -61,10 +66,6 @@ type SegmentIndexCatalog interface {
 	// UnlockBuildIDs releases the locks taken by LockBuildIDs. buildIDs must
 	// not contain duplicates.
 	UnlockBuildIDs(buildIDs []int64)
-	// UpdateSegmentIndex stores the SegmentIndex record in memory. It does not
-	// take the build-ID lock; the only caller today is the startup reload from
-	// manifests, which does not hold it.
-	UpdateSegmentIndex(segIdx *model.SegmentIndex)
 	// PublishStoredIndexSizes writes the stored index size of every collection
 	// whose size changed to the gauge. A write can wait for a Prometheus scrape,
 	// so callers must not hold a segment writer lock or fieldIndexLock.
@@ -96,9 +97,11 @@ type SegmentIndexCatalog interface {
 
 	// HasIndex reports whether the collection has an index.
 	HasIndex(collectionID int64) bool
-	// GetIndexesForCollection returns the indexes of the collection, filtered
-	// by indexName when it is not empty.
+	// GetIndexesForCollection includes all live definitions, even when the
+	// field schema is unavailable and physical classification must wait.
 	GetIndexesForCollection(collID UniqueID, indexName string) []*model.Index
+	// GetPhysicalIndexesForCollection excludes logical-only index definitions.
+	GetPhysicalIndexesForCollection(collID UniqueID) []*model.Index
 	// GetIndexedSegments returns the segments in segmentIDs whose indexes on
 	// fieldIDs are all finished.
 	GetIndexedSegments(collectionID int64, segmentIDs, fieldIDs []UniqueID) []int64
@@ -115,6 +118,5 @@ type CompactionProtection interface {
 }
 
 // DomainMetaLoader builds the per-domain metas. newMeta runs it in parallel
-// with segment loading and installs the returned catalog and protection
-// before reloading segment indexes from manifests.
+// with segment loading and binds index summary reads to the loaded segment metadata.
 type DomainMetaLoader func(ctx context.Context, collectionIDs []int64) (SegmentIndexCatalog, CompactionProtection, error)

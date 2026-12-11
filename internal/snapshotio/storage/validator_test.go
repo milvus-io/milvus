@@ -22,6 +22,7 @@ import (
 	"path"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -420,12 +421,23 @@ func TestParseForeignURIRejectsInvalidInputs(t *testing.T) {
 			name: "fragment",
 			uri:  "s3://bucket/root/object#credential",
 		},
+		{
+			name: "malformed uri with embedded credentials",
+			uri:  "s3://user:supersecret@host/%zz",
+		},
+		{
+			name: "malformed port with secret",
+			uri:  "s3://host:supersecret/bucket/object",
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			_, _, _, err := ParseForeignURI(tt.uri)
 			require.Error(t, err)
+			assert.NotContains(t, err.Error(), "supersecret")
+			assert.NotContains(t, err.Error(), "user:pass")
+			assert.NotContains(t, err.Error(), "user:supersecret")
 		})
 	}
 }
@@ -856,4 +868,26 @@ func TestApplySnapshotExternalSpecAzureSourceSAS(t *testing.T) {
 		assert.Equal(t, "backup-account", cfg.AccessKeyID)
 		assert.Equal(t, "sv=2024-08-04&sig=abc", cfg.AzureSourceSAS)
 	})
+}
+
+func TestSnapshotSegmentVisitorRejectsTopLevelPathOutsideBundle(t *testing.T) {
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	metadata := &datapb.SnapshotMetadata{
+		FormatVersion:         int32(SnapshotFormatVersion),
+		SnapshotInfo:          &datapb.SnapshotInfo{Id: 1, CollectionId: 100, S3Location: "bundle/snapshots/100/metadata/1.json"},
+		Collection:            &datapb.CollectionDescription{},
+		Layout:                datapb.SnapshotLayout_SnapshotLayoutSelfContained,
+		ManifestList:          []string{"bundle/snapshots/100/manifests/1/1.avro"},
+		Storagev2ManifestList: []*datapb.StorageV2SegmentManifest{{SegmentId: 1, Manifest: "outside/native"}},
+	}
+	data, err := protojson.Marshal(metadata)
+	require.NoError(t, err)
+	defer mockey.Mock((*storage.LocalChunkManager).Read).Return(data, nil).Build().UnPatch()
+	_, err = NewSnapshotReader(cm).ReadSnapshot(context.Background(), metadata.SnapshotInfo.S3Location, false)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	require.ErrorContains(t, err, "outside snapshot data root")
+}
+
+func TestSnapshotExportMaxRequestBytesContract(t *testing.T) {
+	require.Equal(t, 1024*1024, SnapshotExportMaxRequestBytes)
 }

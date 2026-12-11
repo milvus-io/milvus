@@ -327,3 +327,34 @@ func TestQueryNodeLoadConfigReportsStartupFailureAndAllowsRefresh(t *testing.T) 
 	require.NoError(t, pt.Save(pt.QueryNodeCfg.LoadAdmissionSlots.Key, "7"))
 	assert.Equal(t, 2, calls)
 }
+
+func TestQueryNodeLoadSchedulingWeightsRefresh(t *testing.T) {
+	pt := &paramtable.ComponentParam{}
+	pt.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true), paramtable.SkipEnv(true), paramtable.Files(nil)))
+	item := &pt.QueryNodeCfg.LoadSchedulingWeights
+	var got [3]int
+	registerQueryNodeLoadSchedulingWeights(pt, func(urgent, high, low int) {
+		got = [3]int{urgent, high, low}
+	})
+	require.Equal(t, [3]int{32, 8, 1}, got)
+	legacy := item.FallbackKeys[0]
+	for _, step := range []struct {
+		key, value string
+		remove     bool
+		want       [3]int
+	}{
+		{legacy, "4,2,1", false, [3]int{4, 2, 1}},
+		{item.Key, " 8, 4, 2 ", false, [3]int{8, 4, 2}},
+		{legacy, "3,2,1", false, [3]int{8, 4, 2}},
+		{item.Key, "0,1,1", false, [3]int{32, 8, 1}},
+		{item.Key, "", true, [3]int{3, 2, 1}},
+		{legacy, "", true, [3]int{32, 8, 1}},
+	} {
+		if step.remove {
+			require.NoError(t, pt.Remove(step.key))
+		} else {
+			require.NoError(t, pt.Save(step.key, step.value))
+		}
+		require.Equal(t, step.want, got, step.key)
+	}
+}

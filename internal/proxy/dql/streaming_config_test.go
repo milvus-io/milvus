@@ -254,6 +254,7 @@ func TestStreamingConfigAllowsQueryScan(t *testing.T) {
 	}
 }
 
+// Metering fields describe unary read accounting independently of the reduction schema.
 func TestStreamingReductionSchemaCoverage(t *testing.T) {
 	for _, tc := range []struct {
 		message   proto.Message
@@ -266,7 +267,8 @@ func TestStreamingReductionSchemaCoverage(t *testing.T) {
 				group_by_field_ids aggregates order_by_fields`,
 			other: `base reqID dbID collectionID partitionIDs mvcc_timestamp guarantee_timestamp timeout_timestamp
 				ignoreGrowing iteration_extension_reduce_rate username reduce_stop_for_best consistency_level
-				collection_ttl_timestamps entity_ttl_physical_time query_label pk_filter schema_version`,
+				collection_ttl_timestamps entity_ttl_physical_time query_label pk_filter schema_version
+				collect_query_read_usage query_read_field_ids`,
 		},
 		{
 			message: &internalpb.SearchRequest{},
@@ -274,7 +276,8 @@ func TestStreamingReductionSchemaCoverage(t *testing.T) {
 				group_by_field_id group_size is_topk_reduce is_recall_evaluation is_iterator search_type group_by_field_ids`,
 			other: `base reqID dbID collectionID partitionIDs dsl placeholder_group dsl_type mvcc_timestamp
 				guarantee_timestamp timeout_timestamp ignoreGrowing username consistency_level field_id analyzer_name
-				collection_ttl_timestamps entity_ttl_physical_time pk_filter schema_version`,
+				collection_ttl_timestamps entity_ttl_physical_time pk_filter schema_version
+				collect_search_read_usage search_read_field_ids`,
 		},
 		{
 			message:   &internalpb.SubSearchRequest{},
@@ -294,7 +297,7 @@ func TestStreamingReductionSchemaCoverage(t *testing.T) {
 		{
 			message: &planpb.QueryInfo{},
 			reduction: `topk metric_type search_params round_decimal group_by_field_id group_size strict_group_size
-				hints search_iterator_v2_info json_path json_type strict_cast group_by_field_ids`,
+				hints search_iterator_v2_info json_path json_type strict_cast group_by_field_ids max_group_size`,
 			other: `materialized_view_involved bm25_avgdl query_field_id search_topk_ratio refine_topk_ratio`,
 		},
 		{
@@ -327,7 +330,7 @@ func TestStreamingReductionSchemaCoverage(t *testing.T) {
 				"Review new fields for streaming compatibility and classify them as reduction-related or independent; update parity tests where needed")
 		})
 	}
-	require.Equal(t, map[int32]string{0: "sum", 1: "count", 2: "avg", 3: "min", 4: "max"}, planpb.AggregateOp_name)
+	require.Equal(t, map[int32]string{0: "sum", 1: "count", 2: "avg", 3: "min", 4: "max", 5: "m2", 6: "mean"}, planpb.AggregateOp_name)
 	require.Equal(t, map[int32]string{0: "DEFAULT", 1: "PURE_ANN_SEARCH_NO_FILTER", 2: "PURE_ANN_SEARCH_WITH_FILTER"}, internalpb.SearchType_name)
 	require.Equal(t, map[int32]string{
 		0: "FunctionChainStageUnspecified", 1: "FunctionChainStageIngestion", 2: "FunctionChainStagePreProcess",

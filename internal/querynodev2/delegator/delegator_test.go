@@ -23,6 +23,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bytedance/mockey"
@@ -57,7 +58,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/retry"
-	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -106,11 +106,6 @@ func (s *DelegatorSuite) TearDownSuite() {
 }
 
 func (s *DelegatorSuite) SetupTest() {
-	paramtable.Get().Save(paramtable.Get().CommonCfg.EnableGrowingSourceFlush.Key, "false")
-	s.T().Cleanup(func() {
-		paramtable.Get().Reset(paramtable.Get().CommonCfg.EnableGrowingSourceFlush.Key)
-	})
-
 	s.collectionID = 1000
 	s.partitionIDs = []int64{500, 501}
 	s.replicaID = 65535
@@ -199,7 +194,7 @@ func (s *DelegatorSuite) SetupTest() {
 
 	var err error
 	//	s.delegator, err = NewShardDelegator(s.collectionID, s.replicaID, s.vchannelName, s.version, s.workerManager, s.manager, s.tsafeManager, s.loader)
-	s.delegator, err = NewShardDelegator(context.Background(), s.collectionID, s.replicaID, s.vchannelName, s.version, s.workerManager, s.manager, s.loader, 10000, nil, s.chunkManager, NewChannelQueryView(nil, nil, nil, initialTargetVersion), nil)
+	s.delegator, err = NewShardDelegator(context.Background(), s.collectionID, s.replicaID, s.vchannelName, s.version, s.workerManager, s.manager, s.loader, 10000, nil, s.chunkManager, NewChannelQueryView(nil, nil, nil, initialTargetVersion))
 	s.Require().NoError(err)
 }
 
@@ -238,7 +233,7 @@ func (s *DelegatorSuite) TestCreateDelegatorWithFunction() {
 		}).Build()
 		defer patch.UnPatch()
 
-		delegator, err := NewShardDelegator(context.Background(), collectionID, s.replicaID, vchannel, s.version, s.workerManager, manager, s.loader, 10000, nil, s.chunkManager, NewChannelQueryView(nil, nil, nil, initialTargetVersion), nil)
+		delegator, err := NewShardDelegator(context.Background(), collectionID, s.replicaID, vchannel, s.version, s.workerManager, manager, s.loader, 10000, nil, s.chunkManager, NewChannelQueryView(nil, nil, nil, initialTargetVersion))
 		s.Require().NoError(err)
 		s.Require().NotNil(delegator)
 		select {
@@ -277,7 +272,7 @@ func (s *DelegatorSuite) TestCreateDelegatorWithFunction() {
 			}},
 		}, nil, &querypb.LoadMetaInfo{SchemaBarrierTs: tsoutil.ComposeTSByTime(time.Now())})
 
-		delegator, err := NewShardDelegator(context.Background(), collectionID, s.replicaID, vchannel, s.version, s.workerManager, manager, s.loader, 10000, nil, s.chunkManager, NewChannelQueryView(nil, nil, nil, initialTargetVersion), nil)
+		delegator, err := NewShardDelegator(context.Background(), collectionID, s.replicaID, vchannel, s.version, s.workerManager, manager, s.loader, 10000, nil, s.chunkManager, NewChannelQueryView(nil, nil, nil, initialTargetVersion))
 		s.Error(err)
 		s.Nil(delegator)
 	})
@@ -319,7 +314,7 @@ func (s *DelegatorSuite) TestCreateDelegatorWithFunction() {
 			}},
 		}, nil, &querypb.LoadMetaInfo{SchemaBarrierTs: tsoutil.ComposeTSByTime(time.Now())})
 
-		delegator, err := NewShardDelegator(context.Background(), collectionID, s.replicaID, vchannel, s.version, s.workerManager, manager, s.loader, 10000, nil, s.chunkManager, NewChannelQueryView(nil, nil, nil, initialTargetVersion), nil)
+		delegator, err := NewShardDelegator(context.Background(), collectionID, s.replicaID, vchannel, s.version, s.workerManager, manager, s.loader, 10000, nil, s.chunkManager, NewChannelQueryView(nil, nil, nil, initialTargetVersion))
 		s.NoError(err)
 		defer delegator.Close()
 	})
@@ -788,7 +783,7 @@ func (s *DelegatorSuite) TestSearch() {
 
 		sd, ok := s.delegator.(*shardDelegator)
 		s.Require().True(ok)
-		sd.distribution.MarkOfflineSegments(1001)
+		sd.distribution.MarkOfflineSegments(1, []int64{1001})
 
 		_, err := s.delegator.Search(ctx, &querypb.SearchRequest{
 			Req: &internalpb.SearchRequest{
@@ -813,6 +808,47 @@ func (s *DelegatorSuite) TestSearch() {
 
 		s.Error(err)
 	})
+}
+
+func TestSearchLateWorkerMismatchAfterSegmentMove(t *testing.T) {
+	paramtable.Init()
+	const oldWorker, newWorker int64 = 10, 20
+	const movedSegment, unmovedSegment int64 = 101, 102
+
+	dist := NewDistribution("channel", NewChannelQueryView(nil, nil, nil, initialTargetVersion))
+	dist.AddDistributions(
+		SegmentEntry{NodeID: oldWorker, SegmentID: movedSegment, Version: 1},
+		SegmentEntry{NodeID: oldWorker, SegmentID: unmovedSegment, Version: 1},
+	)
+	dist.SyncTargetVersion(&querypb.SyncAction{
+		TargetVersion:         1,
+		SealedInTarget:        []int64{movedSegment, unmovedSegment},
+		SealedSegmentRowCount: map[int64]int64{movedSegment: 1, unmovedSegment: 1},
+	}, []int64{0})
+	sealed, growing, rows, version, err := dist.PinReadableSegments(1)
+	require.NoError(t, err)
+	defer dist.Unpin(version)
+
+	worker := cluster.NewMockWorker(t)
+	manager := cluster.NewMockManager(t)
+	manager.EXPECT().GetWorker(mock.Anything, oldWorker).Return(worker, nil).Once()
+	worker.EXPECT().SearchSegments(mock.Anything, mock.Anything).
+		Run(func(_ context.Context, req *querypb.SearchRequest) {
+			assert.Equal(t, oldWorker, req.GetReq().GetBase().GetTargetID())
+			assert.ElementsMatch(t, []int64{movedSegment, unmovedSegment}, req.GetSegmentIDs())
+			// The move finishes while the old worker is serving the pinned request.
+			dist.AddDistributions(SegmentEntry{NodeID: newWorker, SegmentID: movedSegment, Version: 2})
+		}).Return(nil, merr.WrapErrNodeNotMatch(oldWorker, newWorker)).Once()
+
+	sd := &shardDelegator{vchannelName: "channel", distribution: dist, workerManager: manager}
+	req := &querypb.SearchRequest{Req: &internalpb.SearchRequest{}}
+	_, err = sd.executeSearchSubTasks(context.Background(), req, sealed, growing, rows)
+	require.Error(t, err)
+	moved := dist.sealedSegments[movedSegment]
+	assert.Equal(t, newWorker, moved.NodeID)
+	assert.EqualValues(t, 2, moved.Version)
+	assert.False(t, moved.Offline)
+	assert.True(t, dist.sealedSegments[unmovedSegment].Offline)
 }
 
 func (s *DelegatorSuite) TestQuery() {
@@ -982,7 +1018,7 @@ func (s *DelegatorSuite) TestQuery() {
 
 		sd, ok := s.delegator.(*shardDelegator)
 		s.Require().True(ok)
-		sd.distribution.MarkOfflineSegments(1001)
+		sd.distribution.MarkOfflineSegments(1, []int64{1001})
 
 		_, err := s.delegator.Query(ctx, &querypb.QueryRequest{
 			Req:         &internalpb.RetrieveRequest{QueryLabel: "query", Base: commonpbutil.NewMsgBase()},
@@ -1081,6 +1117,29 @@ func (s *DelegatorSuite) TestMaterialize() {
 		s.ErrorIs(err, merr.ErrServiceInternal)
 		s.NotZero(pool.gets.Load(), "worker 1 replied")
 		s.Zero(pool.outstanding(), "its receive buffers are returned to the pool")
+	})
+
+	s.Run("late mismatch preserves a moved segment", func() {
+		dist := s.delegator.(*shardDelegator).distribution
+		worker1.ExpectedCalls = nil
+		worker1.EXPECT().MaterializeSegments(mock.Anything, mock.Anything).Return(ok(1), nil)
+		worker2.ExpectedCalls = nil
+		worker2.EXPECT().MaterializeSegments(mock.Anything, mock.Anything).
+			Run(func(_ context.Context, req *querypb.QueryRequest) {
+				s.EqualValues(2, req.GetReq().GetBase().GetTargetID())
+				s.ElementsMatch([]int64{1002, 1003}, req.GetSegmentIDs())
+				dist.AddDistributions(SegmentEntry{NodeID: 1, SegmentID: 1002, PartitionID: 500, Version: 2002})
+			}).Return(nil, merr.WrapErrNodeNotMatch(2, 1)).Once()
+
+		req := newReq()
+		req.Req.IgnoreGrowing = true
+		_, err := s.delegator.Materialize(context.Background(), req)
+		s.ErrorIs(err, merr.ErrNodeNotMatch)
+		moved := dist.sealedSegments[1002]
+		s.EqualValues(1, moved.NodeID)
+		s.EqualValues(2002, moved.Version)
+		s.False(moved.Offline)
+		s.True(dist.sealedSegments[1003].Offline)
 	})
 }
 
@@ -1348,7 +1407,7 @@ func (s *DelegatorSuite) TestQueryStream() {
 
 		sd, ok := s.delegator.(*shardDelegator)
 		s.Require().True(ok)
-		sd.distribution.MarkOfflineSegments(1001)
+		sd.distribution.MarkOfflineSegments(1, []int64{1001})
 
 		client := streamrpc.NewLocalQueryClient(ctx)
 		server := client.CreateServer()
@@ -1608,7 +1667,7 @@ func (s *DelegatorSuite) TestGetStats() {
 
 		sd, ok := s.delegator.(*shardDelegator)
 		s.Require().True(ok)
-		sd.distribution.MarkOfflineSegments(1001)
+		sd.distribution.MarkOfflineSegments(1, []int64{1001})
 
 		_, err := s.delegator.GetStatistics(ctx, &querypb.GetStatisticsRequest{
 			Req:         &internalpb.GetStatisticsRequest{Base: commonpbutil.NewMsgBase()},
@@ -1743,7 +1802,7 @@ func (s *DelegatorSuite) TestUpdateSchema() {
 
 		sd, ok := s.delegator.(*shardDelegator)
 		s.Require().True(ok)
-		sd.distribution.MarkOfflineSegments(1001)
+		sd.distribution.MarkOfflineSegments(1, []int64{1001})
 
 		err := s.delegator.UpdateSchema(ctx, newFunctionRuntimeTestSchemaWithVersion(s.nextSchemaVersion()), 100)
 		s.Error(err)
@@ -1763,7 +1822,7 @@ func (s *DelegatorSuite) TestUpdateSchema() {
 func (s *DelegatorSuite) ResetDelegator() {
 	var err error
 	s.delegator.Close()
-	s.delegator, err = NewShardDelegator(context.Background(), s.collectionID, s.replicaID, s.vchannelName, s.version, s.workerManager, s.manager, s.loader, 10000, nil, s.chunkManager, NewChannelQueryView(nil, nil, nil, initialTargetVersion), nil)
+	s.delegator, err = NewShardDelegator(context.Background(), s.collectionID, s.replicaID, s.vchannelName, s.version, s.workerManager, s.manager, s.loader, 10000, nil, s.chunkManager, NewChannelQueryView(nil, nil, nil, initialTargetVersion))
 	s.Require().NoError(err)
 	s.allocFunctionRunnersForTest()
 }
@@ -2574,7 +2633,6 @@ func TestUpdateDelegatorSchemaRejectsIncompatibleBM25FunctionChange(t *testing.T
 		lifetime:                   lifetime.NewLifetime(lifetime.Working),
 		distribution:               NewDistribution("test-channel", NewChannelQueryView(nil, nil, nil, initialTargetVersion)),
 		deleteBuffer:               deletebuffer.NewListDeleteBuffer[*deletebuffer.Item](0, 0, []string{"1", "test-channel"}),
-		tsCond:                     syncutil.NewContextCond(&sync.Mutex{}),
 		latestRequiredMVCCTimeTick: atomic.NewUint64(0),
 		bm25Functions:              newBM25FunctionSet(oldSchema),
 	}
@@ -2607,7 +2665,6 @@ func TestUpdateSchemaSyncsAdditiveIDFOracleFunctions(t *testing.T) {
 		distribution:               NewDistribution("test-channel", NewChannelQueryView(nil, nil, nil, initialTargetVersion)),
 		workerManager:              workerManager,
 		deleteBuffer:               deletebuffer.NewListDeleteBuffer[*deletebuffer.Item](0, 0, []string{"1", "test-channel"}),
-		tsCond:                     syncutil.NewContextCond(&sync.Mutex{}),
 		latestRequiredMVCCTimeTick: atomic.NewUint64(0),
 	}
 	oldOracle := NewIDFOracle("test-channel", oldSchema.GetFunctions())
@@ -2645,7 +2702,6 @@ func TestUpdateSchemaDoesNotSyncIDFOracleWhenWorkerUpdateFails(t *testing.T) {
 		distribution:               NewDistribution("test-channel", NewChannelQueryView(nil, nil, nil, initialTargetVersion)),
 		workerManager:              workerManager,
 		deleteBuffer:               deletebuffer.NewListDeleteBuffer[*deletebuffer.Item](0, 0, []string{"1", "test-channel"}),
-		tsCond:                     syncutil.NewContextCond(&sync.Mutex{}),
 		latestRequiredMVCCTimeTick: atomic.NewUint64(0),
 	}
 	oldOracle := NewIDFOracle("test-channel", oldSchema.GetFunctions())
@@ -2676,7 +2732,6 @@ func TestUpdateSchemaInitializesIDFOracleWhenBM25Added(t *testing.T) {
 		distribution:               NewDistribution("test-channel", NewChannelQueryView(nil, nil, nil, initialTargetVersion)),
 		workerManager:              workerManager,
 		deleteBuffer:               deletebuffer.NewListDeleteBuffer[*deletebuffer.Item](0, 0, []string{"1", "test-channel"}),
-		tsCond:                     syncutil.NewContextCond(&sync.Mutex{}),
 		latestRequiredMVCCTimeTick: atomic.NewUint64(0),
 	}
 	defer sd.Close()
@@ -2710,7 +2765,6 @@ func TestUpdateDelegatorSchemaUsesAppliedBM25FunctionsForValidation(t *testing.T
 		lifetime:                   lifetime.NewLifetime(lifetime.Working),
 		distribution:               NewDistribution("test-channel", NewChannelQueryView(nil, nil, nil, initialTargetVersion)),
 		deleteBuffer:               deletebuffer.NewListDeleteBuffer[*deletebuffer.Item](0, 0, []string{"1", "test-channel"}),
-		tsCond:                     syncutil.NewContextCond(&sync.Mutex{}),
 		latestRequiredMVCCTimeTick: atomic.NewUint64(0),
 		bm25Functions:              newBM25FunctionSet(oldSchema),
 	}
@@ -2751,7 +2805,6 @@ func TestUpdateSchemaSyncsFunctionRunnerMetadata(t *testing.T) {
 		distribution:               NewDistribution("test-channel", NewChannelQueryView(nil, nil, nil, initialTargetVersion)),
 		workerManager:              workerManager,
 		deleteBuffer:               deletebuffer.NewListDeleteBuffer[*deletebuffer.Item](0, 0, []string{"1", "test-channel"}),
-		tsCond:                     syncutil.NewContextCond(&sync.Mutex{}),
 		latestRequiredMVCCTimeTick: atomic.NewUint64(0),
 	}
 	defer sd.Close()
@@ -2805,7 +2858,6 @@ func TestUpdateSchemaReturnsInvalidFunctionMetadata(t *testing.T) {
 		distribution:               NewDistribution("test-channel", NewChannelQueryView(nil, nil, nil, initialTargetVersion)),
 		workerManager:              workerManager,
 		deleteBuffer:               deletebuffer.NewListDeleteBuffer[*deletebuffer.Item](0, 0, []string{"1", "test-channel"}),
-		tsCond:                     syncutil.NewContextCond(&sync.Mutex{}),
 		latestRequiredMVCCTimeTick: atomic.NewUint64(0),
 	}
 	defer sd.Close()
@@ -2852,7 +2904,6 @@ func TestUpdateSchemaUpdatesDelegatorRuntimeAfterCollectionAdvanced(t *testing.T
 		distribution:               NewDistribution("test-channel", NewChannelQueryView(nil, nil, nil, initialTargetVersion)),
 		workerManager:              cluster.NewMockManager(t),
 		deleteBuffer:               deletebuffer.NewListDeleteBuffer[*deletebuffer.Item](0, 0, []string{"1", "test-channel"}),
-		tsCond:                     syncutil.NewContextCond(&sync.Mutex{}),
 		latestRequiredMVCCTimeTick: atomic.NewUint64(0),
 	}
 	defer sd.Close()
@@ -2889,7 +2940,6 @@ func TestUpdateDelegatorSchemaSerializesConcurrentUpdates(t *testing.T) {
 		lifetime:                   lifetime.NewLifetime(lifetime.Working),
 		distribution:               NewDistribution("test-channel", NewChannelQueryView(nil, nil, nil, initialTargetVersion)),
 		deleteBuffer:               deletebuffer.NewListDeleteBuffer[*deletebuffer.Item](0, 0, []string{"1", "test-channel"}),
-		tsCond:                     syncutil.NewContextCond(&sync.Mutex{}),
 		latestRequiredMVCCTimeTick: atomic.NewUint64(0),
 	}
 	defer sd.Close()
@@ -2941,7 +2991,6 @@ func TestUpdateDelegatorSchemaAdvancesBarrierForSameVersion(t *testing.T) {
 		lifetime:                   lifetime.NewLifetime(lifetime.Working),
 		distribution:               NewDistribution("test-channel", NewChannelQueryView(nil, nil, nil, initialTargetVersion)),
 		deleteBuffer:               deletebuffer.NewListDeleteBuffer[*deletebuffer.Item](0, 0, []string{"1", "test-channel"}),
-		tsCond:                     syncutil.NewContextCond(&sync.Mutex{}),
 		latestRequiredMVCCTimeTick: atomic.NewUint64(0),
 		schemaBarrierTs:            10,
 		bm25Functions:              newBM25FunctionSet(oldSchema),
@@ -2972,7 +3021,6 @@ func TestUpdateSchemaSkipsStaleSchemaBeforeSideEffects(t *testing.T) {
 		workerManager:              workerManager,
 		schemaBarrierTs:            100,
 		deleteBuffer:               deletebuffer.NewListDeleteBuffer[*deletebuffer.Item](0, 0, []string{"1", "test-channel"}),
-		tsCond:                     syncutil.NewContextCond(&sync.Mutex{}),
 		latestRequiredMVCCTimeTick: atomic.NewUint64(0),
 	}
 	defer sd.Close()
@@ -3251,9 +3299,7 @@ func TestDelegatorCatchingUpStreamingData(t *testing.T) {
 
 		sd := &shardDelegator{
 			vchannelName:               "test-channel",
-			latestTsafe:                atomic.NewUint64(0),
 			catchingUpStreamingData:    atomic.NewBool(true),
-			tsCond:                     syncutil.NewContextCond(&sync.Mutex{}),
 			latestRequiredMVCCTimeTick: atomic.NewUint64(0),
 		}
 
@@ -3275,9 +3321,7 @@ func TestDelegatorCatchingUpStreamingData(t *testing.T) {
 		var notifiedChannels []string
 		sd := &shardDelegator{
 			vchannelName:               "test-channel",
-			latestTsafe:                atomic.NewUint64(0),
 			catchingUpStreamingData:    atomic.NewBool(true),
-			tsCond:                     syncutil.NewContextCond(&sync.Mutex{}),
 			latestRequiredMVCCTimeTick: atomic.NewUint64(0),
 			leaderViewUpdatedCallback: func(channel string) {
 				notifiedChannels = append(notifiedChannels, channel)
@@ -3299,9 +3343,7 @@ func TestDelegatorCatchingUpStreamingData(t *testing.T) {
 
 		sd := &shardDelegator{
 			vchannelName:               "test-channel",
-			latestTsafe:                atomic.NewUint64(0),
 			catchingUpStreamingData:    atomic.NewBool(true),
-			tsCond:                     syncutil.NewContextCond(&sync.Mutex{}),
 			latestRequiredMVCCTimeTick: atomic.NewUint64(0),
 		}
 
@@ -3323,9 +3365,7 @@ func TestDelegatorCatchingUpStreamingData(t *testing.T) {
 
 		sd := &shardDelegator{
 			vchannelName:               "test-channel",
-			latestTsafe:                atomic.NewUint64(0),
 			catchingUpStreamingData:    atomic.NewBool(true),
-			tsCond:                     syncutil.NewContextCond(&sync.Mutex{}),
 			latestRequiredMVCCTimeTick: atomic.NewUint64(0),
 		}
 
@@ -3395,7 +3435,6 @@ func TestExternalCollectionDelegatorDoesNotCatchUpStreamingData(t *testing.T) {
 		nil,
 		chunkManager,
 		NewChannelQueryView(nil, nil, nil, initialTargetVersion),
-		nil,
 	)
 	require.NoError(t, err)
 	defer delegator.Close()
@@ -3411,9 +3450,9 @@ func TestExternalCollectionWaitTSafeUsesFullSnapshotTimestamp(t *testing.T) {
 
 	sd := &shardDelegator{
 		skipStreamingForExternalTable: true,
-		latestTsafe:                   atomic.NewUint64(oldTSafe),
 	}
 
+	sd.tsafeNotifier.Advance(oldTSafe)
 	tSafe, err := sd.waitTSafe(context.Background(), guaranteeTS)
 	require.NoError(t, err)
 	assert.Equal(t, typeutil.MaxTimestamp, tSafe)
@@ -3570,7 +3609,6 @@ func TestNormalCollectionDelegatorCatchesUpStreamingData(t *testing.T) {
 		nil,
 		chunkManager,
 		NewChannelQueryView(nil, nil, nil, initialTargetVersion),
-		nil,
 	)
 	require.NoError(t, err)
 	defer delegator.Close()
@@ -3627,7 +3665,7 @@ func (s *DelegatorSuite) TestDelegatorSearchWithMinHashFunction() {
 		manager := segments.NewManager()
 		manager.Collection.PutOrRef(collectionID, schema1, nil, &querypb.LoadMetaInfo{SchemaBarrierTs: tsoutil.ComposeTSByTime(time.Now())})
 
-		delegator, err := NewShardDelegator(context.Background(), collectionID, s.replicaID, vchannel, s.version, s.workerManager, manager, s.loader, 10000, nil, s.chunkManager, NewChannelQueryView(nil, nil, nil, initialTargetVersion), nil)
+		delegator, err := NewShardDelegator(context.Background(), collectionID, s.replicaID, vchannel, s.version, s.workerManager, manager, s.loader, 10000, nil, s.chunkManager, NewChannelQueryView(nil, nil, nil, initialTargetVersion))
 		s.Require().NoError(err)
 		defer delegator.Close()
 
@@ -3660,8 +3698,104 @@ func (s *DelegatorSuite) TestDelegatorSearchWithMinHashFunction() {
 		manager := segments.NewManager()
 		manager.Collection.PutOrRef(collectionID, schema1, nil, &querypb.LoadMetaInfo{SchemaBarrierTs: tsoutil.ComposeTSByTime(time.Now())})
 
-		delegator, err := NewShardDelegator(context.Background(), collectionID, s.replicaID, vchannel, s.version, s.workerManager, manager, s.loader, 10000, nil, s.chunkManager, NewChannelQueryView(nil, nil, nil, initialTargetVersion), nil)
+		delegator, err := NewShardDelegator(context.Background(), collectionID, s.replicaID, vchannel, s.version, s.workerManager, manager, s.loader, 10000, nil, s.chunkManager, NewChannelQueryView(nil, nil, nil, initialTargetVersion))
 		s.NoError(err)
 		defer delegator.Close()
+	})
+}
+
+func TestWaitTSafeStallTimeout(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	key := params.QueryNodeCfg.WaitTsafeStallTimeout.Key
+	t.Cleanup(func() { require.NoError(t, params.Reset(key)) })
+	for _, duration := range []string{"0s", "-1s", "10ms"} {
+		t.Run(duration, func(t *testing.T) {
+			require.NoError(t, params.Save(key, duration))
+			sd := &shardDelegator{lifetime: lifetime.NewLifetime(lifetime.Working)}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			_, err := sd.waitTSafe(ctx, 10)
+			require.ErrorIs(t, err, merr.ErrChannelTSafeStalled)
+			require.Zero(t, sd.tsafeNotifier.WaiterCount())
+			cancel()
+			_, err = sd.waitTSafe(ctx, 10)
+			require.ErrorIs(t, err, context.Canceled)
+			sd.tsafeNotifier.Advance(10)
+			ts, err := sd.waitTSafe(ctx, 10)
+			require.NoError(t, err)
+			require.EqualValues(t, 10, ts)
+		})
+	}
+}
+
+func (s *DelegatorSuite) TestTSafeTargetedProgressAndClose() {
+	sd := s.delegator.(*shardDelegator)
+	sd.Start()
+	start := sd.GetTSafe()
+	ctx, cancel := context.WithTimeout(s.T().Context(), 5*time.Second)
+	defer cancel()
+	const count = 256
+	near, far := make(chan error, count), make(chan error, count)
+	for i := range count {
+		go func() {
+			if i%2 == 0 {
+				_, err := sd.waitTSafe(ctx, start+100)
+				near <- err
+			} else {
+				_, err := sd.waitTSafe(ctx, start+200)
+				far <- err
+			}
+		}()
+	}
+	s.Require().Eventually(func() bool { return sd.tsafeNotifier.WaiterCount() == count }, time.Second, time.Millisecond)
+	for ts := start + 1; ts <= start+100; ts++ {
+		sd.UpdateTSafe(ts)
+	}
+	for range count / 2 {
+		s.Require().NoError(<-near)
+	}
+	s.Require().EqualValues(count/2, sd.tsafeNotifier.WaiterCount())
+	sd.Close()
+	s.delegator = nil
+	for range count / 2 {
+		s.Require().ErrorIs(<-far, merr.ErrChannelNotAvailable)
+	}
+	s.Require().Zero(sd.tsafeNotifier.WaiterCount())
+}
+
+func (s *DelegatorSuite) TestNewDelegatorConfigRefreshPreservesStartTSafe() {
+	sd := s.delegator.(*shardDelegator)
+	start := sd.GetTSafe()
+	params := paramtable.Get()
+	key := params.QueryNodeCfg.DelegatorPostLoadConcurrencyFactor.Key
+	s.Require().NoError(params.Save(key, "2"))
+	defer params.Reset(key)
+	for range params.QueryNodeCfg.DelegatorPostLoadConcurrencyFactor.GetAsInt() {
+		s.Require().True(sd.postLoadSem.TryAcquire())
+		defer sd.postLoadSem.Release()
+	}
+	s.False(sd.postLoadSem.TryAcquire())
+	s.EqualValues(10000, start)
+	s.Equal(start, sd.GetTSafe())
+}
+
+func TestWaitTSafeSubtargetProgressExtendsWait(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	key := params.QueryNodeCfg.WaitTsafeStallTimeout.Key
+	require.NoError(t, params.Save(key, "1s"))
+	t.Cleanup(func() { require.NoError(t, params.Reset(key)) })
+	synctest.Test(t, func(t *testing.T) {
+		sd := &shardDelegator{lifetime: lifetime.NewLifetime(lifetime.Working), catchingUpStreamingData: atomic.NewBool(false)}
+		done := make(chan error, 1)
+		go func() { _, err := sd.waitTSafe(t.Context(), 4); done <- err }()
+		synctest.Wait()
+		for tick := uint64(1); tick <= 4; tick++ {
+			time.Sleep(600 * time.Millisecond)
+			require.EqualValues(t, 1, sd.tsafeNotifier.WaiterCount())
+			sd.UpdateTSafe(tick)
+		}
+		require.NoError(t, <-done)
 	})
 }

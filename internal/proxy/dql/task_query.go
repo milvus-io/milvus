@@ -26,8 +26,11 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/proxy/shardclient"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/exprutil"
+	"github.com/milvus-io/milvus/internal/util/grpcclient"
+	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/internal/util/queryutil"
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/reduce"
@@ -126,6 +129,8 @@ type QueryTask struct {
 	mustUsePartitionKey  bool
 	resolvedTimezoneStr  string
 	storageCost          segcore.StorageCost
+	readUsage            *internalpb.QueryReadUsage
+	usageBytes           int64
 	aggregationFieldMap  *agg.AggregationFieldMap
 	chMgr                channelmgr.ChannelsMgr
 }
@@ -204,6 +209,16 @@ func (t *QueryTask) Request() *milvuspb.QueryRequest {
 // StorageCost returns the storage cost reported by the last execution.
 func (t *QueryTask) StorageCost() segcore.StorageCost {
 	return t.storageCost
+}
+
+// UsageBytes returns the chargeable bytes for the completed Query.
+func (t *QueryTask) UsageBytes() int64 {
+	return t.usageBytes
+}
+
+// ReadUsage returns the successful Query's planned reads for its parent RPC.
+func (t *QueryTask) ReadUsage() *internalpb.QueryReadUsage {
+	return t.readUsage
 }
 
 // ReQuery reports whether this task was built as a requery of an earlier search.
@@ -860,12 +875,8 @@ func (t *QueryTask) PreExecute(ctx context.Context) error {
 	if err := ValidateTextStorageV3Enabled(t.schema.CollectionSchema); err != nil {
 		return err
 	}
-	partitionNames, namespaceAsPartition, err := resolveNamespacePartitionNames(t.schema.CollectionSchema, t.request.Namespace, t.request.GetPartitionNames())
-	if err != nil {
+	if err := common.CheckNamespaceUnsupported(t.request.Namespace); err != nil {
 		return err
-	}
-	if namespaceAsPartition {
-		t.request.PartitionNames = partitionNames
 	}
 
 	t.partitionKeyMode = schema.IsPartitionKeyCollection()
@@ -963,14 +974,7 @@ func (t *QueryTask) PreExecute(ctx context.Context) error {
 	// convert partition names only when requery is false
 	if !t.reQuery {
 		partitionNames := t.request.GetPartitionNames()
-		if NamespacePartitionKeyMode(t.schema.CollectionSchema) && t.request.Namespace != nil {
-			hashedPartitionNames, err := AssignNamespacePartitionKey(ctx, t.GetMetaCache(), t.request.GetDbName(), t.request.CollectionName, t.schema.CollectionSchema, t.request.Namespace)
-			if err != nil {
-				return err
-			}
-
-			partitionNames = append(partitionNames, hashedPartitionNames...)
-		} else if t.partitionKeyMode {
+		if t.partitionKeyMode {
 			expr, err := exprutil.ParseExprFromPlan(t.plan)
 			if err != nil {
 				return err
@@ -994,7 +998,6 @@ func (t *QueryTask) PreExecute(ctx context.Context) error {
 	if t.hasCountStar() && t.queryParams.limit != typeutil.Unlimited && len(t.GetGroupByFieldIds()) == 0 {
 		return merr.WrapErrParameterInvalidMsg("count entities with pagination is not allowed")
 	}
-	t.plan.Namespace = NamespaceForPlan(t.schema.CollectionSchema, t.request.Namespace)
 
 	t.SerializedExprPlan, _, err = MarshalPlanWithMembershipFilterSizeLimit(t.plan, 0)
 	if err != nil {
@@ -1102,7 +1105,7 @@ func (t *QueryTask) Execute(ctx context.Context) error {
 	path, err := executePathQuery, error(nil)
 	// Materialize currently routes through the legacy delegator. QueryView
 	// requests must retain their View-bound execution and requery snapshots.
-	if t.viewQueryClient == nil && paramtable.Get().ProxyCfg.MaterializeEnabled.GetAsBool() && t.materializeInScope() {
+	if !t.GetCollectQueryReadUsage() && t.viewQueryClient == nil && paramtable.Get().ProxyCfg.MaterializeEnabled.GetAsBool() && t.materializeInScope() {
 		path, err = t.executeMaterialize(ctx)
 	} else {
 		err = t.executeWorkload(ctx, t.queryShard)
@@ -1128,10 +1131,6 @@ func (t *QueryTask) executeWorkload(ctx context.Context, exec shardclient.Execut
 		log.Debug(ctx, "Query Execute done.")
 		return nil
 	}
-	// Built once, ahead of the namespace fast path below, so that the fast
-	// path derives its single-channel workload from the same value Execute
-	// would fan out -- every collection-level field, the resource-group scope
-	// included, reaches both paths or neither.
 	workload := shardclient.CollectionWorkLoad{
 		Db:             t.request.GetDbName(),
 		CollectionID:   t.CollectionID,
@@ -1139,26 +1138,7 @@ func (t *QueryTask) executeWorkload(ctx context.Context, exec shardclient.Execut
 		Nq:             1,
 		Exec:           exec,
 		PreferredNodes: t.preferredNodes,
-	}
-	if NamespacePartitionKeyModeEnabled(t.schema.CollectionSchema) && t.request.Namespace != nil {
-		channelNames, err := t.chMgr.GetVChannels(t.CollectionID)
-		if err != nil {
-			log.Warn(ctx, "get vChannels failed", mlog.Int64("collectionID", t.CollectionID), mlog.Err(err))
-			return err
-		}
-		channelName, ok, err := NamespaceShardingChannel(t.schema.CollectionSchema, t.request.Namespace, channelNames)
-		if err != nil {
-			return err
-		}
-		if ok {
-			if err := t.lb.ExecuteWithRetry(ctx, workload.ForChannel(channelName, preferredNodeForChannel(t.preferredNodes, channelName))); err != nil {
-				log.Warn(ctx, "fail to execute query", mlog.Err(err))
-				return errors.Wrap(err, "failed to query")
-			}
-
-			log.Debug(ctx, "Query Execute done.")
-			return nil
-		}
+		ReadOnly:       true,
 	}
 	err := t.lb.Execute(ctx, workload)
 	if err != nil {
@@ -1173,7 +1153,7 @@ func (t *QueryTask) executeWorkload(ctx context.Context, exec shardclient.Execut
 func (t *QueryTask) executeByQueryView(ctx context.Context) error {
 	legacy := t.viewQueryClient.Legacy()
 	// Refresh applies to new requests, not retries. Retained-plan requery stays on Batch.
-	enableReduceStream := t.queryViewPlans == nil && paramtable.Get().ProxyCfg.EnableReduceStream.GetAsBool()
+	enableReduceStream := !t.GetCollectQueryReadUsage() && t.queryViewPlans == nil && paramtable.Get().ProxyCfg.EnableReduceStream.GetAsBool()
 	reduceStreamChunkBytes := paramtable.Get().ProxyCfg.ReduceStreamChunkBytes.GetAsInt()
 	request := &queryclient.LegacyQueryRequest{
 		Req: t.RetrieveRequest, Plans: t.queryViewPlans, Schema: t.schema.CollectionSchema,
@@ -1284,6 +1264,15 @@ func (t *QueryTask) PostExecute(ctx context.Context) error {
 			return true
 		})
 	}
+	var readUsage *internalpb.QueryReadUsage
+	if t.GetCollectQueryReadUsage() {
+		readUsage = &internalpb.QueryReadUsage{}
+		for _, result := range toReduceResults {
+			if err := querymeter.AddReadUsage(readUsage, result.GetCostAggregation().GetQueryReadUsage()); err != nil {
+				return err
+			}
+		}
+	}
 	recordExecFeatures(!t.internalTask && t.plan.GetPlanOptions().GetCollectFeatureBits(), execBits, t.storageCost.ScannedRemoteBytes)
 
 	metrics.ProxyDecodeResultLatency.WithLabelValues(strconv.FormatInt(paramtable.GetNodeID(), 10), t.getQueryLabel()).Observe(0.0)
@@ -1360,6 +1349,23 @@ func (t *QueryTask) PostExecute(ctx context.Context) error {
 	}
 	if err := t.formatTimeFields(ctx); err != nil {
 		return err
+	}
+	t.readUsage = readUsage
+	if readUsage != nil && !t.internalTask {
+		returnedBytes, err := storage.LogicalQueryResultBytes(t.result.GetFieldsData(), t.schema.CollectionSchema)
+		if err != nil {
+			return err
+		}
+		// The element offsets are returned INT64 values alongside the fields.
+		for _, indices := range t.result.GetElementIndices() {
+			if err := querymeter.AddDataBytes(readUsage, 8*uint64(len(indices.GetIndices().GetData()))); err != nil {
+				return err
+			}
+		}
+		t.usageBytes, err = querymeter.BillableBytes(readUsage, returnedBytes)
+		if err != nil {
+			return err
+		}
 	}
 	if t.executePath != "" {
 		// After the reduce: Query reduces across shards here, Materialize
@@ -1563,7 +1569,7 @@ func (t *QueryTask) shardRequest(nodeID int64, channel string) (req *querypb.Que
 }
 
 func (t *QueryTask) queryShard(ctx context.Context, nodeID int64, qn types.QueryNodeClient, channel string) error {
-	ctx = retry.WithMaxAttemptsContext(ctx, 1)
+	ctx = grpcclient.WithFailFastOnOverload(retry.WithMaxAttemptsContext(ctx, 1))
 	req, skip := t.shardRequest(nodeID, channel)
 	if skip {
 		return nil

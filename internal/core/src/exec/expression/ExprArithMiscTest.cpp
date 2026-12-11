@@ -22,6 +22,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -919,5 +920,186 @@ TEST(Expr, TestNullPredicatesAcrossScalarTypes) {
                 }
             }
         }
+    }
+}
+
+// issue #56291: integer division / modulo by -1. INT64_MIN / -1 overflows (and
+// traps with SIGFPE on x86), so it must raise ExprInvalid; every other row
+// divides to -x, and x % -1 is always 0.
+TEST(Expr, TestArithDivModByMinusOne) {
+    constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
+    constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+    auto schema = std::make_shared<Schema>();
+    schema->AddDebugField(
+        "fakevec", DataType::VECTOR_FLOAT, 16, knowhere::metric::L2);
+    auto pk_fid = schema->AddDebugField("pk", DataType::INT64);
+    auto min_fid = schema->AddDebugField("with_min", DataType::INT64);
+    auto safe_fid = schema->AddDebugField("safe", DataType::INT64);
+    auto i8_fid = schema->AddDebugField("i8", DataType::INT8);
+    auto null_fid = schema->AddDebugField("nullable", DataType::INT64, true);
+    auto json_fid = schema->AddDebugField("json", DataType::JSON);
+    schema->set_primary_field_id(pk_fid);
+
+    const int N = 8;
+    const std::vector<int64_t> with_min = {kMin, -5, 0, 7, kMax, 1, -1, 3};
+    const std::vector<int64_t> safe = {kMin + 1, -5, 0, 7, kMax, 5, -1, 3};
+    const std::vector<int32_t> i8 = {-128, -5, 0, 7, 127, 1, -1, 3};
+    const std::vector<int64_t> nullable = {-5, 0, 5, 1, 2, 3, -1, 4};
+    const std::vector<bool> nullable_valid = {
+        true, false, true, false, true, false, true, false};
+
+    auto raw = DataGen(schema, N);
+    for (auto& fd : *raw.raw_->mutable_fields_data()) {
+        auto fid = FieldId(fd.field_id());
+        if (fid == min_fid || fid == safe_fid || fid == null_fid) {
+            const auto& src = fid == min_fid    ? with_min
+                              : fid == safe_fid ? safe
+                                                : nullable;
+            auto* d = fd.mutable_scalars()->mutable_long_data()->mutable_data();
+            d->Clear();
+            d->Add(src.begin(), src.end());
+            if (fid == null_fid) {
+                fd.clear_valid_data();
+                for (bool v : nullable_valid) {
+                    fd.add_valid_data(v);
+                }
+            }
+        } else if (fid == i8_fid) {
+            auto* d = fd.mutable_scalars()->mutable_int_data()->mutable_data();
+            d->Clear();
+            d->Add(i8.begin(), i8.end());
+        } else if (fid == json_fid) {
+            auto* d = fd.mutable_scalars()->mutable_json_data()->mutable_data();
+            d->Clear();
+            for (auto v : with_min) {
+                d->Add(R"({"a":)" + std::to_string(v) + "}");
+            }
+        }
+    }
+
+    auto make_expr = [](FieldId fid,
+                        DataType type,
+                        std::vector<std::string> path,
+                        proto::plan::OpType op,
+                        proto::plan::ArithOpType arith,
+                        int64_t value) {
+        proto::plan::GenericValue v;
+        v.set_int64_val(value);
+        proto::plan::GenericValue r;
+        r.set_int64_val(-1);
+        return std::make_shared<expr::BinaryArithOpEvalRangeExpr>(
+            expr::ColumnInfo(fid, type, path), op, arith, v, r);
+    };
+    auto expect_invalid = [](auto&& fn) {
+        try {
+            fn();
+            ADD_FAILURE() << "expected ExprInvalid";
+        } catch (const SegcoreError& e) {
+            EXPECT_EQ(e.get_error_code(), ErrorCode::ExprInvalid) << e.what();
+        }
+    };
+
+    auto sealed = CreateSealedSegment(schema);
+    LoadGeneratedDataIntoSegment(raw, sealed.get());
+    auto growing = CreateGrowingSegment(schema, empty_index_meta);
+    growing->PreInsert(N);
+    growing->Insert(
+        0, N, raw.row_ids_.data(), raw.timestamps_.data(), raw.SharedRaw());
+
+    using OpType = proto::plan::OpType;
+    using Arith = proto::plan::ArithOpType;
+    for (auto* seg : std::vector<segcore::SegmentInternalInterface*>{
+             sealed.get(), growing.get()}) {
+        auto run = [&](const expr::TypedExprPtr& e) {
+            auto node =
+                std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID, e);
+            return ExecuteQueryExpr(node, seg, N, MAX_TIMESTAMP);
+        };
+
+        // Div without INT64_MIN: -x compared with value.
+        auto r = run(make_expr(
+            safe_fid, DataType::INT64, {}, OpType::Equal, Arith::Div, -5));
+        for (int i = 0; i < N; ++i) {
+            EXPECT_EQ(r[i], -safe[i] == -5) << i;
+        }
+        r = run(make_expr(
+            safe_fid, DataType::INT64, {}, OpType::GreaterThan, Arith::Div, 0));
+        for (int i = 0; i < N; ++i) {
+            EXPECT_EQ(r[i], -safe[i] > 0) << i;
+        }
+        // Narrow ints are promoted to int64: -(-128) == 128, no overflow.
+        r = run(make_expr(
+            i8_fid, DataType::INT8, {}, OpType::Equal, Arith::Div, 128));
+        for (int i = 0; i < N; ++i) {
+            EXPECT_EQ(r[i], -int64_t(i8[i]) == 128) << i;
+        }
+        // Div with an INT64_MIN row: error, not a crash.
+        expect_invalid([&] {
+            run(make_expr(
+                min_fid, DataType::INT64, {}, OpType::Equal, Arith::Div, 0));
+        });
+        expect_invalid([&] {
+            run(make_expr(
+                json_fid, DataType::JSON, {"a"}, OpType::Equal, Arith::Div, 0));
+        });
+        // Mod by -1 is 0 for every row, INT64_MIN included.
+        r = run(make_expr(
+            min_fid, DataType::INT64, {}, OpType::Equal, Arith::Mod, 0));
+        for (int i = 0; i < N; ++i) {
+            EXPECT_TRUE(r[i]) << i;
+        }
+        r = run(make_expr(
+            min_fid, DataType::INT64, {}, OpType::NotEqual, Arith::Mod, 0));
+        for (int i = 0; i < N; ++i) {
+            EXPECT_FALSE(r[i]) << i;
+        }
+        r = run(make_expr(
+            json_fid, DataType::JSON, {"a"}, OpType::Equal, Arith::Mod, 0));
+        for (int i = 0; i < N; ++i) {
+            EXPECT_TRUE(r[i]) << i;
+        }
+        // Nullable: null rows never match.
+        r = run(make_expr(
+            null_fid, DataType::INT64, {}, OpType::Equal, Arith::Mod, 0));
+        for (int i = 0; i < N; ++i) {
+            EXPECT_EQ(r[i], nullable_valid[i]) << i;
+        }
+        r = run(make_expr(
+            null_fid, DataType::INT64, {}, OpType::Equal, Arith::Div, -5));
+        for (int i = 0; i < N; ++i) {
+            EXPECT_EQ(r[i], nullable_valid[i] && -nullable[i] == -5) << i;
+        }
+
+        // Random (offsets) path.
+        FixedVector<int32_t> offsets{1, 3, 5, 7};
+        auto div_node = std::make_shared<plan::FilterBitsNode>(
+            DEFAULT_PLANNODE_ID,
+            make_expr(
+                safe_fid, DataType::INT64, {}, OpType::Equal, Arith::Div, -5));
+        auto col = test::gen_filter_res(
+            div_node.get(), seg, N, MAX_TIMESTAMP, &offsets);
+        ASSERT_EQ(col->size(), offsets.size());
+        TargetBitmapView bits(col->GetRawData(), col->size());
+        for (size_t i = 0; i < offsets.size(); ++i) {
+            EXPECT_EQ(bool(bits[i]), -safe[offsets[i]] == -5) << i;
+        }
+        FixedVector<int32_t> min_offsets{0, 2};
+        auto mod_node = std::make_shared<plan::FilterBitsNode>(
+            DEFAULT_PLANNODE_ID,
+            make_expr(
+                min_fid, DataType::INT64, {}, OpType::Equal, Arith::Mod, 0));
+        col = test::gen_filter_res(
+            mod_node.get(), seg, N, MAX_TIMESTAMP, &min_offsets);
+        TargetBitmapView mod_bits(col->GetRawData(), col->size());
+        EXPECT_TRUE(mod_bits[0]);
+        EXPECT_TRUE(mod_bits[1]);
+        auto bad_node = std::make_shared<plan::FilterBitsNode>(
+            DEFAULT_PLANNODE_ID,
+            make_expr(
+                min_fid, DataType::INT64, {}, OpType::Equal, Arith::Div, 0));
+        expect_invalid([&] {
+            test::gen_filter_res(
+                bad_node.get(), seg, N, MAX_TIMESTAMP, &min_offsets);
+        });
     }
 }

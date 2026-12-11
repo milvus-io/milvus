@@ -12,13 +12,24 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
 
+func (m *VChannelRecoveryModule) acceptsQueryVersionLocked(version qviews.DataVersion) bool {
+	return !m.removed && m.vchannelView != nil && m.vchannelView.IsActive() && version.GTE(m.vchannelView.SegmentDataVersionSummary())
+}
+
+func (m *VChannelRecoveryModule) oldestQueryVersionLocked() (qviews.DataVersion, bool) {
+	if m.queryRetention != nil {
+		return m.queryRetention.OldestDataVersion(m.vchannel)
+	}
+	return m.queryResources.OldestDataVersion()
+}
+
 func (m *VChannelRecoveryModule) AcquireQueryResource(req snview.AcquireResource) {
 	if req.Meta == nil || req.Meta.GetVchannel() != m.vchannel {
 		panic("query view vchannel does not match recovery module")
 	}
 	m.mu.Lock()
 	requested := qviews.FromProtoDataVersion(req.Meta.GetVersion().GetDataVersion())
-	if m.removed || m.vchannelView == nil || !m.vchannelView.IsActive() || !requested.GTE(m.vchannelView.SegmentDataVersionSummary()) {
+	if !m.acceptsQueryVersionLocked(requested) {
 		m.queryResources.Reject(req)
 		m.mu.Unlock()
 		return
@@ -45,6 +56,9 @@ func (m *VChannelRecoveryModule) QueryRuntime(key qviews.QueryViewKey) (*queryre
 }
 
 func (m *VChannelRecoveryModule) QueryReadRuntime(key qviews.QueryViewKey) (*queryresource.ReadRuntime, bool) {
+	if m.queryResources == nil {
+		return nil, false
+	}
 	return m.queryResources.ReadRuntime(key)
 }
 
@@ -173,28 +187,17 @@ func deleteReplayStartAfter(snapshot walview.VisibleSegmentSnapshot) uint64 {
 	return minCreateTimeTick - 1
 }
 
-// refreshQueryRetentionLocked protects both local recovery and QueryView
-// replay. Until distributed View retention is recovered, retain the complete
-// Transform suffix from collection creation even after all local Segments go.
-func (m *VChannelRecoveryModule) refreshQueryRetentionLocked() {
+// initializeDataViewRetentionLocked restores the origin pin before background GC.
+// Missing legacy metadata stays at zero until Coord supplies a safe frontier.
+func (m *VChannelRecoveryModule) initializeDataViewRetentionLocked() {
 	if m.summaryManager == nil {
 		return
 	}
-	// A fresh module exists before it observes CreateCollection. Pin the
-	// unknown prefix until that message establishes the collection origin.
-	var floor uint64
+	var origin uint64
 	if m.vchannelView != nil {
-		floor = m.vchannelView.AssignmentMeta().GetCreateCollectionTimeTick()
+		origin = m.vchannelView.AssignmentMeta().GetCreateCollectionTimeTick()
 	}
-	for _, segment := range m.segments {
-		created := segment.CreateTimeTick()
-		if created == 0 {
-			floor = 0
-			break
-		}
-		floor = min(floor, created-1)
-	}
-	m.summaryManager.SetQueryRetention(m.vchannel, floor)
+	m.summaryManager.SetDataViewRetention(m.vchannel, origin)
 }
 
 func (m *VChannelRecoveryModule) publishSegmentSealedLocked(id int64) {
@@ -225,7 +228,9 @@ func (m *VChannelRecoveryModule) ObserveQueryBarrier(ctx context.Context, timeti
 		m.queryBarrierTimeTick = timetick
 		m.queryObservedTimeTick = max(m.queryObservedTimeTick, timetick)
 		m.observeQueryResourceEvent(ctx, walview.VChannelResourceEvent{QueryBarrier: &walview.QueryBarrierEvent{TimeTick: timetick}})
-		m.queryResources.TryBuildLocked(m.queryWALViewLocked)
+		if m.queryResources != nil {
+			m.queryResources.TryBuildLocked(m.queryWALViewLocked)
+		}
 	}
 	return true
 }

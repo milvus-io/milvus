@@ -48,9 +48,8 @@ class JsonTakeColumn : public Base {
 
     mutable int take_calls = 0;
 
-    ChunkedColumnInterface::TakeResultPtr
-    Take(OpContext* ctx,
-         ChunkedColumnInterface::TakeOptions options) const override {
+    ColumnInterface::TakeResultPtr
+    Take(OpContext* ctx, ColumnInterface::TakeOptions options) const override {
         ++take_calls;
         EXPECT_EQ(options.pin_policy, TakePinPolicy::Batch);
         return Base::Take(ctx, std::move(options));
@@ -251,7 +250,7 @@ class SealedJsonTakeTest
     std::vector<std::string> values_;
     std::filesystem::path dir_;
     std::shared_ptr<ChunkedColumnGroup> group_;
-    std::shared_ptr<ChunkedColumnInterface> column_;
+    std::shared_ptr<ChunkStorage> column_;
     std::unique_ptr<ChunkedSegmentSealedImpl> segment_;
 };
 

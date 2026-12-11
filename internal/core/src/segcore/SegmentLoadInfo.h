@@ -42,6 +42,15 @@
 
 namespace milvus::segcore {
 
+struct PublishedSegmentState;
+
+// Both projections come from the same immutable manifest revision. A populated
+// groups pointer with null struct_bindings denotes a legacy manifest.
+struct ManifestFieldMetadata {
+    std::shared_ptr<milvus_storage::api::ColumnGroups> groups;
+    std::shared_ptr<const ExternalStructBindings> struct_bindings;
+};
+
 /**
  * @brief Structure representing the difference between two SegmentLoadInfos,
  *       used for reopening segments.
@@ -83,7 +92,11 @@ struct LoadDiff {
     std::vector<std::pair<int, std::vector<FieldId>>>
         column_groups_to_lazyreplace;
 
-    std::vector<FieldId> fields_to_reload;
+    // Attempt interim construction after these raw fields are prepared. Target
+    // persisted indexes and interim indexes retained from the input snapshot
+    // are excluded before any load task starts; data/config checks remain local.
+    // A group builds serially, preserving the field loader's peak concurrency.
+    std::vector<std::vector<FieldId>> interim_indexes_to_build;
 
     // Indexes that need to be dropped (field_id set)
     std::set<FieldId> indexes_to_drop;
@@ -121,7 +134,8 @@ struct LoadDiff {
     // JSON stats that need to be dropped
     std::unordered_set<FieldId> json_stats_to_drop;
 
-    // Text fields that need text indexes created from raw data
+    // Text builds scheduled from raw data. Defaults for any field here (and
+    // other fields) are filled before these builds run.
     std::unordered_set<FieldId> text_indexes_to_create;
 
     // External collections with manifest should bypass ComputeDiffColumnGroups
@@ -143,7 +157,7 @@ struct LoadDiff {
                !column_groups_to_replace.empty() ||
                !column_groups_to_lazyload.empty() ||
                !column_groups_to_lazyreplace.empty() ||
-               !fields_to_reload.empty() || !indexes_to_drop.empty() ||
+               !interim_indexes_to_build.empty() || !indexes_to_drop.empty() ||
                !json_indexes_to_drop.empty() || !field_data_to_drop.empty() ||
                !fields_to_fill_default.empty() ||
                !text_indexes_to_load.empty() || !json_stats_to_load.empty() ||
@@ -383,6 +397,22 @@ struct LoadDiff {
         }
         oss << "], ";
 
+        oss << "interim_indexes_to_build=[";
+        first = true;
+        for (const auto& group : interim_indexes_to_build) {
+            if (!first)
+                oss << ", ";
+            first = false;
+            oss << "[";
+            for (size_t i = 0; i < group.size(); ++i) {
+                if (i != 0)
+                    oss << ", ";
+                oss << group[i].get();
+            }
+            oss << "]";
+        }
+        oss << "], ";
+
         // manifest_updated and new_manifest_path
         oss << "manifest_updated=" << (manifest_updated ? "true" : "false");
         if (manifest_updated) {
@@ -419,7 +449,8 @@ class SegmentLoadInfo {
     PrepareForLoad(const ProtoType& info,
                    SealedFieldLayoutPtr fields,
                    const SegmentLoadInfo& current,
-                   bool restrict_to_load_fields = false);
+                   bool restrict_to_load_fields = false,
+                   ManifestFieldMetadata metadata = {});
 
     explicit SegmentLoadInfo(const ProtoType& info, SchemaPtr schema)
         : SegmentLoadInfo(info,
@@ -472,7 +503,7 @@ class SegmentLoadInfo {
           json_index_path_cache_(other.json_index_path_cache_),
           field_index_has_raw_data_(other.field_index_has_raw_data_),
           fields_filled_with_default_(other.fields_filled_with_default_),
-          column_groups_(other.column_groups_),
+          manifest_metadata_(other.manifest_metadata_),
           created_text_indexes_(other.created_text_indexes_) {
         BuildFieldBinlogCache();
     }
@@ -493,7 +524,7 @@ class SegmentLoadInfo {
           fields_filled_with_default_(
               std::move(other.fields_filled_with_default_)),
           field_binlog_cache_(std::move(other.field_binlog_cache_)),
-          column_groups_(std::move(other.column_groups_)),
+          manifest_metadata_(std::move(other.manifest_metadata_)),
           created_text_indexes_(std::move(other.created_text_indexes_)) {
     }
 
@@ -513,7 +544,7 @@ class SegmentLoadInfo {
             field_index_id_cache_ = other.field_index_id_cache_;
             json_index_path_cache_ = other.json_index_path_cache_;
             field_index_has_raw_data_ = other.field_index_has_raw_data_;
-            column_groups_ = other.column_groups_;
+            manifest_metadata_ = other.manifest_metadata_;
             fields_filled_with_default_ = other.fields_filled_with_default_;
             created_text_indexes_ = other.created_text_indexes_;
             BuildFieldBinlogCache();
@@ -540,7 +571,7 @@ class SegmentLoadInfo {
             fields_filled_with_default_ =
                 std::move(other.fields_filled_with_default_);
             field_binlog_cache_ = std::move(other.field_binlog_cache_);
-            column_groups_ = std::move(other.column_groups_);
+            manifest_metadata_ = std::move(other.manifest_metadata_);
             created_text_indexes_ = std::move(other.created_text_indexes_);
         }
         return *this;
@@ -851,6 +882,21 @@ class SegmentLoadInfo {
     [[nodiscard]] std::shared_ptr<milvus_storage::api::ColumnGroups>
     GetColumnGroups() const;
 
+    [[nodiscard]] std::shared_ptr<milvus_storage::api::ColumnGroups>
+    GetCachedColumnGroups() const {
+        return manifest_metadata_.groups;
+    }
+
+    const ManifestFieldMetadata&
+    GetCachedManifestMetadata() const {
+        return manifest_metadata_;
+    }
+
+    void
+    SetCachedManifestMetadata(ManifestFieldMetadata metadata) {
+        manifest_metadata_ = std::move(metadata);
+    }
+
     // Bind the logical layout to this immutable manifest revision before diffing
     // or publishing its reader. Legacy manifests keep identity mapping.
     SealedFieldLayoutPtr
@@ -884,7 +930,7 @@ class SegmentLoadInfo {
     void
     SetColumnGroupsForTesting(
         std::shared_ptr<milvus_storage::api::ColumnGroups> cg) {
-        column_groups_ = std::move(cg);
+        manifest_metadata_ = {std::move(cg), nullptr};
     }
 
     // ==================== Stats & Delta Logs ====================
@@ -1000,6 +1046,11 @@ class SegmentLoadInfo {
         created_text_indexes_.insert(field_id);
     }
 
+    void
+    ClearTextIndexCreated(FieldId field_id) {
+        created_text_indexes_.erase(field_id);
+    }
+
     [[nodiscard]] bool
     HasTextIndexCreated(FieldId field_id) const {
         return created_text_indexes_.find(field_id) !=
@@ -1041,14 +1092,21 @@ class SegmentLoadInfo {
      * - Caller should reload all fields via the new manifest at runtime
      *   (since manifest content can only be obtained through runtime APIs)
      *
+     * @param existing_snapshot Immutable state captured before this load;
+     * nullptr means there are no existing runtime resources.
      * @param new_info The new SegmentLoadInfo to compare against
      * @return LoadDiff containing the differences
      */
     [[nodiscard]] LoadDiff
-    ComputeDiff(SegmentLoadInfo& new_info, const SealedFieldLayoutPtr& fields);
+    ComputeDiff(SegmentLoadInfo& new_info,
+                const SealedFieldLayoutPtr& fields,
+                const std::shared_ptr<const PublishedSegmentState>&
+                    existing_snapshot = {});
 
     /**
      * @brief Get the LoadDiff from the current SegmentLoadInfo
+     * @param existing_snapshot Immutable state captured before this load;
+     * nullptr means there are no existing runtime resources.
      *
      * This method produces a LoadDiff that describes what needs to be loaded when 
      * load with current load info.
@@ -1056,7 +1114,9 @@ class SegmentLoadInfo {
      * @return LoadDiff containing the differences
      */
     [[nodiscard]] LoadDiff
-    GetLoadDiff(const SealedFieldLayoutPtr& fields);
+    GetLoadDiff(const SealedFieldLayoutPtr& fields,
+                const std::shared_ptr<const PublishedSegmentState>&
+                    existing_snapshot = {});
 
     // ==================== Underlying Proto Access ====================
 
@@ -1292,24 +1352,42 @@ class SegmentLoadInfo {
         }
     }
 
+    bool
+    IndexSkipsRawFieldData(FieldId field_id,
+                           const SealedFieldLayoutPtr& fields) const {
+        return FieldIndexHasRawData(field_id) ||
+               (field_index_id_cache_.count(field_id) != 0 &&
+                fields->IsBM25FunctionOutput(field_id));
+    }
+
     void
     ComputeDiffIndexes(LoadDiff& diff, SegmentLoadInfo& new_info);
 
     void
-    ComputeDiffBinlogs(LoadDiff& diff, SegmentLoadInfo& new_info);
+    ComputeDiffBinlogs(LoadDiff& diff,
+                       SegmentLoadInfo& new_info,
+                       const SealedFieldLayoutPtr& old_fields,
+                       const SealedFieldLayoutPtr& fields);
 
     void
     ComputeDiffColumnGroups(LoadDiff& diff,
                             SegmentLoadInfo& new_info,
+                            const SealedFieldLayoutPtr& old_fields,
                             const SealedFieldLayoutPtr& fields);
 
+    // Plan construction from the target index identities and raw-field actions.
     void
-    ComputeDiffReloadFields(LoadDiff& diff, SegmentLoadInfo& new_info);
+    ComputeInterimIndexes(LoadDiff& diff,
+                          const SealedFieldLayoutPtr& fields,
+                          const std::shared_ptr<const PublishedSegmentState>&
+                              existing_snapshot) const;
 
     void
-    ComputeDiffDefaultFields(LoadDiff& diff,
-                             SegmentLoadInfo& new_info,
-                             const SealedFieldLayoutPtr& fields);
+    ComputeDiffDefaultFields(
+        LoadDiff& diff,
+        SegmentLoadInfo& new_info,
+        const SealedFieldLayoutPtr& fields,
+        const std::shared_ptr<const PublishedSegmentState>& existing_snapshot);
 
     void
     ComputeDiffTextIndexes(LoadDiff& diff,
@@ -1363,7 +1441,7 @@ class SegmentLoadInfo {
     // Cache for column groups metadata (used with manifest mode). Mutable so
     // GetColumnGroups() can be const — the cache is a memoization of an
     // immutable manifest path.
-    mutable std::shared_ptr<milvus_storage::api::ColumnGroups> column_groups_;
+    mutable ManifestFieldMetadata manifest_metadata_;
 
     // Field IDs where text indexes were created from raw data (not loaded from files)
     // These should NOT be re-loaded in diff computation

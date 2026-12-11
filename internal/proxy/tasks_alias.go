@@ -126,6 +126,7 @@ const (
 	ReduceStopForBestKey   = dql.ReduceStopForBestKey
 	RoundDecimalKey        = dql.RoundDecimalKey
 	SearchIterBatchSizeKey = dql.SearchIterBatchSizeKey
+	SearchIterCursorKey    = dql.SearchIterCursorKey
 	SearchIterIdKey        = dql.SearchIterIdKey
 	SearchIterLastBoundKey = dql.SearchIterLastBoundKey
 	StrictCastKey          = dql.StrictCastKey
@@ -140,6 +141,8 @@ const (
 
 var (
 	NewSearchTask                            = dql.NewSearchTask
+	NewHybridSearchTask                      = dql.NewHybridSearchTask
+	ExplainSearch                            = dql.ExplainSearch
 	NewQueryTask                             = dql.NewQueryTask
 	NewGetStatisticsTask                     = dql.NewGetStatisticsTask
 	NewGetCollectionStatisticsTask           = dql.NewGetCollectionStatisticsTask

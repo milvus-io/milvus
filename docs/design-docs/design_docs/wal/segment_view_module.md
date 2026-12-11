@@ -229,32 +229,42 @@ object. GC/Defrag removes it later.
 
 ### 6.1 Legacy Flusher Migration
 
-Migration reconciles the union of StreamingNode allocations and DataCoord
-unflushed segments. DataCoord binlogs, row counts, and DmlPosition supply the
-durable prefix; the old allocation observation checkpoint is not a persistence
-frontier. A DataCoord-only segment uses its stored SchemaVersion and first data
-position to recover the prefix. Missing DataCoord entries are queried separately
-and may be discarded only when replay is guaranteed to include CreateSegment.
+A writer holding the catalog term migrates each VChannel and assignment once.
+An absent `recovery_version` denotes a legacy record. A v2 VChannel owns its
+schema history, including the separately stored schema keys. Its version applies
+only to that VChannel. Each v2 assignment owns its lifecycle and durable data
+prefix. A retry loads these records from the SN catalog. While the PChannel
+checkpoint is v1 the writer still enumerates DataCoord's recovery lists to
+discover assignments missing locally.
 
-An unfinished segment whose allocation was retired or sealed recovers in durable
-`SEALED` state. It cannot receive new allocations, but accepts replayed Inserts
-after its durable frontier. At RecoveryBarrier it schedules the remaining packs
-and final L1 commit. Intermediate pack snapshots remain SEALED so a crash retries
-final publication without losing the seal intent. Flushing/Flushed/Dropped
-DataCoord segments require no more insert-tail recovery.
+The 3.0 SN removed an allocation when it observed Flush. Its flusher committed
+the segment to DataCoord independently. An unfinished segment with a retired
+allocation recovers SEALED, with its binlogs, durable row count and DML position.
+A DataCoord StartPosition can identify the first unpersisted Insert. Only a
+durable DML position confirms rows of a retired allocation. Without one, the
+segment checkpoint stays zero and replay includes that first Insert. An unknown
+creation timestamp stays zero so that delete replay uses a conservative floor.
+The upgrade writer appends a PChannel-local FlushAll before its startup
+RecoveryBarrier. Even an empty sealed allocation can retire at this WAL boundary. Recovery persists any outstanding Inserts and
+completes the flush. New allocations go to a live growing segment.
 
-Before deleting any old allocation metadata, migration persists the conservative
-physical replay checkpoint with the legacy format marker and current owner term.
-It then writes component snapshots/removals and publishes the new format marker
-last. A crash during a chunked catalog update therefore reopens at the safe cursor
-and reruns migration instead of skipping the removed allocation's creation.
+For an original streaming segment that DataCoord reports as Flushed or Dropped,
+persist a v2 TOMBSTONED assignment even when the SN key is absent. This includes
+a retained original input to compaction. Compaction outputs, imports and L0
+segments have no original L1 CreateSegment to suppress. Retain the opening
+identity and a checkpoint covering Create, and carry the first sealed DataVersion
+when DataCoord has one. An unversioned terminal segment needs no binlog copy.
+Both writer replay and replica query recovery consult the tombstone when an old
+CreateSegment occurs in their retained tail. Existing checkpoint, replica and
+query retention rules govern its removal.
 
-The legacy rewind retains its inclusive seek timestamp for migration retry and
-component reconstruction. The final V2 checkpoint uses the same physical start
-with global TimeTick zero: a legacy seek timestamp does not prove completion of
-that message. Component checkpoints and the independent control frontier are
-preserved. Normal replay rebuilds the completed global prefix, including Inserts
-and CreateSegment at the old boundary, also after a crash following V2 publication.
+Before its first component write, the migration pins its inclusive scanner seek
+under `legacy-replay-anchor`. The writer starts its scanner there and the old
+checkpoint remains visible to readers. A restart can therefore recover after
+any component batch or a lost write response. Ordinary checkpoint persistence
+publishes the first v2 position from the acknowledged WAL prefix bounded by
+Summary LastAcked and removes the anchor in the same transaction. The writer
+can then admit appends and readers can bootstrap from the committed position.
 
 ## 7. Cleanup
 

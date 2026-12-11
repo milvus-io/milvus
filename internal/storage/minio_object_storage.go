@@ -25,13 +25,11 @@ import (
 
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
+	objectstore "github.com/milvus-io/milvus/pkg/v3/objectstorage/store"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 var _ ObjectStorage = (*MinioObjectStorage)(nil)
-
-// minio-go caps a single CopyObject request at 5 GiB, regardless of the configured threshold.
-const minioSingleCopyObjectMaxSize = 5 * 1024 * 1024 * 1024
 
 type MinioObjectStorage struct {
 	*minio.Client
@@ -71,12 +69,12 @@ func (minioObjectStorage *MinioObjectStorage) GetObject(ctx context.Context, buc
 		err := opts.SetRange(offset, end)
 		if err != nil {
 			mlog.Warn(ctx, "failed to set range", mlog.String("bucket", bucketName), mlog.String("path", objectName), mlog.Err(err))
-			return nil, mapObjectStorageError(objectName, err)
+			return nil, objectstorage.ToMilvusIoError(objectName, err)
 		}
 	}
 	object, err := minioObjectStorage.Client.GetObject(ctx, bucketName, objectName, opts)
 	if err != nil {
-		return nil, mapObjectStorageError(objectName, err)
+		return nil, objectstorage.ToMilvusIoError(objectName, err)
 	}
 	return &ObjectReader{
 		Object: object,
@@ -85,7 +83,7 @@ func (minioObjectStorage *MinioObjectStorage) GetObject(ctx context.Context, buc
 
 func (minioObjectStorage *MinioObjectStorage) PutObject(ctx context.Context, bucketName, objectName string, reader io.Reader, objectSize int64) error {
 	_, err := minioObjectStorage.Client.PutObject(ctx, bucketName, objectName, reader, objectSize, minioObjectStorage.putObjectOptions())
-	return mapObjectStorageError(objectName, err)
+	return objectstorage.ToMilvusIoError(objectName, err)
 }
 
 func (minioObjectStorage *MinioObjectStorage) putObjectOptions() minio.PutObjectOptions {
@@ -99,7 +97,7 @@ func (minioObjectStorage *MinioObjectStorage) putObjectOptions() minio.PutObject
 
 func (minioObjectStorage *MinioObjectStorage) StatObject(ctx context.Context, bucketName, objectName string) (int64, error) {
 	info, err := minioObjectStorage.Client.StatObject(ctx, bucketName, objectName, minio.StatObjectOptions{})
-	return info.Size, mapObjectStorageError(objectName, err)
+	return info.Size, objectstorage.ToMilvusIoError(objectName, err)
 }
 
 func (minioObjectStorage *MinioObjectStorage) WalkWithObjects(ctx context.Context, bucketName string, prefix string, recursive bool, walkFunc ChunkObjectWalkFunc) (err error) {
@@ -115,7 +113,7 @@ func (minioObjectStorage *MinioObjectStorage) WalkWithObjects(ctx context.Contex
 
 	for object := range in {
 		if object.Err != nil {
-			return mapObjectStorageError(prefix, object.Err)
+			return objectstorage.ToMilvusIoError(prefix, object.Err)
 		}
 		if !walkFunc(&ChunkObjectInfo{FilePath: object.Key, ModifyTime: object.LastModified}) {
 			return nil
@@ -129,7 +127,7 @@ func (minioObjectStorage *MinioObjectStorage) RemoveObject(ctx context.Context, 
 	if isDeleteSucceededWithOK(err) {
 		return nil
 	}
-	return mapObjectStorageError(objectName, err)
+	return objectstorage.ToMilvusIoError(objectName, err)
 }
 
 // isDeleteSucceededWithOK reports whether a RemoveObject error only says that the
@@ -145,28 +143,24 @@ func isDeleteSucceededWithOK(err error) bool {
 }
 
 func (minioObjectStorage *MinioObjectStorage) CopyObjectCrossBucket(ctx context.Context, srcBucket, srcObjectName, dstBucket, dstObjectName string) error {
-	singleCopyMaxSize := min(paramtable.Get().MinioCfg.MultipartCopyThreshold.GetAsInt64(), minioSingleCopyObjectMaxSize)
-	srcOpts := minio.CopySrcOptions{
-		Bucket: srcBucket,
-		Object: srcObjectName,
-	}
-	dstOpts := minio.CopyDestOptions{
-		Bucket: dstBucket,
-		Object: dstObjectName,
-	}
-	srcInfo, err := minioObjectStorage.Client.StatObject(ctx, srcBucket, srcObjectName, minio.StatObjectOptions{})
+	_, err := minioObjectStorage.CopyObjectCrossBucketAndGetSize(ctx, srcBucket, srcObjectName, dstBucket, dstObjectName)
+	return err
+}
+
+// CopyObjectCrossBucketAndGetSize resolves Milvus configuration at the boundary;
+// the public object store shares the existing client and provider-side implementation.
+func (s *MinioObjectStorage) CopyObjectCrossBucketAndGetSize(ctx context.Context, srcBucket, srcObjectName, dstBucket, dstObjectName string) (int64, error) {
+	options := objectstore.DefaultS3Options()
+	options.MultipartThreshold = paramtable.Get().MinioCfg.MultipartCopyThreshold.GetAsInt64()
+	options.PartSize = paramtable.Get().MinioCfg.MultipartCopyPartSize.GetAsInt64()
+	options.DisableMultipart = s.cloudProvider == objectstorage.CloudProviderGCP
+	store, err := objectstore.NewS3Store(s.Client, options)
 	if err != nil {
-		return mapObjectStorageError(srcObjectName, err)
+		return 0, err
 	}
-	// GCS's XML API has no multipart copy: x-amz-copy-source-range (emitted by
-	// ComposeObject) has no x-goog-* equivalent. Its whole-object copy has no
-	// 5GiB cap though, so GCP always takes the single-copy path.
-	if srcInfo.Size <= singleCopyMaxSize || minioObjectStorage.cloudProvider == objectstorage.CloudProviderGCP {
-		_, err = minioObjectStorage.CopyObject(ctx, dstOpts, srcOpts)
-		return mapObjectStorageError(srcObjectName, err)
-	}
-	// Copy larger objects in parts to reduce the work per request. ComposeObject
-	// runs provider-side and avoids streaming snapshot data through Milvus.
-	_, err = minioObjectStorage.ComposeObject(ctx, dstOpts, srcOpts)
-	return mapObjectStorageError(srcObjectName, err)
+	size, err := store.Copy(ctx, objectstore.CopyRequest{
+		Source:      objectstore.Object{Bucket: srcBucket, Key: srcObjectName},
+		Destination: objectstore.Object{Bucket: dstBucket, Key: dstObjectName},
+	})
+	return size, objectstorage.ToMilvusIoError(srcObjectName, err)
 }

@@ -154,6 +154,7 @@ StrictGroupSearchInfo(const SearchInfo& original, int64_t remaining_topk) {
     info.topk_ = remaining_topk;
     info.group_by_field_ids_.clear();
     info.group_size_ = 1;
+    info.max_group_size_ = 0;
     info.strict_group_size_ = false;
     info.iterative_filter_execution = false;
     info.iterator_v2_info_.reset();
@@ -290,9 +291,7 @@ Match<std::string_view>(const std::string_view& str,
     }
 }
 
-// Overloads for string_view combinations used when CompareExpr operands
-// hold string_view in the data_access_type variant (chunk access), or a
-// mix of string (index access) and string_view (chunk access).
+// Compare accepts both borrowed column strings and owned index strings.
 inline bool
 Match(const std::string_view& str, const std::string_view& val, OpType op) {
     switch (op) {

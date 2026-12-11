@@ -103,13 +103,15 @@ The `SegmentLoadInfo` class wraps the protobuf `SegmentLoadInfo` message and pro
 ```cpp
 class SegmentLoadInfo {
 public:
-    explicit SegmentLoadInfo(const ProtoType& info, SchemaPtr schema);
+    explicit SegmentLoadInfo(const ProtoType& info);
 
-    // Compute diff between current and new load info (for Reopen)
-    LoadDiff ComputeDiff(SegmentLoadInfo& new_info);
-
-    // Compute diff from empty state (for initial Load)
-    LoadDiff GetLoadDiff();
+    // Snapshot inputs describe retained resources, not in-flight load progress.
+    LoadDiff ComputeDiff(
+        SegmentLoadInfo& new_info, const SealedFieldLayoutPtr& fields,
+        const std::shared_ptr<const PublishedSegmentState>& existing_snapshot = {});
+    LoadDiff GetLoadDiff(
+        const SealedFieldLayoutPtr& fields,
+        const std::shared_ptr<const PublishedSegmentState>& existing_snapshot = {});
 
     // Column groups support (Storage V3)
     std::shared_ptr<milvus_storage::api::ColumnGroups> GetColumnGroups();
@@ -119,7 +121,6 @@ private:
     void ComputeDiffIndexes(LoadDiff& diff, SegmentLoadInfo& new_info);
     void ComputeDiffBinlogs(LoadDiff& diff, SegmentLoadInfo& new_info);
     void ComputeDiffColumnGroups(LoadDiff& diff, SegmentLoadInfo& new_info);
-    void ComputeDiffReloadFields(LoadDiff& diff, SegmentLoadInfo& new_info);
 };
 ```
 
@@ -143,9 +144,6 @@ struct LoadDiff {
     // Column groups for lazy loading (index has raw data)
     std::vector<std::pair<int, std::vector<FieldId>>> column_groups_to_lazyload;
 
-    // Fields to reload (when index raw data availability changes)
-    std::vector<FieldId> fields_to_reload;
-
     // Fields to fill with default values (schema evolution)
     std::vector<FieldId> fields_to_fill_default;
 
@@ -168,90 +166,20 @@ struct LoadDiff {
 
 Location: `internal/core/src/segcore/ChunkedSegmentSealedImpl.cpp`
 
-The `ApplyLoadDiff` method executes incremental changes based on the computed diff:
-
-```cpp
-void ChunkedSegmentSealedImpl::ApplyLoadDiff(
-    SegmentLoadInfo& segment_load_info,
-    LoadDiff& diff,
-    milvus::OpContext* op_ctx) {
-
-    // 1. Load new indexes
-    if (!diff.indexes_to_load.empty()) {
-        LoadBatchIndexes(trace_ctx, diff.indexes_to_load, op_ctx);
-    }
-
-    // 2. Reload fields (MUST before drop index)
-    if (!diff.fields_to_reload.empty()) {
-        ReloadColumns(diff.fields_to_reload, op_ctx);
-    }
-
-    // 3. Drop indexes (MUST after reload to maintain data availability)
-    if (!diff.indexes_to_drop.empty()) {
-        for (auto field_id : diff.indexes_to_drop) {
-            DropIndex(field_id);
-        }
-    }
-
-    // 4. Load column groups (eager + lazy)
-    if (!diff.column_groups_to_load.empty()) {
-        LoadColumnGroups(..., diff.column_groups_to_load, true, op_ctx);
-    }
-    if (!diff.column_groups_to_lazyload.empty()) {
-        LoadColumnGroups(..., diff.column_groups_to_lazyload, false, op_ctx);
-    }
-
-    // 5. Load field binlogs (Storage V1/V2)
-    if (!diff.binlogs_to_load.empty()) {
-        LoadBatchFieldData(trace_ctx, diff.binlogs_to_load, op_ctx);
-    }
-
-    // 6. Fill default values for schema evolution
-    if (!diff.fields_to_fill_default.empty()) {
-        FillDefaultValueFields(diff.fields_to_fill_default);
-    }
-
-    // 7. Drop field data
-    if (!diff.field_data_to_drop.empty()) {
-        for (auto field_id : diff.field_data_to_drop) {
-            DropFieldData(field_id);
-        }
-    }
-}
-```
+`ApplyLoadDiff()` prepares a cloned runtime state and uses the same sequential
+preparation and finalization helpers as Reopen. It publishes the new snapshot
+only after all preparation and resource finalization succeeds. Existing readers
+retain their original snapshot while the new state is prepared.
 
 ### 4. Unified Load and Reopen
 
 Both Load and Reopen operations now use the same diff-based mechanism:
 
-**Initial Load:**
-```cpp
-void ChunkedSegmentSealedImpl::Load(
-    milvus::tracer::TraceContext& trace_ctx,
-    milvus::OpContext* op_ctx) {
-
-    auto diff = segment_load_info_.GetLoadDiff();
-    ApplyLoadDiff(segment_load_info_, diff, op_ctx);
-}
-```
-
-**Reopen (Incremental Update):**
-```cpp
-void ChunkedSegmentSealedImpl::Reopen(
-    const milvus::proto::segcore::SegmentLoadInfo& new_load_info,
-    SchemaPtr new_schema) {
-
-    auto current = std::atomic_load(&segment_load_info_);
-    SegmentLoadInfo current_mutable(*current);
-    SegmentLoadInfo new_seg_load_info(new_load_info, new_schema);
-
-    auto diff = current_mutable.ComputeDiff(new_seg_load_info);
-    std::atomic_store(&segment_load_info_,
-                      std::make_shared<const SegmentLoadInfo>(new_seg_load_info));
-    ApplySchemaForReopen(new_schema);
-    ApplyLoadDiff(new_seg_load_info, diff);
-}
-```
+Load calls `GetLoadDiff()`; Reopen calls `ComputeDiff()` with the target load
+info and field layout. Both pass their immutable input state as
+`existing_snapshot`; planning reads retained runtime resources directly from that
+snapshot. They execute the resulting plan against staged resources and publish it
+once preparation succeeds.
 
 **Schema-aware Reopen:**
 
@@ -323,7 +251,7 @@ const (
 | Binlog Load | ✅ Implemented | Load field binlogs (Storage V1/V2) |
 | Column Group Load | ✅ Implemented | Load column groups (Storage V3) |
 | Lazy Loading | ✅ Implemented | Skip loading fields with index raw data |
-| Field Reload | ✅ Implemented | Reload when index raw data changes |
+| Field Reload | ✅ Implemented | Reload when index raw data changes, classified as binlog or column-group replacement |
 | Schema Evolution | ✅ Implemented | Fill default values for new fields |
 | Manifest Update | ✅ Implemented | Reopen when manifest path changes |
 | Legacy Format | ✅ Implemented | Handle V1 binlog format |
@@ -395,21 +323,99 @@ message SegmentLoadInfo {
 }
 ```
 
-## Execution Order
+## Planning and Execution
 
-The order of operations in `ApplyLoadDiff()` is critical:
+### One raw-data action per field
 
-1. **Load/replace indexes** - Load new indexes or replacements first
-2. **Reload columns** - Restore fields that lost raw-data index coverage
-3. **Load/replace column groups** - Eager and lazy loading for Storage V3
-4. **Load/replace field binlogs** - For Storage V1/V2
-5. **Drop indexes** - Drop old indexes only after replacement data/indexes are available
-6. **Load text/JSON stats indexes** - Apply pre-built text and JSON stats changes
-7. **Fill default values** - For schema evolution fields without data sources
-8. **Create text indexes from raw data** - For enable_match fields without pre-built index files
-9. **Drop field data** - Clean up removed fields
+`ComputeDiffBinlogs()` and `ComputeDiffColumnGroups()` classify each target field
+using its previous source, target files, default-filled state, and previous/target
+index raw-data capability. Losing index raw-data coverage is another reason for
+the same field action, rather than a second pass that appends a duplicate
+replacement. Grouped binlogs and eager manifest fields stay grouped; lazy
+manifest entries remain one per field so unrelated lazy columns are not loaded
+together. Eager versus lazy preparation follows the target field layout.
 
-Current implementation loads or replaces raw field data before dropping old indexes, so queries can always fall back to a valid data source during index transitions.
+For example, if both an index change and new manifest files require field 101 to
+be restored, the diff contains one replacement for 101. It does not first eagerly
+restore the old selection and then replace it again with a lazy target column.
+External manifests retain their dedicated loading path and select changed or
+newly required data using the input snapshot.
+
+### Text and interim planning
+
+`text_indexes_to_create` is the set of Text builds scheduled from raw data. All
+field and formal-index preparation batches finish before any Text build
+starts, so existing and newly loaded sources need no separate dependency
+states. Every default-value field is filled before the single Text-build pass,
+so a build never observes a field that is still awaiting its defaults. The Text
+builder supports both columns and scalar value readers.
+
+Default planning uses the input snapshot's normalized field-ready bits to exclude
+existing physical columns, even when a legacy direct load did not record them in
+binlog metadata. Reopen no longer
+rewrites the default actions after computing the diff.
+Loading an existing Text index from files remains independent of creating one
+from raw values.
+
+`interim_indexes_to_build` groups supported vector fields being prepared without
+a persisted index in the complete target metadata or an interim index retained
+from the input snapshot. Persisted-index identity survives metadata compaction.
+Unchanged external columns do not cause new interim attempts. A retained interim
+index binds the column it was built from, so a field in a replace group is
+always re-planned: the staged committer retires the stale segment-local
+registration, and the rebuild re-registers a fresh index from the new column.
+For lazy nullable replacements no rebuild runs, and queries fall back to scanning
+the new column. Lazy nullable columns are excluded before interim build work
+because collecting valid-row mappings would materialize them during Load/Reopen.
+Non-nullable lazy columns remain eligible: interim-index registration can retain
+the lazy proxy without opening its reader. Execution also checks configuration,
+supported index types, row thresholds, and nullable data, without depending on another task's
+current index-ready state.
+Legacy direct `LoadFieldData()` constructs its fixed plan from its entry snapshot.
+The same replace rule applies there: only a persisted vector index exempts a
+loaded vector field from the interim plan; a retained segment-local interim
+index is rebuilt so its translator never serves the replaced column.
+Each group builds serially, retaining the original data loader's grouping;
+distinct groups may run in parallel. In particular, moving interim construction
+out of an eager multi-vector column group does not fan its fields out into
+additional concurrent builds. Fields with separate non-lazy readers keep their
+separate groups.
+
+### Execution boundary
+
+Load and both Reopen paths retain their caller-side lock, input snapshot, staged
+resources, and final publication. This change improves the LoadDiff plan without
+introducing cross-category asynchronous fan-out or dispatching the overall load
+orchestration to ASYNC_LOAD.
+
+1. Compute field actions, default fills, Text builds, and interim groups from the
+   target metadata and immutable input snapshot.
+2. Execute the existing preparation batches in order: formal indexes, manifest
+   column groups, Text LOB metadata, and field binlogs. Each batch retains its
+   existing internal parallelism and waits for completion before the next batch.
+   After the formal-index batches, use the resolved raw-data capabilities in
+   staged state to decide which binlogs can be skipped. Exclude indexes pending
+   removal and interim indexes bound to columns being replaced.
+   Manifest preparation retains the existing reader-open dependency and external
+   system-field synthesis after column-group loading.
+3. Build struct offsets, load pre-built Text and JSON stats indexes, fill defaults,
+   then create missing Text indexes from the prepared values.
+4. Finalize resource removals in staged state, retire interim indexes bound to
+   replaced columns, and prepare the planned interim groups. Fields within each
+   group are processed serially; separate groups may run in parallel on MIDDLE.
+5. Publish the complete snapshot only after preparation and finalization succeed.
+
+The existing synchronous batch entry points and native Load phase metrics are
+retained. Asynchronous reader support inside storage loading is unchanged. This
+PR makes no cross-category overlap or load-latency improvement claim.
+
+The LoadDiff plan selects the required actions; execution still checks
+cancellation, configuration, supported index types, row thresholds, and actual
+data. A failed load/reopen does not publish the staged state. Interim task
+submission failures drain already submitted work before releasing borrowed state.
+
+The existing restriction against dropping a vector index while retaining its
+field remains unchanged.
 
 ## Testing
 

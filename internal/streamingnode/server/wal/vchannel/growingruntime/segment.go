@@ -158,7 +158,7 @@ func (s *growingSegment) loadPersisted(ctx context.Context, visible walview.Visi
 	if err := s.prepareEncodingCollectionLocked(); err != nil {
 		return err
 	}
-	csegment, err := segcore.CreateCSegment(&segcore.CreateCSegmentRequest{
+	csegment, err := segcore.CreateCSegmentWithContext(ctx, &segcore.CreateCSegmentRequest{
 		Collection:  s.collection,
 		SegmentID:   s.segmentID,
 		SegmentType: segcore.SegmentTypeGrowing,
@@ -196,7 +196,7 @@ func (s *growingSegment) applySnapshotInsert(ctx context.Context, raw message.Im
 	if s == nil {
 		return nil
 	}
-	return walview.ForEachSegmentInsertMessage(raw, s.segmentID, func(insert walview.SegmentInsertMessage) error {
+	return walview.ForEachSegmentInsertMessage(ctx, raw, s.segmentID, func(insert walview.SegmentInsertMessage) error {
 		return s.applyInsert(ctx, insert)
 	})
 }
@@ -226,7 +226,7 @@ func (s *growingSegment) applyInsert(ctx context.Context, insert walview.Segment
 	if s.collection == nil {
 		return nil
 	}
-	request, err := walview.MaterializeInsertRequest(s.encodingSchema, insert)
+	request, err := walview.MaterializeInsertRequest(ctx, s.encodingSchema, insert)
 	if err != nil {
 		return err
 	}
@@ -359,15 +359,16 @@ func (s *growingSegment) markSealed(sealedAt qviews.DataVersion) {
 	s.hasSealedAtDataVersion = true
 }
 
-func (s *growingSegment) shouldReleaseAt(truncateTo qviews.DataVersion, appliedGrowingTimeTick uint64) bool {
-	if s == nil {
-		return false
-	}
+// releaseAt distinguishes segments waiting only for replay from segments
+// whose sealing version is still retained.
+func (s *growingSegment) releaseAt(truncateTo qviews.DataVersion, growing uint64) (ready, pending bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.hasSealedAtDataVersion &&
-		truncateTo.GTE(s.sealedAtDataVersion) &&
-		s.safeToReleaseForReplayLocked(appliedGrowingTimeTick)
+	if !s.hasSealedAtDataVersion || !truncateTo.GTE(s.sealedAtDataVersion) {
+		return false, false
+	}
+	ready = s.safeToReleaseForReplayLocked(growing)
+	return ready, !ready
 }
 
 func (s *growingSegment) shouldSkipFlushedReplayLocked(timetick uint64) bool {
@@ -498,13 +499,6 @@ func repeatedTimeTicks(timeTick uint64, n int) []typeutil.Timestamp {
 	return timestamps
 }
 
-func deleteTimestampsFromRequest(timeTick uint64, request *msgpb.DeleteRequest) []typeutil.Timestamp {
-	if request == nil {
-		return nil
-	}
-	return repeatedTimeTicks(timeTick, primaryKeyCount(request.GetPrimaryKeys()))
-}
-
 func deleteTimestampsFromTransformLogBlock(timeTick uint64, block *streamingpb.TransformDeleteBlock) []typeutil.Timestamp {
 	if block == nil {
 		return nil
@@ -523,7 +517,16 @@ func insertTimestampsFromRequest(timeTick uint64, request *msgpb.InsertRequest) 
 	if rowCount == 0 {
 		rowCount = len(request.GetTimestamps())
 	}
-	return repeatedTimeTicks(timeTick, rowCount)
+	// MaterializeInsertRequest returns owned execution metadata. Reuse its
+	// timestamps, but still replace their values with the final Commit TimeTick.
+	timestamps := request.GetTimestamps()
+	if len(timestamps) != rowCount {
+		return repeatedTimeTicks(timeTick, rowCount)
+	}
+	for i := range timestamps {
+		timestamps[i] = timeTick
+	}
+	return timestamps
 }
 
 func primaryKeyCount(ids *schemapb.IDs) int {

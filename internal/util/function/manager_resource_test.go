@@ -119,6 +119,10 @@ func TestRunnerJoinsNativeBuildWithoutPreparingAgain(t *testing.T) {
 			if cancelBeforeJoin {
 				firstCancel()
 				require.ErrorIs(t, receiveRunnerResult(t, firstDone), context.Canceled)
+				// The caller can return before its canceled worker leaves waitInit.
+				// Drain that call before reusing mockey's Origin wrapper, whose
+				// argument adapter is shared. The native build stays blocked.
+				receiveRunnerResult(t, waitExited)
 			}
 			secondCtx := &runnerWaitContext{Context: t.Context(), waiting: make(chan struct{})}
 			go func() { secondDone <- entry.ensureRunner(secondCtx) }()
@@ -135,9 +139,6 @@ func TestRunnerJoinsNativeBuildWithoutPreparingAgain(t *testing.T) {
 			unblock()
 			require.NoError(t, receiveRunnerResult(t, secondDone))
 			receiveRunnerResult(t, waitExited)
-			if cancelBeforeJoin {
-				receiveRunnerResult(t, waitExited)
-			}
 			require.NoError(t, entry.ensureRunner(t.Context()))
 			require.Equal(t, 1, prepare.Times())
 			require.Equal(t, 1, build.Times())

@@ -31,6 +31,7 @@ func initCGO() {
 		nodeID := paramtable.GetStringNodeID()
 		initCaller(nodeID)
 		initExecutor()
+		initFutureReadyNotifier(nodeID)
 
 		numShards := hardware.GetCPUNum() / coresPerShard
 		if numShards < 1 {

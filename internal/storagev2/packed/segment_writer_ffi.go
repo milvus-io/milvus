@@ -201,7 +201,7 @@ func (f *SegmentOutput) RowsWritten() int64 { return f.rowsWritten }
 // An absent field has no native total. The snapshot is available after Destroy.
 func (f *SegmentOutput) TextLogicalBytes() map[int64]uint64 { return maps.Clone(f.textLogicalBytes) }
 
-// Destroy releases the C output (LOB file strings + array). Safe to call
+// Destroy releases the column groups and LOB metadata. Safe to call
 // multiple times — the nil column_groups pointer left behind serves as
 // the already-released marker.
 func (f *SegmentOutput) Destroy() {
@@ -209,6 +209,7 @@ func (f *SegmentOutput) Destroy() {
 		return
 	}
 	C.loon_segment_write_output_free(&f.cOutput)
+	C.loon_column_groups_destroy(f.cOutput.column_groups)
 	f.cOutput.column_groups = nil
 	f.cOutput.lob_files = nil
 	f.cOutput.num_lob_files = 0

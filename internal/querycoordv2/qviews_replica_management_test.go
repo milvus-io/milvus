@@ -27,8 +27,9 @@ func TestQueryViewReplicaAllocationWithoutLegacyManager(t *testing.T) {
 	}}
 	replicas, err = s.generateQViewsReplicaConfigs(t.Context(), current, qviewsExpectedLoadConfig{ReplicaNumber: map[string]int{"other": 2}})
 	require.NoError(t, err)
-	require.EqualValues(t, 102, allocated, "moving replicas reuses persisted IDs")
-	require.EqualValues(t, 101, replicas[0].ReplicaId)
+	require.EqualValues(t, 104, allocated)
+	require.EqualValues(t, 103, replicas[0].ReplicaId)
+	require.EqualValues(t, 104, replicas[1].ReplicaId)
 	require.Equal(t, "other", replicas[0].ResourceGroupName)
 }
 
@@ -65,7 +66,6 @@ func TestQueryViewReplicaManagementWithoutLegacyManager(t *testing.T) {
 	stats[qviews.ShardID{ReplicaID: 12, VChannel: "v1"}] = &coordview.ShardStats{UpVersion: v, UpLoadInfoVersion: version - 1}
 	require.Contains(t, s.CheckReplicasServiceable(t.Context(), 1), int64(12), "old load version is not ready")
 	stats[qviews.ShardID{ReplicaID: 12, VChannel: "v1"}].UpLoadInfoVersion = version
-	require.NoError(t, s.CheckAllReplicasServiceable(t.Context(), 1))
 	loaded, outgoing, incoming := s.qviewsResourceGroupStats("a")
 	require.EqualValues(t, 1, loaded[1])
 	require.Zero(t, outgoing[1])

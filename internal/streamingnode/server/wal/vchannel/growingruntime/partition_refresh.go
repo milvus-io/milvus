@@ -61,7 +61,7 @@ func (r *Runtime) PreparePartitions(ctx context.Context, meta *viewpb.QueryViewM
 	collection := r.collection
 	r.mu.Unlock()
 	defer r.unpinQuery()
-	if base.CaptureQueryView == nil {
+	if base.CaptureQueryView == nil && base.CaptureQueryViewWithContext == nil {
 		return merr.WrapErrServiceInternalMsg("growing partition refresh has no WAL snapshot provider")
 	}
 	ctx, cancel := context.WithCancel(ctx)
@@ -75,7 +75,7 @@ func (r *Runtime) PreparePartitions(ctx context.Context, meta *viewpb.QueryViewM
 	stop := context.AfterFunc(ctx, func() { r.eventMu.Lock(); stage.err = ctx.Err(); r.eventCond.Broadcast(); r.eventMu.Unlock() })
 	defer stop()
 	var view walview.VChannelWALView
-	if !base.CaptureQueryView(target, func(captured walview.VChannelWALView) {
+	if !base.Capture(ctx, target, func(captured walview.VChannelWALView) {
 		view = captured
 		r.eventMu.Lock()
 		stage.timeTick, stage.version = view.BaseGrowingTimeTick, view.SegmentSnapshot.DataVersion
@@ -120,19 +120,20 @@ func (r *Runtime) PreparePartitions(ctx context.Context, meta *viewpb.QueryViewM
 		if len(batch) != 0 {
 			r.eventMu.Unlock()
 			for _, event := range batch {
-				next.applyEvent(ctx, event)
+				if err := next.applyEvent(ctx, event); err != nil {
+					return err
+				}
 			}
 			continue
 		}
 		r.mu.Lock()
-		if r.closed {
+		if r.closed || ctx.Err() != nil {
 			r.mu.Unlock()
 			r.eventMu.Unlock()
 			return context.Canceled
 		}
-		for id, segment := range next.segments {
-			r.segments[id] = segment
-			r.segmentIDs = append(r.segmentIDs, id)
+		for _, segment := range next.segments {
+			r.attachSegmentLocked(segment)
 		}
 		for id := range missing {
 			r.loadedPartitions[id] = struct{}{}

@@ -43,6 +43,7 @@
 #include "folly/CancellationToken.h"
 #include "google/protobuf/util/message_differencer.h"
 #include "gtest/gtest.h"
+#include "milvus-storage/common/arrow_util.h"
 #include "milvus-storage/common/config.h"
 #include "mmap/ChunkedColumn.h"
 #include "mmap/ChunkedColumnGroup.h"
@@ -50,6 +51,7 @@
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/InsertRecord.h"
 #include "segcore/SegmentGrowingImpl.h"
+#include "segcore/segment_c.h"
 #include "segcore/Utils.h"
 #include "segcore/storagev2translator/GroupCTMeta.h"
 #include "storage/MmapManager.h"
@@ -418,11 +420,26 @@ RunStorageV3SealedRetrieve(bool enable_mmap,
     load_info.set_insert_channel("nested-array-v3-test");
 
     if (growing) {
+        const auto uncompressed_bytes =
+            milvus_storage::GetArrowArrayMemorySize(nested_array);
+        (*load_info.mutable_field_uncompressed_sizes())[nested_field.get()] =
+            uncompressed_bytes;
         auto segment = segcore::CreateGrowingSegment(
             schema, empty_index_meta, load_info.segmentid());
         segment->SetLoadInfo(load_info);
         milvus::tracer::TraceContext trace_ctx;
         ASSERT_NO_THROW(segment->Load(trace_ctx, nullptr));
+        const int64_t field = nested_field.get();
+        CFieldLogicalSize size{};
+        int64_t read_count = 0;
+        ASSERT_EQ(GetGrowingFieldLogicalSizes(
+                      segment.get(), nullptr, &field, 1, &size, &read_count)
+                      .error_code,
+                  Success);
+        ASSERT_EQ(read_count, 1);
+        EXPECT_EQ(size.payload_bytes, uncompressed_bytes);
+        EXPECT_EQ(size.validity_bits, 0);
+
         const auto arrow_projection = ArrowListToScalarFieldProto(
             *std::static_pointer_cast<arrow::ListArray>(nested_array),
             (*schema)[nested_field].get_array_type_schema());
@@ -467,23 +484,27 @@ RunStorageV3SealedRetrieve(bool enable_mmap,
         EXPECT_FALSE(
             column->CellsLoaded(lazy_offsets.data(), lazy_offsets.size()));
 
-        // The first call must materialize through BulkArrayValueAt itself,
+        // The first call must materialize through Take itself,
         // without a layout/size getter preparing the column beforehand.
         milvus::OpContext op_ctx;
         for (int attempt = 0; attempt < 2; ++attempt) {
             SCOPED_TRACE(attempt);
             std::vector<ScalarFieldProto> actual(lazy_offsets.size());
-            size_t callback_count = 0;
-            ASSERT_NO_THROW(column->BulkArrayValueAt(
+            auto take = column->Take(
                 &op_ctx,
-                [&](ScalarFieldProto&& value, size_t i) {
-                    ASSERT_LT(i, actual.size());
-                    actual[i] = std::move(value);
-                    ++callback_count;
-                },
-                lazy_offsets.data(),
-                lazy_offsets.size()));
-            EXPECT_EQ(callback_count, lazy_offsets.size());
+                {OffsetView::From(lazy_offsets.data(), lazy_offsets.size()),
+                 TargetType::ArrayValueView,
+                 nullptr,
+                 TakePinPolicy::Batch});
+            ASSERT_NE(take, nullptr);
+            ASSERT_EQ(take->Size(), lazy_offsets.size());
+            const auto items = take->Access<ArrayValueView>();
+            for (size_t i = 0; i < lazy_offsets.size(); ++i) {
+                const auto item = items[i];
+                if (item.is_valid) {
+                    actual[i] = item.value->output_data();
+                }
+            }
             for (size_t i = 0; i < lazy_offsets.size(); ++i) {
                 AssertProtoEqual(rows[lazy_offsets[i]], actual[i]);
             }
@@ -1544,7 +1565,7 @@ TEST(ColumnarArrayChunk, SealedFactoriesUseRecursiveChunk) {
     ASSERT_TRUE(array_chunk->View(1).is_null());
     AssertProtoEqual(row2, array_chunk->output_data(2));
 
-    auto verify_views = [&](ChunkedColumnInterface& column) {
+    auto verify_views = [&](ChunkStorage& column) {
         auto batch = column.ArrayValueViews(nullptr, 0, std::make_pair(0, 3));
         auto selected = column.ArrayValueViewsByOffsets(nullptr, 0, {2, 0, 1});
         column.ManualEvictCache();
@@ -1661,6 +1682,9 @@ TEST(ColumnarArrayChunk, SealedStructElementOffsetsUseRecursiveRootOffsets) {
     auto group = std::make_shared<ChunkedColumnGroup>(std::move(translator));
     ProxyChunkColumn column(group, field_id, field_meta);
 
+    EXPECT_THROW(
+        StructElementOffsetsSealed::BuildFromColumn(column, field_meta, 4),
+        SegcoreError);
     auto offsets =
         StructElementOffsetsSealed::BuildFromColumn(column, field_meta, 5);
     EXPECT_EQ(offsets->ElementIDRangeOfRow(0), std::make_pair(0, 2));
@@ -1877,11 +1901,11 @@ TEST(ArrayValue, SealedStorageV3RetrieveNestedArrayFromMmapChunk) {
     RunStorageV3SealedRetrieve(true, false);
 }
 
-TEST(ArrayValue, LazyManifestBulkArrayValueAtFromMemoryChunk) {
+TEST(ArrayValue, LazyManifestTakeFromMemoryChunk) {
     RunStorageV3SealedRetrieve(false, false, true);
 }
 
-TEST(ArrayValue, LazyManifestBulkArrayValueAtFromMmapChunk) {
+TEST(ArrayValue, LazyManifestTakeFromMmapChunk) {
     RunStorageV3SealedRetrieve(true, false, true);
 }
 

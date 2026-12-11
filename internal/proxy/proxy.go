@@ -31,6 +31,7 @@ import (
 	"github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/featureusage"
 	internalhttp "github.com/milvus-io/milvus/internal/http"
+	"github.com/milvus-io/milvus/internal/parser/planparserv2"
 	"github.com/milvus-io/milvus/internal/proxy/channelmgr"
 	"github.com/milvus-io/milvus/internal/proxy/connection"
 	"github.com/milvus-io/milvus/internal/proxy/reqregistry"
@@ -81,10 +82,6 @@ type Proxy struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	initParams *internalpb.InitParams
-	ip         string
-	port       int
-
 	stateCode atomic.Int32
 
 	address  string
@@ -114,8 +111,6 @@ type Proxy struct {
 	session  *sessionutil.Session
 	shardMgr shardclient.ShardClientMgr
 
-	searchResultCh chan *internalpb.SearchResults
-
 	// Add callback functions at different stages
 	startCallbacks []func()
 	closeCallbacks []func()
@@ -125,9 +120,6 @@ type Proxy struct {
 
 	// resource manager
 	resourceManager resource.Manager
-
-	// materialized view
-	enableMaterializedView bool
 
 	// query view
 	viewQueryClient queryclient.Client
@@ -153,12 +145,10 @@ var (
 func NewProxy(ctx context.Context, factory dependency.Factory) (*Proxy, error) {
 	rand.Seed(time.Now().UnixNano())
 	ctx1, cancel := context.WithCancel(ctx) //nolint:gosec // cancel is stored below and called in Stop
-	n := 1024                               // better to be configurable
 	resourceManager := resource.NewManager(10*time.Second, 20*time.Second, make(map[string]time.Duration))
 	node := &Proxy{
-		ctx:            ctx1,
-		cancel:         cancel,
-		searchResultCh: make(chan *internalpb.SearchResults, n),
+		ctx:    ctx1,
+		cancel: cancel,
 		// shardMgr:        mgr,
 		factory:       factory,
 		simpleLimiter: NewSimpleLimiter(Params.QuotaConfig.AllocWaitInterval.GetAsDuration(time.Millisecond), Params.QuotaConfig.AllocRetryTimes.GetAsUint()),
@@ -238,16 +228,27 @@ func (node *Proxy) CheckClusterPrivilege(ctx context.Context, req interface{}, f
 	return CheckClusterPrivilege(ctx, req, fullMethod, objectPrivilege)
 }
 
-// IsDQLQueueFull reports whether the next DQL enqueue would be rejected with
-// TooManyRequests. The REST layer probes it (via interface assertion, like
-// GetMetaCache) to reject search/query before paying for body decoding.
+// IsDQLQueueFull reports whether the main queue would reject a Search or Query
+// with TooManyRequests. REST probes it before decoding the request body.
 func (node *Proxy) IsDQLQueueFull() bool {
 	return node.sched != nil && node.sched.DqQueue.IsFull()
 }
 
+// ExplainSearch describes the plan a search request would send to the query
+// nodes, without executing it. Go-only, like IsDQLQueueFull: there is no
+// such RPC, the REST layer reaches it through an interface assertion.
+func (node *Proxy) ExplainSearch(ctx context.Context, request *milvuspb.SearchRequest) (*planparserv2.PlanExplanation, error) {
+	if err := merr.CheckHealthy(node.GetStateCode()); err != nil {
+		return nil, err
+	}
+	return ExplainSearch(ctx, node, request)
+}
+
 // Register registers proxy at etcd
 func (node *Proxy) Register() error {
-	node.session.Register()
+	if err := node.session.Register(); err != nil {
+		return err
+	}
 	metrics.NumNodes.WithLabelValues(paramtable.GetStringNodeID(), typeutil.ProxyRole).Inc()
 	mlog.Info(node.ctx, "Proxy Register Finished")
 
@@ -262,7 +263,9 @@ func (node *Proxy) initSession() error {
 	if node.session == nil {
 		return merr.WrapErrServiceNotReadyMsg("new session failed, maybe etcd cannot be connected")
 	}
-	node.session.Init(typeutil.ProxyRole, node.address, false)
+	if err := node.session.Init(typeutil.ProxyRole, node.address, false); err != nil {
+		return err
+	}
 	sessionutil.SaveServerInfo(typeutil.ProxyRole, node.session.ServerID)
 	if node.requests != nil {
 		// Running-request ids carry the node id and this process's start, so
@@ -375,8 +378,6 @@ func (node *Proxy) Init() error {
 
 	node.shardMgr = shardclient.NewShardClientMgr(node.mixCoord)
 	node.lbPolicy = shardclient.NewLBPolicyImpl(node.shardMgr)
-
-	node.enableMaterializedView = Params.CommonCfg.EnableMaterializedView.GetAsBool()
 
 	// Enable internal rand pool for UUIDv4 generation
 	// This is NOT thread-safe and should only be called before the service starts and

@@ -74,15 +74,15 @@ class CountingStringColumn : public Base {
         return Base::GetChunk(ctx, chunk_id);
     }
 
-    ChunkedColumnInterface::LocalFormat
+    ColumnInterface::LocalFormat
     GetLocalFormat() const override {
-        return stats_->take_only ? ChunkedColumnInterface::LocalFormat::Vortex
+        return stats_->take_only ? ColumnInterface::LocalFormat::Vortex
                                  : Base::GetLocalFormat();
     }
 
-    ChunkedColumnInterface::TakeResultPtr
+    ColumnInterface::TakeResultPtr
     Take(milvus::OpContext* ctx,
-         ChunkedColumnInterface::TakeOptions options) const override {
+         ColumnInterface::TakeOptions options) const override {
         ++stats_->take_calls;
         return Base::Take(ctx, std::move(options));
     }
@@ -97,7 +97,7 @@ class StringColumnSegment : public segcore::ChunkedSegmentSealedImpl {
  public:
     StringColumnSegment(SchemaPtr schema,
                         FieldId field_id,
-                        std::shared_ptr<ChunkedColumnInterface> column)
+                        std::shared_ptr<ChunkStorage> column)
         : ChunkedSegmentSealedImpl(schema,
                                    empty_index_meta,
                                    segcore::SegcoreConfig::default_config(),
@@ -111,8 +111,8 @@ class StringColumnSegment : public segcore::ChunkedSegmentSealedImpl {
         return field_id == field_id_;
     }
 
-    std::shared_ptr<ChunkedColumnInterface>
-    GetChunkedColumn(FieldId field_id) const override {
+    std::shared_ptr<ColumnInterface>
+    GetColumn(FieldId field_id) const override {
         return field_id == field_id_ ? column_ : nullptr;
     }
 
@@ -135,7 +135,7 @@ class StringColumnSegment : public segcore::ChunkedSegmentSealedImpl {
 
  private:
     FieldId field_id_;
-    std::shared_ptr<ChunkedColumnInterface> column_;
+    std::shared_ptr<ChunkStorage> column_;
 };
 
 class GroupByStringGetterTest
@@ -241,7 +241,7 @@ class GroupByStringGetterTest
     std::vector<std::weak_ptr<ChunkMmapGuard>> chunk_lifetimes_;
     std::vector<std::optional<std::string>> expected_;
     std::shared_ptr<StringAccessStats> stats_;
-    std::shared_ptr<ChunkedColumnInterface> column_;
+    std::shared_ptr<ChunkStorage> column_;
     std::unique_ptr<StringColumnSegment> segment_;
     FieldId field_id_{0};
 };
@@ -294,6 +294,29 @@ TEST_P(GroupByStringGetterTest, ChunkReadFailureKeepsItsCode) {
     // A failed pin must not leave an unusable entry in the getter cache.
     stats_->fail_pin = false;
     EXPECT_EQ(getter->Get(32), expected_[32]);
+}
+
+TEST_P(GroupByStringGetterTest, TransientGetterCopiesBeforeReleasingSource) {
+    using Policy = ColumnInterface::GetterPinPolicy;
+    for (const bool decode : {false, true}) {
+        stats_->take_only = decode;
+        auto getter =
+            column_->OpenGetter<std::string_view>(nullptr, Policy::Transient);
+        EXPECT_THROW(getter.Get(32), SegcoreError);
+        auto saved = getter.GetOwn(32);
+        EXPECT_EQ(getter.GetOwn(31), expected_[31]);
+        EXPECT_EQ(getter.GetOwn(96), expected_[96]);
+        EXPECT_EQ(saved, expected_[32]);
+    }
+    EXPECT_EQ(stats_->take_calls, 3);
+    EXPECT_EQ(stats_->pinned_chunks, (std::vector<int64_t>{1, 0, 2}));
+    stats_->take_only = false;
+    auto getter =
+        column_->OpenGetter<std::string_view>(nullptr, Policy::Transient);
+    auto saved = getter.GetOwn(32);
+    column_->ManualEvictCache();
+    EXPECT_TRUE(chunk_lifetimes_[1].expired());
+    EXPECT_EQ(saved, expected_[32]);
 }
 
 TEST_P(GroupByStringGetterTest, VortexUsesOneTakePerVisitedFile) {

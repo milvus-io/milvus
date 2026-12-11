@@ -7,7 +7,8 @@
 # GLOBAL CONFIGURATIONS AND ALIASES
 # Define reusable conditions and patterns for better maintainability
 # ==============================================================================
-misc:
+shared:
+  aliases:
   # Mixed E2E test suites run E2E + Go SDK, but no build/UT pipeline.
   - mixed_e2e_test_files: &MIXED_E2E_TEST_FILES
       - files~=^tests/go_client/(?!.*\.md$).+
@@ -15,6 +16,8 @@ misc:
       - -files~=^(?!tests/(go_client|python_client|restful_client_v2)/|.*\.md$).+
 
   # File pattern matchers
+  # Negated file matchers also match an empty list; require a visible path first.
+  - &nonempty_files files~=.+
   - &source_code_files files~=^(?=.*((\.(rs|go|h|cpp)|go.sum|go.mod|CMakeLists.txt|conanfile\.*))).*$
   - &no_source_code_files -files~=^(?=.*((\.(rs|go|h|cpp)|go.sum|go.mod|CMakeLists.txt|conanfile\.*))).*$
   - &only_go_unittest_files -files~=^(?!(client|internal|pkg|tests)\/.*_test\.go).*$
@@ -237,6 +240,7 @@ pull_request_rules:
   # Special cases for minimal testing requirements
   - name: Test passed for tests changed
     conditions:
+      - *nonempty_files
       - or:
         - *MASTER_BRANCH
         - *2X_BRANCH
@@ -249,6 +253,7 @@ pull_request_rules:
 
   - name: Test passed for tests changed on 3.0
     conditions:
+      - *nonempty_files
       - *3X_BRANCH
       - -files~=^(?!tests\/python_client).+
       - or: *WHEN_E2E_AMD_SUCCESS
@@ -282,6 +287,7 @@ pull_request_rules:
 
   - name: Test passed for docs changed only
     conditions:
+      - *nonempty_files
       - or: *BRANCHES
       - -files~=^(?!.*\.(md)).*$
     actions:
@@ -291,6 +297,7 @@ pull_request_rules:
 
   - name: Test passed for non rust go or c++ code changed
     conditions:
+      - *nonempty_files
       - or:
         - *MASTER_BRANCH
         - *2X_BRANCH
@@ -303,6 +310,7 @@ pull_request_rules:
 
   - name: Test passed for non source code changed on 3.0
     conditions:
+      - *nonempty_files
       - *3X_BRANCH
       - or: *WHEN_E2E_AMD_SUCCESS
       - *no_source_code_files
@@ -315,6 +323,7 @@ pull_request_rules:
 
   - name: Test passed for go unittest code changed on master
     conditions:
+      - *nonempty_files
       - *MASTER_BRANCH
       - *only_go_unittest_files
       - *WHEN_MASTER_GO_UNIT_BUILD_UT_COV_GATE_SUCCESS
@@ -325,6 +334,7 @@ pull_request_rules:
 
   - name: Test passed for go unittest code changed on 2.* branch
     conditions:
+      - *nonempty_files
       - *2X_BRANCH
       - *only_go_unittest_files
       - or: *WHEN_BUILD_SUCCESS
@@ -348,6 +358,7 @@ pull_request_rules:
 
   - name: Test passed for mergify changed
     conditions:
+      - *nonempty_files
       - or: *BRANCHES
       - -files~=^(?!\.github\/mergify\.yml).*$
     actions:
@@ -358,6 +369,7 @@ pull_request_rules:
   # Skip E2E testing rules
   - name: Test passed for title skip e2e when no source code changed
     conditions:
+      - *nonempty_files
       - or: *BRANCHES
       - title~=\[skip e2e\]
       - label=kind/enhancement
@@ -411,6 +423,7 @@ pull_request_rules:
 
   - name: Remove ci-passed when E2E test not success for tests changed
     conditions:
+      - *nonempty_files
       - or:
         - *MASTER_BRANCH
         - *2X_BRANCH
@@ -428,6 +441,7 @@ pull_request_rules:
 
   - name: Remove ci-passed when E2E test not success for tests changed on 3.0
     conditions:
+      - *nonempty_files
       - *3X_BRANCH
       - -files~=^(?!tests\/python_client).+
       - label!=manual-pass

@@ -10,9 +10,11 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/streamingcoord/client/assignment"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/cchannel"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
+	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
@@ -188,12 +190,12 @@ func (s replicateService) overwriteReplicateMessage(ctx context.Context, msg mes
 	}
 
 	if funcutil.IsControlChannel(msg.VChannel()) {
-		assignments, err := s.streamingCoordClient.Assignment().GetLatestAssignments(ctx)
+		name, err := s.getControlChannel(ctx)
 		if err != nil {
 			return nil, err
 		}
-		if !strings.HasPrefix(msg.VChannel(), assignments.PChannelOfCChannel()) {
-			return nil, status.NewReplicateViolation("invalid control channel %s, expected pchannel %s", msg.VChannel(), assignments.PChannelOfCChannel())
+		if msg.VChannel() != name {
+			return nil, status.NewReplicateViolation("invalid control channel %s, expected %s", msg.VChannel(), name)
 		}
 	}
 	return msg, nil
@@ -269,4 +271,11 @@ func (s replicateService) overwriteAlterLoadConfigMessage(msg message.ReplicateM
 	header := alterLoadConfigMsg.Header()
 	header.UseLocalReplicaConfig = true
 	alterLoadConfigMsg.OverwriteHeader(header)
+}
+
+// A replication request may hold the accessor lifetime while the node's catalog loader is blocked.
+func (w *walAccesserImpl) getControlChannel(ctx context.Context) (string, error) {
+	ctx, cancel := contextutil.MergeContext(ctx, w.ctx)
+	defer cancel()
+	return cchannel.Get(ctx)
 }

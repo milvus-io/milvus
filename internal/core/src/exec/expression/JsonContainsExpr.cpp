@@ -152,7 +152,7 @@ PhyJsonContainsFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
             auto valid_result =
                 has_offset_input_
                     ? ProcessChunksForValidByOffsets<ArrayView>(false, *input)
-                    : ProcessDataChunksForValid<ArrayView>();
+                    : ScanValidity();
 
             const bool empty_matches =
                 expr_->op_ == proto::plan::JSONContainsExpr_JSONOp_ContainsAll;
@@ -485,10 +485,10 @@ PhyJsonContainsFilterExpr::ExecArrayContainsImpl(EvalCtx& context) {
         }
     } else {
         if constexpr (ElementLevel) {
-            processed_size = ProcessDataChunksForElementLevel<ArrayType>(
+            processed_size = ProcessElementLevelByScan<ArrayType>(
                 execute_sub_batch, std::nullptr_t{}, res, valid_res, *elements);
         } else {
-            processed_size = ProcessDataChunks<ArrayType>(
+            processed_size = ProcessDataByScan<ArrayType>(
                 execute_sub_batch, std::nullptr_t{}, res, valid_res, *elements);
         }
     }
@@ -619,7 +619,7 @@ PhyJsonContainsFilterExpr::ExecJsonContains(EvalCtx& context) {
                                                     pointer,
                                                     arg_set_);
     } else {
-        processed_size = ProcessDataChunks<Json>(execute_sub_batch,
+        processed_size = ProcessDataByScan<Json>(execute_sub_batch,
                                                  std::nullptr_t{},
                                                  res,
                                                  valid_res,
@@ -871,7 +871,7 @@ PhyJsonContainsFilterExpr::ExecJsonContainsArray(EvalCtx& context) {
                                                             pointer,
                                                             *elements);
     } else {
-        processed_size = ProcessDataChunks<milvus::Json>(execute_sub_batch,
+        processed_size = ProcessDataByScan<milvus::Json>(execute_sub_batch,
                                                          std::nullptr_t{},
                                                          res,
                                                          valid_res,
@@ -1168,10 +1168,10 @@ PhyJsonContainsFilterExpr::ExecArrayContainsAllImpl(EvalCtx& context) {
         }
     } else {
         if constexpr (ElementLevel) {
-            processed_size = ProcessDataChunksForElementLevel<ArrayType>(
+            processed_size = ProcessElementLevelByScan<ArrayType>(
                 execute_sub_batch, std::nullptr_t{}, res, valid_res, *elements);
         } else {
-            processed_size = ProcessDataChunks<ArrayType>(
+            processed_size = ProcessDataByScan<ArrayType>(
                 execute_sub_batch, std::nullptr_t{}, res, valid_res, *elements);
         }
     }
@@ -1344,7 +1344,7 @@ PhyJsonContainsFilterExpr::ExecJsonContainsAll(EvalCtx& context) {
                                                     pointer,
                                                     *elements);
     } else {
-        processed_size = ProcessDataChunks<Json>(execute_sub_batch,
+        processed_size = ProcessDataByScan<Json>(execute_sub_batch,
                                                  std::nullptr_t{},
                                                  res,
                                                  valid_res,
@@ -1693,7 +1693,7 @@ PhyJsonContainsFilterExpr::ExecJsonContainsAllWithDiffType(EvalCtx& context) {
                                                     elements,
                                                     elements_index);
     } else {
-        processed_size = ProcessDataChunks<Json>(execute_sub_batch,
+        processed_size = ProcessDataByScan<Json>(execute_sub_batch,
                                                  std::nullptr_t{},
                                                  res,
                                                  valid_res,
@@ -1997,7 +1997,7 @@ PhyJsonContainsFilterExpr::ExecJsonContainsAllArray(EvalCtx& context) {
                                                     pointer,
                                                     elements);
     } else {
-        processed_size = ProcessDataChunks<Json>(execute_sub_batch,
+        processed_size = ProcessDataByScan<Json>(execute_sub_batch,
                                                  std::nullptr_t{},
                                                  res,
                                                  valid_res,
@@ -2284,7 +2284,7 @@ PhyJsonContainsFilterExpr::ExecJsonContainsWithDiffType(EvalCtx& context) {
                                                     pointer,
                                                     elements);
     } else {
-        processed_size = ProcessDataChunks<Json>(execute_sub_batch,
+        processed_size = ProcessDataByScan<Json>(execute_sub_batch,
                                                  std::nullptr_t{},
                                                  res,
                                                  valid_res,
@@ -2567,11 +2567,7 @@ PhyJsonContainsFilterExpr::ExecArrayContainsForIndexSegmentImpl() {
     };
 
     // Use WithRowLevel version since func handles element-to-row conversion for nested index
-    auto validity_mode = field_type_ == DataType::JSON
-                             ? IndexValidityMode::JsonExactPath
-                             : IndexValidityMode::Default;
-    auto res = ProcessIndexChunksWithRowLevel<GetType>(execute_sub_batch,
-                                                       validity_mode);
+    auto res = ProcessIndexChunksWithRowLevel<GetType>(execute_sub_batch);
     AssertInfo(res->size() == real_batch_size,
                "internal error: expr processed rows {} not equal "
                "expect batch size {}",

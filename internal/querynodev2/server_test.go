@@ -271,38 +271,36 @@ func (suite *QueryNodeSuite) TestHasOtherActiveQueryNode() {
 	}
 
 	// No other node registered — should return false.
-	hasOther, err := node.hasOtherActiveQueryNode()
+	hasOther, err := node.hasOtherActiveQueryNode(node.ctx)
 	suite.NoError(err)
 	suite.False(hasOther)
 
 	// Another active node exists — should return true.
 	suite.putQueryNodeSession(metaRoot, 99999, false, nil)
-	hasOther, err = node.hasOtherActiveQueryNode()
+	hasOther, err = node.hasOtherActiveQueryNode(node.ctx)
 	suite.NoError(err)
 	suite.True(hasOther)
 
 	// Only stopping node exists — should return false.
 	suite.putQueryNodeSession(metaRoot, 99999, true, nil)
-	hasOther, err = node.hasOtherActiveQueryNode()
+	hasOther, err = node.hasOtherActiveQueryNode(node.ctx)
 	suite.NoError(err)
 	suite.False(hasOther)
 
 	// An active query node embedded in a streaming node means the cluster is still serving.
 	suite.putQueryNodeSession(metaRoot, 99998, false, map[string]string{sessionutil.LabelStreamingNodeEmbeddedQueryNode: "1"})
-	hasOther, err = node.hasOtherActiveQueryNode()
+	hasOther, err = node.hasOtherActiveQueryNode(node.ctx)
 	suite.NoError(err)
 	suite.True(hasOther)
 
 	// Context cancellation is an unknown answer, not "no active node".
 	canceledCtx, cancel := context.WithCancel(node.ctx)
 	cancel()
-	node.ctx = canceledCtx
-	hasOther, err = node.hasOtherActiveQueryNode()
+	hasOther, err = node.hasOtherActiveQueryNode(canceledCtx)
 	suite.Error(err)
 	suite.False(hasOther)
 
 	// A lookup error is returned at once; the migrate loop retries on its next tick.
-	node.ctx = context.Background()
 	attempts := 0
 	patch := mockey.Mock((*sessionutil.Session).GetSessions).To(func(_ *sessionutil.Session, _ context.Context, _ string) (map[string]*sessionutil.Session, int64, error) {
 		attempts++
@@ -310,7 +308,7 @@ func (suite *QueryNodeSuite) TestHasOtherActiveQueryNode() {
 	}).Build()
 	defer patch.UnPatch()
 
-	hasOther, err = node.hasOtherActiveQueryNode()
+	hasOther, err = node.hasOtherActiveQueryNode(node.ctx)
 	suite.Error(err)
 	suite.False(hasOther)
 	suite.Equal(1, attempts)

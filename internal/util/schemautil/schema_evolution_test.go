@@ -182,12 +182,13 @@ func TestValidateSchemaEvolutionAllowed(t *testing.T) {
 	}
 }
 
-func TestValidateSchemaEvolutionMilvusTableStructAddition(t *testing.T) {
+func TestValidateSchemaEvolutionExternalStructAddition(t *testing.T) {
 	for _, wholeStruct := range []bool{true, false} {
 		for _, format := range []string{"milvus-table", "parquet", ""} {
 			t.Run(strconv.FormatBool(wholeStruct)+"/"+format, func(t *testing.T) {
 				oldSchema := evolutionSchemaWithStruct()
 				if format != "" {
+					oldSchema.StructArrayFields[0].ExternalField = "profile"
 					oldSchema.ExternalSource = "s3://bucket/snapshot"
 					oldSchema.ExternalSpec = `{"format":"` + format + `"}`
 				}
@@ -210,7 +211,7 @@ func TestValidateSchemaEvolutionMilvusTableStructAddition(t *testing.T) {
 				child.ExternalField = child.Name
 				setMaxFieldID(newSchema, 109)
 				err := ValidateSchemaEvolution(oldSchema, newSchema)
-				if format == "milvus-table" {
+				if format == "milvus-table" || (format == "parquet" && !wholeStruct) {
 					require.NoError(t, err)
 					child.ExternalField = "other[note]"
 					require.ErrorIs(t, ValidateSchemaEvolution(oldSchema, newSchema), merr.ErrParameterInvalid)
@@ -736,7 +737,7 @@ func TestValidateSchemaEvolutionKeepsOriginalStructSubField(t *testing.T) {
 		oldSchema := evolutionSchemaWithStruct()
 		newSchema := proto.Clone(oldSchema).(*schemapb.CollectionSchema)
 		child := evolutionStructChild(108, "profile[extra]", true)
-		child.TypeParams = StripStructSubFieldOriginMarker(child.TypeParams)
+		child.TypeParams = StripInternalStructSubFieldParams(child.TypeParams)
 		newSchema.StructArrayFields[0].Fields = append(newSchema.StructArrayFields[0].Fields, child)
 		setMaxFieldID(newSchema, 108)
 		require.ErrorContains(t, ValidateSchemaEvolution(oldSchema, newSchema), "has no origin marker")
@@ -746,7 +747,7 @@ func TestValidateSchemaEvolutionKeepsOriginalStructSubField(t *testing.T) {
 		oldSchema := withAdded()
 		newSchema := proto.Clone(oldSchema).(*schemapb.CollectionSchema)
 		added := newSchema.StructArrayFields[0].Fields[1]
-		added.TypeParams = StripStructSubFieldOriginMarker(added.TypeParams)
+		added.TypeParams = StripInternalStructSubFieldParams(added.TypeParams)
 		require.ErrorContains(t, ValidateSchemaEvolution(oldSchema, newSchema), "origin marker")
 		MarkAddedStructSubField(newSchema.StructArrayFields[0].Fields[0])
 		added.TypeParams = oldSchema.StructArrayFields[0].Fields[1].TypeParams

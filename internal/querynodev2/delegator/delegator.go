@@ -26,6 +26,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 	"go.opentelemetry.io/otel"
 	"go.uber.org/atomic"
@@ -37,7 +38,6 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/featureusage"
-	"github.com/milvus-io/milvus/internal/flushcommon/syncmgr"
 	"github.com/milvus-io/milvus/internal/querynodev2/cluster"
 	"github.com/milvus-io/milvus/internal/querynodev2/delegator/deletebuffer"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
@@ -169,10 +169,9 @@ type shardDelegator struct {
 	deleteMut    sync.RWMutex
 	deleteBuffer deletebuffer.DeleteBuffer[*deletebuffer.Item]
 
-	sf          conc.Singleflight[struct{}]
-	loader      segments.Loader
-	tsCond      *syncutil.ContextCond
-	latestTsafe *atomic.Uint64
+	sf            conc.Singleflight[struct{}]
+	loader        segments.Loader
+	tsafeNotifier syncutil.WatermarkNotifier
 	// queryHook
 	queryHook      optimizers.QueryHook
 	partitionStats map[UniqueID]*storage.PartitionStatsSnapshot
@@ -210,11 +209,6 @@ type shardDelegator struct {
 	// latest required mvcc timestamp for the delegator
 	// for slow down the delegator consumption and reduce the timetick dispatch frequency.
 	latestRequiredMVCCTimeTick *atomic.Uint64
-
-	// growingSourceRegistration is the process-local registry lease for this
-	// delegator's optional growing-source source.
-	growingSourceRegistration *syncmgr.GrowingSourceRegistration
-	growingSourceProvider     *delegatorGrowingSourceProvider
 
 	leaderViewUpdatedCallback func(channel string)
 }
@@ -455,9 +449,10 @@ func (sd *shardDelegator) modifyQueryRequest(req *querypb.QueryRequest, scope qu
 }
 
 // workerReadContext retries one transient RPC error on a pinned worker, but
-// returns immediately on a failed connection so Proxy can try another replica.
+// returns immediately on a failed connection so Proxy can try another replica,
+// and on a worker that refuses the request as overloaded.
 func workerReadContext(ctx context.Context) context.Context {
-	return grpcclient.WithFailFastOnConnectionError(retry.WithMaxAttemptsContext(ctx, 2))
+	return grpcclient.WithFailFastOnOverload(grpcclient.WithFailFastOnConnectionError(retry.WithMaxAttemptsContext(ctx, 2)))
 }
 
 // executeSearchSubTasks is a helper that encapsulates the common pattern of
@@ -481,8 +476,8 @@ func (sd *shardDelegator) executeSearchSubTasks(
 		func(ctx context.Context, req *querypb.SearchRequest, worker cluster.Worker) (*internalpb.SearchResults, error) {
 			ctx = workerReadContext(ctx)
 			resp, err := worker.SearchSegments(ctx, req)
-			if grpcclient.IsServerIDMismatchErr(err) {
-				sd.markSegmentOffline(req.GetSegmentIDs()...)
+			if grpcclient.IsServerIDMismatchErr(err) && req.GetScope() == querypb.DataScope_Historical {
+				sd.distribution.MarkOfflineSegments(req.GetReq().GetBase().GetTargetID(), req.GetSegmentIDs())
 			}
 			return resp, err
 		}, "Search", log)
@@ -828,8 +823,8 @@ func (sd *shardDelegator) QueryStream(ctx context.Context, req *querypb.QueryReq
 		// ClientBase only retries stream creation; it never replays received data.
 		ctx = workerReadContext(ctx)
 		err := worker.QueryStreamSegments(ctx, req, srv)
-		if grpcclient.IsServerIDMismatchErr(err) {
-			sd.markSegmentOffline(req.GetSegmentIDs()...)
+		if grpcclient.IsServerIDMismatchErr(err) && req.GetScope() == querypb.DataScope_Historical {
+			sd.distribution.MarkOfflineSegments(req.GetReq().GetBase().GetTargetID(), req.GetSegmentIDs())
 		}
 		return nil, err
 	}, "QueryStream", log)
@@ -960,8 +955,8 @@ func (sd *shardDelegator) Query(ctx context.Context, req *querypb.QueryRequest) 
 		results, err = executeSubTasks(ctx, tasks, NewRowCountBasedEvaluator(sealedRowCount), func(ctx context.Context, req *querypb.QueryRequest, worker cluster.Worker) (*internalpb.RetrieveResults, error) {
 			ctx = workerReadContext(ctx)
 			resp, err := worker.QuerySegments(ctx, req)
-			if grpcclient.IsServerIDMismatchErr(err) {
-				sd.markSegmentOffline(req.GetSegmentIDs()...)
+			if grpcclient.IsServerIDMismatchErr(err) && req.GetScope() == querypb.DataScope_Historical {
+				sd.distribution.MarkOfflineSegments(req.GetReq().GetBase().GetTargetID(), req.GetSegmentIDs())
 			}
 			return resp, err
 		}, "Query", log)
@@ -996,8 +991,8 @@ func (sd *shardDelegator) Materialize(ctx context.Context, req *querypb.QueryReq
 		results, err = executeSubTasks(ctx, tasks, NewRowCountBasedEvaluator(sealedRowCount), func(ctx context.Context, req *querypb.QueryRequest, worker cluster.Worker) (*internalpb.MaterializeResults, error) {
 			ctx = workerReadContext(ctx)
 			resp, err := worker.MaterializeSegments(ctx, req)
-			if grpcclient.IsServerIDMismatchErr(err) {
-				sd.markSegmentOffline(req.GetSegmentIDs()...)
+			if grpcclient.IsServerIDMismatchErr(err) && req.GetScope() == querypb.DataScope_Historical {
+				sd.distribution.MarkOfflineSegments(req.GetReq().GetBase().GetTargetID(), req.GetSegmentIDs())
 			}
 			if resp != nil {
 				receivedMu.Lock()
@@ -1320,13 +1315,13 @@ func (sd *shardDelegator) waitTSafe(ctx context.Context, ts uint64) (uint64, err
 	log := sd.getLogger(ctx)
 
 	// Fast path: tSafe already meets the guarantee timestamp.
-	latestTSafe := sd.latestTsafe.Load()
+	latestTSafe := sd.tsafeNotifier.Current()
 	if latestTSafe >= ts {
 		return latestTSafe, nil
 	}
 
 	// Slow path: tSafe has not yet reached the guarantee timestamp,
-	// need to wait for tSafe to advance via condition variable.
+	// wait for tSafe to advance.
 
 	// check whether tsafe downgraded
 	if paramtable.Get().QueryNodeCfg.DowngradeTsafe.GetAsBool() {
@@ -1354,32 +1349,32 @@ func (sd *shardDelegator) waitTSafe(ctx context.Context, ts uint64) (uint64, err
 	// (e.g. forward delete retrying against a dead QueryNode).
 	stallTimeout := paramtable.Get().QueryNodeCfg.WaitTsafeStallTimeout.GetAsDurationByParse()
 
-	// Standard condition variable pattern: Lock → for !condition { Wait } → Unlock
-	sd.tsCond.L.Lock()
-	for sd.latestTsafe.Load() < ts && sd.Serviceable() {
-		stallCtx, stallCancel := context.WithTimeout(ctx, stallTimeout)
-		err := sd.tsCond.Wait(stallCtx)
-		stallCancel()
-		if err != nil {
-			// Wait returned without holding the lock.
-			if ctx.Err() != nil {
-				return 0, ctx.Err()
-			}
-			// No broadcast within stallTimeout — tSafe is stalled.
-			log.Warn(ctx, "tsafe stall detected, fast-fail to allow proxy failover",
-				mlog.Uint64("currentTsafe", sd.latestTsafe.Load()),
-				mlog.Uint64("targetTs", ts),
-				mlog.Duration("stallTimeout", stallTimeout),
-			)
-			return 0, WrapErrTsLagTooLarge(sd.vchannelName, gt.Sub(st), stallTimeout)
-		}
-		// Woken by broadcast with lock re-acquired, loop back to re-check condition.
+	if !sd.Serviceable() {
+		return 0, merr.WrapErrChannelNotAvailable(sd.vchannelName, "delegator closed during wait tsafe")
 	}
-	current := sd.latestTsafe.Load()
-	serviceable := sd.Serviceable()
-	sd.tsCond.L.Unlock()
-
-	if !serviceable {
+	var err error
+	current := sd.tsafeNotifier.Current()
+	if stallTimeout <= 0 && current < ts {
+		// The legacy configuration treats a nonpositive timeout as already expired.
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		err = syncutil.ErrWatermarkStalled
+	} else {
+		current, err = sd.tsafeNotifier.WaitWithStallTimeout(ctx, ts, stallTimeout)
+	}
+	if errors.Is(err, syncutil.ErrWatermarkStalled) {
+		log.Warn(ctx, "tsafe stall detected, fast-fail to allow proxy failover",
+			mlog.Uint64("currentTsafe", current),
+			mlog.Uint64("targetTs", ts),
+			mlog.Duration("stallTimeout", stallTimeout),
+		)
+		return 0, WrapErrTsLagTooLarge(sd.vchannelName, gt.Sub(st), stallTimeout)
+	}
+	if err != nil {
+		return 0, err
+	}
+	if !sd.Serviceable() {
 		return 0, merr.WrapErrChannelNotAvailable(sd.vchannelName, "delegator closed during wait tsafe")
 	}
 	return current, nil
@@ -1424,17 +1419,10 @@ func (sd *shardDelegator) UpdateTSafe(tsafe uint64) {
 		mlog.Int64("collectionID", sd.collectionID),
 		mlog.String("vchannel", sd.vchannelName),
 		mlog.Time("tsafe", tsoutil.PhysicalTime(tsafe)),
-		mlog.Time("latestTSafe", tsoutil.PhysicalTime(sd.latestTsafe.Load())))
-	if tsafe <= sd.latestTsafe.Load() {
+		mlog.Time("latestTSafe", tsoutil.PhysicalTime(sd.tsafeNotifier.Current())))
+	if !sd.tsafeNotifier.Advance(tsafe) {
 		return
 	}
-
-	// Store and broadcast under lock to prevent lost wakeups:
-	// without the lock, a waiter could observe the old tSafe, then enter
-	// Wait() after the broadcast has already fired, missing the notification.
-	sd.tsCond.LockAndBroadcast()
-	sd.latestTsafe.Store(tsafe)
-	sd.tsCond.L.Unlock()
 
 	// Check if caught up with streaming data (all fields are atomic, no lock needed)
 	if sd.catchingUpStreamingData.Load() {
@@ -1457,7 +1445,7 @@ func (sd *shardDelegator) UpdateTSafe(tsafe uint64) {
 }
 
 func (sd *shardDelegator) GetTSafe() uint64 {
-	return sd.latestTsafe.Load()
+	return sd.tsafeNotifier.Current()
 }
 
 // CatchingUpStreamingData returns true if delegator is still catching up with streaming data.
@@ -1578,14 +1566,8 @@ func (w *StatusWrapper) GetStatus() *commonpb.Status {
 func (sd *shardDelegator) Close() {
 	sd.lifetime.SetState(lifetime.Stopped)
 	sd.lifetime.Close()
-	// broadcast to all waitTsafe to quit
-	sd.tsCond.LockAndBroadcast()
-	sd.tsCond.L.Unlock()
+	sd.tsafeNotifier.Close(merr.WrapErrChannelNotAvailable(sd.vchannelName, "delegator closed during wait tsafe"))
 	sd.lifetime.Wait()
-
-	if sd.growingSourceProvider != nil {
-		sd.growingSourceProvider.Deactivate()
-	}
 
 	sd.distribution.Close()
 
@@ -1662,7 +1644,6 @@ func (sd *shardDelegator) loadPartitionStats(ctx context.Context, partStatsVersi
 func NewShardDelegator(ctx context.Context, collectionID UniqueID, replicaID UniqueID, channel string, version int64,
 	workerManager cluster.Manager, manager *segments.Manager, loader segments.Loader, startTs uint64, queryHook optimizers.QueryHook, chunkManager storage.ChunkManager,
 	queryView *channelQueryView,
-	binlogSaver segments.BinlogSaver,
 	opts ...ShardDelegatorOption,
 ) (ShardDelegator, error) {
 	log := mlog.With(mlog.Int64("collectionID", collectionID),
@@ -1716,7 +1697,6 @@ func NewShardDelegator(ctx context.Context, collectionID UniqueID, replicaID Uni
 		distribution:      NewDistribution(channel, queryView),
 		deleteBuffer: deletebuffer.NewListDeleteBuffer[*deletebuffer.Item](startTs, sizePerBlock,
 			[]string{paramtable.GetStringNodeID(), channel}),
-		latestTsafe:                   atomic.NewUint64(startTs),
 		loader:                        loader,
 		queryHook:                     queryHook,
 		chunkManager:                  chunkManager,
@@ -1744,33 +1724,10 @@ func NewShardDelegator(ctx context.Context, collectionID UniqueID, replicaID Uni
 	}
 	sd.collectionVersion.Store(schemaVersion)
 
-	// Register growing-source segments as optional local flush sources. Metadata
-	// commit is still owned by WAL flusher / WriteBuffer.
-	if sd.allowGrowingSourceFlush() {
-		sd.growingSourceProvider = newDelegatorGrowingSourceProvider(manager.Segment, func(ctx context.Context, fenceTs uint64) error {
-			_, err := sd.waitTSafe(ctx, fenceTs)
-			return err
-		}, sd.GetTSafe)
-		sd.growingSourceProvider.SetChannelName(sd.vchannelName)
-		sd.growingSourceRegistration = syncmgr.DefaultGrowingSourceRegistry().Register(sd.vchannelName, sd.growingSourceProvider)
-		sd.growingSourceProvider.SetRegistration(sd.growingSourceRegistration)
-		log.Info(ctx, "registered growing-source source support")
-	}
-
-	sd.tsCond = syncutil.NewContextCond(&sync.Mutex{})
+	sd.tsafeNotifier.Advance(startTs)
 	paramtable.Get().Watch(paramtable.Get().QueryNodeCfg.DelegatorPostLoadConcurrencyFactor.Key, postLoadConfigHandler)
 	log.Info(ctx, "finish build new shardDelegator")
 	return sd, nil
-}
-
-// allowGrowingSourceFlush returns true when the collection may expose growing segments as a flush source.
-func (sd *shardDelegator) allowGrowingSourceFlush() bool {
-	if sd == nil || sd.collection == nil {
-		return false
-	}
-	return typeutil.AllowGrowingSourceFlush(sd.collection.Schema(),
-		paramtable.Get().CommonCfg.UseLoonFFI.GetAsBool(),
-		paramtable.Get().CommonCfg.EnableGrowingSourceFlush.GetAsBool())
 }
 
 func (sd *shardDelegator) runWithAnalyzer(ctx context.Context, fieldID int64, run func(function.Analyzer) error) (bool, error) {

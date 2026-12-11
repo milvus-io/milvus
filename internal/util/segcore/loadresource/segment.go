@@ -34,7 +34,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -166,6 +165,29 @@ func ResolveSegmentEstimateLogs(schema *schemapb.CollectionSchema, loadInfo *que
 	return binlogs, deltalogs
 }
 
+func hasIndexArtifact(info *querypb.FieldIndexInfo) bool {
+	if info != nil && info.HasArtifact != nil {
+		return info.GetHasArtifact()
+	}
+	return len(info.GetIndexFilePaths()) > 0
+}
+
+// An indexed BM25 function output does not need its separate raw column.
+func indexSkipsRawField(schema *schemapb.CollectionSchema, field *schemapb.FieldSchema, index *querypb.FieldIndexInfo, hasRaw, preferFieldData, manifest bool) (bool, error) {
+	isVector := typeutil.IsVectorType(field.GetDataType())
+	if hasRaw && !preferFieldData {
+		// Manifest scalar columns remain resident for column-based reads.
+		return isVector || !manifest, nil
+	}
+	if !isVector {
+		return false, nil
+	}
+	if _, err := funcutil.GetAttrByKeyFromRepeatedKV(common.MetricTypeKey, index.GetIndexParams()); err != nil {
+		return false, err
+	}
+	return !preferFieldData && typeutil.IsBM25FunctionOutputField(field, schema), nil
+}
+
 func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, options SegmentFinalEstimateOptions, runner Runner) (SegmentResourceUsage, error) {
 	if schema == nil {
 		return SegmentResourceUsage{}, merr.WrapErrServiceInternalMsg("collection schema is nil")
@@ -188,8 +210,9 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 		id2Binlogs[fieldBinlog.GetFieldID()] = fieldBinlog
 	}
 
+	skipRawFields := typeutil.NewUniqueSet()
 	for _, fieldIndexInfo := range loadInfo.GetIndexInfos() {
-		if len(fieldIndexInfo.GetIndexFilePaths()) == 0 {
+		if !hasIndexArtifact(fieldIndexInfo) {
 			continue
 		}
 
@@ -211,24 +234,15 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 		evictable.MemoryBytes += estimate.FinalMemoryBytes
 		evictable.DiskBytes += estimate.FinalDiskBytes
 
-		if estimate.HasRawData && !options.PreferFieldDataWhenIndexHasRawData {
-			delete(id2Binlogs, fieldID)
-			continue
-		}
-
-		if !typeutil.IsVectorType(fieldSchema.GetDataType()) {
-			continue
-		}
-
-		metricType, err := funcutil.GetAttrByKeyFromRepeatedKV(common.MetricTypeKey, fieldIndexInfo.GetIndexParams())
+		skip, err := indexSkipsRawField(schema, fieldSchema, fieldIndexInfo, estimate.HasRawData, options.PreferFieldDataWhenIndexHasRawData, loadInfo.GetManifestPath() != "")
 		if err != nil {
 			return SegmentResourceUsage{}, errors.Wrapf(err, "failed to estimate final resource usage of index, metric type not found, collection %d, segment %d, indexBuildID %d",
 				loadInfo.GetCollectionID(),
 				loadInfo.GetSegmentID(),
 				fieldIndexInfo.GetBuildID())
 		}
-		if metricType == metric.BM25 {
-			delete(id2Binlogs, fieldID)
+		if skip {
+			skipRawFields.Insert(fieldID)
 		}
 	}
 
@@ -236,6 +250,9 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 		fieldIDs := fieldBinlog.GetChildFields()
 		if len(fieldIDs) == 0 {
 			fieldIDs = []int64{fieldID}
+		}
+		if skipRawFields.Contain(fieldIDs...) {
+			continue
 		}
 		binlogSize := uint64(fieldBinlogMemorySize(fieldBinlog))
 
@@ -348,11 +365,12 @@ func EstimateSegmentLoadingResource(ctx context.Context, schema *schemapb.Collec
 		return SegmentResourceUsage{}, err
 	}
 	indexedFields := make(map[int64]struct{})
+	skipRawFields := typeutil.NewUniqueSet()
 
 	// PART 1: calculate size of indexes
 	for _, fieldIndexInfo := range loadInfo.IndexInfos {
 		fieldID := fieldIndexInfo.GetFieldID()
-		if len(fieldIndexInfo.GetIndexFilePaths()) > 0 {
+		if hasIndexArtifact(fieldIndexInfo) {
 			fieldSchema, err := schemaHelper.GetFieldFromID(fieldID)
 			if err != nil {
 				// field might have been dropped, skip its index
@@ -360,8 +378,6 @@ func EstimateSegmentLoadingResource(ctx context.Context, schema *schemapb.Collec
 				continue
 			}
 			indexedFields[fieldID] = struct{}{}
-
-			isVectorType := typeutil.IsVectorType(fieldSchema.GetDataType())
 
 			estimateResult, err := EstimateIndexLoadResourceWithRunner(ctx, fieldSchema, loadInfo, fieldIndexInfo, runner)
 			if err != nil {
@@ -380,30 +396,15 @@ func EstimateSegmentLoadingResource(ctx context.Context, schema *schemapb.Collec
 				fieldGPUMemorySize = append(fieldGPUMemorySize, estimateResult.MaxMemoryBytes)
 			}
 
-			// could skip binlog or
-			// could be missing for new field or storage v2 group 0
-			if estimateResult.HasRawData &&
-				!options.PreferFieldDataWhenIndexHasRawData {
-				delete(id2Binlogs, fieldID)
-				continue
-			}
-
-			// BM25 only checks vector datatype
-			// scalar index does not have metrics type key
-			if !isVectorType {
-				continue
-			}
-
-			metricType, err := funcutil.GetAttrByKeyFromRepeatedKV(common.MetricTypeKey, fieldIndexInfo.IndexParams)
+			skip, err := indexSkipsRawField(schema, fieldSchema, fieldIndexInfo, estimateResult.HasRawData, options.PreferFieldDataWhenIndexHasRawData, loadInfo.GetManifestPath() != "")
 			if err != nil {
 				return SegmentResourceUsage{}, errors.Wrapf(err, "failed to estimate loading resource usage of index, metric type not found, collection %d, segment %d, indexBuildID %d",
 					loadInfo.GetCollectionID(),
 					loadInfo.GetSegmentID(),
 					fieldIndexInfo.GetBuildID())
 			}
-			// skip raw data for BM25 index
-			if metricType == metric.BM25 {
-				delete(id2Binlogs, fieldID)
+			if skip {
+				skipRawFields.Insert(fieldID)
 			}
 		}
 	}
@@ -414,6 +415,9 @@ func EstimateSegmentLoadingResource(ctx context.Context, schema *schemapb.Collec
 		// legacy default split
 		if len(fieldIDs) == 0 {
 			fieldIDs = []int64{fieldID}
+		}
+		if skipRawFields.Contain(fieldIDs...) {
+			continue
 		}
 		binlogSize := uint64(loadingFieldBinlogMemorySize(fieldBinlog))
 

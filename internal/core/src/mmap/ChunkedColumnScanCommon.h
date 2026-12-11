@@ -154,6 +154,7 @@ CanReadAsTargetType(DataType data_type, TargetType target_type) {
 enum class OffsetElementType {
     Int32,
     Int64,
+    UInt32,
 };
 
 // A non-owning view over positional row offsets. The array must outlive the
@@ -175,6 +176,11 @@ struct OffsetView {
         return OffsetView{offsets, count, OffsetElementType::Int64};
     }
 
+    static OffsetView
+    From(const uint32_t* offsets, int64_t count) {
+        return OffsetView{offsets, count, OffsetElementType::UInt32};
+    }
+
     int64_t
     operator[](int64_t index) const {
         AssertInfo(index >= 0 && index < size,
@@ -191,7 +197,9 @@ struct OffsetView {
     AtUnchecked(int64_t index) const {
         return element_type == OffsetElementType::Int32
                    ? static_cast<const int32_t*>(data)[index]
-                   : static_cast<const int64_t*>(data)[index];
+               : element_type == OffsetElementType::Int64
+                   ? static_cast<const int64_t*>(data)[index]
+                   : static_cast<const uint32_t*>(data)[index];
     }
 };
 
@@ -250,6 +258,16 @@ struct OwnedTakeData {
     ValidityView data_skipped;
 };
 
+// A consecutive slice of the input positions, not a dense segment row range.
+// Storage and source pins belong to TakeResult; consume before accessing that
+// result again. Masked positions retain their slots but must not be read.
+struct TakeBatch {
+    ValueView values;
+    ValidityView validity;
+    ValidityView data_skipped;
+    int64_t size = 0;
+};
+
 template <typename T>
 struct TakeItem {
     std::optional<T> value;
@@ -280,6 +298,22 @@ struct TakeItemState {
 class TakeResult {
  public:
     virtual ~TakeResult() = default;
+
+    // Bulk access is guaranteed for View targets accepted by Take: StringView,
+    // Json, ArrayView, ArrayValueView and VectorArrayView. For other targets,
+    // prefer Get/Access or IsValid. Use NextBatch only if GetOwn() has produced
+    // contiguous data and the backend supports batching that target.
+    // Borrowed Raw views cover one Cell run (CurrentCell) or the full request
+    // (Batch). Dense results may return the remainder at once. EOF clears the
+    // batch and returns false.
+    // Do not interleave Get/IsValid/GetOwn while consuming a borrowed batch.
+    // GetOwn always covers the entire request, independent of this traversal.
+    virtual bool
+    NextBatch(TakeBatch* batch) {
+        ThrowInfo(ErrorCode::NotImplemented,
+                  "batched View access is unavailable for take target {}",
+                  static_cast<int>(GetTargetType()));
+    }
 
     // A non-owning type-checked view over this result for a bounded caller
     // loop. It must not outlive the TakeResult. Access() validates the stable
@@ -455,6 +489,8 @@ enum class TakePinPolicy {
 
 struct TakeOptions {
     OffsetView offsets;
+    // None requests only field validity: IsValid/GetOwn are available, typed
+    // Get is not. Nullable sources still need pins; the data filter is ignored.
     TargetType target_type = TargetType::None;
     // Backend-neutral filter binding. Physical Cell/file planning and skip
     // decisions remain inside the Column implementation.

@@ -1251,41 +1251,6 @@ func (kc *Catalog) DropCompactionTarget(ctx context.Context, record *datapb.Comp
 	return kc.MetaKv.Remove(ctx, key)
 }
 
-func (kc *Catalog) ListAnalyzeTasks(ctx context.Context) ([]*indexpb.AnalyzeTask, error) {
-	tasks := make([]*indexpb.AnalyzeTask, 0)
-
-	applyFn := func(key []byte, value []byte) error {
-		task := &indexpb.AnalyzeTask{}
-		err := proto.Unmarshal(value, task)
-		if err != nil {
-			return err
-		}
-		tasks = append(tasks, task)
-		return nil
-	}
-
-	err := kc.MetaKv.WalkWithPrefix(ctx, AnalyzeTaskPrefix+"/", kc.paginationSize, applyFn)
-	if err != nil {
-		return nil, err
-	}
-	return tasks, nil
-}
-
-func (kc *Catalog) SaveAnalyzeTask(ctx context.Context, task *indexpb.AnalyzeTask) error {
-	key := buildAnalyzeTaskKey(task.TaskID)
-
-	value, err := proto.Marshal(task)
-	if err != nil {
-		return err
-	}
-
-	err = kc.MetaKv.Save(ctx, key, string(value))
-	if err != nil {
-		return err
-	}
-	return nil
-}
-
 func (kc *Catalog) ListPartitionStatsInfos(ctx context.Context) ([]*datapb.PartitionStatsInfo, error) {
 	infos := make([]*datapb.PartitionStatsInfo, 0)
 
@@ -1483,37 +1448,50 @@ func (kc *Catalog) DropExportSnapshotJob(ctx context.Context, jobID int64) error
 	return kc.MetaKv.Remove(ctx, buildExportSnapshotJobKey(jobID))
 }
 
-// ListSegmentChangeGroups lists all segment change groups from etcd.
-//
-// A malformed value is an ERROR, not a skip: unlike DataView snapshots (which
-// are reconstructible from the SegmentMeta projection), a group record is the
-// sole owner of its staged members' visibility — SegmentInfo has no
-// change_group_id field yet (design F4) — so silently skipping a bad key
-// orphans its members (IsInvisible=true with no owner, never published or
-// reclaimed). This matches the other 13 List methods in this file, which all
-// propagate decode errors; recovery can then fail closed on corruption.
-func (kc *Catalog) ListSegmentChangeGroups(ctx context.Context) ([]*model.SegmentChangeGroup, error) {
-	groups := make([]*model.SegmentChangeGroup, 0)
-	applyFn := func(key []byte, value []byte) error {
-		group, err := model.UnmarshalSegmentChangeGroup(value)
-		if err != nil {
-			// C36: identify the offending etcd key so an operator facing a
-			// fail-closed startup can locate and remove it; Validate errors on
-			// a corrupt/zero record report GroupID 0, which is not searchable.
-			return merr.Wrap(err, "failed to decode a persisted segment change group at key "+string(key))
-		}
-		groups = append(groups, group)
-		return nil
-	}
-	if err := kc.MetaKv.WalkWithPrefix(ctx, SegmentChangeGroupPrefix+"/", kc.paginationSize, applyFn); err != nil {
-		return nil, err
-	}
-	return groups, nil
+func exportSnapshotTaskPrefix(jobID int64) string {
+	return fmt.Sprintf("%s/export-snapshot-task/%d/", MetaPrefix, jobID)
 }
 
-// DropSegmentChangeGroups removes every segment change group of one collection.
-// Used by collection drop; the per-collection prefix delete runs under the
-// caller's collection lifecycle lock.
-func (kc *Catalog) DropSegmentChangeGroups(ctx context.Context, collectionID int64) error {
-	return kc.MetaKv.RemoveWithPrefix(ctx, buildSegmentChangeGroupCollectionPrefix(collectionID))
+func (kc *Catalog) SaveExportSnapshotTasks(ctx context.Context, jobID int64, job *datapb.ExportSnapshotJob, tasks []*datapb.SnapshotExportCopyTask, removed []int64) error {
+	saves := make(map[string]string, len(tasks)+1)
+	if job != nil {
+		value, err := proto.Marshal(job)
+		if err != nil {
+			return err
+		}
+		saves[buildExportSnapshotJobKey(jobID)] = string(value)
+	}
+	prefix := exportSnapshotTaskPrefix(jobID)
+	for _, task := range tasks {
+		value, err := proto.Marshal(task)
+		if err != nil {
+			return err
+		}
+		saves[prefix+strconv.FormatInt(task.GetTaskId(), 10)] = string(value)
+	}
+	removals := make([]string, 0, len(removed))
+	for _, id := range removed {
+		removals = append(removals, prefix+strconv.FormatInt(id, 10))
+	}
+	return kc.MetaKv.MultiSaveAndRemove(ctx, saves, removals)
+}
+
+func (kc *Catalog) ListExportSnapshotTasks(ctx context.Context, jobID int64) ([]*datapb.SnapshotExportCopyTask, error) {
+	var tasks []*datapb.SnapshotExportCopyTask
+	err := kc.MetaKv.WalkWithPrefix(ctx, exportSnapshotTaskPrefix(jobID), kc.paginationSize, func(key, value []byte) error {
+		task := &datapb.SnapshotExportCopyTask{}
+		if err := proto.Unmarshal(value, task); err != nil {
+			return err
+		}
+		if !strings.HasSuffix("/"+string(key), "/"+exportSnapshotTaskPrefix(jobID)+strconv.FormatInt(task.GetTaskId(), 10)) {
+			return merr.WrapErrDataIntegrityMsg("snapshot export task key does not match its ID")
+		}
+		tasks = append(tasks, task)
+		return nil
+	})
+	return tasks, err
+}
+
+func (kc *Catalog) DropExportSnapshotTasks(ctx context.Context, jobID int64) error {
+	return kc.MetaKv.RemoveWithPrefix(ctx, exportSnapshotTaskPrefix(jobID))
 }

@@ -289,6 +289,11 @@ TEST(storage, ExternalSparseMapAndStructNormalize) {
                 DataType::VECTOR_SPARSE_U32_F32, DataType::NONE, true, 1, 3);
             data->FillFieldData(std::make_shared<arrow::ChunkedArray>(arrays));
             EXPECT_EQ(data->get_num_rows(), 3);
+            EXPECT_EQ(data->get_valid_rows(), 2);
+            EXPECT_EQ(std::static_pointer_cast<
+                          milvus::FieldData<milvus::SparseFloatVector>>(data)
+                          ->Dim(),
+                      18);
             // Existing encoded sparse columns remain a zero-copy pass-through.
             EXPECT_EQ(storage::NormalizeExternalArrow(binary, meta), binary);
         }
@@ -298,6 +303,77 @@ TEST(storage, ExternalSparseMapAndStructNormalize) {
         auto view = boundary->GetView(0);
         auto sparse = CopyAndWrapSparseRow(view.data(), view.size());
         EXPECT_EQ(sparse.dim(), 4294967295LL);
+        for (bool nullable : {false, true}) {
+            milvus::FieldData<milvus::SparseFloatVector> all_valid(
+                DataType::VECTOR_SPARSE_U32_F32, nullable);
+            all_valid.FillFieldData(boundary);
+            EXPECT_EQ(all_valid.get_valid_rows(), 1);
+            EXPECT_EQ(all_valid.Dim(), 4294967295LL);
+        }
+    }
+}
+
+TEST(storage, SparseVectorDimensionAcrossAppends) {
+    using Row = knowhere::sparse::SparseRow<SparseValueType>;
+    Row rows[] = {Row(1), Row(1)};
+    rows[0].set_at(0, 4096, 1.0f);
+    rows[1].set_at(0, 2, 1.0f);
+
+    for (bool nullable : {false, true}) {
+        SCOPED_TRACE(nullable);
+        milvus::FieldData<milvus::SparseFloatVector> field(
+            DataType::VECTOR_SPARSE_U32_F32, nullable);
+        EXPECT_EQ(field.Dim(), 0);
+        field.FillFieldData(&rows[1], 1);
+        EXPECT_EQ(field.Dim(), 3);
+
+        if (nullable) {
+            // Bits [6, 10) describe NULL, rows[0], NULL, rows[1].
+            const uint8_t validity[] = {0x80, 0x02};
+            field.FillFieldData(rows, validity, 4, 6);
+        } else {
+            field.FillFieldData(rows, 2);
+        }
+        EXPECT_EQ(field.Dim(), 4097);
+
+        field.FillFieldData(&rows[1], 1);
+        if (nullable) {
+            const uint8_t validity = 0;
+            field.FillFieldData(nullptr, &validity, 3, 0);
+        }
+        EXPECT_EQ(field.get_valid_rows(), 4);
+        EXPECT_EQ(field.Dim(), 4097);
+    }
+}
+
+TEST(storage, NullableSparseRowsAcrossDifferentValidityDensities) {
+    using Row = knowhere::sparse::SparseRow<SparseValueType>;
+    Row rows[] = {Row(1), Row(1), Row(1)};
+    rows[0].set_at(0, 4096, 1.0f);
+    rows[1].set_at(0, 2, 1.0f);
+    rows[2].set_at(0, 7, 1.0f);
+    milvus::FieldData<milvus::SparseFloatVector> field(
+        DataType::VECTOR_SPARSE_U32_F32, true);
+
+    field.FillFieldData(&rows[0], 1);
+    const uint8_t validity[] = {0, 1};  // Only row 8 of the 16 is valid.
+    field.FillFieldData(&rows[1], validity, 16, 0);
+    field.FillFieldData(&rows[2], 1);
+
+    ASSERT_EQ(field.get_num_rows(), 18);
+    EXPECT_EQ(field.get_valid_rows(), 3);
+    EXPECT_EQ(field.Dim(), 4097);
+    size_t physical = 0;
+    for (int64_t logical = 0; logical < 18; ++logical) {
+        SCOPED_TRACE(logical);
+        const auto* row = static_cast<const Row*>(field.RawValue(logical));
+        if (logical == 0 || logical == 9 || logical == 17) {
+            ASSERT_NE(row, nullptr);
+            EXPECT_EQ(row->dim(), rows[physical].dim());
+            ++physical;
+        } else {
+            EXPECT_EQ(row, nullptr);
+        }
     }
 }
 
@@ -2311,10 +2387,15 @@ TEST(storage, InsertDataSparseFloatVectorNullable) {
     int num_rows = 100;
 
     for (int null_percent : {0, 20, 100}) {
+        SCOPED_TRACE(null_percent);
         int valid_count = num_rows * (100 - null_percent) / 100;
         bool is_nullable = true;
         auto vecs = milvus::segcore::GenerateRandomSparseFloatVector(
             valid_count, kTestSparseDim, kTestSparseVectorDensity);
+        if (valid_count > 0) {
+            vecs[valid_count - 1] =
+                knowhere::sparse::SparseRow<SparseValueType>{};
+        }
 
         FieldDataPtr field_data;
         std::vector<uint8_t> valid_data((num_rows + 7) / 8, 0);
@@ -2342,6 +2423,9 @@ TEST(storage, InsertDataSparseFloatVectorNullable) {
             std::make_shared<milvus::storage::PayloadReader>(field_data);
         storage::InsertData insert_data(payload_reader);
         storage::FieldDataMeta field_data_meta{100, 101, 102, 103};
+        field_data_meta.field_schema.set_data_type(
+            ToProtoDataType(DataType::VECTOR_SPARSE_U32_F32));
+        field_data_meta.field_schema.set_nullable(true);
         insert_data.SetFieldDataMeta(field_data_meta);
         insert_data.SetTimestamps(0, 100);
 
@@ -2359,18 +2443,19 @@ TEST(storage, InsertDataSparseFloatVectorNullable) {
         ASSERT_EQ(new_payload->get_num_rows(), num_rows);
         ASSERT_EQ(new_payload->IsNullable(), is_nullable);
 
-        int valid_idx = 0;
+        ASSERT_EQ(new_payload->get_valid_rows(), valid_count);
         for (int i = 0; i < num_rows; ++i) {
-            if (new_payload->is_valid(i)) {
-                auto& original = vecs[valid_idx];
+            ASSERT_EQ(new_payload->is_valid(i), i < valid_count) << i;
+            if (i < valid_count) {
+                auto& original = vecs[i];
                 auto new_vec = static_cast<const knowhere::sparse::SparseRow<
                     milvus::SparseValueType>*>(new_payload->RawValue(i));
+                ASSERT_NE(new_vec, nullptr);
                 ASSERT_EQ(original.size(), new_vec->size());
                 for (size_t j = 0; j < original.size(); ++j) {
                     ASSERT_EQ(original[j].id, (*new_vec)[j].id);
                     ASSERT_EQ(original[j].val, (*new_vec)[j].val);
                 }
-                valid_idx++;
             }
         }
     }

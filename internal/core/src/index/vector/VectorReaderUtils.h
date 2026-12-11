@@ -78,8 +78,8 @@ RetrieveEmbeddingLists(const KnowhereEngine& engine,
                           has_validity.what());
             }
             for (size_t i = 0; i < request.rows_size; ++i) {
-                // Loaded/built empty-list metadata has one offset per valid
-                // parent. Validate logical ids without exposing the mapping.
+                // The bitmap addresses logical parents even when legacy
+                // empty-list metadata contains only the singleton marker.
                 const auto valid =
                     engine.native_index.IsRowValid(request.ids[i]);
                 if (!valid.has_value()) {
@@ -91,10 +91,8 @@ RetrieveEmbeddingLists(const KnowhereEngine& engine,
                     (!has_validity.value() &&
                      static_cast<uint64_t>(request.ids[i]) >= emb_list_count)) {
                     ThrowInfo(ConfigInvalid,
-                              "embedding-list id {} is invalid for {} valid "
-                              "parents",
-                              request.ids[i],
-                              emb_list_count);
+                              "embedding-list id {} is null or out of range",
+                              request.ids[i]);
                 }
             }
             if (request.rows_size == std::numeric_limits<size_t>::max()) {

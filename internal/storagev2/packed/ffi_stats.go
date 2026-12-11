@@ -23,17 +23,37 @@ package packed
 import "C"
 
 import (
+	"context"
 	"strconv"
+	"time"
 	"unsafe"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
+const ExternalStructBindingsStatKey = "external.struct_bindings"
+
 // ManifestStat represents a stat entry from the manifest.
 type ManifestStat struct {
 	Paths    []string
 	Metadata map[string]string
+}
+
+func hasMissingStructBindings(stats map[string]ManifestStat, expected map[string]string, hasAddedChild bool) bool {
+	stat, ok := stats[ExternalStructBindingsStatKey]
+	if !ok {
+		// Legacy manifest without external.struct_bindings matches C++
+		// IsOrdinaryExternalStructChildBound: original children are bound,
+		// so only a schema with added Struct children requires a refresh.
+		return hasAddedChild
+	}
+	for id, path := range expected {
+		if stored, exists := stat.Metadata[id]; !exists || stored != path {
+			return true
+		}
+	}
+	return false
 }
 
 // StatsBinlogSizeFromManifest returns a StorageV3 segment's bloom-filter + BM25
@@ -76,7 +96,8 @@ func UpdateTransactionStat(
 	defer C.free(unsafe.Pointer(cKey))
 
 	// Build files array
-	cFiles := make([]*C.char, len(files))
+	// Loon requires a non-nil files pointer even for a metadata-only stat.
+	cFiles := make([]*C.char, max(1, len(files)))
 	for i, f := range files {
 		cFiles[i] = C.CString(f)
 	}
@@ -85,11 +106,6 @@ func UpdateTransactionStat(
 			C.free(unsafe.Pointer(p))
 		}
 	}()
-
-	var cFilesPtr **C.char
-	if len(cFiles) > 0 {
-		cFilesPtr = &cFiles[0]
-	}
 
 	// Build metadata parallel arrays
 	var cMetaKeys, cMetaValues []*C.char
@@ -115,7 +131,7 @@ func UpdateTransactionStat(
 	result := C.loon_transaction_update_stat(
 		handle,
 		cKey,
-		(**C.char)(unsafe.Pointer(cFilesPtr)),
+		&cFiles[0],
 		C.size_t(len(files)),
 		(**C.char)(unsafe.Pointer(cMetaKeysPtr)),
 		(**C.char)(unsafe.Pointer(cMetaValuesPtr)),
@@ -131,7 +147,17 @@ func GetManifestStats(
 	storageConfig *indexpb.StorageConfig,
 	talonStages ...uint32,
 ) (map[string]ManifestStat, error) {
-	cManifest, err := GetManifestHandle(manifestPath, storageConfig, talonStages...)
+	return getManifestStats(context.Background(), manifestPath, storageConfig, ManifestReadOther, talonStages...)
+}
+
+func getManifestStats(ctx context.Context, manifestPath string, storageConfig *indexpb.StorageConfig, origin ManifestReadOrigin, talonStages ...uint32) (_ map[string]ManifestStat, err error) {
+	startedAt := time.Now()
+	timing := manifestReadTiming{}
+	defer func() {
+		timing.durations[manifestReadTotal] = time.Since(startedAt)
+		timing.observe(origin, err)
+	}()
+	cManifest, err := getManifestHandle(ctx, manifestPath, storageConfig, ExternalSpecContext{}, &timing, talonStages...)
 	if err != nil {
 		return nil, merr.Wrap(err, "failed to get manifest")
 	}
@@ -139,7 +165,12 @@ func GetManifestStats(
 		return nil, merr.WrapErrDataIntegrityMsg("manifest %s returned a nil handle", manifestPath)
 	}
 	defer C.loon_manifest_destroy(cManifest)
+	extractStartedAt := time.Now()
+	defer func() { timing.durations[manifestReadExtract] = time.Since(extractStartedAt) }()
+	return decodeManifestStats(cManifest, manifestPath)
+}
 
+func decodeManifestStats(cManifest *C.LoonManifest, manifestPath string) (map[string]ManifestStat, error) {
 	numStats := int(cManifest.stats.num_stats)
 	result := make(map[string]ManifestStat, numStats)
 

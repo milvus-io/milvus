@@ -20,7 +20,7 @@ import (
 func TestDirectSegmentTaskExecutorSearchBuildsHistoricalRequestFromHandles(t *testing.T) {
 	runner := &fakeSearchTaskRunner{result: &internalpb.SearchResults{NumQueries: 10}}
 	executor := NewDirectSegmentTaskExecutorForTest(100, runner, &fakeQueryTaskRunner{})
-	legacyReq := &internalpb.SearchRequest{CollectionID: 10}
+	legacyReq := &internalpb.SearchRequest{CollectionID: 10, MvccTimestamp: 99}
 	mvcc := &viewpb.QueryPlanMVCC{GrowingTimetick: 101, TransformingTimetick: 99}
 	tasks := []qnview.QNSearchSegmentTask{
 		{Handle: fakeSealedSegmentHandle{id: 1, segment: fakeReadableSegment{id: 1, vchannel: "v1"}}, Request: legacyReq, MVCC: mvcc, Options: &viewpb.SearchExecutionOptions{FilterOnly: true, EnableExprCache: true}},
@@ -37,6 +37,7 @@ func TestDirectSegmentTaskExecutorSearchBuildsHistoricalRequestFromHandles(t *te
 	assert.Equal(t, querypb.DataScope_Historical, runner.req.GetScope())
 	assert.Equal(t, []int64{1, 2}, runner.req.GetSegmentIDs())
 	assert.Equal(t, []string{"v1"}, runner.req.GetDmlChannels())
+	assert.Same(t, legacyReq, runner.req.GetReq())
 	assert.Equal(t, uint64(99), runner.req.GetReq().GetMvccTimestamp())
 	assert.Equal(t, int64(100), runner.serverID)
 	require.Len(t, runner.segments, 2)

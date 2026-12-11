@@ -107,21 +107,6 @@ func ValidatePartitionTag(partitionTag string, strictCheck bool) error {
 	return nil
 }
 
-// namespaceForPlan returns nil when partition-mode namespacing is enabled so
-// plan building skips the namespace field, else passes it through.
-func NamespaceForPlan(schema *schemapb.CollectionSchema, namespace *string) *string {
-	if NamespacePartitionModeEnabled(schema) {
-		return nil
-	}
-	return namespace
-}
-
-// namespacePartitionModeEnabled reports whether the collection runs in
-// partition-mode namespacing, which renders the plan namespace redundant.
-func NamespacePartitionModeEnabled(schema *schemapb.CollectionSchema) bool {
-	return schema != nil && schema.GetEnableNamespace() && common.IsNamespaceModePartition(schema.GetProperties()...)
-}
-
 func validateMaxQueryResultWindow(offset int64, limit int64, largeTopKEnabled bool) error {
 	if offset < 0 {
 		return merr.WrapErrParameterInvalidMsg("%s [%d] is invalid, should be gte than 0", OffsetKey, offset)
@@ -219,6 +204,10 @@ func translateOutputFields(outputFields []string, schema *schemaInfo, removePkFi
 			useAllDyncamicFields = true
 		} else {
 			if isAgg, aggregateName, aggFieldName := agg.MatchAggregationExpression(outputFieldName); isAgg {
+				if userOutputFieldsMap[outputFieldName] {
+					// A repeated expression reuses the aggregates planned for its first occurrence.
+					continue
+				}
 				if aggField, ok := allFieldNameMap[aggFieldName]; ok {
 					aggFuncs, aggErr := agg.NewAggregate(aggregateName, aggField.GetFieldID(), outputFieldName, aggField.GetDataType())
 					if aggErr != nil {
@@ -334,45 +323,6 @@ func IsPartitionKeyMode(ctx context.Context, metaCache Cache, dbName string, col
 	return false, nil
 }
 
-func AssignNamespacePartitionKey(ctx context.Context, metaCache Cache, dbName string, collName string, schema *schemapb.CollectionSchema, namespace *string) ([]string, error) {
-	if namespace == nil {
-		return nil, nil
-	}
-
-	return AssignPartitionKeys(ctx, metaCache, dbName, collName, schema, []*planpb.GenericValue{
-		{Val: &planpb.GenericValue_StringVal{StringVal: *namespace}},
-	})
-}
-
-func NamespacePartitionKeyMode(schema *schemapb.CollectionSchema) bool {
-	return common.UsesNamespacePartitionKey(schema)
-}
-
-func NamespacePartitionKeyModeEnabled(schema *schemapb.CollectionSchema) bool {
-	return namespaceShardingEnabled(schema) && NamespacePartitionKeyMode(schema)
-}
-
-func resolveNamespacePartitionNames(schema *schemapb.CollectionSchema, namespace *string, partitionNames []string) ([]string, bool, error) {
-	if err := common.CheckNamespace(schema, namespace); err != nil {
-		return nil, false, err
-	}
-	if !NamespacePartitionModeEnabled(schema) {
-		return partitionNames, false, nil
-	}
-
-	namespacePartitionName := *namespace
-	if err := ValidatePartitionTag(namespacePartitionName, true); err != nil {
-		return nil, true, err
-	}
-	if len(partitionNames) == 0 {
-		return []string{namespacePartitionName}, true, nil
-	}
-	if len(partitionNames) == 1 && partitionNames[0] == namespacePartitionName {
-		return partitionNames, true, nil
-	}
-	return nil, true, merr.WrapErrParameterInvalidMsg("partition names %v mismatch namespace %q", partitionNames, namespacePartitionName)
-}
-
 // filtering and result formatting use the same timezone.
 func resolveTimezone(ctx context.Context, params []*commonpb.KeyValuePair, colInfo *collectionInfo) (string, error) {
 	timezone, _ := funcutil.TryGetAttrByKeyFromRepeatedKV(common.TimezoneKey, params)
@@ -437,14 +387,6 @@ func parseGuaranteeTs(ts, tMax typeutil.Timestamp) typeutil.Timestamp {
 		ts = tsoutil.AddPhysicalDurationOnTs(tMax, -ratio)
 	}
 	return ts
-}
-
-func NamespaceShardingChannel(schema *schemapb.CollectionSchema, namespace *string, channelNames []string) (string, bool, error) {
-	channelID, ok, err := NamespaceShardingChannelID(schema, namespace, channelNames)
-	if !ok || err != nil {
-		return "", ok, err
-	}
-	return channelNames[channelID], true, nil
 }
 
 func preferredNodeForChannel(preferredNodes map[string]int64, channel string) int64 {
@@ -710,30 +652,12 @@ const enableMultipleVectorFields = true
 // defaultMaxSearchRequest is the maximum number of ann search requests in a hybrid search.
 const defaultMaxSearchRequest = 1024
 
-func namespaceShardingEnabled(schema *schemapb.CollectionSchema) bool {
-	if schema == nil || !schema.GetEnableNamespace() {
-		return false
-	}
-	enabled, err := common.IsNamespaceShardingEnabled(schema.GetProperties()...)
-	return err == nil && enabled
-}
-
 func GetColTimezone(colInfo *collectionInfo) string {
 	timezone, _ := funcutil.TryGetAttrByKeyFromRepeatedKV(common.TimezoneKey, colInfo.Properties)
 	if timezone == "" {
 		timezone = common.DefaultTimezone
 	}
 	return timezone
-}
-
-func NamespaceShardingChannelID(schema *schemapb.CollectionSchema, namespace *string, channelNames []string) (uint32, bool, error) {
-	if namespace == nil || !NamespacePartitionKeyModeEnabled(schema) {
-		return 0, false, nil
-	}
-	if len(channelNames) == 0 {
-		return 0, false, merr.WrapErrServiceInternalMsg("no virtual channels available for namespace sharding")
-	}
-	return typeutil.HashNamespace2Channels(*namespace, channelNames), true, nil
 }
 
 func extractOriginalFieldName(transformedName string) (string, error) {

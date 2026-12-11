@@ -70,6 +70,9 @@ func (policy *ClusteringCompactionPolicy) Trigger(ctx context.Context) (map[Comp
 	events := make(map[CompactionTriggerType][]view.CompactionView, 0)
 	views := make([]view.CompactionView, 0)
 	for _, collection := range collections {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if collection == nil {
 			continue
 		}
@@ -84,6 +87,9 @@ func (policy *ClusteringCompactionPolicy) Trigger(ctx context.Context) (map[Comp
 		}
 		collectionViews, _, err := policy.TriggerOneCollection(ctx, collection.ID, false)
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
 			// not throw this error because no need to fail because of one collection
 			mlog.Warn(ctx, "fail to trigger collection clustering compaction", mlog.FieldCollectionID(collection.ID), mlog.Err(err))
 		}
@@ -149,7 +155,6 @@ func (policy *ClusteringCompactionPolicy) TriggerOneCollection(ctx context.Conte
 		return nil, 0, err
 	}
 
-	requireNamespaceSorted := common.UsesNamespacePartitionKey(collection.Schema)
 	partSegments := meta.GetSegmentsChanPart(policy.Meta, collectionID, meta.SegmentFilterFunc(func(segment *meta.SegmentInfo) bool {
 		return meta.IsSegmentHealthy(segment) &&
 			meta.IsFlushed(segment) &&
@@ -157,7 +162,6 @@ func (policy *ClusteringCompactionPolicy) TriggerOneCollection(ctx context.Conte
 			!segment.GetIsImporting() && // not importing now
 			segment.GetLevel() != datapb.SegmentLevel_L0 && // ignore level zero segments
 			!segment.GetIsInvisible() &&
-			(!requireNamespaceSorted || segment.GetIsSortedByNamespace()) &&
 			!policy.Meta.IsSegmentCompactionProtected(segment.GetID()) // not protected by snapshot
 	}))
 

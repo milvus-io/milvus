@@ -2,8 +2,7 @@ package discoverer
 
 import (
 	"context"
-	"net"
-	"strconv"
+	"reflect"
 
 	"github.com/blang/semver/v4"
 	"github.com/cockroachdb/errors"
@@ -51,15 +50,13 @@ type sessionDiscoverer struct {
 	versionRangeStr string
 	revision        int64
 	peerSessions    map[string]*sessionutil.SessionRaw // map[Key]SessionRaw, map the key path of session to session.
-	forcePort       int                                // force the port to use when resolving.
 	sessionFilter   func(*sessionutil.SessionRaw) bool
+	ignoreWALRoutes bool
 }
 
-// OptSDForcePort forces the port to use when resolving.
-func OptSDForcePort(port int) SessionDiscovererOption {
-	return func(sw *sessionDiscoverer) {
-		sw.forcePort = port
-	}
+// OptSDIgnoreWALRoutes keeps writer announcements out of node membership watches.
+func OptSDIgnoreWALRoutes() SessionDiscovererOption {
+	return func(sw *sessionDiscoverer) { sw.ignoreWALRoutes = true }
 }
 
 // OptSDPrefix sets the prefix to use when resolving.
@@ -113,9 +110,9 @@ func (sw *sessionDiscoverer) watch(ctx context.Context, cb func(VersionedState) 
 	if !sw.exclusive {
 		opts = append(opts, clientv3.WithPrefix())
 	}
-	// start a watcher at background.
+	// Let discovery relist if the watched member loses contact with the quorum.
 	eventCh := sw.etcdCli.Watch(
-		ctx,
+		clientv3.WithRequireLeader(ctx),
 		sw.prefix,
 		opts...,
 	)
@@ -130,8 +127,12 @@ func (sw *sessionDiscoverer) watch(ctx context.Context, cb func(VersionedState) 
 			if !ok {
 				return status.NewInner("etcd watch channel closed unexpectedly")
 			}
-			if err := sw.handleETCDEvent(event); err != nil {
+			changed, err := sw.handleETCDEvent(event)
+			if err != nil {
 				return err
+			}
+			if !changed {
+				continue
 			}
 		}
 		if err := cb(sw.parseState()); err != nil {
@@ -141,38 +142,47 @@ func (sw *sessionDiscoverer) watch(ctx context.Context, cb func(VersionedState) 
 }
 
 // handleETCDEvent handles the etcd event.
-func (sw *sessionDiscoverer) handleETCDEvent(resp clientv3.WatchResponse) error {
+func (sw *sessionDiscoverer) handleETCDEvent(resp clientv3.WatchResponse) (bool, error) {
 	if resp.Err() != nil {
 		sw.Logger().Warn(context.TODO(), "etcd watch failed with error", mlog.Err(resp.Err()))
-		return resp.Err()
+		return false, resp.Err()
 	}
 
+	changed := false
 	for _, ev := range resp.Events {
+		// A historical watch can deliver several batches with the same header
+		// revision. Advance only through the events included in this batch.
+		sw.revision = ev.Kv.ModRevision
+		key := string(ev.Kv.Key)
 		logger := sw.Logger().With(mlog.String("event", ev.Type.String()),
-			mlog.String("sessionKey", string(ev.Kv.Key)))
+			mlog.String("sessionKey", key))
 		switch ev.Type {
 		case clientv3.EventTypePut:
 			logger = logger.With(mlog.String("sessionValue", string(ev.Kv.Value)))
 			session, err := sw.parseSession(ev.Kv.Value)
 			if err != nil {
+				delete(sw.peerSessions, key)
+				changed = true
 				logger.Warn(context.TODO(), "failed to parse session", mlog.Err(err))
 				continue
 			}
+			if sw.ignoreWALRoutes && reflect.DeepEqual(sw.peerSessions[key], session) {
+				continue
+			}
 			logger.Info(context.TODO(), "new server modification")
-			sw.peerSessions[string(ev.Kv.Key)] = session
+			sw.peerSessions[key] = session
 		case clientv3.EventTypeDelete:
 			logger.Info(context.TODO(), "old server removed")
-			delete(sw.peerSessions, string(ev.Kv.Key))
+			delete(sw.peerSessions, key)
 		}
+		changed = true
 	}
-	// Update last revision.
-	sw.revision = resp.Header.Revision
-	return nil
+	return changed, nil
 }
 
 // initDiscover initializes the discoverer if needed.
 func (sw *sessionDiscoverer) initDiscover(ctx context.Context) error {
-	opts := []clientv3.OpOption{clientv3.WithSerializable()}
+	var opts []clientv3.OpOption // Take a linearizable baseline before watching from its next revision.
 	if !sw.exclusive {
 		opts = append(opts, clientv3.WithPrefix())
 	}
@@ -204,6 +214,9 @@ func (sw *sessionDiscoverer) parseSession(value []byte) (*sessionutil.SessionRaw
 	if err := json.Unmarshal(value, session); err != nil {
 		return nil, err
 	}
+	if sw.ignoreWALRoutes {
+		session.WALReplicas = nil
+	}
 	return session, nil
 }
 
@@ -228,18 +241,8 @@ func (sw *sessionDiscoverer) parseState() VersionedState {
 			sw.Logger().Info(context.TODO(), "skip filtered session", mlog.Int64("serverID", session.ServerID))
 			continue
 		}
-		address := session.Address
-		if sw.forcePort != 0 {
-			// replace the port with the force port in session address.
-			host, _, err := net.SplitHostPort(address)
-			if err != nil {
-				sw.Logger().Error(context.TODO(), "failed to split host and port for session", mlog.Int64("serverID", session.ServerID), mlog.String("address", address), mlog.Err(err))
-				continue
-			}
-			address = net.JoinHostPort(host, strconv.Itoa(sw.forcePort))
-		}
 		addrs = append(addrs, resolver.Address{
-			Addr: address,
+			Addr: session.Address,
 			// resolverAttributes is important to use when resolving, server id to make resolver.Address with same adresss different.
 			Attributes: attributes.WithServerID(new(attributes.Attributes), session.ServerID),
 			// balancerAttributes can be seen by picker of grpc balancer.

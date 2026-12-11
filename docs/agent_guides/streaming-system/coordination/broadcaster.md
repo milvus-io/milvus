@@ -158,11 +158,11 @@ prevents the overlapping completed prefix from generating new broadcast ACKs
 after tombstone GC. RecoveryBarrier recognition and the retained live scanner
 remain unchanged; ordinary readers are unaffected.
 
-When migrating legacy recovery metadata, the inclusive DataCoord seek timestamp
-must not be treated as a completed WAL prefix. The final migrated V2 checkpoint
-keeps the safe physical start but sets its global TimeTick to zero; replay then
-establishes the actual completed prefix. Until the persisted checkpoint advances,
-this GC gate retains tombstones. Component and control frontiers are preserved.
+GC uses only published V2 checkpoints. A V1 checkpoint can still rewind to
+an earlier inclusive DataCoord seek, even before migration saves its replay
+anchor. GC retains every tombstone involving that PChannel throughout migration.
+The first V2 checkpoint has a zero TimeTick. The tombstone becomes eligible
+when replay publishes a completed TimeTick past its ACK on every channel.
 
 The checkpoint proves completion of the consuming ACK needed to advance that
 prefix. It does not drain all historical RPC attempts. Retaining eligible

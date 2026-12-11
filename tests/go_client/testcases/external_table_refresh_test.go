@@ -22,6 +22,7 @@ import (
 	"github.com/apache/arrow/go/v17/parquet/pqarrow"
 	miniogo "github.com/minio/minio-go/v7"
 	miniocreds "github.com/minio/minio-go/v7/pkg/credentials"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
@@ -3830,6 +3831,20 @@ func waitRefreshTerminal(t *testing.T, ctx context.Context, mc *base.MilvusClien
 	}
 }
 
+func waitForSourceSchemaBackfill(ctx context.Context, t *testing.T, mc *base.MilvusClient, source string) {
+	t.Helper()
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		stats, err := mc.GetCollectionStats(ctx, client.NewGetCollectionStatsOption(source))
+		require.NoError(c, err)
+		total, err := strconv.Atoi(stats["schema_version_total_segments"])
+		require.NoError(c, err)
+		consistent, err := strconv.Atoi(stats["schema_version_consistent_segments"])
+		require.NoError(c, err)
+		require.Positive(c, total)
+		require.Equal(c, total, consistent)
+	}, 3*time.Minute, 2*time.Second, "waiting for physical schema backfill on %s", source)
+}
+
 func TestRefreshExternalCollectionMilvusTableSnapshot(t *testing.T) {
 	ctx := hp.CreateContext(t, 12*time.Minute)
 	mc := hp.CreateDefaultMilvusClient(ctx, t)
@@ -4090,18 +4105,7 @@ func TestRefreshExternalCollectionMilvusTableSnapshot(t *testing.T) {
 
 		_, err = hp.AlterServerConfig("dataCoord.compaction.bumpSchemaVersion.enabled", "true")
 		require.NoError(t, err)
-		// These API statistics report physical segment schema convergence, not
-		// the logical NULL values that an internal-table query can synthesize.
-		require.Eventually(t, func() bool {
-			stats, err := mc.GetCollectionStats(ctx, client.NewGetCollectionStatsOption(sourceName))
-			if err != nil {
-				t.Logf("waiting for backfill: %v", err)
-				return false
-			}
-			total, totalErr := strconv.Atoi(stats["schema_version_total_segments"])
-			consistent, consistentErr := strconv.Atoi(stats["schema_version_consistent_segments"])
-			return totalErr == nil && consistentErr == nil && total > 0 && total == consistent
-		}, 3*time.Minute, 2*time.Second, "source physical backfill did not finish")
+		waitForSourceSchemaBackfill(ctx, t, mc, sourceName)
 		backfilledSnapshot := common.GenRandomString("mt_backfilled", 6)
 		require.NoError(t, mc.CreateSnapshot(ctx, client.NewCreateSnapshotOption(backfilledSnapshot, sourceName)))
 		t.Cleanup(func() {
@@ -4521,11 +4525,15 @@ func TestRefreshExternalCollectionMilvusTableMappedFieldIDsAndAddField(t *testin
 	// successfully indexing synthesized NULLs. Reuse this task after refresh.
 	scoreIndex, err := mc.CreateIndex(ctx, client.NewCreateIndexOption(externalName, "score", index.NewSortedIndex()))
 	require.NoError(t, err)
-	beforeRefreshCtx, cancelBeforeRefresh := context.WithTimeout(ctx, 30*time.Second)
-	indexErr := scoreIndex.Await(beforeRefreshCtx)
-	require.Error(t, indexErr)
-	require.ErrorIs(t, beforeRefreshCtx.Err(), context.DeadlineExceeded)
-	cancelBeforeRefresh()
+	pendingStates := []index.IndexState{common.IndexStateUnissued, common.IndexStateInProgress, common.IndexStateRetry}
+	for until := time.Now().Add(30 * time.Second); ; time.Sleep(time.Second) {
+		desc, err := mc.DescribeIndex(ctx, client.NewDescribeIndexOption(externalName, "score"))
+		require.NoError(t, err)
+		require.Contains(t, pendingStates, desc.State, "score index must remain pending before refresh")
+		if !time.Now().Before(until) {
+			break
+		}
+	}
 	// Keep the collection loaded and explicitly import the expanded projection.
 	refresh, err = mc.RefreshExternalCollection(ctx, client.NewRefreshExternalCollectionOption(externalName))
 	require.NoError(t, err)
@@ -5625,6 +5633,106 @@ func TestOrdinaryExternalStructNestedValues(t *testing.T) {
 	}
 }
 
+func TestOrdinaryExternalStructAddSubFields(t *testing.T) {
+	for _, format := range []string{"parquet", "lance-table", "vortex", "iceberg-table"} {
+		t.Run(format, func(t *testing.T) {
+			ctx := hp.CreateContext(t, 15*time.Minute)
+			mc := hp.CreateDefaultMilvusClient(ctx, t)
+			cfg := getMinIOConfig()
+			name := common.GenRandomString("alter_ext_struct", 8)
+			old := ordinaryStructSource(ctx, t, cfg, name+"_old", format, "basic")
+			spec := ordinaryStructSpec(cfg, format)
+			children := entity.NewStructSchema().WithField(entity.NewField().WithName("score").WithDataType(entity.FieldTypeInt64).WithNullable(true))
+			schema := entity.NewSchema().WithName(name).WithExternalSource(old).WithExternalSpec(spec).
+				WithField(entity.NewField().WithName("id").WithDataType(entity.FieldTypeInt64).WithExternalField("id")).
+				WithField(entity.NewField().WithName("embedding").WithDataType(entity.FieldTypeFloatVector).WithDim(2).WithExternalField("embedding")).
+				WithField(entity.NewField().WithName("items").WithDataType(entity.FieldTypeArray).WithElementType(entity.FieldTypeStruct).WithMaxCapacity(4).WithNullable(true).WithExternalField("clips").WithStructSchema(children))
+			require.NoError(t, mc.CreateCollection(ctx, client.NewCreateCollectionOption(name, schema)))
+			t.Cleanup(func() {
+				require.NoError(t, mc.DropCollection(context.Background(), client.NewDropCollectionOption(name)))
+			})
+			refreshAndWait(ctx, t, mc, name)
+			indexAndLoadCollection(ctx, t, mc, name, "embedding")
+
+			add := func(field *entity.Field) {
+				t.Helper()
+				require.NoError(t, mc.AddCollectionField(ctx, client.NewAddCollectionFieldOption(name, field.WithNullable(true))))
+			}
+			add(entity.NewField().WithName("items[extra_str]").WithDataType(entity.FieldTypeVarChar).WithMaxLength(64).WithExternalField("extra_str"))
+			add(entity.NewField().WithName("items[tags]").WithDataType(entity.FieldTypeArray).WithElementType(entity.FieldTypeVarChar).
+				WithMaxCapacity(4).WithMaxLength(64).WithExternalField("clips[tags]"))
+			checkOld := func() {
+				t.Helper()
+				rows, err := mc.Query(ctx, client.NewQueryOption(name).WithFilter("element_filter(items, $[score] == 2)").WithOutputFields("id").WithConsistencyLevel(entity.ClStrong))
+				require.NoError(t, err)
+				require.Equal(t, 1, rows.ResultCount)
+				hits, err := mc.Search(ctx, client.NewSearchOption(name, 1, []entity.Vector{entity.FloatVector{2, 1}}).WithANNSField("embedding").WithOutputFields("id").WithConsistencyLevel(entity.ClStrong))
+				require.NoError(t, err)
+				require.Len(t, hits, 1)
+				require.Equal(t, 1, hits[0].ResultCount)
+			}
+			checkOld()
+			for _, query := range []struct{ filter, output string }{
+				{"id == 2", "items[extra_str]"}, {`element_filter(items, ARRAY_CONTAINS($[tags], "2"))`, "id"},
+			} {
+				_, err := mc.Query(ctx, client.NewQueryOption(name).WithFilter(query.filter).WithOutputFields(query.output).WithConsistencyLevel(entity.ClStrong))
+				require.ErrorContains(t, err, "current loaded external collection manifest")
+			}
+			_, err := mc.Search(ctx, client.NewSearchOption(name, 1, []entity.Vector{entity.FloatVector{2, 1}}).
+				WithANNSField("embedding").WithOutputFields("items[extra_str]").WithConsistencyLevel(entity.ClStrong))
+			require.ErrorContains(t, err, "current loaded external collection manifest")
+			job, err := mc.RefreshExternalCollection(ctx, client.NewRefreshExternalCollectionOption(name))
+			require.NoError(t, err)
+			waitRefreshTerminal(t, ctx, mc, job.JobID, entity.RefreshStateFailed)
+			failed, err := mc.GetRefreshExternalCollectionProgress(ctx, client.NewGetRefreshExternalCollectionProgressOption(job.JobID))
+			require.NoError(t, err)
+			require.Contains(t, failed.Reason, "extra_str")
+			checkOld()
+
+			reload := func() {
+				t.Helper()
+				task, err := mc.RefreshLoad(ctx, client.NewRefreshLoadOption(name))
+				require.NoError(t, err)
+				require.NoError(t, task.Await(ctx))
+			}
+			source := ordinaryStructSource(ctx, t, cfg, name+"_evolved", format, "evolved")
+			job, err = mc.RefreshExternalCollection(ctx, client.NewRefreshExternalCollectionOption(name).WithExternalSource(source).WithExternalSpec(spec))
+			require.NoError(t, err)
+			waitForRefreshComplete(ctx, t, mc, job.JobID, 3*time.Minute)
+			reload()
+			rows, err := mc.Query(ctx, client.NewQueryOption(name).
+				WithFilter(`element_filter(items, $[extra_str] == "b" && ARRAY_CONTAINS($[tags], "2"))`).
+				WithOutputFields("id").WithConsistencyLevel(entity.ClStrong))
+			require.NoError(t, err)
+			require.Equal(t, 1, rows.ResultCount)
+			id, err := rows.GetColumn("id").GetAsInt64(0)
+			require.NoError(t, err)
+			require.Equal(t, int64(2), id)
+			require.Equal(t, [][]int64{{1}}, rows.QueryElementOffsets)
+
+			// The vector already exists in this file. Only the binding changes
+			// on the retained segment when this refresh runs.
+			add(entity.NewField().WithName("items[vec]").WithDataType(entity.FieldTypeFloatVector).WithDim(2))
+			_, err = mc.Query(ctx, client.NewQueryOption(name).WithFilter("id == 2").WithOutputFields("items[vec]").WithConsistencyLevel(entity.ClStrong))
+			require.ErrorContains(t, err, "current loaded external collection manifest")
+			refreshAndWait(ctx, t, mc, name)
+			build, err := mc.CreateIndex(ctx, client.NewCreateIndexOption(name, "items[vec]", index.NewAutoIndex(entity.L2)))
+			require.NoError(t, err)
+			require.NoError(t, build.Await(ctx))
+			reload()
+			hits, err := mc.Search(ctx, client.NewSearchOption(name, 1, []entity.Vector{entity.FloatVector{2, 1}}).
+				WithANNSField("items[vec]").WithOutputFields("id").WithConsistencyLevel(entity.ClStrong))
+			require.NoError(t, err)
+			require.Len(t, hits, 1)
+			require.Equal(t, 1, hits[0].ResultCount)
+			id, err = hits[0].GetColumn("id").GetAsInt64(0)
+			require.NoError(t, err)
+			require.Equal(t, int64(2), id)
+			require.Equal(t, []int64{0}, hits[0].ElementOffsets)
+		})
+	}
+}
+
 func ordinaryStructSourceURI(cfg minioConfig, source, format string) string {
 	if format == "iceberg-table" {
 		return toMilvusS3URIForMinIO("s3://"+cfg.bucket+"/"+source, cfg.address)
@@ -5808,11 +5916,15 @@ func testMilvusTableDeferredFieldBindingSnapshot(t *testing.T, disableWarmup boo
 	require.NoError(t, flushWithRetry(ctx, mc, source))
 	compaction, err := mc.Compact(ctx, client.NewCompactOption(source))
 	require.NoError(t, err)
-	require.Eventually(t, func() bool {
-		state, err := mc.GetCompactionState(ctx, client.NewGetCompactionStateOption(compaction))
-		require.NoError(t, err)
-		return state == entity.CompactionStateCompleted
-	}, 3*time.Minute, time.Second)
+	if compaction != -1 {
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			state, err := mc.GetCompactionState(ctx, client.NewGetCompactionStateOption(compaction))
+			require.NoError(c, err)
+			require.Equal(c, entity.CompactionStateCompleted, state)
+		}, 3*time.Minute, time.Second)
+	}
+	// Background schema compaction can own the old segment even when the manual request has no plan.
+	waitForSourceSchemaBackfill(ctx, t, mc, source)
 	newSnapshot := snapshot()
 	for _, phase := range []string{"refresh", "repeat_refresh", "release_reload", "indexed_reload"} {
 		t.Logf("verify deferred binding phase=%s", phase)

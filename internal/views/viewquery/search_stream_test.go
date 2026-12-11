@@ -917,3 +917,41 @@ func (s *streamBlockingScheduler) Search(ctx context.Context, _ SearchSegmentTas
 func (s *streamBlockingScheduler) Query(context.Context, QuerySegmentTasks) (*internalpb.RetrieveResults, error) {
 	return nil, nil
 }
+
+// Both node roles use the same initial-message protocol before acquiring a View.
+func TestFrameworkStreamInitialMessage(t *testing.T) {
+	client, stop := startSearchStreamTestServer(t, NewFramework(nil, nil, nil))
+	defer stop()
+	for _, tc := range []struct {
+		name string
+		want codes.Code
+	}{
+		{"eof", codes.InvalidArgument}, {"unset", codes.InvalidArgument}, {"interrupt", codes.Unimplemented}, {"unsupported", codes.InvalidArgument},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, err := client.SearchOnViewStream(t.Context())
+			require.NoError(t, err)
+			q, err := client.QueryOnViewStream(t.Context())
+			require.NoError(t, err)
+			search, query := &viewpb.SearchOnViewStreamRequest{}, &viewpb.QueryOnViewStreamRequest{}
+			switch tc.name {
+			case "interrupt":
+				search.Payload = &viewpb.SearchOnViewStreamRequest_Interrupt{Interrupt: &viewpb.SearchOnViewInterrupt{}}
+				query.Payload = &viewpb.QueryOnViewStreamRequest_Interrupt{Interrupt: &viewpb.QueryOnViewInterrupt{}}
+			case "unsupported":
+				search.Payload = &viewpb.SearchOnViewStreamRequest_Request{Request: &viewpb.SearchOnViewRequest{LegacyReq: &internalpb.SearchRequest{IsAdvanced: true}}}
+				query.Payload = &viewpb.QueryOnViewStreamRequest_Request{Request: &viewpb.QueryOnViewRequest{LegacyReq: &internalpb.RetrieveRequest{IsCount: true}}}
+			}
+			if tc.name != "eof" {
+				require.NoError(t, s.Send(search))
+				require.NoError(t, q.Send(query))
+			}
+			require.NoError(t, s.CloseSend())
+			require.NoError(t, q.CloseSend())
+			_, err = s.Recv()
+			require.Equal(t, tc.want, status.Code(err))
+			_, err = q.Recv()
+			require.Equal(t, tc.want, status.Code(err))
+		})
+	}
+}

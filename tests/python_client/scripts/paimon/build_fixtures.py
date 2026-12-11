@@ -86,7 +86,7 @@ def dependency(url, digest, target):
                 with temporary.open("rb") as stream:
                     actual = hashlib.file_digest(stream, "sha256").hexdigest()
                 if actual != digest:
-                    raise ValueError(f"dependency digest mismatch: {url}")
+                    raise ValueError(f"dependency digest mismatch: {target.name}")
                 temporary.replace(target)
             finally:
                 temporary.unlink(missing_ok=True)
@@ -143,8 +143,9 @@ def dependencies(cache, requested_home=None):
                         candidates[0].parent.parent.replace(home)
                 if not jdk17(home):
                     raise RuntimeError(f"Cached JDK17 is invalid: {home}")
+        repository = os.environ.get("PAIMON_MAVEN_REPOSITORY", "https://repo.maven.apache.org/maven2").rstrip("/")
         for relative, expected in ARTIFACTS.items():
-            dependency(f"https://repo.maven.apache.org/maven2/{relative}", expected, cache / relative.rsplit("/", 1)[1])
+            dependency(f"{repository}/{relative}", expected, cache / relative.rsplit("/", 1)[1])
     return home
 
 

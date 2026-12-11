@@ -758,7 +758,7 @@ func (s *CollectionManagerSuite) TestCollectionNativeWrapperMethods() {
 	s.Require().NoError(err)
 	retrievePlan.Delete()
 
-	csegment, err := coll.CreateCSegment(&segcore.CreateCSegmentRequest{
+	csegment, err := coll.CreateCSegment(s.T().Context(), &segcore.CreateCSegmentRequest{
 		SegmentID:   1,
 		SegmentType: SegmentTypeSealed,
 	})
@@ -785,7 +785,7 @@ func (s *CollectionManagerSuite) TestCollectionNativeWrapperMethodsReleased() {
 	s.Error(err)
 	_, err = coll.NewRetrievePlan(retrieveReq)
 	s.Error(err)
-	_, err = coll.CreateCSegment(&segcore.CreateCSegmentRequest{
+	_, err = coll.CreateCSegment(s.T().Context(), &segcore.CreateCSegmentRequest{
 		SegmentID:   1,
 		SegmentType: SegmentTypeSealed,
 	})

@@ -22,7 +22,7 @@
 #include "index/vector/KnowhereEngine.h"
 
 namespace milvus {
-class ChunkedColumnInterface;
+class ChunkStorage;
 }
 
 namespace milvus::segcore {
@@ -31,18 +31,17 @@ namespace milvus::segcore {
 class InterimSealedIndexTranslator
     : public cachinglayer::Translator<index::KnowhereEngine> {
  public:
-    InterimSealedIndexTranslator(
-        std::shared_ptr<ChunkedColumnInterface> vec_data,
-        int64_t segment_id,
-        int64_t field_id,
-        knowhere::IndexType index_type,
-        knowhere::MetricType metric_type,
-        IndexVersion index_version,
-        knowhere::Json build_config,
-        int64_t dim,
-        bool is_sparse,
-        DataType vec_data_type,
-        const std::string& warmup_policy = "");
+    InterimSealedIndexTranslator(std::shared_ptr<ChunkStorage> vec_data,
+                                 int64_t segment_id,
+                                 int64_t field_id,
+                                 knowhere::IndexType index_type,
+                                 knowhere::MetricType metric_type,
+                                 IndexVersion index_version,
+                                 knowhere::Json build_config,
+                                 int64_t dim,
+                                 bool is_sparse,
+                                 DataType vec_data_type,
+                                 const std::string& warmup_policy = "");
     size_t
     num_cells() const override;
     milvus::cachinglayer::cid_t
@@ -66,7 +65,7 @@ class InterimSealedIndexTranslator
     }
 
  private:
-    std::shared_ptr<ChunkedColumnInterface> vec_data_;
+    std::shared_ptr<ChunkStorage> vec_data_;
     int64_t segment_id_;
     knowhere::IndexType index_type_;
     knowhere::MetricType metric_type_;

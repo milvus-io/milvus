@@ -223,6 +223,12 @@ func (m *Meta) PublishGroup(ctx context.Context, g *model.SegmentChangeGroup, al
 			m.groupMu.RUnlock()
 			return err
 		}
+		if groupWritesMemberCommitTS(g) {
+			// Project the cursor installed by UpdateCommitTimestamp in this same
+			// publication transaction. The private metadata has no commit cursor
+			// yet; exposing it would leave import/copy publication waiting forever.
+			l.TransformStartAfterTimetick = commitTs
+		}
 		loadable = append(loadable, l)
 	}
 	m.groupMu.RUnlock()
@@ -254,9 +260,9 @@ func (m *Meta) PublishGroup(ctx context.Context, g *model.SegmentChangeGroup, al
 		}
 	}
 
-	// Phase 4: one catalog txn (SegmentMeta operators + group action + DataView
-	// snapshot). The composite write owns ordering (members before superseded,
-	// terminal group + DataView commit-marked last) and the C3 checks (every
+	// Phase 4: the composite write (SegmentMeta operators + DataView snapshot,
+	// then the terminal group in a second Update). It owns ordering (members
+	// before superseded, the terminal group last) and the C3 checks (every
 	// member flipped visible, every superseded retired).
 	if err := m.commitSegmentChangeGroup(ctx, g, commitTs, view, extraOperators...); err != nil {
 		if abortView != nil {

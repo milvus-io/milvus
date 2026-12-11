@@ -3,6 +3,7 @@ package viewquery
 import (
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -71,6 +72,8 @@ func BuildSubSearchRequest(parent *internalpb.SearchRequest, sub *internalpb.Sub
 		AnalyzerName:            sub.GetAnalyzerName(),
 		SearchType:              sub.GetSearchType(),
 		PkFilter:                common.PkFilterNoPkFilter,
+		CollectSearchReadUsage:  parent.GetCollectSearchReadUsage(),
+		SearchReadFieldIds:      parent.GetSearchReadFieldIds(),
 	}
 	req.ProtoReflect().SetUnknown(parent.ProtoReflect().GetUnknown())
 	return proto.Clone(req).(*internalpb.SearchRequest), nil
@@ -104,6 +107,18 @@ func UpdateSubSearchRequest(sub *internalpb.SubSearchRequest, optimized *interna
 	return nil
 }
 
+func finishAdvancedSearch(req *internalpb.SearchRequest, results []*internalpb.SearchResults) (*internalpb.SearchResults, error) {
+	result := assembleAdvancedSearchResults(results)
+	if req.GetCollectSearchReadUsage() {
+		usage, err := querymeter.CollectSearchUsage(results)
+		if err != nil {
+			return nil, err
+		}
+		result.SearchReadUsage = usage
+	}
+	return result, nil
+}
+
 // assembleAdvancedSearchResults preserves sub-search order and converts regular
 // node-local results into the protocol consumed by Proxy's hybrid reducer.
 func assembleAdvancedSearchResults(results []*internalpb.SearchResults) *internalpb.SearchResults {
@@ -123,6 +138,7 @@ func assembleAdvancedSearchResults(results []*internalpb.SearchResults) *interna
 			searchResults.IsRecallEvaluation = true
 		}
 		relatedDataSize += result.GetCostAggregation().GetTotalRelatedDataSize()
+		searchResults.FeatureBits |= result.GetFeatureBits()
 		searchResults.ScannedRemoteBytes += result.GetScannedRemoteBytes()
 		searchResults.ScannedTotalBytes += result.GetScannedTotalBytes()
 		for channel, ts := range result.GetChannelsMvcc() {

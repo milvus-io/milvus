@@ -61,9 +61,11 @@ func installRetainingManager(t *testing.T, storage *recoveryStorageImpl, retaine
 		_ *vchannel.PChannelRecoveryManager,
 		_ context.Context,
 		retainedMessage message.RetainedImmutableMessage,
-	) {
+	) error {
 		retained.message = retainedMessage.Message()
 		retained.handle = retainedMessage.Clone()
+
+		return nil
 	}).Build()
 	t.Cleanup(func() { mock.UnPatch() })
 }
@@ -78,7 +80,7 @@ func TestDataScannerReleasesOwnerAfterAllModulesObserve(t *testing.T) {
 	storage := newRecoveryStorage(
 		types.PChannelInfo{Name: "test-pchannel"},
 		checkpoint,
-		WithNodeScheduler(scheduler),
+		WithNodeScheduler(scheduler), WithWriterCatalog(testRecoveryWriter{}),
 	)
 	t.Cleanup(storage.metrics.Close)
 	module := &retainingRecoveryModule{}
@@ -166,7 +168,7 @@ func TestPersistRetryKeepsFrozenCheckpointAndSchedulesAckFollowUp(t *testing.T) 
 	storage := newRecoveryStorage(
 		types.PChannelInfo{Name: "test-pchannel"},
 		checkpoint,
-		WithNodeScheduler(scheduler),
+		WithNodeScheduler(scheduler), WithWriterCatalog(testRecoveryWriter{}),
 	)
 	t.Cleanup(storage.metrics.Close)
 	storage.SetLogger(mlog.With())
@@ -294,8 +296,7 @@ func TestBuildRecoverySnapshotBatchesModuleMutations(t *testing.T) {
 	assert.Contains(t, snapshot.RemovedVChannels, "v3")
 	assert.Contains(t, snapshot.SegmentAssignments, int64(1))
 	assert.Equal(t, []int64{2}, snapshot.RemovedSegmentIDs)
-	assert.Equal(t, checkpoint.TimeTick, snapshot.ConsumeCheckpoint.GetTimeTick())
-	assert.Equal(t, checkpoint.Term, snapshot.ConsumeCheckpoint.GetTerm())
+	assert.Nil(t, snapshot.ConsumeCheckpoint)
 }
 
 func TestPersistDirtySnapshotRejectsInvalidPayloadBeforeSave(t *testing.T) {
@@ -336,14 +337,15 @@ func TestPersistDirtySnapshotRejectsInvalidPayloadBeforeSave(t *testing.T) {
 }
 
 func TestRetryOperationWithBackoffStopsOnNonRetryableError(t *testing.T) {
-	attempts := 0
-	expected := merr.WrapErrServiceInternalMsg("invalid recovery snapshot")
-	err := retryOperationWithBackoff(context.Background(), mlog.With(), func(context.Context) error {
-		attempts++
-		return expected
-	})
-	require.ErrorIs(t, err, expected)
-	assert.Equal(t, 1, attempts)
+	for _, expected := range []error{merr.WrapErrServiceInternalMsg("invalid recovery snapshot"), metastore.ErrRecoveryWriterFenced} {
+		attempts := 0
+		err := retryOperationWithBackoff(t.Context(), mlog.With(), func(context.Context) error {
+			attempts++
+			return expected
+		})
+		require.ErrorIs(t, err, expected)
+		assert.Equal(t, 1, attempts)
+	}
 }
 
 func newOrderedDirtySnapshot(
@@ -459,12 +461,14 @@ func TestSummaryCoveragePrecedesVChannelObservation(t *testing.T) {
 	t.Cleanup(storage.metrics.Close)
 	storage.summaryManager = walsummary.NewManager(walsummary.ManagerConfig{})
 	observed := false
-	patch := mockey.Mock((*vchannel.PChannelRecoveryManager).ObserveMessage).To(func(_ *vchannel.PChannelRecoveryManager, ctx context.Context, retained message.RetainedImmutableMessage) {
+	patch := mockey.Mock((*vchannel.PChannelRecoveryManager).ObserveMessage).To(func(_ *vchannel.PChannelRecoveryManager, ctx context.Context, retained message.RetainedImmutableMessage) error {
 		batch, err := storage.summaryManager.ReadTransform(ctx, "v1", 0, retained.Message().TimeTick(), walsummary.ReadLimits{MaxRows: 1})
 		require.NoError(t, err)
 		require.Equal(t, retained.Message().TimeTick(), batch.CoveredThrough, "a VChannel task must already see complete Summary coverage")
 		require.Len(t, batch.Entries, 1)
 		observed = true
+
+		return nil
 	}).Build()
 	defer patch.UnPatch()
 	storage.observeMessage(context.Background(), newRecoveryTestDeleteMessage(t, "v1", 20))
@@ -677,11 +681,8 @@ func TestDeletePinsGlobalCheckpointEvenAfterSummaryPersistence(t *testing.T) {
 }
 
 func TestPersistenceFailureNotifiesWALOwner(t *testing.T) {
-	for _, canceled := range []bool{false, true} {
-		name := "terminal_error"
-		if canceled {
-			name = "close"
-		}
+	for _, name := range []string{"terminal_error", "close", "writer_fenced"} {
+		canceled := name == "close"
 		t.Run(name, func(t *testing.T) {
 			checkpoint := &utility.WALCheckpoint{MessageID: walimplstest.NewTestMessageID(1), TimeTick: 10}
 			storage := newTestRecoveryStorage(t, checkpoint)
@@ -693,7 +694,10 @@ func TestPersistenceFailureNotifiesWALOwner(t *testing.T) {
 			next.TimeTick = 20
 			snapshot := &dirtyPersistSnapshot{Checkpoint: next, CheckpointDirty: true}
 			storage.pendingPersistSnapshot = snapshot
-			failure := merr.WrapErrServiceInternalMsg("publisher lost ownership")
+			failure := merr.WrapErrServiceInternalMsg("invalid snapshot")
+			if name == "writer_fenced" {
+				failure = metastore.ErrRecoveryWriterFenced
+			}
 			patch := mockey.Mock((*recoveryStorageImpl).saveRecoverySnapshot).To(func(_ *recoveryStorageImpl, ctx context.Context, _ *metastore.WALRecoverySnapshot) error {
 				if canceled {
 					storage.backgroundTaskNotifier.Cancel()
@@ -711,8 +715,8 @@ func TestPersistenceFailureNotifiesWALOwner(t *testing.T) {
 				storage.backgroundTaskNotifier.Cancel()
 				t.Fatal("persistence did not stop")
 			}
-			if canceled {
-				require.Empty(t, reported, "normal close must not report a fatal error")
+			if canceled || name == "writer_fenced" {
+				require.Empty(t, reported)
 			} else {
 				require.Len(t, reported, 1)
 				require.ErrorIs(t, <-reported, failure)
@@ -741,7 +745,9 @@ func TestSummaryFailureNotifiesWALOwner(t *testing.T) {
 			t.Cleanup(recovery.backgroundTaskNotifier.Cancel)
 			reported := make(chan error, 1)
 			WithRecoveryFatalHandler(func(err error) { reported <- err })(recovery)
-			recovery.summaryManager = recovery.newSummaryManager(moduleapi.Runtime{Scheduler: immediateTaskScheduler{}})
+			var err error
+			recovery.summaryManager, err = recovery.newSummaryManager(moduleapi.Runtime{Scheduler: immediateTaskScheduler{}})
+			require.NoError(t, err)
 			recovery.summaryManager.InitLastAcked(10)
 			patch := mockey.Mock((*storage.LocalChunkManager).Write).Return(walsummary.ErrStoreCorrupted).Build()
 			defer patch.UnPatch()

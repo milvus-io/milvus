@@ -673,6 +673,104 @@ func NewDropFunctionFieldOption(collectionName, functionName string) *dropFuncti
 	return &dropFunctionFieldOption{collectionName: collectionName, functionName: functionName}
 }
 
+// AlterCollectionFunctionOption is the option for Client.AlterCollectionFunction.
+type AlterCollectionFunctionOption interface {
+	Request() *milvuspb.AlterCollectionFunctionRequest
+	// Validate validates the option before sending the request.
+	Validate() error
+}
+
+type alterCollectionFunctionOption struct {
+	collectionName string
+	function       *entity.Function
+}
+
+func (opt *alterCollectionFunctionOption) Validate() error {
+	if opt == nil {
+		return merr.WrapErrParameterMissingMsg("alter collection function option is nil")
+	}
+	if opt.collectionName == "" {
+		return merr.WrapErrParameterMissingMsg("collection name is required")
+	}
+	if opt.function == nil {
+		return merr.WrapErrParameterMissingMsg("function is required")
+	}
+	return nil
+}
+
+func (opt *alterCollectionFunctionOption) Request() *milvuspb.AlterCollectionFunctionRequest {
+	return &milvuspb.AlterCollectionFunctionRequest{
+		CollectionName: opt.collectionName,
+		FunctionName:   opt.function.Name,
+		FunctionSchema: opt.function.ProtoMessage(),
+	}
+}
+
+// NewAlterCollectionFunctionOption returns an AlterCollectionFunctionOption for
+// the given function, matching pymilvus / C++ / Java.
+func NewAlterCollectionFunctionOption(collectionName string, function *entity.Function) *alterCollectionFunctionOption {
+	return &alterCollectionFunctionOption{collectionName: collectionName, function: function}
+}
+
+// DropCollectionFieldPropertiesOption is the option for
+// Client.DropCollectionFieldProperties.
+type DropCollectionFieldPropertiesOption interface {
+	Request() *milvuspb.AlterCollectionFieldRequest
+}
+
+type dropCollectionFieldPropertiesOption struct {
+	collectionName string
+	fieldName      string
+	propertyKeys   []string
+}
+
+func (opt *dropCollectionFieldPropertiesOption) Request() *milvuspb.AlterCollectionFieldRequest {
+	return &milvuspb.AlterCollectionFieldRequest{
+		CollectionName: opt.collectionName,
+		FieldName:      opt.fieldName,
+		DeleteKeys:     opt.propertyKeys,
+	}
+}
+
+// NewDropCollectionFieldPropertiesOption returns a
+// DropCollectionFieldPropertiesOption for the given field properties.
+func NewDropCollectionFieldPropertiesOption(collectionName, fieldName string, propertyKeys ...string) *dropCollectionFieldPropertiesOption {
+	return &dropCollectionFieldPropertiesOption{
+		collectionName: collectionName,
+		fieldName:      fieldName,
+		propertyKeys:   propertyKeys,
+	}
+}
+
+// BatchDescribeCollectionsOption is the option for Client.BatchDescribeCollections.
+type BatchDescribeCollectionsOption interface {
+	Request() *milvuspb.BatchDescribeCollectionRequest
+}
+
+type batchDescribeCollectionsOption struct {
+	collectionNames []string
+	collectionIDs   []int64
+}
+
+func (opt *batchDescribeCollectionsOption) Request() *milvuspb.BatchDescribeCollectionRequest {
+	return &milvuspb.BatchDescribeCollectionRequest{
+		CollectionName: opt.collectionNames,
+		CollectionID:   opt.collectionIDs,
+	}
+}
+
+// NewBatchDescribeCollectionsOption returns a BatchDescribeCollectionsOption
+// for the given collection names.
+func NewBatchDescribeCollectionsOption(collectionNames ...string) *batchDescribeCollectionsOption {
+	return &batchDescribeCollectionsOption{collectionNames: collectionNames}
+}
+
+// WithCollectionIDs sets the collection IDs to describe.
+func (opt *batchDescribeCollectionsOption) WithCollectionIDs(collectionIDs ...int64) *batchDescribeCollectionsOption {
+	opt.collectionIDs = collectionIDs
+	return opt
+}
+
 type AddCollectionFieldOption interface {
 	Request() *milvuspb.AddCollectionFieldRequest
 	// Validate validates the option before sending request

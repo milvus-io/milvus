@@ -64,7 +64,7 @@ var (
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.DataNodeRole,
 			Name:      "write_data_count",
-			Help:      "byte size of datanode write to object storage, including flushed size",
+			Help:      "Number of insert rows or delete entries written by flush and compaction",
 		}, []string{
 			nodeIDLabelName,
 			dataSourceLabelName,
@@ -141,18 +141,6 @@ var (
 			segmentLevelLabelName,
 		})
 
-	DataNodeGrowingSourceSyncFailureCount = newCollectionVChannelGaugeVec(
-		prometheus.GaugeOpts{
-			Namespace: milvusNamespace,
-			Subsystem: typeutil.DataNodeRole,
-			Name:      "growing_source_sync_failure_count",
-			Help:      "consecutive failure count of growing-source source sync",
-		}, []string{
-			nodeIDLabelName,
-			collectionIDLabelName,
-			channelNameLabelName,
-		}, collectionGaugeAggregateDisabled)
-
 	DataNodeAutoFlushBufferCount = prometheus.NewCounterVec( // TODO: arguably
 		prometheus.CounterOpts{
 			Namespace: milvusNamespace,
@@ -170,11 +158,12 @@ var (
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.DataNodeRole,
 			Name:      "compaction_latency",
-			Help:      "latency of compaction operation",
+			Help:      "Wall time of the complete Compact call in milliseconds by outcome",
 			Buckets:   longTaskBuckets,
 		}, []string{
 			nodeIDLabelName,
 			compactionTypeLabelName,
+			statusLabelName,
 		})
 
 	DataNodeCompactionLatencyInQueue = prometheus.NewHistogramVec(
@@ -182,10 +171,12 @@ var (
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.DataNodeRole,
 			Name:      "compaction_latency_in_queue",
-			Help:      "latency of compaction operation in queue",
+			Help:      "Milliseconds from compaction admission to worker start or queued cancellation",
 			Buckets:   buckets,
 		}, []string{
 			nodeIDLabelName,
+			compactionTypeLabelName,
+			statusLabelName,
 		})
 
 	// DataNodeFlushReqCounter counts the num of calls of FlushSegments
@@ -313,7 +304,7 @@ var (
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.IndexNodeRole,
 			Name:      "encode_index_latency",
-			Help:      "latency of encoding the index file",
+			Help:      "Index serialization and upload duration in seconds",
 			Buckets:   indexBucket,
 		}, []string{nodeIDLabelName})
 
@@ -322,7 +313,7 @@ var (
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.IndexNodeRole,
 			Name:      "save_index_latency",
-			Help:      "latency of saving the index file",
+			Help:      "Post-upload index cleanup and file and task bookkeeping duration in seconds",
 			Buckets:   indexBucket,
 		}, []string{nodeIDLabelName})
 
@@ -331,27 +322,35 @@ var (
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.IndexNodeRole,
 			Name:      "index_task_latency_in_queue",
-			Help:      "latency of index task in queue",
+			Help:      "Index build task queue wait in milliseconds",
 			Buckets:   buckets,
-		}, []string{nodeIDLabelName})
+		}, []string{nodeIDLabelName, statusLabelName})
 
 	DataNodeBuildIndexLatency = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.IndexNodeRole,
 			Name:      "build_index_latency",
-			Help:      "latency of build index for segment",
+			Help:      "Elapsed seconds from index task construction to the end of the reported attempt, including queue time",
 			Buckets:   indexBucket,
-		}, []string{nodeIDLabelName})
+		}, []string{nodeIDLabelName, statusLabelName})
 
 	DataNodeBuildJSONStatsLatency = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.IndexNodeRole,
 			Name:      "task_build_json_stats_latency",
-			Help:      "latency of building the index by knowhere",
+			Help:      "JSON statistics build duration in seconds",
 			Buckets:   indexBucket,
 		}, []string{nodeIDLabelName})
+
+	DataNodeBuildIndexExecutionSeconds = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Namespace: milvusNamespace, Subsystem: typeutil.IndexNodeRole,
+			Name:    "build_index_execution_seconds",
+			Help:    "Time spent in index task Execute in seconds by build-step outcome, excluding queueing, input preparation and upload",
+			Buckets: indexBucket,
+		}, []string{nodeIDLabelName, statusLabelName})
 
 	DataNodeSlot = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
@@ -523,7 +522,6 @@ func registerDataNodeOnce(registry *prometheus.Registry) {
 	registry.MustRegister(DataNodeAutoFlushBufferCount)
 	registry.MustRegister(DataNodeSave2StorageLatency)
 	registry.MustRegister(DataNodeFlushBufferCount)
-	registry.MustRegister(DataNodeGrowingSourceSyncFailureCount)
 	registry.MustRegister(DataNodeFlushReqCounter)
 	registry.MustRegister(DataNodeFlushedSize)
 	registry.MustRegister(DataNodeFlushedRows)
@@ -547,6 +545,7 @@ func registerDataNodeOnce(registry *prometheus.Registry) {
 	registry.MustRegister(DataNodeSaveIndexFileLatency)
 	registry.MustRegister(DataNodeIndexTaskLatencyInQueue)
 	registry.MustRegister(DataNodeBuildIndexLatency)
+	registry.MustRegister(DataNodeBuildIndexExecutionSeconds)
 	registry.MustRegister(DataNodeBuildJSONStatsLatency)
 	registry.MustRegister(DataNodeSlot)
 	registry.MustRegister(DataNodeImportV3Tasks)
@@ -591,14 +590,22 @@ func CleanupDataNodeCollectionMetrics(nodeID int64, collectionID int64, channel 
 	DataNodeCompactionMissingDeleteCount.Delete(prometheus.Labels{
 		collectionIDLabelName: fmt.Sprint(collectionID),
 	})
+}
 
-	DataNodeWriteDataCount.Delete(prometheus.Labels{
+// CleanupDataNodeWriteMetrics removes this node's write counters for a dropped collection.
+func CleanupDataNodeWriteMetrics(nodeID, collectionID int64) {
+	DataNodeWriteDataCount.DeletePartialMatch(prometheus.Labels{
+		nodeIDLabelName:       fmt.Sprint(nodeID),
 		collectionIDLabelName: fmt.Sprint(collectionID),
 	})
 }
 
 func CleanupDataNodeCompactionMetrics(nodeID int64) {
 	nodeIDLabel := fmt.Sprint(nodeID)
+	DataNodeWriteDataCount.DeletePartialMatch(prometheus.Labels{
+		nodeIDLabelName:     nodeIDLabel,
+		dataSourceLabelName: CompactionDataSourceLabel,
+	})
 	DataNodeCompactionLatency.DeletePartialMatch(prometheus.Labels{
 		nodeIDLabelName: nodeIDLabel,
 	})

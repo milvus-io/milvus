@@ -42,7 +42,6 @@ const (
 	FeatureSearchIterV2
 	FeatureRangeSearch
 	FeatureSearchByPrimaryKeys
-	FeatureNamespace
 	FeatureNotReturnAllMeta
 	FeatureDeprecatedTravelTimestamp
 	FeatureGroupSize
@@ -224,7 +223,6 @@ const (
 	FeatureScalarIndexInverted
 	FeatureScalarIndexRtree
 	FeatureScalarIndexNgram
-	FeatureScalarIndexJSONFlat
 	FeatureScalarIndexFmindex
 	FeatureFilterIndexDeclined
 	FeatureExprCacheHit
@@ -296,7 +294,6 @@ var featureNames = [numFeatures]string{
 	FeatureSearchIterV2:              "search_iterator=v2",
 	FeatureRangeSearch:               "range_search",
 	FeatureSearchByPrimaryKeys:       "primary_key_search",
-	FeatureNamespace:                 "namespace",
 	FeatureNotReturnAllMeta:          "not_return_all_meta",
 	FeatureDeprecatedTravelTimestamp: "deprecated_travel_timestamp",
 	FeatureGroupSize:                 "group_size",
@@ -454,7 +451,6 @@ var featureNames = [numFeatures]string{
 	FeatureScalarIndexInverted:      "scalar_index_type=INVERTED",
 	FeatureScalarIndexRtree:         "scalar_index_type=RTREE",
 	FeatureScalarIndexNgram:         "scalar_index_type=NGRAM",
-	FeatureScalarIndexJSONFlat:      "scalar_index_type=json_flat",
 	FeatureScalarIndexFmindex:       "scalar_index_type=FMINDEX",
 	FeatureFilterIndexDeclined:      "filter_index_declined",
 	FeatureExprCacheHit:             "expr_cache_hit",

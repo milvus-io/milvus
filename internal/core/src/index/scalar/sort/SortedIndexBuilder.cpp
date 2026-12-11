@@ -196,7 +196,7 @@ CheckAppend(size_t current, size_t count) {
     constexpr auto kLimit =
         static_cast<size_t>(std::numeric_limits<int32_t>::max());
     if (current > kLimit || count > kLimit - current) {
-        ThrowInfo(DataTypeInvalid,
+        ThrowInfo(Unsupported,
                   "sorted index coordinate count {} + {} exceeds int32 "
                   "domain",
                   current,
@@ -210,7 +210,7 @@ MakeNumericOffsets(const std::vector<IndexStructure<T>>& data, size_t count) {
     std::vector<int32_t> result(count, -1);
     if (data.size() >
         static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
-        ThrowInfo(DataTypeInvalid,
+        ThrowInfo(Unsupported,
                   "sorted index has too many value entries: {}",
                   data.size());
     }
@@ -243,7 +243,7 @@ MakeStringOffsets(const std::vector<SortedStringPostingList>& postings,
                   size_t count) {
     if (postings.size() >
         static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
-        ThrowInfo(DataTypeInvalid,
+        ThrowInfo(Unsupported,
                   "sorted string index has too many unique values: {}",
                   postings.size());
     }

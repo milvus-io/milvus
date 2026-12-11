@@ -28,14 +28,14 @@
 #include "cachinglayer/CacheSlot.h"
 #include "cachinglayer/Utils.h"
 #include "common/Array.h"
-#include "common/ColumnarArrayChunk.h"
+
 #include "common/EasyAssert.h"
 #include "common/FieldMeta.h"
 #include "common/OpContext.h"
 #include "common/VectorArray.h"
 #include "glog/logging.h"
 #include "log/Log.h"
-#include "mmap/ChunkedColumnInterface.h"
+#include "mmap/ColumnInterface.h"
 
 namespace milvus {
 
@@ -440,47 +440,11 @@ StructElementOffsetsSealed::ElementBitsetToRowBitsetAny(
                            row_result);
 }
 
-namespace {
-
-// Number of elements in one native-list ARRAY row as produced by
-// ArrayValueView::output_data: scalar levels are dense (a null element keeps
-// its slot), and a null row has no payload.
-int32_t
-NativeListProtoRowLength(const ScalarFieldProto& row,
-                         const FieldMeta& field_meta) {
-    switch (row.data_case()) {
-        case ScalarFieldProto::DATA_NOT_SET:
-            return 0;
-        case ScalarFieldProto::kArrayData:
-            return row.array_data().data_size();
-        case ScalarFieldProto::kBoolData:
-            return row.bool_data().data_size();
-        case ScalarFieldProto::kIntData:
-            return row.int_data().data_size();
-        case ScalarFieldProto::kLongData:
-            return row.long_data().data_size();
-        case ScalarFieldProto::kFloatData:
-            return row.float_data().data_size();
-        case ScalarFieldProto::kDoubleData:
-            return row.double_data().data_size();
-        case ScalarFieldProto::kStringData:
-            return row.string_data().data_size();
-        default:
-            ThrowInfo(ErrorCode::DataFormatBroken,
-                      "unexpected proto case {} for native-list ARRAY field {}",
-                      static_cast<int>(row.data_case()),
-                      field_meta.get_name().get());
-    }
-}
-
-}  // namespace
-
 std::shared_ptr<StructElementOffsetsSealed>
-StructElementOffsetsSealed::BuildFromColumn(
-    const ChunkedColumnInterface& column,
-    const FieldMeta& field_meta,
-    int64_t row_count,
-    OpContext* op_ctx) {
+StructElementOffsetsSealed::BuildFromColumn(const ColumnInterface& column,
+                                            const FieldMeta& field_meta,
+                                            int64_t row_count,
+                                            OpContext* op_ctx) {
     CheckOffsetsCancellation(op_ctx);
     if (row_count == 0) {
         LOG_INFO(
@@ -492,13 +456,17 @@ StructElementOffsetsSealed::BuildFromColumn(
             std::vector<int32_t>{0}, TargetBitmap(0));
     }
 
-    auto data_type = field_meta.get_data_type();
+    const auto data_type = field_meta.get_data_type();
 
     std::vector<int32_t> row_to_element_start(row_count + 1);
     TargetBitmap row_validity(row_count, true);
 
     column.Prepare(op_ctx);
-    int64_t num_chunks = column.num_chunks();
+    AssertInfo(
+        column.NumRows() == row_count,
+        "struct offsets require the full column: expected {} rows, got {}",
+        row_count,
+        column.NumRows());
     int64_t current_row_id = 0;
     int64_t total_elements = 0;
 
@@ -523,88 +491,33 @@ StructElementOffsetsSealed::BuildFromColumn(
         ++current_row_id;
     };
 
-    if (data_type == DataType::VECTOR_ARRAY) {
-        for (int64_t chunk_id = 0; chunk_id < num_chunks; ++chunk_id) {
-            CheckOffsetsCancellation(op_ctx);
-            auto pin_wrapper =
-                column.VectorArrayViews(op_ctx, chunk_id, std::nullopt);
-            const auto& [vector_array_views, valid_flags] = pin_wrapper.get();
-
-            for (size_t i = 0; i < vector_array_views.size(); ++i) {
-                int32_t array_len = 0;
-                if (!valid_flags || valid_flags[i]) {
-                    array_len = vector_array_views[i].length();
-                }
-
-                append_array_length(array_len, !valid_flags || valid_flags[i]);
-            }
-        }
-    } else if (field_meta.is_native_list_array() &&
-               column.GetLocalFormat() ==
-                   ChunkedColumnInterface::LocalFormat::Vortex) {
-        // VortexColumn has no Chunk access. Read the row lengths through the
-        // output path, which serves every native-list field, in bounded
-        // batches.
-        constexpr int64_t kBatchRows = 8192;
-        std::vector<int64_t> offsets;
-        std::vector<int32_t> lengths;
-        std::vector<uint8_t> valids;
-        for (int64_t start = 0; start < row_count; start += kBatchRows) {
-            CheckOffsetsCancellation(op_ctx);
-            const auto count = std::min(kBatchRows, row_count - start);
-            offsets.resize(count);
-            for (int64_t i = 0; i < count; ++i) {
-                offsets[i] = start + i;
-            }
-            lengths.assign(count, 0);
-            valids.assign(count, 1);
-            column.BulkIsValid(
-                op_ctx,
-                [&](bool is_valid, size_t i) { valids[i] = is_valid; },
-                offsets.data(),
-                count);
-            column.BulkArrayValueAt(
-                op_ctx,
-                [&](ScalarFieldProto&& row, size_t i) {
-                    lengths[i] = NativeListProtoRowLength(row, field_meta);
-                },
-                offsets.data(),
-                count);
-            for (int64_t i = 0; i < count; ++i) {
-                append_array_length(valids[i] ? lengths[i] : 0, valids[i] != 0);
-            }
-        }
-    } else if (field_meta.is_native_list_array()) {
-        for (int64_t chunk_id = 0; chunk_id < num_chunks; ++chunk_id) {
-            CheckOffsetsCancellation(op_ctx);
-            auto pinned_chunk = column.GetChunk(op_ctx, chunk_id);
-            auto* array_chunk =
-                dynamic_cast<ColumnarArrayChunk*>(pinned_chunk.get());
-            AssertInfo(array_chunk != nullptr,
-                       "nested ARRAY field {} must use ColumnarArrayChunk",
-                       field_meta.get_id().get());
-
-            const auto& offsets = array_chunk->offsets();
-            for (size_t i = 0; i < array_chunk->row_count(); ++i) {
-                const bool valid = array_chunk->isValid(i);
-                const auto array_len = valid ? offsets[i + 1] - offsets[i] : 0;
-                append_array_length(array_len, valid);
-            }
-        }
+    if (data_type == DataType::ARRAY) {
+        column.ReadArrayLengths(
+            op_ctx, ColumnInterface::RowRange{0, row_count}, [&](auto lengths) {
+                for (const auto len : lengths)
+                    append_array_length(len < 0 ? 0 : len, len >= 0);
+            });
     } else {
-        for (int64_t chunk_id = 0; chunk_id < num_chunks; ++chunk_id) {
+        AssertInfo(data_type == DataType::VECTOR_ARRAY,
+                   "expected struct ARRAY field");
+        auto cursor = column.Scan(
+            op_ctx, ScanOptions::ForData(0, TargetType::VectorArrayView));
+        AssertInfo(cursor != nullptr,
+                   "vector array column does not support Scan");
+        ScanBatch batch;
+        while (current_row_id < row_count) {
             CheckOffsetsCancellation(op_ctx);
-            auto pin_wrapper =
-                column.ArrayViews(op_ctx, chunk_id, std::nullopt);
-            const auto& [array_views, valid_flags] = pin_wrapper.get();
-
-            for (size_t i = 0; i < array_views.size(); ++i) {
-                int32_t array_len = 0;
-                if (!valid_flags || valid_flags[i]) {
-                    array_len = array_views[i].length();
-                }
-
-                append_array_length(array_len, !valid_flags || valid_flags[i]);
+            const auto limit = row_count - current_row_id;
+            AssertInfo(
+                cursor->Next(limit, ScanReadMode::DataAndValidity, &batch) &&
+                    batch.row_id_start == current_row_id && batch.size > 0 &&
+                    batch.size <= limit && !batch.data_skipped,
+                "incomplete vector array scan at row {}",
+                current_row_id);
+            const auto* values = batch.values.data_as<VectorArrayView>();
+            for (int64_t i = 0; i < batch.size; ++i) {
+                const bool valid = !batch.validity || batch.validity[i];
+                append_array_length(valid ? values[i].length() : 0, valid);
             }
         }
     }

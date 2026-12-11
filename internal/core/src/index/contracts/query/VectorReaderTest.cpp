@@ -623,22 +623,31 @@ TEST(VectorReaderContractTest, AllNullSparseIndexAcceptsEmptyRetrieval) {
         persisted, storage::Generation::V1V2);
     storage::LoadOptions options;
     options.params = adapted.params;
-    auto reader =
-        LoaderRegistry::Instance()
-            .Lookup(adapted.family)
-            .Load({OpenedIndexSource{LegacyIndexSource{source, false}},
-                   options,
-                   milvus::index::test::TestIndexCacheConfig()})
-            ->CreateReader(nullptr);
-    ASSERT_NE(reader, nullptr);
-    const auto* vectors = dynamic_cast<const IVectorReader*>(reader.get());
-    ASSERT_NE(vectors, nullptr);
-    EXPECT_TRUE(vectors->HasValidData());
-    EXPECT_EQ(vectors->ValidCount(), 0);
-    EXPECT_EQ(vectors->GetSparseVector(GenIdsDataset(0, nullptr)), nullptr);
-    const int64_t null_id = 0;
-    EXPECT_ANY_THROW(static_cast<void>(
-        vectors->GetSparseVector(GenIdsDataset(1, &null_id))));
+    auto check_loaded = [&](int64_t expected_dim) {
+        SCOPED_TRACE(options.params.dump());
+        auto reader =
+            LoaderRegistry::Instance()
+                .Lookup(adapted.family)
+                .Load({OpenedIndexSource{LegacyIndexSource{source, false}},
+                       options,
+                       milvus::index::test::TestIndexCacheConfig()})
+                ->CreateReader(nullptr);
+        ASSERT_NE(reader, nullptr);
+        const auto* vectors = dynamic_cast<const IVectorReader*>(reader.get());
+        ASSERT_NE(vectors, nullptr);
+        EXPECT_EQ(vectors->Dim(), expected_dim);
+        EXPECT_TRUE(vectors->HasValidData());
+        EXPECT_EQ(vectors->ValidCount(), 0);
+        EXPECT_EQ(vectors->GetSparseVector(GenIdsDataset(0, nullptr)), nullptr);
+        const int64_t null_id = 0;
+        EXPECT_ANY_THROW(static_cast<void>(
+            vectors->GetSparseVector(GenIdsDataset(1, &null_id))));
+    };
+    check_loaded(8);
+    options.params[DIM_KEY] = -1;
+    check_loaded(0);
+    options.params.erase(DIM_KEY);
+    check_loaded(0);
 }
 
 }  // namespace

@@ -22,6 +22,7 @@ import (
 	"math/rand"
 	"os"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -29,23 +30,22 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"github.com/tikv/client-go/v2/txnkv"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/rgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metacache/metacachetest"
+	metastoreMocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	coordMocks "github.com/milvus-io/milvus/internal/mocks"
-	"github.com/milvus-io/milvus/internal/querycoordv2/checkers"
-	"github.com/milvus-io/milvus/internal/querycoordv2/dist"
 	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
 	"github.com/milvus-io/milvus/internal/querycoordv2/mocks"
-	"github.com/milvus-io/milvus/internal/querycoordv2/observers"
 	"github.com/milvus-io/milvus/internal/querycoordv2/params"
 	"github.com/milvus-io/milvus/internal/querycoordv2/session"
-	"github.com/milvus-io/milvus/internal/querycoordv2/task"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/channel"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
@@ -196,6 +196,25 @@ func (suite *ServerSuite) TearDownTest() {
 	paramtable.Get().Reset(paramtable.Get().MetaStoreCfg.MetaStoreType.Key)
 }
 
+func TestQueryCoordInitRejectsUnknownMetaStore(t *testing.T) {
+	storeType := &Params.MetaStoreCfg.MetaStoreType
+	previous := storeType.SwapTempValue("unknown")
+	defer storeType.SwapTempValue(previous)
+
+	server := &Server{ctx: t.Context()}
+	assert.ErrorContains(t, server.initQueryCoord(), "unsupported meta store: unknown")
+	assert.Equal(t, commonpb.StateCode_Initializing, server.State())
+}
+
+func TestQueryCoordStartPropagatesSessionError(t *testing.T) {
+	defer mockey.Mock((*sessionutil.Session).GetSessions).Return(nil, int64(0), context.Canceled).Build().UnPatch()
+	server := &Server{ctx: t.Context(), session: &sessionutil.Session{}}
+	server.UpdateStateCode(commonpb.StateCode_Initializing)
+
+	assert.ErrorIs(t, server.Start(), context.Canceled)
+	assert.Equal(t, commonpb.StateCode_Initializing, server.State())
+}
+
 func (suite *ServerSuite) TestRecover() {
 	err := suite.server.Stop()
 	suite.NoError(err)
@@ -214,7 +233,7 @@ func (suite *ServerSuite) TestRecover() {
 		suite.True(suite.server.qviewsRuntime.loadConfigStore.Contains(collection))
 	}
 
-	suite.True(suite.server.nodeMgr.IsStoppingNode(suite.nodes[0].ID))
+	suite.True(suite.server.nodeMgr.Get(suite.nodes[0].ID).IsStoppingState())
 }
 
 func (suite *ServerSuite) TestNodeUp() {
@@ -450,77 +469,10 @@ func (suite *ServerSuite) expectGetRecoverInfoByMockDataCoord(collection int64, 
 	}, nil).Maybe()
 }
 
-func (suite *ServerSuite) updateCollectionStatus(collectionID int64, status querypb.LoadStatus) {
-	collection := suite.server.meta.GetCollection(suite.ctx, collectionID)
-	if collection != nil {
-		collection := collection.Clone()
-		collection.LoadPercentage = 0
-		if status == querypb.LoadStatus_Loaded {
-			collection.LoadPercentage = 100
-		}
-		collection.Status = status
-		suite.server.meta.PutCollection(suite.ctx, collection)
-
-		partitions := suite.server.meta.GetPartitionsByCollection(suite.ctx, collectionID)
-		for _, partition := range partitions {
-			partition := partition.Clone()
-			partition.LoadPercentage = 0
-			if status == querypb.LoadStatus_Loaded {
-				partition.LoadPercentage = 100
-			}
-			partition.Status = status
-			suite.server.meta.PutPartition(suite.ctx, partition)
-		}
-	}
-}
-
 func (suite *ServerSuite) hackServer() {
 	suite.broker = meta.NewMockBroker(suite.T())
 	suite.server.broker = suite.broker
-	suite.server.targetMgr = meta.NewTargetManager(suite.broker, suite.server.meta, metacache.NewMetaStore(nil))
-	suite.server.taskScheduler = task.NewScheduler(
-		suite.server.ctx,
-		suite.server.meta,
-		suite.server.dist,
-		suite.server.targetMgr,
-		suite.broker,
-		suite.server.cluster,
-		suite.server.nodeMgr,
-	)
 
-	suite.server.distController = dist.NewDistController(
-		suite.server.cluster,
-		suite.server.nodeMgr,
-		suite.server.dist,
-		suite.server.targetMgr,
-		suite.server.taskScheduler,
-		suite.server.leaderCacheObserver.RegisterEvent,
-	)
-	suite.server.checkerController = checkers.NewCheckerController(
-		suite.server.meta,
-		suite.server.dist,
-		suite.server.targetMgr,
-		suite.server.nodeMgr,
-		suite.server.taskScheduler,
-		suite.server.broker,
-	)
-	suite.server.targetObserver = observers.NewTargetObserver(
-		suite.server.meta,
-		suite.server.targetMgr,
-		suite.server.dist,
-		suite.server.broker,
-		suite.server.cluster,
-		suite.server.nodeMgr,
-	)
-	suite.server.collectionObserver = observers.NewCollectionObserver(
-		suite.server.dist,
-		suite.server.meta,
-		suite.server.targetMgr,
-		suite.server.targetObserver,
-		suite.server.proxyClientManager,
-	)
-
-	suite.broker.EXPECT().ListIndexes(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
 	for _, collection := range suite.collections {
 		suite.broker.EXPECT().DescribeCollection(mock.Anything, collection).Return(&milvuspb.DescribeCollectionResponse{
 			DbName:         util.DefaultDBName,
@@ -739,25 +691,12 @@ func TestHandleNodeDownMetricsCleanup(t *testing.T) {
 	ctx := context.Background()
 	server := &Server{
 		ctx:                 ctx,
-		taskScheduler:       task.NewScheduler(ctx, nil, nil, nil, nil, nil, nil),
-		dist:                meta.NewDistributionManager(session.NewNodeManager()),
-		distController:      dist.NewDistController(nil, nil, nil, nil, nil, nil),
 		metricsCacheManager: metricsinfo.NewMetricsCacheManager(),
 		meta: &meta.Meta{
 			ResourceManager: meta.NewResourceManager(nil, nil),
 		},
 	}
 
-	mockRemoveExecutor := mockey.Mock((task.Scheduler).RemoveExecutor).Return().Build()
-	defer mockRemoveExecutor.UnPatch()
-	mockRemoveByNode := mockey.Mock((task.Scheduler).RemoveByNode).Return().Build()
-	defer mockRemoveByNode.UnPatch()
-	mockDistControllerRemove := mockey.Mock((*dist.ControllerImpl).Remove).Return().Build()
-	defer mockDistControllerRemove.UnPatch()
-	mockRemoveFromManager := mockey.Mock(server.dist.ChannelDistManager.Update).Return().Build()
-	defer mockRemoveFromManager.UnPatch()
-	mockRemoveFromManager = mockey.Mock(server.dist.SegmentDistManager.Update).Return().Build()
-	defer mockRemoveFromManager.UnPatch()
 	mockInvalidateSystemInfoMetrics := mockey.Mock((*metricsinfo.MetricsCacheManager).InvalidateSystemInfoMetrics).Return().Build()
 	defer mockInvalidateSystemInfoMetrics.UnPatch()
 
@@ -848,443 +787,516 @@ func TestServer(t *testing.T) {
 	suite.Run(t, new(ServerSuite))
 }
 
-func TestGetLeakedResourcesByCollection(t *testing.T) {
-	const collectionID int64 = 100
-
-	// Replica in meta holds nodes {10, 11}. Any segment/channel on a different node is leaked.
-	replica := meta.NewReplica(&querypb.Replica{
-		ID:           1,
-		CollectionID: collectionID,
-		Nodes:        []int64{10, 11},
-	}, typeutil.NewUniqueSet(10, 11))
-
-	idAllocator := func() func() (int64, error) {
-		var id int64
-		return func() (int64, error) {
-			id++
-			return id, nil
-		}
-	}
-	newServer := func() *Server {
-		return &Server{
-			meta: meta.NewMeta(idAllocator(), nil, session.NewNodeManager(), metacache.NewMetaStore(nil)),
-			dist: meta.NewDistributionManager(session.NewNodeManager()),
-		}
-	}
-
-	t.Run("no segments or channels returns 0", func(t *testing.T) {
-		s := newServer()
-		mocker := mockey.Mock((*meta.ReplicaManager).GetByCollection).Return([]*meta.Replica{replica}).Build()
-		defer mocker.UnPatch()
-
-		leakedSeg, leakedCh := s.GetLeakedResourcesByCollection(context.Background(), collectionID)
-		assert.Equal(t, 0, leakedSeg)
-		assert.Equal(t, 0, leakedCh)
-	})
-
-	t.Run("segments only on replica nodes are not leaked", func(t *testing.T) {
-		s := newServer()
-		mocker := mockey.Mock((*meta.ReplicaManager).GetByCollection).Return([]*meta.Replica{replica}).Build()
-		defer mocker.UnPatch()
-
-		s.dist.SegmentDistManager.Update(10, meta.SegmentFromInfo(&datapb.SegmentInfo{ID: 1, CollectionID: collectionID}))
-		s.dist.SegmentDistManager.Update(11, meta.SegmentFromInfo(&datapb.SegmentInfo{ID: 2, CollectionID: collectionID}))
-
-		leakedSeg, leakedCh := s.GetLeakedResourcesByCollection(context.Background(), collectionID)
-		assert.Equal(t, 0, leakedSeg)
-		assert.Equal(t, 0, leakedCh)
-	})
-
-	t.Run("segments on non-replica nodes are leaked", func(t *testing.T) {
-		s := newServer()
-		mocker := mockey.Mock((*meta.ReplicaManager).GetByCollection).Return([]*meta.Replica{replica}).Build()
-		defer mocker.UnPatch()
-
-		// Node 10 is in replica → not leaked
-		s.dist.SegmentDistManager.Update(10, meta.SegmentFromInfo(&datapb.SegmentInfo{ID: 1, CollectionID: collectionID}))
-		// Nodes 99, 98 are NOT in replica → leaked (these are querynodes pending release during scale-down)
-		s.dist.SegmentDistManager.Update(99, meta.SegmentFromInfo(&datapb.SegmentInfo{ID: 2, CollectionID: collectionID}),
-			meta.SegmentFromInfo(&datapb.SegmentInfo{ID: 3, CollectionID: collectionID}))
-		s.dist.SegmentDistManager.Update(98, meta.SegmentFromInfo(&datapb.SegmentInfo{ID: 4, CollectionID: collectionID}))
-
-		leakedSeg, leakedCh := s.GetLeakedResourcesByCollection(context.Background(), collectionID)
-		assert.Equal(t, 3, leakedSeg)
-		assert.Equal(t, 0, leakedCh)
-	})
-
-	t.Run("channels on non-replica nodes are leaked", func(t *testing.T) {
-		s := newServer()
-		mocker := mockey.Mock((*meta.ReplicaManager).GetByCollection).Return([]*meta.Replica{replica}).Build()
-		defer mocker.UnPatch()
-
-		s.dist.ChannelDistManager.Update(10, meta.DmChannelFromVChannel(&datapb.VchannelInfo{CollectionID: collectionID, ChannelName: "c1"}))
-		s.dist.ChannelDistManager.Update(99, meta.DmChannelFromVChannel(&datapb.VchannelInfo{CollectionID: collectionID, ChannelName: "c2"}))
-
-		leakedSeg, leakedCh := s.GetLeakedResourcesByCollection(context.Background(), collectionID)
-		assert.Equal(t, 0, leakedSeg)
-		assert.Equal(t, 1, leakedCh)
-	})
-
-	t.Run("segments for other collections are ignored", func(t *testing.T) {
-		s := newServer()
-		mocker := mockey.Mock((*meta.ReplicaManager).GetByCollection).Return([]*meta.Replica{replica}).Build()
-		defer mocker.UnPatch()
-
-		// Segment on non-replica node 99 but belongs to different collection
-		s.dist.SegmentDistManager.Update(99, meta.SegmentFromInfo(&datapb.SegmentInfo{ID: 1, CollectionID: 200}))
-
-		leakedSeg, leakedCh := s.GetLeakedResourcesByCollection(context.Background(), collectionID)
-		assert.Equal(t, 0, leakedSeg)
-		assert.Equal(t, 0, leakedCh)
-	})
-}
-
-func TestCheckAllReplicasServiceable(t *testing.T) {
-	const collectionID int64 = 100
-	const channelName = "test-channel-1"
-
-	replica := meta.NewReplica(&querypb.Replica{
-		ID:           1,
-		CollectionID: collectionID,
-		Nodes:        []int64{10, 11},
-	}, typeutil.NewUniqueSet(10, 11))
-
-	idAllocator := func() func() (int64, error) {
-		var id int64
-		return func() (int64, error) {
-			id++
-			return id, nil
-		}
-	}
-	newServer := func() *Server {
-		nodeMgr := session.NewNodeManager()
-		targetMgr := meta.NewMockTargetManager(t)
-		return &Server{
-			meta:      meta.NewMeta(idAllocator(), nil, nodeMgr, metacache.NewMetaStore(nil)),
-			dist:      meta.NewDistributionManager(nodeMgr),
-			nodeMgr:   nodeMgr,
-			targetMgr: targetMgr,
-		}
-	}
-
-	t.Run("no replicas returns error", func(t *testing.T) {
-		s := newServer()
-		mocker := mockey.Mock((*meta.ReplicaManager).GetByCollection).Return([]*meta.Replica{}).Build()
-		defer mocker.UnPatch()
-
-		err := s.CheckAllReplicasServiceable(context.Background(), collectionID)
-		assert.ErrorContains(t, err, "no replica")
-	})
-
-	t.Run("no channels in target returns error", func(t *testing.T) {
-		s := newServer()
-		mocker := mockey.Mock((*meta.ReplicaManager).GetByCollection).Return([]*meta.Replica{replica}).Build()
-		defer mocker.UnPatch()
-		s.targetMgr.(*meta.MockTargetManager).EXPECT().GetDmChannelsByCollection(mock.Anything, collectionID, meta.CurrentTarget).Return(map[string]*meta.DmChannel{})
-
-		err := s.CheckAllReplicasServiceable(context.Background(), collectionID)
-		assert.ErrorContains(t, err, "no channels")
-	})
-
-	t.Run("missing shard leader returns error", func(t *testing.T) {
-		s := newServer()
-		mocker := mockey.Mock((*meta.ReplicaManager).GetByCollection).Return([]*meta.Replica{replica}).Build()
-		defer mocker.UnPatch()
-		s.targetMgr.(*meta.MockTargetManager).EXPECT().GetDmChannelsByCollection(mock.Anything, collectionID, meta.CurrentTarget).Return(map[string]*meta.DmChannel{
-			channelName: {VchannelInfo: &datapb.VchannelInfo{CollectionID: collectionID, ChannelName: channelName}},
-		})
-
-		err := s.CheckAllReplicasServiceable(context.Background(), collectionID)
-		assert.ErrorContains(t, err, "no leader for channel")
-	})
-
-	t.Run("leader not serviceable returns error", func(t *testing.T) {
-		s := newServer()
-		mocker := mockey.Mock((*meta.ReplicaManager).GetByCollection).Return([]*meta.Replica{replica}).Build()
-		defer mocker.UnPatch()
-		s.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{NodeID: 10, Address: "localhost:10", Hostname: "localhost"}))
-		s.targetMgr.(*meta.MockTargetManager).EXPECT().GetDmChannelsByCollection(mock.Anything, collectionID, meta.CurrentTarget).Return(map[string]*meta.DmChannel{
-			channelName: {VchannelInfo: &datapb.VchannelInfo{CollectionID: collectionID, ChannelName: channelName}},
-		})
-		// Segment exists in target but not in leader's view -> CheckDelegatorDataReady fails
-		s.targetMgr.(*meta.MockTargetManager).EXPECT().GetSealedSegmentsByChannel(mock.Anything, collectionID, channelName, meta.CurrentTarget).Return(map[int64]*datapb.SegmentInfo{
-			42: {ID: 42, CollectionID: collectionID},
-		}).Maybe()
-		s.targetMgr.(*meta.MockTargetManager).EXPECT().GetSealedSegmentIDsByChannel(mock.Anything, collectionID, channelName, meta.CurrentTarget).Return(typeutil.NewUniqueSet(42))
-
-		s.dist.ChannelDistManager.Update(10, &meta.DmChannel{
-			VchannelInfo: &datapb.VchannelInfo{CollectionID: collectionID, ChannelName: channelName},
-			Node:         10,
-			Version:      1,
-			View: &meta.LeaderView{
-				ID: 10, CollectionID: collectionID, Channel: channelName,
-				Status:   &querypb.LeaderViewStatus{Serviceable: true},
-				Segments: map[int64]*querypb.SegmentDist{}, // empty → lacks segment 42
-			},
-		})
-
-		err := s.CheckAllReplicasServiceable(context.Background(), collectionID)
-		assert.ErrorContains(t, err, "not serviceable")
-	})
-
-	t.Run("leader reported non-serviceable returns error even when data ready", func(t *testing.T) {
-		s := newServer()
-		mocker := mockey.Mock((*meta.ReplicaManager).GetByCollection).Return([]*meta.Replica{replica}).Build()
-		defer mocker.UnPatch()
-		s.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{NodeID: 10, Address: "localhost:10", Hostname: "localhost"}))
-		s.targetMgr.(*meta.MockTargetManager).EXPECT().GetDmChannelsByCollection(mock.Anything, collectionID, meta.CurrentTarget).Return(map[string]*meta.DmChannel{
-			channelName: {VchannelInfo: &datapb.VchannelInfo{CollectionID: collectionID, ChannelName: channelName}},
-		})
-		s.targetMgr.(*meta.MockTargetManager).EXPECT().GetSealedSegmentsByChannel(mock.Anything, collectionID, channelName, meta.CurrentTarget).Return(map[int64]*datapb.SegmentInfo{
-			42: {ID: 42, CollectionID: collectionID},
-		}).Maybe()
-		s.targetMgr.(*meta.MockTargetManager).EXPECT().GetSealedSegmentIDsByChannel(mock.Anything, collectionID, channelName, meta.CurrentTarget).Return(typeutil.NewUniqueSet(42))
-
-		s.dist.ChannelDistManager.Update(10, &meta.DmChannel{
-			VchannelInfo: &datapb.VchannelInfo{CollectionID: collectionID, ChannelName: channelName},
-			Node:         10,
-			Version:      1,
-			View: &meta.LeaderView{
-				ID: 10, CollectionID: collectionID, Channel: channelName,
-				Status:   &querypb.LeaderViewStatus{Serviceable: false},
-				Segments: map[int64]*querypb.SegmentDist{42: {NodeID: 10}},
-			},
-		})
-
-		err := s.CheckAllReplicasServiceable(context.Background(), collectionID)
-		assert.ErrorContains(t, err, "reported not serviceable")
-	})
-
-	t.Run("nil leader status returns error even when data ready", func(t *testing.T) {
-		s := newServer()
-		mocker := mockey.Mock((*meta.ReplicaManager).GetByCollection).Return([]*meta.Replica{replica}).Build()
-		defer mocker.UnPatch()
-		s.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{NodeID: 10, Address: "localhost:10", Hostname: "localhost"}))
-		s.targetMgr.(*meta.MockTargetManager).EXPECT().GetDmChannelsByCollection(mock.Anything, collectionID, meta.CurrentTarget).Return(map[string]*meta.DmChannel{
-			channelName: {VchannelInfo: &datapb.VchannelInfo{CollectionID: collectionID, ChannelName: channelName}},
-		})
-		s.targetMgr.(*meta.MockTargetManager).EXPECT().GetSealedSegmentsByChannel(mock.Anything, collectionID, channelName, meta.CurrentTarget).Return(map[int64]*datapb.SegmentInfo{
-			42: {ID: 42, CollectionID: collectionID},
-		}).Maybe()
-		s.targetMgr.(*meta.MockTargetManager).EXPECT().GetSealedSegmentIDsByChannel(mock.Anything, collectionID, channelName, meta.CurrentTarget).Return(typeutil.NewUniqueSet(42))
-
-		s.dist.ChannelDistManager.Update(10, &meta.DmChannel{
-			VchannelInfo: &datapb.VchannelInfo{CollectionID: collectionID, ChannelName: channelName},
-			Node:         10,
-			Version:      1,
-			View: &meta.LeaderView{
-				ID: 10, CollectionID: collectionID, Channel: channelName,
-				Segments: map[int64]*querypb.SegmentDist{42: {NodeID: 10}},
-			},
-		})
-
-		err := s.CheckAllReplicasServiceable(context.Background(), collectionID)
-		assert.ErrorContains(t, err, "reported not serviceable")
-	})
-
-	t.Run("all serviceable returns nil", func(t *testing.T) {
-		s := newServer()
-		mocker := mockey.Mock((*meta.ReplicaManager).GetByCollection).Return([]*meta.Replica{replica}).Build()
-		defer mocker.UnPatch()
-		s.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{NodeID: 10, Address: "localhost:10", Hostname: "localhost"}))
-		s.targetMgr.(*meta.MockTargetManager).EXPECT().GetDmChannelsByCollection(mock.Anything, collectionID, meta.CurrentTarget).Return(map[string]*meta.DmChannel{
-			channelName: {VchannelInfo: &datapb.VchannelInfo{CollectionID: collectionID, ChannelName: channelName}},
-		})
-		s.targetMgr.(*meta.MockTargetManager).EXPECT().GetSealedSegmentsByChannel(mock.Anything, collectionID, channelName, meta.CurrentTarget).Return(map[int64]*datapb.SegmentInfo{}).Maybe()
-		s.targetMgr.(*meta.MockTargetManager).EXPECT().GetSealedSegmentIDsByChannel(mock.Anything, collectionID, channelName, meta.CurrentTarget).Return(typeutil.NewUniqueSet())
-
-		s.dist.ChannelDistManager.Update(10, &meta.DmChannel{
-			VchannelInfo: &datapb.VchannelInfo{CollectionID: collectionID, ChannelName: channelName},
-			Node:         10,
-			Version:      1,
-			View: &meta.LeaderView{
-				ID: 10, CollectionID: collectionID, Channel: channelName,
-				Status:   &querypb.LeaderViewStatus{Serviceable: true},
-				Segments: map[int64]*querypb.SegmentDist{},
-			},
-		})
-
-		err := s.CheckAllReplicasServiceable(context.Background(), collectionID)
-		assert.NoError(t, err)
-	})
-}
-
 func TestGetLeakedResourcesByCollectionPerRG(t *testing.T) {
-	const collectionID int64 = 100
+	got := (&Server{}).GetLeakedResourcesByCollectionPerRG(t.Context(), 1, map[int64]string{99: "rg"})
+	require.Equal(t, map[string]int{}, got)
+}
 
-	// Replica in meta holds nodes {10, 11}. Any segment/channel on a different node is leaked.
-	replica := meta.NewReplica(&querypb.Replica{
-		ID:           1,
-		CollectionID: collectionID,
-		Nodes:        []int64{10, 11},
-	}, typeutil.NewUniqueSet(10, 11))
+type fileResourceObserverForTest struct{ FileResourceObserver }
 
-	idAllocator := func() func() (int64, error) {
-		var id int64
-		return func() (int64, error) {
-			id++
-			return id, nil
+func (*fileResourceObserverForTest) InitQueryCoord(*session.NodeManager, session.Cluster) {
+	panic("patch with mockey")
+}
+
+func TestInitObserverRetainsFileResource(t *testing.T) {
+	nodes := session.NewNodeManager()
+	cluster := session.NewCluster(nodes, nil)
+	defer cluster.Stop()
+	observer := &fileResourceObserverForTest{}
+	called := false
+	patch := mockey.Mock((*fileResourceObserverForTest).InitQueryCoord).To(func(actual *fileResourceObserverForTest, manager *session.NodeManager, client session.Cluster) {
+		assert.Same(t, observer, actual)
+		assert.Same(t, nodes, manager)
+		assert.Same(t, cluster, client)
+		called = true
+	}).Build()
+	defer patch.UnPatch()
+	server := &Server{ctx: t.Context(), nodeMgr: nodes, cluster: cluster, fileResourceObserver: observer}
+	server.initObserver()
+	assert.True(t, called)
+	assert.NotNil(t, server.resourceObserver)
+}
+
+type fakeSessionWatcher struct {
+	ch chan *sessionutil.SessionEvent
+}
+
+func (f *fakeSessionWatcher) EventChannel() <-chan *sessionutil.SessionEvent {
+	return f.ch
+}
+
+func (f *fakeSessionWatcher) Stop() {}
+
+func TestWatchNodesEvictStaleSameAddress(t *testing.T) {
+	t.Run("SessionAddEvent evicts older same-address node before adding newer node", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		server := &Server{
+			ctx:     ctx,
+			cancel:  cancel,
+			nodeMgr: session.NewNodeManager(),
 		}
-	}
-	newServer := func() *Server {
-		nodeMgr := session.NewNodeManager()
-		return &Server{
-			meta:    meta.NewMeta(idAllocator(), nil, nodeMgr, metacache.NewMetaStore(nil)),
-			dist:    meta.NewDistributionManager(nodeMgr),
-			nodeMgr: nodeMgr,
-		}
-	}
-
-	t.Run("no leaked resources returns empty map", func(t *testing.T) {
-		s := newServer()
-		mocker := mockey.Mock((*meta.ReplicaManager).GetByCollection).Return([]*meta.Replica{replica}).Build()
-		defer mocker.UnPatch()
-
-		leaked := s.GetLeakedResourcesByCollectionPerRG(context.Background(), collectionID, nil)
-		assert.Empty(t, leaked)
-	})
-
-	t.Run("leaked resources attributed to the resource group of the holding node", func(t *testing.T) {
-		s := newServer()
-		mocker := mockey.Mock((*meta.ReplicaManager).GetByCollection).Return([]*meta.Replica{replica}).Build()
-		defer mocker.UnPatch()
-		// Authoritative mapping: leaked node 99 belongs to rg2, node 98 belongs to rg3.
-		mockerRG := mockey.Mock((*meta.ResourceManager).GetResourceGroupByNodeID).To(func(_ *meta.ResourceManager, nodeID int64) string {
-			switch nodeID {
-			case 99:
-				return "rg2"
-			case 98:
-				return "rg3"
-			}
-			return ""
-		}).Build()
-		defer mockerRG.UnPatch()
-
-		// Node 10 is in replica -> not leaked. Nodes 99 (rg2, 2 segments) and 98 (rg3, 1 channel) are leaked.
-		s.dist.SegmentDistManager.Update(10, meta.SegmentFromInfo(&datapb.SegmentInfo{ID: 1, CollectionID: collectionID}))
-		s.dist.SegmentDistManager.Update(99, meta.SegmentFromInfo(&datapb.SegmentInfo{ID: 2, CollectionID: collectionID}),
-			meta.SegmentFromInfo(&datapb.SegmentInfo{ID: 3, CollectionID: collectionID}))
-		s.dist.ChannelDistManager.Update(98, meta.DmChannelFromVChannel(&datapb.VchannelInfo{CollectionID: collectionID, ChannelName: "c1"}))
-
-		// ResourceManager remains authoritative when both mappings contain a node.
-		leaked := s.GetLeakedResourcesByCollectionPerRG(context.Background(), collectionID, map[int64]string{99: "other", 98: "other"})
-		assert.Equal(t, map[string]int{"rg2": 2, "rg3": 1}, leaked)
-	})
-
-	t.Run("leaked node in no resource group attributed to empty group", func(t *testing.T) {
-		s := newServer()
-		mocker := mockey.Mock((*meta.ReplicaManager).GetByCollection).Return([]*meta.Replica{replica}).Build()
-		defer mocker.UnPatch()
-		mockerRG := mockey.Mock((*meta.ResourceManager).GetResourceGroupByNodeID).Return("").Build()
-		defer mockerRG.UnPatch()
-
-		s.dist.SegmentDistManager.Update(99, meta.SegmentFromInfo(&datapb.SegmentInfo{ID: 1, CollectionID: collectionID}))
-
-		leaked := s.GetLeakedResourcesByCollectionPerRG(context.Background(), collectionID, nil)
-		assert.Equal(t, map[string]int{"": 1}, leaked)
-	})
-
-	t.Run("embedded query node residual uses streaming node RG until released", func(t *testing.T) {
-		ctx := context.Background()
-		s := newServer()
-		mocker := mockey.Mock((*meta.ReplicaManager).GetByCollection).Return([]*meta.Replica{replica}).Build()
-		defer mocker.UnPatch()
-		// Use the real ResourceManager: embedded QueryNodes never enter its RG map.
-		// Role-specific QueryNode labels need not match the StreamingNode's RG.
-		s.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
-			NodeID: 98,
-			Labels: map[string]string{
-				sessionutil.LabelStreamingNodeEmbeddedQueryNode: "1",
-				sessionutil.LabelResourceGroup:                  "querynode-label",
-			},
+		server.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
+			NodeID:   10,
+			Address:  "10.0.0.1:21123",
+			Hostname: "pod-0",
 		}))
-		s.meta.HandleNodeUp(ctx, 98)
-		assert.Empty(t, s.meta.GetResourceGroupByNodeID(98))
-		s.dist.ChannelDistManager.Update(98, meta.DmChannelFromVChannel(&datapb.VchannelInfo{CollectionID: collectionID, ChannelName: "c1"}))
+		server.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
+			NodeID:   11,
+			Address:  "10.0.0.2:21123",
+			Hostname: "pod-1",
+		}))
 
-		assert.Equal(t, map[string]int{"B": 1}, s.GetLeakedResourcesByCollectionPerRG(ctx, collectionID, map[int64]string{98: "B"}))
-		assert.Equal(t, map[string]int{meta.DefaultResourceGroupName: 1}, s.GetLeakedResourcesByCollectionPerRG(ctx, collectionID, map[int64]string{98: meta.DefaultResourceGroupName}))
-		assert.Equal(t, map[string]int{"": 1}, s.GetLeakedResourcesByCollectionPerRG(ctx, collectionID, nil))
+		var mu sync.Mutex
+		var events []string
+		up20 := make(chan struct{}, 1)
+		down11 := make(chan struct{}, 1)
+		mockDown := mockey.Mock((*Server).handleNodeDown).To(func(_ *Server, node int64) {
+			mu.Lock()
+			events = append(events, fmt.Sprintf("down:%d", node))
+			mu.Unlock()
+			if node == 11 {
+				select {
+				case down11 <- struct{}{}:
+				default:
+				}
+			}
+		}).Build()
+		defer mockDown.UnPatch()
+		mockUp := mockey.Mock((*Server).handleNodeUp).To(func(_ *Server, node int64) {
+			mu.Lock()
+			events = append(events, fmt.Sprintf("up:%d", node))
+			mu.Unlock()
+			if node == 20 {
+				select {
+				case up20 <- struct{}{}:
+				default:
+				}
+			}
+		}).Build()
+		defer mockUp.UnPatch()
 
-		s.dist.ChannelDistManager.Update(98)
-		assert.Empty(t, s.GetLeakedResourcesByCollectionPerRG(ctx, collectionID, map[int64]string{98: "B"}))
+		watcher := &fakeSessionWatcher{ch: make(chan *sessionutil.SessionEvent, 4)}
+		mockSession := sessionutil.NewMockSession(t)
+		mockSession.EXPECT().WatchServices(typeutil.QueryNodeRole, int64(2), mock.Anything).Return(watcher)
+		server.session = mockSession
+
+		server.wg.Add(1)
+		go server.watchNodes(1)
+
+		watcher.ch <- &sessionutil.SessionEvent{
+			EventType: sessionutil.SessionAddEvent,
+			Session:   createTestSession(20, "10.0.0.1:21123", false),
+		}
+		<-up20
+
+		assert.Nil(t, server.nodeMgr.Get(10), "stale same-address node should be evicted immediately")
+		assert.NotNil(t, server.nodeMgr.Get(20), "new node should be added")
+		assert.NotNil(t, server.nodeMgr.Get(11), "different-address node should remain untouched")
+
+		mu.Lock()
+		assert.Equal(t, []string{"down:10", "up:20"}, events)
+		mu.Unlock()
+
+		// Delayed SessionDelEvent for already-evicted node 10 must be a no-op.
+		watcher.ch <- &sessionutil.SessionEvent{
+			EventType: sessionutil.SessionDelEvent,
+			Session:   createTestSession(10, "10.0.0.1:21123", false),
+		}
+		// Send a follow-up event for node 11 to synchronize the watcher loop.
+		watcher.ch <- &sessionutil.SessionEvent{
+			EventType: sessionutil.SessionDelEvent,
+			Session:   createTestSession(11, "10.0.0.2:21123", false),
+		}
+		<-down11
+
+		cancel()
+		server.wg.Wait()
+
+		mu.Lock()
+		assert.Equal(t, []string{"down:10", "up:20", "down:11"}, events, "delayed SessionDelEvent for evicted node 10 should not call handleNodeDown")
+		mu.Unlock()
+		assert.NotNil(t, server.nodeMgr.Get(20))
+		assert.Nil(t, server.nodeMgr.Get(11))
+	})
+
+	t.Run("out-of-order SessionAddEvent with older ServerID does not evict newer node", func(t *testing.T) {
+		server := createSimpleTestServer()
+		server.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
+			NodeID:   20,
+			Address:  "10.0.0.1:21123",
+			Hostname: "pod-0",
+		}))
+
+		var downCalled, upCalled []int64
+		mockDown := mockey.Mock((*Server).handleNodeDown).To(func(_ *Server, node int64) {
+			downCalled = append(downCalled, node)
+		}).Build()
+		defer mockDown.UnPatch()
+		mockUp := mockey.Mock((*Server).handleNodeUp).To(func(_ *Server, node int64) {
+			upCalled = append(upCalled, node)
+		}).Build()
+		defer mockUp.UnPatch()
+
+		server.handleSessionEvent(&sessionutil.SessionEvent{
+			EventType: sessionutil.SessionAddEvent,
+			Session:   createTestSession(10, "10.0.0.1:21123", false),
+		})
+
+		assert.NotNil(t, server.nodeMgr.Get(20), "newer node must not be evicted")
+		assert.Nil(t, server.nodeMgr.Get(10), "stale out-of-order node must not be added")
+		assert.Empty(t, downCalled)
+		assert.Empty(t, upCalled)
+	})
+
+	t.Run("duplicate SessionAddEvent with same ServerID does not self-evict", func(t *testing.T) {
+		server := createSimpleTestServer()
+		server.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
+			NodeID:   20,
+			Address:  "10.0.0.1:21123",
+			Hostname: "pod-0",
+		}))
+
+		var downCalled, upCalled []int64
+		mockDown := mockey.Mock((*Server).handleNodeDown).To(func(_ *Server, node int64) {
+			downCalled = append(downCalled, node)
+		}).Build()
+		defer mockDown.UnPatch()
+		mockUp := mockey.Mock((*Server).handleNodeUp).To(func(_ *Server, node int64) {
+			upCalled = append(upCalled, node)
+		}).Build()
+		defer mockUp.UnPatch()
+
+		server.handleSessionEvent(&sessionutil.SessionEvent{
+			EventType: sessionutil.SessionAddEvent,
+			Session:   createTestSession(20, "10.0.0.1:21123", false),
+		})
+
+		assert.NotNil(t, server.nodeMgr.Get(20))
+		assert.Empty(t, downCalled)
+		assert.Equal(t, []int64{20}, upCalled)
+	})
+
+	t.Run("empty address nodes are never evicted", func(t *testing.T) {
+		server := createSimpleTestServer()
+		server.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
+			NodeID:   10,
+			Address:  "",
+			Hostname: "standalone",
+		}))
+
+		var downCalled []int64
+		mockDown := mockey.Mock((*Server).handleNodeDown).To(func(_ *Server, node int64) {
+			downCalled = append(downCalled, node)
+		}).Build()
+		defer mockDown.UnPatch()
+		mockUp := mockey.Mock((*Server).handleNodeUp).Return().Build()
+		defer mockUp.UnPatch()
+
+		server.handleSessionEvent(&sessionutil.SessionEvent{
+			EventType: sessionutil.SessionAddEvent,
+			Session:   createTestSession(20, "", false),
+		})
+
+		assert.NotNil(t, server.nodeMgr.Get(10))
+		assert.NotNil(t, server.nodeMgr.Get(20))
+		assert.Empty(t, downCalled)
+	})
+
+	t.Run("delayed SessionUpdateEvent and SessionDelEvent for already-evicted node are no-ops", func(t *testing.T) {
+		server := createSimpleTestServer()
+		server.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
+			NodeID:   20,
+			Address:  "10.0.0.1:21123",
+			Hostname: "pod-0",
+		}))
+
+		var downCalled, stoppingCalled []int64
+		mockDown := mockey.Mock((*Server).handleNodeDown).To(func(_ *Server, node int64) {
+			downCalled = append(downCalled, node)
+		}).Build()
+		defer mockDown.UnPatch()
+		mockStopping := mockey.Mock((*Server).handleNodeStopping).To(func(_ *Server, node int64) {
+			stoppingCalled = append(stoppingCalled, node)
+		}).Build()
+		defer mockStopping.UnPatch()
+
+		server.handleSessionEvent(&sessionutil.SessionEvent{
+			EventType: sessionutil.SessionUpdateEvent,
+			Session:   createTestSession(10, "10.0.0.1:21123", true),
+		})
+		server.handleSessionEvent(&sessionutil.SessionEvent{
+			EventType: sessionutil.SessionDelEvent,
+			Session:   createTestSession(10, "10.0.0.1:21123", false),
+		})
+
+		assert.Empty(t, stoppingCalled)
+		assert.Empty(t, downCalled)
+		assert.NotNil(t, server.nodeMgr.Get(20))
+		assert.False(t, server.nodeMgr.Get(20).IsStoppingState())
+	})
+
+	t.Run("embedded QueryNode in StreamingNode sharing same address is evicted", func(t *testing.T) {
+		server := createSimpleTestServer()
+		embeddedLabels := map[string]string{
+			sessionutil.LabelStreamingNodeEmbeddedQueryNode: "1",
+		}
+		server.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
+			NodeID:   10,
+			Address:  "10.0.0.5:22222",
+			Hostname: "sn-0",
+			Labels:   embeddedLabels,
+		}))
+
+		var events []string
+		mockDown := mockey.Mock((*Server).handleNodeDown).To(func(_ *Server, node int64) {
+			events = append(events, fmt.Sprintf("down:%d", node))
+		}).Build()
+		defer mockDown.UnPatch()
+		mockUp := mockey.Mock((*Server).handleNodeUp).To(func(_ *Server, node int64) {
+			events = append(events, fmt.Sprintf("up:%d", node))
+		}).Build()
+		defer mockUp.UnPatch()
+
+		newSess := createTestSession(20, "10.0.0.5:22222", false)
+		newSess.ServerLabels = embeddedLabels
+		server.handleSessionEvent(&sessionutil.SessionEvent{
+			EventType: sessionutil.SessionAddEvent,
+			Session:   newSess,
+		})
+
+		assert.Nil(t, server.nodeMgr.Get(10))
+		assert.NotNil(t, server.nodeMgr.Get(20))
+		assert.True(t, server.nodeMgr.Get(20).IsEmbeddedQueryNodeInStreamingNode())
+		assert.Equal(t, []string{"down:10", "up:20"}, events)
 	})
 }
 
-func TestCheckReplicasServiceable(t *testing.T) {
-	const collectionID int64 = 100
-	const channelName = "test-channel-1"
+func TestRewatchNodesDedupSameAddress(t *testing.T) {
+	t.Run("removes existing older same-address node and adds only highest ServerID", func(t *testing.T) {
+		for iter := 0; iter < 10; iter++ {
+			server := createSimpleTestServer()
+			server.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
+				NodeID:   10,
+				Address:  "10.0.0.1:21123",
+				Hostname: "pod-0",
+			}))
+			server.meta = &meta.Meta{
+				ResourceManager: meta.NewResourceManager(nil, nil),
+			}
 
-	idAllocator := func() func() (int64, error) {
-		var id int64
-		return func() (int64, error) {
-			id++
-			return id, nil
+			var events []string
+			mockDown := mockey.Mock((*Server).handleNodeDown).To(func(_ *Server, node int64) {
+				events = append(events, fmt.Sprintf("down:%d", node))
+			}).Build()
+			mockUp := mockey.Mock((*Server).handleNodeUp).To(func(_ *Server, node int64) {
+				events = append(events, fmt.Sprintf("up:%d", node))
+			}).Build()
+			mockCheckRG := mockey.Mock((*meta.ResourceManager).CheckNodesInResourceGroup).Return().Build()
+
+			sessions := map[string]*sessionutil.Session{
+				"querynode-10": createTestSession(10, "10.0.0.1:21123", false),
+				"querynode-20": createTestSession(20, "10.0.0.1:21123", false),
+				"querynode-30": createTestSession(30, "10.0.0.1:21123", false),
+				"querynode-40": createTestSession(40, "10.0.0.2:21123", false),
+			}
+
+			err := server.rewatchNodes(sessions)
+			mockDown.UnPatch()
+			mockUp.UnPatch()
+			mockCheckRG.UnPatch()
+
+			assert.NoError(t, err)
+			assert.Nil(t, server.nodeMgr.Get(10))
+			assert.Nil(t, server.nodeMgr.Get(20))
+			assert.NotNil(t, server.nodeMgr.Get(30))
+			assert.NotNil(t, server.nodeMgr.Get(40))
+			assert.GreaterOrEqual(t, len(events), 3)
+			assert.Equal(t, "down:10", events[0], "stale node 10 must be evicted before adding online nodes")
+			assert.ElementsMatch(t, []string{"up:30", "up:40"}, events[1:])
 		}
-	}
-	newServer := func() *Server {
-		nodeMgr := session.NewNodeManager()
-		targetMgr := meta.NewMockTargetManager(t)
-		return &Server{
-			meta:      meta.NewMeta(idAllocator(), nil, nodeMgr, metacache.NewMetaStore(nil)),
-			dist:      meta.NewDistributionManager(nodeMgr),
-			nodeMgr:   nodeMgr,
-			targetMgr: targetMgr,
-		}
-	}
-
-	t.Run("no replicas returns empty map", func(t *testing.T) {
-		s := newServer()
-		mocker := mockey.Mock((*meta.ReplicaManager).GetByCollection).Return([]*meta.Replica{}).Build()
-		defer mocker.UnPatch()
-
-		errs := s.CheckReplicasServiceable(context.Background(), collectionID)
-		assert.Empty(t, errs)
 	})
 
-	t.Run("collects errors for every unserviceable replica without failing fast", func(t *testing.T) {
-		s := newServer()
-		// Two replicas, each missing a shard leader for the channel -> both unserviceable.
-		replicas := []*meta.Replica{
-			meta.NewReplica(&querypb.Replica{ID: 1, CollectionID: collectionID, ResourceGroup: "rg1", Nodes: []int64{10, 11}}, typeutil.NewUniqueSet(10, 11)),
-			meta.NewReplica(&querypb.Replica{ID: 2, CollectionID: collectionID, ResourceGroup: "rg2", Nodes: []int64{20, 21}}, typeutil.NewUniqueSet(20, 21)),
+	t.Run("cold start with two same-address sessions adds only highest ServerID", func(t *testing.T) {
+		server := createSimpleTestServer()
+		server.meta = &meta.Meta{
+			ResourceManager: meta.NewResourceManager(nil, nil),
 		}
-		mocker := mockey.Mock((*meta.ReplicaManager).GetByCollection).Return(replicas).Build()
-		defer mocker.UnPatch()
-		s.targetMgr.(*meta.MockTargetManager).EXPECT().GetDmChannelsByCollection(mock.Anything, collectionID, meta.CurrentTarget).Return(map[string]*meta.DmChannel{
-			channelName: {VchannelInfo: &datapb.VchannelInfo{CollectionID: collectionID, ChannelName: channelName}},
-		})
 
-		errs := s.CheckReplicasServiceable(context.Background(), collectionID)
-		// Both replicas reported, keyed by replica ID (not just the first failure).
-		assert.Len(t, errs, 2)
-		assert.ErrorContains(t, errs[1], "no leader for channel")
-		assert.ErrorContains(t, errs[2], "no leader for channel")
+		var downCalled, upCalled []int64
+		mockDown := mockey.Mock((*Server).handleNodeDown).To(func(_ *Server, node int64) {
+			downCalled = append(downCalled, node)
+		}).Build()
+		defer mockDown.UnPatch()
+		mockUp := mockey.Mock((*Server).handleNodeUp).To(func(_ *Server, node int64) {
+			upCalled = append(upCalled, node)
+		}).Build()
+		defer mockUp.UnPatch()
+		mockCheckRG := mockey.Mock((*meta.ResourceManager).CheckNodesInResourceGroup).Return().Build()
+		defer mockCheckRG.UnPatch()
+
+		sessions := map[string]*sessionutil.Session{
+			"querynode-10": createTestSession(10, "10.0.0.1:21123", false),
+			"querynode-20": createTestSession(20, "10.0.0.1:21123", false),
+		}
+
+		err := server.rewatchNodes(sessions)
+		assert.NoError(t, err)
+		assert.Nil(t, server.nodeMgr.Get(10))
+		assert.NotNil(t, server.nodeMgr.Get(20))
+		assert.Empty(t, downCalled)
+		assert.Equal(t, []int64{20}, upCalled)
 	})
 
-	t.Run("serviceable replica is absent from the map", func(t *testing.T) {
-		s := newServer()
-		replica := meta.NewReplica(&querypb.Replica{ID: 1, CollectionID: collectionID, ResourceGroup: "rg1", Nodes: []int64{10, 11}}, typeutil.NewUniqueSet(10, 11))
-		mocker := mockey.Mock((*meta.ReplicaManager).GetByCollection).Return([]*meta.Replica{replica}).Build()
-		defer mocker.UnPatch()
-		s.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{NodeID: 10, Address: "localhost:10", Hostname: "localhost"}))
-		s.targetMgr.(*meta.MockTargetManager).EXPECT().GetDmChannelsByCollection(mock.Anything, collectionID, meta.CurrentTarget).Return(map[string]*meta.DmChannel{
-			channelName: {VchannelInfo: &datapb.VchannelInfo{CollectionID: collectionID, ChannelName: channelName}},
-		})
-		s.targetMgr.(*meta.MockTargetManager).EXPECT().GetSealedSegmentsByChannel(mock.Anything, collectionID, channelName, meta.CurrentTarget).Return(map[int64]*datapb.SegmentInfo{}).Maybe()
-		s.targetMgr.(*meta.MockTargetManager).EXPECT().GetSealedSegmentIDsByChannel(mock.Anything, collectionID, channelName, meta.CurrentTarget).Return(typeutil.NewUniqueSet())
-		s.dist.ChannelDistManager.Update(10, &meta.DmChannel{
-			VchannelInfo: &datapb.VchannelInfo{CollectionID: collectionID, ChannelName: channelName},
-			Node:         10,
-			Version:      1,
-			View: &meta.LeaderView{
-				ID: 10, CollectionID: collectionID, Channel: channelName,
-				Status:   &querypb.LeaderViewStatus{Serviceable: true},
-				Segments: map[int64]*querypb.SegmentDist{},
+	t.Run("empty addresses are not deduplicated", func(t *testing.T) {
+		server := createSimpleTestServer()
+		server.meta = &meta.Meta{
+			ResourceManager: meta.NewResourceManager(nil, nil),
+		}
+
+		mockUp := mockey.Mock((*Server).handleNodeUp).Return().Build()
+		defer mockUp.UnPatch()
+		mockCheckRG := mockey.Mock((*meta.ResourceManager).CheckNodesInResourceGroup).Return().Build()
+		defer mockCheckRG.UnPatch()
+
+		sessions := map[string]*sessionutil.Session{
+			"querynode-10": createTestSession(10, "", false),
+			"querynode-20": createTestSession(20, "", false),
+		}
+
+		err := server.rewatchNodes(sessions)
+		assert.NoError(t, err)
+		assert.NotNil(t, server.nodeMgr.Get(10))
+		assert.NotNil(t, server.nodeMgr.Get(20))
+	})
+}
+
+func TestSessionAddEventReplacesNodeInResourceGroup(t *testing.T) {
+	ctx := context.Background()
+	catalog := metastoreMocks.NewQueryCoordCatalog(t)
+	catalog.EXPECT().SaveResourceGroup(mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog.EXPECT().SaveResourceGroup(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
+
+	nodeMgr := session.NewNodeManager()
+	rm := meta.NewResourceManager(catalog, nodeMgr)
+	_, err := rm.AddResourceGroup(ctx, "rg1", &rgpb.ResourceGroupConfig{
+		Requests: &rgpb.ResourceGroupLimit{NodeNum: 1},
+		Limits:   &rgpb.ResourceGroupLimit{NodeNum: 1},
+	})
+	assert.NoError(t, err)
+
+	server := &Server{
+		ctx:                 ctx,
+		nodeMgr:             nodeMgr,
+		meta:                &meta.Meta{ResourceManager: rm},
+		metricsCacheManager: metricsinfo.NewMetricsCacheManager(),
+		qviewsRuntime:       &qviewsRuntime{},
+	}
+
+	// Register initial node 10 into rg1.
+	server.handleSessionEvent(&sessionutil.SessionEvent{
+		EventType: sessionutil.SessionAddEvent,
+		Session:   createTestSession(10, "10.0.0.1:21123", false),
+	})
+	assert.Equal(t, "rg1", rm.GetResourceGroupByNodeID(10))
+
+	// Restarted node 20 comes up at the exact same address before node 10's lease expires.
+	server.handleSessionEvent(&sessionutil.SessionEvent{
+		EventType: sessionutil.SessionAddEvent,
+		Session:   createTestSession(20, "10.0.0.1:21123", false),
+	})
+	assert.Nil(t, nodeMgr.Get(10))
+	assert.NotNil(t, nodeMgr.Get(20))
+	assert.Empty(t, rm.GetResourceGroupByNodeID(10), "stale node 10 should be unassigned from rg1 immediately")
+	assert.Equal(t, "rg1", rm.GetResourceGroupByNodeID(20), "restarted node 20 should take node 10's slot in rg1 immediately")
+
+	// Delayed SessionDelEvent for node 10 must not trigger HandleNodeDown again.
+	downCalls := 0
+	mockRMDown := mockey.Mock((*meta.ResourceManager).HandleNodeDown).To(func(_ *meta.ResourceManager, _ context.Context, _ int64) {
+		downCalls++
+	}).Build()
+	defer mockRMDown.UnPatch()
+
+	server.handleSessionEvent(&sessionutil.SessionEvent{
+		EventType: sessionutil.SessionDelEvent,
+		Session:   createTestSession(10, "10.0.0.1:21123", false),
+	})
+	assert.Equal(t, 0, downCalls)
+	assert.Equal(t, "rg1", rm.GetResourceGroupByNodeID(20))
+}
+
+func TestRewatchNodesColdStartWithNodeFilter(t *testing.T) {
+	ctx := context.Background()
+	catalog := metastoreMocks.NewQueryCoordCatalog(t)
+	catalog.EXPECT().GetResourceGroups(mock.Anything).Return([]*querypb.ResourceGroup{
+		{
+			Name: meta.DefaultResourceGroupName,
+			Config: &rgpb.ResourceGroupConfig{
+				Requests: &rgpb.ResourceGroupLimit{NodeNum: 0},
+				Limits:   &rgpb.ResourceGroupLimit{NodeNum: 10000},
 			},
-		})
+		},
+		{
+			Name:  "rg_filtered",
+			Nodes: []int64{10},
+			Config: &rgpb.ResourceGroupConfig{
+				Requests: &rgpb.ResourceGroupLimit{NodeNum: 1},
+				Limits:   &rgpb.ResourceGroupLimit{NodeNum: 1},
+				NodeFilter: &rgpb.ResourceGroupNodeFilter{
+					NodeLabels: []*commonpb.KeyValuePair{
+						{Key: "role", Value: "search"},
+					},
+				},
+			},
+		},
+	}, nil)
+	catalog.EXPECT().SaveResourceGroup(mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog.EXPECT().SaveResourceGroup(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 
-		errs := s.CheckReplicasServiceable(context.Background(), collectionID)
-		assert.Empty(t, errs)
+	// Simulate QueryCoord cold start: nodeMgr is initially empty while rg_filtered still has node 10 persisted.
+	nodeMgr := session.NewNodeManager()
+	rm := meta.NewResourceManager(catalog, nodeMgr)
+	assert.NoError(t, rm.Recover(ctx))
+	assert.Equal(t, "rg_filtered", rm.GetResourceGroupByNodeID(10))
+
+	server := &Server{
+		ctx:                 ctx,
+		nodeMgr:             nodeMgr,
+		meta:                &meta.Meta{ResourceManager: rm},
+		metricsCacheManager: metricsinfo.NewMetricsCacheManager(),
+		qviewsRuntime:       &qviewsRuntime{},
+	}
+
+	oldSess := createTestSession(10, "10.0.0.1:21123", false)
+	oldSess.ServerLabels = map[string]string{"role": "search"}
+	newSess := createTestSession(20, "10.0.0.1:21123", false)
+	newSess.ServerLabels = map[string]string{"role": "search"}
+
+	err := server.rewatchNodes(map[string]*sessionutil.Session{
+		"querynode-10": oldSess,
+		"querynode-20": newSess,
 	})
+	assert.NoError(t, err)
+
+	assert.Nil(t, nodeMgr.Get(10), "stale node 10 should not enter nodeMgr")
+	assert.NotNil(t, nodeMgr.Get(20), "newer node 20 should be added to nodeMgr")
+
+	rg := rm.GetResourceGroup(ctx, "rg_filtered")
+	assert.NotContains(t, rg.GetAllNodes(), int64(10), "stale node 10 must be evicted from rg_filtered physical nodes")
+	assert.Empty(t, rm.GetResourceGroupByNodeID(10))
+	assert.ElementsMatch(t, []int64{20}, rg.GetAllNodes())
+	assert.Equal(t, "rg_filtered", rm.GetResourceGroupByNodeID(20), "new node 20 should take the slot in rg_filtered")
+
+	// Delayed SessionDelEvent for node 10 must be a clean no-op.
+	downCalls := 0
+	mockRMDown := mockey.Mock((*meta.ResourceManager).HandleNodeDown).To(func(_ *meta.ResourceManager, _ context.Context, _ int64) {
+		downCalls++
+	}).Build()
+	defer mockRMDown.UnPatch()
+
+	server.handleSessionEvent(&sessionutil.SessionEvent{
+		EventType: sessionutil.SessionDelEvent,
+		Session:   oldSess,
+	})
+	assert.Equal(t, 0, downCalls)
+	assert.Equal(t, "rg_filtered", rm.GetResourceGroupByNodeID(20))
 }
