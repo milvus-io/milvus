@@ -38,7 +38,7 @@ func TestManualBalance(t *testing.T) {
 	manager := &coordview.ShardViewManager{}
 	var accepted []*viewpb.QueryViewOfShard
 	for _, patch := range []*mockey.Mocker{
-		mockey.Mock((*coordview.ShardViewRegistry).Get).Return(manager).Build(),
+		mockey.Mock((*coordview.ShardViewRegistry).Get).To(func(_ *coordview.ShardViewRegistry, _ qviews.ShardID) *coordview.ShardViewManager { return manager }).Build(),
 		mockey.Mock((*coordview.ShardViewManager).AddPreparing).To(func(_ *coordview.ShardViewManager, _ context.Context, builder *qviews.QueryViewAtCoordBuilder) error {
 			builder.SetQueryVersion(2)
 			accepted = append(accepted, builder.Build())
@@ -67,6 +67,14 @@ func TestManualBalance(t *testing.T) {
 			require.Empty(t, accepted)
 		})
 	}
+	// A retired shard cannot accept or publish a migration using this DataView.
+	t.Run("shard released before manual admission", func(t *testing.T) {
+		manager = nil
+		defer func() { manager = &coordview.ShardViewManager{} }()
+		_, err := b.MoveSegments(t.Context(), cfg, 1, []int64{2}, []int64{101})
+		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+		require.Empty(t, accepted)
+	})
 	moves, err := b.MoveSegments(t.Context(), cfg, 1, []int64{2}, []int64{101})
 	require.NoError(t, err)
 	require.Len(t, accepted, 1)

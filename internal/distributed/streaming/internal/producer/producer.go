@@ -132,9 +132,14 @@ func (p *ResumableProducer) produceInternal(ctx context.Context, msg message.Mut
 	}
 	defer p.lifetime.Done()
 
-	// Transport failures retry this same message. Only the server's business
-	// error decides whether the caller may replay a transaction with a new ID.
+	// Transactions retry the same message after transport failures. A local
+	// autocommit CAS has no transaction identity to recover its outcome: a
+	// resend could conflict with its own successful first append.
+	localCAS := isLocalCASAutocommit(msg)
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, errors.Mark(err, errs.ErrCanceledOrDeadlineExceed)
+		}
 		// get producer.
 		producerHandler, err := p.producer.GetProducerAfterAvailable(ctx)
 		if err != nil {
@@ -154,6 +159,9 @@ func (p *ResumableProducer) produceInternal(ctx context.Context, msg message.Mut
 		}
 		if err == nil {
 			return produceResult, nil
+		}
+		if localCAS && !status.IsAppendNotSubmitted(err) && !isDefiniteCASAppendRejection(err) {
+			return nil, errors.Mark(status.MarkAppendOutcomeUnknown(err), errs.ErrUnrecoverable)
 		}
 		// It's ok to stop retry if the error is canceled or deadline exceed.
 		if status.IsCanceled(err) {
@@ -181,8 +189,33 @@ func (p *ResumableProducer) produceInternal(ctx context.Context, msg message.Mut
 				}
 				continue // Admission rejection did not reach WAL.
 			}
+			if (sErr.IsFenced() || sErr.IsOnShutdown()) && producerHandler.IsAvailable() {
+				// A local WAL can reject writes during SealHandoff or the
+				// fenced grace window before availableCtx closes; park until it
+				// becomes unavailable or the caller cancels instead of spinning.
+				select {
+				case <-ctx.Done():
+					return nil, errors.Mark(ctx.Err(), errs.ErrCanceledOrDeadlineExceed)
+				case <-producerHandler.Available():
+				}
+			}
 		}
 	}
+}
+
+func isLocalCASAutocommit(msg message.MutableMessage) bool {
+	return msg.MessageType() == message.MessageTypeUpsert && message.HasPartialUpdateCAS(msg) &&
+		msg.TxnContext() == nil && msg.ReplicateHeader() == nil
+}
+
+// These server responses originate before persistence on this append path.
+// Shutdown, fencing, cancellation and transport errors can also arise after
+// submission and do not establish an abort, even with an idempotency key:
+// a bounded window miss cannot establish the outcome of an earlier attempt.
+func isDefiniteCASAppendRejection(err error) bool {
+	se := status.AsStreamingError(err)
+	return se.IsPartialUpdateRetryableCAS() || se.IsUnrecoverable() ||
+		se.IsRateLimitRejected() || se.IsWrongStreamingNode() || se.IsIgnoredOperation()
 }
 
 func (p *ResumableProducer) startDistAppendSpanIfRemote(ctx context.Context, producerHandler handler.Producer, msg message.MutableMessage) (context.Context, trace.Span) {

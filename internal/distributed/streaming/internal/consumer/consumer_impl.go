@@ -100,10 +100,8 @@ func (rc *resumableConsumerImpl) resumeLoop() {
 			}
 			if rc.mh.lastMessageVersion == message.VersionOld {
 				newDeliverFilters = append(newDeliverFilters, options.DeliverFilterTimeTickGTE(rc.mh.lastTimeTick))
-				// If the message is old version, the message is write by msgstream, so different message may have same timetick.
-				// So we need to resume from the last timetick, and a message lost will happen if we skip it.
-				// Meanwhile, the message may be duplicated, so we need to deduplicate the message.
-				// It will be done on MsgPackAdaptorHandler with message id.
+				// Older writers could assign the same tick to distinct messages.
+				// Replay that tick inclusively so all of its messages are delivered.
 			} else {
 				// New version message always have a unique timetick for every message (txn message will be treated as one message)
 				// So if we have seen the last timetick, we can skip it, only need to resume from the greater timetick.

@@ -72,6 +72,11 @@ Stored hashes are unchanged; the RFC known-answer tests still pass.
   and `minio.ssl.tlsMinVersion` values of `1.0` or `1.1` act as `1.2`.
 - **The banner line changes** from `Milvus FIPS in Go: BoringCrypto <bool>` to
   `FIPS: on (Go Cryptographic Module v1.0.0, OpenSSL FIPS provider)`.
+- **Kafka** remains available. The Linux FIPS build omits the Cyrus SASL provider
+  for GSSAPI/Kerberos. Configure `SSL` for TLS or `SASL_SSL` with a supported
+  mechanism such as SCRAM-SHA-256 or SCRAM-SHA-512.
+- **PyUDF** must stay disabled. A FIPS Proxy rejects
+  `function.pyUDF.enabled=true` before it starts Python.
 
 Default builds continue to use Go's standard cryptography with their existing FIPS mode defaults.
 

@@ -76,15 +76,15 @@ func TestCipherProviderDecryptsOnFirstUse(t *testing.T) {
 	})
 	require.Zero(t, calls)
 
-	plain := &messageImpl{payload: []byte("plain payload")}
+	plain := &messageImpl{bodyBytes: []byte("plain payload")}
 	payload, err := plain.decodePayload(context.Background())
 	require.NoError(t, err)
-	require.Equal(t, plain.payload, payload)
+	require.Equal(t, plain.bodyBytes, payload)
 	require.Zero(t, calls)
 
 	header, err := EncodeProto(&messagespb.CipherHeader{EzId: 1, CollectionId: 10})
 	require.NoError(t, err)
-	encrypted := &messageImpl{payload: []byte("ciphertext"), properties: propertiesImpl{messageCipherHeader: header}}
+	encrypted := &messageImpl{bodyBytes: []byte("ciphertext"), properties: propertiesImpl{messageCipherHeader: header}}
 	payload, err = encrypted.decodePayload(context.Background())
 	require.NoError(t, err)
 	require.Equal(t, []byte("plaintext"), payload)
@@ -148,7 +148,7 @@ func TestDecodePayloadReturnsDecryptErrors(t *testing.T) {
 	})
 	assert.NoError(t, err)
 	msg := &messageImpl{
-		payload: []byte("ciphertext"),
+		bodyBytes: []byte("ciphertext"),
 		properties: propertiesImpl{
 			messageCipherHeader: encodedHeader,
 		},

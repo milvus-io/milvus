@@ -186,6 +186,63 @@ func TestShardFailoverTriesHealthyReplica(t *testing.T) {
 	}
 }
 
+func TestShardRetriesOlderHandoffViewWithoutDirectoryChange(t *testing.T) {
+	for _, recoverTarget := range []bool{false, true} {
+		name := "exhausted"
+		if recoverTarget {
+			name = "healthy target"
+		}
+		t.Run(name, func(t *testing.T) {
+			r, d := newTestReplicaRouter(t)
+			latest := qviews.QueryViewVersion{QueryVersion: 2}
+			d.Set("p_1v0", 1, &latest, false)
+			source := &fakeQueryPlanClient{}
+			plans, dispatches := 0, 0
+			patch := mockey.Mock((*fakeQueryPlanClient).GetQueryPlan).To(func(_ *fakeQueryPlanClient, _ context.Context, id qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+				plans++
+				require.EqualValues(t, 123, req.GetBarrierMvcc())
+				require.Equal(t, plans > 1, req.GetBypassHandoff())
+				plan := newTestSearchQueryPlan(id, &viewpb.QueryPlanMVCC{GrowingTimetick: 123, TransformingTimetick: 123})
+				plan.Version = &viewpb.QueryViewVersion{QueryVersion: 1}
+				if recoverTarget && req.GetBypassHandoff() {
+					plan.Version = latest.IntoProto()
+					plan.WorkNodes[0].GetQueryNode().NodeId = 12
+				}
+				return &viewpb.GetQueryPlanResponse{Plan: plan}, nil
+			}).Build()
+			defer patch.UnPatch()
+			client := newShardViewQueryClient(3, source, nil)
+			client.replicas = r
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			plan, err := client.executeShard(ctx, "p_1v0", &shardExecParams{
+				barrierMVCC: 123,
+				buildPlanReq: func(id qviews.ShardID) *viewpb.GetQueryPlanRequest {
+					return &viewpb.GetQueryPlanRequest{ShardId: id.IntoProto()}
+				},
+				dispatchNode: func(_ context.Context, node qviews.WorkNode, _ *viewpb.QueryPlan, _ qviews.ShardID) error {
+					dispatches++
+					if node.(qviews.QueryNode).ID == 11 {
+						return picker.ErrSubConnNotExist
+					}
+					return nil
+				},
+				resetShard: func(qviews.ShardID) {},
+			})
+			if recoverTarget {
+				require.Equal(t, 2, plans, "retry selects the target without waiting for a directory update")
+				require.NoError(t, err)
+				require.Equal(t, latest, qviews.FromProtoQueryViewVersion(plan.Version))
+				require.Equal(t, 2, dispatches, "known dead source must not be dispatched again")
+			} else {
+				require.Equal(t, 3, plans, "older SNs may ignore bypass_handoff; the budget still bounds retries")
+				require.ErrorIs(t, err, picker.ErrSubConnNotExist, "return the cause within the attempt budget, not the caller deadline")
+				require.Equal(t, 1, dispatches)
+			}
+		})
+	}
+}
+
 func TestShardReconsidersMissingSessionOnResolverUpdate(t *testing.T) {
 	r, d := newTestReplicaRouter(t)
 	version := qviews.QueryViewVersion{QueryVersion: 1}

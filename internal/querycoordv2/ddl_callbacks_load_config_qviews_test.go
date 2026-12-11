@@ -63,8 +63,7 @@ func TestLoadCollectionBroadcastsLoadConfigToControlChannel(t *testing.T) {
 	require.NotNil(t, captured)
 	// The broadcaster resolves an empty target list to the control channel.
 	assert.Empty(t, captured.BroadcastHeader().VChannels)
-	assert.False(t, captured.BroadcastHeader().AckSyncUp)
-	assert.Empty(t, server.meta.GetAll(ctx))
+	assert.Equal(t, message.BroadcastAckModeNone, captured.BroadcastHeader().AckMode)
 	catalog.AssertNotCalled(t, "SaveCollection", mock.Anything, mock.Anything)
 }
 
@@ -87,7 +86,7 @@ func TestLoadPartitionsBroadcastsLoadConfigToControlChannel(t *testing.T) {
 	require.NotNil(t, captured)
 	// The broadcaster resolves an empty target list to the control channel.
 	assert.Empty(t, captured.BroadcastHeader().VChannels)
-	assert.False(t, captured.BroadcastHeader().AckSyncUp)
+	assert.Equal(t, message.BroadcastAckModeNone, captured.BroadcastHeader().AckMode)
 }
 
 func TestReleaseCollectionUsesQViewsLoadConfigAsLoadedSource(t *testing.T) {
@@ -103,7 +102,6 @@ func TestReleaseCollectionUsesQViewsLoadConfigAsLoadedSource(t *testing.T) {
 			{ReplicaID: 1000, ResourceGroup: meta.DefaultResourceGroupName, Priority: commonpb.LoadPriority_HIGH},
 		},
 	}))
-	require.False(t, server.meta.Exist(ctx, collectionID))
 
 	putTestCollection(server, testDescribeCollection(collectionID, vchannels), 10, 20)
 	var captured message.BroadcastMutableMessage
@@ -119,7 +117,7 @@ func TestReleaseCollectionUsesQViewsLoadConfigAsLoadedSource(t *testing.T) {
 	require.NotNil(t, captured)
 	// The broadcaster resolves an empty target list to the control channel.
 	assert.Empty(t, captured.BroadcastHeader().VChannels)
-	assert.False(t, captured.BroadcastHeader().AckSyncUp)
+	assert.Equal(t, message.BroadcastAckModeNone, captured.BroadcastHeader().AckMode)
 }
 
 func TestReleasePartitionsDropLoadConfigBroadcastsToControlChannel(t *testing.T) {
@@ -147,7 +145,7 @@ func TestReleasePartitionsDropLoadConfigBroadcastsToControlChannel(t *testing.T)
 	require.NotNil(t, captured)
 	// The broadcaster resolves an empty target list to the control channel.
 	assert.Empty(t, captured.BroadcastHeader().VChannels)
-	assert.False(t, captured.BroadcastHeader().AckSyncUp)
+	assert.Equal(t, message.BroadcastAckModeNone, captured.BroadcastHeader().AckMode)
 }
 
 func newLoadConfigQViewsServer(t *testing.T, configure ...func(*loadmgr.LoadConfigStoreDependencies)) (*Server, *metastoremocks.QueryCoordCatalog, *meta.MockBroker) {
@@ -186,7 +184,7 @@ func newLoadConfigQViewsServer(t *testing.T, configure ...func(*loadmgr.LoadConf
 	nextID.Store(999)
 	allocateID := func() (int64, error) { return nextID.Add(1), nil }
 	store := metacache.NewMetaStore(nil)
-	m := meta.NewMeta(allocateID, catalog, nodeMgr, store)
+	m := meta.NewMeta(catalog, nodeMgr, store)
 	nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
 		NodeID:  1,
 		Address: "localhost",

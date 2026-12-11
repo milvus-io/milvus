@@ -297,9 +297,12 @@ func validateMaxLengthPerRow(collectionName string, fieldName string, dataType s
 		}
 
 		var defaultMaxLength int64
-		if dataType == schemapb.DataType_Text {
+		switch dataType {
+		case schemapb.DataType_Text:
 			defaultMaxLength = paramtable.Get().ProxyCfg.MaxTextLength.GetAsInt64()
-		} else {
+		case schemapb.DataType_Blob:
+			defaultMaxLength = paramtable.Get().ProxyCfg.MaxBlobLength.GetAsInt64()
+		default:
 			defaultMaxLength = paramtable.Get().ProxyCfg.MaxVarCharLength.GetAsInt64()
 		}
 
@@ -436,25 +439,6 @@ func validateArrayFieldSchema(collectionName string, field *schemapb.FieldSchema
 	}
 	if err := validateMaxCapacityPerRow(collectionName, field); err != nil {
 		return err
-	}
-	return nil
-}
-
-// validateNativeListArrayGrowingSourceFlush rejects element-nullable and nested
-// Array fields while growing-source flush is enabled: that flush path does not
-// write their storage formats.
-func validateNativeListArrayGrowingSourceFlush(schema *schemapb.CollectionSchema, fields ...*schemapb.FieldSchema) error {
-	if !typeutil.AllowGrowingSourceFlush(schema,
-		paramtable.Get().CommonCfg.UseLoonFFI.GetAsBool(),
-		paramtable.Get().CommonCfg.EnableGrowingSourceFlush.GetAsBool()) {
-		return nil
-	}
-	for _, field := range fields {
-		if typeutil.IsNativeListArrayField(field) {
-			return merr.WrapErrParameterInvalidMsg(
-				"element-nullable or nested Array field %s is not supported while growing-source flush is enabled (%s)",
-				field.GetName(), paramtable.Get().CommonCfg.EnableGrowingSourceFlush.Key)
-		}
 	}
 	return nil
 }
@@ -600,6 +584,11 @@ func ValidateField(field *schemapb.FieldSchema, schema *schemapb.CollectionSchem
 			return err
 		}
 	}
+	if typeutil.IsBlobType(field.GetDataType()) {
+		if err = validateBlobField(schema.Name, field); err != nil {
+			return err
+		}
+	}
 	// valid max capacity for array per row parameters
 	// if max_capacity not specified, return error
 	if field.DataType == schemapb.DataType_Array {
@@ -626,6 +615,17 @@ func ValidateField(field *schemapb.FieldSchema, schema *schemapb.CollectionSchem
 	}
 
 	return nil
+}
+
+func validateBlobField(collectionName string, field *schemapb.FieldSchema) error {
+	if !paramtable.Get().ProxyCfg.EnableBlobType.GetAsBool() {
+		return merr.WrapErrParameterInvalidMsg("BLOB field %s is experimental and disabled; set %s to true to enable it",
+			field.GetName(), paramtable.Get().ProxyCfg.EnableBlobType.Key)
+	}
+	if field.GetDefaultValue() != nil {
+		return merr.WrapErrParameterInvalidMsg("BLOB field %s does not support default_value", field.GetName())
+	}
+	return validateMaxLengthPerRow(collectionName, field.GetName(), field.GetDataType(), field.GetTypeParams())
 }
 
 func ValidateFieldsInStruct(field *schemapb.FieldSchema, schema *schemapb.CollectionSchema) error {

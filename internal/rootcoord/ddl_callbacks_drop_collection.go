@@ -22,7 +22,6 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
-	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -84,11 +83,11 @@ func (c *DDLCallback) dropCollectionV1AckCallback(ctx context.Context, result me
 					CollectionId: collectionID,
 				}).
 				WithBody(&message.DropLoadConfigMessageBody{}).
-				WithBroadcast([]string{streaming.WAL().ControlChannel()}).
+				WithBroadcast([]string{vchannel}).
 				MustBuildBroadcast().
 				WithBroadcastID(msg.BroadcastHeader().BroadcastID)
 			if err := registry.CallMessageAckCallback(ctx, dropLoadConfigMsg, map[string]*message.AppendResult{
-				streaming.WAL().ControlChannel(): result,
+				vchannel: result,
 			}); err != nil {
 				return merr.Wrap(err, "failed to release collection")
 			}
@@ -99,12 +98,12 @@ func (c *DDLCallback) dropCollectionV1AckCallback(ctx context.Context, result me
 					CollectionId: collectionID,
 				}).
 				WithBody(&message.DropIndexMessageBody{}).
-				WithBroadcast([]string{streaming.WAL().ControlChannel()}).
+				WithBroadcast([]string{vchannel}).
 				MustBuildBroadcast().
 				WithBroadcastID(msg.BroadcastHeader().BroadcastID)
 
 			if err := registry.CallMessageAckCallback(ctx, dropIndexMsg, map[string]*message.AppendResult{
-				streaming.WAL().ControlChannel(): result,
+				vchannel: result,
 			}); err != nil {
 				return merr.Wrap(err, "failed to drop collection index")
 			}
@@ -115,12 +114,12 @@ func (c *DDLCallback) dropCollectionV1AckCallback(ctx context.Context, result me
 					CollectionId: collectionID,
 				}).
 				WithBody(&message.DropSnapshotsByCollectionMessageBody{}).
-				WithBroadcast([]string{streaming.WAL().ControlChannel()}).
+				WithBroadcast([]string{vchannel}).
 				MustBuildBroadcast().
 				WithBroadcastID(msg.BroadcastHeader().BroadcastID)
 
 			if err := registry.CallMessageAckCallback(ctx, dropSnapshotsMsg, map[string]*message.AppendResult{
-				streaming.WAL().ControlChannel(): result,
+				vchannel: result,
 			}); err != nil {
 				mlog.Warn(ctx, "best-effort drop collection snapshots failed, will be cleaned up by GC",
 					mlog.Int64("collectionID", collectionID), mlog.Err(err))

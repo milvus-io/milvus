@@ -48,7 +48,7 @@ type adaptiveShardAttempt struct {
 
 func (s *shardViewQueryClient) searchWithReplicaSelection(ctx context.Context, req *ShardSearchRequest, cfg ReplicaSelectionConfig) (*ShardPlan, error) {
 	key := replicaPolicyKey{channel: req.VChannel, class: "search/" + req.Req.ConsistencyLevel.String()}
-	return s.executeAdaptiveShard(ctx, key, req.Req.CollectionID, cfg, func(observation *replicaObservation) *adaptiveShardAttempt {
+	return s.executeAdaptiveShard(ctx, key, req.Req.CollectionID, cfg, len(req.retryErrors) > 0, func(observation *replicaObservation) *adaptiveShardAttempt {
 		var mu sync.Mutex
 		var responses []*viewpb.SearchOnViewResponse
 		var stage twoStageSearch
@@ -83,6 +83,11 @@ func (s *shardViewQueryClient) searchWithReplicaSelection(ctx context.Context, r
 					if err := merr.Error(response.GetLegacyResults().GetStatus()); err != nil {
 						return err
 					}
+					if req.Req.GetCollectSearchReadUsage() {
+						if err := stage.mergeReadUsage(node, response.GetLegacyResults()); err != nil {
+							return err
+						}
+					}
 					stage.mergeFeatures(node, response)
 					mu.Lock()
 					responses = append(responses, response)
@@ -105,7 +110,7 @@ func (s *shardViewQueryClient) searchWithReplicaSelection(ctx context.Context, r
 
 func (s *shardViewQueryClient) queryWithReplicaSelection(ctx context.Context, req *ShardQueryRequest, cfg ReplicaSelectionConfig) (*ShardPlan, error) {
 	key := replicaPolicyKey{channel: req.VChannel, class: "query/" + req.Req.ConsistencyLevel.String()}
-	return s.executeAdaptiveShard(ctx, key, req.Req.CollectionID, cfg, func(observation *replicaObservation) *adaptiveShardAttempt {
+	return s.executeAdaptiveShard(ctx, key, req.Req.CollectionID, cfg, len(req.retryErrors) > 0, func(observation *replicaObservation) *adaptiveShardAttempt {
 		var mu sync.Mutex
 		var responses []*viewpb.QueryOnViewResponse
 		service := &observedViewQueryService{ViewQueryServiceClient: s.queryServiceClient, observation: observation}
@@ -134,7 +139,7 @@ func (s *shardViewQueryClient) queryWithReplicaSelection(ctx context.Context, re
 					if err := merr.Error(response.GetLegacyResults().GetStatus()); err != nil {
 						return err
 					}
-					if !isEmptySuccessfulQueryResponse(response) {
+					if req.Req.GetCollectQueryReadUsage() || !isEmptySuccessfulQueryResponse(response) {
 						mu.Lock()
 						responses = append(responses, response)
 						mu.Unlock()
@@ -181,7 +186,7 @@ type adaptiveReplicaResult struct {
 	err       error
 }
 
-func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key replicaPolicyKey, collectionID int64, cfg ReplicaSelectionConfig, newAttempt func(*replicaObservation) *adaptiveShardAttempt) (*ShardPlan, error) {
+func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key replicaPolicyKey, collectionID int64, cfg ReplicaSelectionConfig, retryRound bool, newAttempt func(*replicaObservation) *adaptiveShardAttempt) (*ShardPlan, error) {
 	// Single-replica traffic can also reclaim state left by retired multi-replica channels.
 	s.selection.maybeCleanup(time.Now())
 	route, err := s.replicas.route(key.channel)
@@ -247,7 +252,7 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 		multiReplica := route.replicaCount() > 1
 		started := time.Now()
 		results := make(chan adaptiveReplicaResult, 2)
-		launch := func(candidate qviews.Replica) *replicaObservation {
+		launch := func(candidate qviews.Replica, bypassHandoff bool) *replicaObservation {
 			tried[candidate] = false
 			attempts++
 			var observation *replicaObservation
@@ -258,7 +263,7 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 			knownDead := maps.Clone(deadNodes)
 			attemptStarted := time.Now()
 			go func() {
-				plan, blocked, err := s.executeReplica(ctx, qviews.ShardID{ReplicaID: candidate.ReplicaID, VChannel: key.channel}, attempt.params, knownDead)
+				plan, blocked, err := s.executeReplica(ctx, qviews.ShardID{ReplicaID: candidate.ReplicaID, VChannel: key.channel}, attempt.params, knownDead, bypassHandoff)
 				var failure *workNodeFailure
 				qnFailure := errors.As(err, &failure) && failure.node.NodeType() == qviews.NodeTypeQueryNode
 				observation.finish(ctx, err, qnFailure, err == nil && !blocked)
@@ -266,7 +271,7 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 			}()
 			return observation
 		}
-		primaryObservation := launch(primary)
+		primaryObservation := launch(primary, retryRound)
 		pending := 1
 		var terminalErr error
 		roundRefused := false
@@ -300,7 +305,7 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 					continue
 				}
 				if candidate, ok := route.alternative(primary.ReplicaID, tried, choose); ok {
-					launch(candidate)
+					launch(candidate, retryRound)
 					pending++
 					hedgeSent = true
 					extraUsed = true
@@ -310,8 +315,9 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 				}
 			case result := <-results:
 				pending--
+				plannedMaximum := result.plan == nil || qviews.FromProtoQueryViewVersion(result.plan.Version) == result.candidate.MaxUpViewVersion
 				if result.blocked {
-					tried[result.candidate] = true
+					tried[result.candidate] = tried[result.candidate] || plannedMaximum
 					continue
 				}
 				if result.err == nil {
@@ -355,7 +361,7 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 				if errors.As(result.err, &failure) && (missingSession || picker.IsErrSubConnNoExist(failure.err)) {
 					if node, ok := failure.node.(qviews.QueryNode); ok {
 						deadNodes[node.ID] = struct{}{}
-						tried[result.candidate] = true
+						tried[result.candidate] = tried[result.candidate] || plannedMaximum
 						if missingSession && sessionChanged == nil {
 							sessionChanged = missing.Changed
 						}
@@ -365,6 +371,7 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 		}
 		stopTimer()
 		recordCompleted(time.Since(started), false, false)
+		retryRound = true
 		if terminalErr != nil {
 			return nil, terminalErr
 		}

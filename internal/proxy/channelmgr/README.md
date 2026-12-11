@@ -22,9 +22,6 @@ dispatch work. This package owns that lookup.
    collection cache. The injected resolver owns caching (e.g. it reads the meta
    cache), so this package never serves stale channel metadata and never needs
    its own invalidation path.
-3. **Message packing helpers**: `GenInsertMsgsByPartition` splits an insert
-   payload into per-segment messages honoring the WAL-specific single-row limit;
-   `GetActiveWALName` returns the active WAL implementation name.
 
 ## Architecture
 
@@ -37,7 +34,7 @@ dispatch work. This package owns that lookup.
 │  │  • getChannelsFunc  (injected resolver)         │   │
 │  │  • vchan/pchan alignment check on resolve       │   │
 │  └───────────────────────┬──────────────────────────┘   │
-│                          │ GetChannels / GetVChannels   │
+│                          │ GetVChannels                │
 │                          ▼                              │
 │               (collID → ChannelInfo{VChans,PChans})     │
 └──────────────────────────────────────────────────────────┘
@@ -47,7 +44,6 @@ dispatch work. This package owns that lookup.
 
 ```go
 type ChannelsMgr interface {
-    GetChannels(collectionID typeutil.UniqueID) ([]string, error)
     GetVChannels(collectionID typeutil.UniqueID) ([]string, error)
 }
 
@@ -73,11 +69,8 @@ mgr := channelmgr.NewChannelsMgr(
 
 ## Usage
 
-- **DML tasks** (insert/delete/upsert) call `GetChannels(collID)` in
-  `setChannels()` when enqueued, so the physical channels are known before the
-  message is packed.
-- **Search/query/flush/import** call `GetVChannels(collID)` to fan work out
-  across the virtual channels.
+DML and import tasks use `GetVChannels(collID)` to route writes.
+
 - **Errors**: resolver errors (e.g. `metaCache.GetCollectionInfo` returning
   `ErrCollectionNotFound`) propagate to callers as-is, so Input-vs-System
   classification is decided at the data source, not rewritten here.
@@ -98,5 +91,3 @@ interface.
 - **MetaCache** (`internal/proxy/metacache/`): the production channel data
   source; `CollectionInfo` carries `VChannels`/`PChannels`. Its own cache and
   invalidation machinery is what keeps channel lookups fast and fresh.
-- **TaskScheduler** (`internal/proxy/task_scheduler.go`): consumes the pchans
-  resolved by tasks for DML timestamp statistics.

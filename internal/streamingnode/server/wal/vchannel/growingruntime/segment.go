@@ -158,7 +158,7 @@ func (s *growingSegment) loadPersisted(ctx context.Context, visible walview.Visi
 	if err := s.prepareEncodingCollectionLocked(); err != nil {
 		return err
 	}
-	csegment, err := segcore.CreateCSegment(&segcore.CreateCSegmentRequest{
+	csegment, err := segcore.CreateCSegmentWithContext(ctx, &segcore.CreateCSegmentRequest{
 		Collection:  s.collection,
 		SegmentID:   s.segmentID,
 		SegmentType: segcore.SegmentTypeGrowing,
@@ -359,15 +359,16 @@ func (s *growingSegment) markSealed(sealedAt qviews.DataVersion) {
 	s.hasSealedAtDataVersion = true
 }
 
-func (s *growingSegment) shouldReleaseAt(truncateTo qviews.DataVersion, appliedGrowingTimeTick uint64) bool {
-	if s == nil {
-		return false
-	}
+// releaseAt distinguishes segments waiting only for replay from segments
+// whose sealing version is still retained.
+func (s *growingSegment) releaseAt(truncateTo qviews.DataVersion, growing uint64) (ready, pending bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.hasSealedAtDataVersion &&
-		truncateTo.GTE(s.sealedAtDataVersion) &&
-		s.safeToReleaseForReplayLocked(appliedGrowingTimeTick)
+	if !s.hasSealedAtDataVersion || !truncateTo.GTE(s.sealedAtDataVersion) {
+		return false, false
+	}
+	ready = s.safeToReleaseForReplayLocked(growing)
+	return ready, !ready
 }
 
 func (s *growingSegment) shouldSkipFlushedReplayLocked(timetick uint64) bool {

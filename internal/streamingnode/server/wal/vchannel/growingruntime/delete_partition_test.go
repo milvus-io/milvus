@@ -130,7 +130,7 @@ func TestBootstrapRetriesTransformReads(t *testing.T) {
 	}))
 	require.Equal(t, int64(3), reads.Load())
 	require.Equal(t, 1, applied, "temporary read failures must not duplicate application")
-	require.Equal(t, uint64(100), r.appliedTransformTimeTick.Load())
+	require.Equal(t, uint64(100), r.AppliedTransformTimeTick())
 }
 
 func TestPartitionDeleteNoopInputs(t *testing.T) {

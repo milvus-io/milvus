@@ -19,24 +19,29 @@ package datacoord
 import (
 	"context"
 	"sort"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/cockroachdb/errors"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/datacoord/pkindex/manifest"
 	pkindexservice "github.com/milvus-io/milvus/internal/datacoord/pkindex/service"
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
+	"github.com/milvus-io/milvus/internal/kv/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/kv/streamingcoord"
 	"github.com/milvus-io/milvus/internal/pkindex"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/pkindexpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -76,21 +81,21 @@ func TestPKIndexMetaKVStore(t *testing.T) {
 
 	// a write under a predicate on a second key that it does not write: it
 	// fails when that key does not hold the value, and leaves that key as is
-	pchannelMeta := streamingcoord.BuildPChannelInfoPath("ch")
-	require.NoError(t, p.Save(ctx, map[string]string{pchannelMeta: "t1"}, predicates.KeyNotExist(pchannelMeta)))
-	assert.Error(t, p.Save(ctx, map[string]string{key: "d"}, predicates.ValueEqual(key, "c"), predicates.ValueEqual(pchannelMeta, "t2")))
+	topologyKey := streamingcoord.TopologyKey("ch")
+	require.NoError(t, p.Save(ctx, map[string]string{topologyKey: "t1"}, predicates.KeyNotExist(topologyKey)))
+	assert.Error(t, p.Save(ctx, map[string]string{key: "d"}, predicates.ValueEqual(key, "c"), predicates.ValueEqual(topologyKey, "t2")))
 	v, _, err = p.Load(ctx, key)
 	require.NoError(t, err)
 	assert.Equal(t, "c", v)
-	require.NoError(t, p.Save(ctx, map[string]string{key: "d"}, predicates.ValueEqual(key, "c"), predicates.ValueEqual(pchannelMeta, "t1")))
+	require.NoError(t, p.Save(ctx, map[string]string{key: "d"}, predicates.ValueEqual(key, "c"), predicates.ValueEqual(topologyKey, "t1")))
 	v, _, err = p.Load(ctx, key)
 	require.NoError(t, err)
 	assert.Equal(t, "d", v)
-	v, _, err = p.Load(ctx, pchannelMeta)
+	v, _, err = p.Load(ctx, topologyKey)
 	require.NoError(t, err)
 	assert.Equal(t, "t1", v)
 
-	values, founds, err = p.MultiLoad(ctx, []string{key, manifest.PointerKey(1, "missing_v0"), pchannelMeta})
+	values, founds, err = p.MultiLoad(ctx, []string{key, manifest.PointerKey(1, "missing_v0"), topologyKey})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"d", "", "t1"}, values)
 	assert.Equal(t, []bool{true, false, true}, founds)
@@ -99,7 +104,7 @@ func TestPKIndexMetaKVStore(t *testing.T) {
 	txnNum := paramtable.Get().MetaStoreCfg.MaxEtcdTxnNum.Key
 	paramtable.Get().Save(txnNum, "2")
 	defer paramtable.Get().Reset(txnNum)
-	values, founds, err = p.MultiLoad(ctx, []string{manifest.PointerKey(1, "missing_v0"), key, pchannelMeta, manifest.PointerKey(1, "missing_v1"), key})
+	values, founds, err = p.MultiLoad(ctx, []string{manifest.PointerKey(1, "missing_v0"), key, topologyKey, manifest.PointerKey(1, "missing_v1"), key})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"", "d", "t1", "", "d"}, values)
 	assert.Equal(t, []bool{false, true, true, false, true}, founds)
@@ -107,11 +112,58 @@ func TestPKIndexMetaKVStore(t *testing.T) {
 	keys, values, err := p.List(ctx, manifest.PointerPrefix)
 	require.NoError(t, err)
 	assert.Equal(t, []string{key}, keys)
-	assert.Equal(t, []string{"d"}, values, "the pchannel meta is not under the pointer prefix")
+	assert.Equal(t, []string{"d"}, values, "the pointer scan only returns manifest pointers")
 	collectionID, vchannel, ok := manifest.ParsePointerKey(keys[0])
 	assert.True(t, ok)
 	assert.Equal(t, int64(1), collectionID)
 	assert.Equal(t, "ch_v0", vchannel)
+}
+
+func TestPKIndexCommitFlushAcrossWriterReassignment(t *testing.T) {
+	ctx := context.Background()
+	client, err := clientv3.New(clientv3.Config{
+		Endpoints: Params.EtcdCfg.Endpoints.GetAsStrings(), DialTimeout: 5 * time.Second,
+	})
+	require.NoError(t, err)
+	defer client.Close()
+	kv := etcdkv.NewEtcdKV(client, "pkindex-reassignment-"+uuid.NewString()+"/meta")
+	defer func() { _ = kv.RemoveWithPrefix(ctx, "") }()
+
+	catalog := streamingcoord.NewReplicaTopologyCatalog(kv)
+	s := &Server{ctx: ctx, kv: kv, pkindexService: pkindexservice.New()}
+	s.initPKIndex(storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir())))
+	flush := func(term int64, tick uint64) *pkindexpb.CommitFlushResponse {
+		resp, err := s.pkindexService.CommitFlush(ctx, &pkindexpb.CommitFlushRequest{
+			CollectionId: 1, Vchannel: "ch_1v0", PchannelTerm: term, CheckpointTimeTick: tick,
+		})
+		require.NoError(t, err)
+		return resp
+	}
+
+	members := []*streamingpb.WALReplicaPlacement{{WalReplicaId: 1, NodeId: 10}, {WalReplicaId: 2, NodeId: 20}}
+	first := &streamingpb.WALReplicaTopology{Pchannel: "ch", Revision: 1, Members: members, WriterReplicaId: 1, WriterTerm: 7}
+	require.NoError(t, catalog.Save(ctx, nil, first))
+	resp := flush(7, 100)
+	require.NoError(t, merr.Error(resp.GetStatus()))
+	require.EqualValues(t, 1, resp.GetManifest().GetVersion())
+
+	next := &streamingpb.WALReplicaTopology{Pchannel: "ch", Revision: 2, Members: members, WriterReplicaId: 2, WriterTerm: 8}
+	require.NoError(t, catalog.Save(ctx, first, next))
+	require.ErrorIs(t, merr.Error(flush(7, 120).GetStatus()), merr.ErrChannelNotAvailable)
+	resp = flush(8, 110)
+	require.NoError(t, merr.Error(resp.GetStatus()))
+	require.EqualValues(t, 2, resp.GetManifest().GetVersion())
+	require.EqualValues(t, 8, resp.GetManifest().GetLastFlushTerm())
+
+	key := manifest.PointerKey(1, "ch_1v0")
+	beforeClose, err := kv.Load(ctx, key)
+	require.NoError(t, err)
+	closed := &streamingpb.WALReplicaTopology{Pchannel: "ch", Revision: 3, WriterTerm: 8}
+	require.NoError(t, catalog.Save(ctx, next, closed))
+	require.ErrorIs(t, merr.Error(flush(8, 130).GetStatus()), merr.ErrServiceInternal)
+	afterClose, err := kv.Load(ctx, key)
+	require.NoError(t, err)
+	require.Equal(t, beforeClose, afterClose)
 }
 
 func TestPKIndexChunkManagerStore(t *testing.T) {
@@ -171,6 +223,7 @@ func TestInitPKIndexInvalidGCConfig(t *testing.T) {
 	s := &Server{ctx: context.Background(), kv: kv, pkindexService: pkindexservice.New()}
 	s.initPKIndex(storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir())))
 	assert.Nil(t, s.pkindexGC)
+	require.NotNil(t, s.pkindexCompaction)
 
 	resp, err := s.pkindexService.GetRecoveryManifests(context.Background(), &pkindexpb.GetRecoveryManifestsRequest{
 		Targets: []*pkindexpb.ManifestTarget{{CollectionId: 1, Vchannel: "v"}},
@@ -200,4 +253,59 @@ func TestInitPKIndexGCDisabled(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.NotEqual(t, merr.Code(merr.ErrServiceNotReady), resp.GetStatus().GetCode())
+}
+
+// A flush committed through the service reaches the inspector, which proves
+// that initPKIndex made the inspector the observer of the manager.
+func TestInitPKIndexWiresCompaction(t *testing.T) {
+	ctx := context.Background()
+	const pchannel, vchannel = "by-dev-rootcoord-dml_0", "by-dev-rootcoord-dml_0_1v0"
+	topology, err := proto.Marshal(&streamingpb.WALReplicaTopology{
+		Pchannel:        pchannel,
+		Revision:        1,
+		Members:         []*streamingpb.WALReplicaPlacement{{WalReplicaId: 1, NodeId: 10}},
+		WriterReplicaId: 1,
+		WriterTerm:      1,
+	})
+	require.NoError(t, err)
+	var mu sync.Mutex
+	stored := map[string]string{streamingcoord.TopologyKey(pchannel): string(topology)}
+	metaKV := mocks.NewMetaKv(t)
+	metaKV.EXPECT().Load(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, key string) (string, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if v, ok := stored[key]; ok {
+			return v, nil
+		}
+		return "", merr.WrapErrIoKeyNotFound(key)
+	}).Maybe()
+	save := func(_ context.Context, saves map[string]string, _ []string, _ ...predicates.Predicate) error {
+		mu.Lock()
+		defer mu.Unlock()
+		for k, v := range saves {
+			stored[k] = v
+		}
+		return nil
+	}
+	// a flush writes the pointer on two predicates: the pointer and the pchannel meta
+	metaKV.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).RunAndReturn(save).Maybe()
+
+	s := &Server{ctx: ctx, kv: metaKV, pkindexService: pkindexservice.New()}
+	s.initPKIndex(storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir())))
+	require.NotNil(t, s.pkindexGC)
+	require.NotNil(t, s.pkindexCompaction)
+
+	assert.False(t, s.pkindexCompaction.Known(1, vchannel))
+	flush, err := s.pkindexService.CommitFlush(ctx, &pkindexpb.CommitFlushRequest{
+		CollectionId: 1, Vchannel: vchannel, PchannelTerm: 1, CheckpointTimeTick: 10,
+		AddSsts: []*pkindexpb.SSTRef{{Id: 1}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, merr.Error(flush.GetStatus()))
+
+	assert.True(t, s.pkindexCompaction.Known(1, vchannel))
+	// the inspector has launched no task yet
+	ids, err := s.pkindexCompaction.InFlightOutputs(ctx, 1, vchannel)
+	require.NoError(t, err)
+	assert.Zero(t, ids)
 }

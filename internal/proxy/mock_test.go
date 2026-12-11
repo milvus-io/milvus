@@ -28,11 +28,8 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/pkg/v3/common"
-	mqcommon "github.com/milvus-io/milvus/pkg/v3/mq/common"
-	"github.com/milvus-io/milvus/pkg/v3/mq/msgstream"
 	"github.com/milvus-io/milvus/pkg/v3/proto/rootcoordpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/testutils"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/uniquegenerator"
@@ -160,115 +157,6 @@ func (m *mockIDAllocatorInterface) Alloc(count uint32) (UniqueID, UniqueID, erro
 
 func newMockIDAllocatorInterface() allocator.Interface {
 	return &mockIDAllocatorInterface{}
-}
-
-type simpleMockMsgStream struct {
-	msgChan chan *msgstream.ConsumeMsgPack
-
-	msgCount    int
-	msgCountMtx sync.RWMutex
-}
-
-func (ms *simpleMockMsgStream) Close() {
-}
-
-func (ms *simpleMockMsgStream) Chan() <-chan *msgstream.ConsumeMsgPack {
-	if ms.getMsgCount() <= 0 {
-		ms.msgChan <- nil
-		return ms.msgChan
-	}
-
-	defer ms.decreaseMsgCount(1)
-
-	return ms.msgChan
-}
-
-func (ms *simpleMockMsgStream) GetUnmarshalDispatcher() msgstream.UnmarshalDispatcher {
-	return nil
-}
-
-func (ms *simpleMockMsgStream) AsProducer(ctx context.Context, channels []string) {
-}
-
-func (ms *simpleMockMsgStream) AsConsumer(ctx context.Context, channels []string, subName string, position mqcommon.SubscriptionInitialPosition) error {
-	return nil
-}
-
-func (ms *simpleMockMsgStream) SetRepackFunc(repackFunc msgstream.RepackFunc) {
-}
-
-func (ms *simpleMockMsgStream) getMsgCount() int {
-	ms.msgCountMtx.RLock()
-	defer ms.msgCountMtx.RUnlock()
-
-	return ms.msgCount
-}
-
-func (ms *simpleMockMsgStream) increaseMsgCount(delta int) {
-	ms.msgCountMtx.Lock()
-	defer ms.msgCountMtx.Unlock()
-
-	ms.msgCount += delta
-}
-
-func (ms *simpleMockMsgStream) decreaseMsgCount(delta int) {
-	ms.increaseMsgCount(-delta)
-}
-
-func (ms *simpleMockMsgStream) Produce(ctx context.Context, pack *msgstream.MsgPack) error {
-	defer ms.increaseMsgCount(1)
-
-	ms.msgChan <- msgstream.BuildConsumeMsgPack(pack)
-	return nil
-}
-
-func (ms *simpleMockMsgStream) Broadcast(ctx context.Context, pack *msgstream.MsgPack) (map[string][]msgstream.MessageID, error) {
-	return map[string][]msgstream.MessageID{}, nil
-}
-
-func (ms *simpleMockMsgStream) GetProduceChannels() []string {
-	return nil
-}
-
-func (ms *simpleMockMsgStream) Seek(ctx context.Context, msgPositions []*msgstream.MsgPosition, includeCurrentMsg bool) error {
-	return nil
-}
-
-func (ms *simpleMockMsgStream) GetLatestMsgID(channel string) (msgstream.MessageID, error) {
-	return nil, nil
-}
-
-func (ms *simpleMockMsgStream) CheckTopicValid(topic string) error {
-	return nil
-}
-
-func newSimpleMockMsgStream() *simpleMockMsgStream {
-	return &simpleMockMsgStream{
-		msgChan:  make(chan *msgstream.ConsumeMsgPack, 1024),
-		msgCount: 0,
-	}
-}
-
-type simpleMockMsgStreamFactory struct{}
-
-func (factory *simpleMockMsgStreamFactory) Init(param *paramtable.ComponentParam) error {
-	return nil
-}
-
-func (factory *simpleMockMsgStreamFactory) NewMsgStream(ctx context.Context) (msgstream.MsgStream, error) {
-	return newSimpleMockMsgStream(), nil
-}
-
-func (factory *simpleMockMsgStreamFactory) NewTtMsgStream(ctx context.Context) (msgstream.MsgStream, error) {
-	return newSimpleMockMsgStream(), nil
-}
-
-func (factory *simpleMockMsgStreamFactory) NewMsgStreamDisposer(ctx context.Context) func([]string, string) error {
-	return nil
-}
-
-func newSimpleMockMsgStreamFactory() *simpleMockMsgStreamFactory {
-	return &simpleMockMsgStreamFactory{}
 }
 
 func generateFieldData(dataType schemapb.DataType, fieldName string, numRows int) *schemapb.FieldData {

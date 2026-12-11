@@ -75,18 +75,33 @@ func TestConsumer(t *testing.T) {
 	assert.NoError(t, c.consumer.Error())
 }
 
-func TestRemoteConsumerWithPendingMsgPack(t *testing.T) {
+// pendingMessageHandler delivers its buffered message before accepting the next one.
+type pendingMessageHandler struct {
+	adaptor.ChanMessageHandler
+	pending message.ImmutableMessage
+}
+
+func (h *pendingMessageHandler) Handle(p message.HandleParam) message.HandleResult {
+	if h.pending == nil {
+		return h.ChanMessageHandler.Handle(p)
+	}
+	p.Message = h.pending
+	result := h.ChanMessageHandler.Handle(p)
+	if result.MessageHandled {
+		h.pending = nil
+		result.MessageHandled = false
+	}
+	return result
+}
+
+func TestRemoteConsumerWithPendingMessage(t *testing.T) {
 	for _, kind := range []string{"delete", "transaction"} {
 		t.Run(kind, func(t *testing.T) {
-			h := adaptor.NewMsgPackAdaptorHandler()
-			// Cancel the previous consumer while its pack has no reader.
-			oldCtx, cancel := context.WithCancel(t.Context())
-			cancel()
 			lastConfirmed := rmq.NewRmqID(1)
-			pending := message.CreateTestInsertMessage(t, 1, 1, 60, lastConfirmed).IntoImmutableMessage(rmq.NewRmqID(60))
-			result := h.Handle(message.HandleParam{Ctx: oldCtx, Message: pending})
-			require.True(t, result.MessageHandled)
-			require.ErrorIs(t, result.Error, context.Canceled)
+			h := &pendingMessageHandler{
+				ChanMessageHandler: make(adaptor.ChanMessageHandler),
+				pending:            message.CreateTestInsertMessage(t, 1, 1, 60, lastConfirmed).IntoImmutableMessage(rmq.NewRmqID(60)),
+			}
 
 			var frames []*streamingpb.ConsumeResponse
 			addFrame := func(tt uint64, msg message.MutableMessage) {
@@ -136,10 +151,8 @@ func TestRemoteConsumerWithPendingMsgPack(t *testing.T) {
 			c, err := CreateConsumer(ctx, opts, client)
 			require.NoError(t, err)
 			var ticks []uint64
-			for pack := range h.Chan() {
-				for _, msg := range pack.Msgs {
-					ticks = append(ticks, msg.GetTimestamp())
-				}
+			for msg := range h.ChanMessageHandler {
+				ticks = append(ticks, msg.TimeTick())
 			}
 			require.NoError(t, c.Error())
 			require.Equal(t, []uint64{60, 61, 68}, ticks)

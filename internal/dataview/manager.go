@@ -649,6 +649,7 @@ func (m *dataViewManager) OnCreateCollection(ctx context.Context, event CreateCo
 		shard.CompactedTransformStartAfterTimetick = event.TransformStarts[shard.Vchannel]
 	}
 	view.DataVersion = &viewpb.DataVersion{StreamingVersion: 1}
+	view.MinimumHandoffDataVersion = cloneDataVersion(view.DataVersion)
 	if err := m.persistLocked(ctx, state, view); err != nil {
 		return nil, err
 	}
@@ -667,7 +668,8 @@ func (m *dataViewManager) OnBootstrapCollection(ctx context.Context, event Boots
 
 	view := buildEmptyDataView(event.CollectionID, event.VChannels)
 	view.DataVersion = &viewpb.DataVersion{StreamingVersion: 1}
-	if err := addSegments(view, event.Segments); err != nil {
+	view.MinimumHandoffDataVersion = cloneDataVersion(view.DataVersion)
+	if err := addSegments(view, event.Segments, 0); err != nil {
 		return nil, err
 	}
 	bounds, err := m.captureFrontiers(ctx, event.CollectionID)
@@ -754,6 +756,7 @@ func (m *dataViewManager) recompute(ctx context.Context, collectionID int64, pro
 		m.publishDataViewLocked(state)
 	} else {
 		next.DataVersion = nextDataVersion(base, dataViewAdvanceCompact)
+		next.MinimumHandoffDataVersion = cloneDataVersion(next.DataVersion)
 		if err := m.persistLockedWithStats(ctx, state, next, buildSegmentStats(segments)); err != nil {
 			return nil, nil, err
 		}
@@ -845,6 +848,23 @@ func (m *dataViewManager) ReferencedSegments() map[int64]struct{} {
 		state.mu.Unlock()
 	}
 	return ids
+}
+
+// RetainsBefore also protects growing sources: they are absent from sealed
+// membership, but an older retained view can still query their persisted data.
+func (m *dataViewManager) RetainsBefore(collectionID int64, version *viewpb.DataVersion) bool {
+	state := m.getState(collectionID)
+	if state == nil {
+		return false
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	for _, entry := range state.versions {
+		if !entry.isTombstone && compareDataVersion(entry.view.GetDataVersion(), version) < 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *dataViewManager) GarbageCollect(ctx context.Context, collectionID int64, retainLatest int) error {
@@ -941,10 +961,11 @@ func (m *dataViewManager) collectionDataViewLocked(state *collectionState) *api.
 	view := entry.view
 
 	coll := &api.CollectionDataView{
-		SchemaVersion: view.GetSchemaVersion(),
-		CollectionID:  view.GetCollectionId(),
-		DataVersion:   qviews.FromProtoDataVersion(view.GetDataVersion()),
-		Shards:        make([]*api.ShardDataView, 0, len(view.GetShards())),
+		SchemaVersion:             view.GetSchemaVersion(),
+		CollectionID:              view.GetCollectionId(),
+		DataVersion:               qviews.FromProtoDataVersion(view.GetDataVersion()),
+		MinimumHandoffDataVersion: effectiveHandoffMinimumDataVersion(view),
+		Shards:                    make([]*api.ShardDataView, 0, len(view.GetShards())),
 	}
 	for _, shard := range view.GetShards() {
 		if shard == nil {
@@ -952,6 +973,7 @@ func (m *dataViewManager) collectionDataViewLocked(state *collectionState) *api.
 		}
 		nativeShard := &api.ShardDataView{
 			VChannel:                             shard.GetVchannel(),
+			RequiredStreamingVersion:             shard.GetRequiredStreamingVersion(),
 			GrowingTransformStartAfterTimetick:   shard.GetGrowingTransformStartAfterTimetick(),
 			CompactedTransformStartAfterTimetick: shard.GetCompactedTransformStartAfterTimetick(),
 			Partitions:                           make([]*api.PartitionDataView, 0, len(shard.GetPartitions())),
@@ -1088,7 +1110,8 @@ func (m *dataViewManager) PrepareFlush(ctx context.Context, event FlushDataViewE
 	if next == nil {
 		next = &viewpb.DataViewOfCollection{CollectionId: event.CollectionID}
 	}
-	if err := addSegments(next, event.Segments); err != nil {
+	version := nextDataVersion(base, dataViewAdvanceStreaming)
+	if err := addSegments(next, event.Segments, version.StreamingVersion); err != nil {
 		unlock()
 		return nil, nil, nil, err
 	}
@@ -1109,7 +1132,8 @@ func (m *dataViewManager) PrepareFlush(ctx context.Context, event FlushDataViewE
 		abort := func() { once.Do(unlock) }
 		return view, commit, abort, nil
 	}
-	next.DataVersion = nextDataVersion(base, dataViewAdvanceStreaming)
+	next.DataVersion = version
+	next.MinimumHandoffDataVersion = inheritHandoffMinimumDataVersion(base, version)
 
 	// The flushed snapshot is incremental: next carries the base version's
 	// segments plus the flushed ones, so its stats index must merge the base
@@ -1257,6 +1281,17 @@ func latestView(state *collectionState) *viewpb.DataViewOfCollection {
 	return state.latest.view
 }
 
+func effectiveHandoffMinimumDataVersion(view *viewpb.DataViewOfCollection) qviews.DataVersion {
+	return qviews.EffectiveHandoffMinimum(qviews.FromProtoDataVersion(view.GetDataVersion()), qviews.FromProtoDataVersion(view.GetMinimumHandoffDataVersion()))
+}
+
+func inheritHandoffMinimumDataVersion(base *viewpb.DataViewOfCollection, next *viewpb.DataVersion) *viewpb.DataVersion {
+	if base == nil || qviews.FromProtoDataVersion(base.GetDataVersion()) == (qviews.DataVersion{}) {
+		return cloneDataVersion(next)
+	}
+	return effectiveHandoffMinimumDataVersion(base).IntoProto()
+}
+
 func nextDataVersion(base *viewpb.DataViewOfCollection, advance dataViewAdvance) *viewpb.DataVersion {
 	if base == nil || base.GetDataVersion() == nil || base.GetDataVersion().GetStreamingVersion() == 0 {
 		return &viewpb.DataVersion{StreamingVersion: 1}
@@ -1271,7 +1306,7 @@ func nextDataVersion(base *viewpb.DataViewOfCollection, advance dataViewAdvance)
 	}
 }
 
-func addSegments(view *viewpb.DataViewOfCollection, segments []LoadableSegment) error {
+func addSegments(view *viewpb.DataViewOfCollection, segments []LoadableSegment, firstSealVersion int64) error {
 	slots := dataViewSegmentSlots(view)
 	for _, segment := range segments {
 		if segment.SegmentID == 0 || segment.VChannel == "" || segment.ManifestVersion < 0 {
@@ -1283,7 +1318,8 @@ func addSegments(view *viewpb.DataViewOfCollection, segments []LoadableSegment) 
 			)
 		}
 		location := segmentLocation{vchannel: segment.VChannel, partitionID: segment.PartitionID}
-		partition := findOrCreatePartition(findOrCreateShard(view, segment.VChannel), segment.PartitionID)
+		shard := findOrCreateShard(view, segment.VChannel)
+		partition := findOrCreatePartition(shard, segment.PartitionID)
 		partition.PartitionStatsVersion = max(partition.PartitionStatsVersion, segment.PartitionStatsVersion)
 		if known, ok := slots[segment.SegmentID]; ok {
 			if known.location != location {
@@ -1323,6 +1359,7 @@ func addSegments(view *viewpb.DataViewOfCollection, segments []LoadableSegment) 
 			}
 			continue
 		}
+		shard.RequiredStreamingVersion = max(shard.RequiredStreamingVersion, firstSealVersion)
 		partition.SegmentIds = append(partition.SegmentIds, segment.SegmentID)
 		partition.SegmentManifestVersions = append(partition.SegmentManifestVersions, segment.ManifestVersion)
 		partition.SegmentTransformStartAfterTimeticks = append(partition.SegmentTransformStartAfterTimeticks, segment.TransformStartAfterTimetick)
@@ -1391,7 +1428,7 @@ func rebuildSegments(view *viewpb.DataViewOfCollection, segments []LoadableSegme
 			)
 		}
 	}
-	return addSegments(view, segments)
+	return addSegments(view, segments, 0)
 }
 
 func validatePersistedSegmentManifestVersions(view *viewpb.DataViewOfCollection) error {
@@ -1560,7 +1597,7 @@ func canonicalizePartitionSegments(partition *viewpb.DataViewOfPartition) {
 }
 
 // dataViewMembershipEqual reports whether two snapshots are equal ignoring
-// their DataVersion. Every stored snapshot is canonical, so the common case
+// their DataVersion and derived handoff bound. Every stored snapshot is canonical, so the common case
 // compares the snapshots as they are instead of canonical deep clones.
 func dataViewMembershipEqual(left, right *viewpb.DataViewOfCollection) bool {
 	if !isCanonicalDataView(left) || !isCanonicalDataView(right) {
@@ -1600,7 +1637,7 @@ func isCanonicalDataView(view *viewpb.DataViewOfCollection) bool {
 }
 
 // withoutDataVersion returns a read-only copy of view without its
-// DataVersion; the copy shares the shards of view.
+// DataVersion and derived handoff bound; the copy shares the shards of view.
 func withoutDataVersion(view *viewpb.DataViewOfCollection) *viewpb.DataViewOfCollection {
 	if view == nil {
 		return nil

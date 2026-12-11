@@ -171,6 +171,8 @@ minio:
   # The maximum number of objects requested per batch in minio ListObjects rpc, 
   # 0 means using oss client by default, decrease these configuration if ListObjects timeout
   listObjectsMaxKeys: 0
+  azure:
+    forceFlatNamespace: false # Azure only. Treat storage accounts as flat namespace accounts (Hierarchical Namespace disabled) without checking, so Milvus uses only the Blob endpoint and never calls the DFS endpoint (<account>.dfs.core.windows.net). It applies to every Azure account Milvus accesses, including external tables. Enable it when the DFS endpoint is not reachable, for example with a private endpoint only for blob. Do not enable it for storage accounts with Hierarchical Namespace. Requires restart.
   multipartCopyThreshold: 1073741824 # Object size threshold in bytes for switching from a single CopyObject request to multipart copy. Objects at or above the threshold use multipart copy (minimum 10 MiB). Default is 1 GiB (1073741824 bytes). Must be a positive integer; invalid values fall back to the default. Single CopyObject requests remain capped at 5 GiB regardless of this threshold. Changes apply to subsequent copies, not copies already in progress. Does not apply to GCP or Azure.
 
 # Milvus supports four message queues (MQ): rocksmq (based on RocksDB), Pulsar, Kafka, and Woodpecker.
@@ -343,9 +345,8 @@ pulsar:
   # By default, Pulsar can transmit at most 2MB of data in a single message. The StreamingNode WAL layer splits larger payloads into multiple records that fit this limit.
   # Values below 256 KiB are clamped to 256 KiB. The Pulsar broker/proxy limit must be no smaller than this effective value; otherwise Pulsar can still reject records that Milvus considers valid. Invalid or out-of-range values fall back to the default 2 MiB limit.
   maxMessageSize: 2097152
-  # The framing headroom reserved out of the active WAL backend's message-size limit (pulsar.maxMessageSize, kafka.producer.message.max.bytes, or woodpecker.maxMessageSize) for non-property envelope overhead outside the plaintext body. Unit: Byte.
-  # This reserve covers broker message framing, cipher expansion, and chunk markers. The remaining record budget (active limit minus this value) is statically split into a fixed properties budget (up to 256 KiB, halved for primary replicable DML to reserve CDC headroom, doubled for Pulsar batch metadata repetition) and a static chunk payload size.
-  # Must be a 32-bit integer of at least 1024 bytes and leave at least 16384 bytes under the active WAL backend's message-size limit; do not set it close to the active limit because variable-size properties (such as multi-partition DML or flush segment-ID headers) must fit inside that remaining budget. Invalid or out-of-range values fall back to the default reserve size.
+  # Headroom in bytes for WAL properties, chunk markers, and broker metadata under the active WAL backend's message-size limit. The remaining bytes hold a physical chunk of the framed body and header.
+  # The minimum reserve is 8192 bytes. At least 16384 bytes must remain for the chunk payload. Invalid values use the normalized fallback.
   messageReserveSize: 65536
   # Pulsar can be provisioned for specific tenants with appropriate capacity allocated to the tenant.
   # To share a Pulsar instance among multiple Milvus instances, you can change this to an Pulsar tenant rather than the default one for each Milvus instance before you start them. However, if you do not want Pulsar multi-tenancy, you are advised to change msgChannel.chanNamePrefix.cluster to the different value.
@@ -486,6 +487,9 @@ proxy:
   enableAutoLoad: false # whether to automatically load an unloaded collection before DQL requests and before writes that read existing rows
   ddlConcurrency: 16 # The concurrent execution number of DDL at proxy.
   dclConcurrency: 16 # The concurrent execution number of DCL at proxy.
+  executeDQL:
+    maxTaskNum: 64 # The maximum number of concurrent workers and waiting batches in the ExecuteDQL scheduler queue.
+    maxConcurrencyPerTask: 16 # Maximum number of active Search items per ExecuteDQL batch, capped by proxy.executeDQL.maxTaskNum. Values below 1 use 1.
   replicaSelectionPolicy: latency_weighted # Replica selection policy: round_robin, look_aside, refined_look_aside, or latency_weighted. Live changes apply to new shard requests. QueryView uses its existing round-robin router unless latency_weighted is selected.
   latencyWeighted:
     decay: 10s # Time constant of the exponential decay for replica latency samples and failure penalties.
@@ -726,6 +730,17 @@ queryNode:
       subDim: 4 # interim index sub dim, recommend to (subDim % vector dim == 0)
       refineRatio: 4.5 # interim index parameters, should set to be >= 1.0
       indexBuildRatio: 0.1 # the ratio of building interim index rows count with max row count of a flush segment, should set to be < 1.0
+      # build the first growing interim index in a background pool instead of on the insert path.
+      # Hot-updatable; a change only affects growing segments created afterwards.
+      # Set true to enable the asynchronous build; false keeps the legacy synchronous build.
+      asyncGrowingBuild: false
+      # maximum estimated time in milliseconds allowed for the final locked catch-up of an async growing interim index.
+      # Hot-updatable; a change only affects growing segments created afterwards.
+      asyncGrowingFinalizeBudgetMs: 20
+      # maximum total time in milliseconds for async growing interim-index catch-up after the first build.
+      # When the deadline expires before the final gap fits the finalize budget, the unpublished index is discarded and the segment permanently falls back to raw search.
+      # Hot-updatable; a change only affects growing segments created afterwards.
+      asyncGrowingCatchupDeadlineMs: 30000
       refineQuantType: NONE # Data representation of SCANN_DVR index, options: 'NONE', 'FLOAT16', 'BFLOAT16' and 'UINT8'
       refineWithQuant: true # whether to use refineQuantType to refine for faster but loss a little precision
       denseVectorIndexType: IVF_FLAT_CC # Dense vector intermin index type
@@ -806,22 +821,19 @@ queryNode:
     maxDiskUsagePercentageForMmapAlloc: 50 # disk percentage used in mmap chunk manager
   indexOffsetCacheEnabled: false # enable index offset cache for some scalar indexes, now is just for bitmap index, enable this param can improve performance for retrieving raw data from index
   scheduler:
-    unsolvedQueueSize: 1024
+    unsolvedQueueSize: 1024 # Maximum pending legacy requests or concurrent Phase 2 QueryView RPCs per worker. Nonpositive disables the limit.
     # The share of the time a read task has left when it is queued that it may wait in the queue.
-    # A task that would wait longer is refused as too many requests, so that the Proxy can turn to another replica.
+    # A task that would wait longer is refused as too many requests when it is queued, so that the Proxy can turn to another replica.
+    # Once let in, a task runs even if it waits past this limit; it is dropped only after waiting four times the limit.
     # Without another eligible replica, the refusal reaches the caller. Tasks labeled DeleteQueryLabel are exempt from this wait limit; queue capacity and deadlines still apply.
     # 0 disables the limit: a task waits until it is executed or its deadline passes.
     maxQueueWaitRatio: 0.15
-    maxQueueWait: 1s # The longest a read task may wait in the queue when maxQueueWaitRatio is positive, whatever its deadline, and what a task without a deadline may wait. It supports duration strings such as 500ms and 1s.
-    # maxReadConcurrentRatio is the concurrency ratio of read task (search task and query task).
-    # Max read concurrency would be the value of hardware.GetCPUNum * maxReadConcurrentRatio.
-    # It defaults to 2.0, which means max read concurrency would be the value of hardware.GetCPUNum * 2.
-    # Max read concurrency must greater than or equal to 1, and less than or equal to hardware.GetCPUNum * 100.
-    # (0, 100]
-    maxReadConcurrentRatio: 1
+    maxQueueWait: 1s # The longest a read task may wait in the queue when maxQueueWaitRatio is positive, whatever its deadline, and what a task without a deadline may wait. It supports duration strings such as 500ms and 1s. A bare number is interpreted as milliseconds.
+    maxReadConcurrentRatio: 1 # Deprecated as a separate QueryView concurrency limit. This ratio still sets the legacy read concurrency used to size the search execution pools.
     cpuRatio: 10 # ratio used to estimate read task cpu usage.
     maxTimestampLag: 86400
     scheduleReadPolicy:
+      # Legacy policy. QueryView on QueryNode and StreamingNode dispatches ready work in handle admission order.
       # fifo: A FIFO queue support the schedule.
       # user-task-polling:
       # 	The user's tasks will be polled one by one and scheduled.
@@ -832,6 +844,7 @@ queryNode:
       name: fifo
       taskQueueExpire: 60 # Control how long (many seconds) that queue retains since queue is empty
       taskDeadlineAdvance: 50ms # Advance duration for cleaning queued query node read tasks before their context deadline. It supports duration strings such as 50ms and 1s. A bare number is interpreted as milliseconds for compatibility.
+      taskCleanupInterval: 1ms # Minimum interval between two scans for expired queued query node read tasks when the queue is full. It supports duration strings such as 1ms and 500us. A bare number is interpreted as milliseconds for compatibility. Set 0 to scan on every incoming request.
       enableCrossUserGrouping: false # Enable Cross user grouping when using user-task-polling policy. (Disable it if user's task can not merge each other)
       maxPendingTaskPerUser: 1024 # Max pending task per user in scheduler
   grouping:
@@ -1041,6 +1054,9 @@ dataCoord:
       interval: 60 # Interval in seconds between manifest index backfill scans while work remains. Empty scans stop the timer; new catalog-backed finished index records wake the inspector.
       batchSize: 1000 # Target number of SegmentIndex catalog records migrated per scan. Whole segments are selected, so the last segment may exceed this budget; the pending gauge counts the full backlog.
       concurrency: 16 # Number of segments whose manifest index backfill may run in parallel. Each segment batches its indexes into one commit unless the etcd transaction operation limit requires splitting.
+    multiScalarIndex:
+      enable: auto # Whether one scalar field may carry several indexes. auto: enable once all registered online components reach 3.1.0 and the stability window elapses; false: disable outright; true: force enable and bypass the software-version gate (a QueryNode without multi-scalar load support asserts while loading a segment whose load config carries two indexes on one field).
+      maxNumPerField: 10 # Maximum number of scalar indexes allowed on a single scalar field or on a single JSON path.
   enableGarbageCollection: true # Switch value to control if to enable garbage collection to clear the discarded data in MinIO or S3 service.
   gc:
     interval: 3600 # The interval at which data coord performs garbage collection, unit: second.
@@ -1058,6 +1074,15 @@ dataCoord:
       grace: 86400 # Garbage collection keeps an unreferenced primary key index file for at least this time after its last modification, unit: second. The minimum is 600 (10 minutes); a lower value disables the garbage collection of primary key index files.
       manifestRetainVersions: 8 # The number of the newest primary key index manifest versions that garbage collection keeps for each vchannel.
       manifestRetainDuration: 3600 # Garbage collection keeps every primary key index manifest version written within this time, unit: second.
+    compaction:
+      l0Trigger: 4 # Number of flushed (L0) tables of a vchannel that triggers their merge into a run.
+      minMergeRuns: 4 # Minimum number of consecutive runs of similar size that merge into one run.
+      sizeRatio: 4 # Runs merge together only when the largest is at most this many times the smallest.
+      spaceAmpRatio: 1 # All tables merge into one run when the bytes outside the oldest run reach this many times the oldest run.
+      maxInputBytes: 8589934592 # Maximum input bytes of one compaction of a flushed-table merge or a size-tiered merge, unit: byte.
+      maxInputTables: 64 # Maximum number of flushed tables in one compaction.
+      maxConcurrent: 16 # Maximum number of compaction tasks in flight across all vchannels.
+      targetFileSize: 134217728 # An output table is closed when its entries reach this many bytes, unit: byte. Positive values below 1 MiB are raised to 1 MiB.
   snapshot:
     pendingTimeout: 60 # Timeout in minutes for pending snapshots before GC cleanup
     maxCompactionProtectionSeconds: 604800 # Maximum allowed compaction protection duration in seconds (default 604800 = 7 days)
@@ -1071,7 +1096,8 @@ dataCoord:
   taskRetryBackoffMaxInterval: 60 # Maximum backoff in seconds between re-dispatches of a task that keeps failing on workers.
   brokerTimeout: 5000 # 5000ms, dataCoord broker rpc timeout
   segmentChange:
-    enabled: false # Experimental opt-in for staged segment membership publication. Do not enable in production until L0 and clustering fairness is implemented: continuous Flush-to-Sort groups can starve L0 delete and clustering compaction. Existing groups finish after disabling this switch. Flush keeps its synchronous version handshake; content-only updates retain their existing protocol.
+    enabled: false # Stage segment membership changes until outputs are ready for queries. Leave disabled in production until L0 and clustering compaction have bounded admission. Existing groups finish after this switch is disabled.
+    checkInterval: 1 # Retry interval in seconds for pending segment change publication. Notifications drive immediate checks; dataCoord.taskCheckInterval controls full reconciliation and cleanup. Requires restart.
     stagingTimeout: 3600 # The maximum duration in seconds that eligible compaction segment change groups may wait for readiness before aborting. Import, clustering, copy and external refresh use their producer lifecycle instead.
     maxMembersPerGroup: 512 # The maximum number of output segments one segment change group may carry before oversized task outputs are split into sequentially published subgroups.
   autoBalance: true # Enable auto balance
@@ -1123,6 +1149,7 @@ dataCoord:
   slot:
     clusteringCompactionUsage: 65535 # slot usage of clustering compaction task, setting it to 65536 means it takes up a whole worker.
     mixCompactionUsage: 4 # slot usage of mix compaction task.
+    pkindexCompactionUsage: 4 # The slot usage of a primary key index compaction task.
     l0DeleteCompactionUsage: 8 # slot usage of l0 compaction task.
     bumpSchemaVersionCompactionUsage: 1 # slot usage of schema bump compaction task.
     indexTaskSlotUsage: 64 # Deprecated: unused. Vector task slots are estimated from input, build workspace and output memory.
@@ -1141,6 +1168,11 @@ dataCoord:
     clientMaxRecvSize: 536870912 # The maximum size of each RPC request that the clients on dataCoord can receive, unit: byte
 
 dataNode:
+  pkindex:
+    compaction:
+      terminalTaskTTL: 600 # A finished or failed compaction task that no coordinator queried for this time is deleted, unit: second.
+      parallelism: 4 # Maximum number of compaction tasks that run at once on one node.
+      diskMargin: 1073741824 # A task is accepted only when the free local disk covers twice its input bytes plus this margin, unit: byte.
   dataSync:
     flowGraph:
       maxQueueLength: 16 # Maximum length of task queue in flowgraph
@@ -1376,7 +1408,6 @@ common:
         enabled: true # enable split by average size policy in storage v2
         threshold: 1024 # split by average size policy threshold(in bytes) in storage v2
     useLoonFFI: true
-    enableGrowingSourceFlush: false # enable flushing growing segment payload from QueryNode growing source through StorageV3 manifest path
     iops:
       # Initial ObjectStore request rate used by the Lance AIMD limiter for External Table reads.
       # The value must be greater than 0. Values above a positive maxRate are reduced to maxRate.
@@ -1522,7 +1553,7 @@ common:
       dataNode: sync # File resource mode for data node, options: [sync, ref, close]. Default is sync.
       proxy: close # File resource mode for proxy, options: [sync, close]. Default is close.
     allowedPath:  # New file resources must use this complete object-key prefix (remote storage) or absolute directory (local storage). Existing registrations are not rechecked. Empty uses the object-storage root plus /file_resource for remote storage, or localStorage.path/file_resource for local storage. Local request paths may be relative to this directory. Restart required.
-    maxFileSize: 64m # Maximum bytes accepted by a new AddFileResource registration, including actual reads. Existing registrations are not rechecked; must be positive.
+    maxFileSize: 256m # Maximum bytes accepted per new file resource, checked against both the reported size and actual reads. Set to 0 for unlimited size.
     downloadTimeout: 5m # Timeout for reading a single file resource during registration or download. It accepts duration strings such as 30s or 5m.
     cacheTtl: 15m # Idle lease for on-demand analyzer resource files after their last consumer releases them. Accepts duration strings such as 30s or 15m; 0s disables retention. Takes effect on restart.
   groupBy:
@@ -1787,6 +1818,11 @@ streamingNode:
 
 # Any configuration related to query views.
 queryView:
+  handoffPolicy:
+    type: linear # New query plan handoff policy: linear or immediate. Unknown values use immediate. Linear shifts traffic between Up Views with the same schema and greatest LoadInfoVersion when the source DataVersion meets the target's minimum_handoff_data_version. Legacy targets require the same DataVersion.
+    linear:
+      duration: 30s # Linear handoff window from local Ready-to-Up. Sampled at transition; non-positive durations use immediate handoff for that transition.
+      initialRatio: 0.1 # Initial fraction of new plans routed to the target View, in [0,1). Sampled at transition; out-of-range values use immediate handoff for that transition.
   idfOracle:
     lazyLoadSealedStats: false # Whether QueryView IDF runtimes defer sealed BM25 resource discovery and stats materialization until the first BM25 search.
     sealedStatsLoadConcurrencyRatio: 4 # Maximum process-wide concurrency for loading sealed BM25 stats, expressed as a ratio of CPU cores.
@@ -1837,6 +1873,7 @@ streaming:
     # The timeout of wal balancer operation, 30m by default.
     # If the operation exceeds this timeout, it will be canceled.
     operationTimeout: 30m
+    nodeLostGracePeriod: 5s # Minimum wait before a successor activates its WAL writer after losing the previous writer's session without a confirmed seal. Recovery can run during the wait. Set to 0 to disable.
     balancePolicy:
       name: vchannelFair # The multiplier of balance task trigger backoff, 2 by default
       # Whether to allow rebalance, true by default.
@@ -1987,7 +2024,7 @@ function:
     maxRegexBytes: 10485760 # Regex engine compiled-program size budget in bytes. Invalid or non-positive values fall back to 10485760. Changes apply to newly prepared operators.
     maxDFACacheBytes: 8388608 # Regex engine DFA cache budget in bytes; not an aggregate process memory limit. Invalid or non-positive values fall back to 8388608. Changes apply to newly prepared operators.
     batchSize: 128 # Candidate text rows per Grep read batch, independent of the matching limit. Invalid or non-positive configuration falls back to 128. Changes apply to newly prepared operators.
-    maxScanRows: 0 # Soft threshold for text rows scanned by Grep per segment. 0 disables it; invalid or negative configuration falls back to 0. Checked between batches, so scans may exceed the threshold. NGRAM-rejected rows and NULLs do not count; Probe scans do. Candidate offsets remain complete. Stopping with unread candidates may produce incomplete results. Changes apply to newly prepared Grep operators.
+    maxScanRows: 0 # Soft threshold for text rows scanned by Grep per segment. 0 disables it; invalid or negative configuration falls back to 0. Checked between matching groups, which may be smaller than a read batch when the remaining match quota is small. A group may exceed the threshold. NGRAM-rejected rows and NULLs do not count; Probe scans do. Candidate offsets remain complete. Stopping with unread candidates may produce incomplete results. Changes apply to newly prepared Grep operators.
   model:
     requestTimeout: 30s # Global timeout for external model requests, e.g. 30s. Function param timeout_ms overrides it.
   textEmbedding:

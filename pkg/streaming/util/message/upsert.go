@@ -186,7 +186,7 @@ func validateUpsert(header *UpsertMessageHeader, body *UpsertMessageBody, primar
 		}
 	}
 	if cas := body.GetPartialUpdateCas(); cas != nil {
-		if err := validatePartialUpdateCAS(cas); err != nil {
+		if err := ValidatePartialUpdateCAS(cas); err != nil {
 			return nil, err
 		}
 	}
@@ -230,13 +230,4 @@ func UpsertPrimaryKeyColumn(primary *schemapb.FieldSchema, keys *schemapb.IDs) *
 		column.Field = &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_StringData{StringData: keys.GetStrId()}}}
 	}
 	return column
-}
-
-// ValidateUpsertSchema rejects collections whose namespace routing cannot use
-// the Upsert protocol. This check also applies to replicated appends.
-func ValidateUpsertSchema(schema *schemapb.CollectionSchema) error {
-	if schema.GetEnableNamespace() {
-		return merr.WrapErrParameterInvalidMsg("Upsert WAL does not support namespace collections")
-	}
-	return nil
 }

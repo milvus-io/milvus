@@ -41,60 +41,50 @@ final publication of every L1 created before its materialization boundary.
 For successful consumers the callback marks the task ready and nonblockingly
 wakes the dispatcher; it performs no Coordinator I/O. If any consumer poisoned
 the message, the callback releases the Owner to free payload memory and records
-a poisoned task. That task cannot Ack and retains its ResourceKey ordering claim.
+a poisoned task. Its lane and any installed flush fence remain blocked until replay.
 
-## 3. ResourceKey Ordering
+## 3. WAL observation order
 
-Two tasks conflict when they share the same `(Domain, Key)` and at least one
-side is exclusive. A task is schedulable when:
+Each business VChannel and the CChannel has a FIFO lane. A task may start after
+its exclusive callback fires and every earlier task in its lane finishes.
+Different lanes can make progress concurrently. A PChannel-level message such
+as FlushAll waits for all earlier tasks on the PChannel, including ordinary
+control copies. All later lanes wait for that PChannel-level ACK.
 
-```text
-exclusive callback fired
-AND message is not poisoned
-AND task is not in flight
-AND no earlier unfinished task conflicts
-```
+This order applies to every ACK mode. Rename can change collection resource
+keys while keeping the same VChannel. Even an empty local ManualFlush behind a
+DropCollection on that VChannel waits for the Drop's consuming ACK. Coordinator
+resource keys still govern broadcast admission and callback scheduling.
 
-Conflicting tasks preserve WAL observation order. Independent tasks may Ack
-concurrently. A local ManualFlush overtaken by DropCollection is an empty
-best-effort operation and uses the same ResourceKey ordering. It adds no VChannel
-dependency on Drop completion when a replicated rename makes their name keys
-differ. An unfinished Drop still blocks the global recovery checkpoint through
-its own retained handle.
+## 4. ACK execution and retry
 
-## 4. Ack And Retry
+Preparing a frozen snapshot queues ready ACKs through bounded replay. Activation
+wakes the dispatcher after the writer installs its persistence admission gate.
+Discarding the staged snapshot leaves those messages for replay.
 
-On success, BroadcastAck releases the Owner and unblocks later conflicting
-tasks. On failure, it keeps the Owner and ResourceKey claim, waits for retry,
-and does not block unrelated tasks.
+The dispatcher starts each ready RPC in its own goroutine. An in-flight
+attempt and its retries occupy the same lane without using a NodeScheduler
+data worker. A stalled shard therefore leaves capacity for the local work and
+independent control ACKs on which its coordinator operation may depend.
 
-The transitional legacy import commit RPC has no additional timeout; it remains
-cancelable by the scheduler and module shutdown. It can occupy its worker for
-longer than 100ms. After it succeeds, broadcastAckTask supplies a fresh 100ms
-context budget to Broadcast.Ack. The client forwards that context unchanged,
-makes one call and does not retry internally; timeout policy belongs to the task.
-Failure returns NodeScheduler's ErrDelay; the shared
-scheduler retains the same submission and applies its exponential backoff.
-The task stays in flight across delayed retries, so the dispatcher cannot submit
-a duplicate and later conflicting broadcasts cannot overtake it. Delayed retries
-hold no worker. Module shutdown cancels an active attempt; scoped scheduler
-shutdown also cancels queued and delayed work without releasing unfinished Owners.
+Before sending a legacy business-channel CommitImport ACK, the lane runs
+`ackLegacyCommitImport` to publish the channel's original commit timestamp
+through HandleCommitVchannel. This compatibility step shares the lane's retry
+and shutdown context. Coordinator-owned imports and CChannel copies skip it.
+Its presence depends on the historical CommitImport header, independently of
+ACK mode. See [Import commit ownership](#8-import-commit-ownership).
 
-ACK tasks use priority 20. The shared scheduler reserves capacity by cumulative
-priority bands: priorities -20 through -10 at most 50%, all negative priorities
-at most 75%, and nonnegative priorities without an extra limit. Ordinary data
-work uses -5; recovery-tail pressure promotes affected data work to 5. QueryView
-build/ready uses the immutable View priority (default 0), with shared build tasks
-using the maximum pending dependency priority, and release uses 5. See the [scheduler contract](../../../../pkg/util/nodescheduler/README.md)
-for rounding, non-preemption and fairness.
+Each attempt enters writer persistence admission before either RPC. Every RPC
+error retries while the attempt context is live. Drain closes admission to new
+attempts and waits for admitted work. If the grace period cancels the attempt,
+even a late successful response leaves the fence and owner for replay.
 
-The 100ms budget bounds the client-side attempt. The Coordinator currently
-detaches client cancellation after acquiring the broadcaster, so a timed-out
-server-side ACK may still complete. ACK processing and business callbacks must
-retain their existing idempotent replay semantics.
-
-Coordinator Ack is idempotent. A crash before global checkpoint publication may
-replay and repeat it.
+Before leaving admission, a successful consuming ACK releases the local BARRIER
+fence, releases the message owner and wakes later tasks. Business copies release their own
+VChannel fence, PChannel-level copies release their PChannel fence, and ordinary
+control copies have no flush fence. Cancellation leaves unfinished work for
+replay. An ACK can repeat after a lost response or a crash before checkpoint
+publication. See [Broadcast ACK ordering modes](broadcast_ack_mode.md).
 
 ## 5. Recovery Tail Interaction
 
@@ -114,7 +104,7 @@ The message is replayed from the last published global checkpoint.
 1. `Accept` consumes the Owner exactly once.
 2. A successful broadcast releases its Owner after Coordinator Ack; poisoned release never acknowledges success.
 3. The readiness callback is one-shot and nonblocking.
-4. Earlier conflicting tasks retain their ResourceKey claims through retry.
+4. Earlier unfinished tasks retain their lane and any flush fence through retry.
 5. BroadcastAck has no component `checkpoint_time_tick`.
 6. BroadcastAck does not wait for checkpoint catalog publication.
 

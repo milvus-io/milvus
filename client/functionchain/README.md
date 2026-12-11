@@ -94,8 +94,13 @@ For filter-only grep, use a QueryScan chain without output columns:
 Exported columns require a named QueryScan chain and unique non-empty names;
 `_original_idx` is reserved. Query accepts at most one non-empty QueryScan chain.
 Grep arguments are forwarded unchanged. Matching line numbers are one-based;
-line offsets and half-open match spans use UTF-8 bytes. Query limit/offset paginate
-matching documents. Current server restrictions include Query aggregation (`count(*)`),
+absolute offsets are measured in bytes from the start of the original field, and
+match spans are half-open byte ranges within the line. Query limit/offset paginate
+matching documents. In Details mode, invalid UTF-8 in a retained match or context
+line fails the query with `DataFormatBroken`. Invalid bytes in other lines do not
+trigger this error. Count (`-c`) and existence (`-l`) search without validating
+field content for UTF-8.
+Current server restrictions include Query aggregation (`count(*)`),
 order-by and query iterators.
 
 **Server compatibility:** `Grep` and QueryScan chains passed directly to `Query`

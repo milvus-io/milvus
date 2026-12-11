@@ -57,7 +57,7 @@ func getVarFieldLength(fieldSchema *schemapb.FieldSchema, policy getVariableFiel
 	}
 
 	switch fieldSchema.DataType {
-	case schemapb.DataType_VarChar:
+	case schemapb.DataType_VarChar, schemapb.DataType_Blob:
 		maxLengthPerRowValue, ok := paramsMap[common.MaxLengthKey]
 		if !ok {
 			return 0, merr.WrapErrParameterMissingMsg("the max_length was not specified, field type is %s", fieldSchema.DataType.String())
@@ -114,22 +114,6 @@ func ValidateTextRequiresStorageV3(schema *schemapb.CollectionSchema, storageV3E
 	return nil
 }
 
-// AllowGrowingSourceFlush returns whether insert payload for the schema may try
-// flushing from QueryNode growing source when available.
-func AllowGrowingSourceFlush(schema *schemapb.CollectionSchema, storageV3Enabled bool, enableGrowingSourceFlush bool) bool {
-	if !storageV3Enabled {
-		return false
-	}
-	return enableGrowingSourceFlush
-}
-
-// UseGrowingSourceFlush is kept for compatibility. Prefer
-// AllowGrowingSourceFlush for new code to avoid implying the source choice is
-// mandatory.
-func UseGrowingSourceFlush(schema *schemapb.CollectionSchema, storageV3Enabled bool, enableGrowingSourceFlush bool) bool {
-	return AllowGrowingSourceFlush(schema, storageV3Enabled, enableGrowingSourceFlush)
-}
-
 // EstimateSizePerRecord returns the estimate size of a record in a collection
 func EstimateSizePerRecord(schema *schemapb.CollectionSchema) (int, error) {
 	return estimateSizeBy(schema, customPolicy)
@@ -156,7 +140,7 @@ func estimateSizeBy(schema *schemapb.CollectionSchema, policy getVariableFieldLe
 			res += 4
 		case schemapb.DataType_Int64, schemapb.DataType_Double, schemapb.DataType_Timestamptz:
 			res += 8
-		case schemapb.DataType_VarChar, schemapb.DataType_Text, schemapb.DataType_Array, schemapb.DataType_JSON, schemapb.DataType_Geometry:
+		case schemapb.DataType_VarChar, schemapb.DataType_Text, schemapb.DataType_Blob, schemapb.DataType_Array, schemapb.DataType_JSON, schemapb.DataType_Geometry:
 			maxLengthPerRow, err := getVarFieldLength(fs, policy)
 			if err != nil {
 				return 0, err
@@ -580,6 +564,20 @@ func (helper *SchemaHelper) GetStructArrayFieldFromName(fieldName string) *schem
 	return nil
 }
 
+// HasStructArrayField also recognizes older schemas with only flattened children.
+func (helper *SchemaHelper) HasStructArrayField(name string) bool {
+	if helper.GetStructArrayFieldFromName(name) != nil {
+		return true
+	}
+	prefix := name + "["
+	for _, field := range helper.schema.GetFields() {
+		if strings.HasPrefix(field.GetName(), prefix) && strings.HasSuffix(field.GetName(), "]") {
+			return true
+		}
+	}
+	return false
+}
+
 func (helper *SchemaHelper) IsFieldTextMatchEnabled(fieldId int64) bool {
 	field, err := helper.GetFieldFromID(fieldId)
 	if err != nil {
@@ -773,6 +771,19 @@ func IsTimestamptzType(dataType schemapb.DataType) bool {
 	return dataType == schemapb.DataType_Timestamptz
 }
 
+func IsBlobType(dataType schemapb.DataType) bool {
+	return dataType == schemapb.DataType_Blob
+}
+
+func HasBlobField(schema *schemapb.CollectionSchema) bool {
+	for _, field := range schema.GetFields() {
+		if IsBlobType(field.GetDataType()) {
+			return true
+		}
+	}
+	return false
+}
+
 func IsArrayType(dataType schemapb.DataType) bool {
 	return dataType == schemapb.DataType_Array
 }
@@ -829,7 +840,7 @@ func IsArrayContainStringElementType(dataType schemapb.DataType, elementType sch
 }
 
 func IsVariableDataType(dataType schemapb.DataType) bool {
-	return IsStringType(dataType) || IsArrayType(dataType) || IsJSONType(dataType) || IsVectorArrayType(dataType) || IsGeometryType(dataType)
+	return IsStringType(dataType) || IsArrayType(dataType) || IsJSONType(dataType) || IsVectorArrayType(dataType) || IsGeometryType(dataType) || IsBlobType(dataType)
 }
 
 func IsPrimitiveType(dataType schemapb.DataType) bool {

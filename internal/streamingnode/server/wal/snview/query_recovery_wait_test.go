@@ -147,8 +147,10 @@ func TestSNHandler_RecoveryWaitExits(t *testing.T) {
 func TestSNHandler_RecoveryWaitPinsRequestedVersion(t *testing.T) {
 	old := newFullSNViewWithState(1, viewpb.QueryViewState_QueryViewStateUp, 101)
 	newer := newFullSNViewWithState(2, viewpb.QueryViewState_QueryViewStateUp, 102)
+	persisted := newer.IntoProto()
+	persisted.Meta.MinimumHandoffDataVersion = old.Version().DataVersion.IntoProto()
 	mgr := newMockResourceManager()
-	h := recoverSNQueryViewHandler(context.Background(), testPChannel, newMockCatalog(), mgr, []*viewpb.QueryViewOfShard{old.IntoProto(), newer.IntoProto()})
+	h := recoverSNQueryViewHandler(context.Background(), testPChannel, newMockCatalog(), mgr, []*viewpb.QueryViewOfShard{old.IntoProto(), persisted})
 	oldRecovery, _ := mgr.getAcquired(old.QueryViewKey())
 	newRecovery, _ := mgr.getAcquired(newer.QueryViewKey())
 	oldRecovery.OnReady()
@@ -209,10 +211,10 @@ func TestSNHandler_RecoveryWaitDoesNotMissStateChanges(t *testing.T) {
 		mgr := newMockResourceManager()
 		h := recoverSNQueryViewHandler(context.Background(), testPChannel, newMockCatalog(), mgr, []*viewpb.QueryViewOfShard{view.IntoProto()})
 		recovery, _ := mgr.getAcquired(view.QueryViewKey())
-		var original func(*snShardView, context.Context, *int32) (*QueryViewLease, <-chan struct{}, error)
+		var original func(*snShardView, context.Context, *int32, bool) (*QueryViewLease, <-chan struct{}, error)
 		attempts := 0
-		mockey.Mock((*snShardView).tryAcquireUpViewForSchema).Origin(&original).To(func(s *snShardView, ctx context.Context, schema *int32) (*QueryViewLease, <-chan struct{}, error) {
-			lease, changed, err := original(s, ctx, schema)
+		mockey.Mock((*snShardView).tryAcquireUpViewForSchema).Origin(&original).To(func(s *snShardView, ctx context.Context, schema *int32, bypassHandoff bool) (*QueryViewLease, <-chan struct{}, error) {
+			lease, changed, err := original(s, ctx, schema, bypassHandoff)
 			attempts++
 			if attempts == 1 {
 				// Recovery completes after the scan released the shard lock but

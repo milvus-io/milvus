@@ -485,27 +485,23 @@ fn invalid_limits_and_missing_patterns_are_rejected() {
 }
 
 #[test]
-fn invalid_later_text_fails_batch_before_matching_and_session_recovers() {
-    let mut session = Session::new(&plan(&["a"], MatchOptions::default()));
-    // Enough metadata, but no space for matching payload. Validate all inputs first.
-    let limits = (size_of::<BatchResult>() + 2 * size_of::<TextResult>()) as u64;
-    let error = session
-        .execute_accounted(&[b"a", &[0xff]], limits, ResultOverhead::default())
-        .unwrap_err();
+fn details_validate_only_retained_lines_and_preserve_batch_errors() {
+    let mut session = Session::new(&plan(&["hit"], MatchOptions::default()));
+    let run = |s: &mut Session, inputs: &[&[u8]]| {
+        s.execute_accounted(inputs, execution_limits(), ResultOverhead::default())
+    };
+    let ok = run(&mut session, &[b"\xff", b"hit\nmiss\xff"]).unwrap();
+    assert!(!ok.texts[0].matched);
+    assert_eq!(ok.texts[1].lines[0].content.as_ref(), "hit\n");
     assert!(matches!(
-        error,
-        Error::InvalidUtf8 {
+        run(&mut session, &[b"hit", b"hit\xff"]),
+        Err(Error::InvalidUtf8 {
             kind: InputKind::Text,
             index: 1,
             ..
-        }
+        })
     ));
-    assert!(!session
-        .execute_accounted(&[b"a"], execution_limits(), ResultOverhead::default())
-        .unwrap()
-        .texts[0]
-        .lines
-        .is_empty());
+    assert!(run(&mut session, &[b"hit"]).is_ok());
 }
 
 #[test]
@@ -791,14 +787,14 @@ fn max_count_does_not_bypass_validation_or_cancellation() {
         };
         assert!(Plan::compile(&[b"["], options, compile_limits()).is_err());
         let mut session = Session::new(&plan(&["error"], options));
-        assert!(matches!(
-            session.execute_accounted(
-                &[b"error\n\xff"],
+        let result = session
+            .execute_accounted(
+                &[b"error\nerror\xff"],
                 execution_limits(),
-                ResultOverhead::default()
-            ),
-            Err(Error::InvalidUtf8 { .. })
-        ));
+                ResultOverhead::default(),
+            )
+            .unwrap();
+        assert_eq!(result.texts[0].lines.len(), max_count.unwrap() as usize);
         session.cancellation_token().cancel();
         assert!(matches!(
             session.execute_accounted(&[b"error"], execution_limits(), ResultOverhead::default()),
@@ -916,13 +912,18 @@ fn context_budget_validation_and_session_reuse() {
             1 + usize::from(before_context > 0) + usize::from(after_context > 0)
         );
         assert!(result.texts[1].lines.is_empty());
-        assert!(matches!(
-            session.execute_accounted(&[b"hit\n\xff"], execution_limits(), overhead),
-            Err(Error::InvalidUtf8 {
-                kind: InputKind::Text,
-                ..
-            })
-        ));
+        let result = session.execute_accounted(&[b"hit\n\xff"], execution_limits(), overhead);
+        if after_context > 0 {
+            assert!(matches!(
+                result,
+                Err(Error::InvalidUtf8 {
+                    kind: InputKind::Text,
+                    ..
+                })
+            ));
+        } else {
+            assert!(result.is_ok());
+        }
         session.cancellation_token().cancel();
         assert!(matches!(
             session.execute_accounted(&[text.as_bytes()], execution_limits(), overhead),
@@ -1047,10 +1048,18 @@ fn summaries_avoid_detail_budgets_but_preserve_failures() {
             .unwrap();
         assert!(got.texts[0].matched && got.texts[0].lines.is_empty());
         assert_eq!(got.texts[0].count, 1);
-        assert!(matches!(
-            session.execute_accounted(&[b"hit\n\xff"], 1024, ResultOverhead::default()),
-            Err(Error::InvalidUtf8 { .. })
-        ));
+        let binary = session
+            .execute_accounted(&[b"hit\xff\nhit"], 1024, ResultOverhead::default())
+            .unwrap();
+        assert!(binary.texts[0].matched && binary.texts[0].lines.is_empty());
+        assert_eq!(
+            binary.texts[0].count,
+            if mode == crate::ResultMode::Count {
+                2
+            } else {
+                1
+            }
+        );
         assert!(matches!(
             session.execute_accounted(&[b"hit"], 1, ResultOverhead::default()),
             Err(Error::ResourceLimit(LimitKind::ResultBytes))

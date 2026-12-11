@@ -58,6 +58,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/interceptor"
@@ -392,7 +393,7 @@ func convertIDsToSchemapbIDs(ids []json.RawMessage, pkField *schemapb.FieldSchem
 func printFields(fields []*schemapb.FieldSchema) []gin.H {
 	res := make([]gin.H, 0, len(fields))
 	for _, field := range fields {
-		if field.Name == common.MetaFieldName || field.Name == common.NamespaceFieldName {
+		if field.Name == common.MetaFieldName {
 			continue
 		}
 		fieldDetail := printFieldDetail(field, true)
@@ -404,7 +405,7 @@ func printFields(fields []*schemapb.FieldSchema) []gin.H {
 func printFieldsV2(fields []*schemapb.FieldSchema) []gin.H {
 	res := make([]gin.H, 0, len(fields))
 	for _, field := range fields {
-		if field.Name == common.MetaFieldName || field.Name == common.NamespaceFieldName {
+		if field.Name == common.MetaFieldName {
 			continue
 		}
 		fieldDetail := printFieldDetail(field, false)
@@ -4095,14 +4096,14 @@ func genDynamicFields(fields []string, list []*schemapb.FieldData) []string {
 	return dynamicFields
 }
 
-func fieldDataRowCount(fieldData *schemapb.FieldData) (int64, error) {
+func fieldDataRowCount(fieldData *schemapb.FieldData, fallbackRows int64) (int64, error) {
 	if validData := typeutil.GetFieldDataValidData(fieldData); len(validData) > 0 {
 		return int64(len(validData)), nil
 	}
-	return fieldDataValueCount(fieldData)
+	return fieldDataValueCount(fieldData, fallbackRows)
 }
 
-func fieldDataValueCount(fieldData *schemapb.FieldData) (int64, error) {
+func fieldDataValueCount(fieldData *schemapb.FieldData, fallbackRows int64) (int64, error) {
 	switch fieldData.GetType() {
 	case schemapb.DataType_Bool:
 		return int64(len(fieldData.GetScalars().GetBoolData().GetData())), nil
@@ -4184,6 +4185,11 @@ func fieldDataValueCount(fieldData *schemapb.FieldData) (int64, error) {
 			return 0, merr.WrapErrServiceInternalMsg("unsupported struct sub-field type %s for field %s", subs[0].GetType(), fieldData.GetFieldName())
 		}
 	default:
+		// The row renderer emits an empty string for an unknown type. Such
+		// a field can follow a known row count, but cannot establish one.
+		if fallbackRows > 0 {
+			return fallbackRows, nil
+		}
 		return 0, asSafeMessage(merr.WrapErrParameterInvalidMsg("the type(%v) of field(%v) is not supported, use other sdk please", fieldData.GetType(), fieldData.GetFieldName()))
 	}
 }
@@ -4229,7 +4235,7 @@ func newFieldDataRowAccessor(fieldData *schemapb.FieldData) (*fieldDataRowAccess
 		return accessor, nil
 	}
 
-	valueCount, err := fieldDataValueCount(fieldData)
+	valueCount, err := fieldDataValueCount(fieldData, int64(len(accessor.validData)))
 	if err != nil {
 		return nil, err
 	}
@@ -4481,7 +4487,7 @@ func buildQueryRespWithEncoding(rowsNum int64, needFields []string, fieldDataLis
 	if rowsNum == int64(0) { // always
 		if columnNum > 0 {
 			var err error
-			rowsNum, err = fieldDataRowCount(fieldDataList[0])
+			rowsNum, err = fieldDataRowCount(fieldDataList[0], 0)
 			if err != nil {
 				return nil, wrapOutputFieldErr(fieldDataList[0].GetFieldName(), err)
 			}
@@ -4510,6 +4516,13 @@ func buildQueryRespWithEncoding(rowsNum int64, needFields []string, fieldDataLis
 	fieldDataAccessors := make([]*fieldDataRowAccessor, 0, columnNum)
 	structArrayAccessors := make([]*structArrayRowAccessor, columnNum)
 	for idx, fieldData := range fieldDataList {
+		count, err := fieldDataRowCount(fieldData, rowsNum)
+		if err != nil {
+			return nil, wrapOutputFieldErr(fieldData.GetFieldName(), err)
+		}
+		if count < rowsNum {
+			return nil, wrapOutputFieldErr(fieldData.GetFieldName(), merr.WrapErrServiceInternalMsg("expected at least %d rows, got %d", rowsNum, count))
+		}
 		accessor, err := newFieldDataRowAccessor(fieldData)
 		if err != nil {
 			return nil, wrapOutputFieldErr(fieldData.GetFieldName(), err)
@@ -4523,6 +4536,13 @@ func buildQueryRespWithEncoding(rowsNum int64, needFields []string, fieldDataLis
 			structArrayAccessors[idx] = structAccessor
 			structAccessor.vectorEncoding = vectorEncoding
 			structAccessor.vectorEncodingBuffer = vectorEncodingBuffer
+		}
+	}
+	// Check primary-key count after column shapes so malformed field payloads
+	// still report the offending output field name.
+	if ids.GetIdField() != nil {
+		if count := typeutil.GetSizeOfIDs(ids); int64(count) < rowsNum {
+			return nil, merr.WrapErrServiceInternalMsg("expected at least %d primary keys, got %d", rowsNum, count)
 		}
 	}
 	queryResp := make([]map[string]interface{}, 0, rowsNum)
@@ -5054,6 +5074,10 @@ func CheckLimiter(ctx context.Context, req interface{}, pxy types.ProxyComponent
 		mlog.Warn(ctx, "failed to get request info when check limiter", mlog.Err(err))
 		return nil, nil
 	}
+	return checkQuota(ctx, req, pxy, dbID, collectionIDToPartIDs, rt, n)
+}
+
+func checkQuota(ctx context.Context, req any, pxy types.ProxyComponent, dbID int64, collectionIDToPartIDs map[int64][]int64, rt internalpb.RateType, n int) (any, error) {
 	if n == 0 {
 		return nil, nil
 	}

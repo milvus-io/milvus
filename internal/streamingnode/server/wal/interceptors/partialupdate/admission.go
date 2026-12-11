@@ -223,32 +223,38 @@ func (s *partialUpdateState) validateCommit(msg message.MutableMessage, txnID me
 	if msg.ReplicateHeader() != nil {
 		return txnState, nil
 	}
-	if txnState.meta.GetObservedPchannelTerm() != s.channel.Term {
-		return nil, status.NewPartialUpdateRetryable(
+	if err := s.validateLocalCAS(msg, txnState.collectionID, txnState.pks, txnState.meta); err != nil {
+		return nil, err
+	}
+	return txnState, nil
+}
+
+// validateLocalCAS runs under the complete write set's exclusive row locks,
+// after TimeTick allocation and shard admission, for both commit forms.
+func (s *partialUpdateState) validateLocalCAS(msg message.MutableMessage, collectionID int64, pks primarykey.Keys, meta *messagespb.PartialUpdateCAS) error {
+	if meta.GetObservedPchannelTerm() != s.channel.Term {
+		return status.NewPartialUpdateRetryable(
 			"partial update observed term %d, current term %d",
-			txnState.meta.GetObservedPchannelTerm(),
+			meta.GetObservedPchannelTerm(),
 			s.channel.Term,
 		)
 	}
 	if s.historyStartTs == 0 {
-		return nil, status.NewUnrecoverableError("partial update WAL history start timestamp is unavailable")
+		return status.NewUnrecoverableError("partial update WAL history start timestamp is unavailable")
 	}
-	if txnState.meta.GetReadTs() < s.historyStartTs {
-		return nil, status.NewPartialUpdateRetryable(
+	if meta.GetReadTs() < s.historyStartTs {
+		return status.NewPartialUpdateRetryable(
 			"partial update read ts %d is older than WAL history start ts %d, vchannel: %s",
-			txnState.meta.GetReadTs(), s.historyStartTs, msg.VChannel(),
+			meta.GetReadTs(), s.historyStartTs, msg.VChannel(),
 		)
 	}
-	if err := s.incompleteTxnFences.Verify(msg.VChannel(), txnState.meta.GetReadTs()); err != nil {
-		return nil, err
+	if err := s.incompleteTxnFences.Verify(msg.VChannel(), meta.GetReadTs()); err != nil {
+		return err
 	}
-	if err := s.pkVersions.VerifyTyped(msg.VChannel(), txnState.pks, txnState.meta.GetReadTs(), msg.TimeTick()); err != nil {
-		return nil, err
+	if err := s.pkVersions.VerifyTyped(msg.VChannel(), pks, meta.GetReadTs(), msg.TimeTick()); err != nil {
+		return err
 	}
-	if err := s.fences.Verify(msg.VChannel(), txnState.collectionID, txnState.meta.GetReadTs()); err != nil {
-		return nil, err
-	}
-	return txnState, nil
+	return s.fences.Verify(msg.VChannel(), collectionID, meta.GetReadTs())
 }
 
 func (s *partialUpdateState) publishCommit(msg message.MutableMessage, txnState *pendingTxn) {

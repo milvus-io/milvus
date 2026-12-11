@@ -3,8 +3,10 @@ package qnview
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -39,6 +41,67 @@ func TestSegmentResourcePreparationPriorityAndEligibility(t *testing.T) {
 		f.runNext()
 		require.True(t, other.reported)
 		require.False(t, delayed.reported)
+	})
+}
+
+func TestSegmentResourceCatchupPublishesReadyWithFullScheduler(t *testing.T) {
+	runResourceSchedulingTest(t, "catch-up publishes Ready while preparation waits for capacity", func(t *testing.T, f *resourceSchedulingFixture) {
+		binding := f.r.bindings[0]
+		binding.view.req.Meta.Control = &viewpb.QueryViewControl{PreparationPriority: 12}
+		reported := make(chan struct{})
+		binding.view.req.OnReady = func(map[int64][]int64) { close(reported) }
+		f.caughtUp = false
+		f.wake()
+		f.runNext()
+		require.Len(t, f.r.reads, 1)
+		require.Zero(t, f.r.pendingPriorityLocked(), "catch-up is still pending")
+		require.False(t, binding.reported)
+		ordinary := f.addBinding(2)
+		f.caughtUp = true
+
+		scheduler := nodescheduler.New(2)
+		defer scheduler.Close()
+		occupy := func(priority int32) chan struct{} {
+			started, release := make(chan struct{}), make(chan struct{})
+			scheduler.Submit(schedulerTaskFunc(func(ctx context.Context) error {
+				close(started)
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
+				return nil
+			}), nodescheduler.WithPriority(priority))
+			<-started
+			return release
+		}
+		releaseOrdinary, releaseHigh := occupy(0), occupy(12)
+		mockey.Mock((*fakeTransformLogBuffer).RegisterSegment).Return(instantTransformRegistration{}, nil).Build()
+
+		f.r.manager.mu.Lock()
+		f.r.manager.scheduler = scheduler
+		f.r.manager.buffer = &fakeTransformLogBuffer{}
+		base := f.r.reads[0].base
+		base.ctx, base.catchupRunning = f.r.ctx, true
+		f.r.operations.Add(1)
+		f.r.wakeLocked()
+		load := f.r.taskHandle
+		f.r.manager.mu.Unlock()
+		f.r.catchup(base)
+		synctest.Wait()
+		require.True(t, binding.reported)
+		select {
+		case <-reported:
+		default:
+			t.Fatal("Ready did not reach the View while all scheduler slots were occupied")
+		}
+		require.Equal(t, 1, f.prepares, "ordinary preparation must wait for scheduler capacity")
+		require.False(t, ordinary.reported)
+
+		close(releaseHigh)
+		require.NoError(t, load.Wait(t.Context()))
+		require.True(t, ordinary.reported)
+		require.Equal(t, 2, f.prepares)
+		close(releaseOrdinary)
 	})
 }
 

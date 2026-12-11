@@ -193,8 +193,8 @@ parameter:
 -h: help
 
 environment:
-TANTIVY_ANALYZER_REMOTE_TLS: ON/OFF (default: ON). Set OFF for FIPS builds that must not link rustls/ring
-  (disables Lindera online dictionary download and gRPC tokenizer TLS).
+TANTIVY_ANALYZER_REMOTE_TLS: ON/OFF (default: ON). Enable Lindera downloads and gRPC tokenizer TLS.
+MILVUS_FIPS_ENABLED: ON disables all remote gRPC tokenizers and runtime dictionary downloads.
 
 usage:
 ./core_build.sh -p \${INSTALL_PREFIX} -t \${BUILD_TYPE} -s \${CUDA_ARCH} -f \${TANTIVY_FEATURES} [-x \${INDEX_ENGINE}] [-G \${WITH_GPU}] [-u] [-l] [-c] [-z] [-m] [-e] [-h] [-b] [-o] [-R \${WITH_CRT}]
@@ -315,6 +315,7 @@ ${CMAKE_EXTRA_ARGS} \
 -DCPU_ARCH=${CPU_ARCH} \
 -DWITH_SVS:STRING=${USE_SVS} \
 -DINDEX_ENGINE=${INDEX_ENGINE} \
+-DMILVUS_FIPS_ENABLED=${MILVUS_FIPS_ENABLED:-OFF} \
 -DTANTIVY_FEATURES_LIST=${TANTIVY_FEATURES} \
 -DTANTIVY_ANALYZER_REMOTE_TLS=${TANTIVY_ANALYZER_REMOTE_TLS} \
 -DENABLE_AZURE_FS=${ENABLE_AZURE_FS} \

@@ -17,7 +17,6 @@
 package compaction
 
 import (
-	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 )
 
@@ -29,14 +28,8 @@ func CanMergeSort(plan *datapb.CompactionPlan, params Params) bool {
 	if !params.UseMergeSort {
 		return false
 	}
-	// Inputs must match this plan's order, not just have either sorted flag.
-	namespaceSorted := common.UsesNamespacePartitionKey(plan.GetSchema())
 	for _, segment := range plan.GetSegmentBinlogs() {
-		sortedByMergeKey := segment.GetIsSorted()
-		if namespaceSorted {
-			sortedByMergeKey = segment.GetIsSortedByNamespace()
-		}
-		if !sortedByMergeKey {
+		if !segment.GetIsSorted() {
 			return false
 		}
 	}

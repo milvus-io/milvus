@@ -40,7 +40,7 @@ func Test_newChannels(t *testing.T) {
 	})
 }
 
-func Test_channelsMgrImpl_GetChannels(t *testing.T) {
+func Test_channelsMgrImpl_GetVChannels(t *testing.T) {
 	t.Run("delegates to resolver", func(t *testing.T) {
 		called := atomic.Int32{}
 		m := &channelsMgrImpl{
@@ -50,11 +50,11 @@ func Test_channelsMgrImpl_GetChannels(t *testing.T) {
 				return ChannelInfo{VChans: []string{"111", "222"}, PChans: []string{"p111", "p222"}}, nil
 			},
 		}
-		got, err := m.GetChannels(100)
+		got, err := m.GetVChannels(100)
 		assert.NoError(t, err)
-		assert.ElementsMatch(t, []string{"p111", "p222"}, got)
+		assert.ElementsMatch(t, []string{"111", "222"}, got)
 		// no internal cache: every call hits the resolver.
-		_, err = m.GetChannels(100)
+		_, err = m.GetVChannels(100)
 		assert.NoError(t, err)
 		assert.Equal(t, int32(2), called.Load())
 	})
@@ -66,7 +66,7 @@ func Test_channelsMgrImpl_GetChannels(t *testing.T) {
 				return ChannelInfo{}, expErr
 			},
 		}
-		_, err := m.GetChannels(100)
+		_, err := m.GetVChannels(100)
 		assert.ErrorIs(t, err, expErr)
 	})
 
@@ -76,32 +76,8 @@ func Test_channelsMgrImpl_GetChannels(t *testing.T) {
 				return ChannelInfo{VChans: []string{"111", "222"}, PChans: []string{"p111"}}, nil
 			},
 		}
-		_, err := m.GetChannels(100)
-		assert.Error(t, err)
-	})
-}
-
-func Test_channelsMgrImpl_GetVChannels(t *testing.T) {
-	t.Run("delegates to resolver", func(t *testing.T) {
-		m := &channelsMgrImpl{
-			getChannelsFunc: func(collectionID typeutil.UniqueID) (ChannelInfo, error) {
-				return ChannelInfo{VChans: []string{"111", "222"}, PChans: []string{"p111", "p222"}}, nil
-			},
-		}
-		got, err := m.GetVChannels(100)
-		assert.NoError(t, err)
-		assert.ElementsMatch(t, []string{"111", "222"}, got)
-	})
-
-	t.Run("propagate resolver error", func(t *testing.T) {
-		expErr := errors.New("mock")
-		m := &channelsMgrImpl{
-			getChannelsFunc: func(collectionID typeutil.UniqueID) (ChannelInfo, error) {
-				return ChannelInfo{}, expErr
-			},
-		}
 		_, err := m.GetVChannels(100)
-		assert.ErrorIs(t, err, expErr)
+		assert.Error(t, err)
 	})
 }
 

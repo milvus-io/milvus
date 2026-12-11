@@ -650,117 +650,6 @@ func (suite *SegmentSuite) TestSealedExplicitPKCandidateLifecycle() {
 	suite.False(bfs.IsResourceCharged())
 }
 
-func (suite *SegmentSuite) TestFlushData() {
-	ctx := context.Background()
-
-	// Test 1: FlushData on growing segment should work
-	config := &FlushConfig{
-		SegmentBasePath:   suite.rootPath + "/segment",
-		PartitionBasePath: suite.rootPath + "/partition",
-		CollectionID:      suite.collectionID,
-		PartitionID:       suite.partitionID,
-		Schema:            suite.collection.Schema(),
-	}
-
-	rowNum := suite.growing.RowNum()
-	suite.Greater(rowNum, int64(0), "growing segment should have data")
-
-	// flush all data
-	result, err := suite.growing.FlushData(ctx, 0, rowNum, config)
-	// note: this test may fail if C++ milvus-storage is not properly initialized
-	// in that case, the error is expected
-	if err != nil {
-		suite.T().Logf("FlushData failed (expected if milvus-storage not initialized): %v", err)
-	} else {
-		suite.NotNil(result)
-		suite.NotEmpty(result.ManifestPath)
-		suite.Equal(rowNum, result.NumRows)
-	}
-}
-
-func (suite *SegmentSuite) TestFlushDataSealedSegmentFails() {
-	ctx := context.Background()
-
-	config := &FlushConfig{
-		SegmentBasePath:   suite.rootPath + "/segment",
-		PartitionBasePath: suite.rootPath + "/partition",
-		CollectionID:      suite.collectionID,
-		PartitionID:       suite.partitionID,
-		Schema:            suite.collection.Schema(),
-	}
-
-	// sealed segment should fail
-	_, err := suite.sealed.FlushData(ctx, 0, 10, config)
-	suite.Error(err)
-	suite.Contains(err.Error(), "only supported for growing segments")
-}
-
-func (suite *SegmentSuite) TestFlushDataInvalidOffsets() {
-	ctx := context.Background()
-
-	config := &FlushConfig{
-		SegmentBasePath:   suite.rootPath + "/segment",
-		PartitionBasePath: suite.rootPath + "/partition",
-		CollectionID:      suite.collectionID,
-		PartitionID:       suite.partitionID,
-		Schema:            suite.collection.Schema(),
-	}
-
-	// Test negative start offset
-	_, err := suite.growing.FlushData(ctx, -1, 10, config)
-	suite.Error(err)
-	suite.Contains(err.Error(), "invalid offsets")
-
-	// Test end < start
-	_, err = suite.growing.FlushData(ctx, 50, 10, config)
-	suite.Error(err)
-	suite.Contains(err.Error(), "invalid offsets")
-}
-
-func (suite *SegmentSuite) TestFlushDataEmptyRange() {
-	ctx := context.Background()
-
-	config := &FlushConfig{
-		SegmentBasePath:   suite.rootPath + "/segment",
-		PartitionBasePath: suite.rootPath + "/partition",
-		CollectionID:      suite.collectionID,
-		PartitionID:       suite.partitionID,
-		Schema:            suite.collection.Schema(),
-	}
-
-	// empty range (start == end) should return nil, nil
-	result, err := suite.growing.FlushData(ctx, 10, 10, config)
-	suite.NoError(err)
-	suite.Nil(result)
-}
-
-func (suite *SegmentSuite) TestFlushDataPartialRange() {
-	ctx := context.Background()
-
-	config := &FlushConfig{
-		SegmentBasePath:   suite.rootPath + "/segment_partial",
-		PartitionBasePath: suite.rootPath + "/partition_partial",
-		CollectionID:      suite.collectionID,
-		PartitionID:       suite.partitionID,
-		Schema:            suite.collection.Schema(),
-	}
-
-	rowNum := suite.growing.RowNum()
-	suite.Greater(rowNum, int64(20), "growing segment should have enough data")
-
-	// flush partial range
-	start := int64(10)
-	end := int64(20)
-	result, err := suite.growing.FlushData(ctx, start, end, config)
-	// note: this test may fail if C++ milvus-storage is not properly initialized
-	if err != nil {
-		suite.T().Logf("FlushData failed (expected if milvus-storage not initialized): %v", err)
-	} else {
-		suite.NotNil(result)
-		suite.Equal(end-start, result.NumRows)
-	}
-}
-
 func TestSegment(t *testing.T) {
 	suite.Run(t, new(SegmentSuite))
 }
@@ -849,6 +738,27 @@ func TestBaseSegment_GetMinMaxPkWithStats(t *testing.T) {
 	assert.NotNil(t, minPk)
 	maxPk := bs.GetMaxPk()
 	assert.NotNil(t, maxPk)
+}
+
+func TestBaseSegment_GetMinMaxPkWithHistoricalStats(t *testing.T) {
+	bs := newTestBaseSegment(100, 10)
+	bfs := pkoracle.NewBloomFilterSet(bs.ID(), bs.Partition(), SegmentTypeSealed)
+	bs.SetPKCandidate(bfs)
+	assert.Nil(t, bs.GetMinPk())
+	assert.Nil(t, bs.GetMaxPk())
+
+	minPk := storage.NewVarCharPrimaryKey("")
+	maxPk := storage.NewVarCharPrimaryKey("bob")
+	bfs.AddHistoricalStats(&storage.PkStatistics{MinPK: minPk, MaxPK: maxPk})
+	require.NotNil(t, bs.GetMinPk())
+	assert.Equal(t, minPk, *bs.GetMinPk())
+	require.NotNil(t, bs.GetMaxPk())
+	assert.Equal(t, maxPk, *bs.GetMaxPk())
+
+	bfs.AddHistoricalStats(&storage.PkStatistics{MinPK: storage.NewVarCharPrimaryKey("m")})
+	require.NotNil(t, bs.GetMinPk())
+	assert.Equal(t, minPk, *bs.GetMinPk())
+	assert.Nil(t, bs.GetMaxPk())
 }
 
 // TestBaseSegment_PkCandidateNil tests pkCandidate wrapper methods when candidate is nil.

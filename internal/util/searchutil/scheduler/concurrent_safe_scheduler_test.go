@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
@@ -286,6 +287,85 @@ func (s *SchedulerSuite) TestHandleAddTaskRequestCleansTasksNearDeadlineBeforeQu
 	s.Equal(int64(1), scheduler.GetWaitingTaskTotal())
 }
 
+// fillSchedulerWithExpiredTask pushes an already expired task and a live task into the scheduler,
+// so the queue is full under limit 2 and one slot can be freed by cleanup.
+func (s *SchedulerSuite) fillSchedulerWithExpiredTask(scheduler *scheduler, now time.Time) (Task, context.CancelFunc) {
+	expiredCtx, cancel := context.WithDeadline(context.Background(), now.Add(-time.Millisecond))
+	expiredTask := newMockTask(mockTaskConfig{ctx: expiredCtx, nq: 1})
+	for _, task := range []Task{expiredTask, newMockTask(mockTaskConfig{nq: 1})} {
+		queued := newQueuedTask(task, now.Add(-time.Second))
+		added, err := scheduler.policy.Push(queued)
+		s.NoError(err)
+		scheduler.updateWaitingTaskCounter(int64(added), queued.NQ())
+	}
+	return expiredTask, cancel
+}
+
+func (s *SchedulerSuite) TestHandleAddTaskRequestThrottlesCleanupWhenQueueFull() {
+	paramtable.Init()
+	old := paramtable.Get().QueryNodeCfg.SchedulePolicyTaskCleanupInterval.SwapTempValue("1ms")
+	defer paramtable.Get().QueryNodeCfg.SchedulePolicyTaskCleanupInterval.SwapTempValue(old)
+
+	now := time.Now()
+	scheduler := &scheduler{
+		policy:           newFIFOPolicy(),
+		schedulerCounter: schedulerCounter{},
+		// A cleanup has just been done.
+		lastCleanupTime: now.Add(-500 * time.Microsecond),
+	}
+	expiredTask, cancel := s.fillSchedulerWithExpiredTask(scheduler, now)
+	defer cancel()
+
+	// Within the interval: no scan, the request is rejected and the expired task stays queued.
+	errCh := make(chan error, 1)
+	keepConsuming := scheduler.handleAddTaskRequest(addTaskReq{
+		task: newMockTask(mockTaskConfig{nq: 1}),
+		err:  errCh,
+	}, 2, now)
+	s.False(keepConsuming)
+	s.ErrorIs(<-errCh, merr.ErrServiceTooManyRequests)
+	s.Equal(int64(2), scheduler.GetWaitingTaskTotal())
+	s.Equal(0, len(expiredTask.(*MockTask).notifier))
+
+	// After the interval: the expired task is cleaned and the request is accepted.
+	later := now.Add(time.Millisecond)
+	errCh = make(chan error, 1)
+	keepConsuming = scheduler.handleAddTaskRequest(addTaskReq{
+		task: newMockTask(mockTaskConfig{nq: 1}),
+		err:  errCh,
+	}, 2, later)
+	s.False(keepConsuming)
+	s.NoError(<-errCh)
+	s.ErrorIs(expiredTask.Wait(), context.DeadlineExceeded)
+	s.Equal(int64(2), scheduler.GetWaitingTaskTotal())
+	s.Equal(later, scheduler.lastCleanupTime)
+}
+
+func (s *SchedulerSuite) TestHandleAddTaskRequestCleanupIntervalZeroScansEveryRequest() {
+	paramtable.Init()
+	old := paramtable.Get().QueryNodeCfg.SchedulePolicyTaskCleanupInterval.SwapTempValue("0")
+	defer paramtable.Get().QueryNodeCfg.SchedulePolicyTaskCleanupInterval.SwapTempValue(old)
+
+	now := time.Now()
+	scheduler := &scheduler{
+		policy:           newFIFOPolicy(),
+		schedulerCounter: schedulerCounter{},
+		lastCleanupTime:  now,
+	}
+	expiredTask, cancel := s.fillSchedulerWithExpiredTask(scheduler, now)
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	keepConsuming := scheduler.handleAddTaskRequest(addTaskReq{
+		task: newMockTask(mockTaskConfig{nq: 1}),
+		err:  errCh,
+	}, 2, now)
+	s.False(keepConsuming)
+	s.NoError(<-errCh)
+	s.ErrorIs(expiredTask.Wait(), context.DeadlineExceeded)
+	s.Equal(int64(2), scheduler.GetWaitingTaskTotal())
+}
+
 func (s *SchedulerSuite) TestAddReturnsContextErrorWhenReceiveBlocks() {
 	paramtable.Init()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
@@ -418,6 +498,23 @@ func (s *SchedulerSuite) TestClearQueuedTasksRemovesPolicyAndCurrentTask() {
 	s.ErrorContains(currentTask.Task.(*MockTask).Wait(), "read task queue cleared by admin: test")
 	s.Equal(uint64(2), readTaskQueueDurationCount(readTaskQueueOutcomeCleared))
 	s.Same(keepTask, scheduler.policy.Pop(now).Task)
+}
+
+func (s *SchedulerSuite) TestExecPropagatesPreExecuteFailure() {
+	preExecuteErr := errors.New("pre-execute failed")
+	defer mockey.Mock((*MockTask).PreExecute).Return(preExecuteErr).Build().UnPatch()
+	scheduler := newScheduler(newFIFOPolicy())
+	scheduler.Start()
+	defer scheduler.Stop()
+
+	executed := false
+	task := newMockTask(mockTaskConfig{execution: func(context.Context) error {
+		executed = true
+		return nil
+	}}).(*MockTask)
+	s.Require().NoError(scheduler.Add(task))
+	s.ErrorIs(task.Wait(), preExecuteErr)
+	s.False(executed)
 }
 
 func (s *SchedulerSuite) TestExecRecordsReadTaskExecuteDuration() {

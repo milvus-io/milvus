@@ -9,12 +9,43 @@ import (
 
 	"github.com/milvus-io/milvus/internal/util/analyzer/interfaces"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 type runTestAnalyzer struct{ Analyzer }
 
 func (*runTestAnalyzer) NewTokenStream(string) (interfaces.TokenStream, error) { panic("unpatched") }
 func (*runTestAnalyzer) Destroy()                                              { panic("unpatched") }
+
+func TestRunAnalyzerEmbeddedNUL(t *testing.T) {
+	const input = "\x00é\x00\x00z\x00"
+	for _, tc := range []struct {
+		params       string
+		tokens       []string
+		starts, ends []int64
+	}{
+		{`{"tokenizer":"standard"}`, []string{"é", "z"}, []int64{1, 5}, []int64{3, 6}},
+		{`{"tokenizer":"whitespace"}`, []string{input}, []int64{0}, []int64{7}},
+	} {
+		for _, detail := range []bool{false, true} {
+			results, err := Run(t.Context(), tc.params, [][]byte{[]byte(input)}, detail, true)
+			require.NoError(t, err)
+			tokens := results[0].GetTokens()
+			require.Len(t, tokens, len(tc.tokens))
+			for i, want := range tc.tokens {
+				require.Equal(t, want, tokens[i].GetToken())
+				require.Equal(t, typeutil.HashString2LessUint32(want), tokens[i].GetHash())
+				if detail {
+					require.Equal(t, tc.starts[i], tokens[i].GetStartOffset())
+					require.Equal(t, tc.ends[i], tokens[i].GetEndOffset())
+					require.Equal(t, int64(i), tokens[i].GetPosition())
+				}
+			}
+		}
+	}
+	_, err := Run(t.Context(), "{}", [][]byte{{'a', 0, 0xff}}, false, false)
+	require.ErrorContains(t, err, "invalid utf-8")
+}
 
 func TestRunAnalyzerResources(t *testing.T) {
 	for _, detail := range []bool{false, true} {

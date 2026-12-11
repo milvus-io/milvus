@@ -643,6 +643,8 @@ func TestServiceParam(t *testing.T) {
 
 		assert.Equal(t, Params.GcpCredentialJSON.GetValue(), "")
 
+		assert.False(t, Params.AzureForceFlatNamespace.GetAsBool())
+
 		t.Logf("Minio BucketName = %s", Params.BucketName.GetValue())
 
 		t.Logf("Minio rootpath = %s", Params.RootPath.GetValue())
@@ -685,6 +687,7 @@ func TestRuntimConfig(t *testing.T) {
 }
 
 func TestNormalizePulsarMessageReserve(t *testing.T) {
+	require.Equal(t, 8*1024, minPulsarMessageReserveSize)
 	const maxMessageSize = 2 * 1024 * 1024
 
 	t.Run("configured reserve is honored", func(t *testing.T) {

@@ -68,6 +68,9 @@ type StreamingNodeCataLog interface {
 // ErrRecoveryWriterFenced ends catalog persistence for the superseded grant.
 var ErrRecoveryWriterFenced = errors.New("recovery catalog writer fenced")
 
+// ErrStaleCleanupRevision asks RecoveryStorage to rescan after adopting a newer topology.
+var ErrStaleCleanupRevision = errors.New("WAL tombstone GC topology revision changed")
+
 // WALRecoverySnapshot is the compound payload of
 // StreamingNodeCataLog.SaveRecoverySnapshot. It is a delta, not a full
 // snapshot: absent sections mean "unchanged", and deletion is carried by
@@ -75,9 +78,15 @@ var ErrRecoveryWriterFenced = errors.New("recovery catalog writer fenced")
 type WALRecoverySnapshot struct {
 	// CreateOnly initializes the first published position with an absent-key CAS.
 	CreateOnly bool
-	// LegacyReplayAnchor pins the inclusive V1 seek before component batches and
-	// is removed atomically with the final V2 checkpoint. Only the migration sets it.
+	// LegacyReplayAnchor pins the inclusive physical seek before migrating any components.
 	LegacyReplayAnchor *streamingpb.WALCheckpoint
+	// FinishLegacyMigration removes the anchor atomically with the first replayed checkpoint.
+	FinishLegacyMigration bool
+	// CleanupRevision guards physical tombstone removal on a replicated WAL.
+	// A cleanup-only batch never advances the consume checkpoint.
+	CleanupRevision int64
+	// MarkedSchemas publishes only the captured schema tombstones during replica GC.
+	MarkedSchemas map[string][]*streamingpb.CollectionSchemaOfVChannel
 	// SegmentAssignments are the segment assignments to save; skipped if empty.
 	SegmentAssignments map[int64]*streamingpb.SegmentAssignmentMeta
 	// RemovedSegmentIDs are the segment assignments to remove; skipped if empty.

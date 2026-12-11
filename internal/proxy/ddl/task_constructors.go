@@ -100,7 +100,6 @@ func NewDropCollectionTask(ctx context.Context, node taskmodel.TaskNode, request
 		Condition:             NewTaskCondition(ctx),
 		DropCollectionRequest: request,
 		mixCoord:              node.MixCoord(),
-		chMgr:                 node.ChMgr(),
 	}
 }
 
@@ -112,7 +111,6 @@ func NewTruncateCollectionTask(ctx context.Context, node taskmodel.TaskNode, req
 		Condition:                 NewTaskCondition(ctx),
 		TruncateCollectionRequest: request,
 		mixCoord:                  node.MixCoord(),
-		chMgr:                     node.ChMgr(),
 	}
 }
 
@@ -151,6 +149,7 @@ func NewShowCollectionsTask(ctx context.Context, node taskmodel.TaskNode, reques
 // NewAddCollectionFieldTask constructs an AddCollectionFieldTask.
 func NewAddCollectionFieldTask(ctx context.Context, node taskmodel.TaskNode, request *milvuspb.AddCollectionFieldRequest, oldSchema *schemapb.CollectionSchema) *AddCollectionFieldTask {
 	return &AddCollectionFieldTask{
+		baseTask:                  baseTask{MetaCache: node.GetMetaCache()},
 		Condition:                 NewTaskCondition(ctx),
 		AddCollectionFieldRequest: request,
 		ctx:                       ctx,
@@ -173,6 +172,7 @@ func NewAddCollectionStructFieldTask(ctx context.Context, node taskmodel.TaskNod
 // NewAlterCollectionSchemaTask constructs an AlterCollectionSchemaTask.
 func NewAlterCollectionSchemaTask(ctx context.Context, node taskmodel.TaskNode, request *milvuspb.AlterCollectionSchemaRequest, oldSchema *schemapb.CollectionSchema, collectionProperties []*commonpb.KeyValuePair, checkVecIndexWithDataType func(name string, dataType, elementType schemapb.DataType) bool) *AlterCollectionSchemaTask {
 	return &AlterCollectionSchemaTask{
+		baseTask:                     baseTask{MetaCache: node.GetMetaCache()},
 		Condition:                    NewTaskCondition(ctx),
 		AlterCollectionSchemaRequest: request,
 		ctx:                          ctx,
@@ -440,7 +440,6 @@ func NewFlushTask(ctx context.Context, node taskmodel.TaskNode, request *milvusp
 		Condition:    NewTaskCondition(ctx),
 		FlushRequest: request,
 		mixCoord:     node.MixCoord(),
-		chMgr:        node.ChMgr(),
 	}
 }
 

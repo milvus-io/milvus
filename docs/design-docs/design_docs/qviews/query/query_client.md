@@ -64,19 +64,18 @@ unloaded case, but cannot prevent a subsequent concurrent release.
 unsubscribes and wakes waiters before the underlying handler clients shut down.
 TODO: reclaim idle route subscriptions together with Proxy metadata GC.
 
-Phase 1 still targets the primary WAL owner. The advertised maximum Up version
-is only a routing-change hint; SN selects the highest Up View matching the request
-schema within the requested replica. The returned plan supplies the exact version.
-Strong and Session are sent as Strong; Bounded, Eventually and Customized retain their enum
-values. Strong/Session waits for completed writes; Eventually reuses the current complete
-snapshot, and Bounded also enforces the request guarantee timestamp. Customized
-preserves its guarantee as a logical snapshot lower bound, reusing the same
-complete-prefix optimization as BarrierMVCC and establishing a scoped barrier
-only when coverage is insufficient. All use primary-WAL planning. The presence of
-`GetMVCCTimestamp` does not implement WAL-secondary routing.
+Phase 1 resolves the current writer through StreamingNode session discovery.
+Strong, Bounded, Session and Eventually sample completed writes on that writer.
+Strong also validates the advertised writer term. Customized queries with an
+effective timestamp B use the same fixed `barrier_mvcc=B` input as iterator
+snapshots. The writer selects the highest Up View matching the request schema
+and returns its exact version. RO replicas prepare QueryView resources for
+promotion. Serving queries from RO is a TODO.
 
 Phase 2 sends `SearchOnView` or `QueryOnView` concurrently to every worker in the
-plan. Requests retain the plan's View version and `QueryPlanMVCC`. The legacy
+plan. The client retains the responding WAL replica with the shard plan. All SN
+work in this attempt and retained-plan requery returns to that node and WAL
+instance. Requests retain the plan's View version and `QueryPlanMVCC`. The legacy
 request timestamp is GrowingTimetick on SN and TransformingTimetick on QN.
 The request is cloned for each worker. Empty successful retrieve responses do
 not enter reduction, but the successful shard plan is retained even for an empty
@@ -89,7 +88,7 @@ attempt. Other shards retain their results. The caller context bounds all
 attempts; non-retryable errors are returned to the caller.
 
 `handler.QueryViewClient` owns SN assignment lookup and RPC readiness handling.
-WAL shutdown/NotPrimary errors wait for routing or readiness; View errors return
+Phase 1 can wait for WAL readiness. A failure at the MVCC source during Phase 2 returns
 to query orchestration. SN services retain WAL readiness handling. The injected QN transport is required to use
 an explicit fail-fast picker mode and disable hidden same-node gRPC retries;
 ordinary WAL RPCs keep their existing picker behavior.
@@ -104,9 +103,26 @@ for Proxy's outer recovery (including AutoLoad). Waiting for an empty/uninitiali
 not consume attempts. After all temporary candidates fail, wait 100 ms or a
 route change before retrying. Request cancellation bounds all waits.
 
-A QN missing from the session resolver is not retried on that timer. Record the
-node and the attempted replica/advertised version; try other replicas, or wait
-for a new maximum Up version or QN session-directory revision. A newly planned
+A QN missing from the session resolver is not dispatched again on that timer.
+A QN ownership mismatch (including an address reused by a replacement NodeID)
+uses the same client-local session-unavailable signal. Record the node and the
+attempted replica/advertised version. When the failed plan selected the advertised
+maximum, try other replicas or wait for a new maximum Up version or QN
+session-directory revision. When the actual plan differs from that maximum,
+keep the candidate eligible for bounded planning retries: an old handoff source
+or exact-schema View cannot certify failure of the newer advertised View, and
+ending a handoff need not change the directory. These retries retain the existing
+100 ms backoff and attempt budget. On shard retries and from the first attempt
+of a whole-Proxy retry,
+`GetQueryPlanRequest.bypass_handoff` selects the newest eligible View, preserving
+exact schema, greatest already-Up LoadInfoVersion and MVCC constraints.
+Statistics and sealed-only requests also bypass linear handoff, including hybrid searches with
+a non-skipped sealed-only subrequest. During recovery a serving View may still
+be selected while a newer one recovers if it meets the generation’s handoff
+lower bound. The handoff window remains active for other queries. Older SNs
+ignore the additive flag; the existing retry budget still bounds repeated old
+plans, but deterministic target selection requires an upgraded SN.
+A newly planned
 View still containing a known missing QN is rejected before accepting inline SN
 results or dispatching workers. The parent QN client uses a single shared session observer to broadcast
 resolver revisions without copying topology or creating per-query watches.

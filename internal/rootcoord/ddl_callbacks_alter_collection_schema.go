@@ -91,10 +91,6 @@ func (c *Core) broadcastAlterCollectionSchemaAdd(ctx context.Context, broadcaste
 			// Admission markers belong to the prepared WAL schema. Keep the
 			// request reusable when later validation or broadcasting fails.
 			plan.Field = proto.Clone(plan.Field).(*schemapb.FieldSchema)
-			schema := coll.ToCollectionSchemaPB()
-			if typeutil.IsExternalCollection(schema) && !typeutil.NewStorageColumnResolver(schema).IsMilvusTable() {
-				return merr.WrapErrParameterInvalidMsg("external collection %s does not support adding struct sub-fields", coll.Name)
-			}
 			if err := prepareAlterSchemaAddStructSubField(coll, plan); err != nil {
 				return err
 			}
@@ -320,7 +316,7 @@ func (c *Core) prepareBoundFieldIndex(ctx context.Context, coll *model.Collectio
 		IsAutoIndex:     false,
 		UserIndexParams: userIndexParams,
 	}
-	if err := indexparamcheck.ValidateIndexParams(index); err != nil {
+	if err := indexparamcheck.ValidateIndexParams(index, typeutil.IsVectorType(plan.Field.GetDataType())); err != nil {
 		return nil, err
 	}
 	return model.MarshalIndexModel(index), nil
@@ -371,18 +367,19 @@ func prepareAlterSchemaAddStructSubField(coll *model.Collection, plan *schemauti
 	if !field.GetElementNullable() {
 		return merr.WrapErrParameterInvalidMsg("added sub-field %q of struct field %q must set element_nullable=true", originalName, parent.Name)
 	}
-	if err := schemautil.FillAddedStructSubFieldMaxCapacity(model.MarshalStructArrayFieldModel(parent), field); err != nil {
+	parentSchema := model.MarshalStructArrayFieldModel(parent)
+	if err := schemautil.FillAddedStructSubFieldMaxCapacity(parentSchema, field); err != nil {
 		return err
 	}
 	validationField := field
-	if typeutil.NewStorageColumnResolver(coll.ToCollectionSchemaPB()).IsMilvusTable() {
-		parentExt := parent.ExternalField
-		if parentExt == "" {
-			parentExt = parent.Name
+	schemaPB := coll.ToCollectionSchemaPB()
+	if typeutil.IsExternalCollection(schemaPB) {
+		allowShortName := !typeutil.NewStorageColumnResolver(schemaPB).IsMilvusTable()
+		mapping, err := schemautil.NormalizeExternalStructSubFieldMapping(parentSchema, originalName, field.GetExternalField(), allowShortName)
+		if err != nil {
+			return err
 		}
-		if field.GetExternalField() == "" {
-			field.ExternalField = storedRootStructSubFieldName(parentExt, originalName)
-		}
+		field.ExternalField = mapping
 		validationField = typeutil.Clone(field)
 		validationField.ExternalField = ""
 	}
@@ -409,7 +406,7 @@ func prepareAlterSchemaAddStructSubField(coll *model.Collection, plan *schemauti
 		field.TypeSchema.Nullable = parent.Nullable
 	}
 	// MarshalStructArrayFieldModel already deep-copies the sub-fields.
-	merged := model.MarshalStructArrayFieldModel(parent)
+	merged := parentSchema
 	merged.Fields = append(merged.Fields, proto.Clone(field).(*schemapb.FieldSchema))
 	if err := checkStructArrayFieldSchema([]*schemapb.StructArrayFieldSchema{merged}); err != nil {
 		return err

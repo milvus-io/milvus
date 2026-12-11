@@ -280,8 +280,12 @@ struct TakeItemState {
     bool data_skipped = false;
 };
 
-// Ordered positional access over one finite offset set. The input offsets must
-// outlive the result; callers do not manage backend Cell lifetimes.
+// Ordered positional access over one finite offset set. For CurrentCell or when
+// a candidate_mask is supplied, the input offsets must outlive the result; for
+// TakePinPolicy::Batch without a candidate_mask, Take() resolves all offsets
+// and pins all cells upfront, so the returned TakeResult no longer borrows
+// offsets or OpContext after Take() returns. Callers do not manage backend
+// Cell lifetimes.
 // A candidate mask selects which input positions belong to the request. Size()
 // preserves input indexing, but only selected positions may be read, including
 // in GetOwn() output. The immutable mask view and its backing storage must also outlive the result.
@@ -289,9 +293,9 @@ struct TakeItemState {
 // CurrentCell results pin only the Cell used by the current borrowed access;
 // a view remains valid until switching Cells, GetOwn(), or result destruction.
 // Batch results retain all requested pins until result destruction, including
-// across GetOwn(). Raw borrowed access and GetOwn() must complete while the
-// OpContext passed to Take() remains alive. TakeResult is
-// not thread-safe.
+// across GetOwn(). Raw CurrentCell borrowed access and GetOwn() must complete
+// while the OpContext passed to Take() remains alive. TakeResult is not
+// thread-safe.
 // TODO(local-format): Phase 2 will guarantee borrowed values until result
 // destruction on every backend. Reconcile CurrentCell invalidation before
 // promising that lifetime; escaping values require GetOwn and its retained owner.

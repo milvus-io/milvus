@@ -21,12 +21,12 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/cockroachdb/errors"
 	"go.opentelemetry.io/otel"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
-	"github.com/milvus-io/milvus/internal/proxy/dql"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -113,7 +113,7 @@ func (ut *UpsertTask) executePartialUpdateWithCASRetry(ctx context.Context, ez *
 // Only streaming admission failures are rebuild signals. A public merr projection
 // owns the final decision, even when its diagnostic cause contains a CAS error.
 func isPartialUpdateCASRetry(err error) bool {
-	return err != nil && !merr.IsMilvusError(err) && status.AsStreamingError(err).IsPartialUpdateRetryableCAS()
+	return err != nil && !status.IsAppendOutcomeUnknown(err) && !merr.IsMilvusError(err) && status.AsStreamingError(err).IsPartialUpdateRetryableCAS()
 }
 
 func projectPartialUpdateCASError(err error, allowConflictRetry bool) error {
@@ -199,6 +199,13 @@ func (ut *UpsertTask) appendUpsertAttempt(ctx context.Context, ez *message.Ciphe
 	}
 	appendErr := unwrapStreamingMutationError(resp, messages)
 	if appendErr != nil {
+		if errors.Is(appendErr, merr.ErrServiceWriteOutcomeUnknown) {
+			for i, r := range resp.Responses {
+				if r.Error != nil && (status.IsAppendOutcomeUnknown(r.Error) || status.AsStreamingError(r.Error).IsTxnNotFound()) {
+					logger.Warn(ctx, "append messages to wal outcome unknown", mlog.FieldVChannel(messages[i].VChannel()), mlog.Err(r.Error))
+				}
+			}
+		}
 		logger.Warn(ctx, "append messages to wal failed", mlog.Err(appendErr))
 		if status.AsStreamingError(appendErr).IsSchemaVersionMismatch() {
 			return merr.ErrCollectionSchemaMismatch
@@ -300,20 +307,14 @@ func (ut *UpsertTask) preparePartialUpdateCASGroups(ctx context.Context) error {
 	}
 	if pkSchema.GetAutoID() {
 		// Newly allocated PKs may target any shard. Capture terms before the
-		// single Strong read; namespace routing still fixes one destination.
+		// single Strong read.
 		vchannels, err := ut.chMgr.GetVChannels(ut.collectionID)
 		if err != nil {
 			return err
 		}
-		_, fixedChannel, err := dql.NamespaceShardingChannelID(ut.schema.CollectionSchema, ut.req.Namespace, vchannels)
-		if err != nil {
-			return err
-		}
-		if !fixedChannel {
-			for _, channel := range vchannels {
-				if groups[channel] == nil {
-					groups[channel] = &messagespb.PartialUpdateCAS{}
-				}
+		for _, channel := range vchannels {
+			if groups[channel] == nil {
+				groups[channel] = &messagespb.PartialUpdateCAS{}
 			}
 		}
 	}
@@ -411,19 +412,7 @@ func (ut *UpsertTask) buildPartialUpdateCASGroups() (map[string]*messagespb.Part
 // partialUpdateCASChannelIndexes mirrors normal upsert routing so CAS proof
 // and the corresponding DML transaction target the same vchannel.
 func (ut *UpsertTask) partialUpdateCASChannelIndexes(ids *schemapb.IDs, vchannels []string) ([]uint32, error) {
-	channelID, ok, err := dql.NamespaceShardingChannelID(ut.schema.CollectionSchema, ut.req.Namespace, vchannels)
-	if err != nil {
-		return nil, err
-	}
-	if !ok {
-		return typeutil.HashPK2Channels(ids, vchannels)
-	}
-	size := typeutil.GetSizeOfIDs(ids)
-	channelIndexes := make([]uint32, size)
-	for offset := range channelIndexes {
-		channelIndexes[offset] = channelID
-	}
-	return channelIndexes, nil
+	return typeutil.HashPK2Channels(ids, vchannels)
 }
 
 // canRetryPartialUpdateCASConflict reports whether rebuilding the whole request

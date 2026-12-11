@@ -9,19 +9,21 @@ import (
 
 // CollectionDataView is the native (non-proto) DataView of one collection.
 type CollectionDataView struct {
-	SchemaVersion int32
-	CollectionID  int64
-	TotalRows     int64
-	LogicalSize   int64
-	DataVersion   qviews.DataVersion
-	Shards        []*ShardDataView
-	shardIndex    map[string]*ShardDataView
-	segments      map[int64]*SegmentDataView
+	SchemaVersion             int32
+	CollectionID              int64
+	TotalRows                 int64
+	LogicalSize               int64
+	DataVersion               qviews.DataVersion
+	MinimumHandoffDataVersion qviews.DataVersion
+	Shards                    []*ShardDataView
+	shardIndex                map[string]*ShardDataView
+	segments                  map[int64]*SegmentDataView
 }
 
 // ShardDataView is one vchannel's DataView within a collection.
 type ShardDataView struct {
 	VChannel                             string
+	RequiredStreamingVersion             int64
 	GrowingTransformStartAfterTimetick   uint64
 	CompactedTransformStartAfterTimetick uint64
 	Partitions                           []*PartitionDataView

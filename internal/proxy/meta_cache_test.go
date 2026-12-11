@@ -29,6 +29,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -1642,16 +1643,6 @@ func TestMetaCache_GetPartitionError(t *testing.T) {
 	assert.Equal(t, id, typeutil.UniqueID(0))
 }
 
-func TestMetaCache_GetShard(t *testing.T) {
-	t.Skip("GetShard has been moved to ShardClientMgr in shardclient package")
-	// Test body removed - functionality moved to shardclient package
-}
-
-func TestMetaCache_ClearShards(t *testing.T) {
-	t.Skip("DeprecateShardCache has been moved to ShardClientMgr in shardclient package")
-	// Test body removed - functionality moved to shardclient package
-}
-
 func TestMetaCache_PolicyInfo(t *testing.T) {
 	metacache.MockPublishedSchemaForTest(t)
 	client := &MockMixCoordClientInterface{}
@@ -1815,11 +1806,6 @@ func TestMetaCache_RemoveCollection(t *testing.T) {
 	assert.NoError(t, err)
 	// no collectionInfo of collection1, should access RootCoord
 	assert.Equal(t, rootCoord.GetAccessCount(), 4)
-}
-
-func TestGlobalMetaCache_ShuffleShardLeaders(t *testing.T) {
-	t.Skip("shardLeaders and nodeInfo have been moved to shardclient package")
-	// Test body removed - functionality moved to shardclient package
 }
 
 func TestMetaCache_Database(t *testing.T) {
@@ -2025,6 +2011,44 @@ func TestMetaCache_AllocID(t *testing.T) {
 		assert.Equal(t, id, int64(11198))
 	})
 
+	t.Run("expired refiller preserves all allocated IDs", func(t *testing.T) {
+		coord := mocks.NewMockMixCoordClient(t)
+		refillCtx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		coord.EXPECT().AllocID(mock.Anything, mock.Anything).RunAndReturn(func(context.Context, *rootcoordpb.AllocIDRequest, ...grpc.CallOption) (*rootcoordpb.AllocIDResponse, error) {
+			cancel()
+			return &rootcoordpb.AllocIDResponse{Status: merr.Success(), ID: 41, Count: 2}, nil
+		}).Once()
+		cache, err := NewMetaCache(coord)
+		require.NoError(t, err)
+		for range 2 {
+			_, err := cache.AllocID(refillCtx)
+			require.ErrorIs(t, err, context.Canceled)
+		}
+		for _, want := range []int64{41, 42} {
+			id, err := cache.AllocID(t.Context())
+			require.NoError(t, err)
+			require.Equal(t, want, id)
+		}
+	})
+
+	t.Run("failed and panicking refills allow another refill", func(t *testing.T) {
+		coord := mocks.NewMockMixCoordClient(t)
+		coord.EXPECT().AllocID(mock.Anything, mock.Anything).Panic("refill panic").Once()
+		coord.EXPECT().AllocID(mock.Anything, mock.Anything).Return(&rootcoordpb.AllocIDResponse{Status: merr.Success()}, nil).Once()
+		coord.EXPECT().AllocID(mock.Anything, mock.Anything).Return(&rootcoordpb.AllocIDResponse{Status: merr.Success(), ID: 7, Count: 1}, nil).Once()
+		cache, err := NewMetaCache(coord)
+		require.NoError(t, err)
+		require.PanicsWithValue(t, "refill panic", func() { _, _ = cache.AllocID(t.Context()) })
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		_, err = cache.AllocID(ctx)
+		require.ErrorIs(t, err, merr.ErrServiceInternal)
+		id, err := cache.AllocID(ctx)
+		require.NoError(t, err)
+		require.EqualValues(t, 7, id)
+	})
+
 	t.Run("error", func(t *testing.T) {
 		rootCoord := mocks.NewMockMixCoordClient(t)
 		rootCoord.EXPECT().AllocID(mock.Anything, mock.Anything).Return(&rootcoordpb.AllocIDResponse{
@@ -2062,11 +2086,6 @@ func TestMetaCache_AllocID(t *testing.T) {
 		assert.Error(t, err)
 		assert.Equal(t, id, int64(0))
 	})
-}
-
-func TestMetaCache_InvalidateShardLeaderCache(t *testing.T) {
-	t.Skip("GetShard and InvalidateShardLeaderCache have been moved to ShardClientMgr in shardclient package")
-	// Test body removed - functionality moved to shardclient package
 }
 
 func TestSchemaInfo_GetLoadFieldIDs(t *testing.T) {
@@ -2488,11 +2507,6 @@ func TestMetaCache_FillInvalidateOrdering(t *testing.T) {
 	assert.Nil(t, cachedEntryLocked(cache, dbName, "collection1"), "the drained fill's pre-DDL write-back must not survive the eviction")
 	assert.Nil(t, collByIDLive(cache, 111))
 	assertMetaCacheByIDConsistent(t, cache)
-}
-
-func TestMetaCache_GetShardLeaderList(t *testing.T) {
-	t.Skip("GetShardLeaderList has been moved to ShardClientMgr in shardclient package")
-	// Test body removed - functionality moved to shardclient package
 }
 
 func TestMetaCache_GetPartitionInfo_CacheHit(t *testing.T) {

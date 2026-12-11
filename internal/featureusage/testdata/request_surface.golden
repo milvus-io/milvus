@@ -135,6 +135,7 @@ enum	milvus.proto.schema.DataType.ArrayOfStruct
 enum	milvus.proto.schema.DataType.ArrayOfVector
 enum	milvus.proto.schema.DataType.BFloat16Vector
 enum	milvus.proto.schema.DataType.BinaryVector
+enum	milvus.proto.schema.DataType.Blob
 enum	milvus.proto.schema.DataType.Bool
 enum	milvus.proto.schema.DataType.Date
 enum	milvus.proto.schema.DataType.Decimal

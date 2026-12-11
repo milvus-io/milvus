@@ -86,7 +86,7 @@ def dependency(url, digest, target):
                 with temporary.open("rb") as stream:
                     actual = hashlib.file_digest(stream, "sha256").hexdigest()
                 if actual != digest:
-                    raise ValueError(f"dependency digest mismatch: {url}")
+                    raise ValueError(f"dependency digest mismatch: {target.name}")
                 temporary.replace(target)
             finally:
                 temporary.unlink(missing_ok=True)

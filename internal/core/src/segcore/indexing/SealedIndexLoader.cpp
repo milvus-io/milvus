@@ -200,7 +200,8 @@ SealedIndexLoader::SealedIndexLoader(
             config_, milvus::index::SCALAR_INDEX_ENGINE_VERSION)
             .value_or(1);
     const bool packed_v3 =
-        (scalar_version >= 3 || index_type_ == index::FMINDEX_INDEX_TYPE) &&
+        (scalar_version >= 3 || index_type_ == index::FMINDEX_INDEX_TYPE ||
+         index_type_ == index::BSI_INDEX_TYPE) &&
         !IsVectorDataType(index_load_info_.field_type);
     storage::LoadOptions metadata_options;
     metadata_options.op_ctx = &metadata_ctx.ctx;
@@ -437,7 +438,8 @@ SealedIndexLoader::CreateIndex(milvus::OpContext* ctx) {
             config_, milvus::index::SCALAR_INDEX_ENGINE_VERSION)
             .value_or(1);
     const bool packed_v3 =
-        (scalar_version >= 3 || index_type_ == index::FMINDEX_INDEX_TYPE) &&
+        (scalar_version >= 3 || index_type_ == index::FMINDEX_INDEX_TYPE ||
+         index_type_ == index::BSI_INDEX_TYPE) &&
         !IsVectorDataType(index_load_info_.field_type);
     const auto loader_entry =
         milvus::index::LoaderRegistry::Instance().Lookup(Family());

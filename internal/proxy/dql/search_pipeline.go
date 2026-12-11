@@ -1278,19 +1278,15 @@ type requeryOperator struct {
 	partitionNames     []string
 	partitionIDs       []int64
 	primaryFieldSchema *schemapb.FieldSchema
-	queryChannelsTs    map[string]Timestamp
-	queryChannelsNode  map[string]int64
 	consistencyLevel   commonpb.ConsistencyLevel
 	guaranteeTimestamp uint64
-	namespace          *string
-	planNamespace      *string
 
 	node taskmodel.TaskNode
 }
 
 // requeryOutputFields is shared by Phase 1 dependency validation and field refill.
 // These internal dependencies do not change the final user output projection.
-func (t *SearchTask) requeryOutputFields() []string {
+func (t *SearchTask) requeryOutputFields() ([]string, error) {
 	outputFieldNames := typeutil.NewSet(t.translatedOutputFields...)
 	if t.GetIsAdvanced() && t.rerankMeta != nil {
 		outputFieldNames.Insert(t.rerankMeta.GetInputFieldNames()...)
@@ -1303,14 +1299,17 @@ func (t *SearchTask) requeryOutputFields() []string {
 	for _, orderByField := range t.orderByFields {
 		outputFieldNames.Insert(orderByField.OutputFieldName)
 	}
-	// Add highlight dynamic fields to requery output
 	if t.highlighter != nil {
-		highlightDynFields := t.highlighter.DynamicFieldNames()
-		if len(highlightDynFields) > 0 {
-			outputFieldNames.Insert(highlightDynFields...)
+		for _, id := range t.highlighter.FieldIDs() {
+			field, err := t.schema.SchemaHelper.GetFieldFromID(id)
+			if err != nil {
+				return nil, merr.WrapErrServiceInternalErr(err, "cannot resolve planned highlight field %d", id)
+			}
+			outputFieldNames.Insert(field.GetName())
 		}
+		outputFieldNames.Insert(t.highlighter.DynamicFieldNames()...)
 	}
-	return outputFieldNames.Collect()
+	return outputFieldNames.Collect(), nil
 }
 
 func newRequeryOperator(t *SearchTask, _ map[string]any) (operator, error) {
@@ -1318,12 +1317,9 @@ func newRequeryOperator(t *SearchTask, _ map[string]any) (operator, error) {
 	if err != nil {
 		return nil, err
 	}
-	queryChannelsNode := make(map[string]int64)
-	if t.queryChannelsNode != nil {
-		t.queryChannelsNode.Range(func(channel string, nodeID int64) bool {
-			queryChannelsNode[channel] = nodeID
-			return true
-		})
+	outputFieldNames, err := t.requeryOutputFields()
+	if err != nil {
+		return nil, err
 	}
 	collectionName := t.resolvedCollectionName
 	if collectionName == "" {
@@ -1337,22 +1333,18 @@ func newRequeryOperator(t *SearchTask, _ map[string]any) (operator, error) {
 		readSchema:         t.schema,
 		queryViewPlans:     t.queryViewPlans,
 		traceCtx:           t.TraceCtx(),
-		outputFieldNames:   t.requeryOutputFields(),
+		outputFieldNames:   outputFieldNames,
 		timestamp:          t.BeginTs(),
 		dbName:             dbName,
 		collectionName:     collectionName,
 		collectionID:       t.GetCollectionID(),
 		primaryFieldSchema: pkField,
-		queryChannelsTs:    t.queryChannelsTs,
-		queryChannelsNode:  queryChannelsNode,
 		consistencyLevel:   t.GetConsistencyLevel(),
 		guaranteeTimestamp: t.GetGuaranteeTimestamp(),
 		notReturnAllMeta:   t.request.GetNotReturnAllMeta(),
 		partitionNames:     t.request.GetPartitionNames(),
 		partitionIDs:       t.GetPartitionIDs(),
 		node:               t.node,
-		namespace:          t.request.Namespace,
-		planNamespace:      NamespaceForPlan(t.schema.CollectionSchema, t.request.Namespace),
 	}, nil
 }
 
@@ -1392,18 +1384,8 @@ func (op *requeryOperator) requery(ctx context.Context, span trace.Span, ids *sc
 		PartitionNames:        op.partitionNames,
 		UseDefaultConsistency: false,
 		GuaranteeTimestamp:    op.guaranteeTimestamp,
-		Namespace:             op.namespace,
 	}
 	plan := planparserv2.CreateRequeryPlan(op.primaryFieldSchema, ids)
-	plan.Namespace = op.planNamespace
-	channelsMvcc := make(map[string]Timestamp)
-	for k, v := range op.queryChannelsTs {
-		channelsMvcc[k] = v
-	}
-	preferredNodes := make(map[string]int64)
-	for k, v := range op.queryChannelsNode {
-		preferredNodes[k] = v
-	}
 	qt := &QueryTask{
 		viewQueryClient: viewQueryClientFromNode(op.node),
 		queryViewPlans:  op.queryViewPlans,
@@ -1425,18 +1407,12 @@ func (op *requeryOperator) requery(ctx context.Context, span trace.Span, ids *sc
 			ConsistencyLevel: op.consistencyLevel,
 			QueryLabel:       metrics.ReQueryLabel,
 		},
-		request:        queryReq,
-		plan:           plan,
-		lb:             op.node.LBPolicy(),
-		shardclientMgr: op.node.ShardMgr(),
-		channelsMvcc:   channelsMvcc,
-		preferredNodes: preferredNodes,
-		fastSkip:       true,
-		reQuery:        true,
-		node:           op.node,
-		internalTask:   true,
-		chMgr:          op.node.ChMgr(),
-		ids:            ids,
+		request:      queryReq,
+		plan:         plan,
+		reQuery:      true,
+		node:         op.node,
+		internalTask: true,
+		ids:          ids,
 	}
 	qt.BindReadSchema(op.collectionID, op.readSchema)
 	queryRunner, ok := op.node.(taskmodel.QueryRunner)

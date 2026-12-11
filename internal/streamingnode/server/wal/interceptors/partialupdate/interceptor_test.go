@@ -1215,8 +1215,9 @@ func newCASInsertMessage(
 			SchemaVersion: &schemaVersion,
 		}).
 		WithBody(&msgpb.InsertRequest{FieldsData: fields})
-	require.NoError(t, builder.AddPartialUpdateCAS(meta))
-	return builder.MustBuildMutable()
+	encoded, err := message.EncodeProto(meta)
+	require.NoError(t, err)
+	return withRawPartialUpdateCAS(builder.MustBuildMutable(), encoded)
 }
 
 type partialUpdateSchemaManagerTarget struct {
@@ -1241,7 +1242,7 @@ func withRawPartialUpdateCAS(msg message.MutableMessage, raw string) message.Mut
 		props[key] = value
 	}
 	props["_puc"] = ""
-	return message.NewMutableMessageBeforeAppend(msg.Payload(), props)
+	return message.NewMutableMessageBeforeAppend(msg.IntoMessageProto().Payload, props)
 }
 
 func TestPartialUpdateDisabledBypassesCASAdmission(t *testing.T) {

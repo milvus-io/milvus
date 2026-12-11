@@ -61,13 +61,13 @@ func TestLocalFlushAfterReplicatedDrop(t *testing.T) {
 	flush := message.NewManualFlushMessageBuilderV2().WithUnreplicable().
 		WithHeader(&message.ManualFlushMessageHeader{CollectionId: 1, SegmentIds: []int64{99}}).
 		WithBody(&message.ManualFlushMessageBody{}).
-		WithBroadcast([]string{channel}, message.OptBuildBroadcastAckSyncUp()).MustBuildBroadcast().WithBroadcastID(1).SplitIntoMutableMessage()[0].WithTimeTick(20)
+		WithBroadcast([]string{channel}, message.OptBuildBroadcastAckMode(message.BroadcastAckModeSyncUp)).MustBuildBroadcast().WithBroadcastID(1).SplitIntoMutableMessage()[0].WithTimeTick(20)
 	calls := 0
 	ctx := utility.WithExtraAppendResult(context.Background(), &utility.ExtraAppendResult{})
 	_, err = interceptor.DoAppend(ctx, flush, func(_ context.Context, msg message.MutableMessage) (message.MessageID, error) {
 		calls++
 		require.Empty(t, message.MustAsMutableManualFlushMessageV2(msg).Header().SegmentIds)
-		require.True(t, msg.BroadcastHeader().AckSyncUp)
+		require.Equal(t, message.BroadcastAckModeSyncUp, msg.BroadcastHeader().AckMode)
 		return nil, context.DeadlineExceeded
 	})
 	require.ErrorIs(t, err, context.DeadlineExceeded, "no-op still needs a successful WAL append")

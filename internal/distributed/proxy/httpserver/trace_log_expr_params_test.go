@@ -85,6 +85,20 @@ func TestTraceLogRedactsExprParams(t *testing.T) {
 		assertAllRedacted(t, out.ExprParams)
 	})
 
+	t.Run("explain", func(t *testing.T) {
+		req := &ExplainDQLReq{}
+		require.NoError(t, json.Unmarshal([]byte(`{"format":"text","search":{"collectionName":"c",`+
+			`"filter":"membership_match(id, {ids}, type=roaring)","exprParams":{"ids":`+string(secretJSON)+`}}}`), req))
+		out := redact(req).(*ExplainDQLReq)
+		assertAllRedacted(t, out.Search.ExprParams)
+		// the request the handler goes on to use keeps its values
+		assert.Equal(t, string(secretJSON), string(req.Search.ExprParams["ids"]))
+		assert.Contains(t, string(req.searchBody), secret)
+
+		// no search: nothing to redact, and no nil dereference
+		assert.Equal(t, &ExplainDQLReq{Format: ExplainFormatText}, redact(&ExplainDQLReq{Format: ExplainFormatText}))
+	})
+
 	t.Run("hybrid search sub-requests", func(t *testing.T) {
 		out := redact(&HybridSearchReq{
 			CollectionName: "c",

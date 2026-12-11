@@ -107,15 +107,14 @@ func (s *UpsertWALSuite) TestDurableTransactionAndNewProducerSurviveReopen() {
 func (s *UpsertWALSuite) TestNamespaceRejectedBeforeUpsertAppend() {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
-	c := s.createWithPK(ctx, schemapb.DataType_Int64, false, func(schema *schemapb.CollectionSchema) { schema.EnableNamespace = true })
-	namespace := "tenant"
-	fields := upsertfixture.Insert(message.MustAsMutableUpsertMessageV2(c.upsert(11, 1)).MustBody()).GetFieldsData()
-	fields[len(fields)-1].FieldName = "pk"
-	insert, err := s.Cluster.MilvusClient.Insert(ctx, &milvuspb.InsertRequest{CollectionName: c.name, Namespace: &namespace, NumRows: 1, FieldsData: fields})
-	s.Require().ErrorContains(merr.CheckRPCCall(insert, err), "namespace")
-	upsert, err := s.Cluster.MilvusClient.Upsert(ctx, &milvuspb.UpsertRequest{CollectionName: c.name, Namespace: &namespace, NumRows: 1, FieldsData: fields})
-	s.Require().ErrorContains(merr.CheckRPCCall(upsert, err), "namespace")
 	ordinary := s.create(ctx)
+	namespace := "tenant"
+	fields := upsertfixture.Insert(message.MustAsMutableUpsertMessageV2(ordinary.upsert(11, 1)).MustBody()).GetFieldsData()
+	fields[len(fields)-1].FieldName = "pk"
+	insert, err := s.Cluster.MilvusClient.Insert(ctx, &milvuspb.InsertRequest{CollectionName: ordinary.name, Namespace: &namespace, NumRows: 1, FieldsData: fields})
+	s.Require().ErrorContains(merr.CheckRPCCall(insert, err), "namespace")
+	upsert, err := s.Cluster.MilvusClient.Upsert(ctx, &milvuspb.UpsertRequest{CollectionName: ordinary.name, Namespace: &namespace, NumRows: 1, FieldsData: fields})
+	s.Require().ErrorContains(merr.CheckRPCCall(upsert, err), "namespace")
 	ordinaryProducer := rawProducer(s.T(), ctx, s.Cluster, ordinary.vchannel)
 	defer ordinaryProducer.Close()
 	_, err = ordinaryProducer.Append(ctx, ordinary.upsert(11, 1))
