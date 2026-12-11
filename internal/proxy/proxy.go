@@ -394,6 +394,11 @@ func (node *Proxy) Start() error {
 	}
 	mlog.Debug(node.ctx, "start id allocator done", mlog.String("role", typeutil.ProxyRole))
 
+	nodeID := paramtable.GetStringNodeID()
+	metrics.ProxyExecuteDQLAttemptsTotal.WithLabelValues(nodeID)
+	metrics.ProxyExecuteDQLRetriesTotal.WithLabelValues(nodeID, executeDQLRetryRateLimit)
+	metrics.ProxyExecuteDQLRetriesTotal.WithLabelValues(nodeID, executeDQLRetryQueueFull)
+
 	// Start callbacks
 	for _, cb := range node.startCallbacks {
 		cb()
@@ -425,16 +430,15 @@ func (node *Proxy) Stop() error {
 		}
 	}()
 
-	if node.rowIDAllocator != nil {
-		node.rowIDAllocator.Close()
-		mlog.Info(node.ctx, "close id allocator", mlog.String("role", typeutil.ProxyRole))
-	}
-
 	if node.sched != nil {
 		node.sched.Close()
 		mlog.Info(node.ctx, "close scheduler", mlog.String("role", typeutil.ProxyRole))
 	}
 
+	if node.rowIDAllocator != nil {
+		node.rowIDAllocator.Close()
+		mlog.Info(node.ctx, "close id allocator", mlog.String("role", typeutil.ProxyRole))
+	}
 	for _, cb := range node.closeCallbacks {
 		cb()
 	}

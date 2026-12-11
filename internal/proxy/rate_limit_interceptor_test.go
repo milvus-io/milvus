@@ -28,6 +28,8 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -44,6 +46,7 @@ import (
 )
 
 type limiterMock struct {
+	checkErr          error
 	limit             bool
 	rate              float64
 	quotaStates       []milvuspb.QuotaState
@@ -51,6 +54,9 @@ type limiterMock struct {
 }
 
 func (l *limiterMock) Check(dbID int64, collectionIDToPartIDs map[int64][]int64, rt internalpb.RateType, n int) error {
+	if l.checkErr != nil {
+		return l.checkErr
+	}
 	if l.rate == 0 {
 		return merr.ErrServiceQuotaExceeded
 	}
@@ -441,6 +447,37 @@ func TestRateLimitInterceptor(t *testing.T) {
 	})
 }
 
+func TestExecuteDQLRateLimitInterceptorNormalizesLimiterErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want error
+	}{
+		{"invalid argument", status.Error(codes.InvalidArgument, "invalid quota request"), merr.ErrParameterInvalid},
+		{"deadline", status.Error(codes.DeadlineExceeded, "quota timed out"), context.DeadlineExceeded},
+		{"canceled", status.Error(codes.Canceled, "quota canceled"), context.Canceled},
+		{"milvus rate limit", merr.ErrServiceRateLimit, merr.ErrServiceRateLimit},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			cache := NewMockCache(t)
+			cache.EXPECT().GetDatabaseInfo(ctx, "db1").Return(&databaseInfo{DBID: 100}, nil)
+			cache.EXPECT().GetCollectionID(ctx, "db1", "foo").Return(int64(10), nil)
+			interceptor := ExecuteDQLRateLimitInterceptor(func() Cache { return cache }, &limiterMock{checkErr: tc.err})
+			response, err := interceptor(ctx, &milvuspb.SearchRequest{
+				DbName: "db1", CollectionName: "foo", Nq: 1,
+			}, &grpc.UnaryServerInfo{}, func(context.Context, any) (any, error) {
+				t.Fatal("search must not run after a quota failure")
+				return nil, nil
+			})
+			require.NoError(t, err)
+			result, ok := response.(*milvuspb.SearchResults)
+			require.True(t, ok)
+			require.Equal(t, merr.Code(tc.want), result.GetStatus().GetCode())
+			require.Equal(t, merr.GetErrorType(tc.want) == merr.InputError, result.GetStatus().GetExtraInfo()[merr.InputErrorFlagKey] == "true")
+		})
+	}
+}
 func TestRateLimitInterceptor_ZeroTokenRequestsBypassLimiter(t *testing.T) {
 	quotaConfig := &Params.QuotaConfig.QuotaAndLimitsEnabled
 	originalValue := quotaConfig.GetValue()
