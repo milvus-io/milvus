@@ -23,6 +23,7 @@ import (
 	"os"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bytedance/mockey"
@@ -60,7 +61,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/retry"
-	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -2570,7 +2570,6 @@ func TestUpdateDelegatorSchemaRejectsIncompatibleBM25FunctionChange(t *testing.T
 		lifetime:                   lifetime.NewLifetime(lifetime.Working),
 		distribution:               NewDistribution("test-channel", NewChannelQueryView(nil, nil, nil, initialTargetVersion)),
 		deleteBuffer:               deletebuffer.NewListDeleteBuffer[*deletebuffer.Item](0, 0, []string{"1", "test-channel"}),
-		tsCond:                     syncutil.NewContextCond(&sync.Mutex{}),
 		latestRequiredMVCCTimeTick: atomic.NewUint64(0),
 		bm25Functions:              newBM25FunctionSet(oldSchema),
 	}
@@ -2603,7 +2602,6 @@ func TestUpdateSchemaSyncsAdditiveIDFOracleFunctions(t *testing.T) {
 		distribution:               NewDistribution("test-channel", NewChannelQueryView(nil, nil, nil, initialTargetVersion)),
 		workerManager:              workerManager,
 		deleteBuffer:               deletebuffer.NewListDeleteBuffer[*deletebuffer.Item](0, 0, []string{"1", "test-channel"}),
-		tsCond:                     syncutil.NewContextCond(&sync.Mutex{}),
 		latestRequiredMVCCTimeTick: atomic.NewUint64(0),
 	}
 	oldOracle := NewIDFOracle("test-channel", oldSchema.GetFunctions())
@@ -2641,7 +2639,6 @@ func TestUpdateSchemaDoesNotSyncIDFOracleWhenWorkerUpdateFails(t *testing.T) {
 		distribution:               NewDistribution("test-channel", NewChannelQueryView(nil, nil, nil, initialTargetVersion)),
 		workerManager:              workerManager,
 		deleteBuffer:               deletebuffer.NewListDeleteBuffer[*deletebuffer.Item](0, 0, []string{"1", "test-channel"}),
-		tsCond:                     syncutil.NewContextCond(&sync.Mutex{}),
 		latestRequiredMVCCTimeTick: atomic.NewUint64(0),
 	}
 	oldOracle := NewIDFOracle("test-channel", oldSchema.GetFunctions())
@@ -2672,7 +2669,6 @@ func TestUpdateSchemaInitializesIDFOracleWhenBM25Added(t *testing.T) {
 		distribution:               NewDistribution("test-channel", NewChannelQueryView(nil, nil, nil, initialTargetVersion)),
 		workerManager:              workerManager,
 		deleteBuffer:               deletebuffer.NewListDeleteBuffer[*deletebuffer.Item](0, 0, []string{"1", "test-channel"}),
-		tsCond:                     syncutil.NewContextCond(&sync.Mutex{}),
 		latestRequiredMVCCTimeTick: atomic.NewUint64(0),
 	}
 	defer sd.Close()
@@ -2706,7 +2702,6 @@ func TestUpdateDelegatorSchemaUsesAppliedBM25FunctionsForValidation(t *testing.T
 		lifetime:                   lifetime.NewLifetime(lifetime.Working),
 		distribution:               NewDistribution("test-channel", NewChannelQueryView(nil, nil, nil, initialTargetVersion)),
 		deleteBuffer:               deletebuffer.NewListDeleteBuffer[*deletebuffer.Item](0, 0, []string{"1", "test-channel"}),
-		tsCond:                     syncutil.NewContextCond(&sync.Mutex{}),
 		latestRequiredMVCCTimeTick: atomic.NewUint64(0),
 		bm25Functions:              newBM25FunctionSet(oldSchema),
 	}
@@ -2747,7 +2742,6 @@ func TestUpdateSchemaSyncsFunctionRunnerMetadata(t *testing.T) {
 		distribution:               NewDistribution("test-channel", NewChannelQueryView(nil, nil, nil, initialTargetVersion)),
 		workerManager:              workerManager,
 		deleteBuffer:               deletebuffer.NewListDeleteBuffer[*deletebuffer.Item](0, 0, []string{"1", "test-channel"}),
-		tsCond:                     syncutil.NewContextCond(&sync.Mutex{}),
 		latestRequiredMVCCTimeTick: atomic.NewUint64(0),
 	}
 	defer sd.Close()
@@ -2801,7 +2795,6 @@ func TestUpdateSchemaReturnsInvalidFunctionMetadata(t *testing.T) {
 		distribution:               NewDistribution("test-channel", NewChannelQueryView(nil, nil, nil, initialTargetVersion)),
 		workerManager:              workerManager,
 		deleteBuffer:               deletebuffer.NewListDeleteBuffer[*deletebuffer.Item](0, 0, []string{"1", "test-channel"}),
-		tsCond:                     syncutil.NewContextCond(&sync.Mutex{}),
 		latestRequiredMVCCTimeTick: atomic.NewUint64(0),
 	}
 	defer sd.Close()
@@ -2860,7 +2853,6 @@ func TestUpdateSchemaUpdatesDelegatorRuntimeAfterCollectionAdvanced(t *testing.T
 		distribution:               NewDistribution("test-channel", NewChannelQueryView(nil, nil, nil, initialTargetVersion)),
 		workerManager:              workers,
 		deleteBuffer:               deletebuffer.NewListDeleteBuffer[*deletebuffer.Item](0, 0, []string{"1", "test-channel"}),
-		tsCond:                     syncutil.NewContextCond(&sync.Mutex{}),
 		latestRequiredMVCCTimeTick: atomic.NewUint64(0),
 	}
 	defer sd.Close()
@@ -2898,7 +2890,6 @@ func TestUpdateDelegatorSchemaSerializesConcurrentUpdates(t *testing.T) {
 		lifetime:                   lifetime.NewLifetime(lifetime.Working),
 		distribution:               NewDistribution("test-channel", NewChannelQueryView(nil, nil, nil, initialTargetVersion)),
 		deleteBuffer:               deletebuffer.NewListDeleteBuffer[*deletebuffer.Item](0, 0, []string{"1", "test-channel"}),
-		tsCond:                     syncutil.NewContextCond(&sync.Mutex{}),
 		latestRequiredMVCCTimeTick: atomic.NewUint64(0),
 	}
 	defer sd.Close()
@@ -2950,7 +2941,6 @@ func TestUpdateDelegatorSchemaAdvancesBarrierForSameVersion(t *testing.T) {
 		lifetime:                   lifetime.NewLifetime(lifetime.Working),
 		distribution:               NewDistribution("test-channel", NewChannelQueryView(nil, nil, nil, initialTargetVersion)),
 		deleteBuffer:               deletebuffer.NewListDeleteBuffer[*deletebuffer.Item](0, 0, []string{"1", "test-channel"}),
-		tsCond:                     syncutil.NewContextCond(&sync.Mutex{}),
 		latestRequiredMVCCTimeTick: atomic.NewUint64(0),
 		schemaBarrierTs:            10,
 		bm25Functions:              newBM25FunctionSet(oldSchema),
@@ -2984,7 +2974,6 @@ func TestUpdateSchemaReplayDoesNotRollBackCollection(t *testing.T) {
 		workerManager:              workerManager,
 		schemaBarrierTs:            100,
 		deleteBuffer:               deletebuffer.NewListDeleteBuffer[*deletebuffer.Item](0, 0, []string{"1", "test-channel"}),
-		tsCond:                     syncutil.NewContextCond(&sync.Mutex{}),
 		latestRequiredMVCCTimeTick: atomic.NewUint64(0),
 	}
 	defer sd.Close()
@@ -3263,9 +3252,7 @@ func TestDelegatorCatchingUpStreamingData(t *testing.T) {
 
 		sd := &shardDelegator{
 			vchannelName:               "test-channel",
-			latestTsafe:                atomic.NewUint64(0),
 			catchingUpStreamingData:    atomic.NewBool(true),
-			tsCond:                     syncutil.NewContextCond(&sync.Mutex{}),
 			latestRequiredMVCCTimeTick: atomic.NewUint64(0),
 		}
 
@@ -3287,9 +3274,7 @@ func TestDelegatorCatchingUpStreamingData(t *testing.T) {
 		var notifiedChannels []string
 		sd := &shardDelegator{
 			vchannelName:               "test-channel",
-			latestTsafe:                atomic.NewUint64(0),
 			catchingUpStreamingData:    atomic.NewBool(true),
-			tsCond:                     syncutil.NewContextCond(&sync.Mutex{}),
 			latestRequiredMVCCTimeTick: atomic.NewUint64(0),
 			leaderViewUpdatedCallback: func(channel string) {
 				notifiedChannels = append(notifiedChannels, channel)
@@ -3311,9 +3296,7 @@ func TestDelegatorCatchingUpStreamingData(t *testing.T) {
 
 		sd := &shardDelegator{
 			vchannelName:               "test-channel",
-			latestTsafe:                atomic.NewUint64(0),
 			catchingUpStreamingData:    atomic.NewBool(true),
-			tsCond:                     syncutil.NewContextCond(&sync.Mutex{}),
 			latestRequiredMVCCTimeTick: atomic.NewUint64(0),
 		}
 
@@ -3335,9 +3318,7 @@ func TestDelegatorCatchingUpStreamingData(t *testing.T) {
 
 		sd := &shardDelegator{
 			vchannelName:               "test-channel",
-			latestTsafe:                atomic.NewUint64(0),
 			catchingUpStreamingData:    atomic.NewBool(true),
-			tsCond:                     syncutil.NewContextCond(&sync.Mutex{}),
 			latestRequiredMVCCTimeTick: atomic.NewUint64(0),
 		}
 
@@ -3490,13 +3471,15 @@ func newPartialSearchTestDelegator(t *testing.T) (*shardDelegator, *cluster.Mock
 	worker1, worker2 := cluster.NewMockWorker(t), cluster.NewMockWorker(t)
 	manager.EXPECT().GetWorker(mock.Anything, int64(1)).Return(worker1, nil).Maybe()
 	manager.EXPECT().GetWorker(mock.Anything, int64(2)).Return(worker2, nil).Maybe()
-	return &shardDelegator{
+	sd := &shardDelegator{
 		collectionID: collectionID, vchannelName: channel,
 		collection: segments.NewCollectionWithoutSegcoreForTest(collectionID, schema),
 		lifetime:   lifetime.NewLifetime(lifetime.Working), distribution: dist,
 		workerManager: manager, partitionStats: partitionStats,
-		latestTsafe: atomic.NewUint64(10000), latestRequiredMVCCTimeTick: atomic.NewUint64(0),
-	}, worker1, worker2
+		latestRequiredMVCCTimeTick: atomic.NewUint64(0),
+	}
+	sd.tsafeNotifier.Advance(10000)
+	return sd, worker1, worker2
 }
 
 func partialSearchTestRequest(t *testing.T, sd *shardDelegator, expr string) *querypb.SearchRequest {
@@ -3913,4 +3896,100 @@ func TestFullResultReadsLateTargetSegment(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestWaitTSafeStallTimeout(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	key := params.QueryNodeCfg.WaitTsafeStallTimeout.Key
+	t.Cleanup(func() { require.NoError(t, params.Reset(key)) })
+	for _, duration := range []string{"0s", "-1s", "10ms"} {
+		t.Run(duration, func(t *testing.T) {
+			require.NoError(t, params.Save(key, duration))
+			sd := &shardDelegator{lifetime: lifetime.NewLifetime(lifetime.Working)}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			_, err := sd.waitTSafe(ctx, 10)
+			require.ErrorIs(t, err, merr.ErrChannelTSafeStalled)
+			require.Zero(t, sd.tsafeNotifier.WaiterCount())
+			cancel()
+			_, err = sd.waitTSafe(ctx, 10)
+			require.ErrorIs(t, err, context.Canceled)
+			sd.tsafeNotifier.Advance(10)
+			ts, err := sd.waitTSafe(ctx, 10)
+			require.NoError(t, err)
+			require.EqualValues(t, 10, ts)
+		})
+	}
+}
+
+func (s *DelegatorSuite) TestTSafeTargetedProgressAndClose() {
+	sd := s.delegator.(*shardDelegator)
+	sd.Start()
+	start := sd.GetTSafe()
+	ctx, cancel := context.WithTimeout(s.T().Context(), 5*time.Second)
+	defer cancel()
+	const count = 256
+	near, far := make(chan error, count), make(chan error, count)
+	for i := range count {
+		go func() {
+			if i%2 == 0 {
+				_, err := sd.waitTSafe(ctx, start+100)
+				near <- err
+			} else {
+				_, err := sd.waitTSafe(ctx, start+200)
+				far <- err
+			}
+		}()
+	}
+	s.Require().Eventually(func() bool { return sd.tsafeNotifier.WaiterCount() == count }, time.Second, time.Millisecond)
+	for ts := start + 1; ts <= start+100; ts++ {
+		sd.UpdateTSafe(ts)
+	}
+	for range count / 2 {
+		s.Require().NoError(<-near)
+	}
+	s.Require().EqualValues(count/2, sd.tsafeNotifier.WaiterCount())
+	sd.Close()
+	s.delegator = nil
+	for range count / 2 {
+		s.Require().ErrorIs(<-far, merr.ErrChannelNotAvailable)
+	}
+	s.Require().Zero(sd.tsafeNotifier.WaiterCount())
+}
+
+func (s *DelegatorSuite) TestNewDelegatorConfigRefreshPreservesStartTSafe() {
+	sd := s.delegator.(*shardDelegator)
+	start := sd.GetTSafe()
+	params := paramtable.Get()
+	key := params.QueryNodeCfg.DelegatorPostLoadConcurrencyFactor.Key
+	s.Require().NoError(params.Save(key, "2"))
+	defer params.Reset(key)
+	for range params.QueryNodeCfg.DelegatorPostLoadConcurrencyFactor.GetAsInt() {
+		s.Require().True(sd.postLoadSem.TryAcquire())
+		defer sd.postLoadSem.Release()
+	}
+	s.False(sd.postLoadSem.TryAcquire())
+	s.EqualValues(10000, start)
+	s.Equal(start, sd.GetTSafe())
+}
+
+func TestWaitTSafeSubtargetProgressExtendsWait(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	key := params.QueryNodeCfg.WaitTsafeStallTimeout.Key
+	require.NoError(t, params.Save(key, "1s"))
+	t.Cleanup(func() { require.NoError(t, params.Reset(key)) })
+	synctest.Test(t, func(t *testing.T) {
+		sd := &shardDelegator{lifetime: lifetime.NewLifetime(lifetime.Working), catchingUpStreamingData: atomic.NewBool(false)}
+		done := make(chan error, 1)
+		go func() { _, err := sd.waitTSafe(t.Context(), 4); done <- err }()
+		synctest.Wait()
+		for tick := uint64(1); tick <= 4; tick++ {
+			time.Sleep(600 * time.Millisecond)
+			require.EqualValues(t, 1, sd.tsafeNotifier.WaiterCount())
+			sd.UpdateTSafe(tick)
+		}
+		require.NoError(t, <-done)
+	})
 }

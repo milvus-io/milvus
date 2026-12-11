@@ -40,6 +40,10 @@ import (
 )
 
 func InitSegcore(nodeID int64) error {
+	if err := initcore.InitStorageRuntime(); err != nil {
+		return err
+	}
+
 	cGlogConf := C.CString(path.Join(paramtable.GetBaseTable().GetConfigDir(), paramtable.DefaultGlogConf))
 	C.IndexBuilderInit(cGlogConf)
 	C.free(unsafe.Pointer(cGlogConf))
@@ -91,12 +95,6 @@ func InitSegcore(nodeID int64) error {
 	cGpuMemoryPoolMaxSize := C.uint32_t(paramtable.Get().GpuConfig.MaxSize.GetAsUint32())
 	C.SegcoreSetKnowhereGpuMemoryPoolSize(cGpuMemoryPoolInitSize, cGpuMemoryPoolMaxSize)
 
-	// Apply Arrow IO thread pool capacity from paramtable. Without this call the
-	// pool stays at Arrow's built-in default (kDefaultNumIoThreads = 8), which is
-	// almost always undersized for DataNode under concurrent storage v2 reads
-	// (sort compaction, import, stats). Mirror of the QueryNode wiring in #49208.
-	C.SetArrowIOThreadPoolCapacity(C.int(initcore.ResolveArrowIOThreadPoolCapacity()))
-
 	if err := initcore.InitS3CrtQueueSizes(paramtable.Get()); err != nil {
 		return err
 	}
@@ -129,9 +127,8 @@ func InitSegcore(nodeID int64) error {
 	}
 	initcore.LogLoonReaderConfig(paramtable.Get(), "datanode")
 
-	// Wire hot-reload watchers so capacity / coalescing-limit changes take effect
+	// Wire hot-reload watchers so reader / coalescing-limit changes take effect
 	// without restart, matching QueryNode behavior.
-	initcore.RegisterArrowIOThreadPoolWatchers(paramtable.Get(), "datanode")
 	initcore.RegisterArrowReaderConfigWatchers(paramtable.Get(), "datanode")
 	initcore.RegisterLoonReaderConfigWatchers(paramtable.Get(), "datanode")
 

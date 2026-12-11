@@ -6,7 +6,7 @@ if(NOT TARGET milvus-common)
     message(FATAL_ERROR "milvus-common target not found; add thirdparty/milvus-common before consuming it")
 endif()
 if(NOT TARGET milvus-common::milvus-common)
-    add_library(milvus-common::milvus-common INTERFACE IMPORTED)
+    add_library(milvus-common::milvus-common INTERFACE IMPORTED GLOBAL)
     target_link_libraries(milvus-common::milvus-common INTERFACE milvus-common)
     # The source-built target does not carry interface includes; mirror what
     # the Conan config provided so vendored consumers keep finding headers.

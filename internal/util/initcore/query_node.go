@@ -38,6 +38,7 @@ import (
 	"unsafe"
 
 	"github.com/milvus-io/milvus/internal/util/pathutil"
+	"github.com/milvus-io/milvus/pkg/v3/config"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -58,6 +59,10 @@ func InitQueryNode(ctx context.Context) error {
 
 // doInitQueryNodeOnce initializes query node once.
 func doInitQueryNodeOnce(ctx context.Context) error {
+	if err := InitStorageRuntime(); err != nil {
+		return err
+	}
+
 	nodeID := paramtable.GetNodeID()
 
 	// Deprecated compatibility shim for common.visibilityFilterEnabled. The
@@ -92,6 +97,7 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 
 	SyncPreferFieldDataWhenIndexHasRawData(ctx, paramtable.Get())
 	SyncEnableGrowingSourceFlush(ctx, paramtable.Get())
+	SyncAsyncGrowingIndexBuild(ctx, paramtable.Get())
 
 	cKnowhereThreadPoolSize := C.uint32_t(paramtable.Get().QueryNodeCfg.KnowhereThreadPoolSize.GetAsUint32())
 	C.SegcoreSetKnowhereSearchThreadPoolNum(cKnowhereThreadPoolSize)
@@ -137,6 +143,9 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 	cKnowhereBuildPoolSize := C.uint32_t(knowhereBuildPoolSize)
 	C.SegcoreSetKnowhereBuildThreadPoolNum(cKnowhereBuildPoolSize)
 
+	cGrowingBuildPoolRatio := C.float(paramtable.Get().QueryNodeCfg.InterimIndexBuildParallelRate.GetAsFloat())
+	C.SegcoreSetGrowingIndexBuildPoolRatio(cGrowingBuildPoolRatio)
+
 	cExprBatchSize := C.int64_t(paramtable.Get().QueryNodeCfg.ExprEvalBatchSize.GetAsInt64())
 	C.SetDefaultExprEvalBatchSize(cExprBatchSize)
 
@@ -176,8 +185,6 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 	if err := registerExprCacheFlightConfig(ctx, paramtable.Get(), applyExprCacheFlightConfig); err != nil {
 		return err
 	}
-
-	C.SetArrowIOThreadPoolCapacity(C.int(ResolveArrowIOThreadPoolCapacity()))
 
 	cStorageV2CellTargetSizeBytes := C.int64_t(paramtable.Get().QueryNodeCfg.StorageV2CellTargetSizeBytes.GetAsInt64())
 	C.SetStorageV2CellTargetSizeBytes(cStorageV2CellTargetSizeBytes)
@@ -279,4 +286,41 @@ func SyncEnableGrowingSourceFlush(ctx context.Context, params *paramtable.Compon
 	if v {
 		mlog.Info(ctx, "enableGrowingSourceFlush=true: growing segments retain raw field chunks for StorageV3 growing-source flush")
 	}
+}
+
+// SyncAsyncGrowingIndexBuild pushes the async growing-index first-build switch
+// into segcore and registers a hot-update watcher. SegmentGrowingImpl copies
+// SegcoreConfig at segment creation, so a runtime change only affects growing
+// segments created afterwards.
+func SyncAsyncGrowingIndexBuild(ctx context.Context, params *paramtable.ComponentParam) {
+	var syncMu sync.Mutex
+	syncConfig := func() {
+		syncMu.Lock()
+		defer syncMu.Unlock()
+		C.SegcoreSetEnableAsyncGrowingIndexBuild(
+			C.bool(params.QueryNodeCfg.InterimIndexAsyncBuild.GetAsBool()))
+		C.SegcoreSetAsyncGrowingIndexFinalizeBudgetMs(
+			C.int64_t(params.QueryNodeCfg.InterimIndexAsyncFinalizeBudgetMs.GetAsInt64()))
+		C.SegcoreSetAsyncGrowingIndexCatchupDeadlineMs(
+			C.int64_t(params.QueryNodeCfg.InterimIndexAsyncCatchupDeadlineMs.GetAsInt64()))
+	}
+	params.Watch(params.QueryNodeCfg.InterimIndexAsyncBuild.Key,
+		config.NewHandler("qn.segcore.asyncGrowingBuild", func(evt *config.Event) {
+			syncConfig()
+			mlog.Info(ctx, "asyncGrowingBuild updated, affects growing segments created afterwards",
+				mlog.Bool("value", params.QueryNodeCfg.InterimIndexAsyncBuild.GetAsBool()))
+		}))
+	params.Watch(params.QueryNodeCfg.InterimIndexAsyncFinalizeBudgetMs.Key,
+		config.NewHandler("qn.segcore.asyncGrowingFinalizeBudgetMs", func(evt *config.Event) {
+			syncConfig()
+			mlog.Info(ctx, "asyncGrowingFinalizeBudgetMs updated, affects growing segments created afterwards",
+				mlog.Int64("value", params.QueryNodeCfg.InterimIndexAsyncFinalizeBudgetMs.GetAsInt64()))
+		}))
+	params.Watch(params.QueryNodeCfg.InterimIndexAsyncCatchupDeadlineMs.Key,
+		config.NewHandler("qn.segcore.asyncGrowingCatchupDeadlineMs", func(evt *config.Event) {
+			syncConfig()
+			mlog.Info(ctx, "asyncGrowingCatchupDeadlineMs updated, affects growing segments created afterwards",
+				mlog.Int64("value", params.QueryNodeCfg.InterimIndexAsyncCatchupDeadlineMs.GetAsInt64()))
+		}))
+	syncConfig()
 }
