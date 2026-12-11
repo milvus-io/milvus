@@ -576,6 +576,8 @@ func TestServiceParam(t *testing.T) {
 
 		assert.Equal(t, Params.GcpCredentialJSON.GetValue(), "")
 
+		assert.False(t, Params.AzureForceFlatNamespace.GetAsBool())
+
 		t.Logf("Minio BucketName = %s", Params.BucketName.GetValue())
 
 		t.Logf("Minio rootpath = %s", Params.RootPath.GetValue())

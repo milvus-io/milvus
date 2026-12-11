@@ -20,10 +20,12 @@
 #include <filesystem>
 #include <string>
 
+#include "common/EasyAssert.h"
 #include "common/type_c.h"
 #include "milvus-storage/properties.h"
 #include "storage/StorageV2FSCache.h"
 #include "storage/loon_ffi/util.h"
+#include "storage/storage_c.h"
 
 namespace {
 
@@ -101,4 +103,28 @@ TEST(StorageV2FSCacheLocalRootTest, InternalPropertiesUseSlashForLocal) {
         *remote_props, PROPERTY_FS_ROOT_PATH);
     ASSERT_TRUE(remote_root.ok());
     EXPECT_EQ(remote_root.ValueOrDie(), "files");
+}
+
+TEST(StorageProperties, AzureForceFlatNamespaceIsNodeLocal) {
+    const auto restore =
+        folly::makeGuard([] { InitAzureForceFlatNamespace(false); });
+    CStorageConfig config{};
+    config.storage_type = "remote";
+    config.cloud_provider = "azure";
+    config.address = "core.windows.net";
+    config.bucket_name = "container";
+    config.root_path = "files";
+    config.access_key_id = "account";
+    const auto force_flat = [&] {
+        return milvus_storage::api::GetValue<bool>(
+                   *MakeInternalPropertiesFromStorageConfig(config),
+                   PROPERTY_FS_AZURE_FORCE_FLAT_NAMESPACE)
+            .ValueOrDie();
+    };
+    EXPECT_FALSE(force_flat());
+
+    // Published once per process; configs from job messages follow it.
+    const auto status = InitAzureForceFlatNamespace(true);
+    ASSERT_EQ(status.error_code, milvus::Success);
+    EXPECT_TRUE(force_flat());
 }

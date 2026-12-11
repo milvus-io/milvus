@@ -224,6 +224,12 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 		return err
 	}
 
+	// Before InitStorageV2FileSystem, which builds the first storage properties.
+	err = InitAzureForceFlatNamespace(paramtable.Get())
+	if err != nil {
+		return err
+	}
+
 	err = InitStorageV2FileSystem(paramtable.Get())
 	if err != nil {
 		return err
