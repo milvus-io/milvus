@@ -28,6 +28,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -46,6 +47,7 @@ type grpcTestClientStream[Request, Response any] struct {
 	grpc.ClientStream
 	ctx       context.Context
 	request   Request
+	sent      []Request
 	response  Response
 	recvErr   error
 	recvCalls int
@@ -53,6 +55,7 @@ type grpcTestClientStream[Request, Response any] struct {
 
 func (s *grpcTestClientStream[Request, Response]) Send(request Request) error {
 	s.request = request
+	s.sent = append(s.sent, request)
 	return nil
 }
 
@@ -220,4 +223,36 @@ func TestGRPCReduceStreamConcurrentClose(t *testing.T) {
 			require.ErrorIs(t, err, io.ErrClosedPipe)
 		})
 	}
+}
+
+func TestSearchGRPCReduceStreamPullCredits(t *testing.T) {
+	client := &grpcTestClient{}
+	chunk := &internalpb.SearchResults{}
+	client.search.response = &viewpb.SearchOnViewStreamResponse{
+		Payload: &viewpb.SearchOnViewStreamResponse_Chunk{Chunk: chunk},
+	}
+
+	req := &viewpb.SearchOnViewRequest{}
+	stream, err := NewSearchGRPCReduceStream(WithSearchStreamPullCredits(t.Context()), client, req)
+	require.NoError(t, err)
+	defer stream.Close()
+
+	md, ok := metadata.FromOutgoingContext(client.search.ctx)
+	require.True(t, ok)
+	require.Equal(t, []string{"1"}, md.Get(SearchStreamPullMetadataKey))
+	require.Len(t, client.search.sent, 1)
+	require.Same(t, req, client.search.sent[0].GetRequest())
+
+	// Chunk #1 uses the initial credit from metadata (no extra doorbell sent).
+	got, err := stream.Recv()
+	require.NoError(t, err)
+	require.Same(t, chunk, got)
+	require.Len(t, client.search.sent, 1)
+
+	// Chunk #2 sends an empty SearchOnViewStreamRequest{} doorbell (+1 credit).
+	got, err = stream.Recv()
+	require.NoError(t, err)
+	require.Same(t, chunk, got)
+	require.Len(t, client.search.sent, 2)
+	require.Nil(t, client.search.sent[1].GetPayload())
 }

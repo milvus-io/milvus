@@ -2916,10 +2916,11 @@ type proxyConfig struct {
 
 	GracefulStopTimeout ParamItem `refreshable:"true"`
 
-	SlowQuerySpanInSeconds ParamItem `refreshable:"true"`
-	QueryNodePoolingSize   ParamItem `refreshable:"false"`
-	EnableReduceStream     ParamItem `refreshable:"true"`
-	ReduceStreamChunkBytes ParamItem `refreshable:"true"`
+	SlowQuerySpanInSeconds        ParamItem `refreshable:"true"`
+	QueryNodePoolingSize          ParamItem `refreshable:"false"`
+	EnableReduceStream            ParamItem `refreshable:"true"`
+	ReduceStreamChunkBytes        ParamItem `refreshable:"true"`
+	EnableReduceStreamPullCredits ParamItem `refreshable:"true"`
 
 	HybridSearchRequeryPolicy     ParamItem `refreshable:"true"`
 	SearchPlaceholderLogRateLimit ParamItem `refreshable:"true"`
@@ -3788,6 +3789,15 @@ Disabled if the value is less or equal to 0.`,
 		},
 	}
 	p.ReduceStreamChunkBytes.Init(base.mgr)
+
+	p.EnableReduceStreamPullCredits = ParamItem{
+		Key:          "proxy.queryView.enableReduceStreamPullCredits",
+		Version:      "3.1.0",
+		DefaultValue: "false",
+		Doc:          "Refreshable. Enable zero-proto bidirectional pull pacing on eligible ordinary SearchOnViewStream RPCs so losing work nodes pause after Chunk 1 instead of filling the HTTP/2 send window.",
+		Export:       true,
+	}
+	p.EnableReduceStreamPullCredits.Init(base.mgr)
 }
 
 // /////////////////////////////////////////////////////////////////////////////

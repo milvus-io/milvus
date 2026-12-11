@@ -1666,6 +1666,8 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 	// Refresh applies to new requests, not retries or Hybrid sub-searches.
 	enableReduceStream := paramtable.Get().ProxyCfg.EnableReduceStream.GetAsBool()
 	reduceStreamChunkBytes := paramtable.Get().ProxyCfg.ReduceStreamChunkBytes.GetAsInt()
+	enablePullCredits := enableReduceStream && !t.GetIsAdvanced() &&
+		paramtable.Get().ProxyCfg.EnableReduceStreamPullCredits.GetAsBool()
 	searchRequest := t.SearchRequest
 	if enableReduceStream && len(t.orderByFields) > 0 &&
 		(t.GetGroupByFieldId() > 0 || len(t.GetGroupByFieldIds()) > 0) {
@@ -1689,6 +1691,7 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 			BarrierMVCC:            t.MvccTimestamp,
 			AllowStreaming:         enableReduceStream,
 			ReduceStreamChunkBytes: reduceStreamChunkBytes,
+			EnablePullCredits:      enablePullCredits,
 			RetryErrors:            retryErrors,
 		})
 		if err != nil {

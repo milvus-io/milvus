@@ -164,15 +164,16 @@ func newShardViewQueryClient(
 
 // ShardSearchRequest contains the parameters for a shard-level search execution.
 type ShardSearchRequest struct {
-	TotalChannelNum int32
-	VChannel        string
-	Req             *internalpb.SearchRequest
-	MVCC            *viewpb.QueryPlanMVCC
-	BarrierMVCC     uint64
-	Reducer         reducer.SearchResultReducer
-	retryErrors     []error
-	setupCtx        context.Context          // Cancels initial shard setup if another vchannel fails.
-	registerCancel  func(context.CancelFunc) // Registers worker cancellation during initial setup only.
+	TotalChannelNum   int32
+	VChannel          string
+	Req               *internalpb.SearchRequest
+	MVCC              *viewpb.QueryPlanMVCC
+	BarrierMVCC       uint64
+	Reducer           reducer.SearchResultReducer
+	enablePullCredits bool
+	retryErrors       []error
+	setupCtx          context.Context          // Cancels initial shard setup if another vchannel fails.
+	registerCancel    func(context.CancelFunc) // Registers worker cancellation during initial setup only.
 }
 
 // ShardQueryRequest contains the parameters for a shard-level query (retrieve) execution.
@@ -342,7 +343,11 @@ func (s *shardViewQueryClient) SearchStreams(
 					}
 					workerRequest := proto.Clone(plannedRequest).(*internalpb.SearchRequest)
 					workerRequest.MvccTimestamp = legacyMVCCForNode(plan.GetMvcc(), node)
-					stream, err := s.queryServiceClient.SearchOnViewStream(workerContexts[index], node, &viewpb.SearchOnViewRequest{
+					workerCtx := workerContexts[index]
+					if req.enablePullCredits && !req.Req.GetIsAdvanced() {
+						workerCtx = reduce.WithSearchStreamPullCredits(workerCtx)
+					}
+					stream, err := s.queryServiceClient.SearchOnViewStream(workerCtx, node, &viewpb.SearchOnViewRequest{
 						LegacyReq: workerRequest, SegmentSelection: segmentSelection, ShardId: shardID.IntoProto(),
 						Version: plan.Version, Mvcc: plan.GetMvcc(), StreamChunkBytes: int64(chunkBytes), ExecutionOptions: stage.options,
 					})

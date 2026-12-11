@@ -319,6 +319,9 @@ func (e *DirectSegmentTaskExecutor) OpenSearchStream(
 		closeOpened()
 		return nil, false, err
 	}
+	if ord, ok := stream.(*searchreducestream.OrderedReduceStream); ok && reduce.SearchStreamPullGateEnabled(ctx) {
+		ord.WithChunkMaxHits(int(batchSize))
+	}
 	return &observedSearchReduceStream{
 		ReduceStream: stream,
 		onClose: func(emittedChunks int64) {

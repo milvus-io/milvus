@@ -19,11 +19,13 @@ package reduce
 import (
 	"context"
 	"io"
+	"strconv"
 	"sync"
 	"sync/atomic"
 
 	"github.com/cockroachdb/errors"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -31,18 +33,114 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
+// SearchStreamPullMetadataKey is the gRPC metadata header opting an ordinary
+// SearchOnViewStream RPC into zero-proto bidirectional pull pacing. Its value
+// is the initial Chunk credit count (currently "1").
+const SearchStreamPullMetadataKey = "search-stream-pull"
+
+type (
+	searchStreamPullCreditsCtxKey struct{}
+	searchStreamPullGateCtxKey    struct{}
+)
+
+// WithSearchStreamPullCredits marks ctx so NewSearchGRPCReduceStream opts the
+// outgoing SearchOnViewStream RPC into zero-proto pull pacing.
+func WithSearchStreamPullCredits(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, searchStreamPullCreditsCtxKey{}, true)
+}
+
+// SearchStreamPullCreditsEnabled reports whether ctx opted into client-side
+// SearchOnViewStream pull pacing.
+func SearchStreamPullCreditsEnabled(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	enabled, _ := ctx.Value(searchStreamPullCreditsCtxKey{}).(bool)
+	return enabled
+}
+
+// SearchStreamPullGate paces a server-side bidirectional SearchOnViewStream so
+// each Chunk pull waits for an explicit credit before reading from its source.
+// A nil gate represents legacy push mode and is a no-op.
+type SearchStreamPullGate struct {
+	recv    func() (*viewpb.SearchOnViewStreamRequest, error)
+	credits int64
+}
+
+// NewSearchStreamPullGate inspects incoming gRPC metadata on stream.Context().
+// Returns nil when the client did not opt into pull pacing (legacy push mode).
+func NewSearchStreamPullGate(stream interface {
+	Context() context.Context
+	Recv() (*viewpb.SearchOnViewStreamRequest, error)
+}) *SearchStreamPullGate {
+	if stream == nil {
+		return nil
+	}
+	vals := metadata.ValueFromIncomingContext(stream.Context(), SearchStreamPullMetadataKey)
+	if len(vals) == 0 {
+		return nil
+	}
+	initial, err := strconv.ParseInt(vals[0], 10, 64)
+	if err != nil || initial <= 0 {
+		return nil
+	}
+	return &SearchStreamPullGate{
+		recv:    stream.Recv,
+		credits: initial,
+	}
+}
+
+// Wait consumes one available credit or blocks on stream.Recv() for an empty
+// follow-up SearchOnViewStreamRequest doorbell (+1 credit).
+func (g *SearchStreamPullGate) Wait() error {
+	if g == nil {
+		return nil
+	}
+	if g.credits > 0 {
+		g.credits--
+		return nil
+	}
+	_, err := g.recv()
+	return err
+}
+
+// WithSearchStreamPullGate attaches gate to ctx so downstream stream openers
+// know the RPC is pull-paced.
+func WithSearchStreamPullGate(ctx context.Context, gate *SearchStreamPullGate) context.Context {
+	if gate == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, searchStreamPullGateCtxKey{}, gate)
+}
+
+// SearchStreamPullGateEnabled reports whether ctx carries an active server-side
+// SearchStreamPullGate.
+func SearchStreamPullGateEnabled(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	gate, _ := ctx.Value(searchStreamPullGateCtxKey{}).(*SearchStreamPullGate)
+	return gate != nil
+}
+
 // grpcReduceStream shares the lifecycle of Query and Search RPCs; constructors
 // retain their typed request/response handling and existing error contracts.
 type grpcReduceStream[T any] struct {
 	recv         func() (T, error)  // Receives and unwraps one operation-specific response.
+	sendDoorbell func() error       // Optional zero-proto +1 credit doorbell sent before Recv #2+.
 	closeSend    func() error       // Closes the request-scoped RPC's send side.
 	cancel       context.CancelFunc // Cancels the RPC and unblocks Recv.
 	interruptErr func() error       // Preserves the operation's unimplemented Interrupt error.
 
-	closeOnce sync.Once   // Ensures the RPC is closed once.
-	closeErr  error       // Result of closing the client send side.
-	closed    atomic.Bool // Records Close across concurrent Recv and Close calls.
-	finished  bool        // Whether the server has returned EOF.
+	sendMu      sync.Mutex  // Serializes doorbell Send with CloseSend on concurrent Close.
+	closeOnce   sync.Once   // Ensures the RPC is closed once.
+	closeErr    error       // Result of closing the client send side.
+	closed      atomic.Bool // Records Close across concurrent Recv and Close calls.
+	receivedOne bool        // Tracks whether Chunk #1 has already been read.
+	finished    bool        // Whether the server has returned EOF.
 }
 
 // NewQueryGRPCReduceStream opens QueryOnViewStream and sends its initial request.
@@ -103,7 +201,11 @@ func NewSearchGRPCReduceStream(ctx context.Context, client viewpb.ViewQueryServi
 		return nil, merr.WrapErrServiceInternalMsg("NewGRPCReduceStream requires a SearchOnView request")
 	}
 
+	pullCredits := SearchStreamPullCreditsEnabled(ctx)
 	streamContext, cancel := context.WithCancel(ctx)
+	if pullCredits {
+		streamContext = metadata.AppendToOutgoingContext(streamContext, SearchStreamPullMetadataKey, "1")
+	}
 	clientStream, err := client.SearchOnViewStream(streamContext)
 	if err != nil {
 		cancel()
@@ -116,6 +218,13 @@ func NewSearchGRPCReduceStream(ctx context.Context, client viewpb.ViewQueryServi
 		cancel()
 		_ = clientStream.CloseSend()
 		return nil, err
+	}
+
+	var sendDoorbell func() error
+	if pullCredits {
+		sendDoorbell = func() error {
+			return clientStream.Send(&viewpb.SearchOnViewStreamRequest{})
+		}
 	}
 
 	return &grpcReduceStream[*internalpb.SearchResults]{
@@ -135,8 +244,9 @@ func NewSearchGRPCReduceStream(ctx context.Context, client viewpb.ViewQueryServi
 			}
 			return nil, merr.WrapErrServiceInternalMsg("SearchOnViewStream returned response without a payload")
 		},
-		closeSend: clientStream.CloseSend,
-		cancel:    cancel,
+		sendDoorbell: sendDoorbell,
+		closeSend:    clientStream.CloseSend,
+		cancel:       cancel,
 		interruptErr: func() error {
 			return merr.WrapErrServiceUnimplemented(status.Error(codes.Unimplemented, "gRPC ReduceStream Interrupt is not implemented"))
 		},
@@ -151,11 +261,24 @@ func (s *grpcReduceStream[T]) Recv() (T, error) {
 	if s.closed.Load() {
 		return zero, io.ErrClosedPipe
 	}
+	if s.receivedOne && s.sendDoorbell != nil {
+		s.sendMu.Lock()
+		if !s.closed.Load() {
+			// Send an empty SearchOnViewStreamRequest doorbell (+1 credit).
+			// Ignore send errors (such as io.EOF on an older push-mode server
+			// that already finished) so Recv delivers the authoritative result.
+			_ = s.sendDoorbell()
+		}
+		s.sendMu.Unlock()
+	}
 
 	chunk, err := s.recv()
 	if errors.Is(err, io.EOF) {
 		s.finished = true
 		return zero, io.EOF
+	}
+	if err == nil {
+		s.receivedOne = true
 	}
 	return chunk, err
 }
@@ -163,8 +286,11 @@ func (s *grpcReduceStream[T]) Recv() (T, error) {
 func (s *grpcReduceStream[T]) Close() error {
 	s.closeOnce.Do(func() {
 		s.closed.Store(true)
-		s.closeErr = s.closeSend()
+		// Cancel first so any blocked Send/Recv unwinds before sendMu is acquired.
 		s.cancel()
+		s.sendMu.Lock()
+		s.closeErr = s.closeSend()
+		s.sendMu.Unlock()
 	})
 	return s.closeErr
 }

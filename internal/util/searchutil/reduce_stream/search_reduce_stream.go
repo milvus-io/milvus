@@ -342,6 +342,7 @@ type OrderedReduceStream struct {
 	nq                        int64                     // Number of query vectors in the request.
 	topK                      int64                     // Requested candidate window, or group count for Search Group By.
 	chunkBytes                int                       // Reducible-payload byte threshold for output Chunks.
+	chunkMaxHits              int                       // Optional hit-count cap per output Chunk (0 = unlimited).
 	metricType                string                    // Search metric carried by child and output Chunks.
 	currentQuery              int64                     // Query vector currently being reduced.
 	emittedPerQuery           []int64                   // Number of Units emitted for each query vector.
@@ -439,6 +440,16 @@ func NewHybridGroupReduceStream(request *internalpb.SearchRequest, childStreams 
 	return stream, nil
 }
 
+// WithChunkMaxHits caps the number of Units emitted in each output Chunk so
+// pull-paced workers yield small-payload Chunks promptly instead of buffering
+// fullTopK into chunkBytes. Non-positive values keep byte-only chunking.
+func (s *OrderedReduceStream) WithChunkMaxHits(maxHits int) *OrderedReduceStream {
+	if maxHits > 0 {
+		s.chunkMaxHits = maxHits
+	}
+	return s
+}
+
 // Recv returns the next ordered Search Chunk.
 func (s *OrderedReduceStream) Recv() (*internalpb.SearchResults, error) {
 	s.recvMu.Lock()
@@ -502,7 +513,9 @@ func (s *OrderedReduceStream) allocBuffer() *orderedOutputBuffer {
 }
 
 func (s *OrderedReduceStream) isChunkReady(outputBuffer *orderedOutputBuffer) bool {
-	return outputBuffer.byteSize >= s.chunkBytes || s.currentQuery >= s.nq
+	return outputBuffer.byteSize >= s.chunkBytes ||
+		(s.chunkMaxHits > 0 && len(outputBuffer.units) >= s.chunkMaxHits) ||
+		s.currentQuery >= s.nq
 }
 
 func (s *OrderedReduceStream) getReadyBuffers() ([]*orderedChildBuffer, error) {

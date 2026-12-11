@@ -22,6 +22,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1176,4 +1177,181 @@ func TestSearchOnViewStreamSegmentIteratorFallbackReusesTasks(t *testing.T) {
 	require.Equal(t, 1, provider.acquireCalls)
 	require.Equal(t, 1, scheduler.searchCalls)
 	require.Equal(t, 1, tasks.releaseCount)
+}
+
+type legacyPushOnlySearchServer struct {
+	viewpb.UnimplementedViewQueryServiceServer
+	chunks []*internalpb.SearchResults
+}
+
+func (s *legacyPushOnlySearchServer) SearchOnViewStream(stream viewpb.ViewQueryService_SearchOnViewStreamServer) error {
+	if _, err := stream.Recv(); err != nil {
+		return err
+	}
+	// Simulates an older server that ignores search-stream-pull metadata and
+	// pushes all Chunks immediately before returning EOF.
+	for _, chunk := range s.chunks {
+		if err := stream.Send(&viewpb.SearchOnViewStreamResponse{
+			Payload: &viewpb.SearchOnViewStreamResponse_Chunk{Chunk: chunk},
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type signaledSearchTasks struct {
+	tasks    []SearchSegmentTask
+	released chan struct{}
+	once     sync.Once
+}
+
+func (t *signaledSearchTasks) Tasks() []SearchSegmentTask { return t.tasks }
+func (t *signaledSearchTasks) Release() {
+	t.once.Do(func() { close(t.released) })
+}
+
+func TestSearchOnViewStreamPullCreditsPacingAndFallback(t *testing.T) {
+	t.Run("losing worker pauses after Chunk 1 even with 12-byte hits and 256KiB chunkBytes", func(t *testing.T) {
+		const (
+			topK      = int64(20)
+			batchSize = 4
+		)
+		var segPulls atomic.Int32
+		leafClosed := make(chan struct{})
+		tasks := &signaledSearchTasks{
+			tasks:    []SearchSegmentTask{struct{}{}},
+			released: make(chan struct{}),
+		}
+		provider := &countingStreamTestProvider{
+			streamTestProvider: streamTestProvider{searchTasks: tasks},
+		}
+		scheduler := &fakeStreamSearchScheduler{
+			openFn: func(ctx context.Context, _ SearchSegmentTasks, chunkBytes int) (searchreducestream.ReduceStream, bool, error) {
+				require.True(t, reduce.SearchStreamPullGateEnabled(ctx))
+				var cursor int
+				leaf := reduce.NewSegmentIterator(
+					ctx,
+					func(context.Context) (*internalpb.SearchResults, error) {
+						if cursor >= int(topK) {
+							return nil, io.EOF
+						}
+						segPulls.Add(1)
+						end := min(cursor+batchSize, int(topK))
+						pks := make([]int64, 0, end-cursor)
+						scores := make([]float32, 0, end-cursor)
+						for i := cursor; i < end; i++ {
+							pks = append(pks, int64(100+i))
+							scores = append(scores, float32(100-i))
+						}
+						cursor = end
+						return &internalpb.SearchResults{
+							Status:     merr.Success(),
+							MetricType: "IP",
+							NumQueries: 1,
+							TopK:       topK,
+							ResultData: &schemapb.SearchResultData{
+								NumQueries: 1,
+								TopK:       topK,
+								Topks:      []int64{int64(len(pks))},
+								Ids:        &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: pks}}},
+								Scores:     scores,
+							},
+						}, nil
+					},
+					func() error {
+						close(leafClosed)
+						return nil
+					},
+					nil,
+				)
+				raw, err := searchreducestream.NewShardReduceStream(
+					&internalpb.SearchRequest{Nq: 1, Topk: topK, MetricType: "IP"},
+					[]searchreducestream.ReduceStream{leaf},
+					chunkBytes,
+				)
+				if err != nil {
+					return nil, false, err
+				}
+				return raw.(*searchreducestream.OrderedReduceStream).WithChunkMaxHits(batchSize), true, nil
+			},
+		}
+
+		client, cleanup := startSearchStreamTestServer(t, NewServer(provider, scheduler))
+		defer cleanup()
+
+		req := streamTestRequest()
+		req.LegacyReq.Nq = 1
+		req.LegacyReq.Topk = topK
+		req.LegacyReq.IsIterator = false
+		req.StreamChunkBytes = 256 * 1024
+
+		stream, err := reduce.NewSearchGRPCReduceStream(reduce.WithSearchStreamPullCredits(t.Context()), client, req)
+		require.NoError(t, err)
+
+		// Read Chunk #1 only (simulating a losing work node whose Chunk #1 head
+		// is never popped from Proxy's merge heap).
+		chunk1 := recvSearchStreamChunk(t, stream)
+		require.Equal(t, []int64{100, 101, 102, 103}, chunk1.GetResultData().GetIds().GetIntId().GetData())
+
+		// Give the server plenty of time; PullGate must keep it paused at 1 pull!
+		time.Sleep(50 * time.Millisecond)
+		require.Equal(t, int32(1), segPulls.Load(), "pull-paced worker must stay paused at 1 pull until doorbell arrives")
+
+		// Request Chunk #2 via doorbell -> advances to 2 pulls.
+		chunk2 := recvSearchStreamChunk(t, stream)
+		require.Equal(t, []int64{104, 105, 106, 107}, chunk2.GetResultData().GetIds().GetIntId().GetData())
+		time.Sleep(50 * time.Millisecond)
+		require.Equal(t, int32(2), segPulls.Load(), "pull-paced worker must pause again after Chunk #2")
+
+		// Early cancel before full topK=20 stops cleanly without pulling further.
+		require.NoError(t, stream.Close())
+		select {
+		case <-leafClosed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("pull-paced server did not close leaf iterator after client cancel")
+		}
+		select {
+		case <-tasks.released:
+		case <-time.After(2 * time.Second):
+			t.Fatal("pull-paced server did not release tasks after client cancel")
+		}
+		require.Equal(t, int32(2), segPulls.Load())
+	})
+
+	t.Run("rolling upgrade: pull-credit client works with older push-only server", func(t *testing.T) {
+		legacySrv := &legacyPushOnlySearchServer{
+			chunks: []*internalpb.SearchResults{
+				{
+					Status: merr.Success(), MetricType: "IP", NumQueries: 1, TopK: 4,
+					ResultData: &schemapb.SearchResultData{
+						NumQueries: 1, TopK: 4, Topks: []int64{2},
+						Ids:    &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 2}}}},
+						Scores: []float32{0.9, 0.8},
+					},
+				},
+				{
+					Status: merr.Success(), MetricType: "IP", NumQueries: 1, TopK: 4,
+					ResultData: &schemapb.SearchResultData{
+						NumQueries: 1, TopK: 4, Topks: []int64{2},
+						Ids:    &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{3, 4}}}},
+						Scores: []float32{0.7, 0.6},
+					},
+				},
+			},
+		}
+		client, cleanup := startSearchStreamTestServer(t, legacySrv)
+		defer cleanup()
+
+		stream, err := reduce.NewSearchGRPCReduceStream(reduce.WithSearchStreamPullCredits(t.Context()), client, streamTestRequest())
+		require.NoError(t, err)
+		defer stream.Close()
+
+		c1 := recvSearchStreamChunk(t, stream)
+		require.Equal(t, []int64{1, 2}, c1.GetResultData().GetIds().GetIntId().GetData())
+		c2 := recvSearchStreamChunk(t, stream)
+		require.Equal(t, []int64{3, 4}, c2.GetResultData().GetIds().GetIntId().GetData())
+		_, err = stream.Recv()
+		require.ErrorIs(t, err, io.EOF)
+	})
 }

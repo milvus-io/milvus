@@ -1736,3 +1736,35 @@ func TestOrderedReduceStreamPlainANNDemandPrefill(t *testing.T) {
 		require.Equal(t, int32(1), s1.calls.Load(), "final-batch guard must prevent speculative prefill on sibling 1")
 	})
 }
+
+func TestOrderedReduceStreamChunkMaxHitsFlushesSmallPayloads(t *testing.T) {
+	// 12-byte hits with 256 KiB chunkBytes would normally pack all 10 hits into
+	// 1 Chunk; WithChunkMaxHits(3) flushes after 3 hits so pull-paced remote
+	// workers yield Chunk #1 without pulling Pull #2.
+	c0 := &hookedSearchStream{
+		chunks: []*internalpb.SearchResults{
+			newSearchChunk(1, 10, []testHit{{1, 0.99}, {2, 0.95}, {3, 0.91}}),
+			newSearchChunk(1, 10, []testHit{{4, 0.87}, {5, 0.83}, {6, 0.79}}),
+		},
+	}
+	c1 := &hookedSearchStream{
+		chunks: []*internalpb.SearchResults{
+			newSearchChunk(1, 10, []testHit{{11, 0.98}, {12, 0.94}, {13, 0.90}}),
+			newSearchChunk(1, 10, []testHit{{14, 0.86}, {15, 0.82}, {16, 0.78}}),
+		},
+	}
+
+	raw, err := NewShardReduceStream(
+		&internalpb.SearchRequest{Nq: 1, Topk: 10, MetricType: "IP"},
+		[]ReduceStream{c0, c1},
+		256*1024,
+	)
+	require.NoError(t, err)
+	stream := raw.(*OrderedReduceStream).WithChunkMaxHits(3)
+	defer stream.Close()
+
+	chunk1 := recvChunk(t, stream)
+	assertSearchChunk(t, chunk1, []int64{1, 11, 2}, []float32{0.99, 0.98, 0.95}, []int64{3})
+	require.Equal(t, int32(1), c0.calls.Load())
+	require.Equal(t, int32(1), c1.calls.Load())
+}

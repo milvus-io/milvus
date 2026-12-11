@@ -10,6 +10,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
+	"github.com/milvus-io/milvus/internal/util/reduce"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -156,6 +157,9 @@ func (s *Server) SearchOnViewStream(stream viewpb.ViewQueryService_SearchOnViewS
 		return status.Error(codes.InvalidArgument, "SearchOnViewStream supports Plain ANN Search and Search Group By only")
 	}
 
+	gate := reduce.NewSearchStreamPullGate(stream)
+	streamCtx := reduce.WithSearchStreamPullGate(stream.Context(), gate)
+
 	chunkBytes := int(request.GetStreamChunkBytes())
 	if streamScheduler, ok := s.scheduler.(SearchStreamScheduler); ok && chunkBytes > 0 {
 		if err := validateSearchRequest(request); err != nil {
@@ -166,7 +170,7 @@ func (s *Server) SearchOnViewStream(stream viewpb.ViewQueryService_SearchOnViewS
 		defer totalTimer.EndError(&retErr)
 		acquireTimer := workerQueryAcquire.Begin()
 		tasks, err := s.provider.AcquireSearchSegmentTasks(
-			stream.Context(),
+			streamCtx,
 			qviews.FromProtoShardID(request.GetShardId()),
 			qviews.FromProtoQueryViewVersion(request.GetVersion()),
 			request.GetMvcc(),
@@ -181,7 +185,7 @@ func (s *Server) SearchOnViewStream(stream viewpb.ViewQueryService_SearchOnViewS
 		defer tasks.Release()
 
 		if len(tasks.Tasks()) == 0 {
-			retErr = sendSplitSearchChunks(stream, emptySearchResults(legacyRequest), chunkBytes)
+			retErr = sendSplitSearchChunks(stream, gate, emptySearchResults(legacyRequest), chunkBytes)
 			return retErr
 		}
 		if request.GetExecutionOptions() != nil {
@@ -189,7 +193,7 @@ func (s *Server) SearchOnViewStream(stream viewpb.ViewQueryService_SearchOnViewS
 		}
 
 		executeTimer := workerQueryExecute.Begin()
-		rs, usedStream, err := streamScheduler.OpenSearchStream(stream.Context(), tasks, chunkBytes)
+		rs, usedStream, err := streamScheduler.OpenSearchStream(streamCtx, tasks, chunkBytes)
 		if err != nil {
 			executeTimer.End(err)
 			retErr = err
@@ -205,6 +209,13 @@ func (s *Server) SearchOnViewStream(stream viewpb.ViewQueryService_SearchOnViewS
 			plainANN := legacyRequest.GetGroupByFieldId() <= 0 && len(legacyRequest.GetGroupByFieldIds()) == 0
 			var emittedLastQuery int64
 			for {
+				if waitErr := gate.Wait(); waitErr != nil {
+					if errors.Is(waitErr, io.EOF) {
+						return nil
+					}
+					retErr = waitErr
+					return waitErr
+				}
 				chunk, err := rs.Recv()
 				if errors.Is(err, io.EOF) {
 					return nil
@@ -240,29 +251,35 @@ func (s *Server) SearchOnViewStream(stream viewpb.ViewQueryService_SearchOnViewS
 			}
 		}
 
-		result, err := s.scheduler.Search(stream.Context(), tasks)
+		result, err := s.scheduler.Search(streamCtx, tasks)
 		executeTimer.End(err)
 		if err != nil {
 			retErr = err
 			return err
 		}
-		retErr = sendSplitSearchChunks(stream, result, chunkBytes)
+		retErr = sendSplitSearchChunks(stream, gate, result, chunkBytes)
 		return retErr
 	}
 
-	response, err := s.SearchOnView(stream.Context(), request)
+	response, err := s.SearchOnView(streamCtx, request)
 	if err != nil {
 		return err
 	}
-	return sendSplitSearchChunks(stream, response.GetLegacyResults(), chunkBytes)
+	return sendSplitSearchChunks(stream, gate, response.GetLegacyResults(), chunkBytes)
 }
 
-func sendSplitSearchChunks(stream viewpb.ViewQueryService_SearchOnViewStreamServer, result *internalpb.SearchResults, chunkBytes int) error {
+func sendSplitSearchChunks(stream viewpb.ViewQueryService_SearchOnViewStreamServer, gate *reduce.SearchStreamPullGate, result *internalpb.SearchResults, chunkBytes int) error {
 	chunks, err := searchreducestream.SplitSearchResult(result, chunkBytes)
 	if err != nil {
 		return status.Errorf(codes.Internal, "split SearchOnView result: %v", err)
 	}
 	for _, chunk := range chunks {
+		if waitErr := gate.Wait(); waitErr != nil {
+			if errors.Is(waitErr, io.EOF) {
+				return nil
+			}
+			return waitErr
+		}
 		if err := stream.Send(&viewpb.SearchOnViewStreamResponse{
 			Payload: &viewpb.SearchOnViewStreamResponse_Chunk{Chunk: chunk},
 		}); err != nil {

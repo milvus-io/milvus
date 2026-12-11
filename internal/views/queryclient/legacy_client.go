@@ -51,6 +51,8 @@ type LegacySearchRequest struct {
 	AllowStreaming bool
 	// ReduceStreamChunkBytes is the server setting captured for this request.
 	ReduceStreamChunkBytes int
+	// EnablePullCredits is the server setting captured for eligible ordinary Search streams.
+	EnablePullCredits bool
 	// RetryErrors retain failed workers from earlier whole-Proxy stream attempts.
 	RetryErrors []error
 }
@@ -90,6 +92,8 @@ type LegacyQueryRequest struct {
 	AllowStreaming bool
 	// ReduceStreamChunkBytes is the server setting captured for this request.
 	ReduceStreamChunkBytes int
+	// EnablePullCredits is the server setting captured for eligible ordinary Search streams.
+	EnablePullCredits bool
 	// RetryErrors retain failed workers from earlier whole-Proxy stream attempts.
 	RetryErrors []error
 	// Plans binds an internal requery to the original Search attempt. Non-nil
@@ -290,14 +294,15 @@ func (c *legacyClient) searchStream(ctx context.Context, req *LegacySearchReques
 	vchannelStreams, shardPlans, streamPlans, err := openVchannelStreams(ctx, len(vchannels),
 		func(setupCtx context.Context, register func(context.CancelFunc), i int) ([]searchreducestream.ReduceStream, *ShardPlan, error) {
 			return c.shardClient.SearchStreams(ctx, &ShardSearchRequest{
-				TotalChannelNum: int32(len(vchannels)),
-				VChannel:        vchannels[i],
-				Req:             req.Req,
-				MVCC:            req.MVCC,
-				BarrierMVCC:     req.BarrierMVCC,
-				retryErrors:     req.RetryErrors,
-				setupCtx:        setupCtx,
-				registerCancel:  register,
+				TotalChannelNum:   int32(len(vchannels)),
+				VChannel:          vchannels[i],
+				Req:               req.Req,
+				MVCC:              req.MVCC,
+				BarrierMVCC:       req.BarrierMVCC,
+				enablePullCredits: req.EnablePullCredits && !req.Req.GetIsAdvanced(),
+				retryErrors:       req.RetryErrors,
+				setupCtx:          setupCtx,
+				registerCancel:    register,
 			}, chunkBytes)
 		}, func(streams []searchreducestream.ReduceStream) {
 			for _, stream := range streams {

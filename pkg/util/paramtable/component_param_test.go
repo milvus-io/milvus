@@ -234,19 +234,25 @@ func TestProxyQueryViewStreamingConfig(t *testing.T) {
 	assert.Equal(t, "true", config.EnableReduceStream.DefaultValue)
 	assert.True(t, config.EnableReduceStream.GetAsBool())
 	assert.Equal(t, 256*1024, config.ReduceStreamChunkBytes.GetAsInt())
+	assert.Equal(t, "false", config.EnableReduceStreamPullCredits.DefaultValue)
+	assert.False(t, config.EnableReduceStreamPullCredits.GetAsBool())
 	assert.NoError(t, base.Save(config.EnableReduceStream.Key, "false"))
 	assert.NoError(t, base.Save(config.ReduceStreamChunkBytes.Key, "128"))
+	assert.NoError(t, base.Save(config.EnableReduceStreamPullCredits.Key, "true"))
 	assert.False(t, config.EnableReduceStream.GetAsBool())
 	assert.Equal(t, 128, config.ReduceStreamChunkBytes.GetAsInt())
+	assert.True(t, config.EnableReduceStreamPullCredits.GetAsBool())
 
 	t.Setenv("PROXY_QUERYVIEW_ENABLEREDUCESTREAM", "false")
 	t.Setenv("PROXY_QUERYVIEW_REDUCESTREAMCHUNKBYTES", "256")
+	t.Setenv("PROXY_QUERYVIEW_ENABLEREDUCESTREAMPULLCREDITS", "true")
 	envBase := NewBaseTable(SkipRemote(true))
 	t.Cleanup(envBase.mgr.Close)
 	envConfig := proxyConfig{}
 	envConfig.init(envBase)
 	assert.False(t, envConfig.EnableReduceStream.GetAsBool())
 	assert.Equal(t, 256, envConfig.ReduceStreamChunkBytes.GetAsInt())
+	assert.True(t, envConfig.EnableReduceStreamPullCredits.GetAsBool())
 }
 
 func TestProxyQueryViewStreamingConfigFileRefresh(t *testing.T) {
@@ -258,7 +264,7 @@ func TestProxyQueryViewStreamingConfigFileRefresh(t *testing.T) {
 	t.Cleanup(base.mgr.Close)
 	cfg := proxyConfig{}
 	cfg.init(base)
-	for _, name := range []string{"EnableReduceStream", "ReduceStreamChunkBytes"} {
+	for _, name := range []string{"EnableReduceStream", "ReduceStreamChunkBytes", "EnableReduceStreamPullCredits"} {
 		field, ok := reflect.TypeOf(&cfg).Elem().FieldByName(name)
 		require.True(t, ok)
 		require.Equal(t, "true", field.Tag.Get("refreshable"))
