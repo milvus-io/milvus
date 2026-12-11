@@ -578,3 +578,59 @@ func TestFrozenRefreshAmbiguousAbortBlocksWaiting(t *testing.T) {
 	require.Equal(t, indexpb.JobState_JobStateFailed, f.job().GetState())
 	f.assertView(t, 1, 2)
 }
+
+func TestFrozenRefreshAmbiguousDecisionBlocksProgressOverwrite(t *testing.T) {
+	t.Run("waiting abort timeout blocks progress write", func(t *testing.T) {
+		f := newFrozenFixture(t, []int64{1}, []int64{3}, true)
+		f.tick()
+		require.Equal(t, phaseWaiting, f.job().GetFrozenRefreshPhase())
+
+		// Ambiguous etcd timeout on Waiting -> Aborting: catalog persists Aborting,
+		// then returns timeout so in-memory phase remains Waiting.
+		f.catalog.failJobSave = merr.WrapErrServiceUnavailable("etcd timeout")
+		applied, err := f.checker.refreshMeta.BeginFrozenRefreshAbort(frozenTestJob, "timeout")
+		f.catalog.failJobSave = nil
+		require.Error(t, err)
+		require.False(t, applied)
+		require.Equal(t, phaseWaiting, f.job().GetFrozenRefreshPhase())
+		writesBefore := len(f.catalog.jobs)
+		require.Equal(t, phaseAborting, f.catalog.jobs[writesBefore-1].GetFrozenRefreshPhase())
+
+		// Progress updates must not overwrite the durably persisted Aborting decision.
+		require.NoError(t, f.checker.refreshMeta.UpdateJobProgress(frozenTestJob, 95))
+		require.Len(t, f.catalog.jobs, writesBefore)
+		require.Equal(t, phaseAborting, f.catalog.jobs[len(f.catalog.jobs)-1].GetFrozenRefreshPhase())
+
+		// Even if readiness clears before abort retries, Commit is still blocked.
+		f.ready = nil
+		f.tick()
+		require.Len(t, f.catalog.jobs, writesBefore)
+		require.Equal(t, phaseWaiting, f.job().GetFrozenRefreshPhase())
+
+		// Retrying Aborting finishes rollback and preserves baseline.
+		applied, err = f.checker.refreshMeta.BeginFrozenRefreshAbort(frozenTestJob, "timeout")
+		require.NoError(t, err)
+		require.True(t, applied)
+		f.tick()
+		require.Equal(t, indexpb.JobState_JobStateFailed, f.job().GetState())
+		f.assertView(t, 1, 2)
+	})
+
+	t.Run("waiting commit timeout blocks progress write", func(t *testing.T) {
+		f := newFrozenFixture(t, []int64{1}, []int64{3}, true)
+		f.tick()
+		require.Equal(t, phaseWaiting, f.job().GetFrozenRefreshPhase())
+
+		f.ready = nil
+		f.catalog.failJobSave = merr.WrapErrServiceUnavailable("etcd timeout")
+		f.tick()
+		f.catalog.failJobSave = nil
+		require.Equal(t, phaseWaiting, f.job().GetFrozenRefreshPhase())
+		writesBefore := len(f.catalog.jobs)
+		require.Equal(t, phaseCommitting, f.catalog.jobs[writesBefore-1].GetFrozenRefreshPhase())
+
+		require.NoError(t, f.checker.refreshMeta.UpdateJobProgress(frozenTestJob, 95))
+		require.Len(t, f.catalog.jobs, writesBefore)
+		require.Equal(t, phaseCommitting, f.catalog.jobs[len(f.catalog.jobs)-1].GetFrozenRefreshPhase())
+	})
+}

@@ -407,6 +407,11 @@ func (m *ExternalCollectionRefreshMeta) mutateJob(
 	if skip {
 		return false, nil
 	}
+	if group, ok := m.collectionJobs.Get(job.GetCollectionId()); ok {
+		if locked := group.decisions[jobID]; locked != phaseNone && cloneJob.GetFrozenRefreshPhase() != locked {
+			return false, nil
+		}
+	}
 
 	if err := m.catalog.Update(m.ctx, metastore.SaveRefreshJob(cloneJob)); err != nil {
 		mlog.Warn(m.ctx,
