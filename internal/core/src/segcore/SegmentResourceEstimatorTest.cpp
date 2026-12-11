@@ -515,6 +515,87 @@ TEST_F(SegmentResourceEstimatorTest, DiffInterimEstimateFollowsPlannedBuilds) {
               1000);
 }
 
+TEST_F(SegmentResourceEstimatorTest, InterimProjectionsShareSourceAllowance) {
+    for (const bool fallback : {false, true}) {
+        proto::cgo::BatchLoadResourceRequest request;
+        auto* input = AddFieldSegment(request, proto::schema::Int64, 128 << 20);
+        auto* pk = input->mutable_schema()->mutable_fields(0);
+        pk->set_name("pk");
+        pk->set_is_primary_key(true);
+        auto* source = input->mutable_fields(0);
+        source->set_fieldid(fallback ? 70 : 7);
+        source->add_child_fields(100);
+        LoadDiff diff;
+        for (int64_t id = 101; id <= 116; ++id) {
+            auto* field = input->mutable_schema()->add_fields();
+            field->set_fieldid(id);
+            field->set_name(std::to_string(id));
+            field->set_data_type(proto::schema::FloatVector);
+            auto* dim = field->add_type_params();
+            dim->set_key("dim");
+            dim->set_value("4");
+            source->add_child_fields(id);
+            diff.column_groups_to_lazyload.emplace_back(
+                7, std::vector<FieldId>{FieldId(id)});
+            diff.interim_indexes_to_build.push_back({FieldId(id)});
+        }
+        const auto schema = Schema::ParseFrom(input->schema());
+        const auto layout = std::make_shared<const SealedFieldLayout>(
+            schema, LoadScope::FromLegacySchema(*schema));
+        SegmentLoadInfo target(proto::segcore::SegmentLoadInfo{}, layout);
+        auto estimate = [&] {
+            return EstimateLoadDiffResources(request, target, diff, layout)
+                .resources.interim_index_bytes;
+        };
+        EXPECT_EQ(estimate(), 128 << 20);
+        // Non-interim fields in the same projection must not cause another charge.
+        diff.column_groups_to_load.emplace_back(
+            7, std::vector<FieldId>{FieldId(100)});
+        EXPECT_EQ(estimate(), 128 << 20);
+        diff.column_groups_to_replace.emplace_back(
+            7, std::vector<FieldId>{FieldId(101)});
+        EXPECT_EQ(estimate(), 256 << 20);
+    }
+}
+
+TEST_F(SegmentResourceEstimatorTest, InterimFallbackExcludesUnrelatedSources) {
+    proto::cgo::BatchLoadResourceRequest request;
+    auto* input = AddFieldSegment(request, proto::schema::FloatVector, 1024);
+    auto* vector = input->mutable_schema()->mutable_fields(0);
+    vector->set_name("vector");
+    auto* dim = vector->add_type_params();
+    dim->set_key("dim");
+    dim->set_value("4");
+    auto* pk = input->mutable_schema()->add_fields();
+    pk->set_fieldid(101);
+    pk->set_name("pk");
+    pk->set_data_type(proto::schema::Int64);
+    pk->set_is_primary_key(true);
+    auto* scalar_source = input->add_fields();
+    scalar_source->set_fieldid(101);
+    scalar_source->add_binlogs()->set_memory_size(4096);
+    const auto schema = Schema::ParseFrom(input->schema());
+    const auto layout = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope::FromLegacySchema(*schema));
+    SegmentLoadInfo target(proto::segcore::SegmentLoadInfo{}, layout);
+    LoadDiff diff;
+    diff.column_groups_to_load.emplace_back(
+        7, std::vector<FieldId>{FieldId(100), FieldId(101)});
+    diff.interim_indexes_to_build.push_back({FieldId(100)});
+    EXPECT_EQ(EstimateLoadDiffResources(request, target, diff, layout)
+                  .resources.interim_index_bytes,
+              1024);
+    // Without descriptor metadata retain the synthesized vector-size allowance.
+    input->clear_fields();
+    diff.column_groups_to_load.front().second = {FieldId(100)};
+    auto info = proto::segcore::SegmentLoadInfo{};
+    info.set_num_of_rows(10);
+    SegmentLoadInfo synthetic(info, layout);
+    EXPECT_EQ(EstimateLoadDiffResources(request, synthetic, diff, layout)
+                  .resources.interim_index_bytes,
+              160);
+}
+
 TEST_F(SegmentResourceEstimatorTest, DiffPreservesIndexEncryptionState) {
     storage::LoadAdmissionController::SetLoadTransientBudgetBytes(0);
     proto::cgo::BatchLoadResourceRequest request;
