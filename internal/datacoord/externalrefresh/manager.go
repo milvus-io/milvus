@@ -235,6 +235,7 @@ func NewExternalCollectionRefreshManager(
 	m.inspector = newRefreshInspector(ctx, refreshMeta, scheduler, closeChan)
 	m.checker = NewRefreshChecker(ctx, mt, indexMeta, refreshMeta, closeChan, m.handleJobFinished, m.applyFinishedJobSegments, m.handleJobFailed, m.forgetJob, m.ensureTasksForInitJob)
 	m.checker.canGCJob = m.canGCJob
+	m.checker.collectionGetter = m.collectionGetter
 	m.inspector.wrapTask = m.wrapTask
 
 	return m
@@ -639,14 +640,6 @@ func (m *Manager) handleJobFinished(ctx context.Context, job *datapb.ExternalCol
 			mlog.FieldJobID(job.GetJobId()),
 			mlog.FieldCollectionID(job.GetCollectionId()),
 			mlog.Err(err))
-		return
-	}
-
-	if typeutil.IsExternalCollectionNoRawDataFrozen(collection.Schema) {
-		mlog.Warn(ctx, "skipping external schema update after refresh because collection is already frozen",
-			mlog.FieldJobID(job.GetJobId()),
-			mlog.FieldCollectionID(job.GetCollectionId()))
-		published = true
 		return
 	}
 
@@ -1186,9 +1179,6 @@ func (m *Manager) canGCJob(job *datapb.ExternalCollectionRefreshJob) bool {
 	}
 	if collection == nil || collection.Schema == nil {
 		return false
-	}
-	if typeutil.IsExternalCollectionNoRawDataFrozen(collection.Schema) {
-		return true
 	}
 	id, pending := m.HasPendingSchemaPublish(collection.ID, collection.Schema.GetExternalSource(), collection.Schema.GetExternalSpec())
 	return !pending || id != job.GetJobId()

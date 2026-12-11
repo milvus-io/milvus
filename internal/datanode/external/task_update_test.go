@@ -214,7 +214,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestPreExecuteResolvesMilvusTableSo
 	fetch := mockey.Mock(packed.FetchFragmentsFromExternalSourceWithRange).Return(fragments, nil).Build()
 	defer fetch.UnPatch()
 	req.ExploreManifestPath = "explore-manifest"
-	bound, err := task.fetchFragmentsFromExternalSource(ctx)
+	bound, err := task.fetchFragmentsFromExternalSource(ctx, nil)
 	s.Require().NoError(err)
 	s.Require().Len(bound, 1)
 	s.JSONEq(`{"1":"1","101":"103","103":"101"}`, bound[0].Properties["milvus_table.field_id_mapping"])
@@ -228,6 +228,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestPreExecuteClonesSchemaBeforeFil
 	defer cancel()
 
 	sourceSchema := &schemapb.CollectionSchema{
+		ExternalSource: "s3://old/bucket", ExternalSpec: `{"format":"old"}`,
 		Fields: []*schemapb.FieldSchema{
 			{Name: "id", ExternalField: "id"},
 		},
@@ -247,8 +248,8 @@ func (s *RefreshExternalCollectionTaskSuite) TestPreExecuteClonesSchemaBeforeFil
 	err := task.PreExecute(ctx)
 
 	s.NoError(err)
-	s.Empty(sourceSchema.GetExternalSource())
-	s.Empty(sourceSchema.GetExternalSpec())
+	s.Equal("s3://old/bucket", sourceSchema.GetExternalSource())
+	s.Equal(`{"format":"old"}`, sourceSchema.GetExternalSpec())
 	s.NotSame(sourceSchema, task.req.GetSchema())
 	s.Equal(req.GetExternalSource(), task.req.GetSchema().GetExternalSource())
 	s.Equal(req.GetExternalSpec(), task.req.GetSchema().GetExternalSpec())
@@ -3161,7 +3162,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestFetchFragmentsFromExternalSourc
 	task := s.newTask(ctx, req)
 	task.parsedSpec = &externalspec.ExternalSpec{Format: "parquet"}
 
-	_, err := task.fetchFragmentsFromExternalSource(ctx)
+	_, err := task.fetchFragmentsFromExternalSource(ctx, nil)
 	s.Error(err)
 	s.Contains(err.Error(), "manifest path is required")
 }
@@ -3201,7 +3202,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestFetchFragmentsFromExternalSourc
 		}).Build()
 	defer mockFetch.UnPatch()
 
-	frags, err := task.fetchFragmentsFromExternalSource(ctx)
+	frags, err := task.fetchFragmentsFromExternalSource(ctx, nil)
 	s.NoError(err)
 	s.Len(frags, 1)
 }
@@ -5137,4 +5138,25 @@ func (s *RefreshExternalCollectionTaskSuite) TestNoRawDataMixedZeroRowParquetFra
 		s.Require().Len(result, 1)
 		s.Equal(int64(1), result[0].GetID())
 	})
+}
+
+func (s *RefreshExternalCollectionTaskSuite) TestFrozenRefreshRepacksMissingColumn() {
+	ctx := s.T().Context()
+	f := packed.Fragment{FilePath: "s3://bucket/f.parquet", StartRow: 0, EndRow: 8, RowCount: 8}
+	schema := &schemapb.CollectionSchema{Properties: []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"}, {Key: common.ExternalCollectionNoRawDataFrozenKey, Value: "true"}}, Fields: []*schemapb.FieldSchema{{FieldID: 101, Name: "value", ExternalField: "value"}}}
+	req := &datapb.RefreshExternalCollectionTaskRequest{Schema: schema, CurrentSegments: []*datapb.SegmentInfo{{ID: 10, ManifestPath: `{"base_path":"old","ver":1}`}}}
+	task := s.newTask(ctx, req)
+	task.parsedSpec = &externalspec.ExternalSpec{Format: "parquet"}
+	columns := mockey.Mock((*RefreshExternalCollectionTask).missingExternalColumns).Return(externalColumnPatchPlan{missingPhysicalColumns: []string{"value"}}, nil).Build()
+	defer columns.UnPatch()
+	repack := mockey.Mock((*RefreshExternalCollectionTask).balanceFragmentsToSegments).To(func(_ *RefreshExternalCollectionTask, _ context.Context, fragments []packed.Fragment) ([]*datapb.SegmentInfo, error) {
+		s.Equal([]packed.Fragment{f}, fragments)
+		return []*datapb.SegmentInfo{{ID: 20, NumOfRows: 8}}, nil
+	}).Build()
+	defer repack.UnPatch()
+	result, err := task.organizeSegments(ctx, packed.SegmentFragments{10: {f}}, []packed.Fragment{f})
+	s.Require().NoError(err)
+	s.Require().Len(result, 1)
+	s.Equal(int64(20), result[0].GetID())
+	s.Empty(task.GetKeptSegmentIDs())
 }

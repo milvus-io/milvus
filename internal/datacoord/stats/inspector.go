@@ -234,7 +234,7 @@ func (si *Inspector) canSubmitStatsTask(subJobType indexpb.StatsSubJob) bool {
 func (si *Inspector) triggerTextStatsTask() {
 	collections := si.mt.GetCollections()
 	for _, collection := range collections {
-		if collection == nil || typeutil.IsExternalCollectionNoRawDataFrozen(collection.Schema) {
+		if collection == nil || !si.mt.IsFrozenCollectionBuildAllowed(collection.ID, collection.Schema) {
 			continue
 		}
 		if !si.canSubmitStatsTask(indexpb.StatsSubJob_TextIndexJob) {
@@ -290,7 +290,7 @@ func (si *Inspector) triggerJSONKeyIndexStatsTask() {
 	}
 	collections := si.mt.GetCollections()
 	for _, collection := range collections {
-		if collection == nil || !meta.IsJSONKeyStatsEnabledForCollection(collection.Schema) {
+		if collection == nil || !meta.IsJSONKeyStatsEnabled() || !si.mt.IsFrozenCollectionBuildAllowed(collection.ID, collection.Schema) {
 			continue
 		}
 		if !si.canSubmitStatsTask(indexpb.StatsSubJob_JsonKeyIndexJob) {
@@ -393,6 +393,13 @@ func (si *Inspector) cleanupStatsTasksLoop() {
 
 			taskIDs := si.statsTaskMeta.CanCleanedTasks()
 			for _, taskID := range taskIDs {
+				if si.mt != nil && si.mt.HasActiveExternalRefresh != nil {
+					if task := si.statsTaskMeta.GetStatsTask(taskID); task != nil &&
+						task.GetState() == indexpb.JobState_JobStateFailed &&
+						si.mt.HasActiveExternalRefresh(task.GetCollectionID()) {
+						continue
+					}
+				}
 				if err := si.statsTaskMeta.DropStatsTask(si.ctx, taskID); err != nil {
 					// ignore err, if remove failed, wait next GC
 					mlog.Warn(si.ctx, "clean up stats task failed", mlog.FieldTaskID(taskID), mlog.Err(err))
@@ -417,7 +424,7 @@ func (si *Inspector) SubmitStatsTask(originSegmentID, targetSegmentID int64,
 	}
 	defer leave()
 	coll := si.getCollection(originSegment.GetCollectionID())
-	if coll != nil && typeutil.IsExternalCollectionNoRawDataFrozen(coll.Schema) {
+	if coll != nil && !si.mt.IsFrozenCollectionBuildAllowed(coll.ID, coll.Schema) {
 		return nil
 	}
 	if coll != nil && coll.IsExternal() {
