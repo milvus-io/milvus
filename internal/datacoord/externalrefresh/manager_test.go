@@ -3714,6 +3714,8 @@ func TestChecker_FrozenRefreshWaitFlow(t *testing.T) {
 		schema := proto.Clone(frozenSchema).(*schemapb.CollectionSchema)
 		schema.ExternalSource = schemaSource
 		mt := &meta.Meta{MetaStore: metacache.NewMetaStore(nil)}
+		mt.Segments = meta.NewSegmentsInfo(mt.MetaStore)
+		mt.RecomputeFrozenDataView = func(context.Context, int64) error { return nil }
 		mt.AddCollection(&meta.CollectionInfo{ID: collID, Schema: schema})
 
 		job := &datapb.ExternalCollectionRefreshJob{
@@ -3766,7 +3768,7 @@ func TestChecker_FrozenRefreshWaitFlow(t *testing.T) {
 			validateCalls := 0
 			statsNudges := 0
 			mt.NotifyFrozenStatsBuild = func(int64) { statsNudges++ }
-			mt.ValidateNoRawDataSegmentsReady = func(context.Context, int64) error {
+			mt.ValidateNoRawDataRefreshReady = func(context.Context, int64, int64) error {
 				validateCalls++
 				if validateCalls == 1 {
 					return merr.WrapErrServiceNotReadyMsg("index still building")
@@ -3804,7 +3806,7 @@ func TestChecker_FrozenRefreshWaitFlow(t *testing.T) {
 
 	t.Run("fails_fast_on_terminal_build_error", func(t *testing.T) {
 		checker, refreshMeta, mt, _, _, failCalls := newEnv(frozenSchema.GetExternalSource(), true)
-		mt.ValidateNoRawDataSegmentsReady = func(context.Context, int64) error {
+		mt.ValidateNoRawDataRefreshReady = func(context.Context, int64, int64) error {
 			return merr.WrapErrIndexBuildFailedMsg("corrupt parquet")
 		}
 

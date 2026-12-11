@@ -155,7 +155,7 @@ func (h *ServerHandler) GetQueryVChanPositions(channel meta.RWChannel, partition
 		if filterWithPartition && !validPartitionsMap[s.GetPartitionID()] {
 			continue
 		}
-		if unpublished.Contain(s.GetID()) {
+		if unpublished.Contain(s.GetID()) || meta.IsFrozenRefreshCandidate(s) {
 			continue
 		}
 		recoverable, err := isQueryRecoverableSegment(s)
@@ -291,6 +291,9 @@ func (h *ServerHandler) GetCurrentSegmentsView(ctx context.Context, channel meta
 		if filterWithPartition && !validPartitionsMap[s.GetPartitionID()] {
 			continue
 		}
+		if unpublished.Contain(s.GetID()) || meta.IsFrozenRefreshCandidate(s) {
+			continue
+		}
 		// External collection segments carry neither start nor dml position: they
 		// are produced by refresh instead of the WAL. Admit them by the same rule
 		// query recovery uses - a committed manifest or fake binlogs - otherwise
@@ -303,9 +306,6 @@ func (h *ServerHandler) GetCurrentSegmentsView(ctx context.Context, channel meta
 			continue
 		}
 		if !committed && s.GetStartPosition() == nil && s.GetDmlPosition() == nil && len(s.GetBinlogs()) == 0 {
-			continue
-		}
-		if unpublished.Contain(s.GetID()) {
 			continue
 		}
 
@@ -384,7 +384,7 @@ func (h *ServerHandler) getEarliestSegmentDMLPos(channel string, partitionIDs ..
 			// Skip bulk insert segments.
 			continue
 		}
-		if unpublished.Contain(s.GetID()) {
+		if unpublished.Contain(s.GetID()) || meta.IsFrozenRefreshCandidate(s) {
 			continue
 		}
 		if s.GetState() == commonpb.SegmentState_Dropped {

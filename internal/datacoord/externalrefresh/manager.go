@@ -387,7 +387,7 @@ func (m *Manager) cleanupExploreTempForJob(jobID int64) {
 // An owned baseline segment absent from both kept and updated results is treated
 // as removed, but a task may classify only the baseline segments it owns.
 func (m *Manager) applyFinishedJobSegments(ctx context.Context, job *datapb.ExternalCollectionRefreshJob) error {
-	if m.mt != nil {
+	if m.mt != nil && job.GetFrozenRefreshPhase() != phasePreparing {
 		if g := m.mt.ProducerChangeGroup(model.SegmentChangeSourceExternalRefresh, job.GetJobId(), ""); g != nil {
 			if g.State == model.SegmentChangeStateCommitted {
 				m.mt.RecomputeDataView(ctx, job.GetCollectionId())
@@ -551,7 +551,7 @@ func (m *Manager) applyFinishedJobSegments(ctx context.Context, job *datapb.Exte
 	// self-heals them. Segment-level validation still rejects schema-version
 	// rollback, but drop, rename, or type changes need a schema gate or lock
 	// before they are supported.
-	if err := applyExternalCollectionSegmentUpdateWithBaseAtFence(
+	if err := applyExternalRefreshSegments(
 		ctx,
 		m.mt,
 		job.GetCollectionId(),
@@ -561,6 +561,7 @@ func (m *Manager) applyFinishedJobSegments(ctx context.Context, job *datapb.Exte
 		updatedSegments,
 		baseManifests,
 		job.GetTransformStartAfterTimeticks(),
+		job.GetFrozenRefreshPhase() == phasePreparing,
 		mlog.FieldJobID(job.GetJobId()),
 	); err != nil {
 		return err
@@ -568,7 +569,7 @@ func (m *Manager) applyFinishedJobSegments(ctx context.Context, job *datapb.Exte
 	// A stats task reads the external source/spec at dispatch. While this
 	// refresh's are still being published, wait for that publish:
 	// watchCollectionAlters notifies the whole collection.
-	if externalRefreshSchemaVisible(m.mt, job) {
+	if job.GetFrozenRefreshPhase() != phasePreparing && externalRefreshSchemaVisible(m.mt, job) {
 		for _, segment := range updatedSegments {
 			meta.NotifySegmentStatsBuild(segment.GetID())
 		}
@@ -583,6 +584,12 @@ func (m *Manager) publishRefreshJob(ctx context.Context, job *datapb.ExternalCol
 	defer cancel()
 	m.handleJobFinished(ctx, job)
 	if !m.checker.refreshedSchemaVisible(job) {
+		if m.collectionGetter != nil {
+			coll, err := m.collectionGetter(ctx, job.GetCollectionId())
+			if errors.Is(err, merr.ErrCollectionNotFound) || (err == nil && !coll.IsCreated()) {
+				return merr.WrapErrCollectionNotFound(job.GetCollectionId())
+			}
+		}
 		return merr.WrapErrServiceNotReadyMsg("external refresh schema is not published")
 	}
 	if g := m.mt.ProducerChangeGroup(model.SegmentChangeSourceExternalRefresh, job.GetJobId(), ""); g != nil {
@@ -1056,7 +1063,7 @@ func (m *Manager) createTasksForJob(
 	currentSegments := m.mt.SelectSegments(
 		ctx,
 		meta.CollectionFilter(job.GetCollectionId()),
-		meta.SegmentFilterFunc(meta.IsSegmentHealthy),
+		meta.SegmentFilterFunc(func(s *meta.SegmentInfo) bool { return meta.IsSegmentHealthy(s) && !meta.IsFrozenRefreshCandidate(s) }),
 	)
 	baselineSegments := make([]*datapb.SegmentInfo, 0, len(currentSegments))
 	baselineManifestSegments := 0
@@ -1308,7 +1315,7 @@ func (m *Manager) canGCJob(job *datapb.ExternalCollectionRefreshJob) bool {
 // an update to the collection's external source or spec.
 func (m *Manager) HasPendingSchemaPublish(collectionID int64, currentSource, currentSpec string) (int64, bool) {
 	job := m.refreshMeta.GetLatestAppliedJob(collectionID)
-	if job == nil || (job.GetExternalSource() == currentSource && job.GetExternalSpec() == currentSpec) {
+	if job == nil || job.GetFrozenRefreshPhase() == phaseAborting || (job.GetExternalSource() == currentSource && job.GetExternalSpec() == currentSpec) {
 		return 0, false
 	}
 	m.notifiedMu.Lock()
