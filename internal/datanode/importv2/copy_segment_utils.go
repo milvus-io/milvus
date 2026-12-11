@@ -30,6 +30,7 @@ import (
 	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -76,6 +77,7 @@ type segmentCopyPlan struct {
 	mappings    map[string]string
 	manifest    *snapshotformat.NativeManifestFiles
 	copiedSizes map[string]int64
+	schema      *schemapb.CollectionSchema
 }
 
 // copyObjectWithTimeout bounds one provider-managed copy operation. Retrying
@@ -534,7 +536,11 @@ func completeSegmentCopy(ctx context.Context, targetStorageConfig *indexpb.Stora
 			result.FieldLogicalSizes = proto.Clone(sizes).(*datapb.FieldLogicalSizes)
 		}
 		if !source.GetIsExternalCollection() && plan.manifest != nil {
-			result.Stats = buildCopiedV3SegmentStats(plan.manifest, plan.copiedSizes)
+			stats, err := resolveCopiedV3SegmentStats(ctx, targetStorageConfig, source, target, targetManifestPath, plan)
+			if err != nil {
+				return nil, createdFiles, err
+			}
+			result.Stats = stats
 		}
 	} else if source.GetStorageVersion() == storage.StorageV2 && source.GetManifestPath() != "" {
 		targetManifestPath, ok := mappings[source.GetManifestPath()]
@@ -1618,4 +1624,82 @@ func buildCopiedV3SegmentStats(manifest *snapshotformat.NativeManifestFiles, cop
 		return nil
 	}
 	return stats
+}
+
+// resolveCopiedV3SegmentStats produces StorageV3 segment statistics after copy
+// completion. New snapshots already carry authoritative Stats so RecomputeStats
+// is false and this path performs zero data reads (building manifest + copied
+// object sizes only). Legacy pre-Stats snapshots set RecomputeStats=true and
+// scan the copied segment data once via storage.ComputeManifestSegmentStats.
+func resolveCopiedV3SegmentStats(
+	ctx context.Context,
+	targetStorageConfig *indexpb.StorageConfig,
+	source *datapb.CopySegmentSource,
+	target *datapb.CopySegmentTarget,
+	targetManifestPath string,
+	plan *segmentCopyPlan,
+) (*datapb.Statistics, error) {
+	if !source.GetRecomputeStats() || plan.schema == nil || targetManifestPath == "" {
+		return buildCopiedV3SegmentStats(plan.manifest, plan.copiedSizes), nil
+	}
+
+	columnGroups := make([]storage.ManifestStatsColumnGroup, 0, len(plan.manifest.ColumnGroups))
+	for _, cg := range plan.manifest.ColumnGroups {
+		fallbackBytes, _ := sumCopiedFileSizes(cg.Files, plan.copiedSizes)
+		columnGroups = append(columnGroups, storage.ManifestStatsColumnGroup{
+			Format:        cg.Format,
+			FieldIDs:      slices.Clone(cg.FieldIDs),
+			FallbackBytes: fallbackBytes,
+		})
+	}
+
+	targetDeltaFiles := make([]string, 0, len(plan.manifest.DeltaFiles))
+	seenDelta := make(map[string]struct{}, len(plan.manifest.DeltaFiles))
+	for _, srcDelta := range plan.manifest.DeltaFiles {
+		dstDelta, ok := plan.mappings[srcDelta]
+		if !ok {
+			if normalized := snapshotstorage.NormalizeSnapshotObjectPath(srcDelta); normalized != "" {
+				dstDelta, ok = plan.mappings[normalized]
+			}
+		}
+		if !ok || dstDelta == "" {
+			continue
+		}
+		if _, dup := seenDelta[dstDelta]; dup {
+			continue
+		}
+		seenDelta[dstDelta] = struct{}{}
+		targetDeltaFiles = append(targetDeltaFiles, dstDelta)
+	}
+	fallbackDeltaBytes, _ := sumCopiedFileSizes(plan.manifest.DeltaFiles, plan.copiedSizes)
+
+	stats, err := storage.ComputeManifestSegmentStats(ctx, storage.ManifestStatsInput{
+		ManifestPath:       targetManifestPath,
+		Schema:             plan.schema,
+		StorageConfig:      targetStorageConfig,
+		CollectionID:       target.GetCollectionId(),
+		ColumnGroups:       columnGroups,
+		DeltaFiles:         targetDeltaFiles,
+		StatsBlobSize:      plan.manifest.StatsBlobSize,
+		InsertFileCount:    int64(len(plan.manifest.ColumnFiles)),
+		DeltaFileCount:     int64(len(plan.manifest.DeltaFiles)),
+		FallbackDeltaRows:  plan.manifest.DeltaNumRows,
+		FallbackDeltaBytes: fallbackDeltaBytes,
+	})
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, err
+		}
+		if errors.Is(err, merr.ErrOperationNotSupported) || errors.Is(err, merr.ErrServiceUnimplemented) {
+			mlog.Warn(ctx, "manifest stats recomputation unsupported for segment, falling back to manifest copy sizes",
+				mlog.Int64("targetSegmentID", target.GetSegmentId()),
+				mlog.Err(err))
+			return buildCopiedV3SegmentStats(plan.manifest, plan.copiedSizes), nil
+		}
+		return nil, err
+	}
+	if !snapshotstorage.HasNonEmptySegmentStats(stats) {
+		return buildCopiedV3SegmentStats(plan.manifest, plan.copiedSizes), nil
+	}
+	return stats, nil
 }

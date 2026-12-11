@@ -345,35 +345,25 @@ func TestSnapshotExporter_V3StatsPreservedInExportedOCF(t *testing.T) {
 	assert.Empty(t, byID[1001].GetBinlogs(), "exported V3 snapshot strips Binlogs")
 	assert.True(t, proto.Equal(expectedStats1, byID[1001].GetStats()), "exported V3 snapshot preserves Stats without FieldLogicalSizes")
 
+	// Legacy pre-Stats V3 snapshots (including segments whose PB Binlogs may be stale after
+	// Spark backfill) must NOT bake PB-derived Stats into exported manifests; restore recomputes
+	// exact statistics directly from the copied manifest data.
 	assert.Empty(t, byID[1002].GetBinlogs(), "exported legacy V3 snapshot strips Binlogs")
-	require.NotNil(t, byID[1002].GetStats())
-	assert.Equal(t, int64(2_016_000), byID[1002].GetStats().GetInsertBinlogSize())
-	assert.Equal(t, int64(2), byID[1002].GetStats().GetInsertBinlogCount())
-	assert.Equal(t, uint64(100), byID[1002].GetStats().GetTimestampFrom())
-	assert.Equal(t, uint64(200), byID[1002].GetStats().GetTimestampTo())
-	nullCount, hasVecNullCount := byID[1002].GetStats().GetNullCounts()[101]
-	assert.True(t, hasVecNullCount, "nullable vector field presence is preserved in derived NullCounts")
-	assert.Zero(t, nullCount)
+	assert.Nil(t, byID[1002].GetStats(), "legacy V3 snapshot without Stats exports with nil Stats")
 
 	assert.Empty(t, byID[1003].GetBinlogs())
-	assert.Nil(t, byID[1003].GetStats(), "manifest-only V3 segment without stats does not bake schema estimates into export")
+	assert.Nil(t, byID[1003].GetStats(), "manifest-only V3 segment without stats stays nil in export")
 
+	// Partial delete-only Stats retains its delete counters verbatim without baking PB Binlogs.
 	assert.Empty(t, byID[1004].GetBinlogs())
 	require.NotNil(t, byID[1004].GetStats())
-	assert.Equal(t, int64(2_016_000), byID[1004].GetStats().GetInsertBinlogSize())
+	assert.Zero(t, byID[1004].GetStats().GetInsertBinlogSize())
 	assert.Equal(t, int64(50), byID[1004].GetStats().GetDeleteNumRows())
 	assert.Equal(t, int64(1024), byID[1004].GetStats().GetDeltaBinlogSize())
-	_, hasSeg4VecNulls := byID[1004].GetStats().GetNullCounts()[101]
-	assert.True(t, hasSeg4VecNulls, "delete-only Stats with complete Binlogs must preserve nullable vector NullCounts on export")
+	assert.Equal(t, int64(2), byID[1004].GetStats().GetDeltaBinlogCount())
 
 	assert.Empty(t, byID[1005].GetBinlogs())
-	require.NotNil(t, byID[1005].GetStats())
-	assert.Zero(t, byID[1005].GetStats().GetInsertBinlogSize())
-	assert.Zero(t, byID[1005].GetStats().GetInsertBinlogCount())
-	assert.Nil(t, byID[1005].GetStats().GetLoadResource(), "partial column group must not leak partial LoadResource into export")
-	assert.Empty(t, byID[1005].GetStats().GetFormats())
-	_, hasSeg5VecNulls := byID[1005].GetStats().GetNullCounts()[101]
-	assert.True(t, hasSeg5VecNulls, "full-row backfilled column group keeps NullCounts entry")
+	assert.Nil(t, byID[1005].GetStats(), "legacy V3 segment without Stats exports with nil Stats")
 
 	assert.Empty(t, byID[1006].GetBinlogs())
 	assert.Nil(t, byID[1006].GetStats(), "partial-row binlog slice must not pollute exported Stats")

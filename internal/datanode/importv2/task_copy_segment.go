@@ -356,6 +356,7 @@ func (t *CopySegmentTask) copySegments() error {
 			return err
 		}
 		plan.copiedSizes = copiedSizes
+		plan.schema = t.req.GetSchema()
 		result, created, err := completeSegmentCopy(ctx, t.req.GetStorageConfig(), source, targets[i], plan)
 		createdFiles[i] = append(createdFiles[i], created...)
 		if err == nil {

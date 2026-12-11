@@ -1336,6 +1336,10 @@ message CopySegmentSource {
   // Snapshot-declared row count, used when StorageV3 omits legacy PB binlogs.
   int64 num_of_rows = 16;
   FieldLogicalSizes field_logical_sizes = 17;
+  // When true (legacy StorageV3 snapshots without authoritative Stats), the
+  // CopySegment worker scans the copied segment data once to compute exact
+  // Statistics. New snapshots carry Stats directly and keep this false.
+  bool recompute_stats = 18;
 }
 
 message CopySegmentTarget {
@@ -1369,6 +1373,8 @@ message CopySegmentRequest {
   string external_spec = 8;
   // Shared collection definitions. Older workers receive the legacy per-target field.
   repeated CopySegmentTargetIndex target_indexes = 9;
+  // Target collection schema, populated when any source requests recompute_stats.
+  schema.CollectionSchema schema = 10;
 }
 
 message QueryCopySegmentRequest {

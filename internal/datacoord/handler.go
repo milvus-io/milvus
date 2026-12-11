@@ -638,16 +638,6 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 				info.GetInsertChannel())
 		}
 		if meta.SegmentEffectiveTs(info.SegmentInfo) < seekTs {
-			if info.Stats == nil && info.GetStorageVersion() >= storage.StorageV3 {
-				info.Stats, _ = snapshotstorage.DeriveSegmentStatsFromBinlogs(
-					info.GetBinlogs(),
-					info.GetStatslogs(),
-					info.GetBm25Statslogs(),
-					info.GetDeltalogs(),
-					collInfo.Schema,
-					info.GetNumOfRows(),
-				)
-			}
 			segmentInfos = append(segmentInfos, info.SegmentInfo)
 			tasks[info.GetID()] = records
 		}
