@@ -41,6 +41,27 @@ func requiresRestoreInsertStats(storageVersion int64, level datapb.SegmentLevel,
 	return storageVersion >= storage.StorageV3 && level != datapb.SegmentLevel_L0 && numOfRows > 0
 }
 
+// isIncompleteInsertStats reports whether stats lacks full insert statistics
+// for a non-empty non-L0 V3 segment — either because InsertBinlogSize <= 0 or
+// because an in-place schema materialization applied an additive delta onto an
+// empty legacy baseline (leaving NullCounts populated only for the new column
+// without the primary key, and with empty timestamps and LoadResource).
+func isIncompleteInsertStats(stats *datapb.Statistics, schema *schemapb.CollectionSchema) bool {
+	if stats.GetInsertBinlogSize() <= 0 {
+		return true
+	}
+	if schema != nil && len(stats.GetNullCounts()) > 0 &&
+		len(stats.GetLoadResource().GetColumnGroups()) == 0 &&
+		stats.GetTimestampFrom() == 0 && stats.GetTimestampTo() == 0 {
+		if pkField, err := typeutil.GetPrimaryFieldSchema(schema); err == nil && pkField != nil {
+			if _, hasPK := stats.GetNullCounts()[pkField.GetFieldID()]; !hasPK {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // ResolveRestoreSegmentStats returns portable authoritative Statistics from
 // SegmentDescription.Stats when present. Legacy snapshots without Stats stay
 // nil at registration so SyncCopySegmentTask can populate exact physical stats
