@@ -913,6 +913,14 @@ class Checker:
         self._keep_running = False
         self.reset()
 
+    def _sleep_while_running(self, duration):
+        deadline = time.monotonic() + duration
+        while self._keep_running:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            sleep(min(1.0, remaining))
+
     def pause(self):
         self._keep_running = False
         time.sleep(10)
@@ -2206,6 +2214,8 @@ class UpsertChecker(Checker):
         rows = len(self.data)
         pk_old = [d[self.int64_field_name] for d in self.data[: rows // 2]]
         self.data = cf.gen_row_data_by_schema(nb=constants.DELTA_PER_INS, schema=self.get_schema())
+        if not self._keep_running:
+            return None, True
         pk_new = [d[self.int64_field_name] for d in self.data[rows // 2 :]]
         pk_update = pk_old + pk_new
         for i in range(rows):
@@ -2216,7 +2226,7 @@ class UpsertChecker(Checker):
     def keep_running(self):
         while self._keep_running:
             self.run_task()
-            sleep(constants.WAIT_PER_OP * 6)
+            self._sleep_while_running(constants.WAIT_PER_OP * 6)
 
 
 class UpsertFreshnessChecker(Checker):
@@ -3029,20 +3039,13 @@ class DeleteChecker(Checker):
             self.insert_data(nb=batch_nb)
             remaining -= batch_nb
 
-    def _sleep_while_running(self, duration):
-        deadline = time.monotonic() + duration
-        while self._keep_running:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            sleep(min(1.0, remaining))
-
     def update_delete_expr(self):
         res = self.milvus_client.query(
             collection_name=self.c_name,
             filter=self.query_expr,
             output_fields=[self.int64_field_name],
             partition_name=self.p_name,
+            timeout=timeout,
         )
         all_ids = [r[self.int64_field_name] for r in res]
         if len(all_ids) < 100:
@@ -3056,6 +3059,7 @@ class DeleteChecker(Checker):
                 filter=self.query_expr,
                 output_fields=[self.int64_field_name],
                 partition_name=self.p_name,
+                timeout=timeout,
             )
             all_ids = [r[self.int64_field_name] for r in res]
         delete_ids = all_ids[:3000]  # delete 3000 ids
