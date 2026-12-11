@@ -122,3 +122,28 @@ func findSegment(reads []PinnedSegment, hint int, id int64) int {
 	}
 	return i
 }
+
+// Suggest compatible logical members. The caller alone commits membership
+// by detaching every selected entry and reserving the physical slot.
+func (idx nqMergeIndex) batch(head *stageTask, limit int, check func(*stageRequest)) ([]*stageTask, int, int64) {
+	r := head.request
+	members := []*stageTask{head}
+	nq := r.search.req.GetReq().GetNq()
+	minNQ := nq
+	topK := r.search.req.Req.Topk
+
+	probes := idx.visitMatches(head, limit, func(candidate *stageTask) bool {
+		next := candidate.request
+		check(next)
+		if next.err == nil && canBatch(members, next, nq, minNQ, topK) {
+			members = append(members, candidate)
+			n := next.search.req.Req.Nq
+			nq += n
+			minNQ = min(minNQ, n)
+			topK = max(topK, next.search.req.Req.Topk)
+		}
+		return nq < int64(limit)
+	})
+
+	return members, probes, nq
+}

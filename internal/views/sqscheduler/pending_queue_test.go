@@ -12,6 +12,7 @@ func TestSQSchedulerGroupedPendingQueue(t *testing.T) {
 	stage := func(rank, order uint64, n int, gpu bool) *stageRequest {
 		r := newStageRequest(t.Context(), "search", n)
 		r.rank, r.sequence, r.gpu = rank, order, gpu
+		r.owner = &SQHandle{}
 		q.push(r)
 		return r
 	}
@@ -22,8 +23,8 @@ func TestSQSchedulerGroupedPendingQueue(t *testing.T) {
 	bulk := stage(1, 3, 3000, true)
 	a := stage(1, 4, 1, false)
 	require.Equal(t, 3002, q.len())
-	require.Equal(t, 1, q.gpu.Len())
-	require.Equal(t, 2, q.cpu.Len())
+	require.Equal(t, 1, q.resources[1].waiting.Len())
+	require.Equal(t, 2, q.resources[0].waiting.Len())
 	require.Same(t, a.entries[0], q.peek(false))
 	head := q.peek(true)
 	require.Same(t, bulk.entries[0], head)
@@ -39,7 +40,7 @@ func TestSQSchedulerGroupedPendingQueue(t *testing.T) {
 	}
 	require.Same(t, a.entries[0], q.peek(true))
 	b.rank = 1
-	q.refresh(b)
+	q.resources[0].waiting.Fix(b.owner.lanes[0].index)
 	require.Same(t, b.entries[0], q.peek(true))
 	q.remove(b.entries[0])
 	q.remove(a.entries[0])
@@ -57,6 +58,7 @@ func TestSQSchedulerGroupedQueueMatchesIndividualTasks(t *testing.T) {
 	for i, rank := range []uint64{3, 1, 2, 1, 4, 3, 2, 1} {
 		r := newStageRequest(t.Context(), "stage", 1+i)
 		r.gpu, r.rank, r.sequence = i%2 == 0, rank, uint64(i+1)
+		r.owner = &SQHandle{}
 		q.push(r)
 		stages = append(stages, r)
 		flat = append(flat, r.entries...)
