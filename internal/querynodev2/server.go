@@ -57,7 +57,6 @@ import (
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/internal/util/pathutil"
 	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
-	"github.com/milvus-io/milvus/internal/util/searchutil/scheduler"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/util"
@@ -109,9 +108,6 @@ type QueryNode struct {
 
 	// segment loader
 	loader segments.Loader
-
-	// Search/Query
-	scheduler scheduler.Scheduler
 
 	// etcd client
 	etcdCli *clientv3.Client
@@ -361,12 +357,6 @@ func (node *QueryNode) Init() error {
 			return
 		}
 
-		schedulePolicy := paramtable.Get().QueryNodeCfg.SchedulePolicyName.GetValue()
-		node.scheduler = scheduler.NewScheduler(
-			schedulePolicy,
-		)
-
-		mlog.Info(node.ctx, "queryNode init scheduler", mlog.String("policy", schedulePolicy))
 		node.manager = segments.NewManager()
 		node.loader = segments.NewLoader(node.ctx, node.manager, node.chunkManager)
 		node.manager.SetLoader(node.loader)
@@ -394,8 +384,6 @@ func (node *QueryNode) Init() error {
 // Start mainly start QueryNode's query service.
 func (node *QueryNode) Start() error {
 	node.startOnce.Do(func() {
-		node.scheduler.Start()
-
 		paramtable.SetCreateTime(time.Now())
 		paramtable.SetUpdateTime(time.Now())
 
@@ -596,9 +584,6 @@ func (node *QueryNode) Stop() error {
 		queryViews.Wait()
 		node.UpdateStateCode(commonpb.StateCode_Abnormal)
 		node.lifetime.Wait()
-		if node.scheduler != nil {
-			node.scheduler.Stop()
-		}
 		if node.session != nil {
 			node.session.Stop()
 		}

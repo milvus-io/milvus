@@ -1,6 +1,6 @@
 //go:build test && dynamic
 
-package viewquery
+package qnview_test
 
 import (
 	"context"
@@ -47,11 +47,13 @@ import (
 )
 
 type nativeReadable struct {
-	fakeReadableSegment
+	qnview.TransformSegment
 	collection *segments.Collection
 	read       segments.Segment
 }
 
+func (s nativeReadable) ID() int64                        { return s.read.ID() }
+func (s nativeReadable) VChannel() string                 { return "v1" }
 func (s nativeReadable) Collection() *segments.Collection { return s.collection }
 func (s nativeReadable) QuerySegment() segments.Segment   { return s.read }
 
@@ -99,7 +101,7 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 			{FieldId: 101, Type: schemapb.DataType_FloatVector, Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{Dim: 2, Data: &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: []float32{float32(i), float32(i)}}}}}},
 		}}})
 		require.NoError(t, err)
-		seg := nativeReadable{fakeReadableSegment: fakeReadableSegment{id: i, vchannel: "v1"}, collection: collection, read: segments.NewGrowingSegmentForViewQuery(segments.ViewQueryGrowingSegmentInfo{CollectionID: 1, VChannel: "v1"}, native)}
+		seg := nativeReadable{collection: collection, read: segments.NewGrowingSegmentForViewQuery(segments.ViewQueryGrowingSegmentInfo{CollectionID: 1, VChannel: "v1"}, native)}
 		handles = append(handles, fakeSealedSegmentHandle{id: i, segment: seg})
 	}
 	allHandles := handles
@@ -115,7 +117,7 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 	mvcc := &viewpb.QueryPlanMVCC{GrowingTimetick: 3, TransformingTimetick: 2}
 	scheduler := sqscheduler.NewSQScheduler(705, metrics.QueryNodeSQScheduler)
 	defer scheduler.Close()
-	s := NewSegmentTaskExecutor(scheduler)
+	s := sealedStageFixture{scheduler}
 	blockQuery := func(t *testing.T, started chan<- int, release <-chan struct{}) <-chan error {
 		helper, err := typeutil.CreateSchemaHelper(schema)
 		require.NoError(t, err)
@@ -137,7 +139,7 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 		t.Cleanup(func() { patch.UnPatch() })
 		done := make(chan error, 1)
 		go func() {
-			_, err := s.Query(t.Context(), []qnview.QNQuerySegmentTask{{Handle: handles[0], Request: &internalpb.RetrieveRequest{CollectionID: 1, SerializedExprPlan: expr, OutputFieldsId: plan.OutputFieldIds, Limit: 2}, MVCC: mvcc}})
+			_, err := s.Query(t.Context(), []sealedQueryInput{{Handle: handles[0], Request: &internalpb.RetrieveRequest{CollectionID: 1, SerializedExprPlan: expr, OutputFieldsId: plan.OutputFieldIds, Limit: 2}, MVCC: mvcc}})
 			done <- err
 		}()
 		return done
@@ -322,7 +324,7 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 	})
 	search := func(ctx context.Context, v float32, reverse bool) (*internalpb.SearchResults, error) {
 		req := schedulertest.FloatANN(t, v)
-		selection := []qnview.QNSearchSegmentTask{{Handle: handles[0], Request: req, MVCC: mvcc}, {Handle: handles[1], Request: req, MVCC: mvcc}}
+		selection := []sealedSearchInput{{Handle: handles[0], Request: req, MVCC: mvcc}, {Handle: handles[1], Request: req, MVCC: mvcc}}
 		if reverse {
 			selection[0], selection[1] = selection[1], selection[0]
 		}
@@ -341,7 +343,7 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 		req.OutputFieldsId = nil
 		req.SerializedExprPlan, err = proto.Marshal(&plan)
 		require.NoError(t, err)
-		tasks := []qnview.QNSearchSegmentTask{{Handle: handles[0], Request: req, MVCC: mvcc}, {Handle: handles[1], Request: req, MVCC: mvcc}}
+		tasks := []sealedSearchInput{{Handle: handles[0], Request: req, MVCC: mvcc}, {Handle: handles[1], Request: req, MVCC: mvcc}}
 		encodes := metrics.QueryNodeSQScheduler.TaskQueueWait.WithLabelValues("705", "search_encode", "dispatched")
 		before := executiontest.HistogramSampleCount(t, encodes)
 		for _, zeroCopy := range []bool{false, true} {
@@ -375,7 +377,7 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 			encode := mockey.Mock((*execution.ViewSearchHits).Results).Return(nil, cause).Build()
 			defer encode.UnPatch()
 			local := sqscheduler.NewSQScheduler(706, metrics.QueryNodeSQScheduler)
-			out, err := NewSegmentTaskExecutor(local).Search(ctx, tasks)
+			out, err := (sealedStageFixture{local}).Search(ctx, tasks)
 			local.Close() // Wait for physical completion before checking the encoder.
 			require.Same(t, cause, err)
 			require.Nil(t, out)
@@ -393,7 +395,7 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 	t.Run("filter only returns per segment counts", func(t *testing.T) {
 		req := schedulertest.FloatANN(t, 1)
 		options := &viewpb.SearchExecutionOptions{FilterOnly: true}
-		result, err := s.Search(t.Context(), []qnview.QNSearchSegmentTask{{Handle: handles[0], Request: req, MVCC: mvcc, Options: options}, {Handle: handles[1], Request: req, MVCC: mvcc, Options: options}})
+		result, err := s.Search(t.Context(), []sealedSearchInput{{Handle: handles[0], Request: req, MVCC: mvcc, Options: options}, {Handle: handles[1], Request: req, MVCC: mvcc, Options: options}})
 		require.NoError(t, err)
 		require.Equal(t, []int64{1, 2}, result.GetSealedSegmentIDsSearched())
 		require.Len(t, result.GetFilterValidCounts(), 2)
@@ -427,9 +429,9 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 			plan.QuerynodeFunctionChains = []*schemapb.FunctionChain{{Name: "unused_in_filter_only"}}
 			req.SerializedExprPlan, err = proto.Marshal(&plan)
 			require.NoError(t, err)
-			var tasks []qnview.QNSearchSegmentTask
+			var tasks []sealedSearchInput
 			for _, h := range handles[:width] {
-				tasks = append(tasks, qnview.QNSearchSegmentTask{Handle: h, Request: req, MVCC: mvcc, Options: options})
+				tasks = append(tasks, sealedSearchInput{Handle: h, Request: req, MVCC: mvcc, Options: options})
 			}
 			done := make(chan reply, 1)
 			replies = append(replies, done)
@@ -462,7 +464,7 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 		}}
 		req.SerializedExprPlan, err = proto.Marshal(&plan)
 		require.NoError(t, err)
-		result, err := s.Search(t.Context(), []qnview.QNSearchSegmentTask{
+		result, err := s.Search(t.Context(), []sealedSearchInput{
 			{Handle: handles[0], Request: req, MVCC: mvcc}, {Handle: handles[1], Request: req, MVCC: mvcc},
 		})
 		require.NoError(t, err)
@@ -487,7 +489,7 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 		require.NoError(t, err)
 		inputStages := metrics.QueryNodeSQScheduler.StageQueueWait.WithLabelValues("705", "rerank_inputs")
 		before := executiontest.HistogramSampleCount(t, inputStages)
-		result, err := s.Search(t.Context(), []qnview.QNSearchSegmentTask{
+		result, err := s.Search(t.Context(), []sealedSearchInput{
 			{Handle: handles[0], Request: req, MVCC: mvcc}, {Handle: handles[1], Request: req, MVCC: mvcc},
 		})
 		require.NoError(t, err)
@@ -505,9 +507,9 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 		info.SearchTopkRatio, info.RefineTopkRatio = 3, 2
 		req.SerializedExprPlan, err = proto.Marshal(&plan)
 		require.NoError(t, err)
-		var tasks []qnview.QNSearchSegmentTask
+		var tasks []sealedSearchInput
 		for _, h := range selected {
-			tasks = append(tasks, qnview.QNSearchSegmentTask{Handle: h, Request: req, MVCC: mvcc})
+			tasks = append(tasks, sealedSearchInput{Handle: h, Request: req, MVCC: mvcc})
 		}
 		return s.Search(t.Context(), tasks)
 	}
@@ -671,7 +673,7 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 			require.NoError(t, err)
 			req.IsIterator = tc.info.GetSearchIteratorV2Info() != nil
 			run := func() (*internalpb.SearchResults, error) {
-				return s.Search(t.Context(), []qnview.QNSearchSegmentTask{{Handle: handles[0], Request: req, MVCC: mvcc}})
+				return s.Search(t.Context(), []sealedSearchInput{{Handle: handles[0], Request: req, MVCC: mvcc}})
 			}
 			control, err := run()
 			require.NoError(t, err)
@@ -706,7 +708,7 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 	t.Run("pruned requests share individual segments and refine independent NQ ranges", func(t *testing.T) {
 		// A single-segment member leads on segment 1 and follows a wide member on segment 3.
 		sets := [][]int{{0}, {0, 1}, {0, 2}, {1, 2}, {2}}
-		selections := make([][]qnview.QNSearchSegmentTask, len(sets))
+		selections := make([][]sealedSearchInput, len(sets))
 		expected := make([]*schemapb.SearchResultData, len(sets))
 		expectedBytes := make([]uint64, len(sets))
 		for i, ids := range sets {
@@ -728,7 +730,7 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 				req.Nq = 2
 			}
 			for _, id := range ids {
-				selections[i] = append(selections[i], qnview.QNSearchSegmentTask{Handle: allHandles[id], Request: req, MVCC: mvcc})
+				selections[i] = append(selections[i], sealedSearchInput{Handle: allHandles[id], Request: req, MVCC: mvcc})
 			}
 			expectedBytes[i] = uint64(req.Nq) * uint64(len(ids)) * (2 * 4)
 			r, err := s.Search(t.Context(), selections[i])
@@ -853,7 +855,7 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 			h := fakeSealedSegmentHandle{id: 1, segment: handles[i].Segment()}
 			out[i] = make(chan reply, 1)
 			go func() {
-				r, err := s.Search(t.Context(), []qnview.QNSearchSegmentTask{{Handle: h, Request: req, MVCC: mvcc}})
+				r, err := s.Search(t.Context(), []sealedSearchInput{{Handle: h, Request: req, MVCC: mvcc}})
 				out[i] <- reply{r, err}
 			}()
 			awaitDepth(t, i+1)
@@ -886,7 +888,7 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 	})
 
 	t.Run("retry the shard across the QN RPC", func(t *testing.T) {
-		testScheduledShardRetry(t, s, handles)
+		testScheduledShardRetry(t, scheduler, handles)
 	})
 
 	helper, err := typeutil.CreateSchemaHelper(schema)
@@ -897,14 +899,14 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 	expr, err := proto.Marshal(plan)
 	require.NoError(t, err)
 	req := &internalpb.RetrieveRequest{CollectionID: 1, SerializedExprPlan: expr, OutputFieldsId: plan.OutputFieldIds, Limit: 2}
-	rows, err := s.Query(t.Context(), []qnview.QNQuerySegmentTask{{Handle: handles[0], Request: req, MVCC: mvcc}, {Handle: handles[1], Request: req, MVCC: mvcc}})
+	rows, err := s.Query(t.Context(), []sealedQueryInput{{Handle: handles[0], Request: req, MVCC: mvcc}, {Handle: handles[1], Request: req, MVCC: mvcc}})
 	require.NoError(t, err)
 	require.Equal(t, []int64{1, 2}, rows.GetIds().GetIntId().GetData())
 
 	t.Run("single segment query returns the reduce result directly", func(t *testing.T) {
 		resultTasks := metrics.QueryNodeSQScheduler.TaskQueueWait.WithLabelValues("705", "query_result", "dispatched")
 		before := executiontest.HistogramSampleCount(t, resultTasks)
-		rows, err := s.Query(t.Context(), []qnview.QNQuerySegmentTask{{Handle: handles[0], Request: req, MVCC: mvcc}})
+		rows, err := s.Query(t.Context(), []sealedQueryInput{{Handle: handles[0], Request: req, MVCC: mvcc}})
 		require.NoError(t, err)
 		require.Equal(t, []int64{1}, rows.GetIds().GetIntId().GetData())
 		require.Equal(t, before, executiontest.HistogramSampleCount(t, resultTasks))
@@ -913,9 +915,9 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 		failure := viewerror.NewViewInvalidated("read invalidated during query completion")
 		finish := mockey.Mock((*execution.ViewQuery).Finish).Return(nil, failure).Build()
 		defer finish.UnPatch()
-		var tasks []qnview.QNQuerySegmentTask
+		var tasks []sealedQueryInput
 		for _, h := range handles {
-			tasks = append(tasks, qnview.QNQuerySegmentTask{Handle: h, Request: req, MVCC: mvcc})
+			tasks = append(tasks, sealedQueryInput{Handle: h, Request: req, MVCC: mvcc})
 			rows, err := s.Query(t.Context(), tasks)
 			require.Same(t, failure, err)
 			require.Nil(t, rows)

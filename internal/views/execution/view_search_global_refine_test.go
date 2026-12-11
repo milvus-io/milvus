@@ -14,10 +14,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package tasks
+package execution
 
 import (
-	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -42,12 +41,12 @@ import (
 // by the C++ tests (test_search_group_by.cpp) and, in follow-up work,
 // integration tests against real HNSW indexes.
 
-// TestSearchTaskGlobalRefineRatiosPassThrough runs SearchTask.Execute with
+// TestViewSearchGlobalRefineRatiosPassThrough runs ViewSearch stages with
 // global_refine ratios set (both > 1.0 so PlanProto treats the flag as
 // enabled). Segments are brute-force so CanUseGlobalRefine returns false
 // and the non-refine path runs — the test verifies the ratios propagate
 // through PlanProto.cpp parsing without erroring.
-func TestSearchTaskGlobalRefineRatiosPassThrough(t *testing.T) {
+func TestViewSearchGlobalRefineRatiosPassThrough(t *testing.T) {
 	const (
 		numSegments       = 2
 		msgLength         = 100
@@ -66,12 +65,7 @@ func TestSearchTaskGlobalRefineRatiosPassThrough(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	task := NewSearchTask(context.Background(), ts.Collection, ts.Manager, queryReq, 1)
-	require.NoError(t, task.PreExecute())
-	require.NoError(t, task.ExecuteOnSegments(ts.Segments),
-		"Execute should succeed end-to-end with refine ratios in QueryInfo")
-
-	result := task.SearchResult()
+	result := runViewSearchStages(t, t.Context(), ts.Collection, queryReq, ts.Segments, 1, true)
 	require.NotNil(t, result)
 	assert.Equal(t, nq, result.NumQueries)
 	assert.Equal(t, topK, result.TopK)
@@ -90,10 +84,10 @@ func TestSearchTaskGlobalRefineRatiosPassThrough(t *testing.T) {
 		"should return at least one row per NQ on non-empty segments")
 }
 
-// TestSearchTaskGlobalRefineDisabled runs the same path with ratios == 0
+// TestViewSearchGlobalRefineDisabled runs the same path with ratios == 0
 // (feature disabled). Guards against a regression where unset ratios might
 // accidentally flip global_refine_enable on the C++ side.
-func TestSearchTaskGlobalRefineDisabled(t *testing.T) {
+func TestViewSearchGlobalRefineDisabled(t *testing.T) {
 	const (
 		numSegments       = 2
 		msgLength         = 100
@@ -112,20 +106,16 @@ func TestSearchTaskGlobalRefineDisabled(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	task := NewSearchTask(context.Background(), ts.Collection, ts.Manager, queryReq, 1)
-	require.NoError(t, task.PreExecute())
-	require.NoError(t, task.ExecuteOnSegments(ts.Segments))
-
-	result := task.SearchResult()
+	result := runViewSearchStages(t, t.Context(), ts.Collection, queryReq, ts.Segments, 1, false)
 	require.NotNil(t, result)
 	assert.Equal(t, topK, result.TopK)
 	assert.NotEmpty(t, result.SlicedBlob)
 }
 
-// TestSearchTaskGlobalRefineInvalidRatio ensures the C++ PlanProto parser
+// TestViewSearchGlobalRefineInvalidRatio ensures the C++ PlanProto parser
 // rejects ratios in (0, 1) — both must be >= 1.0 when enabled. This
 // prevents configuration typos from silently producing wrong-shape pools.
-func TestSearchTaskGlobalRefineInvalidRatio(t *testing.T) {
+func TestViewSearchGlobalRefineInvalidRatio(t *testing.T) {
 	const (
 		numSegments       = 2
 		msgLength         = 100
@@ -145,18 +135,16 @@ func TestSearchTaskGlobalRefineInvalidRatio(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	task := NewSearchTask(context.Background(), ts.Collection, ts.Manager, queryReq, 1)
-	require.NoError(t, task.PreExecute())
-	err = task.ExecuteOnSegments(ts.Segments)
+	_, err = PrepareViewSearch(t.Context(), ts.Collection, queryReq, ts.Segments, 1)
 	require.Error(t, err, "invalid search_topk_ratio must be rejected")
 	assert.Contains(t, err.Error(), "search_topk_ratio")
 }
 
-// TestSearchTaskGlobalRefineInvalidRefineRatio is the symmetric case to
-// TestSearchTaskGlobalRefineInvalidRatio: refine_topk_ratio in (0, 1) must
+// TestViewSearchGlobalRefineInvalidRefineRatio is the symmetric case to
+// TestViewSearchGlobalRefineInvalidRatio: refine_topk_ratio in (0, 1) must
 // also be rejected by PlanProto. Without this test, a typo on the refine
 // side would be silently accepted if the search side already passes.
-func TestSearchTaskGlobalRefineInvalidRefineRatio(t *testing.T) {
+func TestViewSearchGlobalRefineInvalidRefineRatio(t *testing.T) {
 	const (
 		numSegments       = 2
 		msgLength         = 100
@@ -176,9 +164,7 @@ func TestSearchTaskGlobalRefineInvalidRefineRatio(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	task := NewSearchTask(context.Background(), ts.Collection, ts.Manager, queryReq, 1)
-	require.NoError(t, task.PreExecute())
-	err = task.ExecuteOnSegments(ts.Segments)
+	_, err = PrepareViewSearch(t.Context(), ts.Collection, queryReq, ts.Segments, 1)
 	require.Error(t, err, "invalid refine_topk_ratio must be rejected")
 	assert.Contains(t, err.Error(), "refine_topk_ratio")
 }

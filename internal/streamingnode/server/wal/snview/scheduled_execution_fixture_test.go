@@ -1,6 +1,6 @@
 //go:build test && dynamic
 
-package viewquery
+package snview_test
 
 import (
 	"context"
@@ -9,7 +9,6 @@ import (
 
 	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/bytedance/mockey"
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
@@ -17,10 +16,11 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/mocks/util/mock_segcore"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
-	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
+	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/sqscheduler"
+	"github.com/milvus-io/milvus/internal/views/viewquery/viewquerytest"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -32,27 +32,21 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-type nativeGrowingHandle struct {
-	fakeGrowingSegmentHandle
-	collection *segcore.CCollection
-	segment    segcore.CSegment
-}
-
-func (h nativeGrowingHandle) Collection() *segcore.CCollection { return h.collection }
-func (h nativeGrowingHandle) Segment() segcore.CSegment        { return h.segment }
-
-func testGrowingScheduler(t *testing.T) *Scheduler {
+func testGrowingScheduler(t *testing.T) *sqscheduler.SQScheduler {
 	pool := sqscheduler.NewSQScheduler(715, metrics.StreamingNodeSQScheduler)
 	t.Cleanup(pool.Close)
-	return NewScheduler(NewSegmentTaskExecutor(pool))
+	return pool
 }
 
-func TestSearchTaskRunnerUsesDirectExecutionPath(t *testing.T) {
-	_, err := searchTaskRunner{}.Search(context.Background(), nil, nil, &querypb.SearchRequest{}, 1)
-
-	require.Error(t, err)
-	assert.NotContains(t, err.Error(), "not implemented")
-	assert.Contains(t, err.Error(), "nil collection")
+func pinnedGrowingReads(t *testing.T, native *segcore.CCollection, selected []segcore.CSegment, ts uint64, identity any, release func()) *sqscheduler.PinnedSegments {
+	t.Helper()
+	coll, err := segments.NewCollectionFromCCollectionForViewQuery(native)
+	require.NoError(t, err)
+	items := make([]sqscheduler.PinnedSegment, len(selected))
+	for i, seg := range selected {
+		items[i] = sqscheduler.PinnedSegment{Segment: segments.NewGrowingSegmentForViewQuery(segments.ViewQueryGrowingSegmentInfo{CollectionID: 1, VChannel: "v1", ReadCollection: native}, seg), ReadIdentity: identity}
+	}
+	return sqscheduler.NewPinnedSegments(coll, querypb.DataScope_Streaming, ts, "v1", items, release)
 }
 
 func TestScheduledGrowingSearchAppliesBoostScorers(t *testing.T) {
@@ -76,12 +70,9 @@ func TestScheduledGrowingSearchAppliesBoostScorers(t *testing.T) {
 	require.NoError(t, err)
 	scheduler := testGrowingScheduler(t)
 	search := func() (*internalpb.SearchResults, error) {
-		tasks := snview.NewSNSearchSegmentTasks([]snview.SNSearchSegmentTask{{
-			Handle:  nativeGrowingHandle{fakeGrowingSegmentHandle: fakeGrowingSegmentHandle{id: 1}, collection: collection, segment: segment},
-			Request: req.Req, MVCC: &viewpb.QueryPlanMVCC{GrowingTimetick: req.Req.MvccTimestamp}, VChannel: "v1",
-		}})
-		defer tasks.Release()
-		return scheduler.Search(t.Context(), tasks)
+		ts := req.Req.MvccTimestamp
+		reads := pinnedGrowingReads(t, collection, []segcore.CSegment{segment}, ts, nil, nil)
+		return viewquerytest.Search(t.Context(), scheduler, reads, req, &viewpb.QueryPlanMVCC{GrowingTimetick: ts})
 	}
 	base, err := search()
 	require.NoError(t, err)
@@ -104,17 +95,6 @@ func TestScheduledGrowingSearchAppliesBoostScorers(t *testing.T) {
 	}
 }
 
-func TestQueryTaskRunnerUsesDirectExecutionPath(t *testing.T) {
-	_, err := queryTaskRunner{}.Query(context.Background(), nil, nil, &querypb.QueryRequest{}, 1)
-
-	require.Error(t, err)
-	assert.NotContains(t, err.Error(), "not implemented")
-	assert.Contains(t, err.Error(), "nil collection")
-}
-
-// Exercise the real SN adapter -> QueryTask -> IgnoreNonPk -> field refill chain.
-// Both segments contribute rows so enabling zero-copy used to panic while
-// asserting an SN adapter to *segments.LocalSegment.
 func TestScheduledGrowingQueryMultiSegmentFieldRetrieval(t *testing.T) {
 	// Force both offset reads through the same slot. Mockey's Origin trampoline
 	// writes its function pointer on entry, so it also requires serialized calls.
@@ -174,12 +154,9 @@ func TestScheduledGrowingQueryMultiSegmentFieldRetrieval(t *testing.T) {
 	old := cfg.GetValue()
 	defer paramtable.Get().Save(cfg.Key, old)
 	scheduler := testGrowingScheduler(t)
-	var selection []snview.SNQuerySegmentTask
-	for i, segment := range selected {
-		selection = append(selection, snview.SNQuerySegmentTask{
-			Handle:  nativeGrowingHandle{fakeGrowingSegmentHandle: fakeGrowingSegmentHandle{id: int64(i + 1)}, collection: collection, segment: segment},
-			Request: req.Req, MVCC: &viewpb.QueryPlanMVCC{GrowingTimetick: 100, TransformingTimetick: 1}, VChannel: "v1",
-		})
+	query := func() (*internalpb.RetrieveResults, error) {
+		reads := pinnedGrowingReads(t, collection, selected, 100, nil, nil)
+		return viewquerytest.Query(ctx, scheduler, reads, req, &viewpb.QueryPlanMVCC{GrowingTimetick: 100, TransformingTimetick: 1})
 	}
 	for _, zeroCopy := range []bool{false, true} {
 		t.Run(strconv.FormatBool(zeroCopy), func(t *testing.T) {
@@ -190,9 +167,7 @@ func TestScheduledGrowingQueryMultiSegmentFieldRetrieval(t *testing.T) {
 				return original(ctx, segments, plan, indices, offsets, budget)
 			}).Build()
 			defer fill.UnPatch()
-			selection := snview.NewSNQuerySegmentTasks(selection)
-			defer selection.Release()
-			result, err := scheduler.Query(ctx, selection)
+			result, err := query()
 			require.NoError(t, err)
 			require.Equal(t, []int64{0, 1, 2}, result.GetIds().GetIntId().GetData())
 			require.Len(t, result.GetFieldsData(), 3)
@@ -215,9 +190,7 @@ func TestScheduledGrowingQueryMultiSegmentFieldRetrieval(t *testing.T) {
 		defer budget.SwapTempValue(oldBudget)
 		fill := mockey.Mock(segcore.FillRetrieveFieldsOrdered).Return(nil, context.Canceled).Build()
 		defer fill.UnPatch()
-		pinned := snview.NewSNQuerySegmentTasks(selection)
-		defer pinned.Release()
-		_, err := scheduler.Query(ctx, pinned)
+		_, err := query()
 		require.ErrorContains(t, err, "estimated query output size")
 		require.Zero(t, fill.Times())
 	})

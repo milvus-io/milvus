@@ -14,7 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package tasks
+package execution
 
 import (
 	"context"
@@ -33,7 +33,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-func TestQueryTaskChecksChainExecution(t *testing.T) {
+func TestQueryPreparationChecksChainExecution(t *testing.T) {
 	paramtable.Init()
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
 		{FieldID: 101, Name: "message", DataType: schemapb.DataType_Text},
@@ -57,9 +57,7 @@ func TestQueryTaskChecksChainExecution(t *testing.T) {
 		data, err := proto.Marshal(p)
 		require.NoError(t, err)
 		req := &querypb.QueryRequest{Req: &internalpb.RetrieveRequest{SerializedExprPlan: data}}
-		task := NewQueryTask(context.Background(), &segments.Collection{}, nil, req)
-		defer task.scheduleSpan.End()
-		return task.PreExecute()
+		return NewQuery(context.Background(), &segments.Collection{}, req, false).Prepare()
 	}
 	err := run(plan)
 	require.NoError(t, err)

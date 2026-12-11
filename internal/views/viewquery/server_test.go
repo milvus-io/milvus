@@ -10,135 +10,86 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus/internal/views/optimizer"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/internal/views/sqscheduler"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-func TestServerSearchOnViewDelegatesAndReleasesTasks(t *testing.T) {
-	provider := &fakeTaskProvider{
-		searchTasks: &fakeSearchSegmentTasks{tasks: []SearchSegmentTask{struct{}{}}},
-	}
-	scheduler := &fakeScheduler{
-		searchResult: &internalpb.SearchResults{},
-	}
-	server := NewServer(provider, scheduler)
-	req := &viewpb.SearchOnViewRequest{
-		LegacyReq: &internalpb.SearchRequest{CollectionID: 10},
-		ShardId:   testShardID().IntoProto(),
-		Version:   testVersion().IntoProto(),
-		Mvcc:      &viewpb.QueryPlanMVCC{GrowingTimetick: 101, TransformingTimetick: 99},
-	}
+type scopeProviderFunc func(ReadScope) (*OpenedReadScope, error)
 
-	resp, err := server.SearchOnView(context.Background(), req)
+func (fn scopeProviderFunc) OpenScope(_ context.Context, scope ReadScope) (*OpenedReadScope, error) {
+	return fn(scope)
+}
 
+func newTestFramework(t *testing.T, provider SegmentHandleProvider) *Framework {
+	t.Helper()
+	scheduler := sqscheduler.NewSQScheduler(0, metrics.QueryNodeSQScheduler)
+	t.Cleanup(scheduler.Close)
+	return NewFramework(provider, optimizer.NewNoopLocalOptimizer(), scheduler)
+}
+
+func emptyReadScope(scope ReadScope, release func()) *OpenedReadScope {
+	return &OpenedReadScope{Release: func() {}, Pin: func(context.Context, *viewpb.SegmentSelection) (*sqscheduler.PinnedSegments, error) {
+		return sqscheduler.NewPinnedSegments(nil, 0, 0, scope.ShardID.VChannel, nil, release), nil
+	}}
+}
+
+func TestFrameworkDelegatesAndReleasesEmptyReads(t *testing.T) {
+	var scopes []ReadScope
+	var releases int
+	server := newTestFramework(t, scopeProviderFunc(func(s ReadScope) (*OpenedReadScope, error) {
+		scopes = append(scopes, s)
+		return emptyReadScope(s, func() { releases++ }), nil
+	}))
+	search := validSearchRequest()
+	search.LegacyReq.Nq, search.LegacyReq.Topk = 2, 3
+	out, err := server.SearchOnView(t.Context(), search)
 	require.NoError(t, err)
-	assert.Same(t, scheduler.searchResult, resp.GetLegacyResults())
-	assert.Equal(t, testShardID(), provider.searchShardID)
-	assert.Equal(t, testVersion(), provider.searchVersion)
-	assert.Same(t, req.GetMvcc(), provider.searchMVCC)
-	assert.Same(t, req.GetLegacyReq(), provider.searchReq)
-	assert.Same(t, provider.searchTasks, scheduler.searchTasks)
-	assert.Equal(t, 1, provider.searchTasks.releaseCount)
-}
-
-func TestServerSearchOnViewReturnsProviderErrorWithoutScheduling(t *testing.T) {
-	provider := &fakeTaskProvider{
-		searchErr: viewerror.NewViewNotFound("missing view"),
-	}
-	scheduler := &fakeScheduler{}
-	server := NewServer(provider, scheduler)
-
-	_, err := server.SearchOnView(context.Background(), validSearchRequest())
-
-	require.Error(t, err)
-	assert.Same(t, provider.searchErr, err)
-	assert.Nil(t, scheduler.searchTasks)
-}
-
-func TestServerSearchOnViewReleasesTasksOnSchedulerError(t *testing.T) {
-	tasks := &fakeSearchSegmentTasks{tasks: []SearchSegmentTask{struct{}{}}}
-	provider := &fakeTaskProvider{searchTasks: tasks}
-	scheduler := &fakeScheduler{searchErr: viewerror.NewUnknownError("execution failed")}
-	server := NewServer(provider, scheduler)
-
-	_, err := server.SearchOnView(context.Background(), validSearchRequest())
-
-	require.Error(t, err)
-	assert.Same(t, scheduler.searchErr, err)
-	assert.Equal(t, 1, tasks.releaseCount)
-}
-
-func TestServerQueryOnViewDelegatesAndReleasesTasks(t *testing.T) {
-	provider := &fakeTaskProvider{
-		queryTasks: &fakeQuerySegmentTasks{tasks: []QuerySegmentTask{struct{}{}}},
-	}
-	scheduler := &fakeScheduler{
-		queryResult: &internalpb.RetrieveResults{},
-	}
-	server := NewServer(provider, scheduler)
-	req := &viewpb.QueryOnViewRequest{
-		LegacyReq: &internalpb.RetrieveRequest{CollectionID: 11},
-		ShardId:   testShardID().IntoProto(),
-		Version:   testVersion().IntoProto(),
-		Mvcc:      &viewpb.QueryPlanMVCC{GrowingTimetick: 101, TransformingTimetick: 99},
-	}
-
-	resp, err := server.QueryOnView(context.Background(), req)
-
+	result := out.GetLegacyResults()
+	require.EqualValues(t, 2, result.GetNumQueries())
+	require.EqualValues(t, 3, result.GetTopK())
+	require.EqualValues(t, 2, result.GetResultData().GetNumQueries())
+	require.Equal(t, []int64{0, 0}, result.GetResultData().GetTopks())
+	query := validQueryRequest()
+	rows, err := server.QueryOnView(t.Context(), query)
 	require.NoError(t, err)
-	assert.Same(t, scheduler.queryResult, resp.GetLegacyResults())
-	assert.Equal(t, testShardID(), provider.queryShardID)
-	assert.Equal(t, testVersion(), provider.queryVersion)
-	assert.Same(t, req.GetMvcc(), provider.queryMVCC)
-	assert.Same(t, req.GetLegacyReq(), provider.queryReq)
-	assert.Same(t, provider.queryTasks, scheduler.queryTasks)
-	assert.Equal(t, 1, provider.queryTasks.releaseCount)
+	require.NotNil(t, rows.GetLegacyResults().GetStatus())
+	require.Len(t, scopes, 2)
+	for _, scope := range scopes {
+		require.Equal(t, testShardID(), scope.ShardID)
+		require.Equal(t, testVersion(), scope.Version)
+	}
+	require.Same(t, search.Mvcc, scopes[0].MVCC)
+	require.Same(t, query.Mvcc, scopes[1].MVCC)
+	require.Equal(t, 2, releases)
 }
 
-func TestServerSearchOnViewReturnsEmptyResultWithoutScheduling(t *testing.T) {
-	tasks := &fakeSearchSegmentTasks{}
-	provider := &fakeTaskProvider{searchTasks: tasks}
-	scheduler := &fakeScheduler{searchResult: &internalpb.SearchResults{NumQueries: 99}}
-	server := NewServer(provider, scheduler)
-	req := validSearchRequest()
-	req.LegacyReq.Nq = 2
-	req.LegacyReq.Topk = 3
-
-	resp, err := server.SearchOnView(context.Background(), req)
-
-	require.NoError(t, err)
-	assert.Nil(t, scheduler.searchTasks)
-	assert.Equal(t, 1, tasks.releaseCount)
-	result := resp.GetLegacyResults()
-	require.NotNil(t, result)
-	assert.Equal(t, int64(2), result.GetNumQueries())
-	assert.Equal(t, int64(3), result.GetTopK())
-	require.NotNil(t, result.GetResultData())
-	assert.Equal(t, int64(2), result.GetResultData().GetNumQueries())
-	assert.Equal(t, []int64{0, 0}, result.GetResultData().GetTopks())
-}
-
-func TestServerQueryOnViewReturnsEmptyResultWithoutScheduling(t *testing.T) {
-	tasks := &fakeQuerySegmentTasks{}
-	provider := &fakeTaskProvider{queryTasks: tasks}
-	scheduler := &fakeScheduler{queryResult: &internalpb.RetrieveResults{AllRetrieveCount: 99}}
-	server := NewServer(provider, scheduler)
-
-	resp, err := server.QueryOnView(context.Background(), validQueryRequest())
-
-	require.NoError(t, err)
-	assert.Nil(t, scheduler.queryTasks)
-	assert.Equal(t, 1, tasks.releaseCount)
-	require.NotNil(t, resp.GetLegacyResults())
-	assert.NotNil(t, resp.GetLegacyResults().GetStatus())
+func TestFrameworkPropagatesReadScopeErrors(t *testing.T) {
+	cause := viewerror.NewViewNotFound("missing view")
+	released := 0
+	for _, failPin := range []bool{false, true} {
+		server := newTestFramework(t, scopeProviderFunc(func(s ReadScope) (*OpenedReadScope, error) {
+			if !failPin {
+				return nil, cause
+			}
+			return &OpenedReadScope{Release: func() { released++ }, Pin: func(context.Context, *viewpb.SegmentSelection) (*sqscheduler.PinnedSegments, error) {
+				return nil, cause
+			}}, nil
+		}))
+		_, err := server.SearchOnView(t.Context(), validSearchRequest())
+		require.Same(t, cause, err)
+	}
+	require.Equal(t, 1, released)
 }
 
 func TestServerRejectsInvalidRequestShape(t *testing.T) {
-	server := NewServer(&fakeTaskProvider{}, &fakeScheduler{})
+	server := NewFramework(nil, nil, nil)
 
 	_, err := server.SearchOnView(context.Background(), &viewpb.SearchOnViewRequest{})
 
@@ -175,116 +126,6 @@ func testVersion() qviews.QueryViewVersion {
 	}
 }
 
-type fakeTaskProvider struct {
-	TaskProvider
-	searchTasks   *fakeSearchSegmentTasks
-	searchErr     error
-	searchShardID qviews.ShardID
-	searchVersion qviews.QueryViewVersion
-	searchMVCC    *viewpb.QueryPlanMVCC
-	searchReq     *internalpb.SearchRequest
-
-	queryTasks   *fakeQuerySegmentTasks
-	queryErr     error
-	queryShardID qviews.ShardID
-	queryVersion qviews.QueryViewVersion
-	queryMVCC    *viewpb.QueryPlanMVCC
-	queryReq     *internalpb.RetrieveRequest
-}
-
-func (p *fakeTaskProvider) AcquireSearchSegmentTasks(
-	_ context.Context,
-	shardID qviews.ShardID,
-	version qviews.QueryViewVersion,
-	mvcc *viewpb.QueryPlanMVCC,
-	req *internalpb.SearchRequest,
-	_ *viewpb.SegmentSelection,
-) (SearchSegmentTasks, error) {
-	p.searchShardID = shardID
-	p.searchVersion = version
-	p.searchMVCC = mvcc
-	p.searchReq = req
-	if p.searchErr != nil {
-		return nil, p.searchErr
-	}
-	return p.searchTasks, nil
-}
-
-func (p *fakeTaskProvider) AcquireQuerySegmentTasks(
-	_ context.Context,
-	shardID qviews.ShardID,
-	version qviews.QueryViewVersion,
-	mvcc *viewpb.QueryPlanMVCC,
-	req *internalpb.RetrieveRequest,
-	_ *viewpb.SegmentSelection,
-) (QuerySegmentTasks, error) {
-	p.queryShardID = shardID
-	p.queryVersion = version
-	p.queryMVCC = mvcc
-	p.queryReq = req
-	if p.queryErr != nil {
-		return nil, p.queryErr
-	}
-	return p.queryTasks, nil
-}
-
-type fakeScheduler struct {
-	searchTasks  SearchSegmentTasks
-	searchResult *internalpb.SearchResults
-	searchErr    error
-
-	queryTasks  QuerySegmentTasks
-	queryResult *internalpb.RetrieveResults
-	queryErr    error
-}
-
-func (s *fakeScheduler) Search(_ context.Context, tasks SearchSegmentTasks) (*internalpb.SearchResults, error) {
-	s.searchTasks = tasks
-	return s.searchResult, s.searchErr
-}
-
-func (s *fakeScheduler) Query(_ context.Context, tasks QuerySegmentTasks) (*internalpb.RetrieveResults, error) {
-	s.queryTasks = tasks
-	return s.queryResult, s.queryErr
-}
-
-type fakeSearchSegmentTasks struct {
-	tasks        []SearchSegmentTask
-	releaseCount int
-}
-
-func (t *fakeSearchSegmentTasks) Tasks() []SearchSegmentTask {
-	return t.tasks
-}
-
-func (t *fakeSearchSegmentTasks) Release() {
-	t.releaseCount++
-}
-
-type fakeQuerySegmentTasks struct {
-	tasks        []QuerySegmentTask
-	releaseCount int
-}
-
-func (t *fakeQuerySegmentTasks) Tasks() []QuerySegmentTask {
-	return t.tasks
-}
-
-func (t *fakeQuerySegmentTasks) Release() {
-	t.releaseCount++
-}
-
-func TestServerSearchPassesExecutionOptionsAndReleasesOwner(t *testing.T) {
-	provider := &fakeTaskProvider{searchTasks: &fakeSearchSegmentTasks{tasks: []SearchSegmentTask{struct{}{}}}}
-	scheduler := &fakeScheduler{searchResult: &internalpb.SearchResults{}}
-	req := validSearchRequest()
-	req.ExecutionOptions = &viewpb.SearchExecutionOptions{FilterOnly: true, EnableExprCache: true}
-	_, err := NewServer(provider, scheduler).SearchOnView(t.Context(), req)
-	require.NoError(t, err)
-	require.Same(t, req.ExecutionOptions, SearchOptions(scheduler.searchTasks))
-	require.Equal(t, 1, provider.searchTasks.releaseCount)
-}
-
 type admissionTestStream struct {
 	viewpb.ViewQueryService_SearchOnViewStreamServer
 	ctx     context.Context
@@ -306,7 +147,7 @@ func TestFrameworkRPCAdmission(t *testing.T) {
 	cfg := &paramtable.Get().QueryNodeCfg.MaxUnsolvedQueueSize
 	old := cfg.SwapTempValue("1")
 	defer cfg.SwapTempValue(old)
-	server := NewServer(&streamTestProvider{searchTasks: &streamTestSearchTasks{tasks: []SearchSegmentTask{struct{}{}}}}, &streamTestScheduler{result: streamTestResult()})
+	server := (&streamWorker{result: streamTestResult()}).framework()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	stream := &admissionTestStream{ctx: ctx, sending: make(chan struct{})}
@@ -337,4 +178,14 @@ func TestFrameworkRPCAdmission(t *testing.T) {
 	_, err = server.SearchOnView(t.Context(), streamTestRequest())
 	require.NoError(t, err)
 	require.Zero(t, server.activeRPCs.Load())
+}
+
+func TestFrameworkQueryCanceledBeforeScan(t *testing.T) {
+	scheduler := sqscheduler.NewSQScheduler(1, metrics.QueryNodeSQScheduler)
+	defer scheduler.Close()
+	server := NewFramework(nil, nil, scheduler)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := server.QueryOnView(ctx, validQueryRequest())
+	require.ErrorIs(t, err, context.Canceled)
 }

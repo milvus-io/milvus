@@ -43,6 +43,7 @@ import (
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -607,7 +608,7 @@ func (f *fixture) runOnce(t *testing.T, node *planpb.PlanNode) (*internalpb.Retr
 	defer plan.Delete()
 	req := f.request(node)
 
-	results, err := segments.RetrieveSelectedSegments(ctx, plan, req, f.segs)
+	results, err := f.retrievePinned(ctx, plan, req)
 	require.NoError(t, err)
 	defer segments.ReleaseRecords(results)
 
@@ -764,4 +765,23 @@ func countPlanNode() *planpb.PlanNode {
 			Limit:   0,
 		}},
 	}
+}
+
+// The transport benchmarks time parallel segment reads separately from reduction.
+func (f *fixture) retrievePinned(ctx context.Context, plan *segcore.RetrievePlan, req *querypb.QueryRequest) ([]segments.RetrieveSegmentResult, error) {
+	read := segments.NewSegmentRetriever(req, plan, len(f.segs), f.segs[0].Type(), false)
+	group, ctx := errgroup.WithContext(ctx)
+	results := make([]segments.RetrieveSegmentResult, len(f.segs))
+	for i, seg := range f.segs {
+		group.Go(func() error {
+			var err error
+			results[i], err = segments.RetrievePinned(ctx, seg, read)
+			return err
+		})
+	}
+	if err := group.Wait(); err != nil {
+		segments.ReleaseRecords(results)
+		return nil, err
+	}
+	return results, nil
 }

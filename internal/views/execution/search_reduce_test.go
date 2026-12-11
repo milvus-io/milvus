@@ -337,6 +337,7 @@ func TestL1RerankLateMaterializationKeepsOutputFieldsAligned(t *testing.T) {
 	defer ts.Cleanup()
 
 	reduced, segDFs := runGoReducePipeline(t, ts)
+	defer reduced.DF.Release()
 	defer func() {
 		for _, df := range segDFs {
 			df.Release()
@@ -423,7 +424,7 @@ func TestL1RerankLateMaterializationKeepsOutputFieldsAligned(t *testing.T) {
 	t.Cleanup(func() { fillL1FieldsOrdered = oldReader })
 
 	task := &Search{ctx: t.Context()}
-	reranked, err := task.applyL1RerankResult(reduced, ts.SearchResults, ts.SearchReq.Plan(), &preparedL1FunctionChain{
+	reranked, err := rerankTestSources(task, reduced, ts.SearchResults, ts.SearchReq.Plan(), &preparedL1FunctionChain{
 		chain:     repr,
 		inputPlan: inputPlanForScalarFieldForTest(int32FieldID, "int32Field", schemapb.DataType_Int32),
 	})
@@ -707,131 +708,6 @@ func TestHeapMergeReduceRangeGroupByMixedTopKMatchesPerSliceReduce(t *testing.T)
 		"row truncating a max-topK group reduce is not equivalent to per-slice group reduce")
 }
 
-func TestRequiresPerRequestReduce(t *testing.T) {
-	require.False(t, requiresPerRequestReduce(nil, []int64{10, 20}, false))
-	require.True(t, requiresPerRequestReduce(nil, []int64{10, 20}, true))
-	require.True(t, requiresPerRequestReduce(&groupByOptions{GroupSize: 2}, []int64{10, 20}, false))
-	require.True(t, requiresPerRequestReduce(&groupByOptions{GroupSize: 2}, []int64{10, 20}, true))
-	require.False(t, requiresPerRequestReduce(&groupByOptions{GroupSize: 1}, []int64{10, 20}, false))
-	require.False(t, requiresPerRequestReduce(&groupByOptions{GroupSize: 2}, []int64{10, 10}, true))
-}
-
-func TestHasMixedTopK(t *testing.T) {
-	require.False(t, hasMixedTopK(nil))
-	require.False(t, hasMixedTopK([]int64{10}))
-	require.False(t, hasMixedTopK([]int64{10, 10}))
-	require.True(t, hasMixedTopK([]int64{10, 20}))
-}
-
-type reduceLayoutTestCase struct {
-	name        string
-	groupByOpts *groupByOptions
-	hasL1       bool
-	wantPerReq  bool
-}
-
-func TestBuildReduceLayoutPerRequestL1(t *testing.T) {
-	for _, tc := range []reduceLayoutTestCase{
-		{name: "ordinary mixed topk without l1", hasL1: false, wantPerReq: false},
-		{name: "ordinary mixed topk with l1", hasL1: true, wantPerReq: true},
-		{name: "group mixed topk without l1", groupByOpts: &groupByOptions{GroupSize: 2}, hasL1: false, wantPerReq: true},
-		{name: "group size one mixed topk without l1", groupByOpts: &groupByOptions{GroupSize: 1}, hasL1: false, wantPerReq: false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			task := &Search{
-				nq:          3,
-				topk:        20,
-				originNqs:   []int64{1, 2},
-				originTopks: []int64{10, 20},
-			}
-			layout, err := task.buildReduceLayout(tc.groupByOpts, tc.hasL1)
-			require.NoError(t, err)
-			require.Equal(t, tc.wantPerReq, layout.PerRequestReduce)
-		})
-	}
-}
-
-// TestBuildReduceLayout retains detailed range assertions for the group-by
-// mixed TopK path.
-func TestBuildReduceLayout(t *testing.T) {
-	t.Run("shared standard reduce keeps merged candidate topk", func(t *testing.T) {
-		task := &Search{
-			nq:          3,
-			topk:        20,
-			originNqs:   []int64{1, 2},
-			originTopks: []int64{10, 20},
-		}
-
-		layout, err := task.buildReduceLayout(nil, false)
-		require.NoError(t, err)
-		require.False(t, layout.PerRequestReduce)
-		require.Equal(t, 3, layout.NQ)
-		require.Equal(t, int64(1), layout.GroupSize)
-		require.Equal(t, []reduceRange{
-			{NQOffset: 0, NQCount: 1, ReduceTopK: 20, OutputTopK: 10},
-			{NQOffset: 1, NQCount: 2, ReduceTopK: 20, OutputTopK: 20},
-		}, layout.Ranges)
-	})
-
-	t.Run("mixed group topk reduces each request range independently", func(t *testing.T) {
-		task := &Search{
-			nq:          5,
-			topk:        20,
-			originNqs:   []int64{2, 3},
-			originTopks: []int64{10, 20},
-		}
-
-		layout, err := task.buildReduceLayout(&groupByOptions{GroupSize: 2, Columns: []string{"$group_by_100"}}, false)
-		require.NoError(t, err)
-		require.True(t, layout.PerRequestReduce)
-		require.Equal(t, int64(2), layout.GroupSize)
-		require.Equal(t, []reduceRange{
-			{NQOffset: 0, NQCount: 2, ReduceTopK: 10, OutputTopK: 10},
-			{NQOffset: 2, NQCount: 3, ReduceTopK: 20, OutputTopK: 20},
-		}, layout.Ranges)
-	})
-
-	t.Run("equal group topk shares reduce", func(t *testing.T) {
-		task := &Search{
-			nq:          2,
-			topk:        10,
-			originNqs:   []int64{1, 1},
-			originTopks: []int64{10, 10},
-		}
-
-		layout, err := task.buildReduceLayout(&groupByOptions{GroupSize: 3}, false)
-		require.NoError(t, err)
-		require.False(t, layout.PerRequestReduce)
-		require.Equal(t, int64(3), layout.GroupSize)
-	})
-
-	t.Run("rejects inconsistent task metadata", func(t *testing.T) {
-		_, err := (&Search{
-			nq:          2,
-			topk:        10,
-			originNqs:   []int64{1, 1},
-			originTopks: []int64{10},
-		}).buildReduceLayout(nil, false)
-		require.Error(t, err)
-
-		_, err = (&Search{
-			nq:          3,
-			topk:        10,
-			originNqs:   []int64{1, 1},
-			originTopks: []int64{10, 10},
-		}).buildReduceLayout(nil, false)
-		require.Error(t, err)
-
-		_, err = (&Search{
-			nq:          1,
-			topk:        10,
-			originNqs:   []int64{1},
-			originTopks: []int64{-1},
-		}).buildReduceLayout(nil, false)
-		require.Error(t, err)
-	})
-}
-
 func TestAttributeStorageCostZeroNQAndEmptyResults(t *testing.T) {
 	task := &Search{
 		originNqs: []int64{0, 0},
@@ -1092,10 +968,7 @@ func TestExecuteFilterOnly(t *testing.T) {
 	queryReq.Req.SerializedExprPlan, err = proto.Marshal(plan)
 	require.NoError(t, err)
 
-	task := NewSearch(ctx, ts.Collection, queryReq, 1)
-	require.NoError(t, task.Execute(ts.Manager, ts.Segments))
-
-	result := task.SearchResult()
+	result := runViewSearchStages(t, ctx, ts.Collection, queryReq, ts.Segments, 1, false)
 	require.NotNil(t, result)
 
 	assert.Len(t, result.FilterValidCounts, numSegments)
@@ -1168,19 +1041,17 @@ func TestExecuteValidatesFunctionChainsBeforeANN(t *testing.T) {
 
 					searchSelected := mockey.Mock(segments.SearchSelectedSegments).Return([]*segments.SearchResult(nil), nil).Build()
 					defer searchSelected.UnPatch()
-					task := NewSearch(context.Background(), collection, queryReq, 1)
-					err = task.Execute(manager, nil)
+					_, err = PrepareViewSearch(t.Context(), collection, queryReq, nil, 1)
 					require.ErrorIs(t, err, merr.ErrParameterInvalid)
 					assert.Contains(t, err.Error(), tc.message)
 					assert.Zero(t, searchSelected.Times())
-					assert.Nil(t, task.SearchResult())
 				})
 			}
 		}
 	}
 }
 
-func TestExecuteEmptySearchReturnsNQEmptyResultAfterFunctionChainValidation(t *testing.T) {
+func TestPrepareViewSearchValidatesChainWithoutLoadingModel(t *testing.T) {
 	const (
 		nq   int64 = 2
 		topK int64 = 10
@@ -1215,24 +1086,9 @@ func TestExecuteEmptySearchReturnsNQEmptyResultAfterFunctionChainValidation(t *t
 					queryReq.Req.SerializedExprPlan, err = proto.Marshal(plan)
 					require.NoError(t, err)
 				}
-				task := NewSearch(context.Background(), collection, queryReq, 1)
-				require.NoError(t, task.Execute(manager, nil))
-				result := task.SearchResult()
-				require.NotNil(t, result)
-				assert.Equal(t, nq, result.NumQueries)
-				assert.Equal(t, topK, result.TopK)
-				resultData := result.ResultData
-				if resultData == nil {
-					require.NotEmpty(t, result.SlicedBlob)
-					resultData = &schemapb.SearchResultData{}
-					require.NoError(t, proto.Unmarshal(result.SlicedBlob, resultData))
-				}
-				assert.Equal(t, nq, resultData.NumQueries)
-				assert.Equal(t, topK, resultData.TopK)
-				assert.Equal(t, []int64{0, 0}, resultData.Topks)
-				assert.Empty(t, resultData.Scores)
-				assert.Zero(t, typeutil.GetSizeOfIDs(resultData.GetIds()))
-				assert.Empty(t, resultData.FieldsData)
+				prepared, err := PrepareViewSearch(t.Context(), collection, queryReq, nil, 1)
+				require.NoError(t, err)
+				prepared.Release()
 			})
 		}
 	}

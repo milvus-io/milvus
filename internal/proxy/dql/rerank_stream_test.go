@@ -176,7 +176,7 @@ func TestRerankStreamingMatchesBatch(t *testing.T) {
 							}}}
 						}
 						// Worker results below are already reranked. Native worker execution is
-						// covered by TestWorkerRerankStreamingMatchesBatch in querynodev2/tasks.
+						// covered by TestWorkerRerankStreamingMatchesBatch in views/execution.
 						for _, stage := range tc.workerStages {
 							task.request.FunctionChains = append(task.request.FunctionChains, &schemapb.FunctionChain{
 								Stage: stage, Ops: []*schemapb.FunctionChainOp{mapOp("$score", "num_combine", columnArg("$score"), columnArg("rank"))},

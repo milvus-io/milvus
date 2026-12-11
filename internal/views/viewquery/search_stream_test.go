@@ -39,7 +39,6 @@ import (
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	serviceinterceptor "github.com/milvus-io/milvus/internal/util/streamingutil/service/interceptor"
-	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
@@ -174,10 +173,8 @@ func TestGRPCReduceStreamEarlyServerRejection(t *testing.T) {
 }
 
 func TestSearchOnViewStreamSendsChunksAndEOF(t *testing.T) {
-	tasks := &streamTestSearchTasks{tasks: []SearchSegmentTask{struct{}{}}}
-	provider := &streamTestProvider{searchTasks: tasks}
-	scheduler := &streamTestScheduler{result: streamTestResult()}
-	server := NewServer(provider, scheduler)
+	worker := &streamWorker{result: streamTestResult()}
+	server := worker.framework()
 
 	client, cleanup := startSearchStreamTestServer(t, server)
 	defer cleanup()
@@ -208,9 +205,9 @@ func TestSearchOnViewStreamSendsChunksAndEOF(t *testing.T) {
 	require.Nil(t, chunk)
 	require.ErrorIs(t, err, io.EOF)
 	require.NoError(t, stream.Close())
-	require.Equal(t, 1, tasks.releaseCount)
-	require.Equal(t, int64(10), provider.request.GetCollectionID())
-	require.Equal(t, []int64{123}, provider.selection.GetSegmentIds())
+
+	require.Equal(t, int64(10), worker.request.GetCollectionID())
+	require.Equal(t, []int64{123}, worker.selection.GetSegmentIds())
 }
 
 func TestSearchOnViewStreamReusesEncodedSingleChunk(t *testing.T) {
@@ -220,8 +217,8 @@ func TestSearchOnViewStreamReusesEncodedSingleChunk(t *testing.T) {
 	require.NoError(t, err)
 	result.ResultData, result.SlicedBlob = nil, blob
 	result.SlicedNumCount = result.NumQueries
-	tasks := &streamTestSearchTasks{tasks: []SearchSegmentTask{struct{}{}}}
-	server := NewServer(&streamTestProvider{searchTasks: tasks}, &streamTestScheduler{result: result})
+
+	server := (&streamWorker{result: result}).framework()
 	client, cleanup := startSearchStreamTestServer(t, server)
 	defer cleanup()
 	stream, err := reduce.NewSearchGRPCReduceStream(context.Background(), client, streamTestRequest())
@@ -233,7 +230,6 @@ func TestSearchOnViewStreamReusesEncodedSingleChunk(t *testing.T) {
 	require.Nil(t, chunk.GetResultData())
 	_, err = stream.Recv()
 	require.ErrorIs(t, err, io.EOF)
-	require.Equal(t, 1, tasks.releaseCount)
 
 	worker, err := reduce.NewSearchGRPCReduceStream(context.Background(), client, streamTestRequest())
 	require.NoError(t, err)
@@ -268,10 +264,7 @@ func TestSearchOnViewStreamSendsEmptyChunkWithMetadata(t *testing.T) {
 			AllSearchCount: 50,
 		},
 	}
-	server := NewServer(
-		&streamTestProvider{searchTasks: &streamTestSearchTasks{tasks: []SearchSegmentTask{struct{}{}}}},
-		&streamTestScheduler{result: result},
-	)
+	server := (&streamWorker{result: result}).framework()
 	client, cleanup := startSearchStreamTestServer(t, server)
 	defer cleanup()
 	stream, err := reduce.NewSearchGRPCReduceStream(context.Background(), client, streamTestRequest())
@@ -293,9 +286,7 @@ func TestSearchOnViewStreamSendsEmptyChunkWithMetadata(t *testing.T) {
 }
 
 func TestSearchOnViewStreamReturnsServerError(t *testing.T) {
-	server := NewServer(&streamTestProvider{
-		searchErr: viewerror.NewViewNotFound("missing view"),
-	}, &streamTestScheduler{})
+	server := (&streamWorker{searchErr: viewerror.NewViewNotFound("missing view")}).framework()
 	client, cleanup := startSearchStreamTestServer(t, server)
 	defer cleanup()
 	stream, err := reduce.NewSearchGRPCReduceStream(context.Background(), client, streamTestRequest())
@@ -307,10 +298,7 @@ func TestSearchOnViewStreamReturnsServerError(t *testing.T) {
 }
 
 func TestSearchOnViewStreamAcceptsPlainANNRequest(t *testing.T) {
-	server := NewServer(
-		&streamTestProvider{searchTasks: &streamTestSearchTasks{tasks: []SearchSegmentTask{struct{}{}}}},
-		&streamTestScheduler{result: streamTestResult()},
-	)
+	server := (&streamWorker{result: streamTestResult()}).framework()
 	client, cleanup := startSearchStreamTestServer(t, server)
 	defer cleanup()
 
@@ -328,7 +316,7 @@ func TestSearchOnViewStreamAcceptsPlainANNRequest(t *testing.T) {
 }
 
 func TestSearchOnViewStreamRejectsUnsupportedSearch(t *testing.T) {
-	server := NewServer(&streamTestProvider{}, &streamTestScheduler{})
+	server := (&streamWorker{}).framework()
 	client, cleanup := startSearchStreamTestServer(t, server)
 	defer cleanup()
 
@@ -350,10 +338,7 @@ func TestSearchOnViewStreamSendsGroupByColumns(t *testing.T) {
 			Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{1, 1, 2, 1, 2}}},
 		}},
 	}}
-	server := NewServer(
-		&streamTestProvider{searchTasks: &streamTestSearchTasks{tasks: []SearchSegmentTask{struct{}{}}}},
-		&streamTestScheduler{result: result},
-	)
+	server := (&streamWorker{result: result}).framework()
 	client, cleanup := startSearchStreamTestServer(t, server)
 	defer cleanup()
 	request := streamTestRequest()
@@ -381,10 +366,7 @@ func TestSearchOnViewStreamSendsGroupByColumns(t *testing.T) {
 func TestSearchOnViewStreamCloseCancelsServer(t *testing.T) {
 	started := make(chan struct{})
 	stopped := make(chan struct{})
-	server := NewServer(
-		&streamTestProvider{searchTasks: &streamTestSearchTasks{tasks: []SearchSegmentTask{struct{}{}}}},
-		&streamBlockingScheduler{started: started, stopped: stopped},
-	)
+	server := (&streamWorker{started: started, stopped: stopped}).framework()
 	client, cleanup := startSearchStreamTestServer(t, server)
 	defer cleanup()
 	stream, err := reduce.NewSearchGRPCReduceStream(context.Background(), client, streamTestRequest())
@@ -405,9 +387,7 @@ func TestSearchOnViewStreamCloseCancelsServer(t *testing.T) {
 }
 
 func TestQueryOnViewStreamSendsChunksAndEOF(t *testing.T) {
-	tasks := &streamTestQueryTasks{tasks: []QuerySegmentTask{struct{}{}}}
-	provider := &streamTestProvider{queryTasks: tasks}
-	scheduler := &streamTestScheduler{queryResult: &internalpb.RetrieveResults{
+	worker := &streamWorker{queryResult: &internalpb.RetrieveResults{
 		Status: merr.Success(),
 		Ids: &schemapb.IDs{
 			IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 2, 3}}},
@@ -426,7 +406,7 @@ func TestQueryOnViewStreamSendsChunksAndEOF(t *testing.T) {
 		AllRetrieveCount: 3,
 		HasMoreResult:    true,
 	}}
-	server := NewServer(provider, scheduler)
+	server := worker.framework()
 	client, cleanup := startSearchStreamTestServer(t, server)
 	defer cleanup()
 	request := &viewpb.QueryOnViewRequest{
@@ -465,9 +445,9 @@ func TestQueryOnViewStreamSendsChunksAndEOF(t *testing.T) {
 	require.Nil(t, chunk)
 	require.ErrorIs(t, err, io.EOF)
 	require.NoError(t, stream.Close())
-	require.Equal(t, 1, tasks.releaseCount)
-	require.Equal(t, int64(10), provider.queryRequest.GetCollectionID())
-	require.Equal(t, []int64{456}, provider.selection.GetSegmentIds())
+
+	require.Equal(t, int64(10), worker.queryRequest.GetCollectionID())
+	require.Equal(t, []int64{456}, worker.selection.GetSegmentIds())
 
 	request.LegacyReq.IsIterator = false
 	request.LegacyReq.Limit = typeutil.Unlimited
@@ -483,7 +463,7 @@ func TestQueryOnViewStreamSendsChunksAndEOF(t *testing.T) {
 		ids = append(ids, chunk.GetIds().GetIntId().GetData()...)
 	}
 	require.Equal(t, []int64{1, 2, 3}, ids)
-	require.Equal(t, typeutil.Unlimited, provider.queryRequest.GetLimit())
+	require.Equal(t, typeutil.Unlimited, worker.queryRequest.GetLimit())
 	require.NoError(t, stream.Close())
 
 	request.LegacyReq.IsIterator = true
@@ -525,12 +505,12 @@ func TestQueryOnViewStreamPreservesComputedResults(t *testing.T) {
 			LegacyReq: &internalpb.RetrieveRequest{Limit: typeutil.Unlimited, SerializedExprPlan: encodedPlan},
 			ShardId:   common.ShardId, Version: common.Version, Mvcc: common.Mvcc, StreamChunkBytes: 1,
 		}
-		provider := &streamTestProvider{queryTasks: &streamTestQueryTasks{tasks: []QuerySegmentTask{struct{}{}}}}
-		client, cleanup := startSearchStreamTestServer(t, NewServer(provider, &streamTestScheduler{queryResult: result}))
+		worker := &streamWorker{queryResult: result}
+		client, cleanup := startSearchStreamTestServer(t, worker.framework())
 		t.Cleanup(cleanup)
-		worker, err := reduce.NewQueryGRPCReduceStream(t.Context(), client, request)
+		remote, err := reduce.NewQueryGRPCReduceStream(t.Context(), client, request)
 		require.NoError(t, err)
-		shard, err := queryreducestream.NewShardReduceStream(request.LegacyReq, nil, []queryreducestream.ReduceStream{worker}, 1)
+		shard, err := queryreducestream.NewShardReduceStream(request.LegacyReq, nil, []queryreducestream.ReduceStream{remote}, 1)
 		require.NoError(t, err)
 		stream, err := queryreducestream.NewReduceStream(request.LegacyReq, nil, []queryreducestream.ReduceStream{shard}, 1)
 		require.NoError(t, err)
@@ -551,7 +531,7 @@ func TestQueryOnViewStreamPreservesComputedResults(t *testing.T) {
 		}
 		require.Equal(t, ids, gotIDs)
 		require.Equal(t, details, gotDetails)
-		require.Equal(t, encodedPlan, provider.queryRequest.GetSerializedExprPlan())
+		require.Equal(t, encodedPlan, worker.queryRequest.GetSerializedExprPlan())
 	}
 }
 
@@ -567,8 +547,8 @@ func TestQueryOnViewStreamPreservesElementIndices(t *testing.T) {
 		}},
 		ElementIndices: []*internalpb.ElementIndices{{Indices: []int32{0, 2, 4}}, {Indices: []int32{1, 3}}},
 	}
-	tasks := &streamTestQueryTasks{tasks: []QuerySegmentTask{struct{}{}}}
-	server := NewServer(&streamTestProvider{queryTasks: tasks}, &streamTestScheduler{queryResult: result})
+
+	server := (&streamWorker{queryResult: result}).framework()
 	client, cleanup := startSearchStreamTestServer(t, server)
 	defer cleanup()
 	stream, err := reduce.NewQueryGRPCReduceStream(context.Background(), client, &viewpb.QueryOnViewRequest{
@@ -591,21 +571,16 @@ func TestQueryOnViewStreamPreservesElementIndices(t *testing.T) {
 	_, err = stream.Recv()
 	require.ErrorIs(t, err, io.EOF)
 	require.NoError(t, stream.Close())
-	require.Equal(t, 1, tasks.releaseCount)
 }
 
 func TestQueryOnViewStreamAcceptsOrderByQuery(t *testing.T) {
-	tasks := &streamTestQueryTasks{tasks: []QuerySegmentTask{struct{}{}}}
-	provider := &streamTestProvider{queryTasks: tasks}
-	server := NewServer(
-		provider,
-		&streamTestScheduler{queryResult: &internalpb.RetrieveResults{
-			Status: merr.Success(),
-			Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{
-				IntId: &schemapb.LongArray{Data: []int64{1}},
-			}},
+	worker := &streamWorker{queryResult: &internalpb.RetrieveResults{
+		Status: merr.Success(),
+		Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{
+			IntId: &schemapb.LongArray{Data: []int64{1}},
 		}},
-	)
+	}}
+	server := worker.framework()
 	client, cleanup := startSearchStreamTestServer(t, server)
 	defer cleanup()
 
@@ -631,36 +606,33 @@ func TestQueryOnViewStreamAcceptsOrderByQuery(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []int64{1}, chunk.GetIds().GetIntId().GetData())
 	require.NoError(t, stream.Close())
-	require.Equal(t, 1, tasks.releaseCount)
-	require.Equal(t, int64(101), provider.queryRequest.GetOrderByFields()[0].GetFieldId())
+
+	require.Equal(t, int64(101), worker.queryRequest.GetOrderByFields()[0].GetFieldId())
 }
 
 func TestQueryOnViewStreamAcceptsGroupByQuery(t *testing.T) {
 	for _, orderBy := range [][]*planpb.OrderByField{nil, {{FieldId: 100, Ascending: true}}} {
-		tasks := &streamTestQueryTasks{tasks: []QuerySegmentTask{struct{}{}}}
-		provider := &streamTestProvider{queryTasks: tasks}
-		server := NewServer(
-			provider,
-			&streamTestScheduler{queryResult: &internalpb.RetrieveResults{
-				Status: merr.Success(),
-				FieldsData: []*schemapb.FieldData{
-					{
-						Type:    schemapb.DataType_Int64,
-						FieldId: 100,
-						Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
-							Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{1, 2}}},
-						}},
-					},
-					{
-						Type:    schemapb.DataType_Int64,
-						FieldId: 101,
-						Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
-							Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{3, 4}}},
-						}},
-					},
+
+		worker := &streamWorker{queryResult: &internalpb.RetrieveResults{
+			Status: merr.Success(),
+			FieldsData: []*schemapb.FieldData{
+				{
+					Type:    schemapb.DataType_Int64,
+					FieldId: 100,
+					Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+						Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{1, 2}}},
+					}},
 				},
-			}},
-		)
+				{
+					Type:    schemapb.DataType_Int64,
+					FieldId: 101,
+					Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+						Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{3, 4}}},
+					}},
+				},
+			},
+		}}
+		server := worker.framework()
 		client, cleanup := startSearchStreamTestServer(t, server)
 		defer cleanup()
 
@@ -695,7 +667,7 @@ func TestQueryOnViewStreamAcceptsGroupByQuery(t *testing.T) {
 		}
 		require.Equal(t, []int64{1, 2}, groups)
 		require.NoError(t, stream.Close())
-		require.Equal(t, 1, tasks.releaseCount)
+
 	}
 }
 
@@ -713,8 +685,8 @@ func TestQueryOnViewStreamAcceptsGlobalAggregation(t *testing.T) {
 					}},
 				})
 			}
-			tasks := &streamTestQueryTasks{tasks: []QuerySegmentTask{struct{}{}}}
-			server := NewServer(&streamTestProvider{queryTasks: tasks}, &streamTestScheduler{queryResult: result})
+
+			server := (&streamWorker{queryResult: result}).framework()
 			client, cleanup := startSearchStreamTestServer(t, server)
 			defer cleanup()
 			stream, err := reduce.NewQueryGRPCReduceStream(t.Context(), client, &viewpb.QueryOnViewRequest{
@@ -737,7 +709,6 @@ func TestQueryOnViewStreamAcceptsGlobalAggregation(t *testing.T) {
 			_, err = stream.Recv()
 			require.ErrorIs(t, err, io.EOF)
 			require.NoError(t, stream.Close())
-			require.Equal(t, 1, tasks.releaseCount)
 		})
 	}
 }
@@ -824,98 +795,41 @@ func streamTestResult() *internalpb.SearchResults {
 	}
 }
 
-type streamTestProvider struct {
-	TaskProvider
-	searchTasks  SearchSegmentTasks
-	searchErr    error
-	request      *internalpb.SearchRequest
-	queryTasks   QuerySegmentTasks
-	queryRequest *internalpb.RetrieveRequest
-	selection    *viewpb.SegmentSelection
+// The transport tests supply completed worker results and exercise the real
+// Framework stream handlers, including chunking, cancellation and wire errors.
+type streamWorker struct {
+	nodeExecution
+	result           *internalpb.SearchResults
+	queryResult      *internalpb.RetrieveResults
+	searchErr        error
+	request          *internalpb.SearchRequest
+	queryRequest     *internalpb.RetrieveRequest
+	selection        *viewpb.SegmentSelection
+	started, stopped chan struct{}
 }
 
-func (p *streamTestProvider) AcquireSearchSegmentTasks(
-	_ context.Context,
-	_ qviews.ShardID,
-	_ qviews.QueryViewVersion,
-	_ *viewpb.QueryPlanMVCC,
-	request *internalpb.SearchRequest,
-	selection *viewpb.SegmentSelection,
-) (SearchSegmentTasks, error) {
-	p.request = request
-	p.selection = selection
-	if p.searchErr != nil {
-		return nil, p.searchErr
+func (w *streamWorker) framework() *Framework {
+	f := NewFramework(nil, nil, nil)
+	f.execution = w
+	return f
+}
+
+func (w *streamWorker) search(ctx context.Context, req *viewpb.SearchOnViewRequest) (*internalpb.SearchResults, error) {
+	w.request = req.LegacyReq
+	w.selection = req.SegmentSelection
+	if w.started != nil {
+		close(w.started)
+		<-ctx.Done()
+		close(w.stopped)
+		return nil, ctx.Err()
 	}
-	return p.searchTasks, nil
+	return w.result, w.searchErr
 }
 
-func (p *streamTestProvider) AcquireQuerySegmentTasks(
-	_ context.Context,
-	_ qviews.ShardID,
-	_ qviews.QueryViewVersion,
-	_ *viewpb.QueryPlanMVCC,
-	request *internalpb.RetrieveRequest,
-	selection *viewpb.SegmentSelection,
-) (QuerySegmentTasks, error) {
-	p.queryRequest = request
-	p.selection = selection
-	return p.queryTasks, nil
-}
-
-type streamTestSearchTasks struct {
-	tasks        []SearchSegmentTask
-	releaseCount int
-}
-
-type streamTestQueryTasks struct {
-	tasks        []QuerySegmentTask
-	releaseCount int
-}
-
-func (t *streamTestQueryTasks) Tasks() []QuerySegmentTask {
-	return t.tasks
-}
-
-func (t *streamTestQueryTasks) Release() {
-	t.releaseCount++
-}
-
-func (t *streamTestSearchTasks) Tasks() []SearchSegmentTask {
-	return t.tasks
-}
-
-func (t *streamTestSearchTasks) Release() {
-	t.releaseCount++
-}
-
-type streamTestScheduler struct {
-	result      *internalpb.SearchResults
-	queryResult *internalpb.RetrieveResults
-}
-
-func (s *streamTestScheduler) Search(context.Context, SearchSegmentTasks) (*internalpb.SearchResults, error) {
-	return s.result, nil
-}
-
-func (s *streamTestScheduler) Query(context.Context, QuerySegmentTasks) (*internalpb.RetrieveResults, error) {
-	return s.queryResult, nil
-}
-
-type streamBlockingScheduler struct {
-	started chan struct{}
-	stopped chan struct{}
-}
-
-func (s *streamBlockingScheduler) Search(ctx context.Context, _ SearchSegmentTasks) (*internalpb.SearchResults, error) {
-	close(s.started)
-	<-ctx.Done()
-	close(s.stopped)
-	return nil, ctx.Err()
-}
-
-func (s *streamBlockingScheduler) Query(context.Context, QuerySegmentTasks) (*internalpb.RetrieveResults, error) {
-	return nil, nil
+func (w *streamWorker) query(_ context.Context, req *viewpb.QueryOnViewRequest) (*internalpb.RetrieveResults, error) {
+	w.queryRequest = req.LegacyReq
+	w.selection = req.SegmentSelection
+	return w.queryResult, nil
 }
 
 // Both node roles use the same initial-message protocol before acquiring a View.

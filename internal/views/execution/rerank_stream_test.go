@@ -14,7 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package tasks
+package execution
 
 import (
 	"context"
@@ -122,9 +122,7 @@ func TestWorkerRerankStreamingMatchesBatch(t *testing.T) {
 				}
 				request.Req.PlaceholderGroup, err = proto.Marshal(placeholder)
 				require.NoError(t, err)
-				task := NewSearchTask(ctx, ts.Collection, ts.Manager, request, int64(worker+1))
-				require.NoError(t, task.ExecuteOnSegments(ts.Segments[worker*2:worker*2+2]))
-				result := task.SearchResult()
+				result := runViewSearchStages(t, ctx, ts.Collection, request, ts.Segments[worker*2:worker*2+2], int64(worker+1), false)
 				require.NoError(t, merr.Error(result.GetStatus()))
 				data, err := segments.DecodeSearchResults(ctx, []*internalpb.SearchResults{result})
 				require.NoError(t, err)
@@ -134,9 +132,8 @@ func TestWorkerRerankStreamingMatchesBatch(t *testing.T) {
 					plan.Scorers, plan.ScoreOption = nil, nil
 					request.Req.SerializedExprPlan, err = proto.Marshal(plan)
 					require.NoError(t, err)
-					baseline := NewSearchTask(ctx, ts.Collection, ts.Manager, request, int64(worker+1))
-					require.NoError(t, baseline.ExecuteOnSegments(ts.Segments[worker*2:worker*2+2]))
-					unboosted, err := segments.DecodeSearchResults(ctx, []*internalpb.SearchResults{baseline.SearchResult()})
+					baseline := runViewSearchStages(t, ctx, ts.Collection, request, ts.Segments[worker*2:worker*2+2], int64(worker+1), false)
+					unboosted, err := segments.DecodeSearchResults(ctx, []*internalpb.SearchResults{baseline})
 					require.NoError(t, err)
 					require.Len(t, unboosted, 1)
 					require.NotEqual(t, unboosted[0].GetScores(), data[0].GetScores(), "boost must affect worker scores")

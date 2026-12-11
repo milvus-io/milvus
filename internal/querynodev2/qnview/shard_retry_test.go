@@ -1,6 +1,6 @@
 //go:build test && dynamic
 
-package viewquery
+package qnview_test
 
 import (
 	"context"
@@ -19,12 +19,13 @@ import (
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	serviceinterceptor "github.com/milvus-io/milvus/internal/util/streamingutil/service/interceptor"
+	"github.com/milvus-io/milvus/internal/views/optimizer"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/internal/views/sqscheduler"
 	"github.com/milvus-io/milvus/internal/views/sqscheduler/schedulertest"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	sharedviewquery "github.com/milvus-io/milvus/internal/views/viewquery"
-	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -61,21 +62,16 @@ func (p *retryPlanFixture) GetQueryPlan(_ context.Context, shard qviews.ShardID,
 	}}, nil
 }
 
-type retryTaskProvider struct {
-	sharedviewquery.TaskProvider
-	handles []qnview.SealedSegmentHandle
-}
+type retryScopeProvider struct{ handles []qnview.SealedSegmentHandle }
 
-func (p retryTaskProvider) AcquireSearchSegmentTasks(_ context.Context, _ qviews.ShardID, version qviews.QueryViewVersion, mvcc *viewpb.QueryPlanMVCC, req *internalpb.SearchRequest, _ *viewpb.SegmentSelection) (sharedviewquery.SearchSegmentTasks, error) {
+func (p retryScopeProvider) OpenScope(_ context.Context, scope sharedviewquery.ReadScope) (*sharedviewquery.OpenedReadScope, error) {
 	handles := p.handles
-	if version.QueryVersion > 1 {
+	if scope.Version.QueryVersion > 1 {
 		handles = handles[1:]
 	}
-	var tasks []qnview.QNSearchSegmentTask
-	for _, h := range handles {
-		tasks = append(tasks, qnview.QNSearchSegmentTask{Handle: h, MVCC: mvcc, Request: req})
-	}
-	return qnview.NewQNSearchSegmentTasks(tasks), nil
+	return &sharedviewquery.OpenedReadScope{Release: func() {}, Pin: func(context.Context, *viewpb.SegmentSelection) (*sqscheduler.PinnedSegments, error) {
+		return pinnedSealedReads(append([]qnview.SealedSegmentHandle(nil), handles...), scope.MVCC.GetTransformingTimetick(), true), nil
+	}}, nil
 }
 
 type retrySearchRPC struct {
@@ -87,10 +83,10 @@ func (r retrySearchRPC) SearchOnView(ctx context.Context, _ qviews.WorkNode, req
 	return r.rpc.SearchOnView(ctx, req)
 }
 
-func testScheduledShardRetry(t *testing.T, scheduler SegmentTaskExecutor, handles []qnview.SealedSegmentHandle) {
+func testScheduledShardRetry(t *testing.T, scheduler *sqscheduler.SQScheduler, handles []qnview.SealedSegmentHandle) {
 	listener := bufconn.Listen(1 << 20)
 	server := grpc.NewServer(grpc.UnaryInterceptor(serviceinterceptor.NewServiceUnaryServerInterceptor()))
-	viewpb.RegisterViewQueryServiceServer(server, sharedviewquery.NewServer(retryTaskProvider{handles: handles}, NewScheduler(scheduler)))
+	viewpb.RegisterViewQueryServiceServer(server, sharedviewquery.NewFramework(retryScopeProvider{handles}, optimizer.NewNoopLocalOptimizer(), scheduler))
 	go func() { _ = server.Serve(listener) }()
 	defer server.Stop()
 	conn, err := grpc.NewClient("passthrough:///querynode",

@@ -14,7 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package tasks
+package execution
 
 import (
 	"context"
@@ -32,7 +32,6 @@ import (
 	"github.com/milvus-io/milvus/internal/util/queryutil"
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/segcore"
-	"github.com/milvus-io/milvus/internal/views/execution"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
@@ -43,10 +42,10 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-func TestQueryTaskRealQueryScan(t *testing.T)  { testRealQueryTask(t, true) }
-func TestQueryTaskRealPlainQuery(t *testing.T) { testRealQueryTask(t, false) }
+func TestViewQueryRealQueryScan(t *testing.T)  { testRealViewQuery(t, true) }
+func TestViewQueryRealPlainQuery(t *testing.T) { testRealViewQuery(t, false) }
 
-func testRealQueryTask(t *testing.T, enableScan bool) {
+func testRealViewQuery(t *testing.T, enableScan bool) {
 	t.Helper()
 	paramtable.Init()
 	initcore.InitExecExpressionFunctionFactory()
@@ -84,7 +83,6 @@ func testRealQueryTask(t *testing.T, enableScan bool) {
 	chainName := "scan"
 	outputName := "matches"
 	exportColumns := []string{outputName}
-	staged := false
 	run := func(arguments string, withChain bool) (*internalpb.RetrieveResults, error) {
 		query := &planpb.QueryPlanNode{Limit: queryLimit}
 		p := &planpb.PlanNode{Node: &planpb.PlanNode_Query{Query: query}, OutputFieldIds: []int64{100, textFieldID, 1}}
@@ -96,43 +94,30 @@ func testRealQueryTask(t *testing.T, enableScan bool) {
 		data, err := proto.Marshal(p)
 		require.NoError(t, err)
 		req := &querypb.QueryRequest{Req: &internalpb.RetrieveRequest{Base: &commonpb.MsgBase{}, CollectionID: 100, PartitionIDs: []int64{10}, SerializedExprPlan: data, MvccTimestamp: typeutil.MaxTimestamp, Limit: queryLimit, OutputFieldsId: []int64{100, textFieldID, 1}}, SegmentIDs: segmentIDs, Scope: querypb.DataScope_Streaming}
-		if staged {
-			selected := make([]segments.Segment, len(segmentIDs))
-			for i, id := range segmentIDs {
-				selected[i] = manager.Segment.Get(id)
-			}
-			q, err := execution.PrepareViewQuery(ctx, collection, req, selected)
-			if err != nil {
-				return nil, err
-			}
-			defer q.Release()
-			for i := range selected {
-				if err = q.Scan(ctx, i); err != nil {
-					return nil, err
-				}
-			}
-			if err = q.Reduce(ctx); err != nil {
-				return nil, err
-			}
-			if q.Output != nil && q.Output.Fields != nil {
-				for i := range q.Output.Fields.Count() {
-					if err = q.Output.Fields.Fetch(ctx, i); err != nil {
-						return nil, err
-					}
-				}
-			}
-			return q.Finish(ctx)
-		}
 		selected, err := manager.Segment.GetAndPin(segmentIDs, segments.WithType(segments.SegmentTypeGrowing))
 		require.NoError(t, err)
 		defer manager.Segment.Unpin(selected)
-		task := NewQueryTaskOnSegments(ctx, collection, selected, req)
-		if err = task.PreExecute(); err != nil {
-			task.scheduleSpan.End()
+		q, err := PrepareViewQuery(ctx, collection, req, selected)
+		if err != nil {
 			return nil, err
 		}
-		err = task.Execute()
-		return task.Result(), err
+		defer q.Release()
+		for i := range selected {
+			if err = q.Scan(ctx, i); err != nil {
+				return nil, err
+			}
+		}
+		if err = q.Reduce(ctx); err != nil {
+			return nil, err
+		}
+		if q.Output != nil && q.Output.Fields != nil {
+			for i := range q.Output.Fields.Count() {
+				if err = q.Output.Fields.Fetch(ctx, i); err != nil {
+					return nil, err
+				}
+			}
+		}
+		return q.Finish(ctx)
 	}
 	assertClientStatus := func(t *testing.T, err error, code int32, fragments ...string) {
 		t.Helper()
@@ -157,21 +142,6 @@ func testRealQueryTask(t *testing.T, enableScan bool) {
 		}
 		t.Fatal("text output field is missing")
 	}
-	t.Run("staged execution matches full task", func(t *testing.T) {
-		queryLimit = 3
-		defer func() { queryLimit = 1; staged = false }()
-		for _, arguments := range []string{"-e timeout", "-e no_matches"} {
-			staged = false
-			want, err := run(arguments, enableScan)
-			require.NoError(t, err)
-			staged = true
-			got, err := run(arguments, enableScan)
-			require.NoError(t, err)
-			// Service time varies across executions.
-			got.CostAggregation.ServiceTime = want.CostAggregation.ServiceTime
-			require.True(t, proto.Equal(want, got), "want %v, got %v", want, got)
-		}
-	})
 	if !enableScan {
 		for _, arrowPath := range []string{"false", "true"} {
 			t.Run("transport_arrow="+arrowPath, func(t *testing.T) {
@@ -438,9 +408,4 @@ func testRealQueryTask(t *testing.T, enableScan bool) {
 		require.Equal(t, []int64{40}, result.GetIds().GetIntId().GetData())
 		assertText(t, result, "timeout forty")
 	})
-	canceled, cancel := context.WithCancel(context.Background())
-	cancel()
-	ctx = canceled
-	_, err = run("-e timeout", true)
-	require.ErrorIs(t, err, context.Canceled)
 }

@@ -197,7 +197,7 @@ func (suite *RetrieveSuite) TestRetrieveSealed() {
 	selected, err := suite.manager.Segment.GetAndPin(req.GetSegmentIDs())
 	suite.Require().NoError(err)
 
-	res, err := RetrieveSelectedSegments(context.TODO(), plan, req, selected)
+	res, err := retrievePinnedForTest(context.TODO(), plan, req, selected)
 	suite.NoError(err)
 	suite.Len(res[0].Result.Offset, 3)
 	suite.manager.Segment.Unpin(selected)
@@ -279,7 +279,7 @@ func (suite *RetrieveSuite) TestRetrieveWithFilter() {
 				}
 				selected, err := suite.manager.Segment.GetAndPin(req.GetSegmentIDs())
 				suite.Require().NoError(err)
-				res, err := RetrieveSelectedSegments(context.TODO(), plan, req, selected)
+				res, err := retrievePinnedForTest(context.TODO(), plan, req, selected)
 				suite.NoError(err)
 				suite.Len(res, 10)
 				suite.manager.Segment.Unpin(selected)
@@ -310,7 +310,7 @@ func (suite *RetrieveSuite) TestRetrieveGrowing() {
 	selected, err := suite.manager.Segment.GetAndPin(req.GetSegmentIDs())
 	suite.Require().NoError(err)
 
-	res, err := RetrieveSelectedSegments(context.TODO(), plan, req, selected)
+	res, err := retrievePinnedForTest(context.TODO(), plan, req, selected)
 	suite.NoError(err)
 	suite.Len(res[0].Result.Offset, 3)
 	suite.manager.Segment.Unpin(selected)
@@ -389,7 +389,7 @@ func (suite *RetrieveSuite) TestRetrieveWithFilterDoesNotPruneGrowing() {
 	selected, err := suite.manager.Segment.GetAndPin(req.GetSegmentIDs())
 	suite.Require().NoError(err)
 
-	res, err := RetrieveSelectedSegments(ctx, plan, req, selected)
+	res, err := retrievePinnedForTest(ctx, plan, req, selected)
 	suite.NoError(err)
 	suite.Len(res, 10)
 	suite.Len(selected, 10)
@@ -431,7 +431,7 @@ func TestRetrieveOnSegmentsCountWithEmptyResult(t *testing.T) {
 			IsCount:      true,
 		},
 	}
-	mgr := NewManager()
+	defer plan.Delete()
 
 	// A segment may legitimately return an empty count(*) result — no field
 	// data at all, or a 0-row scalar array. The debug-only logging block must
@@ -442,9 +442,9 @@ func TestRetrieveOnSegmentsCountWithEmptyResult(t *testing.T) {
 		seg.EXPECT().ResourceGroup().Return("rg").Maybe()
 		seg.EXPECT().Retrieve(mock.Anything, mock.Anything).Return(result, nil)
 
-		res, err := retrieveOnSegments(context.TODO(), mgr, []Segment{seg}, SegmentTypeSealed, plan, req)
+		res, err := RetrievePinned(t.Context(), seg, NewSegmentRetriever(req, plan, 1, SegmentTypeSealed, false))
 		require.NoError(t, err)
-		require.Len(t, res, 1)
+		require.Same(t, seg, res.Segment)
 	}
 
 	t.Run("empty fields data", func(t *testing.T) {
@@ -468,16 +468,13 @@ func TestRetrieveOnSegmentsCountWithEmptyResult(t *testing.T) {
 				FieldsData: []*schemapb.FieldData{makeInt64Field(100, "cnt", []int64{100})},
 			}, nil)
 
-		res, err := retrieveOnSegments(context.TODO(), mgr, []Segment{seg}, SegmentTypeSealed, plan, req)
+		res, err := RetrievePinned(t.Context(), seg, NewSegmentRetriever(req, plan, 1, SegmentTypeSealed, false))
 		require.NoError(t, err)
-		require.Len(t, res, 1)
+		require.Same(t, seg, res.Segment)
 	})
 }
 
-// RetrieveSelectedSegments (a task's ExecuteOnSegments) honors
-// WithArrowTransport as Retrieve does: a materialize task's segments take the
-// Arrow path whatever zeroCopy says.
-func TestRetrieveSelectedSegments_ArrowTransport(t *testing.T) {
+func TestRetrievePinnedArrowTransport(t *testing.T) {
 	paramtable.Init()
 	paramtable.Get().Save(paramtable.Get().CommonCfg.InterfaceZeroCopyEnabled.Key, "false")
 	defer paramtable.Get().Reset(paramtable.Get().CommonCfg.InterfaceZeroCopyEnabled.Key)
@@ -502,16 +499,15 @@ func TestRetrieveSelectedSegments_ArrowTransport(t *testing.T) {
 			seg.EXPECT().Type().Return(SegmentTypeSealed).Maybe()
 			seg.EXPECT().DatabaseName().Return("default").Maybe()
 			seg.EXPECT().ResourceGroup().Return("rg").Maybe()
-			var opts []RetrieveOption
+
 			if useArrow {
-				opts = append(opts, WithArrowTransport())
 				seg.EXPECT().RetrieveArrow(mock.Anything, mock.Anything).Return(&segcorepb.RetrieveResults{}, nil, nil)
 			} else {
 				seg.EXPECT().Retrieve(mock.Anything, mock.Anything).Return(&segcorepb.RetrieveResults{}, nil)
 			}
-			res, err := RetrieveSelectedSegments(context.TODO(), plan, req, []Segment{seg}, opts...)
+			res, err := RetrievePinned(t.Context(), seg, NewSegmentRetriever(req, plan, 1, SegmentTypeSealed, useArrow))
 			require.NoError(t, err)
-			require.Len(t, res, 1)
+			require.Same(t, seg, res.Segment)
 		})
 	}
 }
@@ -541,4 +537,21 @@ func TestShouldEnableIgnoreNonPkWithGroupBy(t *testing.T) {
 		}}
 		assert.False(t, shouldEnableIgnoreNonPk(req, 1, true))
 	})
+}
+
+func retrievePinnedForTest(ctx context.Context, plan *RetrievePlan, req *querypb.QueryRequest, selected []Segment) ([]RetrieveSegmentResult, error) {
+	if len(selected) == 0 {
+		return nil, nil
+	}
+	read := NewSegmentRetriever(req, plan, len(selected), selected[0].Type(), false)
+	results := make([]RetrieveSegmentResult, 0, len(selected))
+	for _, seg := range selected {
+		result, err := RetrievePinned(ctx, seg, read)
+		if err != nil {
+			ReleaseRecords(results)
+			return nil, err
+		}
+		results = append(results, result)
+	}
+	return results, nil
 }

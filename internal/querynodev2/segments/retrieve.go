@@ -57,58 +57,6 @@ func ReleaseRecords(results []RetrieveSegmentResult) {
 	}
 }
 
-// RetrieveOption adjusts one Retrieve.
-type RetrieveOption func(*retrieveOptions)
-
-type retrieveOptions struct {
-	forceArrow bool
-}
-
-// WithArrowTransport makes the retrieve take the Arrow path whatever
-// common.interface.zeroCopy says: a Materialize retrieve, whose reply is
-// Arrow (shouldUseArrowTransport).
-func WithArrowTransport() RetrieveOption {
-	return func(o *retrieveOptions) { o.forceArrow = true }
-}
-
-// retrieveOnSegments performs retrieve on listed segments
-// all segment ids are validated before calling this function
-func retrieveOnSegments(ctx context.Context, mgr *Manager, segments []Segment, segType SegmentType, plan *RetrievePlan, req *querypb.QueryRequest, opts ...RetrieveOption) ([]RetrieveSegmentResult, error) {
-	resultCh := make(chan RetrieveSegmentResult, len(segments))
-	var o retrieveOptions
-	for _, opt := range opts {
-		opt(&o)
-	}
-
-	read := NewSegmentRetriever(req, plan, len(segments), segType, o.forceArrow)
-	retriever := func(ctx context.Context, seg Segment) error {
-		result, err := read(ctx, seg)
-		if err == nil {
-			resultCh <- result
-		}
-		return err
-	}
-
-	err := doOnSegments(ctx, mgr, segments, retriever)
-	close(resultCh)
-
-	results := make([]RetrieveSegmentResult, 0, len(segments))
-	for r := range resultCh {
-		results = append(results, r)
-	}
-	if err != nil {
-		// Drain first, then release. The segments that DID succeed have
-		// already pushed their results, and on the Arrow path each one holds a
-		// cdata-imported record whose C memory is freed by a release callback,
-		// not by the GC -- so returning without draining leaks the entire
-		// payload of every surviving segment. A canceled context or a segment
-		// released mid-query is routine, so this accumulates.
-		ReleaseRecords(results)
-		return nil, err
-	}
-	return results, nil
-}
-
 // NewSegmentRetriever prepares the shared plan against the entire selection.
 func NewSegmentRetriever(req *querypb.QueryRequest, plan *RetrievePlan, count int, segType SegmentType, forceArrow bool) func(context.Context, Segment) (RetrieveSegmentResult, error) {
 	plan.SetIgnoreNonPk(shouldEnableIgnoreNonPk(req, count, plan.ShouldIgnoreNonPk()))

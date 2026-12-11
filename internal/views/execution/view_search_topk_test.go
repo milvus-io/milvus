@@ -14,7 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package tasks
+package execution
 
 import (
 	"context"
@@ -37,17 +37,41 @@ import (
 	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/execution/executiontest"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-// TestExecuteMergedSubTasks exercises the multi-sub-task slicing path: after
-// two SearchTasks with different NQ but identical topK are merged, Execute()
-// must run reduce once on the combined group and write a correctly-sliced
-// SearchResult into each sub-task.
-func TestExecuteMergedSubTasks(t *testing.T) {
+func runMergedViewSearch(t *testing.T, ctx context.Context, ts *executiontest.Segments, requests ...*querypb.SearchRequest) []*internalpb.SearchResults {
+	t.Helper()
+	members := make([]SegmentSearchMember, len(requests))
+	for i, req := range requests {
+		prepared, err := PrepareViewSearch(ctx, ts.Collection, req, ts.Segments, 1)
+		require.NoError(t, err)
+		defer prepared.Release()
+		members[i] = SegmentSearchMember{Context: ctx, Input: prepared}
+	}
+	parts := make([][]*ViewSearchPart, len(members))
+	for _, seg := range ts.Segments {
+		for i := range members {
+			members[i].Part = &ViewSearchPart{}
+			defer members[i].Part.Release()
+			parts[i] = append(parts[i], members[i].Part)
+		}
+		errs, err := ScanMergedViewSegment(ctx, seg, members)
+		require.NoError(t, err)
+		require.Empty(t, errs)
+	}
+	results := make([]*internalpb.SearchResults, len(parts))
+	for i := range parts {
+		results[i] = finishViewSearchStages(t, ctx, parts[i])
+	}
+	return results
+}
+
+func TestViewSearchMergedScanSplitsNQ(t *testing.T) {
 	const (
 		numSegments       = 2
 		msgLength         = 100
@@ -60,26 +84,15 @@ func TestExecuteMergedSubTasks(t *testing.T) {
 
 	ctx := context.Background()
 
-	tasks := make([]*SearchTask, len(subTaskNqs))
+	requests := make([]*querypb.SearchRequest, len(subTaskNqs))
 	for i, nq := range subTaskNqs {
-		queryReq, err := mock_segcore.GenQueryRequest(
-			ts.Collection.GetCCollection(), ts.SegmentIDs, nq, topK, executiontest.CollectionID)
+		req, err := mock_segcore.GenQueryRequest(ts.Collection.GetCCollection(), ts.SegmentIDs, nq, topK, executiontest.CollectionID)
 		require.NoError(t, err)
-		tasks[i] = NewSearchTask(ctx, ts.Collection, ts.Manager, queryReq, 1)
+		requests[i] = req
 	}
-
-	require.True(t, tasks[0].Merge(tasks[1]),
-		"two tasks with identical plan / topK / collection must be mergeable")
-	require.Equal(t, []int64{subTaskNqs[0], subTaskNqs[1]}, tasks[0].originNqs)
-	require.Equal(t, []int64{topK, topK}, tasks[0].originTopks)
-	require.Len(t, tasks[0].others, 1)
-
-	require.NoError(t, tasks[0].PreExecute())
-	require.NoError(t, tasks[0].ExecuteOnSegments(ts.Segments))
-
+	results := runMergedViewSearch(t, ctx, ts, requests...)
 	for i, nq := range subTaskNqs {
-		sub := tasks[0].subTaskAt(i)
-		res := sub.SearchResult()
+		res := results[i]
 		mock_segcore.CheckSearchResult(t, res, nq, topK)
 
 		slice := &schemapb.SearchResultData{}
@@ -87,132 +100,60 @@ func TestExecuteMergedSubTasks(t *testing.T) {
 		assert.Equal(t, int64(numSegments*msgLength), slice.GetAllSearchCount(),
 			"sub %d AllSearchCount must match legacy C++ reduce all_search_count", i)
 	}
-
-	assert.NotEqual(t,
-		tasks[0].subTaskAt(0).SearchResult().NumQueries,
-		tasks[0].subTaskAt(1).SearchResult().NumQueries,
-		"distinct sub-tasks must get distinct slices")
-
-	t.Logf("merged slicing OK: sub-task NQs=%v, topK=%d", subTaskNqs, topK)
 }
 
-func TestExecuteSearchGroupTakeForOutputDecision(t *testing.T) {
+func TestViewSearchTakeForOutputDecision(t *testing.T) {
 	ts := executiontest.NewSegments(t, 2, 100, executiontest.Options{SkipSearchReq: true})
 	defer ts.Cleanup()
-
 	for _, tc := range []struct {
-		name      string
-		topKs     []int64
-		planTopK  int64
-		groupSize int64
-		limit     int64
-		allowed   bool
+		name                                 string
+		nq, topK, planTopK, groupSize, limit int64
+		allowed                              bool
 	}{
-		{"single request", []int64{5}, 5, 0, 5, true},
-		{"merged at limit", []int64{5, 5}, 5, 0, 10, true},
-		{"merged exceeds limit", []int64{5, 5}, 5, 0, 9, false},
-		{"limit disabled", []int64{5, 5}, 5, 0, 0, true},
-		{"maximum topK upper bound", []int64{3, 5}, 5, 0, 8, false},
-		{"optimizer lowered plan topK", []int64{5, 5}, 3, 0, 9, false},
-		{"group by exceeds limit", []int64{5, 5}, 5, 3, 29, false},
-		{"group by at limit", []int64{5, 5}, 5, 3, 30, true},
+		{"single request", 1, 5, 5, 0, 5, true},
+		{"at limit", 2, 5, 5, 0, 10, true},
+		{"above limit", 2, 5, 5, 0, 9, false},
+		{"limit disabled", 2, 5, 5, 0, 0, true},
+		{"optimizer lowered topK", 2, 5, 3, 0, 9, false},
+		{"group by above limit", 2, 5, 5, 3, 29, false},
+		{"group by at limit", 2, 5, 5, 3, 30, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			params := paramtable.Get()
-			limitKey := params.QueryNodeCfg.TakeForOutputResultCountLimit.Key
-			oldLimit := params.QueryNodeCfg.TakeForOutputResultCountLimit.GetValue()
-			require.NoError(t, params.Save(limitKey, strconv.FormatInt(tc.limit, 10)))
-			t.Cleanup(func() { require.NoError(t, params.Save(limitKey, oldLimit)) })
-
-			var receiver *SearchTask
-			for _, topK := range tc.topKs {
-				req, err := mock_segcore.GenQueryRequest(
-					ts.Collection.GetCCollection(), ts.SegmentIDs, 1, tc.planTopK, executiontest.CollectionID)
-				require.NoError(t, err)
-				// Identical execution plans may retain different requested TopKs
-				// after optimization. Merge must budget the maximum requested one.
-				req.Req.Topk = topK
-				var plan planpb.PlanNode
-				require.NoError(t, proto.Unmarshal(req.GetReq().GetSerializedExprPlan(), &plan))
-				plan.OutputFieldIds = []int64{103}
-				if tc.groupSize > 0 {
-					plan.GetVectorAnns().QueryInfo.GroupByFieldId = 103
-					plan.GetVectorAnns().QueryInfo.GroupSize = tc.groupSize
-				}
-				req.Req.SerializedExprPlan, err = proto.Marshal(&plan)
-				require.NoError(t, err)
-				task := NewSearchTask(t.Context(), ts.Collection, ts.Manager, req, 1)
-				if receiver == nil {
-					receiver = task
-				} else {
-					require.True(t, receiver.Merge(task))
-				}
+			limit := &paramtable.Get().QueryNodeCfg.TakeForOutputResultCountLimit
+			old := limit.SwapTempValue(strconv.FormatInt(tc.limit, 10))
+			defer limit.SwapTempValue(old)
+			req, err := mock_segcore.GenQueryRequest(ts.Collection.GetCCollection(), ts.SegmentIDs, tc.nq, tc.planTopK, executiontest.CollectionID)
+			require.NoError(t, err)
+			req.Req.Topk = tc.topK
+			var plan planpb.PlanNode
+			require.NoError(t, proto.Unmarshal(req.Req.SerializedExprPlan, &plan))
+			plan.OutputFieldIds = []int64{103}
+			if tc.groupSize > 0 {
+				plan.GetVectorAnns().QueryInfo.GroupByFieldId = 103
+				plan.GetVectorAnns().QueryInfo.GroupSize = tc.groupSize
 			}
-
+			req.Req.SerializedExprPlan, err = proto.Marshal(&plan)
+			require.NoError(t, err)
 			var decisions []bool
 			var setAllowed func(*segcore.SearchPlan, bool)
-			setter := mockey.Mock((*segcore.SearchPlan).SetTakeForOutputAllowed).To(
-				func(plan *segcore.SearchPlan, allowed bool) {
-					decisions = append(decisions, allowed)
-					setAllowed(plan, allowed)
-				}).Origin(&setAllowed).Build()
-			t.Cleanup(func() { setter.UnPatch() })
-
-			var searchSelected func(context.Context, *segments.SearchRequest, []segments.Segment) ([]*segments.SearchResult, error)
-			searcher := mockey.Mock(segments.SearchSelectedSegments).To(
-				func(ctx context.Context, req *segments.SearchRequest, selected []segments.Segment) ([]*segments.SearchResult, error) {
-					require.Equal(t, []bool{tc.allowed}, decisions, "decide once before segment fan-out")
-					// A config refresh after the decision must not change later slices.
-					refreshedLimit := "0"
-					if tc.allowed {
-						refreshedLimit = "1"
-					}
-					require.NoError(t, params.Save(limitKey, refreshedLimit))
-					return searchSelected(ctx, req, selected)
-				}).Origin(&searchSelected).Build()
-			t.Cleanup(func() { searcher.UnPatch() })
-
-			require.NoError(t, receiver.PreExecute())
-			require.NoError(t, receiver.ExecuteOnSegments(ts.Segments))
-			require.Equal(t, []bool{tc.allowed}, decisions, "output slices must not overwrite the group decision")
-			for i, topK := range tc.topKs {
-				result := receiver.subTaskAt(i).SearchResult()
-				require.NotNil(t, result)
-				require.Equal(t, topK, result.GetTopK())
-				data := result.GetResultData()
-				if data == nil {
-					data = &schemapb.SearchResultData{}
-					require.NoError(t, proto.Unmarshal(result.GetSlicedBlob(), data))
-				}
-				require.NotEmpty(t, data.GetScores())
-				require.Len(t, data.GetFieldsData(), 1, "exercise late output materialization")
-			}
+			patch := mockey.Mock((*segcore.SearchPlan).SetTakeForOutputAllowed).To(func(p *segcore.SearchPlan, allowed bool) {
+				decisions = append(decisions, allowed)
+				setAllowed(p, allowed)
+				limit.SwapTempValue("0")
+			}).Origin(&setAllowed).Build()
+			defer patch.UnPatch()
+			result := runViewSearchStages(t, t.Context(), ts.Collection, req, ts.Segments, 1, false)
+			require.Equal(t, []bool{tc.allowed}, decisions)
+			require.Equal(t, tc.topK, result.GetTopK())
+			data, err := segments.DecodeSearchResults(t.Context(), []*internalpb.SearchResults{result})
+			require.NoError(t, err)
+			require.NotEmpty(t, data[0].GetScores())
+			require.Len(t, data[0].GetFieldsData(), 1)
 		})
 	}
 }
 
-// mergeTasksForReduceTest preserves coverage of the reduce pipeline's merged
-// layouts. Production rejects chain-bearing merges; construct that layout here
-// explicitly after checking the guard, so these tests still exercise L1 slicing.
-func mergeTasksForReduceTest(t *testing.T, receiver, other *SearchTask) {
-	t.Helper()
-	plan := &planpb.PlanNode{}
-	require.NoError(t, proto.Unmarshal(receiver.req.GetReq().GetSerializedExprPlan(), plan))
-	if len(plan.GetQuerynodeFunctionChains()) == 0 {
-		require.True(t, receiver.Merge(other))
-		return
-	}
-	require.False(t, receiver.Merge(other))
-	receiver.groupSize += other.groupSize
-	receiver.topk = max(receiver.topk, other.topk)
-	receiver.nq += other.nq
-	receiver.originTopks = append(receiver.originTopks, other.originTopks...)
-	receiver.originNqs = append(receiver.originNqs, other.originNqs...)
-	receiver.others = append(receiver.others, other)
-	other.merged = true
-}
-
-func TestExecuteMergedSubTasks_MixedTopKWithL1Rerank(t *testing.T) {
+func TestViewSearchMixedTopKWithL1Rerank(t *testing.T) {
 	const (
 		numSegments     = 2
 		msgLength       = 200
@@ -308,21 +249,8 @@ func TestExecuteMergedSubTasks_MixedTopKWithL1Rerank(t *testing.T) {
 
 	execute := func(requests []*querypb.SearchRequest) []*schemapb.SearchResultData {
 		t.Helper()
-		receiver := NewSearchTask(ctx, ts.Collection, ts.Manager, requests[0], 1)
-		other := NewSearchTask(ctx, ts.Collection, ts.Manager, requests[1], 1)
-		mergeTasksForReduceTest(t, receiver, other)
-		require.Equal(t, int64(3), receiver.nq)
-		require.Equal(t, maxTopK, receiver.topk)
-		require.Equal(t, originNqs, receiver.originNqs)
-		require.Equal(t, originTopks, receiver.originTopks)
-		require.Len(t, receiver.others, 1)
-		require.True(t, other.merged)
-		require.NoError(t, receiver.PreExecute())
-		require.NoError(t, receiver.ExecuteOnSegments(ts.Segments))
-
-		results := make([]*schemapb.SearchResultData, len(originNqs))
-		for i := range originNqs {
-			res := receiver.subTaskAt(i).SearchResult()
+		results := make([]*schemapb.SearchResultData, len(requests))
+		for i, res := range runMergedViewSearch(t, ctx, ts, requests...) {
 			require.NotNil(t, res)
 			require.Equal(t, originNqs[i], res.GetNumQueries())
 			require.Equal(t, originTopks[i], res.GetTopK())
@@ -358,7 +286,7 @@ func TestExecuteMergedSubTasks_MixedTopKWithL1Rerank(t *testing.T) {
 	}
 }
 
-func TestExecuteMergedSubTasks_MixedTopKWithL1RerankMatchesIndependentRequests(t *testing.T) {
+func TestViewSearchL1UsesRequestedTopKAfterPlanOptimization(t *testing.T) {
 	const (
 		maxTopK      int64 = 8
 		nqSmall      int64 = 1
@@ -418,29 +346,14 @@ func TestExecuteMergedSubTasks_MixedTopKWithL1RerankMatchesIndependentRequests(t
 		makeRequest(nqSmall, 3),
 		makeRequest(nqLarge, maxTopK),
 	}
-	// Merge() compares serialized plans, while the request-level TopK remains
-	// in internalpb and is retained in originTopks for the reduce layout.
+	// Both requests share an optimized ANN plan and retain their requested TopK.
 	baseRequests[1].Req.SerializedExprPlan = append([]byte(nil), baseRequests[0].Req.SerializedExprPlan...)
 
-	execute := func(requests ...*querypb.SearchRequest) []*schemapb.SearchResultData {
+	decode := func(result *internalpb.SearchResults) *schemapb.SearchResultData {
 		t.Helper()
-		receiver := NewSearchTask(ctx, ts.Collection, ts.Manager, requests[0], 1)
-		for _, req := range requests[1:] {
-			other := NewSearchTask(ctx, ts.Collection, ts.Manager, req, 1)
-			mergeTasksForReduceTest(t, receiver, other)
-		}
-		require.NoError(t, receiver.PreExecute())
-		require.NoError(t, receiver.ExecuteOnSegments(ts.Segments))
-
-		results := make([]*schemapb.SearchResultData, len(receiver.originNqs))
-		for i := range receiver.originNqs {
-			searchResult := receiver.subTaskAt(i).SearchResult()
-			require.NotNil(t, searchResult)
-			data := &schemapb.SearchResultData{}
-			require.NoError(t, proto.Unmarshal(searchResult.GetSlicedBlob(), data))
-			results[i] = data
-		}
-		return results
+		data := &schemapb.SearchResultData{}
+		require.NoError(t, proto.Unmarshal(result.GetSlicedBlob(), data))
+		return data
 	}
 
 	cloneRequest := func(req *querypb.SearchRequest, requestTopK, planTopK int64) *querypb.SearchRequest {
@@ -450,12 +363,12 @@ func TestExecuteMergedSubTasks_MixedTopKWithL1RerankMatchesIndependentRequests(t
 		return cloned
 	}
 
-	merged := execute(
+	merged := runMergedViewSearch(t, ctx, ts,
 		cloneRequest(baseRequests[0], 3, maxTopK),
 		cloneRequest(baseRequests[1], maxTopK, maxTopK),
 	)
-	independentSmall := execute(cloneRequest(baseRequests[0], 3, 3))[0]
-	independentLarge := execute(cloneRequest(baseRequests[1], maxTopK, maxTopK))[0]
+	independentSmall := decode(runViewSearchStages(t, ctx, ts.Collection, cloneRequest(baseRequests[0], 3, 3), ts.Segments, 1, false))
+	independentLarge := decode(runViewSearchStages(t, ctx, ts.Collection, cloneRequest(baseRequests[1], maxTopK, maxTopK), ts.Segments, 1, false))
 
 	ids := func(data *schemapb.SearchResultData) []int64 {
 		t.Helper()
@@ -476,11 +389,11 @@ func TestExecuteMergedSubTasks_MixedTopKWithL1RerankMatchesIndependentRequests(t
 
 	// The independent TopK=3 result is the reference candidate-window
 	// behavior: a merged task must not rerank it using the merged TopK=8 window.
-	assertEquivalent("small merged request", merged[0], independentSmall)
-	assertEquivalent("large merged request", merged[1], independentLarge)
+	assertEquivalent("small merged request", decode(merged[0]), independentSmall)
+	assertEquivalent("large merged request", decode(merged[1]), independentLarge)
 }
 
-func TestExecuteMergedSubTasks_MixedGroupByTopKWithL1Rerank(t *testing.T) {
+func TestViewSearchMixedGroupByTopKWithL1Rerank(t *testing.T) {
 	const (
 		maxTopK        int64 = 8
 		groupByFieldID int64 = 103 // Int32, provides more than two groups
@@ -516,13 +429,11 @@ func TestExecuteMergedSubTasks_MixedGroupByTopKWithL1Rerank(t *testing.T) {
 		return req
 	}
 
-	// The receiver contributes one query vector and the second sub-task
-	// contributes two. Execute combines their placeholder groups into the
-	// receiver's three-query search while preserving request-level TopKs below.
+	// Scan three query vectors together, then reduce each request with its own TopK.
 	receiverReq := buildRequest(originNqs[0], originTopks[0])
 	otherReq := buildRequest(originNqs[1], originTopks[1])
 	// Use identical plan bytes while retaining request-level TopKs to exercise
-	// the reduce layout with a synthetic merged task.
+	// independent L1 reductions with the same optimized plan.
 	var receiverPlan planpb.PlanNode
 	require.NoError(t, proto.Unmarshal(receiverReq.GetReq().GetSerializedExprPlan(), &receiverPlan))
 	receiverPlan.GetVectorAnns().QueryInfo.Topk = maxTopK
@@ -530,18 +441,8 @@ func TestExecuteMergedSubTasks_MixedGroupByTopKWithL1Rerank(t *testing.T) {
 	require.NoError(t, err)
 	receiverReq.Req.SerializedExprPlan = serializedPlan
 	otherReq.Req.SerializedExprPlan = append([]byte(nil), serializedPlan...)
-	receiver := NewSearchTask(ctx, ts.Collection, ts.Manager, receiverReq, 1)
-	other := NewSearchTask(ctx, ts.Collection, ts.Manager, otherReq, 1)
-	mergeTasksForReduceTest(t, receiver, other)
-	require.Equal(t, originNqs, receiver.originNqs)
-	require.Equal(t, originTopks, receiver.originTopks)
-	require.Equal(t, maxTopK, receiver.topk)
-
-	require.NoError(t, receiver.PreExecute())
-	require.NoError(t, receiver.ExecuteOnSegments(ts.Segments))
-
-	for i, expectedNQ := range originNqs {
-		result := receiver.subTaskAt(i).SearchResult()
+	for i, result := range runMergedViewSearch(t, ctx, ts, receiverReq, otherReq) {
+		expectedNQ := originNqs[i]
 		require.NotNil(t, result)
 		require.Equal(t, expectedNQ, result.GetNumQueries())
 		require.Equal(t, originTopks[i], result.GetTopK())
@@ -576,13 +477,4 @@ func TestExecuteMergedSubTasks_MixedGroupByTopKWithL1Rerank(t *testing.T) {
 				"L1 normalization should round scores for sub-task %d", i)
 		}
 	}
-}
-
-// subTaskAt returns the i-th sub-task: the receiver itself for i==0,
-// otherwise t.others[i-1]. Sub-tasks index in lock-step with originNqs.
-func (t *SearchTask) subTaskAt(i int) *SearchTask {
-	if i == 0 {
-		return t
-	}
-	return t.others[i-1]
 }

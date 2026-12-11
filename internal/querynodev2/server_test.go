@@ -27,6 +27,7 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	clientv3 "go.etcd.io/etcd/client/v3"
 
@@ -37,8 +38,10 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks/util/searchutil/mock_optimizers"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/analyzer"
 	"github.com/milvus-io/milvus/internal/util/dependency"
 	"github.com/milvus-io/milvus/internal/util/initcore"
+	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/pkg/v3/config"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
@@ -514,4 +517,34 @@ func TestRegisterSegcoreConfigWatcher(t *testing.T) {
 
 func TestQueryNode(t *testing.T) {
 	suite.Run(t, new(QueryNodeSuite))
+}
+
+func TestInitPropagatesStartupFailures(t *testing.T) {
+	paramtable.Init()
+	autoIndex := &paramtable.Get().AutoIndexConfig.Enable
+	old := autoIndex.SwapTempValue("true")
+	defer autoIndex.SwapTempValue(old)
+	cause := errors.New("query node startup failed")
+	for _, failure := range []string{"session", "query hook", "analyzer", "disk size"} {
+		t.Run(failure, func(t *testing.T) {
+			node := NewQueryNode(t.Context(), dependency.NewDefaultFactory(true))
+			defer node.cancel()
+			var sessionErr, hookErr, analyzerErr error
+			switch failure {
+			case "session":
+				sessionErr = cause
+			case "query hook":
+				hookErr = cause
+			case "analyzer":
+				analyzerErr = cause
+			case "disk size":
+				defer mockey.Mock(segcore.GetLocalUsedSize).Return(int64(0), cause).Build().UnPatch()
+			}
+			defer mockey.Mock((*QueryNode).initSession).Return(sessionErr).Build().UnPatch()
+			defer mockey.Mock((*QueryNode).initHook).Return(hookErr).Build().UnPatch()
+			defer mockey.Mock(analyzer.InitOptions).Return(analyzerErr).Build().UnPatch()
+			require.ErrorIs(t, node.Init(), cause)
+			require.NotEqual(t, commonpb.StateCode_Healthy, node.lifetime.GetState())
+		})
+	}
 }

@@ -1,6 +1,6 @@
 //go:build test && dynamic
 
-package viewquery
+package snview_test
 
 import (
 	"context"
@@ -21,10 +21,12 @@ import (
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/sqscheduler/schedulertest"
+	"github.com/milvus-io/milvus/internal/views/viewquery/viewquerytest"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -39,21 +41,6 @@ type observedGrowingSegment struct {
 func (s observedGrowingSegment) Search(ctx context.Context, req *segcore.SearchRequest) (*segcore.SearchResult, error) {
 	s.beforeSearch(req)
 	return s.CSegment.Search(ctx, req)
-}
-
-type batchGrowingHandle struct {
-	nativeGrowingHandle
-	version int64
-	borrows *atomic.Int64
-}
-
-func (h batchGrowingHandle) SearchIdentity() snview.GrowingSearchIdentity {
-	return snview.GrowingSearchIdentity{Segment: h.segment.RawPointer(), Collection: h.collection, Version: qviews.DataVersion{StreamingVersion: h.version}}
-}
-
-func (h batchGrowingHandle) Borrow() func() {
-	h.borrows.Add(1)
-	return func() { h.borrows.Add(-1) }
 }
 
 func TestScheduledGrowingSearchBatch(t *testing.T) {
@@ -130,13 +117,13 @@ func TestScheduledGrowingSearchBatch(t *testing.T) {
 				expr, err := proto.Marshal(&plan)
 				require.NoError(t, err)
 				req.SerializedExprPlan = expr
-				handle := batchGrowingHandle{nativeGrowingHandle: nativeGrowingHandle{fakeGrowingSegmentHandle: fakeGrowingSegmentHandle{id: 3}, collection: collection, segment: segment}, version: version, borrows: borrows}
-				ts := snview.NewSNSearchSegmentTasks([]snview.SNSearchSegmentTask{{Handle: handle, Request: req, VChannel: "v1", MVCC: &viewpb.QueryPlanMVCC{GrowingTimetick: mvcc, TransformingTimetick: 1}}})
+				versionID := snview.GrowingSearchIdentity{Segment: segment.RawPointer(), Collection: collection, Version: qviews.DataVersion{StreamingVersion: version}}
+				borrows.Add(1)
+				reads := pinnedGrowingReads(t, collection, []segcore.CSegment{segment}, mvcc, versionID, func() { borrows.Add(-1) })
 				workers.Add(1)
 				go func() {
 					defer workers.Done()
-					defer ts.Release()
-					r, err := s.Search(ctx, ts)
+					r, err := viewquerytest.Search(ctx, s, reads, &querypb.SearchRequest{Req: req}, &viewpb.QueryPlanMVCC{GrowingTimetick: mvcc, TransformingTimetick: 1})
 					resp <- reply{r, err}
 				}()
 				return resp
