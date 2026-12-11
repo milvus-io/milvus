@@ -647,7 +647,7 @@ func (s *Server) selectSegmentIndexesStats(ctx context.Context, collectionID int
 		}
 	}
 	for _, info := range segments {
-		if replaced.Contain(info.GetID()) {
+		if replaced.Contain(info.GetID()) || meta.IsFrozenRefreshCandidate(info) {
 			continue
 		}
 		hasCompactionLineage = hasCompactionLineage || len(info.GetCompactionFrom()) > 0

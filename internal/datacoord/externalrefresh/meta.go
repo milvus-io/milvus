@@ -18,6 +18,7 @@ package externalrefresh
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"time"
 
@@ -146,6 +147,9 @@ type collectionRefreshJobs struct {
 	jobs         map[int64]*datapb.ExternalCollectionRefreshJob
 	latest       *datapb.ExternalCollectionRefreshJob
 	appliedCount int
+	// decisions locks the first attempted Committing/Aborting write per jobID so
+	// an ambiguous catalog write error cannot be overturned by the opposite phase.
+	decisions map[int64]datapb.FrozenRefreshPhase
 }
 
 func refreshJobApplied(job *datapb.ExternalCollectionRefreshJob) bool {
@@ -192,6 +196,7 @@ func (m *ExternalCollectionRefreshMeta) removeFromCollectionJobs(collectionID, j
 	group, _ := m.collectionJobs.Get(collectionID)
 	job := group.jobs[jobID]
 	delete(group.jobs, jobID)
+	delete(group.decisions, jobID)
 	if refreshJobApplied(job) {
 		group.removeApplied(job)
 	}
@@ -416,6 +421,74 @@ func (m *ExternalCollectionRefreshMeta) mutateJob(
 	return true, nil
 }
 
+const (
+	phaseNone       = datapb.FrozenRefreshPhase_FrozenRefreshPhaseNone
+	phasePreparing  = datapb.FrozenRefreshPhase_FrozenRefreshPhasePreparing
+	phaseWaiting    = datapb.FrozenRefreshPhase_FrozenRefreshPhaseWaiting
+	phaseCommitting = datapb.FrozenRefreshPhase_FrozenRefreshPhaseCommitting
+	phaseAborting   = datapb.FrozenRefreshPhase_FrozenRefreshPhaseAborting
+)
+
+func terminalRefreshJob(job *datapb.ExternalCollectionRefreshJob) bool {
+	return job.GetState() == indexpb.JobState_JobStateFinished || job.GetState() == indexpb.JobState_JobStateFailed
+}
+
+func (m *ExternalCollectionRefreshMeta) transitionFrozenRefresh(jobID int64, to datapb.FrozenRefreshPhase, update func(*datapb.ExternalCollectionRefreshJob), from ...datapb.FrozenRefreshPhase) (bool, error) {
+	return m.mutateJob(jobID, "transition frozen refresh", func(job *datapb.ExternalCollectionRefreshJob) (bool, error) {
+		if terminalRefreshJob(job) || !slices.Contains(from, job.GetFrozenRefreshPhase()) {
+			return true, nil
+		}
+		if to == phaseCommitting || to == phaseAborting {
+			if group, ok := m.collectionJobs.Get(job.GetCollectionId()); ok {
+				if locked := group.decisions[jobID]; locked != phaseNone && locked != to {
+					return true, nil
+				}
+				if group.decisions == nil {
+					group.decisions = make(map[int64]datapb.FrozenRefreshPhase)
+				}
+				group.decisions[jobID] = to
+			}
+		}
+		job.FrozenRefreshPhase = to
+		job.State = indexpb.JobState_JobStateInProgress
+		if update != nil {
+			update(job)
+		}
+		return false, nil
+	})
+}
+
+func (m *ExternalCollectionRefreshMeta) BeginFrozenRefreshPrepare(jobID int64) (bool, error) {
+	return m.transitionFrozenRefresh(jobID, phasePreparing, func(job *datapb.ExternalCollectionRefreshJob) {
+		job.Progress = min(job.GetProgress(), int64(99))
+	}, phaseNone)
+}
+
+func (m *ExternalCollectionRefreshMeta) MarkFrozenRefreshWaiting(jobID int64, withSegmentsApplied bool) (bool, error) {
+	return m.transitionFrozenRefresh(jobID, phaseWaiting, func(job *datapb.ExternalCollectionRefreshJob) {
+		job.IndexWaitStartedTime = time.Now().UnixMilli()
+		job.Progress = indexWaitProgressFloor
+		job.SegmentsApplied = withSegmentsApplied
+	}, phasePreparing)
+}
+
+func (m *ExternalCollectionRefreshMeta) BeginFrozenRefreshCommit(jobID int64) (bool, error) {
+	return m.transitionFrozenRefresh(jobID, phaseCommitting, nil, phaseWaiting)
+}
+
+func (m *ExternalCollectionRefreshMeta) BeginFrozenRefreshAbort(jobID int64, reason string) (bool, error) {
+	return m.transitionFrozenRefresh(jobID, phaseAborting, func(job *datapb.ExternalCollectionRefreshJob) {
+		job.FailReason = reason
+	}, phasePreparing, phaseWaiting)
+}
+
+func (m *ExternalCollectionRefreshMeta) FinishFrozenRefreshAbort(jobID int64) (bool, error) {
+	return m.transitionFrozenRefresh(jobID, phaseAborting, func(job *datapb.ExternalCollectionRefreshJob) {
+		job.State = indexpb.JobState_JobStateFailed
+		job.EndTime = time.Now().UnixMilli()
+	}, phaseAborting)
+}
+
 // UpdateJobState updates job state.
 //
 // Returns (applied, err):
@@ -439,6 +512,9 @@ func (m *ExternalCollectionRefreshMeta) UpdateJobState(jobID int64, state indexp
 			return true, nil
 		}
 
+		if job.GetFrozenRefreshPhase() != phaseNone && !(job.GetFrozenRefreshPhase() == phaseCommitting && state == indexpb.JobState_JobStateFinished) {
+			return true, nil // Other staged transitions must use their phase guards.
+		}
 		if state == indexpb.JobState_JobStateFailed && job.GetSegmentsApplied() && job.GetIndexWaitStartedTime() == 0 {
 			return true, nil
 		}
@@ -578,7 +654,7 @@ func (m *ExternalCollectionRefreshMeta) updateJobStateWithPreApply(
 			mlog.String("requestedState", state.String()))
 		return false, nil
 	}
-	if opts.skip != nil && opts.skip(job) {
+	if job.GetFrozenRefreshPhase() != phaseNone || (opts.skip != nil && opts.skip(job)) {
 		mlog.Info(m.ctx, "skip update job state with pre-apply, transition already performed",
 			mlog.Int64("jobID", jobID),
 			mlog.String("currentState", job.GetState().String()),
@@ -647,7 +723,7 @@ func (m *ExternalCollectionRefreshMeta) UpdateJobProgress(jobID int64, progress 
 			job.GetState() == indexpb.JobState_JobStateFailed {
 			return true, nil
 		}
-		if job.GetSegmentsApplied() {
+		if job.GetSegmentsApplied() || job.GetFrozenRefreshPhase() != phaseNone {
 			progress = min(progress, int64(99))
 		}
 		// Nothing to persist when the value already matches. Callers compare

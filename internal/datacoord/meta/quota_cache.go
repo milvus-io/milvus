@@ -93,8 +93,10 @@ func computeCollectionQuota(segments map[int64]*datapb.SegmentInfo, generation u
 		if !IsSegmentHealthy(&segment) {
 			continue
 		}
-		result.HasRows = true
-		result.Rows += segment.GetNumOfRows()
+		if !IsFrozenRefreshCandidate(&segment) {
+			result.HasRows = true
+			result.Rows += segment.GetNumOfRows()
+		}
 		if segment.GetIsImporting() {
 			continue
 		}
@@ -125,7 +127,9 @@ func computeCollectionQuota(segments map[int64]*datapb.SegmentInfo, generation u
 			result.Display = append(result.Display, metricsinfo.QuotaStateStats{State: segment.GetState()})
 		}
 		result.Display[index].Bytes += size
-		result.Display[index].Rows += segment.GetNumOfRows()
+		if !IsFrozenRefreshCandidate(&segment) {
+			result.Display[index].Rows += segment.GetNumOfRows()
+		}
 		result.Display[index].Files += int64(getBinlogFileCount(segment.SegmentInfo))
 	}
 	result.L0DeltalogFiles = deltalog.l0FileCount

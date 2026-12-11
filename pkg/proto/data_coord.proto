@@ -512,6 +512,10 @@ message SegmentInfo {
   // Persisted atomically with manifest_path so crash recovery recognizes an applied
   // refresh patch even if a subsequent index or stats commit advances manifest_path.
   int64 last_external_refresh_job_id = 45;
+  // Nonzero while owned by a frozen no-raw-data refresh. Invisible candidates
+  // are private until commit. Visible superseded segments serve until commit
+  // retires them with a fresh dropped_at. Abort keeps the visible baseline.
+  int64 pending_frozen_refresh_job_id = 46;
 }
 
 // Completed index inventory. File ownership remains in the pinned manifest.
@@ -2017,28 +2021,16 @@ message ExternalCollectionRefreshJob {
   int64 end_time = 9;            // Job end timestamp (Unix ms, 0 if not completed)
   int64 progress = 10;           // Aggregated progress percentage (0-100)
   repeated int64 task_ids = 11;  // Task IDs belonging to this job
-  // Timestamp (Unix ms) at which the job entered the index wait, written in the
-  // same transition that applies its segment results - ordered after the
-  // segment write under the job lock, not atomic with it. Only written when
-  // dataCoord.externalCollection.refreshWaitForIndex is on.
-  //
-  // It is both the sub-state marker ("applied, now waiting for indexes") and
-  // the apply-once guard: a job carrying it has already committed its segments
-  // and must not apply again. The converse does not hold - a crash between the
-  // two writes leaves committed segments with no marker, and the apply is
-  // replay-safe for exactly that reason. 0 when unset.
-  //
-  // Callers of DescribeRefresh / ListRefreshJobs can read it directly, and it
-  // is the field that resolves the one ambiguity this feature introduces: a
-  // FAILED job with a non-zero value did apply its data - the refreshed
-  // segments are the collection's contents and are being served, and only the
-  // index wait ran out of budget. New jobs additionally expose segments_applied.
+  // Index wait start (Unix ms), zero before entry. With frozen_refresh_phase
+  // set, a failed job cleaned up its candidates and kept the previous serving
+  // generation. Legacy direct-apply jobs serve the applied data even on timeout.
   int64 index_wait_started_time = 13;
   // Target-vchannel WAL fences of this refresh. Empty for legacy control-only jobs.
   map<string, uint64> transform_start_after_timeticks = 14;
   // Persisted after applying segment results, before schema/DataView publication.
   // Applying is replay-safe across a crash between the segment and job writes.
   bool segments_applied = 15;
+  FrozenRefreshPhase frozen_refresh_phase = 16;
 }
 
 // ExternalCollectionRefreshTask - Task level abstraction for scheduler and worker execution
@@ -2573,4 +2565,12 @@ message SnapshotExportCopyResponse {
   repeated int64 resolved_build_ids = 8;
   // BuildIDs excluded from exported segment artifacts (e.g. retired JSON flat indexes).
   repeated int64 retired_build_ids = 9;
+}
+
+enum FrozenRefreshPhase {
+  FrozenRefreshPhaseNone = 0;
+  FrozenRefreshPhasePreparing = 1;
+  FrozenRefreshPhaseWaiting = 2;
+  FrozenRefreshPhaseCommitting = 3;
+  FrozenRefreshPhaseAborting = 4;
 }

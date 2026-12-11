@@ -947,6 +947,12 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 		return err
 	}
 
+	if err := retry.Do(s.ctx, func() error {
+		return externalrefresh.ReconcileFrozenRefreshJobs(s.ctx, recoveredMeta, recoveredDomainMetas.externalCollectionRefreshMeta)
+	}, retry.Attempts(connMetaMaxRetryTime)); err != nil {
+		return err
+	}
+
 	collections := recoveredMeta.GetCollections()
 	collectionIDs := lo.Map(collections, func(c *meta.CollectionInfo, _ int) int64 { return c.ID })
 	collectionVChannels := lo.SliceToMap(collections, func(c *meta.CollectionInfo) (int64, []string) {
@@ -1115,7 +1121,8 @@ func (s *Server) initExternalCollectionInspector(storageCli storage.ChunkManager
 				return false
 			}
 			active := s.externalCollectionRefreshMeta.GetActiveJobByCollectionID(collectionID)
-			if active == nil || (!active.GetSegmentsApplied() && active.GetIndexWaitStartedTime() == 0) {
+			legacyWait := active.GetFrozenRefreshPhase() == datapb.FrozenRefreshPhase_FrozenRefreshPhaseNone && (active.GetSegmentsApplied() || active.GetIndexWaitStartedTime() != 0)
+			if active == nil || (active.GetFrozenRefreshPhase() != datapb.FrozenRefreshPhase_FrozenRefreshPhaseWaiting && !legacyWait) {
 				return false
 			}
 			return schema.GetExternalSource() == active.GetExternalSource() &&
@@ -1126,6 +1133,8 @@ func (s *Server) initExternalCollectionInspector(storageCli storage.ChunkManager
 				s.externalCollectionRefreshMeta.GetActiveJobByCollectionID(collectionID) != nil
 		}
 		s.meta.ValidateNoRawDataSegmentsReady = s.ValidateNoRawDataSegmentsReady
+		s.meta.ValidateNoRawDataRefreshReady = s.ValidateNoRawDataRefreshReady
+		s.meta.RecomputeFrozenDataView = s.recomputeFrozenDataView
 		s.meta.NotifyFrozenStatsBuild = func(collectionID int64) {
 			meta.NotifyCollectionStatsBuild(s.notifyStatsChan, collectionID)
 		}
