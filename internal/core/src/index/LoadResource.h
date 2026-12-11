@@ -33,7 +33,7 @@
 namespace milvus::storage {
 class V1RemoteSource;
 struct EntryMeta;
-}
+}  // namespace milvus::storage
 
 namespace milvus::index {
 
