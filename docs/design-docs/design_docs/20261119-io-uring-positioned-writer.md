@@ -44,8 +44,8 @@ LOW fdatasync priority remain unchanged.
 
 Linux declares and links liburing 2.15 directly, independently of Folly's
 io_uring build option. Non-Linux builds use pool. ENOSYS, EPERM, EACCES and
-EOPNOTSUPP at ring initialization fall back to pool; allocation/resource errors
-propagate instead. After initialization, short submissions and EINTR are handled
+EOPNOTSUPP from ring setup or eventfd registration fall back to pool.
+Allocation and other resource errors propagate. After initialization, short submissions and EINTR are handled
 without duplicating accepted SQEs. A submission failure stops the backend,
 drains accepted requests, destroys the ring, and fails unaccepted work. Future
 requests report the terminal error; they are never replayed through pool.
@@ -117,7 +117,9 @@ same serializer still writes directly to memory targets. This preserves the
 existing bitmap, header, payload and padding layout without a second encoder.
 Temporary headers are copied into a coalesced metadata arena. Stable Arrow and
 prepared-writer data is borrowed while retaining its owner. Zero-fill and Arrow
-boolean expansion are deferred until block assembly.
+boolean expansion are deferred until block assembly. Legacy ARRAY payloads use
+one plan entry per field. The plan locates the first row of each block using the
+existing offset table and reads the prepared rows directly into staging buffers.
 
 `release()` is the synchronous wait boundary. The plan fills at most two aligned
 1 MiB staging buffers and invokes `PositionedFileWriter::WriteAtAsync` for an

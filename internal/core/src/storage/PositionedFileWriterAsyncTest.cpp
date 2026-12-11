@@ -64,8 +64,10 @@ class PositionedFileWriterTestAccessor {
 class AsyncFileIOTestAccessor {
  public:
     static std::unique_ptr<AsyncFileIO>
-    NativeBackend(int (*submit)(io_uring*) = nullptr) {
-        return std::unique_ptr<AsyncFileIO>(new AsyncFileIO(true, submit));
+    NativeBackend(int (*submit)(io_uring*) = nullptr,
+                  int (*register_eventfd)(io_uring*, int) = nullptr) {
+        return std::unique_ptr<AsyncFileIO>(
+            new AsyncFileIO(true, submit, register_eventfd));
     }
 
     static std::unique_ptr<AsyncFileIO>
@@ -344,6 +346,32 @@ HoldNativeSubmit(io_uring* ring) {
     return result;
 }
 }  // namespace
+
+TEST_F(PositionedFileWriterAsyncTest, EventfdRegistrationDenialUsesPool) {
+    if (!AsyncFileIO::GetInstance(AsyncFileIO::Backend::IoUring).UsingIoUring())
+        GTEST_SKIP() << "io_uring unavailable";
+
+    auto fallback = AsyncFileIOTestAccessor::NativeBackend(
+        nullptr, [](io_uring*, int) { return -EPERM; });
+    ASSERT_FALSE(fallback->UsingIoUring());
+    const int fd = open(Path().c_str(), O_CREAT | O_RDWR | O_TRUNC, 0600);
+    ASSERT_GE(fd, 0);
+    SCOPE_EXIT {
+        close(fd);
+    };
+    const char value = 'x';
+    EXPECT_EQ(
+        blockingWait(fallback->Write(fd, &value, 1, 0, io::Priority::LOW, {})),
+        1);
+    EXPECT_EQ(Read(), "x");
+
+    ExpectCode(
+        [] {
+            AsyncFileIOTestAccessor::NativeBackend(
+                nullptr, [](io_uring*, int) { return -ENOMEM; });
+        },
+        ErrorCode::MemAllocateFailed);
+}
 
 TEST_F(PositionedFileWriterAsyncTest, NativeExecutorSupportsReadAndSync) {
     IoUringExecutor executor;

@@ -62,11 +62,13 @@ AsyncFileIO::GetInstance(Backend backend) {
     return pool;
 }
 
-AsyncFileIO::AsyncFileIO(bool enable_io_uring, int (*submit)(io_uring*)) {
+AsyncFileIO::AsyncFileIO(bool enable_io_uring,
+                         int (*submit)(io_uring*),
+                         int (*register_eventfd)(io_uring*, int)) {
 #ifdef __linux__
     if (enable_io_uring) {
         auto ring = std::make_unique<IoUringExecutor>(submit);
-        const int result = ring->Init();
+        const int result = ring->Init(register_eventfd);
         if (result == -ENOSYS || result == -EPERM || result == -EACCES ||
             result == -EOPNOTSUPP) {
             LOG_WARN(
@@ -85,6 +87,7 @@ AsyncFileIO::AsyncFileIO(bool enable_io_uring, int (*submit)(io_uring*)) {
 #else
     (void)enable_io_uring;
     (void)submit;
+    (void)register_eventfd;
 #endif
 }
 
