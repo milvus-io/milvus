@@ -8660,3 +8660,34 @@ func TestNoRawDataFreezePropertyAndGuards(t *testing.T) {
 	require.NoError(t, common.ValidateNoRawDataFieldMutation(unfrozenProps, "caption"))
 	require.ErrorIs(t, common.ValidateNoRawDataFieldMutation(frozenProps, "caption"), merr.ErrParameterInvalid)
 }
+
+func TestValidateNoRawDataRefresh(t *testing.T) {
+	require.NoError(t, ValidateNoRawDataRefresh(&schemapb.CollectionSchema{}, "", ""))
+	const source = "s3://host/bucket/data"
+	const parquet = `{"format":"parquet"}`
+	schema := &schemapb.CollectionSchema{ExternalSource: source, ExternalSpec: parquet, Properties: []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"}}}
+	require.NoError(t, ValidateNoRawDataRefresh(schema, "", ""))
+	schema.Properties = append(schema.Properties, &commonpb.KeyValuePair{Key: common.ExternalCollectionNoRawDataFrozenKey, Value: "true"})
+	for _, tc := range []struct {
+		name, src, spec string
+		valid           bool
+	}{
+		{"explicit parquet", "s3://host/bucket/new", parquet, true},
+		{"fallback both", "", "", true},
+		{"fallback source", "", parquet, true},
+		{"fallback spec", "s3://host/bucket/new", "", true},
+		{"different format", source, `{"format":"milvus-table"}`, false},
+		{"invalid override source", "s3://host/bucket/new?x=1", parquet, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateNoRawDataRefresh(schema, tc.src, tc.spec)
+			if tc.valid {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			}
+		})
+	}
+	emptySchema := &schemapb.CollectionSchema{Properties: schema.Properties}
+	require.ErrorIs(t, ValidateNoRawDataRefresh(emptySchema, "", ""), merr.ErrParameterInvalid)
+}

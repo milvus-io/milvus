@@ -7547,7 +7547,7 @@ func (node *Proxy) RefreshExternalCollection(ctx context.Context, req *milvuspb.
 			Status: merr.Status(merr.WrapErrParameterInvalidMsg("collection %s is not an external collection", req.GetCollectionName())),
 		}, nil
 	}
-	if err := typeutil.ValidateNoRawDataNotFrozen(collectionInfo.Schema.CollectionSchema, "refresh external collection"); err != nil {
+	if err := typeutil.ValidateNoRawDataRefresh(collectionInfo.Schema.CollectionSchema, req.GetExternalSource(), req.GetExternalSpec()); err != nil {
 		return &milvuspb.RefreshExternalCollectionResponse{
 			Status: merr.Status(err),
 		}, nil
@@ -7582,8 +7582,9 @@ func (node *Proxy) RefreshExternalCollection(ctx context.Context, req *milvuspb.
 		ExternalSpec:   req.GetExternalSpec(),
 	})
 	if err = merr.CheckRPCCall(resp, err); err != nil {
-		mlog.Warn(context.TODO(), "failed to refresh external collection", mlog.Err(err))
+		mlog.Warn(ctx, "failed to refresh external collection", mlog.Err(err))
 		return &milvuspb.RefreshExternalCollectionResponse{
+			JobId:  resp.GetJobId(),
 			Status: merr.Status(err),
 		}, nil
 	}

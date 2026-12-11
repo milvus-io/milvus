@@ -87,12 +87,15 @@ func (c *Core) broadcastAlterCollectionForAlterCollection(ctx context.Context, r
 	if err != nil {
 		return err
 	}
-	freezeTransition, idempotentFrozenNoOp, err := common.ParseNoRawDataFreezeAlter(coll.Properties, req.GetProperties(), req.GetDeleteKeys())
-	if err != nil {
-		return err
-	}
-	if idempotentFrozenNoOp {
-		return errIgnoredAlterCollection
+	var freezeTransition, idempotentFrozenNoOp bool
+	if !isExternalSourceSpecOnlyAlter(req.GetProperties(), req.GetDeleteKeys()) {
+		freezeTransition, idempotentFrozenNoOp, err = common.ParseNoRawDataFreezeAlter(coll.Properties, req.GetProperties(), req.GetDeleteKeys())
+		if err != nil {
+			return err
+		}
+		if idempotentFrozenNoOp {
+			return errIgnoredAlterCollection
+		}
 	}
 	if freezeTransition {
 		if err := typeutil.ValidateNoRawDataCollectionSchema(coll.ToCollectionSchemaPB()); err != nil {
@@ -249,6 +252,19 @@ func (c *Core) broadcastAlterCollectionForAlterCollection(ctx context.Context, r
 		return err
 	}
 	return nil
+}
+
+func isExternalSourceSpecOnlyAlter(properties []*commonpb.KeyValuePair, deleteKeys []string) bool {
+	if len(deleteKeys) > 0 || len(properties) == 0 {
+		return false
+	}
+	for _, prop := range properties {
+		key := prop.GetKey()
+		if key != common.CollectionExternalSource && key != common.CollectionExternalSpec {
+			return false
+		}
+	}
+	return true
 }
 
 func validateReservedCollectionProperties(properties []*commonpb.KeyValuePair, deleteKeys []string) error {

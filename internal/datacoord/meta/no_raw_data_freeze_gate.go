@@ -19,7 +19,9 @@ package meta
 import (
 	"sync"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/lock"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // NoRawDataFreezeGate coordinates local task creation with the freeze WAL acknowledgement.
@@ -43,4 +45,15 @@ func (g *NoRawDataFreezeGate) AcquireFreezeFence(collectionID int64) (release fu
 	g.once.Do(g.init)
 	g.locks.Lock(collectionID)
 	return func() { g.locks.Unlock(collectionID) }
+}
+
+// IsFrozenCollectionBuildAllowed reports whether index and stats workers may
+// build artifacts for collectionID. Non-frozen collections are always allowed;
+// frozen collections are allowed only while an applied refresh job's updated
+// external source/spec is already visible in schema.
+func (m *Meta) IsFrozenCollectionBuildAllowed(collectionID int64, schema *schemapb.CollectionSchema) bool {
+	if !typeutil.IsExternalCollectionNoRawDataFrozen(schema) {
+		return true
+	}
+	return m != nil && m.FrozenRefreshBuildReady != nil && m.FrozenRefreshBuildReady(collectionID, schema)
 }
