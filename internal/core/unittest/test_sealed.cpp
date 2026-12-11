@@ -6877,7 +6877,7 @@ TEST(SealedSegmentCowState, ResolvesCompleteVortexGroupsPerSchemaSnapshot) {
     diff.column_groups_to_lazyload = {{2, {FieldId(102)}}};
     diff.column_groups_to_lazyreplace = {{3, {FieldId(103)}}};
     const auto physical =
-        sealed->TestPrepareColumnGroupLoads(load_info, diff, schema);
+        sealed->TestPrepareLoadActions(load_info, diff, schema);
     EXPECT_EQ(physical.column_group_formats, expected);
     EXPECT_TRUE(physical.column_groups_to_lazyload.empty());
     ASSERT_EQ(physical.column_groups_to_load.size(), 2);
@@ -6895,7 +6895,7 @@ TEST(SealedSegmentCowState, ResolvesCompleteVortexGroupsPerSchemaSnapshot) {
 
     diff.column_groups_to_replace = {{2, {FieldId(102)}}};
     const auto replacement =
-        sealed->TestPrepareColumnGroupLoads(load_info, diff, schema);
+        sealed->TestPrepareLoadActions(load_info, diff, schema);
     ASSERT_EQ(replacement.column_groups_to_replace.size(), 1);
     EXPECT_EQ(replacement.column_groups_to_replace[0],
               physical.column_groups_to_load[1]);
@@ -6905,7 +6905,7 @@ TEST(SealedSegmentCowState, ResolvesCompleteVortexGroupsPerSchemaSnapshot) {
 
     diff.deferred_column_groups.insert(diff.column_groups_to_load[0]);
     const auto deferred =
-        sealed->TestPrepareColumnGroupLoads(load_info, diff, schema);
+        sealed->TestPrepareLoadActions(load_info, diff, schema);
     EXPECT_EQ(deferred.column_group_formats[2], Format::Default);
     EXPECT_EQ(deferred.column_groups_to_load, diff.column_groups_to_load);
     EXPECT_EQ(deferred.column_groups_to_lazyload,
@@ -6917,13 +6917,26 @@ TEST(SealedSegmentCowState, ResolvesCompleteVortexGroupsPerSchemaSnapshot) {
     LoadDiff scoped_diff;
     scoped_diff.column_groups_to_load = {{2, {FieldId(101)}}};
     const auto scoped =
-        sealed->TestPrepareColumnGroupLoads(scoped_info, scoped_diff, schema);
+        sealed->TestPrepareLoadActions(scoped_info, scoped_diff, schema);
     EXPECT_EQ(scoped.schema_fields_to_drop,
               (std::vector<FieldId>{FieldId(102)}));
     EXPECT_EQ(scoped.loaded_column_fields,
               (std::unordered_set<FieldId>{FieldId(101)}));
     EXPECT_EQ(scoped.column_groups_to_load[0].second,
               (std::vector<FieldId>{FieldId(101), FieldId(102)}));
+
+    auto& mmap_config = storage::MmapManager::GetInstance().GetMmapConfig();
+    const auto old_growing_mmap = mmap_config.growing_enable_mmap;
+    auto restore_mmap = folly::makeGuard(
+        [&] { mmap_config.growing_enable_mmap = old_growing_mmap; });
+    mmap_config.growing_enable_mmap = true;
+    LoadDiff interim_diff;
+    interim_diff.interim_indexes_to_build = {{FieldId(101)}};
+    const auto disabled =
+        sealed->TestPrepareLoadActions(load_info, interim_diff, schema);
+    EXPECT_TRUE(disabled.interim_indexes_to_build.empty());
+    mmap_config.growing_enable_mmap = false;
+    EXPECT_TRUE(disabled.interim_indexes_to_build.empty());
 
     // A Raw alias excludes its entire group, including a Vortex-only projection.
     schema_proto.mutable_fields(2)->mutable_type_params(0)->set_value(

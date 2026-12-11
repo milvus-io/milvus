@@ -1555,11 +1555,15 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
               PublishedSegmentState* staged_state = nullptr,
               StagedStateCommitter* committer = nullptr);
 
+    // Resolve the segment-local policy before payload execution.
+    bool
+    ShouldBuildInterimIndexes() const;
+
     // Only legacy direct/test entry points need a snapshot-based plan.
-    static std::vector<std::vector<FieldId>>
+    std::vector<std::vector<FieldId>>
     PlanDirectInterimIndexes(const PublishedSegmentState& current,
                              const SealedFieldLayoutPtr& layout,
-                             const std::unordered_set<FieldId>& fields);
+                             const std::unordered_set<FieldId>& fields) const;
 
     // Builds serially within each planned group after field loading and retirement.
     void
@@ -2327,9 +2331,9 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                   milvus::monitor::SegmentLoadTiming* timing = nullptr);
 
     void
-    PrepareColumnGroupLoads(const SegmentLoadInfo& info,
-                            LoadDiff& diff,
-                            const SealedFieldLayoutPtr& fields) const;
+    PrepareLoadActions(const SegmentLoadInfo& info,
+                       LoadDiff& diff,
+                       const SealedFieldLayoutPtr& fields) const;
 
     void
     Reopen(milvus::OpContext* op_ctx, SealedFieldLayoutPtr sch);
@@ -2714,11 +2718,11 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     }
 
     LoadDiff
-    TestPrepareColumnGroupLoads(const SegmentLoadInfo& info,
-                                LoadDiff& diff,
-                                const TestFieldLayout& fields) const {
+    TestPrepareLoadActions(const SegmentLoadInfo& info,
+                           LoadDiff& diff,
+                           const TestFieldLayout& fields) const {
         auto prepared = diff;
-        PrepareColumnGroupLoads(info, prepared, fields);
+        PrepareLoadActions(info, prepared, fields);
         return prepared;
     }
 

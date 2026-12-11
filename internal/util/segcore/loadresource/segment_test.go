@@ -1081,3 +1081,9 @@ func TestPreparedResourcesDoNotRepeatJSONStats(t *testing.T) {
 		require.Equal(t, expected, PreparedLoadingResource(schema, info, expected, options))
 	}
 }
+
+func TestPreparedInterimUsesCapturedNativeDecision(t *testing.T) {
+	options := SegmentLoadingEstimateOptions{EnableInterimSegmentIndex: false, GrowingMmapEnabled: true, TempSegmentIndexFactor: 2}
+	usage := PreparedNativeLoadingResource(SegmentResourceUsage{}, SegmentResourceUsage{}, 0, 40, 0, 0, options)
+	require.EqualValues(t, 80, usage.MemoryBytes)
+}

@@ -8010,12 +8010,23 @@ ChunkedSegmentSealedImpl::CanUseLazyManifestColumnGroup(
         });
 }
 
+bool
+ChunkedSegmentSealedImpl::ShouldBuildInterimIndexes() const {
+    return segcore_config_.get_enable_interim_segment_index() &&
+           !storage::MmapManager::GetInstance()
+                .GetMmapConfig()
+                .GetEnableGrowingMmap();
+}
+
 // Direct loads previously built each field inline, so keep one serial group.
 std::vector<std::vector<FieldId>>
 ChunkedSegmentSealedImpl::PlanDirectInterimIndexes(
     const PublishedSegmentState& current,
     const SealedFieldLayoutPtr& layout,
-    const std::unordered_set<FieldId>& fields) {
+    const std::unordered_set<FieldId>& fields) const {
+    if (!ShouldBuildInterimIndexes()) {
+        return {};
+    }
     std::vector<std::vector<FieldId>> planned(1);
     auto& selected = planned.front();
     selected.reserve(fields.size());
@@ -8134,18 +8145,8 @@ ChunkedSegmentSealedImpl::generate_interim_index(
     bool is_sparse =
         field_meta.get_data_type() == DataType::VECTOR_SPARSE_U32_F32;
 
-    // TODO(plan): Snapshot interim enablement and mmap policy in Prepare; define config-change semantics.
-    bool enable_growing_mmap = storage::MmapManager::GetInstance()
-                                   .GetMmapConfig()
-                                   .GetEnableGrowingMmap();
-
-    auto enable_binlog_index = [&]() {
-        return segcore_config_.get_enable_interim_segment_index() &&
-               !enable_growing_mmap;
-    };
     // TODO(plan): Use trustworthy planned row counts to decide the initial build threshold.
-    if (!enable_binlog_index() ||
-        num_rows < VecIndexConfig::GetMinBuildRows(segcore_config_)) {
+    if (num_rows < VecIndexConfig::GetMinBuildRows(segcore_config_)) {
         return false;
     }
     try {
@@ -8183,110 +8184,102 @@ ChunkedSegmentSealedImpl::generate_interim_index(
         build_config[knowhere::meta::NUM_BUILD_THREAD] = std::to_string(1);
         auto index_metric = field_binlog_config->GetMetricType();
 
-        // TODO(plan): Remove this live-config recheck once the plan owns interim policy snapshots.
-        if (enable_binlog_index()) {
-            const auto index_version =
-                segcore_config_.get_interim_index_version();
-            auto translator =
-                std::make_unique<milvus::segcore::InterimSealedIndexTranslator>(
-                    vec_data,
-                    id_,
-                    field_id.get(),
-                    interim_index_type,
-                    index_metric,
-                    index_version,
-                    build_config,
-                    dim,
-                    is_sparse,
-                    field_meta.get_data_type());
-            index::IndexFamily family{index::families::kVectorMem};
-            const auto value_type = field_meta.get_data_type();
-            const index::ReaderCaps caps{};
-            auto engine_slot = milvus::cachinglayer::Manager::GetInstance()
-                                   .CreateCacheSlot<index::KnowhereEngine>(
-                                       std::move(translator));
-            auto interim_index =
-                std::make_shared<index::VectorIndex>(std::move(engine_slot),
-                                                     value_type,
-                                                     interim_index_type,
-                                                     index_metric);
-            bool has_raw_data = false;
-            if (is_sparse ||
-                field_meta.get_data_type() == DataType::VECTOR_FLOAT) {
-                has_raw_data = knowhere::IndexStaticFaced<float>::HasRawData(
-                    interim_index_type, index_version, build_config);
-            } else if (field_meta.get_data_type() == DataType::VECTOR_FLOAT16) {
-                has_raw_data = knowhere::IndexStaticFaced<float16>::HasRawData(
-                    interim_index_type, index_version, build_config);
-            } else if (field_meta.get_data_type() ==
-                       DataType::VECTOR_BFLOAT16) {
-                has_raw_data = knowhere::IndexStaticFaced<bfloat16>::HasRawData(
-                    interim_index_type, index_version, build_config);
-            }
+        const auto index_version = segcore_config_.get_interim_index_version();
+        auto translator =
+            std::make_unique<milvus::segcore::InterimSealedIndexTranslator>(
+                vec_data,
+                id_,
+                field_id.get(),
+                interim_index_type,
+                index_metric,
+                index_version,
+                build_config,
+                dim,
+                is_sparse,
+                field_meta.get_data_type());
+        index::IndexFamily family{index::families::kVectorMem};
+        const auto value_type = field_meta.get_data_type();
+        const index::ReaderCaps caps{};
+        auto engine_slot =
+            milvus::cachinglayer::Manager::GetInstance()
+                .CreateCacheSlot<index::KnowhereEngine>(std::move(translator));
+        auto interim_index =
+            std::make_shared<index::VectorIndex>(std::move(engine_slot),
+                                                 value_type,
+                                                 interim_index_type,
+                                                 index_metric);
+        bool has_raw_data = false;
+        if (is_sparse || field_meta.get_data_type() == DataType::VECTOR_FLOAT) {
+            has_raw_data = knowhere::IndexStaticFaced<float>::HasRawData(
+                interim_index_type, index_version, build_config);
+        } else if (field_meta.get_data_type() == DataType::VECTOR_FLOAT16) {
+            has_raw_data = knowhere::IndexStaticFaced<float16>::HasRawData(
+                interim_index_type, index_version, build_config);
+        } else if (field_meta.get_data_type() == DataType::VECTOR_BFLOAT16) {
+            has_raw_data = knowhere::IndexStaticFaced<bfloat16>::HasRawData(
+                interim_index_type, index_version, build_config);
+        }
 
-            if (committer != nullptr) {
-                committer->Commit(
-                    [&,
-                     interim_index = std::move(interim_index),
-                     field_binlog_config = std::move(field_binlog_config),
-                     family = std::move(family),
-                     value_type,
-                     caps,
-                     has_raw_data](
-                        RuntimeResourceState& runtime,
-                        PublishedSegmentState& staged_state) mutable {
-                        IndexCapabilityEntry meta{
-                            AllocateLocalIndexKey(runtime, field_id)};
-                        meta.family = std::move(family);
-                        meta.value_type = value_type;
-                        meta.caps = caps;
-                        committer->StageInterimVectorIndexMutationLocked(
-                            std::make_shared<IndexInventory::Entry>(
-                                std::move(meta), std::move(interim_index)),
-                            std::move(field_binlog_config));
-                        clear_bit_if_present(
-                            staged_state.published_index_ready_bitset,
-                            field_id);
-                        set_bit(
-                            staged_state.published_binlog_index_ready_bitset,
+        if (committer != nullptr) {
+            committer->Commit(
+                [&,
+                 interim_index = std::move(interim_index),
+                 field_binlog_config = std::move(field_binlog_config),
+                 family = std::move(family),
+                 value_type,
+                 caps,
+                 has_raw_data](RuntimeResourceState& runtime,
+                               PublishedSegmentState& staged_state) mutable {
+                    IndexCapabilityEntry meta{
+                        AllocateLocalIndexKey(runtime, field_id)};
+                    meta.family = std::move(family);
+                    meta.value_type = value_type;
+                    meta.caps = caps;
+                    committer->StageInterimVectorIndexMutationLocked(
+                        std::make_shared<IndexInventory::Entry>(
+                            std::move(meta), std::move(interim_index)),
+                        std::move(field_binlog_config));
+                    clear_bit_if_present(
+                        staged_state.published_index_ready_bitset, field_id);
+                    set_bit(staged_state.published_binlog_index_ready_bitset,
                             field_id,
                             true);
-                        SetPublishedIndexRawDataInState(
-                            staged_state, field_id, has_raw_data);
-                    });
-            } else {
-                auto next_runtime = CloneMutableRuntimeResourceState();
-                auto retired = erase_index_entries(
-                    next_runtime->indexes, field_id, is_vector_registration);
-                IndexCapabilityEntry meta{
-                    AllocateLocalIndexKey(*next_runtime, field_id)};
-                meta.family = std::move(family);
-                meta.value_type = value_type;
-                meta.caps = caps;
-                if (auto replaced = next_runtime->indexes.Register(
-                        std::make_shared<IndexInventory::Entry>(
-                            std::move(meta), std::move(interim_index)));
-                    replaced != nullptr) {
-                    retired.push_back(std::move(replaced));
-                }
-                next_runtime->vec_binlog_config[field_id] =
-                    std::shared_ptr<const VecIndexConfig>(
-                        std::move(field_binlog_config));
-                PublishBinlogIndexReadyLocked(
-                    field_id,
-                    has_raw_data,
-                    ToConstRuntimeState(std::move(next_runtime)));
-                for (const auto& slot : retired) {
-                    cancel_warmup(slot);
-                }
+                    SetPublishedIndexRawDataInState(
+                        staged_state, field_id, has_raw_data);
+                });
+        } else {
+            auto next_runtime = CloneMutableRuntimeResourceState();
+            auto retired = erase_index_entries(
+                next_runtime->indexes, field_id, is_vector_registration);
+            IndexCapabilityEntry meta{
+                AllocateLocalIndexKey(*next_runtime, field_id)};
+            meta.family = std::move(family);
+            meta.value_type = value_type;
+            meta.caps = caps;
+            if (auto replaced = next_runtime->indexes.Register(
+                    std::make_shared<IndexInventory::Entry>(
+                        std::move(meta), std::move(interim_index)));
+                replaced != nullptr) {
+                retired.push_back(std::move(replaced));
             }
-
-            LOG_INFO(
-                "replace binlog with intermin index in segment {}, "
-                "field {}.",
-                this->get_segment_id(),
-                field_id.get());
+            next_runtime->vec_binlog_config[field_id] =
+                std::shared_ptr<const VecIndexConfig>(
+                    std::move(field_binlog_config));
+            PublishBinlogIndexReadyLocked(
+                field_id,
+                has_raw_data,
+                ToConstRuntimeState(std::move(next_runtime)));
+            for (const auto& slot : retired) {
+                cancel_warmup(slot);
+            }
         }
+
+        LOG_INFO(
+            "replace binlog with intermin index in segment {}, "
+            "field {}.",
+            this->get_segment_id(),
+            field_id.get());
+
         return true;
     } catch (std::exception& e) {
         LOG_WARN("fail to generate intermin index, because {}", e.what());
@@ -8693,10 +8686,13 @@ ChunkedSegmentSealedImpl::BuildStructElementOffsets(
 }
 
 void
-ChunkedSegmentSealedImpl::PrepareColumnGroupLoads(
+ChunkedSegmentSealedImpl::PrepareLoadActions(
     const SegmentLoadInfo& segment_load_info,
     LoadDiff& diff,
     const SealedFieldLayoutPtr& schema_snapshot) const {
+    if (!ShouldBuildInterimIndexes()) {
+        diff.interim_indexes_to_build.clear();
+    }
     if (diff.load_external_manifest ||
         (diff.column_groups_to_load.empty() &&
          diff.column_groups_to_lazyload.empty() &&
@@ -9278,7 +9274,7 @@ ChunkedSegmentSealedImpl::ReopenSchemaLocked(milvus::OpContext* op_ctx,
     staged->commit_ts = current->commit_ts;
     NormalizePublishedState(*staged);
     StagedStateCommitter committer(*this, next_runtime.get(), staged.get());
-    PrepareColumnGroupLoads(new_local, diff, sch);
+    PrepareLoadActions(new_local, diff, sch);
     StageLoadDiff(op_ctx, new_local, diff, sch, committer);
     FinalizeLoadDiff(op_ctx, new_local, diff, sch, committer);
     new_local.CompactRuntimeInfoForManifest();
@@ -9375,7 +9371,7 @@ ChunkedSegmentSealedImpl::Reopen(
     staged->commit_ts = current->commit_ts;
     NormalizePublishedState(*staged);
     StagedStateCommitter committer(*this, next_runtime.get(), staged.get());
-    PrepareColumnGroupLoads(new_local, diff, target_schema);
+    PrepareLoadActions(new_local, diff, target_schema);
     StageLoadDiff(op_ctx, new_local, diff, target_schema, committer);
     FinalizeLoadDiff(op_ctx, new_local, diff, target_schema, committer);
     new_local.CompactRuntimeInfoForManifest();
@@ -9492,7 +9488,7 @@ ChunkedSegmentSealedImpl::PrepareLoadPlan(
         prepare_groups(diff.column_groups_to_lazyload, false);
         prepare_groups(diff.column_groups_to_lazyreplace, false);
     }
-    PrepareColumnGroupLoads(next, diff, layout);
+    PrepareLoadActions(next, diff, layout);
     CheckCancellation(op_ctx, id_, "PrepareLoadPlan");
     return std::make_unique<PreparedLoadPlan>(
         PreparedLoadPlan{this,
@@ -11001,7 +10997,7 @@ ChunkedSegmentSealedImpl::Load(milvus::tracer::TraceContext& trace_ctx,
     auto diff = mutable_copy.GetLoadDiff(fields, snapshot);
     LOG_DEBUG("Load segment {} with diff {}", id_, diff.ToString());
 
-    PrepareColumnGroupLoads(mutable_copy, diff, fields);
+    PrepareLoadActions(mutable_copy, diff, fields);
     ApplyLoadDiff(op_ctx, mutable_copy, diff, fields, &timing);
 
     LOG_DEBUG("Successfully loaded segment {} with {} rows", id_, num_rows);
