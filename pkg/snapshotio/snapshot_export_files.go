@@ -27,6 +27,13 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
+type exportFileInventory struct {
+	Refs             []SnapshotFileRef
+	ResolvedBuildIDs []int64
+	RetiredBuildIDs  []int64
+	Manifests        map[int64]*format.NativeManifestFiles
+}
+
 // listSnapshotExportFiles inventories V3 data from the pinned manifest and
 // takes vector/scalar indexes exclusively from Avro, as Restore does.
 // For summary-mode snapshots (IndexFilesFromManifest), it reuses the single
@@ -34,17 +41,18 @@ import (
 // accounted for by these segments.
 func listSnapshotExportFiles(ctx context.Context, snapshot *snapshotData,
 	sourceRoot, targetRoot, sourceBucket string, permits chan struct{}, readManifest ManifestReader,
-) ([]SnapshotFileRef, []int64, []int64, error) {
+) (*exportFileInventory, error) {
 	if permits != nil && cap(permits) == 0 {
-		return nil, nil, nil, merr.WrapErrServiceInternalMsg("export manifest permits must be buffered")
+		return nil, merr.WrapErrServiceInternalMsg("export manifest permits must be buffered")
 	}
 	sourceIdentity, completeSourceURI, err := format.ParseSnapshotURIIdentity(snapshot.MetadataPath)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, err
 	}
 	collector := format.NewSnapshotFileRefCollector(false)
 	var resolvedBuildIDs []int64
 	var retiredBuildIDs []int64
+	var manifests map[int64]*format.NativeManifestFiles
 	var seenBuildIDs map[int64]struct{}
 	seenRetiredBuildIDs := make(map[int64]struct{})
 	if snapshot.IndexFilesFromManifest {
@@ -148,6 +156,12 @@ func listSnapshotExportFiles(ctx context.Context, snapshot *snapshotData,
 			if err := addExportManifestFiles(collector, segment, sourceRoot, targetRoot, segInventory); err != nil {
 				return merr.Wrapf(err, "inventory segment %d", segment.GetSegmentId())
 			}
+			if segInventory.Manifest != nil {
+				if manifests == nil {
+					manifests = make(map[int64]*format.NativeManifestFiles, len(snapshot.Segments))
+				}
+				manifests[segment.GetSegmentId()] = segInventory.Manifest
+			}
 		} else {
 			for _, ref := range segInventory.Files {
 				collector.Add(ref)
@@ -159,13 +173,18 @@ func listSnapshotExportFiles(ctx context.Context, snapshot *snapshotData,
 	}
 	for _, segment := range snapshot.Segments {
 		if err := inventory(segment); err != nil {
-			return nil, nil, nil, err
+			return nil, err
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, nil, nil, err
+		return nil, err
 	}
-	return collector.Refs(), resolvedBuildIDs, retiredBuildIDs, nil
+	return &exportFileInventory{
+		Refs:             collector.Refs(),
+		ResolvedBuildIDs: resolvedBuildIDs,
+		RetiredBuildIDs:  retiredBuildIDs,
+		Manifests:        manifests,
+	}, nil
 }
 
 func addExportManifestFiles(c *format.SnapshotFileRefCollector, segment *datapb.SegmentDescription,

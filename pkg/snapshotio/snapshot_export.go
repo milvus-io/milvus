@@ -40,6 +40,13 @@ type snapshotExportPlan struct {
 	StorageManifests []*datapb.StorageV2SegmentManifest
 }
 
+type exportSegmentPlan struct {
+	Items            []FileCopy
+	ResolvedBuildIDs []int64
+	RetiredBuildIDs  []int64
+	Manifests        map[int64]*format.NativeManifestFiles
+}
+
 func planSnapshotExportFiles(
 	ctx context.Context,
 	sourceIO *objectStoreIO,
@@ -48,40 +55,40 @@ func planSnapshotExportFiles(
 	targetPath string,
 	permits chan struct{},
 	readManifest ManifestReader,
-) ([]FileCopy, []int64, []int64, error) {
+) (*exportSegmentPlan, error) {
 	if snapshot == nil || snapshot.SnapshotInfo == nil {
-		return nil, nil, nil, merr.WrapErrServiceInternalMsg("snapshot cannot be nil")
+		return nil, merr.WrapErrServiceInternalMsg("snapshot cannot be nil")
 	}
 	if snapshot.Collection == nil {
-		return nil, nil, nil, merr.WrapErrDataIntegrityMsg("snapshot collection cannot be nil")
+		return nil, merr.WrapErrDataIntegrityMsg("snapshot collection cannot be nil")
 	}
 	for i, segment := range snapshot.Segments {
 		if segment == nil {
-			return nil, nil, nil, merr.WrapErrDataIntegrityMsg("snapshot segment at index %d cannot be nil", i)
+			return nil, merr.WrapErrDataIntegrityMsg("snapshot segment at index %d cannot be nil", i)
 		}
 	}
 	for i, index := range snapshot.Indexes {
 		if index == nil {
-			return nil, nil, nil, merr.WrapErrDataIntegrityMsg("snapshot index at index %d cannot be nil", i)
+			return nil, merr.WrapErrDataIntegrityMsg("snapshot index at index %d cannot be nil", i)
 		}
 	}
 	if sourceIO == nil {
-		return nil, nil, nil, merr.WrapErrServiceInternalMsg("source reader cannot be nil")
+		return nil, merr.WrapErrServiceInternalMsg("source reader cannot be nil")
 	}
 	if targetIO == nil {
-		return nil, nil, nil, merr.WrapErrServiceInternalMsg("target store cannot be nil")
+		return nil, merr.WrapErrServiceInternalMsg("target store cannot be nil")
 	}
 	// External collection manifests can reference lake fragments outside the
 	// snapshot file set, so they cannot yet form a self-contained export bundle.
 	if typeutil.IsExternalCollection(snapshot.Collection.GetSchema()) {
-		return nil, nil, nil, merr.WrapErrParameterInvalidMsg("exporting external collections is not supported")
+		return nil, merr.WrapErrParameterInvalidMsg("exporting external collections is not supported")
 	}
 	if err := format.ValidateSnapshotObjectPathForBucket("target_s3_path", targetPath, targetIO.bucket); err != nil {
-		return nil, nil, nil, err
+		return nil, err
 	}
 	targetRoot := strings.TrimSuffix(format.NormalizeSnapshotObjectPath(targetPath), "/")
 	if targetRoot == "" {
-		return nil, nil, nil, merr.WrapErrParameterMissingMsg("target_s3_path cannot be empty")
+		return nil, merr.WrapErrParameterMissingMsg("target_s3_path cannot be empty")
 	}
 
 	_, metadataObjectPath := format.GetSnapshotPaths(
@@ -91,22 +98,23 @@ func planSnapshotExportFiles(
 	)
 	_, err := format.SnapshotTargetObjectURI(targetPath, metadataObjectPath)
 	if err != nil {
-		return nil, nil, nil, merr.Wrap(err, "failed to build snapshot metadata URI")
+		return nil, merr.Wrap(err, "failed to build snapshot metadata URI")
 	}
 	sourceRoot, err := snapshotExportSourceRoot(snapshot, sourceIO.root)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, err
 	}
-	refs, resolvedBuildIDs, retiredBuildIDs, err := listSnapshotExportFiles(ctx, snapshot, sourceRoot, targetRoot, sourceIO.bucket, permits, readManifest)
+	inv, err := listSnapshotExportFiles(ctx, snapshot, sourceRoot, targetRoot, sourceIO.bucket, permits, readManifest)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, err
 	}
+	refs := inv.Refs
 	if len(snapshot.ManifestPaths) != len(snapshot.Segments) {
-		return nil, nil, nil, merr.WrapErrDataIntegrityMsg("snapshot manifest count does not match segment count")
+		return nil, merr.WrapErrDataIntegrityMsg("snapshot manifest count does not match segment count")
 	}
 	sourceIdentity, completeSourceURI, err := format.ParseSnapshotURIIdentity(snapshot.MetadataPath)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, err
 	}
 	sameBucket := strings.TrimSpace(sourceIO.bucket) == strings.TrimSpace(targetIO.bucket)
 	items := make([]FileCopy, 0, len(refs)+len(snapshot.ManifestPaths))
@@ -120,18 +128,18 @@ func planSnapshotExportFiles(
 	}
 	if sameBucket {
 		if err := rejectExportObjectOverlap(snapshot, refs, sourceRoot, targetRoot, metadataObjectPath); err != nil {
-			return nil, nil, nil, err
+			return nil, err
 		}
 	}
 	manifestDir, _ := format.GetSnapshotPaths(targetRoot, snapshot.SnapshotInfo.GetCollectionId(), snapshot.SnapshotInfo.GetId())
 	for i, src := range snapshot.ManifestPaths {
 		if completeSourceURI {
 			if err := format.ValidateSnapshotURIIdentity(sourceIdentity, src); err != nil {
-				return nil, nil, nil, err
+				return nil, err
 			}
 		}
 		if err := format.ValidateSnapshotObjectPathForBucket("snapshot manifest", src, sourceIO.bucket); err != nil {
-			return nil, nil, nil, err
+			return nil, err
 		}
 		dst := format.GetSegmentManifestPath(manifestDir, snapshot.Segments[i].GetSegmentId())
 		items = append(items, FileCopy{SourcePath: format.NormalizeSnapshotObjectPath(src), DestinationPath: dst, IsMetadata: true})
@@ -146,9 +154,14 @@ func planSnapshotExportFiles(
 		return file, nil
 	})
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, err
 	}
-	return items, resolvedBuildIDs, retiredBuildIDs, nil
+	return &exportSegmentPlan{
+		Items:            items,
+		ResolvedBuildIDs: inv.ResolvedBuildIDs,
+		RetiredBuildIDs:  inv.RetiredBuildIDs,
+		Manifests:        inv.Manifests,
+	}, nil
 }
 
 // copySnapshotExportSegment consumes one visitor segment and its validated plan.
@@ -158,6 +171,7 @@ func copySnapshotExportSegment(
 	sourceBucket string,
 	items []FileCopy,
 	snapshot *snapshotData,
+	nativeManifest *format.NativeManifestFiles,
 	sourceRoot string,
 	targetRoot string,
 	targetIO *objectStoreIO,
@@ -196,13 +210,14 @@ func copySnapshotExportSegment(
 		if snapshot.Collection != nil {
 			schema = snapshot.Collection.GetSchema()
 		}
-		derived, _ := format.DeriveSegmentStatsFromBinlogs(
+		derived, _ := format.DeriveSegmentStatsFromBinlogsWithManifest(
 			segment.GetBinlogs(),
 			segment.GetStatslogs(),
 			segment.GetBm25Statslogs(),
 			segment.GetDeltalogs(),
 			schema,
 			segment.GetNumOfRows(),
+			format.NativeManifestColumnGroupFields(nativeManifest),
 		)
 		if format.HasNonEmptySegmentStats(derived) {
 			segment = proto.Clone(segment).(*datapb.SegmentDescription)

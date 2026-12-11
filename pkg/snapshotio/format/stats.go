@@ -86,9 +86,79 @@ func fieldBinlogCoversAllRows(fb *datapb.FieldBinlog, numOfRows int64) bool {
 	return entries == numOfRows
 }
 
+// NativeManifestColumnGroupFields extracts materialized column-group field ID
+// lists from a decoded StorageV3 manifest for insert-binlog coverage validation.
+// A nil manifest or one with no column files/groups returns nil. A materialized
+// column group without parsed numeric field IDs (or column files without group
+// metadata) yields an empty entry so protobuf binlogs are not treated as complete.
+func NativeManifestColumnGroupFields(manifest *NativeManifestFiles) [][]int64 {
+	if manifest == nil {
+		return nil
+	}
+	var groups [][]int64
+	for _, cg := range manifest.ColumnGroups {
+		if len(cg.Files) == 0 {
+			continue
+		}
+		groups = append(groups, cg.FieldIDs)
+	}
+	if len(groups) == 0 && len(manifest.ColumnFiles) > 0 {
+		return [][]int64{nil}
+	}
+	return groups
+}
+
+func coveredFieldsIncludeManifestGroups(
+	coveredFields map[int64]struct{},
+	manifestColumnGroups [][]int64,
+	externalFields map[int64]struct{},
+) bool {
+	for _, groupFieldIDs := range manifestColumnGroups {
+		if len(groupFieldIDs) == 0 {
+			return false
+		}
+		hasUserField := false
+		for _, fID := range groupFieldIDs {
+			if fID < common.StartOfUserFieldID {
+				continue
+			}
+			hasUserField = true
+			if _, isExternal := externalFields[fID]; isExternal {
+				continue
+			}
+			if _, ok := coveredFields[fID]; !ok {
+				return false
+			}
+		}
+		if !hasUserField {
+			for _, fID := range groupFieldIDs {
+				if _, ok := coveredFields[fID]; !ok {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
 // ClassifyInsertBinlogCoverage checks row and non-nullable user-field coverage
 // of binlogs against schema and numOfRows.
 func ClassifyInsertBinlogCoverage(binlogs []*datapb.FieldBinlog, schema *schemapb.CollectionSchema, numOfRows int64) InsertBinlogCoverage {
+	return ClassifyInsertBinlogCoverageWithManifest(binlogs, schema, numOfRows, nil)
+}
+
+// ClassifyInsertBinlogCoverageWithManifest checks row and user-field coverage
+// of binlogs against schema, numOfRows, and any materialized column groups from
+// the pinned StorageV3 manifest (each entry holds one column group's field IDs).
+// A nullable field absent from the manifest remains optional, while any field
+// materialized in a manifest column group (for example via Spark backfill) must
+// be covered by binlogs before returning InsertBinlogCoverageComplete.
+func ClassifyInsertBinlogCoverageWithManifest(
+	binlogs []*datapb.FieldBinlog,
+	schema *schemapb.CollectionSchema,
+	numOfRows int64,
+	manifestColumnGroups [][]int64,
+) InsertBinlogCoverage {
 	if len(binlogs) == 0 || numOfRows <= 0 {
 		return InsertBinlogCoverageNone
 	}
@@ -116,11 +186,15 @@ func ClassifyInsertBinlogCoverage(binlogs []*datapb.FieldBinlog, schema *schemap
 	if schema == nil {
 		return InsertBinlogCoverageFullRows
 	}
+	externalFields := make(map[int64]struct{})
 	checkField := func(field *schemapb.FieldSchema) bool {
+		if field.GetExternalField() != "" {
+			externalFields[field.GetFieldID()] = struct{}{}
+			return true
+		}
 		if field.GetFieldID() < common.StartOfUserFieldID ||
 			field.GetNullable() ||
-			field.GetIsDynamic() ||
-			field.GetExternalField() != "" {
+			field.GetIsDynamic() {
 			return true
 		}
 		_, ok := coveredFields[field.GetFieldID()]
@@ -132,7 +206,13 @@ func ClassifyInsertBinlogCoverage(binlogs []*datapb.FieldBinlog, schema *schemap
 		}
 	}
 	for _, structField := range schema.GetStructArrayFields() {
-		if structField.GetNullable() || structField.GetExternalField() != "" {
+		if structField.GetExternalField() != "" {
+			for _, field := range structField.GetFields() {
+				externalFields[field.GetFieldID()] = struct{}{}
+			}
+			continue
+		}
+		if structField.GetNullable() {
 			continue
 		}
 		for _, field := range structField.GetFields() {
@@ -140,6 +220,9 @@ func ClassifyInsertBinlogCoverage(binlogs []*datapb.FieldBinlog, schema *schemap
 				return InsertBinlogCoverageFullRows
 			}
 		}
+	}
+	if !coveredFieldsIncludeManifestGroups(coveredFields, manifestColumnGroups, externalFields) {
+		return InsertBinlogCoverageFullRows
 	}
 	return InsertBinlogCoverageComplete
 }
@@ -157,7 +240,19 @@ func DeriveSegmentStatsFromBinlogs(
 	schema *schemapb.CollectionSchema,
 	numOfRows int64,
 ) (*datapb.Statistics, InsertBinlogCoverage) {
-	coverage := ClassifyInsertBinlogCoverage(binlogs, schema, numOfRows)
+	return DeriveSegmentStatsFromBinlogsWithManifest(binlogs, statslogs, bm25logs, deltalogs, schema, numOfRows, nil)
+}
+
+// DeriveSegmentStatsFromBinlogsWithManifest is like DeriveSegmentStatsFromBinlogs
+// but also checks materialized column groups from the pinned StorageV3 manifest
+// before treating protobuf insert binlogs as complete.
+func DeriveSegmentStatsFromBinlogsWithManifest(
+	binlogs, statslogs, bm25logs, deltalogs []*datapb.FieldBinlog,
+	schema *schemapb.CollectionSchema,
+	numOfRows int64,
+	manifestColumnGroups [][]int64,
+) (*datapb.Statistics, InsertBinlogCoverage) {
+	coverage := ClassifyInsertBinlogCoverageWithManifest(binlogs, schema, numOfRows, manifestColumnGroups)
 	var insertLogs []*datapb.FieldBinlog
 	if coverage >= InsertBinlogCoverageFullRows {
 		insertLogs = binlogs

@@ -172,6 +172,9 @@ func TestSnapshotExporter_V3StatsPreservedInExportedOCF(t *testing.T) {
 		manifestFiles[fmt.Sprint(segID)] = &snapshotformat.NativeManifestFiles{
 			ManifestFile: manifestFile,
 			ColumnFiles:  []string{dataFile},
+			ColumnGroups: []snapshotformat.NativeColumnGroupInfo{
+				{FieldIDs: []int64{100, 101}, Format: "parquet", Files: []string{dataFile}},
+			},
 		}
 		return packed.MarshalManifestPath(base, 1), dataFile
 	}
@@ -377,4 +380,156 @@ func TestSnapshotExporter_V3StatsPreservedInExportedOCF(t *testing.T) {
 
 	assert.Empty(t, byID[1006].GetBinlogs())
 	assert.Nil(t, byID[1006].GetStats(), "partial-row binlog slice must not pollute exported Stats")
+}
+
+func TestSnapshotExporter_V3NullableFieldUnmaterializedVsBackfilled(t *testing.T) {
+	ctx := context.Background()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	const numRows = int64(100_000)
+
+	schema := &schemapb.CollectionSchema{
+		Name: "v3_nullable_export_backfill",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{
+				FieldID: 101, Name: "vec8", DataType: schemapb.DataType_FloatVector,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "8"}},
+			},
+			{
+				FieldID: 102, Name: "vec128", DataType: schemapb.DataType_FloatVector, Nullable: true,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "128"}},
+			},
+		},
+	}
+
+	manifestFiles := make(map[string]*snapshotformat.NativeManifestFiles, 2)
+	writeManifest := func(segID int64, withBackfilledVec128 bool) (string, string, string) {
+		base := path.Join(cm.RootPath(), fmt.Sprintf("files/insert_log/100/1/%d", segID))
+		manifestFile := path.Join(base, "_metadata/manifest-1.avro")
+		f0 := path.Join(base, "_data/0.parquet")
+		f1 := path.Join(base, "_data/1.parquet")
+		require.NoError(t, cm.Write(ctx, manifestFile, []byte("manifest")))
+		require.NoError(t, cm.Write(ctx, f0, []byte("pk")))
+		require.NoError(t, cm.Write(ctx, f1, []byte("vec8")))
+		colFiles := []string{f0, f1}
+		groups := []snapshotformat.NativeColumnGroupInfo{
+			{FieldIDs: []int64{0, 1, 100}, Format: "parquet", Files: []string{f0}},
+			{FieldIDs: []int64{101}, Format: "parquet", Files: []string{f1}},
+		}
+		if withBackfilledVec128 {
+			f2 := path.Join(base, "_data/2.parquet")
+			require.NoError(t, cm.Write(ctx, f2, []byte("vec128")))
+			colFiles = append(colFiles, f2)
+			groups = append(groups, snapshotformat.NativeColumnGroupInfo{
+				FieldIDs: []int64{102}, Format: "parquet", Files: []string{f2},
+			})
+		}
+		manifestFiles[fmt.Sprint(segID)] = &snapshotformat.NativeManifestFiles{
+			ManifestFile: manifestFile,
+			ColumnFiles:  colFiles,
+			ColumnGroups: groups,
+		}
+		return packed.MarshalManifestPath(base, 1), f0, f1
+	}
+
+	manifestUnmat, f0Unmat, f1Unmat := writeManifest(2001, false)
+	manifestBackfilled, f0Backfilled, f1Backfilled := writeManifest(2002, true)
+
+	defer mockey.Mock(packed.ReadManifestFiles).To(func(_ context.Context, mp string, _ *indexpb.StorageConfig) (*snapshotformat.NativeManifestFiles, error) {
+		base, _, err := packed.UnmarshalManifestPath(mp)
+		if err != nil {
+			return nil, err
+		}
+		files, ok := manifestFiles[path.Base(base)]
+		if !ok {
+			return nil, merr.WrapErrDataIntegrityMsg("unexpected manifest path: %s", mp)
+		}
+		return files, nil
+	}).Build().UnPatch()
+
+	snapshot := createTestSnapshotDataForMeta()
+	snapshot.Collection.Schema = schema
+	partID := snapshot.Segments[0].GetPartitionId()
+	ch := snapshot.Segments[0].GetChannelName()
+
+	// Unmaterialized nullable 128D vector: manifest has only original 2 groups.
+	segUnmat := &datapb.SegmentDescription{
+		SegmentId: 2001, PartitionId: partID, ChannelName: ch,
+		SegmentLevel: datapb.SegmentLevel_L1, StorageVersion: storage.StorageV3,
+		NumOfRows: numRows, ManifestPath: manifestUnmat,
+		Binlogs: []*datapb.FieldBinlog{
+			{FieldID: 0, ChildFields: []int64{0, 1, 100}, Format: "parquet", Binlogs: []*datapb.Binlog{{LogID: 1, LogPath: f0Unmat, EntriesNum: numRows, TimestampFrom: 10, TimestampTo: 20, MemorySize: 800_000}}},
+			{FieldID: 101, ChildFields: []int64{101}, Format: "parquet", Binlogs: []*datapb.Binlog{{LogID: 2, LogPath: f1Unmat, EntriesNum: numRows, TimestampFrom: 10, TimestampTo: 20, MemorySize: 3_200_000}}},
+		},
+	}
+
+	// Spark-backfilled nullable 128D vector: manifest has 3rd group [102], while legacy PB binlogs
+	// still list only the original 2 groups (4 MB).
+	segBackfilled := &datapb.SegmentDescription{
+		SegmentId: 2002, PartitionId: partID, ChannelName: ch,
+		SegmentLevel: datapb.SegmentLevel_L1, StorageVersion: storage.StorageV3,
+		NumOfRows: numRows, ManifestPath: manifestBackfilled,
+		Binlogs: []*datapb.FieldBinlog{
+			{FieldID: 0, ChildFields: []int64{0, 1, 100}, Format: "parquet", Binlogs: []*datapb.Binlog{{LogID: 3, LogPath: f0Backfilled, EntriesNum: numRows, TimestampFrom: 30, TimestampTo: 40, MemorySize: 800_000}}},
+			{FieldID: 101, ChildFields: []int64{101}, Format: "parquet", Binlogs: []*datapb.Binlog{{LogID: 4, LogPath: f1Backfilled, EntriesNum: numRows, TimestampFrom: 30, TimestampTo: 40, MemorySize: 3_200_000}}},
+		},
+	}
+
+	snapshot.Segments = []*datapb.SegmentDescription{segUnmat, segBackfilled}
+	snapshot.SegmentIDs = []int64{2001, 2002}
+
+	targetStore := newSnapshotExporterStoreMock(t, func(ctx context.Context, _, src, _, dst string) error {
+		payload, err := cm.Read(ctx, src)
+		if err != nil {
+			return err
+		}
+		return cm.Write(ctx, dst, payload)
+	})
+	sourceURI, err := sharedsnapshot.NewSnapshotWriter(cm).Save(ctx, snapshot)
+	require.NoError(t, err)
+
+	req := &datapb.SnapshotExportCopyRequest{
+		TaskId: 1, SegmentEnd: 2,
+		SnapshotId:           snapshot.SnapshotInfo.GetId(),
+		CollectionId:         snapshot.SnapshotInfo.GetCollectionId(),
+		SnapshotMetadataPath: sourceURI,
+		TargetUri:            path.Join(cm.RootPath(), "exported"),
+		SourceStorageConfig:  &indexpb.StorageConfig{},
+	}
+	resolved := &sharedsnapshot.ResolvedForeignStorage{
+		ForeignCM:            cm,
+		TargetStore:          targetStore,
+		ForeignStorageConfig: &indexpb.StorageConfig{},
+	}
+	copied, err := sharedsnapshot.ExecuteSnapshotExport(ctx, req, cm, resolved, make(chan struct{}, 2), nil)
+	require.NoError(t, err)
+	final, err := sharedsnapshot.FinalizeSnapshotExport(ctx, req, []*datapb.SnapshotExportCopyTask{{TaskId: 1, SegmentEnd: 2, Result: copied}}, cm, resolved)
+	require.NoError(t, err)
+	require.NoError(t, commitSnapshotExportMetadata(ctx, cm, req.GetTargetUri(), final.MetadataURI))
+
+	readBack, err := sharedsnapshot.NewSnapshotReader(cm).ReadSnapshot(ctx, final.MetadataURI, true)
+	require.NoError(t, err)
+	require.Len(t, readBack.Segments, 2)
+	byID := map[int64]*datapb.SegmentDescription{}
+	for _, seg := range readBack.Segments {
+		byID[seg.GetSegmentId()] = seg
+	}
+
+	// Unmaterialized case persists complete 4 MB / 2-group stats from PB binlogs.
+	assert.Empty(t, byID[2001].GetBinlogs())
+	require.NotNil(t, byID[2001].GetStats())
+	assert.Equal(t, int64(4_000_000), byID[2001].GetStats().GetInsertBinlogSize())
+	assert.Equal(t, int64(2), byID[2001].GetStats().GetInsertBinlogCount())
+	require.Len(t, byID[2001].GetStats().GetLoadResource().GetColumnGroups(), 2)
+
+	// Backfilled case must NOT persist stale 4 MB / 2-group insert stats into exported Stats;
+	// row-level timestamps remain while insert size/count/LoadResource stay unset for worker restore.
+	assert.Empty(t, byID[2002].GetBinlogs())
+	require.NotNil(t, byID[2002].GetStats())
+	assert.Zero(t, byID[2002].GetStats().GetInsertBinlogSize())
+	assert.Zero(t, byID[2002].GetStats().GetInsertBinlogCount())
+	assert.Nil(t, byID[2002].GetStats().GetLoadResource())
+	assert.Empty(t, byID[2002].GetStats().GetFormats())
+	assert.Equal(t, uint64(30), byID[2002].GetStats().GetTimestampFrom())
+	assert.Equal(t, uint64(40), byID[2002].GetStats().GetTimestampTo())
 }

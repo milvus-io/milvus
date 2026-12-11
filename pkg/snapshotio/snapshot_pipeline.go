@@ -428,20 +428,20 @@ func copyRange(ctx context.Context, req copyRangeInternalRequest) (*RangeCopyRes
 		if segment.GetStorageVersion() == storageV3 && segment.GetNumOfRows() > 0 && segment.GetManifestPath() == "" {
 			return merr.WrapErrDataIntegrityMsg("snapshot metadata is missing storage manifest for segment %d", segment.GetSegmentId())
 		}
-		items, ids, retired, err := planSnapshotExportFiles(ctx, req.sourceIO, req.targetIO, one, req.targetRoot, req.permits, req.readManifest)
+		plan, err := planSnapshotExportFiles(ctx, req.sourceIO, req.targetIO, one, req.targetRoot, req.permits, req.readManifest)
 		if err != nil {
 			return err
 		}
-		if len(ids) > 0 || len(retired) > 0 {
+		if len(plan.ResolvedBuildIDs) > 0 || len(plan.RetiredBuildIDs) > 0 {
 			mu.Lock()
-			for _, id := range ids {
+			for _, id := range plan.ResolvedBuildIDs {
 				if _, dup := resolvedBuildIDs[id]; dup {
 					mu.Unlock()
 					return merr.WrapErrDataIntegrityMsg("duplicate build %d in pinned snapshot manifests", id)
 				}
 				resolvedBuildIDs[id] = struct{}{}
 			}
-			for _, id := range retired {
+			for _, id := range plan.RetiredBuildIDs {
 				retiredBuildIDs[id] = struct{}{}
 			}
 			mu.Unlock()
@@ -450,7 +450,11 @@ func copyRange(ctx context.Context, req copyRangeInternalRequest) (*RangeCopyRes
 		if err != nil {
 			return err
 		}
-		if err := copySnapshotExportSegment(ctx, req.sourceIO.bucket, items, one, sourceRoot, format.NormalizeSnapshotObjectPath(req.targetRoot), req.targetIO, req.permits, update); err != nil {
+		var nativeManifest *format.NativeManifestFiles
+		if plan.Manifests != nil {
+			nativeManifest = plan.Manifests[segment.GetSegmentId()]
+		}
+		if err := copySnapshotExportSegment(ctx, req.sourceIO.bucket, plan.Items, one, nativeManifest, sourceRoot, format.NormalizeSnapshotObjectPath(req.targetRoot), req.targetIO, req.permits, update); err != nil {
 			return err
 		}
 		return nil

@@ -784,16 +784,16 @@ func TestSnapshotExportFiles_BucketOverlap(t *testing.T) {
 			}
 			srcIO := &objectStoreIO{bucket: "source", root: sourceRoot}
 			dstIO := &objectStoreIO{bucket: targetBucket}
-			items, _, _, err := planSnapshotExportFiles(context.Background(), srcIO, dstIO, snapshot, target, nil, nil)
+			plan, err := planSnapshotExportFiles(context.Background(), srcIO, dstIO, snapshot, target, nil, nil)
 			if mode != "disjoint" && mode != "cross bucket" {
 				require.ErrorContains(t, err, "overlaps source snapshot object")
-				require.Nil(t, items)
+				require.Nil(t, plan)
 				return
 			}
 			require.NoError(t, err)
-			require.Len(t, items, 2)
-			require.Equal(t, snapshot.Segments[0].Binlogs[0].Binlogs[0].LogPath, items[0].SourcePath)
-			require.Equal(t, path.Join(target, "files/data"), items[0].DestinationPath)
+			require.Len(t, plan.Items, 2)
+			require.Equal(t, snapshot.Segments[0].Binlogs[0].Binlogs[0].LogPath, plan.Items[0].SourcePath)
+			require.Equal(t, path.Join(target, "files/data"), plan.Items[0].DestinationPath)
 		})
 	}
 }
@@ -835,9 +835,9 @@ func TestSnapshotExportFiles_InvalidInputs(t *testing.T) {
 				snapshot.Segments = []*datapb.SegmentDescription{{SegmentId: 1}}
 				snapshot.ManifestPaths = []string{"s3://other/1.avro"}
 			}
-			items, _, _, err := planSnapshotExportFiles(context.Background(), srcIO, dstIO, snapshot, target, nil, nil)
+			plan, err := planSnapshotExportFiles(context.Background(), srcIO, dstIO, snapshot, target, nil, nil)
 			require.Error(t, err)
-			require.Nil(t, items, "invalid preparation must never return a usable copy list")
+			require.Nil(t, plan, "invalid preparation must never return a usable copy list")
 		})
 	}
 }
@@ -908,7 +908,7 @@ func TestSnapshotExportManifest_V6PathsAndIndexMarker(t *testing.T) {
 
 func TestSnapshotExportSegment_RequiresOneSegment(t *testing.T) {
 	for _, segments := range [][]*datapb.SegmentDescription{nil, {nil}, {{SegmentId: 1}, {SegmentId: 2}}} {
-		err := copySnapshotExportSegment(context.Background(), "", nil, &snapshotData{Segments: segments}, "", "", nil, nil, nil)
+		err := copySnapshotExportSegment(context.Background(), "", nil, &snapshotData{Segments: segments}, nil, "", "", nil, nil, nil)
 		require.ErrorIs(t, err, merr.ErrServiceInternal)
 	}
 }
@@ -935,7 +935,7 @@ func TestSnapshotExportShard_CanceledAfterManifestWrites(t *testing.T) {
 		return err
 	}).Build().UnPatch()
 	err := copySnapshotExportSegment(ctx, "src", []FileCopy{{SourcePath: "source/1.avro", DestinationPath: destination, IsMetadata: true}},
-		snapshot, "source", "target", targetIO, make(chan struct{}, 1), nil)
+		snapshot, nil, "source", "target", targetIO, make(chan struct{}, 1), nil)
 	require.ErrorIs(t, err, context.Canceled)
 	_, exists := objects[destination]
 	require.True(t, exists, "confirmed Avro writes do not override cancellation")

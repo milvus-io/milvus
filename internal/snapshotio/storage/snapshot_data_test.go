@@ -1566,6 +1566,88 @@ func TestClassifyInsertBinlogCoverage(t *testing.T) {
 	assert.True(t, proto.Equal(expectedFull, derivedFull))
 }
 
+func TestClassifyInsertBinlogCoverageWithManifest(t *testing.T) {
+	const numRows = int64(100_000)
+	schema := &schemapb.CollectionSchema{
+		Name: "spark_backfill_nullable_vec",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{
+				FieldID: 101, Name: "vec8", DataType: schemapb.DataType_FloatVector,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "8"}},
+			},
+			{
+				FieldID: 102, Name: "vec128", DataType: schemapb.DataType_FloatVector, Nullable: true,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "128"}},
+			},
+		},
+	}
+	originalPB := []*datapb.FieldBinlog{
+		{FieldID: 0, ChildFields: []int64{0, 1, 100}, Format: "parquet", Binlogs: []*datapb.Binlog{{LogID: 1, EntriesNum: numRows, TimestampFrom: 10, TimestampTo: 20, MemorySize: 800_000}}},
+		{FieldID: 101, ChildFields: []int64{101}, Format: "parquet", Binlogs: []*datapb.Binlog{{LogID: 2, EntriesNum: numRows, TimestampFrom: 10, TimestampTo: 20, MemorySize: 3_200_000}}},
+	}
+
+	// Unmaterialized nullable field: manifest only has the original 2 groups -> Complete.
+	unmaterializedManifest := &snapshotio.NativeManifestFiles{
+		ColumnFiles: []string{"_data/0.parquet", "_data/1.parquet"},
+		ColumnGroups: []snapshotio.NativeColumnGroupInfo{
+			{FieldIDs: []int64{0, 1, 100}, Format: "parquet", Files: []string{"_data/0.parquet"}},
+			{FieldIDs: []int64{101}, Format: "parquet", Files: []string{"_data/1.parquet"}},
+		},
+	}
+	derivedUnmat, covUnmat := snapshotstorage.DeriveSegmentStatsFromBinlogsWithManifest(
+		originalPB, nil, nil, nil, schema, numRows,
+		snapshotstorage.NativeManifestColumnGroupFields(unmaterializedManifest),
+	)
+	assert.Equal(t, snapshotstorage.InsertBinlogCoverageComplete, covUnmat)
+	assert.Equal(t, int64(4_000_000), derivedUnmat.GetInsertBinlogSize())
+	assert.Equal(t, int64(2), derivedUnmat.GetInsertBinlogCount())
+	require.Len(t, derivedUnmat.GetLoadResource().GetColumnGroups(), 2)
+
+	// Spark-backfilled nullable 128D vector: manifest has 3rd group [102] absent from PB -> FullRows (not Complete).
+	backfilledManifest := &snapshotio.NativeManifestFiles{
+		ColumnFiles: []string{"_data/0.parquet", "_data/1.parquet", "_data/2.parquet"},
+		ColumnGroups: []snapshotio.NativeColumnGroupInfo{
+			{FieldIDs: []int64{0, 1, 100}, Format: "parquet", Files: []string{"_data/0.parquet"}},
+			{FieldIDs: []int64{101}, Format: "parquet", Files: []string{"_data/1.parquet"}},
+			{FieldIDs: []int64{102}, Format: "parquet", Files: []string{"_data/2.parquet"}},
+		},
+	}
+	derivedBackfilled, covBackfilled := snapshotstorage.DeriveSegmentStatsFromBinlogsWithManifest(
+		originalPB, nil, nil, nil, schema, numRows,
+		snapshotstorage.NativeManifestColumnGroupFields(backfilledManifest),
+	)
+	assert.Equal(t, snapshotstorage.InsertBinlogCoverageFullRows, covBackfilled)
+	assert.Zero(t, derivedBackfilled.GetInsertBinlogSize())
+	assert.Zero(t, derivedBackfilled.GetInsertBinlogCount())
+	assert.Nil(t, derivedBackfilled.GetLoadResource())
+	assert.Empty(t, derivedBackfilled.GetFormats())
+	assert.Equal(t, uint64(10), derivedBackfilled.GetTimestampFrom())
+	assert.Equal(t, uint64(20), derivedBackfilled.GetTimestampTo())
+
+	// Backfilled field merged into an existing manifest group is also detected.
+	assert.Equal(t, snapshotstorage.InsertBinlogCoverageFullRows, snapshotstorage.ClassifyInsertBinlogCoverageWithManifest(
+		originalPB, schema, numRows, [][]int64{{0, 1, 100, 102}, {101}},
+	))
+
+	// Non-numeric manifest column group or ColumnFiles without ColumnGroups cannot be treated as complete.
+	unparsedGroupManifest := &snapshotio.NativeManifestFiles{
+		ColumnFiles: []string{"_data/0.parquet"},
+		ColumnGroups: []snapshotio.NativeColumnGroupInfo{
+			{FieldIDs: nil, Format: "parquet", Files: []string{"_data/0.parquet"}},
+		},
+	}
+	assert.Equal(t, snapshotstorage.InsertBinlogCoverageFullRows, snapshotstorage.ClassifyInsertBinlogCoverageWithManifest(
+		originalPB, schema, numRows, snapshotstorage.NativeManifestColumnGroupFields(unparsedGroupManifest),
+	))
+	filesWithoutGroupsManifest := &snapshotio.NativeManifestFiles{
+		ColumnFiles: []string{"_data/0.parquet"},
+	}
+	assert.Equal(t, snapshotstorage.InsertBinlogCoverageFullRows, snapshotstorage.ClassifyInsertBinlogCoverageWithManifest(
+		originalPB, schema, numRows, snapshotstorage.NativeManifestColumnGroupFields(filesWithoutGroupsManifest),
+	))
+}
+
 func validateSnapshotDataFiles(ctx context.Context, snapshot *snapshotstorage.SnapshotData) error {
 	return snapshotstorage.ValidateExternalSnapshotDataFiles(ctx, "snapshots/100/metadata/1.json", snapshot)
 }

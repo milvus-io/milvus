@@ -1521,13 +1521,28 @@ func applyInstalledV3Stats(
 		return false
 	}
 	workerStats := sanitizeWorkerV3Stats(result.GetStats())
-	derived, coverage := snapshotstorage.DeriveSegmentStatsFromBinlogs(
+	var manifestGroups [][]int64
+	if workerStats != nil {
+		if groups := workerStats.GetLoadResource().GetColumnGroups(); len(groups) > 0 {
+			manifestGroups = make([][]int64, 0, len(groups))
+			for _, g := range groups {
+				manifestGroups = append(manifestGroups, g.GetFieldIds())
+			}
+		} else if workerStats.GetInsertBinlogCount() > 0 || workerStats.GetInsertBinlogSize() > 0 {
+			// Worker copied manifest column files without complete column-group
+			// metadata (for example non-numeric column names), so protobuf binlogs
+			// cannot be proven complete against the pinned manifest.
+			manifestGroups = [][]int64{nil}
+		}
+	}
+	derived, coverage := snapshotstorage.DeriveSegmentStatsFromBinlogsWithManifest(
 		result.GetBinlogs(),
 		result.GetStatslogs(),
 		result.GetBm25Logs(),
 		result.GetDeltalogs(),
 		schema,
 		seg.GetNumOfRows(),
+		manifestGroups,
 	)
 	complete := coverage == snapshotstorage.InsertBinlogCoverageComplete &&
 		derived.GetInsertBinlogSize() > 0

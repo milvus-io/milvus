@@ -38,8 +38,21 @@ func HasDeltaSegmentStats(stats *datapb.Statistics) bool {
 	return snapshotformat.HasDeltaSegmentStats(stats)
 }
 
+func NativeManifestColumnGroupFields(manifest *snapshotformat.NativeManifestFiles) [][]int64 {
+	return snapshotformat.NativeManifestColumnGroupFields(manifest)
+}
+
 func ClassifyInsertBinlogCoverage(binlogs []*datapb.FieldBinlog, schema *schemapb.CollectionSchema, numOfRows int64) InsertBinlogCoverage {
 	return snapshotformat.ClassifyInsertBinlogCoverage(binlogs, schema, numOfRows)
+}
+
+func ClassifyInsertBinlogCoverageWithManifest(
+	binlogs []*datapb.FieldBinlog,
+	schema *schemapb.CollectionSchema,
+	numOfRows int64,
+	manifestColumnGroups [][]int64,
+) InsertBinlogCoverage {
+	return snapshotformat.ClassifyInsertBinlogCoverageWithManifest(binlogs, schema, numOfRows, manifestColumnGroups)
 }
 
 func DeriveSegmentStatsFromBinlogs(
@@ -48,6 +61,15 @@ func DeriveSegmentStatsFromBinlogs(
 	numOfRows int64,
 ) (*datapb.Statistics, InsertBinlogCoverage) {
 	return snapshotformat.DeriveSegmentStatsFromBinlogs(binlogs, statslogs, bm25logs, deltalogs, schema, numOfRows)
+}
+
+func DeriveSegmentStatsFromBinlogsWithManifest(
+	binlogs, statslogs, bm25logs, deltalogs []*datapb.FieldBinlog,
+	schema *schemapb.CollectionSchema,
+	numOfRows int64,
+	manifestColumnGroups [][]int64,
+) (*datapb.Statistics, InsertBinlogCoverage) {
+	return snapshotformat.DeriveSegmentStatsFromBinlogsWithManifest(binlogs, statslogs, bm25logs, deltalogs, schema, numOfRows, manifestColumnGroups)
 }
 
 func CapSegmentStatsSize(otherA, otherB, value int64) int64 {

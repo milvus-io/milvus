@@ -3580,4 +3580,127 @@ func TestInstallCopySegmentResultPreservesV3Stats(t *testing.T) {
 		assert.Zero(t, gotBad.GetStats().GetDeleteNumRows())
 		assert.Nil(t, gotBad.GetStats().GetLoadResource())
 	})
+
+	t.Run("legacy V3 snapshot nullable 128D vector unmaterialized vs Spark backfilled", func(t *testing.T) {
+		const numRows = int64(100_000)
+		evolvedSchema := &schemapb.CollectionSchema{
+			Name: "v3_nullable_backfill_coll",
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+				{
+					FieldID: 101, Name: "vec8", DataType: schemapb.DataType_FloatVector,
+					TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "8"}},
+				},
+				{
+					FieldID: 102, Name: "vec128", DataType: schemapb.DataType_FloatVector, Nullable: true,
+					TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "128"}},
+				},
+			},
+		}
+		originalPB := []*datapb.FieldBinlog{
+			{FieldID: 0, ChildFields: []int64{0, 1, 100}, Format: "parquet", Binlogs: []*datapb.Binlog{{LogID: 1, EntriesNum: numRows, TimestampFrom: 100, TimestampTo: 200, MemorySize: 800_000}}},
+			{FieldID: 101, ChildFields: []int64{101}, Format: "parquet", Binlogs: []*datapb.Binlog{{LogID: 2, EntriesNum: numRows, TimestampFrom: 100, TimestampTo: 200, MemorySize: 3_200_000}}},
+		}
+
+		// Case 1: Unmaterialized nullable 128D vector (manifest has only the original 2 groups).
+		// PB binlogs cover all manifest groups, so restore keeps the uncompressed 4 MB and 2 groups.
+		segUnmat := meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 2025, CollectionID: 1, PartitionID: 10, InsertChannel: "ch1",
+			NumOfRows: numRows, State: commonpb.SegmentState_Importing, IsImporting: true,
+			Level: datapb.SegmentLevel_L1, StorageVersion: storage.StorageV3,
+		})
+		mt1, copyMeta1, task1, im1 := newHarness(segUnmat)
+		mt1.AddCollection(&meta.CollectionInfo{ID: 1, Schema: evolvedSchema})
+		resUnmat := &datapb.CopySegmentResult{
+			SegmentId:    2025,
+			ImportedRows: numRows,
+			Binlogs:      originalPB,
+			ManifestPath: packed.MarshalManifestPath("files/insert_log/1/10/2025", 2),
+			Stats: &datapb.Statistics{
+				InsertBinlogSize:  2_500_000, // compressed on-disk bytes for 2 groups
+				InsertBinlogCount: 2,
+				Formats:           []string{"parquet"},
+				LoadResource: &datapb.LoadResourceStatistics{
+					ColumnGroups: []*datapb.ColumnGroupStatistics{
+						{GroupId: 0, FieldIds: []int64{0, 1, 100}, MemorySize: 500_000},
+						{GroupId: 1, FieldIds: []int64{101}, MemorySize: 2_000_000},
+					},
+				},
+			},
+		}
+		require.NoError(t, installCopySegmentResult(ctx, resUnmat, task1, copyMeta1, mt1, im1, nil, false))
+		gotUnmat := mt1.GetSegment(ctx, 2025)
+		require.NotNil(t, gotUnmat)
+		assert.Equal(t, int64(4_000_000), gotUnmat.GetStats().GetInsertBinlogSize())
+		assert.Equal(t, int64(2), gotUnmat.GetStats().GetInsertBinlogCount())
+		require.Len(t, gotUnmat.GetStats().GetLoadResource().GetColumnGroups(), 2)
+		assert.Equal(t, uint64(100), gotUnmat.GetStats().GetTimestampFrom())
+		assert.Equal(t, uint64(200), gotUnmat.GetStats().GetTimestampTo())
+
+		// Case 2: Spark-backfilled nullable 128D vector (manifest includes 3rd group [102],
+		// while legacy PB binlogs still list only the original 2 groups totaling 4 MB).
+		// Restore must use the worker's 3-group manifest stats rather than stale 4 MB / 2 groups.
+		segBackfilled := meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 2026, CollectionID: 1, PartitionID: 10, InsertChannel: "ch1",
+			NumOfRows: numRows, State: commonpb.SegmentState_Importing, IsImporting: true,
+			Level: datapb.SegmentLevel_L1, StorageVersion: storage.StorageV3,
+		})
+		mt2, copyMeta2, task2, im2 := newHarness(segBackfilled)
+		mt2.AddCollection(&meta.CollectionInfo{ID: 1, Schema: evolvedSchema})
+		resBackfilled := &datapb.CopySegmentResult{
+			SegmentId:    2026,
+			ImportedRows: numRows,
+			Binlogs:      originalPB,
+			ManifestPath: packed.MarshalManifestPath("files/insert_log/1/10/2026", 3),
+			Stats: &datapb.Statistics{
+				InsertBinlogSize:  55_000_000,
+				InsertBinlogCount: 3,
+				Formats:           []string{"parquet"},
+				LoadResource: &datapb.LoadResourceStatistics{
+					ColumnGroups: []*datapb.ColumnGroupStatistics{
+						{GroupId: 0, FieldIds: []int64{0, 1, 100}, MemorySize: 800_000},
+						{GroupId: 1, FieldIds: []int64{101}, MemorySize: 3_200_000},
+						{GroupId: 2, FieldIds: []int64{102}, MemorySize: 51_000_000},
+					},
+				},
+			},
+		}
+		require.NoError(t, installCopySegmentResult(ctx, resBackfilled, task2, copyMeta2, mt2, im2, nil, false))
+		gotBackfilled := mt2.GetSegment(ctx, 2026)
+		require.NotNil(t, gotBackfilled)
+		assert.Equal(t, int64(55_000_000), gotBackfilled.GetStats().GetInsertBinlogSize())
+		assert.Equal(t, int64(3), gotBackfilled.GetStats().GetInsertBinlogCount())
+		require.Len(t, gotBackfilled.GetStats().GetLoadResource().GetColumnGroups(), 3)
+		assert.Equal(t, []int64{102}, gotBackfilled.GetStats().GetLoadResource().GetColumnGroups()[2].GetFieldIds())
+		assert.Equal(t, int64(51_000_000), gotBackfilled.GetStats().GetLoadResource().GetColumnGroups()[2].GetMemorySize())
+		assert.Equal(t, uint64(100), gotBackfilled.GetStats().GetTimestampFrom())
+		assert.Equal(t, uint64(200), gotBackfilled.GetStats().GetTimestampTo())
+
+		// Case 3: Worker copied manifest column files without complete LoadResource metadata
+		// (e.g. non-numeric column group in manifest) -> do not trust stale 4 MB PB binlogs.
+		segUnparsed := meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 2027, CollectionID: 1, PartitionID: 10, InsertChannel: "ch1",
+			NumOfRows: numRows, State: commonpb.SegmentState_Importing, IsImporting: true,
+			Level: datapb.SegmentLevel_L1, StorageVersion: storage.StorageV3,
+		})
+		mt3, copyMeta3, task3, im3 := newHarness(segUnparsed)
+		mt3.AddCollection(&meta.CollectionInfo{ID: 1, Schema: evolvedSchema})
+		resUnparsed := &datapb.CopySegmentResult{
+			SegmentId:    2027,
+			ImportedRows: numRows,
+			Binlogs:      originalPB,
+			ManifestPath: packed.MarshalManifestPath("files/insert_log/1/10/2027", 3),
+			Stats: &datapb.Statistics{
+				InsertBinlogSize:  55_000_000,
+				InsertBinlogCount: 3,
+				Formats:           []string{"parquet"},
+			},
+		}
+		require.NoError(t, installCopySegmentResult(ctx, resUnparsed, task3, copyMeta3, mt3, im3, nil, false))
+		gotUnparsed := mt3.GetSegment(ctx, 2027)
+		require.NotNil(t, gotUnparsed)
+		assert.Equal(t, int64(55_000_000), gotUnparsed.GetStats().GetInsertBinlogSize())
+		assert.Equal(t, int64(3), gotUnparsed.GetStats().GetInsertBinlogCount())
+		assert.Nil(t, gotUnparsed.GetStats().GetLoadResource())
+	})
 }
