@@ -6938,6 +6938,79 @@ TEST(SealedSegmentCowState, ResolvesCompleteVortexGroupsPerSchemaSnapshot) {
     mmap_config.growing_enable_mmap = false;
     EXPECT_TRUE(disabled.interim_indexes_to_build.empty());
 
+    const auto saved_scalar_mmap = mmap_config.scalar_field_enable_mmap;
+    const auto saved_populate = mmap_config.mmap_populate;
+    const auto saved_writeback = mmap_config.mmap_writeback;
+    auto restore_field_policy = folly::makeGuard([&] {
+        mmap_config.scalar_field_enable_mmap = saved_scalar_mmap;
+        mmap_config.mmap_populate = saved_populate;
+        mmap_config.mmap_writeback = saved_writeback;
+    });
+    mmap_config.scalar_field_enable_mmap = true;
+    mmap_config.mmap_populate = true;
+    mmap_config.mmap_writeback = true;
+    LoadDiff policy_diff;
+    policy_diff.column_groups_to_load = {{2, {FieldId(101)}}};
+    policy_diff.binlogs_to_load = {{{FieldId(101)}, {}}};
+    policy_diff.fields_to_fill_default = {FieldId(102)};
+    const auto captured =
+        sealed->TestPrepareLoadActions(load_info, policy_diff, schema);
+    mmap_config.scalar_field_enable_mmap = false;
+    mmap_config.mmap_populate = false;
+    mmap_config.mmap_writeback = false;
+    const auto& group_policy =
+        captured.column_group_policies
+            .at(std::make_tuple(
+                2, std::vector<FieldId>{FieldId(101), FieldId(102)}, true))
+            .fields;
+    for (const auto* policy :
+         {&group_policy,
+          &captured.binlog_policies.at({FieldId(101)}),
+          &captured.default_field_policies.at(FieldId(102))}) {
+        EXPECT_TRUE(policy->enable_mmap);
+        EXPECT_TRUE(policy->mmap_populate);
+        EXPECT_TRUE(policy->mmap_writeback);
+        EXPECT_FALSE(policy->warmup_policy.empty());
+    }
+    EXPECT_EQ(captured.default_field_policies.at(FieldId(102)).warmup_policy,
+              "disable");
+    const auto next_policy =
+        sealed->TestPrepareLoadActions(load_info, policy_diff, schema);
+    EXPECT_FALSE(
+        next_policy.default_field_policies.at(FieldId(102)).enable_mmap);
+
+    auto& cache_config = cachinglayer::TieredStorageConfig::GetInstance();
+    const auto saved_warmup = cache_config.warmup_policies();
+    auto& lazy_config = SegcoreConfig::default_config();
+    const auto saved_lazy_groups = lazy_config.get_lazy_column_group_enabled();
+    auto restore_group_policy = folly::makeGuard([&] {
+        cache_config.SetWarmupPolicies(saved_warmup);
+        lazy_config.set_lazy_column_group_enabled(saved_lazy_groups);
+    });
+    lazy_config.set_lazy_column_group_enabled(true);
+    auto warmup = saved_warmup;
+    warmup.scalarFieldCacheWarmupPolicy = CacheWarmupPolicy_Sync;
+    cache_config.SetWarmupPolicies(warmup);
+    load_proto.set_storageversion(STORAGE_V3);
+    SegmentLoadInfo lazy_info(load_proto, schema);
+    lazy_info.SetColumnGroupsForTesting(groups);
+    LoadDiff lazy_diff;
+    lazy_diff.column_groups_to_load = {{0, {FieldId(103)}}};
+    const auto eager_plan =
+        sealed->TestPrepareLoadActions(lazy_info, lazy_diff, schema);
+    warmup.scalarFieldCacheWarmupPolicy = CacheWarmupPolicy_Disable;
+    cache_config.SetWarmupPolicies(warmup);
+    const auto key =
+        std::make_tuple(0, std::vector<FieldId>{FieldId(103)}, true);
+    EXPECT_FALSE(eager_plan.column_group_policies.at(key).lazy_materialization);
+    EXPECT_EQ(eager_plan.column_group_policies.at(key).fields.warmup_policy,
+              "sync");
+    const auto lazy_plan =
+        sealed->TestPrepareLoadActions(lazy_info, lazy_diff, schema);
+    EXPECT_TRUE(lazy_plan.column_group_policies.at(key).lazy_materialization);
+    EXPECT_EQ(lazy_plan.column_group_policies.at(key).fields.warmup_policy,
+              "disable");
+
     // A Raw alias excludes its entire group, including a Vortex-only projection.
     schema_proto.mutable_fields(2)->mutable_type_params(0)->set_value(
         LOCAL_FORMAT_RAW);

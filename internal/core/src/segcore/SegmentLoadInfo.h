@@ -28,6 +28,7 @@
 #include "NamedType/named_type_impl.hpp"
 #include "NamedType/underlying_functionalities.hpp"
 #include "common/Schema.h"
+#include "common/LoadInfo.h"
 #include "common/Types.h"
 #include "common/protobuf_utils.h"
 #include "index/LoadResource.h"
@@ -87,6 +88,16 @@ struct LoadDiffInputState {
     Capture(const PublishedSegmentState* snapshot);
 };
 
+using BinlogLoadPolicies = std::map<std::vector<FieldId>, FieldLoadPolicy>;
+struct ColumnGroupLoadPolicy {
+    FieldLoadPolicy fields;
+    bool lazy_materialization{false};
+};
+using ColumnGroupLoadPolicies =
+    std::map<std::tuple<int, std::vector<FieldId>, bool>,
+             ColumnGroupLoadPolicy>;
+using DefaultFieldLoadPolicies = std::unordered_map<FieldId, FieldLoadPolicy>;
+
 // Exact manifest projections whose payload reads are deferred by preparation.
 using DeferredColumnGroups = std::set<std::pair<int, std::vector<FieldId>>>;
 
@@ -130,6 +141,12 @@ struct LoadDiff {
     // list of column group indices and related field ids to lazy replace
     std::vector<std::pair<int, std::vector<FieldId>>>
         column_groups_to_lazyreplace;
+
+    BinlogLoadPolicies binlog_policies;
+    ColumnGroupLoadPolicies column_group_policies;
+    DefaultFieldLoadPolicies default_field_policies;
+    // Used by the metadata estimator with the same per-field overrides.
+    std::optional<std::pair<bool, bool>> field_mmap_defaults;
 
     // Final physical formats and logical fields used by struct-offset updates.
     std::vector<VortexColumnGroupLocalFormat> column_group_formats;
