@@ -4404,3 +4404,68 @@ func TestCompleteSegmentCopy_V3RecomputeStatsFromCopiedData(t *testing.T) {
 	require.Len(t, result.GetStats().GetLoadResource().GetColumnGroups(), 3)
 	assert.Equal(t, []string{"parquet"}, result.GetStats().GetFormats())
 }
+
+func TestResolveCopiedV3SegmentStats_FoldsDisjointCompactToPBDeltaLogs(t *testing.T) {
+	ctx := context.Background()
+	srcManifestDelta := "files/delta_log/1/10/100/1"
+	dstManifestDelta := "files/delta_log/2/20/200/1"
+	srcCompactToDelta := "files/delta_log/1/10/99/2"
+	dstCompactToDelta := "files/delta_log/2/20/200/2"
+
+	defer mockey.Mock(storage.ComputeManifestSegmentStats).To(func(context.Context, storage.ManifestStatsInput) (*datapb.Statistics, error) {
+		return &datapb.Statistics{
+			InsertBinlogSize:   4096,
+			InsertBinlogCount:  1,
+			DeleteNumRows:      100,
+			DeltaBinlogCount:   1,
+			DeltaBinlogSize:    1024,
+			DeltaTimestampFrom: 500,
+			DeltaTimestampTo:   600,
+		}, nil
+	}).Build().UnPatch()
+
+	source := &datapb.CopySegmentSource{
+		CollectionId:   1,
+		PartitionId:    10,
+		SegmentId:      100,
+		StorageVersion: storage.StorageV3,
+		RecomputeStats: true,
+		DeltaBinlogs: []*datapb.FieldBinlog{{
+			FieldID: 0,
+			Binlogs: []*datapb.Binlog{
+				// Duplicate of the manifest-owned delta file (must not double count).
+				{LogID: 1, LogPath: srcManifestDelta, EntriesNum: 100, MemorySize: 1024, TimestampFrom: 500, TimestampTo: 600},
+				// Disjoint compactTo delta file (must be summed).
+				{LogID: 2, LogPath: srcCompactToDelta, EntriesNum: 20, MemorySize: 512, TimestampFrom: 300, TimestampTo: 900},
+				// Pathless placeholder (cannot be proven disjoint, must not double count).
+				{LogID: 3, LogPath: "", EntriesNum: 50, MemorySize: 256, TimestampFrom: 100, TimestampTo: 1000},
+			},
+		}},
+	}
+	target := &datapb.CopySegmentTarget{CollectionId: 2, PartitionId: 20, SegmentId: 200}
+	plan := &segmentCopyPlan{
+		schema: &schemapb.CollectionSchema{Name: "test"},
+		manifest: &snapshotformat.NativeManifestFiles{
+			ColumnFiles:  []string{"files/insert_log/1/10/100/_data/0.parquet"},
+			DeltaFiles:   []string{srcManifestDelta},
+			DeltaNumRows: 100,
+		},
+		mappings: map[string]string{
+			srcManifestDelta:  dstManifestDelta,
+			srcCompactToDelta: dstCompactToDelta,
+		},
+		copiedSizes: map[string]int64{
+			srcManifestDelta:  1024,
+			srcCompactToDelta: 512,
+		},
+	}
+
+	got, err := resolveCopiedV3SegmentStats(ctx, nil, source, target, "manifest", plan)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.Equal(t, int64(120), got.GetDeleteNumRows())
+	assert.Equal(t, int64(2), got.GetDeltaBinlogCount())
+	assert.Equal(t, int64(1536), got.GetDeltaBinlogSize())
+	assert.Equal(t, uint64(300), got.GetDeltaTimestampFrom())
+	assert.Equal(t, uint64(900), got.GetDeltaTimestampTo())
+}

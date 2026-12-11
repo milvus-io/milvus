@@ -1373,7 +1373,7 @@ message CopySegmentRequest {
   string external_spec = 8;
   // Shared collection definitions. Older workers receive the legacy per-target field.
   repeated CopySegmentTargetIndex target_indexes = 9;
-  // Target collection schema, populated when any source requests recompute_stats.
+  // Collection schema (preferring source snapshot schema) used when any source requests recompute_stats.
   schema.CollectionSchema schema = 10;
   repeated common.KeyValuePair plugin_context = 11;
 }

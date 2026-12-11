@@ -1622,6 +1622,114 @@ func buildCopiedV3SegmentStats(manifest *snapshotformat.NativeManifestFiles, cop
 	return stats
 }
 
+func lookupMappedDeltaPath(src string, mappings map[string]string) (string, bool) {
+	if src == "" || len(mappings) == 0 {
+		return "", false
+	}
+	if dst, ok := mappings[src]; ok && dst != "" {
+		return dst, true
+	}
+	if normalized := snapshotstorage.NormalizeSnapshotObjectPath(src); normalized != "" {
+		if dst, ok := mappings[normalized]; ok && dst != "" {
+			return dst, true
+		}
+	}
+	return "", false
+}
+
+// foldDisjointPBDeltaStats adds delta stats for source PB DeltaBinlogs that are
+// distinct from plan.manifest.DeltaFiles (such as compactTo deltalogs attached
+// during snapshot creation), deduplicating by both source and mapped target path.
+func foldDisjointPBDeltaStats(stats *datapb.Statistics, source *datapb.CopySegmentSource, plan *segmentCopyPlan) {
+	if stats == nil || source == nil || plan == nil || plan.manifest == nil || len(source.GetDeltaBinlogs()) == 0 {
+		return
+	}
+	manifestSources := make(map[string]struct{}, len(plan.manifest.DeltaFiles)*2)
+	manifestTargets := make(map[string]struct{}, len(plan.manifest.DeltaFiles))
+	for _, srcDelta := range plan.manifest.DeltaFiles {
+		if srcDelta != "" {
+			manifestSources[srcDelta] = struct{}{}
+			if normalized := snapshotstorage.NormalizeSnapshotObjectPath(srcDelta); normalized != "" {
+				manifestSources[normalized] = struct{}{}
+			}
+		}
+		if dstDelta, ok := lookupMappedDeltaPath(srcDelta, plan.mappings); ok {
+			manifestTargets[dstDelta] = struct{}{}
+		}
+	}
+
+	var disjoint []*datapb.FieldBinlog
+	for _, fb := range source.GetDeltaBinlogs() {
+		var extra []*datapb.Binlog
+		for _, b := range fb.GetBinlogs() {
+			rawPath := b.GetLogPath()
+			if rawPath == "" {
+				continue
+			}
+			normPath := snapshotstorage.NormalizeSnapshotObjectPath(rawPath)
+			if _, dup := manifestSources[rawPath]; dup {
+				continue
+			}
+			if normPath != "" {
+				if _, dup := manifestSources[normPath]; dup {
+					continue
+				}
+			}
+			if dstDelta, ok := lookupMappedDeltaPath(rawPath, plan.mappings); ok {
+				if _, dup := manifestTargets[dstDelta]; dup {
+					continue
+				}
+				manifestTargets[dstDelta] = struct{}{}
+			} else {
+				manifestSources[rawPath] = struct{}{}
+				if normPath != "" {
+					manifestSources[normPath] = struct{}{}
+				}
+			}
+			extra = append(extra, b)
+		}
+		if len(extra) > 0 {
+			disjoint = append(disjoint, &datapb.FieldBinlog{
+				FieldID: fb.GetFieldID(),
+				Binlogs: extra,
+			})
+		}
+	}
+	if len(disjoint) == 0 {
+		return
+	}
+
+	inc := storage.BuildStatsFromFieldBinlogs(nil, nil, nil, disjoint)
+	if incRows := inc.GetDeleteNumRows(); incRows > 0 {
+		if incRows > math.MaxInt64-stats.DeleteNumRows {
+			stats.DeleteNumRows = math.MaxInt64
+		} else {
+			stats.DeleteNumRows += incRows
+		}
+	}
+	if incCount := inc.GetDeltaBinlogCount(); incCount > 0 {
+		if incCount > math.MaxInt64-stats.DeltaBinlogCount {
+			stats.DeltaBinlogCount = math.MaxInt64
+		} else {
+			stats.DeltaBinlogCount += incCount
+		}
+	}
+	if incBytes := inc.GetDeltaBinlogSize(); incBytes > 0 {
+		headroom := snapshotstorage.CapSegmentStatsSize(stats.GetInsertBinlogSize(), stats.GetStatsBinlogSize(), math.MaxInt64)
+		if stats.DeltaBinlogSize >= headroom || incBytes > headroom-stats.DeltaBinlogSize {
+			stats.DeltaBinlogSize = headroom
+		} else {
+			stats.DeltaBinlogSize += incBytes
+		}
+	}
+	if tsFrom := inc.GetDeltaTimestampFrom(); tsFrom != 0 && (stats.DeltaTimestampFrom == 0 || tsFrom < stats.DeltaTimestampFrom) {
+		stats.DeltaTimestampFrom = tsFrom
+	}
+	if tsTo := inc.GetDeltaTimestampTo(); tsTo > stats.DeltaTimestampTo {
+		stats.DeltaTimestampTo = tsTo
+	}
+}
+
 // resolveCopiedV3SegmentStats produces StorageV3 segment statistics after copy
 // completion. New snapshots already carry authoritative Stats so RecomputeStats
 // is false and this path performs zero data reads (building manifest + copied
@@ -1636,7 +1744,9 @@ func resolveCopiedV3SegmentStats(
 	plan *segmentCopyPlan,
 ) (*datapb.Statistics, error) {
 	if !source.GetRecomputeStats() || plan.schema == nil || targetManifestPath == "" {
-		return buildCopiedV3SegmentStats(plan.manifest, plan.copiedSizes), nil
+		stats := buildCopiedV3SegmentStats(plan.manifest, plan.copiedSizes)
+		foldDisjointPBDeltaStats(stats, source, plan)
+		return stats, nil
 	}
 
 	columnGroups := make([]storage.ManifestStatsColumnGroup, 0, len(plan.manifest.ColumnGroups))
@@ -1652,13 +1762,8 @@ func resolveCopiedV3SegmentStats(
 	targetDeltaFiles := make([]string, 0, len(plan.manifest.DeltaFiles))
 	seenDelta := make(map[string]struct{}, len(plan.manifest.DeltaFiles))
 	for _, srcDelta := range plan.manifest.DeltaFiles {
-		dstDelta, ok := plan.mappings[srcDelta]
+		dstDelta, ok := lookupMappedDeltaPath(srcDelta, plan.mappings)
 		if !ok {
-			if normalized := snapshotstorage.NormalizeSnapshotObjectPath(srcDelta); normalized != "" {
-				dstDelta, ok = plan.mappings[normalized]
-			}
-		}
-		if !ok || dstDelta == "" {
 			continue
 		}
 		if _, dup := seenDelta[dstDelta]; dup {
@@ -1691,12 +1796,17 @@ func resolveCopiedV3SegmentStats(
 			mlog.Warn(ctx, "manifest stats recomputation unsupported for segment, falling back to manifest copy sizes",
 				mlog.Int64("targetSegmentID", target.GetSegmentId()),
 				mlog.Err(err))
-			return buildCopiedV3SegmentStats(plan.manifest, plan.copiedSizes), nil
+			fallback := buildCopiedV3SegmentStats(plan.manifest, plan.copiedSizes)
+			foldDisjointPBDeltaStats(fallback, source, plan)
+			return fallback, nil
 		}
 		return nil, err
 	}
 	if !snapshotstorage.HasNonEmptySegmentStats(stats) {
-		return buildCopiedV3SegmentStats(plan.manifest, plan.copiedSizes), nil
+		fallback := buildCopiedV3SegmentStats(plan.manifest, plan.copiedSizes)
+		foldDisjointPBDeltaStats(fallback, source, plan)
+		return fallback, nil
 	}
+	foldDisjointPBDeltaStats(stats, source, plan)
 	return stats, nil
 }

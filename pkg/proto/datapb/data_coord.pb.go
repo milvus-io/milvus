@@ -9993,7 +9993,7 @@ type CopySegmentRequest struct {
 	ExternalSpec  string                 `protobuf:"bytes,8,opt,name=external_spec,json=externalSpec,proto3" json:"external_spec,omitempty"`
 	// Shared collection definitions. Older workers receive the legacy per-target field.
 	TargetIndexes []*CopySegmentTargetIndex `protobuf:"bytes,9,rep,name=target_indexes,json=targetIndexes,proto3" json:"target_indexes,omitempty"`
-	// Target collection schema, populated when any source requests recompute_stats.
+	// Collection schema (preferring source snapshot schema) used when any source requests recompute_stats.
 	Schema        *schemapb.CollectionSchema `protobuf:"bytes,10,opt,name=schema,proto3" json:"schema,omitempty"`
 	PluginContext []*commonpb.KeyValuePair   `protobuf:"bytes,11,rep,name=plugin_context,json=pluginContext,proto3" json:"plugin_context,omitempty"`
 }
