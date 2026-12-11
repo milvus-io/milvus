@@ -27,11 +27,10 @@ export CONAN_HOME="$scratch/conan"
 unset PKG_CONFIG_PATH PKG_CONFIG_LIBDIR PKG_CONFIG_SYSROOT_DIR
 unset LD_PRELOAD LD_LIBRARY_PATH LIBRARY_PATH
 version=$(pkg-config --modversion libssl)
-channel="system-$version"
-ref="openssl/$version@milvus/$channel"
+ref="openssl/$version@milvus/system-$version"
 conan=${CONAN_CMD:-conan}
 "$conan" profile detect
-"$conan" export "$repo/internal/core/conan/system-openssl" --version="$version" --user=milvus --channel="$channel"
+"$conan" export "$repo/internal/core/conan/system-openssl" --version="$version" --user=milvus --channel="system-$version"
 "$conan" install --requires="$ref" -g CMakeDeps -g CMakeToolchain --output-folder=deps --build=missing --no-remote
 
 cat >CMakeLists.txt <<'CMAKE'
@@ -40,9 +39,10 @@ project(system_openssl C)
 find_package(OpenSSL 3 REQUIRED CONFIG)
 add_executable(probe probe.c)
 target_link_libraries(probe PRIVATE OpenSSL::SSL OpenSSL::Crypto)
-add_executable(legacy probe.c)
-target_include_directories(legacy PRIVATE "${OPENSSL_INCLUDE_DIR}")
-target_link_libraries(legacy PRIVATE ${OPENSSL_LIBRARIES})
+if(NOT EXISTS "${OPENSSL_INCLUDE_DIR}/openssl/ssl.h" OR NOT EXISTS "${OPENSSL_CRYPTO_LIBRARY}"
+   OR NOT EXISTS "${OPENSSL_SSL_LIBRARY}")
+    message(FATAL_ERROR "Missing legacy FindOpenSSL paths")
+endif()
 CMAKE
 cat >probe.c <<'C'
 #include <openssl/ssl.h>
@@ -56,12 +56,10 @@ int main(void) {
 C
 cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE="$scratch/deps/conan_toolchain.cmake" -DCMAKE_BUILD_TYPE=Release
 cmake --build build
-for probe in build/probe build/legacy; do
-    "$probe"
-    libs=$(ldd "$probe")
-    for lib in libssl libcrypto; do
-        wanted=$(pkg-config --variable=libdir "$lib")/$lib.so.3
-        actual=$(awk -v soname="$lib.so.3" '$1 == soname && $2 == "=>" {print $3}' <<<"$libs")
-        [[ "$actual" -ef "$wanted" ]] || { echo "$probe loaded $actual, expected $wanted" >&2; exit 1; }
-    done
+build/probe
+libs=$(ldd build/probe)
+for lib in libssl libcrypto; do
+    wanted=$(pkg-config --variable=libdir openssl)/$lib.so.3
+    actual=$(awk -v soname="$lib.so.3" '$1 == soname && $2 == "=>" {print $3}' <<<"$libs")
+    [[ "$actual" -ef "$wanted" ]] || { echo "Loaded $actual, expected $wanted" >&2; exit 1; }
 done

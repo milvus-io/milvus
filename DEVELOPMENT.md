@@ -44,13 +44,10 @@ make
 
 The compiled binary will be at `bin/milvus`.
 
-On Linux, use `make install WITH_SSL=system` in a fresh build tree to link
-native OpenSSL consumers against the distribution's shared `libssl.so.3`
-and `libcrypto.so.3`. Install the OpenSSL 3 development package and
-`pkg-config` in the builder. The runtime must supply both shared libraries
-with the symbols used by the build. Omitting `WITH_SSL` uses the pinned
-Conan OpenSSL. For a FIPS image, add `MILVUS_FIPS_ENABLED=ON` to the
-same command. Milvus still builds and verifies its pinned FIPS provider.
+On Linux, use `make install WITH_SSL=system` in a fresh build tree to use
+the distribution's OpenSSL 3 development package and shared libraries.
+See the [FIPS build instructions](docs/design-docs/design_docs/20261126-openssl-fips-provider.md#system-openssl-on-linux)
+to use this option with the validated provider.
 
 ## Building Milvus with Docker
 

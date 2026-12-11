@@ -157,16 +157,11 @@ ifneq ($(filter ON on TRUE True true 1,$(WITH_GPU)),)
     endif
 endif
 
-# An unset selector uses the pinned Conan OpenSSL. The system selector uses
-# the Linux builder's shared OpenSSL libraries throughout the native graph.
-export WITH_SSL
 ifneq ($(WITH_SSL),)
-ifneq ($(WITH_SSL),system)
-$(error WITH_SSL must be system or unset)
+ifneq ($(WITH_SSL)/$(OS),system/Linux)
+$(error WITH_SSL accepts system on Linux or can be left unset)
 endif
-ifneq ($(OS),Linux)
-$(error WITH_SSL=system requires Linux and the OpenSSL 3 development package)
-endif
+# cgo uses the same OpenSSL prefix as the native dependency graph.
 system_openssl_dir := $(PWD)/cmake_build/conan/system-openssl
 override CGO_CPPFLAGS := -I$(system_openssl_dir)/include $(CGO_CPPFLAGS)
 override CGO_LDFLAGS := -L$(system_openssl_dir)/lib $(CGO_LDFLAGS)
@@ -176,16 +171,15 @@ endif
 # All Go artifacts loaded into the same process must use the same snapshot.
 # Go 1.26.10 resolves v1.0.0 to the certified v1.0.0-c2097c7c (CMVP #5247).
 override GO_FIPS_SNAPSHOT := v1.0.0
-override fips_build_tag :=
+override fips_build_tag := $(if $(filter ON,$(MILVUS_FIPS_ENABLED)),milvus_fips)
 ifeq ($(MILVUS_FIPS_ENABLED),ON)
 ifneq ($(filter rpm,$(MAKECMDGOALS)),)
 $(error MILVUS_FIPS_ENABLED=ON requires the Milvus container layout and is not supported by make rpm)
 endif
 	override GOFIPS140 := $(GO_FIPS_SNAPSHOT)
 	export GOFIPS140
-	override fips_build_tag := milvus_fips
 endif
-ifneq ($(filter ON,$(MILVUS_FIPS_ENABLED))$(filter system,$(WITH_SSL)),)
+ifneq ($(strip $(fips_build_tag) $(WITH_SSL)),)
 ifneq ($(findstring ',$(MILVUS_GO_BUILD_TAGS))$(findstring ",$(MILVUS_GO_BUILD_TAGS)),)
 $(error Go build tags must not contain literal quote characters)
 endif
@@ -218,10 +212,8 @@ ifeq (${ENABLE_AZURE}, false)
 endif
 
 milvus: build-cpp print-build-info build-go build-pyudf-runtime-wheel
-ifeq ($(WITH_SSL),system)
-ifneq ($(filter milvus install rpm build-cpp,$(or $(MAKECMDGOALS),milvus)),)
-build-go: | build-cpp
-endif
+ifneq ($(MAKECMDGOALS),build-go)
+build-go: | $(if $(WITH_SSL),build-cpp)
 endif
 ifeq ($(MILVUS_FIPS_ENABLED),ON)
 milvus: build-fips-provider

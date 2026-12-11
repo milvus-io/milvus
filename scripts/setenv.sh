@@ -32,27 +32,6 @@ while [ -h "$SOURCE" ]; do # resolve $SOURCE until the file is no longer a symli
 done
 ROOT_DIR="$( cd -P "$( dirname "$SOURCE" )/.." && pwd )"
 export MILVUS_WORK_DIR=$ROOT_DIR
-# A previous native install is on both the compiler and loader search paths.
-# Mixing modes there can silently pick a different OpenSSL with the same SONAME.
-case "${WITH_SSL:-}" in
-    system)
-        if [[ "$(uname -s)" != Linux ]]; then
-            echo 'WITH_SSL=system requires a native Linux build' >&2
-            return 1
-        fi
-        for libdir in "$ROOT_DIR/cmake_build/lib" "$ROOT_DIR/internal/core/output"/lib{,64} "$ROOT_DIR/lib"; do
-            if [[ -e "$libdir/libcrypto.so.3" || -e "$libdir/libssl.so.3" ]]; then
-                echo "WITH_SSL=system found bundled OpenSSL in $libdir. Use a fresh Milvus build tree." >&2
-                return 1
-            fi
-        done ;;
-    "")
-        if [[ -L "$ROOT_DIR/cmake_build/conan/system-openssl" ]]; then
-            echo 'This tree was built with WITH_SSL=system. Use a fresh tree for bundled OpenSSL.' >&2
-            return 1
-        fi ;;
-    *) echo 'WITH_SSL must be system or unset' >&2; return 1 ;;
-esac
 source "${ROOT_DIR}/scripts/tsan_toolchain.sh" || return 1
 source "${ROOT_DIR}/scripts/sanitizer_env.sh"
 milvus_sanitizer_env "${ROOT_DIR}/internal/core/output" || return 1
@@ -61,6 +40,18 @@ unameOut="$(uname -s)"
 
 case "${unameOut}" in
     Linux*)
+      # The loader searches these directories before the system installation.
+      if [[ "${WITH_SSL:-}" == system ]]; then
+        for libdir in "$ROOT_DIR"/{lib,cmake_build/lib,internal/core/output/lib,internal/core/output/lib64}; do
+          if [[ -e "$libdir/libssl.so.3" || -e "$libdir/libcrypto.so.3" ]]; then
+            echo "Bundled OpenSSL in $libdir. Use a fresh tree for WITH_SSL=system." >&2
+            return 1
+          fi
+        done
+      elif [[ -L "$ROOT_DIR/cmake_build/conan/system-openssl" ]]; then
+        echo "Use a fresh tree to switch from system to bundled OpenSSL." >&2
+        return 1
+      fi
       # check if use asan.
       MILVUS_ENABLE_ASAN_LIB=$(ldd $ROOT_DIR/internal/core/output/lib/libmilvus_core.so | grep asan | awk '{print $3}')
       if [ -n "$MILVUS_ENABLE_ASAN_LIB" ]; then

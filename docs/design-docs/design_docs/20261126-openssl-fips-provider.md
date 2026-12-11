@@ -37,6 +37,14 @@ version requirements. This build uses the 3.1.2 provider with the current
 Conan libraries. An upgrade to OpenSSL 3.5 LTS can target the 3.5.9 provider
 covered by [CMVP certificate #5586](https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/5586).
 
+### System OpenSSL on Linux
+
+Run `make install WITH_SSL=system MILVUS_FIPS_ENABLED=ON` in a fresh build
+tree to link native dependencies and cgo against the distribution's OpenSSL 3
+development package. The runtime image supplies compatible `libssl.so.3`
+and `libcrypto.so.3`. The FIPS build still installs the validated 3.1.2
+provider and its integrity configuration. Omitting `WITH_SSL` selects Conan.
+
 ## Startup and TLS
 
 Milvus loads `openssl-fips.cnf` before starting service roles.

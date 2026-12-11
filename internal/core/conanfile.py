@@ -230,7 +230,6 @@ class MilvusConan(ConanFile):
         openssl = self.dependencies["openssl"]
         system_openssl = self._system_openssl_ref
         if system_openssl:
-            tc.variables["MILVUS_CONAN_WITH_SSL"] = "system"
             # cgo uses this same prefix for its compiler and linker flags.
             with tempfile.TemporaryDirectory(dir=self.generators_folder) as tmp:
                 link = os.path.join(tmp, "system-openssl")

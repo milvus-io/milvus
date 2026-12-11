@@ -28,9 +28,8 @@ if [[ "${MILVUS_FIPS_ENABLED:-OFF}" == "ON" ]]; then
     fi
 fi
 
-if [[ "${WITH_SSL:-}" == system && -e "$LIBRARY_PATH/libcrypto.so.3" ]]; then
-    # LIBRARY_PATH names the staging directory here, but can also be inherited
-    # as a system linker path by callers that invoke this script directly.
+if [[ "${WITH_SSL:-}" == system ]]; then
+    # Never remove files from the system installation when cleaning a staging tree.
     system_libdir=$(env -u PKG_CONFIG_PATH -u PKG_CONFIG_LIBDIR -u PKG_CONFIG_SYSROOT_DIR \
         pkg-config --variable=libdir libcrypto)
     if [[ "$LIBRARY_PATH" -ef "$system_libdir" ]]; then
@@ -83,9 +82,6 @@ if [[ "${WITH_SSL:-}" == system ]]; then
     # A reused staging directory may still contain the Conan libraries and providers.
     rm -f -- "$LIBRARY_PATH"/libssl.so* "$LIBRARY_PATH"/libcrypto.so*
     rm -rf -- "$LIBRARY_PATH/ossl-modules"
-    install -m 0644 "$(dirname "$0")/prepare_system_openssl_image.sh" "$LIBRARY_PATH/"
-else
-    rm -f -- "$LIBRARY_PATH/prepare_system_openssl_image.sh"
 fi
 if [[ "${MILVUS_FIPS_ENABLED:-OFF}" == "ON" ]]; then
     install -d "$LIBRARY_PATH/ossl-modules"
