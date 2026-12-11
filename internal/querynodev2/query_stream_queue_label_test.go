@@ -87,7 +87,8 @@ func TestQuerySegmentsPreservesQueueLabel(t *testing.T) {
 				Req:         &internalpb.RetrieveRequest{Base: &commonpb.MsgBase{}, CollectionID: 1, QueryLabel: label},
 			})
 			require.NoError(t, err)
-			require.ErrorIs(t, merr.Error(resp.GetStatus()), context.Canceled)
+			require.Equal(t, merr.CanceledCode, resp.GetStatus().GetCode())
+			require.ErrorContains(t, merr.Error(resp.GetStatus()), context.Canceled.Error())
 			require.IsType(t, &tasks.QueryTask{}, capture.task)
 			want := label
 			if want == "" {
