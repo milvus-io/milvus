@@ -551,9 +551,8 @@ func (b *broadcastTask) FastAck(ctx context.Context, broadcastResult map[string]
 	b.mu.Lock()
 	b.ObserveBroadcastDone()
 
-	if b.header().AckSyncUp {
-		// Because the ack sync up is enabled, the ack operation want to be synced up at comsuming side of streaming node,
-		// so we can not make a fast ack operation here to speed up the ack operation.
+	if b.header().AckMode != message.BroadcastAckModeNone {
+		// SYNC_UP and BARRIER require a consuming-side ACK.
 		b.mu.Unlock()
 		return nil
 	}

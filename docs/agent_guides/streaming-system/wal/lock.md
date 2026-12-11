@@ -49,3 +49,5 @@ See [Local Flush Control](local-flush.md).
 ## Key Packages
 
 - `internal/streamingnode/server/wal/interceptors/lock/` — `lockAppendInterceptor`, builder
+
+The message type determines append lock scope and transaction cleanup for all three broadcast ACK modes. Selecting BARRIER alone adds no exclusive lock or transaction abort. See [Broadcast ACK ordering modes](../../../design-docs/design_docs/wal/broadcast_ack_mode.md).

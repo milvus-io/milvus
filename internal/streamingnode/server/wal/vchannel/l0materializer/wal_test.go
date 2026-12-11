@@ -36,7 +36,11 @@ import (
 )
 
 func walDelete(tt uint64) message.ImmutableMessage {
-	return message.NewDeleteMessageBuilderV1().WithVChannel("v1").WithHeader(&message.DeleteMessageHeader{CollectionId: 1, Rows: 1}).WithBody(&msgpb.DeleteRequest{CollectionID: 1, PartitionID: 10, PrimaryKeys: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1}}}}, Timestamps: []uint64{tt}}).MustBuildMutable().WithTimeTick(tt).WithLastConfirmed(rmq.NewRmqID(int64(tt - 1))).IntoImmutableMessage(rmq.NewRmqID(int64(tt)))
+	return walDeleteOn("v1", tt)
+}
+
+func walDeleteOn(vchannel string, tt uint64) message.ImmutableMessage {
+	return message.NewDeleteMessageBuilderV1().WithVChannel(vchannel).WithHeader(&message.DeleteMessageHeader{CollectionId: 1, Rows: 1}).WithBody(&msgpb.DeleteRequest{CollectionID: 1, PartitionID: 10, PrimaryKeys: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1}}}}, Timestamps: []uint64{tt}}).MustBuildMutable().WithTimeTick(tt).WithLastConfirmed(rmq.NewRmqID(int64(tt - 1))).IntoImmutableMessage(rmq.NewRmqID(int64(tt)))
 }
 
 func walFlush(tt uint64) message.ImmutableMessage {
@@ -45,6 +49,9 @@ func walFlush(tt uint64) message.ImmutableMessage {
 
 func TestWALMaterializerExplicitMessagesSplitQueuedDeletes(t *testing.T) {
 	for name, build := range map[string]func() message.MutableMessage{
+		"SnapshotBarrier": func() message.MutableMessage {
+			return message.NewCreateSnapshotMessageBuilderV2().WithHeader(&message.CreateSnapshotMessageHeader{}).WithBody(&message.CreateSnapshotMessageBody{}).WithBroadcast([]string{"v1"}, message.OptBuildBroadcastAckBarrier()).MustBuildBroadcast().WithBroadcastID(42).SplitIntoMutableMessage()[0]
+		},
 		"ManualFlush": func() message.MutableMessage {
 			return message.NewManualFlushMessageBuilderV2().WithVChannel("v1").WithHeader(&message.ManualFlushMessageHeader{}).WithBody(&message.ManualFlushMessageBody{}).MustBuildMutable()
 		},

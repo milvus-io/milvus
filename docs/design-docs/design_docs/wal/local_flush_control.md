@@ -32,10 +32,8 @@ permanent dropped-collection tombstones in the write path.
 Only an unreplicable, locally originated ManualFlush treats the shard manager's
 ErrCollectionNotFound as an empty flush. It still appends a real WAL record with
 empty SegmentIds and AckSyncUp. This is best effort for an already dropped
-collection: there is no remaining Flush work, and success does not additionally
-promise that the preceding Drop has completed persistence or ACK. BroadcastAck
-retains normal ResourceKey ordering without a special VChannel dependency; if a
-replicated rename changed the name keys, the empty Flush may ACK ahead of Drop.
+collection. Its consuming ACK waits for the preceding Drop on the same VChannel,
+even when a replicated rename changes the collection-name resource keys.
 The unfinished Drop still blocks the global recovery checkpoint through its own
 handle. Other errors and historical/replicated flushes retain their existing
 append-error behavior. Replicated DDL does not acquire the local API resource
