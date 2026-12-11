@@ -26,6 +26,7 @@ from chaos.checker import (
     SearchChecker,
     SnapshotChecker,
     SnapshotRestoreChecker,
+    StructArrayTextMatchChecker,
     TextMatchChecker,
     UpsertChecker,
     configure_heavy_operation_schedules,
@@ -133,6 +134,9 @@ class TestOperations(TestBase):
             Op.null_vector_query: NullVectorQueryChecker(collection_name=c_name),
             Op.add_vector_field: AddVectorFieldChecker(collection_name=c_name),
         }
+        stm_checker = StructArrayTextMatchChecker()
+        if stm_checker.supported:
+            checkers[Op.struct_array_text_match] = stm_checker
         configure_heavy_operation_schedules(checkers)
         # The single-request workload creates the recovery collection; creating
         # one per concurrent worker would multiply the post-chaos workload.
