@@ -31,6 +31,7 @@ import (
 	"github.com/milvus-io/milvus/internal/querynodev2/pkoracle"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/grpcclient"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -420,7 +421,7 @@ func (sd *shardDelegator) applyDeleteBatch(ctx context.Context,
 					Timestamps:   delData.Timestamps,
 					Scope:        scope,
 				})
-				if errors.Is(err, merr.ErrNodeNotFound) {
+				if errors.Is(err, merr.ErrNodeNotFound) || grpcclient.IsConnectionClosingErr(err) {
 					log.Warn(ctx, "try to delete data on non-exist node")
 					// cancel other request
 					cancel()

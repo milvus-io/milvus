@@ -668,3 +668,44 @@ func TestSyncIndexMeta_SkipsWorkerEvictedMidCall(t *testing.T) {
 	require.NoError(t, err)
 	require.Eventually(t, deadStopped.Load, time.Second, time.Millisecond)
 }
+
+func TestApplyDelete_StopsRetryingOnConnectionClosing(t *testing.T) {
+	paramtable.Init()
+	paramtable.SetNodeID(75)
+
+	delData := DeleteData{
+		PartitionID: 10,
+		PrimaryKeys: []storage.PrimaryKey{storage.NewInt64PrimaryKey(1)},
+		Timestamps:  []uint64{100},
+		RowCount:    1,
+	}
+	entries := []SegmentEntry{{SegmentID: 1, PartitionID: 10, NodeID: 84, Version: 1}}
+
+	t.Run("applyDelete", func(t *testing.T) {
+		worker := cluster.NewMockWorker(t)
+		worker.EXPECT().Delete(mock.Anything, mock.Anything).Return(grpc.ErrClientConnClosing).Once()
+
+		sd := &shardDelegator{
+			collectionID: 1000,
+			vchannelName: "ch-delete-closing",
+			lifetime:     lifetime.NewLifetime(lifetime.Working),
+		}
+		failed := sd.applyDelete(context.Background(), 84, worker, func(int64) (DeleteData, bool) {
+			return delData, true
+		}, entries, querypb.DataScope_Historical)
+		assert.Equal(t, []int64{1}, failed)
+	})
+
+	t.Run("applyDeleteBatch", func(t *testing.T) {
+		worker := cluster.NewMockWorker(t)
+		worker.EXPECT().DeleteBatch(mock.Anything, mock.Anything).Return(nil, grpc.ErrClientConnClosing).Once()
+
+		sd := &shardDelegator{
+			collectionID: 1000,
+			vchannelName: "ch-delete-batch-closing",
+			lifetime:     lifetime.NewLifetime(lifetime.Working),
+		}
+		failed := sd.applyDeleteBatch(context.Background(), 84, worker, []*DeleteData{&delData}, entries, querypb.DataScope_Historical)
+		assert.Empty(t, failed)
+	})
+}
