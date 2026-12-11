@@ -727,11 +727,8 @@ VectorMemIndex<T>::Prepare(const Config& config) {
             AssertInfo(dim == 0 || dim == data->get_dim(),
                        "inconsistent dim value between field datas!");
             dim = data->get_dim();
-            if (elem_type_ == DataType::NONE) {
-                total_size += data->DataSize();
-            } else {
-                total_size += data->Size();
-            }
+            // Validity is owned separately from the transferred vector payload.
+            total_size += data->DataSize();
         }
         if (nullable && total_valid_rows == 0) {
             auto dataset = prepare_dataset(GenDataset(0, dim, nullptr));
