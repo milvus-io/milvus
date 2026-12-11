@@ -164,46 +164,69 @@ func (w *queueWaitWindow) sustainedWaitFor(now time.Time, headWait, window time.
 	return min(w.samples[w.head].wait, headWait)
 }
 
+// initialWaitNode links a pending initial stageRequest into its resource
+// class's initialWaitTracker doubly-linked list so cancellations, failures,
+// and out-of-order NQ-batch dispatches behind a live head unlink in O(1)
+// without retaining completed requests in memory. Guarded by SQScheduler.mu.
+type initialWaitNode struct {
+	waitPrev   *stageRequest
+	waitNext   *stageRequest
+	waitQueued bool
+}
+
 // initialWaitTracker maintains per-resource-class (CPU or GPU) sustained queue
 // wait state for initial (non-continuation) stages under SQScheduler.mu.
-// Keeping initial stages in admission order lets admission inspect the oldest
-// waiting initial stage in amortized O(1) without higher-priority continuation
-// stages jumping to the top of the heap and masking backlog.
+// Keeping pending initial stages in an intrusive admission-order doubly-linked
+// list lets admission inspect the oldest waiting initial stage in O(1) without
+// higher-priority continuation stages masking backlog, while removing canceled
+// or dispatched stages behind a live head immediately in O(1).
 type initialWaitTracker struct {
-	window  queueWaitWindow
-	pending []*stageRequest
-	head    int
+	window queueWaitWindow
+	first  *stageRequest
+	last   *stageRequest
+	length int
 }
 
 func (t *initialWaitTracker) headRequest() *stageRequest {
-	for t.head < len(t.pending) {
-		r := t.pending[t.head]
-		if r.err == nil && r.pending > 0 {
-			t.compact()
-			return r
-		}
-		t.pending[t.head] = nil
-		t.head++
-	}
-	if t.head > 0 {
-		t.pending = t.pending[:0]
-		t.head = 0
-	}
-	return nil
-}
-
-func (t *initialWaitTracker) compact() {
-	if t.head >= 64 && t.head*2 >= len(t.pending) {
-		n := copy(t.pending, t.pending[t.head:])
-		clear(t.pending[n:])
-		t.pending = t.pending[:n]
-		t.head = 0
-	}
+	return t.first
 }
 
 func (t *initialWaitTracker) push(r *stageRequest, now time.Time) {
-	if t.headRequest() == nil {
+	if r.waitQueued {
+		return
+	}
+	if t.first == nil {
 		t.window.record(now, 0)
 	}
-	t.pending = append(t.pending, r)
+	r.waitPrev = t.last
+	r.waitNext = nil
+	r.waitQueued = true
+	if t.last == nil {
+		t.first = r
+	} else {
+		t.last.waitNext = r
+	}
+	t.last = r
+	t.length++
+}
+
+func (t *initialWaitTracker) remove(r *stageRequest) bool {
+	if !r.waitQueued {
+		return false
+	}
+	if r.waitPrev == nil {
+		t.first = r.waitNext
+	} else {
+		r.waitPrev.waitNext = r.waitNext
+	}
+	if r.waitNext == nil {
+		t.last = r.waitPrev
+	} else {
+		r.waitNext.waitPrev = r.waitPrev
+	}
+	r.waitPrev = nil
+	r.waitNext = nil
+	r.waitQueued = false
+	t.length--
+	return true
 }

@@ -39,6 +39,7 @@ type SQScheduler struct {
 // A stageRequest tracks one submitted stage or one subscriber awaiting its result.
 type stageRequest struct {
 	queuePosition
+	initialWaitNode
 	ctx          context.Context
 	entries      []*stageTask // in stage input order
 	pending      int
@@ -303,8 +304,9 @@ func (s *SQScheduler) removePending(r *stageRequest, outcome string, now time.Ti
 		}
 	}
 	r.pending -= count
-	if !r.continuation && count > 0 {
+	if !r.continuation && r.waitQueued {
 		tracker := s.waitTracker(r.gpu)
+		tracker.remove(r)
 		if tracker.headRequest() == nil {
 			tracker.window.record(now, 0)
 		}
@@ -410,6 +412,9 @@ func (s *SQScheduler) dispatchLoop() {
 			entry.request.pending--
 			if !entry.request.continuation {
 				anyInitialDispatched = true
+				if entry.request.pending == 0 {
+					s.waitTracker(entry.request.gpu).remove(entry.request)
+				}
 			}
 			owner := entry.request.owner
 			if owner.queueTimer != nil && !owner.hasPendingInitial() {

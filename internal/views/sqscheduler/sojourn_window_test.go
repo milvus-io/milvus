@@ -260,7 +260,7 @@ func TestSQSchedulerCPUGPUIsolatedWaitWindows(t *testing.T) {
 	cpuIncoming := newStageRequest(t.Context(), "query", 1)
 
 	s.mu.Lock()
-	s.gpuWait.pending = []*stageRequest{gpuHead}
+	s.gpuWait.push(gpuHead, now.Add(-200*time.Millisecond))
 	s.gpuWait.window.record(now.Add(-10*time.Millisecond), 150*time.Millisecond)
 
 	// GPU backlog refuses GPU initial stages, but leaves CPU initial stages open.
@@ -378,6 +378,108 @@ func TestSQSchedulerExpiredHeadCleanedBeforeAdmission(t *testing.T) {
 	headBegin.Payload.Close()
 	s.Close()
 	require.True(t, viewerrorIsShutdown(receive(t, blocker)))
+}
+
+func TestInitialWaitTrackerUnlink(t *testing.T) {
+	var tracker initialWaitTracker
+	base := time.Unix(1_700_000_000, 0)
+	a := &stageRequest{}
+	b := &stageRequest{}
+	c := &stageRequest{}
+
+	tracker.push(a, base)
+	tracker.push(b, base.Add(time.Millisecond))
+	tracker.push(c, base.Add(2*time.Millisecond))
+	require.Equal(t, 3, tracker.length)
+	require.Same(t, a, tracker.headRequest())
+
+	// Remove middle element: head stays a, tail stays c, b links cleared.
+	require.True(t, tracker.remove(b))
+	require.False(t, tracker.remove(b))
+	require.Nil(t, b.waitPrev)
+	require.Nil(t, b.waitNext)
+	require.False(t, b.waitQueued)
+	require.Equal(t, 2, tracker.length)
+	require.Same(t, a, tracker.first)
+	require.Same(t, c, tracker.last)
+	require.Same(t, c, a.waitNext)
+	require.Same(t, a, c.waitPrev)
+
+	// Remove tail element: head and tail both become a.
+	require.True(t, tracker.remove(c))
+	require.Nil(t, c.waitPrev)
+	require.Nil(t, c.waitNext)
+	require.Equal(t, 1, tracker.length)
+	require.Same(t, a, tracker.first)
+	require.Same(t, a, tracker.last)
+	require.Nil(t, a.waitNext)
+
+	// Remove head element: list becomes empty.
+	require.True(t, tracker.remove(a))
+	require.Equal(t, 0, tracker.length)
+	require.Nil(t, tracker.headRequest())
+	require.Nil(t, tracker.last)
+}
+
+func TestSQSchedulerWaitTrackerUnlinksCanceledBehindStuckHead(t *testing.T) {
+	paramtable.Init()
+	cfg := &paramtable.Get().QueryNodeCfg
+	setExecutionSlots(t, "1")
+	temporaryConfig(t, &cfg.MaxQueueWaitRatio, "0")
+
+	s := NewSQScheduler(736, metrics.QueryNodeSQScheduler)
+	defer s.Close()
+
+	// Occupy the sole execution slot so queued work stays pending.
+	gate, entered := make(chan struct{}), make(chan int, 1)
+	blocker := launchRead(s, blockingRead(t.Context(), "search", 1, entered, gate))
+	receive(t, entered)
+
+	// Pin one live initial stage at the head of the queue.
+	headEntered := make(chan int, 1)
+	headBegin, err := s.BeginSQ(t.Context(), SQInput[SQMeta]{})
+	require.NoError(t, err)
+	headReq := blockingRead(headBegin.Payload.ctx, "query", 1, headEntered, closedGate())
+	headStages, err := s.submitBatch(headBegin.Payload, []*stageRequest{headReq})
+	require.NoError(t, err)
+
+	// Repeatedly submit and cancel initial stages behind the pinned head.
+	const canceledRuns = 64
+	for range canceledRuns {
+		reqCtx, cancel := context.WithCancel(t.Context())
+		begin, err := s.BeginSQ(reqCtx, SQInput[SQMeta]{})
+		require.NoError(t, err)
+		req := blockingRead(begin.Payload.ctx, "search", 1, make(chan int, 1), closedGate())
+		stages, err := s.submitBatch(begin.Payload, []*stageRequest{req})
+		require.NoError(t, err)
+
+		cancel()
+		receive(t, stages[0].done)
+		begin.Payload.Close()
+		require.False(t, req.waitQueued, "canceled request must be unlinked immediately")
+		require.Nil(t, req.waitPrev)
+		require.Nil(t, req.waitNext)
+	}
+
+	s.mu.Lock()
+	require.Equal(t, 1, s.cpuWait.length, "tracker must hold only the pinned head")
+	require.Same(t, headReq, s.cpuWait.first)
+	require.Same(t, headReq, s.cpuWait.last)
+	require.Nil(t, headReq.waitPrev)
+	require.Nil(t, headReq.waitNext)
+	s.mu.Unlock()
+
+	// Unblock the slot and let the pinned head drain cleanly.
+	close(gate)
+	require.NoError(t, receive(t, blocker))
+	receive(t, headStages[0].done)
+	headBegin.Payload.Close()
+
+	s.mu.Lock()
+	require.Equal(t, 0, s.cpuWait.length)
+	require.Nil(t, s.cpuWait.first)
+	require.Nil(t, s.cpuWait.last)
+	s.mu.Unlock()
 }
 
 func viewerrorIsShutdown(err error) bool {
