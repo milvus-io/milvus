@@ -366,6 +366,19 @@ class SegcoreConfig {
         return enable_gis_split_fusion_;
     }
 
+    // How long a growing text index may keep inserted rows uncommitted (and
+    // so invisible to text match) before an insert or query commits them.
+    // Read when a growing segment creates the index.
+    void
+    set_growing_text_commit_interval_ms(int64_t interval_ms) {
+        growing_text_commit_interval_ms_ = interval_ms;
+    }
+
+    int64_t
+    get_growing_text_commit_interval_ms() const {
+        return growing_text_commit_interval_ms_;
+    }
+
  private:
     inline static const std::unordered_set<std::string>
         valid_dense_vector_index_type = {
@@ -386,6 +399,7 @@ class SegcoreConfig {
     inline static int32_t interim_index_target_version_ = -1;
     inline static bool enable_growing_source_flush_ = false;
     inline static int64_t chunk_rows_ = 32 * 1024;
+    inline static int64_t growing_text_commit_interval_ms_ = 200;
     inline static int64_t nlist_ = 100;
     inline static int64_t nprobe_ = 4;
     inline static int64_t sub_dim_ = 2;
