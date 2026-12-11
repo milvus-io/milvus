@@ -6878,14 +6878,15 @@ TEST(SealedSegmentCowState, ResolvesCompleteVortexGroupsPerSchemaSnapshot) {
     diff.column_groups_to_lazyreplace = {{3, {FieldId(103)}}};
     const auto physical =
         sealed->TestPrepareColumnGroupLoads(load_info, diff, schema);
-    EXPECT_EQ(physical.formats, expected);
-    EXPECT_TRUE(physical.lazyload.empty());
-    ASSERT_EQ(physical.load.size(), 2);
-    EXPECT_EQ(physical.load[0], diff.column_groups_to_load[1]);
-    EXPECT_EQ(physical.load[1].first, 2);
-    EXPECT_EQ(physical.load[1].second,
+    EXPECT_EQ(physical.column_group_formats, expected);
+    EXPECT_TRUE(physical.column_groups_to_lazyload.empty());
+    ASSERT_EQ(physical.column_groups_to_load.size(), 2);
+    EXPECT_EQ(physical.column_groups_to_load[0], diff.column_groups_to_load[1]);
+    EXPECT_EQ(physical.column_groups_to_load[1].first, 2);
+    EXPECT_EQ(physical.column_groups_to_load[1].second,
               (std::vector<FieldId>{FieldId(101), FieldId(102)}));
-    EXPECT_EQ(physical.lazyreplace, diff.column_groups_to_lazyreplace);
+    EXPECT_EQ(physical.column_groups_to_lazyreplace,
+              diff.column_groups_to_lazyreplace);
     // Logical actions retain their original projections for offsets/retirement.
     EXPECT_EQ(diff.column_groups_to_load[0].second,
               (std::vector<FieldId>{FieldId(101)}));
@@ -6895,18 +6896,34 @@ TEST(SealedSegmentCowState, ResolvesCompleteVortexGroupsPerSchemaSnapshot) {
     diff.column_groups_to_replace = {{2, {FieldId(102)}}};
     const auto replacement =
         sealed->TestPrepareColumnGroupLoads(load_info, diff, schema);
-    ASSERT_EQ(replacement.replace.size(), 1);
-    EXPECT_EQ(replacement.replace[0], physical.load[1]);
-    ASSERT_EQ(replacement.load.size(), 1);
-    EXPECT_EQ(replacement.load[0], physical.load[0]);
+    ASSERT_EQ(replacement.column_groups_to_replace.size(), 1);
+    EXPECT_EQ(replacement.column_groups_to_replace[0],
+              physical.column_groups_to_load[1]);
+    ASSERT_EQ(replacement.column_groups_to_load.size(), 1);
+    EXPECT_EQ(replacement.column_groups_to_load[0],
+              physical.column_groups_to_load[0]);
 
     diff.deferred_column_groups.insert(diff.column_groups_to_load[0]);
     const auto deferred =
         sealed->TestPrepareColumnGroupLoads(load_info, diff, schema);
-    EXPECT_EQ(deferred.formats[2], Format::Default);
-    EXPECT_EQ(deferred.load, diff.column_groups_to_load);
-    EXPECT_EQ(deferred.lazyload, diff.column_groups_to_lazyload);
-    EXPECT_EQ(deferred.replace, diff.column_groups_to_replace);
+    EXPECT_EQ(deferred.column_group_formats[2], Format::Default);
+    EXPECT_EQ(deferred.column_groups_to_load, diff.column_groups_to_load);
+    EXPECT_EQ(deferred.column_groups_to_lazyload,
+              diff.column_groups_to_lazyload);
+    EXPECT_EQ(deferred.column_groups_to_replace, diff.column_groups_to_replace);
+
+    SegmentLoadInfo scoped_info(load_proto, schema, LoadScope({101}));
+    scoped_info.SetColumnGroupsForTesting(groups);
+    LoadDiff scoped_diff;
+    scoped_diff.column_groups_to_load = {{2, {FieldId(101)}}};
+    const auto scoped =
+        sealed->TestPrepareColumnGroupLoads(scoped_info, scoped_diff, schema);
+    EXPECT_EQ(scoped.schema_fields_to_drop,
+              (std::vector<FieldId>{FieldId(102)}));
+    EXPECT_EQ(scoped.loaded_column_fields,
+              (std::unordered_set<FieldId>{FieldId(101)}));
+    EXPECT_EQ(scoped.column_groups_to_load[0].second,
+              (std::vector<FieldId>{FieldId(101), FieldId(102)}));
 
     // A Raw alias excludes its entire group, including a Vortex-only projection.
     schema_proto.mutable_fields(2)->mutable_type_params(0)->set_value(
