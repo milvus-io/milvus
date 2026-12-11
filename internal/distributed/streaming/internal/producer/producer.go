@@ -137,6 +137,9 @@ func (p *ResumableProducer) produceInternal(ctx context.Context, msg message.Mut
 	// resend could conflict with its own successful first append.
 	localCAS := isLocalCASAutocommit(msg)
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, errors.Mark(err, errs.ErrCanceledOrDeadlineExceed)
+		}
 		// get producer.
 		producerHandler, err := p.producer.GetProducerAfterAvailable(ctx)
 		if err != nil {
@@ -185,6 +188,16 @@ func (p *ResumableProducer) produceInternal(ctx context.Context, msg message.Mut
 					return nil, errors.Mark(err, errs.ErrCanceledOrDeadlineExceed)
 				}
 				continue // Admission rejection did not reach WAL.
+			}
+			if (sErr.IsFenced() || sErr.IsOnShutdown()) && producerHandler.IsAvailable() {
+				// A local WAL can reject writes during SealHandoff or the
+				// fenced grace window before availableCtx closes; park until it
+				// becomes unavailable or the caller cancels instead of spinning.
+				select {
+				case <-ctx.Done():
+					return nil, errors.Mark(ctx.Err(), errs.ErrCanceledOrDeadlineExceed)
+				case <-producerHandler.Available():
+				}
 			}
 		}
 	}

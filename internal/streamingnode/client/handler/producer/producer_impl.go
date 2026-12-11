@@ -134,15 +134,11 @@ func (p *producerImpl) Append(ctx context.Context, msg message.MutableMessage) (
 	if err := ctx.Err(); err != nil {
 		return nil, status.MarkAppendNotSubmitted(err)
 	}
-	// Snapshot properties before handing off to sendLoop so SendProduceMessage
-	// (OverwriteTraceContext + gRPC marshal) never shares or mutates the
-	// caller's map if ctx is canceled after hand-off. Payload bytes are immutable.
-	protoMsg := msg.IntoMessageProto()
-	props := make(map[string]string, len(protoMsg.GetProperties())+1)
-	for k, v := range protoMsg.GetProperties() {
-		props[k] = v
-	}
-	sendMsg := message.NewMutableMessageBeforeAppend(protoMsg.GetPayload(), props)
+	// Clone before handing off to sendLoop so SendProduceMessage
+	// (OverwriteTraceContext + gRPC marshal) shares wirePayload copy-on-write
+	// and never shares or mutates the caller's properties map or framed header
+	// bytes if ctx is canceled after hand-off.
+	sendMsg := message.CloneMutableMessage(msg)
 
 	respCh := make(chan produceResponse, 1)
 	req := &produceRequest{

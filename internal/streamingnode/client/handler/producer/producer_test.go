@@ -281,6 +281,7 @@ func TestProducerAppendCancelAfterHandoffDoesNotRaceProperties(t *testing.T) {
 	sendEntered := make(chan struct{})
 	releaseSend := make(chan struct{})
 	sentSCCh := make(chan trace.SpanContext, 1)
+	sentCollectionIDCh := make(chan int64, 1)
 	var releaseOnce sync.Once
 	release := func() {
 		releaseOnce.Do(func() { close(releaseSend) })
@@ -290,11 +291,15 @@ func TestProducerAppendCancelAfterHandoffDoesNotRaceProperties(t *testing.T) {
 			return nil
 		}
 		close(sendEntered)
-		// Concurrently read the serialized properties map while the caller mutates
-		// its own msg after cancellation, then report the transmitted trace context.
+		// Concurrently read the serialized properties map and framed payload
+		// bytes while the caller mutates its own msg after cancellation, then
+		// report the transmitted trace context and header.
 		for {
 			for k, v := range pr.GetProduce().GetMessage().GetProperties() {
 				_ = k + v
+			}
+			for _, b := range pr.GetProduce().GetMessage().GetPayload() {
+				_ = b
 			}
 			select {
 			case <-releaseSend:
@@ -305,6 +310,7 @@ func TestProducerAppendCancelAfterHandoffDoesNotRaceProperties(t *testing.T) {
 					serializedMsg.GetProperties(),
 				)
 				sentSCCh <- trace.SpanContextFromContext(message.ExtractTraceContext(context.Background(), serializedImmutable))
+				sentCollectionIDCh <- message.MustAsImmutableUpsertMessageV2(serializedImmutable).Header().GetCollectionId()
 				return nil
 			default:
 				runtime.Gosched()
@@ -345,6 +351,9 @@ func TestProducerAppendCancelAfterHandoffDoesNotRaceProperties(t *testing.T) {
 		WithHeader(&message.UpsertMessageHeader{CollectionId: 1}).
 		WithBody(&message.UpsertMessageBody{}).
 		MustBuildMutable()
+	// Pre-materialize wirePayload on the caller's message so an unshared
+	// IntoMessageProto snapshot would race with an in-place OverwriteHeader.
+	_ = msg.IntoMessageProto()
 
 	appendErrCh := make(chan error, 1)
 	go func() {
@@ -358,13 +367,15 @@ func TestProducerAppendCancelAfterHandoffDoesNotRaceProperties(t *testing.T) {
 	require.ErrorIs(t, appendErr, context.Canceled)
 	require.False(t, status.IsAppendNotSubmitted(appendErr))
 
-	// Concurrently read and mutate caller's msg properties (as Proxy response
-	// handling or retry does) while sendLoop is still marshaling its own copy.
+	// Concurrently read and mutate caller's msg properties and framed header
+	// (as Proxy response handling or retry does) while sendLoop is still
+	// marshaling its own copy.
 	require.Equal(t, "test-v", msg.VChannel())
 	require.Equal(t, message.MessageTypeUpsert, msg.MessageType())
 	otherCtx, otherSpan := otel.Tracer("test").Start(context.Background(), "caller-after-cancel")
 	otherSC := trace.SpanContextFromContext(otherCtx)
 	message.OverwriteTraceContext(otherCtx, msg)
+	message.MustAsMutableUpsertMessageV2(msg).OverwriteHeader(&message.UpsertMessageHeader{CollectionId: 99})
 	otherSpan.End()
 
 	release()
@@ -372,6 +383,7 @@ func TestProducerAppendCancelAfterHandoffDoesNotRaceProperties(t *testing.T) {
 	require.Equal(t, distSC.TraceID(), sentSC.TraceID())
 	require.Equal(t, distSC.SpanID(), sentSC.SpanID())
 	require.NotEqual(t, otherSC.TraceID(), sentSC.TraceID())
+	require.EqualValues(t, 1, <-sentCollectionIDCh)
 }
 
 func TestProducerAppendMarksPreSubmissionFailures(t *testing.T) {

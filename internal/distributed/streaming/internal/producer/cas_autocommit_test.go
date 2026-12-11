@@ -4,7 +4,9 @@ import (
 	"context"
 	"io"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/mock"
@@ -153,10 +155,36 @@ func TestCASAutocommitRetriesPreSubmissionFailures(t *testing.T) {
 		status.NewInner("producer recv arm is closed"),
 	} {
 		t.Run(cause.Error(), func(t *testing.T) {
-			p := mock_producer.NewMockProducer(t)
-			first := p.EXPECT().Append(mock.Anything, mock.Anything).Return(nil, status.MarkAppendNotSubmitted(cause)).Once()
-			p.EXPECT().Append(mock.Anything, mock.Anything).Return(&types.AppendResult{TimeTick: 123}, nil).Once().NotBefore(first)
-			result, err := casTestProducer(t, p).produceInternal(t.Context(), producerCASUpsert(t))
+			availCh := make(chan struct{})
+			var available atomic.Bool
+			available.Store(true)
+			firstP := mock_producer.NewMockProducer(t)
+			firstP.EXPECT().Available().Return(availCh).Maybe()
+			firstP.EXPECT().IsAvailable().RunAndReturn(available.Load).Maybe()
+			firstP.EXPECT().Close().Return().Maybe()
+			firstP.EXPECT().Append(mock.Anything, mock.Anything).RunAndReturn(func(context.Context, message.MutableMessage) (*types.AppendResult, error) {
+				if available.Swap(false) {
+					close(availCh)
+				}
+				return nil, status.MarkAppendNotSubmitted(cause)
+			}).Once()
+
+			secondP := mock_producer.NewMockProducer(t)
+			secondP.EXPECT().Available().Return(make(chan struct{})).Maybe()
+			secondP.EXPECT().IsAvailable().Return(true).Maybe()
+			secondP.EXPECT().Close().Return().Maybe()
+			secondP.EXPECT().Append(mock.Anything, mock.Anything).Return(&types.AppendResult{TimeTick: 123}, nil).Once()
+
+			var calls atomic.Int32
+			rp := NewResumableProducer(func(context.Context, *handler.ProducerOptions) (handlerproducer.Producer, error) {
+				if calls.Add(1) == 1 {
+					return firstP, nil
+				}
+				return secondP, nil
+			}, &ProducerOptions{PChannel: "test"})
+			t.Cleanup(rp.Close)
+
+			result, err := rp.produceInternal(t.Context(), producerCASUpsert(t))
 			require.NoError(t, err)
 			require.EqualValues(t, 123, result.TimeTick)
 		})
@@ -205,22 +233,43 @@ func newLocalCASProducerHandler(t *testing.T, mockWAL *mock_wal.MockWAL) handler
 }
 
 func TestCASAutocommitLocalWALPreAndPostSubmission(t *testing.T) {
-	t.Run("retries pre-submission fenced and shutdown", func(t *testing.T) {
+	t.Run("retries pre-submission fenced and shutdown after WAL turns unavailable", func(t *testing.T) {
 		for _, cause := range []error{
 			status.NewOnShutdownError("wal is on shutdown"),
 			status.NewChannelFenced("test"),
 		} {
 			t.Run(cause.Error(), func(t *testing.T) {
-				mw := mock_wal.NewMockWAL(t)
-				mw.EXPECT().Unavailable().Return(make(chan struct{})).Maybe()
-				mw.EXPECT().IsAvailable().Return(true).Maybe()
-				mw.EXPECT().Close().Return().Maybe()
-				first := mw.EXPECT().Append(mock.Anything, mock.Anything).Return(nil, status.MarkAppendNotSubmitted(cause)).Once()
-				mw.EXPECT().Append(mock.Anything, mock.Anything).Return(&types.AppendResult{TimeTick: 456}, nil).Once().NotBefore(first)
+				unavailCh := make(chan struct{})
+				var available atomic.Bool
+				available.Store(true)
+				firstMW := mock_wal.NewMockWAL(t)
+				firstMW.EXPECT().Unavailable().Return(unavailCh).Maybe()
+				firstMW.EXPECT().IsAvailable().RunAndReturn(available.Load).Maybe()
+				firstMW.EXPECT().Close().Return().Maybe()
+				firstMW.EXPECT().Append(mock.Anything, mock.Anything).RunAndReturn(func(context.Context, message.MutableMessage) (*types.AppendResult, error) {
+					go func() {
+						time.Sleep(10 * time.Millisecond)
+						if available.Swap(false) {
+							close(unavailCh)
+						}
+					}()
+					return nil, status.MarkAppendNotSubmitted(cause)
+				}).Once()
 
-				localProd := newLocalCASProducerHandler(t, mw)
+				secondMW := mock_wal.NewMockWAL(t)
+				secondMW.EXPECT().Unavailable().Return(make(chan struct{})).Maybe()
+				secondMW.EXPECT().IsAvailable().Return(true).Maybe()
+				secondMW.EXPECT().Close().Return().Maybe()
+				secondMW.EXPECT().Append(mock.Anything, mock.Anything).Return(&types.AppendResult{TimeTick: 456}, nil).Once()
+
+				firstProd := newLocalCASProducerHandler(t, firstMW)
+				secondProd := newLocalCASProducerHandler(t, secondMW)
+				var calls atomic.Int32
 				rp := NewResumableProducer(func(context.Context, *handler.ProducerOptions) (handlerproducer.Producer, error) {
-					return localProd, nil
+					if calls.Add(1) == 1 {
+						return firstProd, nil
+					}
+					return secondProd, nil
 				}, &ProducerOptions{PChannel: "test"})
 				t.Cleanup(rp.Close)
 
@@ -229,6 +278,27 @@ func TestCASAutocommitLocalWALPreAndPostSubmission(t *testing.T) {
 				require.EqualValues(t, 456, result.TimeTick)
 			})
 		}
+	})
+
+	t.Run("fenced local WAL parks during grace period and honors caller deadline", func(t *testing.T) {
+		mw := mock_wal.NewMockWAL(t)
+		mw.EXPECT().Unavailable().Return(make(chan struct{})).Maybe()
+		mw.EXPECT().IsAvailable().Return(true).Maybe()
+		mw.EXPECT().Close().Return().Maybe()
+		mw.EXPECT().Append(mock.Anything, mock.Anything).Return(nil, status.MarkAppendNotSubmitted(status.NewChannelFenced("test"))).Once()
+
+		localProd := newLocalCASProducerHandler(t, mw)
+		rp := NewResumableProducer(func(context.Context, *handler.ProducerOptions) (handlerproducer.Producer, error) {
+			return localProd, nil
+		}, &ProducerOptions{PChannel: "test"})
+		t.Cleanup(rp.Close)
+
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		_, err := rp.produceInternal(ctx, producerCASUpsert(t))
+		require.True(t, errors.Is(err, errs.ErrCanceledOrDeadlineExceed))
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.False(t, status.IsAppendOutcomeUnknown(err))
 	})
 
 	t.Run("preserves pre-submission deadline exceeded", func(t *testing.T) {

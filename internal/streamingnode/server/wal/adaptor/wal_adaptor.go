@@ -237,7 +237,11 @@ func (w *walAdaptorImpl) Append(ctx context.Context, msg message.MutableMessage)
 	case <-w.availableCtx.Done():
 	case <-w.interceptorBuildResult.Interceptor.Ready():
 	}
-	// Ready can remain closed after the writer stops.
+	// Ready is closed in steady state, so select can pick it even when ctx or
+	// availableCtx is already done.
+	if err := ctx.Err(); err != nil {
+		return nil, status.MarkAppendNotSubmitted(err)
+	}
 	if w.availableCtx.Err() != nil {
 		return nil, status.MarkAppendNotSubmitted(status.NewOnShutdownError("wal is on shutdown"))
 	}

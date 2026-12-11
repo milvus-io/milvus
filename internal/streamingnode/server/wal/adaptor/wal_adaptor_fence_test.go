@@ -405,6 +405,21 @@ func TestWALAdaptorMarksPreDoAppendFailures(t *testing.T) {
 		require.ErrorIs(t, err, context.Canceled)
 	})
 
+	t.Run("already canceled with ready interceptor", func(t *testing.T) {
+		walImpls := newFirstTimeTickWALImpls(func(ctx context.Context, _ message.MutableMessage) (message.MessageID, error) {
+			t.Fatal("unexpected physical append")
+			return nil, nil
+		})
+		w := newFenceTestWAL(t, walImpls)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		for range 64 {
+			_, err := w.Append(ctx, msg)
+			require.True(t, status.IsAppendNotSubmitted(err))
+			require.ErrorIs(t, err, context.Canceled)
+		}
+	})
+
 	t.Run("wal shutdown while waiting for interceptor ready", func(t *testing.T) {
 		walImpls := newFirstTimeTickWALImpls(func(ctx context.Context, _ message.MutableMessage) (message.MessageID, error) {
 			t.Fatal("unexpected physical append")
