@@ -10,13 +10,14 @@ import (
 )
 
 type ReadScope struct {
-	ShardID       qviews.ShardID
-	Version       qviews.QueryViewVersion
-	MVCC          *viewpb.QueryPlanMVCC
-	PartitionIDs  []int64
-	Selection     *viewpb.SegmentSelection
-	SchemaVersion *int32
-	SkipGrowing   bool
+	ShardID            qviews.ShardID
+	Version            qviews.QueryViewVersion
+	MVCC               *viewpb.QueryPlanMVCC
+	PartitionIDs       []int64
+	Selection          *viewpb.SegmentSelection
+	SchemaVersion      *int32
+	RetainHitLocations bool
+	SkipGrowing        bool
 }
 
 type SegmentHandleProvider interface {

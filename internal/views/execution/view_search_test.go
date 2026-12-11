@@ -360,3 +360,20 @@ func TestViewSearchMergedFilterAndGroupBy(t *testing.T) {
 		})
 	}
 }
+
+func TestSearchHitLocationsFollowWinningSources(t *testing.T) {
+	selected := []int64{100, 200}
+	sources := [][]segmentSource{
+		{{InputIdx: 1, SegOffset: 3}, {InputIdx: 0, SegOffset: 3}},
+		{},
+		{{InputIdx: 1, SegOffset: 3}},
+	}
+	got, err := searchPlacementColumns(sources, selected, 3)
+	require.NoError(t, err)
+	require.Equal(t, []int64{200, 100, 200}, got.segmentIDs)
+	require.Equal(t, []int64{3, 3, 3}, got.segmentOffsets)
+	_, err = searchPlacementColumns(sources, selected, 2)
+	require.Error(t, err)
+	_, err = searchPlacementColumns([][]segmentSource{{{InputIdx: 2}}}, selected, 1)
+	require.Error(t, err)
+}

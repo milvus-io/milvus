@@ -21,7 +21,7 @@ func (p provider) OpenScope(context.Context, viewquery.ReadScope) (*viewquery.Op
 
 func Search(ctx context.Context, s *sq.SQScheduler, reads *sq.PinnedSegments, req *querypb.SearchRequest, mvcc *viewpb.QueryPlanMVCC) (*internalpb.SearchResults, error) {
 	server := viewquery.NewFramework(provider{reads}, optimizer.NewNoopLocalOptimizer(), s)
-	out, err := server.SearchOnView(ctx, &viewpb.SearchOnViewRequest{ShardId: &viewpb.ShardID{Vchannel: reads.VChannel}, Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{}}, Mvcc: mvcc, LegacyReq: req.Req, ExecutionOptions: &viewpb.SearchExecutionOptions{FilterOnly: req.FilterOnly, EnableExprCache: req.EnableExprCache}})
+	out, err := server.SearchOnView(ctx, &viewpb.SearchOnViewRequest{ShardId: &viewpb.ShardID{Vchannel: reads.VChannel}, Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{}}, Mvcc: mvcc, LegacyReq: req.Req, ExecutionOptions: &viewpb.SearchExecutionOptions{RetainHitLocations: reads.HitStore != nil, FilterOnly: req.FilterOnly, EnableExprCache: req.EnableExprCache}})
 	return out.GetLegacyResults(), err
 }
 

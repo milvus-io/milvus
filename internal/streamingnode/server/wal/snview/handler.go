@@ -84,7 +84,7 @@ type SNQueryViewHandler struct {
 	queriesStopped bool
 }
 
-func (h *SNQueryViewHandler) SearchHitPins(_ qviews.ShardID) (*hitpin.Store, error) {
+func (h *SNQueryViewHandler) SearchHitPins(_ context.Context, _ qviews.ShardID) (*hitpin.Store, error) {
 	return &h.hitPins, nil
 }
 
