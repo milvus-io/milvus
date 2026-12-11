@@ -93,8 +93,14 @@ func (s *ClientSuite) TestNewClientClosesConnWhenConnectRPCFails() {
 	}
 
 	// Drop the Maybe() Connect expectation installed by SetupTest, then make
-	// the Connect RPC fail with a non-retryable code (grpc_retry only retries
-	// Unavailable/ResourceExhausted, so no backoff delays the test).
+	// the Connect RPC fail with a non-retryable code (Unauthenticated is not in
+	// retryableCodes, so the RetryInterceptor does not retry it and no backoff
+	// delays the test). The deferred resetMock restores the default Connect
+	// expectation on normal return or early Require failure: SetupTest calls
+	// New() (which invokes Connect) before re-registering setupConnect, so a
+	// suite left without its default expectation would break every test that
+	// runs after this one.
+	defer s.resetMock()
 	s.mock.ExpectedCalls = nil
 	s.mock.Calls = nil
 	s.mock.EXPECT().Connect(mock.Anything, mock.AnythingOfType("*milvuspb.ConnectRequest")).
