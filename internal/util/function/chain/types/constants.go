@@ -75,6 +75,7 @@ const (
 
 const (
 	IDFieldName        = "$id"
+	SourceRowFieldName = "$source_row" // zero-based position in the original Query page
 	ScoreFieldName     = "$score"
 	SegOffsetFieldName = "$seg_offset"
 	TimestampFieldName = "$timestamp"

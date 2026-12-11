@@ -19,6 +19,7 @@
 package chain
 
 import (
+	"context"
 	"math"
 	"runtime"
 	"strconv"
@@ -35,8 +36,10 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/util/arrowconv"
 	"github.com/milvus-io/milvus/internal/util/function/chain/types"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -3189,4 +3192,710 @@ func TestToRetrieveResultsRequiresTimestampForEmptyFrame(t *testing.T) {
 	result, err := ToRetrieveResults(frame)
 	require.Nil(t, result)
 	require.ErrorIs(t, err, merr.ErrServiceInternal)
+}
+
+func retrieveConverterIDs() *schemapb.IDs {
+	return &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{7, 3, 9}}}}
+}
+
+func retrieveConverterField(t *testing.T, dt schemapb.DataType, values string, alloc memory.Allocator) (*schemapb.FieldData, arrow.Array) {
+	t.Helper()
+	dtype, err := ToArrowType(dt)
+	require.NoError(t, err)
+	expected, _, err := array.FromJSON(alloc, dtype, strings.NewReader(values))
+	require.NoError(t, err)
+	col := arrow.NewChunked(dtype, []arrow.Array{expected})
+	defer col.Release()
+	fd, err := arrowconv.ArrowChunkedColumnToFieldData(col, &schemapb.FieldSchema{Name: "value", FieldID: 101, DataType: dt, Nullable: true})
+	require.NoError(t, err)
+	return fd, expected
+}
+
+func retrieveTestRepr(names ...string) *ChainRepr {
+	return &ChainRepr{Info: ChainReprInfo{RequiredInputs: names}}
+}
+
+func TestFromRetrieveResultsScalarInputs(t *testing.T) {
+	for _, tc := range []struct {
+		dt     schemapb.DataType
+		values string
+	}{
+		{schemapb.DataType_Bool, `[true,null,false]`},
+		{schemapb.DataType_Int8, `[-128,null,127]`},
+		{schemapb.DataType_Int16, `[-32768,null,32767]`},
+		{schemapb.DataType_Int32, `[-123,null,456]`},
+		{schemapb.DataType_Int64, `[-123,null,456]`},
+		{schemapb.DataType_Float, `[1.25,null,2.5]`},
+		{schemapb.DataType_Double, `[1.25,null,2.5]`},
+		{schemapb.DataType_String, `["a",null,"b"]`},
+		{schemapb.DataType_VarChar, `["a",null,"b"]`},
+		{schemapb.DataType_Text, `["a",null,"b"]`},
+		{schemapb.DataType_Timestamptz, `[1700000000000000,null,1700000000000001]`},
+	} {
+		t.Run(tc.dt.String(), func(t *testing.T) {
+			alloc := memory.NewCheckedAllocator(memory.NewGoAllocator())
+			defer alloc.AssertSize(t, 0)
+			fd, expected := retrieveConverterField(t, tc.dt, tc.values, alloc)
+			defer expected.Release()
+			plan := retrieveTestRepr(fd.GetFieldName())
+			for _, legacy := range []bool{false, true} {
+				field := proto.Clone(fd).(*schemapb.FieldData)
+				if legacy {
+					field.GetScalars().ValidData = nil
+				} else {
+					field.ValidData = nil
+				}
+				result := &internalpb.RetrieveResults{Ids: retrieveConverterIDs(), FieldsData: []*schemapb.FieldData{field, {FieldId: 999, Type: schemapb.DataType_FloatVector}}, ElementLevel: true, ElementIndices: []*internalpb.ElementIndices{{Indices: []int32{1}}, {Indices: []int32{2}}, {Indices: []int32{3}}}}
+				before := proto.Clone(result)
+				df, err := FromRetrieveResults(result, alloc, plan, RetrieveProjection{})
+				require.NoError(t, err)
+				require.Equal(t, []int64{3}, df.ChunkSizes())
+				require.ElementsMatch(t, []string{"$id", "$source_row", "value"}, df.ColumnNames())
+				require.True(t, array.Equal(expected, df.Column("value").Chunk(0)))
+				require.Equal(t, []int64{7, 3, 9}, df.Column("$id").Chunk(0).(*array.Int64).Int64Values())
+				require.Equal(t, tc.dt, mustFieldType(t, df, "value"))
+				require.EqualValues(t, 101, mustFieldID(t, df, "value"))
+				require.True(t, proto.Equal(before, result))
+				df.Release()
+			}
+		})
+	}
+}
+
+func TestFromRetrieveResultsPrimaryKeys(t *testing.T) {
+	for _, stringPK := range []bool{false, true} {
+		alloc := memory.NewCheckedAllocator(memory.NewGoAllocator())
+		ids := retrieveConverterIDs()
+		fd := &schemapb.FieldData{FieldId: 100, FieldName: "id", Type: schemapb.DataType_Int64, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: ids.GetIntId()}}}}
+		if stringPK {
+			ids = &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: []string{"z", "a", "x"}}}}
+			fd.Type = schemapb.DataType_VarChar
+			fd.GetScalars().Data = &schemapb.ScalarField_StringData{StringData: ids.GetStrId()}
+		}
+		result := &internalpb.RetrieveResults{Ids: ids, FieldsData: []*schemapb.FieldData{fd}}
+		df, err := FromRetrieveResults(result, alloc, retrieveTestRepr(fd.GetFieldName()), RetrieveProjection{})
+		require.NoError(t, err)
+		if stringPK {
+			for i, value := range []string{"z", "a", "x"} {
+				require.Equal(t, value, df.Column("$id").Chunk(0).(*array.String).Value(i))
+			}
+		} else {
+			require.Equal(t, []int64{7, 3, 9}, df.Column("$id").Chunk(0).(*array.Int64).Int64Values())
+		}
+		require.False(t, df.FieldNullable("$id"))
+		require.False(t, df.IsComputedColumn("id"))
+		df.Release()
+		alloc.AssertSize(t, 0)
+	}
+}
+
+func TestFromRetrieveResultsEmptyAndSystemOnly(t *testing.T) {
+	alloc := memory.NewCheckedAllocator(memory.NewGoAllocator())
+	defer alloc.AssertSize(t, 0)
+	for _, ids := range []*schemapb.IDs{nil, {}, {IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{}}}} {
+		df, err := FromRetrieveResults(&internalpb.RetrieveResults{Ids: ids}, alloc, retrieveTestRepr("missing"), RetrieveProjection{})
+		require.NoError(t, err)
+		require.Equal(t, []int64{0}, df.ChunkSizes())
+		require.Empty(t, df.ColumnNames())
+		df.Release()
+	}
+	df, err := FromRetrieveResults(&internalpb.RetrieveResults{Ids: retrieveConverterIDs()}, alloc, nil, RetrieveProjection{})
+	require.NoError(t, err)
+	require.Equal(t, []string{"$id", "$source_row"}, df.ColumnNames())
+	df.Release()
+}
+
+func TestFromRetrieveResultsJSONPaths(t *testing.T) {
+	alloc := memory.NewCheckedAllocator(memory.NewGoAllocator())
+	defer alloc.AssertSize(t, 0)
+	repr := &ChainRepr{Stage: types.StagePostProcess, Operators: []OperatorRepr{{Type: "map", Inputs: []string{`metadata["n"]`, `metadata["s"]`, `$meta["flag"]`}, InputDataTypes: []schemapb.DataType{schemapb.DataType_Double, schemapb.DataType_VarChar, schemapb.DataType_Bool}}}}
+	require.NoError(t, repr.RefreshInfo())
+	result := &internalpb.RetrieveResults{Ids: retrieveConverterIDs(), FieldsData: []*schemapb.FieldData{
+		jsonProjectorTestJSONField(103, "metadata", []string{`{"n":1.5,"s":"hello"}`, `{"n":"wrong"}`, `invalid ignored null row`}, []bool{true, true, false}),
+		jsonProjectorTestJSONField(104, "$meta", []string{`{"flag":true}`, `{}`, `{"flag":null}`}, nil),
+	}}
+	before := proto.Clone(result)
+	df, err := FromRetrieveResults(result, alloc, repr, RetrieveProjection{HasDynamic: true})
+	require.NoError(t, err)
+	number := df.Column(`metadata["n"]`).Chunk(0).(*array.Float64)
+	require.Equal(t, 1.5, number.Value(0))
+	require.True(t, number.IsNull(1))
+	require.True(t, number.IsNull(2))
+	str := df.Column(`metadata["s"]`).Chunk(0).(*array.String)
+	require.Equal(t, "hello", str.Value(0))
+	require.Equal(t, 2, str.NullN())
+	flag := df.Column(`$meta["flag"]`).Chunk(0).(*array.Boolean)
+	require.True(t, flag.Value(0))
+	require.Equal(t, 2, flag.NullN())
+	require.True(t, proto.Equal(before, result))
+	df.Release()
+	// A stored JSON root is available only through a typed path.
+	_, err = FromRetrieveResults(result, alloc, retrieveTestRepr("metadata"), RetrieveProjection{})
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	// Fail after importing $id and projecting a prior valid row; no Arrow leak.
+	result.FieldsData[0].GetScalars().GetJsonData().Data[1] = []byte(`{bad`)
+	df, err = FromRetrieveResults(result, alloc, repr, RetrieveProjection{HasDynamic: true})
+	require.Nil(t, df)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+}
+
+func TestFromRetrieveResultsRejectsMalformedInputs(t *testing.T) {
+	alloc := memory.NewCheckedAllocator(memory.NewGoAllocator())
+	defer alloc.AssertSize(t, 0)
+	fd, expected := retrieveConverterField(t, schemapb.DataType_Double, `[1,null,3]`, alloc)
+	expected.Release()
+	plan := retrieveTestRepr(fd.GetFieldName())
+	for _, tc := range []struct {
+		name   string
+		change func(*internalpb.RetrieveResults)
+	}{
+		{"missing source", func(r *internalpb.RetrieveResults) { r.FieldsData = nil }},
+		{"duplicate source", func(r *internalpb.RetrieveResults) { r.FieldsData = append(r.FieldsData, r.FieldsData[0]) }},
+		{"short payload", func(r *internalpb.RetrieveResults) { r.FieldsData[0].GetScalars().GetDoubleData().Data = []float64{1} }},
+		{"short validity", func(r *internalpb.RetrieveResults) { typeutil.SetFieldDataValidData(r.FieldsData[0], []bool{true}) }},
+		{"wrong type", func(r *internalpb.RetrieveResults) { r.FieldsData[0].Type = schemapb.DataType_Float }},
+		{"wrong name", func(r *internalpb.RetrieveResults) { r.FieldsData[0].FieldName = "wrong" }},
+		{"nil payload", func(r *internalpb.RetrieveResults) { r.FieldsData[0].Field = nil }},
+		{"missing IDs", func(r *internalpb.RetrieveResults) { r.Ids = nil }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result := &internalpb.RetrieveResults{Ids: retrieveConverterIDs(), FieldsData: []*schemapb.FieldData{proto.Clone(fd).(*schemapb.FieldData)}}
+			tc.change(result)
+			df, err := FromRetrieveResults(result, alloc, plan, RetrieveProjection{})
+			require.Nil(t, df)
+			if tc.name == "missing source" || tc.name == "wrong name" {
+				require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			} else {
+				require.ErrorIs(t, err, merr.ErrServiceInternal)
+			}
+			alloc.AssertSize(t, 0)
+		})
+	}
+	for _, tc := range []struct {
+		result *internalpb.RetrieveResults
+		alloc  memory.Allocator
+	}{{nil, alloc}, {&internalpb.RetrieveResults{}, nil}} {
+		df, err := FromRetrieveResults(tc.result, tc.alloc, nil, RetrieveProjection{})
+		require.Nil(t, df)
+		require.ErrorIs(t, err, merr.ErrServiceInternal)
+	}
+}
+
+// Poison freed Arrow buffers so borrowed strings cannot accidentally pass an
+// ownership test merely because the allocator has not reused their storage yet.
+type retrievePoisonAllocator struct{ memory.Allocator }
+
+func (a *retrievePoisonAllocator) Free(buf []byte) {
+	for i := range buf {
+		buf[i] = 0xee
+	}
+	a.Allocator.Free(buf)
+}
+
+func TestExportComputedColumnsOwnership(t *testing.T) {
+	for _, dt := range []schemapb.DataType{schemapb.DataType_Bool, schemapb.DataType_Int8, schemapb.DataType_Int16, schemapb.DataType_Int32, schemapb.DataType_Int64, schemapb.DataType_Float, schemapb.DataType_Double, schemapb.DataType_VarChar} {
+		t.Run(dt.String(), func(t *testing.T) {
+			alloc := memory.NewCheckedAllocator(&retrievePoisonAllocator{memory.NewGoAllocator()})
+			defer alloc.AssertSize(t, 0)
+			values := `[1,null,3]`
+			if dt == schemapb.DataType_Bool {
+				values = `[true,null,false]`
+			}
+			if dt == schemapb.DataType_VarChar {
+				values = `["first",null,"last"]`
+			}
+			_, expected := retrieveConverterField(t, dt, values, alloc)
+			builder := NewDataFrameBuilder().SetChunkSizes([]int64{1, 2})
+			for _, name := range []string{"intermediate", "a", "b"} {
+				require.NoError(t, builder.SetComputedField(arrow.Field{Name: name, Type: expected.DataType(), Nullable: true}))
+				require.NoError(t, builder.AddColumnFromChunks(name, []arrow.Array{array.NewSlice(expected, 0, 1), array.NewSlice(expected, 1, 3)}))
+			}
+			df := builder.Build()
+			builder.Release()
+			expected.Release()
+			fields, err := ExportComputedColumns(df, []string{"b", "a"})
+			require.NoError(t, err)
+			require.Len(t, fields, 2)
+			require.Equal(t, "b", fields[0].FieldName)
+			require.Equal(t, "a", fields[1].FieldName)
+			snapshot := proto.Clone(fields[0])
+			df.Release()
+			alloc.AssertSize(t, 0)
+			require.True(t, proto.Equal(snapshot, fields[0]))
+			for _, field := range fields {
+				if dt == schemapb.DataType_VarChar {
+					// proto.Clone does not copy string backing bytes; compare to
+					// independent literals after poisoning the Arrow allocation.
+					require.Equal(t, "first", field.GetScalars().GetStringData().GetData()[0])
+					require.Equal(t, "last", field.GetScalars().GetStringData().GetData()[2])
+				}
+				require.Zero(t, field.FieldId)
+				require.Equal(t, dt, field.Type)
+				require.Equal(t, []bool{true, false, true}, typeutil.GetFieldDataValidData(field))
+			}
+		})
+	}
+}
+
+func TestRetrievePostProcessRoundTrip(t *testing.T) {
+	alloc := memory.NewCheckedAllocator(memory.NewGoAllocator())
+	defer alloc.AssertSize(t, 0)
+	fd, expected := retrieveConverterField(t, schemapb.DataType_Float, `[1.234,null,5.678]`, alloc)
+	defer expected.Release()
+	schema := functionChainInputPlanTestSchema(false)
+	schema.Fields[1] = &schemapb.FieldSchema{Name: "value", FieldID: 101, DataType: schemapb.DataType_Float, Nullable: true}
+	pb := postProcessTestChain()
+	pb.Ops[0].Expr.Args = []*schemapb.FunctionChainExprArg{columnArg("value")}
+	plan, err := PrepareQueryPostProcessChain(pb, schema, RetrieveProjection{})
+	require.NoError(t, err)
+	input, err := FromRetrieveResults(&internalpb.RetrieveResults{Ids: retrieveConverterIDs(), FieldsData: []*schemapb.FieldData{fd}}, alloc, plan.Repr, RetrieveProjection{})
+	require.NoError(t, err)
+	defer input.Release()
+	chain, err := FuncChainFromRepr(plan.Repr, alloc)
+	require.NoError(t, err)
+	output, err := chain.ExecuteWithOptions(context.Background(), ExecuteOptions{EnableColumnPruning: true, Downstream: DownstreamSpec{RequiredColumns: plan.OutputColumns}}, input)
+	require.NoError(t, err)
+	defer output.Release()
+	fields, err := ExportComputedColumns(output, plan.OutputColumns)
+	require.NoError(t, err)
+	require.Equal(t, []float32{1.23, 0, 5.68}, fields[0].GetScalars().GetFloatData().GetData())
+	require.Equal(t, []bool{true, false, true}, typeutil.GetFieldDataValidData(fields[0]))
+	for _, name := range []string{"$id", "$source_row", "value", "missing"} {
+		_, err := ExportComputedColumns(input, []string{name})
+		require.ErrorIs(t, err, merr.ErrServiceInternal)
+	}
+	_, err = ExportComputedColumns(nil, nil)
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
+	fields, err = ExportComputedColumns(input, nil)
+	require.NoError(t, err)
+	require.Empty(t, fields)
+}
+
+func TestFromRetrieveResultsDoesNotRecoverIDsFromFields(t *testing.T) {
+	alloc := memory.NewCheckedAllocator(memory.NewGoAllocator())
+	defer alloc.AssertSize(t, 0)
+	result := &internalpb.RetrieveResults{FieldsData: []*schemapb.FieldData{{FieldId: 100, FieldName: "id", Type: schemapb.DataType_Int64, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: retrieveConverterIDs().GetIntId()}}}}}}
+	df, err := FromRetrieveResults(result, alloc, nil, RetrieveProjection{})
+	require.Nil(t, df)
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
+}
+
+func TestRetrieveConverterValidityAndEmptyExports(t *testing.T) {
+	for _, values := range []string{`[1,2,3]`, `[null,null,null]`, `[]`} {
+		t.Run(values, func(t *testing.T) {
+			alloc := memory.NewCheckedAllocator(memory.NewGoAllocator())
+			defer alloc.AssertSize(t, 0)
+			fd, expected := retrieveConverterField(t, schemapb.DataType_Double, values, alloc)
+			defer expected.Release()
+			if expected.Len() != 0 {
+				df, err := FromRetrieveResults(&internalpb.RetrieveResults{Ids: retrieveConverterIDs(), FieldsData: []*schemapb.FieldData{fd}}, alloc, retrieveTestRepr(fd.GetFieldName()), RetrieveProjection{})
+				require.NoError(t, err)
+				require.True(t, array.Equal(expected, df.Column("value").Chunk(0)))
+				df.Release()
+			}
+			builder := NewDataFrameBuilder().SetChunkSizes([]int64{int64(expected.Len())})
+			require.NoError(t, builder.SetComputedField(arrow.Field{Name: "out", Type: expected.DataType(), Nullable: true}))
+			expected.Retain()
+			require.NoError(t, builder.AddColumnFromChunks("out", []arrow.Array{expected}))
+			df := builder.Build()
+			builder.Release()
+			fields, err := ExportComputedColumns(df, []string{"out"})
+			require.NoError(t, err)
+			require.Equal(t, fd.GetScalars().GetDoubleData().GetData(), fields[0].GetScalars().GetDoubleData().GetData())
+			require.Equal(t, typeutil.GetFieldDataValidData(fd), typeutil.GetFieldDataValidData(fields[0]))
+			if expected.Len() > 0 {
+				df.chunkSizes = []int64{int64(expected.Len() + 1)}
+				_, err = ExportComputedColumns(df, []string{"out"})
+				require.ErrorIs(t, err, merr.ErrServiceInternal)
+			}
+			df.Release()
+		})
+	}
+}
+
+func TestFromRetrieveResultsOwnsInputBuffers(t *testing.T) {
+	alloc := memory.NewCheckedAllocator(memory.NewGoAllocator())
+	defer alloc.AssertSize(t, 0)
+	fd, expected := retrieveConverterField(t, schemapb.DataType_VarChar, `["first",null,"last"]`, alloc)
+	defer expected.Release()
+	r := &internalpb.RetrieveResults{Ids: retrieveConverterIDs(), FieldsData: []*schemapb.FieldData{fd}}
+	df, err := FromRetrieveResults(r, alloc, retrieveTestRepr(fd.GetFieldName()), RetrieveProjection{})
+	require.NoError(t, err)
+	defer df.Release()
+	r.Ids.GetIntId().Data[0] = 999
+	fd.GetScalars().GetStringData().Data[0] = "changed"
+	typeutil.GetFieldDataValidData(fd)[0] = false
+	require.EqualValues(t, 7, df.Column("$id").Chunk(0).(*array.Int64).Value(0))
+	require.True(t, array.Equal(expected, df.Column("value").Chunk(0)))
+}
+
+func TestFromRetrieveResultsComputedResults(t *testing.T) {
+	for _, tc := range []struct {
+		dt     schemapb.DataType
+		values string
+	}{
+		{schemapb.DataType_Bool, `[true,null,false]`},
+		{schemapb.DataType_Int8, `[-1,null,3]`},
+		{schemapb.DataType_Int16, `[-1,null,3]`},
+		{schemapb.DataType_Int32, `[-1,null,3]`},
+		{schemapb.DataType_Int64, `[-1,null,3]`},
+		{schemapb.DataType_Float, `[1.25,null,2.5]`},
+		{schemapb.DataType_Double, `[1.25,null,2.5]`},
+		{schemapb.DataType_VarChar, `["a",null,"b"]`},
+		{schemapb.DataType_Text, `["a",null,"b"]`},
+		{schemapb.DataType_Timestamptz, `[100,null,200]`},
+	} {
+		t.Run(tc.dt.String(), func(t *testing.T) {
+			alloc := memory.NewCheckedAllocator(memory.NewGoAllocator())
+			defer alloc.AssertSize(t, 0)
+			stored, expected := retrieveConverterField(t, tc.dt, tc.values, alloc)
+			defer expected.Release()
+			computed := proto.Clone(stored).(*schemapb.FieldData)
+			computed.FieldId = 0
+			computed.FieldName = "computed"
+			result := &internalpb.RetrieveResults{Ids: retrieveConverterIDs(), FieldsData: []*schemapb.FieldData{stored}, ComputedResults: []*schemapb.FieldData{computed}}
+			before := proto.Clone(result)
+			plan := retrieveTestRepr(stored.GetFieldName(), computed.GetFieldName())
+			df, err := FromRetrieveResults(result, alloc, plan, RetrieveProjection{})
+			require.NoError(t, err)
+			defer df.Release()
+			require.ElementsMatch(t, []string{"$id", "$source_row", "value", "computed"}, df.ColumnNames())
+			require.True(t, array.Equal(expected, df.Column("computed").Chunk(0)))
+			require.True(t, df.IsComputedColumn("computed"))
+			require.False(t, df.IsComputedColumn("value"))
+			_, hasID := df.FieldID("computed")
+			require.False(t, hasID)
+			require.Equal(t, tc.dt, mustFieldType(t, df, "computed"))
+			fields, err := ExportComputedColumns(df, []string{"computed"})
+			require.NoError(t, err)
+			require.True(t, proto.Equal(computed, fields[0]))
+			require.True(t, proto.Equal(before, result))
+		})
+	}
+}
+
+func TestFromRetrieveResultsComputedJSON(t *testing.T) {
+	for _, empty := range []bool{false, true} {
+		alloc := memory.NewCheckedAllocator(&retrievePoisonAllocator{memory.NewGoAllocator()})
+		payloads := []string{`[{"content":"one"}]`, `[]`, `[{"content":"three"}]`}
+		valid := []bool{true, false, true}
+		ids := retrieveConverterIDs()
+		if empty {
+			payloads = nil
+			valid = nil
+			ids = nil
+		}
+		computed := jsonProjectorTestJSONField(0, "matches", payloads, valid)
+		result := &internalpb.RetrieveResults{Ids: ids, ComputedResults: []*schemapb.FieldData{computed}}
+		repr := retrieveTestRepr(computed.GetFieldName())
+		repr.Info.InputHints = map[string]schemapb.DataType{"matches": schemapb.DataType_JSON}
+		df, err := FromRetrieveResults(result, alloc, repr, RetrieveProjection{})
+		require.NoError(t, err)
+		require.True(t, df.IsComputedColumn("matches"))
+		require.Equal(t, schemapb.DataType_JSON, mustFieldType(t, df, "matches"))
+		_, hasID := df.FieldID("matches")
+		require.False(t, hasID)
+		binary := df.Column("matches").Chunk(0).(*array.Binary)
+		require.Equal(t, len(payloads), binary.Len())
+		if !empty {
+			require.Equal(t, []byte(payloads[0]), binary.Value(0))
+			require.True(t, binary.IsNull(1))
+			computed.GetScalars().GetJsonData().Data[0][0] = 'X'
+			require.Equal(t, []byte(payloads[0]), binary.Value(0))
+		}
+		fields, err := ExportComputedColumns(df, []string{"matches"})
+		require.NoError(t, err)
+		df.Release()
+		alloc.AssertSize(t, 0)
+		require.Equal(t, schemapb.DataType_JSON, fields[0].Type)
+		require.Zero(t, fields[0].FieldId)
+		if !empty {
+			require.Equal(t, []byte(payloads[0]), fields[0].GetScalars().GetJsonData().Data[0])
+			require.Equal(t, valid, typeutil.GetFieldDataValidData(fields[0]))
+		} else {
+			require.Empty(t, fields[0].GetScalars().GetJsonData().GetData())
+		}
+	}
+}
+
+func TestFromRetrieveResultsComputedInputExecution(t *testing.T) {
+	alloc := memory.NewCheckedAllocator(memory.NewGoAllocator())
+	defer alloc.AssertSize(t, 0)
+	computed, expected := retrieveConverterField(t, schemapb.DataType_Float, `[1.234,null,5.678]`, alloc)
+	defer expected.Release()
+	computed.FieldId = 0
+	pb := postProcessTestChain()
+	pb.Ops[0].Expr.Args = []*schemapb.FunctionChainExprArg{columnArg("value")}
+	plan, err := PrepareQueryPostProcessChain(pb, functionChainInputPlanTestSchema(true), RetrieveProjection{})
+	require.NoError(t, err)
+	require.Equal(t, []string{"value"}, plan.Repr.Info.RequiredInputs)
+	input, err := FromRetrieveResults(&internalpb.RetrieveResults{Ids: retrieveConverterIDs(), ComputedResults: []*schemapb.FieldData{computed}}, alloc, plan.Repr, RetrieveProjection{})
+	require.NoError(t, err)
+	defer input.Release()
+	fc, err := FuncChainFromRepr(plan.Repr, alloc)
+	require.NoError(t, err)
+	output, err := fc.ExecuteWithContext(context.Background(), input)
+	require.NoError(t, err)
+	defer output.Release()
+	fields, err := ExportComputedColumns(output, pb.OutputColumns)
+	require.NoError(t, err)
+	require.Equal(t, []float32{1.23, 0, 5.68}, fields[0].GetScalars().GetFloatData().GetData())
+	require.Equal(t, []bool{true, false, true}, typeutil.GetFieldDataValidData(fields[0]))
+}
+
+func TestFromRetrieveResultsComputedImportErrors(t *testing.T) {
+	alloc := memory.NewCheckedAllocator(memory.NewGoAllocator())
+	defer alloc.AssertSize(t, 0)
+	field, expected := retrieveConverterField(t, schemapb.DataType_Double, `[1,null,3]`, alloc)
+	expected.Release()
+	field.FieldId = 0
+	for _, tc := range []struct {
+		name   string
+		change func(*internalpb.RetrieveResults)
+	}{
+		{"nil field", func(r *internalpb.RetrieveResults) { r.ComputedResults = []*schemapb.FieldData{nil} }},
+		{"duplicate name", func(r *internalpb.RetrieveResults) {
+			r.ComputedResults = append(r.ComputedResults, r.ComputedResults[0])
+		}},
+		{"system collision", func(r *internalpb.RetrieveResults) { r.ComputedResults[0].FieldName = "$id" }},
+		{"stored collision", func(r *internalpb.RetrieveResults) {
+			r.FieldsData = []*schemapb.FieldData{proto.Clone(r.ComputedResults[0]).(*schemapb.FieldData)}
+			r.FieldsData[0].FieldId = 101
+		}},
+		{"short data", func(r *internalpb.RetrieveResults) {
+			r.ComputedResults[0].GetScalars().GetDoubleData().Data = []float64{1}
+		}},
+		{"short validity", func(r *internalpb.RetrieveResults) {
+			typeutil.SetFieldDataValidData(r.ComputedResults[0], []bool{true})
+		}},
+		{"short JSON", func(r *internalpb.RetrieveResults) {
+			r.ComputedResults = []*schemapb.FieldData{jsonProjectorTestJSONField(0, "matches", []string{`[]`}, nil)}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result := &internalpb.RetrieveResults{Ids: retrieveConverterIDs(), ComputedResults: []*schemapb.FieldData{proto.Clone(field).(*schemapb.FieldData)}}
+			tc.change(result)
+			plan := retrieveTestRepr(field.GetFieldName())
+			if tc.name == "short JSON" {
+				plan = retrieveTestRepr(result.ComputedResults[0].GetFieldName())
+			}
+			if len(result.FieldsData) > 0 {
+				plan = retrieveTestRepr(result.FieldsData[0].GetFieldName())
+			}
+			df, err := FromRetrieveResults(result, alloc, plan, RetrieveProjection{})
+			require.Nil(t, df)
+			if tc.name != "stored collision" {
+				require.ErrorIs(t, err, merr.ErrServiceInternal)
+			} else {
+				require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			}
+			alloc.AssertSize(t, 0)
+		})
+	}
+}
+
+func TestRetrieveBindsComputedJSONByName(t *testing.T) {
+	alloc := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer alloc.AssertSize(t, 0)
+	schema := functionChainInputPlanTestSchema(true)
+	pb := postProcessTestChain()
+	op := pb.Ops[0]
+	op.Expr.Args = []*schemapb.FunctionChainExprArg{columnArg(`details["value"]`)}
+	op.Params = map[string]*schemapb.FunctionParamValue{types.InputDataTypesParam: arrayParam(intParam(int64(schemapb.DataType_Double)))}
+	plan, err := PrepareQueryPostProcessChain(pb, schema, RetrieveProjection{})
+	require.NoError(t, err)
+	result := &internalpb.RetrieveResults{Ids: retrieveConverterIDs(), ComputedResults: []*schemapb.FieldData{
+		jsonProjectorTestJSONField(0, "unused", []string{"invalid"}, nil),
+		jsonProjectorTestJSONField(0, "details", []string{`{"value":3}`, "{}", "null"}, nil),
+	}}
+	df, err := FromRetrieveResults(result, alloc, plan.Repr, RetrieveProjection{})
+	require.NoError(t, err)
+	defer df.Release()
+	require.ElementsMatch(t, []string{"$id", "$source_row", `details["value"]`}, df.ColumnNames())
+	values := df.Column(`details["value"]`).Chunk(0).(*array.Float64)
+	require.Equal(t, 3.0, values.Value(0))
+	require.Equal(t, 2, values.NullN())
+
+	op.Expr.Args = []*schemapb.FunctionChainExprArg{columnArg(`$meta["value"]`)}
+	_, err = PrepareQueryPostProcessChain(pb, schema, RetrieveProjection{HasDynamic: true, DynamicFields: []string{"other"}})
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	_, err = PrepareQueryPostProcessChain(pb, schema, RetrieveProjection{HasDynamic: true, DynamicFields: []string{"value"}})
+	require.NoError(t, err)
+	op.Expr.Args = []*schemapb.FunctionChainExprArg{columnArg("value")}
+	plan, err = PrepareQueryPostProcessChain(pb, schema, RetrieveProjection{HasDynamic: true, DynamicFields: []string{"value"}})
+	require.NoError(t, err)
+	result.FieldsData = []*schemapb.FieldData{jsonProjectorTestJSONField(104, "$meta", []string{`{"value":1}`, "{}", "{}"}, nil)}
+	bound, err := FromRetrieveResults(result, alloc, plan.Repr, RetrieveProjection{HasDynamic: true, DynamicFields: []string{"value"}})
+	require.NoError(t, err)
+	defer bound.Release()
+	values = bound.Column("value").Chunk(0).(*array.Float64)
+	require.Equal(t, 1.0, values.Value(0))
+	require.Equal(t, 2, values.NullN())
+}
+
+func TestRetrieveSourceRowIndicesFollowSortAndFilter(t *testing.T) {
+	alloc := memory.NewCheckedAllocator(&retrievePoisonAllocator{memory.NewGoAllocator()})
+	defer alloc.AssertSize(t, 0)
+	input, err := FromRetrieveResults(&internalpb.RetrieveResults{Ids: retrieveConverterIDs()}, alloc, nil, RetrieveProjection{})
+	require.NoError(t, err)
+	defer input.Release()
+
+	require.Equal(t, schemapb.DataType_Int64, mustFieldType(t, input, types.SourceRowFieldName))
+	require.False(t, input.FieldNullable(types.SourceRowFieldName))
+	indices, identity, err := ExtractSourceRowIndices(input, 3)
+	require.NoError(t, err)
+	require.True(t, identity)
+	require.Equal(t, []int{0, 1, 2}, indices)
+
+	fc := NewFuncChainWithAllocator(alloc).SetStage(types.StagePostProcess).Sort(types.IDFieldName, false, "")
+	sorted, err := fc.ExecuteWithOptions(context.Background(), ExecuteOptions{EnableColumnPruning: true}, input)
+	require.NoError(t, err)
+	defer sorted.Release()
+	indices, identity, err = ExtractSourceRowIndices(sorted, 3)
+	require.NoError(t, err)
+	require.False(t, identity)
+	require.Equal(t, []int{1, 0, 2}, indices)
+	_, _, err = ExtractSourceRowIndices(sorted, 2)
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
+
+	filter, err := NewFilterOp(&alwaysFalseExpr{}, []string{types.IDFieldName})
+	require.NoError(t, err)
+	// Exercise the shared selection path used by FilterOp independently of
+	// the PostProcess stage's operator allowlist.
+	filtered, err := ExecuteOperator(types.NewFuncContextFull(context.Background(), alloc, types.StageL2Rerank), sorted, filter)
+	require.NoError(t, err)
+	defer filtered.Release()
+	indices, identity, err = ExtractSourceRowIndices(filtered, 3)
+	require.NoError(t, err)
+	require.False(t, identity)
+	require.Empty(t, indices)
+
+	for _, tc := range []struct {
+		name string
+		dt   arrow.DataType
+		data string
+	}{
+		{"nullable", arrow.PrimitiveTypes.Int64, "[null]"},
+		{"negative", arrow.PrimitiveTypes.Int64, "[-1]"},
+		{"wrong type", arrow.PrimitiveTypes.Int32, "[0]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			values, _, err := array.FromJSON(alloc, tc.dt, strings.NewReader(tc.data))
+			require.NoError(t, err)
+			b := NewDataFrameBuilder().SetChunkSizes([]int64{1})
+			defer b.Release()
+			require.NoError(t, b.AddColumnFromChunks(types.SourceRowFieldName, []arrow.Array{values}))
+			df := b.Build()
+			defer df.Release()
+			_, _, err = ExtractSourceRowIndices(df, 1)
+			require.ErrorIs(t, err, merr.ErrServiceInternal)
+		})
+	}
+	empty := NewDataFrameBuilder().SetChunkSizes([]int64{0}).Build()
+	defer empty.Release()
+	_, _, err = ExtractSourceRowIndices(empty, 0)
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
+}
+
+func TestRetrieveBareDynamicAliases(t *testing.T) {
+	full := RetrieveProjection{HasDynamic: true}
+	projected := RetrieveProjection{HasDynamic: true, DynamicFields: []string{"views"}}
+	for _, tc := range []struct {
+		name      string
+		proj      RetrieveProjection
+		input     string
+		hint      schemapb.DataType
+		collision string
+		wantErr   string
+		want      []any
+	}{
+		{name: "explicit key", proj: projected, input: "views", hint: schemapb.DataType_Int64, want: []any{int64(42), nil, nil}},
+		{name: "full projection", proj: full, input: "views", hint: schemapb.DataType_Int64, want: []any{int64(42), nil, nil}},
+		{name: "observed null key", proj: full, input: "present_null", hint: schemapb.DataType_Int64, want: []any{nil, nil, nil}},
+		{name: "explicit key missing on all rows", proj: RetrieveProjection{HasDynamic: true, DynamicFields: []string{"missing"}}, input: "missing", hint: schemapb.DataType_Int64, want: []any{nil, nil, nil}},
+		{name: "unknown full projection alias", proj: full, input: "typo", hint: schemapb.DataType_Int64, wantErr: "absent from query results"},
+		{name: "unknown full projection alias without hint", proj: full, input: "typo", wantErr: "absent from query results"},
+		{name: "key only present in invalid row", proj: full, input: "hidden", hint: schemapb.DataType_Int64, wantErr: "absent from query results"},
+		{name: "excluded explicit key", proj: projected, input: "present_null", hint: schemapb.DataType_Int64, wantErr: "absent from query results"},
+		{name: "dynamic disabled", input: "views", hint: schemapb.DataType_Int64, wantErr: "absent from query results"},
+		{name: "missing hint", proj: full, input: "views", wantErr: "requires an explicit data_type"},
+		{name: "invalid hint", proj: projected, input: "views", hint: schemapb.DataType_Float, wantErr: "unsupported JSON path data type"},
+		{name: "stored full projection", proj: full, input: "views", collision: "stored", want: []any{int64(7), int64(8), int64(9)}},
+		{name: "stored collision", proj: projected, input: "views", collision: "stored", wantErr: "ambiguous"},
+		{name: "computed collision", proj: full, input: "views", collision: "computed", wantErr: "ambiguous"},
+		{name: "explicit path disambiguates", proj: full, input: `$meta["views"]`, collision: "computed", hint: schemapb.DataType_Int64, want: []any{int64(42), nil, nil}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			alloc := memory.NewCheckedAllocator(&retrievePoisonAllocator{memory.NewGoAllocator()})
+			defer alloc.AssertSize(t, 0)
+			result := &internalpb.RetrieveResults{Ids: retrieveConverterIDs(), FieldsData: []*schemapb.FieldData{
+				jsonProjectorTestJSONField(104, "$meta", []string{`{"views":42}`, `{"present_null":null}`, `{"hidden":1}`}, []bool{true, true, false}),
+			}}
+			if tc.collision != "" {
+				field, values := retrieveConverterField(t, schemapb.DataType_Int64, "[7,8,9]", alloc)
+				values.Release()
+				field.FieldName = "views"
+				if tc.collision == "stored" {
+					result.FieldsData[0].GetScalars().GetJsonData().Data[0] = []byte("{")
+					result.FieldsData = append(result.FieldsData, field)
+				} else {
+					field.FieldId = 0
+					result.ComputedResults = []*schemapb.FieldData{field}
+				}
+			}
+			repr := retrieveTestRepr(tc.input)
+			repr.Info.InputHints = map[string]schemapb.DataType{tc.input: tc.hint}
+			df, err := FromRetrieveResults(result, alloc, repr, tc.proj)
+			if tc.wantErr != "" {
+				require.ErrorIs(t, err, merr.ErrParameterInvalid)
+				require.ErrorContains(t, err, tc.wantErr)
+				require.Nil(t, df)
+				return
+			}
+			require.NoError(t, err)
+			defer df.Release()
+			values := df.Column(tc.input).Chunk(0).(*array.Int64)
+			require.True(t, df.FieldNullable(tc.input))
+			for i, want := range tc.want {
+				if want == nil {
+					require.True(t, values.IsNull(i))
+				} else {
+					require.True(t, values.IsValid(i))
+					require.Equal(t, want, values.Value(i))
+				}
+			}
+		})
+	}
+}
+
+func TestRetrieveBindingErrorClasses(t *testing.T) {
+	alloc := memory.NewCheckedAllocator(memory.NewGoAllocator())
+	defer alloc.AssertSize(t, 0)
+	for _, dt := range []schemapb.DataType{schemapb.DataType_FloatVector, schemapb.DataType_Array, schemapb.DataType_Geometry} {
+		result := &internalpb.RetrieveResults{Ids: retrieveConverterIDs(), FieldsData: []*schemapb.FieldData{{FieldName: "value", Type: dt}}}
+		df, err := FromRetrieveResults(result, alloc, retrieveTestRepr("value"), RetrieveProjection{})
+		require.Nil(t, df)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, dt.String())
+	}
+
+	field := jsonProjectorTestJSONField(0, "$meta", []string{"{}", "{}", "{}"}, nil)
+	result := &internalpb.RetrieveResults{Ids: retrieveConverterIDs(), ComputedResults: []*schemapb.FieldData{field}}
+	_, err := FromRetrieveResults(result, alloc, nil, RetrieveProjection{})
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
+}
+
+func TestRetrieveRejectsTrailingDynamicJSON(t *testing.T) {
+	alloc := memory.NewCheckedAllocator(&retrievePoisonAllocator{memory.NewGoAllocator()})
+	defer alloc.AssertSize(t, 0)
+	for _, doc := range []string{`{"views":1} {}`, `{"views":1} junk`, `{"views":1} ]`} {
+		field := jsonProjectorTestJSONField(10, "$meta", []string{doc, "{}", "{}"}, nil)
+		repr := retrieveTestRepr("views")
+		repr.Info.InputHints = map[string]schemapb.DataType{"views": schemapb.DataType_Int64}
+		df, err := FromRetrieveResults(&internalpb.RetrieveResults{Ids: retrieveConverterIDs(), FieldsData: []*schemapb.FieldData{field}}, alloc, repr, RetrieveProjection{HasDynamic: true})
+		if df != nil {
+			df.Release()
+		}
+		require.ErrorIs(t, err, merr.ErrDataIntegrity, doc)
+	}
 }

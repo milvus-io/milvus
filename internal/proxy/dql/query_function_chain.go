@@ -17,15 +17,27 @@
 package dql
 
 import (
+	"slices"
+	"strings"
+
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/util/function/chain"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-// prepareQueryFunctionChains checks request shape and routes chains to QueryNode.
-// Operator semantics, field dependencies and service limits belong to QueryNode.
-// Forward an owned copy without changing parameters or the output projection.
+func (t *QueryTask) postProcessProjection() chain.RetrieveProjection {
+	return chain.RetrieveProjection{
+		HasDynamic:    slices.Contains(t.translatedOutputFields, common.MetaFieldName),
+		DynamicFields: t.userDynamicFields,
+	}
+}
+
+// prepareQueryFunctionChains routes QueryScan to QueryNode and prepares
+// PostProcess locally. QueryScan operator semantics remain owned by QueryNode.
+// Neither the request nor the output projection is modified here.
 func (t *QueryTask) prepareQueryFunctionChains() error {
 	if len(t.request.GetFunctionChains()) == 0 {
 		return nil
@@ -40,13 +52,16 @@ func (t *QueryTask) prepareQueryFunctionChains() error {
 	}
 	chains := t.request.GetFunctionChains()
 	seen := make(map[schemapb.FunctionChainStage]struct{}, len(chains))
+	exportingNames := make(map[string]struct{}, len(chains))
 	forwarded := make([]*schemapb.FunctionChain, 0, len(chains))
+	var postProcessPlan *chain.QueryPostProcessPlan
 	for i, pb := range chains {
 		if pb == nil {
 			return merr.WrapErrParameterInvalidMsg("query function chain[%d] is nil", i)
 		}
 		stage := pb.GetStage()
-		if stage != schemapb.FunctionChainStage_FunctionChainStageQueryScan {
+		if stage != schemapb.FunctionChainStage_FunctionChainStageQueryScan &&
+			stage != schemapb.FunctionChainStage_FunctionChainStagePostProcess {
 			return merr.WrapErrParameterInvalidMsg("function chain stage %s is not supported in Query", stage.String())
 		}
 		if _, exists := seen[stage]; exists {
@@ -56,8 +71,25 @@ func (t *QueryTask) prepareQueryFunctionChains() error {
 		if len(pb.GetOps()) == 0 {
 			return merr.WrapErrParameterInvalidMsg("query function chain[%d] must contain at least one op", i)
 		}
-		forwarded = append(forwarded, proto.Clone(pb).(*schemapb.FunctionChain))
+		if len(pb.GetOutputColumns()) > 0 {
+			name := strings.TrimSpace(pb.GetName())
+			if _, exists := exportingNames[name]; exists {
+				return merr.WrapErrParameterInvalidMsg("duplicate exporting query function chain name %q", name)
+			}
+			exportingNames[name] = struct{}{}
+		}
+		switch stage {
+		case schemapb.FunctionChainStage_FunctionChainStageQueryScan:
+			forwarded = append(forwarded, proto.Clone(pb).(*schemapb.FunctionChain))
+		case schemapb.FunctionChainStage_FunctionChainStagePostProcess:
+			var err error
+			postProcessPlan, err = chain.PrepareQueryPostProcessChain(pb, t.schema.CollectionSchema, t.postProcessProjection())
+			if err != nil {
+				return merr.Wrapf(err, "query function chain[%d]", i)
+			}
+		}
 	}
 	t.plan.QuerynodeFunctionChains = forwarded
+	t.postProcessPlan = postProcessPlan
 	return nil
 }

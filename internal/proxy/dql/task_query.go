@@ -26,6 +26,7 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/exprutil"
+	"github.com/milvus-io/milvus/internal/util/function/chain"
 	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/internal/util/queryutil"
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
@@ -81,6 +82,7 @@ type QueryTask struct {
 	userOutputFields       []string
 	userDynamicFields      []string
 	userAggregates         []agg.AggregateBase
+	postProcessPlan        *chain.QueryPostProcessPlan // Proxy-local; never serialized to QueryNode.
 
 	resultBuf *typeutil.ConcurrentSet[*internalpb.RetrieveResults]
 
@@ -1250,6 +1252,7 @@ func (t *QueryTask) PostExecute(ctx context.Context) error {
 		t.GetAggregates(),
 		t.aggregationFieldMap,
 		filterSystemFields(t.GetOutputFieldsId()),
+		t.postProcessPlan,
 	)
 	if err != nil {
 		log.Warn(ctx, "fail to create query pipeline", mlog.Err(err))
@@ -1288,6 +1291,12 @@ func (t *QueryTask) PostExecute(ctx context.Context) error {
 	if err := t.formatTimeFields(ctx); err != nil {
 		return err
 	}
+	if maxOutputSize := paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64(); maxOutputSize > 0 {
+		if int64(proto.Size(t.result)) > maxOutputSize {
+			return merr.WrapErrParameterInvalidMsg("query results exceed the maxOutputSize Limit %d", maxOutputSize)
+		}
+	}
+
 	t.readUsage = readUsage
 	if readUsage != nil && !t.internalTask {
 		returnedBytes, err := storage.LogicalQueryResultBytes(t.result.GetFieldsData(), t.schema.CollectionSchema)

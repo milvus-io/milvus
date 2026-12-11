@@ -1136,6 +1136,12 @@ func sliceFieldData(fd *schemapb.FieldData, indices []int) (*schemapb.FieldData,
 		newFd.Field = &schemapb.FieldData_Vectors{
 			Vectors: vectors,
 		}
+	case *schemapb.FieldData_StructArrays:
+		fields, err := sliceStructArrayField(fd.GetStructArrays(), indices)
+		if err != nil {
+			return nil, err
+		}
+		newFd.Field = &schemapb.FieldData_StructArrays{StructArrays: fields}
 	}
 
 	// Preserve ValidData (nullable bitmap) for nullable fields.
@@ -1150,7 +1156,6 @@ func sliceFieldData(fd *schemapb.FieldData, indices []int) (*schemapb.FieldData,
 	return newFd, nil
 }
 
-// sliceScalarField extracts scalar data at the given indices.
 // sliceStructArrayField extracts struct array sub-fields at the given indices.
 func sliceStructArrayField(sa *schemapb.StructArrayField, indices []int) (*schemapb.StructArrayField, error) {
 	if sa == nil {
@@ -1167,6 +1172,7 @@ func sliceStructArrayField(sa *schemapb.StructArrayField, indices []int) (*schem
 	return &schemapb.StructArrayField{Fields: newFields}, nil
 }
 
+// sliceScalarField extracts scalar data at the given indices.
 func sliceScalarField(sf *schemapb.ScalarField, indices []int) *schemapb.ScalarField {
 	newSf := &schemapb.ScalarField{}
 

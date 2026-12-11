@@ -724,7 +724,7 @@ func TestFromSearchResultDataPreservesUnderflowAndSignedZero(t *testing.T) {
 	}
 }
 
-func TestFromSearchResultDataUsesSingleJSONDecode(t *testing.T) {
+func TestFromSearchResultDataRejectsTrailingJSON(t *testing.T) {
 	pool := memory.NewCheckedAllocator(memory.NewGoAllocator())
 	defer pool.AssertSize(t, 0)
 	result := jsonProjectorTestResult([]int64{1},
@@ -734,11 +734,10 @@ func TestFromSearchResultDataUsesSingleJSONDecode(t *testing.T) {
 		DataType: schemapb.DataType_JSON, NestedPath: []string{"value"}, DataTypeHint: schemapb.DataType_Int64,
 	}}}
 	df, err := FromSearchResultData(result, pool, plan)
-	require.NoError(t, err)
-	defer df.Release()
-	values := df.Column(`metadata["value"]`).Chunk(0).(*array.Int64)
-	assert.Zero(t, values.NullN())
-	assert.Equal(t, int64(7), values.Value(0))
+	require.Error(t, err)
+	assert.Nil(t, df)
+	assert.ErrorContains(t, err, "invalid JSON")
+	assert.True(t, errors.Is(err, merr.ErrDataIntegrity))
 }
 
 func TestJSONDecodeRejectsNonJSONNumbers(t *testing.T) {
