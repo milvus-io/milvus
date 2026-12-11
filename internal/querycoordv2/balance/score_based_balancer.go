@@ -27,6 +27,7 @@ import (
 	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
 	"github.com/milvus-io/milvus/internal/querycoordv2/session"
 	"github.com/milvus-io/milvus/internal/querycoordv2/task"
+	"github.com/milvus-io/milvus/internal/util/streamingutil"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -67,9 +68,9 @@ func (b *ScoreBasedBalancer) GetAssignPolicy() assign.AssignPolicy {
 }
 
 // BalanceReplica balances segments and channels across nodes within a replica based on node scores.
-// It first attempts to balance channels if AutoBalanceChannel is enabled, then balances segments
-// if no channel plans were generated. The balancing considers both collection-specific and global
-// workload through score calculation.
+// In streaming mode (where delegators run on streaming QueryNodes), it balances segments first and
+// only balances channels when no segment plans are generated and AutoBalanceChannel is enabled.
+// In legacy mode, it preserves channel-first ordering when AutoBalanceChannel is enabled.
 func (b *ScoreBasedBalancer) BalanceReplica(ctx context.Context, replica *meta.Replica) (segmentPlans []assign.SegmentAssignPlan, channelPlans []assign.ChannelAssignPlan) {
 	log := mlog.With(
 		mlog.Int64("collection", replica.GetCollectionID()),
@@ -85,6 +86,14 @@ func (b *ScoreBasedBalancer) BalanceReplica(ctx context.Context, replica *meta.R
 			log.Info(ctx, "balance plan generated", mlog.Stringers("nodesInfo", br.NodesInfo()), mlog.Stringers("report details", br.records))
 		}
 	}()
+
+	if streamingutil.UseStreamingQueryNodeAsDelegator() {
+		segmentPlans = b.balanceSegments(ctx, br, replica)
+		if len(segmentPlans) == 0 && paramtable.Get().QueryCoordCfg.AutoBalanceChannel.GetAsBool() {
+			channelPlans = b.balanceChannels(ctx, br, replica)
+		}
+		return segmentPlans, channelPlans
+	}
 
 	if replica.NodesCount() < 2 {
 		br.AddRecord(StrRecord("replica has less than 2 querynodes"))

@@ -63,6 +63,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/logutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
+	"github.com/milvus-io/milvus/pkg/v3/util/parameterutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
@@ -1216,90 +1217,157 @@ func (loader *segmentLoader) loadBloomFilterWithDownloader(
 	return nil
 }
 
-// loadDeltalogs performs the internal actions of `LoadDeltaLogs`
-// this function does not perform resource check and is meant be used among other load APIs.
-func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment, loadInfo *querypb.SegmentLoadInfo) error {
+type deltaReadBatch struct {
+	paths []string
+	opts  []storage.RwOption
+}
+
+type deltaLoadPlan struct {
+	primaryKeyType    schemapb.DataType
+	skipExternal      bool
+	rowNums           int64
+	resourceDeltalogs []*datapb.FieldBinlog
+	batches           []deltaReadBatch
+}
+
+func (p *deltaLoadPlan) hasWork() bool {
+	return !p.skipExternal && len(p.batches) > 0
+}
+
+func isDeltaBinlogApplied(binlog *datapb.Binlog, segment Segment) bool {
+	// the segment has applied the delta logs, skip it
+	return binlog.GetTimestampTo() > 0 && // this field may be missed in legacy versions
+		binlog.GetTimestampTo() < segment.LastDeltaTimestamp()
+}
+
+func filterPendingDeltaLogs(deltaLogs []*datapb.FieldBinlog, segment Segment) []*datapb.FieldBinlog {
+	pending := make([]*datapb.FieldBinlog, 0, len(deltaLogs))
+	for _, deltaLog := range deltaLogs {
+		binlogs := make([]*datapb.Binlog, 0, len(deltaLog.GetBinlogs()))
+		for _, binlog := range deltaLog.GetBinlogs() {
+			if isDeltaBinlogApplied(binlog, segment) {
+				continue
+			}
+			binlogs = append(binlogs, binlog)
+		}
+		if len(binlogs) > 0 {
+			pending = append(pending, &datapb.FieldBinlog{
+				FieldID:     deltaLog.GetFieldID(),
+				ChildFields: deltaLog.GetChildFields(),
+				Binlogs:     binlogs,
+			})
+		}
+	}
+	return pending
+}
+
+func estimateDeltaBytesPerEntry(pkField *schemapb.FieldSchema) int64 {
+	if pkField.GetDataType() == schemapb.DataType_VarChar {
+		if maxLen, err := parameterutil.GetMaxLength(pkField); err == nil && maxLen > 0 {
+			return maxLen + 24 // Go string header (16B) + timestamp (8B)
+		}
+		return int64(typeutil.GetVarCharEstimateLength()) + 24
+	}
+	return 16 // Int64 PK (8B) + timestamp (8B)
+}
+
+func estimateDeltaBinlogsMemory(deltaLogs []*datapb.FieldBinlog, bytesPerEntry int64) []*datapb.FieldBinlog {
+	estimated := make([]*datapb.FieldBinlog, 0, len(deltaLogs))
+	for _, deltaLog := range deltaLogs {
+		binlogs := make([]*datapb.Binlog, 0, len(deltaLog.GetBinlogs()))
+		for _, binlog := range deltaLog.GetBinlogs() {
+			memSize := binlog.GetMemorySize()
+			if memSize == 0 && binlog.GetEntriesNum() > 0 {
+				memSize = binlog.GetEntriesNum() * bytesPerEntry
+			}
+			binlogs = append(binlogs, &datapb.Binlog{
+				EntriesNum: binlog.GetEntriesNum(),
+				LogSize:    binlog.GetLogSize(),
+				MemorySize: memSize,
+			})
+		}
+		if len(binlogs) > 0 {
+			estimated = append(estimated, &datapb.FieldBinlog{Binlogs: binlogs})
+		}
+	}
+	return estimated
+}
+
+func estimateManifestDeltaResource(
+	activeBinlogs []*datapb.Binlog,
+	isParent bool,
+	loadInfo *querypb.SegmentLoadInfo,
+	bytesPerEntry int64,
+) []*datapb.FieldBinlog {
+	if isParent && loadInfo.GetStats().GetDeltaBinlogSize() > 0 {
+		return []*datapb.FieldBinlog{{
+			Binlogs: []*datapb.Binlog{{MemorySize: loadInfo.GetStats().GetDeltaBinlogSize()}},
+		}}
+	}
+
+	var legacyByPath map[string]*datapb.Binlog
+	if isParent && len(loadInfo.GetDeltalogs()) > 0 {
+		legacyByPath = make(map[string]*datapb.Binlog)
+		for _, deltaLog := range loadInfo.GetDeltalogs() {
+			for _, binlog := range deltaLog.GetBinlogs() {
+				if p := binlog.GetLogPath(); p != "" && binlog.GetMemorySize() > 0 {
+					legacyByPath[p] = binlog
+				}
+			}
+		}
+	}
+
+	resolved := make([]*datapb.Binlog, 0, len(activeBinlogs))
+	for _, binlog := range activeBinlogs {
+		if legacy, ok := legacyByPath[binlog.GetLogPath()]; ok {
+			resolved = append(resolved, legacy)
+		} else {
+			resolved = append(resolved, binlog)
+		}
+	}
+	return estimateDeltaBinlogsMemory([]*datapb.FieldBinlog{{Binlogs: resolved}}, bytesPerEntry)
+}
+
+func (loader *segmentLoader) resolveDeltaLoadPlan(ctx context.Context, segment Segment, loadInfo *querypb.SegmentLoadInfo, pendingDeltalogs []*datapb.FieldBinlog, estimateResource bool) (*deltaLoadPlan, error) {
 	deltaLogs := loadInfo.GetDeltalogs()
-	ctx, sp := otel.Tracer(typeutil.QueryNodeRole).Start(ctx, fmt.Sprintf("LoadDeltalogs-%d", segment.ID()))
-	defer sp.End()
-	mlog.Debug(ctx, "loading delta...")
+
+	collection := loader.manager.Collection.Get(segment.Collection())
+	schema := collection.Schema()
+	helper, err := typeutil.CreateSchemaHelper(schema)
+	if err != nil {
+		return nil, err
+	}
+	pkField, err := helper.GetPrimaryKeyField()
+	if err != nil {
+		return nil, err
+	}
+
+	isExternalCollection := typeutil.IsExternalCollection(schema)
+	resolver := typeutil.NewStorageColumnResolver(schema)
+	if isExternalCollection && !resolver.IsMilvusTable() {
+		mlog.Info(ctx, "skip loading delta logs for non-milvus-table external collection")
+		return &deltaLoadPlan{
+			primaryKeyType: pkField.DataType,
+			skipExternal:   true,
+		}, nil
+	}
 
 	var rowNums int64
-	valid := func(binlog *datapb.Binlog, _ int) bool {
-		// the segment has applied the delta logs, skip it
-		if binlog.GetTimestampTo() > 0 && // this field may be missed in legacy versions
-			binlog.GetTimestampTo() < segment.LastDeltaTimestamp() {
-			return false
-		}
-		return true
-	}
-	for _, deltaLog := range deltaLogs {
-		rowNums += lo.SumBy(lo.Filter(deltaLog.GetBinlogs(), valid), func(binlog *datapb.Binlog) int64 {
+	for _, deltaLog := range pendingDeltalogs {
+		rowNums += lo.SumBy(deltaLog.GetBinlogs(), func(binlog *datapb.Binlog) int64 {
 			return binlog.GetEntriesNum()
 		})
 	}
 
-	collection := loader.manager.Collection.Get(segment.Collection())
-
-	helper, _ := typeutil.CreateSchemaHelper(collection.Schema())
-	pkField, _ := helper.GetPrimaryKeyField()
-	deltaData, err := storage.NewDeltaDataWithPkType(rowNums, pkField.DataType)
-	if err != nil {
-		return err
-	}
-
-	readDeltaRecords := func(reader storage.RecordReader) error {
-		defer reader.Close()
-		for {
-			dl, err := reader.Next()
-			if err != nil {
-				if err == io.EOF {
-					break
-				}
-				return err
-			}
-
-			for i := 0; i < dl.Len(); i++ {
-				var pk storage.PrimaryKey
-				switch pkField.DataType {
-				case schemapb.DataType_Int64:
-					pk = storage.NewInt64PrimaryKey(dl.Column(0).(*array.Int64).Value(i))
-				case schemapb.DataType_VarChar:
-					pk = storage.NewVarCharPrimaryKey(dl.Column(0).(*array.String).Value(i))
-				}
-				ts := typeutil.Timestamp(dl.Column(1).(*array.Int64).Value(i))
-				err = deltaData.Append(pk, ts)
-				if err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	}
-
-	schema := collection.Schema()
-	isExternalCollection := typeutil.IsExternalCollection(schema)
-	resolver := typeutil.NewStorageColumnResolver(schema)
-	if isExternalCollection && !resolver.IsMilvusTable() {
-		mlog.Info(context.TODO(), "skip loading delta logs for non-milvus-table external collection")
-		return nil
-	}
 	isMilvusTableRealPK := resolver.IsMilvusTable() && HasExternalPrimaryKey(schema)
 	useExplicitDeltalogs := isMilvusTableRealPK && len(deltaLogs) > 0
-	readPaths := func(paths []string, opts ...storage.RwOption) error {
-		if len(paths) == 0 {
-			return nil
-		}
-		reader, err := storage.NewDeltalogReader(ctx, pkField.DataType, paths, opts...)
-		if err != nil {
-			return err
-		}
-		return readDeltaRecords(reader)
+	deltaBytesPerEntry := estimateDeltaBytesPerEntry(pkField)
+	plan := &deltaLoadPlan{
+		primaryKeyType: pkField.DataType,
+		rowNums:        rowNums,
 	}
 
-	// Manifest-backed delta loading is shared by the parent segment and by
-	// compact-to child manifests carried as a load-time delete overlay.
-	readManifestDeltas := func(manifestPath string) error {
+	resolveManifestDeltas := func(manifestPath string, isParent bool) error {
 		if isMilvusTableRealPK {
 			// Real-PK milvus-table manifests keep source deltalogs. Target-owned
 			// deltalogs are only valid for virtual-PK translation.
@@ -1320,11 +1388,15 @@ func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment,
 			if err := validateMilvusTableRealPKDeltalogPaths(manifestPath, milvusTableDeltalogPaths(sourceDeltalogs)); err != nil {
 				return err
 			}
-			if len(sourceDeltalogs) > 0 {
+			pendingSource := filterPendingDeltaLogs(sourceDeltalogs, segment)
+			if len(pendingSource) > 0 {
+				if estimateResource {
+					plan.resourceDeltalogs = append(plan.resourceDeltalogs, estimateDeltaBinlogsMemory(pendingSource, deltaBytesPerEntry)...)
+				}
 				storageV3Paths := make([]string, 0)
 				legacyPaths := make([]string, 0)
-				for _, deltalog := range sourceDeltalogs {
-					for _, binlog := range lo.Filter(deltalog.GetBinlogs(), valid) {
+				for _, deltalog := range pendingSource {
+					for _, binlog := range deltalog.GetBinlogs() {
 						if packed.IsMilvusTableStorageV3DeltalogPath(binlog.GetLogPath()) {
 							storageV3Paths = append(storageV3Paths, binlog.GetLogPath())
 						} else {
@@ -1333,82 +1405,160 @@ func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment,
 					}
 				}
 				if len(storageV3Paths) > 0 {
-					reader, err := storage.NewDeltalogReader(
-						ctx,
-						pkField.DataType,
-						storageV3Paths,
-						storage.WithVersion(storage.StorageV3),
-						storage.WithStorageConfig(createStorageConfig()),
-						storage.WithExternalReaderContext(extfs),
-					)
-					if err != nil {
-						return err
-					}
-					if err := readDeltaRecords(reader); err != nil {
-						return err
-					}
+					plan.batches = append(plan.batches, deltaReadBatch{
+						paths: storageV3Paths,
+						opts: []storage.RwOption{
+							storage.WithVersion(storage.StorageV3),
+							storage.WithStorageConfig(createStorageConfig()),
+							storage.WithExternalReaderContext(extfs),
+						},
+					})
 				}
 				if len(legacyPaths) > 0 {
-					reader, err := storage.NewDeltalogReader(
-						ctx,
-						pkField.DataType,
-						legacyPaths,
-						storage.WithVersion(storage.StorageV1),
-						storage.WithDownloader(func(ctx context.Context, paths []string) ([][]byte, error) {
-							return readExternalFiles(ctx, createStorageConfig(), extfs, paths)
-						}),
-					)
-					if err != nil {
-						return err
+					plan.batches = append(plan.batches, deltaReadBatch{
+						paths: legacyPaths,
+						opts: []storage.RwOption{
+							storage.WithVersion(storage.StorageV1),
+							storage.WithDownloader(func(ctx context.Context, paths []string) ([][]byte, error) {
+								return readExternalFiles(ctx, createStorageConfig(), extfs, paths)
+							}),
+						},
+					})
+				}
+			}
+			return nil
+		}
+
+		// V3: delta data lives in manifest.
+		var paths []string
+		var activeBinlogs []*datapb.Binlog
+		if estimateResource {
+			manifestDeltalogs, err := packed.GetDeltaLogsFromManifestWithExtfs(
+				manifestPath,
+				createStorageConfig(),
+				packed.ExternalSpecContext{},
+				common.TalonStageManifest,
+			)
+			if err != nil {
+				return err
+			}
+			for _, deltalog := range manifestDeltalogs {
+				for _, binlog := range deltalog.GetBinlogs() {
+					if binlog.GetEntriesNum() <= 0 {
+						continue
 					}
-					if err := readDeltaRecords(reader); err != nil {
-						return err
+					if p := binlog.GetLogPath(); p != "" {
+						paths = append(paths, p)
+						activeBinlogs = append(activeBinlogs, binlog)
 					}
 				}
 			}
 		} else {
-			// V3: delta data lives in manifest.
-			paths, err := packed.GetDeltaLogPathsFromManifest(manifestPath, createStorageConfig(), common.TalonStageManifest)
+			var err error
+			paths, err = packed.GetDeltaLogPathsFromManifest(manifestPath, createStorageConfig(), common.TalonStageManifest)
 			if err != nil {
 				return err
 			}
-			if err := readPaths(paths,
+		}
+		if len(paths) == 0 {
+			return nil
+		}
+		plan.batches = append(plan.batches, deltaReadBatch{
+			paths: paths,
+			opts: []storage.RwOption{
 				storage.WithStorageConfig(createStorageConfig()),
 				storage.WithVersion(storage.StorageV3),
-			); err != nil {
-				return err
-			}
+			},
+		})
+		if estimateResource {
+			plan.resourceDeltalogs = append(plan.resourceDeltalogs,
+				estimateManifestDeltaResource(activeBinlogs, isParent, loadInfo, deltaBytesPerEntry)...,
+			)
 		}
 		return nil
 	}
 
 	if manifestPath := loadInfo.GetManifestPath(); manifestPath != "" && !useExplicitDeltalogs {
-		if err := readManifestDeltas(manifestPath); err != nil {
-			return err
+		if err := resolveManifestDeltas(manifestPath, true); err != nil {
+			return nil, err
 		}
 	} else {
 		// V1: delta data referenced by Deltalogs entries
 		paths := make([]string, 0)
-		for _, deltalog := range deltaLogs {
-			for _, binlog := range lo.Filter(deltalog.Binlogs, valid) {
+		for _, deltalog := range pendingDeltalogs {
+			for _, binlog := range deltalog.GetBinlogs() {
 				if p := binlog.GetLogPath(); p != "" {
 					paths = append(paths, p)
 				}
 			}
 		}
-		if err := readPaths(paths,
-			storage.WithDownloader(func(ctx context.Context, paths []string) ([][]byte, error) {
-				return loader.cm.MultiRead(ctx, paths)
-			}),
-		); err != nil {
-			return err
+		if len(paths) > 0 {
+			plan.batches = append(plan.batches, deltaReadBatch{
+				paths: paths,
+				opts: []storage.RwOption{
+					storage.WithDownloader(func(ctx context.Context, paths []string) ([][]byte, error) {
+						return loader.cm.MultiRead(ctx, paths)
+					}),
+				},
+			})
+			if estimateResource {
+				plan.resourceDeltalogs = append(plan.resourceDeltalogs, pendingDeltalogs...)
+			}
 		}
 	}
 
 	// Child manifests are loaded after the parent delete source so all delete
 	// records are folded into the same DeltaData before segcore sees the segment.
 	for _, manifestPath := range loadInfo.GetChildManifestPaths() {
-		if err := readManifestDeltas(manifestPath); err != nil {
+		if err := resolveManifestDeltas(manifestPath, false); err != nil {
+			return nil, err
+		}
+	}
+
+	return plan, nil
+}
+
+func (loader *segmentLoader) applyDeltaLoadPlan(ctx context.Context, segment Segment, plan *deltaLoadPlan) error {
+	deltaData, err := storage.NewDeltaDataWithPkType(plan.rowNums, plan.primaryKeyType)
+	if err != nil {
+		return err
+	}
+
+	readDeltaRecords := func(reader storage.RecordReader) error {
+		defer reader.Close()
+		for {
+			dl, err := reader.Next()
+			if err != nil {
+				if err == io.EOF {
+					break
+				}
+				return err
+			}
+
+			for i := 0; i < dl.Len(); i++ {
+				var pk storage.PrimaryKey
+				switch plan.primaryKeyType {
+				case schemapb.DataType_Int64:
+					pk = storage.NewInt64PrimaryKey(dl.Column(0).(*array.Int64).Value(i))
+				case schemapb.DataType_VarChar:
+					pk = storage.NewVarCharPrimaryKey(dl.Column(0).(*array.String).Value(i))
+				}
+				ts := typeutil.Timestamp(dl.Column(1).(*array.Int64).Value(i))
+				err = deltaData.Append(pk, ts)
+				if err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+
+	for _, batch := range plan.batches {
+		reader, err := storage.NewDeltalogReader(ctx, plan.primaryKeyType, batch.paths, batch.opts...)
+		if err != nil {
+			return err
+		}
+		if err := readDeltaRecords(reader); err != nil {
 			return err
 		}
 	}
@@ -1420,6 +1570,24 @@ func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment,
 
 	mlog.Debug(ctx, "load delta logs done", mlog.Int64("deleteCount", deltaData.DeleteRowCount()))
 	return nil
+}
+
+// loadDeltalogs performs the internal actions of `LoadDeltaLogs`
+// this function does not perform resource check and is meant be used among other load APIs.
+func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment, loadInfo *querypb.SegmentLoadInfo) error {
+	ctx, sp := otel.Tracer(typeutil.QueryNodeRole).Start(ctx, fmt.Sprintf("LoadDeltalogs-%d", segment.ID()))
+	defer sp.End()
+	mlog.Debug(ctx, "loading delta...")
+
+	pendingDeltalogs := filterPendingDeltaLogs(loadInfo.GetDeltalogs(), segment)
+	plan, err := loader.resolveDeltaLoadPlan(ctx, segment, loadInfo, pendingDeltalogs, false)
+	if err != nil {
+		return err
+	}
+	if plan.skipExternal {
+		return nil
+	}
+	return loader.applyDeltaLoadPlan(ctx, segment, plan)
 }
 
 func milvusTableDeltalogPaths(deltaLogs []*datapb.FieldBinlog) []string {
@@ -1483,14 +1651,38 @@ func readExternalFiles(
 // LoadDeltaLogs load deltalog and write delta data into provided segment.
 // it also executes resource protection logic in case of OOM.
 func (loader *segmentLoader) LoadDeltaLogs(ctx context.Context, segment Segment, loadInfo *querypb.SegmentLoadInfo) error {
-	// Check memory & storage limit
-	requestResourceResult, err := loader.requestResource(ctx, loadInfo)
+	pendingDeltalogs := filterPendingDeltaLogs(loadInfo.GetDeltalogs(), segment)
+	hasManifest := loadInfo.GetManifestPath() != "" || len(loadInfo.GetChildManifestPaths()) > 0
+	if !hasManifest && len(pendingDeltalogs) == 0 {
+		return nil
+	}
+
+	ctx, sp := otel.Tracer(typeutil.QueryNodeRole).Start(ctx, fmt.Sprintf("LoadDeltalogs-%d", segment.ID()))
+	defer sp.End()
+	mlog.Debug(ctx, "loading delta...")
+
+	plan, err := loader.resolveDeltaLoadPlan(ctx, segment, loadInfo, pendingDeltalogs, true)
 	if err != nil {
-		mlog.Warn(context.TODO(), "request resource failed", mlog.Err(err))
+		return err
+	}
+	if !plan.hasWork() {
+		return nil
+	}
+
+	deltaLoadInfo := &querypb.SegmentLoadInfo{
+		SegmentID:    segment.ID(),
+		CollectionID: segment.Collection(),
+		Deltalogs:    plan.resourceDeltalogs,
+	}
+	// Check memory & storage limit
+	requestResourceResult, err := loader.requestResource(ctx, deltaLoadInfo)
+	if err != nil {
+		mlog.Warn(ctx, "request resource failed", mlog.Err(err))
 		return err
 	}
 	defer loader.freeRequestResource(requestResourceResult)
-	return loader.loadDeltalogs(ctx, segment, loadInfo)
+
+	return loader.applyDeltaLoadPlan(ctx, segment, plan)
 }
 
 func createStorageConfig() *indexpb.StorageConfig {
