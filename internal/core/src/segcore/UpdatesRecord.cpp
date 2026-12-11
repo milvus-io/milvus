@@ -13,8 +13,7 @@
 #include "segcore/UpdatesRecordSorted.h"
 #include "storage/ThreadPools.h"
 #include <folly/futures/Future.h>
-#include <folly/small_vector.h>
-#include <ankerl/unordered_dense.h>
+#include <array>
 
 #include <algorithm>
 #include <atomic>
@@ -62,23 +61,25 @@ EqualValue(const UpdateString& left, const UpdateString& right) {
 
 // Immutable build inputs outlive the column. The worker never captures its owner.
 struct SortedUpdateState {
-    using SoA = update_detail::UpdateSoA<int64_t>;
+    using Index = update_detail::UpdateRecordIndex;
     struct Built {
-        std::shared_ptr<const SoA> prefix;
+        std::shared_ptr<const Index> prefix;
         update_detail::BuildTiming timing;
     };
     using Future = folly::SemiFuture<Built>;
     struct BuildInput {
-        std::shared_ptr<const SoA> previous;
-        std::shared_ptr<const SoA> tail;
+        std::shared_ptr<const Index> previous;
+        std::shared_ptr<const Index> tail;
         std::shared_ptr<std::atomic<bool>> cancelled;
+        update_detail::ReadUpdateValues read_values;
     };
     UpdatesRecord::Options options;
+    update_detail::ReadUpdateValues read_values;
     std::shared_ptr<BuildInput> build_input;
     std::shared_ptr<update_detail::UpdateMemory> memory;
-    std::shared_ptr<const SoA> prefix;
-    std::shared_ptr<const SoA> frozen;
-    std::shared_ptr<SoA> active;
+    std::shared_ptr<const Index> prefix;
+    std::shared_ptr<const Index> frozen;
+    std::shared_ptr<Index> active;
     TargetBitmap updated, latest_null;
     size_t observed = 0, failed_end = 0, attempted_observed = 0;
     uint64_t builds = 0, failures = 0, sort_nanos = 0, merge_nanos = 0;
@@ -87,10 +88,12 @@ struct SortedUpdateState {
     Future pending{Future::makeEmpty()};
     explicit SortedUpdateState(
         std::shared_ptr<update_detail::UpdateMemory> memory,
-        UpdatesRecord::Options options)
+        UpdatesRecord::Options options,
+        update_detail::ReadUpdateValues read_values)
         : options(options),
+          read_values(std::move(read_values)),
           memory(std::move(memory)),
-          active(std::make_shared<SoA>(this->memory)) {
+          active(std::make_shared<Index>(this->memory)) {
     }
     ~SortedUpdateState() {
         cancelled->store(true);
@@ -128,36 +131,36 @@ struct SortedUpdateState {
             // Reserve a fresh buffer before relinquishing the active one. If
             // scheduling fails, frozen inputs remain part of the readable tail.
             if (!frozen) {
-                auto next = std::make_shared<SoA>(memory);
+                auto next = std::make_shared<Index>(memory);
                 frozen = std::move(active);
                 active = std::move(next);
             }
             build_input = std::make_shared<BuildInput>(
-                BuildInput{prefix, frozen, cancelled});
+                BuildInput{prefix, frozen, cancelled, read_values});
             auto* executor =
                 options.build_executor
                     ? options.build_executor
                     : &ThreadPools::GetExecutor(ThreadPoolPriority::LOW);
             // Queued work does not retain a discarded field generation. A
             // running worker holds immutable input until its cancellation check.
-            pending =
-                folly::via(executor,
-                           [weak = std::weak_ptr<BuildInput>(build_input)] {
-                               Built result;
-                               auto input = weak.lock();
-                               if (!input)
-                                   return result;
-                               result.prefix =
-                                   update_detail::MergeSortedUpdates<int64_t>(
-                                       input->previous,
-                                       input->tail,
-                                       &result.timing,
-                                       [token = input->cancelled] {
-                                           return token->load();
-                                       });
-                               return result;
-                           })
-                    .semi();
+            pending = folly::via(
+                          executor,
+                          [weak = std::weak_ptr<BuildInput>(build_input)] {
+                              Built result;
+                              auto input = weak.lock();
+                              if (!input)
+                                  return result;
+                              result.prefix = update_detail::MergeSortedUpdates(
+                                  input->previous,
+                                  input->tail,
+                                  input->read_values,
+                                  &result.timing,
+                                  [token = input->cancelled] {
+                                      return token->load();
+                                  });
+                              return result;
+                          })
+                          .semi();
         } catch (...) {
             build_input.reset();
             failed_end = attempted_observed;
@@ -166,22 +169,328 @@ struct SortedUpdateState {
     }
 };
 
+// Direct range slots contain a RecordID, or a history index selected by a bit.
+// Values have one owner; expression indexes only retain stable RecordIDs.
 template <typename T>
-struct TypedLog {
-    using RowOffset = uint32_t;
+class UpdateLookup {
+ public:
+    using RecordID = update_detail::RecordID;
+    static constexpr RecordID kInvalid = std::numeric_limits<RecordID>::max();
+    static constexpr size_t kBlockSize = 4096;
     struct Version {
         Timestamp ts_and_null;
         T value;
     };
-    static_assert(!std::is_same_v<T, int64_t> || sizeof(Version) == 16);
+    struct Bucket {
+        std::array<RecordID, 256> slots;
+        uint64_t multi_version[4]{};
+        Bucket() {
+            slots.fill(kInvalid);
+        }
+    };
+    struct RawBlock {
+        std::array<uint64_t, kBlockSize> timestamps;
+        std::array<uint32_t, kBlockSize> offsets;
+    };
+    struct RecordBlock {
+        std::array<T, kBlockSize> values{};
+        uint64_t latest[kBlockSize / 64]{};
+        std::unique_ptr<RawBlock> raw = std::make_unique<RawBlock>();
+        std::vector<uint8_t> packed;
+        uint64_t ts_base = 0;
+        uint8_t offset_bytes = 1, timestamp_bytes = 1;
+    };
+    struct HistoryRef {
+        UpdateLookup* owner = nullptr;
+        RecordID* slot = nullptr;
+        uint64_t* tag = nullptr;
+        uint64_t mask = 0;
+        uint32_t row = 0;
+        explicit operator bool() const {
+            return slot && *slot != kInvalid;
+        }
+        bool
+        IsMulti() const {
+            return (*tag & mask) != 0;
+        }
+        size_t
+        size() const {
+            return IsMulti() ? owner->histories_[*slot].size() : 1;
+        }
+        size_t
+        capacity() const {
+            return IsMulti() ? owner->histories_[*slot].capacity() : 1;
+        }
+        RecordID
+        Id(size_t i) const {
+            return IsMulti() ? owner->histories_[*slot][i] : *slot;
+        }
+        RecordID
+        back() const {
+            return Id(size() - 1);
+        }
+        void
+        Reserve(size_t n) {
+            if (n <= capacity())
+                return;
+            if (IsMulti()) {
+                const auto before = owner->histories_[*slot].capacity();
+                owner->histories_[*slot].reserve(n);
+                owner->history_bytes_ +=
+                    (owner->histories_[*slot].capacity() - before) *
+                    sizeof(RecordID);
+            } else {
+                AssertInfo(owner->histories_.size() < kInvalid,
+                           "update history ID capacity exceeded");
+                std::vector<RecordID> ids;
+                ids.reserve(n);
+                ids.push_back(*slot);
+                owner->histories_.push_back(std::move(ids));
+                owner->history_bytes_ +=
+                    owner->histories_.back().capacity() * sizeof(RecordID);
+                *slot = static_cast<RecordID>(owner->histories_.size() - 1);
+                *tag |= mask;
+            }
+        }
+        void
+        Insert(size_t at, const Version& version) {
+            const auto previous = back();
+            const bool newest = at == size();
+            const auto id = owner->Append(row, version);
+            auto& ids = owner->histories_[*slot];
+            ids.insert(ids.begin() + at,
+                       id);  // Capacity was reserved by Prepare.
+            if (newest) {
+                owner->SetLatest(previous, false);
+                owner->SetLatest(id, true);
+            }
+        }
+    };
+    mutable std::shared_mutex mutex;
+    std::shared_ptr<update_detail::UpdateMemory> memory;
+    bool nullable = false;
+    size_t accounted = 0;
+    ~UpdateLookup() {
+        if (memory)
+            memory->bytes.fetch_sub(accounted);
+    }
+    size_t
+    size() const {
+        return size_;
+    }
+    bool
+    empty() const {
+        return size_ == 0;
+    }
+    size_t
+    RecordCount() const {
+        return record_count_;
+    }
+    void
+    Account() {
+        const auto bytes = Bytes();
+        if (memory)
+            memory->Add(bytes - accounted);
+        accounted = bytes;
+    }
+    HistoryRef
+    Find(uint32_t row) const {
+        const auto index = row / 256;
+        if (index >= buckets_.size() || !buckets_[index])
+            return {};
+        auto& b = *buckets_[index];
+        return {const_cast<UpdateLookup*>(this),
+                &b.slots[row % 256],
+                &b.multi_version[(row % 256) / 64],
+                uint64_t{1} << (row % 64),
+                row};
+    }
+    HistoryRef
+    at(uint32_t row) const {
+        auto h = Find(row);
+        AssertInfo(static_cast<bool>(h), "missing update history");
+        return h;
+    }
+    template <typename Visitor>
+    void
+    ForEach(Visitor&& visit) const {
+        for (size_t b = 0; b < buckets_.size(); ++b) {
+            if (!buckets_[b])
+                continue;
+            for (size_t i = 0; i < 256; ++i)
+                if (buckets_[b]->slots[i] != kInvalid)
+                    visit(static_cast<uint32_t>(b * 256 + i), at(b * 256 + i));
+        }
+    }
+    void
+    Prepare(const std::vector<uint32_t>& rows, size_t row_count, size_t) {
+        struct Accounting {
+            UpdateLookup* p;
+            ~Accounting() {
+                p->Account();
+            }
+        } guard{this};
+        AssertInfo(rows.size() <= kInvalid - record_count_,
+                   "update record ID capacity exceeded");
+        offset_bytes_ =
+            update_detail::PackedWidth(row_count ? row_count - 1 : 0);
+        buckets_.resize(std::max(buckets_.size(), (row_count + 255) / 256));
+        for (auto row : rows) {
+            auto& bucket = buckets_[row / 256];
+            if (!bucket) {
+                bucket = std::make_unique<Bucket>();
+                ++allocated_buckets_;
+            }
+            if (auto h = Find(row); h && h.size() == h.capacity())
+                h.Reserve(h.size() * 2);
+        }
+        const auto needed =
+            (record_count_ + rows.size() + kBlockSize - 1) / kBlockSize;
+        while (blocks_.size() < needed) {
+            blocks_.push_back(std::make_unique<RecordBlock>());
+            block_bytes_ += sizeof(RecordBlock) + sizeof(RawBlock);
+        }
+    }
+    HistoryRef
+    Add(uint32_t row, const Version& v) {
+        auto& slot = buckets_[row / 256]->slots[row % 256];
+        slot = Append(row, v);
+        SetLatest(slot, true);
+        ++size_;
+        return at(row);
+    }
+    uint32_t
+    Offset(RecordID id) const {
+        const auto& b = *blocks_[id / kBlockSize];
+        const auto i = id % kBlockSize;
+        return b.raw
+                   ? b.raw->offsets[i]
+                   : static_cast<uint32_t>(update_detail::ReadPacked(
+                         b.packed.data() + i * b.offset_bytes, b.offset_bytes));
+    }
+    uint64_t
+    EncodedTime(RecordID id) const {
+        const auto& b = *blocks_[id / kBlockSize];
+        const auto i = id % kBlockSize;
+        if (b.raw)
+            return b.raw->timestamps[i];
+        const auto code = update_detail::ReadPacked(
+            b.packed.data() + kBlockSize * b.offset_bytes +
+                i * b.timestamp_bytes,
+            b.timestamp_bytes);
+        const auto ts = b.ts_base + (nullable ? code >> 1 : code);
+        return ts | (nullable && (code & 1) ? uint64_t{1} << 63 : 0);
+    }
+    uint64_t
+    Time(RecordID id) const {
+        const auto ts = EncodedTime(id);
+        return nullable ? ts & ~(uint64_t{1} << 63) : ts;
+    }
+    bool
+    IsNull(RecordID id) const {
+        return nullable && (EncodedTime(id) >> 63);
+    }
+    const T&
+    Value(RecordID id) const {
+        return blocks_[id / kBlockSize]->values[id % kBlockSize];
+    }
+    Version
+    Read(RecordID id) const {
+        return {EncodedTime(id), Value(id)};
+    }
+    bool
+    IsLatest(RecordID id) const {
+        return (blocks_[id / kBlockSize]->latest[(id % kBlockSize) / 64] >>
+                (id % 64)) &
+               1;
+    }
+    size_t
+    Bytes() const {
+        return buckets_.capacity() * sizeof(std::unique_ptr<Bucket>) +
+               allocated_buckets_ * sizeof(Bucket) +
+               blocks_.capacity() * sizeof(std::unique_ptr<RecordBlock>) +
+               histories_.capacity() * sizeof(std::vector<RecordID>) +
+               block_bytes_ + history_bytes_;
+    }
+
+ private:
+    void
+    SetLatest(RecordID id, bool latest) {
+        auto& word = blocks_[id / kBlockSize]->latest[(id % kBlockSize) / 64];
+        const auto mask = uint64_t{1} << (id % 64);
+        if (latest)
+            word |= mask;
+        else
+            word &= ~mask;
+    }
+    RecordID
+    Append(uint32_t row, const Version& version) {
+        const auto id = static_cast<RecordID>(record_count_++);
+        auto& b = *blocks_[id / kBlockSize];
+        const auto i = id % kBlockSize;
+        b.raw->timestamps[i] = version.ts_and_null;
+        b.raw->offsets[i] = row;
+        b.values[i] = version.value;
+        b.offset_bytes = std::max(b.offset_bytes, offset_bytes_);
+        if (i + 1 == kBlockSize) {
+            try {
+                Pack(b);
+            } catch (const std::bad_alloc&) {
+                // The committed block remains readable in its original form.
+            }
+        }
+        return id;
+    }
+    void
+    Pack(RecordBlock& b) {
+        const auto time = [&](uint64_t ts) {
+            return nullable ? ts & ~(uint64_t{1} << 63) : ts;
+        };
+        uint64_t lo = time(b.raw->timestamps[0]), hi = lo;
+        for (auto ts : b.raw->timestamps) {
+            lo = std::min(lo, time(ts));
+            hi = std::max(hi, time(ts));
+        }
+        const auto width = update_detail::PackedWidth(
+            nullable ? ((hi - lo) << 1) | 1 : hi - lo);
+        std::vector<uint8_t> packed(kBlockSize * (b.offset_bytes + width));
+        for (size_t i = 0; i < kBlockSize; ++i) {
+            update_detail::WritePacked(packed.data() + i * b.offset_bytes,
+                                       b.offset_bytes,
+                                       b.raw->offsets[i]);
+            auto code = time(b.raw->timestamps[i]) - lo;
+            if (nullable)
+                code = (code << 1) | (b.raw->timestamps[i] >> 63);
+            update_detail::WritePacked(
+                packed.data() + kBlockSize * b.offset_bytes + i * width,
+                width,
+                code);
+        }
+        b.ts_base = lo;
+        b.timestamp_bytes = width;
+        b.packed = std::move(packed);
+        block_bytes_ += b.packed.capacity() - sizeof(RawBlock);
+        b.raw.reset();
+    }
+    std::vector<std::unique_ptr<Bucket>> buckets_;
+    std::vector<std::unique_ptr<RecordBlock>> blocks_;
+    std::vector<std::vector<RecordID>> histories_;
+    size_t size_ = 0, allocated_buckets_ = 0, record_count_ = 0;
+    size_t block_bytes_ = 0, history_bytes_ = 0;
+    uint8_t offset_bytes_ = 1;
+};
+
+template <typename T>
+struct TypedLog {
+    using RowOffset = uint32_t;
+    using Directory = UpdateLookup<T>;
+    using Version = typename Directory::Version;
+    using History = typename Directory::HistoryRef;
     static constexpr Timestamp kNullBit = Timestamp{1} << 63;
-    using History = folly::small_vector<Version, 1>;
-    using Directory = ankerl::unordered_dense::map<RowOffset, History>;
     std::shared_ptr<Directory> histories = std::make_shared<Directory>();
     std::vector<bool> membership;
     std::optional<Timestamp> earliest_update_ts, latest_update_ts;
     uint64_t version_count = 0;
-    size_t spilled_history_bytes = 0;
     std::optional<Timestamp> collected_through;
     bool nullable = false;
     bool sorted_enabled = false;
@@ -197,24 +506,40 @@ struct TypedLog {
         return nullable && (version.ts_and_null & kNullBit) != 0;
     }
 
-    const Version*
+    size_t
+    Bound(const History& h, Timestamp ts, bool upper) const {
+        size_t first = 0, last = h.size();
+        while (first < last) {
+            const auto mid = first + (last - first) / 2;
+            const auto t = histories->Time(h.Id(mid));
+            if (t < ts || (upper && t == ts))
+                first = mid + 1;
+            else
+                last = mid;
+        }
+        return first;
+    }
+    std::optional<Version>
     Visible(const History& history,
             Timestamp ts,
             size_t* examined = nullptr) const {
         if (examined)
             ++*examined;
-        if (Time(history.back()) <= ts)
-            return &history.back();
-        auto end = std::upper_bound(
-            history.begin(),
-            history.end(),
-            ts,
-            [this, examined](Timestamp target, const Version& version) {
-                if (examined)
-                    ++*examined;
-                return target < Time(version);
-            });
-        return end == history.begin() ? nullptr : &*std::prev(end);
+        if (histories->Time(history.back()) <= ts)
+            return histories->Read(history.back());
+        size_t first = 0, last = history.size();
+        while (first < last) {
+            if (examined)
+                ++*examined;
+            const auto mid = first + (last - first) / 2;
+            if (histories->Time(history.Id(mid)) <= ts)
+                first = mid + 1;
+            else
+                last = mid;
+        }
+        return first ? std::optional<Version>(
+                           histories->Read(history.Id(first - 1)))
+                     : std::nullopt;
     }
 
     void
@@ -222,43 +547,56 @@ struct TypedLog {
         size_t capacity,
         const std::shared_ptr<update_detail::UpdateMemory>& memory,
         UpdatesRecord::Options options,
-        const std::vector<RowOffset>* added = nullptr,
-        Timestamp added_ts = 0) noexcept {
+        const std::vector<RowOffset>* added = nullptr) noexcept {
         if constexpr (std::is_same_v<T, int64_t>) {
             if (!sorted_enabled)
                 return;
             try {
                 const bool rebuild = !expression;
-                if (rebuild)
-                    expression =
-                        std::make_unique<SortedUpdateState>(memory, options);
+                if (rebuild) {
+                    auto read_values =
+                        [directory = histories](
+                            const SortedUpdateState::Index& data,
+                            size_t start,
+                            size_t count,
+                            update_detail::UpdateSortValue* values) {
+                            std::shared_lock lock(directory->mutex);
+                            for (size_t i = 0; i < count; ++i) {
+                                const auto id = data.Id(start + i);
+                                values[i] = {directory->Value(id),
+                                             directory->IsNull(id)};
+                            }
+                        };
+                    expression = std::make_unique<SortedUpdateState>(
+                        memory, options, std::move(read_values));
+                }
                 auto& state = *expression;
                 const auto count =
                     rebuild ? version_count : (added ? added->size() : 0);
-                if (state.active->Size() + count >
-                    state.active->values.capacity())
+                if (state.active->Size() + count > state.active->Capacity())
                     state.active->Reserve(
                         std::max(state.active->Size() + count,
-                                 state.active->values.capacity() * 2));
+                                 state.active->Capacity() * 2));
                 state.updated.resize(capacity, false);
                 state.latest_null.resize(capacity, false);
-                const auto append = [&](RowOffset row, const Version& version) {
-                    state.active->Append(
-                        version.value, Time(version), row, IsNull(version));
+                const auto append = [&](typename Directory::RecordID id) {
+                    state.active->Append(id, histories->IsNull(id));
                 };
                 if (rebuild) {
-                    for (const auto& [row, history] : *histories) {
-                        for (const auto& version : history)
-                            append(row, version);
+                    for (size_t id = 0; id < histories->RecordCount(); ++id)
+                        append(id);
+                    histories->ForEach([&](RowOffset row, History h) {
                         state.updated[row] = true;
-                        state.latest_null[row] = IsNull(history.back());
-                    }
+                        state.latest_null[row] = histories->IsNull(h.back());
+                    });
                 } else if (added) {
+                    const auto first = histories->RecordCount() - added->size();
+                    for (size_t id = first; id < histories->RecordCount(); ++id)
+                        append(id);
                     for (auto row : *added) {
-                        const auto& history = histories->at(row);
-                        append(row, *Visible(history, added_ts));
                         state.updated[row] = true;
-                        state.latest_null[row] = IsNull(history.back());
+                        state.latest_null[row] =
+                            histories->IsNull(histories->at(row).back());
                     }
                 }
                 state.observed = version_count;
@@ -274,33 +612,33 @@ struct TypedLog {
     TypedLog
     Compact(Timestamp safe_ts) const {
         TypedLog result;
+        result.histories->memory = histories->memory;
         result.nullable = nullable;
+        result.histories->nullable = nullable;
         result.sorted_enabled = sorted_enabled;
         result.collected_through = safe_ts;
         result.latest_update_ts = latest_update_ts;
         result.membership = membership;
-        result.histories->reserve(histories->size());
-        for (const auto& [row, history] : *histories) {
-            auto end =
-                std::upper_bound(history.begin(),
-                                 history.end(),
-                                 safe_ts,
-                                 [this](Timestamp ts, const Version& version) {
-                                     return ts < Time(version);
-                                 });
-            auto begin = end == history.begin() ? end : std::prev(end);
-            History kept;
-            kept.reserve(history.end() - begin);
-            kept.insert(kept.end(), begin, history.end());
-            result.earliest_update_ts =
-                std::min(result.earliest_update_ts.value_or(Time(kept.front())),
-                         Time(kept.front()));
-            result.version_count += kept.size();
-            if (kept.capacity() > 1)
-                result.spilled_history_bytes +=
-                    kept.capacity() * sizeof(Version);
-            result.histories->emplace(row, std::move(kept));
-        }
+        histories->ForEach([&](RowOffset row, History history) {
+            const auto end = Bound(history, safe_ts, true);
+            const auto begin = end ? end - 1 : end;
+            const std::vector<RowOffset> rows{row};
+            for (size_t i = begin; i < history.size(); ++i) {
+                auto version = histories->Read(history.Id(i));
+                result.histories->Prepare(rows, membership.size(), i == begin);
+                if (i == begin)
+                    result.histories->Add(row, version);
+                else {
+                    auto h = result.histories->at(row);
+                    h.Insert(h.size(), version);
+                }
+                result.earliest_update_ts =
+                    std::min(result.earliest_update_ts.value_or(Time(version)),
+                             Time(version));
+                ++result.version_count;
+            }
+        });
+        result.histories->Account();
         return result;
     }
 
@@ -317,22 +655,19 @@ struct TypedLog {
         RequireUpdate(!nullable || ts < kNullBit,
                       "nullable update timestamp exceeds packed range");
         const Timestamp encoded_ts = ts | (is_null ? kNullBit : 0);
+        std::unique_lock directory_lock(histories->mutex);
         auto additions = std::make_shared<std::vector<RowOffset>>();
         size_t new_rows = 0;
         for (auto row : rows) {
-            auto it = histories->find(static_cast<RowOffset>(row));
-            if (it != histories->end() && Time(it->second.back()) >= ts) {
-                auto pos = std::lower_bound(
-                    it->second.begin(),
-                    it->second.end(),
-                    ts,
-                    [this](const Version& version, Timestamp target) {
-                        return Time(version) < target;
-                    });
-                if (pos != it->second.end() && Time(*pos) == ts) {
+            auto history = histories->Find(static_cast<RowOffset>(row));
+            if (history && histories->Time(history.back()) >= ts) {
+                const auto pos = Bound(history, ts, false);
+                if (pos != history.size() &&
+                    histories->Time(history.Id(pos)) == ts) {
+                    const auto version = histories->Read(history.Id(pos));
                     RequireUpdate(
-                        IsNull(*pos) == is_null &&
-                            (is_null || EqualValue(pos->value, value)),
+                        IsNull(version) == is_null &&
+                            (is_null || EqualValue(version.value, value)),
                         "conflicting payload for replayed cell");
                     continue;
                 }
@@ -340,45 +675,12 @@ struct TypedLog {
             if (collected_through && ts <= *collected_through)
                 continue;
             additions->push_back(static_cast<RowOffset>(row));
-            new_rows += it == histories->end();
+            new_rows += !history;
         }
         if (additions->empty())
             return [] {};
 
-        // Reserve on a private directory: this library frees live buckets before
-        // allocating replacements. Publish by pointer exchange, not table move.
-        std::shared_ptr<Directory> replacement;
-        const auto needed = histories->size() + new_rows;
-        size_t replacement_spilled = spilled_history_bytes;
-        if (needed > histories->values().capacity()) {
-            replacement = std::make_shared<Directory>();
-            const auto target =
-                std::max(needed, histories->values().capacity() * 2);
-            replacement->reserve(bounded_rows ? std::min(target, capacity)
-                                              : target);
-            replacement_spilled = 0;
-            for (const auto& [row, history] : *histories) {
-                auto [it, inserted] = replacement->emplace(row, history);
-                if (it->second.capacity() > 1)
-                    replacement_spilled +=
-                        it->second.capacity() * sizeof(Version);
-            }
-        }
-        auto& prepared = replacement ? *replacement : *histories;
-        auto& spilled =
-            replacement ? replacement_spilled : spilled_history_bytes;
-        for (auto row : *additions) {
-            auto it = prepared.find(row);
-            if (it != prepared.end() &&
-                it->second.size() == it->second.capacity()) {
-                auto& history = it->second;
-                const auto before = history.capacity() > 1
-                                        ? history.capacity() * sizeof(Version)
-                                        : 0;
-                history.reserve(history.size() * 2);
-                spilled += history.capacity() * sizeof(Version) - before;
-            }
-        }
+        histories->Prepare(*additions, capacity, new_rows);
         membership.reserve(capacity);
         return [this,
                 additions,
@@ -387,31 +689,26 @@ struct TypedLog {
                 value,
                 capacity,
                 memory,
-                options,
-                replacement,
-                replacement_spilled]() mutable {
-            if (replacement) {
-                histories.swap(replacement);
-                spilled_history_bytes = replacement_spilled;
-            }
+                options]() mutable {
+            std::unique_lock directory_lock(histories->mutex);
             membership.resize(capacity);
             for (auto row : *additions) {
-                auto [it, inserted] = histories->try_emplace(row);
-                auto& history = it->second;
-                auto at = std::lower_bound(
-                    history.begin(),
-                    history.end(),
-                    ts,
-                    [this](const Version& version, Timestamp target) {
-                        return Time(version) < target;
-                    });
-                history.insert(at, Version{encoded_ts, value});
+                auto history = histories->Find(row);
+                if (!history) {
+                    histories->Add(row, Version{encoded_ts, value});
+                    membership[row] = true;
+                    continue;
+                }
+                const auto at = Bound(history, ts, false);
+                history.Insert(at, Version{encoded_ts, value});
                 membership[row] = true;
             }
+            histories->Account();
             version_count += additions->size();
             earliest_update_ts = std::min(earliest_update_ts.value_or(ts), ts);
             latest_update_ts = std::max(latest_update_ts.value_or(ts), ts);
-            RefreshExpression(capacity, memory, options, additions.get(), ts);
+            directory_lock.unlock();
+            RefreshExpression(capacity, memory, options, additions.get());
         };
     }
 
@@ -430,7 +727,7 @@ struct TypedLog {
 
     std::optional<UpdateValue>
     LookupKnownRow(int64_t row, Timestamp ts) const {
-        const auto* version =
+        const auto version =
             Visible(histories->at(static_cast<RowOffset>(row)), ts);
         if (!version)
             return std::nullopt;
@@ -549,6 +846,8 @@ struct UpdatesRecord::Impl {
     std::atomic<size_t> history_scans{0}, history_selected{0},
         overlay_batches{0}, dictionary_probes{0};
     std::map<int64_t, Log> fields;
+    std::shared_ptr<update_detail::UpdateMemory> lookup_memory =
+        std::make_shared<update_detail::UpdateMemory>();
     std::shared_ptr<update_detail::UpdateMemory> expression_memory =
         std::make_shared<update_detail::UpdateMemory>();
     std::atomic<uint64_t> sorted_candidates{0}, raw_entries{0},
@@ -668,7 +967,9 @@ UpdatesRecord::Apply(const Schema& schema,
                     RequireUpdate(typed != nullptr,
                                   "update field type changed");
                     if (it == impl_->fields.end()) {
+                        typed->histories->memory = impl_->lookup_memory;
                         typed->nullable = schema[a.field].is_nullable();
+                        typed->histories->nullable = typed->nullable;
                         typed->sorted_enabled =
                             schema[a.field].get_data_type() == DataType::INT64;
                     }
@@ -748,50 +1049,80 @@ UpdatesRecord::TryCorrectInt64Range(FieldId field,
     hits -= state.updated.view(0, mask_rows);
     valid |= state.updated.view(0, mask_rows);
     valid -= state.latest_null.view(0, mask_rows);
-    const bool unique = log->version_count == log->histories->size();
-    const auto accept = [&](const SortedUpdateState::SoA& data, size_t i) {
-        const auto offset = data.offsets[i];
+    bool complement = false;
+    const auto accept = [&](update_detail::RecordID id) {
+        if (!log->histories->IsLatest(id))
+            return;
+        const auto offset = log->histories->Offset(id);
         if (static_cast<uint64_t>(offset) >= rows)
             return;
-        if (!unique) {
-            ++local.dictionary_probes;
-            const auto& history = log->histories->at(offset);
-            if (log->Time(history.back()) != data.timestamps[i])
-                return;
-        }
-        matches[offset] = true;
+        matches[offset] = !complement;
         ++local.selected_offsets;
     };
     size_t sorted_candidates = 0, raw_entries = 0;
     if (state.prefix) {
         const auto& data = *state.prefix;
-        const auto begin = data.values.begin();
-        const auto end = begin + data.non_null_count;
-        const auto lo = lower_inclusive ? std::lower_bound(begin, end, lower)
-                                        : std::upper_bound(begin, end, lower);
-        const auto hi = upper_inclusive ? std::upper_bound(begin, end, upper)
-                                        : std::lower_bound(begin, end, upper);
-        for (auto p = lo; p < hi; ++p) {
-            ++sorted_candidates;
-            accept(data, p - begin);
+        const auto value_at = [&](size_t i) {
+            return log->histories->Value(data.Id(i));
+        };
+        const auto bound = [&](int64_t value, bool upper_bound) {
+            size_t first = 0, last = data.non_null_count;
+            while (first < last) {
+                const auto mid = first + (last - first) / 2;
+                const auto candidate = value_at(mid);
+                if (candidate < value || (upper_bound && candidate == value))
+                    first = mid + 1;
+                else
+                    last = mid;
+            }
+            return first;
+        };
+        const auto lo = bound(lower, !lower_inclusive);
+        const auto hi = bound(upper, upper_inclusive);
+        complement = lo < hi && hi - lo > data.non_null_count / 2;
+        const auto visit = [&](size_t first, size_t last) {
+            for (auto i = first; i < last; ++i) {
+                ++sorted_candidates;
+                accept(data.Id(i));
+            }
+        };
+        if (complement) {
+            // Start from all latest non-NULL updates, then clear only current
+            // versions outside the range, including those in either raw tail.
+            hits |= state.updated.view(0, mask_rows);
+            hits -= state.latest_null.view(0, mask_rows);
+            visit(0, lo);
+            visit(hi, data.non_null_count);
+        } else {
+            visit(lo, hi);
         }
     }
-    const auto raw = [&](const SortedUpdateState::SoA& data) {
+    const auto raw = [&](const SortedUpdateState::Index& data) {
         raw_entries += data.Size();
         for (size_t i = 0; i < data.Size(); ++i) {
-            const auto value = data.values[i];
-            if (!data.IsNull(i) &&
+            const auto id = data.Id(i);
+            if (!log->histories->IsLatest(id) || log->histories->IsNull(id))
+                continue;
+            const auto value = log->histories->Value(id);
+            const bool in_range =
                 (lower_inclusive ? value >= lower : value > lower) &&
-                (upper_inclusive ? value <= upper : value < upper))
-                accept(data, i);
+                (upper_inclusive ? value <= upper : value < upper);
+            if (in_range != complement)
+                accept(id);
         }
     };
     if (state.frozen)
         raw(*state.frozen);
     raw(*state.active);
     local.scanned_entries = sorted_candidates + raw_entries;
-    if (stats)
+    if (stats) {
+        if (complement)
+            local.selected_offsets =
+                state.updated.view(0, mask_rows).count() -
+                state.latest_null.view(0, mask_rows).count() -
+                local.selected_offsets;
         *stats = local;
+    }
     impl_->sorted_candidates.fetch_add(sorted_candidates,
                                        std::memory_order_relaxed);
     impl_->raw_entries.fetch_add(raw_entries, std::memory_order_relaxed);
@@ -872,16 +1203,16 @@ UpdatesRecord::VisitUpdates(
         [&](const auto& log) {
             if (!log.earliest_update_ts || timestamp < *log.earliest_update_ts)
                 return;
-            for (const auto& [row, history] : *log.histories) {
-                const auto* version =
+            log.histories->ForEach([&](uint32_t row, auto history) {
+                const auto version =
                     log.Visible(history, timestamp, &stats.scanned_entries);
                 if (!version)
-                    continue;
+                    return;
                 visit(row,
                       log.IsNull(*version) ? UpdateValue{}
                                            : UpdateValue(version->value));
                 ++stats.selected_offsets;
-            }
+            });
         },
         it->second);
     impl_->scanned_entries.fetch_add(stats.scanned_entries,
@@ -978,15 +1309,12 @@ UpdatesRecord::StoreStatistics() const {
                 stats.versions += log.version_count;
                 stats.distinct_field_offsets += log.histories->size();
                 stats.entry_and_membership_bytes +=
-                    log.histories->values().capacity() *
-                        sizeof(log.histories->values().front()) +
-                    log.histories->bucket_count() *
-                        sizeof(ankerl::unordered_dense::bucket_type::standard) +
-                    (log.membership.capacity() + 7) / 8 +
-                    log.spilled_history_bytes;
+                    (log.membership.capacity() + 7) / 8;
             },
             field);
     }
+    // A running merge may still pin the pre-GC canonical generation.
+    stats.entry_and_membership_bytes += impl_->lookup_memory->bytes.load();
     return stats;
 }
 

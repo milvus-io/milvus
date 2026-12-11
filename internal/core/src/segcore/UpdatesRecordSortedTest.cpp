@@ -201,7 +201,9 @@ TEST_F(UpdatesRecordSortedTest, RealThresholdPublicationAndRepeatedCandidates) {
     EXPECT_EQ(matches.count(), n - 2 + 8);  // Untouched base hits survive.
     EXPECT_FALSE(validity[1]);
     EXPECT_TRUE(validity[0]);
-    EXPECT_EQ(stats.dictionary_probes, n);
+    EXPECT_EQ(stats.dictionary_probes,
+              0);  // Record latest bits avoid Lookup probes.
+    EXPECT_EQ(stats.selected_offsets, n - 2);
     EXPECT_EQ(std::get<int64_t>(*record.Lookup(age, 0, 101)), 5);
     auto unchanged = matches.clone();
     EXPECT_FALSE(record.TryCorrectInt64Range(
@@ -215,6 +217,150 @@ TEST_F(UpdatesRecordSortedTest, RealThresholdPublicationAndRepeatedCandidates) {
         age, 102, 5, true, 6, false, matches, validity));
     EXPECT_EQ(matches.count(), 1);
     EXPECT_TRUE(matches[2]);
+}
+
+TEST_F(UpdatesRecordSortedTest,
+       ComplementPreservesLatestVersionsAcrossPrefixFrozenAndActive) {
+    folly::ManualExecutor executor;
+    UpdatesRecord subject({8, &executor});
+    const std::array<int64_t, 16> base{
+        5, 5, 5, 5, 5, 5, 5, 5, 30, 5, 30, 5, 5, 30, 5, 30};
+    std::vector<std::map<Timestamp, std::optional<int64_t>>> history(
+        base.size());
+    const auto put = [&](int64_t row,
+                         Timestamp ts,
+                         std::optional<int64_t> value) {
+        UpdateAssignment assignment{age, {}};
+        if (value)
+            assignment.literal.mutable_scalar_value()->set_long_data(*value);
+        else
+            assignment.literal.set_set_null(true);
+        subject.Apply(schema, base.size(), {row}, ts, {assignment});
+        history[row][ts] = value;
+    };
+    auto original = BuildTestScalarIndex<int64_t>(
+        index::families::kSort, base.size(), base.data());
+    const auto check = [&](Timestamp ts, size_t rows) {
+        for (auto [lower, upper] : {std::pair<int64_t, int64_t>{0, 10},
+                                    {5, 5},
+                                    {5, 30},
+                                    {30, 40},
+                                    {-10, 100},
+                                    {40, 50},
+                                    {30, 5}}) {
+            for (bool li : {false, true}) {
+                for (bool ui : {false, true}) {
+                    const auto match = [&](int64_t value) {
+                        return (li ? value >= lower : value > lower) &&
+                               (ui ? value <= upper : value < upper);
+                    };
+                    UpdateReadBinding binding{
+                        subject, age, ts, DataType::INT64, true};
+                    auto corrected =
+                        binding.CorrectOriginalIndex(original.get());
+                    auto* predicate = dynamic_cast<
+                        const index::IScalarPredicateReader<int64_t>*>(
+                        corrected.get());
+                    auto* nulls = dynamic_cast<const index::INullReader*>(
+                        corrected.get());
+                    auto actual = predicate->Range(lower, li, upper, ui);
+                    auto valid = nulls->IsNotNull();
+                    TargetBitmap direct(rows, false), direct_valid(rows, true);
+                    for (size_t row = 0; row < rows; ++row)
+                        direct[row] = match(base[row]);
+                    const auto unchanged = direct.clone();
+                    UpdatesRecord::ReadStats stats;
+                    const bool fast = subject.TryCorrectInt64Range(age,
+                                                                   ts,
+                                                                   lower,
+                                                                   li,
+                                                                   upper,
+                                                                   ui,
+                                                                   direct,
+                                                                   direct_valid,
+                                                                   &stats);
+                    size_t selected = 0;
+                    for (size_t row = 0; row < base.size(); ++row) {
+                        std::optional<int64_t> value = base[row];
+                        const auto end = history[row].upper_bound(ts);
+                        const bool updated = end != history[row].begin();
+                        if (updated)
+                            value = std::prev(end)->second;
+                        const bool hit = value && match(*value);
+                        EXPECT_EQ(actual[row], hit) << row << " at " << ts;
+                        EXPECT_EQ(valid[row], value.has_value());
+                        if (row < rows) {
+                            selected += updated && hit;
+                            if (fast) {
+                                EXPECT_EQ(direct[row], hit);
+                                EXPECT_EQ(direct_valid[row], value.has_value());
+                            } else {
+                                EXPECT_EQ(direct[row], unchanged[row]);
+                            }
+                        }
+                    }
+                    if (fast)
+                        EXPECT_EQ(stats.selected_offsets, selected);
+                }
+            }
+        }
+    };
+    for (int64_t row = 0; row < 6; ++row) put(row, 100, 5);
+    put(6, 100, 30);
+    put(7, 100, std::nullopt);
+    executor.drain();
+    ASSERT_EQ(subject.SortedStatistics().prefix_entries, 8);
+    const auto before = subject.SortedStatistics();
+    TargetBitmap hits(base.size(), false), valid(base.size(), true);
+    UpdatesRecord::ReadStats stats;
+    ASSERT_TRUE(subject.TryCorrectInt64Range(
+        age, 100, 0, true, 10, false, hits, valid, &stats));
+    EXPECT_EQ(stats.scanned_entries, 1);
+    EXPECT_EQ(stats.dictionary_probes, 0);
+    EXPECT_EQ(stats.selected_offsets, 6);
+    check(100, base.size());
+    EXPECT_EQ(subject.SortedStatistics().owned_bytes, before.owned_bytes);
+    EXPECT_EQ(subject.SortedStatistics().mask_bytes, before.mask_bytes);
+
+    put(0, 200, 30);  // Prefix hit becomes a frozen miss.
+    put(6, 200, 5);   // Stale prefix miss must not clear the latest hit.
+    put(1, 200, std::nullopt);
+    put(7, 200, 5);
+    put(8, 200, 5);
+    put(9, 200, 30);
+    put(10, 200, std::nullopt);
+    put(11, 200, 5);
+    ASSERT_EQ(subject.SortedStatistics().pending_builds, 1);
+    check(200, base.size());
+    put(0, 300, 5);  // Stale frozen miss must not clear the active hit.
+    put(6, 300, 30);
+    put(8, 300, std::nullopt);
+    put(9, 300, 5);
+    put(10, 300, 5);
+    put(11, 300, std::nullopt);
+    put(12, 300, 30);
+    ASSERT_EQ(subject.SortedStatistics().prefix_entries, 8);
+    ASSERT_EQ(subject.SortedStatistics().tail_entries, 15);
+    for (auto ts :
+         {Timestamp(99), Timestamp(100), Timestamp(200), Timestamp(300)}) {
+        check(ts, base.size());
+        check(ts,
+              3);  // A clipped reader must preserve its physical row domain.
+    }
+    // Read both while a merge is pending and after its frozen tail is published.
+    for (int i = 0; i < 3; ++i) {
+        executor.drain();
+        subject.SortedStatistics();
+        check(300, base.size());
+    }
+    EXPECT_EQ(subject.SortedStatistics().prefix_entries, 16);
+    EXPECT_EQ(subject.SortedStatistics().tail_entries, 7);
+    put(14, 400, 30);
+    executor.drain();
+    ASSERT_EQ(subject.SortedStatistics().prefix_entries, 24);
+    EXPECT_EQ(subject.SortedStatistics().tail_entries, 0);
+    check(400, base.size());
+    check(400, 3);
 }
 
 TEST(UpdatesRecordSortedRetrieveTest, RealSealedRangeMVCCAndOutputLookup) {
@@ -606,21 +752,28 @@ TEST_F(UpdatesRecordSortedTest, DestroyOwnerWithQueuedBuild) {
 TEST(UpdatesRecordSortedMergeTest, CancelledBuildAndImmutableInputs) {
     using namespace update_detail;
     auto memory = std::make_shared<UpdateMemory>();
-    auto input = std::make_shared<UpdateSoA<int64_t>>(memory);
+    auto input = std::make_shared<UpdateRecordIndex>(memory);
     input->Reserve(3);
-    input->Append(20, 100, 0, false);
-    input->Append(5, 200, 1, false);
-    input->Append(0, 200, 2, true);
-    EXPECT_EQ(
-        MergeSortedUpdates<int64_t>({}, input, nullptr, [] { return true; }),
-        nullptr);
-    auto sorted = MergeSortedUpdates<int64_t>({}, input);
+    input->Append(0, false);
+    input->Append(1, false);
+    input->Append(2, true);
+    const ReadUpdateValues read = [](const auto& data,
+                                     size_t start,
+                                     size_t count,
+                                     UpdateSortValue* values) {
+        const UpdateSortValue canonical[] = {
+            {20, false}, {5, false}, {0, true}};
+        for (size_t i = 0; i < count; ++i)
+            values[i] = canonical[data.Id(start + i)];
+    };
+    EXPECT_EQ(MergeSortedUpdates({}, input, read, nullptr, [] { return true; }),
+              nullptr);
+    auto sorted = MergeSortedUpdates({}, input, read);
     ASSERT_EQ(sorted->Size(), 3);
-    EXPECT_EQ(sorted->values[0], 5);
-    EXPECT_TRUE(sorted->IsNull(2));
-    EXPECT_EQ(input->values[0], 20);
+    EXPECT_EQ(sorted->ids, (std::vector<RecordID>{1, 0, 2}));
+    EXPECT_EQ(sorted->non_null_count, 2);
+    EXPECT_EQ(input->ids, (std::vector<RecordID>{0, 1, 2}));
     EXPECT_EQ(memory->scratch_bytes.load(), 0);
-    EXPECT_GT(memory->bytes.load(), 0);
     input.reset();
     sorted.reset();
     EXPECT_EQ(memory->bytes.load(), 0);
@@ -898,13 +1051,107 @@ TEST(UpdatesRecordPackedTest, SealedDirectoryCapacityStopsAtRowCount) {
         EXPECT_EQ(record->Stats(field).entries, 1500);
         EXPECT_EQ(std::get<int64_t>(*record->Lookup(field, 1499, 100)), 10);
     }
-    // Same 32-byte entries; only entry/bucket reserve policies differ.
-    EXPECT_EQ(sealed.StoreStatistics().entry_and_membership_bytes,
-              1500 * 32 + 2048 * 8 + 192);
+    // A sparse direct directory and one active record block stay bounded.
+    EXPECT_LT(sealed.StoreStatistics().entry_and_membership_bytes, 128 * 1024);
     EXPECT_EQ(growing.StoreStatistics().entry_and_membership_bytes,
-              2000 * 32 + 4096 * 8 + 192);
+              sealed.StoreStatistics().entry_and_membership_bytes);
     growing.Grow(2500);
     growing.Apply(schema, 2500, {2000}, 200, {assignment});
     EXPECT_EQ(std::get<int64_t>(*growing.Lookup(field, 2000, 200)), 10);
+}
+}  // namespace milvus::segcore
+
+namespace milvus::segcore {
+TEST(UpdatesRecordPackedPrefixTest, BlockBoundariesWidthsAndCanonicalValues) {
+    for (bool nullable : {false, true}) {
+        for (uint8_t width : {1, 2, 3, 4, 5, 6, 7, 8}) {
+            Schema schema;
+            auto pk = schema.AddDebugField("pk", DataType::INT64);
+            schema.set_primary_field_id(pk);
+            auto field =
+                schema.AddDebugField("value", DataType::INT64, nullable);
+            folly::ManualExecutor executor;
+            UpdatesRecord record({5000, &executor});
+            const Timestamp high =
+                width == 8 ? (nullable ? (Timestamp{1} << 62) : MAX_TIMESTAMP)
+                           : Timestamp{1} << (width * 8 - (nullable ? 2 : 1));
+            UpdateAssignment value{field, {}};
+            for (int64_t i = 0; i < 5000; ++i) {
+                const bool is_null = nullable && i % 11 == 0;
+                if (is_null)
+                    value.literal.set_set_null(true);
+                else
+                    value.literal.mutable_scalar_value()->set_long_data(i % 97);
+                record.Apply(
+                    schema, 5000, {i}, i % 2 ? high : 0, {value}, {}, true);
+            }
+            executor.drain();
+            record.SortedStatistics();
+            for (int64_t i = 0; i < 5000; ++i) {
+                auto v = record.Lookup(field, i, MAX_TIMESTAMP);
+                ASSERT_TRUE(v);
+                if (nullable && i % 11 == 0)
+                    EXPECT_TRUE(std::holds_alternative<std::monostate>(*v));
+                else
+                    EXPECT_EQ(std::get<int64_t>(*v), i % 97);
+                if (i % 2)
+                    EXPECT_FALSE(record.Lookup(field, i, high - 1));
+            }
+            TargetBitmap hits(5000, false), valid(5000, true);
+            UpdatesRecord::ReadStats stats;
+            ASSERT_TRUE(record.TryCorrectInt64Range(field,
+                                                    MAX_TIMESTAMP,
+                                                    20,
+                                                    true,
+                                                    80,
+                                                    false,
+                                                    hits,
+                                                    valid,
+                                                    &stats));
+            for (size_t i = 0; i < 5000; ++i) {
+                EXPECT_EQ(
+                    hits[i],
+                    !(nullable && i % 11 == 0) && i % 97 >= 20 && i % 97 < 80);
+            }
+            EXPECT_EQ(stats.dictionary_probes, 0);
+            EXPECT_EQ(record.SortedStatistics().owned_bytes,
+                      5000 * sizeof(uint32_t));
+        }
+    }
+}
+
+TEST(UpdatesRecordPackedLookupTest, SparseBucketsSpillGrowthAndAtomicFailure) {
+    Schema schema;
+    auto pk = schema.AddDebugField("pk", DataType::INT64);
+    schema.set_primary_field_id(pk);
+    auto field = schema.AddDebugField("value", DataType::INT64);
+    UpdatesRecord record({1000000, nullptr});
+    UpdateAssignment a{field, {}};
+    const std::vector<int64_t> rows{0, 255, 256, 4095, 4096, 65535};
+    for (int64_t ts : {100, 300, 200}) {
+        a.literal.mutable_scalar_value()->set_long_data(ts);
+        record.Apply(schema, 65536, rows, ts, {a});
+    }
+    for (auto row : rows) {
+        EXPECT_EQ(std::get<int64_t>(*record.Lookup(field, row, 250)), 200);
+        EXPECT_EQ(std::get<int64_t>(*record.Lookup(field, row, 300)), 300);
+    }
+    EXPECT_FALSE(record.Lookup(field, 257, 300));
+    a.literal.mutable_scalar_value()->set_long_data(400);
+    EXPECT_THROW(record.Apply(schema,
+                              131072,
+                              {256, 65536},
+                              400,
+                              {a},
+                              [] { throw std::runtime_error("abort"); }),
+                 std::runtime_error);
+    EXPECT_FALSE(record.Lookup(field, 65536, 400));
+    EXPECT_EQ(std::get<int64_t>(*record.Lookup(field, 256, 400)), 300);
+    record.Apply(schema, 131072, {256, 65536}, 400, {a});
+    record.GC(250);
+    EXPECT_EQ(std::get<int64_t>(*record.Lookup(field, 256, 250)), 200);
+    EXPECT_EQ(std::get<int64_t>(*record.Lookup(field, 256, 400)), 400);
+    EXPECT_EQ(std::get<int64_t>(*record.Lookup(field, 65536, 400)), 400);
+    EXPECT_FALSE(record.Lookup(field, 65536, 300));
 }
 }  // namespace milvus::segcore

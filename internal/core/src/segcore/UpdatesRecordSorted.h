@@ -16,8 +16,10 @@
 
 #pragma once
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <chrono>
 #include <functional>
 #include <memory>
@@ -37,141 +39,167 @@ struct UpdateMemory {
     }
 };
 
-template <typename T>
-struct UpdateSoA {
-    explicit UpdateSoA(std::shared_ptr<UpdateMemory> memory = {})
+using RecordID = uint32_t;
+
+inline uint8_t
+PackedWidth(uint64_t value) {
+    return value ? static_cast<uint8_t>((64 - __builtin_clzll(value) + 7) / 8)
+                 : 1;
+}
+inline uint64_t
+ReadPacked(const uint8_t* at, uint8_t width) {
+    uint64_t result = 0;
+    for (uint8_t i = 0; i < width; ++i) result |= uint64_t{at[i]} << (8 * i);
+    return result;
+}
+inline void
+WritePacked(uint8_t* at, uint8_t width, uint64_t value) {
+    for (uint8_t i = 0; i < width; ++i)
+        at[i] = static_cast<uint8_t>(value >> (8 * i));
+}
+
+// Both the raw tail and immutable value-sorted prefix only own record IDs.
+struct UpdateRecordIndex {
+    static constexpr uint32_t kBlockCapacity = 4096;
+    explicit UpdateRecordIndex(std::shared_ptr<UpdateMemory> memory = {})
         : memory(std::move(memory)) {
     }
-    ~UpdateSoA() {
+    ~UpdateRecordIndex() {
         if (memory)
             memory->bytes.fetch_sub(accounted);
     }
-    UpdateSoA(const UpdateSoA&) = delete;
-    UpdateSoA&
-    operator=(const UpdateSoA&) = delete;
+    UpdateRecordIndex(const UpdateRecordIndex&) = delete;
+    UpdateRecordIndex&
+    operator=(const UpdateRecordIndex&) = delete;
     std::shared_ptr<UpdateMemory> memory;
-    size_t accounted = 0;
-    std::vector<T> values;
-    std::vector<uint64_t> timestamps;
-    std::vector<uint32_t> offsets;
-    std::vector<uint64_t> nulls;
-    size_t non_null_count = 0;
+    std::vector<RecordID> ids;
+    size_t non_null_count = 0, accounted = 0;
     size_t
     Size() const {
-        return values.size();
+        return ids.size();
     }
-    bool
-    IsNull(size_t i) const {
-        return (nulls[i / 64] >> (i % 64)) & 1;
+    size_t
+    Capacity() const {
+        return ids.capacity();
+    }
+    RecordID
+    Id(size_t i) const {
+        return ids[i];
     }
     size_t
     Bytes() const {
-        return values.capacity() * sizeof(T) + timestamps.capacity() * 8 +
-               offsets.capacity() * 4 + nulls.capacity() * 8;
+        return ids.capacity() * sizeof(RecordID);
+    }
+    void
+    Account() {
+        const auto bytes = Bytes();
+        if (memory)
+            memory->Add(bytes - accounted);
+        accounted = bytes;
     }
     void
     Reserve(size_t n) {
-        const auto account = [&] {
-            const auto bytes = Bytes();
-            if (memory)
-                memory->Add(bytes - accounted);
-            accounted = bytes;
-        };
-        try {
-            values.reserve(n);
-            timestamps.reserve(n);
-            offsets.reserve(n);
-            nulls.reserve((n + 63) / 64);
-        } catch (...) {
-            account();
-            throw;
-        }
-        account();
+        ids.reserve(n);
+        Account();
     }
     void
-    Append(T value, uint64_t ts, uint32_t offset, bool is_null) {
-        const auto i = Size();
-        if (i % 64 == 0)
-            nulls.push_back(0);
-        if (is_null)
-            nulls.back() |= uint64_t(1) << (i % 64);
-        values.push_back(value);
-        timestamps.push_back(ts);
-        offsets.push_back(offset);
+    Append(RecordID id, bool is_null) {
+        ids.push_back(id);
         non_null_count += !is_null;
     }
-    void
-    AppendFrom(const UpdateSoA& input, size_t i) {
-        Append(input.values[i],
-               input.timestamps[i],
-               input.offsets[i],
-               input.IsNull(i));
-    }
 };
 
+struct UpdateSortValue {
+    int64_t value = 0;
+    bool is_null = false;
+};
 struct BuildTiming {
-    uint64_t sort_nanos = 0;
-    uint64_t merge_nanos = 0;
+    uint64_t sort_nanos = 0, merge_nanos = 0;
 };
+using ReadUpdateValues = std::function<void(
+    const UpdateRecordIndex&, size_t, size_t, UpdateSortValue*)>;
 
-template <typename T>
-std::shared_ptr<const UpdateSoA<T>>
-MergeSortedUpdates(const std::shared_ptr<const UpdateSoA<T>>& previous,
-                   const std::shared_ptr<const UpdateSoA<T>>& tail,
+inline std::shared_ptr<const UpdateRecordIndex>
+MergeSortedUpdates(const std::shared_ptr<const UpdateRecordIndex>& previous,
+                   const std::shared_ptr<const UpdateRecordIndex>& tail,
+                   const ReadUpdateValues& read_values,
                    BuildTiming* timing = nullptr,
                    const std::function<bool()>& cancelled = {}) {
-    struct Ref {
-        const UpdateSoA<T>* data;
-        size_t index;
-    };
-    const auto less = [](const Ref& a, const Ref& b) {
-        const auto& x = *a.data;
-        const auto& y = *b.data;
-        const bool xn = x.IsNull(a.index), yn = y.IsNull(b.index);
-        if (xn != yn)
-            return !xn;
-        if (!xn && x.values[a.index] != y.values[b.index])
-            return x.values[a.index] < y.values[b.index];
-        return std::tie(x.timestamps[a.index], x.offsets[a.index]) <
-               std::tie(y.timestamps[b.index], y.offsets[b.index]);
-    };
     const auto stopped = [&] { return cancelled && cancelled(); };
     if (stopped())
         return {};
-    const size_t count = tail ? tail->Size() : 0;
-    auto memory = previous ? previous->memory : (tail ? tail->memory : nullptr);
+    const size_t count = tail->Size(),
+                 old_size = previous ? previous->Size() : 0;
+    auto memory = tail->memory;
     struct Scratch {
         std::shared_ptr<UpdateMemory> memory;
-        size_t bytes;
+        size_t bytes = 0;
+        void
+        Add(size_t n) {
+            bytes += n;
+            if (memory)
+                memory->scratch_bytes.fetch_add(n);
+        }
         ~Scratch() {
             if (memory)
                 memory->scratch_bytes.fetch_sub(bytes);
         }
-    } scratch{memory, count * sizeof(size_t)};
-    if (memory)
-        memory->scratch_bytes.fetch_add(scratch.bytes);
-    std::vector<size_t> order;
-    order.reserve(count);
-    for (size_t i = 0; i < count; ++i) order.push_back(i);
+    } scratch{memory};
+    std::vector<UpdateSortValue> values(count);
+    std::vector<RecordID> order(count);
+    scratch.Add(values.capacity() * sizeof(UpdateSortValue) +
+                order.capacity() * sizeof(RecordID));
+    constexpr size_t batch_size = UpdateRecordIndex::kBlockCapacity;
+    for (size_t i = 0; i < count; i += batch_size) {
+        if (stopped())
+            return {};
+        read_values(
+            *tail, i, std::min(batch_size, count - i), values.data() + i);
+    }
+    std::iota(order.begin(), order.end(), 0);
+    const auto less = [](const UpdateSortValue& x,
+                         RecordID xi,
+                         const UpdateSortValue& y,
+                         RecordID yi) {
+        if (x.is_null != y.is_null)
+            return !x.is_null;
+        if (!x.is_null && x.value != y.value)
+            return x.value < y.value;
+        return xi < yi;
+    };
     const auto sort_start = std::chrono::steady_clock::now();
     std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-        return less({tail.get(), a}, {tail.get(), b});
+        return less(values[a], tail->Id(a), values[b], tail->Id(b));
     });
     const auto merge_start = std::chrono::steady_clock::now();
     if (stopped())
         return {};
-    auto result = std::make_shared<UpdateSoA<T>>(memory);
-    const size_t old_size = previous ? previous->Size() : 0;
+    auto result = std::make_shared<UpdateRecordIndex>(memory);
     result->Reserve(old_size + count);
-    size_t old = 0, next = 0;
+    std::array<UpdateSortValue, batch_size> old_values;
+    scratch.Add(sizeof(old_values));
+    size_t old = 0, next = 0, cached_end = 0;
     while (old < old_size || next < count) {
-        if (result->Size() % 16384 == 0 && stopped())
+        if ((result->Size() % batch_size) == 0 && stopped())
             return {};
-        if (old < old_size && (next == count || !less({tail.get(), order[next]},
-                                                      {previous.get(), old}))) {
-            result->AppendFrom(*previous, old++);
+        if (old < old_size && old == cached_end) {
+            cached_end = std::min(old_size, old + batch_size);
+            read_values(*previous, old, cached_end - old, old_values.data());
+        }
+        const auto t = next < count ? order[next] : 0;
+        const bool use_old =
+            old < old_size &&
+            (next == count || !less(values[t],
+                                    tail->Id(t),
+                                    old_values[old % batch_size],
+                                    previous->Id(old)));
+        if (use_old) {
+            result->Append(previous->Id(old),
+                           old_values[old % batch_size].is_null);
+            ++old;
         } else {
-            result->AppendFrom(*tail, order[next++]);
+            result->Append(tail->Id(t), values[t].is_null);
+            ++next;
         }
     }
     if (timing) {
