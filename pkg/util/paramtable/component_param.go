@@ -521,7 +521,8 @@ type commonConfig struct {
 	FileResourceCacheTTL        ParamItem `refreshable:"false"`
 
 	// group by
-	GroupByMaxGroups ParamItem `refreshable:"false"`
+	PercentileBuckets ParamItem `refreshable:"true"`
+	GroupByMaxGroups  ParamItem `refreshable:"false"`
 }
 
 // TalonNamespace returns the cloud namespace shared by Talon reads and prewarming.
@@ -2195,6 +2196,8 @@ If enabled, IPv6 ULA/global addresses will be prioritized ahead of IPv4.`,
 		},
 	}
 	p.GroupByMaxGroups.Init(base.mgr)
+	p.PercentileBuckets = ParamItem{Key: "common.percentile.defaultBuckets", Version: "3.1.0", DefaultValue: "1024", Doc: "Equal-depth summary buckets per segment, group and input field.", Export: true}
+	p.PercentileBuckets.Init(base.mgr)
 }
 
 type gpuConfig struct {

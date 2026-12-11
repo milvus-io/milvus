@@ -85,13 +85,16 @@ func NewQueryPipeline(
 	aggregates []*planpb.Aggregate,
 	outputMap *agg.AggregationFieldMap,
 	outputFieldIDs []int64,
+	rescanPercentile agg.PercentileRescan,
 ) (*QueryPipeline, error) {
 	hasAggregation := len(groupByFieldIDs) > 0 || len(aggregates) > 0
 	hasOrderBy := len(orderByFields) > 0
 
 	var p *queryutil.Pipeline
 	var err error
-	if hasAggregation && hasOrderBy {
+	if hasAggregation && agg.HasPercentile(aggregates) {
+		p, err = buildPercentilePipeline(schema, limit, offset, orderByFields, groupByFieldIDs, aggregates, outputMap, rescanPercentile)
+	} else if hasAggregation && hasOrderBy {
 		p, err = buildGroupByOrderByPipeline(schema, limit, offset, orderByFields, groupByFieldIDs, aggregates, outputMap)
 	} else if hasAggregation {
 		p = buildGroupByPipeline(schema, limit, offset, groupByFieldIDs, aggregates, outputMap)
@@ -109,6 +112,33 @@ func NewQueryPipeline(
 		schema:         schema,
 		outputFieldIDs: outputFieldIDs,
 	}, nil
+}
+
+func buildPercentilePipeline(
+	schema *schemapb.CollectionSchema,
+	limit, offset int64,
+	orderByFields []*orderby.OrderByField,
+	groupByFieldIDs []int64,
+	aggregates []*planpb.Aggregate,
+	outputMap *agg.AggregationFieldMap,
+	rescanPercentile agg.PercentileRescan,
+) (*queryutil.Pipeline, error) {
+	var positions []int
+	if len(orderByFields) > 0 {
+		var err error
+		positions, err = queryutil.ComputeGroupByOrderPositions(orderByFields, groupByFieldIDs, aggregates)
+		if err != nil {
+			return nil, err
+		}
+	}
+	builder := queryutil.NewPipelineBuilder("proxy-query-percentile")
+	builder.Add(
+		queryutil.OpReduceByGroups,
+		in(),
+		out(),
+		newPercentileReduceOperator(schema, limit, offset, orderByFields, positions, groupByFieldIDs, aggregates, outputMap, rescanPercentile),
+	)
+	return builder.Build(), nil
 }
 
 // buildPlainQueryPipeline: sort_and_check_pk_page -> complement_fields -> output
@@ -261,6 +291,76 @@ func newComplementFieldOperator(schema *schemapb.CollectionSchema) queryutil.Ope
 		}
 
 		return []any{result}, nil
+	})
+}
+
+func newPercentileReduceOperator(
+	schema *schemapb.CollectionSchema,
+	limit, offset int64,
+	orderByFields []*orderby.OrderByField,
+	orderPositions []int,
+	groupByFieldIDs []int64,
+	aggregates []*planpb.Aggregate,
+	outputMap *agg.AggregationFieldMap,
+	rescanPercentile agg.PercentileRescan,
+) queryutil.Operator {
+	return queryutil.NewLambdaOperator(queryutil.OpReduceByGroups, func(ctx context.Context, span trace.Span, inputs ...any) ([]any, error) {
+		results := inputs[0].([]*internalpb.RetrieveResults)
+		reducer := agg.NewGroupAggReducer(groupByFieldIDs, aggregates, -1, schema)
+		partials, err := reducer.DecodeInternalResults(results)
+		if err != nil {
+			return nil, err
+		}
+		reduced, err := reducer.ReduceForFinal(ctx, partials)
+		if err != nil {
+			return nil, err
+		}
+
+		rowCount, err := reduced.GetRowCount()
+		if err != nil {
+			return nil, err
+		}
+		indices := make([]int, rowCount)
+		for index := range indices {
+			indices[index] = index
+		}
+		if len(orderByFields) > 0 {
+			topK := limit
+			if limit > 0 {
+				topK = offset + limit
+			}
+			indices, err = queryutil.SelectTopKRowIndices(
+				&internalpb.RetrieveResults{FieldsData: reduced.GetFieldDatas()},
+				orderByFields,
+				orderPositions,
+				topK,
+			)
+			if err != nil {
+				return nil, err
+			}
+		}
+
+		start := offset
+		if start > int64(len(indices)) {
+			start = int64(len(indices))
+		}
+		end := int64(len(indices))
+		if limit >= 0 && start+limit < end {
+			end = start + limit
+		}
+		selected, err := reduced.SelectRows(indices[int(start):int(end)])
+		if err != nil {
+			return nil, err
+		}
+		rawFields, err := outputMap.FinalizePercentiles(ctx, selected, len(groupByFieldIDs), rescanPercentile)
+		if err != nil {
+			return nil, err
+		}
+		fields, err := outputMap.Finalize(rawFields)
+		if err != nil {
+			return nil, err
+		}
+		return []any{&internalpb.RetrieveResults{FieldsData: fields}}, nil
 	})
 }
 

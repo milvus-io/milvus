@@ -55,8 +55,11 @@ PhyQueryOrderByNode::PhyQueryOrderByNode(
                "QueryOrderByNode requires non-empty output type");
 
     // Get column types from output type
+    std::vector<DataType> column_element_types;
+    column_element_types.reserve(output_type->column_count());
     for (size_t i = 0; i < output_type->column_count(); ++i) {
         column_types_.push_back(output_type->column_type(i));
+        column_element_types.push_back(output_type->column_element_type(i));
     }
 
     // Build sort key infos with proper column index mapping
@@ -85,8 +88,10 @@ PhyQueryOrderByNode::PhyQueryOrderByNode(
     }
 
     // Create SortBuffer
-    sort_buffer_ = std::make_unique<SortBuffer>(
-        column_types_, sort_key_infos, order_by_node->Limit());
+    sort_buffer_ = std::make_unique<SortBuffer>(column_types_,
+                                                sort_key_infos,
+                                                order_by_node->Limit(),
+                                                column_element_types);
 
     LOG_DEBUG(
         "PhyQueryOrderByNode created with {} sort keys, {} columns, limit={}",

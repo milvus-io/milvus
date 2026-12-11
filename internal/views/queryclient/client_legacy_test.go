@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"slices"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -27,6 +29,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -1077,4 +1080,98 @@ func TestLegacyRequeryUsesRetainedViewWithoutReplanning(t *testing.T) {
 		require.Equal(t, 3, calls, "field errors abort requery without replanning")
 		require.Zero(t, request.Req.MvccTimestamp, "dispatch must not mutate the shared request")
 	})
+}
+
+func TestPercentileRetainedPlanUsesEffectiveRequest(t *testing.T) {
+	mockey.PatchConvey("candidate scan uses the first round filter, partition and both TTL cutoffs", t, func() {
+		predicate := &planpb.Expr{Expr: &planpb.Expr_AlwaysTrueExpr{AlwaysTrueExpr: &planpb.AlwaysTrueExpr{}}}
+		expr := &planpb.PlanNode{Node: &planpb.PlanNode_Query{Query: &planpb.QueryPlanNode{Predicates: predicate, Aggregates: []*planpb.Aggregate{{Op: planpb.AggregateOp_sum, FieldId: 101}}}}}
+		encoded, err := proto.Marshal(expr)
+		require.NoError(t, err)
+		original := &internalpb.RetrieveRequest{SchemaVersion: 7, PartitionIDs: []int64{10}, CollectionTtlTimestamps: 120, EntityTtlPhysicalTime: 240, SerializedExprPlan: encoded}
+		node := qviews.NewQueryNode(4)
+		plan := ShardPlan{ShardID: qviews.ShardID{VChannel: "test", ReplicaID: 1}, Version: &viewpb.QueryViewVersion{QueryVersion: 3}, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 60, TransformingTimetick: 50}, WorkNodes: []qviews.WorkNode{node}, plannedRetrieve: original}
+		scans := []*planpb.Aggregate{{Op: planpb.AggregateOp_percentile, FieldId: 101, Percentile: &planpb.PercentileScan{Targets: []*planpb.PercentileTarget{{Edges: []int64{1, 10}, CollectAfter: []bool{true}}}}}}
+		var seen *viewpb.QueryOnViewRequest
+		mockey.Mock((*fakeViewQueryServiceClient).QueryOnView).To(func(_ *fakeViewQueryServiceClient, _ context.Context, _ qviews.WorkNode, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
+			seen = req
+			return nil, viewerror.NewViewInvalidated("retired")
+		}).Build()
+		client := &legacyClient{shardClient: &shardViewQueryClient{queryServiceClient: &fakeViewQueryServiceClient{}}}
+		result, err := client.Query(t.Context(), &LegacyQueryRequest{Plans: []ShardPlan{plan}, Req: &internalpb.RetrieveRequest{Aggregates: scans}, PercentileCandidates: true})
+		require.Nil(t, result)
+		require.ErrorIs(t, err, merr.ErrQueryViewNotReady)
+		require.NotNil(t, seen)
+		request := seen.GetLegacyReq()
+		require.Equal(t, original.PartitionIDs, request.PartitionIDs)
+		require.Equal(t, original.SchemaVersion, request.SchemaVersion)
+		require.Equal(t, original.EntityTtlPhysicalTime, request.EntityTtlPhysicalTime)
+		require.Equal(t, original.CollectionTtlTimestamps, request.CollectionTtlTimestamps)
+		require.EqualValues(t, 50, request.MvccTimestamp)
+		require.True(t, proto.Equal(plan.Mvcc, seen.Mvcc))
+		var sent planpb.PlanNode
+		require.NoError(t, proto.Unmarshal(request.SerializedExprPlan, &sent))
+		require.True(t, proto.Equal(predicate, sent.GetQuery().Predicates))
+		require.True(t, proto.Equal(scans[0], sent.GetQuery().Aggregates[0]))
+		require.Equal(t, encoded, original.SerializedExprPlan)
+	})
+}
+
+func TestPercentileRetainedPlanWithNoWorkersReturnsEmptyCandidateState(t *testing.T) {
+	plan := ShardPlan{
+		ShardID: qviews.ShardID{VChannel: "test", ReplicaID: 1},
+		Version: &viewpb.QueryViewVersion{QueryVersion: 3},
+		Mvcc:    &viewpb.QueryPlanMVCC{GrowingTimetick: 60, TransformingTimetick: 50},
+	}
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 101, Name: "value", DataType: schemapb.DataType_Int64}}}
+	scans := []*planpb.Aggregate{{
+		Op:         planpb.AggregateOp_percentile,
+		FieldId:    101,
+		InputType:  schemapb.DataType_Int64,
+		Percentile: &planpb.PercentileScan{Targets: []*planpb.PercentileTarget{{Edges: []int64{1, 10}, CollectAfter: []bool{true}}}},
+	}}
+	service := &legacyServiceClient{}
+	client := &legacyClient{shardClient: &shardViewQueryClient{queryServiceClient: service}}
+
+	result, err := client.Query(t.Context(), &LegacyQueryRequest{
+		Req:                  &internalpb.RetrieveRequest{Aggregates: scans},
+		Schema:               schema,
+		Plans:                []ShardPlan{plan},
+		PercentileCandidates: true,
+	})
+	require.NoError(t, err)
+	require.Zero(t, service.queryCallCount)
+	require.Len(t, result.Results, 1)
+	array := result.Results[0].GetFieldsData()[0].GetScalars().GetArrayData()
+	require.Equal(t, schemapb.DataType_Int64, array.GetElementType())
+	require.Len(t, array.GetData(), 1)
+	require.Empty(t, array.GetData()[0].GetLongData().GetData())
+}
+
+func TestPercentileShardMergeAboveWorkerOutputLimit(t *testing.T) {
+	id := qviews.ShardID{VChannel: "v", ReplicaID: 1}
+	plans := []ShardPlan{{ShardID: id, Mvcc: &viewpb.QueryPlanMVCC{}}}
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "x", DataType: schemapb.DataType_Int64}}}
+	request := &LegacyQueryRequest{Schema: schema, Req: &internalpb.RetrieveRequest{Aggregates: []*planpb.Aggregate{{Op: planpb.AggregateOp_percentile, FieldId: 100, InputType: schemapb.DataType_Int64}}}}
+	summary := []int64{2, 10, 2, 10, 1, 20, 1}
+	source := &internalpb.RetrieveResults{
+		FieldsData: []*schemapb.FieldData{shardTestPercentileField(summary)},
+	}
+	collector := newLegacyQueryCollector()
+	collector.results[id.String()] = []*internalpb.RetrieveResults{source}
+	one, err := collector.Reduce(t.Context(), request, plans)
+	require.NoError(t, err)
+	table := paramtable.Get()
+	key := table.QuotaConfig.MaxOutputSize.Key
+	old := table.QuotaConfig.MaxOutputSize.GetValue()
+	t.Cleanup(func() { require.NoError(t, table.Save(key, old)) })
+	limit := max(proto.Size(source), proto.Size(one[0]))
+	require.NoError(t, table.Save(key, strconv.Itoa(limit)))
+	collector.results[id.String()] = append(collector.results[id.String()], source)
+	merged, err := collector.Reduce(t.Context(), request, plans)
+	require.NoError(t, err)
+	require.Len(t, merged, 1)
+	require.Greater(t, proto.Size(merged[0]), limit)
+	words := merged[0].GetFieldsData()[0].GetScalars().GetArrayData().GetData()[0].GetLongData().GetData()
+	require.Equal(t, slices.Concat(summary, summary), words)
 }

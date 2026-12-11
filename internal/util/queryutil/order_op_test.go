@@ -417,6 +417,23 @@ func TestOrderByLimitOperator_TopKWithOffset(t *testing.T) {
 	assert.Equal(t, int64(300), values[2])
 }
 
+func TestSelectTopKRowIndices(t *testing.T) {
+	result := &internalpb.RetrieveResults{
+		FieldsData: []*schemapb.FieldData{
+			makeStringField(102, "region", []string{"a", "z", "a"}),
+			makeInt64Field(101, "tenant", []int64{2, 1, 1}),
+		},
+	}
+	order := []*orderby.OrderByField{
+		{FieldID: 101, FieldName: "tenant", Ascending: true, NullsFirst: true, DataType: schemapb.DataType_Int64},
+		{FieldID: 102, FieldName: "region", Ascending: true, NullsFirst: true, DataType: schemapb.DataType_VarChar},
+	}
+
+	indices, err := SelectTopKRowIndices(result, order, []int{1, 0}, 2)
+	require.NoError(t, err)
+	assert.Equal(t, []int{2, 1}, indices)
+}
+
 func TestOrderByLimitOperator_PartialSortDescending(t *testing.T) {
 	orderByFields := []*orderby.OrderByField{
 		{FieldID: 2, FieldName: "value", Ascending: false, DataType: schemapb.DataType_Int64},

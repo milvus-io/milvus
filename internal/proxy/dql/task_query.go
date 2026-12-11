@@ -722,6 +722,43 @@ func (t *QueryTask) createPlanArgs(ctx context.Context, visitorArgs *planparserv
 	// Also populate on RetrieveRequest so QN/Delegator can read directly
 	// without re-parsing serialized_expr_plan.
 	t.OrderByFields = orderByFields
+	if agg.HasPercentile(t.Aggregates) {
+		if t.viewQueryClient == nil {
+			return merr.Wrap(merr.ErrServiceUnimplemented, "percentile requires QueryView")
+		}
+		bucketOverrides := make(map[int64]uint32)
+		for _, aggregate := range t.userAggregates {
+			p, ok := aggregate.(*agg.PercentileAggregate)
+			if !ok || p.Buckets == 0 {
+				continue
+			}
+			if previous := bucketOverrides[p.FieldID()]; previous != 0 && previous != p.Buckets {
+				return merr.WrapErrParameterInvalidMsg("percentile expressions on the same field must use the same bucket count (got %d and %d at %s)", previous, p.Buckets, p.OriginalName())
+			}
+			bucketOverrides[p.FieldID()] = p.Buckets
+		}
+		defaultBuckets := paramtable.Get().CommonCfg.PercentileBuckets.GetAsInt()
+		for _, a := range t.Aggregates {
+			if a.Op != planpb.AggregateOp_percentile {
+				continue
+			}
+			buckets := bucketOverrides[a.GetFieldId()]
+			if buckets == 0 {
+				if defaultBuckets < 1 || defaultBuckets > planparserv2.MaxPercentileBuckets {
+					return merr.WrapErrServiceInternalMsg("configured percentile bucket count must be between 1 and %d", planparserv2.MaxPercentileBuckets)
+				}
+				buckets = uint32(defaultBuckets)
+			}
+			a.Percentile = &planpb.PercentileScan{Buckets: buckets}
+		}
+		if t.plan.GetQuery().GetPredicates().GetRandomSampleExpr() != nil && agg.HasExactPercentile(t.userAggregates) {
+			return merr.WrapErrParameterInvalidMsg("random_sample is not supported with exact percentile")
+		}
+
+		if t.queryParams.isIterator {
+			return merr.WrapErrParameterInvalidMsg("percentile is not supported by Query iterator")
+		}
+	}
 
 	hasAgg := len(t.GroupByFieldIds) > 0 || len(t.Aggregates) > 0
 	// parse output field ids
@@ -1099,7 +1136,9 @@ func (t *QueryTask) Execute(ctx context.Context) error {
 func (t *QueryTask) executeByQueryView(ctx context.Context) error {
 	legacy := t.viewQueryClient.Legacy()
 	// Refresh applies to new requests, not retries. Retained-plan requery stays on Batch.
-	enableReduceStream := !t.GetCollectQueryReadUsage() && t.queryViewPlans == nil && paramtable.Get().ProxyCfg.EnableReduceStream.GetAsBool()
+	// Percentile also needs Batch in the first round to retain its per-shard summaries and plans.
+	enableReduceStream := !t.GetCollectQueryReadUsage() && t.queryViewPlans == nil && !agg.HasPercentile(t.Aggregates) &&
+		paramtable.Get().ProxyCfg.EnableReduceStream.GetAsBool()
 	reduceStreamChunkBytes := paramtable.Get().ProxyCfg.ReduceStreamChunkBytes.GetAsInt()
 	request := &queryclient.LegacyQueryRequest{
 		Req: t.RetrieveRequest, Plans: t.queryViewPlans, Schema: t.schema.CollectionSchema,
@@ -1130,6 +1169,9 @@ func (t *QueryTask) executeByQueryView(ctx context.Context) error {
 			return merr.WrapErrServiceInternalMsg("QueryView Query returned a nil result")
 		}
 		if result.Stream == nil {
+			if agg.HasPercentile(t.Aggregates) {
+				t.queryViewPlans = result.GetPlans()
+			}
 			for _, retrieveResult := range result.Results {
 				t.resultBuf.Insert(retrieveResult)
 			}
@@ -1171,6 +1213,34 @@ func (t *QueryTask) executeByQueryView(ctx context.Context) error {
 		return nil
 	}
 	return QueryViewLoadError(ctx, t.node, t.GetCollectionID(), t.GetPartitionIDs(), lastErr)
+}
+
+func (t *QueryTask) readPercentileCandidates(ctx context.Context, scans []*planpb.Aggregate, readUsage *internalpb.QueryReadUsage) (*agg.FinalAggregationResult, error) {
+	request := &internalpb.RetrieveRequest{
+		GroupByFieldIds:       t.GroupByFieldIds,
+		Aggregates:            scans,
+		CollectQueryReadUsage: readUsage != nil,
+	}
+	output, err := t.viewQueryClient.Legacy().Query(ctx, &queryclient.LegacyQueryRequest{Req: request, Schema: t.schema.CollectionSchema, Plans: t.queryViewPlans, PercentileCandidates: true})
+	if err != nil {
+		return nil, err
+	}
+	for _, res := range output.Results {
+		if readUsage != nil {
+			if err := querymeter.AddReadUsage(readUsage, res.GetCostAggregation().GetQueryReadUsage()); err != nil {
+				return nil, err
+			}
+		}
+		t.storageCost.ScannedRemoteBytes += res.GetScannedRemoteBytes()
+		t.storageCost.ScannedTotalBytes += res.GetScannedTotalBytes()
+		t.totalRelatedDataSize += res.GetCostAggregation().GetTotalRelatedDataSize()
+	}
+	reducer := agg.NewGroupAggReducer(t.GroupByFieldIds, scans, -1, t.schema.CollectionSchema)
+	parts, err := reducer.DecodeInternalResults(output.Results)
+	if err != nil {
+		return nil, err
+	}
+	return reducer.ReduceForFinal(ctx, parts)
 }
 
 func (t *QueryTask) PostExecute(ctx context.Context) error {
@@ -1250,6 +1320,9 @@ func (t *QueryTask) PostExecute(ctx context.Context) error {
 		t.GetAggregates(),
 		t.aggregationFieldMap,
 		filterSystemFields(t.GetOutputFieldsId()),
+		func(ctx context.Context, scans []*planpb.Aggregate) (*agg.FinalAggregationResult, error) {
+			return t.readPercentileCandidates(ctx, scans, readUsage)
+		},
 	)
 	if err != nil {
 		log.Warn(ctx, "fail to create query pipeline", mlog.Err(err))

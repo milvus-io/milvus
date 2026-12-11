@@ -45,9 +45,9 @@ getAggregateFunctionEntry(const std::string& name) {
 std::unique_ptr<Aggregate>
 Aggregate::create(const std::string& name,
                   const std::vector<DataType>& argTypes,
-                  const QueryConfig& query_config) {
+                  const AggregateFunctionContext& context) {
     if (auto func = getAggregateFunctionEntry(name)) {
-        return (*func)(argTypes, query_config);
+        return (*func)(argTypes, context);
     }
     ThrowInfo(UnexpectedError, "Aggregate function not registered: {}", name);
 }

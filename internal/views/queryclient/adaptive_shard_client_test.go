@@ -41,6 +41,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -361,13 +362,15 @@ func (s *adaptiveTestService) QueryOnView(ctx context.Context, node qviews.WorkN
 
 func TestAdaptiveQueryEmptyWinnerRetainsPlan(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		empty   bool
-		metered bool
+		name       string
+		empty      bool
+		metered    bool
+		percentile bool
 	}{
 		{name: "unmetered_empty", empty: true},
 		{name: "metered_empty", empty: true, metered: true},
 		{name: "metered_rows", metered: true},
+		{name: "percentile_empty", empty: true, percentile: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -386,7 +389,9 @@ func TestAdaptiveQueryEmptyWinnerRetainsPlan(t *testing.T) {
 					}
 				}
 				response := adaptiveTestPlan(shard)
-				response.Plan.Request = &viewpb.QueryPlan_LegacyRetrieveRequest{LegacyRetrieveRequest: proto.Clone(req.GetLegacyRetrieveRequest()).(*internalpb.RetrieveRequest)}
+				effective := proto.Clone(req.GetLegacyRetrieveRequest()).(*internalpb.RetrieveRequest)
+				effective.CollectionTtlTimestamps = uint64(shard.ReplicaID * 100)
+				response.Plan.Request = &viewpb.QueryPlan_LegacyRetrieveRequest{LegacyRetrieveRequest: effective}
 				response.Plan.Mvcc = proto.Clone(fixed).(*viewpb.QueryPlanMVCC)
 				return response, nil
 			}}
@@ -415,6 +420,9 @@ func TestAdaptiveQueryEmptyWinnerRetainsPlan(t *testing.T) {
 			client := adaptiveTestClient(planner, service)
 			collector := newLegacyQueryCollector()
 			request := &internalpb.RetrieveRequest{CollectionID: 100, CollectQueryReadUsage: tc.metered}
+			if tc.percentile {
+				request.Aggregates = []*planpb.Aggregate{{Op: planpb.AggregateOp_percentile, FieldId: 101}}
+			}
 			plan, err := client.Query(ctx, &ShardQueryRequest{VChannel: "channel", Req: request, MVCC: fixed, Reducer: collector})
 			require.NoError(t, err)
 			require.Equal(t, int64(2), plan.ShardID.ReplicaID)
@@ -424,6 +432,10 @@ func TestAdaptiveQueryEmptyWinnerRetainsPlan(t *testing.T) {
 				require.NoError(t, err)
 				require.Len(t, results, 1)
 				require.EqualValues(t, 20, results[0].GetCostAggregation().GetQueryReadUsage().GetDataBytes())
+			}
+			if tc.percentile {
+				require.NotNil(t, plan.plannedRetrieve)
+				require.EqualValues(t, 200, plan.plannedRetrieve.GetCollectionTtlTimestamps())
 			}
 			once.Do(func() { close(release) })
 			require.Eventually(t, func() bool {

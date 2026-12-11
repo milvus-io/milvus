@@ -137,6 +137,7 @@ counter	proxy	query_aggregation=sum
 counter	proxy	query_aggregation=min
 counter	proxy	query_aggregation=max
 counter	proxy	query_aggregation=avg
+counter	proxy	query_aggregation=percentile
 counter	proxy	order_by
 counter	proxy	order_by_fields
 counter	proxy	search_aggregation
