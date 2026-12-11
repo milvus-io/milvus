@@ -9,6 +9,7 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
+#include <arrow/builder.h>
 #include <boost/container/vector.hpp>
 #include <boost/filesystem/operations.hpp>
 #include <fmt/core.h>
@@ -28,6 +29,7 @@
 
 #include "common/Array.h"
 #include "common/Consts.h"
+#include "common/FieldData.h"
 #include "common/FieldDataInterface.h"
 #include "common/Tracer.h"
 #include "common/TracerBase.h"
@@ -2587,5 +2589,112 @@ TEST(BitmapIndexArrayNestedTest, LegacyRowDomainTaggedIndexSkipsWithoutIO) {
         segcore::LoadIndexData(trace_ctx, &info);
         EXPECT_TRUE(info.skipped);
         EXPECT_EQ(info.cache_index, nullptr);
+    }
+}
+
+TEST(BitmapIndexArrayNestedTest, ElementNullableNativeListRoundTripAndAllNull) {
+    storage::StorageConfig storage_config;
+    storage_config.storage_type = "local";
+    storage_config.root_path = TestRemotePath;
+    auto chunk_manager = storage::CreateChunkManager(storage_config);
+    auto fs = storage::InitArrowFileSystem(storage_config);
+
+    auto run_case = [&](bool parent_nullable,
+                        bool all_null,
+                        bool enable_mmap,
+                        int64_t build_id) {
+        SCOPED_TRACE(fmt::format("parent_nullable={} all_null={} mmap={}",
+                                 parent_nullable,
+                                 all_null,
+                                 enable_mmap));
+        proto::schema::FieldSchema schema;
+        schema.set_fieldid(101);
+        schema.set_name("items[scores]");
+        schema.set_data_type(proto::schema::DataType::Array);
+        schema.set_element_type(proto::schema::DataType::Int64);
+        schema.set_nullable(parent_nullable);
+        schema.set_element_nullable(true);
+
+        const auto meta = FieldMeta::ParseFrom(schema);
+        auto child = std::make_shared<arrow::Int64Builder>();
+        arrow::ListBuilder list(
+            arrow::default_memory_pool(), child, GetArrowDataType(meta));
+        if (all_null) {
+            // 2 rows totaling 4 elements, all NULL elements.
+            ASSERT_TRUE(list.Append().ok());
+            ASSERT_TRUE(child->AppendNull().ok());
+            ASSERT_TRUE(child->AppendNull().ok());
+            ASSERT_TRUE(list.Append().ok());
+            ASSERT_TRUE(child->AppendNull().ok());
+            ASSERT_TRUE(child->AppendNull().ok());
+        } else {
+            // Elements: [10, null, 20, null] (plus null parent when nullable)
+            ASSERT_TRUE(list.Append().ok());
+            ASSERT_TRUE(child->Append(10).ok());
+            ASSERT_TRUE(child->AppendNull().ok());
+            ASSERT_TRUE(child->Append(20).ok());
+            if (parent_nullable) {
+                ASSERT_TRUE(list.AppendNull().ok());
+            }
+            ASSERT_TRUE(list.Append().ok());
+            ASSERT_TRUE(child->AppendNull().ok());
+        }
+        std::shared_ptr<arrow::Array> arr;
+        ASSERT_TRUE(list.Finish(&arr).ok());
+        auto fd = storage::CreateFieldData(DataType::ARRAY,
+                                           DataType::NONE,
+                                           parent_nullable,
+                                           1,
+                                           0,
+                                           meta.get_array_type_schema());
+        fd->FillFieldData(arr);
+
+        storage::FieldDataMeta fm_meta{1, 2, 3, 101, schema};
+        storage::IndexMeta idx_meta{3, 101, build_id, 1};
+        storage::FileManagerContext ctx(fm_meta, idx_meta, chunk_manager, fs);
+
+        auto idx = std::make_unique<index::BitmapIndex<int64_t>>(ctx, true);
+        idx->BuildWithFieldData({fd});
+        auto stats = idx->UploadUnified({});
+        auto files = stats->GetIndexFiles();
+        ASSERT_EQ(files.size(), 1);
+
+        ctx.set_for_loading_index(true);
+        auto loaded = std::make_unique<index::BitmapIndex<int64_t>>(ctx, true);
+        Config load_cfg;
+        load_cfg["index_files"] = files;
+        load_cfg[milvus::LOAD_PRIORITY] =
+            milvus::proto::common::LoadPriority::HIGH;
+        load_cfg[index::ELEMENT_NULLABLE] = true;
+        if (enable_mmap) {
+            load_cfg[index::MMAP_FILE_PATH] = fmt::format(
+                "{}/bitmap_elem_null_mmap_{}", TestLocalPath, build_id);
+        }
+        loaded->LoadUnified(load_cfg);
+        EXPECT_TRUE(loaded->IsNestedIndex());
+        EXPECT_EQ(loaded->Count(), 4);
+
+        const auto is_null = loaded->IsNull();
+        const auto is_not_null = loaded->IsNotNull();
+        const int64_t k10 = 10;
+        const auto eq = loaded->In(1, &k10);
+        const auto neq = loaded->NotIn(1, &k10);
+        ASSERT_EQ(is_null.size(), 4);
+        for (size_t i = 0; i < 4; ++i) {
+            const bool expected_valid = !all_null && (i == 0 || i == 2);
+            EXPECT_EQ(bool(is_not_null[i]), expected_valid) << i;
+            EXPECT_EQ(bool(is_null[i]), !expected_valid) << i;
+            EXPECT_EQ(bool(eq[i]), !all_null && i == 0) << i;
+            EXPECT_EQ(bool(neq[i]), !all_null && i == 2) << i;
+        }
+    };
+
+    int64_t bid = 9000;
+    for (const bool parent_nullable : {false, true}) {
+        for (const bool all_null : {false, true}) {
+            for (const bool enable_mmap : {false, true}) {
+                run_case(parent_nullable, all_null, enable_mmap, bid++);
+            }
+        }
     }
 }

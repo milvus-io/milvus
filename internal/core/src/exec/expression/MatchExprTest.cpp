@@ -57,8 +57,13 @@
 #include "exec/expression/LogicalUnaryExpr.h"
 #include "expr/ITypeExpr.h"
 #include "gtest/gtest.h"
+#include "index/BitmapIndex.h"
+#include "index/HybridScalarIndex.h"
 #include "index/Index.h"
+#include "index/IndexFactory.h"
 #include "index/InvertedIndexTantivy.h"
+#include "index/ScalarIndexSort.h"
+#include "index/StringIndexSort.h"
 #include "index/TextMatchIndex.h"
 #include "knowhere/comp/index_param.h"
 #include "pb/common.pb.h"
@@ -6040,3 +6045,280 @@ INSTANTIATE_TEST_SUITE_P(StorageFormats,
                          MatchExprStructText,
                          ::testing::Combine(::testing::Bool(),
                                             ::testing::Bool()));
+
+TEST(MatchExprElementNullableScalarIndex,
+     SealedIndexMatchesRawDataThreeValuedLogic) {
+    auto schema = std::make_shared<Schema>();
+    const auto pk = schema->AddDebugField("id", DataType::INT64);
+    schema->set_primary_field_id(pk);
+
+    auto add_elem_null_sub = [&](const std::string& name,
+                                 FieldId fid,
+                                 proto::schema::DataType elem_type,
+                                 bool nullable) {
+        proto::schema::FieldSchema field;
+        field.set_fieldid(fid.get());
+        field.set_name(name);
+        field.set_data_type(proto::schema::DataType::Array);
+        field.set_element_type(elem_type);
+        field.set_nullable(nullable);
+        field.set_element_nullable(true);
+        schema->AddField(FieldMeta::ParseFrom(field));
+    };
+
+    const FieldId score_fid(220);
+    const FieldId tag_fid(221);
+    add_elem_null_sub(
+        "reviews[score]", score_fid, proto::schema::DataType::Int64, true);
+    add_elem_null_sub(
+        "reviews[tag]", tag_fid, proto::schema::DataType::VarChar, false);
+
+    // 5 rows:
+    //  row 0: [10, null, 20] / ["good", null, "bad"]
+    //  row 1: [null, null]   / [null, "good"]
+    //  row 2: []             / []
+    //  row 3: null parent    / []
+    //  row 4: [20, 30]       / ["gold", null]
+    constexpr int64_t n = 5;
+    std::vector<int64_t> ids{100, 101, 102, 103, 104};
+
+    auto storage_proto = schema->ToProto();
+    for (auto [id, name] : {std::pair{RowFieldID, "RowID"},
+                            std::pair{TimestampFieldID, "Timestamp"}}) {
+        auto* system = storage_proto.add_fields();
+        system->set_fieldid(id.get());
+        system->set_name(name);
+        system->set_data_type(proto::schema::DataType::Int64);
+    }
+    auto storage_schema = Schema::ParseFrom(storage_proto);
+
+    arrow::Int64Builder id_builder;
+    ASSERT_TRUE(id_builder.AppendValues(ids).ok());
+    auto ids_col = id_builder.Finish().ValueOrDie();
+
+    auto score_child = std::make_shared<arrow::Int64Builder>();
+    arrow::ListBuilder score_list(arrow::default_memory_pool(),
+                                  score_child,
+                                  GetArrowDataType((*schema)[score_fid]));
+    ASSERT_TRUE(score_list.Append().ok());
+    ASSERT_TRUE(score_child->Append(10).ok());
+    ASSERT_TRUE(score_child->AppendNull().ok());
+    ASSERT_TRUE(score_child->Append(20).ok());
+    ASSERT_TRUE(score_list.Append().ok());
+    ASSERT_TRUE(score_child->AppendNull().ok());
+    ASSERT_TRUE(score_child->AppendNull().ok());
+    ASSERT_TRUE(score_list.Append().ok());
+    ASSERT_TRUE(score_list.AppendNull().ok());
+    ASSERT_TRUE(score_list.Append().ok());
+    ASSERT_TRUE(score_child->Append(20).ok());
+    ASSERT_TRUE(score_child->Append(30).ok());
+    auto score_col = score_list.Finish().ValueOrDie();
+
+    auto tag_child = std::make_shared<arrow::StringBuilder>();
+    arrow::ListBuilder tag_list(arrow::default_memory_pool(),
+                                tag_child,
+                                GetArrowDataType((*schema)[tag_fid]));
+    ASSERT_TRUE(tag_list.Append().ok());
+    ASSERT_TRUE(tag_child->Append("good").ok());
+    ASSERT_TRUE(tag_child->AppendNull().ok());
+    ASSERT_TRUE(tag_child->Append("bad").ok());
+    ASSERT_TRUE(tag_list.Append().ok());
+    ASSERT_TRUE(tag_child->AppendNull().ok());
+    ASSERT_TRUE(tag_child->Append("good").ok());
+    ASSERT_TRUE(tag_list.Append().ok());
+    ASSERT_TRUE(tag_list.Append().ok());
+    ASSERT_TRUE(tag_list.Append().ok());
+    ASSERT_TRUE(tag_child->Append("gold").ok());
+    ASSERT_TRUE(tag_child->AppendNull().ok());
+    auto tag_col = tag_list.Finish().ValueOrDie();
+
+    arrow::ArrayVector columns;
+    for (const auto id : storage_schema->get_field_ids()) {
+        columns.push_back(
+            id == score_fid ? score_col : (id == tag_fid ? tag_col : ids_col));
+    }
+    auto batch = arrow::RecordBatch::Make(
+        storage_schema->ConvertToLoonArrowSchema(), n, std::move(columns));
+    const auto path = TestRemotePath + "/struct-elem-null-scalar-index";
+    auto version = test::WriteRecordBatchesToV3(
+        storage_schema,
+        path,
+        {batch},
+        test::GenerateColumnGroupPattern(storage_schema));
+
+    auto make_sealed = [&]() {
+        proto::segcore::SegmentLoadInfo info;
+        info.set_collectionid(1);
+        info.set_partitionid(2);
+        info.set_segmentid(4);
+        info.set_storageversion(STORAGE_V3);
+        info.set_num_of_rows(n);
+        info.set_manifest_path(
+            nlohmann::json{{"base_path", path}, {"ver", version}}.dump());
+        auto seg = CreateSealedSegment(storage_schema, empty_index_meta, 4);
+        seg->SetLoadInfo(info);
+        tracer::TraceContext trace;
+        seg->Load(trace, nullptr);
+        return seg;
+    };
+
+    const std::vector<std::string> queries = {
+        "match_any(reviews, $[score] == 10)",
+        "match_any(reviews, $[score] != 10)",
+        "match_any(reviews, $[score] not in [10, 30])",
+        "match_any(reviews, $[score] > 15)",
+        "match_any(reviews, $[score] IS NULL)",
+        "match_any(reviews, $[score] IS NOT NULL)",
+        "match_all(reviews, $[score] > 5)",
+        "match_all(reviews, $[score] != 99)",
+        "match_exact(reviews, $[score] IS NULL, threshold=1)",
+        "match_any(reviews, $[tag] == \"good\")",
+        "match_any(reviews, $[tag] like \"go%\")",
+        "match_any(reviews, $[tag] IS NULL)",
+        "not match_any(reviews, $[score] == 10)",
+    };
+
+    ScopedSchemaHandle handle(*schema);
+    struct Expected {
+        TargetBitmap bits;
+        TargetBitmap valid;
+    };
+    auto eval_all = [&](SegmentInternalInterface& seg) {
+        std::vector<Expected> out;
+        out.reserve(queries.size());
+        exec::OffsetVector all_offsets{0, 1, 2, 3, 4};
+        for (const auto& q : queries) {
+            auto bytes = handle.Parse(q);
+            auto plan =
+                CreateRetrievePlanByExpr(schema, bytes.data(), bytes.size());
+            auto node = plan->plan_node_->plannodes_->sources().front();
+            auto res = test::gen_filter_res(
+                node.get(), &seg, n, MAX_TIMESTAMP, &all_offsets);
+            TargetBitmap bits(n);
+            TargetBitmap valid(n);
+            TargetBitmapView bv(res->GetRawData(), n);
+            TargetBitmapView vv(res->GetValidRawData(), n);
+            for (int64_t i = 0; i < n; ++i) {
+                bits[i] = bv[i];
+                valid[i] = vv[i];
+            }
+            out.push_back({std::move(bits), std::move(valid)});
+        }
+        return out;
+    };
+
+    auto baseline_seg = make_sealed();
+    const auto baseline = eval_all(*baseline_seg);
+
+    auto score_fd =
+        storage::CreateFieldData(DataType::ARRAY,
+                                 DataType::NONE,
+                                 true,
+                                 1,
+                                 0,
+                                 (*schema)[score_fid].get_array_type_schema());
+    score_fd->FillFieldData(score_col);
+    auto tag_fd =
+        storage::CreateFieldData(DataType::ARRAY,
+                                 DataType::NONE,
+                                 false,
+                                 1,
+                                 0,
+                                 (*schema)[tag_fid].get_array_type_schema());
+    tag_fd->FillFieldData(tag_col);
+
+    auto cm = storage::RemoteChunkManagerSingleton::GetInstance()
+                  .GetRemoteChunkManager();
+    auto fs = segcore::GetDefaultArrowFileSystem();
+
+    int64_t bid = 9600;
+    for (const auto* index_type : {index::BITMAP_INDEX_TYPE,
+                                   index::INVERTED_INDEX_TYPE,
+                                   index::ASCENDING_SORT,
+                                   index::HYBRID_INDEX_TYPE}) {
+        SCOPED_TRACE(index_type);
+        auto seg = make_sealed();
+        for (const auto& [fid, fd, field_meta] :
+             {std::tuple{score_fid, score_fd, (*schema)[score_fid]},
+              std::tuple{tag_fid, tag_fd, (*schema)[tag_fid]}}) {
+            auto pb_schema = field_meta.ToProto();
+            storage::FieldDataMeta fm_meta{1, 2, 4, fid.get(), pb_schema};
+            storage::IndexMeta idx_meta{4, fid.get(), bid, 1};
+            storage::FileManagerContext ctx(fm_meta, idx_meta, cm, fs);
+            auto loon_props =
+                std::make_shared<milvus_storage::api::Properties>();
+            milvus_storage::api::SetValue(
+                *loon_props, PROPERTY_FS_STORAGE_TYPE, LOON_FS_TYPE_LOCAL);
+            milvus_storage::api::SetValue(
+                *loon_props, PROPERTY_FS_ROOT_PATH, kLoonLocalFSRootPath);
+            ctx.set_loon_ffi_properties(loon_props);
+
+            index::CreateIndexInfo ci{};
+            ci.field_type = DataType::ARRAY;
+            ci.index_type = index_type;
+            ci.field_name = pb_schema.name();
+            ci.scalar_index_engine_version = 6;
+            ci.tantivy_index_version = index::TANTIVY_INDEX_LATEST_VERSION;
+
+            auto idx = index::IndexFactory::GetInstance().CreateIndex(ci, ctx);
+            if (std::string_view(index_type) == index::HYBRID_INDEX_TYPE) {
+                Config hcfg;
+                hcfg[STORAGE_VERSION_KEY] = STORAGE_V3;
+                hcfg[SEGMENT_MANIFEST_KEY] = nlohmann::json{
+                    {"base_path", path},
+                    {"ver", version}}.dump();
+                hcfg[DATA_TYPE_KEY] = DataType::ARRAY;
+                hcfg[ELEMENT_TYPE_KEY] = field_meta.get_element_type();
+                hcfg[INDEX_NUM_ROWS_KEY] = n;
+                hcfg[index::SCALAR_INDEX_ENGINE_VERSION] = 6;
+                hcfg["bitmap_cardinality_limit"] = "2";
+                idx->Build(hcfg);
+            } else if (field_meta.get_element_type() == DataType::INT64) {
+                auto* s = dynamic_cast<index::ScalarIndex<int64_t>*>(idx.get());
+                ASSERT_NE(s, nullptr);
+                s->BuildWithFieldData({fd});
+            } else {
+                auto* s =
+                    dynamic_cast<index::ScalarIndex<std::string>*>(idx.get());
+                ASSERT_NE(s, nullptr);
+                s->BuildWithFieldData({fd});
+            }
+            auto files = idx->UploadUnified({})->GetIndexFiles();
+
+            LoadIndexInfo load_info{};
+            load_info.collection_id = 1;
+            load_info.partition_id = 2;
+            load_info.segment_id = 4;
+            load_info.field_id = fid.get();
+            load_info.field_type = DataType::ARRAY;
+            load_info.element_type = field_meta.get_element_type();
+            load_info.schema = pb_schema;
+            load_info.index_id = bid;
+            load_info.index_build_id = bid;
+            load_info.index_version = 1;
+            load_info.num_rows = n;
+            load_info.warmup_policy = "disable";
+            load_info.index_files = std::move(files);
+            load_info.index_params = {{index::INDEX_TYPE, index_type},
+                                      {index::SCALAR_INDEX_ENGINE_VERSION, "6"},
+                                      {milvus::LOAD_PRIORITY, "HIGH"}};
+            tracer::TraceContext trace{};
+            segcore::LoadIndexData(trace, &load_info);
+            ASSERT_FALSE(load_info.skipped);
+            seg->LoadIndex(load_info);
+            ++bid;
+        }
+        const auto actual = eval_all(*seg);
+        ASSERT_EQ(actual.size(), baseline.size());
+        for (size_t qi = 0; qi < queries.size(); ++qi) {
+            SCOPED_TRACE(queries[qi]);
+            for (int64_t r = 0; r < n; ++r) {
+                EXPECT_EQ(bool(actual[qi].bits[r]), bool(baseline[qi].bits[r]))
+                    << "row=" << r;
+                EXPECT_EQ(bool(actual[qi].valid[r]),
+                          bool(baseline[qi].valid[r]))
+                    << "row=" << r;
+            }
+        }
+    }
+}

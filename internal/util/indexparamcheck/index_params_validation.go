@@ -390,7 +390,7 @@ func ValidateFieldIndexParams(field *schemapb.FieldSchema, indexParamsMap map[st
 	if typeutil.IsNestedArrayTypeSchema(field.GetTypeSchema()) {
 		return merr.WrapErrParameterInvalidMsg("indexing recursive ARRAY field %s is not supported", field.GetName())
 	}
-	if field.GetDataType() == schemapb.DataType_Array && field.GetElementNullable() {
+	if field.GetDataType() == schemapb.DataType_Array && field.GetElementNullable() && !typeutil.IsStructSubField(field.GetName()) {
 		return merr.WrapErrParameterInvalidMsg("indexing element-nullable ARRAY field %s is not supported yet", field.GetName())
 	}
 	if field.GetDataType() == schemapb.DataType_ArrayOfVector {

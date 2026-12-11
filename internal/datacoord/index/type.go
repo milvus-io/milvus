@@ -20,6 +20,7 @@ import (
 	"github.com/samber/lo"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
 	"github.com/milvus-io/milvus/internal/util/vecindexmgr"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -89,6 +90,21 @@ func CheckFMIndexEngineVersion(indexParams []*commonpb.KeyValuePair, resolvedSca
 		return merr.WrapErrServiceNotReadyMsg(
 			"FMINDEX requires scalar index engine version >= %d, current resolved version: %d (a rolling upgrade may still be in progress)",
 			common.MinScalarIndexVersionForFMINDEX, resolvedScalarVersion)
+	}
+	return nil
+}
+
+// CheckElementNullableScalarIndexEngineVersion rejects scalar index creation on
+// element_nullable StructArray sub-fields while any cluster node reports a
+// scalar index engine version older than MinScalarIndexVersionForElementNullable.
+func CheckElementNullableScalarIndexEngineVersion(field *schemapb.FieldSchema, resolvedScalarVersion int32) error {
+	if field == nil || field.GetDataType() != schemapb.DataType_Array || !field.GetElementNullable() {
+		return nil
+	}
+	if resolvedScalarVersion < common.MinScalarIndexVersionForElementNullable {
+		return merr.WrapErrServiceNotReadyMsg(
+			"scalar index on element-nullable field %s requires scalar index engine version >= %d, current resolved version: %d (a rolling upgrade may still be in progress)",
+			field.GetName(), common.MinScalarIndexVersionForElementNullable, resolvedScalarVersion)
 	}
 	return nil
 }

@@ -1,3 +1,4 @@
+#include <arrow/builder.h>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 #include <stdint.h>
@@ -15,6 +16,8 @@
 #include <vector>
 
 #include "bitset/bitset.h"
+#include "common/FieldData.h"
+#include "common/FieldMeta.h"
 #include "common/Types.h"
 #include "common/protobuf_utils.h"
 #include "gtest/gtest.h"
@@ -1611,6 +1614,87 @@ TEST(StringIndexSortOver4GiBTest, LargePayloadWithBrokenOffsetTable) {
     ExpectSegcoreErrorCode(ErrorCode::DataFormatBroken, [&] {
         impl.LoadFromFile(size, 3, valid, idx_to_offsets);
     });
+}
+
+TEST_F(StringIndexSortTest,
+       NestedElementNullableNativeListRoundTripAndAllNull) {
+    storage::StorageConfig storage_config;
+    storage_config.storage_type = "local";
+    storage_config.root_path = TestLocalPath;
+    auto chunk_manager = storage::CreateChunkManager(storage_config);
+    auto fs = storage::InitArrowFileSystem(storage_config);
+
+    int64_t build_id = 9200;
+    for (const bool all_null : {false, true}) {
+        for (const bool enable_mmap : {false, true}) {
+            SCOPED_TRACE(
+                fmt::format("all_null={} mmap={}", all_null, enable_mmap));
+            proto::schema::FieldSchema schema;
+            schema.set_fieldid(101);
+            schema.set_name("items[tags]");
+            schema.set_data_type(proto::schema::DataType::Array);
+            schema.set_element_type(proto::schema::DataType::VarChar);
+            schema.set_nullable(false);
+            schema.set_element_nullable(true);
+            const auto meta = FieldMeta::ParseFrom(schema);
+
+            auto child = std::make_shared<arrow::StringBuilder>();
+            arrow::ListBuilder list(
+                arrow::default_memory_pool(), child, GetArrowDataType(meta));
+            ASSERT_TRUE(list.Append().ok());
+            if (all_null) {
+                ASSERT_TRUE(child->AppendNull().ok());
+                ASSERT_TRUE(child->AppendNull().ok());
+                ASSERT_TRUE(child->AppendNull().ok());
+            } else {
+                ASSERT_TRUE(child->Append("aa").ok());
+                ASSERT_TRUE(child->AppendNull().ok());
+                ASSERT_TRUE(child->Append("bb").ok());
+            }
+            std::shared_ptr<arrow::Array> arr;
+            ASSERT_TRUE(list.Finish(&arr).ok());
+            auto fd = storage::CreateFieldData(DataType::ARRAY,
+                                               DataType::NONE,
+                                               false,
+                                               1,
+                                               0,
+                                               meta.get_array_type_schema());
+            fd->FillFieldData(arr);
+
+            storage::FieldDataMeta fm_meta{1, 2, 3, 101, schema};
+            storage::IndexMeta idx_meta{3, 101, build_id, 1};
+            storage::FileManagerContext ctx(
+                fm_meta, idx_meta, chunk_manager, fs);
+            auto idx = std::make_shared<StringIndexSort>(ctx, true);
+            idx->BuildWithFieldData({fd});
+            auto files = idx->UploadUnified({})->GetIndexFiles();
+
+            ctx.set_for_loading_index(true);
+            auto loaded = std::make_shared<StringIndexSort>(ctx, true);
+            Config cfg;
+            cfg["index_files"] = files;
+            cfg[milvus::LOAD_PRIORITY] =
+                milvus::proto::common::LoadPriority::HIGH;
+            if (enable_mmap) {
+                cfg[MMAP_FILE_PATH] = fmt::format(
+                    "{}/str_elem_null_mmap_{}", TestLocalPath, build_id);
+            }
+            loaded->LoadUnified(cfg);
+
+            EXPECT_TRUE(loaded->IsNestedIndex());
+            EXPECT_EQ(loaded->Count(), 3);
+            const auto is_null = loaded->IsNull();
+            const std::string key = "aa";
+            const auto eq = loaded->In(1, &key);
+            const auto neq = loaded->NotIn(1, &key);
+            for (size_t i = 0; i < 3; ++i) {
+                EXPECT_EQ(bool(is_null[i]), all_null || i == 1) << i;
+                EXPECT_EQ(bool(eq[i]), !all_null && i == 0) << i;
+                EXPECT_EQ(bool(neq[i]), !all_null && i == 2) << i;
+            }
+            ++build_id;
+        }
+    }
 }
 
 }  // namespace milvus::index

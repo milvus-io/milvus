@@ -1212,6 +1212,10 @@ func (sm *Manager) RestoreIndexes(
 		if err := index.CheckFMIndexEngineVersion(idx.IndexParams, resolvedScalarVersion); err != nil {
 			return merr.Wrapf(err, "failed to validate index %s", indexInfo.GetIndexName())
 		}
+		restoredField := typeutil.GetField(coll.GetSchema(), idx.FieldID)
+		if err := index.CheckElementNullableScalarIndexEngineVersion(restoredField, resolvedScalarVersion); err != nil {
+			return merr.Wrapf(err, "failed to validate index %s", indexInfo.GetIndexName())
+		}
 
 		// Create a new broadcaster for each index
 		// (each broadcaster can only be used once due to resource key lock consumption)

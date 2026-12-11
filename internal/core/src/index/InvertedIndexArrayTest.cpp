@@ -9,6 +9,7 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRAN_TIES OR CON_DITION_S OF AN_Y KIN_D, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
+#include <arrow/builder.h>
 #include <boost/container/vector.hpp>
 #include <boost/filesystem/operations.hpp>
 #include <fmt/core.h>
@@ -24,6 +25,8 @@
 
 #include "bitset/bitset.h"
 #include "common/Consts.h"
+#include "common/FieldData.h"
+#include "common/FieldMeta.h"
 #include "common/PrometheusClient.h"
 #include "common/Schema.h"
 #include "common/Types.h"
@@ -759,6 +762,149 @@ TEST(ArrayInvertedIndexRegression, V3PublishesNestedMetadataAndVersionGate) {
             false);
         loaded->LoadUnified(cfg);
         EXPECT_TRUE(loaded->IsNestedIndex());
+    }
+
+    boost::filesystem::remove_all(root_path);
+}
+
+TEST(InvertedIndexArrayTest, ElementNullableNestedRoundTripAndLegacyCompat) {
+    const std::string root_path = TestLocalPath + "/inv_elem_null_test";
+    boost::filesystem::remove_all(root_path);
+
+    storage::StorageConfig storage_config;
+    storage_config.storage_type = "local";
+    storage_config.root_path = root_path;
+    auto cm = storage::CreateChunkManager(storage_config);
+    auto fs = storage::InitArrowFileSystem(storage_config);
+
+    int64_t build_id = 9300;
+    for (const bool all_null : {false, true}) {
+        for (const bool enable_mmap : {false, true}) {
+            SCOPED_TRACE(
+                fmt::format("all_null={} mmap={}", all_null, enable_mmap));
+            proto::schema::FieldSchema schema;
+            schema.set_fieldid(101);
+            schema.set_name("items[scores]");
+            schema.set_data_type(proto::schema::DataType::Array);
+            schema.set_element_type(proto::schema::DataType::Int64);
+            schema.set_nullable(true);
+            schema.set_element_nullable(true);
+            const auto meta = FieldMeta::ParseFrom(schema);
+
+            auto child = std::make_shared<arrow::Int64Builder>();
+            arrow::ListBuilder list(
+                arrow::default_memory_pool(), child, GetArrowDataType(meta));
+            ASSERT_TRUE(list.Append().ok());
+            if (all_null) {
+                ASSERT_TRUE(child->AppendNull().ok());
+                ASSERT_TRUE(child->AppendNull().ok());
+                ASSERT_TRUE(child->AppendNull().ok());
+            } else {
+                ASSERT_TRUE(child->Append(10).ok());
+                ASSERT_TRUE(child->AppendNull().ok());
+                ASSERT_TRUE(child->Append(20).ok());
+            }
+            ASSERT_TRUE(list.AppendNull().ok());
+            std::shared_ptr<arrow::Array> arr;
+            ASSERT_TRUE(list.Finish(&arr).ok());
+            auto fd = storage::CreateFieldData(DataType::ARRAY,
+                                               DataType::NONE,
+                                               true,
+                                               1,
+                                               0,
+                                               meta.get_array_type_schema());
+            fd->FillFieldData(arr);
+
+            storage::FieldDataMeta fm_meta{1, 2, 3, 101, schema};
+            storage::IndexMeta idx_meta{3, 101, build_id, 1};
+            storage::FileManagerContext ctx(fm_meta, idx_meta, cm, fs);
+            auto idx = std::make_unique<index::InvertedIndexTantivy<int64_t>>(
+                milvus::index::TANTIVY_INDEX_LATEST_VERSION,
+                ctx,
+                false,
+                true,
+                true);
+            idx->BuildWithFieldData({fd});
+            auto files = idx->UploadUnified({})->GetIndexFiles();
+
+            ctx.set_for_loading_index(true);
+            auto loaded =
+                std::make_unique<index::InvertedIndexTantivy<int64_t>>(
+                    milvus::index::TANTIVY_INDEX_LATEST_VERSION,
+                    ctx,
+                    false,
+                    true,
+                    true);
+            Config cfg;
+            cfg["index_files"] = files;
+            cfg[milvus::LOAD_PRIORITY] =
+                milvus::proto::common::LoadPriority::HIGH;
+            cfg[milvus::index::ENABLE_MMAP] = enable_mmap;
+            cfg[milvus::index::ELEMENT_NULLABLE] = true;
+            loaded->LoadUnified(cfg);
+
+            EXPECT_TRUE(loaded->IsNestedIndex());
+            EXPECT_EQ(loaded->Count(), 3);
+            const auto is_null = loaded->IsNull();
+            const int64_t k10 = 10;
+            const auto eq = loaded->In(1, &k10);
+            const auto neq = loaded->NotIn(1, &k10);
+            for (size_t i = 0; i < 3; ++i) {
+                EXPECT_EQ(bool(is_null[i]), all_null || i == 1) << i;
+                EXPECT_EQ(bool(eq[i]), !all_null && i == 0) << i;
+                EXPECT_EQ(bool(neq[i]), !all_null && i == 2) << i;
+            }
+            ++build_id;
+        }
+    }
+
+    // Legacy nested (element_nullable=false) ignores row-domain null_offset_.
+    {
+        proto::schema::FieldSchema schema;
+        schema.set_fieldid(101);
+        schema.set_name("items[scores]");
+        schema.set_data_type(proto::schema::DataType::Array);
+        schema.set_element_type(proto::schema::DataType::Int64);
+        schema.set_nullable(true);
+        schema.set_element_nullable(false);
+
+        std::vector<Array> rows(3);
+        proto::schema::ScalarField row0;
+        row0.mutable_long_data()->add_data(10);
+        row0.mutable_long_data()->add_data(20);
+        rows[0] = Array(row0);
+        auto fd = std::make_shared<FieldData<Array>>(DataType::ARRAY, true);
+        uint8_t valid_bits =
+            0b001;  // rows 1 and 2 null in row domain (>= element count 2)
+        fd->FillFieldData(rows.data(), &valid_bits, 3, 0);
+
+        storage::FieldDataMeta fm_meta{1, 2, 3, 101, schema};
+        storage::IndexMeta idx_meta{3, 101, 9400, 1};
+        storage::FileManagerContext ctx(fm_meta, idx_meta, cm, fs);
+        auto idx = std::make_unique<index::InvertedIndexTantivy<int64_t>>(
+            milvus::index::TANTIVY_INDEX_LATEST_VERSION,
+            ctx,
+            false,
+            true,
+            true);
+        idx->BuildWithFieldData({fd});
+        auto files = idx->UploadUnified({})->GetIndexFiles();
+
+        ctx.set_for_loading_index(true);
+        auto loaded = std::make_unique<index::InvertedIndexTantivy<int64_t>>(
+            milvus::index::TANTIVY_INDEX_LATEST_VERSION,
+            ctx,
+            false,
+            true,
+            true);
+        Config cfg;
+        cfg["index_files"] = files;
+        cfg[milvus::LOAD_PRIORITY] = milvus::proto::common::LoadPriority::HIGH;
+        cfg[milvus::index::ENABLE_MMAP] = false;
+        cfg[milvus::index::ELEMENT_NULLABLE] = false;
+        loaded->LoadUnified(cfg);
+        EXPECT_EQ(loaded->Count(), 2);
+        EXPECT_EQ(loaded->IsNull().count(), 0);
     }
 
     boost::filesystem::remove_all(root_path);

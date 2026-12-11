@@ -2756,14 +2756,37 @@ CacheRawDataAndFillMissing(const MemFileManagerImplPtr& file_manager,
     }
 
     const auto& field_schema = file_manager->GetFieldDataMeta().field_schema;
-    if (index::GetValueFromConfig<bool>(config, "is_text_match")
-            .value_or(false) &&
+    const bool is_text_match =
+        index::GetValueFromConfig<bool>(config, "is_text_match")
+            .value_or(false);
+    if (is_text_match &&
         field_schema.data_type() == proto::schema::DataType::Array &&
         IsStructSubField(field_schema.name()) && lack_binlog_rows != 0) {
         ThrowInfo(DataFormatBroken,
                   "struct text field {} does not cover every segment row; "
                   "missing row positions are unknown",
                   field_schema.fieldid());
+    }
+    if (!is_text_match &&
+        field_schema.data_type() == proto::schema::DataType::Array &&
+        field_schema.element_nullable() &&
+        IsStructSubField(field_schema.name()) && lack_binlog_rows > 0) {
+        int64_t decoded_rows = 0;
+        for (const auto& field_data : field_datas) {
+            decoded_rows += field_data->get_num_rows();
+        }
+        if (decoded_rows == 0) {
+            ThrowInfo(DataIsEmpty,
+                      "element-nullable struct sub-field {} has no rows in "
+                      "source; skipping index build",
+                      field_schema.fieldid());
+        }
+        ThrowInfo(DataFormatBroken,
+                  "element-nullable struct sub-field {} decoded {} rows; "
+                  "missing {} segment rows",
+                  field_schema.fieldid(),
+                  decoded_rows,
+                  lack_binlog_rows);
     }
 
     if (lack_binlog_rows > 0) {

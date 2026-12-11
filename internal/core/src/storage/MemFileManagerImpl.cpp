@@ -173,15 +173,13 @@ MemFileManagerImpl::LoadIndexToMemory(
 
 std::vector<FieldDataPtr>
 MemFileManagerImpl::CacheRawDataToMemory(const Config& config) {
-    // Native-list VarChar arrays need a typed Arrow list decoder to preserve
-    // element validity. Ordinary array indexes use the existing row decoder.
+    // Native-list arrays with element_nullable need the typed Arrow list
+    // decoder so element validity reaches text and scalar index builders.
+    // Ordinary non-nullable array indexes use the existing row decoder.
     std::optional<proto::schema::TypeSchema> array_type;
     const auto& field = field_meta_.field_schema;
     if (field.data_type() == proto::schema::DataType::Array &&
-        field.element_type() == proto::schema::DataType::VarChar &&
-        field.element_nullable() &&
-        index::GetValueFromConfig<bool>(config, "is_text_match")
-            .value_or(false)) {
+        field.element_nullable()) {
         array_type = FieldMeta::ParseFrom(field).get_array_type_schema();
     }
     auto storage_version =

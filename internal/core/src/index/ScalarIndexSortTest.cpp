@@ -1,3 +1,4 @@
+#include <arrow/builder.h>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 #include <cstddef>
@@ -9,6 +10,8 @@
 #include <vector>
 
 #include "bitset/bitset.h"
+#include "common/FieldData.h"
+#include "common/FieldMeta.h"
 #include "common/Tracer.h"
 #include "common/TracerBase.h"
 #include "common/Types.h"
@@ -169,3 +172,85 @@ TEST(StlSortIndexTest, MmapByteSizeCountsValidBitsetOnce) {
 
 // V2 compat test removed: kScalarIndexUseV3 flag deleted,
 // Upload()/Load() now always route to V3 paths.
+
+TEST(StlSortIndexTest, NestedElementNullableNativeListRoundTripAndAllNull) {
+    storage::StorageConfig storage_config;
+    storage_config.storage_type = "local";
+    storage_config.root_path = TestLocalPath;
+    auto chunk_manager = storage::CreateChunkManager(storage_config);
+    auto fs = storage::InitArrowFileSystem(storage_config);
+
+    int64_t build_id = 9100;
+    for (const bool all_null : {false, true}) {
+        for (const bool enable_mmap : {false, true}) {
+            SCOPED_TRACE(
+                fmt::format("all_null={} mmap={}", all_null, enable_mmap));
+            proto::schema::FieldSchema schema;
+            schema.set_fieldid(101);
+            schema.set_name("items[scores]");
+            schema.set_data_type(proto::schema::DataType::Array);
+            schema.set_element_type(proto::schema::DataType::Int64);
+            schema.set_nullable(true);
+            schema.set_element_nullable(true);
+            const auto meta = FieldMeta::ParseFrom(schema);
+
+            auto child = std::make_shared<arrow::Int64Builder>();
+            arrow::ListBuilder list(
+                arrow::default_memory_pool(), child, GetArrowDataType(meta));
+            ASSERT_TRUE(list.Append().ok());
+            if (all_null) {
+                ASSERT_TRUE(child->AppendNull().ok());
+                ASSERT_TRUE(child->AppendNull().ok());
+                ASSERT_TRUE(child->AppendNull().ok());
+            } else {
+                ASSERT_TRUE(child->Append(10).ok());
+                ASSERT_TRUE(child->AppendNull().ok());
+                ASSERT_TRUE(child->Append(20).ok());
+            }
+            ASSERT_TRUE(list.AppendNull().ok());
+            std::shared_ptr<arrow::Array> arr;
+            ASSERT_TRUE(list.Finish(&arr).ok());
+            auto fd = storage::CreateFieldData(DataType::ARRAY,
+                                               DataType::NONE,
+                                               true,
+                                               1,
+                                               0,
+                                               meta.get_array_type_schema());
+            fd->FillFieldData(arr);
+
+            storage::FieldDataMeta fm_meta{1, 2, 3, 101, schema};
+            storage::IndexMeta idx_meta{3, 101, build_id, 1};
+            storage::FileManagerContext ctx(
+                fm_meta, idx_meta, chunk_manager, fs);
+            auto idx =
+                std::make_shared<index::ScalarIndexSort<int64_t>>(ctx, true);
+            idx->BuildWithFieldData({fd});
+            auto files = idx->UploadUnified({})->GetIndexFiles();
+
+            ctx.set_for_loading_index(true);
+            auto loaded =
+                std::make_shared<index::ScalarIndexSort<int64_t>>(ctx, true);
+            Config cfg;
+            cfg["index_files"] = files;
+            cfg[milvus::LOAD_PRIORITY] =
+                milvus::proto::common::LoadPriority::HIGH;
+            cfg[ENABLE_MMAP] = enable_mmap;
+            loaded->LoadUnified(cfg);
+
+            EXPECT_TRUE(loaded->IsNestedIndex());
+            EXPECT_EQ(loaded->Count(), 3);
+            const auto is_null = loaded->IsNull();
+            const int64_t k10 = 10;
+            const auto eq = loaded->In(1, &k10);
+            const auto neq = loaded->NotIn(1, &k10);
+            const auto gt = loaded->Range(15, OpType::GreaterThan);
+            for (size_t i = 0; i < 3; ++i) {
+                EXPECT_EQ(bool(is_null[i]), all_null || i == 1) << i;
+                EXPECT_EQ(bool(eq[i]), !all_null && i == 0) << i;
+                EXPECT_EQ(bool(neq[i]), !all_null && i == 2) << i;
+                EXPECT_EQ(bool(gt[i]), !all_null && i == 2) << i;
+            }
+            ++build_id;
+        }
+    }
+}

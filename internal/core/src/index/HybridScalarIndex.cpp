@@ -24,8 +24,10 @@
 #include <utility>
 
 #include "common/Array.h"
+#include "common/ArrayValue.h"
 #include "common/Consts.h"
 #include "common/EasyAssert.h"
+#include "common/FieldData.h"
 #include "common/FieldDataInterface.h"
 #include "common/Tracer.h"
 #include "fmt/core.h"
@@ -144,19 +146,59 @@ HybridScalarIndex<T>::SelectBuildTypeForArrayType(
     const std::vector<FieldDataPtr>& field_datas) {
     std::set<T> distinct_vals;
     for (const auto& data : field_datas) {
+        const bool native =
+            dynamic_cast<const FieldData<ArrayValue>*>(data.get()) != nullptr;
         auto slice_row_num = data->get_num_rows();
         for (size_t i = 0; i < slice_row_num; ++i) {
-            auto array =
-                reinterpret_cast<const milvus::Array*>(data->RawValue(i));
-            for (size_t j = 0; j < array->length(); ++j) {
-                auto val = array->template get_data_unchecked<T>(j);
-                distinct_vals.insert(val);
+            if (!data->is_valid(i)) {
+                continue;
+            }
+            if (native) {
+                const auto& value =
+                    *static_cast<const ArrayValue*>(data->RawValue(i));
+                if (value.is_null()) {
+                    continue;
+                }
+                const auto view = value.View();
+                for (size_t j = 0; j < view.size(); ++j) {
+                    if (!view.is_valid(j)) {
+                        continue;
+                    }
+                    if constexpr (std::is_same_v<T, std::string>) {
+                        distinct_vals.insert(std::string(
+                            view.get_data_unchecked<std::string_view>(j)));
+                    } else {
+                        distinct_vals.insert(
+                            view.template get_data_unchecked<T>(j));
+                    }
+                    if (distinct_vals.size() >
+                        bitmap_index_cardinality_limit_) {
+                        break;
+                    }
+                }
+            } else {
+                auto array =
+                    reinterpret_cast<const milvus::Array*>(data->RawValue(i));
+                for (size_t j = 0; j < array->length(); ++j) {
+                    if (!array->is_element_valid(j)) {
+                        continue;
+                    }
+                    auto val = array->template get_data_unchecked<T>(j);
+                    distinct_vals.insert(val);
 
-                // Limit the bitmap index cardinality because of memory usage
-                if (distinct_vals.size() > bitmap_index_cardinality_limit_) {
-                    break;
+                    // Limit the bitmap index cardinality because of memory usage
+                    if (distinct_vals.size() >
+                        bitmap_index_cardinality_limit_) {
+                        break;
+                    }
                 }
             }
+            if (distinct_vals.size() > bitmap_index_cardinality_limit_) {
+                break;
+            }
+        }
+        if (distinct_vals.size() > bitmap_index_cardinality_limit_) {
+            break;
         }
     }
     // For array types, always use BITMAP for low cardinality. For high

@@ -27,7 +27,9 @@
 
 #include "index/BitmapIndex.h"
 
+#include "common/ArrayValue.h"
 #include "common/Consts.h"
+#include "common/FieldData.h"
 #include "common/File.h"
 #include "common/Slice.h"
 #include "common/Common.h"
@@ -218,22 +220,31 @@ BitmapIndex<T>::BuildArrayFieldNested(
     const std::vector<FieldDataPtr>& field_datas) {
     int64_t offset = 0;
     for (const auto& data : field_datas) {
+        const bool native =
+            dynamic_cast<const FieldData<ArrayValue>*>(data.get()) != nullptr;
         auto slice_row_num = data->get_num_rows();
         for (size_t i = 0; i < slice_row_num; ++i) {
             if (!data->is_valid(i)) {
                 continue;
             }
-            // Use RawValue(i), not Data()[i]: nullable array FieldData is stored
-            // compactly (NULL rows occupy no slot), so a logical row index into
-            // Data() runs past the buffer. RawValue() maps logical->physical and
-            // works for both dense and compact data (same as BuildArrayField).
-            auto* array =
-                reinterpret_cast<const milvus::Array*>(data->RawValue(i));
-            auto length = array->length();
-            CheckNestedIndexElementCount(offset + length, "BitmapIndex");
-            for (size_t j = 0; j < length; ++j) {
-                auto val = array->get_data_unchecked<T>(j);
-                data_[val].add(offset++);
+            if (native) {
+                const auto& value =
+                    *static_cast<const ArrayValue*>(data->RawValue(i));
+                if (value.is_null()) {
+                    continue;
+                }
+                const auto view = value.View();
+                const auto length = static_cast<int64_t>(view.size());
+                CheckNestedIndexElementCount(offset + length, "BitmapIndex");
+                offset += length;
+            } else {
+                // Use RawValue(i), not Data()[i]: nullable array FieldData is
+                // stored compactly (NULL rows occupy no slot).
+                auto* array =
+                    reinterpret_cast<const milvus::Array*>(data->RawValue(i));
+                auto length = array->length();
+                CheckNestedIndexElementCount(offset + length, "BitmapIndex");
+                offset += length;
             }
         }
     }
@@ -243,7 +254,47 @@ BitmapIndex<T>::BuildArrayFieldNested(
                   "nested scalar bitmap index can not build null values");
     }
     total_num_rows_ = offset;
-    valid_bitset_ = TargetBitmap(total_num_rows_, true);
+    valid_bitset_ = TargetBitmap(total_num_rows_, false);
+
+    offset = 0;
+    for (const auto& data : field_datas) {
+        const bool native =
+            dynamic_cast<const FieldData<ArrayValue>*>(data.get()) != nullptr;
+        auto slice_row_num = data->get_num_rows();
+        for (size_t i = 0; i < slice_row_num; ++i) {
+            if (!data->is_valid(i)) {
+                continue;
+            }
+            if (native) {
+                const auto& value =
+                    *static_cast<const ArrayValue*>(data->RawValue(i));
+                if (value.is_null()) {
+                    continue;
+                }
+                const auto view = value.View();
+                for (size_t j = 0; j < view.size(); ++j) {
+                    if (view.is_valid(j)) {
+                        auto val = view.template get_data_unchecked<T>(j);
+                        data_[val].add(offset);
+                        valid_bitset_.set(offset);
+                    }
+                    offset++;
+                }
+            } else {
+                auto* array =
+                    reinterpret_cast<const milvus::Array*>(data->RawValue(i));
+                auto length = array->length();
+                for (int64_t j = 0; j < length; ++j) {
+                    if (array->is_element_valid(j)) {
+                        auto val = array->get_data_unchecked<T>(j);
+                        data_[val].add(offset);
+                        valid_bitset_.set(offset);
+                    }
+                    offset++;
+                }
+            }
+        }
+    }
 }
 
 template <typename T>
@@ -361,7 +412,9 @@ BitmapIndex<T>::Serialize(const Config& config) {
     BinarySet ret_set;
     ret_set.Append(BITMAP_INDEX_DATA, index_data, index_data_size);
     ret_set.Append(BITMAP_INDEX_META, index_meta.first, index_meta.second);
-    if (schema_.nullable()) {
+    const bool effective_nullable =
+        is_nested_index_ ? schema_.element_nullable() : schema_.nullable();
+    if (effective_nullable) {
         auto valid_bitset = SerializeValidBitsetData();
         ret_set.Append(
             BITMAP_INDEX_VALID_BITSET, valid_bitset.first, valid_bitset.second);
@@ -606,6 +659,11 @@ BitmapIndex<T>::MMapIndexData(const std::string& file_name,
         file_writer.Finish();
     }
 
+    if (index_length == 0 || file_offset == 0) {
+        is_mmap_ = true;
+        return;
+    }
+
     auto file = File::Open(file_name, O_RDONLY);
     mmap_data_ = static_cast<char*>(
         mmap(NULL, file_offset, PROT_READ, MAP_PRIVATE, file.Descriptor(), 0));
@@ -640,10 +698,13 @@ BitmapIndex<T>::LoadWithoutAssemble(const BinarySet& binary_set,
                                            index_meta_buffer->size);
     auto index_length = index_meta.first;
     total_num_rows_ = index_meta.second;
-    valid_bitset_ =
-        TargetBitmap(total_num_rows_, is_nested_index_ || !schema_.nullable());
-    bool rebuild_validity_from_postings =
-        schema_.nullable() && !is_nested_index_;
+    const bool element_nullable =
+        schema_.element_nullable() ||
+        GetValueFromConfig<bool>(config, ELEMENT_NULLABLE).value_or(false);
+    const bool effective_nullable =
+        is_nested_index_ ? element_nullable : schema_.nullable();
+    valid_bitset_ = TargetBitmap(total_num_rows_, !effective_nullable);
+    bool rebuild_validity_from_postings = effective_nullable;
 
     auto valid_bitset_buffer = binary_set.GetByName(BITMAP_INDEX_VALID_BITSET);
     if (valid_bitset_buffer != nullptr) {
@@ -1418,7 +1479,9 @@ BitmapIndex<T>::WriteEntries(storage::IndexEntryWriter* writer) {
     uint8_t* data_ptr = index_data.get();
     SerializeIndexData(data_ptr);
     writer->WriteEntry(BITMAP_INDEX_DATA, index_data.get(), index_data_size);
-    if (schema_.nullable()) {
+    const bool effective_nullable =
+        is_nested_index_ ? schema_.element_nullable() : schema_.nullable();
+    if (effective_nullable) {
         auto valid_bitset = SerializeValidBitsetData();
         writer->WriteEntry(BITMAP_INDEX_VALID_BITSET,
                            valid_bitset.first.get(),
@@ -1441,10 +1504,13 @@ BitmapIndex<T>::LoadEntries(storage::IndexEntryReader& reader,
     auto index_length = reader.GetMeta<size_t>(BITMAP_INDEX_LENGTH);
     total_num_rows_ = reader.GetMeta<size_t>(BITMAP_INDEX_NUM_ROWS);
     is_nested_index_ = reader.GetMeta<bool>(BITMAP_INDEX_IS_NESTED_META, false);
-    valid_bitset_ =
-        TargetBitmap(total_num_rows_, is_nested_index_ || !schema_.nullable());
-    bool rebuild_validity_from_postings =
-        schema_.nullable() && !is_nested_index_;
+    const bool element_nullable =
+        schema_.element_nullable() ||
+        GetValueFromConfig<bool>(config, ELEMENT_NULLABLE).value_or(false);
+    const bool effective_nullable =
+        is_nested_index_ ? element_nullable : schema_.nullable();
+    valid_bitset_ = TargetBitmap(total_num_rows_, !effective_nullable);
+    bool rebuild_validity_from_postings = effective_nullable;
 
     auto entry_names = reader.GetEntryNames();
     if (std::find(entry_names.begin(),
@@ -1486,24 +1552,37 @@ BitmapIndex<T>::LoadEntries(storage::IndexEntryReader& reader,
             fw.Finish();
         }
         auto tmp_size = std::filesystem::file_size(tmp_path);
-        auto tmp_file = File::Open(tmp_path, O_RDONLY);
-        auto* tmp_map = mmap(
-            NULL, tmp_size, PROT_READ, MAP_PRIVATE, tmp_file.Descriptor(), 0);
-        AssertInfo(tmp_map != MAP_FAILED,
-                   "failed to mmap temp file: {}",
-                   strerror(errno));
-        tmp_file.Close();
-        // Declared after tmp_path_guard so LIFO unwinding runs munmap first,
-        // releasing the inode reference before unlink reclaims disk space.
-        auto tmp_map_guard = folly::makeGuard(
-            [tmp_map, tmp_size]() { munmap(tmp_map, tmp_size); });
+        if (tmp_size == 0) {
+            MMapIndexData(mmap_filepath.value(),
+                          nullptr,
+                          0,
+                          index_length,
+                          priority,
+                          rebuild_validity_from_postings);
+        } else {
+            auto tmp_file = File::Open(tmp_path, O_RDONLY);
+            auto* tmp_map = mmap(NULL,
+                                 tmp_size,
+                                 PROT_READ,
+                                 MAP_PRIVATE,
+                                 tmp_file.Descriptor(),
+                                 0);
+            AssertInfo(tmp_map != MAP_FAILED,
+                       "failed to mmap temp file: {}",
+                       strerror(errno));
+            tmp_file.Close();
+            // Declared after tmp_path_guard so LIFO unwinding runs munmap first,
+            // releasing the inode reference before unlink reclaims disk space.
+            auto tmp_map_guard = folly::makeGuard(
+                [tmp_map, tmp_size]() { munmap(tmp_map, tmp_size); });
 
-        MMapIndexData(mmap_filepath.value(),
-                      static_cast<const uint8_t*>(tmp_map),
-                      tmp_size,
-                      index_length,
-                      priority,
-                      rebuild_validity_from_postings);
+            MMapIndexData(mmap_filepath.value(),
+                          static_cast<const uint8_t*>(tmp_map),
+                          tmp_size,
+                          index_length,
+                          priority,
+                          rebuild_validity_from_postings);
+        }
     } else {
         // Stream entry to pre-allocated buffer, then deserialize
         auto data_size = reader.GetEntrySize(BITMAP_INDEX_DATA);

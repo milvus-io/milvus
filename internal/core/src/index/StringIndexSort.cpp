@@ -33,7 +33,9 @@
 #include "bitset/bitset.h"
 #include "bitset/detail/element_vectorized.h"
 #include "common/Array.h"
+#include "common/ArrayValue.h"
 #include "common/EasyAssert.h"
+#include "common/FieldData.h"
 #include "common/FieldDataInterface.h"
 #include "common/RegexQuery.h"
 #include "common/Slice.h"
@@ -429,14 +431,24 @@ StringIndexSort::BuildWithFieldData(
     total_num_rows_ = 0;
     if (is_nested_index_) {
         for (const auto& data : field_datas) {
+            const bool native = dynamic_cast<const FieldData<ArrayValue>*>(
+                                    data.get()) != nullptr;
             auto n = data->get_num_rows();
             for (int64_t i = 0; i < n; i++) {
                 if (data->is_valid(i)) {
-                    // RawValue maps logical->physical so compact nullable array
-                    // FieldData is read correctly (Data()[i] would overrun).
-                    total_num_rows_ +=
-                        reinterpret_cast<const Array*>(data->RawValue(i))
-                            ->length();
+                    if (native) {
+                        const auto& value =
+                            *static_cast<const ArrayValue*>(data->RawValue(i));
+                        if (!value.is_null()) {
+                            total_num_rows_ += value.View().size();
+                        }
+                    } else {
+                        // RawValue maps logical->physical so compact nullable array
+                        // FieldData is read correctly (Data()[i] would overrun).
+                        total_num_rows_ +=
+                            reinterpret_cast<const Array*>(data->RawValue(i))
+                                ->length();
+                    }
                 }
             }
         }
@@ -1049,18 +1061,39 @@ StringIndexSortMemoryImpl::BuildFromArrayDataNested(
     std::map<std::string, PostingList> map;
     size_t element_id = 0;
     for (const auto& field_data : field_datas) {
+        const bool native = dynamic_cast<const FieldData<ArrayValue>*>(
+                                field_data.get()) != nullptr;
         auto n = field_data->get_num_rows();
         for (int64_t i = 0; i < n; i++) {
             if (!field_data->is_valid(i)) {
                 continue;
             }
-            auto* array =
-                reinterpret_cast<const Array*>(field_data->RawValue(i));
-            for (int64_t j = 0; j < array->length(); j++) {
-                auto value = array->get_data_unchecked<std::string>(j);
-                map[value].push_back(static_cast<int32_t>(element_id));
-                valid_bitset.set(element_id);
-                element_id++;
+            if (native) {
+                const auto& value =
+                    *static_cast<const ArrayValue*>(field_data->RawValue(i));
+                if (value.is_null()) {
+                    continue;
+                }
+                const auto view = value.View();
+                for (size_t j = 0; j < view.size(); j++) {
+                    if (view.is_valid(j)) {
+                        map[view.get_data_unchecked<std::string>(j)].push_back(
+                            static_cast<int32_t>(element_id));
+                        valid_bitset.set(element_id);
+                    }
+                    element_id++;
+                }
+            } else {
+                auto* array =
+                    reinterpret_cast<const Array*>(field_data->RawValue(i));
+                for (int64_t j = 0; j < array->length(); j++) {
+                    if (array->is_element_valid(j)) {
+                        auto value = array->get_data_unchecked<std::string>(j);
+                        map[value].push_back(static_cast<int32_t>(element_id));
+                        valid_bitset.set(element_id);
+                    }
+                    element_id++;
+                }
             }
         }
     }
