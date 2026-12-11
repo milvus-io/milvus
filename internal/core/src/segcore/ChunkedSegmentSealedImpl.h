@@ -431,12 +431,11 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
      * @return Plan with no update lock or runtime snapshot retained.
      */
     std::unique_ptr<PreparedLoadPlan>
-    PrepareLoadPlan(
-        milvus::OpContext* op_ctx,
-        const proto::segcore::SegmentLoadInfo* target = nullptr,
-        SealedFieldLayoutPtr fields = nullptr,
-        std::shared_ptr<milvus_storage::api::ColumnGroups> groups = nullptr,
-        bool inherit_index_meta = false);
+    PrepareLoadPlan(milvus::OpContext* op_ctx,
+                    const proto::segcore::SegmentLoadInfo* target = nullptr,
+                    SealedFieldLayoutPtr fields = nullptr,
+                    ManifestFieldMetadata metadata = {},
+                    bool inherit_index_meta = false);
 
     /**
      * @brief Execute once under the segment update lock.

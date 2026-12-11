@@ -9419,7 +9419,7 @@ ChunkedSegmentSealedImpl::PrepareLoadPlan(
     milvus::OpContext* op_ctx,
     const proto::segcore::SegmentLoadInfo* target,
     SealedFieldLayoutPtr fields,
-    std::shared_ptr<milvus_storage::api::ColumnGroups> groups,
+    ManifestFieldMetadata metadata,
     bool inherit_index_meta) {
     AssertInfo(target == nullptr || target->segmentid() == id_,
                "load plan target belongs to another segment");
@@ -9453,7 +9453,7 @@ ChunkedSegmentSealedImpl::PrepareLoadPlan(
         fields ? std::move(fields) : current_fields,
         *current_info,
         read_state_fork_,
-        std::move(groups));
+        std::move(metadata));
     std::optional<SegmentLoadInfo> previous;
     if (target) {
         previous.emplace(*current_info);
