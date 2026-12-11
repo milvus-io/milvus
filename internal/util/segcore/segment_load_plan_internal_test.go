@@ -109,8 +109,7 @@ func TestPreparedPlanNativeResourceProfile(t *testing.T) {
 		require.NoError(t, err)
 		require.False(t, plan.HasIndexLoads)
 		require.Equal(t, tiered == "false", plan.NativeCostsReserved)
-		require.EqualValues(t, 80, plan.NativeAdded.MemoryBytes)
-		require.EqualValues(t, 80, plan.NativeOverhead.MemoryBytes)
+		require.EqualValues(t, 160, plan.ResourceEstimate.MemoryBase)
 		if tiered == "false" {
 			require.EqualValues(t, 160, plan.EstimateLoadingResource(schema, info).MemoryBytes)
 		} else {
@@ -170,7 +169,7 @@ func TestPreparedPlanNativeResourceProfile(t *testing.T) {
 		plan, err := PrepareSegmentLoadPlan(context.Background(), jsonSegment, jsonSchema, 0, jsonInfo, false)
 		require.NoError(t, err)
 		defer plan.Close()
-		require.EqualValues(t, 1500, plan.NativeAdded.MemoryBytes+plan.NativeAdded.DiskBytes-baseline.NativeAdded.MemoryBytes-baseline.NativeAdded.DiskBytes)
+		require.EqualValues(t, 1500, plan.ResourceEstimate.MemoryBase+plan.ResourceEstimate.DiskBase-baseline.ResourceEstimate.MemoryBase-baseline.ResourceEstimate.DiskBase)
 	})
 }
 
@@ -207,7 +206,7 @@ func TestPreparedReadStatePlanUsesCollectionScope(t *testing.T) {
 	plan, err := PrepareReadStateLoadPlan(context.Background(), segment, &ReopenRequest{Collection: collection, LoadInfo: info, LoadFields: []int64{100, 101}, FieldHints: []int64{100, 101}})
 	require.NoError(t, err)
 	defer plan.Close()
-	require.EqualValues(t, 160, plan.NativeAdded.MemoryBytes, "the plan must exclude field 102 even though its binlogs are supplied")
+	require.EqualValues(t, 320, plan.ResourceEstimate.MemoryBase, "the plan must exclude field 102 even though its binlogs are supplied")
 }
 
 func TestPreparedIndexEncryptionConversion(t *testing.T) {

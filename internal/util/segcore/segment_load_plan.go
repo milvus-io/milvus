@@ -47,10 +47,8 @@ type SegmentLoadPlan struct {
 	HasIndexLoads bool
 	// NativeCostsReserved captures whether NativeLoading includes the native profile.
 	NativeCostsReserved bool
-	// NativeAdded and NativeOverhead are unfiltered execution costs.
+	// ResourceEstimate describes native costs for cross-plan aggregation.
 	ResourceEstimate loadresource.LoadResourceEstimate
-	NativeAdded      loadresource.SegmentResourceUsage
-	NativeOverhead   loadresource.SegmentResourceUsage
 	// NativeLoading applies tiered policy without Go ancillary costs.
 	NativeLoading loadresource.SegmentResourceUsage
 }
@@ -156,10 +154,8 @@ func prepareSegmentLoadPlan(ctx context.Context, segment CSegment, schema *schem
 	}
 	plan.HasIndexLoads = bool(estimate.has_index_loads)
 	plan.NativeCostsReserved = !options.TieredEvictionEnabled
-	plan.NativeAdded = loadresource.SegmentResourceUsage{MemoryBytes: uint64(estimate.added_memory_bytes), DiskBytes: uint64(estimate.added_disk_bytes)}
-	plan.NativeOverhead = loadresource.SegmentResourceUsage{MemoryBytes: uint64(estimate.overhead_memory_bytes), DiskBytes: uint64(estimate.overhead_disk_bytes)}
 	plan.NativeLoading = loadresource.PreparedNativeLoadingResource(
-		plan.NativeAdded, plan.NativeOverhead,
+		loadresource.SegmentResourceUsage{MemoryBytes: uint64(estimate.memory_bytes), DiskBytes: uint64(estimate.disk_bytes)},
 		uint64(estimate.timestamp_memory_bytes), uint64(estimate.interim_index_bytes),
 		uint64(estimate.local_text_build_memory_bytes), int(estimate.mmap_field_count), options)
 	plan.estimateOptions = options

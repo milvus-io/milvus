@@ -115,11 +115,9 @@ typedef void* CLoadCancellationSource;
 typedef void* CSegmentLoadPlan;
 
 typedef struct {
-    // Per-execution native peak = added + overhead, before Go admission policy.
-    uint64_t added_memory_bytes;
-    uint64_t added_disk_bytes;
-    uint64_t overhead_memory_bytes;
-    uint64_t overhead_disk_bytes;
+    // Per-execution native peak, before Go admission policy.
+    uint64_t memory_bytes;
+    uint64_t disk_bytes;
     uint64_t timestamp_memory_bytes;
     uint64_t interim_index_bytes;
     uint64_t mmap_field_count;
