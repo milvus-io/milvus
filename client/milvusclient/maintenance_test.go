@@ -326,7 +326,13 @@ func (s *MaintenanceSuite) TestFlush() {
 			}, nil
 		}).Once()
 
-		s.mock.EXPECT().GetFlushState(mock.Anything, mock.Anything).Unset()
+		// GetFlushState must never be reached: register an expectation that
+		// fails the test if Await polls it.
+		s.mock.EXPECT().GetFlushState(mock.Anything, mock.Anything).
+			RunAndReturn(func(ctx context.Context, gfsr *milvuspb.GetFlushStateRequest) (*milvuspb.GetFlushStateResponse, error) {
+				s.FailNow("GetFlushState should not be called when Flush response misses the collection map entries")
+				return nil, nil
+			}).Maybe()
 
 		_, err := s.client.Flush(ctx, NewFlushOption(collectionName))
 		s.Error(err)
