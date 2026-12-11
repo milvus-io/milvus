@@ -104,7 +104,7 @@ endif
 ifeq ($(USE_TSAN),ON)
 $(error USE_SERVER_COVERAGE and USE_TSAN are mutually exclusive)
 endif
-	MILVUS_GO_BUILD_TAGS := $(MILVUS_GO_BUILD_TAGS),servercoverage
+	server_coverage_go_tag := ,servercoverage
 	SERVER_COVERAGE_GO_FLAGS := -cover -covermode=atomic -coverpkg=github.com/milvus-io/milvus/...,command-line-arguments
 endif
 
@@ -196,10 +196,10 @@ endif
 	empty :=
 	space := $(empty) $(empty)
 	comma := ,
-	fips_go_tags := $(subst $(comma), ,$(MILVUS_GO_BUILD_TAGS)$(asan_go_tag)$(cuda_go_tag))
+	fips_go_tags := $(subst $(comma), ,$(MILVUS_GO_BUILD_TAGS)$(asan_go_tag)$(cuda_go_tag)$(server_coverage_go_tag))
 	override MILVUS_GO_BUILD_TAGS := $(subst $(space),$(comma),$(strip dynamic $(filter-out dynamic milvus_fips,$(fips_go_tags)) milvus_fips))
 else
-	MILVUS_GO_BUILD_TAGS := $(MILVUS_GO_BUILD_TAGS)$(asan_go_tag)$(cuda_go_tag)
+	MILVUS_GO_BUILD_TAGS := $(MILVUS_GO_BUILD_TAGS)$(asan_go_tag)$(cuda_go_tag)$(server_coverage_go_tag)
 endif
 
 # Ensure git works inside containers where .git is owned by a different user.
@@ -351,6 +351,9 @@ static-check: getdeps
 	@$(PWD)/scripts/check_segcore_error_boundaries.sh
 
 verifiers: build-cpp getdeps cppcheck rustcheck fmt static-check
+	@echo "Vetting server coverage build tag and exporter protocol"
+	@source $(PWD)/scripts/setenv.sh && GO111MODULE=on GOFLAGS=-buildvcs=false $(GO) vet -tags dynamic,test,servercoverage ./cmd/coverage/... ./cmd/milvus/...
+	@bash $(PWD)/tests/scripts/test_server_coverage_export.sh
 ifeq ($(OS),Linux)
 	@echo "Compiling and linking the FIPS package tests"
 	@cd pkg && CGO_ENABLED=1 GOFIPS140=$(GO_FIPS_SNAPSHOT) $(GO) test -tags=milvus_fips -c -o /dev/null ./util/fips
