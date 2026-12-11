@@ -16,9 +16,20 @@
 
 #include "ThreadPool.h"
 
+#include <cassert>
 #include <chrono>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <utility>
 
+#include "folly/executors/task_queue/BlockingQueue.h"
+#include "folly/synchronization/ThrottledLifoSem.h"
+
+#include "common/OpContext.h"
 #include "log/Log.h"
+#include "storage/LoadSequence.h"
 
 namespace milvus {
 
@@ -73,9 +84,112 @@ namespace {
 // so idle workers are reclaimed promptly like before.
 constexpr std::chrono::milliseconds kIdleThreadTimeout{2000};
 
+const folly::RequestToken kLoadSequenceToken("milvus.load_sequence");
+
+class LoadSequenceData final : public folly::RequestData {
+ public:
+    explicit LoadSequenceData(uint64_t sequence) : sequence(sequence) {
+    }
+
+    bool
+    hasCallback() override {
+        return false;
+    }
+
+    const uint64_t sequence;
+};
+
+const LoadSequenceData*
+GetLoadSequence(const folly::RequestContext* context) {
+    return context == nullptr
+               ? nullptr
+               : static_cast<const LoadSequenceData*>(
+                     context->getContextData(kLoadSequenceToken));
+}
+
+class LoadSequenceQueue final
+    : public folly::BlockingQueue<folly::CPUThreadPoolExecutor::CPUTask> {
+    using Task = folly::CPUThreadPoolExecutor::CPUTask;
+
+ public:
+    folly::BlockingQueueAddResult
+    add(Task&& task) override {
+        {
+            std::lock_guard lock(mutex_);
+            if (!task.func_) {
+                // Folly's shutdown poisons must follow all queued work.
+                ++stop_tasks_;
+            } else {
+                const auto* binding = GetLoadSequence(task.context_.get());
+                // Tasks without an operation sequence retain FIFO relative to
+                // one another and don't have to wait for all numbered work.
+                const auto sequence = binding == nullptr
+                                          ? OpContext{}.sequence_id
+                                          : binding->sequence;
+                // A multimap keeps equivalent keys in insertion order.
+                ready_.emplace(sequence, std::move(task));
+            }
+        }
+        return available_.post();
+    }
+
+    Task
+    take() override {
+        available_.wait();
+        return Pop();
+    }
+
+    folly::Optional<Task>
+    try_take_for(std::chrono::milliseconds timeout) override {
+        if (!available_.try_wait_for(timeout)) {
+            return folly::none;
+        }
+        return Pop();
+    }
+
+    size_t
+    size() override {
+        return available_.valueGuess();
+    }
+
+ private:
+    Task
+    Pop() {
+        std::lock_guard lock(mutex_);
+        if (ready_.empty()) {
+            assert(stop_tasks_ > 0);
+            --stop_tasks_;
+            return Task{};
+        }
+        auto next = ready_.begin();
+        Task task = std::move(next->second);
+        ready_.erase(next);
+        return task;
+    }
+
+    std::mutex mutex_;
+    std::multimap<uint64_t, Task> ready_;
+    size_t stop_tasks_{0};
+    folly::ThrottledLifoSem available_;
+};
+
 }  // namespace
 
-ThreadPool::ThreadPool(const float thread_core_coefficient, std::string name)
+storage::ScopedLoadSequence::ScopedLoadSequence(const OpContext* context) {
+    const auto* existing = GetLoadSequence(folly::RequestContext::get());
+    if (existing != nullptr &&
+        (context == nullptr || existing->sequence == context->sequence_id)) {
+        return;
+    }
+    const auto sequence =
+        context == nullptr ? OpContext{}.sequence_id : context->sequence_id;
+    guard_.emplace(kLoadSequenceToken,
+                   std::make_unique<LoadSequenceData>(sequence));
+}
+
+ThreadPool::ThreadPool(float thread_core_coefficient,
+                       std::string name,
+                       bool order_loads_by_sequence)
     : name_(std::move(name)) {
     int max_threads = ComputeThreadPoolMaxThreads(thread_core_coefficient);
     max_threads_size_.store(max_threads);
@@ -88,9 +202,15 @@ ThreadPool::ThreadPool(const float thread_core_coefficient, std::string name)
     // (via setNumThreads(a)) and `b` as minThreads_. Therefore an elastic pool
     // that scales between 1 and max_threads workers is {max_threads, 1}, NOT
     // {1, max_threads} which would pin the pool to a single worker.
+    const auto threads =
+        std::pair<size_t, size_t>{static_cast<size_t>(max_threads), 1};
+    auto factory = std::make_shared<folly::NamedThreadFactory>(name_);
     executor_ = std::make_unique<folly::CPUThreadPoolExecutor>(
-        std::pair<size_t, size_t>{static_cast<size_t>(max_threads), 1},
-        std::make_shared<folly::NamedThreadFactory>(name_));
+        threads,
+        order_loads_by_sequence
+            ? std::make_unique<LoadSequenceQueue>()
+            : folly::CPUThreadPoolExecutor::makeDefaultQueue(),
+        std::move(factory));
     // Reclaim idle workers after the same timeout the hand-rolled pool used
     // (WAIT_SECONDS=2). Use the per-instance setter rather than the global
     // folly "threadtimeout_ms" gflag: the flag is read once in the base

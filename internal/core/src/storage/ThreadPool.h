@@ -86,7 +86,9 @@ ComputeThreadPoolMaxThreads(float thread_core_coefficient) {
 
 class ThreadPool {
  public:
-    explicit ThreadPool(const float thread_core_coefficient, std::string name);
+    explicit ThreadPool(float thread_core_coefficient,
+                        std::string name,
+                        bool order_loads_by_sequence = false);
     ~ThreadPool();
 
     ThreadPool(const ThreadPool&) = delete;

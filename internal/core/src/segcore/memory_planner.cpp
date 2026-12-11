@@ -41,6 +41,7 @@
 #include "segcore/Utils.h"
 #include "segcore/memory_planner.h"
 #include "storage/KeyRetriever.h"
+#include "storage/LoadSequence.h"
 #include "storage/StatusToErrorCode.h"
 #include "storage/EntryStreamUtils.h"
 #include "storage/ThreadPool.h"
@@ -336,6 +337,7 @@ LoadCellBatchAsync(milvus::OpContext* op_ctx,
                    int64_t memory_limit,
                    milvus::proto::common::LoadPriority priority,
                    CellFinalizeFunc finalize_cell) {
+    storage::ScopedLoadSequence load_sequence(op_ctx);
     if (cell_specs.empty()) {
         return {};
     }
