@@ -48,6 +48,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	snapshotformat "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
@@ -1883,34 +1884,41 @@ func TestSyncCopySegmentTaskPreservesV3Stats(t *testing.T) {
 		assert.Equal(t, int64(math.MaxInt64), got2.GetSegmentSize())
 	})
 
-	t.Run("rolling upgrade older DataNode preserves full-row NullCounts and timestamps", func(t *testing.T) {
+	t.Run("rolling upgrade older DataNode preserves full-row Avro binlog metadata", func(t *testing.T) {
 		seg := meta.NewSegmentInfo(&datapb.SegmentInfo{
 			ID: 2027, CollectionID: 1, PartitionID: 10, InsertChannel: "ch1",
 			NumOfRows: 10000, State: commonpb.SegmentState_Importing, IsImporting: true,
 			Level: datapb.SegmentLevel_L1, StorageVersion: storage.StorageV3,
 		})
 		mt, copyMeta, task, im := newHarness(seg, schema)
+		// Round-trip through the legacy Avro FieldBinlog codec (which omits
+		// FieldNullCounts) to mirror what an older DataNode actually returns
+		// when restoring a legacy V3 snapshot.
+		rawBinlogs := []*datapb.FieldBinlog{
+			{
+				FieldID: 0, ChildFields: []int64{0, 1, 100}, Format: "vortex",
+				Binlogs: []*datapb.Binlog{{LogID: 1, EntriesNum: 10000, TimestampFrom: 100, TimestampTo: 200, MemorySize: 160000}},
+			},
+			{
+				FieldID: 101, ChildFields: []int64{101}, Format: "vortex",
+				Binlogs: []*datapb.Binlog{{LogID: 2, EntriesNum: 10000, TimestampFrom: 100, TimestampTo: 200, MemorySize: 320000}},
+			},
+		}
+		avroRoundTripped := make([]*datapb.FieldBinlog, 0, len(rawBinlogs))
+		for _, fb := range rawBinlogs {
+			avroRoundTripped = append(avroRoundTripped, snapshotformat.AvroToFieldBinlog(snapshotformat.FieldBinlogToAvro(fb)))
+		}
 		syncOne(t, mt, copyMeta, task, im, &datapb.CopySegmentResult{
 			SegmentId:    2027,
 			ImportedRows: 10000,
-			Binlogs: []*datapb.FieldBinlog{
-				{
-					FieldID: 0, ChildFields: []int64{0, 1, 100},
-					Binlogs: []*datapb.Binlog{{LogID: 1, EntriesNum: 10000, TimestampFrom: 100, TimestampTo: 200, MemorySize: 160000}},
-				},
-				{
-					FieldID: 101, ChildFields: []int64{101},
-					Binlogs: []*datapb.Binlog{{
-						LogID: 2, EntriesNum: 10000, TimestampFrom: 100, TimestampTo: 200, MemorySize: 320000,
-						FieldNullCounts: map[int64]int64{101: 42},
-					}},
-				},
-			},
+			Binlogs:      avroRoundTripped,
 			ManifestPath: packed.MarshalManifestPath("files/insert_log/1/10/2027", 2),
 		})
 		got := mt.GetSegment(ctx, 2027)
 		require.NotNil(t, got)
-		assert.Equal(t, map[int64]int64{0: 0, 1: 0, 100: 0, 101: 42}, got.GetStats().GetNullCounts())
+		assert.Equal(t, map[int64]int64{0: 0, 1: 0, 100: 0, 101: 0}, got.GetStats().GetNullCounts())
+		assert.Equal(t, int64(2), got.GetStats().GetInsertBinlogCount())
+		assert.Equal(t, []string{"vortex"}, got.GetStats().GetFormats())
 		assert.Equal(t, uint64(100), got.GetStats().GetTimestampFrom())
 		assert.Equal(t, uint64(200), got.GetStats().GetTimestampTo())
 		assert.NotEmpty(t, got.GetStats().GetTimestampQuantiles())

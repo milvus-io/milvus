@@ -1102,6 +1102,8 @@ func applyInstalledV3Stats(
 	target := &datapb.Statistics{}
 	if fullBinlogs := fullRowFieldBinlogs(result.GetBinlogs(), seg.GetNumOfRows()); len(fullBinlogs) > 0 {
 		fullStats := storage.BuildStatsFromFieldBinlogs(fullBinlogs, nil, nil, nil)
+		target.InsertBinlogCount = fullStats.GetInsertBinlogCount()
+		target.Formats = fullStats.GetFormats()
 		target.TimestampFrom = fullStats.GetTimestampFrom()
 		target.TimestampTo = fullStats.GetTimestampTo()
 		target.TimestampQuantiles = fullStats.GetTimestampQuantiles()
