@@ -33,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -541,6 +542,80 @@ func (s *indexTaskSuite) TestCreateTaskOnWorkerVectorArrayMissingBinlogOnStaleSc
 
 	s.Equal(indexpb.JobState_JobStateFinished, indexpb.JobState(it.IndexState))
 	s.Equal("fake finished index success", it.FailReason)
+}
+
+func (s *indexTaskSuite) TestExternalVectorIndexNeedsWorker() {
+	const rows = int64(10000)
+	for _, tc := range []struct {
+		name          string
+		topLevel      bool
+		schemaVersion int32
+		binlogs       []*datapb.FieldBinlog
+	}{
+		{name: "added child before refresh", schemaVersion: 2, binlogs: []*datapb.FieldBinlog{{ChildFields: []int64{101}}}},
+		{name: "refreshed child after restart and unrelated add", schemaVersion: 3},
+		{name: "nullable top-level vector without null counts", topLevel: true, schemaVersion: 1},
+	} {
+		s.Run(tc.name, func() {
+			ctx := s.T().Context()
+			catalog := catalogmocks.NewDataCoordCatalog(s.T())
+			catalog.EXPECT().AlterSegmentIndexes(mock.Anything, mock.Anything).Return(nil)
+
+			field := &schemapb.FieldSchema{
+				FieldID: 102, Name: "items[vec]", ExternalField: "source[vec]", Nullable: true,
+				DataType: schemapb.DataType_ArrayOfVector, ElementType: schemapb.DataType_FloatVector, ElementNullable: true,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "8"}},
+			}
+			schema := &schemapb.CollectionSchema{Version: tc.schemaVersion, ExternalSpec: `{"format":"parquet"}`}
+			if tc.topLevel {
+				field.Name, field.ExternalField, field.DataType = "vec", "vec", schemapb.DataType_FloatVector
+				field.ElementType, field.ElementNullable = schemapb.DataType_None, false
+				schema.Fields = []*schemapb.FieldSchema{field}
+			} else {
+				schema.StructArrayFields = []*schemapb.StructArrayFieldSchema{{FieldID: 100, Name: "items", ExternalField: "source", Fields: []*schemapb.FieldSchema{field}}}
+			}
+
+			im := createIndexMetaWithSegment(catalog, s.collID, s.partID, s.segID, s.indexID, field.FieldID, s.taskID)
+			im.Indexes[s.collID][s.indexID].IndexParams = []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: "HNSW"},
+				{Key: common.MetricTypeKey, Value: "COSINE"},
+			}
+			segIndex, ok := im.SegmentBuildInfo.Get(s.taskID)
+			s.Require().True(ok)
+			segIndex.NumRows = rows
+
+			mt := &meta.Meta{
+				Collections: typeutil.NewConcurrentMap[int64, *meta.CollectionInfo](),
+				Segments: &meta.SegmentsInfo{
+					Segments: map[int64]*meta.SegmentInfo{
+						s.segID: meta.NewSegmentInfo(&datapb.SegmentInfo{
+							ID: s.segID, CollectionID: s.collID, PartitionID: s.partID, InsertChannel: "ch1",
+							NumOfRows: rows, MaxRowNum: rows, Binlogs: tc.binlogs,
+							State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1,
+							StorageVersion: storage.StorageV3, SchemaVersion: tc.schemaVersion - 1,
+							ManifestPath: packed.MarshalManifestPath("segment", 1),
+						}),
+					},
+				},
+				IndexCatalog: im,
+			}
+
+			handler := meta.NewNMockHandler(s.T())
+			handler.EXPECT().GetCollection(mock.Anything, s.collID).Return(&meta.CollectionInfo{
+				ID: s.collID, Schema: schema, Partitions: []int64{s.partID},
+			}, nil)
+			cm := mocks.NewChunkManager(s.T())
+			cm.EXPECT().RootPath().Return("root").Maybe()
+			cluster := session.NewMockCluster(s.T())
+			cluster.EXPECT().CreateIndex(mock.Anything, mock.Anything, mock.Anything).Return(nil)
+
+			build := newIndexBuildTask(segIndex, 1, mt, im, handler, cm, NewIndexEngineVersionManager())
+			s.Equal(rows, effectiveIndexRows(mt.GetSegment(ctx, s.segID), rows, field, schema))
+			s.NotNil(build.prepareForWorker(ctx))
+			build.CreateTaskOnWorker(1, cluster, taskcommon.Resource{CPU: 7, Memory: 77 << 20})
+			s.Equal(indexpb.JobState_JobStateInProgress, indexpb.JobState(build.IndexState))
+		})
+	}
 }
 
 func (s *indexTaskSuite) TestCreateTaskOnWorkerVectorArrayManifestBackedProceeds() {

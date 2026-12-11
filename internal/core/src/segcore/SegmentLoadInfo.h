@@ -41,6 +41,12 @@
 
 namespace milvus::segcore {
 
+// Both projections come from the same immutable manifest revision. A populated
+// groups pointer with null struct_bindings denotes a legacy manifest.
+struct ManifestFieldMetadata {
+    std::shared_ptr<milvus_storage::api::ColumnGroups> groups;
+    std::shared_ptr<const ExternalStructBindings> struct_bindings;
+};
 /**
  * @brief Structure representing the difference between two SegmentLoadInfos,
  *       used for reopening segments.
@@ -443,7 +449,7 @@ class SegmentLoadInfo {
           json_index_path_cache_(other.json_index_path_cache_),
           field_index_has_raw_data_(other.field_index_has_raw_data_),
           fields_filled_with_default_(other.fields_filled_with_default_),
-          column_groups_(other.column_groups_),
+          manifest_metadata_(other.manifest_metadata_),
           field_id_mapping_(other.field_id_mapping_),
           created_text_indexes_(other.created_text_indexes_) {
         BuildFieldBinlogCache();
@@ -463,7 +469,7 @@ class SegmentLoadInfo {
           fields_filled_with_default_(
               std::move(other.fields_filled_with_default_)),
           field_binlog_cache_(std::move(other.field_binlog_cache_)),
-          column_groups_(std::move(other.column_groups_)),
+          manifest_metadata_(std::move(other.manifest_metadata_)),
           field_id_mapping_(std::move(other.field_id_mapping_)),
           created_text_indexes_(std::move(other.created_text_indexes_)) {
     }
@@ -482,7 +488,7 @@ class SegmentLoadInfo {
             field_index_id_cache_ = other.field_index_id_cache_;
             json_index_path_cache_ = other.json_index_path_cache_;
             field_index_has_raw_data_ = other.field_index_has_raw_data_;
-            column_groups_ = other.column_groups_;
+            manifest_metadata_ = other.manifest_metadata_;
             field_id_mapping_ = other.field_id_mapping_;
             fields_filled_with_default_ = other.fields_filled_with_default_;
             created_text_indexes_ = other.created_text_indexes_;
@@ -508,7 +514,7 @@ class SegmentLoadInfo {
             fields_filled_with_default_ =
                 std::move(other.fields_filled_with_default_);
             field_binlog_cache_ = std::move(other.field_binlog_cache_);
-            column_groups_ = std::move(other.column_groups_);
+            manifest_metadata_ = std::move(other.manifest_metadata_);
             field_id_mapping_ = std::move(other.field_id_mapping_);
             created_text_indexes_ = std::move(other.created_text_indexes_);
         }
@@ -522,7 +528,7 @@ class SegmentLoadInfo {
     Set(const ProtoType& info, SchemaPtr schema) {
         info_ = info;
         schema_ = std::move(schema);
-        column_groups_.reset();
+        manifest_metadata_ = {};
         field_id_mapping_.reset();
         BuildCache();
     }
@@ -534,7 +540,7 @@ class SegmentLoadInfo {
     Set(ProtoType&& info, SchemaPtr schema) {
         info_ = std::move(info);
         schema_ = std::move(schema);
-        column_groups_.reset();
+        manifest_metadata_ = {};
         field_id_mapping_.reset();
         BuildCache();
     }
@@ -827,8 +833,18 @@ class SegmentLoadInfo {
 
     [[nodiscard]] bool
     HasManifestBinding(FieldId field_id) const {
-        return !field_id_mapping_ || !schema_->IsExternalDataField(field_id) ||
-               field_id_mapping_->physical_columns.count(field_id.get()) != 0;
+        if (!schema_->IsExternalDataField(field_id)) {
+            return true;
+        }
+        if (field_id_mapping_) {
+            return field_id_mapping_->physical_columns.count(field_id.get()) !=
+                   0;
+        }
+        return IsOrdinaryExternalStructChildBound(
+            (*schema_)[field_id],
+            schema_->IsOrdinaryExternalStruct(
+                schema_->GetPhysicalColumnName(field_id)),
+            manifest_metadata_.struct_bindings.get());
     }
 
     [[nodiscard]] std::string
@@ -861,7 +877,7 @@ class SegmentLoadInfo {
 
     [[nodiscard]] std::shared_ptr<std::vector<std::string>>
     GetExternalColumnNames() const {
-        if (!field_id_mapping_) {
+        if (!field_id_mapping_ && !schema_->is_external_collection()) {
             return schema_->GetExternalColumnNames();
         }
         auto external_columns = std::make_shared<std::vector<std::string>>();
@@ -901,7 +917,7 @@ class SegmentLoadInfo {
     InheritCachedColumnGroupsFrom(const SegmentLoadInfo& source) {
         if (source.HasManifestPath() &&
             source.GetManifestPath() == GetManifestPath()) {
-            column_groups_ = source.column_groups_;
+            manifest_metadata_ = source.manifest_metadata_;
             field_id_mapping_ = source.field_id_mapping_;
         }
     }
@@ -923,7 +939,7 @@ class SegmentLoadInfo {
     void
     SetColumnGroupsForTesting(
         std::shared_ptr<milvus_storage::api::ColumnGroups> cg) {
-        column_groups_ = std::move(cg);
+        manifest_metadata_ = {std::move(cg), nullptr};
         field_id_mapping_.reset();
     }
 
@@ -1387,7 +1403,7 @@ class SegmentLoadInfo {
     // Cache for column groups metadata (used with manifest mode). Mutable so
     // GetColumnGroups() can be const — the cache is a memoization of an
     // immutable manifest path.
-    mutable std::shared_ptr<milvus_storage::api::ColumnGroups> column_groups_;
+    mutable ManifestFieldMetadata manifest_metadata_;
 
     // Immutable source-to-target column bindings resolved from the loaded
     // manifest for milvus-table external collections.

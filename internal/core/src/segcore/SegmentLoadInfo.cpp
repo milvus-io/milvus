@@ -45,8 +45,8 @@ SegmentLoadInfo::GetColumnGroups() const {
         return nullptr;
     }
     // return cached result if exists
-    if (column_groups_ != nullptr) {
-        return column_groups_;
+    if (manifest_metadata_.groups) {
+        return manifest_metadata_.groups;
     }
     auto properties =
         milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
@@ -54,9 +54,10 @@ SegmentLoadInfo::GetColumnGroups() const {
                 {.talon_stage = milvus::storage::kTalonStageManifest});
 
     auto loon_manifest = ::GetLoonManifest(manifest_path, properties);
-    column_groups_ = std::make_shared<milvus_storage::api::ColumnGroups>(
-        loon_manifest->columnGroups());
-    return column_groups_;
+    manifest_metadata_ = {std::make_shared<milvus_storage::api::ColumnGroups>(
+                              loon_manifest->columnGroups()),
+                          ReadExternalStructBindings(*loon_manifest)};
+    return manifest_metadata_.groups;
 }
 
 void
@@ -74,7 +75,7 @@ SegmentLoadInfo::BindManifestFields() {
 // Looks up a storage column in the cached manifest column groups only.
 bool
 SegmentLoadInfo::HasManifestColumn(const std::string& column_name) const {
-    auto column_groups = column_groups_;
+    auto column_groups = manifest_metadata_.groups;
     if (column_groups == nullptr) {
         return false;
     }
@@ -1155,7 +1156,7 @@ SegmentLoadInfo::GetLoadDiff() {
         } else {
             // set mock path for null check
             empty_info.info_.set_manifest_path("mocked manifest path");
-            empty_info.column_groups_ =
+            empty_info.manifest_metadata_.groups =
                 std::make_shared<milvus_storage::api::ColumnGroups>();
             empty_info.ComputeDiffColumnGroups(diff, *this);
         }
