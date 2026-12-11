@@ -522,9 +522,8 @@ func PreparedNativeLoadingResource(added, overhead SegmentResourceUsage, timesta
 	}
 	usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, addPreparedLoadBytes(added.MemoryBytes, overhead.MemoryBytes))
 	usage.DiskBytes = addPreparedLoadBytes(added.DiskBytes, overhead.DiskBytes)
-	if options.EnableInterimSegmentIndex && !options.GrowingMmapEnabled {
-		usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, scaleLoadBytes(float64(interim), options.TempSegmentIndexFactor))
-	}
+	// The native plan has already selected interim builds using its captured policy.
+	usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, scaleLoadBytes(float64(interim), options.TempSegmentIndexFactor))
 	return usage
 }
 
