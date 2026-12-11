@@ -19,13 +19,18 @@
 #include <concepts>
 #include <future>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <system_error>
+#include <vector>
 
 #include <folly/ScopeGuard.h>
+#include <folly/CancellationToken.h>
 #include "gtest/gtest.h"
+#include "common/OpContext.h"
 #include "storage/LoadOverheadController.h"
 #include "storage/ThreadPool.h"
+#include "storage/LoadSequence.h"
 #include "storage/ThreadPools.h"
 
 namespace milvus {
@@ -61,6 +66,112 @@ class ThreadPoolTest : public testing::Test {
         SetThreadPoolMaxThreadsSize(16);
     }
 };
+
+TEST_F(ThreadPoolTest, OrdersPendingLoadsBySequenceAndPreservesFifoTies) {
+    using namespace std::chrono_literals;
+    OpContext old_load;
+    OpContext new_load;
+    std::vector<int> order;
+    std::promise<void> entered;
+    std::promise<void> release;
+    auto release_future = release.get_future();
+    ThreadPool pool(0.25, "sequence_test", /*order_loads_by_sequence=*/true);
+    auto blocker = pool.Submit([&] {
+        entered.set_value();
+        release_future.wait();
+    });
+    auto release_worker = folly::makeGuard([&] { release.set_value(); });
+    ASSERT_EQ(entered.get_future().wait_for(5s), std::future_status::ready);
+
+    std::vector<std::future<void>> tasks;
+    auto submit = [&](int number, const OpContext* ctx) {
+        storage::ScopedLoadSequence sequence(ctx);
+        tasks.push_back(pool.Submit([&, number] { order.push_back(number); }));
+    };
+    submit(3, &new_load);
+    submit(1, &old_load);
+    tasks.push_back(pool.Submit([&] { order.push_back(4); }));
+    submit(2, &old_load);
+    tasks.push_back(pool.Submit([&] { order.push_back(5); }));
+
+    release_worker.dismiss();
+    release.set_value();
+    blocker.get();
+    for (auto& task : tasks) {
+        task.get();
+    }
+    EXPECT_EQ(order, (std::vector<int>{1, 2, 3, 4, 5}));
+}
+
+TEST_F(ThreadPoolTest, SequenceFollowsSubmissionsFromAnotherPool) {
+    using namespace std::chrono_literals;
+    OpContext old_load;
+    OpContext new_load;
+    std::vector<int> order;
+    std::promise<void> entered;
+    std::promise<void> release;
+    auto release_future = release.get_future();
+    ThreadPool reader(0.25, "reader_test", /*order_loads_by_sequence=*/true);
+    ThreadPool middle(0.25, "middle_test", /*order_loads_by_sequence=*/true);
+    auto blocker = reader.Submit([&] {
+        entered.set_value();
+        release_future.wait();
+    });
+    auto release_worker = folly::makeGuard([&] { release.set_value(); });
+    ASSERT_EQ(entered.get_future().wait_for(5s), std::future_status::ready);
+
+    std::future<void> newer;
+    {
+        storage::ScopedLoadSequence sequence(&new_load);
+        newer = reader.Submit([&] { order.push_back(2); });
+    }
+    std::future<std::future<void>> submit_older;
+    {
+        storage::ScopedLoadSequence sequence(&old_load);
+        submit_older = middle.Submit(
+            [&] { return reader.Submit([&] { order.push_back(1); }); });
+    }
+    ASSERT_EQ(submit_older.wait_for(5s), std::future_status::ready);
+    auto older = submit_older.get();
+
+    release_worker.dismiss();
+    release.set_value();
+    blocker.get();
+    older.get();
+    newer.get();
+    EXPECT_EQ(order, (std::vector<int>{1, 2}));
+}
+
+TEST_F(ThreadPoolTest, RejectedSequenceTaskDoesNotBlockLaterTasks) {
+    using namespace std::chrono_literals;
+    folly::CancellationSource cancellation;
+    OpContext cancelled_load(cancellation.getToken());
+    bool ran = false;
+    ThreadPool pool(0.25, "sequence_test", /*order_loads_by_sequence=*/true);
+    storage::ScopedLoadSequence sequence(&cancelled_load);
+    const ThreadPool::SubmitHook reject = [](ThreadPool::SubmitPhase phase) {
+        if (phase == ThreadPool::SubmitPhase::kBeforeEnqueue) {
+            throw std::runtime_error("inject submission failure");
+        }
+    };
+    {
+        ThreadPool::SetSubmitHookForTest(&reject);
+        auto reset_hook =
+            folly::makeGuard([] { ThreadPool::SetSubmitHookForTest(nullptr); });
+        EXPECT_THROW(pool.SubmitOrThrow([&] { ran = true; }),
+                     std::runtime_error);
+    }
+    cancellation.requestCancellation();
+    auto cancelled = pool.Submit([&] {
+        return cancelled_load.cancellation_token.isCancellationRequested();
+    });
+    auto next = pool.Submit([] { return 7; });
+    ASSERT_EQ(cancelled.wait_for(5s), std::future_status::ready);
+    EXPECT_TRUE(cancelled.get());
+    ASSERT_EQ(next.wait_for(5s), std::future_status::ready);
+    EXPECT_EQ(next.get(), 7);
+    EXPECT_FALSE(ran);
+}
 
 TEST_F(ThreadPoolTest, ResizeWithinBounds) {
     ThreadPool pool(1.0, "test_pool");
