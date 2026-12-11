@@ -49,8 +49,6 @@ struct SegmentResourceUsage {
 // without deducting old resources. resources.final_* are not part of this API.
 struct LoadDiffResourceEstimate {
     SegmentResourceUsage resources;
-    uint64_t added_memory_bytes{0};
-    uint64_t added_disk_bytes{0};
     CLoadResourceProfile profile{};
     // Local build scratch is incurred before the tiered cache owns the reader.
     uint64_t local_text_build_memory_bytes{0};

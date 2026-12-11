@@ -435,22 +435,15 @@ EstimatePreparedSegmentLoad(CSegmentLoadPlan handle,
                                                        text_index_expansion,
                                                        json_stats_expansion);
         const auto& result = profile.resources;
-        // Clamp subtraction if an index estimate reports peak < final; never
-        // reserve less than the new allocation.
-        *output = {
-            profile.added_memory_bytes,
-            profile.added_disk_bytes,
-            result.max_memory_bytes -
-                std::min(result.max_memory_bytes, profile.added_memory_bytes),
-            result.max_disk_bytes -
-                std::min(result.max_disk_bytes, profile.added_disk_bytes),
-            result.timestamp_memory_bytes,
-            result.interim_index_bytes,
-            result.mmap_field_count,
-            profile.local_text_build_memory_bytes,
-            profile.profile,
-            !plan.diff.indexes_to_load.empty() ||
-                !plan.diff.indexes_to_replace.empty()};
+        *output = {result.max_memory_bytes,
+                   result.max_disk_bytes,
+                   result.timestamp_memory_bytes,
+                   result.interim_index_bytes,
+                   result.mmap_field_count,
+                   profile.local_text_build_memory_bytes,
+                   profile.profile,
+                   !plan.diff.indexes_to_load.empty() ||
+                       !plan.diff.indexes_to_replace.empty()};
         return milvus::SuccessCStatus();
     }
     CGO_CATCH_AND_RETURN_CSTATUS

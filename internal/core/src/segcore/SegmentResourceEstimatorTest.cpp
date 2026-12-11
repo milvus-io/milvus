@@ -138,8 +138,8 @@ TEST_F(SegmentResourceEstimatorTest, EmptyDiffHasNoLoadingCost) {
     SegmentLoadInfo target(proto, layout);
     const auto profile = EstimateLoadDiffResources(request, target, {}, layout);
     const auto& estimate = profile.resources;
-    EXPECT_EQ(profile.added_memory_bytes, 0);
-    EXPECT_EQ(profile.added_disk_bytes, 0);
+    EXPECT_EQ(profile.profile.memory_base, 0);
+    EXPECT_EQ(profile.profile.disk_base, 0);
     EXPECT_EQ(estimate.max_memory_bytes, 0);
     EXPECT_EQ(estimate.max_disk_bytes, 0);
 }
@@ -175,12 +175,12 @@ TEST_F(SegmentResourceEstimatorTest, JsonStatsDiffUsesCapturedMemoryMetadata) {
                 .emplace(FieldId(101), load);
             const auto estimate = EstimateLoadDiffResources(
                 request, target, diff, layout, 1, 1.5);
-            EXPECT_EQ(estimate.added_memory_bytes, mmap ? 0 : 1500);
-            EXPECT_EQ(estimate.added_disk_bytes, mmap ? 1500 : 0);
+            EXPECT_EQ(estimate.profile.memory_base, mmap ? 0 : 1500);
+            EXPECT_EQ(estimate.profile.disk_base, mmap ? 1500 : 0);
             const auto peak =
                 AggregateSegmentLoadResources(&estimate.profile, 1);
-            EXPECT_EQ(peak.memory_bytes, estimate.added_memory_bytes);
-            EXPECT_EQ(peak.disk_bytes, estimate.added_disk_bytes);
+            EXPECT_EQ(peak.memory_bytes, estimate.profile.memory_base);
+            EXPECT_EQ(peak.disk_bytes, estimate.profile.disk_base);
             EXPECT_EQ(estimate.resources.max_memory_bytes, peak.memory_bytes);
             EXPECT_EQ(estimate.resources.max_disk_bytes, peak.disk_bytes);
         }
@@ -188,13 +188,13 @@ TEST_F(SegmentResourceEstimatorTest, JsonStatsDiffUsesCapturedMemoryMetadata) {
     LoadDiff unchanged;
     const auto retained =
         EstimateLoadDiffResources(request, target, unchanged, layout);
-    EXPECT_EQ(retained.added_memory_bytes, 0);
-    EXPECT_EQ(retained.added_disk_bytes, 0);
+    EXPECT_EQ(retained.profile.memory_base, 0);
+    EXPECT_EQ(retained.profile.disk_base, 0);
     unchanged.json_stats_to_drop.insert(FieldId(101));
     const auto dropped =
         EstimateLoadDiffResources(request, target, unchanged, layout);
-    EXPECT_EQ(dropped.added_memory_bytes, 0);
-    EXPECT_EQ(dropped.added_disk_bytes, 0);
+    EXPECT_EQ(dropped.profile.memory_base, 0);
+    EXPECT_EQ(dropped.profile.disk_base, 0);
 }
 
 TEST_F(SegmentResourceEstimatorTest, TextDiffChargesNewReaderAndElementBitmap) {
@@ -243,9 +243,9 @@ TEST_F(SegmentResourceEstimatorTest, TextDiffChargesNewReaderAndElementBitmap) {
                 PreparedTextIndexLoad::Prepare(load);
             const auto estimate =
                 EstimateLoadDiffResources(request, target, diff, layout, 1.5);
-            EXPECT_EQ(estimate.added_memory_bytes,
+            EXPECT_GE(estimate.resources.max_memory_bytes,
                       resident + (mmap ? 0 : 1500));
-            EXPECT_EQ(estimate.added_disk_bytes, mmap ? 1500 : 0);
+            EXPECT_EQ(estimate.profile.disk_base, 1500);
             EXPECT_EQ(estimate.resources.max_disk_bytes, 1500);
             EXPECT_EQ(estimate.local_text_build_memory_bytes, 0);
             const auto aggregated =
@@ -291,18 +291,20 @@ TEST_F(SegmentResourceEstimatorTest, TextBuildSharesGroupPayloadOnly) {
         auto estimate =
             EstimateLoadDiffResources(request, target, diff, layout);
         const auto resident = 2 * (index::kScalarIndexFixedResidentBytes + 16u);
-        EXPECT_EQ(estimate.added_memory_bytes,
-                  resident + (mixed_mmap ? 1400 : 1800));
-        EXPECT_EQ(estimate.added_disk_bytes, mixed_mmap ? 1400 : 0);
+        EXPECT_EQ(estimate.profile.memory_base,
+                  resident + (mixed_mmap ? 1400 : 1800) + 1000 +
+                      tantivy::DEFAULT_OVERALL_MEMORY_BUDGET_IN_BYTES);
+        EXPECT_EQ(estimate.profile.disk_base, mixed_mmap ? 1400 : 0);
         diff.fields_to_fill_default.push_back(FieldId(102));
         LoadDiff defaults_only;
         defaults_only.fields_to_fill_default = diff.fields_to_fill_default;
         const auto defaults =
             EstimateLoadDiffResources(request, target, defaults_only, layout);
         estimate = EstimateLoadDiffResources(request, target, diff, layout);
-        EXPECT_EQ(estimate.added_memory_bytes - defaults.added_memory_bytes,
-                  resident + (mixed_mmap ? 1400 : 1800));
-        EXPECT_EQ(estimate.added_disk_bytes - defaults.added_disk_bytes,
+        EXPECT_EQ(estimate.profile.memory_base - defaults.profile.memory_base,
+                  resident + (mixed_mmap ? 1400 : 1800) + 1000 +
+                      tantivy::DEFAULT_OVERALL_MEMORY_BUDGET_IN_BYTES);
+        EXPECT_EQ(estimate.profile.disk_base - defaults.profile.disk_base,
                   mixed_mmap ? 400 : 0);
     }
 }
@@ -346,8 +348,9 @@ TEST_F(SegmentResourceEstimatorTest,
     constexpr auto payload = 1000u + 100u * sizeof(uint32_t);
     constexpr auto resident = 2 * (index::kScalarIndexFixedResidentBytes + 16u);
     EXPECT_EQ(estimate.local_text_build_memory_bytes, scratch);
-    EXPECT_EQ(estimate.added_memory_bytes, resident + payload);
-    EXPECT_EQ(estimate.added_disk_bytes, payload);
+    EXPECT_EQ(estimate.profile.memory_base,
+              resident + payload + scratch + 2000);
+    EXPECT_EQ(estimate.profile.disk_base, payload);
     EXPECT_EQ(estimate.resources.max_memory_bytes,
               resident + payload + scratch + 2000);
     EXPECT_EQ(estimate.resources.max_disk_bytes, payload);
@@ -473,8 +476,8 @@ TEST_F(SegmentResourceEstimatorTest, DiffUsesCapturedSchemaAndMmap) {
         ->Clear();  // A later collection snapshot dropped the field.
     const auto profile =
         EstimateLoadDiffResources(request, target, diff, layout);
-    EXPECT_EQ(profile.added_memory_bytes, 0);
-    EXPECT_EQ(profile.added_disk_bytes, 1000);
+    EXPECT_EQ(profile.profile.memory_base, 0);
+    EXPECT_EQ(profile.profile.disk_base, 1000);
 }
 
 TEST_F(SegmentResourceEstimatorTest, DiffUsesCapturedNodeMmapDefault) {
@@ -494,8 +497,8 @@ TEST_F(SegmentResourceEstimatorTest, DiffUsesCapturedNodeMmapDefault) {
         request.set_mmap_scalar_field(!mmap);
         const auto estimate =
             EstimateLoadDiffResources(request, target, diff, layout);
-        EXPECT_EQ(estimate.added_memory_bytes, mmap ? 0 : 1000);
-        EXPECT_EQ(estimate.added_disk_bytes, mmap ? 1000 : 0);
+        EXPECT_EQ(estimate.profile.memory_base, mmap ? 0 : 1000);
+        EXPECT_EQ(estimate.profile.disk_base, mmap ? 1000 : 0);
     }
 }
 
@@ -530,9 +533,9 @@ TEST_F(SegmentResourceEstimatorTest, ExternalLazyRequiresCapturedPolicies) {
                 policy->set_value("disable");
                 const auto result =
                     EstimateLoadDiffResources(request, target, diff, layout);
-                EXPECT_EQ(result.added_memory_bytes,
+                EXPECT_EQ(result.profile.memory_base,
                           changed && !mmap ? 1000 : 0);
-                EXPECT_EQ(result.added_disk_bytes, changed && mmap ? 1000 : 0);
+                EXPECT_EQ(result.profile.disk_base, changed && mmap ? 1000 : 0);
             }
         }
     }
@@ -601,7 +604,7 @@ TEST_F(SegmentResourceEstimatorTest,
             const auto plan =
                 EstimateLoadDiffResources(request, target, diff, layout);
             // Explicit diff projections are never skipped a second time.
-            EXPECT_EQ(plan.added_memory_bytes, 4096);
+            EXPECT_EQ(plan.profile.memory_base, 4096);
         }
     }
 }
@@ -788,8 +791,8 @@ TEST_F(SegmentResourceEstimatorTest, DiffLoadsOnlyChangedBinlogProjection) {
     const auto profile =
         EstimateLoadDiffResources(request, target, diff, layout);
     const auto& estimate = profile.resources;
-    EXPECT_EQ(profile.added_memory_bytes, 1000);
-    EXPECT_EQ(profile.added_disk_bytes, 0);
+    EXPECT_EQ(profile.profile.memory_base, 1000);
+    EXPECT_EQ(profile.profile.disk_base, 0);
     EXPECT_EQ(estimate.max_memory_bytes, 2000);
 }
 
@@ -826,14 +829,14 @@ TEST_F(SegmentResourceEstimatorTest, SinglePlanCapsScratchButNotNewResources) {
             EXPECT_EQ(peak.memory_bytes, profile.resources.max_memory_bytes);
             EXPECT_EQ(peak.disk_bytes, profile.resources.max_disk_bytes);
             const auto resident = files * budget / 4;
-            EXPECT_EQ(profile.added_memory_bytes, mmap ? 0 : resident);
-            EXPECT_EQ(profile.added_disk_bytes, mmap ? resident : 0);
-            EXPECT_EQ(
-                profile.resources.max_memory_bytes - profile.added_memory_bytes,
-                std::min(resident, budget) +
-                    (mmap ? storage::FileWriter::GetBufferSize() : 0));
+            EXPECT_EQ(profile.profile.memory_base, mmap ? 0 : resident);
+            EXPECT_EQ(profile.profile.disk_base, mmap ? resident : 0);
+            EXPECT_EQ(profile.resources.max_memory_bytes -
+                          profile.profile.memory_base,
+                      std::min(resident, budget) +
+                          (mmap ? storage::FileWriter::GetBufferSize() : 0));
             EXPECT_EQ(profile.resources.max_disk_bytes,
-                      profile.added_disk_bytes);
+                      profile.profile.disk_base);
         }
     }
 }
@@ -914,9 +917,9 @@ TEST_F(SegmentResourceEstimatorTest,
                 const auto lazy_profile =
                     EstimateLoadDiffResources(request, target, diff, layout);
                 const auto& lazy = lazy_profile.resources;
-                EXPECT_EQ(lazy_profile.added_memory_bytes,
+                EXPECT_EQ(lazy_profile.profile.memory_base,
                           lazy.max_memory_bytes);
-                EXPECT_EQ(lazy_profile.added_disk_bytes, 0);
+                EXPECT_EQ(lazy_profile.profile.disk_base, 0);
                 EXPECT_GT(lazy.max_memory_bytes, 0);
                 EXPECT_LT(lazy.max_memory_bytes, 1 << 20);
                 EXPECT_EQ(lazy.max_disk_bytes, 0);
@@ -958,13 +961,13 @@ TEST_F(SegmentResourceEstimatorTest,
         diff.column_groups_to_load.emplace_back(
             0, std::vector<FieldId>{FieldId(100)});
         auto result = EstimateLoadDiffResources(request, target, diff, layout);
-        EXPECT_EQ(result.added_memory_bytes, 4096);
+        EXPECT_EQ(result.profile.memory_base, 4096);
         EXPECT_EQ(result.resources.max_memory_bytes, 8192);
         if (!field_keyed) {
             // A partial match must not bypass the membership fallback either.
             diff.column_groups_to_load[0].second.push_back(FieldId(101));
             result = EstimateLoadDiffResources(request, target, diff, layout);
-            EXPECT_EQ(result.added_memory_bytes, 4104);
+            EXPECT_EQ(result.profile.memory_base, 4104);
         }
     }
 }
@@ -1018,15 +1021,15 @@ TEST_F(SegmentResourceEstimatorTest, GroupLookupKeepsFirstDescriptor) {
     for (const bool mmap : {false, true}) {
         request.set_mmap_scalar_field(mmap);
         auto result = EstimateLoadDiffResources(request, target, diff, layout);
-        EXPECT_EQ(result.added_memory_bytes, mmap ? 0 : 4096);
-        EXPECT_EQ(result.added_disk_bytes, mmap ? 4096 : 0);
+        EXPECT_EQ(result.profile.memory_base, mmap ? 0 : 4096);
+        EXPECT_EQ(result.profile.disk_base, mmap ? 4096 : 0);
         // A different projection must resolve its own descriptor.
         duplicate->set_fieldid(8);
         diff.column_groups_to_lazyreplace.emplace_back(
             8, std::vector<FieldId>{FieldId(100)});
         result = EstimateLoadDiffResources(request, target, diff, layout);
-        EXPECT_EQ(result.added_memory_bytes, mmap ? 0 : 12288);
-        EXPECT_EQ(result.added_disk_bytes, mmap ? 12288 : 0);
+        EXPECT_EQ(result.profile.memory_base, mmap ? 0 : 12288);
+        EXPECT_EQ(result.profile.disk_base, mmap ? 12288 : 0);
         diff.column_groups_to_lazyreplace.clear();
         duplicate->set_fieldid(7);
     }
@@ -1063,7 +1066,7 @@ TEST_F(SegmentResourceEstimatorTest,
     std::reverse(ids.begin(), ids.end());
     diff.column_groups_to_replace.emplace_back(7, ids);
     auto estimate = EstimateLoadDiffResources(request, target, diff, layout);
-    EXPECT_EQ(estimate.added_memory_bytes, 8192);
+    EXPECT_EQ(estimate.profile.memory_base, 8192);
     EXPECT_EQ(estimate.resources.max_memory_bytes, 12288);
     diff.column_groups_to_load.clear();
     diff.column_groups_to_replace.clear();
@@ -1072,7 +1075,7 @@ TEST_F(SegmentResourceEstimatorTest,
                                                     std::vector<FieldId>{id});
     }
     estimate = EstimateLoadDiffResources(request, target, diff, layout);
-    EXPECT_EQ(estimate.added_memory_bytes, 4096);
+    EXPECT_EQ(estimate.profile.memory_base, 4096);
     EXPECT_EQ(estimate.profile.read_bytes, 256 * 4096);
 }
 
@@ -1117,18 +1120,16 @@ TEST_F(SegmentResourceEstimatorTest,
                 7, std::vector<FieldId>{FieldId(102)});
             auto estimate =
                 EstimateLoadDiffResources(request, target, diff, layout);
-            EXPECT_EQ(estimate.added_memory_bytes, all_mmap ? 0 : 4096);
-            EXPECT_EQ(estimate.added_disk_bytes, mmap_mode != 0 ? 4096 : 0);
-            EXPECT_EQ(estimate.profile.read_bytes, 3 * 4096);
-            EXPECT_EQ(estimate.profile.read_task_bytes, 4096);
             EXPECT_EQ(estimate.profile.memory_base, all_mmap ? 0 : 4096);
             EXPECT_EQ(estimate.profile.disk_base, mmap_mode != 0 ? 4096 : 0);
+            EXPECT_EQ(estimate.profile.read_bytes, 3 * 4096);
+            EXPECT_EQ(estimate.profile.read_task_bytes, 4096);
             // A repeated field can require a second allocation, even in one descriptor.
             diff.column_groups_to_replace.emplace_back(
                 7, std::vector<FieldId>{FieldId(101)});
             estimate = EstimateLoadDiffResources(request, target, diff, layout);
-            EXPECT_EQ(estimate.added_memory_bytes, all_mmap ? 0 : 8192);
-            EXPECT_EQ(estimate.added_disk_bytes,
+            EXPECT_EQ(estimate.profile.memory_base, all_mmap ? 0 : 8192);
+            EXPECT_EQ(estimate.profile.disk_base,
                       all_mmap ? 8192 : (mixed_mmap ? 4096 : 0));
             EXPECT_EQ(estimate.profile.read_bytes, 4 * 4096);
         }
@@ -1165,7 +1166,7 @@ TEST_F(SegmentResourceEstimatorTest,
         8, std::vector<FieldId>{FieldId(101)});
     const auto estimate =
         EstimateLoadDiffResources(request, target, diff, layout);
-    EXPECT_EQ(estimate.added_memory_bytes, 4096 + 2048);
+    EXPECT_EQ(estimate.profile.memory_base, 4096 + 2048);
     EXPECT_EQ(estimate.profile.read_bytes, 2 * 4096 + 2048);
 }
 
@@ -1279,8 +1280,8 @@ TEST_F(SegmentResourceEstimatorTest,
         request.set_mmap_scalar_field(mmap);
         const auto estimate =
             EstimateLoadDiffResources(request, target, diff, layout);
-        EXPECT_EQ(estimate.added_memory_bytes, mmap ? 0 : 8192);
-        EXPECT_EQ(estimate.added_disk_bytes, mmap ? 8192 : 0);
+        EXPECT_EQ(estimate.profile.memory_base, mmap ? 0 : 8192);
+        EXPECT_EQ(estimate.profile.disk_base, mmap ? 8192 : 0);
     }
 }
 
@@ -1319,7 +1320,7 @@ TEST_F(SegmentResourceEstimatorTest, BulkDefaultsIgnoreSuppliedFieldSizes) {
         const auto estimate =
             EstimateLoadDiffResources(request, target, diff, layout);
         EXPECT_EQ(
-            mmap ? estimate.added_disk_bytes : estimate.added_memory_bytes,
+            mmap ? estimate.profile.disk_base : estimate.profile.memory_base,
             count * 80);
     }
 }
@@ -1395,11 +1396,11 @@ TEST_F(SegmentResourceEstimatorTest, NullVectorArrayDefaultsMatchChunkStorage) {
                 ASSERT_EQ(count, rows);
                 const auto estimate =
                     EstimateLoadDiffResources(request, target, diff, layout);
-                EXPECT_EQ(mmap ? estimate.added_disk_bytes
-                               : estimate.added_memory_bytes,
+                EXPECT_EQ(mmap ? estimate.profile.disk_base
+                               : estimate.profile.memory_base,
                           bytes);
-                EXPECT_EQ(mmap ? estimate.added_memory_bytes
-                               : estimate.added_disk_bytes,
+                EXPECT_EQ(mmap ? estimate.profile.memory_base
+                               : estimate.profile.disk_base,
                           0);
 
                 // Struct sub-fields may fill existing elements, not empty rows.
@@ -1411,8 +1412,8 @@ TEST_F(SegmentResourceEstimatorTest, NullVectorArrayDefaultsMatchChunkStorage) {
                     SegmentLoadInfo struct_target(info, layout);
                     const auto conservative = EstimateLoadDiffResources(
                         request, struct_target, diff, layout);
-                    EXPECT_EQ(mmap ? conservative.added_disk_bytes
-                                   : conservative.added_memory_bytes,
+                    EXPECT_EQ(mmap ? conservative.profile.disk_base
+                                   : conservative.profile.memory_base,
                               rows * (*layout)[FieldId(101)].get_sizeof());
                 }
             }

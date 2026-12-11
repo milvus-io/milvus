@@ -32,8 +32,7 @@ Preparation and estimation form one logical operation. The Go wrapper may implem
 ## Resource Semantics
 
 - `loading`: The additional peak resources that executing the plan may require beyond resources already present, including new resources and temporary buffers. When replacing an index, its old resources cannot be deducted before they are released.
-- `NativeAdded`: New native resources retained by this execution, including replacement allocations and deferred-column metadata. Old resources are not subtracted, and untouched projections contribute nothing. This excludes timestamp/interim allowances and Go ancillary estimates.
-- `NativeOverhead`: The native temporary peak above those new allocations. Private allocations remain additive; worker-owned scratch uses the existing byte/slot/worker limits. The sum of these two values is the native loading reservation, before Go policy.
+- Native estimation returns the execution peak directly, excluding timestamp/interim allowances and Go ancillary estimates. It includes replacement allocations and deferred-column metadata without subtracting old resources. Private allocations remain additive; worker-owned scratch uses the existing byte/slot/worker limits. `NativeLoading` applies Go admission policy to that peak.
 - Plans do not calculate the whole target segment's final footprint. Callers that need that estimate use the separate stateless estimation API.
 - These values are estimates derived from current metadata and runtime configuration, not measured RSS. They do not guarantee coverage of unknown allocations inside plugins.
 - Go may apply an admission ratio using existing policy; this phase adds no configuration. A ratio below 1 represents overcommit and cannot be described as a hard upper bound.
