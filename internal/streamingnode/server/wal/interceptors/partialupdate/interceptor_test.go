@@ -1215,8 +1215,9 @@ func newCASInsertMessage(
 			SchemaVersion: &schemaVersion,
 		}).
 		WithBody(&msgpb.InsertRequest{FieldsData: fields})
-	require.NoError(t, builder.AddPartialUpdateCAS(meta))
-	return builder.MustBuildMutable()
+	encoded, err := message.EncodeProto(meta)
+	require.NoError(t, err)
+	return withRawPartialUpdateCAS(builder.MustBuildMutable(), encoded)
 }
 
 type partialUpdateSchemaManagerTarget struct {

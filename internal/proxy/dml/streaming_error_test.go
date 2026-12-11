@@ -27,6 +27,7 @@ func TestStreamingMutationErrorProjection(t *testing.T) {
 	missing := errors.Wrap(status.NewTransactionNotFound(42), "append")
 	cas := status.NewPartialUpdateRetryable("conflict")
 	schema := status.NewSchemaVersionMismatch("schema changed")
+	unknown := status.MarkAppendOutcomeUnknown(io.ErrUnexpectedEOF)
 	for _, tc := range []struct {
 		name string
 		errs []error
@@ -34,6 +35,10 @@ func TestStreamingMutationErrorProjection(t *testing.T) {
 	}{
 		{"success", []error{nil, nil}, nil},
 		{"missing", []error{missing}, merr.ErrServiceWriteOutcomeUnknown},
+		{"autocommit unknown", []error{unknown}, merr.ErrServiceWriteOutcomeUnknown},
+		{"cas then autocommit unknown", []error{cas, unknown}, merr.ErrServiceWriteOutcomeUnknown},
+		{"schema then autocommit unknown", []error{schema, unknown}, merr.ErrServiceWriteOutcomeUnknown},
+		{"autocommit unknown then cas", []error{unknown, cas}, merr.ErrServiceWriteOutcomeUnknown},
 		{"cas then missing", []error{cas, missing}, merr.ErrServiceWriteOutcomeUnknown},
 		{"schema then missing", []error{schema, missing}, merr.ErrServiceWriteOutcomeUnknown},
 		{"missing then schema", []error{missing, schema}, merr.ErrServiceWriteOutcomeUnknown},
@@ -84,68 +89,73 @@ func assertWriteOutcomeUnknownStatus(t *testing.T, st *commonpb.Status) {
 }
 
 func TestMutationTasksReportWriteOutcomeUnknown(t *testing.T) {
-	for _, operation := range []string{"insert", "delete", "upsert", "partial replace", "partial relative"} {
-		t.Run(operation, func(t *testing.T) {
-			// Supply an error after the same serialization used by the server.
-			wire, err := proto.Marshal(status.NewTransactionNotFound(42).AsPBError())
-			require.NoError(t, err)
-			var decoded streamingpb.StreamingError
-			require.NoError(t, proto.Unmarshal(wire, &decoded))
-			fakeWAL := newPartialUpdateCASTestWAL(t, 1)
-			var failedVChannel string
-			fakeWAL.appendHook = func(_ context.Context, msgs ...message.MutableMessage) streaming.AppendResponses {
-				require.NotEmpty(t, msgs)
-				failedVChannel = msgs[len(msgs)-1].VChannel()
-				resp := streaming.AppendResponses{}
-				for _, msg := range msgs {
-					var err error = status.NewPartialUpdateRetryable("another shard rejected CAS")
-					if msg.VChannel() == failedVChannel {
-						err = status.New(decoded.Code, decoded.Cause)
+	for _, autocommit := range []bool{false, true} {
+		for _, operation := range []string{"insert", "delete", "upsert", "partial replace", "partial relative"} {
+			t.Run(fmt.Sprintf("%s/autocommit=%t", operation, autocommit), func(t *testing.T) {
+				// Supply an error after the same serialization used by the server.
+				wire, err := proto.Marshal(status.NewTransactionNotFound(42).AsPBError())
+				require.NoError(t, err)
+				var decoded streamingpb.StreamingError
+				require.NoError(t, proto.Unmarshal(wire, &decoded))
+				fakeWAL := newPartialUpdateCASTestWAL(t, 1)
+				var failedVChannel string
+				fakeWAL.appendHook = func(_ context.Context, msgs ...message.MutableMessage) streaming.AppendResponses {
+					require.NotEmpty(t, msgs)
+					failedVChannel = msgs[len(msgs)-1].VChannel()
+					resp := streaming.AppendResponses{}
+					for _, msg := range msgs {
+						var err error = status.NewPartialUpdateRetryable("another shard rejected CAS")
+						if msg.VChannel() == failedVChannel {
+							err = status.New(decoded.Code, decoded.Cause)
+							if autocommit {
+								err = status.MarkAppendOutcomeUnknown(io.ErrUnexpectedEOF)
+							}
+						}
+						resp.Responses = append(resp.Responses, streaming.AppendResponse{Error: err})
 					}
-					resp.Responses = append(resp.Responses, streaming.AppendResponse{Error: err})
+					return resp
 				}
-				return resp
-			}
-			oldWAL := streaming.WAL()
-			streaming.SetWALForTest(fakeWAL)
-			t.Cleanup(func() { streaming.SetWALForTest(oldWAL) })
+				oldWAL := streaming.WAL()
+				streaming.SetWALForTest(fakeWAL)
+				t.Cleanup(func() { streaming.SetWALForTest(oldWAL) })
 
-			var st *commonpb.Status
-			switch operation {
-			case "insert":
-				patch := mockey.Mock(repackInsertMessages).Return(newStreamingErrorTestMessages("insert-v1", "insert-v2"), nil).Build()
-				defer patch.UnPatch()
-				task := &InsertTask{
-					ctx: context.Background(), vChannels: []string{"test-vchannel"},
-					insertMsg: &msgstream.InsertMsg{InsertRequest: &msgpb.InsertRequest{Base: &commonpb.MsgBase{}}},
-					result:    &milvuspb.MutationResult{}, schema: &schemapb.CollectionSchema{},
+				var st *commonpb.Status
+				switch operation {
+				case "insert":
+					patch := mockey.Mock(repackInsertMessages).Return(newStreamingErrorTestMessages("insert-v1", "insert-v2"), nil).Build()
+					defer patch.UnPatch()
+					task := &InsertTask{
+						ctx: context.Background(), vChannels: []string{"test-vchannel"},
+						insertMsg: &msgstream.InsertMsg{InsertRequest: &msgpb.InsertRequest{Base: &commonpb.MsgBase{}}},
+						result:    &milvuspb.MutationResult{}, schema: &schemapb.CollectionSchema{},
+					}
+					require.NoError(t, task.Execute(context.Background()))
+					st = task.result.Status
+				case "delete":
+					patch := mockey.Mock(repackDeleteMessages).Return([]*msgstream.DeleteMsg{{DeleteRequest: &msgpb.DeleteRequest{CollectionID: 1, NumRows: 1, ShardName: "delete-v1"}}}, int64(1), nil).Build()
+					defer patch.UnPatch()
+					task := &DeleteTask{req: &milvuspb.DeleteRequest{Expr: "id in [1]"}, vChannels: []string{"delete-v1"}}
+					st = merr.Status(task.Execute(context.Background()))
+				default:
+					partial := operation != "upsert"
+					task, msgs, _ := partialUpdateCASTestTask(t, partial, []int64{10}, []int64{10}, []int64{10})
+					if partial {
+						preparePartialUpdateCASTestGroups(t, task)
+						msgs, _ = buildPartialUpdateCASTestMessages(t, task.collectionID, partialUpdateCASTestVChannels,
+							[]int64{10}, []int64{10}, task.partialUpdateCASGroups)
+					}
+					if operation == "partial replace" {
+						task.req.FieldOps[0].Op = schemapb.FieldPartialUpdateOp_REPLACE
+					}
+					insertPatch := mockey.Mock((*UpsertTask).packUpsertMessages).Return(msgs, nil).Build()
+					defer insertPatch.UnPatch()
+					st = merr.Status(task.Execute(context.Background()))
 				}
-				require.NoError(t, task.Execute(context.Background()))
-				st = task.result.Status
-			case "delete":
-				patch := mockey.Mock(repackDeleteMessages).Return([]*msgstream.DeleteMsg{{DeleteRequest: &msgpb.DeleteRequest{CollectionID: 1, NumRows: 1, ShardName: "delete-v1"}}}, int64(1), nil).Build()
-				defer patch.UnPatch()
-				task := &DeleteTask{req: &milvuspb.DeleteRequest{Expr: "id in [1]"}, vChannels: []string{"delete-v1"}}
-				st = merr.Status(task.Execute(context.Background()))
-			default:
-				partial := operation != "upsert"
-				task, msgs, _ := partialUpdateCASTestTask(t, partial, []int64{10}, []int64{10}, []int64{10})
-				if partial {
-					preparePartialUpdateCASTestGroups(t, task)
-					msgs, _ = buildPartialUpdateCASTestMessages(t, task.collectionID, partialUpdateCASTestVChannels,
-						[]int64{10}, []int64{10}, task.partialUpdateCASGroups)
-				}
-				if operation == "partial replace" {
-					task.req.FieldOps[0].Op = schemapb.FieldPartialUpdateOp_REPLACE
-				}
-				insertPatch := mockey.Mock((*UpsertTask).packUpsertMessages).Return(msgs, nil).Build()
-				defer insertPatch.UnPatch()
-				st = merr.Status(task.Execute(context.Background()))
-			}
-			assertWriteOutcomeUnknownStatus(t, st)
-			require.Contains(t, st.GetReason(), "vchannel="+failedVChannel)
-			require.Equal(t, 1, fakeWAL.appendCalls, "unknown outcomes must not replay the write")
-		})
+				assertWriteOutcomeUnknownStatus(t, st)
+				require.Contains(t, st.GetReason(), "vchannel="+failedVChannel)
+				require.Equal(t, 1, fakeWAL.appendCalls, "unknown outcomes must not replay the write")
+			})
+		}
 	}
 }
 

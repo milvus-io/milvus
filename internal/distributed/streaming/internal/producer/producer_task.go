@@ -134,12 +134,7 @@ func (g *ProduceGuard) commit(ctx context.Context) (*types.AppendResult, error) 
 	if len(g.msgs) == 1 {
 		// No idempotency key is applied here: a single message already carries its
 		// own key from the layer that built it (the proxy, for inserts).
-		msg := g.msgs[0]
-		// Only a local CAS message without transaction context needs wrapping.
-		// Replication already carries the source transaction and must preserve it.
-		if !message.HasPartialUpdateCAS(msg) || msg.TxnContext() != nil || msg.ReplicateHeader() != nil {
-			return g.produceAutocommit(ctx, msg)
-		}
+		return g.produceAutocommit(ctx, g.msgs[0])
 	}
 	// produce with transaction.
 	return g.produceTxn(ctx, g.msgs...)

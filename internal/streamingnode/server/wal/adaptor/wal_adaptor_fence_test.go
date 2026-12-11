@@ -335,3 +335,111 @@ func waitFenceTestError(t *testing.T, ch <-chan error) error {
 		return nil
 	}
 }
+
+type unreadyTestInterceptor struct {
+	readyCh chan struct{}
+}
+
+func (i *unreadyTestInterceptor) Ready() <-chan struct{} { return i.readyCh }
+
+func (i *unreadyTestInterceptor) DoAppend(
+	ctx context.Context,
+	msg message.MutableMessage,
+	append interceptors.Append,
+) (message.MessageID, error) {
+	return append(ctx, msg)
+}
+
+func (i *unreadyTestInterceptor) Close() {}
+
+func TestWALAdaptorMarksPreDoAppendFailures(t *testing.T) {
+	msg := message.CreateTestEmptyInsertMesage(1, nil)
+
+	t.Run("shutdown before DoAppend", func(t *testing.T) {
+		walImpls := newFirstTimeTickWALImpls(func(ctx context.Context, _ message.MutableMessage) (message.MessageID, error) {
+			t.Fatal("unexpected physical append")
+			return nil, nil
+		})
+		w := newFenceTestWAL(t, walImpls)
+		w.lifetime.SetState(typeutil.LifetimeStateStopped)
+		_, err := w.Append(context.Background(), msg)
+		require.True(t, status.IsAppendNotSubmitted(err))
+		require.True(t, status.AsStreamingError(err).IsOnShutdown())
+	})
+
+	t.Run("write admission sealed before DoAppend", func(t *testing.T) {
+		walImpls := newFirstTimeTickWALImpls(func(ctx context.Context, _ message.MutableMessage) (message.MessageID, error) {
+			t.Fatal("unexpected physical append")
+			return nil, nil
+		})
+		w := newFenceTestWAL(t, walImpls)
+		require.NoError(t, w.writeAdmission.DrainWithGrace(context.Background(), time.Second, func() {}))
+		_, err := w.Append(context.Background(), msg)
+		require.True(t, status.IsAppendNotSubmitted(err))
+		require.True(t, status.AsStreamingError(err).IsFenced())
+	})
+
+	t.Run("fenced before DoAppend", func(t *testing.T) {
+		walImpls := newFirstTimeTickWALImpls(func(ctx context.Context, _ message.MutableMessage) (message.MessageID, error) {
+			t.Fatal("unexpected physical append")
+			return nil, nil
+		})
+		w := newFenceTestWAL(t, walImpls)
+		w.isFenced.Store(true)
+		_, err := w.Append(context.Background(), msg)
+		require.True(t, status.IsAppendNotSubmitted(err))
+		require.True(t, status.AsStreamingError(err).IsFenced())
+	})
+
+	t.Run("canceled while waiting for interceptor ready", func(t *testing.T) {
+		walImpls := newFirstTimeTickWALImpls(func(ctx context.Context, _ message.MutableMessage) (message.MessageID, error) {
+			t.Fatal("unexpected physical append")
+			return nil, nil
+		})
+		unready := &unreadyTestInterceptor{readyCh: make(chan struct{})}
+		w := newFenceTestWAL(t, walImpls, unready)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err := w.Append(ctx, msg)
+		require.True(t, status.IsAppendNotSubmitted(err))
+		require.ErrorIs(t, err, context.Canceled)
+	})
+
+	t.Run("already canceled with ready interceptor", func(t *testing.T) {
+		walImpls := newFirstTimeTickWALImpls(func(ctx context.Context, _ message.MutableMessage) (message.MessageID, error) {
+			t.Fatal("unexpected physical append")
+			return nil, nil
+		})
+		w := newFenceTestWAL(t, walImpls)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		for range 64 {
+			_, err := w.Append(ctx, msg)
+			require.True(t, status.IsAppendNotSubmitted(err))
+			require.ErrorIs(t, err, context.Canceled)
+		}
+	})
+
+	t.Run("wal shutdown while waiting for interceptor ready", func(t *testing.T) {
+		walImpls := newFirstTimeTickWALImpls(func(ctx context.Context, _ message.MutableMessage) (message.MessageID, error) {
+			t.Fatal("unexpected physical append")
+			return nil, nil
+		})
+		unready := &unreadyTestInterceptor{readyCh: make(chan struct{})}
+		w := newFenceTestWAL(t, walImpls, unready)
+		w.availableCancel()
+		_, err := w.Append(context.Background(), msg)
+		require.True(t, status.IsAppendNotSubmitted(err))
+		require.True(t, status.AsStreamingError(err).IsOnShutdown())
+	})
+
+	t.Run("fenced during DoAppend stays ambiguous", func(t *testing.T) {
+		walImpls := newFirstTimeTickWALImpls(func(ctx context.Context, _ message.MutableMessage) (message.MessageID, error) {
+			return nil, walimpls.ErrFenced
+		})
+		w := newFenceTestWAL(t, walImpls)
+		_, err := w.Append(context.Background(), msg)
+		require.False(t, status.IsAppendNotSubmitted(err))
+		require.True(t, status.AsStreamingError(err).IsFenced())
+	})
+}

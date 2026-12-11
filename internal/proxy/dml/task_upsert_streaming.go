@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/cockroachdb/errors"
 	"go.opentelemetry.io/otel"
 	"google.golang.org/protobuf/proto"
 
@@ -112,7 +113,7 @@ func (ut *UpsertTask) executePartialUpdateWithCASRetry(ctx context.Context, ez *
 // Only streaming admission failures are rebuild signals. A public merr projection
 // owns the final decision, even when its diagnostic cause contains a CAS error.
 func isPartialUpdateCASRetry(err error) bool {
-	return err != nil && !merr.IsMilvusError(err) && status.AsStreamingError(err).IsPartialUpdateRetryableCAS()
+	return err != nil && !status.IsAppendOutcomeUnknown(err) && !merr.IsMilvusError(err) && status.AsStreamingError(err).IsPartialUpdateRetryableCAS()
 }
 
 func projectPartialUpdateCASError(err error, allowConflictRetry bool) error {
@@ -198,6 +199,13 @@ func (ut *UpsertTask) appendUpsertAttempt(ctx context.Context, ez *message.Ciphe
 	}
 	appendErr := unwrapStreamingMutationError(resp, messages)
 	if appendErr != nil {
+		if errors.Is(appendErr, merr.ErrServiceWriteOutcomeUnknown) {
+			for i, r := range resp.Responses {
+				if r.Error != nil && (status.IsAppendOutcomeUnknown(r.Error) || status.AsStreamingError(r.Error).IsTxnNotFound()) {
+					logger.Warn(ctx, "append messages to wal outcome unknown", mlog.FieldVChannel(messages[i].VChannel()), mlog.Err(r.Error))
+				}
+			}
+		}
 		logger.Warn(ctx, "append messages to wal failed", mlog.Err(appendErr))
 		if status.AsStreamingError(appendErr).IsSchemaVersionMismatch() {
 			return merr.ErrCollectionSchemaMismatch

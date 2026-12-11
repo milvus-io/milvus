@@ -197,6 +197,11 @@ its source-checkpoint deduplication.
 
 ### Definite pre-commit outcome retention
 
+Single local CAS Upsert messages use autocommit and have no transaction outcome
+record. An ambiguous append response stops producer resend and maps to
+`ErrServiceWriteOutcomeUnknown`; only definite admission rejections retain their
+retry behavior. See [CAS autocommit Upsert](../../../design-docs/design_docs/wal/partial_update_autocommit.md).
+
 Expiration immediately rejects new requests, but already admitted bodies retain
 their session, cleanup references and LCMID pin until they finish. Their delayed
 keepalive cannot revive an expired transaction. Once no body is in flight,
@@ -227,7 +232,7 @@ absent after recovery, the server still returns NotFound. This bounded improveme
 does not authorize the producer to reinterpret NotFound or a transport failure as
 expiration.
 
-Transport failures only retry the same message; the producer never infers a
+For transactional messages, transport failures only retry the same message; the producer never infers a
 transaction outcome from a connection error. The server returns TransactionExpired
 only for a definite pre-commit expiration or rejection, allowing the existing
 whole-transaction retry, including CAS retry restrictions. A missing session
@@ -240,7 +245,7 @@ result in duplicate data. The error includes the VChannel of the corresponding
 failed append response, using the original message order preserved by AppendMessages.
 An unknown outcome takes precedence over another shard's rejection, including a
 CAS conflict; it cannot authorize whole-request replay. Plain UNRECOVERABLE,
-transport errors and explicit expiration are not reclassified based on text or
+transactional transport errors and explicit expiration are not reclassified based on text or
 connection history. This applies to missing body/rollback
 sessions as well; Begin admission is unchanged. An admitted or committed session
 returns InvalidTransactionState even after its lease elapses. Missing history does
