@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"runtime"
+	"sync"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -32,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus/internal/querynodev2/pkoracle"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/grpcclient"
 	"github.com/milvus-io/milvus/pkg/v2/common"
 	"github.com/milvus-io/milvus/pkg/v2/log"
 	"github.com/milvus-io/milvus/pkg/v2/metrics"
@@ -187,8 +189,26 @@ func (sd *shardDelegator) getLevel0Deltalogs(partitionID int64) []*datapb.FieldB
 	return deltalogs
 }
 
+// failedSealedDeletes collects worker results until all delete RPCs have finished.
+type failedSealedDeletes struct {
+	mu     sync.Mutex
+	byNode map[int64][]int64
+}
+
+func (f *failedSealedDeletes) add(nodeID int64, segmentIDs []int64) {
+	if len(segmentIDs) == 0 {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.byNode == nil {
+		f.byNode = make(map[int64][]int64)
+	}
+	f.byNode[nodeID] = append(f.byNode[nodeID], segmentIDs...)
+}
+
 func (sd *shardDelegator) forwardStreamingByBF(ctx context.Context, deleteData []*DeleteData) {
-	offlineSegments := typeutil.NewConcurrentSet[int64]()
+	var failures failedSealedDeletes
 
 	// Pin segments first to protect candidates from being released during BF check
 	sealed, growing, version := sd.distribution.PinOnlineSegments()
@@ -224,21 +244,28 @@ func (sd *shardDelegator) forwardStreamingByBF(ctx context.Context, deleteData [
 	eg, ctx := errgroup.WithContext(context.Background())
 	for _, entry := range sealed {
 		entry := entry
+		if len(entry.Segments) == 0 || entry.NodeID <= 0 {
+			continue
+		}
 		eg.Go(func() error {
 			worker, err := sd.workerManager.GetWorker(ctx, entry.NodeID)
 			if err != nil {
 				log.Warn("failed to get worker",
-					zap.Int64("nodeID", paramtable.GetNodeID()),
+					zap.Int64("nodeID", entry.NodeID),
 					zap.Error(err),
 				)
+				if errors.Is(err, merr.ErrNodeNotFound) {
+					sd.markNodeOffline(entry.NodeID)
+				}
 				// skip if node down
 				// delete will be processed after loaded again
 				return nil
 			}
-			offlineSegments.Upsert(sd.applyDelete(ctx, entry.NodeID, worker, func(segmentID int64) (DeleteData, bool) {
+			failed := sd.applyDelete(ctx, entry.NodeID, worker, func(segmentID int64) (DeleteData, bool) {
 				data, ok := delRecords[segmentID]
 				return data, ok
-			}, entry.Segments, querypb.DataScope_Historical)...)
+			}, entry.Segments, querypb.DataScope_Historical)
+			failures.add(entry.NodeID, failed)
 			return nil
 		})
 	}
@@ -253,10 +280,10 @@ func (sd *shardDelegator) forwardStreamingByBF(ctx context.Context, deleteData [
 				// panic here, local worker shall not have error
 				panic(err)
 			}
-			offlineSegments.Upsert(sd.applyDelete(ctx, paramtable.GetNodeID(), worker, func(segmentID int64) (DeleteData, bool) {
+			sd.applyDelete(ctx, paramtable.GetNodeID(), worker, func(segmentID int64) (DeleteData, bool) {
 				data, ok := delRecords[segmentID]
 				return data, ok
-			}, growing, querypb.DataScope_Streaming)...)
+			}, growing, querypb.DataScope_Streaming)
 			return nil
 		})
 	}
@@ -265,11 +292,7 @@ func (sd *shardDelegator) forwardStreamingByBF(ctx context.Context, deleteData [
 	forwardDeleteCost := time.Since(start)
 
 	sd.distribution.Unpin(version)
-	offlineSegIDs := offlineSegments.Collect()
-	if len(offlineSegIDs) > 0 {
-		log.Warn("failed to apply delete, mark segment offline", zap.Int64s("offlineSegments", offlineSegIDs))
-		sd.markSegmentOffline(offlineSegIDs...)
-	}
+	sd.distribution.markOfflineSegmentsByNode(failures.byNode)
 
 	metrics.QueryNodeApplyBFCost.WithLabelValues("ProcessDelete", fmt.Sprint(paramtable.GetNodeID())).Observe(float64(bfCost.Microseconds()) / 1000.0)
 	metrics.QueryNodeForwardDeleteCost.WithLabelValues("ProcessDelete", fmt.Sprint(paramtable.GetNodeID())).Observe(float64(forwardDeleteCost.Microseconds()) / 1000.0)
@@ -283,7 +306,7 @@ func (sd *shardDelegator) forwardStreamingDirect(ctx context.Context, deleteData
 		return delData.PartitionID
 	})
 
-	offlineSegments := typeutil.NewConcurrentSet[int64]()
+	var failures failedSealedDeletes
 	eg, ctx := errgroup.WithContext(ctx)
 
 	for partitionID, group := range groups {
@@ -300,12 +323,18 @@ func (sd *shardDelegator) forwardStreamingDirect(ctx context.Context, deleteData
 
 			for _, entry := range sealed {
 				entry := entry
+				if len(entry.Segments) == 0 || entry.NodeID <= 0 {
+					continue
+				}
 				worker, err := sd.workerManager.GetWorker(ctx, entry.NodeID)
 				if err != nil {
 					log.Warn("failed to get worker",
 						zap.Int64("nodeID", entry.NodeID),
 						zap.Error(err),
 					)
+					if errors.Is(err, merr.ErrNodeNotFound) {
+						sd.markNodeOffline(entry.NodeID)
+					}
 					// skip if node down
 					// delete will be processed after loaded again
 					continue
@@ -316,7 +345,8 @@ func (sd *shardDelegator) forwardStreamingDirect(ctx context.Context, deleteData
 				})
 
 				eg.Go(func() error {
-					offlineSegments.Upsert(sd.applyDeleteBatch(ctx, entry.NodeID, worker, group, segments, querypb.DataScope_Historical)...)
+					failed := sd.applyDeleteBatch(ctx, entry.NodeID, worker, group, segments, querypb.DataScope_Historical)
+					failures.add(entry.NodeID, failed)
 					return nil
 				})
 			}
@@ -332,7 +362,7 @@ func (sd *shardDelegator) forwardStreamingDirect(ctx context.Context, deleteData
 					panic(err)
 				}
 				eg.Go(func() error {
-					offlineSegments.Upsert(sd.applyDeleteBatch(ctx, paramtable.GetNodeID(), worker, group, growing, querypb.DataScope_Streaming)...)
+					sd.applyDeleteBatch(ctx, paramtable.GetNodeID(), worker, group, growing, querypb.DataScope_Streaming)
 					return nil
 				})
 			}
@@ -343,11 +373,7 @@ func (sd *shardDelegator) forwardStreamingDirect(ctx context.Context, deleteData
 	_ = eg.Wait()
 	forwardDeleteCost := time.Since(start)
 
-	offlineSegIDs := offlineSegments.Collect()
-	if len(offlineSegIDs) > 0 {
-		log.Warn("failed to apply delete, mark segment offline", zap.Int64s("offlineSegments", offlineSegIDs))
-		sd.markSegmentOffline(offlineSegIDs...)
-	}
+	sd.distribution.markOfflineSegmentsByNode(failures.byNode)
 
 	metrics.QueryNodeForwardDeleteCost.WithLabelValues("ProcessDelete", fmt.Sprint(paramtable.GetNodeID())).Observe(float64(forwardDeleteCost.Microseconds()) / 1000.0)
 }
@@ -392,7 +418,7 @@ func (sd *shardDelegator) applyDeleteBatch(ctx context.Context,
 					Timestamps:   delData.Timestamps,
 					Scope:        scope,
 				})
-				if errors.Is(err, merr.ErrNodeNotFound) {
+				if errors.Is(err, merr.ErrNodeNotFound) || grpcclient.IsConnectionClosingErr(err) {
 					log.Warn("try to delete data on non-exist node")
 					// cancel other request
 					cancel()
@@ -406,7 +432,8 @@ func (sd *shardDelegator) applyDeleteBatch(ctx context.Context,
 					log.Warn("try to delete data of released segment", zap.Int64s("ids", resp.GetMissingIds()))
 				}
 				if len(resp.GetFailedIds()) > 0 {
-					log.Warn("apply delete for segment failed, marking it offline")
+					log.Warn("failed to apply delete to segments", zap.Int64("nodeID", nodeID),
+						zap.Stringer("scope", scope), zap.Int64s("segmentIDs", resp.GetFailedIds()))
 					offlineSegments.Upsert(resp.GetFailedIds()...)
 				}
 				return false, nil
@@ -417,6 +444,6 @@ func (sd *shardDelegator) applyDeleteBatch(ctx context.Context,
 		futures = append(futures, future)
 	}
 
-	conc.AwaitAll(futures...)
+	_ = conc.BlockOnAll(futures...)
 	return offlineSegments.Collect()
 }

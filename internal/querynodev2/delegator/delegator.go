@@ -32,6 +32,7 @@ import (
 	"go.uber.org/atomic"
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v2/commonpb"
@@ -366,6 +367,51 @@ func workerReadContext(ctx context.Context) context.Context {
 	return grpcclient.WithFailFastOnOverload(grpcclient.WithFailFastOnConnectionError(retry.WithMaxAttemptsContext(ctx, 2)))
 }
 
+// shouldProbeWorkerOffline reports whether err is a transport/timeout/missing-node
+// failure that warrants an asynchronous session check for the target worker.
+// Caller cancellation and worker-returned Milvus application errors (such as
+// overload refusals or InputError) mean the worker is alive or the RPC was aborted
+// locally, so they never trigger a session probe.
+func shouldProbeWorkerOffline(ctx context.Context, err error) bool {
+	if err == nil || errors.Is(ctx.Err(), context.Canceled) {
+		return false
+	}
+	return errors.Is(err, grpcclient.ErrConnect) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, merr.ErrNodeNotFound) ||
+		grpcclient.IsConnectionClosingErr(err) ||
+		funcutil.IsGrpcErr(err, codes.Unavailable, codes.DeadlineExceeded)
+}
+
+func (sd *shardDelegator) markNodeOffline(nodeID int64) {
+	sd.distribution.MarkOfflineNode(nodeID)
+}
+
+func (sd *shardDelegator) evictWorker(nodeID int64) {
+	sd.markNodeOffline(nodeID)
+	if notifier, ok := sd.workerManager.(cluster.WorkerOfflineNotifier); ok {
+		notifier.RemoveWorker(nodeID)
+	}
+}
+
+// handleWorkerReadError marks segments offline immediately on ServerID mismatch,
+// and triggers a non-blocking async session probe on transport/timeout errors so
+// dead workers do not remain cached and serviceable after their etcd lease expires.
+func (sd *shardDelegator) handleWorkerReadError(ctx context.Context, scope querypb.DataScope, targetID int64, err error) {
+	if err == nil || scope != querypb.DataScope_Historical || targetID == paramtable.GetNodeID() {
+		return
+	}
+	if grpcclient.IsServerIDMismatchErr(err) {
+		sd.evictWorker(targetID)
+		return
+	}
+	if shouldProbeWorkerOffline(ctx, err) {
+		if notifier, ok := sd.workerManager.(cluster.WorkerOfflineNotifier); ok {
+			notifier.ProbeWorkerOffline(targetID, sd, sd.markNodeOffline)
+		}
+	}
+}
+
 // Search preforms search operation on shard.
 func (sd *shardDelegator) search(ctx context.Context, req *querypb.SearchRequest, sealed []SnapshotItem, growing []SegmentEntry, sealedRowCount map[int64]int64) ([]*internalpb.SearchResults, error) {
 	log := sd.getLogger(ctx)
@@ -422,9 +468,7 @@ func (sd *shardDelegator) search(ctx context.Context, req *querypb.SearchRequest
 	results, err := executeSubTasks(ctx, tasks, NewRowCountBasedEvaluator(sealedRowCount), func(ctx context.Context, req *querypb.SearchRequest, worker cluster.Worker) (*internalpb.SearchResults, error) {
 		ctx = workerReadContext(ctx)
 		resp, err := worker.SearchSegments(ctx, req)
-		if grpcclient.IsServerIDMismatchErr(err) {
-			sd.markSegmentOffline(req.GetSegmentIDs()...)
-		}
+		sd.handleWorkerReadError(ctx, req.GetScope(), req.GetReq().GetBase().GetTargetID(), err)
 		return resp, err
 	}, "Search", log)
 	if err != nil {
@@ -643,9 +687,7 @@ func (sd *shardDelegator) QueryStream(ctx context.Context, req *querypb.QueryReq
 		// ClientBase only retries stream creation; it never replays received data.
 		ctx = workerReadContext(ctx)
 		err := worker.QueryStreamSegments(ctx, req, srv)
-		if grpcclient.IsServerIDMismatchErr(err) {
-			sd.markSegmentOffline(req.GetSegmentIDs()...)
-		}
+		sd.handleWorkerReadError(ctx, req.GetScope(), req.GetReq().GetBase().GetTargetID(), err)
 		return nil, err
 	}, "QueryStream", log)
 	if err != nil {
@@ -743,9 +785,7 @@ func (sd *shardDelegator) Query(ctx context.Context, req *querypb.QueryRequest) 
 	results, err := executeSubTasks(ctx, tasks, NewRowCountBasedEvaluator(sealedRowCount), func(ctx context.Context, req *querypb.QueryRequest, worker cluster.Worker) (*internalpb.RetrieveResults, error) {
 		ctx = workerReadContext(ctx)
 		resp, err := worker.QuerySegments(ctx, req)
-		if grpcclient.IsServerIDMismatchErr(err) {
-			sd.markSegmentOffline(req.GetSegmentIDs()...)
-		}
+		sd.handleWorkerReadError(ctx, req.GetScope(), req.GetReq().GetBase().GetTargetID(), err)
 		return resp, err
 	}, "Query", log)
 	if err != nil {
@@ -845,9 +885,10 @@ func (sd *shardDelegator) GetDeleteBufferSize() (entryNum int64, memorySize int6
 }
 
 type subTask[T any] struct {
-	req      T
-	targetID int64
-	worker   cluster.Worker
+	req          T
+	targetID     int64
+	worker       cluster.Worker
+	nodeNotFound bool
 }
 
 func organizeSubTask[T any](ctx context.Context,
@@ -871,20 +912,31 @@ func organizeSubTask[T any](ctx context.Context,
 		// update request
 		req := modify(req, scope, segmentIDs, workerID)
 
-		// for partial search, tolerate some worker are offline
-		worker, err := sd.workerManager.GetWorker(ctx, workerID)
-		if err != nil {
-			log.Warn("failed to get worker for sub task",
-				zap.Int64("nodeID", workerID),
-				zap.Int64s("segments", segmentIDs),
-				zap.Error(err),
-			)
+		// Unavailable-segment placeholders have no worker. Looking up node -1
+		// would unnecessarily query the session registry before failing.
+		var worker cluster.Worker
+		var nodeNotFound bool
+		if workerID != -1 {
+			var err error
+			worker, err = sd.workerManager.GetWorker(ctx, workerID)
+			if err != nil {
+				log.Warn("failed to get worker for sub task",
+					zap.Int64("nodeID", workerID),
+					zap.Int64s("segments", segmentIDs),
+					zap.Error(err),
+				)
+				if scope == querypb.DataScope_Historical && workerID != paramtable.GetNodeID() && errors.Is(err, merr.ErrNodeNotFound) {
+					sd.markNodeOffline(workerID)
+					nodeNotFound = true
+				}
+			}
 		}
 
 		result = append(result, subTask[T]{
-			req:      req,
-			targetID: workerID,
-			worker:   worker,
+			req:          req,
+			targetID:     workerID,
+			worker:       worker,
+			nodeNotFound: nodeNotFound,
 		})
 		return nil
 	}
@@ -1195,6 +1247,10 @@ func (sd *shardDelegator) UpdateSchema(ctx context.Context, schema *schemapb.Col
 	sealed, growing, version := sd.distribution.PinOnlineSegments()
 	defer sd.distribution.Unpin(version)
 
+	// PinOnlineSegments can leave an empty group for an offline sealed worker.
+	// Keep the local streaming worker as a target even when it has no segments.
+	sealed = lo.Filter(sealed, func(item SnapshotItem, _ int) bool { return len(item.Segments) > 0 && item.NodeID > 0 })
+
 	log.Info("update schema targets...",
 		zap.Int("sealedNum", len(sealed)),
 		zap.Int("growingNum", len(growing)),
@@ -1220,11 +1276,42 @@ func (sd *shardDelegator) UpdateSchema(ctx context.Context, schema *schemapb.Col
 	if err != nil {
 		return err
 	}
+	// Skip gone historical workers that were just marked offline above; their
+	// segments will reload with the new schema on a live worker.
+	tasks = lo.Filter(tasks, func(task subTask[*querypb.UpdateSchemaRequest], _ int) bool {
+		return !task.nodeNotFound
+	})
 
 	_, err = executeSubTasks(ctx, tasks, nil, func(ctx context.Context, req *querypb.UpdateSchemaRequest, worker cluster.Worker) (*StatusWrapper, error) {
-		ctx = retry.WithMaxAttemptsContext(ctx, 1)
-		status, err := worker.UpdateSchema(ctx, req)
-		return (*StatusWrapper)(status), err
+		targetID := req.GetBase().GetTargetID()
+		rpcCtx := retry.WithMaxAttemptsContext(ctx, 1)
+		status, err := worker.UpdateSchema(rpcCtx, req)
+		checkErr := merr.CheckRPCCall(status, err)
+		if checkErr == nil || targetID == paramtable.GetNodeID() {
+			return (*StatusWrapper)(status), err
+		}
+		if grpcclient.IsConnectionClosingErr(checkErr) && ctx.Err() == nil {
+			freshWorker, getErr := sd.workerManager.GetWorker(ctx, targetID)
+			if getErr == nil {
+				status, err = freshWorker.UpdateSchema(rpcCtx, req)
+				checkErr = merr.CheckRPCCall(status, err)
+				if checkErr == nil {
+					return (*StatusWrapper)(status), err
+				}
+			} else {
+				checkErr = getErr
+			}
+		}
+		switch {
+		case grpcclient.IsServerIDMismatchErr(checkErr):
+			sd.evictWorker(targetID)
+			return (*StatusWrapper)(merr.Success()), nil
+		case errors.Is(checkErr, merr.ErrNodeNotFound):
+			sd.markNodeOffline(targetID)
+			return (*StatusWrapper)(merr.Success()), nil
+		default:
+			return (*StatusWrapper)(status), err
+		}
 	}, "UpdateSchema", log)
 
 	return err
@@ -1294,6 +1381,10 @@ func (sd *shardDelegator) SyncIndexMeta(ctx context.Context, indexInfos []*index
 		group.Go(func() error {
 			worker, err := sd.workerManager.GetWorker(gctx, nodeID)
 			if err != nil {
+				if errors.Is(err, merr.ErrNodeNotFound) {
+					gone[i] = true
+					return nil
+				}
 				return err
 			}
 			nodeReq := typeutil.Clone(req)
@@ -1306,6 +1397,11 @@ func (sd *shardDelegator) SyncIndexMeta(ctx context.Context, indexInfos []*index
 				case errors.Is(err, merr.ErrNodeNotFound) || grpcclient.IsServerIDMismatchErr(err):
 					gone[i] = true
 					return nil
+				case grpcclient.IsConnectionClosingErr(err) && gctx.Err() == nil:
+					if _, getErr := sd.workerManager.GetWorker(gctx, nodeID); errors.Is(getErr, merr.ErrNodeNotFound) {
+						gone[i] = true
+						return nil
+					}
 				}
 				return merr.Wrapf(err, "failed to sync index meta to node %d", nodeID)
 			}
