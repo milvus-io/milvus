@@ -742,7 +742,7 @@ func (c *Cache) PublishNode(id int64, info *api.NodeInfo) {
 	oldGroup.nodes = oldGroup.nodes.remove(key[:])
 	c.storeGroupLocked(old.ResourceGroup, oldGroup)
 	group := c.groupLocked(next.info.ResourceGroup)
-	if next.info.Alive && !next.info.Stopping {
+	if next.info.Alive && !next.info.Stopping && next.info.ResourceGroup != "" {
 		group.nodes = group.nodes.set(key[:], id)
 	}
 	c.storeGroupLocked(next.info.ResourceGroup, group)
