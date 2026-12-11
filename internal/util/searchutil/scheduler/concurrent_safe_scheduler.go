@@ -217,11 +217,11 @@ func (s *scheduler) schedule() {
 			// Update waiting task counter.
 			s.regularCounter.updateWaitingTaskCounter(-1, -nq)
 			// And produce new task into execChan as much as possible.
-			task = s.produceExecChan(dispatchNow, s.policy, &s.regularCounter, &s.head, s.execChan)
+			task = s.produceExecChan(s.policy, &s.regularCounter, &s.head, s.execChan)
 		case requeryChan <- requeryTask:
 			s.requeryHead = nil
 			s.requeryCounter.updateWaitingTaskCounter(-1, -requeryNQ)
-			requeryTask = s.produceExecChan(time.Now(), s.requeryPolicy, &s.requeryCounter, &s.requeryHead, s.requeryExecChan)
+			requeryTask = s.produceExecChan(s.requeryPolicy, &s.requeryCounter, &s.requeryHead, s.requeryExecChan)
 		}
 	}
 }
@@ -312,13 +312,14 @@ func (s *scheduler) handleAddTaskRequest(req addTaskReq, maxWaitTaskNum int64, n
 }
 
 // produceExecChan produce task from scheduler into exec chan as much as possible
-func (s *scheduler) produceExecChan(now time.Time, policy schedulePolicy, counter *schedulerCounter, head **queuedTask, readyChan chan *queuedTask) *queuedTask {
+func (s *scheduler) produceExecChan(policy schedulePolicy, counter *schedulerCounter, head **queuedTask, readyChan chan *queuedTask) *queuedTask {
 	var task *queuedTask
 	for {
 		var execChan chan *queuedTask
 		var execTask *queuedTask
 		var execEnqueueTime time.Time
 		nq := int64(0)
+		now := time.Now()
 		task, nq, execChan = s.setupExecListener(task, now, policy, counter, head, readyChan)
 		if task.valid() {
 			execTask = task
@@ -331,7 +332,8 @@ func (s *scheduler) produceExecChan(now time.Time, policy schedulePolicy, counte
 			// execTask and may mutate it concurrently.
 			*head = nil
 			if head == &s.head {
-				s.waitWindow.record(now, queueDurationSince(execEnqueueTime, now))
+				dispatchNow := time.Now()
+				s.waitWindow.record(dispatchNow, queueDurationSince(execEnqueueTime, dispatchNow))
 			}
 			// Update waiting task counter.
 			counter.updateWaitingTaskCounter(-1, -nq)
