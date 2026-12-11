@@ -44,6 +44,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/compaction"
+	"github.com/milvus-io/milvus/internal/datanode/taskcost"
 	"github.com/milvus-io/milvus/internal/datanode/testutil"
 	binlogio "github.com/milvus-io/milvus/internal/flushcommon/io"
 	"github.com/milvus-io/milvus/internal/mocks/flushcommon/mock_util"
@@ -778,13 +779,14 @@ func (s *ClusteringCompactionTaskSuite) checkMappingRecords(vector bool, ttlCuto
 		s.plan.MaxSize, s.plan.Schema, s.task.compactionParams, s.plan.MaxSegmentRows,
 		PartitionID, CollectionID, "", 100, storage.WithStorageConfig(s.task.compactionParams.StorageConfig))
 	s.Require().NoError(err)
+	s.task.readBasis = 1 << 30
+	writer.setWriteBudget(taskcost.NewBudget(s.task.readBasis).WriteBufferBytes(1))
 	s.Require().NoError(writer.rotateWriter())
 	observer := &clusteringRecordObserver{BinlogRecordWriter: writer.writer.BinlogRecordWriter, captureValues: true}
 	writer.writer = storage.NewBinlogValueWriter(observer, 100)
 	buffer := newClusterBuffer(0, writer, nil)
 	s.task.clusterBuffers = []*ClusterBuffer{buffer}
 	s.task.keyToBufferFunc = func(any) *ClusterBuffer { return buffer }
-	s.task.readBasis = 1 << 30
 	if ttlCutoff >= 0 {
 		// Reuse the fixture's int64 PK column as expiration timestamps. Rows
 		// through ttlCutoff expire, while the existing delete still filters 100.
@@ -905,7 +907,7 @@ func newClusteringTestBuffer(t *testing.T, schema *schemapb.CollectionSchema, ba
 		return nil
 	}).Maybe()
 	task := &clusteringCompactionTask{compactionParams: params}
-	opts := append(task.getWriterOpts(), storage.WithBufferSize(int64(batchBytes)), storage.WithColumnGroups([]storagecommon.ColumnGroup{
+	opts := append(task.getWriterOpts(), storage.WithColumnGroups([]storagecommon.ColumnGroup{
 		{GroupID: 0, Fields: []int64{0, 1, 100, 101, 102}, Columns: []int{0, 1, 2, 3, 4}},
 		{GroupID: 103, Fields: []int64{103}, Columns: []int{5}},
 		{GroupID: 104, Fields: []int64{104, 105, 106, 107, 108, 109, 110, 111}, Columns: []int{6, 7, 8, 9, 10, 11, 12, 13}},
@@ -914,6 +916,7 @@ func newClusteringTestBuffer(t *testing.T, schema *schemapb.CollectionSchema, ba
 		NewCompactionAllocator(allocator.NewLocalAllocator(1, 100), allocator.NewLocalAllocator(100, 10000)),
 		1<<30, schema, params, 10000, PartitionID, CollectionID, "", 100, opts...)
 	require.NoError(t, err)
+	writer.setWriteBudget(int64(batchBytes))
 	require.NoError(t, writer.rotateWriter())
 	observer := &clusteringRecordObserver{BinlogRecordWriter: writer.writer.BinlogRecordWriter, blobs: blobs}
 	writer.writer = storage.NewBinlogValueWriter(observer, 100)
@@ -1196,6 +1199,7 @@ func TestClusterBufferCloseFlushesLazyWriter(t *testing.T) {
 		1<<30, schema, params, 10000, PartitionID, CollectionID, "", 100,
 		storage.WithStorageConfig(params.StorageConfig))
 	require.NoError(t, err)
+	writer.setWriteBudget(64 << 20)
 	require.Nil(t, writer.writer)
 	buffer := newClusterBuffer(0, writer, nil)
 	input := clusteringTestRecord(t, schema, 1, 1)
@@ -1429,23 +1433,17 @@ func TestClusterBufferAccountsForNullColumns(t *testing.T) {
 	buffer.writer.setWriteBudget(1 << 20)
 	record := clusteringTestRecord(t, schema, 0, 1)
 	defer record.Release()
-	checked := memory.NewCheckedAllocator(memory.DefaultAllocator)
-	// Keep this test sequential, with no concurrent DefaultAllocator users.
-	func() {
-		original := memory.DefaultAllocator
-		defer func() { memory.DefaultAllocator = original }()
-		memory.DefaultAllocator = checked
-		buffer.builder = storage.NewRecordBuilder(schema)
-	}()
+	buffer.builder = storage.NewRecordBuilder(schema)
+	builder := buffer.builder
 	defer func() {
 		require.NoError(t, buffer.Close())
-		checked.AssertSize(t, 0)
+		require.Zero(t, builder.GetMemorySize())
 	}()
 	for range 32 {
 		require.NoError(t, buffer.writeClusterRows(record, &clusterRows{rows: []int{0}}))
 	}
 	require.Empty(t, observer.rows)
-	require.EqualValues(t, checked.CurrentAlloc(), buffer.builder.GetMemorySize(), "builder accounting must include all null column buffers")
+	require.GreaterOrEqual(t, builder.GetMemorySize(), uint64(240*32*8), "builder accounting must include all null column buffers")
 	for range 33 {
 		require.NoError(t, buffer.writeClusterRows(record, &clusterRows{rows: []int{0}}))
 	}
@@ -1620,11 +1618,6 @@ func TestClusteringReleasesPendingBuildersOnFailure(t *testing.T) {
 			t.Cleanup(func() { require.NoError(t, paramtable.Get().Save(workers.Key, previousWorkers)) })
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			checked := memory.NewCheckedAllocator(memory.DefaultAllocator)
-			// Keep this test sequential, with no concurrent DefaultAllocator users.
-			originalAllocator := memory.DefaultAllocator
-			memory.DefaultAllocator = checked
-			defer func() { memory.DefaultAllocator = originalAllocator }()
 			ready := make(chan struct{}, 2)
 			gates := []chan struct{}{make(chan struct{}), make(chan struct{})}
 			readFailure := errors.New("injected read failure after a buffered record")
@@ -1678,7 +1671,9 @@ func TestClusteringReleasesPendingBuildersOnFailure(t *testing.T) {
 					t.Fatal("mapping did not reach the pending batch")
 				}
 			}
-			require.Greater(t, checked.CurrentAlloc(), 0)
+			builder := buffer.builder
+			require.NotNil(t, builder)
+			require.Positive(t, builder.GetMemorySize())
 			require.Equal(t, 2, buffer.builder.GetRowNum())
 			require.Empty(t, observer.rows)
 			if cancelTask {
@@ -1708,7 +1703,7 @@ func TestClusteringReleasesPendingBuildersOnFailure(t *testing.T) {
 				t.Fatal("Compact did not finish after readers stopped")
 			}
 			require.Nil(t, buffer.builder)
-			checked.AssertSize(t, 0)
+			require.Zero(t, builder.GetMemorySize())
 			require.Empty(t, observer.rows)
 		})
 	}

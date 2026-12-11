@@ -599,14 +599,16 @@ func (f *reshardPipelineFixture) wideBatch(start int64) *storage.InsertData {
 	const rows = 2000
 	ids := make([]int64, rows)
 	payload := make([]string, rows)
+	valid := make([]bool, rows)
 	blob := string(make([]byte, 3000))
 	for i := range ids {
 		ids[i] = start + int64(i)
 		payload[i] = blob
+		valid[i] = true
 	}
 	return &storage.InsertData{Data: map[int64]storage.FieldData{
 		100: &storage.Int64FieldData{Data: ids},
-		101: &storage.StringFieldData{Data: payload},
+		101: &storage.StringFieldData{Data: payload, DataType: schemapb.DataType_VarChar, Nullable: true, ValidData: valid},
 	}}
 }
 

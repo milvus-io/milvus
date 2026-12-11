@@ -270,13 +270,12 @@ func (t *PreImportTask) readFileStat(reader importutilv2.Reader, fileIdx int) er
 		if err != nil {
 			return err
 		}
-		rowsCount, err := GetRowsStats(t, data)
+		rowsCount, size, err := GetRowsStats(t, data)
 		if err != nil {
 			return err
 		}
 		MergeHashedStats(rowsCount, hashedStats)
 		rows := data.GetRowNum()
-		size := data.GetMemorySize()
 		totalRows += rows
 		totalSize += size
 		mlog.Info(t.ctx, "reading file stat...", WrapLogFields(t, mlog.Int("readRows", rows), mlog.Int("readSize", size))...)

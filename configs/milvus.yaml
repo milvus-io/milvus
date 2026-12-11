@@ -911,30 +911,6 @@ indexNode:
     buildParallel: 1
 
 dataCoord:
-  taskResource:
-    # Admission only. These factors do not resize DataNode read or write buffers.
-    indexMemoryFactor: 2 # Vector index field size
-    scalarIndexMemoryFactor: 2 # Scalar index field size
-    fmIndexMemoryFactor: 1 # FM index modeled peak
-    statsMemoryFactor: 2 # BM25 statistics input
-    textStatsMemoryFactor: 1 # Standalone text statistics reservation (512 MiB minimum)
-    jsonKeyStatsMemoryFactor: 1 # Standalone JSON key statistics reservation (512 MiB minimum)
-    sortMemoryFactor: 2 # Whole-segment sorting, including inline dictionaries
-    mergeSortMemoryFactor: 2 # Sorted merge
-    mergeSplitMemoryFactor: 2 # Merge split
-    bumpSchemaVersionMemoryFactor: 2 # Schema append or rewrite
-    l0CompactionMemoryFactor: 2 # L0 deltas and target filters
-    scalarClusteringMemoryFactor: 2 # Scalar clustering over the full input
-    vectorClusteringMemoryFactor: 2 # Vector clustering
-    analyzeMemoryFactor: 2 # Analyze training input
-    preImportV2MemoryFactor: 2 # PreImport V2 scan
-    importV2MemoryFactor: 3 # Import V2
-    preImportV3MemoryFactor: 2 # PreImport V3 scan
-    preImportV3MetadataMemoryFactor: 2 # PreImport V3 Parquet footer
-    reshardMemoryFactor: 3 # Reshard
-    importV3MemoryFactor: 2 # Import V3 fragment merge
-    copySegmentMemoryFactor: 1 # Segment copy reservation
-    externalRefreshMemoryFactor: 1 # External refresh reservation
   channel:
     watchTimeoutInterval: 300 # Timeout on watching channels (in seconds). Datanode tickler update watch progress will reset timeout timer.
     legacyVersionWithoutRPCWatch: 2.4.1 # Datanodes <= this version are considered as legacy nodes, which doesn't have rpc based watch(). This is only used during rolling upgrade where legacy nodes won't get new channels
@@ -1161,6 +1137,29 @@ dataCoord:
     scalarIndexTaskSlotUsage: 16 # slot usage of scalar index task per 512mb
     statsTaskSlotUsage: 8 # slot usage of stats task per 512mb
     analyzeTaskSlotUsage: 65535 # slot usage of analyze task
+  taskResource:
+    indexMemoryFactor: 2 # Vector index field size memory multiplier for task admission.
+    scalarIndexMemoryFactor: 2 # Scalar index field size memory multiplier for task admission.
+    fmIndexMemoryFactor: 1 # FM index modeled peak memory multiplier for task admission.
+    statsMemoryFactor: 2 # BM25 statistics input memory multiplier for task admission.
+    textStatsMemoryFactor: 1 # Standalone text statistics reservation (512 MiB minimum) memory multiplier for task admission.
+    jsonKeyStatsMemoryFactor: 1 # Standalone JSON key statistics reservation (512 MiB minimum) memory multiplier for task admission.
+    sortMemoryFactor: 2 # Whole-segment sorting, including inline dictionaries memory multiplier for task admission.
+    mergeSortMemoryFactor: 2 # Sorted merge memory multiplier for task admission.
+    mergeSplitMemoryFactor: 2 # Merge split memory multiplier for task admission.
+    bumpSchemaVersionMemoryFactor: 2 # Schema append or rewrite memory multiplier for task admission.
+    l0CompactionMemoryFactor: 2 # L0 deltas and target filters memory multiplier for task admission.
+    scalarClusteringMemoryFactor: 2 # Scalar clustering over the full input memory multiplier for task admission.
+    vectorClusteringMemoryFactor: 2 # Vector clustering memory multiplier for task admission.
+    analyzeMemoryFactor: 2 # Analyze training input memory multiplier for task admission.
+    preImportV2MemoryFactor: 2 # PreImport V2 scan memory multiplier for task admission.
+    importV2MemoryFactor: 3 # Import V2 memory multiplier for task admission.
+    preImportV3MemoryFactor: 2 # PreImport V3 scan memory multiplier for task admission.
+    preImportV3MetadataMemoryFactor: 2 # PreImport V3 Parquet footer memory multiplier for task admission.
+    reshardMemoryFactor: 3 # Reshard memory multiplier for task admission.
+    importV3MemoryFactor: 2 # Import V3 fragment merge memory multiplier for task admission.
+    copySegmentMemoryFactor: 1 # Segment copy reservation memory multiplier for task admission.
+    externalRefreshMemoryFactor: 1 # External refresh reservation memory multiplier for task admission.
   jsonShreddingMaxColumns: 1024 # the max number of columns to shred
   jsonShreddingRatioThreshold: 0.3 # the ratio threshold to shred
   jsonShreddingWriteBatchSize: 81920 # the batch size to write; values must be positive, otherwise the default is used

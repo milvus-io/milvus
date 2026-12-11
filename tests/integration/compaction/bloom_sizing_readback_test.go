@@ -56,8 +56,6 @@ func (s *BloomSizingReadbackSuite) SetupSuite() {
 	s.WithMilvusConfig(p.CommonCfg.MaxBloomFalsePositive.Key, "0.001")
 	s.WithMilvusConfig(p.DataNodeCfg.EnableDeferredBloomFilter.Key, "true")
 	s.WithMilvusConfig(p.DataNodeCfg.UseMergeSort.Key, "true")
-	// Flush records below the 1 MiB output target so the writer can rotate.
-	s.WithMilvusConfig(p.DataNodeCfg.BinLogMaxSize.Key, "65536")
 	s.WithMilvusConfig(p.DataCoordCfg.EnableAutoCompaction.Key, "true")
 	s.WithMilvusConfig(p.DataCoordCfg.MixCompactionTriggerInterval.Key, "3600")
 	s.WithMilvusConfig(p.DataCoordCfg.L0CompactionTriggerInterval.Key, "1")
@@ -86,9 +84,10 @@ func (s *BloomSizingReadbackSuite) runBloomReadback(varchar bool) {
 	defer cancel()
 	c := s.Cluster
 	name := "BloomReadback_" + funcutil.GenRandomStr()
-	// Keep the surviving data above one output target and the inputs within one compaction plan.
+	// The writer rotates between batches. Leave enough live rows for another
+	// batch after crossing the 1 MiB target, with both PK encodings.
 	const batch, batches, dim = 5000, 3, 32
-	const preDeleted = batch * batches / 2
+	const preDeleted = batch / 2
 	schema := integration.ConstructSchemaOfVecDataType(name, dim, false, schemapb.DataType_FloatVector)
 	if varchar {
 		schema.Fields[0].DataType = schemapb.DataType_VarChar

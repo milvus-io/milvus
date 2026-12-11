@@ -337,7 +337,7 @@ func TestCompactionTaskResource_ClusteringAndBump(t *testing.T) {
 		key    schemapb.DataType
 		memory int64
 	}{
-		{schemapb.DataType_Int64, 384 * mib},
+		{schemapb.DataType_Int64, 2 * 384 * mib},
 		{schemapb.DataType_FloatVector, 256 * mib},
 	} {
 		task := &datapb.CompactionTask{

@@ -23,6 +23,7 @@ import (
 	"runtime"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 	"weak"
@@ -562,9 +563,9 @@ func TestMergeSortReleasesExhaustedReaderKeys(t *testing.T) {
 	var gotStrings []string
 	writer := &MockRecordWriter{writefn: func(record Record) error {
 		gotInts = append(gotInts, record.Column(intField).(*array.Int64).Int64Values()...)
-		strings := record.Column(stringField).(*array.String)
-		for i := 0; i < strings.Len(); i++ {
-			gotStrings = append(gotStrings, strings.Value(i))
+		col := record.Column(stringField).(*array.String)
+		for i := 0; i < col.Len(); i++ {
+			gotStrings = append(gotStrings, strings.Clone(col.Value(i)))
 		}
 		if len(gotInts) == 2 {
 			// Reader 0 reached EOF and released its record; reader 1 still has
@@ -866,7 +867,7 @@ func TestMergeSortVarcharKey(t *testing.T) {
 		writefn: func(r Record) error {
 			col := r.Column(strField).(*array.String)
 			for i := 0; i < col.Len(); i++ {
-				got = append(got, col.Value(i))
+				got = append(got, strings.Clone(col.Value(i)))
 			}
 			return nil
 		},
@@ -1132,7 +1133,7 @@ func TestImportMergeFromSeparateFragments(t *testing.T) {
 	w := &MockRecordWriter{writefn: func(r Record) error {
 		keys = append(keys, r.Column(101).(*array.Int64).Int64Values()...)
 		for i := 0; i < r.Len(); i++ {
-			values = append(values, r.Column(102).(*array.String).Value(i))
+			values = append(values, strings.Clone(r.Column(102).(*array.String).Value(i)))
 		}
 		return nil
 	}}
@@ -1178,12 +1179,12 @@ func TestSortColumnsTextStringAndEmptyChunks(t *testing.T) {
 			if tCol.IsNull(i) {
 				gotTxt = append(gotTxt, "<NULL>")
 			} else {
-				gotTxt = append(gotTxt, tCol.Value(i))
+				gotTxt = append(gotTxt, strings.Clone(tCol.Value(i)))
 			}
 			if sCol.IsNull(i) {
 				gotStr = append(gotStr, "<NULL>")
 			} else {
-				gotStr = append(gotStr, sCol.Value(i))
+				gotStr = append(gotStr, strings.Clone(sCol.Value(i)))
 			}
 		}
 		return nil
