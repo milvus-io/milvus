@@ -288,7 +288,7 @@ func newFixtureOpts(
 		} else {
 			rec, _, err := storage.TransferInsertMsgToInsertRecord(schema, insertMsg)
 			require.NoError(t, err)
-			require.NoError(t, seg.Insert(ctx, insertMsg.RowIDs, insertMsg.Timestamps, rec))
+			require.NoError(t, segments.InsertForTest(ctx, seg, insertMsg.RowIDs, insertMsg.Timestamps, rec))
 		}
 
 		mgr.Segment.Put(ctx, segType, seg)

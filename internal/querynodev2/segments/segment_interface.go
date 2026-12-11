@@ -81,34 +81,23 @@ type Segment interface {
 	Indexes() []*IndexedFieldInfo
 	HasRawData(fieldID int64) bool
 
-	// Modification related
-	Insert(ctx context.Context, rowIDs []int64, timestamps []typeutil.Timestamp, record *segcorepb.InsertRecord) error
 	Delete(ctx context.Context, primaryKeys storage.PrimaryKeys, timestamps []typeutil.Timestamp) error
 	LoadDeltaData(ctx context.Context, deltaData *storage.DeltaData) error
 	LastDeltaTimestamp() uint64
 	Load(ctx context.Context) error
 	Release(ctx context.Context, opts ...releaseOption)
-	Reopen(ctx context.Context, newLoadInfo *querypb.SegmentLoadInfo) error
 
 	// PK candidate related (BloomFilterSet for regular segments, ExternalSegmentCandidate for external)
-	// Segment implements pkoracle.Candidate: MayPkExist, BatchPkExist, ID, Partition, Type,
-	// PkCandidateExist, UpdatePkCandidate, Stats, Charge, Refund — with protective guards (e.g. skipGrowingBF).
 	SetPKCandidate(candidate pkoracle.Candidate)
 	PkCandidateExist() bool
-	UpdatePkCandidate(pks []storage.PrimaryKey)
 	Stats() *storage.PkStatistics
 	Charge()
 	Refund()
-	MayPkExist(lc *storage.LocationsCache) bool
 	BatchPkExist(lc *storage.BatchLocationsCache) []bool
 
 	// Get min/max
 	GetMinPk() *storage.PrimaryKey
 	GetMaxPk() *storage.PrimaryKey
-
-	// BM25 stats
-	UpdateBM25Stats(stats map[int64]*storage.BM25Stats)
-	GetBM25Stats() map[int64]*storage.BM25Stats
 
 	// Read operations
 	// Search executes a search on the segment.

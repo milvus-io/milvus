@@ -72,7 +72,7 @@ func testRealViewQuery(t *testing.T, enableScan bool) {
 			pks = []int64{2, 50, 20}
 			texts = []string{"skip", "timeout fifty", "timeout twenty"}
 		}
-		require.NoError(t, seg.Insert(ctx, []int64{0, 1, 2}, []uint64{1, 1, 1}, &segcorepb.InsertRecord{NumRows: 3, FieldsData: []*schemapb.FieldData{
+		require.NoError(t, segments.InsertForTest(ctx, seg, []int64{0, 1, 2}, []uint64{1, 1, 1}, &segcorepb.InsertRecord{NumRows: 3, FieldsData: []*schemapb.FieldData{
 			{FieldId: 100, Type: schemapb.DataType_Int64, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: pks}}}}},
 			{FieldId: textFieldID, Type: schemapb.DataType_VarChar, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_StringData{StringData: &schemapb.StringArray{Data: texts}}}}},
 		}}))
@@ -397,7 +397,7 @@ func testRealViewQuery(t *testing.T, enableScan bool) {
 	t.Run("deduplicate newest version before matching", func(t *testing.T) {
 		segmentIDs = []int64{100}
 		segment := manager.Segment.Get(100).(*segments.LocalSegment)
-		require.NoError(t, segment.Insert(ctx, []int64{3}, []uint64{2}, &segcorepb.InsertRecord{NumRows: 1, FieldsData: []*schemapb.FieldData{
+		require.NoError(t, segments.InsertForTest(ctx, segment, []int64{3}, []uint64{2}, &segcorepb.InsertRecord{NumRows: 1, FieldsData: []*schemapb.FieldData{
 			{FieldId: 100, Type: schemapb.DataType_Int64, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{30}}}}}},
 			{FieldId: textFieldID, Type: schemapb.DataType_VarChar, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_StringData{StringData: &schemapb.StringArray{Data: []string{"skip newest"}}}}}},
 		}}))

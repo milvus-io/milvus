@@ -139,7 +139,7 @@ func (suite *SearchSuite) SetupTest() {
 	suite.Require().NoError(err)
 	insertRecord, _, err := storage.TransferInsertMsgToInsertRecord(suite.collection.Schema(), insertMsg)
 	suite.Require().NoError(err)
-	suite.growing.Insert(ctx, insertMsg.RowIDs, insertMsg.Timestamps, insertRecord)
+	InsertForTest(ctx, suite.growing, insertMsg.RowIDs, insertMsg.Timestamps, insertRecord)
 
 	suite.manager.Segment.Put(context.Background(), SegmentTypeSealed, suite.sealed)
 	suite.manager.Segment.Put(context.Background(), SegmentTypeGrowing, suite.growing)
@@ -190,11 +190,15 @@ func setNonMatchingWorkerCandidate(t testing.TB, segment Segment, queryPKs ...in
 	t.Helper()
 	segment.(*LocalSegment).skipGrowingBF = false
 	bfs := pkoracle.NewBloomFilterSet(segment.ID(), segment.Partition(), segment.Type())
-	bfs.UpdatePkCandidate([]storage.PrimaryKey{storage.NewInt64PrimaryKey(0)})
+	pk := storage.NewInt64PrimaryKey(0)
+	stats, err := storage.NewPrimaryKeyStats(100, int64(schemapb.DataType_Int64), 1)
+	require.NoError(t, err)
+	stats.Update(pk)
+	bfs.AddHistoricalStats(&storage.PkStatistics{PkFilter: stats.BF, MinPK: pk, MaxPK: pk})
 	segment.SetPKCandidate(bfs)
 	require.True(t, segment.PkCandidateExist())
 	for _, pk := range queryPKs {
-		require.False(t, segment.MayPkExist(storage.NewLocationsCache(storage.NewInt64PrimaryKey(pk))))
+		require.False(t, segment.BatchPkExist(storage.NewBatchLocationsCache([]storage.PrimaryKey{storage.NewInt64PrimaryKey(pk)}))[0])
 	}
 }
 
@@ -324,7 +328,7 @@ func (suite *SearchSuite) TestSearchStreamingWithFilterDoesNotPruneGrowing() {
 		suite.Require().NoError(err)
 		insertRecord, _, err := storage.TransferInsertMsgToInsertRecord(suite.collection.Schema(), insertMsg)
 		suite.Require().NoError(err)
-		err = seg.Insert(ctx, insertMsg.RowIDs, insertMsg.Timestamps, insertRecord)
+		err = InsertForTest(ctx, seg, insertMsg.RowIDs, insertMsg.Timestamps, insertRecord)
 		suite.Require().NoError(err)
 
 		suite.manager.Segment.Put(ctx, SegmentTypeGrowing, seg)

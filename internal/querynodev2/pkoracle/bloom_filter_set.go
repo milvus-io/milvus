@@ -32,14 +32,10 @@ import (
 	"time"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
-	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
-	"github.com/milvus-io/milvus/internal/util/bloomfilter"
-	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/tracer"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 var _ Candidate = (*BloomFilterSet)(nil)
@@ -81,26 +77,6 @@ type BloomFilterSet struct {
 	// Resource tracking
 	trackedSize     int64 // memory size that was charged
 	resourceCharged bool  // tracks whether memory resources were charged for this bloom filter set
-}
-
-// MayPkExist returns whether any bloom filters returns positive.
-func (s *BloomFilterSet) MayPkExist(lc *storage.LocationsCache) bool {
-	if !s.tryLoadOnDemand() {
-		return true
-	}
-	s.statsMutex.RLock()
-	defer s.statsMutex.RUnlock()
-	if s.currentStat != nil && s.currentStat.TestLocationCache(lc) {
-		return true
-	}
-
-	// for sealed, if one of the stats shows it exist, then we have to check it
-	for _, historyStat := range s.historyStats {
-		if historyStat.TestLocationCache(lc) {
-			return true
-		}
-	}
-	return false
 }
 
 func (s *BloomFilterSet) BatchPkExist(lc *storage.BatchLocationsCache) []bool {
@@ -153,39 +129,6 @@ func (s *BloomFilterSet) PkCandidateExist() bool {
 	s.statsMutex.RLock()
 	defer s.statsMutex.RUnlock()
 	return s.currentStat != nil || len(s.historyStats) > 0
-}
-
-// UpdatePkCandidate updates currentStats with provided pks.
-func (s *BloomFilterSet) UpdatePkCandidate(pks []storage.PrimaryKey) {
-	s.statsMutex.Lock()
-	defer s.statsMutex.Unlock()
-
-	if s.currentStat == nil {
-		s.currentStat = &storage.PkStatistics{
-			PkFilter: bloomfilter.NewBloomFilterWithType(
-				paramtable.Get().CommonCfg.BloomFilterSize.GetAsUint(),
-				paramtable.Get().CommonCfg.MaxBloomFalsePositive.GetAsFloat(),
-				paramtable.Get().CommonCfg.BloomFilterType.GetValue(),
-			),
-		}
-	}
-
-	for _, pk := range pks {
-		s.currentStat.UpdateMinMax(pk)
-		switch pk.Type() {
-		case schemapb.DataType_Int64:
-			buf := make([]byte, 8)
-			int64Value := pk.(*storage.Int64PrimaryKey).Value
-			common.Endian.PutUint64(buf, uint64(int64Value))
-			s.currentStat.PkFilter.Add(buf)
-		case schemapb.DataType_VarChar:
-			stringValue := pk.(*storage.VarCharPrimaryKey).Value
-			s.currentStat.PkFilter.AddString(stringValue)
-		default:
-			mlog.Error(context.TODO(), "failed to update bloomfilter", mlog.Any("PK type", pk.Type()))
-			panic("failed to update bloomfilter")
-		}
-	}
 }
 
 // GetMinPk returns the global minimum PK across all statistics (current + historical).
@@ -320,26 +263,6 @@ func (s *BloomFilterSet) Refund() {
 		mlog.Int64("size", s.trackedSize))
 	s.trackedSize = 0
 	s.resourceCharged = false
-}
-
-// IsResourceCharged returns whether memory resources have been charged for this bloom filter set.
-func (s *BloomFilterSet) IsResourceCharged() bool {
-	s.statsMutex.RLock()
-	defer s.statsMutex.RUnlock()
-	return s.resourceCharged
-}
-
-// SetResourceCharged sets the resourceCharged flag and trackedSize for testing purposes.
-// This allows tests to simulate charged state without calling the actual C code.
-func (s *BloomFilterSet) SetResourceCharged(charged bool) {
-	s.statsMutex.Lock()
-	defer s.statsMutex.Unlock()
-	s.resourceCharged = charged
-	if charged {
-		s.trackedSize = s.memSizeLocked()
-	} else {
-		s.trackedSize = 0
-	}
 }
 
 // memSizeLocked returns the total memory size without acquiring the lock.

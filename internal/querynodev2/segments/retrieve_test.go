@@ -165,7 +165,7 @@ func (suite *RetrieveSuite) SetupTest() {
 	suite.Require().NoError(err)
 	insertRecord, _, err := storage.TransferInsertMsgToInsertRecord(suite.collection.Schema(), insertMsg)
 	suite.Require().NoError(err)
-	err = suite.growing.Insert(suite.ctx, insertMsg.RowIDs, insertMsg.Timestamps, insertRecord)
+	err = InsertForTest(suite.ctx, suite.growing, insertMsg.RowIDs, insertMsg.Timestamps, insertRecord)
 	suite.Require().NoError(err)
 
 	suite.manager.Segment.Put(context.Background(), SegmentTypeSealed, suite.sealed)
@@ -367,7 +367,7 @@ func (suite *RetrieveSuite) TestRetrieveWithFilterDoesNotPruneGrowing() {
 		suite.Require().NoError(err)
 		insertRecord, _, err := storage.TransferInsertMsgToInsertRecord(suite.collection.Schema(), insertMsg)
 		suite.Require().NoError(err)
-		err = seg.Insert(ctx, insertMsg.RowIDs, insertMsg.Timestamps, insertRecord)
+		err = InsertForTest(ctx, seg, insertMsg.RowIDs, insertMsg.Timestamps, insertRecord)
 		suite.Require().NoError(err)
 
 		suite.manager.Segment.Put(ctx, SegmentTypeGrowing, seg)

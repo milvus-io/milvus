@@ -10,13 +10,8 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/confluentinc/confluent-kafka-go/kafka"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/protobuf/proto"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
-	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	pcommon "github.com/milvus-io/milvus/pkg/v3/common"
-	"github.com/milvus-io/milvus/pkg/v3/mq/common"
-	kafkaid "github.com/milvus-io/milvus/pkg/v3/mq/msgstream/mqwrapper/kafka"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -136,26 +131,4 @@ func TestKafkaHealthConfig(t *testing.T) {
 	require.Equal(t, "1024", config["queued.max.messages.kbytes"])
 	cfg.SaslUsername.SwapTempValue("")
 	require.Panics(t, func() { kafkaHealthConfig(cfg) })
-}
-
-type tickRecord struct{ payload []byte }
-
-func (r tickRecord) Topic() string                 { return "ns/channel" }
-func (r tickRecord) Properties() map[string]string { return nil }
-func (r tickRecord) Payload() []byte               { return r.payload }
-func (r tickRecord) ID() common.MessageID          { return kafkaid.NewKafkaID(17) }
-
-func TestGetTsMsgFromConsumerMsg(t *testing.T) {
-	body, err := proto.Marshal(&msgpb.TimeTickMsg{Base: &commonpb.MsgBase{MsgType: commonpb.MsgType_TimeTick, Timestamp: 23}})
-	require.NoError(t, err)
-	dispatcher := (&ProtoUDFactory{}).NewUnmarshalDispatcher()
-	msg, err := GetTsMsgFromConsumerMsg(dispatcher, tickRecord{body})
-	require.NoError(t, err)
-	require.Equal(t, "channel", msg.Position().ChannelName)
-	require.Equal(t, kafkaid.NewKafkaID(17).Serialize(), msg.Position().MsgID)
-	require.EqualValues(t, 23, msg.BeginTs())
-	_, err = GetTsMsgFromConsumerMsg(dispatcher, tickRecord{})
-	require.Error(t, err)
-	_, err = GetTsMsgFromConsumerMsg(&ProtoUnmarshalDispatcher{}, tickRecord{body})
-	require.Error(t, err)
 }

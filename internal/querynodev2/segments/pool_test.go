@@ -37,7 +37,6 @@ func TestResizePools(t *testing.T) {
 		pt.Reset(pt.QueryNodeCfg.MaxReadConcurrency.Key)
 		pt.Reset(pt.QueryNodeCfg.CGOPoolSizeRatio.Key)
 		pt.Reset(pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.Key)
-		pt.Reset(pt.QueryNodeCfg.BloomFilterApplyParallelFactor.Key)
 	}()
 
 	t.Run("SQPool", func(t *testing.T) {
@@ -138,44 +137,6 @@ func TestResizePools(t *testing.T) {
 		assert.Equal(t, hardware.GetCPUNum(), GetDynamicPool().Cap())
 	})
 
-	t.Run("DeletePool", func(t *testing.T) {
-		defer pt.Save(pt.QueryNodeCfg.DeletePoolSizeFactor.Key, "1")
-
-		pt.Save(pt.QueryNodeCfg.DeletePoolSizeFactor.Key, "3")
-		ResizeDeletePool(&config.Event{
-			HasUpdated: true,
-		})
-		assert.Equal(t, hardware.GetCPUNum()*3, GetDeletePool().Cap())
-
-		// factor <= 0 clamps to CPUNum.
-		pt.Save(pt.QueryNodeCfg.DeletePoolSizeFactor.Key, "0")
-		ResizeDeletePool(&config.Event{
-			HasUpdated: true,
-		})
-		assert.Equal(t, hardware.GetCPUNum(), GetDeletePool().Cap())
-	})
-
-	t.Run("BfApplyPool", func(t *testing.T) {
-		expectedCap := hardware.GetCPUNum() * pt.QueryNodeCfg.BloomFilterApplyParallelFactor.GetAsInt()
-
-		ResizeBFApplyPool(&config.Event{
-			HasUpdated: true,
-		})
-		assert.Equal(t, expectedCap, GetBFApplyPool().Cap())
-
-		pt.Save(pt.QueryNodeCfg.BloomFilterApplyParallelFactor.Key, strconv.FormatFloat(pt.QueryNodeCfg.BloomFilterApplyParallelFactor.GetAsFloat()*2, 'f', 10, 64))
-		ResizeBFApplyPool(&config.Event{
-			HasUpdated: true,
-		})
-		assert.Equal(t, expectedCap, GetBFApplyPool().Cap())
-
-		pt.Save(pt.QueryNodeCfg.BloomFilterApplyParallelFactor.Key, "0")
-		ResizeBFApplyPool(&config.Event{
-			HasUpdated: true,
-		})
-		assert.Equal(t, expectedCap, GetBFApplyPool().Cap())
-	})
-
 	t.Run("error_pool", func(*testing.T) {
 		pool := conc.NewDefaultPool[any]()
 		c := pool.Cap()
@@ -184,4 +145,14 @@ func TestResizePools(t *testing.T) {
 
 		assert.Equal(t, c, pool.Cap())
 	})
+}
+
+func TestCollectPoolStats(t *testing.T) {
+	paramtable.Init()
+	var names []string
+	for _, pool := range CollectPoolStats() {
+		names = append(names, pool.Name)
+		assert.Positive(t, pool.Cap)
+	}
+	assert.ElementsMatch(t, []string{"SQPool", "LoadPool", "ChainPool", "DynamicPool", "MutatePool"}, names)
 }

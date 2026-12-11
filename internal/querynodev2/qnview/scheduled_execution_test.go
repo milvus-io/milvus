@@ -962,7 +962,11 @@ func testPKPrunedFilterOnly(t *testing.T, collection *segments.Collection, handl
 	var candidates []pkoracle.PKFilterTarget
 	for _, h := range handles {
 		c := pkoracle.NewBloomFilterSet(h.ID(), 10, commonpb.SegmentState_Sealed)
-		c.UpdatePkCandidate([]storage.PrimaryKey{storage.NewInt64PrimaryKey(h.ID())})
+		pk := storage.NewInt64PrimaryKey(h.ID())
+		stats, err := storage.NewPrimaryKeyStats(100, int64(schemapb.DataType_Int64), 1)
+		require.NoError(t, err)
+		stats.Update(pk)
+		c.AddHistoricalStats(&storage.PkStatistics{PkFilter: stats.BF, MinPK: pk, MaxPK: pk})
 		candidates = append(candidates, c)
 	}
 	defer mockey.Mock((*qnview.SegmentResourceManager).SealedPKCandidates).To(func(_ *qnview.SegmentResourceManager, _ qviews.QueryViewKey, parts []*viewpb.QueryViewOfPartition) []pkoracle.PKFilterTarget {
