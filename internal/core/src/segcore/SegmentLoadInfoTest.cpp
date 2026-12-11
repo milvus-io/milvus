@@ -2260,8 +2260,8 @@ TEST_F(SegmentLoadInfoTest, LoadDiffHasChangesWithTextIndexesToLoad) {
     LoadDiff diff;
     EXPECT_FALSE(diff.HasChanges());
 
-    diff.text_indexes_to_load[FieldId(101)] =
-        PreparedTextIndexLoad::Prepare(proto::indexcgo::LoadTextIndexInfo{});
+    diff.text_indexes_to_load[FieldId(101)] = PreparedTextIndexLoad::Prepare(
+        std::make_shared<proto::indexcgo::LoadTextIndexInfo>());
     EXPECT_TRUE(diff.HasChanges());
 }
 
@@ -2277,8 +2277,8 @@ TEST_F(SegmentLoadInfoTest, LoadDiffHasChangesWithTextIndexesToCreate) {
 TEST_F(SegmentLoadInfoTest, LoadDiffToStringIncludesTextIndexes) {
     // Test that ToString includes text index fields
     LoadDiff diff;
-    diff.text_indexes_to_load[FieldId(101)] =
-        PreparedTextIndexLoad::Prepare(proto::indexcgo::LoadTextIndexInfo{});
+    diff.text_indexes_to_load[FieldId(101)] = PreparedTextIndexLoad::Prepare(
+        std::make_shared<proto::indexcgo::LoadTextIndexInfo>());
     diff.text_indexes_to_create.emplace(FieldId(102), TextIndexBuildInfo{});
 
     std::string str = diff.ToString();
@@ -5406,4 +5406,15 @@ TEST_F(SegmentLoadInfoTest, PlansInventoryOnlySchemaRemovals) {
     existing.text_indexes.clear();
     EXPECT_EQ(diff.schema_text_indexes_to_drop,
               (std::vector<IndexKey>{removed}));
+}
+
+TEST_F(SegmentLoadInfoTest, PreparedTextIndexRetainsConvertedMetadata) {
+    auto info = std::make_shared<proto::indexcgo::LoadTextIndexInfo>();
+    info->set_warmup_policy("disable");
+    info->add_files("text-index-file");
+    const auto* original = info.get();
+    const auto prepared = PreparedTextIndexLoad::Prepare(std::move(info));
+    EXPECT_EQ(prepared.info.get(), original);
+    EXPECT_EQ(prepared.info->warmup_policy(), "disable");
+    EXPECT_EQ(prepared.info->files(0), "text-index-file");
 }
