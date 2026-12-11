@@ -25,6 +25,7 @@
 #include "milvus-storage/manifest.h"
 #include "pb/schema.pb.h"
 #include "segcore/SegcoreConfig.h"
+#include "segcore/IndexConfigGenerator.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/SegmentLoadInfo.h"
 #include "segcore/Utils.h"
@@ -1107,11 +1108,11 @@ SegmentLoadInfo::ComputeInterimIndexes(
             existing.interim_index_fields.contains(field_id)) {
             return false;
         }
-        const auto type = (*fields)[field_id].get_data_type();
-        return type == DataType::VECTOR_FLOAT ||
-               type == DataType::VECTOR_FLOAT16 ||
-               type == DataType::VECTOR_BFLOAT16 ||
-               type == DataType::VECTOR_SPARSE_U32_F32;
+        const auto& index_meta = fields->index_meta();
+        return index_meta && index_meta->HasField(field_id) &&
+               VecIndexConfig::SupportsInterimIndex(
+                   (*fields)[field_id].get_data_type(),
+                   index_meta->GetFieldIndexMeta(field_id));
     };
     std::unordered_set<FieldId> planned_fields;
     auto add_group = [&](const std::vector<FieldId>& field_ids,
