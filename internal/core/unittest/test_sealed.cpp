@@ -6863,6 +6863,46 @@ TEST(SealedSegmentCowState, ResolvesCompleteVortexGroupsPerSchemaSnapshot) {
     EXPECT_EQ(sealed->TestResolveVortexColumnGroupLocalFormats(groups, schema),
               expected);
 
+    proto::segcore::SegmentLoadInfo load_proto;
+    load_proto.set_manifest_path("/test/manifest");
+    SegmentLoadInfo load_info(load_proto, schema);
+    load_info.SetColumnGroupsForTesting(groups);
+    LoadDiff diff;
+    diff.column_groups_to_load = {{2, {FieldId(101)}}, {7, {FieldId(100)}}};
+    diff.column_groups_to_lazyload = {{2, {FieldId(102)}}};
+    diff.column_groups_to_lazyreplace = {{3, {FieldId(103)}}};
+    const auto physical =
+        sealed->TestPrepareColumnGroupLoads(load_info, diff, schema);
+    EXPECT_EQ(physical.formats, expected);
+    EXPECT_TRUE(physical.lazyload.empty());
+    ASSERT_EQ(physical.load.size(), 2);
+    EXPECT_EQ(physical.load[0], diff.column_groups_to_load[1]);
+    EXPECT_EQ(physical.load[1].first, 2);
+    EXPECT_EQ(physical.load[1].second,
+              (std::vector<FieldId>{FieldId(101), FieldId(102)}));
+    EXPECT_EQ(physical.lazyreplace, diff.column_groups_to_lazyreplace);
+    // Logical actions retain their original projections for offsets/retirement.
+    EXPECT_EQ(diff.column_groups_to_load[0].second,
+              (std::vector<FieldId>{FieldId(101)}));
+    EXPECT_EQ(diff.column_groups_to_lazyload[0].second,
+              (std::vector<FieldId>{FieldId(102)}));
+
+    diff.column_groups_to_replace = {{2, {FieldId(102)}}};
+    const auto replacement =
+        sealed->TestPrepareColumnGroupLoads(load_info, diff, schema);
+    ASSERT_EQ(replacement.replace.size(), 1);
+    EXPECT_EQ(replacement.replace[0], physical.load[1]);
+    ASSERT_EQ(replacement.load.size(), 1);
+    EXPECT_EQ(replacement.load[0], physical.load[0]);
+
+    diff.deferred_column_groups.insert(diff.column_groups_to_load[0]);
+    const auto deferred =
+        sealed->TestPrepareColumnGroupLoads(load_info, diff, schema);
+    EXPECT_EQ(deferred.formats[2], Format::Default);
+    EXPECT_EQ(deferred.load, diff.column_groups_to_load);
+    EXPECT_EQ(deferred.lazyload, diff.column_groups_to_lazyload);
+    EXPECT_EQ(deferred.replace, diff.column_groups_to_replace);
+
     // A Raw alias excludes its entire group, including a Vortex-only projection.
     schema_proto.mutable_fields(2)->mutable_type_params(0)->set_value(
         LOCAL_FORMAT_RAW);
