@@ -349,11 +349,105 @@ TEST_F(SegmentResourceEstimatorTest,
     EXPECT_EQ(estimate.added_memory_bytes, resident + payload);
     EXPECT_EQ(estimate.added_disk_bytes, payload);
     EXPECT_EQ(estimate.resources.max_memory_bytes,
-              resident + payload + scratch);
+              resident + payload + scratch + 2000);
     EXPECT_EQ(estimate.resources.max_disk_bytes, payload);
     const auto aggregated = AggregateSegmentLoadResources(&estimate.profile, 1);
     EXPECT_EQ(aggregated.memory_bytes, estimate.resources.max_memory_bytes);
     EXPECT_EQ(aggregated.disk_bytes, estimate.resources.max_disk_bytes);
+}
+
+TEST_F(SegmentResourceEstimatorTest, MmapTextBuildReservesHeapSourceOnce) {
+    proto::cgo::BatchLoadResourceRequest request;
+    auto* input = AddFieldSegment(request, proto::schema::Int64, 1000);
+    input->mutable_schema()->mutable_fields(0)->set_is_primary_key(true);
+    auto* group = input->add_fields();
+    group->set_fieldid(
+        100);  // Group IDs are not field IDs when children exist.
+    group->add_binlogs()->set_memory_size(4096);
+    LoadDiff diff;
+    diff.field_mmap_defaults = std::pair{false, false};
+    for (int64_t id : {101, 102}) {
+        auto* field = input->mutable_schema()->add_fields();
+        field->set_fieldid(id);
+        field->set_name("text_" + std::to_string(id));
+        field->set_data_type(proto::schema::VarChar);
+        auto* length = field->add_type_params();
+        length->set_key("max_length");
+        length->set_value("200");
+        group->add_child_fields(id);
+        diff.text_indexes_to_create.emplace(FieldId(id),
+                                            TextIndexBuildInfo{true, {}});
+    }
+    auto* vector = input->mutable_schema()->add_fields();
+    vector->set_fieldid(103);
+    vector->set_name("vector");
+    vector->set_data_type(proto::schema::FloatVector);
+    auto* dim = vector->add_type_params();
+    dim->set_key("dim");
+    dim->set_value("16");
+    group->add_child_fields(103);
+    auto schema = Schema::ParseFrom(input->schema());
+    auto layout = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope::FromLegacySchema(*schema));
+    proto::segcore::SegmentLoadInfo info;
+    info.set_num_of_rows(100);
+    SegmentLoadInfo target(info, layout);
+    const auto retained =
+        EstimateLoadDiffResources(request, target, diff, layout);
+    const auto scratch = tantivy::DEFAULT_OVERALL_MEMORY_BUDGET_IN_BYTES;
+    const auto resident = 2 * (index::kScalarIndexFixedResidentBytes + 16u);
+    EXPECT_EQ(retained.resources.max_memory_bytes, resident + scratch + 4096);
+    EXPECT_EQ(AggregateSegmentLoadResources(&retained.profile, 1).memory_bytes,
+              retained.resources.max_memory_bytes);
+
+    // One new projection already charges the shared descriptor's heap payload.
+    diff.binlogs_to_load.emplace_back(std::vector<FieldId>{FieldId(101)},
+                                      *group);
+    const auto loaded =
+        EstimateLoadDiffResources(request, target, diff, layout);
+    auto raw_diff = diff;
+    raw_diff.text_indexes_to_create.clear();
+    const auto raw =
+        EstimateLoadDiffResources(request, target, raw_diff, layout);
+    EXPECT_EQ(
+        loaded.resources.max_memory_bytes - raw.resources.max_memory_bytes,
+        resident + scratch);
+
+    // Mmap vector projection does not cover the retained heap text source.
+    diff.binlogs_to_load.clear();
+    diff.field_mmap_defaults = std::pair{false, true};
+    diff.binlogs_to_load.emplace_back(std::vector<FieldId>{FieldId(103)},
+                                      *group);
+    auto vector_only = diff;
+    vector_only.text_indexes_to_create.clear();
+    const auto vector_raw =
+        EstimateLoadDiffResources(request, target, vector_only, layout);
+    const auto vector_build =
+        EstimateLoadDiffResources(request, target, diff, layout);
+    EXPECT_EQ(vector_build.resources.max_memory_bytes -
+                  vector_raw.resources.max_memory_bytes,
+              resident + scratch + 4096);
+
+    // An unrelated PK happens to have the same ID as the source group.
+    diff.binlogs_to_load.clear();
+    diff.binlogs_to_load.emplace_back(std::vector<FieldId>{FieldId(100)},
+                                      input->fields(0));
+    auto pk_only = diff;
+    pk_only.text_indexes_to_create.clear();
+    const auto pk_raw =
+        EstimateLoadDiffResources(request, target, pk_only, layout);
+    const auto pk_build =
+        EstimateLoadDiffResources(request, target, diff, layout);
+    EXPECT_EQ(
+        pk_build.resources.max_memory_bytes - pk_raw.resources.max_memory_bytes,
+        resident + scratch + 4096);
+
+    diff.binlogs_to_load.clear();
+    diff.field_mmap_defaults = std::pair{true, true};
+    const auto mapped =
+        EstimateLoadDiffResources(request, target, diff, layout);
+    // Changing defaults does not prove the retained column was mmap-backed.
+    EXPECT_EQ(mapped.resources.max_memory_bytes, resident + scratch + 4096);
 }
 
 TEST_F(SegmentResourceEstimatorTest, DiffUsesCapturedSchemaAndMmap) {
