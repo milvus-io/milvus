@@ -240,7 +240,7 @@ TEST_F(SegmentResourceEstimatorTest, TextDiffChargesNewReaderAndElementBitmap) {
         for (bool mmap : {false, true}) {
             load->set_enable_mmap(mmap);
             diff.text_indexes_to_load[FieldId(102)] =
-                PreparedTextIndexLoad::Prepare(*load);
+                PreparedTextIndexLoad::Prepare(load);
             const auto estimate =
                 EstimateLoadDiffResources(request, target, diff, layout, 1.5);
             EXPECT_EQ(estimate.added_memory_bytes,

@@ -65,7 +65,7 @@ struct PreparedTextIndexLoad {
     bool lazy{false};
 
     static PreparedTextIndexLoad
-    Prepare(const proto::indexcgo::LoadTextIndexInfo& info);
+    Prepare(std::shared_ptr<proto::indexcgo::LoadTextIndexInfo> info);
 };
 
 // Both projections come from the same immutable manifest revision. A populated

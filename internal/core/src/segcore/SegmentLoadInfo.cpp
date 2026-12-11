@@ -972,8 +972,7 @@ TextIndexBuildInfo::Prepare(const SealedFieldLayout& fields, FieldId field_id) {
 
 PreparedTextIndexLoad
 PreparedTextIndexLoad::Prepare(
-    const proto::indexcgo::LoadTextIndexInfo& source) {
-    auto info = std::make_shared<proto::indexcgo::LoadTextIndexInfo>(source);
+    std::shared_ptr<proto::indexcgo::LoadTextIndexInfo> info) {
     const auto warmup =
         getCacheWarmupPolicy(info->warmup_policy(), false, true);
     info->set_warmup_policy(WarmupPolicyToString(warmup));
@@ -1000,7 +999,7 @@ SegmentLoadInfo::ComputeDiffTextIndexes(LoadDiff& diff,
         if (current == nullptr || HasTextIndexCreated(fid) ||
             !TextStatsLoadIdentityEqual(*current, stats)) {
             diff.text_indexes_to_load[fid] = PreparedTextIndexLoad::Prepare(
-                *new_info.ConvertTextIndexStatsToLoadTextIndexInfo(
+                new_info.ConvertTextIndexStatsToLoadTextIndexInfo(
                     stats, fid, fields));
         }
     }
