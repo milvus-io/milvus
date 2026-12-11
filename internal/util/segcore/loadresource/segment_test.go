@@ -18,10 +18,12 @@ package loadresource
 
 import (
 	"context"
+	"errors"
 	"math"
 	"strconv"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
@@ -33,6 +35,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func TestResourceEstimateRequestUsesIndexArtifact(t *testing.T) {
@@ -1008,6 +1011,9 @@ func TestPreparedResourcesSplitNativeAndAncillary(t *testing.T) {
 }
 
 func TestPreparedResourceRequestOmitsCapturedIndexes(t *testing.T) {
+	lookupError := errors.New("schema lookup requested")
+	lookup := mockey.Mock(typeutil.CreateSchemaHelper).Return(nil, lookupError).Build()
+	defer lookup.UnPatch()
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64}}}
 	info := &querypb.SegmentLoadInfo{IndexInfos: []*querypb.FieldIndexInfo{{FieldID: 100, IndexFilePaths: []string{"already-captured"}}}}
 	blob, err := MarshalPreparedResourceEstimateRequest(context.Background(), schema, info, DefaultSegmentLoadingEstimateOptions())
@@ -1016,6 +1022,11 @@ func TestPreparedResourceRequestOmitsCapturedIndexes(t *testing.T) {
 	require.NoError(t, proto.Unmarshal(blob, &request))
 	require.Empty(t, request.GetSegments()[0].GetIndexes())
 	require.Len(t, info.GetIndexInfos(), 1)
+	require.Zero(t, lookup.Times(), "prepared requests must not build schema lookups")
+
+	_, err = MarshalResourceEstimateRequest(context.Background(), []*schemapb.CollectionSchema{schema}, []*querypb.SegmentLoadInfo{info}, false, false, false, false)
+	require.ErrorIs(t, err, lookupError, "stateless requests must still validate schema lookups")
+	require.Equal(t, 1, lookup.Times())
 }
 
 func TestLoadingExtrasSaturate(t *testing.T) {
