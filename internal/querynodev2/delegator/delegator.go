@@ -1074,9 +1074,10 @@ func (sd *shardDelegator) GetDeleteBufferSize() (entryNum int64, memorySize int6
 }
 
 type subTask[T any] struct {
-	req      T
-	targetID int64
-	worker   cluster.Worker
+	req          T
+	targetID     int64
+	worker       cluster.Worker
+	nodeNotFound bool
 }
 
 func organizeSubTask[T any](ctx context.Context,
@@ -1103,6 +1104,7 @@ func organizeSubTask[T any](ctx context.Context,
 		// Unavailable-segment placeholders have no worker. Looking up node -1
 		// would unnecessarily query the session registry before failing.
 		var worker cluster.Worker
+		var nodeNotFound bool
 		if workerID != -1 {
 			var err error
 			worker, err = sd.workerManager.GetWorker(ctx, workerID)
@@ -1112,16 +1114,18 @@ func organizeSubTask[T any](ctx context.Context,
 					mlog.Int64s("segments", segmentIDs),
 					mlog.Err(err),
 				)
-				if scope == querypb.DataScope_Historical && errors.Is(err, merr.ErrNodeNotFound) {
+				if scope == querypb.DataScope_Historical && workerID != paramtable.GetNodeID() && errors.Is(err, merr.ErrNodeNotFound) {
 					sd.markNodeOffline(workerID)
+					nodeNotFound = true
 				}
 			}
 		}
 
 		result = append(result, subTask[T]{
-			req:      req,
-			targetID: workerID,
-			worker:   worker,
+			req:          req,
+			targetID:     workerID,
+			worker:       worker,
+			nodeNotFound: nodeNotFound,
 		})
 		return nil
 	}
@@ -1454,7 +1458,7 @@ func (sd *shardDelegator) UpdateSchema(ctx context.Context, schema *schemapb.Col
 
 	// PinOnlineSegments can leave an empty group for an offline sealed worker.
 	// Keep the local streaming worker as a target even when it has no segments.
-	sealed = lo.Filter(sealed, func(item SnapshotItem, _ int) bool { return len(item.Segments) > 0 })
+	sealed = lo.Filter(sealed, func(item SnapshotItem, _ int) bool { return len(item.Segments) > 0 && item.NodeID > 0 })
 
 	mlog.Info(ctx, "update schema targets...",
 		mlog.Int("sealedNum", len(sealed)),
@@ -1483,6 +1487,11 @@ func (sd *shardDelegator) UpdateSchema(ctx context.Context, schema *schemapb.Col
 	if err != nil {
 		return err
 	}
+	// Skip gone historical workers that were just marked offline above; their
+	// segments will reload with the new schema on a live worker.
+	tasks = lo.Filter(tasks, func(task subTask[*querypb.UpdateSchemaRequest], _ int) bool {
+		return !task.nodeNotFound
+	})
 
 	_, err = executeSubTasks(ctx, tasks, nil, func(ctx context.Context, req *querypb.UpdateSchemaRequest, worker cluster.Worker) (*StatusWrapper, error) {
 		var status *commonpb.Status

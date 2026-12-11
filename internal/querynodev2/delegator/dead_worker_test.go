@@ -18,24 +18,32 @@ package delegator
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	ubatomic "go.uber.org/atomic"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querynodev2/cluster"
+	"github.com/milvus-io/milvus/internal/querynodev2/delegator/deletebuffer"
+	"github.com/milvus-io/milvus/internal/querynodev2/segments"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/lifetime"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 )
 
 func TestDistribution_MarkOfflineNode(t *testing.T) {
@@ -346,4 +354,157 @@ func TestSyncIndexMeta_SkipsGoneWorkerOnGetWorkerNodeNotFound(t *testing.T) {
 	infos := []*indexpb.IndexInfo{{CollectionID: 1000, FieldID: 101, IndexID: 1}}
 	err := sd.SyncIndexMeta(context.Background(), infos, 10)
 	require.NoError(t, err)
+}
+
+func TestShouldProbeWorkerOffline_WrappedSegcoreError(t *testing.T) {
+	wrapped := errors.Wrapf(merr.SegcoreError(2027, "external field not loaded"), "stack trace: test")
+	assert.False(t, shouldProbeWorkerOffline(context.Background(), wrapped))
+}
+
+func TestForwardStreamingDeletion_MarksOfflineAndSkipsInvalidEntries(t *testing.T) {
+	paramtable.Init()
+	paramtable.SetNodeID(75)
+
+	for _, tc := range []struct {
+		name    string
+		forward func(sd *shardDelegator, data []*DeleteData)
+	}{
+		{
+			name: "by_bf",
+			forward: func(sd *shardDelegator, data []*DeleteData) {
+				sd.forwardStreamingByBF(context.Background(), data)
+			},
+		},
+		{
+			name: "direct",
+			forward: func(sd *shardDelegator, data []*DeleteData) {
+				sd.forwardStreamingDirect(context.Background(), data)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			qv := NewChannelQueryView(nil, map[int64]int64{1: 100}, []int64{10}, 100)
+			dist := NewDistribution("ch-forward-"+tc.name, qv)
+			dist.AddDistributions(SegmentEntry{SegmentID: 1, PartitionID: 10, NodeID: 84, Version: 1})
+			dist.SyncTargetVersion(&querypb.SyncAction{
+				TargetVersion:         100,
+				SealedInTarget:        []int64{1},
+				SealedSegmentRowCount: map[int64]int64{1: 100},
+			}, []int64{10})
+			require.True(t, dist.Serviceable())
+
+			var calledNodes sync.Map
+			var getWorkerCalls atomic.Int32
+			mgr := cluster.NewWorkerManager(func(_ context.Context, nodeID int64) (cluster.Worker, error) {
+				calledNodes.Store(nodeID, true)
+				getWorkerCalls.Add(1)
+				return nil, merr.WrapErrNodeNotFound(nodeID, "querynode session not found")
+			})
+
+			sd := &shardDelegator{
+				collectionID:  1000,
+				vchannelName:  "ch-forward-" + tc.name,
+				distribution:  dist,
+				workerManager: mgr,
+			}
+
+			delData := []*DeleteData{{
+				PartitionID: 10,
+				PrimaryKeys: []storage.PrimaryKey{storage.NewInt64PrimaryKey(1)},
+				Timestamps:  []uint64{100},
+				RowCount:    1,
+			}}
+
+			// First delete batch hits ErrNodeNotFound for dead worker 84 and marks it offline.
+			tc.forward(sd, delData)
+			assert.False(t, dist.Serviceable())
+			assert.True(t, dist.sealedSegments[1].Offline)
+			assert.Equal(t, int32(1), getWorkerCalls.Load())
+
+			// Subsequent delete batch skips the empty NodeID=-1 offline group without calling GetWorker.
+			tc.forward(sd, delData)
+			assert.Equal(t, int32(1), getWorkerCalls.Load())
+			_, calledInvalid := calledNodes.Load(int64(-1))
+			assert.False(t, calledInvalid)
+		})
+	}
+}
+
+func TestUpdateSchema_SkipsGoneWorkerOnErrNodeNotFound(t *testing.T) {
+	paramtable.Init()
+	paramtable.SetNodeID(75)
+
+	newTestDelegator := func(t *testing.T, mgr cluster.Manager) (*shardDelegator, *distribution, *schemapb.CollectionSchema) {
+		t.Helper()
+		qv := NewChannelQueryView(nil, map[int64]int64{1: 100, 2: 100}, []int64{10}, 100)
+		dist := NewDistribution("ch-update-schema", qv)
+		dist.AddDistributions(
+			SegmentEntry{SegmentID: 1, PartitionID: 10, NodeID: 84, Version: 1},
+			SegmentEntry{SegmentID: 2, PartitionID: 10, NodeID: 85, Version: 1},
+		)
+		dist.SyncTargetVersion(&querypb.SyncAction{
+			TargetVersion:         100,
+			SealedInTarget:        []int64{1, 2},
+			SealedSegmentRowCount: map[int64]int64{1: 100, 2: 100},
+		}, []int64{10})
+
+		oldSchema := newFunctionRuntimeTestSchema()
+		sd := &shardDelegator{
+			collectionID:               1000,
+			vchannelName:               "ch-update-schema",
+			collection:                 segments.NewCollectionWithoutSegcoreForTest(1000, oldSchema),
+			lifetime:                   lifetime.NewLifetime(lifetime.Working),
+			distribution:               dist,
+			workerManager:              mgr,
+			deleteBuffer:               deletebuffer.NewListDeleteBuffer[*deletebuffer.Item](0, 0, []string{"75", "ch-update-schema"}),
+			tsCond:                     syncutil.NewContextCond(&sync.Mutex{}),
+			latestRequiredMVCCTimeTick: ubatomic.NewUint64(0),
+		}
+		t.Cleanup(sd.Close)
+		return sd, dist, newFunctionRuntimeTestSchemaWithVersion(1)
+	}
+
+	t.Run("gone_remote_worker_is_marked_offline_and_skipped", func(t *testing.T) {
+		liveWorker := cluster.NewMockWorker(t)
+		liveWorker.EXPECT().IsHealthy().Return(true)
+		liveWorker.EXPECT().UpdateSchema(mock.Anything, mock.AnythingOfType("*querypb.UpdateSchemaRequest")).Return(merr.Success(), nil).Once()
+
+		localWorker := cluster.NewMockWorker(t)
+		localWorker.EXPECT().IsHealthy().Return(true)
+		localWorker.EXPECT().UpdateSchema(mock.Anything, mock.AnythingOfType("*querypb.UpdateSchemaRequest")).Return(merr.Success(), nil).Once()
+
+		mgr := cluster.NewWorkerManager(func(_ context.Context, nodeID int64) (cluster.Worker, error) {
+			switch nodeID {
+			case 75:
+				return localWorker, nil
+			case 85:
+				return liveWorker, nil
+			default:
+				return nil, merr.WrapErrNodeNotFound(nodeID, "querynode session not found")
+			}
+		})
+
+		sd, dist, newSchema := newTestDelegator(t, mgr)
+		collectionManager := segments.NewMockCollectionManager(t)
+		collectionManager.EXPECT().UpdateSchema(int64(1000), newSchema, uint64(100)).Run(func(int64, *schemapb.CollectionSchema, uint64) {
+			sd.collection = segments.NewCollectionWithoutSegcoreForTest(1000, newSchema)
+		}).Return(nil).Once()
+		sd.collectionManager = collectionManager
+
+		err := sd.UpdateSchema(context.Background(), newSchema, 100)
+		require.NoError(t, err)
+		assert.False(t, dist.Serviceable())
+		assert.True(t, dist.sealedSegments[1].Offline)
+		assert.False(t, dist.sealedSegments[2].Offline)
+	})
+
+	t.Run("transient_get_worker_error_still_fails", func(t *testing.T) {
+		mgr := cluster.NewWorkerManager(func(_ context.Context, nodeID int64) (cluster.Worker, error) {
+			return nil, merr.WrapErrServiceInternal("etcd transient error")
+		})
+
+		sd, _, newSchema := newTestDelegator(t, mgr)
+		err := sd.UpdateSchema(context.Background(), newSchema, 100)
+		require.Error(t, err)
+	})
 }
