@@ -1979,6 +1979,13 @@ func (s *statsTaskSuite) TestQueryTaskOnWorkerAbortsFrozenExternalStats() {
 	frozen.Properties = append(frozen.Properties, &commonpb.KeyValuePair{Key: common.ExternalCollectionNoRawDataFrozenKey, Value: "true"})
 	mt.AddCollection(&meta.CollectionInfo{ID: s.collID, Schema: frozen})
 
+	// While an applied frozen refresh's schema is visible, stats tasks stay eligible.
+	mt.FrozenRefreshBuildReady = func(collectionID int64, _ *schemapb.CollectionSchema) bool {
+		return collectionID == s.collID
+	}
+	require.False(t, st.shouldDropExternalStatsTask(seg))
+	mt.FrozenRefreshBuildReady = nil
+
 	stm.catalog = &mockeyDataCoordCatalog{}
 	defer mockey.Mock((*mockeyDataCoordCatalog).DropStatsTask).Return(nil).Build().UnPatch()
 	drop := mockey.Mock((*mockeyStatsCluster).DropStats).Return(nil).Build()

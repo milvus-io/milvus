@@ -15,7 +15,9 @@
 package packed
 
 import (
+	"cmp"
 	"context"
+	"slices"
 	"strconv"
 	"time"
 
@@ -98,6 +100,8 @@ type ExternalFetchOptions struct {
 	CollectionID  int64
 	ExternalSpec  string // raw external_spec JSON (C++ derives extfs + format props)
 	NoRawDataMode bool
+	// FrozenParquetBaseline contains every owned range of each surviving file.
+	FrozenParquetBaseline SegmentFragments
 	// RowLimit caps rows per fragment when splitting large files. Zero (or
 	// negative) falls back to DefaultFragmentRowLimit.
 	RowLimit int64
@@ -236,6 +240,36 @@ func FetchFragmentsFromExternalSourceWithRange(
 	}
 
 	getFileInfoStart := time.Now()
+	// The planner assigns all segments referencing a surviving Parquet file
+	// to one task. Its published ranges therefore describe the whole immutable
+	// object, even if the current fragment-size setting has since changed.
+	var known map[string][]Fragment
+	if format == specutil.FormatParquet && len(opts.FrozenParquetBaseline) > 0 {
+		known = make(map[string][]Fragment)
+		for _, fragments := range opts.FrozenParquetBaseline {
+			for _, f := range fragments {
+				known[f.FilePath] = append(known[f.FilePath], f)
+			}
+		}
+		for i, fi := range fileInfos {
+			ranges := known[fi.FilePath]
+			if len(ranges) == 0 {
+				continue
+			}
+			slices.SortFunc(ranges, func(a, b Fragment) int { return cmp.Compare(a.StartRow, b.StartRow) })
+			var end int64
+			for _, f := range ranges {
+				if f.StartRow != end || f.EndRow <= end {
+					return nil, merr.WrapErrDataIntegrityMsg("invalid published Parquet ranges for %s", fi.FilePath)
+				}
+				end = f.EndRow
+			}
+			if fi.NumRows > 0 && fi.NumRows != end {
+				return nil, merr.WrapErrDataIntegrityMsg("published Parquet row count changed for %s", fi.FilePath)
+			}
+			fileInfos[i].NumRows = end
+		}
+	}
 	var rowCounts []int64
 	if isMilvusTableFormat(format) {
 		rowCounts = make([]int64, len(fileInfos))
@@ -261,6 +295,13 @@ func FetchFragmentsFromExternalSourceWithRange(
 	fragmentIDGenerator := NewFragmentIDGenerator(0)
 	var fragments []Fragment
 	for i, fi := range fileInfos {
+		if ranges := known[fi.FilePath]; len(ranges) > 0 {
+			for _, r := range ranges {
+				r.FragmentID = fragmentIDGenerator()
+				fragments = append(fragments, r)
+			}
+			continue
+		}
 		if skipZeroRowParquet && rowCounts[i] == 0 {
 			skippedZeroRowFiles++
 			continue
