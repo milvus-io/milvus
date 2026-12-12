@@ -292,6 +292,11 @@ func (st *StatsTask) shouldDropExternalStatsTask(segment *meta.SegmentInfo) bool
 		if !st.Meta.IsFrozenCollectionBuildAllowed(collection.ID, collection.Schema) {
 			return true
 		}
+		if meta.IsFrozenRefreshCandidate(segment) {
+			if _, _, ok := st.Meta.ResolveExternalSourceForBuild(segment, collection.Schema); !ok {
+				return true
+			}
+		}
 		if st.GetSubJobType() != indexpb.StatsSubJob_TextIndexJob &&
 			st.GetSubJobType() != indexpb.StatsSubJob_JsonKeyIndexJob {
 			return true
@@ -668,7 +673,20 @@ func (st *StatsTask) prepareJobRequest(ctx context.Context, segment *meta.Segmen
 		return nil, merr.Wrap(err, "failed to allocate log IDs")
 	}
 
-	_, readBasis := taskresource.StatsInputSizes(segment, collInfo.Schema, st.GetSubJobType())
+	buildSchema := collInfo.Schema
+	if meta.IsFrozenRefreshCandidate(segment) || typeutil.IsExternalCollectionNoRawDataFrozen(collInfo.Schema) {
+		externalSource, externalSpec, ok := st.Meta.ResolveExternalSourceForBuild(segment, collInfo.Schema)
+		if !ok {
+			return nil, merr.WrapErrServiceNotReadyMsg("frozen refresh external source not ready for segment %d", segment.GetID())
+		}
+		if externalSource != buildSchema.GetExternalSource() || externalSpec != buildSchema.GetExternalSpec() {
+			buildSchema = proto.Clone(collInfo.Schema).(*schemapb.CollectionSchema)
+			buildSchema.ExternalSource = externalSource
+			buildSchema.ExternalSpec = externalSpec
+		}
+	}
+
+	_, readBasis := taskresource.StatsInputSizes(segment, buildSchema, st.GetSubJobType())
 	req := &workerpb.CreateStatsRequest{
 		ClusterID:       Params.CommonCfg.ClusterPrefix.GetValue(),
 		TaskID:          st.GetTaskID(),
@@ -677,7 +695,7 @@ func (st *StatsTask) prepareJobRequest(ctx context.Context, segment *meta.Segmen
 		InsertChannel:   segment.GetInsertChannel(),
 		SegmentID:       segment.GetID(),
 		StorageConfig:   meta.CreateStorageConfig(),
-		Schema:          collInfo.Schema,
+		Schema:          buildSchema,
 		SubJobType:      st.GetSubJobType(),
 		TargetSegmentID: st.GetTargetSegmentID(),
 		InsertLogs:      segment.GetBinlogs(),

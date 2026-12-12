@@ -1302,6 +1302,18 @@ func TestNoRawDataRootCoordFreezeTransition(t *testing.T) {
 	require.ErrorIs(t, err, merr.ErrParameterInvalid)
 	require.ErrorContains(t, err, "read-only")
 
+	// External refresh schema update with a stale CollectionID (drop + recreate race) must fail closed.
+	sent = nil
+	err = core.broadcastAlterCollectionForAlterCollection(t.Context(), &milvuspb.AlterCollectionRequest{
+		DbName: coll.DBName, CollectionName: coll.Name, CollectionID: coll.CollectionID + 999,
+		Properties: []*commonpb.KeyValuePair{
+			{Key: common.CollectionExternalSource, Value: "s3://bucket/stale/"},
+			{Key: common.CollectionExternalSpec, Value: `{"format":"parquet"}`},
+		},
+	})
+	require.ErrorIs(t, err, merr.ErrCollectionNotFound)
+	require.Nil(t, sent)
+
 	// 4. Truncate, CreatePartition, DropPartition, and RenameCollection are also rejected on frozen collections.
 	err = core.broadcastTruncateCollection(t.Context(), &milvuspb.TruncateCollectionRequest{
 		DbName: coll.DBName, CollectionName: coll.Name,
