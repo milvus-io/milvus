@@ -358,11 +358,27 @@ func (s *MixCompactionTaskStorageV2Suite) testCompactSizesBloomFilterPerOutputSe
 	s.task.compactionParams.EnableDeferredBloomFilter = enabled
 	s.task.compactionParams.StorageVersion = version
 	s.task.compactionParams.UseLoonFFI = version == storage.StorageV3
-	// Each input fits in one record. A one-byte target forces rotation before
-	// the next record, producing differently sized output segments.
+	// Three int64 columns and a VarChar offset cost 28 bytes per row.
+	// Give the 100- and 200-row inputs 100,000 bytes each before batch
+	// overhead. The target leaves room for offsets and validity buffers,
+	// but the next input's first row cannot fit.
 	rows := []int64{100, 200, 30}
 	const inputRows = 330
-	s.task.plan.MaxSize = 1
+	s.task.plan.MaxSize = 100_200
+	fullSchema := s.task.plan.GetSchema()
+	payloadField := proto.Clone(typeutil.GetField(fullSchema, VarCharField)).(*schemapb.FieldSchema)
+	for _, param := range payloadField.GetTypeParams() {
+		if param.GetKey() == common.MaxLengthKey {
+			param.Value = "1024"
+		}
+	}
+	schema := &schemapb.CollectionSchema{Name: fullSchema.GetName(), Fields: []*schemapb.FieldSchema{
+		typeutil.GetField(fullSchema, common.RowIDField),
+		typeutil.GetField(fullSchema, common.TimeStampField),
+		typeutil.GetField(fullSchema, Int64Field),
+		payloadField,
+	}}
+	s.task.plan.Schema = schema
 	s.task.plan.SegmentBinlogs = nil
 	statsBlobs := make(map[string][]byte)
 	if version == storage.StorageV2 {
@@ -376,15 +392,26 @@ func (s *MixCompactionTaskStorageV2Suite) testCompactSizesBloomFilterPerOutputSe
 		})
 	}
 	alloc := allocator.NewLocalAllocator(100, math.MaxInt64)
+	ts := int64(tsoutil.ComposeTSByTime(getMilvusBirthday()))
 	for i, n := range rows {
 		seed := int64(1000 * (i + 1))
-		s.initMultiRowsSegBuffer(seed, n, 1)
-		kvs, fBinlogs, err := serializeWrite(context.TODO(), alloc, s.segWriter)
+		writer, err := NewSegmentWriter(schema, n, int(n), seed, PartitionID, CollectionID, nil)
+		s.Require().NoError(err)
+		payload := strings.Repeat("x", []int{972, 472, 972}[i])
+		for pk := seed; pk < seed+n; pk++ {
+			s.Require().NoError(writer.Write(&storage.Value{
+				PK: storage.NewInt64PrimaryKey(pk), Timestamp: ts,
+				Value: map[int64]any{common.RowIDField: pk, common.TimeStampField: ts, Int64Field: pk, VarCharField: payload},
+			}))
+		}
+		kvs, fBinlogs, err := serializeWrite(context.TODO(), alloc, writer)
 		s.Require().NoError(err)
 		s.mockBinlogIO.EXPECT().Download(mock.Anything, mock.MatchedBy(func(keys []string) bool {
 			left, right := lo.Difference(keys, lo.Keys(kvs))
 			return len(left) == 0 && len(right) == 0
-		})).Return(lo.Values(kvs), nil).Once()
+		})).RunAndReturn(func(_ context.Context, keys []string) ([][]byte, error) {
+			return downloadValuesForPathsForTest(kvs, keys)
+		}).Once()
 		s.task.plan.SegmentBinlogs = append(s.task.plan.SegmentBinlogs, &datapb.CompactionSegmentBinlogs{
 			CollectionID: 1,
 			SegmentID:    seed,

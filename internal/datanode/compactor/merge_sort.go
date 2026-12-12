@@ -145,7 +145,11 @@ func mergeSortMultipleSegments(ctx context.Context,
 	if lineage != nil {
 		output = &mergeTextSizeWriter{MultiSegmentWriter: writer, lineage: lineage}
 	}
-	if _, err = storage.MergeSort(compactionParams.BinLogMaxSize, writerSchema, segmentReaders, output, predicate, sortByFields); err != nil {
+	batchSize := compactionParams.BinLogMaxSize
+	if maxSize := plan.GetMaxSize(); maxSize > 0 {
+		batchSize = min(batchSize, uint64(maxSize))
+	}
+	if _, err = storage.MergeSort(batchSize, writerSchema, segmentReaders, output, predicate, sortByFields); err != nil {
 		// segmentReaders[i] is built from binlogs[i], so the reader index the
 		// error names, when it names one, indexes into this list.
 		segmentIDs := make([]int64, len(binlogs))

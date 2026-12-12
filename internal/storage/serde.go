@@ -1683,34 +1683,34 @@ func deserializeElementNullableArrayOfVector(
 	return field, nil
 }
 
-func newSingleFieldRecordWriter(field *schemapb.FieldSchema, writer io.Writer, opts ...RecordWriterOptions) (*singleFieldRecordWriter, error) {
-	// calculate memory expansion ratio
-	// arrays are serialized by protobuf, where int values may be compacted, see https://protobuf.dev/reference/go/size
-	// to correct the actual size, we need to multiply the memory expansion ratio accordingly.
-	determineMemoryExpansionRatio := func(field *schemapb.FieldSchema) int {
-		if field.DataType == schemapb.DataType_Array {
-			if typeutil.IsNativeListArrayField(field) {
-				return 1
-			}
-			elementType := field.GetElementType()
-			if typeutil.IsNestedArrayTypeSchema(field.GetTypeSchema()) {
-				typeSchema := field.GetTypeSchema()
-				for typeSchema.GetArrayElement() != nil {
-					typeSchema = typeSchema.GetArrayElement()
-				}
-				elementType = typeSchema.GetLeafType()
-			}
-			switch elementType {
-			case schemapb.DataType_Int16:
-				return 2
-			case schemapb.DataType_Int32:
-				return 4
-			case schemapb.DataType_Int64, schemapb.DataType_Timestamptz:
-				return 8
-			}
+// LegacyBinlogFieldSizeMultiplier converts encoded Arrow bytes to the size
+// reported by the V1 binlog writer. Protobuf can store array integers as varints.
+func LegacyBinlogFieldSizeMultiplier(field *schemapb.FieldSchema) int {
+	if field.DataType == schemapb.DataType_Array {
+		if typeutil.IsNativeListArrayField(field) {
+			return 1
 		}
-		return 1
+		elementType := field.GetElementType()
+		if typeutil.IsNestedArrayTypeSchema(field.GetTypeSchema()) {
+			typeSchema := field.GetTypeSchema()
+			for typeSchema.GetArrayElement() != nil {
+				typeSchema = typeSchema.GetArrayElement()
+			}
+			elementType = typeSchema.GetLeafType()
+		}
+		switch elementType {
+		case schemapb.DataType_Int16:
+			return 2
+		case schemapb.DataType_Int32:
+			return 4
+		case schemapb.DataType_Int64, schemapb.DataType_Timestamptz:
+			return 8
+		}
 	}
+	return 1
+}
+
+func newSingleFieldRecordWriter(field *schemapb.FieldSchema, writer io.Writer, opts ...RecordWriterOptions) (*singleFieldRecordWriter, error) {
 	dim, _ := typeutil.GetDim(field)
 
 	var fieldMetadata arrow.Metadata
@@ -1751,7 +1751,7 @@ func newSingleFieldRecordWriter(field *schemapb.FieldSchema, writer io.Writer, o
 			parquet.WithMaxRowGroupLength(math.MaxInt64), // No additional grouping for now.
 			parquet.WithCompression(compress.Codecs.Zstd),
 			parquet.WithCompressionLevel(3)),
-		memoryExpansionRatio: determineMemoryExpansionRatio(field),
+		memoryExpansionRatio: LegacyBinlogFieldSizeMultiplier(field),
 	}
 	for _, o := range opts {
 		o(w)

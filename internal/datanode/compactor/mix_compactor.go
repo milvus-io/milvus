@@ -117,8 +117,8 @@ func (t *mixCompactionTask) preCompact() error {
 		return merr.WrapErrServiceInternalMsg("compaction plan is illegal, there's no segments in compaction plan, planID = %d", t.GetPlanID())
 	}
 
-	if t.plan.GetMaxSize() == 0 {
-		return merr.WrapErrServiceInternalMsg("compaction plan is illegal, empty maxSize, planID = %d", t.GetPlanID())
+	if t.plan.GetMaxSize() <= 0 {
+		return merr.WrapErrServiceInternalMsg("compaction plan is illegal, nonpositive maxSize, planID = %d", t.GetPlanID())
 	}
 
 	t.collectionID = t.plan.GetSegmentBinlogs()[0].GetCollectionID()
@@ -331,11 +331,9 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 	if lineage != nil {
 		lineage.sources[source].present = existingFields
 		write = func(r storage.Record) error {
-			if err := mWriter.Write(r); err != nil {
-				return err
-			}
-			lineage.recordRange(mWriter.currentSegmentID, source, r, 0, r.Len())
-			return nil
+			return mWriter.writeWithCallback(r, func(segmentID int64, start, end int) {
+				lineage.recordRange(segmentID, source, r, start, end)
+			})
 		}
 	}
 	hasTTLField := t.ttlFieldID >= common.StartOfUserFieldID

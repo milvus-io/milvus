@@ -18,9 +18,14 @@ package compactor
 
 import (
 	"context"
+	"io"
+	"maps"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/apache/arrow/go/v17/arrow"
+	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/mock"
@@ -452,6 +457,204 @@ func (s *MultiSegmentWriterSuite) TestWriteRotatesOnMaxRows() {
 		writer.SetSegmentMaxRows(0)
 		s.Equal([]int64{1000}, write(writer, 1000))
 	})
+}
+
+func (s *MultiSegmentWriterSuite) TestWriteRecordByteBudget() {
+	for _, tc := range []struct {
+		name      string
+		batches   []int
+		wantPKs   [][]int64
+		rowLimit  int64
+		target    *int64
+		oversized bool
+		oneID     bool
+	}{
+		{name: "one batch", batches: []int{7}, wantPKs: [][]int64{{1, 2, 3, 4}, {5, 6, 7}}},
+		{name: "cumulative", batches: []int{3, 4}, wantPKs: [][]int64{{1, 2, 3, 4}, {5, 6, 7}}},
+		{name: "exact fit at EOF", batches: []int{4}, wantPKs: [][]int64{{1, 2, 3, 4}}},
+		{name: "row and byte limits", batches: []int{7}, rowLimit: 3, wantPKs: [][]int64{{1, 2, 3}, {4, 5, 6}, {7}}},
+		{name: "zero byte target", batches: []int{7}, target: lo.ToPtr(int64(0)), wantPKs: [][]int64{{1, 2, 3, 4, 5, 6, 7}}},
+		{name: "negative byte target with row limit", batches: []int{7}, target: lo.ToPtr(int64(-1)), rowLimit: 5, wantPKs: [][]int64{{1, 2, 3, 4, 5}, {6, 7}}},
+		{name: "oversized row on empty segment", batches: []int{2}, oversized: true, wantPKs: [][]int64{{1}, {2}}},
+		{name: "out of segment IDs", batches: []int{7}, oneID: true, wantPKs: [][]int64{{1, 2, 3, 4, 5, 6, 7}}},
+	} {
+		s.Run(tc.name, func() {
+			ctx := context.Background()
+			schema := s.genSimpleSchema()
+			params := s.params
+			params.StorageVersion = storage.StorageV1
+			makeRecord := func(first int64, count int, oversized bool) storage.Record {
+				ts := int64(tsoutil.ComposeTSByTime(getMilvusBirthday()))
+				values := make([]*storage.Value, 0, count)
+				for i := range count {
+					pk := first + int64(i)
+					name := "test_varchar_value"
+					if oversized && i == 0 {
+						name = strings.Repeat("x", 120)
+					}
+					values = append(values, &storage.Value{
+						PK: storage.NewInt64PrimaryKey(pk), Timestamp: ts,
+						Value: map[int64]any{common.RowIDField: pk, common.TimeStampField: ts, 100: pk, 101: name, 102: []float32{1, 2, 3, 4}},
+					})
+				}
+				r, err := storage.ValueSerializer(values, schema)
+				s.Require().NoError(err)
+				return r
+			}
+			batchBytes := func(rows int) int64 {
+				r := makeRecord(1, rows, false)
+				defer r.Release()
+				var bytes uint64
+				for _, field := range schema.GetFields() {
+					bytes += storage.ActualSizeInBytes(r.Column(field.GetFieldID()).Data())
+				}
+				return int64(bytes)
+			}
+			target := batchBytes(4)
+			if len(tc.batches) > 1 {
+				target = batchBytes(3) + batchBytes(1)
+			}
+			if tc.oversized {
+				target = batchBytes(1)
+			}
+			if tc.target != nil {
+				target = *tc.target
+			}
+			segmentAlloc := &testCompactionAllocator{next: 1000}
+			if tc.oneID {
+				segmentAlloc.failAllocOneAt = 2
+			}
+			alloc := NewCompactionAllocator(segmentAlloc, &testCompactionAllocator{next: 2000})
+			blobs := make(map[string][]byte)
+			binlogIO := mock_util.NewMockBinlogIO(s.T())
+			binlogIO.EXPECT().Upload(mock.Anything, mock.Anything).
+				Run(func(_ context.Context, kvs map[string][]byte) { maps.Copy(blobs, kvs) }).Return(nil)
+			writer, err := NewMultiSegmentWriter(ctx, binlogIO, alloc, target, schema, params,
+				1000, s.partitionID, s.collectionID, s.channel, s.batchSize, storage.WithStorageConfig(params.StorageConfig))
+			s.Require().NoError(err)
+			writer.SetSegmentMaxRows(tc.rowLimit)
+			pk := int64(1)
+			for _, size := range tc.batches {
+				r := makeRecord(pk, size, tc.oversized)
+				err = writer.Write(r)
+				r.Release()
+				s.Require().NoError(err)
+				pk += int64(size)
+			}
+			s.Require().NoError(writer.Close())
+			outputs := writer.GetCompactionSegments()
+			s.Require().Len(outputs, len(tc.wantPKs))
+			wantAllocCalls := len(tc.wantPKs)
+			if tc.oneID {
+				wantAllocCalls++
+				s.True(alloc.isSegmentIDBudgetExhausted())
+			}
+			s.Equal(wantAllocCalls, segmentAlloc.allocOneCalls)
+			download := storage.WithDownloader(func(_ context.Context, paths []string) ([][]byte, error) {
+				data := make([][]byte, len(paths))
+				for i, path := range paths {
+					s.Require().Contains(blobs, path)
+					data[i] = blobs[path]
+				}
+				return data, nil
+			})
+			for i, output := range outputs {
+				s.EqualValues(len(tc.wantPKs[i]), output.GetNumOfRows())
+				reader, err := storage.NewBinlogRecordReader(ctx, output.GetInsertLogs(), schema, storage.WithVersion(storage.StorageV1), download)
+				s.Require().NoError(err)
+				var pks []int64
+				for {
+					r, err := reader.Next()
+					if err == io.EOF {
+						break
+					}
+					s.Require().NoError(err)
+					pks = append(pks, r.Column(100).(*array.Int64).Int64Values()...)
+				}
+				s.Require().NoError(reader.Close())
+				s.Equal(tc.wantPKs[i], pks)
+			}
+		})
+	}
+}
+
+func (s *MultiSegmentWriterSuite) TestWriteRecordV1LegacyArrayByteBudget() {
+	const arrayID = int64(103)
+	schema := s.genSimpleSchema()
+	schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
+		FieldID: arrayID, Name: "legacy_array", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64,
+	})
+	params := s.params
+	params.StorageVersion = storage.StorageV1
+	makeRecord := func(count int) storage.Record {
+		values := make([]*storage.Value, count)
+		for i := range values {
+			values[i] = s.genTestValue(int64(i + 1))
+			values[i].Value.(map[int64]any)[arrayID] = &schemapb.ScalarField{
+				Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{1, 2, 3, 4}}},
+			}
+		}
+		r, err := storage.ValueSerializer(values, schema)
+		s.Require().NoError(err)
+		return r
+	}
+	r := makeRecord(2)
+	defer r.Release()
+	one := makeRecord(1)
+	defer one.Release()
+	var raw, singleV1 uint64
+	for _, field := range schema.GetFields() {
+		id := field.GetFieldID()
+		raw += storage.ActualSizeInBytes(r.Column(id).Data())
+		n := storage.ActualSizeInBytes(one.Column(id).Data())
+		if id == arrayID {
+			n *= 8
+		}
+		singleV1 += n
+	}
+	target := max(raw, singleV1)
+	s.Require().Greater(raw+7*storage.ActualSizeInBytes(r.Column(arrayID).Data()), target)
+	alloc := NewCompactionAllocator(&testCompactionAllocator{next: 1000}, &testCompactionAllocator{next: 2000})
+	writer, err := NewMultiSegmentWriter(context.Background(), s.mockBinlogIO, alloc, int64(target),
+		schema, params, 2, s.partitionID, s.collectionID, s.channel, s.batchSize, storage.WithStorageConfig(params.StorageConfig))
+	s.Require().NoError(err)
+	var written []int64
+	s.Require().NoError(writer.writeWithCallback(r, func(_ int64, _, _ int) {
+		s.LessOrEqual(writer.GetWrittenUncompressed(), target)
+		written = append(written, writer.currentRows)
+	}))
+	s.Require().NoError(writer.Close())
+	s.Equal([]int64{1, 1}, written)
+	s.Require().Len(writer.GetCompactionSegments(), 2)
+}
+
+type recordWithBadColumn struct {
+	storage.Record
+	bad arrow.Array
+}
+
+func (r recordWithBadColumn) TryColumn(id int64) (arrow.Array, bool) {
+	if id == 100 {
+		return r.bad, r.bad != nil
+	}
+	return storage.TryRecordColumn(r.Record, id)
+}
+
+func (s *MultiSegmentWriterSuite) TestWriteRejectsMalformedRecordBeforeAllocation() {
+	schema := s.genSimpleSchema()
+	r, err := storage.ValueSerializer([]*storage.Value{s.genTestValue(1), s.genTestValue(2)}, schema)
+	s.Require().NoError(err)
+	defer r.Release()
+	short := array.NewSlice(r.Column(100), 0, 1)
+	defer short.Release()
+	segmentAlloc := &testCompactionAllocator{next: 1000}
+	writer, err := NewMultiSegmentWriter(context.Background(), s.mockBinlogIO, NewCompactionAllocator(segmentAlloc, s.mockAlloc),
+		0, schema, s.params, 2, s.partitionID, s.collectionID, s.channel, s.batchSize)
+	s.Require().NoError(err)
+	for _, col := range []arrow.Array{nil, short} {
+		s.ErrorContains(writer.Write(recordWithBadColumn{Record: r, bad: col}), "invalid compaction record column for field 100")
+	}
+	s.Zero(segmentAlloc.allocOneCalls)
 }
 
 func (s *MultiSegmentWriterSuite) TestSegmentRotation() {
