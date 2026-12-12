@@ -362,15 +362,17 @@ type DqTaskQueue struct {
 
 type dqlAdmissionKey struct{}
 
-// WithDQLAdmissionTracking tracks main-queue saturation for a single Search attempt.
+// WithDQLAdmissionTracking tracks direct public read admission saturation for a single Search attempt.
 func WithDQLAdmissionTracking(ctx context.Context) (context.Context, *atomic.Bool) {
 	rejected := new(atomic.Bool)
 	return context.WithValue(ctx, dqlAdmissionKey{}, rejected), rejected
 }
 
-func isDQLAdmissionTask(t taskmodel.Task) bool {
-	msgType := t.Type()
-	return !t.IsSubTask() && (msgType == commonpb.MsgType_Search || msgType == commonpb.MsgType_Retrieve)
+// MarkDQLAdmissionRejected records saturation at this Proxy for an ExecuteDQL child.
+func MarkDQLAdmissionRejected(ctx context.Context) {
+	if rejected, ok := ctx.Value(dqlAdmissionKey{}).(*atomic.Bool); ok {
+		rejected.Store(true)
+	}
 }
 
 func (queue *DqTaskQueue) Enqueue(t taskmodel.Task) error {
@@ -380,11 +382,6 @@ func (queue *DqTaskQueue) Enqueue(t taskmodel.Task) error {
 	}
 	element, err := lane.enqueue(t)
 	if err != nil {
-		if lane == queue.BaseTaskQueue && isDQLAdmissionTask(t) && IsAdmissionQueueFull(err) {
-			if rejected, ok := t.TraceCtx().Value(dqlAdmissionKey{}).(*atomic.Bool); ok {
-				rejected.Store(true)
-			}
-		}
 		return err
 	}
 

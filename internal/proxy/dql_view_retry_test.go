@@ -20,20 +20,15 @@ import (
 	"context"
 	"testing"
 
-	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
-	"github.com/milvus-io/milvus/internal/proxy/metacache"
+	"github.com/milvus-io/milvus/internal/views/queryclient/dag"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 func TestDQLViewRefresh(t *testing.T) {
-	t.Cleanup(func() { require.NoError(t, Params.Reset(Params.ProxyCfg.EnableAutoLoad.Key)) })
-	ready := mockey.Mock((*Proxy).ensureCollectionReady).Return(nil).Build()
-	defer ready.UnPatch()
 	for _, autoLoad := range []string{"false", "true"} {
-		require.NoError(t, Params.Save(Params.ProxyCfg.EnableAutoLoad.Key, autoLoad))
 		for _, tc := range []struct {
 			name             string
 			params           []*commonpb.KeyValuePair
@@ -52,17 +47,12 @@ func TestDQLViewRefresh(t *testing.T) {
 			{name: "input error", failures: []error{merr.WrapErrAsInputError(merr.Wrap(merr.ErrQueryViewNotReady, "invalid input"))}, calls: 1},
 		} {
 			t.Run(autoLoad+"/"+tc.name, func(t *testing.T) {
-				node := &Proxy{metaCache: &metacache.MetaCache{}}
-				node.UpdateStateCode(commonpb.StateCode_Healthy)
 				calls, refreshes := 0, 0
-				patch := mockey.Mock((*metacache.MetaCache).RemoveCollection).To(func(_ *metacache.MetaCache, ctx context.Context, db, collection string) {
-					require.NoError(t, ctx.Err())
-					require.Equal(t, "db", db)
-					require.Equal(t, "collection", collection)
-					refreshes++
-				}).Build()
-				defer patch.UnPatch()
-				err := node.retryDQL(context.Background(), "db", "collection", tc.params, func(context.Context) (bool, error) {
+				scope := dag.RetryScope{Iterator: len(tc.params) > 0, MaxViewRefreshes: 3, Invalidate: func(ctx context.Context) { require.NoError(t, ctx.Err()); refreshes++ }}
+				if autoLoad == "true" {
+					scope.Readiness = func(context.Context, error) error { return nil }
+				}
+				_, err := dag.RunScope(t.Context(), scope, func(ctx context.Context, first bool) (bool, error) {
 					calls++
 					if calls <= len(tc.failures) {
 						return false, tc.failures[calls-1]
@@ -79,5 +69,4 @@ func TestDQLViewRefresh(t *testing.T) {
 			})
 		}
 	}
-	require.Zero(t, ready.Times(), "View refreshes must not call EnsureCollectionReady")
 }

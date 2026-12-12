@@ -27,8 +27,6 @@ import (
 // the root package allowed to reference the dql/dml packages.
 
 type (
-	searchTask                  = dql.SearchTask
-	queryTask                   = dql.QueryTask
 	getStatisticsTask           = dql.GetStatisticsTask
 	getCollectionStatisticsTask = dql.GetCollectionStatisticsTask
 	getPartitionStatisticsTask  = dql.GetPartitionStatisticsTask
@@ -140,16 +138,11 @@ const (
 )
 
 var (
-	NewSearchTask                            = dql.NewSearchTask
-	NewHybridSearchTask                      = dql.NewHybridSearchTask
-	ExplainSearch                            = dql.ExplainSearch
-	NewQueryTask                             = dql.NewQueryTask
 	NewGetStatisticsTask                     = dql.NewGetStatisticsTask
 	NewGetCollectionStatisticsTask           = dql.NewGetCollectionStatisticsTask
 	NewGetPartitionStatisticsTask            = dql.NewGetPartitionStatisticsTask
 	ConvertHybridSearchToSearch              = dql.ConvertHybridSearchToSearch
 	PickFieldData                            = dql.PickFieldData
-	MatchCountRule                           = dql.MatchCountRule
 	WrapPlanCreationError                    = dql.WrapPlanCreationError
 	GetPartitionIDs                          = dql.GetPartitionIDs
 	MarshalPlanWithMembershipFilterSizeLimit = dql.MarshalPlanWithMembershipFilterSizeLimit

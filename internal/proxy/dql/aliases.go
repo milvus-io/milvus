@@ -33,8 +33,6 @@ type (
 	schemaInfo     = metacache.SchemaInfo
 	Timestamp      = typeutil.Timestamp
 	UniqueID       = typeutil.UniqueID
-	pChan          = taskmodel.PChan
-	vChan          = taskmodel.VChan
 	Cache          = metacache.Cache
 	collectionInfo = metacache.CollectionInfo
 )

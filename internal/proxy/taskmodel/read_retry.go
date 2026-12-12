@@ -20,7 +20,7 @@ import "context"
 
 // ReadRetry retries only a read, including collection readiness checks and
 // backoff. The callback must not perform any mutation.
-type ReadRetry func(context.Context, func(context.Context) error) error
+type ReadRetry = func(context.Context, func(context.Context) error) error
 
 // DMLReadRetry runs a read retry loop without retaining a DML execution slot
 // during readiness waits. Each read callback and the caller's continuation run

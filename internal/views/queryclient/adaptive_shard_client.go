@@ -36,7 +36,7 @@ func (s *shardViewQueryClient) replicaSelectionConfig() ReplicaSelectionConfig {
 	if s.selectionConfig == nil {
 		return ReplicaSelectionConfig{}
 	}
-	return s.selectionConfig().normalized()
+	return normalizeSelection(s.selectionConfig())
 }
 
 // adaptiveShardAttempt owns everything that may be mutated by one replica.

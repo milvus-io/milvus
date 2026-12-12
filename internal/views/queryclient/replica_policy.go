@@ -25,6 +25,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 
+	"github.com/milvus-io/milvus/internal/views/queryclient/model"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -38,15 +39,9 @@ const (
 // ReplicaSelectionConfig is sampled once per request. Legacy Query shares its
 // entry snapshot across shards; direct shard calls capture their own snapshot.
 // Live changes never change which policy owns an outstanding selection.
-type ReplicaSelectionConfig struct {
-	LatencyWeighted bool
-	Decay           time.Duration
-	MinShare        float64
-	HedgeEnabled    bool
-	HedgeMinDelay   time.Duration
-}
+type ReplicaSelectionConfig = model.ReplicaSelectionConfig
 
-func (c ReplicaSelectionConfig) normalized() ReplicaSelectionConfig {
+func normalizeSelection(c ReplicaSelectionConfig) ReplicaSelectionConfig {
 	if c.Decay <= 0 {
 		c.Decay = 10 * time.Second
 	}

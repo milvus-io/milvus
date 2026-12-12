@@ -342,12 +342,12 @@ func (ut *UpsertTask) preparePartialUpdateCASGroups(ctx context.Context) error {
 
 // bindPartialUpdateReadTimestamps publishes proofs only after every candidate write
 // channel has a snapshot from this successful read attempt.
-func (ut *UpsertTask) bindPartialUpdateReadTimestamps(channelReadTs *typeutil.ConcurrentMap[string, uint64]) error {
+func (ut *UpsertTask) bindPartialUpdateReadTimestamps(channelReadTs map[string]uint64) error {
 	if len(ut.partialUpdateCASGroups) == 0 {
 		return merr.WrapErrServiceInternalMsg("partial update: query succeeded but CAS candidate write channel groups are empty")
 	}
 	for channel := range ut.partialUpdateCASGroups {
-		ts, ok := channelReadTs.Get(channel)
+		ts, ok := channelReadTs[channel]
 		if !ok {
 			return merr.WrapErrServiceInternalMsg("partial update: query succeeded but read timestamp is missing for candidate write channel %q", channel)
 		}
@@ -356,7 +356,7 @@ func (ut *UpsertTask) bindPartialUpdateReadTimestamps(channelReadTs *typeutil.Co
 		}
 	}
 	for channel, meta := range ut.partialUpdateCASGroups {
-		meta.ReadTs, _ = channelReadTs.Get(channel)
+		meta.ReadTs = channelReadTs[channel]
 		if ut.partialState != nil && meta.ReadTs > ut.partialState.timestamp {
 			ut.partialState.timestamp = meta.ReadTs
 		}

@@ -382,3 +382,14 @@ func TestCancelAndFinishNeverDisagree(t *testing.T) {
 			"canceled=%d notFound=%d clientSeesCancel=%v", len(canceled), len(notFound), clientSeesCancel)
 	}
 }
+
+func TestDirectAdmissionKeepsConcurrentCancellation(t *testing.T) {
+	r := New()
+	_, e := r.Register(t.Context(), Info{})
+	defer r.Unregister(e)
+	_, first, held := e.Cancel("operator", "stop", time.Now())
+	require.True(t, first)
+	require.True(t, held)
+	e.MarkRunning(0)
+	require.Equal(t, StateCanceling, e.Snapshot(time.Now()).State)
+}

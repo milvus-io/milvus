@@ -147,7 +147,7 @@ func TestPublicQueryEntrypointsNormalizeEarlyErrors(t *testing.T) {
 	mockey.PatchConvey("resolver failures cross every public query boundary", t, func() {
 		mockey.Mock((*legacyResolver).ResolveVChannels).Return(nil, viewerror.NewViewNotFound("no view")).Build()
 		legacy := &legacyClient{shardResolver: &legacyResolver{}}
-		generic := &viewQueryClientImpl{shardResolver: &legacyResolver{}}
+		generic := &viewQueryClientImpl{legacyClient: legacy}
 		calls := []func() error{
 			func() error {
 				_, err := legacy.Search(t.Context(), &LegacySearchRequest{Req: &internalpb.SearchRequest{}})
@@ -159,11 +159,7 @@ func TestPublicQueryEntrypointsNormalizeEarlyErrors(t *testing.T) {
 			},
 			func() error { _, err := legacy.Statistics(t.Context(), 1, &viewpb.StatisticsRequest{}, 0); return err },
 			func() error {
-				_, err := generic.Search(t.Context(), &SearchRequest{Req: &internalpb.SearchRequest{}})
-				return err
-			},
-			func() error {
-				_, err := generic.Query(t.Context(), &QueryRequest{Req: &internalpb.RetrieveRequest{}})
+				_, err := generic.Statistics(t.Context(), &StatisticsRequest{CollectionID: 1})
 				return err
 			},
 		}
