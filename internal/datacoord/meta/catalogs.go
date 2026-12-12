@@ -105,6 +105,12 @@ type SegmentIndexCatalog interface {
 	// GetIndexedSegments returns the segments in segmentIDs whose indexes on
 	// fieldIDs are all finished.
 	GetIndexedSegments(collectionID int64, segmentIDs, fieldIDs []UniqueID) []int64
+	// GetPKLookupIndexReady reports whether the segment's system PK lookup
+	// index (segment index meta row with the system-reserved negative IndexID
+	// -(pkFieldID)) is Finished. Segment index meta is the only authoritative
+	// carrier of the pk_indexed fact (design R1); the readiness predicate reads
+	// it instead of a SegmentInfo mirror (design R2).
+	GetPKLookupIndexReady(collectionID, segmentID, pkFieldID UniqueID) bool
 }
 
 // CompactionProtection answers whether a snapshot pins a segment or a
