@@ -394,7 +394,6 @@ func (i *IndexInspector) createIndexForSegment(ctx context.Context, collection *
 	isVectorIndex := vecindexmgr.GetVecIndexMgrInstance().IsVecIndex(indexType)
 	fieldID := i.indexMeta.GetFieldIDByIndexID(segment.CollectionID, indexID)
 	fieldSize := i.estimateIndexFieldSize(ctx, collection, segment, fieldID)
-	taskSlot := CalculateIndexTaskSlot(fieldSize, segment.NumOfRows, indexParams)
 
 	// rewrite the index type if needed, and this final index type will be persisted in the meta
 	if isVectorIndex && Params.KnowhereConfig.Enable.GetAsBool() {
@@ -404,6 +403,7 @@ func (i *IndexInspector) createIndexForSegment(ctx context.Context, collection *
 			return err
 		}
 	}
+	taskSlot := CalculateIndexTaskSlot(fieldSize, segment.NumOfRows, indexParams)
 	newIndexType := meta.GetIndexType(indexParams)
 	if newIndexType != "" && newIndexType != indexType {
 		mlog.Info(ctx, "override index type", mlog.String("indexType", indexType), mlog.String("newIndexType", newIndexType))

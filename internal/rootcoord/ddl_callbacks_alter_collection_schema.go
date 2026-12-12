@@ -31,12 +31,15 @@ import (
 	"github.com/milvus-io/milvus/internal/util/function/validator"
 	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
 	"github.com/milvus-io/milvus/internal/util/schemautil"
+	"github.com/milvus-io/milvus/internal/util/vecindexmgr"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/timestamptz"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -243,9 +246,45 @@ func (c *Core) prepareBoundFieldIndex(ctx context.Context, coll *model.Collectio
 	// default instead of persisting an index that cannot build. Pre-existing gap
 	// for the explicit bound path too; fixing both here. No-op with the default
 	// (empty) knowhere config.
+	if vecindexmgr.GetVecIndexMgrInstance().IsDiskANN(indexType) {
+		if err := indexparams.FillDiskIndexParams(Params, indexParamsMap); err != nil {
+			return nil, err
+		}
+	}
 	if Params.KnowhereConfig.Enable.GetAsBool() {
+		preMergeMetric := indexParamsMap[common.MetricTypeKey]
 		if indexParamsMap, err = Params.KnowhereConfig.MergeIndexParams(indexType, paramtable.BuildStage, indexParamsMap); err != nil {
 			return nil, err
+		}
+		newIndexType := indexParamsMap[common.IndexTypeKey]
+		if newIndexType != indexType && vecindexmgr.GetVecIndexMgrInstance().IsDiskANN(newIndexType) {
+			if err := indexparams.FillMissingDiskIndexParams(Params, indexParamsMap); err != nil {
+				return nil, err
+			}
+		}
+		indexType = newIndexType
+		if indexType == indexparamcheck.AutoIndex {
+			return nil, merr.WrapErrParameterInvalidMsg(
+				"invalid index type %s for the bound index of function output field %q",
+				indexType, plan.Field.GetName())
+		}
+		if checker, err := indexparamcheck.GetIndexCheckerMgrInstance().GetChecker(indexType); err != nil || indexparamcheck.IsHYBRIDChecker(checker) {
+			return nil, merr.WrapErrParameterInvalidMsg(
+				"invalid index type %s for the bound index of function output field %q",
+				indexType, plan.Field.GetName())
+		}
+		if err := indexparamcheck.ValidateMmapIndexParams(indexType, indexParamsMap); err != nil {
+			return nil, merr.WrapErrParameterInvalidMsg("invalid mmap type params: %s", err.Error())
+		}
+		if plan.Function.GetType() == schemapb.FunctionType_BM25 && indexParamsMap[common.MetricTypeKey] != metric.BM25 {
+			return nil, merr.WrapErrParameterInvalidMsg(
+				"index metric type of BM25 function output field %q must be BM25, got %s",
+				plan.Field.GetName(), indexParamsMap[common.MetricTypeKey])
+		}
+		if plan.Function.GetType() == schemapb.FunctionType_MinHash && preMergeMetric == metric.MHJACCARD && indexParamsMap[common.MetricTypeKey] != metric.MHJACCARD {
+			return nil, merr.WrapErrParameterInvalidMsg(
+				"index metric type of MinHash function output field %q must be MHJACCARD, got %s",
+				plan.Field.GetName(), indexParamsMap[common.MetricTypeKey])
 		}
 	}
 	// Full field-aware validation (params size, dimension fill+match, data-type

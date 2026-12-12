@@ -411,7 +411,10 @@ func (it *indexBuildTask) CanCompleteOnCoordinator() bool {
 	case indexUnknown:
 		return false
 	}
-	indexType := meta.GetIndexType(it.indexMeta.GetIndexParams(segIndex.CollectionID, segIndex.IndexID))
+	indexType := segIndex.IndexType
+	if indexType == "" {
+		indexType = meta.GetIndexType(it.indexMeta.GetIndexParams(segIndex.CollectionID, segIndex.IndexID))
+	}
 	if isNoTrainIndex(indexType) {
 		return true
 	}
@@ -495,7 +498,10 @@ func (it *indexBuildTask) prepareForWorker(ctx context.Context) *indexBuildPrepa
 
 	// Handle special cases for certain index types or small segments
 	indexParams := it.indexMeta.GetIndexParams(segIndex.CollectionID, segIndex.IndexID)
-	indexType := meta.GetIndexType(indexParams)
+	indexType := segIndex.IndexType
+	if indexType == "" {
+		indexType = meta.GetIndexType(indexParams)
+	}
 	effectiveRows := segIndex.NumRows
 	estimatedVectorArrayVectors := int64(0)
 	isVectorArrayIndex := false
@@ -824,22 +830,38 @@ func (it *indexBuildTask) prepareJobRequest(ctx context.Context, segment *meta.S
 	binlogIDs := meta.GetBinLogIDs(segment, fieldID)
 	totalRows := meta.GetTotalBinlogRows(segment, fieldID)
 
-	// Update index parameters as needed
+	// Update index parameters as needed while preserving persisted metric_type and DiskANN parameters.
 	params := indexParams
+	preOverrideType := meta.GetIndexType(params)
+	persistedMetricType := indexparams.GetIndexParams(params, common.MetricTypeKey)
+	if isDiskANNIndex(preOverrideType) {
+		var err error
+		params, err = indexparams.FillMissingDiskIndexBuildParams(Params, params)
+		if err != nil {
+			return nil, merr.WrapErrServiceInternalErr(err, "failed to append index build params")
+		}
+	}
 	if vecindexmgr.GetVecIndexMgrInstance().IsVecIndex(indexType) && Params.KnowhereConfig.Enable.GetAsBool() {
 		var err error
 		params, err = updateBuildIndexParams(meta.GetIndexType(params), params)
 		if err != nil {
 			return nil, merr.WrapErrServiceInternalErr(err, "failed to update index build params")
 		}
-	}
-
-	if isDiskANNIndex(meta.GetIndexType(params)) {
-		var err error
-		params, err = indexparams.UpdateDiskIndexBuildParams(Params, params)
-		if err != nil {
-			return nil, merr.WrapErrServiceInternalErr(err, "failed to append index build params")
+		if persistedMetricType != "" && indexparams.GetIndexParams(params, common.MetricTypeKey) != persistedMetricType {
+			for _, kv := range params {
+				if kv.GetKey() == common.MetricTypeKey {
+					kv.Value = persistedMetricType
+				}
+			}
 		}
+		resolvedType := meta.GetIndexType(params)
+		if !isDiskANNIndex(preOverrideType) && isDiskANNIndex(resolvedType) {
+			params, err = indexparams.FillMissingDiskIndexBuildParams(Params, params)
+			if err != nil {
+				return nil, merr.WrapErrServiceInternalErr(err, "failed to append index build params")
+			}
+		}
+		indexType = resolvedType
 	}
 
 	// Get collection info and field

@@ -19,6 +19,7 @@ package indexparams
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"unsafe"
@@ -196,48 +197,102 @@ func NewBigDataExtraParamsFromMap(value map[string]string) (*BigDataIndexExtraPa
 	return ret, nil
 }
 
+func fillDiskIndexValues(params *paramtable.ComponentParam, indexParams map[string]string, onlyMissing bool) error {
+	maxDegree := params.CommonCfg.MaxDegree.GetValue()
+	searchListSize := params.CommonCfg.SearchListSize.GetValue()
+	pqCodeBudgetGBRatio := params.CommonCfg.PQCodeBudgetGBRatio.GetValue()
+	buildNumThreadsRatio := params.CommonCfg.BuildNumThreadsRatio.GetValue()
+	searchCacheBudgetGBRatio := params.CommonCfg.SearchCacheBudgetGBRatio.GetValue()
+
+	if params.AutoIndexConfig.Enable.GetAsBool() {
+		autoIndexParams := params.AutoIndexConfig.IndexParams.GetAsJSONMap()
+		if val, ok := autoIndexParams[MaxDegreeKey]; ok {
+			maxDegree = val
+		} else if !onlyMissing {
+			return merr.WrapErrParameterInvalidMsg("index param max_degree not exist")
+		}
+		if val, ok := autoIndexParams[SearchListSizeKey]; ok {
+			searchListSize = val
+		} else if !onlyMissing {
+			return merr.WrapErrParameterInvalidMsg("index param search_list_size not exist")
+		}
+		extraRaw := params.AutoIndexConfig.ExtraParams.GetValue()
+		if !onlyMissing {
+			extraParams, err := NewBigDataExtraParamsFromJSON(extraRaw)
+			if err != nil {
+				return err
+			}
+			pqCodeBudgetGBRatio = fmt.Sprintf("%f", extraParams.PQCodeBudgetGBRatio)
+			buildNumThreadsRatio = fmt.Sprintf("%f", extraParams.BuildNumThreadsRatio)
+			searchCacheBudgetGBRatio = fmt.Sprintf("%f", extraParams.SearchCacheBudgetGBRatio)
+		} else if extraRaw != "" {
+			if rawMap, err := funcutil.JSONToMap(extraRaw); err == nil {
+				if extraParams, err := NewBigDataExtraParamsFromMap(rawMap); err == nil {
+					if _, hasBuildRatio := rawMap[BuildRatioKey]; hasBuildRatio {
+						pqCodeBudgetGBRatio = fmt.Sprintf("%f", extraParams.PQCodeBudgetGBRatio)
+						buildNumThreadsRatio = fmt.Sprintf("%f", extraParams.BuildNumThreadsRatio)
+					}
+					if _, hasPrepareRatio := rawMap[PrepareRatioKey]; hasPrepareRatio {
+						searchCacheBudgetGBRatio = fmt.Sprintf("%f", extraParams.SearchCacheBudgetGBRatio)
+					}
+				}
+			}
+		}
+	}
+
+	for key, val := range map[string]string{
+		MaxDegreeKey:              maxDegree,
+		SearchListSizeKey:         searchListSize,
+		PQCodeBudgetRatioKey:      pqCodeBudgetGBRatio,
+		NumBuildThreadRatioKey:    buildNumThreadsRatio,
+		SearchCacheBudgetRatioKey: searchCacheBudgetGBRatio,
+	} {
+		if onlyMissing {
+			if _, exists := indexParams[key]; exists {
+				continue
+			}
+		}
+		indexParams[key] = val
+	}
+
+	return nil
+}
+
 // FillDiskIndexParams fill ratio params to index param on proxy node
 // Which will be used to calculate build and load params
 func FillDiskIndexParams(params *paramtable.ComponentParam, indexParams map[string]string) error {
-	var maxDegree string
-	var searchListSize string
-	var pqCodeBudgetGBRatio string
-	var buildNumThreadsRatio string
-	var searchCacheBudgetGBRatio string
+	return fillDiskIndexValues(params, indexParams, false)
+}
 
-	if params.AutoIndexConfig.Enable.GetAsBool() {
-		indexParams := params.AutoIndexConfig.IndexParams.GetAsJSONMap()
-		var ok bool
-		maxDegree, ok = indexParams[MaxDegreeKey]
-		if !ok {
-			return merr.WrapErrParameterInvalidMsg("index param max_degree not exist")
-		}
-		searchListSize, ok = indexParams[SearchListSizeKey]
-		if !ok {
-			return merr.WrapErrParameterInvalidMsg("index param search_list_size not exist")
-		}
-		extraParams, err := NewBigDataExtraParamsFromJSON(params.AutoIndexConfig.ExtraParams.GetValue())
-		if err != nil {
-			return err
-		}
-		pqCodeBudgetGBRatio = fmt.Sprintf("%f", extraParams.PQCodeBudgetGBRatio)
-		buildNumThreadsRatio = fmt.Sprintf("%f", extraParams.BuildNumThreadsRatio)
-		searchCacheBudgetGBRatio = fmt.Sprintf("%f", extraParams.SearchCacheBudgetGBRatio)
-	} else {
-		maxDegree = params.CommonCfg.MaxDegree.GetValue()
-		searchListSize = params.CommonCfg.SearchListSize.GetValue()
-		pqCodeBudgetGBRatio = params.CommonCfg.PQCodeBudgetGBRatio.GetValue()
-		buildNumThreadsRatio = params.CommonCfg.BuildNumThreadsRatio.GetValue()
-		searchCacheBudgetGBRatio = params.CommonCfg.SearchCacheBudgetGBRatio.GetValue()
+// FillMissingDiskIndexParams fills only missing ratio params without overwriting explicit overrides.
+func FillMissingDiskIndexParams(params *paramtable.ComponentParam, indexParams map[string]string) error {
+	return fillDiskIndexValues(params, indexParams, true)
+}
+
+// FillMissingDiskIndexBuildParams fills any missing DiskANN build params in a KeyValuePair slice.
+func FillMissingDiskIndexBuildParams(params *paramtable.ComponentParam, indexParams []*commonpb.KeyValuePair) ([]*commonpb.KeyValuePair, error) {
+	result := slices.Clone(indexParams)
+	existing := make(map[string]string, len(result))
+	for _, kv := range result {
+		existing[kv.GetKey()] = kv.GetValue()
 	}
-
-	indexParams[MaxDegreeKey] = maxDegree
-	indexParams[SearchListSizeKey] = searchListSize
-	indexParams[PQCodeBudgetRatioKey] = pqCodeBudgetGBRatio
-	indexParams[NumBuildThreadRatioKey] = buildNumThreadsRatio
-	indexParams[SearchCacheBudgetRatioKey] = searchCacheBudgetGBRatio
-
-	return nil
+	if err := FillMissingDiskIndexParams(params, existing); err != nil {
+		return indexParams, err
+	}
+	for _, key := range []string{
+		MaxDegreeKey,
+		SearchListSizeKey,
+		PQCodeBudgetRatioKey,
+		NumBuildThreadRatioKey,
+		SearchCacheBudgetRatioKey,
+	} {
+		if GetIndexParams(result, key) == "" {
+			if val, ok := existing[key]; ok {
+				result = append(result, &commonpb.KeyValuePair{Key: key, Value: val})
+			}
+		}
+	}
+	return result, nil
 }
 
 func GetIndexParams(indexParams []*commonpb.KeyValuePair, key string) string {
@@ -410,10 +465,15 @@ func AppendPrepareLoadParams(params *paramtable.ComponentParam, indexParams map[
 		}
 	}
 
-	if _, err := params.KnowhereConfig.MergeIndexParams(indexParams[common.IndexTypeKey], paramtable.LoadStage, loadParams); err != nil {
-		return err
+	if params.KnowhereConfig.Enable.GetAsBool() {
+		if _, err := params.KnowhereConfig.MergeIndexParams(indexParams[common.IndexTypeKey], paramtable.LoadStage, loadParams); err != nil {
+			return err
+		}
 	}
 	for k, v := range loadParams {
+		if k == common.IndexTypeKey || k == paramtable.OverrideIndexTypeKey {
+			continue
+		}
 		indexParams[k] = v
 	}
 	return nil

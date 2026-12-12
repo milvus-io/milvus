@@ -149,7 +149,7 @@ func (suite *QueryHookSuite) TestOptimizeSearchParam() {
 		suite.verifyQueryInfo(req, 100, false, false, `{"param": 1}`)
 	})
 
-	suite.Run("knowhere_search_defaults", func() {
+	suite.Run("knowhere_search_override", func() {
 		params := paramtable.Get()
 		searchKey := params.KnowhereConfig.IndexParam.KeyPrefix + "TEST_INDEX.search.default_param"
 		params.Save(params.AutoIndexConfig.Enable.Key, "true")
@@ -164,7 +164,7 @@ func (suite *QueryHookSuite) TestOptimizeSearchParam() {
 				VectorAnns: &planpb.VectorANNS{
 					QueryInfo: &planpb.QueryInfo{
 						Topk:         100,
-						SearchParams: `{"request_param":16}`,
+						SearchParams: `{"default_param":0.9,"request_param":16}`,
 					},
 				},
 			},
@@ -187,8 +187,17 @@ func (suite *QueryHookSuite) TestOptimizeSearchParam() {
 		mockHook := mock_optimizers.NewMockQueryHook(suite.T())
 		mockHook.EXPECT().Run(mock.Anything).Run(func(params map[string]any) {
 			params[common.SearchParamKey] = `{"default_param":0.8,"hook_param":32}`
-		}).Return(nil)
+		}).Return(nil).Twice()
 		req, err := OptimizeSearchParams(ctx, &querypb.SearchRequest{
+			Req: &internalpb.SearchRequest{
+				SerializedExprPlan: bs,
+			},
+		}, mockHook, 2, false, func(int64) int64 { return 512 }, "TEST_INDEX")
+		suite.NoError(err)
+		suite.JSONEq(`{"default_param":0.5,"hook_param":32}`, suite.getQueryInfo(req).GetSearchParams())
+
+		params.Save(params.KnowhereConfig.Enable.Key, "false")
+		req, err = OptimizeSearchParams(ctx, &querypb.SearchRequest{
 			Req: &internalpb.SearchRequest{
 				SerializedExprPlan: bs,
 			},
