@@ -155,6 +155,10 @@ SetLoadFieldDataReadWindowSizeBytes(int64_t bytes);
 int64_t
 GetLoadFieldDataReadWindowSizeBytes();
 
+// Sets the minimum base memory estimate for mmap and disk vector index loads.
+void
+SetLoadVectorIndexMemoryEstimateFloorBytes(uint64_t bytes);
+
 #ifdef __cplusplus
 };
 #endif

@@ -28,6 +28,7 @@
 #include "index/Utils.h"
 #include "index/contracts/Registry.h"
 #include "index/scalar/json/JsonProjectedIndexLoad.h"
+#include "index/vector/VectorLoadResource.h"
 #include "log/Log.h"
 #include "nlohmann/json.hpp"
 #include "segcore/CacheMetricAttribution.h"
@@ -337,14 +338,15 @@ SealedIndexLoader::SealedIndexLoader(
         meta_.loading_overhead_config = std::move(resources.overhead);
     } else {
         load_resource_request_ =
-            index::IndexLoadResource(index_load_info_.field_type,
-                                     index_load_info_.element_type,
-                                     index_load_info_.index_engine_version,
-                                     index_load_info_.index_size,
-                                     index_params,
-                                     index_load_info_.enable_mmap,
-                                     index_load_info_.num_rows,
-                                     index_load_info_.dim);
+            index::VecIndexLoadResource(index_load_info_.field_type,
+                                        index_load_info_.element_type,
+                                        index_load_info_.index_engine_version,
+                                        index_load_info_.index_size,
+                                        index_params,
+                                        index_load_info_.enable_mmap,
+                                        index_load_info_.num_rows,
+                                        index_load_info_.dim,
+                                        *file_manager_context_.use_async_load);
     }
     if (!packed_v3 && IsVectorDataType(index_load_info_.field_type) &&
         *file_manager_context_.use_async_load) {

@@ -29,6 +29,8 @@ namespace {
 std::atomic<bool> g_async_load_enabled{false};
 std::atomic<int64_t> g_async_load_read_window_size_bytes{
     kDefaultLoadFieldDataReadWindowSizeBytes};
+std::atomic<uint64_t> g_load_vector_index_memory_estimate_floor_bytes{
+    128ULL * 1024 * 1024};
 
 }  // namespace
 
@@ -68,6 +70,18 @@ SetLoadFieldDataReadWindowSizeBytes(const int64_t bytes) {
         bytes > 0 ? bytes : kDefaultLoadFieldDataReadWindowSizeBytes;
     g_async_load_read_window_size_bytes.store(normalized_bytes,
                                               std::memory_order_release);
+}
+
+uint64_t
+LoadVectorIndexMemoryEstimateFloorBytes() {
+    return g_load_vector_index_memory_estimate_floor_bytes.load(
+        std::memory_order_acquire);
+}
+
+void
+SetLoadVectorIndexMemoryEstimateFloorBytes(const uint64_t bytes) {
+    g_load_vector_index_memory_estimate_floor_bytes.store(
+        bytes, std::memory_order_release);
 }
 
 }  // namespace milvus::storage

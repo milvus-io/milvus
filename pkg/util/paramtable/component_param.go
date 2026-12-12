@@ -4982,15 +4982,16 @@ type queryNodeConfig struct {
 	// as CPUNum * factor.
 	DeletePoolSizeFactor ParamItem `refreshable:"true"`
 
-	// Load settings are internal and independent of the persisted storage format.
-	LoadAsyncReadEnabled             ParamItem `refreshable:"true"`
-	LoadExecutorThreads              ParamItem `refreshable:"true"`
-	LoadTransientBudgetBytes         ParamItem `refreshable:"true"`
-	LoadAdmissionSlots               ParamItem `refreshable:"true"`
-	LoadFieldDataCellTargetSizeBytes ParamItem `refreshable:"true"`
-	LoadFieldDataReadWindowSizeBytes ParamItem `refreshable:"true"`
-	LoadSequenceQueueEnabled         ParamItem `refreshable:"false"`
-	LoadSchedulingWeights            ParamItem `refreshable:"true"`
+	// Load settings are independent of the persisted storage format.
+	LoadAsyncReadEnabled                    ParamItem `refreshable:"true"`
+	LoadExecutorThreads                     ParamItem `refreshable:"true"`
+	LoadTransientBudgetBytes                ParamItem `refreshable:"true"`
+	LoadAdmissionSlots                      ParamItem `refreshable:"true"`
+	LoadFieldDataCellTargetSizeBytes        ParamItem `refreshable:"true"`
+	LoadFieldDataReadWindowSizeBytes        ParamItem `refreshable:"true"`
+	LoadSequenceQueueEnabled                ParamItem `refreshable:"false"`
+	LoadSchedulingWeights                   ParamItem `refreshable:"true"`
+	LoadVectorIndexMemoryEstimateFloorBytes ParamItem `refreshable:"false"`
 
 	EnableWorkerSQCostMetrics ParamItem `refreshable:"true"`
 
@@ -6643,6 +6644,23 @@ user-task-polling:
 		},
 	}
 	p.LoadFieldDataReadWindowSizeBytes.Init(base.mgr)
+
+	p.LoadVectorIndexMemoryEstimateFloorBytes = ParamItem{
+		Key:          "queryNode.segcore.load.index.vectorMemoryEstimateFloorBytes",
+		Version:      "3.1.0",
+		DefaultValue: "134217728", // 128 MiB
+		Doc: "Positive minimum base memory estimate in bytes for mmap and disk vector index loads, before file-specific overhead. " +
+			"For synchronous loading, the estimate also covers at least one slice as configured by common.indexSliceSize. " +
+			"Also controls synchronous staging batches for mmap and disk vector indexes. Requires a restart.",
+		Export: true,
+		Formatter: func(v string) string {
+			if getAsInt64(v) <= 0 {
+				return p.LoadVectorIndexMemoryEstimateFloorBytes.DefaultValue
+			}
+			return v
+		},
+	}
+	p.LoadVectorIndexMemoryEstimateFloorBytes.Init(base.mgr)
 
 	p.EnableWorkerSQCostMetrics = ParamItem{
 		Key:          "queryNode.enableWorkerSQCostMetrics",

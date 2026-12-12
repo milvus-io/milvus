@@ -833,6 +833,20 @@ func TestQueryNodeLoadConfigKeys(t *testing.T) {
 	}
 }
 
+func TestLoadVectorIndexMemoryEstimateFloorBytes(t *testing.T) {
+	pt := &ComponentParam{}
+	pt.Init(NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil)))
+	item := &pt.QueryNodeCfg.LoadVectorIndexMemoryEstimateFloorBytes
+	assert.Equal(t, "queryNode.segcore.load.index.vectorMemoryEstimateFloorBytes", item.Key)
+	assert.EqualValues(t, 128*1024*1024, item.GetAsInt64())
+	require.NoError(t, pt.Save(item.Key, "33554432"))
+	assert.EqualValues(t, 32*1024*1024, item.GetAsInt64())
+	for _, invalid := range []string{"0", "-1", "typo"} {
+		require.NoError(t, pt.Save(item.Key, invalid))
+		assert.EqualValues(t, 128*1024*1024, item.GetAsInt64(), invalid)
+	}
+}
+
 func TestLoadExecutorThreads(t *testing.T) {
 	pt := &ComponentParam{}
 	pt.Init(NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil)))

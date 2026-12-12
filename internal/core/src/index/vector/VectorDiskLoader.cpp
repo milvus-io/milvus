@@ -48,6 +48,7 @@
 #include "knowhere/binaryset.h"
 #include "knowhere/comp/index_param.h"
 #include "nlohmann/json.hpp"
+#include "storage/LoadConfig.h"
 #include "storage/ThreadPools.h"
 #include "storage/artifact/DiskEngineFileHandle.h"
 
@@ -439,8 +440,10 @@ OpenEngine(bool use_async,
             opts.enable_mmap &&
             KnowhereMmapSupported(engine.KnowhereIndexType());
         if (!stream_backend) {
+            const auto sync_batch_bytes =
+                storage::LoadVectorIndexMemoryEstimateFloorBytes();
             const auto paths = co_await source.ReadEntriesToLocalDirAsync(
-                plan.engine_names, prefix, use_async);
+                plan.engine_names, prefix, use_async, sync_batch_bytes);
             if (paths.size() != plan.engine_names.size()) {
                 ThrowInfo(
                     FileReadFailed,
