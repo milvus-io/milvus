@@ -139,6 +139,93 @@ func TestFairDispatchGPUOpportunity(t *testing.T) {
 	require.Equal(t, "waiting GPU", receive(t, events).name)
 }
 
+func TestFairDispatchRepeatedGPUOpportunities(t *testing.T) {
+	setExecutionSlots(t, "2")
+	pt := paramtable.Get()
+	temporaryConfig(t, &pt.QueryNodeCfg.MaxQueueWaitRatio, "0")
+	temporaryConfig(t, &pt.QueryViewCfg.SchedulerStartedBurst, "4")
+	key := pt.QueryNodeCfg.MaxGpuReadConcurrency.Key
+	t.Cleanup(func() { require.NoError(t, pt.Reset(key)) })
+	for _, limit := range []string{"1", "2"} {
+		t.Run("initial GPU limit "+limit, func(t *testing.T) {
+			require.NoError(t, pt.Save(key, limit))
+			s := NewSQScheduler(728, metrics.QueryNodeSQScheduler)
+			defer s.Close()
+			events := make(chan dispatchEvent)
+			defer submitGated(t, s, "A", 8, true, events).Close()
+			gpu := receive(t, events)
+			if limit == "2" {
+				extra := receive(t, events)
+				require.NoError(t, pt.Save(key, "1"))
+				close(extra.release)
+			}
+			defer submitGated(t, s, "CPU", 32, false, events).Close()
+			cpu := receive(t, events)
+			require.Equal(t, "CPU", cpu.name)
+			for _, name := range []string{"B1", "B2", "B3", "B4"} {
+				defer submitGated(t, s, name, 1, true, events).Close()
+			}
+			// Each GPU reservation lasts long enough for the next waiter to be due.
+			for _, want := range []string{"B1", "A", "B2", "A", "B3", "A"} {
+				for range 4 {
+					close(cpu.release)
+					cpu = receive(t, events)
+					require.Equal(t, "CPU", cpu.name)
+				}
+				close(gpu.release)
+				gpu = receive(t, events)
+				require.Equal(t, want, gpu.name)
+				require.Equal(t, 1, s.SchedulerSnapshot().GPUActive)
+			}
+			// A's protected turn did not spend B4's credit. No CPU refill is needed.
+			close(gpu.release)
+			require.Equal(t, "B4", receive(t, events).name)
+		})
+	}
+}
+
+func TestFairDispatchMinimumBurst(t *testing.T) {
+	setExecutionSlots(t, "1")
+	temporaryConfig(t, &paramtable.Get().QueryNodeCfg.MaxQueueWaitRatio, "0")
+	temporaryConfig(t, &paramtable.Get().QueryViewCfg.SchedulerStartedBurst, "1")
+	for _, resource := range []string{"CPU", "GPU", "both"} {
+		t.Run(resource, func(t *testing.T) {
+			s := NewSQScheduler(729, metrics.QueryNodeSQScheduler)
+			defer s.Close()
+			events := make(chan dispatchEvent)
+			defer submitGated(t, s, "started", 16, resource == "GPU", events).Close()
+			event := receive(t, events)
+			if resource == "both" {
+				defer submitGated(t, s, "started GPU", 16, true, events).Close()
+				for _, want := range []string{"started", "started GPU"} {
+					close(event.release)
+					event = receive(t, events)
+					require.Equal(t, want, event.name)
+				}
+			}
+			for range 6 {
+				defer submitGated(t, s, "CPU", 1, false, events).Close()
+				defer submitGated(t, s, "GPU", 1, true, events).Close()
+			}
+			close(event.release)
+			event = receive(t, events)
+			require.Equal(t, "started", event.name) // Both waiting classes are now due.
+			var order []string
+			for range 6 {
+				close(event.release)
+				event = receive(t, events)
+				order = append(order, event.name)
+			}
+			require.Contains(t, order, "started")
+			if resource == "both" {
+				require.Contains(t, order, "started GPU")
+			}
+			require.Contains(t, order, "CPU")
+			require.Contains(t, order, "GPU")
+		})
+	}
+}
+
 func TestSQSerializedSuccessor(t *testing.T) {
 	for _, cancel := range []bool{false, true} {
 		name := "success"

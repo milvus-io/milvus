@@ -57,6 +57,7 @@ type pendingQueue interface {
 type resourceQueue struct {
 	waiting, started typeutil.IndexedHeap[*handleLane]
 	bypasses         int
+	startedNext      bool // A waiting primary passed over ready started work in this class.
 }
 
 func earlierLane(a, b *handleLane) bool {
@@ -126,16 +127,18 @@ func (q *handlePendingQueue) ready(class int) (waiting, started int) {
 
 func (q *handlePendingQueue) peek(gpuAvailable bool) (*stageTask, string) {
 	startedBurst := paramtable.Get().QueryViewCfg.SchedulerStartedBurst.GetAsInt()
-	var waiting, started *handleLane
-	waitingDue := false
+	var waiting, due *stageRequest
+	var started *handleLane
 	for i := 0; i <= resourceClass(gpuAvailable); i++ {
 		res := &q.resources[i]
 		if res.waiting.Len() > 0 {
-			l := res.waiting.Peek()
-			if waiting == nil || earlierStage(l.head(), waiting.head()) {
-				waiting = l
+			w := res.waiting.Peek().head()
+			if waiting == nil || earlierStage(w, waiting) {
+				waiting = w
 			}
-			waitingDue = waitingDue || res.bypasses >= startedBurst
+			if res.bypasses >= startedBurst && (due == nil || earlierStage(w, due)) {
+				due = w
+			}
 		}
 		if res.started.Len() > 0 {
 			l := res.started.Peek()
@@ -147,12 +150,19 @@ func (q *handlePendingQueue) peek(gpuAvailable bool) (*stageTask, string) {
 	var r *stageRequest
 	reason := "waiting_only"
 	switch {
-	case started != nil && waitingDue:
-		r, reason = waiting.head(), "waiting_forced"
+	case started != nil && due != nil:
+		// Other classes can make a waiter due again before its next slot.
+		// Give that slot to started work first and keep the waiter's credit.
+		res := &q.resources[resourceClass(due.gpu)]
+		if res.startedNext {
+			r, reason = res.started.Peek().head(), "started"
+		} else {
+			r, reason = due, "waiting_forced"
+		}
 	case started != nil:
 		r, reason = started.head(), "started"
 	case waiting != nil:
-		r = waiting.head()
+		r = waiting
 	default:
 		return nil, ""
 	}
@@ -163,12 +173,14 @@ func (q *handlePendingQueue) peek(gpuAvailable bool) (*stageTask, string) {
 // CPU dispatch while the GPU is full earns GPU waiting credit without spending it.
 func (q *handlePendingQueue) charge(head *stageTask) {
 	q.turn++
-	primary := head.request.owner
+	class := resourceClass(head.request.gpu)
+	wasWaiting := !head.request.owner.started
 	for i := range q.resources {
 		res := &q.resources[i]
-		if res.waiting.Len() == 0 {
-			res.bypasses = 0
-		} else if !primary.started && i == resourceClass(head.request.gpu) {
+		if i == class {
+			res.startedNext = wasWaiting && res.started.Len() > 0
+		}
+		if res.waiting.Len() == 0 || (i == class && wasWaiting) {
 			res.bypasses = 0
 		} else if res.bypasses < math.MaxInt {
 			res.bypasses++
@@ -233,14 +245,18 @@ func (q *handlePendingQueue) remove(task *stageTask) bool {
 			lane := &r.owner.lanes[class]
 			lane.stages.Remove(r.element)
 			r.element = nil
-			heap := q.resources[class].heap(r.owner.started)
+			res := &q.resources[class]
+			heap := res.heap(r.owner.started)
 			if lane.stages.Len() == 0 {
 				heap.Remove(lane.index)
 			} else {
 				heap.Fix(lane.index)
 			}
-			if q.resources[class].waiting.Len() == 0 {
-				q.resources[class].bypasses = 0
+			if res.waiting.Len() == 0 {
+				res.bypasses = 0
+			}
+			if res.started.Len() == 0 {
+				res.startedNext = false
 			}
 		}
 	}
