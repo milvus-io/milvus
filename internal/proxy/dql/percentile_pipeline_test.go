@@ -169,5 +169,5 @@ func TestPercentileReadUsageIncludesRescan(t *testing.T) {
 	require.True(t, legacy.lastQuery.Req.GetCollectQueryReadUsage())
 	require.EqualValues(t, 8, task.ReadUsage().GetValidityBits()[101])
 	require.Equal(t, []float64{4}, task.result.GetFieldsData()[0].GetScalars().GetDoubleData().GetData())
-	require.EqualValues(t, 89, task.UsageBytes()) // 80 read + 1 validity + 8 response.
+	require.EqualValues(t, 89, task.UsageBytes().Total()) // 80 read + 1 validity + 8 response.
 }
