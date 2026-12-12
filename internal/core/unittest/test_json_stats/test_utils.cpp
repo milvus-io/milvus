@@ -248,6 +248,51 @@ TEST_F(JsonStatsMetaTest, DeserializeInvalidJsonTest) {
                  std::exception);
 }
 
+TEST_F(JsonStatsMetaTest, DeserializeCapabilityWithKeyFieldMap) {
+    JsonStatsMeta meta;
+    meta.SetLayoutTypeMap(
+        {{JsonKey("/a", JSONType::STRING), JsonKeyLayoutType::TYPED},
+         {JsonKey("/shared", JSONType::STRING), JsonKeyLayoutType::SHARED}});
+    const auto legacy = meta.Serialize();
+    const auto expected = JsonStatsMeta::DeserializeToKeyFieldMap(legacy);
+    for (int64_t marker : {0, 1, 2}) {
+        SCOPED_TRACE(marker);
+        meta.SetInt64(META_KEY_PRESERVES_EMPTY_STRINGS, marker);
+        bool preserves_empty_strings = marker != 1;
+        EXPECT_EQ(JsonStatsMeta::DeserializeToKeyFieldMap(
+                      meta.Serialize(), &preserves_empty_strings),
+                  expected);
+        EXPECT_EQ(preserves_empty_strings, marker == 1);
+
+        // Reloading legacy metadata must clear a previously observed capability.
+        preserves_empty_strings = true;
+        EXPECT_EQ(JsonStatsMeta::DeserializeToKeyFieldMap(
+                      legacy, &preserves_empty_strings),
+                  expected);
+        EXPECT_FALSE(preserves_empty_strings);
+    }
+
+    // Only the integer marker 1 opts into lossless strings, even without a layout.
+    for (const auto* content : {R"({"preserves_empty_strings":"1"})",
+                                R"({"preserves_empty_strings":true})",
+                                R"({"preserves_empty_strings":1.0})",
+                                R"({"preserves_empty_strings":null})",
+                                R"({})"}) {
+        SCOPED_TRACE(content);
+        bool preserves_empty_strings = true;
+        EXPECT_TRUE(JsonStatsMeta::DeserializeToKeyFieldMap(
+                        content, &preserves_empty_strings)
+                        .empty());
+        EXPECT_FALSE(preserves_empty_strings);
+    }
+    bool preserves_empty_strings = false;
+    EXPECT_TRUE(
+        JsonStatsMeta::DeserializeToKeyFieldMap(
+            R"({"preserves_empty_strings":1})", &preserves_empty_strings)
+            .empty());
+    EXPECT_TRUE(preserves_empty_strings);
+}
+
 TEST_F(JsonStatsMetaTest, GetSerializedSizeTest) {
     JsonStatsMeta meta;
     meta.SetInt64(META_KEY_NUM_ROWS, 100);
