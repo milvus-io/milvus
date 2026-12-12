@@ -100,6 +100,7 @@ func newSQScheduler(serverID int64, queue pendingQueue, observers *metrics.SQSch
 	pt.Watch(pt.QueryNodeCfg.CGOPoolSizeRatio.Key, s.resizeWatcher)
 	pt.Watch(pt.QueryNodeCfg.MaxGpuReadConcurrency.Key, s.resizeWatcher)
 	pt.Watch(pt.QueryViewCfg.SchedulerMaxExecutionSlots.Key, s.resizeWatcher)
+	s.metrics.Live.Sources.Insert(s)
 	s.wg.Add(2)
 	go s.cancelLoop()
 	go s.dispatchLoop()
@@ -161,6 +162,8 @@ func (s *SQScheduler) expireQueueBudget(h *SQHandle, now time.Time) {
 			err = context.DeadlineExceeded
 		} else {
 			err = exhaustedBudget()
+			h.budgetExhausted = true
+			s.metrics.Rejections.WithLabelValues(s.nodeLabel(), "queue_budget").Inc()
 		}
 	}
 	for _, r := range h.initialReqs {
@@ -211,6 +214,9 @@ func (s *SQScheduler) enqueueBatchLocked(h *SQHandle, requests []*stageRequest) 
 		h.rank = s.sequence + 1
 	}
 	for _, r := range requests {
+		if firstBatch && len(r.entries) > 0 {
+			h.enqueued = now
+		}
 		s.enqueueLocked(h, r, now)
 	}
 	if firstBatch && !requests[0].continuation {
@@ -294,6 +300,7 @@ func (s *SQScheduler) complete(r *stageRequest, err error) {
 			return
 		}
 	}
+	s.observeHandleEnd(r.owner, run.err)
 	delete(s.started, r.owner)
 	close(run.done)
 }
@@ -348,8 +355,9 @@ func (s *SQScheduler) dispatchLoop() {
 			continue
 		}
 		var head *stageTask
+		var reason string
 		if s.slots.available(false) {
-			head = s.queue.peek(s.slots.gpuAvailable())
+			head, reason = s.queue.peek(s.slots.gpuAvailable())
 		}
 		if head == nil {
 			s.changed.Wait()
@@ -372,13 +380,17 @@ func (s *SQScheduler) dispatchLoop() {
 		}
 		ctx, cancel := context.WithCancelCause(context.WithoutCancel(r.ctx))
 		task := &physicalTask{members: members, ctx: ctx, cancel: cancel, live: len(members)}
+		dispatched := time.Now()
 		s.queue.charge(head)
 		r.owner.clearQueueBudget()
 		for _, entry := range members {
 			owner := entry.request.owner
 			if !owner.started {
 				s.started[owner] = struct{}{}
+				s.observeFirstDispatch(owner, dispatched, "dispatched")
 			}
+			owner.endStall(dispatched)
+			owner.inFlight++
 			s.queue.service(owner, entry == head)
 			s.queue.remove(entry)
 			entry.running = task
@@ -394,6 +406,7 @@ func (s *SQScheduler) dispatchLoop() {
 		}
 		s.observeDepth()
 		s.slots.acquire(r.gpu)
+		s.observeDispatch(r.gpu, reason)
 		s.observeActive()
 		s.wg.Add(1)
 		go s.executeTask(task)
@@ -437,8 +450,10 @@ func (s *SQScheduler) executeTask(task *physicalTask) {
 			memberErr = memberErrors[i]
 		}
 		r := e.request
+		h := r.owner
 		e.running = nil
 		r.active--
+		h.inFlight--
 		r.observation.ExecutionDuration += end.Sub(start)
 		if memberErr != nil && r.err == nil {
 			s.failStage(r, memberErr, "sibling_failed")
@@ -447,6 +462,10 @@ func (s *SQScheduler) executeTask(task *physicalTask) {
 				r.err = context.Cause(r.ctx)
 			}
 			s.finish(r)
+		}
+		// Account for the successor and the completed member as one transition.
+		if h.inFlight == 0 && r.execution.remaining > 0 && (h.lanes[0].stages.Len() > 0 || h.lanes[1].stages.Len() > 0) {
+			h.stallSince = time.Now()
 		}
 	}
 	task.cancel(nil)
@@ -481,4 +500,5 @@ func (s *SQScheduler) Close() {
 	s.unlockAndRelease()
 	// Coordinators own their handles until they finish using stage results.
 	s.wg.Wait()
+	s.metrics.Live.Sources.Remove(s)
 }

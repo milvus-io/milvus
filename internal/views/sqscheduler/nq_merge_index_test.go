@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/bytedance/mockey"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
@@ -160,6 +161,9 @@ func TestSQMergedFollowerQueueBudget(t *testing.T) {
 	temporaryConfig(t, &cfg.MaxQueueWait, "1h")
 	s := NewSQScheduler(722, metrics.QueryNodeSQScheduler)
 	defer s.Close()
+	registry := prometheus.NewRegistry()
+	metrics.RegisterQueryNode(registry)
+	before := gatherSQ(t, registry, "querynode", "722")
 	gate, entered := make(chan struct{}), make(chan int, 1)
 	unblock := sync.OnceFunc(func() { close(gate) })
 	defer unblock()
@@ -215,6 +219,13 @@ func TestSQMergedFollowerQueueBudget(t *testing.T) {
 	require.Same(t, primary.entries[0], members[0])
 	require.Same(t, full.entries[0], members[1])
 	require.Same(t, partial.entries[0], members[2])
+	running := gatherSQ(t, registry, "querynode", "722")
+	const first = "handle_first_dispatch_ms outcome=dispatched"
+	const dispatch = "scheduler_dispatch_total reason=waiting_only resource=cpu"
+	// The blocker and a single merged scan started four handles.
+	require.Equal(t, before[first].GetHistogram().GetSampleCount()+4, running[first].GetHistogram().GetSampleCount())
+	require.Equal(t, before[dispatch].GetCounter().GetValue()+2, running[dispatch].GetCounter().GetValue())
+	require.Zero(t, running["oldest_stall_seconds resource=cpu"].GetGauge().GetValue())
 	for _, stage := range expiredStages {
 		receive(t, stage.done)
 		require.ErrorIs(t, stage.err, merr.ErrServiceTooManyRequests)
@@ -225,6 +236,7 @@ func TestSQMergedFollowerQueueBudget(t *testing.T) {
 	_, fullStarted := s.started[fullOwner]
 	_, primaryStarted := s.started[owner]
 	primarySlots, fullSlots, partialSlots := owner.primarySlots, fullOwner.primarySlots, partialOwner.primarySlots
+	followerInFlight := partialOwner.inFlight
 	deadline := partialOwner.queueExpires
 	s.expireQueueBudget(partialOwner, deadline)
 	_, partialAfterExpiry := s.started[partialOwner]
@@ -234,6 +246,7 @@ func TestSQMergedFollowerQueueBudget(t *testing.T) {
 	require.Equal(t, 1, primarySlots)
 	require.Zero(t, fullSlots)
 	require.Zero(t, partialSlots)
+	require.Equal(t, 1, followerInFlight)
 	require.False(t, deadline.IsZero())
 	require.False(t, partialAfterExpiry)
 	require.True(t, partialResident)
@@ -251,6 +264,13 @@ func TestSQMergedFollowerQueueBudget(t *testing.T) {
 		receive(t, stage.done)
 		require.NoError(t, stage.err)
 	}
+	after := gatherSQ(t, registry, "querynode", "722")
+	const expiredFirst = "handle_first_dispatch_ms outcome=budget_exhausted"
+	const rejected = "request_rejections_total reason=queue_budget"
+	require.Equal(t, before[expiredFirst].GetHistogram().GetSampleCount()+1, after[expiredFirst].GetHistogram().GetSampleCount())
+	require.Equal(t, before[rejected].GetCounter().GetValue()+2, after[rejected].GetCounter().GetValue())
+	require.Equal(t, before["handle_stall_ms"].GetHistogram().GetSampleCount()+4, after["handle_stall_ms"].GetHistogram().GetSampleCount())
+	require.Equal(t, before["handle_stall_ms"].GetHistogram().GetSampleSum(), after["handle_stall_ms"].GetHistogram().GetSampleSum())
 }
 
 func TestSQMergeIndexSteadyStateAllocs(t *testing.T) {

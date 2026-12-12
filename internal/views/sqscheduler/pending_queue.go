@@ -44,7 +44,8 @@ func (l *handleLane) head() *stageRequest { return l.stages.Front().Value.(*stag
 
 type pendingQueue interface {
 	push(*stageRequest)
-	peek(gpuAvailable bool) *stageTask
+	peek(gpuAvailable bool) (*stageTask, string)
+	ready(class int) (waiting, started int)
 	charge(*stageTask)
 	service(*SQHandle, bool)
 	release(*SQHandle)
@@ -118,7 +119,12 @@ func (q *handlePendingQueue) push(r *stageRequest) {
 	q.add(r)
 }
 
-func (q *handlePendingQueue) peek(gpuAvailable bool) *stageTask {
+func (q *handlePendingQueue) ready(class int) (waiting, started int) {
+	res := &q.resources[class]
+	return res.waiting.Len(), res.started.Len()
+}
+
+func (q *handlePendingQueue) peek(gpuAvailable bool) (*stageTask, string) {
 	startedBurst := paramtable.Get().QueryViewCfg.SchedulerStartedBurst.GetAsInt()
 	var waiting, started *handleLane
 	waitingDue := false
@@ -138,19 +144,19 @@ func (q *handlePendingQueue) peek(gpuAvailable bool) *stageTask {
 			}
 		}
 	}
-	var lane *handleLane
+	var r *stageRequest
+	reason := "waiting_only"
 	switch {
-	case waitingDue:
-		lane = waiting
+	case started != nil && waitingDue:
+		r, reason = waiting.head(), "waiting_forced"
 	case started != nil:
-		lane = started
+		r, reason = started.head(), "started"
 	case waiting != nil:
-		lane = waiting
+		r = waiting.head()
 	default:
-		return nil
+		return nil, ""
 	}
-	r := lane.head()
-	return r.entries[r.first]
+	return r.entries[r.first], reason
 }
 
 // Count physical reservations independently of the current burst threshold.
