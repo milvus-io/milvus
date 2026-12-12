@@ -152,7 +152,8 @@ func TestMaterializedViewPersistedProjection(t *testing.T) {
 
 type materializedViewTestBroadcast struct {
 	broadcaster.BroadcastAPI
-	sent message.BroadcastMutableMessage
+	sent   message.BroadcastMutableMessage
+	closed bool
 }
 
 func (b *materializedViewTestBroadcast) Broadcast(_ context.Context, msg message.BroadcastMutableMessage) (*types.BroadcastAppendResult, error) {
@@ -160,7 +161,7 @@ func (b *materializedViewTestBroadcast) Broadcast(_ context.Context, msg message
 	return nil, nil
 }
 
-func (*materializedViewTestBroadcast) Close() {}
+func (b *materializedViewTestBroadcast) Close() { b.closed = true }
 
 func TestMaterializedViewDDLFailures(t *testing.T) {
 	ctx := t.Context()
@@ -219,7 +220,8 @@ func TestMaterializedViewDDLFailures(t *testing.T) {
 	id, err := c.createMaterializedView(ctx, req)
 	require.NoError(t, err)
 	require.EqualValues(t, 300, id)
-	require.Equal(t, message.BroadcastAckModeSyncUp, sender.sent.BroadcastHeader().AckMode)
+	require.Equal(t, message.BroadcastAckModeBarrier, sender.sent.BroadcastHeader().AckMode)
+	require.Equal(t, source.CollectionID, sender.sent.BroadcastHeader().DataViewCollectionID)
 	require.Equal(t, source.VirtualChannelNames, sender.sent.BroadcastHeader().VChannels)
 	source.VirtualChannelNames = []string{"invalid"}
 	_, err = c.createMaterializedView(ctx, req)

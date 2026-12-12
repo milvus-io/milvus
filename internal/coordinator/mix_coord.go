@@ -42,6 +42,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/pkindexpb"
@@ -367,6 +368,22 @@ func (s *mixCoordImpl) fetchRootHash(ctx context.Context) (string, error) {
 		return "", merr.Wrap(err, "GetCredential failed")
 	}
 	return adminauth.RootHashFromResponse(resp)
+}
+
+func (s *mixCoordImpl) PrepareMaterializedViewBackfill(ctx context.Context, info *etcdpb.MaterializedViewInfo, results map[string]*message.AppendResult) error {
+	return s.datacoordServer.PrepareMaterializedViewBackfill(ctx, info, results)
+}
+
+func (s *mixCoordImpl) StartMaterializedViewBackfill(ctx context.Context, id int64) error {
+	return s.datacoordServer.StartMaterializedViewBackfill(ctx, id)
+}
+
+func (s *mixCoordImpl) WaitMaterializedViewBackfill(ctx context.Context, id int64) error {
+	return s.datacoordServer.WaitMaterializedViewBackfill(ctx, id)
+}
+
+func (s *mixCoordImpl) CancelMaterializedViewBackfill(ctx context.Context, id int64) error {
+	return s.datacoordServer.CancelMaterializedViewBackfill(ctx, id)
 }
 
 func (s *mixCoordImpl) DropCollectionDataView(ctx context.Context, collectionID int64) error {
@@ -1683,6 +1700,8 @@ func (s *mixCoordImpl) initDataAndQueryCoord() error {
 	if err := broadcast.AttachDataViewAnchor(s.ctx, s.datacoordServer); err != nil {
 		return err
 	}
+	// Load admission can now see every restored pending generation.
+	s.queryCoordServer.SetMaterializedViewPending(s.datacoordServer.MaterializedViewPending)
 	s.queryCoordServer.SetFileResourceObserver(s.fileResourceObserver)
 	if err := s.queryCoordServer.Init(); err != nil {
 		return err
