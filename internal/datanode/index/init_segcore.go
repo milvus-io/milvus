@@ -146,6 +146,10 @@ func InitSegcore(nodeID int64) error {
 	return initcore.InitPluginLoader()
 }
 
+func setKnowhereBuildThreadPoolNum(numThreads uint32) {
+	C.SegcoreSetKnowhereBuildThreadPoolNum(C.uint32_t(numThreads))
+}
+
 func CloseSegcore() {
 	initcore.CleanGlogManager()
 	initcore.CleanPluginLoader()

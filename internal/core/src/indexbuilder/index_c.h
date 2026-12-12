@@ -21,6 +21,8 @@ extern "C" {
 #include "common/type_c.h"
 #include "indexbuilder/type_c.h"
 
+// Synchronous one-shot helper retained for C/C++ callers and tests.
+// Go DataNode uses staged CreateIndexBuilder + LoadIndexData + BuildIndex + CancelIndexBuild.
 CStatus
 CreateIndex(CIndex* res_index,
             const uint8_t* serialized_build_index_info,
@@ -39,6 +41,9 @@ TryReserveIndexBuild(CIndex index, bool* admitted);
 
 CStatus
 BuildIndex(CIndex index);
+
+CStatus
+CancelIndexBuild(CIndex index);
 
 CStatus
 DeleteIndex(CIndex index);

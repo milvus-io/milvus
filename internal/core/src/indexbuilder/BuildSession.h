@@ -17,6 +17,7 @@
 #pragma once
 
 #include <cstddef>
+#include <folly/CancellationToken.h>
 #include <memory>
 #include <optional>
 #include <string>
@@ -187,6 +188,10 @@ class BuildSession final {
     void
     Build();
 
+    // Thread-safe: requests cooperative cancellation of an in-flight LoadData or Build.
+    void
+    Cancel() noexcept;
+
     // Publish the retained outcome. Artifact writes may upload incrementally;
     // Finish finalizes publication. A failure leaves the outcome available for
     // another Publish attempt; SkippedEmpty returns empty file stats.
@@ -211,6 +216,9 @@ class BuildSession final {
     void
     ValidateInputSpec(const index::BuilderInputSpec& spec) const;
 
+    void
+    CheckCancellation() const;
+
     template <typename Materializer>
     bool
     ReadDenseInput(Materializer& materializer);
@@ -218,6 +226,7 @@ class BuildSession final {
     BuildRequest req_;
     storage::FileManagerContext file_manager_context_;
     BuildFieldSpec field_spec_;
+    folly::CancellationSource cancel_source_;
     milvus::OpContext build_context_;
     std::unique_ptr<BuildInputMaterializer> materializer_;
     std::optional<BuildProduct> product_;

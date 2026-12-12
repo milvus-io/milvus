@@ -14,6 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <folly/futures/Future.h>
 #include "indexbuilder/BuildSession.h"
 
 #include <algorithm>
@@ -487,7 +488,8 @@ VectorScalarInfo
 MaterializeVectorScalarInfo(const VectorSideInputPlan& plan,
                             const BuildRequest& request,
                             const storage::FileManagerContext& context,
-                            const VectorPrimaryLayout& layout) {
+                            const VectorPrimaryLayout& layout,
+                            const milvus::OpContext& op_context) {
     constexpr auto kMaxPhysicalRows =
         static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) + 1;
     if (static_cast<uint64_t>(layout.PhysicalRows()) > kMaxPhysicalRows) {
@@ -510,6 +512,11 @@ MaterializeVectorScalarInfo(const VectorSideInputPlan& plan,
         plan.field_meta,
         context,
         [&](FieldDataPtr batch) {
+            if (op_context.cancellation_token.isCancellationRequested()) {
+                ThrowInfo(FollyCancel,
+                          "index build cancelled, build_id={}",
+                          op_context.build_id);
+            }
             accumulator.Add(batch);
             return storage::VisitControl::Continue;
         },
@@ -561,10 +568,25 @@ BuildSession::BuildSession(BuildRequest request,
       file_manager_context_(std::move(file_manager_context)),
       field_spec_(AdaptBuildField(file_manager_context_)) {
     build_context_.build_id = file_manager_context_.indexMeta.build_id;
+    build_context_.cancellation_token = cancel_source_.getToken();
     NormalizeAndValidateRequest();
 }
 
 BuildSession::~BuildSession() = default;
+
+void
+BuildSession::Cancel() noexcept {
+    cancel_source_.requestCancellation();
+}
+
+void
+BuildSession::CheckCancellation() const {
+    if (build_context_.cancellation_token.isCancellationRequested()) {
+        ThrowInfo(FollyCancel,
+                  "index build cancelled, build_id={}",
+                  build_context_.build_id);
+    }
+}
 
 void
 BuildSession::BuildFromSource() {
@@ -577,7 +599,9 @@ BuildSession::LoadData() {
     AssertInfo(state_ == State::Ready,
                "index-build session cannot load input more than once");
     state_ = State::Failed;
+    CheckCancellation();
     materializer_ = Materialize();
+    CheckCancellation();
     state_ = State::Loaded;
 }
 
@@ -586,19 +610,29 @@ BuildSession::Build() {
     AssertInfo(state_ == State::Loaded,
                "index-build session requires prepared input");
     try {
+        CheckCancellation();
         if (materializer_) {
             product_.emplace(
                 BuildProduct::FromArtifact(std::move(*materializer_).Build()));
         } else {
             product_.emplace(BuildProduct::SkippedEmpty());
         }
+        CheckCancellation();
         materializer_.reset();
         state_ =
             product_->IsSkippedEmpty() ? State::SkippedEmpty : State::Artifact;
+    } catch (const folly::FutureCancellation&) {
+        materializer_.reset();
+        product_.reset();
+        state_ = State::Failed;
+        ThrowInfo(FollyCancel,
+                  "index build cancelled, build_id={}",
+                  build_context_.build_id);
     } catch (const SegcoreError& error) {
         materializer_.reset();
         state_ = State::Failed;
         if (error.get_error_code() != DataIsEmpty) {
+            product_.reset();
             throw;
         }
         product_.emplace(BuildProduct::SkippedEmpty());
@@ -614,6 +648,7 @@ BuildSession::Build() {
 bool
 BuildSession::TryReserveBuild() {
     AssertInfo(state_ == State::Loaded, "index input is not prepared");
+    CheckCancellation();
     return !materializer_ || materializer_->TryReserveBuild();
 }
 
@@ -796,6 +831,7 @@ BuildSession::Materialize() {
                           req_.field_id.get());
             }
             while (missing_rows > 0) {
+                CheckCancellation();
                 const auto batch_rows = MissingBatchRows(
                     field_spec_.estimated_missing_row_bytes, missing_rows);
                 materializer.Add(
@@ -834,6 +870,7 @@ BuildSession::Materialize() {
                                        const auto& on_missing) {
             int64_t decoded_rows = 0;
             const auto consume_batch = [&](FieldDataPtr batch) {
+                CheckCancellation();
                 AssertInfo(batch != nullptr,
                            "{} source produced a null field-data batch",
                            label);
@@ -924,6 +961,7 @@ BuildSession::Materialize() {
                         sibling_field,
                         file_manager_context_,
                         [&](FieldDataPtr batch) {
+                            CheckCancellation();
                             AssertInfo(batch != nullptr,
                                        "{} sibling source produced a null "
                                        "field-data batch",
@@ -1046,6 +1084,7 @@ BuildSession::Materialize() {
                 noop_missing);
             add_missing_rows(*materializer, req_.expected_rows - decoded_rows);
             for (auto& batch : batches) {
+                CheckCancellation();
                 materializer->Add(batch);
                 batch.reset();
             }
@@ -1082,7 +1121,8 @@ BuildSession::Materialize() {
                     MaterializeVectorScalarInfo(*vector_side_input,
                                                 req_,
                                                 file_manager_context_,
-                                                materializer->PrimaryLayout());
+                                                materializer->PrimaryLayout(),
+                                                build_context_);
                 materializer->SetScalarInfo(std::move(scalar_info));
             }
             return materializer;
@@ -1114,7 +1154,8 @@ BuildSession::Materialize() {
                     MaterializeVectorScalarInfo(*vector_side_input,
                                                 req_,
                                                 file_manager_context_,
-                                                materializer->PrimaryLayout());
+                                                materializer->PrimaryLayout(),
+                                                build_context_);
                 materializer->SetScalarInfo(std::move(scalar_info));
             }
             return materializer;
@@ -1131,6 +1172,10 @@ BuildSession::Materialize() {
         ValidateInputSpec(materializer->InputSpec());
         materialize_primary(materializer, make_materializer, "scalar");
         return materializer;
+    } catch (const folly::FutureCancellation&) {
+        ThrowInfo(FollyCancel,
+                  "index build cancelled, build_id={}",
+                  build_context_.build_id);
     } catch (const SegcoreError& error) {
         if (error.get_error_code() == DataIsEmpty) {
             return nullptr;
@@ -1146,13 +1191,16 @@ BuildSession::ReadDenseInput(Materializer& materializer) {
     if (!source) {
         return false;
     }
+    CheckCancellation();
     auto rows = storage::ReadFieldDataFromManifestInto(
         source->manifest_path, file_manager_context_, req_.expected_rows, [&] {
+            CheckCancellation();
             return materializer.AllocateInput();
         });
     if (!rows) {
         return false;
     }
+    CheckCancellation();
     materializer.FinishInput(*rows);
     return true;
 }
