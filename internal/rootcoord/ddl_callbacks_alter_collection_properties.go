@@ -87,6 +87,10 @@ func (c *Core) broadcastAlterCollectionForAlterCollection(ctx context.Context, r
 	if err != nil {
 		return err
 	}
+	if isExternalSourceSpecOnlyAlter(req.GetProperties(), req.GetDeleteKeys()) &&
+		req.GetCollectionID() != 0 && coll.CollectionID != req.GetCollectionID() {
+		return merr.WrapErrCollectionNotFound(req.GetCollectionID())
+	}
 	var freezeTransition, idempotentFrozenNoOp bool
 	if !isExternalSourceSpecOnlyAlter(req.GetProperties(), req.GetDeleteKeys()) {
 		freezeTransition, idempotentFrozenNoOp, err = common.ParseNoRawDataFreezeAlter(coll.Properties, req.GetProperties(), req.GetDeleteKeys())

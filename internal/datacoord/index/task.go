@@ -1091,6 +1091,11 @@ func (it *indexBuildTask) prepareJobRequest(ctx context.Context, segment *meta.S
 		return nil, err
 	}
 
+	externalSource, externalSpec, ok := it.meta.ResolveExternalSourceForBuild(segment, schema)
+	if !ok {
+		return nil, merr.WrapErrServiceNotReadyMsg("frozen refresh external source not ready for segment %d", segment.GetID())
+	}
+
 	// Legacy layouts are assembled by C++; segment-rooted builds below carry
 	// the complete prefix derived from the owning manifest, including legacy bases.
 	// external_source is passed raw (AWS-form or Milvus-form). C++ indexbuilder
@@ -1126,8 +1131,8 @@ func (it *indexBuildTask) prepareJobRequest(ctx context.Context, segment *meta.S
 		InsertLogs:                segment.GetBinlogs(),
 		ReadBasisBytes:            readBasis,
 		Manifest:                  segment.GetManifestPath(),
-		ExternalSource:            schema.GetExternalSource(),
-		ExternalSpec:              schema.GetExternalSpec(),
+		ExternalSource:            externalSource,
+		ExternalSpec:              externalSpec,
 	}
 
 	if err := meta.WrapPluginContext(segment.GetCollectionID(), schema.GetProperties(), req); err != nil {
