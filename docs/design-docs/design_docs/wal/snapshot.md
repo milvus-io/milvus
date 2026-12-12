@@ -77,11 +77,16 @@ can therefore expose a deleted row.
 
 AckAll reads each pinned shard at its own exact version. A frozen parent or L0
 can already be Dropped. A missing segment is an integrity failure. If a V3
-manifest advanced, resolve indexes and BuildIDs from the old manifest revision.
-For an unchanged revision use the catalog index summaries. Merge the frozen
+manifest advanced, use the pinned revision's indexes and BuildIDs. Keep finished
+catalog indexes as explicit files only for unchanged columns and IDs missing
+from that revision. Discard newer delete statistics so restore can recover
+delete counts and bytes from the copied files. For an unchanged revision use
+the catalog index summaries. Merge the frozen
 unversioned descriptions and L0 deltalogs, then populate the collection metadata
 in global callback order. Publish the snapshot and its durable references before
-removing private descriptors. Historical BARRIER captures containing a metadata
+removing private descriptors from every attempt for that snapshot ID. Repeat
+cleanup on committed replay even when a lost ACK preceded a pure V3 capture.
+Historical BARRIER captures containing a metadata
 path and no DataVersion retain their original whole-shard descriptor semantics.
 
 WAL replay rebuilds unacknowledged Flush barriers. Task ACK metadata and resource reservations are recovered
@@ -98,6 +103,24 @@ before its strict guarantee is used; it is not a mixed-version guarantee.
 This protocol assumes complete source-prefix replication and does not repair
 history already lost before Snapshot. TTL evaluation and independent physical
 expiry must obey the existing retention/replication contract.
+
+## Replica operations after Restore
+
+A fast business channel can reach DropPartition or Truncate before the
+creation callback has registered the collection. The channel's ordered ACKs
+already include its CreateCollection or Restore checkpoint. The broadcaster
+indexes those durable replica checkpoints by collection ID and channel, and
+rebuilds the index before accepting ACKs on recovery. A later shard ACK
+retries until the creation callback has durably completed. Control-only
+legacy Restores have no such checkpoint.
+
+The shard callback reads collection state **after** that check. Registration
+can leave the target in `CollectionRestoring` while the copy job runs.
+DropPartition and Truncate then retry before retiring shard data. Their final
+callbacks reconcile older persisted shard ACKs by partition ID or per-channel
+cut. DropCollection, DropIndex and normal Import also wait for publication
+before their first destructive action or job creation. A replay after an
+actual collection removal can still finish its idempotent cleanup.
 
 ## Validation
 

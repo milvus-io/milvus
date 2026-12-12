@@ -19,14 +19,17 @@ import (
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 )
 
 func TestGCAssertionFileExecutionAndSnapshotHandoff(t *testing.T) {
@@ -73,12 +76,12 @@ func TestGCAssertionFileExecutionAndSnapshotHandoff(t *testing.T) {
 	require.False(t, exists)
 	require.Equal(t, 2, released)
 	require.NoError(t, cm.Write(ctx, file, []byte("data")))
-	require.NoError(t, gc.removeResourcePrefix(ctx, path.Dir(file)+"/"))
+	require.NoError(t, gc.removeResourcePrefix(ctx, path.Dir(file)+"/", 1, 3))
 	exists, err = cm.Exist(ctx, file)
 	require.NoError(t, err)
 	require.False(t, exists)
 	protected = true
-	require.NoError(t, gc.removeResourcePrefix(ctx, path.Dir(file)+"/"))
+	require.ErrorIs(t, gc.removeResourcePrefix(ctx, path.Dir(file)+"/", 1, 3), merr.ErrServiceNotReady)
 	patch.UnPatch()
 	patchGCResourceKeys(t, func(context.Context, ...message.ResourceKey) (broadcaster.Guard, error) {
 		return nil, merr.ErrServiceNotReady
@@ -358,5 +361,208 @@ func TestGCAssertionIndexDeletionAdmissionOrder(t *testing.T) {
 			require.True(t, removed)
 			require.Equal(t, []string{"broadcast", "index", "release index", "release broadcast"}, calls)
 		})
+	}
+}
+
+func TestGCRecycleLegacyManifestAfterIndexRetirement(t *testing.T) {
+	for _, state := range []string{"live", "dropping", "missing"} {
+		t.Run(state, func(t *testing.T) {
+			ctx := t.Context()
+			root := t.TempDir()
+			cm := storage.NewLocalChunkManager(objectstorage.RootPath(root))
+			m, dm, err := newMemoryMetaWithSnapshot(t)
+			require.NoError(t, err)
+			defer dm.SnapshotMeta.Close()
+			if state == "missing" {
+				m.MetaStore.SetCollectionSource(meta.NewMetaWithCollections().MetaStore.CollectionSource())
+			} else {
+				source := gcLiveCollectionMeta()
+				if state == "dropping" {
+					source.GetCollection(1).State = etcdpb.CollectionState_CollectionDropping
+				}
+				m.MetaStore.SetCollectionSource(source.MetaStore.CollectionSource())
+			}
+			base := path.Join(root, "files/insert_log/1/2/3")
+			manifest := packed.MarshalManifestPath(base, 1)
+			require.NoError(t, m.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+				ID: 3, CollectionID: 1, PartitionID: 2, State: commonpb.SegmentState_Dropped,
+				StorageVersion: storage.StorageV3, ManifestPath: manifest, ManifestHasIndex: true,
+			})))
+			gc := NewGarbageCollector(m, nil, GcTestDomainOption(dm, GcOption{Cli: cm}))
+			defer gc.Close()
+			io := NewGCManifestReadIO(t)
+			// A different collection has not loaded its reference index. Neither
+			// the legacy base nor either index can rely on a cluster-wide permit.
+			sm := dm.SnapshotMeta
+			sm.SnapshotID2Info.Insert(90, &datapb.SnapshotInfo{Id: 90, CollectionId: 99})
+			sm.RebuildAllSegmentProtection()
+			recursive := patchGCResourceKeys(t, func(context.Context, ...message.ResourceKey) (broadcaster.Guard, error) {
+				return nil, context.DeadlineExceeded
+			})
+			data := path.Join(base, "data")
+			require.NoError(t, cm.Write(ctx, data, []byte("data")))
+			var entries []packed.ManifestIndexInfo
+			var files []string
+			for i, version := range []indexpb.IndexStorePathVersion{
+				indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_BUILD_ROOTED,
+				indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
+			} {
+				buildID := int64(i + 4)
+				builder := metautil.NewIndexPathBuilder(root, version, 1, 2, 3, buildID, 1).WithManifestPath(manifest)
+				entries = append(entries, packed.ManifestIndexInfo{
+					IndexID: buildID + 10, BuildID: buildID, IndexName: "idx", IndexType: "HNSW", IndexVersion: 1,
+					IndexStorePathVersion: version, Path: builder.BuildPrefix(), IndexFileKeys: []string{"key"},
+				})
+				files = append(files, builder.BuildFilePath("key"))
+				require.False(t, dm.IndexMeta.HasBuildInfo(buildID))
+			}
+			require.Equal(t, path.Join(root, "index_files/4/1/2/3/key"), files[0])
+			require.Equal(t, path.Join(base, "_index/5/1/key"), files[1])
+			defer mockey.Mock(packed.GetManifestIndexInfosAsync).Return(entries, nil).Build().UnPatch()
+
+			// Install a pin after selection, before the nested deletes. The
+			// manifest is the only retry list for these two retired builds.
+			var segments, builds []int64
+			pin := mockey.Mock((*GarbageCollector).markSegmentIndexesDeleted).To(func(_ *GarbageCollector, _ context.Context, indexes []*model.SegmentIndexSummary) error {
+				require.Empty(t, indexes)
+				sm.RegisterSnapshotProtection(&datapb.SnapshotInfo{Id: 91, CollectionId: 1}, segments, builds)
+				return nil
+			}).Build()
+			defer pin.UnPatch()
+			for i, file := range files {
+				for _, f := range files {
+					require.NoError(t, cm.Write(ctx, f, []byte("index")))
+				}
+				builds = []int64{int64(i + 4)}
+				gc.RecycleDroppedSegment(ctx, io, 3)
+				require.NotNil(t, m.GetSegment(ctx, 3))
+				require.FileExists(t, file)
+				require.FileExists(t, data)
+				sm.RebuildAllSegmentProtection()
+			}
+			builds, segments = nil, []int64{3}
+			gc.RecycleDroppedSegment(ctx, io, 3)
+			require.FileExists(t, data)
+			require.NotNil(t, m.GetSegment(ctx, 3), "a skipped prefix must retain the segment")
+			for _, f := range files {
+				require.NoFileExists(t, f)
+			}
+			segments = nil
+			sm.RebuildAllSegmentProtection()
+			gc.RecycleDroppedSegment(ctx, io, 3)
+			require.NoFileExists(t, data)
+			require.Nil(t, m.GetSegment(ctx, 3))
+			require.Zero(t, recursive.Times(), "verified children inherit exactly their collection's permit")
+		})
+	}
+}
+
+func TestGCRecordedIndexesAtBucketRoot(t *testing.T) {
+	for _, root := range []string{"", ".", "tenant"} {
+		t.Run("root="+root, func(t *testing.T) {
+			ctx := t.Context()
+			cm := storage.NewRemoteChunkManagerForTesting(nil, "bucket", root)
+			m, dm, err := newMemoryMetaWithSnapshot(t)
+			require.NoError(t, err)
+			sm := dm.SnapshotMeta
+			defer sm.Close()
+			m.MetaStore.SetCollectionSource(gcLiveCollectionMeta().MetaStore.CollectionSource())
+			manifest := packed.MarshalManifestPath(path.Join(root, "files/insert_log/1/2/3"), 1)
+			require.NoError(t, m.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+				ID: 3, CollectionID: 1, PartitionID: 2, State: commonpb.SegmentState_Dropped,
+				StorageVersion: storage.StorageV3, ManifestPath: manifest,
+			})))
+			gc := NewGarbageCollector(m, nil, GcTestDomainOption(dm, GcOption{Cli: cm}))
+			defer gc.Close()
+			ctx, release, ok := gc.beginResourceGC(ctx, 1)
+			require.True(t, ok)
+			defer release()
+			// Hold the real collection guard. An unknown key cannot upgrade its
+			// shared cluster key to an exclusive one during nested deletion.
+			remove := mockey.Mock((*storage.RemoteChunkManager).Remove).Return(nil).Build()
+			defer remove.UnPatch()
+			files := make(map[string]struct{})
+			for i, version := range []indexpb.IndexStorePathVersion{
+				indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_BUILD_ROOTED,
+				indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
+			} {
+				build := int64(i + 4)
+				require.False(t, dm.IndexMeta.HasBuildInfo(build))
+				file := metautil.NewIndexPathBuilder(root, version, 1, 2, 3, build, 1).WithManifestPath(manifest).BuildFilePath("key")
+				c, s, b := gc.resourceFileIdentity(file)
+				require.Equal(t, []int64{1, 3, build}, []int64{c, s, b}, file)
+				files[file] = struct{}{}
+			}
+			sm.RegisterSnapshotProtection(&datapb.SnapshotInfo{Id: 1, CollectionId: 1}, nil, []int64{4, 5})
+			require.ErrorIs(t, gc.RemoveObjectFiles(ctx, files), merr.ErrServiceNotReady)
+			require.Zero(t, remove.Times())
+			sm.RebuildAllSegmentProtection()
+			require.NoError(t, gc.RemoveObjectFiles(ctx, files))
+			require.Equal(t, 2, remove.Times())
+			if root == "tenant" {
+				for _, file := range []string{"index_files/4/1/2/3/key", "insert_log/1/2/3/_index/5/1/key"} {
+					owner, _, _ := gc.resourceFileIdentity(file)
+					require.EqualValues(t, -1, owner, file)
+				}
+			}
+			for _, file := range []string{
+				"/index_files/4/1/2/3/key", "tenant-other/index_files/4/1/2/3/key",
+				"/files/insert_log/1/2/3/_index/5/1/key", path.Join(root, "other/insert_log/1/2/3/_index/5/1/key"),
+			} {
+				owner, _, _ := gc.resourceFileIdentity(file)
+				require.EqualValues(t, -1, owner, file)
+			}
+		})
+	}
+}
+
+func TestGCUnknownFileCannotBorrowCollectionPermit(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(root))
+	m, dm, err := newMemoryMetaWithSnapshot(t)
+	require.NoError(t, err)
+	sm := dm.SnapshotMeta
+	defer sm.Close()
+	require.NoError(t, m.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 3, CollectionID: 1, PartitionID: 2, State: commonpb.SegmentState_Flushed,
+		StorageVersion: storage.StorageV3, ManifestPath: packed.MarshalManifestPath(path.Join(root, "files/insert_log/1/2/3"), 1),
+	})))
+	gc := NewGarbageCollector(m, nil, GcTestDomainOption(dm, GcOption{Cli: cm}))
+	defer gc.Close()
+	ctx, release, ok := gc.beginResourceGC(ctx, 1)
+	require.True(t, ok)
+	defer release()
+	denied := patchGCResourceKeys(t, func(_ context.Context, keys ...message.ResourceKey) (broadcaster.Guard, error) {
+		return nil, context.DeadlineExceeded
+	})
+	files := map[string]struct{}{}
+	for _, key := range []string{
+		"index_files/4/1/2/33/key", "index_files/4/1/22/3/key",
+		"other/insert_log/1/2/3/_index/5/1/key", "files/insert_log/1/2/33/_index/5/1/key", "unknown/object",
+	} {
+		f := path.Join(root, key)
+		owner, _, _ := gc.resourceFileIdentity(f)
+		require.EqualValues(t, -1, owner)
+		files[f] = struct{}{}
+		require.NoError(t, cm.Write(ctx, f, []byte("data")))
+	}
+	require.ErrorIs(t, gc.RemoveObjectFiles(ctx, files), merr.ErrServiceNotReady)
+	require.Equal(t, len(files), denied.Times())
+	denied.UnPatch()
+	patchGCResourceKeys(t, func(context.Context, ...message.ResourceKey) (broadcaster.Guard, error) {
+		return testResourceGuard(func() {}), nil
+	})
+	sm.SnapshotID2Info.Insert(1, &datapb.SnapshotInfo{Id: 1, CollectionId: 9})
+	sm.RebuildAllSegmentProtection()
+	require.ErrorIs(t, gc.RemoveObjectFiles(ctx, files), merr.ErrServiceNotReady)
+	for f := range files {
+		require.FileExists(t, f)
+	}
+	sm.SnapshotID2Info.Remove(1)
+	sm.RebuildAllSegmentProtection()
+	require.NoError(t, gc.RemoveObjectFiles(ctx, files))
+	for f := range files {
+		require.NoFileExists(t, f)
 	}
 }

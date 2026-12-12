@@ -3,7 +3,9 @@ package datacoord
 import (
 	"context"
 	"maps"
+	"reflect"
 	"slices"
+	"strconv"
 
 	"google.golang.org/protobuf/proto"
 
@@ -195,36 +197,30 @@ func snapshotIndexDefinitions(indexes []*model.Index) map[int64]*indexpb.IndexIn
 func (h *ServerHandler) appendSnapshotBase(ctx context.Context, data *snapshotstorage.SnapshotData, segment *datapb.SegmentInfo, version int64, definitions map[int64]*indexpb.IndexInfo, tasks map[int64]*model.SegmentIndex) error {
 	info := proto.CloneOf(segment)
 	id := info.GetID()
-	var files []*indexpb.IndexFilePathInfo
-	var builds []int64
-	var err error
-	drift := false
+	var historical []int64
 	if version > 0 {
-		base, current, decodeErr := packed.UnmarshalManifestPath(info.GetManifestPath())
-		if decodeErr != nil || current < version || base == "" {
+		base, current, err := packed.UnmarshalManifestPath(info.GetManifestPath())
+		if err != nil || current < version || base == "" {
 			return merr.WrapErrDataIntegrityMsg("invalid manifest for snapshot segment %d at revision %d", id, version)
 		}
-		drift = current > version
-		if drift {
-			info.ManifestPath = packed.MarshalManifestPath(base, version)
-			builds, err = h.historicalSnapshotIndexes(ctx, info, definitions)
+		if current > version {
+			historical, err = h.rewindSnapshotBase(ctx, info, packed.MarshalManifestPath(base, version), definitions, tasks)
 			if err != nil {
 				return err
 			}
 			data.IndexFilesFromManifest = true
 		}
 	}
-	if !drift {
-		files, builds, err = collectSnapshotIndexSummaries(info, definitions, tasks, h.s.meta.ChunkManager.RootPath())
-		if err != nil {
-			return err
-		}
-		data.IndexFilesFromManifest = data.IndexFilesFromManifest || len(builds) > 0 || h.s.indexMeta.UsesSegmentSummaries()
+	files, builds, err := collectSnapshotIndexSummaries(info, definitions, tasks, h.s.meta.ChunkManager.RootPath())
+	if err != nil {
+		return err
 	}
+	data.IndexFilesFromManifest = data.IndexFilesFromManifest || len(builds) > 0 || h.s.indexMeta.UsesSegmentSummaries()
 	if err = binlog.DecompressBinLogs(info); err != nil {
 		return err
 	}
 	data.Segments = append(data.Segments, h.snapshotDescription(info, files, h.s.meta.GetCollection(info.GetCollectionID()).IsExternal()))
+	data.BuildIDs = append(data.BuildIDs, historical...)
 	data.BuildIDs = append(data.BuildIDs, builds...)
 	data.SegmentIDs = append(data.SegmentIDs, id)
 	if info.ManifestPath != "" {
@@ -233,7 +229,12 @@ func (h *ServerHandler) appendSnapshotBase(ctx context.Context, data *snapshotst
 	return nil
 }
 
-func (h *ServerHandler) historicalSnapshotIndexes(ctx context.Context, info *datapb.SegmentInfo, definitions map[int64]*indexpb.IndexInfo) ([]int64, error) {
+// Rewind only detached SegmentMeta and task slots. The pinned manifest owns
+// every build it lists, even if a newer catalog build exists for the same ID.
+func (h *ServerHandler) rewindSnapshotBase(ctx context.Context, info *datapb.SegmentInfo, pinned string, definitions map[int64]*indexpb.IndexInfo, tasks map[int64]*model.SegmentIndex) ([]int64, error) {
+	current, sizes := info.ManifestPath, meta.SegmentFieldLogicalSizes(info)
+	info.ManifestPath = pinned
+	info.IndexSummaries = nil
 	cfg := meta.CreateStorageConfig()
 	entries, err := h.s.meta.ReadManifestIndexesWithIO(ctx, nil, info.ManifestPath, cfg)
 	if err != nil {
@@ -249,12 +250,57 @@ func (h *ServerHandler) historicalSnapshotIndexes(ctx context.Context, info *dat
 			return nil, merr.WrapErrDataIntegrityMsg("invalid index in historical manifest of segment %d", info.ID)
 		}
 		builds = append(builds, entry.BuildID)
+		delete(tasks, entry.IndexID)
+	}
+	maps.DeleteFunc(tasks, func(_ int64, task *model.SegmentIndex) bool {
+		return task.ManifestPublished || task.IndexState != commonpb.IndexState_Finished
+	})
+	if len(tasks) > 0 || sizes != nil {
+		before, err := packed.ReadManifestColumnGroups(pinned, cfg)
+		if err != nil {
+			return nil, err
+		}
+		after, err := packed.ReadManifestColumnGroups(current, cfg)
+		if err != nil {
+			return nil, err
+		}
+		if !reflect.DeepEqual(before, after) {
+			old, latest := snapshotManifestColumns(before), snapshotManifestColumns(after)
+			changed := func(fieldID int64) bool {
+				key := strconv.FormatInt(fieldID, 10)
+				return old[key] == nil || !reflect.DeepEqual(old[key], latest[key])
+			}
+			maps.DeleteFunc(tasks, func(id int64, _ *model.SegmentIndex) bool { return changed(definitions[id].GetFieldID()) })
+			maps.DeleteFunc(sizes.GetFields(), func(id int64, _ *datapb.FieldLogicalSize) bool { return changed(id) })
+		}
+		if len(sizes.GetFields()) > 0 {
+			info.FieldLogicalSizesManifest = pinned
+		}
 	}
 	info.TextStatsLogs, info.JsonKeyStats, err = packed.ReadManifestStatsPlaceholders(ctx, info.ManifestPath, cfg)
 	// V3 readers resolve the old revision's columns and deltas from its manifest.
+	// Copy restores delete counts and bytes from the files it actually copied.
+	if stats := info.Stats; stats != nil {
+		stats.DeleteNumRows, stats.DeltaBinlogCount, stats.DeltaBinlogSize = 0, 0, 0
+		stats.DeltaTimestampFrom, stats.DeltaTimestampTo = 0, 0
+	}
 	info.Binlogs = nil
 	info.Deltalogs = nil
 	info.Statslogs = nil
 	info.Bm25Statslogs = nil
 	return builds, err
+}
+
+// A backfill can replace a single column in place. Compare its file descriptors
+// independently of other columns sharing the same files.
+func snapshotManifestColumns(groups []packed.ColumnGroupEntry) map[string][]packed.ColumnGroupEntry {
+	columns := make(map[string][]packed.ColumnGroupEntry)
+	for _, group := range groups {
+		names := group.Columns
+		group.Columns = nil
+		for _, name := range names {
+			columns[name] = append(columns[name], group)
+		}
+	}
+	return columns
 }

@@ -21,13 +21,18 @@ import (
 
 	qvresource "github.com/milvus-io/milvus/internal/views/coord/resource"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 func (c *Callbacks) dropIndexV2Callback(ctx context.Context, result message.BroadcastResultDropIndexMessageV2) error {
 	header := result.Message.Header()
-	if err := c.IndexMeta.MarkIndexAsDeleted(ctx, header.GetCollectionId(), header.GetIndexIds()); err != nil {
+	collectionID := header.GetCollectionId()
+	if c.Meta.GetCollection(collectionID).IsRestoring() {
+		return merr.WrapErrServiceNotReadyMsg("collection %d is restoring", collectionID)
+	}
+	if err := c.IndexMeta.MarkIndexAsDeleted(ctx, collectionID, header.GetIndexIds()); err != nil {
 		return err
 	}
-	c.Meta.RecomputeDataView(ctx, header.GetCollectionId())
-	return qvresource.PublishIndexes(ctx, header.GetCollectionId())
+	c.Meta.RecomputeDataView(ctx, collectionID)
+	return qvresource.PublishIndexes(ctx, collectionID)
 }

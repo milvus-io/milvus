@@ -1692,7 +1692,7 @@ func TestGarbageCollector_clearETCD(t *testing.T) {
 						FieldID: 1,
 						Binlogs: []*datapb.Binlog{
 							{
-								LogPath: "log1",
+								LogPath: metautil.BuildInsertLogPath("", meta.CollID, meta.PartID, meta.SegID, 1, 1),
 								LogSize: 1024,
 							},
 						},
@@ -1701,7 +1701,7 @@ func TestGarbageCollector_clearETCD(t *testing.T) {
 						FieldID: 2,
 						Binlogs: []*datapb.Binlog{
 							{
-								LogPath: "log2",
+								LogPath: metautil.BuildInsertLogPath("", meta.CollID, meta.PartID, meta.SegID, 2, 2),
 								LogSize: 1024,
 							},
 						},
@@ -1712,7 +1712,7 @@ func TestGarbageCollector_clearETCD(t *testing.T) {
 						FieldID: 1,
 						Binlogs: []*datapb.Binlog{
 							{
-								LogPath: "del_log1",
+								LogPath: metautil.BuildDeltaLogPath("", meta.CollID, meta.PartID, meta.SegID, 3),
 								LogSize: 1024,
 							},
 						},
@@ -1721,7 +1721,7 @@ func TestGarbageCollector_clearETCD(t *testing.T) {
 						FieldID: 2,
 						Binlogs: []*datapb.Binlog{
 							{
-								LogPath: "del_log2",
+								LogPath: metautil.BuildDeltaLogPath("", meta.CollID, meta.PartID, meta.SegID, 4),
 								LogSize: 1024,
 							},
 						},
@@ -1732,7 +1732,7 @@ func TestGarbageCollector_clearETCD(t *testing.T) {
 						FieldID: 1,
 						Binlogs: []*datapb.Binlog{
 							{
-								LogPath: "stats_log1",
+								LogPath: metautil.BuildStatsLogPath("", meta.CollID, meta.PartID, meta.SegID, 1, 5),
 								LogSize: 1024,
 							},
 						},
@@ -2014,7 +2014,7 @@ func TestGarbageCollector_clearETCD(t *testing.T) {
 						FieldID: 1,
 						Binlogs: []*datapb.Binlog{
 							{
-								LogPath: "log1",
+								LogPath: metautil.BuildInsertLogPath("", meta.CollID, meta.PartID, meta.SegID, 1, 1),
 								LogSize: 1024,
 							},
 						},
@@ -2023,7 +2023,7 @@ func TestGarbageCollector_clearETCD(t *testing.T) {
 						FieldID: 2,
 						Binlogs: []*datapb.Binlog{
 							{
-								LogPath: "log2",
+								LogPath: metautil.BuildInsertLogPath("", meta.CollID, meta.PartID, meta.SegID, 2, 2),
 								LogSize: 1024,
 							},
 						},
@@ -2034,7 +2034,7 @@ func TestGarbageCollector_clearETCD(t *testing.T) {
 						FieldID: 1,
 						Binlogs: []*datapb.Binlog{
 							{
-								LogPath: "del_log1",
+								LogPath: metautil.BuildDeltaLogPath("", meta.CollID, meta.PartID, meta.SegID, 3),
 								LogSize: 1024,
 							},
 						},
@@ -2043,7 +2043,7 @@ func TestGarbageCollector_clearETCD(t *testing.T) {
 						FieldID: 2,
 						Binlogs: []*datapb.Binlog{
 							{
-								LogPath: "del_log2",
+								LogPath: metautil.BuildDeltaLogPath("", meta.CollID, meta.PartID, meta.SegID, 4),
 								LogSize: 1024,
 							},
 						},
@@ -2054,7 +2054,7 @@ func TestGarbageCollector_clearETCD(t *testing.T) {
 						FieldID: 1,
 						Binlogs: []*datapb.Binlog{
 							{
-								LogPath: "stats_log1",
+								LogPath: metautil.BuildStatsLogPath("", meta.CollID, meta.PartID, meta.SegID, 1, 5),
 								LogSize: 1024,
 							},
 						},
