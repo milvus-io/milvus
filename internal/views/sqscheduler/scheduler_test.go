@@ -86,6 +86,48 @@ func TestSQSchedulerExecutionCapacity(t *testing.T) {
 	}
 }
 
+func TestSQSchedulerExecutionSlotLimit(t *testing.T) {
+	setExecutionSlots(t, "2")
+	pt := paramtable.Get()
+	key := pt.QueryViewCfg.SchedulerMaxExecutionSlots.Key
+	t.Cleanup(func() { require.NoError(t, pt.Reset(key)) })
+	temporaryConfig(t, &pt.QueryNodeCfg.MaxGpuReadConcurrency, "1")
+	pool := executionSlots{active: 1, gpuActive: 1}
+	for _, value := range []string{"-1", "invalid", "3"} {
+		require.NoError(t, pt.Save(key, value))
+		require.False(t, pool.available(true))
+		require.True(t, pool.available(false))
+		pool.acquire(false)
+		require.False(t, pool.available(false))
+		pool.release(false)
+	}
+
+	require.NoError(t, pt.Save(key, "1"))
+	require.False(t, pool.available(false))
+	s := NewSQScheduler(0, metrics.QueryNodeSQScheduler)
+	defer s.Close()
+	release := make(chan struct{}, 3)
+	started := make(chan int, 3)
+	work := launchRead(s, blockingRead(t.Context(), "query", 3, started, release))
+	require.Zero(t, receive(t, started))
+	awaitDepth(t, s, 2)
+	require.NoError(t, pt.Save(key, "2"))
+	require.Equal(t, 1, receive(t, started)) // Only the configuration event wakes dispatch.
+	require.NoError(t, pt.Save(key, "1"))
+	release <- struct{}{}
+	require.Eventually(t, func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.slots.active == 1 && s.queue.len() == 1
+	}, time.Second, time.Millisecond)
+	require.NoError(t, pt.Reset(key))
+	require.Equal(t, 2, receive(t, started))
+	close(release)
+	require.NoError(t, receive(t, work))
+	s.Close()
+	require.NotContains(t, paramtable.GetBaseTable().Manager().Dispatcher.Get(key), s.resizeWatcher)
+}
+
 func TestSQSchedulerResizeWhileRunning(t *testing.T) {
 	pt := paramtable.Get()
 	key := pt.QueryNodeCfg.CGOPoolSizeRatio.Key
@@ -250,13 +292,14 @@ func TestSQSchedulerQueueOutcome(t *testing.T) {
 				wait = "50ms"
 			}
 			temporaryConfig(t, &cfg.MaxQueueWait, wait)
-			count := func() uint64 {
+			count := func(hist prometheus.Observer) uint64 {
 				var sample dto.Metric
-				hist := s.metrics.TaskQueueWait.WithLabelValues(s.nodeLabel(), "search", tc.outcome)
 				require.NoError(t, hist.(prometheus.Metric).Write(&sample))
 				return sample.GetHistogram().GetSampleCount()
 			}
-			before := count()
+			task := s.metrics.TaskQueueWait.WithLabelValues(s.nodeLabel(), "search", tc.outcome)
+			handle := s.metrics.FirstDispatch.WithLabelValues(s.nodeLabel(), tc.outcome)
+			before, beforeHandle := count(task), count(handle)
 			begin, err := s.BeginSQ(t.Context(), SQInput[SQMeta]{})
 			require.NoError(t, err)
 			h := begin.Payload
@@ -280,7 +323,8 @@ func TestSQSchedulerQueueOutcome(t *testing.T) {
 				receive(t, stage.done)
 				require.ErrorIs(t, stage.err, want)
 			}
-			require.Equal(t, before+3, count())
+			require.Equal(t, before+3, count(task))
+			require.Equal(t, beforeHandle+1, count(handle))
 		})
 	}
 	s.Close()
@@ -343,11 +387,11 @@ func TestSQSchedulerHandleDispatch(t *testing.T) {
 	require.Equal(t, first.rank, fetch.rank)
 	release <- struct{}{} // B0 finishes. Both A's fetch and B1 are ready.
 	require.Equal(t, 1, receive(t, started))
-	// B1 holds the only slot: both fetches must already have finished.
-	require.Len(t, fetchStarted, 2)
+	// Both started handles get a turn. B1 follows A0 and precedes A1.
+	require.Len(t, fetchStarted, 1)
 	require.Equal(t, 0, <-fetchStarted)
-	require.Equal(t, 1, <-fetchStarted)
 	unblock()
+	require.Equal(t, 1, receive(t, fetchStarted))
 	receive(t, wide.done)
 }
 
@@ -502,7 +546,7 @@ func TestClosedSQHandleRejectsUnacceptedStages(t *testing.T) {
 	_, err = h.SubmitQuerySegments(SQInput[QuerySegmentsInput]{})
 	require.ErrorContains(t, err, "invalid query stage input")
 	firstCause := err
-	_, err = h.SubmitSearchSegments(SQInput[SearchSegmentsInput]{})
+	_, err = h.SubmitSearches([]SearchSegmentsInput{{}}, false)
 	require.ErrorContains(t, err, "invalid query stage input")
 	h.Close()
 	_, err = h.SubmitQuerySegments(SQInput[QuerySegmentsInput]{})
@@ -560,4 +604,34 @@ func TestSQShutdownWaitsForHandleOwner(t *testing.T) {
 	h.Close()
 	receive(t, released)
 	receive(t, stopped)
+}
+
+// submitWork enqueues an already executable batch. The release callback owns
+// the stage inputs through physical completion (including cancellation).
+func submitWork[T any](r *stageRequest, s *SQScheduler, h *SQHandle, continuation, gpu bool, visit func(context.Context, int) error, result func() T, release func()) (*Future[T], error) {
+	r.gpu, r.continuation, r.release = gpu, continuation, release
+	r.visit = visit
+	stages, err := s.submitBatch(h, []*stageRequest{r})
+	if err != nil {
+		if release != nil {
+			release()
+		}
+		return nil, err
+	}
+	return &Future[T]{execution: stages[0], result: result}, nil
+}
+
+func emptyValue() struct{} { return struct{}{} }
+
+// Individual subscriptions let tests inspect partial batch failures while
+// exercising the same admission, dispatch and completion as RPC chains.
+func (s *SQScheduler) submitBatch(h *SQHandle, requests []*stageRequest) ([]*handleExecution, error) {
+	results := make([]*handleExecution, len(requests))
+	for i, r := range requests {
+		r.execution = newExecution(1)
+		results[i] = r.execution
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return results, s.enqueueBatchLocked(h, requests)
 }

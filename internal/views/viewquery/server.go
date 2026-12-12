@@ -24,6 +24,7 @@ type Framework struct {
 	viewpb.UnimplementedViewQueryServiceServer
 	execution  nodeExecution
 	activeRPCs atomic.Int64
+	onReject   func()
 }
 type nodeExecution interface {
 	search(context.Context, *viewpb.SearchOnViewRequest) (*internalpb.SearchResults, error)
@@ -37,6 +38,9 @@ func (s *Framework) enterRPC() error {
 	for {
 		active := s.activeRPCs.Load()
 		if limit > 0 && active >= limit {
+			if s.onReject != nil {
+				s.onReject()
+			}
 			return merr.WrapErrTooManyRequests(int32(limit), "QueryView RPC concurrency limit reached")
 		}
 		if s.activeRPCs.CompareAndSwap(active, active+1) {

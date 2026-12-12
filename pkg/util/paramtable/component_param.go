@@ -6391,7 +6391,7 @@ Without another eligible replica, the refusal reaches the caller. Tasks labeled 
 		Key:          "queryNode.scheduler.scheduleReadPolicy.name",
 		Version:      "2.3.0",
 		DefaultValue: "fifo",
-		Doc: `Legacy policy. QueryView on QueryNode and StreamingNode dispatches ready work in handle admission order.
+		Doc: `Legacy policy. For Phase 2 dispatch on QueryNode and StreamingNode, see queryView.scheduler.
 fifo: A FIFO queue support the schedule.
 user-task-polling:
 	The user's tasks will be polled one by one and scheduled.

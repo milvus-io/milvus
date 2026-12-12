@@ -24,7 +24,11 @@ type coordinator struct {
 }
 
 func NewFramework(provider SegmentHandleProvider, optimizer optimizer.LocalOptimizer, scheduler *sq.SQScheduler) *Framework {
-	return &Framework{execution: &coordinator{provider, optimizer, scheduler}}
+	f := &Framework{execution: &coordinator{provider, optimizer, scheduler}}
+	if scheduler != nil {
+		f.onReject = scheduler.ObserveAdmissionRejection
+	}
+	return f
 }
 
 func (f *coordinator) statistics(ctx context.Context, req *viewpb.StatisticsOnViewRequest) (int64, error) {
@@ -146,13 +150,12 @@ func (f *coordinator) search(ctx context.Context, req *viewpb.SearchOnViewReques
 		inputs = append(inputs, sq.SearchSegmentsInput{Reads: reads, Plan: plan, Prepared: prepared})
 		indices = append(indices, i)
 	}
-	var scans []*sq.Future[sq.SearchCandidates]
+	var future *sq.Future[[]*internalpb.SearchResults]
 	if len(inputs) > 0 {
-		scans, err = h.SubmitSubSearchSegments(sq.SQInput[[]sq.SearchSegmentsInput]{Payload: inputs})
+		future, err = h.SubmitSearches(inputs, input.IsAdvanced)
 		if err != nil {
 			return nil, err
 		}
-		// Submission now owns the plans and holds its own reference to each read set.
 		for _, in := range inputs {
 			in.Reads.Release()
 		}
@@ -160,8 +163,14 @@ func (f *coordinator) search(ctx context.Context, req *viewpb.SearchOnViewReques
 	}
 	execute := workerQueryExecute.Begin()
 	defer execute.EndError(&err)
-	if err = finishSearches(h, scans, indices, results, input.IsAdvanced); err != nil {
-		return nil, err
+	if future != nil {
+		completed, err := future.Await()
+		if err != nil {
+			return nil, err
+		}
+		for i, result := range completed.Payload {
+			results[indices[i]] = result
+		}
 	}
 	for i, ids := range pruned {
 		if len(ids) > 0 {
@@ -216,19 +225,6 @@ func (f *coordinator) query(ctx context.Context, req *viewpb.QueryOnViewRequest)
 	}
 	query.MvccTimestamp = reads.ReadTimestamp
 	plan := &querypb.QueryRequest{Req: query, SegmentIDs: reads.IDs(), DmlChannels: []string{reads.VChannel}, Scope: reads.Scope}
-	rows, err := await(h.SubmitQuerySegments(sq.SQInput[sq.QuerySegmentsInput]{Payload: sq.QuerySegmentsInput{Reads: reads, Plan: plan}}))
-	if err != nil {
-		return nil, err
-	}
-	reduced, err := await(h.SubmitQueryReduce(sq.SQInput[*sq.QueryCandidates]{Payload: rows.Payload}))
-	if err != nil {
-		return nil, err
-	}
-	if reduced.Payload.NeedsFetch() {
-		_, err := await(h.SubmitFetchFields(sq.SQInput[sq.FieldSelection]{Payload: reduced.Payload}))
-		if err != nil {
-			return nil, err
-		}
-	}
-	return reduced.Payload.Result(), nil
+	out, err := await(h.SubmitQuerySegments(sq.SQInput[sq.QuerySegmentsInput]{Payload: sq.QuerySegmentsInput{Reads: reads, Plan: plan}}))
+	return out.Payload, err
 }

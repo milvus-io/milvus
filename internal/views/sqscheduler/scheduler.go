@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/milvus-io/milvus/internal/views/viewerror"
@@ -23,7 +24,9 @@ type SQScheduler struct {
 	sequence      uint64 // admission order under mu
 	queue         pendingQueue
 	requests      map[*stageRequest]struct{}
-	handles       map[*SQHandle]struct{}
+	releases      []func()               // detached native cleanup, drained outside mu
+	handles       map[*SQHandle]struct{} // RPC ownership, from BeginSQ to Close
+	started       map[*SQHandle]struct{} // dispatched, logically live handles
 	slots         executionSlots
 	canceled      chan *stageRequest
 	expired       chan *SQHandle
@@ -51,11 +54,14 @@ type stageRequest struct {
 	observation  SQObservation
 	release      func()
 	owner        *SQHandle
-	result       *stageRequest
+	execution    *handleExecution
 	stopCancel   func() bool
 
-	gpu bool
-	op  string
+	completed atomic.Int64
+	next      func() (*stageRequest, error)
+	successor *stageRequest
+	gpu       bool
+	op        string
 }
 
 // A physical task claims one segment from each logical member. Each member
@@ -76,6 +82,7 @@ func newSQScheduler(serverID int64, queue pendingQueue, observers *metrics.SQSch
 		queue:    queue,
 		requests: make(map[*stageRequest]struct{}),
 		handles:  make(map[*SQHandle]struct{}),
+		started:  make(map[*SQHandle]struct{}),
 		canceled: make(chan *stageRequest),
 		expired:  make(chan *SQHandle),
 		stop:     make(chan struct{}),
@@ -92,6 +99,8 @@ func newSQScheduler(serverID int64, queue pendingQueue, observers *metrics.SQSch
 	pt.Watch(pt.QueryNodeCfg.MaxReadConcurrency.Key, s.resizeWatcher)
 	pt.Watch(pt.QueryNodeCfg.CGOPoolSizeRatio.Key, s.resizeWatcher)
 	pt.Watch(pt.QueryNodeCfg.MaxGpuReadConcurrency.Key, s.resizeWatcher)
+	pt.Watch(pt.QueryViewCfg.SchedulerMaxExecutionSlots.Key, s.resizeWatcher)
+	s.metrics.Live.Sources.Insert(s)
 	s.wg.Add(2)
 	go s.cancelLoop()
 	go s.dispatchLoop()
@@ -117,11 +126,11 @@ func (s *SQScheduler) cancelLoop() {
 		case h := <-s.expired:
 			s.mu.Lock()
 			s.expireQueueBudget(h, time.Now())
-			s.mu.Unlock()
+			s.unlockAndRelease()
 		case r := <-s.canceled:
 			s.mu.Lock()
 			s.checkExpired(r, time.Now())
-			s.mu.Unlock()
+			s.unlockAndRelease()
 		}
 	}
 }
@@ -137,11 +146,14 @@ func (s *SQScheduler) checkExpired(r *stageRequest, now time.Time) {
 		s.abort(r, context.DeadlineExceeded)
 	} else {
 		s.expireQueueBudget(r.owner, now)
+		if err := context.Cause(r.owner.ctx); err != nil {
+			s.abort(r, err)
+		}
 	}
 }
 
 func (s *SQScheduler) expireQueueBudget(h *SQHandle, now time.Time) {
-	if h.dispatched || h.queueExpires.IsZero() || now.Before(h.queueExpires) || !h.hasPendingInitial() {
+	if h.queueExpires.IsZero() || now.Before(h.queueExpires) {
 		return
 	}
 	err := context.Cause(h.ctx)
@@ -149,7 +161,13 @@ func (s *SQScheduler) expireQueueBudget(h *SQHandle, now time.Time) {
 		if deadline, ok := h.ctx.Deadline(); ok && !now.Before(deadline) {
 			err = context.DeadlineExceeded
 		} else {
-			err = exhaustedBudget()
+			budgetErr := exhaustedBudget()
+			err = h.Fail(budgetErr)
+			// The caller can win cancellation with a different TooManyRequests error.
+			if err == budgetErr {
+				h.budgetExhausted = true
+				s.metrics.Rejections.WithLabelValues(s.nodeLabel(), "queue_budget").Inc()
+			}
 		}
 	}
 	for _, r := range h.initialReqs {
@@ -181,11 +199,8 @@ func queueDeadline(ctx context.Context, now time.Time) time.Time {
 	return now.Add(limit)
 }
 
-// submitBatch atomically admits stages with one enqueue timestamp. Each stage
-// keeps its own tasks and can join a separate physical batch.
-func (s *SQScheduler) submitBatch(h *SQHandle, requests []*stageRequest) ([]*stageRequest, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+// enqueueBatchLocked atomically admits the prepared initial stages.
+func (s *SQScheduler) enqueueBatchLocked(h *SQHandle, requests []*stageRequest) error {
 	now := time.Now()
 	err := context.Cause(h.ctx)
 	if err == nil && s.closed {
@@ -196,31 +211,29 @@ func (s *SQScheduler) submitBatch(h *SQHandle, requests []*stageRequest) ([]*sta
 			r.enqueued = now
 			s.observeExit(r, len(r.entries), queueOutcome(err))
 		}
-		return nil, h.Fail(err)
+		return h.Fail(err)
 	}
 	firstBatch := h.rank == 0
 	if firstBatch {
 		h.rank = s.sequence + 1
 	}
-	stages := make([]*stageRequest, len(requests))
-	for i, r := range requests {
-		s.sequence++
-		r.sequence, r.rank = s.sequence, h.rank
-		r.enqueued = now
-		r.owner = h
-		r.result = &stageRequest{done: make(chan struct{})}
-		stages[i] = r.result
-		s.enqueueLocked(r)
+	for _, r := range requests {
+		if firstBatch && len(r.entries) > 0 {
+			h.enqueued = now
+		}
+		s.enqueueLocked(h, r, now)
 	}
 	if firstBatch && !requests[0].continuation {
 		h.startQueueBudget(requests, now)
 	}
 	s.observeDepth()
 	s.changed.Signal()
-	return stages, nil
+	return nil
 }
 
-func (s *SQScheduler) enqueueLocked(r *stageRequest) {
+func (s *SQScheduler) enqueueLocked(h *SQHandle, r *stageRequest, now time.Time) {
+	s.sequence++
+	r.sequence, r.rank, r.owner, r.enqueued = s.sequence, h.rank, h, now
 	r.done = make(chan struct{})
 	s.queue.push(r)
 	r.pending = len(r.entries)
@@ -251,15 +264,58 @@ func (s *SQScheduler) removePending(r *stageRequest, outcome string) {
 }
 
 func (s *SQScheduler) finish(r *stageRequest) {
-	if _, ok := s.requests[r]; ok {
-		delete(s.requests, r)
-		r.stopCancel()
-		if r.release != nil {
-			r.release()
+	delete(s.requests, r)
+	r.stopCancel()
+	s.complete(r, context.Cause(r.owner.ctx))
+	if r.release != nil {
+		s.releases = append(s.releases, r.release)
+	}
+	s.observeCompletion(r)
+	close(r.done)
+}
+
+// Commit the successor before the worker returns its slot, or publish the
+// joined outcome. Logical termination may precede the last physical finish.
+func (s *SQScheduler) complete(r *stageRequest, err error) {
+	run := r.execution
+	if run.remaining == 0 {
+		return
+	}
+	run.observation.QueueDuration += r.observation.QueueDuration
+	run.observation.ExecutionDuration += r.observation.ExecutionDuration
+	if err != nil {
+		now := time.Now()
+		for _, e := range r.entries {
+			if e.running != nil && !e.started.IsZero() {
+				run.observation.ExecutionDuration += now.Sub(e.started)
+			}
 		}
-		r.publish()
-		s.observeCompletion(r)
-		close(r.done)
+		run.remaining = 0
+		run.err = r.owner.Fail(err)
+	} else if next := r.successor; next != nil {
+		next.continuation, next.execution = true, run
+		next.release, r.release = r.release, nil
+		s.enqueueLocked(r.owner, next, time.Now())
+		s.observeDepth()
+		return
+	} else {
+		run.remaining--
+		if run.remaining > 0 {
+			return
+		}
+	}
+	s.observeHandleEnd(r.owner, run.err)
+	delete(s.started, r.owner)
+	close(run.done)
+}
+
+// Native plans and pins may run arbitrary provider cleanup on last release.
+func (s *SQScheduler) unlockAndRelease() {
+	releases := s.releases
+	s.releases = nil
+	s.mu.Unlock()
+	for _, release := range releases {
+		release()
 	}
 }
 
@@ -278,7 +334,7 @@ func (s *SQScheduler) failStage(r *stageRequest, err error, outcome string) {
 	}
 	s.removePending(r, outcome)
 	s.changed.Broadcast()
-	r.publish()
+	s.complete(r, err)
 	for _, entry := range r.entries {
 		if task := entry.running; task != nil {
 			task.live--
@@ -292,14 +348,35 @@ func (s *SQScheduler) failStage(r *stageRequest, err error, outcome string) {
 	}
 }
 
+// Checking a later Hybrid Search candidate can fail the shared execution of
+// an earlier member, including the primary. Under s.mu, abort those pending
+// stages so the dispatcher can retry with a smaller queue before charging it.
+func (s *SQScheduler) abortFailedMembers(members []*stageTask) bool {
+	aborted := false
+	for _, entry := range members {
+		r := entry.request
+		if err := r.execution.err; err != nil {
+			s.abort(r, err)
+			aborted = true
+		}
+	}
+	return aborted
+}
+
 func (s *SQScheduler) dispatchLoop() {
 	defer s.wg.Done()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for !s.closed {
+		if len(s.releases) > 0 {
+			s.unlockAndRelease()
+			s.mu.Lock()
+			continue
+		}
 		var head *stageTask
+		var reason string
 		if s.slots.available(false) {
-			head = s.queue.peek(s.slots.gpuAvailable())
+			head, reason = s.queue.peek(s.slots.gpuAvailable())
 		}
 		if head == nil {
 			s.changed.Wait()
@@ -313,42 +390,45 @@ func (s *SQScheduler) dispatchLoop() {
 		}
 		members := []*stageTask{head}
 		if r.search != nil {
-			nq := r.search.req.GetReq().GetNq()
-			minNQ := nq
-			topK := r.search.req.Req.Topk
-			limit := paramtable.Get().QueryNodeCfg.MaxGroupNQ.GetAsInt()
-			probes := s.queue.visitMatches(head, limit, func(candidate *stageTask) bool {
-				next := candidate.request
-				s.checkExpired(next, now)
-				if next.err == nil && canBatch(members, next, nq, minNQ, topK) {
-					members = append(members, candidate)
-					n := next.search.req.Req.Nq
-					nq += n
-					minNQ = min(minNQ, n)
-					topK = max(topK, next.search.req.Req.Topk)
-				}
-				return nq < int64(limit)
-			})
+			var probes int
+			var nq int64
+			members, probes, nq = s.queue.batch(head, paramtable.Get().QueryNodeCfg.MaxGroupNQ.GetAsInt(), func(next *stageRequest) { s.checkExpired(next, now) })
+			if s.abortFailedMembers(members) {
+				continue
+			}
 			s.metrics.SearchGroupProbes.WithLabelValues(s.nodeLabel()).Observe(float64(probes))
 			s.metrics.SearchGroupSize.WithLabelValues(s.nodeLabel()).Observe(float64(len(members)))
 			s.metrics.SearchGroupNQ.WithLabelValues(s.nodeLabel()).Observe(float64(nq))
 		}
 		ctx, cancel := context.WithCancelCause(context.WithoutCancel(r.ctx))
 		task := &physicalTask{members: members, ctx: ctx, cancel: cancel, live: len(members)}
-		r.owner.markDispatched()
+		dispatched := time.Now()
+		s.queue.charge(head)
+		r.owner.clearQueueBudget()
 		for _, entry := range members {
+			owner := entry.request.owner
+			if !owner.started {
+				s.started[owner] = struct{}{}
+				s.observeFirstDispatch(owner, dispatched, "dispatched")
+			}
+			owner.endStall(dispatched)
+			owner.inFlight++
+			s.queue.service(owner, entry == head)
 			s.queue.remove(entry)
 			entry.running = task
 			entry.request.active++
 			entry.request.pending--
-			owner := entry.request.owner
-			if owner.queueTimer != nil && !owner.hasPendingInitial() {
-				owner.clearQueueBudget()
+			if owner.queueTimer != nil && !entry.request.continuation {
+				owner.initialPending--
+				if owner.initialPending == 0 {
+					owner.clearQueueBudget()
+				}
 			}
 			s.observeExit(entry.request, 1, "dispatched")
 		}
 		s.observeDepth()
 		s.slots.acquire(r.gpu)
+		s.observeDispatch(r.gpu, reason)
 		s.observeActive()
 		s.wg.Add(1)
 		go s.executeTask(task)
@@ -373,17 +453,29 @@ func (s *SQScheduler) executeTask(task *physicalTask) {
 			memberErrors, err = scanMergedSegment(task.ctx, task.members)
 		}
 	}
+	for i, e := range task.members {
+		if err == nil && (memberErrors == nil || memberErrors[i] == nil) {
+			if nextErr := e.request.prepareSuccessor(); nextErr != nil {
+				if memberErrors == nil {
+					memberErrors = make([]error, len(task.members))
+				}
+				memberErrors[i] = nextErr
+			}
+		}
+	}
 	end := time.Now()
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.unlockAndRelease()
 	for i, e := range task.members {
 		memberErr := err
 		if memberErrors != nil {
 			memberErr = memberErrors[i]
 		}
 		r := e.request
+		h := r.owner
 		e.running = nil
 		r.active--
+		h.inFlight--
 		r.observation.ExecutionDuration += end.Sub(start)
 		if memberErr != nil && r.err == nil {
 			s.failStage(r, memberErr, "sibling_failed")
@@ -393,9 +485,14 @@ func (s *SQScheduler) executeTask(task *physicalTask) {
 			}
 			s.finish(r)
 		}
+		// Account for the successor and the completed member as one transition.
+		if h.inFlight == 0 && r.execution.remaining > 0 && (h.lanes[0].stages.Len() > 0 || h.lanes[1].stages.Len() > 0) {
+			h.stallSince = time.Now()
+		}
 	}
 	task.cancel(nil)
 	s.observeExecution(head.request.op, start)
+	s.queue.release(head.request.owner)
 	s.slots.release(head.request.gpu)
 	s.observeActive()
 	s.changed.Broadcast()
@@ -407,6 +504,7 @@ func (s *SQScheduler) Close() {
 	pt.Unwatch(pt.QueryNodeCfg.MaxReadConcurrency.Key, s.resizeWatcher)
 	pt.Unwatch(pt.QueryNodeCfg.CGOPoolSizeRatio.Key, s.resizeWatcher)
 	pt.Unwatch(pt.QueryNodeCfg.MaxGpuReadConcurrency.Key, s.resizeWatcher)
+	pt.Unwatch(pt.QueryViewCfg.SchedulerMaxExecutionSlots.Key, s.resizeWatcher)
 	s.mu.Lock()
 	if !s.closed {
 		s.closed = true
@@ -421,7 +519,8 @@ func (s *SQScheduler) Close() {
 		}
 		s.changed.Broadcast()
 	}
-	s.mu.Unlock()
+	s.unlockAndRelease()
 	// Coordinators own their handles until they finish using stage results.
 	s.wg.Wait()
+	s.metrics.Live.Sources.Remove(s)
 }

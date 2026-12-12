@@ -3,25 +3,9 @@ package sqscheduler
 import (
 	"context"
 	"sync/atomic"
-	"time"
 
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
-
-// submitWork enqueues an already executable batch. The release callback owns
-// the stage inputs through physical completion (including cancellation).
-func submitWork[T any](r *stageRequest, s *SQScheduler, h *SQHandle, continuation, gpu bool, visit func(context.Context, int) error, result func() T, release func()) (*Future[T], error) {
-	r.gpu, r.continuation, r.release = gpu, continuation, release
-	r.visit = visit
-	stages, err := s.submitBatch(h, []*stageRequest{r})
-	if err != nil {
-		if release != nil {
-			release()
-		}
-		return nil, err
-	}
-	return &Future[T]{stage: stages[0], result: result}, nil
-}
 
 // finishAfterVisits runs assembly on the last successful worker while it still
 // holds a slot. No worker waits for another segment.
@@ -39,34 +23,58 @@ func finishAfterVisits(count int, visit func(context.Context, int) error, finish
 	}
 }
 
-// Publish the logical result as soon as its owner can proceed. Physical
-// scans terminate independently and keep every member's inputs until then.
-func (r *stageRequest) publish() {
-	out := r.result
-	if out == nil {
-		return
-	}
-	r.result = nil
-	if r.err != nil {
-		r.owner.Fail(r.err)
-	}
-	out.err = context.Cause(r.owner.ctx)
-	out.observation = r.observation
-	if r.active > 0 {
-		now := time.Now()
-		for _, e := range r.entries {
-			if e.running != nil && !e.started.IsZero() {
-				out.observation.ExecutionDuration += now.Sub(e.started)
-			}
-		}
-	}
-	close(out.done)
-	if r.owner.stageReady != nil {
-		select {
-		case r.owner.stageReady <- struct{}{}:
-		default:
-		}
-	}
+func invalidStage() error { return merr.WrapErrServiceInternalMsg("invalid query stage input") }
+
+// Each initial stage is an independent chain. Publication under scheduler.mu
+// joins their final results or wakes the RPC on the first failure.
+type handleExecution struct {
+	remaining   int
+	done        chan struct{}
+	err         error
+	observation SQObservation
 }
 
-func invalidStage() error { return merr.WrapErrServiceInternalMsg("invalid query stage input") }
+func newExecution(branches int) *handleExecution {
+	return &handleExecution{remaining: branches, done: make(chan struct{})}
+}
+
+func submitExecution[T any](h *SQHandle, requests []*stageRequest, result func() T) (*Future[T], error) {
+	run := newExecution(len(requests))
+	for _, r := range requests {
+		r.execution = run
+	}
+	s := h.scheduler
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if h.rank != 0 {
+		return nil, invalidStage()
+	}
+	if err := s.enqueueBatchLocked(h, requests); err != nil {
+		return nil, err
+	}
+	return &Future[T]{execution: run, result: result}, nil
+}
+
+func (r *stageRequest) then(next func() *stageRequest) {
+	r.next = func() (*stageRequest, error) { return next(), nil }
+}
+
+// Called by physical workers after operator execution, including NQ followers.
+// The last successful visitor prepares successor entries outside scheduler.mu.
+// Publication waits for every worker to report completion under the lock.
+func (r *stageRequest) prepareSuccessor() error {
+	if r.completed.Add(1) == int64(len(r.entries)) {
+		if r.next != nil {
+			var err error
+			r.successor, err = r.next()
+			if err != nil {
+				return err
+			}
+		}
+		if r.successor == nil && r.release != nil {
+			r.owner.own(r.release)
+			r.release = nil
+		}
+	}
+	return nil
+}

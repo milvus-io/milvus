@@ -833,7 +833,7 @@ queryNode:
     cpuRatio: 10 # ratio used to estimate read task cpu usage.
     maxTimestampLag: 86400
     scheduleReadPolicy:
-      # Legacy policy. QueryView on QueryNode and StreamingNode dispatches ready work in handle admission order.
+      # Legacy policy. For Phase 2 dispatch on QueryNode and StreamingNode, see queryView.scheduler.
       # fifo: A FIFO queue support the schedule.
       # user-task-polling:
       # 	The user's tasks will be polled one by one and scheduled.
@@ -1825,6 +1825,9 @@ queryView:
     linear:
       duration: 30s # Linear handoff window from local Ready-to-Up. Sampled at transition; non-positive durations use immediate handoff for that transition.
       initialRatio: 0.1 # Initial fraction of new plans routed to the target View, in [0,1). Sampled at transition; out-of-range values use immediate handoff for that transition.
+  scheduler:
+    startedBurst: 4 # Phase 2 reservations for started requests before serving a waiting request. Lower values shorten the wait. Invalid or nonpositive values use 4.
+    maxExecutionSlots: 0 # Caps shared Phase 2 execution slots per QN or SN scheduler. Invalid or nonpositive values keep the pool capacity. GPU limits still apply.
   idfOracle:
     lazyLoadSealedStats: false # Whether QueryView IDF runtimes defer sealed BM25 resource discovery and stats materialization until the first BM25 search.
     sealedStatsLoadConcurrencyRatio: 4 # Maximum process-wide concurrency for loading sealed BM25 stats, expressed as a ratio of CPU cores.

@@ -3,7 +3,6 @@ package sqscheduler
 import (
 	"context"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/milvus-io/milvus/internal/views/viewerror"
@@ -22,18 +21,18 @@ type SQOutput[T any] struct {
 }
 
 type Future[T any] struct {
-	stage  *stageRequest
-	result func() T
+	execution *handleExecution
+	result    func() T
 }
 
-func (f *Future[T]) Done() <-chan struct{} { return f.stage.done }
+func (f *Future[T]) Done() <-chan struct{} { return f.execution.done }
 func (f *Future[T]) Await() (out SQOutput[T], err error) {
-	<-f.stage.done
-	out.Observation = f.stage.observation
-	if f.stage.err == nil {
+	<-f.execution.done
+	out.Observation = f.execution.observation
+	if f.execution.err == nil {
 		out.Payload = f.result()
 	}
-	return out, f.stage.err
+	return out, f.execution.err
 }
 
 type SQMeta struct {
@@ -53,11 +52,21 @@ type SQHandle struct {
 	closed    bool
 	releases  []func()
 	// Initial admission and dispatch state, guarded by scheduler.mu.
-	stageReady   chan struct{}
-	queueExpires time.Time
-	queueTimer   *time.Timer
-	dispatched   bool
-	initialReqs  []*stageRequest
+	queueExpires   time.Time
+	queueTimer     *time.Timer
+	started        bool
+	lastService    uint64
+	primarySlots   int
+	initialPending int
+	lanes          [2]handleLane
+	initialReqs    []*stageRequest
+
+	// Handle metrics under scheduler.mu, from first enqueue to logical completion.
+	enqueued        time.Time
+	budgetExhausted bool
+	inFlight        int // All physical task memberships, including NQ followers.
+	stallSince      time.Time
+	stall           time.Duration
 }
 
 func (h *SQHandle) startQueueBudget(requests []*stageRequest, now time.Time) {
@@ -66,7 +75,10 @@ func (h *SQHandle) startQueueBudget(requests []*stageRequest, now time.Time) {
 		return
 	}
 	h.initialReqs = requests
-	if !h.hasPendingInitial() {
+	for _, r := range requests {
+		h.initialPending += r.pending
+	}
+	if h.initialPending == 0 {
 		h.initialReqs = nil
 		return
 	}
@@ -79,27 +91,14 @@ func (h *SQHandle) startQueueBudget(requests []*stageRequest, now time.Time) {
 	})
 }
 
-func (h *SQHandle) hasPendingInitial() bool {
-	for _, r := range h.initialReqs {
-		if r.pending > 0 {
-			return true
-		}
-	}
-	return false
-}
-
 func (h *SQHandle) clearQueueBudget() {
 	if h.queueTimer != nil {
 		h.queueTimer.Stop()
 		h.queueTimer = nil
 	}
 	h.queueExpires = time.Time{}
+	h.initialPending = 0
 	h.initialReqs = nil
-}
-
-func (h *SQHandle) markDispatched() {
-	h.dispatched = true
-	h.clearQueueBudget()
 }
 
 func (s *SQScheduler) BeginSQ(ctx context.Context, in SQInput[SQMeta]) (SQOutput[*SQHandle], error) {
@@ -138,19 +137,6 @@ func (h *SQHandle) Fail(cause error) error {
 	return context.Cause(h.ctx)
 }
 
-// StageReady wakes a coordinator multiplexing several futures on this handle.
-// Notifications coalesce; on each wake inspect all outstanding futures. The
-// initial wake includes stages that finished before subscription.
-func (h *SQHandle) StageReady() <-chan struct{} {
-	h.scheduler.mu.Lock()
-	defer h.scheduler.mu.Unlock()
-	if h.stageReady == nil {
-		h.stageReady = make(chan struct{}, 1)
-		h.stageReady <- struct{}{}
-	}
-	return h.stageReady
-}
-
 // Context also cancels coordinator-side preparation when the worker stops.
 func (h *SQHandle) Context() context.Context { return h.ctx }
 
@@ -170,19 +156,9 @@ func (h *SQHandle) Close() {
 	}
 	h.scheduler.mu.Lock()
 	h.clearQueueBudget()
+	delete(h.scheduler.started, h)
 	delete(h.scheduler.handles, h)
 	h.scheduler.observeHandles()
 	h.scheduler.mu.Unlock()
 	h.scheduler.wg.Done()
-}
-
-// retain acquires a stage reference before Close can release the handle's last one.
-func (h *SQHandle) retain(refs *atomic.Int64) error {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if err := context.Cause(h.ctx); err != nil {
-		return err
-	}
-	refs.Add(1)
-	return nil
 }

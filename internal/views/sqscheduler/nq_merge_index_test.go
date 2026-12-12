@@ -11,6 +11,9 @@ import (
 	"time"
 
 	"github.com/bytedance/mockey"
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
@@ -39,6 +42,7 @@ func indexedSearch(t *testing.T, ids ...int64) *stageRequest {
 		reads.Segments = append(reads.Segments, PinnedSegment{Segment: indexedSegment{id: id}, ReadIdentity: id})
 	}
 	r := newStageRequest(t.Context(), "search", len(ids))
+	r.owner = &SQHandle{}
 	r.search = &scheduledSearch{req: plan, reads: reads}
 	r.search.prepare()
 	return r
@@ -132,7 +136,7 @@ func TestSQMergedExportFailsOnlyItsHandle(t *testing.T) {
 	failure := viewerror.NewViewInvalidated("member export failed")
 	patch := mockey.Mock(scanMergedSegment).Return([]error{failure, nil}, nil).Build()
 	defer patch.UnPatch()
-	var results []*stageRequest
+	var results []*handleExecution
 	for range 2 {
 		h, err := s.BeginSQ(t.Context(), SQInput[SQMeta]{})
 		require.NoError(t, err)
@@ -152,6 +156,141 @@ func TestSQMergedExportFailsOnlyItsHandle(t *testing.T) {
 	require.NoError(t, results[1].err)
 }
 
+func TestSQCancelDuringNQSelection(t *testing.T) {
+	setExecutionSlots(t, "1")
+	temporaryConfig(t, &paramtable.Get().QueryNodeCfg.MaxQueueWaitRatio, "0")
+	for _, tc := range []struct {
+		name      string
+		follower  bool
+		healthyID int64
+	}{
+		{"primary", false, 1},
+		{"follower", true, 1},
+		{"primary without followers", false, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			a, b := indexedSearch(t, 1), indexedSearch(t, 1)
+			a.visit = func(context.Context, int) error {
+				t.Error("dispatched a canceled primary alone")
+				return nil
+			}
+			releasedA, releasedB := make(chan struct{}), make(chan struct{})
+			a.release = func() { close(releasedA) }
+			b.release = func() { close(releasedB) }
+			// The dispatcher has selected A when it looks up B. Cancel before
+			// B's expiry check so it ends their shared execution under s.mu.
+			var find func([]PinnedSegment, int, int64) int
+			lookup := mockey.Mock(findSegment).Origin(&find).To(func(reads []PinnedSegment, hint int, id int64) int {
+				if &reads[0] == &b.search.reads.Segments[0] {
+					cancel()
+				}
+				return find(reads, hint, id)
+			}).Build()
+			t.Cleanup(func() { lookup.UnPatch() })
+
+			one, two := indexedSearch(t, tc.healthyID), indexedSearch(t, tc.healthyID)
+			scanning, drain := make(chan bool, 1), make(chan struct{})
+			scan := mockey.Mock(scanMergedSegment).To(func(_ context.Context, members []*stageTask) ([]error, error) {
+				scanning <- len(members) == 2 && members[0] == one.entries[0] && members[1] == two.entries[0]
+				<-drain
+				return nil, nil
+			}).Build()
+			t.Cleanup(func() { scan.UnPatch() })
+			q := newHandlePendingQueue()
+			s := newSQScheduler(735, q, metrics.QueryNodeSQScheduler)
+			t.Cleanup(s.Close)
+			release := sync.OnceFunc(func() { close(drain) })
+			defer release()
+			events := make(chan dispatchEvent)
+			blocker := submitGated(t, s, "block", 1, false, events)
+			defer blocker.Close()
+			slot := receive(t, events)
+
+			snapshot := func() map[string]*dto.Histogram {
+				node := s.nodeLabel()
+				out := make(map[string]*dto.Histogram)
+				for name, observer := range map[string]prometheus.Observer{
+					"dispatched": s.metrics.FirstDispatch.WithLabelValues(node, "dispatched"),
+					"canceled":   s.metrics.FirstDispatch.WithLabelValues(node, "canceled"),
+					"probes":     s.metrics.SearchGroupProbes.WithLabelValues(node),
+					"size":       s.metrics.SearchGroupSize.WithLabelValues(node),
+					"nq":         s.metrics.SearchGroupNQ.WithLabelValues(node),
+				} {
+					var point dto.Metric
+					require.NoError(t, observer.(prometheus.Metric).Write(&point))
+					out[name] = point.GetHistogram()
+				}
+				return out
+			}
+			before := snapshot()
+
+			submit := func(parent context.Context, stages ...*stageRequest) *Future[struct{}] {
+				t.Helper()
+				begin, err := s.BeginSQ(parent, SQInput[SQMeta]{})
+				require.NoError(t, err)
+				t.Cleanup(begin.Payload.Close)
+				for _, r := range stages {
+					r.ctx = begin.Payload.Context()
+				}
+				f, err := submitExecution(begin.Payload, stages, emptyValue)
+				require.NoError(t, err)
+				return f
+			}
+			var failed, first *Future[struct{}]
+			if tc.follower {
+				first = submit(t.Context(), one)
+				failed = submit(ctx, a, b)
+			} else {
+				failed = submit(ctx, a, b)
+				first = submit(t.Context(), one)
+			}
+			second := submit(t.Context(), two)
+			close(slot.release)
+
+			receive(t, failed.Done())
+			_, err := failed.Await()
+			require.ErrorIs(t, err, context.Canceled)
+			assert.True(t, receive(t, scanning), "only the two healthy members should scan together")
+			s.mu.Lock()
+			_, started := s.started[a.owner]
+			assert.False(t, started)
+			assert.False(t, a.owner.started)
+			assert.Zero(t, a.owner.inFlight)
+			assert.Zero(t, a.owner.primarySlots)
+			assert.Equal(t, 1, one.owner.primarySlots)
+			assert.Equal(t, uint64(2), q.turn) // The blocker and one physical scan.
+			s.mu.Unlock()
+
+			release()
+			for _, f := range []*Future[struct{}]{first, second} {
+				receive(t, f.Done())
+				_, err := f.Await()
+				require.NoError(t, err)
+			}
+			after := snapshot()
+			for name, want := range map[string]uint64{"dispatched": 2, "canceled": 1, "probes": 1, "size": 1, "nq": 1} {
+				assert.Equal(t, want, after[name].GetSampleCount()-before[name].GetSampleCount(),
+					"%s sum=%g", name, after[name].GetSampleSum()-before[name].GetSampleSum())
+			}
+			for name, want := range map[string]float64{"probes": 1, "size": 2, "nq": 2} {
+				assert.Equal(t, want, after[name].GetSampleSum()-before[name].GetSampleSum(), name)
+			}
+			a.owner.Close()
+			receive(t, releasedA)
+			receive(t, releasedB)
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			require.Empty(t, s.requests)
+			require.Empty(t, s.started)
+			require.Empty(t, q.nqMergeIndex)
+			require.Zero(t, q.len())
+			require.Zero(t, s.slots.active)
+		})
+	}
+}
+
 func TestSQMergedFollowerQueueBudget(t *testing.T) {
 	setExecutionSlots(t, "1")
 	cfg := &paramtable.Get().QueryNodeCfg
@@ -159,6 +298,9 @@ func TestSQMergedFollowerQueueBudget(t *testing.T) {
 	temporaryConfig(t, &cfg.MaxQueueWait, "1h")
 	s := NewSQScheduler(722, metrics.QueryNodeSQScheduler)
 	defer s.Close()
+	registry := prometheus.NewRegistry()
+	metrics.RegisterQueryNode(registry)
+	before := gatherSQ(t, registry, "querynode", "722")
 	gate, entered := make(chan struct{}), make(chan int, 1)
 	unblock := sync.OnceFunc(func() { close(gate) })
 	defer unblock()
@@ -179,7 +321,7 @@ func TestSQMergedFollowerQueueBudget(t *testing.T) {
 	}).Build().UnPatch()
 	defer release()
 
-	submit := func(requests ...*stageRequest) (*SQHandle, []*stageRequest) {
+	submit := func(requests ...*stageRequest) (*SQHandle, []*handleExecution) {
 		begin, err := s.BeginSQ(t.Context(), SQInput[SQMeta]{})
 		require.NoError(t, err)
 		h := begin.Payload
@@ -201,7 +343,7 @@ func TestSQMergedFollowerQueueBudget(t *testing.T) {
 	expired.queueExpires = time.Now()
 	s.mu.Unlock()
 
-	temporaryConfig(t, &cfg.MaxQueueWait, "300ms")
+	// Drive expiry under the lock once the physical scan is held.
 	full, partial := indexedSearch(t, 1), indexedSearch(t, 1, 2)
 	fullOwner, fullStage := submit(full)
 	defer fullOwner.Close()
@@ -214,25 +356,58 @@ func TestSQMergedFollowerQueueBudget(t *testing.T) {
 	require.Same(t, primary.entries[0], members[0])
 	require.Same(t, full.entries[0], members[1])
 	require.Same(t, partial.entries[0], members[2])
+	running := gatherSQ(t, registry, "querynode", "722")
+	const first = "handle_first_dispatch_ms outcome=dispatched"
+	const dispatch = "scheduler_dispatch_total reason=waiting_only resource=cpu"
+	// The blocker and a single merged scan started four handles.
+	require.Equal(t, before[first].GetHistogram().GetSampleCount()+4, running[first].GetHistogram().GetSampleCount())
+	require.Equal(t, before[dispatch].GetCounter().GetValue()+2, running[dispatch].GetCounter().GetValue())
+	require.Zero(t, running["oldest_stall_seconds resource=cpu"].GetGauge().GetValue())
 	for _, stage := range expiredStages {
 		receive(t, stage.done)
 		require.ErrorIs(t, stage.err, merr.ErrServiceTooManyRequests)
 	}
 
+	s.mu.Lock()
+	_, partialStarted := s.started[partialOwner]
+	_, fullStarted := s.started[fullOwner]
+	_, primaryStarted := s.started[owner]
+	primarySlots, fullSlots, partialSlots := owner.primarySlots, fullOwner.primarySlots, partialOwner.primarySlots
+	followerInFlight := partialOwner.inFlight
+	deadline := partialOwner.queueExpires
+	s.expireQueueBudget(partialOwner, deadline)
+	_, partialAfterExpiry := s.started[partialOwner]
+	_, partialResident := s.handles[partialOwner]
+	s.mu.Unlock()
+	require.True(t, partialStarted && fullStarted && primaryStarted)
+	require.Equal(t, 1, primarySlots)
+	require.Zero(t, fullSlots)
+	require.Zero(t, partialSlots)
+	require.Equal(t, 1, followerInFlight)
+	require.False(t, deadline.IsZero())
+	require.False(t, partialAfterExpiry)
+	require.True(t, partialResident)
 	receive(t, partialStage[0].done)
 	require.ErrorIs(t, partialStage[0].err, merr.ErrServiceTooManyRequests)
 	s.mu.Lock()
-	dispatched, timer := fullOwner.dispatched, fullOwner.queueTimer
+	dispatched, timer := fullOwner.started, fullOwner.queueTimer
 	live := members[0].running.live
 	s.mu.Unlock()
-	require.False(t, dispatched)
+	require.True(t, dispatched)
 	require.Nil(t, timer)
 	require.Equal(t, 2, live)
 	release()
-	for _, stage := range []*stageRequest{primaryStage[0], fullStage[0]} {
+	for _, stage := range []*handleExecution{primaryStage[0], fullStage[0]} {
 		receive(t, stage.done)
 		require.NoError(t, stage.err)
 	}
+	after := gatherSQ(t, registry, "querynode", "722")
+	const expiredFirst = "handle_first_dispatch_ms outcome=budget_exhausted"
+	const rejected = "request_rejections_total reason=queue_budget"
+	require.Equal(t, before[expiredFirst].GetHistogram().GetSampleCount()+1, after[expiredFirst].GetHistogram().GetSampleCount())
+	require.Equal(t, before[rejected].GetCounter().GetValue()+2, after[rejected].GetCounter().GetValue())
+	require.Equal(t, before["handle_stall_ms"].GetHistogram().GetSampleCount()+4, after["handle_stall_ms"].GetHistogram().GetSampleCount())
+	require.Equal(t, before["handle_stall_ms"].GetHistogram().GetSampleSum(), after["handle_stall_ms"].GetHistogram().GetSampleSum())
 }
 
 func TestSQMergeIndexSteadyStateAllocs(t *testing.T) {
@@ -277,7 +452,7 @@ func TestSQMergedScanCancellation(t *testing.T) {
 				}
 			}).Build()
 			defer patch.UnPatch()
-			var logical [2]*stageRequest
+			var logical [2]*handleExecution
 			var physical [2]*stageRequest
 			for i, h := range []*SQHandle{a.Payload, b.Payload} {
 				r := indexedSearch(t, 1, 2)
