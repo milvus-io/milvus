@@ -28,6 +28,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 const (
@@ -141,6 +142,14 @@ func (cst *CreateSnapshotTask) PreExecute(ctx context.Context) error {
 		return err
 	}
 	cst.collectionID = collectionID
+
+	schema, err := cst.GetMetaCache().GetCollectionSchema(ctx, cst.req.GetDbName(), cst.req.GetCollectionName())
+	if err != nil {
+		return err
+	}
+	if typeutil.IsExternalCollectionNoRawDataMode(schema.CollectionSchema) {
+		return merr.WrapErrParameterInvalidMsg("snapshot is not supported for no-raw-data collections")
+	}
 
 	return nil
 }

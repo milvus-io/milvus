@@ -125,6 +125,8 @@ CheckStructProviderNotDropped(const SealedFieldLayout& schema,
                               const std::string& struct_name,
                               int64_t segment_id);
 
+class SourceLocationMap;
+
 // Per-generation runtime state. All sealed index families share one
 // inventory; its slots and metadata are copied and published together.
 //
@@ -148,6 +150,7 @@ struct RuntimeResourceState {
         std::shared_ptr<milvus::cachinglayer::CacheSlot<index::JsonKeyStats>>>
         json_stats;
     std::shared_ptr<milvus_storage::api::Reader> reader;
+    std::shared_ptr<const SourceLocationMap> source_location_map;
     std::shared_ptr<TimestampData> timestamps;
     std::shared_ptr<const TimestampIndex> timestamp_index;
     std::shared_ptr<CacheSlot<storagev2translator::TimestampIndexCell>>
@@ -458,15 +461,17 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
 
  public:
     size_t
-    GetMemoryUsageInBytes() const override {
-        return stats_.mem_size.load() + deleted_record_->mem_size();
-    }
+    GetMemoryUsageInBytes() const override;
 
     int64_t
     get_row_count() const override;
 
     int64_t
     get_field_avg_size(FieldId field_id) const override;
+
+    static int64_t
+    GetFieldAvgSizeFromState(const PublishedSegmentState& state,
+                             FieldId field_id);
 
     void
     set_field_avg_size(FieldId field_id,
@@ -509,6 +514,23 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     SchemaPtr
     get_schema_snapshot() const override {
         return CaptureFieldLayout()->MakePhysicalSchema();
+    }
+
+    bool
+    IsNoRawDataExternalField(FieldId field_id) const {
+        const auto layout = CaptureFieldLayout();
+        return layout != nullptr && layout->is_no_raw_data_mode() &&
+               layout->logical_schema().IsExternalDataField(field_id);
+    }
+
+    void
+    ThrowIfNoRawDataExternalField(FieldId field_id) const {
+        const auto layout = CaptureFieldLayout();
+        if (layout != nullptr && layout->is_no_raw_data_mode() &&
+            layout->logical_schema().IsExternalDataField(field_id)) {
+            milvus::ThrowNoRawDataUnsupported(
+                layout->logical_schema()[field_id]);
+        }
     }
 
     void
@@ -901,9 +923,9 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         const std::vector<std::string>* dynamic_field_names = nullptr,
         const std::string* text_lob_path = nullptr);
 
-    // Calls reader_->take() with timing. Returns the table on success,
-    // or nullptr on failure (logs a warning). Checks op_ctx for cancellation
-    // before invoking reader_->take(), which can do remote reads.
+    // Calls reader_->take() with timing and cancellation checks. No-raw-data
+    // mode propagates storage errors; ordinary mode returns nullptr to allow
+    // its existing fallback. A missing reader also returns nullptr.
     std::shared_ptr<arrow::Table>
     ExecuteTake(const std::shared_ptr<const PublishedSegmentState>& snapshot,
                 const std::vector<int64_t>& unique_offsets,
@@ -913,7 +935,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                 milvus::OpContext* op_ctx = nullptr) const;
 
     void
-    check_search(const query::Plan* plan) const override;
+    check_search(const query::Plan* plan,
+                 bool filter_only = false) const override;
 
     int64_t
     get_active_count(Timestamp ts) const override;
@@ -1461,6 +1484,20 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     // (Phase 4): the per-field fill chain reads one pinned snapshot end to
     // end. The public entry points below keep their frozen signatures and
     // delegate with a fresh capture.
+    void
+    ThrowIfNoRawDataMissingColumn(const PublishedSegmentState& snapshot,
+                                  FieldId field_id) const;
+
+    std::shared_ptr<ChunkStorage>
+    RequireColumn(const PublishedSegmentState& snapshot,
+                  FieldId field_id,
+                  const char* context) const;
+
+    std::shared_ptr<ChunkStorage>
+    RequireReadyColumn(const PublishedSegmentState& snapshot,
+                       FieldId field_id,
+                       const char* missing_column_msg) const;
+
     std::unique_ptr<DataArray>
     get_raw_data_from_state(const PublishedSegmentState& snapshot,
                             milvus::OpContext* op_ctx,
@@ -2322,6 +2359,14 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         const SealedFieldLayoutPtr& schema_snapshot,
         StagedStateCommitter& committer,
         milvus::monitor::SegmentLoadTiming* timing = nullptr);
+
+    void
+    StageLoadDiff(milvus::OpContext* op_ctx,
+                  SegmentLoadInfo& load_info,
+                  LoadDiff& diff,
+                  const SealedFieldLayoutPtr& fields,
+                  StagedStateCommitter& committer,
+                  milvus::monitor::SegmentLoadTiming* timing = nullptr);
 
     void
     FinalizeLoadDiffForReopen(milvus::OpContext* op_ctx,

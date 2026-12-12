@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -651,6 +652,42 @@ func TestSegmentReadiness_StatsTerm(t *testing.T) {
 		v2 := readyFlushedSegment(4)
 		v2.StorageVersion = storage.StorageV1
 		require.True(t, r2.StatsReady(v2), "external V2 segment can never build JSON-key stats and is exempt")
+	})
+
+	t.Run("no-raw-data external collection requires text and json stats until frozen", func(t *testing.T) {
+		schema := readinessStatsSchema()
+		schema.ExternalSource = "s3://bucket/prefix/"
+		schema.ExternalSpec = `{"format":"parquet"}`
+		schema.Properties = []*commonpb.KeyValuePair{
+			{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"},
+		}
+		for _, field := range schema.Fields {
+			field.ExternalField = field.Name
+		}
+		noRaw := readinessCollection(readinessCollID+2, schema)
+		rNoRaw := readinessMeta(noRaw, im).PrepareReadiness(noRaw)
+		require.True(t, rNoRaw.RequireTextStats)
+		require.True(t, rNoRaw.RequireJSONKeyStats)
+		v3 := readyFlushedSegment(5)
+		v3.StorageVersion = storage.StorageV3
+		v3.ManifestPath = "manifest.json"
+		require.False(t, rNoRaw.StatsReady(v3))
+		withText := v3.Clone()
+		withText.TextStatsLogs = map[int64]*datapb.TextIndexStats{2: {}}
+		require.False(t, rNoRaw.StatsReady(withText))
+		withBoth := withText.Clone()
+		withBoth.JsonKeyStats = map[int64]*datapb.JsonKeyStats{
+			3: {JsonKeyStatsDataFormat: common.JSONStatsDataFormatVersion},
+		}
+		require.True(t, rNoRaw.StatsReady(withBoth))
+
+		frozenSchema := proto.Clone(schema).(*schemapb.CollectionSchema)
+		frozenSchema.Properties = append(frozenSchema.Properties, &commonpb.KeyValuePair{
+			Key: common.ExternalCollectionNoRawDataFrozenKey, Value: "true",
+		})
+		frozen := readinessCollection(readinessCollID+3, frozenSchema)
+		rFrozen := readinessMeta(frozen, im).PrepareReadiness(frozen)
+		require.False(t, rFrozen.RequireJSONKeyStats)
 	})
 }
 

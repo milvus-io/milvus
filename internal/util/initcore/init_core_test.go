@@ -797,3 +797,31 @@ func TestInitStorageV2FileSystem(t *testing.T) {
 	err = InitStorageV2FileSystem(paramtable.Get())
 	assert.NoError(t, err)
 }
+
+func TestMaxOutputSizeRefreshUsesEffectiveParam(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	item := &params.QuotaConfig.MaxOutputSize
+	original := item.GetValue()
+	t.Cleanup(func() { assert.NoError(t, params.Save(item.Key, original)) })
+
+	var limit atomic.Int64
+	patch := mockey.Mock(setSegcoreMaxOutputSize).To(func(value int64) {
+		limit.Store(value)
+	}).Build()
+	defer patch.UnPatch()
+
+	SetupCoreConfigChangelCallback()
+	for _, tc := range []struct {
+		value string
+		want  int64
+	}{
+		{value: "37", want: 37},
+		{value: "0", want: 0},
+		{value: "-1", want: -1},
+		{value: "invalid", want: 0},
+	} {
+		assert.NoError(t, params.Save(item.Key, tc.value))
+		assert.Equal(t, tc.want, limit.Load())
+	}
+}

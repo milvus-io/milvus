@@ -46,6 +46,13 @@ func (c *Core) broadcastDropPartition(ctx context.Context, in *milvuspb.DropPart
 		// Is this idempotent?
 		return err
 	}
+	schema := collMeta.ToCollectionSchemaPB()
+	if err := typeutil.ValidateNoRawDataNotFrozen(schema, "drop partition"); err != nil {
+		return err
+	}
+	if typeutil.IsExternalCollection(schema) {
+		return merr.WrapErrParameterInvalidMsg("drop partition operation is not supported for external collection %s", collMeta.Name)
+	}
 
 	partID := common.InvalidPartitionID
 	for _, partition := range collMeta.Partitions {

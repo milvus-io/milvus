@@ -22,6 +22,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -69,6 +70,25 @@ class IndexInventory {
         void
         CancelWarmup() const;
 
+        // Marks this entry as a required no-raw-data serving artifact with an
+        // expected index type/family. Calling again with the same type is a
+        // no-op; a conflicting type throws DataFormatBroken.
+        void
+        RequireServingArtifact(std::string_view expected_type) const;
+
+        bool
+        IsServingArtifactValidated() const {
+            return serving_validated_.load(std::memory_order_acquire);
+        }
+
+        // Validates a newly opened request reader once when this entry is a
+        // required serving artifact. A failed or cancelled validation is
+        // retried by the next caller.
+        void
+        ValidateRequiredReader(milvus::OpContext* op_ctx,
+                               const ResolvedData& resolved,
+                               index::IIndexReaderBase& reader) const;
+
      private:
         // Registration is immutable; resolved data is immutable once ready.
         IndexRegistration registration_;
@@ -78,6 +98,10 @@ class IndexInventory {
         // Publishes resolved_ to Resolve() and Peek() without taking the lock.
         mutable std::atomic<bool> ready_{false};
         mutable std::atomic<bool> retired_{false};
+        mutable std::atomic<bool> has_required_serving_type_{false};
+        mutable std::string required_serving_type_;
+        mutable std::timed_mutex validation_mutex_;
+        mutable std::atomic<bool> serving_validated_{false};
     };
 
     // ---- Build side (load) --------------------------------------------------
@@ -105,6 +129,10 @@ class IndexInventory {
     // Retain all entries without resolving them, for post-publication retirement.
     std::vector<std::shared_ptr<Entry>>
     SnapshotEntries() const;
+
+    // Looks up an entry by key without resolving it; returns nullptr if absent.
+    std::shared_ptr<Entry>
+    FindEntry(const IndexKey& key) const;
 
     // Resolves the selected key and retains its request reader.
     // Missing keys return nullptr; resolution, load, and caps errors propagate.

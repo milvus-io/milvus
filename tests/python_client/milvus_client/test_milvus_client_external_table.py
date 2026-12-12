@@ -2,15 +2,19 @@
 
 import io
 import json
+import math
 import os
 import random
+import re
 import tempfile
 import time
+from urllib.parse import unquote_to_bytes, urlsplit
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+import requests
 from base.client_v2_base import TestMilvusClientV2Base
 from common import common_func as cf
 from common import common_type as ct
@@ -60,6 +64,8 @@ from common.external_table_common import (
 from common.external_table_fixtures import external_prefix as external_prefix
 from common.external_table_fixtures import minio_env as minio_env
 from pymilvus import AnnSearchRequest, DataType, Function, FunctionType, RRFRanker
+from pymilvus.client.types import LoadState
+from pymilvus.exceptions import MilvusException
 from pymilvus.grpc_gen import schema_pb2
 from tenacity import Retrying, retry_if_result, stop_after_delay, wait_fixed
 from utils.util_log import test_log as log
@@ -5242,3 +5248,1493 @@ class TestMilvusClientExternalTableFullMatrix(ExternalTableTestBase):
         create_iceberg_full_matrix_indexes(self, client, coll)
         self.load_collection(client, coll)
         _iceberg_full_matrix_assert(self, client, coll, FULL_MATRIX_NB)
+
+
+class TestExternalNoRawData(ExternalTableTestBase):
+    mode = "external.no_raw_data_mode"
+    frozen = "external.no_raw_data_frozen"
+    locator = "__source_location__"
+    pk = "__virtual_pk__"
+    dim = 16
+    row_group_size = 97
+
+    def _no_raw_schema(self, client, source, spec, extra_fields=False):
+        schema = client.create_schema(external_source=source, external_spec=spec)
+        schema.add_field("oracle_id", DataType.INT64, external_field="oracle_id")
+        schema.add_field("cold_marker", DataType.INT64, external_field="cold_marker")
+        schema.add_field("embedding", DataType.FLOAT_VECTOR, dim=self.dim, nullable=True, external_field="embedding")
+        if extra_fields:
+            schema.add_field("geo", DataType.GEOMETRY, external_field="geo")
+            schema.add_field("caption", DataType.VARCHAR, max_length=128, external_field="caption")
+        return schema
+
+    def _write_no_raw_source(
+        self,
+        minio_env,
+        prefix,
+        files,
+        null_every=16,
+        extra_fields=False,
+        extra_embedding=False,
+        first_id=0,
+    ):
+        minio_client, cfg = minio_env
+        rng = np.random.default_rng(42527 + first_id)
+        oracle = {}
+        for name, row_count in files:
+            key = f"{prefix['key']}/{name}"
+            ids = list(range(first_id, first_id + row_count))
+            vectors = rng.normal(size=(row_count, self.dim)).astype(np.float32).tolist()
+            vectors = [None if row % null_every == 0 else vector for row, vector in enumerate(vectors)]
+            columns = {
+                "oracle_id": pa.array(ids, type=pa.int64()),
+                "cold_marker": pa.array(ids, type=pa.int64()),
+                # Variable-length Arrow lists preserve null rows across Parquet round trips.
+                "embedding": pa.array(vectors, type=pa.list_(pa.float32())),
+            }
+            if extra_fields:
+                columns["geo"] = pa.array(["POINT (10 20)"] * row_count)
+                columns["caption"] = pa.array([f"retained candidate {row_id}" for row_id in ids])
+            if extra_embedding:
+                columns["extra_embedding"] = columns["embedding"]
+            buf = io.BytesIO()
+            pq.write_table(pa.table(columns), buf, row_group_size=self.row_group_size)
+            upload_parquet(minio_client, cfg["bucket"], key, buf.getvalue())
+            response = minio_client.get_object(cfg["bucket"], key)
+            try:
+                actual = pq.read_table(io.BytesIO(response.read()), columns=["oracle_id", "embedding"])
+            finally:
+                response.close()
+                response.release_conn()
+            assert actual.to_pydict() == {"oracle_id": ids, "embedding": vectors}
+            oracle[key.encode()] = actual.to_pylist()
+            first_id += row_count
+        return oracle
+
+    def _physical_row(self, locator, source, oracle):
+        uri = urlsplit(locator)
+        source_uri = urlsplit(source)
+        assert uri.scheme == source_uri.scheme
+        assert uri.netloc == source_uri.netloc
+        assert not uri.query and not uri.username and not uri.password
+        _, bucket, path = uri.path.split("/", 2)
+        assert bucket == source_uri.path.split("/", 2)[1]
+        assert path.isascii() and " " not in path
+        key = unquote_to_bytes(path)
+        match = re.fullmatch(r"row=(0|[1-9][0-9]*)", uri.fragment)
+        assert match, locator
+        row = int(match[1])
+        assert key in oracle and row < len(oracle[key]), locator
+        return key, row
+
+    def _bind_physical_row(self, client, coll, source, oracle, key, row):
+        marker = oracle[key][row]["oracle_id"]
+        rows = client.query(coll, filter=f"oracle_id == {marker}", output_fields=[self.pk, self.locator], timeout=30)
+        assert len(rows) == 1, (marker, rows)
+        assert set(rows[0]) == {self.pk, self.locator}
+        assert self._physical_row(rows[0][self.locator], source, oracle) == (key, row)
+        return rows[0][self.pk]
+
+    def _ann(self, client, coll, query_vectors, search_params):
+        return client.search(
+            coll,
+            data=query_vectors,
+            anns_field="embedding",
+            limit=5,
+            output_fields=[self.locator],
+            search_params={"metric_type": "L2", "params": search_params},
+            timeout=30,
+        )
+
+    def _ann_rows(self, results, source, oracle, query_vectors, exact_scores):
+        assert len(results) == len(query_vectors)
+        batches = []
+        for query, hits in zip(query_vectors, results):
+            assert len(hits) == 5
+            batch = {}
+            for hit in hits:
+                pk = hit.id
+                assert isinstance(pk, int)
+                key, row = self._physical_row(hit["entity"][self.locator], source, oracle)
+                vector = oracle[key][row]["embedding"]
+                assert vector is not None, (key, row)
+                assert pk not in batch
+                score = hit["distance"]
+                assert math.isfinite(score)
+                if exact_scores:
+                    delta = np.asarray(query, dtype=np.float32) - np.asarray(vector, dtype=np.float32)
+                    expected = float(np.dot(delta, delta))
+                    # Cardinal HNSW uses quantized L2 (~1e-2 drift vs FP32); IVF_FLAT stays within 1e-5.
+                    tol = 5e-2 if exact_scores == "hnsw" else 1e-5
+                    assert score == pytest.approx(expected, rel=tol, abs=tol)
+                batch[pk] = (key, row, score)
+            batches.append(batch)
+        return batches
+
+    def _assert_same_ann(self, actual, expected):
+        assert len(actual) == len(expected)
+        for new_hits, old_hits in zip(actual, expected):
+            assert new_hits.keys() == old_hits.keys()
+            for pk, (key, row, score) in old_hits.items():
+                assert new_hits[pk][:2] == (key, row)
+                assert new_hits[pk][2] == pytest.approx(score)
+
+    def _assert_split_segments(self, client, coll, oracle, min_segments: int = 1):
+        segments = client.list_loaded_segments(coll)
+        seg_ids = {segment.segment_id for segment in segments}
+        assert len(seg_ids) >= min_segments, seg_ids
+        assert sum(segment.num_rows for segment in segments) == sum(map(len, oracle.values()))
+        assert all(segment.index_id > 0 for segment in segments)
+        return segments
+
+    def _add_scalar_index(self, client, collection_name, field_name, index_type="INVERTED"):
+        index_params = self.prepare_index_params(client)[0]
+        index_params.add_index(field_name=field_name, index_type=index_type)
+        self.create_index(client, collection_name, index_params)
+
+    def _wait_index_finished(self, client, collection_name, index_name, timeout=120):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            desc = client.describe_index(collection_name, index_name)
+            if (
+                desc.get("state") == "Finished"
+                and desc.get("pending_index_rows", -1) == 0
+                and desc.get("total_rows", 0) > 0
+                and desc.get("indexed_rows", 0) == desc.get("total_rows", 0)
+            ):
+                return desc
+            if desc.get("state") == "Failed":
+                raise AssertionError(f"Index {index_name} failed on {collection_name}: {desc}")
+            time.sleep(0.5)
+        raise TimeoutError(
+            f"Index {index_name} did not finish on {collection_name}: {client.describe_index(collection_name, index_name)}"
+        )
+
+    def _freeze_collection(self, client, coll, wait_indexes=(), retry_not_ready=False, timeout=120):
+        for index_name in wait_indexes:
+            self._wait_index_finished(client, coll, index_name, timeout=timeout)
+        if not retry_not_ready:
+            client.alter_collection_properties(coll, {self.frozen: "true"})
+            return
+        deadline = time.time() + timeout
+        last_err = None
+        while time.time() < deadline:
+            try:
+                client.alter_collection_properties(coll, {self.frozen: "true"})
+                return
+            except MilvusException as exc:
+                last_err = exc
+                if not re.search(r"not built yet|still active|still building|not finished yet", str(exc), re.I):
+                    raise
+                time.sleep(0.5)
+        raise TimeoutError(f"Freeze did not become ready on {coll}: {last_err}")
+
+    def _remove_source_and_cold_reload(self, client, coll, minio_env, prefix, oracle):
+        minio_client, cfg = minio_env
+        for key in oracle:
+            minio_client.remove_object(cfg["bucket"], key.decode())
+        remaining = minio_client.list_objects(cfg["bucket"], prefix=f"{prefix['key']}/", recursive=True)
+        assert list(remaining) == []
+        client.release_collection(coll)
+        self.load_collection(client, coll)
+
+    def _prepare_source_removal(
+        self,
+        minio_env,
+        external_prefix,
+        index_type,
+        index_params,
+        search_params,
+        exact_scores,
+        file_rows=768,
+    ):
+        client = self._client()
+        coll = cf.gen_collection_name_by_testcase_name(module_index=2)
+        files = (("raw #? %20 雪.parquet", file_rows), ("raw #?   雪.parquet", file_rows))
+        oracle = self._write_no_raw_source(minio_env, external_prefix, files[:1])
+        source = external_prefix["url"]
+        schema = self._no_raw_schema(client, source, build_external_spec(minio_env[1]))
+        self.create_collection(client, coll, schema=schema, properties={self.mode: "true"})
+        self.refresh_and_wait(client, coll)
+        # Keep the first file's segments and create separate segments for the new file.
+        oracle.update(self._write_no_raw_source(minio_env, external_prefix, files[1:], first_id=file_rows))
+        self.refresh_and_wait(client, coll)
+        if index_params:
+            self.add_vector_index(client, coll, index_type=index_type, params=index_params)
+        else:
+            self.add_vector_index(client, coll, index_type=index_type)
+        self._add_scalar_index(client, coll, "oracle_id")
+        self._freeze_collection(client, coll, wait_indexes=("embedding", "oracle_id"))
+        self.load_collection(client, coll)
+        segments = self._assert_split_segments(client, coll, oracle, min_segments=2)
+        query_vectors = [rows[row]["embedding"] for rows in oracle.values() for row in (3, 511, 513, 767)]
+        before = self._ann_rows(
+            self._ann(client, coll, query_vectors, search_params), source, oracle, query_vectors, exact_scores
+        )
+        bound = {}
+        for key, rows in oracle.items():
+            boundaries = {0, 1, len(rows) - 1}
+            for start in range(self.row_group_size, len(rows), self.row_group_size):
+                boundaries.update((start - 1, start))
+            for row in sorted(boundaries):
+                if row < len(rows):
+                    bound[key, row] = self._bind_physical_row(client, coll, source, oracle, key, row)
+        for hits in before:
+            for pk, (key, row, _) in hits.items():
+                if (key, row) not in bound:
+                    bound[key, row] = self._bind_physical_row(client, coll, source, oracle, key, row)
+                assert bound[key, row] == pk, (key, row, pk)
+        minio_client, cfg = minio_env
+        for key in oracle:
+            minio_client.remove_object(cfg["bucket"], key.decode())
+        remaining = minio_client.list_objects(cfg["bucket"], prefix=f"{external_prefix['key']}/", recursive=True)
+        assert list(remaining) == []
+        return client, coll, source, oracle, query_vectors, before, segments
+
+    @pytest.mark.tags(CaseLabel.L1)
+    @pytest.mark.parametrize(
+        "index_type,index_params,search_params,exact_scores",
+        [
+            pytest.param("HNSW", {"M": 16, "efConstruction": 64}, {"ef": 128}, "hnsw", id="hnsw"),
+            pytest.param(
+                "HNSW_SQ",
+                {"M": 16, "efConstruction": 64, "sq_type": "SQ4U", "refine": True, "refine_type": "FP16"},
+                {"ef": 128},
+                False,
+                id="hnsw-sq",
+            ),
+            pytest.param("AUTOINDEX", {}, {}, False, id="autoindex"),
+            pytest.param("IVF_FLAT", {"nlist": 4}, {"nprobe": 4}, True, id="ivf-flat"),
+            pytest.param("IVF_SQ8", {"nlist": 4}, {"nprobe": 4}, False, id="ivf-sq8"),
+            pytest.param("IVF_PQ", {"nlist": 4, "m": 4, "nbits": 4}, {"nprobe": 4}, False, id="ivf-pq"),
+            pytest.param("DISKANN", {}, {"search_list": 32}, False, id="diskann"),
+        ],
+    )
+    def test_search_after_removing_parquet(
+        self,
+        minio_env,
+        external_prefix,
+        index_type,
+        index_params,
+        search_params,
+        exact_scores,
+    ):
+        client, coll, source, oracle, queries, before, _ = self._prepare_source_removal(
+            minio_env, external_prefix, index_type, index_params, search_params, exact_scores
+        )
+        client.release_collection(coll)
+        self.load_collection(client, coll)
+        after = self._ann_rows(self._ann(client, coll, queries, search_params), source, oracle, queries, exact_scores)
+        self._assert_same_ann(after, before)
+        self.refresh_and_expect_failed(client, coll)
+        after_refresh = self._ann_rows(
+            self._ann(client, coll, queries, search_params), source, oracle, queries, exact_scores
+        )
+        self._assert_same_ann(after_refresh, before)
+
+    def _prepare_public_contract(self, minio_env, prefix, remove_source=False):
+        client = self._client()
+        coll = cf.gen_unique_str("no_raw_contract")
+        source = prefix["url"]
+        oracle = self._write_no_raw_source(minio_env, prefix, (("contract.parquet", 64),))
+        schema = self._no_raw_schema(client, source, build_external_spec(minio_env[1]))
+        self.create_collection(client, coll, schema=schema, properties={self.mode: "true"})
+        self.refresh_and_wait(client, coll)
+        self.add_vector_index(client, coll, index_type="HNSW", params={"M": 16, "efConstruction": 64})
+        self._add_scalar_index(client, coll, "oracle_id")
+        self._freeze_collection(client, coll, wait_indexes=("embedding", "oracle_id"))
+        self.load_collection(client, coll)
+        if remove_source:
+            self._remove_source_and_cold_reload(client, coll, minio_env, prefix, oracle)
+        return client, coll, oracle
+
+    @pytest.mark.tags(CaseLabel.L1)
+    def test_sdk_projection(self, minio_env, external_prefix):
+        client, coll, oracle = self._prepare_public_contract(minio_env, external_prefix, remove_source=True)
+        key = next(iter(oracle))
+        query = oracle[key][1]["embedding"]
+        pk = self._bind_physical_row(client, coll, external_prefix["url"], oracle, key, 1)
+        results = client.get(coll, ids=[pk], output_fields=[self.locator])
+        assert len(results) == 1 and set(results[0]) == {self.pk, self.locator}
+        location = results[0][self.locator]
+        assert self._physical_row(location, external_prefix["url"], oracle) == (key, 1)
+        # The SDK fills the omitted Get projection with a wildcard.
+        with pytest.raises(MilvusException, match="allows only the primary key"):
+            client.get(coll, ids=[pk])
+        assert client.get(coll, ids=[pk], output_fields=[self.pk]) == [{self.pk: pk}]
+        assert client.query(coll, filter="oracle_id == 1", output_fields=[self.pk]) == [{self.pk: pk}]
+        assert client.query(coll, filter="oracle_id == -1", output_fields=[self.locator]) == []
+        with pytest.raises(MilvusException, match=r"(?i)no_raw_data|unsupported|source data"):
+            client.query(coll, filter="cold_marker >= 0", output_fields=[self.locator])
+
+        search = dict(data=[query], anns_field="embedding", limit=5, search_params={"params": {"ef": 64}})
+        default_hits = client.search(coll, **search)[0]
+        projected_hits = client.search(coll, output_fields=[self.locator], **search)[0]
+        filtered_hits = client.search(coll, filter="oracle_id >= 0", output_fields=[self.locator], **search)[0]
+        assert len(default_hits) == len(projected_hits) == len(filtered_hits) == 5
+        assert (
+            [hit.id for hit in default_hits] == [hit.id for hit in projected_hits] == [hit.id for hit in filtered_hits]
+        )
+        assert all(not hit.get("entity") for hit in default_hits)
+        assert all(set(hit["entity"]) == {self.locator} for hit in projected_hits)
+        with pytest.raises(MilvusException, match=r"(?i)no_raw_data|unsupported|source data"):
+            client.search(coll, filter="cold_marker >= 0", output_fields=[self.locator], **search)
+
+        ann_request = AnnSearchRequest([query], "embedding", {"metric_type": "L2", "params": {"ef": 64}}, 5)
+        hybrid = client.hybrid_search(
+            coll, [ann_request, ann_request], RRFRanker(), limit=5, output_fields=[self.locator]
+        )[0]
+        assert len(hybrid) == 5
+        assert {hit.id: hit["entity"][self.locator] for hit in hybrid} == {
+            hit.id: hit["entity"][self.locator] for hit in projected_hits
+        }
+        iterator = client.query_iterator(
+            coll, filter="oracle_id in [1, 2, 3]", batch_size=2, output_fields=[self.locator]
+        )
+        try:
+            rows = iterator.next() + iterator.next()
+            assert len(rows) == 3 and iterator.next() == []
+            assert all(set(row) == {self.pk, self.locator} for row in rows)
+            assert {self._physical_row(row[self.locator], external_prefix["url"], oracle) for row in rows} == {
+                (key, 1),
+                (key, 2),
+                (key, 3),
+            }
+        finally:
+            iterator.close()
+
+        search_iterator = client.search_iterator(
+            coll, data=[query], anns_field="embedding", batch_size=2, limit=4, output_fields=[self.locator]
+        )
+        try:
+            hits = list(search_iterator.next()) + list(search_iterator.next())
+            assert len(hits) == 4 and not search_iterator.next()
+            assert len({hit.id for hit in hits}) == len(hits)
+            for hit in hits:
+                assert set(hit["entity"]) == {self.locator}
+                file_key, ordinal = self._physical_row(hit["entity"][self.locator], external_prefix["url"], oracle)
+                assert hit.id == self._bind_physical_row(
+                    client, coll, external_prefix["url"], oracle, file_key, ordinal
+                )
+        finally:
+            search_iterator.close()
+
+    @pytest.mark.tags(CaseLabel.L1)
+    def test_reject_forbidden_outputs(self, minio_env, external_prefix):
+        client, coll, oracle = self._prepare_public_contract(minio_env, external_prefix)
+        query = next(iter(oracle.values()))[1]["embedding"]
+        search = dict(data=[query], anns_field="embedding", limit=5, search_params={"params": {"ef": 64}})
+        for fields in (["*"], ["oracle_id"], [self.locator, "embedding"], ["count(*)"]):
+            with pytest.raises(MilvusException, match="allows only the primary key"):
+                client.query(coll, filter="oracle_id == 1", output_fields=fields)
+            with pytest.raises(MilvusException, match="allows only the primary key"):
+                client.search(coll, output_fields=fields, **search)
+        with pytest.raises(MilvusException, match="group by is not supported"):
+            client.search(coll, group_by_field="cold_marker", **search)
+        with pytest.raises(MilvusException, match=self.locator):
+            client.query(coll, filter=f'{self.locator} == "x"', output_fields=[self.locator])
+        with pytest.raises(MilvusException, match=self.locator):
+            client.search(coll, order_by_fields=[{"field": self.locator, "order": "asc"}], **search)
+        with pytest.raises(MilvusException, match=self.locator):
+            client.search(coll, **{**search, "anns_field": self.locator})
+        indexes = client.prepare_index_params()
+        indexes.add_index(field_name=self.locator, index_type="INVERTED")
+        with pytest.raises(MilvusException, match=r"(?i)read-only|frozen"):
+            client.create_index(coll, indexes)
+
+    @pytest.mark.tags(CaseLabel.L1)
+    @pytest.mark.parametrize(
+        "mode_value,format_name,ttl_field,supply_builtin,error",
+        [
+            pytest.param(
+                "True", "parquet", None, False, "must be specified once as true or false", id="invalid-boolean"
+            ),
+            pytest.param("true", "lance-table", None, False, "only supports Parquet", id="non-parquet"),
+            pytest.param("true", "parquet", "oracle_id", False, r"ttl[_ ]field", id="invalid-ttl-type"),
+            pytest.param("true", "parquet", None, True, "is reserved", id="client-supplied-builtin"),
+        ],
+    )
+    def test_create_rejects_invalid_mode(
+        self, minio_env, external_prefix, mode_value, format_name, ttl_field, supply_builtin, error
+    ):
+        client = self._client()
+        coll = cf.gen_collection_name_by_testcase_name()
+        schema = self._no_raw_schema(client, external_prefix["url"], build_external_spec(minio_env[1], fmt=format_name))
+        if supply_builtin:
+            schema.add_field(self.locator, DataType.VARCHAR, max_length=64, external_field="oracle_id")
+        properties = {self.mode: mode_value}
+        if ttl_field is not None:
+            properties["ttl_field"] = ttl_field
+        self.tear_down_collection_names.append(coll)
+        with pytest.raises(MilvusException, match=error):
+            client.create_collection(coll, schema=schema, properties=properties)
+        assert not client.has_collection(coll)
+
+    @pytest.mark.tags(CaseLabel.L1)
+    def test_builtin_definition_and_mutation(self, minio_env, external_prefix):
+        client = self._client()
+        coll = cf.gen_unique_str("no_raw_builtin")
+        source = external_prefix["url"]
+        self._write_no_raw_source(minio_env, external_prefix, (("contract.parquet", 64),))
+        schema = self._no_raw_schema(client, source, build_external_spec(minio_env[1]))
+        self.create_collection(client, coll, schema=schema, properties={self.mode: "true"})
+        self.refresh_and_wait(client, coll)
+        self.add_vector_index(client, coll, index_type="HNSW", params={"M": 16, "efConstruction": 64})
+        self._add_scalar_index(client, coll, "oracle_id")
+
+        # Mutable build-phase guards: verify each specific guard fires before Freeze.
+        locator_indexes = client.prepare_index_params()
+        locator_indexes.add_index(field_name=self.locator, index_type="INVERTED")
+        with pytest.raises(MilvusException, match=r"(?i)__source_location__|output-only"):
+            client.create_index(coll, locator_indexes)
+        with pytest.raises(MilvusException, match=r"(?i)ttl[_ ]field"):
+            client.alter_collection_properties(coll, {"ttl_field": "oracle_id"})
+        with pytest.raises(MilvusException, match=r"(?i)alter field.*not supported|__source_location__"):
+            client.alter_collection_field(coll, self.locator, {"max_length": 64})
+
+        # Transition to frozen serving state and verify immutable read-only guards.
+        self._freeze_collection(client, coll, wait_indexes=("embedding", "oracle_id"))
+        self.load_collection(client, coll)
+        description = client.describe_collection(coll)
+        assert description["properties"][self.mode] == "true"
+        assert description["properties"][self.frozen] == "true"
+        fields = {field["name"]: field for field in description["fields"]}
+        locator = fields[self.locator]
+        assert locator["type"] == DataType.VARCHAR
+        assert locator["field_id"] >= 100
+        assert int(locator["params"]["max_length"]) == 8192
+        assert not locator.get("is_primary")
+        assert not locator.get("auto_id")
+        assert not locator.get("nullable")
+        assert not locator.get("external_field")
+        assert fields[self.pk]["is_primary"]
+
+        # Re-freezing an already frozen collection alone is idempotent.
+        client.alter_collection_properties(coll, {self.frozen: "true"})
+        with pytest.raises(MilvusException, match="cannot alter external[.]no_raw_data_mode"):
+            client.alter_collection_properties(coll, {self.mode: "true"})
+        with pytest.raises(MilvusException, match="cannot delete external[.]no_raw_data_mode"):
+            client.drop_collection_properties(coll, [self.mode])
+        with pytest.raises(MilvusException, match="can only be set to true"):
+            client.alter_collection_properties(coll, {self.frozen: "false"})
+        with pytest.raises(MilvusException, match="cannot delete external[.]no_raw_data_frozen"):
+            client.drop_collection_properties(coll, [self.frozen])
+        with pytest.raises(MilvusException, match=r"(?i)read-only|frozen"):
+            client.alter_collection_properties(coll, {"ttl_field": "oracle_id"})
+        with pytest.raises(MilvusException, match=r"(?i)alter field.*not supported|read-only|frozen"):
+            client.alter_collection_field(coll, self.locator, {"max_length": 64})
+        with pytest.raises(MilvusException, match=r"(?i)read-only|frozen"):
+            client.drop_index(coll, "embedding")
+        after = client.describe_collection(coll)
+        assert after["properties"][self.mode] == "true"
+        assert after["properties"][self.frozen] == "true"
+        assert next(field for field in after["fields"] if field["name"] == self.locator) == locator
+
+    @pytest.mark.tags(CaseLabel.L1)
+    @pytest.mark.parametrize("mode_value", [pytest.param(None, id="absent"), pytest.param("false", id="false")])
+    def test_ordinary_same_named_field(self, minio_env, external_prefix, mode_value):
+        client = self._client()
+        coll = cf.gen_collection_name_by_testcase_name()
+        self._write_no_raw_source(minio_env, external_prefix, (("ordinary.parquet", 64),))
+        schema = client.create_schema(
+            external_source=external_prefix["url"], external_spec=build_external_spec(minio_env[1])
+        )
+        schema.add_field(self.locator, DataType.INT64, external_field="oracle_id")
+        schema.add_field("embedding", DataType.FLOAT_VECTOR, dim=self.dim, nullable=True, external_field="embedding")
+        properties = {} if mode_value is None else {self.mode: mode_value}
+        self.create_collection(client, coll, schema=schema, properties=properties)
+        self.refresh_and_wait(client, coll)
+        self.add_vector_index(client, coll, index_type="HNSW", params={"M": 16, "efConstruction": 64})
+        self.load_collection(client, coll)
+        rows = client.query(coll, filter=f"{self.locator} == 1", output_fields=["*"])
+        assert len(rows) == 1 and rows[0][self.locator] == 1
+        assert len(rows[0]["embedding"]) == self.dim
+        assert client.describe_collection(coll)["properties"].get(self.mode) == mode_value
+        with pytest.raises(MilvusException, match="cannot alter external[.]no_raw_data_mode"):
+            client.alter_collection_properties(coll, {self.mode: "false"})
+
+    @pytest.mark.tags(CaseLabel.L1)
+    def test_partial_load_requires_all_ann_fields(self, minio_env, external_prefix):
+        client = self._client()
+        coll = cf.gen_collection_name_by_testcase_name()
+        source = external_prefix["url"]
+        spec = build_external_spec(minio_env[1])
+        oracle = self._write_no_raw_source(minio_env, external_prefix, (("partial.parquet", 64),), extra_embedding=True)
+        schema = self._no_raw_schema(client, source, spec)
+        schema.add_field(
+            "extra_embedding", DataType.FLOAT_VECTOR, dim=self.dim, nullable=True, external_field="extra_embedding"
+        )
+        self.create_collection(client, coll, schema=schema, properties={self.mode: "true"})
+        self.add_vector_index(client, coll, index_type="HNSW", params={"M": 16, "efConstruction": 64})
+        self.add_vector_index(
+            client, coll, vec_field="extra_embedding", index_type="HNSW", params={"M": 16, "efConstruction": 64}
+        )
+        with pytest.raises(MilvusException, match=r"(?i)zero rows|refresh"):
+            client.alter_collection_properties(coll, {self.frozen: "true"})
+        with pytest.raises(MilvusException, match=r"(?i)frozen"):
+            client.load_collection(coll, timeout=30)
+
+        self.refresh_and_wait(client, coll)
+        client.drop_index(coll, index_name="extra_embedding")
+        with pytest.raises(MilvusException, match=r"(?i)index"):
+            client.alter_collection_properties(coll, {self.frozen: "true"})
+        with pytest.raises(MilvusException, match=r"(?i)frozen"):
+            client.load_collection(coll, load_fields=[self.pk, "embedding"], timeout=30)
+        self.add_vector_index(
+            client, coll, vec_field="extra_embedding", index_type="HNSW", params={"M": 16, "efConstruction": 64}
+        )
+        self._freeze_collection(client, coll, wait_indexes=("embedding", "extra_embedding"))
+        self.load_collection(client, coll, load_fields=[self.pk, "embedding"])
+        assert client.get_load_state(coll)["state"] == LoadState.Loaded
+
+        # Delete source Parquet and cold-reload with partial load_fields.
+        query = next(iter(oracle.values()))[1]["embedding"]
+        before = self._ann_rows(
+            self._ann(client, coll, [query], {"ef": 64}), source, oracle, [query], exact_scores="hnsw"
+        )
+        minio_client, cfg = minio_env
+        for key in oracle:
+            minio_client.remove_object(cfg["bucket"], key.decode())
+        assert list(minio_client.list_objects(cfg["bucket"], prefix=f"{external_prefix['key']}/", recursive=True)) == []
+        client.release_collection(coll)
+        self.load_collection(client, coll, load_fields=[self.pk, "embedding"])
+        assert client.get_load_state(coll)["state"] == LoadState.Loaded
+        after = self._ann_rows(
+            self._ann(client, coll, [query], {"ef": 64}), source, oracle, [query], exact_scores="hnsw"
+        )
+        self._assert_same_ann(after, before)
+
+    def _http_connection(self, request):
+        endpoint = request.config.getoption("--uri")
+        if not endpoint:
+            host = request.config.getoption("--host")
+            port = request.config.getoption("--port")
+            endpoint = f"http://{host}:{port}"
+        headers = {"Accept-Type-Allow-Int64": "true"}
+        token = request.config.getoption("--token")
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        return endpoint.rstrip("/"), headers
+
+    @pytest.mark.tags(CaseLabel.L1)
+    def test_rest_projection(self, request, minio_env, external_prefix):
+        client, coll, oracle = self._prepare_public_contract(minio_env, external_prefix, remove_source=True)
+        endpoint, headers = self._http_connection(request)
+        source = external_prefix["url"]
+        key = next(iter(oracle))
+        query = oracle[key][1]["embedding"]
+        pk = self._bind_physical_row(client, coll, source, oracle, key, 1)
+        search = {"data": [query], "annsField": "embedding", "limit": 3}
+        sub_search = {**search, "metricType": "L2", "params": {"ef": 64}}
+        calls = (
+            ("query", {"filter": "oracle_id == 1"}, 1, False),
+            ("get", {"id": [pk]}, 1, False),
+            ("search", {**search, "searchParams": {"metricType": "L2", "params": {"ef": 64}}}, 3, True),
+            (
+                "advanced_search",
+                {"search": [sub_search, sub_search], "rerank": {"strategy": "rrf", "params": {"k": 60}}, "limit": 3},
+                3,
+                True,
+            ),
+        )
+        with requests.Session() as session:
+            for action, payload, expected_count, has_distance in calls:
+                url = f"{endpoint}/v2/vectordb/entities/{action}"
+                body = {"collectionName": coll, **payload}
+                response = session.post(url, headers=headers, json=body, timeout=30)
+                response.raise_for_status()
+                default = response.json()
+                assert default["code"] == 0 and len(default["data"]) == expected_count, (action, default)
+                # REST Search and Hybrid use the schema's primary field name.
+                fields = {self.pk, "distance"} if has_distance else {self.pk}
+                assert all(set(row) == fields for row in default["data"]), (action, default)
+
+                projected = session.post(
+                    url, headers=headers, json={**body, "outputFields": [self.locator]}, timeout=30
+                )
+                projected.raise_for_status()
+                result = projected.json()
+                assert result["code"] == 0 and len(result["data"]) == expected_count, (action, result)
+                assert {row[self.pk] for row in result["data"]} == {row[self.pk] for row in default["data"]}
+                for row in result["data"]:
+                    assert set(row) == fields | {self.locator}
+                    file_key, ordinal = self._physical_row(row[self.locator], source, oracle)
+                    assert row[self.pk] == self._bind_physical_row(client, coll, source, oracle, file_key, ordinal)
+                    if has_distance:
+                        assert math.isfinite(row["distance"])
+                        assert oracle[file_key][ordinal]["embedding"] is not None
+
+                forbidden = session.post(url, headers=headers, json={**body, "outputFields": ["*"]}, timeout=30)
+                forbidden.raise_for_status()
+                failure = forbidden.json()
+                assert failure["code"] != 0 and "allows only the primary key" in failure["message"], (action, failure)
+
+    @pytest.mark.tags(CaseLabel.L1)
+    def test_reject_flat_index(self, minio_env, external_prefix):
+        client = self._client()
+        coll = cf.gen_collection_name_by_testcase_name()
+        self._write_no_raw_source(minio_env, external_prefix, (("flat.parquet", 64),))
+        schema = self._no_raw_schema(client, external_prefix["url"], build_external_spec(minio_env[1]))
+        self.create_collection(client, coll, schema=schema, properties={self.mode: "true"})
+        self.refresh_and_wait(client, coll)
+        indexes = client.prepare_index_params()
+        indexes.add_index(field_name="embedding", index_type="FLAT", metric_type="L2")
+        with pytest.raises(MilvusException, match=r"(?i)FLAT|unsupported"):
+            client.create_index(coll, indexes)
+        with pytest.raises(MilvusException, match=r"(?i)index"):
+            client.alter_collection_properties(coll, {self.frozen: "true"})
+        with pytest.raises(MilvusException, match=r"(?i)frozen"):
+            client.load_collection(coll, timeout=30)
+        assert client.get_load_state(coll)["state"] != LoadState.Loaded
+
+    @pytest.mark.tags(CaseLabel.L1)
+    def test_post_delete_small_segment_scalars_json_text_and_array(self, minio_env, external_prefix):
+        client = self._client()
+        minio_client, cfg = minio_env
+        coll = cf.gen_collection_name_by_testcase_name()
+        source = external_prefix["url"]
+        nrows = 32
+        rng = np.random.default_rng(42528)
+        vectors = rng.normal(size=(nrows, self.dim)).astype(np.float32).tolist()
+        key = f"{external_prefix['key']}/small_mixed.parquet"
+        table = pa.table(
+            {
+                "id_inv": pa.array(list(range(nrows)), type=pa.int64()),
+                "id_sort": pa.array([i * 10 for i in range(nrows)], type=pa.int64()),
+                "flag_bmp": pa.array(["alpha" if i % 2 == 0 else "beta" for i in range(nrows)], type=pa.string()),
+                "tag_trie": pa.array([f"prefix_{i}" for i in range(nrows)], type=pa.string()),
+                "tags": pa.array(
+                    [[10, 20] if i % 3 == 0 else [30, 100 + i] for i in range(nrows)], type=pa.list_(pa.int64())
+                ),
+                "payload": pa.array([json.dumps({"k": i, "arr": [i, i + 1]}) for i in range(nrows)], type=pa.string()),
+                "caption": pa.array([f"item candidate {i}" for i in range(nrows)], type=pa.string()),
+                "unindexed_col": pa.array(list(range(nrows)), type=pa.int64()),
+                "embedding": pa.array(vectors, type=pa.list_(pa.float32())),
+            }
+        )
+        buf = io.BytesIO()
+        pq.write_table(table, buf)
+        upload_parquet(minio_client, cfg["bucket"], key, buf.getvalue())
+        oracle = {key.encode(): [{"id_inv": i, "embedding": vectors[i]} for i in range(nrows)]}
+
+        schema = client.create_schema(external_source=source, external_spec=build_external_spec(cfg))
+        schema.add_field("id_inv", DataType.INT64, external_field="id_inv")
+        schema.add_field("id_sort", DataType.INT64, external_field="id_sort")
+        schema.add_field("flag_bmp", DataType.VARCHAR, max_length=32, external_field="flag_bmp")
+        schema.add_field("tag_trie", DataType.VARCHAR, max_length=32, external_field="tag_trie")
+        schema.add_field("tags", DataType.ARRAY, element_type=DataType.INT64, max_capacity=8, external_field="tags")
+        schema.add_field("payload", DataType.JSON, external_field="payload")
+        schema.add_field("caption", DataType.VARCHAR, max_length=128, external_field="caption")
+        schema.add_field("unindexed_col", DataType.INT64, external_field="unindexed_col")
+        schema.add_field("embedding", DataType.FLOAT_VECTOR, dim=self.dim, external_field="embedding")
+        self.create_collection(client, coll, schema=schema, properties={self.mode: "true"})
+        self.refresh_and_wait(client, coll)
+
+        indexes = self.prepare_index_params(client)[0]
+        indexes.add_index(field_name="embedding", index_type="AUTOINDEX", metric_type="L2")
+        indexes.add_index(field_name="id_inv", index_type="INVERTED")
+        indexes.add_index(field_name="id_sort", index_type="STL_SORT")
+        indexes.add_index(field_name="flag_bmp", index_type="BITMAP")
+        indexes.add_index(field_name="tag_trie", index_type="TRIE")
+        indexes.add_index(field_name="tags", index_type="INVERTED")
+        self.create_index(client, coll, indexes)
+        self._freeze_collection(
+            client,
+            coll,
+            wait_indexes=("embedding", "id_inv", "id_sort", "flag_bmp", "tag_trie", "tags"),
+            retry_not_ready=True,
+        )
+        self.load_collection(client, coll)
+
+        # Delete ALL Parquet objects and cold reload before running queries/searches.
+        self._remove_source_and_cold_reload(client, coll, minio_env, external_prefix, oracle)
+
+        rows = client.query(
+            coll,
+            filter='id_inv == 6 and id_sort == 60 and flag_bmp == "alpha" and tag_trie like "prefix_6%"',
+            output_fields=[self.pk, self.locator],
+        )
+        assert len(rows) == 1
+        assert self._physical_row(rows[0][self.locator], source, oracle) == (key.encode(), 6)
+
+        arr_rows = client.query(coll, filter="ARRAY_CONTAINS(tags, 10)", output_fields=[self.locator])
+        assert len(arr_rows) == len([i for i in range(nrows) if i % 3 == 0])
+
+        # ARRAY == [...] on an indexed ARRAY requires raw verification and must
+        # fail cleanly with Unsupported (not UnexpectedError / AssertInfo).
+        with pytest.raises(MilvusException, match=r"(?i)no_raw_data|unsupported|source data"):
+            client.query(coll, filter="tags == [10, 20]", output_fields=[self.locator])
+
+        # Filtered ANN search on AUTOINDEX + indexed scalar after Parquet deletion.
+        hits = client.search(
+            coll,
+            data=[vectors[6]],
+            anns_field="embedding",
+            filter='flag_bmp == "alpha" and id_sort >= 60',
+            limit=3,
+            output_fields=[self.locator],
+            search_params={"metric_type": "L2", "params": {}},
+            timeout=30,
+        )[0]
+        assert len(hits) == 3
+        for hit in hits:
+            self._physical_row(hit["entity"][self.locator], source, oracle)
+
+        # JSON key stats (shredding) built before Freeze serves JSON filters
+        # after Parquet deletion without reading external source files.
+        json_rows = client.query(coll, filter='payload["k"] == 6', output_fields=[self.locator])
+        assert len(json_rows) == 1
+        assert self._physical_row(json_rows[0][self.locator], source, oracle) == (key.encode(), 6)
+
+        # Unindexed scalar, VarChar, and unsupported array-indexed JSON path
+        # expressions fail cleanly without source I/O.
+        for expr in ("unindexed_col == 6", 'payload["arr"][0] == 6', 'caption == "item candidate 6"'):
+            with pytest.raises(MilvusException, match=r"(?i)no_raw_data|unsupported|source data"):
+                client.query(coll, filter=expr, output_fields=[self.locator])
+
+    @pytest.mark.tags(CaseLabel.L1)
+    def test_reject_all_null_ann_domain(self, minio_env, external_prefix):
+        client = self._client()
+        coll = cf.gen_collection_name_by_testcase_name()
+        self._write_no_raw_source(minio_env, external_prefix, (("all_null.parquet", 64),), null_every=1)
+        schema = self._no_raw_schema(client, external_prefix["url"], build_external_spec(minio_env[1]))
+        self.create_collection(client, coll, schema=schema, properties={self.mode: "true"})
+        self.refresh_and_wait(client, coll)
+        indexes = client.prepare_index_params()
+        indexes.add_index(
+            field_name="embedding", index_type="HNSW", metric_type="L2", params={"M": 16, "efConstruction": 64}
+        )
+        try:
+            client.create_index(coll, indexes, timeout=60)
+        except MilvusException as error:
+            assert re.search(r"(?i)all.null|zero|no (valid|effective)|empty", str(error)), error
+        with pytest.raises(MilvusException, match=r"(?i)ann|index|failed|artifact"):
+            client.alter_collection_properties(coll, {self.frozen: "true"})
+        with pytest.raises(MilvusException, match=r"(?i)frozen"):
+            client.load_collection(coll, timeout=45)
+        assert client.get_load_state(coll)["state"] != LoadState.Loaded
+
+    @pytest.mark.tags(CaseLabel.L1)
+    def test_rebuild_after_removing_parquet_fails(self, minio_env, external_prefix):
+        client = self._client()
+        coll = cf.gen_collection_name_by_testcase_name()
+        oracle = self._write_no_raw_source(minio_env, external_prefix, (("rebuild.parquet", 64),))
+        schema = self._no_raw_schema(client, external_prefix["url"], build_external_spec(minio_env[1]))
+        self.create_collection(client, coll, schema=schema, properties={self.mode: "true"})
+        self.refresh_and_wait(client, coll)
+        self.add_vector_index(client, coll, index_type="HNSW", params={"M": 16, "efConstruction": 64})
+        client.drop_index(coll, "embedding")
+
+        minio_client, cfg = minio_env
+        key = next(iter(oracle)).decode()
+        minio_client.remove_object(cfg["bucket"], key)
+        assert list(minio_client.list_objects(cfg["bucket"], prefix=key)) == []
+
+        indexes = client.prepare_index_params()
+        indexes.add_index(
+            field_name="embedding", index_type="HNSW", metric_type="L2", params={"M": 16, "efConstruction": 64}
+        )
+        with pytest.raises(MilvusException, match=r"(?i)parquet|NoSuchKey|not found|does not exist|404"):
+            client.create_index(coll, indexes, timeout=120)
+        with pytest.raises(MilvusException, match=r"(?i)ann|index|failed"):
+            client.alter_collection_properties(coll, {self.frozen: "true"})
+        with pytest.raises(MilvusException, match=r"(?i)frozen"):
+            client.load_collection(coll, timeout=30)
+        assert client.get_load_state(coll)["state"] != LoadState.Loaded
+
+    @pytest.mark.tags(CaseLabel.L1)
+    def test_mapped_field_refresh_preserves_locations(self, minio_env, external_prefix):
+        client = self._client()
+        coll = cf.gen_collection_name_by_testcase_name()
+        source = external_prefix["url"]
+        oracle = self._write_no_raw_source(
+            minio_env, external_prefix, (("one.parquet", 513), ("two.parquet", 141)), extra_fields=True
+        )
+        schema = self._no_raw_schema(client, source, build_external_spec(minio_env[1]))
+        self.create_collection(client, coll, schema=schema, properties={self.mode: "true"})
+        self.refresh_and_wait(client, coll)
+        builtin_id = next(
+            field["field_id"] for field in client.describe_collection(coll)["fields"] if field["name"] == self.locator
+        )
+
+        # Build phase allows adding mapped fields, re-refreshing, and creating indexes before freeze.
+        client.add_collection_field(
+            coll, "mapped_caption", DataType.VARCHAR, nullable=True, max_length=128, external_field="caption"
+        )
+        self.refresh_and_wait(client, coll)
+        self.add_vector_index(client, coll, index_type="HNSW", params={"M": 16, "efConstruction": 64})
+        self._add_scalar_index(client, coll, "oracle_id")
+        self._add_scalar_index(client, coll, "mapped_caption")
+        self._freeze_collection(client, coll, wait_indexes=("embedding", "oracle_id", "mapped_caption"))
+        self.load_collection(client, coll)
+        desc = client.describe_collection(coll)
+        assert desc["properties"][self.mode] == "true"
+        assert desc["properties"][self.frozen] == "true"
+        assert next(field["field_id"] for field in desc["fields"] if field["name"] == self.locator) == builtin_id
+        for key, rows in oracle.items():
+            for boundary in (0, 96, 97, len(rows) - 1):
+                self._bind_physical_row(client, coll, source, oracle, key, boundary)
+        rows = client.query(coll, filter='mapped_caption == "retained candidate 1"', output_fields=[self.locator])
+        assert len(rows) == 1
+        assert self._physical_row(rows[0][self.locator], source, oracle) == (next(iter(oracle)), 1)
+
+        # Delete source Parquet and cold-reload with multi-column-group manifest.
+        queries = [rows[1]["embedding"] for rows in oracle.values()]
+        before = self._ann_rows(
+            self._ann(client, coll, queries, {"ef": 64}), source, oracle, queries, exact_scores="hnsw"
+        )
+        self._remove_source_and_cold_reload(client, coll, minio_env, external_prefix, oracle)
+        for key, rows in oracle.items():
+            for boundary in (0, 96, 97, len(rows) - 1):
+                self._bind_physical_row(client, coll, source, oracle, key, boundary)
+        rows = client.query(coll, filter='mapped_caption == "retained candidate 1"', output_fields=[self.locator])
+        assert len(rows) == 1
+        assert self._physical_row(rows[0][self.locator], source, oracle) == (next(iter(oracle)), 1)
+        after = self._ann_rows(
+            self._ann(client, coll, queries, {"ef": 64}), source, oracle, queries, exact_scores="hnsw"
+        )
+        self._assert_same_ann(after, before)
+
+        # Once frozen, further field additions are rejected.
+        with pytest.raises(MilvusException, match=r"(?i)read-only|frozen"):
+            client.add_collection_field(
+                coll, "post_freeze_col", DataType.VARCHAR, nullable=True, max_length=128, external_field="caption"
+            )
+
+    @pytest.mark.tags(CaseLabel.L1)
+    def test_fifty_files_share_one_segment(self, minio_env, external_prefix):
+        client = self._client()
+        coll = cf.gen_collection_name_by_testcase_name()
+        source = external_prefix["url"]
+        files = [(f"part_{number:02d}.parquet", 3 + number % 7) for number in range(50)]
+        oracle = self._write_no_raw_source(minio_env, external_prefix, files, null_every=3)
+        schema = self._no_raw_schema(client, source, build_external_spec(minio_env[1]))
+        self.create_collection(client, coll, schema=schema, properties={self.mode: "true"})
+        self.refresh_and_wait(client, coll)
+        self.add_vector_index(client, coll, index_type="HNSW", params={"M": 16, "efConstruction": 64})
+        self._add_scalar_index(client, coll, "oracle_id")
+        self._freeze_collection(client, coll, wait_indexes=("embedding", "oracle_id"))
+        self.load_collection(client, coll)
+        segments = self._assert_split_segments(client, coll, oracle)
+        assert len(segments) == 1
+        assert len(oracle) == 50 and sum(map(len, oracle.values())) < 512
+
+        bound = {}
+        for key, rows in oracle.items():
+            assert rows[0]["embedding"] is None
+            for ordinal in (0, len(rows) - 1):
+                bound[key, ordinal] = self._bind_physical_row(client, coll, source, oracle, key, ordinal)
+        assert len(set(bound.values())) == 100
+        assert any(rows[-1]["embedding"] is None for rows in oracle.values())
+
+        queries = [rows[1]["embedding"] for rows in list(oracle.values())[::7]]
+        results = self._ann(client, coll, queries, {"ef": 128})
+        before = self._ann_rows(results, source, oracle, queries, exact_scores="hnsw")
+        for hits in before:
+            for pk, (key, ordinal, _) in hits.items():
+                if (key, ordinal) not in bound:
+                    bound[key, ordinal] = self._bind_physical_row(client, coll, source, oracle, key, ordinal)
+                assert pk == bound[key, ordinal]
+
+        # Delete all 50 Parquet files and cold-reload the single packed segment.
+        self._remove_source_and_cold_reload(client, coll, minio_env, external_prefix, oracle)
+        for key, rows in oracle.items():
+            for ordinal in (0, len(rows) - 1):
+                assert self._bind_physical_row(client, coll, source, oracle, key, ordinal) == bound[key, ordinal]
+        after = self._ann_rows(
+            self._ann(client, coll, queries, {"ef": 128}), source, oracle, queries, exact_scores="hnsw"
+        )
+        self._assert_same_ann(after, before)
+
+    @pytest.mark.tags(CaseLabel.L1)
+    def test_post_delete_mmap_and_frozen_control_guards(self, minio_env, external_prefix):
+        client = self._client()
+        coll = cf.gen_collection_name_by_testcase_name()
+        source = external_prefix["url"]
+        oracle = self._write_no_raw_source(minio_env, external_prefix, (("mmap_a.parquet", 64), ("mmap_b.parquet", 64)))
+        schema = self._no_raw_schema(client, source, build_external_spec(minio_env[1]))
+        self.create_collection(client, coll, schema=schema, properties={self.mode: "true", "mmap.enabled": "true"})
+        self.refresh_and_wait(client, coll)
+
+        # Build phase allows index property updates and rejects snapshots.
+        self.add_vector_index(client, coll, index_type="HNSW", params={"M": 16, "efConstruction": 64})
+        self._add_scalar_index(client, coll, "oracle_id")
+        client.alter_index_properties(coll, "embedding", {"mmap.enabled": True})
+        with pytest.raises(MilvusException, match=r"(?i)snapshot|no-raw-data|not supported"):
+            client.create_snapshot(f"{coll}_snap_build", coll)
+
+        self._freeze_collection(client, coll, wait_indexes=("embedding", "oracle_id"))
+        self.load_collection(client, coll)
+        queries = [rows[1]["embedding"] for rows in oracle.values()]
+        before = self._ann_rows(
+            self._ann(client, coll, queries, {"ef": 64}), source, oracle, queries, exact_scores="hnsw"
+        )
+
+        # Delete source Parquet objects and cold-reload with mmap enabled.
+        self._remove_source_and_cold_reload(client, coll, minio_env, external_prefix, oracle)
+        after = self._ann_rows(
+            self._ann(client, coll, queries, {"ef": 64}), source, oracle, queries, exact_scores="hnsw"
+        )
+        self._assert_same_ann(after, before)
+        for key in oracle:
+            self._bind_physical_row(client, coll, source, oracle, key, 1)
+
+        # Frozen collection rejects all mutating control-plane operations cleanly.
+        with pytest.raises(MilvusException, match=r"(?i)read-only|frozen"):
+            client.rename_collection(coll, f"{coll}_renamed")
+        with pytest.raises(MilvusException, match=r"(?i)read-only|frozen"):
+            client.alter_index_properties(coll, "embedding", {"mmap.enabled": False})
+        with pytest.raises(MilvusException, match=r"(?i)read-only|frozen"):
+            client.drop_index_properties(coll, "embedding", ["mmap.enabled"])
+        with pytest.raises(MilvusException, match=r"(?i)snapshot|no-raw-data|not supported|read-only|frozen"):
+            client.create_snapshot(f"{coll}_snap_frozen", coll)
+        with pytest.raises(MilvusException, match=r"(?i)external|read-only|frozen|not supported"):
+            client.truncate_collection(coll)
+        with pytest.raises(MilvusException, match=r"(?i)external|read-only|frozen|not supported"):
+            client.create_partition(coll, "p1")
+        with pytest.raises(MilvusException, match=r"(?i)external|read-only|frozen|not supported"):
+            client.drop_partition(coll, "_default")
+        with pytest.raises(MilvusException, match=r"(?i)parquet"):
+            client.refresh_external_collection(
+                coll,
+                external_source=source,
+                external_spec=build_external_spec(minio_env[1], fmt="milvus-table"),
+            )
+        self.refresh_and_expect_failed(client, coll)
+
+        # Serving state remains intact after rejected mutations.
+        after_guards = self._ann_rows(
+            self._ann(client, coll, queries, {"ef": 64}), source, oracle, queries, exact_scores="hnsw"
+        )
+        self._assert_same_ann(after_guards, before)
+
+    @pytest.mark.tags(CaseLabel.L1)
+    def test_post_delete_enable_match_text_index(self, minio_env, external_prefix):
+        minio_client, cfg = minio_env
+        client = self._client()
+        coll = cf.gen_collection_name_by_testcase_name()
+        source = external_prefix["url"]
+        rng = np.random.default_rng(77101)
+        row_count = 64
+        key = f"{external_prefix['key']}/text_match.parquet"
+        ids = list(range(row_count))
+        vectors = rng.normal(size=(row_count, self.dim)).astype(np.float32).tolist()
+        captions = []
+        for idx in ids:
+            if idx % 8 == 0:
+                captions.append(None)
+            elif idx % 4 == 1:
+                captions.append(f"quick brown fox doc {idx}")
+            elif idx % 4 == 2:
+                captions.append(f"fox jumps swiftly doc {idx}")
+            else:
+                captions.append(f"lazy amber dog doc {idx}")
+        buf = io.BytesIO()
+        pq.write_table(
+            pa.table(
+                {
+                    "oracle_id": pa.array(ids, type=pa.int64()),
+                    "embedding": pa.array(vectors, type=pa.list_(pa.float32())),
+                    "caption": pa.array(captions, type=pa.string()),
+                }
+            ),
+            buf,
+        )
+        upload_parquet(minio_client, cfg["bucket"], key, buf.getvalue())
+        oracle = {
+            key.encode(): [{"oracle_id": i, "embedding": v, "caption": c} for i, v, c in zip(ids, vectors, captions)]
+        }
+
+        schema = client.create_schema(external_source=source, external_spec=build_external_spec(cfg))
+        schema.add_field("oracle_id", DataType.INT64, external_field="oracle_id")
+        schema.add_field("embedding", DataType.FLOAT_VECTOR, dim=self.dim, nullable=True, external_field="embedding")
+        schema.add_field(
+            "caption",
+            DataType.VARCHAR,
+            max_length=128,
+            nullable=True,
+            enable_match=True,
+            enable_analyzer=True,
+            external_field="caption",
+        )
+        self.create_collection(client, coll, schema=schema, properties={self.mode: "true"})
+        self.refresh_and_wait(client, coll)
+        self.add_vector_index(client, coll, index_type="HNSW", params={"M": 16, "efConstruction": 64})
+        self._add_scalar_index(client, coll, "oracle_id")
+        # Retry Freeze while background TextIndexJob finishes during the build phase.
+        self._freeze_collection(client, coll, wait_indexes=("embedding", "oracle_id"), retry_not_ready=True)
+        self.load_collection(client, coll)
+
+        # Delete source Parquet and cold-reload to prove TEXT_MATCH / PHRASE_MATCH
+        # execute purely from persisted Tantivy text index files.
+        self._remove_source_and_cold_reload(client, coll, minio_env, external_prefix, oracle)
+
+        expected_fox = {i for i, c in enumerate(captions) if c is not None and "fox" in c}
+        expected_not_fox = {i for i, c in enumerate(captions) if c is not None and "fox" not in c}
+        expected_phrase = {i for i, c in enumerate(captions) if c is not None and "quick brown" in c}
+
+        fox_rows = client.query(
+            coll,
+            filter='TEXT_MATCH(caption, "fox")',
+            output_fields=[self.pk, self.locator],
+            limit=row_count,
+            timeout=30,
+        )
+        assert {self._physical_row(r[self.locator], source, oracle)[1] for r in fox_rows} == expected_fox
+
+        # NOT TEXT_MATCH preserves 3-valued NULL semantics via the text index's
+        # null bitmap (NULL rows remain excluded).
+        not_fox_rows = client.query(
+            coll,
+            filter='NOT TEXT_MATCH(caption, "fox")',
+            output_fields=[self.pk, self.locator],
+            limit=row_count,
+            timeout=30,
+        )
+        assert {self._physical_row(r[self.locator], source, oracle)[1] for r in not_fox_rows} == expected_not_fox
+
+        phrase_rows = client.query(
+            coll,
+            filter='PHRASE_MATCH(caption, "quick brown")',
+            output_fields=[self.pk, self.locator],
+            limit=row_count,
+            timeout=30,
+        )
+        assert {self._physical_row(r[self.locator], source, oracle)[1] for r in phrase_rows} == expected_phrase
+
+        # Filtered ANN Search with TEXT_MATCH works after deletion.
+        hits = client.search(
+            coll,
+            data=[vectors[1]],
+            anns_field="embedding",
+            filter='TEXT_MATCH(caption, "fox")',
+            limit=10,
+            output_fields=[self.locator],
+            search_params={"metric_type": "L2", "params": {"ef": 64}},
+            timeout=30,
+        )
+        assert len(hits[0]) > 0
+        for hit in hits[0]:
+            _, row = self._physical_row(hit["entity"][self.locator], source, oracle)
+            assert row in expected_fox
+
+        # Unindexed equality / IS NULL on caption without a scalar index still
+        # fail closed without poisoning ANN/TEXT_MATCH.
+        for bad_filter in ('caption == "quick brown fox doc 1"', "caption is null"):
+            with pytest.raises(MilvusException, match=r"(?i)unsupported|no_raw_data"):
+                client.query(
+                    coll,
+                    filter=bad_filter,
+                    output_fields=[self.pk, self.locator],
+                    timeout=30,
+                )
+        after_err = client.query(
+            coll,
+            filter='PHRASE_MATCH(caption, "quick brown")',
+            output_fields=[self.pk, self.locator],
+            limit=row_count,
+            timeout=30,
+        )
+        assert {self._physical_row(r[self.locator], source, oracle)[1] for r in after_err} == expected_phrase
+
+    @pytest.mark.tags(CaseLabel.L1)
+    def test_post_delete_entity_ttl_with_stl_sort(self, minio_env, external_prefix):
+        minio_client, cfg = minio_env
+        client = self._client()
+        coll = cf.gen_collection_name_by_testcase_name()
+        source = external_prefix["url"]
+        rng = np.random.default_rng(77102)
+        row_count = 60
+        key = f"{external_prefix['key']}/entity_ttl.parquet"
+        ids = list(range(row_count))
+        vectors = rng.normal(size=(row_count, self.dim)).astype(np.float32).tolist()
+        now_us = int(time.time() * 1_000_000)
+        past_us = now_us - 3600 * 1_000_000
+        future_us = now_us + 24 * 3600 * 1_000_000
+        expire_vals = []
+        for idx in ids:
+            if idx % 3 == 0:
+                expire_vals.append(past_us)
+            elif idx % 3 == 1:
+                expire_vals.append(None)
+            else:
+                expire_vals.append(future_us)
+        buf = io.BytesIO()
+        pq.write_table(
+            pa.table(
+                {
+                    "oracle_id": pa.array(ids, type=pa.int64()),
+                    "embedding": pa.array(vectors, type=pa.list_(pa.float32())),
+                    "expire_at": pa.array(expire_vals, type=pa.timestamp("us", tz="UTC")),
+                }
+            ),
+            buf,
+        )
+        upload_parquet(minio_client, cfg["bucket"], key, buf.getvalue())
+        oracle = {
+            key.encode(): [
+                {"oracle_id": i, "embedding": v, "expire_at": t} for i, v, t in zip(ids, vectors, expire_vals)
+            ]
+        }
+
+        schema = client.create_schema(external_source=source, external_spec=build_external_spec(cfg))
+        schema.add_field("oracle_id", DataType.INT64, external_field="oracle_id")
+        schema.add_field("embedding", DataType.FLOAT_VECTOR, dim=self.dim, nullable=True, external_field="embedding")
+        schema.add_field("expire_at", DataType.TIMESTAMPTZ, nullable=True, external_field="expire_at")
+        self.create_collection(client, coll, schema=schema, properties={self.mode: "true", "ttl_field": "expire_at"})
+        self.refresh_and_wait(client, coll)
+        self.add_vector_index(client, coll, index_type="HNSW", params={"M": 16, "efConstruction": 64})
+        self._wait_index_finished(client, coll, "embedding")
+
+        # Freeze must reject ttl_field until a visible STL_SORT index is created and finished.
+        with pytest.raises(MilvusException, match=r"(?i)STL_SORT|ttl_field"):
+            client.alter_collection_properties(coll, {self.frozen: "true"})
+
+        ttl_idx = client.prepare_index_params()
+        ttl_idx.add_index(field_name="expire_at", index_type="STL_SORT", index_name="expire_at_stl")
+        client.create_index(coll, ttl_idx)
+        self._freeze_collection(client, coll, wait_indexes=("embedding", "expire_at_stl"))
+        self.load_collection(client, coll)
+
+        # Delete source Parquet and cold-reload; Entity TTL must filter via STL_SORT
+        # with zero source I/O.
+        self._remove_source_and_cold_reload(client, coll, minio_env, external_prefix, oracle)
+        expected_alive = {i for i, t in enumerate(expire_vals) if t is None or t > now_us}
+        assert len(expected_alive) == 40
+
+        # Pure ANN Search (no user filter) must automatically exclude expired rows.
+        hits = client.search(
+            coll,
+            data=[vectors[0], vectors[1], vectors[2]],
+            anns_field="embedding",
+            limit=row_count,
+            output_fields=[self.locator],
+            search_params={"metric_type": "L2", "params": {"ef": 128}},
+            timeout=30,
+        )
+        for batch in hits:
+            returned_rows = {self._physical_row(hit["entity"][self.locator], source, oracle)[1] for hit in batch}
+            assert returned_rows == expected_alive
+
+        # Unfiltered Query must return exactly the unexpired + NULL rows.
+        q_rows = client.query(
+            coll,
+            filter="",
+            output_fields=[self.pk, self.locator],
+            limit=row_count,
+            timeout=30,
+        )
+        assert {self._physical_row(r[self.locator], source, oracle)[1] for r in q_rows} == expected_alive
+
+    def _create_frozen_indexed_collection(self, client, coll, source, cfg):
+        schema = client.create_schema(external_source=source, external_spec=build_external_spec(cfg))
+        schema.add_field("oracle_id", DataType.INT64, external_field="oracle_id")
+        schema.add_field("embedding", DataType.FLOAT_VECTOR, dim=self.dim, nullable=True, external_field="embedding")
+        schema.add_field(
+            "caption",
+            DataType.VARCHAR,
+            max_length=128,
+            nullable=True,
+            enable_match=True,
+            enable_analyzer=True,
+            external_field="caption",
+        )
+        schema.add_field("expire_at", DataType.TIMESTAMPTZ, nullable=True, external_field="expire_at")
+        self.create_collection(client, coll, schema=schema, properties={self.mode: "true", "ttl_field": "expire_at"})
+        self.refresh_and_wait(client, coll)
+        self.add_vector_index(client, coll, index_type="HNSW", params={"M": 16, "efConstruction": 64})
+        self._add_scalar_index(client, coll, "oracle_id")
+        ttl_idx = client.prepare_index_params()
+        ttl_idx.add_index(field_name="expire_at", index_type="STL_SORT", index_name="expire_at_stl")
+        client.create_index(coll, ttl_idx)
+        self._freeze_collection(
+            client, coll, wait_indexes=("embedding", "oracle_id", "expire_at_stl"), retry_not_ready=True
+        )
+        self.load_collection(client, coll)
+
+    def _write_frozen_generation(self, minio_env, root, name, files, rows_per_file, wrong_dimension=False):
+        minio_client, cfg = minio_env
+        prefix = f"{root['key']}/{name}"
+        source = build_external_source(cfg, prefix)
+        oracle = {}
+        rng = np.random.default_rng(301)
+        future_us = (int(time.time()) + 7 * 86400) * 1_000_000
+        for i in range(files):
+            key = f"{prefix}/batch_{i}.parquet"
+            vectors = rng.normal(size=(rows_per_file, self.dim)).astype(np.float32).tolist()
+            if wrong_dimension:
+                # DataNode normalizes the sampled prefix (100 rows by default).
+                # Put the bad value in a later row group read by the ANN builder.
+                vectors[-1] = vectors[-1][: self.dim // 2]
+            ids = range(i * rows_per_file, (i + 1) * rows_per_file)
+            table = pa.table(
+                {
+                    "oracle_id": pa.array(ids, type=pa.int64()),
+                    "embedding": pa.array(vectors, type=pa.list_(pa.float32())),
+                    "caption": pa.array(["otter record"] * rows_per_file),
+                    "expire_at": pa.array(
+                        [future_us if row % 2 else None for row in ids], type=pa.timestamp("us", tz="UTC")
+                    ),
+                }
+            )
+            buf = io.BytesIO()
+            pq.write_table(table, buf, row_group_size=128)
+            upload_parquet(minio_client, cfg["bucket"], key, buf.getvalue())
+            oracle[key.encode()] = range(rows_per_file)
+        return {"key": prefix, "url": source}, oracle
+
+    def _assert_frozen_generation(self, client, coll, source, oracles):
+        # Independent RPCs may straddle a commit. Each response must describe one
+        # complete generation, including physical file keys and row offsets.
+        all_files = {key: rows for oracle in oracles for key, rows in oracle.items()}
+        generations = [{(key, row) for key, rows in oracle.items() for row in rows} for oracle in oracles]
+        sizes = [len(generation) for generation in generations]
+        assert int(client.get_collection_stats(coll)["row_count"]) in sizes
+        limit = max(sizes) + 1
+
+        def check(locations):
+            rows = [self._physical_row(location, source, all_files) for location in locations]
+            assert len(rows) == len(set(rows))
+            assert set(rows) in generations
+
+        for predicate in ("oracle_id >= 0", 'TEXT_MATCH(caption, "otter")'):
+            rows = client.query(coll, filter=predicate, output_fields=[self.locator], limit=limit, timeout=60)
+            check(row[self.locator] for row in rows)
+        hits = client.search(
+            coll,
+            data=[[0.0] * self.dim],
+            anns_field="embedding",
+            limit=limit,
+            search_params={"metric_type": "L2", "params": {"ef": max(1024, limit)}},
+            output_fields=[self.locator],
+            timeout=60,
+        )[0]
+        check(hit["entity"][self.locator] for hit in hits)
+
+    @pytest.mark.tags(CaseLabel.L1)
+    def test_frozen_refresh_failed_build_preserves_cold_load(self, minio_env, external_prefix):
+        _, cfg = minio_env
+        client = self._client()
+        coll = cf.gen_collection_name_by_testcase_name()
+        v1, old = self._write_frozen_generation(minio_env, external_prefix, "v1", 1, 60)
+        self._create_frozen_indexed_collection(client, coll, v1["url"], cfg)
+        self._assert_frozen_generation(client, coll, v1["url"], [old])
+        self._remove_source_and_cold_reload(client, coll, minio_env, v1, old)
+
+        bad, _ = self._write_frozen_generation(minio_env, external_prefix, "v2", 1, 4097, wrong_dimension=True)
+        _, progress = self.refresh_and_poll_terminal(client, coll, timeout=REFRESH_TIMEOUT, external_source=bad["url"])
+        assert progress.state == "RefreshFailed", progress
+        assert 90 <= progress.progress < 100, progress
+        assert "ann index" in progress.reason.lower(), progress.reason
+        assert self.describe_collection(client, coll)[0].get("external_source") == v1["url"]
+        client.release_collection(coll)
+        client.load_collection(coll)
+        self._assert_frozen_generation(client, coll, v1["url"], [old])
+
+        v3, new = self._write_frozen_generation(minio_env, external_prefix, "v3", 1, 90)
+        self.refresh_and_wait(client, coll, external_source=v3["url"])
+        assert self.describe_collection(client, coll)[0].get("external_source") == v3["url"]
+        self._remove_source_and_cold_reload(client, coll, minio_env, v3, new)
+        self._assert_frozen_generation(client, coll, v3["url"], [new])
+
+    @pytest.mark.tags(CaseLabel.L1)
+    def test_frozen_refresh_concurrent_cold_load_consistency(self, minio_env, external_prefix):
+        _, cfg = minio_env
+        client = self._client()
+        coll = cf.gen_collection_name_by_testcase_name()
+        v1, old = self._write_frozen_generation(minio_env, external_prefix, "v1", 1, 60)
+        self._create_frozen_indexed_collection(client, coll, v1["url"], cfg)
+        self._assert_frozen_generation(client, coll, v1["url"], [old])
+        v2, new = self._write_frozen_generation(minio_env, external_prefix, "v2", 4, 120)
+        job_id = self.refresh_external_collection(client, collection_name=coll, external_source=v2["url"])[0]
+        deadline = time.monotonic() + REFRESH_TIMEOUT
+        attempts = 0
+        observed_in_flight = []
+        while time.monotonic() < deadline:
+            progress = self.get_refresh_external_collection_progress(client, job_id=job_id)[0]
+            assert progress.state != "RefreshFailed", progress.reason
+            if progress.state == "RefreshCompleted":
+                break
+            client.release_collection(coll)
+            client.load_collection(coll)
+            stats_rows = int(client.get_collection_stats(coll)["row_count"])
+            self._assert_frozen_generation(client, coll, v2["url"], [old, new])
+            attempts += 1
+            observed_in_flight.append((progress.state, progress.progress, stats_rows))
+        else:
+            pytest.fail(f"refresh job {job_id} did not complete within {REFRESH_TIMEOUT}s")
+        log.info(f"concurrent cold-load summary: attempts={attempts}, observed={observed_in_flight}")
+        assert attempts > 0, "refresh finished before any concurrent cold load ran"
+        self._remove_source_and_cold_reload(client, coll, minio_env, v2, new)
+        self._assert_frozen_generation(client, coll, v2["url"], [new])
+
+    @pytest.mark.tags(CaseLabel.L1)
+    def test_frozen_incremental_refresh_and_source_removal(self, minio_env, external_prefix):
+        minio_client, cfg = minio_env
+        client = self._client()
+        coll = cf.gen_collection_name_by_testcase_name()
+        source = external_prefix["url"]
+        rng = np.random.default_rng(77103)
+        now_us = int(time.time() * 1_000_000)
+        past_us = now_us - 3600 * 1_000_000
+        future_us = now_us + 24 * 3600 * 1_000_000
+
+        def write_batch(prefix_key, filename, start_id, count, token_a, token_b, include_expired=True):
+            key = f"{prefix_key}/{filename}"
+            ids = list(range(start_id, start_id + count))
+            vectors = rng.normal(size=(count, self.dim)).astype(np.float32).tolist()
+            captions = []
+            expire_vals = []
+            for offset, oid in enumerate(ids):
+                if offset % 6 == 0:
+                    captions.append(None)
+                elif offset % 2 == 1:
+                    captions.append(f"{token_a} record {oid}")
+                else:
+                    captions.append(f"{token_b} record {oid}")
+                if include_expired and offset % 3 == 0:
+                    expire_vals.append(past_us)
+                elif offset % 3 == 1:
+                    expire_vals.append(None)
+                else:
+                    expire_vals.append(future_us)
+            buf = io.BytesIO()
+            pq.write_table(
+                pa.table(
+                    {
+                        "oracle_id": pa.array(ids, type=pa.int64()),
+                        "embedding": pa.array(vectors, type=pa.list_(pa.float32())),
+                        "caption": pa.array(captions, type=pa.string()),
+                        "expire_at": pa.array(expire_vals, type=pa.timestamp("us", tz="UTC")),
+                    }
+                ),
+                buf,
+            )
+            upload_parquet(minio_client, cfg["bucket"], key, buf.getvalue())
+            rows = [
+                {"oracle_id": oid, "embedding": vec, "caption": cap, "expire_at": exp}
+                for oid, vec, cap, exp in zip(ids, vectors, captions, expire_vals)
+            ]
+            return key.encode(), rows
+
+        # Phase 1: initial build and Freeze on batch_a.parquet.
+        key_a, rows_a = write_batch(external_prefix["key"], "batch_a.parquet", 0, 60, "fox", "dog")
+        oracle = {key_a: rows_a}
+
+        self._create_frozen_indexed_collection(client, coll, source, cfg)
+
+        segs_before = client.list_loaded_segments(coll)
+        seg_ids_before = {s.segment_id for s in segs_before}
+        assert len(seg_ids_before) >= 1
+        assert sum(s.num_rows for s in segs_before) == len(rows_a)
+
+        # Phase 2: frozen incremental refresh — keep batch_a.parquet and add batch_b.parquet.
+        # Refresh must keep existing segment IDs unchanged and wait for ANN + scalar +
+        # TTL STL_SORT + TextIndexJob on the new segment before reporting RefreshCompleted.
+        key_b, rows_b = write_batch(external_prefix["key"], "batch_b.parquet", 60, 60, "lynx", "wolf")
+        oracle[key_b] = rows_b
+        self.refresh_and_wait(client, coll)
+
+        # Delete ALL Parquet objects immediately after RefreshCompleted and cold-reload to prove
+        # every required artifact for both kept and new segments is already persisted.
+        self._remove_source_and_cold_reload(client, coll, minio_env, external_prefix, oracle)
+
+        segs_after = client.list_loaded_segments(coll)
+        seg_ids_after = {s.segment_id for s in segs_after}
+        assert seg_ids_before.issubset(seg_ids_after), (seg_ids_before, seg_ids_after)
+        assert len(seg_ids_after) > len(seg_ids_before), (seg_ids_before, seg_ids_after)
+        assert sum(s.num_rows for s in segs_after) == len(rows_a) + len(rows_b)
+
+        expected_alive = {
+            (k, idx)
+            for k, rows in oracle.items()
+            for idx, r in enumerate(rows)
+            if r["expire_at"] is None or r["expire_at"] > now_us
+        }
+        assert len(expected_alive) == 80
+
+        hits = client.search(
+            coll,
+            data=[rows_a[1]["embedding"], rows_b[1]["embedding"]],
+            anns_field="embedding",
+            limit=len(rows_a) + len(rows_b),
+            output_fields=[self.locator],
+            search_params={"metric_type": "L2", "params": {"ef": 128}},
+            timeout=30,
+        )
+        for batch in hits:
+            returned = {self._physical_row(hit["entity"][self.locator], source, oracle) for hit in batch}
+            assert returned == expected_alive
+
+        expected_fox = {
+            (key_a, idx)
+            for idx, r in enumerate(rows_a)
+            if r["caption"] is not None
+            and "fox" in r["caption"]
+            and (r["expire_at"] is None or r["expire_at"] > now_us)
+        }
+        expected_lynx = {
+            (key_b, idx)
+            for idx, r in enumerate(rows_b)
+            if r["caption"] is not None
+            and "lynx" in r["caption"]
+            and (r["expire_at"] is None or r["expire_at"] > now_us)
+        }
+        fox_rows = client.query(
+            coll,
+            filter='TEXT_MATCH(caption, "fox")',
+            output_fields=[self.pk, self.locator],
+            limit=len(rows_a) + len(rows_b),
+            timeout=30,
+        )
+        lynx_rows = client.query(
+            coll,
+            filter='TEXT_MATCH(caption, "lynx")',
+            output_fields=[self.pk, self.locator],
+            limit=len(rows_a) + len(rows_b),
+            timeout=30,
+        )
+        assert {self._physical_row(r[self.locator], source, oracle) for r in fox_rows} == expected_fox
+        assert {self._physical_row(r[self.locator], source, oracle) for r in lynx_rows} == expected_lynx
+        self._bind_physical_row(client, coll, source, oracle, key_b, 1)
+
+        # Phase 3: frozen refresh switching external_source to a new Parquet directory.
+        v2_prefix = {
+            "key": f"{external_prefix['key']}/v2",
+            "url": build_external_source(cfg, f"{external_prefix['key']}/v2"),
+        }
+        key_c, rows_c = write_batch(
+            v2_prefix["key"], "batch_c.parquet", 200, 30, "otter", "seal", include_expired=False
+        )
+        oracle_v2 = {key_c: rows_c}
+        self.refresh_and_wait(client, coll, external_source=v2_prefix["url"], external_spec=build_external_spec(cfg))
+        self._remove_source_and_cold_reload(client, coll, minio_env, v2_prefix, oracle_v2)
+
+        segs_v2 = client.list_loaded_segments(coll)
+        seg_ids_v2 = {s.segment_id for s in segs_v2}
+        assert seg_ids_v2.isdisjoint(seg_ids_after), (seg_ids_after, seg_ids_v2)
+        assert sum(s.num_rows for s in segs_v2) == len(rows_c)
+
+        desc = client.describe_collection(coll)
+        assert desc["properties"][self.frozen] == "true"
+        assert desc.get("external_source") == v2_prefix["url"]
+
+        expected_otter = {
+            (key_c, idx) for idx, r in enumerate(rows_c) if r["caption"] is not None and "otter" in r["caption"]
+        }
+        otter_rows = client.query(
+            coll,
+            filter='TEXT_MATCH(caption, "otter")',
+            output_fields=[self.pk, self.locator],
+            limit=len(rows_c),
+            timeout=30,
+        )
+        assert {self._physical_row(r[self.locator], v2_prefix["url"], oracle_v2) for r in otter_rows} == expected_otter
+        assert (
+            client.query(
+                coll, filter='TEXT_MATCH(caption, "lynx")', output_fields=[self.pk, self.locator], limit=10, timeout=30
+            )
+            == []
+        )
+        with pytest.raises(MilvusException, match=r"(?i)read-only|frozen"):
+            client.rename_collection(coll, f"{coll}_renamed")

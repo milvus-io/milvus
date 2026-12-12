@@ -22,6 +22,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // ApplyCollectionMmapSetting applies collection and struct mmap defaults in place,
@@ -32,7 +33,7 @@ func ApplyCollectionMmapSetting(schema *schemapb.CollectionSchema,
 	// field mmap enabled if collection-level mmap enabled or the field mmap enabled
 	collectionMmapEnabled, exist := common.IsMmapDataEnabled(collectionProperties...)
 	for _, field := range schema.GetFields() {
-		if exist &&
+		if exist && !typeutil.IsSourceLocationField(schema, field) &&
 			// field-level mmap setting has higher priority than collection-level mmap setting, skip if field-level mmap enabled
 			!common.FieldHasMmapKey(schema, field.GetFieldID()) {
 			field.TypeParams = append(field.TypeParams, &commonpb.KeyValuePair{

@@ -736,6 +736,13 @@ class SegmentExpr : public Expr {
                          : segment_->GetStructElementOffsets(field_id);
     }
 
+    void
+    ThrowIfNoRawDataMissingColumn(FieldId field_id) const {
+        if (segment_->type() == SegmentType::Sealed) {
+            segcore::ThrowIfNoRawDataExternalField(*segment_, field_id);
+        }
+    }
+
     ExprExecPath
     GetExecPath(bool on_prefetch_thread = false) const {
         EnsureExecPathDetermined(on_prefetch_thread);
@@ -847,13 +854,25 @@ class SegmentExpr : public Expr {
                          : segment_->GetDataScanResources(field_id_);
     }
 
+    std::pair<std::shared_ptr<ColumnInterface>, FieldSkipMetricsView>
+    RequireDataScanResources(const char* context) const {
+        return segcore::RequireDataScanResources(
+            *segment_, snapshot_, field_id_, context);
+    }
+
+    std::shared_ptr<ColumnInterface>
+    RequireDataColumn(const char* context) const {
+        return RequireDataScanResources(context).first;
+    }
+
     void
     EnsureDataTakeResources(const SkipPredicate& skip_func) {
         if (data_take_resources_initialized_) {
             return;
         }
+        auto resources =
+            RequireDataScanResources("has no data column for Take");
         data_take_resources_initialized_ = true;
-        auto resources = CaptureDataScanResources();
         data_take_column_ = std::move(resources.first);
         data_take_filter_ =
             BindColumnFilter(skip_func,
@@ -895,11 +914,8 @@ class SegmentExpr : public Expr {
                        "data scan contract changed after backend selection");
             return data_scan_cursor_.get();
         } else {
-            auto resources = CaptureDataScanResources();
+            auto resources = RequireDataScanResources("has no column for Scan");
             data_scan_column_ = std::move(resources.first);
-            if (data_scan_column_ == nullptr) {
-                return nullptr;
-            }
             data_scan_target_type_ = target_type;
             data_scan_filter_ = BindColumnFilter(
                 skip_func,
@@ -1341,6 +1357,9 @@ class SegmentExpr : public Expr {
                                     const ValTypes&... values) {
         AssertInfo(num_index_chunk_ == 1, "scalar index chunk num must be 1");
         const auto* value_reader = ValueReader<T>();
+        if (value_reader == nullptr) {
+            ThrowIfNoRawDataMissingColumn(field_id_);
+        }
         AssertInfo(value_reader != nullptr,
                    "selected index does not expose typed value lookup");
         auto batch_size = input->size();
@@ -1502,9 +1521,6 @@ class SegmentExpr : public Expr {
             return input->size();
         }
         EnsureDataTakeResources(skip_func);
-        AssertInfo(data_take_column_ != nullptr,
-                   "field {} has no data column for Take",
-                   field_id_.get());
         const auto nullable = data_take_column_->IsNullable();
         const auto input_view = ColumnInterface::OffsetView::From(
             input->data(), static_cast<int64_t>(input->size()));
@@ -2094,9 +2110,9 @@ class SegmentExpr : public Expr {
             run_lengths.push_back(run.length);
             i += run.length;
         }
-        auto resources = CaptureDataScanResources();
+        auto resources =
+            RequireDataScanResources("ARRAY element read requires a column");
         const auto& column = resources.first;
-        AssertInfo(column != nullptr, "ARRAY element read requires a column");
         // Referenced rows have logical elements, so a skipped run needs
         // no row validity. Nullable elements still gate skip eligibility.
         auto filter = BindColumnFilter(use_skip ? skip_func : SkipPredicate{},
@@ -2357,13 +2373,10 @@ class SegmentExpr : public Expr {
         if (size == 0) {
             return 0;
         }
-        const auto resources = CaptureDataScanResources();
-        AssertInfo(resources.first != nullptr,
-                   "field {} has no column for range scan",
-                   field_id_.get());
+        const auto column = RequireDataColumn("has no column for range scan");
         // This post-filter has its own bounded cursor; it must not advance
         // the leaf's main cursor or prefetch data outside the requested range.
-        auto cursor = resources.first->Scan(
+        auto cursor = column->Scan(
             op_ctx_, ScanOptions::ForData(segment_offset, TargetTypeOf<T>()));
         AssertInfo(cursor != nullptr,
                    "field {} does not support range scan",
@@ -2424,11 +2437,7 @@ class SegmentExpr : public Expr {
         }
 
         int64_t processed_size = 0;
-        const auto resources = CaptureDataScanResources();
-        const auto& column = resources.first;
-        AssertInfo(column != nullptr,
-                   "field {} has no column for row validity",
-                   field_id_.get());
+        const auto column = RequireDataColumn("has no column for row validity");
         if (!column->IsNullable()) {
             return valid_result;
         }
@@ -2575,11 +2584,8 @@ class SegmentExpr : public Expr {
             if (batch_size == 0) {
                 return;
             }
-            const auto resources = CaptureDataScanResources();
-            const auto& column = resources.first;
-            AssertInfo(column != nullptr,
-                       "field {} has no column for offset validity",
-                       field_id_.get());
+            const auto column =
+                RequireDataColumn("has no column for offset validity");
             if (!column->IsNullable()) {
                 return;
             }
@@ -3211,6 +3217,37 @@ class SegmentExpr : public Expr {
         return exec_path_ == ExprExecPath::ScalarIndex;
     }
 
+    bool
+    SupportOffsetInput() override {
+        if (segment_->type() == SegmentType::Sealed &&
+            !has_field_data_at_init_) {
+            if (segcore::IsNoRawDataExternalField(*segment_, field_id_)) {
+                try {
+                    EnsureExecPathDetermined();
+                } catch (...) {
+                    return false;
+                }
+                if (exec_path_ == ExprExecPath::ScalarIndex) {
+                    if (field_type_ == DataType::JSON ||
+                        field_type_ == DataType::ARRAY) {
+                        return false;
+                    }
+                    return selected_reader_ != nullptr &&
+                           selected_reader_->Caps().value_lookup;
+                }
+                if (exec_path_ == ExprExecPath::JsonStats) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    virtual bool
+    UsesRawDataForNoRawDataCheck() const {
+        return exec_path_ == ExprExecPath::RawData;
+    }
+
     void
     EnsureExecPathDetermined(bool on_prefetch_thread = false) const {
         if (!exec_path_ready_.load(std::memory_order_acquire)) {
@@ -3228,6 +3265,10 @@ class SegmentExpr : public Expr {
                     auto self = const_cast<SegmentExpr*>(this);
                     self->DetermineExecPath();
                     self->FallbackToJsonStatsIfEligible();
+                    if (!self->has_field_data_at_init_ &&
+                        self->UsesRawDataForNoRawDataCheck()) {
+                        self->ThrowIfNoRawDataMissingColumn(self->field_id_);
+                    }
                     self->RecordExecPath();
                 } catch (...) {
                     determine_exec_path_error_ = std::current_exception();
@@ -3743,6 +3784,9 @@ class SegmentExpr : public Expr {
                                          const ValTypes&... values) {
         AssertInfo(num_index_chunk_ == 1, "scalar index chunk num must be 1");
         const auto* value_reader = ValueReader<T>();
+        if (value_reader == nullptr) {
+            ThrowIfNoRawDataMissingColumn(field_id_);
+        }
         AssertInfo(value_reader != nullptr,
                    "selected index does not expose typed value lookup");
         const bool has_candidate_mask = !candidate_mask.empty();

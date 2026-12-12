@@ -234,12 +234,15 @@ func (it *indexBuildTask) updateStateWithMeta(ctx context.Context, state indexpb
 	return nil
 }
 
-func (it *indexBuildTask) UpdateTaskVersion(nodeID int64) error {
-	if err := it.indexMeta.UpdateVersion(it.BuildID, nodeID); err != nil {
+func (it *indexBuildTask) updateTaskVersion(nodeID int64, indexType string) error {
+	if err := it.indexMeta.updateVersion(it.BuildID, nodeID, indexType); err != nil {
 		return err
 	}
 	it.IndexVersion++
 	it.NodeID = nodeID
+	if indexType != "" {
+		it.IndexType = indexType
+	}
 	return nil
 }
 
@@ -248,6 +251,21 @@ func (it *indexBuildTask) SetJobInfo(result *workerpb.IndexTaskInfo) error {
 		// Ignore late results. The dispatch/poll guard cancels the worker and
 		// durably removes the existing task before removing it from scheduling.
 		return nil
+	}
+	if result.GetState() == commonpb.IndexState_Finished && !hasEffectiveNoRawDataANNArtifact(result.GetIndexFileKeys()) {
+		required, err := it.requiresIndexArtifact(it.meta.Ctx)
+		if err != nil {
+			return err
+		}
+		if required {
+			result = proto.CloneOf(result)
+			result.State = commonpb.IndexState_Failed
+			reason := "no effective vector index artifacts returned for no-raw-data ANN build (empty or all-null vector domain)"
+			if result.GetFailReason() != "" {
+				reason += ": " + result.GetFailReason()
+			}
+			result.FailReason = reason
+		}
 	}
 	published, err := it.publishIndexToManifest(result)
 	if err != nil {
@@ -258,6 +276,84 @@ func (it *indexBuildTask) SetJobInfo(result *workerpb.IndexTaskInfo) error {
 	}
 	it.SetState(indexpb.JobState(result.GetState()), result.GetFailReason())
 	return nil
+}
+
+// hasEffectiveNoRawDataANNArtifact mirrors C++ VectorMemLoader/VectorDiskLoader
+// entry classification: an all-null or empty-list vector build emits only
+// validity/offset sidecars and SLICE_META with no Knowhere engine payload.
+func hasEffectiveNoRawDataANNArtifact(keys []string) bool {
+	for _, key := range keys {
+		name := path.Base(strings.ReplaceAll(key, "\\", "/"))
+		if name == "" || name == "." || name == "/" || isVectorIndexSidecarOrMetaKey(name) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func isVectorIndexSidecarOrMetaKey(name string) bool {
+	if name == "SLICE_META" ||
+		name == "valid_data" ||
+		name == "valid_data_count" ||
+		name == "empty_emb_list_offsets" {
+		return true
+	}
+	for _, prefix := range []string{"valid_data_", "valid_data_count_", "empty_emb_list_offsets_"} {
+		if strings.HasPrefix(name, prefix) && isAllASCIIUint(name[len(prefix):]) {
+			return true
+		}
+	}
+	return false
+}
+
+func isAllASCIIUint(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// A worker may successfully return an empty artifact set (native SkippedEmpty).
+// Resolve the creation policy for live tasks, including recovered builds.
+func (it *indexBuildTask) requiresIndexArtifact(ctx context.Context) (bool, error) {
+	segIndex, ok := it.indexMeta.GetIndexJob(it.BuildID)
+	if !ok {
+		return false, nil
+	}
+	if _, dropped := it.droppedTargetReason(it.meta.GetSegment(ctx, segIndex.SegmentID), segIndex); dropped {
+		return false, nil
+	}
+	collection := it.meta.GetCollection(segIndex.CollectionID)
+	if collection == nil || collection.Schema == nil {
+		var err error
+		collection, err = it.handler.GetCollection(ctx, segIndex.CollectionID)
+		if err != nil {
+			return false, merr.Wrap(err, "resolve collection for empty index build result")
+		}
+		if collection == nil || collection.Schema == nil {
+			return false, merr.WrapErrServiceUnavailableMsg("collection schema unavailable for empty index build result")
+		}
+	}
+	if !collection.IsCreated() || !typeutil.IsExternalCollectionNoRawDataMode(collection.Schema) {
+		return false, nil
+	}
+	fieldID := it.indexMeta.GetFieldIDByIndexID(segIndex.CollectionID, segIndex.IndexID)
+	field := typeutil.GetFieldByID(collection.Schema, fieldID)
+	if field == nil {
+		return false, merr.WrapErrFieldNotFound(fieldID)
+	}
+	indexType := segIndex.IndexType
+	if indexType == "" {
+		indexType = meta.GetIndexType(it.indexMeta.GetIndexParams(segIndex.CollectionID, segIndex.IndexID))
+	}
+	return indexparamcheck.RequiresNoRawDataANNIndex(collection.Schema, field) &&
+		indexparamcheck.IsNoRawDataANNIndexType(indexType), nil
 }
 
 func (it *indexBuildTask) finishUnpublishedTask(ctx context.Context, result *workerpb.IndexTaskInfo) error {
@@ -392,13 +488,30 @@ type indexBuildPreparation struct {
 	segIndex    *model.SegmentIndex
 	indexParams []*commonpb.KeyValuePair
 	indexType   string
+	requireANN  bool
+}
+
+// requiresNoRawDataWorkerBuild reports whether a physical index task on a
+// no-raw-data collection must bypass the small-segment no-build shortcut and
+// run on a worker. Supported ANN vector builds always require a worker (even
+// when effectiveRows is zero, so all-null domains fail authoritatively);
+// user-created scalar indexes require a worker for every non-empty segment
+// because QueryNode never loads raw external columns to fall back on.
+func requiresNoRawDataWorkerBuild(schema *schemapb.CollectionSchema, field *schemapb.FieldSchema, indexType string, numRows int64) bool {
+	if !typeutil.IsExternalCollectionNoRawDataMode(schema) || field == nil {
+		return false
+	}
+	if typeutil.IsVectorType(field.GetDataType()) {
+		return indexparamcheck.IsNoRawDataANNIndexType(indexType)
+	}
+	return !isNoTrainIndex(indexType) && numRows > 0
 }
 
 // CanCompleteOnCoordinator uses cached metadata only. Schema lookup, request
 // preparation and persistence stay off the scheduling goroutine.
 func (it *indexBuildTask) CanCompleteOnCoordinator() bool {
 	segIndex, exists := it.indexMeta.GetIndexJob(it.BuildID)
-	if !exists {
+	if !exists || segIndex == nil {
 		return true
 	}
 	segment := it.meta.GetSegment(context.TODO(), segIndex.SegmentID)
@@ -416,13 +529,16 @@ func (it *indexBuildTask) CanCompleteOnCoordinator() bool {
 		return true
 	}
 	collection := it.meta.GetCollection(segIndex.CollectionID)
-	if collection == nil {
+	if collection == nil || collection.Schema == nil {
 		return false
 	}
 	fieldID := it.indexMeta.GetFieldIDByIndexID(segIndex.CollectionID, segIndex.IndexID)
 	for _, field := range typeutil.GetAllFieldSchemas(collection.Schema) {
 		if field.GetFieldID() != fieldID {
 			continue
+		}
+		if requiresNoRawDataWorkerBuild(collection.Schema, field, indexType, segIndex.NumRows) {
+			return false
 		}
 		// Array indexes use element counts; leave their preparation to dispatch.
 		if typeutil.IsVectorArrayType(field.GetDataType()) {
@@ -496,19 +612,31 @@ func (it *indexBuildTask) prepareForWorker(ctx context.Context) *indexBuildPrepa
 	// Handle special cases for certain index types or small segments
 	indexParams := it.indexMeta.GetIndexParams(segIndex.CollectionID, segIndex.IndexID)
 	indexType := meta.GetIndexType(indexParams)
+	prepared := &indexBuildPreparation{segment: segment, segIndex: segIndex, indexParams: indexParams, indexType: indexType}
 	effectiveRows := segIndex.NumRows
 	estimatedVectorArrayVectors := int64(0)
 	isVectorArrayIndex := false
 	isEmbeddingListIndex := false
 	skipVectorArrayThreshold := false
-	if fieldID := it.indexMeta.GetFieldIDByIndexID(segIndex.CollectionID, segIndex.IndexID); fieldID > 0 && !isNoTrainIndex(indexType) {
+	fieldID := it.indexMeta.GetFieldIDByIndexID(segIndex.CollectionID, segIndex.IndexID)
+	noTrain := isNoTrainIndex(indexType)
+	resolveField := fieldID > 0 && !noTrain
+	if resolveField {
 		collectionInfo, err := it.handler.GetCollection(ctx, segIndex.CollectionID)
-		if err != nil {
+		if err != nil || collectionInfo == nil || collectionInfo.Schema == nil {
 			log.Warn(ctx, "failed to get collection for index preparation, will retry", mlog.Err(err))
 			return nil
 		}
+		foundField := false
 		for _, f := range typeutil.GetAllFieldSchemas(collectionInfo.Schema) {
 			if f.FieldID == fieldID {
+				foundField = true
+				if indexparamcheck.RequiresNoRawDataANNIndex(collectionInfo.Schema, f) {
+					prepared.requireANN = true
+				}
+				if requiresNoRawDataWorkerBuild(collectionInfo.Schema, f, indexType, segIndex.NumRows) {
+					return prepared
+				}
 				effectiveRows = effectiveIndexRows(segment, segIndex.NumRows, f, collectionInfo.Schema)
 				isVectorArrayIndex = typeutil.IsVectorArrayType(f.GetDataType())
 				isEmbeddingListIndex = isVectorArrayIndex && isEmbeddingListMetric(indexParams)
@@ -559,6 +687,10 @@ func (it *indexBuildTask) prepareForWorker(ctx context.Context) *indexBuildPrepa
 				break
 			}
 		}
+		if !foundField && typeutil.IsExternalCollectionNoRawDataMode(collectionInfo.Schema) {
+			log.Warn(ctx, "failed to resolve indexed field for no-raw-data task, will retry", mlog.FieldFieldID(fieldID))
+			return nil
+		}
 	}
 	minRowsToBuildIndex := Params.DataCoordCfg.MinSegmentNumRowsToEnableIndex.GetAsInt64()
 	rowCountBelowThreshold := effectiveRows < minRowsToBuildIndex
@@ -572,7 +704,7 @@ func (it *indexBuildTask) prepareForWorker(ctx context.Context) *indexBuildPrepa
 		indexDataBelowThreshold = vectorArrayVectorCountBelowThreshold ||
 			(isEmbeddingListIndex && rowCountBelowThreshold)
 	}
-	if isNoTrainIndex(indexType) || indexDataBelowThreshold {
+	if noTrain || indexDataBelowThreshold {
 		log.Info(ctx, "segment does not need index really, marking as finished",
 			mlog.Int64("numRows", segIndex.NumRows),
 			mlog.Int64("effectiveRows", effectiveRows),
@@ -595,7 +727,7 @@ func (it *indexBuildTask) prepareForWorker(ctx context.Context) *indexBuildPrepa
 		return nil
 	}
 
-	return &indexBuildPreparation{segment: segment, segIndex: segIndex, indexParams: indexParams, indexType: indexType}
+	return prepared
 }
 
 func (it *indexBuildTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resource taskcommon.Resource) {
@@ -619,8 +751,12 @@ func (it *indexBuildTask) CreateTaskOnWorker(nodeID int64, cluster session.Clust
 		return
 	}
 
-	// Update task version
-	if err := it.UpdateTaskVersion(nodeID); err != nil {
+	// Persist the dispatched type with the corresponding attempt version.
+	actualIndexType := ""
+	if prepared.requireANN {
+		actualIndexType = common.GetIndexType(req.GetIndexParams())
+	}
+	if err := it.updateTaskVersion(nodeID, actualIndexType); err != nil {
 		log.Warn(ctx, "failed to update task version", mlog.Err(err))
 		return
 	}
@@ -830,15 +966,7 @@ func (it *indexBuildTask) prepareJobRequest(ctx context.Context, segment *meta.S
 		var err error
 		params, err = updateBuildIndexParams(meta.GetIndexType(params), params)
 		if err != nil {
-			return nil, merr.WrapErrServiceInternalErr(err, "failed to update index build params")
-		}
-	}
-
-	if isDiskANNIndex(meta.GetIndexType(params)) {
-		var err error
-		params, err = indexparams.UpdateDiskIndexBuildParams(Params, params)
-		if err != nil {
-			return nil, merr.WrapErrServiceInternalErr(err, "failed to append index build params")
+			return nil, merr.Wrap(err, "failed to update index build params")
 		}
 	}
 
@@ -847,20 +975,32 @@ func (it *indexBuildTask) prepareJobRequest(ctx context.Context, segment *meta.S
 	if err != nil {
 		return nil, merr.Wrap(err, "failed to get collection info")
 	}
-
-	schema := collectionInfo.Schema
-	var field *schemapb.FieldSchema
-
-	allFields := typeutil.GetAllFieldSchemas(schema)
-	for _, f := range allFields {
-		if f.FieldID == fieldID {
-			field = f
-			break
-		}
+	if collectionInfo == nil || collectionInfo.Schema == nil {
+		return nil, merr.WrapErrServiceUnavailableMsg("collection schema unavailable for index build")
 	}
 
+	schema := collectionInfo.Schema
+	field := typeutil.GetFieldByID(schema, fieldID)
 	if field == nil {
 		return nil, merr.WrapErrFieldNotFound(fieldID)
+	}
+	effectiveIndexType := meta.GetIndexType(params)
+	if indexparamcheck.RequiresNoRawDataANNIndex(schema, field) {
+		// Native builders apply IndexParams with last-wins semantics and
+		// TypeParams last. Deduplicate index_type so DataNode builds the exact
+		// type that dispatch persists.
+		params = append(DeleteParams(params, []string{common.IndexTypeKey}), &commonpb.KeyValuePair{
+			Key:   common.IndexTypeKey,
+			Value: effectiveIndexType,
+		})
+		typeParams = DeleteParams(typeParams, []string{common.IndexTypeKey})
+		indexType = effectiveIndexType
+	}
+	if isDiskANNIndex(effectiveIndexType) {
+		params, err = indexparams.UpdateDiskIndexBuildParams(Params, params)
+		if err != nil {
+			return nil, merr.Wrap(err, "failed to append index build params")
+		}
 	}
 	buildField := fieldSchemaForIndexBuild(schema, field)
 
@@ -904,6 +1044,11 @@ func (it *indexBuildTask) prepareJobRequest(ctx context.Context, segment *meta.S
 	currentVecIndexVersion := it.indexEngineVersionManager.ResolveVecIndexVersion()
 	currentScalarIndexVersion := it.indexEngineVersionManager.ResolveScalarIndexVersion()
 
+	externalSource, externalSpec, ok := it.meta.ResolveExternalSourceForBuild(segment, schema)
+	if !ok {
+		return nil, merr.WrapErrServiceNotReadyMsg("frozen refresh external source not ready for segment %d", segment.GetID())
+	}
+
 	// Legacy layouts are assembled by C++; segment-rooted builds below carry
 	// the complete prefix derived from the owning manifest, including legacy bases.
 	// external_source is passed raw (AWS-form or Milvus-form). C++ indexbuilder
@@ -936,8 +1081,8 @@ func (it *indexBuildTask) prepareJobRequest(ctx context.Context, segment *meta.S
 		LackBinlogRows:            segIndex.NumRows - totalRows,
 		InsertLogs:                segment.GetBinlogs(),
 		Manifest:                  segment.GetManifestPath(),
-		ExternalSource:            schema.GetExternalSource(),
-		ExternalSpec:              schema.GetExternalSpec(),
+		ExternalSource:            externalSource,
+		ExternalSpec:              externalSpec,
 	}
 
 	if err := meta.WrapPluginContext(segment.GetCollectionID(), schema.GetProperties(), req); err != nil {

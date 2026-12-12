@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -1713,7 +1714,8 @@ func (h *HandlersV2) query(ctx context.Context, c *gin.Context, anyReq any, dbNa
 		req.QueryParams = append(req.QueryParams, &commonpb.KeyValuePair{Key: proxy.GroupByFieldsKey, Value: strings.Join(httpReq.GroupByFields, ",")})
 	}
 	resp, err := h.wrapperProxyWithLimit(ctx, c, req, h.checkAuth, false, "/milvus.proto.milvus.MilvusService/Query", true, h.proxy, func(reqCtx context.Context, req any) (interface{}, error) {
-		return h.proxy.Query(reqCtx, req.(*milvuspb.QueryRequest))
+		queryReq := req.(*milvuspb.QueryRequest)
+		return h.proxy.Query(withRESTDefaultOutputFields(reqCtx, c, queryReq.GetOutputFields()), queryReq)
 	})
 	if err == nil {
 		queryResp := resp.(*milvuspb.QueryResults)
@@ -1790,7 +1792,8 @@ func (h *HandlersV2) get(ctx context.Context, c *gin.Context, anyReq any, dbName
 	}
 	c.Set(ContextRequest, req)
 	resp, err := h.wrapperProxyWithLimit(ctx, c, req, h.checkAuth, false, "/milvus.proto.milvus.MilvusService/Query", true, h.proxy, func(reqCtx context.Context, req any) (interface{}, error) {
-		return h.proxy.Query(reqCtx, req.(*milvuspb.QueryRequest))
+		queryReq := req.(*milvuspb.QueryRequest)
+		return h.proxy.Query(withRESTDefaultOutputFields(reqCtx, c, queryReq.GetOutputFields()), queryReq)
 	})
 	if err == nil {
 		queryResp := resp.(*milvuspb.QueryResults)
@@ -3272,6 +3275,24 @@ func (h *HandlersV2) createCollection(ctx context.Context, c *gin.Context, anyRe
 			})
 		}
 	}
+	forwardNoRawDataModeProperties := func(source map[string]any) {
+		var matchedKeys []string
+		for k := range source {
+			if strings.EqualFold(k, common.ExternalCollectionNoRawDataModeKey) ||
+				strings.EqualFold(k, common.ExternalCollectionNoRawDataFrozenKey) {
+				matchedKeys = append(matchedKeys, k)
+			}
+		}
+		slices.Sort(matchedKeys)
+		for _, k := range matchedKeys {
+			req.Properties = append(req.Properties, &commonpb.KeyValuePair{
+				Key:   k,
+				Value: fmt.Sprintf("%v", source[k]),
+			})
+		}
+	}
+	forwardNoRawDataModeProperties(httpReq.Properties)
+	forwardNoRawDataModeProperties(httpReq.Params)
 
 	resp, err := h.wrapperProxyWithLimit(ctx, c, req, h.checkAuth, false, "/milvus.proto.milvus.MilvusService/CreateCollection", true, h.proxy, func(reqCtx context.Context, req any) (interface{}, error) {
 		return h.proxy.CreateCollection(reqCtx, req.(*milvuspb.CreateCollectionRequest))
@@ -3338,21 +3359,25 @@ func (h *HandlersV2) createCollection(ctx context.Context, c *gin.Context, anyRe
 			}
 		}
 	}
-	loadReq := &milvuspb.LoadCollectionRequest{
-		DbName:         dbName,
-		CollectionName: httpReq.CollectionName,
-	}
-	statusResponse, err := h.wrapperProxyWithLimit(ctx, c, loadReq, h.checkAuth, false, "/milvus.proto.milvus.MilvusService/LoadCollection", false, h.proxy, func(reqCtx context.Context, req any) (interface{}, error) {
-		return h.proxy.LoadCollection(ctx, req.(*milvuspb.LoadCollectionRequest))
-	})
-	if err == nil {
-		response := wrapperReturnDefault()
-		if len(indexHints) > 0 {
-			response[HTTPReturnMessage] = strings.Join(indexHints, "; ")
+	// No-raw-data collections can be loaded only after refresh and freeze.
+	var loadResponse interface{}
+	if mode, _ := common.GetExternalCollectionNoRawDataMode(req.GetProperties()); mode != "true" {
+		loadReq := &milvuspb.LoadCollectionRequest{
+			DbName: dbName, CollectionName: httpReq.CollectionName,
 		}
-		HTTPReturn(c, http.StatusOK, response)
+		loadResponse, err = h.wrapperProxyWithLimit(ctx, c, loadReq, h.checkAuth, false, "/milvus.proto.milvus.MilvusService/LoadCollection", false, h.proxy, func(reqCtx context.Context, req any) (interface{}, error) {
+			return h.proxy.LoadCollection(ctx, req.(*milvuspb.LoadCollectionRequest))
+		})
+		if err != nil {
+			return loadResponse, err
+		}
 	}
-	return statusResponse, err
+	response := wrapperReturnDefault()
+	if len(indexHints) > 0 {
+		response[HTTPReturnMessage] = strings.Join(indexHints, "; ")
+	}
+	HTTPReturn(c, http.StatusOK, response)
+	return loadResponse, nil
 }
 
 func (h *HandlersV2) createDatabase(ctx context.Context, c *gin.Context, anyReq any, dbName string) (interface{}, error) {

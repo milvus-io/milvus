@@ -170,6 +170,12 @@ PhyTimestamptzArithCompareExpr::DetermineExecPath() {
         return;
     }
 
+    if (segment_->type() == SegmentType::Sealed &&
+        segcore::IsNoRawDataExternalField(*segment_, field_id_)) {
+        exec_path_ = ExprExecPath::RawData;
+        return;
+    }
+
     ThrowInfo(UnexpectedError,
               "TIMESTAMPTZ arithmetic comparison requires field data or a "
               "scalar index with raw data for field {}",

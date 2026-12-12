@@ -49,6 +49,7 @@ import (
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
 	"github.com/milvus-io/milvus/internal/proxy/accesslog"
 	"github.com/milvus-io/milvus/internal/proxy/connection"
+	"github.com/milvus-io/milvus/internal/proxy/dql"
 	"github.com/milvus-io/milvus/internal/proxy/privilege"
 	"github.com/milvus-io/milvus/internal/proxy/replicate"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
@@ -3222,6 +3223,9 @@ func (node *Proxy) preflightSearchByPK(ctx context.Context, request *milvuspb.Se
 			return nil, merr.WrapErrParameterInvalidMsg(
 				"collection id %d is not consistent with resolved collection %d", requestedID, collectionInfo.CollID)
 		}
+	}
+	if err := dql.ValidateNoRawDataSearchPreflight(request, collectionInfo.Schema.CollectionSchema, collectionInfo.Schema.SchemaHelper); err != nil {
+		return nil, err
 	}
 	return &searchByPKPreflight{
 		collectionInfo: collectionInfo,
@@ -6885,13 +6889,16 @@ func (node *Proxy) UpdateReplicateConfiguration(ctx context.Context, req *milvus
 	if err := merr.CheckHealthy(node.GetStateCode()); err != nil {
 		return merr.Status(err), nil
 	}
-	mlog.Info(context.TODO(), "UpdateReplicateConfiguration received")
+	mlog.Info(ctx, "UpdateReplicateConfiguration received")
 	err := streaming.WAL().Replicate().UpdateReplicateConfiguration(ctx, req)
 	if err != nil {
-		mlog.Warn(context.TODO(), "UpdateReplicateConfiguration fail", mlog.Err(err))
+		if status.AsStreamingError(err).IsInvalidArgument() {
+			err = merr.WrapErrParameterInvalidErr(err, "update replicate configuration")
+		}
+		mlog.Warn(ctx, "UpdateReplicateConfiguration fail", mlog.Err(err))
 		return merr.Status(err), nil
 	}
-	mlog.Info(context.TODO(), "UpdateReplicateConfiguration success")
+	mlog.Info(ctx, "UpdateReplicateConfiguration success")
 	return merr.Status(nil), nil
 }
 
@@ -7537,6 +7544,11 @@ func (node *Proxy) RefreshExternalCollection(ctx context.Context, req *milvuspb.
 			Status: merr.Status(merr.WrapErrParameterInvalidMsg("collection %s is not an external collection", req.GetCollectionName())),
 		}, nil
 	}
+	if err := typeutil.ValidateNoRawDataRefresh(collectionInfo.Schema.CollectionSchema, req.GetExternalSource(), req.GetExternalSpec()); err != nil {
+		return &milvuspb.RefreshExternalCollectionResponse{
+			Status: merr.Status(err),
+		}, nil
+	}
 
 	// Reuse path: caller did not provide override. The persisted
 	// (source, spec) on the collection must both be non-empty, otherwise
@@ -7567,8 +7579,9 @@ func (node *Proxy) RefreshExternalCollection(ctx context.Context, req *milvuspb.
 		ExternalSpec:   req.GetExternalSpec(),
 	})
 	if err = merr.CheckRPCCall(resp, err); err != nil {
-		mlog.Warn(context.TODO(), "failed to refresh external collection", mlog.Err(err))
+		mlog.Warn(ctx, "failed to refresh external collection", mlog.Err(err))
 		return &milvuspb.RefreshExternalCollectionResponse{
+			JobId:  resp.GetJobId(),
 			Status: merr.Status(err),
 		}, nil
 	}

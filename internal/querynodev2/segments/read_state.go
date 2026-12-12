@@ -97,7 +97,7 @@ func (s *LocalSegment) PrepareReadState(ctx context.Context, reuse ReadState, in
 	}
 	read := &sealedReadState{Segment: s, parent: s, native: native}
 	read.refs.Store(1)
-	if err := prepareIndexLoadParams(info.GetIndexInfos()); err != nil {
+	if err := prepareIndexLoadParams(collection.Schema(), info.GetIndexInfos()); err != nil {
 		read.ReleaseReadState()
 		return nil, err
 	}

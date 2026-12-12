@@ -65,6 +65,7 @@ var officialFeatureKeys = func() map[string]struct{} {
 		FieldSkipLoadKey, IndexOffsetCacheEnabledKey,
 		IndexNonEncoding, EnableDynamicSchemaKey,
 		CollectionExternalSource, CollectionExternalSpec,
+		ExternalCollectionNoRawDataModeKey, ExternalCollectionNoRawDataFrozenKey,
 		TimezoneKey, AllowInsertAutoIDKey, DisableFuncRuntimeCheck, MaxFieldIDKey,
 		QueryModeKey,
 		WarmupKey, WarmupScalarFieldKey, WarmupScalarIndexKey,

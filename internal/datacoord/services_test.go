@@ -60,6 +60,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
 	"github.com/milvus-io/milvus/internal/types"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -6436,154 +6437,53 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 // --- Test BatchUpdateManifest ---
 
 func TestServer_BatchUpdateManifest(t *testing.T) {
-	t.Run("server_not_healthy", func(t *testing.T) {
-		ctx := context.Background()
-
-		server := &Server{}
-		server.stateCode.Store(commonpb.StateCode_Abnormal)
-
-		resp, err := server.BatchUpdateManifest(ctx, &datapb.BatchUpdateManifestRequest{
-			CollectionId: 100,
-			Items: []*datapb.BatchUpdateManifestItem{
-				{SegmentId: 1, ManifestVersion: 10},
+	const collectionID = 100
+	server := seedCollections(&Server{},
+		&meta.CollectionInfo{ID: collectionID, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "mutable"}},
+		&meta.CollectionInfo{ID: 200, Schema: &schemapb.CollectionSchema{
+			Name: "frozen",
+			Properties: []*commonpb.KeyValuePair{
+				{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"},
+				{Key: common.ExternalCollectionNoRawDataFrozenKey, Value: "true"},
 			},
+		}},
+	)
+	server.meta.Segments = meta.NewSegmentsInfo(server.meta.MetaStore)
+	for id, owner := range map[int64]int64{1: collectionID, 2: collectionID, 3: 200} {
+		server.meta.Segments.SetSegment(id, meta.NewSegmentInfo(&datapb.SegmentInfo{ID: id, CollectionID: owner}))
+	}
+	for _, tc := range []struct {
+		name                       string
+		state                      commonpb.StateCode
+		collectionID               int64
+		segments                   []int64
+		startErr, sendErr, wantErr error
+		wantBroadcast              int
+	}{
+		{name: "unhealthy", state: commonpb.StateCode_Abnormal, collectionID: collectionID, wantErr: merr.ErrServiceNotReady},
+		{name: "missing collection", state: commonpb.StateCode_Healthy, collectionID: 300, wantErr: merr.ErrCollectionNotFound},
+		{name: "start broadcast fails", state: commonpb.StateCode_Healthy, collectionID: collectionID, startErr: merr.ErrServiceUnavailable, wantErr: merr.ErrServiceUnavailable},
+		{name: "broadcast fails", state: commonpb.StateCode_Healthy, collectionID: collectionID, segments: []int64{1}, sendErr: merr.ErrServiceUnavailable, wantErr: merr.ErrServiceUnavailable, wantBroadcast: 1},
+		{name: "missing segment", state: commonpb.StateCode_Healthy, collectionID: collectionID, segments: []int64{1, 99}, wantErr: merr.ErrSegmentNotFound},
+		{name: "foreign frozen segment", state: commonpb.StateCode_Healthy, collectionID: collectionID, segments: []int64{1, 3}, wantErr: merr.ErrParameterInvalid},
+		{name: "success", state: commonpb.StateCode_Healthy, collectionID: collectionID, segments: []int64{1, 2}, wantBroadcast: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server.stateCode.Store(tc.state)
+			api := &embeddedBroadcastAPI{}
+			defer mockey.Mock(broadcast.StartBroadcastWithResourceKeys).Return(api, tc.startErr).Build().UnPatch()
+			defer mockey.Mock((*embeddedBroadcastAPI).Close).Return().Build().UnPatch()
+			send := mockey.Mock((*embeddedBroadcastAPI).Broadcast).Return(&types2.BroadcastAppendResult{}, tc.sendErr).Build()
+			defer send.UnPatch()
+			req := &datapb.BatchUpdateManifestRequest{CollectionId: tc.collectionID}
+			for _, id := range tc.segments {
+				req.Items = append(req.Items, &datapb.BatchUpdateManifestItem{SegmentId: id, ManifestVersion: 10})
+			}
+			status, err := server.BatchUpdateManifest(t.Context(), req)
+			require.ErrorIs(t, merr.CheckRPCCall(status, err), tc.wantErr)
+			require.Equal(t, tc.wantBroadcast, send.Times())
 		})
-
-		assert.NoError(t, err)
-		assert.Error(t, merr.Error(resp))
-	})
-
-	t.Run("describe_collection_failed", func(t *testing.T) {
-		ctx := context.Background()
-
-		mockBroker := broker.NewMockBroker(t)
-
-		server := seedCollections(&Server{
-			broker: mockBroker,
-		})
-		server.stateCode.Store(commonpb.StateCode_Healthy)
-
-		resp, err := server.BatchUpdateManifest(ctx, &datapb.BatchUpdateManifestRequest{
-			CollectionId: 100,
-			Items: []*datapb.BatchUpdateManifestItem{
-				{SegmentId: 1, ManifestVersion: 10},
-			},
-		})
-
-		assert.NoError(t, err)
-		assert.Error(t, merr.Error(resp))
-	})
-
-	t.Run("start_broadcast_failed", func(t *testing.T) {
-		ctx := context.Background()
-
-		mockBroker := broker.NewMockBroker(t)
-
-		mockBroadcast := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(
-			func(ctx context.Context, keys ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
-				return nil, errors.New("failed to start broadcast")
-			}).Build()
-		defer mockBroadcast.UnPatch()
-
-		server := seedCollections(&Server{
-			broker: mockBroker,
-		}, &meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "test_collection"}})
-		server.stateCode.Store(commonpb.StateCode_Healthy)
-
-		resp, err := server.BatchUpdateManifest(ctx, &datapb.BatchUpdateManifestRequest{
-			CollectionId: 100,
-			Items: []*datapb.BatchUpdateManifestItem{
-				{SegmentId: 1, ManifestVersion: 10},
-			},
-		})
-
-		assert.NoError(t, err)
-		assert.Error(t, merr.Error(resp))
-	})
-
-	t.Run("broadcast_send_failed", func(t *testing.T) {
-		ctx := context.Background()
-
-		mockBroker := broker.NewMockBroker(t)
-
-		// Mock WAL
-		wal := mock_streaming.NewMockWALAccesser(t)
-		wal.EXPECT().ControlChannel().Return("by-dev-rootcoord-dml_0").Maybe()
-		streaming.SetWALForTest(wal)
-
-		// Mock broadcaster
-		bapi := mock_broadcaster.NewMockBroadcastAPI(t)
-		bapi.EXPECT().Broadcast(mock.Anything, mock.Anything).Return(nil, errors.New("broadcast send failed"))
-		bapi.EXPECT().Close().Return()
-
-		mockBroadcastPatch := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(
-			func(ctx context.Context, keys ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
-				return bapi, nil
-			}).Build()
-		defer mockBroadcastPatch.UnPatch()
-
-		server := seedCollections(&Server{
-			broker: mockBroker,
-		}, &meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "test_collection"}})
-		server.stateCode.Store(commonpb.StateCode_Healthy)
-
-		resp, err := server.BatchUpdateManifest(ctx, &datapb.BatchUpdateManifestRequest{
-			CollectionId: 100,
-			Items: []*datapb.BatchUpdateManifestItem{
-				{SegmentId: 1, ManifestVersion: 10},
-			},
-		})
-
-		assert.NoError(t, err)
-		assert.Error(t, merr.Error(resp))
-	})
-
-	t.Run("success", func(t *testing.T) {
-		ctx := context.Background()
-
-		mockBroker := broker.NewMockBroker(t)
-
-		// Mock WAL
-		wal := mock_streaming.NewMockWALAccesser(t)
-		wal.EXPECT().ControlChannel().Return("by-dev-rootcoord-dml_0").Maybe()
-		streaming.SetWALForTest(wal)
-
-		// Mock broadcaster
-		bapi := mock_broadcaster.NewMockBroadcastAPI(t)
-		bapi.EXPECT().Broadcast(mock.Anything, mock.Anything).Return(&types2.BroadcastAppendResult{
-			BroadcastID: 1,
-			AppendResults: map[string]*types2.AppendResult{
-				"by-dev-rootcoord-dml_0": {
-					MessageID:              rmq.NewRmqID(1),
-					TimeTick:               tsoutil.ComposeTSByTime(time.Now()),
-					LastConfirmedMessageID: rmq.NewRmqID(1),
-				},
-			},
-		}, nil)
-		bapi.EXPECT().Close().Return()
-
-		mockBroadcastPatch := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(
-			func(ctx context.Context, keys ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
-				return bapi, nil
-			}).Build()
-		defer mockBroadcastPatch.UnPatch()
-
-		server := seedCollections(&Server{
-			broker: mockBroker,
-		}, &meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "test_collection"}})
-		server.stateCode.Store(commonpb.StateCode_Healthy)
-
-		resp, err := server.BatchUpdateManifest(ctx, &datapb.BatchUpdateManifestRequest{
-			CollectionId: 100,
-			Items: []*datapb.BatchUpdateManifestItem{
-				{SegmentId: 1, ManifestVersion: 10},
-				{SegmentId: 2, ManifestVersion: 20},
-			},
-		})
-
-		assert.NoError(t, err)
-		assert.True(t, merr.Ok(resp))
-	})
+	}
 }
 
 func TestServer_BatchUpdateManifest_Callback(t *testing.T) {
@@ -6867,20 +6767,23 @@ func TestServer_RefreshExternalCollection(t *testing.T) {
 		mockRefreshMgr := &externalrefresh.Manager{}
 
 		server := &Server{
+			handler:                          &ServerHandler{},
 			allocator:                        mockAllocator,
 			externalCollectionRefreshManager: mockRefreshMgr,
 		}
 		server.stateCode.Store(commonpb.StateCode_Healthy)
 		server.ddl = newDDLCallbacks(server)
 
-		// Bypass startBroadcast (broker not wired in test) and the new
-		// duplicate-active-job pre-check (refreshMeta is nil here).
+		// Bypass startBroadcast (broker not wired in test), GetCollection, and
+		// the duplicate-active-job pre-check (refreshMeta is nil here).
 		mockStartBroadcast := mockey.Mock((*ddl.Callbacks).StartBroadcastWithCollectionID).Return(&embeddedBroadcastAPI{}, nil).Build()
 		defer mockStartBroadcast.UnPatch()
 		mockClose := mockey.Mock((*embeddedBroadcastAPI).Close).Return().Build()
 		defer mockClose.UnPatch()
 		mockGetActive := mockey.Mock((*externalrefresh.Manager).GetActiveJobByCollectionID).Return(nil).Build()
 		defer mockGetActive.UnPatch()
+		mockGetCollection := mockey.Mock((*ServerHandler).GetCollection).Return(&meta.CollectionInfo{VChannelNames: []string{"v1"}}, nil).Build()
+		defer mockGetCollection.UnPatch()
 
 		resp, err := server.RefreshExternalCollection(ctx, &datapb.RefreshExternalCollectionRequest{
 			CollectionId:   100,

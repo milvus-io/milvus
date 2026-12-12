@@ -33,10 +33,12 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks/streamingcoord/server/mock_broadcaster"
 	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
 	"github.com/milvus-io/milvus/internal/querycoordv2/session"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/views/coord/balancer/cache"
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr"
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr/loadmgrtest"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
@@ -250,4 +252,62 @@ func testDescribeCollection(collectionID int64, vchannels []string) *milvuspb.De
 			},
 		},
 	}
+}
+
+type noRawDataLoadBroadcaster struct {
+	broadcaster.Broadcaster
+	capture func(message.BroadcastMutableMessage)
+}
+
+func (b *noRawDataLoadBroadcaster) WithResourceKeys(context.Context, ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
+	return &noRawDataLoadBroadcastAPI{capture: b.capture}, nil
+}
+
+func (*noRawDataLoadBroadcaster) Close() {}
+
+type noRawDataLoadBroadcastAPI struct {
+	capture func(message.BroadcastMutableMessage)
+}
+
+func (b *noRawDataLoadBroadcastAPI) Broadcast(_ context.Context, msg message.BroadcastMutableMessage) (*types.BroadcastAppendResult, error) {
+	if b.capture != nil {
+		b.capture(msg)
+	}
+	return &types.BroadcastAppendResult{}, nil
+}
+
+func (*noRawDataLoadBroadcastAPI) Close() {}
+
+func TestNoRawDataLoadRequiresFrozen(t *testing.T) {
+	s, _, _ := newLoadConfigQViewsServer(t)
+	s.UpdateStateCode(commonpb.StateCode_Healthy)
+	coll := testDescribeCollection(100, []string{"by-dev-rootcoord-dml_100v0"})
+	coll.Schema.Properties = []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"}}
+	putTestCollection(s, coll, 10)
+
+	broadcasts := 0
+	b := &noRawDataLoadBroadcaster{capture: func(msg message.BroadcastMutableMessage) {
+		broadcasts++
+		result := message.BroadcastResultAlterLoadConfigMessageV2{Message: message.MustAsBroadcastAlterLoadConfigMessageV2(msg)}
+		require.NoError(t, s.qviewsRuntime.loadManager.UpdateLoadConfig(t.Context(), result))
+	}}
+	broadcast.ResetBroadcaster()
+	broadcast.Register(b)
+	t.Cleanup(broadcast.ResetBroadcaster)
+
+	require.False(t, s.IsCollectionLoaded(t.Context(), 100))
+
+	// Unfrozen no-raw-data collections must be rejected before loading.
+	require.ErrorIs(t, s.broadcastAlterLoadConfigCollectionV2ForLoadCollection(t.Context(), false, &querypb.LoadCollectionRequest{CollectionID: 100}), merr.ErrParameterInvalid)
+	require.ErrorIs(t, s.broadcastAlterLoadConfigCollectionV2ForLoadCollection(t.Context(), true, &querypb.LoadCollectionRequest{CollectionID: 100}), merr.ErrParameterInvalid)
+	require.ErrorIs(t, s.broadcastAlterLoadConfigCollectionV2ForLoadPartitions(t.Context(), &querypb.LoadPartitionsRequest{CollectionID: 100, PartitionIDs: []int64{10}}), merr.ErrParameterInvalid)
+	require.Zero(t, broadcasts)
+
+	// Once frozen, Load succeeds and IsCollectionLoaded becomes true.
+	coll.Schema.Properties = append(coll.Schema.Properties, &commonpb.KeyValuePair{Key: common.ExternalCollectionNoRawDataFrozenKey, Value: "true"})
+	putTestCollection(s, coll, 10)
+
+	require.NoError(t, s.broadcastAlterLoadConfigCollectionV2ForLoadCollection(t.Context(), false, &querypb.LoadCollectionRequest{CollectionID: 100}))
+	require.Equal(t, 1, broadcasts)
+	require.True(t, s.IsCollectionLoaded(t.Context(), 100))
 }

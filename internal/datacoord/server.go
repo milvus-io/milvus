@@ -33,6 +33,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	globalIDAllocator "github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/analyze"
@@ -72,6 +73,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util"
@@ -946,6 +948,12 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 		return err
 	}
 
+	if err := retry.Do(s.ctx, func() error {
+		return externalrefresh.ReconcileFrozenRefreshJobs(s.ctx, recoveredMeta, recoveredDomainMetas.externalCollectionRefreshMeta)
+	}, retry.Attempts(connMetaMaxRetryTime)); err != nil {
+		return err
+	}
+
 	collections := recoveredMeta.GetCollections()
 	collectionIDs := lo.Map(collections, func(c *meta.CollectionInfo, _ int) int64 { return c.ID })
 	collectionVChannels := lo.SliceToMap(collections, func(c *meta.CollectionInfo) (int64, []string) {
@@ -1107,6 +1115,58 @@ func (s *Server) initExternalCollectionInspector(storageCli storage.ChunkManager
 	if s.externalCollectionRefreshManager == nil {
 		s.externalCollectionRefreshManager = externalrefresh.NewExternalCollectionRefreshManager(
 			s.ctx, s.meta, s.indexMeta, s.globalScheduler, s.allocator, s.externalCollectionRefreshMeta, s.cluster2, s.handler.GetCollection, s.updateExternalSchemaViaWAL, storageCli, s.notifyIndexChan)
+	}
+	if s.meta != nil {
+		s.meta.FrozenRefreshBuildReady = func(collectionID int64, schema *schemapb.CollectionSchema) bool {
+			if s.externalCollectionRefreshMeta == nil || schema == nil {
+				return false
+			}
+			active := s.externalCollectionRefreshMeta.GetActiveJobByCollectionID(collectionID)
+			if active == nil {
+				return false
+			}
+			if active.GetFrozenRefreshPhase() == datapb.FrozenRefreshPhase_FrozenRefreshPhaseWaiting {
+				return true
+			}
+			legacyWait := active.GetFrozenRefreshPhase() == datapb.FrozenRefreshPhase_FrozenRefreshPhaseNone && (active.GetSegmentsApplied() || active.GetIndexWaitStartedTime() != 0)
+			if !legacyWait {
+				return false
+			}
+			return schema.GetExternalSource() == active.GetExternalSource() &&
+				schema.GetExternalSpec() == active.GetExternalSpec()
+		}
+		s.meta.FrozenRefreshExternalSource = func(seg *meta.SegmentInfo) (string, string, bool) {
+			if s.externalCollectionRefreshMeta == nil || seg == nil {
+				return "", "", false
+			}
+			if meta.IsFrozenRefreshCandidate(seg) {
+				job := s.externalCollectionRefreshMeta.GetJob(seg.GetPendingFrozenRefreshJobId())
+				if job == nil ||
+					job.GetState() == indexpb.JobState_JobStateFinished ||
+					job.GetState() == indexpb.JobState_JobStateFailed ||
+					job.GetFrozenRefreshPhase() != datapb.FrozenRefreshPhase_FrozenRefreshPhaseWaiting {
+					return "", "", false
+				}
+				return job.GetExternalSource(), job.GetExternalSpec(), true
+			}
+			active := s.externalCollectionRefreshMeta.GetActiveJobByCollectionID(seg.GetCollectionID())
+			if active != nil &&
+				active.GetFrozenRefreshPhase() == datapb.FrozenRefreshPhase_FrozenRefreshPhaseWaiting &&
+				meta.InFrozenRefreshGeneration(seg, active.GetJobId()) {
+				return active.GetExternalSource(), active.GetExternalSpec(), true
+			}
+			return "", "", false
+		}
+		s.meta.HasActiveExternalRefresh = func(collectionID int64) bool {
+			return s.externalCollectionRefreshMeta != nil &&
+				s.externalCollectionRefreshMeta.GetActiveJobByCollectionID(collectionID) != nil
+		}
+		s.meta.ValidateNoRawDataSegmentsReady = s.ValidateNoRawDataSegmentsReady
+		s.meta.ValidateNoRawDataRefreshReady = s.ValidateNoRawDataRefreshReady
+		s.meta.RecomputeFrozenDataView = s.recomputeFrozenDataView
+		s.meta.NotifyFrozenStatsBuild = func(collectionID int64) {
+			meta.NotifyCollectionStatsBuild(s.notifyStatsChan, collectionID)
+		}
 	}
 }
 

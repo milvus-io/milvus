@@ -322,6 +322,11 @@ func (i *IndexInspector) createIndexesForSegment(ctx context.Context, segment *m
 		return nil
 	}
 
+	leave, ok := i.meta.FreezeGate.EnterProducer(segment.CollectionID)
+	if !ok {
+		return nil
+	}
+	defer leave()
 	classify := i.indexMeta.indexClassifier(segment.CollectionID)
 	indexes := i.indexMeta.GetIndexesForCollection(segment.CollectionID, "")
 	// Keep cold-schema and retired builds visible while deduplicating; the
@@ -362,6 +367,14 @@ func (i *IndexInspector) CanCreateIndexForSegment(ctx context.Context, segment *
 	}
 	if index.IsDeleted || classifyIndex(collection.Schema, index) != indexPhysical {
 		return nil, false
+	}
+	if !i.meta.IsFrozenCollectionBuildAllowed(collection.ID, collection.Schema) {
+		return nil, false
+	}
+	if meta.IsFrozenRefreshCandidate(segment) {
+		if _, _, ok := i.meta.ResolveExternalSourceForBuild(segment, collection.Schema); !ok {
+			return nil, false
+		}
 	}
 	field := typeutil.GetFieldByID(collection.Schema, index.FieldID)
 	if field == nil {

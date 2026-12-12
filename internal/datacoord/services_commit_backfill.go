@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // CommitBackfillResult fetches the Spark-produced BackfillResult JSON from
@@ -67,6 +68,16 @@ func (s *Server) CommitBackfillResult(ctx context.Context, req *datapb.CommitBac
 	if err != nil {
 		log.Warn(ctx, "CommitBackfillResult failed to describe collection", mlog.Err(err), mlog.FieldCollectionID(result.CollectionID))
 		return &datapb.CommitBackfillResultResponse{Status: merr.Status(err)}, nil
+	}
+	if typeutil.IsExternalCollectionNoRawDataMode(coll.Schema) {
+		err := merr.WrapErrParameterInvalidMsg("no-raw-data collection %d does not support backfill manifest commits", result.CollectionID)
+		log.Warn(ctx, "CommitBackfillResult rejected for no-raw-data collection", mlog.Err(err), mlog.FieldCollectionID(result.CollectionID))
+		return &datapb.CommitBackfillResultResponse{
+			Status:          merr.Status(err),
+			TotalSegments:   total,
+			FailedSegments:  total,
+			SegmentStatuses: allSegmentsFailed(result, err.Error()),
+		}, nil
 	}
 
 	// Schema-version fence (fast-fail pre-check): a result computed against a

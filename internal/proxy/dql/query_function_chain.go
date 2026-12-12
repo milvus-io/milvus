@@ -21,6 +21,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // prepareQueryFunctionChains checks request shape and routes chains to QueryNode.
@@ -39,6 +40,11 @@ func (t *QueryTask) prepareQueryFunctionChains() error {
 		return merr.WrapErrParameterInvalidMsg("Query chains do not support count, aggregation, group-by, order-by or iterator")
 	}
 	chains := t.request.GetFunctionChains()
+	if typeutil.IsExternalCollectionNoRawDataMode(t.schema.CollectionSchema) {
+		if err := validateNoRawDataFunctionChains(chains, t.schema.CollectionSchema); err != nil {
+			return err
+		}
+	}
 	seen := make(map[schemapb.FunctionChainStage]struct{}, len(chains))
 	forwarded := make([]*schemapb.FunctionChain, 0, len(chains))
 	for i, pb := range chains {

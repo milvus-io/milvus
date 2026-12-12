@@ -93,6 +93,7 @@ func (s *indexTaskSuite) SetupSuite() {
 		Segments:  segments,
 	}
 	s.mt.IndexCatalog = s.im
+	s.mt.MetaStore.PutCollection(&meta.CollectionInfo{ID: s.collID, Schema: &schemapb.CollectionSchema{}})
 }
 
 func (s *indexTaskSuite) TestBasicTaskOperations() {
@@ -1515,4 +1516,83 @@ func (s *indexTaskSuite) TestCreateTaskOnWorkerVectorArrayUsesValidElementCount(
 			}
 		})
 	}
+}
+
+type frozenSourceTestHandler struct {
+	meta.Handler
+	coll *meta.CollectionInfo
+}
+
+func (h *frozenSourceTestHandler) GetCollection(context.Context, int64) (*meta.CollectionInfo, error) {
+	return h.coll, nil
+}
+
+type frozenSourceTestChunkManager struct {
+	storage.ChunkManager
+}
+
+func (*frozenSourceTestChunkManager) RootPath() string { return "root" }
+
+func (s *indexTaskSuite) TestPrepareJobRequestUsesFrozenRefreshCandidateSource() {
+	info := &datapb.SegmentInfo{
+		ID:                        s.segID,
+		CollectionID:              s.collID,
+		PartitionID:               s.partID,
+		NumOfRows:                 2000,
+		State:                     commonpb.SegmentState_Flushed,
+		StorageVersion:            storage.StorageV3,
+		ManifestPath:              packed.MarshalManifestPath("files/insert_log/1/2/3", 1),
+		IsInvisible:               true,
+		PendingFrozenRefreshJobId: 77,
+	}
+	mt := &meta.Meta{
+		MetaStore: metacache.NewMetaStore(nil),
+		Segments:  meta.NewSegmentsInfoWithSegments(map[int64]*meta.SegmentInfo{s.segID: {SegmentInfo: info}}),
+	}
+	im := createIndexMetaWithSegment(nil, s.collID, s.partID, s.segID, s.indexID, s.fieldID, s.taskID)
+	mt.IndexCatalog = im
+	im.Indexes[s.collID][s.indexID].IndexParams = []*commonpb.KeyValuePair{
+		{Key: common.IndexTypeKey, Value: "HNSW"},
+		{Key: common.MetricTypeKey, Value: "L2"},
+	}
+	segIndex, ok := im.SegmentBuildInfo.Get(s.taskID)
+	s.Require().True(ok)
+	segIndex.NumRows = 2000
+
+	schema := &schemapb.CollectionSchema{
+		ExternalSource: "s3://bucket/v1",
+		ExternalSpec:   `{"format":"parquet","version":"1"}`,
+		Fields: []*schemapb.FieldSchema{{
+			FieldID:       s.fieldID,
+			Name:          "vec",
+			DataType:      schemapb.DataType_FloatVector,
+			ExternalField: "vec",
+			TypeParams:    []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "16"}},
+		}},
+		Properties: []*commonpb.KeyValuePair{
+			{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"},
+			{Key: common.ExternalCollectionNoRawDataFrozenKey, Value: "true"},
+		},
+	}
+	handler := &frozenSourceTestHandler{
+		coll: &meta.CollectionInfo{ID: s.collID, Schema: schema, Partitions: []int64{s.partID}},
+	}
+	it := NewIndexBuildTask(segIndex, 1, mt, im, handler, &frozenSourceTestChunkManager{}, NewIndexEngineVersionManager())
+
+	// Without an active Waiting resolver, candidate build fails closed as not-ready.
+	_, err := it.prepareJobRequest(context.Background(), mt.Segments.GetSegment(s.segID), segIndex, im.Indexes[s.collID][s.indexID].IndexParams, "HNSW")
+	s.ErrorIs(err, merr.ErrServiceNotReady)
+
+	// With the candidate job active in Waiting, CreateJobRequest uses v2 while schema stays v1.
+	mt.FrozenRefreshExternalSource = func(seg *meta.SegmentInfo) (string, string, bool) {
+		if seg.GetPendingFrozenRefreshJobId() == 77 {
+			return "s3://bucket/v2", `{"format":"parquet","version":"2"}`, true
+		}
+		return "", "", false
+	}
+	req, err := it.prepareJobRequest(context.Background(), mt.Segments.GetSegment(s.segID), segIndex, im.Indexes[s.collID][s.indexID].IndexParams, "HNSW")
+	s.Require().NoError(err)
+	s.Equal("s3://bucket/v2", req.GetExternalSource())
+	s.Equal(`{"format":"parquet","version":"2"}`, req.GetExternalSpec())
+	s.Equal("s3://bucket/v1", schema.GetExternalSource())
 }

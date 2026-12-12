@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -31,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -58,7 +60,8 @@ import (
 // 3. InProgress → Failed: Any task failed or job timeout
 // 4. Finished/Failed → GC: Remove job and tasks after retention period
 type externalCollectionRefreshChecker struct {
-	ctx context.Context
+	ctx             context.Context
+	partialPrepares map[int64]*frozenPrepareWriteError // Owned by the checker goroutine.
 	// mt is datacoord's segment meta and indexMeta its index meta, read
 	// directly for the index wait - the same way importChecker reads them.
 	// Nil in tests that do not exercise the wait.
@@ -76,6 +79,7 @@ type externalCollectionRefreshChecker struct {
 	// results so progress polls cannot observe Finished before segments are visible.
 	applyJobInfo   func(ctx context.Context, job *datapb.ExternalCollectionRefreshJob) error
 	publishJobInfo func(ctx context.Context, job *datapb.ExternalCollectionRefreshJob) error
+	publishSchema  func(ctx context.Context, job *datapb.ExternalCollectionRefreshJob) error
 	// onJobFailed is the manager-side callback invoked when a job first
 	// transitions into Failed state (via aggregateJobState or tryTimeoutJob).
 	// Used to reclaim per-job resources (e.g. the explore temp directory)
@@ -89,7 +93,9 @@ type externalCollectionRefreshChecker struct {
 	// GC so the manager can release any per-job bookkeeping (the publish and
 	// cleanup dedup entries). Keeps those maps bounded across DataCoord
 	// lifetime.
-	onJobGC func(jobID int64)
+	onJobGC          func(jobID int64)
+	canGCJob         func(*datapb.ExternalCollectionRefreshJob) bool
+	collectionGetter func(ctx context.Context, collectionID int64) (*meta.CollectionInfo, error)
 	// onInitJobPending is fired for jobs still in Init state with no tasks
 	// yet. This is the retry hook for the two-phase submission scheme: the
 	// WAL ack callback persists the Job record in Init state and kicks off
@@ -120,6 +126,7 @@ func NewRefreshChecker(
 ) *externalCollectionRefreshChecker {
 	return &externalCollectionRefreshChecker{
 		ctx:              ctx,
+		partialPrepares:  make(map[int64]*frozenPrepareWriteError),
 		mt:               mt,
 		indexMeta:        indexMeta,
 		refreshMeta:      refreshMeta,
@@ -213,10 +220,7 @@ func (c *externalCollectionRefreshChecker) processJob(job *datapb.ExternalCollec
 		c.tryTimeoutJob(latestJob)
 	}
 
-	// Fire the finished callback. ensureJobFinishedNotified is a no-op
-	// when the job isn't in Finished state, and the manager-side callback
-	// short-circuits when source/spec already match (so re-firing across
-	// cycles before GC is harmless).
+	// Retry schema publication for applied jobs, including failed index waits.
 	c.ensureJobFinishedNotified(latestJob)
 
 	// Check GC for terminal states (Finished/Failed)
@@ -375,7 +379,8 @@ func (c *externalCollectionRefreshChecker) indexWaitDone(job *datapb.ExternalCol
 			// Flushed only, and never L0: createIndexesForSegment skips L0
 			// outright, so an L0 segment never acquires an index record and
 			// would read as unindexed for as long as the wait lasts.
-			return meta.IsFlushed(s) && s.GetLevel() != datapb.SegmentLevel_L0
+			return meta.IsFlushed(s) && s.GetLevel() != datapb.SegmentLevel_L0 &&
+				(job.GetFrozenRefreshPhase() != phaseWaiting || meta.InFrozenRefreshGeneration(s, job.GetJobId()))
 		}))
 	segmentIDs := lo.Map(segments, func(s *meta.SegmentInfo, _ int) int64 { return s.GetID() })
 	if len(segmentIDs) == 0 {
@@ -448,7 +453,7 @@ func (c *externalCollectionRefreshChecker) indexWaitDone(job *datapb.ExternalCol
 // predates this feature and is out of scope here - what this guarantees is that
 // the wait does not actively dispatch into it.
 func (c *externalCollectionRefreshChecker) nudgeIndexBuilds(job *datapb.ExternalCollectionRefreshJob, unindexed []int64) {
-	if !c.refreshedSchemaVisible(job) {
+	if job.GetFrozenRefreshPhase() != phaseWaiting && !c.refreshedSchemaVisible(job) {
 		mlog.Debug(c.ctx, "refreshed external schema not visible yet, holding the index build nudge",
 			mlog.FieldJobID(job.GetJobId()),
 			mlog.FieldCollectionID(job.GetCollectionId()))
@@ -512,10 +517,109 @@ func (c *externalCollectionRefreshChecker) finishAppliedJob(job *datapb.External
 		mlog.FieldCollectionID(job.GetCollectionId()))
 }
 
+// resolveFrozenRefresh reports whether job targets a frozen no-raw-data
+// collection. On a cold cache it falls back to collectionGetter; if metadata is
+// transiently unavailable, known is false so the checker retries instead of
+// bypassing the freeze gate.
+func (c *externalCollectionRefreshChecker) resolveFrozenRefresh(job *datapb.ExternalCollectionRefreshJob) (frozen, known bool) {
+	if c.mt == nil || job == nil {
+		return false, true
+	}
+	var coll *meta.CollectionInfo
+	if c.mt.MetaStore != nil {
+		coll = c.mt.GetCollection(job.GetCollectionId())
+	}
+	if (coll == nil || coll.Schema == nil) && c.collectionGetter != nil {
+		var err error
+		coll, err = c.collectionGetter(c.ctx, job.GetCollectionId())
+		if err != nil {
+			if errors.Is(err, merr.ErrCollectionNotFound) {
+				return false, true
+			}
+			mlog.Warn(c.ctx, "failed to resolve collection schema during refresh check, will retry",
+				mlog.FieldJobID(job.GetJobId()),
+				mlog.FieldCollectionID(job.GetCollectionId()),
+				mlog.Err(err))
+			return false, false
+		}
+	}
+	if coll == nil || coll.Schema == nil {
+		return false, c.collectionGetter == nil
+	}
+	return typeutil.IsExternalCollectionNoRawDataFrozen(coll.Schema), true
+}
+
+func isTerminalFrozenRefreshError(err error) bool {
+	return errors.Is(err, merr.ErrIndexBuildFailed) ||
+		errors.Is(err, merr.ErrIndexNotSupported) ||
+		errors.Is(err, merr.ErrDataIntegrity) ||
+		errors.Is(err, merr.ErrParameterInvalid) ||
+		errors.Is(err, merr.ErrCollectionNotFound)
+}
+
+func (c *externalCollectionRefreshChecker) failAppliedJob(job *datapb.ExternalCollectionRefreshJob, reason string) {
+	applied, err := c.refreshMeta.UpdateJobState(job.GetJobId(), indexpb.JobState_JobStateFailed, reason)
+	if err != nil {
+		mlog.Warn(c.ctx, "failed to persist frozen refresh failure",
+			mlog.FieldJobID(job.GetJobId()), mlog.Err(err))
+		return
+	}
+	if applied && c.onJobFailed != nil {
+		c.onJobFailed(job.GetJobId())
+	}
+}
+
+// waitForFrozenRefresh checks whether every live segment of a frozen
+// no-raw-data collection satisfies all required index and stats artifacts.
+func (c *externalCollectionRefreshChecker) waitForFrozenRefresh(job *datapb.ExternalCollectionRefreshJob) (bool, error) {
+	var err error
+	if job.GetFrozenRefreshPhase() == phaseWaiting {
+		if c.mt == nil || c.mt.ValidateNoRawDataRefreshReady == nil {
+			return false, nil
+		}
+		err = c.mt.ValidateNoRawDataRefreshReady(c.ctx, job.GetCollectionId(), job.GetJobId())
+	} else {
+		if c.mt != nil && c.mt.MetaStore != nil {
+			if coll := c.mt.GetCollection(job.GetCollectionId()); coll != nil && !c.refreshedSchemaVisible(job) {
+				return false, nil
+			}
+		}
+		if c.mt == nil || c.mt.ValidateNoRawDataSegmentsReady == nil {
+			return c.indexWaitDone(job), nil
+		}
+		err = c.mt.ValidateNoRawDataSegmentsReady(c.ctx, job.GetCollectionId())
+	}
+	if err == nil {
+		return true, nil
+	}
+	if isTerminalFrozenRefreshError(err) {
+		return false, err
+	}
+	if c.indexMeta != nil {
+		c.indexWaitDone(job)
+	}
+	if c.mt.NotifyFrozenStatsBuild != nil && (job.GetFrozenRefreshPhase() == phaseWaiting || c.refreshedSchemaVisible(job)) {
+		c.mt.NotifyFrozenStatsBuild(job.GetCollectionId())
+	}
+	return false, nil
+}
+
 // finishPublishedJob separates durable segment application from retriable
 // publication. All remote waits occur outside the collection job lock.
 func (c *externalCollectionRefreshChecker) finishPublishedJob(job *datapb.ExternalCollectionRefreshJob) {
+	frozen, known := c.resolveFrozenRefresh(job)
+	if !known {
+		return
+	}
+	if frozen && !job.GetSegmentsApplied() && job.GetIndexWaitStartedTime() == 0 {
+		c.driveFrozenRefresh(job, true)
+		return
+	}
+
 	_, err := c.refreshMeta.BeginPublication(job.GetJobId(), func(current *datapb.ExternalCollectionRefreshJob) error {
+		if frozen && current.GetIndexWaitStartedTime() != 0 {
+			return nil
+		}
 		return c.applyJobInfo(c.ctx, current)
 	})
 	if err != nil {
@@ -526,14 +630,25 @@ func (c *externalCollectionRefreshChecker) finishPublishedJob(job *datapb.Extern
 	if job == nil || job.GetState() != indexpb.JobState_JobStateInProgress {
 		return
 	}
-	if c.indexWaitEnabled() && job.GetIndexWaitStartedTime() == 0 {
+
+	if (c.indexWaitEnabled() || frozen) && job.GetIndexWaitStartedTime() == 0 {
 		if _, err := c.refreshMeta.BeginIndexWait(job.GetJobId(), nil); err != nil {
 			mlog.Warn(c.ctx, "failed to persist external refresh index wait", mlog.FieldJobID(job.GetJobId()), mlog.Err(err))
 			return
 		}
 		job = c.refreshMeta.GetJob(job.GetJobId())
 	}
-	waitingForIndex := c.indexWaitEnabled() && !c.indexWaitDone(job)
+	if frozen {
+		ready, err := c.waitForFrozenRefresh(job)
+		if err != nil {
+			c.failAppliedJob(job, err.Error())
+			return
+		}
+		if !ready {
+			return
+		}
+	}
+	waitingForIndex := !frozen && c.indexWaitEnabled() && !c.indexWaitDone(job)
 	publicationErr := c.publishJobInfo(c.ctx, job)
 	groupReady := c.groupPublicationReady(job)
 	if publicationErr != nil {
@@ -554,6 +669,11 @@ func (c *externalCollectionRefreshChecker) AggregateJobState(job *datapb.Externa
 	// Skip if job is already in terminal state
 	if job.GetState() == indexpb.JobState_JobStateFinished ||
 		job.GetState() == indexpb.JobState_JobStateFailed {
+		return
+	}
+
+	if job.GetFrozenRefreshPhase() != phaseNone {
+		c.driveFrozenRefresh(job, len(job.GetTransformStartAfterTimeticks()) != 0)
 		return
 	}
 
@@ -601,11 +721,38 @@ func (c *externalCollectionRefreshChecker) AggregateJobState(job *datapb.Externa
 	// built during the very wait it was disabling. Off now simply means release
 	// the job: finish it at once without waiting, which is what an operator
 	// disabling the hold wants.
+	var frozen bool
+	if state == indexpb.JobState_JobStateFinished {
+		var known bool
+		frozen, known = c.resolveFrozenRefresh(job)
+		if !known {
+			return
+		}
+	}
+	if frozen && !job.GetSegmentsApplied() && job.GetIndexWaitStartedTime() == 0 {
+		c.driveFrozenRefresh(job, false)
+		return
+	}
+	if frozen && job.GetSegmentsApplied() && job.GetIndexWaitStartedTime() == 0 {
+		if _, err := c.refreshMeta.BeginIndexWait(job.GetJobId(), nil); err != nil {
+			return
+		}
+		job = c.refreshMeta.GetJob(job.GetJobId())
+	}
 	if state == indexpb.JobState_JobStateFinished && job.GetIndexWaitStartedTime() != 0 {
 		if !c.groupPublicationReady(job) {
 			return
 		}
-		if c.indexWaitEnabled() && !c.indexWaitDone(job) {
+		if frozen {
+			ready, err := c.waitForFrozenRefresh(job)
+			if err != nil {
+				c.failAppliedJob(job, err.Error())
+				return
+			}
+			if !ready {
+				return
+			}
+		} else if c.indexWaitEnabled() && !c.indexWaitDone(job) {
 			return
 		}
 		// Finish WITHOUT a pre-apply: the segments were applied by
@@ -629,7 +776,10 @@ func (c *externalCollectionRefreshChecker) AggregateJobState(job *datapb.Externa
 		// Re-read rather than reuse the snapshot: the snapshot predates the
 		// marker and still carries whatever progress the ingest last reported.
 		entered := c.refreshMeta.GetJob(job.GetJobId())
-		if entered == nil || !c.groupPublicationReady(entered) || (c.indexWaitEnabled() && !c.indexWaitDone(entered)) {
+		if entered == nil || !c.groupPublicationReady(entered) {
+			return
+		}
+		if c.indexWaitEnabled() && !c.indexWaitDone(entered) {
 			return
 		}
 		c.finishAppliedJob(entered)
@@ -746,10 +896,8 @@ func (c *externalCollectionRefreshChecker) AggregateJobState(job *datapb.Externa
 	}
 }
 
-// ensureJobFinishedNotified calls onJobFinished for a finished job. The checker
-// is the single processing path, so this fires once per job per cycle; the
-// callback itself is idempotent (the manager short-circuits when source/spec
-// already match), so re-firing on a later tick before GC is harmless.
+// ensureJobFinishedNotified retries the idempotent publication callback once
+// per checker pass after the job's segments have been applied.
 func (c *externalCollectionRefreshChecker) ensureJobFinishedNotified(job *datapb.ExternalCollectionRefreshJob) {
 	if c.onJobFinished == nil {
 		return
@@ -775,8 +923,7 @@ func (c *externalCollectionRefreshChecker) ensureJobFinishedNotified(job *datapb
 	// schema must describe them - Failed only says the wait did not finish in
 	// budget. That is why the Failed path may not claim the publish dedup key;
 	// see handleJobFailed.
-	if latestJob.GetState() != indexpb.JobState_JobStateFinished &&
-		latestJob.GetIndexWaitStartedTime() == 0 && !latestJob.GetSegmentsApplied() {
+	if !refreshJobApplied(latestJob) || (latestJob.GetFrozenRefreshPhase() != phaseNone && latestJob.GetState() != indexpb.JobState_JobStateFinished) {
 		return
 	}
 	c.onJobFinished(c.ctx, latestJob)
@@ -842,6 +989,9 @@ func timeoutFailReason(job *datapb.ExternalCollectionRefreshJob) string {
 
 // tryTimeoutJob checks if job has exceeded timeout and marks it as failed.
 func (c *externalCollectionRefreshChecker) tryTimeoutJob(job *datapb.ExternalCollectionRefreshJob) {
+	if job.GetFrozenRefreshPhase() == phaseCommitting || job.GetFrozenRefreshPhase() == phaseAborting {
+		return
+	}
 	// Skip if StartTime is not set
 	if job.GetStartTime() == 0 || (job.GetSegmentsApplied() && job.GetIndexWaitStartedTime() == 0) {
 		return
@@ -861,6 +1011,11 @@ func (c *externalCollectionRefreshChecker) tryTimeoutJob(job *datapb.ExternalCol
 			mlog.Duration("age", age),
 			mlog.Duration("timeout", timeout))
 
+		if job.GetFrozenRefreshPhase() == phaseWaiting || job.GetFrozenRefreshPhase() == phasePreparing {
+			reason := fmt.Sprintf("timeout during frozen refresh %s; previous frozen generation remains intact and serving", job.GetFrozenRefreshPhase())
+			c.abortFrozenRefresh(job, reason)
+			return
+		}
 		applied, err := c.refreshMeta.UpdateJobState(
 			job.GetJobId(),
 			indexpb.JobState_JobStateFailed,
@@ -925,7 +1080,7 @@ func (c *externalCollectionRefreshChecker) checkGC(job *datapb.ExternalCollectio
 	endTime := time.UnixMilli(job.GetEndTime())
 	age := time.Since(endTime)
 
-	if age > retention {
+	if age > retention && (c.canGCJob == nil || c.canGCJob(job)) {
 		mlog.Info(c.ctx, "external collection job has reached GC retention",
 			mlog.FieldJobID(job.GetJobId()),
 			mlog.FieldCollectionID(job.GetCollectionId()),
@@ -947,5 +1102,112 @@ func (c *externalCollectionRefreshChecker) checkGC(job *datapb.ExternalCollectio
 		if c.onJobGC != nil {
 			c.onJobGC(job.GetJobId())
 		}
+	}
+}
+
+func (c *externalCollectionRefreshChecker) abortFrozenRefresh(job *datapb.ExternalCollectionRefreshJob, reason string) {
+	applied, err := c.refreshMeta.BeginFrozenRefreshAbort(job.GetJobId(), reason)
+	if err != nil || !applied {
+		return
+	}
+	c.driveFrozenRefresh(c.refreshMeta.GetJob(job.GetJobId()), false)
+}
+
+// Only the checker drives segment mutations. Each phase is persisted before
+// its first side effect and can be replayed independently of the previous phase.
+func (c *externalCollectionRefreshChecker) driveFrozenRefresh(job *datapb.ExternalCollectionRefreshJob, withPublish bool) {
+	id, collectionID := job.GetJobId(), job.GetCollectionId()
+	for job != nil && !terminalRefreshJob(job) {
+		var applied bool
+		var err error
+		switch job.GetFrozenRefreshPhase() {
+		case phaseNone:
+			applied, err = c.refreshMeta.BeginFrozenRefreshPrepare(id)
+		case phasePreparing:
+			if locked, reason := c.refreshMeta.LockedFrozenRefreshDecision(id); locked == phaseAborting {
+				applied, err = c.refreshMeta.BeginFrozenRefreshAbort(id, reason)
+				break
+			}
+			if err = c.applyJobInfo(c.ctx, job); err != nil {
+				var partial *frozenPrepareWriteError
+				if errors.As(err, &partial) {
+					c.partialPrepares[id] = partial
+					break
+				}
+				// Plan/segment validation uses internal invariant errors or a
+				// terminal readiness code. Retry dependency I/O until timeout.
+				if !errors.Is(err, merr.ErrServiceInternal) && !isTerminalFrozenRefreshError(err) {
+					break
+				}
+				applied, err = c.refreshMeta.BeginFrozenRefreshAbort(id, err.Error())
+				break
+			}
+			delete(c.partialPrepares, id)
+			applied, err = c.refreshMeta.MarkFrozenRefreshWaiting(id, withPublish)
+			if applied {
+				if clearErr := c.refreshMeta.ClearTaskResultsByJobID(id); clearErr != nil {
+					mlog.Warn(c.ctx, "failed to clear staged frozen refresh task results", mlog.FieldJobID(id), mlog.Err(clearErr))
+				}
+			}
+		case phaseWaiting:
+			if locked, reason := c.refreshMeta.LockedFrozenRefreshDecision(id); locked == phaseCommitting {
+				applied, err = c.refreshMeta.BeginFrozenRefreshCommit(id)
+				break
+			} else if locked == phaseAborting {
+				applied, err = c.refreshMeta.BeginFrozenRefreshAbort(id, reason)
+				break
+			}
+			var ready bool
+			ready, err = c.waitForFrozenRefresh(job)
+			if err != nil {
+				applied, err = c.refreshMeta.BeginFrozenRefreshAbort(id, err.Error())
+				break
+			}
+			if !ready {
+				return
+			}
+			applied, err = c.refreshMeta.BeginFrozenRefreshCommit(id)
+		case phaseCommitting:
+			if err = commitFrozenRefreshSegments(c.ctx, c.mt, collectionID, id); err != nil {
+				break
+			}
+			if c.mt.RecomputeFrozenDataView != nil {
+				if err = c.mt.RecomputeFrozenDataView(c.ctx, collectionID); err != nil && !errors.Is(err, merr.ErrCollectionNotFound) {
+					break
+				}
+				err = nil
+			}
+			if c.publishSchema != nil {
+				if err = c.publishSchema(c.ctx, job); err != nil {
+					break
+				}
+			}
+			if withPublish && c.publishJobInfo != nil {
+				if err = c.publishJobInfo(c.ctx, job); err != nil && !errors.Is(err, merr.ErrCollectionNotFound) {
+					break
+				}
+				err = nil
+			}
+			c.finishAppliedJob(job)
+			return
+		case phaseAborting:
+			applied, err = abortFrozenRefreshJob(c.ctx, c.mt, c.refreshMeta, job, c.partialPrepares[id])
+			if applied {
+				delete(c.partialPrepares, id)
+				if c.onJobFailed != nil {
+					c.onJobFailed(id)
+				}
+			}
+		default:
+			return
+		}
+		if err != nil {
+			mlog.Warn(c.ctx, "frozen refresh phase pending", mlog.FieldJobID(id), mlog.String("phase", job.GetFrozenRefreshPhase().String()), mlog.Err(err))
+			return
+		}
+		if !applied {
+			return
+		}
+		job = c.refreshMeta.GetJob(id)
 	}
 }

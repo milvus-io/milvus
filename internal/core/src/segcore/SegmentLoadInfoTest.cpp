@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <initializer_list>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <set>
@@ -41,11 +42,314 @@
 #include "pb/segcore.pb.h"
 #include "segcore/SegmentLoadInfo.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
+#include "segcore/SourceLocationMap.h"
 #include "segcore/Types.h"
 #include "storage/loon_ffi/util.h"
 
 using namespace milvus;
 using namespace milvus::segcore;
+
+namespace {
+using milvus_storage::api::ColumnGroup;
+using milvus_storage::api::ColumnGroupFile;
+using milvus_storage::api::ColumnGroups;
+
+SchemaPtr
+SourceLocationTestSchema() {
+    proto::schema::CollectionSchema wire;
+    wire.set_external_source("s3://endpoint/bucket");
+    wire.set_external_spec("{}");
+    auto* mode = wire.add_properties();
+    mode->set_key("external.no_raw_data_mode");
+    mode->set_value("true");
+    auto add_field = [&](int64_t id, const std::string& name) {
+        auto* field = wire.add_fields();
+        field->set_fieldid(id);
+        field->set_name(name);
+        field->set_data_type(proto::schema::Int64);
+        return field;
+    };
+    add_field(100, "__virtual_pk__")->set_is_primary_key(true);
+    add_field(101, "vector_source")->set_external_field("embedding");
+    add_field(102, "scalar_source")->set_external_field("label");
+    add_field(103, "generated")->set_is_function_output(true);
+    auto* builtin = add_field(104, "__source_location__");
+    builtin->set_data_type(proto::schema::VarChar);
+    auto* length = builtin->add_type_params();
+    length->set_key("max_length");
+    length->set_value("8192");
+    return Schema::ParseFrom(wire);
+}
+
+std::shared_ptr<ColumnGroup>
+SourceLocationGroup(std::vector<std::string> columns,
+                    std::vector<ColumnGroupFile> files) {
+    auto group = std::make_shared<ColumnGroup>();
+    group->format = "parquet";
+    group->columns = std::move(columns);
+    group->files = std::move(files);
+    return group;
+}
+}  // namespace
+
+TEST(SourceLocationMapTest, ResolvesOrderedRowsAcrossFragments) {
+    const std::string first = "s3://endpoint/bucket/a.parquet";
+    const std::string second = "s3://endpoint/bucket/b.parquet";
+    const auto schema = SourceLocationTestSchema();
+    const auto map = SourceLocationMap::Build(
+        *schema,
+        {SourceLocationGroup(
+            {"embedding"},
+            {{first, 7, 9, {}}, {second, 50, 51, {}}, {first, 7, 9, {}}})},
+        5);
+
+    const int64_t offsets[] = {4, 2, 0, 3, 1, 2};
+    EXPECT_EQ(map.Resolve(offsets, 6, 10000),
+              (std::vector<std::string>{first + "#row=8",
+                                        second + "#row=50",
+                                        first + "#row=7",
+                                        first + "#row=7",
+                                        first + "#row=8",
+                                        second + "#row=50"}));
+    EXPECT_EQ(map.FragmentCount(), 3);
+}
+
+TEST(SourceLocationMapTest, SelectsOriginalGroupsUsingFullLogicalSchema) {
+    const std::string uri = "s3://endpoint/bucket/a.parquet";
+    const auto schema = SourceLocationTestSchema();
+    const SealedFieldLayout layout(schema, LoadScope({100, 104}, {104}));
+    ASSERT_EQ(layout.get_field_ids(),
+              (std::vector<FieldId>{FieldId(100), FieldId(104)}));
+    EXPECT_TRUE(layout.is_no_raw_data_mode());
+    EXPECT_TRUE(layout.IsSourceLocationField(FieldId(104)));
+    EXPECT_EQ(layout.get_source_location_field_id(), FieldId(104));
+    EXPECT_FALSE(layout.ShouldLoadField(FieldId(104)));
+
+    const auto physical = layout.MakePhysicalSchema();
+    ASSERT_EQ(physical->get_field_ids(), layout.get_field_ids());
+    EXPECT_TRUE(physical->is_no_raw_data_mode());
+    EXPECT_FALSE(physical->ShouldLoadRawField(FieldId(104)));
+    const SealedFieldLayout without_builtin(schema, LoadScope({100, 103}));
+    const auto physical_without_builtin = without_builtin.MakePhysicalSchema();
+    ASSERT_FALSE(physical_without_builtin->has_field(FieldId(104)));
+    EXPECT_TRUE(physical_without_builtin->IsSourceLocationField(FieldId(104)));
+    EXPECT_TRUE(physical_without_builtin->is_function_output(FieldId(103)));
+
+    const ColumnGroups groups{
+        SourceLocationGroup({"103"}, {{"generated/file", 0, 1, {}}}),
+        SourceLocationGroup({"label"}, {{uri, 7, 9, {}}, {uri, 7, 9, {}}}),
+        SourceLocationGroup({"embedding"}, {{uri, 7, 9, {}}, {uri, 7, 9, {}}})};
+    const auto map =
+        SourceLocationMap::Build(layout.logical_schema(), groups, 4);
+    const int64_t offsets[] = {0, 1, 2, 3};
+    EXPECT_EQ(
+        map.Resolve(offsets, 4, 10000),
+        (std::vector<std::string>{
+            uri + "#row=7", uri + "#row=8", uri + "#row=7", uri + "#row=8"}));
+    EXPECT_EQ(map.FragmentCount(), 2);
+}
+
+TEST(SourceLocationMapTest, RejectsAmbiguousOrAbsentSourceOwnership) {
+    const ColumnGroupFile file{"s3://endpoint/bucket/a.parquet", 0, 1, {}};
+    const auto schema = SourceLocationTestSchema();
+    auto unsupported = SourceLocationGroup({"embedding"}, {file});
+    unsupported->format = "vortex";
+    const std::vector<ColumnGroups> invalid{
+        {},
+        {nullptr},
+        {SourceLocationGroup({}, {file})},
+        {SourceLocationGroup({"103"}, {file})},
+        {SourceLocationGroup({"embedding", "103"}, {file})},
+        {SourceLocationGroup({"embedding", "unknown"}, {file})},
+        {unsupported},
+    };
+    for (const auto& groups : invalid) {
+        EXPECT_THROW(SourceLocationMap::Build(*schema, groups, 1),
+                     SegcoreError);
+    }
+
+    auto wire = schema->ToProto();
+    wire.mutable_properties(0)->set_value("false");
+    const auto disabled = Schema::ParseFrom(wire);
+    EXPECT_THROW(
+        SourceLocationMap::Build(
+            *disabled, {SourceLocationGroup({"embedding"}, {file})}, 1),
+        SegcoreError);
+    wire.mutable_properties(0)->set_value("true");
+    wire.mutable_fields(1)->set_external_field("103");
+    const auto colliding = Schema::ParseFrom(wire);
+    EXPECT_THROW(SourceLocationMap::Build(
+                     *colliding, {SourceLocationGroup({"103"}, {file})}, 1),
+                 SegcoreError);
+
+    wire.mutable_fields(1)->set_external_field("label");
+    const auto duplicate = Schema::ParseFrom(wire);
+    EXPECT_THROW(SourceLocationMap::Build(
+                     *duplicate, {SourceLocationGroup({"label"}, {file})}, 1),
+                 SegcoreError);
+}
+
+TEST(SourceLocationMapTest, RequiresIdenticalOrderedSourceRanges) {
+    const ColumnGroupFile a{"s3://endpoint/bucket/a.parquet", 7, 9, {}};
+    const ColumnGroupFile b{"s3://endpoint/bucket/b.parquet", 12, 15, {}};
+    const ColumnGroupFile different_range{a.path, 6, 8, {}};
+    const auto schema = SourceLocationTestSchema();
+    const auto original = SourceLocationGroup({"embedding"}, {a, b, a});
+    const std::vector<std::vector<ColumnGroupFile>> alternatives{
+        {b, a, a}, {a, b}, {a, b, different_range}};
+    for (const auto& files : alternatives) {
+        EXPECT_THROW(
+            SourceLocationMap::Build(
+                *schema, {original, SourceLocationGroup({"label"}, files)}, 7),
+            SegcoreError);
+    }
+}
+
+TEST(SourceLocationMapTest, RejectsInvalidPhysicalRanges) {
+    const std::string uri = "s3://endpoint/bucket/a.parquet";
+    const auto schema = SourceLocationTestSchema();
+    const auto max = std::numeric_limits<int64_t>::max();
+    const std::vector<std::vector<ColumnGroupFile>> invalid{
+        {},
+        {{uri, -1, 1, {}}},
+        {{uri, 3, 2, {}}},
+        {{uri, 0, 0, {}}},
+        {{uri, 0, max, {}}, {uri, 0, 1, {}}},
+        {{uri, 1, 3, {}}},
+    };
+    for (const auto& files : invalid) {
+        EXPECT_THROW(
+            SourceLocationMap::Build(
+                *schema, {SourceLocationGroup({"embedding"}, files)}, 1),
+            SegcoreError);
+    }
+    const ColumnGroups groups{
+        SourceLocationGroup({"embedding"}, {{uri, 0, 1, {}}})};
+    for (const auto rows : {0, -1}) {
+        EXPECT_THROW(SourceLocationMap::Build(*schema, groups, rows),
+                     SegcoreError);
+    }
+}
+
+TEST(SourceLocationMapTest, PreservesPhysicalUriIdentity) {
+    const auto schema = SourceLocationTestSchema();
+    const std::vector<std::string> uris{
+        "s3://endpoint-a:9000/bucket/a%20b//./../d%23%3F%E9%9B%AA.parquet",
+        "s3://endpoint-a:9000/bucket/a%2520b//./../d%23%3F%E9%9B%AA.parquet",
+        "s3://endpoint-b:9000/bucket/a%20b//./../d%23%3F%E9%9B%AA.parquet",
+    };
+    const auto map = SourceLocationMap::Build(
+        *schema,
+        {SourceLocationGroup(
+            {"embedding"},
+            {{uris[0], 0, 1, {}}, {uris[1], 0, 1, {}}, {uris[2], 0, 1, {}}})},
+        3);
+    const int64_t offsets[] = {0, 1, 2};
+    EXPECT_EQ(map.Resolve(offsets, 3, 10000),
+              (std::vector<std::string>{
+                  uris[0] + "#row=0", uris[1] + "#row=0", uris[2] + "#row=0"}));
+}
+
+TEST(SourceLocationMapTest, RejectsMalformedUrisWithoutExposingSecrets) {
+    const auto schema = SourceLocationTestSchema();
+    for (const auto* uri : {"volume://host/bucket/key",
+                            "s3:///bucket/key",
+                            "s3://host:bad/bucket/key",
+                            "s3://host/bucket",
+                            "s3://host/bucket/",
+                            "s3://host//key",
+                            "s3://host/bucket/a b",
+                            "s3://host/bucket/a%bad%",
+                            "s3://user:secret@host/bucket/key",
+                            "s3://@host/bucket/key",
+                            "s3://host/bucket/key?signature=secret",
+                            "s3://host/bucket/key?",
+                            "s3://host/bucket/key#"}) {
+        try {
+            static_cast<void>(SourceLocationMap::Build(
+                *schema,
+                {SourceLocationGroup({"embedding"}, {{uri, 0, 1, {}}})},
+                1));
+            ADD_FAILURE() << "malformed URI was accepted";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), DataFormatBroken);
+            EXPECT_EQ(std::string(error.what()).find("secret"),
+                      std::string::npos);
+        }
+    }
+}
+
+TEST(SourceLocationMapTest, RejectsInvalidOffsetBatches) {
+    const std::string uri = "s3://endpoint/bucket/a.parquet";
+    const auto schema = SourceLocationTestSchema();
+    const auto map = SourceLocationMap::Build(
+        *schema, {SourceLocationGroup({"embedding"}, {{uri, 1, 3, {}}})}, 2);
+    const int64_t negative = -1;
+    const int64_t end = 2;
+    EXPECT_THROW(map.Resolve(&negative, 1, 10000), SegcoreError);
+    EXPECT_THROW(map.Resolve(&end, 1, 10000), SegcoreError);
+    EXPECT_THROW(map.Resolve(nullptr, 1, 10000), SegcoreError);
+    EXPECT_THROW(map.Resolve(nullptr, -1, 10000), SegcoreError);
+    EXPECT_TRUE(map.Resolve(nullptr, 0, 0).empty());
+    EXPECT_TRUE(map.Resolve(&negative, 0, 0).empty());
+}
+
+TEST(SourceLocationMapTest, UsesExactBytesAcrossDecimalDigitBoundaries) {
+    const std::string uri = "s3://endpoint/bucket/a.parquet";
+    const auto schema = SourceLocationTestSchema();
+    const auto map = SourceLocationMap::Build(
+        *schema,
+        {SourceLocationGroup({"embedding"},
+                             {{uri, 9, 11, {}}, {uri, 99, 101, {}}})},
+        4);
+    const int64_t offsets[] = {0, 1, 2, 3, 0};
+    const auto total_bytes = 5 * (uri.size() + 5) + 1 + 2 + 2 + 3 + 1;
+    EXPECT_EQ(map.MaxLocationBytes(), uri.size() + 5 + 3);
+    EXPECT_EQ(map.Resolve(offsets, 5, total_bytes),
+              (std::vector<std::string>{uri + "#row=9",
+                                        uri + "#row=10",
+                                        uri + "#row=99",
+                                        uri + "#row=100",
+                                        uri + "#row=9"}));
+    EXPECT_THROW(map.Resolve(offsets, 5, total_bytes - 1), SegcoreError);
+    EXPECT_THROW(map.Resolve(offsets, 5, 0), SegcoreError);
+}
+
+TEST(SourceLocationMapTest, BoundsEncodedLocatorLengthAtBuild) {
+    const auto schema = SourceLocationTestSchema();
+    std::string uri = "s3://endpoint/bucket/";
+    uri.resize(8192 - 5 - 2, 'a');
+    const auto map = SourceLocationMap::Build(
+        *schema, {SourceLocationGroup({"embedding"}, {{uri, 9, 11, {}}})}, 2);
+    const int64_t offset = 1;
+    EXPECT_EQ(map.MaxLocationBytes(), 8192);
+    EXPECT_EQ(map.Resolve(&offset, 1, 8192),
+              (std::vector<std::string>{uri + "#row=10"}));
+    uri.push_back('a');
+    EXPECT_THROW(SourceLocationMap::Build(
+                     *schema,
+                     {SourceLocationGroup({"embedding"}, {{uri, 9, 11, {}}})},
+                     2),
+                 SegcoreError);
+}
+
+TEST(SourceLocationMapTest, FragmentStorageIsIndependentOfPhysicalRowCount) {
+    const std::string uri = "s3://endpoint/bucket/a.parquet";
+    const auto schema = SourceLocationTestSchema();
+    const auto large = std::numeric_limits<int64_t>::max();
+    const auto small_map = SourceLocationMap::Build(
+        *schema, {SourceLocationGroup({"embedding"}, {{uri, 0, 1, {}}})}, 1);
+    const auto large_map = SourceLocationMap::Build(
+        *schema,
+        {SourceLocationGroup({"embedding"}, {{uri, 0, large, {}}})},
+        large);
+    EXPECT_EQ(large_map.FragmentCount(), 1);
+    EXPECT_EQ(large_map.MemoryUsage(), small_map.MemoryUsage());
+    EXPECT_GE(large_map.MemoryUsage(), uri.size());
+    const int64_t offset = large - 1;
+    EXPECT_EQ(large_map.Resolve(&offset, 1, 10000),
+              (std::vector<std::string>{uri + "#row=9223372036854775806"}));
+}
 
 TEST(LoonManifestPathTest, IsSameLoonManifestPathComparesRevision) {
     const std::string manifest = R"({"ver":3,"base_path":"files/b"})";
@@ -374,6 +678,40 @@ TEST_F(SegmentLoadInfoTest,
                   INDEX_STORE_PATH_VERSION_COLLECTION_ROOTED);
 }
 
+TEST_F(SegmentLoadInfoTest, OrdinaryIndexConversionResolvesWarmupPrecedence) {
+    auto wire = schema_->ToProto();
+    auto* vector_policy = wire.add_properties();
+    vector_policy->set_key(WARMUP_VECTOR_INDEX_KEY);
+    vector_policy->set_value("sync");
+    auto* scalar_policy = wire.add_properties();
+    scalar_policy->set_key(WARMUP_SCALAR_INDEX_KEY);
+    scalar_policy->set_value("disable");
+    const auto schema = Schema::ParseFrom(wire);
+    const auto preloaded = LoadFieldsFor(schema);
+    const auto unhinted =
+        std::make_shared<const SealedFieldLayout>(schema, LoadScope({101}));
+    SegmentLoadInfo info(proto_, schema_);
+    auto vec = proto_.index_infos(0);
+    auto scalar = proto_.index_infos(1);
+    const auto convert = [&](const auto& index,
+                             const SealedFieldLayoutPtr& fields) {
+        return info
+            .ConvertFieldIndexInfoToLoadIndexInfo(
+                &index, proto_.segmentid(), fields)
+            .warmup_policy;
+    };
+    EXPECT_EQ(convert(vec, LoadFieldsFor(schema_)), "");
+    EXPECT_EQ(convert(vec, preloaded), "sync");
+    EXPECT_EQ(convert(scalar, preloaded), "disable");
+    auto* per_index = vec.add_index_params();
+    per_index->set_key(index::WARMUP);
+    per_index->set_value("async");
+    EXPECT_EQ(convert(vec, preloaded), "async");
+    EXPECT_EQ(convert(vec, unhinted), "disable");
+    per_index->set_value("");
+    EXPECT_EQ(convert(vec, preloaded), "sync");
+}
+
 TEST_F(SegmentLoadInfoTest, BuildCacheDefersFileAwareResourceEstimate) {
     proto::segcore::SegmentLoadInfo proto;
     proto.set_segmentid(100);
@@ -508,6 +846,62 @@ TEST_F(SegmentLoadInfoTest,
     EXPECT_EQ(diff.indexes_to_replace[FieldId(101)][0].index_id, 2001);
     EXPECT_EQ(diff.indexes_to_drop.size(), 1);
     EXPECT_TRUE(diff.indexes_to_drop.count(FieldId(101)) > 0);
+}
+
+TEST_F(SegmentLoadInfoTest, NoRawDataReplacesChangedANNBuildIdentity) {
+    struct Case {
+        bool enabled;
+        int64_t build_id;
+        int64_t version;
+        bool replace;
+    };
+    for (const auto& input : {Case{true, 2001, 1, false},
+                              Case{true, 2002, 1, true},
+                              Case{true, 2001, 2, true},
+                              Case{false, 2002, 2, false}}) {
+        auto wire = SourceLocationTestSchema()->ToProto();
+        wire.mutable_properties(0)->set_value(input.enabled ? "true" : "false");
+        auto* field = wire.mutable_fields(1);
+        field->set_data_type(proto::schema::FloatVector);
+        auto* dim = field->add_type_params();
+        dim->set_key("dim");
+        dim->set_value("8");
+        auto schema = Schema::ParseFrom(wire);
+        proto::segcore::SegmentLoadInfo initial;
+        initial.set_segmentid(100);
+        initial.set_num_of_rows(4);
+        initial.set_manifest_path("/unchanged/manifest");
+        auto* index = initial.add_index_infos();
+        index->set_fieldid(101);
+        index->set_indexid(1001);
+        index->set_buildid(2001);
+        index->set_index_version(1);
+        index->add_index_file_paths("/retained/index");
+        auto* type = index->add_index_params();
+        type->set_key("index_type");
+        type->set_value("HNSW");
+        auto updated = initial;
+        updated.mutable_index_infos(0)->set_buildid(input.build_id);
+        updated.mutable_index_infos(0)->set_index_version(input.version);
+        SegmentLoadInfo current(initial, schema);
+        SegmentLoadInfo next(updated, schema);
+        auto groups = std::make_shared<ColumnGroups>();
+        current.SetColumnGroupsForTesting(groups);
+        next.SetColumnGroupsForTesting(groups);
+        current.CompactRuntimeInfoForManifest();
+        auto diff = current.ComputeDiff(next, LoadFieldsFor(schema));
+        EXPECT_EQ(diff.indexes_to_replace.count(FieldId(101)),
+                  input.replace ? 1 : 0);
+        EXPECT_TRUE(diff.indexes_to_load.empty());
+        EXPECT_TRUE(diff.indexes_to_drop.empty());
+        if (input.replace) {
+            ASSERT_EQ(diff.indexes_to_replace[FieldId(101)].size(), 1);
+            EXPECT_EQ(diff.indexes_to_replace[FieldId(101)][0].index_build_id,
+                      input.build_id);
+            EXPECT_EQ(diff.indexes_to_replace[FieldId(101)][0].index_version,
+                      input.version);
+        }
+    }
 }
 
 TEST_F(SegmentLoadInfoTest,
@@ -5179,5 +5573,182 @@ TEST_F(SegmentLoadInfoTest, ExternalInterimGroupsFollowVectorIndexWarmup) {
         for (const auto& group : split_plan.interim_indexes_to_build) {
             EXPECT_EQ(group.size(), 1);
         }
+    }
+}
+
+TEST_F(SegmentLoadInfoTest, BuildCacheDoesNotMutateMissingIndexTypeParam) {
+    proto::schema::CollectionSchema wire;
+    wire.set_external_source("s3://endpoint/bucket");
+    wire.set_external_spec(R"({"format":"parquet"})");
+    auto* mode = wire.add_properties();
+    mode->set_key("external.no_raw_data_mode");
+    mode->set_value("true");
+    auto* pk = wire.add_fields();
+    pk->set_fieldid(100);
+    pk->set_name("__virtual_pk__");
+    pk->set_data_type(proto::schema::Int64);
+    pk->set_is_primary_key(true);
+    auto* vec = wire.add_fields();
+    vec->set_fieldid(101);
+    vec->set_name("vec");
+    vec->set_data_type(proto::schema::FloatVector);
+    vec->set_external_field("vec");
+    auto* dim = vec->add_type_params();
+    dim->set_key("dim");
+    dim->set_value("8");
+    auto* builtin = wire.add_fields();
+    builtin->set_fieldid(102);
+    builtin->set_name("__source_location__");
+    builtin->set_data_type(proto::schema::VarChar);
+    auto* length = builtin->add_type_params();
+    length->set_key("max_length");
+    length->set_value("8192");
+    auto schema = Schema::ParseFrom(wire);
+
+    proto::segcore::SegmentLoadInfo proto;
+    proto.set_segmentid(1);
+    proto.set_num_of_rows(4);
+    auto* idx = proto.add_index_infos();
+    idx->set_fieldid(101);
+    idx->set_indexid(10);
+    idx->set_buildid(20);
+    idx->set_index_version(1);
+    idx->set_num_rows(4);
+    idx->set_enable_index(true);
+    idx->add_index_file_paths("dummy.idx");
+
+    // Without index_type, BuildCache must NOT insert an empty index_type key
+    // into index_params via operator[], so VecIndexLoadResource sees the
+    // missing key and fails with "index type is empty".
+    try {
+        SegmentLoadInfo load_info(proto, schema);
+        FAIL() << "expected SegcoreError for missing index_type";
+    } catch (const SegcoreError& error) {
+        EXPECT_NE(std::string(error.what()).find("index type is empty"),
+                  std::string::npos);
+    }
+
+    auto* type_param = idx->add_index_params();
+    type_param->set_key(index::INDEX_TYPE);
+    type_param->set_value("HNSW");
+    auto* metric_param = idx->add_index_params();
+    metric_param->set_key("metric_type");
+    metric_param->set_value("L2");
+    SegmentLoadInfo valid_info(proto, schema);
+    const auto& required = valid_info.GetRequiredANNIndexes(FieldId(101));
+    ASSERT_EQ(required.size(), 1u);
+    EXPECT_EQ(required[0].type, "HNSW");
+
+    // In no-raw-data mode, a vector FieldIndexInfo without artifact files must
+    // fail closed with DataFormatBroken instead of being silently skipped.
+    idx->clear_index_file_paths();
+    try {
+        SegmentLoadInfo empty_artifact_info(proto, schema);
+        FAIL() << "expected DataFormatBroken for artifact-free vector index";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), DataFormatBroken);
+    }
+}
+
+TEST_F(SegmentLoadInfoTest, NoRawDataSkipsInterimIndexPlanning) {
+    const auto groups = MakeExternalColumnGroups(
+        {{{"vec_101", "vec_111"}, {"vectors.parquet"}}});
+    for (const bool no_raw_data : {false, true}) {
+        SCOPED_TRACE(no_raw_data);
+        proto::schema::CollectionSchema wire;
+        wire.set_external_source("s3://endpoint/bucket");
+        wire.set_external_spec(R"({"format":"parquet"})");
+        if (no_raw_data) {
+            auto* mode = wire.add_properties();
+            mode->set_key("external.no_raw_data_mode");
+            mode->set_value("true");
+        }
+        auto* pk = wire.add_fields();
+        pk->set_fieldid(100);
+        pk->set_name("__virtual_pk__");
+        pk->set_data_type(proto::schema::Int64);
+        pk->set_is_primary_key(true);
+        for (int64_t fid : {101, 111}) {
+            auto* vec = wire.add_fields();
+            vec->set_fieldid(fid);
+            vec->set_name("vec_" + std::to_string(fid));
+            vec->set_data_type(proto::schema::FloatVector);
+            vec->set_external_field("vec_" + std::to_string(fid));
+            auto* dim = vec->add_type_params();
+            dim->set_key("dim");
+            dim->set_value("8");
+        }
+        if (no_raw_data) {
+            auto* builtin = wire.add_fields();
+            builtin->set_fieldid(102);
+            builtin->set_name("__source_location__");
+            builtin->set_data_type(proto::schema::VarChar);
+            auto* length = builtin->add_type_params();
+            length->set_key("max_length");
+            length->set_value("8192");
+        }
+        auto schema = Schema::ParseFrom(wire);
+
+        auto load_proto = MakeManifestProto("/manifest/v1");
+        load_proto.set_num_of_rows(1000);
+        const auto fields = std::make_shared<const SealedFieldLayout>(
+            schema, LoadScope({100, 101, 111}, {101, 111}));
+        SegmentLoadInfo info(load_proto, fields);
+        info.SetColumnGroupsForTesting(groups);
+        const auto plan = info.GetLoadDiff(fields);
+        if (no_raw_data) {
+            EXPECT_TRUE(plan.interim_indexes_to_build.empty());
+        } else {
+            EXPECT_FALSE(plan.interim_indexes_to_build.empty());
+        }
+    }
+}
+
+TEST_F(SegmentLoadInfoTest, NoRawDataRejectsIndexParamsOnlyVectorIndex) {
+    proto::schema::CollectionSchema wire;
+    wire.set_external_source("s3://endpoint/bucket");
+    wire.set_external_spec(R"({"format":"parquet"})");
+    auto* mode = wire.add_properties();
+    mode->set_key("external.no_raw_data_mode");
+    mode->set_value("true");
+    auto* pk = wire.add_fields();
+    pk->set_fieldid(100);
+    pk->set_name("pk");
+    pk->set_data_type(proto::schema::Int64);
+    pk->set_is_primary_key(true);
+    auto* vec = wire.add_fields();
+    vec->set_fieldid(101);
+    vec->set_name("vec");
+    vec->set_data_type(proto::schema::FloatVector);
+    vec->set_external_field("vec");
+    auto* dim = vec->add_type_params();
+    dim->set_key("dim");
+    dim->set_value("8");
+    auto* builtin = wire.add_fields();
+    builtin->set_fieldid(102);
+    builtin->set_name("__source_location__");
+    builtin->set_data_type(proto::schema::VarChar);
+    auto* length = builtin->add_type_params();
+    length->set_key("max_length");
+    length->set_value("8192");
+    auto schema = Schema::ParseFrom(wire);
+
+    auto load_proto = MakeManifestProto("/manifest/v1");
+    load_proto.set_num_of_rows(100);
+    auto* idx = load_proto.add_index_infos();
+    idx->set_fieldid(101);
+    idx->set_indexid(10);
+    idx->set_buildid(100);
+    idx->add_index_file_paths("index_files/100/1/1/100/indexParams");
+    auto* itype = idx->add_index_params();
+    itype->set_key("index_type");
+    itype->set_value("HNSW");
+
+    try {
+        SegmentLoadInfo info(load_proto, schema);
+        FAIL() << "indexParams-only vector index must fail fast with "
+                  "DataFormatBroken";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), DataFormatBroken);
     }
 }

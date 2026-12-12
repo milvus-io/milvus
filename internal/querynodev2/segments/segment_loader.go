@@ -295,7 +295,7 @@ func (loader *segmentLoader) Load(ctx context.Context,
 	for _, info := range infos {
 		loadInfo := info
 
-		if err := prepareIndexLoadParams(loadInfo.GetIndexInfos()); err != nil {
+		if err := prepareIndexLoadParams(collection.Schema(), loadInfo.GetIndexInfos()); err != nil {
 			return nil, err
 		}
 
@@ -431,7 +431,7 @@ func (loader *segmentLoader) prepare(ctx context.Context, segmentType SegmentTyp
 func PrepareSegmentLoadInfo(info *querypb.SegmentLoadInfo, schema *schemapb.CollectionSchema) (*querypb.SegmentLoadInfo, error) {
 	prepared := proto.Clone(withoutJSONFlatIndexes(info, schema)).(*querypb.SegmentLoadInfo)
 	configureUseTakeForOutput(prepared, schema)
-	if err := prepareIndexLoadParams(prepared.GetIndexInfos()); err != nil {
+	if err := prepareIndexLoadParams(schema, prepared.GetIndexInfos()); err != nil {
 		return nil, err
 	}
 	return prepared, nil
@@ -2073,10 +2073,26 @@ func estimateLoadingResourceUsageOfSegment(schema *schemapb.CollectionSchema, lo
 // info reaches segcore. Both full-load (Load) and Reopen call this; skipping it
 // on Reopen was the root cause of issue #51249 (segcore asserts
 // "param num_load_thread is empty" while loading a DISKANN index).
-func prepareIndexLoadParams(indexInfos []*querypb.FieldIndexInfo) error {
+func prepareIndexLoadParams(schema *schemapb.CollectionSchema, indexInfos []*querypb.FieldIndexInfo) error {
+	requiredVectors := typeutil.NewSet[int64]()
+	if typeutil.IsExternalCollectionNoRawDataMode(schema) {
+		for _, field := range typeutil.GetAllFieldSchemas(schema) {
+			if indexparamcheck.RequiresNoRawDataANNIndex(schema, field) {
+				requiredVectors.Insert(field.GetFieldID())
+			}
+		}
+	}
 	for _, indexInfo := range indexInfos {
 		if indexInfo == nil {
 			continue
+		}
+		actualType := common.GetIndexType(indexInfo.GetIndexParams())
+		requiresANN := requiredVectors.Contain(indexInfo.GetFieldID())
+		if requiresANN {
+			_, conflict := indexparamcheck.ConflictingIndexType(actualType, indexInfo.GetIndexParams())
+			if conflict || !indexparamcheck.IsNoRawDataANNIndexType(actualType) {
+				return merr.WrapErrDataIntegrityMsg("invalid persisted ANN index type %q for no-raw-data field %d", actualType, indexInfo.GetFieldID())
+			}
 		}
 		indexParams := funcutil.KeyValuePair2Map(indexInfo.GetIndexParams())
 
@@ -2096,6 +2112,9 @@ func prepareIndexLoadParams(indexInfos []*querypb.FieldIndexInfo) error {
 			return err
 		}
 
+		if requiresANN && indexParams[common.IndexTypeKey] != actualType {
+			return merr.WrapErrDataIntegrityMsg("node-local load parameters change persisted ANN index type from %q to %q for field %d", actualType, indexParams[common.IndexTypeKey], indexInfo.GetFieldID())
+		}
 		indexInfo.IndexParams = funcutil.Map2KeyValuePair(indexParams)
 	}
 	return nil

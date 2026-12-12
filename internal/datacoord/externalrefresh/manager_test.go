@@ -1497,7 +1497,7 @@ func TestExternalCollectionRefreshManager_ApplyFinishedJobSegmentsEmptyPaimonSna
 			}
 			mgr := &Manager{mt: mt, refreshMeta: refreshMeta}
 			readCalls := 0
-			read := mockey.Mock(packed.ReadFileInfosFromManifestPath).To(func(manifest string, _ *indexpb.StorageConfig) ([]packed.FileInfo, error) {
+			read := mockey.Mock(packed.ReadFileInfosFromManifestPath).To(func(manifest string, _ *indexpb.StorageConfig, _ ...bool) ([]packed.FileInfo, error) {
 				readCalls++
 				require.Equal(t, task.ExploreManifestPath, manifest)
 				return test.files, test.readErr
@@ -3498,7 +3498,7 @@ func TestForgetJob_SkipsCleanupWhenAlreadyHandled(t *testing.T) {
 
 	// Simulate a terminal path having already cleaned the job.
 	mgr.notifiedMu.Lock()
-	mgr.notifiedJobs[321] = struct{}{}
+	mgr.notifiedJobs[321] = true
 	mgr.cleanedJobs[321] = struct{}{}
 	mgr.notifiedMu.Unlock()
 
@@ -3605,4 +3605,364 @@ func TestHandleJobFinished_DroppedCollection(t *testing.T) {
 			assert.Equal(t, tc.finished, job.GetState() == indexpb.JobState_JobStateFinished)
 		})
 	}
+}
+
+func TestExploreExternalFiles_PropagatesNoRawDataMode(t *testing.T) {
+	paramtable.Init()
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("no_raw_data_mode=%v", enabled), func(t *testing.T) {
+			ms := metacache.NewMetaStore(nil)
+			const validSource = "s3://bucket/data"
+			const validSpec = `{"format":"parquet","extfs":{"cloud_provider":"aws","region":"us-west-2","access_key_id":"ak","access_key_value":"sk"}}`
+			schema := &schemapb.CollectionSchema{
+				Name:           "test_coll",
+				ExternalSource: validSource,
+				ExternalSpec:   validSpec,
+				Fields: []*schemapb.FieldSchema{
+					{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+					{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector, ExternalField: "vec"},
+				},
+			}
+			if enabled {
+				schema.Properties = []*commonpb.KeyValuePair{
+					{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"},
+				}
+			}
+			ms.PutCollection(&meta.CollectionInfo{ID: 100, Schema: schema})
+			mt := &meta.Meta{MetaStore: ms}
+			var captured packed.ExternalSpecContext
+			explore := mockey.Mock(packed.ExploreFilesReturnManifestPath).
+				To(func(_ []string, _ string, _ string, _ string, _ *indexpb.StorageConfig, extfs packed.ExternalSpecContext) ([]packed.FileInfo, string, error) {
+					captured = extfs
+					return []packed.FileInfo{{FilePath: "s3://bucket/data/raw%20%23%3F.parquet"}}, "explore/manifest", nil
+				}).Build()
+			defer explore.UnPatch()
+
+			mgr := NewExternalCollectionRefreshManager(
+				t.Context(), mt, nil, newStubScheduler(), &stubAllocator{nextID: 10},
+				createTestRefreshMeta(t), nil, testCollectionGetter(mt), nil, &recordingChunkManager{}, nil,
+			).(*Manager)
+
+			job := &datapb.ExternalCollectionRefreshJob{
+				JobId:          1,
+				CollectionId:   100,
+				ExternalSource: validSource,
+				ExternalSpec:   validSpec,
+			}
+			files, manifestPath, err := mgr.exploreExternalFiles(t.Context(), job)
+			require.NoError(t, err)
+			require.Len(t, files, 1)
+			require.Equal(t, "explore/manifest", manifestPath)
+			require.Equal(t, enabled, captured.NoRawDataMode)
+		})
+	}
+}
+
+func TestHandleJobFinished_UpdatesFrozenCollectionSchema(t *testing.T) {
+	calls := 0
+	var gotSource, gotSpec string
+	mgr := newManagerForPublish(t, "", func(_ context.Context, _ int64, source, spec string) error {
+		calls++
+		gotSource, gotSpec = source, spec
+		return nil
+	})
+	mgr.collectionGetter = func(context.Context, int64) (*meta.CollectionInfo, error) {
+		return &meta.CollectionInfo{
+			ID: 200,
+			Schema: &schemapb.CollectionSchema{
+				Name:           "frozen_coll",
+				ExternalSource: "s3://old",
+				ExternalSpec:   `{"format":"parquet","v":1}`,
+				Properties: []*commonpb.KeyValuePair{
+					{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"},
+					{Key: common.ExternalCollectionNoRawDataFrozenKey, Value: "true"},
+				},
+			},
+		}, nil
+	}
+	job := publishJob()
+	job.State = indexpb.JobState_JobStateInProgress
+	job.SegmentsApplied = true
+	mgr.handleJobFinished(context.Background(), job)
+	mgr.handleJobFinished(context.Background(), job)
+	assert.Equal(t, 1, calls, "frozen collection refresh must publish updated schema once")
+	assert.Equal(t, job.GetExternalSource(), gotSource)
+	assert.Equal(t, job.GetExternalSpec(), gotSpec)
+	assert.True(t, mgr.notifiedJobs[job.GetJobId()])
+}
+
+func TestChecker_FrozenRefreshWaitFlow(t *testing.T) {
+	paramtable.Init()
+	const (
+		collID = int64(200)
+		jobID  = int64(2001)
+		taskID = int64(2002)
+	)
+	frozenSchema := &schemapb.CollectionSchema{
+		Name:           "frozen_coll",
+		ExternalSource: "s3://bucket/new/",
+		ExternalSpec:   `{"format":"parquet"}`,
+		Properties: []*commonpb.KeyValuePair{
+			{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"},
+			{Key: common.ExternalCollectionNoRawDataFrozenKey, Value: "true"},
+		},
+	}
+
+	newEnv := func(schemaSource string, withTimeticks bool) (*externalCollectionRefreshChecker, *ExternalCollectionRefreshMeta, *meta.Meta, *int, *int, *int) {
+		refreshMeta := createTestRefreshMeta(t)
+
+		schema := proto.Clone(frozenSchema).(*schemapb.CollectionSchema)
+		schema.ExternalSource = schemaSource
+		mt := &meta.Meta{MetaStore: metacache.NewMetaStore(nil)}
+		mt.Segments = meta.NewSegmentsInfo(mt.MetaStore)
+		mt.RecomputeFrozenDataView = func(context.Context, int64) error { return nil }
+		mt.AddCollection(&meta.CollectionInfo{ID: collID, Schema: schema})
+
+		job := &datapb.ExternalCollectionRefreshJob{
+			JobId:          jobID,
+			CollectionId:   collID,
+			CollectionName: "frozen_coll",
+			ExternalSource: frozenSchema.GetExternalSource(),
+			ExternalSpec:   frozenSchema.GetExternalSpec(),
+			State:          indexpb.JobState_JobStateInProgress,
+			TaskIds:        []int64{taskID},
+			StartTime:      time.Now().UnixMilli(),
+		}
+		if withTimeticks {
+			job.TransformStartAfterTimeticks = map[string]uint64{"ch-0": 100}
+		}
+		require.NoError(t, refreshMeta.AddJob(job))
+		require.NoError(t, refreshMeta.AddTask(&datapb.ExternalCollectionRefreshTask{
+			TaskId:       taskID,
+			JobId:        jobID,
+			CollectionId: collID,
+			State:        indexpb.JobState_JobStateFinished,
+		}))
+
+		applyCalls, publishCalls, failCalls := 0, 0, 0
+		checker := NewRefreshChecker(
+			context.Background(),
+			mt,
+			nil,
+			refreshMeta,
+			make(chan struct{}),
+			nil,
+			func(context.Context, *datapb.ExternalCollectionRefreshJob) error {
+				applyCalls++
+				return nil
+			},
+			func(int64) { failCalls++ },
+			nil,
+			nil,
+		)
+		checker.publishJobInfo = func(context.Context, *datapb.ExternalCollectionRefreshJob) error {
+			publishCalls++
+			return nil
+		}
+		return checker, refreshMeta, mt, &applyCalls, &publishCalls, &failCalls
+	}
+
+	t.Run("waits_until_freeze_ready_before_publishing_schema", func(t *testing.T) {
+		for _, withTimeticks := range []bool{false, true} {
+			checker, refreshMeta, mt, applyCalls, publishCalls, failCalls := newEnv("s3://bucket/old/", withTimeticks)
+			validateCalls := 0
+			statsNudges := 0
+			schemaPublishes := 0
+			mt.NotifyFrozenStatsBuild = func(int64) { statsNudges++ }
+			mt.ValidateNoRawDataRefreshReady = func(context.Context, int64, int64) error {
+				validateCalls++
+				if validateCalls == 1 {
+					return merr.WrapErrServiceNotReadyMsg("index still building")
+				}
+				return nil
+			}
+			checker.publishSchema = func(_ context.Context, job *datapb.ExternalCollectionRefreshJob) error {
+				schemaPublishes++
+				mt.AddCollection(&meta.CollectionInfo{ID: collID, Schema: proto.Clone(frozenSchema).(*schemapb.CollectionSchema)})
+				return nil
+			}
+
+			// First tick prepares candidates, enters Waiting, checks readiness while schema stays on old source, and nudges stats.
+			checker.AggregateJobState(refreshMeta.GetJob(jobID))
+			assert.Equal(t, 1, *applyCalls)
+			assert.Equal(t, 1, validateCalls)
+			assert.Equal(t, 1, statsNudges)
+			assert.Zero(t, schemaPublishes)
+			assert.Zero(t, *publishCalls)
+			assert.Equal(t, "s3://bucket/old/", mt.GetCollection(collID).Schema.GetExternalSource())
+			assert.Equal(t, indexpb.JobState_JobStateInProgress, refreshMeta.GetJob(jobID).GetState())
+			assert.NotZero(t, refreshMeta.GetJob(jobID).GetIndexWaitStartedTime())
+
+			// Next validation succeeds; Committing publishes v2 schema and finishes without re-applying.
+			checker.AggregateJobState(refreshMeta.GetJob(jobID))
+			assert.Equal(t, 1, *applyCalls)
+			assert.Equal(t, 2, validateCalls)
+			assert.Equal(t, 1, schemaPublishes)
+			assert.Equal(t, frozenSchema.GetExternalSource(), mt.GetCollection(collID).Schema.GetExternalSource())
+			if withTimeticks {
+				assert.Equal(t, 1, *publishCalls)
+			}
+			assert.Zero(t, *failCalls)
+			assert.Equal(t, indexpb.JobState_JobStateFinished, refreshMeta.GetJob(jobID).GetState())
+		}
+	})
+
+	t.Run("fails_fast_on_terminal_build_error", func(t *testing.T) {
+		checker, refreshMeta, mt, _, _, failCalls := newEnv(frozenSchema.GetExternalSource(), true)
+		mt.ValidateNoRawDataRefreshReady = func(context.Context, int64, int64) error {
+			return merr.WrapErrIndexBuildFailedMsg("corrupt parquet")
+		}
+
+		checker.AggregateJobState(refreshMeta.GetJob(jobID))
+		job := refreshMeta.GetJob(jobID)
+		assert.Equal(t, indexpb.JobState_JobStateFailed, job.GetState())
+		assert.Contains(t, job.GetFailReason(), "corrupt parquet")
+		assert.Equal(t, 1, *failCalls)
+	})
+
+	t.Run("cold_cache_defers_instead_of_bypassing_freeze_gate", func(t *testing.T) {
+		checker, refreshMeta, mt, applyCalls, _, _ := newEnv(frozenSchema.GetExternalSource(), false)
+		mt.MetaStore = metacache.NewMetaStore(nil)
+		checker.collectionGetter = func(context.Context, int64) (*meta.CollectionInfo, error) {
+			return nil, merr.WrapErrServiceUnavailableMsg("rootcoord unavailable")
+		}
+
+		checker.AggregateJobState(refreshMeta.GetJob(jobID))
+		assert.Zero(t, *applyCalls)
+		assert.Equal(t, indexpb.JobState_JobStateInProgress, refreshMeta.GetJob(jobID).GetState())
+	})
+}
+
+func TestHandleJobFinished_RestartPublishesOnlyLatestAppliedJob(t *testing.T) {
+	older := publishJob()
+	older.State = indexpb.JobState_JobStateFinished
+	older.StartTime = 100
+	newer := proto.Clone(older).(*datapb.ExternalCollectionRefreshJob)
+	newer.JobId++
+	newer.ExternalSource = "s3://newer"
+	newer.ExternalSpec = `{"format":"parquet","v":3}`
+
+	collection := &meta.CollectionInfo{ID: newer.GetCollectionId(), Schema: &schemapb.CollectionSchema{
+		ExternalSource: older.GetExternalSource(), ExternalSpec: older.GetExternalSpec(),
+	}}
+	var mgr *Manager
+	calls := 0
+	mgr = newManagerForPublish(t, "", func(_ context.Context, id int64, source, spec string) error {
+		calls++
+		require.Equal(t, newer.GetExternalSource(), source)
+		require.Equal(t, newer.GetExternalSpec(), spec)
+		jobID, pending := mgr.HasPendingSchemaPublish(id, collection.Schema.ExternalSource, collection.Schema.ExternalSpec)
+		require.True(t, pending)
+		require.Equal(t, newer.GetJobId(), jobID)
+		collection.Schema.ExternalSource, collection.Schema.ExternalSpec = source, spec
+		return nil
+	})
+	mgr.collectionGetter = func(context.Context, int64) (*meta.CollectionInfo, error) { return collection, nil }
+	// After restart only persisted job metadata survives.
+	mgr.refreshMeta = createTestRefreshMetaWithJobs(t, []*datapb.ExternalCollectionRefreshJob{older, newer}, nil)
+	require.Empty(t, mgr.notifiedJobs)
+	jobID, pending := mgr.HasPendingSchemaPublish(collection.ID, collection.Schema.ExternalSource, collection.Schema.ExternalSpec)
+	require.True(t, pending)
+	require.Equal(t, newer.GetJobId(), jobID)
+
+	mgr.handleJobFinished(t.Context(), newer)
+	mgr.handleJobFinished(t.Context(), older)
+	require.Equal(t, 1, calls)
+	require.Equal(t, newer.GetExternalSource(), collection.Schema.ExternalSource)
+	require.Equal(t, newer.GetExternalSpec(), collection.Schema.ExternalSpec)
+	require.Contains(t, mgr.notifiedJobs, older.GetJobId())
+	_, pending = mgr.HasPendingSchemaPublish(collection.ID, collection.Schema.ExternalSource, collection.Schema.ExternalSpec)
+	require.False(t, pending)
+}
+
+func TestHasPendingSchemaPublish_RespectsDeliveredAndTieBreaksJobID(t *testing.T) {
+	refreshMeta := createTestRefreshMeta(t)
+	mgr := &Manager{
+		refreshMeta:  refreshMeta,
+		notifiedJobs: make(map[int64]bool),
+	}
+
+	// Two finished jobs in the exact same millisecond: higher JobId must win.
+	require.NoError(t, refreshMeta.AddJob(&datapb.ExternalCollectionRefreshJob{
+		JobId:          10,
+		CollectionId:   100,
+		State:          indexpb.JobState_JobStateFinished,
+		StartTime:      5000,
+		ExternalSource: "s3://bucket/v1",
+		ExternalSpec:   `{"format":"parquet","v":1}`,
+	}))
+	require.NoError(t, refreshMeta.AddJob(&datapb.ExternalCollectionRefreshJob{
+		JobId:          11,
+		CollectionId:   100,
+		State:          indexpb.JobState_JobStateFinished,
+		StartTime:      5000,
+		ExternalSource: "s3://bucket/v2",
+		ExternalSpec:   `{"format":"parquet","v":2}`,
+	}))
+
+	// Latest job (11) has not been delivered yet and differs from v1 -> pending.
+	jobID, pending := mgr.HasPendingSchemaPublish(100, "s3://bucket/v1", `{"format":"parquet","v":1}`)
+	require.True(t, pending)
+	require.Equal(t, int64(11), jobID)
+
+	// Once collection schema already matches job 11 -> not pending.
+	_, pending = mgr.HasPendingSchemaPublish(100, "s3://bucket/v2", `{"format":"parquet","v":2}`)
+	require.False(t, pending)
+
+	// After handleJobFinished delivers job 11, a subsequent pre-freeze AlterCollection
+	// rotating external.spec must NOT falsely appear pending.
+	mgr.notifiedJobs[11] = true
+	_, pending = mgr.HasPendingSchemaPublish(100, "s3://bucket/v2", `{"format":"parquet","v":3}`)
+	require.False(t, pending)
+}
+
+func TestGCProtectsPendingAppliedRefreshAfterFailure(t *testing.T) {
+	fail := true
+	calls := 0
+	mgr := newManagerForPublish(t, "s3://old", func(context.Context, int64, string, string) error {
+		calls++
+		if fail {
+			return merr.ErrServiceUnavailable
+		}
+		return nil
+	})
+	job := publishJob()
+	job.State = indexpb.JobState_JobStateFailed
+	job.SegmentsApplied = true
+	job.EndTime = 1
+	require.NoError(t, mgr.refreshMeta.AddJob(job))
+	mgr.checker.processJob(job)
+	require.Equal(t, 1, calls)
+	require.NotNil(t, mgr.refreshMeta.GetJob(job.JobId))
+	id, pending := mgr.HasPendingSchemaPublish(job.CollectionId, "s3://old", "")
+	require.True(t, pending)
+	require.Equal(t, job.JobId, id)
+	fail = false
+	mgr.checker.processJob(job)
+	require.Equal(t, 2, calls)
+	require.Nil(t, mgr.refreshMeta.GetJob(job.JobId))
+}
+
+func TestAppliedJobGCCannotResurrectSupersededSchema(t *testing.T) {
+	mgr := newManagerForPublish(t, "s3://current", func(context.Context, int64, string, string) error {
+		t.Fatal("superseded refresh must never publish")
+		return nil
+	})
+	older := publishJob()
+	older.State = indexpb.JobState_JobStateFailed
+	older.SegmentsApplied = true
+	older.EndTime = 1
+	newer := proto.Clone(older).(*datapb.ExternalCollectionRefreshJob)
+	newer.JobId++
+	newer.State = indexpb.JobState_JobStateFinished
+	coll := mgr.mt.GetCollection(older.CollectionId)
+	newer.ExternalSource, newer.ExternalSpec = coll.Schema.GetExternalSource(), coll.Schema.GetExternalSpec()
+	require.NoError(t, mgr.refreshMeta.AddJob(older))
+	require.NoError(t, mgr.refreshMeta.AddJob(newer))
+	mgr.checker.processJob(newer)
+	require.NotNil(t, mgr.refreshMeta.GetJob(newer.JobId))
+	mgr.checker.processJob(older)
+	require.Nil(t, mgr.refreshMeta.GetJob(older.JobId))
+	mgr.checker.processJob(newer)
+	require.Nil(t, mgr.refreshMeta.GetLatestAppliedJob(older.CollectionId))
 }

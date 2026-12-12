@@ -63,6 +63,60 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+func TestNoRawDataPrepareSegmentLoadInfoPreservesActualIndexType(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode, actual, prepare, adapt, duplicate, want string
+		invalid                                             bool
+	}{
+		{name: "unchanged", mode: "true", actual: "HNSW", want: "HNSW"},
+		{name: "binary IVF", mode: "true", actual: "BIN_IVF_FLAT", want: "BIN_IVF_FLAT"},
+		{name: "unknown", mode: "true", actual: "UNKNOWN_ANN", invalid: true},
+		{name: "scann", mode: "true", actual: "SCANN", want: "SCANN"},
+		{name: "same override", mode: "true", actual: "HNSW", prepare: `{"index_type":"HNSW"}`, want: "HNSW"},
+		{name: "unsupported artifact", mode: "true", actual: "FLAT", invalid: true},
+		{name: "unsupported bin_flat", mode: "true", actual: "BIN_FLAT", invalid: true},
+		{name: "unsupported interim", mode: "true", actual: "SCANN_DVR", invalid: true},
+		{name: "missing artifact type", mode: "true", invalid: true},
+		{name: "conflicting duplicate", mode: "true", actual: "HNSW", duplicate: "IVF_FLAT", invalid: true},
+		{name: "prepare rewrites admitted type", mode: "true", actual: "HNSW", prepare: `{"index_type":"IVF_FLAT"}`, invalid: true},
+		{name: "adapt rewrites admitted type", mode: "true", actual: "HNSW", adapt: `{"index_type":"IVF_FLAT"}`, invalid: true},
+		{name: "ordinary override", mode: "false", actual: "HNSW", prepare: `{"index_type":"IVF_FLAT"}`, want: "IVF_FLAT"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			params := &paramtable.ComponentParam{}
+			params.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true), paramtable.SkipEnv(true), paramtable.Files(nil)))
+			defer mockey.Mock(paramtable.Get).Return(params).Build().UnPatch()
+			require.NoError(t, params.Save(params.AutoIndexConfig.Enable.Key, "true"))
+			for key, value := range map[string]string{params.AutoIndexConfig.PrepareParams.Key: tc.prepare, params.AutoIndexConfig.LoadAdaptParams.Key: tc.adapt} {
+				if value == "" {
+					value = "{}"
+				}
+				require.NoError(t, params.Save(key, value))
+			}
+			schema := &schemapb.CollectionSchema{
+				Properties: []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataModeKey, Value: tc.mode}},
+				Fields:     []*schemapb.FieldSchema{{FieldID: 100, Name: "vector", DataType: schemapb.DataType_FloatVector}},
+			}
+			info := &querypb.SegmentLoadInfo{IndexInfos: []*querypb.FieldIndexInfo{{
+				FieldID: 100, IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: tc.actual}},
+			}}}
+			if tc.duplicate != "" {
+				info.IndexInfos[0].IndexParams = append(info.IndexInfos[0].IndexParams, &commonpb.KeyValuePair{Key: common.IndexTypeKey, Value: tc.duplicate})
+			}
+			original := proto.Clone(info)
+			prepared, err := PrepareSegmentLoadInfo(info, schema)
+			require.True(t, proto.Equal(info, original), "preparation must not mutate shared metadata")
+			if tc.invalid {
+				require.ErrorIs(t, err, merr.ErrDataIntegrity)
+				require.Nil(t, prepared)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, tc.want, common.GetIndexType(prepared.GetIndexInfos()[0].GetIndexParams()))
+			}
+		})
+	}
+}
+
 func TestCreateStorageConfigTalonStages(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

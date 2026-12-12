@@ -25,6 +25,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -152,6 +153,42 @@ func TestQueryChainProxyRejectsInvalidEnvelope(t *testing.T) {
 			mutate(task)
 			require.ErrorIs(t, task.prepareQueryFunctionChains(), merr.ErrParameterInvalid)
 			require.Empty(t, task.plan.QuerynodeFunctionChains)
+		})
+	}
+}
+
+func TestNoRawDataQueryChainPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode, input string
+		projection        []string
+		operator          string
+		wantError         string
+	}{
+		{name: "locator input", mode: "true", input: common.SourceLocationFieldName, operator: "grep", wantError: "output-only"},
+		{name: "ordinary input", mode: "true", input: "name", operator: "grep"},
+		{name: "computed projection", mode: "true", input: "name", operator: "grep", projection: []string{"matches"}, wantError: "function chain output columns"},
+		{name: "locator alias", mode: "true", input: "name", operator: "grep", projection: []string{common.SourceLocationFieldName}, wantError: "function chain output columns"},
+		{name: "group by", mode: "true", input: "name", operator: "group_by", wantError: "group by is not supported in no-raw-data mode"},
+		{name: "ordinary same name with projection", mode: "false", input: common.SourceLocationFieldName, operator: "grep", projection: []string{"matches"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := queryStageTestTask()
+			task.schema = noRawDataQueryTestSchema(tc.mode)
+			task.request.Expr = common.VirtualPKFieldName + " >= 0"
+			task.request.OutputFields = nil
+			chain := task.request.GetFunctionChains()[0]
+			chain.OutputColumns = tc.projection
+			chain.Ops[0].Op = tc.operator
+			chain.Ops[0].Inputs = []string{tc.input}
+			err := task.createPlan(context.Background())
+			if tc.wantError != "" {
+				require.ErrorIs(t, err, merr.ErrParameterInvalid)
+				require.ErrorContains(t, err, tc.wantError)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.input, task.plan.GetQuerynodeFunctionChains()[0].GetOps()[0].GetInputs()[0])
+			require.ElementsMatch(t, []int64{100, common.TimeStampField}, task.plan.GetOutputFieldIds())
 		})
 	}
 }

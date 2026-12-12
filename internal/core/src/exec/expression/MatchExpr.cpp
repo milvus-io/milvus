@@ -823,12 +823,12 @@ PhyMatchFilterExpr::ApplyStructRowValidity(ColumnVector* col_vec,
         }
         return;
     }
-    const auto resources = snapshot_ ? snapshot_->GetDataScanResources(field_id)
-                                     : segment_->GetDataScanResources(field_id);
+    const auto resources = segcore::RequireDataScanResources(
+        *segment_,
+        snapshot_,
+        field_id,
+        "column must exist when validity is requested");
     const auto& column = resources.first;
-    AssertInfo(column != nullptr,
-               "field {} column must exist when validity is requested",
-               field_id.get());
     if (column->IsNullable() && batch_rows > 0) {
         if (input != nullptr) {
             TakeOptions options;

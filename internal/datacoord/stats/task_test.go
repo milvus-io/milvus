@@ -30,6 +30,7 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -2015,4 +2016,115 @@ func (s *statsTaskSuite) TestCoordinatorCompletionDeadlineReachesCatalog() {
 	s.Equal(indexpb.JobState_JobStateInit, st.GetState())
 	s.Equal(version, st.GetVersion())
 	s.NotNil(stm.GetStatsTask(s.taskID))
+}
+
+func (s *statsTaskSuite) TestQueryTaskOnWorkerAbortsFrozenExternalStats() {
+	t := s.T()
+	mt, stm := s.newMeta()
+	seg := mt.GetSegment(t.Context(), s.segID).Clone()
+	seg.StorageVersion = storage.StorageV3
+	seg.ManifestPath = packed.MarshalManifestPath("files/insert_log/1/2/1179", 1)
+	mt.Segments.SetSegment(s.segID, seg)
+	coll := &meta.CollectionInfo{ID: s.collID, Schema: &schemapb.CollectionSchema{
+		Fields:     []*schemapb.FieldSchema{{FieldID: 100, Name: "payload", DataType: schemapb.DataType_JSON, ExternalField: "payload"}},
+		Properties: []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"}},
+	}}
+	mt.AddCollection(coll)
+	job := proto.Clone(stm.GetStatsTask(s.taskID)).(*indexpb.StatsTask)
+	job.NodeID, job.State = 100, indexpb.JobState_JobStateInProgress
+	st := newStatsTask(job, 1, mt, stm, nil, nil, nil)
+	require.False(t, st.shouldDropExternalStatsTask(seg))
+	frozen := proto.Clone(coll.Schema).(*schemapb.CollectionSchema)
+	frozen.Properties = append(frozen.Properties, &commonpb.KeyValuePair{Key: common.ExternalCollectionNoRawDataFrozenKey, Value: "true"})
+	mt.AddCollection(&meta.CollectionInfo{ID: s.collID, Schema: frozen})
+
+	// While an applied frozen refresh's schema is visible, stats tasks stay eligible.
+	mt.FrozenRefreshBuildReady = func(collectionID int64, _ *schemapb.CollectionSchema) bool {
+		return collectionID == s.collID
+	}
+	require.False(t, st.shouldDropExternalStatsTask(seg))
+	mt.FrozenRefreshBuildReady = nil
+
+	stm.catalog = &mockeyDataCoordCatalog{}
+	defer mockey.Mock((*mockeyDataCoordCatalog).DropStatsTask).Return(nil).Build().UnPatch()
+	drop := mockey.Mock((*mockeyStatsCluster).DropStats).Return(nil).Build()
+	defer drop.UnPatch()
+	st.QueryTaskOnWorker(&mockeyStatsCluster{})
+	require.Equal(t, 1, drop.Times())
+	require.Equal(t, indexpb.JobState_JobStateNone, st.GetState())
+	require.Nil(t, stm.GetStatsTask(s.taskID))
+}
+
+type frozenSourceStatsHandler struct {
+	meta.Handler
+	coll *meta.CollectionInfo
+}
+
+func (h *frozenSourceStatsHandler) GetCollection(context.Context, int64) (*meta.CollectionInfo, error) {
+	return h.coll, nil
+}
+
+type frozenSourceStatsAllocator struct {
+	allocator.Allocator
+}
+
+func (*frozenSourceStatsAllocator) AllocN(n int64) (int64, int64, error) {
+	return 1, 1 + n, nil
+}
+
+func (s *statsTaskSuite) TestPrepareJobRequestUsesFrozenRefreshCandidateSource() {
+	t := s.T()
+	mt, stm := s.newMeta()
+	seg := mt.GetSegment(t.Context(), s.segID).Clone()
+	seg.StorageVersion = storage.StorageV3
+	seg.ManifestPath = packed.MarshalManifestPath("files/insert_log/1/2/1179", 1)
+	seg.IsInvisible = true
+	seg.PendingFrozenRefreshJobId = 88
+	mt.Segments.SetSegment(s.segID, seg)
+	schema := &schemapb.CollectionSchema{
+		ExternalSource: "s3://bucket/v1",
+		ExternalSpec:   `{"format":"parquet","version":"1"}`,
+		Fields:         []*schemapb.FieldSchema{{FieldID: 100, Name: "caption", DataType: schemapb.DataType_VarChar, ExternalField: "caption"}},
+		Properties: []*commonpb.KeyValuePair{
+			{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"},
+			{Key: common.ExternalCollectionNoRawDataFrozenKey, Value: "true"},
+		},
+	}
+	coll := &meta.CollectionInfo{ID: s.collID, Schema: schema}
+	mt.AddCollection(coll)
+	job := proto.Clone(stm.GetStatsTask(s.taskID)).(*indexpb.StatsTask)
+	job.SubJobType = indexpb.StatsSubJob_TextIndexJob
+	st := newStatsTask(job, 1, mt, stm, &frozenSourceStatsHandler{coll: coll}, &frozenSourceStatsAllocator{}, index.NewIndexEngineVersionManager())
+
+	_, err := st.prepareJobRequest(t.Context(), seg)
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+
+	mt.FrozenRefreshExternalSource = func(seg *meta.SegmentInfo) (string, string, bool) {
+		if seg.GetPendingFrozenRefreshJobId() == 88 || meta.InFrozenRefreshGeneration(seg, 88) {
+			return "s3://bucket/v2", `{"format":"parquet","version":"2"}`, true
+		}
+		return "", "", false
+	}
+	req, err := st.prepareJobRequest(t.Context(), seg)
+	require.NoError(t, err)
+	require.Equal(t, "s3://bucket/v2", req.GetSchema().GetExternalSource())
+	require.Equal(t, `{"format":"parquet","version":"2"}`, req.GetSchema().GetExternalSpec())
+	require.Equal(t, "s3://bucket/v1", schema.GetExternalSource())
+
+	// Kept segment needing backfill during same-URI credential rotation also gets target spec.
+	kept := seg.Clone()
+	kept.IsInvisible = false
+	kept.PendingFrozenRefreshJobId = 0
+	mt.Segments.SetSegment(s.segID, kept)
+	mt.FrozenRefreshExternalSource = func(s *meta.SegmentInfo) (string, string, bool) {
+		if meta.InFrozenRefreshGeneration(s, 88) {
+			return "s3://bucket/v1", `{"format":"parquet","version":"rotated"}`, true
+		}
+		return "", "", false
+	}
+	req, err = st.prepareJobRequest(t.Context(), kept)
+	require.NoError(t, err)
+	require.Equal(t, "s3://bucket/v1", req.GetSchema().GetExternalSource())
+	require.Equal(t, `{"format":"parquet","version":"rotated"}`, req.GetSchema().GetExternalSpec())
+	require.Equal(t, `{"format":"parquet","version":"1"}`, schema.GetExternalSpec())
 }

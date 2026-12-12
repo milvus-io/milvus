@@ -572,8 +572,17 @@ func createMilvusTableSnapshotStorageConfig() *indexpb.StorageConfig {
 }
 
 func (t *createCollectionTask) prepareSchema(ctx context.Context) error {
-	if err := t.prepareMilvusTableSnapshotSchema(ctx); err != nil {
+	schema := t.body.CollectionSchema
+	noRawData, err := typeutil.PrepareNoRawDataCreationProperties(schema, t.Req.GetProperties(), t.preserveFieldID)
+	if err != nil {
 		return err
+	}
+
+	// Enabled mode only accepts Parquet, so there is no snapshot to resolve.
+	if !noRawData {
+		if err := t.prepareMilvusTableSnapshotSchema(ctx); err != nil {
+			return err
+		}
 	}
 
 	// if schema comes from restore snapshot or preserve_field_ids=true

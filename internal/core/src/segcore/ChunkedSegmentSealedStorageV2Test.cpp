@@ -16,6 +16,7 @@
 
 #include <arrow/api.h>
 #include <arrow/c/abi.h>
+#include <arrow/c/bridge.h>
 #include <arrow/array/array_base.h>
 #include <arrow/array/builder_binary.h>
 #include <arrow/array/builder_primitive.h>
@@ -46,14 +47,18 @@
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <optional>
 #include <string>
 #include <thread>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include "segcore/SourceLocationMap.h"
 #include "segcore/default_fs.h"
 #include "segcore/external_utils_c.h"
+#include "segcore/segment_c.h"
+#include "futures/future_c.h"
 #include "segcore/retrieve_result_export_c.h"
 
 #include "NamedType/named_type_impl.hpp"
@@ -62,6 +67,7 @@
 #include "cachinglayer/TieredStorageConfig.h"
 #include "common/Common.h"
 #include "common/Consts.h"
+#include "common/Geometry.h"
 #include "common/JsonCastType.h"
 #include "common/LoadInfo.h"
 #include "common/OpContext.h"
@@ -82,29 +88,38 @@
 #include "gtest/gtest.h"
 #include "segcore/test_utils/ConsumerIndexTestUtils.h"
 #include "index/Meta.h"
+#include "index/scalar/text/TextIndexBuilder.h"
+#include "knowhere/comp/index_param.h"
+#include "knowhere/index/index_factory.h"
 #include "milvus-storage/common/config.h"
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/format/parquet/file_reader.h"
 #include "milvus-storage/packed/writer.h"
+#include "milvus-storage/reader.h"
 #include "milvus-storage/transaction/transaction.h"
 #include "mmap/ChunkedColumnGroup.h"
+#include "pb/cgo_msg.pb.h"
 #include "pb/plan.pb.h"
 #include "pb/schema.pb.h"
 #include "plan/PlanNode.h"
 #include "query/ExecPlanNodeVisitor.h"
 #include "query/PlanImpl.h"
+#include "query/PlanProto.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/SegcoreConfig.h"
 #include "storage/LoadConfig.h"
 #include "segcore/SegmentSealed.h"
 #include "segcore/search_result_export_c.h"
+#include "segcore/segcore_init_c.h"
 #include "segcore/Types.h"
 #include "segcore/storagev2translator/GroupCTMeta.h"
 #include "segcore/storagev2translator/SystemIndexTranslator.h"
 #include "segcore/storagev1translator/ChunkTranslator.h"
 #include "storage/FileManager.h"
+#include "storage/RemoteChunkManagerSingleton.h"
 #include "storage/Types.h"
 #include "storage/Util.h"
+#include "storage/loon_ffi/external_spec_c.h"
 #include "storage/loon_ffi/property_singleton.h"
 #include "storage/loon_ffi/util.h"
 #include "test_utils/Constants.h"
@@ -176,14 +191,22 @@ class LazyColumnGroupGuard {
 class CacheWarmupPolicyGuard {
  public:
     explicit CacheWarmupPolicyGuard(
-        milvus::cachinglayer::CacheWarmupPolicies warmup_policies)
+        milvus::cachinglayer::CacheWarmupPolicies warmup_policies,
+        std::optional<std::chrono::milliseconds> timeout = std::nullopt)
         : previous_(milvus::cachinglayer::TieredStorageConfig::GetInstance()
                         .GetSnapshot()) {
         milvus::cachinglayer::Manager::UpdateConfig(
             previous_.loading_timeout,
-            previous_.warmup_loading_timeout,
+            timeout.value_or(previous_.warmup_loading_timeout),
             previous_.storage_usage_tracking_enabled,
             warmup_policies);
+    }
+
+    explicit CacheWarmupPolicyGuard(std::chrono::milliseconds timeout)
+        : CacheWarmupPolicyGuard(
+              milvus::cachinglayer::TieredStorageConfig::GetInstance()
+                  .warmup_policies(),
+              timeout) {
     }
 
     ~CacheWarmupPolicyGuard() {
@@ -197,6 +220,27 @@ class CacheWarmupPolicyGuard {
  private:
     milvus::cachinglayer::TieredStorageConfig::Snapshot previous_;
 };
+
+auto
+EnableLazyIndexSlots() {
+    auto& config = SegcoreConfig::default_config();
+    const auto previous = config.get_lazy_index_slot_enabled();
+    config.set_lazy_index_slot_enabled(true);
+    return folly::makeGuard([previous] {
+        SegcoreConfig::default_config().set_lazy_index_slot_enabled(previous);
+    });
+}
+
+CacheWarmupPolicyGuard
+DisableNodeIndexWarmup() {
+    auto policies =
+        cachinglayer::TieredStorageConfig::GetInstance().warmup_policies();
+    policies.vectorIndexCacheWarmupPolicy =
+        CacheWarmupPolicy::CacheWarmupPolicy_Disable;
+    policies.scalarIndexCacheWarmupPolicy =
+        CacheWarmupPolicy::CacheWarmupPolicy_Disable;
+    return CacheWarmupPolicyGuard(policies);
+}
 
 SchemaPtr
 CreateTextMatchManifestSchema(bool pk_is_string) {
@@ -6232,4 +6276,3525 @@ TEST(LazyManifest, MilvusTableRefreshWithoutSchemaLoadsNewBinding) {
     auto values = segment->bulk_subscript(nullptr, added, offsets, 3);
     ASSERT_EQ(values->scalars().long_data().data_size(), 3);
     EXPECT_EQ(values->scalars().long_data().data(1), 2);
+}
+
+class SourceLocationOutputTest : public testing::Test {
+ protected:
+    class TestSegment : public ChunkedSegmentSealedImpl {
+     public:
+        using ChunkedSegmentSealedImpl::check_search;
+        using ChunkedSegmentSealedImpl::ChunkedSegmentSealedImpl;
+    };
+
+    static constexpr int64_t kSegmentId = 3198;
+    const FieldId pk_{100};
+    const FieldId locator_{102};
+    const std::string first_ = "s3://endpoint/bucket/first%20file.parquet";
+    const std::string second_ = "s3://endpoint/bucket/second.parquet";
+
+    static SchemaPtr
+    MakeSchema(bool enabled) {
+        proto::schema::CollectionSchema wire;
+        wire.set_external_source("s3://bucket/path");
+        wire.set_external_spec(R"({"format":"parquet"})");
+        auto* property = wire.add_properties();
+        property->set_key("external.no_raw_data_mode");
+        property->set_value(enabled ? "true" : "false");
+        auto* pk = wire.add_fields();
+        pk->set_fieldid(100);
+        pk->set_name("__virtual_pk__");
+        pk->set_data_type(proto::schema::DataType::Int64);
+        pk->set_is_primary_key(true);
+        pk->set_autoid(true);
+        auto* number = wire.add_fields();
+        number->set_fieldid(101);
+        number->set_name("number");
+        number->set_external_field("number");
+        number->set_data_type(proto::schema::DataType::Int64);
+        auto* locator = wire.add_fields();
+        locator->set_fieldid(102);
+        locator->set_name("__source_location__");
+        if (!enabled) {
+            locator->set_external_field("location");
+        }
+        locator->set_data_type(proto::schema::DataType::VarChar);
+        auto* length = locator->add_type_params();
+        length->set_key("max_length");
+        length->set_value("8192");
+        return Schema::ParseFrom(wire);
+    }
+
+    proto::segcore::SegmentLoadInfo
+    WriteManifest(const std::string& path,
+                  const std::string& first,
+                  const std::string& column = "number",
+                  bool with_vector = false) {
+        auto source = std::make_shared<milvus_storage::api::ColumnGroup>();
+        source->columns = {column};
+        if (with_vector) {
+            source->columns.push_back("source_vector");
+        }
+        source->format = LOON_FORMAT_PARQUET;
+        auto& left = source->files.emplace_back();
+        left.path = first;
+        left.start_index = 8;
+        left.end_index = 11;
+        auto& right = source->files.emplace_back();
+        right.path = second_;
+        right.start_index = 17;
+        right.end_index = 18;
+        auto transaction = milvus_storage::api::transaction::Transaction::Open(
+                               GetDefaultArrowFileSystem(), path)
+                               .ValueOrDie();
+        const milvus_storage::api::ColumnGroups groups{source};
+        transaction->AppendFiles(groups);
+        auto version = transaction->Commit().ValueOrDie();
+
+        proto::segcore::SegmentLoadInfo info;
+        info.set_segmentid(kSegmentId);
+        info.set_collectionid(1);
+        info.set_partitionid(1);
+        info.set_commit_timestamp(1);
+        info.set_num_of_rows(4);
+        info.set_storageversion(STORAGE_V3);
+        info.set_manifest_path(
+            nlohmann::json({{"base_path", path}, {"ver", version}}).dump());
+        return info;
+    }
+
+    SchemaPtr
+    VectorSchema() {
+        auto schema = std::make_shared<Schema>(*schema_);
+        schema->AddField(FieldMeta(FieldName("vector"),
+                                   FieldId(103),
+                                   DataType::VECTOR_FLOAT,
+                                   8,
+                                   knowhere::metric::L2,
+                                   true,
+                                   std::nullopt,
+                                   "source_vector"));
+        return schema;
+    }
+
+    proto::segcore::SegmentLoadInfo
+    WriteIndexedManifest(const std::string& path,
+                         bool all_null,
+                         const std::string& index_warmup = "disable") {
+        auto info = WriteManifest(path + "/manifest", first_, "number", true);
+        const auto version =
+            knowhere::Version::GetCurrentVersion().VersionNumber();
+        auto adapted = index::AdaptIndexType({
+            .index_type = "HNSW",
+            .field_type = DataType::VECTOR_FLOAT,
+            .index_engine_version = version,
+            .params = Config{{index::METRIC_TYPE, "L2"},
+                             {DIM_KEY, 8},
+                             {INDEX_NUM_ROWS_KEY, 4},
+                             {NUM_ROWS_KEY, 4},
+                             {"nullable", true},
+                             {"M", 4},
+                             {"efConstruction", 16}},
+        });
+        auto builder =
+            index::BuilderRegistry<index::VectorBuildInput<float>>::Instance()
+                .Create(adapted.family, adapted.params);
+        const bool validity[] = {!all_null, false, !all_null, !all_null};
+        std::vector<float> values(all_null ? 0 : 24);
+        for (size_t i = 0; i < values.size(); ++i) {
+            values[i] = static_cast<float>(i / 8);
+        }
+        auto artifact = std::move(*builder).Build({
+            .physical_values = values,
+            .logical_rows = 4,
+            .physical_rows = all_null ? 0 : 3,
+            .dim = 8,
+            .parent_validity = ValidityView::FromExpanded(validity),
+        });
+        auto config = std::make_shared<milvus_storage::api::Properties>();
+        (*config)[PROPERTY_FS_STORAGE_TYPE] = std::string("local");
+        (*config)[PROPERTY_FS_ROOT_PATH] = path + "/objects/";
+        boost::filesystem::create_directories(path + "/objects/");
+        const auto build_id =
+            static_cast<int64_t>(milvus::test::expr_index::NextFixtureId()) +
+            100000;
+        storage::FileManagerContext context(
+            {1, 1, kSegmentId, 103},
+            {kSegmentId, 103, build_id, 1},
+            storage::CreateChunkManager(config),
+            storage::InitArrowFileSystem(config));
+        storage::V1DiskSink sink(context);
+        artifact->Serialize(sink);
+        const auto stats = sink.Finish();
+        auto* stored = info.add_index_infos();
+        stored->set_fieldid(103);
+        stored->set_indexid(build_id);
+        stored->set_buildid(build_id);
+        stored->set_index_version(1);
+        stored->set_current_index_version(version);
+        stored->set_num_rows(4);
+        stored->set_enable_index(true);
+        stored->set_index_size(stats.MemSize());
+        for (const auto& file : stats.Files()) {
+            stored->add_index_file_paths(file.file_name);
+        }
+        for (const auto& [key, value] : adapted.params.items()) {
+            auto* param = stored->add_index_params();
+            param->set_key(key);
+            param->set_value(value.is_string() ? value.get<std::string>()
+                                               : value.dump());
+        }
+        if (!index_warmup.empty()) {
+            auto* warmup = stored->add_index_params();
+            warmup->set_key(index::WARMUP);
+            warmup->set_value(index_warmup);
+        }
+        auto* priority = stored->add_index_params();
+        priority->set_key(milvus::LOAD_PRIORITY);
+        priority->set_value("HIGH");
+        sink.ReleaseLocalStaging();
+        return info;
+    }
+
+    void
+    SetUp() override {
+        auto policies =
+            cachinglayer::TieredStorageConfig::GetInstance().warmup_policies();
+        policies.scalarFieldCacheWarmupPolicy =
+            CacheWarmupPolicy::CacheWarmupPolicy_Disable;
+        warmup_ = std::make_unique<CacheWarmupPolicyGuard>(policies);
+        segment_.SetLoadInfo(WriteManifest(path_ + "/original", first_));
+        tracer::TraceContext trace;
+        segment_.Load(trace, nullptr);
+    }
+
+    void
+    TearDown() override {
+        (void)GetDefaultArrowFileSystem()->DeleteDir(path_);
+    }
+
+    const std::string path_ = UniqueManifestTestPath("source_location");
+    LazyColumnGroupGuard lazy_{true};
+    std::unique_ptr<CacheWarmupPolicyGuard> warmup_;
+    SchemaPtr schema_ = MakeSchema(true);
+    TestSegment segment_{
+        schema_, nullptr, SegcoreConfig::default_config(), kSegmentId};
+};
+
+TEST_F(SourceLocationOutputTest, BulkPreservesOffsetOrderAndDuplicates) {
+    const int64_t offsets[] = {3, 2, 0, 3};
+    auto data = segment_.bulk_subscript(nullptr, locator_, offsets, 4);
+    ASSERT_NE(data, nullptr);
+    ASSERT_EQ(data->field_id(), locator_.get());
+    ASSERT_EQ(data->type(), proto::schema::DataType::VarChar);
+    EXPECT_EQ(data->valid_data_size(), 0);
+    const auto& strings = data->scalars().string_data();
+    ASSERT_EQ(strings.data_size(), 4);
+    EXPECT_EQ(strings.data(0), second_ + "#row=17");
+    EXPECT_EQ(strings.data(1), first_ + "#row=10");
+    EXPECT_EQ(strings.data(2), first_ + "#row=8");
+    EXPECT_EQ(strings.data(3), second_ + "#row=17");
+}
+
+TEST_F(SourceLocationOutputTest, CancellationStopsLargeLocatorBatch) {
+    constexpr int64_t count = 1 << 20;
+    const std::vector<int64_t> offsets(count, 0);
+    const auto saved = SegcoreConfig::get_max_output_size();
+    auto restore =
+        folly::makeGuard([saved] { SegcoreSetMaxOutputSize(saved); });
+    SegcoreSetMaxOutputSize(count * (first_.size() + 6));
+
+    folly::CancellationSource cancellation;
+    OpContext context(cancellation.getToken());
+    std::promise<void> started;
+    auto running = std::async(std::launch::async, [&] {
+        started.set_value();
+        return segment_.bulk_subscript(
+            &context, locator_, offsets.data(), count);
+    });
+    started.get_future().wait();
+    // Leave the batch running before cancelling, rather than exercising only
+    // the entry-point check for an already-cancelled request.
+    EXPECT_EQ(running.wait_for(std::chrono::milliseconds(5)),
+              std::future_status::timeout);
+    cancellation.requestCancellation();
+    try {
+        running.get();
+        FAIL() << "locator materialization ignored cancellation";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), ErrorCode::FollyCancel);
+    }
+
+    auto retry = segment_.bulk_subscript(nullptr, locator_, offsets.data(), 1);
+    ASSERT_NE(retry, nullptr);
+    ASSERT_EQ(retry->scalars().string_data().data_size(), 1);
+    EXPECT_EQ(retry->scalars().string_data().data(0), first_ + "#row=8");
+}
+
+TEST_F(SourceLocationOutputTest, SearchFillUsesPinnedLocationAfterReopen) {
+    query::Plan plan(schema_);
+    plan.target_entries_ = {locator_};
+    SearchResult results;
+    results.read_snapshot_ = segment_.CaptureReadSnapshot();
+    results.segment_ = &segment_;
+    results.seg_offsets_ = {2};
+    results.distances_ = {0};
+    const auto replacement = "s3://endpoint/bucket/replacement.parquet";
+    OpContext context;
+    segment_.Reopen(&context, WriteManifest(path_ + "/next", replacement));
+
+    segment_.TestFillTargetEntry(&plan, results);
+    auto& pinned = results.output_fields_data_.at(locator_);
+    ASSERT_EQ(pinned->scalars().string_data().data_size(), 1);
+    EXPECT_EQ(pinned->scalars().string_data().data(0), first_ + "#row=10");
+    auto current = segment_.bulk_subscript(
+        nullptr, locator_, results.seg_offsets_.data(), 1);
+    ASSERT_EQ(current->scalars().string_data().data_size(), 1);
+    EXPECT_EQ(current->scalars().string_data().data(0),
+              std::string(replacement) + "#row=10");
+}
+
+TEST_F(SourceLocationOutputTest, RejectsMalformedReopenBeforePublication) {
+    auto previous = segment_.TestGetPublishedStateSnapshot();
+    OpContext context;
+    auto invalid = WriteManifest(path_ + "/invalid", first_);
+    invalid.set_num_of_rows(5);
+    try {
+        segment_.Reopen(&context, std::move(invalid));
+        FAIL() << "expected a locator range mismatch";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), DataFormatBroken);
+    }
+    auto after = segment_.TestGetPublishedStateSnapshot();
+    EXPECT_EQ(after, previous);
+    const int64_t offset = 2;
+    auto data = segment_.bulk_subscript(nullptr, locator_, &offset, 1);
+    ASSERT_EQ(data->scalars().string_data().data_size(), 1);
+    EXPECT_EQ(data->scalars().string_data().data(0), first_ + "#row=10");
+}
+
+TEST_F(SourceLocationOutputTest, RetrieveWithTakeReturnsPkAndLocator) {
+    segment_.SetUseTakeForOutputForTesting(true);
+    query::RetrievePlan plan(schema_);
+    plan.field_ids_ = {pk_, locator_};
+    const int64_t offsets[] = {0, 3};
+    auto results = std::make_unique<proto::segcore::RetrieveResults>();
+    static_cast<const SegmentInternalInterface&>(segment_).FillTargetEntry(
+        nullptr, &plan, results, offsets, 2, false, true);
+    ASSERT_EQ(results->fields_data_size(), 2);
+    ASSERT_EQ(results->ids().int_id().data_size(), 2);
+    EXPECT_EQ(results->fields_data(0).field_id(), pk_.get());
+    EXPECT_EQ(results->fields_data(1).field_id(), locator_.get());
+    const auto& strings = results->fields_data(1).scalars().string_data();
+    ASSERT_EQ(strings.data_size(), 2);
+    EXPECT_EQ(strings.data(0), first_ + "#row=8");
+    EXPECT_EQ(strings.data(1), second_ + "#row=17");
+}
+
+TEST_F(SourceLocationOutputTest, EmptySearchProducesTypedLocator) {
+    query::Plan plan(schema_);
+    plan.target_entries_ = {locator_};
+    SearchResult results;
+    segment_.TestFillTargetEntry(&plan, results);
+    const auto& data = results.output_fields_data_.at(locator_);
+    ASSERT_NE(data, nullptr);
+    EXPECT_EQ(data->field_id(), locator_.get());
+    EXPECT_EQ(data->type(), proto::schema::DataType::VarChar);
+    EXPECT_TRUE(data->scalars().has_string_data());
+    EXPECT_EQ(data->scalars().string_data().data_size(), 0);
+}
+
+TEST_F(SourceLocationOutputTest, OrderedExportRejectsSmallBudget) {
+    query::RetrievePlan plan(schema_);
+    plan.field_ids_ = {locator_};
+    auto retained = segment_.PinReadState();
+    CSegmentInterface c_segment = retained.get();
+    const int32_t index = 0;
+    const int64_t offset = 0;
+    ArrowSchema out_schema{};
+    ArrowArray out_array{};
+    auto status = FillRetrieveFieldsOrdered(&c_segment,
+                                            1,
+                                            &plan,
+                                            &index,
+                                            &offset,
+                                            1,
+                                            0,
+                                            &out_schema,
+                                            &out_array,
+                                            nullptr);
+    EXPECT_EQ(status.error_code, InvalidParameter);
+    EXPECT_EQ(out_schema.release, nullptr);
+    EXPECT_EQ(out_array.release, nullptr);
+    if (status.error_code != Success) {
+        EXPECT_NE(std::string(status.error_msg).find("output byte budget"),
+                  std::string::npos);
+        free(const_cast<char*>(status.error_msg));
+    }
+
+    auto neg_status = FillRetrieveFieldsOrdered(&c_segment,
+                                                1,
+                                                &plan,
+                                                &index,
+                                                &offset,
+                                                1,
+                                                -1,
+                                                &out_schema,
+                                                &out_array,
+                                                nullptr);
+    EXPECT_EQ(neg_status.error_code, UnexpectedError);
+    EXPECT_EQ(out_schema.release, nullptr);
+    EXPECT_EQ(out_array.release, nullptr);
+    if (neg_status.error_code != Success) {
+        EXPECT_NE(std::string(neg_status.error_msg)
+                      .find("negative output byte budget"),
+                  std::string::npos);
+        free(const_cast<char*>(neg_status.error_msg));
+    }
+}
+
+TEST_F(SourceLocationOutputTest, RejectsLocatorInForgedOrderByPlan) {
+    proto::plan::PlanNode wire;
+    wire.add_output_field_ids(pk_.get());
+    wire.mutable_query()->set_limit(2);
+    wire.mutable_query()->add_order_by_fields()->set_field_id(locator_.get());
+    query::ProtoParser parser(schema_);
+    try {
+        auto plan = parser.CreateRetrievePlan(wire);
+        FAIL() << "expected to reject a source locator sort key";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), InvalidParameter);
+    }
+}
+
+TEST_F(SourceLocationOutputTest, OrderByDeferredOutputRetainsPipelineSnapshot) {
+    proto::plan::PlanNode wire;
+    wire.add_output_field_ids(pk_.get());
+    wire.add_output_field_ids(locator_.get());
+    wire.mutable_query()->set_limit(2);
+    auto* order = wire.mutable_query()->add_order_by_fields();
+    order->set_field_id(pk_.get());
+    order->set_ascending(true);
+    auto plan = query::ProtoParser(schema_).CreateRetrievePlan(wire);
+    ASSERT_EQ(plan->plan_node_->deferred_field_ids_,
+              std::vector<FieldId>{locator_});
+    query::ExecPlanNodeVisitor visitor(segment_, MAX_TIMESTAMP);
+    visitor.SetReadSchema(plan->schema_);
+    auto pipeline = visitor.get_retrieve_result(*plan->plan_node_);
+    ASSERT_EQ(pipeline.total_data_cnt_, 2);
+
+    OpContext context;
+    segment_.Reopen(&context,
+                    WriteManifest(path_ + "/next",
+                                  "s3://endpoint/bucket/replaced.parquet"));
+
+    auto results = std::make_unique<proto::segcore::RetrieveResults>();
+    segment_.FillOrderByResult(plan.get(), results, pipeline, &context);
+    ASSERT_EQ(results->fields_data_size(), 2);
+    ASSERT_EQ(results->fields_data(1).field_id(), locator_.get());
+    const auto& strings = results->fields_data(1).scalars().string_data();
+    ASSERT_EQ(strings.data_size(), 2);
+    EXPECT_EQ(strings.data(0), first_ + "#row=8");
+    EXPECT_EQ(strings.data(1), first_ + "#row=9");
+}
+
+TEST_F(SourceLocationOutputTest, OrderedExportsReadRetainedHandleAfterReopen) {
+    auto retained = segment_.PinReadState();
+    OpContext context;
+    segment_.Reopen(&context,
+                    WriteManifest(path_ + "/next",
+                                  "s3://endpoint/bucket/replaced.parquet"));
+    const int32_t indices[] = {0, 0, 0};
+    const int64_t offsets[] = {3, 2, 2};
+
+    query::RetrievePlan retrieve_plan(schema_);
+    retrieve_plan.field_ids_ = {locator_};
+    CSegmentInterface c_segment = retained.get();
+    ArrowSchema out_schema{};
+    ArrowArray out_array{};
+    auto status = FillRetrieveFieldsOrdered(&c_segment,
+                                            1,
+                                            &retrieve_plan,
+                                            indices,
+                                            offsets,
+                                            3,
+                                            DEFAULT_MAX_OUTPUT_SIZE,
+                                            &out_schema,
+                                            &out_array,
+                                            nullptr);
+    ASSERT_EQ(status.error_code, Success) << status.error_msg;
+    auto batch = arrow::ImportRecordBatch(&out_array, &out_schema);
+    ASSERT_TRUE(batch.ok()) << batch.status().ToString();
+    ASSERT_EQ((*batch)->num_rows(), 3);
+    ASSERT_EQ((*batch)->num_columns(), 1);
+    auto values =
+        std::dynamic_pointer_cast<arrow::StringArray>((*batch)->column(0));
+    ASSERT_NE(values, nullptr);
+    EXPECT_EQ(values->GetString(0), second_ + "#row=17");
+    EXPECT_EQ(values->GetString(1), first_ + "#row=10");
+    EXPECT_EQ(values->GetString(2), first_ + "#row=10");
+
+    query::Plan search_plan(schema_);
+    search_plan.target_entries_ = {locator_};
+    SearchResult search;
+    search.segment_ = retained.get();
+    search.read_lease_ = retained->AcquireReadLease(folly::CancellationToken{});
+    search.read_snapshot_ = retained->CaptureReadSnapshot();
+    CSearchResult c_search = &search;
+    CProto packed{};
+    status = FillOutputFieldsOrdered(
+        &c_search, 1, &search_plan, indices, offsets, 3, &packed, nullptr);
+    ASSERT_EQ(status.error_code, Success) << status.error_msg;
+    auto release =
+        folly::makeGuard([&] { free(const_cast<void*>(packed.proto_blob)); });
+    milvus::proto::schema::SearchResultData exported;
+    ASSERT_TRUE(exported.ParseFromArray(packed.proto_blob, packed.proto_size));
+    ASSERT_EQ(exported.fields_data_size(), 1);
+    const auto& strings = exported.fields_data(0).scalars().string_data();
+    ASSERT_EQ(strings.data_size(), 3);
+    EXPECT_EQ(strings.data(0), second_ + "#row=17");
+    EXPECT_EQ(strings.data(1), first_ + "#row=10");
+    EXPECT_EQ(strings.data(2), first_ + "#row=10");
+}
+
+namespace {
+
+class SourceLocationTakeReader : public milvus_storage::api::Reader {
+ public:
+    std::shared_ptr<milvus_storage::api::ColumnGroups>
+    get_column_groups() const override {
+        return nullptr;
+    }
+
+    arrow::Result<std::shared_ptr<arrow::RecordBatchReader>>
+    get_record_batch_reader(const std::string&) const override {
+        return arrow::Status::NotImplemented("test reader");
+    }
+
+    arrow::Result<std::unique_ptr<milvus_storage::api::ChunkReader>>
+    get_chunk_reader(int64_t, const std::shared_ptr<std::vector<std::string>>&)
+        const override {
+        return arrow::Status::NotImplemented("test reader");
+    }
+
+    arrow::Result<std::shared_ptr<arrow::Table>>
+    take(const std::vector<int64_t>& offsets,
+         size_t,
+         const std::shared_ptr<std::vector<std::string>>& columns) override {
+        if (columns && *columns == std::vector<std::string>{"location"}) {
+            arrow::StringBuilder values;
+            for (auto offset : offsets) {
+                ARROW_RETURN_NOT_OK(values.Append(std::to_string(offset)));
+            }
+            ARROW_ASSIGN_OR_RAISE(auto data, values.Finish());
+            return arrow::Table::Make(
+                arrow::schema({arrow::field("location", arrow::utf8())}),
+                {data});
+        }
+        if (!columns || *columns != std::vector<std::string>{"number"}) {
+            return arrow::Status::Invalid("unsupported test projection");
+        }
+        arrow::Int64Builder values;
+        for (auto offset : offsets) {
+            ARROW_RETURN_NOT_OK(values.Append(100 + offset));
+        }
+        ARROW_ASSIGN_OR_RAISE(auto data, values.Finish());
+        return arrow::Table::Make(
+            arrow::schema({arrow::field("number", arrow::int64())}), {data});
+    }
+
+    void
+    set_keyretriever(
+        const std::function<std::string(const std::string&)>&) override {
+    }
+};
+
+}  // namespace
+
+TEST_F(SourceLocationOutputTest, RetrieveTakeIncludesLocatorForMixedFields) {
+    segment_.SetReaderForTesting(std::make_unique<SourceLocationTakeReader>());
+    segment_.SetUseTakeForOutputForTesting(true);
+    query::RetrievePlan plan(schema_);
+    plan.field_ids_ = {pk_, locator_, FieldId(101)};
+    const int64_t offsets[] = {3, 0, 3};
+    auto results = std::make_unique<proto::segcore::RetrieveResults>();
+    try {
+        (void)segment_.TryTakeForRetrieve(
+            &plan, results, offsets, 3, false, true);
+        FAIL() << "expected Unsupported for unindexed external scalar field";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), Unsupported);
+        EXPECT_NE(std::string(error.what()).find("no_raw_data"),
+                  std::string::npos);
+    }
+    EXPECT_EQ(results->fields_data_size(), 0);
+}
+
+TEST_F(SourceLocationOutputTest, SearchReadinessIncludesComputedField) {
+    query::Plan plan(schema_);
+    plan.extra_info_opt_.emplace(schema_->get_field_id_bitset_size());
+    plan.extra_info_opt_->add_involved_field(locator_);
+    EXPECT_NO_THROW(segment_.check_search(&plan));
+    EXPECT_FALSE(segment_.HasRawData(locator_.get()));
+}
+
+TEST_F(SourceLocationOutputTest, SearchReductionDropsPaddedOffsetsBeforeFill) {
+    query::Plan plan(schema_);
+    plan.plan_node_ = std::make_unique<query::VectorPlanNode>();
+    plan.plan_node_->search_info_.topk_ = 3;
+    plan.plan_node_->search_info_.metric_type_ = knowhere::metric::L2;
+    plan.target_entries_ = {locator_};
+    SearchResult search;
+    search.total_nq_ = 1;
+    search.unity_topK_ = 3;
+    search.total_data_cnt_ = 4;
+    search.segment_ = &segment_;
+    search.read_lease_ = segment_.AcquireReadLease(folly::CancellationToken{});
+    search.read_snapshot_ = segment_.CaptureReadSnapshot();
+    search.seg_offsets_ = {2, INVALID_SEG_OFFSET, INVALID_SEG_OFFSET};
+    search.distances_ = {1, 0, 0};
+    CSearchResult c_search = &search;
+    int64_t nq = 1;
+    int64_t topk = 3;
+    int64_t count = 0;
+    auto status = PrepareSearchResultsForExport(CTraceContext{0, 0, 0},
+                                                &plan,
+                                                nullptr,
+                                                &c_search,
+                                                1,
+                                                &nq,
+                                                1,
+                                                &topk,
+                                                &count,
+                                                nullptr);
+    ASSERT_EQ(status.error_code, Success) << status.error_msg;
+    ASSERT_EQ(search.seg_offsets_, std::vector<int64_t>{2});
+    ASSERT_EQ(search.primary_keys_.size(), 1);
+
+    segment_.TestFillTargetEntry(&plan, search);
+    const auto& actual = search.output_fields_data_.at(locator_);
+    const auto& strings = actual->scalars().string_data();
+    ASSERT_EQ(strings.data_size(), 1);
+    EXPECT_EQ(strings.data(0), first_ + "#row=10");
+}
+
+TEST_F(SourceLocationOutputTest, RejectsBuiltinInStandaloneScorerFilter) {
+    proto::plan::ScoreFunction scorer;
+    auto* comparison = scorer.mutable_filter()->mutable_unary_range_expr();
+    comparison->mutable_column_info()->set_field_id(locator_.get());
+    comparison->mutable_column_info()->set_data_type(
+        proto::schema::DataType::VarChar);
+    comparison->set_op(proto::plan::OpType::Equal);
+    comparison->mutable_value()->set_string_val("value");
+    try {
+        query::ProtoParser(schema_).ParseScorer(scorer);
+        FAIL() << "expected to reject a source locator scorer filter";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), InvalidParameter);
+    }
+}
+
+TEST_F(SourceLocationOutputTest, RejectsBuiltinAsNativeFunctionChainInput) {
+    proto::cgo::FunctionChainInputPlan wire;
+    auto* input = wire.add_inputs();
+    input->set_source_field_id(locator_.get());
+    input->set_target_data_type(proto::schema::DataType::VarChar);
+    input->set_logical_name("__source_location__");
+    auto blob = wire.SerializeAsString();
+    query::Plan plan(schema_);
+    ArrowSchema out_schema{};
+    ArrowArray out_array{};
+    auto status = FillFieldsOrderedAsArrowRecordBatchWithInputPlan(nullptr,
+                                                                   0,
+                                                                   &plan,
+                                                                   blob.data(),
+                                                                   blob.size(),
+                                                                   nullptr,
+                                                                   nullptr,
+                                                                   0,
+                                                                   &out_schema,
+                                                                   &out_array,
+                                                                   nullptr);
+    EXPECT_EQ(status.error_code, InvalidParameter);
+    auto cleanup = folly::makeGuard([&] {
+        if (out_array.release) {
+            out_array.release(&out_array);
+        }
+        if (out_schema.release) {
+            out_schema.release(&out_schema);
+        }
+        if (status.error_code != Success) {
+            free(const_cast<char*>(status.error_msg));
+        }
+    });
+}
+
+TEST_F(SourceLocationOutputTest, SearchOutputEnforcesExactNativeByteBudget) {
+    const auto saved = SegcoreConfig::get_max_output_size();
+    auto restore =
+        folly::makeGuard([saved] { SegcoreSetMaxOutputSize(saved); });
+    query::Plan plan(schema_);
+    plan.target_entries_ = {locator_};
+    SearchResult search;
+    search.distances_ = {0};
+    search.seg_offsets_ = {0};
+
+    const std::string expected = first_ + "#row=8";
+    SegcoreSetMaxOutputSize(expected.size());
+    ASSERT_NO_THROW(segment_.TestFillTargetEntry(&plan, search));
+    EXPECT_EQ(
+        search.output_fields_data_.at(locator_)->scalars().string_data().data(
+            0),
+        expected);
+
+    // A different offset in the same file adds one decimal digit.
+    search.output_fields_data_.clear();
+    search.seg_offsets_ = {2};
+    EXPECT_THROW(segment_.TestFillTargetEntry(&plan, search), SegcoreError);
+    EXPECT_TRUE(search.output_fields_data_.empty());
+    for (auto invalid_or_empty : {int64_t{0}, int64_t{-1}}) {
+        SegcoreSetMaxOutputSize(invalid_or_empty);
+        EXPECT_THROW(segment_.TestFillTargetEntry(&plan, search), SegcoreError);
+        EXPECT_TRUE(search.output_fields_data_.empty());
+    }
+}
+
+TEST_F(SourceLocationOutputTest, FalseModeReadsSameNameFromSourceColumn) {
+    auto schema = MakeSchema(false);
+    ChunkedSegmentSealedImpl ordinary(
+        schema, nullptr, SegcoreConfig::default_config(), kSegmentId);
+    ordinary.SetLoadInfo(
+        WriteManifest(path_ + "/ordinary", first_, "location"));
+    tracer::TraceContext trace;
+    ordinary.Load(trace, nullptr);
+    ordinary.SetReaderForTesting(std::make_unique<SourceLocationTakeReader>());
+    ordinary.SetUseTakeForOutputForTesting(true);
+
+    query::RetrievePlan plan(schema);
+    plan.field_ids_ = {locator_};
+    const int64_t offset = 2;
+    auto results = std::make_unique<proto::segcore::RetrieveResults>();
+    ASSERT_TRUE(
+        ordinary.TryTakeForRetrieve(&plan, results, &offset, 1, false, false));
+    ASSERT_EQ(results->fields_data_size(), 1);
+    const auto& strings = results->fields_data(0).scalars().string_data();
+    ASSERT_EQ(strings.data_size(), 1);
+    EXPECT_EQ(strings.data(0), "2");
+}
+
+TEST_F(SourceLocationOutputTest, LoadUsesSourceOwnershipOutsideQueryScope) {
+    auto fields = std::make_shared<const SealedFieldLayout>(
+        schema_, LoadScope(std::vector<int64_t>{pk_.get(), locator_.get()}));
+    ChunkedSegmentSealedImpl scoped(
+        fields, nullptr, SegcoreConfig::default_config(), kSegmentId);
+    scoped.SetLoadInfo(WriteManifest(path_ + "/scoped", first_));
+    tracer::TraceContext trace;
+    scoped.Load(trace, nullptr);
+
+    EXPECT_FALSE(scoped.is_field_exist(FieldId(101)));
+    const int64_t offset = 2;
+    auto data = scoped.bulk_subscript(nullptr, locator_, &offset, 1);
+    ASSERT_EQ(data->scalars().string_data().data_size(), 1);
+    EXPECT_EQ(data->scalars().string_data().data(0), first_ + "#row=10");
+}
+
+TEST_F(SourceLocationOutputTest, RejectsBuiltinAsRandomScorerSeedField) {
+    proto::plan::ScoreFunction scorer;
+    scorer.set_type(proto::plan::FunctionTypeRandom);
+    auto* field = scorer.add_params();
+    field->set_key("field_id");
+    field->set_value("  +0" + std::to_string(locator_.get()));
+    query::ProtoParser parser(schema_);
+    try {
+        parser.ParseScorer(scorer);
+        FAIL() << "expected to reject a source locator seed field";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), InvalidParameter);
+    }
+}
+
+TEST_F(SourceLocationOutputTest, EnabledLoadRequiresManifestGroups) {
+    ChunkedSegmentSealedImpl missing(
+        schema_, nullptr, SegcoreConfig::default_config(), kSegmentId);
+    proto::segcore::SegmentLoadInfo info;
+    info.set_segmentid(kSegmentId);
+    info.set_num_of_rows(4);
+    info.set_storageversion(STORAGE_V3);
+    missing.SetLoadInfo(std::move(info));
+    tracer::TraceContext trace;
+    try {
+        missing.Load(trace, nullptr);
+        FAIL() << "expected to reject a missing locator manifest";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), DataFormatBroken);
+    }
+}
+
+TEST_F(SourceLocationOutputTest, EnabledLoadKeepsMissingSourceColdWithWarmup) {
+    LazyColumnGroupGuard lazy_disabled(false);
+    auto policies =
+        cachinglayer::TieredStorageConfig::GetInstance().warmup_policies();
+    policies.scalarFieldCacheWarmupPolicy =
+        CacheWarmupPolicy::CacheWarmupPolicy_Sync;
+    CacheWarmupPolicyGuard warmup(policies);
+
+    ChunkedSegmentSealedImpl segment(
+        schema_, nullptr, SegcoreConfig::default_config(), kSegmentId);
+    segment.SetLoadInfo(WriteManifest(path_ + "/warmup", first_));
+    tracer::TraceContext trace;
+    ASSERT_NO_THROW(segment.Load(trace, nullptr));
+    const auto state = segment.TestGetPublishedStateSnapshot();
+    EXPECT_EQ(state->runtime->fields.count(FieldId(101)), 0);
+    EXPECT_FALSE(segment.HasFieldData(FieldId(101)));
+    EXPECT_FALSE(segment.HasRawData(101));
+}
+
+TEST_F(SourceLocationOutputTest,
+       EnabledLoadRejectsMissingANNAndQueryTimeGuardsHold) {
+    auto schema = VectorSchema();
+    TestSegment missing_ann(
+        schema, nullptr, SegcoreConfig::default_config(), kSegmentId);
+    missing_ann.SetLoadInfo(WriteManifest(path_ + "/missing-index", first_));
+    tracer::TraceContext trace;
+    try {
+        missing_ann.Load(trace, nullptr);
+        FAIL() << "no-raw-data load without ANN index must fail closed";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), DataFormatBroken);
+    }
+
+    // Even if a vector index is absent from published state at query time,
+    // defense-in-depth guards still reject access with Unsupported.
+    TestSegment segment(
+        schema, nullptr, SegcoreConfig::default_config(), kSegmentId);
+    segment.SetLoadInfo(
+        WriteIndexedManifest(path_ + "/missing-index-guards", false));
+    ASSERT_NO_THROW(segment.Load(trace, nullptr));
+    segment.TestPublishVectorIndexFacts(FieldId(103), false, false, false);
+    EXPECT_FALSE(segment.HasFieldData(FieldId(103)));
+    EXPECT_FALSE(segment.HasIndex(FieldId(103)));
+    EXPECT_FALSE(segment.HasRawData(103));
+
+    SearchInfo search;
+    search.field_id_ = FieldId(103);
+    search.topk_ = 2;
+    search.metric_type_ = "L2";
+    search.search_params_ = Config{{"ef", 8}};
+    const float query[8] = {};
+    SearchResult result;
+    result.read_snapshot_ = segment.CaptureReadSnapshot();
+    try {
+        static_cast<const SegmentInternalInterface&>(segment).vector_search(
+            search,
+            query,
+            nullptr,
+            1,
+            MAX_TIMESTAMP,
+            BitsetView{},
+            nullptr,
+            result);
+        FAIL() << "searching unindexed vector field must throw Unsupported";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), Unsupported);
+        EXPECT_NE(std::string(error.what()).find("no_raw_data"),
+                  std::string::npos);
+    }
+
+    query::Plan plan(schema);
+    plan.plan_node_ = std::make_unique<query::VectorPlanNode>();
+    plan.plan_node_->search_info_.field_id_ = FieldId(103);
+    plan.extra_info_opt_.emplace(schema->get_field_id_bitset_size());
+    plan.extra_info_opt_->add_involved_field(FieldId(103));
+    try {
+        segment.check_search(&plan);
+        FAIL() << "check_search on unindexed vector field must throw "
+                  "Unsupported";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), Unsupported);
+    }
+    // Stage 1 of two-stage search (filter_only=true) does not access the
+    // target vector field or outputs and must not throw Unsupported.
+    EXPECT_NO_THROW(segment.check_search(&plan, true));
+
+    const int64_t offset = 0;
+    try {
+        (void)segment.bulk_subscript(nullptr, FieldId(103), &offset, 1);
+        FAIL() << "bulk_subscript on unindexed vector field must throw "
+                  "Unsupported";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), Unsupported);
+    }
+}
+
+TEST_F(SourceLocationOutputTest, OrdinaryRetrievePreflightsLocatorBytes) {
+    proto::plan::PlanNode wire;
+    wire.add_output_field_ids(locator_.get());
+    wire.mutable_query()->set_limit(4);
+    auto plan = query::ProtoParser(schema_).CreateRetrievePlan(wire);
+    try {
+        segment_.Retrieve(nullptr, plan.get(), MAX_TIMESTAMP, 0, false);
+        FAIL() << "expected the request budget to include locator bytes";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), RetrieveError);
+        EXPECT_NE(std::string(error.what()).find("query results exceed"),
+                  std::string::npos);
+    }
+}
+
+TEST_F(SourceLocationOutputTest, PersistedANNSurvivesMissingSourcePredicate) {
+    auto schema = VectorSchema();
+    ChunkedSegmentSealedImpl segment(
+        schema, nullptr, SegcoreConfig::default_config(), kSegmentId);
+    segment.SetLoadInfo(WriteIndexedManifest(path_ + "/ann", false));
+    tracer::TraceContext trace;
+    ASSERT_NO_THROW(segment.Load(trace, nullptr));
+    const auto generation = segment.TestGetPublishedStateSnapshot();
+    auto assert_ann = [&] {
+        SearchInfo search;
+        search.field_id_ = FieldId(103);
+        search.topk_ = 2;
+        search.metric_type_ = "L2";
+        search.search_params_ = Config{{"ef", 8}};
+        const float query[8] = {};
+        SearchResult result;
+        result.read_snapshot_ = segment.CaptureReadSnapshot();
+        static_cast<const SegmentInternalInterface&>(segment).vector_search(
+            search,
+            query,
+            nullptr,
+            1,
+            MAX_TIMESTAMP,
+            BitsetView{},
+            nullptr,
+            result);
+        ASSERT_EQ(result.seg_offsets_.size(), 2);
+        EXPECT_EQ(result.seg_offsets_[0], 0);
+        for (auto offset : result.seg_offsets_) {
+            EXPECT_GE(offset, 0);
+            EXPECT_LT(offset, 4);
+            EXPECT_NE(offset, 1);
+        }
+        query::Plan plan(schema);
+        plan.target_entries_ = {locator_};
+        segment.TestFillTargetEntry(&plan, result);
+        EXPECT_EQ(result.output_fields_data_.at(locator_)
+                      ->scalars()
+                      .string_data()
+                      .data(0),
+                  first_ + "#row=8");
+    };
+    ASSERT_NO_FATAL_FAILURE(assert_ann());
+    proto::plan::GenericValue value;
+    value.set_int64_val(1);
+    auto expression = std::make_shared<expr::UnaryRangeFilterExpr>(
+        expr::ColumnInfo(FieldId(101), DataType::INT64),
+        proto::plan::OpType::Equal,
+        value);
+    auto filter =
+        std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID, expression);
+    try {
+        (void)query::ExecuteQueryExpr(filter, &segment, 4, MAX_TIMESTAMP);
+        FAIL() << "expected Unsupported for unindexed scalar predicate";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), Unsupported);
+        EXPECT_NE(std::string(error.what()).find("no_raw_data"),
+                  std::string::npos);
+    }
+    EXPECT_EQ(segment.TestGetPublishedStateSnapshot(), generation);
+    ASSERT_NO_FATAL_FAILURE(assert_ann());
+}
+
+TEST_F(SourceLocationOutputTest, AllNullPersistedIndexCannotReplaceGeneration) {
+    auto schema = VectorSchema();
+    auto layout = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope({100, 101, 102, 103}, {100, 101, 102, 103}));
+    ChunkedSegmentSealedImpl segment(
+        layout, nullptr, SegcoreConfig::default_config(), kSegmentId);
+    auto positive = WriteIndexedManifest(path_ + "/positive", false, "sync");
+    segment.SetLoadInfo(positive);
+    tracer::TraceContext trace;
+    ASSERT_NO_THROW(segment.Load(trace, nullptr));
+    const auto generation = segment.TestGetPublishedStateSnapshot();
+    auto invalid = WriteIndexedManifest(path_ + "/all-null", true, "sync");
+    OpContext context;
+    try {
+        segment.Reopen(&context, invalid);
+        FAIL() << "expected DataFormatBroken on all-null persisted ANN index";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), DataFormatBroken);
+    }
+    EXPECT_EQ(segment.TestGetPublishedStateSnapshot(), generation);
+    const int64_t offset = 0;
+    EXPECT_EQ(segment.bulk_subscript(nullptr, locator_, &offset, 1)
+                  ->scalars()
+                  .string_data()
+                  .data(0),
+              first_ + "#row=8");
+}
+
+TEST_F(SourceLocationOutputTest, RebuiltIndexCannotReuseOldCatalogIdentity) {
+    ChunkedSegmentSealedImpl segment(
+        VectorSchema(), nullptr, SegcoreConfig::default_config(), kSegmentId);
+    auto initial =
+        WriteIndexedManifest(path_ + "/initial-build", false, "sync");
+    segment.SetLoadInfo(initial);
+    tracer::TraceContext trace;
+    ASSERT_NO_THROW(segment.Load(trace, nullptr));
+    const auto generation = segment.TestGetPublishedStateSnapshot();
+    auto rebuilt = WriteIndexedManifest(path_ + "/rebuilt-index", true, "sync");
+    rebuilt.mutable_index_infos(0)->set_indexid(
+        initial.index_infos(0).indexid());
+    OpContext context;
+    EXPECT_THROW(segment.Reopen(&context, rebuilt), SegcoreError);
+    EXPECT_EQ(segment.TestGetPublishedStateSnapshot(), generation);
+}
+
+TEST_F(SourceLocationOutputTest,
+       SchemaOnlyReopenRetainsValidatedIndexIdentity) {
+    auto schema = VectorSchema();
+    ChunkedSegmentSealedImpl segment(
+        schema, nullptr, SegcoreConfig::default_config(), kSegmentId);
+    segment.SetLoadInfo(WriteIndexedManifest(path_ + "/schema-index", false));
+    tracer::TraceContext trace;
+    ASSERT_NO_THROW(segment.Load(trace, nullptr));
+    auto updated = std::make_shared<Schema>(*schema);
+    updated->set_schema_version(schema->get_schema_version() + 1);
+    updated->AddField(FieldMeta(FieldName("unused"),
+                                FieldId(104),
+                                DataType::INT64,
+                                true,
+                                std::nullopt,
+                                "unused"));
+    OpContext context;
+    ASSERT_NO_THROW(segment.LazyCheckSchema(updated, &context));
+    const int64_t offset = 0;
+    EXPECT_EQ(segment.bulk_subscript(nullptr, locator_, &offset, 1)
+                  ->scalars()
+                  .string_data()
+                  .data(0),
+              first_ + "#row=8");
+}
+
+TEST_F(SourceLocationOutputTest, MissingSyncWarmupIndexArtifactCannotPublish) {
+    auto config = SegcoreConfig::default_config();
+    auto lazy = EnableLazyIndexSlots();
+    auto info = WriteIndexedManifest(path_ + "/deleted-index", false, "sync");
+    for (const auto& file : info.index_infos(0).index_file_paths()) {
+        ASSERT_TRUE(GetDefaultArrowFileSystem()->DeleteFile(file).ok());
+    }
+    ChunkedSegmentSealedImpl segment(
+        VectorSchema(), nullptr, config, kSegmentId);
+    segment.SetLoadInfo(info);
+    const auto generation = segment.TestGetPublishedStateSnapshot();
+    tracer::TraceContext trace;
+    EXPECT_THROW(segment.Load(trace, nullptr), SegcoreError);
+    EXPECT_EQ(segment.TestGetPublishedStateSnapshot(), generation);
+}
+
+TEST_F(SourceLocationOutputTest,
+       CollectionVectorIndexSyncRejectsInvalidANNOnLoad) {
+    auto node_warmup = DisableNodeIndexWarmup();
+    auto wire = VectorSchema()->ToProto();
+    AddWarmupProperty(wire, WARMUP_VECTOR_INDEX_KEY, "sync");
+    ChunkedSegmentSealedImpl segment(Schema::ParseFrom(wire),
+                                     nullptr,
+                                     SegcoreConfig::default_config(),
+                                     kSegmentId);
+    segment.SetLoadInfo(
+        WriteIndexedManifest(path_ + "/collection-ann", true, ""));
+    const auto initial = segment.TestGetPublishedStateSnapshot();
+    tracer::TraceContext trace;
+    try {
+        segment.Load(trace, nullptr);
+        FAIL() << "collection sync must reject an all-null ANN index";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), DataFormatBroken);
+    }
+    EXPECT_EQ(segment.TestGetPublishedStateSnapshot(), initial);
+}
+
+TEST_F(SourceLocationOutputTest, ReopenReevaluatesCollectionIndexWarmup) {
+    auto node_warmup = DisableNodeIndexWarmup();
+    auto lazy = EnableLazyIndexSlots();
+    auto wire = VectorSchema()->ToProto();
+    auto* policy = wire.add_properties();
+    policy->set_key(WARMUP_VECTOR_INDEX_KEY);
+    policy->set_value("disable");
+    auto schema = Schema::ParseFrom(wire);
+    const std::vector<int64_t> selected{100, 101, 102, 103};
+    const LoadScope preloaded(selected, selected);
+    auto layout = std::make_shared<const SealedFieldLayout>(schema, preloaded);
+    ChunkedSegmentSealedImpl segment(
+        layout, nullptr, SegcoreConfig::default_config(), kSegmentId);
+    const auto info = WriteIndexedManifest(path_ + "/reopen-warmup", true, "");
+    segment.SetLoadInfo(info);
+    tracer::TraceContext trace;
+    ASSERT_NO_THROW(segment.Load(trace, nullptr));
+    const auto initial = segment.TestGetPublishedStateSnapshot();
+    ASSERT_EQ(initial->load_info->GetProto().index_infos_size(), 0);
+    const IndexKey key{
+        FieldId(103),
+        IndexIdentity::PreBuiltIndex(info.index_infos(0).indexid())};
+    const auto entry = initial->runtime->indexes.FindEntry(key);
+    ASSERT_NE(entry, nullptr);
+    ASSERT_EQ(entry->Peek(), nullptr);
+
+    policy->set_value("sync");
+    auto sync_schema = Schema::ParseFrom(wire);
+    auto sync =
+        std::make_shared<const SealedFieldLayout>(sync_schema, preloaded);
+    const auto expect_invalid_ann = [&](auto reopen) {
+        try {
+            reopen();
+            FAIL() << "sync reopen must reject an all-null ANN index";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), DataFormatBroken);
+        }
+        EXPECT_EQ(segment.TestGetPublishedStateSnapshot(), initial);
+    };
+    expect_invalid_ann([&] { segment.Reopen(sync); });
+    OpContext ctx;
+    expect_invalid_ann([&] { segment.Reopen(&ctx, info, sync); });
+
+    // Removing the vector hint permits publication without retrying validation.
+    auto unhinted = std::make_shared<const SealedFieldLayout>(
+        sync_schema, LoadScope(selected, {100, 101, 102}));
+    ASSERT_NO_THROW(segment.Reopen(unhinted));
+    const auto reopened = segment.TestGetPublishedStateSnapshot();
+    EXPECT_NE(reopened, initial);
+    EXPECT_EQ(reopened->runtime->indexes.FindEntry(key), entry);
+}
+
+TEST_F(SourceLocationOutputTest, SchemaOnlyReopenRestoresHintedIndexWarmup) {
+    auto node_warmup = DisableNodeIndexWarmup();
+    auto lazy = EnableLazyIndexSlots();
+    auto schema = VectorSchema();
+    const std::vector<int64_t> selected{100, 101, 102, 103};
+    auto unhinted = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope(selected, {100, 101, 102}));
+    ChunkedSegmentSealedImpl segment(
+        unhinted, nullptr, SegcoreConfig::default_config(), kSegmentId);
+    segment.SetLoadInfo(
+        WriteIndexedManifest(path_ + "/reopen-index-param", true, "sync"));
+    tracer::TraceContext trace;
+    ASSERT_NO_THROW(segment.Load(trace, nullptr));
+    const auto initial = segment.TestGetPublishedStateSnapshot();
+    ASSERT_EQ(initial->load_info->GetProto().index_infos_size(), 0);
+    auto hinted = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope(selected, selected));
+    try {
+        segment.Reopen(hinted);
+        FAIL() << "adding a preload hint must restore the index's sync policy";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), DataFormatBroken);
+    }
+    EXPECT_EQ(segment.TestGetPublishedStateSnapshot(), initial);
+}
+
+TEST_F(SourceLocationOutputTest, TakeFailureReturnsErrorBeforeFallback) {
+    class UnavailableReader : public SourceLocationTakeReader {
+     public:
+        arrow::Result<std::shared_ptr<arrow::Table>>
+        take(const std::vector<int64_t>&,
+             size_t,
+             const std::shared_ptr<std::vector<std::string>>&) override {
+            return arrow::Status::IOError("source unavailable");
+        }
+    };
+    segment_.SetReaderForTesting(std::make_unique<UnavailableReader>());
+    segment_.SetUseTakeForOutputForTesting(true);
+    query::RetrievePlan plan(schema_);
+    plan.field_ids_ = {pk_, locator_, FieldId(101)};
+    auto results = std::make_unique<proto::segcore::RetrieveResults>();
+    const int64_t offset = 0;
+    try {
+        (void)segment_.TryTakeForRetrieve(
+            &plan, results, &offset, 1, false, true);
+        FAIL() << "expected Unsupported for unindexed external field in take";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), Unsupported);
+    }
+    EXPECT_EQ(results->fields_data_size(), 0);
+}
+
+TEST_F(SourceLocationOutputTest, MissingNullableManifestColumnReturnsCStatus) {
+    auto updated = std::make_shared<Schema>(*schema_);
+    updated->set_schema_version(schema_->get_schema_version() + 1);
+    updated->AddField(FieldMeta(FieldName("later"),
+                                FieldId(104),
+                                DataType::INT64,
+                                true,
+                                std::nullopt,
+                                "later"));
+    proto::plan::PlanNode node;
+    node.add_output_field_ids(pk_.get());
+    node.add_output_field_ids(locator_.get());
+    node.mutable_query()->set_limit(4);
+    auto* filter =
+        node.mutable_query()->mutable_predicates()->mutable_unary_range_expr();
+    filter->mutable_column_info()->set_field_id(104);
+    filter->mutable_column_info()->set_data_type(proto::schema::Int64);
+    filter->mutable_column_info()->set_nullable(true);
+    filter->set_op(proto::plan::Equal);
+    filter->mutable_value()->set_int64_val(1);
+    auto plan = query::ProtoParser(updated).CreateRetrievePlan(node);
+    auto* future = AsyncRetrieve({},
+                                 &segment_,
+                                 plan.get(),
+                                 MAX_TIMESTAMP,
+                                 DEFAULT_MAX_OUTPUT_SIZE,
+                                 false,
+                                 0,
+                                 0,
+                                 0);
+    auto cleanup = folly::makeGuard([&] { future_destroy(future); });
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!future_is_ready(future) &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(future_is_ready(future));
+    void* result = nullptr;
+    auto status = future_leak_and_get(future, &result);
+    auto release_status = folly::makeGuard([&] {
+        if (status.error_code != Success)
+            free(const_cast<char*>(status.error_msg));
+        if (result)
+            DeleteRetrieveResult(static_cast<CRetrieveResult*>(result));
+    });
+    EXPECT_EQ(status.error_code, FieldNotLoaded);
+    EXPECT_EQ(result, nullptr);
+    const int64_t offset = 0;
+    EXPECT_EQ(segment_.bulk_subscript(nullptr, locator_, &offset, 1)
+                  ->scalars()
+                  .string_data()
+                  .data(0),
+              first_ + "#row=8");
+}
+
+TEST_F(SourceLocationOutputTest, RequiredIndexValidationReservesCacheBudget) {
+    auto config = SegcoreConfig::default_config();
+    auto lazy = EnableLazyIndexSlots();
+    auto info = WriteIndexedManifest(path_ + "/budgeted-index", false, "sync");
+    CacheWarmupPolicyGuard no_warmup_wait(std::chrono::milliseconds(0));
+    ChunkedSegmentSealedImpl segment(
+        VectorSchema(), nullptr, config, kSegmentId);
+    segment.SetLoadInfo(info);
+    const auto generation = segment.TestGetPublishedStateSnapshot();
+    auto& cache = cachinglayer::Manager::GetInstance();
+    ASSERT_TRUE(cache.isEvictionEnabled());
+    // With synchronous index warmup, a competing resident allocation must
+    // prevent admission before publication.
+    const cachinglayer::ResourceUsage occupied{2LL << 30, 2LL << 30};
+    tracer::TraceContext trace;
+    {
+        cache.ChargeLoadedResource(occupied, "no-raw admission test");
+        auto refund = folly::makeGuard([&] {
+            cache.RefundLoadedResource(occupied, "no-raw admission test");
+        });
+        EXPECT_THROW(segment.Load(trace, nullptr), SegcoreError);
+        EXPECT_EQ(segment.TestGetPublishedStateSnapshot(), generation);
+    }
+    ASSERT_NO_THROW(segment.Load(trace, nullptr));
+    EXPECT_NE(segment.TestGetPublishedStateSnapshot(), generation);
+}
+
+TEST_F(SourceLocationOutputTest, SpecialSourceFieldsRemainDeferred) {
+    LazyColumnGroupGuard lazy_disabled(false);
+    auto policies =
+        cachinglayer::TieredStorageConfig::GetInstance().warmup_policies();
+    policies.scalarFieldCacheWarmupPolicy =
+        CacheWarmupPolicy::CacheWarmupPolicy_Sync;
+    CacheWarmupPolicyGuard warmup(policies);
+    for (auto type : {proto::schema::DataType::VarChar,
+                      proto::schema::DataType::Geometry}) {
+        SCOPED_TRACE(static_cast<int>(type));
+        auto wire = schema_->ToProto();
+        for (auto& field : *wire.mutable_fields()) {
+            if (field.fieldid() != 101) {
+                continue;
+            }
+            field.set_data_type(type);
+            field.set_nullable(true);
+            field.clear_type_params();
+            if (type == proto::schema::DataType::VarChar) {
+                auto* param = field.add_type_params();
+                param->set_key("max_length");
+                param->set_value("64");
+            }
+        }
+        auto config = SegcoreConfig::default_config();
+        config.set_enable_geometry_cache(true);
+        ChunkedSegmentSealedImpl segment(
+            Schema::ParseFrom(wire), nullptr, config, kSegmentId);
+        segment.SetLoadInfo(
+            WriteManifest(path_ + "/special-" + std::to_string(type), first_));
+        tracer::TraceContext trace;
+        ASSERT_NO_THROW(segment.Load(trace, nullptr));
+        auto state = segment.TestGetPublishedStateSnapshot();
+        EXPECT_EQ(state->runtime->fields.count(FieldId(101)), 0);
+        EXPECT_FALSE(segment.HasFieldData(FieldId(101)));
+        EXPECT_FALSE(segment.TestHasPendingTextIndex(FieldId(101)));
+    }
+
+    // enable_match VarChar without persisted textstatslogs must fail closed on
+    // Load instead of silently skipping text index creation or reading source.
+    {
+        auto wire = schema_->ToProto();
+        for (auto& field : *wire.mutable_fields()) {
+            if (field.fieldid() != 101) {
+                continue;
+            }
+            field.set_data_type(proto::schema::DataType::VarChar);
+            field.set_nullable(true);
+            field.clear_type_params();
+            for (const auto& [key, value] :
+                 std::vector<std::pair<std::string, std::string>>{
+                     {"max_length", "64"},
+                     {"enable_match", "true"},
+                     {"enable_analyzer", "true"}}) {
+                auto* param = field.add_type_params();
+                param->set_key(key);
+                param->set_value(value);
+            }
+        }
+        ChunkedSegmentSealedImpl segment(Schema::ParseFrom(wire),
+                                         nullptr,
+                                         SegcoreConfig::default_config(),
+                                         kSegmentId);
+        segment.SetLoadInfo(
+            WriteManifest(path_ + "/special-enable-match-missing", first_));
+        tracer::TraceContext trace;
+        try {
+            segment.Load(trace, nullptr);
+            FAIL() << "enable_match without textstatslogs must throw "
+                      "DataFormatBroken";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), DataFormatBroken);
+        }
+    }
+}
+
+TEST_F(SourceLocationOutputTest,
+       PreferFieldDataFlagStillUsesIndexInNoRawDataBulkSubscript) {
+    auto schema = VectorSchema();
+    ChunkedSegmentSealedImpl segment(
+        schema, nullptr, SegcoreConfig::default_config(), kSegmentId);
+    segment.SetLoadInfo(WriteIndexedManifest(path_ + "/prefer-idx", false));
+    tracer::TraceContext trace;
+    ASSERT_NO_THROW(segment.Load(trace, nullptr));
+
+    auto& default_cfg = SegcoreConfig::default_config();
+    const auto previous_prefer =
+        default_cfg.get_prefer_field_data_when_index_has_raw_data();
+    default_cfg.set_prefer_field_data_when_index_has_raw_data(true);
+    auto restore = folly::makeGuard([&] {
+        default_cfg.set_prefer_field_data_when_index_has_raw_data(
+            previous_prefer);
+    });
+
+    const int64_t offset = 0;
+    auto data = segment.bulk_subscript(nullptr, FieldId(103), &offset, 1);
+    ASSERT_NE(data, nullptr);
+    EXPECT_EQ(data->vectors().float_vector().data_size(), 8);
+}
+
+TEST_F(SourceLocationOutputTest,
+       SchemaOnlyReopenSkipsRevalidatingCachedANNIndex) {
+    auto config = SegcoreConfig::default_config();
+    auto lazy = EnableLazyIndexSlots();
+
+    auto schema = VectorSchema();
+    auto info =
+        WriteIndexedManifest(path_ + "/cached-ann-reopen", false, "sync");
+    CacheWarmupPolicyGuard no_warmup_wait(std::chrono::milliseconds(0));
+    ChunkedSegmentSealedImpl segment(schema, nullptr, config, kSegmentId);
+    segment.SetLoadInfo(info);
+    tracer::TraceContext trace;
+    ASSERT_NO_THROW(segment.Load(trace, nullptr));
+
+    // Delete on-disk index artifacts after initial load and occupy cache
+    // budget so any attempt to re-validate/re-download would fail.
+    for (const auto& file : info.index_infos(0).index_file_paths()) {
+        ASSERT_TRUE(GetDefaultArrowFileSystem()->DeleteFile(file).ok());
+    }
+    auto& cache = cachinglayer::Manager::GetInstance();
+    const cachinglayer::ResourceUsage occupied{2LL << 30, 2LL << 30};
+    cache.ChargeLoadedResource(occupied, "cached-ann-reopen test");
+    auto refund = folly::makeGuard([&] {
+        cache.RefundLoadedResource(occupied, "cached-ann-reopen test");
+    });
+
+    auto updated = std::make_shared<Schema>(*schema);
+    updated->set_schema_version(schema->get_schema_version() + 1);
+    updated->AddField(FieldMeta(FieldName("extra_col"),
+                                FieldId(104),
+                                DataType::INT64,
+                                true,
+                                std::nullopt,
+                                "extra_col"));
+    OpContext context;
+    ASSERT_NO_THROW(segment.LazyCheckSchema(updated, &context));
+}
+
+TEST_F(SourceLocationOutputTest,
+       SourceLocationMapInvalidBatchThrowsUnexpectedError) {
+    auto state = segment_.TestGetPublishedStateSnapshot();
+    ASSERT_NE(state, nullptr);
+    ASSERT_NE(state->runtime, nullptr);
+    ASSERT_NE(state->runtime->source_location_map, nullptr);
+    try {
+        (void)state->runtime->source_location_map->Resolve(
+            nullptr, 1, 1024, {});
+        FAIL() << "expected UnexpectedError for null offset batch";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), UnexpectedError);
+    }
+    try {
+        const int64_t offset = 0;
+        (void)state->runtime->source_location_map->Resolve(
+            &offset, -1, 1024, {});
+        FAIL() << "expected UnexpectedError for negative offset count";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), UnexpectedError);
+    }
+}
+
+TEST_F(SourceLocationOutputTest,
+       MissingRequiredANNIndexFailsClosedOnLoadAndReopen) {
+    auto schema = VectorSchema();
+
+    // Initial load without a persisted ANN index on a no_raw_data_mode vector
+    // field must fail closed with DataFormatBroken.
+    {
+        ChunkedSegmentSealedImpl unindexed(
+            schema, nullptr, SegcoreConfig::default_config(), kSegmentId);
+        unindexed.SetLoadInfo(WriteManifest(
+            path_ + "/missing-ann-initial", first_, "number", true));
+        tracer::TraceContext trace;
+        try {
+            unindexed.Load(trace, nullptr);
+            FAIL() << "loading unindexed no-raw-data vector field must throw "
+                      "DataFormatBroken";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), DataFormatBroken);
+        }
+    }
+
+    // Reopening a loaded no_raw_data_mode segment with a vector field that has
+    // no persisted ANN index must also fail closed with DataFormatBroken while
+    // keeping the previously published generation searchable.
+    ChunkedSegmentSealedImpl segment(
+        schema, nullptr, SegcoreConfig::default_config(), kSegmentId);
+    segment.SetLoadInfo(WriteIndexedManifest(path_ + "/add-vec-loaded", false));
+    tracer::TraceContext trace;
+    ASSERT_NO_THROW(segment.Load(trace, nullptr));
+    const auto published_before = segment.TestGetPublishedStateSnapshot();
+
+    auto updated = std::make_shared<Schema>(*schema);
+    updated->set_schema_version(schema->get_schema_version() + 1);
+    updated->AddField(FieldMeta(FieldName("vector2"),
+                                FieldId(104),
+                                DataType::VECTOR_FLOAT,
+                                8,
+                                knowhere::metric::L2,
+                                true,
+                                std::nullopt,
+                                "source_vector2"));
+    OpContext context;
+    try {
+        segment.LazyCheckSchema(updated, &context);
+        FAIL() << "reopening with unindexed vector field must throw "
+                  "DataFormatBroken";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), DataFormatBroken);
+    }
+    EXPECT_EQ(segment.TestGetPublishedStateSnapshot(), published_before);
+
+    // Existing indexed vector field (103) remains searchable.
+    {
+        SearchInfo search;
+        search.field_id_ = FieldId(103);
+        search.topk_ = 2;
+        search.metric_type_ = "L2";
+        search.search_params_ = Config{{"ef", 8}};
+        const float query[8] = {};
+        SearchResult result;
+        result.read_snapshot_ = segment.CaptureReadSnapshot();
+        ASSERT_NO_THROW(
+            static_cast<const SegmentInternalInterface&>(segment).vector_search(
+                search,
+                query,
+                nullptr,
+                1,
+                MAX_TIMESTAMP,
+                BitsetView{},
+                nullptr,
+                result));
+        ASSERT_EQ(result.seg_offsets_.size(), 2);
+    }
+
+    // Unindexed scalar field (101) fails fast with Unsupported.
+    {
+        proto::plan::GenericValue value;
+        value.set_int64_val(100);
+        auto expression = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(FieldId(101), DataType::INT64),
+            proto::plan::OpType::Equal,
+            value);
+        auto filter = std::make_shared<plan::FilterBitsNode>(
+            DEFAULT_PLANNODE_ID, expression);
+        try {
+            (void)query::ExecuteQueryExpr(filter, &segment, 4, MAX_TIMESTAMP);
+            FAIL() << "unindexed scalar filter must throw Unsupported";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), Unsupported);
+        }
+    }
+}
+
+TEST_F(SourceLocationOutputTest,
+       IndexedScalarFilterSurvivesDeletedSourceInNoRawDataMode) {
+    auto schema = VectorSchema();
+    auto info = WriteIndexedManifest(path_ + "/indexed-scalar", false);
+
+    // Build and attach a persisted STL_SORT scalar index on FieldId(101).
+    auto adapted = index::AdaptIndexType({
+        .index_type = "STL_SORT",
+        .field_type = DataType::INT64,
+        .params = Config{},
+    });
+    auto builder =
+        index::BuilderRegistry<index::ScalarBuildInput<int64_t>>::Instance()
+            .Create(adapted.family, adapted.params);
+    ASSERT_NE(builder, nullptr);
+    const std::array<int64_t, 4> scalar_values = {10, 20, 30, 40};
+    const std::array<index::ScalarBuildBatch<int64_t>, 1> batches{
+        index::ScalarBuildBatch<int64_t>{scalar_values, {}}};
+    auto artifact =
+        std::move(*builder).Build(index::ScalarBuildInput<int64_t>{batches});
+
+    auto config = std::make_shared<milvus_storage::api::Properties>();
+    (*config)[PROPERTY_FS_STORAGE_TYPE] = std::string("local");
+    (*config)[PROPERTY_FS_ROOT_PATH] =
+        path_ + "/indexed-scalar/scalar_objects/";
+    boost::filesystem::create_directories(path_ +
+                                          "/indexed-scalar/scalar_objects/");
+    const auto build_id =
+        static_cast<int64_t>(milvus::test::expr_index::NextFixtureId()) +
+        200000;
+    storage::FileManagerContext ctx({1, 1, kSegmentId, 101},
+                                    {kSegmentId, 101, build_id, 1},
+                                    storage::CreateChunkManager(config),
+                                    storage::InitArrowFileSystem(config));
+    storage::V1DiskSink sink(ctx);
+    artifact->Serialize(sink);
+    const auto stats = sink.Finish();
+
+    auto* stored = info.add_index_infos();
+    stored->set_fieldid(101);
+    stored->set_indexid(build_id);
+    stored->set_buildid(build_id);
+    stored->set_index_version(1);
+    stored->set_num_rows(4);
+    stored->set_enable_index(true);
+    stored->set_index_size(stats.MemSize());
+    for (const auto& file : stats.Files()) {
+        stored->add_index_file_paths(file.file_name);
+    }
+    auto* type_param = stored->add_index_params();
+    type_param->set_key(index::INDEX_TYPE);
+    type_param->set_value("STL_SORT");
+    auto* warmup = stored->add_index_params();
+    warmup->set_key("warmup");
+    warmup->set_value("disable");
+    auto* priority = stored->add_index_params();
+    priority->set_key(milvus::LOAD_PRIORITY);
+    priority->set_value("HIGH");
+    sink.ReleaseLocalStaging();
+
+    ChunkedSegmentSealedImpl segment(
+        schema, nullptr, SegcoreConfig::default_config(), kSegmentId);
+    segment.SetLoadInfo(info);
+    tracer::TraceContext trace;
+    ASSERT_NO_THROW(segment.Load(trace, nullptr));
+    EXPECT_FALSE(segment.HasFieldData(FieldId(101)));
+    EXPECT_TRUE(segment.HasIndex(FieldId(101)));
+
+    // Source Parquet files (first_ / second_) do not exist on disk at all.
+    // A filter covered by the STL_SORT scalar index must succeed purely from
+    // the index without touching source files.
+    proto::plan::GenericValue value;
+    value.set_int64_val(20);
+    auto expression = std::make_shared<expr::UnaryRangeFilterExpr>(
+        expr::ColumnInfo(FieldId(101), DataType::INT64),
+        proto::plan::OpType::Equal,
+        value);
+    auto filter =
+        std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID, expression);
+    auto bitset = query::ExecuteQueryExpr(filter, &segment, 4, MAX_TIMESTAMP);
+    ASSERT_EQ(bitset.size(), 4);
+    EXPECT_FALSE(bitset[0]);
+    EXPECT_TRUE(bitset[1]);
+    EXPECT_FALSE(bitset[2]);
+    EXPECT_FALSE(bitset[3]);
+}
+
+TEST_F(SourceLocationOutputTest,
+       RawBufferBulkSubscriptUsesScalarIndexAndRejectsUnindexed) {
+    auto schema = VectorSchema();
+    auto attach_scalar_index = [&](proto::segcore::SegmentLoadInfo& info,
+                                   const std::string& subdir,
+                                   const std::string& index_type,
+                                   Config extra_params) {
+        auto adapted = index::AdaptIndexType({
+            .index_type = index_type,
+            .field_type = DataType::INT64,
+            .params = std::move(extra_params),
+        });
+        auto builder =
+            index::BuilderRegistry<index::ScalarBuildInput<int64_t>>::Instance()
+                .Create(adapted.family, adapted.params);
+        ASSERT_NE(builder, nullptr);
+        const std::array<int64_t, 4> scalar_values = {10, 20, 30, 40};
+        const std::array<index::ScalarBuildBatch<int64_t>, 1> batches{
+            index::ScalarBuildBatch<int64_t>{scalar_values, {}}};
+        auto artifact = std::move(*builder).Build(
+            index::ScalarBuildInput<int64_t>{batches});
+
+        auto config = std::make_shared<milvus_storage::api::Properties>();
+        (*config)[PROPERTY_FS_STORAGE_TYPE] = std::string("local");
+        (*config)[PROPERTY_FS_ROOT_PATH] = subdir + "/scalar_objects/";
+        boost::filesystem::create_directories(subdir + "/scalar_objects/");
+        const auto build_id =
+            static_cast<int64_t>(milvus::test::expr_index::NextFixtureId()) +
+            300000;
+        storage::FileManagerContext ctx({1, 1, kSegmentId, 101},
+                                        {kSegmentId, 101, build_id, 1},
+                                        storage::CreateChunkManager(config),
+                                        storage::InitArrowFileSystem(config));
+        storage::V1DiskSink sink(ctx);
+        artifact->Serialize(sink);
+        const auto stats = sink.Finish();
+
+        auto* stored = info.add_index_infos();
+        stored->set_fieldid(101);
+        stored->set_indexid(build_id);
+        stored->set_buildid(build_id);
+        stored->set_index_version(1);
+        stored->set_num_rows(4);
+        stored->set_enable_index(true);
+        stored->set_index_size(stats.MemSize());
+        for (const auto& file : stats.Files()) {
+            stored->add_index_file_paths(file.file_name);
+        }
+        auto* type_param = stored->add_index_params();
+        type_param->set_key(index::INDEX_TYPE);
+        type_param->set_value(index_type);
+        auto* warmup = stored->add_index_params();
+        warmup->set_key("warmup");
+        warmup->set_value("disable");
+        auto* priority = stored->add_index_params();
+        priority->set_key(milvus::LOAD_PRIORITY);
+        priority->set_value("HIGH");
+        sink.ReleaseLocalStaging();
+    };
+
+    // STL_SORT exposes ValueLookup: raw-buffer bulk_subscript (OrderBy path)
+    // must succeed without raw data.
+    {
+        const auto dir = path_ + "/raw-bulk-stl";
+        auto info = WriteIndexedManifest(dir, false);
+        attach_scalar_index(info, dir, "STL_SORT", Config{});
+        ChunkedSegmentSealedImpl segment(
+            schema, nullptr, SegcoreConfig::default_config(), kSegmentId);
+        segment.SetLoadInfo(info);
+        tracer::TraceContext trace;
+        ASSERT_NO_THROW(segment.Load(trace, nullptr));
+
+        const std::array<int64_t, 3> offsets = {2, 0, 3};
+        std::array<int64_t, 3> out = {0, 0, 0};
+        TargetBitmap valid_map(3, false);
+        const SegmentInternalInterface& seg_iface = segment;
+        ASSERT_NO_THROW(seg_iface.bulk_subscript(nullptr,
+                                                 FieldId(101),
+                                                 DataType::INT64,
+                                                 offsets.data(),
+                                                 3,
+                                                 out.data(),
+                                                 valid_map,
+                                                 true));
+        EXPECT_EQ(out[0], 30);
+        EXPECT_EQ(out[1], 10);
+        EXPECT_EQ(out[2], 40);
+        EXPECT_TRUE(valid_map[0]);
+        EXPECT_TRUE(valid_map[1]);
+        EXPECT_TRUE(valid_map[2]);
+
+        // STL_SORT supports offset input cleanly.
+        proto::plan::GenericValue value;
+        value.set_int64_val(20);
+        auto expr = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(FieldId(101), DataType::INT64),
+            proto::plan::OpType::Equal,
+            value);
+        auto qctx = std::make_shared<exec::QueryContext>(
+            DEAFULT_QUERY_ID, &segment, 4, MAX_TIMESTAMP);
+        exec::ExecContext ectx(qctx.get());
+        exec::ExprSet expr_set(std::vector<expr::TypedExprPtr>{expr}, &ectx);
+        ASSERT_EQ(expr_set.exprs().size(), 1u);
+        EXPECT_TRUE(expr_set.exprs()[0]->SupportOffsetInput());
+    }
+
+    // INVERTED lacks ValueLookup: raw-buffer bulk_subscript must throw
+    // Unsupported, and SupportOffsetInput() must return false while whole-
+    // segment filter evaluation succeeds.
+    {
+        const auto dir = path_ + "/raw-bulk-inv";
+        boost::filesystem::create_directories(dir + "/inv_tmp");
+        auto info = WriteIndexedManifest(dir, false);
+        attach_scalar_index(
+            info,
+            dir,
+            "INVERTED",
+            Config{{index::FIELD_ID, 101}, {"local_dir", dir + "/inv_tmp"}});
+        ChunkedSegmentSealedImpl segment(
+            schema, nullptr, SegcoreConfig::default_config(), kSegmentId);
+        segment.SetLoadInfo(info);
+        tracer::TraceContext trace;
+        ASSERT_NO_THROW(segment.Load(trace, nullptr));
+
+        const std::array<int64_t, 2> offsets = {0, 1};
+        std::array<int64_t, 2> out = {0, 0};
+        TargetBitmap valid_map(2, false);
+        const SegmentInternalInterface& seg_iface = segment;
+        try {
+            seg_iface.bulk_subscript(nullptr,
+                                     FieldId(101),
+                                     DataType::INT64,
+                                     offsets.data(),
+                                     2,
+                                     out.data(),
+                                     valid_map,
+                                     true);
+            FAIL()
+                << "INVERTED raw-buffer bulk_subscript must throw Unsupported";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), Unsupported);
+        }
+
+        proto::plan::GenericValue value;
+        value.set_int64_val(20);
+        auto expr = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(FieldId(101), DataType::INT64),
+            proto::plan::OpType::Equal,
+            value);
+        auto qctx = std::make_shared<exec::QueryContext>(
+            DEAFULT_QUERY_ID, &segment, 4, MAX_TIMESTAMP);
+        exec::ExecContext ectx(qctx.get());
+        exec::ExprSet expr_set(std::vector<expr::TypedExprPtr>{expr}, &ectx);
+        ASSERT_EQ(expr_set.exprs().size(), 1u);
+        EXPECT_FALSE(expr_set.exprs()[0]->SupportOffsetInput());
+
+        auto filter =
+            std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID, expr);
+        auto bitset =
+            query::ExecuteQueryExpr(filter, &segment, 4, MAX_TIMESTAMP);
+        ASSERT_EQ(bitset.size(), 4);
+        EXPECT_FALSE(bitset[0]);
+        EXPECT_TRUE(bitset[1]);
+        EXPECT_FALSE(bitset[2]);
+        EXPECT_FALSE(bitset[3]);
+    }
+
+    // Unindexed external field: raw-buffer bulk_subscript must throw Unsupported.
+    {
+        const auto dir = path_ + "/raw-bulk-unindexed";
+        ChunkedSegmentSealedImpl segment(
+            schema, nullptr, SegcoreConfig::default_config(), kSegmentId);
+        segment.SetLoadInfo(WriteIndexedManifest(dir, false));
+        tracer::TraceContext trace;
+        ASSERT_NO_THROW(segment.Load(trace, nullptr));
+
+        const std::array<int64_t, 2> offsets = {0, 1};
+        std::array<int64_t, 2> out = {0, 0};
+        TargetBitmap valid_map(2, false);
+        const SegmentInternalInterface& seg_iface = segment;
+        try {
+            seg_iface.bulk_subscript(nullptr,
+                                     FieldId(101),
+                                     DataType::INT64,
+                                     offsets.data(),
+                                     2,
+                                     out.data(),
+                                     valid_map,
+                                     true);
+            FAIL()
+                << "unindexed raw-buffer bulk_subscript must throw Unsupported";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), Unsupported);
+        }
+    }
+}
+
+TEST_F(SourceLocationOutputTest,
+       VectorNullExprCompareOffsetAndRawAccessorsRespectNoRawDataContract) {
+    auto schema = VectorSchema();
+    schema->AddField(FieldMeta(FieldName("ts"),
+                               FieldId(104),
+                               DataType::TIMESTAMPTZ,
+                               true,
+                               std::nullopt,
+                               "source_ts"));
+    ChunkedSegmentSealedImpl segment(
+        schema, nullptr, SegcoreConfig::default_config(), kSegmentId);
+    segment.SetLoadInfo(
+        WriteIndexedManifest(path_ + "/null-compare-raw", false));
+    tracer::TraceContext trace;
+    ASSERT_NO_THROW(segment.Load(trace, nullptr));
+
+    // Indexed nullable vector field (FieldId 103 has row 1 NULL): IS NULL and
+    // IS NOT NULL must succeed via vector index validity without raw data.
+    {
+        auto is_null = std::make_shared<expr::NullExpr>(
+            expr::ColumnInfo(FieldId(103), DataType::VECTOR_FLOAT, {}, true),
+            proto::plan::NullExpr_NullOp_IsNull);
+        auto filter = std::make_shared<plan::FilterBitsNode>(
+            DEFAULT_PLANNODE_ID, is_null);
+        auto bitset =
+            query::ExecuteQueryExpr(filter, &segment, 4, MAX_TIMESTAMP);
+        ASSERT_EQ(bitset.size(), 4);
+        EXPECT_FALSE(bitset[0]);
+        EXPECT_TRUE(bitset[1]);
+        EXPECT_FALSE(bitset[2]);
+        EXPECT_FALSE(bitset[3]);
+
+        auto is_not_null = std::make_shared<expr::NullExpr>(
+            expr::ColumnInfo(FieldId(103), DataType::VECTOR_FLOAT, {}, true),
+            proto::plan::NullExpr_NullOp_IsNotNull);
+        auto filter_not_null = std::make_shared<plan::FilterBitsNode>(
+            DEFAULT_PLANNODE_ID, is_not_null);
+        auto not_null_bits = query::ExecuteQueryExpr(
+            filter_not_null, &segment, 4, MAX_TIMESTAMP);
+        ASSERT_EQ(not_null_bits.size(), 4);
+        EXPECT_TRUE(not_null_bits[0]);
+        EXPECT_FALSE(not_null_bits[1]);
+        EXPECT_TRUE(not_null_bits[2]);
+        EXPECT_TRUE(not_null_bits[3]);
+    }
+
+    // Raw column accessors on unindexed external field must throw Unsupported
+    // rather than UnexpectedError assertions.
+    {
+        try {
+            (void)segment.get_chunk_by_offset(FieldId(101), 0);
+            FAIL() << "get_chunk_by_offset must throw Unsupported";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), Unsupported);
+        }
+        try {
+            (void)segment.num_rows_until_chunk(FieldId(101), 0);
+            FAIL() << "num_rows_until_chunk must throw Unsupported";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), Unsupported);
+        }
+        try {
+            TargetBitmap valid(2, true);
+            segment.ApplyFieldValidData(
+                nullptr, FieldId(101), 0, 0, 2, TargetBitmapView(valid));
+            FAIL() << "ApplyFieldValidData must throw Unsupported";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), Unsupported);
+        }
+        try {
+            (void)segment.chunk_data<int64_t>(nullptr, FieldId(101), 0);
+            FAIL() << "chunk_data must throw Unsupported";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), Unsupported);
+        }
+    }
+
+    // CompareExpr with offset input on unindexed external field must throw
+    // Unsupported before ProcessBothDataByOffsets asserts.
+    {
+        auto cmp =
+            std::make_shared<expr::CompareExpr>(FieldId(101),
+                                                FieldId(101),
+                                                DataType::INT64,
+                                                DataType::INT64,
+                                                proto::plan::OpType::Equal);
+        auto qctx = std::make_shared<exec::QueryContext>(
+            DEAFULT_QUERY_ID, &segment, 4, MAX_TIMESTAMP);
+        exec::ExecContext ectx(qctx.get());
+        exec::ExprSet expr_set(std::vector<expr::TypedExprPtr>{cmp}, &ectx);
+        exec::OffsetVector offsets = {0, 1};
+        exec::EvalCtx eval_ctx(&ectx, &offsets);
+        std::vector<VectorPtr> results;
+        try {
+            expr_set.Eval(0, 1, true, eval_ctx, results);
+            FAIL() << "CompareExpr with offset input must throw Unsupported";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), Unsupported);
+        }
+    }
+
+    // TimestamptzArithCompareExpr on unindexed external field must throw
+    // Unsupported rather than UnexpectedError.
+    {
+        proto::plan::Interval interval;
+        interval.set_days(1);
+        proto::plan::GenericValue compare_value;
+        compare_value.set_int64_val(1000);
+        auto ts_expr = std::make_shared<expr::TimestamptzArithCompareExpr>(
+            expr::ColumnInfo(FieldId(104), DataType::TIMESTAMPTZ, {}, true),
+            proto::plan::ArithOpType::Add,
+            interval,
+            proto::plan::OpType::GreaterThan,
+            compare_value);
+        auto filter = std::make_shared<plan::FilterBitsNode>(
+            DEFAULT_PLANNODE_ID, ts_expr);
+        try {
+            (void)query::ExecuteQueryExpr(filter, &segment, 4, MAX_TIMESTAMP);
+            FAIL() << "TimestamptzArithCompareExpr must throw Unsupported";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), Unsupported);
+        }
+    }
+}
+
+TEST_F(SourceLocationOutputTest,
+       NoRawDataExternalFieldHelperAndEmptyBulkSubscript) {
+    auto schema = VectorSchema();
+    ChunkedSegmentSealedImpl segment(
+        schema, nullptr, SegcoreConfig::default_config(), kSegmentId);
+    segment.SetLoadInfo(WriteIndexedManifest(path_ + "/helper-empty", false));
+    tracer::TraceContext trace;
+    ASSERT_NO_THROW(segment.Load(trace, nullptr));
+
+    EXPECT_TRUE(segcore::IsNoRawDataExternalField(segment, FieldId(101)));
+    EXPECT_FALSE(segcore::IsNoRawDataExternalField(segment, FieldId(100)));
+    EXPECT_FALSE(segcore::IsNoRawDataExternalField(segment, locator_));
+    try {
+        segcore::ThrowIfNoRawDataExternalField(segment, FieldId(101));
+        FAIL() << "ThrowIfNoRawDataExternalField must throw Unsupported";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), Unsupported);
+    }
+
+    auto snapshot = segment.CaptureReadSnapshot();
+    ASSERT_NE(snapshot, nullptr);
+    for (const SegmentReadSnapshot* snap :
+         {static_cast<const SegmentReadSnapshot*>(nullptr), snapshot.get()}) {
+        try {
+            (void)segcore::RequireDataColumn(
+                segment, snap, FieldId(101), "missing deferred column");
+            FAIL() << "RequireDataColumn must throw Unsupported for deferred "
+                      "no-raw-data external field";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), Unsupported);
+        }
+
+        try {
+            (void)segcore::RequireDataScanResources(
+                segment, snap, FieldId(101), "missing deferred scan resources");
+            FAIL() << "RequireDataScanResources must throw Unsupported for "
+                      "deferred no-raw-data external field";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), Unsupported);
+        }
+
+        try {
+            (void)segcore::RequireDataColumn(
+                segment, snap, locator_, "missing non-external column");
+            FAIL() << "RequireDataColumn must throw UnexpectedError for "
+                      "missing non-external field";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), UnexpectedError);
+        }
+
+        try {
+            (void)segcore::RequireDataScanResources(
+                segment, snap, locator_, "missing non-external scan resources");
+            FAIL() << "RequireDataScanResources must throw UnexpectedError for "
+                      "missing non-external field";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), UnexpectedError);
+        }
+    }
+
+    // Ordinary (non-no-raw-data) external column returns non-null with or
+    // without a pinned snapshot.
+    auto ordinary_schema = MakeSchema(false);
+    ChunkedSegmentSealedImpl ordinary(
+        ordinary_schema, nullptr, SegcoreConfig::default_config(), kSegmentId);
+    ordinary.SetLoadInfo(
+        WriteManifest(path_ + "/helper-ordinary", first_, "location"));
+    ASSERT_NO_THROW(ordinary.Load(trace, nullptr));
+    auto ordinary_snapshot = ordinary.CaptureReadSnapshot();
+    ASSERT_NE(ordinary_snapshot, nullptr);
+    EXPECT_NE(segcore::RequireDataColumn(
+                  ordinary, nullptr, locator_, "ordinary column"),
+              nullptr);
+    EXPECT_NE(segcore::RequireDataColumn(ordinary,
+                                         ordinary_snapshot.get(),
+                                         locator_,
+                                         "ordinary snapshot column"),
+              nullptr);
+    EXPECT_NE(segcore::RequireDataScanResources(
+                  ordinary, nullptr, locator_, "ordinary scan resources")
+                  .first,
+              nullptr);
+    EXPECT_NE(segcore::RequireDataScanResources(ordinary,
+                                                ordinary_snapshot.get(),
+                                                locator_,
+                                                "ordinary snapshot resources")
+                  .first,
+              nullptr);
+
+    // Zero-length bulk_subscript must return cleanly before index reader lookup.
+    auto empty = segment.bulk_subscript(nullptr, FieldId(101), nullptr, 0);
+    ASSERT_NE(empty, nullptr);
+    EXPECT_EQ(empty->scalars().long_data().data_size(), 0);
+}
+
+TEST_F(SourceLocationOutputTest,
+       ReopenRejectsInvalidOrDuplicateANNMetadataBeforeLoadingIndexes) {
+    auto schema = VectorSchema();
+    auto initial = WriteIndexedManifest(path_ + "/reopen-meta-base", false);
+    ChunkedSegmentSealedImpl segment(
+        schema, nullptr, SegcoreConfig::default_config(), kSegmentId);
+    segment.SetLoadInfo(initial);
+    tracer::TraceContext trace;
+    ASSERT_NO_THROW(segment.Load(trace, nullptr));
+    const auto generation = segment.TestGetPublishedStateSnapshot();
+    OpContext context;
+
+    // 1. Unsupported ANN index type (FLAT) with nonexistent files must fail
+    // with DataFormatBroken before LoadBatchIndexes.
+    {
+        auto bad_flat = initial;
+        auto* idx = bad_flat.mutable_index_infos(0);
+        idx->set_buildid(idx->buildid() + 100);
+        idx->clear_index_file_paths();
+        idx->add_index_file_paths(path_ + "/nonexistent-flat.index");
+        for (auto& kv : *idx->mutable_index_params()) {
+            if (kv.key() == index::INDEX_TYPE) {
+                kv.set_value("FLAT");
+            }
+        }
+        try {
+            segment.Reopen(&context, bad_flat);
+            FAIL() << "Reopen must reject FLAT with DataFormatBroken";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), DataFormatBroken);
+        }
+        EXPECT_EQ(segment.TestGetPublishedStateSnapshot(), generation);
+    }
+
+    // 2. Duplicate ANN indexes on the same vector field with nonexistent files
+    // must also fail with DataFormatBroken before LoadBatchIndexes.
+    {
+        auto dup_ann = initial;
+        auto* extra = dup_ann.add_index_infos();
+        *extra = initial.index_infos(0);
+        extra->set_indexid(initial.index_infos(0).indexid() + 200);
+        extra->set_buildid(initial.index_infos(0).buildid() + 200);
+        extra->clear_index_file_paths();
+        extra->add_index_file_paths(path_ + "/nonexistent-dup.index");
+        try {
+            segment.Reopen(&context, dup_ann);
+            FAIL() << "Reopen must reject duplicate ANN indexes with "
+                      "DataFormatBroken";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), DataFormatBroken);
+        }
+        EXPECT_EQ(segment.TestGetPublishedStateSnapshot(), generation);
+    }
+}
+
+TEST_F(SourceLocationOutputTest,
+       NgramNonExactFallbackOnNoRawDataThrowsUnsupported) {
+    auto schema = VectorSchema();
+    schema->AddField(FieldMeta(FieldName("tag"),
+                               FieldId(105),
+                               DataType::VARCHAR,
+                               64,
+                               true,
+                               std::nullopt,
+                               "source_tag"));
+
+    const auto dir = path_ + "/ngram-no-raw";
+    auto info = WriteIndexedManifest(dir, false);
+    boost::filesystem::create_directories(dir + "/ngram_tmp");
+    boost::filesystem::create_directories(dir + "/ngram_objects/");
+
+    auto adapted = index::AdaptIndexType({
+        .index_type = index::NGRAM_INDEX_TYPE,
+        .field_type = DataType::VARCHAR,
+        .params = Config{{index::FIELD_ID, 105},
+                         {"local_dir", dir + "/ngram_tmp"},
+                         {index::MIN_GRAM, "2"},
+                         {index::MAX_GRAM, "3"}},
+    });
+    auto builder = index::BuilderRegistry<
+                       index::ScalarBuildInput<std::string_view>>::Instance()
+                       .Create(adapted.family, adapted.params);
+    ASSERT_NE(builder, nullptr);
+    const std::array<std::string_view, 4> values = {
+        "abcd", "abce", "wxyz", "mnop"};
+    const std::array<index::ScalarBuildBatch<std::string_view>, 1> batches{
+        index::ScalarBuildBatch<std::string_view>{values, {}}};
+    auto artifact = std::move(*builder).Build(
+        index::ScalarBuildInput<std::string_view>{batches});
+
+    auto fs_cfg = std::make_shared<milvus_storage::api::Properties>();
+    (*fs_cfg)[PROPERTY_FS_STORAGE_TYPE] = std::string("local");
+    (*fs_cfg)[PROPERTY_FS_ROOT_PATH] = dir + "/ngram_objects/";
+    const auto build_id =
+        static_cast<int64_t>(milvus::test::expr_index::NextFixtureId()) +
+        400000;
+    storage::FileManagerContext ctx({1, 1, kSegmentId, 105},
+                                    {kSegmentId, 105, build_id, 1},
+                                    storage::CreateChunkManager(fs_cfg),
+                                    storage::InitArrowFileSystem(fs_cfg));
+    storage::V1DiskSink sink(ctx);
+    artifact->Serialize(sink);
+    const auto stats = sink.Finish();
+
+    auto* stored = info.add_index_infos();
+    stored->set_fieldid(105);
+    stored->set_indexid(build_id);
+    stored->set_buildid(build_id);
+    stored->set_index_version(1);
+    stored->set_num_rows(4);
+    stored->set_enable_index(true);
+    stored->set_index_size(stats.MemSize());
+    for (const auto& file : stats.Files()) {
+        stored->add_index_file_paths(file.file_name);
+    }
+    auto add_kv = [&](const char* k, const char* v) {
+        auto* kv = stored->add_index_params();
+        kv->set_key(k);
+        kv->set_value(v);
+    };
+    add_kv(index::INDEX_TYPE, index::NGRAM_INDEX_TYPE);
+    add_kv(index::MIN_GRAM, "2");
+    add_kv(index::MAX_GRAM, "3");
+    add_kv("warmup", "disable");
+    add_kv(milvus::LOAD_PRIORITY, "HIGH");
+    sink.ReleaseLocalStaging();
+
+    ChunkedSegmentSealedImpl segment(
+        schema, nullptr, SegcoreConfig::default_config(), kSegmentId);
+    segment.SetLoadInfo(info);
+    tracer::TraceContext trace;
+    ASSERT_NO_THROW(segment.Load(trace, nullptr));
+    EXPECT_FALSE(segment.HasFieldData(FieldId(105)));
+    EXPECT_TRUE(segment.HasIndex(FieldId(105)));
+
+    // Exact NGRAM query (gram length 3 within [2, 3]) succeeds without raw data.
+    {
+        proto::plan::GenericValue val;
+        val.set_string_val("abc");
+        auto expr = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(FieldId(105), DataType::VARCHAR, {}, true),
+            proto::plan::OpType::InnerMatch,
+            val);
+        auto filter =
+            std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID, expr);
+        auto bitset =
+            query::ExecuteQueryExpr(filter, &segment, 4, MAX_TIMESTAMP);
+        ASSERT_EQ(bitset.size(), 4);
+        EXPECT_TRUE(bitset[0]);
+        EXPECT_TRUE(bitset[1]);
+        EXPECT_FALSE(bitset[2]);
+        EXPECT_FALSE(bitset[3]);
+    }
+
+    // Non-exact NGRAM query (length 4 > max_gram 3) requires raw verification
+    // via ProcessDataRange and must throw Unsupported rather than UnexpectedError.
+    {
+        proto::plan::GenericValue val;
+        val.set_string_val("abcd");
+        auto expr = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(FieldId(105), DataType::VARCHAR, {}, true),
+            proto::plan::OpType::InnerMatch,
+            val);
+        auto filter =
+            std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID, expr);
+        try {
+            (void)query::ExecuteQueryExpr(filter, &segment, 4, MAX_TIMESTAMP);
+            FAIL() << "non-exact NGRAM match must throw Unsupported";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), Unsupported);
+        }
+    }
+
+    // Short pattern (< min_gram) falls back to ScanTypedWindow and must throw
+    // Unsupported rather than UnexpectedError.
+    {
+        proto::plan::GenericValue val;
+        val.set_string_val("a");
+        auto expr = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(FieldId(105), DataType::VARCHAR, {}, true),
+            proto::plan::OpType::InnerMatch,
+            val);
+        auto filter =
+            std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID, expr);
+        try {
+            (void)query::ExecuteQueryExpr(filter, &segment, 4, MAX_TIMESTAMP);
+            FAIL() << "short NGRAM fallback scan must throw Unsupported";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), Unsupported);
+        }
+    }
+}
+
+TEST_F(SourceLocationOutputTest,
+       HnswSqAnnSearchSurvivesDeletedSourceInNoRawDataMode) {
+    auto schema = VectorSchema();
+    const auto dir = path_ + "/hnsw-sq-no-raw";
+    auto info = WriteManifest(dir + "/manifest", first_, "number", true);
+    const auto version = knowhere::Version::GetCurrentVersion().VersionNumber();
+    auto adapted = index::AdaptIndexType({
+        .index_type = knowhere::IndexEnum::INDEX_HNSW_SQ,
+        .field_type = DataType::VECTOR_FLOAT,
+        .index_engine_version = version,
+        .params = Config{{index::METRIC_TYPE, "L2"},
+                         {DIM_KEY, 8},
+                         {INDEX_NUM_ROWS_KEY, 4},
+                         {NUM_ROWS_KEY, 4},
+                         {"nullable", true},
+                         {"M", 8},
+                         {"efConstruction", 32},
+                         {"sq_type", "SQ4U"},
+                         {"refine", true},
+                         {"refine_type", "FP16"}},
+    });
+    auto builder =
+        index::BuilderRegistry<index::VectorBuildInput<float>>::Instance()
+            .Create(adapted.family, adapted.params);
+    ASSERT_NE(builder, nullptr);
+    const bool validity[] = {true, false, true, true};
+    std::vector<float> values(24);
+    for (size_t i = 0; i < values.size(); ++i) {
+        values[i] = static_cast<float>(i / 8);
+    }
+    auto artifact = std::move(*builder).Build({
+        .physical_values = values,
+        .logical_rows = 4,
+        .physical_rows = 3,
+        .dim = 8,
+        .parent_validity = ValidityView::FromExpanded(validity),
+    });
+    auto config = std::make_shared<milvus_storage::api::Properties>();
+    (*config)[PROPERTY_FS_STORAGE_TYPE] = std::string("local");
+    (*config)[PROPERTY_FS_ROOT_PATH] = dir + "/objects/";
+    boost::filesystem::create_directories(dir + "/objects/");
+    const auto build_id =
+        static_cast<int64_t>(milvus::test::expr_index::NextFixtureId()) +
+        500000;
+    storage::FileManagerContext ctx({1, 1, kSegmentId, 103},
+                                    {kSegmentId, 103, build_id, 1},
+                                    storage::CreateChunkManager(config),
+                                    storage::InitArrowFileSystem(config));
+    storage::V1DiskSink sink(ctx);
+    artifact->Serialize(sink);
+    const auto stats = sink.Finish();
+
+    auto* stored = info.add_index_infos();
+    stored->set_fieldid(103);
+    stored->set_indexid(build_id);
+    stored->set_buildid(build_id);
+    stored->set_index_version(1);
+    stored->set_current_index_version(version);
+    stored->set_num_rows(4);
+    stored->set_enable_index(true);
+    stored->set_index_size(stats.MemSize());
+    for (const auto& file : stats.Files()) {
+        stored->add_index_file_paths(file.file_name);
+    }
+    for (const auto& [key, value] : adapted.params.items()) {
+        auto* param = stored->add_index_params();
+        param->set_key(key);
+        param->set_value(value.is_string() ? value.get<std::string>()
+                                           : value.dump());
+    }
+    auto* warmup = stored->add_index_params();
+    warmup->set_key("warmup");
+    warmup->set_value("disable");
+    auto* priority = stored->add_index_params();
+    priority->set_key(milvus::LOAD_PRIORITY);
+    priority->set_value("HIGH");
+    sink.ReleaseLocalStaging();
+
+    TestSegment segment(
+        schema, nullptr, SegcoreConfig::default_config(), kSegmentId);
+    segment.SetLoadInfo(info);
+    tracer::TraceContext trace;
+    ASSERT_NO_THROW(segment.Load(trace, nullptr));
+    EXPECT_FALSE(segment.HasFieldData(FieldId(103)));
+    EXPECT_TRUE(segment.HasIndex(FieldId(103)));
+
+    proto::plan::PlanNode node;
+    auto* anns = node.mutable_vector_anns();
+    anns->set_vector_type(proto::plan::VectorType::FloatVector);
+    anns->set_field_id(103);
+    anns->set_placeholder_tag("$0");
+    auto* qinfo = anns->mutable_query_info();
+    qinfo->set_topk(2);
+    qinfo->set_metric_type("L2");
+    qinfo->set_search_params(R"({"ef":32})");
+    node.add_output_field_ids(locator_.get());
+    auto plan = query::ProtoParser(schema).CreatePlan(node);
+    ASSERT_NE(plan, nullptr);
+
+    proto::common::PlaceholderGroup phg_proto;
+    auto* pv = phg_proto.add_placeholders();
+    pv->set_tag("$0");
+    pv->set_type(proto::common::PlaceholderType::FloatVector);
+    const float raw_query[8] = {};
+    pv->add_values(raw_query, sizeof(raw_query));
+    auto phg_bytes = phg_proto.SerializeAsString();
+    auto phg = query::ParsePlaceholderGroup(
+        plan.get(),
+        reinterpret_cast<const uint8_t*>(phg_bytes.data()),
+        phg_bytes.size());
+
+    auto search_result = segment.Search(plan.get(), phg.get(), MAX_TIMESTAMP);
+    ASSERT_NE(search_result, nullptr);
+    ASSERT_EQ(search_result->seg_offsets_.size(), 2u);
+    EXPECT_EQ(search_result->seg_offsets_[0], 0);
+    segment.TestFillTargetEntry(plan.get(), *search_result);
+    const auto& locs = search_result->output_fields_data_.at(locator_);
+    ASSERT_EQ(locs->scalars().string_data().data_size(), 2);
+    EXPECT_EQ(locs->scalars().string_data().data(0), first_ + "#row=8");
+}
+
+TEST_F(SourceLocationOutputTest,
+       LoadAndReopenSkipExternalCredentialBrokerInNoRawDataMode) {
+    proto::schema::CollectionSchema wire;
+    wire.set_external_source("s3://bucket/path");
+    // A disallowed credential broker endpoint would fail InjectExternalSpecProperties
+    // via CheckCredentialBrokerEndpoint if LoadColumnGroups ran external spec injection.
+    wire.set_external_spec(
+        R"({"format":"parquet","extfs":{"credential_broker":{"endpoint":"https://retired-broker.invalid/token"}}})");
+    auto* property = wire.add_properties();
+    property->set_key("external.no_raw_data_mode");
+    property->set_value("true");
+    auto* pk = wire.add_fields();
+    pk->set_fieldid(100);
+    pk->set_name("__virtual_pk__");
+    pk->set_data_type(proto::schema::DataType::Int64);
+    pk->set_is_primary_key(true);
+    pk->set_autoid(true);
+    auto* number = wire.add_fields();
+    number->set_fieldid(101);
+    number->set_name("number");
+    number->set_external_field("number");
+    number->set_data_type(proto::schema::DataType::Int64);
+    auto* locator = wire.add_fields();
+    locator->set_fieldid(102);
+    locator->set_name("__source_location__");
+    locator->set_data_type(proto::schema::DataType::VarChar);
+    auto* length = locator->add_type_params();
+    length->set_key("max_length");
+    length->set_value("8192");
+    auto* vec = wire.add_fields();
+    vec->set_fieldid(103);
+    vec->set_name("vector");
+    vec->set_external_field("source_vector");
+    vec->set_data_type(proto::schema::DataType::FloatVector);
+    vec->set_nullable(true);
+    auto* dim = vec->add_type_params();
+    dim->set_key("dim");
+    dim->set_value("8");
+    auto schema = Schema::ParseFrom(wire);
+
+    const auto info1 = WriteIndexedManifest(path_ + "/retired-broker-1", false);
+    const auto info2 = WriteIndexedManifest(path_ + "/retired-broker-2", false);
+    ChunkedSegmentSealedImpl segment(
+        schema, nullptr, SegcoreConfig::default_config(), kSegmentId);
+    segment.SetLoadInfo(info1);
+    tracer::TraceContext trace;
+    ASSERT_NO_THROW(segment.Load(trace, nullptr));
+
+    OpContext ctx;
+    ASSERT_NO_THROW(segment.Reopen(&ctx, info2));
+    const int64_t offset = 0;
+    auto data = segment.bulk_subscript(nullptr, locator_, &offset, 1);
+    ASSERT_EQ(data->scalars().string_data().data_size(), 1);
+    EXPECT_EQ(data->scalars().string_data().data(0), first_ + "#row=8");
+}
+
+TEST_F(SourceLocationOutputTest,
+       ArrayEqualityOnIndexedFieldThrowsUnsupportedInNoRawDataMode) {
+    auto schema = VectorSchema();
+    schema->AddField(FieldMeta(FieldName("tags"),
+                               FieldId(106),
+                               DataType::ARRAY,
+                               DataType::INT64,
+                               true,
+                               false,
+                               std::nullopt,
+                               "source_tags"));
+
+    const auto dir = path_ + "/array-eq-no-raw";
+    auto info = WriteIndexedManifest(dir, false);
+    boost::filesystem::create_directories(dir + "/array_tmp");
+    boost::filesystem::create_directories(dir + "/array_objects/");
+
+    auto adapted = index::AdaptIndexType({
+        .index_type = index::INVERTED_INDEX_TYPE,
+        .field_type = DataType::ARRAY,
+        .element_type = DataType::INT64,
+        .params = Config{{index::FIELD_ID, 106},
+                         {"local_dir", dir + "/array_tmp"},
+                         {"nullable", true}},
+    });
+    auto builder =
+        index::BuilderRegistry<index::ScalarBuildInput<ArrayView>>::Instance()
+            .Create(adapted.family, adapted.params);
+    ASSERT_NE(builder, nullptr);
+    std::array<int64_t, 2> row0 = {10, 20};
+    std::array<int64_t, 2> row1 = {30, 40};
+    std::array<int64_t, 2> row2 = {10, 20};
+    std::array<int64_t, 1> row3 = {50};
+    const std::array<ArrayView, 4> rows{
+        ArrayView(reinterpret_cast<char*>(row0.data()),
+                  static_cast<int>(row0.size()),
+                  sizeof(row0),
+                  DataType::INT64,
+                  nullptr),
+        ArrayView(reinterpret_cast<char*>(row1.data()),
+                  static_cast<int>(row1.size()),
+                  sizeof(row1),
+                  DataType::INT64,
+                  nullptr),
+        ArrayView(reinterpret_cast<char*>(row2.data()),
+                  static_cast<int>(row2.size()),
+                  sizeof(row2),
+                  DataType::INT64,
+                  nullptr),
+        ArrayView(reinterpret_cast<char*>(row3.data()),
+                  static_cast<int>(row3.size()),
+                  sizeof(row3),
+                  DataType::INT64,
+                  nullptr),
+    };
+    const std::array<index::ScalarBuildBatch<ArrayView>, 1> batches{
+        index::ScalarBuildBatch<ArrayView>{rows, {}}};
+    auto artifact =
+        std::move(*builder).Build(index::ScalarBuildInput<ArrayView>{batches});
+
+    auto fs_cfg = std::make_shared<milvus_storage::api::Properties>();
+    (*fs_cfg)[PROPERTY_FS_STORAGE_TYPE] = std::string("local");
+    (*fs_cfg)[PROPERTY_FS_ROOT_PATH] = dir + "/array_objects/";
+    const auto build_id =
+        static_cast<int64_t>(milvus::test::expr_index::NextFixtureId()) +
+        600000;
+    storage::FileManagerContext ctx({1, 1, kSegmentId, 106},
+                                    {kSegmentId, 106, build_id, 1},
+                                    storage::CreateChunkManager(fs_cfg),
+                                    storage::InitArrowFileSystem(fs_cfg));
+    storage::V1DiskSink sink(ctx);
+    artifact->Serialize(sink);
+    const auto stats = sink.Finish();
+
+    auto* stored = info.add_index_infos();
+    stored->set_fieldid(106);
+    stored->set_indexid(build_id);
+    stored->set_buildid(build_id);
+    stored->set_index_version(1);
+    stored->set_num_rows(4);
+    stored->set_enable_index(true);
+    stored->set_index_size(stats.MemSize());
+    for (const auto& file : stats.Files()) {
+        stored->add_index_file_paths(file.file_name);
+    }
+    auto add_kv = [&](const char* k, const char* v) {
+        auto* kv = stored->add_index_params();
+        kv->set_key(k);
+        kv->set_value(v);
+    };
+    add_kv(index::INDEX_TYPE, index::INVERTED_INDEX_TYPE);
+    add_kv("warmup", "disable");
+    add_kv(milvus::LOAD_PRIORITY, "HIGH");
+    sink.ReleaseLocalStaging();
+
+    ChunkedSegmentSealedImpl segment(
+        schema, nullptr, SegcoreConfig::default_config(), kSegmentId);
+    segment.SetLoadInfo(info);
+    tracer::TraceContext trace;
+    ASSERT_NO_THROW(segment.Load(trace, nullptr));
+    EXPECT_FALSE(segment.HasFieldData(FieldId(106)));
+    EXPECT_TRUE(segment.HasIndex(FieldId(106)));
+
+    proto::plan::GenericValue val;
+    auto* arr = val.mutable_array_val();
+    arr->set_element_type(proto::schema::DataType::Int64);
+    arr->add_array()->set_int64_val(10);
+    arr->add_array()->set_int64_val(20);
+    auto expr = std::make_shared<expr::UnaryRangeFilterExpr>(
+        expr::ColumnInfo(
+            FieldId(106), DataType::ARRAY, DataType::INT64, {}, true),
+        proto::plan::OpType::Equal,
+        val);
+    auto filter =
+        std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID, expr);
+    try {
+        (void)query::ExecuteQueryExpr(filter, &segment, 4, MAX_TIMESTAMP);
+        FAIL() << "ARRAY == [...] requiring raw verification must throw "
+                  "Unsupported";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), Unsupported);
+    }
+}
+
+TEST(TryAddOutputSizeTest, NegativeStatsThrowUnexpectedErrorNotInvalidParam) {
+    int64_t total = 0;
+    try {
+        (void)TryAddOutputSize(-1, 1, total);
+        FAIL() << "negative average_size must throw UnexpectedError";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), UnexpectedError);
+    }
+    int64_t max_total = std::numeric_limits<int64_t>::max();
+    EXPECT_FALSE(TryAddOutputSize(1, 1, max_total));
+}
+
+TEST_F(SourceLocationOutputTest,
+       GISCoarseConjunctPrunesWithRTreeAndDefersRefineInNoRawDataMode) {
+    const bool prev_split =
+        SegcoreConfig::default_config().get_enable_gis_split_fusion();
+    SegcoreConfig::default_config().set_enable_gis_split_fusion(true);
+    auto restore_split = folly::makeGuard([&] {
+        SegcoreConfig::default_config().set_enable_gis_split_fusion(prev_split);
+    });
+
+    auto schema = VectorSchema();
+    schema->AddField(FieldMeta(FieldName("geo"),
+                               FieldId(107),
+                               DataType::GEOMETRY,
+                               true,
+                               std::nullopt,
+                               "source_geo"));
+
+    const auto dir = path_ + "/gis-conjunct-no-raw";
+    auto info = WriteIndexedManifest(dir, false);
+    boost::filesystem::create_directories(dir + "/gis_tmp");
+    boost::filesystem::create_directories(dir + "/gis_objects/");
+
+    auto adapted = index::AdaptIndexType({
+        .index_type = index::RTREE_INDEX_TYPE,
+        .field_type = DataType::GEOMETRY,
+        .params = Config{{index::FIELD_ID, 107},
+                         {"local_dir", dir + "/gis_tmp"},
+                         {"nullable", true}},
+    });
+    auto builder = index::BuilderRegistry<
+                       index::ScalarBuildInput<std::string_view>>::Instance()
+                       .Create(adapted.family, adapted.params);
+    ASSERT_NE(builder, nullptr);
+    auto* geos = GetThreadLocalGEOSContext();
+    const std::array<std::string, 4> wkbs = {
+        Geometry(geos, "POINT (0 0)").to_wkb_string(),
+        Geometry(geos, "POINT (1 1)").to_wkb_string(),
+        Geometry(geos, "POINT (2 2)").to_wkb_string(),
+        Geometry(geos, "POINT (3 3)").to_wkb_string(),
+    };
+    const std::array<std::string_view, 4> views = {
+        wkbs[0], wkbs[1], wkbs[2], wkbs[3]};
+    const std::array<index::ScalarBuildBatch<std::string_view>, 1> batches{
+        index::ScalarBuildBatch<std::string_view>{views, {}}};
+    auto artifact = std::move(*builder).Build(
+        index::ScalarBuildInput<std::string_view>{batches});
+
+    auto fs_cfg = std::make_shared<milvus_storage::api::Properties>();
+    (*fs_cfg)[PROPERTY_FS_STORAGE_TYPE] = std::string("local");
+    (*fs_cfg)[PROPERTY_FS_ROOT_PATH] = dir + "/gis_objects/";
+    const auto build_id =
+        static_cast<int64_t>(milvus::test::expr_index::NextFixtureId()) +
+        700000;
+    storage::FileManagerContext ctx({1, 1, kSegmentId, 107},
+                                    {kSegmentId, 107, build_id, 1},
+                                    storage::CreateChunkManager(fs_cfg),
+                                    storage::InitArrowFileSystem(fs_cfg));
+    storage::V1DiskSink sink(ctx);
+    artifact->Serialize(sink);
+    const auto stats = sink.Finish();
+
+    auto* stored = info.add_index_infos();
+    stored->set_fieldid(107);
+    stored->set_indexid(build_id);
+    stored->set_buildid(build_id);
+    stored->set_index_version(1);
+    stored->set_num_rows(4);
+    stored->set_enable_index(true);
+    stored->set_index_size(stats.MemSize());
+    for (const auto& file : stats.Files()) {
+        stored->add_index_file_paths(file.file_name);
+    }
+    auto add_kv = [&](const char* k, const char* v) {
+        auto* kv = stored->add_index_params();
+        kv->set_key(k);
+        kv->set_value(v);
+    };
+    add_kv(index::INDEX_TYPE, index::RTREE_INDEX_TYPE);
+    add_kv("warmup", "disable");
+    add_kv(milvus::LOAD_PRIORITY, "HIGH");
+    sink.ReleaseLocalStaging();
+
+    ChunkedSegmentSealedImpl segment(
+        schema, nullptr, SegcoreConfig::default_config(), kSegmentId);
+    segment.SetLoadInfo(info);
+    tracer::TraceContext trace;
+    ASSERT_NO_THROW(segment.Load(trace, nullptr));
+    EXPECT_FALSE(segment.HasFieldData(FieldId(107)));
+    EXPECT_TRUE(segment.HasIndex(FieldId(107)));
+
+    // 1. Disjoint compound GIS predicate: R-Tree coarse node prunes all rows
+    // to empty so Refine short-circuits without touching raw WKB.
+    {
+        auto p1 = std::make_shared<expr::GISFunctionFilterExpr>(
+            expr::ColumnInfo(FieldId(107), DataType::GEOMETRY, {}, true),
+            proto::plan::GISFunctionFilterExpr_GISOp_Intersects,
+            "POLYGON ((10 10, 11 10, 11 11, 10 11, 10 10))");
+        auto p2 = std::make_shared<expr::GISFunctionFilterExpr>(
+            expr::ColumnInfo(FieldId(107), DataType::GEOMETRY, {}, true),
+            proto::plan::GISFunctionFilterExpr_GISOp_Within,
+            "POLYGON ((10 10, 11 10, 11 11, 10 11, 10 10))");
+        auto conj = std::make_shared<expr::LogicalBinaryExpr>(
+            expr::LogicalBinaryExpr::OpType::And, p1, p2);
+        auto filter =
+            std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID, conj);
+        auto bitset =
+            query::ExecuteQueryExpr(filter, &segment, 4, MAX_TIMESTAMP);
+        ASSERT_EQ(bitset.size(), 4);
+        EXPECT_TRUE(bitset.none());
+    }
+
+    // 2. Overlapping compound GIS predicate: R-Tree produces survivors, and
+    // Refine fails cleanly with Unsupported when WKB raw refinement is needed.
+    {
+        auto p1 = std::make_shared<expr::GISFunctionFilterExpr>(
+            expr::ColumnInfo(FieldId(107), DataType::GEOMETRY, {}, true),
+            proto::plan::GISFunctionFilterExpr_GISOp_Intersects,
+            "POLYGON ((-1 -1, 1 -1, 1 1, -1 1, -1 -1))");
+        auto p2 = std::make_shared<expr::GISFunctionFilterExpr>(
+            expr::ColumnInfo(FieldId(107), DataType::GEOMETRY, {}, true),
+            proto::plan::GISFunctionFilterExpr_GISOp_Within,
+            "POLYGON ((-1 -1, 1 -1, 1 1, -1 1, -1 -1))");
+        auto conj = std::make_shared<expr::LogicalBinaryExpr>(
+            expr::LogicalBinaryExpr::OpType::And, p1, p2);
+        auto filter =
+            std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID, conj);
+        try {
+            (void)query::ExecuteQueryExpr(filter, &segment, 4, MAX_TIMESTAMP);
+            FAIL() << "nonempty GIS refine survivors must throw Unsupported";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), Unsupported);
+        }
+    }
+}
+
+TEST_F(SourceLocationOutputTest,
+       IndexedJsonSortDisablesOffsetInputAndServesWithoutRawData) {
+    auto schema = VectorSchema();
+    schema->AddField(FieldMeta(FieldName("meta"),
+                               FieldId(108),
+                               DataType::JSON,
+                               true,
+                               std::nullopt,
+                               "source_meta"));
+
+    const auto dir = path_ + "/json-sort-no-raw";
+    auto info = WriteIndexedManifest(dir, false);
+    ChunkedSegmentSealedImpl segment(
+        schema, nullptr, SegcoreConfig::default_config(), kSegmentId);
+    segment.SetLoadInfo(info);
+    tracer::TraceContext trace;
+    ASSERT_NO_THROW(segment.Load(trace, nullptr));
+
+    std::vector<Json> docs;
+    for (const char* raw : {R"({"price": 5.0})",
+                            R"({"price": 15.0})",
+                            R"({"price": 25.0})",
+                            R"({"other": 1})"}) {
+        docs.emplace_back(simdjson::padded_string(std::string(raw)));
+    }
+    auto field_data = std::make_shared<FieldData<Json>>(DataType::JSON, false);
+    field_data->add_json_data(docs);
+    auto opened = milvus::test::expr_index::BuildIndex(
+        FieldId(108),
+        DataType::JSON,
+        index::ASCENDING_SORT,
+        {field_data},
+        {{JSON_PATH, "/price"}, {JSON_CAST_TYPE, "DOUBLE"}});
+    milvus::test::expr_index::InstallIndex(
+        segment, FieldId(108), DataType::JSON, std::move(opened));
+    EXPECT_FALSE(segment.HasFieldData(FieldId(108)));
+    EXPECT_TRUE(segment.HasJsonIndex(FieldId(108)));
+
+    proto::plan::GenericValue val;
+    val.set_float_val(10.0);
+    auto unary = std::make_shared<expr::UnaryRangeFilterExpr>(
+        expr::ColumnInfo(FieldId(108), DataType::JSON, {"price"}, true),
+        proto::plan::OpType::GreaterThan,
+        val);
+    auto exists = std::make_shared<expr::ExistsExpr>(
+        expr::ColumnInfo(FieldId(108), DataType::JSON, {"price"}, true));
+    auto qctx = std::make_shared<exec::QueryContext>(
+        DEAFULT_QUERY_ID, &segment, 4, MAX_TIMESTAMP);
+    exec::ExecContext ectx(qctx.get());
+    exec::ExprSet expr_set(std::vector<expr::TypedExprPtr>{unary, exists},
+                           &ectx);
+    ASSERT_EQ(expr_set.exprs().size(), 2u);
+    EXPECT_FALSE(expr_set.exprs()[0]->SupportOffsetInput());
+    EXPECT_FALSE(expr_set.exprs()[1]->SupportOffsetInput());
+
+    auto filter =
+        std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID, unary);
+    auto bitset = query::ExecuteQueryExpr(filter, &segment, 4, MAX_TIMESTAMP);
+    ASSERT_EQ(bitset.size(), 4);
+    EXPECT_FALSE(bitset[0]);
+    EXPECT_TRUE(bitset[1]);
+    EXPECT_TRUE(bitset[2]);
+    EXPECT_FALSE(bitset[3]);
+}
+
+TEST_F(SourceLocationOutputTest,
+       ZeroMaxOutputSizeThrowsConfigInvalidAndEmptyExploreManifestFailsBroken) {
+    const auto saved = SegcoreConfig::get_max_output_size();
+    SegcoreConfig::set_max_output_size(0);
+    auto restore =
+        folly::makeGuard([&] { SegcoreConfig::set_max_output_size(saved); });
+    const int64_t offset = 0;
+    try {
+        (void)segment_.bulk_subscript(nullptr, locator_, &offset, 1);
+        FAIL() << "zero max_output_size must throw ConfigInvalid";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), ConfigInvalid);
+    }
+
+    const uint8_t dummy = 0;
+    LoonManifest* manifest = nullptr;
+    CStatus status = DeserializeExternalExploreManifest(&dummy, 0, &manifest);
+    auto free_msg = folly::makeGuard([&] {
+        if (status.error_msg != nullptr) {
+            free(const_cast<char*>(status.error_msg));
+        }
+    });
+    EXPECT_EQ(status.error_code, DataFormatBroken);
+    EXPECT_EQ(manifest, nullptr);
+}
+
+namespace {
+void
+AddTTLField(proto::schema::CollectionSchema& wire, FieldId field) {
+    auto* ttl = wire.add_properties();
+    ttl->set_key("ttl_field");
+    ttl->set_value("expire_at");
+
+    auto* expire_at = wire.add_fields();
+    expire_at->set_fieldid(field.get());
+    expire_at->set_name("expire_at");
+    expire_at->set_external_field("expire_at");
+    expire_at->set_data_type(proto::schema::DataType::Timestamptz);
+    expire_at->set_nullable(true);
+}
+
+void
+WriteTTLIndex(proto::segcore::SegmentLoadInfo& info,
+              const std::string& directory,
+              FieldId field,
+              const std::array<int64_t, 4>& ts_values,
+              const std::array<bool, 4>& valid_flags,
+              const std::string& index_warmup = "disable") {
+    auto adapted = index::AdaptIndexType({
+        .index_type = index::ASCENDING_SORT,
+        .field_type = DataType::TIMESTAMPTZ,
+        .params = Config{},
+    });
+    auto builder =
+        index::BuilderRegistry<index::ScalarBuildInput<int64_t>>::Instance()
+            .Create(adapted.family, adapted.params);
+    ASSERT_NE(builder, nullptr);
+    const std::array<index::ScalarBuildBatch<int64_t>, 1> batches{
+        index::ScalarBuildBatch<int64_t>{
+            ts_values, ValidityView::FromExpanded(valid_flags.data())}};
+    auto artifact =
+        std::move(*builder).Build(index::ScalarBuildInput<int64_t>{batches});
+
+    auto config = std::make_shared<milvus_storage::api::Properties>();
+    (*config)[PROPERTY_FS_STORAGE_TYPE] = std::string("local");
+    (*config)[PROPERTY_FS_ROOT_PATH] = directory + "/ttl_idx/";
+    boost::filesystem::create_directories(directory + "/ttl_idx/");
+    const auto build_id =
+        static_cast<int64_t>(milvus::test::expr_index::NextFixtureId()) +
+        400000;
+    storage::FileManagerContext ctx(
+        {1, 1, info.segmentid(), field.get()},
+        {info.segmentid(), field.get(), build_id, 1},
+        storage::CreateChunkManager(config),
+        storage::InitArrowFileSystem(config));
+    storage::V1DiskSink sink(ctx);
+    artifact->Serialize(sink);
+    const auto stats = sink.Finish();
+
+    auto* stored = info.add_index_infos();
+    stored->set_fieldid(field.get());
+    stored->set_indexid(build_id);
+    stored->set_buildid(build_id);
+    stored->set_index_version(1);
+    stored->set_num_rows(4);
+    stored->set_enable_index(true);
+    stored->set_index_size(stats.MemSize());
+    for (const auto& file : stats.Files()) {
+        stored->add_index_file_paths(file.file_name);
+    }
+    auto* type_param = stored->add_index_params();
+    type_param->set_key(index::INDEX_TYPE);
+    type_param->set_value(index::ASCENDING_SORT);
+    if (!index_warmup.empty()) {
+        auto* warmup = stored->add_index_params();
+        warmup->set_key(index::WARMUP);
+        warmup->set_value(index_warmup);
+    }
+    auto* priority = stored->add_index_params();
+    priority->set_key(milvus::LOAD_PRIORITY);
+    priority->set_value("HIGH");
+    sink.ReleaseLocalStaging();
+}
+
+}  // namespace
+
+TEST_F(SourceLocationOutputTest,
+       CollectionScalarIndexSyncRejectsMissingTTLOnLoad) {
+    auto node_warmup = DisableNodeIndexWarmup();
+    auto lazy = EnableLazyIndexSlots();
+    const FieldId ttl(104);
+    auto wire = schema_->ToProto();
+    AddTTLField(wire, ttl);
+    AddWarmupProperty(wire, WARMUP_SCALAR_INDEX_KEY, "sync");
+    ChunkedSegmentSealedImpl segment(Schema::ParseFrom(wire),
+                                     nullptr,
+                                     SegcoreConfig::default_config(),
+                                     kSegmentId);
+    const auto dir = path_ + "/collection-ttl";
+    auto info = WriteManifest(dir + "/manifest", first_);
+    ASSERT_NO_FATAL_FAILURE(WriteTTLIndex(
+        info, dir, ttl, {1, 2, 3, 4}, {true, true, true, true}, ""));
+    const auto& files = info.index_infos(0).index_file_paths();
+    ASSERT_FALSE(files.empty());
+    const auto fs = GetDefaultArrowFileSystem();
+    for (const auto& file : files) {
+        ASSERT_TRUE(fs->Move(file, file + ".unavailable").ok());
+    }
+    segment.SetLoadInfo(info);
+    const auto initial = segment.TestGetPublishedStateSnapshot();
+    tracer::TraceContext trace;
+    EXPECT_THROW(segment.Load(trace, nullptr), SegcoreError);
+    EXPECT_EQ(segment.TestGetPublishedStateSnapshot(), initial);
+    for (const auto& file : files) {
+        ASSERT_TRUE(fs->Move(file + ".unavailable", file).ok());
+    }
+    ASSERT_NO_THROW(segment.Load(trace, nullptr));
+}
+
+TEST_F(SourceLocationOutputTest,
+       EntityTTLWithSTLSortSurvivesDeletedSourceInNoRawDataMode) {
+    auto wire = VectorSchema()->ToProto();
+    AddTTLField(wire, FieldId(104));
+    auto schema = Schema::ParseFrom(wire);
+    ASSERT_TRUE(schema->get_ttl_field_id().has_value());
+    EXPECT_EQ(*schema->get_ttl_field_id(), FieldId(104));
+
+    // Missing STL_SORT index on ttl_field must fail Load with DataFormatBroken.
+    {
+        auto info = WriteIndexedManifest(path_ + "/ttl-missing", false);
+        ChunkedSegmentSealedImpl segment(
+            schema, nullptr, SegcoreConfig::default_config(), kSegmentId);
+        segment.SetLoadInfo(info);
+        tracer::TraceContext trace;
+        try {
+            segment.Load(trace, nullptr);
+            FAIL() << "missing ttl_field STL_SORT must throw DataFormatBroken";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), DataFormatBroken);
+        }
+    }
+
+    auto run_ttl_case = [&](const std::string& subdir,
+                            const std::array<int64_t, 4>& ts_values,
+                            const std::array<bool, 4>& valid_flags,
+                            int64_t now_us,
+                            const std::array<bool, 4>& expected_alive) {
+        auto info = WriteIndexedManifest(path_ + "/" + subdir, false);
+        ASSERT_NO_FATAL_FAILURE(WriteTTLIndex(
+            info, path_ + "/" + subdir, FieldId(104), ts_values, valid_flags));
+
+        ChunkedSegmentSealedImpl segment(
+            schema, nullptr, SegcoreConfig::default_config(), kSegmentId);
+        segment.SetLoadInfo(info);
+        tracer::TraceContext trace;
+        ASSERT_NO_THROW(segment.Load(trace, nullptr));
+        EXPECT_FALSE(segment.HasFieldData(FieldId(104)));
+        EXPECT_TRUE(segment.HasIndex(FieldId(104)));
+
+        // Evaluate AlwaysTrueExpr through FilterBitsNode with Entity TTL active:
+        // pass read_schema explicitly (mirroring sealed production plans, since
+        // SealedFieldLayout::MakePhysicalSchema intentionally omits logical TTL
+        // metadata) so ExprSet injects `expire_at IS NULL OR expire_at > now_us`,
+        // which must execute purely via STL_SORT with zero source Parquet reads.
+        auto always_true = std::make_shared<expr::AlwaysTrueExpr>();
+        auto filter = std::make_shared<plan::FilterBitsNode>(
+            DEFAULT_PLANNODE_ID, always_true);
+        auto plan_fragment = plan::PlanFragment(filter);
+        auto query_context = std::make_shared<exec::QueryContext>(
+            DEAFULT_QUERY_ID,
+            &segment,
+            4,
+            MAX_TIMESTAMP,
+            0,
+            0,
+            query::PlanOptions(),
+            std::make_shared<exec::QueryConfig>(),
+            nullptr,
+            std::unordered_map<std::string,
+                               std::shared_ptr<exec::BaseConfig>>(),
+            now_us);
+        query_context->set_read_schema(schema);
+        query_context->set_read_snapshot(segment.CaptureReadSnapshot());
+        auto row = query::ExecPlanNodeVisitor::ExecuteTask(plan_fragment,
+                                                           query_context);
+        ASSERT_NE(row, nullptr);
+        ASSERT_EQ(row->childrens().size(), 1);
+        auto col_vec = query::GetColumnVectorForTest(row->childrens()[0]);
+        ASSERT_NE(col_vec, nullptr);
+        BitsetTypeView view(col_vec->GetRawData(), col_vec->size());
+        BitsetType bitset(view);
+        bitset.flip();
+        ASSERT_EQ(bitset.size(), 4);
+        for (size_t i = 0; i < 4; ++i) {
+            EXPECT_EQ(bitset[i], expected_alive[i]) << "row " << i;
+        }
+    };
+
+    constexpr int64_t kNowUs = 1770026400000000LL;
+    run_ttl_case("ttl-mixed",
+                 {kNowUs - 100, 0, kNowUs + 100, kNowUs - 50},
+                 {true, false, true, true},
+                 kNowUs,
+                 {false, true, true, false});
+    run_ttl_case("ttl-all-null",
+                 {0, 0, 0, 0},
+                 {false, false, false, false},
+                 kNowUs,
+                 {true, true, true, true});
+}
+
+namespace {
+void
+AddMatchField(proto::schema::CollectionSchema& wire,
+              const std::string& warmup_policy = "disable") {
+    auto* caption = wire.add_fields();
+    caption->set_fieldid(104);
+    caption->set_name("caption");
+    caption->set_external_field("caption");
+    caption->set_data_type(proto::schema::DataType::VarChar);
+    caption->set_nullable(true);
+    auto* max_len = caption->add_type_params();
+    max_len->set_key("max_length");
+    max_len->set_value("128");
+    auto* match = caption->add_type_params();
+    match->set_key("enable_match");
+    match->set_value("true");
+    auto* analyzer = caption->add_type_params();
+    analyzer->set_key("enable_analyzer");
+    analyzer->set_value("true");
+    auto* warmup = caption->add_type_params();
+    warmup->set_key(WARMUP_KEY);
+    warmup->set_value(warmup_policy);
+}
+
+void
+WriteTextIndex(proto::segcore::SegmentLoadInfo& info,
+               const std::string& subdir) {
+    const auto build_id =
+        static_cast<int64_t>(milvus::test::expr_index::NextFixtureId()) +
+        500000;
+    const std::string staging_dir = subdir + "/text_staging";
+    boost::filesystem::create_directories(staging_dir);
+    index::TextIndexBuildParams build_params;
+    build_params.field_name = "104";
+    build_params.value_type = DataType::VARCHAR;
+    build_params.analyzer_name = "milvus_tokenizer";
+    build_params.analyzer_params = "{}";
+    build_params.tantivy_index_version = index::TANTIVY_INDEX_LATEST_VERSION;
+    build_params.unique_id = std::to_string(build_id);
+    build_params.local_dir = staging_dir;
+
+    index::TextIndexBuilder builder(std::move(build_params));
+    const std::array<std::string_view, 4> texts = {
+        "quick brown fox", "", "lazy brown dog", "fox jumps high"};
+    const std::array<bool, 4> validity = {true, false, true, true};
+    builder.AddBatch(index::ScalarBuildBatch<std::string_view>{
+        texts, ValidityView::FromExpanded(validity.data())});
+    auto artifact = std::move(builder).Finish(4);
+
+    auto remote_cm = storage::RemoteChunkManagerSingleton::GetInstance()
+                         .GetRemoteChunkManager();
+    const std::string stats_base =
+        remote_cm->GetRootPath() + "/text_no_raw_" + std::to_string(build_id);
+    storage::FileManagerContext ctx({1, 1, info.segmentid(), 104},
+                                    {info.segmentid(), 104, build_id, 1},
+                                    remote_cm,
+                                    GetDefaultArrowFileSystem());
+    ctx.set_stats_base_path(stats_base);
+    storage::V1DiskSink sink(ctx, storage::ArtifactStorageNamespace::TextLog);
+    artifact->Serialize(sink);
+    const auto stats = sink.Finish();
+    sink.ReleaseLocalStaging();
+
+    auto& text_stats = (*info.mutable_textstatslogs())[104];
+    text_stats.set_fieldid(104);
+    text_stats.set_buildid(build_id);
+    text_stats.set_version(1);
+    text_stats.set_base_path(stats_base);
+    text_stats.set_memory_size(stats.MemSize());
+    for (const auto& file : stats.Files()) {
+        text_stats.add_files(file.file_name);
+    }
+}
+}  // namespace
+
+TEST_F(SourceLocationOutputTest,
+       EnableMatchTextIndexSurvivesDeletedSourceInNoRawDataMode) {
+    auto wire = VectorSchema()->ToProto();
+    AddMatchField(wire);
+    auto schema = Schema::ParseFrom(wire);
+    // Missing textstatslogs on enable_match field must fail Load with
+    // DataFormatBroken.
+    {
+        auto info = WriteIndexedManifest(path_ + "/text-missing", false);
+        ChunkedSegmentSealedImpl segment(
+            schema, nullptr, SegcoreConfig::default_config(), kSegmentId);
+        segment.SetLoadInfo(info);
+        tracer::TraceContext trace;
+        try {
+            segment.Load(trace, nullptr);
+            FAIL() << "missing enable_match text index must throw "
+                      "DataFormatBroken";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), DataFormatBroken);
+        }
+    }
+
+    // Build and publish a real Tantivy text index artifact for field 104.
+    const std::string subdir = path_ + "/text-indexed";
+    auto info = WriteIndexedManifest(subdir, false);
+    WriteTextIndex(info, subdir);
+
+    ChunkedSegmentSealedImpl segment(
+        schema, nullptr, SegcoreConfig::default_config(), kSegmentId);
+    segment.SetLoadInfo(info);
+    tracer::TraceContext trace;
+    ASSERT_NO_THROW(segment.Load(trace, nullptr));
+    EXPECT_FALSE(segment.HasFieldData(FieldId(104)));
+
+    // TEXT_MATCH("fox") -> rows 0 and 3 (zero source Parquet reads).
+    {
+        proto::plan::GenericValue val;
+        val.set_string_val("fox");
+        auto expr = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(FieldId(104), DataType::VARCHAR),
+            proto::plan::OpType::TextMatch,
+            val);
+        auto filter =
+            std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID, expr);
+        auto bitset =
+            query::ExecuteQueryExpr(filter, &segment, 4, MAX_TIMESTAMP);
+        ASSERT_EQ(bitset.size(), 4);
+        EXPECT_TRUE(bitset[0]);
+        EXPECT_FALSE(bitset[1]);
+        EXPECT_FALSE(bitset[2]);
+        EXPECT_TRUE(bitset[3]);
+    }
+
+    // PHRASE_MATCH("quick brown") -> row 0 only.
+    {
+        proto::plan::GenericValue val;
+        val.set_string_val("quick brown");
+        auto expr = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(FieldId(104), DataType::VARCHAR),
+            proto::plan::OpType::PhraseMatch,
+            val);
+        auto filter =
+            std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID, expr);
+        auto bitset =
+            query::ExecuteQueryExpr(filter, &segment, 4, MAX_TIMESTAMP);
+        ASSERT_EQ(bitset.size(), 4);
+        EXPECT_TRUE(bitset[0]);
+        EXPECT_FALSE(bitset[1]);
+        EXPECT_FALSE(bitset[2]);
+        EXPECT_FALSE(bitset[3]);
+    }
+
+    // NOT TEXT_MATCH("fox") preserves 3-valued NULL semantics via the text
+    // index's null bitmap: row 1 (NULL) stays excluded -> row 2 only.
+    {
+        proto::plan::GenericValue val;
+        val.set_string_val("fox");
+        auto inner = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(FieldId(104), DataType::VARCHAR, {}, true),
+            proto::plan::OpType::TextMatch,
+            val);
+        auto expr = std::make_shared<expr::LogicalUnaryExpr>(
+            expr::LogicalUnaryExpr::OpType::LogicalNot, inner);
+        auto filter =
+            std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID, expr);
+        auto bitset =
+            query::ExecuteQueryExpr(filter, &segment, 4, MAX_TIMESTAMP);
+        ASSERT_EQ(bitset.size(), 4);
+        EXPECT_FALSE(bitset[0]);
+        EXPECT_FALSE(bitset[1]);
+        EXPECT_TRUE(bitset[2]);
+        EXPECT_FALSE(bitset[3]);
+    }
+
+    // TEXT_MATCH_FUZZY("fok", max_edit_distance=1) -> rows 0 and 3.
+    {
+        proto::plan::GenericValue val;
+        val.set_string_val("fok");
+        proto::plan::GenericValue dist;
+        dist.set_int64_val(1);
+        auto expr = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(FieldId(104), DataType::VARCHAR, {}, true),
+            proto::plan::OpType::TextMatchFuzzy,
+            val,
+            std::vector<proto::plan::GenericValue>{dist});
+        auto filter =
+            std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID, expr);
+        auto bitset =
+            query::ExecuteQueryExpr(filter, &segment, 4, MAX_TIMESTAMP);
+        ASSERT_EQ(bitset.size(), 4);
+        EXPECT_TRUE(bitset[0]);
+        EXPECT_FALSE(bitset[1]);
+        EXPECT_FALSE(bitset[2]);
+        EXPECT_TRUE(bitset[3]);
+    }
+
+    // Nullable IS NULL without a scalar index fails closed with Unsupported
+    // (RequiredReader::Null selects scalar indexes, never Tantivy, and never
+    // falls back to deleted source Parquet).
+    {
+        auto expr = std::make_shared<expr::NullExpr>(
+            expr::ColumnInfo(FieldId(104), DataType::VARCHAR, {}, true),
+            proto::plan::NullExpr_NullOp_IsNull);
+        auto filter =
+            std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID, expr);
+        try {
+            (void)query::ExecuteQueryExpr(filter, &segment, 4, MAX_TIMESTAMP);
+            FAIL() << "IS NULL on enable_match-only field without scalar index "
+                      "must throw Unsupported";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), Unsupported);
+        }
+    }
+
+    // Unindexed equality predicate on caption must still fail closed with
+    // Unsupported rather than falling back to deleted source Parquet.
+    {
+        proto::plan::GenericValue val;
+        val.set_string_val("quick brown fox");
+        auto expr = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(FieldId(104), DataType::VARCHAR),
+            proto::plan::OpType::Equal,
+            val);
+        auto filter =
+            std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID, expr);
+        try {
+            (void)query::ExecuteQueryExpr(filter, &segment, 4, MAX_TIMESTAMP);
+            FAIL() << "unindexed equality on enable_match field must throw "
+                      "Unsupported";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), Unsupported);
+        }
+    }
+}
+
+TEST_F(SourceLocationOutputTest, MissingTextArtifactCannotPublish) {
+    auto& config = SegcoreConfig::default_config();
+    auto lazy = EnableLazyIndexSlots();
+    auto policies =
+        cachinglayer::TieredStorageConfig::GetInstance().warmup_policies();
+    policies.scalarIndexCacheWarmupPolicy =
+        CacheWarmupPolicy::CacheWarmupPolicy_Sync;
+    CacheWarmupPolicyGuard sync_scalar_warmup(policies);
+
+    auto wire = VectorSchema()->ToProto();
+    AddMatchField(wire, "sync");
+    auto schema = Schema::ParseFrom(wire);
+    auto good = WriteIndexedManifest(path_ + "/valid", false);
+    WriteTextIndex(good, path_ + "/valid");
+    auto broken = good;
+    auto& stats = (*broken.mutable_textstatslogs())[104];
+    // Every listed file exists, so resolving the slot succeeds. With Sync
+    // warmup, opening the Tantivy reader detects missing engine metadata
+    // before publication.
+    stats.clear_files();
+    const auto& original = good.textstatslogs().at(104);
+    for (const auto& file : original.files()) {
+        if (!file.starts_with("meta.json")) {
+            stats.add_files(file);
+        }
+    }
+    ASSERT_GT(stats.files_size(), 0);
+    ASSERT_LT(stats.files_size(), original.files_size());
+
+    tracer::TraceContext trace;
+    OpContext ctx;
+    ChunkedSegmentSealedImpl segment(schema, nullptr, config, kSegmentId);
+    segment.SetLoadInfo(broken);
+    const auto empty = segment.TestGetPublishedStateSnapshot();
+    EXPECT_THROW(segment.Load(trace, &ctx), SegcoreError);
+    ASSERT_EQ(segment.TestGetPublishedStateSnapshot(), empty);
+
+    segment.SetLoadInfo(good);
+    ASSERT_NO_THROW(segment.Load(trace, &ctx));
+    const auto healthy = segment.TestGetPublishedStateSnapshot();
+    EXPECT_THROW(segment.Reopen(&ctx, broken), SegcoreError);
+    ASSERT_EQ(segment.TestGetPublishedStateSnapshot(), healthy);
+
+    proto::plan::GenericValue term;
+    term.set_string_val("fox");
+    auto expr = std::make_shared<expr::UnaryRangeFilterExpr>(
+        expr::ColumnInfo(FieldId(104), DataType::VARCHAR),
+        proto::plan::OpType::TextMatch,
+        term);
+    auto filter =
+        std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID, expr);
+    const auto matches =
+        query::ExecuteQueryExpr(filter, &segment, 4, MAX_TIMESTAMP);
+    ASSERT_EQ(matches.size(), 4);
+    EXPECT_EQ(matches.count(), 2);
+    EXPECT_TRUE(matches[0]);
+    EXPECT_TRUE(matches[3]);
+
+    auto replacement = good;
+    replacement.clear_textstatslogs();
+    WriteTextIndex(replacement, path_ + "/replacement");
+    ASSERT_NO_THROW(segment.Reopen(&ctx, replacement));
+    const auto registrations = segment.IndexRegistrations(FieldId(104));
+    ASSERT_EQ(registrations.size(), 1);
+    EXPECT_EQ(registrations.front().key.identity,
+              IndexIdentity::PreBuiltIndex(
+                  replacement.textstatslogs().at(104).buildid()));
+}
+
+TEST_F(SourceLocationOutputTest, SchemaOnlyReopenReusesTTLAndTextReaders) {
+    StorageUsageTrackingGuard track_reads;
+    auto policies =
+        cachinglayer::TieredStorageConfig::GetInstance().warmup_policies();
+    policies.scalarIndexCacheWarmupPolicy =
+        CacheWarmupPolicy::CacheWarmupPolicy_Sync;
+    CacheWarmupPolicyGuard sync_scalar_warmup(policies);
+
+    const FieldId ttl(105);
+    auto wire = VectorSchema()->ToProto();
+    AddMatchField(wire, "sync");
+    AddTTLField(wire, ttl);
+    auto schema = Schema::ParseFrom(wire);
+    auto info = WriteIndexedManifest(path_ + "/cached", false, "sync");
+    WriteTextIndex(info, path_ + "/cached");
+    ASSERT_NO_FATAL_FAILURE(WriteTTLIndex(info,
+                                          path_ + "/cached",
+                                          ttl,
+                                          {0, 0, 0, 0},
+                                          {false, false, false, false},
+                                          "sync"));
+
+    ChunkedSegmentSealedImpl segment(
+        schema, nullptr, SegcoreConfig::default_config(), kSegmentId);
+    segment.SetLoadInfo(info);
+    tracer::TraceContext trace;
+    ASSERT_NO_THROW(segment.Load(trace, nullptr));
+    const auto initial = segment.TestGetPublishedStateSnapshot();
+    auto updated = std::make_shared<Schema>(*schema);
+    updated->set_schema_version(schema->get_schema_version() + 1);
+    OpContext ctx;
+    ASSERT_NO_THROW(segment.LazyCheckSchema(updated, &ctx));
+    const auto reopened = segment.TestGetPublishedStateSnapshot();
+    ASSERT_NE(reopened, initial);
+    for (auto field : {ttl, FieldId(104)}) {
+        const auto entries = segment.IndexRegistrations(field);
+        ASSERT_EQ(entries.size(), 1);
+        const auto old_entry =
+            initial->runtime->indexes.FindEntry(entries.front().key);
+        ASSERT_NE(old_entry, nullptr);
+        EXPECT_EQ(reopened->runtime->indexes.FindEntry(entries.front().key),
+                  old_entry);
+        // Under Sync warmup, Load warmed the slot and schema-only Reopen reused
+        // it without re-pinning.
+        OpContext request;
+        auto reader = segment.CreateIndexReader(&request, entries.front().key);
+        ASSERT_NE(reader, nullptr);
+        reader->Prefetch();
+        EXPECT_GT(request.storage_usage.scanned_total_bytes.load(), 0);
+        EXPECT_EQ(request.storage_usage.scanned_cold_bytes.load(), 0);
+    }
+    EXPECT_EQ(ctx.storage_usage.scanned_total_bytes.load(), 0);
+
+    // Reusing the catalog ID for a rebuilt TTL index requires a fresh open.
+    auto broken = info;
+    auto* rebuilt = broken.mutable_index_infos(1);
+    ASSERT_EQ(rebuilt->fieldid(), ttl.get());
+    rebuilt->set_buildid(rebuilt->buildid() + 1);
+    rebuilt->clear_index_file_paths();
+    rebuilt->add_index_file_paths(path_ + "/missing-ttl");
+    EXPECT_THROW(segment.Reopen(&ctx, broken), SegcoreError);
+    EXPECT_EQ(segment.TestGetPublishedStateSnapshot(), reopened);
+}
+
+TEST_F(SourceLocationOutputTest, WarmupPolicyRespectedOnLoadAndLazyValidation) {
+    StorageUsageTrackingGuard track_reads;
+    auto& config = SegcoreConfig::default_config();
+    auto lazy = EnableLazyIndexSlots();
+
+    auto disable_warmup = DisableNodeIndexWarmup();
+
+    const FieldId ttl(105);
+    auto wire = VectorSchema()->ToProto();
+    AddMatchField(wire);
+    AddTTLField(wire, ttl);
+    auto schema = Schema::ParseFrom(wire);
+    auto info = WriteIndexedManifest(path_ + "/lazy-cold", false);
+    WriteTextIndex(info, path_ + "/lazy-cold");
+    ASSERT_NO_FATAL_FAILURE(WriteTTLIndex(info,
+                                          path_ + "/lazy-cold",
+                                          ttl,
+                                          {0, 0, 0, 0},
+                                          {false, false, false, false}));
+
+    ChunkedSegmentSealedImpl segment(schema, nullptr, config, kSegmentId);
+    segment.SetLoadInfo(info);
+    tracer::TraceContext trace;
+    OpContext load_ctx;
+    ASSERT_NO_THROW(segment.Load(trace, &load_ctx));
+    // With warmup disabled, Load must not synchronously read or materialize any
+    // required serving index (ANN, TTL, or Text).
+    EXPECT_EQ(load_ctx.storage_usage.scanned_total_bytes.load(), 0);
+    const auto snapshot = segment.TestGetPublishedStateSnapshot();
+    for (auto field : {FieldId(103), ttl, FieldId(104)}) {
+        const auto regs = segment.IndexRegistrations(field);
+        ASSERT_EQ(regs.size(), 1);
+        const auto entry =
+            snapshot->runtime->indexes.FindEntry(regs.front().key);
+        ASSERT_NE(entry, nullptr);
+        EXPECT_EQ(entry->Peek(), nullptr)
+            << "disabled warmup must keep lazy entry unresolved for field "
+            << field.get();
+    }
+
+    // First query lazily opens and serves valid ANN + Text indexes.
+    {
+        SearchInfo search;
+        search.field_id_ = FieldId(103);
+        search.topk_ = 2;
+        search.metric_type_ = "L2";
+        search.search_params_ = Config{{"ef", 8}};
+        const float query[8] = {};
+        SearchResult result;
+        result.read_snapshot_ = segment.CaptureReadSnapshot();
+        OpContext search_ctx;
+        ASSERT_NO_THROW(
+            static_cast<const SegmentInternalInterface&>(segment).vector_search(
+                search,
+                query,
+                nullptr,
+                1,
+                MAX_TIMESTAMP,
+                BitsetView{},
+                &search_ctx,
+                result));
+        ASSERT_EQ(result.seg_offsets_.size(), 2);
+        EXPECT_GT(search_ctx.storage_usage.scanned_cold_bytes.load(), 0);
+    }
+
+    // With warmup disabled, an all-null ANN index is deferred at Load and still
+    // rejected with DataFormatBroken on first search.
+    {
+        ChunkedSegmentSealedImpl all_null_seg(
+            VectorSchema(), nullptr, config, kSegmentId);
+        all_null_seg.SetLoadInfo(
+            WriteIndexedManifest(path_ + "/lazy-all-null", true));
+        ASSERT_NO_THROW(all_null_seg.Load(trace, nullptr));
+        SearchInfo search;
+        search.field_id_ = FieldId(103);
+        search.topk_ = 2;
+        search.metric_type_ = "L2";
+        search.search_params_ = Config{{"ef", 8}};
+        const float query[8] = {};
+        SearchResult result;
+        result.read_snapshot_ = all_null_seg.CaptureReadSnapshot();
+        try {
+            static_cast<const SegmentInternalInterface&>(all_null_seg)
+                .vector_search(search,
+                               query,
+                               nullptr,
+                               1,
+                               MAX_TIMESTAMP,
+                               BitsetView{},
+                               nullptr,
+                               result);
+            FAIL() << "expected DataFormatBroken on lazy all-null ANN search";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), DataFormatBroken);
+        }
+    }
+
+    // With warmup disabled, missing text metadata defers Load and surfaces on
+    // first TEXT_MATCH query.
+    {
+        auto match_wire = VectorSchema()->ToProto();
+        AddMatchField(match_wire);
+        auto match_schema = Schema::ParseFrom(match_wire);
+        auto broken = WriteIndexedManifest(path_ + "/lazy-broken-text", false);
+        WriteTextIndex(broken, path_ + "/lazy-broken-text");
+        auto& stats = (*broken.mutable_textstatslogs())[104];
+        const auto original_files = stats.files();
+        stats.clear_files();
+        for (const auto& file : original_files) {
+            if (!file.starts_with("meta.json")) {
+                stats.add_files(file);
+            }
+        }
+        ChunkedSegmentSealedImpl broken_seg(
+            match_schema, nullptr, config, kSegmentId);
+        broken_seg.SetLoadInfo(broken);
+        ASSERT_NO_THROW(broken_seg.Load(trace, nullptr));
+        proto::plan::GenericValue term;
+        term.set_string_val("fox");
+        auto expr = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(FieldId(104), DataType::VARCHAR),
+            proto::plan::OpType::TextMatch,
+            term);
+        auto filter =
+            std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID, expr);
+        EXPECT_THROW((void)query::ExecuteQueryExpr(
+                         filter, &broken_seg, 4, MAX_TIMESTAMP),
+                     SegcoreError);
+    }
+}
+
+TEST_F(SourceLocationOutputTest, CapabilityBasedANNAdmissionAtLoad) {
+    auto schema = VectorSchema();
+    auto base = WriteIndexedManifest(path_ + "/cap-base", false);
+    tracer::TraceContext trace;
+
+    // NO_TRAIN, interim (*_CC / SCANN_DVR), and unregistered index types must
+    // be rejected at Load with DataFormatBroken regardless of warmup policy.
+    for (const std::string& rejected :
+         {"FLAT", "BIN_FLAT", "SCANN_DVR", "IVF_FLAT_CC", "UNREGISTERED_ANN"}) {
+        auto invalid = base;
+        for (auto& kv :
+             *invalid.mutable_index_infos(0)->mutable_index_params()) {
+            if (kv.key() == index::INDEX_TYPE) {
+                kv.set_value(rejected);
+            }
+        }
+        ChunkedSegmentSealedImpl seg(
+            schema, nullptr, SegcoreConfig::default_config(), kSegmentId);
+        seg.SetLoadInfo(invalid);
+        try {
+            seg.Load(trace, nullptr);
+            FAIL() << "expected DataFormatBroken for index type " << rejected;
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), DataFormatBroken)
+                << "index type " << rejected;
+        }
+    }
+
+    // Trained persisted Knowhere index types outside the legacy 6-type list
+    // (such as IVF_RABITQ) are admitted without hardcoded allowlists.
+    const auto& features =
+        knowhere::IndexFactory::Instance().GetIndexFeatures();
+    if (features.find(knowhere::IndexEnum::INDEX_FAISS_IVFRABITQ) !=
+        features.end()) {
+        auto info =
+            WriteManifest(path_ + "/cap-rabitq", first_, "number", true);
+        const auto version =
+            knowhere::Version::GetCurrentVersion().VersionNumber();
+        auto adapted = index::AdaptIndexType({
+            .index_type = knowhere::IndexEnum::INDEX_FAISS_IVFRABITQ,
+            .field_type = DataType::VECTOR_FLOAT,
+            .index_engine_version = version,
+            .params = Config{{index::METRIC_TYPE, "L2"},
+                             {DIM_KEY, 8},
+                             {INDEX_NUM_ROWS_KEY, 4},
+                             {NUM_ROWS_KEY, 4},
+                             {"nullable", true},
+                             {"nlist", 1}},
+        });
+        auto builder =
+            index::BuilderRegistry<index::VectorBuildInput<float>>::Instance()
+                .Create(adapted.family, adapted.params);
+        const bool validity[] = {true, false, true, true};
+        std::vector<float> values(24);
+        for (size_t i = 0; i < values.size(); ++i) {
+            values[i] = static_cast<float>(i / 8);
+        }
+        auto artifact = std::move(*builder).Build({
+            .physical_values = values,
+            .logical_rows = 4,
+            .physical_rows = 3,
+            .dim = 8,
+            .parent_validity = ValidityView::FromExpanded(validity),
+        });
+        auto cfg = std::make_shared<milvus_storage::api::Properties>();
+        (*cfg)[PROPERTY_FS_STORAGE_TYPE] = std::string("local");
+        (*cfg)[PROPERTY_FS_ROOT_PATH] = path_ + "/cap-rabitq/objects/";
+        boost::filesystem::create_directories(path_ + "/cap-rabitq/objects/");
+        const auto build_id =
+            static_cast<int64_t>(milvus::test::expr_index::NextFixtureId()) +
+            200000;
+        storage::FileManagerContext context({1, 1, kSegmentId, 103},
+                                            {kSegmentId, 103, build_id, 1},
+                                            storage::CreateChunkManager(cfg),
+                                            storage::InitArrowFileSystem(cfg));
+        storage::V1DiskSink sink(context);
+        artifact->Serialize(sink);
+        const auto stats = sink.Finish();
+        auto* stored = info.add_index_infos();
+        stored->set_fieldid(103);
+        stored->set_indexid(build_id);
+        stored->set_buildid(build_id);
+        stored->set_index_version(1);
+        stored->set_current_index_version(version);
+        stored->set_num_rows(4);
+        stored->set_enable_index(true);
+        stored->set_index_size(stats.MemSize());
+        for (const auto& file : stats.Files()) {
+            stored->add_index_file_paths(file.file_name);
+        }
+        for (const auto& [key, value] : adapted.params.items()) {
+            auto* param = stored->add_index_params();
+            param->set_key(key);
+            param->set_value(value.is_string() ? value.get<std::string>()
+                                               : value.dump());
+        }
+        auto* warmup = stored->add_index_params();
+        warmup->set_key("warmup");
+        warmup->set_value("sync");
+        auto* priority = stored->add_index_params();
+        priority->set_key(milvus::LOAD_PRIORITY);
+        priority->set_value("HIGH");
+        sink.ReleaseLocalStaging();
+
+        ChunkedSegmentSealedImpl seg(
+            schema, nullptr, SegcoreConfig::default_config(), kSegmentId);
+        seg.SetLoadInfo(info);
+        ASSERT_NO_THROW(seg.Load(trace, nullptr));
+    }
 }
