@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
@@ -263,6 +264,11 @@ func (st *statsTask) shouldDropExternalStatsTask(segment *meta.SegmentInfo) bool
 	if typeutil.IsExternalCollectionNoRawDataMode(collection.Schema) {
 		if !st.meta.IsFrozenCollectionBuildAllowed(collection.ID, collection.Schema) {
 			return true
+		}
+		if meta.IsFrozenRefreshCandidate(segment) {
+			if _, _, ok := st.meta.ResolveExternalSourceForBuild(segment, collection.Schema); !ok {
+				return true
+			}
 		}
 		if st.GetSubJobType() != indexpb.StatsSubJob_TextIndexJob &&
 			st.GetSubJobType() != indexpb.StatsSubJob_JsonKeyIndexJob {
@@ -637,6 +643,19 @@ func (st *statsTask) prepareJobRequest(ctx context.Context, segment *meta.Segmen
 		return nil, merr.Wrap(err, "failed to allocate log IDs")
 	}
 
+	buildSchema := collInfo.Schema
+	if meta.IsFrozenRefreshCandidate(segment) || typeutil.IsExternalCollectionNoRawDataFrozen(collInfo.Schema) {
+		externalSource, externalSpec, ok := st.meta.ResolveExternalSourceForBuild(segment, collInfo.Schema)
+		if !ok {
+			return nil, merr.WrapErrServiceNotReadyMsg("frozen refresh external source not ready for segment %d", segment.GetID())
+		}
+		if externalSource != buildSchema.GetExternalSource() || externalSpec != buildSchema.GetExternalSpec() {
+			buildSchema = proto.Clone(collInfo.Schema).(*schemapb.CollectionSchema)
+			buildSchema.ExternalSource = externalSource
+			buildSchema.ExternalSpec = externalSpec
+		}
+	}
+
 	// Create the request
 	req := &workerpb.CreateStatsRequest{
 		ClusterID:       Params.CommonCfg.ClusterPrefix.GetValue(),
@@ -646,7 +665,7 @@ func (st *statsTask) prepareJobRequest(ctx context.Context, segment *meta.Segmen
 		InsertChannel:   segment.GetInsertChannel(),
 		SegmentID:       segment.GetID(),
 		StorageConfig:   meta.CreateStorageConfig(),
-		Schema:          collInfo.Schema,
+		Schema:          buildSchema,
 		SubJobType:      st.GetSubJobType(),
 		TargetSegmentID: st.GetTargetSegmentID(),
 		InsertLogs:      segment.GetBinlogs(),
