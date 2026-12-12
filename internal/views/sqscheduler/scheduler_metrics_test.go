@@ -9,6 +9,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -304,4 +305,94 @@ func TestSQSchedulerUnrelatedRejection(t *testing.T) {
 	require.Equal(t, before[tasks].GetHistogram().GetSampleCount()+6, after[tasks].GetHistogram().GetSampleCount())
 	require.NotContains(t, after, "request_rejections_total reason=queue_budget")
 	require.Equal(t, before["handle_stall_ms"].GetHistogram().GetSampleCount(), after["handle_stall_ms"].GetHistogram().GetSampleCount())
+}
+
+type cancelOnDeadlineCheck struct {
+	context.Context
+	cancel func()
+}
+
+func (c *cancelOnDeadlineCheck) Deadline() (time.Time, bool) {
+	if c.cancel != nil {
+		c.cancel()
+	}
+	return c.Context.Deadline()
+}
+
+func TestSQSchedulerQueueBudgetFirstCause(t *testing.T) {
+	setExecutionSlots(t, "1")
+	cfg := &paramtable.Get().QueryNodeCfg
+	temporaryConfig(t, &cfg.MaxQueueWaitRatio, "1")
+	temporaryConfig(t, &cfg.MaxQueueWait, "1h")
+	registry := prometheus.NewRegistry()
+	metrics.RegisterQueryNode(registry)
+	s := NewSQScheduler(736, metrics.QueryNodeSQScheduler)
+	defer s.Close()
+	events := make(chan dispatchEvent)
+	block := submitGated(t, s, "block", 1, false, events)
+	defer block.Close()
+	receive(t, events)
+
+	deadline := time.Now().Add(2 * time.Hour)
+	rpc, stop := context.WithDeadline(t.Context(), deadline)
+	defer stop()
+	for _, tc := range []struct {
+		name        string
+		cause       error
+		first, task string
+	}{
+		{"caller", context.Canceled, "canceled", "canceled"},
+		{"other_limit", merr.Wrap(merr.ErrServiceTooManyRequests, "caller limit"), "failed", "budget_exhausted"},
+		{"rpc_deadline", context.DeadlineExceeded, "deadline", "deadline"},
+		{"budget", nil, "budget_exhausted", "budget_exhausted"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent, cancel := context.WithCancelCause(rpc)
+			defer cancel(nil)
+			ctx := &cancelOnDeadlineCheck{Context: parent}
+			begin, err := s.BeginSQ(ctx, SQInput[SQMeta]{})
+			require.NoError(t, err)
+			h := begin.Payload
+			defer h.Close()
+			before := gatherSQ(t, registry, "querynode", s.nodeLabel())
+			future, err := submitExecution(h, []*stageRequest{
+				newStageRequest(h.ctx, "search", 1),
+				newStageRequest(h.ctx, "search", 2),
+			}, emptyValue)
+			require.NoError(t, err)
+
+			s.mu.Lock()
+			now := h.queueExpires
+			if tc.cause == context.DeadlineExceeded {
+				now = deadline
+			} else if tc.cause != nil {
+				// Cancel after expireQueueBudget checks Cause, before it can fail the handle.
+				ctx.cancel = func() { cancel(tc.cause) }
+			}
+			s.expireQueueBudget(h, now)
+			s.expireQueueBudget(h, now) // A late timer must not count the handle again.
+			exhausted := h.budgetExhausted
+			s.mu.Unlock()
+
+			receive(t, future.Done())
+			_, err = future.Await()
+			require.Equal(t, context.Cause(h.ctx), err)
+			var wantRejections float64
+			if tc.cause == nil {
+				require.ErrorIs(t, err, merr.ErrServiceTooManyRequests)
+				wantRejections = 1
+			} else {
+				require.Equal(t, tc.cause, err)
+			}
+
+			after := gatherSQ(t, registry, "querynode", s.nodeLabel())
+			const rejected = "request_rejections_total reason=queue_budget"
+			first := "handle_first_dispatch_ms outcome=" + tc.first
+			task := "segment_queue_wait_ms outcome=" + tc.task + " query_type=search"
+			assert.Equal(t, tc.cause == nil, exhausted)
+			assert.Equal(t, wantRejections, after[rejected].GetCounter().GetValue()-before[rejected].GetCounter().GetValue(), rejected)
+			assert.Equal(t, before[first].GetHistogram().GetSampleCount()+1, after[first].GetHistogram().GetSampleCount(), first)
+			assert.Equal(t, before[task].GetHistogram().GetSampleCount()+3, after[task].GetHistogram().GetSampleCount(), task)
+		})
+	}
 }
