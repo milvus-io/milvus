@@ -344,7 +344,8 @@ func TestMaterializedReplicaCaptureAndLiveDelivery(t *testing.T) {
 	require.Empty(t, rows)
 
 	create := immutable(message.NewCreatePartitionMessageBuilderV1().WithVChannel(src).
-		WithHeader(&message.CreatePartitionMessageHeader{CollectionId: 1, PartitionId: 11,
+		WithHeader(&message.CreatePartitionMessageHeader{
+			CollectionId: 1, PartitionId: 11,
 			MaterializedViewPartitions: []*messagespb.MaterializedViewPartitionCreation{{MaterializedViewId: 2, TargetPartitionId: 21}},
 		}).WithBody(&message.CreatePartitionRequest{}).MustBuildMutable(), 15)
 	drop := immutable(message.NewDropPartitionMessageBuilderV1().WithVChannel(src).
