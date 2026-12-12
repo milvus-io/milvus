@@ -253,3 +253,21 @@ func preImportV3PackingSizes(tasks []ImportTask) map[int64]int64 {
 	}
 	return out
 }
+
+// preImportV3Totals sums the decoded bytes and the rows the job's PreImportV3
+// tasks measured, over the files that report a decoded size. A file sized only
+// by its physical bytes (the backup path, which reports zero rows) adds
+// nothing, so a job without any decoded size reports zero and its fragments
+// are not row capped.
+func preImportV3Totals(tasks []ImportTask) (bytes int64, rows int64) {
+	for _, t := range tasks {
+		for _, stat := range t.(*preImportV3Task).GetV3FileStats() {
+			if stat.GetTotalMemorySize() <= 0 || stat.GetTotalRows() <= 0 {
+				continue
+			}
+			bytes += stat.GetTotalMemorySize()
+			rows += stat.GetTotalRows()
+		}
+	}
+	return bytes, rows
+}

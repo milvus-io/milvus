@@ -9,6 +9,11 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/util/testutil"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 )
 
 // bucketTestPolicy never cuts on its own and never splits a sort input: these
@@ -185,4 +190,127 @@ func TestBucketCutAfterSpillDrainsBucketAndBalancesTable(t *testing.T) {
 	require.Zero(t, inputs[0].accounted, "a spilled piece contributes no accounted bytes to the write")
 	require.Equal(t, []SpillRange{spilled}, inputs[0].ranges())
 	requireZeroedPieceTail(t, b)
+}
+
+// TestBucketCutOnRowLimit pins the row limit of a fragment: a bucket is cut
+// before the chunk that would take it past maxRows rows, while its bytes are
+// far below the byte target, and a single chunk above the limit is kept whole.
+func TestBucketCutOnRowLimit(t *testing.T) {
+	policy := bucketTestPolicy()
+	policy.maxRows = 250
+	table := newBucketTable(policy, 1)
+	key := bucketKey{vchannelOrdinal: 0, partitionOrdinal: 0}
+	add := func(pkStart int64, rows int) []fragmentInput {
+		data, logical := spillTestBatch(pkStart, rows)
+		return table.add(key, data, logical+policy.overhead, logical)
+	}
+	sumRows := func(inputs []fragmentInput) int64 {
+		var rows int64
+		for _, in := range inputs {
+			rows += in.rows
+		}
+		return rows
+	}
+
+	require.Nil(t, add(0, 100))
+	require.Nil(t, add(100, 100))
+	// 200 + 100 would pass 250: the 200 rows are cut, the chunk starts the next fragment.
+	cut := add(200, 100)
+	require.Equal(t, int64(200), sumRows(cut))
+	require.Equal(t, int64(100), table.buckets[key].rows)
+
+	// 100 + 150 is exactly the limit: no cut.
+	require.Nil(t, add(300, 150))
+	require.Equal(t, int64(250), table.buckets[key].rows)
+
+	// A chunk above the limit cuts what was there and is not split itself.
+	cut = add(450, 400)
+	require.Equal(t, int64(250), sumRows(cut))
+	require.Equal(t, int64(400), table.buckets[key].rows)
+	cut = add(850, 1)
+	require.Equal(t, int64(400), sumRows(cut))
+
+	// Without a limit the rows never cut.
+	unlimited := newBucketTable(bucketTestPolicy(), 1)
+	for i := 0; i < 10; i++ {
+		data, logical := spillTestBatch(int64(i*100), 100)
+		require.Nil(t, unlimited.add(key, data, logical, logical))
+	}
+}
+
+// TestSplitChunkByRows pins that a routed chunk above the fragment row limit is
+// split into consecutive chunks of at most that many rows, keeping every row in
+// order, and that a chunk within the limit is passed through without a copy.
+func TestSplitChunkByRows(t *testing.T) {
+	schema := spillTestSchema()
+	data, _ := spillTestBatch(1000, 1050)
+
+	chunks, err := splitChunkByRows(schema, data, 0)
+	require.NoError(t, err)
+	require.Len(t, chunks, 1)
+	require.Same(t, data, chunks[0])
+
+	chunks, err = splitChunkByRows(schema, data, 1050)
+	require.NoError(t, err)
+	require.Len(t, chunks, 1)
+	require.Same(t, data, chunks[0])
+
+	chunks, err = splitChunkByRows(schema, data, 400)
+	require.NoError(t, err)
+	require.Len(t, chunks, 3)
+	next := int64(1000)
+	for i, want := range []int{400, 400, 250} {
+		require.Equal(t, want, chunks[i].GetRowNum())
+		require.Len(t, chunks[i].Data, len(data.Data))
+		for row := 0; row < want; row++ {
+			require.Equal(t, next, chunks[i].Data[100].GetRow(row))
+			require.Equal(t, "note", chunks[i].Data[101].GetRow(row))
+			require.Equal(t, next, chunks[i].Data[common.RowIDField].GetRow(row))
+			next++
+		}
+	}
+	require.Equal(t, int64(2050), next)
+}
+
+// TestSplitChunkByRowsFieldTypes pins that the split keeps the values of every
+// column type a fragment can carry, nullable ones included.
+func TestSplitChunkByRowsFieldTypes(t *testing.T) {
+	dim := []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "8"}}
+	maxLen := []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "64"}}
+	maxCap := []*commonpb.KeyValuePair{{Key: common.MaxCapacityKey, Value: "8"}}
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 101, Name: "b", DataType: schemapb.DataType_Bool},
+		{FieldID: 102, Name: "i8", DataType: schemapb.DataType_Int8},
+		{FieldID: 103, Name: "i16", DataType: schemapb.DataType_Int16},
+		{FieldID: 104, Name: "i32", DataType: schemapb.DataType_Int32, Nullable: true},
+		{FieldID: 105, Name: "f", DataType: schemapb.DataType_Float},
+		{FieldID: 106, Name: "d", DataType: schemapb.DataType_Double, Nullable: true},
+		{FieldID: 107, Name: "s", DataType: schemapb.DataType_VarChar, TypeParams: maxLen, Nullable: true},
+		{FieldID: 108, Name: "j", DataType: schemapb.DataType_JSON},
+		{FieldID: 109, Name: "arr", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int32, TypeParams: maxCap},
+		{FieldID: 110, Name: "fv", DataType: schemapb.DataType_FloatVector, TypeParams: dim},
+		{FieldID: 111, Name: "bv", DataType: schemapb.DataType_BinaryVector, TypeParams: dim},
+		{FieldID: 112, Name: "sv", DataType: schemapb.DataType_SparseFloatVector},
+	}}
+	const rows = 257
+	data, err := testutil.CreateInsertData(schema, rows)
+	require.NoError(t, err)
+	require.Equal(t, rows, data.GetRowNum())
+
+	chunks, err := splitChunkByRows(schema, data, 100)
+	require.NoError(t, err)
+	require.Len(t, chunks, 3)
+	row := 0
+	for _, chunk := range chunks {
+		require.LessOrEqual(t, chunk.GetRowNum(), 100)
+		require.Len(t, chunk.Data, len(data.Data))
+		for i := 0; i < chunk.GetRowNum(); i++ {
+			for fieldID, source := range data.Data {
+				require.Equal(t, source.GetRow(row), chunk.Data[fieldID].GetRow(i), "field %d row %d", fieldID, row)
+			}
+			row++
+		}
+	}
+	require.Equal(t, rows, row)
 }

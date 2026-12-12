@@ -33,7 +33,9 @@ import (
 // packed fragment input must stay within, and the per-fragment structural
 // overhead charged on top of decoded bytes.
 type fragmentPolicy struct {
-	target    int64
+	target int64
+	// maxRows is the row limit of one fragment, 0 for none.
+	maxRows   int64
 	sortInput int64
 	overhead  int64
 }
@@ -151,6 +153,7 @@ func getReshardPolicy(req *datapb.ReshardTaskRequest, plan *importv3pb.ReshardTa
 		slot: slot,
 		fragment: fragmentPolicy{
 			target:    fragmentTarget,
+			maxRows:   max(plan.GetFragmentMaxRows(), 0),
 			sortInput: memModel.SortInput(memoryBudget),
 			overhead:  fragmentOverhead,
 		},
