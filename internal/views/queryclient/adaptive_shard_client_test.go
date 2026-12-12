@@ -37,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/balancer/picker"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -1613,8 +1614,14 @@ func TestMirrorSearchKeepsFilterResultsWithWinner(t *testing.T) {
 	}).Build()
 	defer tune.UnPatch()
 	sourceANN := make(chan struct{})
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
 	service := &adaptiveTestService{search: func(ctx context.Context, _ qviews.WorkNode, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
 		version := req.Version.QueryVersion
+		if got := contextutil.QueryQueueDeadline(ctx); !got.Equal(deadline) {
+			t.Errorf("worker %d filter=%t queue deadline %v, want %v", version, req.ExecutionOptions.GetFilterOnly(), got, deadline)
+		}
 		if req.ExecutionOptions.GetFilterOnly() {
 			if version == 2 {
 				select {
@@ -1635,8 +1642,6 @@ func TestMirrorSearchKeepsFilterResultsWithWinner(t *testing.T) {
 	client := adaptiveTestClient(planner, service)
 	client.replicas.channels["channel"].snapshot.Replicas = []qviews.Replica{{ReplicaID: 1}}
 	collector := newLegacySearchCollector()
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-	defer cancel()
 	plan, err := client.Search(ctx, &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{}, Reducer: collector})
 	require.NoError(t, err)
 	require.EqualValues(t, 2, plan.Version.QueryVersion)

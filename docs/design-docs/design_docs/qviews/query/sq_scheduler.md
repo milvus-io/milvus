@@ -92,6 +92,16 @@ For each primary scan the dispatcher visits groups in bucket admission order, up
 - If the RPC has a deadline, multiply its remaining time by `min(maxQueueWaitRatio, 1)`.
 - If `maxQueueWait > 0`, also cap the wait at that duration.
 
+While two Views race, Proxy sends the mirror's remaining foreground time
+with each worker fanout, including filter and ANN calls. Local calls carry
+the deadline as a context value. Remote calls carry a relative timeout in
+`milvus-query-queue-timeout-ns` to avoid cross-node clock skew. `BeginSQ`
+records the earlier of that deadline and the RPC deadline before View waits.
+The scheduler applies the ratio at first submission. The hint affects only
+queue admission. It leaves cancellation, execution and NQ batching deadlines
+unchanged. After the source wins, subsequent background fanouts omit the hint
+and Proxy bounds warmup using the timeout supplied by SN.
+
 If neither limit applies, the request context governs cancellation. For example, with 800 ms remaining, a ratio of 0.25 and a cap of 1 s, the initial scan has a 200 ms queue budget. The first dispatch as a primary ends the budget for the whole handle. Remaining segments, subqueries and later stages may wait for slots under the RPC deadline and caller cancellation. A handle that participates only as an NQ-batched follower keeps its budget until all its initial segments have dispatched. If the budget expires with initial segments still queued, the handle fails with `TooManyRequests`. A shared scan continues for its surviving members.
 
 Caller cancellation, deadline expiry, budget exhaustion, worker shutdown and execution errors preserve their causes. Failure of a subquery or stage wakes waiters on the same handle. A canceled batch member can release its pending entries and finish its subscriptions while physical work continues for surviving members. A failure in the shared scan or split reaches every participating member. After the split, each member prepares and exports its slice under its own context. An export failure reaches only the owning handle. On shutdown the scheduler stops admission and cancels handles. Each RPC coordinator releases its own handle after its last use of stage outputs. Shutdown waits for coordinators and physical workers before tearing down native resources. QN keeps scheduling while Ready views migrate. If migration expires, QN cancels scheduler work before joining the remaining View references. On SN, WAL handoff wakes pending View and segment acquisition and preserves the retriable shutdown cause. View invalidation and Milvus errors use the existing RPC mappings. The client retries retriable View errors under its existing policy and discards partial results from the failed shard attempt when replanning. [Handle and future](../../../../../internal/views/sqscheduler/sq_handle.go) · [Subscriptions and error propagation](../../../../../internal/views/sqscheduler/stage.go) · [Client retries](query_client.md)

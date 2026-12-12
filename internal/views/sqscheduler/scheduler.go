@@ -161,15 +161,15 @@ func exhaustedBudget() error {
 	return merr.Wrap(merr.ErrServiceTooManyRequests, "QueryView segment queue wait budget exhausted")
 }
 
-func queueDeadline(ctx context.Context, now time.Time) time.Time {
+func queueDeadline(deadline, now time.Time) time.Time {
 	cfg := &paramtable.Get().QueryNodeCfg
 	ratio := cfg.MaxQueueWaitRatio.GetAsFloat()
 	if ratio <= 0 {
 		return time.Time{}
 	}
 	limit := cfg.MaxQueueWait.GetAsDurationByParse()
-	if deadline, ok := ctx.Deadline(); ok {
-		remaining := deadline.Sub(now)
+	if !deadline.IsZero() {
+		remaining := max(deadline.Sub(now), 0)
 		byDeadline := time.Duration(float64(remaining) * min(ratio, 1))
 		if limit <= 0 || byDeadline < limit {
 			return now.Add(byDeadline)

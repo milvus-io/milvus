@@ -89,7 +89,9 @@ mirror phase at the local Ready-to-Up transition. For `mirrorDuration`
 StreamingNode and Proxy must use the same protocol version during deployment.
 SN resolves MVCC and optimizes the request once. Both plans use that snapshot
 and independent copies of the optimized request. Each View supplies its own
-worker topology, execution summary, client hints and payload reuse flags. Failure to build the target plan leaves the source usable.
+worker topology, execution summary, client hints and payload reuse flags.
+A target-local planning failure leaves the source usable. Cancellation of
+the shared planning context aborts both plans.
 
 Batch Search and Query race both plans with separate response buffers and
 two-stage Search state. Only the first successful branch publishes and retains
@@ -100,11 +102,20 @@ Caller cancellation during the race cancels both. A failed branch waits for
 its sibling, and existing shard retry rules apply when both fail. Retry
 planning sets `bypass_handoff`. Proxy executes only primary for unknown mirror modes or known missing target workers.
 
+On dual failure the source error takes precedence, except when the source
+is overloaded and the target has a retryable non-overload error. Both
+branches contribute missing QN sessions to the exclusion set. A missing
+session blocks the advertised maximum until a directory or session change
+only if that View uses the missing worker. A transient failure on a disjoint
+target can retry on the normal timer even if the source lost a worker.
+
 Adaptive execution shares one speculative slot between a mirror and a
 cross-replica hedge. The first to claim it runs. A hedge can claim the slot
 while the initial planner is pending, in which case each replica runs its
-primary plan. Streaming Search, streaming Query and Statistics use only the
-primary plan.
+primary plan. Sending a hedge spends the one sequential overload failover.
+If both Views of one replica refuse admission, the client can still try one
+unvisited replica with handoff bypassed after both branches finish.
+Streaming Search, streaming Query and Statistics use only the primary plan.
 
 After mirroring, the linear shift moves single-plan traffic toward
 the target over `mirroringLinear.linearDuration`, starting at `mirroringLinear.linearInitialRatio`. A zero
