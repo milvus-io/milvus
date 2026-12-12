@@ -21,7 +21,6 @@ import (
 	"sync"
 
 	"github.com/tidwall/gjson"
-	"golang.org/x/sync/errgroup"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
@@ -270,45 +269,49 @@ func (s *Server) getDataNodeMetrics(ctx context.Context, req *milvuspb.GetMetric
 	return infos, nil
 }
 
-// getMetrics retrieves and aggregates the metrics of the datanode to a slice
+// getMetrics retrieves and aggregates the metrics of the datanode to a slice.
+// Failed nodes are logged and skipped so that one node failure does not
+// discard the metrics collected from healthy nodes.
 func getMetrics[T any](ctx context.Context, s *Server, req *milvuspb.GetMetricsRequest) ([]T, error) {
 	var metrics []T
 	var mu sync.Mutex
-	errorGroup, ctx := errgroup.WithContext(ctx)
+	var wg sync.WaitGroup
 
 	nodes := s.nodeManager.GetClientIDs()
 	for _, node := range nodes {
-		errorGroup.Go(func() error {
+		node := node
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
 			cli, err := s.nodeManager.GetClient(node)
 			if err != nil {
-				return err
+				mlog.Warn(ctx, "failed to get DataNode client", mlog.FieldNodeID(node))
+				return
 			}
 			resp, err := cli.GetMetrics(ctx, req)
 			if err != nil {
 				mlog.Warn(ctx, "failed to get metric from DataNode", mlog.FieldNodeID(node))
-				return err
+				return
 			}
 
 			if resp.Response == "" {
-				return nil
+				return
 			}
 
 			var infos []T
 			err = json.Unmarshal([]byte(resp.Response), &infos)
 			if err != nil {
 				mlog.Warn(ctx, "invalid metrics of data node was found", mlog.Err(err))
-				return err
+				return
 			}
 
 			mu.Lock()
 			metrics = append(metrics, infos...)
 			mu.Unlock()
-			return nil
-		})
+		}()
 	}
-
-	err := errorGroup.Wait()
-	return metrics, err
+	wg.Wait()
+	return metrics, nil
 }
 
 // GetDataCoordTopology returns DataCoord topology directly without JSON serialization
