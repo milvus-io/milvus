@@ -234,11 +234,13 @@ class ChunkedColumnGroup {
         return meta->FindSkipMetric(field_id.get(), chunk_id);
     }
 
-    const SkipMetricsList*
+    std::optional<const SkipMetricsList*>
     GetSkipMetricsList(FieldId field_id) const {
         auto slot = GetSlotIfReady();
         if (slot == nullptr) {
-            return nullptr;
+            // A view bound before Prepare() resolves statistics per cell once
+            // the lazy slot is ready.
+            return std::nullopt;
         }
         auto meta =
             static_cast<milvus::segcore::storagev2translator::GroupCTMeta*>(
@@ -375,9 +377,6 @@ class ProxyChunkColumn : public RawColumnBase {
 
     std::optional<const SkipMetricsList*>
     GetSkipMetricsList() const override {
-        // Lists are always supported here; a field the group holds no metrics
-        // for yields a null list, which the view treats as "never prune"
-        // without falling back to per-cell calls.
         return group_->GetSkipMetricsList(field_id_);
     }
 

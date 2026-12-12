@@ -219,6 +219,9 @@ class ManifestGroupTranslator
     }
 
  private:
+    void
+    InstallSkipMetrics(const std::vector<std::string>& projected_columns);
+
     using CellResult = std::pair<milvus::cachinglayer::cid_t,
                                  std::unique_ptr<milvus::GroupChunk>>;
 
