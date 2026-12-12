@@ -412,6 +412,54 @@ func (t *Search) materializeAndAssignResult(
 	return t.encodeAndAssignReducedResult(i, searchResultData, metricType, tr, relatedDataSize)
 }
 
+func (t *Search) executeFastReduce(req *segcore.SearchRequest, results []*segments.SearchResult, metricType string, tr *timerecord.TimeRecorder, relatedDataSize int64) error {
+	fastReduceTimer := taskFastReduce.Begin()
+	reduced, err := segcore.ReduceSearchResultsFast(t.ctx, req.Plan(), req.PlaceholderGroup(), results, t.originNqs, t.originTopks)
+	fastReduceTimer.End(err)
+	if err != nil {
+		return err
+	}
+	var q, row int64
+	for i, nq := range t.originNqs {
+		if err := t.ctx.Err(); err != nil {
+			return err
+		}
+		topks := reduced.Topks[q : q+nq : q+nq]
+		end := row
+		for _, k := range topks {
+			end += k
+		}
+		data := &schemapb.SearchResultData{
+			NumQueries:     nq,
+			TopK:           t.originTopks[i],
+			Topks:          topks,
+			Scores:         reduced.Scores[row:end:end],
+			Ids:            &schemapb.IDs{},
+			FieldsData:     []*schemapb.FieldData{},
+			AllSearchCount: reduced.AllSearchCount,
+		}
+		if reduced.IsStringPK {
+			data.Ids.IdField = &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: reduced.StrIDs[row:end:end]}}
+		} else {
+			data.Ids.IdField = &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: reduced.Int64IDs[row:end:end]}}
+		}
+		if reduced.ElementLevel && row < end {
+			data.ElementIndices = &schemapb.LongArray{Data: reduced.ElementIndices[row:end:end]}
+		}
+		if reduced.HasTargetEntries {
+			if err := lateMaterializeOutputFieldsOrdered(t.ctx, results, req.Plan(), reduced.SegIndices[row:end], reduced.SegOffsets[row:end], data); err != nil {
+				return err
+			}
+		}
+		if err := t.encodeAndAssignReducedResult(i, data, metricType, tr, relatedDataSize); err != nil {
+			return err
+		}
+		row = end
+		q += nq
+	}
+	return nil
+}
+
 func (t *Search) encodeAndAssignReducedResult(
 	i int,
 	searchResultData *schemapb.SearchResultData,
@@ -481,6 +529,13 @@ func lateMaterializeOutputFields(
 	}
 	reducesourceMappingStage.Observe(time.Since(mappingStart), stage.Success)
 
+	return lateMaterializeOutputFieldsOrdered(ctx, results, plan, segIndices, segOffsets, searchResultData)
+}
+
+func lateMaterializeOutputFieldsOrdered(ctx context.Context, results []*segments.SearchResult, plan *segcore.SearchPlan, segIndices []int32, segOffsets []int64, searchResultData *schemapb.SearchResultData) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	fillStart := time.Now()
 	protoBytes, err := segcore.FillOutputFieldsOrdered(ctx, results, plan, segIndices, segOffsets)
 	reducefillStage.Observe(time.Since(fillStart), stage.Outcome(err))

@@ -197,6 +197,23 @@ func (t *Search) Execute(manager *segments.Manager, selected []segments.Segment)
 	reduceTimer := taskReduceTotal.Begin()
 	reduceStageStart := time.Now()
 	defer func() { covered += time.Since(reduceStageStart); reduceTimer.End(retErr) }()
+	defer func() {
+		if retErr == nil {
+			t.attributeStorageCost(results, searchReq.FeatureBits())
+			prepared.attachReadUsage()
+
+			// Measure the full reduction, including materialization and encoding.
+			metrics.QueryNodeReduceLatency.WithLabelValues(
+				fmt.Sprint(t.serverID),
+				metrics.SearchLabel,
+				metrics.ReduceSegments,
+				metrics.BatchReduce).
+				Observe(float64(reduceTR.RecordSpan().Microseconds()) / 1000.0)
+		}
+	}()
+	if preparedChains.l0 == nil && preparedChains.l1 == nil && !searchReq.Plan().HasGroupBy() {
+		return t.executeFastReduce(searchReq, results, metricType, tr, relatedDataSize)
+	}
 	// Mutates results in place; must run before Arrow export.
 	exportPrepareTimer := taskPrepareExport.Begin()
 	allSearchCount, err := segcore.PrepareSearchResultsForExport(
@@ -317,18 +334,6 @@ func (t *Search) Execute(manager *segments.Manager, selected []segments.Segment)
 			}
 		}
 	}
-	t.attributeStorageCost(results, searchReq.FeatureBits())
-	prepared.attachReadUsage()
-
-	// Reduce metric covers the full Go-reduce pipeline (Arrow export +
-	// heap merge + Late Materialization + proto marshal), aligned with the
-	// legacy C++ reduce-and-fill boundary so A/B comparisons are meaningful.
-	metrics.QueryNodeReduceLatency.WithLabelValues(
-		fmt.Sprint(t.serverID),
-		metrics.SearchLabel,
-		metrics.ReduceSegments,
-		metrics.BatchReduce).
-		Observe(float64(reduceTR.RecordSpan().Microseconds()) / 1000.0)
 	return nil
 }
 
@@ -387,6 +392,7 @@ var (
 	taskSearchPrepare = stage.New("queryNode", "search_task", "prepare_request")
 	taskSegmentSearch = stage.New("queryNode", "search_task", "segment_search")
 	taskReduceTotal   = stage.New("queryNode", "search_task", "reduce_total")
+	taskFastReduce    = stage.New("queryNode", "search_task", "fast_reduce")
 	taskPrepareExport = stage.New("queryNode", "search_task", "prepare_export")
 	taskArrowExport   = stage.New("queryNode", "search_task", "arrow_export")
 	taskL0Rerank      = stage.New("queryNode", "search_task", "l0_rerank")
