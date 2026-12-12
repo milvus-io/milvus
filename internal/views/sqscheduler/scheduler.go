@@ -161,9 +161,13 @@ func (s *SQScheduler) expireQueueBudget(h *SQHandle, now time.Time) {
 		if deadline, ok := h.ctx.Deadline(); ok && !now.Before(deadline) {
 			err = context.DeadlineExceeded
 		} else {
-			err = exhaustedBudget()
-			h.budgetExhausted = true
-			s.metrics.Rejections.WithLabelValues(s.nodeLabel(), "queue_budget").Inc()
+			budgetErr := exhaustedBudget()
+			err = h.Fail(budgetErr)
+			// The caller can win cancellation with a different TooManyRequests error.
+			if err == budgetErr {
+				h.budgetExhausted = true
+				s.metrics.Rejections.WithLabelValues(s.nodeLabel(), "queue_budget").Inc()
+			}
 		}
 	}
 	for _, r := range h.initialReqs {
