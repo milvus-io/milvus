@@ -44,6 +44,7 @@ import (
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -927,21 +928,34 @@ func AssembleCopySegmentRequest(task CopySegmentTask, job CopySegmentJob) (*data
 	// assembly below stay ordered so parallel I/O cannot change the request.
 	// Copy keeps the physical column IDs. Even for restores into an existing
 	// collection, only forward totals whose logical field identity is proven.
+	var targetCollection *meta.CollectionInfo
+	if t.Meta != nil && t.Meta.MetaStore != nil {
+		targetCollection = t.Meta.GetCollection(job.GetCollectionId())
+	}
 	var identityFields map[int64]bool
-	if !isExternalCollection && t.Meta != nil && t.Meta.MetaStore != nil && slices.ContainsFunc(snapshotData.Segments, func(s *datapb.SegmentDescription) bool { return s.GetFieldLogicalSizes() != nil }) {
-		if targetCollection := t.Meta.GetCollection(job.GetCollectionId()); targetCollection != nil && !targetCollection.IsExternal() {
-			identityFields = copyFieldIdentity(sourceSchema, targetCollection.Schema)
-		}
+	if !isExternalCollection && targetCollection != nil && !targetCollection.IsExternal() &&
+		slices.ContainsFunc(snapshotData.Segments, func(s *datapb.SegmentDescription) bool { return s.GetFieldLogicalSizes() != nil }) {
+		identityFields = copyFieldIdentity(sourceSchema, targetCollection.Schema)
 	}
 	preparedSources := make([]*datapb.CopySegmentSource, len(idMappings))
 	manifestIndexesByMapping := make([][]packed.ManifestIndexInfo, len(idMappings))
 	manifestReadMappings := make([]int, 0, len(idMappings))
+	anyRecomputeStats := false
 	for i, mapping := range idMappings {
 		sourceSegID := mapping.GetSourceSegmentId()
 		sourceSegDesc, ok := sourceSegmentMap[sourceSegID]
 		if !ok {
 			return nil, merr.WrapErrServiceInternal(
 				fmt.Sprintf("source segment %d not found in snapshot %s", sourceSegID, job.GetSnapshotName()))
+		}
+		recomputeStats := !isExternalCollection &&
+			sourceSegDesc.GetStorageVersion() >= storage.StorageV3 &&
+			sourceSegDesc.GetManifestPath() != "" &&
+			(!snapshotstorage.HasNonEmptySegmentStats(sourceSegDesc.GetStats()) ||
+				(requiresRestoreInsertStats(sourceSegDesc.GetStorageVersion(), sourceSegDesc.GetSegmentLevel(), sourceSegDesc.GetNumOfRows()) &&
+					isIncompleteInsertStats(sourceSegDesc.GetStats(), sourceSchema)))
+		if recomputeStats {
+			anyRecomputeStats = true
 		}
 		source := &datapb.CopySegmentSource{
 			CollectionId:         snapshotData.SnapshotInfo.GetCollectionId(),
@@ -961,6 +975,7 @@ func AssembleCopySegmentRequest(task CopySegmentTask, job CopySegmentJob) (*data
 			NumOfRows:            sourceSegDesc.GetNumOfRows(),
 			ManifestHasIndex:     cloneOptionalBool(sourceSegDesc.ManifestHasIndex),
 			FieldLogicalSizes:    copySourceFieldSizes(sourceSegDesc, identityFields),
+			RecomputeStats:       recomputeStats,
 		}
 		preparedSources[i] = source
 
@@ -1098,7 +1113,7 @@ func AssembleCopySegmentRequest(task CopySegmentTask, job CopySegmentJob) (*data
 		targets = append(targets, target)
 	}
 
-	return &datapb.CopySegmentRequest{
+	req := &datapb.CopySegmentRequest{
 		TargetIndexes: targetIndexes,
 		ClusterID:     Params.CommonCfg.ClusterPrefix.GetValue(),
 		JobID:         task.GetJobId(),
@@ -1108,7 +1123,24 @@ func AssembleCopySegmentRequest(task CopySegmentTask, job CopySegmentJob) (*data
 		StorageConfig: storageConfig,
 		TaskSlot:      task.GetTaskSlot(),
 		ExternalSpec:  job.GetExternalSpec(),
-	}, nil
+	}
+	if anyRecomputeStats {
+		req.Schema = sourceSchema
+		if req.Schema == nil && targetCollection != nil {
+			req.Schema = targetCollection.Schema
+		}
+		var pluginProps []*commonpb.KeyValuePair
+		if targetCollection != nil && targetCollection.Schema != nil &&
+			hookutil.GetEzByCollProperties(targetCollection.Schema.GetProperties(), job.GetCollectionId()) != nil {
+			pluginProps = targetCollection.Schema.GetProperties()
+		} else if sourceSchema != nil {
+			pluginProps = sourceSchema.GetProperties()
+		}
+		if err := meta.WrapPluginContext(job.GetCollectionId(), pluginProps, req); err != nil {
+			return nil, err
+		}
+	}
+	return req, nil
 }
 
 func hasLegacyRowDomain(index *indexpb.IndexFilePathInfo) bool {
@@ -1443,7 +1475,7 @@ func copySegmentResultInstalled(segment *meta.SegmentInfo) bool {
 	return segment != nil && segment.GetState() == commonpb.SegmentState_Flushed
 }
 
-func sanitizeWorkerV3Stats(raw *datapb.Statistics) *datapb.Statistics {
+func sanitizeWorkerV3Stats(raw *datapb.Statistics, numOfRows int64) *datapb.Statistics {
 	stats := clonePortableStats(raw)
 	if stats == nil {
 		return nil
@@ -1469,6 +1501,32 @@ func sanitizeWorkerV3Stats(raw *datapb.Statistics) *datapb.Statistics {
 	stats.InsertBinlogSize = snapshotstorage.CapSegmentStatsSize(0, 0, stats.InsertBinlogSize)
 	stats.StatsBinlogSize = snapshotstorage.CapSegmentStatsSize(stats.InsertBinlogSize, 0, stats.StatsBinlogSize)
 	stats.DeltaBinlogSize = snapshotstorage.CapSegmentStatsSize(stats.InsertBinlogSize, stats.StatsBinlogSize, stats.DeltaBinlogSize)
+	for _, q := range stats.GetTimestampQuantiles() {
+		if q < 0 {
+			stats.TimestampQuantiles = nil
+			break
+		}
+	}
+	if len(stats.GetNullCounts()) > 0 {
+		for fID, count := range stats.NullCounts {
+			if count < 0 || (numOfRows >= 0 && count > numOfRows) {
+				delete(stats.NullCounts, fID)
+			}
+		}
+		if len(stats.NullCounts) == 0 {
+			stats.NullCounts = nil
+		}
+	}
+	if len(stats.GetValidElementCounts()) > 0 {
+		for fID, count := range stats.ValidElementCounts {
+			if count < 0 {
+				delete(stats.ValidElementCounts, fID)
+			}
+		}
+		if len(stats.ValidElementCounts) == 0 {
+			stats.ValidElementCounts = nil
+		}
+	}
 	if groups := stats.GetLoadResource().GetColumnGroups(); len(groups) > 0 {
 		for _, g := range groups {
 			if len(g.GetFieldIds()) == 0 || g.GetMemorySize() <= 0 {
@@ -1511,6 +1569,13 @@ func reconcileDeltaStats(dst, a, b *datapb.Statistics) {
 // applyInstalledV3Stats reconciles seg.Stats after UpdateBinlogsOperator runs
 // on a StorageV3 copy target. Caller hands ownership of preserved (already
 // cloned via clonePortableStats).
+//
+// Authority order:
+//  1. preserved (authoritative SegmentDescription.Stats from new snapshots)
+//  2. workerStats (exact Stats recomputed from the copied manifest data for
+//     legacy pre-Stats snapshots, or manifest copy sizes on fallback)
+//  3. existing seg.Stats + schema-estimate fallback (rolling upgrade with older
+//     DataNodes that do not populate CopySegmentResult.Stats)
 func applyInstalledV3Stats(
 	seg *meta.SegmentInfo,
 	preserved *datapb.Statistics,
@@ -1520,59 +1585,163 @@ func applyInstalledV3Stats(
 	if seg == nil || seg.GetStorageVersion() < storage.StorageV3 {
 		return false
 	}
-	workerStats := sanitizeWorkerV3Stats(result.GetStats())
-	derived, coverage := snapshotstorage.DeriveSegmentStatsFromBinlogs(
-		result.GetBinlogs(),
-		result.GetStatslogs(),
-		result.GetBm25Logs(),
-		result.GetDeltalogs(),
-		schema,
-		seg.GetNumOfRows(),
-	)
-	complete := coverage == snapshotstorage.InsertBinlogCoverageComplete &&
-		derived.GetInsertBinlogSize() > 0
-	rawInsertBytes := sumFieldBinlogMemorySize(result.GetBinlogs())
+	workerStats := sanitizeWorkerV3Stats(result.GetStats(), seg.GetNumOfRows())
 	requiresInsert := requiresRestoreInsertStats(seg.GetStorageVersion(), seg.GetLevel(), seg.GetNumOfRows())
 
-	if preserved == nil && workerStats == nil && complete {
-		return false
+	var pbDeltaStats *datapb.Statistics
+	if len(result.GetDeltalogs()) > 0 {
+		pbDeltaStats = storage.BuildStatsFromFieldBinlogs(nil, nil, nil, result.GetDeltalogs())
 	}
 
-	target := preserved
-	if target == nil {
-		target = &datapb.Statistics{}
-	}
-
-	// Reconcile InsertBinlogSize by authority:
-	// preserved snapshot Stats > complete PB binlogs > worker copied bytes > schema estimate.
-	if target.GetInsertBinlogSize() <= 0 {
-		if complete {
-			target.InsertBinlogSize = snapshotstorage.CapInsertBinlogSize(target, derived.GetInsertBinlogSize())
-		} else if workerStats.GetInsertBinlogSize() > 0 {
-			target.InsertBinlogSize = snapshotstorage.CapInsertBinlogSize(target, max(workerStats.GetInsertBinlogSize(), rawInsertBytes))
-		} else if requiresInsert {
-			target.InsertBinlogSize = snapshotstorage.CapInsertBinlogSize(target, max(rawInsertBytes, estimateRestoreInsertSize(schema, seg.GetNumOfRows())))
+	if preserved != nil {
+		target := preserved
+		if requiresInsert && isIncompleteInsertStats(target, schema) {
+			if workerStats.GetInsertBinlogSize() > 0 {
+				replaceInsertMetadata(target, workerStats)
+			} else {
+				target.InsertBinlogSize = snapshotstorage.CapInsertBinlogSize(target, max(target.GetInsertBinlogSize(), sumFieldBinlogMemorySize(result.GetBinlogs()), estimateRestoreInsertSize(schema, seg.GetNumOfRows())))
+			}
+		} else if target.GetInsertBinlogSize() <= 0 && workerStats.GetInsertBinlogSize() > 0 {
+			replaceInsertMetadata(target, workerStats)
 		}
-	}
-
-	if target.GetStatsBinlogSize() == 0 {
-		if maxStats := max(workerStats.GetStatsBinlogSize(), derived.GetStatsBinlogSize()); maxStats > 0 {
-			target.StatsBinlogSize = snapshotstorage.CapSegmentStatsSize(target.GetInsertBinlogSize(), target.GetDeltaBinlogSize(), maxStats)
+		if target.GetStatsBinlogSize() == 0 && workerStats.GetStatsBinlogSize() > 0 {
+			target.StatsBinlogSize = snapshotstorage.CapSegmentStatsSize(target.GetInsertBinlogSize(), target.GetDeltaBinlogSize(), workerStats.GetStatsBinlogSize())
 		}
+		fillMissingPBStatsBinlogSize(target, result)
+		if len(target.GetFormats()) == 0 && len(workerStats.GetFormats()) > 0 {
+			target.Formats = append([]string(nil), workerStats.GetFormats()...)
+		}
+		if !snapshotstorage.HasDeltaSegmentStats(target) {
+			if snapshotstorage.HasDeltaSegmentStats(workerStats) {
+				reconcileDeltaStats(target, workerStats, nil)
+				fillMissingDeltaTimestamps(target, pbDeltaStats)
+			} else {
+				reconcileDeltaStats(target, workerStats, pbDeltaStats)
+			}
+		}
+		seg.Stats = target
+		return true
 	}
 
-	if !snapshotstorage.HasDeltaSegmentStats(target) {
-		reconcileDeltaStats(target, workerStats, derived)
+	if workerStats != nil {
+		target := workerStats
+		if target.GetInsertBinlogSize() <= 0 && requiresInsert {
+			target.InsertBinlogSize = snapshotstorage.CapInsertBinlogSize(target, max(sumFieldBinlogMemorySize(result.GetBinlogs()), estimateRestoreInsertSize(schema, seg.GetNumOfRows())))
+		}
+		fillMissingPBStatsBinlogSize(target, result)
+		// Worker stats already deduplicate manifest deltas against disjoint PB
+		// compactTo deltalogs; avoid letting raw PB sums overwrite them.
+		if !snapshotstorage.HasDeltaSegmentStats(target) {
+			reconcileDeltaStats(target, nil, pbDeltaStats)
+		} else {
+			fillMissingDeltaTimestamps(target, pbDeltaStats)
+		}
+		seg.Stats = target
+		return true
 	}
 
-	// Merge derived first so complete PB binlogs supply uncompressed LoadResource
-	// and row-level fields, while workerStats supplies manifest-derived metadata
-	// (InsertBinlogCount, Formats, LoadResource) when PB binlogs are incomplete.
-	snapshotstorage.MergeMissingSegmentStats(target, derived)
-	snapshotstorage.MergeMissingSegmentStats(target, workerStats)
-
+	// Rolling-upgrade fallback: older DataNode did not report result.Stats.
+	// Retain row-level metadata only for FieldBinlogs that cover all segment rows
+	// (preventing partial post-restart binlogs from leaking incomplete counts),
+	// while using max(PB bytes, schema estimate) for InsertBinlogSize.
+	target := &datapb.Statistics{}
+	if fullBinlogs := fullRowFieldBinlogs(result.GetBinlogs(), seg.GetNumOfRows()); len(fullBinlogs) > 0 {
+		fullStats := storage.BuildStatsFromFieldBinlogs(fullBinlogs, nil, nil, nil)
+		target.InsertBinlogCount = fullStats.GetInsertBinlogCount()
+		target.Formats = fullStats.GetFormats()
+		target.TimestampFrom = fullStats.GetTimestampFrom()
+		target.TimestampTo = fullStats.GetTimestampTo()
+		target.TimestampQuantiles = fullStats.GetTimestampQuantiles()
+		target.NullCounts = fullStats.GetNullCounts()
+		target.ValidElementCounts = fullStats.GetValidElementCounts()
+	}
+	if requiresInsert {
+		target.InsertBinlogSize = snapshotstorage.CapInsertBinlogSize(target, max(sumFieldBinlogMemorySize(result.GetBinlogs()), estimateRestoreInsertSize(schema, seg.GetNumOfRows())))
+	}
+	fillMissingPBStatsBinlogSize(target, result)
+	if pbDeltaStats != nil {
+		reconcileDeltaStats(target, nil, pbDeltaStats)
+	}
 	seg.Stats = target
 	return true
+}
+
+func fillMissingDeltaTimestamps(dst, src *datapb.Statistics) {
+	if dst == nil || src == nil {
+		return
+	}
+	if dst.GetDeltaTimestampFrom() == 0 && dst.GetDeltaTimestampTo() == 0 {
+		dst.DeltaTimestampFrom = src.GetDeltaTimestampFrom()
+		dst.DeltaTimestampTo = src.GetDeltaTimestampTo()
+	}
+}
+
+func fillMissingPBStatsBinlogSize(dst *datapb.Statistics, result *datapb.CopySegmentResult) {
+	if dst == nil || dst.GetStatsBinlogSize() > 0 || result == nil {
+		return
+	}
+	if len(result.GetStatslogs()) == 0 && len(result.GetBm25Logs()) == 0 {
+		return
+	}
+	if pbStats := storage.BuildStatsFromFieldBinlogs(nil, result.GetStatslogs(), result.GetBm25Logs(), nil); pbStats.GetStatsBinlogSize() > 0 {
+		dst.StatsBinlogSize = snapshotstorage.CapSegmentStatsSize(dst.GetInsertBinlogSize(), dst.GetDeltaBinlogSize(), pbStats.GetStatsBinlogSize())
+	}
+}
+
+func fullRowFieldBinlogs(binlogs []*datapb.FieldBinlog, numOfRows int64) []*datapb.FieldBinlog {
+	if numOfRows <= 0 || len(binlogs) == 0 {
+		return nil
+	}
+	var full []*datapb.FieldBinlog
+	for _, fb := range binlogs {
+		var rows int64
+		for _, b := range fb.GetBinlogs() {
+			if n := b.GetEntriesNum(); n > 0 {
+				rows += n
+			}
+		}
+		if rows >= numOfRows {
+			full = append(full, fb)
+		}
+	}
+	return full
+}
+
+func replaceInsertMetadata(dst, src *datapb.Statistics) {
+	if dst == nil || src == nil {
+		return
+	}
+	dst.InsertBinlogSize = snapshotstorage.CapInsertBinlogSize(dst, src.GetInsertBinlogSize())
+	if src.GetInsertBinlogCount() > 0 {
+		dst.InsertBinlogCount = src.GetInsertBinlogCount()
+	}
+	if src.GetTimestampFrom() > 0 {
+		dst.TimestampFrom = src.GetTimestampFrom()
+	}
+	if src.GetTimestampTo() > 0 {
+		dst.TimestampTo = src.GetTimestampTo()
+	}
+	if len(src.GetTimestampQuantiles()) > 0 {
+		dst.TimestampQuantiles = append([]int64(nil), src.GetTimestampQuantiles()...)
+	}
+	if len(src.GetNullCounts()) > 0 {
+		dst.NullCounts = make(map[int64]int64, len(src.GetNullCounts()))
+		for fID, count := range src.GetNullCounts() {
+			dst.NullCounts[fID] = count
+		}
+	}
+	if len(src.GetValidElementCounts()) > 0 {
+		dst.ValidElementCounts = make(map[int64]int64, len(src.GetValidElementCounts()))
+		for fID, count := range src.GetValidElementCounts() {
+			dst.ValidElementCounts[fID] = count
+		}
+	}
+	if len(src.GetLoadResource().GetColumnGroups()) > 0 {
+		dst.LoadResource = proto.Clone(src.GetLoadResource()).(*datapb.LoadResourceStatistics)
+	}
+	if len(src.GetFormats()) > 0 {
+		dst.Formats = append([]string(nil), src.GetFormats()...)
+	}
 }
 
 func installCopySegmentResult(ctx context.Context, result *datapb.CopySegmentResult, task CopySegmentTask,

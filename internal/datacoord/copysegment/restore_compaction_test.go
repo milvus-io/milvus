@@ -691,6 +691,13 @@ func TestLegacyReferencedV3NullableVectorRestoreIndexEligibility(t *testing.T) {
 		ImportedRows: numRows,
 		Binlogs:      binlogs,
 		ManifestPath: packed.MarshalManifestPath("files/insert_log/200/20/6001", 2),
+		Stats: &datapb.Statistics{
+			InsertBinlogSize:  2_016_000,
+			InsertBinlogCount: 2,
+			TimestampFrom:     100,
+			TimestampTo:       200,
+			NullCounts:        map[int64]int64{100: 0, 101: 10},
+		},
 	}
 	require.NoError(t, installCopySegmentResult(ctx, result, task, copyMeta, mt, im, nil, false))
 

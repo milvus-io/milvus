@@ -317,6 +317,8 @@ func WrapPluginContext(collectionID int64, properties []*commonpb.KeyValuePair, 
 	}
 
 	switch msg := msg.(type) {
+	case *datapb.CopySegmentRequest:
+		msg.PluginContext = append(msg.PluginContext, pluginContext...)
 	case *datapb.CompactionPlan:
 		msg.PluginContext = append(msg.PluginContext, pluginContext...)
 	case *workerpb.CreateJobRequest:

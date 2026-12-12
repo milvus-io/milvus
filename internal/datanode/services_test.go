@@ -2082,6 +2082,34 @@ func (s *DataNodeServicesSuite) TestCreateTaskCopySegment() {
 	}
 }
 
+func (s *DataNodeServicesSuite) TestCreateTaskCopySegmentRegistrationFailure() {
+	t := s.T()
+	t.Cleanup(hookutil.SetTestCipher(nil))
+	hookutil.InitTestCipher()
+	defer mockey.Mock(hookutil.CreateLocalEZ).To(func(id int64, key string) error {
+		assert.Equal(t, int64(17), id)
+		assert.Equal(t, "dGVzdA==", key)
+		return merr.ErrServiceUnavailable
+	}).Build().UnPatch()
+
+	payload, err := proto.Marshal(&datapb.CopySegmentRequest{
+		TaskID:        503,
+		PluginContext: []*commonpb.KeyValuePair{{Key: hookutil.CipherConfigUnsafeEZK, Value: "17:dGVzdA=="}},
+	})
+	require.NoError(t, err)
+	for _, taskType := range []taskcommon.Type{taskcommon.CopySegment, taskcommon.ExternalCopySegment} {
+		s.Run(taskType, func() {
+			status, err := s.node.CreateTask(s.ctx, &workerpb.CreateTaskRequest{
+				Properties: map[string]string{taskcommon.TypeKey: taskType, taskcommon.TaskIDKey: "503"},
+				Payload:    payload,
+			})
+			s.NoError(err)
+			s.Equal(merr.Code(merr.ErrServiceUnavailable), status.GetCode())
+			s.Nil(s.node.importTaskMgr.Get(503))
+		})
+	}
+}
+
 func (s *DataNodeServicesSuite) TestQueryTaskCopySegment() {
 	// First create a copy segment task
 	copyReq := &datapb.CopySegmentRequest{

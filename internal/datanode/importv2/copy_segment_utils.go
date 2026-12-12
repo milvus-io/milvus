@@ -30,6 +30,7 @@ import (
 	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -38,6 +39,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	objectstore "github.com/milvus-io/milvus/pkg/v3/objectstorage/store"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	sharedsnapshot "github.com/milvus-io/milvus/pkg/v3/snapshotio"
 	snapshotformat "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
@@ -73,9 +75,11 @@ type SegmentFiles struct {
 }
 
 type segmentCopyPlan struct {
-	mappings    map[string]string
-	manifest    *snapshotformat.NativeManifestFiles
-	copiedSizes map[string]int64
+	mappings      map[string]string
+	manifest      *snapshotformat.NativeManifestFiles
+	copiedSizes   map[string]int64
+	schema        *schemapb.CollectionSchema
+	pluginContext *indexcgopb.StoragePluginContext
 }
 
 // copyObjectWithTimeout bounds one provider-managed copy operation. Retrying
@@ -359,15 +363,6 @@ func segmentCopyFiles(plan *segmentCopyPlan) ([]snapshotstorage.FileCopy, error)
 	})
 }
 
-// copySegmentFiles records confirmed writes before reporting cancellation. CopyFiles
-// drains every active callback before this cleanup list can be consumed.
-func copySegmentFiles(ctx context.Context, permits chan struct{}, items []snapshotstorage.FileCopy,
-	targetStore objectstore.ObjectStore, sourceBucket, targetBucket string, logFields []mlog.Field,
-) ([]string, error) {
-	paths, _, err := copySegmentFilesWithSizes(ctx, permits, items, targetStore, sourceBucket, targetBucket, logFields)
-	return paths, err
-}
-
 func copySegmentFilesWithSizes(ctx context.Context, permits chan struct{}, items []snapshotstorage.FileCopy,
 	targetStore objectstore.ObjectStore, sourceBucket, targetBucket string, logFields []mlog.Field,
 ) ([]string, map[string]int64, error) {
@@ -534,7 +529,11 @@ func completeSegmentCopy(ctx context.Context, targetStorageConfig *indexpb.Stora
 			result.FieldLogicalSizes = proto.Clone(sizes).(*datapb.FieldLogicalSizes)
 		}
 		if !source.GetIsExternalCollection() && plan.manifest != nil {
-			result.Stats = buildCopiedV3SegmentStats(plan.manifest, plan.copiedSizes)
+			stats, err := resolveCopiedV3SegmentStats(ctx, targetStorageConfig, source, target, targetManifestPath, plan)
+			if err != nil {
+				return nil, createdFiles, err
+			}
+			result.Stats = stats
 		}
 	} else if source.GetStorageVersion() == storage.StorageV2 && source.GetManifestPath() != "" {
 		targetManifestPath, ok := mappings[source.GetManifestPath()]
@@ -1549,8 +1548,11 @@ func sumCopiedFileSizes(paths []string, copiedSizes map[string]int64) (total int
 	return total, allMeasured
 }
 
-// buildCopiedV3SegmentStats constructs physical segment statistics from the
-// copied StorageV3 manifest and confirmed copied object sizes without extra I/O.
+// buildCopiedV3SegmentStats constructs zero-I/O manifest metadata (formats,
+// stats-blob size, delta counts) and compressed copied-object sizes. It acts as
+// a lightweight metadata supplement for new snapshots and a compressed-byte
+// fallback when full manifest scanning is unsupported, not authoritative
+// uncompressed insert sizes.
 func buildCopiedV3SegmentStats(manifest *snapshotformat.NativeManifestFiles, copiedSizes map[string]int64) *datapb.Statistics {
 	if manifest == nil {
 		return nil
@@ -1618,4 +1620,193 @@ func buildCopiedV3SegmentStats(manifest *snapshotformat.NativeManifestFiles, cop
 		return nil
 	}
 	return stats
+}
+
+func lookupMappedDeltaPath(src string, mappings map[string]string) (string, bool) {
+	if src == "" || len(mappings) == 0 {
+		return "", false
+	}
+	if dst, ok := mappings[src]; ok && dst != "" {
+		return dst, true
+	}
+	if normalized := snapshotstorage.NormalizeSnapshotObjectPath(src); normalized != "" {
+		if dst, ok := mappings[normalized]; ok && dst != "" {
+			return dst, true
+		}
+	}
+	return "", false
+}
+
+// foldDisjointPBDeltaStats adds delta stats for source PB DeltaBinlogs that are
+// distinct from plan.manifest.DeltaFiles (such as compactTo deltalogs attached
+// during snapshot creation), deduplicating by both source and mapped target path.
+func foldDisjointPBDeltaStats(stats *datapb.Statistics, source *datapb.CopySegmentSource, plan *segmentCopyPlan) {
+	if stats == nil || source == nil || plan == nil || plan.manifest == nil || len(source.GetDeltaBinlogs()) == 0 {
+		return
+	}
+	manifestSources := make(map[string]struct{}, len(plan.manifest.DeltaFiles)*2)
+	manifestTargets := make(map[string]struct{}, len(plan.manifest.DeltaFiles))
+	for _, srcDelta := range plan.manifest.DeltaFiles {
+		if srcDelta != "" {
+			manifestSources[srcDelta] = struct{}{}
+			if normalized := snapshotstorage.NormalizeSnapshotObjectPath(srcDelta); normalized != "" {
+				manifestSources[normalized] = struct{}{}
+			}
+		}
+		if dstDelta, ok := lookupMappedDeltaPath(srcDelta, plan.mappings); ok {
+			manifestTargets[dstDelta] = struct{}{}
+		}
+	}
+
+	var disjoint []*datapb.FieldBinlog
+	for _, fb := range source.GetDeltaBinlogs() {
+		var extra []*datapb.Binlog
+		for _, b := range fb.GetBinlogs() {
+			rawPath := b.GetLogPath()
+			if rawPath == "" {
+				continue
+			}
+			normPath := snapshotstorage.NormalizeSnapshotObjectPath(rawPath)
+			if _, dup := manifestSources[rawPath]; dup {
+				continue
+			}
+			if normPath != "" {
+				if _, dup := manifestSources[normPath]; dup {
+					continue
+				}
+			}
+			if dstDelta, ok := lookupMappedDeltaPath(rawPath, plan.mappings); ok {
+				if _, dup := manifestTargets[dstDelta]; dup {
+					continue
+				}
+				manifestTargets[dstDelta] = struct{}{}
+			} else {
+				manifestSources[rawPath] = struct{}{}
+				if normPath != "" {
+					manifestSources[normPath] = struct{}{}
+				}
+			}
+			extra = append(extra, b)
+		}
+		if len(extra) > 0 {
+			disjoint = append(disjoint, &datapb.FieldBinlog{
+				FieldID: fb.GetFieldID(),
+				Binlogs: extra,
+			})
+		}
+	}
+	if len(disjoint) == 0 {
+		return
+	}
+
+	inc := storage.BuildStatsFromFieldBinlogs(nil, nil, nil, disjoint)
+	if incRows := inc.GetDeleteNumRows(); incRows > 0 {
+		if incRows > math.MaxInt64-stats.DeleteNumRows {
+			stats.DeleteNumRows = math.MaxInt64
+		} else {
+			stats.DeleteNumRows += incRows
+		}
+	}
+	if incCount := inc.GetDeltaBinlogCount(); incCount > 0 {
+		if incCount > math.MaxInt64-stats.DeltaBinlogCount {
+			stats.DeltaBinlogCount = math.MaxInt64
+		} else {
+			stats.DeltaBinlogCount += incCount
+		}
+	}
+	if incBytes := inc.GetDeltaBinlogSize(); incBytes > 0 {
+		headroom := snapshotstorage.CapSegmentStatsSize(stats.GetInsertBinlogSize(), stats.GetStatsBinlogSize(), math.MaxInt64)
+		if stats.DeltaBinlogSize >= headroom || incBytes > headroom-stats.DeltaBinlogSize {
+			stats.DeltaBinlogSize = headroom
+		} else {
+			stats.DeltaBinlogSize += incBytes
+		}
+	}
+	if tsFrom := inc.GetDeltaTimestampFrom(); tsFrom != 0 && (stats.DeltaTimestampFrom == 0 || tsFrom < stats.DeltaTimestampFrom) {
+		stats.DeltaTimestampFrom = tsFrom
+	}
+	if tsTo := inc.GetDeltaTimestampTo(); tsTo > stats.DeltaTimestampTo {
+		stats.DeltaTimestampTo = tsTo
+	}
+}
+
+// resolveCopiedV3SegmentStats produces StorageV3 segment statistics after copy
+// completion. New snapshots already carry authoritative Stats so RecomputeStats
+// is false and this path performs zero data reads (building manifest + copied
+// object sizes only). Legacy pre-Stats snapshots set RecomputeStats=true and
+// scan the copied segment data once via storage.ComputeManifestSegmentStats.
+func resolveCopiedV3SegmentStats(
+	ctx context.Context,
+	targetStorageConfig *indexpb.StorageConfig,
+	source *datapb.CopySegmentSource,
+	target *datapb.CopySegmentTarget,
+	targetManifestPath string,
+	plan *segmentCopyPlan,
+) (*datapb.Statistics, error) {
+	if !source.GetRecomputeStats() || plan.schema == nil || targetManifestPath == "" {
+		stats := buildCopiedV3SegmentStats(plan.manifest, plan.copiedSizes)
+		foldDisjointPBDeltaStats(stats, source, plan)
+		return stats, nil
+	}
+
+	columnGroups := make([]storage.ManifestStatsColumnGroup, 0, len(plan.manifest.ColumnGroups))
+	for _, cg := range plan.manifest.ColumnGroups {
+		fallbackBytes, _ := sumCopiedFileSizes(cg.Files, plan.copiedSizes)
+		columnGroups = append(columnGroups, storage.ManifestStatsColumnGroup{
+			Format:        cg.Format,
+			FieldIDs:      slices.Clone(cg.FieldIDs),
+			FallbackBytes: fallbackBytes,
+		})
+	}
+
+	targetDeltaFiles := make([]string, 0, len(plan.manifest.DeltaFiles))
+	seenDelta := make(map[string]struct{}, len(plan.manifest.DeltaFiles))
+	for _, srcDelta := range plan.manifest.DeltaFiles {
+		dstDelta, ok := lookupMappedDeltaPath(srcDelta, plan.mappings)
+		if !ok {
+			continue
+		}
+		if _, dup := seenDelta[dstDelta]; dup {
+			continue
+		}
+		seenDelta[dstDelta] = struct{}{}
+		targetDeltaFiles = append(targetDeltaFiles, dstDelta)
+	}
+	fallbackDeltaBytes, _ := sumCopiedFileSizes(plan.manifest.DeltaFiles, plan.copiedSizes)
+
+	stats, err := storage.ComputeManifestSegmentStats(ctx, storage.ManifestStatsInput{
+		ManifestPath:       targetManifestPath,
+		Schema:             plan.schema,
+		PluginContext:      plan.pluginContext,
+		StorageConfig:      targetStorageConfig,
+		CollectionID:       target.GetCollectionId(),
+		ColumnGroups:       columnGroups,
+		DeltaFiles:         targetDeltaFiles,
+		StatsBlobSize:      plan.manifest.StatsBlobSize,
+		InsertFileCount:    int64(len(plan.manifest.ColumnFiles)),
+		DeltaFileCount:     int64(len(plan.manifest.DeltaFiles)),
+		FallbackDeltaRows:  plan.manifest.DeltaNumRows,
+		FallbackDeltaBytes: fallbackDeltaBytes,
+	})
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, err
+		}
+		if errors.Is(err, merr.ErrOperationNotSupported) || errors.Is(err, merr.ErrServiceUnimplemented) {
+			mlog.Warn(ctx, "manifest stats recomputation unsupported for segment, falling back to manifest copy sizes",
+				mlog.Int64("targetSegmentID", target.GetSegmentId()),
+				mlog.Err(err))
+			fallback := buildCopiedV3SegmentStats(plan.manifest, plan.copiedSizes)
+			foldDisjointPBDeltaStats(fallback, source, plan)
+			return fallback, nil
+		}
+		return nil, err
+	}
+	if !snapshotstorage.HasNonEmptySegmentStats(stats) {
+		fallback := buildCopiedV3SegmentStats(plan.manifest, plan.copiedSizes)
+		foldDisjointPBDeltaStats(fallback, source, plan)
+		return fallback, nil
+	}
+	foldDisjointPBDeltaStats(stats, source, plan)
+	return stats, nil
 }
