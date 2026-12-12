@@ -11076,7 +11076,3 @@ func NewMockProxy(t interface {
 
 	return mock
 }
-
-func (*MockProxy) Update(ctx context.Context, req *milvuspb.UpdateRequest) (*milvuspb.MutationResult, error) {
-	return milvuspb.UnimplementedMilvusServiceServer{}.Update(ctx, req)
-}

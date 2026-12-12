@@ -123,3 +123,25 @@ func TestEmptyTransactionAdvancesRecoveryWithoutVChannelDispatch(t *testing.T) {
 		require.EqualValues(t, 20, batch.CoveredThrough)
 	})
 }
+
+func TestMaterializedInputFailureStopsRecovery(t *testing.T) {
+	for _, phase := range []string{"derive", "deliver"} {
+		t.Run(phase, func(t *testing.T) {
+			prepare := mockey.Mock((*vchannel.PChannelRecoveryManager).PrepareMaterializedInputs)
+			if phase == "derive" {
+				defer prepare.Return(nil, nil, context.Canceled).Build().UnPatch()
+			} else {
+				defer prepare.Return(nil, func() error { return context.Canceled }, nil).Build().UnPatch()
+			}
+			r := &recoveryStorageImpl{vchannelManager: &vchannel.PChannelRecoveryManager{}}
+			owner := message.NewOwnedImmutableMessage(newAckTestTimeTickMessage(t, 20, 2), nil)
+			defer owner.Release()
+			h := owner.Clone()
+			defer h.Release()
+			err := r.observeModulesMessage(t.Context(), h)
+			require.ErrorIs(t, err, context.Canceled)
+			require.ErrorContains(t, err, phase)
+			require.True(t, h.IsPoisoned())
+		})
+	}
+}

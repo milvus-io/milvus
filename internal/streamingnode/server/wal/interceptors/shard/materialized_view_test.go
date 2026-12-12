@@ -6,20 +6,22 @@ import (
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/atomic"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/mocks/streamingnode/server/wal/interceptors/shard/mock_shards"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/redo"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/shards"
-	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/stats"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/materializedview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/recovery"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -27,49 +29,84 @@ import (
 )
 
 func TestMaterializedTargetAllocation(t *testing.T) {
-	manager := &mock_shards.MockShardManager{}
+	paramtable.Init()
+	gate := &paramtable.Get().FunctionCfg.EnableWriteBeforeMaterialization
+	previous := gate.SwapTempValue("false")
+	t.Cleanup(func() { gate.SwapTempValue(previous) })
+	const src = "p_1v0"
+	manager := &upsertSchemaManager{MockShardManager: &mock_shards.MockShardManager{}, schema: &schemapb.CollectionSchema{Version: 1, Fields: []*schemapb.FieldSchema{{FieldID: 100, DataType: schemapb.DataType_Int64, IsPrimaryKey: true}}}}
 	impl := &shardInterceptor{shardManager: manager}
-	source := shards.AssignSegmentRequest{CollectionID: 1, PartitionID: 10, TimeTick: 50, ModifiedMetrics: stats.ModifiedMetrics{Rows: 13, BinarySize: 100}}
-	target := materializedViewTarget{id: 2, partitions: map[int64]int64{10: 20}}
-	_, _, err := impl.assignTarget(materializedViewTarget{id: 3}, &source)
-	require.ErrorContains(t, err, "source partition 10")
-	var allocationErr, readyErr error
-	ready := make(chan struct{})
-	allocate := mockey.Mock((*mock_shards.MockShardManager).AssignSegment).To(func(req *shards.AssignSegmentRequest) (*shards.AssignSegmentResult, error) {
-		require.EqualValues(t, 2, req.CollectionID)
-		require.EqualValues(t, 20, req.PartitionID)
-		require.Equal(t, source.ModifiedMetrics, req.ModifiedMetrics)
-		require.Equal(t, source.TimeTick, req.TimeTick)
-		return &shards.AssignSegmentResult{SegmentID: 30}, allocationErr
+	impl.initOpTable()
+	schema := mockey.Mock((*mock_shards.MockShardManager).CheckIfCollectionSchemaVersionMatch).Return(int32(1), nil).Build()
+	defer schema.UnPatch()
+	calls := 0
+	var allocationErr error
+	allocate := mockey.Mock((*upsertSchemaManager).AssignSegments).To(func(requests []*shards.AssignSegmentRequest) ([]*shards.AssignSegmentResult, error) {
+		calls++
+		require.Len(t, requests, 3)
+		require.EqualValues(t, 1, requests[0].CollectionID)
+		require.EqualValues(t, 2, requests[0].PartitionID)
+		require.EqualValues(t, 1, requests[0].ModifiedMetrics.Rows)
+		require.Positive(t, requests[0].ModifiedMetrics.BinarySize)
+		var results []*shards.AssignSegmentResult
+		for i, req := range requests {
+			require.EqualValues(t, i+1, req.CollectionID)
+			require.EqualValues(t, (i+1)*2, req.PartitionID)
+			require.Equal(t, requests[0].ModifiedMetrics, req.ModifiedMetrics)
+			require.Equal(t, requests[0].TimeTick, req.TimeTick)
+			results = append(results, &shards.AssignSegmentResult{SegmentID: int64(30 + i), Acknowledge: atomic.NewInt32(1)})
+		}
+		return results, allocationErr
 	}).Build()
 	defer allocate.UnPatch()
-	wait := mockey.Mock((*mock_shards.MockShardManager).WaitUntilGrowingSegmentReady).To(func(key shards.PartitionUniqueKey) (<-chan struct{}, error) {
-		require.Equal(t, shards.PartitionUniqueKey{CollectionID: 2, PartitionID: 20}, key)
-		return ready, readyErr
-	}).Build()
+	ready := make(chan struct{})
+	wait := mockey.Mock((*mock_shards.MockShardManager).WaitUntilGrowingSegmentReady).Return((<-chan struct{})(ready), nil).Build()
 	defer wait.UnPatch()
-	result, assignment, err := impl.assignTarget(target, &source)
-	require.NoError(t, err)
-	require.Equal(t, result.SegmentID, assignment.SegmentAssignment.SegmentId)
-	require.EqualValues(t, 1, source.CollectionID)
-	require.EqualValues(t, 10, source.PartitionID)
-	for _, cause := range []error{shards.ErrFencedAssign, shards.ErrTimeTickTooOld, context.Canceled} {
-		allocationErr = cause
-		_, _, err = impl.assignTarget(target, &source)
-		if cause == context.Canceled {
-			require.ErrorIs(t, err, cause)
-		} else {
-			require.ErrorIs(t, err, redo.ErrRedo)
+	impl.sourceChannels.Store("p_2v0", src)
+	_, err := impl.DoAppend(t.Context(), upsertForTest("p_2v0"), nil)
+	require.ErrorContains(t, err, "direct writes")
+	impl.materializedViews.Store(src, []materializedViewTarget{{id: 2}})
+	_, err = impl.DoAppend(t.Context(), upsertForTest(src), nil)
+	require.ErrorContains(t, err, "source partition 2")
+	require.Zero(t, calls)
+	impl.materializedViews.Store(src, []materializedViewTarget{{id: 2, partitions: map[int64]int64{2: 4}}, {id: 3, partitions: map[int64]int64{2: 6}}})
+	rawUpsert := upsertForTest(src)
+	upsert := message.MustAsMutableUpsertMessageV2(rawUpsert)
+	header := upsert.Header()
+	insert := message.NewInsertMessageBuilderV2().WithVChannel(src).
+		WithHeader(&message.InsertMessageHeaderV2{CollectionId: 1, SchemaVersion: header.SchemaVersion, Partitions: header.Partitions}).
+		WithBody(&message.InsertMessageBody{Rows: upsert.MustBody().Rows}).MustBuildMutable().WithTimeTick(10)
+	legacy := message.NewInsertMessageBuilderV1().WithVChannel(src).
+		WithHeader(&message.InsertMessageHeader{CollectionId: 1, SchemaVersion: header.SchemaVersion, Partitions: header.Partitions}).
+		WithBody(&message.InsertRequest{NumRows: 1}).MustBuildMutable().WithTimeTick(10)
+	for _, msg := range []message.MutableMessage{legacy, insert, rawUpsert} {
+		allocationErr = shards.ErrWaitForNewSegment
+		_, err = impl.DoAppend(t.Context(), msg, nil)
+		var pending *interceptors.WaitForWALResource
+		require.ErrorAs(t, err, &pending)
+		require.Equal(t, (<-chan struct{})(ready), pending.Ready)
+		allocationErr = shards.ErrFencedAssign
+		_, err = impl.DoAppend(t.Context(), msg, nil)
+		require.ErrorIs(t, err, redo.ErrRedo)
+		allocationErr = nil
+		for range 2 {
+			_, err = impl.DoAppend(t.Context(), msg, func(_ context.Context, written message.MutableMessage) (message.MessageID, error) {
+				id := walimplstest.NewTestMessageID(10)
+				_, parts, ok := messageutil.AsInsertRowsReader(written.IntoImmutableMessage(id))
+				require.True(t, ok)
+				require.EqualValues(t, 30, parts[0].SegmentAssignment.SegmentId)
+				require.Len(t, parts[0].MaterializedViewAssignments, 2)
+				for i, target := range parts[0].MaterializedViewAssignments {
+					require.EqualValues(t, i+2, target.MaterializedViewId)
+					require.EqualValues(t, (i+2)*2, target.PartitionId)
+					require.EqualValues(t, 31+i, target.SegmentAssignment.SegmentId)
+				}
+				return id, nil
+			})
+			require.NoError(t, err)
 		}
 	}
-	allocationErr = shards.ErrWaitForNewSegment
-	_, _, err = impl.assignTarget(target, &source)
-	var pending *interceptors.WaitForWALResource
-	require.ErrorAs(t, err, &pending)
-	require.Equal(t, (<-chan struct{})(ready), pending.Ready)
-	readyErr = shards.ErrPartitionNotFound
-	_, _, err = impl.assignTarget(target, &source)
-	require.ErrorIs(t, err, readyErr)
+	require.Equal(t, 12, calls)
 }
 
 func TestMaterializedShardLifecycle(t *testing.T) {

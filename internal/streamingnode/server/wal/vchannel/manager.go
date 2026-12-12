@@ -220,7 +220,10 @@ func (m *PChannelRecoveryManager) dispatchMessage(ctx context.Context, retained 
 	if funcutil.IsControlChannel(msg.VChannel()) && !msg.IsPChannelLevel() {
 		return nil
 	}
-	m.observeBoundDDL(ctx, retained)
+	if err := m.observeBoundDDL(ctx, retained); err != nil {
+		retained.IntoPoisoned()
+		return err
+	}
 	if m.shouldBroadcast(msg) {
 		return m.observeBroadcastMessage(ctx, retained)
 	}

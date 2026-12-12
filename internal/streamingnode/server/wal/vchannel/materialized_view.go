@@ -6,7 +6,6 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/materializedview"
-	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/materializedviewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
@@ -14,7 +13,7 @@ import (
 )
 
 // Retain the physical source message until the last consumer of its target projection finishes.
-func (m *PChannelRecoveryManager) deliverTarget(ctx context.Context, module *VChannelRecoveryModule, src message.RetainedImmutableMessage, target message.ImmutableMessage) {
+func (m *PChannelRecoveryManager) deliverTarget(ctx context.Context, module *VChannelRecoveryModule, src message.RetainedImmutableMessage, target message.ImmutableMessage) error {
 	hold := src.Clone()
 	key := pendingTarget{source: src.Message().VChannel(), at: src.Message().TimeTick(), module: module}
 	m.bindingMu.Lock()
@@ -37,9 +36,13 @@ func (m *PChannelRecoveryManager) deliverTarget(ctx context.Context, module *VCh
 		}
 	})
 	handle := owner.Clone()
-	module.observeMessage(ctx, handle, src.Message())
+	_, err := module.observeMessage(ctx, handle, src.Message())
+	if err != nil {
+		handle.IntoPoisoned()
+	}
 	handle.Release()
 	owner.Release()
+	return err
 }
 
 type pendingTarget struct {
@@ -135,17 +138,17 @@ func (m *PChannelRecoveryManager) materializedInputs(src string) []boundInput {
 }
 
 // PrepareMaterializedInputs runs on the ordered PChannel scanner before Summary advances coverage.
-func (m *PChannelRecoveryManager) PrepareMaterializedInputs(ctx context.Context, src message.RetainedImmutableMessage) (map[string]*schemapb.IDs, func(), error) {
+func (m *PChannelRecoveryManager) PrepareMaterializedInputs(ctx context.Context, src message.RetainedImmutableMessage) (map[string]*schemapb.IDs, func() error, error) {
 	msg := src.Message()
 	var results map[string]*schemapb.IDs
-	var pending []func()
+	var pending []func() error
 	for _, b := range m.materializedInputs(msg.VChannel()) {
 		if msg.TimeTick() <= b.start {
 			continue
 		}
 		switch msg.MessageType() {
-		case message.MessageTypeInsert, message.MessageTypeDelete, message.MessageTypeTxn:
-			target, ids, err := b.input.Derive(msg)
+		case message.MessageTypeInsert, message.MessageTypeUpsert, message.MessageTypeDelete, message.MessageTypeTxn:
+			target, ids, err := b.input.Derive(ctx, msg)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -156,17 +159,26 @@ func (m *PChannelRecoveryManager) PrepareMaterializedInputs(ctx context.Context,
 				results[b.input.Channel] = ids
 			}
 			if target != nil {
-				pending = append(pending, func() { m.deliverTarget(ctx, b.module, src, target); m.markModuleUpdated(b.module) })
+				pending = append(pending, func() error {
+					if err := m.deliverTarget(ctx, b.module, src, target); err != nil {
+						return err
+					}
+					m.markModuleUpdated(b.module)
+					return nil
+				})
 			}
 		}
 	}
 	if len(pending) == 0 {
 		return results, nil, nil
 	}
-	return results, func() {
+	return results, func() error {
 		for _, f := range pending {
-			f()
+			if err := f(); err != nil {
+				return err
+			}
 		}
+		return nil
 	}, nil
 }
 
@@ -214,7 +226,9 @@ func (m *PChannelRecoveryManager) createMaterializedView(ctx context.Context, sr
 	if module == nil {
 		return merr.WrapErrServiceInternalMsg("cannot create materialized view shard %s", target.VChannel())
 	}
-	m.deliverTarget(ctx, module, src, target)
+	if err := m.deliverTarget(ctx, module, src, target); err != nil {
+		return err
+	}
 	module.mu.Lock()
 	view := module.vchannelView
 	view.mu.Lock()
@@ -228,19 +242,15 @@ func (m *PChannelRecoveryManager) createMaterializedView(ctx context.Context, sr
 	return nil
 }
 
-func (m *PChannelRecoveryManager) observeBoundDDL(ctx context.Context, src message.RetainedImmutableMessage) {
+func (m *PChannelRecoveryManager) observeBoundDDL(ctx context.Context, src message.RetainedImmutableMessage) error {
 	msg := src.Message()
 	if msg.MessageType() == message.MessageTypeCreateMaterializedView {
-		if err := m.createMaterializedView(ctx, src); err != nil {
-			src.IntoPoisoned()
-			mlog.Error(ctx, "cannot install materialized view WAL binding", mlog.Err(err))
-		}
-		return
+		return m.createMaterializedView(ctx, src)
 	}
 	switch msg.MessageType() {
 	case message.MessageTypeDropMaterializedView, message.MessageTypeDropCollection, message.MessageTypeCreatePartition, message.MessageTypeDropPartition:
 	default:
-		return
+		return nil
 	}
 	for _, b := range m.materializedInputs(msg.VChannel()) {
 		if msg.TimeTick() <= max(b.start, b.restoredDDLThrough) {
@@ -276,7 +286,9 @@ func (m *PChannelRecoveryManager) observeBoundDDL(ctx context.Context, src messa
 			}
 		}
 		if target != nil {
-			m.deliverTarget(ctx, b.module, src, target)
+			if err := m.deliverTarget(ctx, b.module, src, target); err != nil {
+				return err
+			}
 			if msg.MessageType() == message.MessageTypeCreatePartition || msg.MessageType() == message.MessageTypeDropPartition {
 				b.module.mu.Lock()
 				v := b.module.vchannelView
@@ -293,4 +305,5 @@ func (m *PChannelRecoveryManager) observeBoundDDL(ctx context.Context, src messa
 			m.markModuleUpdated(b.module)
 		}
 	}
+	return nil
 }

@@ -57,7 +57,7 @@ func (r *redoAppendInterceptor) DoAppend(ctx context.Context, msg message.Mutabl
 					return nil
 				case <-ctx.Done():
 					return ctx.Err()
-				case <-r.gracefulStop:
+				case <-r.writerDone:
 					return status.NewOnShutdownError("redo interceptor is on shutdown")
 				}
 			}); err != nil {

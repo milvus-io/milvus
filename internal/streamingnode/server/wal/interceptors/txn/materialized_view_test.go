@@ -14,7 +14,7 @@ func TestManualFlushWaitsForSourceTxnOutcome(t *testing.T) {
 		manager := &TxnManager{sessions: map[message.TxnID]*TxnSession{1: session}}
 		require.Nil(t, manager.PendingCompletion("source"), "a transaction without an insert owns no target segment")
 		require.NoError(t, session.AddNewMessage(t.Context(), 2))
-		session.AddNewMessageDoneAndKeepalive(2, message.MessageTypeInsert)
+		session.AddNewMessageDoneAndKeepalive(newTxnBodyMessage(2, message.MessageTypeUpsert, 1))
 		require.Nil(t, manager.PendingCompletion("other"))
 		done := manager.PendingCompletion("source")
 		require.NotNil(t, done)

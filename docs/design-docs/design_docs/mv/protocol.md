@@ -135,9 +135,9 @@ message MaterializedViewShard {
 }
 ```
 
-## DDL and insert records in the WAL
+## DDL and row writes in the WAL
 
-Create carries the complete target definition. Drop addresses the binding by source channel and target ID. CreatePartition records every new target partition ID. DropPartition uses the inherited mapping in effect at its position in the WAL. [WAL messages](../../../../pkg/proto/messages.proto)
+CreateMaterializedView (message type 53) carries the complete target definition. DropMaterializedView (message type 54) addresses the binding by source channel and target ID. CreatePartition records every new target partition ID. DropPartition uses the inherited mapping in effect at its position in the WAL. [WAL messages](../../../../pkg/proto/messages.proto)
 
 ```proto
 message CreateMaterializedViewMessageHeader {
@@ -172,7 +172,9 @@ message CreatePartitionMessageHeader {
 }
 ```
 
-Insert V1 shares a single InsertRequest body across consumers. The header records the destination segments before append. Each target counts matching rows when it consumes the batch.
+Legacy Insert V1 uses an InsertRequest body. [Insert V2 and Upsert V2](../wal/upsert_message.md) use InsertRows with separate primary keys and row IDs. All three headers use PartitionSegmentAssignment. StreamingNode assigns all source and target segments together before append. Each target reads the source rows, evaluates its predicate and accounts for the original input budget even when no rows match.
+
+Upsert delete effects have independent keys and partition scopes. The target translates each named partition through the inherited mapping and preserves all-partitions scope. Derived inserts and deletes share one commit position and one retained source handle. The consumer flattens explicit transactions into a single target transaction. These derived messages exist only in memory.
 
 ```proto
 message PartitionSegmentAssignment {
@@ -200,7 +202,7 @@ message VChannelMeta {
   string vchannel = 1; // Target VChannel name.
   uint64 checkpoint_time_tick = 4; // TimeTick through which the channel metadata has consumed WAL records.
   uint64 transform_materialized_time_tick = 5; // Delete TimeTick through which this channel has produced L0 output.
-  materialized_view.ShardState materialized_view = 8; // Bound execution state for an MV shard.
+  materialized_view.ShardState materialized_view = 9; // Bound execution state for an MV shard.
 }
 
 message ShardState {
