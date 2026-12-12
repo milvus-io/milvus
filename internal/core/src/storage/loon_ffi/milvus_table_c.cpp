@@ -27,6 +27,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "milvus-storage/common/config.h"
 #include "milvus-storage/ffi_c.h"
 #include "milvus-storage/ffi_internal/bridge.h"
 #include "milvus-storage/ffi_internal/ffi_error_code.h"
@@ -331,22 +332,101 @@ NormalizeExternalPathForStorage(const std::string& source_path,
     return MakeStorageUri(uri, true);
 }
 
+bool
+HasExternalSource(const char* external_source) {
+    return external_source != nullptr && external_source[0] != '\0';
+}
+
+// milvus-storage reads a path without a URI scheme through this cluster's own
+// storage (the fs.* properties), and a URI only through the extfs.*
+// filesystems; see FilesystemCache::resolve_config. A path named by an
+// external source must never take the first route, and must not turn into
+// such a path in a later reader:
+// - a string that StorageUri::Parse rejects cannot be opened as it is, but a
+//   manifest reader joins a path it does not see as a URI under the manifest
+//   base path, and the joined path has no scheme;
+// - a URI whose key starts with '/' (an empty segment after the bucket, or an
+//   encoded '/') becomes an absolute path without a scheme when a Go reader
+//   strips the extfs bucket from it.
+bool
+RoutesToClusterStorage(const std::string& path) {
+    auto parsed = milvus_storage::StorageUri::Parse(path);
+    if (!parsed.ok()) {
+        return true;
+    }
+    const auto& uri = parsed.ValueOrDie();
+    return uri.IsRelativeUri() || (!uri.key.empty() && uri.key.front() == '/');
+}
+
+bool
+IsLexicallyNormalPath(const std::string& path) {
+    return !path.empty() &&
+           std::filesystem::path(path).lexically_normal().generic_string() ==
+               path;
+}
+
+// Reports whether path names a file directly under <base>/_data/, where base
+// is the base path of a segment manifest in this cluster's storage. Milvus
+// writes the files there for that segment only: column groups of function
+// output fields, which a refresh of a milvus-table collection wrote before
+// such fields were rejected, and column groups that a backfill commits. Both
+// strings must already be in lexical normal form, so that the prefix
+// comparison sees the exact path that milvus-storage opens; a path whose
+// meaning depends on how a filesystem resolves empty, "." or ".." segments is
+// rejected rather than normalized.
+bool
+IsSegmentOwnDataFile(const std::string& path, const std::string& base) {
+    if (!RoutesToClusterStorage(path) || !RoutesToClusterStorage(base) ||
+        !IsLexicallyNormalPath(base) || !IsLexicallyNormalPath(path)) {
+        return false;
+    }
+    const std::string prefix = base + "/_data/";
+    if (path.compare(0, prefix.size(), prefix) != 0) {
+        return false;
+    }
+    const auto name = path.substr(prefix.size());
+    return !name.empty() && name.find('/') == std::string::npos &&
+           name != "." && name != "..";
+}
+
+// A milvus-table source is a Milvus snapshot, whose column groups Milvus wrote
+// in one of these formats. Readers of some formats, such as Iceberg, open
+// more files that a file's properties name, and choose a filesystem for each
+// of those paths again.
+bool
+IsMilvusTableSourceFormat(const std::string& format) {
+    return format == LOON_FORMAT_PARQUET || format == LOON_FORMAT_VORTEX;
+}
+
+void
+CheckMilvusTableSourceFormat(const std::string& format) {
+    if (!IsMilvusTableSourceFormat(format)) {
+        throw LoonFFIError(LOON_INVALID_ARGS,
+                           milvus::ErrorCode::InvalidParameter,
+                           "milvus-table source column group format must be " +
+                               std::string(LOON_FORMAT_PARQUET) + " or " +
+                               std::string(LOON_FORMAT_VORTEX) + ": " + format);
+    }
+}
+
+void
+CheckExternalSourcePath(const std::string& resolved_path,
+                        const std::string& source_path) {
+    if (RoutesToClusterStorage(resolved_path)) {
+        throw LoonFFIError(
+            LOON_INVALID_ARGS,
+            milvus::ErrorCode::InvalidParameter,
+            "milvus-table source path must be stored in the external "
+            "source storage: " +
+                source_path);
+    }
+}
+
 std::string
-MakeExternalUriForSourcePath(const std::string& source_path,
-                             const char* external_source,
-                             const LoonProperties* properties) {
-    if (source_path.empty()) {
-        return source_path;
-    }
-    auto path_uri = ParseStorageUri(source_path, false);
-    if (path_uri.IsAbsoluteUri()) {
-        return NormalizeExternalPathForStorage(source_path, properties);
-    }
-    if (std::filesystem::path(source_path).is_absolute()) {
-        return source_path;
-    }
-    if (external_source == nullptr || external_source[0] == '\0' ||
-        properties == nullptr) {
+ResolveRelativeSourcePath(const std::string& source_path,
+                          const char* external_source,
+                          const LoonProperties* properties) {
+    if (!HasExternalSource(external_source) || properties == nullptr) {
         throw std::runtime_error(
             "milvus-table relative source path requires external_source: " +
             source_path);
@@ -391,6 +471,50 @@ MakeExternalUriForSourcePath(const std::string& source_path,
 
     resolved.bucket_name = source.bucket_name;
     return MakeStorageUri(resolved, false);
+}
+
+// Resolves a path recorded by a milvus-table source to the path the target
+// manifest records. With an external source, the result is always a URI of
+// the external source storage.
+std::string
+MakeExternalUriForSourcePath(const std::string& source_path,
+                             const char* external_source,
+                             const LoonProperties* properties) {
+    if (source_path.empty()) {
+        return source_path;
+    }
+    std::string resolved;
+    auto path_uri = ParseStorageUri(source_path, false);
+    if (path_uri.IsAbsoluteUri()) {
+        resolved = NormalizeExternalPathForStorage(source_path, properties);
+    } else if (std::filesystem::path(source_path).is_absolute()) {
+        // Only a source without external storage, whose manifests are in this
+        // cluster's own storage, may name a local path.
+        resolved = source_path;
+    } else {
+        resolved =
+            ResolveRelativeSourcePath(source_path, external_source, properties);
+    }
+    if (HasExternalSource(external_source)) {
+        CheckExternalSourcePath(resolved, source_path);
+    }
+    return resolved;
+}
+
+// Resolves the path of a file that a reader opens. A zero-entry deltalog
+// marker may have no path, but a file must: milvus-storage would open an empty
+// path through this cluster's own storage.
+std::string
+MakeExternalUriForSourceFile(const std::string& source_path,
+                             const char* external_source,
+                             const LoonProperties* properties) {
+    if (source_path.empty()) {
+        throw LoonFFIError(LOON_INVALID_ARGS,
+                           milvus::ErrorCode::InvalidParameter,
+                           "milvus-table source file path is empty");
+    }
+    return MakeExternalUriForSourcePath(
+        source_path, external_source, properties);
 }
 
 uint32_t
@@ -510,6 +634,7 @@ BuildTargetColumnGroups(
         if (source_group.format == nullptr) {
             throw std::runtime_error("source column group has null format");
         }
+        CheckMilvusTableSourceFormat(source_group.format);
         target_group.format = source_group.format;
         if (source_group.files == nullptr && source_group.num_of_files > 0) {
             throw std::runtime_error(
@@ -522,7 +647,7 @@ BuildTargetColumnGroups(
                 throw std::runtime_error("source column group has null path");
             }
             FileData target_file;
-            target_file.path = MakeExternalUriForSourcePath(
+            target_file.path = MakeExternalUriForSourceFile(
                 source_file.path, external_source, properties);
             target_file.start_index = source_file.start_index;
             target_file.end_index = source_file.end_index;
@@ -618,10 +743,14 @@ MaterializeColumnGroups(const std::vector<ColumnGroupData>& groups) {
 
 ManifestGuard
 ReadManifestWithFFI(const std::string& manifest_path,
+                    const char* external_source,
                     const LoonProperties* properties) {
     json j = json::parse(manifest_path);
     auto base_path = j.at("base_path").get<std::string>();
     auto version = j.at("ver").get<int64_t>();
+    if (HasExternalSource(external_source)) {
+        CheckExternalSourcePath(base_path, base_path);
+    }
 
     TransactionGuard transaction;
     ThrowIfFFIError(loon_transaction_begin(base_path.c_str(),
@@ -748,7 +877,7 @@ CollectBloomFilterStats(
             if (source_stats.stat_files[i][j] == nullptr) {
                 throw std::runtime_error("manifest stat has null file path");
             }
-            auto normalized_path = MakeExternalUriForSourcePath(
+            auto normalized_path = MakeExternalUriForSourceFile(
                 source_stats.stat_files[i][j], external_source, properties);
             auto dedupe_key = key + "\n" + normalized_path;
             if (added_stat_paths.insert(dedupe_key).second) {
@@ -884,8 +1013,8 @@ loon_milvus_table_append_source_manifests(LoonTransactionHandle transaction,
             }
 
             std::string source_manifest_path(source_manifest_paths[i]);
-            auto source_manifest =
-                ReadManifestWithFFI(source_manifest_path, properties);
+            auto source_manifest = ReadManifestWithFFI(
+                source_manifest_path, external_source, properties);
             auto target_groups_data =
                 BuildTargetColumnGroups(source_manifest.manifest->column_groups,
                                         target_column_set,
@@ -946,6 +1075,92 @@ loon_milvus_table_append_source_manifests(LoonTransactionHandle transaction,
         RETURN_ERROR(e.loon_code(), e.what());
     } catch (const std::exception& e) {
         RETURN_EXCEPTION(e.what());
+    }
+
+    RETURN_UNREACHABLE();
+}
+
+// Reports whether milvus-storage would read path through this cluster's own
+// storage instead of an external filesystem. Go readers of a milvus-table
+// source use it to keep source paths on the external source storage.
+extern "C" int
+MilvusTablePathRoutesToClusterStorage(const char* path) {
+    try {
+        return path != nullptr && RoutesToClusterStorage(path) ? 1 : 0;
+    } catch (...) {
+        // Treat a path that cannot be checked as one to reject.
+        return 1;
+    }
+}
+
+// Reports whether path names a file directly under the _data/ directory of
+// the segment whose manifest base path is base; see IsSegmentOwnDataFile.
+// QueryNode uses it to load such column groups of a milvus-table target from
+// this cluster's storage.
+extern "C" int
+MilvusTablePathIsSegmentOwnDataFile(const char* path, const char* base) {
+    try {
+        return path != nullptr && base != nullptr &&
+                       IsSegmentOwnDataFile(path, base)
+                   ? 1
+                   : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+// Reports whether a milvus-table source may store column groups in format.
+// QueryNode uses it for targets imported before the import checked formats.
+extern "C" int
+MilvusTableSourceFormatSupported(const char* format) {
+    return format != nullptr && IsMilvusTableSourceFormat(format) ? 1 : 0;
+}
+
+// Resolves source column-group files as the target manifest records them, so
+// a Go reader of a milvus-table source reads the files the import references.
+// Release out_groups with loon_column_groups_destroy.
+extern "C" LoonFFIResult
+loon_milvus_table_resolve_source_column_groups(
+    const LoonColumnGroups* source_groups,
+    const char* external_source,
+    const LoonProperties* properties,
+    LoonColumnGroups** out_groups) {
+    if (source_groups == nullptr || out_groups == nullptr) {
+        RETURN_ERROR(LOON_INVALID_ARGS,
+                     "source_groups and out_groups must not be null");
+    }
+    *out_groups = nullptr;
+
+    try {
+        milvus_storage::api::ColumnGroups groups;
+        auto status =
+            milvus_storage::column_groups_import(source_groups, &groups);
+        if (!status.ok()) {
+            RETURN_ERROR(LOON_ARROW_ERROR,
+                         "import source column groups: " + status.ToString());
+        }
+        for (auto& group : groups) {
+            if (group == nullptr) {
+                continue;
+            }
+            CheckMilvusTableSourceFormat(group->format);
+            for (auto& file : group->files) {
+                file.path = MakeExternalUriForSourceFile(
+                    file.path, external_source, properties);
+            }
+        }
+        status = milvus_storage::column_groups_export(groups, out_groups);
+        if (!status.ok()) {
+            RETURN_ERROR(LOON_ARROW_ERROR,
+                         "export source column groups: " + status.ToString());
+        }
+        RETURN_SUCCESS();
+    } catch (const LoonFFIError& e) {
+        RETURN_ERROR(e.loon_code(), e.what());
+    } catch (const std::exception& e) {
+        RETURN_EXCEPTION(e.what());
+    } catch (...) {
+        RETURN_EXCEPTION("unknown exception");
     }
 
     RETURN_UNREACHABLE();
