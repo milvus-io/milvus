@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -129,5 +130,19 @@ func TestStartBroadcastWithResourceKeys(t *testing.T) {
 		assert.Error(t, err)
 		assert.True(t, errors.Is(err, ErrNotPrimary))
 		assert.Nil(t, api)
+	})
+}
+
+func TestAttachDataViewAnchor(t *testing.T) {
+	ResetBroadcaster()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	assert.ErrorIs(t, AttachDataViewAnchor(ctx, nil), context.Canceled)
+	mockey.PatchConvey("attachment propagates recovery failures", t, func() {
+		mockey.Mock((*mock_broadcaster.MockBroadcaster).AttachDataViewAnchor).Return(context.DeadlineExceeded).Build()
+		mockey.Mock((*mock_broadcaster.MockBroadcaster).Close).Return().Build()
+		defer ResetBroadcaster()
+		Register(&mock_broadcaster.MockBroadcaster{})
+		assert.ErrorIs(t, AttachDataViewAnchor(t.Context(), nil), context.DeadlineExceeded)
 	})
 }

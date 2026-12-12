@@ -84,3 +84,13 @@ func TestBroadcastAckModeUnknownIsUnsupported(t *testing.T) {
 	newBroadcastHeaderFromProto(&messagespb.BroadcastHeader{AckMode: 99})
 	t.Fatal("unknown mode was accepted")
 }
+
+func TestBroadcastDataViewAnchorRequiresBarrier(t *testing.T) {
+	build := func(opts ...OptBuildBroadcast) *BroadcastHeader {
+		return NewCreateSnapshotMessageBuilderV2().WithHeader(&CreateSnapshotMessageHeader{CollectionId: 7}).WithBody(&CreateSnapshotMessageBody{}).WithBroadcast([]string{"v1"}, opts...).MustBuildBroadcast().BroadcastHeader()
+	}
+	require.Panics(t, func() { OptBuildBroadcastDataViewAnchor(0) })
+	require.Panics(t, func() { build(OptBuildBroadcastDataViewAnchor(7)) })
+	require.EqualValues(t, 7, build(OptBuildBroadcastDataViewAnchor(7), OptBuildBroadcastAckBarrier()).DataViewCollectionID)
+	require.Zero(t, build(OptBuildBroadcastAckBarrier()).DataViewCollectionID)
+}
