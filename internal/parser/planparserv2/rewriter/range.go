@@ -499,7 +499,20 @@ func cmpGeneric(dt schemapb.DataType, a, b *planpb.GenericValue) int {
 			return 1
 		}
 		return 0
-	case schemapb.DataType_Float, schemapb.DataType_Double:
+	case schemapb.DataType_Float:
+		af, aOK := numericAsFloat32(a)
+		bf, bOK := numericAsFloat32(b)
+		if !aOK || !bOK {
+			return 0
+		}
+		if af < bf {
+			return -1
+		}
+		if af > bf {
+			return 1
+		}
+		return 0
+	case schemapb.DataType_Double:
 		switch a.GetVal().(type) {
 		case *planpb.GenericValue_Int64Val:
 			switch b.GetVal().(type) {
