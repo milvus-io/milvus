@@ -398,6 +398,11 @@ func ValidateExtfsComplete(externalSource string, extfs map[string]string) error
 	if err != nil {
 		return err
 	}
+	// External Tables read object storage. Native injection rejects the same
+	// values, so a persisted spec cannot select another filesystem either.
+	if storageType := extfs[ExtfsKeyStorageType]; storageType != "" && storageType != "remote" {
+		return merr.WrapErrParameterInvalidMsg("extfs.storage_type must be \"remote\", got %q", storageType)
+	}
 
 	// extfs.cloud_provider is required and must be from the allowed set, except
 	// when the source scheme or endpoint_url already selects S3-compatible
@@ -539,10 +544,10 @@ func ValidateExtfsComplete(externalSource string, extfs map[string]string) error
 		}
 	}
 	if modes == 0 {
-		return merr.WrapErrParameterInvalidMsg("extfs credential mode missing: set exactly one of {access_key_id+access_key_value}, role_arn, use_iam=true, gcp_target_service_account, Azure credential broker, or anonymous=true")
+		return merr.WrapErrParameterInvalidMsg("extfs credential mode missing: use access keys (access_key_id and access_key_value) or a credential broker")
 	}
 	if modes > 1 {
-		return merr.WrapErrParameterInvalidMsg("extfs credential modes are mutually exclusive: set exactly one of AK/SK, role_arn, use_iam=true, gcp_target_service_account, Azure credential broker, or anonymous=true")
+		return merr.WrapErrParameterInvalidMsg("extfs credential modes are mutually exclusive: set only one, such as access keys or a credential broker")
 	}
 
 	if hasGCPImpersonation {

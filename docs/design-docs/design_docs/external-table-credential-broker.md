@@ -56,7 +56,11 @@ seconds. Request timeout remains the storage default.
 Milvus Table snapshot metadata and its data files use the same Broker extfs
 configuration. `milvus-table` is accepted alongside file formats.
 
-Without a Broker endpoint, native authentication selection is unchanged.
+Without a Broker endpoint, `use_iam=true`, `role_arn` and
+`gcp_target_service_account` select the identity of the Milvus component that
+opens the files. Admission and native injection reject them unless
+`common.security.allowExternalTableServerIdentity` is true (default false,
+startup only).
 Other cloud providers cannot use the new endpoint in this release.
 
 ## Azure compatibility

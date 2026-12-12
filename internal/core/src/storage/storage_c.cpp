@@ -414,3 +414,9 @@ InitCredentialBrokerPolicy(const char* endpoints_json) {
         return milvus::FailureCStatus(&e);
     }
 }
+
+CStatus
+InitExternalServerIdentityPolicy(bool allowed) {
+    ::SetExternalServerIdentityAllowed(allowed);
+    return milvus::SuccessCStatus();
+}
