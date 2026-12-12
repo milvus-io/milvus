@@ -1,0 +1,43 @@
+{
+  "name": "milvus",
+  "version": "0.1.0",
+  "description": "Build, run, and contribute to the Milvus vector database using repo workflows, client SDKs, and MCP setup guidance.",
+  "author": {
+    "name": "Milvus",
+    "url": "https://milvus.io"
+  },
+  "homepage": "https://milvus.io",
+  "repository": "https://github.com/milvus-io/milvus",
+  "license": "Apache-2.0",
+  "keywords": [
+    "milvus",
+    "vector-database",
+    "search",
+    "rag",
+    "pymilvus",
+    "mcp"
+  ],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Milvus",
+    "shortDescription": "Vector database build, run, client, and MCP skills",
+    "longDescription": "Helps coding agents build Milvus from source, start standalone or cluster deployments, follow contributor workflows (AGENTS.md reading procedure, tests, error handling), operate collections through pymilvus or the Go client, and connect agents to a running instance through the separate mcp-server-milvus server.",
+    "developerName": "Milvus",
+    "category": "Developer Tools",
+    "capabilities": [
+      "Interactive",
+      "Read",
+      "Write"
+    ],
+    "websiteURL": "https://milvus.io",
+    "brandColor": "#00B3FF",
+    "logo": "./assets/logo.png",
+    "composerIcon": "./assets/logo.png",
+    "defaultPrompt": [
+      "How do I build and start Milvus standalone from this repo?",
+      "Follow the Milvus contributor workflow for a streaming-system change.",
+      "Create a collection and run a vector search with pymilvus.",
+      "Show me how to connect an MCP client to my local Milvus instance."
+    ]
+  }
+}
