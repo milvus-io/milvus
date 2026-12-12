@@ -16,7 +16,9 @@ import (
 //
 // PlanGalopLexer embeds *antlr.BaseLexer and implements antlr.Lexer, so it stands in for
 // ANTLR's lexer anywhere: under a token source that wraps an antlr.Lexer, in
-// an antlr.CommonTokenStream, with the same token factory and listeners. As in
+// an antlr.CommonTokenStream, with the same token factory and listeners. The
+// error listeners get the lexer itself as the recognizer, where ANTLR's give
+// its *antlr.BaseLexer, so that GetText answers as ANTLR's does. As in
 // ANTLR's lexer, the current line and column live in Interpreter, an
 // *antlr.LexerATNSimulator: set its Line and CharPositionInLine before the
 // first token to count from elsewhere. The simulator only counts; it holds no
@@ -32,20 +34,118 @@ type PlanGalopLexer struct {
 	// lastIndex and lastOff are a code-point index and its byte offset in data.
 	lastIndex, lastOff int
 	hitEOF             bool
-	// deferErr, when set, takes each token recognition error's report
-	// instead of the error listeners, to be run later (see galopDeferErrors).
-	deferErr func(report func())
+	// onRun, when set, holds token recognition errors back from the error
+	// listeners: they are kept in runs, and onRun is called as each run
+	// starts (see galopDeferErrors).
+	onRun func()
+	// runs are the held-back errors, and runOpen says the last run can
+	// still grow.
+	runs    []galopPlanGalopLexerErrorRun
+	runOpen bool
+	// text is what SetText set (see GetText).
+	text string
+	// mode is the lexer mode and modes the modes pushMode saved, as in
+	// BaseLexer, whose copies are unexported (see runModeOps).
+	mode  int
+	modes []int
 }
 
 var _ antlr.Lexer = (*PlanGalopLexer)(nil)
 
-// galopDeferErrors makes the lexer hand each token recognition error's report
-// to f instead of calling the error listeners (nil restores that). galop's
-// antlr flavor parser reads all the tokens before it parses, where ANTLR's
-// token stream lexes as its parser reads; it runs each report when ANTLR's
-// parse would have lexed that far, so the errors reach the listeners when,
-// and only if, ANTLR's reach them.
-func (l *PlanGalopLexer) galopDeferErrors(f func(report func())) { l.deferErr = f }
+// galopPlanGalopLexerErrorRun is a run of held-back token recognition errors: lexing from
+// from, in lexer mode mode, up to code-point index to meets only these errors
+// and skipped tokens that run no mode command. A run is all it keeps of its
+// errors, however many: galopReportErrors lexes it again to report them.
+// report, when set, reports the run's one error instead (see holdErrors).
+type galopPlanGalopLexerErrorRun struct {
+	from   galopPlanGalopLexerPos
+	to     int
+	mode   int
+	report func()
+}
+
+// galopDeferErrors makes the lexer hold token recognition errors back from
+// the error listeners, calling onRun as each run of them starts (nil reports
+// them again as they arise). galop's antlr flavor parser reads all the tokens
+// before it parses, where ANTLR's token stream lexes as its parser reads; it
+// notes the token each run comes before and has galopReportErrors report the
+// run when ANTLR's parse would have lexed that far, so the errors reach the
+// listeners when, and only if, ANTLR's reach them. Held back, the errors cost
+// one run each between two tokens, not memory per error.
+func (l *PlanGalopLexer) galopDeferErrors(onRun func()) {
+	if onRun != nil {
+		l.runs, l.runOpen = l.runs[:0], false
+	}
+	l.onRun = onRun
+}
+
+// galopReportErrors reports the errors of the i'th run galopDeferErrors
+// started to the error listeners, as ANTLR's lexer reported them, by lexing
+// the run again. The lexer's input position, line and column and token start
+// are where they were before.
+func (l *PlanGalopLexer) galopReportErrors(i int) {
+	run := l.runs[i]
+	input := l.GetInputStream()
+	index, last, lastOff := input.Index(), l.lastIndex, l.lastOff
+	line, column := l.position()
+	startIndex, startLine, startColumn := l.TokenStartCharIndex, l.TokenStartLine, l.TokenStartColumn
+	if run.report != nil {
+		run.report()
+	} else {
+		l.relex(run)
+	}
+	input.Seek(index)
+	l.lastIndex, l.lastOff = last, lastOff
+	if sim, ok := l.Interpreter.(*antlr.LexerATNSimulator); ok {
+		sim.Line, sim.CharPositionInLine = line, column
+	}
+	l.TokenStartCharIndex, l.TokenStartLine, l.TokenStartColumn = startIndex, startLine, startColumn
+}
+
+// relex lexes run again as NextToken lexed it, reporting its errors: it
+// holds only errors and skipped tokens, all in one mode.
+func (l *PlanGalopLexer) relex(run galopPlanGalopLexerErrorRun) {
+	data := l.data
+	var m galopPlanGalopLexerResult
+	for at := run.from; at.index < run.to; {
+		start := at
+		for more := true; more; {
+			galopPlanGalopLexerMatch(data, at, run.mode, &m)
+			if m.accepted {
+				at = m.end
+				more = int(m.ttype) == antlr.LexerMore
+				continue
+			}
+			l.report(start, m.stop)
+			at = m.stop
+			if at.off < len(data) {
+				at = at.advance(galopPlanGalopLexerAt(data, at.off))
+			}
+			more = false
+		}
+	}
+}
+
+// SetText sets the text of the token being lexed, as BaseLexer's.
+func (l *PlanGalopLexer) SetText(text string) {
+	l.text = text
+	l.BaseLexer.SetText(text)
+}
+
+// GetText is the text of the token being lexed, as ANTLR's lexer gives it:
+// what SetText set, or the input from the token's start up to the input's
+// position (in an error listener, up to where no token could match).
+// BaseLexer's reads ANTLR's simulator, which galop does not run.
+func (l *PlanGalopLexer) GetText() string {
+	if l.text != "" {
+		return l.text
+	}
+	input := l.GetInputStream()
+	if input == nil || l.TokenStartCharIndex < 0 {
+		return ""
+	}
+	return input.GetTextFromInterval(antlr.NewInterval(l.TokenStartCharIndex, input.Index()-1))
+}
 
 // NewPlanGalopLexer returns a lexer reading input.
 func NewPlanGalopLexer(input antlr.CharStream) *PlanGalopLexer {
@@ -61,9 +161,10 @@ func NewPlanGalopLexer(input antlr.CharStream) *PlanGalopLexer {
 }
 
 func (l *PlanGalopLexer) load(input antlr.CharStream) {
-	l.data = ""
+	l.data, l.text = "", ""
 	l.lastIndex, l.lastOff = 0, 0
 	l.hitEOF = false
+	l.mode, l.modes = antlr.LexerDefaultMode, l.modes[:0]
 	if input != nil && input.Size() > 0 {
 		l.data = input.GetText(0, input.Size()-1)
 	}
@@ -78,7 +179,8 @@ func (l *PlanGalopLexer) SetInputStream(input antlr.CharStream) {
 // Reset rewinds the lexer to the start of its input.
 func (l *PlanGalopLexer) Reset() {
 	l.BaseLexer.Reset()
-	l.hitEOF = false
+	l.hitEOF, l.text = false, ""
+	l.mode, l.modes = antlr.LexerDefaultMode, l.modes[:0]
 }
 
 // offset is the byte offset in data of code point index.
@@ -130,11 +232,14 @@ func (l *PlanGalopLexer) NextToken() antlr.Token {
 			return l.EmitEOF()
 		}
 		start := at
+		mode := l.mode
 		channel := antlr.TokenDefaultChannel
 		ttype := antlr.LexerMore
+		failed, modeOps := false, false
+		var stop galopPlanGalopLexerPos
 		var m galopPlanGalopLexerResult
 		for ttype == antlr.LexerMore {
-			galopPlanGalopLexerMatch(data, at, &m)
+			galopPlanGalopLexerMatch(data, at, l.mode, &m)
 			switch {
 			case m.accepted:
 				at = m.end
@@ -142,10 +247,15 @@ func (l *PlanGalopLexer) NextToken() antlr.Token {
 				if m.channel >= 0 {
 					channel = int(m.channel)
 				}
+				modeOps = modeOps || len(m.ops) > 0
+				l.runModeOps(m.ops)
 			case m.stop.off >= len(data) && m.stop.index == at.index:
 				ttype = antlr.TokenEOF
 			default:
-				l.recognitionError(start, m.stop)
+				if l.onRun == nil {
+					l.report(start, m.stop)
+				}
+				failed, stop = true, m.stop
 				at = m.stop
 				if at.off < len(data) {
 					at = at.advance(galopPlanGalopLexerAt(data, at.off))
@@ -155,6 +265,9 @@ func (l *PlanGalopLexer) NextToken() antlr.Token {
 			if at.off >= len(data) {
 				l.hitEOF = true
 			}
+		}
+		if l.onRun != nil {
+			l.holdErrors(start, stop, at, mode, ttype == antlr.LexerSkip, failed, modeOps)
 		}
 		if ttype != antlr.LexerSkip {
 			l.sync(at)
@@ -169,9 +282,56 @@ func (l *PlanGalopLexer) NextToken() antlr.Token {
 	}
 }
 
-// recognitionError reports that no token starts at start, having scanned to
-// stop, the way ANTLR's lexer reports it.
-func (l *PlanGalopLexer) recognitionError(start, stop galopPlanGalopLexerPos) {
+// runModeOps runs a token's mode commands, in order, as ANTLR's lexer runs
+// mode, pushMode and popMode. BaseLexer keeps its mode unexported, so the
+// lexer keeps its own copy and mirrors each change there; popMode with no
+// saved mode panics in BaseLexer.PopMode, as in ANTLR.
+func (l *PlanGalopLexer) runModeOps(ops []int32) {
+	for i := 0; i < len(ops); i += 2 {
+		switch m := int(ops[i+1]); ops[i] {
+		case 1:
+			l.mode = m
+			l.SetMode(m)
+		case 2:
+			l.modes = append(l.modes, l.mode)
+			l.mode = m
+			l.PushMode(m)
+		default:
+			l.PopMode()
+			l.mode = l.modes[len(l.modes)-1]
+			l.modes = l.modes[:len(l.modes)-1]
+		}
+	}
+}
+
+// holdErrors keeps the lexing of one token, from start to end in lexer mode
+// mode, in the held-back runs (see galopDeferErrors). An error (failed, the
+// scan stopping at stop) extends the open run or starts one, a skipped token
+// extends the open run, and anything else ends it. A token whose commands
+// change the mode (modeOps) ends the run too, as lexing the run again keeps
+// one mode; an error after such commands, in a chain of more commands, gets a
+// run of its own that holds its report.
+func (l *PlanGalopLexer) holdErrors(start, stop, end galopPlanGalopLexerPos, mode int, skipped, failed, modeOps bool) {
+	switch {
+	case failed && modeOps:
+		l.runs = append(l.runs, galopPlanGalopLexerErrorRun{from: start, to: end.index, report: func() { l.report(start, stop) }})
+		l.runOpen = false
+		l.onRun()
+	case !skipped || modeOps:
+		l.runOpen = false
+	case l.runOpen && l.runs[len(l.runs)-1].to == start.index:
+		l.runs[len(l.runs)-1].to = end.index
+	case failed:
+		l.runs = append(l.runs, galopPlanGalopLexerErrorRun{from: start, to: end.index, mode: mode})
+		l.runOpen = true
+		l.onRun()
+	}
+}
+
+// report reports that no token starts at start, having scanned to stop, the
+// way ANTLR's lexer reports it: while the error listeners run, the input
+// position, line and column are at stop and the token start at start.
+func (l *PlanGalopLexer) report(start, stop galopPlanGalopLexerPos) {
 	l.sync(stop)
 	l.TokenStartCharIndex = start.index
 	l.TokenStartLine = start.line
@@ -179,15 +339,7 @@ func (l *PlanGalopLexer) recognitionError(start, stop galopPlanGalopLexerPos) {
 	input := l.GetInputStream()
 	text := input.GetTextFromInterval(antlr.NewInterval(start.index, stop.index))
 	e := antlr.NewLexerNoViableAltException(l, input, start.index, nil)
-	line, column := start.line, start.column()
-	report := func() {
-		l.GetErrorListenerDispatch().SyntaxError(l.BaseLexer, nil, line, column, "token recognition error at: '"+text+"'", e)
-	}
-	if l.deferErr != nil {
-		l.deferErr(report)
-		return
-	}
-	report()
+	l.GetErrorListenerDispatch().SyntaxError(l, nil, start.line, start.column(), "token recognition error at: '"+text+"'", e)
 }
 
 // galopPlanGalopLexerPos is a position in the input: a code-point index and its byte offset,
@@ -223,6 +375,9 @@ type galopPlanGalopLexerResult struct {
 	accepted, invalid bool
 	ttype, channel    int32
 	end, stop         galopPlanGalopLexerPos
+	// ops are the mode operations of the accepted token's commands, as
+	// ModeOps lists them.
+	ops []int32
 }
 
 // galopPlanGalopLexerClass is the input class of code point c.
@@ -242,16 +397,17 @@ func galopPlanGalopLexerClass(c rune) int {
 	return int(galopPlanGalopLexerRangeClass[lo])
 }
 
-// galopPlanGalopLexerMatch runs the DFA from from and stores the outcome in r: ANTLR's
-// LexerATNSimulator.execATN. The scan keeps the longest match in locals and
-// writes r once: the result is too big to return by value on every token.
-func galopPlanGalopLexerMatch(data string, from galopPlanGalopLexerPos, r *galopPlanGalopLexerResult) {
-	accepted, ttype, channel, end := false, int32(0), int32(0), from
+// galopPlanGalopLexerMatch runs the DFA from from in lexer mode mode and stores the outcome
+// in r: ANTLR's LexerATNSimulator.execATN. The scan keeps the longest match in
+// locals and writes r once: the result is too big to return by value on every
+// token.
+func galopPlanGalopLexerMatch(data string, from galopPlanGalopLexerPos, mode int, r *galopPlanGalopLexerResult) {
+	s := int(galopPlanGalopLexerModeStart[mode])
+	accepted, ttype, channel, end, best := false, int32(0), int32(0), from, s
 	invalid := false
-	if t := galopPlanGalopLexerAccType[0]; t != 0 {
-		accepted, ttype, channel = true, int32(t), int32(galopPlanGalopLexerAccChannel[0])
+	if t := galopPlanGalopLexerAccType[s]; t != 0 {
+		accepted, ttype, channel = true, int32(t), int32(galopPlanGalopLexerAccChannel[s])
 	}
-	s := 0
 	index, off, line, colBase := from.index, from.off, from.line, from.colBase
 	for off < len(data) {
 		c, size := rune(data[off]), 1
@@ -267,7 +423,7 @@ func galopPlanGalopLexerMatch(data string, from galopPlanGalopLexerPos, r *galop
 		next := int(galopPlanGalopLexerEdges[s*galopPlanGalopLexerNumClasses+class])
 		if next < 0 {
 			if next == galopPlanGalopLexerDynamic {
-				*r = galopPlanGalopLexerMatchATN(data, from)
+				*r = galopPlanGalopLexerMatchATN(data, from, mode)
 				r.invalid = r.invalid || invalid
 				return
 			}
@@ -281,11 +437,12 @@ func galopPlanGalopLexerMatch(data string, from galopPlanGalopLexerPos, r *galop
 		off += size
 		s = next
 		if t := galopPlanGalopLexerAccType[s]; t != 0 {
-			accepted, ttype, channel = true, int32(t), int32(galopPlanGalopLexerAccChannel[s])
+			accepted, ttype, channel, best = true, int32(t), int32(galopPlanGalopLexerAccChannel[s]), s
 			end = galopPlanGalopLexerPos{index, off, line, colBase}
 		}
 	}
-	*r = galopPlanGalopLexerResult{accepted: accepted, ttype: ttype, channel: channel, end: end, stop: galopPlanGalopLexerPos{index, off, line, colBase}, invalid: invalid}
+	*r = galopPlanGalopLexerResult{accepted: accepted, ttype: ttype, channel: channel, end: end, stop: galopPlanGalopLexerPos{index, off, line, colBase}, invalid: invalid,
+		ops: galopPlanGalopLexerModeOps[galopPlanGalopLexerAccModes[best]]}
 }
 
 // galopPlanGalopLexerNumClasses is the number of input classes: code points every
@@ -4153,8 +4310,65 @@ var galopPlanGalopLexerAccChannel = []int8{
 	-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
 }
 
+// galopPlanGalopLexerModeStart is each lexer mode's start state.
+var galopPlanGalopLexerModeStart = []int32{
+	0,
+}
+
+// galopPlanGalopLexerAccModes indexes each accepting state's mode operations in ModeOps.
+var galopPlanGalopLexerAccModes = []uint8{
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+}
+
+// galopPlanGalopLexerModeOps are the mode operations a token's commands run, in order, as
+// (kind, mode) pairs: 1 mode(m), 2 pushMode(m), 3 popMode.
+var galopPlanGalopLexerModeOps = [][]int32{
+	{},
+}
+
 // galopPlanGalopLexerMatchATN is never called: this DFA has no dynamic edges.
-func galopPlanGalopLexerMatchATN(data string, from galopPlanGalopLexerPos) galopPlanGalopLexerResult {
+func galopPlanGalopLexerMatchATN(data string, from galopPlanGalopLexerPos, mode int) galopPlanGalopLexerResult {
 	panic("galop: dynamic DFA edge without an ATN")
 }
 
