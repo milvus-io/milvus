@@ -344,7 +344,8 @@ publication of a complete ANN-serving generation, and
 load. DataCoord allows both `TextIndexJob` and `JsonKeyIndexJob` during the unfrozen
 Build Phase (gated at Freeze so active/required stats jobs finish before source
 deletion) and skips all background stats tasks once Frozen unless a frozen
-refresh is waiting for artifacts and its target schema is visible, so
+refresh is in `Waiting` (resolving its job target source/spec per segment
+without mutating collection schema), so
 deleted source objects never trigger retry loops. Prepare indexes and the source
 map independently; unindexed raw external reads fail fast with `Unsupported`. [43], [44]
 
@@ -455,14 +456,17 @@ Phase 2 — Serving (no_raw_data_mode=true, no_raw_data_frozen=true; schema/inde
          and writing new flushed, invisible candidates (N) with the job ID.
          Unchanged segments (K) keep their IDs and indexes. Cold load, recovery,
          DataView and row statistics continue to select K + R.
-       * Waiting: publish the target source/spec so builders can read it. Check
-         ANN, TTL STL_SORT, every user index, text and JSON stats on K + N.
+       * Waiting: resolve target source/spec per candidate segment from the
+         active refresh job without mutating collection schema. Check ANN, TTL
+         STL_SORT, every user index, text and JSON stats on K + N.
        * Committing: persist the decision, expose N and retire R together in
-         SegmentMeta with a fresh GC grace period. Recompute DataView synchronously
-         and complete the WAL-fenced handoff before reporting Finished.
+         SegmentMeta with a fresh GC grace period, recompute DataView
+         synchronously, publish the target external_source/external_spec to
+         collection schema, and complete the WAL-fenced handoff before Finished.
        * Aborting: validation failure, terminal build failure or timeout before
-         commit drops N and clears R's ownership. The job remains active until
-         cleanup finishes. Failed leaves K + R serving with their original artifacts.
+         commit drops N and clears R's ownership without touching collection
+         schema. The job remains active until cleanup finishes. Failed leaves
+         K + R serving with their original artifacts and schema.
   -> All other mutating DDLs/control ops (CreateIndex, DropIndex, AlterIndex,
      AlterCollection*, RenameCollection, AddField, DropField, TruncateCollection,
      CreatePartition, DropPartition, BatchUpdateManifest) are rejected as read-only
@@ -475,22 +479,26 @@ The persisted `FrozenRefreshPhase` determines startup recovery. A partial
 prepare and a wait already project the complete baseline because each segment
 records its own role. Before DataView recovery, DataCoord finishes segment
 writes for an interrupted commit or abort. Commit retries forward through
-DataView and publication failures. A phase-less job already in the old
-direct-apply wait keeps its previous completion semantics across an upgrade.
+DataView, schema update, and publication failures. A phase-less job already in
+the old direct-apply wait keeps its previous completion semantics across an
+upgrade.
 
-Source/spec publication precedes segment commit so candidate builders can use
-the target location. During the wait, and potentially after an abort, the
-schema can therefore name a location different from the serving generation.
-Frozen reads use retained segment manifests and index artifacts. An aborted
-job has no outstanding schema publication; a subsequent refresh can explicitly
-specify the desired target source/spec.
+Index and stats builders resolve each candidate segment's target source/spec
+from `SegmentInfo.pending_frozen_refresh_job_id` while the job is in `Waiting`,
+so collection schema stays on the serving generation until `Committing`. An
+aborted frozen refresh therefore never mutates `DescribeCollection`'s
+`external_source` or `external_spec`, and a committed refresh publishes them
+before reporting `Finished`.
 
 DataCoord rebuilds the latest applied refresh per collection from persisted jobs,
-using the largest applied job ID. A finished job, a segments-applied marker, or a
-persisted index-wait start identifies an applied refresh. A failed legacy direct-apply wait
-still owes its schema update. Frozen jobs in Aborting are excluded. GC retains that job while publication is pending
-and retires superseded applied records before the newest one. Batch manifest
-updates check every segment against the locked collection before broadcasting.
+using the largest applied job ID. For candidate-staged frozen refreshes, only
+`Committing` and `Finished` jobs count as applied (excluding `Preparing`,
+`Waiting`, and `Aborting`); for legacy phase-less refreshes, a finished job, a
+segments-applied marker, or a persisted index-wait start identifies an applied
+refresh (so a failed legacy direct-apply wait still owes its schema update). GC
+retains that job while publication is pending and retires superseded applied
+records before the newest one. Batch manifest updates check every segment
+against the locked collection before broadcasting.
 
 Calling `LoadCollection` or `LoadPartitions` before freezing returns
 `ErrParameterInvalid` directing the user to set `external.no_raw_data_frozen=true`
@@ -555,7 +563,7 @@ external Parquet files:
 | **Collection / Partition Lifecycle Mutation** | `RenameCollection`, `TruncateCollection`, `CreatePartition`, `DropPartition` | RootCoord (`ValidateNoRawDataNotFrozen`) | Rejected with `ErrParameterInvalid` (`InputError`): `"frozen no-raw-data collection is read-only and does not support <op>"`. |
 | **External Manifest Patch** | `BatchUpdateManifest` | Proxy + DataCoord (`ValidateNoRawDataNotFrozen`) | Rejected with `ErrParameterInvalid` (`InputError`): `"frozen no-raw-data collection is read-only and does not support batch update manifest"`. No manifest update is started. |
 | **Index Mutation** | `CreateIndex`, `AlterIndex`, `DropIndex` | Proxy + DataCoord (`ValidateNoRawDataNotFrozen`) | Rejected with `ErrParameterInvalid` (`InputError`): `"frozen no-raw-data collection is read-only and does not support <create\|alter\|drop> index"`. Existing persisted indexes remain intact. |
-| **Background Inspectors & Workers** | `IndexInspector`, `StatsInspector`, `StatsTask` | DataCoord (`IsFrozenCollectionBuildAllowed`) | **No-op / retire when idle; active during the frozen refresh readiness wait**: until the job enters its readiness wait and its target schema is visible, `IndexInspector.CanCreateIndexForSegment` returns `false`, `StatsInspector` returns empty fields and skips `SubmitStatsTask`, and `StatsTask.shouldDropExternalStatsTask` retires pending/reloaded stats tasks without dispatching to workers. During that wait, builds are allowed for the visible schema and failed stats tasks are retained until the refresh settles so readiness validation fails fast. |
+| **Background Inspectors & Workers** | `IndexInspector`, `StatsInspector`, `StatsTask` | DataCoord (`IsFrozenCollectionBuildAllowed`) | **No-op / retire when idle; active during the frozen refresh readiness wait**: until the job enters its `Waiting` phase (or legacy pre-upgrade wait with visible target schema), `IndexInspector.CanCreateIndexForSegment` returns `false`, `StatsInspector` returns empty fields and skips `SubmitStatsTask`, and `StatsTask.shouldDropExternalStatsTask` retires pending/reloaded stats tasks without dispatching to workers. During `Waiting`, index and stats workers resolve the active refresh job's target `external_source`/`external_spec` per segment without mutating collection schema, and failed stats tasks are retained until the refresh settles so readiness validation fails fast. |
 
 **Operations explicitly allowed after Freeze:**
 

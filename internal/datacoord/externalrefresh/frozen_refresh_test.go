@@ -471,45 +471,149 @@ func TestFrozenRefreshWorkerCannotSetOwner(t *testing.T) {
 	require.EqualValues(t, 123, seg.GetPendingFrozenRefreshJobId())
 }
 
-func TestFrozenRefreshAbortedJobSupersedesOlderSchemaPublishAcrossRestart(t *testing.T) {
-	f := newFrozenFixture(t, []int64{1}, []int64{3}, true)
-	older := &datapb.ExternalCollectionRefreshJob{
-		JobId:          frozenTestJob - 1,
-		CollectionId:   1,
-		ExternalSource: "v1",
-		State:          indexpb.JobState_JobStateFinished,
-		StartTime:      1,
-		EndTime:        2,
-		Progress:       100,
-	}
-	require.NoError(t, f.checker.refreshMeta.AddJob(older))
-	f.tick()
-	require.Equal(t, phaseWaiting, f.job().GetFrozenRefreshPhase())
-	f.ready = merr.WrapErrIndexBuildFailedMsg("build failed")
-	f.tick()
-	require.Equal(t, indexpb.JobState_JobStateFailed, f.job().GetState())
-	require.Equal(t, phaseAborting, f.job().GetFrozenRefreshPhase())
+func TestFrozenRefreshDefersSchemaPublishUntilCommit(t *testing.T) {
+	t.Run("abort leaves schema on v1 across restart", func(t *testing.T) {
+		f := newFrozenFixture(t, []int64{1}, []int64{3}, true)
+		f.checker.mt.GetCollection(1).Schema.ExternalSource = "s3://bucket/v1"
+		older := &datapb.ExternalCollectionRefreshJob{
+			JobId:          frozenTestJob - 1,
+			CollectionId:   1,
+			ExternalSource: "s3://bucket/v1",
+			ExternalSpec:   `{"format":"parquet"}`,
+			State:          indexpb.JobState_JobStateFinished,
+			StartTime:      1,
+			EndTime:        2,
+			Progress:       100,
+		}
+		require.NoError(t, f.checker.refreshMeta.AddJob(older))
 
-	// Simulate restart: schema already moved to v2 during Waiting, dedup map is empty.
-	f.recover(t)
-	republished := false
-	mgr := &Manager{
-		mt:               f.checker.mt,
-		refreshMeta:      f.checker.refreshMeta,
-		notifiedJobs:     make(map[int64]bool),
-		cleanedJobs:      make(map[int64]struct{}),
-		collectionGetter: func(context.Context, int64) (*meta.CollectionInfo, error) { return f.checker.mt.GetCollection(1), nil },
-		schemaUpdater: func(context.Context, int64, string, string) error {
-			republished = true
-			return nil
-		},
-	}
-	mgr.handleJobFinished(t.Context(), older)
-	require.False(t, republished, "older finished job must not overwrite schema after newer waiting job aborted")
-	_, pending := mgr.HasPendingSchemaPublish(1, "v1", "")
-	require.False(t, pending)
-	require.False(t, mgr.canGCJob(f.job()), "aborted post-waiting watermark must outlive older applied job")
-	require.True(t, mgr.canGCJob(older))
+		var publishedSources []string
+		mgr := &Manager{
+			mt:               f.checker.mt,
+			refreshMeta:      f.checker.refreshMeta,
+			notifiedJobs:     make(map[int64]bool),
+			cleanedJobs:      make(map[int64]struct{}),
+			collectionGetter: func(context.Context, int64) (*meta.CollectionInfo, error) { return f.checker.mt.GetCollection(1), nil },
+			schemaUpdater: func(_ context.Context, _ int64, src, _ string) error {
+				publishedSources = append(publishedSources, src)
+				f.checker.mt.GetCollection(1).Schema.ExternalSource = src
+				return nil
+			},
+		}
+		f.checker.onJobFinished = mgr.handleJobFinished
+		f.checker.publishSchema = mgr.publishExternalSchema
+
+		f.tick()
+		require.Equal(t, phaseWaiting, f.job().GetFrozenRefreshPhase())
+		f.checker.ensureJobFinishedNotified(f.job())
+		require.Empty(t, publishedSources, "Preparing/Waiting must not mutate collection schema")
+		require.Equal(t, "s3://bucket/v1", f.checker.mt.GetCollection(1).Schema.GetExternalSource())
+
+		f.ready = merr.WrapErrIndexBuildFailedMsg("build failed")
+		f.tick()
+		require.Equal(t, indexpb.JobState_JobStateFailed, f.job().GetState())
+		require.Equal(t, phaseAborting, f.job().GetFrozenRefreshPhase())
+		f.checker.ensureJobFinishedNotified(f.job())
+		require.Empty(t, publishedSources, "aborted refresh must not mutate collection schema")
+		require.Equal(t, "s3://bucket/v1", f.checker.mt.GetCollection(1).Schema.GetExternalSource())
+
+		// Restart: schema stays v1, older job is a no-op, and aborted job can GC normally.
+		f.recover(t)
+		mgr.refreshMeta = f.checker.refreshMeta
+		mgr.notifiedJobs = make(map[int64]bool)
+		mgr.cleanedJobs = make(map[int64]struct{})
+		mgr.handleJobFinished(t.Context(), older)
+		require.Empty(t, publishedSources)
+		_, pending := mgr.HasPendingSchemaPublish(1, "s3://bucket/v1", `{"format":"parquet"}`)
+		require.False(t, pending)
+		require.True(t, mgr.canGCJob(f.job()))
+	})
+
+	t.Run("commit publishes v2 schema before Finished and retries transient error", func(t *testing.T) {
+		f := newFrozenFixture(t, []int64{1}, []int64{3}, true)
+		f.checker.mt.GetCollection(1).Schema.ExternalSource = "s3://bucket/v1"
+		failOnce := true
+		var publishedSources []string
+		mgr := &Manager{
+			mt:               f.checker.mt,
+			refreshMeta:      f.checker.refreshMeta,
+			notifiedJobs:     make(map[int64]bool),
+			cleanedJobs:      make(map[int64]struct{}),
+			collectionGetter: func(context.Context, int64) (*meta.CollectionInfo, error) { return f.checker.mt.GetCollection(1), nil },
+			schemaUpdater: func(_ context.Context, _ int64, src, _ string) error {
+				if failOnce {
+					failOnce = false
+					return merr.WrapErrServiceUnavailable("wal unavailable")
+				}
+				publishedSources = append(publishedSources, src)
+				f.checker.mt.GetCollection(1).Schema.ExternalSource = src
+				return nil
+			},
+		}
+		f.checker.onJobFinished = mgr.handleJobFinished
+		f.checker.publishSchema = mgr.publishExternalSchema
+
+		f.tick()
+		require.Equal(t, phaseWaiting, f.job().GetFrozenRefreshPhase())
+		require.Equal(t, "s3://bucket/v1", f.checker.mt.GetCollection(1).Schema.GetExternalSource())
+
+		f.ready = nil
+		f.tick()
+		// Transient schema update failure holds the job in Committing (forward-only).
+		require.Equal(t, phaseCommitting, f.job().GetFrozenRefreshPhase())
+		require.Equal(t, indexpb.JobState_JobStateInProgress, f.job().GetState())
+		require.Empty(t, publishedSources)
+
+		f.tick()
+		require.Equal(t, indexpb.JobState_JobStateFinished, f.job().GetState())
+		require.Equal(t, []string{"s3://bucket/v2"}, publishedSources)
+		require.Equal(t, "s3://bucket/v2", f.checker.mt.GetCollection(1).Schema.GetExternalSource())
+	})
+
+	t.Run("processJob does not publish schema if Committing segment write fails", func(t *testing.T) {
+		f := newFrozenFixture(t, []int64{1}, []int64{3}, true)
+		f.checker.mt.GetCollection(1).Schema.ExternalSource = "s3://bucket/v1"
+		_, err := f.checker.refreshMeta.mutateJob(frozenTestJob, "setFreshStartTime", func(job *datapb.ExternalCollectionRefreshJob) (bool, error) {
+			job.StartTime = time.Now().UnixMilli()
+			return false, nil
+		})
+		require.NoError(t, err)
+		var publishedSources []string
+		mgr := &Manager{
+			mt:               f.checker.mt,
+			refreshMeta:      f.checker.refreshMeta,
+			notifiedJobs:     make(map[int64]bool),
+			cleanedJobs:      make(map[int64]struct{}),
+			collectionGetter: func(context.Context, int64) (*meta.CollectionInfo, error) { return f.checker.mt.GetCollection(1), nil },
+			schemaUpdater: func(_ context.Context, _ int64, src, _ string) error {
+				publishedSources = append(publishedSources, src)
+				f.checker.mt.GetCollection(1).Schema.ExternalSource = src
+				return nil
+			},
+		}
+		f.checker.onJobFinished = mgr.handleJobFinished
+		f.checker.publishSchema = mgr.publishExternalSchema
+
+		f.checker.processJob(f.job())
+		require.Equal(t, phaseWaiting, f.job().GetFrozenRefreshPhase())
+
+		// Fail segment flip during Committing; processJob's ensureJobFinishedNotified must NOT publish v2 yet.
+		f.ready = nil
+		f.catalog.failAfterIDs = map[int64]bool{}
+		f.checker.processJob(f.job())
+		f.catalog.failAfterIDs = nil
+		require.Equal(t, phaseCommitting, f.job().GetFrozenRefreshPhase())
+		require.Equal(t, indexpb.JobState_JobStateInProgress, f.job().GetState())
+		require.Empty(t, publishedSources, "processJob must not publish v2 schema while segment commit failed")
+		require.Equal(t, "s3://bucket/v1", f.checker.mt.GetCollection(1).Schema.GetExternalSource())
+		f.assertView(t, 1, 2)
+
+		// Next pass commits segments first, then publishes v2 schema and finishes.
+		f.checker.processJob(f.job())
+		require.Equal(t, indexpb.JobState_JobStateFinished, f.job().GetState())
+		require.Equal(t, []string{"s3://bucket/v2"}, publishedSources)
+		f.assertView(t, 1, 3)
+	})
 }
 
 func TestFrozenRefreshCommitCompletesWhenCollectionDropped(t *testing.T) {
@@ -601,18 +705,18 @@ func TestFrozenRefreshAmbiguousDecisionBlocksProgressOverwrite(t *testing.T) {
 		require.Len(t, f.catalog.jobs, writesBefore)
 		require.Equal(t, phaseAborting, f.catalog.jobs[len(f.catalog.jobs)-1].GetFrozenRefreshPhase())
 
-		// Even if readiness clears before abort retries, Commit is still blocked.
+		// Even if readiness clears before abort retries, Commit is blocked and the
+		// next tick self-heals directly into Aborting -> Failed with baseline intact.
+		applied, err = f.checker.refreshMeta.BeginFrozenRefreshCommit(frozenTestJob)
+		require.NoError(t, err)
+		require.False(t, applied)
+		require.Len(t, f.catalog.jobs, writesBefore)
+
 		f.ready = nil
 		f.tick()
-		require.Len(t, f.catalog.jobs, writesBefore)
-		require.Equal(t, phaseWaiting, f.job().GetFrozenRefreshPhase())
-
-		// Retrying Aborting finishes rollback and preserves baseline.
-		applied, err = f.checker.refreshMeta.BeginFrozenRefreshAbort(frozenTestJob, "timeout")
-		require.NoError(t, err)
-		require.True(t, applied)
-		f.tick()
 		require.Equal(t, indexpb.JobState_JobStateFailed, f.job().GetState())
+		require.Equal(t, phaseAborting, f.job().GetFrozenRefreshPhase())
+		require.Equal(t, "timeout", f.job().GetFailReason())
 		f.assertView(t, 1, 2)
 	})
 
@@ -633,4 +737,42 @@ func TestFrozenRefreshAmbiguousDecisionBlocksProgressOverwrite(t *testing.T) {
 		require.Len(t, f.catalog.jobs, writesBefore)
 		require.Equal(t, phaseCommitting, f.catalog.jobs[len(f.catalog.jobs)-1].GetFrozenRefreshPhase())
 	})
+}
+
+func TestFrozenRefreshAmbiguousCommitTimeoutCompletesWhenCollectionDropped(t *testing.T) {
+	f := newFrozenFixture(t, []int64{1}, []int64{3}, true)
+	f.tick()
+	require.Equal(t, phaseWaiting, f.job().GetFrozenRefreshPhase())
+
+	// Ambiguous etcd timeout on Waiting -> Committing: catalog persists Committing,
+	// memory stays Waiting with decision locked to Committing.
+	f.ready = nil
+	f.catalog.failJobSave = merr.WrapErrServiceUnavailable("etcd timeout")
+	f.tick()
+	f.catalog.failJobSave = nil
+	require.Equal(t, phaseWaiting, f.job().GetFrozenRefreshPhase())
+
+	// Collection is dropped before the next tick; readiness & DataView & schemaUpdater
+	// all see ErrCollectionNotFound. Locked Committing must advance to Finished.
+	f.ready = merr.WrapErrCollectionNotFound(1)
+	f.checker.mt.RecomputeFrozenDataView = func(context.Context, int64) error {
+		return merr.WrapErrCollectionNotFound(1)
+	}
+	mgr := &Manager{
+		mt:           f.checker.mt,
+		refreshMeta:  f.checker.refreshMeta,
+		notifiedJobs: make(map[int64]bool),
+		cleanedJobs:  make(map[int64]struct{}),
+		collectionGetter: func(context.Context, int64) (*meta.CollectionInfo, error) {
+			return nil, merr.WrapErrCollectionNotFound(1)
+		},
+		schemaUpdater: func(context.Context, int64, string, string) error { return merr.WrapErrCollectionNotFound(1) },
+	}
+	f.checker.publishSchema = mgr.publishExternalSchema
+	f.checker.publishJobInfo = func(context.Context, *datapb.ExternalCollectionRefreshJob) error {
+		return merr.WrapErrCollectionNotFound(1)
+	}
+	f.tick()
+	require.Equal(t, indexpb.JobState_JobStateFinished, f.job().GetState())
+	require.Equal(t, phaseCommitting, f.job().GetFrozenRefreshPhase())
 }

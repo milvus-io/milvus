@@ -104,8 +104,12 @@ type Meta struct {
 
 	FreezeGate NoRawDataFreezeGate
 	// FrozenRefreshBuildReady reports whether a frozen no-raw-data collection
-	// has an applied refresh job whose source/spec is already visible in schema.
+	// has a refresh job waiting for candidate artifacts.
 	FrozenRefreshBuildReady func(collectionID int64, schema *schemapb.CollectionSchema) bool
+	// FrozenRefreshExternalSource returns the target external source and spec for
+	// an active Waiting frozen refresh job when seg belongs to that refresh
+	// generation (either a staged candidate or a kept segment needing backfill).
+	FrozenRefreshExternalSource func(seg *SegmentInfo) (source, spec string, ok bool)
 	// HasActiveExternalRefresh reports whether collectionID has an active refresh job.
 	HasActiveExternalRefresh func(collectionID int64) bool
 	// ValidateNoRawDataSegmentsReady checks whether every visible flushed segment
