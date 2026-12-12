@@ -24,6 +24,7 @@ import (
 	"golang.org/x/oauth2/google"
 	"google.golang.org/api/option"
 
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage/aliyun"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage/gcp"
@@ -267,6 +268,8 @@ func buildMinioClient(c *Config, provider string, minVer uint16) (*minio.Client,
 		tr.CloseIdleConnections()
 		return nil, nil, err
 	}
+	// Identify Milvus to S3-compatible backends while preserving minio-go's User-Agent.
+	client.SetAppInfo("milvus", common.MilvusVersion())
 	return client, tr, nil
 }
 
