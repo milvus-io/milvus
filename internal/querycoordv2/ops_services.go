@@ -337,7 +337,9 @@ func (s *Server) SuspendNode(ctx context.Context, req *querypb.SuspendNodeReques
 		return merr.Status(err), nil
 	}
 
-	s.meta.HandleNodeDown(ctx, req.GetNodeID())
+	if err := s.resourceObserver.SetNodeSuspended(ctx, req.GetNodeID(), true); err != nil {
+		return merr.Status(merr.Wrap(err, errMsg)), nil
+	}
 	return merr.Success(), nil
 }
 
@@ -364,7 +366,9 @@ func (s *Server) ResumeNode(ctx context.Context, req *querypb.ResumeNodeRequest)
 			merr.WrapErrParameterInvalidMsg("embedded query node in streaming node can't be resumed")), nil
 	}
 
-	s.meta.HandleNodeUp(ctx, req.GetNodeID())
+	if err := s.resourceObserver.SetNodeSuspended(ctx, req.GetNodeID(), false); err != nil {
+		return merr.Status(merr.Wrap(err, errMsg)), nil
+	}
 
 	return merr.Success(), nil
 }
