@@ -19,6 +19,7 @@
 #include <stdint.h>
 #include <algorithm>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -315,16 +316,24 @@ class ElementFilterBitsNode : public PlanNode {
 
 class ProjectNode : public PlanNode {
  public:
+    struct OrderedWindow {
+        FieldId key;
+        bool ascending;
+        int64_t limit;
+    };
+
     ProjectNode(const PlanNodeId& id,
                 std::vector<FieldId>&& field_ids,
                 std::vector<std::string>&& field_names,
                 std::vector<milvus::DataType>&& field_types,
-                std::vector<PlanNodePtr> sources = std::vector<PlanNodePtr>{})
+                std::vector<PlanNodePtr> sources = {},
+                std::optional<OrderedWindow> ordered_window = std::nullopt)
         : PlanNode(id),
           sources_(std::move(sources)),
           field_ids_(std::move(field_ids)),
           output_type_(std::make_shared<RowType>(std::move(field_names),
-                                                 std::move(field_types))) {
+                                                 std::move(field_types))),
+          ordered_window_(ordered_window) {
     }
 
     const std::vector<PlanNodePtr>&
@@ -353,10 +362,16 @@ class ProjectNode : public PlanNode {
         return field_ids_;
     }
 
+    const std::optional<OrderedWindow>&
+    GetOrderedWindow() const {
+        return ordered_window_;
+    }
+
  private:
     const std::vector<PlanNodePtr> sources_;
     const std::vector<FieldId> field_ids_;
     const RowTypePtr output_type_;
+    const std::optional<OrderedWindow> ordered_window_;
 };
 
 class MvccNode : public PlanNode {
