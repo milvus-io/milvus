@@ -55,6 +55,10 @@ func (s *WriteSuite) TestOnlineFlushAfterRestart() {
 		s.Require().NoError(merr.CheckRPCCall(result, err))
 	}
 	write(100, 1) // A matching row before the create boundary.
+	// Leave both the growing segment and an unflushed delete for Create.
+	s.Require().NoError(merr.CheckRPCCall(c.MilvusClient.Delete(ctx, &milvuspb.DeleteRequest{
+		CollectionName: name, Expr: integration.Int64Field + " in [101]",
+	})))
 	channel := func(targetID int64) string {
 		p, _, n, err := funcutil.ParseVChannel(vc)
 		s.Require().NoError(err)
@@ -98,6 +102,19 @@ func (s *WriteSuite) TestOnlineFlushAfterRestart() {
 		}}
 		created, err := c.MilvusClient.CreateMaterializedView(ctx, req)
 		s.Require().NoError(merr.CheckRPCCall(created, err))
+		if i == 0 {
+			// The first Create ACK must already cover the source prefix.
+			fs, err := c.MixCoordClient.GetFlushedSegments(ctx, &datapb.GetFlushedSegmentsRequest{CollectionID: desc.CollectionID, PartitionID: -1})
+			s.Require().NoError(merr.CheckRPCCall(fs, err))
+			si, err := c.MixCoordClient.GetSegmentInfo(ctx, &datapb.GetSegmentInfoRequest{SegmentIDs: fs.Segments})
+			s.Require().NoError(merr.CheckRPCCall(si, err))
+			var levels []datapb.SegmentLevel
+			for _, seg := range si.Infos {
+				s.Require().Equal(vc, seg.InsertChannel)
+				levels = append(levels, seg.Level)
+			}
+			s.Require().ElementsMatch([]datapb.SegmentLevel{datapb.SegmentLevel_L0, datapb.SegmentLevel_L1}, levels)
+		}
 		id := created.MaterializedViewId
 		again, err := c.MilvusClient.CreateMaterializedView(ctx, req)
 		s.Require().NoError(merr.CheckRPCCall(again, err))
