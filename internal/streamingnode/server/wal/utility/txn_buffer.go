@@ -18,12 +18,33 @@ func NewTxnBuffer(logger *mlog.Logger, metrics *metricsutil.ScannerMetrics) *Txn
 	}
 }
 
+// NewRecoveryTxnBuffer also retains definite failures for physical recovery and replica promotion.
+func NewRecoveryTxnBuffer(logger *mlog.Logger, metrics *metricsutil.ScannerMetrics, expired *ExpiredTxns) *TxnBuffer {
+	if expired == nil {
+		expired = NewExpiredTxns()
+	}
+	b := NewTxnBuffer(logger, metrics)
+	b.expired = expired
+	return b
+}
+
 // TxnBuffer is a buffer for txn messages.
 type TxnBuffer struct {
 	logger   *mlog.Logger
 	builders map[message.TxnID]*message.ImmutableTxnMessageBuilder
 	metrics  *metricsutil.ScannerMetrics
+	expired  *ExpiredTxns
 	bytes    int
+}
+
+// ExpiredTxns returns the recovery scanner's bounded failure history.
+func (b *TxnBuffer) ExpiredTxns() *ExpiredTxns {
+	return b.expired
+}
+
+// DisableExpiredTxns releases startup-only history before the scanner resumes live tailing.
+func (b *TxnBuffer) DisableExpiredTxns() {
+	b.expired = nil
 }
 
 func (b *TxnBuffer) Bytes() int {
@@ -42,6 +63,7 @@ func (b *TxnBuffer) GetUncommittedMessageBuilder() map[message.TxnID]*message.Im
 func (b *TxnBuffer) Snapshot() *TxnBuffer {
 	snapshot := NewTxnBuffer(b.logger, b.metrics)
 	snapshot.bytes = b.bytes
+	snapshot.expired = b.expired.Clone()
 	for id, builder := range b.builders {
 		begin, body := builder.Messages()
 		copy := message.NewImmutableTxnMessageBuilder(begin)
@@ -70,7 +92,7 @@ func (b *TxnBuffer) HandleImmutableMessages(msgs []message.ImmutableMessage, ts 
 				if msg.MessageType() == message.MessageTypeFlushAll || msg.IsPChannelLevel() || msg.VChannel() == "" ||
 					msg.MessageType() == message.MessageTypeAlterReplicateConfig ||
 					(!funcutil.IsControlChannel(msg.VChannel()) && begin.VChannel() == msg.VChannel()) {
-					b.rollbackTxn(id)
+					b.rollbackTxn(id, msg)
 				}
 			}
 		}
@@ -115,10 +137,14 @@ func (b *TxnBuffer) handleBeginTxn(msg message.ImmutableMessage) {
 			mlog.Int64("txnID", int64(beginMsg.TxnContext().TxnID)),
 			mlog.Any("messageID", beginMsg.MessageID()),
 		)
-		b.rollbackTxn(beginMsg.TxnContext().TxnID)
+		b.discardBuilder(beginMsg.TxnContext().TxnID)
 	}
 	b.builders[beginMsg.TxnContext().TxnID] = message.NewImmutableTxnMessageBuilder(beginMsg)
 	b.bytes += beginMsg.EstimateSize()
+	if b.expired != nil {
+		// CDC can replay a new attempt with the same source TxnID.
+		b.expired.Remove(beginMsg.TxnContext().TxnID)
+	}
 }
 
 // handleCommitTxn handles commit txn message.
@@ -130,6 +156,10 @@ func (b *TxnBuffer) handleCommitTxn(msg message.ImmutableMessage) message.Immuta
 			mlog.Any("messageID", commitMsg.MessageID()),
 			mlog.Err(err))
 		return nil
+	}
+	if b.expired != nil {
+		// The durable Commit supersedes failure evidence even if Begin is outside the replay floor.
+		b.expired.Remove(commitMsg.TxnContext().TxnID)
 	}
 	builder, ok := b.builders[commitMsg.TxnContext().TxnID]
 	if !ok {
@@ -174,10 +204,17 @@ func (b *TxnBuffer) handleRollbackTxn(msg message.ImmutableMessage) {
 		mlog.Int64("txnID", int64(rollbackMsg.TxnContext().TxnID)),
 		mlog.Any("messageID", rollbackMsg.MessageID()),
 	)
-	b.rollbackTxn(rollbackMsg.TxnContext().TxnID)
+	b.rollbackTxn(rollbackMsg.TxnContext().TxnID, msg)
 }
 
-func (b *TxnBuffer) rollbackTxn(txnID message.TxnID) {
+func (b *TxnBuffer) rollbackTxn(txnID message.TxnID, msg message.ImmutableMessage) {
+	b.discardBuilder(txnID)
+	if b.expired != nil {
+		b.expired.AddAt(txnID, msg.TimeTick())
+	}
+}
+
+func (b *TxnBuffer) discardBuilder(txnID message.TxnID) {
 	if builder, ok := b.builders[txnID]; ok {
 		// just drop the txn from buffer.
 		delete(b.builders, txnID)
@@ -202,8 +239,14 @@ func (b *TxnBuffer) handleTxnBodyMessage(msg message.ImmutableMessage) {
 
 // clearExpiredTxn clears the expired txn.
 func (b *TxnBuffer) clearExpiredTxn(ts uint64) {
+	if b.expired != nil {
+		b.expired.Advance(ts)
+	}
 	for txnID, builder := range b.builders {
 		if builder.ExpiredTimeTick() <= ts {
+			if b.expired != nil {
+				b.expired.AddAt(txnID, ts)
+			}
 			delete(b.builders, txnID)
 			b.bytes -= builder.EstimateSize()
 			b.metrics.ObserveExpiredTxn()

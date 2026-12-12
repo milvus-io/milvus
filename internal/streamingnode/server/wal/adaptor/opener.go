@@ -364,6 +364,7 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 	param.LastConfirmedMessageID = determineLastConfirmedMessageID(param.LastTimeTickMessage.MessageID(), snapshot.TxnBuffer)
 	param.InitialRecoverSnapshot = snapshot
 	param.TxnManager = txn.NewTxnManager(param.ChannelInfo, snapshot.TxnBuffer.GetUncommittedMessageBuilder())
+	param.TxnManager.RecoverExpiredTxns(snapshot.TxnBuffer.ExpiredTxns(), param.LastTimeTickMessage.TimeTick())
 	param.ShardManager = shards.RecoverShardManager(&shards.ShardManagerRecoverParam{
 		ChannelInfo:            param.ChannelInfo,
 		WAL:                    param.WAL,

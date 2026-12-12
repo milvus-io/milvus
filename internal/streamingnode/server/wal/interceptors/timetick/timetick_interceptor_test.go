@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick/mvcc"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/txn"
@@ -19,6 +20,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 )
 
 func TestTimeTickCommitAppendSuccessCommits(t *testing.T) {
@@ -144,6 +146,7 @@ func newTestTimeTickAppendInterceptor(t *testing.T) *timeTickAppendInterceptor {
 	t.Helper()
 	paramtable.Init()
 	resource.InitForTest(t)
+	t.Cleanup(resource.Resource().TimeTickInspector().Close)
 
 	lastConfirmed := walimplstest.NewTestMessageID(0)
 	lastTimeTick := NewTimeTickMsg(1, lastConfirmed, 0, true).IntoImmutableMessage(lastConfirmed)
@@ -151,6 +154,7 @@ func newTestTimeTickAppendInterceptor(t *testing.T) *timeTickAppendInterceptor {
 	<-txnManager.RecoverDone()
 
 	param := &interceptors.InterceptorBuildParam{
+		WAL:                    syncutil.NewFuture[wal.WAL](),
 		ChannelInfo:            types.PChannelInfo{Name: "test"},
 		LastTimeTickMessage:    lastTimeTick,
 		LastConfirmedMessageID: lastConfirmed,

@@ -57,6 +57,8 @@ func clonePChannelControl(control *streamingpb.PChannelRecoveryControlMeta) *str
 }
 
 type BuildRecoveryStreamParam struct {
+	// ExpiredTxns carries bounded failure history across sequential startup scanners.
+	ExpiredTxns          *utility.ExpiredTxns
 	StartCheckpoint      message.MessageID
 	StartAfterCheckpoint bool
 	StopAtWALSwitch      bool

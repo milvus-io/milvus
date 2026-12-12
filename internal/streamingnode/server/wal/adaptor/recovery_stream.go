@@ -53,6 +53,7 @@ func (b *recoveryStreamBuilderImpl) Build(param recovery.BuildRecoveryStreamPara
 		func() {},
 		scannerConfig{
 			deliverWALControl: true,
+			expiredTxns:       param.ExpiredTxns,
 			writeAheadBuffer:  b.writeAheadBuffer,
 			startupBarrier: &scannerStartupBarrier{
 				message: param.RecoveryBarrier, resume: b.liveReady, stopAtWALSwitch: param.StopAtWALSwitch,

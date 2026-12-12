@@ -7,6 +7,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/metricsutil"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -62,9 +63,23 @@ type TxnManager struct {
 	recoveredSessions         map[message.TxnID]struct{}
 	recoveredSessionsDoneChan chan struct{}
 	sessions                  map[message.TxnID]*TxnSession
-	expired                   expiredTxns
+	expired                   utility.ExpiredTxns
 	closed                    lifetime.SafeChan
 	metrics                   *metricsutil.TxnMetrics
+}
+
+// RecoverExpiredTxns seeds a newly opened manager before it admits appends.
+func (m *TxnManager) RecoverExpiredTxns(expired *utility.ExpiredTxns, ts uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if expired != nil {
+		expired.ForEach(func(id message.TxnID, dropTimeTick uint64) {
+			if _, active := m.sessions[id]; !active {
+				m.expired.AddAt(id, dropTimeTick)
+			}
+		})
+	}
+	m.expired.Advance(ts)
 }
 
 // RecoverDone returns a channel that is closed when all transactions are cleaned up.
@@ -92,9 +107,9 @@ func (m *TxnManager) BeginNewTxn(ctx context.Context, msg message.MutableBeginTx
 		return nil, status.NewTransactionExpired("manager closed")
 	}
 	session := newTxnSession(vchannel, *txnCtx, timetick, m.metrics.BeginTxn())
-	m.expired.advance(timetick)
+	m.expired.Advance(timetick)
 	// CDC may begin a new receiving attempt with the same source TxnID.
-	m.expired.remove(session.TxnContext().TxnID)
+	m.expired.Remove(session.TxnContext().TxnID)
 	m.sessions[session.TxnContext().TxnID] = session
 	return session, nil
 }
@@ -134,12 +149,12 @@ func (m *TxnManager) FailTxnAtVChannel(vchannel string, ts uint64) {
 	// avoid the txn to be committed.
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.expired.advance(ts)
+	m.expired.Advance(ts)
 	ids := make([]int64, 0, len(m.sessions))
 	for id, session := range m.sessions {
 		if vchannel == "" || session.VChannel() == vchannel {
 			if session.abort() {
-				m.expired.add(id)
+				m.expired.Add(id)
 			}
 			delete(m.sessions, id)
 			delete(m.recoveredSessions, id)
@@ -159,12 +174,12 @@ func (m *TxnManager) FailTxnAtVChannel(vchannel string, ts uint64) {
 func (m *TxnManager) CleanupTxnUntil(ts uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.expired.advance(ts)
+	m.expired.Advance(ts)
 
 	for id, session := range m.sessions {
 		if cleaned, expired := session.cleanupIfExpiredOrDone(ts); cleaned {
 			if expired {
-				m.expired.add(id)
+				m.expired.Add(id)
 			}
 			delete(m.sessions, id)
 			delete(m.recoveredSessions, id)
@@ -194,7 +209,7 @@ func (m *TxnManager) GetSessionOfTxn(id message.TxnID) (*TxnSession, error) {
 
 	session, ok := m.sessions[id]
 	if !ok {
-		if m.expired.contains(id) {
+		if m.expired.Contains(id) {
 			return nil, status.NewTransactionExpired("txn %d expired or aborted before commit", id)
 		}
 		// Cleanup removes committed as well as expired transactions. Absence is
