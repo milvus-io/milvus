@@ -199,6 +199,12 @@ func (c *Core) rebuildSchemaAnalyzers(ctx context.Context, coll *model.Collectio
 	var retained []*querypb.AnalyzerInfo
 	for _, field := range typeutil.GetAllFieldSchemas(schema) {
 		before := oldFields[field.GetName()]
+		// Check field existence before old analyzer validation can clear before.
+		if before == nil {
+			if err := validateMultiAnalyzerAdmission(schema, field, false); err != nil {
+				return nil, err
+			}
+		}
 		var oldInfos, infos []*querypb.AnalyzerInfo
 		if before != nil && usesNamedAnalyzers(previous, before) == usesNamedAnalyzers(schema, field) {
 			if err := validateAnalyzer(previous, before, &oldInfos); err != nil {

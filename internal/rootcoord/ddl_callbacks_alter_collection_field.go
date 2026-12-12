@@ -133,6 +133,12 @@ func buildAlterCollectionFieldSchema(coll *model.Collection, req *milvuspb.Alter
 	if err := schemautil.RejectInternalFieldTypeParamKeys(req.GetFieldName(), propertyKeys...); err != nil {
 		return nil, err
 	}
+	for _, key := range propertyKeys {
+		switch key {
+		case multiAnalyzerParamsKey, common.EnableMatchKey:
+			return nil, merr.WrapErrParameterInvalidMsg("%s cannot be altered on field %s", key, req.GetFieldName())
+		}
+	}
 	// Check struct targets before the no-change shortcut below, so a rejected
 	// key is reported even when it would not change anything.
 	schema := coll.ToCollectionSchemaPB()
