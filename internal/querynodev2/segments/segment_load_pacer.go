@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"math"
 	"sync"
+	"time"
 
 	"github.com/samber/lo"
 
@@ -302,11 +303,16 @@ func (p *segmentLoadPacer) checkLoadingResource(
 	return checkSegmentGpuMemSize(loadingUsage.FieldGpuMemorySize, float32(paramtable.Get().GpuConfig.OverloadedMemoryThresholdPercentage.GetAsFloat()))
 }
 
+// Keep the loader's one-second wait for tiered cache reservations. If the
+// initial attempt fails, allow time for resources to be released without
+// blocking admission indefinitely under sustained pressure.
+const tieredCacheReservationTimeout = time.Second
+
 func tryReserveLoadingResource(resource LoadResource) bool {
 	return bool(C.TryReserveLoadingResourceWithTimeout(C.CResourceUsage{
 		memory_bytes: C.int64_t(resource.MemorySize),
 		disk_bytes:   C.int64_t(resource.DiskSize),
-	}, 1000))
+	}, C.int64_t(tieredCacheReservationTimeout.Milliseconds())))
 }
 
 func releaseLoadingResource(resource LoadResource) {
