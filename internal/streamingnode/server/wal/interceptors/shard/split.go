@@ -96,9 +96,15 @@ func (impl *shardInterceptor) handleSplit(ctx context.Context, msg message.Mutab
 	return id, nil
 }
 
-// Check under the WAL's exclusive VChannel lock. Once DataCoord disarms the
-// attempt, an exclusive flush ordered after it drains any append that passed
-// this check, and later original Fence requests cannot enter the source WAL.
+// checkOriginalSplitFence validates a live FenceSplit append under the WAL's
+// exclusive VChannel lock by reading DataCoord's etcd task key
+// (datacoord-meta/shard-split-task/). This cross-component etcd dependency runs
+// only on live append admission and never during WAL recovery/replay (committed
+// WAL records are authoritative). A transient etcd read error returns a
+// retriable error and immediately releases the exclusive VChannel lock. Once
+// DataCoord disarms the attempt, an exclusive flush ordered after it drains any
+// append that passed this check, and later original Fence requests cannot enter
+// the source WAL.
 func checkOriginalSplitFence(ctx context.Context, store kv.MetaKv, collection, taskID int64, source string, targets []string) error {
 	raw, err := store.Load(ctx, metautil.ShardSplitTaskKey(collection, taskID))
 	if errors.Is(err, merr.ErrIoKeyNotFound) {
