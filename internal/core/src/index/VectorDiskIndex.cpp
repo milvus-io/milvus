@@ -468,14 +468,15 @@ VectorDiskAnnIndex<T>::Prepare(const Config& config) {
             static_cast<DataType>(
                 build_context_.fieldDataMeta.field_schema.data_type()),
             dim);
+        knowhere::DataSet::TensorPtr tensor;
         auto read = storage::ReadFieldDataFromManifestInto(
             *manifest, build_context_, rows, [&] {
-                build_input_->data.reset(new uint8_t[rows * bytes]);
-                return build_input_->data.get();
+                tensor = knowhere::DataSet::AllocateTensor(rows * bytes);
+                return tensor.get();
             });
         if (read) {
             build_input_->dataset =
-                GenDataset(*read, dim, build_input_->data.get());
+                knowhere::GenDataSet(*read, dim, std::move(tensor));
             build_input_->requires_build = true;
             // File-backed adapters require a path even when they consume the tensor.
             // Keep only the legacy header on disk; the vector payload stays resident.

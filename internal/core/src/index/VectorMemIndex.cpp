@@ -546,14 +546,15 @@ VectorMemIndex<T>::Prepare(const Config& config) {
             static_cast<DataType>(
                 build_context_.fieldDataMeta.field_schema.data_type()),
             dim);
+        knowhere::DataSet::TensorPtr tensor;
         auto read = storage::ReadFieldDataFromManifestInto(
             *manifest, build_context_, rows, [&] {
-                build_input_->data.reset(new uint8_t[rows * bytes]);
-                return build_input_->data.get();
+                tensor = knowhere::DataSet::AllocateTensor(rows * bytes);
+                return tensor.get();
             });
         if (read) {
             build_input_->dataset =
-                GenDataset(*read, dim, build_input_->data.get());
+                knowhere::GenDataSet(*read, dim, std::move(tensor));
             return;
         }
     }
@@ -647,8 +648,8 @@ VectorMemIndex<T>::Prepare(const Config& config) {
             SetDim(dim);
             return;
         }
-        auto& payload = build_input_->data;
-        payload.reset(bytes > 0 ? new uint8_t[bytes] : nullptr);
+        auto payload = bytes > 0 ? knowhere::DataSet::AllocateTensor(bytes)
+                                 : knowhere::DataSet::TensorPtr{};
         size_t offset = 0;
         for (auto& data : field_datas) {
             const auto* rows =
@@ -671,7 +672,8 @@ VectorMemIndex<T>::Prepare(const Config& config) {
                 physical_elements <=
                     static_cast<size_t>(std::numeric_limits<int64_t>::max()),
             "VECTOR_ARRAY element count exceeds int64");
-        auto dataset = GenDataset(physical_elements, dim, payload.get());
+        auto dataset =
+            knowhere::GenDataSet(physical_elements, dim, std::move(payload));
         if (element_nullable) {
             dataset->SetIdMapData(knowhere::IdMapData::FromValidBitmap(
                 validity.data(), logical_elements));
@@ -707,11 +709,7 @@ VectorMemIndex<T>::Prepare(const Config& config) {
             chunk_offset += rows;
         }
     }
-    auto make_dataset = [&](int64_t rows,
-                            int64_t dim,
-                            const void* tensor,
-                            bool is_sparse = false) {
-        auto dataset = GenDataset(rows, dim, tensor);
+    auto prepare_dataset = [&](DatasetPtr dataset, bool is_sparse = false) {
         if (is_sparse) {
             dataset->SetIsSparse(true);
         }
@@ -729,19 +727,15 @@ VectorMemIndex<T>::Prepare(const Config& config) {
             AssertInfo(dim == 0 || dim == data->get_dim(),
                        "inconsistent dim value between field datas!");
             dim = data->get_dim();
-            if (elem_type_ == DataType::NONE) {
-                total_size += data->DataSize();
-            } else {
-                total_size += data->Size();
-            }
+            // Validity is owned separately from the transferred vector payload.
+            total_size += data->DataSize();
         }
         if (nullable && total_valid_rows == 0) {
-            auto dataset = make_dataset(0, dim, nullptr);
+            auto dataset = prepare_dataset(GenDataset(0, dim, nullptr));
             build_input_->dataset = dataset;
             return;
         }
-        auto& buf = build_input_->data;
-        buf.reset(new uint8_t[total_size]);
+        auto buf = knowhere::DataSet::AllocateTensor(total_size);
 
         size_t lim_offset = 0;
         auto& offsets = build_input_->offsets;
@@ -801,7 +795,7 @@ VectorMemIndex<T>::Prepare(const Config& config) {
             const auto total_vectors = static_cast<int64_t>(lim_offset);
             if (total_vectors == 0) {
                 if (nullable) {
-                    auto dataset = make_dataset(0, dim, nullptr);
+                    auto dataset = prepare_dataset(GenDataset(0, dim, nullptr));
                     build_input_->dataset = dataset;
                 } else {
                     empty_emb_list_offsets_ = std::move(offsets);
@@ -816,7 +810,8 @@ VectorMemIndex<T>::Prepare(const Config& config) {
         auto rows = elem_type_ == DataType::NONE
                         ? total_valid_rows
                         : static_cast<int64_t>(lim_offset);
-        auto dataset = make_dataset(rows, dim, buf.get());
+        auto dataset =
+            prepare_dataset(knowhere::GenDataSet(rows, dim, std::move(buf)));
         if (!scalar_info.empty()) {
             dataset->Set(knowhere::meta::SCALAR_INFO, std::move(scalar_info));
         }
@@ -838,7 +833,7 @@ VectorMemIndex<T>::Prepare(const Config& config) {
                     ->Dim());
         }
         if (nullable && total_valid_rows == 0) {
-            auto dataset = make_dataset(0, dim, nullptr, true);
+            auto dataset = prepare_dataset(GenDataset(0, dim, nullptr), true);
             build_input_->dataset = dataset;
             return;
         }
@@ -859,7 +854,8 @@ VectorMemIndex<T>::Prepare(const Config& config) {
             }
             offset += field_data->get_valid_rows();
         }
-        auto dataset = make_dataset(total_valid_rows, dim, vec.data(), true);
+        auto dataset = prepare_dataset(
+            GenDataset(total_valid_rows, dim, vec.data()), true);
         if (!scalar_info.empty()) {
             dataset->Set(knowhere::meta::SCALAR_INFO, std::move(scalar_info));
         }
