@@ -12,6 +12,8 @@ import (
 
 	"github.com/bytedance/mockey"
 	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
@@ -152,6 +154,141 @@ func TestSQMergedExportFailsOnlyItsHandle(t *testing.T) {
 	}
 	require.Same(t, failure, results[0].err)
 	require.NoError(t, results[1].err)
+}
+
+func TestSQCancelDuringNQSelection(t *testing.T) {
+	setExecutionSlots(t, "1")
+	temporaryConfig(t, &paramtable.Get().QueryNodeCfg.MaxQueueWaitRatio, "0")
+	for _, tc := range []struct {
+		name      string
+		follower  bool
+		healthyID int64
+	}{
+		{"primary", false, 1},
+		{"follower", true, 1},
+		{"primary without followers", false, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			a, b := indexedSearch(t, 1), indexedSearch(t, 1)
+			a.visit = func(context.Context, int) error {
+				t.Error("dispatched a canceled primary alone")
+				return nil
+			}
+			releasedA, releasedB := make(chan struct{}), make(chan struct{})
+			a.release = func() { close(releasedA) }
+			b.release = func() { close(releasedB) }
+			// The dispatcher has selected A when it looks up B. Cancel before
+			// B's expiry check so it ends their shared execution under s.mu.
+			var find func([]PinnedSegment, int, int64) int
+			lookup := mockey.Mock(findSegment).Origin(&find).To(func(reads []PinnedSegment, hint int, id int64) int {
+				if &reads[0] == &b.search.reads.Segments[0] {
+					cancel()
+				}
+				return find(reads, hint, id)
+			}).Build()
+			t.Cleanup(func() { lookup.UnPatch() })
+
+			one, two := indexedSearch(t, tc.healthyID), indexedSearch(t, tc.healthyID)
+			scanning, drain := make(chan bool, 1), make(chan struct{})
+			scan := mockey.Mock(scanMergedSegment).To(func(_ context.Context, members []*stageTask) ([]error, error) {
+				scanning <- len(members) == 2 && members[0] == one.entries[0] && members[1] == two.entries[0]
+				<-drain
+				return nil, nil
+			}).Build()
+			t.Cleanup(func() { scan.UnPatch() })
+			q := newHandlePendingQueue()
+			s := newSQScheduler(735, q, metrics.QueryNodeSQScheduler)
+			t.Cleanup(s.Close)
+			release := sync.OnceFunc(func() { close(drain) })
+			defer release()
+			events := make(chan dispatchEvent)
+			blocker := submitGated(t, s, "block", 1, false, events)
+			defer blocker.Close()
+			slot := receive(t, events)
+
+			snapshot := func() map[string]*dto.Histogram {
+				node := s.nodeLabel()
+				out := make(map[string]*dto.Histogram)
+				for name, observer := range map[string]prometheus.Observer{
+					"dispatched": s.metrics.FirstDispatch.WithLabelValues(node, "dispatched"),
+					"canceled":   s.metrics.FirstDispatch.WithLabelValues(node, "canceled"),
+					"probes":     s.metrics.SearchGroupProbes.WithLabelValues(node),
+					"size":       s.metrics.SearchGroupSize.WithLabelValues(node),
+					"nq":         s.metrics.SearchGroupNQ.WithLabelValues(node),
+				} {
+					var point dto.Metric
+					require.NoError(t, observer.(prometheus.Metric).Write(&point))
+					out[name] = point.GetHistogram()
+				}
+				return out
+			}
+			before := snapshot()
+
+			submit := func(parent context.Context, stages ...*stageRequest) *Future[struct{}] {
+				t.Helper()
+				begin, err := s.BeginSQ(parent, SQInput[SQMeta]{})
+				require.NoError(t, err)
+				t.Cleanup(begin.Payload.Close)
+				for _, r := range stages {
+					r.ctx = begin.Payload.Context()
+				}
+				f, err := submitExecution(begin.Payload, stages, emptyValue)
+				require.NoError(t, err)
+				return f
+			}
+			var failed, first *Future[struct{}]
+			if tc.follower {
+				first = submit(t.Context(), one)
+				failed = submit(ctx, a, b)
+			} else {
+				failed = submit(ctx, a, b)
+				first = submit(t.Context(), one)
+			}
+			second := submit(t.Context(), two)
+			close(slot.release)
+
+			receive(t, failed.Done())
+			_, err := failed.Await()
+			require.ErrorIs(t, err, context.Canceled)
+			assert.True(t, receive(t, scanning), "only the two healthy members should scan together")
+			s.mu.Lock()
+			_, started := s.started[a.owner]
+			assert.False(t, started)
+			assert.False(t, a.owner.started)
+			assert.Zero(t, a.owner.inFlight)
+			assert.Zero(t, a.owner.primarySlots)
+			assert.Equal(t, 1, one.owner.primarySlots)
+			assert.Equal(t, uint64(2), q.turn) // The blocker and one physical scan.
+			s.mu.Unlock()
+
+			release()
+			for _, f := range []*Future[struct{}]{first, second} {
+				receive(t, f.Done())
+				_, err := f.Await()
+				require.NoError(t, err)
+			}
+			after := snapshot()
+			for name, want := range map[string]uint64{"dispatched": 2, "canceled": 1, "probes": 1, "size": 1, "nq": 1} {
+				assert.Equal(t, want, after[name].GetSampleCount()-before[name].GetSampleCount(),
+					"%s sum=%g", name, after[name].GetSampleSum()-before[name].GetSampleSum())
+			}
+			for name, want := range map[string]float64{"probes": 1, "size": 2, "nq": 2} {
+				assert.Equal(t, want, after[name].GetSampleSum()-before[name].GetSampleSum(), name)
+			}
+			a.owner.Close()
+			receive(t, releasedA)
+			receive(t, releasedB)
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			require.Empty(t, s.requests)
+			require.Empty(t, s.started)
+			require.Empty(t, q.nqMergeIndex)
+			require.Zero(t, q.len())
+			require.Zero(t, s.slots.active)
+		})
+	}
 }
 
 func TestSQMergedFollowerQueueBudget(t *testing.T) {

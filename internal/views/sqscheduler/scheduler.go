@@ -344,6 +344,21 @@ func (s *SQScheduler) failStage(r *stageRequest, err error, outcome string) {
 	}
 }
 
+// Checking a later Hybrid Search candidate can fail the shared execution of
+// an earlier member, including the primary. Under s.mu, abort those pending
+// stages so the dispatcher can retry with a smaller queue before charging it.
+func (s *SQScheduler) abortFailedMembers(members []*stageTask) bool {
+	aborted := false
+	for _, entry := range members {
+		r := entry.request
+		if err := r.execution.err; err != nil {
+			s.abort(r, err)
+			aborted = true
+		}
+	}
+	return aborted
+}
+
 func (s *SQScheduler) dispatchLoop() {
 	defer s.wg.Done()
 	s.mu.Lock()
@@ -374,6 +389,9 @@ func (s *SQScheduler) dispatchLoop() {
 			var probes int
 			var nq int64
 			members, probes, nq = s.queue.batch(head, paramtable.Get().QueryNodeCfg.MaxGroupNQ.GetAsInt(), func(next *stageRequest) { s.checkExpired(next, now) })
+			if s.abortFailedMembers(members) {
+				continue
+			}
 			s.metrics.SearchGroupProbes.WithLabelValues(s.nodeLabel()).Observe(float64(probes))
 			s.metrics.SearchGroupSize.WithLabelValues(s.nodeLabel()).Observe(float64(len(members)))
 			s.metrics.SearchGroupNQ.WithLabelValues(s.nodeLabel()).Observe(float64(nq))
