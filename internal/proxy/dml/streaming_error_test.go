@@ -122,7 +122,7 @@ func TestMutationTasksReportWriteOutcomeUnknown(t *testing.T) {
 				var st *commonpb.Status
 				switch operation {
 				case "insert":
-					patch := mockey.Mock(repackInsertMessages).Return(newStreamingErrorTestMessages("insert-v1", "insert-v2"), nil).Build()
+					patch := mockey.Mock(packInsertOrUpsertMessages).Return(newStreamingErrorTestMessages("insert-v1", "insert-v2"), nil).Build()
 					defer patch.UnPatch()
 					task := &InsertTask{
 						ctx: context.Background(), vChannels: []string{"test-vchannel"},
