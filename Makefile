@@ -88,6 +88,26 @@ endif
 	TSAN_GO_LDFLAGS := -linkmode=external
 endif
 
+# Instrument the server used by SDK/REST E2E tests; normal builds are unchanged.
+USE_SERVER_COVERAGE ?= OFF
+export USE_SERVER_COVERAGE
+ifneq ($(USE_SERVER_COVERAGE),ON)
+ifneq ($(USE_SERVER_COVERAGE),OFF)
+$(error USE_SERVER_COVERAGE must be ON or OFF)
+endif
+endif
+SERVER_COVERAGE_GO_FLAGS :=
+ifeq ($(USE_SERVER_COVERAGE),ON)
+ifneq ($(OS),Linux)
+$(error USE_SERVER_COVERAGE currently requires Linux)
+endif
+ifeq ($(USE_TSAN),ON)
+$(error USE_SERVER_COVERAGE and USE_TSAN are mutually exclusive)
+endif
+	server_coverage_go_tag := ,servercoverage
+	SERVER_COVERAGE_GO_FLAGS := -cover -covermode=atomic -coverpkg=github.com/milvus-io/milvus/...,command-line-arguments
+endif
+
 use_dynamic_simd = ON
 ifdef USE_DYNAMIC_SIMD
 	use_dynamic_simd = ${USE_DYNAMIC_SIMD}
@@ -152,6 +172,9 @@ ifneq ($(filter ON on TRUE True true 1,$(WITH_GPU)),)
     ifeq ($(USE_TSAN),ON)
         $(error USE_TSAN does not support GPU builds)
     endif
+    ifeq ($(USE_SERVER_COVERAGE),ON)
+        $(error USE_SERVER_COVERAGE does not support GPU builds)
+    endif
     ifneq ($(index_engine),cardinal)
         cuda_go_tag := ,cuda
     endif
@@ -173,10 +196,10 @@ endif
 	empty :=
 	space := $(empty) $(empty)
 	comma := ,
-	fips_go_tags := $(subst $(comma), ,$(MILVUS_GO_BUILD_TAGS)$(asan_go_tag)$(cuda_go_tag))
+	fips_go_tags := $(subst $(comma), ,$(MILVUS_GO_BUILD_TAGS)$(asan_go_tag)$(cuda_go_tag)$(server_coverage_go_tag))
 	override MILVUS_GO_BUILD_TAGS := $(subst $(space),$(comma),$(strip dynamic $(filter-out dynamic milvus_fips,$(fips_go_tags)) milvus_fips))
 else
-	MILVUS_GO_BUILD_TAGS := $(MILVUS_GO_BUILD_TAGS)$(asan_go_tag)$(cuda_go_tag)
+	MILVUS_GO_BUILD_TAGS := $(MILVUS_GO_BUILD_TAGS)$(asan_go_tag)$(cuda_go_tag)$(server_coverage_go_tag)
 endif
 
 # Ensure git works inside containers where .git is owned by a different user.
@@ -215,7 +238,7 @@ build-go:
 	@echo "Building Milvus ..."
 	@source $(PWD)/scripts/setenv.sh && \
 		mkdir -p $(INSTALL_PATH) && go env -w CGO_ENABLED="1" && \
-		CGO_LDFLAGS="$(CGO_LDFLAGS)" CGO_CFLAGS="$(CGO_CFLAGS)" CGO_CXXFLAGS="$(CGO_CXXFLAGS)" GO111MODULE=on $(GO) build -pgo=$(PGO_PATH)/default.pgo -ldflags="$(TSAN_GO_LDFLAGS) $(SONIC_PLUGIN_SYNC_LDFLAG) -r $${RPATH} -X '$(OBJPREFIX).BuildTags=$(BUILD_TAGS)' -X '$(OBJPREFIX).BuildTime=$(BUILD_TIME)' -X '$(OBJPREFIX).GitCommit=$(GIT_COMMIT)' -X '$(OBJPREFIX).GoVersion=$(GO_VERSION)' -X '$(OBJPREFIX).MilvusVersion=$(MILVUS_VERSION)'" \
+		CGO_LDFLAGS="$(CGO_LDFLAGS)" CGO_CFLAGS="$(CGO_CFLAGS)" CGO_CXXFLAGS="$(CGO_CXXFLAGS)" GO111MODULE=on $(GO) build $(SERVER_COVERAGE_GO_FLAGS) -pgo=$(PGO_PATH)/default.pgo -ldflags="$(TSAN_GO_LDFLAGS) $(SONIC_PLUGIN_SYNC_LDFLAG) -r $${RPATH} -X '$(OBJPREFIX).BuildTags=$(BUILD_TAGS)' -X '$(OBJPREFIX).BuildTime=$(BUILD_TIME)' -X '$(OBJPREFIX).GitCommit=$(GIT_COMMIT)' -X '$(OBJPREFIX).GoVersion=$(GO_VERSION)' -X '$(OBJPREFIX).MilvusVersion=$(MILVUS_VERSION)'" \
 		-tags "$(MILVUS_GO_BUILD_TAGS)" -o $(INSTALL_PATH)/milvus $(PWD)/cmd/main.go 1>/dev/null
 
 get-build-deps:
@@ -328,6 +351,9 @@ static-check: getdeps
 	@$(PWD)/scripts/check_segcore_error_boundaries.sh
 
 verifiers: build-cpp getdeps cppcheck rustcheck fmt static-check
+	@echo "Vetting server coverage build tag and exporter protocol"
+	@source $(PWD)/scripts/setenv.sh && GO111MODULE=on GOFLAGS=-buildvcs=false $(GO) vet -tags dynamic,test,servercoverage ./cmd/coverage/... ./cmd/milvus/...
+	@bash $(PWD)/tests/scripts/test_server_coverage_export.sh
 ifeq ($(OS),Linux)
 	@echo "Compiling and linking the FIPS package tests"
 	@cd pkg && CGO_ENABLED=1 GOFIPS140=$(GO_FIPS_SNAPSHOT) $(GO) test -tags=milvus_fips -c -o /dev/null ./util/fips
