@@ -99,12 +99,6 @@ GISGroupState::~GISGroupState() {
 PhyGISCoarseConjunctExpr::CoarseOutcome
 PhyGISCoarseConjunctExpr::RunRTreeQuery(GISGroupState::Pred& p) {
     if (spatial_reader_ == nullptr) {
-        auto req = MakeIndexRequirement(RequiredReader::Spatial);
-        req.value_type = DataType::GEOMETRY;
-        SelectAndCreateIndexReader(req);
-        exec_path_ = ExprExecPath::RawData;
-    }
-    if (spatial_reader_ == nullptr) {
         // Degrade to an all-set coarse: results stay correct (Refine still
         // evaluates the exact predicate) but this segment loses R-Tree pruning.
         // The caller aggregates this across the group's predicates and warns
@@ -161,8 +155,9 @@ PhyGISCoarseConjunctExpr::RunRTreeQuery(GISGroupState::Pred& p) {
 
 void
 PhyGISCoarseConjunctExpr::Eval(EvalCtx& context, VectorPtr& result) {
-    // Join this leaf's prefetch before RunRTreeQuery selects the spatial entry.
+    // Join this leaf's prefetch before RunRTreeQuery reads spatial_reader_.
     WaitPrefetch();
+    EnsureExecPathDetermined();
     auto real_batch_size = NextBatchSize();
     if (real_batch_size == 0) {
         result = nullptr;

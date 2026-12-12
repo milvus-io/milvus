@@ -792,6 +792,11 @@ class PhyBinaryArithOpEvalRangeExpr : public SegmentExpr {
             return;
         }
 
+        if (segment_->PreferRawColumnForValueLookup(field_id_, data_type)) {
+            exec_path_ = ExprExecPath::RawData;
+            return;
+        }
+
         auto req = MakeIndexRequirement(RequiredReader::ValueLookup);
         req.value_type = data_type;
         SelectAndCreateIndexReader(req);

@@ -242,6 +242,11 @@ class SegmentInterface {
         return primary.has_value() && primary->get() == id.get();
     }
 
+    virtual bool
+    is_sorted_by_pk() const {
+        return false;
+    }
+
     virtual int64_t
     get_deleted_count() const = 0;
 
@@ -289,12 +294,19 @@ class SegmentInterface {
     // inspect registrations must use IndexRegistrations instead.
     virtual FieldIndexCapability
     ResolveIndexCapability(milvus::OpContext* op_ctx,
-                           FieldId field_id) const = 0;
+                           FieldId field_id,
+                           CapabilityResolveOption option = {}) const = 0;
 
     // Reads registrations without initializing lazy indexes. Used for lifecycle
     // operations, vector-index lookup, and feature accounting.
     virtual std::vector<IndexRegistration>
     IndexRegistrations(FieldId field_id) const = 0;
+
+    // Reads registrations with any already-known or static capability without
+    // initializing lazy indexes.
+    virtual std::vector<
+        std::pair<IndexRegistration, std::optional<StaticIndexCapability>>>
+    PeekIndexCapabilities(FieldId field_id) const = 0;
 
     // Creates a sealed request reader. Missing keys return nullptr;
     // initialization failures propagate. The reader retains its Index version.
@@ -655,6 +667,16 @@ class SegmentInternalInterface : public SegmentInterface {
     bool
     FieldAccessible(FieldId field_id) const {
         return HasFieldData(field_id) || HasIndex(field_id);
+    }
+
+    // Sorted INT64 primary keys keep their raw column resident and register
+    // user scalar indexes as cold slots until explicitly requested; row-wise
+    // value lookups read the raw column directly instead of waking cold slots.
+    bool
+    PreferRawColumnForValueLookup(FieldId field_id, DataType data_type) const {
+        return type() == SegmentType::Sealed && is_sorted_by_pk() &&
+               data_type == DataType::INT64 && is_primary_field(field_id) &&
+               HasFieldData(field_id);
     }
 
     // Returns whether the segment's loaded manifest contains the storage

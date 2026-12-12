@@ -732,4 +732,101 @@ TEST(IndexInventoryTest,
     EXPECT_EQ(inventory.Drop(entry.key), reg_entry);
 }
 
+TEST(IndexInventoryTest, StaticCapabilityKeepsUnselectedLazySiblingsCold) {
+    IndexInventory inventory;
+    const FieldId fid(20);
+    // Typed JSON projections carry no static_capability because caps.json_paths
+    // depends on persisted completeness metadata;
+    // CapabilityResolveOption::json_path keeps unrelated JSON path siblings
+    // cold while resolving the target path's authoritative caps.
+    IndexRegistration warm_reg{IndexKey{fid, IndexIdentity::PreBuiltIndex(1)}};
+    warm_reg.json_path = "/a";
+    warm_reg.json_cast_type = JsonCastType::FromString("VARCHAR");
+
+    IndexRegistration cold_reg{IndexKey{fid, IndexIdentity::PreBuiltIndex(2)}};
+    cold_reg.json_path = "/b";
+    cold_reg.json_cast_type = JsonCastType::FromString("VARCHAR");
+
+    int warm_calls = 0;
+    int cold_calls = 0;
+    inventory.Register(
+        std::make_shared<IndexInventory::Entry>(warm_reg, [&](OpContext*) {
+            ++warm_calls;
+            return IndexInventory::ResolvedData{
+                "inverted",
+                DataType::VARCHAR,
+                {.predicate = true, .json_paths = true, .exact = true},
+                TestSlot(
+                    "warm",
+                    {.predicate = true, .json_paths = true, .exact = true})};
+        }));
+    inventory.Register(
+        std::make_shared<IndexInventory::Entry>(cold_reg, [&](OpContext*) {
+            ++cold_calls;
+            return IndexInventory::ResolvedData{
+                "ngram",
+                DataType::VARCHAR,
+                {.ngram_candidates = true},
+                TestSlot("cold", {.ngram_candidates = true})};
+        }));
+
+    const auto caps =
+        inventory.ResolveCapability(nullptr, fid, {.json_path = "/a"});
+    EXPECT_EQ(warm_calls, 1);
+    EXPECT_EQ(cold_calls, 0);
+    ASSERT_NE(caps.Find(warm_reg.key), nullptr);
+    EXPECT_EQ(caps.Find(warm_reg.key)->family, "inverted");
+    EXPECT_TRUE(caps.Find(warm_reg.key)->caps.json_paths);
+    EXPECT_EQ(caps.Find(cold_reg.key), nullptr);
+
+    auto reader = inventory.CreateIndexReader(nullptr, warm_reg.key);
+    ASSERT_NE(reader, nullptr);
+    EXPECT_TRUE(SameCaps(caps.Find(warm_reg.key)->caps, reader->Caps()));
+    EXPECT_EQ(warm_calls, 1);
+    EXPECT_EQ(cold_calls, 0);
+
+    // Once /a is warm, querying /b must still exclude the warm /a entry.
+    const auto caps_b =
+        inventory.ResolveCapability(nullptr, fid, {.json_path = "/b"});
+    EXPECT_EQ(warm_calls, 1);
+    EXPECT_EQ(cold_calls, 1);
+    EXPECT_EQ(caps_b.Find(warm_reg.key), nullptr);
+    ASSERT_NE(caps_b.Find(cold_reg.key), nullptr);
+
+    // Querying an unindexed path /c when both /a and /b are warm yields empty
+    // matching entries.
+    const auto caps_c =
+        inventory.ResolveCapability(nullptr, fid, {.json_path = "/c"});
+    EXPECT_TRUE(caps_c.entries().empty());
+
+    // Non-JSON scalar entries with static_capability stay cold during
+    // ResolveCapability and validate SameCaps on CreateIndexReader.
+    const FieldId scalar_fid(21);
+    IndexRegistration scalar_reg{
+        IndexKey{scalar_fid, IndexIdentity::PreBuiltIndex(10)}};
+    StaticIndexCapability scalar_static_cap{
+        .family = "inverted",
+        .value_type = DataType::VARCHAR,
+        .caps = {.predicate = true, .exact = true},
+    };
+    int scalar_calls = 0;
+    inventory.Register(std::make_shared<IndexInventory::Entry>(
+        scalar_reg,
+        [&](OpContext*) {
+            ++scalar_calls;
+            return IndexInventory::ResolvedData{
+                "inverted",
+                DataType::VARCHAR,
+                {.predicate = true, .exact = true},
+                TestSlot("scalar", {.predicate = true, .exact = true})};
+        },
+        scalar_static_cap));
+    const auto scalar_caps = inventory.ResolveCapability(nullptr, scalar_fid);
+    EXPECT_EQ(scalar_calls, 0);
+    ASSERT_NE(scalar_caps.Find(scalar_reg.key), nullptr);
+    auto scalar_reader = inventory.CreateIndexReader(nullptr, scalar_reg.key);
+    ASSERT_NE(scalar_reader, nullptr);
+    EXPECT_EQ(scalar_calls, 1);
+}
+
 }  // namespace milvus::segcore

@@ -3609,7 +3609,11 @@ TEST_P(TestChunkSegmentStorageV2,
     for (const bool indexed : {false, true}) {
         if (indexed) {
             LoadString1ScalarIndex(index::INVERTED_INDEX_TYPE);
-            ASSERT_FALSE(segment->HasRawData(fields.at("string1").get()));
+            auto* sealed =
+                dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+            ASSERT_NE(sealed, nullptr);
+            ASSERT_FALSE(sealed->IndexHasRawData(fields.at("string1")));
+            ASSERT_TRUE(segment->HasRawData(fields.at("string1").get()));
         }
         auto config = std::make_shared<exec::QueryConfig>(
             std::unordered_map<std::string, std::string>{
@@ -3695,7 +3699,10 @@ TEST_P(TestChunkSegmentStorageV2, IndexOnlyFieldDoesNotExposeRawColumn) {
 TEST_P(TestChunkSegmentStorageV2,
        TestColumnExprOffsetInputFallsBackWhenScalarIndexHasNoRawData) {
     LoadInt64ScalarIndex(index::INVERTED_INDEX_TYPE);
-    ASSERT_FALSE(segment->HasRawData(fields.at("int64").get()));
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    ASSERT_FALSE(sealed->IndexHasRawData(fields.at("int64")));
+    ASSERT_TRUE(segment->HasRawData(fields.at("int64").get()));
 
     auto query_config = std::make_shared<exec::QueryConfig>(
         std::unordered_map<std::string, std::string>{
@@ -3769,7 +3776,10 @@ TEST_P(TestChunkSegmentStorageV2,
 TEST_P(TestChunkSegmentStorageV2,
        TestCompareExprSkippedCursorWithScalarIndexWithoutRawData) {
     LoadInt64ScalarIndex(index::INVERTED_INDEX_TYPE);
-    ASSERT_FALSE(segment->HasRawData(fields.at("int64").get()));
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    ASSERT_FALSE(sealed->IndexHasRawData(fields.at("int64")));
+    ASSERT_TRUE(segment->HasRawData(fields.at("int64").get()));
 
     proto::plan::GenericValue threshold;
     threshold.set_int64_val(12000);
