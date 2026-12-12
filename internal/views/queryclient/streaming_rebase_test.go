@@ -117,9 +117,9 @@ func TestStreamingReceiveFailureRetryBoundary(t *testing.T) {
 					} else {
 						plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: request.GetLegacySearchRequest()}
 					}
-					return &viewpb.GetQueryPlanResponse{Plan: plan, ExecutionSummary: &viewpb.ExecutionSummary{
+					return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan, ExecutionSummary: &viewpb.ExecutionSummary{
 						GlobalOptimizer: &viewpb.GlobalOptimizerExecutionSummary{Flags: uint32(attempt)},
-					}}, nil
+					}}}, nil
 				}}
 				failure := status.Error(codes.Unavailable, "worker disconnected")
 				service := &legacyServiceClient{
@@ -300,7 +300,7 @@ func TestStreamingShardRetryBudget(t *testing.T) {
 					} else {
 						plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: req.GetLegacySearchRequest()}
 					}
-					return &viewpb.GetQueryPlanResponse{Plan: plan}, nil
+					return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}, nil
 				}}
 				failure := status.Error(codes.Unavailable, "receive failed")
 				wantAttempts := int32(2)
@@ -473,7 +473,7 @@ func TestStreamingProxyRetryPrefersUntriedReplica(t *testing.T) {
 					} else {
 						plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: proto.Clone(request.GetLegacySearchRequest()).(*internalpb.SearchRequest)}
 					}
-					return &viewpb.GetQueryPlanResponse{Plan: plan}, nil
+					return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}, nil
 				}}
 				service := &legacyServiceClient{
 					queryOnViewStream: func(context.Context, qviews.WorkNode, *viewpb.QueryOnViewRequest) (queryreducestream.ReduceStream, error) {
@@ -526,7 +526,7 @@ func TestStreamingShardFailureAfterFirstChunkRetainsWorker(t *testing.T) {
 				} else {
 					plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: proto.Clone(request.GetLegacySearchRequest()).(*internalpb.SearchRequest)}
 				}
-				return &viewpb.GetQueryPlanResponse{Plan: plan}, nil
+				return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}, nil
 			}}
 			failure := status.Error(codes.Unavailable, "worker unavailable")
 			service := &legacyServiceClient{
@@ -574,7 +574,7 @@ func TestHybridReceiveFailureDoesNotReplanShard(t *testing.T) {
 		plans.Add(1)
 		plan := legacySearchPlan(shard, qviews.NewQueryNode(11))
 		plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: request}
-		return &viewpb.GetQueryPlanResponse{Plan: plan}, nil
+		return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}, nil
 	}}
 	var children []*fakeSearchStream
 	service := &legacyServiceClient{searchOnViewStream: func(context.Context, qviews.WorkNode, *viewpb.SearchOnViewRequest) (searchreducestream.ReduceStream, error) {
@@ -603,7 +603,7 @@ func TestHybridClosingOneStreamKeepsSiblingAlive(t *testing.T) {
 	source := &legacyPlanClient{getQueryPlan: func(_ context.Context, shard qviews.ShardID, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 		plan := legacySearchPlan(shard, qviews.NewQueryNode(11))
 		plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: request}
-		return &viewpb.GetQueryPlanResponse{Plan: plan}, nil
+		return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}, nil
 	}}
 	var workerContexts []context.Context
 	service := &legacyServiceClient{searchOnViewStream: func(ctx context.Context, _ qviews.WorkNode, req *viewpb.SearchOnViewRequest) (searchreducestream.ReduceStream, error) {
@@ -650,7 +650,7 @@ func TestHybridCloseUnblocksReceiveWithoutCancelingSibling(t *testing.T) {
 	source := &legacyPlanClient{getQueryPlan: func(_ context.Context, shard qviews.ShardID, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 		plan := legacySearchPlan(shard, qviews.NewQueryNode(11))
 		plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: request}
-		return &viewpb.GetQueryPlanResponse{Plan: plan}, nil
+		return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}, nil
 	}}
 	entered := make(chan struct{})
 	var siblingCtx context.Context
@@ -713,7 +713,7 @@ func TestStreamingSetupRetryUsesFreshContext(t *testing.T) {
 				} else {
 					plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: req.GetLegacySearchRequest()}
 				}
-				return &viewpb.GetQueryPlanResponse{Plan: plan}, nil
+				return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}, nil
 			}}
 			open := func(ctx context.Context, node qviews.WorkNode) error {
 				if node.(qviews.QueryNode).ID == 100 {
@@ -775,7 +775,7 @@ func TestStreamingPreservesPlanSelectionsAndSummary(t *testing.T) {
 				if kind == "Hybrid" {
 					plan.WorkNodes[0].SubSelections = subSelections
 				}
-				return &viewpb.GetQueryPlanResponse{Plan: plan, ExecutionSummary: summary}, nil
+				return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan, ExecutionSummary: summary}}, nil
 			}}
 			var workerCtx context.Context
 			service := &legacyServiceClient{
@@ -848,7 +848,7 @@ func TestStreamingShardFailsOverDiscoveredReplicas(t *testing.T) {
 				} else {
 					plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: proto.Clone(request.GetLegacySearchRequest()).(*internalpb.SearchRequest)}
 				}
-				return &viewpb.GetQueryPlanResponse{Plan: plan}, nil
+				return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}, nil
 			}}
 			service := &legacyServiceClient{
 				searchOnViewStream: func(ctx context.Context, node qviews.WorkNode, _ *viewpb.SearchOnViewRequest) (searchreducestream.ReduceStream, error) {

@@ -2,11 +2,17 @@ package queryclient
 
 import (
 	"context"
+	"fmt"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
@@ -15,6 +21,8 @@ import (
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 // Existing reducer/MVCC tests isolate discovery while keeping explicit routing.
@@ -123,7 +131,7 @@ func TestShardFailoverRechecksDeadNodesAfterVersionChange(t *testing.T) {
 		}
 		plan := newTestSearchQueryPlan(id, &viewpb.QueryPlanMVCC{GrowingTimetick: 123, TransformingTimetick: 123})
 		plan.WorkNodes = []*viewpb.QueryPlanWorkNode{{Node: &viewpb.QueryPlanWorkNode_QueryNode{QueryNode: &viewpb.QueryWorkNode{NodeId: node}}}}
-		return &viewpb.GetQueryPlanResponse{Plan: plan}, nil
+		return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}, nil
 	}).Build()
 	defer planPatch.UnPatch()
 	rpcPatch := mockey.Mock((*fakeViewQueryServiceClient).SearchOnView).To(func(_ *fakeViewQueryServiceClient, _ context.Context, node qviews.WorkNode, _ *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
@@ -164,7 +172,7 @@ func TestShardFailoverTriesHealthyReplica(t *testing.T) {
 				selected = append(selected, id.ReplicaID)
 				plan := newTestSearchQueryPlan(id, &viewpb.QueryPlanMVCC{})
 				plan.WorkNodes = []*viewpb.QueryPlanWorkNode{{Node: &viewpb.QueryPlanWorkNode_QueryNode{QueryNode: &viewpb.QueryWorkNode{NodeId: id.ReplicaID + 10}}}}
-				return &viewpb.GetQueryPlanResponse{Plan: plan}, nil
+				return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}, nil
 			}).Build()
 			defer planPatch.UnPatch()
 			rpcPatch := mockey.Mock((*fakeViewQueryServiceClient).SearchOnView).To(func(_ *fakeViewQueryServiceClient, _ context.Context, node qviews.WorkNode, _ *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
@@ -208,7 +216,7 @@ func TestShardRetriesOlderHandoffViewWithoutDirectoryChange(t *testing.T) {
 					plan.Version = latest.IntoProto()
 					plan.WorkNodes[0].GetQueryNode().NodeId = 12
 				}
-				return &viewpb.GetQueryPlanResponse{Plan: plan}, nil
+				return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}, nil
 			}).Build()
 			defer patch.UnPatch()
 			client := newShardViewQueryClient(3, source, nil)
@@ -254,7 +262,7 @@ func TestShardReconsidersMissingSessionOnResolverUpdate(t *testing.T) {
 	planPatch := mockey.Mock((*fakeQueryPlanClient).GetQueryPlan).To(func(_ *fakeQueryPlanClient, _ context.Context, id qviews.ShardID, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 		plan := newTestSearchQueryPlan(id, &viewpb.QueryPlanMVCC{})
 		plan.WorkNodes = []*viewpb.QueryPlanWorkNode{{Node: &viewpb.QueryPlanWorkNode_QueryNode{QueryNode: &viewpb.QueryWorkNode{NodeId: 11}}}}
-		return &viewpb.GetQueryPlanResponse{Plan: plan}, nil
+		return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}, nil
 	}).Build()
 	defer planPatch.UnPatch()
 	rpcPatch := mockey.Mock((*fakeViewQueryServiceClient).SearchOnView).To(func(_ *fakeViewQueryServiceClient, _ context.Context, _ qviews.WorkNode, _ *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
@@ -365,4 +373,283 @@ func TestGenericAndLegacyShareReplicaRouter(t *testing.T) {
 
 func testCollectionLoaded(context.Context) (time.Time, error) {
 	return time.Now().Add(loadStateCheckInterval), nil
+}
+
+func mirroredTestPlan(shard qviews.ShardID, req *viewpb.GetQueryPlanRequest) *viewpb.GetQueryPlanResponse {
+	resp := adaptiveTestPlan(shard)
+	if req.GetLegacyRetrieveRequest() != nil {
+		resp.Primary.Plan.Request = &viewpb.QueryPlan_LegacyRetrieveRequest{LegacyRetrieveRequest: proto.CloneOf(req.GetLegacyRetrieveRequest())}
+	}
+	resp.Primary.Plan.Version.QueryVersion = 1
+	mirror := proto.CloneOf(resp.Primary.Plan)
+	mirror.Version.QueryVersion = 2
+	mirror.WorkNodes[0].GetQueryNode().NodeId = 12
+	resp.Mirror = &viewpb.MirrorExecution{Target: &viewpb.PlannedQuery{Plan: mirror, ExecutionSummary: &viewpb.ExecutionSummary{GlobalOptimizer: &viewpb.GlobalOptimizerExecutionSummary{Flags: 2}}}}
+	return resp
+}
+
+func TestMirrorBatchRace(t *testing.T) {
+	paramtable.Init()
+	for _, adaptive := range []bool{false, true} {
+		for _, op := range []string{"search", "query"} {
+			for _, outcome := range []string{"source", "timeout", "no warmup", "unknown mode", "target", "source failure", "target failure", "both fail", "caller cancel"} {
+				t.Run(fmt.Sprintf("adaptive=%t/%s/%s", adaptive, op, outcome), func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						ctx, cancel := context.WithCancel(t.Context())
+						defer cancel()
+						var plans atomic.Int32
+						planner := &adaptiveTestPlanner{plan: func(_ context.Context, shard qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+							n := plans.Add(1)
+							resp := mirroredTestPlan(shard, req)
+							resp.Mirror.WarmupTimeoutMs = 2500
+							if outcome == "unknown mode" {
+								resp.Mirror.Mode = viewpb.MirrorExecution_Mode(999)
+							}
+							if outcome == "no warmup" {
+								resp.Mirror.WarmupTimeoutMs = 0
+							}
+							if n > 1 {
+								if !req.BypassHandoff {
+									t.Error("retry should bypass handoff")
+								}
+								resp.Mirror = nil
+								resp.Primary.Plan.Version.QueryVersion = 3
+							}
+							return resp, nil
+						}}
+						release := []chan error{nil, make(chan error, 1), make(chan error, 1)}
+						finished := []chan error{nil, make(chan error, 1), make(chan error, 1)}
+						var calls atomic.Int32
+						run := func(ctx context.Context, version int64) error {
+							calls.Add(1)
+							if version == 3 {
+								return nil
+							}
+							var err error
+							select {
+							case err = <-release[version]:
+							case <-ctx.Done():
+								err = ctx.Err()
+							}
+							finished[version] <- err
+							return err
+						}
+						service := &adaptiveTestService{
+							search: func(ctx context.Context, _ qviews.WorkNode, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
+								v := req.Version.QueryVersion
+								return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success(), NumQueries: v}}, run(ctx, v)
+							},
+							query: func(ctx context.Context, _ qviews.WorkNode, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
+								v := req.Version.QueryVersion
+								return &viewpb.QueryOnViewResponse{LegacyResults: &internalpb.RetrieveResults{Status: merr.Success(), AllRetrieveCount: v}}, run(ctx, v)
+							},
+						}
+						client := adaptiveTestClient(planner, service)
+						if !adaptive {
+							client.selectionConfig = nil
+						}
+						search, query := newLegacySearchCollector(), newLegacyQueryCollector()
+						var retained *ShardPlan
+						var err error
+						returned := make(chan struct{})
+						go func() {
+							defer close(returned)
+							if op == "search" {
+								retained, err = client.Search(ctx, &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{}, Reducer: search})
+							} else {
+								retained, err = client.Query(ctx, &ShardQueryRequest{VChannel: "channel", Req: &internalpb.RetrieveRequest{}, Reducer: query})
+							}
+						}()
+						synctest.Wait()
+						if outcome == "unknown mode" {
+							require.EqualValues(t, 1, calls.Load())
+						} else {
+							require.EqualValues(t, 2, calls.Load())
+						}
+						if outcome == "timeout" {
+							// While still racing, B retains the caller's full execution budget.
+							time.Sleep(7 * time.Second)
+							synctest.Wait()
+							require.Empty(t, finished[2])
+						}
+						failure := status.Error(codes.Unavailable, "worker unavailable")
+						want := int64(1)
+						switch outcome {
+						case "source", "timeout", "no warmup", "unknown mode":
+							release[1] <- nil
+						case "target":
+							want = 2
+							release[2] <- nil
+						case "source failure", "target failure", "both fail":
+							first := 1
+							if outcome == "target failure" {
+								first = 2
+							}
+							release[first] <- failure
+							synctest.Wait()
+							select {
+							case <-returned:
+								t.Fatal("returned before sibling completed")
+							default:
+							}
+							want = int64(3 - first)
+							if outcome == "both fail" {
+								release[3-first] <- failure
+								want = 3
+							} else {
+								release[3-first] <- nil
+							}
+						case "caller cancel":
+							cancel()
+						}
+						<-returned
+						// Cancel the original request immediately after it returns, as a Proxy caller would.
+						cancel()
+						synctest.Wait()
+						if outcome == "caller cancel" {
+							require.ErrorIs(t, err, context.Canceled)
+							for i := 1; i <= 2; i++ {
+								require.ErrorIs(t, <-finished[i], context.Canceled)
+							}
+							return
+						}
+						require.NoError(t, err)
+						require.Equal(t, want, retained.Version.QueryVersion)
+						if want == 2 {
+							require.EqualValues(t, 2, retained.ExecutionSummary.GetGlobalOptimizer().GetFlags())
+							require.EqualValues(t, 12, retained.Selections[0].GetQueryNode().GetNodeId())
+						}
+						id := retained.ShardID.String()
+						if op == "search" {
+							require.Len(t, search.results[id], 1)
+							require.Equal(t, want, search.results[id][0].NumQueries)
+						} else {
+							require.Len(t, query.results[id], 1)
+							require.Equal(t, want, query.results[id][0].AllRetrieveCount)
+						}
+						if outcome == "both fail" {
+							require.EqualValues(t, 2, plans.Load())
+						} else {
+							require.EqualValues(t, 1, plans.Load())
+						}
+						switch outcome {
+						case "source", "timeout":
+							time.Sleep(2499 * time.Millisecond)
+							synctest.Wait()
+							select {
+							case <-finished[2]:
+								t.Fatal("target stopped before warmup deadline")
+							default:
+							}
+							if outcome == "source" {
+								release[2] <- nil
+								require.NoError(t, <-finished[2])
+							} else {
+								time.Sleep(time.Millisecond)
+								require.ErrorIs(t, <-finished[2], context.Canceled)
+							}
+						case "no warmup":
+							require.ErrorIs(t, <-finished[2], context.Canceled)
+						case "target":
+							require.ErrorIs(t, <-finished[1], context.Canceled)
+						}
+					})
+				})
+			}
+		}
+	}
+}
+
+func TestDualPlanFailureAfterPrimaryOverload(t *testing.T) {
+	primaryErr := merr.WrapErrTooManyRequests(200, "primary queue")
+	for _, tc := range []struct {
+		name        string
+		targetErr   error
+		wantVersion int64
+	}{
+		{"retryable target", status.Error(codes.Unavailable, "target unavailable"), 2},
+		{"overloaded target", merr.WrapErrTooManyRequests(201, "target queue"), 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := mirroredTestPlan(qviews.ShardID{ReplicaID: 1, VChannel: "channel"}, &viewpb.GetQueryPlanRequest{})
+			params := &shardExecParams{newAttempt: func() *shardBranchAttempt {
+				return &shardBranchAttempt{dispatchNode: func(_ context.Context, _ qviews.WorkNode, plan *viewpb.QueryPlan, _ qviews.ShardID) error {
+					if plan.Version.QueryVersion == 1 {
+						return primaryErr
+					}
+					return tc.targetErr
+				}}
+			}}
+			client := &shardViewQueryClient{}
+			result := client.executeDualPlan(t.Context(), nil, resp, nil, params)
+			require.Equal(t, tc.wantVersion, result.plan.Version.QueryVersion)
+			require.EqualValues(t, 2, result.mirrorVersion.QueryVersion)
+			require.Equal(t, tc.wantVersion == 1, isOverloadErr(result.err))
+		})
+	}
+}
+
+func TestDeadMirrorWorkerRunsOnlyPrimary(t *testing.T) {
+	resp := mirroredTestPlan(qviews.ShardID{ReplicaID: 1, VChannel: "channel"}, &viewpb.GetQueryPlanRequest{})
+	s := &shardViewQueryClient{}
+	params := &shardExecParams{
+		newAttempt: func() *shardBranchAttempt { t.Fatal("dead mirror dispatched"); return nil },
+		dispatchNode: func(_ context.Context, node qviews.WorkNode, _ *viewpb.QueryPlan, _ qviews.ShardID) error {
+			require.EqualValues(t, 11, node.(qviews.QueryNode).ID)
+			return nil
+		},
+	}
+	result := s.executeDualPlan(t.Context(), nil, resp, map[int64]struct{}{12: {}}, params)
+	require.NoError(t, result.err)
+	require.EqualValues(t, 1, result.plan.Version.QueryVersion)
+}
+
+func TestFailedMirrorAtMaximumWaitsForSessionRevision(t *testing.T) {
+	paramtable.Init()
+	for _, adaptive := range []bool{false, true} {
+		t.Run(fmt.Sprintf("adaptive=%t", adaptive), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				changed := make(chan struct{})
+				var planned atomic.Int32
+				planner := &adaptiveTestPlanner{plan: func(_ context.Context, shard qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+					planned.Add(1)
+					resp := mirroredTestPlan(shard, req)
+					if req.BypassHandoff {
+						resp.Primary.Plan = resp.Mirror.Target.Plan
+						resp.Mirror = nil
+					}
+					return resp, nil
+				}}
+				var calls atomic.Int32
+				service := &adaptiveTestService{search: func(_ context.Context, _ qviews.WorkNode, _ *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
+					calls.Add(1)
+					select {
+					case <-changed:
+						return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success()}}, nil
+					default:
+					}
+					return nil, &viewerror.NodeSessionUnavailable{Cause: viewerror.ConvertViewError("SearchOnView", picker.ErrSubConnNotExist), Changed: changed}
+				}}
+				client := adaptiveTestClient(planner, service)
+				if !adaptive {
+					client.selectionConfig = nil
+				}
+				client.replicas.channels["channel"].snapshot.Replicas = []qviews.Replica{{ReplicaID: 1, MaxUpViewVersion: qviews.QueryViewVersion{QueryVersion: 2}}}
+				result := make(chan error, 1)
+				go func() {
+					_, err := client.Search(t.Context(), &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{}, Reducer: newLegacySearchCollector()})
+					result <- err
+				}()
+				synctest.Wait()
+				time.Sleep(2 * replicaRetryInterval)
+				synctest.Wait()
+				require.EqualValues(t, 1, planned.Load(), "both available versions already failed")
+				require.EqualValues(t, 2, calls.Load())
+				close(changed)
+				require.NoError(t, <-result)
+				require.EqualValues(t, 2, planned.Load())
+				require.EqualValues(t, 3, calls.Load())
+			})
+		})
+	}
 }

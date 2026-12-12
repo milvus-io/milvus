@@ -554,10 +554,22 @@ func (s *snShardView) tryAcquireUpViewForSchema(ctx context.Context, schema *int
 		}
 	}
 	if selected != nil {
+		var mirrorVersion qviews.QueryViewVersion
+		var mirror *snViewEntry
 		if !bypassHandoff {
-			selectedVersion, selected = s.selectHandoffLocked(selectedVersion, selected)
+			selectedVersion, selected, mirrorVersion, mirror = s.selectHandoffLocked(selectedVersion, selected)
 		}
-		return s.newQueryViewLeaseLocked(selectedVersion, selected, true), nil, nil
+		lease := s.newQueryViewLeaseLocked(selectedVersion, selected, true)
+		if mirror != nil {
+			shadow := s.newQueryViewLeaseLocked(mirrorVersion, mirror, true)
+			lease.Mirror = shadow
+			release := lease.Release
+			lease.Release = func() {
+				release()
+				shadow.Release()
+			}
+		}
+		return lease, nil, nil
 	}
 	if recovering {
 		return nil, s.recoveryChangedLocked(), nil

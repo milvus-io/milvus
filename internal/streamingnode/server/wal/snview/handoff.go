@@ -14,14 +14,21 @@ import (
 // linearHandoff holds no resource references. Existing serving leases alone decide
 // whether the source remains eligible. Recovery deliberately does not restore it.
 type linearHandoff struct {
-	source   qviews.QueryViewVersion
-	started  time.Time
-	duration time.Duration
-	initial  float64
+	policy         paramtable.HandoffPolicy
+	mirrorDuration time.Duration
+	mirrorRatio    float64
+	source         qviews.QueryViewVersion
+	started        time.Time
+	duration       time.Duration
+	initial        float64
+}
+
+func (w *linearHandoff) totalDuration() time.Duration {
+	return w.mirrorDuration + w.duration
 }
 
 func (w *linearHandoff) targetWeight(now time.Time) float64 {
-	progress := min(1.0, max(0.0, float64(now.Sub(w.started))/float64(w.duration)))
+	progress := min(1.0, max(0.0, float64(now.Sub(w.started)-w.mirrorDuration)/float64(w.duration)))
 	return w.initial + (1-w.initial)*progress
 }
 
@@ -52,12 +59,23 @@ func handoffMinimumDataVersion(entry *snViewEntry) qviews.DataVersion {
 // Called exactly once for a persisted Ready -> Up transition, under shard.mu.
 func (s *snShardView) startHandoffLocked(version qviews.QueryViewVersion, target *snViewEntry) {
 	cfg := &paramtable.Get().QueryViewCfg
-	if cfg.GetHandoffPolicy() != paramtable.HandoffPolicyLinear {
+	policy := cfg.GetHandoffPolicy()
+	if policy == paramtable.HandoffPolicyImmediate {
 		return
 	}
-	duration := cfg.LinearHandoffDuration.GetAsDurationByParse()
-	initial := cfg.LinearHandoffInitialRatio.GetAsFloat()
-	if duration <= 0 || !(initial >= 0 && initial < 1) {
+	initial, ratio, valid := cfg.GetHandoffRatios(policy)
+	if !valid {
+		return
+	}
+	linearDuration := cfg.LinearHandoffDuration.GetAsDurationByParse()
+	if policy == paramtable.HandoffPolicyMirroringLinear {
+		linearDuration = cfg.MirroringLinearLinearDuration.GetAsDurationByParse()
+	}
+	handoff := &linearHandoff{policy: policy, duration: max(0, linearDuration), initial: initial, mirrorRatio: ratio}
+	if policy == paramtable.HandoffPolicyMirroringLinear && ratio > 0 {
+		handoff.mirrorDuration = max(0, cfg.MirroringLinearMirrorDuration.GetAsDurationByParse())
+	}
+	if handoff.totalDuration() <= 0 {
 		return
 	}
 	minDV := handoffMinimumDataVersion(target)
@@ -82,7 +100,11 @@ func (s *snShardView) startHandoffLocked(version qviews.QueryViewVersion, target
 	}
 	now := time.Now()
 	started := now
-	if source.handoff != nil && source.handoff.targetWeight(now) < 1 {
+	if previous := source.handoff; previous != nil && now.Sub(previous.started) >= previous.totalDuration() {
+		source.handoff = nil
+		metrics.QVHandoffWindows.WithLabelValues("elapsed").Inc()
+	}
+	if source.handoff != nil {
 		// Replace an in-progress target, retaining its source when still eligible.
 		// Carry the original start time so repeated replacements cannot keep the
 		// source alive past one handoff window; never stack traffic distributions.
@@ -96,29 +118,35 @@ func (s *snShardView) startHandoffLocked(version qviews.QueryViewVersion, target
 			started = previousStarted
 		}
 	}
-	handoff := &linearHandoff{source: source.View.QueryViewKey().QueryViewVersion, started: started, duration: duration, initial: initial}
-	if handoff.targetWeight(now) >= 1 {
+	handoff.source = source.View.QueryViewKey().QueryViewVersion
+	handoff.started = started
+	if now.Sub(started) >= handoff.totalDuration() {
 		return
 	}
 	target.handoff = handoff
 	metrics.QVHandoffWindows.WithLabelValues("started").Inc()
-	mlog.Info(s.ctx, "query view handoff started", mlog.String("shard", s.shardID.String()), mlog.String("source", target.handoff.source.String()), mlog.String("target", version.String()), mlog.Duration("duration", duration), mlog.Float64("initialRatio", initial))
+	mlog.Info(s.ctx, "query view handoff started", mlog.String("shard", s.shardID.String()), mlog.String("source", target.handoff.source.String()), mlog.String("target", version.String()), mlog.Duration("duration", handoff.totalDuration()), mlog.Float64("initialRatio", initial))
 }
 
 // Caller has advanced all pending Down entries under shard.mu. Each planning
 // attempt samples once; explicit-version execution bypasses this selector.
-func (s *snShardView) selectHandoffLocked(version qviews.QueryViewVersion, target *snViewEntry) (qviews.QueryViewVersion, *snViewEntry) {
+func (s *snShardView) selectHandoffLocked(version qviews.QueryViewVersion, target *snViewEntry) (qviews.QueryViewVersion, *snViewEntry, qviews.QueryViewVersion, *snViewEntry) {
 	w := target.handoff
 	if w == nil {
-		return version, target
+		return version, target, qviews.QueryViewVersion{}, nil
 	}
 	source := s.views[w.source]
-	weight := w.targetWeight(time.Now())
+	policy := paramtable.Get().QueryViewCfg.GetHandoffPolicy()
+	if policy == paramtable.HandoffPolicyLinear && w.policy == paramtable.HandoffPolicyMirroringLinear {
+		w.policy, w.mirrorDuration, w.mirrorRatio = policy, 0, 0
+	}
+	now := time.Now()
+	elapsed := now.Sub(w.started)
 	reason := ""
 	switch {
-	case paramtable.Get().QueryViewCfg.GetHandoffPolicy() != paramtable.HandoffPolicyLinear:
+	case policy == paramtable.HandoffPolicyImmediate:
 		reason = "policy_changed"
-	case weight >= 1:
+	case elapsed >= w.totalDuration():
 		reason = "elapsed"
 	case source == nil || source.servingView == nil || source.leaseDisabled || source.sm.State() != qviews.QueryViewStateUp:
 		reason = "source_unavailable"
@@ -127,12 +155,19 @@ func (s *snShardView) selectHandoffLocked(version qviews.QueryViewVersion, targe
 		metrics.QVHandoffWindows.WithLabelValues(reason).Inc()
 		mlog.Info(s.ctx, "query view handoff ended", mlog.String("shard", s.shardID.String()), mlog.String("target", version.String()), mlog.String("reason", reason))
 		target.handoff = nil
-		return version, target
+		return version, target, qviews.QueryViewVersion{}, nil
 	}
-	if rand.Float64() >= weight {
+	if elapsed < w.mirrorDuration {
 		metrics.QVHandoffPlans.WithLabelValues("source").Inc()
-		return w.source, source
+		if rand.Float64() < w.mirrorRatio {
+			return w.source, source, version, target
+		}
+		return w.source, source, qviews.QueryViewVersion{}, nil
+	}
+	if rand.Float64() >= w.targetWeight(now) {
+		metrics.QVHandoffPlans.WithLabelValues("source").Inc()
+		return w.source, source, qviews.QueryViewVersion{}, nil
 	}
 	metrics.QVHandoffPlans.WithLabelValues("target").Inc()
-	return version, target
+	return version, target, qviews.QueryViewVersion{}, nil
 }

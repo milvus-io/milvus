@@ -364,12 +364,39 @@ message GetMVCCTimestampResponse {
     QueryPlanMVCC mvcc = 1;
 }
 
-message GetQueryPlanResponse {
+// PlannedQuery is one self-contained Phase 1 planning output for a single QueryView.
+// Primary and mirror targets share this exact structure.
+message PlannedQuery {
     QueryPlan plan = 1;
     GrowingInlineResponse growing_inline_response = 2;
     ExecutionSummary execution_summary = 3;
     // Consumed by QueryViewClient; not part of the reusable worker plan.
     QueryPlanClientOptimizeInfo client_optimize_info = 4;
+}
+
+// MirrorExecution attaches a secondary target plan and its execution policy.
+// SN owns handoffPolicy configuration and delivers warmup_timeout_ms here so
+// Proxy stays a stateless executor.
+message MirrorExecution {
+    enum Mode {
+        // Race primary and target; first success returns. If primary wins,
+        // target continues warming up in the background for warmup_timeout_ms;
+        // if target wins, primary is canceled immediately.
+        RACE_FIRST_WIN = 0;
+    }
+    Mode mode = 1;
+    PlannedQuery target = 2;
+    // Time allowed for target to finish warming up in the background after
+    // primary wins (milliseconds). Non-positive cancels target immediately.
+    int64 warmup_timeout_ms = 3;
+}
+
+message GetQueryPlanResponse {
+    PlannedQuery primary = 1;
+    // Optional secondary execution during handoff warmup.
+    // Callers that do not support mirroring (e.g. streaming, statistics)
+    // execute primary only.
+    MirrorExecution mirror = 2;
 }
 
 // Diagnostic facts for the successful execution attempt, never execution controls.
