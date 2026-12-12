@@ -3418,27 +3418,25 @@ class SegmentExpr : public Expr {
                                               std::move(valid_result));
     }
 
-    // Move or slice a locally-owned cached bitmap.
-    // When execute_all_at_once_, moves the bitmap content to avoid a copy.
-    // WARNING: Only use on non-shared bitmaps (not from ExprResCacheManager).
+    // Move or slice a private bitmap pair, retaining its owners (and any
+    // materialization lease) when transferring the buffers to the output.
     VectorPtr
-    MoveOrSliceBitmap(TargetBitmap& cached_res,
-                      TargetBitmap& cached_valid_res,
+    MoveOrSliceBitmap(const std::shared_ptr<TargetBitmap>& cached_res,
+                      const std::shared_ptr<TargetBitmap>& cached_valid_res,
                       int64_t pos,
                       int64_t size) {
         if (execute_all_at_once_) {
-            return std::make_shared<ColumnVector>(std::move(cached_res),
-                                                  std::move(cached_valid_res));
+            return ExprCacheHelper::MoveToColumn(cached_res, cached_valid_res);
         }
         TargetBitmap result;
         TargetBitmap valid_result;
-        result.append(cached_res, pos, size);
-        valid_result.append(cached_valid_res, pos, size);
+        result.append(*cached_res, pos, size);
+        valid_result.append(*cached_valid_res, pos, size);
         return std::make_shared<ColumnVector>(std::move(result),
                                               std::move(valid_result));
     }
 
-    // Overload for paths where valid bitmap is always all-true.
+    // Local, uncharged bitmap paths where validity is always all-true.
     VectorPtr
     MoveOrSliceBitmap(TargetBitmap& cached_res, int64_t pos, int64_t size) {
         if (execute_all_at_once_) {

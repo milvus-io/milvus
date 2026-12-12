@@ -5007,6 +5007,7 @@ type queryNodeConfig struct {
 	ExprResCacheMode                         ParamItem `refreshable:"true"`
 	ExprResCacheMinEvalDurationUs            ParamItem `refreshable:"true"`
 	ExprResCacheAdmissionThreshold           ParamItem `refreshable:"true"`
+	ExprResCacheAdmissionDecayInterval       ParamItem `refreshable:"true"`
 	ExprResCacheMaterializationMaxBytes      ParamItem `refreshable:"true"`
 	ExprResCacheMemMaxBytes                  ParamItem `refreshable:"true"`
 	ExprResCacheMemCompressionEnabled        ParamItem `refreshable:"true"`
@@ -6767,6 +6768,21 @@ user-task-polling:
 		Export:       true,
 	}
 	p.ExprResCacheAdmissionThreshold.Init(base.mgr)
+
+	p.ExprResCacheAdmissionDecayInterval = ParamItem{
+		Key:          "queryNode.exprCache.admissionDecayInterval",
+		Version:      "3.0.0",
+		DefaultValue: "100000",
+		Doc:          "per-process admission observations between frequency halvings; hits do not count. Invalid/non-positive values use 100000. Refresh rebuilds the cache.",
+		Export:       true,
+		Formatter: func(v string) string {
+			if getAsInt64(v) <= 0 {
+				return "100000"
+			}
+			return v
+		},
+	}
+	p.ExprResCacheAdmissionDecayInterval.Init(base.mgr)
 
 	p.ExprResCacheDiskMaxBytes = ParamItem{
 		Key:          "queryNode.exprCache.disk.maxBytes",
