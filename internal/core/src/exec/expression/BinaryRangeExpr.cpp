@@ -186,7 +186,11 @@ PhyBinaryRangeFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
                     break;
                 }
                 case proto::plan::GenericValue::ValCase::kFloatVal: {
-                    result = ExecRangeVisitorImplForArray<double>(context);
+                    if (expr_->column_.element_type_ == DataType::FLOAT) {
+                        result = ExecRangeVisitorImplForArray<float>(context);
+                    } else {
+                        result = ExecRangeVisitorImplForArray<double>(context);
+                    }
                     break;
                 }
                 case proto::plan::GenericValue::ValCase::kStringVal: {

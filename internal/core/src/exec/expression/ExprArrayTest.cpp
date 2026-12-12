@@ -3940,8 +3940,8 @@ TEST(Expr, TestArrayInTerm) {
             {"float_array[0] in [1.23, 124.31]",
              "float",
              [](milvus::Array& array) {
-                 auto val = array.get_data_unchecked<double>(0);
-                 return val == 1.23 || val == 124.31;
+                 auto val = array.get_data_unchecked<float>(0);
+                 return val == 1.23f || val == 124.31f;
              }},
             // term_expr: float_array[0] in [] (empty list)
             {"float_array[0] in []",
@@ -8523,4 +8523,132 @@ TEST(StructSubFieldOutput, GrowingSegmentWrittenBeforeSubFieldsWereAdded) {
     }
     CheckMergedSearchOutput({&sealed_absent, &mixed}, f);
     CheckMergedSearchOutput({&mixed, &absent, &sealed_absent}, f);
+}
+
+TEST(Expr, TestIndexedFloatArrayTermAndBinaryRangePrecision) {
+    auto schema = std::make_shared<Schema>();
+    auto i64_fid = schema->AddDebugField("id", DataType::INT64);
+    auto float_array_fid =
+        schema->AddDebugField("float_array", DataType::ARRAY, DataType::FLOAT);
+    schema->set_primary_field_id(i64_fid);
+
+    auto seg = CreateGrowingSegment(schema, empty_index_meta);
+    constexpr int N = 4;
+    auto raw_data = DataGen(schema, N, 7, 0, 1, 3);
+
+    bool replaced_array_field = false;
+    for (int i = 0; i < raw_data.raw_->fields_data_size(); ++i) {
+        auto* field_data = raw_data.raw_->mutable_fields_data(i);
+        if (field_data->field_id() != float_array_fid.get()) {
+            continue;
+        }
+        auto* arrays =
+            field_data->mutable_scalars()->mutable_array_data()->mutable_data();
+        arrays->Clear();
+
+        arrays->Add()->mutable_float_data()->add_data(0.1f);
+        arrays->Add()->mutable_float_data()->add_data(0.2f);
+        arrays->Add()->mutable_float_data()->add_data(0.3f);
+        arrays->Add();  // empty array: index 0 is out of bounds
+        replaced_array_field = true;
+        break;
+    }
+    ASSERT_TRUE(replaced_array_field);
+
+    seg->PreInsert(N);
+    seg->Insert(0,
+                N,
+                raw_data.row_ids_.data(),
+                raw_data.timestamps_.data(),
+                std::make_shared<InsertRecordProto>(*raw_data.raw_));
+    auto seg_promote = dynamic_cast<SegmentGrowingImpl*>(seg.get());
+    ASSERT_NE(seg_promote, nullptr);
+
+    auto make_double = [](double v) {
+        proto::plan::GenericValue val;
+        val.set_float_val(v);
+        return val;
+    };
+
+    auto eval_expr = [&](const expr::TypedExprPtr& expr) {
+        auto plan =
+            std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID, expr);
+        return ExecuteQueryExpr(plan, seg_promote, N, MAX_TIMESTAMP);
+    };
+
+    auto col0 = expr::ColumnInfo(
+        float_array_fid, DataType::ARRAY, DataType::FLOAT, {"0"});
+    auto col5 = expr::ColumnInfo(
+        float_array_fid, DataType::ARRAY, DataType::FLOAT, {"5"});
+
+    // UnaryRange(Equal, 0.1) OR UnaryRange(Equal, 0.2) must match TermExpr([0.1, 0.2]).
+    auto eq1 = std::make_shared<expr::UnaryRangeFilterExpr>(
+        col0,
+        proto::plan::OpType::Equal,
+        make_double(0.1),
+        std::vector<proto::plan::GenericValue>{});
+    auto eq2 = std::make_shared<expr::UnaryRangeFilterExpr>(
+        col0,
+        proto::plan::OpType::Equal,
+        make_double(0.2),
+        std::vector<proto::plan::GenericValue>{});
+    auto or_eq_expr = std::make_shared<expr::LogicalBinaryExpr>(
+        expr::LogicalBinaryExpr::OpType::Or, eq1, eq2);
+    auto term = std::make_shared<expr::TermFilterExpr>(
+        col0,
+        std::vector<proto::plan::GenericValue>{make_double(0.1),
+                                               make_double(0.2)},
+        false);
+
+    auto or_res = eval_expr(or_eq_expr);
+    auto term_res = eval_expr(term);
+    ASSERT_EQ(or_res.size(), N);
+    ASSERT_EQ(term_res.size(), N);
+    for (int i = 0; i < N; ++i) {
+        EXPECT_EQ(term_res[i], or_res[i]) << "row " << i;
+    }
+    EXPECT_TRUE(term_res[0]);
+    EXPECT_TRUE(term_res[1]);
+    EXPECT_FALSE(term_res[2]);
+    EXPECT_FALSE(term_res[3]);
+
+    // 0.1 <= float_array[0] <= 0.1 via BinaryRangeExpr must match float32(0.1).
+    auto bin_range = std::make_shared<expr::BinaryRangeFilterExpr>(
+        col0, make_double(0.1), make_double(0.1), true, true);
+    auto bin_res = eval_expr(bin_range);
+    ASSERT_EQ(bin_res.size(), N);
+    EXPECT_TRUE(bin_res[0]);
+    EXPECT_FALSE(bin_res[1]);
+    EXPECT_FALSE(bin_res[2]);
+    EXPECT_FALSE(bin_res[3]);
+
+    // 0.1 < float_array[0] < 0.2 must exclude both 0.1f and 0.2f.
+    auto strict_range = std::make_shared<expr::BinaryRangeFilterExpr>(
+        col0, make_double(0.1), make_double(0.2), false, false);
+    auto strict_res = eval_expr(strict_range);
+    for (int i = 0; i < N; ++i) {
+        EXPECT_FALSE(strict_res[i]) << "row " << i;
+    }
+
+    // Out-of-bounds element access under NOT must stay UNKNOWN (false).
+    auto oob_term = std::make_shared<expr::TermFilterExpr>(
+        col5,
+        std::vector<proto::plan::GenericValue>{make_double(0.1),
+                                               make_double(0.2)},
+        false);
+    auto not_oob_term = std::make_shared<expr::LogicalUnaryExpr>(
+        expr::LogicalUnaryExpr::OpType::LogicalNot, oob_term);
+    auto not_oob_term_res = eval_expr(not_oob_term);
+    for (int i = 0; i < N; ++i) {
+        EXPECT_FALSE(not_oob_term_res[i]) << "row " << i;
+    }
+
+    auto oob_range = std::make_shared<expr::BinaryRangeFilterExpr>(
+        col5, make_double(0.1), make_double(0.2), true, true);
+    auto not_oob_range = std::make_shared<expr::LogicalUnaryExpr>(
+        expr::LogicalUnaryExpr::OpType::LogicalNot, oob_range);
+    auto not_oob_range_res = eval_expr(not_oob_range);
+    for (int i = 0; i < N; ++i) {
+        EXPECT_FALSE(not_oob_range_res[i]) << "row " << i;
+    }
 }

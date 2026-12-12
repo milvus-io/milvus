@@ -147,7 +147,11 @@ PhyTermFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
                     result = ExecVisitorImplTemplateArray<int64_t>(context);
                     break;
                 case proto::plan::GenericValue::ValCase::kFloatVal:
-                    result = ExecVisitorImplTemplateArray<double>(context);
+                    if (expr_->column_.element_type_ == DataType::FLOAT) {
+                        result = ExecVisitorImplTemplateArray<float>(context);
+                    } else {
+                        result = ExecVisitorImplTemplateArray<double>(context);
+                    }
                     break;
                 case proto::plan::GenericValue::ValCase::kStringVal:
                     result = ExecVisitorImplTemplateArray<std::string>(context);
@@ -808,25 +812,25 @@ PhyTermFilterExpr::ExecTermJsonFieldInVariable(EvalCtx& context) {
             return;
         }
         auto executor = [&](size_t i) {
-            if constexpr (std::is_same_v<GetType, std::int64_t>) {
+            if constexpr (std::is_same_v<GetType, std::int64_t> ||
+                          std::is_same_v<GetType, double>) {
                 auto x_num = data[i].at_numeric(pointer);
                 if (x_num.error()) {
                     return std::make_pair(false, false);
                 }
                 auto n = x_num.value();
+                std::optional<ValueType> converted;
                 if (n.is_int64()) {
-                    return std::make_pair(true,
-                                          terms->In(ValueType(n.get_int64())));
+                    converted =
+                        ConvertJsonNumberExact<ValueType>(n.get_int64());
+                } else {
+                    auto dval = n.is_uint64()
+                                    ? static_cast<double>(n.get_uint64())
+                                    : n.get_double();
+                    converted = ConvertJsonNumberExact<ValueType>(dval);
                 }
-                // uint64 or double → compare as double, consistent with
-                // index/stats paths.
-                auto dval = n.is_uint64() ? static_cast<double>(n.get_uint64())
-                                          : n.get_double();
-                // if the term set is {1}, and the value is 1.1, we should
-                // not return true.
                 return std::make_pair(
-                    true,
-                    std::floor(dval) == dval && terms->In(ValueType(dval)));
+                    true, converted.has_value() && terms->In(*converted));
             } else {
                 auto x = data[i].template at<GetType>(pointer);
                 if (x.error()) {
@@ -1277,21 +1281,17 @@ PhyTermFilterExpr::DetermineExecPath() {
         return;
     }
 
+    if (data_type == DataType::JSON &&
+        std::any_of(
+            expr_->vals_.begin(), expr_->vals_.end(), [](const auto& val) {
+                return JsonNumericBoundRequiresPreciseInt64Comparison(val);
+            })) {
+        exec_path_ = ExprExecPath::RawData;
+        return;
+    }
+
     auto req = MakeIndexRequirement(RequiredReader::Predicate);
     req.value_type = field_type_ == DataType::JSON ? value_type_ : data_type;
-    if (data_type == DataType::JSON && !expr_->vals_.empty() &&
-        expr_->vals_[0].val_case() ==
-            proto::plan::GenericValue::ValCase::kInt64Val) {
-        if (std::any_of(expr_->vals_.begin(),
-                        expr_->vals_.end(),
-                        [this](const auto& val) {
-                            return !IsInt64SafeForJsonDoubleIndex(
-                                val.int64_val());
-                        })) {
-            exec_path_ = ExprExecPath::RawData;
-            return;
-        }
-    }
     SelectAndCreateIndexReader(req);
 }
 

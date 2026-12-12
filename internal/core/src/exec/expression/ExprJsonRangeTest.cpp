@@ -1261,3 +1261,166 @@ TEST_P(ExprTest, TestUnaryRangeJsonNullable) {
         }
     }
 }
+
+TEST(ExprJsonTermTest, PreciseFloatBoundAndExactTermNumericConversion) {
+    auto schema = std::make_shared<Schema>();
+    auto i64_fid = schema->AddDebugField("id", DataType::INT64);
+    auto json_fid = schema->AddDebugField("json", DataType::JSON);
+    schema->set_primary_field_id(i64_fid);
+
+    const std::vector<std::string> json_rows = {
+        R"({"a": 9007199254740991})",  // 0: 2^53 - 1
+        R"({"a": 9007199254740992})",  // 1: 2^53
+        R"({"a": 9007199254740993})",  // 2: 2^53 + 1
+        R"({"a": 1})",                 // 3: int64 1
+        R"({"a": 1.5})",               // 4: double 1.5
+        R"({"a": 1e300})",             // 5: double > INT64_MAX
+        R"({"a": -1e300})",            // 6: double < INT64_MIN
+        R"({"a": "str"})",             // 7: string (non-numeric)
+        R"({"a": null})",              // 8: json null
+        R"({})",                       // 9: missing key
+    };
+    const int N = static_cast<int>(json_rows.size());
+
+    auto seg = CreateGrowingSegment(schema, empty_index_meta);
+    auto raw_data = DataGen(schema, N, 0);
+    bool replaced = false;
+    for (int i = 0; i < raw_data.raw_->fields_data_size(); ++i) {
+        auto* field_data = raw_data.raw_->mutable_fields_data(i);
+        if (field_data->field_id() != json_fid.get()) {
+            continue;
+        }
+        auto* json_data = field_data->mutable_scalars()->mutable_json_data();
+        json_data->clear_data();
+        for (const auto& row : json_rows) {
+            json_data->add_data(row);
+        }
+        replaced = true;
+        break;
+    }
+    ASSERT_TRUE(replaced);
+
+    seg->PreInsert(N);
+    seg->Insert(0,
+                N,
+                raw_data.row_ids_.data(),
+                raw_data.timestamps_.data(),
+                std::make_shared<InsertRecordProto>(*raw_data.raw_));
+
+    auto col = expr::ColumnInfo(json_fid, DataType::JSON, {"a"});
+    auto eval_expr = [&](const expr::TypedExprPtr& expr) {
+        auto plan =
+            std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID, expr);
+        return ExecuteQueryExpr(plan, seg.get(), N, MAX_TIMESTAMP);
+    };
+    auto make_double = [](double v) {
+        proto::plan::GenericValue val;
+        val.set_float_val(v);
+        return val;
+    };
+    auto make_int64 = [](int64_t v) {
+        proto::plan::GenericValue val;
+        val.set_int64_val(v);
+        return val;
+    };
+
+    constexpr double kTwoPow53 = 9007199254740992.0;
+
+    // UnaryRangeExpr with kFloatVal(2^53) must distinguish 2^53 from 2^53 + 1.
+    auto unary_eq = std::make_shared<expr::UnaryRangeFilterExpr>(
+        col,
+        proto::plan::OpType::Equal,
+        make_double(kTwoPow53),
+        std::vector<proto::plan::GenericValue>{});
+    auto bin_eq = std::make_shared<expr::BinaryRangeFilterExpr>(
+        col, make_double(kTwoPow53), make_double(kTwoPow53), true, true);
+    auto unary_eq_res = eval_expr(unary_eq);
+    auto bin_eq_res = eval_expr(bin_eq);
+    for (int i = 0; i < N; ++i) {
+        EXPECT_EQ(unary_eq_res[i], bin_eq_res[i]) << "row " << i;
+    }
+    EXPECT_FALSE(unary_eq_res[0]);
+    EXPECT_TRUE(unary_eq_res[1]);
+    EXPECT_FALSE(unary_eq_res[2]);
+
+    auto unary_gt = std::make_shared<expr::UnaryRangeFilterExpr>(
+        col,
+        proto::plan::OpType::GreaterThan,
+        make_double(kTwoPow53),
+        std::vector<proto::plan::GenericValue>{});
+    auto unary_gt_res = eval_expr(unary_gt);
+    EXPECT_FALSE(unary_gt_res[0]);
+    EXPECT_FALSE(unary_gt_res[1]);
+    EXPECT_TRUE(unary_gt_res[2]);  // 2^53 + 1 > 2^53.0
+    EXPECT_TRUE(unary_gt_res[5]);  // 1e300 > 2^53.0
+    EXPECT_FALSE(unary_gt_res[7]);
+    EXPECT_FALSE(unary_gt_res[8]);
+    EXPECT_FALSE(unary_gt_res[9]);
+
+    auto unary_ne = std::make_shared<expr::UnaryRangeFilterExpr>(
+        col,
+        proto::plan::OpType::NotEqual,
+        make_double(kTwoPow53),
+        std::vector<proto::plan::GenericValue>{});
+    auto unary_ne_res = eval_expr(unary_ne);
+    EXPECT_TRUE(unary_ne_res[0]);
+    EXPECT_FALSE(unary_ne_res[1]);
+    EXPECT_TRUE(unary_ne_res[2]);  // 2^53 + 1 != 2^53.0
+    EXPECT_FALSE(unary_ne_res[7]);
+    EXPECT_FALSE(unary_ne_res[8]);
+    EXPECT_FALSE(unary_ne_res[9]);
+
+    // TermExpr with double IN list [1.5, 2^53.0] must not match int64 2^53 + 1.
+    auto double_term = std::make_shared<expr::TermFilterExpr>(
+        col,
+        std::vector<proto::plan::GenericValue>{make_double(1.5),
+                                               make_double(kTwoPow53)},
+        false);
+    auto double_term_res = eval_expr(double_term);
+    EXPECT_FALSE(double_term_res[0]);
+    EXPECT_TRUE(double_term_res[1]);
+    EXPECT_FALSE(double_term_res[2]);
+    EXPECT_FALSE(double_term_res[3]);
+    EXPECT_TRUE(double_term_res[4]);
+    EXPECT_FALSE(double_term_res[7]);
+    EXPECT_FALSE(double_term_res[8]);
+    EXPECT_FALSE(double_term_res[9]);
+
+    auto not_double_term = std::make_shared<expr::LogicalUnaryExpr>(
+        expr::LogicalUnaryExpr::OpType::LogicalNot, double_term);
+    auto not_double_term_res = eval_expr(not_double_term);
+    EXPECT_TRUE(not_double_term_res[0]);
+    EXPECT_FALSE(not_double_term_res[1]);
+    EXPECT_TRUE(not_double_term_res[2]);
+    EXPECT_TRUE(not_double_term_res[3]);
+    EXPECT_FALSE(not_double_term_res[4]);
+    EXPECT_FALSE(not_double_term_res[7]);  // string -> UNKNOWN
+    EXPECT_FALSE(not_double_term_res[8]);  // null -> UNKNOWN
+    EXPECT_FALSE(not_double_term_res[9]);  // missing -> UNKNOWN
+
+    // TermExpr with int64 IN list [1, 2] must handle out-of-range doubles safely.
+    auto int_term = std::make_shared<expr::TermFilterExpr>(
+        col,
+        std::vector<proto::plan::GenericValue>{make_int64(1), make_int64(2)},
+        false);
+    auto int_term_res = eval_expr(int_term);
+    EXPECT_FALSE(int_term_res[0]);
+    EXPECT_TRUE(int_term_res[3]);
+    EXPECT_FALSE(int_term_res[4]);
+    EXPECT_FALSE(int_term_res[5]);
+    EXPECT_FALSE(int_term_res[6]);
+    EXPECT_FALSE(int_term_res[7]);
+    EXPECT_FALSE(int_term_res[8]);
+    EXPECT_FALSE(int_term_res[9]);
+
+    auto not_int_term = std::make_shared<expr::LogicalUnaryExpr>(
+        expr::LogicalUnaryExpr::OpType::LogicalNot, int_term);
+    auto not_int_term_res = eval_expr(not_int_term);
+    EXPECT_FALSE(not_int_term_res[3]);
+    EXPECT_TRUE(not_int_term_res[4]);   // 1.5 is numeric and not in [1, 2]
+    EXPECT_TRUE(not_int_term_res[5]);   // 1e300 is numeric and not in [1, 2]
+    EXPECT_TRUE(not_int_term_res[6]);   // -1e300 is numeric and not in [1, 2]
+    EXPECT_FALSE(not_int_term_res[7]);  // string -> UNKNOWN
+    EXPECT_FALSE(not_int_term_res[8]);  // null -> UNKNOWN
+    EXPECT_FALSE(not_int_term_res[9]);  // missing -> UNKNOWN
+}
