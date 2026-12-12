@@ -140,10 +140,6 @@ func (s *viewQueryGrowingSegment) Load(context.Context) error { return nil }
 
 func (s *viewQueryGrowingSegment) Release(context.Context, ...releaseOption) {}
 
-func (s *viewQueryGrowingSegment) Reopen(context.Context, *querypb.SegmentLoadInfo) error {
-	return merr.WrapErrServiceInternalMsg("view query growing segment does not support Reopen")
-}
-
 func (s *viewQueryGrowingSegment) SetPKCandidate(pkoracle.Candidate) {}
 
 func (s *viewQueryGrowingSegment) PkCandidateExist() bool { return false }

@@ -57,6 +57,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
+	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -3902,16 +3903,47 @@ func TestDeltaSourceUnchangedOrderIndependent(t *testing.T) {
 	require.True(t, deltaSourceUnchanged(nil, &querypb.SegmentLoadInfo{}))
 }
 
+func TestPreparedReopenCapturesSchemaAndDiskIndexParams(t *testing.T) {
+	paramtable.Init()
+	schema := mock_segcore.GenTestCollectionSchema("collection_v1", schemapb.DataType_Int64, false)
+	schema.Version = 1
+	old := &querypb.SegmentLoadInfo{CollectionID: 10, SegmentID: 20, DataVersion: 1}
+	local := newReopenTestSegment(schema, old)
+	local.collection.setSchema(schema, 1, 100, 101)
+	info := &querypb.SegmentLoadInfo{
+		CollectionID: 10,
+		SegmentID:    20,
+		DataVersion:  2,
+		IndexInfos: []*querypb.FieldIndexInfo{{
+			FieldID: 100, IndexID: 1000, NumRows: 5000,
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: "DISKANN"},
+				{Key: common.DimKey, Value: "128"},
+			},
+		}},
+	}
+	stop := merr.WrapErrCollectionSchemaVersionNotReady("collection_v1", 0, 1)
+	prepare := mockey.Mock(segcore.PrepareSegmentLoadPlan).To(func(_ context.Context, core segcore.CSegment, captured *schemapb.CollectionSchema, version uint64, prepared *querypb.SegmentLoadInfo, initial bool) (*segcore.SegmentLoadPlan, error) {
+		require.Same(t, local.csegment, core)
+		require.Same(t, schema, captured)
+		require.EqualValues(t, 101, version)
+		require.False(t, initial)
+		require.Len(t, prepared.IndexInfos, 1)
+		require.NotEmpty(t, funcutil.KeyValuePair2Map(prepared.IndexInfos[0].IndexParams)[indexparams.NumLoadThreadKey])
+		return nil, stop
+	}).Build()
+	defer prepare.UnPatch()
+	require.ErrorIs(t, (&segmentLoader{}).reopen(t.Context(), local, info), stop)
+	require.Same(t, old, local.LoadInfo())
+}
+
 func TestLocalSegmentReopenPreparationFailure(t *testing.T) {
 	oldInfo := &querypb.SegmentLoadInfo{CollectionID: 1000, SegmentID: 3000, ManifestPath: "old"}
 	segment := newReopenTestSegment(milvusTableCollectionSchema(false), oldInfo)
 	injected := merr.WrapErrParameterInvalidMsg("invalid index load parameters")
 	patch := mockey.Mock(prepareIndexLoadParams).Return(injected).Build()
 	defer patch.UnPatch()
-	err := segment.reopen(context.Background(), &querypb.SegmentLoadInfo{ManifestPath: "new"}, func() error {
-		t.Fatal("delete replay must not run when index preparation fails")
-		return nil
-	})
+	err := (&segmentLoader{}).reopen(t.Context(), segment, &querypb.SegmentLoadInfo{ManifestPath: "new"})
 	require.ErrorIs(t, err, injected)
 	require.Same(t, oldInfo, segment.LoadInfo())
 }
@@ -4343,7 +4375,7 @@ func TestPreparedReopenFiltersJSONFlatBeforePlan(t *testing.T) {
 		return nil, stop
 	}).Build()
 	defer patch.UnPatch()
-	require.ErrorIs(t, (&segmentLoader{}).reopenWithPreparedPlan(context.Background(), local, info), stop)
+	require.ErrorIs(t, (&segmentLoader{}).reopen(context.Background(), local, info), stop)
 	require.Len(t, info.GetIndexInfos(), 1)
 }
 

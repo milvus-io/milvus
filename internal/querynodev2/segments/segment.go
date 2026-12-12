@@ -1315,56 +1315,8 @@ func (s *LocalSegment) Load(ctx context.Context) error {
 	return nil
 }
 
-func (s *LocalSegment) Reopen(ctx context.Context, newLoadInfo *querypb.SegmentLoadInfo) error {
-	return s.reopen(ctx, newLoadInfo, nil)
-}
-
-// reopen runs the optional delete replay before publishing newLoadInfo. If the
-// replay fails, the old load info stays reported so the QueryCoord checker can
-// schedule another reopen, independently of the RPC error retry classification.
-// Segcore has already switched views; rows pending deletion can remain visible
-// until a later replay succeeds (permanent source errors require repair).
-func (s *LocalSegment) reopen(ctx context.Context, newLoadInfo *querypb.SegmentLoadInfo, replayDeletes func() error) error {
-	return s.reopenWithPlan(ctx, newLoadInfo, replayDeletes, nil)
-}
-
-// reopenWithPlan publishes Go metadata only after the existing delete replay.
-func (s *LocalSegment) reopenWithPlan(ctx context.Context, newLoadInfo *querypb.SegmentLoadInfo, replayDeletes func() error, plan *segcore.SegmentLoadPlan) error {
-	newLoadInfo = withoutJSONFlatIndexes(newLoadInfo, s.collection.Schema())
-	if !s.ptrLock.PinIfNotReleased() {
-		return merr.WrapErrSegmentNotLoaded(s.ID(), "segment released during reopen")
-	}
-	defer s.ptrLock.Unpin()
-
-	// Reopen forwards the SegmentLoadInfo straight to segcore, so it must inject
-	// the QueryNode-local index load params (e.g. DISKANN num_load_thread) that
-	// the full-load path injects; otherwise segcore asserts on load. See #51249.
-	// A prepared plan already captured these parameters before admission.
-	if plan == nil {
-		if err := prepareIndexLoadParams(newLoadInfo.GetIndexInfos()); err != nil {
-			return err
-		}
-	}
-
-	var err error
-	if plan != nil {
-		err = plan.Execute(ctx)
-	} else {
-		schema, schemaVersion := s.collection.SchemaAndSegcoreVersion()
-		err = s.csegment.Reopen(ctx, &segcore.ReopenRequest{
-			LoadInfo:      newLoadInfo,
-			Schema:        schema,
-			SchemaVersion: schemaVersion,
-		})
-	}
-	if err != nil {
-		return err
-	}
-	if replayDeletes != nil {
-		if err := replayDeletes(); err != nil {
-			return merr.Wrap(err, "replay deltalogs after reopen")
-		}
-	}
+// publishReopen runs while the loader still holds the segment pin and admission.
+func (s *LocalSegment) publishReopen(ctx context.Context, newLoadInfo *querypb.SegmentLoadInfo) {
 	s.syncFieldIndexes(newLoadInfo.GetIndexInfos())
 	if s.relatedDataSize != nil {
 		s.relatedDataSize.Store(calculateSegmentLogSize(newLoadInfo))
@@ -1372,7 +1324,6 @@ func (s *LocalSegment) reopenWithPlan(ctx context.Context, newLoadInfo *querypb.
 	s.loadInfo.Store(newLoadInfo)
 	s.syncFieldJSONStatsFromLoadInfo(ctx, newLoadInfo)
 	s.compactLoadInfoForRuntime()
-	return nil
 }
 
 type ReleaseScope int

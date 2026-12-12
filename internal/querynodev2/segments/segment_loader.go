@@ -2011,17 +2011,6 @@ func prepareIndexLoadParams(indexInfos []*querypb.FieldIndexInfo) error {
 func (loader *segmentLoader) ReopenSegments(ctx context.Context,
 	loadInfos []*querypb.SegmentLoadInfo,
 ) error {
-	schemas := make(map[int64]*schemapb.CollectionSchema)
-	loadInfos = lo.Map(loadInfos, func(info *querypb.SegmentLoadInfo, _ int) *querypb.SegmentLoadInfo {
-		schema, ok := schemas[info.GetCollectionID()]
-		if !ok {
-			if collection := loader.manager.Collection.Get(info.GetCollectionID()); collection != nil {
-				schema = collection.Schema()
-			}
-			schemas[info.GetCollectionID()] = schema
-		}
-		return withoutJSONFlatIndexes(info, schema)
-	})
 	// Filter out LOADING segments only
 	// use None to avoid loaded check
 	infos := loader.prepare(ctx, commonpb.SegmentState_SegmentStateNone, loadInfos...)
@@ -2033,18 +2022,11 @@ func (loader *segmentLoader) ReopenSegments(ctx context.Context,
 			mlog.Warn(context.TODO(), "failed to reopen segment, segment not loaded", mlog.Int64("segmentID", info.GetSegmentID()))
 			continue
 		}
-		collection := loader.manager.Collection.Get(info.GetCollectionID())
-		if collection != nil {
-			configureUseTakeForOutput(info, collection.Schema())
+		local, ok := segment.(*LocalSegment)
+		if !ok {
+			return merr.WrapErrServiceInternalMsg("cannot reopen segment %d of type %T", info.GetSegmentID(), segment)
 		}
-
-		var err error
-		if local, ok := segment.(*LocalSegment); ok {
-			err = loader.reopenWithPreparedPlan(ctx, local, info)
-		} else {
-			err = segment.Reopen(ctx, info)
-		}
-		if err != nil {
+		if err := loader.reopen(ctx, local, info); err != nil {
 			mlog.Warn(context.TODO(), "failed to reopen segment", mlog.Int64("segmentID", info.GetSegmentID()), mlog.Err(err))
 			return err
 		}
@@ -2189,9 +2171,9 @@ func estimatePlanGPUResources(ctx context.Context, schema *schemapb.CollectionSc
 	return sizes, nil
 }
 
-// reopenWithPreparedPlan keeps the segment pinned while metadata is prepared,
+// reopen keeps the segment pinned while metadata is prepared,
 // admitted and executed. Stale plans return to the existing request retry path.
-func (loader *segmentLoader) reopenWithPreparedPlan(ctx context.Context, local *LocalSegment, info *querypb.SegmentLoadInfo) error {
+func (loader *segmentLoader) reopen(ctx context.Context, local *LocalSegment, info *querypb.SegmentLoadInfo) error {
 	if !local.ptrLock.PinIfNotReleased() {
 		return merr.WrapErrSegmentNotLoaded(local.ID())
 	}
@@ -2199,6 +2181,9 @@ func (loader *segmentLoader) reopenWithPreparedPlan(ctx context.Context, local *
 
 	schema, schemaVersion := local.collection.SchemaAndSegcoreVersion()
 	info = withoutJSONFlatIndexes(info, schema)
+	configureUseTakeForOutput(info, schema)
+	// Capture node-local index parameters (including DISKANN num_load_thread)
+	// before preparing the plan. See #51249.
 	if err := prepareIndexLoadParams(info.GetIndexInfos()); err != nil {
 		return err
 	}
@@ -2219,11 +2204,18 @@ func (loader *segmentLoader) reopenWithPreparedPlan(ctx context.Context, local *
 		return err
 	}
 	defer loader.releaseAdmission(reservation)
-	var replay func() error
-	if typeutil.IsExternalCollection(schema) && typeutil.NewStorageColumnResolver(schema).IsMilvusTable() && !deltaSourceUnchanged(local.LoadInfo(), info) {
-		replay = func() error { return loader.loadDeltalogs(ctx, local, info) }
+	if err := plan.Execute(ctx); err != nil {
+		return err
 	}
-	return local.reopenWithPlan(ctx, info, replay, plan)
+	// Segcore has already switched views. Keep reporting the old load info
+	// until delete replay succeeds so a later reopen retries the replay.
+	if typeutil.IsExternalCollection(schema) && typeutil.NewStorageColumnResolver(schema).IsMilvusTable() && !deltaSourceUnchanged(local.LoadInfo(), info) {
+		if err := loader.loadDeltalogs(ctx, local, info); err != nil {
+			return merr.Wrap(err, "replay deltalogs after reopen")
+		}
+	}
+	local.publishReopen(ctx, info)
+	return nil
 }
 
 // admitNativePlan excludes companion resources already reserved by the QV owner.
