@@ -1,6 +1,8 @@
 # Materialized views over a collection
 
-A materialized view (MV) stores selected rows and columns from one existing collection. Clients can build an index on the target, load it, and query or search it by name while the source remains unloaded. Each source shard starts maintaining the target at its own CreateMaterializedView WAL record. An existing row enters the target only if a subsequent write supplies a matching row version.
+A materialized view (MV) stores selected rows and columns from one existing collection. Clients can build an index on the target, load it, and query or search it by name while the source remains unloaded.
+
+Each source shard starts maintaining the target at its own CreateMaterializedView WAL record. Currently, an existing row enters the target only if a later write supplies a matching version. The proposed [historical backfill](backfill.md) would also include matching rows visible at each shard's cut.
 
 ## Public API
 
@@ -27,7 +29,7 @@ Suppose `events` has a primary key `id`, a scalar `score`, and a vector `embeddi
 
 RootCoord derives the target schema from the selected fields, preserving type, type parameters, nullability, and primary-key identity. A filter that excludes nulls still produces a target column with the source column's declared nullability.
 
-Create has create-if-absent semantics. A retry returns the existing target ID when the canonical target name, source ID, bound predicate, and ordered projected field IDs match. Any other use of the target name conflicts. A successful create establishes the catalog entry and a durable prefix on each source shard. The [historical row projector](backfill.md) can process decoded batches offline. Create does not yet schedule or publish historical results.
+Create has create-if-absent semantics. A retry returns the existing target ID when the canonical target name, source ID, bound predicate, and ordered projected field IDs match. Any other use of the target name conflicts.
 
 DropMaterializedView takes the database and canonical target name, for example `{"dbName":"default","materializedViewName":"selected_events"}`. An authorized drop of an absent target succeeds. Both RPCs have dedicated response messages. The same public protocol supports synchronous and asynchronous clients. [Protocol definitions](protocol.md)
 
@@ -46,14 +48,20 @@ The query definition preserves the user's filter text and output field names. Th
 
 ## Online maintenance
 
-1. **Establish the boundary.** RootCoord allocates the target collection and partition IDs. The Broadcaster sends CreateMaterializedView with the full target definition to the source VChannels and the ControlChannel. Each source shard installs the binding at its create record. Its SyncUp acknowledgement waits for earlier L1 segments and L0 deletes to flush. The target VChannel uses the same PChannel and offset with the target CollectionID. The catalog records the ControlChannel DDL TimeTick and each shard's own DDL TimeTick. Drop uses the same source channels and identifies the target by ID.
+1. **Establish the boundary.** RootCoord allocates the target collection and partition IDs. The Broadcaster sends CreateMaterializedView with the full target definition to the source VChannels and the ControlChannel. Each source shard installs the binding at its create record. Create currently uses SyncUp to wait for earlier L1 segments and L0 deletes to flush. The target VChannel uses the same PChannel and offset with the target CollectionID. The catalog records the ControlChannel DDL TimeTick and each shard's own DDL TimeTick. Drop uses the same source channels and identifies the target by ID.
 2. **Assign segments before WAL append.** Insert V1, Insert V2 and Upsert V2 use the same partition assignment table. The writer reserves the source segment and one segment per active MV in a single batch, using each source partition's row count and byte size for its targets. A retry replaces the assignments using the current local bindings. A selective filter can therefore seal an underfilled segment. Recording the assignments makes replay deterministic and avoids decoding a batch for each predicate on the append path.
 3. **Filter and project during consumption.** The source and target SegmentViews use their own assignments and share the immutable source body. Each target evaluates its bound predicate, selects columns in declaration order, and preserves the selected rows' primary keys and timestamps. Each target advances its own logical TimeTick and checkpoint. Outstanding WAL message references hold back the PChannel checkpoint.
 4. **Apply upserts and deletes.** Retaining the source primary key lets the target consume deletes by key and timestamp. Upsert V2 carries explicit delete effects. Each target applies them even when the filter rejects every new row. Deletes invalidate only versions older than the write’s final TimeTick. In an explicit transaction, every effect uses the Commit TimeTick. The targets share the source Delete TransformLog and use their own partition mapping and L0 materialization frontier. Empty derived inserts and deletes are valid and allow consumers to advance.
 5. **Flush and serve the target.** A target flush persists its own segments. The query path uses the target's load state and QueryView, and resolves its VChannel to the source VChannel for query MVCC. [Flush, query visibility, and handoff](flush-and-query-handoff.md)
 
+## Proposed historical backfill
+
+Under a two-sided Barrier, the ACK for source VChannel `i` pairs its Create TimeTick `B_i` with a pinned source DataVersion `D_i`. DataCoord holds the pins throughout backfill and reads only shard `i` from `D_i`. The existing projector builds historical rows while online writes continue.
+
+Source GC preserves L0 deletes needed by any retained DataView. The target independently retains deletes after `B_i` for the incoming historical rows. RootCoord releases DDL locks before waiting for all shards to publish together, including empty shards. For a loaded MV, Create and reads also wait for QueryView handoff. An unloaded MV completes Create at publication.
+
 ## Scope and extensions
 
-Ordinary compaction operates on the target's materialized segments. Publishing historical rows requires a protected source snapshot and durable progress for each shard. Aggregation would require group identity, aggregate state, and update rules. Independent partitioning can add a routing strategy with its expression, bound field IDs, and durable layout. Nested accessors would also need rules for result type and nullability.
+Ordinary compaction operates on the target's materialized segments. Aggregation would require group identity, aggregate state, and update rules. Independent partitioning can add a routing strategy with its expression, bound field IDs, and durable layout. Nested accessors would also need rules for result type and nullability.
 
 Direct queries name the MV. A future optimizer that rewrites a source query must establish that the MV covers the requested rows, columns, and history, including data that predates the create boundary. Authorization would follow the source object named by the caller.
