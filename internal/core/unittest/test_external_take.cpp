@@ -3421,6 +3421,48 @@ TEST(SchemaExternalColumns, MilvusTableSeparatesSourceAndStoredFields) {
 // it to milvus-storage.
 // ---------------------------------------------------------------------------
 
+static void
+ExpectServerIdentityDenied(const std::string& source, const std::string& spec) {
+    milvus_storage::api::Properties props;
+    try {
+        InjectExternalSpecProperties(props, 42, source, spec);
+        ADD_FAILURE() << "expected the server identity to be denied";
+    } catch (const milvus::SegcoreError& e) {
+        EXPECT_NE(std::string(e.what()).find("require a credential broker"),
+                  std::string::npos)
+            << e.what();
+    }
+}
+
+// Declared before every test that changes the setting, so with the default
+// test order it sees the initial value: until startup publishes the policy,
+// use_iam without a Broker is denied.
+TEST(InjectExtfsAllowlist, ServerIdentityDeniedBeforePolicyIsPublished) {
+    ExpectServerIdentityDenied("s3://bucket/path",
+                               nlohmann::json{{"format", "parquet"},
+                                              {"extfs",
+                                               {{"cloud_provider", "aws"},
+                                                {"region", "us-west-2"},
+                                                {"use_iam", "true"}}}}
+                                   .dump());
+}
+
+// use_iam, role_arn and a GCP target without a Broker read with the process's
+// own cloud identity, which is denied by default. Tests of those modes enable
+// it for their scope.
+class ServerIdentityAllowedScope {
+ public:
+    ServerIdentityAllowedScope() {
+        SetExternalServerIdentityAllowed(true);
+    }
+    ~ServerIdentityAllowedScope() {
+        SetExternalServerIdentityAllowed(false);
+    }
+    ServerIdentityAllowedScope(const ServerIdentityAllowedScope&) = delete;
+    ServerIdentityAllowedScope&
+    operator=(const ServerIdentityAllowedScope&) = delete;
+};
+
 TEST(InjectExtfsAllowlist, AllowlistedKeyIsApplied) {
     milvus_storage::api::Properties props;
     const int64_t coll_id = 42;
@@ -4814,7 +4856,13 @@ TEST(InjectExtfsAllowlist, BrokerFormatCompatibility) {
                     EXPECT_EQ(config->talon_mode,
                               milvus_storage::TalonMode::Full);
                 }
+                // Without the endpoint these fields select the server's own
+                // identity.
                 spec["extfs"].erase("credential_endpoint");
+                milvus_storage::api::Properties denied_props;
+                EXPECT_ANY_THROW(InjectExternalSpecProperties(
+                    denied_props, 42, "s3://bucket/path", spec.dump()));
+                const ServerIdentityAllowedScope server_identity;
                 milvus_storage::api::Properties props;
                 EXPECT_NO_THROW(InjectExternalSpecProperties(
                     props, 42, "s3://bucket/path", spec.dump()));
@@ -4972,6 +5020,7 @@ TEST(InjectExtfsAllowlist, GcpBrokerTargetAndEndpoint) {
 // Direct target-SA impersonation keeps using the node identity; target alone
 // selects impersonation, and use_iam=true is accepted as an optional spelling.
 TEST(InjectExtfsAllowlist, GcpTargetServiceAccountWithOptionalIam) {
+    const ServerIdentityAllowedScope server_identity;
     const std::string target = "reader@project.iam.gserviceaccount.com";
     for (bool use_iam : {false, true}) {
         nlohmann::json spec = {{"format", "parquet"},
@@ -5053,6 +5102,7 @@ TEST(InjectExtfsAllowlist, GcsEndpointUrisResolveWithExplicitPort) {
 }
 
 TEST(InjectExtfsAllowlist, S3CloudEndpointsResolveWithExplicitPort) {
+    const ServerIdentityAllowedScope server_identity;
     struct Endpoint {
         const char* scheme;
         const char* provider;
@@ -5112,6 +5162,7 @@ TEST(InjectExtfsAllowlist, S3CloudEndpointsResolveWithExplicitPort) {
 }
 
 TEST(InjectExtfsAllowlist, GcpPlainIamKeepsTrustedEndpointPolicy) {
+    const ServerIdentityAllowedScope server_identity;
     // Injection must preserve plain IAM's existing endpoint policy. Actual
     // Bearer delivery still depends on the operator-trusted registry entry.
     ASSERT_TRUE(
@@ -5473,6 +5524,7 @@ TEST(InjectExtfsAllowlist, S3BrokerTargetRoleAcrossClouds) {
 // it with std::from_chars, which rejects a sign, so accepted values are
 // carried through to the storage configuration.
 TEST(InjectExtfsAllowlist, CredentialLifetimeIsPlainDecimal) {
+    const ServerIdentityAllowedScope server_identity;
     const std::string endpoint =
         "https://broker.example.com/v1/credentials/assume-role";
     ASSERT_TRUE(
@@ -5552,6 +5604,7 @@ TEST(InjectExtfsAllowlist, CredentialLifetimeIsPlainDecimal) {
 // Any other value is corrupted or bypassed metadata: skipping it could select
 // another credential mode, so injection fails.
 TEST(InjectExtfsAllowlist, NonStringExtfsValueIsRejected) {
+    const ServerIdentityAllowedScope server_identity;
     const std::vector<std::string> rejected = {
         R"({"format":"parquet","extfs":{"cloud_provider":"aws","region":"us-west-2","use_iam":"true","credential_endpoint":1}})",
         R"({"format":"parquet","extfs":{"cloud_provider":"aws","region":"us-west-2","use_iam":true}})",
@@ -5574,6 +5627,107 @@ TEST(InjectExtfsAllowlist, NonStringExtfsValueIsRejected) {
     EXPECT_EQ(props.count("extfs.42.role_arn"), 0u);
     EXPECT_EQ(props.count("extfs.42.credential_endpoint"), 0u);
     EXPECT_EQ(props.count("extfs.42.unknown_key"), 0u);
+}
+
+TEST(InjectExtfsAllowlist, StorageTypeMustBeRemote) {
+    const auto spec = [](const char* storage_type) {
+        return nlohmann::json{{"format", "parquet"},
+                              {"extfs",
+                               {{"storage_type", storage_type},
+                                {"cloud_provider", "aws"},
+                                {"region", "us-west-2"},
+                                {"access_key_id", "ak"},
+                                {"access_key_value", "sk"}}}}
+            .dump();
+    };
+    for (const auto* storage_type :
+         {"local", "LOCAL", "minio", "opendal", " remote"}) {
+        SCOPED_TRACE(storage_type);
+        milvus_storage::api::Properties props;
+        EXPECT_THROW(InjectExternalSpecProperties(
+                         props, 42, "s3://bucket/path", spec(storage_type)),
+                     milvus::SegcoreError);
+    }
+    for (const auto* storage_type : {"remote", ""}) {
+        SCOPED_TRACE(storage_type);
+        milvus_storage::api::Properties props;
+        EXPECT_NO_THROW(InjectExternalSpecProperties(
+            props, 42, "s3://bucket/path", spec(storage_type)));
+        EXPECT_EQ(std::get<std::string>(props.at("extfs.42.storage_type")),
+                  "remote");
+    }
+}
+
+TEST(InjectExtfsAllowlist, ServerIdentityRequiresPolicy) {
+    const std::string endpoint =
+        "https://broker.example.com/v1/credentials/assume-role";
+    ASSERT_TRUE(
+        InitCredentialBrokerPolicy(
+            std::string(
+                R"(["https://broker.example.com/v1/credentials/assume-role","https://broker.example.com/v1/credentials/assume-role?api-version=1&scope=a%2Fb+x"])"))
+            .ok());
+    struct Case {
+        const char* source;
+        nlohmann::json extfs;
+    };
+    const std::vector<Case> server_identity = {
+        {"s3://bucket/path",
+         {{"cloud_provider", "aws"},
+          {"region", "us-west-2"},
+          {"use_iam", "true"}}},
+        // milvus-storage reads booleans case-insensitively.
+        {"s3://bucket/path",
+         {{"cloud_provider", "aws"},
+          {"region", "us-west-2"},
+          {"use_iam", "TRUE"}}},
+        {"s3://bucket/path",
+         {{"cloud_provider", "aws"},
+          {"region", "us-west-2"},
+          {"role_arn", "arn:aws:iam::123456789012:role/reader"}}},
+        {"gs://bucket/path", {{"cloud_provider", "gcp"}, {"use_iam", "true"}}},
+        {"gs://bucket/path",
+         {{"cloud_provider", "gcp"},
+          {"gcp_target_service_account",
+           "reader@project.iam.gserviceaccount.com"}}},
+        {"azure://core.windows.net/container/path",
+         {{"cloud_provider", "azure"},
+          {"use_iam", "true"},
+          {"access_key_id", "account"}}}};
+    for (const auto& c : server_identity) {
+        SCOPED_TRACE(c.extfs.dump());
+        const auto spec =
+            nlohmann::json{{"format", "parquet"}, {"extfs", c.extfs}}.dump();
+        ExpectServerIdentityDenied(c.source, spec);
+        const ServerIdentityAllowedScope server_identity_allowed;
+        milvus_storage::api::Properties props;
+        EXPECT_NO_THROW(
+            InjectExternalSpecProperties(props, 42, c.source, spec));
+    }
+    // Explicit keys, anonymous access and Brokers do not depend on it.
+    for (const auto& extfs :
+         std::vector<nlohmann::json>{{{"cloud_provider", "aws"},
+                                      {"region", "us-west-2"},
+                                      {"access_key_id", "ak"},
+                                      {"access_key_value", "sk"}},
+                                     {{"cloud_provider", "aws"},
+                                      {"region", "us-west-2"},
+                                      {"anonymous", "true"}},
+                                     {{"cloud_provider", "aws"},
+                                      {"region", "us-west-2"},
+                                      {"use_iam", "true"},
+                                      {"credential_endpoint", endpoint}},
+                                     {{"cloud_provider", "aws"},
+                                      {"region", "us-west-2"},
+                                      {"role_arn", "target-role"},
+                                      {"credential_endpoint", endpoint}}}) {
+        SCOPED_TRACE(extfs.dump());
+        milvus_storage::api::Properties props;
+        EXPECT_NO_THROW(InjectExternalSpecProperties(
+            props,
+            42,
+            "s3://bucket/path",
+            nlohmann::json{{"format", "parquet"}, {"extfs", extfs}}.dump()));
+    }
 }
 
 #include <aws/core/Aws.h>

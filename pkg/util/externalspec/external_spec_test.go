@@ -18,6 +18,7 @@ package externalspec
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/url"
 	"strconv"
 	"strings"
@@ -174,7 +175,7 @@ func TestValidateSourceAndSpec_RejectsAmbiguousExtfs(t *testing.T) {
 	const aksk = `{"cloud_provider":"aliyun","region":"cn-hangzhou","use_iam":"false","access_key_id":"AK","access_key_value":"SK"}`
 
 	require.NoError(t, ValidateSourceAndSpec(source, `{"format":"parquet","extfs":`+aksk+`}`))
-	require.NoError(t, ValidateSourceAndSpec(source, `{"format":"parquet","extfs":`+iam+`}`))
+	require.NoError(t, ValidateSourceAndSpec(source, `{"format":"parquet","extfs":`+iam+`}`, serverIdentityPolicy(t)))
 
 	for _, spec := range []string{
 		`{"format":"parquet","extfs":` + iam + `,"extfs":` + aksk + `}`,
@@ -278,6 +279,15 @@ func TestRedactExternalSource(t *testing.T) {
 
 // minimalValidSpec returns an extfs block that ValidateExtfsComplete accepts
 // for AWS-family schemes: AK/SK pair + region.
+// serverIdentityPolicy is the policy of a deployment that sets
+// common.security.allowExternalTableServerIdentity=true.
+func serverIdentityPolicy(t *testing.T) *specutil.BrokerPolicy {
+	t.Helper()
+	policy, err := specutil.NewBrokerPolicy(nil)
+	require.NoError(t, err)
+	return policy.WithServerIdentity(true)
+}
+
 func minimalValidSpec() string {
 	return `{"format":"parquet","extfs":{"access_key_id":"AK","access_key_value":"SK","region":"us-east-1","cloud_provider":"aws"}}`
 }
@@ -410,13 +420,13 @@ func TestValidateSourceAndSpec(t *testing.T) {
 
 	t.Run("role_arn_mode", func(t *testing.T) {
 		err := ValidateSourceAndSpec("s3://bucket/prefix",
-			`{"format":"parquet","extfs":{"role_arn":"arn:aws:iam::1:role/r","region":"us-east-1","cloud_provider":"aws"}}`)
+			`{"format":"parquet","extfs":{"role_arn":"arn:aws:iam::1:role/r","region":"us-east-1","cloud_provider":"aws"}}`, serverIdentityPolicy(t))
 		assert.NoError(t, err)
 	})
 
 	t.Run("use_iam_alone_mode", func(t *testing.T) {
 		err := ValidateSourceAndSpec("s3://bucket/prefix",
-			`{"format":"parquet","extfs":{"use_iam":"true","region":"us-east-1","cloud_provider":"aws"}}`)
+			`{"format":"parquet","extfs":{"use_iam":"true","region":"us-east-1","cloud_provider":"aws"}}`, serverIdentityPolicy(t))
 		assert.NoError(t, err)
 	})
 
@@ -444,15 +454,30 @@ func TestValidateSourceAndSpec(t *testing.T) {
 		requireParameterInvalid(t, err)
 	})
 
+	// Credential mode errors suggest access keys or a Broker. They do not
+	// suggest anonymous=true, which native readers do not accept yet.
+	t.Run("credential_mode_errors_suggest_keys_or_broker", func(t *testing.T) {
+		for _, extfs := range []string{
+			`{"region":"us-east-1","cloud_provider":"aws"}`,
+			`{"anonymous":"true","access_key_id":"AK","access_key_value":"SK","region":"us-east-1","cloud_provider":"aws"}`,
+		} {
+			err := ValidateSourceAndSpec("s3://bucket/prefix", `{"format":"parquet","extfs":`+extfs+`}`)
+			requireParameterInvalid(t, err)
+			assert.Contains(t, err.Error(), "access keys", extfs)
+			assert.Contains(t, err.Error(), "credential broker", extfs)
+			assert.NotContains(t, err.Error(), "anonymous", extfs)
+		}
+	})
+
 	t.Run("gcp_impersonation_mode", func(t *testing.T) {
 		err := ValidateSourceAndSpec("gs://bucket/prefix",
-			`{"format":"parquet","extfs":{"gcp_target_service_account":"sa@proj.iam.gserviceaccount.com","cloud_provider":"gcp"}}`)
+			`{"format":"parquet","extfs":{"gcp_target_service_account":"sa@proj.iam.gserviceaccount.com","cloud_provider":"gcp"}}`, serverIdentityPolicy(t))
 		assert.NoError(t, err)
 	})
 
 	t.Run("gcp_impersonation_with_gcs_scheme", func(t *testing.T) {
 		err := ValidateSourceAndSpec("gcs://bucket/prefix",
-			`{"format":"parquet","extfs":{"gcp_target_service_account":"sa@proj.iam.gserviceaccount.com","cloud_provider":"gcp"}}`)
+			`{"format":"parquet","extfs":{"gcp_target_service_account":"sa@proj.iam.gserviceaccount.com","cloud_provider":"gcp"}}`, serverIdentityPolicy(t))
 		assert.NoError(t, err)
 	})
 
@@ -485,6 +510,41 @@ func TestValidateSourceAndSpec(t *testing.T) {
 			`{"format":"parquet","extfs":{"gcp_target_service_account":"sa@proj.iam.gserviceaccount.com","anonymous":"true","cloud_provider":"gcp"}}`)
 		requireParameterInvalid(t, err)
 	})
+}
+
+func TestValidateSourceAndSpec_StorageType(t *testing.T) {
+	const source = "s3://bucket/prefix"
+	spec := func(storageType string) string {
+		return fmt.Sprintf(`{"format":"parquet","extfs":{"access_key_id":"AK","access_key_value":"SK","region":"us-east-1","cloud_provider":"aws","storage_type":%q}}`, storageType)
+	}
+	for _, storageType := range []string{"", "remote"} {
+		require.NoError(t, ValidateSourceAndSpec(source, spec(storageType)), storageType)
+	}
+	for _, storageType := range []string{"local", "LOCAL", "Remote", " remote", "minio", "opendal"} {
+		err := ValidateSourceAndSpec(source, spec(storageType))
+		require.ErrorIs(t, err, merr.ErrParameterInvalid, storageType)
+		require.ErrorContains(t, err, `extfs.storage_type must be "remote"`, storageType)
+	}
+}
+
+func TestValidateSourceAndSpec_ServerIdentity(t *testing.T) {
+	allowed := serverIdentityPolicy(t)
+	for _, tc := range []struct{ source, spec string }{
+		{"s3://bucket/prefix", `{"format":"parquet","extfs":{"cloud_provider":"aws","region":"us-east-1","use_iam":"true"}}`},
+		{"s3://bucket/prefix", `{"format":"parquet","extfs":{"cloud_provider":"aws","region":"us-east-1","role_arn":"arn:aws:iam::123456789012:role/reader"}}`},
+		{"gs://bucket/prefix", `{"format":"parquet","extfs":{"cloud_provider":"gcp","use_iam":"true"}}`},
+		{"gs://bucket/prefix", `{"format":"parquet","extfs":{"cloud_provider":"gcp","gcp_target_service_account":"reader@project.iam.gserviceaccount.com"}}`},
+		{"azure://account.blob.core.windows.net/container/prefix", `{"format":"parquet","extfs":{"cloud_provider":"azure","use_iam":"true","access_key_id":"account"}}`},
+	} {
+		err := ValidateSourceAndSpec(tc.source, tc.spec)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid, tc.spec)
+		require.ErrorContains(t, err, "common.security.allowExternalTableServerIdentity", tc.spec)
+		require.NoError(t, ValidateSourceAndSpec(tc.source, tc.spec, allowed), tc.spec)
+	}
+	// Explicit keys and anonymous access do not depend on the policy.
+	require.NoError(t, ValidateSourceAndSpec("s3://bucket/prefix", minimalValidSpec()))
+	require.NoError(t, ValidateSourceAndSpec("s3://bucket/prefix",
+		`{"format":"parquet","extfs":{"cloud_provider":"aws","region":"us-east-1","anonymous":"true"}}`))
 }
 
 func TestValidateEndpointURL(t *testing.T) {
@@ -1178,7 +1238,8 @@ func TestValidateSourceAndSpec_AzureWorkloadIdentity(t *testing.T) {
 			} {
 				t.Run(source, func(t *testing.T) {
 					spec := `{"format":"` + format + `","extfs":{"cloud_provider":"azure","region":"public","use_iam":"true","access_key_id":"mystorageacct"}}`
-					require.NoError(t, ValidateSourceAndSpec(source, spec))
+					require.NoError(t, ValidateSourceAndSpec(source, spec, serverIdentityPolicy(t)))
+					require.ErrorContains(t, ValidateSourceAndSpec(source, spec), "allowExternalTableServerIdentity")
 				})
 			}
 		})
@@ -1417,10 +1478,12 @@ func TestCredentialBrokerFormatCompatibility(t *testing.T) {
 					err = ValidateSourceAndSpec("s3://bucket/key", string(data), policy)
 					require.NoError(t, err)
 					require.Error(t, ValidateSourceAndSpec("s3://bucket/key", string(data)))
+					// Without the endpoint these fields select the server's own identity.
 					delete(extfs, "credential_endpoint")
 					data, err = json.Marshal(ExternalSpec{Format: format, Extfs: extfs})
 					require.NoError(t, err)
-					require.NoError(t, ValidateSourceAndSpec("s3://bucket/key", string(data)))
+					require.ErrorContains(t, ValidateSourceAndSpec("s3://bucket/key", string(data), policy), "allowExternalTableServerIdentity")
+					require.NoError(t, ValidateSourceAndSpec("s3://bucket/key", string(data), policy.WithServerIdentity(true)))
 				})
 			}
 		}

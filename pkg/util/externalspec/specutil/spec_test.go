@@ -18,9 +18,12 @@ package specutil
 
 import (
 	"encoding/json"
+	"maps"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 func TestParseExternalSpec(t *testing.T) {
@@ -160,6 +163,46 @@ func TestBrokerPolicy(t *testing.T) {
 	copy := policy.Endpoints()
 	copy[0] = "https://other"
 	require.NoError(t, policy.Validate(map[string]string{ExtfsKeyCredentialEndpoint: endpoint}))
+}
+
+func TestBrokerPolicyServerIdentity(t *testing.T) {
+	const endpoint = "https://broker.example.com/v1/credentials/assume-role"
+	brokers, err := NewBrokerPolicy([]string{endpoint})
+	require.NoError(t, err)
+	var unset *BrokerPolicy
+	serverIdentity := []map[string]string{
+		{ExtfsKeyCloudProvider: "aws", ExtfsKeyUseIAM: "true"},
+		{ExtfsKeyCloudProvider: "aws", ExtfsKeyRoleARN: "arn:aws:iam::123456789012:role/reader"},
+		{ExtfsKeyCloudProvider: "gcp", ExtfsKeyGCPTargetServiceAccount: "reader@project.iam.gserviceaccount.com"},
+		{ExtfsKeyCloudProvider: "gcp", ExtfsKeyUseIAM: "true", ExtfsKeyGCPTargetServiceAccount: "reader@project.iam.gserviceaccount.com"},
+		{ExtfsKeyCloudProvider: "azure", ExtfsKeyUseIAM: "true", ExtfsKeyAccessKeyID: "account"},
+	}
+	for _, extfs := range serverIdentity {
+		for _, denied := range []*BrokerPolicy{unset, brokers, brokers.WithServerIdentity(false), unset.WithServerIdentity(false)} {
+			require.ErrorIs(t, denied.Validate(extfs), merr.ErrParameterInvalid, extfs)
+		}
+		require.NoError(t, brokers.WithServerIdentity(true).Validate(extfs), extfs)
+		require.NoError(t, unset.WithServerIdentity(true).Validate(extfs), extfs)
+		// With a Broker, these fields select the Broker's identity or target.
+		viaBroker := map[string]string{ExtfsKeyCredentialEndpoint: endpoint}
+		maps.Copy(viaBroker, extfs)
+		require.NoError(t, brokers.Validate(viaBroker), viaBroker)
+		require.Error(t, unset.WithServerIdentity(true).Validate(viaBroker), viaBroker)
+	}
+	for _, extfs := range []map[string]string{
+		nil,
+		{ExtfsKeyCloudProvider: "aws", ExtfsKeyAccessKeyID: "ak", ExtfsKeyAccessKeyValue: "sk"},
+		{ExtfsKeyCloudProvider: "aws", ExtfsKeyAnonymous: "true"},
+		{ExtfsKeyCloudProvider: "aws", ExtfsKeyUseIAM: "false", ExtfsKeyAccessKeyID: "ak", ExtfsKeyAccessKeyValue: "sk"},
+	} {
+		require.NoError(t, unset.Validate(extfs), extfs)
+	}
+	require.False(t, unset.AllowsServerIdentity())
+	require.False(t, brokers.AllowsServerIdentity())
+	allowed := brokers.WithServerIdentity(true)
+	require.True(t, allowed.AllowsServerIdentity())
+	require.Equal(t, brokers.Endpoints(), allowed.Endpoints())
+	require.False(t, brokers.AllowsServerIdentity(), "WithServerIdentity must not change the receiver")
 }
 
 func TestBrokerQuerySyntaxAndExactIdentity(t *testing.T) {

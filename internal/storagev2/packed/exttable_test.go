@@ -1062,9 +1062,7 @@ func TestMakePropertiesFromStorageConfig_Talon(t *testing.T) {
 					assert.Equal(t, tc.wantExternalMode, loonPropertyString(props, "extfs.42.talon.mode"))
 					assert.Equal(t, "127.0.0.1:7000", loonPropertyString(props, "extfs.42.talon.coordinator"))
 					assert.Equal(t, "request-namespace", loonPropertyString(props, "extfs.42.talon.namespace"))
-					require.NoError(t, injectExternalSpecProperties(props, 42, "s3://bucket/data/", `{"format":"parquet","extfs":{"storage_type":"local"}}`))
-					assert.Empty(t, loonPropertyString(props, "extfs.42.talon.mode"))
-					assert.Empty(t, loonPropertyString(props, "extfs.42.talon.namespace"))
+					require.ErrorIs(t, injectExternalSpecProperties(props, 42, "s3://bucket/data/", `{"format":"parquet","extfs":{"storage_type":"local"}}`), ErrLoonPermanent)
 				})
 			}
 		})
