@@ -84,6 +84,7 @@
 #include "segcore/Utils.h"
 #include "segcore/memory_planner.h"
 #include "storage/KeyRetriever.h"
+#include "storage/LoadSequence.h"
 #include "storage/PluginLoader.h"
 #include "storage/ThreadPool.h"
 #include "storage/ThreadPools.h"
@@ -1125,8 +1126,7 @@ SegmentGrowingImpl::Insert(int64_t reserved_offset,
 void
 SegmentGrowingImpl::LoadFieldData(const LoadFieldDataInfo& infos,
                                   milvus::OpContext* op_ctx) {
-    // Note: op_ctx is currently unused in growing segments but kept for interface consistency
-    (void)op_ctx;
+    storage::ScopedLoadSequence load_sequence(op_ctx);
     switch (infos.storage_version) {
         case STORAGE_V2:
             load_column_group_data_internal(infos);
@@ -3372,6 +3372,7 @@ SegmentGrowingImpl::Reopen(
 void
 SegmentGrowingImpl::Load(milvus::tracer::TraceContext& trace_ctx,
                          milvus::OpContext* op_ctx) {
+    storage::ScopedLoadSequence load_sequence(op_ctx);
     // Convert load_info_ (SegmentLoadInfo) to LoadFieldDataInfo
     LoadFieldDataInfo field_data_info;
 
@@ -3385,7 +3386,7 @@ SegmentGrowingImpl::Load(milvus::tracer::TraceContext& trace_ctx,
     auto manifest_path = load_info_.manifest_path();
     if (manifest_path != "") {
         LoadColumnsGroups(manifest_path);
-        FillAbsentFields();
+        FillAbsentFields(op_ctx);
         return;
     }
 
@@ -3421,17 +3422,17 @@ SegmentGrowingImpl::Load(milvus::tracer::TraceContext& trace_ctx,
 
     // Call LoadFieldData with the converted info
     if (!field_data_info.field_infos.empty()) {
-        LoadFieldData(field_data_info);
+        LoadFieldData(field_data_info, op_ctx);
     }
 
-    FillAbsentFields();
+    FillAbsentFields(op_ctx);
 
     // Update resource tracking
     UpdateResourceTracking();
 }
 
 void
-SegmentGrowingImpl::FillAbsentFields() {
+SegmentGrowingImpl::FillAbsentFields(milvus::OpContext* op_ctx) {
     if (insert_record_.row_count() == 0) {
         return;
     }
@@ -3476,13 +3477,16 @@ SegmentGrowingImpl::FillAbsentFields() {
             std::vector<int64_t> row_ids(
                 std::min(kLengthBatchRows, rows - filled_rows));
             std::vector<int32_t> lengths(row_ids.size());
-            milvus::OpContext op_ctx;
+            milvus::OpContext offsets_ctx(
+                op_ctx ? op_ctx->cancellation_token
+                       : folly::CancellationToken{},
+                op_ctx ? std::optional(op_ctx->sequence_id) : std::nullopt);
             for (int64_t begin = filled_rows; begin < rows;
                  begin += kLengthBatchRows) {
                 const auto count = std::min(kLengthBatchRows, rows - begin);
                 std::iota(row_ids.begin(), row_ids.begin() + count, begin);
-                auto data =
-                    bulk_subscript(&op_ctx, provider, row_ids.data(), count);
+                auto data = bulk_subscript(
+                    &offsets_ctx, provider, row_ids.data(), count);
                 ExtractArrayLengths(
                     *data, (*schema)[provider], count, lengths.data());
                 offsets->Insert(begin, lengths.data(), count);

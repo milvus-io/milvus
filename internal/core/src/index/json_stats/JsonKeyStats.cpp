@@ -63,6 +63,7 @@
 #include "segcore/Utils.h"
 #include "storage/DiskFileManagerImpl.h"
 #include "storage/FileManager.h"
+#include "storage/LoadSequence.h"
 #include "storage/LocalChunkManager.h"
 #include "storage/LocalChunkManagerSingleton.h"
 #include "storage/MemFileManagerImpl.h"
@@ -1459,6 +1460,7 @@ void
 JsonKeyStats::Load(milvus::tracer::TraceContext ctx,
                    const Config& config,
                    milvus::OpContext* op_ctx) {
+    storage::ScopedLoadSequence load_sequence(op_ctx);
     auto enable_mmap =
         GetValueFromConfig<bool>(config, ENABLE_MMAP).value_or(false);
     if (enable_mmap) {

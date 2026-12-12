@@ -178,7 +178,7 @@ class SegmentGrowingImpl : public SegmentGrowing {
     // Nullable vector fields get their validity bitmap filled so queries
     // observe all-null values instead of an uninitialized column.
     void
-    FillAbsentFields();
+    FillAbsentFields(milvus::OpContext* op_ctx = nullptr);
 
  private:
     // Build geometry cache for inserted data. reserved_offset is the batch's

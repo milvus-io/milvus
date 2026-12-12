@@ -232,15 +232,17 @@ AsyncReopenSegment(CTraceContext c_trace,
         auto segment =
             static_cast<milvus::segcore::SegmentInterface*>(c_segment);
 
+        const auto sequence_id = milvus::OpContext{}.sequence_id;
         auto future = milvus::futures::Future<bool>::async(
             milvus::futures::getLoadCPUExecutor(),
             milvus::futures::ExecutePriority::NORMAL,
             [c_trace,
+             sequence_id,
              segment,
              load_info = std::move(load_info),
              schema = std::move(schema)](
                 folly::CancellationToken cancel_token) -> bool* {
-                milvus::OpContext op_ctx(cancel_token);
+                milvus::OpContext op_ctx(cancel_token, sequence_id);
                 segment->Reopen(&op_ctx, load_info, schema);
                 return nullptr;
             },
@@ -295,16 +297,11 @@ SegmentLoad(CTraceContext c_trace,
         auto trace_ctx = milvus::tracer::TraceContext{
             c_trace.traceID, c_trace.spanID, c_trace.traceFlags};
 
-        if (source) {
-            // Create OpContext with cancellation token from source
-            auto cancellation_source =
-                static_cast<folly::CancellationSource*>(source);
-            milvus::OpContext op_ctx(cancellation_source->getToken());
-            segment->Load(trace_ctx, &op_ctx);
-        } else {
-            // No cancellation source
-            segment->Load(trace_ctx, nullptr);
-        }
+        const auto token =
+            source ? static_cast<folly::CancellationSource*>(source)->getToken()
+                   : folly::CancellationToken{};
+        milvus::OpContext op_ctx(token);
+        segment->Load(trace_ctx, &op_ctx);
 
         return milvus::SuccessCStatus();
     } catch (std::exception& e) {
@@ -316,14 +313,16 @@ CFuture*
 AsyncSegmentLoad(CTraceContext c_trace, CSegmentInterface c_segment) {
     auto segment = static_cast<milvus::segcore::SegmentInterface*>(c_segment);
 
+    const auto sequence_id = milvus::OpContext{}.sequence_id;
     auto future = milvus::futures::Future<bool>::async(
         milvus::futures::getLoadCPUExecutor(),
         milvus::futures::ExecutePriority::NORMAL,
-        [c_trace, segment](folly::CancellationToken cancel_token) -> bool* {
+        [c_trace, sequence_id, segment](
+            folly::CancellationToken cancel_token) -> bool* {
             auto trace_ctx = milvus::tracer::TraceContext{
                 c_trace.traceID, c_trace.spanID, c_trace.traceFlags};
 
-            milvus::OpContext op_ctx(cancel_token);
+            milvus::OpContext op_ctx(cancel_token, sequence_id);
             segment->Load(trace_ctx, &op_ctx);
 
             return nullptr;
@@ -803,7 +802,8 @@ LoadFieldData(CSegmentInterface c_segment,
             reinterpret_cast<milvus::segcore::SegmentInterface*>(c_segment);
         AssertInfo(segment != nullptr, "segment conversion failed");
         auto load_info = (LoadFieldDataInfo*)c_load_field_data_info;
-        segment->LoadFieldData(*load_info);
+        milvus::OpContext op_ctx;
+        segment->LoadFieldData(*load_info, &op_ctx);
         return milvus::SuccessCStatus();
     } catch (std::exception& e) {
         return milvus::FailureCStatus(&e);

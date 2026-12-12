@@ -34,6 +34,7 @@
 #include "log/Log.h"
 #include "segcore/CacheMetricAttribution.h"
 #include "segcore/Utils.h"
+#include "storage/LoadSequence.h"
 #include "storage/ThreadPools.h"
 
 namespace milvus::segcore::storagev1translator {
@@ -156,6 +157,7 @@ std::vector<std::pair<milvus::cachinglayer::cid_t,
 TextMatchIndexTranslator::get_cells(
     milvus::OpContext* ctx,
     const std::vector<milvus::cachinglayer::cid_t>& cids) {
+    storage::ScopedLoadSequence load_sequence(ctx);
     auto config = config_;
     if (ctx != nullptr && ctx->runtime_load_priority.has_value()) {
         config[milvus::LOAD_PRIORITY] = *ctx->runtime_load_priority;
