@@ -2603,12 +2603,14 @@ func TestDropPartitionTask(t *testing.T) {
 	partitionName := prefix + funcutil.GenRandomStr()
 	mixc := NewMixCoordMock()
 	mockCache := NewMockCache(t)
-	mockCache.On("GetCollectionSchema",
-		mock.Anything, // context.Context
-		mock.AnythingOfType("string"),
-		mock.AnythingOfType("string"),
-		mock.AnythingOfType("string"),
-	).Return(mustNewSchemaInfo(&schemapb.CollectionSchema{}), nil)
+	defer mockey.Mock((*MockCache).GetCollectionSchema).Return(mustNewSchemaInfo(&schemapb.CollectionSchema{}), nil).Build().UnPatch()
+
+	// The coordinator checks source and inherited partitions under the DDL lock.
+	rejected := merr.Status(merr.WrapErrParameterInvalidMsg("partition is loaded"))
+	drop := mockey.Mock((*MixCoordMock).DropPartition).Return(rejected, nil).Build()
+	defer drop.UnPatch()
+	loaded := mockey.Mock((*MixCoordMock).ShowLoadPartitions).Return(nil, context.Canceled).Build()
+	defer loaded.UnPatch()
 
 	task := &DropPartitionTask{
 		Condition: NewTaskCondition(ctx),
@@ -2627,8 +2629,8 @@ func TestDropPartitionTask(t *testing.T) {
 		result:   nil,
 	}
 	task.MetaCache = mockCache
-	task.OnEnqueue()
-	task.PreExecute(ctx)
+	require.NoError(t, task.OnEnqueue())
+	require.NoError(t, task.PreExecute(ctx))
 
 	assert.Equal(t, commonpb.MsgType_DropPartition, task.Type())
 	assert.Equal(t, UniqueID(100), task.ID())
@@ -2636,7 +2638,10 @@ func TestDropPartitionTask(t *testing.T) {
 	assert.Equal(t, Timestamp(100), task.EndTs())
 	assert.Equal(t, paramtable.GetNodeID(), task.GetBase().GetSourceID())
 	err := task.Execute(ctx)
-	assert.Error(t, err)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.Same(t, rejected, task.Result())
+	require.Equal(t, 1, drop.Times())
+	require.Zero(t, loaded.Times())
 
 	task.CollectionName = "#0xc0de"
 	err = task.PreExecute(ctx)
@@ -2646,7 +2651,6 @@ func TestDropPartitionTask(t *testing.T) {
 	task.PartitionName = "#0xc0de"
 	err = task.PreExecute(ctx)
 	assert.Error(t, err)
-
 }
 
 func TestHasPartitionTask(t *testing.T) {
