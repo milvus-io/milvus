@@ -554,7 +554,7 @@ func (m *ExternalCollectionRefreshMeta) UpdateJobState(jobID int64, state indexp
 			return true, nil
 		}
 
-		if job.GetFrozenRefreshPhase() != phaseNone && !(job.GetFrozenRefreshPhase() == phaseCommitting && state == indexpb.JobState_JobStateFinished) {
+		if job.GetFrozenRefreshPhase() != phaseNone && (job.GetFrozenRefreshPhase() != phaseCommitting || state != indexpb.JobState_JobStateFinished) {
 			return true, nil // Other staged transitions must use their phase guards.
 		}
 		if state == indexpb.JobState_JobStateFailed && job.GetSegmentsApplied() && job.GetIndexWaitStartedTime() == 0 {
