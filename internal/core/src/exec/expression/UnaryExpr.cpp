@@ -283,8 +283,8 @@ PhyUnaryRangeFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
                     case proto::plan::GenericValue::ValCase::kInt64Val:
                         if ((has_offset_input_ ||
                              exec_path_ != ExprExecPath::JsonStats) &&
-                            !IsInt64SafeForJsonDoubleIndex(
-                                expr_->val_.int64_val())) {
+                            JsonNumericBoundRequiresPreciseInt64Comparison(
+                                expr_->val_)) {
                             result =
                                 ExecRangeVisitorImplJsonPreciseNumeric(context);
                         } else {
@@ -292,7 +292,15 @@ PhyUnaryRangeFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
                         }
                         break;
                     case proto::plan::GenericValue::ValCase::kFloatVal:
-                        result = ExecRangeVisitorImplJson<double>(context);
+                        if ((has_offset_input_ ||
+                             exec_path_ != ExprExecPath::JsonStats) &&
+                            JsonNumericBoundRequiresPreciseInt64Comparison(
+                                expr_->val_)) {
+                            result =
+                                ExecRangeVisitorImplJsonPreciseNumeric(context);
+                        } else {
+                            result = ExecRangeVisitorImplJson<double>(context);
+                        }
                         break;
                     case proto::plan::GenericValue::ValCase::kStringVal:
                         result = ExecRangeVisitorImplJson<std::string>(context);
@@ -411,7 +419,8 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJsonPreciseNumeric(
                 res[i] = valid_res[i] = false;
                 continue;
             }
-            auto comparison = CompareJsonNumberToBound(number.value(), bound);
+            auto comparison = CompareJsonNumberToBoundWithUint64DoubleFallback(
+                number.value(), bound);
             res[i] = comparison.has_value() &&
                      JsonNumberMatchesOp(*comparison, op_type);
         }
@@ -2108,9 +2117,7 @@ PhyUnaryRangeFilterExpr::DetermineExecPath() {
     }
 
     if (data_type == DataType::JSON &&
-        expr_->val_.val_case() ==
-            proto::plan::GenericValue::ValCase::kInt64Val &&
-        !IsInt64SafeForJsonDoubleIndex(expr_->val_.int64_val())) {
+        JsonNumericBoundRequiresPreciseInt64Comparison(expr_->val_)) {
         exec_path_ = ExprExecPath::RawData;
         return;
     }
