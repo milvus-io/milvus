@@ -198,8 +198,9 @@ func (ChannelWatchState) EnumDescriptor() ([]byte, []int) {
 	return file_data_coord_proto_rawDescGZIP(), []int{2}
 }
 
-// Fencing is persisted before the source fence append. Once there, recovery
-// completes the cutover even if an append response was lost.
+// Fencing is persisted before the source fence append. The point of no return
+// is FenceSplit becoming durable in the source WAL; Fencing without a durable
+// WAL fence can still reconcile to Aborting via a source WAL probe.
 type ShardSplitTaskState int32
 
 const (
