@@ -58,20 +58,21 @@ type CopyResult struct {
 // RangeCopyRequest configures a single segment-range copy over explicit object
 // storage boundaries without server RPC or ChunkManager coupling.
 type RangeCopyRequest struct {
-	Source               objectstore.ObjectReader
-	Target               objectstore.ObjectStore
-	SourceBucket         string
-	SourceRoot           string
-	SourceMetadataPath   string
-	ExpectedSnapshotID   int64
-	ExpectedCollectionID int64
-	TargetBucket         string
-	TargetRoot           string
-	SegmentStart         int64
-	SegmentEnd           int64
-	Permits              chan struct{}
-	ReadManifest         ManifestReader
-	Progress             func(copiedFiles, copiedBytes, totalFiles int64)
+	Source                objectstore.ObjectReader
+	Target                objectstore.ObjectStore
+	SourceBucket          string
+	SourceRoot            string
+	SourceMetadataPath    string
+	ExpectedSnapshotID    int64
+	ExpectedCollectionID  int64
+	TargetBucket          string
+	TargetRoot            string
+	SegmentStart          int64
+	SegmentEnd            int64
+	Permits               chan struct{}
+	ReadManifest          ManifestReader
+	ReadManifestWithStats ManifestReader
+	Progress              func(copiedFiles, copiedBytes, totalFiles int64)
 }
 
 // RangeCopyResult summarizes one completed segment-range copy for later
@@ -152,7 +153,7 @@ func CopySnapshot(ctx context.Context, source objectstore.ObjectReader, target o
 		return nil, merr.WrapErrParameterInvalidMsg("exporting external collections is not supported")
 	}
 	var ranges []RangeCopyResult
-	if count := int64(len(snapshot.ManifestPaths)); count > 0 {
+	if count := format.ExportSegmentCount(snapshot.ManifestPaths, snapshot.StorageManifests); count > 0 {
 		result, err := copyRange(ctx, copyRangeInternalRequest{
 			snapshot:   snapshot,
 			sourceIO:   sourceIO,
@@ -162,7 +163,10 @@ func CopySnapshot(ctx context.Context, source objectstore.ObjectReader, target o
 			end:        count,
 			permits:    make(chan struct{}, options.Concurrency),
 			readManifest: func(ctx context.Context, descriptor string) (*format.NativeManifestFiles, error) {
-				return readManifestBytes(ctx, sourceIO, bucket, req.SourceMetadataURI, descriptor)
+				return readManifestBytes(ctx, sourceIO, bucket, req.SourceMetadataURI, descriptor, false)
+			},
+			readManifestWithStats: func(ctx context.Context, descriptor string) (*format.NativeManifestFiles, error) {
+				return readManifestBytes(ctx, sourceIO, bucket, req.SourceMetadataURI, descriptor, true)
 			},
 		})
 		if err != nil {
@@ -262,21 +266,28 @@ func CopySegmentRange(ctx context.Context, req RangeCopyRequest) (*RangeCopyResu
 		return nil, merr.WrapErrDataIntegrityMsg("snapshot export source identity changed")
 	}
 	readManifest := req.ReadManifest
+	readManifestWithStats := req.ReadManifestWithStats
 	if readManifest == nil {
 		readManifest = func(ctx context.Context, descriptor string) (*format.NativeManifestFiles, error) {
-			return readManifestBytes(ctx, sourceIO, sourceIO.bucket, req.SourceMetadataPath, descriptor)
+			return readManifestBytes(ctx, sourceIO, sourceIO.bucket, req.SourceMetadataPath, descriptor, false)
+		}
+	}
+	if readManifestWithStats == nil {
+		readManifestWithStats = func(ctx context.Context, descriptor string) (*format.NativeManifestFiles, error) {
+			return readManifestBytes(ctx, sourceIO, sourceIO.bucket, req.SourceMetadataPath, descriptor, true)
 		}
 	}
 	return copyRange(ctx, copyRangeInternalRequest{
-		snapshot:     snapshot,
-		sourceIO:     sourceIO,
-		targetIO:     targetIO,
-		targetRoot:   req.TargetRoot,
-		start:        req.SegmentStart,
-		end:          req.SegmentEnd,
-		permits:      req.Permits,
-		readManifest: readManifest,
-		progress:     req.Progress,
+		snapshot:              snapshot,
+		sourceIO:              sourceIO,
+		targetIO:              targetIO,
+		targetRoot:            req.TargetRoot,
+		start:                 req.SegmentStart,
+		end:                   req.SegmentEnd,
+		permits:               req.Permits,
+		readManifest:          readManifest,
+		readManifestWithStats: readManifestWithStats,
+		progress:              req.Progress,
 	})
 }
 
@@ -367,26 +378,27 @@ func (s *objectStoreIO) Write(ctx context.Context, key string, data []byte) erro
 }
 
 type copyRangeInternalRequest struct {
-	snapshot     *snapshotData
-	sourceIO     *objectStoreIO
-	targetIO     *objectStoreIO
-	targetRoot   string
-	start, end   int64
-	permits      chan struct{}
-	readManifest ManifestReader
-	progress     func(int64, int64, int64)
+	snapshot              *snapshotData
+	sourceIO              *objectStoreIO
+	targetIO              *objectStoreIO
+	targetRoot            string
+	start, end            int64
+	permits               chan struct{}
+	readManifest          ManifestReader
+	readManifestWithStats ManifestReader
+	progress              func(int64, int64, int64)
 }
 
 func copyRange(ctx context.Context, req copyRangeInternalRequest) (*RangeCopyResult, error) {
 	snapshot := req.snapshot
-	if req.start < 0 || req.end <= req.start || req.end > int64(len(snapshot.ManifestPaths)) {
+	if req.start < 0 || req.end <= req.start || req.end > format.ExportSegmentCount(snapshot.ManifestPaths, snapshot.StorageManifests) {
 		return nil, merr.WrapErrDataIntegrityMsg("invalid snapshot manifest range")
 	}
 	if typeutil.IsExternalCollection(snapshot.Collection.GetSchema()) {
 		return nil, merr.WrapErrParameterInvalidMsg("exporting external collections is not supported")
 	}
 	data := *snapshot
-	data.ManifestPaths = snapshot.ManifestPaths[req.start:req.end]
+	data.ManifestPaths, data.StorageManifests = format.SliceSnapshotExportRange(snapshot.ManifestPaths, snapshot.StorageManifests, req.start, req.end)
 	result := &RangeCopyResult{
 		SourceMetadataURI: snapshot.MetadataPath,
 		SourceBucket:      req.sourceIO.bucket,
@@ -428,7 +440,7 @@ func copyRange(ctx context.Context, req copyRangeInternalRequest) (*RangeCopyRes
 		if segment.GetStorageVersion() == storageV3 && segment.GetNumOfRows() > 0 && segment.GetManifestPath() == "" {
 			return merr.WrapErrDataIntegrityMsg("snapshot metadata is missing storage manifest for segment %d", segment.GetSegmentId())
 		}
-		items, ids, retired, err := planSnapshotExportFiles(ctx, req.sourceIO, req.targetIO, one, req.targetRoot, req.permits, req.readManifest)
+		items, ids, retired, err := planSnapshotExportFiles(ctx, req.sourceIO, req.targetIO, one, req.targetRoot, req.permits, req.readManifest, req.readManifestWithStats)
 		if err != nil {
 			return err
 		}
@@ -487,7 +499,7 @@ func prepareRanges(
 	targetIO *objectStoreIO,
 	results []RangeCopyResult,
 ) (*PreparedExport, error) {
-	plan, err := buildSnapshotExportMetadataPlan(snapshot, sourceRoot, targetRoot)
+	plan, err := buildSnapshotExportMetadataPlan(snapshot, sourceRoot, targetRoot, targetIO.bucket)
 	if err != nil {
 		return nil, err
 	}
@@ -495,6 +507,7 @@ func prepareRanges(
 	if srcBucket == targetIO.bucket && format.NormalizeSnapshotObjectPath(plan.MetadataURI) == format.NormalizeSnapshotObjectPath(snapshot.MetadataPath) {
 		return nil, merr.WrapErrParameterInvalidMsg("export metadata would overwrite its source")
 	}
+	segmentCount := format.ExportSegmentCount(snapshot.ManifestPaths, snapshot.StorageManifests)
 	ranges := append([]RangeCopyResult(nil), results...)
 	sort.Slice(ranges, func(i, j int) bool { return ranges[i].SegmentStart < ranges[j].SegmentStart })
 	var next, totalFiles, totalBytes int64
@@ -507,7 +520,7 @@ func prepareRanges(
 			r.TargetRoot != targetRoot ||
 			r.SegmentStart != next ||
 			r.SegmentEnd <= next ||
-			r.SegmentEnd > int64(len(snapshot.ManifestPaths)) ||
+			r.SegmentEnd > segmentCount ||
 			r.TotalFiles < r.SegmentEnd-r.SegmentStart ||
 			r.CopiedFiles != r.TotalFiles ||
 			r.CopiedBytes < 0 {
@@ -520,7 +533,7 @@ func prepareRanges(
 		totalFiles += r.CopiedFiles
 		totalBytes += r.CopiedBytes
 	}
-	if next != int64(len(snapshot.ManifestPaths)) {
+	if next != segmentCount {
 		return nil, merr.WrapErrDataIntegrityMsg("incomplete export range coverage")
 	}
 	if snapshot.IndexFilesFromManifest {

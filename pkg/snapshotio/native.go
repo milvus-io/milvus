@@ -59,7 +59,7 @@ func unmarshalManifestPath(descriptor string) (string, int64, error) {
 	return base, version, nil
 }
 
-func readManifestBytes(ctx context.Context, src *objectStoreIO, bucket, sourceMetadataURI, descriptor string) (*format.NativeManifestFiles, error) {
+func readManifestBytes(ctx context.Context, src *objectStoreIO, bucket, sourceMetadataURI, descriptor string, includeStats bool) (*format.NativeManifestFiles, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -92,7 +92,12 @@ func readManifestBytes(ctx context.Context, src *objectStoreIO, bucket, sourceMe
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	files, err := DecodeManifest(data, base)
+	var files *format.NativeManifestFiles
+	if includeStats {
+		files, err = native.DecodeManifestWithStats(data, base)
+	} else {
+		files, err = DecodeManifest(data, base)
+	}
 	if err != nil {
 		return nil, merr.Wrap(err, "decode pinned native manifest")
 	}

@@ -40,6 +40,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
+	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -194,7 +195,7 @@ func TestReadManifestBytes(t *testing.T) {
 				}
 				return &format.NativeManifestFiles{ColumnFiles: []string{"root/segment/data"}}, nil
 			}).Build().UnPatch()
-			files, err := readManifestBytes(ctx, src, "source", "", descriptor)
+			files, err := readManifestBytes(ctx, src, "source", "", descriptor, false)
 			switch mode {
 			case "success":
 				require.NoError(t, err)
@@ -784,7 +785,7 @@ func TestSnapshotExportFiles_BucketOverlap(t *testing.T) {
 			}
 			srcIO := &objectStoreIO{bucket: "source", root: sourceRoot}
 			dstIO := &objectStoreIO{bucket: targetBucket}
-			items, _, _, err := planSnapshotExportFiles(context.Background(), srcIO, dstIO, snapshot, target, nil, nil)
+			items, _, _, err := planSnapshotExportFiles(context.Background(), srcIO, dstIO, snapshot, target, nil, nil, nil)
 			if mode != "disjoint" && mode != "cross bucket" {
 				require.ErrorContains(t, err, "overlaps source snapshot object")
 				require.Nil(t, items)
@@ -835,7 +836,7 @@ func TestSnapshotExportFiles_InvalidInputs(t *testing.T) {
 				snapshot.Segments = []*datapb.SegmentDescription{{SegmentId: 1}}
 				snapshot.ManifestPaths = []string{"s3://other/1.avro"}
 			}
-			items, _, _, err := planSnapshotExportFiles(context.Background(), srcIO, dstIO, snapshot, target, nil, nil)
+			items, _, _, err := planSnapshotExportFiles(context.Background(), srcIO, dstIO, snapshot, target, nil, nil, nil)
 			require.Error(t, err)
 			require.Nil(t, items, "invalid preparation must never return a usable copy list")
 		})
@@ -1202,4 +1203,135 @@ func TestRangeAPIBoundaryValidation(t *testing.T) {
 		})
 		require.ErrorIs(t, err, merr.ErrParameterInvalid)
 	})
+}
+
+func TestPrepareSnapshotExportMetadataClearsIndexFilesFromManifestForPortableV6(t *testing.T) {
+	ctx := t.Context()
+	objects := make(map[string][]byte)
+	store := newMemoryObjectStore(objects)
+	targetIO := &objectStoreIO{reader: store, store: store, bucket: "dst"}
+	baseSnapshot := &snapshotData{
+		SnapshotInfo:           &datapb.SnapshotInfo{Id: 7, CollectionId: 10, Name: "summary_export"},
+		Collection:             &datapb.CollectionDescription{Schema: &schemapb.CollectionSchema{Name: "c"}},
+		BuildIDs:               []int64{501},
+		IndexFilesFromManifest: true,
+	}
+
+	avroURI := "avro/snapshots/10/metadata/7.json"
+	avroPlan := &snapshotExportPlan{
+		TargetRoot:    "avro",
+		MetadataURI:   avroURI,
+		ManifestPaths: []string{"avro/snapshots/10/manifests/100.avro"},
+		StorageManifests: []*datapb.StorageV2SegmentManifest{
+			{
+				SegmentId: 100,
+				Manifest:  "avro/files/10/1/100/_metadata/manifest-1",
+			},
+		},
+	}
+	require.NoError(t, prepareSnapshotExportMetadata(ctx, targetIO, baseSnapshot, avroPlan))
+	avroBytes, err := targetIO.Read(ctx, format.GetSnapshotStagingMetadataPath(avroPlan.TargetRoot))
+	require.NoError(t, err)
+	avroMeta, err := format.ParseSnapshotMetadata(avroBytes)
+	require.NoError(t, err)
+	require.False(t, avroMeta.GetIndexFilesFromManifest(), "portable V6 export materializes explicit IndexFiles and clears IndexFilesFromManifest")
+}
+
+func TestCopySegmentRange_LegacyReadManifestStillReadsInlineStats(t *testing.T) {
+	ctx := t.Context()
+	srcObjects := make(map[string][]byte)
+	dstObjects := make(map[string][]byte)
+
+	metaPath := "root/snapshots/100/metadata/7.json"
+	segBase := "root/insert_log/100/1/10"
+	manifestFile := segBase + "/_metadata/manifest-1"
+	dataFile := segBase + "/data.parquet"
+	textFile := "root/text_log/100/1/10/101/idx"
+	srcObjects[manifestFile] = []byte("manifest-bytes")
+	srcObjects[dataFile] = []byte("parquet-bytes")
+	srcObjects[textFile] = []byte("text-index-bytes")
+
+	descriptor := storagev2.MarshalManifestPath(segBase, 1)
+	metaBytes, err := format.MarshalSnapshotMetadata(&datapb.SnapshotMetadata{
+		FormatVersion: format.SnapshotFormatVersion,
+		SnapshotInfo:  &datapb.SnapshotInfo{Id: 7, CollectionId: 100, Name: "inline_stats", S3Location: metaPath},
+		Collection:    &datapb.CollectionDescription{VirtualChannelNames: []string{"ch0"}},
+		SegmentIds:    []int64{10},
+		BuildIds:      []int64{501},
+		Layout:        datapb.SnapshotLayout_SnapshotLayoutReferenced,
+		Storagev2ManifestList: []*datapb.StorageV2SegmentManifest{
+			{
+				SegmentId: 10,
+				Manifest:  descriptor,
+				SegmentMeta: &datapb.SnapshotSegmentMeta{
+					PartitionId:       1,
+					SegmentLevel:      datapb.SegmentLevel_L1,
+					ChannelIndex:      proto.Int32(0),
+					NumOfRows:         10,
+					TextIndexBuildIds: map[int64]int64{101: 501},
+				},
+			},
+		},
+	})
+	require.NoError(t, err)
+	srcObjects[metaPath] = metaBytes
+
+	statsReaderCalled := false
+	defer mockey.Mock(readManifestBytes).To(func(_ context.Context, _ *objectStoreIO, _, _, _ string, includeStats bool) (*format.NativeManifestFiles, error) {
+		require.True(t, includeStats, "CopySegmentRange default stats reader must decode with includeStats=true")
+		statsReaderCalled = true
+		return &format.NativeManifestFiles{
+			ManifestFile: manifestFile,
+			ColumnFiles:  []string{dataFile},
+			TextIndexStats: map[int64]*datapb.TextIndexStats{
+				101: {FieldID: 101, BuildID: 501, Files: []string{textFile}},
+			},
+		}, nil
+	}).Build().UnPatch()
+
+	dstStore := newMemoryObjectStore(dstObjects)
+	var copiedKeys []string
+	dstStore.copy = func(_ context.Context, req objectstore.CopyRequest) (int64, error) {
+		b, ok := srcObjects[req.Source.Key]
+		if !ok {
+			return 0, merr.WrapErrIoKeyNotFound(req.Source.Key)
+		}
+		dstObjects[req.Destination.Key] = append([]byte(nil), b...)
+		copiedKeys = append(copiedKeys, req.Source.Key)
+		return int64(len(b)), nil
+	}
+
+	legacyReaderCalled := false
+	res, err := CopySegmentRange(ctx, RangeCopyRequest{
+		Source:             newMemoryObjectStore(srcObjects),
+		Target:             dstStore,
+		SourceBucket:       "src-bucket",
+		SourceRoot:         "root",
+		SourceMetadataPath: metaPath,
+		TargetBucket:       "dst-bucket",
+		TargetRoot:         "s3://dst-bucket/dst",
+		SegmentStart:       0,
+		SegmentEnd:         1,
+		Permits:            make(chan struct{}, 1),
+		// Legacy caller sets only ReadManifest (without stats) and omits ReadManifestWithStats.
+		ReadManifest: func(context.Context, string) (*format.NativeManifestFiles, error) {
+			legacyReaderCalled = true
+			return &format.NativeManifestFiles{
+				ManifestFile: manifestFile,
+				ColumnFiles:  []string{dataFile},
+			}, nil
+		},
+	})
+	require.NoError(t, err)
+	require.Greater(t, res.CopiedFiles, int64(0))
+	require.True(t, statsReaderCalled, "inline V3 segment with text stats must use default stats-capable manifest reader")
+	require.False(t, legacyReaderCalled, "legacy stats-free ReadManifest must not be reused as ReadManifestWithStats")
+	manifestDir, _ := format.GetSnapshotPaths("dst", 100, 7)
+	exportedBytes, ok := dstObjects[format.GetSegmentManifestPath(manifestDir, 10)]
+	require.True(t, ok, "inline V3 segment must materialize portable V6 .avro manifest")
+	exported, err := format.ParseSegmentManifest(exportedBytes, format.SnapshotFormatVersion)
+	require.NoError(t, err)
+	require.Equal(t, []string{textFile}, exported.GetTextIndexFiles()[101].GetFiles())
+	require.Equal(t, int64(501), exported.GetTextIndexFiles()[101].GetBuildID())
+	_ = copiedKeys
 }

@@ -41,6 +41,7 @@ const (
 	ExternalCollectionRefreshJobPrefix  = MetaPrefix + "/external-collection-refresh-job"
 	ExternalCollectionRefreshTaskPrefix = MetaPrefix + "/external-collection-refresh-task"
 	SnapshotPrefix                      = MetaPrefix + "/snapshot"
+	SnapshotPayloadPrefix               = MetaPrefix + "/snapshot-payload"
 	ExportSnapshotJobPrefix             = MetaPrefix + "/export-snapshot-job"
 	DataViewPrefix                      = "coord/dv"
 

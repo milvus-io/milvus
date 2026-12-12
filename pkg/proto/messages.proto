@@ -784,6 +784,7 @@ message CreateSnapshotMessageHeader {
     string name         = 2;
     string description  = 3;
     int64 compaction_protection_seconds = 4; // duration in seconds to protect referenced segments from compaction
+    int64 snapshot_id   = 5; // pre-allocated stable snapshot ID for idempotent ACK retry/replay (0 for legacy messages)
 }
 
 // CreateSnapshotMessageBody is the body of create snapshot message.

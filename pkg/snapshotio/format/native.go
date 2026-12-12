@@ -16,7 +16,10 @@
 
 package format
 
-import "github.com/milvus-io/milvus/pkg/v3/storagev2"
+import (
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/storagev2"
+)
 
 type LobFileInfo struct {
 	Path          string // relative path to the LOB file
@@ -32,13 +35,15 @@ type NativeColumnGroupInfo struct {
 }
 
 type NativeManifestFiles struct {
-	ManifestFile  string
-	ColumnFiles   []string
-	DeltaFiles    []string
-	StatsFiles    []string
-	LobFiles      []LobFileInfo
-	Indexes       []storagev2.ManifestIndexInfo
-	ColumnGroups  []NativeColumnGroupInfo
-	DeltaNumRows  int64
-	StatsBlobSize int64
+	ManifestFile   string
+	ColumnFiles    []string
+	DeltaFiles     []string
+	StatsFiles     []string
+	LobFiles       []LobFileInfo
+	Indexes        []storagev2.ManifestIndexInfo
+	ColumnGroups   []NativeColumnGroupInfo
+	DeltaNumRows   int64
+	StatsBlobSize  int64
+	TextIndexStats map[int64]*datapb.TextIndexStats
+	JSONKeyStats   map[int64]*datapb.JsonKeyStats
 }

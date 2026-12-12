@@ -4065,6 +4065,70 @@ func TestGarbageCollector_recycleSnapshots_OrphanCleanup(t *testing.T) {
 		_, exists := sm.SnapshotID2Info.Get(int64(3))
 		assert.False(t, exists, "snapshot of a Dropping collection should be deleted")
 	})
+
+	t.Run("deleting MetaKV snapshot defers while materializing and retains record on S3 cleanup error", func(t *testing.T) {
+		sm := snapshot.CreateTestSnapshotMeta(t)
+		gc := setupGCTest(t, sm)
+		gc.Option.Cli = storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+		deletingSnap := &datapb.SnapshotInfo{
+			Id:             101,
+			CollectionId:   100,
+			Name:           "snap_deleting_metakv",
+			State:          datapb.SnapshotState_SnapshotStateDeleting,
+			StorageMode:    datapb.SnapshotStorageMode_SnapshotStorageModeMetaKV,
+			S3Materialized: true,
+		}
+
+		mockGetPending := mockey.Mock((*snapshot.SnapshotMeta).GetPendingSnapshots).Return(nil, nil).Build()
+		defer mockGetPending.UnPatch()
+		mockGetDeleting := mockey.Mock((*snapshot.SnapshotMeta).GetDeletingSnapshots).Return([]*datapb.SnapshotInfo{deletingSnap}, nil).Build()
+		defer mockGetDeleting.UnPatch()
+
+		var cleanupCalled bool
+		mockCleanup := mockey.Mock((*snapshot.SnapshotMeta).CleanupDeletingSnapshot).To(func(_ *snapshot.SnapshotMeta, _ context.Context, _ *datapb.SnapshotInfo) error {
+			cleanupCalled = true
+			return nil
+		}).Build()
+		defer mockCleanup.UnPatch()
+
+		// Case 1: Active materialization defers GC cleanup completely.
+		materializing := true
+		mockMat := mockey.Mock((*snapshot.SnapshotMeta).CancelAndCheckMaterializing).To(func(_ *snapshot.SnapshotMeta, _ int64) bool {
+			return materializing
+		}).Build()
+		defer mockMat.UnPatch()
+
+		gc.recycleSnapshots(ctx, nil)
+		assert.False(t, cleanupCalled, "GC must not delete DELETING record while S3 materialization is active")
+
+		// Case 2: Materialization finished, but S3 cleanup fails with real IO error -> DELETING record retained.
+		materializing = false
+		s3Err := errors.New("s3 unavailable")
+		mockRemovePrefix := mockey.Mock((*storage.LocalChunkManager).RemoveWithPrefix).To(func(_ *storage.LocalChunkManager, _ context.Context, _ string) error {
+			return s3Err
+		}).Build()
+		defer mockRemovePrefix.UnPatch()
+
+		gc.recycleSnapshots(ctx, nil)
+		assert.False(t, cleanupCalled, "GC must not delete DELETING MetaKV record when S3 cleanup fails")
+
+		// Case 3: S3 Remove/RemoveWithPrefix returns ErrIoKeyNotFound (e.g. Azure BlobNotFound) -> treated as already absent.
+		s3Err = merr.WrapErrIoKeyNotFound("missing", "BlobNotFound")
+		mockRemove := mockey.Mock((*storage.LocalChunkManager).Remove).To(func(_ *storage.LocalChunkManager, _ context.Context, path string) error {
+			return merr.WrapErrIoKeyNotFound(path, "BlobNotFound")
+		}).Build()
+		defer mockRemove.UnPatch()
+
+		gc.recycleSnapshots(ctx, nil)
+		assert.True(t, cleanupCalled, "GC must proceed with CleanupDeletingSnapshot when S3 reports ErrIoKeyNotFound")
+
+		// Case 4: S3 cleanup succeeds -> CleanupDeletingSnapshot runs.
+		cleanupCalled = false
+		mockRemove.UnPatch()
+		s3Err = nil
+		gc.recycleSnapshots(ctx, nil)
+		assert.True(t, cleanupCalled, "GC must delete DELETING MetaKV record once writer exited and S3 cleanup succeeded")
+	})
 }
 
 func TestCheckDroppedSegmentGC_CommitTimestamp(t *testing.T) {

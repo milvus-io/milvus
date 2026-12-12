@@ -24,8 +24,17 @@ import (
 	milvusstorage "github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	sharedsnapshot "github.com/milvus-io/milvus/pkg/v3/snapshotio"
+	snapshotformat "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
+
+// ExportSegmentCount uses the persisted shard order: Avros first, then inline mappings.
+func ExportSegmentCount(snapshot *SnapshotData) int64 {
+	if snapshot == nil {
+		return 0
+	}
+	return snapshotformat.ExportSegmentCount(snapshot.ManifestPaths, snapshot.StorageManifests)
+}
 
 // ValidateSnapshotExportResult checks scalar segment-range completion statistics.
 // Results persist in coordinator task records; final paths come from metadata.

@@ -3581,3 +3581,153 @@ func TestInstallCopySegmentResultPreservesV3Stats(t *testing.T) {
 		assert.Nil(t, gotBad.GetStats().GetLoadResource())
 	})
 }
+
+func TestAssembleInlineSnapshotIndexesAndStats(t *testing.T) {
+	for _, tc := range []struct{ external, text, json bool }{
+		{false, true, true},
+		{true, true, true},
+		{false, true, false},
+		{true, true, false},
+		{false, false, true},
+		{true, false, true},
+	} {
+		t.Run(fmt.Sprintf("external=%t/text=%t/json=%t", tc.external, tc.text, tc.json), func(t *testing.T) {
+			task, job := newAvroAssembleFixture(t.Context(), 1)
+			job.External = tc.external
+			data := job.SnapshotCache.data
+			data.Layout = datapb.SnapshotLayout_SnapshotLayoutSelfContained
+			base := "source/files/insert_log/100/10/1"
+			cfg := &indexpb.StorageConfig{RootPath: "source/files", StorageType: "remote"}
+			metadata := packed.CommittedManifestPath(base, 3, 517, "remote")
+			seg := data.Segments[0]
+			seg.ManifestPath = metadata
+			data.StorageManifests = []*datapb.StorageV2SegmentManifest{{
+				SegmentId: seg.GetSegmentId(), Manifest: metadata,
+				SegmentMeta: &datapb.SnapshotSegmentMeta{
+					TextIndexBuildIds:    map[int64]int64{101: 42},
+					JsonKeyIndexBuildIds: map[int64]int64{102: 43},
+				},
+			}}
+			seg.TextIndexFiles = map[int64]*datapb.TextIndexStats{101: {FieldID: 101, BuildID: 42}}
+			seg.JsonKeyIndexFiles = map[int64]*datapb.JsonKeyStats{102: {FieldID: 102, BuildID: 43}}
+			if !tc.text {
+				seg.TextIndexFiles = nil
+				data.StorageManifests[0].SegmentMeta.TextIndexBuildIds = nil
+			}
+			if !tc.json {
+				seg.JsonKeyIndexFiles = nil
+				data.StorageManifests[0].SegmentMeta.JsonKeyIndexBuildIds = nil
+			}
+			defer mockey.Mock(meta.CreateStorageConfig).Return(cfg).Build().UnPatch()
+			if tc.external {
+				job.SnapshotS3Location = "s3://foreign/source/snapshots/100/metadata/1.json"
+				job.SnapshotCache.foreignConfig = &indexpb.StorageConfig{StorageType: "remote", BucketName: "foreign"}
+				cfg = job.SnapshotCache.foreignConfig
+				seg.ManifestPath = packed.CommittedManifestPath("s3://foreign/"+base, 3, 517, "remote")
+			}
+			var reads int
+			defer mockey.Mock(packed.SubmitManifestSnapshotMeta).To(func(_ context.Context, _ *packed.ManifestIOContext, manifest string, actual *indexpb.StorageConfig, complete func(packed.ManifestSnapshotMeta, error)) error {
+				reads++
+				require.Equal(t, metadata, manifest)
+				require.Same(t, cfg, actual)
+				complete(packed.ManifestSnapshotMeta{
+					Indexes: []packed.ManifestIndexInfo{
+						{IndexID: 1001, FieldID: 100, IndexType: "FLAT", IndexName: "vec", BuildID: 41, IndexVersion: 1, IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED, Path: base + "/_index/41/1", IndexFileKeys: []string{"idx"}},
+						{IndexID: 1002},
+					},
+					TextIndexStats: map[int64]*datapb.TextIndexStats{101: {FieldID: 101, BuildID: 12, Version: 3}},
+					JSONKeyStats:   map[int64]*datapb.JsonKeyStats{102: {FieldID: 102, BuildID: 13, Version: 4}, 105: {BuildID: 999}},
+				}, nil)
+				return nil
+			}).Build().UnPatch()
+			next := int64(100)
+			defer mockey.Mock((*EmbeddedAllocator).AllocID).To(func(context.Context) (int64, error) {
+				next++
+				return next, nil
+			}).Build().UnPatch()
+			req, err := AssembleCopySegmentRequest(task, job)
+			require.NoError(t, err)
+			require.Equal(t, 1, reads)
+			source := req.Sources[0]
+			require.Len(t, source.IndexFiles, 1)
+			require.Equal(t, []string{base + "/_index/41/1/idx"}, source.IndexFiles[0].IndexFilePaths)
+			wantBuildIDs := map[int64]int64{41: 101}
+			if tc.text {
+				require.EqualValues(t, 42, source.TextIndexFiles[101].BuildID)
+				require.EqualValues(t, 3, source.TextIndexFiles[101].Version)
+				require.Zero(t, seg.TextIndexFiles[101].Version, "the cached description is shared across dispatches")
+				wantBuildIDs[42] = 102
+			} else {
+				require.Empty(t, source.TextIndexFiles)
+			}
+			if tc.json {
+				require.EqualValues(t, 43, source.JsonKeyIndexFiles[102].BuildID)
+				require.EqualValues(t, 4, source.JsonKeyIndexFiles[102].Version)
+				require.Len(t, source.JsonKeyIndexFiles, 1)
+				wantBuildIDs[43] = 101 + int64(len(wantBuildIDs))
+			} else {
+				require.Empty(t, source.JsonKeyIndexFiles)
+			}
+			require.Equal(t, wantBuildIDs, req.Targets[0].NewBuildIds)
+		})
+	}
+}
+
+func TestResolveSnapshotStatsMissingField(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		source *datapb.CopySegmentSource
+	}{
+		{"text", &datapb.CopySegmentSource{TextIndexFiles: map[int64]*datapb.TextIndexStats{101: {BuildID: 42}}}},
+		{"json", &datapb.CopySegmentSource{JsonKeyIndexFiles: map[int64]*datapb.JsonKeyStats{102: {BuildID: 43}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.ErrorIs(t, resolveSnapshotStats(tc.source, packed.ManifestSnapshotMeta{}), merr.ErrDataIntegrity)
+		})
+	}
+}
+
+func TestAssembleCopySegmentRequest_SummaryInlineV3SkipsManifestIndexFallback(t *testing.T) {
+	for _, external := range []bool{false, true} {
+		t.Run(fmt.Sprintf("external=%t", external), func(t *testing.T) {
+			task, job := newAvroAssembleFixture(t.Context(), 1)
+			job.External = external
+			data := job.SnapshotCache.data
+			data.Layout = datapb.SnapshotLayout_SnapshotLayoutSelfContained
+			data.IndexFilesFromManifest = true
+			base := "source/files/insert_log/100/10/1"
+			cfg := &indexpb.StorageConfig{RootPath: "source/files", StorageType: "remote"}
+			metadata := packed.CommittedManifestPath(base, 3, 517, "remote")
+			seg := data.Segments[0]
+			seg.ManifestPath = metadata
+			seg.ManifestHasIndex = proto.Bool(true)
+			seg.IndexFiles = nil
+			data.StorageManifests = []*datapb.StorageV2SegmentManifest{{
+				SegmentId:   seg.GetSegmentId(),
+				Manifest:    metadata,
+				SegmentMeta: &datapb.SnapshotSegmentMeta{ManifestHasIndex: true},
+			}}
+			defer mockey.Mock(meta.CreateStorageConfig).Return(cfg).Build().UnPatch()
+			if external {
+				job.SnapshotS3Location = "s3://foreign/source/snapshots/100/metadata/1.json"
+				job.SnapshotCache.foreignConfig = &indexpb.StorageConfig{StorageType: "remote", BucketName: "foreign"}
+				seg.ManifestPath = packed.CommittedManifestPath("s3://foreign/"+base, 3, 517, "remote")
+			}
+
+			var manifestReads int
+			defer mockey.Mock(packed.SubmitManifestIndexInfos).To(func(context.Context, *packed.ManifestIOContext, string, *indexpb.StorageConfig, func([]packed.ManifestIndexInfo, error)) error {
+				manifestReads++
+				return nil
+			}).Build().UnPatch()
+			defer mockey.Mock(packed.SubmitManifestSnapshotMeta).To(func(context.Context, *packed.ManifestIOContext, string, *indexpb.StorageConfig, func(packed.ManifestSnapshotMeta, error)) error {
+				manifestReads++
+				return nil
+			}).Build().UnPatch()
+
+			req, err := AssembleCopySegmentRequest(task, job)
+			require.NoError(t, err)
+			require.Zero(t, manifestReads, "IndexFilesFromManifest snapshots must not re-read manifests to resurrect uncaptured builds")
+			require.Empty(t, req.Sources[0].IndexFiles)
+		})
+	}
+}

@@ -2044,6 +2044,7 @@ func TestSnapshotMeta_SaveSnapshot_CollectsBuildIDs_AllIndexTypes(t *testing.T) 
 
 	snapshotData := &snapshotstorage.SnapshotData{
 		SnapshotInfo: createTestSnapshotInfoForMeta(),
+		BuildIDs:     []int64{3001, 6001},
 		Collection: &datapb.CollectionDescription{
 			Schema: &schemapb.CollectionSchema{Name: "test_collection"},
 		},
@@ -2094,6 +2095,8 @@ func TestSnapshotMeta_SaveSnapshot_CollectsBuildIDs_AllIndexTypes(t *testing.T) 
 	assert.True(t, refIndex.ContainsBuildID(4002))
 	// JSON key index build IDs
 	assert.True(t, refIndex.ContainsBuildID(5001))
+	require.True(t, sm.IsBuildIDGCBlocked(snapshotData.SnapshotInfo.GetCollectionId(), 6001))
+	require.ElementsMatch(t, []int64{3001, 3002, 4001, 4002, 5001, 6001}, snapshotData.BuildIDs)
 	// Non-existent build IDs
 	assert.False(t, refIndex.ContainsBuildID(9999))
 }
@@ -2713,6 +2716,8 @@ func TestSnapshotMeta_SaveSnapshot_RollbackProtectionOnCommitFailure(t *testing.
 		return errors.New("catalog commit failed") // COMMITTED save fails
 	}).Build()
 	defer mock2.UnPatch()
+	mock3 := mockey.Mock((*kv_datacoord.Catalog).LoadSnapshot).Return(nil, false, nil).Build()
+	defer mock3.UnPatch()
 
 	// SaveSnapshot should fail
 	err := sm.SaveSnapshot(context.Background(), snapshot)
@@ -5251,4 +5256,44 @@ func equalSnapshotExportJobViews(a, b *snapshotExportJobView) bool {
 		}
 	}
 	return true
+}
+
+func TestSnapshotInlineWriteGates(t *testing.T) {
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	defer mockey.Mock((*kv_datacoord.Catalog).ListSnapshots).Return([]*datapb.SnapshotInfo{}, nil).Build().UnPatch()
+	sm, err := NewSnapshotMeta(t.Context(), &kv_datacoord.Catalog{}, cm)
+	require.NoError(t, err)
+	defer sm.Close()
+	cfg := &Params.DataCoordCfg
+	commonCfg := &Params.CommonCfg
+	inline := cfg.SnapshotInlineV3MetadataEnabled.SwapTempValue("false")
+	defer cfg.SnapshotInlineV3MetadataEnabled.SwapTempValue(inline)
+	index := cfg.WriteSegmentIndexToManifest.SwapTempValue("true")
+	defer cfg.WriteSegmentIndexToManifest.SwapTempValue(index)
+	useLoon := commonCfg.UseLoonFFI.SwapTempValue("true")
+	defer commonCfg.UseLoonFFI.SwapTempValue(useLoon)
+	for i, tc := range []struct {
+		inline, index, useLoon string
+		avros                  int
+	}{
+		{"false", "true", "true", 1},
+		{"true", "false", "true", 1},
+		{"true", "true", "false", 1},
+		{"true", "true", "true", 0},
+		{"false", "true", "true", 1},
+	} {
+		cfg.SnapshotInlineV3MetadataEnabled.SwapTempValue(tc.inline)
+		cfg.WriteSegmentIndexToManifest.SwapTempValue(tc.index)
+		commonCfg.UseLoonFFI.SwapTempValue(tc.useLoon)
+		data := &snapshotstorage.SnapshotData{
+			SnapshotInfo: &datapb.SnapshotInfo{CollectionId: 1, Id: int64(i + 1)}, Collection: &datapb.CollectionDescription{},
+			Segments: []*datapb.SegmentDescription{{SegmentId: 1, SegmentLevel: datapb.SegmentLevel_L1, ManifestPath: `{"base_path":"files/segment/1","ver":2}`, StorageVersion: storage.StorageV3, ManifestHasIndex: proto.Bool(false)}},
+		}
+		metadata, err := sm.writer.Save(t.Context(), data)
+		require.NoError(t, err)
+		loaded, err := sm.reader.ReadSnapshot(t.Context(), metadata, true)
+		require.NoError(t, err)
+		require.Len(t, loaded.ManifestPaths, tc.avros)
+		require.Len(t, loaded.Segments, 1)
+	}
 }

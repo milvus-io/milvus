@@ -35,7 +35,7 @@ import (
 // registerRestoreSegments resumes registration from the durable Job, before
 // dispatching any copy tasks. AddSegment preserves already-registered records.
 func (c *Checker) registerRestoreSegments(job CopySegmentJob) error {
-	snapshot, err := loadCopySnapshot(c.Ctx, job, c.SnapshotSource, c.Meta.ReadManifestIndexesWithIO)
+	snapshot, err := loadCopySnapshot(c.Ctx, job, c.SnapshotSource, c.Meta.ReadManifestIndexesWithIO, c.Meta.ReadManifestSnapshotMetaWithIO)
 	if err != nil {
 		return err
 	}

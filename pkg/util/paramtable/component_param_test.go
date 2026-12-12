@@ -2679,3 +2679,56 @@ func TestLoadSequenceQueueEnabled(t *testing.T) {
 	require.NoError(t, pt.Remove(item.Key))
 	assert.True(t, item.GetAsBool())
 }
+
+func TestSnapshotInlineV3MetadataConfig(t *testing.T) {
+	params := &ComponentParam{}
+	params.Init(NewBaseTable(SkipRemote(true)))
+	item := &params.DataCoordCfg.SnapshotInlineV3MetadataEnabled
+	require.False(t, item.GetAsBool())
+	require.NoError(t, params.Save("dataCoord.snapshot.inlineV3MetadataEnabled", "true"))
+	require.True(t, item.GetAsBool())
+}
+
+func TestSmallSnapshotConfigRegistrationAndRefresh(t *testing.T) {
+	params := &ComponentParam{}
+	params.Init(NewBaseTable(SkipRemote(true)))
+
+	cases := []struct {
+		item                            *ParamItem
+		key, defaultValue, updatedValue string
+	}{
+		{&params.DataCoordCfg.SnapshotEnableSmallSnapshotOptimize, "dataCoord.snapshot.enableSmallSnapshotOptimize", "false", "true"},
+		{&params.DataCoordCfg.SnapshotSmallSnapshotMaxBytes, "dataCoord.snapshot.smallSnapshotMaxBytes", "524288", "1048576"},
+		{&params.DataCoordCfg.SnapshotSmallSnapshotMaxTotalBytes, "dataCoord.snapshot.smallSnapshotMaxTotalBytes", "0", "8388608"},
+		{&params.DataCoordCfg.SnapshotMaterializeOnDescribe, "dataCoord.snapshot.materializeOnDescribe", "false", "true"},
+	}
+	for _, test := range cases {
+		require.Equal(t, test.key, test.item.Key)
+		require.Equal(t, test.defaultValue, test.item.GetValue())
+		require.NoError(t, params.Save(test.key, test.updatedValue))
+		require.Equal(t, test.updatedValue, test.item.GetValue())
+	}
+}
+
+func TestSmallSnapshotByteLimitsRejectInvalidDynamicValues(t *testing.T) {
+	params := &ComponentParam{}
+	params.Init(NewBaseTable(SkipRemote(true)))
+
+	maxBytes := &params.DataCoordCfg.SnapshotSmallSnapshotMaxBytes
+	maxTotalBytes := &params.DataCoordCfg.SnapshotSmallSnapshotMaxTotalBytes
+	require.Equal(t, int64(524288), maxBytes.GetAsInt64())
+	require.Zero(t, maxTotalBytes.GetAsInt64())
+
+	for _, invalid := range []string{"invalid", "-1", "9223372036854775808"} {
+		require.NoError(t, params.Save(maxBytes.Key, invalid))
+		assert.Equal(t, int64(524288), maxBytes.GetAsInt64(), "invalid max payload size %q must use the default", invalid)
+	}
+	for _, invalid := range []string{"invalid", "-1", "9223372036854775808"} {
+		require.NoError(t, params.Save(maxTotalBytes.Key, invalid))
+		assert.Zero(t, maxTotalBytes.GetAsInt64(), "invalid logical byte budget %q must remain unlimited", invalid)
+	}
+	require.NoError(t, params.Save(maxBytes.Key, "0"))
+	assert.Zero(t, maxBytes.GetAsInt64(), "zero payload limit disables inline eligibility")
+	require.NoError(t, params.Save(maxTotalBytes.Key, "1048576"))
+	assert.Equal(t, int64(1048576), maxTotalBytes.GetAsInt64())
+}

@@ -129,6 +129,10 @@ type SnapshotManager interface {
 	//   - error: If name already exists, allocation fails, or save fails
 	CreateSnapshot(ctx context.Context, collectionID int64, name, description string, compactionProtectionSeconds int64, positions []*msgpb.MsgPosition) (int64, error)
 
+	// CreateSnapshotWithID creates a snapshot using a pre-allocated stable
+	// snapshotID so WAL ACK retries and post-restart replays converge idempotently.
+	CreateSnapshotWithID(ctx context.Context, snapshotID, collectionID int64, name, description string, compactionProtectionSeconds int64, positions []*msgpb.MsgPosition) (int64, error)
+
 	// DropSnapshot deletes an existing snapshot by name within a collection.
 	// It removes the snapshot from memory cache, etcd, and S3 storage.
 	//
@@ -170,6 +174,10 @@ type SnapshotManager interface {
 	//   - snapshotData: Complete snapshot data with collection info and index info
 	//   - error: If snapshot not found or read fails
 	DescribeSnapshot(ctx context.Context, collectionID int64, name string) (*snapshotstorage.SnapshotData, error)
+
+	// MaterializeSnapshot ensures a readable S3 metadata copy exists for a snapshot
+	// and returns its object-storage metadata path.
+	MaterializeSnapshot(ctx context.Context, info *datapb.SnapshotInfo) (string, error)
 
 	// ListSnapshots returns lightweight snapshot summaries for the specified collection/partition.
 	//
@@ -384,6 +392,13 @@ type Manager struct {
 	// Serialize snapshot creation within each collection through pin publication.
 	createSnapshotLocks *lock.KeyLock[int64]
 
+	// Remember allocated IDs for legacy pre-upgrade CreateSnapshot WAL messages
+	// (which lack a pre-allocated header snapshot_id) across retries after an
+	// ambiguous SaveSnapshot failure so MetaKV budget and pending protection
+	// converge on the same snapshotID.
+	legacyPendingMu  sync.Mutex
+	legacyPendingIDs map[string]int64
+
 	// Serialize all restores by target name without holding RootCoord's DDL lock.
 	restoreTargetLockOnce sync.Once
 	restoreTargetLock     *lock.KeyLock[restoreTarget]
@@ -448,6 +463,30 @@ func (sm *Manager) CreateSnapshot(
 	compactionProtectionSeconds int64,
 	positions []*msgpb.MsgPosition,
 ) (int64, error) {
+	return sm.createSnapshot(ctx, 0, collectionID, name, description, compactionProtectionSeconds, positions)
+}
+
+// CreateSnapshotWithID creates a snapshot using a pre-allocated stable
+// snapshotID. Replays of the same WAL operation whose snapshotID is already
+// committed converge idempotently, while independent duplicate-name requests
+// (different snapshotID) continue to return ErrParameterInvalid.
+func (sm *Manager) CreateSnapshotWithID(
+	ctx context.Context,
+	snapshotID, collectionID int64,
+	name, description string,
+	compactionProtectionSeconds int64,
+	positions []*msgpb.MsgPosition,
+) (int64, error) {
+	return sm.createSnapshot(ctx, snapshotID, collectionID, name, description, compactionProtectionSeconds, positions)
+}
+
+func (sm *Manager) createSnapshot(
+	ctx context.Context,
+	snapshotID, collectionID int64,
+	name, description string,
+	compactionProtectionSeconds int64,
+	positions []*msgpb.MsgPosition,
+) (int64, error) {
 	// Lock to prevent TOCTOU race on snapshot name uniqueness check
 	sm.createSnapshotLocks.Lock(collectionID)
 	defer sm.createSnapshotLocks.Unlock(collectionID)
@@ -460,7 +499,14 @@ func (sm *Manager) CreateSnapshot(
 		mlog.Int64("compactionProtectionSeconds", compactionProtectionSeconds))
 
 	// Validate snapshot name uniqueness within the locked collection.
-	if _, err := sm.snapshotMeta.GetSnapshot(ctx, collectionID, name); err == nil {
+	preAllocated := snapshotID > 0
+	if existing, err := sm.snapshotMeta.GetSnapshot(ctx, collectionID, name); err == nil {
+		if !preAllocated {
+			sm.clearLegacyPendingID(collectionID, name)
+		}
+		if snapshotID > 0 && existing.GetId() == snapshotID {
+			return existing.GetId(), nil
+		}
 		return 0, merr.WrapErrParameterInvalidMsg("snapshot name %s already exists", name)
 	}
 
@@ -485,11 +531,20 @@ func (sm *Manager) CreateSnapshot(
 		}
 	}
 
-	// Allocate snapshot ID
-	snapshotID, err := sm.Allocator.AllocID(ctx)
-	if err != nil {
-		mlog.Error(context.TODO(), "failed to allocate snapshot ID", mlog.Err(err))
-		return 0, err
+	// Allocate snapshot ID when not pre-allocated in the WAL message header.
+	// Legacy messages reuse any previously failed attempt's ID for the same
+	// (collectionID, name) so retries reconcile MetaKV budget and protection.
+	if !preAllocated {
+		if pendingID, ok := sm.getLegacyPendingID(collectionID, name); ok {
+			snapshotID = pendingID
+		} else {
+			var err error
+			snapshotID, err = sm.Allocator.AllocID(ctx)
+			if err != nil {
+				mlog.Error(context.TODO(), "failed to allocate snapshot ID", mlog.Err(err))
+				return 0, err
+			}
+		}
 	}
 
 	// Generate snapshot data
@@ -511,12 +566,48 @@ func (sm *Manager) CreateSnapshot(
 
 	// Save to storage
 	if err := sm.snapshotMeta.SaveSnapshot(ctx, snapshotData); err != nil {
+		if !preAllocated {
+			sm.setLegacyPendingID(collectionID, name, snapshotID)
+		}
 		mlog.Error(context.TODO(), "failed to save snapshot", mlog.Err(err))
 		return 0, err
 	}
+	if !preAllocated {
+		sm.clearLegacyPendingID(collectionID, name)
+	}
 
-	mlog.Info(context.TODO(), "snapshot created successfully", mlog.Int64("snapshotID", snapshotID))
-	return snapshotID, nil
+	committedID := snapshotData.SnapshotInfo.GetId()
+	mlog.Info(ctx, "snapshot created successfully", mlog.Int64("snapshotID", committedID))
+	return committedID, nil
+}
+
+func legacyPendingKey(collectionID int64, name string) string {
+	return strconv.FormatInt(collectionID, 10) + "/" + name
+}
+
+func (sm *Manager) getLegacyPendingID(collectionID int64, name string) (int64, bool) {
+	sm.legacyPendingMu.Lock()
+	defer sm.legacyPendingMu.Unlock()
+	id, ok := sm.legacyPendingIDs[legacyPendingKey(collectionID, name)]
+	return id, ok && id > 0
+}
+
+func (sm *Manager) setLegacyPendingID(collectionID int64, name string, snapshotID int64) {
+	if snapshotID <= 0 {
+		return
+	}
+	sm.legacyPendingMu.Lock()
+	defer sm.legacyPendingMu.Unlock()
+	if sm.legacyPendingIDs == nil {
+		sm.legacyPendingIDs = make(map[string]int64)
+	}
+	sm.legacyPendingIDs[legacyPendingKey(collectionID, name)] = snapshotID
+}
+
+func (sm *Manager) clearLegacyPendingID(collectionID int64, name string) {
+	sm.legacyPendingMu.Lock()
+	defer sm.legacyPendingMu.Unlock()
+	delete(sm.legacyPendingIDs, legacyPendingKey(collectionID, name))
 }
 
 // DropSnapshot deletes an existing snapshot by name.
@@ -570,6 +661,10 @@ func (sm *Manager) DropSnapshotsByCollection(ctx context.Context, collectionID i
 // GetSnapshot retrieves basic snapshot metadata by name within a collection.
 func (sm *Manager) GetSnapshot(ctx context.Context, collectionID int64, name string) (*datapb.SnapshotInfo, error) {
 	return sm.snapshotMeta.GetSnapshot(ctx, collectionID, name)
+}
+
+func (sm *Manager) MaterializeSnapshot(ctx context.Context, info *datapb.SnapshotInfo) (string, error) {
+	return sm.snapshotMeta.EnsureSnapshotS3Location(ctx, info)
 }
 
 // DescribeSnapshot retrieves detailed information about a snapshot within a collection.
@@ -1804,7 +1899,7 @@ func (sm *Manager) createRestoreJob(
 			ChannelMapping:               channelMapping,
 		},
 		Tr:            timerecord.NewTimeRecorder("copy segment job"),
-		SnapshotCache: &copysegment.CopySegmentSnapshotCache{},
+		SnapshotCache: newRestoreSnapshotCache(external, snapshotData),
 	}
 
 	// NOTE: The restore reference has already been claimed in Phase 0 of
@@ -1828,6 +1923,15 @@ func (sm *Manager) createRestoreJob(
 		mlog.Int("totalSegments", len(idMappings)))
 
 	return nil
+}
+
+func newRestoreSnapshotCache(external bool, snapshotData *snapshotstorage.SnapshotData) *copysegment.CopySegmentSnapshotCache {
+	if external {
+		// External restores re-read and re-fingerprint the foreign bundle inside
+		// the copy job to detect out-of-band mutations before copying.
+		return &copysegment.CopySegmentSnapshotCache{}
+	}
+	return copysegment.NewCopySegmentSnapshotCache(snapshotData)
 }
 
 // ============================================================================

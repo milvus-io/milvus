@@ -2365,15 +2365,27 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 		return merr.Status(err), nil
 	}
 
+	// Pre-allocate a stable snapshot ID before broadcasting so WAL ACK retries
+	// and post-restart replays converge idempotently on the exact same catalog key
+	// under KeyNotExist CAS.
+	var snapshotID int64
+	if s.allocator != nil {
+		snapshotID, err = s.allocator.AllocID(ctx)
+		if err != nil {
+			mlog.Warn(ctx, "CreateSnapshot failed to allocate snapshot ID", mlog.Err(err))
+			return merr.Status(err), nil
+		}
+	}
+
 	// Business-channel Acks prove L1/L0 persistence through each snapshot fence.
-	// Broadcast CreateSnapshot message via DDL framework
-	// Snapshot ID is allocated in the callback
+	// Broadcast CreateSnapshot message via DDL framework.
 	if _, err := broadcaster.Broadcast(ctx, message.NewCreateSnapshotMessageBuilderV2().
 		WithHeader(&message.CreateSnapshotMessageHeader{
 			CollectionId:                req.GetCollectionId(),
 			Name:                        req.GetName(),
 			Description:                 req.GetDescription(),
 			CompactionProtectionSeconds: req.GetCompactionProtectionSeconds(),
+			SnapshotId:                  snapshotID,
 		}).
 		WithBody(&message.CreateSnapshotMessageBody{}).
 		WithBroadcast(coll.VChannelNames, message.OptBuildBroadcastAckSyncUp()).
@@ -2549,27 +2561,48 @@ func (s *Server) DescribeSnapshot(ctx context.Context, req *datapb.DescribeSnaps
 			Status: merr.Status(err),
 		}, nil
 	}
-	mlog.Info(context.TODO(), "receive DescribeSnapshot request")
+	mlog.Info(ctx, "receive DescribeSnapshot request",
+		mlog.Int64("collectionID", req.GetCollectionId()),
+		mlog.String("snapshotName", req.GetName()))
 
-	// Delegate to SnapshotManager
-	snapshotData, err := s.snapshotManager.DescribeSnapshot(ctx, req.GetCollectionId(), req.GetName())
-	if err != nil {
-		mlog.Error(context.TODO(), "failed to describe snapshot", mlog.Err(err))
-		return &datapb.DescribeSnapshotResponse{
-			Status: merr.Status(err),
-		}, nil
-	}
-	if snapshotData == nil || snapshotData.SnapshotInfo == nil {
-		err := merr.WrapErrDataIntegrityMsg("snapshot info cannot be nil")
-		return &datapb.DescribeSnapshotResponse{Status: merr.Status(err)}, nil
-	}
-	snapshotInfo := proto.Clone(snapshotData.SnapshotInfo).(*datapb.SnapshotInfo)
-	snapshotInfo.S3Location, err = snapshotstorage.BuildInstanceSnapshotURI(
-		snapshotstorage.InstanceConfigFromParamtable(Params),
-		snapshotInfo.GetS3Location(),
-	)
+	info, err := s.snapshotManager.GetSnapshot(ctx, req.GetCollectionId(), req.GetName())
 	if err != nil {
 		return &datapb.DescribeSnapshotResponse{Status: merr.Status(err)}, nil
+	}
+	if info == nil {
+		return &datapb.DescribeSnapshotResponse{Status: merr.Status(merr.WrapErrDataIntegrityMsg("snapshot info cannot be nil"))}, nil
+	}
+	// Public routing comes from catalog metadata, never from the frozen JSON's
+	// future object path. Clone it before projecting a provider-specific URI.
+	snapshotInfo := proto.Clone(info).(*datapb.SnapshotInfo)
+	var snapshotData *snapshotstorage.SnapshotData
+	if req.GetIncludeCollectionInfo() {
+		snapshotData, err = s.snapshotManager.DescribeSnapshot(ctx, req.GetCollectionId(), req.GetName())
+		if err != nil {
+			return &datapb.DescribeSnapshotResponse{Status: merr.Status(err)}, nil
+		}
+		if snapshotData == nil || snapshotData.SnapshotInfo == nil {
+			return &datapb.DescribeSnapshotResponse{Status: merr.Status(merr.WrapErrDataIntegrityMsg("snapshot content has no identity"))}, nil
+		}
+		if snapshotData.SnapshotInfo.GetId() != info.GetId() {
+			return &datapb.DescribeSnapshotResponse{Status: merr.Status(merr.WrapErrServiceUnavailableMsg("snapshot changed while describing it"))}, nil
+		}
+	}
+	if snapshotInfo.GetStorageMode() == datapb.SnapshotStorageMode_SnapshotStorageModeMetaKV {
+		snapshotInfo.S3Location = ""
+		if Params.DataCoordCfg.SnapshotMaterializeOnDescribe.GetAsBool() {
+			snapshotInfo.S3Location, err = s.snapshotManager.MaterializeSnapshot(ctx, info)
+			if err != nil {
+				return &datapb.DescribeSnapshotResponse{Status: merr.Status(err)}, nil
+			}
+			snapshotInfo.S3Materialized = true
+		}
+	}
+	if snapshotInfo.GetS3Location() != "" {
+		snapshotInfo.S3Location, err = snapshotstorage.BuildInstanceSnapshotURI(snapshotstorage.InstanceConfigFromParamtable(Params), snapshotInfo.GetS3Location())
+		if err != nil {
+			return &datapb.DescribeSnapshotResponse{Status: merr.Status(err)}, nil
+		}
 	}
 
 	resp := &datapb.DescribeSnapshotResponse{

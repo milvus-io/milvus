@@ -960,3 +960,48 @@ func TestSegmentStatsOCFRoundTripAndCompatibility(t *testing.T) {
 	assert.True(t, proto.Equal(stats, wrapped.GetStats()))
 	assert.Nil(t, ManifestEntryToSegment(corruptEntry).GetStats())
 }
+
+func TestInlineV3SegmentMetaPreservesAndValidatesStats(t *testing.T) {
+	stats := &datapb.Statistics{
+		InsertBinlogSize:   1024,
+		StatsBinlogSize:    256,
+		DeltaBinlogSize:    128,
+		DeleteNumRows:      5,
+		InsertBinlogCount:  2,
+		DeltaBinlogCount:   1,
+		TimestampQuantiles: []int64{100, 200},
+		NullCounts:         map[int64]int64{101: 3},
+		Formats:            []string{"parquet"},
+	}
+	seg := &datapb.SegmentDescription{
+		SegmentId:        7101,
+		PartitionId:      10,
+		SegmentLevel:     datapb.SegmentLevel_L1,
+		ChannelName:      "ch0",
+		NumOfRows:        100,
+		StorageVersion:   3,
+		ManifestPath:     `{"base_path":"files/insert_log/100/10/7101","ver":2}`,
+		ManifestHasIndex: proto.Bool(true),
+		Stats:            stats,
+	}
+	meta := InlineV3SegmentMeta(seg, map[string]int32{"ch0": 0})
+	require.True(t, proto.Equal(stats, meta.GetStats()))
+
+	rebuilt, err := ReconstructInlineV3Segment(&datapb.StorageV2SegmentManifest{
+		SegmentId:   7101,
+		Manifest:    seg.GetManifestPath(),
+		SegmentMeta: meta,
+	}, []string{"ch0"})
+	require.NoError(t, err)
+	require.True(t, proto.Equal(stats, rebuilt.GetStats()))
+
+	// Reject negative counters at inline reconstruction boundary.
+	badMeta := proto.Clone(meta).(*datapb.SnapshotSegmentMeta)
+	badMeta.Stats.InsertBinlogSize = -1
+	_, err = ReconstructInlineV3Segment(&datapb.StorageV2SegmentManifest{
+		SegmentId:   7101,
+		Manifest:    seg.GetManifestPath(),
+		SegmentMeta: badMeta,
+	}, []string{"ch0"})
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+}

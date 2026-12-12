@@ -180,7 +180,11 @@ func collectSegmentFiles(ctx context.Context, sourceCM storage.ChunkManager,
 		IndexFiles: source.GetIndexFiles(), TextIndexFiles: source.GetTextIndexFiles(),
 		JsonKeyIndexFiles: source.GetJsonKeyIndexFiles(),
 	}, func(ctx context.Context, descriptor string) (*snapshotformat.NativeManifestFiles, error) {
-		return packed.ReadManifestFiles(ctx, descriptor, sourceStorageConfig)
+		readPath, err := snapshotstorage.SnapshotManifestReadPath(descriptor, sourceStorageConfig)
+		if err != nil {
+			return nil, err
+		}
+		return packed.ReadManifestFiles(ctx, readPath, sourceStorageConfig)
 	})
 	if err != nil {
 		return nil, merr.Wrap(err, "failed to enumerate segment files")
@@ -1127,8 +1131,45 @@ func buildIndexInfoFromSource(
 	// For V2, transform file paths using mappings.
 	textIndexInfos := make(map[int64]*datapb.TextIndexStats)
 	if source.GetStorageVersion() >= storage.StorageV3 {
+		var normalizedMappings map[string]string
+		var statSuffixMappings map[string]string
 		for fieldID, srcText := range source.GetTextIndexFiles() {
 			dstText := proto.Clone(srcText).(*datapb.TextIndexStats)
+			statMarker := "/_stats/text_index." + strconv.FormatInt(fieldID, 10) + "/"
+			for i, file := range dstText.Files {
+				if dst, copied := mappings[file]; copied {
+					dstText.Files[i] = dst
+					continue
+				}
+				if normalizedMappings == nil {
+					normalizedMappings = make(map[string]string, len(mappings))
+					for srcKey, dstVal := range mappings {
+						normalizedMappings[snapshotstorage.NormalizeSnapshotObjectPath(srcKey)] = dstVal
+					}
+				}
+				normalizedFile := snapshotstorage.NormalizeSnapshotObjectPath(file)
+				if dst, copied := normalizedMappings[normalizedFile]; copied {
+					dstText.Files[i] = dst
+					continue
+				}
+				// Portable V6 exports may record original cluster-root text stat paths
+				// while the bundle copied those files under its own root; match by the
+				// segment-relative /_stats/text_index.{fieldID}/... suffix so the
+				// restored target segment keeps its own target-rooted paths.
+				if idx := strings.LastIndex(normalizedFile, statMarker); idx >= 0 {
+					if statSuffixMappings == nil {
+						statSuffixMappings = make(map[string]string, len(normalizedMappings))
+						for srcKey, dstVal := range normalizedMappings {
+							if sIdx := strings.LastIndex(srcKey, "/_stats/"); sIdx >= 0 {
+								statSuffixMappings[srcKey[sIdx:]] = dstVal
+							}
+						}
+					}
+					if dst, copied := statSuffixMappings[normalizedFile[idx:]]; copied {
+						dstText.Files[i] = dst
+					}
+				}
+			}
 			if newID, ok := target.GetNewBuildIds()[dstText.GetBuildID()]; ok {
 				dstText.BuildID = newID
 			}

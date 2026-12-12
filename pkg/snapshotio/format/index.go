@@ -22,7 +22,6 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
-	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/storagev2"
@@ -196,14 +195,7 @@ func readSnapshotManifestIndexes(ctx context.Context, rootPath string, read Mani
 		if !valid {
 			return nil, merr.WrapErrDataIntegrityMsg("invalid index paths for snapshot segment %d build %d", segment.GetSegmentId(), entry.BuildID)
 		}
-		info.IndexName = definition.GetIndexName()
-		info.IndexParams = common.CloneKeyValuePairs(definition.GetIndexParams())
-		info.IndexParams = append(info.IndexParams, common.CloneKeyValuePairs(definition.GetTypeParams())...)
-		for _, param := range info.IndexParams {
-			if param.GetKey() == common.IndexTypeKey {
-				param.Value = info.GetIndexType()
-			}
-		}
+		PopulateSnapshotIndexInfo(info, definition)
 		seen.Insert(entry.IndexID)
 		files = append(files, info)
 	}

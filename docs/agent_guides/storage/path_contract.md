@@ -381,15 +381,26 @@ owns bundle layouts, credentials and relocation.
   snapshots retain original paths.
 - Ordinary V3 physical inventory comes from the pinned manifest plus nonempty
   PB delta/stats/BM25 supplements, never a segment-directory walk. Export
-  selects vector/scalar index artifacts from Avro IndexFiles alone (including an
-  empty inventory); non-external Restore retains manifest index fallback when
-  Avro IndexFiles is empty and ManifestHasIndex is not false. Missing
+  selects vector/scalar index artifacts from Avro `IndexFiles` for Avro-backed
+  segments, resolves deferred manifest indexes against `BuildIds` when
+  `IndexFilesFromManifest` is true, and selects live native manifest index
+  artifacts for inline V3 segments when `IndexFilesFromManifest` is false.
+  Non-external Restore resolves deferred manifest indexes when
+  `IndexFilesFromManifest` is true and retains manifest index fallback when
+  Avro `IndexFiles` is empty and `ManifestHasIndex` is not false. Missing
   references/read failures fail closed; they do not enable LIST fallback.
 - External Collection Restore also uses the pinned inventory. Before normalization,
   it excludes native references carrying a valid URI scheme and preserves them
   in the copied manifest. The manifest object and snapshot-selected indexes still
   copy. This is reference provenance, not a bucket-equality test; no directory walk
   supplies additional objects.
+- Small snapshots may store their self-describing payload inline in MetaKV under
+  `datacoord-meta/snapshot-payload/<collectionID>/<snapshotID>` (catalog record
+  marks `storage_mode = MetaKV`). When a reader needs an S3 location (for
+  example Export or external copy), DataCoord materializes a read-only S3 copy
+  under the standard snapshot manifest prefix and records `s3_materialized = true`;
+  `DropSnapshot` and GC own deleting both the MetaKV payload and any materialized
+  S3 directory.
 - Validate raw external URI ownership before key deduplication. Destination
   keys remain literal. Per-segment source/destination conflicts fail before that
   segment writes; there is no task/job-wide preparation barrier.

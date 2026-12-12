@@ -135,6 +135,7 @@ func computeSnapshotFingerprint(snapshot *SnapshotData, version string, includeS
 	// snapshot content consumed by restore and may change while an export runs.
 	fingerprintInfo.PinIds = nil
 	fingerprintInfo.PinExpireAtMs = nil
+	clearSnapshotCatalogFields(fingerprintInfo)
 	if err := writeFingerprintProto(hasher, fingerprintInfo); err != nil {
 		return "", merr.Wrap(err, "failed to fingerprint snapshot info")
 	}
@@ -174,6 +175,13 @@ func computeSnapshotFingerprint(snapshot *SnapshotData, version string, includeS
 		return "", merr.Wrap(err, "failed to fingerprint snapshot indexes")
 	}
 	return hex.EncodeToString(hasher.Sum(nil)), nil
+}
+
+// Catalog transitions do not change the immutable content read by restore.
+func clearSnapshotCatalogFields(info *datapb.SnapshotInfo) {
+	info.StorageMode = datapb.SnapshotStorageMode_SnapshotStorageModeObjectStorage
+	info.MetakvPayloadBytes = 0
+	info.S3Materialized = false
 }
 
 func writeFingerprintProtoSet[T proto.Message](hasher hash.Hash, messages []T) error {
