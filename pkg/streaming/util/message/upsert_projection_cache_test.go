@@ -94,7 +94,7 @@ func TestWideScalarProjectionCacheAcrossSegmentSelections(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, first, rebuilt)
 			require.NotSame(t, &first[0][0], &rebuilt[0][0])
-			require.Equal(t, 2, decrypt.Times(), "eviction permits reconstruction without invalidating existing readers")
+			require.Equal(t, 1, decrypt.Times(), "Lazy-Once decryption avoids re-decrypting after projection cache eviction")
 		})
 	}
 }

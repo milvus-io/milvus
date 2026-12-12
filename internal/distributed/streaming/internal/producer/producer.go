@@ -16,6 +16,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/client/handler/registry"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
@@ -136,6 +137,9 @@ func (p *ResumableProducer) produceInternal(ctx context.Context, msg message.Mut
 	// autocommit CAS has no transaction identity to recover its outcome: a
 	// resend could conflict with its own successful first append.
 	localCAS := isLocalCASAutocommit(msg)
+	// Transport failures retry this same message. Only the server's business
+	// error decides whether the caller may replay a transaction with a new ID.
+	var retryBackoff time.Duration
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, errors.Mark(err, errs.ErrCanceledOrDeadlineExceed)
@@ -187,6 +191,7 @@ func (p *ResumableProducer) produceInternal(ctx context.Context, msg message.Mut
 				if err := p.rateLimiter.WaitUntilAvailable(ctx); err != nil {
 					return nil, errors.Mark(err, errs.ErrCanceledOrDeadlineExceed)
 				}
+				retryBackoff = 0
 				continue // Admission rejection did not reach WAL.
 			}
 			if (sErr.IsFenced() || sErr.IsOnShutdown()) && producerHandler.IsAvailable() {
@@ -199,6 +204,25 @@ func (p *ResumableProducer) produceInternal(ctx context.Context, msg message.Mut
 				case <-producerHandler.Available():
 				}
 			}
+		}
+		// If the producer stream stays open after a retryable STREAMING_CODE_INNER
+		// error (such as a transient KMS outage), back off before retrying instead
+		// of spin-hammering StreamingNode and its dependencies.
+		if sErr := status.AsStreamingError(err); sErr != nil && sErr.Code == streamingpb.StreamingCode_STREAMING_CODE_INNER && producerHandler.IsAvailable() {
+			if retryBackoff == 0 {
+				retryBackoff = 50 * time.Millisecond
+			} else {
+				retryBackoff = min(retryBackoff*2, 2*time.Second)
+			}
+			timer := time.NewTimer(retryBackoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, errors.Mark(ctx.Err(), errs.ErrCanceledOrDeadlineExceed)
+			case <-timer.C:
+			}
+		} else {
+			retryBackoff = 0
 		}
 	}
 }

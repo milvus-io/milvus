@@ -11,6 +11,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -27,6 +28,7 @@ func (dt *DeleteTask) Execute(ctx context.Context) (err error) {
 
 	dt.tr = timerecord.NewTimeRecorder(fmt.Sprintf("proxy execute delete %d", dt.ID()))
 
+	deferEncrypt := paramtable.Get().StreamingCfg.WALCipherEncryptAtStorageBoundary.GetAsBool()
 	result, numRows, err := repackDeleteMessages(
 		ctx, dt.primaryKeys,
 		dt.vChannels, dt.idAllocator,
@@ -40,21 +42,25 @@ func (dt *DeleteTask) Execute(ctx context.Context) (err error) {
 	}
 
 	var ez *message.CipherConfig
-	if hookutil.IsClusterEncryptionEnabled() {
+	if dt.schema != nil && dt.schema.CollectionSchema != nil && (deferEncrypt || hookutil.IsClusterEncryptionEnabled()) {
 		ez = hookutil.GetEzByCollProperties(dt.schema.CollectionSchema.GetProperties(), dt.collectionID).AsMessageConfig()
 	}
 
 	var msgs []message.MutableMessage
 	for _, deleteMsg := range result {
-		msg, err := message.NewDeleteMessageBuilderV1().
+		builder := message.NewDeleteMessageBuilderV1().
 			WithHeader(&message.DeleteMessageHeader{
 				CollectionId: dt.collectionID,
 				Rows:         uint64(deleteMsg.NumRows),
 			}).
 			WithBody(deleteMsg.DeleteRequest).
-			WithVChannel(deleteMsg.GetShardName()).
-			WithCipher(ez).
-			BuildMutable()
+			WithVChannel(deleteMsg.GetShardName())
+		if deferEncrypt {
+			builder.WithCipherExpected(ez)
+		} else {
+			builder.WithCipher(ez)
+		}
+		msg, err := builder.BuildMutable()
 		if err != nil {
 			return err
 		}

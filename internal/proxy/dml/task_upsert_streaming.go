@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -47,9 +48,12 @@ func (ut *UpsertTask) Execute(ctx context.Context) error {
 	ctx, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "Proxy-Upsert-Execute")
 	defer sp.End()
 
+	deferEncrypt := paramtable.Get().StreamingCfg.WALCipherEncryptAtStorageBoundary.GetAsBool()
 	var ez *message.CipherConfig
-	if hookutil.IsClusterEncryptionEnabled() {
-		ez = hookutil.GetEzByCollProperties(ut.schema.GetProperties(), ut.collectionID).AsMessageConfig()
+	if ut.schema != nil && (deferEncrypt || hookutil.IsClusterEncryptionEnabled()) {
+		if ez = hookutil.GetEzByCollProperties(ut.schema.GetProperties(), ut.collectionID).AsMessageConfig(); ez != nil {
+			ez.DeferToWALBoundary = deferEncrypt
+		}
 	}
 
 	if ut.req.GetPartialUpdate() {
