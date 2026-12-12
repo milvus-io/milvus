@@ -19,6 +19,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -42,6 +43,7 @@
 #include "index/contracts/query/IScalarPredicateReader.h"
 #include "index/scalar/ScalarIndexUtils.h"
 #include "index/scalar/json/JsonProjectedIndexLoad.h"
+#include "index/scalar/sort/SortedIndexFormat.h"
 #include "indexbuilder/BuildSession.h"
 #include "indexbuilder/IndexBuildCapiAdapter.h"
 #include "storage/InsertData.h"
@@ -137,6 +139,32 @@ class ScalarBuildSessionTest : public ::testing::Test {
 
     std::shared_ptr<storage::LocalDirectory> root_;
 };
+
+TEST_F(ScalarBuildSessionTest, SortedWireVersionSelectsPackedLayout) {
+    std::vector<int64_t> values(index::sort_format::kRowsPerBlock + 3);
+    std::iota(values.begin(), values.end(), int64_t{0});
+    for (int version : {5, 6}) {
+        SCOPED_TRACE(version);
+        auto info = Info(DataType::INT64, index::ASCENDING_SORT);
+        info.set_current_scalar_index_version(version);
+        info.set_num_rows(values.size());
+        auto prepared = AdaptBuildIndexInfo(info, BuildPurpose::ScalarIndex);
+        auto data = storage::CreateFieldData(
+            DataType::INT64, DataType::NONE, false, 1, values.size());
+        data->FillFieldData(values.data(), values.size());
+        info.add_insert_files(WriteBinlog(prepared.file_manager_context, data));
+        auto reader =
+            BuildAndLoad(AdaptBuildIndexInfo(info, BuildPurpose::ScalarIndex));
+        ASSERT_NE(reader, nullptr);
+        const auto& predicate =
+            dynamic_cast<const index::IScalarPredicateReader<int64_t>&>(
+                *reader);
+        const auto hits = predicate.In(1, &values.back());
+        ASSERT_EQ(hits.size(), values.size());
+        EXPECT_EQ(hits.count(), 1);
+        EXPECT_TRUE(hits[values.size() - 1]);
+    }
+}
 
 TEST_F(ScalarBuildSessionTest, LowVersionFmPublishesPackedArtifact) {
     const std::vector<std::string> values{"alpha", "beta", ""};

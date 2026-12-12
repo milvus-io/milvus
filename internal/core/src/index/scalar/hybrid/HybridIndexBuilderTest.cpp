@@ -635,16 +635,19 @@ CheckArrayHybridGate(std::string_view type_name, DataType type, T a, T b) {
                                           ? ScalarIndexType::INVERTED
                                           : ScalarIndexType::STLSORT);
                 EXPECT_EQ(PersistedSelector(*artifact), expected);
-                if (version != kArrayHybridStlSortMinVersion ||
-                    threshold != 2) {
+                if (version < kArrayHybridStlSortMinVersion || threshold != 2) {
                     continue;
                 }
 
                 const auto packed = SerializeV3(*artifact);
                 for (const bool use_async : {false, true}) {
                     SCOPED_TRACE("async=" + std::to_string(use_async));
-                    auto reader =
-                        OpenV3(backend, packed, {.row_count = 4}, use_async);
+                    auto reader = OpenV3(backend,
+                                         packed,
+                                         {.row_count = 4},
+                                         use_async,
+                                         nullptr,
+                                         version);
                     ASSERT_EQ(reader->Count(), 4);
                     EXPECT_EQ(reader->CoordDomain(), Domain::Row);
                     EXPECT_FALSE(reader->Caps().nested);

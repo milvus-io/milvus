@@ -36,8 +36,9 @@ instances do not expose that interface, and `Caps()` must match the actual inher
 attaches the adapter at its final concrete reader; Inverted and Sorted attach it at their own typed
 readers.
 
-Sorted uses a single `SortedIndexReader<T>`; the layout, search and accounting of numeric pairs and
-of string dictionary/postings are each encapsulated in a type-specific storage view. Bitmap posting
+Sorted uses `SortedIndexReader<T>` for each physical block. Version 6 routes queries to these
+blocks through `BlockedSortedReader<T>`. Type-specific storage views handle layout, search and
+accounting for numeric pairs and string dictionaries and postings. Bitmap posting
 keys use `owned_t<T>`, and string lookups use transparent comparison; `Lookup` returns owned values,
 and the `string_view` from `Gather` is valid only during the synchronous callback.
 
@@ -57,6 +58,12 @@ after cancellation, target commit and failure cleanup; asynchronous file prepara
 engine initialization run on LocalFileIOPool. Before file targets are committed, the plan is
 responsible for cleaning them up; after success, the storage's mapping/directory owner keeps them
 alive. Initialization without file targets stays on the async executor.
+
+STL_SORT at scalar engine version 6 keeps one cache cell per row block.
+Predicates can skip blocks using their key bounds, and reverse lookup pins the
+block containing the requested coordinate. See the [row-blocked STL_SORT
+design](../../../../../docs/design-docs/design_docs/20261210-row-blocked-stl-sort.md)
+for the persisted layout and version checks.
 
 ## Family boundaries
 

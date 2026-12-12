@@ -18,7 +18,9 @@
 
 #include <cstdint>
 #include <cstring>
+#include <future>
 #include <initializer_list>
+#include <numeric>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -163,6 +165,277 @@ CheckCachedSorted(std::string_view backend_name,
             }
         }
     }
+}
+
+template <typename T>
+TestArtifactData
+BuildRows(const ScalarTestData<T>& data, int version, const Config& params) {
+    const ScalarTestInput<T> input(data);
+    auto config = params;
+    config[SCALAR_INDEX_ENGINE_VERSION] = version;
+    auto builder = BuilderRegistry<ScalarBuildInput<T>>::Instance().Create(
+        families::kSort, config);
+    return SerializeV3(*std::move(*builder).Build(input.View()));
+}
+
+IndexPtr
+OpenSortedRows(std::shared_ptr<arrow::Buffer> buffer,
+               Config params,
+               bool async = false,
+               bool mmap = false) {
+    auto input = std::make_shared<storage::RemoteInputStream>(
+        std::make_shared<arrow::io::BufferReader>(buffer));
+    PackedIndexSource source;
+    if (async) {
+        const auto high = proto::common::LoadPriority::HIGH;
+        source.reader = std::shared_ptr<storage::AsyncIndexEntryReader>(
+            folly::coro::blockingWait(folly::coro::co_withExecutor(
+                storage::ResolveLoadExecutor({}, high),
+                storage::AsyncIndexEntryReader::Open(input, 0, high))));
+    } else {
+        source.reader = std::shared_ptr<storage::IndexEntryReader>(
+            storage::IndexEntryReader::Open(input, input->Size()));
+    }
+    storage::LoadOptions options;
+    options.params = AnnotateJsonProjectionCompleteness(
+        std::move(params), source.Directory(), source.Metadata());
+    options.enable_mmap = mmap;
+    options.mmap_dir_path = std::filesystem::temp_directory_path().string();
+    auto cache = TestIndexCacheConfig();
+    cache.meta.cache_warmup_policy =
+        CacheWarmupPolicy::CacheWarmupPolicy_Disable;
+    cache.meta.storage_type = mmap ? cachinglayer::StorageType::DISK
+                                   : cachinglayer::StorageType::MEMORY;
+    cache.meta.support_eviction = true;
+    return LoaderRegistry::Instance()
+        .Lookup(families::kSort)
+        .Load({OpenedIndexSource{std::move(source)}, options, cache});
+}
+
+TEST(SortedIndexArtifactTest, BlockedVersionIsNegotiatedAndValidatedAtOpen) {
+    const auto& backend = ScalarReaderBackends().Get<int64_t>("SortedInt64");
+    auto params = backend.LoadParams({.row_count = 3});
+    ScalarTestData<int64_t> data({9, 4, 2});
+    auto old = BuildRows(data, 5, params);
+    auto current = BuildRows(data, 6, params);
+    EXPECT_FALSE(
+        old.metadata.contains(std::string(sort_format::kBlockVersion)));
+    ASSERT_EQ(current.metadata.at(std::string(sort_format::kBlockVersion)), 1);
+    params[SCALAR_INDEX_ENGINE_VERSION] = "5";
+    EXPECT_TRUE(OpenSortedRows(MakePackedArtifactBuffer(old), params));
+    ExpectSegcoreError(DataFormatBroken, [&] {
+        OpenSortedRows(MakePackedArtifactBuffer(current), params);
+    });
+    params[SCALAR_INDEX_ENGINE_VERSION] = "6";
+    ExpectSegcoreError(DataFormatBroken, [&] {
+        OpenSortedRows(MakePackedArtifactBuffer(old), params);
+    });
+    auto incompatible = current;
+    incompatible.metadata[std::string(sort_format::kValueType)] =
+        static_cast<int>(DataType::DOUBLE);
+    ExpectSegcoreError(DataFormatBroken, [&] {
+        OpenSortedRows(MakePackedArtifactBuffer(incompatible), params);
+    });
+    incompatible = current;
+    incompatible.metadata[std::string(sort_format::kBlocks)][0]
+                         [std::string(sort_format::kValidCount)] = 4;
+    ExpectSegcoreError(DataFormatBroken, [&] {
+        OpenSortedRows(MakePackedArtifactBuffer(incompatible), params);
+    });
+    current.metadata[std::string(sort_format::kBlockVersion)] = 2;
+    ExpectSegcoreError(Unsupported, [&] {
+        OpenSortedRows(MakePackedArtifactBuffer(current), params);
+    });
+    params[SCALAR_INDEX_ENGINE_VERSION] = "7";
+    ExpectSegcoreError(Unsupported, [&] { BuildRows(data, 7, params); });
+    ExpectSegcoreError(Unsupported, [&] {
+        OpenSortedRows(MakePackedArtifactBuffer(old), params);
+    });
+    params[SCALAR_INDEX_ENGINE_VERSION] = "6x";
+    ExpectSegcoreError(DataFormatBroken, [&] {
+        OpenSortedRows(MakePackedArtifactBuffer(current), params);
+    });
+}
+
+TEST(SortedIndexArtifactTest, BlockedPredicatesAndLookupSkipUnrelatedPayload) {
+    const size_t rows = 2 * sort_format::kRowsPerBlock + 3;
+    const auto& backend = ScalarReaderBackends().Get<int64_t>("SortedInt64");
+    auto params = backend.LoadParams({.row_count = rows});
+    params[SCALAR_INDEX_ENGINE_VERSION] = "6";
+    std::vector<int64_t> values(rows);
+    std::iota(values.begin(), values.end(), 0);
+    ScalarTestData<int64_t> data(std::move(values));
+    data.validity.reset(1);
+    data.batch_sizes = {
+        10, sort_format::kRowsPerBlock, rows - sort_format::kRowsPerBlock - 10};
+    auto persisted = BuildRows(data, 6, params);
+    auto buffer = MakePackedArtifactBuffer(persisted);
+    auto input = std::make_shared<storage::RemoteInputStream>(
+        std::make_shared<arrow::io::BufferReader>(buffer));
+    auto directory = storage::IndexEntryReader::Open(input, input->Size());
+    const auto& entry = directory->Directory().At(
+        sort_format::BlockEntry(1, sort_format::kIndexData));
+    // Change the bytes after writing the real directory and CRC. A read of
+    // this block must fail even if its query result would be discarded.
+    auto& corrupt =
+        buffer->mutable_data()[std::get<storage::PlainEntrySource>(entry.source)
+                                   .remote_offset];
+    for (bool async : {false, true}) {
+        for (bool mmap : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << async << mmap);
+            corrupt ^= 1;
+            auto index = OpenSortedRows(buffer, params, async, mmap);
+            auto reader = index->CreateReader(nullptr);
+            reader->Prefetch();
+            index.reset();
+            ASSERT_EQ(reader->Count(), rows);
+            auto& pred =
+                dynamic_cast<IScalarPredicateReader<int64_t>&>(*reader);
+            auto& lookup = dynamic_cast<IScalarValueReader<int64_t>&>(*reader);
+            const int64_t last = rows - 1;
+            EXPECT_EQ(lookup.Lookup(last), last);
+            EXPECT_FALSE(lookup.Lookup(1).has_value());
+            const int64_t keys[] = {last, 2, 1};
+            const auto hits = pred.In(3, keys);
+            EXPECT_EQ(hits.count(), 2);
+            EXPECT_TRUE(hits[last]);
+            EXPECT_TRUE(hits[2]);
+            EXPECT_EQ(pred.NotIn(3, keys).count(), rows - 3);
+            EXPECT_EQ(pred.NotIn(0, nullptr).count(), rows - 1);
+            EXPECT_EQ(pred.In(0, nullptr).count(), 0);
+            EXPECT_EQ(pred.Range(0, true, 4, false).count(), 3);
+            EXPECT_EQ(pred.Range(last - 1, CompareOp::GreaterThan).count(), 1);
+            lookup.Gather(
+                keys, 3, [&](int64_t i, const int64_t* value, bool valid) {
+                    EXPECT_EQ(valid, i != 2);
+                    if (valid)
+                        EXPECT_EQ(*value, keys[i]);
+                });
+            ExpectSegcoreError(DataFormatBroken, [&] {
+                (void)lookup.Lookup(sort_format::kRowsPerBlock);
+            });
+            corrupt ^= 1;
+            folly::CancellationSource cancellation;
+            cancellation.requestCancellation();
+            OpContext cancelled(cancellation.getToken());
+            auto retry_index = OpenSortedRows(buffer, params, async, mmap);
+            auto cancelled_reader = retry_index->CreateReader(&cancelled);
+            ExpectSegcoreError(FollyCancel, [&] {
+                (void)dynamic_cast<IScalarValueReader<int64_t>&>(
+                    *cancelled_reader)
+                    .Lookup(0);
+            });
+            EXPECT_EQ(lookup.Lookup(sort_format::kRowsPerBlock),
+                      sort_format::kRowsPerBlock);
+            auto cold_lookup = [&](int64_t row) {
+                auto fresh = retry_index->CreateReader(nullptr);
+                return dynamic_cast<IScalarValueReader<int64_t>&>(*fresh)
+                    .Lookup(row);
+            };
+            auto first = std::async(std::launch::async, cold_lookup, 0);
+            auto third = std::async(std::launch::async, cold_lookup, last);
+            EXPECT_EQ(first.get(), 0);
+            EXPECT_EQ(third.get(), last);
+        }
+    }
+}
+
+TEST(SortedIndexArtifactTest, BlockedPredicatesMatchLegacyOnOverlappingBlocks) {
+    const size_t rows = 2 * sort_format::kRowsPerBlock + 17;
+    std::vector<double> values(rows);
+    for (size_t i = 0; i < rows; ++i) {
+        values[i] = static_cast<double>((i * 7) % 31) - 15;
+    }
+    ScalarTestData<double> data(std::move(values));
+    for (size_t i = 0; i < rows; i += 11) {
+        data.validity.reset(i);
+    }
+    auto params = ScalarReaderBackends()
+                      .Get<double>("SortedDouble")
+                      .LoadParams({.row_count = rows});
+    auto read = [&](int version) {
+        params[SCALAR_INDEX_ENGINE_VERSION] = version;
+        auto packed =
+            MakePackedArtifactBuffer(BuildRows(data, version, params));
+        return OpenSortedRows(std::move(packed), params)->CreateReader(nullptr);
+    };
+    auto old = read(5);
+    auto current = read(6);
+    const auto& before = dynamic_cast<IScalarPredicateReader<double>&>(*old);
+    const auto& after = dynamic_cast<IScalarPredicateReader<double>&>(*current);
+    const double keys[] = {-17, -1, 2, 2, 18};
+    EXPECT_TRUE(before.In(5, keys) == after.In(5, keys));
+    EXPECT_TRUE(before.NotIn(5, keys) == after.NotIn(5, keys));
+    for (auto op : {CompareOp::LessThan,
+                    CompareOp::LessEqual,
+                    CompareOp::Equal,
+                    CompareOp::NotEqual,
+                    CompareOp::GreaterThan,
+                    CompareOp::GreaterEqual}) {
+        for (double key : keys) {
+            EXPECT_TRUE(before.Range(key, op) == after.Range(key, op));
+        }
+    }
+    for (bool lo : {false, true}) {
+        for (bool hi : {false, true}) {
+            EXPECT_TRUE(before.Range(-1, lo, 2, hi) ==
+                        after.Range(-1, lo, 2, hi));
+        }
+    }
+}
+
+TEST(SortedIndexArtifactTest, BlockedNestedOffsetsUseElementCoordinates) {
+    const size_t rows = sort_format::kRowsPerBlock + 2;
+    auto params = ScalarReaderBackends()
+                      .Get<int64_t>("SortedInt64Nested")
+                      .LoadParams({.row_count = rows});
+    params[SCALAR_INDEX_ENGINE_VERSION] = 6;
+    std::vector<int64_t> values(rows, 17);
+    values.back() = 99;
+    ScalarTestData<int64_t> data(std::move(values));
+    data.domain = Domain::Element;
+    data.validity_present = false;
+    auto index = OpenSortedRows(
+        MakePackedArtifactBuffer(BuildRows(data, 6, params)), params);
+    ASSERT_EQ(index->Metadata().domain, Domain::Element);
+    auto reader = index->CreateReader(nullptr);
+    auto& predicate = dynamic_cast<IScalarPredicateReader<int64_t>&>(*reader);
+    const auto hits = predicate.Range(99, CompareOp::Equal);
+    EXPECT_EQ(hits.count(), 1);
+    EXPECT_TRUE(hits[rows - 1]);
+    EXPECT_EQ(
+        dynamic_cast<IScalarValueReader<int64_t>&>(*reader).Lookup(rows - 1),
+        99);
+}
+
+TEST(SortedIndexArtifactTest, BlockedStringsPreserveNullsAndCrossBlockMatches) {
+    const size_t rows = sort_format::kRowsPerBlock + 3;
+    const auto& backend =
+        ScalarReaderBackends().Get<std::string_view>("SortedVarchar");
+    auto params = backend.LoadParams({.row_count = rows});
+    params[SCALAR_INDEX_ENGINE_VERSION] = 6;
+    std::vector<std::string> values(rows, "match");
+    values[1] = "";
+    values[rows - 1] = "xyz";
+    ScalarTestData<std::string_view> data(std::move(values));
+    data.validity.reset(rows - 2);
+    auto packed = MakePackedArtifactBuffer(BuildRows(data, 6, params));
+    auto reader = OpenSortedRows(packed, params)->CreateReader(nullptr);
+    auto& pred =
+        dynamic_cast<IScalarPredicateReader<std::string_view>&>(*reader);
+    auto& lookup = dynamic_cast<IScalarValueReader<std::string_view>&>(*reader);
+    auto& nulls = dynamic_cast<INullReader&>(*reader);
+    auto& patterns = dynamic_cast<IPatternMatchReader&>(*reader);
+    const std::string_view key = "match";
+    EXPECT_EQ(pred.In(1, &key).count(), rows - 3);
+    EXPECT_EQ(pred.NotIn(1, &key).count(), 2);
+    EXPECT_EQ(pred.Range(key, CompareOp::NotEqual).count(), 2);
+    EXPECT_EQ(pred.Range("", true, "match", true).count(), rows - 2);
+    EXPECT_EQ(nulls.IsNull().count(), 1);
+    EXPECT_EQ(nulls.IsNotNull().count(), rows - 1);
+    EXPECT_EQ(lookup.Lookup(1), "");
+    EXPECT_EQ(lookup.Lookup(rows - 1), "xyz");
+    EXPECT_EQ(patterns.PatternMatch("m%", PatternOp::Match).count(), rows - 3);
 }
 
 TEST(SortedIndexArtifactTest, CachedStorageLoadsWithRequestContext) {
@@ -326,6 +599,20 @@ TEST(SortedIndexArtifactTest, UnsupportedStringVersionIsRejectedExactly) {
 
     ExpectSegcoreError(ErrorCode::Unsupported,
                        [&] { static_cast<void>(OpenV3(backend, persisted)); });
+
+    for (const auto& invalid : std::vector<nlohmann::json>{
+             (uint64_t{1} << 32) + sort_format::kStringVersion,
+             int64_t{-4294967295},
+             1.5,
+             true,
+             "1",
+             nullptr}) {
+        SCOPED_TRACE(invalid.dump());
+        persisted.metadata[std::string(sort_format::kVersion)] = invalid;
+        ExpectSegcoreError(ErrorCode::DataFormatBroken, [&] {
+            static_cast<void>(OpenV3(backend, persisted));
+        });
+    }
 }
 
 TEST(SortedIndexArtifactTest, StringReverseOffsetSizeIsChecked) {

@@ -90,7 +90,10 @@ class SealedIndexLoaderTest : public ::testing::Test {
     storage::FileManagerContext context_;
 };
 
-TEST_F(SealedIndexLoaderTest,
+class SealedSortedVersionTest : public SealedIndexLoaderTest,
+                                public ::testing::WithParamInterface<int> {};
+
+TEST_P(SealedSortedVersionTest,
        NestedHybridMetadataResolvesStandaloneAndSelectedSortFiles) {
     const std::vector<std::string_view> values{
         "alpha", "beta", "beta", "gamma"};
@@ -99,7 +102,8 @@ TEST_F(SealedIndexLoaderTest,
                         {"value_type", DataType::VARCHAR},
                         {"element_type", DataType::VARCHAR},
                         {"nested", true},
-                        {"nullable", false}};
+                        {"nullable", false},
+                        {index::SCALAR_INDEX_ENGINE_VERSION, GetParam()}};
     auto builder = index::BuilderRegistry<
                        index::ScalarBuildInput<std::string_view>>::Instance()
                        .Create(index::families::kSort, params);
@@ -118,6 +122,8 @@ TEST_F(SealedIndexLoaderTest,
                 static_cast<uint8_t>(index::ScalarIndexType::STLSORT));
         writer->Finish();
         auto info = Info();
+        info.index_params[index::SCALAR_INDEX_ENGINE_VERSION] =
+            std::to_string(GetParam());
         info.index_files = {manager.GetRemoteIndexObjectPrefix() + "/" + name};
         info.index_size = writer->GetTotalBytesWritten();
         auto input = manager.OpenInputStream(info.index_files.front());
@@ -210,6 +216,10 @@ TEST_F(SealedIndexLoaderTest,
         }
     }
 }
+
+INSTANTIATE_TEST_SUITE_P(ScalarEngine,
+                         SealedSortedVersionTest,
+                         ::testing::Values(3, 6));
 
 // A bit-sliced index has no V1/V2 file: the loader opens it as a packed V3
 // file whatever scalar index engine version the load request carries.

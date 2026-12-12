@@ -826,7 +826,15 @@ template <typename T>
 SortedIndex<T>::SortedIndex(
     std::shared_ptr<cachinglayer::CacheSlot<SortedIndexStorage<T>>> slot,
     IndexMetadata metadata)
-    : storage_(CachedStorage{std::move(slot), metadata}) {
+    : SortedIndex(std::move(slot), metadata, 0) {
+}
+
+template <typename T>
+SortedIndex<T>::SortedIndex(
+    std::shared_ptr<cachinglayer::CacheSlot<SortedIndexStorage<T>>> slot,
+    IndexMetadata metadata,
+    cachinglayer::cid_t cell)
+    : storage_(CachedStorage{std::move(slot), metadata, cell}) {
     AssertInfo(std::get<CachedStorage>(storage_).slot != nullptr,
                "sorted index requires a cache slot");
     AssertInfo(metadata.count && *metadata.count >= 0,
@@ -843,12 +851,12 @@ SortedIndex<T>::PinStorage(milvus::OpContext* op_ctx) const {
     }
     const auto& cached = std::get<CachedStorage>(storage_);
     std::shared_ptr<const SortedIndexStorage<T>> storage;
-    if (const auto* resident = cached.slot->TryBorrowCell(0)) {
+    if (const auto* resident = cached.slot->TryBorrowCell(cached.cell)) {
         storage = {cached.slot, resident};
     } else {
-        auto pin =
-            cachinglayer::SemiInlineGet(cached.slot->PinCells(op_ctx, {0}));
-        const auto* cell = pin->get_ith_cell(0);
+        auto pin = cachinglayer::SemiInlineGet(
+            cached.slot->PinCells(op_ctx, {cached.cell}));
+        const auto* cell = pin->get_ith_cell(cached.cell);
         storage = {std::move(pin), cell};
     }
     AssertInfo(
