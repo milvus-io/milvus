@@ -341,9 +341,6 @@ func (impl *shardInterceptor) handleDeleteMessage(ctx context.Context, msg messa
 		header.SplitTargetVchannel = target
 		deleteMessage.OverwriteHeader(header)
 	}
-	if err := interceptors.CheckProperties(msg, interceptors.RecordBudget(ctx)); err != nil {
-		return nil, err
-	}
 	impl.shardManager.RecordDelete(msg.VChannel(), msg.TimeTick(), header.GetRows(), uint64(msg.EstimateSize()))
 	return appendOp(ctx, msg)
 }

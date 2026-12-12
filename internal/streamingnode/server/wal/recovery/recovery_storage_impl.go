@@ -4,6 +4,7 @@ import (
 	"context"
 	"math"
 	"sync"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 
@@ -310,7 +311,7 @@ func (r *recoveryStorageImpl) prepareFenceSeed(ctx context.Context, msg message.
 	if err := splitseed.Export(ctx, resource.Resource().ChunkManager(), r.summaryManager, h.CollectionId, h.SplitTaskId, msg.VChannel(), split.FenceTimeTick, idempotencyview.LoadRetentionConfig().TTL, meta.GetIdempotencySeedRef()); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, broadcastAckAttemptTimeout)
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	client, err := resource.Resource().MixCoordClient().GetWithContext(ctx)
 	if err != nil {
