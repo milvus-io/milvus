@@ -73,6 +73,54 @@ func TestDispatchReasonRequiresEligibleStartedWork(t *testing.T) {
 	require.Equal(t, "waiting_forced", reason)
 }
 
+func TestFairDispatchDueResource(t *testing.T) {
+	burst := &paramtable.Get().QueryViewCfg.SchedulerStartedBurst
+	temporaryConfig(t, burst, "2")
+	q := newHandlePendingQueue()
+	push := func(rank uint64, gpu, started bool) *stageTask {
+		r := newStageRequest(t.Context(), "search", 1)
+		r.rank, r.gpu, r.owner = rank, gpu, &SQHandle{started: started}
+		q.push(r)
+		return r.entries[0]
+	}
+	started := push(1, false, true)
+	cpu := push(2, false, false)
+	gpu := push(3, true, false)
+	// A previous CPU waiter has just been served while the GPU was full.
+	q.resources[1].bypasses = 2
+	check := func(available bool, want *stageTask, reason string) {
+		t.Helper()
+		head, got := q.peek(available)
+		require.Same(t, want, head)
+		require.Equal(t, reason, got)
+	}
+	check(false, started, "started")
+	check(true, gpu, "waiting_forced")
+	temporaryConfig(t, burst, "3")
+	check(true, started, "started")
+	temporaryConfig(t, burst, "1")
+	q.resources[0].bypasses = 1
+	check(true, cpu, "waiting_forced") // Both are due. Rank breaks the tie.
+	q.remove(cpu)
+	q.remove(gpu)
+	first := push(4, true, false)
+	check(true, started, "started") // Canceled waiters leave no credit behind.
+
+	// The waiting heap can empty between arrivals while the same GPU work stays ready.
+	running := push(5, true, true)
+	q.resources[1].bypasses = 1
+	check(true, first, "waiting_forced")
+	q.charge(first)
+	q.service(first.request.owner, true)
+	q.remove(first)
+	next := push(6, true, false)
+	q.resources[1].bypasses = 1
+	check(true, running, "started")
+	q.remove(running) // Cancellation before reservation clears the started turn.
+	push(7, true, true)
+	check(true, next, "waiting_forced")
+}
+
 // Compare every dispatch to a flat queue of logical tasks. Its stable scan
 // uses only handle priority and eligibility, independently of heap positions.
 func TestSQSchedulerGroupedQueueMatchesIndividualTasks(t *testing.T) {
