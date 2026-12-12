@@ -59,15 +59,15 @@ func TestSegmentLoadPacerSharedAdmissionAndRelease(t *testing.T) {
 			usage := profileUsage(profile, 10)
 			_, err := loader.admitEstimatedLoad(context.Background(), usage, usage.MemorySize, &querypb.SegmentLoadInfo{SegmentID: 3})
 			require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
-			require.Len(t, loader.pacer.active, 2)
+			require.Equal(t, 2, loader.pacer.ledger.active)
 			require.Equal(t, LoadResource{MemorySize: 720, DiskSize: 20}, loader.pacer.reserved)
 			admissions[first].Release()
 			admissions[first].Release()
 			require.Equal(t, LoadResource{MemorySize: 510, DiskSize: 10}, loader.pacer.reserved)
 			admissions[1-first].Release()
 			require.Zero(t, loader.pacer.reserved)
-			require.Empty(t, loader.pacer.active)
-			require.False(t, loader.pacer.hasLimits)
+			require.Empty(t, loader.pacer.ledger.active)
+			require.False(t, loader.pacer.ledger.hasLimits)
 		})
 	}
 }
@@ -85,7 +85,7 @@ func TestSegmentLoadPacerLargestTaskReleaseAndLegacyCosts(t *testing.T) {
 	large := small
 	large.ReadBytes, large.ReadTaskBytes = 500, 500
 	b := admit(profileUsage(large, 0))
-	require.EqualValues(t, 550, loader.pacer.reserved.MemorySize)
+	require.EqualValues(t, 350, loader.pacer.reserved.MemorySize)
 	b.Release()
 	require.EqualValues(t, 240, loader.pacer.reserved.MemorySize)
 	legacy.Release()
@@ -114,7 +114,7 @@ func TestSegmentLoadPacerRetainsLargerLimitsUntilIdle(t *testing.T) {
 	require.EqualValues(t, 410, loader.pacer.reserved.MemorySize)
 	a.admission.Release()
 	require.Zero(t, loader.pacer.reserved)
-	require.False(t, loader.pacer.hasLimits)
+	require.False(t, loader.pacer.ledger.hasLimits)
 }
 
 func TestSegmentLoadPacerBatchProfilesAndMismatch(t *testing.T) {
@@ -131,7 +131,7 @@ func TestSegmentLoadPacerBatchProfilesAndMismatch(t *testing.T) {
 	_, err = loader.admitEstimatedLoad(context.Background(), usage, usage.MemorySize, &querypb.SegmentLoadInfo{SegmentID: 1})
 	require.Error(t, err)
 	require.Zero(t, loader.pacer.reserved)
-	require.Empty(t, loader.pacer.active)
+	require.Empty(t, loader.pacer.ledger.active)
 }
 
 func TestSegmentLoadPacerNativePlanIntegration(t *testing.T) {
@@ -187,5 +187,62 @@ func TestSegmentLoadPacerConcurrentSharedAdmissions(t *testing.T) {
 	}
 	workers.Wait()
 	require.Zero(t, loader.pacer.reserved)
-	require.Empty(t, loader.pacer.active)
+	require.Empty(t, loader.pacer.ledger.active)
+}
+
+func TestSegmentLoadPacerReadEstimate(t *testing.T) {
+	const mib = 1 << 20
+	ledger := loadLedger{total: loadDemand{read: 100 * mib}}
+	ledger.retainLimits(loadresource.LoadResourceEstimate{Workers: 2, ReadTaskBytes: 100 * mib})
+	require.EqualValues(t, 64*mib, ledger.peak().MemorySize)
+	ledger.limits.Budget = 48 * mib
+	require.EqualValues(t, 48*mib, ledger.peak().MemorySize)
+	ledger.total.read = 5 * mib
+	require.EqualValues(t, 5*mib, ledger.peak().MemorySize)
+}
+
+func TestSegmentLoadPacerOffsetAndWriterRelease(t *testing.T) {
+	loader := newResourceTestLoader(t, false, &ResourceUsage{})
+	admit := func(profile loadresource.LoadResourceEstimate) *loadAdmission {
+		usage := profileUsage(profile, 5)
+		result, err := loader.admitEstimatedLoad(context.Background(), usage, usage.MemorySize, &querypb.SegmentLoadInfo{SegmentID: 1})
+		require.NoError(t, err)
+		return result.admission
+	}
+	profile := loadresource.LoadResourceEstimate{
+		Workers: 3, ChunkWorkers: 2, SyncWorkers: 1, AsyncWriterWorkers: 3, WriterBuffer: 10,
+		OffsetBytes: 100, OffsetTaskBytes: 20, SyncWriterTasks: 2,
+	}
+	a := admit(profile)
+	require.EqualValues(t, 5+40+10, loader.pacer.reserved.MemorySize)
+	profile.OffsetTaskBytes = 30
+	profile.SyncWriterTasks, profile.AsyncWriterTasks = 0, 4
+	b := admit(profile)
+	require.EqualValues(t, 10+60+30, loader.pacer.reserved.MemorySize)
+	b.Release()
+	// Retain the largest offset allowance until idle, but remove the async writers.
+	require.EqualValues(t, 5+60+10, loader.pacer.reserved.MemorySize)
+	a.Release()
+	require.Zero(t, loader.pacer.ledger)
+}
+
+func TestSegmentLoadPacerRejectsDemandOverflow(t *testing.T) {
+	loader := newResourceTestLoader(t, false, &ResourceUsage{})
+	profile := loadresource.LoadResourceEstimate{
+		MemoryBase: 1, ReadBytes: ^uint64(0), ReadTaskBytes: 100, Workers: 1, Budget: 100,
+	}
+	usage := profileUsage(profile, 0)
+	info := &querypb.SegmentLoadInfo{SegmentID: 1}
+	a, err := loader.admitEstimatedLoad(context.Background(), usage, usage.MemorySize, info)
+	require.NoError(t, err)
+	before := loader.pacer.ledger
+	_, err = loader.admitEstimatedLoad(context.Background(), usage, usage.MemorySize, info)
+	require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
+	require.Equal(t, before, loader.pacer.ledger)
+	a.admission.Release()
+	usage.NativeProfiles = append(usage.NativeProfiles, profile)
+	usage.MemorySize *= 2
+	_, err = loader.admitEstimatedLoad(context.Background(), usage, usage.MemorySize, info, info)
+	require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
+	require.Zero(t, loader.pacer.ledger)
 }

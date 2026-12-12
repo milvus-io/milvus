@@ -4073,9 +4073,8 @@ func newResourceTestLoader(t *testing.T, tiered bool, usage *ResourceUsage) *seg
 func TestLoadingResourceReturnUnlocksAccounting(t *testing.T) {
 	loader := newResourceTestLoader(t, true, &ResourceUsage{MemorySize: 10})
 	previous := LoadResource{MemorySize: 20}
-	reservation := &loadAdmission{pacer: &loader.pacer, record: loadResourceRecord{resource: previous, fixed: previous, cacheReserved: true}}
-	loader.pacer.reserved = previous
-	loader.pacer.active = map[*loadAdmission]struct{}{reservation: {}}
+	reservation := &loadAdmission{pacer: &loader.pacer, record: loadResourceRecord{resource: previous, demand: loadDemand{fixed: previous}, cacheReserved: true}}
+	seedPacerReservation(&loader.pacer, previous)
 	entered := make(chan LoadResource, 1)
 	resume := make(chan struct{})
 	releasePatch := mockey.Mock(releaseLoadingResource).To(func(resource LoadResource) {
@@ -4402,7 +4401,6 @@ func TestLoadBloomFilterSetVarCharBounds(t *testing.T) {
 }
 
 func seedPacerReservation(p *segmentLoadPacer, resource LoadResource) {
-	handle := &loadAdmission{pacer: p, record: loadResourceRecord{resource: resource, fixed: resource}}
-	p.active = map[*loadAdmission]struct{}{handle: {}}
+	p.ledger = loadLedger{active: 1, total: loadDemand{fixed: resource}}
 	p.reserved = resource
 }
