@@ -28,7 +28,8 @@ func (dt *DeleteTask) Execute(ctx context.Context) (err error) {
 	dt.tr = timerecord.NewTimeRecorder(fmt.Sprintf("proxy execute delete %d", dt.ID()))
 
 	rows := &splitWriteRows{}
-	for attempt := 0; ; attempt++ {
+	var routeRetry splitRouteRetry
+	for {
 		result, numRows, err := packDeleteMessages(
 			ctx, dt.primaryKeys,
 			dt.vChannels, dt.idAllocator,
@@ -96,7 +97,7 @@ func (dt *DeleteTask) Execute(ctx context.Context) (err error) {
 			}
 		}
 		rows.retry(refused)
-		info, err := refreshSplitRoute(ctx, dt.GetMetaCache(), dt.collectionID, attempt)
+		info, err := routeRetry.refresh(ctx, dt.GetMetaCache(), dt.collectionID)
 		if err != nil {
 			return err
 		}
