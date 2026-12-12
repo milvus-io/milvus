@@ -1045,3 +1045,31 @@ func useTestClusterPrefix(t *testing.T) {
 	oldPrefix := prefix.SwapTempValue("by-dev")
 	t.Cleanup(func() { prefix.SwapTempValue(oldPrefix) })
 }
+
+func TestSplitAllocatesDistinctReadyPChannels(t *testing.T) {
+	ResetStaticPChannelStatsManager()
+	RecoverPChannelStatsManager([]string{})
+	m := &ChannelManager{cond: syncutil.NewContextCond(&sync.Mutex{}), channels: make(map[ChannelID]*PChannelMeta)}
+	for _, name := range []string{"busy", "secondary-only", "read-only", "pending", "spare-a", "spare-b"} {
+		ch := NewPChannelMeta(name, types.AccessModeRW)
+		ch.inner.Node = &streamingpb.StreamingNodeInfo{ServerId: 1}
+		ch.inner.State = streamingpb.PChannelMetaState_PCHANNEL_META_STATE_ASSIGNED
+		switch name {
+		case "secondary-only":
+			ch.availableInReplication = false
+		case "read-only":
+			ch.inner.Channel.AccessMode = streamingpb.PChannelAccessMode(types.AccessModeRO)
+		case "pending":
+			ch.inner.State = streamingpb.PChannelMetaState_PCHANNEL_META_STATE_ASSIGNING
+		}
+		m.channels[ch.ChannelID()] = ch
+	}
+	params := AllocVChannelParam{CollectionID: 90, Num: 2, FirstIndex: 7, ExcludePChannels: []string{"busy"}}
+	got, err := m.AllocVirtualChannels(t.Context(), params)
+	require.NoError(t, err)
+	require.Equal(t, []string{"spare-a_90v7", "spare-b_90v8"}, got)
+	params.ExcludePChannels = append(params.ExcludePChannels, "spare-b")
+	got, err = m.AllocVirtualChannels(t.Context(), params)
+	require.Error(t, err)
+	require.Empty(t, got)
+}

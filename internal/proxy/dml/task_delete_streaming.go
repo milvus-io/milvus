@@ -27,53 +27,81 @@ func (dt *DeleteTask) Execute(ctx context.Context) (err error) {
 
 	dt.tr = timerecord.NewTimeRecorder(fmt.Sprintf("proxy execute delete %d", dt.ID()))
 
-	result, numRows, err := repackDeleteMessages(
-		ctx, dt.primaryKeys,
-		dt.vChannels, dt.idAllocator,
-		dt.ts, dt.collectionID,
-		dt.req.GetCollectionName(),
-		dt.partitionID, dt.req.GetPartitionName(),
-		dt.req.GetDbName(),
-	)
-	if err != nil {
-		return err
-	}
-
-	var ez *message.CipherConfig
-	if hookutil.IsClusterEncryptionEnabled() {
-		ez = hookutil.GetEzByCollProperties(dt.schema.CollectionSchema.GetProperties(), dt.collectionID).AsMessageConfig()
-	}
-
-	var msgs []message.MutableMessage
-	for _, deleteMsg := range result {
-		msg, err := message.NewDeleteMessageBuilderV1().
-			WithHeader(&message.DeleteMessageHeader{
-				CollectionId: dt.collectionID,
-				Rows:         uint64(deleteMsg.NumRows),
-			}).
-			WithBody(deleteMsg.DeleteRequest).
-			WithVChannel(deleteMsg.GetShardName()).
-			WithCipher(ez).
-			BuildMutable()
+	rows := &splitWriteRows{}
+	var routeRetry splitRouteRetry
+	for {
+		result, numRows, err := packDeleteMessages(
+			ctx, dt.primaryKeys,
+			dt.vChannels, dt.idAllocator,
+			dt.ts, dt.collectionID,
+			dt.req.GetCollectionName(),
+			dt.partitionID, dt.req.GetPartitionName(),
+			dt.req.GetDbName(),
+			dt.writeRoute, rows,
+		)
 		if err != nil {
 			return err
 		}
-		msgs = append(msgs, msg)
-	}
 
-	mlog.Debug(ctx, "send delete request to virtual channels",
-		mlog.String("collectionName", dt.req.GetCollectionName()),
-		mlog.Int64("collectionID", dt.collectionID),
-		mlog.Strings("virtual_channels", dt.vChannels),
-		mlog.Int64("taskID", dt.ID()),
-		mlog.Duration("prepare duration", dt.tr.RecordSpan()))
+		var ez *message.CipherConfig
+		if hookutil.IsClusterEncryptionEnabled() {
+			ez = hookutil.GetEzByCollProperties(dt.schema.CollectionSchema.GetProperties(), dt.collectionID).AsMessageConfig()
+		}
 
-	resp := streaming.WAL().AppendMessages(ctx, msgs...)
-	if err := unwrapStreamingMutationError(resp, msgs); err != nil {
-		mlog.Warn(ctx, "append messages to wal failed", mlog.Err(err))
-		return err
+		var msgs []message.MutableMessage
+		for _, deleteMsg := range result {
+			target := dt.writeRoute.Target(deleteMsg.GetShardName())
+			header := &message.DeleteMessageHeader{
+				CollectionId: dt.collectionID,
+				Rows:         uint64(deleteMsg.NumRows),
+			}
+			if target.Preparing() {
+				ord := target.SplitTargetOrdinal
+				header.SplitTargetOrdinal = &ord
+				header.SplitTargetVchannel = target.LogicalVChannel
+			}
+			deleteMsg.ShardName = target.PhysicalWriteVChannel
+			msg, err := message.NewDeleteMessageBuilderV1().
+				WithHeader(header).
+				WithBody(deleteMsg.DeleteRequest).
+				WithVChannel(target.PhysicalWriteVChannel).
+				WithCipher(ez).
+				BuildMutable()
+			if err != nil {
+				return err
+			}
+			msgs = append(msgs, msg)
+		}
+
+		mlog.Debug(ctx, "send delete request to virtual channels",
+			mlog.String("collectionName", dt.req.GetCollectionName()),
+			mlog.Int64("collectionID", dt.collectionID),
+			mlog.Strings("virtual_channels", dt.vChannels),
+			mlog.Int64("taskID", dt.ID()),
+			mlog.Duration("prepare duration", dt.tr.RecordSpan()))
+
+		resp := streaming.WAL().AppendMessages(ctx, msgs...)
+		refused, err := splitRejections(msgs, resp)
+		if err != nil {
+			mlog.Warn(ctx, "append messages to wal failed", mlog.Err(err))
+			return err
+		}
+		dt.sessionTS = max(dt.sessionTS, resp.MaxTimeTick())
+		if len(refused) == 0 {
+			dt.count += numRows
+			return nil
+		}
+		for ch, offsets := range rows.sent {
+			if !refused[ch] {
+				dt.count += int64(len(offsets))
+			}
+		}
+		rows.retry(refused)
+		info, err := routeRetry.refresh(ctx, dt.GetMetaCache(), dt.collectionID)
+		if err != nil {
+			return err
+		}
+		dt.writeRoute = info.WriteRoute
+		dt.vChannels = dt.writeRoute.ChannelNames(info.VChannels)
 	}
-	dt.sessionTS = resp.MaxTimeTick()
-	dt.count += numRows
-	return nil
 }

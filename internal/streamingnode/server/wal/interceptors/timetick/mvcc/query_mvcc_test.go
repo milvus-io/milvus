@@ -372,3 +372,25 @@ func TestWaitSnapshotTargetedPublication(t *testing.T) {
 	}
 	require.Zero(t, cm.throughNotifier.WaiterCount())
 }
+
+func TestQueryMVCCSplitReadFenceAndRetirement(t *testing.T) {
+	cm := NewQueryMVCCManager(10)
+	cm.ApplyRecoveryBarrier("s", 10)
+	require.False(t, cm.ReadsFenced("s"))
+	cm.FenceReads("s")
+	require.True(t, cm.ReadsFenced("s"))
+
+	activateTarget := message.NewActivateSplitMessageBuilderV2().WithVChannel("t1").
+		WithHeader(&message.ActivateSplitMessageHeader{CollectionId: 1, SplitTaskId: 2, SourceVchannel: "s", TargetVchannels: []string{"t1", "t2"}, FenceTimeTick: 15}).
+		WithBody(&message.ActivateSplitMessageBody{}).MustBuildMutable().WithTimeTick(20)
+	publishQueryTestPrefix(t, cm, 20, activateTarget)
+	targetMVCC, ready := cm.Snapshot("t1", 20)
+	require.True(t, ready)
+	require.Equal(t, QueryVChannelMVCC{GrowingTimetick: 20, TransformingTimetick: 20}, targetMVCC)
+
+	retireSource := message.NewRetireSplitShardMessageBuilderV2().WithVChannel("s").
+		WithHeader(&message.RetireSplitShardMessageHeader{CollectionId: 1, SplitTaskId: 2, SourceVchannel: "s"}).
+		WithBody(&message.RetireSplitShardMessageBody{}).MustBuildMutable().WithTimeTick(25)
+	publishQueryTestPrefix(t, cm, 25, retireSource)
+	require.False(t, cm.ReadsFenced("s"))
+}
