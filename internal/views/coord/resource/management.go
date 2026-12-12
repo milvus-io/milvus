@@ -63,8 +63,11 @@ func (r *Resources) Replicas(ctx context.Context, collectionID int64, withShardN
 					continue
 				}
 				outbound[node] = true
-				if entry := r.BalanceCache.GetNode(node); entry != nil && entry.Info().ResourceGroup != replica.ResourceGroup {
-					info.NumOutboundNode[entry.Info().ResourceGroup]++
+				if entry := r.BalanceCache.GetNode(node); entry != nil {
+					group := entry.Info().ResourceGroup
+					if group != "" && group != replica.ResourceGroup {
+						info.NumOutboundNode[group]++
+					}
 				}
 			}
 		}
