@@ -88,6 +88,12 @@ func Read(ctx context.Context, cm storage.ChunkManager, collectionID, taskID int
 	return &seed, nil
 }
 
+// ForActivation validates a live ActivateSplit append on a target WAL by
+// reading DataCoord's etcd task key (datacoord-meta/shard-split-task/) and the
+// cluster-local IdempotencySeed object under the target VChannel exclusive lock.
+// Like checkOriginalSplitFence, this cross-component etcd dependency runs only
+// on live append admission (never during WAL replay); transient etcd errors
+// return a retriable error and release the VChannel lock immediately.
 func ForActivation(ctx context.Context, store kv.MetaKv, cm storage.ChunkManager, h *messagespb.ActivateSplitMessageHeader, vc string) (*streamingpb.IdempotencySeed, error) {
 	raw, err := store.Load(ctx, metautil.ShardSplitTaskKey(h.CollectionId, h.SplitTaskId))
 	if errors.Is(err, merr.ErrIoKeyNotFound) {

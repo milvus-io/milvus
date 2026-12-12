@@ -9,8 +9,11 @@ import (
 	"github.com/milvus-io/milvus/internal/distributed/streaming/internal/errs"
 	"github.com/milvus-io/milvus/internal/distributed/streaming/internal/producer"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
+	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -83,6 +86,15 @@ func (w *walAccesserImpl) AppendMessagesWithOptions(ctx context.Context, msgs []
 
 func (w *walAccesserImpl) appendReplicateMessageToWAL(ctx context.Context, msg message.MutableMessage) (*types.AppendResult, error) {
 	adoptionDelay := 100 * time.Millisecond
+	var waitStart time.Time
+	defer func() {
+		if !waitStart.IsZero() {
+			metrics.StreamingServiceClientSplitAdoptionPendingDelaySeconds.WithLabelValues(
+				paramtable.GetStringNodeID(),
+				funcutil.ToPhysicalChannel(msg.VChannel()),
+			).Observe(time.Since(waitStart).Seconds())
+		}
+	}()
 	for {
 		guard, err := w.getProducer(msg.VChannel()).BeginProduce(ctx, msg)
 		if err != nil {
@@ -92,6 +104,9 @@ func (w *walAccesserImpl) appendReplicateMessageToWAL(ctx context.Context, msg m
 		result, err := resp.Responses[0].AppendResult, resp.Responses[0].Error
 		if sErr := status.AsStreamingError(err); sErr == nil || !sErr.IsSplitAdoptionPending() {
 			return result, err
+		}
+		if waitStart.IsZero() {
+			waitStart = time.Now()
 		}
 		// The target stream can overtake its source on a standby. Keep the
 		// replicate stream open and retry outside server WAL admission locks.

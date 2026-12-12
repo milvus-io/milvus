@@ -1,6 +1,7 @@
 package vchannel
 
 import (
+	"fmt"
 	"math"
 	"slices"
 	"sync"
@@ -182,7 +183,18 @@ func (info *VChannelView) SetTransformMaterializedTimeTick(timetick uint64) {
 	if timetick > info.meta.GetTransformMaterializedTimeTick() {
 		info.meta.TransformMaterializedTimeTick = timetick
 		for _, drop := range info.pendingDrops {
-			drop.before.TransformMaterializedTimeTick = timetick
+			// drop.before withholds metadata transitions at or after drop.timeTick
+			// (including split Fence observations). Cap its published materialization
+			// watermark strictly below drop.timeTick so readers like
+			// probeSplitFenceBeforeAbort never see a post-drop watermark paired with
+			// pre-drop split state.
+			capped := timetick
+			if drop.timeTick > 0 && capped >= drop.timeTick {
+				capped = drop.timeTick - 1
+			}
+			if capped > drop.before.GetTransformMaterializedTimeTick() {
+				drop.before.TransformMaterializedTimeTick = capped
+			}
 		}
 		info.dirty = true
 	}
@@ -798,7 +810,9 @@ func (info *VChannelView) observeSplit(msg message.ImmutableMessage, control spl
 	}
 	next, err := control.Next(msg.MessageType(), msg.VChannel(), msg.TimeTick(), info.meta.Split)
 	if err != nil {
-		panic(err)
+		panic(fmt.Sprintf("invalid split transition on vchannel %s (msgType=%s, timeTick=%d, persisted=%+v, control={coll=%d task=%d src=%s targets=%v}): %v",
+			msg.VChannel(), msg.MessageType(), msg.TimeTick(), info.meta.Split,
+			control.GetCollectionId(), control.GetSplitTaskId(), control.GetSourceVchannel(), control.Targets, err))
 	}
 	if msg.MessageType() == message.MessageTypeActivateSplit && msg.VChannel() != control.GetSourceVchannel() && info.meta.GetSplit().GetActivateTimeTick() == 0 {
 		fence := message.MustAsImmutableActivateSplitMessageV2(msg).Header().GetFenceTimeTick()

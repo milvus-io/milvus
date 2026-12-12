@@ -11,6 +11,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/messageack"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walsummary"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
@@ -242,4 +243,230 @@ func TestSplitGenesisTimeTickPreservedAcrossConsecutiveSplits(t *testing.T) {
 	wpState, live := recovered.Module(t1).vchannelView.WritePathRecoveryState()
 	require.True(t, live)
 	require.EqualValues(t, 30, wpState.SplitGenesisTimeTick)
+}
+
+func TestObserveSplitAdmissionReplayParity(t *testing.T) {
+	const (
+		src = "p_1v0"
+		t1  = "q_1v1"
+		t2  = "r_1v2"
+	)
+	targets := []string{t1, t2}
+	makePrepare := func(vc string, tick uint64) (message.ImmutableMessage, splitstate.Control) {
+		id := walimplstest.NewTestMessageID(int64(tick))
+		h := &message.PrepareSplitMessageHeader{CollectionId: 1, SplitTaskId: 7, SourceVchannel: src, TargetVchannels: targets}
+		msg := message.NewPrepareSplitMessageBuilderV2().WithVChannel(vc).WithHeader(h).
+			WithBody(&message.PrepareSplitMessageBody{Schema: &schemapb.CollectionSchema{Name: "c"}, PartitionIds: []int64{1}}).
+			MustBuildMutable().WithLastConfirmed(id).WithTimeTick(tick).IntoImmutableMessage(id)
+		return msg, splitstate.Immutable(msg)
+	}
+	makeFence := func(tick uint64) (message.ImmutableMessage, splitstate.Control) {
+		id := walimplstest.NewTestMessageID(int64(tick))
+		h := &message.FenceSplitMessageHeader{CollectionId: 1, SplitTaskId: 7, SourceVchannel: src, TargetVchannels: targets}
+		msg := message.NewFenceSplitMessageBuilderV2().WithVChannel(src).WithHeader(h).
+			WithBody(&message.FenceSplitMessageBody{}).
+			MustBuildMutable().WithLastConfirmed(id).WithTimeTick(tick).IntoImmutableMessage(id)
+		return msg, splitstate.Immutable(msg)
+	}
+	makeActivate := func(vc string, tick, fence uint64) (message.ImmutableMessage, splitstate.Control) {
+		id := walimplstest.NewTestMessageID(int64(tick))
+		h := &message.ActivateSplitMessageHeader{CollectionId: 1, SplitTaskId: 7, SourceVchannel: src, TargetVchannels: targets, FenceTimeTick: fence}
+		msg := message.NewActivateSplitMessageBuilderV2().WithVChannel(vc).WithHeader(h).
+			WithBody(&message.ActivateSplitMessageBody{}).
+			MustBuildMutable().WithLastConfirmed(id).WithTimeTick(tick).IntoImmutableMessage(id)
+		return msg, splitstate.Immutable(msg)
+	}
+	makeRetire := func(tick uint64) (message.ImmutableMessage, splitstate.Control) {
+		id := walimplstest.NewTestMessageID(int64(tick))
+		h := &message.RetireSplitShardMessageHeader{CollectionId: 1, SplitTaskId: 7, SourceVchannel: src}
+		msg := message.NewRetireSplitShardMessageBuilderV2().WithVChannel(src).WithHeader(h).
+			WithBody(&message.RetireSplitShardMessageBody{}).
+			MustBuildMutable().WithLastConfirmed(id).WithTimeTick(tick).IntoImmutableMessage(id)
+		return msg, splitstate.Immutable(msg)
+	}
+	makeAbort := func(vc string, tick uint64) (message.ImmutableMessage, splitstate.Control) {
+		id := walimplstest.NewTestMessageID(int64(tick))
+		h := &message.AbortSplitMessageHeader{CollectionId: 1, SplitTaskId: 7, SourceVchannel: src, TargetVchannels: targets}
+		msg := message.NewAbortSplitMessageBuilderV2().WithVChannel(vc).WithHeader(h).
+			WithBody(&message.AbortSplitMessageBody{}).
+			MustBuildMutable().WithLastConfirmed(id).WithTimeTick(tick).IntoImmutableMessage(id)
+		return msg, splitstate.Immutable(msg)
+	}
+
+	type step struct {
+		msg  message.ImmutableMessage
+		ctrl splitstate.Control
+	}
+	stepOf := func(msg message.ImmutableMessage, ctrl splitstate.Control) step { return step{msg: msg, ctrl: ctrl} }
+
+	sequences := []struct {
+		name      string
+		vc        string
+		initTick  uint64
+		steps     []step
+		wantState etcdpb.ShardState
+	}{
+		{
+			name:     "source_full_cutover_and_retire",
+			vc:       src,
+			initTick: 10,
+			steps: []step{
+				stepOf(makePrepare(src, 20)),
+				stepOf(makeFence(30)),
+				stepOf(makeActivate(src, 40, 30)),
+				stepOf(makeRetire(50)),
+			},
+			wantState: etcdpb.ShardState_ShardRetired,
+		},
+		{
+			name:     "source_prepare_then_abort",
+			vc:       src,
+			initTick: 10,
+			steps: []step{
+				stepOf(makePrepare(src, 20)),
+				stepOf(makeAbort(src, 30)),
+			},
+			wantState: etcdpb.ShardState_ShardNormal,
+		},
+		{
+			name:     "target_prepare_then_activate",
+			vc:       t1,
+			initTick: 20,
+			steps: []step{
+				stepOf(makePrepare(t1, 20)),
+				stepOf(makeActivate(t1, 40, 30)),
+			},
+			wantState: etcdpb.ShardState_ShardNormal,
+		},
+		{
+			name:     "target_prepare_then_abort",
+			vc:       t1,
+			initTick: 20,
+			steps: []step{
+				stepOf(makePrepare(t1, 20)),
+				stepOf(makeAbort(t1, 30)),
+			},
+			wantState: etcdpb.ShardState_ShardRetired,
+		},
+	}
+
+	for _, tc := range sequences {
+		t.Run(tc.name, func(t *testing.T) {
+			// Verify admission (Control.Next) accepts the entire sequence, then
+			// persist after every prefix k and replay the entire sequence from 0..N-1.
+			var admitted *streamingpb.VChannelSplitState
+			for _, st := range tc.steps {
+				var err error
+				admitted, err = st.ctrl.Next(st.msg.MessageType(), st.msg.VChannel(), st.msg.TimeTick(), admitted)
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.wantState, admitted.GetState())
+
+			for prefix := 0; prefix <= len(tc.steps); prefix++ {
+				base := NewVChannelViewFromMeta(&streamingpb.VChannelMeta{
+					Vchannel:           tc.vc,
+					State:              streamingpb.VChannelState_VCHANNEL_STATE_NORMAL,
+					CheckpointTimeTick: tc.initTick,
+					CollectionInfo:     &streamingpb.CollectionInfoOfVChannel{CollectionId: 1},
+				})
+				for i := 0; i < prefix; i++ {
+					base.observeSplit(tc.steps[i].msg, tc.steps[i].ctrl)
+					if base.IsClosing() {
+						base.CompleteDrop(tc.steps[i].msg.TimeTick())
+					}
+				}
+				persisted := base.AssignmentMeta()
+				replayed := NewVChannelViewFromMeta(persisted)
+				for _, st := range tc.steps {
+					replayed.observeSplit(st.msg, st.ctrl)
+					if replayed.IsClosing() {
+						replayed.CompleteDrop(st.msg.TimeTick())
+					}
+				}
+				require.Equal(t, tc.wantState, replayed.AssignmentMeta().GetSplit().GetState(), "prefix=%d", prefix)
+			}
+		})
+	}
+
+	t.Run("invalid_transition_panic_includes_context", func(t *testing.T) {
+		view := NewVChannelViewFromMeta(&streamingpb.VChannelMeta{
+			Vchannel:           src,
+			State:              streamingpb.VChannelState_VCHANNEL_STATE_NORMAL,
+			CheckpointTimeTick: 10,
+			CollectionInfo:     &streamingpb.CollectionInfoOfVChannel{CollectionId: 1},
+		})
+		fenceMsg, fenceCtrl := makeFence(30)
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			view.observeSplit(fenceMsg, fenceCtrl)
+		}()
+		require.NotNil(t, recovered)
+		msg := recovered.(string)
+		require.Contains(t, msg, src)
+		require.Contains(t, msg, "FenceSplit")
+		require.Contains(t, msg, "task=7")
+		require.Contains(t, msg, "persisted=")
+	})
+}
+
+func TestPendingDropFreezesTransformMaterializedTimeTickUntilComplete(t *testing.T) {
+	const src = "p_1v0"
+	targets := []string{"q_1v1", "r_1v2"}
+	view := NewVChannelViewFromMeta(&streamingpb.VChannelMeta{
+		Vchannel:           src,
+		State:              streamingpb.VChannelState_VCHANNEL_STATE_NORMAL,
+		CheckpointTimeTick: 10,
+		CollectionInfo: &streamingpb.CollectionInfoOfVChannel{
+			CollectionId: 1,
+			Partitions: []*streamingpb.PartitionInfoOfVChannel{
+				{PartitionId: 100, State: streamingpb.PartitionState_PARTITION_STATE_NORMAL},
+				{PartitionId: 101, State: streamingpb.PartitionState_PARTITION_STATE_NORMAL},
+			},
+		},
+		Split: &streamingpb.VChannelSplitState{
+			SplitTaskId:     7,
+			State:           etcdpb.ShardState_ShardPreparingSplit,
+			SourceVchannel:  src,
+			TargetVchannels: targets,
+			PrepareTimeTick: 10,
+		},
+	})
+
+	// Simulate a pending partition drop before Fence + Transform materialization.
+	dropID := walimplstest.NewTestMessageID(20)
+	dropMsg := message.NewDropPartitionMessageBuilderV1().WithVChannel(src).
+		WithHeader(&message.DropPartitionMessageHeader{CollectionId: 1, PartitionId: 101}).
+		WithBody(&message.DropPartitionRequest{}).
+		MustBuildMutable().WithLastConfirmed(dropID).WithTimeTick(20).IntoImmutableMessage(dropID)
+	require.True(t, view.ObserveDropPartitionMessageV1(message.MustAsImmutableDropPartitionMessageV1(dropMsg)))
+
+	// Observe FenceSplit and advance TransformMaterializedTimeTick past a probe tick.
+	fenceID := walimplstest.NewTestMessageID(30)
+	fenceHeader := &message.FenceSplitMessageHeader{CollectionId: 1, SplitTaskId: 7, SourceVchannel: src, TargetVchannels: targets}
+	fenceMsg := message.NewFenceSplitMessageBuilderV2().WithVChannel(src).WithHeader(fenceHeader).
+		WithBody(&message.FenceSplitMessageBody{}).
+		MustBuildMutable().WithLastConfirmed(fenceID).WithTimeTick(30).IntoImmutableMessage(fenceID)
+	require.False(t, view.observeSplit(fenceMsg, splitstate.Immutable(fenceMsg)))
+	view.SetTransformMaterializedTimeTick(40)
+
+	// While the partition drop at tick 20 is pending, stableMetaLocked pins the
+	// published snapshot to pre-drop state: Split.FenceTimeTick stays 0 AND
+	// TransformMaterializedTimeTick is capped strictly below drop.timeTick (19),
+	// so probeSplitFenceBeforeAbort (probe tick >= 30) cannot falsely conclude
+	// no Fence occurred.
+	snap, _ := view.ConsumeDirtyAndGetSnapshot()
+	require.NotNil(t, snap)
+	require.Zero(t, snap.GetSplit().GetFenceTimeTick())
+	require.EqualValues(t, 19, snap.GetTransformMaterializedTimeTick())
+	require.EqualValues(t, 40, view.MaterializedTimeTick(), "in-memory watermark still advances so CompleteDrop can join")
+	view.MarkSnapshotPersisted(snap)
+
+	// Once the pending drop completes, both FenceTimeTick and the materialized
+	// watermark publish together.
+	view.CompleteDrop(20)
+	snap, _ = view.ConsumeDirtyAndGetSnapshot()
+	require.NotNil(t, snap)
+	require.EqualValues(t, 30, snap.GetSplit().GetFenceTimeTick())
+	require.EqualValues(t, 40, snap.GetTransformMaterializedTimeTick())
 }
