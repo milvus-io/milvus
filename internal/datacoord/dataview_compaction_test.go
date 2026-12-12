@@ -28,7 +28,6 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/dataview"
-	datacatalog "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -43,7 +42,7 @@ func compactionAdmissionMeta(t *testing.T) *meta.Meta {
 	old := p.DataCoordCfg.EnableSortCompaction.GetValue()
 	require.NoError(t, p.Save(p.DataCoordCfg.EnableSortCompaction.Key, "true"))
 	t.Cleanup(func() { require.NoError(t, p.Save(p.DataCoordCfg.EnableSortCompaction.Key, old)) })
-	catalog := datacatalog.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := newTestTxnCatalog(t)
 	m := meta.NewEmptyTestMeta()
 	m.Catalog = catalog
 	m.Ctx = t.Context()

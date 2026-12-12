@@ -20,6 +20,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -1026,4 +1027,45 @@ func BenchmarkHashDataBySchema(b *testing.B) {
 			require.Equal(b, rowCount, totalRows)
 		})
 	}
+}
+
+func TestSplitImportRowsAndDeletesUseTheSameFrozenResidues(t *testing.T) {
+	route := &internalpb.ImportShardRouting{LogicalVchannels: []string{"a", "sibling", "b"}, PhysicalVchannels: []string{"s", "sibling", "s"}, ResidueToLogical: []uint32{0, 1, 2, 1}}
+	vc := route.LogicalVchannels
+	schema := typeutil.AppendSystemFields(&schemapb.CollectionSchema{Name: "c", Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}}})
+	source, err := storage.NewInsertDataBuilder(schema).Build()
+	require.NoError(t, err)
+	deletes := storage.NewDeleteData(nil, nil)
+	want := make(map[string][]int64)
+	for pk := int64(1); pk <= 24; pk++ {
+		require.NoError(t, source.Append(map[int64]any{common.RowIDField: pk, common.TimeStampField: pk, 100: pk}))
+		deletes.Append(storage.NewInt64PrimaryKey(pk), uint64(pk))
+		hash, e := typeutil.Hash32Int64(pk)
+		require.NoError(t, e)
+		key := vc[route.ResidueToLogical[hash%4]]
+		want[key] = append(want[key], pk)
+	}
+	buckets, err := HashDataBySchemaWithRouting(schema, vc, []int64{11}, source, route)
+	require.NoError(t, err)
+	task := NewMockTask(t)
+	task.EXPECT().GetSchema().Return(schema)
+	task.EXPECT().GetVchannels().Return(vc)
+	task.EXPECT().GetPartitionIDs().Return([]int64{11})
+	delBuckets, err := HashDeleteDataWithRouting(task, deletes, route)
+	require.NoError(t, err)
+	delStats, err := GetDeleteStatsWithRouting(task, deletes, route)
+	require.NoError(t, err)
+	stats, err := GetRowsStatsWithRouting(task, source, route)
+	require.NoError(t, err)
+	for i, ch := range vc {
+		require.NotEmpty(t, want[ch])
+		require.Equal(t, want[ch], buckets[i][0].Data[100].(*storage.Int64FieldData).Data)
+		require.EqualValues(t, len(want[ch]), stats[ch].PartitionRows[11])
+		require.EqualValues(t, len(want[ch]), delStats[ch].PartitionRows[11])
+		for j, pk := range delBuckets[i].Pks {
+			require.Equal(t, want[ch][j], pk.GetValue())
+		}
+	}
+	_, err = HashDataBySchemaWithRouting(schema, []string{"s", "sibling", "a"}, []int64{11}, source, route)
+	require.Error(t, err)
 }

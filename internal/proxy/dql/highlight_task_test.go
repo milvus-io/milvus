@@ -135,7 +135,7 @@ func (*highlightAnalyzer) RunAnalyzer(context.Context, *streamingpb.StreamingNod
 }
 
 func TestHighlightStreamingAnalyzer(t *testing.T) {
-	for _, scenario := range []string{"success", "old schema", "metadata", "no channel", "business", "late business", "transport", "canceled", "malformed"} {
+	for _, scenario := range []string{"success", "retired shard", "old schema", "metadata", "no channel", "business", "late business", "transport", "canceled", "malformed"} {
 		mockey.PatchConvey(scenario, t, func() {
 			version := int32(0) // Zero is an exact version, not the current-schema selector.
 			if scenario == "old schema" {
@@ -143,6 +143,12 @@ func TestHighlightStreamingAnalyzer(t *testing.T) {
 			}
 			mockey.Mock(streaming.WAL).Return(&highlightWAL{}).Build()
 			mockey.Mock((*highlightWAL).AnalyzerClient).Return(&highlightAnalyzer{}).Build()
+			removedByID := 0
+			mockey.Mock((*metacache.MetaCache).RemoveCollectionsByID).To(func(_ *metacache.MetaCache, _ context.Context, id int64) []string {
+				require.Equal(t, int64(7), id)
+				removedByID++
+				return nil
+			}).Build()
 			mockey.Mock((*metacache.MetaCache).GetCollectionInfo).To(func(_ *metacache.MetaCache, _ context.Context, db, name string, id int64) (*collectionInfo, error) {
 				require.Empty(t, name)
 				require.Equal(t, int64(7), id)
@@ -150,6 +156,9 @@ func TestHighlightStreamingAnalyzer(t *testing.T) {
 					return nil, merr.ErrCollectionNotFound
 				}
 				info := &collectionInfo{VChannels: []string{"p_7v0", "p_7v1"}}
+				if scenario == "retired shard" && removedByID > 0 {
+					info.VChannels = []string{"p_7v1"}
+				}
 				if scenario == "no channel" {
 					info.VChannels = nil
 				}
@@ -158,11 +167,22 @@ func TestHighlightStreamingAnalyzer(t *testing.T) {
 			calls := 0
 			mockey.Mock((*highlightAnalyzer).RunAnalyzer).To(func(_ *highlightAnalyzer, _ context.Context, req *streamingpb.StreamingNodeRunAnalyzerRequest) (*streamingpb.StreamingNodeRunAnalyzerResponse, error) {
 				calls++
-				require.Equal(t, int64(100+calls), req.GetFieldAnalyzer().GetFieldId())
+				if scenario == "retired shard" && calls == 1 {
+					require.Equal(t, int64(101), req.GetFieldAnalyzer().GetFieldId())
+					require.Equal(t, "p_7v0", req.GetFieldAnalyzer().GetVchannel())
+					return nil, streamingstatus.NewShardFenced("retired source shard")
+				}
+				fieldIndex := calls
+				wantVChannel := "p_7v0"
+				if scenario == "retired shard" {
+					fieldIndex = calls - 1
+					wantVChannel = "p_7v1"
+				}
+				require.Equal(t, int64(100+fieldIndex), req.GetFieldAnalyzer().GetFieldId())
 				require.Equal(t, int64(7), req.GetFieldAnalyzer().GetCollectionId())
 				require.NotNil(t, req.GetFieldAnalyzer().ReadSchemaVersion)
 				require.Equal(t, version, req.GetFieldAnalyzer().GetReadSchemaVersion())
-				require.Equal(t, "p_7v0", req.GetFieldAnalyzer().GetVchannel())
+				require.Equal(t, wantVChannel, req.GetFieldAnalyzer().GetVchannel())
 				require.Equal(t, []string{"default", "zh", "default", "zh"}, req.GetFieldAnalyzer().GetAnalyzerNames())
 				require.NotNil(t, req.GetHighlight())
 				require.Equal(t, int64(2), req.GetHighlight().GetSearchTextNum())
@@ -192,7 +212,7 @@ func TestHighlightStreamingAnalyzer(t *testing.T) {
 				task.Tasks = append(task.Tasks, &querypb.HighlightTask{FieldId: id, Texts: []string{"hello", "世界", "hello 👋", "你好世界"}, SearchTextNum: 2, CorpusTextNum: 2, AnalyzerNames: []string{"default", "zh", "default", "zh"}, Options: &querypb.HighlightOptions{FragmentSize: 100, NumOfFragments: 5}})
 			}
 			err := task.Execute(t.Context())
-			if scenario != "success" && scenario != "old schema" {
+			if scenario != "success" && scenario != "old schema" && scenario != "retired shard" {
 				require.Error(t, err)
 				require.Nil(t, task.result, "do not publish partial highlight results")
 				if scenario == "business" || scenario == "late business" {
@@ -204,10 +224,17 @@ func TestHighlightStreamingAnalyzer(t *testing.T) {
 				if scenario == "canceled" {
 					require.ErrorIs(t, err, context.DeadlineExceeded)
 				}
+				require.Zero(t, removedByID)
 				return
 			}
 			require.NoError(t, err)
-			require.Equal(t, 2, calls)
+			if scenario == "retired shard" {
+				require.Equal(t, 3, calls)
+				require.Equal(t, 1, removedByID)
+			} else {
+				require.Equal(t, 2, calls)
+				require.Zero(t, removedByID)
+			}
 			require.Len(t, task.result.Results, 4)
 			require.Equal(t, []int64{0, 5}, task.result.Results[0].Fragments[0].Offsets)
 			require.Equal(t, []int64{2, 4}, task.result.Results[1].Fragments[0].Offsets)

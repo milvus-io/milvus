@@ -17,11 +17,15 @@
 package importv2
 
 import (
+	"slices"
+
 	"github.com/samber/lo"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -37,6 +41,10 @@ func HashData(task Task, rows *storage.InsertData) (HashedData, error) {
 // this adapter while keeping the old hash functions and field semantics as the
 // single source of truth.
 func HashDataBySchema(schema *schemapb.CollectionSchema, vchannels []string, partitionIDs []int64, rows *storage.InsertData) (HashedData, error) {
+	return HashDataBySchemaWithRouting(schema, vchannels, partitionIDs, rows, nil)
+}
+
+func HashDataBySchemaWithRouting(schema *schemapb.CollectionSchema, vchannels []string, partitionIDs []int64, rows *storage.InsertData, route *internalpb.ImportShardRouting) (HashedData, error) {
 	var (
 		channelNum   = len(vchannels)
 		partitionNum = len(partitionIDs)
@@ -53,7 +61,10 @@ func HashDataBySchema(schema *schemapb.CollectionSchema, vchannels []string, par
 
 	pkColumn := rows.Data[pkField.GetFieldID()]
 	partColumn := rows.Data[partKeyField.GetFieldID()]
-	hashPK := hashByVChannel(int64(channelNum), pkField)
+	hashPK, err := importPKHash(vchannels, pkField, route)
+	if err != nil {
+		return nil, err
+	}
 	hashPartition := hashByPartition(int64(partitionNum), partKeyField)
 
 	rowNum := rows.GetRowNum()
@@ -113,6 +124,10 @@ func gatherHashRows(schema *schemapb.CollectionSchema, src *storage.InsertData, 
 }
 
 func HashDeleteData(task Task, delData *storage.DeleteData) ([]*storage.DeleteData, error) {
+	return HashDeleteDataWithRouting(task, delData, nil)
+}
+
+func HashDeleteDataWithRouting(task Task, delData *storage.DeleteData, route *internalpb.ImportShardRouting) ([]*storage.DeleteData, error) {
 	var (
 		schema     = typeutil.AppendSystemFields(task.GetSchema())
 		channelNum = len(task.GetVchannels())
@@ -123,7 +138,10 @@ func HashDeleteData(task Task, delData *storage.DeleteData) ([]*storage.DeleteDa
 		return nil, err
 	}
 
-	f1 := hashByVChannel(int64(channelNum), pkField)
+	f1, err := importPKHash(task.GetVchannels(), pkField, route)
+	if err != nil {
+		return nil, err
+	}
 
 	res := make([]*storage.DeleteData, channelNum)
 	for i := 0; i < channelNum; i++ {
@@ -164,6 +182,10 @@ func getRowSizeFromInsertData(rows *storage.InsertData, i int) int {
 }
 
 func GetRowsStats(task Task, rows *storage.InsertData) (map[string]*datapb.PartitionImportStats, error) {
+	return GetRowsStatsWithRouting(task, rows, nil)
+}
+
+func GetRowsStatsWithRouting(task Task, rows *storage.InsertData, route *internalpb.ImportShardRouting) (map[string]*datapb.PartitionImportStats, error) {
 	var (
 		schema       = task.GetSchema()
 		channelNum   = len(task.GetVchannels())
@@ -210,16 +232,37 @@ func GetRowsStats(task Task, rows *storage.InsertData) (map[string]*datapb.Parti
 			hashByPartRowsCount[p]++
 			hashByPartDataSize[p] += getRowSizeFromInsertData(rows, i)
 		}
-		// When autoID is enabled, the generated IDs will be evenly hashed across all channels.
-		// Therefore, here we just assign an average number of rows to each channel.
+		// The IDs do not exist yet. Estimate each logical bucket by its share
+		// of residues; a sibling can own more than a freshly split child.
+		weights := make([]int, channelNum)
+		denominator := channelNum
+		if route == nil {
+			for i := range weights {
+				weights[i] = 1
+			}
+		} else {
+			if err := routing.ValidateImportImage(route); err != nil {
+				return nil, err
+			}
+			if !slices.Equal(task.GetVchannels(), route.LogicalVchannels) {
+				return nil, merr.WrapErrDataIntegrityMsg("import worker channel order differs from job routing")
+			}
+			denominator = len(route.ResidueToLogical)
+			for _, idx := range route.ResidueToLogical {
+				weights[idx]++
+			}
+		}
 		for i := 0; i < channelNum; i++ {
 			for j := 0; j < partitionNum; j++ {
-				hashRowsCount[i][j] = hashByPartRowsCount[j] / channelNum
-				hashDataSize[i][j] = hashByPartDataSize[j] / channelNum
+				hashRowsCount[i][j] = hashByPartRowsCount[j] * weights[i] / denominator
+				hashDataSize[i][j] = hashByPartDataSize[j] * weights[i] / denominator
 			}
 		}
 	} else {
-		f1 := hashByVChannel(int64(channelNum), pkField)
+		f1, err := importPKHash(task.GetVchannels(), pkField, route)
+		if err != nil {
+			return nil, err
+		}
 		f2 := hashByPartition(int64(partitionNum), partKeyField)
 		for i := 0; i < rowNum; i++ {
 			row := getRowFromInsertData(rows, i)
@@ -248,6 +291,10 @@ func GetRowsStats(task Task, rows *storage.InsertData) (map[string]*datapb.Parti
 }
 
 func GetDeleteStats(task Task, delData *storage.DeleteData) (map[string]*datapb.PartitionImportStats, error) {
+	return GetDeleteStatsWithRouting(task, delData, nil)
+}
+
+func GetDeleteStatsWithRouting(task Task, delData *storage.DeleteData, route *internalpb.ImportShardRouting) (map[string]*datapb.PartitionImportStats, error) {
 	var (
 		schema     = typeutil.AppendSystemFields(task.GetSchema())
 		channelNum = len(task.GetVchannels())
@@ -258,7 +305,10 @@ func GetDeleteStats(task Task, delData *storage.DeleteData) (map[string]*datapb.
 		return nil, err
 	}
 
-	f1 := hashByVChannel(int64(channelNum), pkField)
+	f1, err := importPKHash(task.GetVchannels(), pkField, route)
+	if err != nil {
+		return nil, err
+	}
 
 	hashRowsCount := make([][]int, channelNum)
 	hashDataSize := make([][]int, channelNum)
@@ -287,6 +337,22 @@ func GetDeleteStats(task Task, delData *storage.DeleteData) (map[string]*datapb.
 	}
 
 	return res, nil
+}
+
+// importPKHash uses the existing typed PK hash, then resolves the residue
+// against the same published bucket order that reserved the segment IDs.
+func importPKHash(channels []string, pk *schemapb.FieldSchema, route *internalpb.ImportShardRouting) (func(any) int64, error) {
+	if route == nil {
+		return hashByVChannel(int64(len(channels)), pk), nil
+	}
+	if err := routing.ValidateImportImage(route); err != nil {
+		return nil, err
+	}
+	if !slices.Equal(channels, route.LogicalVchannels) {
+		return nil, merr.WrapErrDataIntegrityMsg("import worker channel order differs from the job routing generation")
+	}
+	residue := hashByVChannel(int64(len(route.ResidueToLogical)), pk)
+	return func(value any) int64 { return int64(route.ResidueToLogical[residue(value)]) }, nil
 }
 
 func hashByVChannel(channelNum int64, pkField *schemapb.FieldSchema) func(pk any) int64 {

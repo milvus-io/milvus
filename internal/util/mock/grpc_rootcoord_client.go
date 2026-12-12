@@ -158,6 +158,10 @@ func (m *GrpcRootCoordClient) DescribeCollectionInternal(ctx context.Context, in
 	return &milvuspb.DescribeCollectionResponse{}, m.Err
 }
 
+func (m *GrpcRootCoordClient) DescribeCollectionForRouting(ctx context.Context, in *milvuspb.DescribeCollectionRequest, opts ...grpc.CallOption) (*rootcoordpb.DescribeCollectionForRoutingResponse, error) {
+	return &rootcoordpb.DescribeCollectionForRoutingResponse{Collection: &milvuspb.DescribeCollectionResponse{}}, m.Err
+}
+
 func (m *GrpcRootCoordClient) CreateAlias(ctx context.Context, in *milvuspb.CreateAliasRequest, opts ...grpc.CallOption) (*commonpb.Status, error) {
 	return &commonpb.Status{}, m.Err
 }

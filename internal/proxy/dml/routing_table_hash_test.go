@@ -40,7 +40,7 @@ func TestAutoIDCandidatesPreservePKRouting(t *testing.T) {
 	channels := []string{"channel-0", "channel-1", "channel-2"}
 	keys := []int64{0, 1, 10, 100, 1000, -1}
 	got := make([][]int64, len(channels))
-	err := appendAutoIDCandidatesByChannels(got, keys, schemapb.DataType_Int64, channels)
+	err := appendAutoIDCandidatesByChannels(got, keys, schemapb.DataType_Int64, channels, nil)
 	require.NoError(t, err)
 	want := make([][]int64, len(channels))
 	for row, channel := range expectedInt64ModuloHashes(t, keys, len(channels)) {
@@ -50,7 +50,7 @@ func TestAutoIDCandidatesPreservePKRouting(t *testing.T) {
 }
 
 func TestAutoIDCandidatesReturnRoutingErrorWithoutChannels(t *testing.T) {
-	err := appendAutoIDCandidatesByChannels(nil, []int64{1}, schemapb.DataType_Int64, nil)
+	err := appendAutoIDCandidatesByChannels(nil, []int64{1}, schemapb.DataType_Int64, nil, nil)
 	assert.ErrorIs(t, err, common.ErrRoutingTableNoValues)
 }
 

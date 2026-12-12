@@ -81,6 +81,8 @@ type compactionAlloactor struct {
 	segmentAlloc             allocator.Interface
 	logIDAlloc               allocator.Interface
 	segmentIDBudgetExhausted bool
+	// HashSplit reserves an initial ID per target before either writer can rotate.
+	firstSegmentID int64
 }
 
 var errCompactionSegmentIDsExhausted = errors.New("pre-allocated compaction segment IDs exhausted")
@@ -93,6 +95,11 @@ func NewCompactionAllocator(segmentAlloc, logIDAlloc allocator.Interface) *compa
 }
 
 func (alloc *compactionAlloactor) allocSegmentID() (typeutil.UniqueID, error) {
+	if alloc.firstSegmentID != 0 {
+		id := alloc.firstSegmentID
+		alloc.firstSegmentID = 0
+		return id, nil
+	}
 	if alloc.isSegmentIDBudgetExhausted() {
 		return 0, errCompactionSegmentIDsExhausted
 	}

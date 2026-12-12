@@ -383,7 +383,7 @@ func (it *UpsertTask) recordPartialAppend(messages []message.MutableMessage, res
 					s.deleteBytes += int64(size)
 				}
 			}
-		} else if isPartialUpdateCASRetry(outcome) {
+		} else if isPartialUpdateCASRetry(outcome) || isSplitRefusal(outcome) {
 			s.retryRows = append(s.retryRows, original)
 		}
 	}

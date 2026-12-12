@@ -19,6 +19,10 @@ func (m *dataViewManager) AdvanceSchema(ctx context.Context, collectionID int64,
 		if state == nil {
 			return nil, merr.WrapErrCollectionNotFound(collectionID)
 		}
+		if state.adoptionPending {
+			unlock()
+			return nil, merr.WrapErrServiceNotReadyMsg("collection %d split adoption outcome is pending reconciliation", collectionID)
+		}
 		version, changed, err := m.advanceSchemaLocked(ctx, state, target, project)
 		unlock()
 		if err != nil || changed == nil {

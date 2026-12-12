@@ -27,6 +27,7 @@ import (
 	"github.com/milvus-io/milvus/internal/kv/mocks"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -5257,4 +5258,79 @@ func TestMigrateGrantCollectionName(t *testing.T) {
 		err := c.MigrateGrantCollectionName(ctx, tenant, "default", "old_col", "default", "new_col")
 		assert.Error(t, err)
 	})
+}
+
+func TestCatalog_AlterCollectionPreservesShardSplitRouting(t *testing.T) {
+	ctx := context.Background()
+	kc := NewCatalog(memkv.NewMemoryKV())
+
+	oldColl := &model.Collection{
+		DBID:                 util.DefaultDBID,
+		CollectionID:         101,
+		Name:                 "split_coll",
+		State:                pb.CollectionState_CollectionCreated,
+		ShardsNum:            1,
+		VirtualChannelNames:  []string{"p0_101v0"},
+		PhysicalChannelNames: []string{"p0"},
+		ShardInfos: map[string]*model.ShardInfo{
+			"p0_101v0": {VChannelName: "p0_101v0", PChannelName: "p0"},
+		},
+		Fields: []*model.Field{{FieldID: 100, Name: "pk", IsPrimaryKey: true, DataType: schemapb.DataType_Int64}},
+		Partitions: []*model.Partition{{
+			PartitionID:   201,
+			PartitionName: "_default",
+			CollectionID:  101,
+			State:         pb.PartitionState_PartitionCreated,
+		}},
+	}
+	require.NoError(t, kc.CreateCollection(ctx, oldColl, 10))
+
+	newColl := oldColl.Clone()
+	newColl.VirtualChannelNames = []string{"p0_101v0", "p1_101v1", "p2_101v2"}
+	newColl.PhysicalChannelNames = []string{"p0", "p1", "p2"}
+	newColl.ShardModulus = 2
+	newColl.NextVChannelIndex = 3
+	newColl.PublishedShardTopology = &pb.PublishedShardTopology{
+		ReadShardEpoch: 0,
+		ReadVchannels:  []string{"p0_101v0"},
+	}
+	newColl.ShardInfos = map[string]*model.ShardInfo{
+		"p0_101v0": {
+			VChannelName: "p0_101v0",
+			PChannelName: "p0",
+			State:        pb.ShardState_ShardPreparingSplit,
+		},
+		"p1_101v1": {
+			VChannelName:          "p1_101v1",
+			PChannelName:          "p1",
+			State:                 pb.ShardState_ShardPreparingTarget,
+			Residues:              []uint32{0},
+			PhysicalWriteVChannel: "p0_101v0",
+			SplitTimeTick:         15,
+		},
+		"p2_101v2": {
+			VChannelName:          "p2_101v2",
+			PChannelName:          "p2",
+			State:                 pb.ShardState_ShardPreparingTarget,
+			Residues:              []uint32{1},
+			PhysicalWriteVChannel: "p0_101v0",
+			SplitTimeTick:         15,
+		},
+	}
+
+	require.NoError(t, kc.AlterCollection(ctx, oldColl, newColl, metastore.MODIFY, 20, false))
+
+	reloaded, err := kc.GetCollectionByID(ctx, util.DefaultDBID, 20, oldColl.CollectionID)
+	require.NoError(t, err)
+	require.Equal(t, uint32(2), reloaded.ShardModulus)
+	require.Equal(t, uint32(3), reloaded.NextVChannelIndex)
+	require.True(t, proto.Equal(newColl.PublishedShardTopology, reloaded.PublishedShardTopology))
+
+	wire := model.MarshalCollectionModel(reloaded)
+	table, err := routing.Compile(wire.GetVirtualChannelNames(), wire.GetShardInfos(), wire.GetShardModulus())
+	require.NoError(t, err)
+	require.Equal(t, "p1_101v1", table.LocateByHash(0).LogicalVChannel)
+	require.Equal(t, "p0_101v0", table.LocateByHash(0).PhysicalWriteVChannel)
+	require.Equal(t, "p2_101v2", table.LocateByHash(1).LogicalVChannel)
+	require.Equal(t, "p0_101v0", table.LocateByHash(1).PhysicalWriteVChannel)
 }

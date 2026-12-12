@@ -1,6 +1,7 @@
 package vchannel
 
 import (
+	"fmt"
 	"math"
 	"slices"
 	"sync"
@@ -8,11 +9,16 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/idempotencyview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
+	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
 
 // NewVChannelViewFromMeta creates a VChannelView from persisted vchannel meta.
@@ -123,14 +129,25 @@ func (info *VChannelView) AssignmentMeta() *streamingpb.VChannelMeta {
 func (info *VChannelView) WritePathRecoveryState() (moduleapi.VChannelWritePathRecoveryState, bool) {
 	info.mu.Lock()
 	defer info.mu.Unlock()
+	if metautil.IsRetiredSplitSource(info.meta) {
+		return moduleapi.VChannelWritePathRecoveryState{VChannel: info.meta.Vchannel, CollectionID: info.meta.GetCollectionInfo().GetCollectionId(), Split: info.meta.Split}, true
+	}
 	if info.closingLocked(0) || info.meta.GetState() != streamingpb.VChannelState_VCHANNEL_STATE_NORMAL || info.meta.GetCollectionInfo() == nil {
 		return moduleapi.VChannelWritePathRecoveryState{}, false
 	}
 	collection := info.meta.GetCollectionInfo()
 	state := moduleapi.VChannelWritePathRecoveryState{
-		VChannel:     info.meta.GetVchannel(),
-		CollectionID: collection.GetCollectionId(),
+		VChannel:             info.meta.GetVchannel(),
+		CollectionID:         collection.GetCollectionId(),
+		SplitGenesisTimeTick: info.meta.GetSplitGenesisTimeTick(),
+		Split:                proto.CloneOf(info.meta.Split),
+
 		PartitionIDs: make([]int64, 0, len(collection.GetPartitions())),
+	}
+	// A recovery barrier belongs to the physical channel. Use only an
+	// observation recorded on this VChannel to decide whether to reload.
+	if ref := info.meta.IdempotencySeedRef; ref != nil && tsoutil.CalculateDuration(info.meta.CheckpointTimeTick, ref.ExpireTs) < 0 {
+		state.Seed = proto.CloneOf(ref)
 	}
 	for _, partition := range collection.GetPartitions() {
 		if isPartitionNormal(partition.GetState()) && !info.closingLocked(partition.GetPartitionId()) {
@@ -166,7 +183,18 @@ func (info *VChannelView) SetTransformMaterializedTimeTick(timetick uint64) {
 	if timetick > info.meta.GetTransformMaterializedTimeTick() {
 		info.meta.TransformMaterializedTimeTick = timetick
 		for _, drop := range info.pendingDrops {
-			drop.before.TransformMaterializedTimeTick = timetick
+			// drop.before withholds metadata transitions at or after drop.timeTick
+			// (including split Fence observations). Cap its published materialization
+			// watermark strictly below drop.timeTick so readers like
+			// probeSplitFenceBeforeAbort never see a post-drop watermark paired with
+			// pre-drop split state.
+			capped := timetick
+			if drop.timeTick > 0 && capped >= drop.timeTick {
+				capped = drop.timeTick - 1
+			}
+			if capped > drop.before.GetTransformMaterializedTimeTick() {
+				drop.before.TransformMaterializedTimeTick = capped
+			}
 		}
 		info.dirty = true
 	}
@@ -222,7 +250,7 @@ func (info *VChannelView) TryFinalizeTombstone(checkpointTimeTick uint64) bool {
 func (info *VChannelView) HasCleanupCandidate() bool {
 	info.mu.Lock()
 	defer info.mu.Unlock()
-	if isVChannelClosed(info.meta.GetState()) {
+	if isVChannelClosed(info.meta.GetState()) || info.seedCleanupCandidateLocked() {
 		return true
 	}
 	for _, partition := range info.meta.GetCollectionInfo().GetPartitions() {
@@ -770,4 +798,111 @@ func (info *VChannelView) SegmentDataVersionSummaryPersisted(version qviews.Data
 	info.mu.Lock()
 	defer info.mu.Unlock()
 	return info.persistedSegmentDataVersion.GTE(version)
+}
+
+func (info *VChannelView) observeSplit(msg message.ImmutableMessage, control splitstate.Control) bool {
+	info.mu.Lock()
+	defer info.mu.Unlock()
+	// Target creation installs the preparation record at this same tick.
+	genesis := info.meta.Split == nil && msg.MessageType() == message.MessageTypePrepareSplit && msg.VChannel() != control.GetSourceVchannel() && info.meta.CheckpointTimeTick == msg.TimeTick()
+	if !genesis && !info.shouldObserveLocked(msg.TimeTick()) {
+		return false
+	}
+	next, err := control.Next(msg.MessageType(), msg.VChannel(), msg.TimeTick(), info.meta.Split)
+	if err != nil {
+		panic(fmt.Sprintf("invalid split transition on vchannel %s (msgType=%s, timeTick=%d, persisted=%+v, control={coll=%d task=%d src=%s targets=%v}): %v",
+			msg.VChannel(), msg.MessageType(), msg.TimeTick(), info.meta.Split,
+			control.GetCollectionId(), control.GetSplitTaskId(), control.GetSourceVchannel(), control.Targets, err))
+	}
+	if msg.MessageType() == message.MessageTypeActivateSplit && msg.VChannel() != control.GetSourceVchannel() && info.meta.GetSplit().GetActivateTimeTick() == 0 {
+		fence := message.MustAsImmutableActivateSplitMessageV2(msg).Header().GetFenceTimeTick()
+		next.FenceTimeTick = fence
+		if info.meta.SplitGenesisTimeTick == 0 {
+			info.meta.SplitGenesisTimeTick = msg.TimeTick()
+		}
+		info.meta.IdempotencySeedRef = &streamingpb.IdempotencySeedRef{TaskId: next.SplitTaskId, ExpireTs: tsoutil.AddPhysicalDurationOnTs(fence, idempotencyview.LoadRetentionConfig().TTL)}
+	}
+	closing := next.GetState() == etcdpb.ShardState_ShardRetired && next != info.meta.Split
+	if closing {
+		info.beginDropLocked(0, msg.TimeTick())
+	}
+	info.meta.Split = next
+	info.meta.CheckpointTimeTick = msg.TimeTick()
+	info.dirty = true
+	return closing
+}
+
+// Capture the segment set chosen by the owner while holding the ManualFlush
+// allocation fence. Later writes and a replay of this round cannot change it.
+func (info *VChannelView) observeSplitPreflush(msg message.ImmutableManualFlushMessageV2) {
+	info.mu.Lock()
+	defer info.mu.Unlock()
+	h, split := msg.Header(), info.meta.GetSplit()
+	if split.GetState() != etcdpb.ShardState_ShardPreparingSplit || split.GetSourceVchannel() != msg.VChannel() ||
+		split.GetSplitTaskId() != h.GetSplitTaskId() || h.GetSplitPreflushRound() <= split.GetPreflush().GetRound() {
+		return
+	}
+	info.meta.Split = proto.CloneOf(split)
+	info.meta.Split.Preflush = &streamingpb.ShardSplitPreflushCheckpoint{
+		Round: h.GetSplitPreflushRound(), TimeTick: msg.TimeTick(), SealedSegmentIds: slices.Clone(h.GetSegmentIds()),
+	}
+	info.meta.CheckpointTimeTick = max(info.meta.GetCheckpointTimeTick(), msg.TimeTick())
+	info.dirty = true
+}
+
+// IsPreparingSplitTarget also reads the restored split state after reassignment.
+func (m *VChannelRecoveryModule) IsPreparingSplitTarget() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	view := m.vchannelView
+	if m.removed || view == nil {
+		return false
+	}
+	view.mu.Lock()
+	defer view.mu.Unlock()
+	return view.meta.GetSplit().GetState() == etcdpb.ShardState_ShardPreparingTarget
+}
+
+// Observe the first committed write on this target that reaches the seed's
+// physical expiry. Persist its actual WAL tick before advancing the recovery
+// checkpoint so a restart cannot lose the evidence or use a sibling's tick.
+func (info *VChannelView) observeSeedWrite(tick uint64) {
+	info.mu.Lock()
+	defer info.mu.Unlock()
+	ref := info.meta.IdempotencySeedRef
+	if ref == nil || tsoutil.CalculateDuration(info.meta.CheckpointTimeTick, ref.ExpireTs) >= 0 || tsoutil.CalculateDuration(tick, ref.ExpireTs) < 0 {
+		return
+	}
+	info.meta.CheckpointTimeTick = tick
+	info.dirty = true
+}
+
+func (info *VChannelView) seedCleanupCandidateLocked() bool {
+	ref := info.meta.IdempotencySeedRef
+	if ref == nil {
+		return false
+	}
+	switch info.meta.GetSplit().GetState() {
+	case etcdpb.ShardState_ShardPreparingSplit, etcdpb.ShardState_ShardFenced:
+		// A successor Fence exports its inherited window before exposing targets.
+		return false
+	case etcdpb.ShardState_ShardRetired:
+		return true
+	default:
+		return tsoutil.CalculateDuration(info.meta.CheckpointTimeTick, ref.ExpireTs) >= 0
+	}
+}
+
+func (info *VChannelView) releaseExpiredSeed(consumed uint64) (changed bool, persistThrough uint64) {
+	info.mu.Lock()
+	defer info.mu.Unlock()
+	if !info.seedCleanupCandidateLocked() {
+		return false, 0
+	}
+	if consumed < info.meta.CheckpointTimeTick {
+		return false, info.meta.CheckpointTimeTick
+	}
+	info.meta.IdempotencySeedRef = nil
+	info.dirty = true
+	return true, 0
 }

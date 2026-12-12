@@ -75,6 +75,10 @@ func (m *dataViewManager) PublishChange(ctx context.Context, event ChangeGroupDa
 		noop := func() { once.Do(func() {}) }
 		return nil, noop, noop, nil
 	}
+	if state.adoptionPending {
+		unlock()
+		return nil, nil, nil, merr.WrapErrServiceNotReadyMsg("collection %d split adoption outcome is pending reconciliation", event.CollectionID)
+	}
 
 	base := latestView(state)
 	next := canonicalDataViewClone(base)

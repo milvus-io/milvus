@@ -138,6 +138,7 @@ func (s *LevelZeroCompactionTaskSuite) TestGetMaxBatchSize() {
 		expected    int
 		description string
 	}{
+		{0, 100, "-1", 1, "empty delete batch still visits every target"},
 		{10, 100, "-1", 10, "no limitation on maxBatchSize"},
 		{10, 100, "0", 10, "no limitation on maxBatchSize v2"},
 		{10, 100, "11", 10, "maxBatchSize == 11"},

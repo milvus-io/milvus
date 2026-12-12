@@ -93,6 +93,7 @@ message DataViewOfShard {
     uint64 compacted_transform_start_after_timetick = 4;
     // Collection StreamingVersion of this shard's latest Growing-to-Sealed publication.
     int64 required_streaming_version = 5;
+    bool split_prewarm = 6; // Load target placements before routing any reads here.
 }
 
 message DataViewOfPartition {
@@ -147,6 +148,7 @@ message QueryViewMeta {
     int64 required_streaming_version = 10;
     // Copied from the selected DataView. Absent or zero means this View's own DataVersion.
     DataVersion minimum_handoff_data_version = 11;
+    bool split_prewarm = 12; // Prepared placement excluded from serving until activation.
 }
 
 // QueryViewOfStreamingNode is the StreamingNode-local part of a QueryView.

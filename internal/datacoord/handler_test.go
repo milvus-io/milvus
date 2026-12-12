@@ -33,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -2105,6 +2106,21 @@ func TestGenSnapshot_PreservesCollectionMetadata(t *testing.T) {
 	assert.Equal(t, properties, snapshotData.Collection.GetProperties())
 	require.NotEmpty(t, snapshotData.Collection.GetProperties())
 	assert.NotSame(t, properties[0], snapshotData.Collection.GetProperties()[0])
+	require.Nil(t, snapshotData.Collection.GetShardRouting())
+	published := &meta.CollectionInfo{
+		ID: 200, Schema: schema, ShardsNum: 4, Partitions: []int64{0}, VChannelNames: []string{"ch-1", "ch-2", "ch-3", "ch-4"},
+		ShardModulus: 4, PublishedShardTopology: &etcdpb.PublishedShardTopology{ReadVchannels: []string{"ch-3", "ch-4", "ch-2"}},
+		ShardInfos: []*etcdpb.CollectionShardInfo{{State: etcdpb.ShardState_ShardRetired}, {Residues: []uint32{1, 3}}, {Residues: []uint32{0}}, {Residues: []uint32{2}}},
+	}
+	seedCollections(handler.s, published)
+	snapshotData, err = handler.GenSnapshot(t.Context(), 200, []*msgpb.MsgPosition{{ChannelName: "ch-2", Timestamp: 100, MsgID: []byte{1}}, {ChannelName: "ch-3", Timestamp: 100, MsgID: []byte{1}}, {ChannelName: "ch-4", Timestamp: 100, MsgID: []byte{1}}})
+	require.NoError(t, err)
+	desc := snapshotData.Collection
+	require.Equal(t, published.PublishedReadVChannels(), desc.VirtualChannelNames)
+	require.EqualValues(t, 3, desc.NumShards)
+	require.EqualValues(t, 4, desc.ShardRouting.ShardModulus)
+	require.Equal(t, []uint32{1, 3}, desc.ShardRouting.ChannelResidues["ch-2"].Values)
+	require.NotContains(t, desc.ShardRouting.ChannelResidues, "ch-1")
 }
 
 func TestGenSnapshot_UsesPerChannelSeekPositions(t *testing.T) {

@@ -37,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/segmentutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
+	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -107,6 +108,9 @@ func (kc *Catalog) ListSegments(ctx context.Context, collectionID int64) ([]*dat
 
 	err = kc.applyBinlogInfo(segments, insertLogs, deltaLogs, statsLogs, bm25Logs)
 	if err != nil {
+		return nil, err
+	}
+	if err := kc.restoreAdoption(ctx, collectionID, segments); err != nil {
 		return nil, err
 	}
 	return segments, nil
@@ -548,16 +552,11 @@ func (kc *Catalog) DropSegment(ctx context.Context, segment *datapb.SegmentInfo)
 }
 
 func (kc *Catalog) SaveDataView(ctx context.Context, dataView *viewpb.DataViewOfCollection) error {
-	key := buildDataViewVersionKey(
-		dataView.GetCollectionId(),
-		dataView.GetDataVersion().GetStreamingVersion(),
-		dataView.GetDataVersion().GetCompactVersion(),
-	)
-	value, err := proto.Marshal(dataView)
+	key, value, err := kc.prepareDataView(ctx, dataView)
 	if err != nil {
 		return err
 	}
-	return kc.MetaKv.Save(ctx, key, string(value))
+	return kc.MetaKv.Save(ctx, key, value)
 }
 
 func (kc *Catalog) ListDataViews(ctx context.Context, collectionID int64) ([]*viewpb.DataViewOfCollection, error) {
@@ -570,7 +569,25 @@ func (kc *Catalog) ListAllDataViews(ctx context.Context) ([]*viewpb.DataViewOfCo
 
 func (kc *Catalog) listDataViewsWithPrefix(ctx context.Context, prefix string) ([]*viewpb.DataViewOfCollection, error) {
 	dataViews := make([]*viewpb.DataViewOfCollection, 0)
+	var retired []string
 	applyFn := func(key []byte, value []byte) error {
+		// Walk can include the store's namespace in the key.
+		name := string(key)
+		name = name[strings.LastIndex(name, DataViewPrefix+"/"):]
+		if strings.Contains(name, "/chunk/") {
+			return nil
+		}
+		if string(value) == retiredViewRoot {
+			retired = append(retired, name)
+			return nil
+		}
+		if strings.HasPrefix(string(value), viewPageMagic) {
+			var err error
+			value, err = kc.readViewPages(ctx, name, value)
+			if err != nil {
+				return err
+			}
+		}
 		dataView := &viewpb.DataViewOfCollection{}
 		if err := proto.Unmarshal(value, dataView); err != nil {
 			// Skip one corrupt value instead of aborting the whole walk: a
@@ -589,15 +606,32 @@ func (kc *Catalog) listDataViewsWithPrefix(ctx context.Context, prefix string) (
 	if err := kc.MetaKv.WalkWithPrefix(ctx, prefix, kc.paginationSize, applyFn); err != nil {
 		return nil, err
 	}
+	// A coordinator may restart after the atomic page deletion and before
+	// removing the small tombstone. Compare its value to protect a newer root.
+	for _, key := range retired {
+		if err := kc.forgetRetiredDataView(ctx, key); err != nil {
+			return nil, err
+		}
+	}
 	return dataViews, nil
 }
 
 func (kc *Catalog) DropDataView(ctx context.Context, collectionID int64, dataVersion *viewpb.DataVersion) error {
-	return kc.MetaKv.Remove(ctx, buildDataViewVersionKey(
-		collectionID,
-		dataVersion.GetStreamingVersion(),
-		dataVersion.GetCompactVersion(),
-	))
+	key := buildDataViewVersionKey(collectionID, dataVersion.GetStreamingVersion(), dataVersion.GetCompactVersion())
+	// Keep a visible root and all its pages together even if GC crashes.
+	// A separate exact-key delete avoids removing neighboring versions (1/1 vs 1/10).
+	if err := kc.MetaKv.MultiSaveAndRemoveWithPrefix(ctx, map[string]string{key: retiredViewRoot}, []string{key + "/chunk/"}); err != nil {
+		return err
+	}
+	return kc.forgetRetiredDataView(ctx, key)
+}
+
+func (kc *Catalog) forgetRetiredDataView(ctx context.Context, key string) error {
+	err := kc.MetaKv.MultiSaveAndRemove(ctx, nil, []string{key}, predicates.ValueEqual(key, retiredViewRoot))
+	if errors.Is(err, predicates.ErrNotMet) {
+		return nil
+	}
+	return err
 }
 
 func (kc *Catalog) DropDataViews(ctx context.Context, collectionID int64) error {

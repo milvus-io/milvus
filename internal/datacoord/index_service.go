@@ -134,6 +134,9 @@ func (s *Server) CreateIndex(ctx context.Context, req *indexpb.CreateIndexReques
 		return merr.Status(err), nil
 	}
 	defer broadcaster.Close()
+	if err := s.CheckShardSplitOperation(ctx, req.GetCollectionID(), "CreateIndex"); err != nil {
+		return merr.Status(err), nil
+	}
 
 	coll, err := s.meta.GetCollectionOrNotFound(req.GetCollectionID())
 	if err != nil {
@@ -397,6 +400,9 @@ func (s *Server) AlterIndex(ctx context.Context, req *indexpb.AlterIndexRequest)
 		return merr.Status(err), nil
 	}
 	defer broadcaster.Close()
+	if err := s.CheckShardSplitOperation(ctx, req.GetCollectionID(), "AlterIndex"); err != nil {
+		return merr.Status(err), nil
+	}
 
 	indexes := s.indexMeta.GetIndexesForCollection(req.GetCollectionID(), req.GetIndexName())
 	if len(indexes) == 0 {
@@ -1241,6 +1247,9 @@ func (s *Server) DropIndex(ctx context.Context, req *indexpb.DropIndexRequest) (
 		return merr.Status(err), nil
 	}
 	defer broadcaster.Close()
+	if err := s.CheckShardSplitOperation(ctx, req.GetCollectionID(), "DropIndex"); err != nil {
+		return merr.Status(err), nil
+	}
 
 	indexes := s.indexMeta.GetIndexesForCollection(req.GetCollectionID(), req.GetIndexName())
 	if len(indexes) == 0 {

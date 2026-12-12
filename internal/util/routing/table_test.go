@@ -1,0 +1,297 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package routing
+
+import (
+	"fmt"
+	"math"
+	"strings"
+	"testing"
+
+	"github.com/cockroachdb/errors"
+
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
+)
+
+func TestRepeatedSplitPreservesSiblingOffsets(t *testing.T) {
+	names := []string{"s", "u", "v"}
+	table, err := Compile(names, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for generation := 0; generation < 12; generation++ {
+		source := table.LocateByRawOffset(0).LogicalVChannel
+		children := [2]string{fmt.Sprintf("left%d", generation), fmt.Sprintf("right%d", generation)}
+		modulus, residues, err := table.SplitResidues(source, children)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nextNames := make([]string, 0, len(residues))
+		infos := make([]*etcdpb.CollectionShardInfo, 0, len(residues))
+		for channel, slots := range residues {
+			nextNames = append(nextNames, channel)
+			infos = append(infos, &etcdpb.CollectionShardInfo{Residues: slots})
+		}
+		next, err := Compile(nextNames, infos, modulus)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for offset := uint64(0); offset < uint64(modulus)*2; offset++ {
+			before := table.LocateByRawOffset(offset).LogicalVChannel
+			after := next.LocateByHash(uint32(offset)).LogicalVChannel
+			if before == source {
+				if after != children[0] && after != children[1] {
+					t.Fatalf("offset %d moved to %s", offset, after)
+				}
+			} else if before != after {
+				t.Fatalf("sibling offset %d migrated from %s to %s", offset, before, after)
+			}
+		}
+		table = next
+	}
+}
+
+func TestPreparingTargetsSharePhysicalSource(t *testing.T) {
+	source := &etcdpb.CollectionShardInfo{State: etcdpb.ShardState_ShardPreparingSplit}
+	left := &etcdpb.CollectionShardInfo{State: etcdpb.ShardState_ShardPreparingTarget, PhysicalWriteVchannel: "s", Residues: []uint32{0}}
+	right := &etcdpb.CollectionShardInfo{State: etcdpb.ShardState_ShardPreparingTarget, PhysicalWriteVchannel: "s", Residues: []uint32{2}}
+	sibling := &etcdpb.CollectionShardInfo{Residues: []uint32{1, 3}}
+	retired := &etcdpb.CollectionShardInfo{State: etcdpb.ShardState_ShardRetired}
+	names := []string{"s", "u", "old", "left", "right"}
+	infos := []*etcdpb.CollectionShardInfo{source, sibling, retired, left, right}
+	table, err := Compile(names, infos, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for ordinal, target := range []struct {
+		hash uint32
+		name string
+	}{
+		{0, "left"},
+		{2, "right"},
+	} {
+		dst := table.LocateByHash(target.hash)
+		if !dst.Preparing() || dst.LogicalVChannel != target.name || dst.PhysicalWriteVChannel != "s" || dst.SplitTargetOrdinal != uint32(ordinal) {
+			t.Fatalf("unexpected route %+v", dst)
+		}
+	}
+	if got := table.LocateByRawOffset(1<<35 + 1); got.Preparing() || got.PhysicalWriteVChannel != "u" {
+		t.Fatalf("sibling routed to %+v", got)
+	}
+	right.Residues[0] = 1
+	if _, err := Compile(names, infos, 4); err == nil {
+		t.Fatal("accepted overlap")
+	}
+	if got := table.LocateByHash(2).LogicalVChannel; got != "right" {
+		t.Fatal("input mutation changed routing")
+	}
+}
+
+func TestCompileRejectsIncompleteImages(t *testing.T) {
+	normal := &etcdpb.CollectionShardInfo{}
+	source := &etcdpb.CollectionShardInfo{State: etcdpb.ShardState_ShardPreparingSplit}
+	target := &etcdpb.CollectionShardInfo{State: etcdpb.ShardState_ShardPreparingTarget, Residues: []uint32{0}, PhysicalWriteVchannel: "s"}
+	cases := []struct {
+		channels []string
+		infos    []*etcdpb.CollectionShardInfo
+		modulus  uint32
+	}{
+		{},
+		{[]string{"s"}, nil, 1},
+		{[]string{"s"}, []*etcdpb.CollectionShardInfo{nil}, 1},
+		{[]string{"s", "s"}, nil, 0},
+		{[]string{"s", "u"}, []*etcdpb.CollectionShardInfo{normal}, 0},
+		{[]string{""}, nil, 0},
+		{[]string{"s"}, []*etcdpb.CollectionShardInfo{source}, 0},
+		{[]string{"s"}, []*etcdpb.CollectionShardInfo{normal}, MaxShardModulus + 1},
+		{[]string{"s"}, []*etcdpb.CollectionShardInfo{normal}, 1},
+		{[]string{"s"}, []*etcdpb.CollectionShardInfo{{Residues: []uint32{0}}}, 2},
+		{[]string{"s"}, []*etcdpb.CollectionShardInfo{{Residues: []uint32{1}}}, 1},
+		{[]string{"s"}, []*etcdpb.CollectionShardInfo{{State: 200}}, 1},
+		{[]string{"s"}, []*etcdpb.CollectionShardInfo{{State: etcdpb.ShardState_ShardFenced, Residues: []uint32{0}}}, 1},
+		{[]string{"s"}, []*etcdpb.CollectionShardInfo{{PhysicalWriteVchannel: "wrong"}}, 1},
+		{[]string{"s"}, []*etcdpb.CollectionShardInfo{source}, 1},
+		{[]string{"s", "t"}, []*etcdpb.CollectionShardInfo{source, target}, 1},
+		{[]string{"t"}, []*etcdpb.CollectionShardInfo{target}, 1},
+		{[]string{"s"}, []*etcdpb.CollectionShardInfo{target}, 1},
+	}
+	for i, c := range cases {
+		if _, err := Compile(c.channels, c.infos, c.modulus); err == nil {
+			t.Fatalf("accepted invalid routing image %d", i)
+		}
+	}
+}
+
+func TestPartialSplitTargets(t *testing.T) {
+	table, err := CompileSplitTargets(4, []uint32{1}, []uint32{3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for hash := uint32(0); hash < 16; hash++ {
+		ordinal, ok := table.LocateByHash(hash)
+		if ok != (hash%2 == 1) || ok && ordinal != (hash%4)/2 {
+			t.Fatalf("hash %d routed to %d (%t)", hash, ordinal, ok)
+		}
+	}
+	for _, tc := range []struct {
+		m    uint32
+		a, b []uint32
+	}{{0, nil, nil}, {4, nil, []uint32{1}}, {MaxShardModulus + 1, []uint32{1}, []uint32{2}}, {3, []uint32{0}, []uint32{0}}, {3, []uint32{0}, []uint32{3}}} {
+		if _, err := CompileSplitTargets(tc.m, tc.a, tc.b); err == nil {
+			t.Fatal("accepted invalid split plan")
+		}
+	}
+}
+
+func TestSplitExistingResiduesAndLimit(t *testing.T) {
+	table, err := Compile([]string{"s", "u"}, []*etcdpb.CollectionShardInfo{{Residues: []uint32{0, 2}}, {Residues: []uint32{1, 3}}}, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, assignments, err := table.SplitResidues("s", [2]string{"t1", "t2"})
+	if err != nil || m != 4 || assignments["t1"][0] != 0 || assignments["t2"][0] != 2 {
+		t.Fatal(m, assignments, err)
+	}
+	for _, children := range [][2]string{{"u", "t2"}, {"", "t2"}, {"a", "a"}} {
+		if _, _, err = table.SplitResidues("s", children); !errors.Is(err, merr.ErrServiceInternal) || merr.GetErrorType(err) != merr.SystemError {
+			t.Fatalf("invalid children %q: got %v", children, err)
+		}
+	}
+	if _, _, err = table.SplitResidues("missing", [2]string{"one", "two"}); !errors.Is(err, merr.ErrServiceInternal) || merr.GetErrorType(err) != merr.SystemError {
+		t.Fatalf("accepted missing source or wrong error class: %v", err)
+	}
+	names := make([]string, MaxShardModulus)
+	for i := range names {
+		names[i] = fmt.Sprint(i)
+	}
+	table, err = Compile(names, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = table.SplitResidues("1", [2]string{"one", "two"}); !errors.Is(err, merr.ErrServiceResourceInsufficient) || merr.GetErrorType(err) != merr.SystemError {
+		t.Fatalf("exceeded modulus cap or wrong error class: %v", err)
+	}
+}
+
+func TestSplitResiduesRejectsPreparingTable(t *testing.T) {
+	names := []string{"s", "u", "left", "right"}
+	infos := []*etcdpb.CollectionShardInfo{
+		{State: etcdpb.ShardState_ShardPreparingSplit},
+		{Residues: []uint32{1, 3}},
+		{State: etcdpb.ShardState_ShardPreparingTarget, PhysicalWriteVchannel: "s", Residues: []uint32{0}},
+		{State: etcdpb.ShardState_ShardPreparingTarget, PhysicalWriteVchannel: "s", Residues: []uint32{2}},
+	}
+	table, err := Compile(names, infos, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, source := range []string{"left", "right", "u", "s"} {
+		if _, _, err := table.SplitResidues(source, [2]string{"c0", "c1"}); !errors.Is(err, merr.ErrServiceInternal) || merr.GetErrorType(err) != merr.SystemError {
+			t.Fatalf("expected SplitResidues(%q) to reject preparing table with SystemError, got %v", source, err)
+		}
+	}
+}
+
+// Reference digests match Milvus native rescores/Murmur3.c (x86_32,
+// little-endian int64, seed 0, 0x7fffffff mask) and IEEE CRC-32 (zlib crc32)
+// over the first 100 UTF-8 bytes.
+func TestNativePKHashVectorsAndResidueRouting(t *testing.T) {
+	intVectors := []struct {
+		pk   int64
+		want uint32
+	}{
+		{0, 1669671676},
+		{1, 1392991556},
+		{-1, 1651860712},
+		{42, 1871679806},
+		{-123456789, 1466770636},
+		{math.MinInt64, 1366273829},
+		{math.MaxInt64, 40977599},
+	}
+	strVectors := []struct {
+		pk   string
+		want uint32
+	}{
+		{"", 0},
+		{"a", 3904355907},
+		{"雪", 4257491738},
+		{strings.Repeat("x", 100) + "A", 1577999759},
+		{strings.Repeat("x", 100) + "B", 1577999759},
+	}
+
+	var hashes []uint32
+	for _, tc := range intVectors {
+		got, err := typeutil.Hash32Int64(tc.pk)
+		if err != nil || got != tc.want {
+			t.Fatalf("int64 PK %d: got (%d, %v), want %d", tc.pk, got, err, tc.want)
+		}
+		hashes = append(hashes, got)
+	}
+	for _, tc := range strVectors {
+		got := typeutil.HashString2Uint32(tc.pk)
+		if got != tc.want {
+			t.Fatalf("string PK %q: got %d, want %d", tc.pk, got, tc.want)
+		}
+		hashes = append(hashes, got)
+	}
+
+	table, err := Compile([]string{"s", "u"}, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for step, split := range []struct {
+		source   string
+		children [2]string
+	}{
+		{"s", [2]string{"t1", "t2"}},
+		{"t1", [2]string{"t3", "t4"}},
+	} {
+		modulus, residues, err := table.SplitResidues(split.source, split.children)
+		if err != nil {
+			t.Fatalf("step %d: %v", step, err)
+		}
+		workerTargets, err := CompileSplitTargets(modulus, residues[split.children[0]], residues[split.children[1]])
+		if err != nil {
+			t.Fatalf("step %d worker targets: %v", step, err)
+		}
+		nextNames := make([]string, 0, len(residues))
+		nextInfos := make([]*etcdpb.CollectionShardInfo, 0, len(residues))
+		for ch, slots := range residues {
+			nextNames = append(nextNames, ch)
+			nextInfos = append(nextInfos, &etcdpb.CollectionShardInfo{Residues: slots})
+		}
+		nextTable, err := Compile(nextNames, nextInfos, modulus)
+		if err != nil {
+			t.Fatalf("step %d compile: %v", step, err)
+		}
+		for _, h := range hashes {
+			before := table.LocateByHash(h).LogicalVChannel
+			after := nextTable.LocateByHash(h).LogicalVChannel
+			ordinal, inSplit := workerTargets.LocateByHash(h)
+			if before == split.source {
+				if !inSplit || split.children[ordinal] != after {
+					t.Fatalf("step %d hash %d: table=%s worker=(%d,%v)", step, h, after, ordinal, inSplit)
+				}
+			} else if inSplit || after != before {
+				t.Fatalf("step %d sibling hash %d: before=%s after=%s inSplit=%v", step, h, before, after, inSplit)
+			}
+		}
+		table = nextTable
+	}
+}
