@@ -27,6 +27,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
 
@@ -881,6 +882,9 @@ func validateRecoveredViewMeta(
 			}
 		}
 		schemas := vchannel.GetCollectionInfo().GetSchemas()
+		if metautil.IsCompactSplitTombstone(vchannel) {
+			continue
+		}
 		if len(schemas) == 0 {
 			return merr.WrapErrDataIntegrityMsg("vchannel %s missing schemas in recovery meta", vchannelName)
 		}

@@ -33,22 +33,22 @@ func (p Progress) Ready() bool {
 // Get counts the full vchannel-by-replica product, including shards not yet in
 // the registry. vchannels must come from collection metadata, not resident views.
 func Get(store *loadmgr.LoadConfigStore, registry *coordview.ShardViewRegistry, collectionID int64, vchannels []string) Progress {
-	return getAtVersions(store, registry, collectionID, vchannels, nil, qviews.DataVersion{}, "")
+	return getAtVersions(store, registry, collectionID, vchannels, nil, qviews.DataVersion{}, "", nil)
 }
 
 // GetAtSchemaVersion additionally fences completion on the Up views' schema.
 // A different schema is never substituted for the requested generation.
 func GetAtSchemaVersion(store *loadmgr.LoadConfigStore, registry *coordview.ShardViewRegistry, collectionID int64, vchannels []string, schemaVersion int32) Progress {
-	return getAtVersions(store, registry, collectionID, vchannels, &schemaVersion, qviews.DataVersion{}, "")
+	return getAtVersions(store, registry, collectionID, vchannels, &schemaVersion, qviews.DataVersion{}, "", nil)
 }
 
 // GetAtVersions also requires each serving Up view to cover the published data.
 // A newer DataVersion satisfies a fence captured before subsequent mutations.
 func GetAtVersions(store *loadmgr.LoadConfigStore, registry *coordview.ShardViewRegistry, collectionID int64, vchannels []string, schemaVersion int32, dataVersion qviews.DataVersion) Progress {
-	return getAtVersions(store, registry, collectionID, vchannels, &schemaVersion, dataVersion, "")
+	return getAtVersions(store, registry, collectionID, vchannels, &schemaVersion, dataVersion, "", nil)
 }
 
-func getAtVersions(store *loadmgr.LoadConfigStore, registry *coordview.ShardViewRegistry, collectionID int64, vchannels []string, schemaVersion *int32, dataVersion qviews.DataVersion, resourceGroup string) Progress {
+func getAtVersions(store *loadmgr.LoadConfigStore, registry *coordview.ShardViewRegistry, collectionID int64, vchannels []string, schemaVersion *int32, dataVersion qviews.DataVersion, resourceGroup string, prewarm *bool) Progress {
 	cfg, version := store.GetConfigWithVersion(collectionID)
 	if cfg == nil {
 		return Progress{}
@@ -65,7 +65,7 @@ func getAtVersions(store *loadmgr.LoadConfigStore, registry *coordview.ShardView
 	stats := registry.SnapshotForShards(shards).StatsMap()
 	progress := Progress{Config: cfg, Total: int64(len(shards)), NoReplicaInScope: resourceGroup != "" && len(shards) == 0 && len(vchannels) > 0}
 	for _, shard := range shards {
-		if stat := stats[shard]; stat != nil && stat.UpVersion != nil && stat.UpLoadInfoVersion == version && (schemaVersion == nil || stat.UpSchemaVersion == *schemaVersion) && stat.UpVersion.DataVersion.GTE(dataVersion) {
+		if stat := stats[shard]; stat != nil && stat.UpVersion != nil && (prewarm == nil || stat.UpSplitPrewarm == *prewarm) && stat.UpLoadInfoVersion == version && (schemaVersion == nil || stat.UpSchemaVersion == *schemaVersion) && stat.UpVersion.DataVersion.GTE(dataVersion) {
 			progress.Loaded++
 			continue
 		}
@@ -89,11 +89,18 @@ func getAtVersions(store *loadmgr.LoadConfigStore, registry *coordview.ShardView
 // GetInResourceGroup uses the same version fence and expected shard set as Get,
 // restricted to the configured replicas in the requested group.
 func GetInResourceGroup(store *loadmgr.LoadConfigStore, registry *coordview.ShardViewRegistry, collectionID int64, vchannels []string, resourceGroup string) Progress {
-	return getAtVersions(store, registry, collectionID, vchannels, nil, qviews.DataVersion{}, resourceGroup)
+	return getAtVersions(store, registry, collectionID, vchannels, nil, qviews.DataVersion{}, resourceGroup, nil)
 }
 
 // GetAtVersionsInResourceGroup scopes refresh completion to the same replicas
 // as the resource-group loading progress.
 func GetAtVersionsInResourceGroup(store *loadmgr.LoadConfigStore, registry *coordview.ShardViewRegistry, collectionID int64, vchannels []string, schemaVersion int32, dataVersion qviews.DataVersion, resourceGroup string) Progress {
-	return getAtVersions(store, registry, collectionID, vchannels, &schemaVersion, dataVersion, resourceGroup)
+	return getAtVersions(store, registry, collectionID, vchannels, &schemaVersion, dataVersion, resourceGroup, nil)
+}
+
+// SplitReady checks the requested split stage at every desired replica.
+// An unloaded collection has no view preparation obligation.
+func SplitReady(store *loadmgr.LoadConfigStore, registry *coordview.ShardViewRegistry, collectionID int64, targets []string, version qviews.DataVersion, prewarm bool) bool {
+	p := getAtVersions(store, registry, collectionID, targets, nil, version, "", &prewarm)
+	return p.Config == nil || p.Ready()
 }

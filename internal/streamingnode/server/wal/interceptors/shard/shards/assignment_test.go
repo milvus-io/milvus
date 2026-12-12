@@ -46,7 +46,7 @@ func newAssignmentTestManager(t *testing.T, observers ...func(utils.SealSegmentS
 	var segments []*segmentAllocManager
 	for _, partition := range []int64{2, 3} {
 		segment := newTestSegmentAllocManager(channel, &message.CreateSegmentMessageHeader{CollectionId: 1, PartitionId: partition, SegmentId: partition, MaxRows: 100, MaxSegmentSize: 1000}, 100)
-		pm := &partitionManager{ctx: t.Context(), pchannel: channel, collectionID: 1, partitionID: partition, segments: map[int64]*segmentAllocManager{partition: segment}, metrics: metrics, onAllocating: make(chan struct{})}
+		pm := &partitionManager{ctx: t.Context(), pchannel: channel, collectionID: 1, partitionID: partition, segments: map[int64]*segmentAllocManager{partition: segment}, metrics: metrics, onAllocating: map[string]chan struct{}{"": make(chan struct{})}}
 		pm.SetLogger(mlog.With())
 		manager.partitionManagers[PartitionUniqueKey{CollectionID: 1, PartitionID: partition}] = pm
 		segments = append(segments, segment)
@@ -277,7 +277,7 @@ func TestAssignmentStartsAllMissingPartitionsBeforeRedo(t *testing.T) {
 	future.Set(mock_wal.NewMockWAL(t))
 	for _, pm := range manager.partitionManagers {
 		pm.segments = nil
-		pm.onAllocating = nil
+		pm.onAllocating = make(map[string]chan struct{})
 		pm.wal = future
 	}
 	requests := []*AssignSegmentRequest{assignmentRequest(2), assignmentRequest(3)}
@@ -304,8 +304,7 @@ func TestAssignmentStartsAllMissingPartitionsBeforeRedo(t *testing.T) {
 	accounting.UnPatch()
 	for _, segment := range segments {
 		pm := manager.partitionManagers[PartitionUniqueKey{CollectionID: 1, PartitionID: segment.GetSegmentID()}]
-		close(pm.onAllocating)
-		pm.onAllocating = nil
+		pm.cancelPendingAllocations()
 		pm.segments = map[int64]*segmentAllocManager{segment.GetSegmentID(): segment}
 	}
 	results, err := manager.AssignSegments(requests)

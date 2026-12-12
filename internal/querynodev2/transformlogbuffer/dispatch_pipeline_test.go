@@ -80,7 +80,7 @@ func TestDispatchPipelinePreservesDeletesAcrossBothHandoffs(t *testing.T) {
 			return applyOriginal(s, ctx, entry)
 		}).Build()
 		segment := &fakeSegment{id: 1, vchannel: "p_1v0"}
-		reg, err := buffer.RegisterSegment(ctx, segment)
+		reg, err := buffer.RegisterSegment(ctx, segment.VChannel(), segment)
 		require.NoError(t, err)
 		defer func() {
 			release.Do(func() { close(resume) })

@@ -47,6 +47,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
+	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -1585,10 +1586,10 @@ func TestSnapshotPartitionMappingTasksAndRecovery(t *testing.T) {
 	}
 	segments := make(map[int64]*meta.SegmentInfo)
 	allocateSegment := mockey.Mock(AllocImportSegment).To(func(_ context.Context, _ allocator.Allocator, _ *meta.Meta,
-		_, _, collection, partition int64, channel string, _ uint64, _ datapb.SegmentLevel, _ int64, _ int32,
+		_, _, collection, partition int64, channel routing.RouteTarget, _ uint64, _ datapb.SegmentLevel, _ int64, _ int32,
 	) (*meta.SegmentInfo, error) {
 		next++
-		segment := meta.NewSegmentInfo(&datapb.SegmentInfo{ID: next, CollectionID: collection, PartitionID: partition, InsertChannel: channel})
+		segment := meta.NewSegmentInfo(&datapb.SegmentInfo{ID: next, CollectionID: collection, PartitionID: partition, InsertChannel: channel.PhysicalWriteVChannel})
 		segments[next] = segment
 		return segment, nil
 	}).Build()

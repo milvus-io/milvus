@@ -22,6 +22,7 @@ type CollectionDataView struct {
 
 // ShardDataView is one vchannel's DataView within a collection.
 type ShardDataView struct {
+	SplitPrewarm                         bool
 	VChannel                             string
 	RequiredStreamingVersion             int64
 	GrowingTransformStartAfterTimetick   uint64

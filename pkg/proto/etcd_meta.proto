@@ -52,6 +52,19 @@ enum AliasState {
   AliasDropped = 3;
 }
 
+enum ShardState {
+  ShardNormal = 0;
+  ShardPreparingSplit = 1;
+  ShardPreparingTarget = 2;
+  ShardFenced = 3;
+  ShardRetired = 4;
+}
+
+message PublishedShardTopology {
+  uint64 read_shard_epoch = 1;
+  repeated string read_vchannels = 2;
+}
+
 message CollectionInfo {
   int64 ID = 1;
   schema.CollectionSchema schema = 2;
@@ -74,10 +87,28 @@ message CollectionInfo {
   int64 db_id = 15;
   uint64 UpdateTimestamp = 16;
   repeated CollectionShardInfo shard_infos = 17; // same length with virtual_channel_names, order one by one.
+  uint32 shard_modulus = 18;
+  uint32 next_vchannel_index = 19;
+  PublishedShardTopology published_shard_topology = 20;
 }
 
 message CollectionShardInfo {
   uint64 last_truncate_time_tick = 1; // the last truncate time tick of the shard, if the shard is not truncated, the value is 0.
+  ShardState state = 2;
+  repeated uint32 residues = 3;
+  string physical_write_vchannel = 4;
+  uint64 split_time_tick = 5;
+}
+
+// Only routing fields belong in the image. Other collection properties can change
+// while a split is running. The three shard arrays are parallel in channel order.
+message SplitRoutingImage {
+  uint32 shard_modulus = 1;
+  uint32 next_vchannel_index = 2;
+  repeated string virtual_channel_names = 3;
+  repeated string physical_channel_names = 4;
+  repeated CollectionShardInfo shard_infos = 5;
+  PublishedShardTopology published_shard_topology = 6;
 }
 
 message PartitionInfo {

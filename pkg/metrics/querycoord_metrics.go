@@ -197,6 +197,15 @@ var (
 			Name:      "last_heartbeat_timestamp",
 			Help:      "heartbeat timestamp of query node",
 		}, []string{nodeIDLabelName})
+
+	QueryCoordSplitReleaseDurationSeconds = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.QueryCoordRole,
+			Name:      "split_release_duration_seconds",
+			Help:      "Duration of ReleaseSplitShard waiting for source shard views to drain during Cleaning",
+			Buckets:   secondsBuckets,
+		}, []string{statusLabelName})
 )
 
 // InitQueryCoordLoadDemand seeds both demand sources for a resource group.
@@ -235,6 +244,7 @@ func RegisterQueryCoord(registry *prometheus.Registry) {
 	registry.MustRegister(QueryCoordResourceGroupReplicaTotal)
 	registry.MustRegister(QueryCoordReplicaRONodeTotal)
 	registry.MustRegister(QueryCoordLastHeartbeatTimeStamp)
+	registry.MustRegister(QueryCoordSplitReleaseDurationSeconds)
 }
 
 func CleanQueryCoordMetricsWithCollectionID(collectionID int64) {

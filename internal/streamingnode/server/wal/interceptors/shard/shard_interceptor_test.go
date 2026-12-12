@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -484,6 +485,7 @@ func TestShardInterceptorDeleteAppliesBeforeAppend(t *testing.T) {
 		MustBuildMutable().WithTimeTick(1)
 
 	shardManager.EXPECT().CheckIfCollectionExists(int64(1)).Return(nil)
+	shardManager.EXPECT().SplitState("vchannel").Return(nil)
 	shardManager.EXPECT().RecordDelete("vchannel", uint64(1), uint64(10), uint64(msg.EstimateSize())).Once()
 
 	msgID, err := i.DoAppend(context.Background(), msg, func(ctx context.Context, msg message.MutableMessage) (message.MessageID, error) {
@@ -888,6 +890,7 @@ func TestShardInterceptor(t *testing.T) {
 
 	shardManager.EXPECT().CheckIfCollectionExists(mock.Anything).Unset()
 	shardManager.EXPECT().CheckIfCollectionExists(mock.Anything).Return(nil)
+	shardManager.EXPECT().SplitState(vchannel).Return(nil)
 	shardManager.EXPECT().RecordDelete(vchannel, uint64(1), uint64(0), uint64(msg.EstimateSize())).Once()
 	msgID, err = i.DoAppend(ctx, msg, appender)
 	assert.NoError(t, err)
@@ -1147,4 +1150,141 @@ func TestShardDispatcherPassThrough(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestRecoveredSplitOwnerRoutesDML(t *testing.T) {
+	paramtable.Init()
+	resource.InitForTest(t)
+	const source, target = "p0_71v0", "p2_71v2"
+	split := &streamingpb.VChannelSplitState{
+		State: etcdpb.ShardState_ShardPreparingSplit, SplitTaskId: 75,
+		SourceVchannel: source, TargetVchannels: []string{"p1_71v1", target}, PrepareTimeTick: 10,
+	}
+	schema := &schemapb.CollectionSchema{
+		Name:   "split",
+		Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}},
+	}
+	manager := shards.RecoverShardManager(&shards.ShardManagerRecoverParam{
+		ChannelInfo: types.PChannelInfo{Name: "p0", Term: 2},
+		WAL:         syncutil.NewFuture[wal.WAL](),
+		InitialRecoverSnapshot: &recovery.RecoverySnapshot{
+			Checkpoint: &recovery.WALCheckpoint{TimeTick: 12},
+			WritePathRecovery: &moduleapi.WritePathRecoveryModuleSnapshot{
+				VChannels: map[string]moduleapi.VChannelWritePathRecoveryState{
+					source: {VChannel: source, CollectionID: 71, PartitionIDs: []int64{72}, Schema: schema, Split: split},
+				},
+				GrowingSegments: map[int64]moduleapi.SegmentWritePathRecoveryState{
+					73: {
+						VChannel: source, CollectionID: 71, PartitionID: 72, SegmentID: 73, SplitTargetVchannel: target,
+						Stat: &streamingpb.SegmentAssignmentStat{MaxBinarySize: 10000, CreateSegmentTimeTick: 11},
+					},
+				},
+			},
+		},
+	})
+	defer manager.Close()
+	interceptor := NewInterceptorBuilder().Build(&interceptors.InterceptorBuildParam{ShardManager: manager})
+	defer interceptor.Close()
+	ctx := t.Context()
+	id := rmq.NewRmqID(14)
+	replica := &message.ReplicateHeader{ClusterID: "primary", VChannel: "remote_71v0", MessageID: id, LastConfirmedMessageID: id, TimeTick: 13}
+	insert := func(ordinal *uint32, tag string) message.MutableMessage {
+		return message.NewInsertMessageBuilderV1().WithVChannel(source).
+			WithHeader(&message.InsertMessageHeader{
+				CollectionId: 71, SplitTargetOrdinal: ordinal, SplitTargetVchannel: tag,
+				Partitions: []*message.PartitionSegmentAssignment{{PartitionId: 72, Rows: 1, BinarySize: 20}},
+			}).
+			WithBody(&msgpb.InsertRequest{
+				CollectionID: 71, PartitionID: 72, NumRows: 1, Version: msgpb.InsertDataVersion_ColumnBased,
+				FieldsData: []*schemapb.FieldData{{
+					FieldId: 100, FieldName: "pk", Type: schemapb.DataType_Int64,
+					Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{101}}}}},
+				}},
+			}).MustBuildMutable().WithTimeTick(14)
+	}
+	del := func(ordinal *uint32, tag string) message.MutableMessage {
+		return message.NewDeleteMessageBuilderV1().WithVChannel(source).
+			WithHeader(&message.DeleteMessageHeader{CollectionId: 71, SplitTargetOrdinal: ordinal, SplitTargetVchannel: tag, Rows: 1}).
+			WithBody(&msgpb.DeleteRequest{CollectionID: 71, NumRows: 1, PrimaryKeys: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{101}}}}}).MustBuildMutable().WithTimeTick(15)
+	}
+	appendOK := func(context.Context, message.MutableMessage) (message.MessageID, error) { return id, nil }
+	ordinal := proto.Uint32(1)
+	in := insert(ordinal, "remote_71v2").WithReplicateHeader(replica)
+	_, err := interceptor.DoAppend(ctx, in, appendOK)
+	require.NoError(t, err)
+	insertHeader := message.MustAsMutableInsertMessageV1(in).Header()
+	require.Equal(t, target, insertHeader.SplitTargetVchannel)
+	require.EqualValues(t, 73, insertHeader.Partitions[0].GetSegmentAssignment().GetSegmentId())
+	deletion := del(ordinal, "remote_71v2").WithReplicateHeader(replica)
+	_, err = interceptor.DoAppend(ctx, deletion, appendOK)
+	require.NoError(t, err)
+	require.Equal(t, target, message.MustAsMutableDeleteMessageV1(deletion).Header().SplitTargetVchannel)
+
+	rejectAppend := func(context.Context, message.MutableMessage) (message.MessageID, error) {
+		t.Fatal("WAL append called for stale split route")
+		return nil, nil
+	}
+	// A proxy using the read topology from before Prepare cannot write to the
+	// untagged source. A replica may also redeliver tagged work after Abort.
+	for _, m := range []message.MutableMessage{insert(nil, ""), del(nil, "")} {
+		_, err := interceptor.DoAppend(ctx, m, rejectAppend)
+		require.True(t, status.AsStreamingError(err).IsRoutingStale())
+	}
+	abort := message.NewAbortSplitMessageBuilderV2().WithVChannel(source).
+		WithHeader(&message.AbortSplitMessageHeader{CollectionId: 71, SplitTaskId: 75, SourceVchannel: source, TargetVchannels: []string{"p1_71v1", target}}).
+		WithBody(&message.AbortSplitMessageBody{}).MustBuildMutable().WithTimeTick(16)
+	_, err = interceptor.DoAppend(ctx, abort, appendOK)
+	require.NoError(t, err)
+	for _, m := range []message.MutableMessage{insert(ordinal, "remote_71v2"), del(ordinal, "remote_71v2")} {
+		_, err := interceptor.DoAppend(ctx, m.WithReplicateHeader(replica), rejectAppend)
+		require.True(t, status.AsStreamingError(err).IsRoutingStale())
+	}
+
+	drop := message.NewDropCollectionMessageBuilderV1().WithVChannel(source).
+		WithHeader(&message.DropCollectionMessageHeader{CollectionId: 71}).WithBody(&message.DropCollectionRequest{}).
+		MustBuildMutable().WithTimeTick(17).WithLastConfirmed(id).WithReplicateHeader(replica)
+	_, err = interceptor.DoAppend(ctx, drop, appendOK)
+	require.NoError(t, err)
+	require.Nil(t, manager.SplitState(source))
+	prepare := message.NewPrepareSplitMessageBuilderV2().WithVChannel(source).
+		WithHeader(&message.PrepareSplitMessageHeader{CollectionId: 71, SplitTaskId: 75, SourceVchannel: source, TargetVchannels: split.TargetVchannels}).
+		WithBody(&message.PrepareSplitMessageBody{Schema: schema, PartitionIds: []int64{72}}).MustBuildMutable().WithTimeTick(18)
+	_, err = interceptor.DoAppend(ctx, prepare, rejectAppend)
+	require.True(t, status.AsStreamingError(err).IsUnrecoverable())
+}
+
+func TestRecoveredRetiredSourceAcceptsRetireRedelivery(t *testing.T) {
+	paramtable.Init()
+	resource.InitForTest(t)
+	const source = "p0_71v0"
+	retired := &streamingpb.VChannelSplitState{
+		State: etcdpb.ShardState_ShardRetired, SplitTaskId: 75, SourceVchannel: source,
+		TargetVchannels: []string{"p1_71v1", "p2_71v2"}, PrepareTimeTick: 10, FenceTimeTick: 15, ActivateTimeTick: 20,
+	}
+	recovered, err := vchannel.NewPChannelRecoveryManager(vchannel.PChannelManagerConfig{
+		PChannel: "p0", VChannelMetas: map[string]*streamingpb.VChannelMeta{
+			source: {
+				Vchannel: source, State: streamingpb.VChannelState_VCHANNEL_STATE_TOMBSTONED, CheckpointTimeTick: 25,
+				CollectionInfo: &streamingpb.CollectionInfoOfVChannel{CollectionId: 71}, Split: retired,
+			},
+		},
+	})
+	require.NoError(t, err)
+	defer recovered.Close()
+	manager := shards.RecoverShardManager(&shards.ShardManagerRecoverParam{
+		ChannelInfo: types.PChannelInfo{Name: "p0", Term: 2}, WAL: syncutil.NewFuture[wal.WAL](),
+		InitialRecoverSnapshot: &recovery.RecoverySnapshot{Checkpoint: &recovery.WALCheckpoint{TimeTick: 25}, WritePathRecovery: recovered.RecoverySnapshot()},
+	})
+	defer manager.Close()
+	interceptor := NewInterceptorBuilder().Build(&interceptors.InterceptorBuildParam{ShardManager: manager})
+	defer interceptor.Close()
+	retire := message.NewRetireSplitShardMessageBuilderV2().WithVChannel(source).
+		WithHeader(&message.RetireSplitShardMessageHeader{CollectionId: 71, SplitTaskId: 75, SourceVchannel: source}).
+		WithBody(&message.RetireSplitShardMessageBody{}).MustBuildMutable().WithTimeTick(26)
+	expectedID := rmq.NewRmqID(26)
+	id, err := interceptor.DoAppend(t.Context(), retire, func(context.Context, message.MutableMessage) (message.MessageID, error) { return expectedID, nil })
+	require.NoError(t, err)
+	require.Equal(t, expectedID, id)
+	require.ErrorIs(t, manager.CheckIfCollectionExists(71), shards.ErrCollectionNotFound)
+	require.True(t, proto.Equal(retired, manager.SplitState(source)))
 }

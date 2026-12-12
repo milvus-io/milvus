@@ -292,10 +292,14 @@ func GetCompactionMergeInfo(task *datapb.CompactionTask) *milvuspb.CompactionMer
 	if len(task.GetResultSegments()) > 0 {
 		target = task.GetResultSegments()[0]
 	}
-	// Restore is a Coordinator execution mode; workers and public APIs use the ordinary L0 type.
 	typ := task.GetType()
-	if typ == datapb.CompactionType_RestoreLevel0DeleteCompaction {
+	switch typ {
+	case datapb.CompactionType_RestoreLevel0DeleteCompaction:
 		typ = datapb.CompactionType_Level0DeleteCompaction
+	case datapb.CompactionType_HashSplitCompaction:
+		// The public protocol has no hash-split type. Keep the plan, state
+		// and all input/output IDs available to existing clients.
+		typ = datapb.CompactionType_UndefinedCompaction
 	}
 	return &milvuspb.CompactionMergeInfo{
 		Sources:       task.GetInputSegments(),

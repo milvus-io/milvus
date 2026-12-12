@@ -7,9 +7,20 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/util/schemautil"
+	streamingstatus "github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
+
+// IsSplitRefusalError reports whether StreamingNode rejected a shard-targeted
+// request because the addressed shard was fenced or retired by shard split.
+func IsSplitRefusalError(err error) bool {
+	if err == nil || merr.IsMilvusError(err) {
+		return false
+	}
+	st := streamingstatus.AsStreamingError(err)
+	return st.IsShardFenced() || st.IsRoutingStale()
+}
 
 // GetWriteSchema returns the cached current write schema, refreshing from SN on a miss. Unlike
 // the published read schema in CollectionInfo, this schema includes system fields.

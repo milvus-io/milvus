@@ -72,6 +72,7 @@ func (m *fakeQVSegmentManager) Remove(_ context.Context, segmentID int64, scope 
 }
 
 type fakeQVLoader struct {
+	sharedColumns segments.ReadState
 	// mu guards the recorded calls: the PK candidate load runs concurrently
 	// with the segment load.
 	mu           sync.Mutex
@@ -154,6 +155,13 @@ func (l *fakeQVLoader) LoadSegment(ctx context.Context, segment qvLoadedSegment,
 		return hook(ctx)
 	}
 	return err
+}
+
+func (l *fakeQVLoader) LoadReadState(_ qvLoadedSegment, columns segments.ReadState) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.sharedColumns = columns
+	return l.err
 }
 
 func (l *fakeQVLoader) LoadDeltaLogs(_ context.Context, segment qvLoadedSegment, info *querypb.SegmentLoadInfo) error {

@@ -19,7 +19,6 @@ package snapshot
 import (
 	"context"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -43,10 +42,12 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
+	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util"
@@ -1607,7 +1608,7 @@ func (sm *Manager) buildPartitionMapping(
 }
 
 // buildChannelMapping generates a mapping from snapshot channels to target collection channels.
-// It ensures that the channel count matches and returns a sorted mapping.
+// For split collections, it enforces shard modulus and residue-partition isomorphism.
 func (sm *Manager) buildChannelMapping(
 	ctx context.Context,
 	snapshotData *snapshotstorage.SnapshotData,
@@ -1626,27 +1627,99 @@ func (sm *Manager) buildChannelMapping(
 		return nil, err
 	}
 
-	// Validate count
-	if len(targetChannels) != len(snapshotChannels) {
-		return nil, merr.WrapErrDataIntegrityMsg(
-			"channel count mismatch between snapshot and target collection: snapshot=%d, target=%d",
-			len(snapshotChannels), len(targetChannels))
+	coll, err := sm.meta.GetCollectionOrNotFound(targetCollectionID)
+	if err != nil {
+		return nil, err
+	}
+	for i, info := range coll.ShardInfos {
+		state := info.GetState()
+		if state != etcdpb.ShardState_ShardNormal && state != etcdpb.ShardState_ShardRetired {
+			ch := ""
+			if i < len(coll.VChannelNames) {
+				ch = coll.VChannelNames[i]
+			}
+			return nil, merr.WrapErrDataIntegrityMsg("target collection %d shard %s is in transitional split state %s", targetCollectionID, ch, state.String())
+		}
 	}
 
-	// Build mapping (sorted)
-	sort.Strings(snapshotChannels)
-
-	targetChannelNames := make([]string, len(targetChannels))
+	targetNames := make([]string, len(targetChannels))
 	for i, ch := range targetChannels {
-		targetChannelNames[i] = ch.GetName()
+		targetNames[i] = ch.GetName()
 	}
-	sort.Strings(targetChannelNames)
-
-	mapping := make(map[string]string)
-	for i, targetChannel := range targetChannelNames {
-		mapping[snapshotChannels[i]] = targetChannel
+	if src := snapshotData.Collection.GetShardRouting(); src != nil {
+		return snapshotSplitChannelMapping(snapshotChannels, src, targetNames, coll)
 	}
+	if coll.ShardModulus != 0 {
+		return nil, merr.WrapErrDataIntegrityMsg("cannot restore unsplit snapshot into split target collection %d (shardModulus=%d)", targetCollectionID, coll.ShardModulus)
+	}
+	return snapshotChannelMapping(snapshotChannels, targetNames)
+}
 
+func snapshotSplitChannelMapping(
+	source []string,
+	src *datapb.SnapshotShardRouting,
+	target []string,
+	coll *meta.CollectionInfo,
+) (map[string]string, error) {
+	if len(source) != len(target) {
+		return nil, merr.WrapErrDataIntegrityMsg("channel count mismatch between snapshot and target collection: snapshot=%d, target=%d", len(source), len(target))
+	}
+	if src.GetShardModulus() == 0 || coll.ShardModulus != src.GetShardModulus() {
+		return nil, merr.WrapErrDataIntegrityMsg("shard modulus mismatch between snapshot and target collection: snapshot=%d, target=%d", src.GetShardModulus(), coll.ShardModulus)
+	}
+	if len(src.GetChannelResidues()) != len(source) || len(coll.ShardInfos) != len(coll.VChannelNames) {
+		return nil, merr.WrapErrDataIntegrityMsg("incomplete shard residue metadata between snapshot and target collection %d", coll.ID)
+	}
+	srcInfos := make([]*etcdpb.CollectionShardInfo, len(source))
+	for i, ch := range source {
+		srcInfos[i] = &etcdpb.CollectionShardInfo{Residues: src.GetChannelResidues()[ch].GetValues()}
+	}
+	if _, err := routing.Compile(source, srcInfos, src.GetShardModulus()); err != nil {
+		return nil, err
+	}
+	if _, err := routing.Compile(coll.VChannelNames, coll.ShardInfos, coll.ShardModulus); err != nil {
+		return nil, err
+	}
+	targetResidues := make(map[string][]uint32, len(target))
+	for i, ch := range coll.VChannelNames {
+		info := coll.ShardInfos[i]
+		if info.GetState() != etcdpb.ShardState_ShardNormal {
+			continue
+		}
+		residues := slices.Clone(info.GetResidues())
+		slices.Sort(residues)
+		targetResidues[ch] = residues
+	}
+	mapping := make(map[string]string, len(source))
+	for _, from := range source {
+		want := slices.Clone(src.GetChannelResidues()[from].GetValues())
+		slices.Sort(want)
+		matched := ""
+		for _, to := range target {
+			if got, ok := targetResidues[to]; ok && slices.Equal(want, got) {
+				matched = to
+				break
+			}
+		}
+		if matched == "" {
+			return nil, merr.WrapErrDataIntegrityMsg("snapshot channel %s residues %v have no isomorphic target shard in collection %d", from, want, coll.ID)
+		}
+		mapping[from] = matched
+	}
+	return mapping, nil
+}
+
+func snapshotChannelMapping(source, target []string) (map[string]string, error) {
+	if len(source) != len(target) {
+		return nil, merr.WrapErrDataIntegrityMsg("channel count mismatch between snapshot and target collection: snapshot=%d, target=%d", len(source), len(target))
+	}
+	from, to := slices.Clone(source), slices.Clone(target)
+	slices.Sort(from)
+	slices.Sort(to)
+	mapping := make(map[string]string, len(from))
+	for i, name := range from {
+		mapping[name] = to[i]
+	}
 	return mapping, nil
 }
 

@@ -95,6 +95,12 @@ var (
 		Buckets: secondsBuckets,
 	}, WALChannelLabelName)
 
+	StreamingServiceClientSplitAdoptionPendingDelaySeconds = newStreamingServiceClientHistogramVec(prometheus.HistogramOpts{
+		Name:    "split_adoption_pending_delay_seconds",
+		Help:    "Delay duration waiting for local shard split adoption before appending replicated ActivateSplit",
+		Buckets: secondsBuckets,
+	}, WALChannelLabelName)
+
 	// Streaming Service Client Consumer Metrics.
 	StreamingServiceClientResumingConsumerTotal = newStreamingServiceClientGaugeVec(prometheus.GaugeOpts{
 		Name: "resuming_consumer_total",
@@ -681,6 +687,7 @@ func RegisterStreamingServiceClient(registry *prometheus.Registry) {
 		registry.MustRegister(StreamingServiceClientSuccessProduceBytes)
 		registry.MustRegister(StreamingServiceClientSuccessProduceDurationSeconds)
 		registry.MustRegister(StreamingServiceClientProduceRateLimitDelaySeconds)
+		registry.MustRegister(StreamingServiceClientSplitAdoptionPendingDelaySeconds)
 		registry.MustRegister(StreamingServiceClientResumingConsumerTotal)
 		registry.MustRegister(StreamingServiceClientConsumerTotal)
 		registry.MustRegister(StreamingServiceClientConsumeBytes)

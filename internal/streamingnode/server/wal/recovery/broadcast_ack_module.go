@@ -22,20 +22,21 @@ import (
 const broadcastAckRetryInterval = 200 * time.Millisecond
 
 type broadcastAckModule struct {
-	runtime    moduleapi.Runtime
-	staging    atomic.Bool
-	admission  atomic.Pointer[replica.PersistenceAdmission]
-	ctx        context.Context
-	cancel     context.CancelFunc
-	retryDelay time.Duration
-	closeOnce  sync.Once
-	workerMu   sync.Mutex
-	closed     bool
-	workerWG   sync.WaitGroup
-	ackTaskMu  sync.Mutex
-	ackTasks   []*broadcastAckTask
-	wakeup     chan struct{}
-	ack        func(context.Context, message.ImmutableMessage) error
+	runtime      moduleapi.Runtime
+	staging      atomic.Bool
+	admission    atomic.Pointer[replica.PersistenceAdmission]
+	ctx          context.Context
+	cancel       context.CancelFunc
+	retryDelay   time.Duration
+	closeOnce    sync.Once
+	workerMu     sync.Mutex
+	closed       bool
+	workerWG     sync.WaitGroup
+	ackTaskMu    sync.Mutex
+	ackTasks     []*broadcastAckTask
+	wakeup       chan struct{}
+	prepareFence func(context.Context, message.ImmutableMessage) error
+	ack          func(context.Context, message.ImmutableMessage) error
 }
 
 func newBroadcastAckModule(runtime moduleapi.Runtime) *broadcastAckModule {
@@ -58,7 +59,8 @@ func newBroadcastAckModule(runtime moduleapi.Runtime) *broadcastAckModule {
 func (m *broadcastAckModule) Accept(
 	owner message.OwnedImmutableMessage,
 ) {
-	if owner.Message().BroadcastHeader() == nil {
+	msg := owner.Message()
+	if msg.BroadcastHeader() == nil && msg.MessageType() != message.MessageTypeFenceSplit {
 		owner.Release()
 		return
 	}
@@ -194,6 +196,7 @@ type broadcastAckTask struct {
 	poisoned     bool // Published by exclusive.Store after the last consumer releases.
 	inFlight     bool
 	completed    bool
+	prepared     bool
 }
 
 // execute owns no NodeScheduler slot. The same shard stays queued through retry,
@@ -208,8 +211,17 @@ func (t *broadcastAckTask) execute(ctx context.Context) {
 
 		// Historical business-channel CommitImport must finish its RPC before ACK.
 		msg := t.owner.Message()
+		if msg.MessageType() == message.MessageTypeFenceSplit && msg.VChannel() == message.MustAsImmutableFenceSplitMessageV2(msg).Header().SourceVchannel && !t.prepared {
+			if err := t.module.prepareFence(runCtx, msg); err != nil {
+				if canceled := runCtx.Err(); canceled != nil {
+					return false, canceled
+				}
+				return true, err
+			}
+			t.prepared = true
+		}
 		err := ackLegacyCommitImport(runCtx, msg)
-		if err == nil {
+		if err == nil && msg.BroadcastHeader() != nil {
 			err = t.module.ack(runCtx, msg)
 		}
 		if canceled := runCtx.Err(); canceled != nil {

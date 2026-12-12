@@ -2,6 +2,7 @@ package viewerror
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/redact"
@@ -32,9 +33,25 @@ func (e *ViewError) AsPBError() *viewpb.ViewError {
 	return (*viewpb.ViewError)(e)
 }
 
+// SplitReadFenceCause identifies a ViewInvalidated error returned by a split
+// source shard after ActivateSplit raises RetireReadFence while RootCoord
+// publishes the replacement target read topology.
+const SplitReadFenceCause = "replaced by split targets"
+
 // IsViewInvalidated returns true if the view version is no longer valid.
 func (e *ViewError) IsViewInvalidated() bool {
 	return e.Code == viewpb.ViewCode_VIEW_CODE_VIEW_INVALIDATED
+}
+
+// IsSplitReadFenced reports whether the error indicates a split source shard
+// whose replacement read topology is pending publication.
+func (e *ViewError) IsSplitReadFenced() bool {
+	return e != nil && e.IsViewInvalidated() && strings.Contains(e.Cause, SplitReadFenceCause)
+}
+
+// NewSplitReadFenced creates a ViewInvalidated error for a read-fenced split source shard.
+func NewSplitReadFenced(vchannel string) *ViewError {
+	return NewViewInvalidated("source shard %s was "+SplitReadFenceCause, vchannel)
 }
 
 // IsViewNotFound returns true if the view version was not found on the node.

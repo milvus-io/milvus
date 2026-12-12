@@ -35,6 +35,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
+	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	importv3pb "github.com/milvus-io/milvus/pkg/v3/proto/importv3pb"
@@ -162,7 +163,7 @@ func newV3StageTask(t *testing.T, job *datapb.ImportJob, isImport bool) (ImportT
 	require.NoError(t, err)
 	var task ImportTask
 	if isImport {
-		_, err = addImportSegment(context.Background(), mt, 99, job.JobID, 4, job.CollectionID, 1, "ch0", datapb.SegmentLevel_L1, storage.StorageV3, 0)
+		_, err = addImportSegment(context.Background(), mt, 99, job.JobID, 4, job.CollectionID, 1, routing.RouteTarget{LogicalVChannel: "ch0", PhysicalWriteVChannel: "ch0"}, datapb.SegmentLevel_L1, storage.StorageV3, 0)
 		require.NoError(t, err)
 		task = NewImportTaskV3(&datapb.ImportTaskV3{
 			JobId: job.JobID, TaskId: 4, CollectionId: job.CollectionID, PartitionId: 1, Vchannel: "ch0",

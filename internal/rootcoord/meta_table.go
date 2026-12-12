@@ -118,6 +118,7 @@ type IMetaTable interface {
 	DescribeAlias(ctx context.Context, dbName string, alias string, ts Timestamp) (string, error)
 	ListAliases(ctx context.Context, dbName string, collectionName string, ts Timestamp) ([]string, error)
 
+	ApplySplitRouting(ctx context.Context, collectionID int64, source string, image *pb.SplitRoutingImage, ts uint64) (*metacache.CollectionInfo, error)
 	AlterCollection(ctx context.Context, result message.BroadcastResultAlterCollectionMessageV2) error
 	// Deprecated: will be removed in the 3.0 after implementing ack sync up semantic.
 	// It will be used to forbid the compaction of current collection when truncate collection operation is in progress.
@@ -369,7 +370,7 @@ func (mt *MetaTable) reload() error {
 	vchannels := make([]string, 0, len(mt.collID2Meta)*2)
 	for _, coll := range mt.collID2Meta {
 		if coll.Available() || coll.State == pb.CollectionState_CollectionRestoring {
-			vchannels = append(vchannels, coll.VirtualChannelNames...)
+			vchannels = append(vchannels, coll.DDLChannels()...)
 		}
 	}
 	channel.RecoverPChannelStatsManager(vchannels)
@@ -1421,8 +1422,10 @@ func (mt *MetaTable) TruncateCollection(ctx context.Context, result message.Broa
 	newProperties := common.CloneKeyValuePairs(coll.Properties).ToMap()
 	delete(newProperties, common.CollectionOnTruncatingKey)
 	newColl.Properties = common.NewKeyValuePairs(newProperties)
-	for vchannel := range newColl.ShardInfos {
-		newColl.ShardInfos[vchannel].LastTruncateTimeTick = result.Results[vchannel].TimeTick
+	for vchannel, shardInfo := range newColl.ShardInfos {
+		if res, ok := result.Results[vchannel]; ok {
+			shardInfo.LastTruncateTimeTick = res.TimeTick
+		}
 	}
 	ctx1 := contextutil.WithTenantID(ctx, Params.CommonCfg.ClusterName.GetValue())
 	if err := mt.catalog.AlterCollection(ctx1, oldColl, newColl, metastore.MODIFY, newColl.UpdateTimestamp, false); err != nil {

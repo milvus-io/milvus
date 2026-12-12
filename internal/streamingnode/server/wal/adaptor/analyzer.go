@@ -10,6 +10,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/analyzer"
 	"github.com/milvus-io/milvus/internal/util/function"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -27,6 +28,9 @@ func (w *walAdaptorImpl) RunAnalyzer(ctx context.Context, req *streamingpb.Strea
 		return nil, status.NewUnrecoverableError("analyzer requires the primary WAL")
 	}
 	field := req.GetFieldAnalyzer()
+	if w.param.ShardManager.SplitState(field.GetVchannel()).GetState() == etcdpb.ShardState_ShardRetired {
+		return nil, status.NewShardFenced("shard %s is retired", field.GetVchannel())
+	}
 	key := shard.WALFunctionRunnerKey(field.GetVchannel())
 	if field.ReadSchemaVersion != nil {
 		snapshot, err := w.GetCollectionSchema(ctx, &streamingpb.StreamingNodeGetCollectionSchemaRequest{

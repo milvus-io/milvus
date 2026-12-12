@@ -606,11 +606,20 @@ var (
 			Help:      "total latency of snapshot export jobs in milliseconds",
 			Buckets:   longTaskBuckets,
 		}, []string{statusLabelName})
+
+	DataCoordShardSplitAdmissionDeferredTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.DataCoordRole,
+			Name:      "shard_split_admission_deferred_total",
+			Help:      "Total number of automatic shard split admissions deferred by reason",
+		}, []string{nodeIDLabelName, "reason"})
 )
 
 // RegisterDataCoord registers DataCoord metrics
 func RegisterDataCoord(registry *prometheus.Registry) {
 	registry.MustRegister(DataCoordQuotaCacheWork, DataCoordQuotaCachePending)
+	registry.MustRegister(DataCoordShardSplitAdmissionDeferredTotal)
 	registry.MustRegister(DataCoordNumDataNodes)
 	registry.MustRegister(DataCoordNumSegments)
 	registry.MustRegister(DataCoordNumCollections)

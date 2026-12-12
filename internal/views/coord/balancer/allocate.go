@@ -127,6 +127,7 @@ func (r *allocationResult) materialize(p *planningContext, shardID qviews.ShardI
 		MinimumHandoffDataVersion:   p.MinimumHandoffDataVersionForCollection(r.collectionID),
 		RequiredStreamingVersion:    r.shard.RequiredStreamingVersion,
 		SchemaVersion:               p.SchemaVersion(r.collectionID),
+		SplitPrewarm:                r.shard.SplitPrewarm,
 		TransformStartAfterTimetick: r.shard.TransformStartAfterTimetick(),
 		SegmentManifestVersions:     manifests, PartitionStatsVersions: stats,
 	}).SetAssignments(assignments).SetLoadInfoVersion(p.ConfigVersion(r.collectionID)).
@@ -180,6 +181,7 @@ func shardDataViewToProto(shard *ShardDataView) *viewpb.DataViewOfShard {
 	protoShard := &viewpb.DataViewOfShard{
 		Vchannel:                             shard.VChannel,
 		RequiredStreamingVersion:             shard.RequiredStreamingVersion,
+		SplitPrewarm:                         shard.SplitPrewarm,
 		GrowingTransformStartAfterTimetick:   shard.GrowingTransformStartAfterTimetick,
 		CompactedTransformStartAfterTimetick: shard.CompactedTransformStartAfterTimetick,
 		Partitions:                           make([]*viewpb.DataViewOfPartition, 0, len(shard.Partitions)),
