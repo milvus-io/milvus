@@ -87,9 +87,15 @@ func (c *Core) broadcastDropPartition(ctx context.Context, in *milvuspb.DropPart
 
 func (c *DDLCallback) dropPartitionV1AckCallback(ctx context.Context, result message.BroadcastResultDropPartitionMessageV1) error {
 	header := result.Message.Header()
+	if err := c.checkCollectionNotRestoring(ctx, header.CollectionId); err != nil {
+		return err
+	}
 	body := result.Message.MustBody()
 
-	if result.Message.BroadcastHeader().AckMode == message.BroadcastAckModeNone {
+	// NONE has no shard callback. A replica may also recover shard ACKs
+	// persisted before the restore registered its segments. Reconcile by
+	// partition ID, which is never reused even if the name is recreated.
+	if result.Message.BroadcastHeader().AckMode == message.BroadcastAckModeNone || result.Message.ReplicateHeader() != nil {
 		for vchannel := range result.Results {
 			if funcutil.IsControlChannel(vchannel) {
 				continue
@@ -151,6 +157,9 @@ func (c *DDLCallback) dropPartitionV1AckOnceCallback(ctx context.Context, result
 	msg := result.Message
 	if funcutil.IsControlChannel(msg.VChannel()) || msg.BroadcastHeader().AckMode == message.BroadcastAckModeNone {
 		return nil
+	}
+	if err := c.checkCollectionNotRestoring(ctx, msg.Header().CollectionId); err != nil {
+		return err
 	}
 	return c.mixCoord.NotifyDropPartition(ctx, msg.VChannel(), msg.Header().CollectionId, []int64{msg.Header().PartitionId})
 }

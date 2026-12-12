@@ -24,7 +24,6 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	qvresource "github.com/milvus-io/milvus/internal/views/coord/resource"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
-	pb "github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -69,12 +68,8 @@ func (c *DDLCallback) truncateCollectionV2AckCallback(ctx context.Context, resul
 	msg := result.Message
 	header := msg.Header()
 
-	coll, err := c.meta.GetCollectionByID(ctx, "", header.CollectionId, typeutil.MaxTimestamp, true)
-	if err != nil && !errors.Is(err, merr.ErrCollectionNotFound) {
+	if err := c.checkCollectionNotRestoring(ctx, header.CollectionId); err != nil {
 		return err
-	}
-	if err == nil && coll.State == pb.CollectionState_CollectionRestoring {
-		return merr.WrapErrServiceNotReadyMsg("collection %d is restoring", header.CollectionId)
 	}
 
 	flushTsList := make(map[string]uint64)

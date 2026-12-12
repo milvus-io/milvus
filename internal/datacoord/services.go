@@ -2047,6 +2047,27 @@ func (s *Server) createImportJobFromAck(ctx context.Context, result message.Broa
 	// of running ungated or returning an error (which would retry forever).
 	l0ImportDisabled := importutilv2.IsL0Import(options) && !Params.DataCoordCfg.EnableL0Import.GetAsBool()
 
+	importCollectionInfo, err := s.handler.GetCollection(ctx, body.GetCollectionID())
+	if errors.Is(err, merr.ErrCollectionNotFound) {
+		resp.Status = merr.Status(merr.WrapErrCollectionNotFound(body.GetCollectionID()))
+		return resp, nil
+	}
+	if err != nil {
+		resp.Status = merr.Status(merr.Wrap(err, "get collection failed"))
+		return resp, nil
+	}
+	// A replica can still be copying the target. Wait before listing files
+	// or allocating IDs, but keep terminal failures queryable on replay.
+	if importCollectionInfo.IsRestoring() {
+		if !l0ImportDisabled && sourceErr == nil {
+			resp.Status = merr.Status(merr.WrapErrServiceNotReadyMsg("collection %d is restoring", body.GetCollectionID()))
+			return resp, nil
+		}
+	} else if !importCollectionInfo.IsCreated() {
+		resp.Status = merr.Status(merr.WrapErrCollectionNotFound(body.GetCollectionID()))
+		return resp, nil
+	}
+
 	isBackup := importutilv2.IsBackup(options)
 	if isBackup && !importutilv2.IsSnapshotSource(options) && !l0ImportDisabled && sourceErr == nil {
 		files, err = bulkimport.ListBinlogImportRequestFiles(ctx, s.meta.ChunkManager, files, options)
@@ -2066,21 +2087,6 @@ func (s *Server) createImportJobFromAck(ctx context.Context, result message.Broa
 		importFile.Id = idStart + int64(i) + 1
 		return importFile
 	})
-	importCollectionInfo, err := s.handler.GetCollection(ctx, body.GetCollectionID())
-	if errors.Is(err, merr.ErrCollectionNotFound) {
-		resp.Status = merr.Status(merr.WrapErrCollectionNotFound(body.GetCollectionID()))
-		return resp, nil
-	}
-	if err != nil {
-		resp.Status = merr.Status(merr.Wrap(err, "get collection failed"))
-		return resp, nil
-	}
-	// A Dropping collection stays visible until RootCoord removes it; an
-	// import ack replayed for it must not start a job.
-	if !importCollectionInfo.IsCreated() {
-		resp.Status = merr.Status(merr.WrapErrCollectionNotFound(body.GetCollectionID()))
-		return resp, nil
-	}
 
 	jobID := body.GetJobID()
 	if jobID == 0 {

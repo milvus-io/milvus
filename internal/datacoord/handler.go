@@ -864,6 +864,7 @@ func (h *ServerHandler) GetDeltaLogFromCompactTo(ctx context.Context, segmentID 
 
 	return getChildrenDelta(segmentID)
 }
+
 // mergeSnapshotDeltaStats incrementally folds compactTo deltalogs into stats
 // without resetting previously accumulated manifest-owned delta counters.
 func mergeSnapshotDeltaStats(stats *datapb.Statistics, addedDeltalogs []*datapb.FieldBinlog) {

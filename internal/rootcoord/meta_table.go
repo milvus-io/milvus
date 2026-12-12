@@ -1617,6 +1617,9 @@ func (mt *MetaTable) DropPartition(ctx context.Context, collectionID UniqueID, p
 	if !ok {
 		return nil
 	}
+	if coll.State == pb.CollectionState_CollectionRestoring {
+		return merr.WrapErrServiceNotReadyMsg("collection %d is restoring", collectionID)
+	}
 	for idx, part := range coll.Partitions {
 		if part.PartitionID == partitionID {
 			if part.State == pb.PartitionState_PartitionDropping {

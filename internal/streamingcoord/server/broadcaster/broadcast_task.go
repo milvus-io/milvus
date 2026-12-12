@@ -469,11 +469,15 @@ func (b *broadcastTask) prepareAckOnce(ctx context.Context, callback registry.Re
 		done := make(chan struct{})
 		b.ackOnceInFlight[channel] = done
 		collectionID, anchor := b.header().DataViewCollectionID, b.anchor
+		replicated := b.task.State == streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_REPLICATED
 		b.mu.Unlock()
 		var metadata *anypb.Any
 		var err error
 		var pin dataViewPin
-		if collectionID > 0 && !funcutil.IsControlChannel(channel) {
+		if replicated {
+			err = b.schemaTasks.checkShardCreation(msg)
+		}
+		if err == nil && collectionID > 0 && !funcutil.IsControlChannel(channel) {
 			if anchor == nil {
 				err = merr.WrapErrServiceNotReadyMsg("DataView anchor is not attached")
 			} else {

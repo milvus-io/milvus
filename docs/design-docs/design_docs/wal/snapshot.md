@@ -99,6 +99,24 @@ This protocol assumes complete source-prefix replication and does not repair
 history already lost before Snapshot. TTL evaluation and independent physical
 expiry must obey the existing retention/replication contract.
 
+## Replica operations after Restore
+
+A fast business channel can reach DropPartition or Truncate before the
+creation callback has registered the collection. The channel's ordered ACKs
+already include its CreateCollection or Restore checkpoint. The broadcaster
+indexes those durable replica checkpoints by collection ID and channel, and
+rebuilds the index before accepting ACKs on recovery. A later shard ACK
+retries until the creation callback has durably completed. Control-only
+legacy Restores have no such checkpoint.
+
+The shard callback reads collection state **after** that check. Registration
+can leave the target in `CollectionRestoring` while the copy job runs.
+DropPartition and Truncate then retry before retiring shard data. Their final
+callbacks reconcile older persisted shard ACKs by partition ID or per-channel
+cut. DropCollection, DropIndex and normal Import also wait for publication
+before their first destructive action or job creation. A replay after an
+actual collection removal can still finish its idempotent cleanup.
+
 ## Validation
 
 Exercise a delayed pre-cut L1 with an early post-cut L1, Delete-only/empty
