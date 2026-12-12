@@ -63,16 +63,6 @@ var (
 	mutatePool     atomic.Pointer[conc.Pool[any]]
 	mutatePoolOnce sync.Once
 
-	// deletePool is the outer dispatch pool for DeleteBatch fan-out across
-	// segments. It MUST stay separate from mutatePool: each dispatched task
-	// calls segment.Delete which submits the CGO onto mutatePool and waits, so
-	// sharing one pool would risk a nested-submit deadlock.
-	deletePool     atomic.Pointer[conc.Pool[struct{}]]
-	deletePoolOnce sync.Once
-
-	bfPool      atomic.Pointer[conc.Pool[any]]
-	bfApplyOnce sync.Once
-
 	// intentionally leaked CGO tag names
 	cgoTagSQ      = C.CString("CGO_SQ")
 	cgoTagChain   = C.CString("CGO_CHAIN")
@@ -218,38 +208,6 @@ func initMutatePool() {
 	})
 }
 
-func initBFApplyPool() {
-	bfApplyOnce.Do(func() {
-		pt := paramtable.Get()
-		poolSize := hardware.GetCPUNum() * pt.QueryNodeCfg.BloomFilterApplyParallelFactor.GetAsInt()
-		pool := conc.NewPool[any](
-			poolSize,
-		)
-
-		bfPool.Store(pool)
-		pt.Watch(pt.QueryNodeCfg.BloomFilterApplyParallelFactor.Key, config.NewHandler("qn.bfapply.parallel", ResizeBFApplyPool))
-	})
-}
-
-func deletePoolSize() int {
-	size := hardware.GetCPUNum() * paramtable.Get().QueryNodeCfg.DeletePoolSizeFactor.GetAsInt()
-	if size < 1 {
-		size = hardware.GetCPUNum()
-	}
-	return size
-}
-
-func initDeletePool() {
-	deletePoolOnce.Do(func() {
-		pt := paramtable.Get()
-		size := deletePoolSize()
-		pool := conc.NewPool[struct{}](size)
-		deletePool.Store(pool)
-		pt.Watch(pt.QueryNodeCfg.DeletePoolSizeFactor.Key, config.NewHandler("qn.deletepool.sizefactor", ResizeDeletePool))
-		mlog.Info(context.TODO(), "init deletePool done", mlog.Int("size", size))
-	})
-}
-
 // GetSQPool returns the singleton pool instance for search/query operations.
 func GetSQPool() *conc.Pool[any] {
 	initSQPool()
@@ -265,16 +223,6 @@ func GetDynamicPool() *conc.Pool[any] {
 func GetLoadPool() *conc.Pool[any] {
 	initLoadPool()
 	return loadPool.Load()
-}
-
-func GetBFApplyPool() *conc.Pool[any] {
-	initBFApplyPool()
-	return bfPool.Load()
-}
-
-func GetDeletePool() *conc.Pool[struct{}] {
-	initDeletePool()
-	return deletePool.Load()
 }
 
 // GetMutatePool returns the singleton pool for online write cgo operations
@@ -302,14 +250,6 @@ func ResizeLoadPool(evt *config.Event) {
 	}
 }
 
-func ResizeBFApplyPool(evt *config.Event) {
-	if evt.HasUpdated {
-		pt := paramtable.Get()
-		newSize := hardware.GetCPUNum() * pt.QueryNodeCfg.BloomFilterApplyParallelFactor.GetAsInt()
-		resizePool(GetBFApplyPool(), newSize, "BFApplyPool")
-	}
-}
-
 func ResizeMutatePool(evt *config.Event) {
 	if evt.HasUpdated {
 		resizePool(GetMutatePool(), mutatePoolSize(), "MutatePool")
@@ -319,12 +259,6 @@ func ResizeMutatePool(evt *config.Event) {
 func ResizeDynamicPool(evt *config.Event) {
 	if evt.HasUpdated {
 		resizePool(GetDynamicPool(), dynamicPoolSize(), "DynamicPool")
-	}
-}
-
-func ResizeDeletePool(evt *config.Event) {
-	if evt.HasUpdated {
-		resizePool(GetDeletePool(), deletePoolSize(), "DeletePool")
 	}
 }
 
@@ -346,8 +280,6 @@ func CollectPoolStats() []metrics.PoolStats {
 		{"DynamicPool", GetDynamicPool()},
 		{"LoadPool", GetLoadPool()},
 		{"MutatePool", GetMutatePool()},
-		{"BFApplyPool", GetBFApplyPool()},
-		{"DeletePool", GetDeletePool()},
 	}
 
 	stats := make([]metrics.PoolStats, 0, len(refs))

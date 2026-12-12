@@ -6,7 +6,6 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 )
 
 // ReCalcRowCount re-calculates number of rows of `oldSeg` based on its bin log count, and correct its value in its
@@ -57,43 +56,4 @@ func CalcDelRowCountFromDeltaLog(seg *datapb.SegmentInfo) int64 {
 		}
 	}
 	return rowCt
-}
-
-// MergeRequestCost merges the costs of request; the cost may come from different worker in same channel
-// or different channel in same collection, for now we just choose the part with the highest response time
-func MergeRequestCost(requestCosts []*internalpb.CostAggregation) *internalpb.CostAggregation {
-	var result *internalpb.CostAggregation
-	for _, cost := range requestCosts {
-		if cost == nil {
-			continue
-		}
-		if result == nil || result.ResponseTime < cost.ResponseTime {
-			result = cost
-		}
-	}
-
-	return result
-}
-
-// AggregateWorkerCosts is the cost a delegator reports for its channel from
-// its workers' replies, each read with cost (the worker it came from and its
-// cost): MergeRequestCost of every worker's cost when allWorkers, else of
-// localNodeID's only, with TotalRelatedDataSize summed over every worker. It
-// never returns nil.
-func AggregateWorkerCosts[R any](replies []R, cost func(R) (int64, *internalpb.CostAggregation), localNodeID int64, allWorkers bool) *internalpb.CostAggregation {
-	costs := make([]*internalpb.CostAggregation, 0, len(replies))
-	var relatedDataSize int64
-	for _, r := range replies {
-		source, c := cost(r)
-		relatedDataSize += c.GetTotalRelatedDataSize()
-		if allWorkers || source == localNodeID {
-			costs = append(costs, c)
-		}
-	}
-	out := MergeRequestCost(costs)
-	if out == nil {
-		out = &internalpb.CostAggregation{}
-	}
-	out.TotalRelatedDataSize = relatedDataSize
-	return out
 }

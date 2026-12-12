@@ -122,10 +122,6 @@ func (s *viewQueryGrowingSegment) DropIndex(context.Context, int64) error {
 	return merr.WrapErrServiceInternalMsg("view query growing segment does not support DropIndex")
 }
 
-func (s *viewQueryGrowingSegment) Insert(context.Context, []int64, []typeutil.Timestamp, *segcorepb.InsertRecord) error {
-	return merr.WrapErrServiceInternalMsg("view query growing segment does not support Insert")
-}
-
 func (s *viewQueryGrowingSegment) Delete(context.Context, storage.PrimaryKeys, []typeutil.Timestamp) error {
 	return merr.WrapErrServiceInternalMsg("view query growing segment does not support Delete")
 }
@@ -140,23 +136,15 @@ func (s *viewQueryGrowingSegment) Load(context.Context) error { return nil }
 
 func (s *viewQueryGrowingSegment) Release(context.Context, ...releaseOption) {}
 
-func (s *viewQueryGrowingSegment) Reopen(context.Context, *querypb.SegmentLoadInfo) error {
-	return merr.WrapErrServiceInternalMsg("view query growing segment does not support Reopen")
-}
-
 func (s *viewQueryGrowingSegment) SetPKCandidate(pkoracle.Candidate) {}
 
 func (s *viewQueryGrowingSegment) PkCandidateExist() bool { return false }
-
-func (s *viewQueryGrowingSegment) UpdatePkCandidate([]storage.PrimaryKey) {}
 
 func (s *viewQueryGrowingSegment) Stats() *storage.PkStatistics { return nil }
 
 func (s *viewQueryGrowingSegment) Charge() {}
 
 func (s *viewQueryGrowingSegment) Refund() {}
-
-func (s *viewQueryGrowingSegment) MayPkExist(*storage.LocationsCache) bool { return true }
 
 func (s *viewQueryGrowingSegment) BatchPkExist(lc *storage.BatchLocationsCache) []bool {
 	if lc == nil {
@@ -172,10 +160,6 @@ func (s *viewQueryGrowingSegment) BatchPkExist(lc *storage.BatchLocationsCache) 
 func (s *viewQueryGrowingSegment) GetMinPk() *storage.PrimaryKey { return nil }
 
 func (s *viewQueryGrowingSegment) GetMaxPk() *storage.PrimaryKey { return nil }
-
-func (s *viewQueryGrowingSegment) UpdateBM25Stats(map[int64]*storage.BM25Stats) {}
-
-func (s *viewQueryGrowingSegment) GetBM25Stats() map[int64]*storage.BM25Stats { return nil }
 
 func (s *viewQueryGrowingSegment) Search(ctx context.Context, searchReq *segcore.SearchRequest) (*segcore.SearchResult, error) {
 	if s.csegment == nil {

@@ -35,9 +35,11 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
+type unsupportedScanSegment struct{ Segment }
+
 func TestQueryScanNativeSegmentInvalid(t *testing.T) {
 	for name, s := range map[string]Segment{
-		"nil": nil, "unsupported": &L0Segment{},
+		"nil": nil, "unsupported": &unsupportedScanSegment{},
 		"nil local": (*LocalSegment)(nil), "nil sealed": (*sealedReadState)(nil), "nil growing": (*viewQueryGrowingSegment)(nil),
 		"empty local": &LocalSegment{}, "empty sealed": &sealedReadState{}, "empty growing": &viewQueryGrowingSegment{},
 	} {

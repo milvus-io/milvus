@@ -11,7 +11,6 @@ import (
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
 	worknodehandler "github.com/milvus-io/milvus/internal/views/worknode/handler"
-	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -20,7 +19,6 @@ import (
 
 var (
 	_ snview.QueryViewHandlerProvider = (*walAdaptorImpl)(nil)
-	_ viewquery.TaskProvider          = (*walAdaptorImpl)(nil)
 	_ viewquery.SegmentHandleProvider = (*walAdaptorImpl)(nil)
 )
 
@@ -29,44 +27,6 @@ func (w *walAdaptorImpl) QueryViewHandler() worknodehandler.QueryViewHandler {
 		return w.replicaViews
 	}
 	return w.queryViewHandler
-}
-
-func (w *walAdaptorImpl) Statistics(ctx context.Context, req *viewpb.StatisticsOnViewRequest) (int64, error) {
-	h, err := w.queryViewTaskHandler(qviews.FromProtoShardID(req.GetShardId()))
-	if err != nil {
-		return 0, err
-	}
-	return h.Statistics(ctx, req)
-}
-
-func (w *walAdaptorImpl) AcquireSearchSegmentTasks(
-	ctx context.Context,
-	shardID qviews.ShardID,
-	version qviews.QueryViewVersion,
-	mvcc *viewpb.QueryPlanMVCC,
-	req *internalpb.SearchRequest,
-	selection *viewpb.SegmentSelection,
-) (viewquery.SearchSegmentTasks, error) {
-	h, err := w.queryViewTaskHandler(shardID)
-	if err != nil {
-		return nil, err
-	}
-	return h.AcquireSearchSegmentTasks(ctx, shardID, version, mvcc, req, selection)
-}
-
-func (w *walAdaptorImpl) AcquireQuerySegmentTasks(
-	ctx context.Context,
-	shardID qviews.ShardID,
-	version qviews.QueryViewVersion,
-	mvcc *viewpb.QueryPlanMVCC,
-	req *internalpb.RetrieveRequest,
-	selection *viewpb.SegmentSelection,
-) (viewquery.QuerySegmentTasks, error) {
-	h, err := w.queryViewTaskHandler(shardID)
-	if err != nil {
-		return nil, err
-	}
-	return h.AcquireQuerySegmentTasks(ctx, shardID, version, mvcc, req, selection)
 }
 
 func (w *walAdaptorImpl) queryViewTaskHandler(shardID qviews.ShardID) (*snview.SNQueryViewHandler, error) {
