@@ -61,6 +61,8 @@ using namespace milvus::cachinglayer;
 
 namespace {
 
+thread_local std::function<void()> before_raw_chunk_check_hook;
+
 int32_t
 GetVectorArrayLength(const proto::schema::VectorField& vec_field,
                      DataType element_type,
@@ -336,6 +338,28 @@ SegmentGrowingImpl::mask_with_delete(BitsetTypeView& bitset,
 }
 
 void
+SegmentGrowingImpl::SetBeforeRawChunkCheckHookForTest(
+    std::function<void()> hook) {
+    before_raw_chunk_check_hook = std::move(hook);
+}
+
+bool
+SegmentGrowingImpl::HasRawData(int64_t field_id) const {
+    const FieldId field(field_id);
+    if (!indexing_record_.is_in(field) || indexing_record_.HasRawData(field)) {
+        return true;
+    }
+
+    if (before_raw_chunk_check_hook) {
+        before_raw_chunk_check_hook();
+    }
+    // The worker publishes the index before reclaiming the raw chunks.
+    // An empty column can mean the handoff raced the first index check.
+    return insert_record_.get_data_base(field)->num_chunk() > 0 ||
+           indexing_record_.HasRawData(field);
+}
+
+void
 SegmentGrowingImpl::try_remove_chunks(FieldId fieldId) {
     //remove the chunk data to reduce memory consumption
     auto& field_meta = schema_->operator[](fieldId);
@@ -343,10 +367,11 @@ SegmentGrowingImpl::try_remove_chunks(FieldId fieldId) {
     if (IsVectorDataType(data_type)) {
         if (indexing_record_.HasRawData(fieldId)) {
             auto vec_data_base = insert_record_.get_data_base(fieldId);
-            if (vec_data_base && vec_data_base->num_chunk() > 0 &&
-                chunk_mutex_.try_lock()) {
-                vec_data_base->clear();
-                chunk_mutex_.unlock();
+            if (vec_data_base && vec_data_base->num_chunk() > 0) {
+                std::unique_lock<std::shared_mutex> guard(chunk_mutex_);
+                if (vec_data_base->num_chunk() > 0) {
+                    vec_data_base->clear();
+                }
             }
         }
     }
@@ -677,12 +702,25 @@ SegmentGrowingImpl::Insert(int64_t reserved_offset,
                 &insert_record_proto->fields_data(data_offset),
                 field_meta);
         }
-        if (!indexing_record_.HasRawData(field_id)) {
-            insert_record_.get_data_base(field_id)->set_data_raw(
-                reserved_offset,
-                num_rows,
-                &insert_record_proto->fields_data(data_offset),
-                field_meta);
+        // HasRawData transitions monotonically false -> true once the async
+        // build publishes, so already-owned vector fields can skip acquiring
+        // chunk_mutex_ entirely.
+        if (!(IsVectorDataType(field_meta.get_data_type()) &&
+              indexing_record_.HasRawData(field_id))) {
+            auto raw_write =
+                field_meta.is_vector()
+                    ? std::shared_lock<std::shared_mutex>(chunk_mutex_)
+                    : std::shared_lock<std::shared_mutex>{};
+            const bool index_owns_raw_data =
+                IsVectorDataType(field_meta.get_data_type()) &&
+                indexing_record_.HasRawData(field_id);
+            if (!index_owns_raw_data) {
+                insert_record_.get_data_base(field_id)->set_data_raw(
+                    reserved_offset,
+                    num_rows,
+                    &insert_record_proto->fields_data(data_offset),
+                    field_meta);
+            }
         }
 
         //insert vector data into index
@@ -904,12 +942,24 @@ SegmentGrowingImpl::load_field_data_common(
 
     auto field_meta = (*schema_)[field_id];
 
-    if (!indexing_record_.HasRawData(field_id)) {
-        if (insert_record_.is_valid_data_exist(field_id)) {
-            insert_record_.get_valid_data(field_id)->set_data_raw(field_data);
+    if (insert_record_.is_valid_data_exist(field_id)) {
+        insert_record_.get_valid_data(field_id)->set_data_raw(field_data);
+    }
+    // Keep the load path aligned with Insert: once a vector interim index owns
+    // raw data, append the loaded batch to the index without rebuilding raw
+    // chunks. Scalar indexes do not take over raw-data ownership.
+    if (!(IsVectorDataType(field_meta.get_data_type()) &&
+          indexing_record_.HasRawData(field_id))) {
+        auto raw_write = field_meta.is_vector()
+                             ? std::shared_lock<std::shared_mutex>(chunk_mutex_)
+                             : std::shared_lock<std::shared_mutex>{};
+        const bool index_owns_raw_data =
+            IsVectorDataType(field_meta.get_data_type()) &&
+            indexing_record_.HasRawData(field_id);
+        if (!index_owns_raw_data) {
+            insert_record_.get_data_base(field_id)->set_data_raw(
+                reserved_offset, field_data);
         }
-        insert_record_.get_data_base(field_id)->set_data_raw(reserved_offset,
-                                                             field_data);
     }
     if (segcore_config_.get_enable_interim_segment_index()) {
         auto offset = reserved_offset;
@@ -2256,6 +2306,11 @@ SegmentGrowingImpl::fill_empty_field(const FieldMeta& field_meta) {
     }
     insert_record_.get_data_base(field_id)->set_data_raw(
         0, total_row_num, data.get(), field_meta);
+    if (segcore_config_.get_enable_interim_segment_index() &&
+        field_meta.is_vector()) {
+        indexing_record_.AppendingIndex(
+            0, total_row_num, field_id, data.get(), insert_record_, field_meta);
+    }
 
     // Backfilled GEOMETRY rows must reach the cache too. Once ANY cache entry
     // exists for a field, the filter path takes the cache branch exclusively
