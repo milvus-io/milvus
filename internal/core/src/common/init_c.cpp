@@ -31,6 +31,7 @@
 #include "common/Common.h"
 #include "common/Tracer.h"
 #include "exec/expression/ExprCache.h"
+#include "exec/expression/GrowingJsonPathCache.h"
 #include "exec/expression/ExprCacheFlight.h"
 #include "log/Log.h"
 #include "monitor/Monitor.h"
@@ -136,6 +137,20 @@ SetLogLevel(const char* level) {
         milvus::SetLogLevel(level);
     }
     CGO_CATCH_AND_LOG("SetLogLevel")
+}
+
+void
+SetGrowingJsonPathCacheConfig(bool enabled,
+                              int64_t max_bytes,
+                              int64_t idle_seconds) {
+    try {
+        milvus::exec::GrowingJsonPathCache::Instance().Configure(
+            enabled && max_bytes > 0 && idle_seconds > 0,
+            max_bytes > 0 ? static_cast<size_t>(max_bytes) : 0,
+            std::chrono::seconds(idle_seconds > 0 ? idle_seconds : 300));
+    } catch (...) {
+        // Configure disables admission before doing fallible optional work.
+    }
 }
 
 void

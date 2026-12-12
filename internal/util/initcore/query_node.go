@@ -173,6 +173,11 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 	cEnableConfigParamTypeCheck := C.bool(paramtable.Get().CommonCfg.EnableConfigParamTypeCheck.GetAsBool())
 	C.SetDefaultConfigParamTypeCheck(cEnableConfigParamTypeCheck)
 
+	C.SetGrowingJsonPathCacheConfig(
+		C.bool(paramtable.Get().QueryNodeCfg.GrowingJsonPathCacheEnabled.GetAsBool()),
+		C.int64_t(paramtable.Get().QueryNodeCfg.GrowingJsonPathCacheMaxBytes.GetAsInt64()),
+		C.int64_t(paramtable.Get().QueryNodeCfg.GrowingJsonPathCacheIdleSeconds.GetAsInt64()))
+
 	if paramtable.Get().QueryNodeCfg.ExprResCacheEnabled.GetAsBool() {
 		// SetExprResCacheConfig enables the cache after successful setup.
 		UpdateExprResCacheConfig()
