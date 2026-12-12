@@ -25,6 +25,7 @@ type RuntimeConfig struct {
 	ReduceStreamChunkBytes int
 	EnableResultLimitCheck bool
 	PartitionNameRegexp    bool
+	MustUsePartitionKey    bool
 	UseLoonFFI             bool
 	TopKLimit              int64
 	LargeTopKLimit         int64

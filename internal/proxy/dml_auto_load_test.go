@@ -204,6 +204,41 @@ func TestDMLReadRetriesAfterRelease(t *testing.T) {
 	}
 }
 
+func TestExpressionDeleteReadinessRetry(t *testing.T) {
+	for _, cause := range []error{merr.ErrCollectionNotLoaded, merr.ErrQueryViewNotReady} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			env := newDMLAutoLoadEnv(t, "unloaded", false)
+			mockRetryReadiness(t, 2, func(attempt int) (*commonpb.Status, error) {
+				if attempt == 1 {
+					return merr.Status(cause), nil
+				}
+				env.client.server.loaded.Store(true)
+				env.client.publishReplica()
+				return merr.Success(), nil
+			})
+			out := env.delete(t, "id > 0")
+			require.NoError(t, merr.Error(out.GetStatus()))
+			require.EqualValues(t, 1, env.client.server.queries.Load())
+			require.Equal(t, 1, env.wal.calls)
+			require.Equal(t, []int64{1, 2, 3}, env.wal.deleted)
+		})
+	}
+	t.Run("cancel during readiness", func(t *testing.T) {
+		env := newDMLAutoLoadEnv(t, "unloaded", false)
+		ctx, cancel := context.WithCancelCause(env.node.ctx)
+		defer cancel(nil)
+		mockRetryReadiness(t, 1, func(int) (*commonpb.Status, error) {
+			cancel(merr.ErrRequestCanceled)
+			return merr.Status(merr.ErrCollectionNotLoaded), nil
+		})
+		out, err := env.node.Delete(ctx, &milvuspb.DeleteRequest{DbName: "db", CollectionName: "collection", Expr: "id > 0"})
+		require.NoError(t, err)
+		require.ErrorIs(t, merr.Error(out.GetStatus()), merr.ErrRequestCanceled)
+		require.Zero(t, env.client.server.plans.Load())
+		require.Zero(t, env.wal.calls)
+	})
+}
+
 // Writes that read nothing must not load the tenant.
 func TestDMLWithoutReadDoesNotLoad(t *testing.T) {
 	for _, tc := range []struct {

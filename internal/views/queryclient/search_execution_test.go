@@ -3,6 +3,7 @@ package queryclient
 import (
 	"context"
 	"math"
+	"slices"
 	"testing"
 
 	"github.com/bytedance/mockey"
@@ -17,6 +18,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/internal/views/queryclient/frontend"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -43,6 +45,9 @@ func TestStandaloneSearchRecallAfterFallback(t *testing.T) {
 	for _, sampled := range []bool{false, true} {
 		t.Run(map[bool]string{true: "sampled", false: "unsampled"}[sampled], func(t *testing.T) {
 			c, req := searchFixture(t)
+			md := c.deps.Metadata.(*staticQueryMeta)
+			req.CollectionName = "alias"
+			before := reduceSampleCount(t, c, metrics.SearchLabel)
 			original := proto.CloneOf(req)
 			calls := 0
 			patch := mockey.Mock((*legacyClient).Search).To(func(_ *legacyClient, ctx context.Context, q *LegacySearchRequest) (*LegacySearchResult, error) {
@@ -54,12 +59,17 @@ func TestStandaloneSearchRecallAfterFallback(t *testing.T) {
 					chunk = newTestSearchChunk(2, []int64{1}, []float32{0.9})
 					chunk.IsTopkReduce = true
 					chunk.IsRecallEvaluation = !sampled
+					// The fallback wins. Only its collection can supply the ground truth.
+					replacement := *md.meta
+					replacement.CollectionID++
+					md.meta = &replacement
 				case 2:
 					require.False(t, q.Req.GetIsTopkReduce())
 					require.False(t, q.Req.GetIsRecallEvaluation())
 					chunk.IsRecallEvaluation = sampled
 				case 3:
 					require.True(t, q.Req.GetIsRecallEvaluation())
+					require.EqualValues(t, 101, q.Req.GetCollectionID())
 					chunk.ResultData.Ids.GetIntId().Data = []int64{1, 3}
 				default:
 					t.Fatalf("unexpected scan %d", calls)
@@ -75,6 +85,7 @@ func TestStandaloneSearchRecallAfterFallback(t *testing.T) {
 			out, err := c.Search(t.Context(), &SearchRequest{Req: req, Options: RequestOptions{CollectReadUsage: true}})
 			require.NoError(t, err)
 			require.EqualValues(t, 1, out.Meta.FallbackSearchCount)
+			require.EqualValues(t, 101, out.Meta.CollectionID)
 			require.Equal(t, []int64{1, 2}, out.Results.GetResults().GetIds().GetIntId().Data)
 			require.True(t, proto.Equal(original, req))
 			if sampled {
@@ -86,6 +97,54 @@ func TestStandaloneSearchRecallAfterFallback(t *testing.T) {
 				require.Empty(t, out.Results.Results.Recalls)
 			}
 			require.EqualValues(t, 40*calls, out.Meta.Usage.Queried)
+			require.Equal(t, before+uint64(calls), reduceSampleCount(t, c, metrics.SearchLabel))
+		})
+	}
+}
+
+func TestRecallRejectsReboundAlias(t *testing.T) {
+	for _, phase := range []string{"before GT", "GT retry", "after fallback"} {
+		t.Run(phase, func(t *testing.T) {
+			c, req := searchFixture(t)
+			req.CollectionName = "alias"
+			original := proto.CloneOf(req)
+			md := c.deps.Metadata.(*staticQueryMeta)
+			replacement := *md.meta
+			replacement.CollectionID++
+			auto := &autoRead{}
+			c.deps.AutoLoad = auto
+			defer mockey.Mock((*legacyClient).HasAvailableReplicas).Return(false, nil).Build().UnPatch()
+			patchLoadCheck(t, func(context.Context, *querypb.GetQueryViewLoadInfoRequest) (*querypb.GetQueryViewLoadInfoResponse, error) {
+				return &querypb.GetQueryViewLoadInfoResponse{}, nil
+			})
+			var scanned []int64
+			defer mockey.Mock((*legacyClient).Search).To(func(_ *legacyClient, _ context.Context, q *LegacySearchRequest) (*LegacySearchResult, error) {
+				scanned = append(scanned, q.Req.GetCollectionID())
+				chunk := newTestSearchChunk(2, []int64{1}, []float32{1})
+				switch {
+				case phase == "after fallback" && q.Req.GetIsTopkReduce():
+					chunk.IsTopkReduce = true
+				case phase == "GT retry" && len(scanned) == 2:
+					md.meta = &replacement
+					return nil, merr.ErrQueryViewNotReady
+				default:
+					chunk.IsRecallEvaluation = true
+					if phase != "GT retry" {
+						md.meta = &replacement
+					}
+				}
+				return &LegacySearchResult{Results: []*internalpb.SearchResults{chunk}}, nil
+			}).Build().UnPatch()
+			out, err := c.Search(t.Context(), &SearchRequest{Req: req})
+			require.ErrorIs(t, err, merr.ErrCollectionNotFound)
+			require.Nil(t, out)
+			want := []int64{100}
+			if phase != "before GT" {
+				want = append(want, 100)
+			}
+			require.Equal(t, want, scanned)
+			require.Equal(t, len(want), auto.calls, "do not load the replacement collection")
+			require.True(t, proto.Equal(original, req))
 		})
 	}
 }
@@ -128,6 +187,7 @@ func TestStandaloneSearchBillsCompletedReadAfterRetainedRetry(t *testing.T) {
 
 func TestStandaloneHybridSearchFusion(t *testing.T) {
 	c, req := searchFixture(t)
+	before := reduceSampleCount(t, c, metrics.SearchLabel)
 	hybrid := &milvuspb.HybridSearchRequest{DbName: req.DbName, CollectionName: req.CollectionName, Requests: []*milvuspb.SearchRequest{req, proto.CloneOf(req)}, RankParams: []*commonpb.KeyValuePair{{Key: "limit", Value: "2"}, {Key: "strategy", Value: "rrf"}, {Key: "params", Value: `{"k":60}`}}}
 	hybrid.RankParams = append(hybrid.RankParams, &commonpb.KeyValuePair{Key: frontend.PipelineTraceKey, Value: "true"})
 	original := proto.CloneOf(hybrid)
@@ -152,6 +212,7 @@ func TestStandaloneHybridSearchFusion(t *testing.T) {
 	require.EqualValues(t, 2, response.Results.Results.Ids.GetIntId().Data[0])
 	require.Empty(t, response.Results.Results.Recalls)
 	require.True(t, proto.Equal(original, hybrid))
+	require.Equal(t, before+1, reduceSampleCount(t, c, metrics.SearchLabel))
 }
 
 func TestStandaloneSearchInputErrors(t *testing.T) {
@@ -162,6 +223,10 @@ func TestStandaloneSearchInputErrors(t *testing.T) {
 	require.ErrorIs(t, err, merr.ErrParameterMissing)
 	_, err = c.ExplainSearch(t.Context(), nil)
 	require.ErrorIs(t, err, merr.ErrParameterMissing)
+	missing := proto.CloneOf(req)
+	missing.PartitionNames = []string{"missing"}
+	_, err = c.Search(t.Context(), &SearchRequest{Req: missing})
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
 	for _, id := range [][]int64{{1, 1}, {1}} {
 		request := proto.CloneOf(req)
 		request.SearchInput = &milvuspb.SearchRequest_Ids{Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: id}}}}
@@ -216,6 +281,14 @@ func TestStandaloneSearchByPK(t *testing.T) {
 			}).Build()
 			defer ps.UnPatch()
 			original := proto.CloneOf(req)
+			cfg := c.cfg.RuntimeConfig()
+			cfg.MustUsePartitionKey = true
+			c.cfg.RuntimeConfig = func() RuntimeConfig { return cfg }
+			_, err = c.Search(t.Context(), &SearchRequest{Req: req})
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			require.Zero(t, reads)
+			require.Zero(t, scans)
+			cfg.MustUsePartitionKey = false
 			r, err := c.Search(t.Context(), &SearchRequest{Req: req, Options: RequestOptions{CollectReadUsage: true}})
 			require.NoError(t, err)
 			require.Equal(t, 1, reads)
@@ -239,11 +312,25 @@ func TestStandaloneSearchRetriesOnlyFailedBranch(t *testing.T) {
 		t.Run(map[bool]string{false: "fallback", true: "ground_truth"}[gt], func(t *testing.T) {
 			c, req := searchFixture(t)
 			patchLoadCheck(t, func(context.Context, *querypb.GetQueryViewLoadInfoRequest) (*querypb.GetQueryViewLoadInfoResponse, error) {
-				return &querypb.GetQueryViewLoadInfoResponse{}, nil
+				return &querypb.GetQueryViewLoadInfoResponse{PartitionIDs: []int64{77}}, nil
 			})
 			calls := 0
+			if gt {
+				req.CollectionName = "alias"
+				req.PartitionNames = []string{"part"}
+				defer mockey.Mock((*staticQueryMeta).GetPartitions).To(func(_ *staticQueryMeta, _ context.Context, _, name string) (map[string]int64, error) {
+					if calls > 0 && name == "alias" {
+						return map[string]int64{"part": 88}, nil
+					}
+					return map[string]int64{"part": 77}, nil
+				}).Build().UnPatch()
+			}
+			before := reduceSampleCount(t, c, metrics.SearchLabel)
 			patch := mockey.Mock((*legacyClient).Search).To(func(_ *legacyClient, ctx context.Context, q *LegacySearchRequest) (*LegacySearchResult, error) {
 				calls++
+				if gt && !slices.Equal(q.Req.GetPartitionIDs(), []int64{77}) {
+					return nil, merr.ErrPartitionNotFound
+				}
 				chunk := newTestSearchChunk(2, []int64{1}, []float32{0.9})
 				chunk.SearchReadUsage = &internalpb.QueryReadUsage{DataBytes: 5}
 				if calls == 1 {
@@ -264,6 +351,7 @@ func TestStandaloneSearchRetriesOnlyFailedBranch(t *testing.T) {
 			out, err := c.Search(t.Context(), &SearchRequest{Req: req, Options: RequestOptions{CollectReadUsage: true}})
 			require.NoError(t, err)
 			require.Equal(t, 3, calls)
+			require.Equal(t, before+2, reduceSampleCount(t, c, metrics.SearchLabel))
 			require.EqualValues(t, 10, out.Meta.Usage.Queried)
 			require.Equal(t, 1, c.deps.Metadata.(*staticQueryMeta).invalidate)
 			if gt {

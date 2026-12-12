@@ -92,7 +92,9 @@ func runPublicRead[T readResult](ctx context.Context, node *Proxy, op readOperat
 	defer span.End()
 	accesslog.SetColdSearch(ctx, false)
 	metrics.GetStats(ctx).SetNodeID(paramtable.GetNodeID()).SetInboundLabel(op.label).SetDatabaseName(op.info.DBName).SetCollectionName(op.info.CollectionName)
-	metrics.ProxyReceivedNQ.WithLabelValues(paramtable.GetStringNodeID(), op.label, op.info.DBName, op.info.CollectionName).Add(float64(op.info.NQ))
+	if op.info.NQ > 0 {
+		metrics.ProxyReceivedNQ.WithLabelValues(paramtable.GetStringNodeID(), op.label, op.info.DBName, op.info.CollectionName).Add(float64(op.info.NQ))
+	}
 	client, err := node.admitRead(ctx)
 	if err != nil {
 		return result, finishRequest(ctx, entry, merr.Status(err))
@@ -103,8 +105,13 @@ func runPublicRead[T readResult](ctx context.Context, node *Proxy, op readOperat
 	}
 	reporter := extension.RequestUsageReporter()
 	username, _ := GetCurUserFromContext(ctx)
-	options := queryclient.RequestOptions{QueryLabel: op.label, Username: username, MustUsePartitionKey: Params.ProxyCfg.MustUsePartitionKey.GetAsBool(), CollectReadUsage: reporter != nil}
+	options := queryclient.RequestOptions{QueryLabel: op.label, Username: username, CollectReadUsage: reporter != nil}
+	if op.label == metrics.QueryLabel {
+		options.MustUsePartitionKey = Params.ProxyCfg.MustUsePartitionKey.GetAsBool()
+	}
+	started := time.Now()
 	result, meta, err := run(ctx, client, options)
+	wait := time.Since(started)
 	if err == nil {
 		err = merr.CheckRPCCall(result, nil)
 	}
@@ -119,6 +126,7 @@ func runPublicRead[T readResult](ctx context.Context, node *Proxy, op readOperat
 	if !merr.Ok(status) {
 		return result, status
 	}
+	metrics.ProxyWaitForSearchResultLatency.WithLabelValues(paramtable.GetStringNodeID(), op.label).Observe(float64(wait.Milliseconds()))
 	node.observeRead(ctx, op, meta, time.Since(timing.started))
 	SetStorageCost(status, meta.StorageCost)
 	if reporter != nil {

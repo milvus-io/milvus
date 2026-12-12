@@ -431,6 +431,7 @@ func (dr *DeleteRunner) complexDelete(ctx context.Context) error {
 		BarrierMVCCOnRetry: dr.tsoAllocatorIns.AllocOne,
 		Options: queryclient.RequestOptions{
 			QueryLabel:       metrics.DeleteQueryLabel,
+			WrapReadRetry:    taskmodel.RunDMLReadRetry,
 			CollectReadUsage: dr.queryUsage != nil,
 			SkipFeatureCount: true,
 		},
