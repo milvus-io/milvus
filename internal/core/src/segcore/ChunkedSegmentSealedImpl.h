@@ -62,6 +62,8 @@
 #include "folly/FBVector.h"
 #include "google/protobuf/message.h"
 #include "index/Families.h"
+#include "index/contracts/query/IPkLookupReader.h"
+#include "index/contracts/query/IScalarPredicateReader.h"
 #include "index/contracts/query/IVectorReader.h"
 #include "segcore/json_stats/JsonKeyStats.h"
 #include "segcore/indexing/IndexInventory.h"
@@ -260,7 +262,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     }
 
     bool
-    Contain(const PkType& pk) const override;
+    Contain(const PkType& pk,
+            milvus::OpContext* op_ctx = nullptr) const override;
 
     void
     FillPrimaryKeys(const query::Plan* plan,
@@ -1111,9 +1114,15 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         }
     }
 
+    // Locate the LAST row of a PK in the sorted PK column — the only row the
+    // deduped find_first_n_element can have returned for that PK (design
+    // 20261119, review #4830548202). A query-iterator cursor always points at
+    // a returned row, so resumption must skip that same row's already-returned
+    // elements; pointing at the first duplicate row instead would re-emit the
+    // returned row's remaining elements.
     template <typename PK>
     std::optional<int64_t>
-    find_sorted_pk_doc_offset(
+    find_sorted_pk_last_doc_offset(
         const PK& pk, const std::shared_ptr<ChunkStorage>& pk_column) const {
         milvus::OpContext op_ctx;
         op_ctx.runtime_load_priority =
@@ -1124,7 +1133,14 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         if (!exact_match) {
             return std::nullopt;
         }
-        return pk_column->GetNumRowsUntilChunk(chunk_id) + in_chunk_offset;
+        auto [last_chunk_id, last_in_chunk_offset] =
+            this->find_last_pk_position<PK>(pk,
+                                            pk_column.get(),
+                                            all_chunk_pins,
+                                            chunk_id,
+                                            in_chunk_offset);
+        return pk_column->GetNumRowsUntilChunk(last_chunk_id) +
+               last_in_chunk_offset;
     }
 
     template <typename PK>
@@ -2425,6 +2441,70 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                      DataType data_type,
                      bool eager,
                      milvus::OpContext* op_ctx) const;
+
+    // PK lookup index (design 20261119): a scalar index registered on the PK
+    // field serves point/range lookups for physically-unsorted segments.
+    // DataSorted segments never register one (LoadScalarIndex skips the PK
+    // field), so the two access paths are exclusive at query time.
+    bool
+    HasPkIndex(
+        const std::shared_ptr<const RuntimeResourceState>& runtime) const;
+
+    // Opens a request reader for the PK lookup index; the caller must keep it
+    // alive while borrowing interfaces from it. Returns null when no scalar
+    // PK index is registered.
+    index::IIndexReaderBasePtr
+    CreatePkIndexReader(
+        milvus::OpContext* op_ctx,
+        const std::shared_ptr<const RuntimeResourceState>& runtime) const;
+
+    // STL_SORT scalar-index operators for PK lookups (design 20261119).
+    // Reader bitmaps live in the segment's row domain; OR only after a size
+    // match, otherwise the caller falls back to the lazy pk2offset path.
+    // The IPkLookupReader parameter enforces at compile time that only the
+    // DataCoord-declared PK lookup index reaches these paths.
+    template <typename PK>
+    bool
+    SearchPksViaIndex(const index::IPkLookupReader<PK>* reader,
+                      const std::vector<PK>& values,
+                      BitsetTypeView& bitset) const {
+        auto bitmap = reader->In(values.size(), values.data());
+        if (bitmap.size() != bitset.size()) {
+            return false;
+        }
+        bitset |= bitmap;
+        return true;
+    }
+
+    template <typename PK>
+    bool
+    SearchPkRangeViaIndex(const index::IPkLookupReader<PK>* reader,
+                          const PK& value,
+                          index::CompareOp op,
+                          BitsetTypeView& bitset) const {
+        auto bitmap = reader->Range(value, op);
+        if (bitmap.size() != bitset.size()) {
+            return false;
+        }
+        bitset |= bitmap;
+        return true;
+    }
+
+    template <typename PK>
+    bool
+    SearchPkBinaryRangeViaIndex(const index::IPkLookupReader<PK>* reader,
+                                const PK& lo,
+                                bool lo_inc,
+                                const PK& hi,
+                                bool hi_inc,
+                                BitsetTypeView& bitset) const {
+        auto bitmap = reader->Range(lo, lo_inc, hi, hi_inc);
+        if (bitmap.size() != bitset.size()) {
+            return false;
+        }
+        bitset |= bitmap;
+        return true;
+    }
 
  private:
     ChunkedSegmentSealedImpl(

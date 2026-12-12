@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "index/contracts/query/IPatternMatchReader.h"
+#include "index/contracts/query/IPkLookupReader.h"
 #include "index/scalar/sort/SortedIndexFormat.h"
 #include "index/scalar/sort/SortedIndexReader.h"
 #include "index/SingleCellIndexStorageTranslator.h"
@@ -596,6 +597,172 @@ TEST(SortedIndexReaderTest, PackedStringSectionOver4GiBReadsWrappedOffsets) {
         EXPECT_EQ(rows(nulls->IsNull()), (Rows{6}));
     }
     EXPECT_FALSE(std::filesystem::exists(path));
+}
+
+TEST(SortedIndexReaderTest, PkLookupContainIsPointMembership) {
+    const std::array<int64_t, 5> values{5, 1, 3, 3, 9};
+    const std::array<ScalarBuildBatch<int64_t>, 1> batches{
+        ScalarBuildBatch<int64_t>{values, {}}};
+    const auto& backend = ScalarReaderBackends().Get<int64_t>("SortedInt64");
+    auto reader = backend.Create(ScalarBuildInput<int64_t>{batches});
+    ASSERT_NE(reader, nullptr);
+
+    // The STL_SORT reader IS a PK lookup reader, and therefore also a scalar
+    // predicate reader (IPkLookupReader inherits IScalarPredicateReader).
+    const auto* pk =
+        dynamic_cast<const IPkLookupReader<int64_t>*>(reader.get());
+    ASSERT_NE(pk, nullptr);
+    ASSERT_NE(dynamic_cast<const IScalarPredicateReader<int64_t>*>(pk),
+              nullptr);
+
+    EXPECT_TRUE(pk->Contain(1));
+    EXPECT_TRUE(pk->Contain(3));
+    EXPECT_TRUE(pk->Contain(5));
+    EXPECT_TRUE(pk->Contain(9));
+    EXPECT_FALSE(pk->Contain(7));
+    EXPECT_FALSE(pk->Contain(0));
+}
+
+TEST(SortedIndexReaderTest, PkLookupContainVarchar) {
+    const std::array<std::string_view, 4> values{"banana",
+                                                 "apple",
+                                                 "cherry",
+                                                 "apple"};
+    const std::array<ScalarBuildBatch<std::string_view>, 1> batches{
+        ScalarBuildBatch<std::string_view>{values, {}}};
+    const auto& backend =
+        ScalarReaderBackends().Get<std::string_view>("SortedVarchar");
+    auto reader = backend.Create(ScalarBuildInput<std::string_view>{batches});
+    ASSERT_NE(reader, nullptr);
+
+    const auto* pk = dynamic_cast<const IPkLookupReader<std::string_view>*>(
+        reader.get());
+    ASSERT_NE(pk, nullptr);
+    EXPECT_TRUE(pk->Contain("apple"));
+    EXPECT_TRUE(pk->Contain("banana"));
+    EXPECT_TRUE(pk->Contain("cherry"));
+    EXPECT_FALSE(pk->Contain("mango"));
+}
+
+TEST(SortedIndexReaderTest, PkLookupFindFirstNIsPkOrdered) {
+    // Rows are built in input order 0..4; STL_SORT orders the data by value,
+    // so the PK-ordered row sequence is (1,row1),(3,row2),(3,row3),(5,row0),
+    // (9,row4). FindFirstN dedups by PK: one offset per value — the largest
+    // unfiltered row offset for that value (pk2offset's latest-per-key
+    // contract, review #4830548202). The deduped PK-ordered sequence is
+    // (1,row1),(3,row3),(5,row0),(9,row4).
+    const std::array<int64_t, 5> values{5, 1, 3, 3, 9};
+    const std::array<ScalarBuildBatch<int64_t>, 1> batches{
+        ScalarBuildBatch<int64_t>{values, {}}};
+    const auto& backend = ScalarReaderBackends().Get<int64_t>("SortedInt64");
+    auto reader = backend.Create(ScalarBuildInput<int64_t>{batches});
+    ASSERT_NE(reader, nullptr);
+    const auto* pk =
+        dynamic_cast<const IPkLookupReader<int64_t>*>(reader.get());
+    ASSERT_NE(pk, nullptr);
+
+    const TargetBitmap unfiltered(5, false);
+    const BitsetTypeView all = unfiltered.view();
+    const auto [all_offsets, all_more] = pk->FindFirstN(5, all);
+    EXPECT_FALSE(all_more);
+    EXPECT_EQ(all_offsets, (std::vector<int64_t>{1, 3, 0, 4}));
+
+    // limit <= 0 means "no limit" at the index layer (Unlimited/NoLimit map
+    // through segcore before reaching the reader).
+    const auto [unlimited, unlimited_more] = pk->FindFirstN(-1, all);
+    EXPECT_FALSE(unlimited_more);
+    EXPECT_EQ(unlimited, all_offsets);
+
+    // A limit below the passing group count reports more groups beyond it.
+    const auto [two, two_more] = pk->FindFirstN(2, all);
+    EXPECT_EQ(two, (std::vector<int64_t>{1, 3}));
+    EXPECT_TRUE(two_more);
+
+    // Filtering: bitset 1 = filtered out. Dropping row 0 (value 5) leaves the
+    // deduped PK-ordered sequence 1,3,9 (rows 1,3,4).
+    TargetBitmap filtered(5, false);
+    filtered.set(0);
+    const BitsetTypeView fview = filtered.view();
+    const auto [fh, fh_more] = pk->FindFirstN(3, fview);
+    EXPECT_EQ(fh, (std::vector<int64_t>{1, 3, 4}));
+    EXPECT_FALSE(fh_more);
+    const auto [frest, frest_more] = pk->FindFirstN(0, fview);
+    EXPECT_EQ(frest, (std::vector<int64_t>{1, 3, 4}));
+    EXPECT_FALSE(frest_more);
+}
+
+TEST(SortedIndexReaderTest, PkLookupFindFirstNDedupLatestPerPk) {
+    // Duplicate PKs at rows 0 and 1. STL_SORT orders by value only, so the
+    // group's internal order is unspecified; FindFirstN must scan the whole
+    // group and return its largest unfiltered offset (row 1 for value 7).
+    const std::array<int64_t, 4> values{7, 7, 3, 9};
+    const std::array<ScalarBuildBatch<int64_t>, 1> batches{
+        ScalarBuildBatch<int64_t>{values, {}}};
+    const auto& backend = ScalarReaderBackends().Get<int64_t>("SortedInt64");
+    auto reader = backend.Create(ScalarBuildInput<int64_t>{batches});
+    ASSERT_NE(reader, nullptr);
+    const auto* pk =
+        dynamic_cast<const IPkLookupReader<int64_t>*>(reader.get());
+    ASSERT_NE(pk, nullptr);
+
+    const TargetBitmap unfiltered(4, false);
+    const BitsetTypeView all = unfiltered.view();
+    const auto [all_offsets, all_more] = pk->FindFirstN(4, all);
+    EXPECT_FALSE(all_more);
+    EXPECT_EQ(all_offsets, (std::vector<int64_t>{2, 1, 3}));
+
+    // Filter one duplicate row (row 1, value 7): the surviving row 0 becomes
+    // the group's latest passing offset.
+    TargetBitmap filtered(4, false);
+    filtered.set(1);
+    const BitsetTypeView fview = filtered.view();
+    const auto [foffsets, fmore] = pk->FindFirstN(4, fview);
+    EXPECT_FALSE(fmore);
+    EXPECT_EQ(foffsets, (std::vector<int64_t>{2, 0, 3}));
+
+    // A limit inside the group still reports the group once and marks more.
+    const auto [one, one_more] = pk->FindFirstN(1, all);
+    EXPECT_EQ(one, (std::vector<int64_t>{2}));
+    EXPECT_TRUE(one_more);
+}
+
+TEST(SortedIndexReaderTest, PkLookupFindFirstNVarchar) {
+    // The string layout stores unique values in PK order; each posting holds
+    // that value's rows. PK order: apple (rows 1,3), banana (row 0), cherry
+    // (row 2). FindFirstN dedups by PK: one offset per value — the largest
+    // unfiltered posting offset (review #4830548202).
+    const std::array<std::string_view, 4> values{"banana",
+                                                 "apple",
+                                                 "cherry",
+                                                 "apple"};
+    const std::array<ScalarBuildBatch<std::string_view>, 1> batches{
+        ScalarBuildBatch<std::string_view>{values, {}}};
+    const auto& backend =
+        ScalarReaderBackends().Get<std::string_view>("SortedVarchar");
+    auto reader = backend.Create(ScalarBuildInput<std::string_view>{batches});
+    ASSERT_NE(reader, nullptr);
+    const auto* pk = dynamic_cast<const IPkLookupReader<std::string_view>*>(
+        reader.get());
+    ASSERT_NE(pk, nullptr);
+
+    const TargetBitmap unfiltered(4, false);
+    const BitsetTypeView all = unfiltered.view();
+    const auto [all_offsets, all_more] = pk->FindFirstN(4, all);
+    EXPECT_FALSE(all_more);
+    EXPECT_EQ(all_offsets, (std::vector<int64_t>{3, 0, 2}));
+
+    const auto [two, two_more] = pk->FindFirstN(2, all);
+    EXPECT_EQ(two, (std::vector<int64_t>{3, 0}));
+    EXPECT_TRUE(two_more);
+
+    // Filtering: dropping banana (row 0) leaves apple (rows 1,3) and cherry
+    // (row 2); apple's latest posting is row 3.
+    TargetBitmap filtered(4, false);
+    filtered.set(0);
+    const BitsetTypeView fview = filtered.view();
+    const auto [foffsets, fmore] = pk->FindFirstN(4, fview);
+    EXPECT_FALSE(fmore);
+    EXPECT_EQ(foffsets, (std::vector<int64_t>{3, 2}));
 }
 
 }  // namespace

@@ -629,6 +629,65 @@ SortedStorageView<T>::ClearEqual(TargetBitmap& result, const T& value) const {
 }
 
 template <typename T>
+bool
+SortedStorageView<T>::Contain(const T& value) const {
+    if (data_.size == 0) {
+        return false;
+    }
+    const auto* begin = data_.data;
+    const auto* end = begin + data_.size;
+    const auto range = std::equal_range(begin, end, IndexStructure<T>(value));
+    return range.first != range.second;
+}
+
+template <typename T>
+std::pair<std::vector<int64_t>, bool>
+SortedStorageView<T>::FindFirstN(int64_t limit,
+                                 const BitsetTypeView& bitset) const {
+    // Dedup contract (design 20261119, review #4830548202): one offset per PK
+    // value — the largest unfiltered row offset for that value, matching
+    // pk2offset's latest-per-key find_first_n. data_ is sorted by value only
+    // (IndexStructure::operator< compares a_ alone), so equal values are
+    // contiguous but their relative order is unspecified: the whole group must
+    // be scanned to find its largest passing offset.
+    auto size = bitset.size();
+    std::vector<int64_t> seg_offsets;
+    seg_offsets.reserve(limit > 0 && limit < static_cast<int64_t>(size)
+                             ? limit
+                             : static_cast<int64_t>(size));
+    int64_t hit_num = 0;
+    const auto* it = data_.data;
+    const auto* end = it + data_.size;
+    while (it != end) {
+        const auto value = it->a_;
+        int64_t group_latest = -1;
+        bool group_passing = false;
+        do {
+            auto seg_offset = static_cast<int64_t>(it->idx_);
+            ++it;
+            if (seg_offset < 0 || static_cast<size_t>(seg_offset) >= size) {
+                continue;
+            }
+            if (!bitset[seg_offset] && seg_offset > group_latest) {
+                group_latest = seg_offset;
+                group_passing = true;
+            }
+        } while (it != end && it->a_ == value);
+        if (!group_passing) {
+            continue;
+        }
+        if (limit <= 0 || hit_num < limit) {
+            seg_offsets.push_back(group_latest);
+            ++hit_num;
+        } else {
+            // A passing group exists beyond the already-filled limit.
+            return {std::move(seg_offsets), true};
+        }
+    }
+    return {std::move(seg_offsets), false};
+}
+
+template <typename T>
 TargetBitmap
 SortedStorageView<T>::Range(size_t count,
                             const TargetBitmap& validity,
@@ -1015,6 +1074,21 @@ SortedIndexReader<T>::Range(const T& lo,
 }
 
 template <typename T>
+bool
+SortedIndexReader<T>::Contain(const T& value) const {
+    const auto& storage = GetStorage();
+    return storage->values.Contain(value);
+}
+
+template <typename T>
+std::pair<std::vector<int64_t>, bool>
+SortedIndexReader<T>::FindFirstN(int64_t limit,
+                                 const BitsetTypeView& bitset) const {
+    const auto& storage = GetStorage();
+    return storage->values.FindFirstN(limit, bitset);
+}
+
+template <typename T>
 std::optional<owned_t<T>>
 SortedIndexReader<T>::Lookup(int64_t offset) const {
     const auto& storage = GetStorage();
@@ -1041,6 +1115,12 @@ SortedIndexReader<T>::Lookup(int64_t offset) const {
                   row);
     }
     return owned_t<T>(storage->values.ValueAt(static_cast<size_t>(index)));
+}
+
+template <typename T>
+bool
+SortedIndexReader<T>::HasValueLookup() const {
+    return GetStorage()->state.value_lookup;
 }
 
 template <typename T>
@@ -1145,6 +1225,56 @@ SortedStorageView<std::string_view>::ClearEqual(
     if (index < layout_->UniqueCount() && layout_->Value(index) == value) {
         ClearPosting(result, layout_->Posting(index));
     }
+}
+
+bool
+SortedStorageView<std::string_view>::Contain(
+    const std::string_view& value) const {
+    const auto index = LowerBound(*layout_, value);
+    return index < layout_->UniqueCount() &&
+           layout_->Value(index) == value && layout_->Posting(index).size > 0;
+}
+
+std::pair<std::vector<int64_t>, bool>
+SortedStorageView<std::string_view>::FindFirstN(
+    int64_t limit, const BitsetTypeView& bitset) const {
+    // Dedup contract (design 20261119, review #4830548202): one offset per
+    // unique value — the largest unfiltered posting offset, matching
+    // pk2offset's latest-per-key find_first_n. layout_ stores unique values in
+    // PK order; each posting holds that value's rows, so a value-ordered scan
+    // IS a PK-ordered row scan.
+    auto size = bitset.size();
+    std::vector<int64_t> seg_offsets;
+    seg_offsets.reserve(limit > 0 && limit < static_cast<int64_t>(size)
+                             ? limit
+                             : static_cast<int64_t>(size));
+    int64_t hit_num = 0;
+    for (size_t i = 0; i < layout_->UniqueCount(); ++i) {
+        const auto posting = layout_->Posting(i);
+        int64_t group_latest = -1;
+        bool group_passing = false;
+        for (size_t k = 0; k < posting.size; ++k) {
+            auto seg_offset = static_cast<int64_t>(posting.At(k));
+            if (seg_offset < 0 || static_cast<size_t>(seg_offset) >= size) {
+                continue;
+            }
+            if (!bitset[seg_offset] && seg_offset > group_latest) {
+                group_latest = seg_offset;
+                group_passing = true;
+            }
+        }
+        if (!group_passing) {
+            continue;
+        }
+        if (limit <= 0 || hit_num < limit) {
+            seg_offsets.push_back(group_latest);
+            ++hit_num;
+        } else {
+            // A passing group exists beyond the already-filled limit.
+            return {std::move(seg_offsets), true};
+        }
+    }
+    return {std::move(seg_offsets), false};
 }
 
 TargetBitmap

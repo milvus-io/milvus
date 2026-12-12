@@ -86,6 +86,24 @@ struct IndexKeyHash {
     operator()(const IndexKey& key) const;
 };
 
+// Index category available without initializing a lazy entry.
+enum class IndexKind : uint8_t {
+    Scalar,
+    Vector,
+    Text,
+    Ngram,
+};
+
+// PK lookup index type carried by DataCoord-set pk_indexed segments (design
+// 20261119). The implementation is fixed to STL_SORT (fixed-type decision
+// 2026-12-08: the OTHER placeholder is removed). UNKNOWN (0) is reserved: user
+// scalar indexes on the PK field never carry it, so HasPkIndex stays false for
+// them.
+enum class PkIndexType : uint8_t {
+    UNKNOWN = 0,
+    STL_SORT = 1,
+};
+
 // Resolved metadata for one index, used to select and validate its reader.
 struct IndexCapabilityEntry {
     IndexKey key;
@@ -110,14 +128,10 @@ struct IndexCapabilityEntry {
     // Metadata-derived caps must equal the opened reader's Caps(); the inventory
     // checks that invariant after pinning.
     index::ReaderCaps caps;
-};
 
-// Index category available without initializing a lazy entry.
-enum class IndexKind : uint8_t {
-    Scalar,
-    Vector,
-    Text,
-    Ngram,
+    // PK lookup index type (design 20261119). Copied through for eager entries
+    // so RegistrationFromCapability preserves the DataCoord-declared fact.
+    PkIndexType pk_index_type{PkIndexType::UNKNOWN};
 };
 
 struct IndexRegistration {
@@ -125,6 +139,9 @@ struct IndexRegistration {
     IndexKind kind{IndexKind::Scalar};
     std::string json_path;
     JsonCastType json_cast_type{JsonCastType::UNKNOWN};
+    // Meaningful only when the registration is the DataCoord-declared PK lookup
+    // index; otherwise UNKNOWN.
+    PkIndexType pk_index_type{PkIndexType::UNKNOWN};
 };
 
 // Copies registration metadata and classifies the resolved family.

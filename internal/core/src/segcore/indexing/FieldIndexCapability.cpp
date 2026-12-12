@@ -155,8 +155,11 @@ RegistrationFromCapability(const IndexCapabilityEntry& entry) {
     } else if (entry.family == index::families::kNgram) {
         kind = IndexKind::Ngram;
     }
-    return IndexRegistration{
-        entry.key, kind, entry.json_path, entry.json_cast_type};
+    return IndexRegistration{entry.key,
+                             kind,
+                             entry.json_path,
+                             entry.json_cast_type,
+                             entry.pk_index_type};
 }
 
 }  // namespace milvus::segcore
