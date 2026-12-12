@@ -19,7 +19,9 @@ package syncmgr
 import (
 	"context"
 	"strconv"
+	"strings"
 
+	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/samber/lo"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -105,23 +107,36 @@ func (s *storageV1Serializer) serializeBM25Stats(pack *SyncPack) (map[int64]*sto
 }
 
 func (s *storageV1Serializer) serializeStatslog(pack *SyncPack) (*storage.PrimaryKeyStats, *storage.Blob, error) {
-	if len(pack.insertData) == 0 {
+	if !pack.hasInserts() {
 		return nil, nil, nil
 	}
-	var rowNum int64
-	var pkFieldData []storage.FieldData
+	id := s.pkField.GetFieldID()
+	var rows int64
 	for _, chunk := range pack.insertData {
-		chunkPKData := chunk.Data[s.pkField.GetFieldID()]
-		pkFieldData = append(pkFieldData, chunkPKData)
-		rowNum += int64(chunkPKData.RowNum())
+		rows += int64(chunk.Data[id].RowNum())
 	}
-
-	stats, err := storage.NewPrimaryKeyStats(s.pkField.GetFieldID(), int64(s.pkField.GetDataType()), rowNum)
+	if pack.insertRecord != nil {
+		rows = int64(pack.insertRecord.Len())
+	}
+	stats, err := storage.NewPrimaryKeyStats(id, int64(s.pkField.GetDataType()), rows)
 	if err != nil {
 		return nil, nil, err
 	}
-	for _, chunkPkData := range pkFieldData {
-		stats.UpdateByMsgs(chunkPkData)
+	if pack.insertRecord != nil {
+		switch col := pack.insertRecord.Column(id).(type) {
+		case *array.Int64:
+			stats.UpdateByMsgs(&storage.Int64FieldData{Data: col.Int64Values()})
+		case *array.String:
+			for i := 0; i < col.Len(); i++ {
+				stats.Update(storage.NewVarCharPrimaryKey(strings.Clone(col.Value(i))))
+			}
+		default:
+			return nil, nil, merr.WrapErrDataIntegrityMsg("unexpected primary key column %T", col)
+		}
+	} else {
+		for _, chunk := range pack.insertData {
+			stats.UpdateByMsgs(chunk.Data[id])
+		}
 	}
 
 	blob, err := s.inCodec.SerializePkStats(stats, pack.batchRows)

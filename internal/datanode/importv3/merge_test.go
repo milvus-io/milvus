@@ -49,10 +49,13 @@ func (r *testReader) Close() error {
 }
 
 type testWriter struct {
-	values []int64
+	values  []int64
+	batches int
+	onClose func()
 }
 
 func (w *testWriter) Write(record storage.Record) error {
+	w.batches++
 	column := record.Column(100).(*array.Int64)
 	for i := 0; i < column.Len(); i++ {
 		w.values = append(w.values, column.Value(i))
@@ -61,7 +64,13 @@ func (w *testWriter) Write(record storage.Record) error {
 }
 
 func (w *testWriter) GetWrittenUncompressed() uint64 { return uint64(len(w.values) * 8) }
-func (*testWriter) Close() error                     { return nil }
+
+func (w *testWriter) Close() error {
+	if w.onClose != nil {
+		w.onClose()
+	}
+	return nil
+}
 
 func testSchema() *schemapb.CollectionSchema {
 	return &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{
@@ -115,6 +124,23 @@ func TestMergeExecutorDoesNotCreateWriterForZeroRows(t *testing.T) {
 	require.False(t, created)
 }
 
+func TestMergeExecutorClosesInputsBeforeWriter(t *testing.T) {
+	reader := &testReader{records: []storage.Record{testRecord(1, 2)}}
+	input := Source{ID: "a", Rows: 2, Open: func(context.Context) (storage.RecordReader, error) {
+		return reader, nil
+	}}
+	executor := &MergeExecutor{FanIn: 2, BatchSize: 1024, Schema: testSchema(), SortFields: []int64{100}}
+	closed := false
+	_, err := executor.Execute(t.Context(), []Source{input}, func(context.Context) (storage.RecordWriter, error) {
+		return &testWriter{onClose: func() {
+			require.True(t, reader.closed)
+			closed = true
+		}}, nil
+	})
+	require.NoError(t, err)
+	require.True(t, closed)
+}
+
 // TestMergeExecutorHierarchicalFanInBoundaries exercises the hierarchical
 // merge round counts from the design doc (§24.4): inputs 16/17/255/256/257
 // with fan-in 16. Each round must preserve the total row count and keep the
@@ -156,4 +182,21 @@ func TestMergeExecutorHierarchicalFanInBoundaries(t *testing.T) {
 			require.Equal(t, expected, finalWriter.values)
 		})
 	}
+}
+
+func TestMergeIntermediateUsesWriteBudget(t *testing.T) {
+	intermediate := &testWriter{}
+	executor := &MergeExecutor{
+		FanIn: 2, BatchSize: 1024,
+		Schema: testSchema(), SortFields: []int64{100},
+		Intermediate: func(context.Context, int, int) (storage.RecordWriter, func(int64) (Source, error), error) {
+			return intermediate, func(int64) (Source, error) {
+				return sourceFromValues("merged", intermediate.values...), nil
+			}, nil
+		},
+	}
+	_, err := executor.mergeIntermediate(t.Context(), 0, 0, []Source{sourceFromValues("a", 1, 3), sourceFromValues("b", 2, 4)})
+	require.NoError(t, err)
+	require.Equal(t, []int64{1, 2, 3, 4}, intermediate.values)
+	require.Equal(t, 1, intermediate.batches)
 }

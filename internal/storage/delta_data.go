@@ -24,7 +24,7 @@ import (
 
 	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/apache/arrow/go/v17/arrow/array"
-	"github.com/apache/arrow/go/v17/arrow/memory"
+	"github.com/apache/arrow/go/v17/arrow/memory/mallocator"
 	"github.com/samber/lo"
 	"github.com/tidwall/gjson"
 
@@ -158,6 +158,11 @@ func NewDeleteLog(pk PrimaryKey, ts Timestamp) *DeleteLog {
 // Parse tries to parse string format delete log
 // it try json first then use "," split int,ts format
 func (dl *DeleteLog) Parse(val string) error {
+	return dl.parse(val, nil)
+}
+
+// A batch decoder supplies stable slots for integer keys.
+func (dl *DeleteLog) parse(val string, key *Int64PrimaryKey) error {
 	// Try JSON parse first (single parse, no double validation)
 	result := gjson.Parse(val)
 	if result.Type == gjson.JSON {
@@ -174,7 +179,7 @@ func (dl *DeleteLog) Parse(val string) error {
 			if pkRes.Type != gjson.Number {
 				return merr.WrapErrDataIntegrityMsg("invalid delete log: pkType is Int64 but pk is not a number in %s", val)
 			}
-			dl.Pk = &Int64PrimaryKey{Value: pkRes.Int()}
+			dl.setInt64Key(key, pkRes.Int())
 		case int64(schemapb.DataType_VarChar):
 			if pkRes.Type != gjson.String {
 				return merr.WrapErrDataIntegrityMsg("invalid delete log: pkType is VarChar but pk is not a string in %s", val)
@@ -196,15 +201,21 @@ func (dl *DeleteLog) Parse(val string) error {
 	if err != nil {
 		return err
 	}
-	dl.Pk = &Int64PrimaryKey{
-		Value: pk,
-	}
+	dl.setInt64Key(key, pk)
 	dl.PkType = int64(schemapb.DataType_Int64)
 	dl.Ts, err = strconv.ParseUint(splits[1], 10, 64)
 	if err != nil {
 		return err
 	}
 	return nil
+}
+
+func (dl *DeleteLog) setInt64Key(key *Int64PrimaryKey, value int64) {
+	if key == nil {
+		key = &Int64PrimaryKey{}
+	}
+	key.Value = value
+	dl.Pk = key
 }
 
 func (dl *DeleteLog) UnmarshalJSON(data []byte) error {
@@ -288,19 +299,47 @@ func (data *DeleteData) Size() int64 {
 	return data.memSize
 }
 
+// DeleteBatchSize returns the prefix fitting the write buffer and its size,
+// including timestamps. One oversized row still makes progress.
+func DeleteBatchSize(pks []PrimaryKey, limit int64) (rows int, bytes int64) {
+	for _, pk := range pks {
+		size := pk.Size() + 8
+		if rows > 0 && size > limit-bytes {
+			break
+		}
+		rows++
+		bytes += size
+	}
+	return rows, bytes
+}
+
 // BuildDeleteRecord builds an Arrow Record from primary keys and timestamps
 func BuildDeleteRecord(pks []PrimaryKey, tss []Timestamp) (r Record, tsFrom uint64, tsTo uint64, err error) {
+	return buildDeleteRecord(pks, tss, nil)
+}
+
+func buildDeleteRecord(pks []PrimaryKey, tss []Timestamp, rows []int) (r Record, tsFrom uint64, tsTo uint64, err error) {
+	n := len(pks)
+	if rows != nil {
+		n = len(rows)
+	}
+	rowAt := func(i int) int {
+		if rows != nil {
+			return rows[i]
+		}
+		return i
+	}
 	tsFrom = math.MaxUint64
 	tsTo = 0
 
-	if len(pks) == 0 {
+	if n == 0 {
 		return nil, 0, 0, merr.WrapErrServiceInternalMsg("empty primary keys")
 	}
 	if len(pks) != len(tss) {
 		return nil, 0, 0, merr.WrapErrServiceInternalMsg("length of pks and tss must be equal")
 	}
 
-	allocator := memory.DefaultAllocator
+	allocator := mallocator.NewMallocator()
 	var pkArray arrow.Array
 
 	// Determine pk type from first element
@@ -308,14 +347,18 @@ func BuildDeleteRecord(pks []PrimaryKey, tss []Timestamp) (r Record, tsFrom uint
 	case *Int64PrimaryKey:
 		builder := array.NewInt64Builder(allocator)
 		defer builder.Release()
-		for _, pk := range pks {
+		builder.Reserve(n)
+		for i := range n {
+			pk := pks[rowAt(i)]
 			builder.Append(pk.(*Int64PrimaryKey).Value)
 		}
 		pkArray = builder.NewArray()
 	case *VarCharPrimaryKey:
 		builder := array.NewStringBuilder(allocator)
 		defer builder.Release()
-		for _, pk := range pks {
+		builder.Reserve(n)
+		for i := range n {
+			pk := pks[rowAt(i)]
 			builder.Append(pk.(*VarCharPrimaryKey).Value)
 		}
 		pkArray = builder.NewArray()
@@ -326,7 +369,9 @@ func BuildDeleteRecord(pks []PrimaryKey, tss []Timestamp) (r Record, tsFrom uint
 	// Build timestamp array
 	tsBuilder := array.NewInt64Builder(allocator)
 	defer tsBuilder.Release()
-	for _, ts := range tss {
+	tsBuilder.Reserve(n)
+	for i := range n {
+		ts := tss[rowAt(i)]
 		if ts < tsFrom {
 			tsFrom = ts
 		}
@@ -347,7 +392,9 @@ func BuildDeleteRecord(pks []PrimaryKey, tss []Timestamp) (r Record, tsFrom uint
 
 	// Create record
 	columns := []arrow.Array{pkArray, tsArray}
-	record := array.NewRecord(schema, columns, int64(len(pks)))
+	record := array.NewRecord(schema, columns, int64(n))
+	pkArray.Release()
+	tsArray.Release()
 
 	// Create field to column mapping
 	field2Col := map[FieldID]int{

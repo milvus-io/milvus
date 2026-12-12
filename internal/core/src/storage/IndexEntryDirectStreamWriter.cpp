@@ -31,7 +31,7 @@ namespace milvus::storage {
 
 IndexEntryDirectStreamWriter::IndexEntryDirectStreamWriter(
     std::shared_ptr<milvus::OutputStream> output, size_t read_buf_size)
-    : output_(std::move(output)), read_buf_(read_buf_size) {
+    : output_(std::move(output)), read_buf_size_(read_buf_size) {
     output_->Write(MILVUS_V3_MAGIC, MILVUS_V3_MAGIC_SIZE);
 }
 
@@ -55,6 +55,11 @@ IndexEntryDirectStreamWriter::WriteEntry(const std::string& name,
     AssertInfo(!finished_, "Cannot write after Finish() has been called");
     CheckDuplicateName(name);
 
+    // Memory-backed entries bypass this scratch space entirely.
+    if (size > 0 && read_buf_.empty()) {
+        AssertInfo(read_buf_size_ > 0, "empty file read buffer");
+        read_buf_.resize(read_buf_size_);
+    }
     size_t remaining = size;
     size_t entry_start = current_offset_;
     uint32_t crc = 0;

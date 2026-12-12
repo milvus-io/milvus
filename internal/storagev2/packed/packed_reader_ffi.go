@@ -22,23 +22,24 @@ package packed
 #include "arrow/c/abi.h"
 #include "arrow/c/helpers.h"
 
-CStatus NewPackedFFIReaderWithColumnGroups(
-    const LoonColumnGroups* column_groups,
-    struct ArrowSchema* schema,
-    char** needed_columns,
-    int64_t needed_columns_size,
-    CFFIPackedReader* c_loon_reader,
-    CStorageConfig c_storage_config,
-    CPluginContext* c_plugin_context,
-    int64_t collection_id,
-    const char* external_source,
-    const char* external_spec);
+static int streamSchema(struct ArrowArrayStream* stream, struct ArrowSchema* out) {
+    return stream->get_schema(stream, out);
+}
+
+static int streamNext(struct ArrowArrayStream* stream, struct ArrowArray* out) {
+    return stream->get_next(stream, out);
+}
+
+static const char* streamError(struct ArrowArrayStream* stream) {
+    return stream->get_last_error ? stream->get_last_error(stream) : NULL;
+}
 */
 import "C"
 
 import (
 	"context"
 	"io"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -103,6 +104,7 @@ func NewFFIPackedReaderWithExtfs(
 			collectionID C.int64_t,
 			cExternalSource *C.char,
 			cExternalSpec *C.char,
+			cBufferSize C.int64_t,
 		) C.CStatus {
 			return C.NewPackedFFIReaderWithManifest(
 				cLoonManifest,
@@ -115,6 +117,7 @@ func NewFFIPackedReaderWithExtfs(
 				collectionID,
 				cExternalSource,
 				cExternalSpec,
+				cBufferSize,
 			)
 		})
 }
@@ -154,6 +157,7 @@ func NewFFIPackedReaderWithFragments(
 			collectionID C.int64_t,
 			cExternalSource *C.char,
 			cExternalSpec *C.char,
+			cBufferSize C.int64_t,
 		) C.CStatus {
 			return C.NewPackedFFIReaderWithColumnGroups(
 				cColumnGroups,
@@ -166,6 +170,7 @@ func NewFFIPackedReaderWithFragments(
 				collectionID,
 				cExternalSource,
 				cExternalSpec,
+				cBufferSize,
 			)
 		})
 }
@@ -180,6 +185,7 @@ type ffiReaderOpenFunc func(
 	collectionID C.int64_t,
 	cExternalSource *C.char,
 	cExternalSpec *C.char,
+	cBufferSize C.int64_t,
 ) C.CStatus
 
 func openFFIPackedReader(
@@ -226,6 +232,7 @@ func openFFIPackedReader(
 		C.int64_t(extfs.CollectionID),
 		cExternalSource,
 		cExternalSpec,
+		C.int64_t(bufferSize),
 	)
 	if err := ConsumeCStatusIntoError(&status); err != nil {
 		return nil, err
@@ -233,14 +240,14 @@ func openFFIPackedReader(
 
 	// Get the ArrowArrayStream
 	var cStream cdata.CArrowArrayStream
-	status = C.GetFFIReaderStream(cPackedReader, C.int64_t(8196), (*C.struct_ArrowArrayStream)(unsafe.Pointer(&cStream)))
+	status = C.GetFFIReaderStream(cPackedReader, (*C.struct_ArrowArrayStream)(unsafe.Pointer(&cStream)))
 	if err := ConsumeCStatusIntoError(&status); err != nil {
 		C.CloseFFIReader(cPackedReader)
 		return nil, merr.WrapErrStorage(err, "failed to get reader stream")
 	}
 
 	// Import the stream as a RecordReader
-	recordReader, err := cdata.ImportCRecordReader(&cStream, schema)
+	recordReader, err := newArrowStreamReader(&cStream)
 	if err != nil {
 		C.CloseFFIReader(cPackedReader)
 		return nil, merr.WrapErrStorage(err, "failed to import record reader")
@@ -384,7 +391,67 @@ func resolveFFIReaderFragments(
 	return resolvedFragments, nil
 }
 
-// ReadNext reads the next record batch from the reader
+// Arrow Go v17's imported reader only releases the stream in a finalizer.
+// Own the stream here so an early Close also releases the last borrowed batch.
+type arrowStreamReader struct {
+	stream  *C.struct_ArrowArrayStream
+	schema  *arrow.Schema
+	current arrow.Record
+}
+
+// newArrowStreamReader takes ownership on both success and failure. The
+// exported schema can be a projection of the schema requested by the caller.
+func newArrowStreamReader(stream *cdata.CArrowArrayStream) (*arrowStreamReader, error) {
+	r := &arrowStreamReader{stream: (*C.struct_ArrowArrayStream)(unsafe.Pointer(stream))}
+	var schema C.struct_ArrowSchema
+	if code := C.streamSchema(r.stream, &schema); code != 0 {
+		err := r.streamError(code)
+		r.close()
+		return nil, err
+	}
+	var err error
+	r.schema, err = cdata.ImportCArrowSchema((*cdata.CArrowSchema)(unsafe.Pointer(&schema)))
+	if err != nil {
+		r.close()
+		return nil, err
+	}
+	return r, nil
+}
+
+func (r *arrowStreamReader) streamError(code C.int) error {
+	return merr.Wrapf(syscall.Errno(code), "Arrow stream: %s", C.GoString(C.streamError(r.stream)))
+}
+
+func (r *arrowStreamReader) releaseCurrent() {
+	if r.current != nil {
+		r.current.Release()
+		r.current = nil
+	}
+}
+
+func (r *arrowStreamReader) Read() (arrow.Record, error) {
+	r.releaseCurrent()
+	var batch C.struct_ArrowArray
+	if code := C.streamNext(r.stream, &batch); code != 0 {
+		return nil, r.streamError(code)
+	}
+	if batch.release == nil {
+		return nil, io.EOF
+	}
+	arr := (*cdata.CArrowArray)(unsafe.Pointer(&batch))
+	defer cdata.ReleaseCArrowArray(arr)
+	var err error
+	r.current, err = cdata.ImportCRecordBatchWithSchema(arr, r.schema)
+	return r.current, err
+}
+
+func (r *arrowStreamReader) close() {
+	r.releaseCurrent()
+	C.ArrowArrayStreamRelease(r.stream)
+	r.stream = nil
+}
+
+// ReadNext lends a batch until the next ReadNext or Close. Retain it to keep it longer.
 func (r *FFIPackedReader) ReadNext() (rec arrow.Record, err error) {
 	if r.recordReader == nil {
 		return nil, io.EOF
@@ -403,15 +470,12 @@ func (r *FFIPackedReader) ReadNext() (rec arrow.Record, err error) {
 
 // Close closes the FFI reader
 func (r *FFIPackedReader) Close() error {
+	if r.recordReader != nil {
+		r.recordReader.close()
+		r.recordReader = nil
+	}
 	if r.cPackedReader == nil {
 		return nil
-	}
-
-	// no need to manual release current batch
-	// stream reader handles it
-
-	if r.recordReader != nil {
-		r.recordReader = nil
 	}
 
 	status := C.CloseFFIReader(r.cPackedReader)

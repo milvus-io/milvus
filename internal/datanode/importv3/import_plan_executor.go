@@ -16,12 +16,16 @@ import (
 	"path/filepath"
 	"strconv"
 
+	"github.com/apache/arrow/go/v17/arrow"
+	"github.com/apache/arrow/go/v17/arrow/array"
+	"github.com/apache/arrow/go/v17/arrow/memory"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
+	"github.com/milvus-io/milvus/internal/datanode/taskcost"
 	flushio "github.com/milvus-io/milvus/internal/flushcommon/io"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagecommon"
@@ -68,6 +72,7 @@ func executeImportPlan(
 	req *datapb.ImportTaskV3Request,
 	plan *importv3pb.ImportTaskPlan,
 	pluginContext *indexcgopb.StoragePluginContext,
+	memoryBudget int64,
 ) ([]*datapb.ImportTaskV3Result, error) {
 	ctx, span := otel.Tracer(typeutil.DataNodeRole).Start(ctx, "ImportV3-Import",
 		trace.WithAttributes(
@@ -104,12 +109,20 @@ func executeImportPlan(
 	// the BlobsWriter callback, so it needs an uploader even for StorageV2/V3;
 	// without it the writer dereferences a nil callback on the first stats write.
 	writerOptions = append(writerOptions, storage.WithPluginContext(pluginContext), storage.WithUploader(flushio.NewBinlogIO(cm).Upload))
-	sources := make([]Source, 0, len(plan.GetFragments()))
-	for _, ref := range plan.GetFragments() {
+	fragments := plan.GetFragments()
+	basis := taskcost.ImportReadBasis(req.GetReadBasisBytes(), memoryBudget)
+	// Intermediate and final passes run serially, with one output at a time.
+	budget := taskcost.NewBudget(basis)
+	writeBytes := budget.WriteBufferBytes(1)
+	writerOptions = append(writerOptions, storage.WithBufferSize(writeBytes))
+	// Only one fan-in group is open at a time, including on intermediate passes.
+	perReaderBudget := budget.ReadBatchBytes(min(len(fragments), int(plan.GetFanIn())))
+	sources := make([]Source, 0, len(fragments))
+	for _, ref := range fragments {
 		source, err := SourceFromFragment(
 			ref,
 			fragmentSchema,
-			paramtable.Get().DataNodeCfg.ImportBaseBufferSize.GetAsInt64(),
+			perReaderBudget,
 			req.GetStorageConfig(),
 			pluginContext,
 		)
@@ -136,7 +149,7 @@ func executeImportPlan(
 		return writer, err
 	}
 	executor := &MergeExecutor{
-		FanIn: int(plan.GetFanIn()), BatchSize: uint64(paramtable.Get().DataNodeCfg.ImportBaseBufferSize.GetAsInt64()),
+		FanIn: int(plan.GetFanIn()), BatchSize: uint64(writeBytes),
 		Schema: fragmentSchema, SortFields: sortFields,
 		FinalWriter: func(output storage.RecordWriter) storage.RecordWriter {
 			return newImportV3FinalWriter(ctx, output, fragmentSchema, segmentSchema, plan.GetDataTs(), plan.GetBackup())
@@ -208,18 +221,16 @@ func buildImportV3WriterOptions(
 	if err != nil {
 		return nil, err
 	}
-	bufferSize := int64(packed.DefaultWriteBufferSize)
+
 	multipartSize := int64(packed.DefaultMultiPartUploadSize)
 	if spec.GetV2() != nil {
-		if spec.GetV2().GetBufferSize() <= 0 || spec.GetV2().GetMultipartSize() <= 0 {
-			return nil, merr.WrapErrDataIntegrityMsg("ImportTaskV3 WriterSpec V2 IO sizes must be positive")
+		if spec.GetV2().GetMultipartSize() <= 0 {
+			return nil, merr.WrapErrDataIntegrityMsg("ImportTaskV3 WriterSpec V2 multipart size must be positive")
 		}
-		bufferSize = spec.GetV2().GetBufferSize()
 		multipartSize = spec.GetV2().GetMultipartSize()
 	}
 	options := []storage.RwOption{
 		storage.WithVersion(spec.GetStorageVersion()),
-		storage.WithBufferSize(bufferSize),
 		storage.WithMultiPartUploadSize(multipartSize),
 		storage.WithColumnGroups(groups),
 		storage.WithStorageConfig(storageConfig),
@@ -292,85 +303,75 @@ func importV3Groups(schema *schemapb.CollectionSchema, specs []*importv3pb.Colum
 }
 
 type importV3FinalWriter struct {
-	ctx            context.Context
-	output         storage.RecordWriter
-	fragmentSchema *schemapb.CollectionSchema
-	segmentSchema  *schemapb.CollectionSchema
-	dataTS         uint64
-	backup         bool
-	// requiredFields is the immutable set of temporary-schema field IDs that
-	// RecordToInsertData must find in every merged record. The temporary schema
-	// never changes for the lifetime of the writer, so building the set per
-	// batch only repeated an allocation and a map insert loop on the hottest
-	// path of the import stage.
-	requiredFields typeutil.Set[int64]
+	ctx          context.Context
+	output       storage.RecordWriter
+	required     []int64
+	hasTimestamp bool
+	dataTS       uint64
+	backup       bool
 }
 
-func newImportV3FinalWriter(
-	ctx context.Context,
-	output storage.RecordWriter,
-	fragmentSchema, segmentSchema *schemapb.CollectionSchema,
-	dataTS uint64,
-	backup bool,
-) storage.RecordWriter {
-	required := typeutil.NewSet[int64]()
-	for _, field := range typeutil.GetAllFieldSchemas(fragmentSchema) {
-		required.Insert(field.GetFieldID())
+func newImportV3FinalWriter(ctx context.Context, output storage.RecordWriter, fragmentSchema, segmentSchema *schemapb.CollectionSchema, dataTS uint64, backup bool) storage.RecordWriter {
+	w := &importV3FinalWriter{ctx: ctx, output: output, dataTS: dataTS, backup: backup}
+	for _, f := range typeutil.GetAllFieldSchemas(fragmentSchema) {
+		w.required = append(w.required, f.GetFieldID())
 	}
-	return &importV3FinalWriter{
-		ctx:            ctx,
-		output:         output,
-		fragmentSchema: fragmentSchema,
-		segmentSchema:  segmentSchema,
-		dataTS:         dataTS,
-		backup:         backup,
-		requiredFields: required,
+	for _, f := range typeutil.GetAllFieldSchemas(segmentSchema) {
+		if f.GetFieldID() == common.TimeStampField {
+			w.hasTimestamp = true
+		}
 	}
+	return w
 }
 
-// Write performs the final transform: every function output column is already
-// physically present in the fragments (Reshard computed it for ordinary
-// imports, the source binlog carries it for backups), so the only remaining
-// work is materializing the timestamp column for ordinary imports and handing
-// the record to the formal writer.
+// timestampedRecord borrows the merged Arrow columns and owns only the
+// constant timestamp column that ordinary imports add at final write.
+type timestampedRecord struct {
+	storage.Record
+	timestamp arrow.Array
+}
+
+func (r *timestampedRecord) Column(id int64) arrow.Array {
+	if id == common.TimeStampField {
+		return r.timestamp
+	}
+	return r.Record.Column(id)
+}
+func (r *timestampedRecord) Retain()  { r.Record.Retain(); r.timestamp.Retain() }
+func (r *timestampedRecord) Release() { r.Record.Release(); r.timestamp.Release() }
+
 func (w *importV3FinalWriter) Write(record storage.Record) error {
-	data, err := storage.RecordToInsertData(record, w.segmentSchema, w.requiredFields)
-	if err != nil {
-		return merr.WrapErrDataIntegrity(err, "convert ImportTaskV3 merged record")
-	}
-	rows := data.GetRowNum()
-	if rows == 0 {
-		return nil
-	}
-	ts := data.Data[common.TimeStampField]
-	if w.backup {
-		// Backup fragments carry the source binlog timestamp; the final merge must
-		// not overwrite it with the import data timestamp.
-		if ts == nil {
-			return merr.WrapErrDataIntegrityMsg("ImportTaskV3 backup timestamp is missing")
-		}
-		if ts.RowNum() != rows {
-			return merr.WrapErrDataIntegrityMsg("ImportTaskV3 backup timestamp rows mismatch: timestamps=%d rows=%d", ts.RowNum(), rows)
-		}
-	} else if ts == nil || ts.RowNum() == 0 {
-		timestamps := make([]int64, rows)
-		for index := range timestamps {
-			timestamps[index] = int64(w.dataTS)
-		}
-		data.Data[common.TimeStampField] = &storage.Int64FieldData{Data: timestamps}
-	} else if ts.RowNum() != rows {
-		return merr.WrapErrDataIntegrityMsg("ImportTaskV3 source timestamp rows mismatch: timestamps=%d rows=%d", ts.RowNum(), rows)
-	}
-	reader, err := storage.NewInsertDataRecordReader(data, w.segmentSchema)
-	if err != nil {
+	if err := w.ctx.Err(); err != nil {
 		return err
 	}
-	defer reader.Close()
-	finalRecord, err := reader.Next()
-	if err != nil {
-		return merr.Wrap(err, "build ImportTaskV3 final record")
+	if record.Len() == 0 {
+		return nil
 	}
-	return w.output.Write(finalRecord)
+	for _, id := range w.required {
+		column, ok := storage.TryRecordColumn(record, id)
+		if !ok || column.Len() != record.Len() {
+			return merr.WrapErrDataIntegrityMsg("missing or short import field %d", id)
+		}
+	}
+	if w.backup {
+		if !w.hasTimestamp {
+			return merr.WrapErrDataIntegrityMsg("ImportTaskV3 backup timestamp is missing")
+		}
+		column, ok := storage.TryRecordColumn(record, common.TimeStampField)
+		if !ok || column.Len() != record.Len() {
+			return merr.WrapErrDataIntegrityMsg("ImportTaskV3 backup timestamp rows mismatch")
+		}
+		return w.output.Write(record)
+	}
+	builder := array.NewInt64Builder(memory.DefaultAllocator)
+	builder.Reserve(record.Len())
+	for i := 0; i < record.Len(); i++ {
+		builder.UnsafeAppend(int64(w.dataTS))
+	}
+	ts := builder.NewArray()
+	builder.Release()
+	defer ts.Release()
+	return w.output.Write(&timestampedRecord{record, ts})
 }
 
 func (w *importV3FinalWriter) GetWrittenUncompressed() uint64 {
@@ -381,10 +382,14 @@ func (w *importV3FinalWriter) Close() error {
 	return w.output.Close()
 }
 
-// newImportV3IntermediateFactory writes each hierarchical merge round's
-// intermediate product to the node-local merge directory. The next round reads
-// it back from there, so the doubled IO of a bounded-fan-in merge never touches
-// the object store; executeImportPlan removes the directory when the task ends.
+func (w *importV3FinalWriter) Abort() {
+	if aborter, ok := w.output.(interface{ Abort() }); ok {
+		aborter.Abort()
+		return
+	}
+	_ = w.output.Close()
+}
+
 func newImportV3IntermediateFactory(req *datapb.ImportTaskV3Request, segmentIndex int, schema *schemapb.CollectionSchema) IntermediateWriterFactory {
 	mergeDir := importV3MergeLocalDir(req.GetJobId(), req.GetTaskId(), req.GetRunId(), segmentIndex)
 	return func(_ context.Context, round, group int) (storage.RecordWriter, func(int64) (Source, error), error) {

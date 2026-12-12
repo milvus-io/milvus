@@ -17,6 +17,7 @@ import (
 	"github.com/cockroachdb/errors"
 
 	"github.com/milvus-io/milvus/internal/datanode/importv2"
+	"github.com/milvus-io/milvus/internal/datanode/taskcost"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/internal/util/importutilv2/binlog"
@@ -37,7 +38,7 @@ import (
 const PreImportV3RunID = 1
 
 // preImportTask is the Import V3 count-only preimport: it computes the exact
-// per-file row count and decoded size so DataCoord can allocate exact per-file
+// per-file row count and packing size so DataCoord can allocate exact per-file
 // ID ranges before Reshard. A backup job carries its own PK/RowID and needs no
 // rows, so it runs a size-only mode that expands each source's object list and
 // sums its bytes without reading any content. The task never hashes, so it never
@@ -70,13 +71,8 @@ func (t *preImportTask) Execute(ctx context.Context) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	// A single file failure short-circuits AwaitAll; cancel the shared ctx so
-	// the remaining per-file count tasks stop instead of scanning on after this
-	// task has reported failure and freed its slot.
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	bufferSize := int(paramtable.Get().DataNodeCfg.ImportBaseBufferSize.GetAsInt64())
 	files := t.req.GetImportFiles()
+	bufferSize := int(taskcost.PreImportReadBatchBytes(t.req, t.resource.Memory))
 	// A backup job needs no row counts, so it runs the size-only mode: it only
 	// sizes each source's expanded object list for DataCoord's reshard BFD.
 	backup := importutilv2.IsBackup(t.req.GetOptions())
@@ -89,22 +85,37 @@ func (t *preImportTask) Execute(ctx context.Context) (any, error) {
 		mlog.Bool("backup", backup),
 		mlog.Any("files", files))
 	stats := make([]*datapb.ImportV3FileStats, len(files))
+	// Metadata admission covers a single footer, header or object list.
+	// Do not queue additional files after a metadata read fails.
+	if metadataOnly, _ := importutilv2.PreImportV3Metadata(files, t.req.GetOptions()); metadataOnly {
+		for i, file := range files {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if backup {
+				stats[i], err = t.sizeOnlyFile(ctx, file)
+			} else {
+				stats[i], err = t.countFile(ctx, sourceCM, file, bufferSize)
+			}
+			if err != nil {
+				return nil, err
+			}
+		}
+		return stats, nil
+	}
+
+	// A later file can fail while an earlier reader is blocked. Cancel from
+	// the failing worker and keep the grant until all readers have returned.
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 	futures := make([]*conc.Future[any], 0, len(files))
-	// The per-file counts run on this task's own pool, the way the reshard and
-	// merge workers own theirs per run. They must not ride the V2 import's
-	// global pool, whose size, warmup and lifetime follow the V2 config.
 	pool := conc.NewPool[any](max(len(files), 1))
 	defer pool.Release()
 	for i, file := range files {
 		f := pool.Submit(func() (any, error) {
-			var stat *datapb.ImportV3FileStats
-			var err error
-			if backup {
-				stat, err = t.sizeOnlyFile(ctx, file)
-			} else {
-				stat, err = t.countFile(ctx, sourceCM, file, bufferSize)
-			}
+			stat, err := t.countFile(ctx, sourceCM, file, bufferSize)
 			if err != nil {
+				cancel(err)
 				return nil, err
 			}
 			stats[i] = stat
@@ -112,8 +123,10 @@ func (t *preImportTask) Execute(ctx context.Context) (any, error) {
 		})
 		futures = append(futures, f)
 	}
-	if err := conc.AwaitAll(futures...); err != nil {
-		cancel()
+	if err := conc.BlockOnAll(futures...); err != nil {
+		if cause := context.Cause(ctx); cause != nil {
+			return nil, cause
+		}
 		return nil, err
 	}
 	return stats, nil
@@ -226,10 +239,11 @@ func (t *preImportTask) countFile(ctx context.Context, sourceCM storage.ChunkMan
 		FileSize:        fileSize,
 		TotalRows:       int64(totalRows),
 		TotalMemorySize: int64(totalSize),
+		DecodedBytes:    int64(totalSize),
 	}, nil
 }
 
-// simpleRowCount returns the exact row count, decoded (logical) size and physical
+// simpleRowCount returns the exact row count, packing estimate and physical
 // size of a columnar file from its metadata, without decoding any data: the parquet
 // footer or the npy header. The fourth return value is false for formats (JSON/CSV)
 // whose exact count requires a scan; the caller then reads the file. Callers on the

@@ -101,15 +101,17 @@ func (st *StatsTask) GetTaskState() taskcommon.State {
 	return st.GetState()
 }
 
-// GetTaskResource prices a stats task by the fields its sub job reads
-// (taskresource.StatsInputSize). Without a cached schema the fields cannot be
-// told apart, so the whole segment is charged and the answer is not cached:
-// the schema arriving later must be able to shrink the price.
+// GetTaskResource charges standalone dictionary jobs once. Sort and BM25
+// use the size of the data they process.
 func (st *StatsTask) GetTaskResource() taskcommon.Resource {
 	// Liveness can change after the estimate was cached.
 	segment := st.Meta.GetHealthySegment(context.TODO(), st.GetSegmentID())
 	if segment == nil || st.shouldDropExternalJSONStatsTask(segment) {
 		return taskresource.Default()
+	}
+	switch st.GetSubJobType() {
+	case indexpb.StatsSubJob_TextIndexJob, indexpb.StatsSubJob_JsonKeyIndexJob:
+		return taskresource.DictionaryBuild(st.GetSubJobType())
 	}
 	return st.resource.Get(func() (taskcommon.Resource, bool) {
 		var schema *schemapb.CollectionSchema
@@ -119,6 +121,9 @@ func (st *StatsTask) GetTaskResource() taskcommon.Resource {
 		size := taskresource.StatsInputSize(segment, schema, st.GetSubJobType())
 		if size <= 0 {
 			return taskresource.Default(), false
+		}
+		if st.GetSubJobType() == indexpb.StatsSubJob_Sort {
+			return taskresource.SortCompaction(size, schema, Params.CommonCfg.EnabledJSONKeyStats.GetAsBool()), schema != nil
 		}
 		return taskresource.Stats(size), schema != nil
 	})
@@ -669,6 +674,7 @@ func (st *StatsTask) prepareJobRequest(ctx context.Context, segment *meta.Segmen
 		SubJobType:      st.GetSubJobType(),
 		TargetSegmentID: st.GetTargetSegmentID(),
 		InsertLogs:      segment.GetBinlogs(),
+		ReadBasisBytes:  taskresource.StatsReadBasis(segment, collInfo.Schema, st.GetSubJobType()),
 		StartLogID:      start,
 		EndLogID:        end,
 		NumRows:         segment.GetNumOfRows(),

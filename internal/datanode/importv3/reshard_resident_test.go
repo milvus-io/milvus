@@ -17,78 +17,73 @@ package importv3
 
 import (
 	"context"
-	"math"
-	"sync"
 	"testing"
+	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 
-	"github.com/milvus-io/milvus/internal/storage"
-	importv3pb "github.com/milvus-io/milvus/pkg/v3/proto/importv3pb"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/pkg/v3/proto/importv3pb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-// TestReshardExecutorResidentIncludesInflightWrites pins the live-resident
-// formula during a run: resident = bucket-table accounted bytes + the detached
-// writer's in-flight bytes. After a cut the cut fragment's accounted bytes move
-// from the bucket table into the in-flight writer, so the live set covers both
-// until the write releases its bytes; peakResident records exactly that sum.
-func TestReshardExecutorResidentIncludesInflightWrites(t *testing.T) {
-	initReshardPipelineParams(t)
-	fix := newReshardPipelineFixture()
-	// A fragment target of 1 byte makes the second routed batch cross the
-	// target and cut the first one as a detached fragment write.
-	plan := fix.plan([]*internalpb.ImportFile{fix.source(1)}, 1)
-	req := fix.request(plan, 3)
-	ex, err := newReshardPlanExecutor(nil, req, plan, nil, nil, NewMetrics(1), nil)
-	require.NoError(t, err)
-	ex.ctx = context.Background()
-	// Disable the whole-task resident ceiling for this test: the point is the
-	// live-set accounting, not the spill path, so the buckets must stay resident.
-	ex.memory.residentBudget = math.MaxInt64
-
-	spill, err := NewSpillManager(ex.write.spillRoot, ex.write.fragmentSchema, ex.write.spillStreams)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = spill.Close() })
-	ex.spillMgr = spill
-	ex.writer = newFragmentWriter(ex.ctx, &ex.write, spill, 1)
-	t.Cleanup(ex.writer.close)
-	ex.buckets = newBucketTable(&ex.fragment, int64(len(plan.GetPartitionIds())))
-
-	release := make(chan struct{})
-	entered := make(chan struct{})
-	var releaseOnce sync.Once
-	releaseFn := func() { releaseOnce.Do(func() { close(release) }) }
-	t.Cleanup(releaseFn)
-	writeMock := mockey.Mock(writeFragment).To(
-		func(_ *writeSpec, _ *SpillManager, _, _ int, _ fragmentInput, seq int64) (*fragmentOutcome, error) {
-			close(entered)
-			<-release
-			return &fragmentOutcome{descriptor: &importv3pb.FragmentDescriptor{Seq: seq}, timings: &storage.SortTimings{}}, nil
+func TestFragmentFailureStopsRouting(t *testing.T) {
+	w := newFragmentWriter(t.Context(), nil)
+	defer w.close()
+	injected := merr.Wrapf(packed.ErrLoonTransient, "fragment write failed")
+	patch := mockey.Mock(writeFragment).To(
+		func(*writeSpec, int, int, fragmentInput, int64) (*fragmentOutcome, error) {
+			return nil, injected
 		}).Build()
-	defer writeMock.UnPatch()
+	defer patch.UnPatch()
+	b := bucket{fragmentInput: fragmentInput{rows: 1}}
+	require.NoError(t, b.flush(w, 0, 0))
+	require.ErrorIs(t, w.wait(), injected)
+	b.rows = 1
+	require.ErrorIs(t, b.flush(w, 0, 0), injected)
+	stream := &sourceStream{writer: w}
+	require.ErrorIs(t, stream.consumeFile(&internalpb.ImportFile{Id: 2}, nil), packed.ErrLoonTransient)
+}
 
-	// First batch: below the target, so it stays resident in its bucket with no
-	// write in flight.
-	require.NoError(t, ex.route(fix.batch(1, 2)))
-	require.Zero(t, ex.writer.inflightBytes())
-	require.Positive(t, ex.buckets.memBytes())
-	require.Equal(t, ex.buckets.memBytes(), ex.resident(),
-		"with no write in flight the live set is exactly the resident buckets")
+func TestSourcePreservesExternalCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	w := newFragmentWriter(ctx, nil)
+	defer w.close()
+	cancel()
+	stream := &sourceStream{writer: w}
+	require.ErrorIs(t, stream.consumeFile(&internalpb.ImportFile{Id: 1}, nil), context.Canceled)
+}
 
-	// Second batch crosses the target: the first fragment is cut and handed to
-	// the (blocked) writer, so its bytes are now in flight while the second
-	// batch stays resident.
-	require.NoError(t, ex.route(fix.batch(3, 4)))
-	<-entered
-	require.Positive(t, ex.writer.inflightBytes(), "the cut fragment must be in flight")
-	require.Positive(t, ex.buckets.memBytes(), "the second batch stays resident")
-	require.Equal(t, ex.buckets.memBytes()+ex.writer.inflightBytes(), ex.resident())
-	require.Equal(t, ex.resident(), ex.counters.peakResident,
-		"route records the live set, including the in-flight write, as the peak")
-
-	releaseFn()
-	require.NoError(t, ex.writer.wait())
-	require.Zero(t, ex.writer.inflightBytes(), "a completed write releases its accounted bytes")
+func TestSameBucketUploadsOverlapAndPublishInOrder(t *testing.T) {
+	w := newFragmentWriter(t.Context(), nil)
+	defer w.close()
+	release := make(chan struct{})
+	patch := mockey.Mock(writeFragment).To(
+		func(_ *writeSpec, _, _ int, _ fragmentInput, seq int64) (*fragmentOutcome, error) {
+			if seq == 0 {
+				select {
+				case <-release:
+				case <-time.After(5 * time.Second):
+					return nil, merr.WrapErrImportSysFailedMsg("second upload did not start")
+				case <-w.ctx.Done():
+					return nil, w.ctx.Err()
+				}
+			} else {
+				close(release)
+			}
+			return &fragmentOutcome{descriptor: &importv3pb.FragmentDescriptor{Seq: seq}}, nil
+		}).Build()
+	defer patch.UnPatch()
+	var b bucket
+	for range 2 {
+		b.rows = 1
+		require.NoError(t, b.flush(w, 0, 0))
+	}
+	require.NoError(t, w.wait())
+	require.Len(t, w.outcomes(), 2)
+	for i, result := range w.outcomes() {
+		require.EqualValues(t, i, result.descriptor.GetSeq())
+	}
 }

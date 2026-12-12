@@ -73,6 +73,7 @@ var (
 	PropertyFSAzureForceFlatNamespace = C.GoString(C.loon_properties_fs_azure_force_flat_namespace)
 
 	PropertyWriterPolicy             = C.GoString(C.loon_properties_writer_policy)
+	PropertyWriterBufferSize         = C.GoString(C.loon_properties_writer_buffer_size)
 	PropertyWriterFormat             = C.GoString(C.loon_properties_writer_format)
 	PropertyWriterSchemaBasedPattern = C.GoString(C.loon_properties_writer_schema_base_patterns)
 	PropertyWriterSchemaBasedFormats = "writer.split.schema_based.formats"

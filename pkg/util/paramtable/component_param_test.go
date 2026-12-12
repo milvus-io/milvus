@@ -1079,11 +1079,10 @@ func TestComponentParam(t *testing.T) {
 		assert.Equal(t, int64(67108864), Params.ArrowReaderRangeSizeLimitBytes.GetAsInt64())
 
 		assert.Equal(t, int32(-1), Params.StorageReaderThreadPoolSize.GetAsInt32())
-		assert.Equal(t, int64(-1), Params.IndexBuildReadWindowBytes.GetAsInt64())
+		assert.Equal(t, int64(4), Params.ReadBatchCount.GetAsInt64())
+		assert.Equal(t, int64(4), Params.WriteBufferCoefficient.GetAsInt64())
 		params.Save(Params.StorageReaderThreadPoolSize.Key, "16")
-		params.Save(Params.IndexBuildReadWindowBytes.Key, "536870912")
 		assert.Equal(t, int32(16), Params.StorageReaderThreadPoolSize.GetAsInt32())
-		assert.Equal(t, int64(536870912), Params.IndexBuildReadWindowBytes.GetAsInt64())
 
 		defer params.Reset(Params.ExternalVectorPartialNullPolicy.Key)
 		assert.Equal(t, "error", Params.ExternalVectorPartialNullPolicy.GetValue())
@@ -1854,14 +1853,34 @@ func TestComponentParam(t *testing.T) {
 		assert.Equal(t, 200, Params.MaxSegmentsPerCopyTask.GetAsInt())
 
 		assert.Equal(t, int64(8), Params.TaskResourceVectorIndexCPU.GetAsInt64())
-		assert.Equal(t, int64(8), Params.TaskResourceAnalyzeCPU.GetAsInt64())
+		assert.Equal(t, int64(4), Params.TaskResourceAnalyzeCPU.GetAsInt64())
 		assert.Equal(t, int64(8), Params.TaskResourceClusteringCompactionCPU.GetAsInt64())
+		assert.Equal(t, int64(8), Params.TaskResourceStatsCPU.GetAsInt64())
+		assert.Equal(t, int64(8), Params.TaskResourceImportCPU.GetAsInt64())
+		assert.Equal(t, int64(2), Params.TaskResourceL0CompactionCPU.GetAsInt64())
 		assert.Equal(t, int64(1), Params.TaskResourceDefaultCPU.GetAsInt64())
 		assert.Equal(t, 2.0, Params.TaskResourceIndexMemoryFactor.GetAsFloat())
+		assert.Equal(t, 2.0, Params.TaskResourceScalarIndexMemoryFactor.GetAsFloat())
+		assert.Equal(t, 1.0, Params.TaskResourceFMIndexMemoryFactor.GetAsFloat())
 		assert.Equal(t, 2.0, Params.TaskResourceStatsMemoryFactor.GetAsFloat())
+		assert.Equal(t, 1.0, Params.TaskResourceTextStatsMemoryFactor.GetAsFloat())
+		assert.Equal(t, 1.0, Params.TaskResourceJSONKeyStatsMemoryFactor.GetAsFloat())
+		assert.Equal(t, 2.0, Params.TaskResourceSortMemoryFactor.GetAsFloat())
+		assert.Equal(t, 2.0, Params.TaskResourceMergeSortMemoryFactor.GetAsFloat())
+		assert.Equal(t, 2.0, Params.TaskResourceMergeSplitMemoryFactor.GetAsFloat())
+		assert.Equal(t, 2.0, Params.TaskResourceBumpSchemaVersionMemoryFactor.GetAsFloat())
 		assert.Equal(t, 2.0, Params.TaskResourceL0CompactionMemoryFactor.GetAsFloat())
+		assert.Equal(t, 2.0, Params.TaskResourceScalarClusteringMemoryFactor.GetAsFloat())
+		assert.Equal(t, 2.0, Params.TaskResourceVectorClusteringMemoryFactor.GetAsFloat())
 		assert.Equal(t, 2.0, Params.TaskResourceAnalyzeMemoryFactor.GetAsFloat())
-		assert.Equal(t, 2.0, Params.TaskResourceImportMemoryFactor.GetAsFloat())
+		assert.Equal(t, 2.0, Params.TaskResourcePreImportV2MemoryFactor.GetAsFloat())
+		assert.Equal(t, 3.0, Params.TaskResourceImportV2MemoryFactor.GetAsFloat())
+		assert.Equal(t, 2.0, Params.TaskResourcePreImportV3MemoryFactor.GetAsFloat())
+		assert.Equal(t, 2.0, Params.TaskResourcePreImportV3MetadataMemoryFactor.GetAsFloat())
+		assert.Equal(t, 3.0, Params.TaskResourceReshardMemoryFactor.GetAsFloat())
+		assert.Equal(t, 2.0, Params.TaskResourceImportV3MemoryFactor.GetAsFloat())
+		assert.Equal(t, 1.0, Params.TaskResourceCopySegmentMemoryFactor.GetAsFloat())
+		assert.Equal(t, 1.0, Params.TaskResourceExternalRefreshMemoryFactor.GetAsFloat())
 		assert.Equal(t, int64(64)<<20, Params.TaskResourceMinTaskMemory.GetAsSize())
 		assert.Equal(t, int64(1)<<30, Params.TaskResourceExternalRefreshMemory.GetAsSize())
 	})
@@ -1909,7 +1928,6 @@ func TestComponentParam(t *testing.T) {
 
 		assert.Equal(t, 4, Params.ImportConcurrencyPerCPUCore.GetAsInt())
 		assert.Equal(t, int64(16), Params.MaxImportFileSizeInGB.GetAsInt64())
-		assert.Equal(t, 16*1024*1024, Params.ImportBaseBufferSize.GetAsInt())
 		assert.Equal(t, 128*1024*1024, Params.ImportDeleteBufferSize.GetAsInt())
 		params.Save(Params.ImportDeleteBufferSize.Key, "16")
 		assert.Equal(t, 16*1024*1024, Params.ImportDeleteBufferSize.GetAsInt())
@@ -1957,10 +1975,6 @@ func TestComponentParam(t *testing.T) {
 		params.Save(Params.SortReadConcurrency.Key, "abc")
 		assert.Equal(t, defaultSortReadConcurrency, Params.SortReadConcurrency.GetAsInt(), "garbage falls back to the default")
 		params.Reset(Params.SortReadConcurrency.Key)
-		assert.Equal(t, int64(512*1024*1024), Params.SortReadBufferSize.GetAsSize())
-		params.Save(Params.SortReadBufferSize.Key, "128m")
-		assert.Equal(t, int64(128*1024*1024), Params.SortReadBufferSize.GetAsSize())
-		params.Reset(Params.SortReadBufferSize.Key)
 
 		assert.Equal(t, 4, Params.MaxVecIndexBuildConcurrency.GetAsInt())
 		assert.Equal(t, 8, Params.JSONStatsBuildMaxWorkers.GetAsInt())
@@ -1981,8 +1995,6 @@ func TestComponentParam(t *testing.T) {
 		params.Reset(Params.JSONStatsBuildMaxInflightBytes.Key)
 
 		// clustering compaction
-		params.Save("datanode.clusteringCompaction.memoryBufferRatio", "0.1")
-		assert.Equal(t, 0.1, Params.ClusteringCompactionMemoryBufferRatio.GetAsFloat())
 		params.Save("datanode.clusteringCompaction.workPoolSize", "2")
 		assert.Equal(t, int64(2), Params.ClusteringCompactionWorkerPoolSize.GetAsInt64())
 
@@ -2464,6 +2476,8 @@ func TestStorageRuntimeThreadPoolsRequireRestart(t *testing.T) {
 		&params.CommonCfg.ArrowCPUThreadPoolMaxCapacity,
 		&params.CommonCfg.ArrowIOThreadPoolCoefficient,
 		&params.CommonCfg.ArrowIOThreadPoolMaxCapacity,
+		&params.CommonCfg.DataNodeReaderThreadPoolCoefficient,
+		&params.CommonCfg.DataNodeIOThreadPoolCoefficient,
 	} {
 		t.Run(item.Key, func(t *testing.T) {
 			initial := item.GetValue()

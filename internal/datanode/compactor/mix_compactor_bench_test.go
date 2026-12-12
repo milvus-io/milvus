@@ -64,7 +64,7 @@ func BenchmarkMixCompactor(b *testing.B) {
 		s.task.plan.SegmentBinlogs = make([]*datapb.CompactionSegmentBinlogs, 0)
 		for _, segID := range segments {
 			s.initSegBuffer(100000, segID)
-			kvs, fBinlogs, err := serializeWrite(context.TODO(), alloc, s.segWriter)
+			kvs, fBinlogs, err := s.segWriter.Serialize(alloc)
 			s.Require().NoError(err)
 			s.mockBinlogIO.EXPECT().Download(mock.Anything, mock.MatchedBy(func(keys []string) bool {
 				left, right := lo.Difference(keys, lo.Keys(kvs))
@@ -101,7 +101,7 @@ func BenchmarkMixCompactor(b *testing.B) {
 func BenchmarkMixCompactorBloomFilterSizing(b *testing.B) {
 	paramtable.Get().Init(paramtable.NewBaseTable(paramtable.SkipRemote(true)))
 	const rowsPerInput int64 = 1000000
-	const batchBytes uint64 = 64 << 20
+	const binlogMaxBytes uint64 = 64 << 20
 	for _, version := range []int64{storage.StorageV2, storage.StorageV3} {
 		for _, pkType := range []string{"Int64", "VarChar"} {
 			for _, mergeSort := range []bool{false, true} {
@@ -128,7 +128,7 @@ func BenchmarkMixCompactorBloomFilterSizing(b *testing.B) {
 							for i := 0; i < b.N; i++ {
 								benchmarkMixBloomSizing(b, bloomSizingBenchConfig{
 									version: version, rows: rowsPerInput, inputs: scenario.inputs,
-									deletePercent: scenario.deletePercent, batchBytes: batchBytes,
+									deletePercent: scenario.deletePercent, binlogMaxBytes: binlogMaxBytes,
 									mergeSort: mergeSort, varchar: pkType == "VarChar", enabled: enabled,
 								})
 							}
@@ -143,7 +143,7 @@ func BenchmarkMixCompactorBloomFilterSizing(b *testing.B) {
 type bloomSizingBenchConfig struct {
 	version, rows               int64
 	inputs, deletePercent       int
-	batchBytes                  uint64
+	binlogMaxBytes              uint64
 	mergeSort, varchar, enabled bool
 }
 
@@ -174,7 +174,7 @@ func benchmarkMixBloomSizing(b *testing.B, config bloomSizingBenchConfig) {
 	params.StorageVersion = version
 	params.UseLoonFFI = version == storage.StorageV3
 	params.UseMergeSort = config.mergeSort
-	params.BinLogMaxSize = config.batchBytes
+	params.BinLogMaxSize = config.binlogMaxBytes
 	cm := storage.NewLocalChunkManager(objectstorage.RootPath(root))
 	io := binlogio.NewBinlogIO(cm)
 	schema := &schemapb.CollectionSchema{Name: "bloom_sizing_bench", Fields: []*schemapb.FieldSchema{
@@ -211,7 +211,7 @@ func benchmarkMixBloomSizing(b *testing.B, config bloomSizingBenchConfig) {
 		PreAllocatedLogIDs:     &datapb.IDRange{Begin: 100000, End: math.MaxInt64},
 	}
 	require.Equal(b, params.UseMergeSort, compaction.CanMergeSort(plan, params), "compaction branch must match the requested path")
-	b.Logf("merge_sort=%t batch_bytes=%d target_bytes=%d", params.UseMergeSort, params.BinLogMaxSize, maxSize)
+	b.Logf("merge_sort=%t binlog_max_bytes=%d target_bytes=%d", params.UseMergeSort, params.BinLogMaxSize, maxSize)
 	task := NewMixCompactionTask(ctx, io, cm, plan, params, []int64{100})
 	defer task.cancel()
 	b.StartTimer()

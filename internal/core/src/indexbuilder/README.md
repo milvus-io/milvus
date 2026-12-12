@@ -117,8 +117,8 @@ first, and the source is streamed again. If the two passes decode different row 
 reports `DataFormatBroken`. Only sources that lack leading rows pay for a second read; a missing
 field has no rows to re-read. A listed file's read/decode failure propagates and cannot become a
 missing prefix. Other column-group and manifest builds first retain the decoded batches, then fill
-the prefix once the row count is known and deliver the batches. Disk-vector materialization keeps
-its streaming decode window and never retains the whole decoded column; `FinishPrimary` still
+the prefix once the row count is known and deliver the batches. Disk-vector materialization streams
+each batch to disk without retaining the whole decoded column. `FinishPrimary` still
 rejects incomplete direct input.
 
 - Plain scalars retain the original `FieldData` and its stable views; the transitive backing data
@@ -137,9 +137,9 @@ rejects incomplete direct input.
   delivered; declaring a field ID does not mean its values were delivered. The three scalar-info
   states (not delivered, delivered without a file, and an actual file) must not be merged.
 
-Complete-input paths use the accumulating manifest decode window; disk-file materialization still
-uses the streaming window. This only bounds in-flight decoding; it does not mean the complete input
-or the built index state needs no memory.
+Manifest scans decode one batch while fetching the next. The visitor consumes the decoded
+batch before the reader advances again. Materializers that retain a complete column or tensor
+still own that input for the build.
 
 ## Artifacts and loading
 

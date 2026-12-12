@@ -26,7 +26,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/fieldsize"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/storage"
-	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -52,13 +52,39 @@ import (
 // when decoding a large row group or TEXT LOB values. The worker books the
 // estimate against its task capacity.
 //
-// Clustering compaction and analyze use input-based estimates even though
-// their worker buffers depend on machine memory. Allocator-backed import
-// tasks additionally expose NodeMemoryBounded: the picker caps their estimate
-// for the selected worker before sending it unchanged to the worker.
+// Snapshot imports reserve memory from the node allocator. NodeMemoryBounded
+// lets the picker apply that constraint before sending the estimate.
 
 func DefaultCPU() int64 {
 	return max(paramtable.Get().DataCoordCfg.TaskResourceDefaultCPU.GetAsInt64(), 1)
+}
+
+func ScalarIndexCPU() int64 {
+	return max(paramtable.Get().DataCoordCfg.TaskResourceScalarIndexCPU.GetAsInt64(), 1)
+}
+
+func MixCompactionCPU() int64 {
+	return max(paramtable.Get().DataCoordCfg.TaskResourceMixCompactionCPU.GetAsInt64(), 1)
+}
+
+func ClusteringCompactionCPU() int64 {
+	return max(paramtable.Get().DataCoordCfg.TaskResourceClusteringCompactionCPU.GetAsInt64(), 1)
+}
+
+func L0CompactionCPU() int64 {
+	return max(paramtable.Get().DataCoordCfg.TaskResourceL0CompactionCPU.GetAsInt64(), 1)
+}
+
+func StatsCPU() int64 {
+	return max(paramtable.Get().DataCoordCfg.TaskResourceStatsCPU.GetAsInt64(), 1)
+}
+
+func ImportCPU() int64 {
+	return max(paramtable.Get().DataCoordCfg.TaskResourceImportCPU.GetAsInt64(), 1)
+}
+
+func ExternalRefreshCPU() int64 {
+	return max(paramtable.Get().DataCoordCfg.TaskResourceExternalRefreshCPU.GetAsInt64(), 1)
 }
 
 // ClampMemory charges at least one byte, including when the configured floor is zero.
@@ -88,19 +114,85 @@ func Default() taskcommon.Resource {
 	return taskcommon.Resource{CPU: DefaultCPU(), Memory: ClampMemory(0)}
 }
 
-// Index: the worker (index/task_index.go) loads the whole indexed
-// field through cgo and builds the index beside it, so the field's bytes times
-// the factor. DiskANN builds against a DRAM budget equal to the worker's free
-// memory, so it is not priced lower than an in-memory build.
+// SegmentMaxSizeBytes returns the configured target segment byte budget.
+func SegmentMaxSizeBytes() int64 {
+	return paramtable.Get().DataCoordCfg.SegmentMaxSize.GetAsInt64() * 1024 * 1024
+}
+
+// BoundedSegmentBasis returns t = min(dataSize, outputSegmentSize), falling back
+// to the target when input is unknown and to the configured target when absent.
+func BoundedSegmentBasis(dataSize, maxSegmentSize int64) int64 {
+	bound := maxSegmentSize
+	if bound <= 0 {
+		bound = SegmentMaxSizeBytes()
+	}
+	if dataSize > 0 {
+		return min(dataSize, bound)
+	}
+	return bound
+}
+
+// Apply minTaskMemory to one working set before multiplying it for
+// admission. Keep the original basis in ReadBasisBytes for worker I/O.
+func scaledMemory(basis int64, factor float64) int64 {
+	// A configured factor below one must still respect the task minimum.
+	minimum := ClampMemory(0)
+	return max(minimum, scaled(max(basis, minimum), factor))
+}
+
+// Index charges the decoded field without capping it at the segment target.
 func Index(fieldSize int64, isVectorIndex bool) taskcommon.Resource {
-	cpu := DefaultCPU()
+	cfg := &paramtable.Get().DataCoordCfg
 	if isVectorIndex {
-		cpu = max(paramtable.Get().DataCoordCfg.TaskResourceVectorIndexCPU.GetAsInt64(), 1)
+		return taskcommon.Resource{
+			CPU:    max(cfg.TaskResourceVectorIndexCPU.GetAsInt64(), 1),
+			Memory: scaledMemory(fieldSize, cfg.TaskResourceIndexMemoryFactor.GetAsFloat()),
+		}
 	}
 	return taskcommon.Resource{
-		CPU:    cpu,
-		Memory: ClampMemory(scaled(fieldSize, paramtable.Get().DataCoordCfg.TaskResourceIndexMemoryFactor.GetAsFloat())),
+		CPU:    ScalarIndexCPU(),
+		Memory: scaledMemory(fieldSize, cfg.TaskResourceScalarIndexMemoryFactor.GetAsFloat()),
 	}
+}
+
+// UnresolvedIndex keeps the estimate conservative until the index type is known.
+func UnresolvedIndex(size int64) taskcommon.Resource {
+	r := Index(size, false)
+	r.Memory = max(r.Memory, Index(size, true).Memory)
+	return r
+}
+
+const dictionaryMemory = 512 << 20
+
+// DictionaryBuild charges one standalone text or JSON build per job.
+func DictionaryBuild(job indexpb.StatsSubJob) taskcommon.Resource {
+	cfg := &paramtable.Get().DataCoordCfg
+	factor := cfg.TaskResourceTextStatsMemoryFactor.GetAsFloat()
+	if job == indexpb.StatsSubJob_JsonKeyIndexJob {
+		factor = cfg.TaskResourceJSONKeyStatsMemoryFactor.GetAsFloat()
+	}
+	return taskcommon.Resource{CPU: StatsCPU(), Memory: max(dictionaryMemory, scaled(dictionaryMemory, factor))}
+}
+
+// StatsReadBasis keeps concurrent dictionary readers within the read half
+// of the fixed per-task reservation, even for a manifest without binlogs.
+func StatsReadBasis(segment *meta.SegmentInfo, schema *schemapb.CollectionSchema, job indexpb.StatsSubJob) int64 {
+	size := StatsInputSize(segment, schema, job)
+	switch job {
+	case indexpb.StatsSubJob_TextIndexJob, indexpb.StatsSubJob_JsonKeyIndexJob:
+		return BoundedSegmentBasis(size, dictionaryMemory/2)
+	}
+	return size
+}
+
+// Inline dictionaries share the parent task's factor and minimum, once per task.
+func withInlineDictionary(r taskcommon.Resource, schema *schemapb.CollectionSchema, buildJSON bool, factor float64) taskcommon.Resource {
+	minimum := scaledMemory(dictionaryMemory, factor)
+	if r.Memory < minimum && (len(StatsTargetFields(schema, indexpb.StatsSubJob_TextIndexJob)) > 0 ||
+		(buildJSON && len(StatsTargetFields(schema, indexpb.StatsSubJob_JsonKeyIndexJob)) > 0)) {
+		r.Memory = minimum
+	}
+	return r
 }
 
 // FMIndex prices an FM-index build on its modeled peak. The build's peak is
@@ -113,75 +205,139 @@ func Index(fieldSize int64, isVectorIndex bool) taskcommon.Resource {
 // in package index, which depends on this one.
 func FMIndex(peakBytes int64) taskcommon.Resource {
 	return taskcommon.Resource{
-		CPU:    DefaultCPU(),
-		Memory: ClampMemory(peakBytes),
+		CPU:    ScalarIndexCPU(),
+		Memory: scaledMemory(peakBytes, paramtable.Get().DataCoordCfg.TaskResourceFMIndexMemoryFactor.GetAsFloat()),
 	}
 }
 
-// Stats prices a stats task by the bytes it reads: the fields it
-// indexes (StatsInputSize) for text-match / json-key / bm25, and the whole
-// segment for a sort compaction, which holds every input record in memory
-// until the sort is done (storage.Sort).
+// Stats prices materialized BM25 fields.
 func Stats(inputSize int64) taskcommon.Resource {
 	return taskcommon.Resource{
-		CPU:    DefaultCPU(),
-		Memory: ClampMemory(scaled(inputSize, paramtable.Get().DataCoordCfg.TaskResourceStatsMemoryFactor.GetAsFloat())),
+		CPU:    StatsCPU(),
+		Memory: scaledMemory(inputSize, paramtable.Get().DataCoordCfg.TaskResourceStatsMemoryFactor.GetAsFloat()),
 	}
 }
 
-// SortCompaction prices a sort compaction by the segment it sorts:
-// the worker runs it as a stats sub job (StatsSubJob_Sort) that holds every
-// input record in memory until the sort is done (storage.Sort), so it is the
-// stats formula applied to the whole segment. Sharing Stats means
-// dataCoord.taskResource.statsMemoryFactor governs sort compaction too; this
-// helper exists so that is visible at the call site instead of implied.
-func SortCompaction(segmentSize int64) taskcommon.Resource {
-	return Stats(segmentSize)
+// SortCompaction retains the whole segment, including when run as a stats job.
+func SortCompaction(segmentSize int64, schema *schemapb.CollectionSchema, buildJSON bool) taskcommon.Resource {
+	factor := paramtable.Get().DataCoordCfg.TaskResourceSortMemoryFactor.GetAsFloat()
+	r := taskcommon.Resource{CPU: StatsCPU(), Memory: scaledMemory(segmentSize, factor)}
+	return withInlineDictionary(r, schema, buildJSON, factor)
 }
 
-// MixCompaction budgets the streaming writer at min(input, segment.maxSize).
-// mergeSplit reads one segment at a time. MergeSort instead keeps a reader
-// window for every input alive beside the writer; readerBytes sums those
-// windows and must not be capped at one output segment.
-//
-// The delete maps are not streamed and come on top: each input's deltalogs
-// are loaded into a pk -> ts map (compaction.ComposeDeleteFromDeltalogs) that
-// lives while that input is read, and on the merge-sort path the maps of all
-// inputs live until the merge ends. deleteMapBytes is what the caller worked
-// out the worker holds at once (DeleteMapBytes per input, summed or maxed).
-func MixCompaction(inputSize, readerBytes, deleteMapBytes int64) taskcommon.Resource {
-	bound := paramtable.Get().DataCoordCfg.SegmentMaxSize.GetAsInt64() * 1024 * 1024
-	memory := bound
-	if inputSize > 0 {
-		memory = min(inputSize, bound)
-	}
-	return taskcommon.Resource{
-		CPU:    DefaultCPU(),
-		Memory: ClampMemory(memory + readerBytes + deleteMapBytes),
-	}
+// The estimate already includes one input working set. Only its excess
+// stays resident in addition to the scaled basis, regardless of the factor.
+func compactionMemory(basis, residentBytes int64, factor float64) int64 {
+	size := ClampMemory(basis)
+	return meta.SaturatingAdd(scaledMemory(size, factor), max(size, residentBytes)-size)
 }
 
-// CompactionReaderMemory estimates one live reader. Packed readers stream;
-// price their working buffers, not two copies of the entire input segment.
-// Use DefaultReadBufferSize as the nominal streaming budget. V2 passes it
-// to PackedRecordBatchReader. V3 ignores both the Go bufferSize and the C FFI
-// stream's batch argument; its backend reader.record_batch_max_size default
-// currently matches this budget. The factor of two allows decoding and
-// materialization beside the reader. Neither ignored FFI argument is a cap.
-// This is a scheduling estimate, NOT a physical memory bound: V2 can read a
-// row group larger than its buffer, V3 slices may retain underlying chunks,
-// variable-width rows may be skewed, and TEXT LOB decoding adds allocations.
-func CompactionReaderMemory(segment *meta.SegmentInfo, schema *schemapb.CollectionSchema) int64 {
-	size := EstimateSegmentSize(segment, schema)
-	if segment.GetStorageVersion() != storage.StorageV1 || segment.GetManifestPath() != "" {
-		window := int64(packed.DefaultReadBufferSize)
-		if size > 0 {
-			window = min(window, size)
+func MixCompaction(inputSize, residentBytes, maxSegmentSize int64, schema *schemapb.CollectionSchema, mergeSort bool) taskcommon.Resource {
+	cfg := &paramtable.Get().DataCoordCfg
+	factor := cfg.TaskResourceMergeSplitMemoryFactor.GetAsFloat()
+	if mergeSort {
+		factor = cfg.TaskResourceMergeSortMemoryFactor.GetAsFloat()
+	}
+	basis := BoundedSegmentBasis(inputSize, maxSegmentSize)
+	r := taskcommon.Resource{CPU: MixCompactionCPU(), Memory: compactionMemory(basis, residentBytes, factor)}
+	if mergeSort {
+		return withInlineDictionary(r, schema, false, factor)
+	}
+	return r
+}
+
+// BumpSchemaVersion returns both the scheduling charge and the streaming
+// basis. The charge can include a delete map or a dictionary floor, neither
+// of which may inflate a reader or writer buffer.
+func BumpSchemaVersion(segment *meta.SegmentInfo, schema *schemapb.CollectionSchema, target int64) (taskcommon.Resource, int64) {
+	factor := paramtable.Get().DataCoordCfg.TaskResourceBumpSchemaVersionMemoryFactor.GetAsFloat()
+	if size, ok := schemaAppendSize(segment, schema); ok {
+		if size == 0 {
+			return taskcommon.Resource{CPU: MixCompactionCPU(), Memory: ClampMemory(0)}, 0
 		}
-		return 2 * window
+		basis := BoundedSegmentBasis(size, target)
+		return taskcommon.Resource{CPU: MixCompactionCPU(), Memory: scaledMemory(basis, factor)}, basis
 	}
+
+	// A replacement rewrite reads one manifest and builds one delete map.
+	input := EstimateSegmentSize(segment, schema)
+	pk, _ := typeutil.GetPrimaryFieldSchema(schema)
+	basis := BoundedSegmentBasis(input, target)
+	memory := compactionMemory(basis, DeleteMapBytes(segment, pk.GetDataType()), factor)
+	r := taskcommon.Resource{CPU: MixCompactionCPU(), Memory: memory}
+	return withInlineDictionary(r, schema, false, factor), basis
+}
+
+// schemaAppendSize recognizes a version-only bump (zero) or a projection
+// with bounded output widths. Partial group summaries, dropped columns and
+// unknown materializations require the full rewrite estimate.
+func schemaAppendSize(segment *meta.SegmentInfo, schema *schemapb.CollectionSchema) (int64, bool) {
+	rows := segment.GetNumOfRows()
+	if rows <= 0 || segment.GetManifestPath() == "" || len(schema.GetStructArrayFields()) != 0 {
+		return 0, false
+	}
+	stats := segment.EnsureStats()
+	present := make(map[int64]bool)
+	var covered int64
+	for _, group := range stats.GetLoadResource().GetColumnGroups() {
+		if group.GetMemorySize() <= 0 || len(group.GetFieldIds()) == 0 {
+			return 0, false
+		}
+		covered = meta.SaturatingAdd(covered, group.GetMemorySize())
+		for _, id := range group.GetFieldIds() {
+			if id >= common.StartOfUserFieldID && typeutil.GetFieldByID(schema, id) == nil {
+				return 0, false
+			}
+			present[id] = true
+		}
+	}
+	pk, err := typeutil.GetPrimaryFieldSchema(schema)
+	if err != nil || !present[pk.GetFieldID()] || covered != stats.GetInsertBinlogSize() ||
+		(!present[common.RowIDField] && !present[common.TimeStampField]) {
+		return 0, false
+	}
+	var output int64
+	for _, field := range schema.GetFields() {
+		if common.IsSystemField(field.GetFieldID()) || present[field.GetFieldID()] {
+			continue
+		}
+		size, _, ok := fieldsize.SchemaFieldSize(field, rows)
+		if !ok || size <= 0 {
+			return 0, false
+		}
+		output = meta.SaturatingAdd(output, size)
+	}
+	if output == 0 {
+		return 0, true
+	}
+	// The additive reader uses one RowID or timestamp anchor and only the
+	// stored inputs of missing functions. Count shared inputs once.
+	input := meta.SaturatingMul(rows, 8)
+	seen := make(map[int64]bool)
+	for _, fn := range schema.GetFunctions() {
+		for _, id := range fn.GetOutputFieldIds() {
+			if present[id] {
+				continue
+			}
+			for _, fieldID := range fn.GetInputFieldIds() {
+				if present[fieldID] && !seen[fieldID] {
+					input = meta.SaturatingAdd(input, EstimateFieldSize(segment, schema, fieldID))
+					seen[fieldID] = true
+				}
+			}
+		}
+	}
+	return max(input, output), true
+}
+
+// CompactionReaderMemory returns the unsplittable working set of a V1 reader.
+func CompactionReaderMemory(segment *meta.SegmentInfo, schema *schemapb.CollectionSchema) int64 {
+	if segment.GetStorageVersion() != storage.StorageV1 || segment.GetManifestPath() != "" {
+		return 0
+	}
+	size := EstimateSegmentSize(segment, schema)
 	// V1 retains the encoded binlog while decoding it, one chunk per field.
-	fallback := 2 * size
+	fallback := meta.SaturatingMul(2, size)
 	if len(segment.GetBinlogs()) == 0 {
 		return fallback
 	}
@@ -195,9 +351,9 @@ func CompactionReaderMemory(segment *meta.SegmentInfo, schema *schemapb.Collecti
 			if binlog.GetMemorySize() <= 0 || binlog.GetLogSize() <= 0 {
 				return fallback
 			}
-			window = max(window, binlog.GetMemorySize()+binlog.GetLogSize())
+			window = max(window, meta.SaturatingAdd(binlog.GetMemorySize(), binlog.GetLogSize()))
 		}
-		memory += window
+		memory = meta.SaturatingAdd(memory, window)
 	}
 	return memory
 }
@@ -221,28 +377,51 @@ func DeleteMapBytes(segment *meta.SegmentInfo, pkType schemapb.DataType) int64 {
 	return max(size, 0)
 }
 
-// L0Compaction: the worker (compactor/l0_compactor.go) loads every
-// input delta log into memory before applying it batch by batch (deltaSize,
-// times the factor), and loads the target segments' PK stats logs in batches
-// to build their bloom filters (loadBF). statsSize sums all targets, so it is
-// conservative across batches.
+// L0Basis includes every target filter because filtering overlaps delete I/O.
+// The admission floor must not enlarge the worker's read or write batches.
+func L0Basis(deltaSize, statsSize int64) int64 {
+	return meta.SaturatingAdd(deltaSize, statsSize)
+}
+
 func L0Compaction(deltaSize, statsSize int64) taskcommon.Resource {
+	basis := L0Basis(deltaSize, statsSize)
 	return taskcommon.Resource{
-		CPU:    DefaultCPU(),
-		Memory: ClampMemory(scaled(deltaSize, paramtable.Get().DataCoordCfg.TaskResourceL0CompactionMemoryFactor.GetAsFloat()) + statsSize),
+		CPU:    L0CompactionCPU(),
+		Memory: scaledMemory(basis, paramtable.Get().DataCoordCfg.TaskResourceL0CompactionMemoryFactor.GetAsFloat()),
 	}
 }
 
-// ClusteringCompaction: the worker (compactor/clustering_compactor.go)
-// buckets its input in memory and flushes buckets once the buffer reaches
-// dataNode.clusteringCompaction.memoryBufferRatio of the machine, so it never
-// holds more than its input. The input is the estimate; the machine share is
-// not applied, so for an input larger than that share this is an upper bound.
-func ClusteringCompaction(inputSize int64) taskcommon.Resource {
-	return taskcommon.Resource{
-		CPU:    max(paramtable.Get().DataCoordCfg.TaskResourceClusteringCompactionCPU.GetAsInt64(), 1),
-		Memory: ClampMemory(inputSize),
+// CompactionInputSize requires a complete estimate. A partial sum would
+// underprice every reader and output when one segment has no size information.
+func CompactionInputSize(segments []*meta.SegmentInfo, schema *schemapb.CollectionSchema) int64 {
+	var total int64
+	for _, segment := range segments {
+		if segment == nil {
+			return 0
+		}
+		size := EstimateSegmentSize(segment, schema)
+		if size <= 0 {
+			return 0
+		}
+		total = meta.SaturatingAdd(total, size)
 	}
+	return total
+}
+
+// Scalar clustering counts distinct
+// keys across the full input, even when it spans multiple target segments.
+// The worker still sizes its I/O batches from the bounded segment basis.
+func ClusteringCompaction(inputSize, maxSegmentSize int64, key *schemapb.FieldSchema) taskcommon.Resource {
+	cfg := &paramtable.Get().DataCoordCfg
+	basis := BoundedSegmentBasis(inputSize, maxSegmentSize)
+	factor := cfg.TaskResourceVectorClusteringMemoryFactor.GetAsFloat()
+	if key != nil && !typeutil.IsVectorType(key.GetDataType()) {
+		factor = cfg.TaskResourceScalarClusteringMemoryFactor.GetAsFloat()
+		if inputSize > 0 {
+			basis = inputSize
+		}
+	}
+	return taskcommon.Resource{CPU: ClusteringCompactionCPU(), Memory: scaledMemory(basis, factor)}
 }
 
 // Analyze: the worker (index/task_analyze.go) trains on the raw
@@ -252,39 +431,42 @@ func ClusteringCompaction(inputSize int64) taskcommon.Resource {
 func Analyze(rawDataSize int64) taskcommon.Resource {
 	return taskcommon.Resource{
 		CPU:    max(paramtable.Get().DataCoordCfg.TaskResourceAnalyzeCPU.GetAsInt64(), 1),
-		Memory: ClampMemory(scaled(rawDataSize, paramtable.Get().DataCoordCfg.TaskResourceAnalyzeMemoryFactor.GetAsFloat())),
+		Memory: scaledMemory(rawDataSize, paramtable.Get().DataCoordCfg.TaskResourceAnalyzeMemoryFactor.GetAsFloat()),
 	}
 }
 
-// Import: the worker (importv2/task_import.go) submits every file
-// of the task to its exec pool at once and each file allocates one read buffer,
-// so the task holds the buffers of all its files (ImportBufferedBytes); the
-// factor covers the batch being serialized and uploaded while the next one is
-// read, so it applies to rowBytes only. fixedBytes are reservations that do
-// not grow while a batch is in flight, such as the delete budgets of a
-// snapshot-source task, and are added as they are.
-//
-// The worker bounds this task further: every import reader reserves from one
-// allocator that keeps all import buffers on the machine under
-// dataNode.import.memoryLimitPercentage of it. That bound depends on the node,
-// so it is not applied here but at placement (ImportTaskNodeMemoryShare).
-func Import(rowBytes, fixedBytes int64) taskcommon.Resource {
+// Snapshot delete reservations are independent of the row working set.
+func importResource(basis, fixedBytes int64, factor float64) taskcommon.Resource {
 	return taskcommon.Resource{
-		CPU:    DefaultCPU(),
-		Memory: ClampMemory(scaled(rowBytes, paramtable.Get().DataCoordCfg.TaskResourceImportMemoryFactor.GetAsFloat()) + fixedBytes),
+		CPU:    ImportCPU(),
+		Memory: meta.SaturatingAdd(scaledMemory(basis, factor), fixedBytes),
 	}
 }
 
-// PreImport: the worker (importv2/task_preimport.go) reads every
-// file in parallel with one base buffer each and keeps nothing, so there is no
-// in-flight sync to cover. A snapshot-source pre-import reserves each reader
-// from the import allocator (reserveSnapshotRead), so ImportNodeMemoryShare
-// bounds it too; a plain pre-import does not go through the allocator.
-func PreImport(bufferedBytes int64) taskcommon.Resource {
-	return taskcommon.Resource{
-		CPU:    DefaultCPU(),
-		Memory: ClampMemory(bufferedBytes),
-	}
+func PreImportV2(target, fixedBytes int64) taskcommon.Resource {
+	return importResource(BoundedSegmentBasis(0, target), fixedBytes, paramtable.Get().DataCoordCfg.TaskResourcePreImportV2MemoryFactor.GetAsFloat())
+}
+
+func ImportV2(basis, fixedBytes int64) taskcommon.Resource {
+	return importResource(basis, fixedBytes, paramtable.Get().DataCoordCfg.TaskResourceImportV2MemoryFactor.GetAsFloat())
+}
+
+func PreImportV3Scan(target int64) taskcommon.Resource {
+	return importResource(BoundedSegmentBasis(0, target), 0, paramtable.Get().DataCoordCfg.TaskResourcePreImportV3MemoryFactor.GetAsFloat())
+}
+
+// Only Parquet metadata reads need a footer. Other formats pay the minimum.
+func PreImportV3Metadata(footerBytes int64) taskcommon.Resource {
+	factor := paramtable.Get().DataCoordCfg.TaskResourcePreImportV3MetadataMemoryFactor.GetAsFloat()
+	return taskcommon.Resource{CPU: ImportCPU(), Memory: ClampMemory(scaled(footerBytes, factor))}
+}
+
+func Reshard(sourceBytes, target int64) taskcommon.Resource {
+	return importResource(BoundedSegmentBasis(sourceBytes, target), 0, paramtable.Get().DataCoordCfg.TaskResourceReshardMemoryFactor.GetAsFloat())
+}
+
+func ImportV3(sourceBytes, target int64) taskcommon.Resource {
+	return importResource(BoundedSegmentBasis(sourceBytes, target), 0, paramtable.Get().DataCoordCfg.TaskResourceImportV3MemoryFactor.GetAsFloat())
 }
 
 // ImportNodeMemoryShare is the fraction of a worker's memory that the import
@@ -296,54 +478,16 @@ func ImportNodeMemoryShare() float64 {
 	return paramtable.Get().DataNodeCfg.ImportMemoryLimitPercentage.GetAsFloat() / 100
 }
 
-// ImportTaskNodeMemoryShare bounds an import task on a node. The allocator
-// bounds only the read buffers (ImportNodeMemoryShare); every batch read is
-// also hashed into a copy that waits for an asynchronous sync while the next
-// batch is read, and those copies are not reserved from the allocator. Their
-// only bound is the sync dispatcher's node-wide pending-task semaphore, which
-// cannot be attributed to one task, so the same importMemoryFactor that the
-// estimate applies to the buffers covers them here too. A larger sync backlog
-// can use more memory than the estimate.
+// ImportTaskNodeMemoryShare applies only to snapshot import reservations.
 func ImportTaskNodeMemoryShare() float64 {
-	return ImportNodeMemoryShare() * paramtable.Get().DataCoordCfg.TaskResourceImportMemoryFactor.GetAsFloat()
-}
-
-// ImportBufferedBytes is what the read buffers of one import task hold: one
-// buffer per file, each bounded by the file it reads, because a buffer never
-// fills beyond its file. A task with no files listed yet, or a file whose size
-// is not known, is charged a whole buffer.
-func ImportBufferedBytes(fileStats []*datapb.ImportFileStats, perFileBuffer int64) int64 {
-	if len(fileStats) == 0 {
-		return perFileBuffer
-	}
-	var buffered int64
-	for _, stat := range fileStats {
-		size := stat.GetTotalMemorySize()
-		if size <= 0 || size > perFileBuffer {
-			size = perFileBuffer
-		}
-		buffered += size
-	}
-	return buffered
-}
-
-// ImportV3 prices a reshard or an import v3 merge on the working
-// set the reshardmem model computes for it (reshardWorkingSet /
-// importV3WorkingSet). The model is shared with the worker's own budgeting and
-// already carries its expansion factor, so no further factor is applied: the
-// worker books exactly what the model says it holds.
-func ImportV3(workingSet int64) taskcommon.Resource {
-	return taskcommon.Resource{
-		CPU:    DefaultCPU(),
-		Memory: ClampMemory(workingSet),
-	}
+	return paramtable.Get().DataCoordCfg.TaskResourceImportV2MemoryFactor.GetAsFloat() * ImportNodeMemoryShare()
 }
 
 // CopySegment returns the shared scheduling budget for export and restore copies.
 func CopySegment() taskcommon.Resource {
 	return taskcommon.Resource{
 		CPU:    DefaultCPU(),
-		Memory: ClampMemory(paramtable.Get().DataCoordCfg.TaskResourceCopySegmentMemory.GetAsSize()),
+		Memory: scaledMemory(paramtable.Get().DataCoordCfg.TaskResourceCopySegmentMemory.GetAsSize(), paramtable.Get().DataCoordCfg.TaskResourceCopySegmentMemoryFactor.GetAsFloat()),
 	}
 }
 
@@ -355,8 +499,8 @@ func CopySegment() taskcommon.Resource {
 // configured budget rather than a formula.
 func ExternalRefresh() taskcommon.Resource {
 	return taskcommon.Resource{
-		CPU:    DefaultCPU(),
-		Memory: ClampMemory(paramtable.Get().DataCoordCfg.TaskResourceExternalRefreshMemory.GetAsSize()),
+		CPU:    ExternalRefreshCPU(),
+		Memory: scaledMemory(paramtable.Get().DataCoordCfg.TaskResourceExternalRefreshMemory.GetAsSize(), paramtable.Get().DataCoordCfg.TaskResourceExternalRefreshMemoryFactor.GetAsFloat()),
 	}
 }
 

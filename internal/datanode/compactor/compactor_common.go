@@ -18,225 +18,189 @@ package compactor
 
 import (
 	"context"
-	"fmt"
+	"maps"
 	"sort"
-	"strconv"
-	"sync"
 	"time"
 
 	"github.com/samber/lo"
-	"go.opentelemetry.io/otel"
-	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/compaction"
+	"github.com/milvus-io/milvus/internal/datanode/taskcost"
 	"github.com/milvus-io/milvus/internal/datanode/util"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
-	"github.com/milvus-io/milvus/internal/util/analyzer"
-	"github.com/milvus-io/milvus/internal/util/fileresource"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
-	"github.com/milvus-io/milvus/internal/util/indexcgowrapper"
 	"github.com/milvus-io/milvus/pkg/v3/common"
-	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 const compactionBatchSize = 100
 
-func createTextIndex(ctx context.Context,
-	cm storage.ChunkManager,
-	plan *datapb.CompactionPlan,
-	compactionParams compaction.Params,
-	storageVersion int64,
-	collectionID int64,
-	partitionID int64,
-	segmentID int64,
-	taskID int64,
-	segment *datapb.CompactionSegment,
-) (map[int64]*datapb.TextIndexStats, error) {
-	log := mlog.With(
-		mlog.FieldCollectionID(collectionID),
-		mlog.FieldPartitionID(partitionID),
-		mlog.FieldSegmentID(segmentID),
-	)
+// compactionTargetSegmentSize returns the plan's target output segment size in
+// bytes, falling back to DataCoord.SegmentMaxSize when the plan omits it.
+func compactionTargetSegmentSize(plan *datapb.CompactionPlan) int64 {
+	return taskcost.SegmentBasis(plan.GetMaxSize())
+}
 
-	fieldBinlogs := lo.GroupBy(segment.GetInsertLogs(), func(binlog *datapb.FieldBinlog) int64 {
-		return binlog.GetFieldID()
-	})
+// compactionReadBasis returns the I/O basis supplied by DataCoord. Admission
+// can include other resident data, such as a scalar clustering histogram.
+// Older plans use the input size capped at the output target, or the target
+// alone if the input size is unknown.
+func compactionReadBasis(plan *datapb.CompactionPlan) int64 {
+	if basis := plan.GetReadBasisBytes(); basis > 0 {
+		return basis
+	}
+	targetSize := compactionTargetSegmentSize(plan)
+	var totalBinlogBytes int64
+	for _, seg := range plan.GetSegmentBinlogs() {
+		size := taskcost.BinlogBytes(seg.GetFieldBinlogs())
+		if size <= 0 {
+			totalBinlogBytes = 0
+			break
+		}
+		if size >= targetSize-totalBinlogBytes {
+			return targetSize
+		}
+		totalBinlogBytes += size
+	}
+	if input := taskcost.InputBytes(totalBinlogBytes, plan.GetTotalRows(), plan.GetSchema()); input > 0 {
+		return min(input, targetSize)
+	}
+	return targetSize
+}
 
-	getInsertFiles := func(fieldID int64) ([]string, error) {
-		if storageVersion == storage.StorageV2 || storageVersion == storage.StorageV3 {
-			return []string{}, nil
+// compactionTextIndexes owns the build plan for sorted outputs. On rotation
+// only resident columns are ready. Storage-backed fields need the final LOB
+// manifest, which becomes available after all source rows have been counted.
+type compactionTextIndexes struct {
+	cm                        storage.ChunkManager
+	plan                      *datapb.CompactionPlan
+	params                    compaction.Params
+	collectionID, partitionID int64
+	fields                    []*schemapb.FieldSchema
+	reusable                  []*schemapb.FieldSchema
+	columns                   util.SortedTextColumns
+	pending                   map[int64]map[int64]*datapb.TextIndexStats
+	elapsed                   time.Duration
+}
+
+func newCompactionTextIndexes(cm storage.ChunkManager, plan *datapb.CompactionPlan, params compaction.Params, collectionID, partitionID int64) *compactionTextIndexes {
+	return &compactionTextIndexes{
+		cm:           cm,
+		plan:         plan,
+		params:       params,
+		collectionID: collectionID,
+		partitionID:  partitionID,
+		fields:       util.TextIndexFields(plan.GetSchema()),
+		reusable:     util.ReusableTextFields(plan.GetSchema()),
+	}
+}
+
+func (t *compactionTextIndexes) build(ctx context.Context, segment *datapb.CompactionSegment, fields []*schemapb.FieldSchema, columns util.SortedTextColumns) (map[int64]*datapb.TextIndexStats, error) {
+	if len(fields) == 0 {
+		return nil, ctx.Err()
+	}
+	plugin, err := hookutil.GetCPluginContext(t.plan.GetPluginContext(), t.collectionID)
+	if err != nil {
+		return nil, err
+	}
+	build := util.FieldIndexBuild{
+		IndexSource: util.IndexSource{
+			StorageVersion: segment.GetStorageVersion(),
+			Manifest:       segment.GetManifest(),
+			InsertLogs:     segment.GetInsertLogs(),
+			StorageConfig:  t.params.StorageConfig,
+			CollectionID:   t.collectionID,
+			PartitionID:    t.partitionID,
+			SegmentID:      segment.GetSegmentID(),
+			PluginContext:  plugin,
+		},
+		Schema:         t.plan.GetSchema(),
+		Resources:      t.plan.GetFileResources(),
+		BuildID:        t.plan.GetPlanID(),
+		Rows:           segment.GetNumOfRows(),
+		ScalarVersion:  t.plan.GetCurrentScalarIndexVersion(),
+		MemoryBytes:    t.params.TaskMemoryBytes,
+		ReadBasisBytes: compactionReadBasis(t.plan),
+	}
+	return build.BuildText(ctx, t.cm, fields, columns)
+}
+
+func (t *compactionTextIndexes) capture(record storage.Record) {
+	for _, field := range t.reusable {
+		id := field.GetFieldID()
+		t.columns.Append(id, record.Column(id))
+	}
+}
+
+func (t *compactionTextIndexes) buildResident(ctx context.Context, segment *datapb.CompactionSegment) error {
+	columns := t.columns
+	defer columns.Release()
+	if segment.GetNumOfRows() == 0 {
+		return nil
+	}
+	var ready []*schemapb.FieldSchema
+	for _, field := range t.fields {
+		if len(columns[field.GetFieldID()]) > 0 {
+			ready = append(ready, field)
 		}
-		binlogs, ok := fieldBinlogs[fieldID]
-		if !ok {
-			return nil, merr.WrapErrParameterInvalidMsg("field binlog not found for field %d", fieldID)
-		}
-		result := make([]string, 0, len(binlogs))
-		for _, binlog := range binlogs {
-			for _, file := range binlog.GetBinlogs() {
-				result = append(result, metautil.BuildInsertLogPath(compactionParams.StorageConfig.GetRootPath(),
-					collectionID, partitionID, segmentID, fieldID, file.GetLogID()))
+	}
+	if len(ready) == 0 {
+		return nil
+	}
+	start := time.Now()
+	stats, err := t.build(ctx, segment, ready, columns)
+	t.elapsed += time.Since(start)
+	if err != nil {
+		return err
+	}
+	if t.pending == nil {
+		t.pending = make(map[int64]map[int64]*datapb.TextIndexStats)
+	}
+	t.pending[segment.GetSegmentID()] = stats
+	return nil
+}
+
+// finish publishes all fields together, after the LOB manifest is final.
+func (t *compactionTextIndexes) finish(ctx context.Context, segment *datapb.CompactionSegment, columns util.SortedTextColumns) error {
+	id := segment.GetSegmentID()
+	resident := t.pending[id]
+	fields := t.fields
+	if len(resident) > 0 {
+		fields = nil
+		for _, field := range t.fields {
+			if resident[field.GetFieldID()] == nil {
+				fields = append(fields, field)
 			}
 		}
-		return result, nil
 	}
-
-	newStorageConfig, err := util.ParseStorageConfig(compactionParams.StorageConfig)
+	stats, err := t.build(ctx, segment, fields, columns)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	pluginContext, err := hookutil.GetCPluginContext(plan.GetPluginContext(), collectionID)
-	if err != nil {
-		return nil, err
+	if stats == nil {
+		stats = resident
+	} else {
+		maps.Copy(stats, resident)
 	}
-	textFields := lo.Filter(typeutil.GetAllFieldSchemas(plan.GetSchema()), func(field *schemapb.FieldSchema, _ int) bool {
-		return typeutil.IsTextMatchEnabled(field)
-	})
-	structSources, err := util.StructTextIndexSources(ctx, plan.GetSchema(), util.TextIndexSource{
-		StorageVersion: storageVersion, Manifest: segment.GetManifest(), InsertLogs: segment.GetInsertLogs(),
-		StorageConfig: compactionParams.StorageConfig, CollectionID: collectionID, PartitionID: partitionID, SegmentID: segmentID,
-		PluginContext: pluginContext,
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	var (
-		mu            sync.Mutex
-		textIndexLogs = make(map[int64]*datapb.TextIndexStats)
-	)
-
-	eg, egCtx := errgroup.WithContext(ctx)
-
-	var analyzerExtraInfo string
-	if len(plan.GetFileResources()) > 0 && fileresource.GlobalFileManager.Mode() == fileresource.RefMode {
-		err := fileresource.GlobalFileManager.Download(ctx, cm, plan.GetFileResources()...)
+	if segment.GetManifest() != "" && len(stats) > 0 {
+		entries := packed.TextIndexStatEntries(stats, t.plan.GetCurrentScalarIndexVersion())
+		manifest, err := packed.AddStatsToManifest(segment.GetManifest(), t.params.StorageConfig, entries)
 		if err != nil {
-			return nil, err
+			return merr.Wrap(err, "failed to add text index stats to manifest")
 		}
-		defer fileresource.GlobalFileManager.Release(plan.GetFileResources()...)
-		analyzerExtraInfo, err = analyzer.BuildExtraResourceInfo(compactionParams.StorageConfig.GetRootPath(), plan.GetFileResources())
-		if err != nil {
-			return nil, err
-		}
+		segment.Manifest = manifest
 	}
-
-	for _, field := range textFields {
-		field := field
-		log.Info(ctx, "field enable match, ready to create text index", mlog.Int64("field id", field.GetFieldID()))
-
-		eg.Go(func() error {
-			var files []string
-			if structSources[field.GetFieldID()] == nil {
-				var err error
-				files, err = getInsertFiles(field.GetFieldID())
-				if err != nil {
-					return err
-				}
-			}
-
-			statsBasePath := metautil.BuildTextIndexPrefix(compactionParams.StorageConfig.GetRootPath(),
-				plan.GetPlanID(), 0, collectionID, partitionID, segmentID, field.GetFieldID())
-			if segment.GetManifest() != "" {
-				basePath, _, err := packed.UnmarshalManifestPath(segment.GetManifest())
-				if err != nil {
-					return merr.Wrap(err, "failed to unmarshal manifest path for text_index basePath")
-				}
-				statsBasePath = fmt.Sprintf("%s/_stats/text_index.%d", basePath, field.GetFieldID())
-			}
-
-			buildIndexParams := &indexcgopb.BuildIndexInfo{
-				BuildID:                   taskID,
-				CollectionID:              collectionID,
-				PartitionID:               partitionID,
-				SegmentID:                 segmentID,
-				NumRows:                   segment.GetNumOfRows(),
-				IndexVersion:              0,
-				InsertFiles:               files,
-				FieldSchema:               field,
-				StorageConfig:             newStorageConfig,
-				CurrentScalarIndexVersion: common.ClampScalarIndexVersion(plan.GetCurrentScalarIndexVersion()),
-				StorageVersion:            storageVersion,
-				Manifest:                  segment.GetManifest(),
-				StatsBasePath:             statsBasePath,
-				StoragePluginContext:      pluginContext,
-				StructTextSource:          structSources[field.GetFieldID()],
-				IndexParams: []*commonpb.KeyValuePair{
-					{Key: "index_type", Value: "INVERTED"},
-					{Key: "is_text_match", Value: "true"},
-				},
-			}
-
-			if len(analyzerExtraInfo) > 0 {
-				buildIndexParams.AnalyzerExtraInfo = analyzerExtraInfo
-			}
-
-			if storageVersion == storage.StorageV2 || storageVersion == storage.StorageV3 {
-				buildIndexParams.SegmentInsertFiles = util.GetSegmentInsertFiles(
-					segment.GetInsertLogs(),
-					compactionParams.StorageConfig,
-					collectionID,
-					partitionID,
-					segmentID)
-			}
-
-			index, err := indexcgowrapper.CreateIndex(egCtx, buildIndexParams)
-			if err != nil {
-				return err
-			}
-			defer index.Delete()
-
-			indexStats, err := index.UpLoad()
-			if err != nil {
-				return err
-			}
-
-			uploaded := make(map[string]int64)
-			for _, info := range indexStats.GetSerializedIndexInfos() {
-				uploaded[info.FileName] = info.FileSize
-			}
-
-			statsFiles := metautil.BuildStatsFilePaths(statsBasePath, lo.Keys(uploaded))
-
-			mu.Lock()
-			totalSize := lo.SumBy(lo.Values(uploaded), func(fileSize int64) int64 { return fileSize })
-			textIndexLogs[field.GetFieldID()] = &datapb.TextIndexStats{
-				FieldID:                   field.GetFieldID(),
-				Version:                   0,
-				BuildID:                   taskID,
-				Files:                     statsFiles,
-				LogSize:                   totalSize,
-				MemorySize:                totalSize,
-				CurrentScalarIndexVersion: common.ClampScalarIndexVersion(plan.GetCurrentScalarIndexVersion()),
-			}
-			mu.Unlock()
-
-			log.Info(ctx, "field enable match, create text index done",
-				mlog.FieldSegmentID(segmentID),
-				mlog.Int64("field id", field.GetFieldID()),
-				mlog.Strings("files", statsFiles),
-			)
-			return nil
-		})
-	}
-
-	if err := eg.Wait(); err != nil {
-		return nil, err
-	}
-
-	return textIndexLogs, nil
+	segment.TextStatsLogs = stats
+	delete(t.pending, id)
+	return nil
 }
 
 // V1 readers do not share compaction's schema-reconciliation contract, so filter physical fields before opening them.
@@ -591,43 +555,6 @@ func (filter *EntityFilter) isEntityExpired(entityTs typeutil.Timestamp) bool {
 
 	// filter.ttl is nanoseconds
 	return filter.ttl/int64(time.Millisecond) <= dur
-}
-
-// TODO: remove, used in test only
-func serializeWrite(ctx context.Context, allocator allocator.Interface, writer *SegmentWriter) (kvs map[string][]byte, fieldBinlogs map[int64]*datapb.FieldBinlog, err error) {
-	_, span := otel.Tracer(typeutil.DataNodeRole).Start(ctx, "serializeWrite")
-	defer span.End()
-
-	blobs, tr, err := writer.SerializeYield()
-	startID, _, err := allocator.Alloc(uint32(len(blobs)))
-	if err != nil {
-		return nil, nil, err
-	}
-
-	kvs = make(map[string][]byte)
-	fieldBinlogs = make(map[int64]*datapb.FieldBinlog)
-	for i := range blobs {
-		// Blob Key is generated by Serialize from int64 fieldID in collection schema, which won't raise error in ParseInt
-		fID, _ := strconv.ParseInt(blobs[i].GetKey(), 10, 64)
-		key, _ := binlog.BuildLogPath(storage.InsertBinlog, writer.GetCollectionID(), writer.GetPartitionID(), writer.GetSegmentID(), fID, startID+int64(i))
-
-		kvs[key] = blobs[i].GetValue()
-		fieldBinlogs[fID] = &datapb.FieldBinlog{
-			FieldID: fID,
-			Binlogs: []*datapb.Binlog{
-				{
-					LogSize:       int64(len(blobs[i].GetValue())),
-					MemorySize:    blobs[i].GetMemorySize(),
-					LogPath:       key,
-					EntriesNum:    blobs[i].RowNum,
-					TimestampFrom: tr.GetMinTimestamp(),
-					TimestampTo:   tr.GetMaxTimestamp(),
-				},
-			},
-		}
-	}
-
-	return
 }
 
 func getTTLFieldID(schema *schemapb.CollectionSchema) int64 {

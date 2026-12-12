@@ -16,15 +16,8 @@
 
 package bulkimport
 
-// This file owns the derivation of Import V3 execution plans. The live
-// configuration those derivations read is loaded in exactly one place,
-// loadImportV3Config, so Planning and dispatch derive the writer layout, the
-// fan-in and the slot charge from the same explicit snapshot instead of 16
-// hidden Params reads. DataCoord's planners use the pure helpers for
-// validation and slot sizing; the task adapters (import_task_reshard_v3.go,
-// import_task_import_v3.go) use them to
-// rebuild the plan at dispatch. No planning object is written to object
-// storage: the plan is re-derived from durable records on every consumer.
+// Planning and dispatch use getImportV3Config to snapshot the writer layout,
+// merge fan-in and legacy slot conversion parameters.
 
 import (
 	"math"
@@ -37,7 +30,6 @@ import (
 	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
-	"github.com/milvus-io/milvus/internal/util/importutilv2/reshardmem"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	importv3pb "github.com/milvus-io/milvus/pkg/v3/proto/importv3pb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -45,12 +37,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-// importV3Config is the explicit, single-read snapshot of the live
-// configuration the Import V3 plan derivations consume. Every value here is
-// refreshable (paramtable) and both Planning and dispatch re-derive their
-// plan on every tick, so the snapshot is loaded per derivation
-// (loadImportV3Config) rather than cached at package scope: a cached copy
-// would pin a hot-refreshed value and let the charge drift from the run.
+// importV3Config captures the live writer and packing settings for one plan.
 type importV3Config struct {
 	// Storage / writer layout.
 	storageVersion          int64
@@ -66,18 +53,10 @@ type importV3Config struct {
 	fragmentSizeInMBRaw      string
 	maxSizeInMBPerImportTask int64
 
-	// Fan-in and slot sizing.
-	fragmentMergeFanIn           int
-	importBaseBufferSize         int64
-	workerSlotUnit               int64
-	buildParallel                int64
-	reshardFlushConcurrency      int64
-	reshardMemoryExpansionFactor float64
-	reshardResidentBucketCap     int64
+	// Merge fan-in.
+	fragmentMergeFanIn int
 }
 
-// getImportV3Config reads every Param the Import V3 plan factory and the
-// slot/log-range calculations consume, in one place.
 func getImportV3Config() importV3Config {
 	return importV3Config{
 		storageVersion:          importStorageVersion(false),
@@ -92,13 +71,7 @@ func getImportV3Config() importV3Config {
 		fragmentSizeInMBRaw:      Params.DataCoordCfg.ImportFragmentSizeInMB.GetValue(),
 		maxSizeInMBPerImportTask: Params.DataCoordCfg.MaxSizeInMBPerImportTask.GetAsInt64(),
 
-		fragmentMergeFanIn:           Params.DataCoordCfg.FragmentMergeFanIn.GetAsInt(),
-		importBaseBufferSize:         Params.DataNodeCfg.ImportBaseBufferSize.GetAsInt64(),
-		workerSlotUnit:               Params.DataNodeCfg.WorkerSlotUnit.GetAsInt64(),
-		buildParallel:                Params.DataNodeCfg.BuildParallel.GetAsInt64(),
-		reshardFlushConcurrency:      Params.DataCoordCfg.ReshardFlushConcurrency.GetAsInt64(),
-		reshardMemoryExpansionFactor: Params.DataCoordCfg.ReshardMemoryExpansionFactor.GetAsFloat(),
-		reshardResidentBucketCap:     Params.DataCoordCfg.ReshardResidentBucketCap.GetAsInt64(),
+		fragmentMergeFanIn: Params.DataCoordCfg.FragmentMergeFanIn.GetAsInt(),
 	}
 }
 
@@ -108,9 +81,10 @@ func writerSpec(segmentSchema *schemapb.CollectionSchema, cfg importV3Config) (*
 	spec := &importv3pb.WriterSpec{
 		StorageVersion: cfg.storageVersion,
 		Format:         cfg.storageFormat,
-		V2:             &importv3pb.V2PackedIOConfig{BufferSize: packed.DefaultWriteBufferSize, MultipartSize: packed.DefaultMultiPartUploadSize},
-		BloomType:      cfg.bloomType,
-		BloomFpp:       cfg.bloomFpp,
+		// Older DataNodes still require the buffer size in the wire plan.
+		V2:        &importv3pb.V2PackedIOConfig{BufferSize: packed.DefaultWriteBufferSize, MultipartSize: packed.DefaultMultiPartUploadSize},
+		BloomType: cfg.bloomType,
+		BloomFpp:  cfg.bloomFpp,
 	}
 	for _, field := range typeutil.GetAllFieldSchemas(segmentSchema) {
 		if field.GetDataType() == schemapb.DataType_Text {
@@ -172,27 +146,21 @@ func reshardPlan(job ImportJob, p *datapb.ReshardTask, cfg importV3Config) (*imp
 	}, nil
 }
 
-// importPlan re-derives the complete execution input of one ImportTaskV3 and
-// its slot charge from durable records and the configuration snapshot. Both
-// derive from the same fan-in computation, so the charged slot and the merge
-// that runs always agree.
-func importPlan(job ImportJob, p *datapb.ImportTaskV3, cfg importV3Config) (*importv3pb.ImportTaskPlan, int64, error) {
+// importPlan derives the execution plan from durable records and the current writer settings.
+func importPlan(job ImportJob, p *datapb.ImportTaskV3, cfg importV3Config) (*importv3pb.ImportTaskPlan, error) {
 	if p.GetRows() <= 0 {
-		return nil, 0, merr.WrapErrImportSysFailedMsg("import v3 task %d has no planned rows", p.GetTaskId())
+		return nil, merr.WrapErrImportSysFailedMsg("import v3 task %d has no planned rows", p.GetTaskId())
 	}
 	backup := importutilv2.IsBackup(job.GetOptions())
 	segmentSchema := typeutil.AppendSystemFields(job.GetSchema())
 	if err := validateImportV3StorageVersion(segmentSchema, cfg.storageVersion); err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	spec, err := writerSpec(segmentSchema, cfg)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	fanIn := getImportV3FanIn(cfg.fragmentMergeFanIn, len(p.GetFragments()))
-	slot := calculateImportTaskV3Slot(importSlotModel(cfg),
-		reshardmem.MemoryPerSlot(cfg.workerSlotUnit, cfg.buildParallel), packed.DefaultWriteBufferSize,
-		textWriterBuffer(cfg, job.GetSchema()), fanIn)
 	return &importv3pb.ImportTaskPlan{
 		PartitionId:      p.GetPartitionId(),
 		Fragments:        p.GetFragments(),
@@ -203,93 +171,7 @@ func importPlan(job ImportJob, p *datapb.ImportTaskV3, cfg importV3Config) (*imp
 		DataTs:           job.GetDataTs(),
 		CollectionId:     job.GetCollectionID(),
 		Backup:           backup,
-	}, slot, nil
-}
-
-// reshardSlot derives the reshard task's slot charge from the frozen job and
-// the configuration snapshot: the same job-level inputs the DataNode reshard
-// run is budgeted with. It is recomputed at dispatch (and by the scheduler)
-// instead of being persisted, so a refreshable-config change cannot make the
-// charge drift from the run.
-func reshardSlot(job ImportJob, cfg importV3Config) int64 {
-	workingSet, err := reshardWorkingSet(job, cfg)
-	if err != nil {
-		// Planning rejects an invalid fragment size before any task exists; a
-		// later refresh to an invalid value must still yield a positive charge.
-		return 1
-	}
-	return calculateImportV3Slots(workingSet, reshardmem.MemoryPerSlot(cfg.workerSlotUnit, cfg.buildParallel))
-}
-
-// reshardWorkingSet is the bytes one reshard run of job holds on the worker
-// under cfg: the reshardmem model's working set (the GC-scaled resident set,
-// the prepare pipeline and one sort copy; see calculateReshardTaskSlot). It is
-// the single number both the slot charge (reshardSlot) and the cpu/memory
-// estimate (reshardTask.GetTaskResource) are derived from. It fails only on an
-// invalid fragment size.
-func reshardWorkingSet(job ImportJob, cfg importV3Config) (int64, error) {
-	fragmentSize, err := importFragmentSizeBytes(cfg)
-	if err != nil {
-		return 0, err
-	}
-	model := reshardmem.Model{
-		ReadBuffer:       cfg.importBaseBufferSize,
-		FragmentTarget:   fragmentSize,
-		FlushConcurrency: cfg.reshardFlushConcurrency,
-		ExpansionFactor:  cfg.reshardMemoryExpansionFactor,
-	}
-	return model.WorkingSet(
-		int64(len(job.GetVchannels())*len(job.GetPartitionIDs())),
-		cfg.reshardResidentBucketCap,
-		int64(len(typeutil.GetAllFieldSchemas(importutilv2.FragmentSchema(job.GetSchema(), importutilv2.IsBackup(job.GetOptions()))))),
-	), nil
-}
-
-// importSlotModel is the deployment-dependent part of the ImportTaskV3 charge:
-// the merge's read buffer and the same expansion factor the reshard charge uses.
-// A merge never spills, so the fragment target and the flush concurrency play no
-// part.
-func importSlotModel(cfg importV3Config) reshardmem.Model {
-	return reshardmem.Model{
-		ReadBuffer:      cfg.importBaseBufferSize,
-		ExpansionFactor: cfg.reshardMemoryExpansionFactor,
-	}
-}
-
-// importSlot derives the ImportTaskV3 slot charge from the fan-in that
-// importPlan computes from the same fragment count under the same config, so
-// the charged slot and the merge that runs always agree.
-func importSlot(fragmentCount int, cfg importV3Config, schema *schemapb.CollectionSchema) int64 {
-	return calculateImportV3Slots(importV3WorkingSet(fragmentCount, cfg, schema),
-		reshardmem.MemoryPerSlot(cfg.workerSlotUnit, cfg.buildParallel))
-}
-
-// importV3WorkingSet is the bytes one ImportTaskV3 (final merge) run holds on
-// the worker: the reshardmem model's import working set for the fan-in that
-// importPlan computes from the same fragment count, plus the LOB writer buffers
-// of the schema's TEXT columns (see calculateImportTaskV3Slot). Both the slot
-// charge (importSlot) and the cpu/memory estimate
-// (importTaskV3.GetTaskResource) derive from it.
-func importV3WorkingSet(fragmentCount int, cfg importV3Config, schema *schemapb.CollectionSchema) int64 {
-	fanIn := getImportV3FanIn(cfg.fragmentMergeFanIn, fragmentCount)
-	return importSlotModel(cfg).ImportWorkingSet(packed.DefaultWriteBufferSize, textWriterBuffer(cfg, schema), fanIn)
-}
-
-// textWriterBuffer is the LOB writer buffer the final merge keeps per TEXT
-// column: each column stages up to textFlushThresholdBytes before flushing to
-// its LOB file. The staged bytes live beside the converted batch, whose TEXT
-// column is only a reference, so ImportWorkingSet has to charge them separately.
-func textWriterBuffer(cfg importV3Config, schema *schemapb.CollectionSchema) int64 {
-	if schema == nil {
-		return 0
-	}
-	var columns int64
-	for _, field := range typeutil.GetAllFieldSchemas(schema) {
-		if field.GetDataType() == schemapb.DataType_Text {
-			columns++
-		}
-	}
-	return columns * cfg.textFlushThresholdBytes
+	}, nil
 }
 
 // validateImportV3StorageVersion fails a TEXT collection when the given storage
@@ -351,21 +233,17 @@ func importV3LogRangeWidth(writerSpec *importv3pb.WriterSpec, bm25Fields int) (i
 }
 
 // getImportV3FanIn is the fan-in written into a per-segment task plan.
-// A segment never opens more readers than it has fragments, so slot estimation
-// charges only for the readers that can actually run instead of the global
-// configured maximum.
+// Keep the plan field in its supported range for consumers of the persisted plan.
 func getImportV3FanIn(configured, fragmentCount int) int {
 	fanIn := configured
 	if fragmentCount > 0 && fragmentCount < fanIn {
 		fanIn = fragmentCount
 	}
 	// fragmentMergeFanIn is refreshable but only range-checked at startup, so
-	// clamp the upper bound here too; MergeExecutor rejects fan-in > 1024.
+	// clamp the persisted value to the same upper bound.
 	if fanIn > 1024 {
 		fanIn = 1024
 	}
-	// MergeExecutor validates fan-in >= 2; a single-fragment segment still
-	// runs the normal one-head merge path with that validation intact.
 	if fanIn < 2 {
 		fanIn = 2
 	}

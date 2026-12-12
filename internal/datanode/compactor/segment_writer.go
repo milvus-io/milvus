@@ -18,25 +18,18 @@ package compactor
 
 import (
 	"context"
-	"fmt"
-	"math"
+	"slices"
 
-	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
-	"go.uber.org/atomic"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/compaction"
 	"github.com/milvus-io/milvus/internal/flushcommon/io"
 	"github.com/milvus-io/milvus/internal/storage"
-	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
-	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -69,8 +62,13 @@ type MultiSegmentWriter struct {
 	channel       string
 	batchSize     int
 	binLogMaxSize uint64
+	batchBytes    uint64
 
-	res []*datapb.CompactionSegment
+	// Only sorted outputs with resident text columns need a synchronous seal.
+	textIndexes *compactionTextIndexes
+
+	commits storage.OutputCommits[*datapb.CompactionSegment]
+	res     []*datapb.CompactionSegment
 
 	storageVersion int64
 	params         compaction.Params
@@ -115,7 +113,7 @@ func NewMultiSegmentWriter(ctx context.Context, binlogIO io.BinlogIO, allocator 
 	if len(rwOption) == 0 {
 		rwOpts = make([]storage.RwOption, 0)
 	}
-	return &MultiSegmentWriter{
+	w := &MultiSegmentWriter{
 		ctx:            ctx,
 		binlogIO:       binlogIO,
 		allocator:      allocator,
@@ -131,7 +129,14 @@ func NewMultiSegmentWriter(ctx context.Context, binlogIO io.BinlogIO, allocator 
 		storageVersion: params.StorageVersion,
 		params:         params,
 		rwOption:       rwOpts,
-	}, nil
+	}
+	return w, nil
+}
+
+// setWriteBudget caps the current output without changing segment rollover.
+func (w *MultiSegmentWriter) setWriteBudget(share int64) {
+	w.batchBytes = uint64(share)
+	w.rwOption = append(slices.Clone(w.rwOption), storage.WithBufferSize(share))
 }
 
 // SetSegmentMaxRows makes the writer start a new segment once the current one
@@ -140,49 +145,85 @@ func (w *MultiSegmentWriter) SetSegmentMaxRows(maxRows int64) {
 	w.segmentMaxRows = max(maxRows, 0)
 }
 
-func (w *MultiSegmentWriter) closeWriter() error {
-	if w.writer != nil {
-		writer := w.writer
-		w.writer = nil
-		if err := writer.Close(); err != nil {
-			return err
-		}
-
-		fieldBinlogs, statsLog, bm25Logs, manifest, expirQuantiles := writer.GetLogs()
-		rowNum := writer.GetRowNum()
-		writtenUncompressed := writer.GetWrittenUncompressed()
-
-		sortedInsertLogs := storage.SortFieldBinlogs(fieldBinlogs)
-		statslogsForStats := []*datapb.FieldBinlog{statsLog}
-		bm25LogsForStats := lo.Values(bm25Logs)
-		result := &datapb.CompactionSegment{
-			SegmentID:           w.currentSegmentID,
-			InsertLogs:          sortedInsertLogs,
-			Field2StatslogPaths: statslogsForStats,
-			NumOfRows:           rowNum,
-			Channel:             w.channel,
-			Bm25Logs:            bm25LogsForStats,
-			StorageVersion:      w.storageVersion,
-			Manifest:            manifest,
-			ExpirQuantiles:      expirQuantiles,
-			// Stats is the aggregate footprint of this output segment.
-			// The receiver copies it verbatim onto SegmentInfo.Stats and
-			// does not recompute. statsBlobSize is sourced from the
-			// writer's tracked counter (works for V2 array-emitting
-			// writers and V3 manifest-embedded-stats writers alike).
-			Stats: buildCompactionOutputStats(sortedInsertLogs, nil, writer.BinlogRecordWriter, rowNum),
-		}
-
-		w.res = append(w.res, result)
-
-		mlog.Info(w.ctx, "created new segment",
-			mlog.FieldSegmentID(w.currentSegmentID),
-			mlog.String("channel", w.channel),
-			mlog.Int64("totalRows", rowNum),
-			mlog.Uint64("totalSize", writtenUncompressed),
-			mlog.Int64("expected segment size", w.segmentSize),
-			mlog.Int64("storageVersion", w.storageVersion))
+func finalizeCompactionWriter(
+	ctx context.Context,
+	writer *storage.BinlogValueWriter,
+	segmentID typeutil.UniqueID,
+	channel string,
+	segmentSize int64,
+	storageVersion int64,
+) (*datapb.CompactionSegment, error) {
+	if err := writer.Close(); err != nil {
+		return nil, err
 	}
+
+	fieldBinlogs, statsLog, bm25Logs, manifest, expirQuantiles := writer.GetLogs()
+	rowNum := writer.GetRowNum()
+	writtenUncompressed := writer.GetWrittenUncompressed()
+
+	sortedInsertLogs := storage.SortFieldBinlogs(fieldBinlogs)
+	statslogsForStats := []*datapb.FieldBinlog{statsLog}
+	bm25LogsForStats := lo.Values(bm25Logs)
+	result := &datapb.CompactionSegment{
+		SegmentID:           segmentID,
+		InsertLogs:          sortedInsertLogs,
+		Field2StatslogPaths: statslogsForStats,
+		NumOfRows:           rowNum,
+		Channel:             channel,
+		Bm25Logs:            bm25LogsForStats,
+		StorageVersion:      storageVersion,
+		Manifest:            manifest,
+		ExpirQuantiles:      expirQuantiles,
+		// Stats is the aggregate footprint of this output segment.
+		// The receiver copies it verbatim onto SegmentInfo.Stats and
+		// does not recompute. statsBlobSize is sourced from the
+		// writer's tracked counter (works for V2 array-emitting
+		// writers and V3 manifest-embedded-stats writers alike).
+		Stats: buildCompactionOutputStats(sortedInsertLogs, nil, writer.BinlogRecordWriter, rowNum),
+	}
+
+	mlog.Info(ctx, "created new segment",
+		mlog.FieldSegmentID(segmentID),
+		mlog.String("channel", channel),
+		mlog.Int64("totalRows", rowNum),
+		mlog.Uint64("totalSize", writtenUncompressed),
+		mlog.Int64("expected segment size", segmentSize),
+		mlog.Int64("storageVersion", storageVersion))
+	return result, nil
+}
+
+func (w *MultiSegmentWriter) sealWriter() error {
+	if w.writer == nil {
+		return nil
+	}
+	writer, id := w.writer, w.currentSegmentID
+	w.writer = nil
+	ctx, channel, size, version := w.ctx, w.channel, w.segmentSize, w.storageVersion
+	finish := func() (*datapb.CompactionSegment, error) {
+		result, err := finalizeCompactionWriter(ctx, writer, id, channel, size, version)
+		if err != nil {
+			storage.AbortBinlogWriter(writer.BinlogRecordWriter)
+		}
+		return result, err
+	}
+	// Resident text columns belong to this output. Finish the writer and build
+	// its indexes before the next segment starts collecting rows.
+	if w.textIndexes == nil {
+		w.commits.Seal(finish)
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		storage.AbortBinlogWriter(writer.BinlogRecordWriter)
+		return err
+	}
+	result, err := finish()
+	if err != nil {
+		return err
+	}
+	if err := w.textIndexes.buildResident(ctx, result); err != nil {
+		return err
+	}
+	w.res = append(w.res, result)
 	return nil
 }
 
@@ -195,26 +236,33 @@ func (w *MultiSegmentWriter) rotateWriter() error {
 		return err
 	}
 
-	if err := w.closeWriter(); err != nil {
+	if err := w.sealWriter(); err != nil {
 		return err
 	}
+	if err := w.openWriter(newSegmentID); err != nil {
+		if _, prior := w.commits.Wait(); prior != nil {
+			return prior
+		}
+		return err
+	}
+	return nil
+}
 
-	chunkSize := w.binLogMaxSize
-
-	w.rwOption = append(w.rwOption,
+func (w *MultiSegmentWriter) openWriter(segmentID typeutil.UniqueID) error {
+	options := append(slices.Clone(w.rwOption),
 		storage.WithUploader(func(ctx context.Context, kvs map[string][]byte) error {
 			return w.binlogIO.Upload(ctx, kvs)
 		}),
 		storage.WithVersion(w.storageVersion),
 	)
-	rw, err := storage.NewBinlogRecordWriter(w.ctx, w.collectionID, w.partitionID, newSegmentID,
-		w.schema, w.allocator.logIDAlloc, chunkSize, w.maxRows, w.rwOption...,
+	rw, err := storage.NewBinlogRecordWriter(w.ctx, w.collectionID, w.partitionID, segmentID,
+		w.schema, w.allocator.logIDAlloc, w.binLogMaxSize, w.maxRows, options...,
 	)
 	if err != nil {
 		return err
 	}
 
-	w.currentSegmentID = newSegmentID
+	w.currentSegmentID = segmentID
 	w.currentRows = 0
 	w.writer = storage.NewBinlogValueWriter(rw, w.batchSize)
 	return nil
@@ -271,11 +319,24 @@ func (w *MultiSegmentWriter) GetCompactionSegments() []*datapb.CompactionSegment
 }
 
 func (w *MultiSegmentWriter) Write(r storage.Record) error {
+	return w.write(r, nil)
+}
+
+// A successful write can cover only a slice of the input batch. The callback
+// borrows that slice and receives its starting row in the original batch.
+type onSegmentWrite func(segmentID int64, record storage.Record, offset int)
+
+func (w *MultiSegmentWriter) write(r storage.Record, onWritten onSegmentWrite) error {
 	// A record is a whole batch, which for narrow rows is hundreds of
 	// thousands of rows. Under a row cap the batch that crosses the cap is
 	// split, so that a segment ends at segmentMaxRows rows and not one batch
 	// later.
 	for start := 0; ; {
+		if w.textIndexes != nil {
+			if err := w.ctx.Err(); err != nil {
+				return err
+			}
+		}
 		if err := w.rotateWriterOrGrowCurrent(); err != nil {
 			return err
 		}
@@ -286,10 +347,10 @@ func (w *MultiSegmentWriter) Write(r storage.Record) error {
 			end = start + int(room)
 		}
 		if start == 0 && end == r.Len() {
-			if err := w.writer.Write(r); err != nil {
+			if err := w.writeRecord(r, start, onWritten); err != nil {
 				return err
 			}
-		} else if err := w.writeSlice(r, start, end); err != nil {
+		} else if err := w.writeSlice(r, start, end, onWritten); err != nil {
 			return err
 		}
 		w.currentRows += int64(end - start)
@@ -301,7 +362,7 @@ func (w *MultiSegmentWriter) Write(r storage.Record) error {
 }
 
 // writeSlice writes rows [start, end) of r to the current segment.
-func (w *MultiSegmentWriter) writeSlice(r storage.Record, start, end int) error {
+func (w *MultiSegmentWriter) writeSlice(r storage.Record, start, end int, onWritten onSegmentWrite) error {
 	rb := storage.NewRecordBuilder(w.schema)
 	defer rb.Release()
 	if err := rb.Append(r, start, end); err != nil {
@@ -309,7 +370,20 @@ func (w *MultiSegmentWriter) writeSlice(r storage.Record, start, end int) error 
 	}
 	slice := rb.Build()
 	defer slice.Release()
-	return w.writer.Write(slice)
+	return w.writeRecord(slice, start, onWritten)
+}
+
+func (w *MultiSegmentWriter) writeRecord(r storage.Record, offset int, onWritten onSegmentWrite) error {
+	if err := w.writer.Write(r); err != nil {
+		return err
+	}
+	if onWritten != nil {
+		onWritten(w.currentSegmentID, r, offset)
+	}
+	if w.textIndexes != nil {
+		w.textIndexes.capture(r)
+	}
+	return nil
 }
 
 func (w *MultiSegmentWriter) WriteValue(v *storage.Value) error {
@@ -345,287 +419,33 @@ func (w *MultiSegmentWriter) FlushChunk() error {
 }
 
 func (w *MultiSegmentWriter) Close() error {
-	if w.writer != nil {
-		return w.closeWriter()
+	if err := w.sealWriter(); err != nil {
+		return err
 	}
-	return nil
-}
-
-type SegmentWriter struct {
-	writer  *storage.BinlogSerializeWriter
-	closers []func() (*storage.Blob, error)
-	tsFrom  typeutil.Timestamp
-	tsTo    typeutil.Timestamp
-
-	pkstats   *storage.PrimaryKeyStats
-	bm25Stats map[int64]*storage.BM25Stats
-
-	segmentID    int64
-	partitionID  int64
-	collectionID int64
-	sch          *schemapb.CollectionSchema
-	rowCount     *atomic.Int64
-	syncedSize   *atomic.Int64
-
-	batchSize     int
-	maxBinlogSize uint64
-}
-
-func (w *SegmentWriter) GetRowNum() int64 {
-	return w.rowCount.Load()
-}
-
-func (w *SegmentWriter) GetCollectionID() int64 {
-	return w.collectionID
-}
-
-func (w *SegmentWriter) GetPartitionID() int64 {
-	return w.partitionID
-}
-
-func (w *SegmentWriter) GetSegmentID() int64 {
-	return w.segmentID
-}
-
-func (w *SegmentWriter) GetPkID() int64 {
-	return w.pkstats.FieldID
-}
-
-func (w *SegmentWriter) WrittenMemorySize() uint64 {
-	return w.writer.GetWrittenUncompressed()
-}
-
-func (w *SegmentWriter) WriteRecord(r storage.Record) error {
-	tsArray := r.Column(common.TimeStampField).(*array.Int64)
-	rows := r.Len()
-	for i := 0; i < rows; i++ {
-		ts := typeutil.Timestamp(tsArray.Value(i))
-		if ts < w.tsFrom {
-			w.tsFrom = ts
-		}
-		if ts > w.tsTo {
-			w.tsTo = ts
-		}
-
-		switch schemapb.DataType(w.pkstats.PkType) {
-		case schemapb.DataType_Int64:
-			pkArray := r.Column(w.GetPkID()).(*array.Int64)
-			pk := &storage.Int64PrimaryKey{
-				Value: pkArray.Value(i),
-			}
-			w.pkstats.Update(pk)
-		case schemapb.DataType_VarChar:
-			pkArray := r.Column(w.GetPkID()).(*array.String)
-			pk := storage.NewVarCharPrimaryKey(pkArray.Value(i))
-			w.pkstats.Update(pk)
-		default:
-			panic("invalid data type")
-		}
-
-		for fieldID, stats := range w.bm25Stats {
-			field, ok := r.Column(fieldID).(*array.Binary)
-			if !ok {
-				return merr.WrapErrServiceInternalMsg("bm25 field value not found")
-			}
-			stats.AppendBytes(field.Value(i))
-		}
-
-		w.rowCount.Inc()
-	}
-	return w.writer.Write(r)
-}
-
-func (w *SegmentWriter) Write(v *storage.Value) error {
-	ts := typeutil.Timestamp(v.Timestamp)
-	if ts < w.tsFrom {
-		w.tsFrom = ts
-	}
-	if ts > w.tsTo {
-		w.tsTo = ts
-	}
-
-	w.pkstats.Update(v.PK)
-	for fieldID, stats := range w.bm25Stats {
-		data, ok := v.Value.(map[storage.FieldID]interface{})[fieldID]
-		if !ok {
-			return merr.WrapErrServiceInternalMsg("bm25 field value not found")
-		}
-
-		bytes, ok := data.([]byte)
-		if !ok {
-			return merr.WrapErrServiceInternalMsg("bm25 field value not sparse bytes")
-		}
-		stats.AppendBytes(bytes)
-	}
-
-	w.rowCount.Inc()
-	return w.writer.WriteValue(v)
-}
-
-func (w *SegmentWriter) Finish() (*storage.Blob, error) {
-	w.writer.Flush()
-	codec := storage.NewInsertCodecWithSchema(&etcdpb.CollectionMeta{ID: w.collectionID, Schema: w.sch})
-	return codec.SerializePkStats(w.pkstats, w.GetRowNum())
-}
-
-func (w *SegmentWriter) GetBm25Stats() map[int64]*storage.BM25Stats {
-	return w.bm25Stats
-}
-
-func (w *SegmentWriter) GetBm25StatsBlob() (map[int64]*storage.Blob, error) {
-	result := make(map[int64]*storage.Blob)
-	for fieldID, stats := range w.bm25Stats {
-		bytes, err := stats.Serialize()
-		if err != nil {
-			return nil, err
-		}
-		result[fieldID] = &storage.Blob{
-			Key:        fmt.Sprintf("%d", fieldID),
-			Value:      bytes,
-			RowNum:     stats.NumRow(),
-			MemorySize: int64(len(bytes)),
-		}
-	}
-
-	return result, nil
-}
-
-func (w *SegmentWriter) IsFull() bool {
-	return w.writer.GetWrittenUncompressed() > w.maxBinlogSize
-}
-
-func (w *SegmentWriter) FlushAndIsFull() bool {
-	w.writer.Flush()
-	return w.writer.GetWrittenUncompressed() > w.maxBinlogSize
-}
-
-func (w *SegmentWriter) IsFullWithBinlogMaxSize(binLogMaxSize uint64) bool {
-	return w.writer.GetWrittenUncompressed() > binLogMaxSize
-}
-
-func (w *SegmentWriter) IsEmpty() bool {
-	return w.writer.GetWrittenUncompressed() == 0
-}
-
-func (w *SegmentWriter) FlushAndIsEmpty() bool {
-	w.writer.Flush()
-	return w.writer.GetWrittenUncompressed() == 0
-}
-
-// TimeRange is a range of timestamp contains the min-timestamp and max-timestamp
-type TimeRange struct {
-	timestampMin typeutil.Timestamp
-	timestampMax typeutil.Timestamp
-}
-
-func NewTimeRange(min, max typeutil.Timestamp) *TimeRange {
-	return &TimeRange{
-		timestampMin: min,
-		timestampMax: max,
-	}
-}
-
-func (tr *TimeRange) GetMinTimestamp() typeutil.Timestamp {
-	return tr.timestampMin
-}
-
-func (tr *TimeRange) GetMaxTimestamp() typeutil.Timestamp {
-	return tr.timestampMax
-}
-
-func (w *SegmentWriter) GetTimeRange() *TimeRange {
-	return NewTimeRange(w.tsFrom, w.tsTo)
-}
-
-func (w *SegmentWriter) SerializeYield() ([]*storage.Blob, *TimeRange, error) {
-	w.writer.Flush()
-	w.writer.Close()
-
-	fieldData := make([]*storage.Blob, len(w.closers))
-	for i, f := range w.closers {
-		blob, err := f()
-		if err != nil {
-			return nil, nil, err
-		}
-		fieldData[i] = blob
-	}
-
-	tr := w.GetTimeRange()
-	if err := w.clear(); err != nil {
-		return nil, nil, err
-	}
-
-	return fieldData, tr, nil
-}
-
-func (w *SegmentWriter) GetTotalSize() int64 {
-	return w.syncedSize.Load() + int64(w.writer.GetWrittenUncompressed())
-}
-
-func (w *SegmentWriter) clear() error {
-	w.syncedSize.Add(int64(w.writer.GetWrittenUncompressed()))
-
-	writer, closers, err := newBinlogWriter(w.collectionID, w.partitionID, w.segmentID, w.sch, w.batchSize)
+	results, err := w.commits.Wait()
 	if err != nil {
 		return err
 	}
-	w.writer = writer
-	w.closers = closers
-	w.tsFrom = math.MaxUint64
-	w.tsTo = 0
+	w.res = append(w.res, results...)
 	return nil
 }
 
-// deprecated: use NewMultiSegmentWriter instead
-func NewSegmentWriter(sch *schemapb.CollectionSchema, maxCount int64, batchSize int, segID, partID, collID int64, Bm25Fields []int64) (*SegmentWriter, error) {
-	writer, closers, err := newBinlogWriter(collID, partID, segID, sch, batchSize)
-	if err != nil {
-		return nil, err
+// Abort discards the active writer and drains any outputs already sealed.
+func (w *MultiSegmentWriter) Abort() error {
+	if w == nil {
+		return nil
 	}
-
-	pkField, err := typeutil.GetPrimaryFieldSchema(sch)
-	if err != nil {
-		mlog.Warn(context.TODO(), "failed to get pk field from schema")
-		return nil, err
+	if w.writer != nil {
+		if aborter, ok := w.writer.BinlogRecordWriter.(interface{ Abort() }); ok {
+			aborter.Abort()
+			w.writer = nil
+		} else {
+			// Legacy writers require Close for cleanup. Do not publish this output.
+			writer := w.writer
+			w.writer = nil
+			w.commits.Seal(func() (*datapb.CompactionSegment, error) { return nil, writer.Close() })
+		}
 	}
-
-	stats, err := storage.NewPrimaryKeyStats(pkField.GetFieldID(), int64(pkField.GetDataType()), maxCount)
-	if err != nil {
-		return nil, err
-	}
-
-	segWriter := SegmentWriter{
-		writer:  writer,
-		closers: closers,
-		tsFrom:  math.MaxUint64,
-		tsTo:    0,
-
-		pkstats:      stats,
-		bm25Stats:    make(map[int64]*storage.BM25Stats),
-		sch:          sch,
-		segmentID:    segID,
-		partitionID:  partID,
-		collectionID: collID,
-		rowCount:     atomic.NewInt64(0),
-		syncedSize:   atomic.NewInt64(0),
-
-		batchSize:     batchSize,
-		maxBinlogSize: paramtable.Get().DataNodeCfg.BinLogMaxSize.GetAsUint64(),
-	}
-
-	for _, fieldID := range Bm25Fields {
-		segWriter.bm25Stats[fieldID] = storage.NewBM25Stats()
-	}
-	return &segWriter, nil
-}
-
-func newBinlogWriter(collID, partID, segID int64, schema *schemapb.CollectionSchema, batchSize int,
-) (writer *storage.BinlogSerializeWriter, closers []func() (*storage.Blob, error), err error) {
-	fieldWriters := storage.NewBinlogStreamWriters(collID, partID, segID, schema)
-	closers = make([]func() (*storage.Blob, error), 0, len(fieldWriters))
-	for _, w := range fieldWriters {
-		closers = append(closers, w.Finalize)
-	}
-	writer, err = storage.NewBinlogSerializeWriter(schema, partID, segID, fieldWriters, batchSize)
-	return writer, closers, err
+	_, err := w.commits.Wait()
+	return err
 }

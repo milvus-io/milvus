@@ -171,6 +171,7 @@ func NewStructNullElementsReaders(ctx context.Context, fileReader *pqarrow.FileR
 	for _, field := range fields {
 		reader, err := wrapStructFieldReader(columnIndex, columnReader, structName, field, shape)
 		if err != nil {
+			columnReader.Release()
 			return nil, err
 		}
 		readers = append(readers, reader)
@@ -212,6 +213,8 @@ func (s *structShapeReader) batch(index, count int64) (*arrow.Chunked, error) {
 		b.remaining--
 		if b.remaining == 0 {
 			delete(s.pending, index)
+		} else {
+			b.chunked.Retain()
 		}
 		return b.chunked, nil
 	}
@@ -225,6 +228,7 @@ func (s *structShapeReader) batch(index, count int64) (*arrow.Chunked, error) {
 	}
 	s.nextBatch++
 	if s.consumers > 1 {
+		chunked.Retain()
 		s.pending[index] = &structShapeBatch{chunked: chunked, count: count, remaining: s.consumers - 1}
 	}
 	return chunked, nil
@@ -237,7 +241,11 @@ func newStructFieldReader(ctx context.Context, fileReader *pqarrow.FileReader, c
 	if err != nil {
 		return nil, err
 	}
-	return wrapStructFieldReader(columnIndex, columnReader, structName, field, nil)
+	reader, err := wrapStructFieldReader(columnIndex, columnReader, structName, field, nil)
+	if err != nil {
+		columnReader.Release()
+	}
+	return reader, err
 }
 
 // newStructColumnReader creates a reader of the given leaves of the struct
@@ -319,6 +327,8 @@ func (r *StructFieldReader) Next(count int64) (any, any, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+
+	defer chunked.Release()
 
 	// If no more data, return nil to signal EOF
 	if chunked.Len() == 0 {

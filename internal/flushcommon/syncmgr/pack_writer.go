@@ -163,7 +163,7 @@ func (bw *BulkPackWriter) writeInserts(ctx context.Context, pack *SyncPack) (map
 }
 
 func (bw *BulkPackWriter) writeStats(ctx context.Context, pack *SyncPack) (map[int64]*datapb.FieldBinlog, error) {
-	if len(pack.insertData) == 0 {
+	if !pack.hasInserts() {
 		// TODO: we should not skip here, if the flush operation don't carry any insert data,
 		// the merge stats operation will be skipped, which is a bad case.
 		return make(map[int64]*datapb.FieldBinlog), nil

@@ -83,9 +83,6 @@ int32_t
 GetLoonReaderThreadPoolSize();
 
 CStatus
-InitIndexBuildReadWindow(int64_t window_bytes);
-
-CStatus
 InitExternalIopsConfig(uint32_t initial_rate, uint32_t max_rate);
 
 CStatus

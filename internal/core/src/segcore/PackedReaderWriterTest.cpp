@@ -38,6 +38,7 @@
 #include "common/common_type_c.h"
 #include "gtest/gtest.h"
 #include "milvus-storage/common/constants.h"
+#include "milvus-storage/common/extend_status.h"
 #include "milvus-storage/reader.h"
 #include "segcore/column_groups_c.h"
 #include "segcore/packed_reader_c.h"
@@ -270,7 +271,8 @@ ReadImportFFIFile(const std::string& path,
                                                      source,
                                                      0,
                                                      nullptr,
-                                                     nullptr);
+                                                     nullptr,
+                                                     0);
     auto close = folly::makeGuard([&] {
         if (reader) {
             CloseFFIReader(reader);
@@ -278,7 +280,7 @@ ReadImportFFIFile(const std::string& path,
     });
     ArrowArrayStream stream{};
     if (status.error_code == 0) {
-        status = GetFFIReaderStream(reader, 1024, &stream);
+        status = GetFFIReaderStream(reader, &stream);
     }
     if (status.error_code != 0) {
         auto error = arrow::Status::Invalid(status.error_msg);
@@ -474,6 +476,29 @@ TEST(CPackedTest, PackedReaderEagerPrebuffer) {
     }
 }
 
+TEST_F(CPackedImportTest, AsyncEncryptedOpenReportsPluginFailure) {
+    auto cipher = std::make_shared<testing::StrictMock<ImportCipher>>();
+    milvus::storage::PluginLoader::GetInstance().registerPluginForTest(cipher);
+    auto dek = std::make_shared<ParquetFileKey>();
+    CPluginContext writer_context{17, 23, "dGFyZ2V0"};
+    CPluginContext reader_context{17, 45, "c291cmNl"};
+    EXPECT_CALL(*cipher, GetEncryptorForKeyset(17, 23, "dGFyZ2V0"))
+        .WillOnce(
+            testing::Return(ImportCipher::EncryptorResult{dek, "target-edek"}));
+    auto path = TestLocalPath + "async_key_failure";
+    std::shared_ptr<arrow::Schema> written_schema;
+    ASSERT_NO_FATAL_FAILURE(
+        WriteInt64File(path, 3, &written_schema, &writer_context));
+    EXPECT_CALL(*cipher,
+                GetDecryptorForKeyset(17, 23, "c291cmNl", "target-edek"))
+        .Times(testing::AtLeast(1))
+        .WillRepeatedly(testing::Throw(std::runtime_error("KMS failure")));
+    auto result = ReadImportFFIFile(path, written_schema, &reader_context);
+    ASSERT_FALSE(result.ok());
+    EXPECT_THAT(result.status().ToString(),
+                testing::HasSubstr("cipher plugin failed to retrieve key"));
+}
+
 TEST_F(CPackedImportTest, BoundKeysetAllowsDifferentCollectionButRejectsZone) {
     auto cipher = std::make_shared<testing::StrictMock<ImportCipher>>();
     milvus::storage::PluginLoader::GetInstance().registerPluginForTest(cipher);
@@ -498,8 +523,9 @@ TEST_F(CPackedImportTest, BoundKeysetAllowsDifferentCollectionButRejectsZone) {
             retriever->GetKey(
                 milvus::storage::EncodeKeyMetadata(18, 23, "wrapped"));
             FAIL() << "bound reader accepted a mismatched encryption zone";
-        } catch (const milvus::SegcoreError& error) {
-            EXPECT_EQ(error.get_error_code(),
+        } catch (const ::parquet::ParquetStatusException& error) {
+            auto segcore_error = milvus_storage::ToSegcoreError(error.status());
+            EXPECT_EQ(segcore_error.get_error_code(),
                       milvus::ErrorCode::InvalidParameter);
             EXPECT_THAT(error.what(),
                         testing::HasSubstr("file encryption zone 18 does not "
@@ -559,6 +585,11 @@ TEST_F(CPackedImportTest, ReportsReaderKeysetErrors) {
                          .file_decryption_properties()
                          ->key_retriever();
     auto meta = milvus::storage::EncodeKeyMetadata(17, 23, "wrapped");
-    EXPECT_THROW(retriever->GetKey(meta), std::runtime_error);
-    EXPECT_THROW(retriever->GetKey(meta), milvus::SegcoreError);
+    try {
+        retriever->GetKey(meta);
+        FAIL() << "plugin failure did not reach Parquet";
+    } catch (const ::parquet::ParquetStatusException& error) {
+        EXPECT_TRUE(error.status().IsIOError());
+    }
+    EXPECT_THROW(retriever->GetKey(meta), ::parquet::ParquetStatusException);
 }

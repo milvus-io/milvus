@@ -28,6 +28,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/datanode/taskcost"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
@@ -121,9 +122,8 @@ func (t *PreImportTask) GetResource() taskcommon.Resource {
 	return t.resource
 }
 
-// PreImportTask buffer size is fixed
 func (t *PreImportTask) GetBufferSize() int64 {
-	return paramtable.Get().DataNodeCfg.ImportBaseBufferSize.GetAsInt64()
+	return taskcost.PreImportReadBatchBytes(t.req, t.resource.Memory)
 }
 
 func (t *PreImportTask) Cancel() {
@@ -270,13 +270,12 @@ func (t *PreImportTask) readFileStat(reader importutilv2.Reader, fileIdx int) er
 		if err != nil {
 			return err
 		}
-		rowsCount, err := GetRowsStats(t, data)
+		rowsCount, size, err := GetRowsStats(t, data)
 		if err != nil {
 			return err
 		}
 		MergeHashedStats(rowsCount, hashedStats)
 		rows := data.GetRowNum()
-		size := data.GetMemorySize()
 		totalRows += rows
 		totalSize += size
 		mlog.Info(t.ctx, "reading file stat...", WrapLogFields(t, mlog.Int("readRows", rows), mlog.Int("readSize", size))...)

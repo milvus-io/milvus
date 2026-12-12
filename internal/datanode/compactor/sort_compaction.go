@@ -29,10 +29,11 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/compaction"
+	"github.com/milvus-io/milvus/internal/datanode/taskcost"
+	"github.com/milvus-io/milvus/internal/datanode/util"
 	"github.com/milvus-io/milvus/internal/flushcommon/io"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storage"
-	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -190,7 +191,7 @@ func logIfParallelReadIgnored(ctx context.Context, log *mlog.Logger, segmentID i
 	log.Warn(ctx, msg, fields...)
 }
 
-func (t *sortCompactionTask) sortSegment(ctx context.Context) (*datapb.CompactionPlanResult, error) {
+func (t *sortCompactionTask) sortSegment(ctx context.Context, columns util.SortedTextColumns) (*datapb.CompactionPlanResult, error) {
 	log := mlog.With(
 		mlog.Int64("planID", t.plan.GetPlanID()),
 		mlog.FieldCollectionID(t.collectionID),
@@ -211,7 +212,19 @@ func (t *sortCompactionTask) sortSegment(ctx context.Context) (*datapb.Compactio
 
 	writerSchema := t.plan.GetSchema()
 
+	segment := t.plan.GetSegmentBinlogs()[0]
+	// Sort retains the entire input, even when it exceeds one output segment.
+	basis := t.plan.GetReadBasisBytes()
+	if basis <= 0 {
+		basis = taskcost.InputBytes(taskcost.BinlogBytes(segment.GetFieldBinlogs()), t.plan.GetTotalRows(), t.plan.GetSchema())
+	}
+	if basis <= 0 {
+		basis = compactionTargetSegmentSize(t.plan)
+	}
+	budget := taskcost.NewBudget(basis)
+	writeBytes := budget.WriteBufferBytes(1)
 	writerOpts := []storage.RwOption{
+		storage.WithBufferSize(writeBytes),
 		storage.WithUploader(func(ctx context.Context, kvs map[string][]byte) error {
 			return t.binlogIO.Upload(ctx, kvs)
 		}),
@@ -252,15 +265,22 @@ func (t *sortCompactionTask) sortSegment(ctx context.Context) (*datapb.Compactio
 			mlog.Int64("planID", t.plan.GetPlanID()), mlog.Err(err))
 		return nil, err
 	}
+	closed := false
+	defer func() {
+		if !closed {
+			storage.AbortBinlogWriter(srw)
+		}
+	}()
 	initWriterCost := time.Since(phaseStart)
 
 	phaseStart = time.Now()
+	readBytes := budget.ReadBatchBytes(1)
 	deletePKs, err := compaction.ComposeDeleteFromDeltalogs(ctx, pkField.DataType, t.plan.SegmentBinlogs[0],
+		storage.WithBufferSize(readBytes),
 		storage.WithDownloader(t.binlogIO.Download),
 		storage.WithStorageConfig(t.compactionParams.StorageConfig))
 	if err != nil {
 		log.Warn(ctx, "load deletePKs failed", mlog.Err(err))
-		srw.Close()
 		return nil, err
 	}
 	loadDeltaCost := time.Since(phaseStart)
@@ -302,14 +322,9 @@ func (t *sortCompactionTask) sortSegment(ctx context.Context) (*datapb.Compactio
 	phaseStart = time.Now()
 	textDecodeConfigs, err := t.lobContext.GetSourceTextColumnConfigs(t.manifest)
 	if err != nil {
-		srw.Close()
 		return nil, err
 	}
 	sortReadConcurrency := paramtable.Get().DataNodeCfg.SortReadConcurrency.GetAsInt()
-	parallelRead := storage.ParallelChunkRead{
-		Concurrency: sortReadConcurrency,
-		BufferSize:  paramtable.Get().DataNodeCfg.SortReadBufferSize.GetAsSize(),
-	}
 	logIfParallelReadIgnored(ctx, log, t.segmentID, t.segmentStorageVersion, t.manifest, sortReadConcurrency,
 		paramtable.Get().DataNodeCfg.SortReadConcurrency.IsSetByUser())
 	rr, existingFields, err := newTextDecodedCompactionSegmentRecordReader(ctx, t.plan.GetSegmentBinlogs()[0], t.plan.Schema, t.compactionParams.StorageConfig, textDecodeConfigs,
@@ -317,24 +332,17 @@ func (t *sortCompactionTask) sortSegment(ctx context.Context) (*datapb.Compactio
 		storage.WithDownloader(t.binlogIO.Download),
 		storage.WithStorageConfig(t.compactionParams.StorageConfig),
 		storage.WithCollectionID(t.collectionID),
-		// The sort below keeps every decoded input record until it has written
-		// its output, so decoding chunks ahead of it adds nothing to the peak;
-		// readers that stream their input must not do this. What reading ahead
-		// does add is the raw bytes of the rounds in flight: one round per
-		// chunk being read, each never larger than its chunk, so at most
-		// sortReadConcurrency * sortReadBufferSize.
-		storage.WithParallelChunkRead(parallelRead),
+		storage.WithBufferSize(readBytes),
+		storage.WithParallelChunkRead(sortReadConcurrency),
 	)
 	if err != nil {
 		log.Warn(ctx, "error creating insert binlog reader", mlog.Err(err))
-		srw.Close()
 		return nil, err
 	}
 	materializer, err := NewRecordMaterializer(writerSchema, writerSchema.GetFunctions(), existingFields)
 	if err != nil {
 		log.Warn(ctx, "error creating record materializer", mlog.Err(err))
 		rr.Close()
-		srw.Close()
 		return nil, err
 	}
 	rr = newMaterializedRecordReader(rr, materializer)
@@ -343,10 +351,9 @@ func (t *sortCompactionTask) sortSegment(ctx context.Context) (*datapb.Compactio
 	rr = wrapReaderWithTimestampOverwrite(rr, t.plan.GetSegmentBinlogs()[0].GetCommitTimestamp())
 	defer rr.Close()
 	rrs := []storage.RecordReader{rr}
-	numValidRows, sortTimings, err := storage.Sort(t.compactionParams.BinLogMaxSize, writerSchema, rrs, srw, predicate, t.sortByFieldIDs)
+	numValidRows, sortTimings, err := storage.Sort(uint64(writeBytes), writerSchema, rrs, srw, predicate, t.sortByFieldIDs, columns.Capture(t.plan.GetSchema()))
 	if err != nil {
 		log.Warn(ctx, "sort failed", mlog.Err(err))
-		srw.Close()
 		return nil, err
 	}
 	if sortTimings == nil {
@@ -358,7 +365,14 @@ func (t *sortCompactionTask) sortSegment(ctx context.Context) (*datapb.Compactio
 	}
 
 	phaseStart = time.Now()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := srw.Close(); err != nil {
+		return nil, err
+	}
+	closed = true
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	flushCost := time.Since(phaseStart)
@@ -513,7 +527,9 @@ func (t *sortCompactionTask) Compact() (*datapb.CompactionPlanResult, error) {
 	log.Info(t.ctx, "compact start")
 
 	stepStart := time.Now()
-	res, err := t.sortSegment(ctx)
+	columns := make(util.SortedTextColumns)
+	defer columns.Release()
+	res, err := t.sortSegment(ctx, columns)
 	if err != nil {
 		log.Warn(t.ctx, "failed to sort segment",
 			mlog.Err(err))
@@ -523,11 +539,11 @@ func (t *sortCompactionTask) Compact() (*datapb.CompactionPlanResult, error) {
 		}, nil
 	}
 	sortSegmentCost := time.Since(stepStart)
-	targetSegemntID := res.GetSegments()[0].GetSegmentID()
+	targetSegmentID := res.GetSegments()[0].GetSegmentID()
 	insertLogs := res.GetSegments()[0].GetInsertLogs()
-	if len(insertLogs) == 0 || res.GetSegments()[0].GetNumOfRows() == 0 {
+	if (len(insertLogs) == 0 && res.GetSegments()[0].GetManifest() == "") || res.GetSegments()[0].GetNumOfRows() == 0 {
 		log.Info(t.ctx, "compact done, but target segment is zero num rows",
-			mlog.Int64("targetSegmentID", targetSegemntID),
+			mlog.Int64("targetSegmentID", targetSegmentID),
 			mlog.Duration("sortSegmentCost", sortSegmentCost),
 			mlog.Duration("compact cost", time.Since(compactStart)))
 		return res, nil
@@ -543,44 +559,15 @@ func (t *sortCompactionTask) Compact() (*datapb.CompactionPlanResult, error) {
 	}
 
 	stepStart = time.Now()
-	for _, resultSegment := range res.GetSegments() {
-		textStatsLogs, err := t.createTextIndex(ctx,
-			t.collectionID, t.partitionID, targetSegemntID, t.GetPlanID(),
-			resultSegment)
-		if err != nil {
-			log.Warn(t.ctx, "failed to create text indexes", mlog.Int64("targetSegmentID", targetSegemntID),
-				mlog.Err(err))
-			return &datapb.CompactionPlanResult{
-				PlanID: t.GetPlanID(),
-				State:  datapb.CompactionTaskState_failed,
-			}, nil
-		}
-		// For V3 segments, register text index stats in manifest.
-		// TextStatsLogs already carries full object keys for mixed-version compatibility;
-		// AddStatsToManifest stores the manifest-relative representation at commit time.
-		if resultSegment.GetManifest() != "" && len(textStatsLogs) > 0 {
-			statEntries := packed.TextIndexStatEntries(textStatsLogs, t.plan.GetCurrentScalarIndexVersion())
-			newManifest, mErr := packed.AddStatsToManifest(
-				resultSegment.GetManifest(), t.compactionParams.StorageConfig, statEntries)
-			if mErr != nil {
-				log.Warn(t.ctx, "failed to add text index stats to manifest",
-					mlog.Int64("targetSegmentID", targetSegemntID), mlog.Err(mErr))
-				return &datapb.CompactionPlanResult{
-					PlanID: t.GetPlanID(),
-					State:  datapb.CompactionTaskState_failed,
-				}, nil
-			}
-			resultSegment.Manifest = newManifest
-			// Dual-write: V3 segments store text index stats in both manifest and segment metadata.
-			// Manifest is the source of truth at load time; metadata acts as a placeholder so that
-			// needDoTextIndex() in stats_inspector.go won't trigger a redundant TextIndexJob.
-		}
-		resultSegment.TextStatsLogs = textStatsLogs
+	indexes := newCompactionTextIndexes(t.cm, t.plan, t.compactionParams, t.collectionID, t.partitionID)
+	if err := indexes.finish(ctx, res.GetSegments()[0], columns); err != nil {
+		log.Warn(ctx, "failed to build text indexes", mlog.FieldSegmentID(targetSegmentID), mlog.Err(err))
+		return &datapb.CompactionPlanResult{PlanID: t.GetPlanID(), State: datapb.CompactionTaskState_failed}, nil
 	}
 	createTextIndexCost := time.Since(stepStart)
 
 	totalCost := time.Since(compactStart)
-	log.Info(t.ctx, "compact done", mlog.Int64("targetSegmentID", targetSegemntID),
+	log.Info(t.ctx, "compact done", mlog.Int64("targetSegmentID", targetSegmentID),
 		mlog.Duration("sortSegmentCost", sortSegmentCost),
 		mlog.Duration("createTextIndexCost", createTextIndexCost),
 		mlog.Duration("compact cost", totalCost))
@@ -622,16 +609,6 @@ func (t *sortCompactionTask) GetSlotUsage() int64 {
 
 func (t *sortCompactionTask) GetStorageConfig() *indexpb.StorageConfig {
 	return t.compactionParams.StorageConfig
-}
-
-func (t *sortCompactionTask) createTextIndex(ctx context.Context,
-	collectionID int64,
-	partitionID int64,
-	segmentID int64,
-	taskID int64,
-	segment *datapb.CompactionSegment,
-) (map[int64]*datapb.TextIndexStats, error) {
-	return createTextIndex(ctx, t.cm, t.plan, t.compactionParams, t.storageVersion, collectionID, partitionID, segmentID, taskID, segment)
 }
 
 // initLOBCompactionContext initializes the LOB compaction context for TEXT columns.

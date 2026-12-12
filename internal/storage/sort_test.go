@@ -23,6 +23,7 @@ import (
 	"runtime"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 	"weak"
@@ -202,7 +203,7 @@ func TestSort(t *testing.T) {
 	t.Run("sort", func(t *testing.T) {
 		gotNumRows, timings, err := Sort(batchSize, generateTestSchema(), getReaders(), rw, func(r Record, ri, i int) bool {
 			return true
-		}, []int64{common.RowIDField})
+		}, []int64{common.RowIDField}, nil)
 		assert.NoError(t, err)
 		assert.Equal(t, 6, gotNumRows)
 		assert.NotNil(t, timings)
@@ -219,7 +220,7 @@ func TestSort(t *testing.T) {
 		gotNumRows, timings, err := Sort(batchSize, generateTestSchema(), getReaders(), rw, func(r Record, ri, i int) bool {
 			pk := r.Column(common.RowIDField).(*array.Int64).Value(i)
 			return pk >= 20
-		}, []int64{common.RowIDField})
+		}, []int64{common.RowIDField}, nil)
 		assert.NoError(t, err)
 		assert.Equal(t, 3, gotNumRows)
 		assert.NotNil(t, timings)
@@ -231,7 +232,7 @@ func TestSort(t *testing.T) {
 	t.Run("sort empty readers", func(t *testing.T) {
 		gotNumRows, timings, err := Sort(batchSize, generateTestSchema(), []RecordReader{}, rw, func(r Record, ri, i int) bool {
 			return true
-		}, []int64{common.RowIDField})
+		}, []int64{common.RowIDField}, nil)
 		assert.NoError(t, err)
 		assert.Equal(t, 0, gotNumRows)
 		assert.NotNil(t, timings)
@@ -244,7 +245,7 @@ func TestSort(t *testing.T) {
 		errReader := &IterativeRecordReader{}
 		gotNumRows, timings, err := Sort(batchSize, generateTestSchema(), []RecordReader{errReader}, rw, func(r Record, ri, i int) bool {
 			return true
-		}, []int64{common.RowIDField})
+		}, []int64{common.RowIDField}, nil)
 		assert.Error(t, err)
 		assert.Equal(t, 0, gotNumRows)
 		assert.Nil(t, timings)
@@ -259,10 +260,10 @@ func TestSort(t *testing.T) {
 				return nil
 			},
 		}
-		// Use small batchSize to trigger mid-loop batch write error (line 157)
+		// Use a small batch to exercise an error before the last write.
 		gotNumRows, timings, err := Sort(1, generateTestSchema(), getReaders(), errWriter, func(r Record, ri, i int) bool {
 			return true
-		}, []int64{common.RowIDField})
+		}, []int64{common.RowIDField}, nil)
 		assert.Error(t, err)
 		assert.Equal(t, 0, gotNumRows)
 		assert.Nil(t, timings)
@@ -278,10 +279,10 @@ func TestSort(t *testing.T) {
 				return nil
 			},
 		}
-		// Use large batchSize so data doesn't trigger mid-loop write, only the final batch write (line 164)
+		// Use a large batch so the first write is also the last.
 		gotNumRows, timings, err := Sort(batchSize, generateTestSchema(), getReaders(), errWriter, func(r Record, ri, i int) bool {
 			return true
-		}, []int64{common.RowIDField})
+		}, []int64{common.RowIDField}, nil)
 		assert.Error(t, err)
 		assert.Equal(t, 0, gotNumRows)
 		assert.Nil(t, timings)
@@ -357,7 +358,7 @@ func TestSortCachesNullableGeometryDefaultWKB(t *testing.T) {
 
 	gotNumRows, timings, err := Sort(64*1024*1024, schema, []RecordReader{&oneShotRecordReader{rec: rec}}, writer, func(r Record, ri, i int) bool {
 		return true
-	}, []int64{pkField.FieldID})
+	}, []int64{pkField.FieldID}, nil)
 	require.NoError(t, err)
 	require.Equal(t, 3, gotNumRows)
 	require.NotNil(t, timings)
@@ -562,9 +563,9 @@ func TestMergeSortReleasesExhaustedReaderKeys(t *testing.T) {
 	var gotStrings []string
 	writer := &MockRecordWriter{writefn: func(record Record) error {
 		gotInts = append(gotInts, record.Column(intField).(*array.Int64).Int64Values()...)
-		strings := record.Column(stringField).(*array.String)
-		for i := 0; i < strings.Len(); i++ {
-			gotStrings = append(gotStrings, strings.Value(i))
+		col := record.Column(stringField).(*array.String)
+		for i := 0; i < col.Len(); i++ {
+			gotStrings = append(gotStrings, strings.Clone(col.Value(i)))
 		}
 		if len(gotInts) == 2 {
 			// Reader 0 reached EOF and released its record; reader 1 still has
@@ -719,7 +720,7 @@ func BenchmarkSort(b *testing.B) {
 		for i := 0; i < b.N; i++ {
 			Sort(batchSize, generateTestSchema(), rr, rw, func(r Record, ri, i int) bool {
 				return true
-			}, []int64{common.RowIDField})
+			}, []int64{common.RowIDField}, nil)
 		}
 	})
 }
@@ -841,7 +842,7 @@ func TestSortByMoreThanOneField(t *testing.T) {
 	}
 	gotNumRows, _, err := Sort(batchSize, generateTestSchema(), rr, rw, func(r Record, ri, i int) bool {
 		return true
-	}, sortByFieldIDs)
+	}, sortByFieldIDs, nil)
 	assert.NoError(t, err)
 	assert.Equal(t, batchSize*2, gotNumRows)
 	assert.NoError(t, rw.Close())
@@ -866,7 +867,7 @@ func TestMergeSortVarcharKey(t *testing.T) {
 		writefn: func(r Record) error {
 			col := r.Column(strField).(*array.String)
 			for i := 0; i < col.Len(); i++ {
-				got = append(got, col.Value(i))
+				got = append(got, strings.Clone(col.Value(i)))
 			}
 			return nil
 		},
@@ -1109,7 +1110,7 @@ func TestSortTimingsSplitsFetchFromFilter(t *testing.T) {
 
 	_, timings, err := Sort(64*1024*1024, generateTestSchema(),
 		[]RecordReader{&slowRecordReader{inner: inner, delay: delay}}, rw,
-		func(r Record, ri, i int) bool { return true }, []int64{common.RowIDField})
+		func(r Record, ri, i int) bool { return true }, []int64{common.RowIDField}, nil)
 	assert.NoError(t, err)
 	assert.NotNil(t, timings)
 
@@ -1118,4 +1119,91 @@ func TestSortTimingsSplitsFetchFromFilter(t *testing.T) {
 		"time spent inside Next() must be reported as fetch cost")
 	assert.LessOrEqual(t, timings.FetchCost, timings.ReadCost,
 		"fetch cost is part of read cost, never more")
+}
+
+func TestImportMergeFromSeparateFragments(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 101, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 102, Name: "text", DataType: schemapb.DataType_VarChar},
+	}}
+	a := mergeSortTestRec(t, map[FieldID][]int64{101: {1, 3}}, map[FieldID][]string{102: {"aa", "ccc"}})
+	b := mergeSortTestRec(t, map[FieldID][]int64{101: {2, 4}}, map[FieldID][]string{102: {"", "d"}})
+	var values []string
+	var keys []int64
+	w := &MockRecordWriter{writefn: func(r Record) error {
+		keys = append(keys, r.Column(101).(*array.Int64).Int64Values()...)
+		for i := 0; i < r.Len(); i++ {
+			values = append(values, strings.Clone(r.Column(102).(*array.String).Value(i)))
+		}
+		return nil
+	}}
+	rows, err := MergeSort(1<<20, schema, []RecordReader{
+		&borrowingRecordReader{recs: []Record{a}},
+		&borrowingRecordReader{recs: []Record{b}},
+	}, w, nil, []int64{101})
+	require.NoError(t, err)
+	require.EqualValues(t, 4, rows)
+	require.Equal(t, []int64{1, 2, 3, 4}, keys)
+	require.Equal(t, []string{"aa", "", "ccc", "d"}, values)
+}
+
+func TestSortColumnsTextStringAndEmptyChunks(t *testing.T) {
+	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer mem.AssertSize(t, 0)
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 101, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 102, Name: "txt", DataType: schemapb.DataType_Text, Nullable: true},
+		{FieldID: 103, Name: "str", DataType: schemapb.DataType_VarChar, Nullable: true},
+	}}
+	builder := array.NewRecordBuilder(mem, arrow.NewSchema([]arrow.Field{
+		{Name: "pk", Type: arrow.PrimitiveTypes.Int64},
+		{Name: "txt", Type: arrow.BinaryTypes.String, Nullable: true},
+		{Name: "str", Type: arrow.BinaryTypes.String, Nullable: true},
+	}, nil))
+	positions := map[FieldID]int{101: 0, 102: 1, 103: 2}
+	empty := NewSimpleArrowRecord(builder.NewRecord(), positions)
+	builder.Field(0).(*array.Int64Builder).AppendValues([]int64{30, 10, 20}, nil)
+	builder.Field(1).(*array.StringBuilder).AppendValues([]string{"thirty", "", "twenty"}, []bool{true, false, true})
+	builder.Field(2).(*array.StringBuilder).AppendValues([]string{"c", "a", ""}, []bool{true, true, false})
+	data := NewSimpleArrowRecord(builder.NewRecord(), positions)
+	builder.Release()
+
+	var gotPK []int64
+	var gotTxt []string
+	var gotStr []string
+	rw := &MockRecordWriter{writefn: func(r Record) error {
+		gotPK = append(gotPK, r.Column(101).(*array.Int64).Int64Values()...)
+		tCol := r.Column(102).(*array.String)
+		sCol := r.Column(103).(*array.String)
+		for i := 0; i < r.Len(); i++ {
+			if tCol.IsNull(i) {
+				gotTxt = append(gotTxt, "<NULL>")
+			} else {
+				gotTxt = append(gotTxt, strings.Clone(tCol.Value(i)))
+			}
+			if sCol.IsNull(i) {
+				gotStr = append(gotStr, "<NULL>")
+			} else {
+				gotStr = append(gotStr, strings.Clone(sCol.Value(i)))
+			}
+		}
+		return nil
+	}}
+
+	var observed int
+	ready := func(table arrow.Table, fields map[FieldID]int) {
+		observed++
+		require.Empty(t, gotPK, "observe the reordered table before any writes")
+		mem.AssertSize(t, 0)
+		require.Equal(t, positions, fields)
+		require.EqualValues(t, 3, table.NumRows())
+		require.Equal(t, arrow.STRING, table.Column(fields[102]).DataType().ID())
+	}
+	n, _, err := Sort(1<<20, schema, []RecordReader{&borrowingRecordReader{recs: []Record{empty, data}}}, rw, nil, []int64{101}, ready)
+	require.NoError(t, err)
+	require.Equal(t, 1, observed)
+	require.EqualValues(t, 3, n)
+	require.Equal(t, []int64{10, 20, 30}, gotPK)
+	require.Equal(t, []string{"<NULL>", "twenty", "thirty"}, gotTxt)
+	require.Equal(t, []string{"a", "<NULL>", "c"}, gotStr)
 }

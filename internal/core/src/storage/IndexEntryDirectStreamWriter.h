@@ -50,6 +50,7 @@ class IndexEntryDirectStreamWriter : public IndexEntryWriter {
 
  private:
     std::shared_ptr<milvus::OutputStream> output_;
+    const size_t read_buf_size_;
     std::vector<char> read_buf_;
     std::vector<DirectoryEntry> dir_entries_;
     size_t current_offset_ = 0;

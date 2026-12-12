@@ -246,6 +246,11 @@ func (s *ReaderSuite) run(dataType schemapb.DataType, elemType schemapb.DataType
 	res, err := reader.Read()
 	s.NoError(err)
 	checkFn(res, 0, s.numRows)
+	s.Zero(testing.AllocsPerRun(2, func() {
+		res, err = reader.Read()
+	}))
+	s.ErrorIs(err, io.EOF)
+	s.Nil(res)
 }
 
 func (s *ReaderSuite) failRun(dt schemapb.DataType, isDynamic bool) {

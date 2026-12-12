@@ -73,8 +73,7 @@ type ClusteringCompactionTask struct {
 
 	maxRetryTimes int32
 
-	times    *taskcommon.Times
-	resource taskresource.Cache
+	times *taskcommon.Times
 }
 
 func (t *ClusteringCompactionTask) GetTaskID() int64 {
@@ -89,17 +88,14 @@ func (t *ClusteringCompactionTask) GetTaskState() taskcommon.State {
 	return taskcommon.FromCompactionState(t.GetTaskProto().GetState())
 }
 
-// GetTaskResource: a clustering compaction buckets its input in memory up to
-// a share of the worker, so it is priced by its input with that share as the
-// cap (see taskresource.ClusteringCompaction).
 func (t *ClusteringCompactionTask) GetTaskResource() taskcommon.Resource {
-	return t.resource.Get(func() (taskcommon.Resource, bool) {
-		inputSize, ok := compactionInputSize(t.meta, t.GetTaskProto())
-		if !ok {
-			return taskresource.Default(), false
-		}
-		return taskresource.ClusteringCompaction(inputSize), true
-	})
+	task := t.GetTaskProto()
+	segments := t.meta.GetSegmentInfos(task.GetInputSegments())
+	var size int64
+	if len(segments) == len(task.GetInputSegments()) {
+		size = taskresource.CompactionInputSize(segments, task.GetSchema())
+	}
+	return taskresource.ClusteringCompaction(size, task.GetMaxSize(), task.GetClusteringKeyField())
 }
 
 func (t *ClusteringCompactionTask) GetTaskSlot() int64 {
@@ -440,11 +436,14 @@ func (t *ClusteringCompactionTask) BuildCompactionRequest() (*datapb.CompactionP
 		CurrentScalarIndexVersion: t.ievm.ResolveScalarIndexVersion(),
 	}
 
+	taskSchema := taskProto.GetSchema()
+	segments := make([]*meta.SegmentInfo, 0, len(taskProto.GetInputSegments()))
 	for _, segID := range taskProto.GetInputSegments() {
 		segInfo := t.meta.GetHealthySegment(context.TODO(), segID)
 		if segInfo == nil {
 			return nil, merr.WrapErrSegmentNotFound(segID)
 		}
+		segments = append(segments, segInfo)
 		plan.SegmentBinlogs = append(plan.SegmentBinlogs, &datapb.CompactionSegmentBinlogs{
 			SegmentID:           segID,
 			CollectionID:        segInfo.GetCollectionID(),
@@ -464,7 +463,8 @@ func (t *ClusteringCompactionTask) BuildCompactionRequest() (*datapb.CompactionP
 	if err := meta.WrapPluginContext(taskProto.GetCollectionID(), taskProto.GetSchema().GetProperties(), plan); err != nil {
 		return nil, err
 	}
-	logIDRange, err := PreAllocateBinlogIDs(t.allocator, t.meta.GetSegmentInfos(taskProto.GetInputSegments()), taskProto.GetSchema())
+	plan.ReadBasisBytes = taskresource.BoundedSegmentBasis(taskresource.CompactionInputSize(segments, taskSchema), plan.GetMaxSize())
+	logIDRange, err := PreAllocateBinlogIDs(t.allocator, segments, taskSchema)
 	if err != nil {
 		return nil, err
 	}

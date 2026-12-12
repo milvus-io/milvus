@@ -22,7 +22,9 @@ knowhere	internal/core/src/exec/operator/search-groupby/StrictGroupFilteredSearc
 knowhere	internal/core/src/exec/operator/Utils.h
 knowhere	internal/core/src/exec/QueryContext.h
 knowhere	internal/core/src/indexbuilder/VectorBuildMaterializer.cpp
+knowhere	internal/core/src/indexbuilder/VectorBuildMaterializer.h
 knowhere	internal/core/src/indexbuilder/VectorDiskBuildMaterializer.cpp
+knowhere	internal/core/src/indexbuilder/VectorDiskBuildMaterializer.h
 knowhere	internal/core/src/index/contracts/build/VectorBuildInput.h
 knowhere	internal/core/src/index/contracts/query/IVectorReader.h
 knowhere	internal/core/src/index/growing/GrowingVectorSource.h
@@ -103,11 +105,15 @@ arrow	internal/core/src/common/Schema.cpp
 arrow	internal/core/src/common/Schema.h
 arrow	internal/core/src/common/Types.h
 arrow	internal/core/src/grep/SegmentGrep.cpp
+arrow	internal/core/src/indexbuilder/BuildInputMaterializer.cpp
+arrow	internal/core/src/indexbuilder/BuildInputMaterializer.h
 arrow	internal/core/src/indexbuilder/BuildSession.cpp
 arrow	internal/core/src/index/skipindex_stats/SkipIndexStats.cpp
 arrow	internal/core/src/index/skipindex_stats/SkipIndexStats.h
 arrow	internal/core/src/index/vector/VectorDiskBuildFileManager.cpp
 arrow	internal/core/src/index/vector/VectorDiskBuildFileManager.h
+arrow	internal/core/src/indexbuilder/BuildSession.h
+arrow	internal/core/src/indexbuilder/index_c.cpp
 arrow	internal/core/src/mmap/SparseVortexFileSystem.cpp
 arrow	internal/core/src/mmap/SparseVortexFileSystem.h
 arrow	internal/core/src/mmap/VortexColumn.cpp
@@ -150,6 +156,7 @@ arrow	internal/core/src/storage/ArrowFileSystemChunkManager.cpp
 arrow	internal/core/src/storage/ArrowFileSystemChunkManager.h
 arrow	internal/core/src/storage/artifact/FileSink.cpp
 arrow	internal/core/src/storage/artifact/FileSink.h
+arrow	internal/core/src/storage/KeyRetriever.cpp
 arrow	internal/core/src/storage/loon_ffi/ffi_reader_c.cpp
 arrow	internal/core/src/storage/loon_ffi/ffi_writer_c.cpp
 arrow	internal/core/src/storage/loon_ffi/util.cpp
@@ -216,6 +223,7 @@ milvus_storage	internal/core/src/storage/ChunkManager.cpp
 milvus_storage	internal/core/src/storage/FileManager.h
 milvus_storage	internal/core/src/storage/IndexEntryEncryptedLocalWriter.cpp
 milvus_storage	internal/core/src/storage/IndexEntryEncryptedLocalWriter.h
+milvus_storage	internal/core/src/storage/KeyRetriever.cpp
 milvus_storage	internal/core/src/storage/LegacyIndexFileIO.cpp
 milvus_storage	internal/core/src/storage/LegacyIndexFileIO.h
 milvus_storage	internal/core/src/storage/loon_ffi/ffi_reader_c.cpp

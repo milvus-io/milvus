@@ -196,7 +196,6 @@ func TestFFISegmentWriterTextBuffersReleased(t *testing.T) {
 					}
 					require.NoError(t, err)
 					func() {
-						defer actual.Release()
 						require.LessOrEqual(t, seen+actual.NumRows(), expected.NumRows())
 						want := expected.NewSlice(seen, seen+actual.NumRows())
 						defer want.Release()

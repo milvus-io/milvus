@@ -104,13 +104,14 @@ type BlobReader struct {
 	ctx             context.Context
 	client          *blockblob.Client
 	position        int64
+	count           int64
 	body            io.ReadCloser
 	contentLength   int64
 	needResetStream bool
 }
 
-func NewBlobReader(ctx context.Context, client *blockblob.Client, offset int64) (*BlobReader, error) {
-	return &BlobReader{ctx: ctx, client: client, position: offset, needResetStream: true}, nil
+func NewBlobReader(ctx context.Context, client *blockblob.Client, offset, size int64) (*BlobReader, error) {
+	return &BlobReader{ctx: ctx, client: client, position: offset, count: size, needResetStream: true}, nil
 }
 
 func (b *BlobReader) Read(p []byte) (n int, err error) {
@@ -118,6 +119,7 @@ func (b *BlobReader) Read(p []byte) (n int, err error) {
 		opts := &azblob.DownloadStreamOptions{
 			Range: blob.HTTPRange{
 				Offset: b.position,
+				Count:  b.count,
 			},
 		}
 		object, err := b.client.DownloadStream(b.ctx, opts)
@@ -126,15 +128,12 @@ func (b *BlobReader) Read(p []byte) (n int, err error) {
 		}
 		b.body = object.Body
 		b.contentLength = *object.ContentLength
+		b.needResetStream = false
 	}
 
 	n, err = b.body.Read(p)
-	if err != nil {
-		return n, err
-	}
 	b.position += int64(n)
-	b.needResetStream = false
-	return n, nil
+	return n, err
 }
 
 func (b *BlobReader) Close() error {
@@ -187,7 +186,7 @@ func (b *BlobReader) Size() (int64, error) {
 }
 
 func (AzureObjectStorage *AzureObjectStorage) GetObject(ctx context.Context, bucketName, objectName string, offset int64, size int64) (FileReader, error) {
-	return NewBlobReader(ctx, AzureObjectStorage.Client.NewContainerClient(bucketName).NewBlockBlobClient(objectName), offset)
+	return NewBlobReader(ctx, AzureObjectStorage.Client.NewContainerClient(bucketName).NewBlockBlobClient(objectName), offset, size)
 }
 
 func (AzureObjectStorage *AzureObjectStorage) PutObject(ctx context.Context, bucketName, objectName string, reader io.Reader, objectSize int64) error {

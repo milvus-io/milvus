@@ -100,25 +100,6 @@ class LoonFFIPropertiesSingleton {
     ExternalIopsConfig
     GetExternalIopsConfig() const;
 
-    // Sets the per-round read window (loon's reader.record_batch_max_size)
-    // applied to index-build manifest reads. 0 keeps loon's built-in default
-    // (32MB, which admits only one 64MB-class row group per prefetch round
-    // and therefore serializes the raw-data download to one S3 GET at a
-    // time). Applied per task via ApplyIndexBuildReadWindow — deliberately
-    // NOT part of ApplyArrowReaderConfig so query-node load paths keep
-    // their small default window.
-    void
-    SetIndexBuildReadWindow(int64_t window_bytes);
-
-    int64_t
-    GetIndexBuildReadWindow() const;
-
-    // Stamps the index-build read window into `properties` when configured
-    // (> 0). Lock-free; no-op when unset so loon's default applies.
-    void
-    ApplyIndexBuildReadWindow(
-        milvus_storage::api::Properties& properties) const;
-
     // Returns the currently published limits as one coherent snapshot.
     ArrowReaderLimits
     GetArrowReaderLimits() const;
@@ -148,7 +129,6 @@ class LoonFFIPropertiesSingleton {
     uint32_t s3_crt_queue_sizes_ = 125;
     bool azure_force_flat_namespace_ = false;
     ExternalIopsConfig external_iops_config_{};
-    std::atomic<int64_t> index_build_read_window_bytes_{0};
 };
 
 }  // namespace milvus::storage

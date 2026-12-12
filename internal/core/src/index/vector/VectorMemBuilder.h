@@ -43,9 +43,9 @@ struct InterimVectorBuildInput {
     ValidityView parent_validity;
 };
 
-// One-shot builder for resident knowhere families. The ordinary path borrows
-// one compact contiguous tensor synchronously and retains none of its input
-// views. The interim DataView overload likewise borrows a complete ordered set
+// One-shot builder for resident knowhere families. The ordinary path takes
+// an owned tensor or borrows a contiguous view for the synchronous call.
+// The interim DataView overload likewise borrows a complete ordered set
 // of chunk views for synchronous Build/Add; only the independently injected
 // callback, which owns its column pins, remains in the resulting engine.
 template <typename T>
@@ -80,7 +80,7 @@ class VectorMemBuilder final : public IArtifactBuilder<VectorBuildInput<T>> {
     TryReserveBuild(const BuildInputShape& shape) override;
 
     storage::ArtifactPtr
-        Build(const VectorBuildInput<T>& input) &&
+        Build(VectorBuildInput<T>&& input) &&
         override;
 
     std::unique_ptr<VectorMemArtifact>

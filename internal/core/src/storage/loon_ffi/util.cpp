@@ -544,6 +544,17 @@ MakeStorageProperties(CStorageConfig config) {
     return properties;
 }
 
+void
+SetReadBatchBytes(milvus_storage::api::Properties& properties, int64_t bytes) {
+    if (bytes > 0) {
+        // The storage property accepts at most 4 GiB.
+        milvus_storage::api::SetValue(
+            properties,
+            PROPERTY_READER_RECORD_BATCH_MAX_SIZE,
+            std::to_string(std::min<int64_t>(bytes, 4LL << 30)).c_str());
+    }
+}
+
 std::shared_ptr<milvus_storage::api::Properties>
 MakeInternalProperties(
     const std::shared_ptr<const milvus_storage::api::Properties>& properties) {

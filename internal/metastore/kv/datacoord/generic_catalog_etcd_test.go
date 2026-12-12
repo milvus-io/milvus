@@ -130,12 +130,15 @@ func TestCatalog_GenericCatalogOnEtcd(t *testing.T) {
 	groups, err := listTestGroups(ctx, catalog)
 	require.NoError(t, err)
 	require.Len(t, groups, 3)
+	// Unrelated prefixes can advance the global etcd revision during List.
+	before := currentRevision()
 	listed, err := catalog.List(ctx, metastore.SegmentGroupType, []string{"10"}, metastore.ListOptions{
 		Filter: func(v any) bool { return v.(*model.SegmentChangeGroup).GroupID != 2 },
 	})
 	require.NoError(t, err)
 	require.Len(t, listed.Values, 2)
-	require.Equal(t, currentRevision(), listed.Revision, "the list read the latest snapshot")
+	require.GreaterOrEqual(t, listed.Revision, before)
+	require.LessOrEqual(t, listed.Revision, currentRevision())
 	rev := listed.Revision
 
 	// List-then-watch: a watch after the list revision delivers a write made

@@ -233,10 +233,10 @@ func (s *L0ImportSuite) TestL0ImportForcesStorageV2ForSyncTask() {
 	}
 	task = NewL0ImportTask(req, s.manager, s.syncMgr, s.cm, taskcommon.Resource{}).(*L0ImportTask)
 
-	futures, syncTasks, err := task.syncDelete([]*storage.DeleteData{s.deleteData})
-	s.NoError(err)
-	s.Len(futures, 1)
-	s.Len(syncTasks, 1)
+	var writes []importWrite
+	s.NoError(task.syncDelete([]*storage.DeleteData{s.deleteData}, &writes))
+	s.Len(writes, 1)
+	s.NoError(writes[0].future.Err())
 }
 
 func TestL0Import(t *testing.T) {

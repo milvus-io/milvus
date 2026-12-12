@@ -18,12 +18,12 @@ package storage
 
 import (
 	"strconv"
-	"sync/atomic"
 
 	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/apache/arrow/go/v17/arrow/bitutil"
 	"github.com/apache/arrow/go/v17/arrow/memory"
+	"github.com/apache/arrow/go/v17/arrow/memory/mallocator"
 	"github.com/samber/lo"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -412,46 +412,18 @@ func GenerateEmptyArrayFromSchema(schema *schemapb.FieldSchema, numRows int) (ar
 	return builder.NewArray(), nil
 }
 
-// RecordBuilder is a helper to build arrow record.
-// Due to current arrow impl (v12), the write performance is largely dependent on the batch size,
-// small batch size will cause write performance degradation. To work around this issue, we accumulate
-// records and write them in batches. This requires additional memory copy.
+// RecordBuilder gathers rows into owned Arrow columns for one output batch.
 type RecordBuilder struct {
 	fields      []*schemapb.FieldSchema
 	arrowFields []arrow.Field
 	builders    []array.Builder
 	defaults    []appendValueDefault
-	allocator   *recordBuilderAllocator
+	allocator   *mallocator.Mallocator
 	// Append reuses this slice and clears its borrowed columns before returning.
-	columns []arrow.Array
+	columns      []arrow.Array
+	binaryValues [][]byte
 
 	nRows int
-	size  uint64
-}
-
-// Each output batch has its own allocator counter. Records handed to a writer
-// can outlive the builder and can be released from another goroutine.
-type recordBuilderAllocator struct {
-	memory.Allocator
-	size atomic.Int64
-}
-
-func (a *recordBuilderAllocator) Allocate(size int) []byte {
-	buf := a.Allocator.Allocate(size)
-	a.size.Add(int64(len(buf)))
-	return buf
-}
-
-func (a *recordBuilderAllocator) Reallocate(size int, buf []byte) []byte {
-	oldSize := len(buf)
-	buf = a.Allocator.Reallocate(size, buf)
-	a.size.Add(int64(len(buf) - oldSize))
-	return buf
-}
-
-func (a *recordBuilderAllocator) Free(buf []byte) {
-	a.Allocator.Free(buf)
-	a.size.Add(-int64(len(buf)))
 }
 
 func (b *RecordBuilder) prepareAppendDefaults() error {
@@ -486,6 +458,26 @@ func (b *RecordBuilder) Append(rec Record, start, end int) error {
 	return b.appendColumns(b.columns, start, end)
 }
 
+func (b *RecordBuilder) syncTextBuilder(i int, col arrow.Array) (array.Builder, bool) {
+	builder := b.builders[i]
+	f := b.fields[i]
+	if f.GetDataType() == schemapb.DataType_Text &&
+		(col.DataType().ID() == arrow.STRING || col.DataType().ID() == arrow.BINARY) &&
+		col.DataType().ID() != builder.Type().ID() {
+		if builder.NullN() == builder.Len() {
+			nulls := builder.Len()
+			builder.Release()
+			builder = array.NewBuilder(b.allocator, col.DataType())
+			builder.AppendNulls(nulls)
+			b.builders[i] = builder
+			b.arrowFields[i].Type = col.DataType()
+			return builder, false
+		}
+		return builder, true
+	}
+	return builder, false
+}
+
 // appendColumns appends rows from source columns already resolved in builder
 // field order. MergeSort keeps these columns with each reader's current record
 // so the per-row output loop does not repeat Record.Column lookups.
@@ -494,37 +486,181 @@ func (b *RecordBuilder) appendColumns(columns []arrow.Array, start, end int) err
 		return err
 	}
 	for offset := start; offset < end; offset++ {
-		for i, builder := range b.builders {
+		for i := range b.builders {
 			f := b.fields[i]
 			col := columns[i]
 			// TEXT may be decoded UTF8 or a binary LOB reference. Preserve the
 			// reader's representation instead of treating decoded text as a ref.
-			// Reader/writer schemas must agree on one non-null representation
-			// per TEXT field throughout a compaction task. Only nulls may cross
-			// representations; appendValueAt rejects a non-null mismatch.
-			if f.GetDataType() == schemapb.DataType_Text &&
-				(col.DataType().ID() == arrow.STRING || col.DataType().ID() == arrow.BINARY) &&
-				col.DataType().ID() != builder.Type().ID() {
-				if builder.NullN() == builder.Len() {
-					// Missing TEXT fields may use a different null representation.
-					nulls := builder.Len()
-					builder.Release()
-					builder = array.NewBuilder(b.allocator, col.DataType())
-					builder.AppendNulls(nulls)
-					b.builders[i] = builder
-				} else if col.IsNull(offset) {
-					builder.AppendNull()
-					continue
-				}
+			builder, mismatchNonEmpty := b.syncTextBuilder(i, col)
+			if mismatchNonEmpty && col.IsNull(offset) {
+				builder.AppendNull()
+				continue
 			}
-			size, err := appendValueAt(builder, col, offset, f, b.defaults[i])
+			_, err := appendValueAt(builder, col, offset, f, b.defaults[i])
 			if err != nil {
 				return merr.Wrapf(err, "failed to append value at offset %d for field %s", offset, f.GetName())
 			}
-			b.size += size
 		}
 	}
 	b.nRows += (end - start)
+	return nil
+}
+
+func appendSelectedPrimitive[T any, B interface {
+	Reserve(int)
+	UnsafeAppend(T)
+}, S interface {
+	Value(int) T
+}](dst B, src S, rows []int) {
+	dst.Reserve(len(rows))
+	for _, row := range rows {
+		dst.UnsafeAppend(src.Value(row))
+	}
+}
+
+// SelectedRowsWithin returns the prefix that fits in the remaining output
+// budget. Count variable payloads at the selected offsets, including defaults.
+// A single oversized row must still make progress in an empty builder.
+func (b *RecordBuilder) SelectedRowsWithin(rec Record, rows []int, limit uint64) (int, error) {
+	if err := b.prepareAppendDefaults(); err != nil {
+		return 0, err
+	}
+	if b.columns == nil {
+		b.columns = make([]arrow.Array, len(b.fields))
+	}
+	defer clear(b.columns)
+	var fixed uint64
+	for i, field := range b.fields {
+		col, ok := TryRecordColumn(rec, field.GetFieldID())
+		if !ok {
+			return 0, merr.WrapErrDataIntegrityMsg("missing source column for field %d", field.GetFieldID())
+		}
+		if dt, ok := col.DataType().(arrow.FixedWidthDataType); ok {
+			fixed += uint64(dt.Bytes())
+		} else {
+			b.columns[i] = col
+		}
+	}
+	for i, row := range rows {
+		size := fixed
+		for j, col := range b.columns {
+			switch a := col.(type) {
+			case *array.String:
+				size += 4
+				if a.IsNull(row) {
+					size += uint64(len(b.defaults[j].value.GetStringData()))
+				} else {
+					size += uint64(a.ValueLen(row))
+				}
+			case *array.Binary:
+				size += 4
+				if a.IsNull(row) {
+					size += uint64(len(b.defaults[j].value.GetBytesData()) + len(b.defaults[j].geometryWKB))
+				} else {
+					size += uint64(a.ValueLen(row))
+				}
+			case *array.List:
+				start, end := a.ValueOffsets(row)
+				values := array.NewSliceData(a.ListValues().Data(), start, end)
+				size += 4 + ActualSizeInBytes(values)
+				values.Release()
+			}
+		}
+		if size > limit {
+			if i == 0 && b.nRows == 0 {
+				return 1, nil
+			}
+			return i, nil
+		}
+		limit -= size
+	}
+	return len(rows), nil
+}
+
+// AppendSelected appends selected rows in column order. The caller provides
+// valid source row positions and a common physical representation for TEXT.
+func (b *RecordBuilder) AppendSelected(rec Record, rows []int) error {
+	if err := b.prepareAppendDefaults(); err != nil {
+		return err
+	}
+	for i, field := range b.fields {
+		col, ok := TryRecordColumn(rec, field.GetFieldID())
+		if !ok {
+			return merr.WrapErrDataIntegrityMsg("missing source column for field %d", field.GetFieldID())
+		}
+		builder, mismatchNonEmpty := b.syncTextBuilder(i, col)
+		if col.NullN() == 0 && arrow.TypeEqual(col.DataType(), builder.Type()) {
+			switch dst := builder.(type) {
+			case *array.Int8Builder:
+				appendSelectedPrimitive(dst, col.(*array.Int8), rows)
+				continue
+			case *array.Int16Builder:
+				appendSelectedPrimitive(dst, col.(*array.Int16), rows)
+				continue
+			case *array.Int32Builder:
+				appendSelectedPrimitive(dst, col.(*array.Int32), rows)
+				continue
+			case *array.Int64Builder:
+				appendSelectedPrimitive(dst, col.(*array.Int64), rows)
+				continue
+			case *array.Uint8Builder:
+				appendSelectedPrimitive(dst, col.(*array.Uint8), rows)
+				continue
+			case *array.Uint16Builder:
+				appendSelectedPrimitive(dst, col.(*array.Uint16), rows)
+				continue
+			case *array.Uint32Builder:
+				appendSelectedPrimitive(dst, col.(*array.Uint32), rows)
+				continue
+			case *array.Uint64Builder:
+				appendSelectedPrimitive(dst, col.(*array.Uint64), rows)
+				continue
+			case *array.Float32Builder:
+				appendSelectedPrimitive(dst, col.(*array.Float32), rows)
+				continue
+			case *array.Float64Builder:
+				appendSelectedPrimitive(dst, col.(*array.Float64), rows)
+				continue
+			case *array.StringBuilder:
+				src := col.(*array.String)
+				dst.Reserve(len(rows))
+				for _, row := range rows {
+					dst.Append(src.Value(row))
+				}
+				continue
+			case *array.BinaryBuilder:
+				src := col.(*array.Binary)
+				dst.Reserve(len(rows))
+				for _, row := range rows {
+					dst.Append(src.Value(row))
+				}
+				continue
+			case *array.FixedSizeBinaryBuilder:
+				src := col.(*array.FixedSizeBinary)
+				if cap(b.binaryValues) < len(rows) {
+					b.binaryValues = make([][]byte, len(rows))
+				}
+				values := b.binaryValues[:len(rows)]
+				for j, row := range rows {
+					values[j] = src.Value(row)
+				}
+				dst.AppendValues(values, nil)
+				clear(values)
+				continue
+			}
+		}
+		for _, row := range rows {
+			if mismatchNonEmpty && col.IsNull(row) {
+				builder.AppendNull()
+				continue
+			}
+			_, err := appendValueAt(builder, col, row, field, b.defaults[i])
+			if err != nil {
+				return merr.Wrapf(err, "failed to append value for field %s at row %d", field.GetName(), row)
+			}
+		}
+	}
+	b.nRows += len(rows)
 	return nil
 }
 
@@ -532,15 +668,11 @@ func (b *RecordBuilder) GetRowNum() int {
 	return b.nRows
 }
 
-func (b *RecordBuilder) GetSize() uint64 {
-	return b.size
-}
-
 func (b *RecordBuilder) GetMemorySize() uint64 {
 	// Count allocated Arrow buffers, including null slots, validity/offset
 	// buffers and spare capacity. Payload bytes alone can severely undercount
 	// wide nullable schemas. This excludes batches already handed to writers.
-	return uint64(b.allocator.size.Load())
+	return uint64(b.allocator.AllocatedBytes())
 }
 
 func (b *RecordBuilder) Release() {
@@ -549,12 +681,29 @@ func (b *RecordBuilder) Release() {
 	}
 }
 
+// finishColumn releases spare growth capacity before a writer retains the
+// batch. Arrow's binary builder finishes with ResizeNoShrink. Only the new
+// column owns these buffers. Drop its typed views before Resize can move them.
+func finishColumn(builder array.Builder) arrow.Array {
+	column := builder.NewArray()
+	data := column.Data()
+	data.Retain()
+	column.Release()
+	defer data.Release()
+	for _, buf := range data.Buffers() {
+		if buf != nil && buf.Mutable() {
+			buf.Resize(buf.Len())
+		}
+	}
+	return array.MakeFromData(data)
+}
+
 func (b *RecordBuilder) Build() Record {
 	arrays := make([]arrow.Array, len(b.builders))
 	fields := make([]arrow.Field, len(b.builders))
 	field2Col := make(map[FieldID]int, len(b.builders))
 	for c, builder := range b.builders {
-		arrays[c] = builder.NewArray()
+		arrays[c] = finishColumn(builder)
 		f := b.fields[c]
 		fid := f.FieldID
 		fields[c] = b.arrowFields[c]
@@ -569,11 +718,11 @@ func (b *RecordBuilder) Build() Record {
 		arr.Release()
 	}
 	b.nRows = 0
-	b.size = 0
+
 	// NewArray transfers the buffers but keeps the allocator on each builder.
 	// Start fresh builders/counters so retained output Records cannot affect
 	// the next batch's accounting when their buffers are eventually released.
-	b.allocator = &recordBuilderAllocator{Allocator: b.allocator.Allocator}
+	b.allocator = mallocator.NewMallocator()
 	for i, builder := range b.builders {
 		dataType := builder.Type()
 		builder.Release()
@@ -603,7 +752,10 @@ func newRecordBuilder(schema *schemapb.CollectionSchema, useFieldID bool) *Recor
 
 	builders := make([]array.Builder, len(fields))
 	arrowFields := make([]arrow.Field, len(fields))
-	allocator := &recordBuilderAllocator{Allocator: memory.DefaultAllocator}
+	// These batches cross the Arrow C Data interface. Native reallocation
+	// releases the old buffer as the builder grows. The last Arrow reference
+	// frees the output, even when a writer retains it past the next Build.
+	allocator := mallocator.NewMallocator()
 	for i, field := range fields {
 		dim, _ := typeutil.GetDim(field)
 

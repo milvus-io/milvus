@@ -729,6 +729,19 @@ func mockAzureCopyStatuses(
 	return new(blockblob.Client), &calls
 }
 
+func TestAzureBoundedDownload(t *testing.T) {
+	reader, err := NewBlobReader(t.Context(), &blockblob.Client{}, 17, 23)
+	require.NoError(t, err)
+	stop := errors.New("stop at range request")
+	patch := mockey.Mock((*blockblob.Client).DownloadStream).To(func(_ *blockblob.Client, _ context.Context, opts *blob.DownloadStreamOptions) (blob.DownloadStreamResponse, error) {
+		require.Equal(t, blob.HTTPRange{Offset: 17, Count: 23}, opts.Range)
+		return blob.DownloadStreamResponse{}, stop
+	}).Build()
+	defer patch.UnPatch()
+	_, err = reader.Read(make([]byte, 4))
+	require.ErrorIs(t, err, stop)
+}
+
 func TestAzureCopyReturnsSizeWithoutStat(t *testing.T) {
 	positive, zero, negative := int64(42), int64(0), int64(-1)
 	for _, tc := range []struct {
@@ -771,7 +784,7 @@ func TestAzureCopyReturnsSizeWithoutStat(t *testing.T) {
 func TestAzureObjectStorage(t *testing.T) {
 	t.Run("cancel a delayed streaming read", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
-		reader, err := NewBlobReader(ctx, &blockblob.Client{}, 0)
+		reader, err := NewBlobReader(ctx, &blockblob.Client{}, 0, 0)
 		require.NoError(t, err)
 		patch := mockey.Mock((*blockblob.Client).DownloadStream).To(func(_ *blockblob.Client, readCtx context.Context, _ *blob.DownloadStreamOptions) (blob.DownloadStreamResponse, error) {
 			require.ErrorIs(t, readCtx.Err(), context.Canceled)

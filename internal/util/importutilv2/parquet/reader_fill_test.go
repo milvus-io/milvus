@@ -96,6 +96,10 @@ func newFillTestReader(t *testing.T, data []byte, bufferSize int) *reader {
 	t.Helper()
 	cm := mocks.NewChunkManager(t)
 	cm.EXPECT().Reader(mock.Anything, "fill.parquet").Return(importcommon.NewMockReader(string(data)), nil)
+	cm.EXPECT().ReadAt(mock.Anything, "fill.parquet", mock.Anything, mock.Anything).RunAndReturn(
+		func(_ context.Context, _ string, off, length int64) ([]byte, error) {
+			return data[off : off+length], nil
+		}).Maybe()
 	r, err := NewReader(context.Background(), cm, fillTestSchema(), "fill.parquet", bufferSize)
 	require.NoError(t, err)
 	t.Cleanup(r.Close)

@@ -24,6 +24,7 @@ import (
 
 	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/bytedance/mockey"
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -35,7 +36,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	importv3pb "github.com/milvus-io/milvus/pkg/v3/proto/importv3pb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -75,9 +75,9 @@ func newImportPlanRequest(schema *schemapb.CollectionSchema, fragments []*import
 	}
 }
 
-// planFragmentSource builds a merge Source that replays one fragment batch as a
-// real arrow record over the fragment schema.
-func planFragmentSource(t *testing.T, id string, ids []int64, notes []string, schema *schemapb.CollectionSchema) Source {
+type fragmentReaderFactory func() (storage.RecordReader, error)
+
+func planFragmentSource(t *testing.T, ids []int64, notes []string, schema *schemapb.CollectionSchema) fragmentReaderFactory {
 	t.Helper()
 	rowIDs := make([]int64, len(ids))
 	for i := range rowIDs {
@@ -88,11 +88,8 @@ func planFragmentSource(t *testing.T, id string, ids []int64, notes []string, sc
 		101:               &storage.StringFieldData{Data: append([]string(nil), notes...)},
 		common.RowIDField: &storage.Int64FieldData{Data: rowIDs},
 	}}
-	return Source{
-		ID: id, Rows: int64(data.GetRowNum()),
-		Open: func(context.Context) (storage.RecordReader, error) {
-			return storage.NewInsertDataRecordReader(data, schema)
-		},
+	return func() (storage.RecordReader, error) {
+		return storage.NewInsertDataRecordReader(data, schema)
 	}
 }
 
@@ -150,13 +147,13 @@ func (w *planFakeBinlogWriter) GetLogs() (
 // runExecuteImportPlan runs executeImportPlan against a set of in-memory
 // fragment sources and a stub final writer, so the real merge and final
 // transform run while the read and write boundaries are controlled.
-func runExecuteImportPlan(t *testing.T, fake *planFakeBinlogWriter, sources map[string]Source, req *datapb.ImportTaskV3Request) ([]*datapb.ImportTaskV3Result, error) {
+func runExecuteImportPlan(t *testing.T, fake storage.BinlogRecordWriter, sources map[string]fragmentReaderFactory, req *datapb.ImportTaskV3Request) ([]*datapb.ImportTaskV3Result, error) {
 	t.Helper()
-	srcMock := mockey.Mock(SourceFromFragment).To(
-		func(ref *importv3pb.FragmentRef, _ *schemapb.CollectionSchema, _ int64, _ *indexpb.StorageConfig, _ *indexcgopb.StoragePluginContext) (Source, error) {
-			source, ok := sources[ref.GetPath()]
-			require.True(t, ok, "unexpected fragment ref %q", ref.GetPath())
-			return source, nil
+	srcMock := mockey.Mock(storage.NewImportFragmentRecordReader).To(
+		func(_ context.Context, spec storage.ImportFragmentReaderSpec, _ *schemapb.CollectionSchema, _ ...storage.RwOption) (storage.RecordReader, error) {
+			source, ok := sources[spec.Path]
+			require.True(t, ok)
+			return source()
 		}).Build()
 	defer srcMock.UnPatch()
 
@@ -166,7 +163,7 @@ func runExecuteImportPlan(t *testing.T, fake *planFakeBinlogWriter, sources map[
 		}).Build()
 	defer writerMock.UnPatch()
 
-	return executeImportPlan(context.Background(), nil, req, req.GetPlan(), nil)
+	return executeImportPlan(context.Background(), nil, req, req.GetPlan(), nil, 0)
 }
 
 // TestExecuteImportPlanManifestLastWrite pins the Storage V3 happy path: two
@@ -177,9 +174,9 @@ func TestExecuteImportPlanManifestLastWrite(t *testing.T) {
 	initReshardPipelineParams(t)
 	schema := importPlanTestSchema()
 	fragmentSchema := importutilv2.FragmentSchema(schema, false)
-	sources := map[string]Source{
-		"f1": planFragmentSource(t, "f1", []int64{1, 2}, []string{"a", "b"}, fragmentSchema),
-		"f2": planFragmentSource(t, "f2", []int64{3}, []string{"c"}, fragmentSchema),
+	sources := map[string]fragmentReaderFactory{
+		"f1": planFragmentSource(t, []int64{1, 2}, []string{"a", "b"}, fragmentSchema),
+		"f2": planFragmentSource(t, []int64{3}, []string{"c"}, fragmentSchema),
 	}
 	fake := &planFakeBinlogWriter{
 		rows: 3, manifest: "import_v3/1/reshard/2/manifests/3.pb", statsBlobSize: 71,
@@ -246,7 +243,7 @@ func TestExecuteImportPlanFinalLogicalSizes(t *testing.T) {
 			req.LogRange = &datapb.IDRange{Begin: 100, End: 1000}
 			req.Plan.FanIn, req.Plan.Backup = 2, backup
 			cm := storage.NewLocalChunkManager(objectstorage.RootPath(root))
-			result, err := executeImportPlan(context.Background(), cm, req, req.Plan, nil)
+			result, err := executeImportPlan(context.Background(), cm, req, req.Plan, nil, 0)
 			require.NoError(t, err)
 			require.Len(t, result, 1)
 			segment := result[0]
@@ -281,6 +278,53 @@ func TestExecuteImportPlanFinalLogicalSizes(t *testing.T) {
 	}
 }
 
+type planBulkWriter struct {
+	planFakeBinlogWriter
+	keys           []int64
+	closes, aborts int
+	submitErr      error
+}
+
+func (w *planBulkWriter) Write(record storage.Record) error {
+	if w.submitErr != nil {
+		return w.submitErr
+	}
+	w.writeCount++
+	w.written = append(w.written, record.Len())
+	w.keys = append(w.keys, record.Column(100).(*array.Int64).Int64Values()...)
+	return nil
+}
+
+func (w *planBulkWriter) Abort()       { w.aborts++ }
+func (w *planBulkWriter) Close() error { w.closes++; return nil }
+
+func TestExecuteImportPlanWholeSegment(t *testing.T) {
+	initReshardPipelineParams(t)
+	schema := importPlanTestSchema()
+	sources := map[string]fragmentReaderFactory{"f": planFragmentSource(t, []int64{3, 7, 9}, []string{"a", "b", "c"}, importutilv2.FragmentSchema(schema, false))}
+	req := newImportPlanRequest(schema, []*importv3pb.FragmentRef{{Path: "f", Rows: 3}}, 3, defaultImportPlanWriterSpec(schema))
+	req.ReadBasisBytes = 1 // Force three one-row writes.
+	for _, fail := range []bool{false, true} {
+		writer := &planBulkWriter{planFakeBinlogWriter: planFakeBinlogWriter{rows: 3}}
+		if fail {
+			writer.submitErr = errors.New("failed to submit segment")
+		}
+		_, err := runExecuteImportPlan(t, writer, sources, req)
+		if fail {
+			require.ErrorIs(t, err, writer.submitErr)
+			require.Equal(t, 1, writer.aborts)
+			require.Zero(t, writer.closes)
+		} else {
+			require.NoError(t, err)
+			require.Equal(t, 3, writer.writeCount)
+			require.Equal(t, []int{1, 1, 1}, writer.written)
+			require.Equal(t, []int64{3, 7, 9}, writer.keys)
+			require.Zero(t, writer.aborts)
+			require.Equal(t, 1, writer.closes)
+		}
+	}
+}
+
 // TestExecuteImportPlanBinlogBranch pins the Storage V2 branch: with no manifest
 // path the result carries the sorted FieldBinlogs, the PK stats log and the
 // BM25 logs instead.
@@ -288,8 +332,8 @@ func TestExecuteImportPlanBinlogBranch(t *testing.T) {
 	initReshardPipelineParams(t)
 	schema := importPlanTestSchema()
 	fragmentSchema := importutilv2.FragmentSchema(schema, false)
-	sources := map[string]Source{
-		"f1": planFragmentSource(t, "f1", []int64{1, 2}, []string{"a", "b"}, fragmentSchema),
+	sources := map[string]fragmentReaderFactory{
+		"f1": planFragmentSource(t, []int64{1, 2}, []string{"a", "b"}, fragmentSchema),
 	}
 	statsLog := &datapb.FieldBinlog{FieldID: common.RowIDField}
 	bm25 := &datapb.FieldBinlog{FieldID: 102}
@@ -325,8 +369,8 @@ func TestExecuteImportPlanRejectsWriterRowMismatch(t *testing.T) {
 	initReshardPipelineParams(t)
 	schema := importPlanTestSchema()
 	fragmentSchema := importutilv2.FragmentSchema(schema, false)
-	sources := map[string]Source{
-		"f1": planFragmentSource(t, "f1", []int64{1, 2}, []string{"a", "b"}, fragmentSchema),
+	sources := map[string]fragmentReaderFactory{
+		"f1": planFragmentSource(t, []int64{1, 2}, []string{"a", "b"}, fragmentSchema),
 	}
 	fake := &planFakeBinlogWriter{rows: 999} // merged rows are 2
 	req := newImportPlanRequest(schema,
@@ -395,16 +439,16 @@ func TestBuildImportV3WriterOptionsValidation(t *testing.T) {
 		require.ErrorContains(t, err, "writer format is empty")
 	})
 
-	t.Run("non-positive V2 sizes", func(t *testing.T) {
+	t.Run("V2 multipart size is required but legacy buffer size is ignored", func(t *testing.T) {
 		_, err := buildImportV3WriterOptions(storageConfig, 1, 10, 5, segmentSchema, valid(func(s *importv3pb.WriterSpec) {
 			s.V2 = &importv3pb.V2PackedIOConfig{BufferSize: 0, MultipartSize: 1}
 		}))
-		require.ErrorContains(t, err, "V2 IO sizes must be positive")
+		require.NoError(t, err)
 
 		_, err = buildImportV3WriterOptions(storageConfig, 1, 10, 5, segmentSchema, valid(func(s *importv3pb.WriterSpec) {
 			s.V2 = &importv3pb.V2PackedIOConfig{BufferSize: 1, MultipartSize: -1}
 		}))
-		require.ErrorContains(t, err, "V2 IO sizes must be positive")
+		require.ErrorContains(t, err, "V2 multipart size must be positive")
 	})
 
 	t.Run("invalid TEXT config", func(t *testing.T) {
@@ -492,4 +536,48 @@ func TestImportV3GroupsValidation(t *testing.T) {
 		require.Equal(t, []int64{100}, groups[0].Fields)
 		require.Equal(t, []int64{101}, groups[1].Fields)
 	})
+}
+
+func TestImportMergeOrdersRowsAcrossBatchBoundaries(t *testing.T) {
+	schema := importutilv2.FragmentSchema(importPlanTestSchema(), false)
+	record := func(ids []int64, notes []string) storage.Record {
+		r, err := planFragmentSource(t, ids, notes, schema)()
+		require.NoError(t, err)
+		batch, err := r.Next()
+		require.NoError(t, err)
+		batch.Retain()
+		t.Cleanup(batch.Release)
+		require.NoError(t, r.Close())
+		return batch
+	}
+	reader := func(recs ...storage.Record) storage.RecordReader {
+		for _, r := range recs {
+			r.Retain()
+		}
+		r := &testReader{records: recs}
+		t.Cleanup(func() { require.NoError(t, r.Close()) })
+		return r
+	}
+	left := []storage.Record{record([]int64{1, 2}, []string{"a", "b"}), record([]int64{2, 5}, []string{"c", "d"})}
+	right := []storage.Record{record([]int64{2, 4}, []string{"e", "f"})}
+	out := &captureRecordWriter{}
+	rows, err := storage.MergeSort(1<<20, schema, []storage.RecordReader{
+		reader(left...),
+		reader(right...),
+	}, out, nil, []int64{100})
+	require.NoError(t, err)
+	require.EqualValues(t, 6, rows)
+	var notes []string
+	for _, batch := range out.records {
+		values := batch.Column(101).(*array.String)
+		for i := 0; i < values.Len(); i++ {
+			notes = append(notes, values.Value(i))
+		}
+		batch.Release()
+	}
+	require.Equal(t, []string{"a", "b", "c", "e", "f", "d"}, notes)
+	_, err = storage.MergeSort(1<<20, schema, []storage.RecordReader{
+		reader(left[1], left[0]),
+	}, out, nil, []int64{100})
+	require.ErrorContains(t, err, "not sorted by the merge key")
 }

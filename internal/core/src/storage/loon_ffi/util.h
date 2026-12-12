@@ -68,6 +68,10 @@ MakeStorageProperties(const ProtoStorageConfig& config) {
     });
 }
 
+// Set the read budget on a task's private manifest properties.
+void
+SetReadBatchBytes(milvus_storage::api::Properties& properties, int64_t bytes);
+
 // Normalize a private copy for Arrow/loon, without modifying shared properties.
 std::shared_ptr<milvus_storage::api::Properties>
 MakeInternalProperties(

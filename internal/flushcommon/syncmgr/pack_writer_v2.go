@@ -22,7 +22,7 @@ import (
 	"math"
 
 	"github.com/apache/arrow/go/v17/arrow/array"
-	"github.com/apache/arrow/go/v17/arrow/memory"
+	"github.com/apache/arrow/go/v17/arrow/memory/mallocator"
 	"github.com/cockroachdb/errors"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -199,7 +199,7 @@ func (bw *BulkPackWriterV2) getTsRange(rec storage.Record) (tsFrom, tsTo uint64)
 }
 
 func (bw *BulkPackWriterV2) writeInserts(ctx context.Context, pack *SyncPack) (map[int64]*datapb.FieldBinlog, string, error) {
-	if len(pack.insertData) == 0 {
+	if !pack.hasInserts() {
 		return make(map[int64]*datapb.FieldBinlog), "", nil
 	}
 
@@ -351,6 +351,10 @@ func (bw *BulkPackWriterV2) writeInsertsIntoStorage(_ context.Context,
 }
 
 func (bw *BulkPackWriterV2) serializeBinlog(_ context.Context, pack *SyncPack) (storage.Record, error) {
+	if pack.insertRecord != nil {
+		pack.insertRecord.Retain()
+		return pack.insertRecord, nil
+	}
 	if len(pack.insertData) == 0 {
 		return nil, nil
 	}
@@ -358,7 +362,7 @@ func (bw *BulkPackWriterV2) serializeBinlog(_ context.Context, pack *SyncPack) (
 	if err != nil {
 		return nil, err
 	}
-	builder := array.NewRecordBuilder(memory.DefaultAllocator, arrowSchema)
+	builder := array.NewRecordBuilder(mallocator.NewMallocator(), arrowSchema)
 	defer builder.Release()
 
 	for _, chunk := range pack.insertData {

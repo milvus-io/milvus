@@ -21,6 +21,8 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/apache/arrow/go/v17/arrow/array"
+	"github.com/apache/arrow/go/v17/arrow/memory"
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -28,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/compaction"
+	"github.com/milvus-io/milvus/internal/datanode/util"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -56,76 +59,6 @@ func textMatchSchema(fieldID int64) *schemapb.CollectionSchema {
 			},
 		},
 	}
-}
-
-// TestMixCompaction_createTextIndex_Delegates verifies the mixCompactionTask
-// wrapper forwards the task- and segment-derived identifiers to the shared
-// package-level createTextIndex helper (which is CGO-backed and therefore mocked).
-func TestMixCompaction_createTextIndex_Delegates(t *testing.T) {
-	paramtable.Get().Init(paramtable.NewBaseTable())
-
-	const (
-		collectionID = int64(7001)
-		partitionID  = int64(7002)
-		segmentID    = int64(7003)
-		planID       = int64(42)
-		storageVer   = int64(2)
-		textFieldID  = int64(101)
-	)
-	requestContext := []*commonpb.KeyValuePair{{Key: "cipher-context", Value: "opaque"}}
-
-	plan := &datapb.CompactionPlan{
-		PlanID:        planID,
-		Schema:        textMatchSchema(textFieldID),
-		Type:          datapb.CompactionType_MixCompaction,
-		PluginContext: requestContext,
-	}
-	task := &mixCompactionTask{
-		plan:             plan,
-		collectionID:     collectionID,
-		partitionID:      partitionID,
-		compactionParams: compaction.GenParams(),
-	}
-
-	mockHelper := mockey.Mock(createTextIndex).To(
-		func(_ context.Context, _ storage.ChunkManager, gotPlan *datapb.CompactionPlan, _ compaction.Params,
-			gotStorageVer, gotColl, gotPart, gotSeg, gotTask int64, _ *datapb.CompactionSegment,
-		) (map[int64]*datapb.TextIndexStats, error) {
-			assert.Equal(t, plan, gotPlan)
-			assert.Equal(t, requestContext, gotPlan.GetPluginContext())
-			assert.Equal(t, storageVer, gotStorageVer)
-			assert.Equal(t, collectionID, gotColl)
-			assert.Equal(t, partitionID, gotPart)
-			assert.Equal(t, segmentID, gotSeg)
-			assert.Equal(t, planID, gotTask)
-			return map[int64]*datapb.TextIndexStats{
-				textFieldID: {FieldID: textFieldID, BuildID: planID, Files: []string{"meta.json_0"}, LogSize: 1024, MemorySize: 1024},
-			}, nil
-		}).Build()
-	defer mockHelper.UnPatch()
-
-	out := &datapb.CompactionSegment{SegmentID: segmentID, NumOfRows: 100, StorageVersion: storageVer}
-	got, err := task.createTextIndex(context.Background(), out)
-	assert.NoError(t, err)
-	assert.Len(t, got, 1)
-	assert.Contains(t, got, textFieldID)
-}
-
-func TestMixCompaction_createTextIndex_PropagatesError(t *testing.T) {
-	paramtable.Get().Init(paramtable.NewBaseTable())
-
-	task := &mixCompactionTask{
-		plan:             &datapb.CompactionPlan{PlanID: 1, Schema: &schemapb.CollectionSchema{}},
-		collectionID:     1,
-		partitionID:      2,
-		compactionParams: compaction.GenParams(),
-	}
-
-	mockHelper := mockey.Mock(createTextIndex).Return(nil, assert.AnError).Build()
-	defer mockHelper.UnPatch()
-
-	_, err := task.createTextIndex(context.Background(), &datapb.CompactionSegment{SegmentID: 99})
-	assert.ErrorIs(t, err, assert.AnError)
 }
 
 func TestCompactionTextIndexBuildsStoredAndMissingChildren(t *testing.T) {
@@ -160,8 +93,9 @@ func TestCompactionTextIndexBuildsStoredAndMissingChildren(t *testing.T) {
 				return fakeTextIndex{}, nil
 			}).Build()
 			defer build.UnPatch()
-			segment := &datapb.CompactionSegment{SegmentID: 3, NumOfRows: 2, Manifest: packed.MarshalManifestPath("files/insert_log/1/2/3", 1)}
-			stats, err := createTextIndex(context.Background(), nil, &datapb.CompactionPlan{PlanID: 10, Schema: schema}, compaction.GenParams(), storage.StorageV3, 1, 2, 3, 10, segment)
+			segment := &datapb.CompactionSegment{SegmentID: 3, StorageVersion: storage.StorageV3, NumOfRows: 2, Manifest: packed.MarshalManifestPath("files/insert_log/1/2/3", 1)}
+			indexes := newCompactionTextIndexes(nil, &datapb.CompactionPlan{PlanID: 10, Schema: schema}, compaction.GenParams(), 1, 2)
+			stats, err := indexes.build(context.Background(), segment, indexes.fields, nil)
 			require.NoError(t, err)
 			require.Zero(t, read.Times())
 			require.NotNil(t, stats[201])
@@ -169,6 +103,129 @@ func TestCompactionTextIndexBuildsStoredAndMissingChildren(t *testing.T) {
 			require.NotEmpty(t, stats[201].GetFiles())
 		})
 	}
+}
+
+func TestMergeSortReusesTextPerOutput(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprintf("buildFailure=%t", fail), func(t *testing.T) {
+			s := newMixCompactionStorageV1SuiteForDirectTest(t)
+			s.prepareMissingBM25OutputSegments(true)
+			task := s.task
+			task.compactionParams.UseMergeSort = true
+			task.compactionParams.MaxSegmentMergeSort = 3
+			task.compactionParams.StorageVersion = storage.StorageV1
+			task.plan.MaxSegmentRows = 2
+			task.plan.ReadBasisBytes = 1 << 20 // one input batch crosses the output boundary
+			field := task.plan.Schema.Fields[3]
+			require.EqualValues(t, 101, field.GetFieldID())
+			field.TypeParams = append(field.TypeParams, &commonpb.KeyValuePair{Key: common.EnableMatchKey, Value: "true"})
+
+			var ids, rows []int64
+			var paths [][]string
+			build := mockey.Mock(indexcgowrapper.CreateTextIndexFromArrow).To(
+				func(_ context.Context, info *indexcgopb.BuildIndexInfo, reader array.RecordReader) (indexcgowrapper.CodecIndex, error) {
+					defer reader.Release()
+					ids = append(ids, info.GetSegmentID())
+					paths = append(paths, info.GetInsertFiles())
+					var n int64
+					for reader.Next() {
+						n += reader.Record().NumRows()
+					}
+					rows = append(rows, n)
+					if fail {
+						return nil, assert.AnError
+					}
+					return fakeTextIndex{}, reader.Err()
+				}).Build()
+			defer build.UnPatch()
+			stored := mockey.Mock(indexcgowrapper.CreateIndex).Return(nil, assert.AnError).Build()
+			defer stored.UnPatch()
+
+			result, err := task.Compact()
+			require.Zero(t, stored.Times())
+			if fail {
+				require.ErrorIs(t, err, assert.AnError)
+				require.Nil(t, result)
+				require.Equal(t, []int64{19531}, ids)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, []int64{19531, 19532}, ids)
+			require.Equal(t, []int64{2, 1}, rows)
+			require.Len(t, result.GetSegments(), 2)
+			for i, seg := range result.GetSegments() {
+				require.Equal(t, ids[i], seg.GetSegmentID())
+				require.Equal(t, rows[i], seg.GetNumOfRows())
+				require.Contains(t, seg.GetTextStatsLogs(), int64(101))
+				require.NotEmpty(t, paths[i])
+				require.Contains(t, paths[i][0], fmt.Sprintf("/%d/101/", seg.GetSegmentID()))
+			}
+		})
+	}
+}
+
+func TestMergeTextFallbackKeepsPreviouslyBuiltFields(t *testing.T) {
+	paramtable.Init()
+	schema := textMatchSchema(101)
+	lob := textMatchSchema(102).Fields[0]
+	lob.DataType = schemapb.DataType_Text
+	schema.Fields = append(schema.Fields, lob)
+	params := compaction.GenParams()
+	params.StorageConfig = &indexpb.StorageConfig{StorageType: "local", RootPath: t.TempDir()}
+	segment := &datapb.CompactionSegment{
+		SegmentID: 3, StorageVersion: storage.StorageV3, NumOfRows: 2,
+		Manifest: packed.MarshalManifestPath(t.TempDir(), 7),
+	}
+	var captured *indexcgopb.BuildIndexInfo
+	build := mockey.Mock(indexcgowrapper.CreateIndex).To(func(_ context.Context, info *indexcgopb.BuildIndexInfo) (indexcgowrapper.CodecIndex, error) {
+		captured = info
+		return fakeTextIndex{}, nil
+	}).Build()
+	defer build.UnPatch()
+	indexes := newCompactionTextIndexes(nil, &datapb.CompactionPlan{PlanID: 10, Schema: schema}, params, 1, 2)
+	resident := mockey.Mock(indexcgowrapper.CreateTextIndexFromArrow).To(
+		func(_ context.Context, _ *indexcgopb.BuildIndexInfo, reader array.RecordReader) (indexcgowrapper.CodecIndex, error) {
+			defer reader.Release()
+			return fakeTextIndex{}, nil
+		}).Build()
+	defer resident.UnPatch()
+	builder := array.NewStringBuilder(memory.DefaultAllocator)
+	builder.AppendValues([]string{"first", "second"}, nil)
+	column := builder.NewArray()
+	builder.Release()
+	indexes.columns = make(util.SortedTextColumns)
+	indexes.columns.Append(101, column)
+	column.Release()
+	require.NoError(t, indexes.buildResident(context.Background(), segment))
+	require.EqualValues(t, 1, resident.Times())
+	require.Empty(t, segment.GetTextStatsLogs())
+	commit := mockey.Mock(packed.AddStatsToManifest).Return(segment.Manifest, nil).Build()
+	defer commit.UnPatch()
+	err := indexes.finish(context.Background(), segment, nil)
+	stats := segment.TextStatsLogs
+	require.NoError(t, err)
+	require.EqualValues(t, 1, build.Times())
+	require.EqualValues(t, 102, captured.GetFieldSchema().GetFieldID())
+	require.Equal(t, segment.GetManifest(), captured.GetManifest())
+	require.EqualValues(t, 42, stats[101].GetLogSize())
+	require.Empty(t, indexes.pending)
+	require.EqualValues(t, 42, stats[102].GetLogSize())
+}
+
+func TestTextIndexSmallGrantStopsAfterFirstFailure(t *testing.T) {
+	paramtable.Init()
+	schema := textMatchSchema(101)
+	schema.Fields = append(schema.Fields, textMatchSchema(102).Fields...)
+	params := compaction.GenParams()
+	params.TaskMemoryBytes = 512 << 20
+	params.StorageConfig = &indexpb.StorageConfig{RootPath: t.TempDir(), StorageType: "local"}
+	build := mockey.Mock(indexcgowrapper.CreateIndex).Return(nil, assert.AnError).Build()
+	defer build.UnPatch()
+
+	indexes := newCompactionTextIndexes(nil, &datapb.CompactionPlan{PlanID: 10, Schema: schema, ReadBasisBytes: 8 << 30}, params, 1, 2)
+	_, err := indexes.build(context.Background(), &datapb.CompactionSegment{SegmentID: 3, StorageVersion: storage.StorageV2}, indexes.fields, nil)
+	require.ErrorIs(t, err, assert.AnError)
+	require.EqualValues(t, 1, build.Times())
 }
 
 func TestCreateTextIndexPropagatesPluginContext(t *testing.T) {
@@ -211,22 +268,12 @@ func TestCreateTextIndexPropagatesPluginContext(t *testing.T) {
 	}
 	params := compaction.GenParams()
 	params.StorageConfig = &indexpb.StorageConfig{RootPath: t.TempDir(), StorageType: "local"}
-	got, err := createTextIndex(
-		context.Background(),
-		nil,
-		&datapb.CompactionPlan{
-			PlanID:        1,
-			Schema:        textMatchSchema(fieldID),
-			PluginContext: requestContext,
-		},
-		params,
-		storage.StorageV3,
-		collectionID,
-		partitionID,
-		segmentID,
-		1,
-		segment,
-	)
+	indexes := newCompactionTextIndexes(nil, &datapb.CompactionPlan{
+		PlanID:        1,
+		Schema:        textMatchSchema(fieldID),
+		PluginContext: requestContext,
+	}, params, collectionID, partitionID)
+	got, err := indexes.build(context.Background(), segment, indexes.fields, nil)
 	require.NoError(t, err)
 	require.NotEmpty(t, got)
 	require.NotNil(t, captured)
@@ -250,22 +297,12 @@ func TestCreateTextIndexPropagatesPluginContextError(t *testing.T) {
 
 	params := compaction.GenParams()
 	params.StorageConfig = &indexpb.StorageConfig{RootPath: t.TempDir(), StorageType: "local"}
-	_, err := createTextIndex(
-		context.Background(),
-		nil,
-		&datapb.CompactionPlan{
-			PlanID:        1,
-			Schema:        textMatchSchema(101),
-			PluginContext: []*commonpb.KeyValuePair{{Key: "cipher-context", Value: "opaque"}},
-		},
-		params,
-		storage.StorageV2,
-		1,
-		2,
-		3,
-		1,
-		&datapb.CompactionSegment{SegmentID: 3, StorageVersion: storage.StorageV2},
-	)
+	indexes := newCompactionTextIndexes(nil, &datapb.CompactionPlan{
+		PlanID:        1,
+		Schema:        textMatchSchema(101),
+		PluginContext: []*commonpb.KeyValuePair{{Key: "cipher-context", Value: "opaque"}},
+	}, params, 1, 2)
+	_, err := indexes.build(context.Background(), &datapb.CompactionSegment{SegmentID: 3, StorageVersion: storage.StorageV2}, indexes.fields, nil)
 	require.ErrorIs(t, err, assert.AnError)
 	require.False(t, buildCalled)
 }
@@ -286,61 +323,18 @@ func TestCreateTextIndexWithoutPluginContext(t *testing.T) {
 
 	params := compaction.GenParams()
 	params.StorageConfig = &indexpb.StorageConfig{RootPath: t.TempDir(), StorageType: "local"}
-	_, err := createTextIndex(
-		context.Background(),
-		nil,
-		&datapb.CompactionPlan{PlanID: 1, Schema: textMatchSchema(101)},
-		params,
-		storage.StorageV2,
-		1,
-		2,
-		3,
-		1,
-		&datapb.CompactionSegment{SegmentID: 3, StorageVersion: storage.StorageV2},
-	)
+	indexes := newCompactionTextIndexes(nil, &datapb.CompactionPlan{PlanID: 1, Schema: textMatchSchema(101)}, params, 1, 2)
+	_, err := indexes.build(context.Background(), &datapb.CompactionSegment{SegmentID: 3, StorageVersion: storage.StorageV2}, indexes.fields, nil)
 	require.NoError(t, err)
 	require.NotNil(t, captured)
 	require.Nil(t, captured.GetStoragePluginContext())
 }
 
-func TestSortCompaction_createTextIndex_ForwardsPlan(t *testing.T) {
-	paramtable.Get().Init(paramtable.NewBaseTable())
-
-	requestContext := []*commonpb.KeyValuePair{{Key: "cipher-context", Value: "opaque"}}
-	plan := &datapb.CompactionPlan{PlanID: 42, PluginContext: requestContext}
-	task := &sortCompactionTask{
-		plan:             plan,
-		compactionParams: compaction.GenParams(),
-		storageVersion:   storage.StorageV3,
-	}
-	segment := &datapb.CompactionSegment{SegmentID: 3, StorageVersion: storage.StorageV3}
-
-	mockHelper := mockey.Mock(createTextIndex).To(
-		func(_ context.Context, _ storage.ChunkManager, gotPlan *datapb.CompactionPlan, _ compaction.Params,
-			gotStorageVersion, gotCollectionID, gotPartitionID, gotSegmentID, gotTaskID int64,
-			gotSegment *datapb.CompactionSegment,
-		) (map[int64]*datapb.TextIndexStats, error) {
-			require.Equal(t, plan, gotPlan)
-			require.Equal(t, requestContext, gotPlan.GetPluginContext())
-			require.EqualValues(t, storage.StorageV3, gotStorageVersion)
-			require.EqualValues(t, 1, gotCollectionID)
-			require.EqualValues(t, 2, gotPartitionID)
-			require.EqualValues(t, 3, gotSegmentID)
-			require.EqualValues(t, 42, gotTaskID)
-			require.Equal(t, segment, gotSegment)
-			return map[int64]*datapb.TextIndexStats{}, nil
-		}).Build()
-	defer mockHelper.UnPatch()
-
-	_, err := task.createTextIndex(context.Background(), 1, 2, 3, 42, segment)
-	require.NoError(t, err)
-}
-
 // TestMixCompaction_Compact_InlineTextIndex drives the real mixCompactionTask.Compact()
 // and asserts the inline text-index loop's behavior end to end: sorted outputs get
 // TextStatsLogs, the V3-manifest segment gets its manifest rewritten, while empty and
-// unsorted outputs are skipped. mergeSplit/applyLOBCompaction/decompress, the per-task
-// createTextIndex wrapper, and the packed manifest helpers are mocked so the focus
+// unsorted outputs are skipped. mergeSplit/applyLOBCompaction/decompress, the shared
+// index build, and the packed manifest helpers are mocked so the focus
 // stays on the loop in Compact().
 func TestMixCompaction_Compact_InlineTextIndex(t *testing.T) {
 	paramtable.Get().Init(paramtable.NewBaseTable())
@@ -360,8 +354,8 @@ func TestMixCompaction_Compact_InlineTextIndex(t *testing.T) {
 		}
 	}
 
-	wrapperMock := mockey.Mock((*mixCompactionTask).createTextIndex).
-		To(func(_ *mixCompactionTask, _ context.Context, segment *datapb.CompactionSegment) (map[int64]*datapb.TextIndexStats, error) {
+	wrapperMock := mockey.Mock((*compactionTextIndexes).build).
+		To(func(_ *compactionTextIndexes, _ context.Context, segment *datapb.CompactionSegment, _ []*schemapb.FieldSchema, _ util.SortedTextColumns) (map[int64]*datapb.TextIndexStats, error) {
 			return statsFor(segment.GetSegmentID()), nil
 		}).Build()
 	defer wrapperMock.UnPatch()
@@ -434,7 +428,7 @@ func TestMixCompaction_Compact_InlineTextIndex_BuildError(t *testing.T) {
 	paramtable.Get().Init(paramtable.NewBaseTable())
 
 	mergeOut := []*datapb.CompactionSegment{{SegmentID: 1, NumOfRows: 100, IsSorted: true}}
-	wrapperMock := mockey.Mock((*mixCompactionTask).createTextIndex).Return(nil, assert.AnError).Build()
+	wrapperMock := mockey.Mock((*compactionTextIndexes).build).Return(nil, assert.AnError).Build()
 	defer wrapperMock.UnPatch()
 	mergeMock := mockey.Mock((*mixCompactionTask).mergeSplit).Return(mergeOut, nil).Build()
 	defer mergeMock.UnPatch()
@@ -479,8 +473,8 @@ func TestMixCompaction_Compact_InlineTextIndex_ManifestError(t *testing.T) {
 		{SegmentID: 1, NumOfRows: 100, IsSorted: true, Manifest: "orig-manifest"},
 	}
 
-	wrapperMock := mockey.Mock((*mixCompactionTask).createTextIndex).
-		To(func(_ *mixCompactionTask, _ context.Context, segment *datapb.CompactionSegment) (map[int64]*datapb.TextIndexStats, error) {
+	wrapperMock := mockey.Mock((*compactionTextIndexes).build).
+		To(func(_ *compactionTextIndexes, _ context.Context, segment *datapb.CompactionSegment, _ []*schemapb.FieldSchema, _ util.SortedTextColumns) (map[int64]*datapb.TextIndexStats, error) {
 			return map[int64]*datapb.TextIndexStats{
 				fieldID: {FieldID: fieldID, BuildID: segment.GetSegmentID(), Files: []string{"f"}, LogSize: 1, MemorySize: 1},
 			}, nil

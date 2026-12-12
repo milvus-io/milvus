@@ -33,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/compaction"
+	"github.com/milvus-io/milvus/internal/datanode/taskcost"
 	"github.com/milvus-io/milvus/internal/datanode/util"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -45,7 +46,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -315,6 +315,7 @@ func validateMaterializationOutputField(functionSchema *schemapb.FunctionSchema,
 
 func (t *bumpSchemaVersionCompactionTask) openRecordReader(segment *datapb.CompactionSegmentBinlogs, schema *schemapb.CollectionSchema) (storage.RecordReader, map[int64]struct{}, error) {
 	reader, existingFields, err := newCompactionSegmentRecordReader(t.ctx, segment, schema, t.compactionParams.StorageConfig,
+		storage.WithBufferSize(taskcost.NewBudget(compactionReadBasis(t.plan)).ReadBatchBytes(1)),
 		storage.WithCollectionID(segment.GetCollectionID()),
 		storage.WithVersion(segment.GetStorageVersion()),
 		storage.WithDownloader(t.chunkManager.MultiRead),
@@ -657,7 +658,11 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 	if err != nil {
 		return nil, err
 	}
+	basis := compactionReadBasis(t.plan)
+	budget := taskcost.NewBudget(basis)
+	readBytes := budget.ReadBatchBytes(1)
 	delta, err := compaction.ComposeDeleteFromDeltalogs(t.ctx, pkField.GetDataType(), segment,
+		storage.WithBufferSize(readBytes),
 		storage.WithDownloader(t.chunkManager.MultiRead),
 		storage.WithStorageConfig(t.compactionParams.StorageConfig))
 	if err != nil {
@@ -686,12 +691,14 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 			compactionReadSchema(t.plan.GetSchema(), existingFields),
 			textDecodeConfigs,
 			storage.WithPresentFields(existingFields),
+			storage.WithBufferSize(readBytes),
 			storage.WithCollectionID(collectionID),
 			storage.WithVersion(segment.GetStorageVersion()),
 			storage.WithStorageConfig(t.compactionParams.StorageConfig),
 		)
 	} else {
 		reader, _, err = newCompactionSegmentRecordReaderWithFields(t.ctx, segment, t.plan.GetSchema(), t.compactionParams.StorageConfig, existingFields,
+			storage.WithBufferSize(readBytes),
 			storage.WithCollectionID(collectionID),
 			storage.WithVersion(segment.GetStorageVersion()),
 			storage.WithDownloader(t.chunkManager.MultiRead),
@@ -710,6 +717,7 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 	defer materializer.Close()
 
 	alloc := allocator.NewLocalAllocator(t.plan.GetPreAllocatedLogIDs().GetBegin(), t.plan.GetPreAllocatedLogIDs().GetEnd())
+	writeBytes := budget.WriteBufferBytes(1)
 	writerOpts := []storage.RwOption{
 		storage.WithUploader(func(ctx context.Context, kvs map[string][]byte) error {
 			return t.chunkManager.MultiWrite(ctx, kvs)
@@ -717,6 +725,8 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 		storage.WithVersion(segment.GetStorageVersion()),
 		storage.WithStorageConfig(t.compactionParams.StorageConfig),
 		storage.WithCollectionID(collectionID),
+		storage.WithBufferSize(writeBytes),
+		storage.WithWriterFormat(t.compactionParams.GetStorageFormat()),
 		storage.WithUseLoonFFI(t.compactionParams.UseLoonFFI),
 	}
 	if t.lobContext != nil && t.lobContext.ShouldRewriteAnyField() {
@@ -753,7 +763,7 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 	writerClosed := false
 	defer func() {
 		if !writerClosed {
-			_ = writer.Close()
+			storage.AbortBinlogWriter(writer)
 		}
 	}()
 
@@ -816,6 +826,9 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 		)
 	}
 
+	if err := t.ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := writer.Close(); err != nil {
 		return nil, err
 	}
@@ -870,31 +883,17 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 
 	inheritSingleSourceText(resultSegment, segment, readRows, existingFields, t.plan.GetSchema(), t.lobContext)
 
-	// Merge the source segment's TEXT LOB file references into the output manifest
-	// (REUSE_ALL) BEFORE building the text-match index. createTextIndex reads the TEXT
-	// column through this manifest, so the carried LOB files must already be referenced
-	// -- otherwise the match index for an out-of-line (>=64KB) TEXT field is built against
-	// a manifest that does not yet list those LOB files, silently missing that data.
-	// Mirrors sort/mix (applyLOBCompaction before createTextIndex); AddStatsToManifest
-	// below then chains its text stats onto the LOB-merged manifest.
+	// The text reader resolves out-of-line values through the output manifest.
+	// Attach reused LOB files before opening that reader.
 	if err := t.applyLOBCompaction(t.ctx, resultSegment); err != nil {
 		return nil, err
 	}
 
 	if writtenRows > 0 {
-		// Text stats are built explicitly, matching sort compaction.
-		textStatsLogs, err := createTextIndex(t.ctx, t.chunkManager, t.plan, t.compactionParams, segment.GetStorageVersion(), collectionID, segment.GetPartitionID(), newSegmentID, t.plan.GetPlanID(), resultSegment)
-		if err != nil {
+		indexes := newCompactionTextIndexes(t.chunkManager, t.plan, t.compactionParams, collectionID, segment.GetPartitionID())
+		if err := indexes.finish(t.ctx, resultSegment, nil); err != nil {
 			return nil, err
 		}
-		if resultSegment.GetManifest() != "" && len(textStatsLogs) > 0 {
-			newManifest, err := packed.AddStatsToManifest(resultSegment.GetManifest(), t.compactionParams.StorageConfig, packed.TextIndexStatEntries(textStatsLogs, t.plan.GetCurrentScalarIndexVersion()))
-			if err != nil {
-				return nil, err
-			}
-			resultSegment.Manifest = newManifest
-		}
-		resultSegment.TextStatsLogs = textStatsLogs
 	}
 
 	return &datapb.CompactionPlanResult{
@@ -1102,7 +1101,7 @@ func (t *bumpSchemaVersionCompactionTask) newV3WriterResult(schema *schemapb.Col
 		return nil, err
 	}
 
-	writerFormat := paramtable.Get().DataNodeCfg.StorageFormat.GetValue()
+	writerFormat := t.compactionParams.GetStorageFormat()
 	columnGroups = storagecommon.FillColumnGroupFormats(columnGroups, writerFormat)
 	schemaBasedFormats := storagecommon.ColumnGroupFormats(columnGroups, writerFormat)
 	// Keep the flat physical schema and column-group ordering. The logical
@@ -1112,7 +1111,8 @@ func (t *bumpSchemaVersionCompactionTask) newV3WriterResult(schema *schemapb.Col
 	if schemaContainsTextField(schema) {
 		newWriter = storage.NewPartialPackedRecordBatchWriterWithTextRefsAsBinary
 	}
-	writer, err := newWriter(basePath, schema, int64(t.compactionParams.BinLogMaxSize), packed.DefaultMultiPartUploadSize, columnGroups, t.compactionParams.StorageConfig, pluginContext, writerFormat, schemaBasedFormats)
+	buffer := taskcost.NewBudget(compactionReadBasis(t.plan)).WriteBufferBytes(1)
+	writer, err := newWriter(basePath, schema, buffer, packed.DefaultMultiPartUploadSize, columnGroups, t.compactionParams.StorageConfig, pluginContext, writerFormat, schemaBasedFormats)
 	if err != nil {
 		return nil, err
 	}

@@ -75,6 +75,8 @@ func TestPreImportV3TaskProducesImportV3FileStats(t *testing.T) {
 	require.Len(t, stats, 1)
 	require.Equal(t, int64(7), stats[0].GetFileId())
 	require.Equal(t, int64(3), stats[0].GetTotalRows())
+	require.Positive(t, stats[0].GetDecodedBytes())
+	require.Equal(t, stats[0].GetTotalMemorySize(), stats[0].GetDecodedBytes())
 	require.Equal(t, int64(len(content)), stats[0].GetFileSize())
 }
 

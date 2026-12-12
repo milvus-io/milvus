@@ -133,6 +133,8 @@ message BuildIndexInfo {
   string external_source = 33;
   string external_spec = 34;
   StructTextIndexSource struct_text_source = 35;
+  // Per-reader byte budget for one round of this build.
+  int64 read_batch_bytes = 36;
 }
 
 message StoragePluginContext {

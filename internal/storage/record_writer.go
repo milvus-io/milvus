@@ -186,11 +186,8 @@ func NewPackedRecordWriter(
 	return newPackedRecordWriter(bucketName, paths, schema, false, bufferSize, multiPartUploadSize, columnGroups, storageConfig, storagePluginContext)
 }
 
-// NewPackedRecordWriterWithFieldIDNames is the packed-record writer used by
-// Import V3 temporary fragments. It writes arrow column names as field IDs,
-// matching the field-ID-based column names that every packed reader
-// (newPackedRecordReader / newFFIPackedRecordReaderFromFragments) uses to open
-// the same object.
+// NewPackedRecordWriterWithFieldIDNames names columns by field ID so fragment
+// readers can project deltalogs and temporary import files by the same IDs.
 func NewPackedRecordWriterWithFieldIDNames(
 	bucketName string,
 	paths []string,
@@ -499,6 +496,7 @@ func newPackedRecordBatchWriter(
 			"schema based writer formats size must match column groups size")
 	}
 	extraProperties := map[string]string{}
+	packed.SetWriterBufferSize(extraProperties, bufferSize)
 	if writerFormat != "" {
 		extraProperties[packed.PropertyWriterFormat] = writerFormat
 	}
@@ -667,6 +665,19 @@ func (pw *packedTextBatchWriter) Close() (packed.WriterOutput, error) {
 	return out, nil
 }
 
+// Abort releases the underlying FFI writer without producing column groups for
+// CommitManifestUpdates.
+func (pw *packedTextBatchWriter) Abort() {
+	if pw.writer == nil {
+		return
+	}
+	if out, err := pw.writer.Close(); err == nil && out != nil {
+		out.Destroy()
+	}
+	pw.writer = nil
+	pw.fieldLogicalSizes = nil
+}
+
 // NewPackedTextBatchWriter creates a new writer that uses FFISegmentWriter with TEXT column support.
 // this writer is used during compaction when TEXT columns need REWRITE_ALL strategy.
 // textColumnConfigs: TEXT column configurations for REWRITE_ALL fields (nil if no TEXT fields need rewriting)
@@ -719,6 +730,7 @@ func NewPackedTextBatchWriter(
 	}
 	config := &packed.SegmentWriterConfig{
 		SegmentPath:        basePath,
+		BufferSize:         bufferSize,
 		TextColumns:        textColumnConfigs,
 		ColumnGroups:       columnGroups,
 		WriterFormat:       writerFormat,

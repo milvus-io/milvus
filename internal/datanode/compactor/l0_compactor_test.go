@@ -19,8 +19,10 @@ package compactor
 import (
 	"context"
 	"path"
+	"sync"
 	"testing"
 
+	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
@@ -30,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/compaction"
+	"github.com/milvus-io/milvus/internal/datanode/taskcost"
 	"github.com/milvus-io/milvus/internal/flushcommon/metacache/pkoracle"
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/mocks/flushcommon/mock_util"
@@ -38,6 +41,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
@@ -57,10 +61,14 @@ type LevelZeroCompactionTaskSuite struct {
 	dData *storage.DeleteData
 }
 
-type l0TestRecordWriter struct{}
+type l0TestRecordWriter struct {
+	writes, closes     int
+	writeErr, closeErr error
+}
 
 func (w *l0TestRecordWriter) Write(storage.Record) error {
-	return nil
+	w.writes++
+	return w.writeErr
 }
 
 func (w *l0TestRecordWriter) GetWrittenUncompressed() uint64 {
@@ -68,7 +76,8 @@ func (w *l0TestRecordWriter) GetWrittenUncompressed() uint64 {
 }
 
 func (w *l0TestRecordWriter) Close() error {
-	return nil
+	w.closes++
+	return w.closeErr
 }
 
 func (s *LevelZeroCompactionTaskSuite) SetupTest() {
@@ -102,24 +111,23 @@ func (s *LevelZeroCompactionTaskSuite) SetupTest() {
 	blob, err := dataCodec.Serialize(0, 0, 0, s.dData)
 	s.Require().NoError(err)
 
-	// Create a map to store uploaded data
-	uploadedData := make(map[string][]byte)
-
-	// Mock Upload to capture uploaded data
-	s.mockBinlogIO.EXPECT().Upload(mock.Anything, mock.MatchedBy(func(kvs map[string][]byte) bool {
-		for k, v := range kvs {
-			uploadedData[k] = v
-		}
-		return true
-	})).Return(nil).Maybe()
+	// Rolled logs can finish uploading in parallel.
+	var uploadedData sync.Map
+	s.mockBinlogIO.EXPECT().Upload(mock.Anything, mock.Anything).RunAndReturn(
+		func(_ context.Context, kvs map[string][]byte) error {
+			for k, v := range kvs {
+				uploadedData.Store(k, v)
+			}
+			return nil
+		}).Maybe()
 
 	// Mock Download to return uploaded data or original data
 	s.mockBinlogIO.EXPECT().Download(mock.Anything, mock.Anything).RunAndReturn(
 		func(ctx context.Context, paths []string) ([][]byte, error) {
 			result := make([][]byte, 0, len(paths))
 			for _, path := range paths {
-				if data, ok := uploadedData[path]; ok {
-					result = append(result, data)
+				if data, ok := uploadedData.Load(path); ok {
+					result = append(result, data.([]byte))
 				} else {
 					// Return original data for paths not found
 					result = append(result, blob.GetValue())
@@ -127,36 +135,6 @@ func (s *LevelZeroCompactionTaskSuite) SetupTest() {
 			}
 			return result, nil
 		}).Maybe()
-}
-
-func (s *LevelZeroCompactionTaskSuite) TestGetMaxBatchSize() {
-	tests := []struct {
-		baseMem        float64
-		memLimit       float64
-		batchSizeLimit string
-
-		expected    int
-		description string
-	}{
-		{10, 100, "-1", 10, "no limitation on maxBatchSize"},
-		{10, 100, "0", 10, "no limitation on maxBatchSize v2"},
-		{10, 100, "11", 10, "maxBatchSize == 11"},
-		{10, 100, "1", 1, "maxBatchSize == 1"},
-		{10, 12, "-1", 1, "no limitation on maxBatchSize"},
-		{10, 12, "100", 1, "maxBatchSize == 100"},
-	}
-
-	maxSizeK := paramtable.Get().DataNodeCfg.L0CompactionMaxBatchSize.Key
-	defer paramtable.Get().Reset(maxSizeK)
-	for _, test := range tests {
-		s.Run(test.description, func() {
-			paramtable.Get().Save(maxSizeK, test.batchSizeLimit)
-			defer paramtable.Get().Reset(maxSizeK)
-
-			actual := getMaxBatchSize(test.baseMem, test.memLimit)
-			s.Equal(test.expected, actual)
-		})
-	}
 }
 
 func (s *LevelZeroCompactionTaskSuite) TestProcessUploadByCheckFail() {
@@ -427,11 +405,41 @@ func (s *LevelZeroCompactionTaskSuite) TestCompactBatch() {
 	mlog.Info(context.TODO(), "test segment results", mlog.Any("result", segments))
 }
 
+func (s *LevelZeroCompactionTaskSuite) TestAggregateDeleteReadBuffer() {
+	logs := []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogPath: "delta", EntriesNum: 1}}}}
+	manifest := mockey.Mock(packed.GetDeltaLogsFromManifestWithExtfs).Return(logs, nil).Build()
+	defer manifest.UnPatch()
+	// Both manifests feed one reader with a common delete input basis.
+	stop := errors.New("stop at aggregate reader")
+	patch := mockey.Mock(packed.NewFFIPackedReaderWithFragments).To(func(
+		_ []string, _ string, fragments []packed.Fragment, _ *arrow.Schema, _ []string, size int64,
+		_ *indexpb.StorageConfig, _ *indexcgopb.StoragePluginContext, _ packed.ExternalSpecContext,
+	) (*packed.FFIPackedReader, error) {
+		s.Len(fragments, 2)
+		s.Equal(taskcost.NewBudget(16<<20).ReadBatchBytes(1), size)
+		return nil, stop
+	}).Build()
+	defer patch.UnPatch()
+	_, err := s.task.process(s.T().Context(), 16<<20, nil, []*datapb.CompactionSegmentBinlogs{
+		{Manifest: "first"}, {Manifest: "second"},
+	})
+	s.ErrorIs(err, stop)
+}
+
+func (s *LevelZeroCompactionTaskSuite) scanDeletes(_ schemapb.DataType, visit func(*storage.DeleteBatch) error) error {
+	for i := range s.dData.Pks {
+		if err := visit(&storage.DeleteBatch{Pks: s.dData.Pks[i : i+1], Tss: s.dData.Tss[i : i+1]}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *LevelZeroCompactionTaskSuite) TestSplitAndWrite() {
 	bfs1 := pkoracle.NewBloomFilterSetWithBatchSize(100)
 	bfs1.UpdatePKRange(&storage.Int64FieldData{Data: []int64{1, 3}})
 	bfs2 := pkoracle.NewBloomFilterSetWithBatchSize(100)
-	bfs2.UpdatePKRange(&storage.Int64FieldData{Data: []int64{3}})
+	bfs2.UpdatePKRange(&storage.Int64FieldData{Data: []int64{1, 3}})
 	bfs3 := pkoracle.NewBloomFilterSetWithBatchSize(100)
 	bfs3.UpdatePKRange(&storage.Int64FieldData{Data: []int64{3}})
 
@@ -442,8 +450,9 @@ func (s *LevelZeroCompactionTaskSuite) TestSplitAndWrite() {
 		102: bfs3,
 	}
 
-	segments, err := s.task.splitAndWrite(context.TODO(), s.dData, segmentBFs)
-	s.NoError(err)
+	targets := []*datapb.CompactionSegmentBinlogs{{SegmentID: 100}, {SegmentID: 101}, {SegmentID: 102}}
+	segments, err := s.task.splitAndWrite(s.T().Context(), s.scanDeletes, segmentBFs, 32, targets)
+	s.Require().NoError(err)
 
 	// Verify basic structure
 	s.NotEmpty(segments)
@@ -457,7 +466,7 @@ func (s *LevelZeroCompactionTaskSuite) TestSplitAndWrite() {
 		s.NotEmpty(segment.GetDeltalogs(), "segment %d should have deltalogs", segment.GetSegmentID())
 
 		// Each segment should have exactly 1 deltalog field
-		s.Len(segment.GetDeltalogs(), 1, "segment %d should have 1 deltalog field", segment.GetSegmentID())
+		s.Require().Len(segment.GetDeltalogs(), 1)
 
 		// Each deltalog field should have at least 1 binlog
 		deltalogField := segment.GetDeltalogs()[0]
@@ -467,13 +476,29 @@ func (s *LevelZeroCompactionTaskSuite) TestSplitAndWrite() {
 	// Verify the expected data distribution based on bloom filter hits
 	// Test data: PK 1 (ts 20000), PK 2 (ts 20001), PK 3 (ts 20002)
 	// bfs1 (seg 100): contains 1, 3
-	// bfs2 (seg 101): contains 3
+	// bfs2 (seg 101): contains 1, 3
 	// bfs3 (seg 102): contains 3
-	// So: seg 100 should have 2 PKs (1 and 3), seg 101 and 102 should each have 1 PK (3)
+	// Segments 100 and 101 each roll over once. Segment 102 has one match.
 
 	segmentMap := lo.SliceToMap(segments, func(seg *datapb.CompactionSegment) (int64, *datapb.CompactionSegment) {
 		return seg.GetSegmentID(), seg
 	})
+
+	// Each V1 log has a 32-byte share. The two matching 24-byte rows
+	// must roll over within the same segment.
+	output := segmentMap[100]
+	s.Require().NotNil(output)
+	logs := output.GetDeltalogs()[0].GetBinlogs()
+	s.Require().Len(logs, 2)
+	s.NotEqual(logs[0].GetLogID(), logs[1].GetLogID())
+	s.EqualValues(2, output.GetNumOfRows())
+	s.EqualValues(2, output.GetStats().GetDeltaBinlogCount())
+	s.EqualValues(2, output.GetStats().GetDeleteNumRows())
+	for i, ts := range []uint64{20000, 20002} {
+		s.EqualValues(1, logs[i].GetEntriesNum())
+		s.Equal(ts, logs[i].GetTimestampFrom())
+		s.Equal(ts, logs[i].GetTimestampTo())
+	}
 
 	// Helper function to read and verify deltalog content
 	assertDeltalog := func(segmentID int64, expectedPKs []int64, expectedTSs []uint64) {
@@ -495,7 +520,8 @@ func (s *LevelZeroCompactionTaskSuite) TestSplitAndWrite() {
 			// Download the deltalog data
 			blobs, err := s.task.Download(context.TODO(), []string{path})
 			s.NoError(err, "should be able to download deltalog for segment %d", segmentID)
-			s.NotEmpty(blobs, "downloaded blobs should not be empty")
+			s.Require().Len(blobs, 1)
+			s.EqualValues(len(blobs[0]), binlog.GetLogSize())
 
 			// Convert [][]byte to []*Blob
 			blobPtrs := make([]*storage.Blob, len(blobs))
@@ -536,11 +562,23 @@ func (s *LevelZeroCompactionTaskSuite) TestSplitAndWrite() {
 	// Segment 100 should have PKs 1 and 3 with their timestamps
 	assertDeltalog(100, []int64{1, 3}, []uint64{20000, 20002})
 
-	// Segment 101 should have PK 3 with its timestamp
-	assertDeltalog(101, []int64{3}, []uint64{20002})
+	s.Require().Len(segmentMap[101].GetDeltalogs()[0].GetBinlogs(), 2)
+	assertDeltalog(101, []int64{1, 3}, []uint64{20000, 20002})
 
 	// Segment 102 should have PK 3 with its timestamp
 	assertDeltalog(102, []int64{3}, []uint64{20002})
+}
+
+func (s *LevelZeroCompactionTaskSuite) TestSplitAndWriteRollFailure() {
+	bf := pkoracle.NewBloomFilterSetWithBatchSize(100)
+	s.Require().NoError(bf.UpdatePKRange(&storage.Int64FieldData{Data: []int64{1, 3}}))
+	// The first upload must finish even if opening the next log fails.
+	s.task.allocator = allocator.NewLocalAllocator(200, 201)
+	results, err := s.task.splitAndWrite(s.T().Context(), s.scanDeletes,
+		map[int64]*pkoracle.BloomFilterSet{100: bf}, 32, []*datapb.CompactionSegmentBinlogs{{SegmentID: 100}})
+	s.True(allocator.IsIDExhausted(err))
+	s.Empty(results)
+	s.mockBinlogIO.AssertNumberOfCalls(s.T(), "Upload", 1)
 }
 
 func (s *LevelZeroCompactionTaskSuite) TestSplitAndWriteV3ReturnsDeltaSummaryWithoutManifestCommit() {
@@ -558,10 +596,11 @@ func (s *LevelZeroCompactionTaskSuite) TestSplitAndWriteV3ReturnsDeltaSummaryWit
 	bf := pkoracle.NewBloomFilterSetWithBatchSize(100)
 	bf.UpdatePKRange(&storage.Int64FieldData{Data: []int64{1, 3}})
 
+	writer := &l0TestRecordWriter{}
 	patchWriter := mockey.Mock(storage.NewDeltalogWriter).To(
 		func(ctx context.Context, collectionID, partitionID, segmentID, logID typeutil.UniqueID, pkType schemapb.DataType, deltalogPath string, option ...storage.RwOption) (storage.RecordWriter, error) {
 			s.Equal(path.Join(basePath, "_delta", "200"), deltalogPath)
-			return &l0TestRecordWriter{}, nil
+			return writer, nil
 		},
 	).Build()
 	defer patchWriter.UnPatch()
@@ -573,7 +612,7 @@ func (s *LevelZeroCompactionTaskSuite) TestSplitAndWriteV3ReturnsDeltaSummaryWit
 	).Build()
 	defer patchManifest.UnPatch()
 
-	segments, err := s.task.splitAndWrite(context.Background(), s.dData, map[int64]*pkoracle.BloomFilterSet{100: bf})
+	segments, err := s.task.splitAndWrite(context.Background(), s.scanDeletes, map[int64]*pkoracle.BloomFilterSet{100: bf}, 32, s.task.plan.GetSegmentBinlogs())
 	s.NoError(err)
 	s.Require().Len(segments, 1)
 	s.Empty(segments[0].GetManifest())
@@ -581,7 +620,25 @@ func (s *LevelZeroCompactionTaskSuite) TestSplitAndWriteV3ReturnsDeltaSummaryWit
 	s.Require().Len(segments[0].GetDeltalogs()[0].GetBinlogs(), 1)
 	s.NotZero(segments[0].GetDeltalogs()[0].GetBinlogs()[0].GetLogID())
 	s.EqualValues(2, segments[0].GetDeltalogs()[0].GetBinlogs()[0].GetEntriesNum())
-	s.Equal(path.Join(basePath, "_delta", "200"), segments[0].GetDeltalogs()[0].GetBinlogs()[0].GetLogPath())
+	log := segments[0].GetDeltalogs()[0].GetBinlogs()[0]
+	s.Equal(path.Join(basePath, "_delta", "200"), log.GetLogPath())
+	s.EqualValues(20000, log.GetTimestampFrom())
+	s.EqualValues(20002, log.GetTimestampTo())
+	s.Equal(2, writer.writes)
+	s.Equal(1, writer.closes)
+}
+
+func (s *LevelZeroCompactionTaskSuite) TestSplitAndWriteClosesOnFailure() {
+	targets := []*datapb.CompactionSegmentBinlogs{{SegmentID: 100, Manifest: packed.MarshalManifestPath(s.T().TempDir(), 1)}}
+	bf := pkoracle.NewBloomFilterSetWithBatchSize(100)
+	bf.UpdatePKRange(&storage.Int64FieldData{Data: []int64{1, 3}})
+	writer := &l0TestRecordWriter{writeErr: errors.New("write failed"), closeErr: errors.New("cleanup failed")}
+	patch := mockey.Mock(storage.NewDeltalogWriter).Return(writer, nil).Build()
+	defer patch.UnPatch()
+	results, err := s.task.splitAndWrite(s.T().Context(), s.scanDeletes, map[int64]*pkoracle.BloomFilterSet{100: bf}, 128, targets)
+	s.ErrorIs(err, writer.writeErr)
+	s.Empty(results)
+	s.Equal(1, writer.closes)
 }
 
 func (s *LevelZeroCompactionTaskSuite) TestLoadBF() {

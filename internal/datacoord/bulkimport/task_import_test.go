@@ -310,10 +310,11 @@ func TestImportTask_CreateTaskOnWorker(t *testing.T) {
 		alloc.EXPECT().AllocN(mock.Anything).Return(10000, 20000, nil)
 
 		taskProto := &datapb.ImportTaskV2{
-			JobID:        1,
-			TaskID:       2,
-			CollectionID: 3,
-			State:        datapb.ImportTaskStateV2_Pending,
+			SegmentTargetBytes: 16 << 20,
+			JobID:              1,
+			TaskID:             2,
+			CollectionID:       3,
+			State:              datapb.ImportTaskStateV2_Pending,
 		}
 		task := &Task{
 			alloc:      alloc,
@@ -329,7 +330,8 @@ func TestImportTask_CreateTaskOnWorker(t *testing.T) {
 		var placed taskcommon.Resource
 		cluster := session.NewMockCluster(t)
 		cluster.EXPECT().CreateImport(mock.Anything, mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
-			func(_ int64, _ *datapb.ImportRequest, _ int64, resource taskcommon.Resource) error {
+			func(_ int64, req *datapb.ImportRequest, _ int64, resource taskcommon.Resource) error {
+				assert.EqualValues(t, 16<<20, req.GetReadBasisBytes())
 				placed = resource
 				return nil
 			})
