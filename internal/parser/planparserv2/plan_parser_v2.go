@@ -239,14 +239,21 @@ func parseExprInner(schema *typeutil.SchemaHelper, exprStr string, exprTemplateV
 	}
 
 	var membershipBudget *MembershipPreflightBudget
+	var disallowApproximateMembership bool
 	if visitorArgs != nil {
 		membershipBudget = visitorArgs.MembershipBudget
+		disallowApproximateMembership = visitorArgs.DisallowApproximateMembership
 	}
-	if err := fillExpressionValueWithBudgetAndSchema(expr, valueMap, membershipBudget, schema); err != nil {
+	if err := fillExpressionValueWithOptions(expr, valueMap, membershipBudget, schema, disallowApproximateMembership); err != nil {
 		return nil, err
 	}
 	if visitorArgs != nil && visitorArgs.OnParsedExpr != nil {
 		visitorArgs.OnParsedExpr(expr)
+	}
+
+	if disallowApproximateMembership && hasDeleteUnsafeMembershipFilterExpr(expr) {
+		return nil, merr.WrapErrParameterInvalidMsg(
+			"membership_match with an approximate bloom filter blob cannot be used in delete expressions")
 	}
 
 	expr = rewriter.RewriteExpr(expr)

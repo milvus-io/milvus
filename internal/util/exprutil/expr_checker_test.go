@@ -13,6 +13,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -426,6 +427,21 @@ func TestValidatePartitionKeyIsolation(t *testing.T) {
 			expr:                "(key_field == 10 and int64_field == 11) or varChar_field == 'a'",
 			expectedErrorString: "partition key isolation does not support OR",
 		},
+		{
+			name:                "partition key isolation equal AND contradiction preserves partition key",
+			expr:                "key_field == 10 && int64_field > 10 && int64_field < 5",
+			expectedErrorString: "",
+		},
+		{
+			name:                "partition key isolation equal AND false literal preserves partition key",
+			expr:                "key_field == 10 && 1 == 2",
+			expectedErrorString: "",
+		},
+		{
+			name:                "partition key isolation invalid op AND contradiction still rejected",
+			expr:                "key_field > 10 && int64_field > 10 && int64_field < 5",
+			expectedErrorString: "partition key isolation does not support GreaterThan",
+		},
 	}
 
 	for _, tc := range cases {
@@ -441,4 +457,61 @@ func TestValidatePartitionKeyIsolation(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("partition key pruning preserved under contradiction and false literal", func(t *testing.T) {
+		for _, exprStr := range []string{
+			"key_field == 10 && int64_field > 10 && int64_field < 5",
+			"key_field == 10 && 1 == 2",
+		} {
+			queryPlan, err := planparserv2.CreateRetrievePlan(schemaHelper, exprStr, nil)
+			require.NoError(t, err, exprStr)
+			planExpr, err := ParseExprFromPlan(queryPlan)
+			require.NoError(t, err, exprStr)
+			require.NoError(t, ValidatePartitionKeyIsolation(planExpr), exprStr)
+			keys := ParseKeys(planExpr, PartitionKey)
+			require.Len(t, keys, 1, exprStr)
+			require.Equal(t, int64(10), keys[0].GetInt64Val(), exprStr)
+		}
+
+		// Template partition key with false literal must also survive fillExpressionValue.
+		tpl := map[string]*schemapb.TemplateValue{
+			"pk": {Val: &schemapb.TemplateValue_Int64Val{Int64Val: 10}},
+		}
+		queryPlan, err := planparserv2.CreateRetrievePlan(schemaHelper, "key_field == {pk} && 1 == 2", tpl)
+		require.NoError(t, err)
+		planExpr, err := ParseExprFromPlan(queryPlan)
+		require.NoError(t, err)
+		require.NoError(t, ValidatePartitionKeyIsolation(planExpr))
+		keys := ParseKeys(planExpr, PartitionKey)
+		require.Len(t, keys, 1)
+		require.Equal(t, int64(10), keys[0].GetInt64Val())
+	})
+
+	t.Run("single-value partition key IN passes even when EnabledOptimizeExpr is false", func(t *testing.T) {
+		pt := paramtable.Get()
+		pt.Save(pt.CommonCfg.EnabledOptimizeExpr.Key, "false")
+		t.Cleanup(func() {
+			pt.Reset(pt.CommonCfg.EnabledOptimizeExpr.Key)
+		})
+
+		for _, exprStr := range []string{
+			"key_field in [10]",
+			"key_field in [10, 10]",
+		} {
+			queryPlan, err := planparserv2.CreateRetrievePlan(schemaHelper, exprStr, nil)
+			require.NoError(t, err, exprStr)
+			planExpr, err := ParseExprFromPlan(queryPlan)
+			require.NoError(t, err, exprStr)
+			require.NoError(t, ValidatePartitionKeyIsolation(planExpr), exprStr)
+			keys := ParseKeys(planExpr, PartitionKey)
+			require.NotEmpty(t, keys, exprStr)
+			require.Equal(t, int64(10), keys[0].GetInt64Val(), exprStr)
+		}
+
+		multiPlan, err := planparserv2.CreateRetrievePlan(schemaHelper, "key_field in [10, 20]", nil)
+		require.NoError(t, err)
+		multiExpr, err := ParseExprFromPlan(multiPlan)
+		require.NoError(t, err)
+		require.ErrorContains(t, ValidatePartitionKeyIsolation(multiExpr), "partition key isolation does not support IN")
+	})
 }

@@ -413,10 +413,39 @@ func validatePartitionKeyIsolationFromUnaryExpr(expr *planpb.UnaryExpr) (bool, e
 
 func validatePartitionKeyIsolationFromTermExpr(expr *planpb.TermExpr) (bool, error) {
 	if expr.GetColumnInfo().GetIsPartitionKey() {
+		if !expr.GetIsInField() && hasSingleUniquePartitionKeyValue(expr.GetValues()) {
+			return true, nil
+		}
 		// e.g. partition_key_field in [1, 2, 3]
 		return true, merr.WrapErrParameterInvalidMsg("partition key isolation does not support IN")
 	}
 	return false, nil
+}
+
+func hasSingleUniquePartitionKeyValue(values []*planpb.GenericValue) bool {
+	if len(values) == 0 || values[0] == nil {
+		return false
+	}
+	switch first := values[0].GetVal().(type) {
+	case *planpb.GenericValue_Int64Val:
+		for _, v := range values[1:] {
+			iv, ok := v.GetVal().(*planpb.GenericValue_Int64Val)
+			if !ok || iv.Int64Val != first.Int64Val {
+				return false
+			}
+		}
+		return true
+	case *planpb.GenericValue_StringVal:
+		for _, v := range values[1:] {
+			sv, ok := v.GetVal().(*planpb.GenericValue_StringVal)
+			if !ok || sv.StringVal != first.StringVal {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
 }
 
 func validatePartitionKeyIsolationFromRangeExpr(expr *planpb.UnaryRangeExpr) (bool, error) {
