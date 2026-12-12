@@ -513,6 +513,8 @@ message SegmentInfo {
   // Persisted atomically with manifest_path so crash recovery recognizes an applied
   // refresh patch even if a subsequent index or stats commit advances manifest_path.
   int64 last_external_refresh_job_id = 45;
+  // The parent was retired with DataView-based L0 retention in effect.
+  bool retained_l0_on_compaction = 46;
 }
 
 // Completed index inventory. File ownership remains in the pinned manifest.
@@ -2673,4 +2675,45 @@ message MaterializedViewBackfillPlan {
   etcd.MaterializedViewInfo materialized_view = 1;
   // Only L0 deletes strictly after this base cursor need replay.
   uint64 transform_start_after_timetick = 2;
+}
+
+// The consuming ACK binds a shard's exact DataView to its source descriptors.
+message MaterializedViewBackfillShard {
+  string source_channel = 1;
+  view.DataVersion data_version = 2;
+  bytes input_digest = 3;
+}
+
+// Only unversioned inputs need a separate file record.
+message MaterializedViewBackfillInput {
+  int64 target_id = 1;
+  CompactionSegmentBinlogs base = 2;
+  int64 rows = 3;
+}
+
+message MaterializedViewBackfillJob {
+  enum State {
+    Prepared = 0;
+    Running = 1;
+    Cancelling = 2;
+    Published = 3;
+  }
+  int64 target_id = 1;
+  State state = 2;
+  etcd.MaterializedViewInfo materialized_view = 3;
+  schema.CollectionSchema source_schema = 4;
+  repeated MaterializedViewBackfillShard shards = 5;
+  repeated int64 excluded_source_partitions = 6;
+}
+
+// One assignment per source base. Persist the worker before dispatch. A
+// completed unit with no output records a successful empty projection.
+message MaterializedViewBackfillUnit {
+  int64 target_id = 1;
+  int64 base_id = 2;
+  int64 plan_id = 3;
+  int64 segment_id = 4;
+  int64 node_id = 5;
+  bool completed = 6;
+  bool empty = 7;
 }

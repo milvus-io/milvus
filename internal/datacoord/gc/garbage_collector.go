@@ -927,6 +927,12 @@ func (gc *GarbageCollector) recycleUnusedBinLogWithChecker(ctx context.Context, 
 				segmentID = v3SegID
 			}
 
+			// Check before reading metadata. A staged output becomes a
+			// registered segment before its file hold is released.
+			if gc.Meta.MaterializedViews.RetainsFile(segmentID) {
+				valid++
+				return true
+			}
 			segment := gc.Meta.GetSegment(ctx, segmentID)
 
 			// Skip V3 segments — orphan files managed by loon
@@ -935,7 +941,9 @@ func (gc *GarbageCollector) recycleUnusedBinLogWithChecker(ctx context.Context, 
 				return true
 			}
 
-			if checker(chunkInfo, segment) {
+			// A legacy capture may have frozen the previous descriptor between
+			// the first check and the SegmentInfo read.
+			if checker(chunkInfo, segment) || gc.Meta.MaterializedViews.RetainsFile(segmentID) {
 				valid++
 				logger.Info(ctx, "garbageCollector recycleUnusedBinlogFiles skip file since it is valid", mlog.String("filePath", chunkInfo.FilePath), mlog.Int64("segmentID", segmentID))
 				return true

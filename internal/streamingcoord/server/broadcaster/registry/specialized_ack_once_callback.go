@@ -21,9 +21,13 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 )
 
+var RegisterCreateMaterializedViewV1AckOnceCallback = registerMessageAckOnceMetaCallback[*message.CreateMaterializedViewMessageHeader, *message.CreateMaterializedViewMessageBody]
+
 func resetMessageAckOnceCallbacks() {
 	messageAckOnceCallbacksMu.Lock()
 	defer messageAckOnceCallbacksMu.Unlock()
 	// Production DDLs must be able to ACK before their local metadata exists.
-	messageAckOnceCallbacks = make(map[message.MessageTypeWithVersion]*syncutil.Future[messageInnerAckOnceCallback])
+	messageAckOnceCallbacks = map[message.MessageTypeWithVersion]*syncutil.Future[messageInnerAckOnceCallback]{
+		message.MessageTypeCreateMaterializedViewV1: syncutil.NewFuture[messageInnerAckOnceCallback](),
+	}
 }
