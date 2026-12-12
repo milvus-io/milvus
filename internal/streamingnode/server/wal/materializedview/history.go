@@ -11,8 +11,8 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-// HistoryProjector reads a fixed source shard and partition. The caller owns
-// the pinned snapshot and supplies all applicable L0 and segment delete logs.
+// HistoryProjector reads a fixed source shard and partition. The caller holds
+// the source DataView and supplies all applicable L0 and segment delete logs.
 type HistoryProjector struct {
 	input           *Input
 	targetPartition int64
@@ -64,10 +64,14 @@ func NewHistoryProjector(info *etcdpb.MaterializedViewInfo, source *schemapb.Col
 		return nil, merr.WrapErrServiceInternalMsg("missing inherited partition for %d", sourcePartition)
 	}
 	// Decode filter-only fields too, even if their names changed after binding.
-	required := &schemapb.CollectionSchema{Name: source.Name}
+	required := &schemapb.CollectionSchema{Name: source.Name, Properties: source.Properties}
 	for _, id := range meta.SourceBinding.SourceFieldIds {
-		required.Fields = append(required.Fields, typeutil.GetField(source, id))
 		p.required.Insert(id)
+	}
+	for _, field := range typeutil.GetAllFieldSchemas(source) {
+		if !common.IsSystemField(field.FieldID) && p.required.Contain(field.FieldID) {
+			required.Fields = append(required.Fields, field)
+		}
 	}
 	p.schema = typeutil.AppendSystemFields(required)
 	for _, d := range deletes {
@@ -75,17 +79,34 @@ func NewHistoryProjector(info *etcdpb.MaterializedViewInfo, source *schemapb.Col
 			return nil, merr.WrapErrServiceInternalMsg("invalid materialized view delete batch")
 		}
 		for i, pk := range d.Pks {
-			ts := d.Tss[i]
-			if pk == nil || pk == (*storage.Int64PrimaryKey)(nil) || pk == (*storage.VarCharPrimaryKey)(nil) || pk.Type() != p.input.PK.DataType || ts == 0 {
-				return nil, merr.WrapErrServiceInternalMsg("invalid materialized view delete at row %d", i)
-			}
-			if ts < p.boundary {
-				key := pk.GetValue()
-				p.deleted[key] = max(p.deleted[key], ts)
+			if err := p.AddDelete(pk, d.Tss[i]); err != nil {
+				return nil, merr.Wrapf(err, "delete at row %d", i)
 			}
 		}
 	}
 	return p, nil
+}
+
+// SourceSchema includes the filter inputs and the source encryption properties.
+func (p *HistoryProjector) SourceSchema() *schemapb.CollectionSchema {
+	return p.schema
+}
+
+func (p *HistoryProjector) Target() (channel string, partitionID int64) {
+	return p.input.Channel, p.targetPartition
+}
+
+// AddDelete consumes one owned key before projection. Keep only the last
+// pre-cut delete per key even when a log also contains newer deletes.
+func (p *HistoryProjector) AddDelete(pk storage.PrimaryKey, ts uint64) error {
+	if pk == nil || pk == (*storage.Int64PrimaryKey)(nil) || pk == (*storage.VarCharPrimaryKey)(nil) || pk.Type() != p.input.PK.DataType || ts == 0 {
+		return merr.WrapErrServiceInternalMsg("invalid materialized view delete")
+	}
+	if ts < p.boundary {
+		key := pk.GetValue()
+		p.deleted[key] = max(p.deleted[key], ts)
+	}
+	return nil
 }
 
 // ProjectRecord consumes a borrowed storage batch and returns owned target
