@@ -7922,7 +7922,7 @@ func TestGetImportSegmentIDsByVchannel_V3OnlyAcceptedCompletedOutputs(t *testing
 }
 
 func TestServer_CreateSnapshot_PreparationFailures(t *testing.T) {
-	for _, scenario := range []string{"collection_error", "collection_missing", "lock_error", "duplicate_after_lock", "broadcast_error"} {
+	for _, scenario := range []string{"collection_error", "collection_missing", "restoring_before_lock", "lock_error", "restoring_after_lock", "duplicate_after_lock", "broadcast_error"} {
 		t.Run(scenario, func(t *testing.T) {
 			calls := 0
 			lookup := mockey.Mock((*snapshot.Manager).GetSnapshot).To(func(_ *snapshot.Manager, _ context.Context, _ int64, _ string) (*datapb.SnapshotInfo, error) {
@@ -7954,9 +7954,24 @@ func TestServer_CreateSnapshot_PreparationFailures(t *testing.T) {
 			defer close.UnPatch()
 			exists := mockey.Mock((*meta.EmbeddedBroker).HasCollection).Return(true, nil).Build()
 			defer exists.UnPatch()
-			publish := mockey.Mock((*embeddedBroadcastAPI).Broadcast).Return((*types2.BroadcastAppendResult)(nil), merr.ErrServiceNotReady).Build()
+			broadcastCalled := false
+			publish := mockey.Mock((*embeddedBroadcastAPI).Broadcast).To(func(_ *embeddedBroadcastAPI, _ context.Context, _ message.BroadcastMutableMessage) (*types2.BroadcastAppendResult, error) {
+				broadcastCalled = true
+				return nil, merr.ErrServiceNotReady
+			}).Build()
 			defer publish.UnPatch()
-			server := &Server{snapshotManager: snapshot.NewSnapshotManager(nil, nil, nil, nil, nil, nil, nil, nil), handler: &embeddedHandler{}, broker: &meta.EmbeddedBroker{}}
+			restoringChecks := 0
+			mt := &meta.Meta{
+				Collections: typeutil.NewConcurrentMap[UniqueID, *meta.CollectionInfo](),
+				HasActiveCopySegmentJob: func(id int64) bool {
+					restoringChecks++
+					if id != 100 {
+						return false
+					}
+					return scenario == "restoring_before_lock" || (scenario == "restoring_after_lock" && restoringChecks >= 2)
+				},
+			}
+			server := &Server{meta: mt, snapshotManager: snapshot.NewSnapshotManager(nil, nil, nil, nil, nil, nil, nil, nil), handler: &embeddedHandler{}, broker: &meta.EmbeddedBroker{}}
 			server.stateCode.Store(commonpb.StateCode_Healthy)
 			status, err := server.CreateSnapshot(context.Background(), &datapb.CreateSnapshotRequest{Name: "backup", CollectionId: 100, Description: "daily"})
 			require.NoError(t, err)
@@ -7965,6 +7980,9 @@ func TestServer_CreateSnapshot_PreparationFailures(t *testing.T) {
 				require.ErrorIs(t, merr.Error(status), merr.ErrCollectionNotFound)
 			case "duplicate_after_lock":
 				require.ErrorIs(t, merr.Error(status), merr.ErrParameterInvalid)
+			case "restoring_before_lock", "restoring_after_lock":
+				require.ErrorIs(t, merr.Error(status), merr.ErrServiceNotReady)
+				require.False(t, broadcastCalled, "CreateSnapshot must reject before broadcasting during an active restore")
 			default:
 				require.ErrorIs(t, merr.Error(status), merr.ErrServiceNotReady)
 			}

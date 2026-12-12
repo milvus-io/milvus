@@ -212,40 +212,25 @@ func (s *Inspector) ProcessPending(task CopySegmentTask) {
 	s.scheduler.Enqueue(task)
 }
 
-// processFailed handles cleanup for failed copy segment tasks.
-//
-// Process flow:
-//  1. Iterate through all segment ID mappings in the task
-//  2. For each target segment:
-//     a. Retrieve segment metadata
-//     b. Mark segment as Dropped if it exists and is not already Dropped
-//     c. Log success/failure of drop operation
-//
-// Why drop target segments:
-// - Failed tasks may have partially copied data to target segments
-// - Incomplete segments should not be visible to queries
-// - Dropping ensures consistent state and prevents data corruption
-//
-// Error handling:
-// - Logs warnings if drop fails but continues processing other segments
-// - Failed drops will be retried on next inspection cycle
+// ProcessFailed retires every non-dropped target segment belonging to a failed
+// restore task, including targets published in an earlier FinishJob attempt.
 func (s *Inspector) ProcessFailed(task CopySegmentTask) {
 	// Drop target segments if copy failed
 	for _, mapping := range task.GetIdMappings() {
 		targetSegID := mapping.GetTargetSegmentId()
-		segment := s.meta.GetSegment(s.ctx, targetSegID)
-		if segment == nil || segment.GetState() == commonpb.SegmentState_Dropped {
-			continue
-		}
-
-		op := meta.UpdateStatusOperator(targetSegID, commonpb.SegmentState_Dropped)
-		err := s.meta.UpdateSegmentsInfo(s.ctx, op)
+		err := s.meta.UpdateSegmentsInfo(s.ctx, func(pack *meta.UpdateSegmentPack) bool {
+			segment := pack.Meta.Segments.GetSegment(targetSegID)
+			if segment == nil || segment.GetState() == commonpb.SegmentState_Dropped {
+				return false
+			}
+			dropped := pack.Get(targetSegID)
+			meta.UpdateSegStateAndPrepareMetrics(dropped, commonpb.SegmentState_Dropped, pack.MetricMutation)
+			dropped.DroppedAt = uint64(time.Now().UnixNano())
+			return true
+		})
 		if err != nil {
 			mlog.Warn(s.ctx, "failed to drop target segment after copy task failed",
 				WrapCopySegmentTaskLog(task, mlog.Int64("segmentID", targetSegID), mlog.Err(err))...)
-		} else {
-			mlog.Info(s.ctx, "dropped target segment after copy task failed",
-				WrapCopySegmentTaskLog(task, mlog.Int64("segmentID", targetSegID))...)
 		}
 	}
 }

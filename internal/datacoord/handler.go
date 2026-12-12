@@ -873,6 +873,9 @@ func hasCommittedManifest(info *meta.SegmentInfo) (bool, error) {
 // - Point-in-time restore for data rollback
 // - Collection cloning to different database/cluster
 func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID) (*snapshotstorage.SnapshotData, error) {
+	if h.s.meta.IsCollectionRestoring(collectionID) {
+		return nil, merr.WrapErrServiceNotReadyMsg("collection %d has an active restore job, snapshot cannot be created until restore completes", collectionID)
+	}
 	// get coll info
 	resp, err := h.s.broker.DescribeCollectionInternal(ctx, collectionID)
 	if err != nil {
