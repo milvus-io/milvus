@@ -111,11 +111,11 @@ func TestQuotaCacheFollowsMetaWrites(t *testing.T) {
 }
 
 type quotaFailureCatalog struct {
-	metastore.DataCoordCatalog
+	metastore.GenericCatalog
 	err error
 }
 
-func (c *quotaFailureCatalog) AlterSegments(context.Context, []*datapb.SegmentInfo, ...metastore.BinlogsIncrement) error {
+func (c *quotaFailureCatalog) Update(context.Context, ...metastore.UpdateAction) error {
 	return c.err
 }
 
@@ -128,7 +128,7 @@ func TestQuotaCacheFailedWriteAndDrop(t *testing.T) {
 	m.Segments.AcknowledgeQuotaSnapshot(baseline)
 	catalog := m.Catalog
 	failure := errors.New("catalog write failed")
-	m.Catalog = &quotaFailureCatalog{DataCoordCatalog: catalog, err: failure}
+	m.Catalog = &quotaFailureCatalog{GenericCatalog: catalog, err: failure}
 	require.ErrorIs(t, m.UpdateSegmentsInfo(ctx, UpdateImportedRows(1, 999)), failure)
 	snapshot := m.Segments.ReadQuotaSnapshot(false)
 	require.Empty(t, snapshot.Collections)
@@ -142,11 +142,11 @@ func TestQuotaCacheFailedWriteAndDrop(t *testing.T) {
 }
 
 func TestQuotaCacheReleasesFailedRecovery(t *testing.T) {
-	catalog := metamocks.NewDataCoordCatalog(t)
+	catalog := metamocks.NewGenericCatalog(t)
 	segment := BuildSegment(1, 1, 1, "channel")
-	catalog.EXPECT().ListSegments(mock.Anything, int64(1)).
-		Return([]*datapb.SegmentInfo{segment.SegmentInfo}, nil).Twice()
-	catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil).Twice()
+	metamocks.ExpectListSegments(catalog, int64(1), []*datapb.SegmentInfo{segment.SegmentInfo}, nil).Twice()
+	catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).
+		Return(metamocks.ChannelCheckpointsResult(nil), nil).Twice()
 	catalog.EXPECT().List(mock.Anything, metastore.SegmentGroupType, mock.Anything, mock.Anything).
 		Return(metastore.ListResult{}, merr.ErrServiceUnavailable).Once()
 	catalog.EXPECT().List(mock.Anything, metastore.SegmentGroupType, mock.Anything, mock.Anything).

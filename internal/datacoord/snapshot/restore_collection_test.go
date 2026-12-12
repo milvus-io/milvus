@@ -92,7 +92,7 @@ func TestRestoreCollectionUsesOneBroadcast(t *testing.T) {
 func TestRestoreCallbackPersistsJobBeforeSegments(t *testing.T) {
 	mockey.PatchConvey("callback owns segment allocation; retries reuse durable Job", t, func() {
 		ctx := t.Context()
-		catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+		catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 		store := metacache.NewMetaStore(nil)
 		m := &meta.Meta{MetaStore: store, Catalog: catalog, Segments: meta.NewSegmentsInfo(store)}
 		copies, err := copysegment.NewCopySegmentMeta(ctx, catalog, m, nil, nil, nil)

@@ -29,6 +29,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/kv/txn"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -91,19 +92,19 @@ func coordinateOf(t *metastore.ModelType, v any) ([]string, error) {
 	return t.Coordinate(v), nil
 }
 
-// applyGeneric records action into b when its entry is a value of a
-// registered model type or a Subtree, and reports whether it was one.
+// applyAction records action into b. Its entry is a value of a registered
+// model type or a Subtree; any other entry is a caller programming error.
 //
 // revisioned tells that the backend reports revisions, which an
 // UnchangedSince condition needs.
-func applyGeneric(b *txn.Builder, action metastore.UpdateAction, revisioned bool) (bool, error) {
+func applyAction(b *txn.Builder, action metastore.UpdateAction, revisioned bool) error {
 	if s, ok := action.Entry.(metastore.Subtree); ok {
-		return true, applySubtree(b, action, s)
+		return applySubtree(b, action, s)
 	}
 	if t, ok := metastore.ModelTypeOf(action.Entry); ok {
-		return true, applyValue(b, action, t, action.Entry, revisioned)
+		return applyValue(b, action, t, action.Entry, revisioned)
 	}
-	return false, nil
+	return merr.WrapErrServiceInternalMsg("datacoord catalog cannot apply entry %T", action.Entry)
 }
 
 // applyValue records one action on v, a value of t, into b. The action
@@ -267,8 +268,13 @@ type lister struct {
 
 // visit decodes the record stored under key and adds it to res when it
 // matches.
-func (l *lister) visit(res *metastore.ListResult, key string, value []byte) error {
+func (l *lister) visit(ctx context.Context, res *metastore.ListResult, key string, value []byte) error {
 	v, err := decodeRecord(l.kc.metaRootpath, l.typ, key, value)
+	if err != nil && l.typ.SkipUndecodable {
+		mlog.Warn(ctx, "catalog: skip a record that does not decode",
+			mlog.String("type", l.typ.Root), mlog.Err(err))
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -309,7 +315,7 @@ func (l *lister) scan(ctx context.Context, scanner pageScanner) (metastore.ListR
 				return nil
 			}
 			pageEnd = key
-			return l.visit(&res, key, value)
+			return l.visit(ctx, &res, key, value)
 		})
 		if err != nil {
 			return metastore.ListResult{}, err
@@ -350,7 +356,7 @@ func (l *lister) walk(ctx context.Context) (metastore.ListResult, error) {
 			return errPageFull
 		}
 		pageEnd = key
-		return l.visit(&res, key, value)
+		return l.visit(ctx, &res, key, value)
 	})
 	if err != nil && !errors.Is(err, errPageFull) {
 		return metastore.ListResult{}, err
@@ -375,24 +381,29 @@ func recordCoordinateOfKey(root string, t *metastore.ModelType, key string) ([]s
 	return coord, nil
 }
 
-// decodeRecord decodes the record of t stored under key and checks that the
-// record agrees with its key, so a value written under the wrong key fails
-// closed instead of being served under a foreign identity. Errors name the
+// decodeRecord decodes the record of t stored under key and, when t sets
+// CheckCoordinate, checks that the record agrees with its key, so a
+// value written under the wrong key fails closed instead of being served
+// under a foreign identity. Errors name the
 // absolute key under root, so an operator facing a fail-closed startup can
 // find and remove the record.
 func decodeRecord(root string, t *metastore.ModelType, key string, value []byte) (any, error) {
-	v, err := t.Unmarshal(value)
+	want := coordinateOfKey(t, key)
+	v, err := t.Unmarshal(want, value)
 	if err != nil {
 		return nil, merr.Wrapf(err, "decode %s at key %s", t.Root, path.Join(root, key))
 	}
 	if reflect.TypeOf(v) != t.GoType {
 		return nil, merr.WrapErrServiceInternalMsg("catalog: %s Unmarshal returned %T, want %v", t.Root, v, t.GoType)
 	}
+	if !t.CheckCoordinate {
+		return v, nil
+	}
 	got, err := coordinateOf(t, v)
 	if err != nil {
 		return nil, merr.Wrapf(err, "decode %s at key %s", t.Root, path.Join(root, key))
 	}
-	if want := coordinateOfKey(t, key); !slices.Equal(got, want) {
+	if !slices.Equal(got, want) {
 		return nil, merr.WrapErrDataIntegrityMsg("catalog: %s record at key %s decodes to coordinate %q",
 			t.Root, path.Join(root, key), got)
 	}

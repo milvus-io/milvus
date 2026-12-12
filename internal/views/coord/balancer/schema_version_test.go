@@ -31,7 +31,7 @@ func TestInitialNonzeroDataViewSchemaAllowsQueryViewPlanning(t *testing.T) {
 	client, _ := kvfactory.GetEtcdAndPath()
 	store := etcdkv.NewEtcdKV(client, "55265-planner-"+funcutil.RandomString(12))
 	t.Cleanup(func() { require.NoError(t, store.RemoveWithPrefix(context.Background(), "")) })
-	manager, err := dataview.RecoverManager(t.Context(), datacoordkv.NewCatalog(store, "", ""), func(context.Context, int64) (bool, error) {
+	manager, err := dataview.RecoverManager(t.Context(), datacoordkv.NewCatalog(store, ""), func(context.Context, int64) (bool, error) {
 		return true, nil
 	}, nil, nil, nil)
 	require.NoError(t, err)

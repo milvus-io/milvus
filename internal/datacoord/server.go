@@ -131,7 +131,7 @@ type Server struct {
 	meta                                *meta.Meta
 	dataViewManager                     DataViewManager
 	metaStore                           metacache.MetaStore
-	catalog                             metastore.DataCoordCatalog
+	catalog                             metastore.GenericCatalog
 	dataViewCollectionRecoveryValidator dataview.CollectionRecoveryValidator
 	collectionDropped                   func(context.Context, int64) (bool, error)
 	segmentManager                      segment.Manager
@@ -253,9 +253,9 @@ func WithMetaStore(store metacache.MetaStore) Option {
 	}
 }
 
-// WithCatalog returns an Option to set the DataCoordCatalog for sub-meta
+// WithCatalog returns an Option to set the GenericCatalog for sub-meta
 // initialization (indexMeta, analyzeMeta, importMeta, etc.).
-func WithCatalog(catalog metastore.DataCoordCatalog) Option {
+func WithCatalog(catalog metastore.GenericCatalog) Option {
 	return func(svr *Server) {
 		svr.catalog = catalog
 	}
@@ -791,7 +791,7 @@ type domainMetas struct {
 }
 
 // loadDomainMetas returns a DomainMetaLoader that builds every domain meta in parallel into out and returns the index catalog and the compaction protection.
-func loadDomainMetas(catalog metastore.DataCoordCatalog, chunkManager storage.ChunkManager, out *domainMetas) meta.DomainMetaLoader {
+func loadDomainMetas(catalog metastore.GenericCatalog, chunkManager storage.ChunkManager, out *domainMetas) meta.DomainMetaLoader {
 	return func(ctx context.Context, collectionIDs []int64) (meta.SegmentIndexCatalog, meta.CompactionProtection, error) {
 		g, _ := errgroup.WithContext(ctx)
 
@@ -866,19 +866,13 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 	// MixCoord injects the shared catalog and MetaStore. A standalone
 	// DataCoord (e.g. in tests) builds its own over the local KV.
 	if s.catalog == nil {
-		s.catalog = datacoord.NewCatalog(s.kv, chunkManager.RootPath(), s.metaRootPath)
+		s.catalog = datacoord.NewCatalog(s.kv, s.metaRootPath)
 	}
 	if s.metaStore == nil {
-		s.metaStore = metacache.NewMetaStore(s.catalog)
+		s.metaStore = metacache.NewMetaStore(s.catalog, metacache.WithChunkManagerRootPath(chunkManager.RootPath()))
 	}
 	if s.meta != nil {
 		return nil
-	}
-	// DataView persistence lives on the concrete KV catalog, not on the
-	// DataCoordCatalog interface.
-	catalog, ok := s.catalog.(dataview.Catalog)
-	if !ok {
-		return merr.WrapErrServiceInternalMsg("datacoord catalog does not support DataView persistence")
 	}
 	// List the persisted DataViews while the phases below recover SegmentMeta
 	// and Collections. No DataView key can change before RecoverManager: every
@@ -894,7 +888,7 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 	)
 	go func() {
 		defer close(listed)
-		listedViews, listedErr = catalog.ListAllDataViews(listCtx)
+		listedViews, listedErr = metastore.ListDataViews(listCtx, s.catalog)
 	}()
 	defer func() {
 		cancelList()
@@ -982,7 +976,7 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 		}()
 		manager, err = dataview.RecoverManager(
 			recoveryCtx,
-			catalog,
+			s.catalog,
 			s.dataViewCollectionRecoveryValidator,
 			recoveredMeta.LoadableProjection,
 			collectionIDs,

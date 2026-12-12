@@ -33,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datanode/importv2"
+	"github.com/milvus-io/milvus/internal/metastore"
 	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
@@ -182,7 +183,7 @@ func TestSummarySnapshotExportRetiredJSONFlat(t *testing.T) {
 		SegmentResults: []*datapb.CopySegmentResult{result},
 	}, copies, targetMeta, indexMeta))
 	require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskCompleted, copies.GetTask(ctx, task.GetTaskId()).GetState())
-	persisted, err := targetMeta.Catalog.ListSegments(ctx, 4)
+	persisted, err := metastore.ListSegments(ctx, targetMeta.Catalog, 4, "")
 	require.NoError(t, err)
 	require.Len(t, persisted, 1)
 	require.Equal(t, commonpb.SegmentState_Flushed, persisted[0].GetState())
@@ -204,7 +205,7 @@ func TestSummarySnapshotResolvesPinnedIndexesForRestoreAndExport(t *testing.T) {
 	defer mockey.Mock(packed.GetManifestLobFiles).Return(nil, nil).Build().UnPatch()
 	sm := CreateTestSnapshotMeta(t)
 	t.Cleanup(sm.LoaderCancel)
-	sm.catalog = kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	sm.catalog = kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	sm.chunkManager = cm
 	sm.reader = snapshotstorage.NewSnapshotReader(cm)
 	sm.writer = snapshotstorage.NewSnapshotWriter(cm)

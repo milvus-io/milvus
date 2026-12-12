@@ -32,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	dctask "github.com/milvus-io/milvus/internal/datacoord/task"
+	"github.com/milvus-io/milvus/internal/metastore"
 	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -87,7 +88,13 @@ func TestRejectedCopyCleanupLateCompletion(t *testing.T) {
 				SegmentResults: []*datapb.CopySegmentResult{{SegmentId: 2001}},
 			}, nil)
 			if scenario.failSave {
-				failure := mockey.Mock((*kvdatacoord.Catalog).SaveCopySegmentTask).Return(merr.ErrServiceUnavailable).Build()
+				var original func(*kvdatacoord.Catalog, context.Context, ...metastore.UpdateAction) error
+				failure := mockey.Mock((*kvdatacoord.Catalog).Update).Origin(&original).To(func(c *kvdatacoord.Catalog, ctx context.Context, actions ...metastore.UpdateAction) error {
+					if metastore.Writes(actions, metastore.CopySegmentTaskType) {
+						return merr.ErrServiceUnavailable
+					}
+					return original(c, ctx, actions...)
+				}).Build()
 				t.Cleanup(func() { failure.UnPatch() })
 				task.QueryTaskOnWorker(cluster)
 				require.False(t, task.GetCleanupRequired())
@@ -140,7 +147,13 @@ func TestRejectedCopyCleanupLateCompletion(t *testing.T) {
 			if scenario.workerLost {
 				lostCluster := session.NewMockCluster(t)
 				lostCluster.EXPECT().QueryCopySegment(int64(42), mock.Anything).Return(nil, merr.WrapErrNodeNotFound(42))
-				failure := mockey.Mock((*kvdatacoord.Catalog).SaveCopySegmentTask).Return(merr.ErrServiceUnavailable).Build()
+				var original func(*kvdatacoord.Catalog, context.Context, ...metastore.UpdateAction) error
+				failure := mockey.Mock((*kvdatacoord.Catalog).Update).Origin(&original).To(func(c *kvdatacoord.Catalog, ctx context.Context, actions ...metastore.UpdateAction) error {
+					if metastore.Writes(actions, metastore.CopySegmentTaskType) {
+						return merr.ErrServiceUnavailable
+					}
+					return original(c, ctx, actions...)
+				}).Build()
 				t.Cleanup(func() { failure.UnPatch() })
 				task.QueryTaskOnWorker(lostCluster)
 				require.Equal(t, taskcommon.InProgress, task.GetTaskState())

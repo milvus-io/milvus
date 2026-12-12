@@ -49,12 +49,24 @@ type ModelType struct {
 	// Coordinate returns the coordinate of v, a non-nil value of GoType. It
 	// reads only the identity fields, so it costs no encoding.
 	Coordinate func(v any) []string
-	// Marshal encodes v, a non-nil value of GoType.
+	// Marshal encodes v, a non-nil value of GoType. With Coordinate it is
+	// the encoding of a record: Coordinate gives its key, Marshal its value.
 	Marshal func(v any) ([]byte, error)
-	// Unmarshal decodes a stored value into a new value of GoType. The
-	// catalog checks that the decoded value's coordinate matches the one it
-	// was stored under.
-	Unmarshal func(value []byte) (any, error)
+	// Unmarshal decodes a record into a new value of GoType: value is the
+	// stored value and coordinate the components of its key, so a type whose
+	// value does not carry its identity takes it from coordinate. The
+	// catalog checks that the decoded value's coordinate matches the key
+	// when CheckCoordinate is set.
+	Unmarshal func(coordinate []string, value []byte) (any, error)
+	// CheckCoordinate makes a decoded record whose value disagrees with its
+	// key fail closed (merr.ErrDataIntegrity). The types migrated from typed
+	// catalog methods, which loaded every record as stored, leave it unset,
+	// so records written by older versions still load.
+	CheckCoordinate bool
+	// SkipUndecodable makes List log and skip a record that does not
+	// decode, instead of failing the list, for a type whose loss of one
+	// record must not block startup. Get and Watch still fail on it.
+	SkipUndecodable bool
 }
 
 // The registry is written only by RegisterModelType, from package variable

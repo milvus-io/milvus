@@ -247,7 +247,7 @@ func TestPrepareSnapshotImportAdmissionErrors(t *testing.T) {
 func TestSnapshotPreparationPersistence(t *testing.T) {
 	paramtable.Init()
 	type sourceCM struct{ milvusstorage.ChunkManager }
-	type catalog struct{ metastore.DataCoordCatalog }
+	type catalog struct{ metastore.GenericCatalog }
 	type alloc struct{ allocator.Allocator }
 	instance := mockey.Mock(snapshotstorage.ValidateInstanceSnapshotImportURI).Return(nil).Build()
 	defer instance.UnPatch()
@@ -336,7 +336,7 @@ func TestSnapshotPreparationPersistence(t *testing.T) {
 			}
 			m.Jobs[10] = job
 			failSave := mode == "save_retry" || mode == "fail_save"
-			save := mockey.Mock((*catalog).SaveImportJob).To(func(_ *catalog, _ context.Context, _ *datapb.ImportJob) error {
+			save := mockey.Mock((*catalog).Update).To(func(_ *catalog, _ context.Context, _ ...metastore.UpdateAction) error {
 				if failSave {
 					failSave = false
 					return merr.ErrIoFailed
@@ -426,7 +426,7 @@ func TestReadSnapshotImportMetadataStorageErrors(t *testing.T) {
 func TestSnapshotPreparationFinalPlanLimit(t *testing.T) {
 	paramtable.Init()
 	type sourceCM struct{ milvusstorage.ChunkManager }
-	type catalog struct{ metastore.DataCoordCatalog }
+	type catalog struct{ metastore.GenericCatalog }
 	type alloc struct{ allocator.Allocator }
 	instance := mockey.Mock(snapshotstorage.ValidateInstanceSnapshotImportURI).Return(nil).Build()
 	defer instance.UnPatch()
@@ -491,7 +491,8 @@ func TestSnapshotPreparationFinalPlanLimit(t *testing.T) {
 			}}
 			m := &Meta{Jobs: map[int64]ImportJob{10: job}, tasks: newImportTasks(), Catalog: &catalog{}}
 			failSave := mode == "save_retry"
-			save := mockey.Mock((*catalog).SaveImportJob).To(func(_ *catalog, _ context.Context, saved *datapb.ImportJob) error {
+			save := mockey.Mock((*catalog).Update).To(func(_ *catalog, _ context.Context, actions ...metastore.UpdateAction) error {
+				saved := actions[0].Entry.(*datapb.ImportJob)
 				if failSave {
 					failSave = false
 					return merr.ErrIoFailed

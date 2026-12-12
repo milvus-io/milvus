@@ -52,7 +52,7 @@ func TestSummaryGCKeepsPublishedArtifactAcrossRestart(t *testing.T) {
 	cfgMock := mockey.Mock(meta.CreateStorageConfig).Return(cfg).Build()
 	defer cfgMock.UnPatch()
 	cm := storage.NewLocalChunkManager(objectstorage.RootPath(root))
-	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), root, "")
+	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	boot := func() (*meta.Meta, *index.IndexMeta) {
 		dm := &index.IndexTestMetas{}
 		store := meta.NewMetaStoreWithCollections(catalog, 1)
@@ -364,7 +364,7 @@ func TestSummaryGCRetiresDroppedIndexReadinessBeforeFileRemoval(t *testing.T) {
 
 	gc.RecycleDroppedSegment(ctx, io, 3)
 	require.Empty(t, mt.GetSegment(ctx, 3).GetIndexSummaries())
-	persisted, err := mt.Catalog.ListSegments(ctx, 1)
+	persisted, err := metastore.ListSegments(ctx, mt.Catalog, 1, "")
 	require.NoError(t, err)
 	require.Len(t, persisted, 1)
 	require.Empty(t, persisted[0].GetIndexSummaries())

@@ -38,14 +38,14 @@ type PartitionStatsCleaner interface {
 
 type partitionStatsCleaner struct {
 	chunkManager       storage.ChunkManager
-	catalog            metastore.DataCoordCatalog
+	catalog            metastore.GenericCatalog
 	analyzeMeta        *analyze.AnalyzeMeta
 	partitionStatsMeta *PartitionStatsMeta
 }
 
 var _ PartitionStatsCleaner = (*partitionStatsCleaner)(nil)
 
-func NewPartitionStatsCleaner(chunkManager storage.ChunkManager, catalog metastore.DataCoordCatalog, analyzeMeta *analyze.AnalyzeMeta, partitionStatsMeta *PartitionStatsMeta) *partitionStatsCleaner {
+func NewPartitionStatsCleaner(chunkManager storage.ChunkManager, catalog metastore.GenericCatalog, analyzeMeta *analyze.AnalyzeMeta, partitionStatsMeta *PartitionStatsMeta) *partitionStatsCleaner {
 	return &partitionStatsCleaner{
 		chunkManager:       chunkManager,
 		catalog:            catalog,
@@ -92,8 +92,7 @@ func (c *partitionStatsCleaner) CleanPartitionStatsInfo(ctx context.Context, inf
 
 	// Persist the analyze task removal, the current-partition-stats-version
 	// rollback (if the dropped version is the current one), and the
-	// partition-stats info removal as a single composite catalog write, with
-	// the partition-stats info removal landing last as the commit marker.
+	// partition-stats info removal in one atomic catalog write.
 	//
 	// Both meta locks are held across the WHOLE compute -> catalog.Update ->
 	// in-memory apply sequence, mirroring the single critical section the
@@ -119,7 +118,7 @@ func (c *partitionStatsCleaner) CleanPartitionStatsInfo(ctx context.Context, inf
 	}
 	actions = append(actions, metastore.DropPartitionStats(info))
 
-	if err := c.catalog.Update(ctx, actions...); err != nil {
+	if err := c.catalog.UpdateAtomic(ctx, actions...); err != nil {
 		mlog.Warn(ctx, "clean partition stats info failed",
 			mlog.Int64("collectionID", info.GetCollectionID()),
 			mlog.Int64("partitionID", info.GetPartitionID()),

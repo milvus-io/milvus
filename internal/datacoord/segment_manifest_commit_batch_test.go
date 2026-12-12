@@ -38,16 +38,26 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-// countingAlterCatalog wraps a real catalog and counts AlterSegments calls so a
-// batch commit can assert its whole set landed in exactly one catalog transaction.
+// countingAlterCatalog wraps a real catalog and counts the writes of segment
+// records so a batch commit can assert its whole set landed in exactly one
+// catalog transaction.
 type countingAlterCatalog struct {
-	metastore.DataCoordCatalog
+	metastore.GenericCatalog
 	alterCalls atomic.Int32
 }
 
-func (c *countingAlterCatalog) AlterSegments(ctx context.Context, segments []*datapb.SegmentInfo, binlogs ...metastore.BinlogsIncrement) error {
-	c.alterCalls.Add(1)
-	return c.DataCoordCatalog.AlterSegments(ctx, segments, binlogs...)
+func (c *countingAlterCatalog) Update(ctx context.Context, actions ...metastore.UpdateAction) error {
+	if metastore.Writes(actions, metastore.SegmentType) {
+		c.alterCalls.Add(1)
+	}
+	return c.GenericCatalog.Update(ctx, actions...)
+}
+
+func (c *countingAlterCatalog) UpdateAtomic(ctx context.Context, actions ...metastore.UpdateAction) error {
+	if metastore.Writes(actions, metastore.SegmentType) {
+		c.alterCalls.Add(1)
+	}
+	return c.GenericCatalog.UpdateAtomic(ctx, actions...)
 }
 
 func addV3Segment(t *testing.T, mt *meta.Meta, segmentID int64, basePath string, version int64, state commonpb.SegmentState) {
@@ -84,7 +94,7 @@ func TestCommitSegmentManifestsBatchesInSingleCatalogWrite(t *testing.T) {
 	baseB := "/tmp/milvus/insert_log/1/10/301"
 	addV3Segment(t, mt, 300, baseA, 5, commonpb.SegmentState_Flushed)
 	addV3Segment(t, mt, 301, baseB, 9, commonpb.SegmentState_Flushed)
-	catalog := &countingAlterCatalog{DataCoordCatalog: mt.Catalog}
+	catalog := &countingAlterCatalog{GenericCatalog: mt.Catalog}
 	mt.Catalog = catalog
 
 	mock := bumpVersionMock()
@@ -135,7 +145,7 @@ func TestCommitSegmentManifestsSkipsDroppedSegment(t *testing.T) {
 	baseDropped := "/tmp/milvus/insert_log/1/10/321"
 	addV3Segment(t, mt, 320, baseHealthy, 1, commonpb.SegmentState_Flushed)
 	addV3Segment(t, mt, 321, baseDropped, 1, commonpb.SegmentState_Dropped)
-	catalog := &countingAlterCatalog{DataCoordCatalog: mt.Catalog}
+	catalog := &countingAlterCatalog{GenericCatalog: mt.Catalog}
 	mt.Catalog = catalog
 
 	mock := bumpVersionMock()
@@ -159,7 +169,7 @@ func TestCommitSegmentManifestsAllSkippedIsNoop(t *testing.T) {
 	require.NoError(t, err)
 	base := "/tmp/milvus/insert_log/1/10/322"
 	addV3Segment(t, mt, 322, base, 1, commonpb.SegmentState_Dropped)
-	catalog := &countingAlterCatalog{DataCoordCatalog: mt.Catalog}
+	catalog := &countingAlterCatalog{GenericCatalog: mt.Catalog}
 	mt.Catalog = catalog
 
 	mock := bumpVersionMock()
@@ -181,7 +191,7 @@ func TestCommitSegmentManifestsAbortsAtomicallyOnStaleNoopCAS(t *testing.T) {
 	baseStale := "/tmp/milvus/insert_log/1/10/331"
 	addV3Segment(t, mt, 330, baseGood, 5, commonpb.SegmentState_Flushed)
 	addV3Segment(t, mt, 331, baseStale, 5, commonpb.SegmentState_Flushed)
-	catalog := &countingAlterCatalog{DataCoordCatalog: mt.Catalog}
+	catalog := &countingAlterCatalog{GenericCatalog: mt.Catalog}
 	mt.Catalog = catalog
 
 	noopAdopt := func(segmentID int64, basePath string, expectedVer, preparedVer int64) meta.SegmentManifestCommit {
@@ -231,7 +241,7 @@ func TestCommitSegmentManifestsAbortsAtomicallyOnOperatorFailure(t *testing.T) {
 	baseB := "/tmp/milvus/insert_log/1/10/341"
 	addV3Segment(t, mt, 340, baseA, 1, commonpb.SegmentState_Flushed)
 	addV3Segment(t, mt, 341, baseB, 1, commonpb.SegmentState_Flushed)
-	catalog := &countingAlterCatalog{DataCoordCatalog: mt.Catalog}
+	catalog := &countingAlterCatalog{GenericCatalog: mt.Catalog}
 	mt.Catalog = catalog
 
 	mock := bumpVersionMock()
@@ -259,7 +269,7 @@ func TestCommitSegmentManifestsCommitsExtraOperatorsAtomically(t *testing.T) {
 	baseExtra := "/tmp/milvus/insert_log/1/10/351"
 	addV3Segment(t, mt, 350, baseCommit, 1, commonpb.SegmentState_Flushed)
 	addV3Segment(t, mt, 351, baseExtra, 1, commonpb.SegmentState_Flushed)
-	catalog := &countingAlterCatalog{DataCoordCatalog: mt.Catalog}
+	catalog := &countingAlterCatalog{GenericCatalog: mt.Catalog}
 	mt.Catalog = catalog
 
 	mock := bumpVersionMock()
@@ -305,7 +315,7 @@ func TestCommitSegmentManifestsAbortsWhenPointerAdvancesDuringManifestIO(t *test
 	baseQuiet := "/tmp/milvus/insert_log/1/10/391"
 	addV3Segment(t, mt, 390, baseMoved, 7, commonpb.SegmentState_Flushed)
 	addV3Segment(t, mt, 391, baseQuiet, 7, commonpb.SegmentState_Flushed)
-	catalog := &countingAlterCatalog{DataCoordCatalog: mt.Catalog}
+	catalog := &countingAlterCatalog{GenericCatalog: mt.Catalog}
 	mt.Catalog = catalog
 
 	entered := make(chan struct{}, 2)
@@ -535,14 +545,15 @@ func TestCommitSegmentManifestsDrainsCallbacksBeforeUnlock(t *testing.T) {
 	require.NoError(t, err)
 	mt.ManifestCommitExecutor.Close()
 	mt.ManifestCommitExecutor = meta.NewManifestCommitExecutor(1)
-	catalog := &countingAlterCatalog{DataCoordCatalog: mt.Catalog}
-	mt.Catalog = catalog
 	const base = "/tmp/milvus/batch-callback"
 	var commits []meta.SegmentManifestCommit
 	for id := int64(1); id <= 3; id++ {
 		addV3Segment(t, mt, id, base, 7, commonpb.SegmentState_Flushed)
 		commits = append(commits, meta.CommitUpdates(id, base))
 	}
+	// Count only the segment writes of the commits, not the setup.
+	catalog := &countingAlterCatalog{GenericCatalog: mt.Catalog}
+	mt.Catalog = catalog
 	type submission struct {
 		ctx      context.Context
 		complete func(packed.ManifestUpdateResult, error)

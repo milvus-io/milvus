@@ -62,7 +62,7 @@ func TestSummaryModeRecoveryDoesNotCreateBuildRecords(t *testing.T) {
 func TestSummaryModeRestartDoesNotReadCompletedManifests(t *testing.T) {
 	meta.WithSegmentIndexManifestWrites(t, true)
 	manifests := meta.NewFakeManifestStore(t)
-	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	mt, dm := BootMetaForRestart(t, catalog, meta.RestartCollID)
 	SeedRestartFixture(t, mt, dm.IndexMeta)
 	require.False(t, dm.IndexMeta.HasBuildInfo(meta.RestartBuildID))

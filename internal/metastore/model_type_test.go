@@ -51,7 +51,7 @@ func TestRegisterModelType_Rejects(t *testing.T) {
 			GoType:     reflect.TypeOf((*probe)(nil)),
 			Coordinate: func(v any) []string { _ = v.(*probe); return []string{"1"} },
 			Marshal:    func(any) ([]byte, error) { return nil, nil },
-			Unmarshal:  func([]byte) (any, error) { return &probe{}, nil },
+			Unmarshal:  func([]string, []byte) (any, error) { return &probe{}, nil },
 		}
 	}
 	incomplete := valid("probe", 1)

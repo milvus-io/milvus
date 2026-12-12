@@ -26,6 +26,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 )
 
@@ -80,11 +81,13 @@ func TestChannelCheckpointAcceptance(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			catalog := mocks.NewDataCoordCatalog(t)
+			catalog := mocks.NewGenericCatalog(t)
 			var saved []*msgpb.MsgPosition
-			catalog.EXPECT().SaveChannelCheckpoints(mock.Anything, mock.Anything).
-				RunAndReturn(func(_ context.Context, positions []*msgpb.MsgPosition) error {
-					saved = append(saved, positions...)
+			catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ChannelCheckpointType)).
+				RunAndReturn(func(_ context.Context, actions ...metastore.UpdateAction) error {
+					for _, action := range actions {
+						saved = append(saved, action.Entry.(*msgpb.MsgPosition))
+					}
 					return nil
 				}).Maybe()
 
@@ -105,7 +108,7 @@ func TestChannelCheckpointAcceptance(t *testing.T) {
 // TestChannelCheckpointRejectsIllegal asserts the positions that must never be
 // persisted: nil, no channel name, and a non-WoodPecker position with no msgID.
 func TestChannelCheckpointRejectsIllegal(t *testing.T) {
-	catalog := mocks.NewDataCoordCatalog(t)
+	catalog := mocks.NewGenericCatalog(t)
 	s := NewMetaStore(catalog)
 
 	require.NoError(t, s.UpdateChannelCheckpoints(context.Background(), []*msgpb.MsgPosition{
@@ -114,4 +117,30 @@ func TestChannelCheckpointRejectsIllegal(t *testing.T) {
 		{ChannelName: "ch-0", Timestamp: 10},
 	}))
 	assert.Empty(t, s.GetChannelCheckpoints())
+}
+
+// TestChannelCheckpointSavesEachChannelOnce asserts a batch naming a channel
+// twice saves its checkpoint once, at the last accepted position.
+func TestChannelCheckpointSavesEachChannelOnce(t *testing.T) {
+	catalog := mocks.NewGenericCatalog(t)
+	var saved []*msgpb.MsgPosition
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ChannelCheckpointType), mocks.SaveOf(metastore.ChannelCheckpointType)).
+		RunAndReturn(func(_ context.Context, actions ...metastore.UpdateAction) error {
+			for _, action := range actions {
+				saved = append(saved, action.Entry.(*msgpb.MsgPosition))
+			}
+			return nil
+		}).Once()
+
+	s := NewMetaStore(catalog)
+	require.NoError(t, s.UpdateChannelCheckpoints(context.Background(), []*msgpb.MsgPosition{
+		{ChannelName: "ch-0", MsgID: []byte{1}, Timestamp: 10},
+		{ChannelName: "ch-1", MsgID: []byte{1}, Timestamp: 5},
+		{ChannelName: "ch-0", MsgID: []byte{2}, Timestamp: 12},
+	}))
+	require.Len(t, saved, 2)
+	assert.Equal(t, "ch-0", saved[0].GetChannelName())
+	assert.EqualValues(t, 12, saved[0].GetTimestamp())
+	assert.EqualValues(t, 12, s.GetChannelCheckpoint("ch-0").GetTimestamp())
+	assert.EqualValues(t, 5, s.GetChannelCheckpoint("ch-1").GetTimestamp())
 }

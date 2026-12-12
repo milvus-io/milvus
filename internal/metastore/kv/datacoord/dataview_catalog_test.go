@@ -18,74 +18,22 @@ package datacoord
 
 import (
 	"context"
-	"sort"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/milvus-io/milvus/pkg/v3/kv"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
 
-type dataViewMetaKV struct {
-	kv.MetaKv
-	values map[string]string
-}
-
-func newDataViewMetaKV() *dataViewMetaKV {
-	return &dataViewMetaKV{values: make(map[string]string)}
-}
-
-func (m *dataViewMetaKV) Save(_ context.Context, key, value string) error {
-	m.values[key] = value
-	return nil
-}
-
-func (m *dataViewMetaKV) Remove(_ context.Context, key string) error {
-	delete(m.values, key)
-	return nil
-}
-
-func (m *dataViewMetaKV) RemoveWithPrefix(_ context.Context, prefix string) error {
-	for key := range m.values {
-		if strings.HasPrefix(key, prefix) {
-			delete(m.values, key)
-		}
-	}
-	return nil
-}
-
-func (m *dataViewMetaKV) LoadWithPrefix(_ context.Context, prefix string) ([]string, []string, error) {
-	keys := make([]string, 0)
-	for key := range m.values {
-		if strings.HasPrefix(key, prefix) {
-			keys = append(keys, key)
-		}
-	}
-	sort.Strings(keys)
-	values := make([]string, 0, len(keys))
-	for _, key := range keys {
-		values = append(values, m.values[key])
-	}
-	return keys, values, nil
-}
-
-func (m *dataViewMetaKV) WalkWithPrefix(_ context.Context, prefix string, _ int, fn func([]byte, []byte) error) error {
-	keys, values, _ := m.LoadWithPrefix(context.Background(), prefix)
-	for i, key := range keys {
-		if err := fn([]byte(key), []byte(values[i])); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func TestDataViewCatalogLifecycle(t *testing.T) {
+// TestDataViewLifecycle pins the DataView key,
+// coord/dv/{collection}/versions/{streaming}/{compact}, and the save, list
+// and drop operations the DataView manager uses.
+func TestDataViewLifecycle(t *testing.T) {
 	ctx := context.Background()
-	store := newDataViewMetaKV()
-	catalog := NewCatalog(store, "", "")
+	kv := newCatalogCompactionTargetMemoryKV()
+	store := NewCatalog(kv, "")
 	dataView := &viewpb.DataViewOfCollection{
 		CollectionId: 100,
 		DataVersion:  &viewpb.DataVersion{StreamingVersion: 2, CompactVersion: 1},
@@ -97,60 +45,57 @@ func TestDataViewCatalogLifecycle(t *testing.T) {
 			}},
 		}},
 	}
+	other := &viewpb.DataViewOfCollection{CollectionId: 200, DataVersion: &viewpb.DataVersion{StreamingVersion: 1}}
 
-	require.NoError(t, catalog.SaveDataView(ctx, dataView))
-	require.Contains(t, store.values, "coord/dv/100/versions/2/1")
-	views, err := catalog.ListDataViews(ctx, 100)
+	require.NoError(t, store.Update(ctx, metastore.SaveDataView(dataView)))
+	require.NoError(t, store.Update(ctx, metastore.SaveDataView(other)))
+	value, err := kv.Load(ctx, "coord/dv/100/versions/2/1")
+	require.NoError(t, err)
+	require.Equal(t, "coord/dv/100/versions/2/1", "coord/dv/100/versions/2/1")
+	stored := &viewpb.DataViewOfCollection{}
+	require.NoError(t, proto.Unmarshal([]byte(value), stored))
+	require.True(t, proto.Equal(dataView, stored))
+	views, err := metastore.ListDataViews(ctx, store)
+	require.NoError(t, err)
+	require.Len(t, views, 2)
+	require.True(t, proto.Equal(dataView, views[0]))
+
+	require.NoError(t, store.Update(ctx, metastore.DropDataView(100, dataView.GetDataVersion())))
+	views, err = metastore.ListDataViews(ctx, store)
+	require.NoError(t, err)
+	require.Len(t, views, 1)
+	require.True(t, proto.Equal(other, views[0]))
+
+	require.NoError(t, store.Update(ctx, metastore.SaveDataView(dataView)))
+	require.NoError(t, store.Update(ctx, metastore.DropDataViews(100)))
+	views, err = metastore.ListDataViews(ctx, store)
+	require.NoError(t, err)
+	require.Len(t, views, 1, "DropDataViews removes only its collection")
+	require.True(t, proto.Equal(other, views[0]))
+
+	require.Error(t, store.Update(ctx, metastore.SaveDataView(&viewpb.DataViewOfCollection{CollectionId: 100})), "a DataView needs a version")
+}
+
+// TestDataViewSkipsUnmarshalableValues: a corrupt value under the
+// DataView prefix is skipped by List, not an error, since one bad key
+// would otherwise block coordinator startup.
+func TestDataViewSkipsUnmarshalableValues(t *testing.T) {
+	ctx := context.Background()
+	kv := newCatalogCompactionTargetMemoryKV()
+	store := NewCatalog(kv, "")
+	dataView := &viewpb.DataViewOfCollection{
+		CollectionId: 100,
+		DataVersion:  &viewpb.DataVersion{StreamingVersion: 2, CompactVersion: 1},
+	}
+	require.NoError(t, store.Update(ctx, metastore.SaveDataView(dataView)))
+	require.NoError(t, kv.Save(ctx, "coord/dv/999/versions/1/0", "not-a-proto"))
+
+	views, err := metastore.ListDataViews(ctx, store)
 	require.NoError(t, err)
 	require.Len(t, views, 1)
 	require.True(t, proto.Equal(dataView, views[0]))
 
-	allViews, err := catalog.ListAllDataViews(ctx)
-	require.NoError(t, err)
-	require.Len(t, allViews, 1)
-
-	require.NoError(t, catalog.DropDataView(ctx, 100, dataView.GetDataVersion()))
-	views, err = catalog.ListDataViews(ctx, 100)
-	require.NoError(t, err)
-	require.Empty(t, views)
-
-	require.NoError(t, catalog.SaveDataView(ctx, dataView))
-	require.NoError(t, catalog.DropDataViews(ctx, 100))
-	views, err = catalog.ListDataViews(ctx, 100)
-	require.NoError(t, err)
-	require.Empty(t, views)
-}
-
-func TestDataViewCatalogUsesTwoPartVersionKey(t *testing.T) {
-	ctx := context.Background()
-	store := newDataViewMetaKV()
-	catalog := NewCatalog(store, "", "")
-	dataView := &viewpb.DataViewOfCollection{
-		CollectionId: 100,
-		DataVersion:  &viewpb.DataVersion{StreamingVersion: 2, CompactVersion: 1},
-	}
-
-	require.NoError(t, catalog.SaveDataView(ctx, dataView))
-	require.Contains(t, store.values, "coord/dv/100/versions/2/1")
-	require.NoError(t, catalog.DropDataView(ctx, 100, dataView.GetDataVersion()))
-	require.Empty(t, store.values)
-}
-
-func TestDataViewCatalogSkipsUnmarshalableValues(t *testing.T) {
-	ctx := context.Background()
-	store := newDataViewMetaKV()
-	catalog := NewCatalog(store, "", "")
-	dataView := &viewpb.DataViewOfCollection{
-		CollectionId: 100,
-		DataVersion:  &viewpb.DataVersion{StreamingVersion: 2, CompactVersion: 1},
-	}
-	require.NoError(t, catalog.SaveDataView(ctx, dataView))
-	// A corrupt value under the DataView prefix must be skipped, not abort
-	// the walk: one bad key would otherwise block Coordinator startup.
-	store.values["coord/dv/999/versions/1/0"] = "not-a-proto"
-
-	allViews, err := catalog.ListAllDataViews(ctx)
-	require.NoError(t, err)
-	require.Len(t, allViews, 1)
-	require.True(t, proto.Equal(dataView, allViews[0]))
+	// Only List skips it; a Get of the record still fails.
+	_, _, err = store.Get(ctx, metastore.DataViewType, []string{"999", "versions", "1", "0"})
+	require.Error(t, err)
 }

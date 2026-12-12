@@ -46,9 +46,9 @@ func drainBuildIndexCh() []int64 {
 	}
 }
 
-// stubCatalog is a simple stub implementation of DataCoordCatalog for testing
+// stubCatalog is a simple stub implementation of GenericCatalog for testing
 type StubCatalog struct {
-	metastore.DataCoordCatalog
+	metastore.GenericCatalog
 	jobs            []*datapb.ExternalCollectionRefreshJob
 	tasks           []*datapb.ExternalCollectionRefreshTask
 	alterSegmentErr error
@@ -58,11 +58,66 @@ type StubCatalog struct {
 	updateActions [][]metastore.UpdateAction
 }
 
-// Update records the actions passed to it (so tests can assert on the
-// composite write a caller issued) and returns updateErr.
+// Update fails every write with updateErr when it is set. A write of
+// segment records records them in alteredSegments and fails with
+// alterSegmentErr. Otherwise it sends a single refresh job or task save to
+// SaveExternalCollectionRefreshJob/Task, which tests patch, as the typed
+// catalog methods were called, and records any other write (so tests can
+// assert on the composite write a caller issued).
 func (s *StubCatalog) Update(ctx context.Context, actions ...metastore.UpdateAction) error {
+	if s.updateErr != nil {
+		s.updateActions = append(s.updateActions, actions)
+		return s.updateErr
+	}
+	if metastore.Writes(actions, metastore.SegmentType) {
+		s.alteredSegments = nil
+		for _, action := range actions {
+			if segment, ok := action.Entry.(*datapb.SegmentInfo); ok {
+				s.alteredSegments = append(s.alteredSegments, segment)
+			}
+		}
+		return s.alterSegmentErr
+	}
+	if len(actions) == 1 && actions[0].Type != metastore.ActionDelete {
+		switch v := actions[0].Entry.(type) {
+		case *datapb.ExternalCollectionRefreshJob:
+			return s.SaveExternalCollectionRefreshJob(ctx, v)
+		case *datapb.ExternalCollectionRefreshTask:
+			return s.SaveExternalCollectionRefreshTask(ctx, v)
+		}
+	}
 	s.updateActions = append(s.updateActions, actions)
-	return s.updateErr
+	return nil
+}
+
+// UpdateAtomic routes through Update; the stub has no txn limit.
+func (s *StubCatalog) UpdateAtomic(ctx context.Context, actions ...metastore.UpdateAction) error {
+	return s.Update(ctx, actions...)
+}
+
+// List lists refresh jobs and tasks through ListExternalCollectionRefreshJobs/
+// Tasks, which tests patch; other types are empty.
+func (s *StubCatalog) List(ctx context.Context, t *metastore.ModelType, _ []string, _ metastore.ListOptions) (metastore.ListResult, error) {
+	var res metastore.ListResult
+	switch t {
+	case metastore.RefreshJobType:
+		jobs, err := s.ListExternalCollectionRefreshJobs(ctx)
+		if err != nil {
+			return res, err
+		}
+		for _, job := range jobs {
+			res.Values = append(res.Values, job)
+		}
+	case metastore.RefreshTaskType:
+		tasks, err := s.ListExternalCollectionRefreshTasks(ctx)
+		if err != nil {
+			return res, err
+		}
+		for _, task := range tasks {
+			res.Values = append(res.Values, task)
+		}
+	}
+	return res, nil
 }
 
 func (s *StubCatalog) ListExternalCollectionRefreshJobs(ctx context.Context) ([]*datapb.ExternalCollectionRefreshJob, error) {
@@ -85,11 +140,6 @@ func (s *StubCatalog) SaveExternalCollectionRefreshTask(ctx context.Context, tas
 	// `return nil` compiles to a single ret and cannot be patched).
 	s.tasks = append(s.tasks, task)
 	return nil
-}
-
-func (s *StubCatalog) AlterSegments(ctx context.Context, newSegments []*datapb.SegmentInfo, binlogs ...metastore.BinlogsIncrement) error {
-	s.alteredSegments = append([]*datapb.SegmentInfo(nil), newSegments...)
-	return s.alterSegmentErr
 }
 
 func ExternalRefreshIndexSchema(source, spec string) *schemapb.CollectionSchema {

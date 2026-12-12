@@ -27,6 +27,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/dataview"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -416,7 +417,7 @@ func TestCollectUsedLOBFilesRetainedViews(t *testing.T) {
 	ctx := t.Context()
 	m, err := meta.NewMemoryMeta(t)
 	require.NoError(t, err)
-	catalog := m.Catalog.(dataview.Catalog)
+	catalog := m.Catalog
 	views := dataview.NewManager(catalog, nil)
 	m.DataViewManager = views
 	_, err = views.OnCreateCollection(ctx, dataview.CreateCollectionDataViewEvent{CollectionID: 1, VChannels: []string{"v0"}})
@@ -428,7 +429,7 @@ func TestCollectUsedLOBFilesRetainedViews(t *testing.T) {
 	})
 	require.NoError(t, err)
 	defer abort()
-	require.NoError(t, catalog.SaveDataView(ctx, seal))
+	require.NoError(t, catalog.Update(ctx, metastore.SaveDataView(seal)))
 	commit()
 	atSeal, err := views.Latest(ctx, 1)
 	require.NoError(t, err)
