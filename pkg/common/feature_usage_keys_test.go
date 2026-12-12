@@ -30,6 +30,7 @@ import (
 
 func TestIsOfficialFeatureKey(t *testing.T) {
 	assert.True(t, IsOfficialFeatureKey(MmapEnabledKey))
+	assert.True(t, IsOfficialFeatureKey(IndexVisibleKey))
 	assert.True(t, IsOfficialFeatureKey(CollectionTTLConfigKey))
 	assert.True(t, IsOfficialFeatureKey(DatabaseForceDenyWritingKey))
 	assert.True(t, IsOfficialFeatureKey("efConstruction"))

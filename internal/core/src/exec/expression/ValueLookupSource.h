@@ -41,6 +41,9 @@ class ValueLookupSource final {
                       FieldId field_id,
                       DataType data_type,
                       int64_t active_count) {
+        if (segment->PreferRawColumnForValueLookup(field_id, data_type)) {
+            return;
+        }
         const auto capabilities =
             segment->ResolveIndexCapability(op_ctx, field_id);
         const auto decision =

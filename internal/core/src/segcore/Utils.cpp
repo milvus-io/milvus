@@ -43,6 +43,7 @@
 #include "google/protobuf/descriptor.h"
 #include "index/IndexTypeAdapter.h"
 #include "index/Families.h"
+#include "index/LoadResource.h"
 #include "index/Meta.h"
 #include "index/contracts/Registry.h"
 #include "index/ParamUtils.h"
@@ -1497,11 +1498,57 @@ CanLazyCreateSealedIndexSlot(const LoadIndexInfo& load_index_info) {
 
 namespace {
 
+struct AdaptedScalarParams {
+    index::AdaptedIndexType adapted;
+    bool is_nested{false};
+};
+
+AdaptedScalarParams
+AdaptScalarIndexParams(const LoadIndexInfo& info,
+                       const std::string& index_type,
+                       Config config) {
+    const auto elem_type =
+        info.element_type != DataType::NONE
+            ? info.element_type
+            : static_cast<DataType>(info.schema.element_type());
+    config[milvus::index::INDEX_FILES] = info.index_files;
+    // Old persisted index_params need not contain a nested flag. The legacy
+    // factory derived the coordinate domain from the schema field name, so do
+    // the same at this boundary and pass one normalized config downstream.
+    const auto nested =
+        milvus::index::ReadNestedConfigParam(config, "sealed index load")
+            .value_or(milvus::IsStructSubField(info.schema.name()));
+    auto adapted = milvus::index::AdaptIndexType({
+        .index_type = index_type,
+        .field_type = info.field_type,
+        .element_type = elem_type,
+        .index_engine_version =
+            static_cast<IndexVersion>(info.index_engine_version),
+        .params = std::move(config),
+        .is_nested = nested,
+        .is_text_match = false,
+    });
+    // Persisted index_params never carry nullability, and an artifact without a
+    // validity sidecar rebuilds validity from its postings only when the field
+    // is nullable. Typed JSON projections are nullable unless cast to ARRAY_*.
+    bool nullable = info.schema.nullable();
+    if (info.field_type == DataType::JSON) {
+        if (const auto it = adapted.params.find(JSON_CAST_TYPE);
+            it != adapted.params.end() && it->is_string()) {
+            const auto cast = JsonCastType::FromString(it->get<std::string>());
+            if (cast.data_type() != JsonCastType::DataType::ARRAY) {
+                nullable = true;
+            }
+        }
+    }
+    adapted.params["nullable"] = nullable;
+    return AdaptedScalarParams{std::move(adapted), nested};
+}
+
 Config
-PrepareSealedIndexLoadConfig(const LoadIndexInfo& load_index_info) {
+ValidateAndParseIndexConfig(const LoadIndexInfo& load_index_info) {
     auto& index_params = load_index_info.index_params;
     auto field_type = load_index_info.field_type;
-    auto engine_version = load_index_info.index_engine_version;
 
     auto config =
         milvus::index::ParseConfigFromIndexParams(load_index_info.index_params);
@@ -1554,35 +1601,10 @@ PrepareSealedIndexLoadConfig(const LoadIndexInfo& load_index_info) {
         }
     }
 
-    // Old persisted index_params need not contain a nested flag. The legacy
-    // factory derived the coordinate domain from the schema field name, so do
-    // the same at this boundary and pass one normalized config downstream.
     if (!milvus::IsVectorDataType(field_type)) {
-        const auto schema_nested =
-            milvus::IsStructSubField(load_index_info.schema.name());
-        auto adapted = milvus::index::AdaptIndexType({
-            .index_type = index_type,
-            .field_type = field_type,
-            .element_type = load_index_info.element_type,
-            .index_engine_version = engine_version,
-            .params = std::move(config),
-            .is_nested = schema_nested,
-            .is_text_match = false,
-        });
-        config = std::move(adapted.params);
-        // Persisted index_params never carry nullability, and an artifact
-        // without a validity sidecar rebuilds validity from its postings only
-        // when the field is nullable. Use the build boundary's rule: a typed
-        // JSON projection is nullable unless its cast is ARRAY_*.
-        bool nullable = load_index_info.schema.nullable();
-        if (field_type == DataType::JSON) {
-            const auto cast = JsonCastType::FromString(
-                config.at(JSON_CAST_TYPE).get<std::string>());
-            if (cast.data_type() != JsonCastType::DataType::ARRAY) {
-                nullable = true;
-            }
-        }
-        config["nullable"] = nullable;
+        config = AdaptScalarIndexParams(
+                     load_index_info, index_type, std::move(config))
+                     .adapted.params;
     }
     return config;
 }
@@ -1593,7 +1615,7 @@ void
 PrepareLazySealedIndexSlot(LoadIndexInfo& load_index_info) {
     // Validate load parameters without inspecting the artifact or deriving its
     // reader contract. HYBRID's concrete family is resolved on first use.
-    (void)PrepareSealedIndexLoadConfig(load_index_info);
+    (void)ValidateAndParseIndexConfig(load_index_info);
     AssertInfo(GetDefaultArrowFileSystem() != nullptr,
                "arrow file system is nullptr");
     load_index_info.index_family.clear();
@@ -1624,15 +1646,30 @@ PrepareLazySealedIndexSlot(LoadIndexInfo& load_index_info) {
         };
 }
 
-IndexRegistration
+SealedIndexRegistration
 MakeSealedIndexRegistration(const LoadIndexInfo& info) {
+    const auto type = info.index_params.find(index::INDEX_TYPE);
+    const auto elem_type =
+        info.element_type != DataType::NONE
+            ? info.element_type
+            : static_cast<DataType>(info.schema.element_type());
+
+    std::optional<AdaptedScalarParams> adapted;
+    if (info.index_family.empty() && !IsVectorDataType(info.field_type) &&
+        type != info.index_params.end() &&
+        (info.field_type != DataType::ARRAY || elem_type != DataType::NONE)) {
+        adapted.emplace(AdaptScalarIndexParams(
+            info,
+            type->second,
+            index::ParseConfigFromIndexParams(info.index_params)));
+    }
+
     IndexRegistration registration{IndexKey{
         FieldId(info.field_id), IndexIdentity::PreBuiltIndex(info.index_id)}};
-    const auto type = info.index_params.find(index::INDEX_TYPE);
     bool is_ngram = !info.index_family.empty()
                         ? info.index_family == index::families::kNgram
-                        : type != info.index_params.end() &&
-                              type->second == index::NGRAM_INDEX_TYPE;
+                        : adapted.has_value() && adapted->adapted.family ==
+                                                     index::families::kNgram;
     if (info.field_type == DataType::JSON) {
         const auto path = info.index_params.find(JSON_PATH);
         const auto cast = info.index_params.find(JSON_CAST_TYPE);
@@ -1641,20 +1678,6 @@ MakeSealedIndexRegistration(const LoadIndexInfo& info) {
             "loaded JSON index for field {} lacks normalized path or "
             "cast metadata",
             info.field_id);
-        if (info.index_family.empty()) {
-            // Registration needs the runtime kind, but no artifact inspection.
-            // The adapter also handles NGRAM spellings that load as INVERTED.
-            const auto adapted = index::AdaptIndexType({
-                .index_type = info.index_params.at(index::INDEX_TYPE),
-                .field_type = info.field_type,
-                .element_type = info.element_type,
-                .index_engine_version = info.index_engine_version,
-                .params = index::ParseConfigFromIndexParams(info.index_params),
-                .is_nested = IsStructSubField(info.schema.name()),
-                .is_text_match = false,
-            });
-            is_ngram = adapted.family == index::families::kNgram;
-        }
         const auto cast_type = JsonCastType::FromString(cast->second);
         registration.json_path = path->second;
         registration.json_cast_type = index::RuntimeJsonCastType(
@@ -1663,7 +1686,31 @@ MakeSealedIndexRegistration(const LoadIndexInfo& info) {
     registration.kind = IsVectorDataType(info.field_type) ? IndexKind::Vector
                         : is_ngram                        ? IndexKind::Ngram
                                                           : IndexKind::Scalar;
-    return registration;
+
+    // Typed JSON projections determine caps.json_paths from persisted artifact
+    // completeness metadata at load time; leave static_capability unset for them
+    // so ResolveCapability never exposes half-derived caps while
+    // CapabilityResolveOption still keeps unrelated JSON paths cold.
+    const bool is_json_projection = info.field_type == DataType::JSON;
+    // Nested StructArray scalar indexes may be skipped at load time when
+    // carrying incompatible legacy 2.6 row-domain metadata; leave
+    // static_capability unset so ResolveCapability resolves and skips them.
+    std::optional<StaticIndexCapability> static_capability;
+    if (adapted.has_value() &&
+        adapted->adapted.family != index::families::kHybrid &&
+        !is_json_projection && !adapted->is_nested) {
+        if (const auto loader_entry = index::LoaderRegistry::Instance().Lookup(
+                adapted->adapted.family);
+            static_cast<bool>(loader_entry)) {
+            static_capability = StaticIndexCapability{
+                .family = std::move(adapted->adapted.family),
+                .value_type = adapted->adapted.value_type,
+                .caps = loader_entry.derive_caps(adapted->adapted.params),
+            };
+        }
+    }
+    return SealedIndexRegistration{std::move(registration),
+                                   std::move(static_capability)};
 }
 
 IndexCapabilityEntry
@@ -1671,7 +1718,7 @@ MakeSealedIndexCapability(const LoadIndexInfo& info) {
     AssertInfo(!info.index_family.empty(),
                "loaded index for field {} has no resolved family",
                info.field_id);
-    auto registration = MakeSealedIndexRegistration(info);
+    auto registration = MakeSealedIndexRegistration(info).registration;
     IndexCapabilityEntry meta{registration.key};
     meta.json_path = std::move(registration.json_path);
     meta.json_cast_type = registration.json_cast_type;
@@ -1685,7 +1732,7 @@ void
 LoadIndexData(milvus::tracer::TraceContext& ctx,
               milvus::segcore::LoadIndexInfo* load_index_info,
               milvus::OpContext* op_ctx) {
-    auto config = PrepareSealedIndexLoadConfig(*load_index_info);
+    auto config = ValidateAndParseIndexConfig(*load_index_info);
     // init file manager
     milvus::storage::FieldDataMeta field_meta{load_index_info->collection_id,
                                               load_index_info->partition_id,

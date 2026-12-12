@@ -24,21 +24,29 @@
 namespace milvus::segcore {
 
 // Eager: metadata and owner already exist; storage may still be unloaded.
-IndexInventory::Entry::Entry(IndexCapabilityEntry meta, index::IndexPtr index)
+IndexInventory::Entry::Entry(IndexCapabilityEntry meta,
+                             index::IndexPtr index,
+                             bool has_raw_data)
     : registration_(RegistrationFromCapability(meta)),
       resolved_(ResolvedData{std::move(meta.family),
                              meta.value_type,
                              meta.caps,
                              std::move(index)}),
       ready_(true) {
+    registration_.has_raw_data = has_raw_data;
     AssertInfo(resolved_->index != nullptr,
                "eager index entry for field {} has no index owner",
                registration_.key.field_id.get());
 }
 
 // Lazy: keep the factory for metadata resolution and index creation on first use.
-IndexInventory::Entry::Entry(IndexRegistration registration, Factory factory)
-    : registration_(std::move(registration)), factory_(std::move(factory)) {
+IndexInventory::Entry::Entry(
+    IndexRegistration registration,
+    Factory factory,
+    std::optional<StaticIndexCapability> static_capability)
+    : registration_(std::move(registration)),
+      static_capability_(std::move(static_capability)),
+      factory_(std::move(factory)) {
     AssertInfo(factory_ != nullptr,
                "cannot create a lazy index without a factory");
 }
@@ -64,6 +72,15 @@ IndexInventory::Entry::Resolve(milvus::OpContext* op_ctx) const {
             auto result = factory_(op_ctx);
             AssertInfo(result.index != nullptr || result.family.empty(),
                        "lazy index factory returned null owner");
+            if (result.index != nullptr && static_capability_.has_value()) {
+                const auto& sc = *static_capability_;
+                AssertInfo(sc.family == result.family &&
+                               sc.value_type == result.value_type &&
+                               SameCaps(sc.caps, result.caps),
+                           "static index capability for field {} disagrees "
+                           "with resolved metadata",
+                           registration_.key.field_id.get());
+            }
             resolved_ = std::move(result);
             // Release the captured load metadata before publishing the result.
             factory_ = nullptr;
@@ -125,7 +142,8 @@ IndexInventory::Drop(const IndexKey& key) {
 
 FieldIndexCapability
 IndexInventory::ResolveCapability(milvus::OpContext* op_ctx,
-                                  FieldId field_id) const {
+                                  FieldId field_id,
+                                  CapabilityResolveOption option) const {
     const auto field_it = entries_.find(field_id);
     if (field_it == entries_.end()) {
         return FieldIndexCapability(field_id);
@@ -134,11 +152,28 @@ IndexInventory::ResolveCapability(milvus::OpContext* op_ctx,
     std::vector<IndexCapabilityEntry> entries;
     entries.reserve(field_entries.size());
     for (const auto& [key, entry] : field_entries) {
+        const auto& registration = entry->registration();
+        if (option.json_path.has_value() &&
+            registration.json_cast_type.data_type() !=
+                JsonCastType::DataType::UNKNOWN &&
+            registration.json_path != *option.json_path) {
+            // Unrelated typed JSON path: skip without opening cold slots.
+            continue;
+        }
+        if (!entry->IsResolved() && entry->static_capability().has_value()) {
+            const auto& sc = *entry->static_capability();
+            entries.push_back(IndexCapabilityEntry{key,
+                                                   registration.json_path,
+                                                   registration.json_cast_type,
+                                                   sc.family,
+                                                   sc.value_type,
+                                                   sc.caps});
+            continue;
+        }
         const auto& resolved = entry->Resolve(op_ctx);
         if (resolved.index == nullptr) {
             continue;
         }
-        const auto& registration = entry->registration();
         entries.push_back(IndexCapabilityEntry{key,
                                                registration.json_path,
                                                registration.json_cast_type,
@@ -147,6 +182,13 @@ IndexInventory::ResolveCapability(milvus::OpContext* op_ctx,
                                                resolved.caps});
     }
     return FieldIndexCapability(field_id, std::move(entries));
+}
+
+bool
+IndexInventory::Contains(const IndexKey& key) const {
+    const auto field_it = entries_.find(key.field_id);
+    return field_it != entries_.end() &&
+           field_it->second.find(key) != field_it->second.end();
 }
 
 std::vector<IndexRegistration>
