@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -44,6 +45,9 @@ func (s *Server) broadcastAlterLoadConfigCollectionV2ForLoadCollection(ctx conte
 		return err
 	}
 	defer broadcaster.Close()
+	if s.materializedViewPending != nil && s.materializedViewPending(req.GetCollectionID()) {
+		return merr.WrapErrServiceNotReadyMsg("materialized view %d is backfilling", req.GetCollectionID())
+	}
 
 	// double check if the collection is already dropped
 	coll, err := s.meta.GetCollectionInfo(req.GetCollectionID())

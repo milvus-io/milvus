@@ -36,6 +36,9 @@ func (s *Server) broadcastAlterLoadConfigCollectionV2ForLoadPartitions(ctx conte
 		return err
 	}
 	defer broadcaster.Close()
+	if s.materializedViewPending != nil && s.materializedViewPending(req.GetCollectionID()) {
+		return merr.WrapErrServiceNotReadyMsg("materialized view %d is backfilling", req.GetCollectionID())
+	}
 
 	// double check if the collection is already dropped
 	coll, err := s.meta.GetCollectionInfo(req.GetCollectionID())

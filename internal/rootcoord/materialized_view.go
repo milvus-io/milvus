@@ -24,8 +24,27 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+// Materialized view DDL and DataCoord share a MixCoord process. Keep shard
+// ACKs, version references and job lifetime local to that process.
+type materializedViewBackfill interface {
+	PrepareMaterializedViewBackfill(context.Context, *etcdpb.MaterializedViewInfo, map[string]*message.AppendResult) error
+	StartMaterializedViewBackfill(context.Context, int64) error
+	WaitMaterializedViewBackfill(context.Context, int64) error
+	CancelMaterializedViewBackfill(context.Context, int64) error
+}
+
 func (c *Core) CreateMaterializedView(ctx context.Context, r *milvuspb.CreateMaterializedViewRequest) (*milvuspb.CreateMaterializedViewResponse, error) {
 	id, err := c.createMaterializedView(ctx, r)
+	// Both a new Create and an identical retry wait only after the source and
+	// target DDL locks have been released. Client cancellation detaches here.
+	if err == nil {
+		jobs, ok := c.mixCoord.(materializedViewBackfill)
+		if !ok {
+			err = merr.WrapErrServiceNotReadyMsg("materialized view backfill is unavailable")
+		} else {
+			err = jobs.WaitMaterializedViewBackfill(ctx, id)
+		}
+	}
 	resp := &milvuspb.CreateMaterializedViewResponse{Status: merr.Status(err)}
 	if err == nil {
 		resp.MaterializedViewId = id
@@ -101,7 +120,7 @@ func (c *Core) createMaterializedView(ctx context.Context, r *milvuspb.CreateMat
 	msg := message.NewCreateMaterializedViewMessageBuilderV1().
 		WithHeader(&message.CreateMaterializedViewMessageHeader{DbId: source.DBID, MaterializedViewId: id}).
 		WithBody(&message.CreateMaterializedViewMessageBody{MaterializedViewInfo: info}).
-		WithBroadcast(source.VirtualChannelNames, message.OptBuildBroadcastAckSyncUp()).
+		WithBroadcast(source.VirtualChannelNames, message.OptBuildBroadcastAckBarrier()).
 		MustBuildBroadcast()
 	_, err = b.Broadcast(ctx, msg)
 	return id, err
@@ -319,7 +338,21 @@ func (c *DDLCallback) createMaterializedViewAck(ctx context.Context, result mess
 	targetResult := message.BroadcastResultCreateCollectionMessageV1{
 		Message: message.MustAsBroadcastCreateCollectionMessageV1(msg), Results: results,
 	}
-	return c.applyCollectionCreationWithDefinition(ctx, targetResult, state, info)
+	if result.Message.BroadcastHeader().AckMode != message.BroadcastAckModeBarrier {
+		// Earlier broadcasts have no durable source cut.
+		return c.applyCollectionCreationWithDefinition(ctx, targetResult, state, info)
+	}
+	jobs, ok := c.mixCoord.(materializedViewBackfill)
+	if !ok {
+		return merr.WrapErrServiceNotReadyMsg("materialized view backfill is unavailable")
+	}
+	if err := jobs.PrepareMaterializedViewBackfill(ctx, info, result.Results); err != nil {
+		return err
+	}
+	if err := c.applyCollectionCreationWithDefinition(ctx, targetResult, state, info); err != nil {
+		return err
+	}
+	return jobs.StartMaterializedViewBackfill(ctx, meta.MaterializedViewId)
 }
 
 func (c *DDLCallback) dropMaterializedViewAck(ctx context.Context, result message.BroadcastResultDropMaterializedViewMessageV1) error {
@@ -336,6 +369,11 @@ func (c *DDLCallback) dropMaterializedViewAck(ctx context.Context, result messag
 
 func (c *DDLCallback) releaseMaterializedCollection(ctx context.Context, coll *model.Collection, sourceResults map[string]*message.AppendResult, broadcastID uint64) error {
 	id := coll.CollectionID
+	if jobs, ok := c.mixCoord.(materializedViewBackfill); ok {
+		if err := jobs.CancelMaterializedViewBackfill(ctx, id); err != nil {
+			return err
+		}
+	}
 	var err error
 	for _, alias := range c.meta.ListAliasesByID(ctx, id) {
 		msg := message.NewDropAliasMessageBuilderV2().
