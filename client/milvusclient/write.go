@@ -93,14 +93,21 @@ func (c *Client) Insert(ctx context.Context, option InsertOption, callOptions ..
 
 			c.collCache.UpdateWriteTs(newCollectionCacheKey(db, collectionName), resp.GetTimestamp())
 			result.InsertCount = resp.GetInsertCnt()
-			result.IDs, err = column.IDColumns(collection.Schema, resp.GetIDs(), 0, -1)
-			if err != nil {
-				return err
-			}
+			// The Insert RPC succeeded, so the rows are committed server-side.
+			// Everything below is local post-processing of the response and must
+			// not be reported as a call failure: a caller that sees an error will
+			// retry an insert that already succeeded and create duplicate rows.
+			// result.InsertCount always reflects the server-acknowledged row
+			// count; result.IDs and the auto-ID write-back into row-based
+			// receivers are best-effort. The client module has no logger, so a
+			// nil or short result.IDs (and unfilled receiver fields) is the
+			// observable signal when post-processing fails.
+			result.IDs, _ = column.IDColumns(collection.Schema, resp.GetIDs(), 0, -1)
 
 			// write back pks if needed
 			// pks values shall be written back to struct if receiver field exists
-			return option.WriteBackPKs(collection.Schema, result.IDs)
+			_ = option.WriteBackPKs(collection.Schema, result.IDs)
+			return nil
 		})
 	})
 	c.recordOperation("Insert", collectionName, startTime, err)
@@ -177,10 +184,10 @@ func (c *Client) Upsert(ctx context.Context, option UpsertOption, callOptions ..
 			if req.GetWriteCondition() != nil {
 				result.SuccIndex = resp.GetSuccIndex()
 			}
-			result.IDs, err = column.IDColumns(collection.Schema, resp.GetIDs(), 0, -1)
-			if err != nil {
-				return err
-			}
+			// Same as Insert: the Upsert RPC succeeded, so the mutation is
+			// committed server-side. Failing the call over local post-processing
+			// of the response would make callers retry committed work.
+			result.IDs, _ = column.IDColumns(collection.Schema, resp.GetIDs(), 0, -1)
 			return nil
 		})
 	})
