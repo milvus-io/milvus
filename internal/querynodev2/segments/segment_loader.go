@@ -362,7 +362,7 @@ func (loader *segmentLoader) Load(ctx context.Context,
 		// L0 segment has no index or data to be load.
 		if loadInfo.GetLevel() != datapb.SegmentLevel_L0 {
 			// lazy load segment do not load segment at first time.
-			if err = loader.loadSegmentWithPlan(ctx, segment, loadInfo, plans[segmentID]); err != nil {
+			if err = loader.loadSegment(ctx, segment, loadInfo, plans[segmentID]); err != nil {
 				return merr.Wrap(err, "At LoadSegment")
 			}
 		}
@@ -968,6 +968,9 @@ func separateLoadInfoV2(ctx context.Context, loadInfo *querypb.SegmentLoadInfo, 
 }
 
 func (loader *segmentLoader) loadSealedSegment(ctx context.Context, loadInfo *querypb.SegmentLoadInfo, segment *LocalSegment, plan *segcore.SegmentLoadPlan) (err error) {
+	if plan == nil {
+		return merr.WrapErrServiceInternalMsg("missing load plan for sealed segment %d", segment.ID())
+	}
 	physicalLoadTiming := PhysicalLoadTimingFromContext(ctx)
 	startedAt := time.Now()
 	prepareFinished := false
@@ -1024,26 +1027,9 @@ func (loader *segmentLoader) loadSealedSegment(ctx context.Context, loadInfo *qu
 				physicalLoadTiming.LocalSegmentLoad = time.Since(workerStartedAt)
 			}
 		}()
-		if plan != nil {
-			startedAt := time.Now()
-			err = plan.Execute(ctx)
-			if physicalLoadTiming != nil {
-				physicalLoadTiming.CSegmentLoad = time.Since(startedAt)
-			}
-			if err == nil {
-				startedAt = time.Now()
-				segment.syncFieldJSONStatsFromLoadInfo(ctx, loadInfo)
-				if physicalLoadTiming != nil {
-					physicalLoadTiming.SyncJSONStats = time.Since(startedAt)
-				}
-			}
-		} else {
-			err = segment.Load(ctx)
-		}
-		if err != nil {
+		if err := segment.load(ctx, loadInfo, plan.Execute); err != nil {
 			return struct{}{}, merr.Wrap(err, "At Load")
 		}
-
 		return struct{}{}, nil
 	}).Await()
 	if err != nil {
@@ -1085,7 +1071,7 @@ func (loader *segmentLoader) LoadSegment(ctx context.Context,
 ) (LoadResourceReservation, error) {
 	local, ok := seg.(*LocalSegment)
 	if !ok || local.Type() != SegmentTypeSealed {
-		return nil, loader.loadSegmentWithPlan(ctx, seg, loadInfo, nil)
+		return nil, loader.loadSegment(ctx, seg, loadInfo, nil)
 	}
 	if err := local.PinIfNotReleased(); err != nil {
 		return nil, err
@@ -1106,10 +1092,10 @@ func (loader *segmentLoader) LoadSegment(ctx context.Context,
 	if err != nil {
 		return nil, err
 	}
-	return reservation.admission, loader.loadSegmentWithPlan(ctx, seg, loadInfo, plan)
+	return reservation.admission, loader.loadSegment(ctx, seg, loadInfo, plan)
 }
 
-func (loader *segmentLoader) loadSegmentWithPlan(ctx context.Context, seg Segment, loadInfo *querypb.SegmentLoadInfo, plan *segcore.SegmentLoadPlan) (err error) {
+func (loader *segmentLoader) loadSegment(ctx context.Context, seg Segment, loadInfo *querypb.SegmentLoadInfo, plan *segcore.SegmentLoadPlan) (err error) {
 	segment, ok := seg.(*LocalSegment)
 	if !ok {
 		return merr.WrapErrParameterInvalid("LocalSegment", fmt.Sprintf("%T", seg))
@@ -1132,7 +1118,7 @@ func (loader *segmentLoader) loadSegmentWithPlan(ctx context.Context, seg Segmen
 			return err
 		}
 	} else {
-		if err := segment.Load(ctx); err != nil {
+		if err := segment.load(ctx, segment.LoadInfo(), segment.csegment.Load); err != nil {
 			return err
 		}
 	}

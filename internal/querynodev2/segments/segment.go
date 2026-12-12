@@ -1297,10 +1297,10 @@ func (s *LocalSegment) syncFieldJSONStatsFromLoadInfo(ctx context.Context, loadI
 	s.fieldJSONStatsMu.Unlock()
 }
 
-func (s *LocalSegment) Load(ctx context.Context) error {
+func (s *LocalSegment) load(ctx context.Context, info *querypb.SegmentLoadInfo, execute func(context.Context) error) error {
 	physicalLoadTiming := PhysicalLoadTimingFromContext(ctx)
 	startedAt := time.Now()
-	err := s.csegment.Load(ctx)
+	err := execute(ctx)
 	if physicalLoadTiming != nil {
 		physicalLoadTiming.CSegmentLoad = time.Since(startedAt)
 	}
@@ -1308,7 +1308,7 @@ func (s *LocalSegment) Load(ctx context.Context) error {
 		return err
 	}
 	startedAt = time.Now()
-	s.syncFieldJSONStatsFromLoadInfo(ctx, s.LoadInfo())
+	s.syncFieldJSONStatsFromLoadInfo(ctx, info)
 	if physicalLoadTiming != nil {
 		physicalLoadTiming.SyncJSONStats = time.Since(startedAt)
 	}

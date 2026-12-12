@@ -744,6 +744,13 @@ func (suite *SegmentLoaderSuite) TestLoadFail() {
 	suite.Error(err)
 }
 
+func TestLoadSealedSegmentRequiresPlan(t *testing.T) {
+	info := &querypb.SegmentLoadInfo{SegmentID: 20}
+	local := newReopenTestSegment(&schemapb.CollectionSchema{}, info)
+	err := (&segmentLoader{}).loadSealedSegment(t.Context(), info, local, nil)
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
+}
+
 func (suite *SegmentLoaderSuite) TestLoadSealedNilCandidateFailureCleanup() {
 	for _, stage := range []string{"data", "delta"} {
 		suite.Run(stage, func() {
@@ -751,7 +758,7 @@ func (suite *SegmentLoaderSuite) TestLoadSealedNilCandidateFailureCleanup() {
 			loader := suite.loader.(*segmentLoader)
 			loadErr := errors.New("injected load failure")
 			var captured *LocalSegment
-			loadData := mockey.Mock((*segmentLoader).loadSegmentWithPlan).To(
+			loadData := mockey.Mock((*segmentLoader).loadSegment).To(
 				func(_ *segmentLoader, _ context.Context, segment Segment, _ *querypb.SegmentLoadInfo, _ *segcore.SegmentLoadPlan) error {
 					captured = segment.(*LocalSegment)
 					suite.Nil(captured.pkCandidate)
@@ -1355,8 +1362,9 @@ func TestLoadGrowingStatsPreservesBloomFilterBehavior(t *testing.T) {
 				relatedDataSize: atomic.NewInt64(0), binlogSize: atomic.NewInt64(0),
 			}
 			defer segment.Refund()
-			loadData := mockey.Mock((*LocalSegment).Load).Return(nil).Build()
-			defer loadData.UnPatch()
+			native := mock_segcore.NewMockCSegment(t)
+			native.EXPECT().Load(ctx).Return(nil).Once()
+			segment.csegment = native
 			cm := &statsChunkManager{}
 			var reads []string
 			read := mockey.Mock((*statsChunkManager).MultiRead).To(
@@ -1574,7 +1582,7 @@ func (suite *SegmentLoaderSuite) TestLoadSealedExternalRealPKSkipsBloomFilter() 
 
 	loader := suite.loader.(*segmentLoader)
 	// Isolate candidate loading from segcore and delta-file I/O.
-	loadData := mockey.Mock((*segmentLoader).loadSegmentWithPlan).Return(nil).Build()
+	loadData := mockey.Mock((*segmentLoader).loadSegment).Return(nil).Build()
 	defer loadData.UnPatch()
 	preparePlan := mockey.Mock(segcore.PrepareSegmentLoadPlan).Return(&segcore.SegmentLoadPlan{HasIndexLoads: true}, nil).Build()
 	defer preparePlan.UnPatch()
@@ -1669,7 +1677,7 @@ func (suite *SegmentLoaderSuite) TestLoadVirtualPKCollisionWarnings() {
 				defer suite.manager.Segment.Remove(ctx, id, querypb.DataScope_All)
 			}
 			// Exercise Load with real segment creation while isolating data-file I/O.
-			loadData := mockey.Mock((*segmentLoader).loadSegmentWithPlan).Return(nil).Build()
+			loadData := mockey.Mock((*segmentLoader).loadSegment).Return(nil).Build()
 			defer loadData.UnPatch()
 			preparePlan := mockey.Mock(segcore.PrepareSegmentLoadPlan).Return(&segcore.SegmentLoadPlan{HasIndexLoads: true}, nil).Build()
 			defer preparePlan.UnPatch()

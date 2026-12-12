@@ -136,8 +136,6 @@ func (s *viewQueryGrowingSegment) LoadDeltaData(context.Context, *storage.DeltaD
 
 func (s *viewQueryGrowingSegment) LastDeltaTimestamp() uint64 { return 0 }
 
-func (s *viewQueryGrowingSegment) Load(context.Context) error { return nil }
-
 func (s *viewQueryGrowingSegment) Release(context.Context, ...releaseOption) {}
 
 func (s *viewQueryGrowingSegment) SetPKCandidate(pkoracle.Candidate) {}
