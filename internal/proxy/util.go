@@ -1404,6 +1404,17 @@ func GetCachedCollectionSchema(ctx context.Context, metaCache Cache, dbName stri
 	return nil, merr.WrapErrServiceNotReady(paramtable.GetRole(), paramtable.GetNodeID(), "initialization")
 }
 
+func GetCachedWriteCollectionSchema(ctx context.Context, metaCache Cache, dbName, colName string) (*schemapb.CollectionSchema, error) {
+	if metaCache == nil {
+		return nil, merr.WrapErrServiceNotReady(paramtable.GetRole(), paramtable.GetNodeID(), "initialization")
+	}
+	info, err := metaCache.GetCollectionInfo(ctx, dbName, colName, 0)
+	if err != nil {
+		return nil, err
+	}
+	return info.GetUserWriteSchema(ctx)
+}
+
 func CheckDatabase(ctx context.Context, metaCache Cache, dbName string) bool {
 	if metaCache != nil {
 		return metaCache.HasDatabase(ctx, dbName)

@@ -36,7 +36,9 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"github.com/tidwall/gjson"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -49,6 +51,7 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy"
 	"github.com/milvus-io/milvus/internal/proxy/accesslog"
 	"github.com/milvus-io/milvus/internal/proxy/dml"
+	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/proxy/privilege"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
@@ -8715,4 +8718,123 @@ func TestConditionalUpsertAllSkippedResponse(t *testing.T) {
 	assert.EqualValues(t, 0, data["upsertCount"])
 	assert.Equal(t, []interface{}{}, data["upsertIds"])
 	assert.Equal(t, []interface{}{}, data["succIndex"])
+}
+
+func TestRESTMutationsUseUserWriteSchema(t *testing.T) {
+	paramtable.Init()
+	key := paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key
+	require.NoError(t, paramtable.Get().Save(key, "false"))
+	t.Cleanup(func() { _ = paramtable.Get().Reset(key) })
+
+	pk := &schemapb.FieldSchema{FieldID: 100, Name: "id", IsPrimaryKey: true, DataType: schemapb.DataType_Int64}
+	published, err := metacache.NewSchemaInfo(&schemapb.CollectionSchema{Version: 1, Fields: []*schemapb.FieldSchema{
+		pk, {FieldID: 101, Name: "emb_start", Nullable: true, DataType: schemapb.DataType_Int64},
+	}})
+	require.NoError(t, err)
+	write, err := metacache.NewSchemaInfo(&schemapb.CollectionSchema{Version: 2, Fields: []*schemapb.FieldSchema{
+		{FieldID: 0, Name: "RowID", DataType: schemapb.DataType_Int64}, {FieldID: 1, Name: "Timestamp", DataType: schemapb.DataType_Int64}, pk,
+	}})
+	require.NoError(t, err)
+
+	var infoErr, writeErr error
+	defer mockey.Mock((*metacache.MetaCache).GetCollectionInfo).To(func(*metacache.MetaCache, context.Context, string, string, int64) (*metacache.CollectionInfo, error) {
+		return &metacache.CollectionInfo{Schema: published}, infoErr
+	}).Build().UnPatch()
+	defer mockey.Mock((*metacache.CollectionInfo).GetWriteSchema).To(func(*metacache.CollectionInfo, context.Context) (*metacache.SchemaInfo, error) {
+		return write, writeErr
+	}).Build().UnPatch()
+	defer mockey.Mock((*metacache.MetaCache).GetCollectionSchema).Return(published, nil).Build().UnPatch()
+
+	var expectedFields []string
+	mutations := 0
+	checkFields := func(fields []*schemapb.FieldData) (*milvuspb.MutationResult, error) {
+		mutations++
+		var names []string
+		for _, field := range fields {
+			names = append(names, field.GetFieldName())
+		}
+		assert.ElementsMatch(t, expectedFields, names)
+		return &milvuspb.MutationResult{Status: merr.Success(), IDs: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1}}}}}, nil
+	}
+	defer mockey.Mock((*mockProxyComponent).Insert).To(func(_ *mockProxyComponent, _ context.Context, req *milvuspb.InsertRequest) (*milvuspb.MutationResult, error) {
+		return checkFields(req.GetFieldsData())
+	}).Build().UnPatch()
+	defer mockey.Mock((*mockProxyComponent).Upsert).To(func(_ *mockProxyComponent, _ context.Context, req *milvuspb.UpsertRequest) (*milvuspb.MutationResult, error) {
+		return checkFields(req.GetFieldsData())
+	}).Build().UnPatch()
+
+	engine := initHTTPServerV2(proxyComponentWithMetaCache{ProxyComponent: &mockProxyComponent{}, metaCache: &metacache.MetaCache{}}, false)
+	const body = `{"collectionName":"book","data":[{"id":1}]}`
+	send := func(action, payload string, wantErr error) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, versionalV2(EntityCategory, action), strings.NewReader(payload)))
+		require.Equal(t, http.StatusOK, rec.Code)
+		var response ReturnErrMsg
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &response))
+		require.Equal(t, merr.Code(wantErr), response.Code, response.Message)
+	}
+	expectedFields = []string{"id"}
+	send(InsertAction, body, nil)
+	send(UpsertAction, body, nil)
+	require.Equal(t, 2, mutations)
+	writeErr = merr.ErrServiceNotReady
+	expectedFields = []string{"id", "emb_start"}
+	send(InsertAction, body, nil)
+	describes := 0
+	defer mockey.Mock((*mockProxyComponent).DescribeCollection).To(func(_ *mockProxyComponent, _ context.Context, req *milvuspb.DescribeCollectionRequest) (*milvuspb.DescribeCollectionResponse, error) {
+		describes++
+		assert.Equal(t, "book", req.GetCollectionName())
+		return &milvuspb.DescribeCollectionResponse{Status: merr.Status(infoErr)}, nil
+	}).Build().UnPatch()
+	writeErr = merr.ErrServiceUnavailable
+	send(UpsertAction, body, writeErr)
+	require.Zero(t, describes)
+	infoErr = merr.ErrCollectionNotFound
+	send(InsertAction, body, infoErr)
+	infoErr = merr.ErrDatabaseNotFound
+	send(UpsertAction, body, infoErr)
+	require.Equal(t, 2, describes)
+	// Request directives are checked before consulting the unavailable collection.
+	send(UpsertAction, `{"collectionName":"book","data":[{"id":1}],"writeCondition":{"op":"unknown"}}`, merr.ErrParameterInvalid)
+	send(UpsertAction, `{"collectionName":"book","data":[{"id":1}],"fieldOps":[{"fieldName":"id","op":"unknown"}]}`, merr.ErrParameterInvalid)
+	require.Equal(t, 3, mutations)
+}
+
+func TestRESTWriteSchemaAuthorizesMissingResource(t *testing.T) {
+	paramtable.Init()
+	key := proxy.Params.CommonCfg.AuthorizationEnabled.Key
+	require.NoError(t, paramtable.Get().Save(key, "true"))
+	t.Cleanup(func() { _ = paramtable.Get().Reset(key) })
+
+	cache := &metacache.MetaCache{}
+	missing := error(merr.ErrCollectionNotFound)
+	defer mockey.Mock((*metacache.MetaCache).GetCollectionInfo).To(func(*metacache.MetaCache, context.Context, string, string, int64) (*metacache.CollectionInfo, error) {
+		return nil, missing
+	}).Build().UnPatch()
+	denied := status.Error(codes.PermissionDenied, "DescribeCollection permission denied")
+	authChecks := 0
+	defer mockey.Mock(proxy.PrivilegeInterceptorWithMetaCache).Return(proxy.PrivilegeFunc(func(ctx context.Context, req any) (context.Context, error) {
+		authChecks++
+		describe, ok := req.(*milvuspb.DescribeCollectionRequest)
+		if assert.True(t, ok) {
+			assert.Equal(t, "book", describe.GetCollectionName())
+		}
+		return ctx, denied
+	})).Build().UnPatch()
+
+	engine := newRESTV2ServerForRBACTest(t, proxyComponentWithMetaCache{ProxyComponent: &mockProxyComponent{}, metaCache: cache})
+	for _, action := range []string{InsertAction, UpsertAction} {
+		req := httptest.NewRequest(http.MethodPost, versionalV2(EntityCategory, action), strings.NewReader(`{"collectionName":"book","data":[{"id":1}]}`))
+		req.SetBasicAuth("alice", "test")
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusForbidden, rec.Code)
+		var response ReturnErrMsg
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &response))
+		require.Equal(t, denied.Error(), response.Message)
+		require.Equal(t, merr.Code(denied), response.Code)
+		missing = merr.ErrDatabaseNotFound
+	}
+	require.Equal(t, 2, authChecks)
 }
