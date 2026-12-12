@@ -70,9 +70,12 @@ func (c *Core) broadcastDropCollectionV1(ctx context.Context, req *milvuspb.Drop
 func (c *DDLCallback) dropCollectionV1AckCallback(ctx context.Context, result message.BroadcastResultDropCollectionMessageV1) error {
 	msg := result.Message
 	header := msg.Header()
+	collectionID := header.CollectionId
+	if err := c.checkCollectionNotRestoring(ctx, collectionID); err != nil {
+		return err
+	}
 	body := msg.MustBody()
 	for vchannel, result := range result.Results {
-		collectionID := msg.Header().CollectionId
 		if funcutil.IsControlChannel(vchannel) {
 			// when the control channel is acknowledged, we should do the following steps:
 

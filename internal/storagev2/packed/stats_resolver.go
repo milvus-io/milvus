@@ -496,3 +496,14 @@ func filterBM25Stats(fieldBinlogs []*datapb.FieldBinlog) map[int64][]string {
 }
 
 var manifestStats = stage.New("storage", "manifest", "extract_stats_total")
+
+// ReadManifestStatsPlaceholders reconstructs the catalog text and JSON inventory
+// for an exact snapshot revision, including fields absent in newer revisions.
+func ReadManifestStatsPlaceholders(ctx context.Context, path string, cfg *indexpb.StorageConfig) (map[int64]*datapb.TextIndexStats, map[int64]*datapb.JsonKeyStats, error) {
+	stats, err := getManifestStats(ctx, path, cfg, ManifestReadOther)
+	if err != nil {
+		return nil, nil, err
+	}
+	text, json := resolveManifestStatsPlaceholders(path, stats)
+	return text, json, nil
+}

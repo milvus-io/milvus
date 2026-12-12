@@ -18,18 +18,30 @@ package gc
 
 import (
 	"context"
+	"os"
+	"path"
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
 	"github.com/milvus-io/milvus/internal/dataview"
+	kvcatalog "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
+	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
+	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -207,8 +219,8 @@ func TestExtractLOBRelativePath_EdgeCases(t *testing.T) {
 	}{
 		{
 			name:     "multiple lobs/ in path",
-			fullPath: "/data/lobs/first/lobs/second/file.vx",
-			expected: "lobs/first/lobs/second/file.vx",
+			fullPath: "/data/lobs/insert_log/1/2/lobs/101/_data/file.vx",
+			expected: "lobs/101/_data/file.vx",
 		},
 		{
 			name:     "empty full path",
@@ -300,116 +312,161 @@ func TestLOBGCStorageConfigUsesPrimaryStorageRoot(t *testing.T) {
 	assert.Equal(t, "files", config.GetRootPath())
 }
 
-func TestCollectLOBFilesFromSegment(t *testing.T) {
-	t.Run("skip segment without manifest", func(t *testing.T) {
-		gc := &GarbageCollector{}
-		lobCtx := newLOBGCContext(gc)
-
-		usedFiles := typeutil.NewSet[string]()
-		segment := &meta.SegmentInfo{
-			SegmentInfo: &datapb.SegmentInfo{
-				ID:           1,
-				ManifestPath: "", // no manifest
-			},
-		}
-
-		lobCtx.collectLOBFilesFromSegment(context.Background(), nil, segment, usedFiles)
-		assert.Equal(t, 0, len(usedFiles))
-	})
+func TestCollectLOBFilesFromManifest(t *testing.T) {
+	lob := newLOBGCContext(&GarbageCollector{})
+	lob.cache.cache["manifest"] = &lobManifestCacheEntry{
+		cachedAt: time.Now(),
+		lobFiles: []packed.LobFileInfo{
+			{Path: "lobs/100/_data/file1.vx"},
+			{Path: "/root/insert_log/1/2/lobs/100/_data/file2.vx"},
+			{},
+		},
+	}
+	files := typeutil.NewSet[string]()
+	require.NoError(t, lob.collectLOBFilesFromManifest(t.Context(), nil, "", files))
+	require.Empty(t, files)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, lob.collectLOBFilesFromManifest(ctx, nil, "manifest", files), context.Canceled)
+	require.Empty(t, files)
+	require.NoError(t, lob.collectLOBFilesFromManifest(t.Context(), nil, "manifest", files))
+	require.ElementsMatch(t, []string{"lobs/100/_data/file1.vx", "lobs/100/_data/file2.vx"}, files.Collect())
 }
 
-func TestCollectUsedLOBFilesSnapshotProtection(t *testing.T) {
-	// This test verifies that collectUsedLOBFiles includes LOB files from
-	// dropped segments that are protected by snapshots.
-	// Since collectUsedLOBFiles depends on meta.SelectSegments and snapshotMeta
-	// which require full setup, we test the logic flow conceptually:
-	// 1. Active segments' LOB files are always collected
-	// 2. Dropped segments with snapshot references have their LOB files collected
-	// 3. Dropped segments without snapshot references are skipped
+func TestLOBGCSnapshotManifestRevision(t *testing.T) {
+	ctx := t.Context()
+	root := path.Join(t.TempDir(), "lobs")
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(root))
+	config := &indexpb.StorageConfig{StorageType: "local", RootPath: root}
+	base := path.Join(root, "insert_log/1/2/3")
+	lobDir := path.Join(root, "insert_log/1/2/lobs/101/_data")
+	segmentFile := path.Join(base, "_data", "segment.vx")
+	require.NoError(t, cm.Write(ctx, segmentFile, []byte("segment")))
+	writeLOB := func(name string) packed.LobFileInfo {
+		file := path.Join(lobDir, name)
+		require.NoError(t, cm.Write(ctx, file, []byte(name)))
+		return packed.LobFileInfo{Path: file, FieldID: 101, TotalRows: 1, ValidRows: 1, FileSizeBytes: int64(len(name))}
+	}
+	oldFile := writeLOB("old.vx")
+	oldManifest, err := packed.AddLobFilesToTransaction(packed.MarshalManifestPath(base, packed.ManifestEarliest), config, []packed.LobFileInfo{oldFile})
+	require.NoError(t, err)
+	newFile := writeLOB("new.vx")
+	newManifest, err := packed.AddLobFilesToTransaction(oldManifest, config, []packed.LobFileInfo{newFile})
+	require.NoError(t, err)
+	require.NotEqual(t, oldManifest, newManifest)
+	old := time.Now().Add(-2 * time.Hour)
+	for _, file := range []string{oldFile.Path, newFile.Path} {
+		require.NoError(t, os.Chtimes(file, old, old))
+	}
+	recent := writeLOB("recent.vx")
 
-	t.Run("collectLOBFilesFromSegment adds files to set", func(t *testing.T) {
-		gc := &GarbageCollector{Meta: &meta.Meta{}}
-		lobCtx := newLOBGCContext(gc)
-
-		// manually populate cache to avoid FFI call
-		lobCtx.cache.mu.Lock()
-		lobCtx.cache.cache["manifest-path-1"] = &lobManifestCacheEntry{
-			lobFiles: []packed.LobFileInfo{
-				{Path: "lobs/100/_data/file1.vx", FieldID: 100, TotalRows: 500, ValidRows: 400},
-				{Path: "lobs/100/_data/file2.vx", FieldID: 100, TotalRows: 300, ValidRows: 300},
-			},
-			cachedAt: time.Now(),
-		}
-		lobCtx.cache.mu.Unlock()
-
-		usedFiles := typeutil.NewSet[string]()
-		segment := &meta.SegmentInfo{
-			SegmentInfo: &datapb.SegmentInfo{
-				ID:           1,
-				ManifestPath: "manifest-path-1",
-			},
-		}
-
-		lobCtx.collectLOBFilesFromSegment(context.Background(), nil, segment, usedFiles)
-		assert.Equal(t, 2, len(usedFiles))
-		assert.True(t, usedFiles.Contain("lobs/100/_data/file1.vx"))
-		assert.True(t, usedFiles.Contain("lobs/100/_data/file2.vx"))
+	// Recover a named snapshot from its catalog record and immutable objects.
+	info := &datapb.SnapshotInfo{Id: 8, CollectionId: 1, Name: "before", State: datapb.SnapshotState_SnapshotStateCommitted}
+	info.S3Location, err = snapshotstorage.NewSnapshotWriter(cm).Save(ctx, &snapshotstorage.SnapshotData{
+		SnapshotInfo: info, Collection: &datapb.CollectionDescription{}, SegmentIDs: []int64{3, 4},
+		Segments: []*datapb.SegmentDescription{
+			{SegmentId: 3, PartitionId: 2, StorageVersion: storage.StorageV3, ManifestPath: oldManifest},
+			{SegmentId: 4, PartitionId: 2, StorageVersion: storage.StorageV2},
+		},
 	})
+	require.NoError(t, err)
+	defer mockey.Mock((*kvcatalog.Catalog).ListSnapshots).Return([]*datapb.SnapshotInfo{info}, nil).Build().UnPatch()
+	sm, err := snapshot.NewSnapshotMeta(ctx, &kvcatalog.Catalog{}, cm)
+	require.NoError(t, err)
+	t.Cleanup(sm.Close)
+	pool := conc.NewPool[struct{}](1)
+	t.Cleanup(pool.Release)
+	gc := &GarbageCollector{Meta: gcLiveCollectionMeta(), Option: GcOption{Cli: cm, SnapshotMeta: sm, RemoveObjectPool: pool}}
+	storageType := Params.CommonCfg.StorageType.SwapTempValue("local")
+	defer Params.CommonCfg.StorageType.SwapTempValue(storageType)
+	storageRoot := Params.LocalStorageCfg.Path.SwapTempValue(root)
+	defer Params.LocalStorageCfg.Path.SwapTempValue(storageRoot)
+	safetyWindow := Params.DataCoordCfg.GCLOBSafetyWindow.SwapTempValue("3600")
+	defer Params.DataCoordCfg.GCLOBSafetyWindow.SwapTempValue(safetyWindow)
 
-	t.Run("empty path in LOB file is skipped", func(t *testing.T) {
-		gc := &GarbageCollector{Meta: &meta.Meta{}}
-		lobCtx := newLOBGCContext(gc)
+	// An unreadable historical revision defers deletion until a later sweep.
+	readFailure := mockey.Mock(packed.GetManifestLobFilesAsync).Return(nil, context.DeadlineExceeded).Build()
+	defer readFailure.UnPatch()
+	gc.recycleUnusedLOBFiles(ctx)
+	require.FileExists(t, oldFile.Path)
+	require.FileExists(t, newFile.Path)
+	readFailure.UnPatch()
+	gc.recycleUnusedLOBFiles(ctx)
+	require.FileExists(t, oldFile.Path)
+	require.NoFileExists(t, newFile.Path, "post-snapshot revision is also unreferenced by live segments")
 
-		lobCtx.cache.mu.Lock()
-		lobCtx.cache.cache["manifest-path-2"] = &lobManifestCacheEntry{
-			lobFiles: []packed.LobFileInfo{
-				{Path: "lobs/100/_data/file1.vx", FieldID: 100},
-				{Path: "", FieldID: 200}, // empty path, should be skipped
-			},
-			cachedAt: time.Now(),
+	defer mockey.Mock((*kvcatalog.Catalog).SaveSnapshot).Return(nil).Build().UnPatch()
+	defer mockey.Mock((*kvcatalog.Catalog).DropSnapshot).Return(nil).Build().UnPatch()
+	require.NoError(t, sm.DropSnapshot(ctx, 1, "before"))
+	gc.recycleUnusedLOBFiles(ctx)
+	require.NoFileExists(t, oldFile.Path)
+	require.FileExists(t, recent.Path, "the safety window still protects recently written files")
+	require.FileExists(t, segmentFile, "a storage root named lobs must not make segment data eligible for LOB GC")
+}
+
+func TestLOBGCLiveAndDroppedManifestScan(t *testing.T) {
+	sm := snapshot.CreateTestSnapshotMeta(t)
+	t.Cleanup(sm.Close)
+	lob := newLOBGCContext(&GarbageCollector{Meta: gcLiveCollectionMeta(), Option: GcOption{SnapshotMeta: sm}})
+	for _, seg := range []*datapb.SegmentInfo{
+		{ID: 2, CollectionID: 1, State: commonpb.SegmentState_Flushed, ManifestPath: "live"},
+		{ID: 3, CollectionID: 1, State: commonpb.SegmentState_Dropped, ManifestPath: "retained"},
+		{ID: 4, CollectionID: 1, State: commonpb.SegmentState_Dropped, ManifestPath: "unreferenced"},
+		{ID: 5, CollectionID: 1, State: commonpb.SegmentState_Dropped},
+	} {
+		lob.gc.Meta.Segments.SetSegment(seg.ID, &meta.SegmentInfo{SegmentInfo: seg})
+		lob.cache.cache[seg.ManifestPath] = &lobManifestCacheEntry{cachedAt: time.Now(), lobFiles: []packed.LobFileInfo{{Path: seg.ManifestPath}}}
+	}
+	sm.RegisterSnapshotProtection(&datapb.SnapshotInfo{Id: 8, CollectionId: 1}, []int64{3}, nil)
+	used, err := lob.collectUsedLOBFiles(t.Context())
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{"live", "retained"}, used.Collect())
+	lob.cache.Invalidate("retained")
+	_, err = lob.collectUsedLOBFiles(t.Context())
+	require.Error(t, err)
+	lob.cache.Invalidate("live")
+	_, err = lob.collectUsedLOBFiles(t.Context())
+	require.Error(t, err)
+}
+
+func TestLOBGCSnapshotHandoff(t *testing.T) {
+	ctx := t.Context()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	pool := conc.NewPool[struct{}](1)
+	t.Cleanup(pool.Release)
+	sm := snapshot.CreateTestSnapshotMeta(t)
+	t.Cleanup(sm.Close)
+	lob := newLOBGCContext(&GarbageCollector{Meta: gcLiveCollectionMeta(), Option: GcOption{Cli: cm, SnapshotMeta: sm, RemoveObjectPool: pool}})
+	file := path.Join(cm.RootPath(), "insert_log/1/2/lobs/101/_data/a.vx")
+	candidates := []*storage.ChunkObjectInfo{{FilePath: file}}
+	require.NoError(t, cm.Write(ctx, file, []byte("data")))
+	capturing := true
+	released := 0
+	patchGCResourceKeys(t, func(_ context.Context, keys ...message.ResourceKey) (broadcaster.Guard, error) {
+		assert.Equal(t, []message.ResourceKey{message.NewSharedDBNameResourceKey("db"), message.NewExclusiveCollectionNameResourceKey("db", "coll")}, keys)
+		if capturing {
+			return nil, context.DeadlineExceeded
 		}
-		lobCtx.cache.mu.Unlock()
-
-		usedFiles := typeutil.NewSet[string]()
-		segment := &meta.SegmentInfo{
-			SegmentInfo: &datapb.SegmentInfo{
-				ID:           2,
-				ManifestPath: "manifest-path-2",
-			},
-		}
-
-		lobCtx.collectLOBFilesFromSegment(context.Background(), nil, segment, usedFiles)
-		assert.Equal(t, 1, len(usedFiles))
-		assert.True(t, usedFiles.Contain("lobs/100/_data/file1.vx"))
+		snapshot.InsertTestSnapshot(sm, &datapb.SnapshotInfo{Id: 9, CollectionId: 1, Name: "at-handoff"}, nil, nil)
+		return testResourceGuard(func() { released++ }), nil
 	})
+	lob.removeOrphanLOBFiles(ctx, candidates)
+	require.FileExists(t, file)
+	capturing = false
+	lob.removeOrphanLOBFiles(ctx, candidates)
+	require.FileExists(t, file, "snapshot published after scan")
+	require.Equal(t, 1, released)
 
-	t.Run("canceled context stops collection", func(t *testing.T) {
-		gc := &GarbageCollector{Meta: &meta.Meta{}}
-		lobCtx := newLOBGCContext(gc)
-
-		lobCtx.cache.mu.Lock()
-		lobCtx.cache.cache["manifest-path-3"] = &lobManifestCacheEntry{
-			lobFiles: []packed.LobFileInfo{
-				{Path: "lobs/100/_data/file1.vx", FieldID: 100},
-			},
-			cachedAt: time.Now(),
-		}
-		lobCtx.cache.mu.Unlock()
-
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel() // cancel immediately
-
-		usedFiles := typeutil.NewSet[string]()
-		segment := &meta.SegmentInfo{
-			SegmentInfo: &datapb.SegmentInfo{
-				ID:           3,
-				ManifestPath: "manifest-path-3",
-			},
-		}
-
-		lobCtx.collectLOBFilesFromSegment(ctx, nil, segment, usedFiles)
-		assert.Equal(t, 0, len(usedFiles)) // should not collect anything
-	})
+	// Its snapshot object is unreadable on the next sweep. Other collections
+	// must still reclaim their own unreferenced files.
+	other := path.Join(cm.RootPath(), "insert_log/2/3/lobs/101/_data/b.vx")
+	require.NoError(t, cm.Write(ctx, other, []byte("orphan")))
+	unknown := path.Join(cm.RootPath(), "insert_log/unknown/3/lobs/101/_data/c.vx")
+	require.NoError(t, cm.Write(ctx, unknown, []byte("unknown")))
+	lob.removeOrphanLOBFiles(ctx, append(candidates, &storage.ChunkObjectInfo{FilePath: other}, &storage.ChunkObjectInfo{FilePath: unknown}))
+	require.FileExists(t, file)
+	require.FileExists(t, unknown)
+	require.NoFileExists(t, other)
 }
 
 func TestCollectUsedLOBFilesRetainedViews(t *testing.T) {

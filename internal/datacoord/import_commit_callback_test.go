@@ -18,6 +18,7 @@ package datacoord
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/bytedance/mockey"
@@ -28,13 +29,18 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/bulkimport"
+	"github.com/milvus-io/milvus/internal/datacoord/ddl"
+	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/metacache"
 	datacoordkv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/views/coord/balancer/api"
+	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -43,6 +49,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 )
 
@@ -115,7 +122,7 @@ func TestImportCommitCallbackPublishesPerChannelVisibility(t *testing.T) {
 	job := restored.GetJob(ctx, 1)
 	require.Equal(t, internalpb.ImportJobState_Completed, job.GetState())
 	require.NotEmpty(t, job.GetCompleteTime())
-	require.Empty(t, job.GetCommittedVchannels())
+	require.ElementsMatch(t, []string{"v1", "v2"}, job.GetCommittedVchannels())
 	patch := mockey.Mock((*meta.Meta).UpdateSegmentsInfo).Return(context.DeadlineExceeded).Build()
 	defer patch.UnPatch()
 	server.importMeta = restored
@@ -604,11 +611,23 @@ func TestImportCommitCallbackRejectsTimestampBeforeRows(t *testing.T) {
 	err := server.ddl.CommitImportV2AckCallback(context.Background(), result)
 	require.ErrorIs(t, err, merr.ErrImportSysFailed)
 	require.Zero(t, checks, "the demand check starts only after the import publishes")
-	require.Equal(t, internalpb.ImportJobState_Committing, server.importMeta.GetJob(context.Background(), 1).GetState())
-	for _, id := range []int64{10, 11, 20} {
-		segment := server.meta.GetSegment(context.Background(), id)
+	job := server.importMeta.GetJob(t.Context(), 1)
+	require.Equal(t, internalpb.ImportJobState_Committing, job.GetState())
+	require.NotContains(t, job.GetCommittedVchannels(), "v1")
+	for _, id := range []int64{10, 11} {
+		segment := server.meta.GetSegment(t.Context(), id)
 		require.True(t, segment.GetIsImporting())
 		require.Zero(t, segment.GetCommitTimestamp())
+	}
+	// AckAll reconciles independently committed shards in map order. The valid
+	// shard may already be durable when the invalid shard rejects its cut.
+	valid := server.meta.GetSegment(t.Context(), 20)
+	if slices.Contains(job.GetCommittedVchannels(), "v2") {
+		require.False(t, valid.GetIsImporting())
+		require.Equal(t, result.Results["v2"].TimeTick, valid.GetCommitTimestamp())
+	} else {
+		require.True(t, valid.GetIsImporting())
+		require.Zero(t, valid.GetCommitTimestamp())
 	}
 }
 
@@ -826,7 +845,10 @@ func TestImportCommitTransformFenceSurvivesRecovery(t *testing.T) {
 	recovered, err := bulkimport.NewImportMeta(ctx, catalog, nil, nil)
 	require.NoError(t, err)
 	require.Equal(t, map[string]uint64{"v1": 200}, recovered.GetJob(ctx, 1).(*bulkimport.Job).GetTransformCommitTimeticks())
-	require.Equal(t, internalpb.ImportJobState_Uncommitted, recovered.GetJob(ctx, 1).GetState(), "registration alone must not publish imported rows")
+	require.Equal(t, internalpb.ImportJobState_Committing, recovered.GetJob(ctx, 1).GetState())
+	require.Equal(t, []string{"v1"}, recovered.GetJob(ctx, 1).GetCommittedVchannels())
+	require.False(t, server.meta.GetSegment(ctx, 10).GetIsImporting())
+	require.True(t, server.meta.GetSegment(ctx, 20).GetIsImporting(), "another shard must remain uncommitted")
 }
 
 func TestImportPendingJobCapsFlushCertificate(t *testing.T) {
@@ -851,4 +873,155 @@ func TestImportPendingJobCapsFlushCertificate(t *testing.T) {
 		job.(*bulkimport.Job).TransformCommitTimeticks = map[string]uint64{"v1": 200, "v2": 300}
 	}))
 	check(map[string]uint64{"v1": 200, "v2": 300})
+}
+
+func TestImportShardAckMakesSnapshotCutIndependentOfAllAck(t *testing.T) {
+	server, _, all := newImportCommitCallbackTest(t)
+	server.meta.ChunkManager = storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	server.indexMeta = &index.IndexMeta{}
+	h := &ServerHandler{s: server}
+	cut := &msgpb.MsgPosition{ChannelName: "v1", Timestamp: 250}
+	before, err := h.GenSnapshotShard(t.Context(), 100, cut)
+	require.NoError(t, err)
+	require.Empty(t, before.Segments)
+	raw := message.NewCommitImportMessageBuilderV2().WithVChannel("v1").WithHeader(&message.CommitImportMessageHeader{CollectionId: 100, JobId: 1, CommitByCoordinator: true}).WithBody(&message.CommitImportMessageBody{}).MustBuildMutable().WithTimeTick(200).IntoImmutableMessage(walimplstest.NewTestMessageID(1))
+	require.NoError(t, server.ddl.CommitImportV2AckOnceCallback(t.Context(), message.AckResultCommitImportMessageV2{Message: message.MustAsImmutableCommitImportMessageV2(raw)}))
+	require.Equal(t, internalpb.ImportJobState_Committing, server.importMeta.GetJob(t.Context(), 1).GetState())
+	after, err := h.GenSnapshotShard(t.Context(), 100, cut)
+	require.NoError(t, err)
+	var ids []int64
+	for _, segment := range after.Segments {
+		ids = append(ids, segment.GetSegmentId())
+		require.EqualValues(t, 200, segment.GetCommitTimestamp())
+	}
+	require.ElementsMatch(t, []int64{10, 11}, ids)
+	require.Nil(t, after.Collection.GetSchema(), "shard capture must not read the mutable collection recipe")
+	require.Empty(t, before.Segments, "an earlier frozen cut must not gain later imported data")
+	require.True(t, server.meta.GetSegment(t.Context(), 20).GetIsImporting())
+	require.NoError(t, server.ddl.CommitImportV2AckCallback(t.Context(), all))
+	require.Equal(t, internalpb.ImportJobState_Completed, server.importMeta.GetJob(t.Context(), 1).GetState())
+}
+
+func TestImportShardAckRetriesPublicationAfterMarker(t *testing.T) {
+	server, _, _ := newImportCommitCallbackTest(t)
+	raw := message.NewCommitImportMessageBuilderV2().WithVChannel("v1").WithHeader(&message.CommitImportMessageHeader{CollectionId: 100, JobId: 1, CommitByCoordinator: true}).WithBody(&message.CommitImportMessageBody{}).MustBuildMutable().WithTimeTick(200).IntoImmutableMessage(walimplstest.NewTestMessageID(1))
+	result := message.AckResultCommitImportMessageV2{Message: message.MustAsImmutableCommitImportMessageV2(raw)}
+	original := server.ddl.RefreshImportDataView
+	server.ddl.RefreshImportDataView = func(context.Context, int64) (dataview.DataViewRef, error) { return nil, merr.ErrServiceUnavailable }
+	require.ErrorIs(t, server.ddl.CommitImportV2AckOnceCallback(t.Context(), result), merr.ErrServiceUnavailable)
+	require.Equal(t, []string{"v1"}, server.importMeta.GetJob(t.Context(), 1).GetCommittedVchannels())
+	require.Equal(t, internalpb.ImportJobState_Committing, server.importMeta.GetJob(t.Context(), 1).GetState())
+	server.ddl.RefreshImportDataView = original
+	require.NoError(t, server.ddl.CommitImportV2AckOnceCallback(t.Context(), result))
+}
+
+func importShardAck(jobID int64, tick uint64) message.AckResultCommitImportMessageV2 {
+	raw := message.NewCommitImportMessageBuilderV2().
+		WithVChannel("v1").
+		WithHeader(&message.CommitImportMessageHeader{CollectionId: 100, JobId: jobID, CommitByCoordinator: true}).
+		WithBody(&message.CommitImportMessageBody{}).
+		MustBuildMutable().WithTimeTick(tick).IntoImmutableMessage(walimplstest.NewTestMessageID(int64(tick)))
+	return message.AckResultCommitImportMessageV2{Message: message.MustAsImmutableCommitImportMessageV2(raw)}
+}
+
+func TestImportShardAckWaitsForLocalPreparation(t *testing.T) {
+	server, _, _ := newImportCommitCallbackTest(t)
+	ctx := t.Context()
+	result := importShardAck(1, 200)
+	require.NoError(t, server.importMeta.UpdateJob(ctx, 1, bulkimport.UpdateJobState(internalpb.ImportJobState_Importing)))
+	require.ErrorIs(t, server.ddl.CommitImportV2AckOnceCallback(ctx, result), merr.ErrServiceNotReady)
+	require.True(t, server.meta.GetSegment(ctx, 10).GetIsImporting())
+	require.Empty(t, server.importMeta.GetJob(ctx, 1).GetCommittedVchannels())
+
+	require.NoError(t, server.importMeta.UpdateJob(ctx, 1, bulkimport.UpdateJobState(internalpb.ImportJobState_Uncommitted)))
+	require.NoError(t, server.ddl.CommitImportV2AckOnceCallback(ctx, result))
+	require.False(t, server.meta.GetSegment(ctx, 10).GetIsImporting())
+}
+
+func TestImportShardAckSkipsFailedJob(t *testing.T) {
+	server, _, _ := newImportCommitCallbackTest(t)
+	ctx := t.Context()
+	require.NoError(t, server.importMeta.AddJob(ctx, &bulkimport.Job{ImportJob: &datapb.ImportJob{
+		JobID: 2, CollectionID: 100, Vchannels: []string{"v1"}, State: internalpb.ImportJobState_Failed, CommitByCoordinator: true,
+	}, Tr: timerecord.NewTimeRecorder("failed import")}))
+
+	refresh := server.ddl.RefreshImportDataView
+	server.ddl.RefreshImportDataView = func(context.Context, int64) (dataview.DataViewRef, error) {
+		t.Fatal("failed job must not publish a DataView")
+		return nil, nil
+	}
+	result := importShardAck(2, 190)
+	for range 2 {
+		require.NoError(t, server.ddl.CommitImportV2AckOnceCallback(ctx, result))
+	}
+	require.Empty(t, server.importMeta.GetJob(ctx, 2).GetCommittedVchannels())
+	require.ErrorIs(t, server.importMeta.HandleCommitVchannel(ctx, 2, "v1", func() error {
+		t.Fatal("failed job must not publish")
+		return nil
+	}), merr.ErrDataIntegrity)
+
+	server.ddl.RefreshImportDataView = refresh
+	require.NoError(t, server.ddl.CommitImportV2AckOnceCallback(ctx, importShardAck(1, 200)))
+	require.False(t, server.meta.GetSegment(ctx, 10).GetIsImporting())
+	require.Equal(t, []string{"v1"}, server.importMeta.GetJob(ctx, 1).GetCommittedVchannels())
+}
+
+func TestRestoreReplayImportAndCommit(t *testing.T) {
+	ctx := t.Context()
+	s, catalog, commit := newImportCommitCallbackTest(t)
+	// Keep the fixture's prepared task outputs, but exercise the original
+	// WAL job creation and its handoff to CommitImport on a secondary.
+	require.NoError(t, s.importMeta.RemoveJob(ctx, 1))
+	defer mockey.Mock(ddl.GetReplicationRole).Return(replicateutil.RoleSecondary, true, nil).Build().UnPatch()
+	type replayAllocator struct{ allocator.Allocator }
+	s.allocator = &replayAllocator{}
+	s.handler = &ServerHandler{s: s}
+	alloc := mockey.Mock((*replayAllocator).AllocN).Return(int64(50), int64(52), nil).Build()
+	defer alloc.UnPatch()
+	list := mockey.Mock(bulkimport.ListBinlogImportRequestFiles).Return([]*internalpb.ImportFile{{Paths: []string{"source/insert_log"}}}, nil).Build()
+	defer list.UnPatch()
+	s.meta.AddCollection(&meta.CollectionInfo{ID: 100, State: etcdpb.CollectionState_CollectionRestoring, VChannelNames: []string{"v1", "v2"}})
+	raw := message.NewImportMessageBuilderV1().WithHeader(&message.ImportMessageHeader{CommitByCoordinator: true}).
+		WithBody(&message.ImportMsg{
+			JobID: 1, CollectionID: 100, CollectionName: "target", PartitionIDs: []int64{1},
+			Files:   []*msgpb.ImportFile{{Paths: []string{"source/insert_log", "source/delta_log"}}},
+			Options: map[string]string{"auto_commit": "false", "backup": "true"},
+		}).WithBroadcast([]string{"v1", "v2"}).MustBuildBroadcast()
+	result := message.BroadcastResultImportMessageV1{Message: message.MustAsBroadcastImportMessageV1(raw), Results: map[string]*message.AppendResult{
+		"v1": {TimeTick: 110}, "v2": {TimeTick: 120}, funcutil.GetControlChannel("test"): {TimeTick: 130},
+	}}
+	for range 2 {
+		require.ErrorIs(t, s.ddl.ImportV1AckCallback(ctx, result), merr.ErrServiceNotReady)
+		require.Nil(t, s.importMeta.GetJob(ctx, 1))
+		require.ErrorIs(t, s.ddl.CommitImportV2AckOnceCallback(ctx, importShardAck(1, 200)), merr.ErrServiceNotReady)
+	}
+	require.Zero(t, list.Times()+alloc.Times())
+	s.meta.AddCollection(&meta.CollectionInfo{ID: 100, State: etcdpb.CollectionState_CollectionCreated, VChannelNames: []string{"v1", "v2"}})
+	require.NoError(t, s.ddl.ImportV1AckCallback(ctx, result))
+	require.Equal(t, 1, list.Times())
+	require.Equal(t, 1, alloc.Times())
+	require.Equal(t, internalpb.ImportJobState_Pending, s.importMeta.GetJob(ctx, 1).GetState())
+	require.ErrorIs(t, s.ddl.CommitImportV2AckOnceCallback(ctx, importShardAck(1, 200)), merr.ErrServiceNotReady)
+	update := buildUpdateImportBroadcastResult(1, map[int64]*commonpb.IDRange{0: {Begin: 100, End: 103}}, 150)
+	update.Message.OverwriteHeader(&message.UpdateImportMessageHeader{CollectionId: 100, JobId: 1})
+	require.NoError(t, s.ddl.UpdateImportAckCallback(ctx, update))
+	require.NoError(t, s.importMeta.UpdateJob(ctx, 1, bulkimport.UpdateJobState(internalpb.ImportJobState_Uncommitted)))
+	require.NoError(t, s.ddl.CommitImportV2AckOnceCallback(ctx, importShardAck(1, 200)))
+	require.False(t, s.meta.GetSegment(ctx, 10).GetIsImporting())
+	require.True(t, s.meta.GetSegment(ctx, 20).GetIsImporting())
+	require.NoError(t, s.ddl.CommitImportV2AckCallback(ctx, commit))
+	require.NoError(t, s.ddl.ImportV1AckCallback(ctx, result))
+	require.NoError(t, s.ddl.CommitImportV2AckCallback(ctx, commit))
+	recovered, err := bulkimport.NewImportMeta(ctx, catalog, nil, nil)
+	require.NoError(t, err)
+	require.Len(t, recovered.GetJobBy(ctx), 1)
+	job := recovered.GetJob(ctx, 1)
+	require.Equal(t, internalpb.ImportJobState_Completed, job.GetState())
+	require.EqualValues(t, 100, job.GetFiles()[0].GetIdRange().GetBegin())
+	require.ElementsMatch(t, []string{"v1", "v2"}, job.GetCommittedVchannels())
+	require.EqualValues(t, 300, s.meta.GetSegment(ctx, 20).GetCommitTimestamp())
+	s.meta.AddCollection(&meta.CollectionInfo{ID: 100, State: etcdpb.CollectionState_CollectionDropping})
+	before := list.Times() + alloc.Times()
+	require.NoError(t, s.ddl.ImportV1AckCallback(ctx, result))
+	require.Equal(t, before, list.Times()+alloc.Times())
 }

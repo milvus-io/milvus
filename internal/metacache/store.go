@@ -61,7 +61,7 @@ import (
 type CollectionInfo struct {
 	ID     int64
 	Schema *schemapb.CollectionSchema
-	// State is Created or Dropping. A Dropping collection stays visible
+	// State is Created, Restoring or Dropping. A Dropping collection stays visible
 	// until RootCoord removes it.
 	State etcdpb.CollectionState
 	// Partitions lists Created partitions only; DroppingPartitions lists
@@ -95,9 +95,14 @@ type DatabaseInfo struct {
 	Properties []*commonpb.KeyValuePair
 }
 
-// IsCreated reports whether the collection is live, i.e. not being dropped.
+// IsCreated reports whether the collection is publicly available.
 func (c *CollectionInfo) IsCreated() bool {
 	return c != nil && c.State == etcdpb.CollectionState_CollectionCreated
+}
+
+// IsRestoring reports whether the collection owns an unfinished restore.
+func (c *CollectionInfo) IsRestoring() bool {
+	return c != nil && c.State == etcdpb.CollectionState_CollectionRestoring
 }
 
 // LivePartitionID returns the ID of the Created partition named name. It

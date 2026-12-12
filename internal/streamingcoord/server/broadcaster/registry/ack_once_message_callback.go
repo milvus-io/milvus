@@ -6,7 +6,9 @@ import (
 	"sync"
 
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/anypb"
 
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
@@ -20,8 +22,9 @@ type (
 	// future has already been resolved. Resolving and invoking are deliberately
 	// separate so callers can wait for component registration without holding
 	// task-local locks.
-	ResolvedMessageAckOnceCallback func(ctx context.Context, msg message.ImmutableMessage) error
-	messageInnerAckOnceCallback    = ResolvedMessageAckOnceCallback
+	ResolvedMessageAckOnceCallback     func(ctx context.Context, msg message.ImmutableMessage) error
+	ResolvedMessageAckOnceMetaCallback func(context.Context, message.ImmutableMessage, *viewpb.DataVersion) (*anypb.Any, error)
+	messageInnerAckOnceCallback        = ResolvedMessageAckOnceMetaCallback
 )
 
 // messageAckOnceCallbacks is the map of message type to the ack once callback function.
@@ -34,6 +37,13 @@ var (
 
 // registerMessageAckOnceCallback registers the ack once callback function for the message type.
 func registerMessageAckOnceCallback[H proto.Message, B proto.Message](callback MessageAckOnceCallback[H, B]) {
+	registerMessageAckOnceMetaCallback(func(ctx context.Context, result message.AckResult[H, B]) (proto.Message, error) {
+		return nil, callback(ctx, result)
+	})
+}
+
+// registerMessageAckOnceMetaCallback adapts typed business metadata to opaque Any.
+func registerMessageAckOnceMetaCallback[H proto.Message, B proto.Message](callback func(context.Context, message.AckResult[H, B]) (proto.Message, error)) {
 	typ := message.MustGetMessageTypeWithVersion[H, B]()
 	messageAckOnceCallbacksMu.RLock()
 	future, ok := messageAckOnceCallbacks[typ]
@@ -42,13 +52,18 @@ func registerMessageAckOnceCallback[H proto.Message, B proto.Message](callback M
 		panic(fmt.Sprintf("the future of ack once callback for type %s is not registered", typ))
 	}
 	if future.Ready() {
-		// only for test, the register callback should be called once and only once
 		return
-	}
-	future.Set(func(ctx context.Context, msg message.ImmutableMessage) error {
-		return callback(ctx, message.AckResult[H, B]{
-			Message: message.MustAsSpecializedImmutableMessage[H, B](msg),
-		})
+	} // Test registrations may repeat.
+	future.Set(func(ctx context.Context, msg message.ImmutableMessage, version *viewpb.DataVersion) (*anypb.Any, error) {
+		result, err := callback(ctx, message.AckResult[H, B]{AckDataVersion: version, Message: message.MustAsSpecializedImmutableMessage[H, B](msg)})
+		if err != nil || result == nil {
+			return nil, err
+		}
+		metadata, err := anypb.New(result)
+		if err != nil {
+			return nil, merr.WrapErrServiceInternalErr(err, "invalid AckOnce metadata")
+		}
+		return metadata, nil
 	})
 }
 
@@ -83,6 +98,18 @@ func CallMessageAckOnceCallbacks(ctx context.Context, msgs ...message.ImmutableM
 // ResolveMessageAckOnceCallback waits until the ack-once callback for typ is
 // registered. A nil callback means the message type has no ack-once callback.
 func ResolveMessageAckOnceCallback(ctx context.Context, typ message.MessageTypeWithVersion) (ResolvedMessageAckOnceCallback, error) {
+	callback, err := ResolveMessageAckOnceMetaCallback(ctx, typ)
+	if err != nil || callback == nil {
+		return nil, err
+	}
+	return func(ctx context.Context, msg message.ImmutableMessage) error {
+		_, err := callback(ctx, msg, nil)
+		return err
+	}, nil
+}
+
+// ResolveMessageAckOnceMetaCallback resolves registration without task locks.
+func ResolveMessageAckOnceMetaCallback(ctx context.Context, typ message.MessageTypeWithVersion) (ResolvedMessageAckOnceMetaCallback, error) {
 	messageAckOnceCallbacksMu.RLock()
 	callbackFuture, ok := messageAckOnceCallbacks[typ]
 	messageAckOnceCallbacksMu.RUnlock()

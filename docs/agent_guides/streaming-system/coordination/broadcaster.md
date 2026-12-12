@@ -190,12 +190,13 @@ broadcasts and committed transactions beyond it and the transition to live repla
 
 ## Import Completion
 
-Import, CommitImport, and RollbackImport include CChannel alongside the business
-VChannels so replicated callbacks share an ordered copy. CommitImport uses
-FastAck and completes in the DataCoord callback: persist Committing to protect
-against timeout, update segment visibility with each business VChannel's own
-commit TimeTick, synchronously publish the resulting DataView, then persist
-Completed. QueryView readiness is waited by Load/Refresh, not this callback.
+Coordinator-owned CommitImport uses SyncUp. Each shard AckOnce persists its
+commit fence, enters Committing under ImportMeta's mutex, clears IsImporting for
+that shard, saves its committed marker, and synchronously publishes DataView
+outside the mutex. Later Snapshot AckOnce on that shard therefore sees the import
+even if the final callback has not run. The CChannel-ordered final callback repairs
+legacy fence-only ACKs and marks Completed. Pending transform bounds stay
+conservative until completion; QueryView Up remains a Load/Refresh obligation.
 Failures keep the broadcast task
 retryable. New Import jobs persist `commit_by_coordinator=true`; no StreamingNode
 per-channel RPC or L0 materialization is required for these jobs. Absent/false
@@ -260,3 +261,47 @@ A PChannel-level copy orders every lane on its PChannel. BARRIER also fences
 later L1/L0 output in the copy's scope until its local ACK succeeds. Ordinary
 control copies have no data fence. Coordinator resource keys continue to order
 callback execution. See [Broadcast ACK ordering modes](../../../design-docs/design_docs/wal/broadcast_ack_mode.md).
+
+## Resource critical sections and AckOnce metadata
+
+`broadcast.AcquireResourceKeys(ctx, keys...)` returns a Guard with Release, using the same
+ResourceKey domains and shared/exclusive conflict rules as DDL. Ordinary DDL
+entrance locks and unfinished persisted/replicated Tasks reserve their existing
+Resource_keys; there is no separate GC declaration. Recovery restores reservations
+before exposing the API, and successful TOMBSTONE persistence releases task
+reservations. Conflicting local acquisitions yield to pending DDL. GC acquires
+only for a deletion unit and revalidates references inside the Guard. See
+[Broadcaster resource critical sections](../../../design-docs/design_docs/wal/broadcast_gc_assertion.md).
+
+AckOnce callbacks may return a typed proto. The registry packs it into Any,
+which is saved in the shard's AckedCheckpoint.ack_once_meta with the ACK in one
+Task KV write and passed to AckAll as message.AppendResult.AckOnceMeta. Existing
+error-only callbacks remain supported. Broadcaster treats Any as opaque; the
+business decoder owns type/version matching. Snapshot uses this to replace its
+independent temporary capture catalog.
+
+## Shard and global ACK separation
+
+AckOnce completes shard-local effects in VChannel order; CChannel ACK schedules
+AckAll in global ResourceKey order. AckOnce never waits for its own AckAll lock.
+Same-shard duplicates serialize outside the task mutex during business IO; ACK
+and Any remain one durable Task write. Recovery uses independent control/shard
+ACK goroutines rather than NodeScheduler workers or a TryAck retry API. Snapshot
+captures only data in AckOnce, then fills collection metadata in AckAll.
+
+## DataView anchor lifecycle
+
+Use `OptBuildBroadcastDataViewAnchor(collectionID)` with
+`OptBuildBroadcastAckBarrier()` to expose the reconciled local DataVersion to
+each business AckOnce. Read each shard's `AckDataVersion` from its AckAll result.
+The WAL carries the collection ID and each cluster chooses its own versions.
+
+CreateSnapshot checks the pinned bases against the SegmentMeta read that selects
+pre-cut L0 IDs. A mismatch returns ErrServiceNotReady and releases the tentative
+reference. The checkpoint atomically stores the version and capture Any. Pure
+V3 shards need only the L0 IDs in the capture. For unversioned bases the capture
+also names frozen file descriptions. Retry reuses successful preparations after
+uncertain KV writes. MixCoord re-pins checkpoints before DataCoord starts GC,
+and durable TOMBSTONE releases the references.
+
+See [Snapshot shard capture](../../../design-docs/design_docs/wal/snapshot.md).

@@ -5,6 +5,7 @@ import (
 	cryptorand "crypto/rand"
 	"encoding/binary"
 	"fmt"
+	"iter"
 	"slices"
 	"strconv"
 	"sync"
@@ -38,9 +39,9 @@ var snapshotManifestReadPermits = make(chan struct{}, 16)
 // Snapshots are point-in-time captures of collection state used for backup and restore operations.
 //
 // ARCHITECTURE:
-// - snapshotMeta: Central metadata manager coordinating catalog persistence and S3 storage
-// - snapshotID2Info: In-memory cache of snapshot metadata from etcd (immediately available)
-// - snapshotID2RefIndex: Segment/index references from S3 (async loaded with blocking access)
+// - SnapshotMeta: Central metadata manager coordinating catalog persistence and S3 storage
+// - SnapshotID2Info: In-memory cache of snapshot metadata from etcd (immediately available)
+// - SnapshotID2RefIndex: Segment/index references from S3 (async loaded with blocking access)
 // - Catalog: Persistent storage of snapshot metadata in etcd/KV store
 // - Reader/Writer: S3 operations for reading/writing complete snapshot data
 //
@@ -83,7 +84,7 @@ const (
 // Loading state is managed per-snapshot to support retry on failure.
 //
 // CONCURRENCY: Protected by RWMutex since the async loader writes via SetLoaded/SetFailed
-// while snapshotMeta.rebuildAllSegmentProtection reads via GetSegmentIDs/GetBuildIDs.
+// while SnapshotMeta.RebuildAllSegmentProtection reads via GetSegmentIDs/GetBuildIDs.
 type SnapshotRefIndex struct {
 	mu         sync.RWMutex
 	loadState  RefIndexLoadState
@@ -176,7 +177,7 @@ func (r *SnapshotRefIndex) GetBuildIDs() []int64 {
 	return r.buildIDs.Collect()
 }
 
-// snapshotMeta manages snapshot metadata both in memory and persistent storage.
+// SnapshotMeta manages snapshot metadata both in memory and persistent storage.
 //
 // This is the central coordinator for snapshot operations, maintaining:
 //   - In-memory cache for fast lookup and reference tracking
@@ -184,8 +185,8 @@ func (r *SnapshotRefIndex) GetBuildIDs() []int64 {
 //   - S3 reader/writer for complete snapshot data
 //
 // Data is split into two separate maps:
-//   - snapshotID2Info: snapshot metadata from etcd (immediately available)
-//   - snapshotID2RefIndex: segment/index references from S3 (async loaded)
+//   - SnapshotID2Info: snapshot metadata from etcd (immediately available)
+//   - SnapshotID2RefIndex: segment/index references from S3 (async loaded)
 type SnapshotMeta struct {
 	catalog metastore.DataCoordCatalog // Persistent storage in etcd/KV store for snapshot metadata
 
@@ -195,9 +196,9 @@ type SnapshotMeta struct {
 	SnapshotID2RefIndex *typeutil.ConcurrentMap[UniqueID, *SnapshotRefIndex]    // From S3, async loaded
 
 	// Secondary indexes for O(1) lookup performance
-	// snapshotName2ID: collection ID -> (snapshot name -> snapshot ID) mapping for fast per-collection name-based queries
+	// SnapshotName2ID: collection ID -> (snapshot name -> snapshot ID) mapping for fast per-collection name-based queries
 	SnapshotName2ID *typeutil.ConcurrentMap[UniqueID, *typeutil.ConcurrentMap[string, UniqueID]]
-	// collectionID2Snapshots: collection ID -> set of snapshot IDs for fast collection-based listing
+	// CollectionID2Snapshots: collection ID -> set of snapshot IDs for fast collection-based listing
 	CollectionID2Snapshots *typeutil.ConcurrentMap[UniqueID, typeutil.UniqueSet]
 	// collectionIndexMu protects read-modify-write operations on collectionID2Snapshots
 	// and totalSnapshots since UniqueSet (map) is not thread-safe for concurrent modifications.
@@ -228,10 +229,10 @@ type SnapshotMeta struct {
 	activeIndexGC map[int64]indexGCGroup
 
 	// ===== Compaction protection (TTL-bound) =====
-	// segmentProtectionUntil: segmentID -> latest active protection expiry (Unix seconds).
+	// SegmentProtectionUntil: segmentID -> latest active protection expiry (Unix seconds).
 	// When multiple active-TTL snapshots reference the same segment, the latest expiry wins.
 	SegmentProtectionUntil map[int64]uint64
-	// compactionBlockedCollections: collections with active compaction-protected snapshots
+	// CompactionBlockedCollections: collections with active compaction-protected snapshots
 	// whose RefIndex hasn't been loaded yet. Fail-closed coarse block.
 	CompactionBlockedCollections typeutil.UniqueSet
 	// ===== GC protection (unconditional on TTL) =====
@@ -246,7 +247,7 @@ type SnapshotMeta struct {
 	// buildIDReferencedByGC: set of index buildIDs referenced by at least one loaded snapshot.
 	buildIDReferencedByGC typeutil.UniqueSet
 
-	// snapshotPendingCollections: collections currently in the process of creating a snapshot.
+	// SnapshotPendingCollections: collections currently in the process of creating a snapshot.
 	// Blocks compaction commit and index reclamation from before GenSnapshot
 	// (segment list capture) until SaveSnapshot (protection setup) completes.
 	// This is independent of the rebuild pattern above — it is a short-lived flag set by
@@ -275,7 +276,7 @@ type SnapshotMeta struct {
 	pinID2SnapshotID *typeutil.ConcurrentMap[int64, UniqueID]
 
 	// pinMapsInit guards lazy initialization of pinLocks/pinID2SnapshotID so
-	// tests that construct snapshotMeta literally (without NewSnapshotMeta)
+	// tests that construct SnapshotMeta literally (without NewSnapshotMeta)
 	// can still exercise Pin/Unpin without panicking on nil maps.
 	pinMapsInit sync.Once
 
@@ -301,7 +302,7 @@ func (sm *SnapshotMeta) SetManifestIndexReader(read snapshotstorage.ManifestInde
 // This is called during DataCoord startup to restore snapshot metadata state.
 //
 // Process flow:
-//  1. Create snapshotMeta instance with catalog and S3 reader/writer
+//  1. Create SnapshotMeta instance with catalog and S3 reader/writer
 //  2. Initialize empty in-memory cache
 //  3. Reload all snapshots from catalog to populate cache
 //  4. Verify snapshot data integrity by reading from S3
@@ -344,7 +345,7 @@ func NewSnapshotMeta(ctx context.Context, catalog metastore.DataCoordCatalog, ch
 		return nil, err
 	}
 
-	// Synchronously populate compaction protection state before exposing snapshotMeta
+	// Synchronously populate compaction protection state before exposing SnapshotMeta
 	// to the rest of DataCoord. This is a pure in-memory operation:
 	//
 	// At this point every RefIndex is in Pending state (freshly created by reload()),
@@ -532,7 +533,7 @@ func (sm *SnapshotMeta) loadUnloadedRefIndexes() bool {
 }
 
 // Close stops the background RefIndex loader goroutine.
-// Should be called when snapshotMeta is no longer needed.
+// Should be called when SnapshotMeta is no longer needed.
 func (sm *SnapshotMeta) Close() {
 	if sm.LoaderCancel != nil {
 		sm.LoaderCancel()
@@ -564,6 +565,12 @@ func (sm *SnapshotMeta) Close() {
 // Returns:
 //   - error: Error if any phase fails
 func (sm *SnapshotMeta) SaveSnapshot(ctx context.Context, snapshot *snapshotstorage.SnapshotData) error {
+	// Replicated creation retries reuse their ID and object paths. Serialize
+	// publication with Pending GC so an old scan cannot delete the new result.
+	lock := sm.getPinLock(snapshot.SnapshotInfo.GetId())
+	lock.Lock()
+	defer lock.Unlock()
+
 	// Step 1: Extract segment IDs and build IDs for reference tracking
 	// Also populate snapshotstorage.SnapshotData fields so they are persisted to S3 metadata.json.
 	// Without this, after restart the RefIndex loaded from S3 would have nil segmentIDs,
@@ -671,10 +678,14 @@ func (sm *SnapshotMeta) SaveSnapshot(ctx context.Context, snapshot *snapshotstor
 // Returns:
 //   - error: Error if snapshot not found or catalog update fails
 func (sm *SnapshotMeta) DropSnapshot(ctx context.Context, collectionID int64, snapshotName string) error {
-	// Step 1: Lookup snapshot by name within collection
-	snapshot, err := sm.getSnapshotByName(ctx, collectionID, snapshotName)
+	return sm.dropSnapshot(ctx, collectionID, snapshotName, 0)
+}
+
+func (sm *SnapshotMeta) dropSnapshot(ctx context.Context, collectionID int64, snapshotName string, snapshotID int64) error {
+	// Resolve the exact generation before taking its per-snapshot lock.
+	snapshot, err := sm.getSnapshotByID(ctx, collectionID, snapshotName, snapshotID)
 	if err != nil {
-		mlog.Error(context.TODO(), "failed to get snapshot by name", mlog.Err(err))
+		mlog.Error(ctx, "failed to get snapshot for drop", mlog.Err(err))
 		return err
 	}
 
@@ -913,6 +924,21 @@ func (sm *SnapshotMeta) ListSnapshots(ctx context.Context, collectionID int64, p
 	return ret, nil
 }
 
+// CollectionSnapshots iterates published snapshot IDs and names under the collection
+// index read lock. Copy the entries before performing storage I/O.
+func (sm *SnapshotMeta) CollectionSnapshots(collectionID int64) iter.Seq2[int64, string] {
+	return func(yield func(int64, string) bool) {
+		sm.collectionIndexMu.RLock()
+		defer sm.collectionIndexMu.RUnlock()
+		ids, _ := sm.CollectionID2Snapshots.Get(collectionID)
+		for id := range ids {
+			if info, ok := sm.SnapshotID2Info.Get(id); ok && !yield(id, info.GetName()) {
+				return
+			}
+		}
+	}
+}
+
 // GetSnapshot returns basic snapshot metadata by name.
 //
 // This is a lightweight operation that only accesses the in-memory cache,
@@ -962,8 +988,12 @@ func (sm *SnapshotMeta) GetSnapshot(ctx context.Context, collectionID int64, sna
 //     SegmentIDs always populated for new format snapshots)
 //   - error: Error if snapshot not found or S3 read fails
 func (sm *SnapshotMeta) ReadSnapshotData(ctx context.Context, collectionID int64, snapshotName string, includeSegments bool) (*snapshotstorage.SnapshotData, error) {
+	return sm.ReadSnapshotDataByID(ctx, collectionID, snapshotName, includeSegments, 0)
+}
+
+func (sm *SnapshotMeta) ReadSnapshotDataByID(ctx context.Context, collectionID int64, snapshotName string, includeSegments bool, snapshotID int64) (*snapshotstorage.SnapshotData, error) {
 	// Step 1: Get snapshot metadata from memory to find S3 location
-	snapshotInfo, err := sm.getSnapshotByName(ctx, collectionID, snapshotName)
+	snapshotInfo, err := sm.getSnapshotByID(ctx, collectionID, snapshotName, snapshotID)
 	if err != nil {
 		mlog.Error(context.TODO(), "failed to get snapshot by name", mlog.Err(err))
 		return nil, err
@@ -979,6 +1009,9 @@ func (sm *SnapshotMeta) ReadSnapshotData(ctx context.Context, collectionID int64
 	if err != nil {
 		mlog.Error(context.TODO(), "failed to read snapshot data from S3", mlog.Err(err))
 		return nil, err
+	}
+	if snapshotID != 0 && snapshotData.SnapshotInfo.GetId() != snapshotID {
+		return nil, merr.WrapErrDataIntegrityMsg("snapshot metadata has ID %d, expected %d", snapshotData.SnapshotInfo.GetId(), snapshotID)
 	}
 	// Named, referenced snapshots point at this instance's storage. Older
 	// snapshots retain relative V3 manifest bases whose files remain under the
@@ -1061,18 +1094,20 @@ func (sm *SnapshotMeta) ReadAndValidateExternalSnapshotDataWithChunkManager(
 	return snapshotData, nil
 }
 
-// getSnapshotByName is an internal helper that looks up snapshot metadata by name within a collection.
-//
-// This uses the per-collection snapshotName2ID index for O(1) lookup instead of scanning.
-//
-// Parameters:
-//   - ctx: Context for cancellation (currently unused but reserved for future)
-//   - collectionID: Collection ID to scope the name lookup
-//   - snapshotName: Name of the snapshot to find (unique within collection)
-//
-// Returns:
-//   - *datapb.SnapshotInfo: Snapshot metadata if found
-//   - error: Error if snapshot not found
+// getSnapshotByID resolves a snapshot generation, retaining name lookup only for
+// legacy callers passing zero. A nonzero ID never falls back to a reused name.
+func (sm *SnapshotMeta) getSnapshotByID(ctx context.Context, collectionID int64, snapshotName string, snapshotID int64) (*datapb.SnapshotInfo, error) {
+	if snapshotID == 0 {
+		return sm.getSnapshotByName(ctx, collectionID, snapshotName)
+	}
+	info, ok := sm.SnapshotID2Info.Get(snapshotID)
+	if !ok || info.GetCollectionId() != collectionID || info.GetName() != snapshotName || info.GetState() == datapb.SnapshotState_SnapshotStateDeleting {
+		return nil, merr.WrapErrSnapshotNotFound(snapshotName, fmt.Sprintf("snapshot ID %d in collection %d", snapshotID, collectionID))
+	}
+	return info, nil
+}
+
+// getSnapshotByName looks up snapshot metadata through the per-collection name index.
 func (sm *SnapshotMeta) getSnapshotByName(ctx context.Context, collectionID int64, snapshotName string) (*datapb.SnapshotInfo, error) {
 	// O(1) lookup using per-collection name index
 	nameMap, ok := sm.SnapshotName2ID.Get(collectionID)
@@ -1636,7 +1671,7 @@ func cloneSnapshotInfo(s *datapb.SnapshotInfo) *datapb.SnapshotInfo {
 }
 
 // ensurePinMaps lazily initializes pinLocks/pinID2SnapshotID for tests that
-// construct snapshotMeta via struct-literal. NewSnapshotMeta always pre-seeds
+// construct SnapshotMeta via struct-literal. NewSnapshotMeta always pre-seeds
 // them; in that case this is a no-op.
 func (sm *SnapshotMeta) ensurePinMaps() {
 	sm.pinMapsInit.Do(func() {
@@ -1751,6 +1786,53 @@ func (sm *SnapshotMeta) PinSnapshot(ctx context.Context, collectionID int64, nam
 		mlog.Int("pinCount", len(updated.GetPinIds())),
 		mlog.Int("activePins", active))
 	return pinID, active, nil
+}
+
+// ensureRestorePin installs the primary's pin identity on a receiving replica.
+// Replays keep one permanent pin until the durable restore job releases it.
+func (sm *SnapshotMeta) ensureRestorePin(ctx context.Context, collectionID int64, name string, pinID int64) (int, error) {
+	return sm.ensureRestorePinByID(ctx, collectionID, name, pinID, 0)
+}
+
+func (sm *SnapshotMeta) ensureRestorePinByID(ctx context.Context, collectionID int64, name string, pinID, snapshotID int64) (int, error) {
+	sm.pinMu.RLock()
+	snapshot, err := sm.getSnapshotByID(ctx, collectionID, name, snapshotID)
+	sm.pinMu.RUnlock()
+	if err != nil {
+		return 0, err
+	}
+	lock := sm.getPinLock(snapshot.GetId())
+	lock.Lock()
+	defer lock.Unlock()
+
+	sm.pinMu.RLock()
+	current, ok := sm.SnapshotID2Info.Get(snapshot.GetId())
+	sm.pinMu.RUnlock()
+	if !ok || current.GetState() == datapb.SnapshotState_SnapshotStateDeleting {
+		return 0, merr.WrapErrSnapshotNotFound(name, "snapshot removed before restore pin")
+	}
+	found := false
+	for _, id := range current.GetPinIds() {
+		if id == pinID {
+			found = true
+			break
+		}
+	}
+	if found && current.GetPinExpireAtMs()[pinID] == 0 {
+		return countActivePins(current), nil
+	}
+	updated := cloneSnapshotInfo(current)
+	if !found {
+		updated.PinIds = append(updated.PinIds, pinID)
+	}
+	delete(updated.PinExpireAtMs, pinID)
+	if err := sm.catalog.SaveSnapshot(ctx, updated); err != nil {
+		return 0, err
+	}
+	sm.pinMu.Lock()
+	sm.swapSnapshotInfoLocked(current, updated)
+	sm.pinMu.Unlock()
+	return countActivePins(updated), nil
 }
 
 // HasActivePins reports whether the named snapshot currently has any
@@ -1996,3 +2078,23 @@ func (sm *SnapshotMeta) generatePinID(snapshot *datapb.SnapshotInfo) (int64, err
 var _ meta.CompactionProtection = (*SnapshotMeta)(nil)
 
 var _ copysegment.SnapshotSource = (*SnapshotMeta)(nil)
+
+func (sm *SnapshotMeta) CleanupPendingSnapshotFiles(ctx context.Context, snapshot *datapb.SnapshotInfo, cm storage.ChunkManager) (bool, error) {
+	lock := sm.getPinLock(snapshot.GetId())
+	lock.Lock()
+	defer lock.Unlock()
+	if current, ok := sm.SnapshotID2Info.Get(snapshot.GetId()); ok && current.GetState() != datapb.SnapshotState_SnapshotStatePending {
+		return false, nil
+	}
+	manifestDir, metadataPath := snapshotstorage.GetSnapshotPaths(cm.RootPath(), snapshot.GetCollectionId(), snapshot.GetId())
+	if err := cm.RemoveWithPrefix(ctx, manifestDir+"/"); err != nil {
+		return false, merr.Wrap(err, "failed to remove pending snapshot manifest directory")
+	}
+	if err := cm.Remove(ctx, metadataPath); err != nil {
+		return false, merr.Wrap(err, "failed to remove pending snapshot metadata file")
+	}
+	if err := sm.CleanupPendingSnapshot(ctx, snapshot); err != nil {
+		return false, err
+	}
+	return true, nil
+}

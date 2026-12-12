@@ -11,6 +11,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 // SchemaTarget is a snapshot of the earliest unfinished durable schema
@@ -32,14 +33,56 @@ type SchemaTarget struct {
 // Read only the header: completed tasks need not have their bodies decoded
 // during recovery.
 func schemaTargetCollectionID(msg message.BroadcastMutableMessage) int64 {
-	if msg.MessageTypeWithVersion() != message.MessageTypeAlterCollectionV2 {
-		return 0
+	switch msg.MessageTypeWithVersion() {
+	case message.MessageTypeCreateCollectionV1:
+		return message.MustAsMutableCreateCollectionMessageV1(msg).Header().GetCollectionId()
+	case message.MessageTypeRestoreSnapshotV2:
+		return message.MustAsMutableRestoreSnapshotMessageV2(msg).Header().GetCollectionId()
+	case message.MessageTypeAlterCollectionV2:
+		alter, err := message.AsMutableAlterCollectionMessageV2(msg)
+		if err == nil && messageutil.IsSchemaChange(alter.Header()) {
+			return alter.Header().GetCollectionId()
+		}
 	}
-	alter, err := message.AsMutableAlterCollectionMessageV2(msg)
-	if err != nil || !messageutil.IsSchemaChange(alter.Header()) {
-		return 0
+	return 0
+}
+
+// The replica ACKs a creation on this shard before dispatching its successor.
+// AckAll (and thus collection registration) can still be waiting on another
+// shard. Check before the callback reads metadata: once this entry retires,
+// that read sees the published state or a genuine deletion.
+func (i *schemaTaskIndex) checkShardCreation(msg message.ImmutableMessage) error {
+	var id int64
+	switch msg.MessageTypeWithVersion() {
+	case message.MessageTypeDropPartitionV1:
+		if msg.BroadcastHeader().AckMode == message.BroadcastAckModeNone {
+			return nil
+		}
+		id = message.MustAsImmutableDropPartitionMessageV1(msg).Header().GetCollectionId()
+	case message.MessageTypeTruncateCollectionV2:
+		id = message.MustAsImmutableTruncateCollectionMessageV2(msg).Header().GetCollectionId()
+	default:
+		return nil
 	}
-	return alter.Header().GetCollectionId()
+	i.mu.RLock()
+	tick := i.creations[id][msg.VChannel()]
+	i.mu.RUnlock()
+	if tick != 0 && tick < msg.TimeTick() {
+		return merr.WrapErrServiceNotReadyMsg("collection %d creation is pending on %s", id, msg.VChannel())
+	}
+	return nil
+}
+
+// businessAckTimeTicks excludes the control channel, including control-only
+// legacy Restores that do not create a collection.
+func (b *broadcastTask) businessAckTimeTicks() map[string]uint64 {
+	ticks := make(map[string]uint64)
+	for i, channel := range b.header().VChannels {
+		if tick := b.task.AckedCheckpoints[i].GetTimeTick(); !funcutil.IsControlChannel(channel) && tick != 0 {
+			ticks[channel] = tick
+		}
+	}
+	return ticks
 }
 
 // schemaTaskIndex contains only successfully persisted task snapshots. Code
@@ -53,6 +96,7 @@ func schemaTargetCollectionID(msg message.BroadcastMutableMessage) int64 {
 type schemaTaskIndex struct {
 	mu          sync.RWMutex
 	collections map[int64]*collectionSchemaTasks
+	creations   map[int64]map[string]uint64 // one creation per collection ID
 }
 
 type collectionSchemaTasks struct {
@@ -61,7 +105,10 @@ type collectionSchemaTasks struct {
 }
 
 func newSchemaTaskIndex() *schemaTaskIndex {
-	return &schemaTaskIndex{collections: make(map[int64]*collectionSchemaTasks)}
+	return &schemaTaskIndex{
+		collections: make(map[int64]*collectionSchemaTasks),
+		creations:   make(map[int64]map[string]uint64),
+	}
 }
 
 // update is called with the task lock held after a successful catalog save, or
@@ -69,6 +116,20 @@ func newSchemaTaskIndex() *schemaTaskIndex {
 func (i *schemaTaskIndex) update(task *broadcastTask) {
 	collectionID := task.schemaCollectionID
 	if collectionID == 0 {
+		return
+	}
+	if task.messageTypeWithVersion != message.MessageTypeAlterCollectionV2 {
+		var ticks map[string]uint64
+		if task.task.State == streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_REPLICATED {
+			ticks = task.businessAckTimeTicks()
+		}
+		i.mu.Lock()
+		defer i.mu.Unlock()
+		if len(ticks) == 0 {
+			delete(i.creations, collectionID)
+		} else {
+			i.creations[collectionID] = ticks
+		}
 		return
 	}
 	snapshot := task.pendingSchemaTarget()
@@ -112,18 +173,12 @@ func (b *broadcastTask) pendingSchemaTarget() *SchemaTarget {
 		// immutable index snapshots; only the ACK checkpoints change on save.
 		b.schemaForTarget = schema
 	}
-	snapshot := &SchemaTarget{
+	return &SchemaTarget{
 		CollectionID: b.schemaCollectionID,
 		BroadcastID:  b.header().BroadcastID,
 		Schema:       b.schemaForTarget,
-		TimeTicks:    make(map[string]uint64),
+		TimeTicks:    b.businessAckTimeTicks(),
 	}
-	for i, channel := range b.header().VChannels {
-		if tick := b.task.AckedCheckpoints[i].GetTimeTick(); !funcutil.IsControlChannel(channel) && tick != 0 {
-			snapshot.TimeTicks[channel] = tick
-		}
-	}
-	return snapshot
 }
 
 func (bm *broadcastTaskManager) GetPendingSchemaTarget(collectionID int64) (*SchemaTarget, error) {

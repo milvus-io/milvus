@@ -363,83 +363,93 @@ func (s *Server) GetInsertBinlogPaths(ctx context.Context, req *datapb.GetInsert
 	return resp, nil
 }
 
-// GetCollectionStatistics returns statistics for collection
-// for now only row count is returned
+// GetCollectionStatistics returns the row count and schema backfill progress.
 func (s *Server) GetCollectionStatistics(ctx context.Context, req *datapb.GetCollectionStatisticsRequest) (*datapb.GetCollectionStatisticsResponse, error) {
-	mlog.Info(context.TODO(), "received request to get collection statistics")
+	mlog.Info(ctx, "received request to get collection statistics")
 	if err := merr.CheckHealthy(s.GetStateCode()); err != nil {
-		return &datapb.GetCollectionStatisticsResponse{
-			Status: merr.Status(err),
-		}, nil
+		return &datapb.GetCollectionStatisticsResponse{Status: merr.Status(err)}, nil
 	}
 
-	resp := &datapb.GetCollectionStatisticsResponse{
-		Status: merr.Success(),
-	}
+	resp := &datapb.GetCollectionStatisticsResponse{Status: merr.Success()}
 	nums := s.meta.GetNumRowsOfCollection(ctx, req.CollectionID)
 	resp.Stats = append(resp.Stats, &commonpb.KeyValuePair{Key: "row_count", Value: strconv.FormatInt(nums, 10)})
 
-	// Calculate schema version consistency proportion
-	// Only report when schema version > 0 (i.e., AlterCollectionSchema has been called)
-	collection := s.meta.GetCollection(req.CollectionID)
-	if collection != nil && collection.Schema != nil && collection.Schema.GetVersion() > 0 {
-		collectionSchemaVersion := collection.Schema.GetVersion()
-		// Growing segments are excluded from the consistency gate as a workaround until
-		// companion PR #48865 lands. Streaming-created growing segments currently carry
-		// SchemaVersion=0 because the propagation chain in segment_alloc_worker.go and
-		// msg_handler_impl.go does not yet pass SchemaVersion through. Including them
-		// would cause the gate to never reach 100% under any write traffic, permanently
-		// blocking subsequent schema-change DDLs.
-		//
-		// This is safe: growing segments will eventually be sealed/flushed, at which
-		// point the backfill policy picks them up and updates their SchemaVersion. The
-		// consistency gate only needs to prove that all data eligible for backfill has
-		// been backfilled — growing segments are not yet eligible.
-		//
-		// L0 segments are also excluded: they only contain delete logs, so there is no
-		// user data to backfill and no schema version consistency to track.
-		//
-		// TODO: remove the Growing exclusion once #48865 lands and streaming-created
-		// segments carry the correct SchemaVersion from creation.
-		segments := s.meta.SelectSegments(ctx, meta.WithCollection(req.CollectionID), meta.SegmentFilterFunc(func(si *meta.SegmentInfo) bool {
-			return meta.IsSegmentHealthy(si) &&
-				!si.GetIsImporting() &&
-				!si.GetIsInvisible() &&
-				si.GetLevel() != datapb.SegmentLevel_L0 &&
-				si.GetState() != commonpb.SegmentState_Growing
-		}))
-
-		// When there are no segments the collection is trivially consistent; emit nothing so the
-		// proxy treats the absent keys as "no backfill in progress" and allows the DDL through.
-		if len(segments) > 0 {
-			consistentCount := 0
-			for _, seg := range segments {
-				if seg.GetSchemaVersion() == collectionSchemaVersion {
-					consistentCount++
-				}
-			}
-			mlog.Info(context.TODO(), "calculated schema version consistency",
-				mlog.Int32("collectionSchemaVersion", collectionSchemaVersion),
-				mlog.Int("totalSegments", len(segments)),
-				mlog.Int("consistentSegments", consistentCount))
-			// Emit raw integer counts instead of a floating-point proportion to avoid the rounding
-			// hazard where e.g. 99999/100000 = 99.999% formats as "100.00" with "%.2f" and would
-			// falsely satisfy a 100% gate check.  Proxy compares these as exact integers.
+	if collection := s.meta.GetCollection(req.CollectionID); collection != nil && collection.Schema.GetVersion() > 0 {
+		schemaVersion := collection.Schema.GetVersion()
+		consistent, total, err := s.schemaVersionConsistencyCounts(ctx, req.CollectionID, schemaVersion)
+		if err != nil {
+			return &datapb.GetCollectionStatisticsResponse{Status: merr.Status(err)}, nil
+		}
+		// Proxy treats absent keys as complete and compares nonempty counts as exact integers.
+		if total > 0 {
+			mlog.Info(ctx, "calculated schema version consistency",
+				mlog.Int32("collectionSchemaVersion", schemaVersion),
+				mlog.Int("totalSegments", total), mlog.Int("consistentSegments", consistent))
 			resp.Stats = append(resp.Stats,
-				&commonpb.KeyValuePair{
-					Key:   common.SchemaVersionConsistentSegmentsKey,
-					Value: strconv.Itoa(consistentCount),
-				},
-				&commonpb.KeyValuePair{
-					Key:   common.SchemaVersionTotalSegmentsKey,
-					Value: strconv.Itoa(len(segments)),
-				},
-			)
+				&commonpb.KeyValuePair{Key: common.SchemaVersionConsistentSegmentsKey, Value: strconv.Itoa(consistent)},
+				&commonpb.KeyValuePair{Key: common.SchemaVersionTotalSegmentsKey, Value: strconv.Itoa(total)})
 		}
 	}
 
-	mlog.Info(context.TODO(), "success to get collection statistics", mlog.Any("response", resp))
+	mlog.Info(ctx, "success to get collection statistics", mlog.Any("response", resp))
 	return resp, nil
+}
+
+func (s *Server) schemaVersionConsistencyCounts(ctx context.Context, collectionID int64, schemaVersion int32) (int, int, error) {
+	if manager := s.meta.DataViewManager; manager != nil {
+		ref, err := manager.Latest(ctx, collectionID)
+		switch {
+		case err != nil && !errors.Is(err, merr.ErrCollectionNotFound):
+			return 0, 0, err
+		case err == nil && ref != nil:
+			defer ref.Deref()
+			consistent, total := s.publishedSchemaVersionCounts(ctx, ref.DataView(), schemaVersion)
+			return consistent, total, nil
+		}
+	}
+
+	// Before a DataView exists, count eligible sealed data. Growing segments
+	// lack the write schema version until #48865 and L0s contain only deletes.
+	segments := s.meta.SelectSegments(ctx, meta.WithCollection(collectionID), meta.SegmentFilterFunc(func(si *meta.SegmentInfo) bool {
+		return meta.IsSegmentHealthy(si) && !si.GetIsImporting() && !si.GetIsInvisible() &&
+			si.GetLevel() != datapb.SegmentLevel_L0 && si.GetState() != commonpb.SegmentState_Growing
+	}))
+	consistent := 0
+	for _, seg := range segments {
+		if seg.GetSchemaVersion() == schemaVersion {
+			consistent++
+		}
+	}
+	return consistent, len(segments), nil
+}
+
+func (s *Server) publishedSchemaVersionCounts(ctx context.Context, view *viewpb.DataViewOfCollection, schemaVersion int32) (consistent, total int) {
+	for _, shard := range view.GetShards() {
+		for _, partition := range shard.GetPartitions() {
+			// Include fallback parents even after their SegmentMeta was retired.
+			total += len(partition.GetSegmentIds())
+			for i, id := range partition.GetSegmentIds() {
+				seg := s.meta.GetSegment(ctx, id)
+				if seg == nil {
+					mlog.Warn(ctx, "published segment missing during schema backfill check",
+						mlog.FieldCollectionID(view.GetCollectionId()), mlog.FieldSegmentID(id))
+					continue
+				}
+				if seg.GetSchemaVersion() != schemaVersion {
+					continue
+				}
+				// In-place materialization advances SegmentMeta before DataView publishes its manifest.
+				if published := partition.GetSegmentManifestVersions()[i]; published > 0 {
+					_, current, err := packed.UnmarshalManifestPath(seg.GetManifestPath())
+					if err != nil || current != published {
+						continue
+					}
+				}
+				consistent++
+			}
+		}
+	}
+	return consistent, total
 }
 
 // GetPartitionStatistics returns statistics for partition
@@ -2037,6 +2047,27 @@ func (s *Server) createImportJobFromAck(ctx context.Context, result message.Broa
 	// of running ungated or returning an error (which would retry forever).
 	l0ImportDisabled := importutilv2.IsL0Import(options) && !Params.DataCoordCfg.EnableL0Import.GetAsBool()
 
+	importCollectionInfo, err := s.handler.GetCollection(ctx, body.GetCollectionID())
+	if errors.Is(err, merr.ErrCollectionNotFound) {
+		resp.Status = merr.Status(merr.WrapErrCollectionNotFound(body.GetCollectionID()))
+		return resp, nil
+	}
+	if err != nil {
+		resp.Status = merr.Status(merr.Wrap(err, "get collection failed"))
+		return resp, nil
+	}
+	// A replica can still be copying the target. Wait before listing files
+	// or allocating IDs, but keep terminal failures queryable on replay.
+	if importCollectionInfo.IsRestoring() {
+		if !l0ImportDisabled && sourceErr == nil {
+			resp.Status = merr.Status(merr.WrapErrServiceNotReadyMsg("collection %d is restoring", body.GetCollectionID()))
+			return resp, nil
+		}
+	} else if !importCollectionInfo.IsCreated() {
+		resp.Status = merr.Status(merr.WrapErrCollectionNotFound(body.GetCollectionID()))
+		return resp, nil
+	}
+
 	isBackup := importutilv2.IsBackup(options)
 	if isBackup && !importutilv2.IsSnapshotSource(options) && !l0ImportDisabled && sourceErr == nil {
 		files, err = bulkimport.ListBinlogImportRequestFiles(ctx, s.meta.ChunkManager, files, options)
@@ -2056,21 +2087,6 @@ func (s *Server) createImportJobFromAck(ctx context.Context, result message.Broa
 		importFile.Id = idStart + int64(i) + 1
 		return importFile
 	})
-	importCollectionInfo, err := s.handler.GetCollection(ctx, body.GetCollectionID())
-	if errors.Is(err, merr.ErrCollectionNotFound) {
-		resp.Status = merr.Status(merr.WrapErrCollectionNotFound(body.GetCollectionID()))
-		return resp, nil
-	}
-	if err != nil {
-		resp.Status = merr.Status(merr.Wrap(err, "get collection failed"))
-		return resp, nil
-	}
-	// A Dropping collection stays visible until RootCoord removes it; an
-	// import ack replayed for it must not start a job.
-	if !importCollectionInfo.IsCreated() {
-		resp.Status = merr.Status(merr.WrapErrCollectionNotFound(body.GetCollectionID()))
-		return resp, nil
-	}
 
 	jobID := body.GetJobID()
 	if jobID == 0 {
@@ -2224,7 +2240,7 @@ func (s *Server) NotifyDropPartition(ctx context.Context, channel string, collec
 		mlog.FieldCollectionID(collectionID),
 		mlog.Any("partitionID", partitionIDs))
 	// release all segments of the partition.
-	if err := s.meta.DropSegmentsOfPartition(ctx, partitionIDs); err != nil {
+	if err := s.meta.DropPartitionSegmentsInChannel(ctx, channel, partitionIDs); err != nil {
 		return err
 	}
 	// The SegmentMeta mutation is committed (segments Dropped); reconcile the
@@ -2347,11 +2363,17 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 	// resolution above and lock acquisition; in that case this request must
 	// terminate before broadcasting a CreateSnapshot message whose ack callback
 	// can no longer generate a valid snapshot.
-	if !s.meta.GetCollection(req.GetCollectionId()).IsCreated() {
+	current := s.meta.GetCollection(req.GetCollectionId())
+	if !current.IsCreated() {
 		recordDuration = false
 		mlog.Warn(context.TODO(), "CreateSnapshot: collection not found after lock")
 		return merr.Status(merr.WrapErrCollectionNotFound(req.GetCollectionId())), nil
 	}
+
+	if current.DatabaseName != dbName || current.Schema.GetName() != collectionName {
+		return merr.Status(merr.WrapErrServiceNotReadyMsg("collection renamed before snapshot lock acquisition; retry")), nil
+	}
+	coll = current
 
 	// Double-check after acquiring lock — another goroutine may have created it.
 	// Same error-handling discipline as the pre-lock check above: only treat
@@ -2367,17 +2389,22 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 
 	// Business-channel Acks prove L1/L0 persistence through each snapshot fence.
 	// Broadcast CreateSnapshot message via DDL framework
-	// Snapshot ID is allocated in the callback
+	// Replicas replay the same snapshot identity; allocation cannot happen in
+	// the independently executed acknowledgement callbacks.
+	snapshotID, err := s.allocator.AllocID(ctx)
+	if err != nil {
+		return merr.Status(err), nil
+	}
 	if _, err := broadcaster.Broadcast(ctx, message.NewCreateSnapshotMessageBuilderV2().
 		WithHeader(&message.CreateSnapshotMessageHeader{
+			SnapshotId:                  snapshotID,
 			CollectionId:                req.GetCollectionId(),
 			Name:                        req.GetName(),
 			Description:                 req.GetDescription(),
 			CompactionProtectionSeconds: req.GetCompactionProtectionSeconds(),
 		}).
 		WithBody(&message.CreateSnapshotMessageBody{}).
-		WithBroadcast(coll.VChannelNames, message.OptBuildBroadcastAckSyncUp()).
-		WithUnreplicable().
+		WithBroadcast(coll.VChannelNames, message.OptBuildBroadcastAckBarrier(), message.OptBuildBroadcastDataViewAnchor(req.GetCollectionId())).
 		MustBuildBroadcast(),
 	); err != nil {
 		mlog.Error(context.TODO(), "CreateSnapshot broadcast failed", mlog.Err(err))
@@ -2492,7 +2519,8 @@ func (s *Server) DropSnapshot(ctx context.Context, req *datapb.DropSnapshotReque
 	defer broadcaster.Close()
 
 	// Double-check after acquiring lock - another goroutine may have dropped it.
-	if _, err := s.snapshotManager.GetSnapshot(ctx, req.GetCollectionId(), req.GetName()); err != nil {
+	snapshot, err := s.snapshotManager.GetSnapshot(ctx, req.GetCollectionId(), req.GetName())
+	if err != nil {
 		if errors.Is(err, merr.ErrSnapshotNotFound) {
 			mlog.Info(context.TODO(), "DropSnapshot: snapshot not found after lock, returning success (idempotent)")
 			return merr.Success(), nil
@@ -2529,9 +2557,9 @@ func (s *Server) DropSnapshot(ctx context.Context, req *datapb.DropSnapshotReque
 		WithHeader(&message.DropSnapshotMessageHeader{
 			Name:         req.GetName(),
 			CollectionId: req.GetCollectionId(),
+			SnapshotId:   snapshot.GetId(),
 		}).
 		WithBody(&message.DropSnapshotMessageBody{}).
-		WithUnreplicable().
 		WithControlChannelBroadcast().
 		MustBuildBroadcast(),
 	); err != nil {

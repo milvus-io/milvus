@@ -165,13 +165,16 @@ func newBroadcastTaskManager(protos []*streamingpb.BroadcastTask) *broadcastTask
 				pendingAckCallbackTasks = append(pendingAckCallbackTasks, task)
 			}
 		case streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_REPLICATED:
-			// The task is recovered from the remote cluster, so it doesn't hold the resource lock.
-			// but the task execution order should be protected by the order of broadcastID (by ackCallbackScheduler)
+			// Replicated tasks retain a task Guard below; they do not take the
+			// entrance execution lock. ackCallbackScheduler preserves CChannel order.
 			if task.isControlChannelAcked() || isAllDone(task.task) {
 				pendingAckCallbackTasks = append(pendingAckCallbackTasks, task)
 			}
 		case streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_TOMBSTONE:
 			tombstoneIDs = append(tombstoneIDs, task.Header().BroadcastID)
+		}
+		if task.task.State == streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_REPLICATED {
+			task.guards = rkLocker.reserve(task.Header().ResourceKeys.Collect())
 		}
 		tasks[task.Header().BroadcastID] = task
 		task.schemaTasks = schemaTasks
@@ -215,6 +218,7 @@ type broadcastTaskManager struct {
 	// mu protects task membership and the idempotency index. Never acquire a
 	// published task's lock while holding mu; immutable task attributes are safe.
 	mu                 *sync.Mutex
+	anchor             DataViewAnchor
 	tasks              map[uint64]*broadcastTask // map the broadcastID to the broadcastTaskState
 	schemaTasks        *schemaTaskIndex
 	idempotencyIndex   *idempotencyIndex // map the idempotency key to the broadcastID that owns it
@@ -486,6 +490,11 @@ func (bm *broadcastTaskManager) Close() {
 	bm.broadcastScheduler.Close()
 	bm.lifetime.Wait()
 	bm.ackScheduler.Close()
+	for _, task := range bm.tasks {
+		task.mu.Lock()
+		task.releaseDataViewPinsLocked()
+		task.mu.Unlock()
+	}
 }
 
 // getOrAddBroadcastTask resolves the idempotency scope and registers the task in
@@ -536,6 +545,7 @@ func (bm *broadcastTaskManager) getOrAddBroadcastTask(
 	// process. It builds no shared state, but it is cheap enough to hold bm.mu across
 	// at DDL frequency.
 	newIncomingTask := newBroadcastTaskFromBroadcastMessage(msg, bm.metrics, bm.ackScheduler)
+	newIncomingTask.anchor = bm.anchor
 	newIncomingTask.SetLogger(bm.Logger())
 	newIncomingTask.WithResourceKeyLockGuards(guards)
 	bm.tasks[broadcastID] = newIncomingTask
@@ -563,9 +573,11 @@ func (bm *broadcastTaskManager) getOrCreateBroadcastTask(msg message.ImmutableMe
 	}
 
 	newBroadcastTask := newBroadcastTaskFromImmutableMessage(msg, bm.metrics, bm.ackScheduler)
+	newBroadcastTask.anchor = bm.anchor
 	newBroadcastTask.SetLogger(bm.Logger())
 	bm.tasks[bh.BroadcastID] = newBroadcastTask
 	newBroadcastTask.schemaTasks = bm.schemaTasks
+	newBroadcastTask.guards = bm.resourceKeyLocker.reserve(bh.ResourceKeys.Collect())
 	bm.idempotencyIndex.Add(newBroadcastTask.IdempotencyScope(), bh.BroadcastID)
 	bm.mu.Unlock()
 	return newBroadcastTask, true
@@ -613,7 +625,7 @@ func (bm *broadcastTaskManager) GetPendingSchemaFileResources() map[int64][]int6
 	result := make(map[int64][]int64)
 	for _, task := range bm.snapshotBroadcastTasks() {
 		typ := task.MessageTypeWithVersion()
-		if typ != message.MessageTypeCreateCollectionV1 && typ != message.MessageTypeAlterCollectionV2 {
+		if typ != message.MessageTypeCreateCollectionV1 && typ != message.MessageTypeAlterCollectionV2 && typ != message.MessageTypeRestoreSnapshotV2 {
 			continue
 		}
 		collectionID, ids, ok := task.PendingSchemaFileResourceSnapshot()

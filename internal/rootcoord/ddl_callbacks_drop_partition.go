@@ -79,7 +79,7 @@ func (c *Core) broadcastDropPartition(ctx context.Context, in *milvuspb.DropPart
 			CollectionID:   collMeta.CollectionID,
 			PartitionID:    partID,
 		}).
-		WithBroadcast(channels).
+		WithBroadcast(channels, message.OptBuildBroadcastAckSyncUp()).
 		MustBuildBroadcast()
 	_, err = broadcaster.Broadcast(ctx, msg)
 	return err
@@ -87,17 +87,26 @@ func (c *Core) broadcastDropPartition(ctx context.Context, in *milvuspb.DropPart
 
 func (c *DDLCallback) dropPartitionV1AckCallback(ctx context.Context, result message.BroadcastResultDropPartitionMessageV1) error {
 	header := result.Message.Header()
+	if err := c.checkCollectionNotRestoring(ctx, header.CollectionId); err != nil {
+		return err
+	}
 	body := result.Message.MustBody()
 
-	for vchannel := range result.Results {
-		if funcutil.IsControlChannel(vchannel) {
-			continue
-		}
-		// drop all historical partition data when the vchannel is acknowledged.
-		if err := c.mixCoord.NotifyDropPartition(ctx, vchannel, header.CollectionId, []int64{header.PartitionId}); err != nil {
-			return err
+	// NONE has no shard callback. A replica may also recover shard ACKs
+	// persisted before the restore registered its segments. Reconcile by
+	// partition ID, which is never reused even if the name is recreated.
+	if result.Message.BroadcastHeader().AckMode == message.BroadcastAckModeNone || result.Message.ReplicateHeader() != nil {
+		for vchannel := range result.Results {
+			if funcutil.IsControlChannel(vchannel) {
+				continue
+			}
+			// drop all historical partition data when the vchannel is acknowledged.
+			if err := c.mixCoord.NotifyDropPartition(ctx, vchannel, header.CollectionId, []int64{header.PartitionId}); err != nil {
+				return err
+			}
 		}
 	}
+
 	if err := c.meta.DropPartition(ctx, header.CollectionId, header.PartitionId, result.GetControlChannelResult().TimeTick); err != nil {
 		return err
 	}
@@ -141,4 +150,16 @@ func (t *partitionTombstone) ConfirmCanBeRemoved(ctx context.Context) (bool, err
 
 func (t *partitionTombstone) Remove(ctx context.Context) error {
 	return t.meta.RemovePartition(ctx, t.collectionID, t.partitionID, 0)
+}
+
+// Drop one shard only after its preceding consumers and AckOnce callbacks finish.
+func (c *DDLCallback) dropPartitionV1AckOnceCallback(ctx context.Context, result message.AckResultDropPartitionMessageV1) error {
+	msg := result.Message
+	if funcutil.IsControlChannel(msg.VChannel()) || msg.BroadcastHeader().AckMode == message.BroadcastAckModeNone {
+		return nil
+	}
+	if err := c.checkCollectionNotRestoring(ctx, msg.Header().CollectionId); err != nil {
+		return err
+	}
+	return c.mixCoord.NotifyDropPartition(ctx, msg.VChannel(), msg.Header().CollectionId, []int64{msg.Header().PartitionId})
 }

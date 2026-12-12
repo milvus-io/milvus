@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/anypb"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
@@ -117,11 +118,16 @@ type broadcastTask struct {
 	messageTypeWithVersion message.MessageTypeWithVersion  // immutable after construction; safe to read without mu.
 	idempotencyScope       string                          // immutable; MarkIgnore only changes the replication header.
 	task                   *streamingpb.BroadcastTask
-	dirty                  bool // a flag to indicate that the task has been modified and needs to be saved into the recovery info.
+	anchor                 DataViewAnchor
+	pendingAckDataVersion  map[string]dataViewPin
+	dataViewPins           map[string]func()
+	pendingAckMeta         map[string]*anypb.Any    // successful callbacks retained across uncertain saves.
+	ackOnceInFlight        map[string]chan struct{} // protected by mu; business work runs outside mu.
+	dirty                  bool                     // a flag to indicate that the task has been modified and needs to be saved into the recovery info.
 	done                   chan struct{}
 	allAcked               chan struct{}
 	allAckedClosed         bool
-	guards                 *lockGuards
+	guards                 *lockGuards // set before publication, retained through durable completion.
 	ackCallbackScheduler   *ackCallbackScheduler
 	// a flag to indicate that the join ack callback is scheduled.
 	joinAckCallbackScheduled bool
@@ -178,6 +184,7 @@ func (b *broadcastTask) broadcastResult() (message.BroadcastMutableMessage, map[
 			MessageID:              message.MustUnmarshalMessageID(cp.MessageId),
 			LastConfirmedMessageID: message.MustUnmarshalMessageID(cp.LastConfirmedMessageId),
 			TimeTick:               cp.TimeTick,
+			AckDataVersion:         proto.CloneOf(cp.AckDataVersion),
 		}
 	}
 	return b.msg, result, true
@@ -273,7 +280,7 @@ func (b *broadcastTask) MessageTypeWithVersion() message.MessageTypeWithVersion 
 }
 
 // PendingSchemaFileResourceSnapshot returns the collection and file resource
-// IDs referenced by a CreateCollection or AlterCollection task that is neither
+// IDs referenced by a collection schema creation/update task that is neither
 // a tombstone nor a tombstone being dropped (DONE).
 func (b *broadcastTask) PendingSchemaFileResourceSnapshot() (int64, []int64, bool) {
 	b.mu.Lock()
@@ -298,6 +305,14 @@ func (b *broadcastTask) PendingSchemaFileResourceSnapshot() (int64, []int64, boo
 		}
 		ids := alterMsg.MustBody().GetUpdates().GetSchema().GetFileResourceIds()
 		return alterMsg.Header().CollectionId, append([]int64(nil), ids...), true
+	case message.MessageTypeRestoreSnapshotV2:
+		restoreMsg := message.MustAsMutableRestoreSnapshotMessageV2(b.msg)
+		collection := restoreMsg.MustBody().GetCollection()
+		if collection == nil {
+			return 0, nil, false // Legacy Restore does not own a creation recipe.
+		}
+		ids := collection.GetCollectionSchema().GetFileResourceIds()
+		return restoreMsg.Header().GetCollectionId(), append([]int64(nil), ids...), true
 	default:
 		return 0, nil, false
 	}
@@ -364,6 +379,9 @@ func (b *broadcastTask) MarkIgnore() error {
 
 // InitializeRecovery initializes the recovery of the broadcast task.
 func (b *broadcastTask) InitializeRecovery(ctx context.Context) error {
+	if err := b.waitResourceAcquisition(ctx); err != nil {
+		return err
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -408,31 +426,117 @@ func (b *broadcastTask) getImmutableMessageFromVChannel(vchannel string, result 
 // Ack acknowledges the message at the specified vchannel.
 // return true if all the vchannels are acked at first time, false if not.
 func (b *broadcastTask) Ack(ctx context.Context, msgs message.ImmutableMessage) (err error) {
-	callback, err := registry.ResolveMessageAckOnceCallback(ctx, b.messageTypeWithVersion)
+	if err := b.waitResourceAcquisition(ctx); err != nil {
+		return err
+	}
+	callback, err := registry.ResolveMessageAckOnceMetaCallback(ctx, b.messageTypeWithVersion)
 	if err != nil {
 		return err
 	}
 
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
 	return b.ack(ctx, callback, msgs)
 }
 
-// ack acknowledges the message at the specified vchannel.
-// Caller must resolve callback before acquiring b.mu and hold b.mu while calling.
-func (b *broadcastTask) ack(ctx context.Context, callback registry.ResolvedMessageAckOnceCallback, msgs ...message.ImmutableMessage) (err error) {
-	isControlChannelAcked := b.copyAndSetAckedCheckpoints(msgs...)
-	if !b.dirty {
-		return nil
-	}
-	// because the incoming ack operation is always with one vchannel at a time or with all the vchannels at once,
-	// so we don't need to filter the vchannel that has been acked.
-	if err := registry.CallResolvedMessageAckOnceCallbacks(ctx, callback, msgs...); err != nil {
+// prepareAckOnce serializes duplicate attempts per shard, without holding the
+// Task mutex during business IO. CChannel can establish order while a shard is
+// waiting for earlier Import/Restore preparation on the coordinator.
+func (b *broadcastTask) prepareAckOnce(ctx context.Context, callback registry.ResolvedMessageAckOnceMetaCallback, msg message.ImmutableMessage) error {
+	channel := msg.VChannel()
+	for {
+		b.mu.Lock()
+		idx := findIdxOfVChannel(channel, b.header().VChannels)
+		if idx < 0 {
+			b.mu.Unlock()
+			panic("ACK channel is not in broadcast")
+		}
+		_, prepared := b.pendingAckMeta[channel]
+		if b.task.AckedCheckpoints[idx].GetTimeTick() != 0 || prepared {
+			b.mu.Unlock()
+			return nil
+		}
+		if done := b.ackOnceInFlight[channel]; done != nil {
+			b.mu.Unlock()
+			select {
+			case <-done:
+				continue
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		if b.ackOnceInFlight == nil {
+			b.ackOnceInFlight = make(map[string]chan struct{})
+		}
+		done := make(chan struct{})
+		b.ackOnceInFlight[channel] = done
+		collectionID, anchor := b.header().DataViewCollectionID, b.anchor
+		replicated := b.task.State == streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_REPLICATED
+		b.mu.Unlock()
+		var metadata *anypb.Any
+		var err error
+		var pin dataViewPin
+		if replicated {
+			err = b.schemaTasks.checkShardCreation(msg)
+		}
+		if err == nil && collectionID > 0 && !funcutil.IsControlChannel(channel) {
+			if anchor == nil {
+				err = merr.WrapErrServiceNotReadyMsg("DataView anchor is not attached")
+			} else {
+				pin.version, pin.release, err = anchor.PinLatest(ctx, collectionID)
+			}
+		}
+		if err == nil && callback != nil {
+			metadata, err = callback(ctx, msg, proto.CloneOf(pin.version))
+		}
+		if err != nil && pin.release != nil {
+			pin.release()
+		}
+		b.mu.Lock()
+		if err == nil {
+			if b.pendingAckMeta == nil {
+				b.pendingAckMeta = make(map[string]*anypb.Any)
+			}
+			b.pendingAckMeta[channel] = metadata
+			if pin.release != nil {
+				if b.pendingAckDataVersion == nil {
+					b.pendingAckDataVersion = make(map[string]dataViewPin)
+				}
+				b.pendingAckDataVersion[channel] = pin
+			}
+		}
+		delete(b.ackOnceInFlight, channel)
+		close(done)
+		b.mu.Unlock()
 		return err
+	}
+}
+
+func (b *broadcastTask) ack(ctx context.Context, callback registry.ResolvedMessageAckOnceMetaCallback, msgs ...message.ImmutableMessage) (err error) {
+	for _, msg := range msgs {
+		if err := b.prepareAckOnce(ctx, callback, msg); err != nil {
+			return err
+		}
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	isControlChannelAcked := b.copyAndSetAckedCheckpoints(msgs...)
+	for channel, metadata := range b.pendingAckMeta {
+		idx := findIdxOfVChannel(channel, b.header().VChannels)
+		if cp := b.task.AckedCheckpoints[idx]; cp.GetTimeTick() != 0 {
+			cp.AckOnceMeta = metadata
+			cp.AckDataVersion = b.pendingAckDataVersion[channel].version
+		}
 	}
 	if err := b.saveTaskIfDirty(ctx, b.Logger()); err != nil {
 		return err
+	}
+	for channel := range b.pendingAckMeta {
+		if b.task.AckedCheckpoints[findIdxOfVChannel(channel, b.header().VChannels)].GetTimeTick() != 0 {
+			if pin, ok := b.pendingAckDataVersion[channel]; ok {
+				b.holdPin(channel, pin.release)
+				delete(b.pendingAckDataVersion, channel)
+			}
+			delete(b.pendingAckMeta, channel)
+		}
 	}
 	allDone := isAllDone(b.task)
 	if (isControlChannelAcked || allDone) && !b.joinAckCallbackScheduled {
@@ -511,6 +615,9 @@ func (b *broadcastTask) copyAndSetAckedCheckpoints(msgs ...message.ImmutableMess
 		if len(task.AckedCheckpoints) == 0 {
 			task.AckedCheckpoints = make([]*streamingpb.AckedCheckpoint, len(b.header().VChannels))
 		}
+		if funcutil.IsControlChannel(vchannel) {
+			isControlChannelAcked = true
+		}
 		if cp := task.AckedCheckpoints[idx]; cp != nil && cp.TimeTick != 0 {
 			// after proto.Clone, the cp is always not nil, so we also need to check the time tick.
 			continue
@@ -560,13 +667,12 @@ func (b *broadcastTask) FastAck(ctx context.Context, broadcastResult map[string]
 
 	// Callback registration may depend on coordinator startup. Never wait for
 	// that future while holding the task lock.
-	callback, err := registry.ResolveMessageAckOnceCallback(ctx, b.messageTypeWithVersion)
+	callback, err := registry.ResolveMessageAckOnceMetaCallback(ctx, b.messageTypeWithVersion)
 	if err != nil {
 		return err
 	}
 
 	b.mu.Lock()
-	defer b.mu.Unlock()
 
 	// because we need to wait for the streamingnode to ack the message,
 	// however, if the message is already write into wal, the message is determined,
@@ -575,6 +681,7 @@ func (b *broadcastTask) FastAck(ctx context.Context, broadcastResult map[string]
 	for vchannel := range broadcastResult {
 		msgs = append(msgs, b.getImmutableMessageFromVChannel(vchannel, broadcastResult[vchannel]))
 	}
+	b.mu.Unlock()
 	return b.ack(ctx, callback, msgs...)
 }
 
@@ -635,21 +742,9 @@ func (b *broadcastTask) MarkAckCallbackDone(ctx context.Context) error {
 	defer b.mu.Unlock()
 	if b.task.State != streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_TOMBSTONE {
 		b.task.State = streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_TOMBSTONE
-		close(b.done)
 		b.dirty = true
 	}
-
-	if err := b.saveTaskIfDirty(ctx, b.Logger()); err != nil {
-		return err
-	}
-
-	if b.guards != nil {
-		// release the resource key lock if done.
-		// if the broadcast task is recovered from the remote cluster by replication,
-		// it doesn't hold the resource key lock, so skip it.
-		b.guards.Unlock()
-	}
-	return nil
+	return b.saveTaskIfDirty(ctx, b.Logger())
 }
 
 // saveTaskIfDirty saves the broadcast task recovery info if the task is dirty.
@@ -660,16 +755,50 @@ func (b *broadcastTask) saveTaskIfDirty(ctx context.Context, logger *mlog.Logger
 	logger = logger.With(mlog.String("state", b.task.State.String()), mlog.Int("ackedVChannelCount", ackedCount(b.task)))
 	if err := resource.Resource().StreamingCatalog().SaveBroadcastTask(ctx, b.header().BroadcastID, b.task); err != nil {
 		logger.Warn(ctx, "save broadcast task failed", mlog.FieldMessage(b.msg), mlog.Err(err))
-		if ctx.Err() == nil {
+		if ctx.Err() == nil && b.header().DataViewCollectionID == 0 {
 			panic("critical error: the save broadcast task is failed before the context is done")
 		}
 		return err
 	}
 	b.dirty = false
+	if b.task.State == streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_TOMBSTONE {
+		b.releaseDataViewPinsLocked()
+		select {
+		case <-b.done:
+		default:
+			close(b.done)
+		}
+	}
+	if b.guards != nil && b.task.State == streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_TOMBSTONE {
+		b.guards.Release()
+	}
 	if b.schemaTasks != nil {
 		b.schemaTasks.update(b)
 	}
 	b.ObserveStateChanged(b.task.State)
 	logger.Info(ctx, "save broadcast task done", mlog.FieldMessage(b.msg))
 	return nil
+}
+
+// waitResourceAcquisition drains prior local critical sections outside the task
+// lock. Pending DDL reservations prevent later local work from overtaking it.
+func (b *broadcastTask) waitResourceAcquisition(ctx context.Context) error {
+	if b.guards == nil {
+		return nil
+	}
+	return b.guards.Wait(ctx)
+}
+
+// AckOnceMetadata returns the committed per-shard results for AckAll. The task's
+// all-ACK signal is published only after the same KV save as these values.
+func (b *broadcastTask) AckOnceMetadata() map[string]*anypb.Any {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	result := make(map[string]*anypb.Any)
+	for i, channel := range b.header().VChannels {
+		if metadata := b.task.AckedCheckpoints[i].GetAckOnceMeta(); metadata != nil {
+			result[channel] = proto.Clone(metadata).(*anypb.Any)
+		}
+	}
+	return result
 }

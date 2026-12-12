@@ -10,6 +10,13 @@ contracts. QueryView placement, SegmentMeta, Balancer, snapshot I/O and physical
 Segment GC have separate owners; the publication and retention interfaces
 between those owners are described below.
 
+Unfinished BARRIER broadcasts retain exact DataView references per business shard.
+CreateSnapshot pins a synchronous LoadableProjection, verifies base IDs, revisions
+and cursors against the metadata read that freezes active L0 IDs, and holds the
+reference through durable TOMBSTONE. Coordinator recovery re-pins before version
+GC starts. Unversioned bases require frozen file descriptions. The Mix fallback
+limitation is recorded in [Snapshot shard capture](../wal/snapshot.md).
+
 ## Model
 
 Every snapshot also carries its supported read `SchemaVersion`. The explicit
@@ -257,13 +264,14 @@ views or unacknowledged publications; this change does not enable that GC protoc
 
 ## Import publication
 
-Coordinator-owned CommitImport callbacks synchronously reconcile the committed
-SegmentMeta projection before marking ImportJob Completed. The collection broadcast
-resource lock orders commits through this durable publication. Failure leaves the
-job Committing and retries idempotently. Load/Refresh owns QueryView Up waiting;
-import completion itself is independent of QN readiness. Pending uncommitted
-imports constrain W advancement without blocking membership publication; see the
-[Transform frontier contract](transform_start_after_timetick.md).
+Coordinator-owned CommitImport uses SyncUp. Each shard AckOnce persists its
+commit fence, enters Committing under ImportMeta's mutex, clears IsImporting for
+that shard, saves its committed marker, and synchronously publishes DataView
+outside the mutex. Later Snapshot AckOnce on that shard therefore sees the import
+even if the final callback has not run. The CChannel-ordered final callback repairs
+legacy fence-only ACKs and marks Completed. Pending transform bounds stay
+conservative until completion; QueryView Up remains a Load/Refresh obligation.
+See the [Transform frontier contract](transform_start_after_timetick.md).
 
 ## Async reconciliation
 
@@ -284,6 +292,16 @@ transactions, text/JSON stats, index publication, schema bump and backfill.
 This path runs outside metadata/Manifest locks after catalog and memory commit,
 and requests DataView recomputation. Metadata-only/no-op reconciliations retain
 the same version when the projected snapshot is unchanged.
+
+`GetCollectionStatistics` measures physical schema backfill against the latest
+published DataView. Each published member contributes to the total, including
+a retired parent serving while its replacement is being indexed. A member is
+consistent when its SegmentMeta carries the collection schema version and any
+positive manifest revision in the view matches the current manifest revision.
+This also gates in-place schema bumps until their new revision is published.
+An empty view has no backfill counts. Collections without a view use the
+legacy SegmentMeta scan. A transient view read error fails the request.
+
 The queue and its worker live inside the Manager: a non-blocking, per-Collection
 deduplicated request (a Collection with a pending request is not queued again),
 drained by a single worker that rebuilds the snapshot against the injected

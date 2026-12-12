@@ -38,7 +38,8 @@ type CollectionSource interface {
 	GetDatabase(dbName string) (*DatabaseInfo, bool)
 
 	// OnCollectionAdded / OnCollectionRemoved register fn, called after a
-	// collection has entered or left the source. fn runs outside the
+	// collection has entered or left the source. Added also signals that a
+	// Restoring collection became Created. fn runs outside the
 	// source's locks, once per event, and must not block.
 	OnCollectionAdded(fn func(collectionID int64))
 	OnCollectionRemoved(fn func(collectionID int64))

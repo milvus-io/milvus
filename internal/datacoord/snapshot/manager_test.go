@@ -113,9 +113,9 @@ func TestSnapshotManager_CreateSnapshot_Success(t *testing.T) {
 	}
 	mockHandler.EXPECT().GenSnapshot(mock.Anything, int64(100), mock.Anything).Return(snapshotData, nil).Once()
 
-	// Mock snapshotMeta methods using mockey
+	// Mock SnapshotMeta methods using mockey
 	mockGetSnapshot := mockey.Mock((*SnapshotMeta).GetSnapshot).To(func(sm *SnapshotMeta, ctx context.Context, collectionID int64, name string) (*datapb.SnapshotInfo, error) {
-		return nil, errors.New("not found") // Name doesn't exist
+		return nil, merr.WrapErrSnapshotNotFound(name) // Name doesn't exist
 	}).Build()
 	defer mockGetSnapshot.UnPatch()
 
@@ -128,12 +128,12 @@ func TestSnapshotManager_CreateSnapshot_Success(t *testing.T) {
 	}).Build()
 	defer mockSaveSnapshot.UnPatch()
 
-	// Create snapshot manager. We need a properly-initialized snapshotMeta so that
+	// Create snapshot manager. We need a properly-initialized SnapshotMeta so that
 	// the unconditional SetSnapshotPending / ClearSnapshotPending calls (required for
 	// GenSnapshot → SaveSnapshot atomicity) don't panic on uninitialized maps.
 	sm := NewSnapshotManager(
 		nil,                             // meta
-		CreateTestSnapshotMetaLoaded(t), // snapshotMeta
+		CreateTestSnapshotMetaLoaded(t), // SnapshotMeta
 		nil,                             // copySegmentMeta
 		mockAllocator,
 		mockHandler,
@@ -278,7 +278,7 @@ func TestSnapshotManager_CreateSnapshot_WithCompactionProtection(t *testing.T) {
 	mockHandler.EXPECT().GenSnapshot(mock.Anything, int64(100), mock.Anything).Return(snapshotData, nil).Once()
 
 	mockGetSnapshot := mockey.Mock((*SnapshotMeta).GetSnapshot).To(func(sm *SnapshotMeta, ctx context.Context, collectionID int64, name string) (*datapb.SnapshotInfo, error) {
-		return nil, errors.New("not found")
+		return nil, merr.WrapErrSnapshotNotFound(name)
 	}).Build()
 	defer mockGetSnapshot.UnPatch()
 
@@ -313,7 +313,7 @@ func TestSnapshotManager_CreateSnapshot_WithCompactionProtection(t *testing.T) {
 func TestSnapshotManager_CreateSnapshot_DuplicateName(t *testing.T) {
 	ctx := context.Background()
 
-	// Mock snapshotMeta.GetSnapshot to return existing snapshot
+	// Mock SnapshotMeta.GetSnapshot to return existing snapshot
 	mockGetSnapshot := mockey.Mock((*SnapshotMeta).GetSnapshot).To(func(sm *SnapshotMeta, ctx context.Context, collectionID int64, name string) (*datapb.SnapshotInfo, error) {
 		return &datapb.SnapshotInfo{Id: 1, Name: name}, nil // Name already exists
 	}).Build()
@@ -348,9 +348,9 @@ func TestSnapshotManager_CreateSnapshot_AllocatorError(t *testing.T) {
 	expectedErr := errors.New("allocator error")
 	mockAllocator.EXPECT().AllocID(mock.Anything).Return(int64(0), expectedErr).Once()
 
-	// Mock snapshotMeta.GetSnapshot to return not found
+	// Mock SnapshotMeta.GetSnapshot to return not found
 	mockGetSnapshot := mockey.Mock((*SnapshotMeta).GetSnapshot).To(func(sm *SnapshotMeta, ctx context.Context, collectionID int64, name string) (*datapb.SnapshotInfo, error) {
-		return nil, errors.New("not found")
+		return nil, merr.WrapErrSnapshotNotFound(name)
 	}).Build()
 	defer mockGetSnapshot.UnPatch()
 
@@ -386,9 +386,9 @@ func TestSnapshotManager_CreateSnapshot_GenSnapshotError(t *testing.T) {
 	expectedErr := errors.New("gen snapshot error")
 	mockHandler.EXPECT().GenSnapshot(mock.Anything, int64(100), mock.Anything).Return(nil, expectedErr).Once()
 
-	// Mock snapshotMeta.GetSnapshot to return not found
+	// Mock SnapshotMeta.GetSnapshot to return not found
 	mockGetSnapshot := mockey.Mock((*SnapshotMeta).GetSnapshot).To(func(sm *SnapshotMeta, ctx context.Context, collectionID int64, name string) (*datapb.SnapshotInfo, error) {
-		return nil, errors.New("not found")
+		return nil, merr.WrapErrSnapshotNotFound(name)
 	}).Build()
 	defer mockGetSnapshot.UnPatch()
 
@@ -426,9 +426,9 @@ func TestSnapshotManager_CreateSnapshot_SaveError(t *testing.T) {
 	}
 	mockHandler.EXPECT().GenSnapshot(mock.Anything, int64(100), mock.Anything).Return(snapshotData, nil).Once()
 
-	// Mock snapshotMeta methods
+	// Mock SnapshotMeta methods
 	mockGetSnapshot := mockey.Mock((*SnapshotMeta).GetSnapshot).To(func(sm *SnapshotMeta, ctx context.Context, collectionID int64, name string) (*datapb.SnapshotInfo, error) {
-		return nil, errors.New("not found")
+		return nil, merr.WrapErrSnapshotNotFound(name)
 	}).Build()
 	defer mockGetSnapshot.UnPatch()
 
@@ -470,7 +470,7 @@ func TestSnapshotManager_CreateSnapshot_ClearsSnapshotPendingOnGenSnapshotError(
 	mockHandler.EXPECT().GenSnapshot(mock.Anything, int64(100), mock.Anything).Return(nil, expectedErr).Once()
 
 	mockGetSnapshot := mockey.Mock((*SnapshotMeta).GetSnapshot).To(func(sm *SnapshotMeta, ctx context.Context, collectionID int64, name string) (*datapb.SnapshotInfo, error) {
-		return nil, errors.New("not found")
+		return nil, merr.WrapErrSnapshotNotFound(name)
 	}).Build()
 	defer mockGetSnapshot.UnPatch()
 
@@ -508,7 +508,7 @@ func TestSnapshotManager_CreateSnapshot_ClearsSnapshotPendingOnSaveError(t *test
 	mockHandler.EXPECT().GenSnapshot(mock.Anything, int64(100), mock.Anything).Return(snapshotData, nil).Once()
 
 	mockGetSnapshot := mockey.Mock((*SnapshotMeta).GetSnapshot).To(func(sm *SnapshotMeta, ctx context.Context, collectionID int64, name string) (*datapb.SnapshotInfo, error) {
-		return nil, errors.New("not found")
+		return nil, merr.WrapErrSnapshotNotFound(name)
 	}).Build()
 	defer mockGetSnapshot.UnPatch()
 
@@ -561,7 +561,7 @@ func TestSnapshotManager_CreateSnapshot_PendingHeldEvenWithoutLongTermProtection
 	mockHandler.EXPECT().GenSnapshot(mock.Anything, int64(100), mock.Anything).Return(snapshotData, nil).Once()
 
 	mockGetSnapshot := mockey.Mock((*SnapshotMeta).GetSnapshot).To(func(sm *SnapshotMeta, ctx context.Context, collectionID int64, name string) (*datapb.SnapshotInfo, error) {
-		return nil, errors.New("not found")
+		return nil, merr.WrapErrSnapshotNotFound(name)
 	}).Build()
 	defer mockGetSnapshot.UnPatch()
 
@@ -604,7 +604,7 @@ func TestSnapshotManager_CreateSnapshot_ClearsSnapshotPendingOnAllocError(t *tes
 	mockAllocator.EXPECT().AllocID(mock.Anything).Return(int64(0), expectedErr).Once()
 
 	mockGetSnapshot := mockey.Mock((*SnapshotMeta).GetSnapshot).To(func(sm *SnapshotMeta, ctx context.Context, collectionID int64, name string) (*datapb.SnapshotInfo, error) {
-		return nil, errors.New("not found")
+		return nil, merr.WrapErrSnapshotNotFound(name)
 	}).Build()
 	defer mockGetSnapshot.UnPatch()
 
@@ -1352,6 +1352,62 @@ func TestSnapshotManager_BuildChannelMapping_Success(t *testing.T) {
 	assert.Equal(t, originalChannels, snapshotData.Collection.GetVirtualChannelNames())
 }
 
+func TestSnapshotManager_BuildChannelMapping_PreservesRoutingOrder(t *testing.T) {
+	// Different channel loads can assign the two collections different physical
+	// channel orders. The metadata arrays still define their routing indexes.
+	for _, targetChannels := range [][]string{
+		{"dml_0_200v0", "dml_1_200v1"},
+		{"replica_2_200v0", "replica_10_200v1"},
+	} {
+		t.Run(targetChannels[0], func(t *testing.T) {
+			source := []string{"dml_1_100v0", "dml_0_100v1"}
+			data := &snapshotstorage.SnapshotData{
+				Collection: &datapb.CollectionDescription{VirtualChannelNames: source},
+				Segments:   []*datapb.SegmentDescription{{SegmentId: 1, ChannelName: source[0]}},
+			}
+			sm := &Manager{getChannelsByCollectionID: func(context.Context, int64) ([]meta.RWChannel, error) {
+				return []meta.RWChannel{&meta.ChannelMeta{Name: targetChannels[1]}, &meta.ChannelMeta{Name: targetChannels[0]}}, nil
+			}}
+			mapping, err := sm.buildChannelMapping(t.Context(), data, 200)
+			require.NoError(t, err)
+			for shard := range source {
+				require.Equal(t, targetChannels[shard], mapping[source[shard]])
+			}
+			require.Equal(t, []string{"dml_1_100v0", "dml_0_100v1"}, data.Collection.GetVirtualChannelNames())
+		})
+	}
+}
+
+func TestSnapshotManager_BuildChannelMapping_InvalidShardIndexes(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		source, target []string
+	}{
+		{"invalid source", []string{"invalid"}, []string{"p_200v0"}},
+		{"invalid target", []string{"p_100v0"}, []string{"invalid"}},
+		{"duplicate target", []string{"p_100v0", "q_100v1"}, []string{"p_200v0", "q_200v0"}},
+		{"duplicate source", []string{"p_100v0", "q_100v0"}, []string{"p_200v0", "q_200v1"}},
+		{"different indexes", []string{"p_100v0"}, []string{"p_200v1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sm := &Manager{getChannelsByCollectionID: func(context.Context, int64) ([]meta.RWChannel, error) {
+				channels := make([]meta.RWChannel, len(tc.target))
+				for i, name := range tc.target {
+					channels[i] = &meta.ChannelMeta{Name: name}
+				}
+				return channels, nil
+			}}
+			data := &snapshotstorage.SnapshotData{
+				Collection: &datapb.CollectionDescription{VirtualChannelNames: tc.source},
+				Segments:   []*datapb.SegmentDescription{{SegmentId: 1}},
+			}
+			mapping, err := sm.buildChannelMapping(t.Context(), data, 200)
+			require.Error(t, err)
+			require.Nil(t, mapping)
+		})
+	}
+}
+
 func TestSnapshotManager_BuildChannelMapping_EmptySegments(t *testing.T) {
 	ctx := context.Background()
 
@@ -1441,7 +1497,7 @@ func TestRestoreSnapshot_ValidationFailsCloseBroadcasterBeforeRollback(t *testin
 	// Track call order
 	var callOrder []string
 
-	// Mock snapshotMeta.GetSnapshot (Phase 0 TOCTOU re-check) to succeed.
+	// Mock SnapshotMeta.GetSnapshot (Phase 0 TOCTOU re-check) to succeed.
 	mGet := mockey.Mock((*SnapshotMeta).PinSnapshot).Return(int64(42), 1, nil).Build()
 	defer mGet.UnPatch()
 	mUnpin := mockey.Mock((*SnapshotMeta).UnpinSnapshot).Return(int64(0), "", 0, nil).Build()
@@ -1785,6 +1841,44 @@ func TestRestoreSnapshot_FailurePathUnpinsWithCorrectPinID(t *testing.T) {
 	assert.Equal(t, []int64{expectedPinID}, unpinCalls, "failure path must unpin with the pinID from PinSnapshot")
 }
 
+func TestCanceledRestoreReleasesPermanentPin(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	meta := NewReplicaSnapshotTestMeta(t)
+	require.NoError(t, meta.SaveSnapshot(ctx, ReplicaSnapshotTestData()))
+	manager := &Manager{snapshotMeta: meta, meta: NewRestoreAbsentTargetMeta(), CollectionRestorer: struct{ RestoreCollectionManager }{}}
+
+	read := mockey.Mock((*Manager).ReadSnapshotData).To(func(_ *Manager, readCtx context.Context, id int64, name string) (*snapshotstorage.SnapshotData, error) {
+		info, err := meta.GetSnapshot(readCtx, id, name)
+		require.NoError(t, err)
+		require.Len(t, info.GetPinIds(), 1)
+		require.Empty(t, info.GetPinExpireAtMs())
+		cancel()
+		return nil, readCtx.Err()
+	}).Build()
+	defer read.UnPatch()
+	var unpin func(*SnapshotMeta, context.Context, int64) (int64, string, int, error)
+	cleanup := mockey.Mock((*SnapshotMeta).UnpinSnapshot).Origin(&unpin).To(func(m *SnapshotMeta, cleanupCtx context.Context, pin int64) (int64, string, int, error) {
+		require.NoError(t, cleanupCtx.Err())
+		deadline, bounded := cleanupCtx.Deadline()
+		require.True(t, bounded)
+		require.LessOrEqual(t, time.Until(deadline), 10*time.Second)
+		return unpin(m, cleanupCtx, pin)
+	}).Build()
+	defer cleanup.UnPatch()
+
+	_, err := manager.RestoreSnapshot(ctx, 100, "snapshot", "target", "default",
+		func(context.Context, int64, string, string, string) (broadcaster.BroadcastAPI, error) {
+			return &mockBroadcastAPI{closeFn: func() {}}, nil
+		}, nil, nil, nil)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, 1, cleanup.Times())
+	stored, err := meta.catalog.ListSnapshots(t.Context())
+	require.NoError(t, err)
+	require.Len(t, stored, 1)
+	require.Empty(t, stored[0].GetPinIds())
+}
+
 // TestRestoreSnapshot_PostPhase2FailurePathsUnpinAndRollback drives each phase
 // past Phase 0 pin success and then fails it, asserting: (a) the deferred Unpin
 // is invoked once with the correct pinID, (b) if a target collection was created,
@@ -2120,7 +2214,7 @@ func TestCreateRestoreJob_ExternalPersistsSourceLocationAndSkipsLocalSegmentLook
 }
 
 // TestSnapshotManager_HasActivePins_Delegation verifies the manager-layer wrapper
-// delegates to snapshotMeta.HasActivePins and propagates both result and error.
+// delegates to SnapshotMeta.HasActivePins and propagates both result and error.
 func TestSnapshotManager_HasActivePins_Delegation(t *testing.T) {
 	ctx := context.Background()
 
@@ -2507,7 +2601,7 @@ func TestSnapshotManager_ReadSnapshotData_Success(t *testing.T) {
 		},
 	}
 
-	// Mock snapshotMeta.ReadSnapshotData
+	// Mock SnapshotMeta.ReadSnapshotData
 	mockRead := mockey.Mock((*SnapshotMeta).ReadSnapshotData).To(func(
 		sm *SnapshotMeta,
 		ctx context.Context,
@@ -2536,7 +2630,7 @@ func TestSnapshotManager_ReadSnapshotData_NotFound(t *testing.T) {
 
 	expectedErr := errors.New("snapshot not found")
 
-	// Mock snapshotMeta.ReadSnapshotData to return error
+	// Mock SnapshotMeta.ReadSnapshotData to return error
 	mockRead := mockey.Mock((*SnapshotMeta).ReadSnapshotData).To(func(
 		sm *SnapshotMeta,
 		ctx context.Context,
@@ -3399,7 +3493,7 @@ func TestSnapshotManager_DropSnapshotsByCollection_Error(t *testing.T) {
 func TestSnapshotManager_DropSnapshotsByCollection_NoSnapshots(t *testing.T) {
 	ctx := context.Background()
 
-	// When no snapshots exist for the collection, snapshotMeta returns nil
+	// When no snapshots exist for the collection, SnapshotMeta returns nil
 	mockDrop := mockey.Mock((*SnapshotMeta).DropSnapshotsByCollection).Return([]string(nil), nil).Build()
 	defer mockDrop.UnPatch()
 
@@ -5749,16 +5843,16 @@ func TestSnapshotManager_RestoreExternalData_DeterministicMappingErrorsCreateFai
 				SnapshotInfo: &datapb.SnapshotInfo{Name: "snapshot-1", CollectionId: 100},
 				Collection: &datapb.CollectionDescription{
 					Partitions:          map[string]int64{"source-partition": 10},
-					VirtualChannelNames: []string{"declared-channel"},
+					VirtualChannelNames: []string{"source_100v0"},
 				},
 				Segments: []*datapb.SegmentDescription{{
 					SegmentId:   1,
 					PartitionId: 10,
-					ChannelName: "missing-channel",
+					ChannelName: "source_100v1",
 				}},
 			},
 			targetPartitions: map[string]int64{"source-partition": 20},
-			targetChannels:   []meta.RWChannel{&meta.ChannelMeta{Name: "target-channel"}},
+			targetChannels:   []meta.RWChannel{&meta.ChannelMeta{Name: "target_200v0"}},
 			reason:           "restore job creation failed",
 		},
 	}

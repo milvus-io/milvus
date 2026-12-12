@@ -50,10 +50,12 @@ func (c *Core) broadcastTruncateCollection(ctx context.Context, req *milvuspb.Tr
 	}
 	body := &messagespb.TruncateCollectionMessageBody{}
 
+	// Keep suffix Flush behind shard retirement; otherwise compaction could
+	// merge pre-cut and post-cut data before this shard’s AckOnce drops it.
 	msg := message.NewTruncateCollectionMessageBuilderV2().
 		WithHeader(header).
 		WithBody(body).
-		WithBroadcast(coll.VirtualChannelNames, message.OptBuildBroadcastAckSyncUp()).
+		WithBroadcast(coll.VirtualChannelNames, message.OptBuildBroadcastAckBarrier()).
 		MustBuildBroadcast()
 	if _, err := broadcaster.Broadcast(ctx, msg); err != nil {
 		return err
@@ -66,6 +68,10 @@ func (c *DDLCallback) truncateCollectionV2AckCallback(ctx context.Context, resul
 	msg := result.Message
 	header := msg.Header()
 
+	if err := c.checkCollectionNotRestoring(ctx, header.CollectionId); err != nil {
+		return err
+	}
+
 	flushTsList := make(map[string]uint64)
 	for vchannel, result := range result.Results {
 		if funcutil.IsControlChannel(vchannel) {
@@ -75,7 +81,8 @@ func (c *DDLCallback) truncateCollectionV2AckCallback(ctx context.Context, resul
 		flushTsList[vchannel] = flushTs
 	}
 
-	// Drop segments that were updated before the flush timestamp
+	// Reconcile legacy tasks whose shard ACK was persisted before shard-local
+	// truncation was introduced. Reapplying the same per-channel cut is idempotent.
 	if err := c.mixCoord.DropSegmentsByTime(ctx, header.CollectionId, flushTsList); err != nil {
 		return merr.Wrap(err, "when dropping segments by time")
 	}
@@ -98,6 +105,9 @@ func (c *DDLCallback) truncateCollectionV2AckCallback(ctx context.Context, resul
 // truncateCollectionV2AckOnceCallback is called when the truncate collection message is acknowledged once
 func (c *DDLCallback) truncateCollectionV2AckOnceCallback(ctx context.Context, result message.AckResultTruncateCollectionMessageV2) error {
 	msg := result.Message
+	if funcutil.IsControlChannel(msg.VChannel()) {
+		return nil
+	}
 	// When the ack callback of truncate collection operation is executing,
 	// the compaction and flush operation may be executed in parallel.
 	// So if some vchannel flush a new segment which order after the truncate collection operation,
@@ -112,5 +122,5 @@ func (c *DDLCallback) truncateCollectionV2AckOnceCallback(ctx context.Context, r
 		}
 		return merr.Wrap(err, "when beginning truncate collection")
 	}
-	return nil
+	return c.mixCoord.DropSegmentsByTime(ctx, collectionID, map[string]uint64{msg.VChannel(): msg.TimeTick()})
 }

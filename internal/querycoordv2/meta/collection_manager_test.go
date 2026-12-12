@@ -27,6 +27,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metacache/metacachetest"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -101,5 +102,15 @@ func TestCollectionManager_GetCollectionLoadInfo(t *testing.T) {
 			assert.ElementsMatch(t, tc.wantRGs, rgs)
 			assert.Equal(t, tc.wantReplicas, replicas)
 		})
+	}
+}
+
+func TestRestoringCollectionRemainsRetriable(t *testing.T) {
+	store := metacache.NewMetaStore(nil)
+	manager := NewCollectionManager(store)
+	store.PutCollection(&metacache.CollectionInfo{ID: 1000, State: etcdpb.CollectionState_CollectionRestoring})
+	for range 3 {
+		_, err := manager.GetCollectionInfo(1000)
+		assert.ErrorIs(t, err, merr.ErrServiceNotReady)
 	}
 }

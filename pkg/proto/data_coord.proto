@@ -1384,6 +1384,8 @@ message QueryCopySegmentResponse {
   string reason = 4;
   repeated CopySegmentResult segment_results = 5;  // Complete segment and index metadata
   int64 slots = 6;
+  // Execution error, separate from the Query RPC status. Absent on older workers.
+  common.Status failure_status = 7;
 }
 
 message DropCopySegmentRequest {
@@ -1576,6 +1578,7 @@ message CopySegmentJob {
   map<string, string> channel_mapping = 25; // Source -> target channels for idempotent segment registration.
   // Stable plan identities for restore-owned L0 materialization, keyed by channel/partition.
   map<string, int64> restore_compaction_plans = 26;
+  int64 snapshot_id = 27; // Source snapshot identity, retained across asynchronous job recovery.
 }
 
 message ImportJob {
@@ -2204,6 +2207,19 @@ message SnapshotInfo {
   // Per-channel snapshot boundaries. Each position records the seek point used
   // to decide which segments from that channel are included in the snapshot.
   repeated msg.MsgPosition channel_seek_positions = 13;
+}
+
+// Local AckOnce result, packed as Any in the BroadcastTask ACK checkpoint.
+// metadata_path names immutable descriptors; the unfinished task owns GC protection.
+message SnapshotShardCapture {
+  int64 snapshot_id = 1;
+  int64 collection_id = 2;
+  string vchannel = 3;
+  msg.MsgPosition local_cut = 4;
+  string source_cluster_id = 5;
+  uint64 source_time_tick = 6;
+  string metadata_path = 7;
+  repeated int64 l0_segment_ids = 8;
 }
 
 // StorageV2SegmentManifest maps a segment ID to its plain manifest object path.

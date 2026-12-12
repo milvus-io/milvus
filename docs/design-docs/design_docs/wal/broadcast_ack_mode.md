@@ -53,3 +53,22 @@ bool. Older consumers therefore enforce SYNC_UP for either value. Deploy
 BARRIER-capable consumers before relying on suffix isolation.
 
 See [Broadcast ACK module](broadcast_ack_module.md) for lane ordering and retry.
+
+## Snapshot integration
+
+CreateSnapshot and TruncateCollection select BARRIER on each business VChannel.
+A BARRIER broadcast may set `data_view_collection_id` to pin a local DataVersion
+for each business VChannel. The control channel only orders callbacks. Failed
+AckOnce releases its tentative pin. Successful preparation retains the same
+version and metadata across uncertain KV saves. Both commit in one checkpoint.
+MixCoord reacquires exact versions after DataCoord initialization and before GC
+starts. Durable TOMBSTONE releases the task pins. Replication carries the
+collection ID, and each cluster captures its own versions and L0 IDs.
+
+CreateSnapshot holds the barrier while a single metadata read checks the
+pinned base revisions and selects the active L0 IDs. Only shards with
+unversioned bases write private file descriptions. See [Snapshot shard capture](snapshot.md).
+
+Key packages: `pkg/streaming/util/message`, `streamingcoord/server/broadcaster`,
+`wal/interceptors/lock`, `wal/interceptors/shard`, `wal/recovery`,
+`wal/vchannel`, `wal/vchannel/l0materializer` and `wal/moduleapi`.

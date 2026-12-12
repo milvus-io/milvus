@@ -1,16 +1,27 @@
 """CDC contracts at object storage, external refresh and snapshot boundaries."""
 
 import io
+import json
+import logging
 
 import pytest
+import requests
 from common.common_type import CaseLabel
 from common.external_table_common import build_external_source, build_external_spec, get_minio_config, new_minio_client
 from common.minio_comm import file_resource_path
 from pymilvus import DataType, MilvusException
+from pymilvus.bulk_writer import bulk_import, get_import_progress
 from pymilvus.client.types import LoadState
 from pymilvus.grpc_gen import milvus_pb2
 
-from .contract_helpers import assert_index_sync, logical_index, rows_equal, rpc
+from .contract_helpers import (
+    assert_index_sync,
+    assert_restore_identity,
+    logical_index,
+    rows_equal,
+    rpc,
+    snapshot_identity,
+)
 
 pytestmark = pytest.mark.tags(CaseLabel.CDC, CaseLabel.L3)
 
@@ -208,8 +219,7 @@ class TestCDCStorageAPI:
         c.assert_rows(canary, c.data())
         assert [state(client) for client in (c.upstream, c.downstream)] == before
 
-    def test_external_snapshot_restore_does_not_replicate_destination(self, cdc_contract, storage):
-        """Export and restore on the primary; keep the destination local while source DML replicates."""
+    def test_snapshot_export_and_external_restore_replicate_data(self, cdc_contract, storage):
         c = cdc_contract
         configs, _, prefix = storage
         name = c.collection()
@@ -241,7 +251,7 @@ class TestCDCStorageAPI:
         c.wait(complete, "snapshot export")
         assert completed[0].snapshot_metadata_uri
         c.control_barrier()
-        assert snapshot not in c.downstream.list_snapshots(name)
+        assert snapshot_identity(c.upstream, snapshot, name) == snapshot_identity(c.downstream, snapshot, name)
         restored = c.name("external_restore")
         c.request.addfinalizer(lambda: c.upstream.drop_collection(restored))
         response = rpc(
@@ -255,10 +265,15 @@ class TestCDCStorageAPI:
         )
 
         def restored_complete():
-            info = c.upstream.get_restore_snapshot_state(response.job_id)
-            assert info.state == "RestoreSnapshotCompleted", info
+            for client in (c.upstream, c.downstream):
+                info = client.get_restore_snapshot_state(response.job_id)
+                assert info.state == "RestoreSnapshotCompleted", info
+                assert info.job_id == response.job_id
 
         c.wait(restored_complete, "external snapshot restore")
+        c.sync_schema(restored)
+        assert_restore_identity(c.upstream, c.downstream, restored)
+        assert_index_sync(c.upstream, c.downstream, restored, "vector", c.timeout)
         source = c.upstream.describe_collection(name)
         target = c.upstream.describe_collection(restored)
         assert target["fields"] == source["fields"]
@@ -267,18 +282,121 @@ class TestCDCStorageAPI:
         )
         c.upstream.load_collection(restored)
         c.control_barrier()
-        c.wait(lambda: rows_equal(c.upstream, restored, c.data()), "primary external restore rows")
-        assert not c.downstream.has_collection(restored, timeout=10)
-        assert response.job_id not in [info.job_id for info in c.downstream.list_restore_snapshot_jobs(timeout=10)]
-        assert any(
-            info.job_id == response.job_id
-            for info in c.upstream.list_restore_snapshot_jobs(collection_name=restored, timeout=10)
-        )
+        c.assert_rows(restored, c.data())
+        for client in (c.upstream, c.downstream):
+            assert any(
+                info.job_id == response.job_id
+                for info in client.list_restore_snapshot_jobs(collection_name=restored, timeout=10)
+            )
         new_rows = c.data(100)
-        # The entire restore recipe is local, including destination creation.
-        # Exercise continued CDC on the independently replicated source collection.
-        c.upstream.insert(name, new_rows)
-        c.assert_rows(name, c.data() + new_rows)
-        rows_equal(c.upstream, restored, c.data())
-        assert not c.downstream.has_collection(restored, timeout=10)
-        assert response.job_id not in [info.job_id for info in c.downstream.list_restore_snapshot_jobs(timeout=10)]
+        c.upstream.insert(restored, new_rows)
+        c.assert_rows(restored, c.data() + new_rows)
+
+
+class TestCDCSnapshotShardOrder:
+    @pytest.mark.parametrize("preceding", ["import", "truncate", "drop_partition"])
+    def test_snapshot_after_shard_mutation(self, cdc_contract, storage, preceding, upstream_rest_uri, upstream_token):
+        """A later shard cut includes prior commits and excludes prior retirements."""
+        c = cdc_contract
+        name = c.name("shard_cut")
+        c.request.addfinalizer(lambda: c.upstream.drop_collection(name))
+        c.upstream.create_collection(name, schema=c.schema(), shards_num=2, consistency_level="Strong")
+        indexes = c.upstream.prepare_index_params()
+        indexes.add_index("vector", index_type="FLAT", metric_type="L2")
+        c.upstream.create_index(name, indexes)
+        rows = c.data(0, 128)
+        expected = rows
+        if preceding == "import":
+            configs, stores, prefix = storage
+            path = prefix + "/rows.json"
+            payload = json.dumps(rows).encode()
+            for config, store in zip(configs, stores):
+                store.put_object(config["bucket"], path, io.BytesIO(payload), len(payload))
+            response = bulk_import(
+                url=upstream_rest_uri,
+                api_key=upstream_token,
+                collection_name=name,
+                files=[[path]],
+                options={"auto_commit": "false"},
+                timeout=30,
+            ).json()
+            assert response["code"] == 0, response
+            job = str(response["data"]["jobId"])
+
+            def state_is(expected_state):
+                progress = get_import_progress(
+                    url=upstream_rest_uri,
+                    api_key=upstream_token,
+                    job_id=job,
+                    timeout=10,
+                ).json()
+                logging.info("snapshot import job=%s progress=%s", job, progress)
+                assert progress["code"] == 0, progress
+                assert progress["data"]["state"] == expected_state, progress
+
+            c.wait(lambda: state_is("Uncommitted"), "source import preparation")
+            committed = requests.post(
+                upstream_rest_uri + "/v2/vectordb/jobs/import/commit",
+                headers={"Authorization": f"Bearer {upstream_token}"},
+                json={"jobId": job},
+                timeout=c.timeout,
+            ).json()
+            assert committed["code"] == 0, committed
+            c.wait(lambda: state_is("Completed"), "source import completion")
+        else:
+            if preceding == "drop_partition":
+                c.upstream.create_partition(name, "removed")
+                c.upstream.insert(name, c.data(1000, 128), partition_name="removed")
+            c.upstream.insert(name, rows)
+            c.upstream.flush(name)
+            if preceding == "truncate":
+                c.upstream.truncate_collection(name, timeout=c.timeout)
+                expected = []
+            else:
+                c.upstream.drop_partition(name, "removed", timeout=c.timeout)
+
+        # Do not wait for replica completion before issuing the following cut.
+        snap = c.name("after_" + preceding)
+        c.request.addfinalizer(lambda: c.upstream.drop_snapshot(snap, name))
+        c.upstream.create_snapshot(snap, name, timeout=c.timeout)
+        identity = snapshot_identity(c.upstream, snap, name)
+
+        def matching_identity():
+            assert snapshot_identity(c.downstream, snap, name) == identity
+
+        c.wait(matching_identity, "replicated snapshot identity")
+        c.upstream.load_collection(name)
+        c.assert_rows(name, expected)
+        if preceding == "import":
+            info = rpc(c.upstream, "GetQuerySegmentInfo", milvus_pb2.GetQuerySegmentInfoRequest(collectionName=name))
+            assert len(info.infos) >= 2, info
+            assert int(c.upstream.get_collection_stats(name)["row_count"]) == len(rows)
+            logging.info("import visible: collection=%s rows=%d segments=%d", name, len(rows), len(info.infos))
+            hits = c.upstream.search(name, data=[rows[0]["vector"]], limit=1)
+            assert hits[0][0]["id"] == 0 and abs(hits[0][0]["distance"]) < 1e-6, hits
+            logging.info("import search top1=%s", hits[0][0])
+        # Later writes must not leak into either frozen snapshot.
+        c.upstream.insert(name, c.data(9000))
+        target = c.name("restored_" + preceding)
+        c.request.addfinalizer(lambda: c.upstream.drop_collection(target))
+        restore = c.upstream.restore_snapshot(snap, name, target, timeout=c.timeout)
+
+        def completed():
+            for client in (c.upstream, c.downstream):
+                state = client.get_restore_snapshot_state(restore)
+                assert state.state == "RestoreSnapshotCompleted", state
+
+        c.wait(completed, "both restores complete")
+        logging.info(
+            "snapshot cut verified: operation=%s identity=%s restore_job=%s target=%s",
+            preceding,
+            identity,
+            restore,
+            target,
+        )
+        assert_restore_identity(c.upstream, c.downstream, target)
+        c.upstream.load_collection(target)
+        c.assert_rows(target, expected)
+        if preceding == "drop_partition":
+            for client in (c.upstream, c.downstream):
+                assert "removed" not in client.list_partitions(target)

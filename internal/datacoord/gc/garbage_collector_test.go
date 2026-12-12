@@ -1182,6 +1182,7 @@ func TestGetAllIndexFilesOfIndex_PathVersions(t *testing.T) {
 	cm.EXPECT().RootPath().Return("root")
 
 	gc := &GarbageCollector{
+		Meta:   meta.NewEmptyTestMeta(),
 		Option: GcOption{Cli: cm},
 	}
 
@@ -1722,7 +1723,7 @@ func TestGarbageCollector_clearETCD(t *testing.T) {
 						FieldID: 1,
 						Binlogs: []*datapb.Binlog{
 							{
-								LogPath: "log1",
+								LogPath: metautil.BuildInsertLogPath("", meta.CollID, meta.PartID, meta.SegID, 1, 1),
 								LogSize: 1024,
 							},
 						},
@@ -1731,7 +1732,7 @@ func TestGarbageCollector_clearETCD(t *testing.T) {
 						FieldID: 2,
 						Binlogs: []*datapb.Binlog{
 							{
-								LogPath: "log2",
+								LogPath: metautil.BuildInsertLogPath("", meta.CollID, meta.PartID, meta.SegID, 2, 2),
 								LogSize: 1024,
 							},
 						},
@@ -1742,7 +1743,7 @@ func TestGarbageCollector_clearETCD(t *testing.T) {
 						FieldID: 1,
 						Binlogs: []*datapb.Binlog{
 							{
-								LogPath: "del_log1",
+								LogPath: metautil.BuildDeltaLogPath("", meta.CollID, meta.PartID, meta.SegID, 3),
 								LogSize: 1024,
 							},
 						},
@@ -1751,7 +1752,7 @@ func TestGarbageCollector_clearETCD(t *testing.T) {
 						FieldID: 2,
 						Binlogs: []*datapb.Binlog{
 							{
-								LogPath: "del_log2",
+								LogPath: metautil.BuildDeltaLogPath("", meta.CollID, meta.PartID, meta.SegID, 4),
 								LogSize: 1024,
 							},
 						},
@@ -1762,7 +1763,7 @@ func TestGarbageCollector_clearETCD(t *testing.T) {
 						FieldID: 1,
 						Binlogs: []*datapb.Binlog{
 							{
-								LogPath: "stats_log1",
+								LogPath: metautil.BuildStatsLogPath("", meta.CollID, meta.PartID, meta.SegID, 1, 5),
 								LogSize: 1024,
 							},
 						},
@@ -2044,7 +2045,7 @@ func TestGarbageCollector_clearETCD(t *testing.T) {
 						FieldID: 1,
 						Binlogs: []*datapb.Binlog{
 							{
-								LogPath: "log1",
+								LogPath: metautil.BuildInsertLogPath("", meta.CollID, meta.PartID, meta.SegID, 1, 1),
 								LogSize: 1024,
 							},
 						},
@@ -2053,7 +2054,7 @@ func TestGarbageCollector_clearETCD(t *testing.T) {
 						FieldID: 2,
 						Binlogs: []*datapb.Binlog{
 							{
-								LogPath: "log2",
+								LogPath: metautil.BuildInsertLogPath("", meta.CollID, meta.PartID, meta.SegID, 2, 2),
 								LogSize: 1024,
 							},
 						},
@@ -2064,7 +2065,7 @@ func TestGarbageCollector_clearETCD(t *testing.T) {
 						FieldID: 1,
 						Binlogs: []*datapb.Binlog{
 							{
-								LogPath: "del_log1",
+								LogPath: metautil.BuildDeltaLogPath("", meta.CollID, meta.PartID, meta.SegID, 3),
 								LogSize: 1024,
 							},
 						},
@@ -2073,7 +2074,7 @@ func TestGarbageCollector_clearETCD(t *testing.T) {
 						FieldID: 2,
 						Binlogs: []*datapb.Binlog{
 							{
-								LogPath: "del_log2",
+								LogPath: metautil.BuildDeltaLogPath("", meta.CollID, meta.PartID, meta.SegID, 4),
 								LogSize: 1024,
 							},
 						},
@@ -2084,7 +2085,7 @@ func TestGarbageCollector_clearETCD(t *testing.T) {
 						FieldID: 1,
 						Binlogs: []*datapb.Binlog{
 							{
-								LogPath: "stats_log1",
+								LogPath: metautil.BuildStatsLogPath("", meta.CollID, meta.PartID, meta.SegID, 1, 5),
 								LogSize: 1024,
 							},
 						},
@@ -2422,6 +2423,8 @@ func TestGarbageCollector_recycleDroppedChannelFlags(t *testing.T) {
 func TestGarbageCollector_removeObjectPool(t *testing.T) {
 	paramtable.Init()
 	cm := mocks.NewChunkManager(t)
+	rootPath := mockey.Mock((*mocks.ChunkManager).RootPath).Return("files").Build()
+	defer rootPath.UnPatch()
 	gc := NewGarbageCollector(
 		nil,
 		nil,
@@ -3287,7 +3290,7 @@ func TestGarbageCollector_DroppedSegmentIndexHelpers(t *testing.T) {
 		strconv.FormatInt(segIdx.PartitionID, 10), strconv.FormatInt(segIdx.SegmentID, 10), "idx-file")
 	assert.Contains(t, indexFiles, expectedIndexFile)
 
-	assert.Nil(t, (&GarbageCollector{}).getAllSegmentIndexSummariesForDroppedSegment(segment.ID))
+	assert.Nil(t, (&GarbageCollector{Meta: meta.NewEmptyTestMeta()}).getAllSegmentIndexSummariesForDroppedSegment(segment.ID))
 	assert.NoError(t, gc.removeDroppedSegmentIndexMeta(ctx, nil))
 	require.NoError(t, gc.removeDroppedSegmentIndexMeta(ctx, segIndexes))
 	assert.Empty(t, dm.IndexMeta.GetAllSegmentIndexSummaries(segment.ID))
@@ -3494,7 +3497,7 @@ func TestGarbageCollector_removeDroppedSegmentFilesV3(t *testing.T) {
 		cm.EXPECT().RootPath().Return("root").Maybe()
 		cm.EXPECT().RemoveWithPrefix(mock.Anything, basePath+"/").Return(nil).Once()
 		cm.EXPECT().Remove(mock.Anything, "root/index_files/40/1/10/2001/idx-file").Return(nil).Once()
-		gc := NewGarbageCollector(nil, nil, GcOption{Cli: cm})
+		gc := NewGarbageCollector(meta.NewEmptyTestMeta(), nil, GcOption{Cli: cm})
 
 		err := gc.RemoveDroppedSegmentFiles(ctx, segment, map[string]struct{}{
 			"root/index_files/40/1/10/2001/idx-file": {},
@@ -3504,7 +3507,7 @@ func TestGarbageCollector_removeDroppedSegmentFilesV3(t *testing.T) {
 
 	t.Run("invalid manifest", func(t *testing.T) {
 		cm := mocks.NewChunkManager(t)
-		gc := NewGarbageCollector(nil, nil, GcOption{Cli: cm})
+		gc := NewGarbageCollector(meta.NewEmptyTestMeta(), nil, GcOption{Cli: cm})
 		invalid := segment.Clone()
 		invalid.ManifestPath = "invalid"
 
@@ -3515,7 +3518,7 @@ func TestGarbageCollector_removeDroppedSegmentFilesV3(t *testing.T) {
 		cm := mocks.NewChunkManager(t)
 		cm.EXPECT().RootPath().Return("root").Maybe()
 		cm.EXPECT().RemoveWithPrefix(mock.Anything, basePath+"/").Return(errors.New("remove failed")).Once()
-		gc := NewGarbageCollector(nil, nil, GcOption{Cli: cm})
+		gc := NewGarbageCollector(meta.NewEmptyTestMeta(), nil, GcOption{Cli: cm})
 
 		assert.Error(t, gc.RemoveDroppedSegmentFiles(ctx, segment, nil))
 	})
@@ -3524,7 +3527,7 @@ func TestGarbageCollector_removeDroppedSegmentFilesV3(t *testing.T) {
 		cm := mocks.NewChunkManager(t)
 		cm.EXPECT().RootPath().Return("root").Maybe()
 		cm.EXPECT().RemoveWithPrefix(mock.Anything, basePath+"/").Return(os.ErrNotExist).Once()
-		gc := NewGarbageCollector(nil, nil, GcOption{Cli: cm})
+		gc := NewGarbageCollector(meta.NewEmptyTestMeta(), nil, GcOption{Cli: cm})
 
 		assert.ErrorIs(t, gc.RemoveDroppedSegmentFiles(ctx, segment, nil), os.ErrNotExist)
 	})
@@ -3536,7 +3539,7 @@ func TestGarbageCollector_removeDroppedSegmentFilesV3(t *testing.T) {
 		// leave basePath - and the manifest inside it, the only thing naming
 		// the surviving index files - untouched for the next cycle.
 		cm.EXPECT().Remove(mock.Anything, "root/index_files/40/1/10/2001/idx-file").Return(errors.New("remove failed")).Once()
-		gc := NewGarbageCollector(nil, nil, GcOption{Cli: cm})
+		gc := NewGarbageCollector(meta.NewEmptyTestMeta(), nil, GcOption{Cli: cm})
 
 		err := gc.RemoveDroppedSegmentFiles(ctx, segment, map[string]struct{}{
 			"root/index_files/40/1/10/2001/idx-file": {},
@@ -3564,7 +3567,7 @@ func TestGarbageCollector_removeDroppedSegmentFilesV3(t *testing.T) {
 			calls = append(calls, prefix)
 			return nil
 		}).Once()
-		gc := NewGarbageCollector(nil, nil, GcOption{Cli: cm})
+		gc := NewGarbageCollector(meta.NewEmptyTestMeta(), nil, GcOption{Cli: cm})
 
 		require.NoError(t, gc.RemoveDroppedSegmentFiles(ctx, segment, map[string]struct{}{
 			"root/index_files/40/1/10/2001/idx-file":  {},
@@ -3627,7 +3630,7 @@ func TestGarbageCollectorRemoveDroppedSegmentFilesRejectsUnsafeLocalManifestRoot
 	ctx := context.Background()
 	root := t.TempDir()
 	cli := storage.NewLocalChunkManager(objectstorage.RootPath(root))
-	gc := &GarbageCollector{Option: GcOption{Cli: cli}}
+	gc := &GarbageCollector{Meta: meta.NewEmptyTestMeta(), Option: GcOption{Cli: cli}}
 	sentinelPath := path.Join(root, "sentinel")
 	require.NoError(t, cli.Write(ctx, sentinelPath, []byte("keep")))
 
@@ -3661,7 +3664,7 @@ func TestGarbageCollectorRemoveDroppedSegmentFilesUsesSegmentBoundary(t *testing
 	ctx := context.Background()
 	root := t.TempDir()
 	cli := storage.NewLocalChunkManager(objectstorage.RootPath(root))
-	gc := &GarbageCollector{Option: GcOption{Cli: cli}}
+	gc := &GarbageCollector{Meta: meta.NewEmptyTestMeta(), Option: GcOption{Cli: cli}}
 	segmentFile := path.Join(root, "files/insert_log/100/10/2001/data")
 	siblingFile := path.Join(root, "files/insert_log/100/10/20010/data")
 	require.NoError(t, cli.Write(ctx, segmentFile, []byte("remove")))
@@ -3689,7 +3692,7 @@ func TestGarbageCollectorRemoveDroppedSegmentFilesRejectsForeignLocalRoot(t *tes
 	testRoot := t.TempDir()
 	root := path.Join(testRoot, "owned")
 	cli := storage.NewLocalChunkManager(objectstorage.RootPath(root))
-	gc := &GarbageCollector{Option: GcOption{Cli: cli}}
+	gc := &GarbageCollector{Meta: meta.NewEmptyTestMeta(), Option: GcOption{Cli: cli}}
 	for _, otherRoot := range []string{path.Join(testRoot, "other"), root + "-other"} {
 		t.Run(path.Base(otherRoot), func(t *testing.T) {
 			basePath := path.Join(otherRoot, "insert_log/100/10/2001")
@@ -3716,7 +3719,7 @@ func TestGarbageCollectorRemoveDroppedSegmentFilesLocalFilesystemRoot(t *testing
 	require.NoError(t, err)
 	basePath := path.Join(testRoot, "insert_log/100/10/2001")
 	cli := storage.NewLocalChunkManager(objectstorage.RootPath("/"))
-	gc := &GarbageCollector{Option: GcOption{Cli: cli}}
+	gc := &GarbageCollector{Meta: meta.NewEmptyTestMeta(), Option: GcOption{Cli: cli}}
 	filePath := path.Join(basePath, "data")
 	require.NoError(t, cli.Write(ctx, filePath, []byte("remove")))
 	segment := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
@@ -3734,7 +3737,7 @@ func TestGarbageCollectorRemoveDroppedSegmentFilesAllowsMissingLocalSuffix(t *te
 			ctx := context.Background()
 			root := t.TempDir()
 			cli := storage.NewLocalChunkManager(objectstorage.RootPath(root))
-			gc := NewGarbageCollector(nil, nil, GcOption{Cli: cli})
+			gc := NewGarbageCollector(meta.NewEmptyTestMeta(), nil, GcOption{Cli: cli})
 			require.NoError(t, os.MkdirAll(path.Join(root, existingSuffix), 0o755))
 			basePath := path.Join(root, "insert_log/100/10/2001")
 			segment := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
@@ -3800,14 +3803,14 @@ func TestGarbageCollectorRemoveDroppedSegmentFilesRejectsInvalidConfiguredRoot(t
 	}}
 	t.Run("relative local root", func(t *testing.T) {
 		cli := storage.NewLocalChunkManager(objectstorage.RootPath("data"))
-		gc := &GarbageCollector{Option: GcOption{Cli: cli}}
+		gc := &GarbageCollector{Meta: meta.NewEmptyTestMeta(), Option: GcOption{Cli: cli}}
 		segment.ManifestPath = packed.MarshalManifestPath(path.Join(t.TempDir(), "insert_log/100/10/2001"), 1)
 		require.ErrorIs(t, gc.RemoveDroppedSegmentFiles(context.Background(), segment, nil), merr.ErrDataIntegrity)
 	})
 	for _, root := range []string{"/", "/files", "s3://bucket/files"} {
 		t.Run(fmt.Sprintf("remote_root_%q", root), func(t *testing.T) {
 			cli := &gcRootedChunkManager{root: root}
-			gc := &GarbageCollector{Option: GcOption{Cli: cli}}
+			gc := &GarbageCollector{Meta: meta.NewEmptyTestMeta(), Option: GcOption{Cli: cli}}
 			segment.ManifestPath = packed.MarshalManifestPath("files/insert_log/100/10/2001", 1)
 			require.ErrorIs(t, gc.RemoveDroppedSegmentFiles(context.Background(), segment, nil), merr.ErrDataIntegrity)
 			assert.False(t, cli.removeCalled)
@@ -3848,7 +3851,7 @@ func TestGarbageCollectorRemoveDroppedSegmentFilesRejectsMalformedRemoteManifest
 	for _, basePath := range unsafeBasePaths {
 		t.Run(fmt.Sprintf("base_%q", basePath), func(t *testing.T) {
 			cli := &gcRootedChunkManager{root: "files"}
-			gc := &GarbageCollector{Option: GcOption{Cli: cli}}
+			gc := &GarbageCollector{Meta: meta.NewEmptyTestMeta(), Option: GcOption{Cli: cli}}
 			segment := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
 				ID:             2001,
 				CollectionID:   100,
@@ -3883,7 +3886,7 @@ func TestGarbageCollectorRemoveDroppedSegmentFilesUsesCompleteRemoteKey(t *testi
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cli := &gcRootedChunkManager{root: tc.root}
-			gc := &GarbageCollector{Option: GcOption{Cli: cli}}
+			gc := &GarbageCollector{Meta: meta.NewEmptyTestMeta(), Option: GcOption{Cli: cli}}
 			segment := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
 				ID:             2001,
 				CollectionID:   100,
@@ -3903,7 +3906,7 @@ func TestGarbageCollectorRemoveDroppedSegmentFilesRemoteBucketRoot(t *testing.T)
 	for _, root := range []string{"", "."} {
 		t.Run(fmt.Sprintf("root_%q", root), func(t *testing.T) {
 			cli := &gcRootedChunkManager{root: root}
-			gc := &GarbageCollector{Option: GcOption{Cli: cli}}
+			gc := &GarbageCollector{Meta: meta.NewEmptyTestMeta(), Option: GcOption{Cli: cli}}
 			segment := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
 				ID:             2001,
 				CollectionID:   100,
@@ -4178,7 +4181,7 @@ func TestGarbageCollector_removeDroppedSegmentFiles_LegacyJSONLogs(t *testing.T)
 			return nil
 		}).Maybe()
 
-	gc := NewGarbageCollector(nil, nil, GcOption{Cli: cm})
+	gc := NewGarbageCollector(meta.NewEmptyTestMeta(), nil, GcOption{Cli: cm})
 	const textFile = "text/log/file-1"
 	const jsonFile = "json-file"
 	const indexFile = "idx/extra/file-99"
@@ -4229,7 +4232,7 @@ func TestGarbageCollector_removeDroppedSegmentFiles_JSONStatsV2(t *testing.T) {
 			return nil
 		}).Maybe()
 
-	gc := NewGarbageCollector(nil, nil, GcOption{Cli: cm})
+	gc := NewGarbageCollector(meta.NewEmptyTestMeta(), nil, GcOption{Cli: cm})
 	const jsonFile = "shared_key_index/inverted_index_0"
 	const indexFile = "idx/extra/file-99"
 	segment := &meta.SegmentInfo{
@@ -4967,9 +4970,13 @@ func TestGarbageCollector_recycleDataViews(t *testing.T) {
 func TestGarbageCollector_recycleUnusedImportV3Prefixes(t *testing.T) {
 	ctx := context.Background()
 	cli := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
-	gc := NewGarbageCollector(nil, meta.NewMockHandler(), GcOption{
+	sm := snapshot.CreateTestSnapshotMeta(t)
+	t.Cleanup(sm.LoaderCancel)
+	snapshot.InsertTestSnapshot(sm, &datapb.SnapshotInfo{Id: 100, CollectionId: 1}, nil, nil)
+	gc := NewGarbageCollector(meta.NewEmptyTestMeta(), meta.NewMockHandler(), GcOption{
+		SnapshotMeta:     sm,
 		Cli:              cli,
-		MissingTolerance: 0, // freshly written objects are already past tolerance
+		MissingTolerance: time.Hour,
 		ImportJobAlive: func(_ context.Context, jobID int64) bool {
 			return jobID == 43 // job 43 is still alive; job 42 is an orphan
 		},
@@ -4980,6 +4987,24 @@ func TestGarbageCollector_recycleUnusedImportV3Prefixes(t *testing.T) {
 	require.NoError(t, cli.Write(ctx, orphanPath, []byte("orphan")))
 	require.NoError(t, cli.Write(ctx, livePath, []byte("live")))
 
+	recentPath := path.Join(cli.RootPath(), metautil.BuildImportV3JobPath(44), "plans", "latest.pb")
+	require.NoError(t, cli.Write(ctx, recentPath, []byte("recent")))
+	earlierFragment := path.Join(path.Dir(recentPath), "earlier.pb")
+	require.NoError(t, cli.Write(ctx, earlierFragment, nil))
+	invalidPath := path.Join(cli.RootPath(), metautil.ImportV3RootPath, "invalid", "plan.pb")
+	require.NoError(t, cli.Write(ctx, invalidPath, nil))
+	old := time.Now().Add(-2 * time.Hour)
+	for _, file := range []string{orphanPath, livePath, invalidPath, earlierFragment} {
+		require.NoError(t, os.Chtimes(file, old, old))
+	}
+
+	// An object-store error leaves the orphan eligible for the next sweep.
+	removeFailure := mockey.Mock((*storage.LocalChunkManager).RemoveWithPrefix).Return(context.DeadlineExceeded).Build()
+	defer removeFailure.UnPatch()
+	gc.recycleUnusedImportV3Prefixes(ctx)
+	require.FileExists(t, orphanPath)
+	removeFailure.UnPatch()
+
 	// The orphan prefix is removed while the live job's prefix is kept.
 	gc.recycleUnusedImportV3Prefixes(ctx)
 	exist, err := cli.Exist(ctx, orphanPath)
@@ -4988,6 +5013,10 @@ func TestGarbageCollector_recycleUnusedImportV3Prefixes(t *testing.T) {
 	exist, err = cli.Exist(ctx, livePath)
 	require.NoError(t, err)
 	require.True(t, exist)
+
+	require.FileExists(t, recentPath)
+	require.FileExists(t, earlierFragment)
+	require.FileExists(t, invalidPath)
 
 	// A nil importJobAlive disables the scan entirely.
 	gc.Option.ImportJobAlive = nil
@@ -4999,6 +5028,7 @@ func TestGarbageCollector_recycleUnusedImportV3Prefixes(t *testing.T) {
 
 func TestGarbageCollectorIsPaused(t *testing.T) {
 	gc := &GarbageCollector{
+		Meta:             meta.NewEmptyTestMeta(),
 		pauseUntil:       NewGCPauseRecords(),
 		PausedCollection: typeutil.NewConcurrentMap[int64, *gcPauseRecords](),
 	}

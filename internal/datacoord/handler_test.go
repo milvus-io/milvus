@@ -3,6 +3,7 @@ package datacoord
 import (
 	"context"
 	"path"
+	"strconv"
 	"testing"
 	"time"
 
@@ -29,6 +30,7 @@ import (
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
@@ -2060,6 +2062,8 @@ func TestGenSnapshot_PreservesCollectionMetadata(t *testing.T) {
 		{Key: common.MmapEnabledKey, Value: "false"},
 		{Key: common.AllowInsertAutoIDKey, Value: "false"},
 	}
+	want := common.CloneKeyValuePairs(properties)
+	properties = append(properties, &commonpb.KeyValuePair{Key: common.CollectionOnTruncatingKey, Value: "1"})
 	schema := meta.NewTestSchema()
 	schema.Properties = common.CloneKeyValuePairs(properties)
 
@@ -2102,7 +2106,13 @@ func TestGenSnapshot_PreservesCollectionMetadata(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, snapshotData.Collection)
 	assert.Equal(t, commonpb.ConsistencyLevel_Bounded, snapshotData.Collection.GetConsistencyLevel())
-	assert.Equal(t, properties, snapshotData.Collection.GetProperties())
+	assert.Equal(t, []*commonpb.KeyValuePair(want), snapshotData.Collection.GetProperties())
+	wantSchema := append(common.CloneKeyValuePairs(want), &commonpb.KeyValuePair{
+		Key: common.ConsistencyLevel, Value: strconv.Itoa(int(commonpb.ConsistencyLevel_Bounded)),
+	})
+	assert.Equal(t, []*commonpb.KeyValuePair(wantSchema), snapshotData.Collection.GetSchema().GetProperties())
+	assert.Equal(t, common.CollectionOnTruncatingKey, schema.Properties[len(properties)-1].GetKey())
+	assert.Equal(t, common.CollectionOnTruncatingKey, properties[len(properties)-1].GetKey())
 	require.NotEmpty(t, snapshotData.Collection.GetProperties())
 	assert.NotSame(t, properties[0], snapshotData.Collection.GetProperties()[0])
 }
@@ -3114,9 +3124,16 @@ func TestGenSnapshot_MixedIndexesNeedNoManifestRead(t *testing.T) {
 	}
 }
 
+// This test exercises the manager's local admission without a running broadcaster.
+type snapshotGCGuard struct{}
+
+func (snapshotGCGuard) Release() {}
+
 func TestCreateSnapshotKeepsRetiredV0IndexFiles(t *testing.T) {
 	const collectionID, buildID = 1, 51
 	ctx := t.Context()
+	guard := mockey.Mock(broadcast.TryAcquireResourceKeys).Return(snapshotGCGuard{}, nil).Build()
+	defer guard.UnPatch()
 	root := t.TempDir()
 	cm := storage.NewLocalChunkManager(objectstorage.RootPath(root))
 	mt, dm, err := index.NewMemoryMetaWithIndex(t)

@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 )
@@ -127,8 +128,9 @@ func newIndexGCReadinessServer(t *testing.T, secondIndex bool) (*Server, *model.
 
 func patchIndexGCReadinessExternalIO(t *testing.T, s *Server, catalog *indexGCReadinessCatalog, fileFailure bool) {
 	t.Helper()
-	// Keep the real collector and real index metadata methods. Only storage
-	// discovery/removal is substituted so failures are deterministic.
+	// Admit the index GC in this standalone fixture without a live broadcaster.
+	permit := mockey.Mock(broadcast.TryAcquireResourceKeys).Return(snapshotGCGuard{}, nil).Build()
+	t.Cleanup(func() { permit.UnPatch() })
 	discovery := mockey.Mock((*gc.GarbageCollector).GetDroppedSegmentIndexFiles).To(func(_ *gc.GarbageCollector, _ context.Context, _ *packed.ManifestIOContext, segmentID int64) ([]*model.SegmentIndexSummary, map[string]struct{}, gc.GcBlockReason) {
 		indexes := s.indexMeta.GetAllSegmentIndexSummaries(segmentID)
 		sort.Slice(indexes, func(i, j int) bool { return indexes[i].IndexID < indexes[j].IndexID })

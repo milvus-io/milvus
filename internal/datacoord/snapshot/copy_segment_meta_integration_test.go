@@ -413,15 +413,27 @@ func TestRestoreTerminalStateHiddenUntilUnpinCompletes(t *testing.T) {
 }
 
 func TestRestoreCheckerCompensatesUnpinAfterFailureOrRestart(t *testing.T) {
+	t.Run("expiring pin", func(t *testing.T) {
+		testRestoreCheckerAfterRestart(t, false)
+	})
+	t.Run("permanent durable restore pin", func(t *testing.T) {
+		testRestoreCheckerAfterRestart(t, true)
+	})
+}
+
+func testRestoreCheckerAfterRestart(t *testing.T, durable bool) {
+	t.Helper()
 	ctx := context.Background()
 	const jobID, pinID = 2002, 303
 	snap := &datapb.SnapshotInfo{
-		Id:            501,
-		CollectionId:  11,
-		Name:          "snap_retry",
-		State:         datapb.SnapshotState_SnapshotStateCommitted,
-		PinIds:        []int64{pinID},
-		PinExpireAtMs: map[int64]int64{pinID: time.Now().Add(time.Hour).UnixMilli()},
+		Id:           501,
+		CollectionId: 11,
+		Name:         "snap_retry",
+		State:        datapb.SnapshotState_SnapshotStateCommitted,
+		PinIds:       []int64{pinID},
+	}
+	if !durable {
+		snap.PinExpireAtMs = map[int64]int64{pinID: time.Now().Add(time.Hour).UnixMilli()}
 	}
 	catalog := newRestoreTestCatalog(t, snap)
 	require.NoError(t, catalog.SaveCopySegmentJob(ctx, &datapb.CopySegmentJob{
@@ -431,6 +443,7 @@ func TestRestoreCheckerCompensatesUnpinAfterFailureOrRestart(t *testing.T) {
 		SnapshotName:       snap.GetName(),
 		State:              datapb.CopySegmentJobState_CopySegmentJobExecuting,
 		PinId:              pinID,
+		CreatesCollection:  durable,
 	}))
 	snapshots, jobs := reloadRestoreTestMetas(t, catalog)
 	failUnpin := mockey.Mock((*kvdatacoord.Catalog).SaveSnapshot).Return(errors.New("transient etcd error")).Build()
@@ -443,6 +456,7 @@ func TestRestoreCheckerCompensatesUnpinAfterFailureOrRestart(t *testing.T) {
 	// Rebuild both the job and the pin reverse index from the persisted records.
 	snapshots, jobs = reloadRestoreTestMetas(t, catalog)
 	require.True(t, snapshots.IsPinActive(pinID))
+	require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobCompleted, jobs.GetJob(ctx, jobID).GetState())
 	require.Equal(t, initialDeadline, jobs.GetJob(ctx, jobID).GetCleanupTs())
 	mgr := &Manager{snapshotMeta: snapshots, copySegmentMeta: jobs}
 	info, err := mgr.GetRestoreState(ctx, jobID)

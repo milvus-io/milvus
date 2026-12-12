@@ -195,11 +195,7 @@ func buildTestBroadcastMessageForTrace(t *testing.T) message.BroadcastMutableMes
 }
 
 func buildTestLockGuards(keys ...message.ResourceKey) *lockGuards {
-	guards := &lockGuards{}
-	for _, key := range keys {
-		guards.append(&lockGuard{key: key})
-	}
-	return guards
+	return newResourceKeyLocker().Lock(keys...)
 }
 
 func assertSpanAttribute(t *testing.T, attrs []attribute.KeyValue, key string, value string) {

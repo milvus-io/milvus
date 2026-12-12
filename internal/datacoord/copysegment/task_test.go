@@ -1729,7 +1729,7 @@ func TestDeriveSnapshotSourceRootURI_ByLayout(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := deriveSnapshotSourceRootURI(tt.location, tt.layout)
+			got, err := DeriveSnapshotSourceRootURI(tt.location, tt.layout)
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, got)
 		})
@@ -2558,7 +2558,7 @@ func (s *CopySegmentTaskSuite) TestSyncCopySegmentTask_ForeignManifestIndexEntry
 
 	err := SyncCopySegmentTask(context.TODO(), task, resp, copyMeta, m, testCopyIndexMeta(m))
 	s.Require().Error(err)
-	s.ErrorIs(err, merr.ErrServiceInternal)
+	s.ErrorIs(err, merr.ErrDataIntegrity)
 	s.Contains(err.Error(), "2001", "the error must name the segment")
 	s.Contains(err.Error(), "5001", "the error must name the foreign index ID")
 

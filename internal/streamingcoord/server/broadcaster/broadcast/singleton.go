@@ -91,3 +91,29 @@ func Release() {
 	}
 	singleton.Get().Close()
 }
+
+// AcquireResourceKeys uses the recovered Broadcaster's DDL resource locks.
+// It is local to either cluster role and does not wait for WAL readiness.
+func AcquireResourceKeys(ctx context.Context, keys ...message.ResourceKey) (broadcaster.Guard, error) {
+	if !singleton.Ready() {
+		return nil, merr.WrapErrServiceNotReadyMsg("broadcaster resource locks are not recovered")
+	}
+	return singleton.Get().AcquireResourceKeys(ctx, keys...)
+}
+
+// TryAcquireResourceKeys attempts one local acquisition against the recovered locker.
+func TryAcquireResourceKeys(ctx context.Context, keys ...message.ResourceKey) (broadcaster.Guard, error) {
+	if !singleton.Ready() {
+		return nil, merr.WrapErrServiceNotReadyMsg("broadcaster resource locks are not recovered")
+	}
+	return singleton.Get().TryAcquireResourceKeys(ctx, keys...)
+}
+
+// AttachDataViewAnchor restores broadcast references before DataCoord starts GC.
+func AttachDataViewAnchor(ctx context.Context, anchor broadcaster.DataViewAnchor) error {
+	b, err := GetWithContext(ctx)
+	if err != nil {
+		return err
+	}
+	return b.AttachDataViewAnchor(ctx, anchor)
+}

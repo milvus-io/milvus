@@ -22,16 +22,25 @@ import (
 )
 
 // Collection
-var RegisterTruncateCollectionV2AckOnceCallback = registerMessageAckOnceCallback[*message.TruncateCollectionMessageHeader, *message.TruncateCollectionMessageBody]
+var (
+	RegisterDropPartitionV1AckOnceCallback      = registerMessageAckOnceCallback[*message.DropPartitionMessageHeader, *message.DropPartitionRequest]
+	RegisterTruncateCollectionV2AckOnceCallback = registerMessageAckOnceCallback[*message.TruncateCollectionMessageHeader, *message.TruncateCollectionMessageBody]
+)
 
 // Import completion registers its replay fence before the SN checkpoint can pass it.
 var RegisterCommitImportV2AckOnceCallback = registerMessageAckOnceCallback[*message.CommitImportMessageHeader, *message.CommitImportMessageBody]
+
+var RegisterCreateSnapshotV2AckOnceCallback = registerMessageAckOnceCallback[*message.CreateSnapshotMessageHeader, *message.CreateSnapshotMessageBody]
+
+var RegisterCreateSnapshotV2AckOnceMetaCallback = registerMessageAckOnceMetaCallback[*message.CreateSnapshotMessageHeader, *message.CreateSnapshotMessageBody]
 
 func resetMessageAckOnceCallbacks() {
 	messageAckOnceCallbacksMu.Lock()
 	defer messageAckOnceCallbacksMu.Unlock()
 	messageAckOnceCallbacks = map[message.MessageTypeWithVersion]*syncutil.Future[messageInnerAckOnceCallback]{
+		message.MessageTypeDropPartitionV1:      syncutil.NewFuture[messageInnerAckOnceCallback](),
 		message.MessageTypeTruncateCollectionV2: syncutil.NewFuture[messageInnerAckOnceCallback](),
 		message.MessageTypeCommitImportV2:       syncutil.NewFuture[messageInnerAckOnceCallback](),
+		message.MessageTypeCreateSnapshotV2:     syncutil.NewFuture[messageInnerAckOnceCallback](),
 	}
 }

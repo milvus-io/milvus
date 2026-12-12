@@ -27,6 +27,7 @@ import (
 	"github.com/samber/lo"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -41,13 +42,14 @@ import (
 
 // CopySegmentTask manages the copying of multiple segment pairs from source to target.
 type CopySegmentTask struct {
-	ctx            context.Context                     // Context for cancellation and timeout
-	cancel         context.CancelFunc                  // Cancel function for aborting task execution
-	jobID          int64                               // Parent job ID for tracking related tasks
-	taskID         int64                               // Unique task ID assigned by DataCoord
-	collectionID   int64                               // Target collection ID
-	partitionIDs   []int64                             // Target partition IDs (deduplicated from targets)
-	state          datapb.ImportTaskStateV2            // Current task state (Pending/InProgress/Completed/Failed)
+	ctx            context.Context          // Context for cancellation and timeout
+	cancel         context.CancelFunc       // Cancel function for aborting task execution
+	jobID          int64                    // Parent job ID for tracking related tasks
+	taskID         int64                    // Unique task ID assigned by DataCoord
+	collectionID   int64                    // Target collection ID
+	partitionIDs   []int64                  // Target partition IDs (deduplicated from targets)
+	state          datapb.ImportTaskStateV2 // Current task state (Pending/InProgress/Completed/Failed)
+	failureStatus  *commonpb.Status
 	reason         string                              // Failure reason if state is Failed
 	slots          int64                               // Resource slots allocated for this task
 	resource       taskcommon.Resource                 // cpu/memory estimated by DataCoord
@@ -180,6 +182,17 @@ func (t *CopySegmentTask) GetReason() string {
 	return t.reason
 }
 
+func (t *CopySegmentTask) GetFailureStatus() *commonpb.Status {
+	return t.failureStatus
+}
+
+// UpdateCopyFailure keeps the typed execution error in the manager-owned snapshot.
+func UpdateCopyFailure(err error) UpdateAction {
+	return func(task Task) {
+		task.(*CopySegmentTask).failureStatus = merr.Status(err)
+	}
+}
+
 func (t *CopySegmentTask) GetSchema() *schemapb.CollectionSchema {
 	return nil // CopySegmentTask doesn't need schema (copies files directly)
 }
@@ -222,6 +235,7 @@ func (t *CopySegmentTask) Clone() Task {
 		partitionIDs:   t.partitionIDs,
 		state:          t.state,
 		reason:         t.reason,
+		failureStatus:  typeutil.Clone(t.failureStatus),
 		slots:          t.slots,
 		resource:       t.resource,
 		segmentResults: results,
@@ -269,13 +283,13 @@ func (t *CopySegmentTask) Execute() []*conc.Future[any] {
 	// Step 2: Validate input
 	if len(sources) == 0 {
 		reason := "no source segments to copy"
-		t.manager.Update(t.GetTaskID(), UpdateState(datapb.ImportTaskStateV2_Failed), UpdateReason(reason))
+		t.manager.Update(t.GetTaskID(), UpdateState(datapb.ImportTaskStateV2_Failed), UpdateReason(reason), UpdateCopyFailure(merr.WrapErrDataIntegrityMsg(reason)))
 		return nil
 	}
 	if len(sources) != len(targets) {
 		reason := fmt.Sprintf("source segments count (%d) does not match target segments count (%d)",
 			len(sources), len(targets))
-		t.manager.Update(t.GetTaskID(), UpdateState(datapb.ImportTaskStateV2_Failed), UpdateReason(reason))
+		t.manager.Update(t.GetTaskID(), UpdateState(datapb.ImportTaskStateV2_Failed), UpdateReason(reason), UpdateCopyFailure(merr.WrapErrDataIntegrityMsg(reason)))
 		return nil
 	}
 
@@ -284,7 +298,7 @@ func (t *CopySegmentTask) Execute() []*conc.Future[any] {
 		if err != nil {
 			t.cancel()
 			// Every stage has drained its workers and recorded confirmed writes.
-			t.manager.Update(t.GetTaskID(), UpdateState(datapb.ImportTaskStateV2_Failed), UpdateReason(err.Error()))
+			t.manager.Update(t.GetTaskID(), UpdateState(datapb.ImportTaskStateV2_Failed), UpdateReason(err.Error()), UpdateCopyFailure(err))
 		}
 		return nil, err
 	})
@@ -336,7 +350,7 @@ func (t *CopySegmentTask) copySegments() error {
 		source := sources[i]
 		if len(source.GetInsertBinlogs()) == 0 && len(source.GetDeltaBinlogs()) == 0 &&
 			(source.GetStorageVersion() < storage.StorageV3 || source.GetManifestPath() == "") {
-			return merr.WrapErrParameterInvalidMsg("no insert/delete binlogs for segment")
+			return merr.WrapErrDataIntegrityMsg("no insert/delete binlogs for segment")
 		}
 		if len(t.req.GetTargetIndexes()) > 0 {
 			targets[i] = proto.Clone(targets[i]).(*datapb.CopySegmentTarget)

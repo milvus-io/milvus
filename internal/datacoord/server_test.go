@@ -72,6 +72,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 	"github.com/milvus-io/milvus/pkg/v3/util/etcd"
+	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -437,6 +438,113 @@ func TestGetCollectionStatisticsSchemaVersionConsistency(t *testing.T) {
 		m := statsMap(resp)
 		assert.Equal(t, "1", m[common.SchemaVersionConsistentSegmentsKey])
 		assert.Equal(t, "1", m[common.SchemaVersionTotalSegmentsKey])
+	})
+}
+
+func TestGetCollectionStatisticsPublishedSchema(t *testing.T) {
+	newServer := func(t *testing.T) *Server {
+		t.Helper()
+		m := compactionAdmissionMeta(t)
+		schema := readinessVectorSchema()
+		schema.Version = 2
+		m.AddCollection(&meta.CollectionInfo{ID: 1, Schema: schema})
+		s := &Server{meta: m}
+		s.UpdateStateCode(commonpb.StateCode_Healthy)
+		return s
+	}
+	check := func(t *testing.T, s *Server, collectionID int64, consistent, total int) {
+		t.Helper()
+		resp, err := s.GetCollectionStatistics(t.Context(), &datapb.GetCollectionStatisticsRequest{CollectionID: collectionID})
+		require.NoError(t, merr.CheckRPCCall(resp, err))
+		stats := funcutil.KeyValuePair2Map(resp.GetStats())
+		if total == 0 {
+			require.NotContains(t, stats, common.SchemaVersionConsistentSegmentsKey)
+			require.NotContains(t, stats, common.SchemaVersionTotalSegmentsKey)
+			return
+		}
+		require.Equal(t, strconv.Itoa(consistent), stats[common.SchemaVersionConsistentSegmentsKey])
+		require.Equal(t, strconv.Itoa(total), stats[common.SchemaVersionTotalSegmentsKey])
+	}
+
+	t.Run("replacement waits for index and publication", func(t *testing.T) {
+		s := newServer(t)
+		m := s.meta
+		parent := admissionSegment(1)
+		parent.SchemaVersion = 1
+		m.Segments.SetSegment(1, parent)
+		admissionRecompute(t, m, 1)
+		replacement := admissionSegment(2, 1)
+		replacement.SchemaVersion = 2
+		m.Segments.SetSegment(2, replacement)
+		admissionRetire(m, 1)
+		admissionRecompute(t, m, 1)
+		check(t, s, 1, 0, 1)
+
+		// A published sort input can retain the raw SegmentMeta invisibility flag.
+		retired := m.GetSegment(t.Context(), 1).Clone()
+		retired.IsInvisible = true
+		other := admissionSegment(3)
+		other.SchemaVersion = 2
+		m.Segments.PublishSegments([]*meta.SegmentInfo{retired, other})
+		admissionRecompute(t, m, 1, 3)
+		check(t, s, 1, 1, 2)
+		admissionFinishIndexes(m, 2, 10, 11, 12)
+		check(t, s, 1, 1, 2)
+		// Remove the independent segment so the final count isolates the replacement.
+		m.Segments.DropSegment(3)
+		admissionRecompute(t, m, 2)
+		check(t, s, 1, 1, 1)
+	})
+
+	t.Run("in-place materialization waits for manifest publication", func(t *testing.T) {
+		s := newServer(t)
+		m := s.meta
+		seg := admissionSegment(1)
+		seg.SchemaVersion = 1
+		seg.ManifestPath = packed.MarshalManifestPath("base", 1)
+		m.Segments.SetSegment(1, seg)
+		admissionRecompute(t, m, 1)
+		updated := seg.Clone()
+		updated.SchemaVersion = 2
+		updated.ManifestPath = packed.MarshalManifestPath("base", 2)
+		m.Segments.SetSegment(1, updated)
+		check(t, s, 1, 0, 1)
+		admissionRecompute(t, m, 1)
+		check(t, s, 1, 1, 1)
+		invalid := updated.Clone()
+		invalid.ManifestPath = "malformed"
+		m.Segments.SetSegment(1, invalid)
+		check(t, s, 1, 0, 1)
+		m.Segments.DropSegment(1)
+		check(t, s, 1, 0, 1)
+	})
+
+	t.Run("missing view falls back and empty view is authoritative", func(t *testing.T) {
+		s := newServer(t)
+		m := s.meta
+		for _, id := range []int64{1, 2} {
+			m.AddCollection(&meta.CollectionInfo{ID: id, Schema: &schemapb.CollectionSchema{Version: 2}})
+			seg := admissionSegment(id)
+			seg.CollectionID = id
+			seg.SchemaVersion = 2
+			m.Segments.SetSegment(id, seg)
+		}
+		check(t, s, 1, 0, 0) // OnCreateCollection has published an empty view.
+		check(t, s, 2, 1, 1) // The manager has never seen collection 2.
+		manager := m.DataViewManager
+		m.DataViewManager = nil
+		check(t, s, 1, 1, 1)
+		m.DataViewManager = manager
+		defer mockey.Mock(mockey.GetMethod(manager, "Latest")).Return(nil, merr.WrapErrCollectionNotFound(1)).Build().UnPatch()
+		check(t, s, 1, 1, 1)
+	})
+
+	t.Run("transient view error fails the request", func(t *testing.T) {
+		s := newServer(t)
+		defer mockey.Mock(mockey.GetMethod(s.meta.DataViewManager, "Latest")).Return(nil, merr.ErrServiceNotReady).Build().UnPatch()
+		resp, err := s.GetCollectionStatistics(t.Context(), &datapb.GetCollectionStatisticsRequest{CollectionID: 1})
+		require.NoError(t, err)
+		require.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrServiceNotReady)
 	})
 }
 

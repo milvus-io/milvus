@@ -35,13 +35,18 @@ import (
 // back to its ancestors. Neither this function nor its predicates reenter the
 // DataView manager. SegmentMeta is snapshotted before index reads.
 func (m *Meta) LoadableProjection(ctx context.Context, collectionID int64, previous *viewpb.DataViewOfCollection) ([]dataview.LoadableSegment, error) {
+	return m.LoadableProjectionFromSegments(collectionID, previous, m.SnapshotProjectionSegments(collectionID))
+}
+
+// LoadableProjectionFromSegments selects bases from the same detached SegmentMeta
+// snapshot that the caller uses to capture L0 membership and unversioned files.
+func (m *Meta) LoadableProjectionFromSegments(collectionID int64, previous *viewpb.DataViewOfCollection, segments []*SegmentInfo) ([]dataview.LoadableSegment, error) {
 	admitted := typeutil.NewUniqueSet()
 	for _, shard := range previous.GetShards() {
 		for _, partition := range shard.GetPartitions() {
 			admitted.Insert(partition.GetSegmentIds()...)
 		}
 	}
-	segments := m.unstagedProjectionSegments(collectionID)
 	valid := make(map[int64]*SegmentInfo, len(segments))
 	flushed, dropped := typeutil.NewUniqueSet(), typeutil.NewUniqueSet()
 	for _, segment := range segments {
@@ -154,7 +159,8 @@ func (m *Meta) LoadableProjection(ctx context.Context, collectionID int64, previ
 	return result, nil
 }
 
-func (m *Meta) unstagedProjectionSegments(collectionID int64) []*SegmentInfo {
+// SnapshotProjectionSegments captures collection segments, including retired compaction parents.
+func (m *Meta) SnapshotProjectionSegments(collectionID int64) []*SegmentInfo {
 	// Snapshot segments first: if a group commits between the two reads, this
 	// snapshot still has its live parents. Reading group state first could
 	// exclude the new members from a snapshot whose parents are already retired.

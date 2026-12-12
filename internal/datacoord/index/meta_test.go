@@ -4085,3 +4085,22 @@ func TestIndexMeta_NestedParamsAndVisibleConflictAndRestoredPolicy(t *testing.T)
 		assert.Contains(t, err.Error(), "already has index \"legacy_ngram\" with the same definition")
 	})
 }
+
+func TestCaptureSnapshotIndexesHoldsLegacySlotsDuringSegmentRead(t *testing.T) {
+	m := &IndexMeta{}
+	ids := []int64{1, 2}
+	locks := m.getSegmentIndexMapLocks()
+	_, records := m.CaptureSnapshotIndexes(3, ids, func() {
+		require.False(t, m.fieldIndexLock.TryLock())
+		for _, id := range ids {
+			require.False(t, locks.TryLock(id))
+		}
+	})
+	require.Len(t, records, len(ids))
+	for _, id := range ids {
+		require.True(t, locks.TryLock(id))
+		locks.Unlock(id)
+	}
+	require.True(t, m.fieldIndexLock.TryLock())
+	m.fieldIndexLock.Unlock()
+}
