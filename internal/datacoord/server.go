@@ -734,7 +734,7 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 		if err != nil {
 			return err
 		}
-		if err := externalrefresh.ReconcileFrozenRefreshJobs(s.ctx, s.meta, s.domainMetas.externalCollectionRefreshMeta); err != nil {
+		if err := externalrefresh.ReconcileFrozenRefreshJobs(s.ctx, s.meta, s.externalCollectionRefreshMeta); err != nil {
 			return err
 		}
 		// Load collection information asynchronously
