@@ -19,6 +19,7 @@
 #include <math.h>
 #include <simdjson.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <utility>
@@ -950,6 +951,11 @@ PhyTermFilterExpr::ExecVisitorImplForIndex() {
             auto converted_val =
                 GetValueFromProtoWithOverflow<ReaderType>(val, overflowed);
             if (!overflowed) {
+                if constexpr (std::is_floating_point_v<ReaderType>) {
+                    if (std::isnan(converted_val)) {
+                        continue;
+                    }
+                }
                 vals.emplace_back(converted_val);
             }
         }
@@ -1051,6 +1057,11 @@ PhyTermFilterExpr::ExecVisitorImplForData(EvalCtx& context) {
             auto converted_val =
                 GetValueFromProtoWithOverflow<T>(val, overflowed);
             if (!overflowed) {
+                if constexpr (std::is_floating_point_v<T>) {
+                    if (std::isnan(converted_val)) {
+                        continue;
+                    }
+                }
                 vals.emplace_back(converted_val);
             }
         }
@@ -1277,6 +1288,15 @@ PhyTermFilterExpr::DetermineExecPath() {
         return;
     }
 
+    if (data_type == DataType::JSON &&
+        std::any_of(
+            expr_->vals_.begin(), expr_->vals_.end(), [](const auto& val) {
+                return val.has_float_val() && std::isnan(val.float_val());
+            })) {
+        exec_path_ = ExprExecPath::RawData;
+        return;
+    }
+
     auto req = MakeIndexRequirement(RequiredReader::Predicate);
     req.value_type = field_type_ == DataType::JSON ? value_type_ : data_type;
     if (data_type == DataType::JSON && !expr_->vals_.empty() &&
@@ -1355,7 +1375,10 @@ PhyTermFilterExpr::GetSkipIndexQuery() {
                 // the prefetch executor where an assert surfaces as an opaque
                 // query failure. Accept both encodings, as the
                 // GetValueWithCastNumber this replaced did.
-                values.emplace_back(GetValueWithCastNumber<ValueType>(value));
+                auto converted = GetValueWithCastNumber<ValueType>(value);
+                if (!std::isnan(converted)) {
+                    values.emplace_back(converted);
+                }
             } else {
                 bool overflowed = false;
                 auto converted =
