@@ -401,7 +401,7 @@ type recoveryProbe struct {
 func (p *recoveryProbe) Close() {}
 func (p *recoveryProbe) Broadcast(ctx context.Context, msg message.BroadcastMutableMessage) (*streamtypes.BroadcastAppendResult, error) {
 	p.calls++
-	if msg.MessageType() != message.MessageTypeManualFlush || !msg.IsUnreplicable() || !msg.BroadcastHeader().AckSyncUp {
+	if msg.MessageType() != message.MessageTypeManualFlush || !msg.IsUnreplicable() || msg.BroadcastHeader().AckMode != message.BroadcastAckModeSyncUp {
 		return nil, merr.WrapErrDataIntegrityMsg("invalid local recovery probe")
 	}
 	return &streamtypes.BroadcastAppendResult{AppendResults: map[string]*streamtypes.AppendResult{p.source: {TimeTick: p.tick}}}, nil

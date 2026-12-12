@@ -99,7 +99,6 @@ func TestShardSplitDiscoveryCandidates(t *testing.T) {
 		{"dropping collection", func(c *meta.CollectionInfo) { c.State = etcdpb.CollectionState_CollectionDropping }},
 		{"partition limit", func(c *meta.CollectionInfo) { c.Partitions = []int64{1, 2, 3} }},
 		{"dropping partition", func(c *meta.CollectionInfo) { c.DroppingPartitions = []int64{4} }},
-		{"namespace partition key", func(c *meta.CollectionInfo) { c.Schema.EnableNamespace = true }},
 		{"external fields", func(c *meta.CollectionInfo) { c.Schema.Fields[0].ExternalField = "foreign_id" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

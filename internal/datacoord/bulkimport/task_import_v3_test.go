@@ -394,7 +394,6 @@ func TestImportTaskV3AcceptanceNotifiesIndexAndStatsBuild(t *testing.T) {
 	require.Empty(t, meta.DrainStatsBuildChForTest())
 }
 
-
 func TestReconcileOrphanImportSegments(t *testing.T) {
 	ctx := context.Background()
 	mt, err := meta.NewMemoryMeta(t)

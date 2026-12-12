@@ -78,7 +78,7 @@ func TestShardSplitPreflushRejoinsFirstLocalReceiptAfterAmbiguousBroadcast(t *te
 	require.Zero(t, current.PreflushCount)
 	checkRound := mock.MatchedBy(func(msg message.BroadcastMutableMessage) bool {
 		h := message.MustAsBroadcastManualFlushMessageV2(msg).Header()
-		return msg.IsUnreplicable() && msg.BroadcastHeader().AckSyncUp && h.GetSplitTaskId() == task.TaskId && h.GetSplitPreflushRound() == 1
+		return msg.IsUnreplicable() && msg.BroadcastHeader().AckMode == message.BroadcastAckModeSyncUp && h.GetSplitTaskId() == task.TaskId && h.GetSplitPreflushRound() == 1
 	})
 	bc.EXPECT().Broadcast(ctx, checkRound).Return(&streamtypes.BroadcastAppendResult{AppendResults: map[string]*streamtypes.AppendResult{task.SourceVchannel: {TimeTick: 90}}}, nil).Once()
 	require.NoError(t, s.preflushSplit(ctx, current))
@@ -132,7 +132,7 @@ func TestShardSplitPrepareBroadcastAfterLostAckReplaysOnce(t *testing.T) {
 		persisted = message.MustAsBroadcastPrepareSplitMessageV2(msg)
 		require.Equal(t, task.SourceVchannel, persisted.Header().GetSourceVchannel())
 		require.Equal(t, task.TargetVchannels, persisted.Header().GetTargetVchannels())
-		require.True(t, msg.BroadcastHeader().AckSyncUp)
+		require.Equal(t, message.BroadcastAckModeSyncUp, msg.BroadcastHeader().AckMode)
 		return nil, lost
 	}).Once()
 	require.ErrorIs(t, s.broadcastShardSplit(ctx, task), lost)

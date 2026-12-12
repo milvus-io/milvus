@@ -31,7 +31,6 @@ import (
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer"
 	"github.com/milvus-io/milvus/internal/views/qviews"
-	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
@@ -139,7 +138,7 @@ func splitTerminal(st datapb.ShardSplitTaskState) bool {
 }
 
 func splitCollectionEligible(c *metacache.CollectionInfo) bool {
-	return c.State == etcdpb.CollectionState_CollectionCreated && len(c.Partitions) <= Params.DataCoordCfg.ShardSplitMaxPartitions.GetAsInt() && len(c.DroppingPartitions) == 0 && !common.UsesNamespacePartitionKey(c.Schema) && !typeutil.IsExternalCollection(c.Schema)
+	return c.State == etcdpb.CollectionState_CollectionCreated && len(c.Partitions) <= Params.DataCoordCfg.ShardSplitMaxPartitions.GetAsInt() && len(c.DroppingPartitions) == 0 && !typeutil.IsExternalCollection(c.Schema)
 }
 
 func (s *Server) hotShard(ctx context.Context, c *metacache.CollectionInfo) string {
