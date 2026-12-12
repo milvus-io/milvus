@@ -33,6 +33,73 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
+func TestNoRawDataLoadConfigEstimatesRequiredIndexOutsidePreload(t *testing.T) {
+	schema := testSchema()
+	schema.Properties = []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"}}
+	segments := []*datapb.SegmentInfo{{ID: 1, NumOfRows: 1000, Binlogs: testRawBinlogs()}}
+	indexes := map[int64][]*querypb.FieldIndexInfo{1: {testVectorIndex("HNSW", 10000)}}
+	for _, tc := range []struct {
+		tiered bool
+		ratio  float64
+		want   int64
+	}{
+		{false, 1, 18000}, {true, 0.5, 9000},
+	} {
+		usage, err := EstimateSegmentsLoadResourceForLoadConfig(t.Context(), schema, segments, indexes, []int64{1}, EstimateOptions{TieredEvictionEnabled: tc.tiered, TieredMemoryCacheRatio: tc.ratio, TieredDiskCacheRatio: tc.ratio})
+		require.NoError(t, err)
+		require.Equal(t, tc.want, usage.MemoryBytes)
+		require.Zero(t, usage.DiskBytes)
+	}
+	schema.Properties = nil
+	usage, err := EstimateSegmentsLoadResourceForLoadConfig(t.Context(), schema, segments, indexes, []int64{1}, EstimateOptions{})
+	require.NoError(t, err)
+	require.EqualValues(t, 8000, usage.MemoryBytes)
+}
+
+func TestNoRawDataPartialLoadIncludesTTLAndTextIndexes(t *testing.T) {
+	schema := testSchema()
+	schema.Fields[0].FieldID = 103
+	schema.Fields[0].Name = common.VirtualPKFieldName
+	schema.Fields[1].ExternalField = "embedding"
+	schema.Properties = []*commonpb.KeyValuePair{
+		{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"},
+		{Key: common.CollectionTTLFieldKey, Value: "expires"},
+	}
+	schema.Fields = append(schema.Fields,
+		&schemapb.FieldSchema{FieldID: 101, Name: "expires", ExternalField: "expires_at", DataType: schemapb.DataType_Timestamptz},
+		&schemapb.FieldSchema{
+			FieldID: 102, Name: "caption", ExternalField: "body", DataType: schemapb.DataType_VarChar,
+			TypeParams: []*commonpb.KeyValuePair{{Key: common.EnableMatchKey, Value: "true"}, {Key: common.EnableAnalyzerKey, Value: "true"}},
+		},
+	)
+	segments := []*datapb.SegmentInfo{{
+		ID: 1, NumOfRows: 1000,
+		TextStatsLogs: map[int64]*datapb.TextIndexStats{102: {Files: []string{"caption.idx"}, MemorySize: 2048}},
+	}}
+	ann := testVectorIndex("HNSW", 10000)
+	ann.IndexParams = append(ann.IndexParams, &commonpb.KeyValuePair{Key: common.MmapEnabledKey, Value: "false"})
+	indexes := map[int64][]*querypb.FieldIndexInfo{1: {
+		ann,
+		{
+			FieldID: 101, IndexFilePaths: []string{"expires.idx"}, IndexSize: 8192, NumRows: 1000, CurrentScalarIndexVersion: 3,
+			IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "STL_SORT"}, {Key: common.MmapEnabledKey, Value: "false"}},
+		},
+	}}
+	options := EstimateOptions{MmapScalarField: true}
+	full, err := EstimateSegmentsLoadResourceForLoadConfig(t.Context(), schema, segments, indexes, nil, options)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, full.MemoryBytes, ann.IndexSize+indexes[1][1].IndexSize)
+	require.EqualValues(t, 2048, full.DiskBytes)
+	loadFields := []int64{103, 100}
+	partial, err := EstimateSegmentsLoadResourceForLoadConfig(t.Context(), schema, segments, indexes, loadFields, options)
+	require.NoError(t, err)
+	require.Equal(t, full, partial)
+
+	schema.Properties[1].Value = "missing"
+	_, err = EstimateSegmentsLoadResourceForLoadConfig(t.Context(), schema, segments, indexes, loadFields, options)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+}
+
 func TestEstimateSegmentsLoadResourceReturnsErrorWithoutSchema(t *testing.T) {
 	usage, err := EstimateSegmentsLoadResource(context.Background(), nil, nil, nil, EstimateOptions{})
 
@@ -383,12 +450,14 @@ func TestFilterSegmentsByLoadFieldsKeepsChildFieldBinlogs(t *testing.T) {
 					},
 				},
 			},
+			TextStatsLogs: map[int64]*datapb.TextIndexStats{100: {}, 102: {}, 201: {}},
 		},
 	}
 
-	filtered := FilterSegmentsByLoadFields(segments, []int64{100, 200})
+	filtered := FilterSegmentsByLoadFields(segments, []int64{100, 200}, 102)
 
 	require.Len(t, filtered, 1)
+	assert.ElementsMatch(t, []int64{100, 102}, lo.Keys(filtered[0].GetTextStatsLogs()))
 	require.Len(t, filtered[0].GetBinlogs(), 2)
 	assert.Equal(t, int64(10), filtered[0].GetBinlogs()[0].GetFieldID())
 	assert.Equal(t, int64(200), filtered[0].GetBinlogs()[1].GetFieldID())
@@ -504,4 +573,28 @@ func testSchema() *schemapb.CollectionSchema {
 			},
 		},
 	}
+}
+
+func TestPartialLoadFieldsJSONKeyStats(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", IsPrimaryKey: true, DataType: schemapb.DataType_Int64},
+		{FieldID: 101, Name: "vec", ExternalField: "vec", DataType: schemapb.DataType_FloatVector, TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "4"}}},
+		{FieldID: 102, Name: "payload", ExternalField: "payload", DataType: schemapb.DataType_JSON},
+	}}
+	segments := []*datapb.SegmentInfo{{
+		ID: 1, NumOfRows: 100, StorageVersion: storage.StorageV3, ManifestPath: "files/manifest",
+		Stats:        &datapb.Statistics{LoadResource: &datapb.LoadResourceStatistics{}},
+		JsonKeyStats: map[int64]*datapb.JsonKeyStats{102: {MemorySize: 1000}},
+	}}
+	opts := EstimateOptions{JSONKeyStatsExpansionFactor: 1.5}
+	ordinary, err := EstimateSegmentsLoadResourceForLoadConfig(t.Context(), schema, segments, nil, []int64{100, 101}, opts)
+	require.NoError(t, err)
+	require.Zero(t, ordinary.MemoryBytes)
+	schema.Properties = []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"}}
+	full, err := EstimateSegmentsLoadResource(t.Context(), schema, segments, nil, opts)
+	require.NoError(t, err)
+	partial, err := EstimateSegmentsLoadResourceForLoadConfig(t.Context(), schema, segments, nil, []int64{100, 101}, opts)
+	require.NoError(t, err)
+	require.Equal(t, int64(1500), partial.MemoryBytes)
+	require.Equal(t, full, partial)
 }

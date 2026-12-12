@@ -42,6 +42,7 @@ package external
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -202,10 +203,10 @@ func (t *RefreshExternalCollectionTask) PreExecute(ctx context.Context) error {
 	}
 	t.parsedSpec = spec
 	schema := proto.Clone(t.req.GetSchema()).(*schemapb.CollectionSchema)
-	if schema.GetExternalSource() == "" {
+	if t.req.GetExternalSource() != "" {
 		schema.ExternalSource = t.req.GetExternalSource()
 	}
-	if schema.GetExternalSpec() == "" {
+	if t.req.GetExternalSpec() != "" {
 		schema.ExternalSpec = t.req.GetExternalSpec()
 	}
 	t.req.Schema = schema
@@ -244,16 +245,14 @@ func (t *RefreshExternalCollectionTask) Execute(ctx context.Context) error {
 		mlog.Int64("idEnd", t.preallocatedIDRange.End),
 		mlog.Int64("count", t.preallocatedIDRange.End-t.preallocatedIDRange.Begin))
 
-	// Fetch fragments from external source
-	newFragments, err := t.fetchFragmentsFromExternalSource(ctx)
-	if err != nil {
-		return merr.Wrap(err, "failed to fetch fragments")
-	}
-
-	// Build current segment -> fragments mapping
+	// Recover the immutable file ranges before opening any Parquet file.
 	currentSegmentFragments, err := t.buildCurrentSegmentFragments(ctx)
 	if err != nil {
 		return merr.Wrap(err, "failed to build current segment fragments")
+	}
+	newFragments, err := t.fetchFragmentsFromExternalSource(ctx, currentSegmentFragments)
+	if err != nil {
+		return merr.Wrap(err, "failed to fetch fragments")
 	}
 
 	// Compare and organize segments
@@ -267,7 +266,7 @@ func (t *RefreshExternalCollectionTask) Execute(ctx context.Context) error {
 
 // fetchFragmentsFromExternalSource reads file info from the explore manifest
 // written by DataCoord and returns fragments for the assigned file range.
-func (t *RefreshExternalCollectionTask) fetchFragmentsFromExternalSource(ctx context.Context) ([]packed.Fragment, error) {
+func (t *RefreshExternalCollectionTask) fetchFragmentsFromExternalSource(ctx context.Context, baseline packed.SegmentFragments) ([]packed.Fragment, error) {
 	manifestPath := t.req.GetExploreManifestPath()
 	if manifestPath == "" {
 		return nil, merr.WrapErrParameterMissingMsg("explore manifest path is required but not provided")
@@ -278,6 +277,10 @@ func (t *RefreshExternalCollectionTask) fetchFragmentsFromExternalSource(ctx con
 		mlog.Int64("fileIndexBegin", t.req.GetFileIndexBegin()),
 		mlog.Int64("fileIndexEnd", t.req.GetFileIndexEnd()))
 
+	var frozenBaseline packed.SegmentFragments
+	if typeutil.IsExternalCollectionNoRawDataFrozen(t.req.GetSchema()) {
+		frozenBaseline = baseline
+	}
 	fragments, err := packed.FetchFragmentsFromExternalSourceWithRange(
 		ctx,
 		t.parsedSpec.Format,
@@ -288,9 +291,11 @@ func (t *RefreshExternalCollectionTask) fetchFragmentsFromExternalSource(ctx con
 		t.req.GetFileIndexEnd(),
 		manifestPath,
 		packed.ExternalFetchOptions{
-			CollectionID: t.req.GetCollectionID(),
-			ExternalSpec: t.req.GetExternalSpec(),
-			RowLimit:     t.req.GetTargetRowsPerSegment(),
+			CollectionID:          t.req.GetCollectionID(),
+			ExternalSpec:          t.req.GetExternalSpec(),
+			NoRawDataMode:         typeutil.IsExternalCollectionNoRawDataMode(t.req.GetSchema()),
+			RowLimit:              t.req.GetTargetRowsPerSegment(),
+			FrozenParquetBaseline: frozenBaseline,
 		},
 	)
 	if err != nil {
@@ -368,6 +373,22 @@ func (t *RefreshExternalCollectionTask) organizeSegments(
 	t.keptSegmentIDs = nil
 	t.updatedSegments = nil
 	t.validatedStructFiles = nil
+
+	if typeutil.IsExternalCollectionNoRawDataMode(t.req.GetSchema()) {
+		isEmpty := func(f packed.Fragment) bool { return f.RowCount == 0 }
+		if firstEmpty := slices.IndexFunc(newFragments, isEmpty); firstEmpty >= 0 {
+			filtered := make([]packed.Fragment, firstEmpty, len(newFragments)-1)
+			copy(filtered, newFragments[:firstEmpty])
+			for _, f := range newFragments[firstEmpty+1:] {
+				if !isEmpty(f) {
+					filtered = append(filtered, f)
+				}
+			}
+			taskLog.Info(ctx, "Skipped zero-row fragments for no-raw-data collection",
+				mlog.Int("skippedZeroRowFragments", len(newFragments)-len(filtered)))
+			newFragments = filtered
+		}
+	}
 
 	// Build new fragment map using composite key (FilePath + StartRow + EndRow)
 	// This is necessary because a single file can be split into multiple fragments
@@ -483,6 +504,10 @@ func (t *RefreshExternalCollectionTask) organizeSegments(
 			t.parsedSpec.Format == externalspec.FormatMilvusTable
 		needsMilvusTableRefresh := shouldRefreshDeltalogs || restoreMilvusTableColumns
 		needsOrdinaryColumnPatch := (len(plan.missingPhysicalColumns) > 0 || len(plan.structBindings) > 0) && !restoreMilvusTableColumns
+		// Leave the fragments unclaimed so repacking allocates a new segment.
+		if typeutil.IsExternalCollectionNoRawDataFrozen(t.req.GetSchema()) && (needsMilvusTableRefresh || needsOrdinaryColumnPatch) {
+			continue
+		}
 
 		for _, f := range fragments {
 			if err := ensureContext(ctx); err != nil {
@@ -1566,11 +1591,15 @@ func (t *RefreshExternalCollectionTask) createManifestWithFunctions(
 // It uses DefaultShortColumnGroupID (0) to match StorageV3 convention, so that
 // downstream code (row count calculation, index association, memory estimation)
 // treats external segments the same as normal packed segments.
-// ChildFields must list all field IDs so that QueryNode can resolve field schemas.
+// ChildFields lists the fields associated with the synthetic group. The source
+// location is derived from the manifest and does not occupy a group column.
 func buildFakeBinlogs(logID, numRows, memorySize int64, schema *schemapb.CollectionSchema, format string) []*datapb.FieldBinlog {
 	var childFields []int64
 	if schema != nil {
 		for _, field := range typeutil.GetAllFieldSchemas(schema) {
+			if typeutil.IsSourceLocationField(schema, field) {
+				continue
+			}
 			childFields = append(childFields, field.GetFieldID())
 		}
 	}

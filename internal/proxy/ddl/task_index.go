@@ -534,6 +534,12 @@ func (cit *CreateIndexTask) getIndexedFieldAndFunction(ctx context.Context) erro
 		mlog.Error(ctx, "create index on non-exist field", mlog.Err(err))
 		return merr.WrapErrParameterInvalidMsg("cannot create index on non-exist field: %s", cit.req.GetFieldName())
 	}
+	if err := typeutil.ValidateNoRawDataNotFrozen(schema.CollectionSchema, "create index"); err != nil {
+		return err
+	}
+	if typeutil.IsSourceLocationField(schema.CollectionSchema, field) {
+		return merr.WrapErrParameterInvalidMsg("cannot create index on the output-only field %s", field.GetName())
+	}
 
 	if field.IsFunctionOutput {
 		function, err := schema.SchemaHelper.GetFunctionByOutputField(field)
@@ -745,6 +751,14 @@ func (t *AlterIndexTask) PreExecute(ctx context.Context) error {
 		return err
 	}
 	t.collectionID = collection
+
+	schema, err := t.GetMetaCache().GetCollectionSchema(ctx, t.req.GetDbName(), collName)
+	if err != nil {
+		return err
+	}
+	if err := typeutil.ValidateNoRawDataNotFrozen(schema.CollectionSchema, "alter index"); err != nil {
+		return err
+	}
 
 	if len(t.req.GetIndexName()) == 0 {
 		return merr.WrapErrParameterInvalidMsg("index name is empty")
@@ -1103,6 +1117,14 @@ func (dit *DropIndexTask) PreExecute(ctx context.Context) error {
 		return err
 	}
 	dit.collectionID = collID
+
+	schema, err := dit.GetMetaCache().GetCollectionSchema(ctx, dit.GetDbName(), dit.CollectionName)
+	if err != nil {
+		return err
+	}
+	if err := typeutil.ValidateNoRawDataNotFrozen(schema.CollectionSchema, "drop index"); err != nil {
+		return err
+	}
 
 	return nil
 }

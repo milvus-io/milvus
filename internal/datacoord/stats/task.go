@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
@@ -43,6 +44,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 type statsTask struct {
@@ -156,7 +158,7 @@ func (st *statsTask) dropAndResetTaskOnWorker(ctx context.Context, cluster sessi
 // CanCompleteOnCoordinator reads only cached metadata before worker admission.
 func (st *statsTask) CanCompleteOnCoordinator() bool {
 	segment := st.meta.GetHealthySegment(context.TODO(), st.GetSegmentID())
-	return segment == nil || st.shouldDropExternalJSONStatsTask(segment)
+	return segment == nil || st.shouldDropExternalStatsTask(segment)
 }
 
 // A failed metadata write leaves the task Init for scheduler retry/backoff.
@@ -169,8 +171,8 @@ func (st *statsTask) retireObsolete(ctx context.Context, segment *meta.SegmentIn
 	reason := ""
 	if segment == nil {
 		reason = "segment is not healthy"
-	} else if st.shouldDropExternalJSONStatsTask(segment) {
-		reason = "external json stats task is no longer buildable"
+	} else if st.shouldDropExternalStatsTask(segment) {
+		reason = "external stats task is no longer buildable"
 	}
 	if reason == "" {
 		return globalTask.LocalNeedsWorker
@@ -248,18 +250,32 @@ func (st *statsTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, r
 	log.Info(context.TODO(), "stats task update state to InProgress successfully", mlog.Int64("task version", st.GetVersion()))
 }
 
-func (st *statsTask) shouldDropExternalJSONStatsTask(segment *meta.SegmentInfo) bool {
-	if st.GetSubJobType() != indexpb.StatsSubJob_JsonKeyIndexJob || meta.CanBuildExternalJSONKeyIndex(segment) {
-		return false
-	}
+func (st *statsTask) shouldDropExternalStatsTask(segment *meta.SegmentInfo) bool {
 	if st.meta == nil || st.meta.Collections == nil {
 		return false
 	}
 	// External-table source data may stay unchanged, so the segment may never
-	// become dropped. Drop unrebuildable reloaded JSON stats tasks immediately
+	// become dropped. Drop unrebuildable reloaded stats tasks immediately
 	// instead of relying on dropped-segment GC to unblock future scheduling.
 	collection := st.meta.GetCollection(segment.GetCollectionID())
-	return collection != nil && collection.IsExternal()
+	if collection == nil || !collection.IsExternal() {
+		return false
+	}
+	if typeutil.IsExternalCollectionNoRawDataMode(collection.Schema) {
+		if !st.meta.IsFrozenCollectionBuildAllowed(collection.ID, collection.Schema) {
+			return true
+		}
+		if meta.IsFrozenRefreshCandidate(segment) {
+			if _, _, ok := st.meta.ResolveExternalSourceForBuild(segment, collection.Schema); !ok {
+				return true
+			}
+		}
+		if st.GetSubJobType() != indexpb.StatsSubJob_TextIndexJob &&
+			st.GetSubJobType() != indexpb.StatsSubJob_JsonKeyIndexJob {
+			return true
+		}
+	}
+	return st.GetSubJobType() == indexpb.StatsSubJob_JsonKeyIndexJob && !meta.CanBuildExternalJSONKeyIndex(segment)
 }
 
 func (st *statsTask) QueryTaskOnWorker(cluster session.Cluster) {
@@ -270,12 +286,10 @@ func (st *statsTask) QueryTaskOnWorker(cluster session.Cluster) {
 		mlog.FieldNodeID(st.NodeID),
 	)
 
-	// The segment may have been dropped (collection/partition drop, compaction)
-	// while the task is in flight. Cancel the worker-side job instead of
-	// letting it finish stats nobody will read.
-	if st.meta.GetHealthySegment(ctx, st.GetSegmentID()) == nil {
-		log.Info(ctx, "segment dropped while stats task in progress, aborting")
-		st.abortForDroppedSegment(ctx, cluster)
+	// A drop or a replicated freeze can retire work already running on a worker.
+	if seg := st.meta.GetHealthySegment(ctx, st.GetSegmentID()); seg == nil || st.shouldDropExternalStatsTask(seg) {
+		log.Info(ctx, "stats task is no longer eligible, aborting worker job")
+		st.abortObsoleteTask(ctx, cluster)
 		return
 	}
 
@@ -326,20 +340,19 @@ func (st *statsTask) QueryTaskOnWorker(cluster session.Cluster) {
 	st.resetTask(ctx, "task not found in results")
 }
 
-// abortForDroppedSegment cancels an in-flight stats task whose origin segment
-// is gone: drop the job on the worker first, then remove the task meta. Either
+// abortObsoleteTask cancels an in-flight stats task that can no longer run.
+// Drop the job on the worker first, then remove the task meta. Either
 // step failing leaves the task InProgress so the next check round retries.
-// Files the worker already uploaded are reclaimed by the orphan binlog scans.
-func (st *statsTask) abortForDroppedSegment(ctx context.Context, cluster session.Cluster) {
+func (st *statsTask) abortObsoleteTask(ctx context.Context, cluster session.Cluster) {
 	if err := st.tryDropTaskOnWorker(cluster); err != nil {
 		return
 	}
 	if err := st.statsTaskMeta.DropStatsTask(ctx, st.GetTaskID()); err != nil {
-		mlog.Warn(ctx, "remove stats task of dropped segment failed, will retry later",
+		mlog.Warn(ctx, "remove obsolete stats task failed, will retry later",
 			mlog.FieldTaskID(st.GetTaskID()), mlog.FieldSegmentID(st.GetSegmentID()), mlog.Err(err))
 		return
 	}
-	st.SetState(indexpb.JobState_JobStateNone, "segment is not healthy")
+	st.SetState(indexpb.JobState_JobStateNone, "stats task is no longer eligible")
 }
 
 func (st *statsTask) tryDropTaskOnWorker(cluster session.Cluster) error {
@@ -630,6 +643,19 @@ func (st *statsTask) prepareJobRequest(ctx context.Context, segment *meta.Segmen
 		return nil, merr.Wrap(err, "failed to allocate log IDs")
 	}
 
+	buildSchema := collInfo.Schema
+	if meta.IsFrozenRefreshCandidate(segment) || typeutil.IsExternalCollectionNoRawDataFrozen(collInfo.Schema) {
+		externalSource, externalSpec, ok := st.meta.ResolveExternalSourceForBuild(segment, collInfo.Schema)
+		if !ok {
+			return nil, merr.WrapErrServiceNotReadyMsg("frozen refresh external source not ready for segment %d", segment.GetID())
+		}
+		if externalSource != buildSchema.GetExternalSource() || externalSpec != buildSchema.GetExternalSpec() {
+			buildSchema = proto.Clone(collInfo.Schema).(*schemapb.CollectionSchema)
+			buildSchema.ExternalSource = externalSource
+			buildSchema.ExternalSpec = externalSpec
+		}
+	}
+
 	// Create the request
 	req := &workerpb.CreateStatsRequest{
 		ClusterID:       Params.CommonCfg.ClusterPrefix.GetValue(),
@@ -639,7 +665,7 @@ func (st *statsTask) prepareJobRequest(ctx context.Context, segment *meta.Segmen
 		InsertChannel:   segment.GetInsertChannel(),
 		SegmentID:       segment.GetID(),
 		StorageConfig:   meta.CreateStorageConfig(),
-		Schema:          collInfo.Schema,
+		Schema:          buildSchema,
 		SubJobType:      st.GetSubJobType(),
 		TargetSegmentID: st.GetTargetSegmentID(),
 		InsertLogs:      segment.GetBinlogs(),
@@ -799,7 +825,7 @@ func updateStatsResultIfManifestMatches(ctx context.Context, segmentID, taskID i
 func (st *statsTask) GetTaskResource() taskcommon.Resource {
 	// Liveness can change after the estimate was cached.
 	segment := st.meta.GetHealthySegment(context.TODO(), st.GetSegmentID())
-	if segment == nil || st.shouldDropExternalJSONStatsTask(segment) {
+	if segment == nil || st.shouldDropExternalStatsTask(segment) {
 		return taskresource.Default()
 	}
 	return st.resource.Get(func() (taskcommon.Resource, bool) {

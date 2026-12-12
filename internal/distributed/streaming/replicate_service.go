@@ -11,6 +11,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/client/assignment"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -159,8 +160,10 @@ func (s replicateService) overwriteReplicateMessage(ctx context.Context, msg mes
 	}
 
 	// Get target broadcast vchannels on current cluster that should be written to
-	if bh := msg.BroadcastHeader(); bh != nil {
-		targetBroadcastVChannels := make([]string, 0, len(bh.VChannels))
+	var targetBroadcastVChannels []string
+	bh := msg.BroadcastHeader()
+	if bh != nil {
+		targetBroadcastVChannels = make([]string, 0, len(bh.VChannels))
 		for _, vchannel := range bh.VChannels {
 			targetBroadcastVChannel, err := s.getTargetVChannel(channelMappingSourceCluster, vchannel)
 			if err != nil {
@@ -168,9 +171,6 @@ func (s replicateService) overwriteReplicateMessage(ctx context.Context, msg mes
 			}
 			targetBroadcastVChannels = append(targetBroadcastVChannels, targetBroadcastVChannel)
 		}
-		msg.OverwriteReplicateVChannel(targetVChannel, targetBroadcastVChannels)
-	} else {
-		msg.OverwriteReplicateVChannel(targetVChannel)
 	}
 
 	// create collection message will set the vchannel in its body, so we need to overwrite it.
@@ -187,6 +187,11 @@ func (s replicateService) overwriteReplicateMessage(ctx context.Context, msg mes
 		s.overwriteAlterLoadConfigMessage(msg)
 	}
 
+	if bh != nil {
+		msg.OverwriteReplicateVChannel(targetVChannel, targetBroadcastVChannels)
+	} else {
+		msg.OverwriteReplicateVChannel(targetVChannel)
+	}
 	if funcutil.IsControlChannel(msg.VChannel()) {
 		assignments, err := s.streamingCoordClient.Assignment().GetLatestAssignments(ctx)
 		if err != nil {
@@ -213,6 +218,13 @@ func (s replicateService) getTargetVChannel(sourceCluster *replicateutil.MilvusC
 func (s replicateService) overwriteCreateCollectionMessage(sourceCluster *replicateutil.MilvusCluster, msg message.ReplicateMutableMessage) error {
 	createCollectionMsg := message.MustAsMutableCreateCollectionMessageV1(msg)
 	body := createCollectionMsg.MustBody()
+	mode, err := common.GetExternalCollectionNoRawDataMode(body.GetCollectionSchema().GetProperties())
+	if err != nil {
+		return status.NewReplicateViolation("invalid %s in replicated CreateCollection", common.ExternalCollectionNoRawDataModeKey)
+	}
+	if mode == "true" {
+		return status.NewReplicateViolation("replicated CreateCollection cannot enable no-raw-data mode")
+	}
 	for idx, sourcePChannel := range body.PhysicalChannelNames {
 		targetPChannel, err := sourceCluster.GetTargetChannel(sourcePChannel, s.clusterID)
 		if err != nil {

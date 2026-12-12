@@ -125,6 +125,9 @@ func (c *Core) broadcastAlterCollectionV2ForAlterCollectionField(ctx context.Con
 		return err
 	}
 
+	if err := common.ValidateNoRawDataFieldMutation(coll.Properties, req.GetFieldName()); err != nil {
+		return err
+	}
 	oldFieldProperties, err := GetFieldProperties(coll, req.GetFieldName())
 	if err != nil {
 		return err
@@ -195,6 +198,9 @@ func (c *Core) broadcastAlterCollectionV2ForAlterCollectionField(ctx context.Con
 		}
 	}
 	if err := validateSchemaEvolution(coll, schema); err != nil {
+		return err
+	}
+	if err := typeutil.ValidateNoRawDataCollectionSchema(schema); err != nil {
 		return err
 	}
 	if targetField != nil {

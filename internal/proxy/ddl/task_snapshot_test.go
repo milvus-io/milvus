@@ -30,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -98,11 +99,39 @@ func TestCreateSnapshotTask_PreExecute_Success(t *testing.T) {
 	// Mock meta cache calls
 	mockGetCollectionID := mockey.Mock((*MetaCache).GetCollectionID).Return(int64(100), nil).Build()
 	defer mockGetCollectionID.UnPatch()
+	mockGetSchema := mockey.Mock((*MetaCache).GetCollectionSchema).Return(mustNewSchemaInfo(&schemapb.CollectionSchema{Name: "test_collection"}), nil).Build()
+	defer mockGetSchema.UnPatch()
 
 	err := task.PreExecute(context.Background())
 
 	assert.NoError(t, err)
 	assert.Equal(t, int64(100), task.collectionID)
+}
+
+func TestCreateSnapshotTask_PreExecute_NoRawDataRejected(t *testing.T) {
+	cache := &MetaCache{}
+	task := &CreateSnapshotTask{
+		baseTask: baseTask{MetaCache: cache},
+		req: &milvuspb.CreateSnapshotRequest{
+			Name:           "test_snapshot",
+			DbName:         "default",
+			CollectionName: "no_raw_coll",
+		},
+	}
+
+	mockGetCollectionID := mockey.Mock((*MetaCache).GetCollectionID).Return(int64(100), nil).Build()
+	defer mockGetCollectionID.UnPatch()
+	mockGetSchema := mockey.Mock((*MetaCache).GetCollectionSchema).Return(mustNewSchemaInfo(&schemapb.CollectionSchema{
+		Name: "no_raw_coll",
+		Properties: []*commonpb.KeyValuePair{
+			{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"},
+		},
+	}), nil).Build()
+	defer mockGetSchema.UnPatch()
+
+	err := task.PreExecute(context.Background())
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.ErrorContains(t, err, "no-raw-data")
 }
 
 func TestCreateSnapshotTask_PreExecute_CollectionNotFound(t *testing.T) {
@@ -171,6 +200,8 @@ func TestCreateSnapshotTask_PreExecute_ProtectionZero(t *testing.T) {
 
 	mockGetCollectionID := mockey.Mock((*MetaCache).GetCollectionID).Return(int64(100), nil).Build()
 	defer mockGetCollectionID.UnPatch()
+	mockGetSchema := mockey.Mock((*MetaCache).GetCollectionSchema).Return(mustNewSchemaInfo(&schemapb.CollectionSchema{Name: "test_collection"}), nil).Build()
+	defer mockGetSchema.UnPatch()
 
 	err := task.PreExecute(context.Background())
 	assert.NoError(t, err)
@@ -190,6 +221,8 @@ func TestCreateSnapshotTask_PreExecute_ProtectionValid(t *testing.T) {
 
 	mockGetCollectionID := mockey.Mock((*MetaCache).GetCollectionID).Return(int64(100), nil).Build()
 	defer mockGetCollectionID.UnPatch()
+	mockGetSchema := mockey.Mock((*MetaCache).GetCollectionSchema).Return(mustNewSchemaInfo(&schemapb.CollectionSchema{Name: "test_collection"}), nil).Build()
+	defer mockGetSchema.UnPatch()
 
 	err := task.PreExecute(context.Background())
 	assert.NoError(t, err)
@@ -743,6 +776,8 @@ func TestCreateSnapshotTask_FullLifecycle(t *testing.T) {
 	// Mock PreExecute dependencies
 	mockGetCollectionID := mockey.Mock((*MetaCache).GetCollectionID).Return(int64(100), nil).Build()
 	defer mockGetCollectionID.UnPatch()
+	mockGetSchema := mockey.Mock((*MetaCache).GetCollectionSchema).Return(mustNewSchemaInfo(&schemapb.CollectionSchema{Name: "test_collection"}), nil).Build()
+	defer mockGetSchema.UnPatch()
 
 	// Test PreExecute
 	err = task.PreExecute(context.Background())
@@ -780,6 +815,8 @@ func TestCreateSnapshotTask_EmptyPartitionNames(t *testing.T) {
 	// Initialize meta cache
 	mockGetCollectionID := mockey.Mock((*MetaCache).GetCollectionID).Return(int64(100), nil).Build()
 	defer mockGetCollectionID.UnPatch()
+	mockGetSchema := mockey.Mock((*MetaCache).GetCollectionSchema).Return(mustNewSchemaInfo(&schemapb.CollectionSchema{Name: "test_collection"}), nil).Build()
+	defer mockGetSchema.UnPatch()
 
 	err := task.PreExecute(context.Background())
 
@@ -952,6 +989,8 @@ func TestSnapshotTasks_PreExecute_ValidNames(t *testing.T) {
 				// Mock globalMetaCache
 				mockGetCollectionID := mockey.Mock((*MetaCache).GetCollectionID).Return(int64(100), nil).Build()
 				defer mockGetCollectionID.UnPatch()
+				mockGetSchema := mockey.Mock((*MetaCache).GetCollectionSchema).Return(mustNewSchemaInfo(&schemapb.CollectionSchema{Name: "test_collection"}), nil).Build()
+				defer mockGetSchema.UnPatch()
 
 				err := task.PreExecute(context.Background())
 
@@ -1968,6 +2007,8 @@ func TestCreateSnapshotTask_PreExecute_DescriptionLength(t *testing.T) {
 				return 100, nil
 			}).Build()
 			defer patch.UnPatch()
+			schemaPatch := mockey.Mock((*MetaCache).GetCollectionSchema).Return(mustNewSchemaInfo(&schemapb.CollectionSchema{Name: "books"}), nil).Build()
+			defer schemaPatch.UnPatch()
 			task := &CreateSnapshotTask{
 				baseTask: baseTask{MetaCache: &MetaCache{}},
 				req:      &milvuspb.CreateSnapshotRequest{Name: "backup", CollectionName: "books", Description: tc.description},

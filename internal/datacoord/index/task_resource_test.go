@@ -34,11 +34,14 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	globalTask "github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/internal/datacoord/taskresource"
+	datacatalog "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -458,6 +461,315 @@ func TestIndexPreparationCollectionFailureRetries(t *testing.T) {
 			persisted, _ := im.GetIndexJob(it.BuildID)
 			assert.Equal(t, commonpb.IndexState_Unissued, persisted.IndexState)
 			assert.Zero(t, it.GetTaskVersion())
+		})
+	}
+}
+
+type noRawDataIndexHandler struct{ meta.Handler }
+
+type noRawDataIndexWorker struct{ session.Cluster }
+
+type noRawDataIndexStorage struct{ storage.ChunkManager }
+
+func newNoRawDataIndexTask(t *testing.T, rows int64, enabled bool) (*indexBuildTask, *meta.CollectionInfo) {
+	t.Helper()
+	mt := taskresource.NewFixtureMeta(true)
+	catalog := datacatalog.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	im := createIndexMetaWithSegment(catalog, taskresource.FixtureCollectionID, taskresource.FixturePartitionID,
+		taskresource.FixtureSegmentID, 4, 101, 5)
+	mt.Ctx, im.ctx = t.Context(), t.Context()
+	mt.IndexCatalog = im
+	job, _ := im.GetIndexJob(5)
+	job.NumRows = rows
+	job.IndexType = "HNSW"
+	im.SegmentBuildInfo.Add(model.CloneSegmentIndex(job))
+	collection := mt.GetCollection(job.CollectionID)
+	if enabled {
+		collection.Schema.Properties = append(collection.Schema.Properties,
+			&commonpb.KeyValuePair{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"})
+	}
+	return newIndexBuildTask(job, 1, mt, im, &noRawDataIndexHandler{}, &noRawDataIndexStorage{}, NewIndexEngineVersionManager()), collection
+}
+
+func TestNoRawDataIndexPreparation(t *testing.T) {
+	paramtable.Init()
+	previous := Params.DataCoordCfg.MinSegmentNumRowsToEnableIndex.SwapTempValue("100")
+	defer Params.DataCoordCfg.MinSegmentNumRowsToEnableIndex.SwapTempValue(previous)
+
+	for _, tc := range []struct {
+		name       string
+		enabled    bool
+		rows       int64
+		fieldType  schemapb.DataType
+		nullable   bool
+		indexType  string
+		extraParam []*commonpb.KeyValuePair
+		wantWorker bool
+		wantInit   bool
+	}{
+		{name: "small", enabled: true, rows: 1, fieldType: schemapb.DataType_FloatVector, indexType: "HNSW", wantWorker: true},
+		{name: "all-null", enabled: true, rows: 1000, fieldType: schemapb.DataType_FloatVector, nullable: true, indexType: "HNSW", wantWorker: true},
+		{name: "array-with-small-element-count", enabled: true, rows: 1000, fieldType: schemapb.DataType_ArrayOfVector, indexType: "HNSW", wantWorker: true},
+		{name: "no-raw-data-flat", enabled: true, rows: 1000, fieldType: schemapb.DataType_FloatVector, indexType: "FLAT"},
+		{name: "ordinary-small", rows: 1, fieldType: schemapb.DataType_FloatVector, indexType: "HNSW"},
+		{name: "ordinary-no-train", rows: 1000, fieldType: schemapb.DataType_FloatVector, indexType: "FLAT"},
+		{name: "scalar-small", enabled: true, rows: 1, fieldType: schemapb.DataType_Int64, indexType: "STL_SORT", wantWorker: true},
+		{name: "scalar-small-inverted", enabled: true, rows: 64, fieldType: schemapb.DataType_VarChar, indexType: "INVERTED", wantWorker: true},
+		{name: "scalar-all-null", enabled: true, rows: 10, fieldType: schemapb.DataType_Int64, nullable: true, indexType: "INVERTED", wantWorker: true},
+		{name: "scalar-empty-zero-rows", enabled: true, rows: 0, fieldType: schemapb.DataType_Int64, indexType: "INVERTED"},
+		{name: "ordinary-scalar-small", rows: 1, fieldType: schemapb.DataType_Int64, indexType: "STL_SORT"},
+		{
+			name:      "no-raw-data-json-flat",
+			enabled:   true,
+			rows:      64,
+			fieldType: schemapb.DataType_JSON,
+			indexType: "INVERTED",
+			extraParam: []*commonpb.KeyValuePair{
+				{Key: common.JSONCastTypeKey, Value: "JSON"},
+				{Key: common.JSONPathKey, Value: ""},
+			},
+			wantInit: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			it, collection := newNoRawDataIndexTask(t, tc.rows, tc.enabled)
+			field := collection.Schema.Fields[1]
+			field.DataType = tc.fieldType
+			field.Nullable = tc.nullable
+			if tc.fieldType == schemapb.DataType_ArrayOfVector {
+				field.ElementType = schemapb.DataType_FloatVector
+				field.ElementNullable = true
+				taskresource.UpdateFixtureSegment(it.meta, func(seg *datapb.SegmentInfo) {
+					seg.Stats.ValidElementCounts = map[int64]int64{field.GetFieldID(): 1}
+				})
+			}
+			indexDef := it.indexMeta.Indexes[it.CollectionID][it.IndexID]
+			indexDef.IndexParams[0].Value = tc.indexType
+			if len(tc.extraParam) > 0 {
+				indexDef.IndexParams = append(indexDef.IndexParams, tc.extraParam...)
+			}
+			it.indexMeta.getCollectionSchema = func(int64) *schemapb.CollectionSchema { return collection.Schema }
+
+			// The classifier may only use cached metadata.
+			require.Equal(t, !tc.wantWorker, it.CanCompleteOnCoordinator())
+			lookup := mockey.Mock((*noRawDataIndexHandler).GetCollection).Return(collection, nil).Build()
+			defer lookup.UnPatch()
+			prepared := it.prepareForWorker(t.Context())
+			if tc.wantWorker {
+				require.NotNil(t, prepared)
+				require.Equal(t, taskcommon.Init, it.GetTaskState())
+				require.Equal(t, tc.enabled, prepared.noRawData)
+			} else if tc.wantInit {
+				require.NotNil(t, prepared)
+				require.True(t, prepared.jsonFlat)
+				require.Equal(t, taskcommon.Init, it.GetTaskState())
+			} else {
+				require.Nil(t, prepared)
+				require.Equal(t, taskcommon.Finished, it.GetTaskState())
+			}
+		})
+	}
+}
+
+func TestNoRawDataIndexDispatchEffectiveType(t *testing.T) {
+	paramtable.Init()
+	previous := Params.KnowhereConfig.Enable.SwapTempValue("true")
+	defer Params.KnowhereConfig.Enable.SwapTempValue(previous)
+
+	for _, tc := range []struct {
+		name      string
+		scalar    bool
+		override  string
+		typeParam string
+		wantType  string
+	}{
+		{name: "ttl-scalar-replaces-original-build-type", scalar: true, wantType: "STL_SORT"},
+		{name: "supported", override: "IVF_FLAT", wantType: "IVF_FLAT"},
+		{name: "supported-with-matching-type-params", override: "IVF_FLAT", typeParam: "IVF_FLAT", wantType: "IVF_FLAT"},
+		{name: "excluded-deferred-to-freeze", override: "FLAT", wantType: "FLAT"},
+		{name: "conflicting-type-params-stripped", typeParam: "FLAT", wantType: "HNSW"},
+		{name: "redundant-type-params", typeParam: "HNSW", wantType: "HNSW"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			it, collection := newNoRawDataIndexTask(t, taskresource.BigFixtureRows, true)
+			definition := it.indexMeta.Indexes[it.CollectionID][it.IndexID]
+			if tc.scalar {
+				collection.Schema.Fields[1].DataType = schemapb.DataType_Timestamptz
+				definition.IndexParams = []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "STL_SORT"}}
+			}
+			if tc.override != "" {
+				const overrideKey = "knowhere.HNSW.build.override_index_type"
+				require.NoError(t, Params.Save(overrideKey, tc.override))
+				defer Params.Reset(overrideKey)
+			}
+			if tc.typeParam != "" {
+				definition.TypeParams = append(definition.TypeParams,
+					&commonpb.KeyValuePair{Key: common.IndexTypeKey, Value: tc.typeParam})
+			}
+			lookup := mockey.Mock((*noRawDataIndexHandler).GetCollection).Return(collection, nil).Build()
+			defer lookup.UnPatch()
+			cm := mockey.Mock((*noRawDataIndexStorage).RootPath).Return("root").Build()
+			defer cm.UnPatch()
+			var request *workerpb.CreateJobRequest
+			dispatch := mockey.Mock((*noRawDataIndexWorker).CreateIndex).
+				To(func(_ *noRawDataIndexWorker, _ int64, req *workerpb.CreateJobRequest, _ taskcommon.Resource) error {
+					request = req
+					return nil
+				}).Build()
+			defer dispatch.UnPatch()
+
+			it.CreateTaskOnWorker(1, &noRawDataIndexWorker{}, taskcommon.Resource{})
+			job, ok := it.indexMeta.GetIndexJob(it.BuildID)
+			require.True(t, ok)
+			require.NotNil(t, request)
+			require.Equal(t, tc.wantType, common.GetIndexType(request.GetIndexParams()))
+			require.Empty(t, common.GetIndexType(request.GetTypeParams()))
+			require.Equal(t, tc.wantType, job.IndexType)
+			require.Equal(t, commonpb.IndexState_InProgress, job.IndexState)
+			require.NoError(t, it.setJobInfo(&workerpb.IndexTaskInfo{
+				BuildID: it.BuildID, State: commonpb.IndexState_Finished, IndexFileKeys: []string{"ann.index"},
+			}))
+			build := it.indexMeta.GetSegmentIndexes(it.CollectionID, it.SegmentID)[it.IndexID]
+			require.NotNil(t, build)
+			require.Equal(t, tc.wantType, build.IndexType)
+			require.Equal(t, []string{"ann.index"}, build.IndexFileKeys)
+		})
+	}
+}
+
+func TestNoRawDataIndexUnknownSchemaDoesNotFinish(t *testing.T) {
+	paramtable.Init()
+	previous := Params.DataCoordCfg.MinSegmentNumRowsToEnableIndex.SwapTempValue("100")
+	defer Params.DataCoordCfg.MinSegmentNumRowsToEnableIndex.SwapTempValue(previous)
+
+	t.Run("no_raw_data_hnsw_waits_for_schema_then_routes_to_worker", func(t *testing.T) {
+		it, collection := newNoRawDataIndexTask(t, 1, true)
+		taskresource.DropFixtureSchema(it.meta)
+		require.False(t, it.CanCompleteOnCoordinator())
+
+		lookup := mockey.Mock((*noRawDataIndexHandler).GetCollection).Return(nil, merr.ErrServiceUnavailable).Build()
+		require.Equal(t, globalTask.LocalRetry, it.CompleteOnCoordinator(t.Context(), nil))
+		lookup.UnPatch()
+
+		lookup = mockey.Mock((*noRawDataIndexHandler).GetCollection).Return(collection, nil).Build()
+		defer lookup.UnPatch()
+		require.Equal(t, globalTask.LocalNeedsWorker, it.CompleteOnCoordinator(t.Context(), nil))
+	})
+
+	t.Run("ordinary_small_hnsw_completes_after_schema_lookup", func(t *testing.T) {
+		it, collection := newNoRawDataIndexTask(t, 1, false)
+		taskresource.DropFixtureSchema(it.meta)
+		require.False(t, it.CanCompleteOnCoordinator())
+
+		lookup := mockey.Mock((*noRawDataIndexHandler).GetCollection).Return(collection, nil).Build()
+		defer lookup.UnPatch()
+		require.Equal(t, globalTask.LocalCompleted, it.CompleteOnCoordinator(t.Context(), nil))
+		job, ok := it.indexMeta.GetIndexJob(it.BuildID)
+		require.True(t, ok)
+		require.Equal(t, commonpb.IndexState_Finished, job.IndexState)
+		require.Empty(t, job.IndexFileKeys)
+	})
+
+	t.Run("cold_cache_flat_skips_schema_lookup", func(t *testing.T) {
+		it, _ := newNoRawDataIndexTask(t, 1, true)
+		it.indexMeta.Indexes[it.CollectionID][it.IndexID].IndexParams[0].Value = "FLAT"
+		taskresource.DropFixtureSchema(it.meta)
+		require.True(t, it.CanCompleteOnCoordinator())
+
+		lookup := mockey.Mock((*noRawDataIndexHandler).GetCollection).Return(nil, merr.ErrServiceUnavailable).Build()
+		defer lookup.UnPatch()
+		require.Equal(t, globalTask.LocalCompleted, it.CompleteOnCoordinator(t.Context(), nil))
+		require.Zero(t, lookup.Times(), "non-ANN no-train index must not query collection schema on cold cache")
+		job, ok := it.indexMeta.GetIndexJob(it.BuildID)
+		require.True(t, ok)
+		require.Equal(t, commonpb.IndexState_Finished, job.IndexState)
+		require.Empty(t, job.IndexFileKeys)
+	})
+}
+
+func TestNoRawDataIndexWorkerFailureIsPersisted(t *testing.T) {
+	paramtable.Init()
+	it, _ := newNoRawDataIndexTask(t, 1, true)
+	const reason = "native build failed for all-null data"
+	require.NoError(t, it.setJobInfo(&workerpb.IndexTaskInfo{
+		BuildID: it.BuildID, State: commonpb.IndexState_Failed, FailReason: reason,
+	}))
+	job, ok := it.indexMeta.GetIndexJob(it.BuildID)
+	require.True(t, ok)
+	require.Equal(t, commonpb.IndexState_Failed, job.IndexState)
+	require.Equal(t, reason, job.FailReason)
+	require.Empty(t, job.IndexFileKeys)
+}
+
+func TestNoRawDataIndexWorkerResultRequiresArtifacts(t *testing.T) {
+	paramtable.Init()
+	t.Run("empty_file_keys_rejected", func(t *testing.T) {
+		it, collection := newNoRawDataIndexTask(t, 1, true)
+		taskresource.DropFixtureSchema(it.meta)
+		lookup := mockey.Mock((*noRawDataIndexHandler).GetCollection).Return(nil, merr.ErrServiceUnavailable).Build()
+		result := &workerpb.IndexTaskInfo{BuildID: it.BuildID, State: commonpb.IndexState_Finished}
+		require.ErrorIs(t, it.setJobInfo(result), merr.ErrServiceUnavailable)
+		require.Equal(t, taskcommon.Init, it.GetTaskState())
+		lookup.UnPatch()
+		lookup = mockey.Mock((*noRawDataIndexHandler).GetCollection).Return(collection, nil).Build()
+		defer lookup.UnPatch()
+		require.NoError(t, it.setJobInfo(result))
+		job, ok := it.indexMeta.GetIndexJob(it.BuildID)
+		require.True(t, ok)
+		require.Equal(t, commonpb.IndexState_Failed, job.IndexState)
+		require.Contains(t, job.FailReason, "no effective vector index artifacts")
+		require.Contains(t, job.FailReason, "all-null")
+	})
+
+	for _, tc := range []struct {
+		name     string
+		keys     []string
+		wantFail bool
+	}{
+		{
+			name:     "all_null_mem_sidecars_only",
+			keys:     []string{"SLICE_META", "valid_data_count_0", "valid_data_0"},
+			wantFail: true,
+		},
+		{
+			name:     "all_null_disk_sidecars_only",
+			keys:     []string{"SLICE_META", "valid_data_0"},
+			wantFail: true,
+		},
+		{
+			name:     "all_null_unsliced_valid_data_only",
+			keys:     []string{"valid_data"},
+			wantFail: true,
+		},
+		{
+			name:     "effective_mem_engine_with_validity_sidecars",
+			keys:     []string{"SLICE_META", "HNSW_0", "valid_data_count_0", "valid_data_0"},
+			wantFail: false,
+		},
+		{
+			name:     "effective_disk_engine_with_validity_sidecar",
+			keys:     []string{"SLICE_META", "valid_data_0", "100_disk.index", "100_pq_pivots.bin"},
+			wantFail: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			it, collection := newNoRawDataIndexTask(t, 64, true)
+			lookup := mockey.Mock((*noRawDataIndexHandler).GetCollection).Return(collection, nil).Build()
+			defer lookup.UnPatch()
+			result := &workerpb.IndexTaskInfo{
+				BuildID:       it.BuildID,
+				State:         commonpb.IndexState_Finished,
+				IndexFileKeys: tc.keys,
+			}
+			require.NoError(t, it.setJobInfo(result))
+			job, ok := it.indexMeta.GetIndexJob(it.BuildID)
+			require.True(t, ok)
+			if tc.wantFail {
+				require.Equal(t, commonpb.IndexState_Failed, job.IndexState)
+				require.Contains(t, job.FailReason, "all-null")
+			} else {
+				require.Equal(t, commonpb.IndexState_Finished, job.IndexState)
+			}
 		})
 	}
 }

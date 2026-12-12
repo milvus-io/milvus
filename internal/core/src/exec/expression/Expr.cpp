@@ -57,6 +57,24 @@
 namespace milvus {
 namespace exec {
 
+void
+Expr::WaitForPrefetches(const std::vector<ExprPtr>& exprs) {
+    std::exception_ptr first_error;
+    for (const auto& expr : exprs) {
+        try {
+            expr->WaitPrefetch();
+        } catch (...) {
+            // Other workers still borrow the request's OpContext.
+            if (!first_error) {
+                first_error = std::current_exception();
+            }
+        }
+    }
+    if (first_error) {
+        std::rethrow_exception(first_error);
+    }
+}
+
 SegmentExpr::~SegmentExpr() {
     // record accumulated json filter latencies as segment-level metrics.
     // latencies are accumulated in microseconds and converted to milliseconds for Observe.

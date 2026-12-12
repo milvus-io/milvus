@@ -485,6 +485,11 @@ message SegmentInfo {
   // refresh patch even if a subsequent index or stats commit advances manifest_path.
   // Tag 45 matches master SegmentInfo wire numbering.
   int64 last_external_refresh_job_id = 45;
+  // Nonzero during a frozen refresh. Invisible candidates are excluded from
+  // recovery, row counts and future baselines until commit. Visible superseded
+  // segments serve until commit drops them with a fresh DroppedAt, or abort
+  // clears their ownership and retains them.
+  int64 pending_frozen_refresh_job_id = 46;
 }
 
 // Statistics carries aggregate metrics for a segment so DataCoord can make
@@ -1798,6 +1803,14 @@ message GetRefreshExternalCollectionProgressRequest {
   int64 job_id = 2;
 }
 
+enum FrozenRefreshPhase {
+  FrozenRefreshPhaseNone = 0;
+  FrozenRefreshPhasePreparing = 1;
+  FrozenRefreshPhaseWaiting = 2;
+  FrozenRefreshPhaseCommitting = 3;
+  FrozenRefreshPhaseAborting = 4;
+}
+
 // ExternalCollectionRefreshJob - Job level abstraction for API tracking and user queries
 // A Job represents a user-initiated refresh operation and can contain multiple tasks (1:N)
 message ExternalCollectionRefreshJob {
@@ -1813,23 +1826,12 @@ message ExternalCollectionRefreshJob {
   int64 end_time = 9;            // Job end timestamp (Unix ms, 0 if not completed)
   int64 progress = 10;           // Aggregated progress percentage (0-100)
   repeated int64 task_ids = 11;  // Task IDs belonging to this job
-  // Timestamp (Unix ms) at which the job entered the index wait, written in the
-  // same transition that applies its segment results - ordered after the
-  // segment write under the job lock, not atomic with it. Only written when
-  // dataCoord.externalCollection.refreshWaitForIndex is on.
-  //
-  // It is both the sub-state marker ("applied, now waiting for indexes") and
-  // the apply-once guard: a job carrying it has already committed its segments
-  // and must not apply again. The converse does not hold - a crash between the
-  // two writes leaves committed segments with no marker, and the apply is
-  // replay-safe for exactly that reason. 0 when unset.
-  //
-  // Callers of DescribeRefresh / ListRefreshJobs can read it directly, and it
-  // is the field that resolves the one ambiguity this feature introduces: a
-  // FAILED job with a non-zero value did apply its data - the refreshed
-  // segments are the collection's contents and are being served, and only the
-  // index wait ran out of budget. A failed job with 0 applied nothing.
+  // Unix milliseconds when the index wait started. With phase None, a
+  // nonzero timestamp means direct apply completed even if the wait failed.
+  // For frozen candidate-staged refreshes a Failed job aborted its candidates
+  // and kept the previous serving generation intact.
   int64 index_wait_started_time = 13;
+  FrozenRefreshPhase frozen_refresh_phase = 16;
 }
 
 // ExternalCollectionRefreshTask - Task level abstraction for scheduler and worker execution

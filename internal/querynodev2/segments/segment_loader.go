@@ -57,6 +57,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
@@ -229,7 +230,6 @@ func (loader *segmentLoader) Load(ctx context.Context,
 		(!typeutil.NewStorageColumnResolver(schema).IsMilvusTable() || !HasExternalPrimaryKey(schema))
 	for i, segment := range segments {
 		segments[i] = withoutJSONFlatIndexes(segment, schema)
-		configureUseTakeForOutput(segments[i], schema)
 	}
 	// Filter out loaded & loading segments
 	infos := loader.prepare(ctx, segmentType, segments...)
@@ -240,6 +240,10 @@ func (loader *segmentLoader) Load(ctx context.Context,
 
 	var err error
 	var requestResourceResult requestResourceResult
+
+	if err := collection.validateLoadArtifacts(schema, infos...); err != nil {
+		return nil, err
+	}
 
 	// Check memory & storage limit
 	// no need to check resource for lazy load here
@@ -263,13 +267,13 @@ func (loader *segmentLoader) Load(ctx context.Context,
 		})
 	}()
 
-	for _, info := range infos {
-		loadInfo := info
-
-		if err := prepareIndexLoadParams(loadInfo.GetIndexInfos()); err != nil {
+	for i, info := range infos {
+		loadInfo, err := prepareSegmentLoadInfo(info, schema)
+		if err != nil {
 			return nil, err
 		}
 
+		infos[i] = loadInfo
 		segment, err := NewSegment(
 			ctx,
 			collection,
@@ -396,6 +400,19 @@ func (loader *segmentLoader) prepare(ctx context.Context, segmentType SegmentTyp
 	}
 
 	return infos
+}
+
+// Preserve the original no-raw-data metadata so a failed load or reopen can
+// retry validation against the persisted index parameters.
+func prepareSegmentLoadInfo(info *querypb.SegmentLoadInfo, schema *schemapb.CollectionSchema) (*querypb.SegmentLoadInfo, error) {
+	if typeutil.IsExternalCollectionNoRawDataMode(schema) {
+		info = typeutil.Clone(info)
+	}
+	configureUseTakeForOutput(info, schema)
+	if err := prepareIndexLoadParams(schema, info.GetIndexInfos()); err != nil {
+		return nil, err
+	}
+	return info, nil
 }
 
 // withoutJSONFlatIndexes gives physical consumers a private schema-qualified
@@ -1054,7 +1071,11 @@ func (loader *segmentLoader) LoadSegment(ctx context.Context,
 		mlog.Warn(context.TODO(), "failed to get collection while loading segment", mlog.Err(err))
 		return err
 	}
-	pkField := GetPkField(collection.Schema())
+	schema := collection.Schema()
+	if err := collection.validateLoadArtifacts(schema, loadInfo); err != nil {
+		return err
+	}
+	pkField := GetPkField(schema)
 
 	if segment.Type() == SegmentTypeSealed {
 		if err := loader.loadSealedSegment(ctx, loadInfo, segment); err != nil {
@@ -1878,6 +1899,97 @@ func estimateLoadingResourceUsageOfSegment(schema *schemapb.CollectionSchema, lo
 	}, nil
 }
 
+func (collection *Collection) validateLoadArtifacts(schema *schemapb.CollectionSchema, infos ...*querypb.SegmentLoadInfo) error {
+	if !typeutil.IsExternalCollectionNoRawDataMode(schema) {
+		return nil
+	}
+	indexMeta := collection.indexMetaSnapshot()
+	for _, info := range infos {
+		if err := validateNoRawDataSegmentLoadInfo(schema, indexMeta, info); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateNoRawDataSegmentLoadInfo checks the collection's persisted definitions
+// independently of the finished artifacts reported for this segment.
+func validateNoRawDataSegmentLoadInfo(schema *schemapb.CollectionSchema, definitions *segcorepb.CollectionIndexMeta, info *querypb.SegmentLoadInfo) error {
+	if info.GetNumOfRows() <= 0 {
+		return merr.WrapErrDataIntegrityMsg("no-raw-data segment %d has non-positive row count %d", info.GetSegmentID(), info.GetNumOfRows())
+	}
+	artifacts := make(map[int64]*querypb.FieldIndexInfo, len(info.GetIndexInfos()))
+	for _, index := range info.GetIndexInfos() {
+		if len(index.GetIndexFilePaths()) > 0 {
+			artifacts[index.GetIndexID()] = index
+		}
+	}
+	byField := make(map[int64][]*segcorepb.FieldIndexMeta)
+	for _, index := range definitions.GetIndexMetas() {
+		if index != nil {
+			byField[index.GetFieldID()] = append(byField[index.GetFieldID()], index)
+		}
+	}
+	required := indexparamcheck.ResolveNoRawDataRequiredArtifacts(schema)
+	for _, field := range required.ANNFields {
+		indexes := byField[field.GetFieldID()]
+		if len(indexes) == 0 {
+			return merr.WrapErrDataIntegrityMsg("no-raw-data segment %d missing ANN index definition for vector field %d (%s)", info.GetSegmentID(), field.GetFieldID(), field.GetName())
+		}
+		for _, index := range indexes {
+			if err := indexparamcheck.ValidateNoRawDataPersistedIndexDefinition(schema, field, index.GetIndexParams(), index.GetTypeParams()); err != nil {
+				return merr.WrapErrDataIntegrityMsg("invalid persisted no-raw-data ANN definition for segment %d field %d index %d", info.GetSegmentID(), field.GetFieldID(), index.GetIndexId())
+			}
+			artifact := artifacts[index.GetIndexId()]
+			if artifact == nil || artifact.GetFieldID() != field.GetFieldID() {
+				return merr.WrapErrServiceNotReadyMsg("segment %d missing finished ANN index %d for field %d", info.GetSegmentID(), index.GetIndexId(), field.GetFieldID())
+			}
+			if _, err := noRawDataANNArtifactType(artifact); err != nil {
+				return err
+			}
+		}
+	}
+	if required.HasTTLField {
+		if required.TTLField.GetDataType() != schemapb.DataType_Timestamptz {
+			return merr.WrapErrDataIntegrityMsg("no-raw-data segment %d ttl_field %q does not reference a TIMESTAMPTZ field", info.GetSegmentID(), required.TTLFieldName)
+		}
+		defined, ready := false, false
+		for _, index := range byField[required.TTLFieldID] {
+			if indexparamcheck.IsEligibleNoRawDataTTLIndex(index.GetIndexParams(), index.GetTypeParams()) {
+				defined = true
+				if artifact := artifacts[index.GetIndexId()]; artifact != nil && artifact.GetFieldID() == required.TTLFieldID {
+					ready = true
+					break
+				}
+			}
+		}
+		if !defined {
+			return merr.WrapErrDataIntegrityMsg("no-raw-data segment %d missing visible STL_SORT index definition for ttl_field %q", info.GetSegmentID(), required.TTLFieldName)
+		}
+		if !ready {
+			return merr.WrapErrServiceNotReadyMsg("segment %d missing finished STL_SORT index artifact for ttl_field %q", info.GetSegmentID(), required.TTLFieldName)
+		}
+	}
+	// Manifest-backed text indexes are resolved and validated during native load.
+	if info.GetManifestPath() == "" {
+		for _, field := range required.TextMatchFields {
+			if len(info.GetTextStatsLogs()[field.GetFieldID()].GetFiles()) == 0 {
+				return merr.WrapErrServiceNotReadyMsg("segment %d missing finished text index stats for enable_match field %d (%s)", info.GetSegmentID(), field.GetFieldID(), field.GetName())
+			}
+		}
+	}
+	return nil
+}
+
+func noRawDataANNArtifactType(index *querypb.FieldIndexInfo) (string, error) {
+	actualType := common.GetIndexType(index.GetIndexParams())
+	_, conflict := indexparamcheck.ConflictingIndexType(actualType, index.GetIndexParams())
+	if conflict || !indexparamcheck.IsNoRawDataANNIndexType(actualType) {
+		return "", merr.WrapErrDataIntegrityMsg("invalid persisted ANN index type %q for no-raw-data field %d index %d", actualType, index.GetFieldID(), index.GetIndexID())
+	}
+	return actualType, nil
+}
+
 // prepareIndexLoadParams injects QueryNode-local index load parameters into each
 // index's IndexParams in place. These params (e.g. DISKANN num_load_thread) are
 // derived from local QueryNode resources/config and are never persisted in the
@@ -1885,10 +1997,20 @@ func estimateLoadingResourceUsageOfSegment(schema *schemapb.CollectionSchema, lo
 // info reaches segcore. Both full-load (Load) and Reopen call this; skipping it
 // on Reopen was the root cause of issue #51249 (segcore asserts
 // "param num_load_thread is empty" while loading a DISKANN index).
-func prepareIndexLoadParams(indexInfos []*querypb.FieldIndexInfo) error {
+func prepareIndexLoadParams(schema *schemapb.CollectionSchema, indexInfos []*querypb.FieldIndexInfo) error {
+	required := indexparamcheck.ResolveNoRawDataRequiredArtifacts(schema)
+	requiredVectors := typeutil.NewSet(required.ANNFieldIDs...)
 	for _, indexInfo := range indexInfos {
 		if indexInfo == nil {
 			continue
+		}
+		var actualType string
+		if requiredVectors.Contain(indexInfo.GetFieldID()) {
+			var err error
+			actualType, err = noRawDataANNArtifactType(indexInfo)
+			if err != nil {
+				return err
+			}
 		}
 		indexParams := funcutil.KeyValuePair2Map(indexInfo.GetIndexParams())
 
@@ -1908,6 +2030,9 @@ func prepareIndexLoadParams(indexInfos []*querypb.FieldIndexInfo) error {
 			return err
 		}
 
+		if actualType != "" && indexParams[common.IndexTypeKey] != actualType {
+			return merr.WrapErrDataIntegrityMsg("node-local load parameters change persisted ANN index type from %q to %q for field %d", actualType, indexParams[common.IndexTypeKey], indexInfo.GetFieldID())
+		}
 		indexInfo.IndexParams = funcutil.Map2KeyValuePair(indexParams)
 	}
 	return nil
@@ -1916,23 +2041,27 @@ func prepareIndexLoadParams(indexInfos []*querypb.FieldIndexInfo) error {
 func (loader *segmentLoader) ReopenSegments(ctx context.Context,
 	loadInfos []*querypb.SegmentLoadInfo,
 ) error {
-	schemas := make(map[int64]*schemapb.CollectionSchema)
-	loadInfos = lo.Map(loadInfos, func(info *querypb.SegmentLoadInfo, _ int) *querypb.SegmentLoadInfo {
-		schema, ok := schemas[info.GetCollectionID()]
-		if !ok {
-			if loader.manager != nil && loader.manager.Collection != nil {
-				if collection := loader.manager.Collection.Get(info.GetCollectionID()); collection != nil {
-					schema = collection.Schema()
-				}
-			}
-			schemas[info.GetCollectionID()] = schema
+	collections := make(map[int64]*Collection)
+	filtered := make([]*querypb.SegmentLoadInfo, 0, len(loadInfos))
+	for _, info := range loadInfos {
+		collection, ok := collections[info.GetCollectionID()]
+		if !ok && loader.manager != nil && loader.manager.Collection != nil {
+			collection = loader.manager.Collection.Get(info.GetCollectionID())
+			collections[info.GetCollectionID()] = collection
 		}
-		return withoutJSONFlatIndexes(info, schema)
-	})
+		var schema *schemapb.CollectionSchema
+		if collection != nil {
+			schema = collection.Schema()
+			if err := collection.validateLoadArtifacts(schema, info); err != nil {
+				return err
+			}
+		}
+		filtered = append(filtered, withoutJSONFlatIndexes(info, schema))
+	}
 
 	// Filter out LOADING segments only
 	// use None to avoid loaded check
-	infos := loader.prepare(ctx, commonpb.SegmentState_SegmentStateNone, loadInfos...)
+	infos := loader.prepare(ctx, commonpb.SegmentState_SegmentStateNone, filtered...)
 	defer loader.unregister(infos...)
 
 	// use full resource in case of whole segment reopen
@@ -1951,9 +2080,6 @@ func (loader *segmentLoader) ReopenSegments(ctx context.Context,
 			continue
 		}
 		collection := loader.manager.Collection.Get(info.GetCollectionID())
-		if collection != nil {
-			configureUseTakeForOutput(info, collection.Schema())
-		}
 
 		var err error
 		local, ok := segment.(*LocalSegment)

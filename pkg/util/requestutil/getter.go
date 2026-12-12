@@ -32,6 +32,20 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+type restDefaultOutputFieldsKey struct{}
+
+// WithRESTDefaultOutputFields marks a wildcard filled in by the REST handler
+// when the client omitted outputFields.
+func WithRESTDefaultOutputFields(ctx context.Context) context.Context {
+	return context.WithValue(ctx, restDefaultOutputFieldsKey{}, true)
+}
+
+// HasRESTDefaultOutputFields reports whether REST filled in outputFields.
+func HasRESTDefaultOutputFields(ctx context.Context) bool {
+	isDefault, _ := ctx.Value(restDefaultOutputFieldsKey{}).(bool)
+	return isDefault
+}
+
 type CollectionNameGetter interface {
 	GetCollectionName() string
 }

@@ -900,6 +900,9 @@ func (sm *Manager) finishRestoreSnapshot(
 	rollback RollbackFunc,
 	validateResources ValidateResourcesFunc,
 ) (jobID int64, err error) {
+	if err := snapshotstorage.ValidateSnapshotSourceNoRawDataMode(snapshotData.Collection); err != nil {
+		return 0, err
+	}
 	snapshotFingerprint := ""
 	if external {
 		snapshotFingerprint, err = snapshotstorage.SnapshotFingerprint(snapshotData)

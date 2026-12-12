@@ -8506,3 +8506,48 @@ func TestSnapshotExportInspector_TerminalTransitionDuringScan(t *testing.T) {
 	saved, _ := meta.GetJob(1)
 	require.Zero(t, saved.copyTasks[0].NodeId)
 }
+
+func TestFinishRestoreSnapshotNoRawDataAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		collection string
+		schema     string
+		external   bool
+		wantErr    error
+	}{
+		{name: "internal_top_level", collection: "true", wantErr: merr.ErrParameterInvalid},
+		{name: "internal_nested_only", schema: "true", wantErr: merr.ErrParameterInvalid},
+		{name: "external_both", collection: "true", schema: "true", external: true, wantErr: merr.ErrParameterInvalid},
+		{name: "external_conflicting_flags", collection: "false", schema: "true", external: true, wantErr: merr.ErrParameterInvalid},
+		{name: "internal_ordinary", wantErr: merr.ErrIoFailed},
+		{name: "external_disabled", collection: "false", schema: "false", external: true, wantErr: merr.ErrIoFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			create := mockey.Mock((*Manager).RestoreCollection).Return(int64(0), merr.ErrIoFailed).Build()
+			defer create.UnPatch()
+			properties := func(mode string) []*commonpb.KeyValuePair {
+				if mode == "" {
+					return nil
+				}
+				return []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataModeKey, Value: mode}}
+			}
+			data := &snapshotstorage.SnapshotData{
+				SnapshotInfo: &datapb.SnapshotInfo{},
+				Collection: &datapb.CollectionDescription{
+					Properties: properties(tc.collection),
+					Schema:     &schemapb.CollectionSchema{Properties: properties(tc.schema)},
+				},
+			}
+			sm := &Manager{}
+			job, err := sm.finishRestoreSnapshot(t.Context(), mlog.With(), data, "snapshot", 100, "target", "default",
+				0, tc.external, "", "", nil, nil, nil)
+			require.ErrorIs(t, err, tc.wantErr)
+			require.Zero(t, job)
+			if tc.wantErr == merr.ErrParameterInvalid {
+				require.Zero(t, create.Times())
+			} else {
+				require.Equal(t, 1, create.Times())
+			}
+		})
+	}
+}

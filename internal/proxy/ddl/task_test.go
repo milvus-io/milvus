@@ -8887,3 +8887,352 @@ func TestCreateCollectionTaskOrdinaryExternalStruct(t *testing.T) {
 		})
 	}
 }
+
+func TestCreateCollectionTaskNoRawData(t *testing.T) {
+	const name = "no_raw_data"
+	newSchema := func() *schemapb.CollectionSchema {
+		return &schemapb.CollectionSchema{
+			Name: name, ExternalSource: "s3://bucket/data/",
+			ExternalSpec: `{"format":"parquet","extfs":{"cloud_provider":"aws","region":"us-east-1","anonymous":"true"}}`,
+			Fields: []*schemapb.FieldSchema{{
+				Name: "vec", DataType: schemapb.DataType_FloatVector, ExternalField: "vec",
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "4"}},
+			}},
+		}
+	}
+	mode := func(value string) *commonpb.KeyValuePair {
+		return &commonpb.KeyValuePair{Key: common.ExternalCollectionNoRawDataModeKey, Value: value}
+	}
+	prepare := func(t *testing.T, schema *schemapb.CollectionSchema, props ...*commonpb.KeyValuePair) (*schemapb.CollectionSchema, error) {
+		wire, err := proto.Marshal(schema)
+		require.NoError(t, err)
+		task := &CreateCollectionTask{CreateCollectionRequest: &milvuspb.CreateCollectionRequest{
+			CollectionName: name, Schema: wire, Properties: props, ShardsNum: 1,
+		}}
+		require.NoError(t, task.OnEnqueue())
+		err = task.PreExecute(context.Background())
+		if err != nil {
+			return nil, err
+		}
+		out := &schemapb.CollectionSchema{}
+		require.NoError(t, proto.Unmarshal(task.GetSchema(), out))
+		return out, nil
+	}
+
+	t.Run("canonical property injects builtin", func(t *testing.T) {
+		schema := newSchema()
+		out, err := prepare(t, schema, mode("true"))
+		require.NoError(t, err)
+		require.True(t, typeutil.IsExternalCollectionNoRawDataMode(out))
+		require.Len(t, out.GetFields(), 3)
+		require.True(t, typeutil.GetFieldByName(out, "vec").GetNullable())
+		builtin := typeutil.GetFieldByName(out, common.SourceLocationFieldName)
+		require.True(t, typeutil.IsSourceLocationField(out, builtin))
+		require.Zero(t, builtin.GetFieldID())
+		require.NoError(t, typeutil.ValidateNoRawDataCollectionSchema(out))
+	})
+	t.Run("schema property mismatch rejected", func(t *testing.T) {
+		schema := newSchema()
+		schema.Properties = []*commonpb.KeyValuePair{mode("true")}
+		_, err := prepare(t, schema)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, common.ExternalCollectionNoRawDataModeKey)
+
+		conflictSchema := newSchema()
+		conflictSchema.Properties = []*commonpb.KeyValuePair{mode("false")}
+		_, err = prepare(t, conflictSchema, mode("true"))
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, common.ExternalCollectionNoRawDataModeKey)
+	})
+	t.Run("user declaration rejected", func(t *testing.T) {
+		schema := newSchema()
+		schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
+			Name: common.SourceLocationFieldName, DataType: schemapb.DataType_VarChar, ExternalField: "locator",
+			TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "64"}},
+		})
+		_, err := prepare(t, schema, mode("true"))
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, common.SourceLocationFieldName)
+		out, err := prepare(t, schema, mode("false"))
+		require.NoError(t, err)
+		field := typeutil.GetFieldByName(out, common.SourceLocationFieldName)
+		require.Equal(t, "locator", field.GetExternalField())
+		require.False(t, typeutil.IsSourceLocationField(out, field))
+	})
+	t.Run("builtin unavailable to functions", func(t *testing.T) {
+		schema := newSchema()
+		schema.Functions = []*schemapb.FunctionSchema{{
+			Name: "minhash", Type: schemapb.FunctionType_MinHash,
+			InputFieldNames: []string{common.SourceLocationFieldName}, OutputFieldNames: []string{"vec"},
+		}}
+		_, err := prepare(t, schema, mode("true"))
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, "function input field not found: "+common.SourceLocationFieldName)
+	})
+	for _, tc := range []struct {
+		name  string
+		props []*commonpb.KeyValuePair
+	}{
+		{"duplicate property", []*commonpb.KeyValuePair{mode("false"), mode("false")}},
+		{"nonexact property", []*commonpb.KeyValuePair{mode("TRUE")}},
+		{"case variant key", []*commonpb.KeyValuePair{{Key: "External.No_Raw_Data_Mode", Value: "true"}}},
+		{"ttl field", []*commonpb.KeyValuePair{mode("true"), {Key: common.CollectionTTLFieldKey, Value: "vec"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := prepare(t, newSchema(), tc.props...)
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		})
+	}
+}
+
+type noRawDataTaskCache struct{ Cache }
+
+func TestAlterCollectionTaskNoRawDataProperty(t *testing.T) {
+	fake := &noRawDataTaskCache{}
+	schema := &schemapb.CollectionSchema{
+		Name: "test", Properties: []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"}},
+		Fields: []*schemapb.FieldSchema{{Name: "ttl", DataType: schemapb.DataType_Timestamptz}},
+	}
+	getID := mockey.Mock((*noRawDataTaskCache).GetCollectionID).Return(int64(1), nil).Build()
+	defer getID.UnPatch()
+	getInfo := mockey.Mock((*noRawDataTaskCache).GetCollectionInfo).Return(&collectionInfo{
+		Schema: &schemaInfo{CollectionSchema: schema},
+	}, nil).Build()
+	defer getInfo.UnPatch()
+
+	for _, tc := range []struct {
+		name   string
+		frozen bool
+		props  []*commonpb.KeyValuePair
+		delete []string
+		key    string
+	}{
+		{"same value", false, []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"}}, nil, common.ExternalCollectionNoRawDataModeKey},
+		{"delete", false, nil, []string{common.ExternalCollectionNoRawDataModeKey}, common.ExternalCollectionNoRawDataModeKey},
+		{"frozen rejects ttl field", true, []*commonpb.KeyValuePair{{Key: common.CollectionTTLFieldKey, Value: "ttl"}}, nil, "read-only"},
+		{"freeze false", false, []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataFrozenKey, Value: "false"}}, nil, common.ExternalCollectionNoRawDataFrozenKey},
+		{"freeze delete", false, nil, []string{common.ExternalCollectionNoRawDataFrozenKey}, common.ExternalCollectionNoRawDataFrozenKey},
+		{"freeze mixed", false, []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataFrozenKey, Value: "true"}, {Key: common.CollectionDescription, Value: "x"}}, nil, common.ExternalCollectionNoRawDataFrozenKey},
+		{"frozen rejects other alter", true, []*commonpb.KeyValuePair{{Key: common.CollectionDescription, Value: "x"}}, nil, "read-only"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			props := []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"}}
+			if tc.frozen {
+				props = append(props, &commonpb.KeyValuePair{Key: common.ExternalCollectionNoRawDataFrozenKey, Value: "true"})
+			}
+			schema.Properties = props
+			task := &AlterCollectionTask{
+				baseTask: baseTask{MetaCache: fake},
+				AlterCollectionRequest: &milvuspb.AlterCollectionRequest{
+					CollectionName: schema.Name, Properties: tc.props, DeleteKeys: tc.delete,
+				},
+			}
+			err := task.PreExecute(context.Background())
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			require.ErrorContains(t, err, tc.key)
+		})
+	}
+
+	// Unfrozen collection accepts valid TIMESTAMPTZ ttl_field alter before Freeze.
+	schema.Properties = []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"}}
+	ttlTask := &AlterCollectionTask{
+		baseTask: baseTask{MetaCache: fake},
+		AlterCollectionRequest: &milvuspb.AlterCollectionRequest{
+			CollectionName: schema.Name,
+			Properties:     []*commonpb.KeyValuePair{{Key: common.CollectionTTLFieldKey, Value: "ttl"}},
+		},
+	}
+	require.NoError(t, ttlTask.PreExecute(context.Background()))
+
+	// Freeze transition and idempotent re-freeze are both accepted by PreExecute.
+	for _, alreadyFrozen := range []bool{false, true} {
+		props := []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"}}
+		if alreadyFrozen {
+			props = append(props, &commonpb.KeyValuePair{Key: common.ExternalCollectionNoRawDataFrozenKey, Value: "true"})
+		}
+		schema.Properties = props
+		task := &AlterCollectionTask{
+			baseTask: baseTask{MetaCache: fake},
+			AlterCollectionRequest: &milvuspb.AlterCollectionRequest{
+				CollectionName: schema.Name,
+				Properties:     []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataFrozenKey, Value: "true"}},
+			},
+		}
+		require.NoError(t, task.PreExecute(context.Background()))
+	}
+}
+
+func TestNoRawDataProxyRejectsDropBuiltin(t *testing.T) {
+	schema := &schemapb.CollectionSchema{
+		Properties: []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"}},
+		Fields: []*schemapb.FieldSchema{{
+			Name: common.SourceLocationFieldName, DataType: schemapb.DataType_VarChar,
+			TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "8192"}},
+		}},
+	}
+	err := validateDropField(schema, common.SourceLocationFieldName)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.ErrorContains(t, err, common.SourceLocationFieldName)
+	schema.Properties = nil
+	require.NoError(t, validateDropField(schema, common.SourceLocationFieldName))
+}
+
+func TestNoRawDataIndexFieldResolution(t *testing.T) {
+	const fieldName = common.SourceLocationFieldName
+	for _, tc := range []struct {
+		name, mode string
+		reject     bool
+	}{
+		{name: "builtin", mode: "true", reject: true},
+		{name: "ordinary same named field", mode: "false"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			schema := mustNewSchemaInfo(&schemapb.CollectionSchema{
+				Name: "test",
+				Fields: []*schemapb.FieldSchema{
+					{
+						Name: fieldName, FieldID: 100, DataType: schemapb.DataType_VarChar,
+						TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: strconv.Itoa(common.SourceLocationMaxLength)}},
+					},
+				},
+				Properties: []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataModeKey, Value: tc.mode}},
+			})
+			getSchema := mockey.Mock((*noRawDataTaskCache).GetCollectionSchema).Return(schema, nil).Build()
+			defer getSchema.UnPatch()
+			task := &CreateIndexTask{
+				baseTask: baseTask{MetaCache: &noRawDataTaskCache{}},
+				req:      &milvuspb.CreateIndexRequest{CollectionName: "test", FieldName: fieldName},
+			}
+			err := task.getIndexedFieldAndFunction(context.Background())
+			if tc.reject {
+				require.ErrorIs(t, err, merr.ErrParameterInvalid)
+				require.ErrorContains(t, err, "cannot create index")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, int64(100), task.fieldSchema.GetFieldID())
+		})
+	}
+}
+
+type noRawDataLoadCache struct {
+	Cache
+	schema *schemaInfo
+}
+
+func (*noRawDataLoadCache) GetCollectionID(context.Context, string, string) (int64, error) {
+	return 100, nil
+}
+
+func (c *noRawDataLoadCache) GetCollectionSchema(context.Context, string, string) (*schemaInfo, error) {
+	return c.schema, nil
+}
+
+func (*noRawDataLoadCache) GetPartitionID(context.Context, string, string, string) (int64, error) {
+	return 10, nil
+}
+
+type noRawDataLoadClient struct {
+	types.MixCoordClient
+	describe *indexpb.DescribeIndexResponse
+}
+
+func (c *noRawDataLoadClient) DescribeIndex(context.Context, *indexpb.DescribeIndexRequest, ...grpc.CallOption) (*indexpb.DescribeIndexResponse, error) {
+	return c.describe, nil
+}
+
+func (*noRawDataLoadClient) LoadCollection(context.Context, *querypb.LoadCollectionRequest, ...grpc.CallOption) (*commonpb.Status, error) {
+	return merr.Success(), nil
+}
+
+func (*noRawDataLoadClient) LoadPartitions(context.Context, *querypb.LoadPartitionsRequest, ...grpc.CallOption) (*commonpb.Status, error) {
+	return merr.Success(), nil
+}
+
+func TestNoRawDataLoadsRequireFrozenCollection(t *testing.T) {
+	schema := &schemapb.CollectionSchema{
+		Name:       "no_raw_data",
+		Properties: []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"}},
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector},
+		},
+	}
+	mix := &noRawDataLoadClient{describe: &indexpb.DescribeIndexResponse{
+		Status: merr.Success(),
+		IndexInfos: []*indexpb.IndexInfo{{
+			CollectionID: 100, FieldID: 101, IndexID: 10, IndexName: "vec_idx",
+		}},
+	}}
+
+	t.Run("unfrozen_rejected", func(t *testing.T) {
+		metaCache := &noRawDataLoadCache{schema: mustNewSchemaInfo(schema)}
+		loadCollection := &LoadCollectionTask{mixCoord: mix, LoadCollectionRequest: &milvuspb.LoadCollectionRequest{
+			Base: commonpbutil.NewMsgBase(), CollectionName: schema.GetName(),
+		}}
+		loadCollection.MetaCache = metaCache
+		err := loadCollection.Execute(t.Context())
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, common.ExternalCollectionNoRawDataFrozenKey)
+
+		loadPartitions := &LoadPartitionsTask{mixCoord: mix, LoadPartitionsRequest: &milvuspb.LoadPartitionsRequest{
+			Base: commonpbutil.NewMsgBase(), CollectionName: schema.GetName(), PartitionNames: []string{"p"},
+		}}
+		loadPartitions.MetaCache = metaCache
+		err = loadPartitions.Execute(t.Context())
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, common.ExternalCollectionNoRawDataFrozenKey)
+	})
+
+	t.Run("frozen_allowed", func(t *testing.T) {
+		frozenSchema := proto.Clone(schema).(*schemapb.CollectionSchema)
+		frozenSchema.Properties = append(frozenSchema.Properties, &commonpb.KeyValuePair{
+			Key: common.ExternalCollectionNoRawDataFrozenKey, Value: "true",
+		})
+		metaCache := &noRawDataLoadCache{schema: mustNewSchemaInfo(frozenSchema)}
+		loadCollection := &LoadCollectionTask{mixCoord: mix, LoadCollectionRequest: &milvuspb.LoadCollectionRequest{
+			Base: commonpbutil.NewMsgBase(), CollectionName: frozenSchema.GetName(),
+		}}
+		loadCollection.MetaCache = metaCache
+		require.NoError(t, loadCollection.Execute(t.Context()))
+		require.True(t, merr.Ok(loadCollection.result))
+
+		loadPartitions := &LoadPartitionsTask{mixCoord: mix, LoadPartitionsRequest: &milvuspb.LoadPartitionsRequest{
+			Base: commonpbutil.NewMsgBase(), CollectionName: frozenSchema.GetName(), PartitionNames: []string{"p"},
+		}}
+		loadPartitions.MetaCache = metaCache
+		require.NoError(t, loadPartitions.Execute(t.Context()))
+		require.True(t, merr.Ok(loadPartitions.result))
+	})
+}
+
+func TestNoRawDataCreateCollectionRejectsPreserveFieldIDsInProxy(t *testing.T) {
+	schema := &schemapb.CollectionSchema{
+		Name:           "no_raw_restore",
+		ExternalSource: "s3://bucket/data",
+		ExternalSpec:   `{"format":"parquet"}`,
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "vec", DataType: schemapb.DataType_FloatVector, ExternalField: "vec"},
+			{
+				FieldID: 101, Name: common.SourceLocationFieldName, DataType: schemapb.DataType_VarChar,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "8192"}},
+			},
+		},
+	}
+	raw, err := proto.Marshal(schema)
+	require.NoError(t, err)
+	task := &CreateCollectionTask{
+		CreateCollectionRequest: &milvuspb.CreateCollectionRequest{
+			CollectionName: "no_raw_restore",
+			Schema:         raw,
+			Properties: []*commonpb.KeyValuePair{
+				{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"},
+				{Key: util.PreserveFieldIdsKey, Value: "true"},
+			},
+		},
+	}
+	require.NoError(t, task.OnEnqueue())
+	err = task.PreExecute(t.Context())
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.ErrorContains(t, err, "preserving field IDs")
+}

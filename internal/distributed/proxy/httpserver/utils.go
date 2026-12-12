@@ -63,6 +63,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/parameterutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/requestutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -4657,6 +4658,27 @@ func formatInt64(intArray []int64) []string {
 		stringArray = append(stringArray, strconv.FormatInt(i, 10))
 	}
 	return stringArray
+}
+
+func withRESTDefaultOutputFields(ctx context.Context, c *gin.Context, fields []string) context.Context {
+	if len(fields) != 1 || fields[0] != DefaultOutputFields {
+		return ctx
+	}
+	body, _ := c.Get(gin.BodyBytesKey)
+	raw, _ := body.([]byte)
+	object := gjson.ParseBytes(raw)
+	if !object.IsObject() {
+		return ctx
+	}
+	explicit := false
+	object.ForEach(func(key, _ gjson.Result) bool {
+		explicit = strings.EqualFold(key.String(), "outputFields")
+		return !explicit
+	})
+	if explicit {
+		return ctx
+	}
+	return requestutil.WithRESTDefaultOutputFields(ctx)
 }
 
 func CheckLimiter(ctx context.Context, req interface{}, pxy types.ProxyComponent) (any, error) {

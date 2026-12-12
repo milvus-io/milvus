@@ -818,6 +818,14 @@ PhyMatchFilterExpr::ApplyStructRowValidity(ColumnVector* col_vec,
         }
         return;
     }
+    if (batch_rows > 0 &&
+        segment_chunk_reader_.segment_->type() == SegmentType::Sealed) {
+        (void)segcore::RequireDataColumn(
+            *segment_,
+            segment_chunk_reader_.snapshot_,
+            field_id,
+            "column must exist when validity is requested");
+    }
     if (input != nullptr) {
         std::vector<int64_t> row_offsets(batch_rows);
         for (int64_t i = 0; i < batch_rows; ++i) {

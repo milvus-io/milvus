@@ -27,6 +27,7 @@ import (
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	milvusstorage "github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -62,6 +63,21 @@ type SnapshotData struct {
 	Layout           datapb.SnapshotLayout
 	// Retain the recorded Avro version for metadata-only preflight fingerprints.
 	ManifestFormatVersion int32
+}
+
+// ValidateSnapshotSourceNoRawDataMode checks both places that can carry the
+// creation property in a snapshot used for restore or import.
+func ValidateSnapshotSourceNoRawDataMode(collection *datapb.CollectionDescription) error {
+	for _, properties := range [][]*commonpb.KeyValuePair{collection.GetProperties(), collection.GetSchema().GetProperties()} {
+		mode, err := common.GetExternalCollectionNoRawDataMode(properties)
+		if err != nil {
+			return err
+		}
+		if mode == "true" {
+			return merr.WrapErrParameterInvalidMsg("no-raw-data collection snapshots cannot be restored or imported")
+		}
+	}
+	return nil
 }
 
 // SnapshotWriter writes snapshot metadata and segment manifests.
