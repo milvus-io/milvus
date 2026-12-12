@@ -100,8 +100,8 @@ class CountAggregate : public SimpleNumericAggregate<bool, int64_t, int64_t> {
         AssertInfo(column != nullptr,
                    "input[0] must be ColumnVector for count aggregation");
         if (column->IsBitmap()) {
-            BitsetTypeView view(column->GetRawData(), column->size());
-            addToGroup(group, view.size() - view.count());
+            const auto& bitmap = column->GetBitmap();
+            addToGroup(group, bitmap.size() - bitmap.count());
         } else {
             addToGroup(
                 group,
