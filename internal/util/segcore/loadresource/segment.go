@@ -513,15 +513,15 @@ func PreparedLoadingResource(schema *schemapb.CollectionSchema, info *querypb.Se
 
 // PreparedNativeLoadingResource applies tiered policy to private costs. Go companion
 // work is reserved separately by the QV owner through the entire prepare call.
-func PreparedNativeLoadingResource(private SegmentResourceUsage, timestamp, interim, localTextBuildMemory uint64, mmapCount int, options SegmentLoadingEstimateOptions) SegmentResourceUsage {
+func PreparedNativeLoadingResource(added, privateOverhead LoadResource, timestamp, interim, localTextBuildMemory uint64, mmapCount int, options SegmentLoadingEstimateOptions) SegmentResourceUsage {
 	usage := SegmentResourceUsage{MemoryBytes: timestamp, MmapFieldCount: mmapCount}
 	if options.TieredEvictionEnabled {
 		// The cache admits reader cells, but the local writer runs first.
 		usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, localTextBuildMemory)
 		return usage
 	}
-	usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, private.MemoryBytes)
-	usage.DiskBytes = private.DiskBytes
+	usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, addPreparedLoadBytes(added.MemorySize, privateOverhead.MemorySize))
+	usage.DiskBytes = addPreparedLoadBytes(added.DiskSize, privateOverhead.DiskSize)
 	// The native plan has already selected interim builds using its captured policy.
 	usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, scaleLoadBytes(float64(interim), options.TempSegmentIndexFactor))
 	return usage

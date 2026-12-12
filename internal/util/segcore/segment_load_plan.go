@@ -45,6 +45,9 @@ type SegmentLoadPlan struct {
 	estimateOptions loadresource.SegmentLoadingEstimateOptions
 	// HasIndexLoads includes new and replacement indexes, not retained indexes.
 	HasIndexLoads bool
+	// AddedUsage is the unfiltered size of new native allocations before retiring old
+	// resources. Timestamp and interim index estimates are accounted separately.
+	AddedUsage loadresource.LoadResource
 	// SharedOverhead is uncapped demand, excluded from NativeLoading.
 	SharedOverhead loadresource.LoadResource
 	// NativeLoading contains private native costs after applying tiered policy.
@@ -135,17 +138,20 @@ func prepareSegmentLoadPlan(ctx context.Context, segment CSegment, schema *schem
 		return nil, err
 	}
 	plan.HasIndexLoads = bool(estimate.has_index_loads)
+	plan.AddedUsage = nativeLoadResource(estimate.profile.added_usage)
 	if !options.TieredEvictionEnabled {
-		shared := estimate.profile.shared_overhead
-		plan.SharedOverhead = loadresource.LoadResource{MemorySize: uint64(shared.memory_bytes), DiskSize: uint64(shared.disk_bytes)}
+		plan.SharedOverhead = nativeLoadResource(estimate.profile.shared_overhead)
 	}
-	private := estimate.profile.private_usage
 	plan.NativeLoading = loadresource.PreparedNativeLoadingResource(
-		loadresource.SegmentResourceUsage{MemoryBytes: uint64(private.memory_bytes), DiskBytes: uint64(private.disk_bytes)},
+		plan.AddedUsage, nativeLoadResource(estimate.profile.private_overhead),
 		uint64(estimate.timestamp_memory_bytes), uint64(estimate.interim_index_bytes),
 		uint64(estimate.local_text_build_memory_bytes), int(estimate.mmap_field_count), options)
 	plan.estimateOptions = options
 	return plan, nil
+}
+
+func nativeLoadResource(usage C.CLoadResourceUsage) loadresource.LoadResource {
+	return loadresource.LoadResource{MemorySize: uint64(usage.memory_bytes), DiskSize: uint64(usage.disk_bytes)}
 }
 
 // EstimateLoadingResource adds Go companion costs to private native costs for callers that reserve them

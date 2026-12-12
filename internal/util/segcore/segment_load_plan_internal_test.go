@@ -108,6 +108,7 @@ func TestPreparedPlanNativeResourceProfile(t *testing.T) {
 		plan, err := PrepareSegmentLoadPlan(context.Background(), segment, schema, 0, info, true)
 		require.NoError(t, err)
 		require.False(t, plan.HasIndexLoads)
+		require.Equal(t, loadresource.LoadResource{MemorySize: 80}, plan.AddedUsage, "V1 read buffers are private overhead even when tiered eviction is enabled")
 		require.Zero(t, plan.SharedOverhead)
 		if tiered == "false" {
 			require.EqualValues(t, 160, plan.EstimateLoadingResource(schema, info).MemoryBytes)
@@ -128,6 +129,7 @@ func TestPreparedPlanNativeResourceProfile(t *testing.T) {
 			plan, err := PrepareSegmentLoadPlan(t.Context(), v2Segment, schema, 0, v2, true)
 			require.NoError(t, err)
 			plan.Close()
+			require.Equal(t, loadresource.LoadResource{MemorySize: 80}, plan.AddedUsage)
 			if tiered == "false" {
 				require.EqualValues(t, 80, plan.NativeLoading.MemoryBytes)
 				require.Equal(t, loadresource.LoadResource{MemorySize: 80}, plan.SharedOverhead)
@@ -229,6 +231,7 @@ func TestPreparedReadStatePlanUsesCollectionScope(t *testing.T) {
 	plan, err := PrepareReadStateLoadPlan(context.Background(), segment, &ReopenRequest{Collection: collection, LoadInfo: info, LoadFields: []int64{100, 101}, FieldHints: []int64{100, 101}})
 	require.NoError(t, err)
 	defer plan.Close()
+	require.EqualValues(t, 160, plan.AddedUsage.MemorySize)
 	require.EqualValues(t, 320, plan.NativeLoading.MemoryBytes, "the plan must exclude field 102 even though its binlogs are supplied")
 }
 
