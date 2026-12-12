@@ -53,12 +53,12 @@ func (*retryPlanFixture) SubscribeReplicas(_ string, handler wal.ReplicaWatchHan
 
 func (p *retryPlanFixture) GetQueryPlan(_ context.Context, shard qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 	version := p.calls.Add(1)
-	return &viewpb.GetQueryPlanResponse{Plan: &viewpb.QueryPlan{
+	return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: &viewpb.QueryPlan{
 		ShardId: shard.IntoProto(), Version: qviews.QueryViewVersion{QueryVersion: version}.IntoProto(),
 		Mvcc:      &viewpb.QueryPlanMVCC{GrowingTimetick: uint64(version + 1), TransformingTimetick: uint64(version + 1)},
 		Request:   &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: req.GetLegacySearchRequest()},
 		WorkNodes: []*viewpb.QueryPlanWorkNode{{Node: &viewpb.QueryPlanWorkNode_QueryNode{QueryNode: &viewpb.QueryWorkNode{NodeId: 705}}}},
-	}}, nil
+	}}}, nil
 }
 
 type retryTaskProvider struct {

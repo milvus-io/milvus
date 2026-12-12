@@ -253,14 +253,14 @@ func (s *nodeMismatchQueryServer) GetQueryPlan(ctx context.Context, req *viewpb.
 	} else {
 		assert.EqualValues(s.t, 2, pchannel.Term)
 	}
-	return &viewpb.GetQueryPlanResponse{Plan: &viewpb.QueryPlan{
+	return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: &viewpb.QueryPlan{
 		ShardId: &viewpb.ShardID{Vchannel: s.fixture.vchannel, ReplicaId: 22},
 		Version: &viewpb.QueryViewVersion{QueryVersion: pchannel.Term},
 		Request: &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: req.GetLegacySearchRequest()},
 		WorkNodes: []*viewpb.QueryPlanWorkNode{{Node: &viewpb.QueryPlanWorkNode_StreamingNode{
 			StreamingNode: &viewpb.StreamingWorkNode{Pchannel: "p0"},
 		}}},
-	}}, nil
+	}}}, nil
 }
 
 func (s *nodeMismatchQueryServer) GetMVCCTimestamp(ctx context.Context, _ *viewpb.GetMVCCTimestampRequest) (*viewpb.GetMVCCTimestampResponse, error) {

@@ -167,7 +167,7 @@ runs on Proxy. The response carries fragments rather than detailed tokens.
 ## Payload ownership and wire compatibility
 
 Phase 1 can omit unchanged serialized plans/placeholders using
-`GetQueryPlanResponse.client_optimize_info.reused_payloads`.
+`GetQueryPlanResponse.primary.client_optimize_info.reused_payloads`.
 `QueryPlanClientOptimizeInfo` also carries optional `SearchOptimizationInfo` for
 client-side filter-first ANN tuning. Both are response metadata, outside the
 reusable QueryPlan and never forwarded to workers. Payload restoration clears
@@ -177,7 +177,7 @@ request. Optimized, replaced or deliberately cleared fields remain authoritative
 Hybrid sub-request count/index checks prevent accidental cross-request reuse.
 Restoration occurs before per-node cloning and dispatch.
 
-The added fields are `GetQueryPlanResponse.client_optimize_info` and
+The added fields are `GetQueryPlanResponse.primary.client_optimize_info` and
 `StreamingFieldAnalyzer.read_schema_version`.
 This master-based extraction also synchronizes the query-facing schema contracts:
 `QueryViewMeta.schema_version`, Search/RetrieveRequest.schema_version,
@@ -188,8 +188,8 @@ Coordinator or QN/native implementations. The BarrierMVCC input and scoped WAL
 barrier implementation are already provided by master. The unused, unimplemented
 RequeryOnView RPC and its messages are removed; retained requery uses QueryOnView.
 DataView fields are preserved.
-Optional fields do not prove that an older peer enforces the new semantics:
-activation and mixed-version acceptance require integration validation.
+GetQueryPlan requires a same-version StreamingNode and Proxy deployment. Both
+peers must understand the primary and mirror envelopes before queries resume.
 
 ## Key packages
 
@@ -206,7 +206,7 @@ A `statistics_request` selects the latest Up View independently of a logical
 SchemaVersion. It reuses the outer `barrier_mvcc` and serving lease, counts
 growing resources before renewing the lease, and returns QN workers in the plan.
 The growing count is returned separately in
-`GetQueryPlanResponse.growing_inline_response.statistics_response`, including
+`GetQueryPlanResponse.primary.growing_inline_response.statistics_response`, including
 an explicit response for zero rows. QueryPlan itself contains no inline result.
 Resolved partition scope is echoed in `statistics_request`. This operation does
 not run query optimizers or use the barrier timestamp to filter historical rows. See [runtime statistics](query_client.md#runtime-row-statistics).

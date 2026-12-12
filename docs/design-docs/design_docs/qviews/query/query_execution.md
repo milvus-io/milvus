@@ -104,7 +104,7 @@ state. It waits for Transform on the exact registrations behind those handles. T
 conversion and successful responses contain only `row_count`.
 
 SN invokes this operation while selecting the statistics View and returns the
-result in `GetQueryPlanResponse.growing_inline_response.statistics_response`.
+result in `GetQueryPlanResponse.primary.growing_inline_response.statistics_response`.
 The client consumes that response before QN dispatch and discards it together
 with partial QN results on a shard retry. QueryPlan stays reusable without
 embedding execution results; no second execution request is sent to SN. See the

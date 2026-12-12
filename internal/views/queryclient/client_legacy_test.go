@@ -556,7 +556,7 @@ func TestLegacyClientQueryReducesUnlimitedOrdinaryVChannelStreams(t *testing.T) 
 		&legacyPlanClient{getQueryPlan: func(_ context.Context, shard qviews.ShardID, input *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 			plan := legacyQueryPlan(shard, queryNode)
 			plan.Request = &viewpb.QueryPlan_LegacyRetrieveRequest{LegacyRetrieveRequest: proto.Clone(input.GetLegacyRetrieveRequest()).(*internalpb.RetrieveRequest)}
-			return &viewpb.GetQueryPlanResponse{Plan: plan}, nil
+			return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}, nil
 		}},
 		&legacyServiceClient{queryResults: map[string]*internalpb.RetrieveResults{
 			shardA.VChannel: newTestQueryChunk([]int64{1, 3}),
@@ -784,7 +784,7 @@ func TestLegacyClientQueryOrderByStreams(t *testing.T) {
 		&legacyPlanClient{getQueryPlan: func(_ context.Context, shard qviews.ShardID, input *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 			plan := legacyQueryPlan(shard, qviews.NewQueryNode(11))
 			plan.Request = &viewpb.QueryPlan_LegacyRetrieveRequest{LegacyRetrieveRequest: proto.Clone(input.GetLegacyRetrieveRequest()).(*internalpb.RetrieveRequest)}
-			return &viewpb.GetQueryPlanResponse{Plan: plan}, nil
+			return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}, nil
 		}},
 		service,
 		&legacyResolver{vchannels: []string{shardA.VChannel, shardB.VChannel}},
@@ -937,7 +937,7 @@ func (c *legacyPlanClient) GetQueryPlan(ctx context.Context, shardID qviews.Shar
 	if c.getQueryPlan != nil {
 		return c.getQueryPlan(ctx, shardID, request)
 	}
-	return &viewpb.GetQueryPlanResponse{Plan: c.plans[shardID.VChannel]}, nil
+	return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: c.plans[shardID.VChannel]}}, nil
 }
 
 func (c *legacyPlanClient) GetMVCCTimestamp(context.Context, qviews.ShardID, *viewpb.GetMVCCTimestampRequest) (*viewpb.GetMVCCTimestampResponse, error) {

@@ -108,18 +108,19 @@ func TestExecutionSummaryWireSize(t *testing.T) {
 		{"all_bits", ^uint32(0), 10},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			response := &viewpb.GetQueryPlanResponse{}
+			response := &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{}}
+			baseSize := proto.Size(response)
 			if tc.flags != 0 {
-				response.ExecutionSummary = &viewpb.ExecutionSummary{GlobalOptimizer: &viewpb.GlobalOptimizerExecutionSummary{Flags: tc.flags}}
+				response.Primary.ExecutionSummary = &viewpb.ExecutionSummary{GlobalOptimizer: &viewpb.GlobalOptimizerExecutionSummary{Flags: tc.flags}}
 			}
 			data, err := proto.Marshal(response)
 			require.NoError(t, err)
-			require.Len(t, data, tc.size)
+			require.Len(t, data, baseSize+tc.size)
 			decoded := &viewpb.GetQueryPlanResponse{}
 			require.NoError(t, proto.Unmarshal(data, decoded))
-			require.Equal(t, tc.flags, decoded.GetExecutionSummary().GetGlobalOptimizer().GetFlags())
+			require.Equal(t, tc.flags, decoded.GetPrimary().GetExecutionSummary().GetGlobalOptimizer().GetFlags())
 			if tc.flags == 0 {
-				require.Nil(t, decoded.GetExecutionSummary())
+				require.Nil(t, decoded.GetPrimary().GetExecutionSummary())
 			}
 		})
 	}

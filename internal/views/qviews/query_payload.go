@@ -11,7 +11,15 @@ import (
 // Keep the small optimized parameters explicit, but do not echo unchanged
 // vectors or expression plans through every shard's Phase 1 response.
 func OmitUnchangedQueryPayloads(response *viewpb.GetQueryPlanResponse, original *viewpb.GetQueryPlanRequest) {
-	plan := response.GetPlan()
+	omitPlannedQueryPayloads(response.GetPrimary(), original)
+	omitPlannedQueryPayloads(response.GetMirror().GetTarget(), original)
+}
+
+func omitPlannedQueryPayloads(planned *viewpb.PlannedQuery, original *viewpb.GetQueryPlanRequest) {
+	if planned == nil {
+		return
+	}
+	plan := planned.GetPlan()
 	reuse := &viewpb.QueryPayloadReuse{}
 	if search := plan.GetLegacySearchRequest(); search != nil {
 		input := original.GetLegacySearchRequest()
@@ -27,10 +35,10 @@ func OmitUnchangedQueryPayloads(response *viewpb.GetQueryPlanResponse, original 
 	} else if query := plan.GetLegacyRetrieveRequest(); query != nil {
 		reuse.SerializedExprPlan = omitPayload(original.GetLegacyRetrieveRequest().GetSerializedExprPlan(), &query.SerializedExprPlan)
 	}
-	if response.ClientOptimizeInfo == nil {
-		response.ClientOptimizeInfo = &viewpb.QueryPlanClientOptimizeInfo{}
+	if planned.ClientOptimizeInfo == nil {
+		planned.ClientOptimizeInfo = &viewpb.QueryPlanClientOptimizeInfo{}
 	}
-	response.ClientOptimizeInfo.ReusedPayloads = reuse
+	planned.ClientOptimizeInfo.ReusedPayloads = reuse
 }
 
 func omitPayload(original []byte, optimized *[]byte) bool {
@@ -45,8 +53,15 @@ func omitPayload(original []byte, optimized *[]byte) bool {
 // Phase 2 creates its own request before applying node-specific MVCC. This also
 // preserves explicit optimizer replacements, including replacement with empty.
 func RestoreQueryPlanPayloads(response *viewpb.GetQueryPlanResponse, original *viewpb.GetQueryPlanRequest) error {
-	plan := response.GetPlan()
-	reuse := response.GetClientOptimizeInfo().GetReusedPayloads()
+	if err := restorePlannedQueryPayloads(response.GetPrimary(), original); err != nil {
+		return err
+	}
+	return restorePlannedQueryPayloads(response.GetMirror().GetTarget(), original)
+}
+
+func restorePlannedQueryPayloads(planned *viewpb.PlannedQuery, original *viewpb.GetQueryPlanRequest) error {
+	plan, info := planned.GetPlan(), planned.GetClientOptimizeInfo()
+	reuse := info.GetReusedPayloads()
 	if search := plan.GetLegacySearchRequest(); search != nil {
 		input := original.GetLegacySearchRequest()
 		if reuse.GetPlaceholderGroup() {
@@ -70,7 +85,7 @@ func RestoreQueryPlanPayloads(response *viewpb.GetQueryPlanResponse, original *v
 	} else if query := plan.GetLegacyRetrieveRequest(); query != nil && reuse.GetSerializedExprPlan() {
 		query.SerializedExprPlan = original.GetLegacyRetrieveRequest().GetSerializedExprPlan()
 	}
-	if info := response.GetClientOptimizeInfo(); info != nil {
+	if info != nil {
 		info.ReusedPayloads = nil
 	}
 	return nil

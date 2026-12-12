@@ -40,7 +40,7 @@ func twoStageResponse(id qviews.ShardID) *viewpb.GetQueryPlanResponse {
 	plan.GetLegacySearchRequest().SchemaVersion = 7
 	plan.WorkNodes[0].SegmentSelection = &viewpb.SegmentSelection{Mode: viewpb.SegmentSelection_Include, SegmentIds: []int64{10, 20}}
 	plan.WorkNodes = append(plan.WorkNodes, &viewpb.QueryPlanWorkNode{Node: &viewpb.QueryPlanWorkNode_StreamingNode{StreamingNode: &viewpb.StreamingWorkNode{Pchannel: "p"}}})
-	return &viewpb.GetQueryPlanResponse{Plan: plan, ClientOptimizeInfo: &viewpb.QueryPlanClientOptimizeInfo{SearchOptimization: &viewpb.SearchOptimizationInfo{SealedSegmentCount: 2, VectorDim: 128, IndexType: "HNSW"}}}
+	return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan, ClientOptimizeInfo: &viewpb.QueryPlanClientOptimizeInfo{SearchOptimization: &viewpb.SearchOptimizationInfo{SealedSegmentCount: 2, VectorDim: 128, IndexType: "HNSW"}}}}
 }
 
 func TestTwoStageSearchStatistics(t *testing.T) {
@@ -59,7 +59,7 @@ func TestTwoStageSearchStatistics(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			id := qviews.ShardID{VChannel: "p_1v0", ReplicaID: 1}
 			planResponse := twoStageResponse(id)
-			plan := planResponse.GetPlan()
+			plan := planResponse.GetPrimary().GetPlan()
 			original := proto.Clone(plan.GetLegacySearchRequest())
 			service := &fakeViewQueryServiceClient{}
 			calls := 0
@@ -89,7 +89,7 @@ func TestTwoStageSearchStatistics(t *testing.T) {
 			defer tune.UnPatch()
 			client := newShardViewQueryClient(1, nil, service)
 			var stage twoStageSearch
-			err := client.prepareTwoStageSearch(t.Context(), planResponse, id, 3, &stage)
+			err := client.prepareTwoStageSearch(t.Context(), planResponse.Primary, id, 3, &stage)
 			require.Equal(t, tc.wantErr, err != nil)
 			require.Equal(t, tc.completed, stage.completed)
 			require.Equal(t, tc.completed, optimized)
@@ -118,7 +118,7 @@ func TestTwoStageSearchRetriesEntireAttempt(t *testing.T) {
 	patchPlan := mockey.Mock((*fakeQueryPlanClient).GetQueryPlan).To(func(_ *fakeQueryPlanClient, _ context.Context, _ qviews.ShardID, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 		plans++
 		planResponse := twoStageResponse(id)
-		plan := planResponse.GetPlan()
+		plan := planResponse.GetPrimary().GetPlan()
 		plan.WorkNodes = plan.WorkNodes[:1]
 		plan.Version.QueryVersion = int64(plans)
 		return planResponse, nil
@@ -148,7 +148,7 @@ func TestTwoStageSearchRetriesEntireAttempt(t *testing.T) {
 	defer client.replicas.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	plan, err := client.Search(ctx, &ShardSearchRequest{VChannel: id.VChannel, Req: twoStageResponse(id).GetPlan().GetLegacySearchRequest(), Reducer: fakeSearchResultReducer{}})
+	plan, err := client.Search(ctx, &ShardSearchRequest{VChannel: id.VChannel, Req: twoStageResponse(id).GetPrimary().GetPlan().GetLegacySearchRequest(), Reducer: fakeSearchResultReducer{}})
 	require.NoError(t, err)
 	require.Equal(t, 2, plans)
 	require.Equal(t, 2, filters)
@@ -162,10 +162,10 @@ func TestTwoStageSearchSkipsIneligibleRequests(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			id := qviews.ShardID{VChannel: "p_1v0", ReplicaID: 1}
 			planResponse := twoStageResponse(id)
-			plan := planResponse.GetPlan()
+			plan := planResponse.GetPrimary().GetPlan()
 			switch name {
 			case "no-sealed":
-				planResponse.ClientOptimizeInfo.SearchOptimization = nil
+				planResponse.Primary.ClientOptimizeInfo.SearchOptimization = nil
 			case "no-filter":
 				plan.GetLegacySearchRequest().SearchType = internalpb.SearchType_PURE_ANN_SEARCH_NO_FILTER
 			case "small-topk":
@@ -179,7 +179,7 @@ func TestTwoStageSearchSkipsIneligibleRequests(t *testing.T) {
 			// No service is installed: entering the filter round would panic.
 			client := newShardViewQueryClient(1, nil, nil)
 			var stage twoStageSearch
-			require.NoError(t, client.prepareTwoStageSearch(t.Context(), planResponse, id, 1, &stage))
+			require.NoError(t, client.prepareTwoStageSearch(t.Context(), planResponse.Primary, id, 1, &stage))
 			require.False(t, stage.completed)
 			require.Nil(t, stage.filters)
 		})
@@ -204,7 +204,7 @@ func TestTwoStageSearchCancellationJoinsFilterWorkers(t *testing.T) {
 	done := make(chan error, 1)
 	client := newShardViewQueryClient(1, nil, service)
 	var stage twoStageSearch
-	go func() { done <- client.prepareTwoStageSearch(ctx, planResponse, id, 1, &stage) }()
+	go func() { done <- client.prepareTwoStageSearch(ctx, planResponse.Primary, id, 1, &stage) }()
 	<-entered
 	cancel()
 	require.ErrorIs(t, <-done, context.Canceled)
@@ -250,11 +250,11 @@ func TestTwoStageSearchStreams(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			id := qviews.ShardID{VChannel: "p_1v0", ReplicaID: 1}
 			response := twoStageResponse(id)
-			response.Plan.WorkNodes = response.Plan.WorkNodes[:1]
-			request := response.Plan.GetLegacySearchRequest()
+			response.Primary.Plan.WorkNodes = response.Primary.Plan.WorkNodes[:1]
+			request := response.Primary.Plan.GetLegacySearchRequest()
 			request.Nq, request.MetricType = 1, "IP"
 			request.SerializedExprPlan = []byte("original")
-			planClient := &fakeQueryPlanClient{plan: response.Plan, clientOptimizeInfo: response.ClientOptimizeInfo}
+			planClient := &fakeQueryPlanClient{plan: response.Primary.Plan, clientOptimizeInfo: response.Primary.ClientOptimizeInfo}
 			first := newTestSearchChunk(5, []int64{1}, []float32{0.9})
 			second := newTestSearchChunk(5, []int64{2}, []float32{0.8})
 			if tc.empty {
@@ -336,9 +336,9 @@ func TestTwoStageSearchStreamsRetryDiscardsFilterMetadata(t *testing.T) {
 	plan := mockey.Mock((*fakeQueryPlanClient).GetQueryPlan).To(func(_ *fakeQueryPlanClient, _ context.Context, _ qviews.ShardID, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 		plans++
 		response := twoStageResponse(id)
-		response.Plan.WorkNodes = response.Plan.WorkNodes[:1]
-		response.Plan.GetLegacySearchRequest().Nq = 1
-		response.Plan.GetLegacySearchRequest().MetricType = "IP"
+		response.Primary.Plan.WorkNodes = response.Primary.Plan.WorkNodes[:1]
+		response.Primary.Plan.GetLegacySearchRequest().Nq = 1
+		response.Primary.Plan.GetLegacySearchRequest().MetricType = "IP"
 		return response, nil
 	}).Build()
 	defer plan.UnPatch()
@@ -379,9 +379,9 @@ func TestTwoStageSearchStreamsMergeMultipleWorkerCosts(t *testing.T) {
 	setupTestReplicaRouting(t)
 	id := qviews.ShardID{VChannel: "p_1v0", ReplicaID: 1}
 	response := twoStageResponse(id)
-	response.Plan.GetLegacySearchRequest().Nq = 1
-	response.Plan.GetLegacySearchRequest().MetricType = "IP"
-	response.Plan.WorkNodes[1] = &viewpb.QueryPlanWorkNode{Node: &viewpb.QueryPlanWorkNode_QueryNode{QueryNode: &viewpb.QueryWorkNode{NodeId: 12}}}
+	response.Primary.Plan.GetLegacySearchRequest().Nq = 1
+	response.Primary.Plan.GetLegacySearchRequest().MetricType = "IP"
+	response.Primary.Plan.WorkNodes[1] = &viewpb.QueryPlanWorkNode{Node: &viewpb.QueryPlanWorkNode_QueryNode{QueryNode: &viewpb.QueryWorkNode{NodeId: 12}}}
 	filter := mockey.Mock((*fakeViewQueryServiceClient).SearchOnView).To(func(_ *fakeViewQueryServiceClient, _ context.Context, node qviews.WorkNode, _ *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
 		id, bytes := int64(10), int64(7)
 		if node.(qviews.QueryNode).ID == 12 {
@@ -405,9 +405,9 @@ func TestTwoStageSearchStreamsMergeMultipleWorkerCosts(t *testing.T) {
 		chunk.ScannedRemoteBytes = bytes
 		return &fakeSearchStream{recv: []fakeSearchStreamRecv{{chunk: chunk}}}, nil
 	}}
-	client := newShardViewQueryClient(1, &fakeQueryPlanClient{plan: response.Plan, clientOptimizeInfo: response.ClientOptimizeInfo}, service)
+	client := newShardViewQueryClient(1, &fakeQueryPlanClient{plan: response.Primary.Plan, clientOptimizeInfo: response.Primary.ClientOptimizeInfo}, service)
 	defer client.replicas.Close()
-	streams, _, err := client.SearchStreams(t.Context(), &ShardSearchRequest{VChannel: id.VChannel, Req: response.Plan.GetLegacySearchRequest()}, 1024)
+	streams, _, err := client.SearchStreams(t.Context(), &ShardSearchRequest{VChannel: id.VChannel, Req: response.Primary.Plan.GetLegacySearchRequest()}, 1024)
 	require.NoError(t, err)
 	defer streams[0].Close()
 	chunk, err := streams[0].Recv()
@@ -445,9 +445,9 @@ func TestLegacyTwoStageSearchChannelCountWithRetry(t *testing.T) {
 				plans[id.VChannel]++
 				mu.Unlock()
 				response := twoStageResponse(id)
-				response.Plan.WorkNodes = response.Plan.WorkNodes[:1]
-				response.Plan.GetLegacySearchRequest().Nq = 1
-				response.Plan.GetLegacySearchRequest().MetricType = "IP"
+				response.Primary.Plan.WorkNodes = response.Primary.Plan.WorkNodes[:1]
+				response.Primary.Plan.GetLegacySearchRequest().Nq = 1
+				response.Primary.Plan.GetLegacySearchRequest().MetricType = "IP"
 				return response, nil
 			}}
 			failOnce := func(channel string) bool {

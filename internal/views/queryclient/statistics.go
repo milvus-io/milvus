@@ -51,8 +51,8 @@ func (s *shardViewQueryClient) statistics(ctx context.Context, channel string, c
 			}
 		},
 		consumeResponse: func(response *viewpb.GetQueryPlanResponse) error {
-			plan := response.GetPlan()
-			statistics := response.GetGrowingInlineResponse().GetStatisticsResponse()
+			plan := response.GetPrimary().GetPlan()
+			statistics := response.GetPrimary().GetGrowingInlineResponse().GetStatisticsResponse()
 			if statistics == nil || plan.GetStatisticsRequest() == nil {
 				return merr.WrapErrServiceInternalMsg("statistics response misses growing result or partition scope")
 			}

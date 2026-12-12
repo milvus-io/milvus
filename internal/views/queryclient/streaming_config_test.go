@@ -60,7 +60,7 @@ func TestLegacySearchStreamingSettings(t *testing.T) {
 		&legacyPlanClient{getQueryPlan: func(_ context.Context, _ qviews.ShardID, request *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 			plan := legacySearchPlan(shard, qviews.NewQueryNode(11))
 			plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: proto.Clone(request.GetLegacySearchRequest()).(*internalpb.SearchRequest)}
-			return &viewpb.GetQueryPlanResponse{Plan: plan}, nil
+			return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}, nil
 		}},
 		service, &legacyResolver{vchannels: []string{shard.VChannel}})
 	t.Run("concurrent", func(t *testing.T) {
@@ -125,7 +125,7 @@ func TestHybridStreamingChunkBytes(t *testing.T) {
 		&legacyPlanClient{getQueryPlan: func(_ context.Context, _ qviews.ShardID, request *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 			plan := legacySearchPlan(shard, qviews.NewQueryNode(11))
 			plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: proto.Clone(request.GetLegacySearchRequest()).(*internalpb.SearchRequest)}
-			return &viewpb.GetQueryPlanResponse{Plan: plan}, nil
+			return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}, nil
 		}},
 		service, &legacyResolver{vchannels: []string{shard.VChannel}})
 	result, err := client.Search(context.Background(), &LegacySearchRequest{Req: request, AllowStreaming: true, ReduceStreamChunkBytes: 1})
@@ -168,7 +168,7 @@ func TestLegacyQueryStreamingSettings(t *testing.T) {
 		&legacyPlanClient{getQueryPlan: func(_ context.Context, shard qviews.ShardID, request *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 			plan := legacyQueryPlan(shard, qviews.NewQueryNode(11))
 			plan.Request = &viewpb.QueryPlan_LegacyRetrieveRequest{LegacyRetrieveRequest: proto.Clone(request.GetLegacyRetrieveRequest()).(*internalpb.RetrieveRequest)}
-			return &viewpb.GetQueryPlanResponse{Plan: plan}, nil
+			return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}, nil
 		}}, service, &legacyResolver{vchannels: []string{"left", "right"}})
 	t.Run("concurrent", func(t *testing.T) {
 		for _, tc := range []struct {
