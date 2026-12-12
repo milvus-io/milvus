@@ -43,6 +43,7 @@ func TestStartupErrorCategory(t *testing.T) {
 		{context.DeadlineExceeded, "DeadlineExceeded"},
 		{context.Canceled, "Canceled"},
 		{status.Error(codes.DeadlineExceeded, "private endpoint"), "DeadlineExceeded"},
+		{status.Error(codes.Unknown, context.DeadlineExceeded.Error()), "DeadlineExceeded"},
 		{rpctypes.ErrAuthFailed, "AuthenticationFailed"},
 		{rpctypes.ErrPermissionDenied, "PermissionDenied"},
 		{&os.PathError{Op: "open", Path: "private certificate path", Err: os.ErrNotExist}, "FileNotFound"},
@@ -62,6 +63,8 @@ func TestRetryAtStartup(t *testing.T) {
 	}{
 		{"dial timeout", errors.Wrap(context.DeadlineExceeded, "dial"), true},
 		{"RPC timeout", status.Error(codes.DeadlineExceeded, "request timeout"), true},
+		{"etcd 3.5 unknown deadline", status.Error(codes.Unknown, context.DeadlineExceeded.Error()), true},
+		{"unmapped unknown error", status.Error(codes.Unknown, "other server error"), false},
 		{"leader election", rpctypes.ErrNoLeader, true},
 		{"authentication rejected", rpctypes.ErrAuthFailed, false},
 		{"permission denied", rpctypes.ErrPermissionDenied, false},
@@ -110,6 +113,33 @@ func TestRetryAtStartup(t *testing.T) {
 	})
 }
 
+func TestIsRequestTimeout(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{"context deadline exceeded", context.DeadlineExceeded, true},
+		{"wrapped context deadline exceeded", errors.Wrap(context.DeadlineExceeded, "get sessions failed"), true},
+		{"grpc deadline exceeded", status.Error(codes.DeadlineExceeded, "request timeout"), true},
+		{"merr wrapped grpc deadline exceeded", merr.Wrapf(status.Error(codes.DeadlineExceeded, "request timeout"), "proxy manager failed to watch proxy"), true},
+		{"etcd 3.5 unknown deadline", status.Error(codes.Unknown, context.DeadlineExceeded.Error()), true},
+		{"merr wrapped etcd 3.5 unknown deadline", merr.Wrapf(status.Error(codes.Unknown, context.DeadlineExceeded.Error()), "proxy manager failed to watch proxy"), true},
+		{"grpc unknown other message", status.Error(codes.Unknown, "other server error"), false},
+		{"grpc unknown prefixed deadline message", status.Error(codes.Unknown, "wrapped: context deadline exceeded"), false},
+		{"plain non-grpc deadline message", errors.New(context.DeadlineExceeded.Error()), false},
+		{"merr non-grpc deadline message", merr.WrapErrServiceInternal(context.DeadlineExceeded.Error()), false},
+		{"context canceled", context.Canceled, false},
+		{"permission denied", rpctypes.ErrPermissionDenied, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			assert.Equal(t, c.want, IsRequestTimeout(c.err))
+		})
+	}
+}
+
 func TestIsRetriableWatchErr(t *testing.T) {
 	cases := []struct {
 		name string
@@ -142,6 +172,10 @@ func TestIsRetriableWatchErr(t *testing.T) {
 		{"corrupt cluster", rpctypes.ErrCorrupt, false},
 		{"context canceled", context.Canceled, false},
 		{"context deadline exceeded", context.DeadlineExceeded, false},
+		{"grpc deadline exceeded", status.Error(codes.DeadlineExceeded, context.DeadlineExceeded.Error()), true},
+		{"etcd 3.5 unknown deadline", status.Error(codes.Unknown, context.DeadlineExceeded.Error()), true},
+		{"grpc unknown other message", status.Error(codes.Unknown, "other server error"), false},
+		{"plain non-grpc deadline message", errors.New(context.DeadlineExceeded.Error()), false},
 		{"lease not found", rpctypes.ErrLeaseNotFound, false},
 		{"generic error", errors.New("some other error"), false},
 	}
@@ -182,6 +216,7 @@ func TestIsRetriableEtcdErr(t *testing.T) {
 		{"corrupt cluster", rpctypes.ErrCorrupt, false},
 		{"context canceled", context.Canceled, false},
 		{"context deadline exceeded", context.DeadlineExceeded, false},
+		{"etcd 3.5 unknown deadline", status.Error(codes.Unknown, context.DeadlineExceeded.Error()), false},
 		{"generic error", errors.New("some other error"), false},
 	}
 	for _, c := range cases {
