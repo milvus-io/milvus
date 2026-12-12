@@ -57,6 +57,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/mocks/streamingcoord/server/mock_balancer"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/balance"
@@ -501,6 +502,7 @@ func TestGetCollectionStatisticsPublishedSchema(t *testing.T) {
 		m := s.meta
 		seg := admissionSegment(1)
 		seg.SchemaVersion = 1
+		seg.StorageVersion = storage.StorageV3
 		seg.ManifestPath = packed.MarshalManifestPath("base", 1)
 		m.Segments.SetSegment(1, seg)
 		admissionRecompute(t, m, 1)

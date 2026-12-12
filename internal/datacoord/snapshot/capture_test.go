@@ -14,6 +14,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -226,6 +227,52 @@ func (h *anchoredCaptureHandler) ReadDataViewShard(_ context.Context, c *datapb.
 	data.Segments = append(data.Segments, &datapb.SegmentDescription{SegmentId: 9, SegmentLevel: datapb.SegmentLevel_L0})
 	data.SegmentIDs = append(data.SegmentIDs, 9)
 	return nil
+}
+
+func TestSnapshotAnchorCleansUnacknowledgedAttempts(t *testing.T) {
+	ctx := t.Context()
+	m, c := captureFixture(t)
+	cm := m.snapshotMeta.chunkManager
+	sm, err := NewSnapshotMeta(ctx, kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), ""), cm)
+	require.NoError(t, err)
+	t.Cleanup(sm.LoaderCancel)
+	m.snapshotMeta = sm
+	h := &anchoredCaptureHandler{captureTestHandler: m.handler.(*captureTestHandler), unversioned: true, seen: make(map[string]*viewpb.DataVersion)}
+	m.handler = h
+	v := &viewpb.DataVersion{CompactVersion: 7}
+	lost, err := m.CaptureSnapshotShard(ctx, c, v)
+	require.NoError(t, err)
+	neighbor := filepath.Join(sm.captureRoot(420), "keep")
+	require.NoError(t, cm.Write(ctx, neighbor, nil))
+	// The process lost the ACK. On replay the entire shard is now versioned.
+	h.unversioned = false
+	v = &viewpb.DataVersion{CompactVersion: 8}
+	frozen, err := m.CaptureSnapshotShard(ctx, c, v)
+	require.NoError(t, err)
+	require.Empty(t, frozen.MetadataPath)
+	publish := func() error {
+		_, err := m.CreateSnapshotFromCaptures(ctx, 1, "snap", "", 0, []*msgpb.MsgPosition{c.LocalCut}, 42,
+			map[string]*datapb.SnapshotShardCapture{"v1": frozen}, map[string]*viewpb.DataVersion{"v1": v})
+		return err
+	}
+	v.CompactVersion++
+	require.ErrorIs(t, publish(), merr.ErrDataIntegrity)
+	v.CompactVersion--
+	require.FileExists(t, lost.MetadataPath)
+	require.NoError(t, publish())
+	require.NoFileExists(t, lost.MetadataPath)
+	require.NoError(t, cm.Write(ctx, lost.MetadataPath, nil))
+	_, err = m.CreateSnapshotWithID(ctx, 1, "snap", "", 0, nil, 42)
+	require.NoError(t, err)
+	require.FileExists(t, lost.MetadataPath)
+	fail := mockey.Mock((*storage.LocalChunkManager).RemoveWithPrefix).Return(merr.ErrServiceUnavailable).Build()
+	err = publish()
+	fail.UnPatch()
+	require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+	require.NoError(t, publish())
+	require.NoFileExists(t, lost.MetadataPath)
+	require.NoError(t, publish())
+	require.FileExists(t, neighbor)
 }
 
 func TestSnapshotAnchorObjectLifetime(t *testing.T) {

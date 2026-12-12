@@ -484,7 +484,7 @@ func (sm *Manager) createSnapshotWithID(ctx context.Context, collectionID int64,
 	if existing, err := sm.snapshotMeta.GetSnapshot(ctx, collectionID, name); err == nil {
 		if snapshotID != 0 {
 			if existing.GetId() == snapshotID {
-				if hasCaptureObjects(captures) {
+				if captures != nil {
 					return snapshotID, sm.snapshotMeta.releaseCaptures(ctx, snapshotID)
 				}
 				return snapshotID, nil
@@ -568,7 +568,7 @@ func (sm *Manager) createSnapshotWithID(ctx context.Context, collectionID int64,
 	}
 
 	mlog.Info(context.TODO(), "snapshot created successfully", mlog.Int64("snapshotID", snapshotID))
-	if hasCaptureObjects(captures) {
+	if captures != nil {
 		return snapshotID, sm.snapshotMeta.releaseCaptures(ctx, snapshotID)
 	}
 	return snapshotID, nil

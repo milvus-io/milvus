@@ -21,6 +21,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
 	"github.com/milvus-io/milvus/internal/dataview"
 	streamingcatalog "github.com/milvus-io/milvus/internal/metastore/kv/streamingcoord"
+	"github.com/milvus-io/milvus/internal/metastore/model"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -36,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/adaptor"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/rmq"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func anchorFixture(t *testing.T) (*ServerHandler, *datapb.SnapshotShardCapture) {
@@ -118,7 +120,11 @@ func TestSnapshotAnchorOldManifestAndDroppedInputs(t *testing.T) {
 	defer mockey.Mock(meta.CreateStorageConfig).Return(cfg).Build().UnPatch()
 	base := filepath.Join(cfg.RootPath, "insert_log", "1", "1", "1")
 	entry := packed.ManifestIndexInfo{ColumnName: "2", FieldID: 2, IndexID: 10, BuildID: 56, IndexName: "vec", IndexType: "FLAT", IndexVersion: 1, Path: "56/1", IndexFileKeys: []string{"index.bin"}, IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED}
-	old, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(base, packed.ManifestEarliest), cfg, &packed.ManifestUpdates{Indexes: []packed.ManifestIndexInfo{entry}})
+	columns := []packed.ColumnGroupEntry{{
+		Columns: []string{"2", "3"}, Format: "parquet",
+		Files: []packed.ColumnGroupFileEntry{{Path: filepath.Join(base, "_data/first.parquet"), EndIndex: 2000}},
+	}}
+	old, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(base, packed.ManifestEarliest), cfg, &packed.ManifestUpdates{ColumnGroups: columns, Indexes: []packed.ManifestIndexInfo{entry}})
 	require.NoError(t, err)
 	p := admissionSegment(1)
 	p.ManifestPath = old
@@ -140,6 +146,21 @@ func TestSnapshotAnchorOldManifestAndDroppedInputs(t *testing.T) {
 	require.NoError(t, err)
 	updated := p.Clone()
 	updated.ManifestPath = current
+	sizes := &datapb.FieldLogicalSizes{Version: 1, RowCount: 2000, Fields: map[int64]*datapb.FieldLogicalSize{3: {PayloadBytes: 8000}}}
+	updated.FieldLogicalSizesManifest = current
+	updated.Stats = &datapb.Statistics{
+		InsertBinlogSize: 8192, TimestampTo: 50, FieldLogicalSizes: sizes,
+		DeleteNumRows: 1, DeltaBinlogCount: 1, DeltaBinlogSize: 300, DeltaTimestampFrom: 150, DeltaTimestampTo: 160,
+	}
+	updated.IndexSummaries = []*datapb.SegmentIndexSummary{{FieldId: 3, IndexId: 12, BuildId: 60, HasArtifact: true}}
+	tasks := typeutil.NewConcurrentMap[int64, *model.SegmentIndex]()
+	h.s.indexMeta.SegmentIndexes.Insert(1, tasks)
+	for id, build := range map[int64]int64{10: 58, 11: 59, 12: 60} {
+		tasks.Insert(id, &model.SegmentIndex{
+			CollectionID: 1, PartitionID: 1, SegmentID: 1, IndexID: id, BuildID: build,
+			IndexVersion: 1, IndexType: "HNSW", IndexFileKeys: []string{"index.bin"}, IndexState: commonpb.IndexState_Finished, ManifestPublished: id == 12,
+		})
+	}
 	updated.Deltalogs = anchorL0(8, 150, 160).Deltalogs
 	updated.State = commonpb.SegmentState_Dropped
 	updated.Compacted = true
@@ -162,12 +183,69 @@ func TestSnapshotAnchorOldManifestAndDroppedInputs(t *testing.T) {
 	require.Empty(t, deltas)
 	require.Equal(t, datapb.SegmentLevel_L0, result.Segments[1].GetSegmentLevel())
 	require.Contains(t, result.Segments[1].GetDeltalogs()[0].GetBinlogs()[0].LogPath, "/2")
+	t.Run("only insert statistics survive", func(t *testing.T) {
+		require.True(t, proto.Equal(&datapb.Statistics{InsertBinlogSize: 8192, TimestampTo: 50}, result.Segments[0].Stats))
+		require.True(t, proto.Equal(sizes, result.Segments[0].FieldLogicalSizes))
+		require.EqualValues(t, 300, updated.Stats.DeltaBinlogSize)
+		require.NotNil(t, updated.Stats.FieldLogicalSizes)
+	})
+	t.Run("historical manifest wins alongside catalog files", func(t *testing.T) {
+		files := result.Segments[0].IndexFiles
+		require.Len(t, files, 1)
+		require.EqualValues(t, 59, files[0].BuildID)
+		require.Equal(t, "HNSW", files[0].IndexType)
+		require.Equal(t, []string{filepath.Join(cfg.RootPath, "index_files/59/1/1/1/index.bin")}, files[0].IndexFilePaths)
+		result.SnapshotInfo = &datapb.SnapshotInfo{Id: 42, CollectionId: 1, Name: "historical"}
+		require.NoError(t, h.PopulateSnapshotMetadata(t.Context(), result))
+		sm, err := snapshot.NewSnapshotMeta(t.Context(), m.Catalog, m.ChunkManager)
+		require.NoError(t, err)
+		defer sm.LoaderCancel()
+		require.NoError(t, sm.SaveSnapshot(t.Context(), result))
+		require.Equal(t, []int64{56, 59}, result.BuildIDs)
+		sm.SetManifestIndexReader(m.ReadManifestIndexesWithIO)
+		saved, err := sm.ReadSnapshotDataByID(t.Context(), 1, "historical", true, 42)
+		require.NoError(t, err)
+		require.Len(t, saved.Segments[0].IndexFiles, 2)
+		for _, id := range []int64{56, 57, 58, 59, 60} {
+			require.Equal(t, id == 56 || id == 59, sm.IsBuildIDGCBlocked(1, id))
+		}
+	})
+	// Now pin the revision with a delete, then replace the indexed column.
+	columns[0].Columns = []string{"3"}
+	columns[0].Files[0].Path = filepath.Join(base, "_data/replaced.parquet")
+	replaced, err := packed.CommitManifestUpdates(current, cfg, &packed.ManifestUpdates{
+		DropColumns: []string{"3"}, ColumnGroups: columns,
+		DeltaLogs: []packed.DeltaLogEntry{{Path: filepath.Join(base, "delta/later"), NumEntries: 2}},
+	})
+	require.NoError(t, err)
+	newer := updated.Clone()
+	newer.ManifestPath, newer.FieldLogicalSizesManifest = replaced, replaced
+	newer.Stats.DeleteNumRows = 3
+	_, revision, err := packed.UnmarshalManifestPath(current)
+	require.NoError(t, err)
+	earlier := &snapshotstorage.SnapshotData{}
+	indexes := h.s.indexMeta.GetIndexesForCollection(1, "")
+	catalog, _ := tasks.Get(11)
+	require.NoError(t, h.appendSnapshotBase(t.Context(), earlier, newer.SegmentInfo, revision, snapshotIndexDefinitions(indexes), map[int64]*model.SegmentIndex{11: catalog}))
+	require.Empty(t, earlier.Segments[0].IndexFiles)
+	require.Nil(t, earlier.Segments[0].FieldLogicalSizes)
+	require.False(t, snapshotstorage.HasDeltaSegmentStats(earlier.Segments[0].Stats))
+	deltas, err = packed.GetDeltaLogPathsFromManifest(earlier.Segments[0].ManifestPath, cfg)
+	require.NoError(t, err)
+	require.Equal(t, []string{postCutDelete}, deltas)
+	// A failed column comparison must leave publication retryable.
+	newer.ManifestPath = packed.MarshalManifestPath(base, revision+10)
+	m.Segments.SetSegment(1, newer)
+	require.Error(t, h.ReadDataViewShard(t.Context(), c, v, &snapshotstorage.SnapshotData{}))
 }
 
 func TestSnapshotAnchorUnversionedDeletesFrozen(t *testing.T) {
 	h, c := anchorFixture(t)
 	m := h.s.meta
 	src := admissionSegment(1)
+	src.StorageVersion = storage.StorageV2
+	src.ManifestPath = "files/insert_log/1/1/1/_metadata/manifest.json"
+	src.Binlogs[0].Binlogs[0].LogPath = "files/insert_log/1/1/1/1/1"
 	m.Segments.SetSegment(1, src)
 	v, release, err := h.s.PinLatest(t.Context(), 1)
 	require.NoError(t, err)
@@ -180,7 +258,15 @@ func TestSnapshotAnchorUnversionedDeletesFrozen(t *testing.T) {
 	require.NotEmpty(t, m.GetSegment(t.Context(), 1).GetDeltalogs())
 	require.NoError(t, h.ReadDataViewShard(t.Context(), c, v, data))
 	require.Empty(t, data.Segments[0].GetDeltalogs())
+	require.Equal(t, src.ManifestPath, data.Segments[0].ManifestPath)
+	require.Equal(t, src.ManifestPath, data.StorageManifests[0].Manifest)
+	require.Equal(t, src.Binlogs[0].Binlogs[0].LogPath, data.Segments[0].Binlogs[0].Binlogs[0].LogPath)
 	require.ErrorIs(t, h.ReadDataViewShard(t.Context(), c, v, &snapshotstorage.SnapshotData{}), merr.ErrDataIntegrity)
+	bad := src.Clone()
+	bad.StorageVersion = storage.StorageV3
+	m.Segments.SetSegment(1, bad)
+	_, _, err = h.s.PinLatest(t.Context(), 1)
+	require.Error(t, err)
 }
 
 func TestSnapshotAnchorEmptyAndImportOnlyShards(t *testing.T) {
@@ -233,7 +319,8 @@ func TestSnapshotRecoveredAnchorSurvivesFirstGC(t *testing.T) {
 	c.LocalCut.MsgID = adaptor.MustGetMQWrapperIDFromMessage(id).Serialize()
 	c.LocalCut.WALName = commonpb.WALName(id.WALName())
 	parent := admissionSegment(1)
-	parent.ManifestPath = packed.MarshalManifestPath("base", 1)
+	parent.ManifestPath = packed.MarshalManifestPath(filepath.Join(m.ChunkManager.RootPath(), "insert_log/1/1/1"), 1)
+	parent.StorageVersion = storage.StorageV3
 	m.Segments.SetSegment(1, parent)
 	version, release, err := h.s.PinLatest(ctx, 1)
 	require.NoError(t, err)
@@ -334,6 +421,7 @@ func TestSnapshotAnchorAcceptsMixFallbackParent(t *testing.T) {
 	ctx, m := t.Context(), h.s.meta
 	parent := admissionSegment(1)
 	parent.ManifestPath = packed.MarshalManifestPath("parent", 1)
+	parent.StorageVersion = storage.StorageV3
 	m.Segments.SetSegment(1, parent)
 	_, release, err := h.s.PinLatest(ctx, 1)
 	require.NoError(t, err)
@@ -342,6 +430,7 @@ func TestSnapshotAnchorAcceptsMixFallbackParent(t *testing.T) {
 	admissionRetire(m, 1)
 	child := admissionSegment(3, 1)
 	child.ManifestPath = packed.MarshalManifestPath("child", 2)
+	child.StorageVersion = storage.StorageV3
 	child.TransformStartAfterTimetick = 80
 	consumed := anchorL0(2, 60, 80)
 	consumed.State = commonpb.SegmentState_Dropped

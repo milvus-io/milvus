@@ -161,15 +161,7 @@ func (sm *SnapshotMeta) captureRoot(snapshotID int64) string {
 
 // Final Snapshot references must already own the source files. The broadcaster
 // still holds the temporary assertion until the task's tombstone is durable.
+// A lost ACK can leave descriptors even if the final attempt was entirely V3.
 func (sm *SnapshotMeta) releaseCaptures(ctx context.Context, snapshotID int64) error {
 	return sm.chunkManager.RemoveWithPrefix(ctx, sm.captureRoot(snapshotID)+"/")
-}
-
-func hasCaptureObjects(captures map[string]*datapb.SnapshotShardCapture) bool {
-	for _, c := range captures {
-		if c.GetMetadataPath() != "" {
-			return true
-		}
-	}
-	return false
 }

@@ -17,19 +17,26 @@
 package gc
 
 import (
+	"context"
+	"path"
 	"testing"
 
 	"github.com/bytedance/mockey"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/datacoord/copysegment"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
+	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/metacache"
 	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
@@ -105,6 +112,112 @@ func TestRestoreL0RetirementProofIsRetained(t *testing.T) {
 	collector := &GarbageCollector{Meta: meta.NewEmptyTestMeta()}
 	segment := meta.NewSegmentInfo(&datapb.SegmentInfo{ID: 1, Level: datapb.SegmentLevel_L0, State: commonpb.SegmentState_Dropped, Compacted: true, IsImporting: true})
 	require.False(t, collector.checkDroppedSegmentGC(segment, nil, nil, 0))
+}
+
+type restoreGCTarget struct {
+	snapshot.RestoreCollectionManager
+}
+
+func TestRestoreTargetSurvivesGCWhilePublicationRetries(t *testing.T) {
+	ctx := t.Context()
+	m, dm, err := newMemoryMetaWithSnapshot(t)
+	require.NoError(t, err)
+	cli := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	snapshots, err := snapshot.NewSnapshotMeta(ctx, m.Catalog, cli)
+	require.NoError(t, err)
+	t.Cleanup(snapshots.LoaderCancel)
+	require.NoError(t, snapshots.SaveSnapshot(ctx, snapshot.ReplicaSnapshotTestData()))
+	_, err = snapshot.EnsureRestorePinByIDForTest(snapshots, ctx, 100, "snapshot", 42, 9001)
+	require.NoError(t, err)
+
+	views := dataview.NewManager(m.Catalog.(dataview.Catalog), nil)
+	m.DataViewManager = views
+	_, err = views.OnCreateCollection(ctx, dataview.CreateCollectionDataViewEvent{CollectionID: 200, VChannels: []string{"p_200v0"}})
+	require.NoError(t, err)
+	base := path.Join(cli.RootPath(), "insert_log/200/10/2001")
+	file := path.Join(base, "_data/1")
+	require.NoError(t, cli.Write(ctx, file, []byte("data")))
+	require.NoError(t, m.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 2001, CollectionID: 200, PartitionID: 10, InsertChannel: "p_200v0", NumOfRows: 100,
+		Level: datapb.SegmentLevel_L1, State: commonpb.SegmentState_Flushed, IsSorted: true, IsImporting: true,
+		StorageVersion: storage.StorageV3, ManifestPath: packed.MarshalManifestPath(base, 1),
+	})))
+	copies, err := copysegment.NewCopySegmentMeta(ctx, m.Catalog, m, dm.IndexMeta, snapshots, nil)
+	require.NoError(t, err)
+	task := copysegment.CreateTestCopyTask(200, 2001)
+	copysegment.UpdateCopyTaskState(datapb.CopySegmentTaskState_CopySegmentTaskCompleted)(task)
+	job := copysegment.NewTestCopyJob(task.GetJobId(), datapb.CopySegmentJobState_CopySegmentJobExecuting).(*copysegment.Job)
+	job.CollectionId, job.CreatesCollection, job.IdMappings = 200, true, task.GetIdMappings()
+	job.SourceCollectionId, job.SnapshotName, job.SnapshotId, job.PinId = 100, "snapshot", 9001, 42
+	require.NoError(t, copies.AddJob(ctx, job))
+	require.NoError(t, copies.AddTask(ctx, task))
+
+	// The collection became visible but the job's terminal write failed.
+	defer mockey.Mock((*restoreGCTarget).IsCollectionDropped).Return(false, nil).Build().UnPatch()
+	defer mockey.Mock((*restoreGCTarget).CompleteRestoreCollection).Return(nil).Build().UnPatch()
+	checker := &copysegment.Checker{Ctx: ctx, Meta: m, CopyMeta: copies, CollectionRestorer: &restoreGCTarget{}}
+	fail := mockey.Mock((*kvdatacoord.Catalog).SaveCopySegmentJob).When(
+		func(_ *kvdatacoord.Catalog, _ context.Context, j *datapb.CopySegmentJob) bool {
+			return j.GetState() == datapb.CopySegmentJobState_CopySegmentJobCompleted
+		}).Return(merr.ErrServiceUnavailable).Build()
+	copysegment.CheckCopyingJobForTest(checker, job)
+	assert.Equal(t, 1, fail.MockTimes())
+	fail.UnPatch()
+	m.AddCollection(&meta.CollectionInfo{ID: 200, State: etcdpb.CollectionState_CollectionCreated})
+	require.False(t, m.GetSegment(ctx, 2001).GetIsImporting())
+	require.Contains(t, views.ReferencedSegments(), int64(2001))
+
+	_, err = m.CompleteCompactionMutation(ctx, &datapb.CompactionTask{
+		Type: datapb.CompactionType_MixCompaction, CollectionID: 200, Channel: "p_200v0",
+		InputSegments: []int64{2001}, Schema: &schemapb.CollectionSchema{},
+	}, &datapb.CompactionPlanResult{Segments: []*datapb.CompactionSegment{{
+		SegmentID: 2002, NumOfRows: 100, IsSorted: true, StorageVersion: storage.StorageV3,
+		Manifest: packed.MarshalManifestPath(path.Join(cli.RootPath(), "insert_log/200/10/2002"), 1),
+	}}})
+	require.NoError(t, err)
+	require.Equal(t, commonpb.SegmentState_Dropped, m.GetSegment(ctx, 2001).GetState())
+	_, err = views.RecomputeNow(ctx, 200, m.LoadableProjection)
+	require.NoError(t, err)
+	require.NoError(t, views.GarbageCollect(ctx, 200, 1))
+	require.NotContains(t, views.ReferencedSegments(), int64(2001))
+	require.Contains(t, views.ReferencedSegments(), int64(2002))
+
+	// Neither an ordinary copy nor a failed restore retains its target.
+	for id, state := range map[int64]datapb.CopySegmentJobState{
+		2003: datapb.CopySegmentJobState_CopySegmentJobExecuting,
+		2004: datapb.CopySegmentJobState_CopySegmentJobFailed,
+	} {
+		other := copysegment.NewTestCopyJob(id, state).(*copysegment.Job)
+		other.CollectionId, other.CreatesCollection = 200, id == 2004
+		other.IdMappings = copysegment.CreateTestCopyTask(200, id).GetIdMappings()
+		require.NoError(t, copies.AddJob(ctx, other))
+		require.NoError(t, m.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: id, CollectionID: 200, InsertChannel: "p_200v0", State: commonpb.SegmentState_Dropped,
+		})))
+	}
+	recovered, err := copysegment.NewCopySegmentMeta(ctx, m.Catalog, m, dm.IndexMeta, snapshots, nil)
+	require.NoError(t, err)
+	checker.CopyMeta = recovered
+	collector := NewGarbageCollector(m, meta.NewMockHandlerWithMeta(m), GcOption{
+		StreamingNodeCatalog: MockCheckpointCatalog(t, 1000), Cli: cli, IndexMeta: dm.IndexMeta, SnapshotMeta: snapshots, CopyMeta: recovered,
+	})
+	t.Cleanup(collector.Close)
+	collector.RecycleDroppedSegments(ctx, nil)
+	require.Nil(t, m.GetSegment(ctx, 2003))
+	require.Nil(t, m.GetSegment(ctx, 2004))
+	require.True(t, snapshots.IsPinActive(42))
+	pending := recovered.GetJob(ctx, job.GetJobId())
+	require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobExecuting, pending.GetState())
+	assert.NotNil(t, m.GetSegment(ctx, 2001))
+	assert.FileExists(t, file)
+
+	copysegment.CheckCopyingJobForTest(checker, pending)
+	assert.Equal(t, datapb.CopySegmentJobState_CopySegmentJobCompleted, recovered.GetJob(ctx, job.GetJobId()).GetState())
+	assert.False(t, snapshots.IsPinActive(42))
+	collector.RecycleDroppedSegments(ctx, nil)
+	require.Nil(t, m.GetSegment(ctx, 2001))
+	require.NoFileExists(t, file)
+	require.Contains(t, views.ReferencedSegments(), int64(2002))
 }
 
 func TestRestoreCollectionGCUsesLifecycleState(t *testing.T) {

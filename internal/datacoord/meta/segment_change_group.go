@@ -28,6 +28,7 @@ import (
 	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -337,7 +338,7 @@ func (m *Meta) commitSegmentChangeGroupInternal(ctx context.Context, g *model.Se
 // publication additionally holds the member manifest lock through its commit.
 func loadableSegmentOf(seg *SegmentInfo) (dataview.LoadableSegment, error) {
 	manifestVersion := int64(0)
-	if seg.GetManifestPath() != "" {
+	if seg.GetStorageVersion() == storage.StorageV3 && seg.GetManifestPath() != "" {
 		_, mv, err := packed.UnmarshalManifestPath(seg.GetManifestPath())
 		if err != nil {
 			return dataview.LoadableSegment{}, merr.WrapErrStorage(err, "failed to parse Manifest path for Segment %d", seg.GetID())

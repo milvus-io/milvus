@@ -3694,6 +3694,26 @@ func TestInstallCopySegmentResultPreservesV3Stats(t *testing.T) {
 		assert.Equal(t, int64(2), gotL0.GetStats().GetDeltaBinlogCount())
 	})
 
+	t.Run("pinned manifest supplies deletes alongside preserved insert stats", func(t *testing.T) {
+		for _, copied := range []*datapb.Statistics{{}, {DeleteNumRows: 1, DeltaBinlogCount: 1, DeltaBinlogSize: 300}} {
+			desc := &datapb.SegmentDescription{
+				StorageVersion: storage.StorageV3, NumOfRows: 2000, SegmentLevel: datapb.SegmentLevel_L1,
+				Stats: &datapb.Statistics{InsertBinlogSize: 8192, TimestampTo: 50},
+			}
+			mt, copyMeta, task, im := newHarness(RestoredSegmentInfo(desc, 1, 10, 2020, "ch1", 0, ResolveRestoreSegmentStats(desc)))
+			res := &datapb.CopySegmentResult{
+				SegmentId: 2020, ImportedRows: 2000, Stats: copied,
+				ManifestPath: packed.MarshalManifestPath("files/insert_log/1/10/2020", 1),
+			}
+			require.NoError(t, installCopySegmentResult(ctx, res, task, copyMeta, mt, im, nil, false))
+			got := mt.GetSegment(ctx, 2020).GetStats()
+			require.EqualValues(t, 8192, got.InsertBinlogSize)
+			require.Equal(t, copied.DeleteNumRows, got.DeleteNumRows)
+			require.Equal(t, copied.DeltaBinlogCount, got.DeltaBinlogCount)
+			require.Equal(t, copied.DeltaBinlogSize, got.DeltaBinlogSize)
+		}
+	})
+
 	t.Run("legacy 3.07 restarted snapshot recovers exact physical stats from worker manifest copy", func(t *testing.T) {
 		// Pre-Stats snapshot (preserved == nil) after DataCoord restart: PB binlogs are empty
 		// and PB deltalogs only hold the post-restart delta D2 (20 rows), while the worker read
