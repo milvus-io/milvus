@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <exception>
 #include <filesystem>
@@ -469,6 +470,11 @@ ScalarIndexSort<T>::In(const size_t n, const T* values) {
     AssertInfo(is_built_, "index has not been built");
     TargetBitmap bitset(Count());
     for (size_t i = 0; i < n; ++i) {
+        if constexpr (std::is_floating_point_v<T>) {
+            if (std::isnan(*(values + i))) {
+                continue;
+            }
+        }
         const auto target = IndexStructure<T>(*(values + i));
         auto lb = std::lower_bound(begin(), end(), target);
         auto ub = std::upper_bound(lb, end(), target);
@@ -493,6 +499,11 @@ ScalarIndexSort<T>::NotIn(const size_t n, const T* values) {
     // NotIn must keep null rows false, so start from the validity bitmap.
     auto bitset = valid_bitset_.clone();
     for (size_t i = 0; i < n; ++i) {
+        if constexpr (std::is_floating_point_v<T>) {
+            if (std::isnan(*(values + i))) {
+                continue;
+            }
+        }
         const auto target = IndexStructure<T>(*(values + i));
         auto lb = std::lower_bound(begin(), end(), target);
         auto ub = std::upper_bound(lb, end(), target);
