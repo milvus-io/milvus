@@ -980,9 +980,16 @@ func (s *shardViewQueryClient) executeGetQueryPlan(
 	}
 	var source *types.PChannelInfoAssigned
 	resp, err := s.queryPlanClient.GetQueryPlan(contextutil.WithQueryWALReplicaSink(ctx, &source), targetShardID, planReq)
-	if err != nil && viewerror.AsViewError(err).IsViewInvalidated() {
-		if changed := refreshReadTopology(ctx); changed != nil {
-			return nil, nil, changed
+	if err != nil {
+		viewErr := viewerror.AsViewError(err)
+		if viewErr.IsSplitReadFenced() {
+			if changed := waitReadTopologyChange(ctx); changed != nil {
+				return nil, nil, changed
+			}
+		} else if viewErr.IsViewInvalidated() {
+			if changed := refreshReadTopology(ctx); changed != nil {
+				return nil, nil, changed
+			}
 		}
 	}
 	return resp, source, err

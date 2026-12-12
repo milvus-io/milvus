@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -99,4 +100,99 @@ func TestAdaptiveReadsReplanAfterSourceRetirement(t *testing.T) {
 			}
 		}
 	}
+}
+
+type delayedSplitReadResolver struct {
+	legacyResolver
+	fresh      []string
+	delayCalls int32
+	calls      atomic.Int32
+}
+
+func (r *delayedSplitReadResolver) RefreshVChannels(context.Context, int64) ([]string, error) {
+	if r.calls.Add(1) <= r.delayCalls {
+		return r.vchannels, nil
+	}
+	return r.fresh, nil
+}
+
+func TestReadWaitsForDelayedSplitReadTopologyPublication(t *testing.T) {
+	origBase, origMax, origWait := splitReadTopologyBaseDelay, splitReadTopologyMaxDelay, splitReadTopologyMaxWait
+	splitReadTopologyBaseDelay = time.Millisecond
+	splitReadTopologyMaxDelay = 2 * time.Millisecond
+	splitReadTopologyMaxWait = 2 * time.Second
+	t.Cleanup(func() {
+		splitReadTopologyBaseDelay, splitReadTopologyMaxDelay, splitReadTopologyMaxWait = origBase, origMax, origWait
+	})
+
+	var sourcePlans atomic.Int32
+	planner := &adaptiveTestPlanner{plan: func(_ context.Context, shard qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+		if shard.VChannel == "S" {
+			sourcePlans.Add(1)
+			return nil, viewerror.NewSplitReadFenced("S")
+		}
+		plan := adaptiveTestPlan(shard)
+		if req.GetLegacyRetrieveRequest() != nil {
+			plan.Plan.Request = &viewpb.QueryPlan_LegacyRetrieveRequest{LegacyRetrieveRequest: req.GetLegacyRetrieveRequest()}
+		}
+		return plan, nil
+	}}
+	workers := &legacyServiceClient{
+		searchOnView: func(context.Context, qviews.WorkNode, *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
+			return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success(), NumQueries: 1}}, nil
+		},
+	}
+
+	// Delay RootCoord publication for 6 refreshes (well beyond default maxRetries=3).
+	directory := &delayedSplitReadResolver{
+		legacyResolver: legacyResolver{vchannels: []string{"U", "S"}},
+		fresh:          []string{"U", "T1", "T2"},
+		delayCalls:     6,
+	}
+	client := newLegacyClient(ViewQueryClientConfig{ReplicaSelection: adaptiveTestConfig, MaxRetries: 3}, planner, workers, directory)
+	for _, ch := range []string{"U", "S", "T1", "T2"} {
+		client.shardClient.replicas.channels[ch] = &replicaRoute{changed: make(chan struct{}), snapshot: qviews.ReplicaSnapshot{Valid: true, Replicas: []qviews.Replica{{ReplicaID: 1}}}}
+	}
+	result, err := client.Search(t.Context(), &LegacySearchRequest{
+		Req: &internalpb.SearchRequest{CollectionID: 100, Nq: 1, Topk: 1, ConsistencyLevel: commonpb.ConsistencyLevel_Strong},
+	})
+	require.NoError(t, err)
+	var channels []string
+	for _, p := range result.GetPlans() {
+		channels = append(channels, p.ShardID.VChannel)
+	}
+	require.ElementsMatch(t, []string{"U", "T1", "T2"}, channels)
+	require.EqualValues(t, 1, sourcePlans.Load(), "must wait on RefreshVChannels instead of burning maxRetries on source GetQueryPlan")
+	require.GreaterOrEqual(t, directory.calls.Load(), int32(7))
+
+	// Cancellation while waiting for publication fails promptly.
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var stuckCalls atomic.Int32
+	stuck := &cancelOnPollResolver{
+		legacyResolver: legacyResolver{vchannels: []string{"U", "S"}},
+		onPoll: func() {
+			if stuckCalls.Add(1) == 2 {
+				cancel()
+			}
+		},
+	}
+	client2 := newLegacyClient(ViewQueryClientConfig{ReplicaSelection: adaptiveTestConfig, MaxRetries: 3}, planner, workers, stuck)
+	for _, ch := range []string{"U", "S", "T1", "T2"} {
+		client2.shardClient.replicas.channels[ch] = &replicaRoute{changed: make(chan struct{}), snapshot: qviews.ReplicaSnapshot{Valid: true, Replicas: []qviews.Replica{{ReplicaID: 1}}}}
+	}
+	_, err = client2.Search(ctx, &LegacySearchRequest{
+		Req: &internalpb.SearchRequest{CollectionID: 100, Nq: 1, Topk: 1, ConsistencyLevel: commonpb.ConsistencyLevel_Strong},
+	})
+	require.True(t, errors.Is(err, context.Canceled), "unexpected error: %v", err)
+}
+
+type cancelOnPollResolver struct {
+	legacyResolver
+	onPoll func()
+}
+
+func (r *cancelOnPollResolver) RefreshVChannels(context.Context, int64) ([]string, error) {
+	r.onPoll()
+	return r.vchannels, nil
 }
