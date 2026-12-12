@@ -1,0 +1,310 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package pkindex
+
+import (
+	"context"
+	"sync/atomic"
+	"time"
+
+	"github.com/cockroachdb/errors"
+
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
+)
+
+// warnFailures is the number of failed handovers in a row after which a failed
+// handover logs at warn level.
+const warnFailures = 5
+
+// handoverSchedule is what the driver keeps about the handovers of one Index:
+// whether one runs, whether they stopped, the highest requested flush time
+// tick, and when the next one may start. The driver step reads and changes it
+// only while running is false, and the handover task only while running is
+// true. running is set before the submit and cleared as the last action of the
+// task, so the two never overlap. The atomics are the exception: the observe
+// raises requestedFlushTT and reads the others from its own goroutine.
+type handoverSchedule struct {
+	// running is true from the submit of a handover until its end.
+	running atomic.Bool
+	// stopped is set after a fatal handover error. The Index keeps serving
+	// writes, but it does not hand over again.
+	stopped atomic.Bool
+	// requestedFlushTT is the highest time tick requested via RequestFlush /
+	// RequestFlushAll. It is never reset: a request is served once
+	// LastCommittedTimeTick reaches it.
+	requestedFlushTT atomic.Uint64
+	// retryAt is the instant of the next attempt after a failure, in unix
+	// nanoseconds, 0 when the Index is not in backoff. The task sets it from
+	// backoff, so that the observe can read it without the backoff.
+	retryAt atomic.Int64
+	// backoff and failures are reset on a success with the current params.
+	backoff  *typeutil.BackoffWithInstant
+	failures int
+	handle   nodescheduler.TaskHandle
+}
+
+// nextAttempt returns the instant of the next attempt after a failure, the
+// zero time when the Index is not in backoff.
+func (s *handoverSchedule) nextAttempt() time.Time {
+	at := s.retryAt.Load()
+	if at == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, at)
+}
+
+// startDriver starts the driver goroutine. It sleeps until ObserveTimeTick
+// signals a trigger or the backoff of a failed handover ends. There is no
+// ticker: the persisted TimeTicks of the WAL are the clock of the triggers,
+// and the WAL appends one at least every forced persist interval.
+func (c *PChannelIndexManager) startDriver() {
+	c.driverDone = make(chan struct{})
+	go func() {
+		defer close(c.driverDone)
+		timer := time.NewTimer(time.Hour)
+		if !timer.Stop() {
+			<-timer.C
+		}
+		defer timer.Stop()
+		for {
+			select {
+			case <-c.ctx.Done():
+				return
+			case <-c.wake:
+			case <-timer.C:
+			}
+			if next := c.step(time.Now()); !next.IsZero() {
+				timer.Reset(time.Until(next))
+			}
+		}
+	}()
+}
+
+// step picks the indexes that hand over now and submits their handovers. It
+// returns when the driver must wake again for a handover in backoff, zero
+// when none is.
+func (c *PChannelIndexManager) step(now time.Time) time.Time {
+	if !c.lifetime.Add(typeutil.LifetimeStateWorking) {
+		return time.Time{}
+	}
+	defer c.lifetime.Done()
+	c.steps.Add(1)
+	picks, next := c.pickHandovers(now)
+	stalled := false
+	for _, p := range picks {
+		if p.trigger == flushTriggerStall {
+			stalled = true
+		}
+		c.submitHandover(p)
+	}
+	if stalled {
+		// the next stall pick comes a stall timeout later, not at the next
+		// TimeTick while this handover runs
+		c.stallSince.Store(0)
+	}
+	return next
+}
+
+// pickHandovers returns the indexes that hand over now (each labeled with its
+// trigger) and the earliest instant at which a dirty Index in backoff may
+// retry (zero when none is). Only the driver step calls it: it reaps the
+// finished tasks first.
+func (c *PChannelIndexManager) pickHandovers(now time.Time) ([]flushPick, time.Time) {
+	for _, idx := range c.dirtyIndexes() {
+		c.reapHandover(&idx.schedule)
+	}
+	return c.evaluate(now)
+}
+
+// stalledFor returns how long, by observed time, the index has held the
+// checkpoint back: the physical time between stallSince and lastObserved.
+func (c *PChannelIndexManager) stalledFor() time.Duration {
+	since := c.stallSince.Load()
+	if since == 0 {
+		return 0
+	}
+	d := tsoutil.PhysicalTime(c.lastObserved.Load()).Sub(tsoutil.PhysicalTime(since))
+	if d < 0 {
+		return 0
+	}
+	return d
+}
+
+// wantsHandover is the check of the observe: it reports whether the driver
+// would hand an Index over now. It evaluates the same conditions as the
+// driver, so an Index in backoff does not wake the driver: the backoff timer
+// of the driver does. It only reads.
+func (c *PChannelIndexManager) wantsHandover() bool {
+	picks, _ := c.evaluate(time.Now())
+	return len(picks) > 0
+}
+
+// submitHandover submits one handover of p.idx to the node scheduler. Only the
+// driver step and the tests call it.
+func (c *PChannelIndexManager) submitHandover(p flushPick) {
+	s := &p.idx.schedule
+	s.running.Store(true)
+	s.handle = c.m.cfg.Sched.Submit(&handoverTask{c: c, idx: p.idx, trigger: p.trigger})
+}
+
+// reapHandover clears running when the scheduler finished the task without
+// running it, for example after the scheduler closed. Only the driver step
+// calls it.
+func (c *PChannelIndexManager) reapHandover(s *handoverSchedule) {
+	if s.handle == nil || !s.running.Load() {
+		return
+	}
+	done, cancel := context.WithCancel(context.Background())
+	cancel()
+	// Wait returns nil only when the task is finished. A finished task that
+	// ran already cleared running, so this store changes nothing for it.
+	if s.handle.Wait(done) == nil {
+		s.handle = nil
+		s.running.Store(false)
+	}
+}
+
+// handoverTask runs one handover of an Index on the node scheduler.
+type handoverTask struct {
+	c       *PChannelIndexManager
+	idx     *Index
+	trigger flushTrigger
+}
+
+// Execute runs the handover. It always returns nil: the driver retries a
+// failed handover with backoff.
+func (t *handoverTask) Execute(ctx context.Context) error {
+	t.c.runHandover(ctx, t.idx, t.trigger)
+	return nil
+}
+
+// runHandover runs one handover step of idx and records its outcome in the
+// schedule: a success resets the backoff, a retryable failure advances it, a
+// fatal error stops the handovers of the Index and marks the WAL unavailable.
+func (c *PChannelIndexManager) runHandover(ctx context.Context, idx *Index, trigger flushTrigger) {
+	s := &idx.schedule
+	retry := false
+	defer func() {
+		s.running.Store(false)
+		if !c.holdsCheckpointBack(*c.tail.Load()) {
+			c.stallSince.Store(0)
+		}
+		c.updateMetrics()
+		if retry {
+			// the driver sets its timer from the backoff at its next step;
+			// it must see running false, so signal after the store
+			c.signal()
+		}
+	}()
+	nodeID := paramtable.GetStringNodeID()
+	committed, err := idx.Handover(ctx)
+	switch {
+	case err == nil:
+		if committed {
+			if s.failures > 0 {
+				s.backoff, s.failures = c.newBackoff(), 0
+				s.retryAt.Store(0)
+			}
+			metrics.StreamingNodePKIndexHandoverTotal.WithLabelValues(nodeID, string(trigger)).Inc()
+		}
+	case errors.Is(err, context.Canceled):
+		// the Index or the scheduler is closing, this is not a failure
+	case IsFatal(err):
+		s.stopped.Store(true)
+		metrics.StreamingNodePKIndexHandoverFailuresTotal.WithLabelValues(nodeID, string(stageOf(err)), "fatal").Inc()
+		idx.logger.Error(ctx, "primary key index handover failed, the WAL becomes unavailable", mlog.Err(err))
+		c.fatal(err)
+	default:
+		s.failures++
+		s.backoff.UpdateInstantWithNextBackOff()
+		s.retryAt.Store(s.backoff.NextInstant().UnixNano())
+		retry = true
+		reason := "retryable"
+		if errors.Is(err, ErrSSTReclaimed) {
+			reason = "reclaimed"
+		}
+		metrics.StreamingNodePKIndexHandoverFailuresTotal.WithLabelValues(nodeID, string(stageOf(err)), reason).Inc()
+		fields := []mlog.Field{mlog.Int("failures", s.failures), mlog.Bool("pending", idx.hasPending()), mlog.Err(err)}
+		if s.failures > warnFailures {
+			idx.logger.Warn(ctx, "primary key index handover failed, retry later", fields...)
+		} else {
+			idx.logger.Info(ctx, "primary key index handover failed, retry later", fields...)
+		}
+	}
+}
+
+// evaluate snapshots the dirty indexes and pchannel state, then delegates
+// trigger selection to pickFlushes.
+//
+// The candidates come from the dirty heap, which holds every dirty Index of a
+// node with a Committer: an Index with nothing to publish is never a
+// candidate, and a pending request counts as dirty. So an evaluation costs
+// the number of dirty Indexes, and an idle pchannel allocates nothing.
+//
+// The observe calls it from its goroutine and the driver step from its own,
+// so it only reads: the dirty set, the stats of the engines, and atomics.
+func (c *PChannelIndexManager) evaluate(now time.Time) ([]flushPick, time.Time) {
+	dirty := c.dirtyIndexes()
+	if len(dirty) == 0 {
+		return nil, time.Time{}
+	}
+	return pickFlushes(c.snapshotFlushState(dirty), c.m.cfg.Params(), now)
+}
+
+// snapshotFlushState collects the read-only state evaluated by pickFlushes.
+func (c *PChannelIndexManager) snapshotFlushState(dirty []*Index) flushPolicyState {
+	tail := *c.tail.Load()
+	candidates := make([]flushCandidate, len(dirty))
+	for i, idx := range dirty {
+		s := &idx.schedule
+		candidates[i] = flushCandidate{
+			idx:              idx,
+			runnable:         !s.running.Load() && !s.stopped.Load() && idx.Ready(),
+			retryAt:          s.nextAttempt(),
+			dirty:            idx.dirty(),
+			hasPending:       idx.hasPending(),
+			lastCommitted:    idx.LastCommittedTimeTick(),
+			requestedFlushTT: s.requestedFlushTT.Load(),
+			activeBytes:      idx.activeBytes(),
+		}
+	}
+	return flushPolicyState{
+		lastObserved:        c.lastObserved.Load(),
+		tail:                tail,
+		holdsCheckpointBack: c.holdsCheckpointBack(tail),
+		stalledFor:          c.stalledFor(),
+		candidates:          candidates,
+	}
+}
+
+// newBackoff returns the handover backoff of an Index with the current
+// params.
+func (c *PChannelIndexManager) newBackoff() *typeutil.BackoffWithInstant {
+	params := c.m.cfg.Params()
+	return typeutil.NewBackoffWithInstant(typeutil.BackoffTimerConfig{
+		Backoff: typeutil.BackoffConfig{
+			InitialInterval: params.BackoffBase,
+			Multiplier:      2,
+			MaxInterval:     params.MaxBackoff,
+		},
+	})
+}

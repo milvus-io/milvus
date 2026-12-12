@@ -39,7 +39,7 @@ func TestStageFrozenIsIdempotent(t *testing.T) {
 	e := newTestEngine(t)
 	ctx := context.Background()
 	require.NoError(t, e.Write(ctx, []Mutation{put(pk(1), 10), put(pk(2), 20)}))
-	gen, err := e.RotateIncrement(ctx)
+	gen, err := e.RotateGeneration(ctx)
 	require.NoError(t, err)
 
 	first, err := e.StageFrozen(ctx, gen)
@@ -67,7 +67,7 @@ func TestStagedTableReadableUntilRetired(t *testing.T) {
 	e := newTestEngine(t)
 	ctx := context.Background()
 	require.NoError(t, e.Write(ctx, []Mutation{put(pk(1), 10)}))
-	gen, err := e.RotateIncrement(ctx)
+	gen, err := e.RotateGeneration(ctx)
 	require.NoError(t, err)
 	flushed, err := e.StageFrozen(ctx, gen)
 	require.NoError(t, err)
@@ -105,7 +105,7 @@ func TestStageFrozenSplitsLargeGeneration(t *testing.T) {
 		muts = append(muts, put(pk(i), i))
 	}
 	require.NoError(t, e.Write(ctx, muts))
-	gen, err := e.RotateIncrement(ctx)
+	gen, err := e.RotateGeneration(ctx)
 	require.NoError(t, err)
 	staged, err := e.StageFrozen(ctx, gen)
 	require.NoError(t, err)
@@ -149,7 +149,7 @@ func TestStagedTablesAnswerLikeTheGeneration(t *testing.T) {
 	before, err := e.MultiGet(ctx, keys)
 	require.NoError(t, err)
 
-	gen, err := e.RotateIncrement(ctx)
+	gen, err := e.RotateGeneration(ctx)
 	require.NoError(t, err)
 	staged, err := e.StageFrozen(ctx, gen)
 	require.NoError(t, err)
@@ -187,7 +187,7 @@ func TestStageFrozenFailureLeavesNoStagedList(t *testing.T) {
 		muts = append(muts, put(pk(i), i))
 	}
 	require.NoError(t, e.Write(ctx, muts))
-	gen, err := e.RotateIncrement(ctx)
+	gen, err := e.RotateGeneration(ctx)
 	require.NoError(t, err)
 
 	_, err = e.StageFrozen(ctx, gen)
@@ -237,7 +237,7 @@ func TestStageFrozenObservesContextCancellation(t *testing.T) {
 				muts = append(muts, put(pk(i), i))
 			}
 			require.NoError(t, e.Write(context.Background(), muts))
-			gen, err := e.RotateIncrement(context.Background())
+			gen, err := e.RotateGeneration(context.Background())
 			require.NoError(t, err)
 
 			_, err = e.StageFrozen(stageCtx, gen)
