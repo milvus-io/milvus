@@ -32,7 +32,10 @@ typedef struct {
 
 // Byte counts only. Shared demand is uncapped so releases are reversible.
 typedef struct {
-    CLoadResourceUsage private_usage;
+    // New allocations retained after execution, without subtracting old ones.
+    CLoadResourceUsage added_usage;
+    // Temporary costs exclusive to this plan, including index load scratch.
+    CLoadResourceUsage private_overhead;
     CLoadResourceUsage shared_overhead;
 } CLoadResourceProfile;
 

@@ -963,11 +963,12 @@ func TestPreparedLoadingResourceProfile(t *testing.T) {
 		Deltalogs:     []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: 20, LogSize: 10}}}},
 		TextStatsLogs: map[int64]*datapb.TextIndexStats{101: {MemorySize: 3000}},
 	}
-	peak := SegmentResourceUsage{MemoryBytes: 1100, DiskBytes: 2200}
+	added := LoadResource{MemorySize: 1000, DiskSize: 2000}
+	overhead := LoadResource{MemorySize: 100, DiskSize: 200}
 	for _, tiered := range []bool{false, true} {
 		require.NoError(t, params.Save(key, strconv.FormatBool(tiered)))
 		options := DefaultSegmentLoadingEstimateOptions()
-		native := PreparedNativeLoadingResource(peak, 8, 0, 40, 3, options)
+		native := PreparedNativeLoadingResource(added, overhead, 8, 0, 40, 3, options)
 		usage := PreparedLoadingResource(schema, info, native, options)
 		expected := uint64(8 + 30 + 2*20)
 		if !tiered {
@@ -994,10 +995,10 @@ func TestPreparedResourcesSplitNativeAndAncillary(t *testing.T) {
 		Statslogs:   []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: 30}}}},
 		Deltalogs:   []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: 20}}}},
 	}
-	peak := SegmentResourceUsage{MemoryBytes: 110, DiskBytes: 220}
+	added := LoadResource{MemorySize: 110, DiskSize: 220}
 	for _, tiered := range []bool{false, true} {
 		require.NoError(t, params.Save(key, strconv.FormatBool(tiered)))
-		native := PreparedNativeLoadingResource(peak, 8, 40, 0, 3, DefaultSegmentLoadingEstimateOptions())
+		native := PreparedNativeLoadingResource(added, LoadResource{}, 8, 40, 0, 3, DefaultSegmentLoadingEstimateOptions())
 		ancillary := EstimateAncillaryLoadingResource(schema, info)
 		total := PreparedLoadingResource(schema, info, native, DefaultSegmentLoadingEstimateOptions())
 		require.Equal(t, total.MemoryBytes, native.MemoryBytes+ancillary.MemoryBytes)
@@ -1034,7 +1035,9 @@ func TestLoadingExtrasSaturate(t *testing.T) {
 	require.Equal(t, uint64(math.MaxUint64), usage.MemoryBytes)
 	require.Equal(t, uint64(math.MaxUint64), scaleLoadBytes(float64(math.MaxUint64), 2))
 	require.Equal(t, uint64(12), scaleLoadBytes(8, 1.5))
-	native := PreparedNativeLoadingResource(SegmentResourceUsage{MemoryBytes: math.MaxUint64 - 1, DiskBytes: math.MaxUint64}, 8, 0, 0, 0, SegmentLoadingEstimateOptions{})
+	native := PreparedNativeLoadingResource(
+		LoadResource{MemorySize: math.MaxUint64 - 1, DiskSize: math.MaxUint64},
+		LoadResource{MemorySize: 2, DiskSize: 1}, 8, 0, 0, 0, SegmentLoadingEstimateOptions{})
 	require.Equal(t, uint64(math.MaxUint64), native.MemoryBytes)
 	require.Equal(t, uint64(math.MaxUint64), native.DiskBytes)
 }
@@ -1085,6 +1088,6 @@ func TestPreparedResourcesDoNotRepeatJSONStats(t *testing.T) {
 
 func TestPreparedInterimUsesCapturedNativeDecision(t *testing.T) {
 	options := SegmentLoadingEstimateOptions{EnableInterimSegmentIndex: false, GrowingMmapEnabled: true, TempSegmentIndexFactor: 2}
-	usage := PreparedNativeLoadingResource(SegmentResourceUsage{}, 0, 40, 0, 0, options)
+	usage := PreparedNativeLoadingResource(LoadResource{}, LoadResource{}, 0, 40, 0, 0, options)
 	require.EqualValues(t, 80, usage.MemoryBytes)
 }

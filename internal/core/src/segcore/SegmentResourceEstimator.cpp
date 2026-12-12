@@ -149,10 +149,15 @@ AddIndexCosts(LoadDiffResourceEstimate& estimate,
     // Never reserve less than the new allocation if a loader reports a lower peak.
     const auto memory = std::max(cost.max_memory_cost, cost.final_memory_cost);
     const auto disk = std::max(cost.max_disk_cost, cost.final_disk_cost);
-    estimate.profile.private_usage.memory_bytes =
-        SaturatingAdd(estimate.profile.private_usage.memory_bytes, memory);
-    estimate.profile.private_usage.disk_bytes =
-        SaturatingAdd(estimate.profile.private_usage.disk_bytes, disk);
+    auto& added = estimate.profile.added_usage;
+    auto& overhead = estimate.profile.private_overhead;
+    added.memory_bytes =
+        SaturatingAdd(added.memory_bytes, cost.final_memory_cost);
+    added.disk_bytes = SaturatingAdd(added.disk_bytes, cost.final_disk_cost);
+    overhead.memory_bytes =
+        SaturatingAdd(overhead.memory_bytes, memory - cost.final_memory_cost);
+    overhead.disk_bytes =
+        SaturatingAdd(overhead.disk_bytes, disk - cost.final_disk_cost);
     usage.max_memory_bytes = SaturatingAdd(usage.max_memory_bytes, memory);
     usage.max_disk_bytes = SaturatingAdd(usage.max_disk_bytes, disk);
 }
@@ -381,8 +386,8 @@ EstimateTextIndexActions(const proto::cgo::SegmentLoadResources& input,
 
     const auto scratch = SaturatingAdd(estimate.local_text_build_memory_bytes,
                                        retained_source_memory);
-    estimate.profile.private_usage.memory_bytes =
-        SaturatingAdd(estimate.profile.private_usage.memory_bytes, scratch);
+    estimate.profile.private_overhead.memory_bytes =
+        SaturatingAdd(estimate.profile.private_overhead.memory_bytes, scratch);
     auto& usage = estimate.resources;
     usage.max_memory_bytes = SaturatingAdd(usage.max_memory_bytes, scratch);
 }
@@ -664,7 +669,7 @@ SegmentEstimate
 EstimateSegment(const proto::cgo::SegmentLoadResources& input,
                 const proto::cgo::BatchLoadResourceRequest& request,
                 const RuntimeLimits& limits,
-                bool collect_gpu_resources,
+                bool prepared,
                 const ProjectionSources* projection_sources) {
     AssertInfo(input.has_schema(), "resource estimate schema is missing");
     const auto fields = FieldsById(input.schema());
@@ -713,7 +718,7 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
             std::max(resource.max_disk_cost, resource.final_disk_cost));
         const auto field_id = info.field().fieldid();
         indexed_fields.insert(field_id);
-        if (collect_gpu_resources) {
+        if (!prepared) {
             const std::string* index_type = nullptr;
             std::string_view adapt_for_cpu;
             // Protobuf map hashing may use different Abseil seeds across shared libraries.
@@ -907,16 +912,23 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
         const auto resident = SaturatingMultiply(
             persistent_bytes, external && external_double_memory ? 2u : 1u);
         if (mmap) {
-            usage.final_disk_bytes =
-                SaturatingAdd(usage.final_disk_bytes, persistent_bytes);
             usage.mmap_field_count = SaturatingAdd(usage.mmap_field_count, 1u);
         }
-        // Unknown groups may contain heap fields even if another field uses mmap.
-        if (!mmap || unknown_group_fields) {
-            usage.final_memory_bytes =
-                SaturatingAdd(usage.final_memory_bytes, resident);
+        // Stateless estimates include eventual residency. A prepared diff
+        // must not count deferred external payload as a new allocation.
+        const bool deferred = external && input.external_lazy_load();
+        if (!deferred || !prepared) {
+            if (mmap) {
+                usage.final_disk_bytes =
+                    SaturatingAdd(usage.final_disk_bytes, persistent_bytes);
+            }
+            // Unknown groups may also contain heap fields.
+            if (!mmap || unknown_group_fields) {
+                usage.final_memory_bytes =
+                    SaturatingAdd(usage.final_memory_bytes, resident);
+            }
         }
-        if (external && input.external_lazy_load()) {
+        if (deferred) {
             continue;
         }
         if (mmap) {
@@ -1105,14 +1117,19 @@ EstimateSegmentResourcesImpl(
     SegmentEstimate total;
     for (const auto& input : request.segments()) {
         auto estimate = EstimateSegment(
-            input, request, limits, profile == nullptr, projection_sources);
+            input, request, limits, profile != nullptr, projection_sources);
         Accumulate(estimate, total);
         const auto private_memory = estimate.PrivateMemory(limits);
         if (profile != nullptr) {
             // Offset scratch and writer buffers are bounded within each plan.
             // Only streamed reads share an allowance across admissions.
-            profile->profile = {{private_memory, estimate.usage.max_disk_bytes},
-                                {estimate.read_scratch.total, 0}};
+            const auto& usage = estimate.usage;
+            profile->profile.added_usage = {usage.final_memory_bytes,
+                                            usage.final_disk_bytes};
+            profile->profile.private_overhead = {
+                private_memory - usage.final_memory_bytes,
+                usage.max_disk_bytes - usage.final_disk_bytes};
+            profile->profile.shared_overhead = {estimate.read_scratch.total, 0};
         }
         estimate.usage.max_memory_bytes = SaturatingAdd(
             private_memory, estimate.read_scratch.Peak(limits, true));
@@ -1583,13 +1600,13 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
             // The aggregated projection accounts for one storage mode; unknown
             // mixed projections need the same byte allowance in the other mode.
             if (aggregated_mmap) {
-                profile.profile.private_usage.memory_bytes = SaturatingAdd(
-                    profile.profile.private_usage.memory_bytes, unknown_bytes);
+                profile.profile.added_usage.memory_bytes = SaturatingAdd(
+                    profile.profile.added_usage.memory_bytes, unknown_bytes);
                 result.max_memory_bytes =
                     SaturatingAdd(result.max_memory_bytes, unknown_bytes);
             } else {
-                profile.profile.private_usage.disk_bytes = SaturatingAdd(
-                    profile.profile.private_usage.disk_bytes, unknown_bytes);
+                profile.profile.added_usage.disk_bytes = SaturatingAdd(
+                    profile.profile.added_usage.disk_bytes, unknown_bytes);
                 result.max_disk_bytes =
                     SaturatingAdd(result.max_disk_bytes, unknown_bytes);
             }
@@ -1600,9 +1617,8 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
         deferred_metadata_bytes = SaturatingAdd(
             deferred_metadata_bytes,
             SaturatingMultiply(supplied_segment.schema().ByteSizeLong(), 2u));
-        profile.profile.private_usage.memory_bytes =
-            SaturatingAdd(profile.profile.private_usage.memory_bytes,
-                          deferred_metadata_bytes);
+        profile.profile.added_usage.memory_bytes = SaturatingAdd(
+            profile.profile.added_usage.memory_bytes, deferred_metadata_bytes);
         result.max_memory_bytes =
             SaturatingAdd(result.max_memory_bytes, deferred_metadata_bytes);
     }
